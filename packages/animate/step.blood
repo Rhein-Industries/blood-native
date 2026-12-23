@@ -1,0 +1,370 @@
+// Ported from nsh crates/nsh-core/src/animation/graph.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A timeline while it plays, and what an `Animator` does within a tick.
+namespace animate
+
+priv struct Program {
+    id: u64
+    /// The values that it moves.
+    keys: Vec<u64>
+    root: Step
+    /// When it started.
+    at: Option<f64> = .None
+    /// Its first step, until a later one.
+    first_frame: Option<f64> = .None
+    frame_rate: Option<f64>
+}
+
+@derive(Copy, Eq) priv enum StepKind { Run, Sequence, Parallel, Delay, Loop }
+
+/// How a step ended, and when.
+@derive(Copy) priv struct End { finished: bool, at: f64 }
+
+/// Where one part of a timeline is. One struct for all kinds: Blood changes the fields of a
+/// struct in place, but not the payload of an enum.
+priv struct Step {
+    kind: StepKind
+    /// When it started, or for a sequence and a loop when what runs now did.
+    at: Option<f64> = .None
+    // A run.
+    key: u64 = 0
+    driver: Driver = .Decay {}
+    /// The animation once it started, 0 before.
+    leaf: u64 = 0
+    // A delay.
+    ms: f64 = 0.0
+    /// The parts of a sequence or parallel, or the current run of a loop.
+    steps: Vec<Step> = []
+    // A sequence.
+    current: u64 = 0
+    // A parallel.
+    ends: Vec<Option<End>> = []
+    together: bool = true
+    // A loop.
+    template: Timeline = .Delay(0.0)
+    runs: u64 = 0
+    iterations: Option<u64> = .None
+    reset: bool = false
+    /// What the values were at its start, to put them back before each run.
+    origin: Option<Vec<(u64, f64)>> = .None
+}
+
+priv fn step_of(t: Timeline) -> Step {
+    match t {
+        .Run { key, driver } => Step { kind: .Run, key, driver: driver.clone() }
+        .Sequence(children) => Step { kind: .Sequence, steps: [step_of(c) for c in children] }
+        .Parallel { children, stop_together } => Step { kind: .Parallel, steps: [step_of(c) for c in children], ends: [.None for _ in children], together: stop_together }
+        .Delay(ms) => Step { kind: .Delay, ms: number_or(ms, 0.0) }
+        .Loop { child, iterations, reset } => {
+            let steps: Vec<Step> = [step_of(child.view())]
+            Step { kind: .Loop, steps: move steps, template: child.get(), iterations, reset }
+        }
+    }
+}
+
+/// Goes as far as it can at `now`. A step that has not started does so at `at`, the end of the
+/// one before it, which may be a little in the past. `.Some` once it is over.
+priv fn advance_step(mut s: Step, mut a: Animator, now: f64, at: f64) -> Option<End> {
+    match s.kind {
+        .Run => {
+            if s.leaf > 0 { return take_leaf_end(mut a, s.leaf) }
+            a.last_leaf += 1
+            // Without the value the timeline cannot go on: a loop would spin.
+            if !begin_animation(mut a, s.key, a.last_leaf, s.driver, .Some(at)) { return .Some(End { finished: false, at }) }
+            s.leaf = a.last_leaf
+            a.started.push(s.key)
+            .None
+        }
+        .Sequence => {
+            let from = s.at ?? at
+            s.at = .Some(from)
+            while s.current < s.steps.len() {
+                let i = s.current
+                let end = advance_step(mut s.steps[i], mut a, now, from)?
+                if !end.finished { return .Some(end) }
+                s.current += 1
+                from = end.at
+                s.at = .Some(from)
+            }
+            .Some(End { finished: true, at: from })
+        }
+        .Parallel => {
+            let last = s.at ?? at
+            s.at = .Some(last)
+            let interrupted = false
+            for i in 0..s.steps.len() {
+                if s.ends[i].is_none() {
+                    s.ends[i] = advance_step(mut s.steps[i], mut a, now, last)
+                    if s.ends[i] is .Some(e) && !e.finished { interrupted = true }
+                }
+            }
+            if interrupted && s.together {
+                stop_rest(mut s, mut a, Set.new())
+                return .Some(End { finished: false, at: now })
+            }
+            let finished = true
+            for end in s.ends {
+                let e = end?
+                last = std.f64.max(last, e.at)
+                if !e.finished { finished = false }
+            }
+            .Some(End { finished, at: last })
+        }
+        .Delay => {
+            let from = s.at ?? at
+            s.at = .Some(from)
+            if now >= from + s.ms { .Some(End { finished: true, at: from + s.ms }) } else { .None }
+        }
+        .Loop => {
+            let from = s.at ?? at
+            s.at = .Some(from)
+            if s.iterations == .Some(0) { return .Some(End { finished: true, at: from }) }
+            if s.reset && s.origin.is_none() { s.origin = .Some(values_of(a, s.template)) }
+            for _ in 0..MAX_RUNS {
+                let end = advance_step(mut s.steps[0], mut a, now, from)?
+                if !end.finished { return .Some(end) }
+                s.runs += 1
+                if s.iterations is .Some(n) && s.runs >= n { return .Some(end) }
+                if s.origin is .Some(origin) { for v in origin { put_value(mut a, v.0, v.1) } }
+                s.steps[0] = step_of(s.template)
+                from = end.at
+                s.at = .Some(from)
+            }
+            .None
+        }
+    }
+}
+
+/// When what runs now goes on: its end, or `now` for a step that has to start.
+priv fn step_deadline(s: Step, a: Animator, now: f64) -> Option<f64> {
+    match s.kind {
+        .Run => .Some(leaf_deadline(a, s.key, s.leaf, now))
+        .Sequence => if s.current < s.steps.len() { step_deadline(s.steps[s.current], a, now) } else { .Some(now) }
+        .Parallel => {
+            let next: Option<f64> = .None
+            for i in 0..s.steps.len() { if s.ends[i].is_none() { next = earlier(next, step_deadline(s.steps[i], a, now)) } }
+            next
+        }
+        .Delay => .Some(if s.at is .Some(from) { from + s.ms } else { now })
+        .Loop => step_deadline(s.steps[0], a, now)
+    }
+}
+
+/// Whether what runs now is sure to end as interrupted, since a branch of a parallel that does
+/// not stop together was.
+priv fn draining(s: Step) -> bool {
+    match s.kind {
+        .Run | .Delay => false
+        .Sequence => s.current < s.steps.len() && draining(s.steps[s.current])
+        .Parallel => {
+            for i in 0..s.steps.len() {
+                if s.ends[i] is .Some(e) { if !e.finished { return true } } else if draining(s.steps[i]) { return true }
+            }
+            false
+        }
+        .Loop => draining(s.steps[0])
+    }
+}
+
+/// Whether what runs now does not end by itself: a loop without a number of iterations, and a
+/// parallel if all that is left of it are such.
+priv fn endless_step(s: Step) -> bool {
+    match s.kind {
+        .Run | .Delay => false
+        .Sequence => s.current < s.steps.len() && endless_step(s.steps[s.current])
+        .Parallel => {
+            let any = false
+            for i in 0..s.steps.len() {
+                if s.ends[i].is_none() {
+                    if !endless_step(s.steps[i]) { return false }
+                    any = true
+                }
+            }
+            any
+        }
+        .Loop => (s.iterations.is_none() && !draining(s.steps[0])) || endless_step(s.steps[0])
+    }
+}
+
+/// Moves the times of what has started `by` ms later.
+priv fn shift_step(mut s: Step, mut a: Animator, by: f64) {
+    s.at = later_by(s.at, by)
+    match s.kind {
+        .Run => if s.leaf > 0 { shift_leaf(mut a, s.key, s.leaf, by) }
+        .Delay => {}
+        .Sequence => if s.current < s.steps.len() { let i = s.current; shift_step(mut s.steps[i], mut a, by) }
+        .Parallel => {
+            for i in 0..s.steps.len() {
+                if s.ends[i] is .Some(e) { s.ends[i] = .Some(End { at: e.at + by, ..e }) } else { shift_step(mut s.steps[i], mut a, by) }
+            }
+        }
+        .Loop => shift_step(mut s.steps[0], mut a, by)
+    }
+}
+
+/// Stops what runs. Values stay where they are, and those in `keep` hold on to their velocity
+/// for what is about to move them.
+priv fn stop_step(mut s: Step, mut a: Animator, keep: Set<u64>) {
+    match s.kind {
+        .Run => {
+            if s.leaf == 0 { if !keep.contains(s.key) { drop_velocity(mut a, s.key) } } else if leaf_of(a, s.key) == s.leaf { halt_value(mut a, s.key, keep.contains(s.key)) }
+        }
+        .Delay => {}
+        .Sequence => for i in s.current..s.steps.len() { stop_step(mut s.steps[i], mut a, keep) }
+        .Parallel => stop_rest(mut s, mut a, keep)
+        .Loop => stop_step(mut s.steps[0], mut a, keep)
+    }
+}
+
+/// Stops the branches of a parallel that have not ended.
+priv fn stop_rest(mut s: Step, mut a: Animator, keep: Set<u64>) { for i in 0..s.steps.len() { if s.ends[i].is_none() { stop_step(mut s.steps[i], mut a, keep) } } }
+
+/// Whether the animation of `key` is a step of this one, or was and its end is still to be seen.
+priv fn holds_leaf(s: Step, key: u64, a: Animator) -> bool {
+    match s.kind {
+        .Run => s.leaf > 0 && s.key == key && (leaf_of(a, key) == s.leaf || a.leaf_ends.contains(s.leaf))
+        .Delay => false
+        .Sequence => s.current < s.steps.len() && holds_leaf(s.steps[s.current], key, a)
+        .Parallel => {
+            for i in 0..s.steps.len() { if s.ends[i].is_none() && holds_leaf(s.steps[i], key, a) { return true } }
+            false
+        }
+        .Loop => holds_leaf(s.steps[0], key, a)
+    }
+}
+
+/// Whether any of its steps, over or not, moves `key`.
+priv fn mentions(s: Step, key: u64) -> bool {
+    if s.kind == .Run { return s.key == key }
+    if s.kind == .Loop && targets(s.template, key) { return true }
+    for c in s.steps { if mentions(c, key) { return true } }
+    false
+}
+
+priv fn another_run(s: Step) -> bool { if s.iterations is .Some(n) { s.runs + 1 < n } else { true } }
+
+/// Whether anything is left to move.
+priv fn runs_on(s: Step) -> bool {
+    match s.kind {
+        .Run => true
+        .Delay => false
+        .Sequence => runs_from(s, s.current)
+        .Parallel => {
+            for i in 0..s.steps.len() { if s.ends[i].is_none() && runs_on(s.steps[i]) { return true } }
+            false
+        }
+        .Loop => runs_on(s.steps[0]) || (another_run(s) && has_run(s.template))
+    }
+}
+
+priv fn runs_from(s: Step, first: u64) -> bool {
+    for i in first..s.steps.len() { if runs_on(s.steps[i]) { return true } }
+    false
+}
+
+/// Whether it still moves `key`, or did and now only waits out a delay at its end.
+priv fn claims(s: Step, key: u64) -> bool {
+    match s.kind {
+        .Run => s.key == key
+        .Delay => false
+        .Sequence => claims_from(s, key, s.current) || waits_after(s, key)
+        .Parallel => {
+            for i in 0..s.steps.len() { if s.ends[i].is_none() && claims(s.steps[i], key) { return true } }
+            false
+        }
+        .Loop => claims(s.steps[0], key) || (another_run(s) && targets(s.template, key))
+    }
+}
+
+priv fn claims_from(s: Step, key: u64, first: u64) -> bool {
+    for i in first..s.steps.len() { if claims(s.steps[i], key) { return true } }
+    false
+}
+
+/// Whether nothing is left of a sequence but delays, after steps that moved `key`.
+priv fn waits_after(s: Step, key: u64) -> bool {
+    if s.current >= s.steps.len() || runs_from(s, s.current) { return false }
+    for i in 0..s.current { if mentions(s.steps[i], key) { return true } }
+    false
+}
+
+/// What became of a step that something else took a value from.
+@derive(Copy, Eq) priv enum Loss {
+    /// It did not wait to move the value.
+    None
+    /// A branch is lost. The others go on, and then it ends as interrupted.
+    Draining
+    /// It is over.
+    Interrupted
+}
+
+/// Cancels what is still to move `key`, for a step that does not move it now: one that does sees
+/// its animation end. `keys` are those of the whole timeline.
+priv fn lose(mut s: Step, key: u64, keep: Set<u64>, mut a: Animator, keys: Vec<u64>) -> Loss {
+    match s.kind {
+        .Run => {
+            if s.key != key || s.leaf > 0 { return .None }
+            if !keep.contains(key) { drop_velocity(mut a, key) }
+            .Interrupted
+        }
+        .Delay => .None
+        .Sequence => {
+            let now = s.current
+            let n = s.steps.len()
+            if now >= n { return .None }
+            let loss = lose(mut s.steps[now], key, keep, mut a, keys)
+            if loss == .Draining {
+                // The branches that go on keep the velocity of what they move.
+                let kept: Set<u64> = keep.clone()
+                for k in keys { if claims(s.steps[now], k) { kept.insert(k) } }
+                for i in now + 1..n { stop_step(mut s.steps[i], mut a, kept) }
+                return loss
+            }
+            if loss == .Interrupted {
+                for i in now + 1..n { stop_step(mut s.steps[i], mut a, keep) }
+                return loss
+            }
+            if holds_leaf(s.steps[now], key, a) { return .None }
+            if claims_from(s, key, now + 1) || waits_after(s, key) {
+                for i in now..n { stop_step(mut s.steps[i], mut a, keep) }
+                return .Interrupted
+            }
+            .None
+        }
+        .Parallel => {
+            let lost = false
+            let drains = false
+            for i in 0..s.steps.len() {
+                if s.ends[i] is .Some(e) {
+                    if !e.finished { drains = true }
+                    continue
+                }
+                let loss = lose(mut s.steps[i], key, keep, mut a, keys)
+                if loss == .Draining { drains = true }
+                if loss == .Interrupted {
+                    s.ends[i] = .Some(End { finished: false, at: 0.0 })
+                    lost = true
+                }
+            }
+            if lost && s.together {
+                stop_rest(mut s, mut a, keep)
+                return .Interrupted
+            }
+            if lost {
+                let left = false
+                for e in s.ends { if e.is_none() { left = true } }
+                if !left { return .Interrupted }
+            }
+            if lost || drains { .Draining } else { .None }
+        }
+        .Loop => {
+            let loss = lose(mut s.steps[0], key, keep, mut a, keys)
+            if loss != .None { return loss }
+            if holds_leaf(s.steps[0], key, a) { return .None }
+            if another_run(s) && targets(s.template, key) {
+                stop_step(mut s.steps[0], mut a, keep)
+                return .Interrupted
+            }
+            .None
+        }
+    }
+}

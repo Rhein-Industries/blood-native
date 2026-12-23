@@ -1,0 +1,397 @@
+// Ported from nsh crates/nsh-core/src/animation/{graph,ops}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Animated values by key.
+///
+/// Keep an `Animator` in the state of the app. Start what is to move, ask for a frame while
+/// `animating()`, call `tick_frame(now)` with the time of each, and read the values to draw.
+///
+///     state.motion.add(1, 0.0)
+///     state.motion.start(1, .Spring { to: 100.0 })
+///     // on each frame
+///     let step = state.motion.tick_frame(now)
+///     // to draw
+///     state.motion.number(1)
+///
+/// Beside plain values there are ones that follow others: `map` through a range, `diff_clamp`,
+/// and `math`. They change when what they read does, and may be added before it.
+namespace animate
+
+pub struct Animator {
+    /// Where each key is in `nodes`.
+    priv index: Map<u64, u64> = Map.new()
+    priv nodes: Vec<Node> = []
+    /// The keys that read a key, one that is not there included.
+    priv readers: Map<u64, Vec<u64>> = Map.new()
+    /// Keys whose readers have not seen their change.
+    priv dirty: Vec<u64> = []
+    /// Counts the refreshes, to mark the nodes that one goes over.
+    priv round: u64 = 0
+    /// The keys of values that have been set in motion since they were last stepped to rest.
+    priv moving: Vec<u64> = []
+    /// How many values are in motion.
+    priv running: u64 = 0
+    priv programs: Vec<Program> = []
+    /// Set while the programs are being advanced, and so are not in `programs`.
+    priv advancing: bool = false
+    /// Counts the steps of timelines, to tell one that was replaced.
+    priv last_leaf: u64 = 0
+    /// How the steps of timelines ended that their programs have not seen yet, and when.
+    priv leaf_ends: Map<u64, (bool, f64)> = Map.new()
+    /// Values that programs started in this pass.
+    priv started: Vec<u64> = []
+    /// Values at rest that keep a velocity until the next tick, for what is about to start.
+    priv handed: Vec<u64> = []
+    priv origins: Map<u64, Vec<(u64, f64)>> = Map.new()
+    /// The clamps that settle.
+    priv snaps: Vec<u64> = []
+    priv ended: Vec<Ended> = []
+    priv changed: bool = false
+}
+
+/// An animation that is over. `finished` is false if it was stopped or replaced before its end.
+@derive(Copy) pub struct Ended {
+    /// The key of the value, or the id of the timeline.
+    pub id: u64
+    pub timeline: bool = false
+    pub finished: bool = true
+}
+
+/// What a tick did.
+pub struct Tick {
+    /// A value changed: draw again.
+    pub changed: bool
+    /// What ended in this tick, or was interrupted since the last one.
+    pub ended: Vec<Ended>
+}
+
+/// A number, or the key of the value that has it.
+@derive(Copy) pub enum Operand { Const(f64), Of(u64) }
+
+/// `Mod` is never negative for a positive divisor. Dividing by 0 gives 0.
+@derive(Copy, Eq) pub enum MathOp { Add, Sub, Mul, Div, Mod }
+
+priv enum Kind {
+    Value
+    Mapped { input: u64, range: Range, sorted: bool }
+    Clamp { input: u64, min: Operand, max: Operand, snap: bool }
+    Math { op: MathOp, a: Operand, b: Operand }
+}
+
+priv struct Node {
+    key: u64
+    kind: Kind = .Value
+    /// What it reads as.
+    shown: Value = .Number(0.0)
+    /// The round in which it was marked for a refresh, and that in which it was refreshed.
+    stale: u64 = 0
+    fresh: u64 = 0
+    // Of a value.
+    value: f64 = 0.0
+    offset: f64 = 0.0
+    velocity: f64 = 0.0
+    animation: Option<Running> = .None
+    /// The step of a timeline that `animation` is, 0 for one of its own.
+    leaf: u64 = 0
+    listed: bool = false
+    // Of a clamp: its last input and output, and where it settles.
+    last: Option<(f64, f64)> = .None
+    snap: Option<Snap> = .None
+}
+
+/// A clamp on its way to one of its bounds.
+@derive(Copy) priv struct Snap {
+    from: f64
+    to: f64
+    /// It settles as long as this value stays at `at`.
+    source: u64
+    at: f64
+    input: f64
+    start: Option<f64> = .None
+    done: bool = false
+}
+
+priv const SNAP_MS: f64 = 200.0
+/// A deadline is this much late, so that a step there is past the end whatever the rounding.
+priv const PAST_MS: f64 = 1.0
+
+pub fn animator() -> Animator { Animator {} }
+
+// Values.
+
+/// Adds a value, in the place of what `key` was.
+pub fn Animator.add(mut a: Animator, key: u64, value: f64) { insert_node(mut a, Node { key, value }) }
+
+/// Adds the output of `range` for the value `input`.
+pub fn Animator.map(mut a: Animator, key: u64, input: u64, move range: Range) {
+    let sorted = ascending(range.input)
+    insert_node(mut a, Node { key, kind: .Mapped { input, range: move range, sorted } })
+}
+
+/// Adds a value that moves by as much as `input` does but stays between `min` and `max`: a bar
+/// that hides as a list scrolls down and is back as soon as it scrolls up. One that `snap`s does
+/// not rest in between, see `settle`.
+pub fn Animator.diff_clamp(mut a: Animator, key: u64, input: u64, min: Operand, max: Operand, snap: bool) {
+    insert_node(mut a, Node { key, kind: .Clamp { input, min, max, snap } })
+}
+
+pub fn Animator.math(mut a: Animator, key: u64, op: MathOp, x: Operand, y: Operand) { insert_node(mut a, Node { key, kind: .Math { op, a: x, b: y } }) }
+
+/// Gives a mapped value other outputs. False, and no change, unless there are as many as inputs.
+pub fn Animator.set_output(mut a: Animator, key: u64, move output: Output) -> bool {
+    let .Some(i) = a.index.lookup(key) else { return false }
+    let kind: Kind = .Value
+    if a.nodes[i].kind is .Mapped { input, range, sorted } {
+        if output_len(output) != range.input.len() { return false }
+        kind = .Mapped { input, range: Range { output: move output, ..range.clone() }, sorted }
+    } else {
+        return false
+    }
+    a.nodes[i].kind = move kind
+    a.dirty.push(key)
+    refresh(mut a)
+    true
+}
+
+/// Removes a value. What reads it reads 0 from now on.
+pub fn Animator.remove(mut a: Animator, key: u64) {
+    if !a.index.contains(key) { return }
+    a.stop(key)
+    drop_node(mut a, key)
+    a.dirty.push(key)
+    refresh(mut a)
+}
+
+pub fn Animator.has(a: Animator, key: u64) -> bool { a.index.contains(key) }
+
+/// The value of `key`, or `.None` without one.
+pub fn Animator.value(a: Animator, key: u64) -> Option<Value> { if a.index.lookup(key) is .Some(i) { .Some(a.nodes[i].shown) } else { .None } }
+
+pub fn Animator.get(a: Animator, key: u64) -> Option<f64> { if a.value(key) is .Some(v) { .Some(v.number()) } else { .None } }
+
+/// The number of `key`, 0 without one.
+pub fn Animator.number(a: Animator, key: u64) -> f64 { a.get(key) ?? 0.0 }
+
+/// The color of `key`, clear without one.
+pub fn Animator.color(a: Animator, key: u64) -> style.Color { if a.value(key) is .Some(v) { v.color() } else { style.Color.clear() } }
+
+/// How fast a value moves, per second. A timing reports none.
+pub fn Animator.velocity(a: Animator, key: u64) -> f64 { if a.index.lookup(key) is .Some(i) { a.nodes[i].velocity } else { 0.0 } }
+
+/// Whether the value itself is in motion, by its own animation or by a timeline.
+pub fn Animator.is_moving(a: Animator, key: u64) -> bool { if a.index.lookup(key) is .Some(i) { a.nodes[i].animation.is_some() } else { false } }
+
+/// Puts a value at `value` and stops what moves it, as a finger that takes hold does.
+pub fn Animator.set(mut a: Animator, key: u64, value: f64) {
+    put_value(mut a, key, value)
+    refresh(mut a)
+}
+
+/// Adds to a value while it is read, without touching what moves it: a drag on top of an
+/// animation.
+pub fn Animator.set_offset(mut a: Animator, key: u64, offset: f64) {
+    if value_index(a, key) is .Some(i) {
+        a.nodes[i].offset = offset
+        touch(mut a, i)
+        refresh(mut a)
+    }
+}
+
+/// Makes the offset part of the value, which reads the same.
+pub fn Animator.flatten_offset(mut a: Animator, key: u64) {
+    if value_index(a, key) is .Some(i) {
+        a.nodes[i].value += a.nodes[i].offset
+        a.nodes[i].offset = 0.0
+        touch(mut a, i)
+        refresh(mut a)
+    }
+}
+
+/// Makes the value part of the offset, which reads the same.
+pub fn Animator.extract_offset(mut a: Animator, key: u64) {
+    if value_index(a, key) is .Some(i) {
+        a.nodes[i].offset += a.nodes[i].value
+        a.nodes[i].value = 0.0
+        touch(mut a, i)
+        refresh(mut a)
+    }
+}
+
+// Animations.
+
+/// Starts moving a value, in the place of what moves it, from where it is and with the velocity
+/// that it has. False if `key` is not a plain value.
+pub fn Animator.start(mut a: Animator, key: u64, driver: Driver) -> bool {
+    let keep: Set<u64> = Set.new()
+    keep.insert(key)
+    interrupt(mut a, key, keep)
+    begin_animation(mut a, key, 0, driver, .None)
+}
+
+/// Stops what moves a value, which stays where it is. A timeline that moves it ends.
+pub fn Animator.stop(mut a: Animator, key: u64) {
+    interrupt(mut a, key, Set.new())
+    halt_value(mut a, key, false)
+}
+
+/// Plays a timeline from the next tick on. It takes over the values that it moves: a timeline
+/// that was to move one of them ends, and so does one with the same `id`.
+pub fn Animator.play(mut a: Animator, id: u64, t: Timeline) {
+    let keys = t.keys()
+    let keep: Set<u64> = Set.new()
+    for key in keys { if starts_at_once(t, key) { keep.insert(key) } }
+    end_program(mut a, id, keep)
+    let origin: Vec<(u64, f64)> = []
+    for key in keys {
+        interrupt(mut a, key, keep)
+        if value_index(a, key) is .Some(i) { origin.push((key, a.nodes[i].value)) }
+    }
+    a.origins.insert(id, move origin)
+    a.programs.push(Program { id, keys: move keys, root: step_of(t), frame_rate: t.frame_rate() })
+}
+
+pub fn Animator.is_playing(a: Animator, id: u64) -> bool {
+    for p in a.programs { if p.id == id { return true } }
+    false
+}
+
+/// Stops timeline `id`. Its values stay where they are.
+pub fn Animator.stop_timeline(mut a: Animator, id: u64) { end_program(mut a, id, Set.new()) }
+
+/// Stops timeline `id` and puts its values back to where they were when it was last played, also
+/// after it has ended.
+pub fn Animator.reset(mut a: Animator, id: u64) {
+    end_program(mut a, id, Set.new())
+    if a.origins.get_cloned(id) is .Some(origin) {
+        for v in origin { put_value(mut a, v.0, v.1) }
+        refresh(mut a)
+    }
+}
+
+/// Forgets where the values of timeline `id` were. An animator that plays timelines under ever
+/// new ids has to, or it keeps the origins of all of them.
+pub fn Animator.forget(mut a: Animator, id: u64) { let _ = a.origins.remove(id) }
+
+/// Takes what ended or was interrupted since the last tick.
+pub fn Animator.take_ended(mut a: Animator) -> Vec<Ended> { std.mem.replace(mut a.ended, []) }
+
+/// The list that a clamp follows, `source`, came to rest: every clamp that snaps and is between
+/// its bounds goes to the nearer one, and to the upper one only once its input is that far (a
+/// page that was scrolled by less than a bar's height shows the whole bar). It gives way as soon
+/// as `source` changes. True if one moves.
+pub fn Animator.settle(mut a: Animator, source: u64) -> bool {
+    let started = false
+    let at = a.number(source)
+    let clamps: Vec<u64> = []
+    for n in a.nodes { if n.kind is .Clamp { snap: true, .. } { clamps.push(n.key) } }
+    clamps.sort()
+    // First those that move. Then those at a bound that follow one of them: they hold still.
+    let passes: Vec<bool> = [false, true]
+    for held in passes {
+        if held && !started { break }
+        for key in clamps {
+            let i = a.index.lookup(key) ?? 0
+            let .Some(c) = clamp_of(a.nodes[i]) else { continue }
+            if !follows(a, c.0, source) { continue }
+            let bounds = bounds_in(a, c.1, c.2, a.round + 1)
+            let out = a.number(key)
+            let x = a.number(c.0)
+            if (out <= bounds.0 || out >= bounds.1) != held { continue }
+            if held && !follows_any(a, c.0, a.snaps) { continue }
+            let far = out - bounds.0 >= (bounds.1 - bounds.0) / 2.0 && x >= bounds.1
+            let to = if held { out } else if far { bounds.1 } else { bounds.0 }
+            a.nodes[i].snap = .Some(Snap { from: out, to, source, at, input: x })
+            if !a.snaps.contains(key) { a.snaps.push(key) }
+            started = true
+        }
+    }
+    started
+}
+
+// Time.
+
+/// Whether a frame is needed: something moves, or something that ended is still to be told.
+pub fn Animator.animating(a: Animator) -> bool { a.running > 0 || a.programs.len() > 0 || a.snaps.len() > 0 || a.ended.len() > 0 }
+
+/// The same without timelines that repeat until they are stopped: what a test or a transition
+/// that waits for all to be still waits for.
+pub fn Animator.finishing(a: Animator) -> bool {
+    if a.snaps.len() > 0 || a.ended.len() > 0 { return true }
+    for p in a.programs { if !endless_step(p.root) { return true } }
+    for key in a.moving { if own_animation(a, key).is_some() { return true } }
+    false
+}
+
+/// The highest frame rate that what moves needs in Hz. `.None` is the highest that the screen has.
+pub fn Animator.frame_rate(a: Animator) -> Option<f64> {
+    if a.snaps.len() > 0 { return .None }
+    let most: Option<f64> = .None
+    for key in a.moving {
+        if a.index.lookup(key) is .Some(i) && a.nodes[i].animation is .Some(r) {
+            let hz = r.frame_rate()?
+            most = .Some(std.f64.max(most ?? hz, hz))
+        }
+    }
+    for p in a.programs {
+        let hz = p.frame_rate?
+        most = .Some(std.f64.max(most ?? hz, hz))
+    }
+    most
+}
+
+/// When something ends next: the time to `tick` at while nothing is drawn, as in a hidden window.
+/// `.None` if nothing moves or only what repeats until it is stopped.
+pub fn Animator.deadline(a: Animator, now: f64) -> Option<f64> {
+    let next: Option<f64> = if a.ended.len() > 0 { .Some(now) } else { .None }
+    for key in a.moving { if own_animation(a, key) is .Some(r) { next = earlier(next, .Some(r.deadline(now))) } }
+    for p in a.programs {
+        if endless_step(p.root) { continue }
+        next = earlier(next, if p.at.is_none() { .Some(now) } else { step_deadline(p.root, a, now) })
+    }
+    for key in a.snaps {
+        if a.index.lookup(key) is .Some(i) && a.nodes[i].snap is .Some(s) {
+            next = earlier(next, .Some(if s.start is .Some(start) { start + SNAP_MS } else { now }))
+        }
+    }
+    if next is .Some(t) { .Some(t + PAST_MS) } else { .None }
+}
+
+/// Moves everything to `now` ms, on any clock that only goes forward. Use this while nothing is
+/// drawn, at the `deadline`, and `tick_frame` for a frame.
+pub fn Animator.tick(mut a: Animator, now: f64) -> Tick {
+    a.changed = false
+    step_values(mut a, now)
+    if a.programs.len() > 0 { run_programs(mut a, now) }
+    for key in std.mem.replace(mut a.handed, []) { drop_velocity(mut a, key) }
+    if a.snaps.len() > 0 { step_snaps(mut a, now) }
+    refresh(mut a)
+    Tick { changed: a.changed, ended: a.take_ended() }
+}
+
+/// `tick` for a frame that is drawn. What started long before this frame, because laying out what
+/// it shows held the first one up, counts from about this frame, so that its beginning is seen.
+pub fn Animator.tick_frame(mut a: Animator, now: f64) -> Tick {
+    for key in a.moving.clone() {
+        let .Some(i) = a.index.lookup(key) else { continue }
+        let .Some(r) = a.nodes[i].animation.take() else { continue }
+        r.frame(now)
+        a.nodes[i].animation = .Some(move r)
+    }
+    let programs = std.mem.replace(mut a.programs, [])
+    for p in mut programs {
+        if p.first_frame is .Some(first) {
+            p.first_frame = .None
+            if stall(first, now, p.frame_rate) is .Some(by) {
+                p.at = later_by(p.at, by)
+                shift_step(mut p.root, mut a, by)
+            }
+        }
+    }
+    a.programs = move programs
+    a.tick(now)
+}
+
+priv fn later_by(t: Option<f64>, by: f64) -> Option<f64> { if t is .Some(x) { .Some(x + by) } else { .None } }
+
+priv fn earlier(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    if a is .Some(x) && b is .Some(y) { return .Some(std.f64.min(x, y)) }
+    if a.is_some() { a } else { b }
+}

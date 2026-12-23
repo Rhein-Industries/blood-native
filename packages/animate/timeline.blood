@@ -1,0 +1,173 @@
+// Ported from nsh crates/nsh-core/src/animation/{ops,graph,motion}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Several animations as one, described as data and played by `Animator.play`.
+namespace animate
+
+/// Steps follow each other without a gap: one starts at the exact end of the one before it, not
+/// on the next frame.
+pub enum Timeline {
+    /// Animates one value of an `Animator`.
+    Run { key: u64, driver: Driver }
+    /// One after the other.
+    Sequence(Vec<Timeline>)
+    /// All at once, until the last ends. With `stop_together` one that is interrupted takes the
+    /// others with it.
+    Parallel { children: Vec<Timeline>, stop_together: bool = true }
+    /// Nothing for this many ms.
+    Delay(f64)
+    /// `iterations` times, or until it is stopped without a number. With `reset` each run starts from the values
+    /// that the first one started from.
+    Loop { child: Box<Timeline>, iterations: Option<u64> = .None, reset: bool = true }
+}
+
+pub fn run(key: u64, driver: Driver) -> Timeline { .Run { key, driver: driver.clone() } }
+pub fn sequence(move steps: Vec<Timeline>) -> Timeline { .Sequence(move steps) }
+pub fn parallel(move children: Vec<Timeline>) -> Timeline { .Parallel { children: move children } }
+pub fn delay(ms: f64) -> Timeline { .Delay(ms) }
+
+pub fn Timeline.repeat(move t: Timeline, times: u64) -> Timeline { .Loop { child: Box.new(move t), iterations: .Some(times) } }
+
+pub fn Timeline.forever(move t: Timeline) -> Timeline { .Loop { child: Box.new(move t) } }
+
+pub fn Timeline.delayed(move t: Timeline, ms: f64) -> Timeline { .Sequence([delay(ms), move t]) }
+
+/// Where a staggered group starts: the items there start at once, others later the further away
+/// they are.
+@derive(Copy) pub enum StaggerFrom { First, Last, Center, Index(u64) }
+
+/// How many gaps item `index` of `count` waits. An even count has two items in the center.
+pub fn stagger_gaps(index: u64, count: u64, from: StaggerFrom) -> f64 {
+    if count == 0 { return 0.0 }
+    let i = if index < count { index } else { count - 1 }
+    match from {
+        .First => i.to_f64()
+        .Last => (count - 1 - i).to_f64()
+        .Center => std.f64.floor(std.f64.abs(i.to_f64() - (count - 1).to_f64() / 2.0))
+        .Index(origin) => {
+            let o = if origin < count { origin } else { count - 1 }
+            std.f64.abs(i.to_f64() - o.to_f64())
+        }
+    }
+}
+
+/// All of them, each `gap` ms after its neighbor nearer to where it starts.
+pub fn stagger(move children: Vec<Timeline>, gap: f64, from: StaggerFrom) -> Timeline {
+    let n = children.len()
+    let out: Vec<Timeline> = []
+    let i: u64 = 0
+    for child in move children {
+        out.push(Timeline.delayed(move child, gap * stagger_gaps(i, n, from)))
+        i += 1
+    }
+    parallel(move out)
+}
+
+/// The same without moving, for people who asked for less motion: each value is where its steps
+/// end at once, and what repeats does so once. A `Decay`, which only knows where it goes when it
+/// runs, is left as it is.
+pub fn Timeline.reduced(t: Timeline) -> Timeline {
+    match t {
+        .Run { key, driver } => .Run { key, driver: driver.reduced() }
+        .Delay(_) => delay(0.0)
+        .Sequence(steps) => sequence([Timeline.reduced(s) for s in steps])
+        .Parallel { children, stop_together } => .Parallel { children: [Timeline.reduced(c) for c in children], stop_together }
+        .Loop { child, iterations, .. } => if iterations == .Some(0) { sequence([]) } else { Timeline.reduced(child.view()) }
+    }
+}
+
+/// The highest frame rate that a step needs in Hz. `.None` is the highest that the screen has, and
+/// also the rate of a timeline that moves nothing.
+pub fn Timeline.frame_rate(t: Timeline) -> Option<f64> {
+    let rates: Vec<Option<f64>> = []
+    collect_rates(t, mut rates)
+    if rates.len() == 0 { return .None }
+    let out = rates[0]
+    for r in rates { out = highest_frame_rate(out, r) }
+    out
+}
+
+priv fn collect_rates(t: Timeline, mut out: Vec<Option<f64>>) {
+    match t {
+        .Run { driver, .. } => out.push(driver.frame_rate())
+        .Delay(_) => {}
+        .Loop { child, .. } => collect_rates(child.view(), mut out)
+        .Sequence(children) | .Parallel { children, .. } => { for c in children { collect_rates(c, mut out) } }
+    }
+}
+
+/// The keys of the values that it animates, each once.
+pub fn Timeline.keys(t: Timeline) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    collect_keys(t, mut out, mut seen)
+    move out
+}
+
+priv fn collect_keys(t: Timeline, mut out: Vec<u64>, mut seen: Set<u64>) {
+    match t {
+        .Run { key, .. } => { if !seen.contains(key) { seen.insert(key); out.push(key) } }
+        .Delay(_) => {}
+        .Loop { child, .. } => collect_keys(child.view(), mut out, mut seen)
+        .Sequence(children) | .Parallel { children, .. } => { for c in children { collect_keys(c, mut out, mut seen) } }
+    }
+}
+
+/// Whether the value `key` moves on the frame that the timeline starts, so that it can take over
+/// the velocity of what it replaces.
+priv fn starts_at_once(t: Timeline, key: u64) -> bool {
+    match t {
+        .Run { key: k, .. } => k == key
+        .Delay(_) => false
+        .Loop { child, iterations, .. } => iterations != .Some(0) && starts_at_once(child.view(), key)
+        .Parallel { children, .. } => {
+            for c in children { if starts_at_once(c, key) { return true } }
+            false
+        }
+        .Sequence(steps) => {
+            for s in steps {
+                if starts_at_once(s, key) { return true }
+                if !ends_at_once(s) { return false }
+            }
+            false
+        }
+    }
+}
+
+priv fn ends_at_once(t: Timeline) -> bool {
+    match t {
+        .Delay(ms) => !(ms > 0.0)
+        .Run { driver, .. } => match driver { .Timing { ms, delay, .. } => !(ms > 0.0) && !(delay > 0.0), _ => false }
+        .Sequence(children) | .Parallel { children, .. } => {
+            for c in children { if !ends_at_once(c) { return false } }
+            true
+        }
+        .Loop { child, iterations, .. } => if iterations is .Some(n) { n <= MAX_RUNS && ends_at_once(child.view()) } else { false }
+    }
+}
+
+priv fn targets(t: Timeline, key: u64) -> bool {
+    match t {
+        .Run { key: k, .. } => k == key
+        .Delay(_) => false
+        .Loop { child, .. } => targets(child.view(), key)
+        .Sequence(children) | .Parallel { children, .. } => {
+            for c in children { if targets(c, key) { return true } }
+            false
+        }
+    }
+}
+
+/// Whether it animates anything at all.
+priv fn has_run(t: Timeline) -> bool {
+    match t {
+        .Run { .. } => true
+        .Delay(_) => false
+        .Loop { child, .. } => has_run(child.view())
+        .Sequence(children) | .Parallel { children, .. } => {
+            for c in children { if has_run(c) { return true } }
+            false
+        }
+    }
+}
+
+/// Runs of a loop within one frame: one whose runs take no time must not hold the frame.
+priv const MAX_RUNS: u64 = 64

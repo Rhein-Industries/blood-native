@@ -1,0 +1,373 @@
+// Ported from nsh crates/nsh-core/src/animation/graph.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace animate
+
+// Nodes.
+
+priv fn insert_node(mut a: Animator, move node: Node) {
+    let key = node.key
+    if a.index.contains(key) {
+        a.stop(key)
+        drop_node(mut a, key)
+    }
+    for input in inputs(node) {
+        if input == key { continue }
+        let list = a.readers.remove(input) ?? []
+        if !list.contains(key) { list.push(key) }
+        a.readers.insert(input, move list)
+    }
+    a.index.insert(key, a.nodes.len())
+    if node.kind is .Value { node.shown = .Number(node.value) }
+    a.nodes.push(move node)
+    a.changed = true
+    a.dirty.push(key)
+    refresh(mut a)
+}
+
+/// Drops the node of `key`, and what it read of others.
+priv fn drop_node(mut a: Animator, key: u64) {
+    let .Some(i) = a.index.remove(key) else { return }
+    for input in inputs(a.nodes[i]) {
+        let list = a.readers.remove(input) ?? []
+        list.retain { k => k != key }
+        if list.len() > 0 { a.readers.insert(input, move list) }
+    }
+    a.snaps.retain { k => k != key }
+    let last = a.nodes.len() - 1
+    a.nodes.swap(i, last)
+    let _ = a.nodes.try_pop()
+    if i < last { a.index.insert(a.nodes[i].key, i) }
+}
+
+/// The keys that a node reads.
+priv fn inputs(n: Node) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match n.kind {
+        .Value => {}
+        .Mapped { input, .. } => out.push(input)
+        .Clamp { input, min, max, .. } => {
+            out.push(input)
+            if min is .Of(k) { out.push(k) }
+            if max is .Of(k) { out.push(k) }
+        }
+        .Math { a, b, .. } => {
+            if a is .Of(k) { out.push(k) }
+            if b is .Of(k) { out.push(k) }
+        }
+    }
+    move out
+}
+
+/// The input and the bounds of a clamp.
+priv fn clamp_of(n: Node) -> Option<(u64, Operand, Operand)> { if n.kind is .Clamp { input, min, max, .. } { .Some((input, min, max)) } else { .None } }
+
+priv fn value_index(a: Animator, key: u64) -> Option<u64> {
+    let i = a.index.lookup(key)?
+    if a.nodes[i].kind is .Value { .Some(i) } else { .None }
+}
+
+/// Whether `key` moves with `source`, itself or through others. The bounds of a clamp only limit
+/// it, and do not count.
+priv fn follows(a: Animator, key: u64, source: u64) -> bool { follows_any(a, key, [source]) }
+
+priv fn follows_any(a: Animator, key: u64, sources: Vec<u64>) -> bool {
+    let seen: Set<u64> = Set.new()
+    let open: Vec<u64> = [key]
+    while open.try_pop() is .Some(k) {
+        if sources.contains(k) { return true }
+        if seen.contains(k) { continue }
+        seen.insert(k)
+        let .Some(i) = a.index.lookup(k) else { continue }
+        if clamp_of(a.nodes[i]) is .Some(c) { open.push(c.0) } else { for input in inputs(a.nodes[i]) { open.push(input) } }
+    }
+    false
+}
+
+/// A plain value may read as something else now.
+priv fn touch(mut a: Animator, i: u64) {
+    let x = a.nodes[i].value + a.nodes[i].offset
+    let same = if a.nodes[i].shown is .Number(old) { old == x } else { false }
+    if same { return }
+    a.nodes[i].shown = .Number(x)
+    a.changed = true
+    if a.readers.contains(a.nodes[i].key) { a.dirty.push(a.nodes[i].key) }
+}
+
+/// Brings what reads a changed key up to date: each node once, after all that it reads. Of nodes
+/// that read each other in a circle, the first one reads 0 for the one that closes it.
+priv fn refresh(mut a: Animator) {
+    if a.dirty.len() == 0 { return }
+    let roots = std.mem.replace(mut a.dirty, [])
+    a.round += 1
+    let round = a.round
+    // Depth first with a list for the way back, since a chain may be long.
+    let order: Vec<u64> = []
+    let path: Vec<(u64, u64)> = []
+    for root in roots {
+        if a.index.lookup(root) is .Some(i) {
+            if a.nodes[i].stale == round { continue }
+            a.nodes[i].stale = round
+        }
+        path.push((root, 0))
+        while path.try_pop() is .Some(top) {
+            let next: Option<u64> = .None
+            if a.readers.get_view(top.0) is .Some(list) && top.1 < list.len() { next = .Some(list[top.1]) }
+            if next is .Some(key) {
+                path.push((top.0, top.1 + 1))
+                if a.index.lookup(key) is .Some(i) && a.nodes[i].stale != round {
+                    a.nodes[i].stale = round
+                    path.push((key, 0))
+                }
+            } else if a.index.lookup(top.0) is .Some(i) {
+                order.push(i)
+            }
+        }
+    }
+    for k in 0..order.len() { evaluate(mut a, order[order.len() - 1 - k], round) }
+}
+
+/// What `key` reads as within a round: 0 if it is not there, or part of a circle.
+priv fn read_in(a: Animator, key: u64, round: u64) -> f64 {
+    let .Some(i) = a.index.lookup(key) else { return 0.0 }
+    if a.nodes[i].stale == round && a.nodes[i].fresh != round { return 0.0 }
+    a.nodes[i].shown.number()
+}
+
+priv fn operand_in(a: Animator, o: Operand, round: u64) -> f64 { match o { .Const(x) => x, .Of(key) => read_in(a, key, round) } }
+
+/// The bounds of a clamp, the upper one no lower than the other.
+priv fn bounds_in(a: Animator, min: Operand, max: Operand, round: u64) -> (f64, f64) {
+    let lo = operand_in(a, min, round)
+    (lo, std.f64.max(operand_in(a, max, round), lo))
+}
+
+priv fn evaluate(mut a: Animator, i: u64, round: u64) {
+    let out = if clamp_of(a.nodes[i]) is .Some(c) { move_clamp(mut a, i, c, round) } else { compute(a, i, round) }
+    a.nodes[i].fresh = round
+    if !same_value(out, a.nodes[i].shown) {
+        a.nodes[i].shown = out
+        a.changed = true
+    }
+}
+
+priv fn same_value(a: Value, b: Value) -> bool {
+    match a {
+        .Number(x) => b is .Number(y) && x == y
+        .Color(x) => b is .Color(y) && x == y
+    }
+}
+
+priv fn compute(a: Animator, i: u64, round: u64) -> Value {
+    match a.nodes[i].kind {
+        .Mapped { input, range, sorted } => range.pick(read_in(a, input, round), sorted)
+        .Math { op, a: x, b: y } => .Number(calculate(op, operand_in(a, x, round), operand_in(a, y, round)))
+        _ => .Number(a.nodes[i].value + a.nodes[i].offset)
+    }
+}
+
+priv fn calculate(op: MathOp, a: f64, b: f64) -> f64 {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => if b == 0.0 { 0.0 } else { a / b }
+        .Mod => if b == 0.0 { 0.0 } else { (a % b + b) % b }
+    }
+}
+
+/// Moves the output of a clamp by as much as its input has moved.
+priv fn move_clamp(mut a: Animator, i: u64, c: (u64, Operand, Operand), round: u64) -> Value {
+    let x = read_in(a, c.0, round)
+    if a.nodes[i].snap is .Some(snap) {
+        if read_in(a, snap.source, round) != snap.at {
+            // Its source moved again: it goes on from where it is.
+            a.nodes[i].snap = .None
+        } else {
+            // Its input moved with another clamp that settles. It settles on.
+            if a.nodes[i].last is .Some(last) { a.nodes[i].last = .Some((x, last.1)) }
+            a.nodes[i].snap = if snap.done { .None } else { .Some(Snap { input: x, ..snap }) }
+        }
+    }
+    let bounds = bounds_in(a, c.1, c.2, round)
+    let moved = if a.nodes[i].last is .Some(last) { last.1 + x - last.0 } else { x }
+    let out = hold(moved, bounds.0, bounds.1)
+    a.nodes[i].last = .Some((x, out))
+    .Number(out)
+}
+
+priv fn step_snaps(mut a: Animator, now: f64) {
+    let left: Vec<u64> = []
+    for key in std.mem.replace(mut a.snaps, []) {
+        let i = a.index.lookup(key) ?? 0
+        let .Some(snap) = a.nodes[i].snap else { continue }
+        let start = snap.start ?? now
+        let p = hold((now - start) / SNAP_MS, 0.0, 1.0)
+        a.nodes[i].last = .Some((snap.input, mix(snap.from, snap.to, ease(.EaseOut, p))))
+        a.nodes[i].snap = .Some(Snap { start: .Some(start), done: p >= 1.0, ..snap })
+        a.dirty.push(key)
+        if p < 1.0 { left.push(key) }
+    }
+    a.snaps = move left
+}
+
+// Motion of values.
+
+/// Starts `driver` on a value, at `at` or on the next tick. `leaf` is the step of a timeline that
+/// it is, or 0.
+priv fn begin_animation(mut a: Animator, key: u64, leaf: u64, driver: Driver, at: Option<f64>) -> bool {
+    let .Some(i) = value_index(a, key) else { return false }
+    let r = running(driver, a.nodes[i].value, a.nodes[i].velocity)
+    // It goes on from the last step of what it replaces, where value and velocity were taken. If
+    // it started on the next frame, a value sent elsewhere on every frame would never move.
+    let from = at
+    if from.is_none() { if a.nodes[i].animation is .Some(old) { from = old.last_step() } }
+    if from is .Some(t) { r = Running.starting_at(move r, t) }
+    if a.nodes[i].animation.is_some() { report_end(mut a, key, a.nodes[i].leaf, false, 0.0) } else { a.running += 1 }
+    a.nodes[i].animation = .Some(move r)
+    a.nodes[i].leaf = leaf
+    if !a.nodes[i].listed {
+        a.nodes[i].listed = true
+        a.moving.push(key)
+    }
+    true
+}
+
+/// Tells the end of an animation: to its timeline, or to the app.
+priv fn report_end(mut a: Animator, key: u64, leaf: u64, finished: bool, at: f64) {
+    if leaf == 0 { a.ended.push(Ended { id: key, finished }) } else if a.advancing || a.programs.len() > 0 { a.leaf_ends.insert(leaf, (finished, at)) }
+}
+
+/// Stops the animation of a value. With `keep` the value holds on to its velocity for what is
+/// about to move it, until the next tick.
+priv fn halt_value(mut a: Animator, key: u64, keep: bool) {
+    let .Some(i) = value_index(a, key) else { return }
+    if !keep { a.nodes[i].velocity = 0.0 } else if a.nodes[i].velocity != 0.0 && !a.handed.contains(key) { a.handed.push(key) }
+    if a.nodes[i].animation.is_some() {
+        a.nodes[i].animation = .None
+        a.running -= 1
+        report_end(mut a, key, a.nodes[i].leaf, false, 0.0)
+    }
+    a.nodes[i].leaf = 0
+}
+
+/// `set` without bringing what reads it up to date.
+priv fn put_value(mut a: Animator, key: u64, value: f64) {
+    a.stop(key)
+    if value_index(a, key) is .Some(i) {
+        a.nodes[i].value = value
+        touch(mut a, i)
+    }
+}
+
+priv fn drop_velocity(mut a: Animator, key: u64) { if value_index(a, key) is .Some(i) && a.nodes[i].animation.is_none() { a.nodes[i].velocity = 0.0 } }
+
+/// The animation of `key` if it is not a step of a timeline.
+priv fn own_animation(a: Animator, key: u64) -> Option<view Running> {
+    if a.index.lookup(key) is .Some(i) && a.nodes[i].leaf == 0 && a.nodes[i].animation is .Some(r) { .Some(r) } else { .None }
+}
+
+/// The step of a timeline that moves `key`, 0 if none does.
+priv fn leaf_of(a: Animator, key: u64) -> u64 { if a.index.lookup(key) is .Some(i) { a.nodes[i].leaf } else { 0 } }
+
+priv fn take_leaf_end(mut a: Animator, leaf: u64) -> Option<End> { if a.leaf_ends.remove(leaf) is .Some(e) { .Some(End { finished: e.0, at: e.1 }) } else { .None } }
+
+priv fn leaf_deadline(a: Animator, key: u64, leaf: u64, now: f64) -> f64 {
+    if leaf > 0 && leaf_of(a, key) == leaf && a.index.lookup(key) is .Some(i) && a.nodes[i].animation is .Some(r) { r.deadline(now) } else { now }
+}
+
+priv fn shift_leaf(mut a: Animator, key: u64, leaf: u64, by: f64) {
+    if leaf_of(a, key) != leaf { return }
+    let .Some(i) = a.index.lookup(key) else { return }
+    let .Some(r) = a.nodes[i].animation.take() else { return }
+    shift(mut r, by)
+    a.nodes[i].animation = .Some(move r)
+}
+
+/// The values that a timeline moves.
+priv fn values_of(a: Animator, t: Timeline) -> Vec<(u64, f64)> {
+    let out: Vec<(u64, f64)> = []
+    for key in t.keys() { if value_index(a, key) is .Some(i) { out.push((key, a.nodes[i].value)) } }
+    move out
+}
+
+priv fn step_values(mut a: Animator, now: f64) {
+    let left: Vec<u64> = []
+    for key in std.mem.replace(mut a.moving, []) {
+        let .Some(i) = a.index.lookup(key) else { continue }
+        step_value(mut a, i, now)
+        if a.nodes[i].animation.is_some() { left.push(key) } else { a.nodes[i].listed = false }
+    }
+    a.moving = move left
+}
+
+priv fn step_value(mut a: Animator, i: u64, now: f64) {
+    let .Some(r) = a.nodes[i].animation.take() else { return }
+    let m = r.step(now)
+    a.nodes[i].value = m.value
+    a.nodes[i].velocity = m.velocity
+    touch(mut a, i)
+    if m.done {
+        a.running -= 1
+        report_end(mut a, a.nodes[i].key, a.nodes[i].leaf, true, end_time(r, now))
+        a.nodes[i].leaf = 0
+    } else {
+        a.nodes[i].animation = .Some(move r)
+    }
+}
+
+// Timelines.
+
+/// Advances the timelines. The steps that start in this tick are stepped to `now` at once, and
+/// what follows on them starts too.
+priv fn run_programs(mut a: Animator, now: f64) {
+    a.advancing = true
+    let programs = std.mem.replace(mut a.programs, [])
+    // A chain of steps that take no time goes on in the next frame.
+    for _ in 0..16 {
+        let left: Vec<Program> = []
+        for p in move programs {
+            if p.at.is_none() { p.first_frame = .Some(now) } else if p.first_frame is .Some(first) && now > first { p.first_frame = .None }
+            let at = p.at ?? now
+            p.at = .Some(at)
+            if advance_step(mut p.root, mut a, now, at) is .Some(end) { a.ended.push(Ended { id: p.id, timeline: true, finished: end.finished }) } else { left.push(move p) }
+        }
+        programs = move left
+        if a.started.len() == 0 { break }
+        for key in std.mem.replace(mut a.started, []) { if a.index.lookup(key) is .Some(i) { step_value(mut a, i, now) } }
+    }
+    a.advancing = false
+    a.programs = move programs
+    // Ends that no timeline waits for.
+    if a.programs.len() == 0 { a.leaf_ends.clear() }
+}
+
+/// Takes `key` from the timelines that are still to move it. One that moves it now sees its
+/// animation end instead.
+priv fn interrupt(mut a: Animator, key: u64, keep: Set<u64>) {
+    let any = false
+    for p in a.programs { if p.keys.contains(key) { any = true } }
+    if !any { return }
+    let left: Vec<Program> = []
+    let programs = std.mem.replace(mut a.programs, [])
+    for p in move programs {
+        if p.keys.contains(key) && !holds_leaf(p.root, key, a) && lose(mut p.root, key, keep, mut a, p.keys) == .Interrupted {
+            a.ended.push(Ended { id: p.id, timeline: true, finished: false })
+        } else {
+            left.push(move p)
+        }
+    }
+    a.programs = move left
+}
+
+priv fn end_program(mut a: Animator, id: u64, keep: Set<u64>) {
+    let left: Vec<Program> = []
+    let programs = std.mem.replace(mut a.programs, [])
+    for p in move programs {
+        if p.id == id {
+            stop_step(mut p.root, mut a, keep)
+            a.ended.push(Ended { id, timeline: true, finished: false })
+        } else {
+            left.push(move p)
+        }
+    }
+    a.programs = move left
+}

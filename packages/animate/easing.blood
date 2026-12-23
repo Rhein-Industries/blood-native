@@ -1,0 +1,231 @@
+// Ported from nsh crates/nsh-core/src/animation/{ops,driver}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Animated values as plain state. Keep an `Animator` for values with keys of your own, or a
+/// `Live` for one box whose style, frame and presence animate; give either the time in
+/// milliseconds on each frame, and draw while it says that it still needs frames.
+namespace animate
+
+/// Where a `Steps` easing jumps, as in CSS.
+@derive(Copy, Eq, Show) pub enum StepPosition { JumpStart, JumpEnd, JumpNone, JumpBoth }
+
+/// The shapes of React Native's `Easing`, in the form that starts slowly.
+@derive(Copy) pub enum Curve {
+    Quad, Cubic,
+    /// `t` to this power.
+    Poly(f64),
+    Sin, Circle, Exp,
+    /// Swings past the end. The number is the bounciness, 1 in React Native.
+    Elastic(f64),
+    /// Pulls back before going. The number is how far, 1.70158 in React Native.
+    Back(f64),
+    Bounce
+}
+
+@derive(Copy, Eq, Show) pub enum EaseMode { In, Out, InOut }
+
+/// A control point of CSS `linear()`: at `at` of the time the value is `value`.
+@derive(Copy) pub struct LinearPoint { pub at: f64, pub value: f64 }
+
+/// How progress follows time. Both go from 0 to 1; progress may leave that range on the way.
+pub enum Easing {
+    Linear
+    /// CSS `ease`.
+    Ease
+    EaseIn, EaseOut, EaseInOut
+    /// CSS `cubic-bezier()`. `x1` and `x2` are held in 0 to 1.
+    Bezier { x1: f64, y1: f64, x2: f64, y2: f64 }
+    Curve { curve: Curve, mode: EaseMode = .In }
+    /// CSS `steps()`: jumps between levels instead of moving.
+    Steps { count: u64, position: StepPosition = .JumpEnd }
+    /// CSS `linear()`: straight lines between points in the order of `at`. Two points at one time
+    /// are a jump. `parse_easing` reads the CSS form and fills in positions that it leaves out.
+    Points(Vec<LinearPoint>)
+}
+
+/// Turns the curve a style asks for into an easing.
+pub fn from_style(e: style.Easing) -> Easing { .Bezier { x1: e.x1, y1: e.y1, x2: e.x2, y2: e.y2 } }
+
+/// The progress of `easing` at `t`.
+pub fn ease(easing: Easing, t: f64) -> f64 {
+    match easing {
+        .Linear => t
+        .Ease => cubic_bezier(0.25, 0.1, 0.25, 1.0, t)
+        .EaseIn => cubic_bezier(0.42, 0.0, 1.0, 1.0, t)
+        .EaseOut => cubic_bezier(0.0, 0.0, 0.58, 1.0, t)
+        .EaseInOut => cubic_bezier(0.42, 0.0, 0.58, 1.0, t)
+        .Bezier { x1, y1, x2, y2 } => cubic_bezier(x1, y1, x2, y2, t)
+        .Curve { curve, mode } => match mode {
+            .In => curve_in(curve, t)
+            .Out => 1.0 - curve_in(curve, 1.0 - t)
+            .InOut => if t < 0.5 { curve_in(curve, t * 2.0) / 2.0 } else { 1.0 - curve_in(curve, (1.0 - t) * 2.0) / 2.0 }
+        }
+        .Steps { count, position } => steps(count, position, t)
+        .Points(points) => through_points(points, t)
+    }
+}
+
+/// The curve played backwards, `1 - ease(1 - t)`: what a keyframe segment follows when its
+/// animation runs in reverse.
+pub fn Easing.reversed(e: Easing) -> Easing {
+    match e {
+        .Linear => .Linear
+        .Ease => .Bezier { x1: 0.75, y1: 0.0, x2: 0.75, y2: 0.9 }
+        .EaseIn => .EaseOut
+        .EaseOut => .EaseIn
+        .EaseInOut => .EaseInOut
+        .Bezier { x1, y1, x2, y2 } => .Bezier { x1: 1.0 - x2, y1: 1.0 - y2, x2: 1.0 - x1, y2: 1.0 - y1 }
+        .Curve { curve, mode } => {
+            let back: EaseMode = match mode { .In => .Out, .Out => .In, .InOut => .InOut }
+            .Curve { curve, mode: back }
+        }
+        .Steps { count, position } => {
+            let back: StepPosition = match position { .JumpStart => .JumpEnd, .JumpEnd => .JumpStart, .JumpNone => .JumpNone, .JumpBoth => .JumpBoth }
+            .Steps { count, position: back }
+        }
+        .Points(points) => {
+            let back: Vec<LinearPoint> = []
+            for i in 0..points.len() {
+                let p = points[points.len() - 1 - i]
+                back.push(LinearPoint { at: 1.0 - p.at, value: 1.0 - p.value })
+            }
+            .Points(move back)
+        }
+    }
+}
+
+/// Whether the numbers of the easing are finite. A timing whose easing is not runs linearly.
+pub fn Easing.is_finite(e: Easing) -> bool {
+    match e {
+        .Bezier { x1, y1, x2, y2 } => finite(x1) && finite(y1) && finite(x2) && finite(y2)
+        .Curve { curve, .. } => match curve {
+            .Poly(n) | .Elastic(n) | .Back(n) => finite(n)
+            _ => true
+        }
+        .Points(points) => {
+            for p in points { if !finite(p.at) || !finite(p.value) { return false } }
+            points.len() > 0
+        }
+        _ => true
+    }
+}
+
+/// `easing` at `count` evenly spaced times, both ends included: the curve, to draw it.
+pub fn sample_easing(easing: Easing, count: u64) -> Vec<f64> {
+    if count == 1 { return [ease(easing, 0.0)] }
+    [ease(easing, i.to_f64() / (count - 1).to_f64()) for i in 0..count]
+}
+
+/// The smallest range that holds the progress of `easing` between its two ends. It reaches past
+/// 0 or 1 for curves that overshoot, and is never too small.
+pub fn easing_span(easing: Easing) -> (f64, f64) {
+    match easing {
+        .Linear | .Ease | .EaseIn | .EaseOut | .EaseInOut | .Steps { .. } => (0.0, 1.0)
+        // A Bezier curve stays within its control points.
+        .Bezier { y1, y2, .. } => (std.f64.min(std.f64.min(y1, y2), 0.0), std.f64.max(std.f64.max(y1, y2), 1.0))
+        .Points(points) => {
+            let lo = 0.0
+            let hi = 1.0
+            for p in points {
+                lo = std.f64.min(lo, p.value)
+                hi = std.f64.max(hi, p.value)
+            }
+            (lo, hi)
+        }
+        .Curve { .. } => {
+            let lo = 0.0
+            let hi = 1.0
+            for v in sample_easing(easing, 65) {
+                if finite(v) {
+                    lo = std.f64.min(lo, v)
+                    hi = std.f64.max(hi, v)
+                }
+            }
+            // A peak between two samples may go a little further.
+            let pad = (hi - lo) * 0.05
+            (if lo < 0.0 { lo - pad } else { lo }, if hi > 1.0 { hi + pad } else { hi })
+        }
+    }
+}
+
+priv fn finite(x: f64) -> bool { std.f64.is_finite(x) }
+
+/// `x` held in `lo` to `hi`, which may be the wrong way round only in that `lo` wins.
+priv fn hold(x: f64, lo: f64, hi: f64) -> f64 { if x < lo || hi < lo { lo } else if x > hi { hi } else { x } }
+
+priv fn steps(wanted: u64, position: StepPosition, t: f64) -> f64 {
+    let least: u64 = if position == .JumpNone { 2 } else { 1 }
+    let count = (if wanted < least { least } else { wanted }).to_f64()
+    let jumps = match position { .JumpStart | .JumpEnd => count, .JumpNone => count - 1.0, .JumpBoth => count + 1.0 }
+    let step = std.f64.floor(t * count)
+    if position == .JumpStart || position == .JumpBoth { step += 1.0 }
+    if t >= 0.0 && step < 0.0 { step = 0.0 }
+    if t <= 1.0 && step > jumps { step = jumps }
+    step / jumps
+}
+
+priv fn curve_in(curve: Curve, t: f64) -> f64 {
+    match curve {
+        .Quad => t * t
+        .Cubic => t * t * t
+        .Poly(n) => std.f64.pow(t, n)
+        .Sin => 1.0 - std.f64.cos(t * std.f64.HALF_PI)
+        .Circle => 1.0 - std.f64.sqrt(std.f64.max(1.0 - t * t, 0.0))
+        .Exp => std.f64.exp2(10.0 * (t - 1.0))
+        .Elastic(bounciness) => {
+            let c = std.f64.cos(t * std.f64.HALF_PI)
+            1.0 - c * c * c * std.f64.cos(t * bounciness * std.f64.PI)
+        }
+        .Back(s) => t * t * ((s + 1.0) * t - s)
+        .Bounce => {
+            if t < 1.0 / 2.75 { return 7.5625 * t * t }
+            if t < 2.0 / 2.75 { return arc(t - 1.5 / 2.75, 0.75) }
+            if t < 2.5 / 2.75 { return arc(t - 2.25 / 2.75, 0.9375) }
+            arc(t - 2.625 / 2.75, 0.984375)
+        }
+    }
+}
+
+priv fn arc(t: f64, base: f64) -> f64 { 7.5625 * t * t + base }
+
+priv fn bezier_at(a: f64, b: f64, t: f64) -> f64 {
+    let u = 1.0 - t
+    3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+}
+
+/// Solves the curve's x for `p` and gives its y there.
+priv fn cubic_bezier(ax: f64, y1: f64, bx: f64, y2: f64, p: f64) -> f64 {
+    let x1 = hold(ax, 0.0, 1.0)
+    let x2 = hold(bx, 0.0, 1.0)
+    let t = p
+    for _ in 0..8 {
+        let off = bezier_at(x1, x2, t) - p
+        if std.f64.abs(off) < 1e-9 { return bezier_at(y1, y2, t) }
+        let u = 1.0 - t
+        let slope = 3.0 * u * u * x1 + 6.0 * u * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2)
+        if std.f64.abs(slope) < 1e-6 { break }
+        t = hold(t - off / slope, 0.0, 1.0)
+    }
+    // Too flat for Newton's method: halve the interval instead.
+    let lo = 0.0
+    let hi = 1.0
+    t = p
+    for _ in 0..48 {
+        let x = bezier_at(x1, x2, t)
+        if std.f64.abs(x - p) < 1e-9 { break }
+        if x < p { lo = t } else { hi = t }
+        t = (lo + hi) / 2.0
+    }
+    bezier_at(y1, y2, t)
+}
+
+priv fn through_points(points: Vec<LinearPoint>, t: f64) -> f64 {
+    let n = points.len()
+    if n == 0 { return t }
+    if n == 1 { return points[0].value }
+    // The last point at or before `t`, short of the last one: past the ends the line goes on.
+    let i: u64 = 0
+    for k in 0..n - 1 { if points[k].at <= t { i = k } }
+    let a = points[i]
+    let b = points[i + 1]
+    if b.at == a.at { return b.value }
+    a.value + (b.value - a.value) * (t - a.at) / (b.at - a.at)
+}

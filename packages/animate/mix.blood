@@ -1,0 +1,218 @@
+// Ported from nsh crates/nsh-core/src/{transition,effects}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Values between two values. `t` is 0 at `a` and 1 at `b`, and may pass either: what cannot be
+/// negative or more than whole is held there.
+namespace animate
+
+pub fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+/// Mixes in premultiplied alpha, as CSS does, so that nothing passes through black on its way to
+/// or from transparent.
+pub fn mix_color(a: style.Color, b: style.Color, t: f64) -> style.Color {
+    if a == b { return a }
+    let at = hold(t, 0.0, 1.0)
+    let from = channel(a, 0)
+    let to = channel(b, 0)
+    let alpha = mix(from, to, at)
+    if alpha <= 0.0 { return style.Color.clear() }
+    let out = byte(alpha)
+    for shift in 1..4 { out = out | (byte(mix(channel(a, shift) * from, channel(b, shift) * to, at) / alpha) << (shift * 8).to_u32()) }
+    style.rgba(out)
+}
+
+/// The channel `i` bytes up, from 0 to 1.
+priv fn channel(c: style.Color, i: u64) -> f64 { ((c.rgba >> (i * 8).to_u32()) & 0xff).to_f64() / 255.0 }
+priv fn byte(x: f64) -> u32 { hold(std.f64.round(x * 255.0), 0.0, 255.0).to_u32() }
+
+pub fn mix_point(a: layout.Point, b: layout.Point, t: f64) -> layout.Point { layout.Point { x: mix(a.x, b.x, t), y: mix(a.y, b.y, t) } }
+
+/// Never smaller than nothing.
+pub fn mix_size(a: layout.Size, b: layout.Size, t: f64) -> layout.Size { layout.Size { w: positive(mix(a.w, b.w, t)), h: positive(mix(a.h, b.h, t)) } }
+
+/// Never smaller than nothing.
+pub fn mix_rect(a: layout.Rect, b: layout.Rect, t: f64) -> layout.Rect {
+    layout.Rect { x: mix(a.x, b.x, t), y: mix(a.y, b.y, t), w: positive(mix(a.w, b.w, t)), h: positive(mix(a.h, b.h, t)) }
+}
+
+/// Points with points and fractions with fractions. `.None` for others, whose sizes only the
+/// layout knows: animate the frames that it gives instead, as `Live.move_frame` does.
+pub fn mix_length(a: layout.Length, b: layout.Length, t: f64) -> Option<layout.Length> {
+    match a {
+        .Px(x) => if b is .Px(y) { .Some(.Px(mix(x, y, t))) } else { .None }
+        .Percent(x) => if b is .Percent(y) { .Some(.Percent(mix(x, y, t))) } else { .None }
+        .Auto => if b is .Auto { .Some(.Auto) } else { .None }
+    }
+}
+
+/// `.None` if a side does not mix.
+pub fn mix_edges(a: layout.Edges, b: layout.Edges, t: f64) -> Option<layout.Edges> {
+    .Some(layout.Edges {
+        top: mix_length(a.top, b.top, t)?
+        right: mix_length(a.right, b.right, t)?
+        bottom: mix_length(a.bottom, b.bottom, t)?
+        left: mix_length(a.left, b.left, t)?
+    })
+}
+
+pub fn mix_corners(a: style.Corners, b: style.Corners, t: f64) -> style.Corners {
+    style.Corners { tl: positive(mix(a.tl, b.tl, t)), tr: positive(mix(a.tr, b.tr, t)), br: positive(mix(a.br, b.br, t)), bl: positive(mix(a.bl, b.bl, t)) }
+}
+
+/// Part by part, so that a turn of 360 degrees goes all the way round. The origin is that of `b`
+/// from the start.
+pub fn mix_transform(a: style.Transform, b: style.Transform, t: f64) -> style.Transform {
+    style.Transform {
+        x: mix(a.x, b.x, t)
+        y: mix(a.y, b.y, t)
+        scale_x: mix(a.scale_x, b.scale_x, t)
+        scale_y: mix(a.scale_y, b.scale_y, t)
+        rotate: mix(a.rotate, b.rotate, t)
+        skew_x: mix(a.skew_x, b.skew_x, t)
+        skew_y: mix(a.skew_y, b.skew_y, t)
+        origin_x: b.origin_x
+        origin_y: b.origin_y
+    }
+}
+
+/// `.None` between a shadow inside and one outside.
+pub fn mix_shadow(a: style.Shadow, b: style.Shadow, t: f64) -> Option<style.Shadow> {
+    if a.inset != b.inset { return .None }
+    .Some(style.Shadow {
+        x: mix(a.x, b.x, t)
+        y: mix(a.y, b.y, t)
+        blur: positive(mix(a.blur, b.blur, t))
+        spread: mix(a.spread, b.spread, t)
+        color: mix_color(a.color, b.color, t)
+        inset: a.inset
+    })
+}
+
+/// Shadow by shadow. The shorter list is filled up with shadows that cannot be seen. `.None` if a
+/// pair does not mix.
+pub fn mix_shadows(a: Vec<style.Shadow>, b: Vec<style.Shadow>, t: f64) -> Option<Vec<style.Shadow>> {
+    let out: Vec<style.Shadow> = []
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let from = if i < a.len() { a[i] } else { unseen(b[i]) }
+        let to = if i < b.len() { b[i] } else { unseen(a[i]) }
+        out.push(mix_shadow(from, to, t)?)
+    }
+    .Some(move out)
+}
+
+priv fn unseen(s: style.Shadow) -> style.Shadow { style.Shadow { color: style.Color.clear(), inset: s.inset } }
+
+/// Stop by stop. `.None` unless both are of one kind and have as many stops, as in CSS.
+pub fn mix_gradient(a: style.Gradient, b: style.Gradient, t: f64) -> Option<style.Gradient> {
+    if a.repeating != b.repeating || a.stops.len() != b.stops.len() { return .None }
+    let kind = mix_kind(a.kind, b.kind, t)?
+    let stops: Vec<style.Stop> = []
+    for i in 0..a.stops.len() { stops.push(style.Stop { color: mix_color(a.stops[i].color, b.stops[i].color, t), at: mix(a.stops[i].at, b.stops[i].at, t) }) }
+    .Some(style.Gradient { kind, stops: move stops, repeating: a.repeating })
+}
+
+priv fn mix_kind(a: style.GradientKind, b: style.GradientKind, t: f64) -> Option<style.GradientKind> {
+    if a is .Linear { angle: from } && b is .Linear { angle: to } { return .Some(.Linear { angle: mix(from, to, t) }) }
+    if a is .Radial { x: ax, y: ay, circle: ac } && b is .Radial { x: bx, y: by, circle: bc } && ac == bc {
+        return .Some(.Radial { x: mix(ax, bx, t), y: mix(ay, by, t), circle: ac })
+    }
+    if a is .Conic { x: ax, y: ay, from: af } && b is .Conic { x: bx, y: by, from: bf } {
+        return .Some(.Conic { x: mix(ax, bx, t), y: mix(ay, by, t), from: mix(af, bf, t) })
+    }
+    .None
+}
+
+/// Layer by layer. `.None` if one does not mix, or to and from none at all.
+pub fn mix_gradients(a: Vec<style.Gradient>, b: Vec<style.Gradient>, t: f64) -> Option<Vec<style.Gradient>> {
+    if a.len() == 0 || a.len() != b.len() { return .None }
+    let out: Vec<style.Gradient> = []
+    for i in 0..a.len() { out.push(mix_gradient(a[i], b[i], t)?) }
+    .Some(move out)
+}
+
+priv fn positive(x: f64) -> f64 { std.f64.max(x, 0.0) }
+
+/// Groups of a look beside those that `style` names, for `style.Transition.props`. A transition
+/// of everything takes in the first two.
+/// Corner radii and the width of the outline.
+pub const TRANSITION_SHAPE: u32 = 32
+/// The blur over the whole box.
+pub const TRANSITION_BLUR: u32 = 64
+/// Background gradients. CSS changes these at once, so they have to be asked for.
+pub const TRANSITION_GRADIENTS: u32 = 256
+
+priv fn has(props: u32, group: u32) -> bool { (props & group) != 0 }
+
+priv fn same_corners(a: style.Corners, b: style.Corners) -> bool { a.tl == b.tl && a.tr == b.tr && a.br == b.br && a.bl == b.bl }
+
+priv fn same_transform(a: style.Transform, b: style.Transform) -> bool {
+    a.x == b.x && a.y == b.y && a.scale_x == b.scale_x && a.scale_y == b.scale_y && a.rotate == b.rotate && a.skew_x == b.skew_x && a.skew_y == b.skew_y
+}
+
+priv fn same_shadows(a: Vec<style.Shadow>, b: Vec<style.Shadow>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let p = a[i]
+        let q = b[i]
+        if p.x != q.x || p.y != q.y || p.blur != q.blur || p.spread != q.spread || p.color != q.color || p.inset != q.inset { return false }
+    }
+    true
+}
+
+priv fn same_kind(a: style.GradientKind, b: style.GradientKind) -> bool {
+    match a {
+        .Linear { angle } => b is .Linear { angle: to } && angle == to
+        .Radial { x, y, circle } => b is .Radial { x: bx, y: by, circle: bc } && x == bx && y == by && circle == bc
+        .Conic { x, y, from } => b is .Conic { x: bx, y: by, from: bf } && x == bx && y == by && from == bf
+    }
+}
+
+priv fn same_gradients(a: Vec<style.Gradient>, b: Vec<style.Gradient>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].repeating != b[i].repeating || a[i].stops.len() != b[i].stops.len() || !same_kind(a[i].kind, b[i].kind) { return false }
+        for k in 0..a[i].stops.len() { if a[i].stops[k].color != b[i].stops[k].color || a[i].stops[k].at != b[i].stops[k].at { return false } }
+    }
+    true
+}
+
+priv fn same_colors(a: style.Look, b: style.Look) -> bool {
+    a.bg == b.bg && a.border_top == b.border_top && a.border_right == b.border_right && a.border_bottom == b.border_bottom && a.border_left == b.border_left && a.outline.color == b.outline.color
+}
+
+/// Whether two looks differ in one of the groups `props` in a way that has values in between.
+pub fn look_differs(a: style.Look, b: style.Look, props: u32) -> bool {
+    if has(props, style.TRANSITION_COLORS) && !same_colors(a, b) { return true }
+    if has(props, style.TRANSITION_OPACITY) && a.opacity != b.opacity { return true }
+    if has(props, style.TRANSITION_TRANSFORM) && !same_transform(a.transform, b.transform) { return true }
+    if has(props, style.TRANSITION_SHADOW) && !same_shadows(a.shadows, b.shadows) && mix_shadows(a.shadows, b.shadows, 0.0).is_some() { return true }
+    if has(props, TRANSITION_SHAPE) && (!same_corners(a.radius, b.radius) || a.outline.width != b.outline.width) { return true }
+    if has(props, TRANSITION_BLUR) && a.blur != b.blur { return true }
+    has(props, TRANSITION_GRADIENTS) && !same_gradients(a.gradients, b.gradients) && mix_gradients(a.gradients, b.gradients, 0.0).is_some()
+}
+
+/// `b` with the groups `props` in between: what has no values in between is that of `b`.
+pub fn mix_look(a: style.Look, b: style.Look, props: u32, t: f64) -> style.Look {
+    let out = b.clone()
+    if has(props, style.TRANSITION_COLORS) {
+        out.bg = mix_color(a.bg, b.bg, t)
+        out.border_top = mix_color(a.border_top, b.border_top, t)
+        out.border_right = mix_color(a.border_right, b.border_right, t)
+        out.border_bottom = mix_color(a.border_bottom, b.border_bottom, t)
+        out.border_left = mix_color(a.border_left, b.border_left, t)
+        out.outline.color = mix_color(a.outline.color, b.outline.color, t)
+    }
+    if has(props, style.TRANSITION_OPACITY) { out.opacity = hold(mix(a.opacity, b.opacity, t), 0.0, 1.0) }
+    if has(props, style.TRANSITION_TRANSFORM) { out.transform = mix_transform(a.transform, b.transform, t) }
+    if has(props, style.TRANSITION_SHADOW) && !same_shadows(a.shadows, b.shadows) {
+        if mix_shadows(a.shadows, b.shadows, t) is .Some(shadows) { out.shadows = shadows.clone() }
+    }
+    if has(props, TRANSITION_SHAPE) {
+        out.radius = mix_corners(a.radius, b.radius, t)
+        out.outline.width = positive(mix(a.outline.width, b.outline.width, t))
+    }
+    if has(props, TRANSITION_BLUR) { out.blur = positive(mix(a.blur, b.blur, t)) }
+    if has(props, TRANSITION_GRADIENTS) {
+        if mix_gradients(a.gradients, b.gradients, t) is .Some(gradients) { out.gradients = gradients.clone() }
+    }
+    move out
+}

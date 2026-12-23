@@ -1,0 +1,364 @@
+// Ported from nsh crates/nsh-core/src/animation/graph.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace animate
+
+/// An animator with values at 0.
+priv fn values(keys: Vec<u64>) -> Animator {
+    let a = animator()
+    for key in keys { a.add(key, 0.0) }
+    move a
+}
+
+/// A straight way to `to`.
+priv fn timing(to: f64, ms: f64) -> Driver { .Timing { to, ms, easing: .Linear } }
+
+/// A straight way over a second that needs at most `hz`.
+priv fn capped(hz: Option<f64>) -> Driver { .Timing { to: 1.0, ms: 1000.0, easing: .Linear, frame_rate: hz } }
+
+/// What ended: `v` for a value and `t` for a timeline, then its id, then `+` or `-` for one that
+/// was interrupted.
+priv fn told(ended: Vec<Ended>) -> str {
+    let out = ""
+    for e in ended {
+        if out.len() > 0 { out.push(" ") }
+        out.push(if e.timeline { "t" } else { "v" })
+        out.push("${e.id}")
+        out.push(if e.finished { "+" } else { "-" })
+    }
+    move out
+}
+
+/// Ticks at 60 Hz from `from` to `to`.
+priv fn run_frames(mut a: Animator, from: f64, to: f64) -> Vec<Ended> {
+    let out: Vec<Ended> = []
+    let now = from
+    while now <= to + 1e-6 {
+        out.append_copy(a.tick(now).ended)
+        now += 1000.0 / 60.0
+    }
+    move out
+}
+
+/// Ticks only at the deadlines from `from`, as while nothing is drawn: when that was, and what
+/// ended there.
+priv fn run_deadlines(mut a: Animator, from: f64) -> Vec<(f64, str)> {
+    let out: Vec<(f64, str)> = []
+    let now = from
+    for _ in 0..100 {
+        let ended = a.tick(now).ended
+        out.push((now, told(ended)))
+        let .Some(next) = a.deadline(now) else { return move out }
+        now = std.f64.max(next, now)
+    }
+    move out
+}
+
+priv fn plus(mut a: Animator, key: u64, x: u64, y: Operand) { a.math(key, .Add, .Of(x), y) }
+
+test "values that follow others change with them" {
+    let a = values([1])
+    a.map(2, 1, Range.clamped(numbers([0.0, 100.0], [1.0, 0.0])))
+    a.math(3, .Mul, .Of(1), .Const(-1.0))
+    assert a.start(1, timing(100.0, 100.0))
+    assert a.animating()
+    assert !a.tick(0.0).changed
+    assert a.tick(50.0).changed
+    assert near(a.number(2), 0.5, 1e-9)
+    assert near(a.number(3), -50.0, 1e-9)
+    assert told(a.tick(200.0).ended) == "v1+"
+    assert !a.animating()
+    assert a.number(1) == 100.0 && a.number(3) == -100.0
+    // Only a plain value is moved.
+    assert !a.start(2, timing(1.0, 1.0)) && !a.start(99, timing(1.0, 1.0))
+}
+
+test "values that share an input follow every change" {
+    let a = values([])
+    a.add(1, 1.0)
+    plus(mut a, 3, 1, .Of(1))
+    plus(mut a, 5, 3, .Const(1.0))
+    plus(mut a, 7, 3, .Const(2.0))
+    plus(mut a, 9, 5, .Of(7))
+    assert a.number(9) == 7.0 && a.number(5) == 3.0
+    a.set(1, 2.0)
+    assert a.number(9) == 11.0
+    let _ = a.start(1, timing(4.0, 1000.0))
+    let _ = a.tick(0.0)
+    let _ = a.tick(500.0)
+    assert a.number(3) == 6.0 && a.number(9) == 15.0
+    plus(mut a, 11, 9, .Const(1.0))
+    assert a.number(11) == 16.0
+}
+
+test "a long chain is followed to its end" {
+    let a = values([0])
+    for k in 1..2001 { plus(mut a, k, k - 1, .Const(1.0)) }
+    a.set(0, 5.0)
+    assert a.number(2000) == 2005.0
+}
+
+test "a value that is read may come later and go again" {
+    let a = values([])
+    plus(mut a, 3, 1, .Const(2.0))
+    plus(mut a, 5, 3, .Const(10.0))
+    assert a.number(5) == 12.0
+    a.add(1, 4.0)
+    assert a.number(5) == 16.0
+    a.remove(1)
+    assert a.number(5) == 12.0
+    a.add(1, 9.0)
+    assert a.number(5) == 21.0
+    // Another in the place of 3 no longer reads 1.
+    a.add(7, 100.0)
+    plus(mut a, 3, 7, .Const(1.0))
+    assert a.number(5) == 111.0
+    a.set(1, 50.0)
+    assert a.number(5) == 111.0
+    assert a.has(5) && !a.has(4) && a.get(4) == .None
+}
+
+test "values that read each other come to an end" {
+    let a = values([])
+    plus(mut a, 1, 1, .Const(1.0))
+    assert a.number(1) == 1.0
+    plus(mut a, 30, 31, .Const(1.0))
+    plus(mut a, 31, 30, .Const(1.0))
+    let x = a.number(30)
+    let y = a.number(31)
+    assert (x == 1.0 && y == 2.0) || (x == 2.0 && y == 1.0)
+    // And the same again after a change around them.
+    a.add(2, 1.0)
+    assert a.number(30) == x
+}
+
+test "a removed value takes nothing from the one added after it" {
+    let a = values([])
+    a.add(1, 5.0)
+    plus(mut a, 3, 1, .Const(1.0))
+    assert a.number(3) == 6.0
+    a.remove(1)
+    a.add(5, 100.0)
+    assert a.number(3) == 1.0 && a.number(5) == 100.0
+    // Many come and go while few are there.
+    for i in 0..2000 {
+        let k = 10 + i * 2
+        a.add(k, i.to_f64())
+        plus(mut a, k + 1, k, .Of(5))
+        assert a.number(k + 1) == i.to_f64() + 100.0
+        if i >= 4 {
+            a.remove(k - 7)
+            a.remove(k - 8)
+        }
+    }
+    assert a.nodes.len() == 10 && a.readers.len() == 6
+    assert a.number(3) == 1.0 && a.number(5) == 100.0 && !a.has(12)
+}
+
+test "a mapped value takes other outputs" {
+    let a = values([])
+    a.add(1, 1.0)
+    a.map(2, 1, colors([0.0, 1.0], [style.rgb(0), style.rgb(0xff0000)]))
+    assert a.set_output(2, .Colors([style.rgb(0), style.rgb(0x00ff00)]))
+    assert a.color(2) == style.rgb(0x00ff00)
+    // Another number of outputs than of inputs is refused.
+    assert !a.set_output(2, .Colors([style.rgb(0xffffff)]))
+    assert !a.set_output(1, .Numbers([1.0]))
+    assert a.color(2) == style.rgb(0x00ff00)
+    assert a.number(2) == 0.0 && a.color(1).is_clear()
+}
+
+test "offsets lie on top of a value" {
+    let a = values([1])
+    a.math(2, .Mul, .Of(1), .Const(2.0))
+    a.set(1, 10.0)
+    a.set_offset(1, 5.0)
+    assert a.number(1) == 15.0 && a.number(2) == 30.0
+    // A drag that starts from 0, on top of where the value was.
+    a.extract_offset(1)
+    assert a.number(1) == 15.0
+    a.set(1, 3.0)
+    assert a.number(1) == 18.0
+    a.flatten_offset(1)
+    assert a.number(1) == 18.0 && a.number(2) == 36.0
+    a.set(1, 1.0)
+    assert a.number(1) == 1.0
+    // An animation goes on below it.
+    let _ = a.start(1, timing(11.0, 100.0))
+    let _ = a.tick(0.0)
+    a.set_offset(1, 100.0)
+    let _ = a.tick(50.0)
+    assert a.number(1) == 106.0
+}
+
+test "arithmetic without surprises" {
+    let a = values([1])
+    a.math(2, .Mod, .Of(1), .Const(360.0))
+    a.math(3, .Div, .Const(6.0), .Of(1))
+    a.math(4, .Sub, .Of(1), .Const(1.0))
+    a.math(5, .Mod, .Const(7.0), .Of(1))
+    assert a.number(3) == 0.0 && a.number(5) == 0.0
+    a.set(1, -30.0)
+    assert a.number(2) == 330.0 && a.number(3) == -0.2 && a.number(4) == -31.0
+}
+
+test "an interruption is told, and velocity is kept" {
+    let a = values([1])
+    let swing = Spring { stiffness: 100.0, damping: 10.0 }
+    let _ = a.start(1, .Spring { to: 100.0, spring: swing })
+    let _ = a.tick(0.0)
+    let _ = a.tick(100.0)
+    let speed = a.velocity(1)
+    let before = a.number(1)
+    assert speed > 0.0
+    let _ = a.start(1, .Spring { to: 0.0, spring: swing })
+    assert told(a.take_ended()) == "v1-"
+    // Sent back, it goes on for a moment.
+    let _ = a.tick(110.0)
+    assert a.number(1) > before
+    // A finger takes hold.
+    a.set(1, 42.0)
+    assert told(a.take_ended()) == "v1-"
+    assert a.number(1) == 42.0 && a.velocity(1) == 0.0
+    assert !a.animating() && !a.is_moving(1)
+}
+
+test "what was interrupted asks for the frame that tells it" {
+    let a = values([1])
+    let _ = a.start(1, timing(1.0, 100.0))
+    a.stop(1)
+    assert a.animating() && a.finishing()
+    let t = a.tick(5.0)
+    assert told(t.ended) == "v1-" && !t.changed
+    assert !a.animating() && a.deadline(5.0) == .None
+}
+
+/// Ten frames of a spring to 100.
+priv fn trace(retargeted: bool) -> Vec<f64> {
+    let a = values([1])
+    let out: Vec<f64> = []
+    for frame in 0..10 {
+        if frame == 0 || retargeted { let _ = a.start(1, .Spring { to: 100.0 }) }
+        let _ = a.tick(frame.to_f64() * 1000.0 / 60.0)
+        out.push(a.number(1))
+    }
+    move out
+}
+
+test "a spring sent elsewhere on every frame keeps moving" {
+    let steady = trace(false)
+    let again = trace(true)
+    assert steady[9] > 20.0
+    for i in 0..10 { assert near(steady[i], again[i], 0.5) }
+}
+
+test "the highest frame rate wins" {
+    let a = values([1, 2, 3, 4, 5])
+    assert a.frame_rate() == .None
+    let _ = a.start(1, capped(.Some(30.0)))
+    assert a.frame_rate() == .Some(30.0)
+    let _ = a.start(2, capped(.Some(60.0)))
+    assert a.frame_rate() == .Some(60.0)
+    // One without a rate wants the highest of the screen.
+    let _ = a.start(3, capped(.None))
+    assert a.frame_rate() == .None
+    a.stop(3)
+    a.stop(2)
+    assert a.frame_rate() == .Some(30.0)
+    let _ = a.start(2, capped(.Some(0.0)))
+    assert a.frame_rate() == .None
+    a.stop(2)
+    // A timeline asks for the highest of its steps, through its delays too.
+    let t = Timeline.forever(sequence([run(4, capped(.Some(24.0))), delay(500.0), run(5, capped(.Some(12.0)))]))
+    assert t.frame_rate() == .Some(24.0)
+    a.stop(1)
+    a.play(9, t)
+    assert a.frame_rate() == .Some(24.0)
+    let _ = a.start(1, capped(.Some(30.0)))
+    assert a.frame_rate() == .Some(30.0)
+    assert parallel([run(4, capped(.Some(24.0))), run(5, capped(.None))]).frame_rate() == .None
+    assert delay(100.0).frame_rate() == .None
+}
+
+test "deadlines end animations on time without frames" {
+    let a = values([1, 2, 3])
+    let _ = a.start(1, timing(100.0, 250.0))
+    a.play(5, sequence([run(2, timing(100.0, 100.0)), delay(50.0), run(2, timing(0.0, 100.0))]))
+    // One that turns for ever has no deadline.
+    a.play(7, Timeline.forever(run(3, timing(360.0, 1000.0))))
+    // Not started yet: now.
+    assert a.deadline(9000.0) == .Some(9000.0 + PAST_MS)
+    let ticks = run_deadlines(mut a, 9000.0)
+    let text = ""
+    for t in ticks { if t.1 != "" { text.push("${(t.0 - 9000.0).to_u64()}: ${t.1}. ") } }
+    assert text == "251: v1+ t5+. "
+    // The start, the end of the first step, that of the delay, and the last.
+    assert ticks.len() <= 5
+    assert a.number(1) == 100.0 && a.number(2) == 0.0
+    assert a.animating() && !a.finishing()
+}
+
+test "a spring is looked at until it settles" {
+    let a = values([1])
+    let _ = a.start(1, .Spring { to: 100.0, spring: Spring { stiffness: 100.0, damping: 10.0 } })
+    let ticks = run_deadlines(mut a, 50.0)
+    let last = ticks[ticks.len() - 1]
+    assert last.1 == "v1+" && last.0 - 50.0 < 3000.0
+    for i in 2..ticks.len() { assert near(ticks[i].0 - ticks[i - 1].0, CHECK_MS + PAST_MS, 1e-6) }
+    assert a.number(1) == 100.0
+}
+
+test "a frame that is held up after the first does not skip the start" {
+    let a = values([1])
+    let _ = a.start(1, timing(100.0, 300.0))
+    let _ = a.tick_frame(1000.0)
+    assert a.number(1) == 0.0
+    let _ = a.tick_frame(1200.0)
+    let one = 100.0 / 300.0 * 1000.0 / 60.0
+    assert near(a.number(1), one, 1e-6)
+    // Only the first may be late.
+    let _ = a.tick_frame(1400.0)
+    assert near(a.number(1), one + 200.0 / 3.0, 1e-6)
+    let from = 1200.0 - 1000.0 / 60.0
+    assert told(a.tick_frame(from + 299.9).ended) == ""
+    assert told(a.tick_frame(from + 300.001).ended) == "v1+"
+}
+
+test "a deadline after the first step keeps the real time" {
+    let a = values([1])
+    let _ = a.start(1, timing(100.0, 300.0))
+    let _ = a.tick_frame(1000.0)
+    let _ = a.tick(1200.0)
+    assert near(a.number(1), 200.0 / 3.0, 1e-6)
+    let _ = a.tick_frame(1250.0)
+    assert near(a.number(1), 250.0 / 3.0, 1e-6)
+    // Little late is not held up, nor is the pace of a capped rate.
+    let b = values([1, 2])
+    let _ = b.start(1, timing(100.0, 300.0))
+    let _ = b.tick_frame(1000.0)
+    let _ = b.tick_frame(1040.0)
+    assert near(b.number(1), 40.0 / 3.0, 1e-6)
+    let _ = b.start(2, .Timing { to: 100.0, ms: 1000.0, easing: .Linear, frame_rate: .Some(10.0) })
+    let _ = b.tick_frame(2000.0)
+    let _ = b.tick_frame(2100.0)
+    assert near(b.number(2), 10.0, 1e-6)
+}
+
+test "a first frame that is held up moves a timeline and its steps together" {
+    let a = values([1])
+    a.play(5, sequence([delay(100.0), run(1, timing(100.0, 100.0))]))
+    let _ = a.tick_frame(1000.0)
+    assert told(a.tick_frame(1300.0).ended) == ""
+    assert a.number(1) == 0.0
+    let from = 1300.0 - 1000.0 / 60.0
+    let _ = a.tick_frame(from + 150.0)
+    assert near(a.number(1), 50.0, 0.5)
+    assert told(a.tick_frame(from + 200.001).ended) == "t5+"
+}
+
+test "adding a value where one moves ends its animation" {
+    let a = values([3])
+    let _ = a.start(3, timing(5.0, 500.0))
+    a.add(3, 1.0)
+    assert !a.is_moving(3)
+    assert told(a.take_ended()) == "v3-"
+    assert !a.animating() && a.number(3) == 1.0
+}

@@ -119,3 +119,7 @@ On a Mac, start with `scripts/check.sh`, then look at the layout of `tasks`.
 - Blood doesn't run `pkg-config`, so GTK's header folders are listed in `native/package.blood` for
   Debian, Ubuntu and Arch. Fedora's are under `/usr/lib64`, which Blood 0.0.20 refuses.
 - Blood is an early pre-release and changes quickly. The workspace pins 0.0.20.
+
+## License
+
+[MIT](LICENSE)

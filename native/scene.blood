@@ -136,6 +136,7 @@ priv fn sides(e: layout.Edges, of: f64) -> Sides {
 /// Lays out the page and then each overlay, which may be tied to anything laid out before it.
 priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>) needs { Gauge } {
     let env = s.mem.env
+    let spots: Map<u64, Spot> = Map.new()
     let window = layout.Size { w: env.width, h: env.height }
     let seen: Map<u64, layout.Rect> = Map.new()
     // Overlays are declared among the nodes of the page. Give each its own list.
@@ -181,10 +182,25 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>) needs { Gauge } {
         }
         let placed = provide { Measured(kept, s.sizes) } { layout.solve(items, window) }
         let skip: u64 = if anchor.is_some() { 1 } else { 0 }
-        if anchor is .Some(a) && !(a.side == .Center && a.to == 0 && !a.at_point && fills(items[1].style)) {
-            let at = anchor_at(a, on, placed[1].frame, window)
-            placed[1].frame.x = at.x
-            placed[1].frame.y = at.y
+        if anchor is .Some(a) && a.side == .Center {
+            if a.to != 0 || a.at_point || !fills(items[1].style) {
+                let around = if a.to == 0 && !a.at_point { layout.Rect { w: window.w, h: window.h } } else { on }
+                placed[1].frame.x = around.x + (around.w - placed[1].frame.w) / 2.0
+                placed[1].frame.y = around.y + (around.h - placed[1].frame.h) / 2.0
+            }
+        } else if anchor is .Some(a) {
+            let own = layout.Size { w: placed[1].frame.w, h: placed[1].frame.h }
+            let p = place_beside(a, on, own, env)
+            if p.frame.w < own.w || p.frame.h < own.h {
+                // Once more, for its content to scroll in the room there is.
+                if p.frame.w < own.w { items[1].style.max_width = .Px(p.frame.w) }
+                if p.frame.h < own.h { items[1].style.max_height = .Px(p.frame.h) }
+                placed = provide { Measured(kept, s.sizes) } { layout.solve(items, window) }
+            }
+            p.frame = snap(p.frame, env.scale)
+            placed[1].frame.x = p.frame.x
+            placed[1].frame.y = p.frame.y
+            spots.insert(kept[1].id, Spot { placed: p, anchor: on })
         }
         for k in skip..kept.len() {
             let i = part[k - skip]
@@ -203,6 +219,7 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>) needs { Gauge } {
         }
     }
     s.mem.bounds = move seen
+    s.mem.spots = move spots
 }
 
 priv fn fills(s: layout.Style) -> bool { s.width is .Percent(_) && s.height is .Percent(_) }
@@ -226,41 +243,18 @@ priv fn snap(r: layout.Rect, scale: f64) -> layout.Rect {
     layout.Rect { x, y, w: ((r.x + r.w) * scale).round() / scale - x, h: ((r.y + r.h) * scale).round() / scale - y }
 }
 
-/// Places an overlay of the size of `own` next to `on`: on the wanted side, on the other one if
-/// there is more room, and moved along the edge until it fits.
-priv fn anchor_at(a: Anchor, on: layout.Rect, own: layout.Rect, window: layout.Size) -> layout.Point {
-    if a.side == .Center {
-        let w = if a.to == 0 { layout.Rect { w: window.w, h: window.h } } else { on }
-        return layout.Point { x: w.x + (w.w - own.w) / 2.0, y: w.y + (w.h - own.h) / 2.0 }
-    }
-    let above = on.y - a.gap - a.margin
-    let below = window.h - on.y - on.h - a.gap - a.margin
-    let before = on.x - a.gap - a.margin
-    let behind = window.w - on.x - on.w - a.gap - a.margin
-    let side = match a.side {
-        .Top => if above < own.h && below > above { Side.Bottom } else { Side.Top }
-        .Bottom => if below < own.h && above > below { Side.Top } else { Side.Bottom }
-        .Left => if before < own.w && behind > before { Side.Right } else { Side.Left }
-        .Right => if behind < own.w && before > behind { Side.Left } else { Side.Right }
-        .Center => Side.Center
-    }
-    let along_x = match a.align { .Start => on.x, .Center => on.x + (on.w - own.w) / 2.0, .End => on.x + on.w - own.w }
-    let along_y = match a.align { .Start => on.y, .Center => on.y + (on.h - own.h) / 2.0, .End => on.y + on.h - own.h }
-    match side {
-        .Top => layout.Point { x: within(along_x, own.w, window.w, a.margin), y: on.y - a.gap - own.h }
-        .Bottom | .Center => layout.Point { x: within(along_x, own.w, window.w, a.margin), y: on.y + on.h + a.gap }
-        .Left => layout.Point { x: on.x - a.gap - own.w, y: within(along_y, own.h, window.h, a.margin) }
-        .Right => layout.Point { x: on.x + on.w + a.gap, y: within(along_y, own.h, window.h, a.margin) }
-    }
+/// Places an overlay of the size `own` beside `on`, clear of the window's edges and of what the system
+/// keeps of them.
+priv fn place_beside(a: Anchor, on: layout.Rect, own: layout.Size, env: Env) -> placement.Placed {
+    let side: placement.Side = match a.side { .Top => .Top, .Bottom | .Center => .Bottom, .Left => .Left, .Right => .Right }
+    let align: placement.Align = match a.align { .Start => .Start, .Center => .Center, .End => .End }
+    let o = placement.Options { side, align, offset: a.gap, align_offset: a.along, margin: .Some(a.margin), flip: a.flip, rtl: env.rtl }
+    let safe = placement.Insets { top: env.insets.top, right: env.insets.right, bottom: env.insets.bottom, left: env.insets.left }
+    let area = o.area(layout.Size { w: env.width, h: env.height }, placement.Margins { safe, keyboard: env.insets.keyboard })
+    if a.fit { placement.place_fitted(on, own, area, o) } else { placement.place(on, own, area, o) }
 }
 
-priv fn within(x: f64, size: f64, room: f64, margin: f64) -> f64 {
-    let y = x
-    if y + size > room - margin { y = room - margin - size }
-    if y < margin { margin } else { y }
-}
-
-/// How often a view is drawn at most until it fits the sizes it asked for. Two are enough unless
+/// How often a view is drawn at most until it fits the sizes and places it asked for. Two are enough unless
 /// something inside such a view asks as well.
 priv const PASSES: u64 = 3
 
@@ -275,6 +269,7 @@ priv fn Scene.declare<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut Vi
     s.mem.wants_frame = false
     s.mem.wake_at = .None
     s.mem.measured.clear()
+    s.mem.told.clear()
     let v = View.new<Msg>(std.mem.replace(mut s.mem, Memory.new()), .None, [])
     draw(state, mut v)
     let (nodes, mem, sent) = View.finish(move v)
@@ -319,6 +314,12 @@ pub fn Scene.is_inside(s: Scene, id: u64, around: u64) -> bool {
         if at == around { return true }
         at = match s.find(at) { .Some(i) => s.nodes[i].owner, .None => 0 }
     }
+    false
+}
+
+/// Whether an open overlay is tied to something inside the scrolling node `id`.
+priv fn Scene.moves_overlay(s: Scene, id: u64) -> bool {
+    for n in s.nodes { if n.anchor is .Some(a) && a.to != 0 && s.is_inside(a.to, id) { return true } }
     false
 }
 
@@ -426,7 +427,7 @@ pub fn Scene.send<S, Msg: Storable>(
     s.mem.note(event)
     s.mirror(event)
     // Most scrolling is the platform's business alone.
-    if event.input is .Scroll(_) && !s.mem.follows_scroll(event.id) { return Update { ops: [], commands: [] } }
+    if event.input is .Scroll(_) && !s.mem.follows_scroll(event.id) && !s.moves_overlay(event.id) { return Update { ops: [], commands: [] } }
     let path: Vec<u64> = []
     let at = s.find(event.id)
     while at is .Some(i) {

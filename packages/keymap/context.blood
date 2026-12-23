@@ -1,0 +1,225 @@
+// Ported from nsh crates/nsh-core/src/actions.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace keymap
+
+/// What one view says about itself to the keymap: names (`Editor`, `read_only`) and values (`mode`
+/// is `single_line`). A binding's [[Predicate]] is tested against it.
+@derive(Eq, Default)
+pub struct KeyContext {
+    pub names: Vec<str> = []
+    pub values: Vec<ContextValue> = []
+}
+
+/// One value of a [[KeyContext]].
+@derive(Eq)
+pub struct ContextValue { pub key: str, pub value: str }
+
+/// A context with one name.
+pub fn KeyContext.new(name: str) -> KeyContext { KeyContext { names: [name.clone()] } }
+
+/// The context with another name.
+pub fn KeyContext.named(move context: KeyContext, name: str) -> KeyContext {
+    context.names.push(name.clone())
+    context
+}
+
+/// The context with a value. A key given twice has the last value.
+pub fn KeyContext.with(move context: KeyContext, key: str, value: str) -> KeyContext {
+    context.values.push(ContextValue { key: key.clone(), value: value.clone() })
+    context
+}
+
+/// Reads names and `key=value` pairs with spaces between them: `Editor mode=single_line`.
+pub fn KeyContext.parse(text: str) -> KeyContext fails { Error } {
+    let context = KeyContext {}
+    for part in text.split(" ") {
+        if part.is_empty() { continue }
+        let end = part.find_byte_in(0, part.len, '=')
+        let name: view str = part[0..end]
+        let value: view str = part[(if end < part.len { end + 1 } else { end })..part.len]
+        if !is_word(name) || end < part.len && !is_word(value) {
+            fail Error {
+                message: "${std.text.fmt_quoted(text)} is not a key context: ${std.text.fmt_quoted(part)} is neither a name nor key=value",
+            }
+        }
+        if end < part.len {
+            context.values.push(ContextValue { key: name.to_owned(), value: value.to_owned() })
+        } else {
+            context.names.push(name.to_owned())
+        }
+    }
+    context
+}
+
+/// Whether it has the name, or a value of that key.
+pub fn KeyContext.has(context: KeyContext, name: str) -> bool {
+    context.names.contains(name) || context.value(name) is .Some(_)
+}
+
+/// The value of `key`.
+pub fn KeyContext.value(context: KeyContext, key: str) -> Option<str> {
+    let at = context.values.len()
+    while at > 0 {
+        at -= 1
+        if context.values[at].key == key { return .Some(context.values[at].value.clone()) }
+    }
+    .None
+}
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+
+/// Whether `text` is a name or a value: ASCII letters, digits, `_` and `-`.
+priv fn is_word(text: str) -> bool { !text.is_empty() && text.skip_bytes(0, is_word_byte) == text.len }
+
+/// Where a binding applies, said of one [[KeyContext]]: `Editor`, `Editor && !read_only`,
+/// `mode == single_line`, `(Tabs || Select) && mode != multiple`.
+@derive(Eq)
+pub enum Predicate {
+    /// The context has the name, or a value of that key.
+    Has { name: str }
+    Equal { key: str, value: str }
+    /// It has another value of the key, or none.
+    NotEqual { key: str, value: str }
+    Not { inner: Box<Predicate> }
+    And { left: Box<Predicate>, right: Box<Predicate> }
+    Or { left: Box<Predicate>, right: Box<Predicate> }
+}
+
+/// Whether the predicate is true of `context`.
+pub fn Predicate.holds(predicate: Predicate, context: KeyContext) -> bool {
+    match predicate {
+        .Has { name } => context.has(name),
+        .Equal { key, value } => context.value(key) == Option.Some(value.clone()),
+        .NotEqual { key, value } => context.value(key) != Option.Some(value.clone()),
+        .Not { inner } => !inner.view().holds(context),
+        .And { left, right } => left.view().holds(context) && right.view().holds(context),
+        .Or { left, right } => left.view().holds(context) || right.view().holds(context),
+    }
+}
+
+/// The predicate as [[Predicate.parse]] reads it, with no more parentheses than it needs.
+impl std.Show for Predicate {
+    fn show(predicate: Self, mut s: str) {
+        match predicate {
+            .Has { name } => s.push(name),
+            .Equal { key, value } => s.push("$key == $value"),
+            .NotEqual { key, value } => s.push("$key != $value"),
+            .Not { inner } => {
+                s.push("!")
+                // `!mode == a` reads as what it means, but not at a glance.
+                let compares = inner.view() is .Equal { .. } || inner.view() is .NotEqual { .. }
+                show_operand(inner.view(), if compares { 4 } else { 3 }, mut s)
+            },
+            .And { left, right } => {
+                show_operand(left.view(), 2, mut s)
+                s.push(" && ")
+                show_operand(right.view(), 3, mut s)
+            },
+            .Or { left, right } => {
+                show_operand(left.view(), 1, mut s)
+                s.push(" || ")
+                show_operand(right.view(), 2, mut s)
+            },
+        }
+    }
+}
+
+/// Shows `predicate`, in parentheses when it binds less tightly than `needed`: 1 for `||`, 2 for
+/// `&&`, 3 for `!` and comparisons, 4 for a name.
+priv fn show_operand(predicate: Predicate, needed: u8, mut s: str) {
+    let binds: u8 = match predicate {
+        .Or { .. } => 1,
+        .And { .. } => 2,
+        .Not { .. } | .Equal { .. } | .NotEqual { .. } => 3,
+        .Has { .. } => 4,
+    }
+    if binds < needed { s.push("(") }
+    std.Show.show(predicate, mut s)
+    if binds < needed { s.push(")") }
+}
+
+/// Reads a predicate. `!` binds tighter than `&&`, and `&&` tighter than `||`.
+pub fn Predicate.parse(text: str) -> Predicate fails { Error } {
+    let reader = PredicateReader { text: text.clone(), at: 0, depth: 0 }
+    let predicate = reader.either()?
+    reader.skip_spaces()
+    if reader.at < text.len { fail reader.wrong("unexpected text after the predicate") }
+    predicate
+}
+
+priv struct PredicateReader { text: str, at: u64, depth: u64 }
+
+/// Parentheses and `!` nest at most this deep, so that no text can exhaust the stack.
+const MAX_PREDICATE_DEPTH: u64 = 64
+
+priv fn PredicateReader.skip_spaces(mut r: PredicateReader) {
+    r.at = r.text.skip_bytes(r.at, std.text.is_ascii_space)
+}
+
+/// Takes `token` when it comes next.
+priv fn PredicateReader.eat(mut r: PredicateReader, token: str) -> bool {
+    r.skip_spaces()
+    if !r.text.matches_at(r.at, token) { return false }
+    r.at += token.len
+    true
+}
+
+/// Takes the name or value that comes next; empty when none does.
+priv fn PredicateReader.word(mut r: PredicateReader) -> str {
+    r.skip_spaces()
+    let start = r.at
+    r.at = r.text.skip_bytes(start, is_word_byte)
+    let word: view str = r.text[start..r.at]
+    word.to_owned()
+}
+
+/// The error at this place: `why`, or the character here when no predicate has it.
+priv fn PredicateReader.wrong(r: PredicateReader, why: str) -> Error {
+    let quoted = std.text.fmt_quoted(r.text)
+    let known: Vec<str> = ["(", ")", "!", "&&", "||", "=="]
+    let expected = r.at >= r.text.len || is_word_byte(r.text.byte(r.at))
+    for token in known { expected = expected || r.text.matches_at(r.at, token) }
+    if expected { return Error { message: "$quoted is not a context predicate: $why" } }
+    let rest: view str = r.text[r.at..r.text.len]
+    let unexpected = ""
+    for c in rest.chars() {
+        unexpected = std.text.from_scalar(c)
+        break
+    }
+    Error { message: "$quoted is not a context predicate: unexpected '$unexpected'" }
+}
+
+priv fn PredicateReader.either(mut r: PredicateReader) -> Predicate fails { Error } {
+    let left = r.both()?
+    while r.eat("||") { left = Predicate.Or { left: Box.new(left), right: Box.new(r.both()?) } }
+    left
+}
+
+priv fn PredicateReader.both(mut r: PredicateReader) -> Predicate fails { Error } {
+    let left = r.one()?
+    while r.eat("&&") { left = Predicate.And { left: Box.new(left), right: Box.new(r.one()?) } }
+    left
+}
+
+priv fn PredicateReader.one(mut r: PredicateReader) -> Predicate fails { Error } {
+    if r.depth == MAX_PREDICATE_DEPTH { fail r.wrong("nested too deep") }
+    r.depth += 1
+    let read = r.operand()?
+    r.depth -= 1
+    read
+}
+
+priv fn PredicateReader.operand(mut r: PredicateReader) -> Predicate fails { Error } {
+    if r.eat("!") { return .Not { inner: Box.new(r.one()?) } }
+    if r.eat("(") {
+        let inner = r.either()?
+        if !r.eat(")") { fail r.wrong("missing )") }
+        return inner
+    }
+    let name = r.word()
+    if name.is_empty() { fail r.wrong("expected a name") }
+    let equal = r.eat("==")
+    if !equal && !r.eat("!=") { return .Has { name } }
+    let value = r.word()
+    if value.is_empty() { fail r.wrong("expected a value after == or !=") }
+    if equal { .Equal { key: name, value } } else { .NotEqual { key: name, value } }
+}

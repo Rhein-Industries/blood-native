@@ -1,0 +1,159 @@
+namespace keymap
+
+/// Keystrokes that begin a chord, held back until the next key says what they were. A window keeps
+/// one, passes it to [[Keymap.press]], and shows `strokes` while they wait if it likes.
+@derive(Eq, Default)
+pub struct PendingKeys {
+    pub strokes: Vec<Keystroke> = []
+    /// When to call [[Keymap.expire]], on the clock of `now_ms`.
+    pub deadline_ms: u64 = 0
+    /// The last key of a chord that ran, until another is pressed: held down, it does nothing.
+    pub ended: Option<Keystroke> = .None
+}
+
+/// Whether a chord has begun.
+pub fn PendingKeys.waiting(pending: PendingKeys) -> bool { !pending.strokes.is_empty() }
+
+/// Forgets the keystrokes held back and gives them: the focus moved, or a dialog opened, and they
+/// are not the new view's.
+pub fn PendingKeys.cancel(mut pending: PendingKeys) -> Vec<Keystroke> {
+    std.mem.take(mut pending.strokes)
+}
+
+/// One thing that pressing a key came to.
+@derive(Eq)
+pub enum KeyStep {
+    /// These keys run the action. When no view does it, the last of them passes after all.
+    Run { action: Action, chord: Chord }
+    /// The keymap has nothing for this keystroke: it does what it does without a keymap.
+    Pass { stroke: Keystroke }
+    /// The key goes no further and nothing happens: it may begin a chord, or it is held down and
+    /// what it ran runs once.
+    Hold
+}
+
+/// What pressing `stroke` comes to, given the keystrokes held back before it.
+///
+/// The last step is about this key. Steps before it are about keys held back, now that it is clear
+/// no chord came of them, in the order they were pressed: a host that wants them typed types them
+/// first.
+///
+/// `chain` is the focus chain, the focused view's own context first; an empty one when it has none.
+/// Besides what [[Keymap.resolve]] says of contexts, the view with the focus keeps its own keys:
+///
+/// * while text is edited, a key the field uses ([[Keystroke.edits_field]]) reaches only the
+///   field's own context; the others reach the contexts around it, and the root's bindings when no
+///   text field would want them either ([[Keystroke.edits_text]], which counts Escape and Return);
+/// * on a focused control, Return and Space reach only the control's own context, and otherwise
+///   press it.
+///
+/// Keys that begin a chord wait for the rest of it, unless they also run something in a context
+/// further in, or bound later: the chord then never gets its turn. A key held down does not begin a
+/// chord, and does not run the root's actions again; it does run those of a context, as Down in a
+/// list.
+///
+/// Of `focus`, `editing`, `multiline` and `control` are used; the window is the caller's, which has
+/// one [[PendingKeys]] for each.
+pub fn Keymap.press(map: Keymap, mut pending: PendingKeys, stroke: Keystroke, chain: [KeyContext], focus: KeyFocus, now_ms: u64, repeat: bool = false) -> Vec<KeyStep> {
+    let steps: Vec<KeyStep> = []
+    if repeat {
+        // A key of a chord is still down.
+        let began = pending.waiting() && pending.strokes[pending.strokes.len() - 1] == stroke
+        if began || pending.ended == Option.Some(stroke) { return [.Hold] }
+    } else {
+        pending.ended = .None
+    }
+    // The timer may be late.
+    if pending.waiting() && now_ms >= pending.deadline_ms { steps = map.expire(mut pending, chain, focus, now_ms) }
+    let strokes = pending.cancel()
+    strokes.push(stroke)
+    while !strokes.is_empty() {
+        let found: Look = if map.suspended { .Nothing } else { map.look(strokes.view_of(), chain, focus) }
+        match found {
+            .Runs { index } => {
+                let binding: view ActionBinding = map.bindings[index]
+                let again = repeat && binding.context is .None
+                if strokes.len() > 1 { pending.ended = .Some(stroke) }
+                if !again && binding.action is .Some(action) {
+                    steps.push(.Run { action: action.clone(), chord: Chord { strokes: strokes.clone() } })
+                } else {
+                    steps.push(.Hold)
+                }
+                return steps
+            },
+            .Begins { runs_too } => {
+                steps.push(.Hold)
+                if !repeat {
+                    pending.deadline_ms = now_ms + (if runs_too { map.short_wait_ms } else { map.long_wait_ms })
+                    pending.strokes = strokes.clone()
+                }
+                return steps
+            },
+            .Nothing => map.give_back(mut strokes, chain, focus, mut steps),
+        }
+    }
+    steps
+}
+
+/// What the keystrokes held back come to, when no more came in time: call it at
+/// [[PendingKeys]]'s `deadline_ms`. Before that it does nothing.
+pub fn Keymap.expire(map: Keymap, mut pending: PendingKeys, chain: [KeyContext], focus: KeyFocus, now_ms: u64) -> Vec<KeyStep> {
+    let steps: Vec<KeyStep> = []
+    if now_ms < pending.deadline_ms { return steps }
+    let strokes = pending.cancel()
+    while !strokes.is_empty() { map.give_back(mut strokes, chain, focus, mut steps) }
+    steps
+}
+
+/// Takes from `strokes` the first that run something without the rest, as many as do. When none does,
+/// or nothing may run, the first alone passes.
+priv fn Keymap.give_back(map: Keymap, mut strokes: Vec<Keystroke>, chain: [KeyContext], focus: KeyFocus, mut steps: Vec<KeyStep>) {
+    let taken: u64 = if map.suspended { 0 } else { strokes.len() }
+    let step: KeyStep = .Pass { stroke: strokes[0] }
+    while taken > 0 {
+        let first = strokes.view_of()[0..taken]
+        if map.runs_now(first, chain, focus) is .Some(place) && map.bindings[place.index].action is .Some(action) {
+            step = .Run { action: action.clone(), chord: Chord { strokes: first.to_vec() } }
+            break
+        }
+        taken -= 1
+    }
+    if taken == 0 { taken = 1 }
+    steps.push(step)
+    let rest: Vec<Keystroke> = []
+    for i in taken..strokes.len() { rest.push(strokes[i]) }
+    strokes = rest
+}
+
+/// What keystrokes are to the keymap.
+@derive(Copy)
+priv enum Look {
+    Nothing
+    /// The binding at `index` runs, and no chord is waited for.
+    Runs { index: u64 }
+    /// A chord begins with them. `runs_too`: they run something by themselves as well.
+    Begins { runs_too: bool }
+}
+
+priv fn Keymap.look(map: Keymap, strokes: [Keystroke], chain: [KeyContext], focus: KeyFocus) -> Look {
+    let runs = map.runs_now(strokes, chain, focus)
+    for binding in map.bindings {
+        if binding.chord.strokes.len() <= strokes.len || !binding.chord.starts_with(strokes) { continue }
+        let whole = binding.chord.strokes.view_of()
+        let .Some(chord) = map.runs_now(whole, chain, focus) else { continue }
+        if runs is .Some(short) && decides_over(short, chord) { continue }
+        return .Begins { runs_too: runs is .Some(_) }
+    }
+    if runs is .Some(place) { .Runs { index: place.index } } else { .Nothing }
+}
+
+/// The binding that these keystrokes run now, if one does: the one that decides, unless it unbinds
+/// them, among those the view with the focus leaves them to.
+priv fn Keymap.runs_now(map: Keymap, strokes: [Keystroke], chain: [KeyContext], focus: KeyFocus) -> Option<Place> {
+    let first = strokes[0]
+    let own = focus.editing && first.edits_field(focus.multiline) || focus.control && !focus.editing && first.presses_control()
+    // Contexts are asked up to this depth; the root's is the chain's length.
+    let reach = if own { 1 } else if focus.editing && first.edits_text() { chain.len } else { chain.len + 1 }
+    let .Some(place) = deciding(map, strokes, chain, if own && chain.len == 0 { 0 } else { reach }) else { return .None }
+    if map.bindings[place.index].action is .None { .None } else { .Some(place) }
+}

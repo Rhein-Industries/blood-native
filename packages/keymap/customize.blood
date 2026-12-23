@@ -1,0 +1,171 @@
+namespace keymap
+
+/// How a chord stands to another one that the keymap has.
+@derive(Copy, Eq, Show)
+pub enum Clash {
+    /// It is the same.
+    Same
+    /// The other one begins with it: it now waits before it runs, or takes the other's turn.
+    Shorter
+    /// It begins with the other one, which now waits, or which runs before this one is complete.
+    Longer
+}
+
+/// Something the keymap has that a new chord would meet with.
+@derive(Eq)
+pub struct KeyConflict {
+    pub clash: Clash
+    /// What is bound now.
+    pub binding: ActionBinding
+    /// Both are for the same context, so one takes the place of the other. Otherwise both stay, and
+    /// where both apply the context further in decides.
+    pub same_context: bool
+}
+
+/// What the keymap binds, for a settings page: each binding with an action that no later one of the
+/// same keys and context has replaced or unbound.
+pub fn Keymap.active_bindings(map: Keymap) -> Vec<ActionBinding> {
+    let found: Vec<ActionBinding> = []
+    for i in 0..map.bindings.len() {
+        if is_active(map, i) { found.push(map.bindings[i].clone()) }
+    }
+    found
+}
+
+priv fn runs_action(binding: ActionBinding, action: Action) -> bool {
+    if binding.action is .Some(runs) { runs == action } else { false }
+}
+
+priv fn has_chord(binding: ActionBinding, chord: Option<Chord>) -> bool {
+    if chord is .Some(keys) { binding.chord == keys } else { false }
+}
+
+priv fn is_active(map: Keymap, index: u64) -> bool {
+    let binding: view ActionBinding = map.bindings[index]
+    if binding.action is .None { return false }
+    last_of(map, binding.chord, binding.context) is .Some(last) && last == index
+}
+
+/// The last binding of the chord for exactly this context.
+priv fn last_of(map: Keymap, chord: Chord, context: Option<Predicate>) -> Option<u64> {
+    let at = map.bindings.len()
+    while at > 0 {
+        at -= 1
+        if map.bindings[at].chord == chord && map.bindings[at].context == context { return .Some(at) }
+    }
+    .None
+}
+
+/// What `chord` would meet with if `action` had it in `context`: a settings page says so before it
+/// calls [[Keymap.rebind]]. Those of the same context come first.
+pub fn Keymap.conflicts(map: Keymap, chord: Chord, action: Action, context: Option<str> = .None) -> Vec<KeyConflict> fails { Error } {
+    let applies = read_context(context)?
+    let same: Vec<KeyConflict> = []
+    let others: Vec<KeyConflict> = []
+    for i in 0..map.bindings.len() {
+        let binding = map.bindings[i].clone()
+        let clash: Clash = if binding.chord == chord {
+            .Same
+        } else if binding.chord.starts_with(chord.strokes.view_of()) {
+            .Shorter
+        } else if chord.starts_with(binding.chord.strokes.view_of()) {
+            .Longer
+        } else {
+            continue
+        }
+        if !is_active(map, i) || runs_action(binding, action) { continue }
+        let conflict = KeyConflict { clash, same_context: binding.context == applies, binding }
+        if conflict.same_context { same.push(conflict) } else { others.push(conflict) }
+    }
+    for conflict in others { same.push(conflict.clone()) }
+    same
+}
+
+/// Makes `chord` the user's only keys for `action` in `context`: the ones it has there now, the
+/// platform's too, no longer run it. What had the chord in that context loses it. Without a chord
+/// the action has no keys there.
+///
+/// Fails when the system keeps one of the keystrokes for itself ([[Keystroke.reserved]]).
+pub fn Keymap.rebind(mut map: Keymap, action: Action, chord: Option<Chord>, context: Option<str> = .None) fails { Error } {
+    if chord is .Some(keys) && keys.reserved(map.os) is .Some(why) {
+        fail Error { message: "\"$keys\" cannot be bound: $why" }
+    }
+    let applies = read_context(context)?
+    // The user's earlier choices for the action, or for the chord, are over.
+    let kept: Vec<ActionBinding> = []
+    for binding in map.bindings {
+        let replaced = binding.origin == .User && binding.context == applies
+            && (runs_action(binding, action) || has_chord(binding, chord))
+        if !replaced { kept.push(binding.clone()) }
+    }
+    map.bindings = kept
+    // What the app and the platform still give it.
+    let active = map.active_bindings()
+    let has_it = false
+    for binding in active {
+        if binding.context != applies || !runs_action(binding, action) { continue }
+        if has_chord(binding, chord) { has_it = true; continue }
+        map.bindings.push(ActionBinding { chord: binding.chord.clone(), context: applies.clone(), origin: .User })
+    }
+    if !has_it && chord is .Some(keys) {
+        map.bindings.push(ActionBinding { chord: keys.clone(), context: applies, action: .Some(action.clone()), origin: .User })
+    }
+}
+
+/// Gives `action` back the keys it has in `context` without the user, unless the user gave them to
+/// another action.
+pub fn Keymap.reset(mut map: Keymap, action: Action, context: Option<str> = .None) fails { Error } {
+    let applies = read_context(context)?
+    let own: Vec<Chord> = []
+    for binding in map.bindings {
+        if binding.origin != .User && binding.context == applies && runs_action(binding, action) { own.push(binding.chord.clone()) }
+    }
+    let kept: Vec<ActionBinding> = []
+    for binding in map.bindings {
+        let undone = binding.origin == .User && binding.context == applies
+            && (runs_action(binding, action) || binding.action is .None && own.contains(binding.chord))
+        if !undone { kept.push(binding.clone()) }
+    }
+    map.bindings = kept
+}
+
+/// Forgets every binding of the user's.
+pub fn Keymap.reset_all(mut map: Keymap) { map.bindings.retain(|binding| binding.origin != .User) }
+
+/// The user's bindings as a table that [[Keymap.load_json]] reads, for the app to save. Keys are
+/// written as this platform's: `ctrl` or `cmd`, and not `mod`.
+pub fn Keymap.user_json(map: Keymap) -> str {
+    let sections: Vec<std.json.Value> = []
+    let bindings = std.json.object()
+    let context: Option<Predicate> = .None
+    let any = false
+    for binding in map.bindings {
+        if binding.origin != .User { continue }
+        if any && binding.context != context {
+            sections.push(section_json(context, bindings.finish()))
+            bindings = std.json.object()
+        }
+        context = binding.context.clone()
+        any = true
+        bindings.push("${binding.chord}", action_json(binding.action))
+    }
+    if any { sections.push(section_json(context, bindings.finish())) }
+    std.json.encode_pretty(sections)
+}
+
+priv fn section_json(context: Option<Predicate>, move bindings: std.json.Value) -> std.json.Value {
+    let section = std.json.object()
+    if context is .Some(predicate) { section.push("context", .Str { value: "$predicate" }) }
+    section.push("bindings", bindings)
+    section.finish()
+}
+
+priv fn action_json(action: Option<Action>) -> std.json.Value {
+    let .Some(runs) = action else { return .Null }
+    let name: std.json.Value = .Str { value: runs.name.clone() }
+    let .Some(args) = runs.args else { return name }
+    let items = std.buf.new<std.json.Value>()
+    items.push(name)
+    items.push(args.clone())
+    .List { items }
+}

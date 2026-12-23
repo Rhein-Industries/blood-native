@@ -1,0 +1,141 @@
+// Ported from nsh crates/nsh-core/src/actions.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace keymap
+
+/// The action `keys` run in `map`, by name, or "none". `chain` is contexts as text, the focused
+/// view's first, with commas between them.
+priv fn runs(map: Keymap, keys: str, chain: str) -> str fails { Error } {
+    let chord = Chord.parse(keys, map.os, map.apple)?
+    let contexts = chain_of(chain)?
+    if map.resolve_chord(chord.strokes.view_of(), contexts.view_of()) is .Some(action) { action.name } else { "none" }
+}
+
+priv fn chain_of(chain: str) -> Vec<KeyContext> fails { Error } {
+    let contexts: Vec<KeyContext> = []
+    if chain.is_empty() { return contexts }
+    for text in chain.split(",") { contexts.push(KeyContext.parse(text)?) }
+    contexts
+}
+
+/// What `load_json` says is wrong with `text`.
+priv fn table_error(text: str) -> str {
+    let map = Keymap.empty(.Linux)
+    try {
+        map.load_json(text)?
+        "none"
+    } catch { Error { message } => message }
+}
+
+test "action names" {
+    let right: Vec<str> = ["editor::Rename", "data_table::Copy", "a1::B_2"]
+    for name in right { assert Action.new(name)?.name == name }
+    let wrong: Vec<str> = ["rename", "editor::rename", "::Rename", "editor::", "a::B::C", "edi tor::A", "a:::B", "é::A", "a:B", ""]
+    for name in wrong {
+        let message = try { Action.new(name)?.name } catch { Error { message } => message }
+        assert message.contains("is not an action name: write it as namespace::Name, such as \"editor::Rename\"")
+    }
+    assert Action.new("a::B", .Null)?.args is .None
+}
+
+test "the inner context wins, and the root comes last" {
+    let map = Keymap.empty(.Linux)
+    map.load_json(r#"[
+        { "bindings": { "escape": "workspace::Close", "ctrl+k": "workspace::Search" } },
+        { "context": "Dialog", "bindings": { "escape": "overlay::Dismiss" } },
+        { "context": "Select && open", "bindings": { "escape": "select::Close" } }
+    ]"#)?
+    assert runs(map, "escape", "Select open,Dialog")? == "select::Close"
+    assert runs(map, "escape", "Select,Dialog")? == "overlay::Dismiss"
+    assert runs(map, "escape", "")? == "workspace::Close"
+    assert runs(map, "ctrl+k", "Select,Dialog")? == "workspace::Search"
+    // Unbound in an inner context, the key stops there, and not outside.
+    map.bind("escape", .None, .Some("Dialog"))?
+    assert runs(map, "escape", "Dialog")? == "none"
+    assert runs(map, "escape", "")? == "workspace::Close"
+}
+
+test "at one depth the binding loaded last wins" {
+    let map = Keymap.empty(.Linux)
+    map.bind("f2", .Some(Action.new("a::First")?), .Some("Editor"))?
+    map.bind("f2", .Some(Action.new("a::Second")?), .Some("Editor || Tabs"))?
+    assert runs(map, "f2", "Editor")? == "a::Second"
+    assert runs(map, "f2", "Tabs")? == "a::Second"
+    // The first of them still decides where only it applies deeper.
+    assert runs(map, "f2", "Editor,Tabs")? == "a::Second"
+    map.bind("f2", .Some(Action.new("a::Third")?), .Some("Editor"))?
+    assert runs(map, "f2", "Tabs,Editor")? == "a::Second"
+    assert runs(map, "f2", "Editor,Tabs")? == "a::Third"
+}
+
+test "the user's bindings stand over the app's, whenever they were loaded" {
+    let map = Keymap.defaults(.Linux)
+    map.bind("ctrl+shift+p", .Some(Action.new("user::Print")?), .None, .User)?
+    map.load_json(r#"[{ "bindings": { "ctrl+shift+p": "app::Palette", "f9": "app::Late" } }]"#)?
+    assert runs(map, "ctrl+shift+p", "")? == "user::Print"
+    assert runs(map, "f9", "")? == "app::Late"
+    // The table order holds inside one origin, and the context further in still comes first.
+    map.bind("ctrl+shift+p", .None, .None, .User)?
+    assert runs(map, "ctrl+shift+p", "")? == "none"
+    map.bind("ctrl+shift+p", .Some(Action.new("app::Inner")?), .Some("Editor"))?
+    assert runs(map, "ctrl+shift+p", "Editor")? == "app::Inner"
+    let last = map.bindings.len() - 1
+    assert map.bindings[0].origin == .Platform
+    assert map.bindings[last].origin == .User
+    assert map.bindings[last - 2].origin == .App
+}
+
+test "an action's arguments come from the table" {
+    let map = Keymap.empty(.MacOs)
+    map.load_json(r#"[{ "bindings": { "cmd+]": ["editor::Indent", { "levels": 2 }], "cmd+[": ["editor::Outdent", null] } }]"#)?
+    let indent = Action.new("editor::Indent", std.json.Value.parse(r#"{"levels":2}"#)?)?
+    assert map.resolve(mac("cmd+]")?, []) == Option.Some(indent)
+    assert map.resolve(mac("cmd+[")?, []) == Option.Some(Action.new("editor::Outdent")?)
+    assert map.chords_for("editor::Indent", []) == [Chord.of(mac("cmd+]")?)]
+}
+
+test "a table with a mistake changes nothing" {
+    let map = Keymap.empty(.Linux)
+    map.bind("f1", .Some(Action.new("a::B")?))?
+    let failed = try {
+        map.load_json(r#"[{ "bindings": { "f3": "a::B", "nope+x": "a::C" } }]"#)?
+        false
+    } catch { Error { .. } => true }
+    assert failed
+    assert map.chords().len() == 1
+}
+
+test "explains what is wrong with a table" {
+    assert table_error("[{]").starts_with("the keymap is not valid JSON: ")
+    assert table_error(r#"{ "bindings": {} }"#) == "the keymap must be an array of sections"
+    assert table_error("[1]") == "each keymap section must be an object with \"bindings\""
+    assert table_error(r#"[{ "context": "Editor" }]"#) == "each keymap section needs a \"bindings\" object"
+    assert table_error(r#"[{ "bindings": [] }]"#) == "each keymap section needs a \"bindings\" object"
+    assert table_error(r#"[{ "context": 1, "bindings": {} }]"#) == "a section's \"context\" must be a string"
+    assert table_error(r#"[{ "context": "Editor &&", "bindings": {} }]"#).contains("is not a context predicate")
+    assert table_error(r#"[{ "bindings": { "f3": 1 } }]"#) == "the action of \"f3\" must be a name, [name, args] or null"
+    assert table_error(r#"[{ "bindings": { "f3": ["a::B"] } }]"#).contains("must be a name, [name, args] or null")
+    assert table_error(r#"[{ "bindings": { "f3": [1, 2] } }]"#).contains("must be a name, [name, args] or null")
+    assert table_error(r#"[{ "bindings": { "f3": "rename" } }]"#).contains("\"rename\" is not an action name")
+    assert table_error(r#"[{ "bindings": { "f3 f99": "a::B" } }]"#).contains("invalid keystroke \"f99\"")
+    // No context at all, and nothing to bind, are fine.
+    assert table_error(r#"[{ "context": null, "bindings": {} }]"#) == "none"
+}
+
+test "the keys of an action, for a menu" {
+    let map = Keymap.empty(.MacOs)
+    map.load_json(r#"[
+        { "bindings": { "mod+s": "file::Save", "mod+k mod+s": "file::SaveAll", "f5": "file::Save", "mod+k": "a::Search" } },
+        { "context": "Editor", "bindings": { "f5": null, "mod+j": "file::Save" } }
+    ]"#)?
+    let root = map.chords_for("file::Save", [])
+    assert root.len() == 2
+    assert root[0].label(.MacOs) == "⌘S"
+    assert root[1].label(.MacOs) == "F5"
+    let editor = map.chords_for("file::Save", [KeyContext.new("Editor")])
+    assert editor.len() == 2
+    assert editor[1].label(.MacOs) == "⌘J"
+    assert map.label_for("file::Save", []) == Option.Some("⌘S")
+    assert map.label_for("file::Open", []) is .None
+    // `mod+k` was bound after the chord that begins with it, so the chord never gets its turn.
+    assert map.chords_for("file::SaveAll", []).is_empty()
+    assert map.chords().len() == 5
+}

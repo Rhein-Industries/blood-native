@@ -1,4 +1,4 @@
-/// Running an app: `run` joins a `Scene` to a native window.
+/// Running an app: a `Session` is the app between two events, `run` joins one to a native window.
 namespace native
 
 /// Takes out the messages that are due at `now`, earliest first.
@@ -23,11 +23,70 @@ pub fn due<Msg>(mut later: Vec<Later<Msg>>, now: f64) -> Vec<Msg> {
     move out
 }
 
+/// An app between two events: its state, its scene and what is due later. `run` drives one with a
+/// window. Hosts that cannot wait inside a call (a web page, a test) keep one and call `handle`.
+pub struct Session<S, Msg> {
+    pub state: S
+    pub scene: Scene
+    pub later: Vec<Later<Msg>> = []
+    /// Set by the first `.Env`, which brings the size of the window. Nothing is drawn before it.
+    pub ready: bool = false
+    /// Set by a host while a frame it was asked for is still to come.
+    pub framed: bool = false
+}
+
+pub fn Session.new<S, Msg>(move state: S, env: Env) -> Session<S, Msg> {
+    Session { state: move state, scene: Scene.new(env) }
+}
+
+/// Lets the app work off one signal at the time `now`, in milliseconds, along with every message
+/// due by then. Carry out what it returns, `ops` against `scene.nodes`, before the next call.
+pub fn Session.handle<S, Msg: Storable>(
+    mut a: Session<S, Msg>, move signal: Signal, now: f64,
+    draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
+) -> Update needs { Gauge } {
+    let u = Update { ops: [], commands: [] }
+    a.scene.mem.env.now = now
+    match move signal {
+        .Input(event) => if a.ready { u = a.scene.send(move event, mut a.state, draw, on, mut a.later) }
+        .Env(env) => if env.width > 0.0 && env.height > 0.0 {
+            a.ready = true
+            a.scene.mem.env = env
+            u.ops = a.scene.render(a.state, draw)
+        }
+        .Frame => {
+            a.framed = false
+            if a.ready { u.ops = a.scene.render(a.state, draw) }
+        }
+        .Close => u.quit = true
+        .Idle => if a.ready && a.scene.mem.wake_at is .Some(t) && t <= now { u.ops = a.scene.render(a.state, draw) }
+    }
+    u
+}
+
+/// Works off the messages due at `now`, if any. Call it after carrying out what `handle` returned.
+pub fn Session.catch_up<S, Msg: Storable>(
+    mut a: Session<S, Msg>, now: f64, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
+) -> Update needs { Gauge } {
+    a.scene.mem.env.now = now
+    let ripe = due(mut a.later, now)
+    if !a.ready || ripe.len() == 0 { return Update { ops: [], commands: [] } }
+    a.scene.deliver(move ripe, mut a.state, draw, on, mut a.later)
+}
+
 /// How long to wait for events before something else is due, in milliseconds. Negative: for ever.
-priv fn patience<Msg>(s: Scene, later: Vec<Later<Msg>>, now: f64) -> f64 {
-    let until: Option<f64> = s.mem.wake_at
-    for l in later { if until is .Some(t) && t <= l.at { continue } else { until = .Some(l.at) } }
+pub fn Session.patience<S, Msg>(a: Session<S, Msg>, now: f64) -> f64 {
+    if !a.ready { return -1.0 }
+    let until: Option<f64> = a.scene.mem.wake_at
+    for l in a.later { if until is .Some(t) && t <= l.at { continue } else { until = .Some(l.at) } }
     match until { .Some(t) => if t > now { t - now } else { 0.0 }, .None => -1.0 }
+}
+
+/// Whether the host has to be asked for a frame. Says so once for each frame.
+pub fn Session.needs_frame<S, Msg>(mut a: Session<S, Msg>) -> bool {
+    if !a.scene.mem.wants_frame || a.framed { return false }
+    a.framed = true
+    true
 }
 
 /// Opens a window and runs the app until the user closes it or `on` calls `cx.quit()`. Returns `0`,
@@ -39,52 +98,18 @@ pub fn run<S, Msg: Storable>(
     draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
 ) -> u8 needs { Host } {
     if Host.open(title, width, height) == 0 { return 2 }
-    let st = move state
-    let scene = Scene.new(Env { width, height })
-    let later: Vec<Later<Msg>> = []
-    let ready = false
-    let framed = false
+    let a: Session<S, Msg> = Session.new(move state, Env { width, height })
     provide { Gauge.Native } {
         while true {
-            let signal = next_signal(if ready { patience(scene, later, Host.now()) } else { -1.0 })
-            let u = Update { ops: [], commands: [] }
+            let signal = next_signal(a.patience(Host.now()))
             let now = Host.now()
-            match move signal {
-                .Input(event) => {
-                    scene.mem.env.now = now
-                    if ready { u = scene.send(move event, mut st, draw, on, mut later) }
-                }
-                // The first one tells the real size of the window, so nothing is drawn before it.
-                .Env(env) => {
-                    if env.width > 0.0 && env.height > 0.0 {
-                        ready = true
-                        scene.mem.env = env
-                        u.ops = scene.render(st, draw)
-                    }
-                }
-                .Frame => {
-                    framed = false
-                    scene.mem.env.now = now
-                    u.ops = scene.render(st, draw)
-                }
-                .Close => break
-                .Idle => {
-                    scene.mem.env.now = now
-                    if scene.mem.wake_at is .Some(t) && t <= now { u.ops = scene.render(st, draw) }
-                }
-            }
-            show(scene.nodes, u)
+            let u = a.handle(move signal, now, draw, on)
+            show(a.scene.nodes, u)
             if u.quit { break }
-            let ripe = due(mut later, now)
-            if ripe.len() > 0 && ready {
-                let more = scene.deliver(move ripe, mut st, draw, on, mut later)
-                show(scene.nodes, more)
-                if more.quit { break }
-            }
-            if scene.mem.wants_frame && !framed {
-                framed = true
-                Host.want_frame()
-            }
+            let more = a.catch_up(now, draw, on)
+            show(a.scene.nodes, more)
+            if more.quit { break }
+            if a.needs_frame() { Host.want_frame() }
         }
     }
     Host.close()

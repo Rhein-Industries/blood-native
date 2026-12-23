@@ -1,0 +1,343 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/history.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Undo and redo.
+///
+/// Two branches, done and undone, hold the steps that take changes back. Changes made soon after and
+/// next to each other are one event, taken back together. Changes that are not undoable, such as
+/// someone else's, are kept as maps only: steps from before them are moved over them when undone.
+namespace richtext
+
+/// How changes are undone.
+@derive(Copy, Eq, Show) pub struct HistoryOptions {
+    /// How many events are kept.
+    pub depth: u64 = 100
+    /// A change more than this many milliseconds after the last one is an event of its own.
+    pub new_group_delay: u64 = 500
+}
+
+/// How many events over the depth a branch may have before the oldest are dropped, so that they are
+/// not dropped one at a time.
+priv const DEPTH_OVERFLOW: u64 = 20
+
+/// How many items without a step a branch may have before they are taken out.
+priv const MAX_EMPTY_ITEMS: u64 = 500
+
+/// A step's map and, when it can be undone, the step that undoes it. `selection` is there on the
+/// first item of an event: what was selected before it.
+@derive(Eq) priv struct HistoryItem {
+    map: StepMap
+    step: Option<Step> = .None
+    selection: Option<Bookmark> = .None
+    /// How many items back the one that this undoes is.
+    mirror_offset: Option<u64> = .None
+}
+
+@derive(Eq) priv struct Branch { items: Vec<HistoryItem> = [], events: u64 = 0 }
+
+/// What was done and undone, and what says whether the next change belongs to the last one.
+@derive(Eq) pub struct History {
+    priv options: HistoryOptions = HistoryOptions {}
+    priv done: Branch = Branch {}
+    priv undone: Branch = Branch {}
+    /// What the last change touched. None before the first one and where the next is on its own.
+    priv last_ranges: Option<Vec<Range>> = .None
+    priv last_time: Option<u64> = .None
+    priv last_composition: Option<i64> = .None
+    /// After an undo (false) or a redo (true), what is appended to it belongs to it.
+    priv after_travel: Option<bool> = .None
+}
+
+/// What an undo or redo does to the branch it takes its event from: it keeps the first `keep` items
+/// and then has `extra`.
+priv struct Travel { is_redo: bool, keep: u64, extra: Vec<HistoryItem> }
+
+pub fn History.new(options: HistoryOptions = HistoryOptions {}) -> History { History { options } }
+
+/// How many times undo has something to do.
+pub fn History.undo_depth(h: History) -> u64 { h.done.events }
+
+/// How many times redo has something to do.
+pub fn History.redo_depth(h: History) -> u64 { h.undone.events }
+
+/// `next`, a later item, taken into `item`, when their steps can be one and it starts no event.
+priv fn merge_items(item: HistoryItem, next: HistoryItem) -> Option<HistoryItem> {
+    if next.selection is .Some(_) { return .None }
+    let .Some(step) = item.step else { return .None }
+    let .Some(after) = next.step else { return .None }
+    let .Some(merged) = after.merge(step) else { return .None }
+    .Some(HistoryItem { map: merged.map().invert(), step: .Some(merged), selection: item.selection })
+}
+
+/// An event taken off a branch: the steps that undo it, what was selected before it, and what
+/// becomes of the branch.
+priv struct Popped { transform: Transform, selection: Bookmark, keep: u64, extra: Vec<HistoryItem> }
+
+priv fn pop_event(b: Branch, schema: Schema, doc: Node) -> Option<Popped> {
+    if b.events == 0 { return .None }
+    let keep = b.items.len()
+    while keep > 0 && b.items[keep - 1].selection is .None { keep -= 1 }
+    if keep == 0 { return .None }
+    keep -= 1
+    // The maps to move the steps over, once there was an item without a step.
+    let over = Mapping.new()
+    let is_moved = false
+    let map_from: u64 = 0
+    let t = Transform.new(doc.clone())
+    let after: Vec<HistoryItem> = []
+    let before: Vec<HistoryItem> = []
+    let i = b.items.len()
+    while i > keep {
+        i -= 1
+        let item: view HistoryItem = b.items[i]
+        let .Some(step) = item.step else {
+            if !is_moved {
+                over = branch_maps(b, keep, i + 1)
+                map_from = over.len()
+                is_moved = true
+            }
+            map_from = map_from.saturating_sub(1)
+            before.push(item.to_owned())
+            continue
+        }
+        if !is_moved {
+            if (try t.step(schema, step.clone())) is .Err(_) { return .None }
+            continue
+        }
+        before.push(HistoryItem { map: item.map.clone() })
+        let made: Option<StepMap> = .None
+        if step.map_over(over.part(map_from, over.len())) is .Some(moved) && (try t.step(schema, moved.clone())) is .Ok(_) {
+            let map = t.mapping.maps[t.mapping.len() - 1].clone()
+            after.push(HistoryItem { map: map.clone(), mirror_offset: .Some(after.len() + before.len()) })
+            made = .Some(map)
+        }
+        map_from = map_from.saturating_sub(1)
+        if made is .Some(map) { over.append_map(map.clone(), .Some(map_from)) }
+    }
+    let first = b.items[keep].selection ?? return .None
+    let selection = if is_moved { first.map(over.part(map_from, over.len())) } else { first }
+    before.reverse()
+    before.append_move(after)
+    .Some(Popped { transform: t, selection, keep, extra: before })
+}
+
+/// The maps of the items `from` to `to`, with those that undo each other known.
+priv fn branch_maps(b: Branch, from: u64, to: u64) -> Mapping {
+    let out = Mapping.new()
+    for i in from..to {
+        let item: view HistoryItem = b.items[i]
+        let mirror: Option<u64> = match item.mirror_offset { .Some(back) if i >= from + back => .Some(out.len() - back), _ => .None }
+        out.append_map(item.map.clone(), mirror)
+    }
+    out
+}
+
+/// Adds what undoes the steps of `t`, as a new event when there is a selection for it.
+priv fn add_steps(mut b: Branch, t: Transform, selection: Option<Bookmark>, options: HistoryOptions) {
+    if t.steps.len() == 0 { return }
+    if selection is .Some(_) { b.events += 1 }
+    for i in 0..t.steps.len() {
+        let item = HistoryItem { map: t.mapping.maps[i].clone(), step: .Some(t.inverted[i].clone()), selection: if i == 0 { selection } else { .None } }
+        let last = b.items.len()
+        if last > 0 && merge_items(b.items[last - 1], item) is .Some(merged) {
+            b.items[last - 1] = merged.clone()
+        } else {
+            b.items.push(item)
+        }
+    }
+    let over = b.events.saturating_sub(options.depth)
+    if over > DEPTH_OVERFLOW {
+        cut_off_events(mut b.items, over)
+        b.events -= over
+    }
+}
+
+/// Drops the first `count` events.
+priv fn cut_off_events(mut items: Vec<HistoryItem>, count: u64) {
+    let left = count
+    let keep: Vec<HistoryItem> = []
+    let is_kept = false
+    for item in move std.mem.take(mut items) {
+        if !is_kept && item.selection is .Some(_) {
+            if left == 0 { is_kept = true } else { left -= 1 }
+        }
+        if is_kept { keep.push(move item) }
+    }
+    items = move keep
+}
+
+/// Adds the maps of changes that are not undoable.
+priv fn add_maps(mut b: Branch, maps: Vec<StepMap>) {
+    if b.events == 0 { return }
+    for map in maps { b.items.push(HistoryItem { map: map.clone() }) }
+}
+
+/// Puts the last `count` items after changes that they were made again on top of. `t` takes them
+/// back, makes the other changes and makes them again, its mapping saying which is which.
+priv fn rebase_branch(mut b: Branch, t: Transform, count: u64) {
+    if b.events == 0 { return }
+    let start = b.items.len().saturating_sub(count)
+    let old = b.items.slice(start, b.items.len())
+    let moved: Vec<HistoryItem> = []
+    let new_until = t.steps.len()
+    let left = count
+    for item in old {
+        if item.selection is .Some(_) { b.events -= 1 }
+        left -= 1
+        let .Some(at) = t.mapping.get_mirror(left) else { continue }
+        if at >= t.steps.len() { continue }
+        new_until = std.num.min<u64>(new_until, at)
+        if item.step is .None {
+            moved.push(HistoryItem { map: t.mapping.maps[at].clone() })
+            continue
+        }
+        let selection: Option<Bookmark> = match item.selection { .Some(s) => .Some(s.map(t.mapping.part(left + 1, at))), .None => .None }
+        if selection is .Some(_) { b.events += 1 }
+        moved.push(HistoryItem { map: t.mapping.maps[at].clone(), step: .Some(t.inverted[at].clone()), selection })
+    }
+    let before = b.items.len() - moved.len()
+    b.items.truncate(start)
+    for i in count..new_until { b.items.push(HistoryItem { map: t.mapping.maps[i].clone() }) }
+    b.items.append_move(moved)
+    let empty: u64 = 0
+    for item in b.items {
+        if item.step is .None { empty += 1 }
+    }
+    if empty > MAX_EMPTY_ITEMS { compress_branch(mut b, before) }
+}
+
+/// Moves the steps of the first `upto` items over those without a step among them, which go.
+priv fn compress_branch(mut b: Branch, upto: u64) {
+    let remap = branch_maps(b, 0, upto)
+    let map_from = remap.len()
+    let events: u64 = 0
+    let kept: Vec<HistoryItem> = []
+    let i = b.items.len()
+    while i > 0 {
+        i -= 1
+        let item: view HistoryItem = b.items[i]
+        if i >= upto {
+            if item.selection is .Some(_) { events += 1 }
+            kept.push(item.to_owned())
+            continue
+        }
+        let step: Option<Step> = match item.step { .Some(s) => s.map_over(remap.part(map_from, remap.len())), .None => .None }
+        map_from = map_from.saturating_sub(1)
+        let .Some(moved) = step else { continue }
+        remap.append_map(moved.map(), .Some(map_from))
+        let selection: Option<Bookmark> = match item.selection { .Some(s) => .Some(s.map(remap.part(map_from, remap.len()))), .None => .None }
+        if selection is .Some(_) { events += 1 }
+        let new_item = HistoryItem { map: moved.map().invert(), step: .Some(moved.clone()), selection }
+        let last = kept.len()
+        if last > 0 && merge_items(kept[last - 1], new_item) is .Some(merged) {
+            kept[last - 1] = merged.clone()
+        } else {
+            kept.push(new_item)
+        }
+    }
+    kept.reverse()
+    b.items = kept
+    b.events = events
+}
+
+/// Takes a transaction into account that is about to be applied where `before` is selected.
+priv fn record_change(mut h: History, tr: Transaction, before: Selection) {
+    let t: view Transform = tr.transform
+    if tr.travel is .Some(travel) {
+        let options = h.options
+        if travel.is_redo {
+            take_off(mut h.undone, travel)
+            add_steps(mut h.done, t, .Some(before.bookmark()), options)
+        } else {
+            take_off(mut h.done, travel)
+            add_steps(mut h.undone, t, .Some(before.bookmark()), options)
+        }
+        h.last_ranges = .None
+        h.last_time = .None
+        h.last_composition = .None
+        h.after_travel = .Some(travel.is_redo)
+        return
+    }
+    if !tr.is_appended { h.after_travel = .None }
+    if tr.closes_history {
+        h.last_ranges = .None
+        h.last_time = .None
+        h.last_composition = .None
+    }
+    if t.steps.len() == 0 { return }
+    let options = h.options
+    if tr.is_appended && h.after_travel is .Some(is_redo) {
+        if is_redo {
+            add_steps(mut h.done, t, .None, options)
+            h.last_ranges = .Some(touched_ranges(t.mapping.maps))
+        } else {
+            add_steps(mut h.undone, t, .None, options)
+            h.last_ranges = .None
+        }
+        return
+    }
+    if tr.is_undoable {
+        let selection: Option<Bookmark> = if starts_event(h, tr) { .Some(before.bookmark()) } else { .None }
+        add_steps(mut h.done, t, selection, options)
+        h.undone = Branch {}
+        h.last_ranges = if tr.is_appended { moved_ranges(h.last_ranges, t.mapping) } else { .Some(touched_ranges(t.mapping.maps)) }
+        if tr.time is .Some(_) || !tr.is_appended { h.last_time = tr.time }
+        if tr.composition is .Some(_) { h.last_composition = tr.composition }
+        return
+    }
+    if tr.rebased is .Some(count) {
+        rebase_branch(mut h.done, t, count)
+        rebase_branch(mut h.undone, t, count)
+    } else {
+        add_maps(mut h.done, t.mapping.maps)
+        add_maps(mut h.undone, t.mapping.maps)
+    }
+    h.last_ranges = moved_ranges(h.last_ranges, t.mapping)
+}
+
+priv fn take_off(mut b: Branch, travel: Travel) {
+    b.items.truncate(travel.keep)
+    for item in travel.extra { b.items.push(item.clone()) }
+    b.events -= 1
+}
+
+/// Whether a change is undone on its own, not with the one before it.
+priv fn starts_event(h: History, tr: Transaction) -> bool {
+    let .Some(last) = h.last_time else { return !(tr.is_appended && h.done.events > 0) }
+    if tr.is_appended { return false }
+    // Only text that an input method still composes stays together however slowly it comes.
+    if tr.composition is .Some(_) && h.last_composition == tr.composition { return false }
+    let .Some(time) = tr.time else { return true }
+    last + h.options.new_group_delay < time || !is_next_to(tr.transform, h.last_ranges)
+}
+
+/// Whether the first step touches what the last change did.
+priv fn is_next_to(t: Transform, last: Option<Vec<Range>>) -> bool {
+    let .Some(ranges) = last else { return false }
+    for c in t.mapping.maps[0].changes() {
+        for r in ranges {
+            if c.old_start <= r.to && c.old_end >= r.from { return true }
+        }
+    }
+    false
+}
+
+/// The ranges that the last map that changed anything did.
+priv fn touched_ranges(maps: Vec<StepMap>) -> Vec<Range> {
+    let i = maps.len()
+    while i > 0 {
+        i -= 1
+        let changes = maps[i].changes()
+        if changes.len() > 0 { return changes.map({ c => Range { from: c.new_start, to: c.new_end } }) }
+    }
+    []
+}
+
+priv fn moved_ranges(ranges: Option<Vec<Range>>, over: Mapping) -> Option<Vec<Range>> {
+    let .Some(old) = ranges else { return .None }
+    let out: Vec<Range> = []
+    for r in old {
+        let from = over.map(r.from, .After)
+        let to = over.map(r.to, .Before)
+        if from <= to { out.push(Range { from, to }) }
+    }
+    .Some(out)
+}

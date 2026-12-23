@@ -1,0 +1,391 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/transform/{step,replace_step,mark_step,attr_step}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Steps: the small changes everything done to a document is made of. A step can be undone, moved
+/// over other changes and written as ProseMirror's JSON.
+namespace richtext
+
+/// One change to a document.
+@derive(Eq) pub enum Step {
+    /// Replaces what is between two positions with a slice whose open sides fit there. With
+    /// `structure` it fails when there is more than the ends and starts of nodes in between, so that
+    /// a structural change moved over others never takes content with it.
+    Replace { from: u64, to: u64, slice: Slice, structure: bool }
+    /// Replaces what is between two positions with a slice but keeps what is between `gap_from` and
+    /// `gap_to`, which goes in the slice at `insert`.
+    ReplaceAround { from: u64, to: u64, gap_from: u64, gap_to: u64, slice: Slice, insert: u64, structure: bool }
+    /// Gives a mark to all inline content between two positions.
+    AddMark { from: u64, to: u64, mark: Mark }
+    /// Takes a mark from all inline content between two positions.
+    RemoveMark { from: u64, to: u64, mark: Mark }
+    /// Gives a mark to the node at a position.
+    AddNodeMark { pos: u64, mark: Mark }
+    /// Takes a mark from the node at a position.
+    RemoveNodeMark { pos: u64, mark: Mark }
+    /// Sets an attribute of the node at a position.
+    Attr { pos: u64, name: str, value: std.json.Value }
+    /// Sets an attribute of the document itself.
+    DocAttr { name: str, value: std.json.Value }
+}
+
+/// A replacement of what is between two positions.
+pub fn Step.replace(from: u64, to: u64, move slice: Slice) -> Step { .Replace { from, to, slice: move slice, structure: false } }
+
+priv fn step_error(message: str) -> Error { .Step { message: message.clone() } }
+
+/// Makes the change in `doc`. The document is as it was when this fails.
+pub fn Step.apply(s: Step, schema: Schema, mut doc: Node) fails { Error } {
+    match s {
+        .Replace { from, to, slice, structure } => {
+            if structure && content_between(doc, from, to)? { fail step_error("A structural replacement would overwrite content") }
+            doc.replace(schema, from, to, slice)?
+        }
+        .ReplaceAround { from, to, gap_from, gap_to, slice, insert, structure } => {
+            if from > gap_from || gap_from > gap_to || gap_to > to { fail step_error("The kept range is not inside the replaced one") }
+            if structure && (content_between(doc, from, gap_from)? || content_between(doc, gap_to, to)?) {
+                fail step_error("A structural replacement would overwrite content")
+            }
+            let gap = doc.slice(gap_from, gap_to)?
+            if gap.open_start != 0 || gap.open_end != 0 { fail step_error("The kept range is not flat") }
+            let filled = slice.insert_at(schema, insert, gap.content) ?? fail step_error("The kept content does not fit in the slice")
+            doc.replace(schema, from, to, filled)?
+        }
+        .AddMark { from, to, mark } => remark(mut doc, schema, from, to, mark, true)?,
+        .RemoveMark { from, to, mark } => remark(mut doc, schema, from, to, mark, false)?,
+        .AddNodeMark { pos, mark } => {
+            let at = node_path(doc, pos)?
+            let set = mark.add_to_set(schema, at.node.marks)
+            if !at.parent.allows_marks(schema, set) { fail step_error("The node does not take the mark ${mark.kind.name(schema)}") }
+            set_node(mut doc, at.path, 0, .Some(set), .None)
+        }
+        .RemoveNodeMark { pos, mark } => {
+            let at = node_path(doc, pos)?
+            set_node(mut doc, at.path, 0, .Some(mark.remove_from_set(at.node.marks)), .None)
+        }
+        .Attr { pos, name, value } => {
+            let at = node_path(doc, pos)?
+            let attrs = at.node.kind.compute_attrs(schema, at.node.attrs.clone().with(name, value.clone()))?
+            set_node(mut doc, at.path, 0, .None, .Some(attrs))
+        }
+        .DocAttr { name, value } => {
+            doc.attrs = doc.kind.compute_attrs(schema, doc.attrs.clone().with(name, value.clone()))?
+        }
+    }
+}
+
+/// Where the node right after a position is: the indexes down to it, itself and what it is in.
+priv struct NodePath { path: Vec<u64>, node: Node, parent: NodeType }
+
+priv fn node_path(doc: Node, pos: u64) -> NodePath fails { Error } {
+    let p = doc.resolve(pos)?
+    let i = p.index(p.depth)
+    let parent: view Node = p.parent()
+    let node = parent.content.get_view(i) ?? fail step_error("There is no node at $pos")
+    if node.is_text() { fail step_error("There is a text at $pos, not a node") }
+    let path: Vec<u64> = []
+    for d in 0..p.depth + 1 { path.push(p.index(d)) }
+    // Its content is not needed, and copying it would be work for nothing.
+    NodePath { path, node: node.with_content(Fragment.new()), parent: parent.kind }
+}
+
+/// Gives the node at the end of `path` other marks or attributes. Its size stays.
+priv fn set_node(mut n: Node, path: Vec<u64>, level: u64, move marks: Option<Vec<Mark>>, move attrs: Option<Attrs>) {
+    if level < path.len() {
+        set_node(mut n.content.nodes[path[level]], path, level + 1, move marks, move attrs)
+        return
+    }
+    if marks is .Some(m) { n.marks = m.clone() }
+    if attrs is .Some(a) { n.attrs = a.clone() }
+}
+
+priv fn remark(mut doc: Node, schema: Schema, from: u64, to: u64, mark: Mark, add: bool) fails { Error } {
+    if from > to { fail step_error("The range ends before it starts") }
+    let old = doc.slice(from, to)?
+    let start = doc.resolve(from)?
+    let content = remarked(old.content, schema, mark, add, start.node(start.shared_depth(to)).kind)
+    doc.replace(schema, from, to, Slice { content, open_start: old.open_start, open_end: old.open_end })?
+}
+
+priv fn remarked(f: Fragment, schema: Schema, mark: Mark, add: bool, parent: NodeType) -> Fragment {
+    let out: Vec<Node> = Vec.with_capacity(f.nodes.len())
+    for child in f.nodes {
+        let n = if child.content.size > 0 { child.with_content(remarked(child.content, schema, mark, add, child.kind)) } else { child.clone() }
+        if n.is_inline() && !add {
+            n.marks = mark.remove_from_set(n.marks)
+        } else if n.is_inline() && n.is_atom() && parent.allows_mark_type(schema, mark.kind) {
+            n.marks = mark.add_to_set(schema, n.marks)
+        }
+        out.push(move n)
+    }
+    Fragment.of(move out)
+}
+
+/// Whether there is more between two positions than nodes that end and then nodes that start.
+priv fn content_between(doc: Node, from: u64, to: u64) -> bool fails { Error } {
+    if to < from { fail step_error("The range ends before it starts") }
+    let p = doc.resolve(from)?
+    let left = to - from
+    if left > 0 && p.text_offset() > 0 { return true }
+    let depth = p.depth
+    while left > 0 && depth > 0 && p.index_after(depth) == p.node(depth).len() {
+        depth -= 1
+        left -= 1
+    }
+    if left == 0 { return false }
+    let level: view Fragment = p.node(depth).content
+    let i = p.index_after(depth)
+    while left > 0 {
+        if i >= level.nodes.len() || level.nodes[i].is_leaf() { return true }
+        level = level.nodes[i].content
+        i = 0
+        left -= 1
+    }
+    false
+}
+
+/// Where positions go when the step is made.
+pub fn Step.map(s: Step) -> StepMap {
+    match s {
+        .Replace { from, to, slice, .. } => StepMap { ranges: [MapRange { start: from, old: to.saturating_sub(from), new: slice.size() }] },
+        .ReplaceAround { from, to, gap_from, gap_to, slice, insert, .. } => StepMap { ranges: [
+            MapRange { start: from, old: gap_from.saturating_sub(from), new: insert },
+            MapRange { start: gap_to, old: to.saturating_sub(gap_to), new: slice.size().saturating_sub(insert) },
+        ] },
+        _ => StepMap.empty(),
+    }
+}
+
+/// The step that undoes this one. `before` is the document this one is made in, before it is.
+pub fn Step.invert(s: Step, schema: Schema, before: Node) -> Step {
+    match s {
+        .Replace { from, to, slice, .. } => .Replace { from, to: from + slice.size(), slice: before.slice(from, to) ?? Slice.empty(), structure: false },
+        .ReplaceAround { from, to, gap_from, gap_to, slice, insert, structure } => {
+            let gap = gap_to.saturating_sub(gap_from)
+            let old = before.slice(from, to) ?? Slice.empty()
+            let left = gap_from.saturating_sub(from)
+            .ReplaceAround {
+                from,
+                to: from + slice.size() + gap,
+                gap_from: from + insert,
+                gap_to: from + insert + gap,
+                slice: old.remove_between(left, left + gap) ?? Slice.empty(),
+                insert: left,
+                structure,
+            }
+        }
+        .AddMark { from, to, mark } => .RemoveMark { from, to, mark: mark.clone() },
+        .RemoveMark { from, to, mark } => .AddMark { from, to, mark: mark.clone() },
+        .AddNodeMark { pos, mark } => {
+            let .Some(node) = before.node_at(pos) else { return .RemoveNodeMark { pos, mark: mark.clone() } }
+            let set = mark.add_to_set(schema, node.marks)
+            // The mark took the place of another one, or changed nothing.
+            if set.len() == node.marks.len() {
+                for m in node.marks {
+                    if !m.is_in_set(set) { return .AddNodeMark { pos, mark: m.clone() } }
+                }
+                return .AddNodeMark { pos, mark: mark.clone() }
+            }
+            .RemoveNodeMark { pos, mark: mark.clone() }
+        }
+        .RemoveNodeMark { pos, mark } => {
+            let had = match before.node_at(pos) { .Some(n) => mark.is_in_set(n.marks), .None => false }
+            if had { .AddNodeMark { pos, mark: mark.clone() } } else { s.clone() }
+        }
+        .Attr { pos, name, .. } => {
+            let .Some(n) = before.node_at(pos) else { return s.clone() }
+            .Attr { pos, name: name.clone(), value: old_value(n, name) }
+        }
+        .DocAttr { name, .. } => .DocAttr { name: name.clone(), value: old_value(before, name) },
+    }
+}
+
+priv fn old_value(n: Node, name: str) -> std.json.Value {
+    match n.attr(name) { .Some(v) => v.to_owned(), .None => .Null }
+}
+
+/// The step after the changes of `over`. None when they took away what it changes.
+pub fn Step.map_over<M: Mappable>(s: Step, over: M) -> Option<Step> {
+    match s {
+        .Replace { from, to, slice, structure } => {
+            let a = over.map_result(from, .After)
+            let b = over.map_result(to, .Before)
+            if a.deleted_across && b.deleted_across { return .None }
+            .Some(.Replace { from: a.pos, to: std.num.max<u64>(a.pos, b.pos), slice: slice.clone(), structure })
+        }
+        .ReplaceAround { from, to, gap_from, gap_to, slice, insert, structure } => {
+            let a = over.map_result(from, .After)
+            let b = over.map_result(to, .Before)
+            let gap_a = if from == gap_from { a.pos } else { over.map_result(gap_from, .Before).pos }
+            let gap_b = if to == gap_to { b.pos } else { over.map_result(gap_to, .After).pos }
+            if (a.deleted_across && b.deleted_across) || gap_a < a.pos || gap_b > b.pos { return .None }
+            .Some(.ReplaceAround { from: a.pos, to: b.pos, gap_from: gap_a, gap_to: gap_b, slice: slice.clone(), insert, structure })
+        }
+        .AddMark { from, to, mark } => {
+            let a = over.map_result(from, .After)
+            let b = over.map_result(to, .Before)
+            if (a.deleted && b.deleted) || a.pos >= b.pos { return .None }
+            .Some(.AddMark { from: a.pos, to: b.pos, mark: mark.clone() })
+        }
+        .RemoveMark { from, to, mark } => {
+            let a = over.map_result(from, .After)
+            let b = over.map_result(to, .Before)
+            if (a.deleted && b.deleted) || a.pos >= b.pos { return .None }
+            .Some(.RemoveMark { from: a.pos, to: b.pos, mark: mark.clone() })
+        }
+        .AddNodeMark { pos, mark } => {
+            let at = over.map_result(pos, .After)
+            if at.deleted_after { .None } else { .Some(.AddNodeMark { pos: at.pos, mark: mark.clone() }) }
+        }
+        .RemoveNodeMark { pos, mark } => {
+            let at = over.map_result(pos, .After)
+            if at.deleted_after { .None } else { .Some(.RemoveNodeMark { pos: at.pos, mark: mark.clone() }) }
+        }
+        .Attr { pos, name, value } => {
+            let at = over.map_result(pos, .After)
+            if at.deleted_after { .None } else { .Some(.Attr { pos: at.pos, name: name.clone(), value: value.clone() }) }
+        }
+        .DocAttr { .. } => .Some(s.clone()),
+    }
+}
+
+/// One step that does this one and then `next`, when there is one.
+pub fn Step.merge(s: Step, next: Step) -> Option<Step> {
+    match s {
+        .Replace { from, to, slice, structure } => {
+            let .Replace { from: from2, to: to2, slice: slice2, structure: structure2 } = next else { return .None }
+            if structure || structure2 { return .None }
+            if from + slice.size() == from2 && slice.open_end == 0 && slice2.open_start == 0 {
+                return .Some(Step.replace(from, to + to2.saturating_sub(from2), joined_slices(slice, slice2)))
+            }
+            if to2 == from && slice.open_start == 0 && slice2.open_end == 0 {
+                return .Some(Step.replace(from2, to, joined_slices(slice2, slice)))
+            }
+            .None
+        }
+        .AddMark { from, to, mark } => {
+            let .AddMark { from: from2, to: to2, mark: mark2 } = next else { return .None }
+            if mark != mark2 || from > to2 || to < from2 { return .None }
+            .Some(.AddMark { from: std.num.min<u64>(from, from2), to: std.num.max<u64>(to, to2), mark: mark.clone() })
+        }
+        .RemoveMark { from, to, mark } => {
+            let .RemoveMark { from: from2, to: to2, mark: mark2 } = next else { return .None }
+            if mark != mark2 || from > to2 || to < from2 { return .None }
+            .Some(.RemoveMark { from: std.num.min<u64>(from, from2), to: std.num.max<u64>(to, to2), mark: mark.clone() })
+        }
+        _ => .None,
+    }
+}
+
+priv fn joined_slices(a: Slice, b: Slice) -> Slice {
+    if a.size() + b.size() == 0 { return Slice.empty() }
+    let content = a.content.clone()
+    content.append(b.content.clone())
+    Slice { content, open_start: a.open_start, open_end: b.open_end }
+}
+
+priv fn step_name(s: Step) -> str {
+    match s {
+        .Replace { .. } => "replace",
+        .ReplaceAround { .. } => "replaceAround",
+        .AddMark { .. } => "addMark",
+        .RemoveMark { .. } => "removeMark",
+        .AddNodeMark { .. } => "addNodeMark",
+        .RemoveNodeMark { .. } => "removeNodeMark",
+        .Attr { .. } => "attr",
+        .DocAttr { .. } => "docAttr",
+    }
+}
+
+/// The step as ProseMirror writes it, named by `stepType`.
+pub fn Step.to_json(s: Step, schema: Schema) -> std.json.Value {
+    let o = std.json.object()
+    put_member(mut o, "stepType", .Str(step_name(s)))
+    match s {
+        .Replace { from, to, slice, structure } => {
+            put_pos(mut o, "from", from)
+            put_pos(mut o, "to", to)
+            put_slice(mut o, schema, slice, structure)
+        }
+        .ReplaceAround { from, to, gap_from, gap_to, slice, insert, structure } => {
+            put_pos(mut o, "from", from)
+            put_pos(mut o, "to", to)
+            put_pos(mut o, "gapFrom", gap_from)
+            put_pos(mut o, "gapTo", gap_to)
+            put_pos(mut o, "insert", insert)
+            put_slice(mut o, schema, slice, structure)
+        }
+        .AddMark { from, to, mark } | .RemoveMark { from, to, mark } => {
+            put_member(mut o, "mark", mark.to_json(schema))
+            put_pos(mut o, "from", from)
+            put_pos(mut o, "to", to)
+        }
+        .AddNodeMark { pos, mark } | .RemoveNodeMark { pos, mark } => {
+            put_pos(mut o, "pos", pos)
+            put_member(mut o, "mark", mark.to_json(schema))
+        }
+        .Attr { pos, name, value } => {
+            put_pos(mut o, "pos", pos)
+            put_member(mut o, "attr", .Str(name.clone()))
+            put_member(mut o, "value", value.clone())
+        }
+        .DocAttr { name, value } => {
+            put_member(mut o, "attr", .Str(name.clone()))
+            put_member(mut o, "value", value.clone())
+        }
+    }
+    o.finish()
+}
+
+priv fn put_pos(mut o: std.json.ObjectBuilder, key: str, pos: u64) { put_member(mut o, key, std.json.Value.from_u64(pos)) }
+
+priv fn put_slice(mut o: std.json.ObjectBuilder, schema: Schema, slice: Slice, structure: bool) {
+    if slice.size() > 0 { put_member(mut o, "slice", slice.to_json(schema)) }
+    if structure { put_member(mut o, "structure", .Bool(true)) }
+}
+
+/// Reads a step from ProseMirror's JSON.
+pub fn Step.from_json(schema: Schema, json: std.json.Value) -> Step fails { Error } {
+    match str_member(json, "stepType")? {
+        "replace" => .Replace { from: pos_member(json, "from")?, to: pos_member(json, "to")?, slice: slice_member(schema, json)?, structure: structure_member(json) },
+        "replaceAround" => .ReplaceAround {
+            from: pos_member(json, "from")?,
+            to: pos_member(json, "to")?,
+            gap_from: pos_member(json, "gapFrom")?,
+            gap_to: pos_member(json, "gapTo")?,
+            slice: slice_member(schema, json)?,
+            insert: pos_member(json, "insert")?,
+            structure: structure_member(json),
+        },
+        "addMark" => .AddMark { from: pos_member(json, "from")?, to: pos_member(json, "to")?, mark: mark_member(schema, json)? },
+        "removeMark" => .RemoveMark { from: pos_member(json, "from")?, to: pos_member(json, "to")?, mark: mark_member(schema, json)? },
+        "addNodeMark" => .AddNodeMark { pos: pos_member(json, "pos")?, mark: mark_member(schema, json)? },
+        "removeNodeMark" => .RemoveNodeMark { pos: pos_member(json, "pos")?, mark: mark_member(schema, json)? },
+        "attr" => .Attr { pos: pos_member(json, "pos")?, name: str_member(json, "attr")?, value: value_member(json) },
+        "docAttr" => .DocAttr { name: str_member(json, "attr")?, value: value_member(json) },
+        other => fail json_error("There is no step type $other"),
+    }
+}
+
+priv fn pos_member(json: std.json.Value, key: str) -> u64 fails { Error } {
+    let v = json.get_view(key) ?? fail json_error("$key is missing")
+    v.as_u64() ?? fail json_error("$key must be a whole number")
+}
+
+priv fn str_member(json: std.json.Value, key: str) -> str fails { Error } {
+    let v = json.get_view(key) ?? fail json_error("$key is missing")
+    v.as_str() ?? fail json_error("$key must be a string")
+}
+
+priv fn slice_member(schema: Schema, json: std.json.Value) -> Slice fails { Error } {
+    match json.get_view("slice") { .Some(v) => Slice.from_json(schema, v)?, .None => Slice.empty() }
+}
+
+priv fn mark_member(schema: Schema, json: std.json.Value) -> Mark fails { Error } {
+    Mark.from_json(schema, json.get_view("mark") ?? fail json_error("mark is missing"))?
+}
+
+priv fn value_member(json: std.json.Value) -> std.json.Value {
+    match json.get_view("value") { .Some(v) => v.to_owned(), .None => .Null }
+}
+
+priv fn structure_member(json: std.json.Value) -> bool {
+    match json.get_view("structure") { .Some(v) => v.as_bool() ?? false, .None => false }
+}

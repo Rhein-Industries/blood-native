@@ -1,0 +1,348 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/history.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace richtext
+
+priv fn type_text(mut state: EditorState, text: str, time: u64) fails { Error } {
+    let tr = state.tr()
+    tr.insert_text(state.schema(), text)?
+    tr.time = .Some(time)
+    state.apply(tr)?
+}
+
+priv fn go_back(mut state: EditorState) fails { Error } {
+    let tr = state.undo() ?? fail state_error("nothing to undo")
+    state.apply(tr)?
+}
+
+priv fn go_on(mut state: EditorState) fails { Error } {
+    let tr = state.redo() ?? fail state_error("nothing to redo")
+    state.apply(tr)?
+}
+
+priv fn text_of(state: EditorState) -> str { state.doc().text_content(state.schema()) }
+
+test "undo and redo bring back the document and the selection" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    assert state.undo() is .None
+    let start = state.doc().to_owned()
+    type_text(mut state, "abc", 1000)?
+    assert text_of(state) == "abc"
+    assert state.history().undo_depth() == 1
+    let typed = state.doc().to_owned()
+    go_back(mut state)?
+    assert state.doc() == start
+    assert state.selection() == Selection.cursor_at(1)
+    assert state.history().undo_depth() == 0
+    assert state.history().redo_depth() == 1
+    go_on(mut state)?
+    assert state.doc() == typed
+    assert state.selection() == Selection.cursor_at(4)
+    assert state.history().undo_depth() == 1
+    go_back(mut state)?
+    // Something new takes away what could be redone.
+    type_text(mut state, "x", 2000)?
+    assert state.redo() is .None
+}
+
+test "changes that are near in time and place are undone together" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    type_text(mut state, "a", 1000)?
+    type_text(mut state, "b", 1100)?
+    assert state.history().undo_depth() == 1
+    type_text(mut state, "c", 5000)?
+    assert state.history().undo_depth() == 2
+    go_back(mut state)?
+    assert text_of(state) == "ab"
+    go_on(mut state)?
+    assert text_of(state) == "abc"
+    let close = state.tr()
+    close.closes_history = true
+    state.apply(close)?
+    type_text(mut state, "d", 5010)?
+    assert state.history().undo_depth() == 3
+    // Soon after, but elsewhere.
+    let tr = state.tr()
+    tr.insert_text_at(s, "x", 1, 1)?
+    tr.time = .Some(5020)
+    state.apply(tr)?
+    assert state.history().undo_depth() == 4
+    // The steps of one event are one step where they can be.
+    assert state.history.done.items.len() == 4
+}
+
+test "changes without a time are undone one at a time" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    for text in ["a", "b"] {
+        let tr = state.tr()
+        tr.insert_text(s, text)?
+        state.apply(tr)?
+    }
+    assert state.history().undo_depth() == 2
+}
+
+test "what an input method composes is undone together" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    let compositions: Vec<i64> = [1, 1, 2]
+    for i in 0..3 {
+        let tr = state.tr()
+        tr.insert_text(s, "k")?
+        tr.time = .Some(1000 + i * 3000)
+        tr.composition = .Some(compositions[i])
+        state.apply(tr)?
+    }
+    assert state.history().undo_depth() == 2
+    go_back(mut state)?
+    assert text_of(state) == "kk"
+}
+
+test "changes that are not undoable are worked around" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    type_text(mut state, "abc", 1000)?
+    let tr = state.tr()
+    tr.insert_text_at(s, "X", 1, 1)?
+    tr.is_undoable = false
+    state.apply(tr)?
+    assert text_of(state) == "Xabc"
+    go_back(mut state)?
+    assert text_of(state) == "X"
+    assert state.selection() == Selection.cursor_at(2)
+    go_on(mut state)?
+    assert text_of(state) == "Xabc"
+    go_back(mut state)?
+    assert text_of(state) == "X"
+    // Undo of what someone else deleted has nothing left to do.
+    go_on(mut state)?
+    let gone = state.tr()
+    gone.transform.delete(s, 2, 5)?
+    gone.is_undoable = false
+    state.apply(gone)?
+    go_back(mut state)?
+    assert text_of(state) == "X"
+}
+
+test "events before others' changes are all undone" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    type_text(mut state, "one", 1000)?
+    type_text(mut state, " two", 3000)?
+    let other = state.tr()
+    other.insert_text_at(s, "zero ", 1, 1)?
+    other.is_undoable = false
+    state.apply(other)?
+    type_text(mut state, " three", 5000)?
+    assert text_of(state) == "zero one two three"
+    let seen: Vec<str> = []
+    for _ in 0..3 {
+        go_back(mut state)?
+        seen.push(text_of(state))
+    }
+    assert seen == ["zero one two", "zero one", "zero "]
+    assert state.undo() is .None
+    for want in ["zero one", "zero one two", "zero one two three"] {
+        go_on(mut state)?
+        assert text_of(state) == want
+    }
+    assert state.redo() is .None
+}
+
+test "marks and structure are undone" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "hello")?, tp(s, "world")?])?
+    let start = state.doc().to_owned()
+    let tr = state.tr()
+    tr.transform.add_mark(s, 2, 12, s.mark("em", Attrs.new())?)?
+    tr.transform.split(s, 4)?
+    tr.transform.set_block_type(s, 0, 3, tk(s, "heading")?, Attrs.new().with_u64("level", 2))?
+    tr.transform.join(s, 9)?
+    let after = tr.doc().to_owned()
+    state.apply(tr)?
+    go_back(mut state)?
+    assert state.doc() == start
+    go_on(mut state)?
+    assert state.doc() == after
+}
+
+test "an answer to an undo belongs to it" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    type_text(mut state, "abc", 1000)?
+    go_back(mut state)?
+    let tr = state.tr()
+    tr.insert_text_at(s, "!", 1, 1)?
+    tr.is_appended = true
+    state.apply(tr)?
+    assert text_of(state) == "!"
+    assert state.history().redo_depth() == 1
+    go_on(mut state)?
+    assert text_of(state) == "abc"
+}
+
+test "an undo is for the state that made it" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    type_text(mut state, "abc", 1000)?
+    let .Some(undo) = state.undo() else { assert false }
+    assert undo.origin == .Some(Origin.History)
+    assert undo.is_scrolling
+    state.apply(state.tr())?
+    assert (try state.apply(undo.clone())) is .Err(_)
+    assert text_of(state) == "abc"
+}
+
+test "old events are dropped" {
+    let s = test_schema()?
+    let state = EditorState.new(s.clone(), StateOptions { history: HistoryOptions { depth: 5 } })?
+    for i in 0..60 {
+        type_text(mut state, "x", 1000 + i * 1000)?
+        assert state.history().undo_depth() <= 25
+    }
+    while state.undo() is .Some(tr) { state.apply(tr.clone())? }
+    // What was dropped cannot be undone.
+    let left = text_of(state).len
+    assert left > 0 && left < 60
+    assert left + state.history().redo_depth() == 60
+}
+
+/// Takes back the last step typed, makes someone else's and makes it again.
+priv fn rebase_last(mut state: EditorState, theirs: Step) fails { Error } {
+    let s = state.schema().to_owned()
+    let last = state.history.done.items.len() - 1
+    let undo = state.history.done.items[last].step ?? fail state_error("no step")
+    let mine = undo.invert(s, state.doc())
+    let tr = state.tr()
+    tr.transform.step(s, undo.clone())?
+    tr.transform.step(s, theirs.clone())?
+    let moved = mine.map_over(tr.transform.mapping()) ?? fail state_error("nothing left")
+    tr.transform.step(s, moved)?
+    tr.transform.set_mirror(0, 2)
+    tr.is_undoable = false
+    tr.rebased = .Some(1)
+    state.apply(tr)?
+}
+
+test "changes made again on others' are undone" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    type_text(mut state, "base", 1000)?
+    type_text(mut state, " left", 3000)?
+    assert state.history().undo_depth() == 2
+    rebase_last(mut state, Step.replace(5, 5, Slice.new(Fragment.of([tt(s, " right")]), 0, 0)))?
+    assert text_of(state) == "base right left"
+    assert state.history().undo_depth() == 2
+    go_back(mut state)?
+    assert text_of(state) == "base right"
+    go_back(mut state)?
+    assert text_of(state) == " right"
+    assert state.undo() is .None
+    go_on(mut state)?
+    assert text_of(state) == "base right"
+    go_on(mut state)?
+    assert text_of(state) == "base right left"
+}
+
+test "steps move over others' when a branch is made shorter" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    type_text(mut state, "one", 1000)?
+    let other = state.tr()
+    other.insert_text_at(s, "zero ", 1, 1)?
+    other.is_undoable = false
+    state.apply(other)?
+    type_text(mut state, " two", 3000)?
+    let count = state.history.done.items.len()
+    assert count == 3
+    compress_branch(mut state.history.done, count)
+    assert state.history.done.items.len() == 2
+    assert state.history().undo_depth() == 2
+    go_back(mut state)?
+    assert text_of(state) == "zero one"
+    go_back(mut state)?
+    assert text_of(state) == "zero "
+}
+
+/// Numbers that look random and are the same every time.
+priv fn next_number(mut seed: u64, below: u64) -> u64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    (seed / 65536) % below
+}
+
+/// Makes one of the changes an editor makes somewhere in the document, where it can be made.
+priv fn change_somewhere(mut seed: u64, state: EditorState) -> Transaction fails { Error } {
+    let s = state.schema()
+    let tr = state.tr()
+    let size = state.doc().content().size()
+    let a = next_number(mut seed, size + 1)
+    let b = if next_number(mut seed, 3) == 0 { next_number(mut seed, size + 1) } else { std.num.min<u64>(a + next_number(mut seed, 6), size) }
+    tr.set_selection(Selection.between(state.doc(), a, b))?
+    let from = tr.selection(s).from()
+    let to = tr.selection(s).to()
+    match next_number(mut seed, 8) {
+        0 | 1 => tr.insert_text(s, "xyz")?,
+        2 => tr.delete_selection(s)?,
+        3 => tr.transform.add_mark(s, from, to, s.mark("em", Attrs.new())?)?,
+        4 => tr.transform.remove_mark(s, from, to, .All)?,
+        5 => {
+            if can_split(tr.doc(), s, from) { tr.transform.split(s, from)? }
+        }
+        6 => tr.transform.set_block_type(s, from, to, tk(s, if next_number(mut seed, 2) == 0 { "heading" } else { "paragraph" })?, Attrs.new())?,
+        _ => {
+            let range = resolve_in(tr.doc(), from).block_range(resolve_in(tr.doc(), to))
+            if range is .Some(r) {
+                if find_wrapping(tr.doc(), s, r, tk(s, "blockquote")?) is .Some(shapes) && next_number(mut seed, 2) == 0 {
+                    tr.transform.wrap(s, r, shapes)?
+                } else if lift_target(tr.doc(), s, r) is .Some(depth) {
+                    tr.transform.lift(s, r, depth)?
+                }
+            }
+        }
+    }
+    tr.time = .Some(1000 + state.revision() * 300)
+    tr
+}
+
+test "every change can be undone and redone" {
+    let s = test_schema()?
+    for round in 0..40 {
+        let seed = round * 7919 + 1
+        let state = state_of(s, [tp(s, "hello world")?, tn(s, "bullet_list", [tn(s, "list_item", [tp(s, "one")?])?, tn(s, "list_item", [tp(s, "two")?])?])?, tp(s, "end")?])?
+        let start = state.doc().to_owned()
+        for _ in 0..25 { state.apply(change_somewhere(mut seed, state)?)? }
+        let end = state.doc().to_owned()
+        for _ in 0..2 {
+            while state.undo() is .Some(tr) { state.apply(tr.clone())? }
+            assert state.doc() == start
+            while state.redo() is .Some(tr) { state.apply(tr.clone())? }
+            assert state.doc() == end
+        }
+    }
+}
+
+test "undo leaves a document that holds together among others' changes" {
+    let s = test_schema()?
+    for round in 0..40 {
+        let seed = round * 104729 + 3
+        let state = state_of(s, [tp(s, "hello world")?, tn(s, "blockquote", [tp(s, "quoted")?])?, tp(s, "end")?])?
+        for _ in 0..30 {
+            let which = next_number(mut seed, 6)
+            let tr = change_somewhere(mut seed, state)?
+            if which == 0 && state.undo() is .Some(undo) { tr = undo.clone() }
+            else if which == 1 && state.redo() is .Some(redo) { tr = redo.clone() }
+            else if which < 4 { tr.is_undoable = false }
+            state.apply(tr)?
+            state.selection().check(state.doc())?
+        }
+        while state.undo() is .Some(tr) { state.apply(tr.clone())? }
+        assert state.history().undo_depth() == 0
+        while state.redo() is .Some(tr) { state.apply(tr.clone())? }
+        assert state.history().redo_depth() == 0
+        // And taken together, as when there are many of others.
+        let items = state.history.done.items.len()
+        compress_branch(mut state.history.done, items)
+        while state.undo() is .Some(tr) { state.apply(tr.clone())? }
+        state.selection().check(state.doc())?
+    }
+}

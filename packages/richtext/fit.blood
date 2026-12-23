@@ -1,0 +1,393 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/transform/replace.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Fitting a slice into a place it was not cut for, as pasting and deleting need: nodes are closed,
+/// opened and wrapped until its content has a valid place.
+namespace richtext
+
+/// The step that puts `slice` in the place of what is between two positions, with nodes closed and
+/// wrapped where that is needed. None when it has no sensible place there or nothing would change.
+pub fn replace_step(doc: Node, schema: Schema, from: u64, to: u64, slice: Slice) -> Option<Step> {
+    if from > to || to > doc.content.size || !is_open_as_said(slice) { return .None }
+    if from == to && slice.size() == 0 { return .None }
+    let a = resolve_in(doc, from)
+    let b = resolve_in(doc, to)
+    if fits_as_is(a, b, schema, slice) { return .Some(Step.replace(from, to, slice.clone())) }
+    let f = start_fit(a, schema, slice)?
+    fit(mut f, schema, a, b)
+}
+
+/// Whether the slice's sides are at least as deep as it says they are open.
+priv fn is_open_as_said(s: Slice) -> bool {
+    if s.open_start + s.open_end > s.content.size { return false }
+    is_deep(s.content, s.open_start, false) && is_deep(s.content, s.open_end, true)
+}
+
+priv fn is_deep(content: Fragment, depth: u64, at_end: bool) -> bool {
+    let level: view Fragment = content
+    for _ in 0..depth {
+        if level.nodes.len() == 0 { return false }
+        let n: view Node = level.nodes[if at_end { level.nodes.len() - 1 } else { 0 }]
+        if n.is_leaf() { return false }
+        level = n.content
+    }
+    true
+}
+
+/// Whether a closed slice goes between two positions of the same node with nothing done to it.
+priv fn fits_as_is(a: ResolvedPos, b: ResolvedPos, schema: Schema, slice: Slice) -> bool {
+    slice.open_start == 0 && slice.open_end == 0 && a.start(a.depth) == b.start(b.depth)
+        && a.parent().can_replace(schema, a.index(a.depth), b.index(b.depth), slice.content, 0, slice.content.len())
+}
+
+/// A node that is open at the end of what was placed: its type and what may come next in it.
+@derive(Copy) priv struct Frontier { kind: NodeType, at: ContentMatch }
+
+/// The work of a fit. `frontier` are the open nodes at the end of the replacement, outermost first:
+/// those around the start at first, moving on as content is placed. `placed` is what was placed, in
+/// copies of the nodes around the start, `unplaced` what is left.
+priv struct Fitter { unplaced: Slice, frontier: Vec<Frontier>, placed: Fragment }
+
+/// Content of the slice that has a place: what is in it at `slice_depth` goes in the open node at
+/// `frontier_depth`, after `inject` or inside new nodes of the types in `wrap`.
+priv struct Fit { slice_depth: u64, frontier_depth: u64, inject: Option<Fragment> = .None, wrap: Vec<NodeType> = [] }
+
+/// How the end joins on: the open node at `depth` goes on with `fill` and then what is after `to`.
+priv struct CloseLevel { depth: u64, fill: Fragment, to: u64 }
+
+priv fn start_fit(a: ResolvedPos, schema: Schema, slice: Slice) -> Option<Fitter> {
+    let frontier: Vec<Frontier> = []
+    let placed = Fragment.new()
+    for d in 0..a.depth + 1 {
+        let n: view Node = a.node(d)
+        let .Some(at) = n.content_match_at(schema, a.index_after(d)) else { return .None }
+        frontier.push(Frontier { kind: n.kind, at })
+    }
+    let d = a.depth
+    while d > 0 {
+        placed = Fragment.of([a.node(d).with_content(placed)])
+        d -= 1
+    }
+    .Some(Fitter { unplaced: slice.clone(), frontier, placed })
+}
+
+priv fn fit(mut f: Fitter, schema: Schema, a: ResolvedPos, b: ResolvedPos) -> Option<Step> {
+    // Place what has a place. When nothing has, open the slice further or drop a node of it.
+    while f.unplaced.size() > 0 {
+        if find_fit(f, schema) is .Some(found) {
+            if !place(mut f, schema, found) { return .None }
+        } else if !open_more(mut f) {
+            drop_node(mut f)
+        }
+    }
+    // Inline content after the end that belongs in the last open node is moved there, which needs
+    // the replacement to reach the end of the textblock it is in.
+    let moved = inline_end(f, schema, b)
+    let placed_size = f.placed.size.saturating_sub(f.frontier.len() - 1 + a.depth)
+    let doc = b.doc()
+    let end = close(mut f, schema, resolve_in(doc, moved ?? b.pos))?
+    let content = f.placed.clone()
+    let open_start = a.depth
+    let open_end = resolve_in(doc, end).depth
+    // Nodes that are open at both sides and hold everything are those already there.
+    while open_start > 0 && open_end > 0 && content.nodes.len() == 1 {
+        content = content.nodes[0].content.clone()
+        open_start -= 1
+        open_end -= 1
+    }
+    let slice = Slice { content, open_start, open_end }
+    if moved is .Some(to) {
+        return .Some(.ReplaceAround { from: a.pos, to, gap_from: b.pos, gap_to: b.end(b.depth), slice, insert: placed_size, structure: false })
+    }
+    if slice.size() == 0 && a.pos == b.pos { return .None }
+    .Some(Step.replace(a.pos, end, slice))
+}
+
+/// The fragment `depth` levels down the first nodes.
+priv fn first_level(f: Fragment, depth: u64) -> view Fragment {
+    let level: view Fragment = f
+    for _ in 0..depth { level = level.nodes[0].content }
+    level
+}
+
+/// Finds content at the slice's open start that can go in one of the open nodes.
+priv fn find_fit(f: Fitter, schema: Schema) -> Option<Fit> {
+    let start_depth = f.unplaced.open_start
+    let level: view Fragment = f.unplaced.content
+    let open_end = f.unplaced.open_end
+    for d in 0..start_depth {
+        if level.nodes.len() > 1 { open_end = 0 }
+        let n: view Node = level.nodes[0]
+        if n.kind.is_isolating() && open_end <= d {
+            start_depth = d
+            break
+        }
+        level = n.content
+    }
+    // Wrap only when nothing fits as it is.
+    for wrapping in [false, true] {
+        let slice_depth = (if wrapping { f.unplaced.open_start } else { start_depth }) + 1
+        while slice_depth > 0 {
+            slice_depth -= 1
+            let content = first_level(f.unplaced.content, slice_depth)
+            let first = content.first()
+            let parent: Option<NodeType> = if slice_depth == 0 { .None } else { .Some(first_level(f.unplaced.content, slice_depth - 1).nodes[0].kind) }
+            let frontier_depth = f.frontier.len()
+            while frontier_depth > 0 {
+                frontier_depth -= 1
+                let to = f.frontier[frontier_depth]
+                if !wrapping {
+                    if first is .Some(n) {
+                        if to.at.match_type(schema, n.kind) is .Some(_) { return .Some(Fit { slice_depth, frontier_depth }) }
+                        // Only its type matters to what has to come before it.
+                        let alone = Fragment.of([if n.is_text() { n.to_owned() } else { n.with_content(Fragment.new()) }])
+                        if to.at.fill_before(schema, alone, false, 0) is .Some(inject) {
+                            return .Some(Fit { slice_depth, frontier_depth, inject: .Some(inject.clone()) })
+                        }
+                    } else if parent is .Some(p) && to.kind.compatible_content(schema, p) {
+                        return .Some(Fit { slice_depth, frontier_depth })
+                    }
+                } else if first is .Some(n) && to.at.find_wrapping(schema, n.kind) is .Some(wrap) {
+                    return .Some(Fit { slice_depth, frontier_depth, wrap: wrap.clone() })
+                }
+                // No further up when the node the content is in fits here itself.
+                if parent is .Some(p) && to.at.match_type(schema, p) is .Some(_) { break }
+            }
+        }
+    }
+    .None
+}
+
+/// Opens the slice's start one level further. False when it is as open as it can be.
+priv fn open_more(mut f: Fitter) -> bool {
+    let s: view Slice = f.unplaced
+    if atom_depth(s.content, false) <= s.open_start { return false }
+    let more_end = s.size() > 1 && atom_depth(s.content, true) > s.open_end
+    f.unplaced.open_start += 1
+    if more_end { f.unplaced.open_end += 1 }
+    true
+}
+
+/// How deep the first or last nodes go before an atom.
+priv fn atom_depth(content: Fragment, at_end: bool) -> u64 {
+    let depth: u64 = 0
+    let level: view Fragment = content
+    while level.nodes.len() > 0 {
+        let n: view Node = level.nodes[if at_end { level.nodes.len() - 1 } else { 0 }]
+        if n.is_atom() { break }
+        depth += 1
+        level = n.content
+    }
+    depth
+}
+
+/// Drops the first node of the slice at its open start, with the one it is in when that is all it has.
+priv fn drop_node(mut f: Fitter) {
+    let open = f.unplaced.open_start
+    let inner = first_level(f.unplaced.content, open)
+    if inner.nodes.len() <= 1 && open > 0 {
+        let open_at_end = f.unplaced.content.size <= open * 2 + inner.size
+        drop_first(mut f.unplaced.content, open - 1, 1)
+        f.unplaced.open_start = open - 1
+        if open_at_end { f.unplaced.open_end = open - 1 }
+    } else {
+        drop_first(mut f.unplaced.content, open, 1)
+    }
+}
+
+/// Removes the first `count` children `depth` levels down the first nodes.
+priv fn drop_first(mut f: Fragment, depth: u64, count: u64) {
+    if depth == 0 {
+        let i: u64 = 0
+        let kept: Vec<Node> = []
+        for n in move std.mem.take(mut f.nodes) {
+            if i >= count { kept.push(move n) }
+            i += 1
+        }
+        f.nodes = move kept
+    } else {
+        drop_first(mut f.nodes[0].content, depth - 1, count)
+    }
+    measure_fragment(mut f)
+}
+
+/// Adds content `depth` levels down the last nodes.
+priv fn append_at(mut f: Fragment, depth: u64, move content: Fragment) {
+    if depth == 0 {
+        f.append(move content)
+        return
+    }
+    append_at(mut f.nodes[f.nodes.len() - 1].content, depth - 1, move content)
+    measure_fragment(mut f)
+}
+
+/// Moves what was found to its place. False when that cannot be done after all.
+priv fn place(mut f: Fitter, schema: Schema, found: Fit) -> bool {
+    while f.frontier.len() - 1 > found.frontier_depth { close_frontier(mut f, schema) }
+    for kind in found.wrap {
+        if !open_frontier(mut f, schema, kind, Attrs.new(), Fragment.new()) { return false }
+    }
+    let parent: Option<NodeType> = if found.slice_depth == 0 { .None } else { .Some(first_level(f.unplaced.content, found.slice_depth - 1).nodes[0].kind) }
+    let content: view Fragment = first_level(f.unplaced.content, found.slice_depth)
+    let count = content.nodes.len()
+    let open_start = f.unplaced.open_start.to_i64() - found.slice_depth.to_i64()
+    // How many nodes are open at the end of the content: 0 when only the node it is in is, less when
+    // not even that.
+    let open_end = (content.size + found.slice_depth + f.unplaced.open_end).to_i64() - f.unplaced.content.size.to_i64()
+    let into = f.frontier[found.frontier_depth]
+    let add: Vec<Node> = []
+    if found.inject is .Some(inject) {
+        for n in inject.nodes { add.push(n.clone()) }
+        let .Some(at) = into.at.match_fragment(schema, inject, 0, inject.len()) else { return false }
+        into.at = at
+    }
+    let taken: u64 = 0
+    while taken < count {
+        let n: view Node = content.nodes[taken]
+        let .Some(at) = into.at.match_type(schema, n.kind) else { break }
+        taken += 1
+        // An open node with nothing in it is left out.
+        if taken > 1 || open_start == 0 || n.content.size > 0 {
+            into.at = at
+            let marks = into.kind.allowed_marks(schema, n.marks)
+            let opens = if taken == 1 { open_start } else { 0 }
+            add.push(close_start(n.to_owned().with_marks(marks), schema, opens, if taken == count { open_end } else { -1 }))
+        }
+    }
+    let to_end = taken == count
+    if !to_end { open_end = -1 }
+
+    // The nodes at the end that are still open, to go on in.
+    let opened: Vec<Frontier> = []
+    let last: view Fragment = content
+    let i: i64 = 0
+    while i < open_end {
+        let n: view Node = last.nodes[last.nodes.len() - 1]
+        let .Some(at) = n.content_match_at(schema, n.len()) else { return false }
+        opened.push(Frontier { kind: n.kind, at })
+        last = n.content
+        i += 1
+    }
+
+    append_at(mut f.placed, found.frontier_depth, Fragment.of(add))
+    f.frontier[found.frontier_depth] = into
+    // All of a node that is closed was moved into one of its type: that one is complete too.
+    let innermost = f.frontier[f.frontier.len() - 1].kind
+    if to_end && open_end < 0 && f.frontier.len() > 1 && parent is .Some(p) && p == innermost { close_frontier(mut f, schema) }
+    f.frontier.append_move(move opened)
+
+    if !to_end {
+        drop_first(mut f.unplaced.content, found.slice_depth, taken)
+    } else if found.slice_depth == 0 {
+        f.unplaced = Slice.empty()
+    } else {
+        drop_first(mut f.unplaced.content, found.slice_depth - 1, 1)
+        f.unplaced.open_start = found.slice_depth - 1
+        if open_end >= 0 { f.unplaced.open_end = found.slice_depth - 1 }
+    }
+    true
+}
+
+/// Where the replacement has to end so that the inline content after the end moves along. None when
+/// it stays where it is.
+priv fn inline_end(f: Fitter, schema: Schema, b: ResolvedPos) -> Option<u64> {
+    if !b.parent().is_textblock() { return .None }
+    let top = f.frontier[f.frontier.len() - 1]
+    if !top.kind.is_textblock() || !(content_after_fits(schema, b, b.depth, top, false) is .Some(_)) { return .None }
+    if b.depth == f.frontier.len() - 1 && close_level(f, schema, b) is .Some(level) && level.depth == b.depth { return .None }
+    let depth = b.depth
+    let after = b.after(depth)
+    while depth > 1 {
+        depth -= 1
+        if after != b.end(depth) { break }
+        after += 1
+    }
+    .Some(after)
+}
+
+/// The deepest open node that what is after `b` can go on in.
+priv fn close_level(f: Fitter, schema: Schema, b: ResolvedPos) -> Option<CloseLevel> {
+    let i = std.num.min<u64>(f.frontier.len() - 1, b.depth) + 1
+    while i > 0 {
+        i -= 1
+        let drop_inner = i < b.depth && b.end(i + 1) == b.pos + (b.depth - (i + 1))
+        let .Some(fill) = content_after_fits(schema, b, i, f.frontier[i], drop_inner) else { continue }
+        if !outer_levels_fit(f, schema, b, i) { continue }
+        return .Some(CloseLevel { depth: i, fill, to: if drop_inner { b.after(i + 1) } else { b.pos } })
+    }
+    .None
+}
+
+/// Whether the open nodes above `depth` can go on with what is after `b` as it is.
+priv fn outer_levels_fit(f: Fitter, schema: Schema, b: ResolvedPos, depth: u64) -> bool {
+    for d in 0..depth {
+        let .Some(fill) = content_after_fits(schema, b, d, f.frontier[d], true) else { return false }
+        if fill.len() > 0 { return false }
+    }
+    true
+}
+
+/// Closes the replacement onto what is after `b`, and opens the nodes `b` is in where they are not.
+/// Returns where it ends.
+priv fn close(mut f: Fitter, schema: Schema, b: ResolvedPos) -> Option<u64> {
+    let level = close_level(f, schema, b)?
+    while f.frontier.len() - 1 > level.depth { close_frontier(mut f, schema) }
+    if level.fill.len() > 0 { append_at(mut f.placed, level.depth, level.fill.clone()) }
+    let to = resolve_in(b.doc(), level.to)
+    for d in level.depth + 1..to.depth + 1 {
+        let n: view Node = to.node(d)
+        let .Some(add) = n.kind.content_match().fill_before(schema, n.content, true, to.index(d)) else { return .None }
+        if !open_frontier(mut f, schema, n.kind, n.attrs.clone(), add) { return .None }
+    }
+    .Some(to.pos)
+}
+
+/// Starts a node in the innermost open one.
+priv fn open_frontier(mut f: Fitter, schema: Schema, kind: NodeType, move attrs: Attrs, move content: Fragment) -> bool {
+    let depth = f.frontier.len() - 1
+    let .Some(at) = f.frontier[depth].at.match_type(schema, kind) else { return false }
+    let node = kind.create(schema, move attrs, move content, []) ?? return false
+    f.frontier[depth].at = at
+    append_at(mut f.placed, depth, Fragment.of([node]))
+    f.frontier.push(Frontier { kind, at: kind.content_match() })
+    true
+}
+
+/// Ends the innermost open node, with what its content still needs.
+priv fn close_frontier(mut f: Fitter, schema: Schema) {
+    let .Some(open) = f.frontier.try_pop() else { return }
+    if open.at.fill_before(schema, Fragment.new(), true, 0) is .Some(add) && add.len() > 0 {
+        append_at(mut f.placed, f.frontier.len(), add.clone())
+    }
+}
+
+/// A node with the content its open start, and its end when that is closed, still need.
+priv fn close_start(move n: Node, schema: Schema, open_start: i64, open_end: i64) -> Node {
+    if open_start <= 0 { return n }
+    let content = n.content.clone()
+    if open_start > 1 {
+        let inner_end = if content.nodes.len() == 1 { open_end - 1 } else { 0 }
+        let first = close_start(content.nodes[0].clone(), schema, open_start - 1, inner_end)
+        content = content.with_child(0, first)
+    }
+    let start = n.kind.content_match()
+    if start.fill_before(schema, content, false, 0) is .Some(before) {
+        let all = before.clone()
+        all.append(content)
+        content = all
+    }
+    if open_end <= 0 && start.match_fragment(schema, content, 0, content.len()) is .Some(at)
+        && at.fill_before(schema, Fragment.new(), true, 0) is .Some(after) { content.append(after.clone()) }
+    n.with_content(content)
+}
+
+/// What an open node needs before it can go on with what is after `b` in the node at `depth`. None
+/// when it cannot.
+priv fn content_after_fits(schema: Schema, b: ResolvedPos, depth: u64, open: Frontier, after: bool) -> Option<Fragment> {
+    let n: view Node = b.node(depth)
+    let index = if after { b.index_after(depth) } else { b.index(depth) }
+    if index == n.len() && !open.kind.compatible_content(schema, n.kind) { return .None }
+    let .Some(fill) = open.at.fill_before(schema, n.content, true, index) else { return .None }
+    for i in index..n.len() {
+        if !open.kind.allows_marks(schema, n.child(i).marks) { return .None }
+    }
+    .Some(fill)
+}

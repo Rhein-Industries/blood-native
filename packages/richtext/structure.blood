@@ -1,0 +1,477 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/transform/structure.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Changes of structure: lifting, wrapping, splitting, joining and changing the type of blocks, with
+/// the checks that say where they can be done.
+namespace richtext
+
+/// The type and attributes of a node to make.
+@derive(Eq) pub struct NodeShape { pub kind: NodeType, pub attrs: Attrs = Attrs {} }
+
+/// Whether the children `start` to `end` can be taken out of a node with what is at either side
+/// staying in a node of its own.
+priv fn can_cut(n: Node, schema: Schema, start: u64, end: u64) -> bool {
+    (start == 0 || n.can_replace(schema, start, n.len(), Fragment.new(), 0, 0))
+        && (end == n.len() || n.can_replace(schema, 0, end, Fragment.new(), 0, 0))
+}
+
+/// The depth that the blocks of `range` can be lifted to. None when they cannot be; they never leave
+/// an isolating node.
+pub fn lift_target(doc: Node, schema: Schema, range: NodeRange) -> Option<u64> {
+    let a = doc.resolve(range.from) ?? return .None
+    let b = doc.resolve(range.to) ?? return .None
+    if range.depth > a.depth || range.depth > b.depth { return .None }
+    let content: view Fragment = a.node(range.depth).content
+    let before: u64 = 0
+    let after: u64 = 0
+    let depth = range.depth
+    while true {
+        let n: view Node = a.node(depth)
+        let index = a.index(depth) + before
+        let end = b.index_after(depth).saturating_sub(after)
+        if depth < range.depth && n.can_replace(schema, index, end, content, range.start_index, range.end_index) { return .Some(depth) }
+        if depth == 0 || n.kind.is_isolating() || !can_cut(n, schema, index, end) { return .None }
+        if index > 0 { before = 1 }
+        if end < n.len() { after = 1 }
+        depth -= 1
+    }
+    .None
+}
+
+/// Lifts the blocks of `range` out of the nodes around them up to the depth `target`, splitting
+/// those that have more in them. `lift_target` finds the depth.
+pub fn Transform.lift(mut t: Transform, schema: Schema, range: NodeRange, target: u64) fails { Error } {
+    let step = lift_step(t.doc, range, target)?
+    t.step(schema, step)?
+}
+
+priv fn lift_step(doc: Node, range: NodeRange, target: u64) -> Step fails { Error } {
+    let a = doc.resolve(range.from)?
+    let b = doc.resolve(range.to)?
+    if range.depth > a.depth || range.depth > b.depth || target > range.depth { fail step_error("The range is not in the document") }
+    let gap_from = a.before(range.depth + 1)
+    let gap_to = b.after(range.depth + 1)
+    let from = gap_from
+    let to = gap_to
+    let before = Fragment.new()
+    let open_start: u64 = 0
+    let after = Fragment.new()
+    let open_end: u64 = 0
+    let d = range.depth
+    while d > target {
+        // Once a node has more before the range, all around it are split there.
+        if open_start > 0 || a.index(d) > 0 {
+            before = Fragment.of([a.node(d).with_content(before)])
+            open_start += 1
+        } else {
+            from -= 1
+        }
+        if open_end > 0 || b.after(d + 1) < b.end(d) {
+            after = Fragment.of([b.node(d).with_content(after)])
+            open_end += 1
+        } else {
+            to += 1
+        }
+        d -= 1
+    }
+    let insert = before.size - open_start
+    before.append(after)
+    .ReplaceAround { from, to, gap_from, gap_to, slice: Slice { content: before, open_start, open_end }, insert, structure: true }
+}
+
+/// The nodes that put the blocks of `range` in one of type `kind`: outermost first, with those that
+/// have to go around and inside it. None when that cannot be done. `inner` are the blocks that have
+/// to fit in it, where they are not those of `range`.
+pub fn find_wrapping(doc: Node, schema: Schema, range: NodeRange, kind: NodeType, attrs: Attrs = Attrs {}, inner: Option<NodeRange> = .None) -> Option<Vec<NodeShape>> {
+    let around = types_around(doc, schema, range, kind)?
+    let inside = types_inside(doc, schema, inner ?? range, kind)?
+    let out: Vec<NodeShape> = []
+    for k in around { out.push(NodeShape { kind: k }) }
+    out.push(NodeShape { kind, attrs: attrs.clone() })
+    for k in inside { out.push(NodeShape { kind: k }) }
+    .Some(out)
+}
+
+priv fn types_around(doc: Node, schema: Schema, range: NodeRange, kind: NodeType) -> Option<Vec<NodeType>> {
+    let p = doc.resolve(range.from) ?? return .None
+    if range.depth > p.depth { return .None }
+    let parent: view Node = p.node(range.depth)
+    let .Some(at) = parent.content_match_at(schema, range.start_index) else { return .None }
+    let .Some(around) = at.find_wrapping(schema, kind) else { return .None }
+    let outer = if around.len() > 0 { around[0] } else { kind }
+    if !parent.can_replace_with(schema, range.start_index, range.end_index, outer, []) { return .None }
+    .Some(around)
+}
+
+priv fn types_inside(doc: Node, schema: Schema, range: NodeRange, kind: NodeType) -> Option<Vec<NodeType>> {
+    let p = doc.resolve(range.from) ?? return .None
+    if range.depth > p.depth { return .None }
+    let parent: view Node = p.node(range.depth)
+    let .Some(first) = parent.content.get_view(range.start_index) else { return .None }
+    let .Some(inside) = kind.content_match().find_wrapping(schema, first.kind) else { return .None }
+    let innermost = if inside.len() > 0 { inside[inside.len() - 1] } else { kind }
+    let .Some(end) = innermost.content_match().match_fragment(schema, parent.content, range.start_index, range.end_index) else { return .None }
+    if !end.valid_end(schema) { return .None }
+    .Some(inside)
+}
+
+/// Puts the blocks of `range` in new nodes, outermost first. `find_wrapping` finds them.
+pub fn Transform.wrap(mut t: Transform, schema: Schema, range: NodeRange, wrappers: Vec<NodeShape>) fails { Error } {
+    let content = Fragment.new()
+    let i = wrappers.len()
+    while i > 0 {
+        i -= 1
+        let w: view NodeShape = wrappers[i]
+        if content.size > 0 && !w.kind.valid_content(schema, content) { fail step_error("A ${w.kind.name(schema)} cannot hold the node inside it") }
+        content = Fragment.of([w.kind.create(schema, w.attrs.clone(), content, [])?])
+    }
+    t.step(schema, .ReplaceAround {
+        from: range.start, to: range.end, gap_from: range.start, gap_to: range.end,
+        slice: Slice.new(content, 0, 0), insert: wrappers.len(), structure: true,
+    })?
+}
+
+/// A textblock whose type is to change, as it was before any did.
+priv struct BlockChange { pos: u64, node: Node, attrs: Attrs }
+
+/// Makes every textblock that touches a part of the document one of type `kind`. Content and marks
+/// that the type does not take go, and line breaks change to how it keeps them.
+pub fn Transform.set_block_type(mut t: Transform, schema: Schema, from: u64, to: u64, kind: NodeType, attrs: Attrs = Attrs {}) fails { Error } {
+    t.set_block_type_with(schema, from, to, kind) { _ => attrs.clone() }?
+}
+
+/// As `set_block_type`, with attributes made from each block as it was.
+pub fn Transform.set_block_type_with(mut t: Transform, schema: Schema, from: u64, to: u64, kind: NodeType, attrs: |Node| -> Attrs) fails { Error } {
+    if !kind.is_textblock() { fail step_error("${kind.name(schema)} is not a textblock") }
+    check_range(t.doc, from, to)?
+    let blocks: Vec<BlockChange> = []
+    let walk = t.doc.walk(from, to)
+    while walk.next() {
+        let n = walk.node()
+        if n.is_textblock() { blocks.push(BlockChange { pos: walk.pos(), node: n.to_owned(), attrs: attrs(n) }) }
+    }
+    let start = t.steps.len()
+    try { change_blocks(mut t, schema, blocks, kind)? } catch { e => {
+        roll_back(mut t, schema, start)
+        fail e
+    } }
+}
+
+priv fn change_blocks(mut t: Transform, schema: Schema, blocks: Vec<BlockChange>, kind: NodeType) fails { Error } {
+    let map_from = t.steps.len()
+    let breaks = break_change(schema, kind)
+    // Textblocks inside one that was changed are its content, not blocks of their own.
+    let done_to: u64 = 0
+    for b in blocks {
+        if b.pos < done_to { continue }
+        let attrs = kind.compute_attrs(schema, b.attrs)?
+        if b.node.has_markup(kind, attrs, b.node.marks) || !can_change_type(t.doc, schema, t.mapping.map_from(map_from, b.pos, .After), kind) { continue }
+        done_to = b.pos + b.node.size()
+        if breaks == .ToText { replace_break_nodes(mut t, schema, b.node, b.pos, map_from)? }
+        clear_unfit(mut t, schema, t.mapping.map_from(map_from, b.pos, .After), kind, .None, breaks == .Keep)?
+        let from = t.mapping.map_from(map_from, b.pos, .After)
+        let to = t.mapping.map_from(map_from, done_to, .After)
+        let node = kind.create(schema, attrs, Fragment.new(), b.node.marks.clone())?
+        t.step(schema, around_content(from, to, node))?
+        if breaks == .ToNodes { replace_break_texts(mut t, schema, b.node, b.pos, map_from)? }
+    }
+}
+
+/// The step that puts what is in the node between two positions in another one.
+priv fn around_content(from: u64, to: u64, move node: Node) -> Step {
+    .ReplaceAround { from, to, gap_from: from + 1, gap_to: to - 1, slice: Slice.new(Fragment.of([move node]), 0, 0), insert: 1, structure: true }
+}
+
+/// What becomes of the line breaks in a textblock when its type changes.
+@derive(Copy, Eq) priv enum BreakChange { Keep, ToText, ToNodes }
+
+/// A type that keeps whitespace has `\n` where others have the schema's node for a line break.
+priv fn break_change(schema: Schema, kind: NodeType) -> BreakChange {
+    let .Some(node) = schema.linebreak_replacement() else { return .Keep }
+    let takes_node = kind.content_match().match_type(schema, node) is .Some(_)
+    if kind.keeps_whitespace() && !takes_node { .ToText } else if !kind.keeps_whitespace() && takes_node { .ToNodes } else { .Keep }
+}
+
+/// Replaces the line breaks in the texts of `node`, which was at `pos` before the steps from
+/// `map_from` on, by nodes.
+priv fn replace_break_texts(mut t: Transform, schema: Schema, node: Node, pos: u64, map_from: u64) fails { Error } {
+    let .Some(kind) = schema.linebreak_replacement() else { return }
+    let at = pos + 1
+    for child in node.content.nodes {
+        for b in line_breaks(child.text) {
+            let from = t.mapping.map_from(map_from, at + b.start, .After)
+            t.replace_with(schema, from, from + b.len, [kind.create(schema, Attrs.new(), Fragment.new(), [])?])?
+        }
+        at += child.size()
+    }
+}
+
+/// Replaces the nodes for line breaks in `node` by texts, as `replace_break_texts` does the other
+/// way.
+priv fn replace_break_nodes(mut t: Transform, schema: Schema, node: Node, pos: u64, map_from: u64) fails { Error } {
+    let .Some(kind) = schema.linebreak_replacement() else { return }
+    let at = pos + 1
+    for child in node.content.nodes {
+        if child.kind == kind {
+            let from = t.mapping.map_from(map_from, at, .After)
+            t.replace_with(schema, from, from + 1, [schema.text("\n", [])])?
+        }
+        at += child.size()
+    }
+}
+
+priv fn can_change_type(doc: Node, schema: Schema, pos: u64, kind: NodeType) -> bool {
+    let p = doc.resolve(pos) ?? return false
+    let i = p.index(p.depth)
+    p.parent().can_replace_with(schema, i, i + 1, kind, [])
+}
+
+/// Changes the type, attributes and marks of the node at `pos`. Without a type or marks it keeps
+/// those it has; attributes that are left out get their defaults.
+pub fn Transform.set_node_markup(mut t: Transform, schema: Schema, pos: u64, attrs: Attrs, kind: Option<NodeType> = .None, marks: Option<Vec<Mark>> = .None) fails { Error } {
+    let step = markup_step(t.doc, schema, pos, attrs, kind, marks)?
+    if step is .Some(s) { t.step(schema, s.clone())? }
+}
+
+priv fn markup_step(doc: Node, schema: Schema, pos: u64, attrs: Attrs, kind: Option<NodeType>, marks: Option<Vec<Mark>>) -> Option<Step> fails { Error } {
+    let old = doc.node_at(pos) ?? fail step_error("There is no node at $pos")
+    if old.is_text() { fail step_error("There is a text at $pos, not a node") }
+    let to = pos + old.size()
+    let becomes = kind ?? old.kind
+    let keeps: Vec<Mark> = match marks { .Some(m) => m.clone(), .None => old.marks.clone() }
+    let node = becomes.create(schema, attrs.clone(), Fragment.new(), keeps)?
+    if old.is_leaf() { return replace_step(doc, schema, pos, to, Slice.new(Fragment.of([node]), 0, 0)) }
+    becomes.check_content(schema, old.content)?
+    .Some(around_content(pos, to, node))
+}
+
+priv fn shape_at(types: Vec<Option<NodeShape>>, i: i64) -> Option<NodeShape> {
+    if i < 0 || i.to_u64() >= types.len() { return .None }
+    types[i.to_u64()].clone()
+}
+
+/// Whether the innermost `depth` nodes around `pos` can be split there. `types_after` are the types
+/// of the nodes after the split, outermost first; one that is not there or none is that of the node
+/// split.
+pub fn can_split(doc: Node, schema: Schema, pos: u64, depth: u64 = 1, types_after: Vec<Option<NodeShape>> = []) -> bool {
+    let p = doc.resolve(pos) ?? return false
+    if depth == 0 || depth > p.depth { return false }
+    let base = p.depth - depth
+    let parent: view Node = p.parent()
+    let index = p.index(p.depth)
+    let inner = match shape_at(types_after, types_after.len().to_i64() - 1) { .Some(s) => s.kind, .None => parent.kind }
+    if parent.kind.is_isolating() || !parent.can_replace(schema, index, parent.len(), Fragment.new(), 0, 0)
+        || !inner.valid_content(schema, parent.content.cut_by_index(index, parent.len())) { return false }
+    let i = depth.to_i64() - 2
+    let d = p.depth - 1
+    while d > base {
+        let n: view Node = p.node(d)
+        let index = p.index(d)
+        if n.kind.is_isolating() { return false }
+        let rest = n.content.cut_by_index(index, n.len())
+        if shape_at(types_after, i + 1) is .Some(s) {
+            let first = s.kind.create(schema, s.attrs.clone(), Fragment.new(), []) ?? return false
+            rest = rest.with_child(0, first)
+        }
+        let after = match shape_at(types_after, i) { .Some(s) => s.kind, .None => n.kind }
+        if !n.can_replace(schema, index + 1, n.len(), Fragment.new(), 0, 0) || !after.valid_content(schema, rest) { return false }
+        d -= 1
+        i -= 1
+    }
+    let at = p.index_after(base)
+    let outer = match shape_at(types_after, 0) { .Some(s) => s.kind, .None => p.node(base + 1).kind }
+    p.node(base).can_replace_with(schema, at, at, outer, [])
+}
+
+/// Splits the innermost `depth` nodes around `pos` there, with types as `can_split` takes them.
+pub fn Transform.split(mut t: Transform, schema: Schema, pos: u64, depth: u64 = 1, types_after: Vec<Option<NodeShape>> = []) fails { Error } {
+    let step = split_step(t.doc, schema, pos, depth, types_after)?
+    t.step(schema, step)?
+}
+
+priv fn split_step(doc: Node, schema: Schema, pos: u64, depth: u64, types_after: Vec<Option<NodeShape>>) -> Step fails { Error } {
+    let p = doc.resolve(pos)?
+    if depth > p.depth { fail step_error("The split is deeper than the position") }
+    let before = Fragment.new()
+    let after = Fragment.new()
+    let i = depth
+    while i > 0 {
+        i -= 1
+        let n: view Node = p.node(p.depth - depth + 1 + i)
+        before = Fragment.of([n.with_content(before)])
+        after = Fragment.of([match shape_at(types_after, i.to_i64()) {
+            .Some(s) => s.kind.create(schema, s.attrs.clone(), after, [])?,
+            .None => n.with_content(after),
+        }])
+    }
+    before.append(after)
+    .Replace { from: pos, to: pos, slice: Slice.new(before, depth, depth), structure: true }
+}
+
+/// Whether the blocks before and after `pos` can be joined.
+pub fn can_join(doc: Node, schema: Schema, pos: u64) -> bool {
+    let p = doc.resolve(pos) ?? return false
+    let i = p.index(p.depth)
+    if p.text_offset() > 0 || i == 0 { return false }
+    joinable(p.parent(), schema, i)
+}
+
+/// Whether the children `index - 1` and `index` of a node can become one.
+priv fn joinable(parent: Node, schema: Schema, index: u64) -> bool {
+    if index == 0 || index >= parent.len() { return false }
+    let a: view Node = parent.child(index - 1)
+    if a.is_leaf() || !takes_content(a, schema, parent.child(index)) { return false }
+    parent.can_replace(schema, index, index + 1, Fragment.new(), 0, 0)
+}
+
+/// Whether the content of `b` can go after that of `a`. A node for a line break counts as the text
+/// it can become.
+priv fn takes_content(a: Node, schema: Schema, b: Node) -> bool {
+    let .Some(at) = a.content_match_at(schema, a.len()) else { return false }
+    let line_break = schema.linebreak_replacement()
+    for child in b.content.nodes {
+        let kind = if line_break is .Some(k) && k == child.kind { schema.text_type() } else { child.kind }
+        at = at.match_type(schema, kind) ?? return false
+        if !a.kind.allows_marks(schema, child.marks) { return false }
+    }
+    at.valid_end(schema)
+}
+
+/// The nearest place at or around `pos` where a node that is not a textblock can be joined with the
+/// one after it, going up out of the start of nodes, or out of their end when `direction` is
+/// forward.
+pub fn join_point(doc: Node, schema: Schema, pos: u64, direction: Direction = .Backward) -> Option<u64> {
+    let forward = direction == .Forward
+    let p = doc.resolve(pos) ?? return .None
+    let at = pos
+    let d = p.depth
+    while true {
+        let index = p.index(d) + (if d < p.depth && forward { 1 } else { 0 })
+        let n: view Node = p.node(d)
+        let between = d < p.depth || p.text_offset() == 0
+        if between && index > 0 && !n.child(index - 1).is_textblock() && joinable(n, schema, index) { return .Some(at) }
+        if d == 0 { return .None }
+        at = if forward { p.after(d) } else { p.before(d) }
+        d -= 1
+    }
+    .None
+}
+
+/// Joins the blocks before and after `pos`, and with a `depth` over 1 the last and first nodes in
+/// them that many levels down.
+pub fn Transform.join(mut t: Transform, schema: Schema, pos: u64, depth: u64 = 1) fails { Error } {
+    if depth > pos || pos + depth > t.doc.content.size { fail step_error("There is nothing to join at $pos") }
+    let start = t.steps.len()
+    try { join_blocks(mut t, schema, pos, depth)? } catch { e => {
+        roll_back(mut t, schema, start)
+        fail e
+    } }
+}
+
+priv fn join_blocks(mut t: Transform, schema: Schema, pos: u64, depth: u64) fails { Error } {
+    let map_from = t.steps.len()
+    let kind = t.doc.resolve(pos - depth)?.parent().kind
+    let breaks: BreakChange = if kind.inline_content() { break_change(schema, kind) } else { .Keep }
+    if breaks == .ToText {
+        let after = innermost_node(t.doc, pos + depth)?
+        replace_break_nodes(mut t, schema, after.node, after.pos, map_from)?
+    }
+    if kind.inline_content() {
+        let at = match_at(t.doc, schema, pos - depth)?
+        clear_unfit(mut t, schema, pos + depth - 1, kind, at, breaks == .Keep)?
+    }
+    let from = t.mapping.map_from(map_from, pos - depth, .After)
+    let to = t.mapping.map_from(map_from, pos + depth, .Before)
+    t.step(schema, .Replace { from, to, slice: Slice.empty(), structure: true })?
+    if breaks == .ToNodes {
+        let joined = innermost_node(t.doc, from)?
+        replace_break_texts(mut t, schema, joined.node, joined.pos, t.steps.len())?
+    }
+}
+
+/// The node a position is in, and where it is.
+priv struct PlacedNode { pos: u64, node: Node }
+
+priv fn innermost_node(doc: Node, pos: u64) -> PlacedNode fails { Error } {
+    let p = doc.resolve(pos)?
+    if p.depth == 0 { fail step_error("There is nothing to join at $pos") }
+    PlacedNode { pos: p.before(p.depth), node: p.parent().to_owned() }
+}
+
+/// The match of the content before a position in the node it is in.
+priv fn match_at(doc: Node, schema: Schema, pos: u64) -> Option<ContentMatch> fails { Error } {
+    let p = doc.resolve(pos)?
+    p.parent().content_match_at(schema, p.index(p.depth))
+}
+
+/// The nearest place at or around `pos` where a node of type `kind` can go: `pos` itself, or before
+/// or after the nodes it is at the start or end of.
+pub fn insert_point(doc: Node, schema: Schema, pos: u64, kind: NodeType) -> Option<u64> {
+    let p = doc.resolve(pos) ?? return .None
+    let i = p.index(p.depth)
+    if p.parent().can_replace_with(schema, i, i, kind, []) { return .Some(pos) }
+    if p.parent_offset == 0 {
+        let d = p.depth
+        while d > 0 {
+            d -= 1
+            let at = p.index(d)
+            if p.node(d).can_replace_with(schema, at, at, kind, []) { return .Some(p.before(d + 1)) }
+            if at > 0 { return .None }
+        }
+    }
+    if p.parent_offset == p.parent().content.size {
+        let d = p.depth
+        while d > 0 {
+            d -= 1
+            let at = p.index_after(d)
+            if p.node(d).can_replace_with(schema, at, at, kind, []) { return .Some(p.after(d + 1)) }
+            if at < p.node(d).len() { return .None }
+        }
+    }
+    .None
+}
+
+/// Where a node of type `kind` goes when it can only be at `pos` by splitting the isolating node
+/// around it: right after that node. None when no isolating node is in the way, or nothing around it
+/// takes the node.
+pub fn escape_point(doc: Node, schema: Schema, pos: u64, kind: NodeType) -> Option<u64> {
+    let p = doc.resolve(pos) ?? return .None
+    let isolating: u64 = 0
+    let d = p.depth
+    while true {
+        let i = p.index(d)
+        if p.node(d).can_replace_with(schema, i, i, kind, []) { break }
+        if d == 0 { return .None }
+        if p.node(d).kind.is_isolating() { isolating = d }
+        d -= 1
+    }
+    if isolating == 0 { return .None }
+    insert_point(doc, schema, p.after(isolating), kind)
+}
+
+/// The nearest place at or around `pos` where a slice can be dropped.
+pub fn drop_point(doc: Node, schema: Schema, pos: u64, slice: Slice) -> Option<u64> {
+    let p = doc.resolve(pos) ?? return .None
+    if slice.content.size == 0 { return .Some(pos) }
+    if !is_open_as_said(slice) { return .None }
+    let content = first_level(slice.content, slice.open_start)
+    for wrapping in [false, true] {
+        if wrapping && (slice.open_start > 0 || slice.size() == 0) { break }
+        let d = p.depth + 1
+        while d > 0 {
+            d -= 1
+            // The side of the node around it that is nearer.
+            let after = d < p.depth && pos * 2 > p.start(d + 1) + p.end(d + 1)
+            let i = p.index(d) + (if after { 1 } else { 0 })
+            if !takes_dropped(p.node(d), schema, i, content, wrapping) { continue }
+            return .Some(if d == p.depth { pos } else if after { p.after(d + 1) } else { p.before(d + 1) })
+        }
+    }
+    .None
+}
+
+priv fn takes_dropped(n: Node, schema: Schema, index: u64, content: Fragment, wrapping: bool) -> bool {
+    if !wrapping { return n.can_replace(schema, index, index, content, 0, content.len()) }
+    let .Some(first) = content.first() else { return false }
+    let .Some(at) = n.content_match_at(schema, index) else { return false }
+    let .Some(around) = at.find_wrapping(schema, first.kind) else { return false }
+    around.len() > 0 && n.can_replace_with(schema, index, index, around[0], [])
+}

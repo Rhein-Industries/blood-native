@@ -1,0 +1,136 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/transform/transform.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Transforms: edits of a document, kept as the steps they were made of.
+namespace richtext
+
+/// A document and the steps that were made in it. Every method that edits either does all it says or
+/// fails and leaves the transform as it was.
+@derive(Eq) pub struct Transform {
+    priv doc: Node
+    priv steps: Vec<Step> = []
+    /// What undoes each step.
+    priv inverted: Vec<Step> = []
+    priv mapping: Mapping = Mapping {}
+}
+
+pub fn Transform.new(move doc: Node) -> Transform { Transform { doc: move doc } }
+
+/// The document as it is now.
+pub fn Transform.doc(t: Transform) -> view Node { t.doc }
+
+/// The document, for when the transform is done with.
+pub fn Transform.into_doc(move t: Transform) -> Node { t.doc }
+
+/// The steps made, in order.
+pub fn Transform.steps(t: Transform) -> [Step] { t.steps.view_of() }
+
+/// The steps that undo the ones made, in the same order: the last one undoes the last step.
+pub fn Transform.inverted_steps(t: Transform) -> [Step] { t.inverted.view_of() }
+
+/// Where positions of the document it began with are now.
+pub fn Transform.mapping(t: Transform) -> view Mapping { t.mapping }
+
+/// Makes known that two of the steps undo each other, as when a step is taken back and made again
+/// after others. Positions then come through both unharmed.
+pub fn Transform.set_mirror(mut t: Transform, a: u64, b: u64) { t.mapping.set_mirror(a, b) }
+
+/// Whether any step was made.
+pub fn Transform.is_changed(t: Transform) -> bool { t.steps.len() > 0 }
+
+/// The document it began with, made again by undoing the steps.
+pub fn Transform.before(t: Transform, schema: Schema) -> Node fails { Error } {
+    let doc = t.doc.clone()
+    let i = t.inverted.len()
+    while i > 0 {
+        i -= 1
+        t.inverted[i].apply(schema, mut doc)?
+    }
+    doc
+}
+
+/// Makes a step.
+pub fn Transform.step(mut t: Transform, schema: Schema, move step: Step) fails { Error } {
+    let undo = step.invert(schema, t.doc)
+    step.apply(schema, mut t.doc)?
+    t.mapping.append_map(step.map())
+    t.steps.push(move step)
+    t.inverted.push(undo)
+}
+
+/// Takes back the steps from `len` on.
+priv fn roll_back(mut t: Transform, schema: Schema, len: u64) {
+    while t.steps.len() > len {
+        let _ = t.steps.try_pop()
+        let .Some(undo) = t.inverted.try_pop() else { break }
+        // What undoes the step just made applies to what it made.
+        if (try undo.apply(schema, mut t.doc)) is .Err(_) { break }
+    }
+    truncate_mapping(mut t.mapping, len)
+}
+
+/// Makes some steps, or none of them when one fails.
+priv fn step_all(mut t: Transform, schema: Schema, move steps: Vec<Step>) fails { Error } {
+    let start = t.steps.len()
+    for s in move steps {
+        try { t.step(schema, move s)? } catch { e => {
+            roll_back(mut t, schema, start)
+            fail e
+        } }
+    }
+}
+
+/// A part of a document.
+@derive(Copy, Eq, Show) pub struct Range { pub from: u64, pub to: u64 }
+
+/// The part of the document as it is now that holds everything the steps replaced. Marks do not
+/// count. None when nothing was replaced.
+pub fn Transform.changed_range(t: Transform) -> Option<Range> {
+    let out: Option<Range> = .None
+    for map in t.mapping.maps {
+        if out is .Some(r) { out = .Some(Range { from: map.map(r.from, .After), to: map.map(r.to, .Before) }) }
+        for c in map.changes() {
+            out = match out {
+                .Some(r) => .Some(Range { from: std.num.min<u64>(r.from, c.new_start), to: std.num.max<u64>(r.to, c.new_end) }),
+                .None => .Some(Range { from: c.new_start, to: c.new_end }),
+            }
+        }
+    }
+    out
+}
+
+/// Replaces what is between two positions with a slice, closing and wrapping nodes where that is
+/// needed. Changes nothing when the slice has no place there.
+pub fn Transform.replace(mut t: Transform, schema: Schema, from: u64, to: u64, slice: Slice) fails { Error } {
+    check_range(t.doc, from, to)?
+    if !is_open_as_said(slice) { fail replace_error("The slice is open deeper than it is") }
+    if replace_step(t.doc, schema, from, to, slice) is .Some(s) { t.step(schema, s.clone())? }
+}
+
+priv fn check_range(doc: Node, from: u64, to: u64) fails { Error } {
+    if from > to { fail step_error("The range ends before it starts") }
+    if to > doc.content.size { fail .Position { pos: to, size: doc.content.size } }
+}
+
+/// Replaces what is between two positions with whole nodes.
+pub fn Transform.replace_with(mut t: Transform, schema: Schema, from: u64, to: u64, move nodes: Vec<Node>) fails { Error } {
+    t.replace(schema, from, to, Slice.new(Fragment.of(move nodes), 0, 0))?
+}
+
+/// Deletes what is between two positions.
+pub fn Transform.delete(mut t: Transform, schema: Schema, from: u64, to: u64) fails { Error } {
+    t.replace(schema, from, to, Slice.empty())?
+}
+
+/// Puts whole nodes in at a position.
+pub fn Transform.insert(mut t: Transform, schema: Schema, pos: u64, move nodes: Vec<Node>) fails { Error } {
+    t.replace_with(schema, pos, pos, move nodes)?
+}
+
+/// Sets an attribute of the node at `pos`. One its type does not have is left out.
+pub fn Transform.set_node_attr(mut t: Transform, schema: Schema, pos: u64, name: str, move value: std.json.Value) fails { Error } {
+    t.step(schema, .Attr { pos, name: name.clone(), value: move value })?
+}
+
+/// Sets an attribute of the document itself.
+pub fn Transform.set_doc_attr(mut t: Transform, schema: Schema, name: str, move value: std.json.Value) fails { Error } {
+    t.step(schema, .DocAttr { name: name.clone(), value: move value })?
+}

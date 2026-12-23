@@ -1,0 +1,237 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/transform/map.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Maps of positions: where a position in a document before a change is after it.
+namespace richtext
+
+/// Which side a position keeps to when content is put in right at it: `Before` stays before the new
+/// content, `After` goes after it. ProseMirror's -1 and 1.
+@derive(Copy, Eq, Show) pub enum Assoc { Before, After }
+
+/// A mapped position and what was deleted around it.
+@derive(Copy, Eq, Show) pub struct MapResult {
+    pub pos: u64
+    /// What is on the side the position keeps to was deleted.
+    pub deleted: bool = false
+    /// What was right before it was deleted.
+    pub deleted_before: bool = false
+    /// What was right after it was deleted.
+    pub deleted_after: bool = false
+    /// A deletion went over it, taking both.
+    pub deleted_across: bool = false
+    /// The changed range it was in and how far, to find it again through a mirroring map.
+    priv recover: Option<RecoverPoint> = .None
+}
+
+@derive(Copy, Eq, Show) priv struct RecoverPoint { range: u64, offset: u64 }
+
+/// What positions can be mapped through: one step's map, or a whole mapping.
+pub trait Mappable {
+    fn map_result(m: Self, pos: u64, assoc: Assoc) -> MapResult;
+}
+
+/// A changed range of one step: at `start`, `old` was replaced by `new`, both sizes.
+@derive(Copy, Eq, Show) pub struct MapRange { pub start: u64, pub old: u64, pub new: u64 }
+
+/// The ranges a step changed, in order.
+@derive(Eq) pub struct StepMap {
+    pub ranges: Vec<MapRange> = []
+    /// Maps from the document after the step to the one before it.
+    pub inverted: bool = false
+}
+
+/// A changed range as positions before and after the step.
+@derive(Copy, Eq, Show) pub struct ChangedRange { pub old_start: u64, pub old_end: u64, pub new_start: u64, pub new_end: u64 }
+
+/// A map that changes nothing.
+pub fn StepMap.empty() -> StepMap { StepMap {} }
+
+/// A map that moves every position up by `n`.
+pub fn StepMap.offset(n: i64) -> StepMap {
+    if n == 0 { return StepMap.empty() }
+    if n < 0 { return StepMap { ranges: [MapRange { start: 0, old: (0 - n).to_u64(), new: 0 }] } }
+    StepMap { ranges: [MapRange { start: 0, old: 0, new: n.to_u64() }] }
+}
+
+/// The map from after the step to before it.
+pub fn StepMap.invert(m: StepMap) -> StepMap { StepMap { ranges: m.ranges.clone(), inverted: !m.inverted } }
+
+pub fn StepMap.map(m: StepMap, pos: u64, assoc: Assoc) -> u64 { map_ranges(m, pos, assoc).pos }
+
+impl Mappable for StepMap {
+    fn map_result(m: StepMap, pos: u64, assoc: Assoc) -> MapResult { map_ranges(m, pos, assoc) }
+}
+
+/// Every changed range, in order.
+pub fn StepMap.changes(m: StepMap) -> Vec<ChangedRange> {
+    let out: Vec<ChangedRange> = []
+    let diff: i64 = 0
+    for r in m.ranges {
+        let was = if m.inverted { r.new } else { r.old }
+        let is_now = if m.inverted { r.old } else { r.new }
+        let old_start = if m.inverted { shifted(r.start, 0 - diff) } else { r.start }
+        let new_start = if m.inverted { r.start } else { shifted(r.start, diff) }
+        out.push(ChangedRange { old_start, old_end: old_start + was, new_start, new_end: new_start + is_now })
+        diff += is_now.to_i64() - was.to_i64()
+    }
+    out
+}
+
+priv fn shifted(pos: u64, by: i64) -> u64 { (pos.to_i64() + by).to_u64() }
+
+priv fn map_ranges(m: StepMap, pos: u64, assoc: Assoc) -> MapResult {
+    let diff: i64 = 0
+    for i in 0..m.ranges.len() {
+        let r = m.ranges[i]
+        let start = if m.inverted { shifted(r.start, 0 - diff) } else { r.start }
+        if start > pos { break }
+        let was = if m.inverted { r.new } else { r.old }
+        let is_now = if m.inverted { r.old } else { r.new }
+        let end = start + was
+        if pos <= end {
+            // At an edge of what was replaced a position stays at that edge.
+            let side: Assoc = if was == 0 { assoc } else if pos == start { .Before } else if pos == end { .After } else { assoc }
+            let to = shifted(start, diff) + (if side == .Before { 0 } else { is_now })
+            let edge = if assoc == .Before { start } else { end }
+            let across = was > 0 && pos != start && pos != end
+            return MapResult {
+                pos: to,
+                deleted: was > 0 && pos != edge,
+                deleted_before: was > 0 && pos != start,
+                deleted_after: was > 0 && pos != end,
+                deleted_across: across,
+                recover: if pos == edge { .None } else { .Some(RecoverPoint { range: i, offset: pos - start }) },
+            }
+        }
+        diff += is_now.to_i64() - was.to_i64()
+    }
+    MapResult { pos: shifted(pos, diff) }
+}
+
+/// Where a point in a range that the mirroring map deleted is in this map's result.
+priv fn recovered(m: StepMap, at: RecoverPoint) -> u64 {
+    let diff: i64 = 0
+    if !m.inverted {
+        for i in 0..at.range { diff += m.ranges[i].new.to_i64() - m.ranges[i].old.to_i64() }
+    }
+    shifted(m.ranges[at.range].start, diff) + at.offset
+}
+
+/// Two maps of a mapping that undo each other.
+@derive(Copy, Eq, Show) pub struct Mirror { pub a: u64, pub b: u64 }
+
+/// Maps one after the other. Where a map and its inverse are known to mirror each other, positions
+/// come through what the first deleted unharmed, which undoing and rebasing need.
+@derive(Eq) pub struct Mapping {
+    pub maps: Vec<StepMap> = []
+    pub mirror: Vec<Mirror> = []
+    /// Only the maps `from` to `to` are used.
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+pub fn Mapping.new() -> Mapping { Mapping {} }
+
+pub fn Mapping.of(move maps: Vec<StepMap>) -> Mapping {
+    let to = maps.len()
+    Mapping { maps: move maps, to }
+}
+
+/// How many maps it has.
+pub fn Mapping.len(m: Mapping) -> u64 { m.maps.len() }
+
+/// A copy that uses only the maps `from` to `to`. `part` does it without a copy.
+pub fn Mapping.slice(m: Mapping, from: u64, to: u64) -> Mapping { Mapping { maps: m.maps.clone(), mirror: m.mirror.clone(), from, to } }
+
+/// Adds a map. `mirror` is the map it undoes.
+pub fn Mapping.append_map(mut m: Mapping, move map: StepMap, mirror: Option<u64> = .None) {
+    m.maps.push(move map)
+    m.to = m.maps.len()
+    if mirror is .Some(b) { m.mirror.push(Mirror { a: m.maps.len() - 1, b }) }
+}
+
+/// The map that undoes the map `n`, or that it undoes.
+pub fn Mapping.get_mirror(m: Mapping, n: u64) -> Option<u64> {
+    for pair in m.mirror {
+        if pair.a == n { return .Some(pair.b) }
+        if pair.b == n { return .Some(pair.a) }
+    }
+    .None
+}
+
+/// Adds all maps of `other`, mirrors included.
+pub fn Mapping.append(mut m: Mapping, other: Mapping) {
+    let start = m.maps.len()
+    for i in 0..other.maps.len() {
+        let mirror: Option<u64> = match other.get_mirror(i) { .Some(b) if b < i => .Some(start + b), _ => .None }
+        m.append_map(other.maps[i].clone(), mirror)
+    }
+}
+
+/// Adds what undoes `other`.
+pub fn Mapping.append_inverted(mut m: Mapping, other: Mapping) {
+    let total = m.maps.len() + other.maps.len()
+    let i = other.maps.len()
+    while i > 0 {
+        i -= 1
+        let mirror: Option<u64> = match other.get_mirror(i) { .Some(b) if b > i => .Some(total - b - 1), _ => .None }
+        m.append_map(other.maps[i].invert(), mirror)
+    }
+}
+
+pub fn Mapping.invert(m: Mapping) -> Mapping {
+    let out = Mapping.new()
+    out.append_inverted(m)
+    out
+}
+
+/// Drops the maps from `len` on.
+priv fn truncate_mapping(mut m: Mapping, len: u64) {
+    m.maps.truncate(len)
+    m.mirror.retain({ pair => pair.a < len && pair.b < len })
+    m.from = std.num.min<u64>(m.from, len)
+    m.to = std.num.min<u64>(m.to, len)
+}
+
+pub fn Mapping.map(m: Mapping, pos: u64, assoc: Assoc) -> u64 { through_maps(m, m.from, m.to, pos, assoc).pos }
+
+/// Maps a position through the maps from `from` on, whatever the mapping's own range.
+pub fn Mapping.map_from(m: Mapping, from: u64, pos: u64, assoc: Assoc) -> u64 { through_maps(m, from, m.maps.len(), pos, assoc).pos }
+
+/// The maps `from` to `to` of a mapping.
+@derive(Copy) pub struct MappingPart { priv mapping: view Mapping, priv from: u64, priv to: u64 }
+
+/// The maps `from` to `to`, whatever the mapping's own range, to map positions through right away.
+pub fn Mapping.part(m: Mapping, from: u64, to: u64) -> MappingPart { MappingPart { mapping: m, from, to } }
+
+impl Mappable for MappingPart {
+    fn map_result(p: MappingPart, pos: u64, assoc: Assoc) -> MapResult { through_maps(p.mapping, p.from, p.to, pos, assoc) }
+}
+
+/// Makes known that the maps `a` and `b` undo each other, as when a step is taken back and made
+/// again after other changes.
+pub fn Mapping.set_mirror(mut m: Mapping, a: u64, b: u64) { m.mirror.push(Mirror { a, b }) }
+
+impl Mappable for Mapping {
+    fn map_result(m: Mapping, pos: u64, assoc: Assoc) -> MapResult { through_maps(m, m.from, m.to, pos, assoc) }
+}
+
+priv fn through_maps(m: Mapping, from: u64, to: u64, pos: u64, assoc: Assoc) -> MapResult {
+    let out = MapResult { pos }
+    let i = from
+    while i < to {
+        let r = map_ranges(m.maps[i], out.pos, assoc)
+        if r.recover is .Some(at) && m.get_mirror(i) is .Some(back) && back > i && back < to {
+            out.pos = recovered(m.maps[back], at)
+            i = back + 1
+            continue
+        }
+        out = MapResult {
+            pos: r.pos,
+            deleted: out.deleted || r.deleted,
+            deleted_before: out.deleted_before || r.deleted_before,
+            deleted_after: out.deleted_after || r.deleted_after,
+            deleted_across: out.deleted_across || r.deleted_across,
+        }
+        i += 1
+    }
+    out
+}

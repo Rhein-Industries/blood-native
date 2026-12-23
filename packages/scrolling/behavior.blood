@@ -7,6 +7,7 @@ namespace scrolling
 /// Room at the four edges, in points.
 @derive(Copy, Eq) pub struct Insets { pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0, pub left: f64 = 0.0 }
 
+/// The same room at each edge.
 pub fn Insets.all(x: f64) -> Insets { Insets { top: x, right: x, bottom: x, left: x } }
 
 /// Which point of an item snapped to meets the same point of the viewport.
@@ -15,6 +16,7 @@ pub fn Insets.all(x: f64) -> Insets { Insets { top: x, right: x, bottom: x, left
 /// How far the content fades out at each end of the axis.
 @derive(Copy, Eq) pub struct Fading { pub start: f64 = 0.0, pub end: f64 = 0.0 }
 
+/// The same length at both ends.
 pub fn Fading.both(length: f64) -> Fading { Fading { start: length, end: length } }
 
 /// How a scroll view scrolls.
@@ -38,7 +40,7 @@ pub struct Behavior {
     pub smooth_wheel: bool = false
     /// Points one line of a mouse wheel scrolls; `0` is the platform's own.
     pub wheel_line: f64 = 0.0
-    /// Room around the content.
+    /// Room around the content. In a mirrored view `left` is before its start, on the right.
     pub content_inset: Insets = Insets {}
     /// How far the indicator keeps from each edge of the view.
     pub indicator_inset: Insets = Insets {}
@@ -92,13 +94,6 @@ pub fn Behavior.rate(b: Behavior) -> f64 {
     else { 0.998 }
 }
 
-priv fn Behavior.snap_count(b: Behavior, viewport: f64, max: f64) -> u64 {
-    if b.snap_interval > 0.0 { ((max + b.snap_shift(viewport)) / b.snap_interval).ceil().max(0.0).to_u64() + 1 }
-    else if b.snap_offsets.len() > 0 { b.snap_offsets.len() }
-    else if b.paging { (max / viewport.max(1.0)).ceil().to_u64() + 1 }
-    else { 0 }
-}
-
 /// Moves the item at a multiple of the interval to where it aligns.
 priv fn Behavior.snap_shift(b: Behavior, viewport: f64) -> f64 {
     match b.snap_align {
@@ -108,10 +103,42 @@ priv fn Behavior.snap_shift(b: Behavior, viewport: f64) -> f64 {
     }
 }
 
-priv fn Behavior.snap_point(b: Behavior, i: u64, viewport: f64, max: f64) -> f64 {
-    if b.snap_interval > 0.0 { held(i.to_f64() * b.snap_interval - b.snap_shift(viewport), 0.0, max) }
-    else if b.snap_offsets.len() > 0 { held(b.snap_offsets[i], 0.0, max) }
-    else { (i.to_f64() * viewport.max(1.0)).min(max) }
+/// What a release looks for among the snap points: the first one from `from` on in the direction it
+/// goes, or the nearest when it is slow. With one step the point it is at does not count.
+@derive(Copy) priv struct Snap { from: f64, velocity: f64, step: bool }
+
+/// Where the points it looks for begin, by half a point of rounding from `from`.
+priv fn Snap.edge(s: Snap) -> f64 {
+    let slack = if s.step { 0.5 } else { -0.5 }
+    if s.velocity > SNAP_SLOW { s.from + slack } else if s.velocity < -SNAP_SLOW { s.from - slack } else { s.from }
+}
+
+/// `p` when it suits the release better than `best`. Points may come in any order.
+priv fn Snap.better(s: Snap, best: Option<f64>, p: f64) -> Option<f64> {
+    if !p.is_finite() { return best }
+    let edge = s.edge()
+    let suits = if s.velocity > SNAP_SLOW {
+        let beyond = if s.step { p > edge } else { p >= edge }
+        beyond && (if best is .Some(q) { p < q } else { true })
+    } else if s.velocity < -SNAP_SLOW {
+        let beyond = if s.step { p < edge } else { p <= edge }
+        beyond && (if best is .Some(q) { p > q } else { true })
+    } else if best is .Some(q) { (p - s.from).abs() < (q - s.from).abs() }
+    else { true }
+    if suits { .Some(p) } else { best }
+}
+
+/// The best of the points `every` apart, `shift` before their multiples, up to the first at `max` or
+/// past it. Only those around the edge can be: a long list has many.
+priv fn Snap.among(s: Snap, every: f64, shift: f64, max: f64) -> Option<f64> {
+    let last = ((max + shift) / every).ceil().max(0.0)
+    let middle = ((s.edge() + shift) / every).round()
+    let best: Option<f64> = .None
+    for k in 0..5 {
+        let i = held(middle + k.to_f64() - 2.0, 0.0, last)
+        best = s.better(best, held(i * every - shift, 0.0, max))
+    }
+    best
 }
 
 /// The snap point a fling ends at, or `.None` without snapping or paging. `offset` is where the drag
@@ -119,24 +146,12 @@ priv fn Behavior.snap_point(b: Behavior, i: u64, viewport: f64, max: f64) -> f64
 /// other snapping rounds `projected` in the direction of the fling.
 pub fn Behavior.snap_target(b: Behavior, offset: f64, projected: f64, velocity: f64, viewport: f64, content: f64) -> Option<f64> {
     let max = (content - viewport).max(0.0)
-    let count = b.snap_count(viewport, max)
-    if count == 0 { return .None }
     let step = b.one_step || (b.paging && !b.snaps())
-    // With one step the current point does not count; otherwise the projected one does.
-    let from = if step { offset } else { projected }
-    let slack = if step { 0.5 } else { -0.5 }
+    let s = Snap { from: if step { offset } else { projected }, velocity, step }
     let best: Option<f64> = .None
-    for i in 0..count {
-        let p = b.snap_point(i, viewport, max)
-        let better = if velocity > SNAP_SLOW {
-            let beyond = if step { p > from + slack } else { p >= from + slack }
-            beyond && (if best is .Some(q) { p < q } else { true })
-        } else if velocity < -SNAP_SLOW {
-            let beyond = if step { p < from - slack } else { p <= from - slack }
-            beyond && (if best is .Some(q) { p > q } else { true })
-        } else if best is .Some(q) { (p - from).abs() < (q - from).abs() }
-        else { true }
-        if better { best = .Some(p) }
-    }
+    if b.snap_interval > 0.0 { best = s.among(b.snap_interval, b.snap_shift(viewport), max) }
+    else if b.snap_offsets.len() > 0 { for o in b.snap_offsets { best = s.better(best, held(o, 0.0, max)) } }
+    else if b.paging { best = s.among(viewport.max(1.0), 0.0, max) }
+    else { return .None }
     .Some(best ?? (if velocity > 0.0 { max } else { 0.0 }))
 }

@@ -1,0 +1,524 @@
+// Ported from nsh crates/nsh-base/src/calendar.rs, crates/nsh-base/src/date_picker.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Dates and times written and read by a pattern such as `%Y/%m/%d %H:%M`.
+///
+/// The fields: `%Y` `%C` `%y` `%G` `%g` years, `%q` quarter, `%m` `%b` `%h` `%B` months, `%d` `%e`
+/// `%j` days, `%a` `%A` `%u` `%w` weekdays, `%U` `%W` `%V` weeks, `%H` `%k` `%I` `%l` hours, `%p` `%P`
+/// day period, `%M`, `%S`, `%f` `%3f` `%6f` `%9f` and `%.f` `%.3f` `%.6f` `%.9f` fractions, `%s` seconds
+/// since 1970, and the whole forms `%F` `%D` `%x` `%v` `%T` `%X` `%R` `%r` `%c`. `%-d` writes a number
+/// without padding, `%_d` with spaces and `%0d` with zeros. `%%`, `%n` and `%t` are themselves.
+///
+/// Zone fields such as `%Z` are not known here: see [`Zone`].
+namespace dates
+
+/// Names of months, weekdays and day periods in one language.
+@derive(Eq)
+pub struct Names {
+    /// As a date writes them, January first.
+    pub months: [str; 12]
+    pub months_short: [str; 12]
+    /// Sunday first.
+    pub weekdays: [str; 7]
+    pub weekdays_short: [str; 7]
+    /// The narrowest months, where they are not the first letter.
+    pub months_narrow: Option<[str; 12]> = .None
+    /// Months standing alone, where they differ.
+    pub months_alone: Option<[str; 12]> = .None
+    pub am: str = "AM"
+    pub pm: str = "PM"
+}
+
+/// The English names.
+pub fn Names.english() -> Names {
+    Names {
+        months: [
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December",
+        ],
+        months_short: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+        weekdays: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
+        weekdays_short: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+    }
+}
+
+/// `d` written by `pattern` with English names. `.None` when the pattern has a field that is not
+/// known or needs a time.
+pub fn Date.format(d: Date, pattern: str) -> Option<str> {
+    format_pattern(.Some(d), .None, pattern, Names.english())
+}
+
+/// `t` written by `pattern` with English day periods. `.None` when the pattern has a field that is
+/// not known or needs a date.
+pub fn Time.format(t: Time, pattern: str) -> Option<str> {
+    format_pattern(.None, .Some(t), pattern, Names.english())
+}
+
+/// `dt` written by `pattern` with English names. `.None` when the pattern has a field that is not
+/// known.
+pub fn DateTime.format(dt: DateTime, pattern: str) -> Option<str> {
+    format_pattern(.Some(dt.date), .Some(dt.time), pattern, Names.english())
+}
+
+/// What a pattern writes for `date` and `time` with `names`. `.None` when it has a field that is not
+/// known or one that needs the part that is not given.
+pub fn format_pattern(date: Option<Date>, time: Option<Time>, pattern: str, names: Names) -> Option<str> {
+    let out = ""
+    if push_pattern(mut out, date, time, pattern, names) { .Some(out) } else { .None }
+}
+
+/// How a number is padded.
+@derive(Copy, Eq)
+priv enum Pad {
+    Zero
+    Space
+    Bare
+}
+
+/// Whether `pattern` could be written. What was written before a bad field stays in `out`.
+priv fn push_pattern(mut out: str, date: Option<Date>, time: Option<Time>, pattern: str, names: Names) -> bool {
+    let at: u64 = 0
+    let end = pattern.len()
+    while at < end {
+        let next = std.text.find_byte_in(pattern, at, end, '%')
+        out.push(pattern[at..next])
+        if next == end {
+            return true
+        }
+        at = next + 1
+        let pad: Option<Pad> = .None
+        if at < end {
+            pad = match pattern.byte(at) {
+                '-' => .Some(.Bare),
+                '_' => .Some(.Space),
+                '0' => .Some(.Zero),
+                _ => .None,
+            }
+        }
+        if pad is .Some(_) {
+            at += 1
+        }
+        if at >= end {
+            return false
+        }
+        let field = pattern.byte(at)
+        at += 1
+        if pad is .None && field == '.' || field >= '1' && field <= '9' {
+            let .Some(t) = time else { return false }
+            let .Some(after) = push_fraction(mut out, t.nano, pattern, at - 1) else { return false }
+            at = after
+            continue
+        }
+        if number_field(field, date, time) is .Some(n) {
+            push_number(mut out, n, pad ?? n.pad)
+            continue
+        }
+        if pad is .Some(_) {
+            return false
+        }
+        if !push_text_field(mut out, field, date, time, names) {
+            return false
+        }
+    }
+    true
+}
+
+/// A number a field stands for, its width and usual padding.
+@derive(Copy)
+priv struct Number {
+    value: i64
+    width: u64
+    pad: Pad = .Zero
+    /// Whether years outside 0 to 9999 get a sign.
+    year: bool = false
+}
+
+priv fn push_number(mut out: str, n: Number, pad: Pad) {
+    let value = n.value
+    let width = n.width
+    if n.year && value > 9999 {
+        out.push("+")
+    }
+    if value < 0 {
+        out.push("-")
+        value = -value
+        width = if width > 0 { width - 1 } else { 0 }
+        if n.year {
+            width = n.width
+        }
+    }
+    match pad {
+        .Zero => push_filled(mut out, value, width, "0"),
+        .Space => push_filled(mut out, value, width, " "),
+        .Bare => push_filled(mut out, value, 0, ""),
+    }
+}
+
+priv fn number_field(field: u8, date: Option<Date>, time: Option<Time>) -> Option<Number> {
+    if time is .Some(t) {
+        let hour = t.hour.to_i64()
+        let hour12 = HourCycle.H12.hour(t.hour).to_i64()
+        let found: Option<Number> = match field {
+            'H' => .Some(Number { value: hour, width: 2 }),
+            'k' => .Some(Number { value: hour, width: 2, pad: .Space }),
+            'I' => .Some(Number { value: hour12, width: 2 }),
+            'l' => .Some(Number { value: hour12, width: 2, pad: .Space }),
+            'M' => .Some(Number { value: t.minute.to_i64(), width: 2 }),
+            'S' => .Some(Number { value: t.second.to_i64(), width: 2 }),
+            'f' => .Some(Number { value: t.nano.to_i64(), width: 9 }),
+            _ => .None,
+        }
+        if found is .Some(_) {
+            return found
+        }
+        if field == 's' && date is .Some(d) {
+            return .Some(Number { value: d.to_days() * 86_400 + t.to_seconds(), width: 1 })
+        }
+    }
+    let .Some(d) = date else { return .None }
+    let year = d.year.to_i64()
+    let weekday = d.weekday().to_i64()
+    let day0 = d.day_of_year() - 1
+    match field {
+        'Y' => .Some(Number { value: year, width: 4, year: true }),
+        'C' => .Some(Number { value: floor_div(year, 100), width: 2 }),
+        'y' => .Some(Number { value: floor_mod(year, 100), width: 2 }),
+        'G' => .Some(Number { value: d.iso_week().year.to_i64(), width: 4, year: true }),
+        'g' => .Some(Number { value: floor_mod(d.iso_week().year.to_i64(), 100), width: 2 }),
+        'q' => .Some(Number { value: (d.month.to_i64() + 2) / 3, width: 1 }),
+        'm' => .Some(Number { value: d.month.to_i64(), width: 2 }),
+        'd' => .Some(Number { value: d.day.to_i64(), width: 2 }),
+        'e' => .Some(Number { value: d.day.to_i64(), width: 2, pad: .Space }),
+        'j' => .Some(Number { value: day0 + 1, width: 3 }),
+        'w' => .Some(Number { value: weekday, width: 1 }),
+        'u' => .Some(Number { value: if weekday == 0 { 7 } else { weekday }, width: 1 }),
+        'U' => .Some(Number { value: (day0 + 7 - weekday) / 7, width: 2 }),
+        'W' => .Some(Number { value: (day0 + 7 - floor_mod(weekday - 1, 7)) / 7, width: 2 }),
+        'V' => .Some(Number { value: d.iso_week().week.to_i64(), width: 2 }),
+        _ => .None,
+    }
+}
+
+priv fn push_text_field(mut out: str, field: u8, date: Option<Date>, time: Option<Time>, names: Names) -> bool {
+    let whole: str = match field {
+        'F' => "%Y-%m-%d",
+        'D' | 'x' => "%m/%d/%y",
+        'v' => "%e-%b-%Y",
+        'T' | 'X' => "%H:%M:%S",
+        'R' => "%H:%M",
+        'r' => "%I:%M:%S %p",
+        'c' => "%a %b %e %H:%M:%S %Y",
+        _ => "",
+    }
+    if !whole.is_empty() {
+        return push_pattern(mut out, date, time, whole, names)
+    }
+    match field {
+        '%' => {
+            out.push("%")
+            return true
+        }
+        'n' => {
+            out.push("\n")
+            return true
+        }
+        't' => {
+            out.push("\t")
+            return true
+        }
+        _ => {}
+    }
+    if (field == 'p' || field == 'P') && time is .Some(t) {
+        let period: str = if t.hour < 12 { names.am } else { names.pm }
+        out.push(if field == 'P' { std.text.lower(period) } else { period })
+        return true
+    }
+    let .Some(d) = date else { return false }
+    let month = d.month.to_u64() - 1
+    let weekday = d.weekday().to_u64()
+    match field {
+        'B' => out.push(names.months[month]),
+        'b' | 'h' => out.push(names.months_short[month]),
+        'A' => out.push(names.weekdays[weekday]),
+        'a' => out.push(names.weekdays_short[weekday]),
+        _ => return false,
+    }
+    true
+}
+
+/// Writes the fraction field at `at` (`.f`, `.3f`, `3f`, ...) and gives where the pattern goes on, or
+/// `.None` when it is not one.
+priv fn push_fraction(mut out: str, nano: u32, pattern: str, at: u64) -> Option<u64> {
+    let i = at
+    let dot = pattern.byte(i) == '.'
+    if dot {
+        i += 1
+    }
+    let digits: u64 = 0
+    if i < pattern.len() && pattern.byte(i) != 'f' {
+        digits = (pattern.byte(i) - '0').to_u64()
+        if digits != 3 && digits != 6 && digits != 9 {
+            return .None
+        }
+        i += 1
+    }
+    if i >= pattern.len() || pattern.byte(i) != 'f' {
+        return .None
+    }
+    if digits == 0 {
+        // `%.f` writes as many thousands as the fraction needs, and nothing for a whole second.
+        if nano == 0 {
+            return .Some(i + 1)
+        }
+        digits = if nano % 1_000_000 == 0 { 3 } else if nano % 1000 == 0 { 6 } else { 9 }
+    }
+    if dot {
+        out.push(".")
+    }
+    let all = ""
+    push_zeros(mut all, nano.to_i64(), 9)
+    out.push(all[0..digits])
+    .Some(i + 1)
+}
+
+/// What a pattern found in a text. A field the pattern does not have is `.None`.
+priv struct Scanned {
+    year: Option<i64> = .None
+    month: Option<i64> = .None
+    day: Option<i64> = .None
+    day_of_year: Option<i64> = .None
+    weekday: Option<i64> = .None
+    hour: Option<i64> = .None
+    hour12: Option<i64> = .None
+    pm: Option<bool> = .None
+    minute: Option<i64> = .None
+    second: Option<i64> = .None
+    nano: Option<i64> = .None
+}
+
+/// Reads a date a pattern describes, with English names in any case. `.None` when the text does not
+/// follow the pattern, names no such day, or the pattern leaves the day open.
+///
+/// Reading knows the fields `%Y` `%y` `%m` `%b` `%h` `%B` `%d` `%e` `%j` `%a` `%A` `%H` `%k` `%I` `%l`
+/// `%p` `%P` `%M` `%S` `%.f` `%F` `%D` `%x` `%T` `%X` `%R` `%r` `%%` `%n` `%t`. A two-digit year is 1970
+/// to 2069.
+pub fn Date.parse_format(text: str, pattern: str) -> Option<Date> {
+    parse_pattern_date(text, pattern, Names.english())
+}
+
+/// Reads a time a pattern describes. See [`Date.parse_format`].
+pub fn Time.parse_format(text: str, pattern: str) -> Option<Time> {
+    let .Some(found) = scan_whole(text, pattern, Names.english()) else { return .None }
+    found.time()
+}
+
+/// Reads a date and time a pattern describes. See [`Date.parse_format`].
+pub fn DateTime.parse_format(text: str, pattern: str) -> Option<DateTime> {
+    let .Some(found) = scan_whole(text, pattern, Names.english()) else { return .None }
+    let .Some(date) = found.date() else { return .None }
+    let .Some(time) = found.time() else { return .None }
+    .Some(DateTime { date, time })
+}
+
+/// [`Date.parse_format`] with the names of another language.
+pub fn parse_pattern_date(text: str, pattern: str, names: Names) -> Option<Date> {
+    let .Some(found) = scan_whole(text, pattern, names) else { return .None }
+    found.date()
+}
+
+priv fn Scanned.date(found: Scanned) -> Option<Date> {
+    let .Some(year) = found.year else { return .None }
+    if year < std.i32.MIN.to_i64() || year > std.i32.MAX.to_i64() {
+        return .None
+    }
+    let date: Option<Date> = match (found.month, found.day, found.day_of_year) {
+        (.Some(month), .Some(d), _) => Date.ymd(year.to_i32(), month, d),
+        (.None, .None, .Some(n)) => {
+            let first = Date { year: year.to_i32(), month: 1, day: 1 }
+            let d = first.add_days(n - 1)
+            if n >= 1 && d.year == first.year { Option.Some(d) } else { Option.None }
+        }
+        _ => .None,
+    }
+    let .Some(d) = date else { return .None }
+    // Fields that say more than needed must agree.
+    if found.weekday is .Some(w) && w != d.weekday().to_i64() {
+        return .None
+    }
+    if found.day_of_year is .Some(n) && n != d.day_of_year() {
+        return .None
+    }
+    .Some(d)
+}
+
+priv fn Scanned.time(found: Scanned) -> Option<Time> {
+    let hour: i64 = match (found.hour, found.hour12, found.pm) {
+        (.Some(h), _, _) => h,
+        (.None, .Some(h), .Some(pm)) => {
+            if h < 1 || h > 12 {
+                return .None
+            }
+            h % 12 + (if pm { 12 } else { 0 })
+        }
+        _ => return .None,
+    }
+    let .Some(minute) = found.minute else { return .None }
+    let .Some(t) = Time.hms(hour, minute, found.second ?? 0) else { return .None }
+    .Some(Time { hour: t.hour, minute: t.minute, second: t.second, nano: (found.nano ?? 0).to_u32() })
+}
+
+priv fn scan_whole(text: str, pattern: str, names: Names) -> Option<Scanned> {
+    let found = Scanned {}
+    let end = scan_pattern(text, 0, pattern, names, mut found)
+    if end is .Some(at) && at == text.len() { .Some(found) } else { .None }
+}
+
+/// Reads `text` from `at` by `pattern` and gives where it stopped.
+priv fn scan_pattern(text: str, at: u64, pattern: str, names: Names, mut found: Scanned) -> Option<u64> {
+    let pos = at
+    let p: u64 = 0
+    while p < pattern.len() {
+        let c = pattern.byte(p)
+        if c != '%' {
+            if std.text.is_ascii_space(c) {
+                // White space stands for any amount of it.
+                pos = skip_spaces(text, pos)
+                p += 1
+                continue
+            }
+            if pos >= text.len() || text.byte(pos) != c {
+                return .None
+            }
+            pos += 1
+            p += 1
+            continue
+        }
+        p += 1
+        if p < pattern.len() && (pattern.byte(p) == '-' || pattern.byte(p) == '_' || pattern.byte(p) == '0') {
+            p += 1
+        }
+        if p >= pattern.len() {
+            return .None
+        }
+        let field = pattern.byte(p)
+        p += 1
+        if field == '.' {
+            if p >= pattern.len() || pattern.byte(p) != 'f' {
+                return .None
+            }
+            p += 1
+            if pos < text.len() && text.byte(pos) == '.' {
+                let .Some(digits) = scan_digits(text, pos + 1, 9) else { return .None }
+                let nano = digits.value
+                for _ in digits.end - pos - 1..9 {
+                    nano = nano * 10
+                }
+                found.nano = .Some(nano)
+                pos = digits.end
+            } else {
+                found.nano = .Some(0)
+            }
+            continue
+        }
+        let whole: str = match field {
+            'F' => "%Y-%m-%d",
+            'D' | 'x' => "%m/%d/%y",
+            'T' | 'X' => "%H:%M:%S",
+            'R' => "%H:%M",
+            'r' => "%I:%M:%S %p",
+            _ => "",
+        }
+        let next: Option<u64> = if whole.is_empty() {
+            scan_field(text, pos, field, names, mut found)
+        } else {
+            scan_pattern(text, pos, whole, names, mut found)
+        }
+        let .Some(after) = next else { return .None }
+        pos = after
+    }
+    .Some(pos)
+}
+
+priv fn skip_spaces(text: str, at: u64) -> u64 {
+    let pos = at
+    while pos < text.len() && std.text.is_ascii_space(text.byte(pos)) {
+        pos += 1
+    }
+    pos
+}
+
+priv fn scan_field(text: str, at: u64, field: u8, names: Names, mut found: Scanned) -> Option<u64> {
+    match field {
+        '%' => return if at < text.len() && text.byte(at) == '%' { Option.Some(at + 1) } else { Option.None },
+        'n' | 't' => return .Some(skip_spaces(text, at)),
+        'B' | 'b' | 'h' => {
+            let .Some(hit) = scan_name(text, at, names.months, names.months_short) else { return .None }
+            found.month = .Some(hit.value + 1)
+            return .Some(hit.end)
+        }
+        'A' | 'a' => {
+            let .Some(hit) = scan_name(text, at, names.weekdays, names.weekdays_short) else { return .None }
+            found.weekday = .Some(hit.value)
+            return .Some(hit.end)
+        }
+        'p' | 'P' => {
+            let periods: [str; 2] = [names.am.clone(), names.pm.clone()]
+            let .Some(hit) = scan_name(text, at, periods, periods) else { return .None }
+            found.pm = .Some(hit.value == 1)
+            return .Some(hit.end)
+        }
+        _ => {}
+    }
+    let start = skip_spaces(text, at)
+    let negative = field == 'Y' && start < text.len() && text.byte(start) == '-'
+    let limit: u64 = match field { 'Y' => if negative { 9 } else { 4 }, 'j' => 3, _ => 2 }
+    let .Some(digits) = scan_digits(text, if negative { start + 1 } else { start }, limit) else { return .None }
+    let value = if negative { -digits.value } else { digits.value }
+    match field {
+        'Y' => found.year = .Some(value),
+        'y' => found.year = .Some(if value < 70 { 2000 + value } else { 1900 + value }),
+        'm' => found.month = .Some(value),
+        'd' | 'e' => found.day = .Some(value),
+        'j' => found.day_of_year = .Some(value),
+        'H' | 'k' => found.hour = .Some(value),
+        'I' | 'l' => found.hour12 = .Some(value),
+        'M' => found.minute = .Some(value),
+        'S' => found.second = .Some(value),
+        _ => return .None,
+    }
+    .Some(digits.end)
+}
+
+/// The longest of the names that `text` has at `at`, in any case: its index and where it ends.
+priv fn scan_name(text: str, at: u64, long: [str], short: [str]) -> Option<Digits> {
+    let index: u64 = 0
+    let end = at
+    for i in 0..long.len {
+        let reach = match_name(text, at, long[i]) ?? match_name(text, at, short[i]) ?? at
+        if reach > end {
+            index = i
+            end = reach
+        }
+    }
+    if end == at { .None } else { .Some(Digits { value: index.to_i64(), end }) }
+}
+
+/// Where `name` ends when `text` has it at `at`, in any case. An empty name is nowhere.
+priv fn match_name(text: str, at: u64, name: str) -> Option<u64> {
+    if name.is_empty() {
+        return .None
+    }
+    if text.matches_at(at, name) {
+        return .Some(at + name.len())
+    }
+    let wanted = std.text.lower(name)
+    let seen = ""
+    let end = at
+    while end < text.len() && seen.len() < wanted.len() {
+        let next = end + 1
+        while next < text.len() && !text.is_char_boundary(next) {
+            next += 1
+        }
+        seen.push(std.text.lower(text[end..next]))
+        end = next
+    }
+    if seen == wanted { .Some(end) } else { .None }
+}

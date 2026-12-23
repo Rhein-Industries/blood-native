@@ -1,0 +1,553 @@
+// Ported from nsh crates/nsh-core/src/list_diff.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// How a keyed list changed: which rows stayed, moved, came and went. A list that knows this keeps
+/// each row's measured size and its cell wherever the row goes.
+namespace lists
+
+/// "No old row" in a table of old rows.
+priv const NONE: u64 = 18_446_744_073_709_551_615
+
+/// A stretch of a list's new rows.
+@derive(Copy, Eq, Show) pub enum Run {
+    /// `len` rows that were at `from`, in the order the rows around them kept.
+    Kept { from: u64, len: u64 }
+    /// `len` rows that were at `from` and changed place among the kept rows.
+    Moved { from: u64, len: u64 }
+    /// This many rows whose keys are new.
+    Inserted(u64)
+}
+
+/// How many new rows the run covers.
+pub fn Run.len(r: Run) -> u64 {
+    match r {
+        .Kept { len, .. } => len,
+        .Moved { len, .. } => len,
+        .Inserted(len) => len,
+    }
+}
+
+/// The old index of the run's first row, unless the rows are new.
+pub fn Run.source(r: Run) -> Option<u64> {
+    match r {
+        .Kept { from, .. } => .Some(from),
+        .Moved { from, .. } => .Some(from),
+        .Inserted(_) => .None,
+    }
+}
+
+/// `removed` rows at `at` replaced by `inserted` new ones.
+@derive(Copy, Eq, Show) pub struct Splice { pub at: u64 = 0, pub removed: u64 = 0, pub inserted: u64 = 0 }
+
+/// An old row and where it is now.
+@derive(Copy, Eq, Show) pub struct Pair { pub from: u64, pub to: u64 }
+
+/// What a diff knows. Which rows kept their order takes a pass over all of them, and moving a list
+/// needs only where each row went, so the runs are worked out when asked for.
+priv enum Pairing {
+    Runs(Vec<Run>)
+    /// The first `start` and the last `end` rows stayed. `sources[j]` is the old index of new row
+    /// `start + j`, or `NONE`.
+    Rows { start: u64, end: u64, sources: Vec<u64> }
+    /// Like `Rows`, but only these rows between are known, sorted by old index.
+    Pairs { start: u64, end: u64, pairs: Vec<Pair> }
+}
+
+/// How a list's rows changed. Old rows that no run covers were removed.
+pub struct Diff {
+    pub old_len: u64
+    pub new_len: u64
+    priv pairing: Pairing
+}
+
+impl Eq for Diff {
+    fn eq(a: Diff, b: Diff) -> bool {
+        a.old_len == b.old_len && a.new_len == b.new_len && a.runs() == b.runs()
+    }
+}
+
+/// How the rows with keys `old` became the rows with keys `new`, or `None` when they are the same.
+/// Repeated keys pair up in order: the second `x` before is the second `x` after.
+pub fn Diff.new<K: Eq + Hash + Clone>(old: [K], new: [K]) -> Option<Diff> {
+    let (start, end) = common_ends<K>(old, new)
+    if start + end == old.len() && start + end == new.len() { return .None }
+    let sources = match_keys<K>(old[start..old.len() - end], new[start..new.len() - end], start)
+    .Some(Diff { old_len: old.len(), new_len: new.len(), pairing: .Rows { start, end, sources: move sources } })
+}
+
+/// `Diff.new` for rows that may have no key. Such a row matches no other.
+pub fn Diff.partial<K: Eq + Hash + Clone>(old: [Option<K>], new: [Option<K>]) -> Option<Diff> {
+    let most = if old.len() < new.len() { old.len() } else { new.len() }
+    let start: u64 = 0
+    while start < most && same_key<K>(old[start], new[start]) { start += 1 }
+    let end: u64 = 0
+    while start + end < most && same_key<K>(old[old.len() - 1 - end], new[new.len() - 1 - end]) { end += 1 }
+    if start + end == old.len() && start + end == new.len() { return .None }
+    // The rows without a key stay out of the match.
+    let (keyed, slots): (Vec<u64>, Vec<u64>) = ([], [])
+    let (olds, news): (Vec<K>, Vec<K>) = ([], [])
+    for i in start..old.len() - end {
+        if old[i] is .Some(k) {
+            keyed.push(i)
+            olds.push(k.clone())
+        }
+    }
+    for j in start..new.len() - end {
+        if new[j] is .Some(k) {
+            slots.push(j)
+            news.push(k.clone())
+        }
+    }
+    let found = match_keys<K>(olds, news, 0)
+    let sources = Vec.filled<u64>(new.len() - start - end, NONE)
+    for n in 0..found.len() {
+        if found[n] != NONE { sources[slots[n] - start] = keyed[found[n]] }
+    }
+    .Some(Diff { old_len: old.len(), new_len: new.len(), pairing: .Rows { start, end, sources: move sources } })
+}
+
+/// Like `Diff.new`, but only finds where the old rows `rows` went, in two passes over the keys. A
+/// list of a million rows shows and has measured a few of them, and asks for those alone. Such a
+/// diff answers `new_indices` for `rows`, and takes every other changed row for a new one.
+pub fn Diff.of_rows<K: Eq + Hash + Clone>(old: [K], new: [K], rows: [u64]) -> Option<Diff> {
+    let (start, end) = common_ends<K>(old, new)
+    let (removed, inserted) = (old.len() - start - end, new.len() - start - end)
+    if removed == 0 && inserted == 0 { return .None }
+    if removed == 0 || inserted == 0 {
+        return .Some(Diff.splice(old.len(), Splice { at: start, removed, inserted }))
+    }
+    let asked: Vec<u64> = [r for r in rows if r < old.len()]
+    asked.sort_by { a, b => a.cmp(b) }
+    asked.dedup()
+    let pairs = sparse_pairs<K>(old, new, asked, start, end)
+    pairs.sort_by { a, b => a.from.cmp(b.from) }
+    .Some(Diff { old_len: old.len(), new_len: new.len(), pairing: .Pairs { start, end, pairs: move pairs } })
+}
+
+/// A diff that knows only where the rows of `pairs` went.
+pub fn Diff.of_pairs(old_len: u64, new_len: u64, move pairs: Vec<Pair>) -> Diff {
+    pairs.sort_by { a, b => a.from.cmp(b.from) }
+    Diff { old_len, new_len, pairing: .Pairs { start: 0, end: 0, pairs: move pairs } }
+}
+
+/// The diff of one splice in a list of `old_len` rows.
+pub fn Diff.splice(old_len: u64, s: Splice) -> Diff {
+    let at = if s.at < old_len { s.at } else { old_len }
+    let removed = if s.removed < old_len - at { s.removed } else { old_len - at }
+    let runs: Vec<Run> = []
+    push_run(mut runs, .Kept { from: 0, len: at })
+    push_run(mut runs, .Inserted(s.inserted))
+    push_run(mut runs, .Kept { from: at + removed, len: old_len - at - removed })
+    Diff { old_len, new_len: old_len - removed + s.inserted, pairing: .Runs(move runs) }
+}
+
+/// The diff of moving the `len` rows at `from` so that the first of them lands at `to`, counted in
+/// the rows after the move. `None` when nothing moves.
+pub fn Diff.moved(old_len: u64, from: u64, len: u64, to: u64) -> Option<Diff> {
+    if from >= old_len || len == 0 { return .None }
+    let n = std.num.min(len, old_len - from)
+    let at = std.num.min(to, old_len - n)
+    if at == from { return .None }
+    let runs: Vec<Run> = []
+    if at < from {
+        push_run(mut runs, .Kept { from: 0, len: at })
+        push_run(mut runs, .Moved { from, len: n })
+        push_run(mut runs, .Kept { from: at, len: from - at })
+        push_run(mut runs, .Kept { from: from + n, len: old_len - from - n })
+    } else {
+        push_run(mut runs, .Kept { from: 0, len: from })
+        push_run(mut runs, .Kept { from: from + n, len: at - from })
+        push_run(mut runs, .Moved { from, len: n })
+        push_run(mut runs, .Kept { from: at + n, len: old_len - at - n })
+    }
+    .Some(Diff { old_len, new_len: old_len, pairing: .Runs(move runs) })
+}
+
+/// A diff made of these runs.
+pub fn Diff.of_runs(old_len: u64, move runs: Vec<Run>) -> Diff {
+    let new_len: u64 = 0
+    for r in runs { new_len += r.len() }
+    Diff { old_len, new_len, pairing: .Runs(move runs) }
+}
+
+/// The new rows in order, as runs of rows kept, moved or inserted. The kept rows are the longest
+/// run that kept its order, so as few rows as possible count as moved.
+pub fn Diff.runs(d: Diff) -> Vec<Run> {
+    let (start, end) = d.ends()
+    let sources: Vec<u64> = match d.pairing {
+        .Runs(runs) => return runs.clone(),
+        .Rows { sources, .. } => sources.clone(),
+        .Pairs { pairs, .. } => {
+            let all = Vec.filled<u64>(d.new_len - start - end, NONE)
+            for p in pairs {
+                if p.to >= start && p.to - start < all.len() { all[p.to - start] = p.from }
+            }
+            all
+        },
+    }
+    let kept = Vec.filled<bool>(sources.len(), false)
+    for j in longest_increasing(sources) { kept[j] = true }
+    let out: Vec<Run> = []
+    push_run(mut out, .Kept { from: 0, len: start })
+    for j in 0..sources.len() {
+        let from = sources[j]
+        push_run(mut out, if from == NONE { Run.Inserted(1) } else if kept[j] { Run.Kept { from, len: 1 } } else { Run.Moved { from, len: 1 } })
+    }
+    push_run(mut out, .Kept { from: d.old_len - end, len: end })
+    out
+}
+
+/// How many rows stayed before and after everything that changed, as far as the diff knows.
+priv fn Diff.ends(d: Diff) -> (u64, u64) {
+    match d.pairing {
+        .Rows { start, end, .. } => (start, end),
+        .Pairs { start, end, .. } => (start, end),
+        .Runs(_) => (0, 0),
+    }
+}
+
+/// Each old row's new index, `None` for the rows removed.
+pub fn Diff.new_indices(d: Diff) -> Vec<Option<u64>> {
+    let out = Vec.filled<Option<u64>>(d.old_len, .None)
+    let (first, last) = d.ends()
+    for i in 0..first { out[i] = .Some(i) }
+    for k in 0..last { out[d.old_len - last + k] = .Some(d.new_len - last + k) }
+    match d.pairing {
+        .Rows { start, sources, .. } => {
+            for j in 0..sources.len() {
+                if sources[j] != NONE { out[sources[j]] = .Some(start + j) }
+            }
+        },
+        .Pairs { pairs, .. } => {
+            for p in pairs {
+                if p.from < d.old_len { out[p.from] = .Some(p.to) }
+            }
+        },
+        .Runs(runs) => {
+            let at: u64 = 0
+            for r in runs {
+                if r.source() is .Some(from) {
+                    for k in 0..r.len() {
+                        if from + k < d.old_len { out[from + k] = .Some(at + k) }
+                    }
+                }
+                at += r.len()
+            }
+        },
+    }
+    out
+}
+
+/// The new index of each of the old rows `rows`, in one pass over the changes for all of them.
+pub fn Diff.new_indices_of(d: Diff, rows: [u64]) -> Vec<Option<u64>> {
+    let out = Vec.filled<Option<u64>>(rows.len(), .None)
+    if rows.len() == 0 { return out }
+    if d.pairing is .Pairs { start, end, pairs } {
+        for n in 0..rows.len() {
+            let r = rows[n]
+            out[n] = if r < start {
+                Option.Some(r)
+            } else if r < d.old_len && r >= d.old_len - end {
+                Option.Some(r + d.new_len - d.old_len)
+            } else {
+                find_pair(pairs, r)
+            }
+        }
+        return out
+    }
+    let order: Vec<u64> = [n for n in 0..rows.len()]
+    order.sort_by { a, b => rows[a].cmp(rows[b]) }
+    if d.pairing is .Rows { start, end, sources } {
+        let wanted: Map<u64, u64> = Map.new()
+        for n in order {
+            let r = rows[n]
+            if r < start {
+                out[n] = .Some(r)
+            } else if r < d.old_len && r >= d.old_len - end {
+                out[n] = .Some(r + d.new_len - d.old_len)
+            } else if r < d.old_len {
+                wanted.insert(r, NONE)
+            }
+        }
+        if wanted.is_empty() { return out }
+        for j in 0..sources.len() {
+            if sources[j] != NONE && wanted.contains(sources[j]) { wanted.insert(sources[j], start + j) }
+        }
+        for n in order {
+            if wanted.get_cloned(rows[n]) is .Some(to) && to != NONE { out[n] = .Some(to) }
+        }
+        return out
+    }
+    let at: u64 = 0
+    for r in d.runs() {
+        if r.source() is .Some(from) {
+            let (lo, hi): (u64, u64) = (0, order.len())
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if rows[order[mid]] < from { lo = mid + 1 } else { hi = mid }
+            }
+            for k in lo..order.len() {
+                let row = rows[order[k]]
+                if row >= from + r.len() { break }
+                out[order[k]] = .Some(at + row - from)
+            }
+        }
+        at += r.len()
+    }
+    out
+}
+
+/// Where an old row is now, and whether it moved among the others.
+@derive(Copy, Eq, Show) pub struct Place { pub row: u64, pub moved: bool }
+
+/// Old row `old`'s new place, or `None` when it was removed.
+pub fn Diff.new_index(d: Diff, old: u64) -> Option<Place> {
+    let at: u64 = 0
+    for r in d.runs() {
+        if r.source() is .Some(from) && old >= from && old < from + r.len() {
+            return .Some(Place { row: at + old - from, moved: r is .Moved { .. } })
+        }
+        at += r.len()
+    }
+    .None
+}
+
+/// Old row `old`'s new index when it kept its place beside a row next to it, or when no row next to
+/// it is left to tell. `None` when it moved or went. `indices` are the diff's `new_indices`.
+pub fn Diff.stayed(d: Diff, indices: [Option<u64>], old: u64) -> Option<u64> {
+    let before = if old > 0 { index_at(indices, old - 1) } else { Option<u64>.None }
+    stayed_beside(d, [before, index_at(indices, old), index_at(indices, old + 1)], old)
+}
+
+/// `Diff.stayed`, from where the row before `old`, `old` itself and the row after it went.
+priv fn stayed_beside(d: Diff, around: [Option<u64>], old: u64) -> Option<u64> {
+    let .Some(to) = around[1] else { return .None }
+    let (start, end) = d.ends()
+    if old < start || old >= d.old_len - end { return .Some(to) }
+    if d.pairing is .Runs(_) {
+        return if d.new_index(old) is .Some(p) && !p.moved { .Some(to) } else { .None }
+    }
+    let beside = (around[0] is .Some(b) && b + 1 == to) || (around[2] is .Some(a) && a == to + 1)
+    if beside || (around[0] is .None && around[2] is .None) { .Some(to) } else { .None }
+}
+
+priv fn index_at(indices: [Option<u64>], i: u64) -> Option<u64> { if i < indices.len() { indices[i] } else { .None } }
+
+/// The change as one splice, when it is one: no row moved and one stretch changed.
+pub fn Diff.as_splice(d: Diff) -> Option<Splice> {
+    match d.pairing {
+        .Pairs { .. } => .None,
+        .Rows { start, end, sources } => {
+            // Past the rows that stayed at both ends, a paired row is a move or a row between two changes.
+            let (removed, inserted) = (d.old_len - start - end, d.new_len - start - end)
+            for from in sources {
+                if from != NONE { return .None }
+            }
+            .Some(Splice { at: start, removed, inserted })
+        },
+        .Runs(runs) => splice_of_runs(runs, d.old_len),
+    }
+}
+
+/// The diff of rows inside a list, where `before` rows before them and `after` rows after them
+/// stayed as they were.
+pub fn Diff.widened(d: Diff, before: u64, after: u64) -> Diff {
+    let (old_len, new_len) = (before + d.old_len + after, before + d.new_len + after)
+    let pairing: Pairing = match d.pairing {
+        .Rows { start, end, sources } => .Rows {
+            start: before + start,
+            end: end + after,
+            sources: [if s == NONE { NONE } else { s + before } for s in sources],
+        },
+        .Pairs { start, end, pairs } => .Pairs {
+            start: before + start,
+            end: end + after,
+            pairs: [Pair { from: p.from + before, to: p.to + before } for p in pairs],
+        },
+        .Runs(runs) => {
+            let all: Vec<Run> = []
+            push_run(mut all, .Kept { from: 0, len: before })
+            for r in runs {
+                push_run(mut all, match r {
+                    .Kept { from, len } => Run.Kept { from: from + before, len },
+                    .Moved { from, len } => Run.Moved { from: from + before, len },
+                    .Inserted(len) => Run.Inserted(len),
+                })
+            }
+            push_run(mut all, .Kept { from: before + d.old_len, len: after })
+            .Runs(move all)
+        },
+    }
+    Diff { old_len, new_len, pairing: move pairing }
+}
+
+/// The rows a diff makes of `old`. A new row comes from the same place in `new`.
+pub fn Diff.apply<T: Clone>(d: Diff, old: [T], new: [T]) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(d.new_len)
+    for r in d.runs() {
+        let from = r.source()
+        for k in 0..r.len() {
+            if from is .Some(at) { out.push(old[at + k].clone()) } else { out.push(new[out.len()].clone()) }
+        }
+    }
+    out
+}
+
+priv fn splice_of_runs(runs: [Run], old_len: u64) -> Option<Splice> {
+    let at: u64 = 0
+    let n: u64 = 0
+    if n < runs.len() && runs[n] is .Kept { from, len } && from == 0 {
+        at = len
+        n += 1
+    }
+    let inserted: u64 = 0
+    if n < runs.len() && runs[n] is .Inserted(len) {
+        inserted = len
+        n += 1
+    }
+    let resume = old_len
+    if n < runs.len() {
+        let .Kept { from, len } = runs[n] else { return .None }
+        if n + 1 != runs.len() || from + len != old_len { return .None }
+        resume = from
+    }
+    if resume < at { return .None }
+    .Some(Splice { at, removed: resume - at, inserted })
+}
+
+/// Appends `run`, joined to the last one when it continues it.
+priv fn push_run(mut runs: Vec<Run>, run: Run) {
+    if run.len() == 0 { return }
+    if runs.len() > 0 {
+        let last = runs.len() - 1
+        let joined: Option<Run> = match (runs[last], run) {
+            (.Inserted(a), .Inserted(b)) => .Some(.Inserted(a + b)),
+            (.Kept { from, len }, .Kept { from: next, len: more }) if from + len == next => .Some(.Kept { from, len: len + more }),
+            (.Moved { from, len }, .Moved { from: next, len: more }) if from + len == next => .Some(.Moved { from, len: len + more }),
+            _ => .None,
+        }
+        if joined is .Some(r) {
+            runs[last] = r
+            return
+        }
+    }
+    runs.push(run)
+}
+
+priv fn find_pair(pairs: [Pair], from: u64) -> Option<u64> {
+    let (lo, hi): (u64, u64) = (0, pairs.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if pairs[mid].from < from { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < pairs.len() && pairs[lo].from == from { .Some(pairs[lo].to) } else { .None }
+}
+
+priv fn same_key<K: Eq>(a: Option<K>, b: Option<K>) -> bool { a is .Some(x) && b is .Some(y) && x == y }
+
+/// How many rows are the same at the start and, past those, at the end.
+priv fn common_ends<K: Eq>(old: [K], new: [K]) -> (u64, u64) {
+    let most = if old.len() < new.len() { old.len() } else { new.len() }
+    let start: u64 = 0
+    while start < most && old[start] == new[start] { start += 1 }
+    let end: u64 = 0
+    while start + end < most && old[old.len() - 1 - end] == new[new.len() - 1 - end] { end += 1 }
+    (start, end)
+}
+
+/// For each new row the old row with its key, counted from `base`: the n-th occurrence of a key
+/// before is its n-th after.
+priv fn match_keys<K: Eq + Hash + Clone>(old: [K], new: [K], base: u64) -> Vec<u64> {
+    // The first unmatched old row of each key, and the next row with the same key after each row.
+    let head: Map<K, u64> = Map.with_capacity(old.len())
+    let next = Vec.filled<u64>(old.len(), NONE)
+    for n in 0..old.len() {
+        let i = old.len() - 1 - n
+        next[i] = head.get_cloned(old[i]) ?? NONE
+        head.insert(old[i].clone(), i)
+    }
+    let out: Vec<u64> = Vec.with_capacity(new.len())
+    for k in new {
+        let i = head.get_cloned(k) ?? NONE
+        if i == NONE {
+            out.push(NONE)
+        } else {
+            head.insert(k.clone(), next[i])
+            out.push(base + i)
+        }
+    }
+    out
+}
+
+/// Where the changed old rows of `asked` (sorted, without repeats) went: which occurrence of its key each of
+/// them is, then where that occurrence is now.
+priv fn sparse_pairs<K: Eq + Hash + Clone>(old: [K], new: [K], asked: [u64], start: u64, end: u64) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let last = old.len() - end
+    // The keys asked for by number, with how often each was seen.
+    let ids: Map<K, u64> = Map.new()
+    let seen: Vec<u64> = []
+    let wanted: Vec<Vec<Pair>> = []
+    let middle: Vec<u64> = []
+    for r in asked {
+        if r < start || r >= last { continue }
+        middle.push(r)
+        if !ids.contains(old[r]) {
+            ids.insert(old[r].clone(), seen.len())
+            seen.push(0)
+            wanted.push([])
+        }
+    }
+    let n: u64 = 0
+    for i in start..last {
+        if n == middle.len() { break }
+        let .Some(id) = ids.get_cloned(old[i]) else { continue }
+        if middle[n] == i {
+            // `to` holds the occurrence until the row is found.
+            wanted[id].push(Pair { from: i, to: seen[id] })
+            n += 1
+        }
+        seen[id] += 1
+    }
+    let left = middle.len()
+    let passed = Vec.filled<u64>(seen.len(), 0)
+    for n in mut seen { n = 0 }
+    for j in start..new.len() - end {
+        if left == 0 { break }
+        let .Some(id) = ids.get_cloned(new[j]) else { continue }
+        let at = passed[id]
+        if at < wanted[id].len() && wanted[id][at].to == seen[id] {
+            out.push(Pair { from: wanted[id][at].from, to: j })
+            passed[id] = at + 1
+            left -= 1
+        }
+        seen[id] += 1
+    }
+    out
+}
+
+/// The positions of a longest strictly increasing run of `values`, last first (`NONE` is skipped).
+/// Ties always resolve the same way: an equal value takes the tail of a run, and the run ends at the
+/// last tail of the longest length.
+priv fn longest_increasing(values: [u64]) -> Vec<u64> {
+    // `tails[k]` is where the smallest last value of a run of `k + 1` values is, and `prev` the
+    // position before each one in its run.
+    let tails: Vec<u64> = []
+    let prev = Vec.filled<u64>(values.len(), NONE)
+    for j in 0..values.len() {
+        let value = values[j]
+        if value == NONE { continue }
+        let (lo, hi): (u64, u64) = (0, tails.len())
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if values[tails[mid]] < value { lo = mid + 1 } else { hi = mid }
+        }
+        if lo > 0 { prev[j] = tails[lo - 1] }
+        if lo == tails.len() { tails.push(j) } else { tails[lo] = j }
+    }
+    let out: Vec<u64> = []
+    let at = if tails.len() > 0 { tails[tails.len() - 1] } else { NONE }
+    while at != NONE {
+        out.push(at)
+        at = prev[at]
+    }
+    out
+}

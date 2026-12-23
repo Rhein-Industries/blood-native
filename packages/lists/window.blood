@@ -1,0 +1,457 @@
+// Ported from nsh crates/nsh-core/src/core/list.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Which rows are drawn, in which cells, and in what order.
+namespace lists
+
+/// The views a list keeps in the overscan of each side. Rows that cost more per point get less
+/// overscan, but no less than `LEAST_OVERSCAN`, about what the next frames of a fling reach.
+priv const OVERSCAN_VIEWS: f64 = 512.0
+priv const LEAST_OVERSCAN: f64 = 200.0
+/// How many of the scroll's recent steps ahead of the viewport are drawn at once rather than waiting.
+priv const URGENT_STEPS: f64 = 4.0
+/// How many rows past the window `rows_to_load` reports.
+priv const LOOKAHEAD: u64 = 6
+
+/// What a window asks for.
+pub struct Window {
+    /// The cells to draw now.
+    pub binds: Vec<Bind> = []
+    /// The end came near, or the start.
+    pub near_end: bool = false
+    pub near_start: bool = false
+}
+
+/// How far beyond the viewport items stay drawn, on each side.
+priv fn overscan(l: List) -> f64 { (l.viewport * OVERSCAN).min(l.most_overscan) }
+
+/// The view drew `index` in cell `slot`. Only such cells are measured and placed.
+pub fn List.drawn(mut l: List, slot: u64, index: u64) {
+    grow_slots(mut l, slot + 1)
+    if !l.slots[slot].made { l.slots[slot].stale = false }
+    l.slots[slot].made = true
+    l.slots[slot].drawn = .Some(index)
+    l.dirty = true
+}
+
+/// Makes room for `n` cells.
+priv fn grow_slots(mut l: List, n: u64) {
+    for _ in l.slots.len()..n {
+        l.slots.push(Slot {})
+        l.standing.push(Standing {})
+    }
+}
+
+/// The view gave up the node of cell `slot`.
+pub fn List.cell_removed(mut l: List, slot: u64) {
+    if slot >= l.slots.len() { return }
+    l.slots[slot] = Slot { index: l.slots[slot].index, views: l.slots[slot].views }
+    l.standing[slot] = Standing {}
+    l.dirty = true
+}
+
+/// Cell `slot` was laid out and holds `views` views, which is what its row costs to keep.
+pub fn List.cell_cost(mut l: List, slot: u64, views: u64) {
+    if slot >= l.slots.len() { return }
+    l.slots[slot].views = views
+    l.cost_stale = true
+}
+
+/// The item whose cell this is, when its content shows it: its size and place belong to that item.
+pub fn Slot.ready(s: Slot) -> Option<u64> { if s.made && s.index == s.drawn { s.index } else { .None } }
+
+/// Works out how much overscan the rows allow from what they cost. The most overscan stands for
+/// anything near it, and changes of less than an eighth are left out, so rows that vary a little do
+/// not move the window as they scroll by.
+priv fn update_cost(mut l: List) {
+    if !l.cost_stale { return }
+    let (views, len): (u64, f64) = (0, 0.0)
+    for s in l.slots {
+        if s.views > 0 && s.ready() is .Some(i) && l.sizes.get_cloned(i) is .Some(size) {
+            views += s.views
+            len += size
+        }
+    }
+    if views == 0 { return }
+    l.cost_stale = false
+    // Items side by side share the length of their row.
+    let most = OVERSCAN_VIEWS * (len / l.options.columns.to_f64()) / views.to_f64()
+    most = if most > MOST_OVERSCAN * 7.0 / 8.0 { MOST_OVERSCAN } else { most.max(LEAST_OVERSCAN) }
+    if (most - l.most_overscan).abs() > l.most_overscan / 8.0 { l.most_overscan = most }
+}
+
+/// The stretch whose items get cells with the viewport at `at`: the viewport and the overscan on each
+/// side. What an end of the list leaves empty of it goes to the other side, so the list keeps about
+/// as many cells everywhere and makes none as it scrolls away from an end.
+priv fn window_at(l: List, at: f64) -> Ends {
+    let extra = overscan(l)
+    let w = Ends { start: at - extra, end: at + l.viewport + extra }
+    if l.options.in_page { return w }
+    let body = l.blocks().body
+    let last = body + items_len(l)
+    // Past the items altogether, folding would draw rows far from the viewport.
+    if w.end < body || w.start > last { return w }
+    let len = w.end - w.start
+    let before = (body - w.start).max(0.0).min(len)
+    let after = (w.end - last).max(0.0).min(len)
+    Ends { start: w.start - after, end: w.end + before }
+}
+
+/// The stretch of the content whose items have cells.
+pub fn List.window(l: List) -> Ends {
+    let w = window_at(l, natural_offset(l))
+    if inverted(l) {
+        let len = l.content_len()
+        Ends { start: len - w.end, end: len - w.start }
+    } else {
+        Ends { start: w.start + leading(l), end: w.end + leading(l) }
+    }
+}
+
+priv fn sticks(l: List) -> bool { l.options.sticky.len() > 0 && l.options.columns == 1 && !inverted(l) }
+
+/// The sticky item at the start of the viewport now: the last one that starts before it.
+pub fn List.stuck(l: List) -> Option<u64> {
+    if !sticks(l) { return .None }
+    let at = natural_offset(l) + l.options.sticky_offset
+    let (lo, hi): (u64, u64) = (0, l.options.sticky.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let i = l.options.sticky[mid]
+        if i < l.count && l.item_at(i) <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { .None } else { .Some(l.options.sticky[lo - 1]) }
+}
+
+/// How many sticky items come before item `index`.
+priv fn sticky_before(l: List, index: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, l.options.sticky.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.options.sticky[mid] < index { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn is_sticky(l: List, index: u64) -> bool {
+    let n = sticky_before(l, index)
+    sticks(l) && n < l.options.sticky.len() && l.options.sticky[n] == index
+}
+
+/// How a sticky item travels: from the scroll offset `start` on it moves with the scroll, and past
+/// `end` it is pushed out. `end` may be infinite. `sticky_shift` turns it into a distance.
+@derive(Copy, Eq, Show) pub struct Travel { pub slot: u64 = 0, pub index: u64 = 0, pub start: f64 = 0.0, pub end: f64 = 0.0 }
+
+/// The travel of sticky item `index`, whose cell measures `size`. In a page it is in the page's
+/// offsets, and the last item stops at the end of the list.
+pub fn List.travel(l: List, index: u64, size: f64) -> Travel {
+    let below = l.options.sticky_offset
+    let start = l.item_at(index) - below
+    let end = std.f64.INFINITY
+    let next = sticky_before(l, index + 1)
+    if next < l.options.sticky.len() && l.options.sticky[next] < l.count {
+        end = (l.item_at(l.options.sticky[next]) - size - below).max(start)
+    } else if l.options.in_page {
+        end = (l.blocks().total - main_padding(l).end - size - below).max(start)
+    }
+    let page = l.page_start ?? 0.0
+    Travel { index, start: page + start, end: page + end }
+}
+
+/// How far a sticky cell moves at scroll offset `offset`. `end` before `start` is a cell that sticks to
+/// the end of the viewport and moves the other way.
+pub fn sticky_shift(offset: f64, start: f64, end: f64) -> f64 {
+    let most = end - start
+    (offset - start).max(most.min(0.0)).min(most.max(0.0))
+}
+
+/// Works out the window again: gives cells to the items near the viewport and takes them from the
+/// others. The view draws the cells in `binds` and confirms each with `drawn`.
+pub fn List.update_window(mut l: List) -> Window {
+    update_cost(mut l)
+    l.dirty = false
+    // Cells whose item moved show the same item, so telling the view first is cheap.
+    let out = Window { binds: std.mem.take(mut l.moved) }
+    if l.count == 0 || l.viewport <= 0.0 {
+        if l.count == 0 { l.windowed = true }
+        for slot in 0..l.slots.len() { unbind(mut l, slot) }
+        return out
+    }
+    let at = natural_offset(l)
+    let w = window_at(l, at)
+    let range = items_in(l, w.start, w.end)
+    // The stuck item, and the one before it, which shows at once when the list scrolls back.
+    let apart: Vec<u64> = []
+    if l.stuck() is .Some(s) {
+        let n = sticky_before(l, s)
+        if n > 0 { apart.push(l.options.sticky[n - 1]) }
+        apart.push(s)
+    }
+    for i in l.kept {
+        if i < l.count { apart.push(i) }
+    }
+    for slot in 0..l.slots.len() {
+        if l.slots[slot].index is .Some(i) && !((range is .Some(r) && r.contains(i)) || apart.contains(i)) { unbind(mut l, slot) }
+    }
+    let wanted: Vec<u64> = []
+    if range is .Some(r) {
+        for i in r.first..r.last + 1 { wanted.push(i) }
+    }
+    wanted.append_copy(apart)
+    // An item whose own cell is free and still shows it takes that one back as it is. Then the others
+    // take any free cell. A cell that shows no item of its own goes first in a list whose view draws
+    // rows over time, as that view may still show the item that went, and last otherwise.
+    let stale = false
+    for s in l.free {
+        if l.slots[s].stale { stale = true }
+    }
+    if l.free.len() > 0 {
+        for i in wanted { bind_own(mut l, i) }
+    }
+    for i in wanted { bind_any(mut l, i, stale) }
+    let urgent = urgent_span(l, at)
+    // The first window of a list that costs its rows first is the viewport alone.
+    let hold = false
+    if l.cost_first && !l.windowed {
+        l.windowed = true
+        for i in wanted {
+            if overlaps(l, i, at, at + l.viewport) { hold = true }
+        }
+    }
+    let binds: Vec<Bind> = []
+    for slot in 0..l.slots.len() {
+        let .Some(i) = l.slots[slot].index else { continue }
+        if l.slots[slot].asked == .Some(i) { continue }
+        if (!l.options.paced && !hold) || apart.contains(i) || overlaps(l, i, urgent.start, urgent.end) {
+            l.slots[slot].asked = .Some(i)
+            l.slots[slot].stale = false
+            binds.push(Bind { slot, index: i })
+        }
+    }
+    binds.sort_by { a, b => a.index.cmp(b.index) }
+    out.binds.append_move(move binds)
+    if hold { l.dirty = true }
+
+    let total = l.blocks().total
+    if at + l.viewport >= total - l.viewport * l.options.more_at_end && l.more_at != .Some(l.count) {
+        l.more_at = .Some(l.count)
+        out.near_end = true
+    }
+    // Once for each time the list comes near the start, or again when its items changed there. Not
+    // where it opens, unless the user or a command moved it.
+    if at > l.viewport * (l.options.more_at_start ?? 1.0) {
+        l.more_at_start = .None
+    } else if l.scrolled && l.more_at_start != .Some(l.count) {
+        l.more_at_start = .Some(l.count)
+        out.near_start = true
+    }
+    out
+}
+
+priv fn unbind(mut l: List, slot: u64) {
+    if l.slots[slot].index is .Some(i) {
+        l.slots[slot].index = .None
+        l.by_index.remove(i)
+        l.free.push(slot)
+    }
+}
+
+/// Gives item `i` the free cell that still shows it, if there is one.
+priv fn bind_own(mut l: List, i: u64) {
+    if l.by_index.contains(i) { return }
+    for n in 0..l.free.len() {
+        let at = l.free.len() - 1 - n
+        let s = l.slots[l.free[at]]
+        if s.drawn == .Some(i) && s.asked == .Some(i) {
+            take_free(mut l, at, i)
+            return
+        }
+    }
+}
+
+priv fn bind_any(mut l: List, i: u64, stale: bool) {
+    if l.by_index.contains(i) { return }
+    if stale {
+        for n in 0..l.free.len() {
+            let at = l.free.len() - 1 - n
+            if l.slots[l.free[at]].stale == l.options.paced {
+                take_free(mut l, at, i)
+                return
+            }
+        }
+    }
+    if l.free.len() == 0 {
+        l.free.push(l.slots.len())
+        grow_slots(mut l, l.slots.len() + 1)
+    }
+    take_free(mut l, l.free.len() - 1, i)
+}
+
+priv fn take_free(mut l: List, at: u64, i: u64) {
+    let slot = l.free[at]
+    let _ = l.free.try_remove(at)
+    l.slots[slot].index = .Some(i)
+    l.by_index.insert(i, slot)
+}
+
+/// The stretch whose cells are drawn with the window: the viewport and, ahead of it, what the next few
+/// frames of the scroll show. A step longer than the viewport is a jump, and only the viewport counts.
+priv fn urgent_span(l: List, at: f64) -> Ends {
+    let step = l.lead.abs()
+    let ahead = if step <= l.viewport { (URGENT_STEPS * step).min(overscan(l)) } else { 0.0 }
+    if l.lead > 0.0 { Ends { start: at, end: at + l.viewport + ahead } } else { Ends { start: at - ahead, end: at + l.viewport } }
+}
+
+/// Cells wait for `take_waiting`.
+pub fn List.has_waiting(l: List) -> bool {
+    for s in l.slots {
+        if s.index is .Some(_) && s.index != s.asked { return true }
+    }
+    false
+}
+
+/// Up to `most` of the cells that wait to be drawn in a paced list, nearest the viewport first on the
+/// side the list scrolls towards, then on the other. Take them one at a time while there is time.
+pub fn List.take_waiting(mut l: List, most: u64) -> Vec<Bind> {
+    let out: Vec<Bind> = []
+    while out.len() < most {
+        let .Some(b) = nearest_waiting(l) else { break }
+        l.slots[b.slot].asked = .Some(b.index)
+        l.slots[b.slot].stale = false
+        out.push(b)
+    }
+    out
+}
+
+priv fn nearest_waiting(l: List) -> Option<Bind> {
+    let top = natural_offset(l)
+    let bottom = top + l.viewport
+    let forward = l.lead >= 0.0
+    let best: Option<Bind> = .None
+    let (best_behind, best_distance) = (true, std.f64.INFINITY)
+    for slot in 0..l.slots.len() {
+        let .Some(i) = l.slots[slot].index else { continue }
+        if l.slots[slot].asked == .Some(i) { continue }
+        let start = l.item_at(i)
+        let below = start >= bottom
+        let distance = if below { start - bottom } else { (top - start - l.row_len(i)).max(0.0) }
+        let behind = below != forward
+        let better = if behind == best_behind { distance < best_distance } else { !behind }
+        if best is .None || better {
+            best = .Some(Bind { slot, index: i })
+            best_behind = behind
+            best_distance = distance
+        }
+    }
+    best
+}
+
+/// The items to load ahead of the scroll: the few rows just past the window in the direction of
+/// travel, without the ones reported before. Two stretches when the rows ahead grew on both sides,
+/// and none while they stay. A change of the items starts over. Rows added at the end do not.
+pub fn List.rows_to_load(mut l: List) -> Vec<Span> {
+    let before = l.ahead
+    l.ahead = lookahead(l)
+    let out: Vec<Span> = []
+    let .Some(now) = l.ahead else { return out }
+    if before is .Some(b) && b.first <= now.last && now.first <= b.last {
+        if now.first < b.first { out.push(Span { first: now.first, last: b.first - 1 }) }
+        if now.last > b.last { out.push(Span { first: b.last + 1, last: now.last }) }
+    } else {
+        out.push(now)
+    }
+    out
+}
+
+priv fn lookahead(l: List) -> Option<Span> {
+    if l.count == 0 || l.viewport <= 0.0 { return .None }
+    let w = window_at(l, natural_offset(l))
+    let .Some(shown) = items_in(l, w.start, w.end) else { return .None }
+    let (first, last, rows) = (row_of(l, shown.first), row_of(l, shown.last), l.rows())
+    let ahead = Span { first: 0, last: 0 }
+    if l.lead < 0.0 {
+        if first == 0 { return .None }
+        ahead = Span { first: first.saturating_sub(LOOKAHEAD), last: first - 1 }
+    } else {
+        if last + 1 >= rows { return .None }
+        ahead = Span { first: last + 1, last: if last + LOOKAHEAD < rows { last + LOOKAHEAD } else { rows - 1 } }
+    }
+    .Some(items_of_rows(l, ahead))
+}
+
+priv fn items_of_rows(l: List, rows: Span) -> Span {
+    let end = (rows.last + 1) * l.options.columns
+    Span { first: rows.first * l.options.columns, last: if end < l.count { end - 1 } else { l.count - 1 } }
+}
+
+/// The items viewable now by the rules in `options.viewability`.
+pub fn List.viewable_items(l: List) -> Option<Span> {
+    if l.viewport <= 0.0 { return .None }
+    let top = natural_offset(l)
+    let .Some(seen) = items_in(l, top, top + l.viewport) else { return .None }
+    let (first, last) = (row_of(l, seen.first), row_of(l, seen.last))
+    while first <= last && !row_viewable(l, first, top) { first += 1 }
+    while last > first && !row_viewable(l, last, top) { last -= 1 }
+    if first > last { .None } else { .Some(items_of_rows(l, Span { first, last })) }
+}
+
+priv fn row_viewable(l: List, row: u64, top: f64) -> bool {
+    let bottom = top + l.viewport
+    let size = row_size(l, row)
+    let start = l.item_at(row * l.options.columns)
+    let end = start + size
+    if start >= top && end <= bottom { return true }
+    let pixels = (end.min(bottom) - start.max(top)).max(0.0)
+    let rules = l.options.viewability
+    if rules.coverage is .Some(share) && share > 0.0 { return pixels / l.viewport >= share }
+    if rules.coverage is .None && rules.visible is .Some(share) && share > 0.0 { return pixels / size.max(0.0000001) >= share }
+    pixels > 0.0
+}
+
+/// The items viewable now, and before.
+@derive(Copy, Eq, Show) pub struct ViewableChange { pub now: Option<Span> = .None, pub before: Option<Span> = .None }
+
+/// An item that became viewable, or stopped being.
+@derive(Copy, Eq, Show) pub struct ViewableItem { pub index: u64, pub viewable: bool }
+
+/// The items whose state changed: first the ones that came, then the ones that went.
+pub fn ViewableChange.changed(v: ViewableChange) -> Vec<ViewableItem> {
+    let out: Vec<ViewableItem> = []
+    if v.now is .Some(now) {
+        for i in now.first..now.last + 1 {
+            if !(v.before is .Some(b) && b.contains(i)) { out.push(ViewableItem { index: i, viewable: true }) }
+        }
+    }
+    if v.before is .Some(before) {
+        for i in before.first..before.last + 1 {
+            if !(v.now is .Some(n) && n.contains(i)) { out.push(ViewableItem { index: i, viewable: false }) }
+        }
+    }
+    out
+}
+
+/// Reports viewable items only once they stayed so for `least` milliseconds. Feed it each change that
+/// `List.update` gives, and call `due` when the time it answers has come.
+pub struct ViewTimer {
+    pub least: u64 = 0
+    priv latest: Option<Span> = .None
+    priv reported: Option<Span> = .None
+    priv since: Option<u64> = .None
+}
+
+/// The viewable items became `now_viewable`. Returns when to call `due`. A change meanwhile starts the
+/// wait again.
+pub fn ViewTimer.changed(mut t: ViewTimer, viewable: Option<Span>, now: u64) -> u64 {
+    t.latest = viewable
+    t.since = .Some(now)
+    now + t.least
+}
+
+/// The change to report at `now`, if the last one stood long enough and is one.
+pub fn ViewTimer.due(mut t: ViewTimer, now: u64) -> Option<ViewableChange> {
+    let .Some(since) = t.since else { return .None }
+    if now < since + t.least { return .None }
+    t.since = .None
+    if t.latest == t.reported { return .None }
+    let change = ViewableChange { now: t.latest, before: t.reported }
+    t.reported = t.latest
+    .Some(change)
+}

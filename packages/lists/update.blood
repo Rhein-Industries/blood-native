@@ -1,0 +1,297 @@
+// Ported from nsh crates/nsh-core/src/core/lists.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// One layout of a list: what the view measured goes in, and what it has to draw, place and scroll
+/// comes out.
+namespace lists
+
+/// A cell as the view laid it out, with how many views it holds.
+@derive(Copy) pub struct Cell { pub slot: u64, pub size: layout.Size, pub views: u64 = 0 }
+
+/// The page around a list with `in_page`: the nearest scroll view that scrolls along the list.
+@derive(Copy) pub struct Page {
+    /// Where the list starts in the page's content.
+    pub start: f64
+    /// Where the page is scrolled to, with the scrolls it was sent and has not applied yet.
+    pub offset: f64
+    pub viewport: f64
+    /// The offsets the page can scroll to.
+    pub min: f64 = 0.0
+    pub max: f64
+    /// The page has applied every scroll it was sent.
+    pub settled: bool = true
+    /// The page is itself a list that keeps the row this list lies in where it is.
+    pub anchors: bool = false
+}
+
+/// What the view knows when it lays the list out. Do not lay out a list that is hidden: it keeps its
+/// rows until it shows again.
+pub struct Layout {
+    /// The list's own box, inside its borders. In a page only its size across counts.
+    pub size: layout.Size = layout.Size {}
+    /// The space before and after the content that the scroll view also scrolls into.
+    pub inset: Ends = Ends {}
+    /// Every cell that has a node, with its size now: laid out as wide as its column (`List.column`),
+    /// and as long as its content is.
+    pub cells: Vec<Cell> = []
+    /// The parts that the list has, with their sizes: as wide as `List.full_width`.
+    pub header: Option<layout.Size> = .None
+    pub footer: Option<layout.Size> = .None
+    pub empty: Option<layout.Size> = .None
+    pub page: Option<Page> = .None
+    /// A row grows under an animation of its own. The list does not follow the end meanwhile.
+    pub revealing: bool = false
+    /// Makes columns a whole number of these wide, as a terminal needs.
+    pub unit: Option<f64> = .None
+    /// The time in milliseconds.
+    pub now: u64 = 0
+}
+
+/// A cell in its place in the content.
+@derive(Copy) pub struct Placed {
+    pub slot: u64
+    pub index: u64
+    pub rect: layout.Rect
+    /// The cell was last placed for another item, or never. It appears here, and does not slide from
+    /// where it was.
+    pub new: bool
+}
+
+/// What to do after a layout. Draw `binds`, confirm each with `List.drawn` and lay the list out again
+/// while `again` says so. A view that stops early, after eight rounds in one frame for example, goes
+/// on in the next.
+///
+/// A scroll view cuts its offset to its content. So give it `content` before the scrolls when
+/// `content_grew`, and after them otherwise. When the viewport itself grew, resize it last.
+pub struct Update {
+    pub binds: Vec<Bind> = []
+    pub cells: Vec<Placed> = []
+    pub header: Option<layout.Rect> = .None
+    pub footer: Option<layout.Rect> = .None
+    pub empty: Option<layout.Rect> = .None
+    /// Cells that still hold a row of before and must not show.
+    pub hidden: Vec<u64> = []
+    /// Cells the window left behind out of sight. They may stay as they are, but a screen reader
+    /// skips them.
+    pub left_behind: Vec<u64> = []
+    /// How the sticky cells travel.
+    pub sticky: Vec<Travel> = []
+    pub content: layout.Size = layout.Size {}
+    pub content_grew: bool = false
+    /// The scrolls to send, in order. In a page they are the page's, in its offsets. Otherwise the
+    /// list counts them, and `List.reported` says how many the platform applied.
+    pub scrolls: Vec<Scroll> = []
+    /// The list came near its end or its start: time to load more. Reported once until the number of
+    /// items changes or the list leaves the start.
+    pub near_end: bool = false
+    pub near_start: bool = false
+    pub viewable: Option<ViewableChange> = .None
+    /// Items about to come into the window.
+    pub to_load: Vec<Span> = []
+    pub again: bool = false
+}
+
+/// Lays the list out.
+pub fn List.update(mut l: List, move given: Layout) -> Update {
+    l.now = given.now
+    if given.page is .Some(p) && l.options.in_page { page_moved(mut l, p) }
+    let across = l.options.horizontal
+    let cross = if across { given.size.h } else { given.size.w }
+    let main = if l.options.in_page { l.viewport } else if across { given.size.w } else { given.size.h }
+    let sizes: Vec<Option<layout.Size>> = Vec.filled<Option<layout.Size>>(l.slots.len(), .None)
+    for c in given.cells {
+        if c.slot >= sizes.len() { continue }
+        sizes[c.slot] = .Some(c.size)
+        if c.views > 0 { l.cell_cost(c.slot, c.views) }
+    }
+
+    // The header and footer first: rows are judged against the offset that the content then allows.
+    let anchor = 0.0
+    anchor += lay_extra(mut l, .Header, given.header)
+    anchor += lay_extra(mut l, .Footer, given.footer)
+    anchor += lay_extra(mut l, .Empty, given.empty)
+    for slot in 0..sizes.len() {
+        if sizes[slot] is .Some(size) && item_to_measure(l, l.slots[slot]) is .Some(i) { anchor += l.measured(i, main_of(l, size)) }
+    }
+
+    let old_len = if l.content_size is .Some(c) { main_of(l, c) } else { 0.0 }
+    if l.viewport > 0.0 && main != l.viewport { l.resized = true }
+    l.viewport = main
+    l.inset = if l.options.in_page { Ends {} } else { given.inset }
+    l.offset += anchor
+    // A change of the items already moved the offset, which says nothing about the user either.
+    anchor += l.splice_anchor
+    l.splice_anchor = 0.0
+    // The platform may cut a shrink before it reports it, or never report it.
+    if follow_end(l) is .Some(_) && !inverted(l) && !l.following() && l.content_len() < old_len && !user_holds(mut l) {
+        let cut = l.offset.min(l.end_offset())
+        anchor += cut - l.offset
+        l.offset = cut
+    }
+    l.revealing = given.revealing
+    anchor += anchor_end(mut l, anchor)
+
+    let to: Option<Scroll> = .None
+    let found = follow_target(mut l, anchor)
+    if found is .Some(s) {
+        if s is .By(by) { anchor += by } else { to = found }
+    }
+    if l.animated_end {
+        l.animated_end = false
+        let end = l.end_offset()
+        follow(mut l, .Some(.End), end, true)
+        to = .Some(.To { offset: end, animated: true })
+    }
+    let commands = std.mem.take(mut l.commands)
+    let scrolls: Vec<Scroll> = []
+    for c in commands {
+        let (offset, animated) = obey(mut l, c)
+        // A new command replaces where the list was going.
+        to = .None
+        scrolls.push(.To { offset, animated })
+    }
+    if to is .Some(s) { scrolls.push(s) }
+
+    l.cost_first = !l.options.paced
+    let window = l.update_window()
+    let out = Update { near_end: window.near_end, near_start: window.near_start && l.options.more_at_start is .Some(_) }
+    out.binds = std.mem.take(mut window.binds)
+    let viewable = l.viewable_items()
+    if viewable != l.viewable {
+        out.viewable = .Some(ViewableChange { now: viewable, before: l.viewable })
+        l.viewable = viewable
+    }
+    out.to_load = l.rows_to_load()
+
+    place_cells(mut l, mut out, sizes, cross, given.unit)
+    let blocks = l.blocks()
+    let full = l.full_width(cross)
+    out.header = extra_rect(l, given.header, blocks.header, full)
+    out.footer = extra_rect(l, given.footer, blocks.footer, full)
+    out.empty = extra_rect(l, given.empty, blocks.body, full)
+
+    let len = l.content_len()
+    out.content = if across { layout.Size { w: len, h: cross } } else { layout.Size { w: cross, h: len } }
+    out.content_grew = len >= old_len
+    l.content_size = .Some(out.content)
+    if anchor != 0.0 { out.scrolls.push(.By(anchor)) }
+    out.scrolls.append_move(move scrolls)
+    if l.options.in_page {
+        let start = l.page_start ?? 0.0
+        for s in mut out.scrolls {
+            if s is .To { offset, animated } { s = .To { offset: start + offset, animated } }
+        }
+    } else {
+        for s in out.scrolls { send(mut l, s) }
+    }
+    out.again = out.binds.len() > 0 || l.dirty
+    out
+}
+
+/// Where the list is in its page now.
+priv fn page_moved(mut l: List, p: Page) {
+    if l.page_start is .Some(was) && l.pin is .Some(pin) {
+        // What moved the list in its page is no scroll of the user's.
+        pin.at -= p.start - was
+        l.pin = .Some(pin)
+    }
+    l.page_start = .Some(p.start)
+    l.page_anchors = p.anchors
+    l.limits = Ends { start: p.min - p.start, end: (p.max - p.start).max(p.min - p.start) }
+    l.viewport = p.viewport
+    moved_to(mut l, p.offset - p.start, p.settled)
+}
+
+/// Resolves a command with the sizes known now. The window follows a jump in the same layout.
+priv fn obey(mut l: List, c: Command) -> (f64, bool) {
+    let (target, animated): (Option<Target>, bool) = match c {
+        .ToIndex { index, position, shift, animated } => (.Some(.Index { index, position, shift }), animated),
+        .ToEnd { animated } => (.Some(.End), animated),
+        .To { animated, .. } => (.None, animated),
+    }
+    command_scrolled(mut l, c is .ToEnd { .. })
+    let offset = if target is .Some(t) {
+        target_offset(l, t)
+    } else if c is .To { offset, .. } {
+        if l.options.in_page { l.clamped(offset) } else { offset }
+    } else {
+        l.offset
+    }
+    follow(mut l, target, offset, animated)
+    if !animated { jump(mut l, offset) }
+    (offset, animated)
+}
+
+priv fn main_of(l: List, size: layout.Size) -> f64 { if l.options.horizontal { size.w } else { size.h } }
+
+priv fn lay_extra(mut l: List, extra: Extra, size: Option<layout.Size>) -> f64 {
+    l.set_extra(extra, size is .Some(_))
+    if size is .Some(s) { l.measured_extra(extra, main_of(l, s)) } else { 0.0 }
+}
+
+priv fn extra_rect(l: List, size: Option<layout.Size>, at: f64, full: Stretch) -> Option<layout.Rect> {
+    let .Some(s) = size else { return .None }
+    .Some(cell_rect(l, s, l.to_content(at, main_of(l, s).max(0.0)), full))
+}
+
+/// A cell of `size` that starts at `at` along the content, in `column` across it.
+priv fn cell_rect(l: List, size: layout.Size, at: f64, column: Stretch) -> layout.Rect {
+    if l.options.horizontal {
+        layout.Rect { x: at, y: align_cross(l, column, size.h), w: size.w, h: size.h }
+    } else {
+        layout.Rect { x: align_cross(l, column, size.w), y: at, w: size.w, h: size.h }
+    }
+}
+
+/// The item to measure a cell for: the one it belongs to when it shows that, or the one that a free
+/// cell still shows. Such a cell may come back without being drawn again, and an item that took the
+/// place of another one above the viewport has to be measured before the list anchors.
+priv fn item_to_measure(l: List, s: Slot) -> Option<u64> {
+    if s.ready() is .Some(i) { return .Some(i) }
+    if s.drawn is .Some(i) && s.asked == .Some(i) && i < l.count { .Some(i) } else { .None }
+}
+
+/// Places the cells that show their item and says what becomes of the others.
+priv fn place_cells(mut l: List, mut out: Update, sizes: [Option<layout.Size>], cross: f64, unit: Option<f64>) {
+    // A cell that the window gave back to the row it shows may still lack a size.
+    for slot in 0..sizes.len() {
+        if sizes[slot] is .Some(size) && l.slots[slot].ready() is .Some(i) { measure_unknown(mut l, i, main_of(l, size)) }
+    }
+    let len = l.content_len()
+    let shifted = inverted(l) && l.content_size is .Some(c) && main_of(l, c) != len
+    let window = l.window()
+    let bound = window
+    for slot in 0..sizes.len() {
+        let .Some(size) = sizes[slot] else { continue }
+        let .Some(i) = l.slots[slot].ready() else { continue }
+        let cell = main_of(l, size)
+        // Rows of an inverted list end where their tallest cell does.
+        let extent = if inverted(l) { l.row_len(i).max(cell) } else { cell }
+        let at = l.to_content(l.item_at(i), extent)
+        if at + cell > window.start && at <= window.end { bound = Ends { start: bound.start.min(at), end: bound.end.max(at + cell) } }
+        let rect = cell_rect(l, size, at, l.column(cross, i % l.options.columns, unit))
+        out.cells.push(Placed { slot, index: i, rect, new: l.standing[slot].placed != .Some(i) })
+        if is_sticky(l, i) { out.sticky.push(Travel { slot, ..l.travel(i, cell) }) }
+        l.standing[slot] = Standing { placed: .Some(i), frame: .Some(rect) }
+    }
+    let near = Ends { start: l.offset - overscan(l), end: l.offset + l.viewport + overscan(l) }
+    for slot in 0..l.slots.len() {
+        if !l.slots[slot].made || l.slots[slot].ready() is .Some(_) { continue }
+        let s = l.standing[slot]
+        let away = false
+        let stays = false
+        if s.frame is .Some(f) {
+            let place = if l.options.horizontal { Stretch { at: f.x, len: f.w } } else { Stretch { at: f.y, len: f.h } }
+            away = place.at + place.len <= near.start || place.at >= near.end
+            let laid_again = slot < sizes.len() && sizes[slot] is .Some(size) && (size.w != f.w || size.h != f.h)
+            let covered = place.at + place.len > bound.start && place.at < bound.end
+            stays = away && !s.hidden && !l.items_changed && !laid_again && !shifted && !covered
+        }
+        if stays {
+            out.left_behind.push(slot)
+            continue
+        }
+        out.hidden.push(slot)
+        // Its old place shows something else now, unless that is out of sight.
+        l.standing[slot] = if away { Standing { hidden: true, ..s } } else { Standing { hidden: true } }
+    }
+    l.items_changed = false
+}

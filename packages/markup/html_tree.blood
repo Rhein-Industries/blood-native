@@ -1,6 +1,6 @@
 /// The tree a browser builds from HTML, unclosed and misplaced tags included: the living standard's
-/// tree construction for what is in the body. Frames and forms' special cases are left out, and so
-/// are comments.
+/// tree construction for what is in the body. Of a page of frames only what it says to browsers
+/// without frames is in it, and comments are left out.
 namespace markup
 
 /// A node of the tree: an element, or text when it has no `name`.
@@ -42,11 +42,15 @@ priv struct TreeBuilder {
     after_pre: bool = false
     /// The form that is open: there is no other one inside it.
     form: Option<u64> = .None
+    /// Whether nothing that shows has been read yet: a `<frameset>` makes the page one of frames.
+    may_frame: bool = true
 }
 
 /// The tree of `source`, a fragment or a page. The elements `closing` have no content when their tag
 /// ends with `/>`.
 fn parse_html_tree(source: str, closing: Vec<str>) -> HtmlTree {
+    // Browsers read each line break as `\n`.
+    if find_byte(source, 0, '\r') < source.len() { return parse_html_tree(with_plain_breaks(source), closing) }
     let b = TreeBuilder { nodes: [HtmlNode { name: "body", parent: 0 }], open: [0] }
     let i: u64 = 0
     // The text since the last tag or comment.
@@ -56,7 +60,7 @@ fn parse_html_tree(source: str, closing: Vec<str>) -> HtmlTree {
             b.text(std.mem.take(mut text))
             let start = i + 9
             let end = std.text.find_sub_in(source, start, source.len(), "]]>") ?? source.len()
-            b.insert_text(source[start..end])
+            b.insert_text(without_nul(source[start..end]))
             i = std.num.min<u64>(end + 3, source.len())
             continue
         }
@@ -70,19 +74,34 @@ fn parse_html_tree(source: str, closing: Vec<str>) -> HtmlTree {
         b.text(std.mem.take(mut text))
         match move token {
             .Some(.Open { name, attributes, closed }) => {
-                let html = !b.in_foreign()
-                let raw = html && is_raw_element(name)
+                let raw = !b.in_foreign() && is_raw_element(name)
+                if name == "frameset" && b.may_frame && !b.in_foreign() { return frames_text(source, i) }
                 let place = b.nodes.len()
-                b.open_tag(name, move attributes, closed)
-                if closed && closing.contains(name) {
+                let given = move attributes
+                let whole = closed
+                if !closed && source.byte(i - 2) == '/' && closing.contains(name) && given.len() > 0 {
+                    // `<tag key=value/>`: the `/` is none of the value.
+                    whole = true
+                    let last = given.len() - 1
+                    given[last].value = owned(given[last].value.strip_suffix("/") ?? given[last].value)
+                }
+                b.open_tag(name, move given, whole)
+                // What is in the head is not beside what is in the body.
+                if !b.started && b.nodes.len() > place { b.detach(place) }
+                if whole && closing.contains(name) {
                     b.close_tag(name)
                     continue
                 }
                 if raw && b.nodes.len() > place {
                     // Its content is text up to its closing tag.
                     let to = if name == "plaintext" { source.len() } else { raw_text_end(source, i, name) }
-                    let text: str = if name == "textarea" || name == "title" { html_text(source[i..to], false) } else { cut(source, i, to) }
-                    b.insert_text(text)
+                    let content = without_nul(source[i..to])
+                    if name == "plaintext" {
+                        // Text like any other: what formats around it goes on in it.
+                        b.text(move content)
+                        break
+                    }
+                    b.insert_text(if name == "textarea" || name == "title" { html_text(content, false) } else { move content })
                     let element = b.nodes.len() - 1
                     if b.nodes[element].name.is_empty() { element = b.nodes[element].parent }
                     b.pop_through(element)
@@ -96,6 +115,29 @@ fn parse_html_tree(source: str, closing: Vec<str>) -> HtmlTree {
     }
     b.text(move text)
     HtmlTree { nodes: std.mem.take(mut b.nodes) }
+}
+
+/// The tree of a page of frames, the first `<frameset>` before `from`: what it says to browsers
+/// that show none.
+priv fn frames_text(source: str, from: u64) -> HtmlTree {
+    let b = TreeBuilder { nodes: [HtmlNode { name: "body", parent: 0 }], open: [0] }
+    let i = from
+    while i < source.len() {
+        let (token, end) = html_token(source, i)
+        i = end
+        if token is .Some(.Open { name, .. }) && name == "noframes" {
+            let to = raw_text_end(source, i, name)
+            b.insert_text(without_nul(source[i..to]))
+            i = std.num.min<u64>(find_byte(source, to, '>') + 1, source.len())
+        }
+    }
+    HtmlTree { nodes: std.mem.take(mut b.nodes) }
+}
+
+/// `text` with the character that stands for unknown ones in place of each NUL.
+fn without_nul(text: str) -> str {
+    let copy = owned(text)
+    if find_byte(copy, 0, 0) == copy.len() { copy } else { std.text.replace(copy, "\u{0}", "\u{fffd}") }
 }
 
 priv fn is_raw_element(name: str) -> bool {
@@ -288,6 +330,7 @@ priv fn TreeBuilder.insert_text(mut b: TreeBuilder, text: str) {
 }
 
 priv fn TreeBuilder.text(mut b: TreeBuilder, move text: str) {
+    if find_byte(text, 0, 0) < text.len() { text = std.text.replace(text, "\u{0}", if b.in_foreign() { "\u{fffd}" } else { "" }) }
     if text.is_empty() { return }
     let start = blank_end(text)
     let blank = start == text.len()
@@ -296,6 +339,7 @@ priv fn TreeBuilder.text(mut b: TreeBuilder, move text: str) {
         b.started = true
         text = cut(text, start, text.len())
     }
+    if !blank { b.may_frame = false }
     if b.in_foreign() {
         b.insert_text(text)
         return
@@ -527,10 +571,19 @@ priv fn TreeBuilder.detach(mut b: TreeBuilder, node: u64) {
 
 priv fn TreeBuilder.open_tag(mut b: TreeBuilder, name: str, move attributes: Vec<Attribute>, closed: bool) {
     match name {
+        "html" | "body" | "head" | "frameset" | "frame" => if !b.in_foreign() { return }
         // Before the body's content they are in the head.
-        "html" | "body" | "head" | "frameset" | "frame" => return
-        "base" | "basefont" | "bgsound" | "link" | "meta" | "script" | "style" | "title" | "template" | "noframes" => {}
+        "base" | "basefont" | "bgsound" | "link" | "meta" | "script" | "style" | "title" | "template" => {}
+        "noframes" => if !b.started {
+            let _ = b.insert("title", [])
+            return
+        }
         _ => b.started = true
+    }
+    match name {
+        "pre" | "listing" | "li" | "dd" | "dt" | "button" | "applet" | "marquee" | "object" | "table" | "area" | "br" | "embed" => b.may_frame = false
+        "img" | "image" | "keygen" | "wbr" | "input" | "hr" | "textarea" | "xmp" | "iframe" | "select" | "plaintext" => b.may_frame = false
+        _ => {}
     }
     if b.in_foreign() {
         if !leaves_foreign(name, attributes) {
@@ -539,6 +592,7 @@ priv fn TreeBuilder.open_tag(mut b: TreeBuilder, name: str, move attributes: Vec
             return
         }
         while b.nodes[b.current()].foreign && !b.is_integration_point(b.current()) { b.pop() }
+        if name == "body" || name == "head" { return }
     }
     if b.in_select() {
         match name {
@@ -826,6 +880,8 @@ priv fn TreeBuilder.close_items(mut b: TreeBuilder, name: str) {
 }
 
 priv fn TreeBuilder.close_tag(mut b: TreeBuilder, name: str) {
+    // `</br>` is a line break: the body starts.
+    if name == "br" { b.started = true }
     if b.nodes[b.current()].foreign {
         let i = b.open.len()
         while i > 1 {

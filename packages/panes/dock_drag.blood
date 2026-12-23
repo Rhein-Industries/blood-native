@@ -1,0 +1,227 @@
+// Ported from nsh crates/nsh-base/src/dock/tab_group.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What the pointer does to the tabs of a `DockArea`: a press displays the panel, and a drag takes it to
+/// another place.
+///
+/// Tell the area where the bars, tabs and contents are with `set_zones`, when they are laid out or when
+/// a drag starts. While `drag` answers one, draw its `mark` and whatever is to follow the pointer.
+namespace panes
+
+/// The pointer is down on a tab that it does not drag yet.
+priv struct TabPress {
+    panel: str
+    from: Option<u64>
+    at: layout.Point
+    /// A move of the pointer drags the tab. For a finger that takes a long press.
+    ready: bool
+    held: bool = false
+}
+
+/// A tab that is dragged.
+pub struct TabDrag {
+    pub panel: str
+    /// The group it is dragged out of. `.None` for the bar of a compact area.
+    pub from: Option<u64>
+    pub pointer: layout.Point
+    /// Where it goes if it is let go now. `.None` where that changes nothing.
+    pub landing: Option<Landing> = .None
+}
+
+/// Where a dragged tab would go.
+pub struct Landing {
+    pub target: DockTarget
+    /// What shows it: the part of the content that the panel would take, or with `is_line` a line
+    /// between two tabs.
+    pub mark: layout.Rect
+    pub is_line: bool = false
+}
+
+/// How far the bar of a group is to scroll. `.None` for the bar of a compact area.
+@derive(Copy, Eq) pub struct TabScroll { pub group: Option<u64>, pub offset: f64 }
+
+/// Whether a panel may be dropped anywhere.
+priv fn can_drop(a: DockArea) -> bool { !a.locked && a.zoomed.is_none() }
+
+/// Whether the tabs of the group `id` can be dragged out of it now.
+pub fn DockArea.is_draggable(a: DockArea, id: u64) -> bool {
+    a.layout.rules(id, !can_drop(a), { p => is_visible(a, p) }).draggable
+}
+
+/// The bars, tabs and contents of the groups that show, in the area's coordinates and in the order of
+/// `group_frames`, so that those in front come last.
+pub fn DockArea.set_zones(mut a: DockArea, move zones: Vec<DropZone>) {
+    a.zones = move zones
+    let at = if a.drag is .Some(d) { d.pointer } else { return }
+    move_drag(mut a, at)
+}
+
+/// The pointer went down on the tab of `panel` at `p`. The tabs of a compact area's bar can be put in
+/// another order, and those of other groups moved anywhere.
+pub fn DockArea.press_tab(mut a: DockArea, panel: str, p: layout.Point, touch: bool = false) {
+    let _ = a.cancel_drag()
+    let .Some(g) = a.layout.group_of(panel) else { return }
+    let in_strip = a.is_compact && a.layout.place_of(g.id) == .Some(.Center)
+    let from: Option<u64> = if in_strip { .None } else { .Some(g.id) }
+    a.press = .Some(TabPress { panel: panel.clone(), from, at: p, ready: !touch })
+}
+
+/// The finger that is down on a tab stayed there for long enough to drag it. Until then its moves scroll
+/// the bar.
+pub fn DockArea.hold_tab(mut a: DockArea) {
+    let .Some(t) = std.mem.replace(mut a.press, .None) else { return }
+    a.press = .Some(TabPress { ready: true, held: true, ..t })
+}
+
+/// The pointer that went down on a tab is at `p` now. Answers whether it drags the tab.
+pub fn DockArea.drag_tab(mut a: DockArea, p: layout.Point) -> bool {
+    if a.press is .Some(t) {
+        let allowed = if t.from is .Some(id) { a.is_draggable(id) } else { can_drop(a) }
+        if !t.ready || !allowed || (p.x - t.at.x).hypot(p.y - t.at.y) < TAB_SLOP { return false }
+        a.drag = .Some(TabDrag { panel: t.panel.clone(), from: t.from, pointer: p })
+    }
+    a.press = .None
+    if a.drag.is_none() { return false }
+    move_drag(mut a, p)
+    a.drag.is_some()
+}
+
+/// The tab that is dragged.
+pub fn DockArea.drag(a: DockArea) -> Option<view TabDrag> {
+    if a.drag is .Some(d) { return .Some(d) }
+    .None
+}
+
+/// The pointer was lifted at `p`. A dragged tab goes where it is, and a pressed one is selected if the
+/// pointer is still on it. Answers whether the layout changed.
+pub fn DockArea.release_tab(mut a: DockArea, p: layout.Point) -> bool {
+    if std.mem.replace(mut a.press, .None) is .Some(t) {
+        // A long press is for dragging, or for a menu.
+        return !t.held && is_on_tab(a, t.panel, p) && a.select(t.panel)
+    }
+    if a.drag.is_none() { return false }
+    move_drag(mut a, p)
+    let .Some(d) = std.mem.replace(mut a.drag, .None) else { return false }
+    let .Some(to) = d.landing else {
+        if a.window is .Some(w) && w.w > 0.0 && w.h > 0.0 && !contains(w, p) {
+            a.events.push(.DroppedOutside { panel: d.panel.clone(), x: p.x, y: p.y })
+        }
+        return false
+    }
+    if a.is_compact && a.layout.place_of(to.target.node()) == .Some(.Center) { a.current = .Some(to.target.node()) }
+    a.edit { l => l.move_to(d.panel, to.target) }
+}
+
+/// Whether `p` is on the tab of `panel`, or it is not known where that is.
+priv fn is_on_tab(a: DockArea, panel: str, p: layout.Point) -> bool {
+    let known = false
+    for z in a.zones {
+        for t in z.tabs {
+            if t.panel != panel { continue }
+            if contains(t.frame, p) { return true }
+            known = true
+        }
+    }
+    !known
+}
+
+/// Ends a drag or a press without doing anything, as when the system takes the pointer away. Answers
+/// whether a tab was dragged.
+pub fn DockArea.cancel_drag(mut a: DockArea) -> bool {
+    a.press = .None
+    let was = a.drag.is_some()
+    a.drag = .None
+    was
+}
+
+/// Where to scroll a bar to now, as a tab is dragged over one of its ends. Ask every `AUTOSCROLL_MS`
+/// while there is an answer, scroll the bar there and tell `scrolled`.
+pub fn DockArea.autoscroll(a: DockArea) -> Option<TabScroll> {
+    let .Some(d) = a.drag else { return .None }
+    let .Some(i) = bar_under(a, d.pointer) else { return .None }
+    if a.zones[i].strip is .Some(s) && strip_step(s, d.pointer) is .Some(offset) {
+        return .Some(TabScroll { group: a.zones[i].group, offset })
+    }
+    .None
+}
+
+/// The bar of `group` is scrolled to `offset` now, of `limit` at most. A dragged tab goes on from where
+/// the tabs are now.
+pub fn DockArea.scrolled(mut a: DockArea, group: Option<u64>, offset: f64, limit: f64) {
+    for z in mut a.zones {
+        if z.group != group { continue }
+        if z.strip is .Some(s) {
+            for t in mut z.tabs { t.frame.x += s.offset - offset }
+            z.strip = .Some(Strip { offset, limit, ..s })
+        }
+    }
+    let at = if a.drag is .Some(d) { d.pointer } else { return }
+    move_drag(mut a, at)
+}
+
+// --- Where it lands ---------------------------------------------------------
+
+/// The dragged tab is at `p`.
+priv fn move_drag(mut a: DockArea, p: layout.Point) {
+    if !can_drop(a) {
+        let _ = a.cancel_drag()
+        return
+    }
+    let .Some(d) = std.mem.replace(mut a.drag, .None) else { return }
+    d.pointer = p
+    d.landing = landing_at(a, d)
+    a.drag = .Some(move d)
+}
+
+/// The zone whose bar is under `p`, the one in front.
+priv fn bar_under(a: DockArea, p: layout.Point) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..a.zones.len() { if contains(a.zones[i].bar, p) { found = .Some(i) } }
+    found
+}
+
+priv fn landing_at(a: DockArea, d: TabDrag) -> Option<Landing> {
+    if bar_under(a, d.pointer) is .Some(i) { return landing_in_bar(a, d, a.zones[i]) }
+    for i in 0..a.zones.len() {
+        let z = a.zones[a.zones.len() - 1 - i]
+        let .Some(group) = z.group else { continue }
+        let .Some(content) = z.content else { continue }
+        if !contains(content, d.pointer) { continue }
+        let .Some(n) = a.layout.node(group) else { continue }
+        let edge = edge_at(content, d.pointer)
+        // Its own group has it, and a panel that is alone in its group cannot go beside itself.
+        if d.from == .Some(group) && (edge.is_none() || n.panels.len() == 1) { continue }
+        let target: DockTarget = if edge is .Some(e) { .Beside { node: group, edge: e } } else { .Tabs { group } }
+        return .Some(Landing { target, mark: drop_preview(content, edge) })
+    }
+    .None
+}
+
+/// Over the bar `z`: the place before or after the tab that the slot is at, in that tab's group. A bar
+/// shows no hidden panels, and one of a compact area those of several groups.
+priv fn landing_in_bar(a: DockArea, d: TabDrag, z: DropZone) -> Option<Landing> {
+    let s = slot_at(z, d.panel, d.pointer)
+    let thick = if a.cell is .Some(c) { bar_axis(z.bar).along(c) } else { DROP_LINE }
+    let mark = slot_line(z, s, thick)
+    if s.others.is_empty() {
+        // Nothing to go beside: the group takes it, unless it is there already.
+        let .Some(group) = z.group else { return .None }
+        if a.layout.group_of(d.panel) is .Some(n) && n.id == group { return .None }
+        return .Some(Landing { target: .Tabs { group }, mark, is_line: true })
+    }
+    let after = s.at >= s.others.len()
+    let beside = s.others[if after { s.others.len() - 1 } else { s.at }].panel
+    let .Some(n) = a.layout.group_of(beside) else { return .None }
+    let own: Option<u64> = .None
+    let at: Option<u64> = .None
+    let count: u64 = 0
+    for p in n.panels {
+        if p == d.panel {
+            own = .Some(count)
+            continue
+        }
+        if p == beside { at = .Some(if after { count + 1 } else { count }) }
+        count += 1
+    }
+    // Where it is already, there is nothing to show or to do.
+    if at.is_none() || own == at { return .None }
+    .Some(Landing { target: .Tabs { group: n.id, at }, mark, is_line: true })
+}

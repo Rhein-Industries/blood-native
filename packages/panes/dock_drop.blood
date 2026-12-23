@@ -1,0 +1,140 @@
+// Ported from nsh crates/nsh-base/src/{dock/drag.rs,dock/tab_group.rs,autoscroll.rs} (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Where a dragged tab would land: the tab bars and contents that take it, and what to show there.
+///
+/// Over a content the middle takes the panel into the group, and the parts along its edges split it.
+/// Over a tab bar the panel goes between two tabs. Everything is in one coordinate system, whichever
+/// the UI has its frames in.
+namespace panes
+
+/// How far a pointer goes on a tab before it drags it.
+pub const TAB_SLOP: f64 = 4.0
+
+/// How thick the line between two tabs is, where a panel would be dropped.
+pub const DROP_LINE: f64 = 2.0
+
+/// How often a tab bar scrolls while a tab is dragged over one of its ends, in milliseconds.
+pub const AUTOSCROLL_MS: u64 = 16
+
+/// The part of a content along each edge that splits it.
+const SPLIT_PART: f64 = 0.35
+
+/// How far from the end of a tab bar it starts to scroll.
+const SCROLL_ZONE: f64 = 16.0
+
+/// A tab as laid out.
+pub struct TabFrame { pub panel: str, pub frame: layout.Rect }
+
+/// The part of a tab bar where the tabs are, as laid out. Tabs that do not fit scroll through it.
+@derive(Copy) pub struct Strip {
+    pub viewport: layout.Rect = layout.Rect {}
+    /// How far it is scrolled, from 0 to `limit`.
+    pub offset: f64 = 0.0
+    /// How much longer the tabs are than the viewport.
+    pub limit: f64 = 0.0
+}
+
+/// A tab bar and the content under it, as laid out.
+pub struct DropZone {
+    /// The group they are of. `.None` for the bar of a compact area, which has the tabs of all groups
+    /// in the center.
+    pub group: Option<u64> = .None
+    /// All of the tab bar. One that is taller than wide has its tabs on top of each other.
+    pub bar: layout.Rect = layout.Rect {}
+    /// `.None` where the tabs do not scroll.
+    pub strip: Option<Strip> = .None
+    /// The tabs that show, wherever they are scrolled to.
+    pub tabs: Vec<TabFrame> = []
+    /// `.None` for a compact area, where a drag only moves tabs in the bar.
+    pub content: Option<layout.Rect> = .None
+}
+
+/// The edge of a content `r` that a drop at `p` splits it along. `.None` in the middle, where the panel
+/// joins the group. In a corner left and right come before top and bottom.
+pub fn edge_at(r: layout.Rect, p: layout.Point) -> Option<Edge> {
+    if p.x < r.x + r.w * SPLIT_PART { return .Some(.Left) }
+    if p.x > r.x + r.w * (1.0 - SPLIT_PART) { return .Some(.Right) }
+    if p.y < r.y + r.h * SPLIT_PART { return .Some(.Top) }
+    if p.y > r.y + r.h * (1.0 - SPLIT_PART) { return .Some(.Bottom) }
+    .None
+}
+
+/// What a panel dropped along `edge` takes of a content `r`: that half of it, or all of it without an
+/// edge.
+pub fn drop_preview(r: layout.Rect, edge: Option<Edge>) -> layout.Rect {
+    let .Some(e) = edge else { return r }
+    match e {
+        .Left => layout.Rect { w: r.w / 2.0, ..r }
+        .Right => layout.Rect { x: r.x + r.w / 2.0, w: r.w / 2.0, ..r }
+        .Top => layout.Rect { h: r.h / 2.0, ..r }
+        .Bottom => layout.Rect { y: r.y + r.h / 2.0, h: r.h / 2.0, ..r }
+    }
+}
+
+/// The axis the tabs of `bar` are laid out along.
+priv fn bar_axis(bar: layout.Rect) -> Axis { if bar.h > bar.w { .Vertical } else { .Horizontal } }
+
+/// The tabs that a dragged one goes between, in the order they are laid out, and how many come before
+/// it.
+priv struct Slot { others: Vec<TabFrame>, at: u64 }
+
+/// The slot in `z` that `panel` would go to at `p`: after every tab whose middle the pointer is past.
+priv fn slot_at(z: DropZone, panel: str, p: layout.Point) -> Slot {
+    let axis = bar_axis(z.bar)
+    let others = [t.clone() for t in z.tabs if t.panel != panel]
+    others.sort_by { a, b => if middle_along(axis, a.frame) < middle_along(axis, b.frame) { Ordering.Less } else { Ordering.Greater } }
+    let pointer = axis.moved(p)
+    let at: u64 = 0
+    for t in others { if middle_along(axis, t.frame) < pointer { at += 1 } }
+    Slot { others: move others, at }
+}
+
+priv fn middle_along(axis: Axis, r: layout.Rect) -> f64 { axis.start(r) + axis.length(r) / 2.0 }
+
+/// The line that shows slot `s` in the tab bar of `z`: across the bar, halfway between the tabs on its
+/// two sides, or at the end of the only one there is. It stays inside the bar, and where the tabs
+/// scroll inside their viewport.
+priv fn slot_line(z: DropZone, s: Slot, thick: f64) -> layout.Rect {
+    let axis = bar_axis(z.bar)
+    let from = axis.start(z.bar)
+    let to = from + axis.length(z.bar)
+    let before: Option<f64> = if s.at > 0 && s.at <= s.others.len() { .Some(axis_end(axis, s.others[s.at - 1].frame)) } else { .None }
+    let after: Option<f64> = if s.at < s.others.len() { .Some(axis.start(s.others[s.at].frame)) } else { .None }
+    let at = if before is .Some(b) {
+        if after is .Some(a) { (a + b) / 2.0 } else { b }
+    } else {
+        after ?? from
+    }
+    let start = (at - thick / 2.0).max(from).min(to - thick)
+    if axis == .Vertical { return layout.Rect { y: start, h: thick, ..z.bar } }
+    if z.strip is .Some(strip) && strip.limit > 0.0 {
+        start = start.min(strip.viewport.x + strip.viewport.w - thick).max(strip.viewport.x)
+    }
+    layout.Rect { x: start, w: thick, ..z.bar }
+}
+
+priv fn axis_end(axis: Axis, r: layout.Rect) -> f64 { axis.start(r) + axis.length(r) }
+
+/// How far to scroll each `AUTOSCROLL_MS` while something is dragged at `position` over a view that is
+/// `length` long: back near its start, on near its end, and faster the further out. 0 in between.
+/// `zone` is how far inside the view it begins, at most a quarter of its length.
+pub fn edge_speed(position: f64, length: f64, zone: f64) -> f64 {
+    if length <= 0.0 { return 0.0 }
+    let inner = zone.min(length / 4.0)
+    let end = length - inner
+    if position > end { return ramp(position - end, inner) }
+    if position < inner { return -ramp(inner - position, inner) }
+    0.0
+}
+
+/// From 12 points at the start of the zone to 64 well outside of it.
+priv fn ramp(past: f64, inner: f64) -> f64 { 12.0 + (past / (inner + 80.0)).min(1.0) * 52.0 }
+
+/// Where the strip scrolls to next while a tab is dragged at `p`. `.None` while the pointer is not over
+/// one of its ends, or there is nowhere to go.
+priv fn strip_step(s: Strip, p: layout.Point) -> Option<f64> {
+    if s.limit <= 0.0 || !contains(s.viewport, p) { return .None }
+    // Slow enough to aim between narrow tabs.
+    let by = edge_speed(p.x - s.viewport.x, s.viewport.w, SCROLL_ZONE) / 4.0
+    let to = (s.offset + by).max(0.0).min(s.limit)
+    if to == s.offset { .None } else { .Some(to) }
+}

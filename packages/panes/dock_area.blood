@@ -1,0 +1,314 @@
+// Ported from nsh crates/nsh-base/src/dock/{dock_area,compact}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A workspace whose user rearranges it: tab groups side by side in the center, and docks along the
+/// left, the right and the bottom.
+///
+/// `DockArea` keeps the layout and answers where everything goes, and the app draws it:
+///
+/// 1. `place` it in the room it has, after every change.
+/// 2. Draw each of `group_frames`: its `tabs` in a bar, and the panel it shows below. Draw a handle at
+///    each of `grips`.
+/// 3. Give it what the pointer does to the tabs (`press_tab`) and the handles (`press_grip`), and the
+///    changes that the app makes (`edit`).
+/// 4. Read what came of it with `take_events`, and save `layout` when it changed.
+///
+/// An area narrower than `COMPACT_WIDTH` shows one group of the center at a time, with the tabs of all
+/// of them in its bar, and its docks as drawers over it. The layout stays as it is for when there is
+/// room again.
+namespace panes
+
+/// What a panel allows. A panel that the app says nothing about allows everything.
+@derive(Copy, Eq) pub struct PanelOptions {
+    pub closable: bool = true
+    /// Its group can fill the area while it displays the panel.
+    pub zoomable: bool = true
+    /// A hidden panel keeps its place. A group or a split without one that shows takes no room.
+    pub visible: bool = true
+}
+
+/// A tab to draw.
+@derive(Eq) pub struct DockTab {
+    pub panel: str
+    pub group: u64
+    /// Its place in the bar, among the tabs that show.
+    pub index: u64
+    /// The bar shows this one's panel.
+    pub active: bool
+    /// `close` would close it, so the tab can have a button for it.
+    pub closable: bool
+    /// Its group fills the area.
+    pub zoomed: bool
+}
+
+/// What happened to an area, for the app to follow.
+@derive(Eq) pub enum DockEvent {
+    /// The user or the app changed the layout. `layout` has the new one, to be saved.
+    Changed
+    /// A panel is not in the layout any more. It does not hear `Hidden` as well.
+    Removed(str)
+    /// A panel is the one its group shows now, and the group is not in a closed dock. In a compact area
+    /// that goes for all groups of the center and for the docks that are open when there is room.
+    Displayed(str)
+    /// It is not any more.
+    Hidden(str)
+    /// A dock shows now, or does not: it was opened or closed, or in a compact area its drawer was. At
+    /// first it comes for each dock that shows otherwise than its `open` says.
+    DockOpen { side: Side, open: bool }
+    /// A group fills the area now, showing this panel, or none does.
+    Zoomed(Option<str>)
+    /// A tab was let go outside of `window`, at this point in the area's coordinates. The layout is as
+    /// it was: the app can open a window there and move the panel into it.
+    DroppedOutside { panel: str, x: f64, y: f64 }
+}
+
+pub struct DockArea {
+    /// The user cannot move, drop or close anything. The handles and the tabs still work.
+    pub locked: bool = false
+    /// Whether the area is compact. By default that is up to its width.
+    pub compact: Option<bool> = .None
+    /// The user can drag the edges of groups and docks.
+    pub resizable: bool = true
+    /// Room at the top of each dock for a bar of the app's.
+    pub dock_header: f64 = 0.0
+    /// The content of the window, in the area's coordinates. Without it no tab can be dropped outside,
+    /// which is right on a phone and in a terminal.
+    pub window: Option<layout.Rect> = .None
+    /// In a terminal, the size of a cell: a handle is one cell thick.
+    pub cell: Option<layout.Size> = .None
+    priv layout: DockLayout = DockLayout {}
+    priv options: Map<str, PanelOptions> = Map.new()
+    priv size: layout.Size = layout.Size {}
+    priv is_compact: bool = false
+    /// The center's group that a compact area shows. If there is none like that, it is the first.
+    priv current: Option<u64> = .None
+    /// The dock that a compact area shows as a drawer.
+    priv drawer: Option<Side> = .None
+    /// The dock opened since the area was last placed. It is the drawer if that makes the area compact.
+    priv opened: Option<Side> = .None
+    priv zoomed: Option<u64> = .None
+    priv placed: Placed = Placed {}
+    priv held: Option<DockGrip> = .None
+    priv pull: Option<DockPull> = .None
+    priv edge: Handle = Handle {}
+    /// The dock whose handle `edge` is.
+    priv edge_of: Side = .Left
+    priv press: Option<TabPress> = .None
+    priv drag: Option<TabDrag> = .None
+    priv zones: Vec<DropZone> = []
+    priv events: Vec<DockEvent> = []
+    /// What the app has been told so far: the panels displayed, and the docks that show. `.None` before
+    /// the area is placed.
+    priv told: Option<Told> = .None
+}
+
+priv struct Told { displayed: Vec<str>, open: Vec<Side> }
+
+const SIDES: [Side; 3] = [.Left, .Right, .Bottom]
+
+pub fn DockArea.new(move l: DockLayout) -> DockArea { DockArea { layout: l.normalized() } }
+
+/// What happened since this was last asked, in order.
+pub fn DockArea.take_events(mut a: DockArea) -> Vec<DockEvent> { std.mem.take(mut a.events) }
+
+// --- The layout -------------------------------------------------------------
+
+pub fn DockArea.layout(a: DockArea) -> view DockLayout { a.layout }
+
+/// Shows another layout, as when the app takes back a change or opens a file. Groups that `l` has no id
+/// for are the ones they were if they go on with panels of those. The app gets no `Changed` for this.
+pub fn DockArea.set_layout(mut a: DockArea, move l: DockLayout) {
+    l.adopt(a.layout)
+    l.normalize()
+    let was = std.mem.replace(mut a.layout, move l)
+    tell_removed(mut a, was)
+    sync(mut a)
+}
+
+/// Makes a change to the layout with the methods of `DockLayout`. Answers whether it is another one.
+///
+/// ```
+/// let _ = area.edit { l => l.add("terminal", .Dock(.Bottom)) }
+/// ```
+pub fn DockArea.edit(mut a: DockArea, change: (mut DockLayout) -> bool) -> bool {
+    let was = a.layout.clone()
+    let _ = change(mut a.layout)
+    a.layout.normalize()
+    if a.layout == was { return false }
+    if !a.events.contains(.Changed) { a.events.push(.Changed) }
+    tell_removed(mut a, was)
+    sync(mut a)
+    true
+}
+
+priv fn tell_removed(mut a: DockArea, was: DockLayout) {
+    for p in was.removed_in(a.layout) { a.events.push(.Removed(p.clone())) }
+}
+
+/// Sets what `panel` allows, also for a panel that is yet to come.
+pub fn DockArea.set_options(mut a: DockArea, panel: str, options: PanelOptions) {
+    let _ = a.options.insert(panel.clone(), options)
+    sync(mut a)
+}
+
+pub fn DockArea.options(a: DockArea, panel: str) -> PanelOptions { a.options.get(panel) ?? PanelOptions {} }
+
+priv fn is_visible(a: DockArea, panel: str) -> bool { a.options(panel).visible }
+
+/// Whether any panel under `n` shows.
+priv fn shows_any(a: DockArea, n: DockNode) -> bool {
+    for p in n.panels { if is_visible(a, p) { return true } }
+    for c in n.children { if shows_any(a, c) { return true } }
+    false
+}
+
+// --- Panels and tabs --------------------------------------------------------
+
+/// The panel that the group `id` shows: the one it displays, or its first visible one if that is
+/// hidden.
+pub fn DockArea.shown(a: DockArea, id: u64) -> Option<str> {
+    let .Some(g) = a.layout.node(id) else { return .None }
+    if g.active < g.panels.len() && is_visible(a, g.panels[g.active]) { return .Some(g.panels[g.active].clone()) }
+    for p in g.panels { if is_visible(a, p) { return .Some(p.clone()) } }
+    .None
+}
+
+/// The tabs in the bar of the group `id`. The one group of the center that a compact area shows has
+/// those of all others too, in the order of the layout.
+pub fn DockArea.tabs(a: DockArea, id: u64) -> Vec<DockTab> {
+    let shown = a.shown(id)
+    let all = a.is_compact && a.layout.place_of(id) == .Some(.Center)
+    let out: Vec<DockTab> = []
+    for g in a.layout.groups() {
+        if g.id != id && !(all && g.place == .Center) { continue }
+        for p in g.panels {
+            if !is_visible(a, p) { continue }
+            out.push(DockTab {
+                panel: p.clone()
+                group: g.id
+                index: out.len()
+                active: shown == .Some(p.clone())
+                closable: a.is_closable(p)
+                zoomed: a.zoomed == .Some(g.id)
+            })
+        }
+    }
+    move out
+}
+
+/// Whether `close` closes `panel`: the area is not locked, the panel allows it, and it is not the last
+/// one that shows in the center or in its dock.
+pub fn DockArea.is_closable(a: DockArea, panel: str) -> bool {
+    let .Some(g) = a.layout.group_of(panel) else { return false }
+    a.options(panel).closable && a.layout.rules(g.id, a.locked, { p => is_visible(a, p) }).closable
+}
+
+/// The user closes `panel`, by its tab or with a key. To take one out whatever it allows, `edit` the
+/// layout.
+pub fn DockArea.close(mut a: DockArea, panel: str) -> bool {
+    if !a.is_closable(panel) { return false }
+    a.edit { l => l.remove(panel) }
+}
+
+/// Displays `panel` in its group, which a compact area then shows. Answers whether the layout changed.
+pub fn DockArea.select(mut a: DockArea, panel: str) -> bool {
+    let .Some(g) = a.layout.group_of(panel) else { return false }
+    let id = g.id
+    if a.layout.place_of(id) == .Some(.Center) { a.current = .Some(id) }
+    a.edit { l => l.select(panel) }
+}
+
+// --- Zoom -------------------------------------------------------------------
+
+/// The group that fills the area.
+pub fn DockArea.zoomed(a: DockArea) -> Option<u64> { a.zoomed }
+
+/// Lets the group `id` fill the area, if the panel it shows allows that, or puts it back when it
+/// does already. Answers whether that changed anything. A group that fills the area goes on with its
+/// next panel when one is closed. Nothing can be dragged meanwhile, and a compact area looks the same.
+pub fn DockArea.toggle_zoom(mut a: DockArea, id: u64) -> bool {
+    if a.zoomed == .Some(id) { return a.end_zoom() }
+    let .Some(panel) = a.shown(id) else { return false }
+    if !a.options(panel).zoomable { return false }
+    a.zoomed = .Some(id)
+    a.events.push(.Zoomed(.Some(panel)))
+    sync(mut a)
+    true
+}
+
+/// Shows all groups again.
+pub fn DockArea.end_zoom(mut a: DockArea) -> bool {
+    if a.zoomed.is_none() { return false }
+    a.zoomed = .None
+    a.events.push(.Zoomed(.None))
+    true
+}
+
+// --- Docks ------------------------------------------------------------------
+
+/// Whether the dock on `side` shows: it is open, or the drawer of a compact area. An open dock without
+/// a visible panel takes no room all the same.
+pub fn DockArea.is_dock_open(a: DockArea, side: Side) -> bool {
+    if a.is_compact { a.drawer == .Some(side) } else { a.layout.is_open(side) }
+}
+
+/// Opens or closes the dock on `side`. In a compact area that shows it as the drawer, in place of
+/// another one, or sends it away, and the layout stays as it is. Answers whether that changed anything.
+pub fn DockArea.set_dock_open(mut a: DockArea, side: Side, open: bool) -> bool {
+    if !a.is_compact {
+        if !(a.edit { l => l.set_open(side, open) }) { return false }
+        a.opened = if open { .Some(side) } else { .None }
+        return true
+    }
+    if a.is_dock_open(side) == open { return false }
+    if open && a.layout.is_empty(.Dock(side), { p => is_visible(a, p) }) { return false }
+    a.drawer = if open { .Some(side) } else { .None }
+    sync(mut a)
+    true
+}
+
+/// Opens the dock on `side` if it is closed, and closes it if it is open.
+pub fn DockArea.toggle_dock(mut a: DockArea, side: Side) -> bool {
+    let open = a.is_dock_open(side)
+    a.set_dock_open(side, !open)
+}
+
+/// The drawer of a compact area. A press beside it should close it.
+pub fn DockArea.drawer(a: DockArea) -> Option<Side> { if a.is_compact { a.drawer } else { .None } }
+
+/// The user pressed Escape, or went back. That ends a drag, or else closes the drawer. Answers whether
+/// there was one of them, so that the key should go no further.
+pub fn DockArea.escape(mut a: DockArea) -> bool {
+    if a.cancel_drag() { return true }
+    let .Some(side) = a.drawer() else { return false }
+    a.set_dock_open(side, false)
+}
+
+/// Whether the dock on `side` takes room beside the center.
+priv fn dock_shows(a: DockArea, side: Side) -> bool {
+    a.layout.is_open(side) && !a.layout.is_empty(.Dock(side), { p => is_visible(a, p) })
+}
+
+// --- What follows a change --------------------------------------------------
+
+/// Ends what cannot go on, and tells the app what shows now.
+priv fn sync(mut a: DockArea) {
+    if a.zoomed is .Some(id) && a.layout.group(id).is_none() { let _ = a.end_zoom() }
+    let lost = if a.drag is .Some(d) { !can_drop(a) || !a.layout.has(d.panel) } else { false }
+    if lost { let _ = a.cancel_drag() }
+    if a.drawer is .Some(side) && a.layout.is_empty(.Dock(side), { p => is_visible(a, p) }) { a.drawer = .None }
+    let .Some(told) = std.mem.replace(mut a.told, .None) else { return }
+    let open: Vec<Side> = []
+    for side in SIDES {
+        let is_open = a.is_dock_open(side)
+        if is_open { open.push(side) }
+        if is_open != told.open.contains(side) { a.events.push(.DockOpen { side, open: is_open }) }
+    }
+    let displayed: Vec<str> = []
+    for g in a.layout.groups() {
+        if g.place is .Dock(side) && !a.layout.is_open(side) { continue }
+        if a.shown(g.id) is .Some(p) { displayed.push(p) }
+    }
+    displayed.sort()
+    for p in told.displayed { if !displayed.contains(p) && a.layout.has(p) { a.events.push(.Hidden(p.clone())) } }
+    for p in displayed { if !told.displayed.contains(p) { a.events.push(.Displayed(p.clone())) } }
+    a.told = .Some(Told { displayed: move displayed, open: move open })
+}

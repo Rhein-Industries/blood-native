@@ -1,0 +1,165 @@
+// Ported from nsh crates/nsh-base/src/dock/layout/{tree,builder,normalize}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace panes
+
+/// A tree in short: `[a *b]` is a group that displays `b`, `h(...)` and `v(...)` are splits, and
+/// `:200` is a size.
+priv fn sketch(n: DockNode) -> str {
+    let out = if n.kind is .Split(axis) {
+        let inner = std.text.join([sketch(c) for c in n.children], " ")
+        if axis == .Horizontal { "h($inner)" } else { "v($inner)" }
+    } else {
+        let tabs = std.text.join([if i == n.active { "*${n.panels[i]}" } else { n.panels[i].clone() } for i in 0..n.panels.len()], " ")
+        "[$tabs]"
+    }
+    if n.size is .Some(x) { "$out:${x.round().to_i64()}" } else { out }
+}
+
+/// The tree that `sketch` writes as `text`. A group without a `*` displays its first panel.
+priv fn drawn(text: str) -> DockNode {
+    let at: u64 = 0
+    node_from(text, mut at)
+}
+
+priv fn node_from(text: str, mut at: u64) -> DockNode {
+    let open = text.byte(at)
+    let n = DockNode { kind: if open == 'h' { .Split(.Horizontal) } else if open == 'v' { .Split(.Vertical) } else { .Tabs } }
+    at += if open == '[' { 1 } else { 2 }
+    while text.byte(at) != ']' && text.byte(at) != ')' {
+        if text.byte(at) == ' ' {
+            at += 1
+            continue
+        }
+        if n.is_split() {
+            n.children.push(node_from(text, mut at))
+            continue
+        }
+        if text.byte(at) == '*' {
+            n.active = n.panels.len()
+            at += 1
+        }
+        n.panels.push(word(text, mut at))
+    }
+    at += 1
+    if at < text.len() && text.byte(at) == ':' {
+        at += 1
+        n.size = .Some(std.num.parse_f64(word(text, mut at)) ?? 0.0)
+    }
+    move n
+}
+
+/// The letters, digits and points from `at` on.
+priv fn word(text: str, mut at: u64) -> str {
+    let from = at
+    while at < text.len() && !" ])(*:".contains(text[at..at + 1]) { at += 1 }
+    text[from..at].clone()
+}
+
+test "a sketch reads back what it writes" {
+    for s in ["[*a]", "[a *b c]:200", "h([*a]:200 v([*b] [c *d]:50))", "h()", "[]"] { assert sketch(drawn(s)) == s }
+}
+
+/// The tree once it is in shape, which a second time does not change.
+priv fn tidied(text: str, pinned: bool = true) -> str {
+    let n = drawn(text)
+    normalize_tree(mut n, pinned)
+    let once = sketch(n)
+    normalize_tree(mut n, pinned)
+    assert sketch(n) == once
+    once
+}
+
+test "a tree is described with what it lays out" {
+    let n = DockNode.row([DockNode.tabs(["a", "b"]).sized(300.0).showing(1), DockNode.column([DockNode.tabs(["c"]), DockNode.tabs(["d"])])])
+    assert sketch(n) == "h([a *b]:300 v([*c] [*d]))"
+    assert n.is_split() && n.axis() == .Some(.Horizontal)
+    assert !n.children[0].is_split() && n.children[0].axis() == .None
+    assert n.children[0].displayed() is .Some(p) && p == "b"
+    assert n.displayed().is_none()
+}
+
+test "a tree answers for the nodes and panels in it" {
+    let n = drawn("h([*a b] v([*c] [*d]))")
+    n.id = 1
+    n.children[0].id = 2
+    n.children[1].id = 3
+    n.children[1].children[0].id = 4
+    n.children[1].children[1].id = 5
+    assert n.all_ids() == [1, 2, 3, 4, 5]
+    assert n.all_panels() == ["a", "b", "c", "d"]
+    assert n.find(4) is .Some(c) && c.panels == ["c"]
+    assert n.find(1) is .Some(root) && root.is_split()
+    assert n.find(9).is_none()
+    assert n.group_of("b") is .Some(g) && g.id == 2
+    assert n.group_of("d") is .Some(g) && g.id == 5
+    assert n.group_of("x").is_none()
+}
+
+test "empty groups and splits go" {
+    assert tidied("h([] [*a])") == "h([*a])"
+    assert tidied("h([*a] v([] h()) [*b])") == "h([*a] [*b])"
+}
+
+test "a split of one node becomes that node, at the split's size" {
+    assert tidied("h(v([*a]:50):300 [*b])") == "h([*a]:300 [*b])"
+    assert tidied("h(v([*a]:50) [*b])") == "h([*a] [*b])"
+    let n = drawn("h(v([*a]):120)")
+    n.children[0].id = 1
+    n.children[0].children[0].id = 2
+    normalize_tree(mut n, false)
+    assert sketch(n) == "[*a]" && n.id == 2
+}
+
+test "a split in one along the same axis hands its nodes over" {
+    assert tidied("h([*a] h([*b] [*c]) [*d])") == "h([*a] [*b] [*c] [*d])"
+    assert tidied("h([*a] v([*b] [*c]))") == "h([*a] v([*b] [*c]))"
+}
+
+test "nodes that take over the room of their split share it in proportion" {
+    assert tidied("h(h([*a]:50 [*b]:150):400)") == "h([*a]:100 [*b]:300)"
+    // One without a size leaves nothing to go by, and a split without one gives nothing to share.
+    assert tidied("h(h([*a]:100 [*b]):400)") == "h([*a]:100 [*b])"
+    assert tidied("h(h([*a]:50 [*b]:150) [*c])") == "h([*a]:50 [*b]:150 [*c])"
+}
+
+test "a node that goes leaves the sizes of the others alone" {
+    assert tidied("h([*a]:400 []:800 [*b]:400)") == "h([*a]:400 [*b]:400)"
+}
+
+test "a group displays a panel that it has" {
+    let n = DockNode.tabs(["a", "b"]).showing(9)
+    normalize_tree(mut n, false)
+    assert sketch(n) == "[a *b]"
+    let none = DockNode.tabs([]).showing(3)
+    normalize_tree(mut none, false)
+    assert none.active == 0
+}
+
+test "a pinned root stays a split, and any other one goes with its last node but one" {
+    assert tidied("h([])") == "h()"
+    assert tidied("h([*a])") == "h([*a])"
+    assert tidied("h([*a])", false) == "[*a]"
+    assert tidied("h([] v([*a] [*b]))", false) == "v([*a] [*b])"
+    assert tidied("h()", false) == "h()"
+    assert tidied("[]", false) == "[]"
+}
+
+test "every rule applies at once however deep the tree is" {
+    assert tidied("h(v(h([] v(v([*a] [*b])))))", false) == "v([*a] [*b])"
+    assert tidied("h(v(h([] v(v([*a] [*b])))))") == "h(v([*a] [*b]))"
+}
+
+test "sizes that are not positive numbers count as not given" {
+    let n = DockNode.row([DockNode.tabs(["a"]).sized(-1.0), DockNode.tabs(["b"]).sized(std.f64.NAN), DockNode.tabs(["c"]).sized(0.0)])
+    normalize_tree(mut n, true)
+    assert sketch(n) == "h([*a] [*b] [*c])"
+}
+
+test "a node keeps only what its kind has" {
+    let n = DockNode.row([DockNode.tabs(["a"]), DockNode { panels: ["b"], children: [DockNode.tabs(["c"])] }])
+    n.panels = ["stray"]
+    n.active = 4
+    n.size = .Some(100.0)
+    normalize_tree(mut n, true)
+    assert n.panels.is_empty() && n.active == 0 && n.size.is_none()
+    assert sketch(n) == "h([*a] [*b])" && n.children[1].children.is_empty()
+}

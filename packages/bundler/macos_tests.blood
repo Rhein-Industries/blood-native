@@ -1,0 +1,226 @@
+// Ported from nsh crates/nsh-cli/src/package.rs and apple.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace bundler
+
+priv fn mac_app() -> App { App { name: "A", id: "com.a" } }
+
+test "Info.plist has what macOS needs" {
+    let info = info_plist(App { name: "My App", id: "com.a", version: "1.2.0", build: 7 })?
+    assert info.text("CFBundleExecutable") == .Some("MyApp")
+    assert info.text("CFBundleIdentifier") == .Some("com.a")
+    assert info.text("CFBundleName") == .Some("My App")
+    assert info.text("CFBundleDisplayName") == .Some("My App")
+    assert info.text("CFBundlePackageType") == .Some("APPL")
+    assert info.text("CFBundleShortVersionString") == .Some("1.2.0")
+    assert info.text("CFBundleVersion") == .Some("7")
+    assert info.text("LSMinimumSystemVersion") == .Some("14.0")
+    let none: Vec<str> = [
+        "CFBundleIconFile", "LSUIElement", "CFBundleLocalizations", "CFBundleURLTypes", "NSCameraUsageDescription",
+        "LSHasLocalizedDisplayName", "CFBundleDocumentTypes", "NSUserActivityTypes",
+    ]
+    for k in none { std.test.assert_eq(k, info.has(k), false) }
+}
+
+test "a menu bar app starts as one" {
+    let app = mac_app()
+    app.macos.menu_bar_only = true
+    assert info_plist(app)?.get("LSUIElement") == Option.Some(Plist.Bool { v: true })
+}
+
+test "web pages that capture media explain it" {
+    let app = mac_app()
+    app.web_microphone = true
+    app.web_camera = true
+    let info = info_plist(app)?
+    assert info.has("NSMicrophoneUsageDescription")
+    assert info.has("NSCameraUsageDescription")
+    let e = entitlements(app)?
+    assert e.has("com.apple.security.device.audio-input")
+    assert e.has("com.apple.security.device.camera")
+    assert entitlements(mac_app())?.is_empty()
+}
+
+test "the app's own keys win over the defaults" {
+    let app = mac_app()
+    app.web_microphone = true
+    app.macos.info.set_text("NSMicrophoneUsageDescription", "Voice notes.")
+    app.macos.info.set_text("LSApplicationCategoryType", "public.app-category.finance")
+    app.macos.info.set_text("LSMinimumSystemVersion", "15.2")
+    let info = info_plist(app)?
+    assert info.text("NSMicrophoneUsageDescription") == .Some("Voice notes.")
+    assert info.text("LSApplicationCategoryType") == .Some("public.app-category.finance")
+    assert info.text("LSMinimumSystemVersion") == .Some("15.2")
+}
+
+/// The result of an `Info.plist` for an app that sets `key` itself.
+priv fn with_info_key(key: str) -> std.Result<Dict, Problem> {
+    let app = mac_app()
+    app.macos.info.set_text(key, "x")
+    try info_plist(app)
+}
+
+test "keys the bundler writes are refused with where to set them" {
+    expect_problem(with_info_key("CFBundleIdentifier"), "macos.info: `CFBundleIdentifier` comes from `id`; set `id` instead")
+    expect_problem(with_info_key("CFBundleURLTypes"), "comes from `schemes`")
+    expect_problem(with_info_key("LSUIElement"), "set `macos.menu_bar_only` instead")
+    expect_problem(with_info_key("NSPrincipalClass"), "`NSPrincipalClass` is written by the bundler")
+    let app = mac_app()
+    app.macos.entitlements.set_text("application-identifier", "T.com.other")
+    expect_problem(try entitlements(app), "macos.entitlements: `application-identifier` comes from `id`")
+}
+
+test "an app raises the oldest macOS, never lowers it" {
+    let good: Vec<str> = ["14", "14.0", "15", "15.2", "15.2.1", "26.0"]
+    for v in good {
+        let app = mac_app()
+        app.macos.info.set_text("LSMinimumSystemVersion", v)
+        std.test.assert_eq(v, info_plist(app)?.text("LSMinimumSystemVersion"), .Some(v.clone()))
+    }
+    let below: Vec<str> = ["13.0", "13.9.9", "13", "10.15"]
+    for v in below {
+        let app = mac_app()
+        app.macos.info.set_text("LSMinimumSystemVersion", v)
+        expect_problem(try info_plist(app), "macos.info.LSMinimumSystemVersion: \"$v\" is below the oldest")
+    }
+    let wrong: Vec<str> = ["abc", "15.x", "", "15.", ".15", "15..2", "15.2.1.4", " 15.2", "+15", "v15", "１５"]
+    for v in wrong {
+        let app = mac_app()
+        app.macos.info.set_text("LSMinimumSystemVersion", v)
+        expect_problem(try info_plist(app), "\"$v\" is no version")
+    }
+    let app = mac_app()
+    app.macos.info.set("LSMinimumSystemVersion", .Real { v: 15.2 })
+    expect_problem(try info_plist(app), "15.2 is not text")
+}
+
+test "schemes, file types and handoff are declared" {
+    let app = mac_app()
+    app.schemes = ["myapp", "myapp-dev"]
+    app.handoff = true
+    app.macos.info.set_texts("NSUserActivityTypes", ["com.a.edit"])
+    app.file_types = [
+        FileType { name: "Note", extensions: ["note"], mime_types: ["text/x-note"], role: .Editor },
+        FileType { name: "Movie", content_types: ["public.movie"] },
+    ]
+    let info = info_plist(app)?
+    assert info.get("NSUserActivityTypes") == Option.Some(texts(["com.a.edit", "com.a.url"]))
+    let xml = plist_xml(info)
+    expect_has(xml, """
+        \t<key>CFBundleURLTypes</key>
+        \t<array>
+        \t\t<dict>
+        \t\t\t<key>CFBundleURLName</key>
+        \t\t\t<string>com.a</string>
+        \t\t\t<key>CFBundleURLSchemes</key>
+        \t\t\t<array>
+        \t\t\t\t<string>myapp</string>
+        \t\t\t\t<string>myapp-dev</string>
+        \t\t\t</array>
+        \t\t</dict>
+        \t</array>
+        """)
+    expect_has(xml, """
+        \t\t<dict>
+        \t\t\t<key>CFBundleTypeName</key>
+        \t\t\t<string>Note</string>
+        \t\t\t<key>CFBundleTypeRole</key>
+        \t\t\t<string>Editor</string>
+        \t\t\t<key>CFBundleTypeExtensions</key>
+        \t\t\t<array>
+        \t\t\t\t<string>note</string>
+        \t\t\t</array>
+        \t\t\t<key>CFBundleTypeMIMETypes</key>
+        \t\t\t<array>
+        \t\t\t\t<string>text/x-note</string>
+        \t\t\t</array>
+        \t\t\t<key>LSHandlerRank</key>
+        \t\t\t<string>Alternate</string>
+        \t\t</dict>
+        """)
+    expect_has(xml, "<string>public.movie</string>")
+    app.macos.info.set_texts("NSUserActivityTypes", ["com.a.url"])
+    assert info_plist(app)?.get("NSUserActivityTypes") == Option.Some(texts(["com.a.url"]))
+}
+
+test "translated names and texts become strings files" {
+    let app = mac_app()
+    app.web_camera = true
+    app.locales = ["ja"]
+    app.names = [
+        LocalName { language: "zh-HK", name: "示例港" },
+        LocalName { language: "zh-Hans", name: "示例" },
+    ]
+    app.macos.info_texts = [
+        InfoTexts {
+            language: "zh-HK",
+            texts: [
+                LocaleText { locale: "NSCameraUsageDescription", text: "相機" },
+                LocaleText { locale: "CFBundleDisplayName", text: "自訂" },
+            ],
+        },
+        InfoTexts { language: "ko", texts: [] },
+    ]
+    let info = info_plist(app)?
+    assert info.get("CFBundleLocalizations") == Option.Some(texts(["en", "ja", "zh-HK", "zh-Hans"]))
+    assert info.get("LSHasLocalizedDisplayName") == Option.Some(Plist.Bool { v: true })
+    let files = info_strings(app, info)?
+    let want: Vec<LocaleText> = [
+        LocaleText {
+            locale: "zh-HK",
+            text: "\"CFBundleDisplayName\" = \"自訂\";\n\"CFBundleName\" = \"示例港\";\n\"NSCameraUsageDescription\" = \"相機\";\n",
+        },
+        LocaleText { locale: "zh-Hans", text: "\"CFBundleDisplayName\" = \"示例\";\n\"CFBundleName\" = \"示例\";\n" },
+    ]
+    assert files == want
+}
+
+test "a translation needs a text to translate" {
+    let app = mac_app()
+    app.macos.info_texts = [
+        InfoTexts { language: "de", texts: [LocaleText { locale: "NSCameraUsageDescription", text: "Kamera" }] },
+    ]
+    expect_problem(
+        try info_strings(app, info_plist(app)?),
+        "macos.info_texts.de.NSCameraUsageDescription: the app's Info.plist has no",
+    )
+    app.macos.info.set_bool("NSCameraUsageDescription", true)
+    expect_problem(try info_strings(app, info_plist(app)?), "is not text")
+    app.macos.info_texts = [InfoTexts { language: "de", texts: [LocaleText { locale: "CFBundleVersion", text: "1" }] }]
+    expect_problem(try info_plist(app), "`CFBundleVersion` is written by the bundler and not translated")
+    app.macos.info_texts = [InfoTexts { language: "zh_CN", texts: [] }]
+    expect_problem(try info_plist(app), "\"zh_CN\" is no language code")
+}
+
+test "strings files escape what the format reads" {
+    let t: Vec<LocaleText> = [LocaleText { locale: "a\"b", text: "1\n2\t\\ \u{7}é" }]
+    assert strings_file(t) == "\"a\\\"b\" = \"1\\n2\\t\\\\ \\U0007é\";\n"
+}
+
+test "a bundle has its parts in place" {
+    let app = App {
+        name: "My App", id: "com.a", icon: Icons { all: "icon.png" },
+        names: [LocalName { language: "de", name: "Meine App" }],
+    }
+    let assets = Tree.new()
+    assets.text("sounds/ping.wav", "x")?
+    let t = macos_app(app, b"program", b"icns", assets, b"profile")?
+    let want: Vec<str> = [
+        "My App.app",
+        "My App.app/Contents",
+        "My App.app/Contents/Info.plist",
+        "My App.app/Contents/MacOS",
+        "My App.app/Contents/MacOS/MyApp",
+        "My App.app/Contents/PkgInfo",
+        "My App.app/Contents/Resources",
+        "My App.app/Contents/Resources/AppIcon.icns",
+        "My App.app/Contents/Resources/app.json",
+        "My App.app/Contents/Resources/de.lproj",
+        "My App.app/Contents/Resources/de.lproj/InfoPlist.strings",
+        "My App.app/Contents/Resources/sounds",
+        "My App.app/Contents/Resources/sounds/ping.wav",
+        "My App.app/Contents/embedded.provisionprofile",
+    ]
+    assert t.paths() == want
+    let .Some(p) = t.find("My App.app/Contents/MacOS/MyApp") else { fail Problem { message: "no program" } }
+    assert p.runs
+    expect_problem(try macos_app(app, b"program", [], assets, []), "names a macOS icon")
+}

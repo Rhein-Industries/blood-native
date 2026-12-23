@@ -1,0 +1,151 @@
+// Ported from nsh crates/nsh-cli/src/linux_store.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The app as a Flatpak: the manifest that installs its release archive on the GNOME runtime, for Flathub
+/// or for a bundle of one's own.
+namespace bundler
+
+/// What a Flatpak may use when `linux.flatpak_args` is empty: a window, the graphics card and the network.
+pub const FLATPAK_ARGS: [str; 5] = [
+    "--share=ipc", "--socket=wayland", "--socket=fallback-x11", "--device=dri", "--share=network",
+]
+
+/// The line above the archive's source; [[update_flatpak]] finds the source by it.
+const ARCHIVE_MARK: str = "# bundler: release archive"
+
+/// Where a Flatpak gets the release archive.
+@derive(Eq)
+pub enum FlatpakSource {
+    /// A file, relative to the manifest.
+    Path { path: str }
+    /// A released file and its SHA-256, as Flathub wants it.
+    Url { url: str, sha256: str }
+}
+
+/// `text` as a YAML value: in quotes unless it can only be read as text.
+priv fn yaml_text(text: str) -> str {
+    let plain = (text.contains("/") || text.starts_with("--")) && !text.ends_with(":")
+        && all_bytes(text, |b| std.text.is_ascii_alnum(b) || "-_./:=+~".contains(std.text.from_scalar(b.to_u32())))
+    if plain { text.clone() } else { "'${text.replace("'", "''")}'" }
+}
+
+/// A hash as a YAML value. One of digits only, or with an `e` among them, would be read as a number.
+priv fn yaml_hash(hash: str) -> str {
+    if all_bytes(hash, |b| std.text.is_ascii_digit(b) || b == 'e') { "'$hash'" } else { hash.clone() }
+}
+
+priv fn check_line(what: str, text: str) fails { Problem } {
+    if text.is_empty() || has_control(text) { fail Problem { message: "$what: \"$text\" cannot stand in a manifest" } }
+}
+
+/// The Flatpak manifest, `<id>.yml`. The archive is the folder of [[linux_folder]] under its name, packed by
+/// [[tar_gz]]; the processor and whether there is an icon come from the folder.
+pub fn flatpak_manifest(app: App, folder: Tree, source: FlatpakSource) -> str fails { Problem } {
+    app.check()?
+    let id = app.id.clone()
+    let exe = program_name(app.name)
+    let arch = folder_arch(app, folder)?
+    let args: Vec<str> = []
+    if app.linux.flatpak_args.is_empty() {
+        for a in FLATPAK_ARGS { args.push(a.clone()) }
+    } else {
+        args = app.linux.flatpak_args.clone()
+    }
+    for a in args { check_line("linux.flatpak_args", a)? }
+    check_line("linux.flatpak_runtime", app.linux.flatpak_runtime)?
+    let out = """
+        id: $id
+        runtime: org.gnome.Platform
+        runtime-version: '${app.linux.flatpak_runtime.replace("'", "''")}'
+        sdk: org.gnome.Sdk
+        command: $exe
+        finish-args:
+
+        """
+    for a in args { out.push("  - ${yaml_text(a)}\n") }
+    out.push("modules:\n  - name: ${exe.lower()}\n    buildsystem: simple\n    build-commands:\n")
+    let commands: Vec<str> = [
+        "mkdir -p /app/lib/$id /app/bin",
+        "cp -a . /app/lib/$id/",
+        "rm -f /app/lib/$id/$id.desktop /app/lib/$id/$id.png /app/lib/$id/$id.metainfo.xml",
+        "ln -s ../lib/$id/$exe /app/bin/$exe",
+        "install -Dm644 $id.desktop /app/share/applications/$id.desktop",
+        "install -Dm644 $id.metainfo.xml /app/share/metainfo/$id.metainfo.xml",
+    ]
+    if folder.find("$id.png") is .Some(_) {
+        let size = "${LINUX_ICON_SIZE}x$LINUX_ICON_SIZE"
+        commands.push("install -Dm644 $id.png /app/share/icons/hicolor/$size/apps/$id.png")
+    }
+    for c in commands { out.push("      - $c\n") }
+    out.push("    sources:\n      $ARCHIVE_MARK\n      - type: archive\n")
+    match source {
+        .Path { path } => {
+            check_line("the archive's path", path)?
+            out.push("        path: ${yaml_text(path)}\n")
+        },
+        .Url { url, sha256 } => {
+            check_line("the archive's address", url)?
+            if sha256.len != 64 || !all_bytes(sha256, |b| std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) {
+                fail Problem { message: "\"$sha256\" is not a SHA-256 in lower-case hexadecimal" }
+            }
+            out.push("        url: ${yaml_text(url)}\n        sha256: ${yaml_hash(sha256)}\n")
+        },
+    }
+    out.push("        only-arches:\n          - $arch\n")
+    out
+}
+
+/// A released archive: its address, its SHA-256 and the processor it is for, `x86_64` or `aarch64`.
+pub struct Release { pub url: str, pub sha256: str, pub arch: str }
+
+/// Points the archive in an existing manifest at a new release and keeps everything else as its maintainer
+/// wrote it. Nothing when the manifest has no source that [[flatpak_manifest]] marked.
+pub fn update_flatpak(manifest: str, release: Release) -> Option<str> {
+    let hash = "sha256: ${yaml_hash(release.sha256)}"
+    let lines: Vec<str> = []
+    for l in manifest.lines() { lines.push(l.clone()) }
+    let .Some(mark) = lines.find_index({ l => l.trim() == ARCHIVE_MARK }) else { return .None }
+    let address: Option<u64> = .None
+    let hashed = false
+    let arches = false
+    for i in mark + 1..lines.len() {
+        let text = lines[i].trim_start().clone()
+        let indent = " ".repeat(lines[i].len - text.len)
+        if arches && text.starts_with("- ") {
+            lines[i] = "$indent- ${release.arch}"
+            arches = false
+            continue
+        }
+        // The next source, module or command.
+        if text.starts_with("- ") && (address is .Some(_) || hashed) { break }
+        if text == "only-arches:" {
+            arches = true
+        } else if text.starts_with("url:") || text.starts_with("path:") {
+            lines[i] = "${indent}url: ${yaml_text(release.url)}"
+            address = .Some(i)
+        } else if text.starts_with("sha256:") {
+            lines[i] = "$indent$hash"
+            hashed = true
+        }
+    }
+    let .Some(at) = address else { return .None }
+    if !hashed {
+        let indent = " ".repeat(lines[at].len - lines[at].trim_start().len)
+        lines.insert(at + 1, "$indent$hash") ?? ()
+    }
+    .Some("${std.text.join(lines, "\n")}\n")
+}
+
+/// The command that builds the manifest in the folder `build` into the repository `repo`, and installs the
+/// runtime from Flathub when it is missing.
+pub fn flatpak_builder(manifest: str, build: str, repo: str) -> Command {
+    Command {
+        program: "flatpak-builder",
+        args: [
+            "--user", "--install-deps-from=flathub", "--force-clean", "--repo=$repo", build.clone(), manifest.clone(),
+        ],
+    }
+}
+
+/// The command that makes one file, `<name>.flatpak`, of the app in `repo`.
+pub fn flatpak_bundle(repo: str, file: str, id: str) -> Command {
+    Command { program: "flatpak", args: ["build-bundle", repo.clone(), file.clone(), id.clone()] }
+}

@@ -1,0 +1,136 @@
+// Ported from nsh crates/nsh-cli/src/windows.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace bundler
+
+priv fn hopper() -> App { App { name: "Hopper", id: "com.example.hopper" } }
+
+priv fn hopper_folder(app: App, machine: u16) -> Tree fails { Problem } {
+    let assets = Tree.new()
+    assets.text("sounds/deep/ping.txt", "ping")?
+    assets.text("notice.txt", "x")?
+    windows_folder(app, pe_file(machine), if app.icon.path(.Windows).is_empty() { [] } else { two_parts() }, assets)?
+}
+
+test "a version resource has the app's name and version" {
+    let app = App { name: "Hopper", id: "com.a", version: "1.2.3-beta.1", build: 70000 }
+    let b = version_info(app)
+    assert le16(b, 0).to_u64() == b.len()
+    assert le16(b, 2) == 52
+    assert le32(b, 40) == 0xfeef04bd
+    assert le32(b, 48) == (1 << 16) | 2
+    // The build number does not fit its field.
+    assert le32(b, 52) == (3 << 16) | 0xffff
+    assert le32(b, 60) == 3 << 16
+    let texts: Vec<str> = ["FileDescription", "1.2.3.70000", "Hopper.exe", "1.2.3-beta.1", "040904B0", "Translation"]
+    for t in texts {
+        let wide = std.text.from_utf8_lossy(wide_text(t))
+        std.test.assert_eq(t, std.text.from_utf8_lossy(b).contains(wide), true)
+    }
+}
+
+test "version numbers have 16 bits" {
+    assert version_numbers("1.2.3-beta.1+5") == (1, 2, 3)
+    assert version_numbers("1.70000.x") == (1, 0, 0)
+    assert version_numbers("") == (0, 0, 0)
+}
+
+test "the Windows folder has the program and what it reads" {
+    let app = App { name: "My?App", id: "com.example.myapp", icon: Icons { windows: "icon.png" } }
+    let t = hopper_folder(app, 0x8664)?
+    let want: Vec<str> = [
+        "MyApp.exe", "app.json", "icon.ico", "notice.txt", "sounds", "sounds/deep", "sounds/deep/ping.txt",
+    ]
+    assert t.paths() == want
+    let types: Vec<u16> = [RESOURCE_ICON, RESOURCE_ICON_GROUP, RESOURCE_VERSION, RESOURCE_MANIFEST]
+    assert resource_types(part(t, "MyApp.exe")?) == Option.Some(types)
+    expect_problem(try windows_folder(app, pe_file(0x8664), [], Tree.new()), "got none")
+    expect_problem(try windows_folder(hopper(), elf_file(0x3e, [], []), [], Tree.new()), "not one for Windows")
+    let linked = Tree.new()
+    linked.link("a", "b")?
+    expect_problem(try windows_folder(hopper(), pe_file(0x8664), [], linked), "is a link")
+}
+
+test "a program keeps the manifest it was linked with" {
+    let own = set_resources(pe_file(0x8664), [Resource { kind: RESOURCE_MANIFEST, id: 1, data: b"own" }])?
+    for r in pe_resources(windows_program(hopper(), own, [])?) ?? [] {
+        if r.kind.id == 24 { assert r.data == b"own" }
+    }
+    expect_has(WINDOWS_MANIFEST, "Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\"")
+    expect_has(WINDOWS_MANIFEST, ">PerMonitorV2</dpiAwareness>")
+}
+
+test "installers install per user and upgrade by the app's id" {
+    let app = App { name: "Hopper {Lab}", id: "com.example.hopper", version: "1.2.0" }
+    let s = inno_script(app, hopper_folder(app, 0x8664)?)?
+    let lines: Vec<str> = [
+        "AppId=com.example.hopper\n", "AppName=Hopper {{Lab}\n", "AppVersion=1.2.0\n", "PrivilegesRequired=lowest\n",
+        r"DefaultDirName={autopf}\Hopper {{Lab}", r"UninstallDisplayIcon={app}\Hopper {{Lab}.exe",
+        "Source: \"Hopper {Lab}\\*\"", "AppUserModelID: \"com.example.hopper\"",
+        "[InstallDelete]\nType: filesandordirs; Name: \"{app}\\sounds\"\n\n[Files]",
+        "{cm:LaunchProgram,Hopper %7bLab%7d}", "ArchitecturesAllowed=x64compatible\n", "MinVersion=10.0.17763\n",
+        "OutputBaseFilename=Hopper {Lab}-setup\n",
+    ]
+    for l in lines { expect_has(s, l) }
+    assert !s.contains("SetupIconFile")
+    assert !s.contains("[UninstallDelete]")
+}
+
+test "installers name the processor and the icon" {
+    let app = App { name: "My?App", id: "com.example.myapp", icon: Icons { all: "icon.png" } }
+    let s = inno_script(app, hopper_folder(app, 0xaa64)?)?
+    let lines: Vec<str> = [
+        "ArchitecturesAllowed=arm64\n", "ArchitecturesInstallIn64BitMode=arm64\n", "SetupIconFile=MyApp\\icon.ico\n",
+        "AppName=My?App\n", "UninstallDisplayName=My?App\n", "DefaultGroupName=MyApp\n", r"DefaultDirName={autopf}\MyApp",
+        "Source: \"MyApp\\*\"", "OutputBaseFilename=MyApp-setup\n",
+    ]
+    for l in lines { expect_has(s, l) }
+    assert inno_setup("out/MyApp.iss", "out").line() == "ISCC.exe /Q /Oout out/MyApp.iss"
+}
+
+/// What an uninstall removes for an app with this data folder and these entries.
+priv fn removes(data_dir: str, entries: Vec<str>) -> Vec<str> fails { Problem } {
+    let app = hopper()
+    app.data_dir = data_dir.clone()
+    app.windows.remove_on_uninstall = entries.clone()
+    uninstall_removes(app)?
+}
+
+test "uninstalling removes what the app names in its data folder" {
+    assert removes("", [])?.is_empty()
+    let plain: Vec<str> = [r"{userappdata}\com.example.hopper\engine", r"{userappdata}\com.example.hopper\cache\pages"]
+    assert removes("", ["engine", "cache/pages"])? == plain
+    let home: Vec<str> = [r"{%USERPROFILE}\.{{hopper}\engine"]
+    assert removes("$${homeDir}/.{hopper}/", ["engine"])? == home
+    let drive: Vec<str> = [r"D:\Hopper data\engine"]
+    assert removes("D:/Hopper data", ["engine"])? == drive
+    expect_problem(try removes("", ["../x"]), "windows.remove_on_uninstall")
+    let app = hopper()
+    app.windows.remove_on_uninstall = ["engine"]
+    expect_has(
+        inno_script(app, hopper_folder(app, 0x8664)?)?,
+        "\n[UninstallDelete]\nType: filesandordirs; Name: \"{userappdata}\\com.example.hopper\\engine\"\n",
+    )
+}
+
+test "uninstalling removes the login item that starts this installation" {
+    let app = App { name: "O'Hare {Lab}", id: "com.example.ohare" }
+    let s = inno_script(app, hopper_folder(app, 0x8664)?)?
+    let run = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    let lines: Vec<str> = [
+        "CurUninstallStep <> usUninstall",
+        r"  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Classes\AppUserModelId\com.example.ohare');",
+        "RegQueryStringValue(HKEY_CURRENT_USER, '$run', 'com.example.ohare', Command)",
+        "external 'ExpandEnvironmentStringsW@kernel32.dll stdcall';",
+        "  StringChangeEx(Command, #9, ' ', True);",
+        "  if Copy(Result, 1, 1) = '\"' then",
+        r"  StringChangeEx(Result, '/', '\', True);",
+        r"  if CompareText(Copy(Result, 1, 8), '\\?\UNC\') = 0 then",
+        r"    Result := '\' + Copy(Result, 8, Length(Result))",
+        r"  else if Copy(Result, 1, 4) = '\\?\' then",
+        // The name is outside the constant, with its quote doubled.
+        r"  Exe := ExpandConstant('{app}') + '\O''Hare {Lab}.exe';",
+        "  if (CompareText(ProgramOf(Command), Exe) = 0)",
+        "    or (CompareText(ProgramOf(Expanded(Command)), Exe) = 0) then",
+        "RegDeleteValue(HKEY_CURRENT_USER, '$run', 'com.example.ohare');",
+    ]
+    for l in lines { expect_has(s, l) }
+}

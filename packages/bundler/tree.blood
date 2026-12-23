@@ -1,0 +1,156 @@
+// Ported from nsh crates/nsh-cli/src/linux_pkg.rs and app_assets.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The files of a package while it is being put together: every format starts from a [[Tree]] and writes
+/// it as a folder or an archive.
+namespace bundler
+
+/// `rwxr-xr-x`, for folders, links and programs.
+pub const MODE_PROGRAM: u32 = 493
+/// `rw-r--r--`, for every other file.
+pub const MODE_FILE: u32 = 420
+
+/// What stands at a path.
+@derive(Eq)
+pub enum Content {
+    Folder,
+    File { bytes: Vec<u8> },
+    /// A symbolic link to `target`, relative to the link's own folder.
+    Link { target: str },
+}
+
+/// One path of a [[Tree]].
+@derive(Eq)
+pub struct Entry {
+    /// Relative, with `/` between its parts on every system.
+    pub path: str
+    pub content: Content
+    /// Whether the file is a program (mode 755 instead of 644).
+    pub runs: bool = false
+}
+
+/// The permission bits of the entry.
+pub fn Entry.mode(e: Entry) -> u32 {
+    if e.content is .File { .. } && !e.runs { MODE_FILE } else { MODE_PROGRAM }
+}
+
+pub fn Entry.is_folder(e: Entry) -> bool { e.content is .Folder }
+
+/// The bytes of a file; empty for a folder or a link.
+pub fn Entry.bytes(e: view Entry) -> [u8] from { e } {
+    match e.content {
+        .File { bytes } => bytes.view_of(),
+        .Folder | .Link { .. } => {
+            let path: [u8] = e.path
+            path[0..0]
+        },
+    }
+}
+
+/// Files, folders and links sorted by path. A folder comes before what is in it.
+@derive(Eq)
+pub struct Tree { pub entries: Vec<Entry> }
+
+pub fn Tree.new() -> Tree { Tree { entries: [] } }
+
+/// Whether `path` is relative, has no empty, `.` or `..` part and no control character.
+pub fn is_inner_path(path: str) -> bool {
+    if path.contains("\\") { return false }
+    for part in path.split("/") {
+        if !is_file_name(part) { return false }
+    }
+    true
+}
+
+/// The index of `path`, or the one it belongs at.
+priv fn seek(entries: Vec<Entry>, path: str) -> (u64, bool) {
+    let low: u64 = 0
+    let high = entries.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        match entries[mid].path.cmp(path) {
+            .Less => low = mid + 1,
+            .Greater => high = mid,
+            .Equal => return (mid, true),
+        }
+    }
+    (low, false)
+}
+
+priv fn put(mut t: Tree, move e: Entry) fails { Problem } {
+    if !is_inner_path(e.path) {
+        fail Problem { message: "\"${e.path}\" is not a path inside the package" }
+    }
+    for at in 0..e.path.len {
+        if e.path.byte(at) != '/' { continue }
+        let parent = e.path[0..at].clone()
+        let (i, found) = seek(t.entries, parent)
+        if !found {
+            t.entries.insert(i, Entry { path: parent, content: .Folder }) ?? ()
+        } else if !t.entries[i].is_folder() {
+            fail Problem { message: "\"${e.path}\" is inside \"$parent\", which is not a folder" }
+        }
+    }
+    let (i, found) = seek(t.entries, e.path)
+    if !found {
+        t.entries.insert(i, move e) ?? ()
+    } else if !(e.is_folder() && t.entries[i].is_folder()) {
+        if t.entries[i].is_folder() {
+            fail Problem { message: "\"${e.path}\" is a folder and a file of the package" }
+        }
+        t.entries[i] = move e
+    }
+}
+
+/// Adds a file and the folders above it. A file already at `path` is replaced.
+pub fn Tree.file(mut t: Tree, path: str, move bytes: Vec<u8>) fails { Problem } {
+    put(mut t, Entry { path: path.clone(), content: .File { bytes: move bytes } })?
+}
+
+/// Adds a text file.
+pub fn Tree.text(mut t: Tree, path: str, text: str) fails { Problem } {
+    t.file(path, std.bytes.of_str(text))?
+}
+
+/// Adds a program: a file with mode 755.
+pub fn Tree.program(mut t: Tree, path: str, move bytes: Vec<u8>) fails { Problem } {
+    put(mut t, Entry { path: path.clone(), content: .File { bytes: move bytes }, runs: true })?
+}
+
+/// Adds an empty folder.
+pub fn Tree.folder(mut t: Tree, path: str) fails { Problem } {
+    put(mut t, Entry { path: path.clone(), content: .Folder })?
+}
+
+/// Adds a symbolic link at `path`.
+pub fn Tree.link(mut t: Tree, path: str, target: str) fails { Problem } {
+    put(mut t, Entry { path: path.clone(), content: .Link { target: target.clone() } })?
+}
+
+/// Adds everything in `other` under the folder `at`, or at the top when `at` is empty.
+pub fn Tree.graft(mut t: Tree, at: str, other: Tree) fails { Problem } {
+    for e in other.entries {
+        let moved = e.clone()
+        if !at.is_empty() { moved.path = "$at/${e.path}" }
+        put(mut t, move moved)?
+    }
+}
+
+/// The entry at `path`.
+pub fn Tree.find(t: view Tree, path: str) -> Option<view Entry> from { t } {
+    let (i, found) = seek(t.entries, path)
+    if found { t.entries.get_view(i) } else { .None }
+}
+
+/// The paths of the tree, in order.
+pub fn Tree.paths(t: Tree) -> Vec<str> { t.entries.map { e => e.path.clone() } }
+
+/// The part of `path` after its last `/`.
+priv fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// `path` without its last part; empty for one part.
+priv fn dir_name(path: str) -> str {
+    let end = path.rfind("/") ?? 0
+    path[0..end].clone()
+}

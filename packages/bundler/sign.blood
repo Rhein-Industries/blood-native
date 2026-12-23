@@ -1,0 +1,200 @@
+// Ported from nsh crates/nsh-cli/src/package.rs, sign.rs and website/docs/packaging.md (Apache-2.0, Copyright 2026
+// Longbridge), changed.
+/// Signing and notarizing on macOS. Apple's tools do the work and only run on a Mac, so this builds their
+/// command lines, in order, for the caller to run and never runs one.
+namespace bundler
+
+/// A program and its arguments, for `std.sys.Process` or a script.
+@derive(Eq, Show)
+pub struct Command { pub program: str, pub args: Vec<str> }
+
+/// The command as a line for a POSIX shell.
+pub fn Command.line(c: Command) -> str {
+    let out = shell_word(c.program)
+    for a in c.args {
+        out.push(" ")
+        out.push(shell_word(a))
+    }
+    out
+}
+
+/// `s` as one word of a shell line.
+priv fn shell_word(s: str) -> str {
+    if !s.is_empty() && all_bytes(s, |b| std.text.is_ascii_alnum(b) || "-_./:=@%+,".contains(std.text.from_scalar(b.to_u32()))) {
+        return s.clone()
+    }
+    "'${s.replace("'", "'\\''")}'"
+}
+
+/// The ad hoc identity: the app runs on the Mac that signed it and nowhere else.
+pub const AD_HOC: str = "-"
+
+/// Signs a bundle or a program. A certificate gets the hardened runtime and a timestamp, which notarization
+/// needs; `entitlements` is the path of a property list or empty.
+pub fn codesign(path: str, identity: str, entitlements: str) -> Command {
+    let args: Vec<str> = ["--force", "--sign", identity.clone()]
+    if identity == AD_HOC {
+        args.push("--timestamp=none")
+    } else {
+        for a in ["--options", "runtime", "--timestamp"] { args.push(a.clone()) }
+    }
+    if !entitlements.is_empty() {
+        args.push("--entitlements")
+        args.push(entitlements.clone())
+    }
+    args.push(path.clone())
+    Command { program: "codesign", args: move args }
+}
+
+/// Signs code the app ships ready-made, keeping the entitlements it has.
+pub fn codesign_nested(path: str, identity: str) -> Command {
+    let args: Vec<str> = ["--preserve-metadata=entitlements"]
+    for a in codesign(path, identity, "").args { args.push(a.clone()) }
+    Command { program: "codesign", args: move args }
+}
+
+/// Checks a signed bundle and everything in it.
+pub fn codesign_verify(path: str) -> Command {
+    Command { program: "codesign", args: ["--verify", "--deep", "--strict", path.clone()] }
+}
+
+/// Makes the installer the Mac App Store takes from a signed app.
+pub fn productbuild(bundle: str, installer: str, pkg: str) -> Command {
+    Command { program: "productbuild", args: ["--component", bundle.clone(), "/Applications", "--sign", installer.clone(), pkg.clone()] }
+}
+
+/// Joins thin programs into a universal one; [[universal]] does the same without a Mac.
+pub fn lipo_create(to: str, parts: Vec<str>) -> Command {
+    let args: Vec<str> = ["-create", "-output", to.clone()]
+    for p in parts { args.push(p.clone()) }
+    Command { program: "lipo", args: move args }
+}
+
+/// Takes the program for one processor out of a universal one.
+pub fn lipo_thin(from: str, arch: str, to: str) -> Command {
+    Command { program: "lipo", args: [from.clone(), "-thin", arch.clone(), "-output", to.clone()] }
+}
+
+/// An App Store Connect team key: its `.p8` file, its id and the id of its issuer.
+pub struct TeamKey { pub file: str, pub id: str, pub issuer: str }
+
+/// Keeps a key for notarization in the keychain as `profile`. Run once per machine.
+pub fn notary_store_key(profile: str, key: TeamKey) -> Command {
+    Command {
+        program: "xcrun",
+        args: [
+            "notarytool", "store-credentials", profile.clone(), "--key", key.file.clone(), "--key-id", key.id.clone(),
+            "--issuer", key.issuer.clone(),
+        ],
+    }
+}
+
+/// The same with an Apple ID. `notarytool` asks for the app-specific password itself, so it is never on a
+/// command line.
+pub fn notary_store_apple_id(profile: str, apple_id: str, team: str) -> Command {
+    Command {
+        program: "xcrun",
+        args: ["notarytool", "store-credentials", profile.clone(), "--apple-id", apple_id.clone(), "--team-id", team.clone()],
+    }
+}
+
+/// Zips a bundle with its signature, for notarization or download.
+pub fn ditto_zip(bundle: str, zip: str) -> Command {
+    Command { program: "ditto", args: ["-c", "-k", "--keepParent", bundle.clone(), zip.clone()] }
+}
+
+/// Sends a zip, dmg or pkg to Apple and waits for the answer.
+pub fn notary_submit(file: str, profile: str) -> Command {
+    Command { program: "xcrun", args: ["notarytool", "submit", file.clone(), "--keychain-profile", profile.clone(), "--wait"] }
+}
+
+/// What Apple found in a submission.
+pub fn notary_log(submission: str, profile: str) -> Command {
+    Command { program: "xcrun", args: ["notarytool", "log", submission.clone(), "--keychain-profile", profile.clone()] }
+}
+
+/// Puts the ticket into the bundle, so it opens without a network.
+pub fn staple(bundle: str) -> Command { Command { program: "xcrun", args: ["stapler", "staple", bundle.clone()] } }
+
+/// Asks Gatekeeper what it thinks of the bundle.
+pub fn assess(bundle: str) -> Command {
+    Command { program: "spctl", args: ["--assess", "--type", "execute", "--verbose", bundle.clone()] }
+}
+
+/// How a macOS package is signed.
+@derive(Eq)
+pub struct Signing {
+    /// The certificate's name in the keychain, or [[AD_HOC]].
+    pub identity: str
+    /// The path of the entitlements file, or empty.
+    pub entitlements: str = ""
+    /// The keychain profile to notarize with, or empty.
+    pub notary: str = ""
+    /// For a Mac App Store package: the installer certificate's name, or empty.
+    pub installer: str = ""
+}
+
+/// Every command that turns the unsigned bundle `t`, written into `folder`, into one to give away, in
+/// order: the code inside, the bundle, a check, then notarization or the store's installer.
+pub fn signing_steps(app: App, t: Tree, folder: str, s: Signing) -> Vec<Command> fails { Problem } {
+    if s.identity.is_empty() { fail Problem { message: "signing needs the name of a certificate, or \"-\" for ad hoc" } }
+    if s.identity == AD_HOC && !(s.notary.is_empty() && s.installer.is_empty()) {
+        fail Problem { message: "Apple takes no ad hoc signature: sign with a certificate" }
+    }
+    if !s.notary.is_empty() && !s.installer.is_empty() {
+        fail Problem { message: "an app for the Mac App Store is not notarized: leave out the notary profile" }
+    }
+    let name = bundle_name(app)
+    let bundle = "$folder/$name"
+    let stem = "$folder/${file_stem(app.name)}"
+    let out: Vec<Command> = []
+    let main = "$name/Contents/MacOS/${program_name(app.name)}"
+    for code in nested_code(t, "$name/Contents") {
+        if code != main { out.push(codesign_nested("$folder/$code", s.identity)) }
+    }
+    out.push(codesign(bundle, s.identity, s.entitlements))
+    out.push(codesign_verify(bundle))
+    if !s.installer.is_empty() { out.push(productbuild(bundle, s.installer, "$stem.pkg")) }
+    if !s.notary.is_empty() {
+        out.push(ditto_zip(bundle, "$stem-notarize.zip"))
+        out.push(notary_submit("$stem-notarize.zip", s.notary))
+        out.push(staple(bundle))
+        out.push(assess(bundle))
+        out.push(ditto_zip(bundle, "$stem-macos.zip"))
+    }
+    out
+}
+
+/// What the person who signs should know: entitlements macOS honors only under a provisioning profile.
+pub fn signing_warnings(asked: Dict, has_profile: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if has_profile { return out }
+    for e in asked.entries {
+        if needs_profile(e.key) {
+            out.push("macOS starts an app signed with `${e.key}` only under a provisioning profile that grants it: put one into the bundle")
+        }
+    }
+    out
+}
+
+/// Refuses an app the Mac App Store would refuse.
+pub fn check_mac_store(app: App, s: Signing, has_profile: bool) fails { Problem } {
+    if s.identity.is_empty() || s.identity == AD_HOC {
+        fail Problem { message: "the Mac App Store needs an app signed with an \"Apple Distribution\" certificate" }
+    }
+    if !has_profile { fail Problem { message: "the Mac App Store needs a provisioning profile in the app" } }
+    if s.installer.is_empty() {
+        fail Problem { message: "the Mac App Store needs an installer signed with a \"3rd Party Mac Developer Installer\" certificate" }
+    }
+    if app.macos.entitlements.get("com.apple.security.app-sandbox") != Option.Some(Plist.Bool { v: true }) {
+        fail Problem {
+            message: "the Mac App Store only takes sandboxed apps: set \"com.apple.security.app-sandbox\" = true in `macos.entitlements`",
+        }
+    }
+    if !app.macos.info.has("LSApplicationCategoryType") {
+        fail Problem {
+            message: "the Mac App Store needs the app's category: set LSApplicationCategoryType in `macos.info`, such as \"public.app-category.productivity\"",
+        }
+    }
+    if app.icon.path(.Macos).is_empty() { fail Problem { message: "the Mac App Store needs the app's icon: set `icon`" } }
+}

@@ -1,0 +1,156 @@
+// Ported from nsh crates/nsh-cli/src/msix.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace bundler
+
+test "versions have four parts, the last zero" {
+    assert msix_version("1.2.3")? == "1.2.3.0"
+    assert msix_version("1.2")? == "1.2.0.0"
+    assert msix_version("0.6.1-beta.1")? == "0.6.1.0"
+    expect_problem(try msix_version("1.2.3.4"), "one to three numbers")
+    expect_problem(try msix_version("70000.0.0"), "up to 65535")
+    expect_problem(try msix_version("1.+2"), "up to 65535")
+}
+
+test "package names come from the app's id" {
+    assert identity_name("com.example.my_app") == "com.example.my-app"
+    expect_problem(try check_identity("ab"), "3 to 50")
+    expect_problem(try check_identity("com.example."), "3 to 50")
+    check_identity("com.example.app")?
+    let app = App { name: "App", id: "com.example.${"a".repeat(60)}" }
+    let w: Vec<str> = []
+    expect_problem(try appx_manifest(app, "x64", mut w), "set windows.identity_name")
+    app.windows.identity_name = "12345Example.App"
+    expect_has(appx_manifest(app, "x64", mut w)?, "<Identity Name=\"12345Example.App\"")
+}
+
+test "a publisher is a certificate's subject" {
+    assert subject_value("Acme") == "Acme"
+    assert subject_value("Acme \"Tools\", Inc.") == "\"Acme 'Tools', Inc.\""
+    let app = App { name: "App", id: "com.example.app", windows: Windows { publisher: "CN=A & B", publisher_name: "A & B" } }
+    let w: Vec<str> = []
+    let m = appx_manifest(app, "x64", mut w)?
+    expect_has(m, "Publisher=\"CN=A &amp; B\"")
+    expect_has(m, "<PublisherDisplayName>A &amp; B</PublisherDisplayName>")
+    expect_has(m, "Executable=\"App.exe\" EntryPoint=\"Windows.FullTrustApplication\"")
+    expect_has(m, "<Logo>Assets\\StoreLogo.png</Logo>")
+    assert !m.contains("<Extensions>")
+    app.windows.publisher = "Acme"
+    expect_problem(try appx_manifest(app, "x64", mut w), "not a certificate's subject")
+}
+
+test "the manifest declares the schemes and file types" {
+    let app = App {
+        name: "My App", id: "com.example.app", schemes: ["myapp", "my-app.x"],
+        file_types: [
+            FileType { name: "Video & Audio", extensions: ["mp4", "mov"] },
+            FileType { name: "video-audio", extensions: ["mkv"] },
+            FileType { name: "Markdown", content_types: ["net.daringfireball.markdown"] },
+        ],
+    }
+    let w: Vec<str> = []
+    let m = appx_manifest(app, "x64", mut w)?
+    assert w.is_empty()
+    expect_has(m, "<uap:Protocol Name=\"myapp\">\n            <uap:DisplayName>My App</uap:DisplayName>")
+    expect_has(m, "<uap:Protocol Name=\"my-app.x\">")
+    expect_has(m, """
+        <uap:FileTypeAssociation Name="videoaudio">
+                    <uap:DisplayName>Video &amp; Audio</uap:DisplayName>
+                    <uap:SupportedFileTypes>
+                      <uap:FileType>.mp4</uap:FileType>
+                      <uap:FileType>.mov</uap:FileType>
+                    </uap:SupportedFileTypes>
+        """)
+    expect_has(m, "<uap:FileTypeAssociation Name=\"videoaudio2\">")
+    // A type with only Apple's names has no files here.
+    assert !m.contains("Markdown")
+    assert m.find("<uap:VisualElements")? < m.find("<Extensions>")?
+    app.schemes = ["x"]
+    expect_problem(try appx_manifest(app, "x64", mut w), "2 to 39")
+    app.schemes = ["a".repeat(39)]
+    let _ = appx_manifest(app, "x64", mut w)?
+    app.schemes = ["a".repeat(40)]
+    expect_problem(try appx_manifest(app, "x64", mut w), "2 to 39")
+}
+
+test "extensions a manifest cannot have are left out" {
+    let types: Vec<FileType> = [
+        FileType { name: "Markdown", extensions: ["md", "txt"] },
+        FileType { name: "Plain Text", extensions: ["txt"] },
+        FileType { name: "Archive", extensions: ["tar.gz", "tgz"] },
+    ]
+    let w: Vec<str> = []
+    let kept: Vec<str> = associations(types, mut w).map { t => "${t.name}: ${std.text.join(t.extensions, " ")}" }
+    let want: Vec<str> = ["Markdown: md txt", "Archive: tgz"]
+    assert kept == want
+    assert w.len() == 2
+    expect_has(w[0], "\"Plain Text\": `.txt`")
+    expect_has(w[1], "\"Archive\": `.tar.gz`")
+}
+
+test "associations without letters in their name are files" {
+    let types: Vec<FileType> = [FileType { name: "文档", extensions: ["a"] }, FileType { name: "!", extensions: ["b"] }]
+    let want: Vec<str> = ["files", "files2"]
+    assert association_names(types) == want
+}
+
+test "the package is a ZIP with a block map of every file" {
+    let big: Vec<u8> = []
+    big.resize_u8(MSIX_BLOCK + 10, 7)
+    let t = Tree.new()
+    t.file("My App.exe", b"MZ")?
+    t.file("data/big.bin", big.clone())?
+    t.file("data/LICENSE", b"x")?
+    t.file("empty.txt", [])?
+    t.folder("nothing")?
+    let z = zip.Archive.from_bytes(msix_archive(t, "<Package/>")?)?
+    let names: Vec<str> = []
+    for e in z.entries() { names.push(e.path.clone()) }
+    let want: Vec<str> = [
+        "My%20App.exe", "data/LICENSE", "data/big.bin", "empty.txt", "AppxManifest.xml", "AppxBlockMap.xml",
+        "[Content_Types].xml",
+    ]
+    assert names == want
+    let map = std.text.from_utf8_lossy(z.bytes("AppxBlockMap.xml", zip.Options.default())?)
+    expect_has(map, "<File Name=\"My App.exe\" Size=\"2\" LfhSize=\"42\">")
+    expect_has(map, "<File Name=\"data\\big.bin\" Size=\"65546\" LfhSize=\"42\">")
+    expect_has(map, "<File Name=\"empty.txt\" Size=\"0\" LfhSize=\"39\">\n  </File>")
+    // One block for each of three small files, two for the big one.
+    assert map.split("<Block ").len() == 6
+    // `printf MZ | openssl dgst -sha256 -binary | base64`
+    expect_has(map, "<Block Hash=\"m421EO9CuO1Uo3EmNv2lWk+M/NVJPiC3SrAM1POXny0=\"/>")
+    let types = std.text.from_utf8_lossy(z.bytes("[Content_Types].xml", zip.Options.default())?)
+    expect_has(types, "<Default Extension=\"exe\" ContentType=\"application/x-msdownload\"/>")
+    expect_has(types, "<Override PartName=\"/data/LICENSE\" ContentType=\"application/octet-stream\"/>")
+    assert z.bytes("data/big.bin", zip.Options.default())? == big
+}
+
+test "the package has the app's folder and its logos" {
+    let app = App { name: "Hopper", id: "com.example.hopper", version: "1.2.0", icon: Icons { all: "icon.png" } }
+    let icon = read_icon(std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"red\"/></svg>"))?
+    let folder = windows_folder(app, pe_file(0xaa64), icon_parts(icon)?, Tree.new())?
+    let p = msix(app, folder, icon)?
+    assert p.name == "Hopper.msix"
+    assert p.warnings.is_empty()
+    let z = zip.Archive.from_bytes(p.bytes)?
+    let names: Vec<str> = []
+    for e in z.entries() { names.push(e.path.clone()) }
+    let want: Vec<str> = [
+        "Assets/Square150x150Logo.png", "Assets/Square44x44Logo.png", "Assets/StoreLogo.png", "Hopper.exe", "app.json",
+        "icon.ico", "AppxManifest.xml", "AppxBlockMap.xml", "[Content_Types].xml",
+    ]
+    assert names == want
+    let m = std.text.from_utf8_lossy(z.bytes("AppxManifest.xml", zip.Options.default())?)
+    expect_has(m, "Version=\"1.2.0.0\" ProcessorArchitecture=\"arm64\"")
+    let logo = image.decode(z.bytes("Assets/Square44x44Logo.png", zip.Options.default())?, image.Caps.default())?
+    assert logo.w == 44 && logo.h == 44
+    folder.text("appxmanifest.xml", "x")?
+    expect_problem(try msix(app, folder, icon), "makes itself")
+}
+
+test "signing commands" {
+    assert signtool("a.msix", "c.pfx", "").line() == "signtool sign /fd SHA256 /f c.pfx a.msix"
+    assert signtool("a.msix", "c.pfx", "p w").line() == "signtool sign /fd SHA256 /f c.pfx /p 'p w' a.msix"
+    assert osslsigncode("a.msix", "b.msix", Certificate { pfx: "c.pfx" }).line()
+        == "osslsigncode sign -h sha256 -pkcs12 c.pfx -in a.msix -out b.msix"
+    assert osslsigncode("a.msix", "b.msix", Certificate { pfx: "c.pfx", password_file: "pw" }).line()
+        == "osslsigncode sign -h sha256 -pkcs12 c.pfx -readpass pw -in a.msix -out b.msix"
+}

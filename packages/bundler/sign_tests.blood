@@ -1,0 +1,167 @@
+// Ported from nsh crates/nsh-cli/src/package.rs and app_assets.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace bundler
+
+const DEVELOPER_ID: str = "Developer ID Application: Example (TEAM123456)"
+
+test "certificates get the hardened runtime, ad hoc signatures do not" {
+    assert codesign("/tmp/Pulse.app", "-", "").line() == "codesign --force --sign - --timestamp=none /tmp/Pulse.app"
+    assert codesign("/tmp/Pulse.app", "-", "/tmp/P.entitlements").line()
+        == "codesign --force --sign - --timestamp=none --entitlements /tmp/P.entitlements /tmp/Pulse.app"
+    let want: Vec<str> = ["--force", "--sign", DEVELOPER_ID, "--options", "runtime", "--timestamp", "/tmp/Pulse.app"]
+    assert codesign("/tmp/Pulse.app", DEVELOPER_ID, "").args == want
+    let want: Vec<str> = [
+        "--force", "--sign", DEVELOPER_ID, "--options", "runtime", "--timestamp", "--entitlements", "/tmp/P.entitlements",
+        "/tmp/Pulse.app",
+    ]
+    assert codesign("/tmp/Pulse.app", DEVELOPER_ID, "/tmp/P.entitlements").args == want
+    assert codesign_nested("a", "-").line()
+        == "codesign --preserve-metadata=entitlements --force --sign - --timestamp=none a"
+    assert codesign_verify("a").line() == "codesign --verify --deep --strict a"
+}
+
+test "the installer puts the app into Applications" {
+    let c = productbuild("/tmp/Silkboard.app", "3rd Party Mac Developer Installer: Acme (TEAMID)", "/tmp/Silkboard.pkg")
+    let want: Vec<str> = [
+        "--component", "/tmp/Silkboard.app", "/Applications", "--sign",
+        "3rd Party Mac Developer Installer: Acme (TEAMID)", "/tmp/Silkboard.pkg",
+    ]
+    assert c.program == "productbuild"
+    assert c.args == want
+}
+
+test "notarization commands are Apple's" {
+    assert notary_store_key("notes", TeamKey { file: "/secure/AuthKey_A.p8", id: "ABC", issuer: "69a6de70" }).line()
+        == "xcrun notarytool store-credentials notes --key /secure/AuthKey_A.p8 --key-id ABC --issuer 69a6de70"
+    assert notary_store_apple_id("notes", "you@example.com", "TEAM").line()
+        == "xcrun notarytool store-credentials notes --apple-id you@example.com --team-id TEAM"
+    assert ditto_zip("Notes.app", "N.zip").line() == "ditto -c -k --keepParent Notes.app N.zip"
+    assert notary_submit("N.zip", "notes").line() == "xcrun notarytool submit N.zip --keychain-profile notes --wait"
+    assert notary_log("1", "notes").line() == "xcrun notarytool log 1 --keychain-profile notes"
+    assert staple("Notes.app").line() == "xcrun stapler staple Notes.app"
+    assert assess("Notes.app").line() == "spctl --assess --type execute --verbose Notes.app"
+    assert lipo_create("A", ["a", "b"]).line() == "lipo -create -output A a b"
+    assert lipo_thin("A", "arm64", "a").line() == "lipo A -thin arm64 -output a"
+}
+
+test "shell lines quote what a shell would read" {
+    let c = Command { program: "my tool", args: ["it's", "$$HOME", "", "a=b"] }
+    assert c.line() == "'my tool' 'it'\\''s' '$$HOME' '' a=b"
+}
+
+/// The bytes of a thin Mach-O file for a processor.
+priv fn thin(cpu: u32, sub: u32, size: u64) -> Vec<u8> {
+    let b: Vec<u8> = b"\xcf\xfa\xed\xfe"
+    b.push_u32_le(cpu)
+    b.push_u32_le(sub)
+    b.resize_u8(size, 7)
+    b
+}
+
+test "a header names the processors" {
+    assert macho_archs(thin(CPU_ARM64, 0, 64)) == Option.Some(["arm64"])
+    assert macho_archs(thin(CPU_ARM64, 0x80000002, 64)) == Option.Some(["arm64e"])
+    assert macho_archs(thin(CPU_X86_64, 3, 64)) == Option.Some(["x86_64"])
+    assert macho_archs(thin(7, 3, 64)) is .None
+    assert macho_archs(b"not a program") is .None
+    assert macho_archs(b"\xca\xfe\xba\xbe\x00\x00\x00\x09\x00\x00\x00\x00") is .None
+}
+
+test "a universal program has both parts, aligned" {
+    let arm = thin(CPU_ARM64, 0, 5000)
+    let intel = thin(CPU_X86_64, 3, 6000)
+    let both = universal([arm.clone(), intel.clone()])?
+    assert macho_archs(both) == Option.Some(["x86_64", "arm64"])
+    // cpu, sub, offset, size and alignment of each part, after the magic and the count.
+    assert be32(both, 16) == 4096 && be32(both, 20) == 6000 && be32(both, 24) == 12
+    assert be32(both, 36) == 16384 && be32(both, 40) == 5000 && be32(both, 44) == 14
+    assert both.view_of()[4096..10096] == intel.view_of()
+    assert both.view_of()[16384..21384] == arm.view_of()
+    assert both.len() == 21384
+    expect_problem(try universal([arm.clone()]), "needs two parts")
+    expect_problem(try universal([arm.clone(), arm.clone()]), "same processor")
+    expect_problem(try universal([arm.clone(), both.clone()]), "not a thin Mach-O")
+}
+
+test "updates are named for each processor" {
+    let one: Vec<str> = ["macos-aarch64"]
+    let two: Vec<str> = ["macos-aarch64", "macos-x86_64"]
+    assert macos_platforms(["arm64"]) == one
+    assert macos_platforms(["x86_64", "arm64"]) == two
+}
+
+test "code inside is signed before what is around it" {
+    let t = Tree.new()
+    let code = thin(CPU_ARM64, 0, 32)
+    t.file("top/node", code.clone())?
+    t.file("top/addon/a.node", b"\xca\xfe\xba\xbe\x00\x00\x00\x02")?
+    t.file("top/addon/A.class", b"\xca\xfe\xba\xbe\x00\x00\x00\x41")?
+    t.text("top/main.mjs", "import x from 'y';")?
+    t.file("top/Helper.app/Contents/MacOS/Helper", code.clone())?
+    t.file("top/Helper.app/Contents/MacOS/crash", code.clone())?
+    let info = Dict.new()
+    info.set_text("CFBundleExecutable", "Helper")
+    t.text("top/Helper.app/Contents/Info.plist", plist_xml(info))?
+    t.file("top/Kit.framework/Versions/A/Kit", code.clone())?
+    t.file("top/Kit.framework/Versions/A/Helpers/tool", code)?
+    t.link("top/Kit.framework/Versions/Current", "A")?
+    t.link("top/Kit.framework/Kit", "Versions/Current/Kit")?
+    let want: Vec<str> = [
+        "top/Helper.app/Contents/MacOS/crash", "top/Helper.app", "top/Kit.framework/Versions/A/Helpers/tool",
+        "top/Kit.framework", "top/addon/a.node", "top/node",
+    ]
+    assert nested_code(t, "top") == want
+}
+
+test "a release is signed, notarized and stapled in order" {
+    let app = App { name: "Notes", id: "com.acme.notes" }
+    let assets = Tree.new()
+    assets.file("tool", thin(CPU_ARM64, 0, 32))?
+    let t = macos_app(app, thin(CPU_ARM64, 0, 64), [], assets, [])?
+    let steps = signing_steps(app, t, "out", Signing { identity: DEVELOPER_ID, entitlements: "out/N.entitlements", notary: "notes" })?
+    let lines = steps.map { s => s.line() }
+    let want: Vec<str> = [
+        "codesign --preserve-metadata=entitlements --force --sign '$DEVELOPER_ID' --options runtime --timestamp out/Notes.app/Contents/Resources/tool",
+        "codesign --force --sign '$DEVELOPER_ID' --options runtime --timestamp --entitlements out/N.entitlements out/Notes.app",
+        "codesign --verify --deep --strict out/Notes.app",
+        "ditto -c -k --keepParent out/Notes.app out/Notes-notarize.zip",
+        "xcrun notarytool submit out/Notes-notarize.zip --keychain-profile notes --wait",
+        "xcrun stapler staple out/Notes.app",
+        "spctl --assess --type execute --verbose out/Notes.app",
+        "ditto -c -k --keepParent out/Notes.app out/Notes-macos.zip",
+    ]
+    assert lines == want
+    let store = signing_steps(app, t, "out", Signing { identity: "Apple Distribution: A", installer: "Installer: A" })?
+    assert store[store.len() - 1].line()
+        == "productbuild --component out/Notes.app /Applications --sign 'Installer: A' out/Notes.pkg"
+    expect_problem(try signing_steps(app, t, "out", Signing { identity: "-", notary: "notes" }), "no ad hoc signature")
+    expect_problem(try signing_steps(app, t, "out", Signing { identity: "" }), "needs the name of a certificate")
+    assert signing_steps(app, t, "out", Signing { identity: "-" })?.len() == 3
+}
+
+test "entitlements without their profile are warned about" {
+    let d = Dict.new()
+    d.set_bool("com.apple.security.app-sandbox", true)
+    d.set_texts("keychain-access-groups", ["a"])
+    assert signing_warnings(d, false).len() == 1
+    assert signing_warnings(d, true).is_empty()
+}
+
+test "the Mac App Store's conditions are checked first" {
+    let app = App { name: "Silkboard", id: "com.acme.board", icon: Icons { all: "icon.png" } }
+    app.macos.entitlements.set_bool("com.apple.security.app-sandbox", true)
+    app.macos.info.set_text("LSApplicationCategoryType", "public.app-category.productivity")
+    let s = Signing { identity: "Apple Distribution: Acme (TEAMID)", installer: "3rd Party Mac Developer Installer: Acme" }
+    check_mac_store(app, s, true)?
+    expect_problem(try check_mac_store(app, Signing { identity: "-", installer: "x" }, true), "Apple Distribution")
+    expect_problem(try check_mac_store(app, s, false), "provisioning profile")
+    expect_problem(try check_mac_store(app, Signing { identity: "x" }, true), "Installer")
+    let open = app.clone()
+    open.macos.entitlements = Dict.new()
+    expect_problem(try check_mac_store(open, s, true), "only takes sandboxed apps")
+    let plain = app.clone()
+    plain.macos.info = Dict.new()
+    expect_problem(try check_mac_store(plain, s, true), "LSApplicationCategoryType")
+    let bare = app.clone()
+    bare.icon = Icons {}
+    expect_problem(try check_mac_store(bare, s, true), "needs the app's icon")
+}

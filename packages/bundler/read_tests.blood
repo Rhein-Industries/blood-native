@@ -1,0 +1,282 @@
+// Ported from nsh crates/nsh-cli/src/package.rs and nsh-core/src/{file_type,url_scheme}.rs (Apache-2.0, Copyright
+// 2026 Longbridge), changed.
+namespace bundler
+
+test "an app file fills in the app" {
+    let f = read_app("""
+        name = "Orders"
+        id = "com.acme.orders"
+        version = "1.4.0"
+        build = 7
+        icon = "icon.png"
+        assets = ["./sounds/", "data/list.txt"]
+        schemes = ["MyApp", "myapp-dev"]
+        locales = ["en", "de"]
+        handoff = true
+        single_instance = true
+        appearance = "dark"
+        data_dir = "$${homeDir}/.orders"
+        web_media = ["camera"]
+        names.de = "Bestellungen"
+
+        [listing]
+        summary = "Every order"
+        categories = ["Office"]
+
+        [macos]
+        menu_bar_only = true
+        [macos.info]
+        LSApplicationCategoryType = "public.app-category.business"
+        [macos.info_texts.de]
+        NSCameraUsageDescription = "Kamera."
+
+        [linux]
+        deb_depends = ["libnotify4"]
+
+        [windows]
+        remove_on_uninstall = ["cache/pages"]
+        """)?
+    assert f.warnings.is_empty()
+    assert f.app.name == "Orders"
+    assert f.app.id == "com.acme.orders"
+    assert f.app.version == "1.4.0"
+    assert f.app.build == 7
+    assert f.app.icon.path(.Linux) == "icon.png"
+    let assets: Vec<str> = ["sounds", "data/list.txt"]
+    assert f.app.assets == assets
+    let schemes: Vec<str> = ["myapp", "myapp-dev"]
+    assert f.app.schemes == schemes
+    assert f.app.handoff && f.app.single_instance
+    assert f.app.appearance == .Dark
+    assert f.app.data_dir == "$${homeDir}/.orders"
+    assert f.app.web_camera && !f.app.web_microphone
+    assert f.app.names[0] == LocalName { language: "de", name: "Bestellungen" }
+    assert f.app.listing.summary == "Every order"
+    assert f.app.macos.menu_bar_only
+    assert f.app.macos.info.text("LSApplicationCategoryType") == .Some("public.app-category.business")
+    assert f.app.macos.info_texts[0].texts[0].text == "Kamera."
+    assert f.app.linux.deb_depends.len() == 1
+    assert f.app.windows.remove_on_uninstall.len() == 1
+}
+
+test "an empty file is an app with the defaults" {
+    let f = read_app("")?
+    assert f.warnings.is_empty()
+    assert f.app.name == "App"
+    assert f.app.version == "1.0.0"
+    assert f.app.build == 1
+    expect_problem(try f.app.check(), "a release needs an `id`")
+}
+
+test "unknown keys are named and left out" {
+    let f = read_app("""
+        name = "Orders"
+        future = { anything = [1, 2] }
+        [listing]
+        channel = "beta"
+        [macos]
+        dock = true
+        [linux]
+        snap = 1
+        [windows]
+        store = "x"
+        [icon]
+        mac = "typo.png"
+        windows = "win.png"
+        """)?
+    let want: Vec<str> = [
+        "unknown key `future`", "unknown key `listing.channel`", "unknown key `macos.dock`",
+        "unknown key `linux.snap`", "unknown key `windows.store`", "unknown key `icon.mac`",
+    ]
+    assert f.warnings == want
+    assert f.app.name == "Orders"
+    assert f.app.icon.path(.Windows) == "win.png"
+    assert f.app.icon.path(.Macos) == ""
+}
+
+test "values of another form are left out" {
+    let f = read_app("""
+        name = "Orders"
+        build = "7"
+        icon = ["a.png"]
+        schemes = ["orders", { scheme = "x" }]
+        handoff = 1
+        appearance = "sepia"
+        web_media = ["screen"]
+        [macos]
+        menu_bar_only = "yes"
+        """)?
+    assert f.app.build == 1
+    assert f.app.icon == Icons {}
+    let schemes: Vec<str> = ["orders"]
+    assert f.app.schemes == schemes
+    assert !f.app.handoff && !f.app.macos.menu_bar_only
+    let want: Vec<str> = [
+        "build: \"7\" is not a whole number",
+        "icon: a list is not a path or a table of paths",
+        "schemes[1]: a table is not text",
+        "handoff: 1 is not `true` or `false`",
+        "appearance: \"sepia\" is not `light`, `dark` or `system`",
+        "web_media: \"screen\" is not `microphone` or `camera`",
+        "macos.menu_bar_only: \"yes\" is not `true` or `false`",
+    ]
+    assert f.warnings == want
+}
+
+test "a broken file is an error with its line" {
+    expect_problem(try read_app("name = \"A\"\nid = \n"), "app.toml, line 2, column 6: ")
+}
+
+test "a name or id that names no file is left out" {
+    let bad: Vec<str> = ["", ".", "..", "A/B", "../out"]
+    for b in bad {
+        let f = read_app("name = \"$b\"\nid = \"$b\"")?
+        std.test.assert_eq(b, f.app.name, "App")
+        std.test.assert_eq(b, f.app.id, "")
+        std.test.assert_eq(b, f.warnings.len(), 2)
+    }
+    let f = read_app("name = \"AC DC: Live..\"\nid = \"com.acme.live\"")?
+    assert f.app.name == "AC DC: Live.."
+}
+
+test "a data folder is absolute or in the home folder" {
+    let good: Vec<str> = ["$${homeDir}/.myapp", "$${homeDir}/.myapp/logs", "$${homeDir}", "/srv/app", "C:/Data"]
+    for g in good { std.test.assert_eq(g, is_app_dir(g), true) }
+    let bad: Vec<str> = [
+        ".myapp", "$${homeDir}/../elsewhere", "$${appId}/data", "/srv/$${appId}", "$${homeDir}x", "$${homeDir}//x",
+        "$${homeDir}/C:/x", "/a/../b", "",
+    ]
+    for b in bad { std.test.assert_eq(b, is_app_dir(b), false) }
+    let f = read_app("data_dir = \"logs\"")?
+    assert f.app.data_dir == ""
+    assert f.warnings.len() == 1
+}
+
+test "translated names no system can use are left out" {
+    let f = read_app("""
+        [names]
+        zh-Hans = "示例"
+        zh-HK = "示例港"
+        zh_TW = "示例台"
+        ja = " "
+        ko = "예\\n시"
+        """)?
+    let want: Vec<LocalName> = [
+        LocalName { language: "zh-HK", name: "示例港" },
+        LocalName { language: "zh-Hans", name: "示例" },
+    ]
+    assert f.app.names == want
+    assert f.warnings.len() == 3
+}
+
+test "file types are read and checked" {
+    let f = read_app("""
+        file_types = [
+            { name = "Video", extensions = ["MP4", "mov", "mp4"], mime_types = ["video/mp4"], role = "editor" },
+            { name = "Movie", content_types = ["public.movie"] },
+            { name = "Bad", extensions = [".mp4"] },
+            { name = "Empty" },
+            { extensions = ["txt"] },
+            { name = "Role", extensions = ["x"], role = "owner" },
+            { name = "Mime", extensions = ["x"], mime_types = ["video"] },
+        ]
+        """)?
+    let types = f.app.file_types.clone()
+    assert types.len() == 2
+    let extensions: Vec<str> = ["mp4", "mov"]
+    assert types[0].extensions == extensions
+    assert types[0].role == .Editor
+    assert types[1].role == .Viewer
+    assert f.warnings.len() == 5
+    assert types[0].matches("/a/clip.MOV")
+    assert !types[0].matches("/a/clip.txt")
+}
+
+test "extensions with dots match the end of a name" {
+    let t = FileType { name: "Archive", extensions: ["tar.gz", "zip"] }
+    assert t.matches("/a/backup.tar.gz")
+    assert t.matches("/a/BACKUP.TAR.GZ")
+    assert t.matches("/a/x.zip")
+    assert !t.matches("/a/backup.gz")
+    assert !t.matches("/a/backup.tar")
+    assert !t.matches("/a/footar.gz")
+    assert !t.matches("/a/.zip")
+    assert !t.matches("/a/zip")
+}
+
+test "a folder type says so in either way" {
+    assert FileType { name: "F", mime_types: ["inode/directory"] }.is_folder()
+    assert FileType { name: "F", content_types: ["public.folder"] }.is_folder()
+    assert !FileType { name: "T", extensions: ["txt"] }.is_folder()
+}
+
+test "an app claims only schemes of its own" {
+    let good: Vec<str> = ["myapp", "My.App+1-x"]
+    for g in good { std.test.assert_eq(g, is_own_scheme(g), true) }
+    let bad: Vec<str> = ["", "1app", "my app", "https", "HTTP", "mailto", "app:", "ä"]
+    for b in bad { std.test.assert_eq(b, is_own_scheme(b), false) }
+    let f = read_app("schemes = [\"https\", \"myapp\", \"MyApp\"]")?
+    let want: Vec<str> = ["myapp"]
+    assert f.app.schemes == want
+    assert f.warnings.len() == 2
+}
+
+test "an uninstall removes only paths of names" {
+    let bad: Vec<str> = [
+        "", "..", "a/../b", "./a", "a//b", "/a", "C:a", "*", "a?", "\\server\\share", "...", "a.", "a ", " ",
+        "engine/. ",
+    ]
+    for b in bad { std.test.assert_eq(b, is_data_path(b), false) }
+    assert is_data_path("engine")
+    assert is_data_path("cache/pages")
+    assert is_data_path("cache\\pages")
+}
+
+test "assets stay inside the app" {
+    let f = read_app("assets = [\"a\", \"../b\", \"/c\", \"./d/./e/\", \"\"]")?
+    let want: Vec<str> = ["a", "d/e"]
+    assert f.app.assets == want
+    assert f.warnings.len() == 3
+}
+
+test "toml values become property list values" {
+    let f = read_app("""
+        [macos.info]
+        Off = false
+        Count = 3
+        Ratio = 0.5
+        Schemes = ["https", "mailto"]
+        When = 2026-01-02
+        [macos.info.NSAppTransportSecurity.NSExceptionDomains."example.com"]
+        NSIncludesSubdomains = true
+        """)?
+    let d = f.app.macos.info.clone()
+    assert d.get("Off") == Option.Some(Plist.Bool { v: false })
+    assert d.get("Count") == Option.Some(Plist.Int { v: 3 })
+    assert d.get("Ratio") == Option.Some(Plist.Real { v: 0.5 })
+    assert d.get("Schemes") == Option.Some(texts(["https", "mailto"]))
+    assert !d.has("When")
+    assert f.warnings.len() == 1
+    expect_has(plist_xml(d), "<key>example.com</key>")
+}
+
+test "app.json has what the running app can read" {
+    let app = App {
+        name: "Focus \"1\"", id: "com.a", appearance: .Dark, single_instance: true, schemes: ["nshrepro"],
+        data_dir: "$${homeDir}/.myapp",
+        file_types: [FileType { name: "Note", extensions: ["note"], role: .Editor }],
+    }
+    assert app_json(app) == "{\"name\":\"Focus \\\"1\\\"\",\"id\":\"com.a\",\"version\":\"1.0.0\",\"appearance\":\"dark\",\"singleInstance\":true,\"fileTypes\":[{\"name\":\"Note\",\"extensions\":[\"note\"],\"role\":\"editor\"}],\"dataDir\":\"$${homeDir}/.myapp\",\"schemes\":[\"nshrepro\"]}"
+    assert app_json(App { name: "A", id: "com.a" }) == "{\"name\":\"A\",\"id\":\"com.a\",\"version\":\"1.0.0\"}"
+}
+
+test "a release needs an id of its own" {
+    expect_problem(try App { name: "Orders", id: "" }.check(), "a release needs an `id`")
+    let example = App { name: "Orders", id: "com.example.orders" }
+    example.check()?
+    assert example.is_placeholder()
+    assert !App { name: "Orders", id: "com.acme.orders" }.is_placeholder()
+    expect_problem(try App { name: "a/b", id: "com.acme" }.check(), "cannot name a file")
+    let bad: Vec<str> = ["com.acme orders", "com..acme", ".com", "com.acme.\"x\"", "com.$$(id)", "com/acme"]
+    for b in bad { expect_problem(try App { name: "Orders", id: b.clone() }.check(), "has something else than letters") }
+}

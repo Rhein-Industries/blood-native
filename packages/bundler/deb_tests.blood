@@ -1,0 +1,113 @@
+// Ported from nsh crates/nsh-cli/src/linux_pkg.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace bundler
+
+priv fn notes_app() -> App {
+    App {
+        name: "My Notes", id: "com.acme.notes", version: "1.2.0-beta.1", icon: Icons { all: "icon.svg" },
+        listing: Listing {
+            summary: "Notes, quickly", description: "Write notes.\n\nFind them again.", license: "MIT",
+            homepage: "https://example.com", maintainer: "Example <notes@example.com>",
+        },
+    }
+}
+
+/// The release folder of the app, whose program is linked to `needs`.
+priv fn folder_with(needs: Vec<str>) -> Tree fails { Problem } {
+    let assets = Tree.new()
+    assets.text("sounds/ping.txt", "ping")?
+    let program = elf_file(0x3e, needs, ["GLIBC_2.34", "GLIBC_2.2.5"])
+    linux_folder(notes_app(), move program, b"png", assets, 1700000000)?
+}
+
+/// Members of an `ar` archive: name and bytes.
+priv fn ar_members(b: [u8]) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    let at: u64 = 8
+    while at < b.len {
+        let line = std.text.from_utf8_lossy(b[at..at + 60])
+        assert line.ends_with("`\n")
+        let size = line[48..58].trim().parse_u64() ?? 0
+        out.push((line[0..16].trim(), owned(b[at + 60..at + 60 + size])))
+        at += 60 + size + size % 2
+    }
+    assert at == b.len
+    out
+}
+
+priv fn gunzip(b: [u8]) -> Vec<u8> fails { Problem } {
+    let out: Vec<u8> = []
+    let d = std.compress.gzip.Decoder.new()
+    let ok = (try d.push_bounded(b, 1 << 24, mut out)) is .Ok(_) && (try d.finish(mut out)) is .Ok(_)
+    if !ok { fail Problem { message: "not gzip" } }
+    out
+}
+
+test "names and versions are what dpkg and rpm take" {
+    assert package_name("My Notes") == "my-notes"
+    assert package_name("Counter") == "counter"
+    assert package_name("_X") == "appx"
+    assert package_name("Notizen für C++") == "notizen-f-r-c++"
+    assert package_version("1.2.0")? == "1.2.0"
+    assert package_version("1.2.0-beta.1")? == "1.2.0~beta.1"
+    assert package_version("1.2.0-rc-2+b3")? == "1.2.0~rc.2+b3"
+    let bad: Vec<str> = ["", "beta", "1.0 0", "1.0:2", "1/2", "1\n2"]
+    for b in bad { expect_problem(try package_version(b), "is not one a Linux package can have") }
+}
+
+test "a deb is an ar archive of control and data" {
+    let p = deb(notes_app(), folder_with(["libgtk-4.so.1", "libc.so.6"])?, 1700000000)?
+    assert p.name == "my-notes_1.2.0~beta.1_amd64.deb"
+    assert p.warnings.is_empty()
+    assert p.bytes.view_of()[0..8] == b"!<arch>\n"
+    let members = ar_members(p.bytes)
+    let names: Vec<str> = members.map { m => m.0.clone() }
+    let want: Vec<str> = ["debian-binary", "control.tar.gz", "data.tar.gz"]
+    assert names == want
+    assert members[0].1 == b"2.0\n"
+    let control = tar_files(gunzip(members[1].1)?)?
+    assert control[0].0 == "control"
+    assert control[0].1 == """
+        Package: my-notes
+        Version: 1.2.0~beta.1
+        Architecture: amd64
+        Maintainer: Example <notes@example.com>
+        Installed-Size: 19
+        Depends: libgtk-4-1, libc6 (>= 2.34)
+        Section: misc
+        Priority: optional
+        Homepage: https://example.com
+        Description: Notes, quickly
+         Write notes.
+         .
+         Find them again.
+
+        """
+    assert control[1].0 == "md5sums"
+    let ping = std.enc.hex_str(std.crypto.md5(b"ping"))
+    expect_has(control[1].1, "$ping  usr/lib/com.acme.notes/sounds/ping.txt\n")
+    let data = tar_listing(gunzip(members[2].1)?)?
+    assert data.contains("usr/bin/MyNotes Symlink 493 root ../lib/com.acme.notes/MyNotes 0 1700000000")
+    assert data.contains("usr/share/applications Directory 493 root  0 1700000000")
+    assert data.any({ l => l.starts_with("usr/lib/com.acme.notes/MyNotes Regular 493 root ") })
+}
+
+test "a deb needs the packages of the program's libraries" {
+    let (packages, unknown) = deb_packages(outside_libraries(folder_with(["libwebkitgtk-6.0.so.4", "libfoo.so.1", "ping.txt"])?))
+    let want: Vec<str> = ["libwebkitgtk-6.0-4"]
+    assert packages == want
+    let missing: Vec<str> = ["libfoo.so.1"]
+    assert unknown == missing
+    let app = notes_app()
+    let folder = folder_with(["libfoo.so.1"])?
+    assert deb(app, folder, 0)?.warnings.len() == 1
+    app.linux.deb_depends = ["libfoo1 (>= 2)", "libnotify4\n"]
+    let p = deb(app, folder, 0)?
+    assert p.warnings.is_empty()
+    expect_has(tar_files(gunzip(ar_members(p.bytes)[1].1)?)?[0].1, "\nDepends: libfoo1 (>= 2), libnotify4\n")
+}
+
+test "a package needs a program for Linux" {
+    let folder = linux_folder(notes_app(), b"#!/bin/sh\n", b"png", Tree.new(), 0)?
+    expect_problem(try deb(notes_app(), folder, 0), "is not a Linux program")
+    expect_problem(try rpm(notes_app(), folder, 0), "is not a Linux program")
+}

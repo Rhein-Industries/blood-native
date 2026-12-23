@@ -1,0 +1,284 @@
+// Ported from nsh crates/nsh-cli/src/linux_pkg.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// RPM packages, made without `rpmbuild`: a lead, two headers and a compressed `cpio` archive.
+namespace bundler
+
+/// A value of an RPM header; the number is its type in the file.
+priv enum RpmValue {
+    Int16 { v: Vec<u16> },
+    Int32 { v: Vec<u32> },
+    Text { v: str },
+    Bytes { v: Vec<u8> },
+    Texts { v: Vec<str> },
+    /// A text that may have translations.
+    Local { v: str },
+}
+
+priv struct RpmTag { pub tag: u32, pub value: RpmValue }
+
+const HEADER_SIGNATURES: u32 = 62
+const HEADER_IMMUTABLE: u32 = 63
+
+const SENSE_LESS: u32 = 2
+const SENSE_GREATER: u32 = 4
+const SENSE_EQUAL: u32 = 8
+/// Something the `rpm` program itself must be able to do.
+const SENSE_RPMLIB: u32 = 0x01000000
+
+/// The bytes of a header: an index sorted by tag and the data it points to, in a region that signatures
+/// cover. `kind` is the tag of that region.
+priv fn rpm_header(kind: u32, move tags: Vec<RpmTag>) -> Vec<u8> {
+    tags.sort_by { a, b => a.tag.cmp(b.tag) }
+    let index: Vec<u8> = []
+    let data: Vec<u8> = []
+    for t in tags {
+        let (type_id, size, count): (u32, u64, u64) = match t.value {
+            .Int16 { v } => (3, 2, v.len()),
+            .Int32 { v } => (4, 4, v.len()),
+            .Text { .. } => (6, 1, 1),
+            .Bytes { v } => (7, 1, v.len()),
+            .Texts { v } => (8, 1, v.len()),
+            .Local { .. } => (9, 1, 1),
+        }
+        data.resize_u8(align(data.len(), size), 0)
+        push_index(mut index, t.tag, type_id, data.len().to_u32(), count.to_u32())
+        match t.value {
+            .Int16 { v } => for n in v { data.push_u16_be(n) },
+            .Int32 { v } => for n in v { data.push_u32_be(n) },
+            .Text { v } => push_zero_text(mut data, v),
+            .Local { v } => push_zero_text(mut data, v),
+            .Bytes { v } => data.push_bytes(v),
+            .Texts { v } => for s in v { push_zero_text(mut data, s) },
+        }
+    }
+    let count = (tags.len() + 1).to_u32()
+    let out: Vec<u8> = b"\x8e\xad\xe8\x01\x00\x00\x00\x00"
+    out.push_u32_be(count)
+    out.push_u32_be(data.len().to_u32() + 16)
+    // The region's entry points to its trailer, which gives the size of the index as a negative number.
+    push_index(mut out, kind, 7, data.len().to_u32(), 16)
+    out.push_bytes(index)
+    out.push_bytes(data)
+    push_index(mut out, kind, 7, 0xffffffff - count * 16 + 1, 16)
+    out
+}
+
+priv fn push_index(mut out: Vec<u8>, tag: u32, kind: u32, offset: u32, count: u32) {
+    for n in [tag, kind, offset, count] { out.push_u32_be(n) }
+}
+
+priv fn push_zero_text(mut out: Vec<u8>, s: str) {
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+/// The files as a `newc` cpio archive with `./` before each path.
+priv fn cpio_bytes(files: Vec<Entry>, time: i64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..files.len() {
+        let e = files[i].clone()
+        let links: u32 = if e.is_folder() { 2 } else { 1 }
+        let target = rpm_link(e)
+        let data: [u8] = if target.is_empty() { e.bytes() } else { target }
+        push_cpio(mut out, (i + 1).to_u32(), full_mode(e), links, time, "./${e.path}", data)
+    }
+    push_cpio(mut out, 0, 0, 1, time, "TRAILER!!!", [])
+    out
+}
+
+priv fn push_cpio(mut out: Vec<u8>, inode: u32, mode: u32, links: u32, time: i64, name: str, data: [u8]) {
+    out.push_str("070701")
+    let fields: [u32; 13] = [
+        inode, mode, 0, 0, links, time.to_u32(), data.len.to_u32(), 0, 0, 0, 0, name.len.to_u32() + 1, 0,
+    ]
+    for n in fields {
+        let bytes: Vec<u8> = []
+        bytes.push_u32_be(n)
+        out.push_str(std.enc.hex_str(bytes))
+    }
+    push_zero_text(mut out, name)
+    out.resize_u8(align(out.len(), 4), 0)
+    out.push_bytes(data)
+    out.resize_u8(align(out.len(), 4), 0)
+}
+
+/// What the package needs: name, comparison and version.
+priv struct Requirement { pub name: str, pub sense: u32 = 0, pub version: str = "" }
+
+/// Reads `gtk4` or `gtk4 >= 4.10`.
+priv fn requirement(text: str) -> Requirement fails { Problem } {
+    let words = one_line(text).split(" ")
+    if words.len() == 1 && !words[0].is_empty() { return Requirement { name: words[0].clone() } }
+    let sense: u32 = if words.len() != 3 {
+        0
+    } else {
+        match words[1] {
+            "<" => SENSE_LESS,
+            "<=" => SENSE_LESS | SENSE_EQUAL,
+            "=" => SENSE_EQUAL,
+            ">=" => SENSE_GREATER | SENSE_EQUAL,
+            ">" => SENSE_GREATER,
+            _ => 0,
+        }
+    }
+    if sense == 0 { fail Problem { message: "linux.rpm_requires: \"$text\" is not a name, or a name, a comparison and a version" } }
+    Requirement { name: words[0].clone(), sense, version: words[2].clone() }
+}
+
+/// Everything the package needs: what `rpm` must know, the libraries, and the app's own list. A library is
+/// named by its file and versions, which every distribution provides under the same name.
+priv fn rpm_requirements(app: App, folder: Tree) -> Vec<Requirement> fails { Problem } {
+    let rpmlib = SENSE_RPMLIB | SENSE_LESS | SENSE_EQUAL
+    let out: Vec<Requirement> = [
+        Requirement { name: "rpmlib(CompressedFileNames)", sense: rpmlib, version: "3.0.4-1" },
+        Requirement { name: "rpmlib(FileDigests)", sense: rpmlib, version: "4.6.0-1" },
+        Requirement { name: "rpmlib(PayloadFilesHavePrefix)", sense: rpmlib, version: "4.0-1" },
+    ]
+    for l in outside_libraries(folder) {
+        out.push(Requirement { name: "${l.name}()(64bit)" })
+        for v in l.versions { out.push(Requirement { name: "${l.name}($v)(64bit)" }) }
+    }
+    for r in app.linux.rpm_requires { out.push(requirement(r)?) }
+    out
+}
+
+/// The digest of a file as RPM lists it; empty for a folder or a link.
+priv fn rpm_digest(e: Entry) -> str {
+    match e.content {
+        .File { bytes } => std.enc.hex_str(std.crypto.sha256(bytes)),
+        .Folder | .Link { .. } => "",
+    }
+}
+
+priv fn rpm_link(e: Entry) -> str {
+    match e.content {
+        .Link { target } => target.clone(),
+        .Folder | .File { .. } => "",
+    }
+}
+
+priv fn rpm_size(e: Entry) -> u32 {
+    match e.content {
+        .Link { target } => target.len.to_u32(),
+        .Folder | .File { .. } => e.bytes().len.to_u32(),
+    }
+}
+
+/// `<name>-<version>-1.<arch>.rpm` of the folder of [[linux_folder]]. It owns the app's own folder and no
+/// folder of the system. It has checksums and no signature: `rpmsign` adds one.
+pub fn rpm(app: App, folder: Tree, time: i64) -> Package fails { Problem } {
+    let arch = folder_arch(app, folder)?
+    let name = package_name(app.name)
+    let version = package_version(app.version)?
+    let own = "usr/lib/${app.id}"
+    let files: Vec<Entry> = []
+    let size: u64 = 0
+    for e in linux_prefix(app, folder, "usr")?.entries {
+        if e.is_folder() && e.path != own && !e.path.starts_with("$own/") { continue }
+        size += e.bytes().len
+        files.push(e.clone())
+    }
+    if size > 0x7fffffff || time < 0 || time > 0xffffffff {
+        fail Problem { message: "the app is too large or its time out of range for an .rpm" }
+    }
+    let n = files.len()
+    let folders: Vec<str> = []
+    let folder_of: Vec<u32> = []
+    let names: Vec<str> = []
+    for e in files {
+        let at = "/${dir_name(e.path)}/"
+        let i = folders.index_of(at) ?? folders.len()
+        if i == folders.len() { folders.push(move at) }
+        folder_of.push(i.to_u32())
+        names.push(base_name(e.path))
+    }
+    let needs = rpm_requirements(app, folder)?
+    let cpio = cpio_bytes(files, time)
+    let payload = std.compress.gzip.compress(cpio)
+    let l = app.listing.clone()
+    let summary = one_line(l.summary)
+    if summary.is_empty() { summary = one_line(app.name) }
+    let description = l.description.trim()
+    if description.is_empty() { description = summary.clone() }
+    let license = one_line(l.license)
+    if license.is_empty() { license = "Unspecified" }
+    let stamp = time.to_u32()
+    let modes: Vec<u16> = files.map { e => full_mode(e).to_u16() }
+    let sizes: Vec<u32> = files.map { e => rpm_size(e) }
+    let inodes: Vec<u32> = []
+    for i in 0..n { inodes.push((i + 1).to_u32()) }
+    let tags: Vec<RpmTag> = [
+        RpmTag { tag: 100, value: .Texts { v: ["C"] } },
+        RpmTag { tag: 1000, value: .Text { v: name.clone() } },
+        RpmTag { tag: 1001, value: .Text { v: version.clone() } },
+        RpmTag { tag: 1002, value: .Text { v: "1" } },
+        RpmTag { tag: 1004, value: .Local { v: move summary } },
+        RpmTag { tag: 1005, value: .Local { v: move description } },
+        RpmTag { tag: 1006, value: .Int32 { v: [stamp] } },
+        RpmTag { tag: 1007, value: .Text { v: "localhost" } },
+        RpmTag { tag: 1009, value: .Int32 { v: [size.to_u32()] } },
+        RpmTag { tag: 1014, value: .Text { v: move license } },
+        RpmTag { tag: 1016, value: .Local { v: "Unspecified" } },
+        RpmTag { tag: 1021, value: .Text { v: "linux" } },
+        RpmTag { tag: 1022, value: .Text { v: arch.clone() } },
+        RpmTag { tag: 1028, value: .Int32 { v: move sizes } },
+        RpmTag { tag: 1030, value: .Int16 { v: move modes } },
+        RpmTag { tag: 1033, value: .Int16 { v: files.map { _ => 0u16 } } },
+        RpmTag { tag: 1034, value: .Int32 { v: files.map { _ => stamp } } },
+        RpmTag { tag: 1035, value: .Texts { v: files.map { e => rpm_digest(e) } } },
+        RpmTag { tag: 1036, value: .Texts { v: files.map { e => rpm_link(e) } } },
+        RpmTag { tag: 1037, value: .Int32 { v: files.map { _ => 0u32 } } },
+        RpmTag { tag: 1039, value: .Texts { v: files.map { _ => "root" } } },
+        RpmTag { tag: 1040, value: .Texts { v: files.map { _ => "root" } } },
+        RpmTag { tag: 1044, value: .Text { v: "$name-$version-1.src.rpm" } },
+        RpmTag { tag: 1047, value: .Texts { v: [name.clone()] } },
+        RpmTag { tag: 1048, value: .Int32 { v: needs.map { r => r.sense } } },
+        RpmTag { tag: 1049, value: .Texts { v: needs.map { r => r.name.clone() } } },
+        RpmTag { tag: 1050, value: .Texts { v: needs.map { r => r.version.clone() } } },
+        RpmTag { tag: 1064, value: .Text { v: "4.16.0" } },
+        RpmTag { tag: 1095, value: .Int32 { v: files.map { _ => 1u32 } } },
+        RpmTag { tag: 1096, value: .Int32 { v: move inodes } },
+        RpmTag { tag: 1097, value: .Texts { v: files.map { _ => "" } } },
+        RpmTag { tag: 1112, value: .Int32 { v: [SENSE_EQUAL] } },
+        RpmTag { tag: 1113, value: .Texts { v: ["$version-1"] } },
+        RpmTag { tag: 1116, value: .Int32 { v: move folder_of } },
+        RpmTag { tag: 1117, value: .Texts { v: move names } },
+        RpmTag { tag: 1118, value: .Texts { v: move folders } },
+        RpmTag { tag: 1124, value: .Text { v: "cpio" } },
+        RpmTag { tag: 1125, value: .Text { v: "gzip" } },
+        RpmTag { tag: 1126, value: .Text { v: "9" } },
+        // 8 is SHA-256, for the files and for the payload.
+        RpmTag { tag: 5011, value: .Int32 { v: [8] } },
+        RpmTag { tag: 5092, value: .Texts { v: [std.enc.hex_str(std.crypto.sha256(payload))] } },
+        RpmTag { tag: 5093, value: .Int32 { v: [8] } },
+    ]
+    let homepage = one_line(l.homepage)
+    if !homepage.is_empty() { tags.push(RpmTag { tag: 1020, value: .Text { v: move homepage } }) }
+    let header = rpm_header(HEADER_IMMUTABLE, move tags)
+
+    let signed = header.clone()
+    signed.push_bytes(payload)
+    let digest: Vec<u8> = []
+    digest.push_bytes(std.crypto.md5(signed))
+    let signature = rpm_header(HEADER_SIGNATURES, [
+        RpmTag { tag: 273, value: .Text { v: std.enc.hex_str(std.crypto.sha256(header)) } },
+        RpmTag { tag: 1000, value: .Int32 { v: [signed.len().to_u32()] } },
+        RpmTag { tag: 1004, value: .Bytes { v: move digest } },
+        RpmTag { tag: 1007, value: .Int32 { v: [cpio.len().to_u32()] } },
+    ])
+
+    // The lead: a binary package, its processor, name and system, and the kind of signature.
+    let out: Vec<u8> = b"\xed\xab\xee\xdb\x03\x00"
+    out.push_u16_be(0)
+    out.push_u16_be(if arch == "x86_64" { 1 } else { 19 })
+    let title = std.bytes.of_str("$name-$version-1")
+    title.resize_u8(std.num.min(title.len(), 65), 0)
+    title.resize_u8(66, 0)
+    out.push_bytes(title)
+    out.push_u16_be(1)
+    out.push_u16_be(5)
+    out.resize_u8(96, 0)
+    out.push_bytes(signature)
+    out.resize_u8(align(out.len(), 8), 0)
+    out.push_bytes(signed)
+    Package { name: "$name-$version-1.$arch.rpm", bytes: move out, warnings: [] }
+}

@@ -1,0 +1,94 @@
+// Ported from nsh crates/nsh-cli/src/package.rs, windows.rs and linux_pkg.rs (Apache-2.0, Copyright 2026 Longbridge),
+// changed.
+/// All of it at once: an app's folder and its built program in, packages for one system out.
+namespace bundler
+
+/// The app's icon on `os`, read from the app's folder; nothing when the app has none.
+pub fn load_icon(app: App, os: Os, folder: str) -> Option<image.Image> needs { std.sys.Fs } fails { Problem } {
+    let path = app.icon.path(os)
+    if path.is_empty() { return .None }
+    let .Some(name) = asset_path(path) else { fail Problem { message: "icon: \"$path\" is not a path inside the app" } }
+    match (try read_icon(read_file("$folder/$name")?)) {
+        .Ok(icon) => .Some(icon),
+        .Err(p) => fail Problem { message: "$path: ${p.message}" },
+    }
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail disk_problem("cannot read $path", e),
+    }
+}
+
+/// What [[pack]] wrote, and what whoever runs the build should know.
+pub struct Packed { pub paths: Vec<str>, pub warnings: Vec<str> }
+
+priv fn Packed.add(mut p: Packed, package: Package, out: str) needs { std.sys.Fs } fails { Problem } {
+    match (try package.write(out)) {
+        .Ok(path) => p.paths.push(path),
+        .Err(e) => fail disk_problem("cannot write $out/${package.name}", e),
+    }
+    for w in package.warnings { p.warnings.push(w.clone()) }
+}
+
+priv fn Packed.add_tree(mut p: Packed, t: Tree, out: str, name: str) needs { std.sys.Fs } fails { Problem } {
+    match (try t.write(out)) {
+        .Ok(_) => p.paths.push("$out/$name"),
+        .Err(e) => fail disk_problem("cannot write $out/$name", e),
+    }
+}
+
+/// Writes the packages of one system into the folder `out`, from the built program at `program` and the
+/// icon and assets in the app's `folder`. `time` is when the version was released, in seconds since 1970:
+/// the same inputs and time make the same files. Every file is named after the app, by [[file_stem]].
+///
+/// - macOS: the `.app`, not signed yet; run its [[signing_steps]] next.
+/// - Linux: the app's folder, the same as `.tar.gz`, a `.deb` and an `.rpm`.
+/// - Windows: the app's folder, the same as `.zip`, the script of its installer, and an `.msix` when the app
+///   has an icon.
+pub fn pack(app: App, os: Os, program: str, folder: str, out: str, time: i64) -> Packed needs { std.sys.Fs } fails { Problem } {
+    app.check()?
+    let binary = read_file(program)?
+    let icon = load_icon(app, os, folder)?
+    let assets = load_assets(app, os, folder)?
+    let stem = file_stem(app.name)
+    let p = Packed { paths: [], warnings: [] }
+    if app.is_placeholder() { p.warnings.push("the id ${app.id} is a placeholder: a release needs one of the app's own") }
+    match os {
+        .Macos => {
+            let picture: Vec<u8> = if icon is .Some(i) { icns(i)? } else { [] }
+            p.add_tree(macos_app(app, move binary, move picture, assets, [])?, out, bundle_name(app))?
+        },
+        .Linux => {
+            let picture: Vec<u8> = if icon is .Some(i) { icon_png(i, LINUX_ICON_SIZE)? } else { [] }
+            let t = linux_folder(app, move binary, move picture, assets, time)?
+            p.add_tree(under(stem, t)?, out, stem)?
+            p.add(Package { name: "$stem.tar.gz", bytes: tar_gz(t, stem, time)?, warnings: [] }, out)?
+            p.add(deb(app, t, time)?, out)?
+            p.add(rpm(app, t, time)?, out)?
+        },
+        .Windows => {
+            let parts: Vec<IconPart> = if icon is .Some(i) { icon_parts(i)? } else { [] }
+            let t = windows_folder(app, binary, parts, assets)?
+            p.add_tree(under(stem, t)?, out, stem)?
+            p.add(Package { name: "$stem.zip", bytes: zip_bytes(t, stem)?, warnings: [] }, out)?
+            p.add(Package { name: "$stem.iss", bytes: std.bytes.of_str(inno_script(app, t)?), warnings: [] }, out)?
+            if icon is .Some(i) {
+                // The Store asks more of an id and a version than the installer does.
+                match (try msix(app, t, i)) {
+                    .Ok(package) => p.add(package, out)?,
+                    .Err(e) => p.warnings.push("no MSIX package: ${e.message}"),
+                }
+            }
+        },
+    }
+    p
+}
+
+/// The tree inside a folder `name`.
+priv fn under(name: str, t: Tree) -> Tree fails { Problem } {
+    let out = Tree.new()
+    out.graft(name, t)?
+    out
+}

@@ -1,0 +1,107 @@
+// Ported from nsh crates/nsh-cli/src/linux_store.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Linux programs: the processor one is for and the libraries it needs.
+namespace bundler
+
+/// The processor of a 64-bit little-endian ELF file, as Flatpak, AppImage and RPM name it: `x86_64` or
+/// `aarch64`. Nothing for another file.
+pub fn elf_arch(b: [u8]) -> Option<str> {
+    if b.len < 20 || be32(b, 0) != 0x7f454c46 || b[5] != 1 { return .None }
+    match le16(b, 18) {
+        0x3e => .Some("x86_64"),
+        0xb7 => .Some("aarch64"),
+        _ => .None,
+    }
+}
+
+/// A library a program is linked to, such as `libc.so.6`, and the versions of it that the program asks
+/// for, such as `GLIBC_2.34`.
+@derive(Eq)
+pub struct Library { pub name: str, pub versions: Vec<str> }
+
+@overflow(wrap)
+priv fn le64(b: [u8], at: u64) -> u64 { le32(b, at).to_u64() | (le32(b, at + 4).to_u64() << 32) }
+
+/// The text at `at` up to its zero byte; empty past the end.
+priv fn zero_text(b: [u8], at: u64) -> str {
+    let end = at
+    while end < b.len && b[end] != 0 { end += 1 }
+    if at >= b.len { return "" }
+    std.text.from_utf8_lossy(b[at..end])
+}
+
+/// Where the bytes for a memory address are in the file; past its end when nowhere.
+@overflow(wrap)
+priv fn file_offset(b: [u8], address: u64) -> u64 {
+    let table = le64(b, 32)
+    let size = le16(b, 54).to_u64()
+    for i in 0..le16(b, 56).to_u64() {
+        let at = table + i * size
+        if at >= b.len { break }
+        if le32(b, at) != 1 { continue }
+        let start = le64(b, at + 16)
+        if address >= start && address - start < le64(b, at + 32) { return le64(b, at + 8) + (address - start) }
+    }
+    b.len
+}
+
+/// The libraries an ELF program is linked to, in its order. Those it opens while it runs are not in it.
+/// Damaged tables give fewer libraries.
+@overflow(wrap)
+pub fn elf_libraries(b: [u8]) -> Vec<Library> {
+    let out: Vec<Library> = []
+    if elf_arch(b) is .None || b[4] != 2 || b.len < 64 { return out }
+    let table = le64(b, 32)
+    let size = le16(b, 54).to_u64()
+    for i in 0..le16(b, 56).to_u64() {
+        let at = table + i * size
+        if at >= b.len { break }
+        if le32(b, at) == 2 { return linked(b, le64(b, at + 8), le64(b, at + 32)) }
+    }
+    out
+}
+
+/// Reads the dynamic section at `at`: names are offsets into its string table.
+@overflow(wrap)
+priv fn linked(b: [u8], at: u64, size: u64) -> Vec<Library> {
+    let names: Vec<u64> = []
+    let text = b.len
+    let versions = b.len
+    let count: u64 = 0
+    for i in 0..std.num.min(size, b.len) / 16 {
+        let entry = at + i * 16
+        if entry >= b.len { break }
+        let value = le64(b, entry + 8)
+        match le64(b, entry) {
+            0 => break,
+            1 => names.push(value),
+            5 => text = file_offset(b, value),
+            0x6ffffffe => versions = file_offset(b, value),
+            0x6fffffff => count = value,
+            _ => {},
+        }
+    }
+    let out: Vec<Library> = []
+    for n in names { out.push(Library { name: zero_text(b, text + n), versions: [] }) }
+    // Each library that has versions: its name and a list of the versions asked for.
+    for _ in 0..std.num.min(count, 4096) {
+        if versions >= b.len { break }
+        let name = zero_text(b, text + le32(b, versions + 4).to_u64())
+        let asked: Vec<str> = []
+        let one = versions + le32(b, versions + 8).to_u64()
+        for _ in 0..le16(b, versions + 2) {
+            if one >= b.len { break }
+            asked.push(zero_text(b, text + le32(b, one + 8).to_u64()))
+            let step = le32(b, one + 12).to_u64()
+            if step == 0 { break }
+            one += step
+        }
+        asked.sort()
+        for l in mut out {
+            if l.name == name { l.versions = asked.clone() }
+        }
+        let step = le32(b, versions + 12).to_u64()
+        if step == 0 { break }
+        versions += step
+    }
+    out
+}

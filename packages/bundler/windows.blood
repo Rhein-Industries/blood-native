@@ -1,0 +1,137 @@
+// Ported from nsh crates/nsh-cli/src/windows.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// An app on Windows: its folder, and what the program says about itself.
+namespace bundler
+
+/// Asks for the system's own controls and for sharp drawing on every screen.
+const WINDOWS_MANIFEST: str = """
+    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+      <dependency>
+        <dependentAssembly>
+          <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+        </dependentAssembly>
+      </dependency>
+      <application xmlns="urn:schemas-microsoft-com:asm.v3">
+        <windowsSettings>
+          <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+        </windowsSettings>
+      </application>
+    </assembly>
+
+    """
+
+/// The first three numbers of a version, each up to 65535; 0 for one that is missing or no number.
+priv fn version_numbers(version: str) -> (u32, u32, u32) {
+    let core = version.split("-")[0].split("+")[0].clone()
+    let out: [u32; 3] = [0; 3]
+    let parts = core.split(".")
+    for i in 0u64..3 {
+        if i >= parts.len() { break }
+        let n = parts[i].trim().parse_u64() ?? 0
+        if n <= 0xffff { out[i] = n.to_u32() }
+    }
+    (out[0], out[1], out[2])
+}
+
+/// The version resource: Explorer and the Task Manager show the app's name and version from it. The file's
+/// version ends in the build number.
+pub fn version_info(app: App) -> Vec<u8> {
+    let (major, minor, patch) = version_numbers(app.version)
+    let file_version = "$major.$minor.$patch.${app.build}"
+    // The numbers have 16 bits; the text has the whole build number.
+    let build = std.num.min(app.build, 0xffff)
+    let fixed: Vec<u8> = []
+    let fields: [u32; 13] = [
+        0xfeef04bd, 0x10000, (major << 16) | minor, (patch << 16) | build, (major << 16) | minor, patch << 16,
+        // The flags that count, none of them set; Windows NT; a program.
+        0x3f, 0, 0x40004, 1, 0, 0, 0,
+    ]
+    for f in fields { fixed.push_u32_le(f) }
+    let texts: Vec<(str, str)> = [
+        ("FileDescription", app.name.clone()), ("FileVersion", file_version), ("InternalName", app.name.clone()),
+        ("OriginalFilename", windows_program_name(app)), ("ProductName", app.name.clone()),
+        ("ProductVersion", app.version.clone()),
+    ]
+    let strings: Vec<Vec<u8>> = []
+    for (key, value) in texts {
+        let text = wide_text(value)
+        // Its length counts UTF-16 units with the zero at the end.
+        strings.push(version_block(key, text.len() / 2, 1, text, []))
+    }
+    // U.S. English in Unicode, the table every reader looks for first.
+    let table = version_block("040904B0", 0, 1, [], strings)
+    let all = version_block("StringFileInfo", 0, 1, [], [move table])
+    let language = version_block("Translation", 4, 0, b"\x09\x04\xb0\x04", [])
+    let languages = version_block("VarFileInfo", 0, 1, [], [move language])
+    version_block("VS_VERSION_INFO", 52, 0, fixed, [move all, move languages])
+}
+
+/// UTF-16 text with a zero at the end.
+priv fn wide_text(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for u in std.utf16.utf8_to_utf16(s) { out.push_u16_le(u) }
+    out.push_u16_le(0)
+    out
+}
+
+/// A block of the version resource: its sizes and type, its key, its value and the blocks in it, each
+/// starting at a multiple of four bytes.
+priv fn version_block(key: str, value_size: u64, type_id: u16, value: [u8], blocks: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0]
+    out.push_u16_le(value_size.to_u16())
+    out.push_u16_le(type_id)
+    out.push_bytes(wide_text(key))
+    out.resize_u8(align(out.len(), 4), 0)
+    out.push_bytes(value)
+    for b in blocks {
+        out.resize_u8(align(out.len(), 4), 0)
+        out.push_bytes(b)
+    }
+    out[0] = (out.len() & 0xff).to_u8()
+    out[1] = (out.len() >> 8).to_u8()
+    out
+}
+
+/// The file name of the app's program on Windows.
+pub fn windows_program_name(app: App) -> str { "${file_stem(app.name)}.exe" }
+
+/// The program with the app's version, its icon and a manifest in it. A manifest it was linked with stays.
+/// `icon` comes from [[icon_parts]], or is empty.
+pub fn windows_program(app: App, program: [u8], icon: Vec<IconPart>) -> Vec<u8> fails { Problem } {
+    let .Some(present) = resource_types(program) else {
+        fail Problem { message: "the program is not one for Windows" }
+    }
+    let new: Vec<Resource> = [Resource { kind: RESOURCE_VERSION, id: 1, data: version_info(app) }]
+    if !present.contains(RESOURCE_MANIFEST) {
+        new.push(Resource { kind: RESOURCE_MANIFEST, id: 1, data: std.bytes.of_str(WINDOWS_MANIFEST) })
+    }
+    if !icon.is_empty() {
+        for i in 0..icon.len() {
+            new.push(Resource { kind: RESOURCE_ICON, id: (i + 1).to_u16(), data: icon[i].data.clone() })
+        }
+        new.push(Resource { kind: RESOURCE_ICON_GROUP, id: 1, data: icon_group(icon) })
+    }
+    set_resources(program, new)?
+}
+
+/// Everything the app installs on Windows, in one folder: its program, `app.json`, `icon.ico` for its
+/// windows, and the assets. [[zip_bytes]] makes the download of it, [[inno_script]] an installer and
+/// [[msix]] a package for the Store. `icon` comes from [[icon_parts]], or is empty when the app has none.
+pub fn windows_folder(app: App, program: [u8], icon: Vec<IconPart>, assets: Tree) -> Tree fails { Problem } {
+    app.check()?
+    let has_icon = !app.icon.path(.Windows).is_empty()
+    if has_icon && icon.is_empty() { fail Problem { message: "the app names a Windows icon, but the package got none" } }
+    let t = Tree.new()
+    t.graft("", assets)?
+    for e in t.entries {
+        if e.content is .Link { .. } {
+            fail Problem { message: "${e.path} is a link, which a Windows package cannot have: load the assets for Windows" }
+        }
+        let name = base_name(e.path)
+        if file_stem(name) != name { fail Problem { message: "Windows has no files called ${e.path}" } }
+    }
+    t.file(windows_program_name(app), windows_program(app, program, icon)?)?
+    t.text("app.json", app_json(app))?
+    if has_icon { t.file("icon.ico", ico(icon))? }
+    t
+}

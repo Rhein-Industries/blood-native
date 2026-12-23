@@ -1,0 +1,165 @@
+// Ported from nsh crates/nsh-cli/src/package.rs and app_assets.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Mach-O files: which processors they are for, and joining them into a universal one.
+namespace bundler
+
+const CPU_ARM64: u32 = 0x0100000c
+const CPU_X86_64: u32 = 0x01000007
+
+priv fn be32(b: [u8], at: u64) -> u32 {
+    if b.len < 4 || at > b.len - 4 { return 0 }
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+priv fn le32(b: [u8], at: u64) -> u32 {
+    if b.len < 4 || at > b.len - 4 { return 0 }
+    (b[at + 3].to_u32() << 24) | (b[at + 2].to_u32() << 16) | (b[at + 1].to_u32() << 8) | b[at].to_u32()
+}
+
+priv fn le16(b: [u8], at: u64) -> u32 {
+    if b.len < 2 || at > b.len - 2 { return 0 }
+    (b[at + 1].to_u32() << 8) | b[at].to_u32()
+}
+
+priv fn cpu_name(cpu: u32, sub: u32) -> Option<str> {
+    if cpu == CPU_X86_64 { return .Some("x86_64") }
+    if cpu != CPU_ARM64 { return .None }
+    .Some(if (sub & 0xff) == 2 { "arm64e" } else { "arm64" })
+}
+
+/// The processors a Mach-O file is for, as `lipo -archs` names them. Nothing for another file, or for one
+/// with a processor no current Mac has.
+pub fn macho_archs(b: [u8]) -> Option<Vec<str>> {
+    if b.len < 12 { return .None }
+    let magic = be32(b, 0)
+    let out: Vec<str> = []
+    if magic == 0xcffaedfe {
+        let .Some(name) = cpu_name(le32(b, 4), le32(b, 8)) else { return .None }
+        out.push(name)
+        return .Some(move out)
+    }
+    if magic != 0xcafebabe && magic != 0xcafebabf { return .None }
+    let size: u64 = if magic == 0xcafebabf { 32 } else { 20 }
+    let count = be32(b, 4).to_u64()
+    if 8 + count * size > b.len { return .None }
+    for i in 0..count {
+        let at = 8 + i * size
+        let .Some(name) = cpu_name(be32(b, at), be32(b, at + 4)) else { return .None }
+        out.push(name)
+    }
+    .Some(move out)
+}
+
+/// Whether the file is code macOS runs: a Mach-O file, thin or universal. A Java class starts like a
+/// universal file, but has a version where that has a small count.
+priv fn is_macho(b: [u8]) -> bool {
+    if b.len < 8 { return false }
+    match be32(b, 0) {
+        0xcffaedfe | 0xcefaedfe => true,
+        0xcafebabe | 0xcafebabf => be32(b, 4) < 0x20,
+        _ => false,
+    }
+}
+
+/// One program for several processors, as `lipo -create` makes it, on any system. Each part is a thin
+/// Mach-O file for a processor of its own.
+pub fn universal(parts: Vec<Vec<u8>>) -> Vec<u8> fails { Problem } {
+    // Intel first: it needs the smaller alignment.
+    let sorted: Vec<(u32, Vec<u8>)> = []
+    for p in parts {
+        if p.len() < 32 || be32(p, 0) != 0xcffaedfe { fail Problem { message: "a part of a universal program is not a thin Mach-O file" } }
+        if macho_archs(p) is .None { fail Problem { message: "a part of a universal program is for an unknown processor" } }
+        let cpu = le32(p, 4)
+        if sorted.any({ s => s.0 == cpu }) {
+            fail Problem { message: "two parts of a universal program are for the same processor" }
+        }
+        sorted.push((cpu, p.clone()))
+    }
+    if sorted.len() < 2 { fail Problem { message: "a universal program needs two parts" } }
+    sorted.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<u8> = []
+    out.push_u32_be(0xcafebabe)
+    out.push_u32_be(sorted.len().to_u32())
+    let at = 8 + 20 * sorted.len()
+    for (cpu, bytes) in sorted {
+        let shift: u32 = if cpu == CPU_ARM64 { 14 } else { 12 }
+        at = align(at, 1u64 << shift)
+        if at + bytes.len() > 0xffffffff { fail Problem { message: "a universal program is at most 4 GB" } }
+        out.push_u32_be(cpu)
+        out.push_u32_be(le32(bytes, 8))
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(bytes.len().to_u32())
+        out.push_u32_be(shift)
+        at += bytes.len()
+    }
+    for (cpu, bytes) in sorted {
+        let shift: u32 = if cpu == CPU_ARM64 { 14 } else { 12 }
+        out.resize_u8(align(out.len(), 1u64 << shift), 0)
+        out.push_bytes(bytes)
+    }
+    out
+}
+
+/// `n` or the next multiple of `size`.
+priv fn align(n: u64, size: u64) -> u64 { (n + size - 1) / size * size }
+
+/// The names an update feed uses for the macOS builds these processors run, sorted.
+pub fn macos_platforms(archs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if archs.any({ a => a == "arm64" || a == "arm64e" }) { out.push("macos-aarch64") }
+    if archs.contains("x86_64") { out.push("macos-x86_64") }
+    out
+}
+
+/// The code inside `folder` of a tree that has to be signed before the bundle around it, innermost first:
+/// Mach-O files, and nested bundles after what is in them. A bundle's own program is signed with it and not
+/// listed.
+pub fn nested_code(t: Tree, folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = "$folder/"
+    for i in 0..t.entries.len() {
+        let e = t.entries[i].clone()
+        if !e.path.starts_with(start) || e.path[start.len..e.path.len].contains("/") { continue }
+        match e.content {
+            .Folder => {
+                let inner = nested_code(t, e.path)
+                if bundle_program(t, e.path) is .Some(main) {
+                    inner.retain { p => p != main }
+                    inner.push(e.path.clone())
+                }
+                for p in inner { out.push(p.clone()) }
+            },
+            .File { bytes } => if is_macho(bytes) { out.push(e.path.clone()) },
+            .Link { .. } => {},
+        }
+    }
+    out
+}
+
+/// The program of the bundle at `path`, if there is a bundle.
+priv fn bundle_program(t: Tree, path: str) -> Option<str> {
+    let parts = base_name(path).split(".")
+    if parts.len() < 2 { return .None }
+    let kind = parts[parts.len() - 1].clone()
+    let name = base_name(path)[0..base_name(path).len - kind.len - 1].clone()
+    match kind {
+        "framework" => {
+            let version = path.clone()
+            if t.find("$path/Versions/Current") is .Some(current) {
+                if current.content is .Link { target } { version = "$path/Versions/$target" }
+            }
+            .Some("$version/$name")
+        },
+        "app" | "xpc" | "appex" | "bundle" | "plugin" => {
+            let .Some(info) = t.find("$path/Contents/Info.plist") else { return .None }
+            let text = std.text.from_utf8_lossy(info.bytes())
+            // One that cannot be read here, such as a binary one, most often names its program like itself.
+            let program = name
+            if parse_plist(text) is .Some(d) {
+                let .Some(own) = d.text("CFBundleExecutable") else { return .None }
+                program = own
+            }
+            .Some("$path/Contents/MacOS/$program")
+        },
+        _ => .None,
+    }
+}

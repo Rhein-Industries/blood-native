@@ -1,0 +1,148 @@
+// Ported from nsh crates/nsh-cli/src/provisioning.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace bundler
+
+const PROFILE: str = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+    	<key>CreationDate</key>
+    	<date>2026-01-01T00:00:00Z</date>
+    	<key>Platform</key>
+    	<array>
+    		<string>OSX</string>
+    	</array>
+    	<key>Entitlements</key>
+    	<dict>
+    		<key>com.apple.application-identifier</key>
+    		<string>TEAMID.ai.example.board</string>
+    		<key>com.apple.developer.team-identifier</key>
+    		<string>TEAMID</string>
+    		<key>keychain-access-groups</key>
+    		<array>
+    			<string>TEAMID.*</string>
+    		</array>
+    		<key>com.apple.developer.associated-domains</key>
+    		<string>*</string>
+    	</dict>
+    	<key>TimeToLive</key>
+    	<integer>364</integer>
+    	<key>Empty</key>
+    	<array/>
+    </dict>
+    </plist>
+    """
+
+/// A BER element with a definite length.
+priv fn element(tag: u8, content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [tag]
+    if content.len < 0x80 {
+        out.push_byte(content.len.to_u8())
+    } else {
+        out.push_byte(0x82)
+        out.push_u16_be(content.len.to_u16())
+    }
+    out.push_bytes(content)
+    out
+}
+
+priv fn join(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+const SIGNED: [u8; 9] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02"
+const DATA: [u8; 9] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01"
+
+/// The CMS file around `content`, which is one OCTET STRING element.
+priv fn signed_file(content: [u8]) -> Vec<u8> {
+    let inner = element(0x30, join([element(0x06, DATA), element(0xa0, content)]))
+    let signed = element(0x30, join([element(0x02, [1]), element(0x31, []), inner]))
+    element(0x30, join([element(0x06, SIGNED), element(0xa0, signed)]))
+}
+
+test "a profile is read from its signature" {
+    let p = read_profile(signed_file(element(0x04, PROFILE)))?
+    assert p.app_id == "TEAMID.ai.example.board"
+    assert p.is_macos()
+    assert p.store
+    assert p.allows("ai.example.board")
+    assert !p.allows("ai.example.other")
+    let devices = PROFILE.replace("<key>Empty</key>", "<key>ProvisionedDevices</key>")
+    assert !read_profile(signed_file(element(0x04, devices)))?.store
+}
+
+test "a signature may have its content in parts of unknown length" {
+    let half = PROFILE.len / 2
+    let parts: Vec<u8> = b"\x24\x80"
+    parts.push_bytes(element(0x04, PROFILE[0..half]))
+    parts.push_bytes(element(0x04, PROFILE[half..PROFILE.len]))
+    parts.push_bytes(b"\x00\x00")
+    assert read_profile(signed_file(parts))?.app_id == "TEAMID.ai.example.board"
+}
+
+test "other files are no profiles" {
+    let whole = signed_file(element(0x04, PROFILE))
+    expect_problem(try read_profile(PROFILE), "not a provisioning profile")
+    expect_problem(try read_profile([]), "not a provisioning profile")
+    expect_problem(try read_profile(whole.view_of()[0..100]), "not a provisioning profile")
+    expect_problem(try read_profile(signed_file(element(0x04, b"no plist"))), "holds no property list")
+    expect_problem(try read_profile(signed_file(element(0x04, b"<plist><dict/></plist>"))), "holds no property list")
+    assert ber(b"\x30\x88\x00\x00\x00\x00\x00\x00\x01\x00", 0, 10, 0) is .None
+    assert ber(b"\x30\x89\x00\x00\x00\x00\x00\x00\x00\x00\x00", 0, 11, 0) is .None
+}
+
+/// Whether elements of unknown length inside each other can be read.
+priv fn reads_nested(levels: u64) -> bool {
+    let b: Vec<u8> = []
+    for _ in 0..levels { b.push_bytes(b"\x30\x80") }
+    for _ in 0..levels { b.push_bytes(b"\x00\x00") }
+    ber(b, 0, b.len(), 0) is .Some(_)
+}
+
+test "nesting is bounded" {
+    assert reads_nested(BER_DEPTH + 1)
+    assert !reads_nested(BER_DEPTH + 2)
+}
+
+test "an app is signed with its own entitlements and the profile's identity" {
+    let p = read_profile(signed_file(element(0x04, PROFILE)))?
+    let asked = Dict.new()
+    asked.set_bool("com.apple.security.app-sandbox", true)
+    asked.set_texts("com.apple.developer.associated-domains", ["applinks:example.com"])
+    let signed = p.sign_entitlements("ai.example.board", asked)?
+    assert signed.text("com.apple.application-identifier") == .Some("TEAMID.ai.example.board")
+    assert signed.text("com.apple.developer.team-identifier") == .Some("TEAMID")
+    assert signed.get("com.apple.security.app-sandbox") == Option.Some(Plist.Bool { v: true })
+    assert signed.get("com.apple.developer.associated-domains") == Option.Some(texts(["applinks:example.com"]))
+    assert !signed.has("keychain-access-groups")
+}
+
+test "a profile must grant what only a profile can" {
+    let p = read_profile(signed_file(element(0x04, PROFILE)))?
+    let asked = Dict.new()
+    asked.set_text("com.apple.developer.icloud-services", "*")
+    expect_problem(try p.sign_entitlements("ai.example.board", asked), "does not grant the entitlement")
+    expect_problem(try p.sign_entitlements("ai.example.other", Dict.new()), "is for TEAMID.ai.example.board, not")
+}
+
+test "a wildcard profile signs the app's own id" {
+    let text = PROFILE.replace("TEAMID.ai.example.board", "TEAMID.ai.*")
+    let p = read_profile(signed_file(element(0x04, text)))?
+    let signed = p.sign_entitlements("ai.example.x", Dict.new())?
+    assert signed.text("com.apple.application-identifier") == .Some("TEAMID.ai.example.x")
+    assert !p.allows("com.example")
+}
+
+test "a property list reads back as it was written" {
+    let d = Dict.new()
+    d.set_text("a & b", "<x> \"q\"")
+    d.set("n", .Int { v: -3 })
+    d.set("r", .Real { v: 0.25 })
+    d.set_bool("t", true)
+    d.set("l", .List { items: [text_value(""), .Table { dict: Dict.new() }, .List { items: [] }] })
+    assert parse_plist(plist_xml(d)) == Option.Some(d)
+    assert parse_plist("<plist><dict><key>a</key></dict></plist>") is .None
+    assert parse_plist("<plist><array/></plist>") is .None
+}

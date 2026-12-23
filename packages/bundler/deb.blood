@@ -1,0 +1,208 @@
+// Ported from nsh crates/nsh-cli/src/linux_pkg.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Debian packages, made without `dpkg-deb`: an `ar` archive of two compressed tars.
+///
+/// Both this and [[rpm]] take the folder of [[linux_folder]] and install it as [[linux_prefix]] lays it out.
+/// Desktops notice the entry and the icon through triggers of their own, so neither runs scripts. The
+/// packages an app needs come from its ELF files, where nsh has a fixed list, because a Blood program links
+/// only what it uses.
+namespace bundler
+
+/// A finished package file.
+pub struct Package {
+    /// The file's name.
+    pub name: str
+    pub bytes: Vec<u8>
+    /// What the maker should look at.
+    pub warnings: Vec<str>
+}
+
+/// The name of an app's Linux package: the app's name in lower case with only what Debian allows.
+pub fn package_name(name: str) -> str {
+    let out = ""
+    for c: u32 in name.chars() {
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) {
+            out.push_byte(std.text.ascii_lower(c.to_u8()))
+        } else if c == '+' || c == '.' {
+            out.push_scalar(c)
+        } else {
+            out.push("-")
+        }
+    }
+    let start: u64 = 0
+    while start < out.len && "-+.".contains(std.text.from_scalar(out.byte(start).to_u32())) { start += 1 }
+    let rest = out[start..out.len].clone()
+    if rest.len < 2 { "app$rest" } else { rest }
+}
+
+/// The version as Debian and RPM order it: `1.2.0-beta.1` becomes `1.2.0~beta.1`, which comes before
+/// `1.2.0`. A hyphen would end the version or start the revision.
+pub fn package_version(version: str) -> str fails { Problem } {
+    let out = version.clone()
+    if (try version.find("-")) is .Ok(at) {
+        out = "${version[0..at]}~${version[at + 1..version.len].clone().replace("-", ".")}"
+    }
+    let ok = all_bytes(out, |b| std.text.is_ascii_alnum(b) || b == '.' || b == '+' || b == '~')
+    if out.is_empty() || !std.text.is_ascii_digit(out.byte(0)) || !ok {
+        fail Problem { message: "the version \"$version\" is not one a Linux package can have, such as 1.2.0" }
+    }
+    out
+}
+
+/// The Debian package of each library a program is likely to need.
+const DEB_LIBRARIES: [(str, str); 46] = [
+    ("libc.so.6", "libc6"), ("libm.so.6", "libc6"), ("libdl.so.2", "libc6"), ("libpthread.so.0", "libc6"),
+    ("librt.so.1", "libc6"), ("ld-linux-x86-64.so.2", "libc6"), ("ld-linux-aarch64.so.1", "libc6"),
+    ("libgcc_s.so.1", "libgcc-s1"), ("libstdc++.so.6", "libstdc++6"),
+    ("libgtk-4.so.1", "libgtk-4-1"), ("libwebkitgtk-6.0.so.4", "libwebkitgtk-6.0-4"),
+    ("libjavascriptcoregtk-6.0.so.1", "libjavascriptcoregtk-6.0-1"), ("libadwaita-1.so.0", "libadwaita-1-0"),
+    ("libglib-2.0.so.0", "libglib2.0-0"), ("libgobject-2.0.so.0", "libglib2.0-0"),
+    ("libgio-2.0.so.0", "libglib2.0-0"), ("libgmodule-2.0.so.0", "libglib2.0-0"),
+    ("libgdk_pixbuf-2.0.so.0", "libgdk-pixbuf-2.0-0"), ("libcairo.so.2", "libcairo2"),
+    ("libcairo-gobject.so.2", "libcairo-gobject2"), ("libpango-1.0.so.0", "libpango-1.0-0"),
+    ("libpangocairo-1.0.so.0", "libpangocairo-1.0-0"), ("libpangoft2-1.0.so.0", "libpangoft2-1.0-0"),
+    ("libharfbuzz.so.0", "libharfbuzz0b"), ("libfontconfig.so.1", "libfontconfig1"),
+    ("libfreetype.so.6", "libfreetype6"), ("libX11.so.6", "libx11-6"), ("libxcb.so.1", "libxcb1"),
+    ("libXext.so.6", "libxext6"), ("libXi.so.6", "libxi6"), ("libXrandr.so.2", "libxrandr2"),
+    ("libXcursor.so.1", "libxcursor1"), ("libxkbcommon.so.0", "libxkbcommon0"),
+    ("libwayland-client.so.0", "libwayland-client0"), ("libEGL.so.1", "libegl1"), ("libGL.so.1", "libgl1"),
+    ("libvulkan.so.1", "libvulkan1"), ("libasound.so.2", "libasound2"), ("libpulse.so.0", "libpulse0"),
+    ("libdbus-1.so.3", "libdbus-1-3"), ("libsecret-1.so.0", "libsecret-1-0"), ("libsoup-3.0.so.0", "libsoup-3.0-0"),
+    ("libz.so.1", "zlib1g"), ("libssl.so.3", "libssl3"), ("libcrypto.so.3", "libssl3"),
+    ("libsqlite3.so.0", "libsqlite3-0"),
+]
+
+/// The libraries the folder's programs need that are not in the folder themselves, each once.
+priv fn outside_libraries(folder: Tree) -> Vec<Library> {
+    let shipped: Vec<str> = []
+    for e in folder.entries { shipped.push(base_name(e.path)) }
+    let out: Vec<Library> = []
+    for e in folder.entries {
+        for l in elf_libraries(e.bytes()) {
+            if shipped.contains(l.name) { continue }
+            let known = false
+            for o in mut out {
+                if o.name != l.name { continue }
+                known = true
+                for v in l.versions {
+                    if !o.versions.contains(v) { o.versions.push(v.clone()) }
+                }
+            }
+            if !known { out.push(l.clone()) }
+        }
+    }
+    out
+}
+
+/// The two numbers of a glibc version, `GLIBC_2.34`; zeros for another name.
+priv fn glibc_version(name: str) -> (u64, u64) {
+    if !name.starts_with("GLIBC_") { return (0, 0) }
+    let parts = name[6..name.len].clone().split(".")
+    if parts.len() < 2 { return (0, 0) }
+    (parts[0].parse_u64() ?? 0, parts[1].parse_u64() ?? 0)
+}
+
+/// The Debian packages with the libraries, then the libraries no known package has.
+priv fn deb_packages(libraries: Vec<Library>) -> (Vec<str>, Vec<str>) {
+    let packages: Vec<str> = []
+    let unknown: Vec<str> = []
+    let newest: (u64, u64) = (0, 0)
+    for l in libraries {
+        let package = ""
+        for (name, deb) in DEB_LIBRARIES {
+            if name == l.name { package = deb.clone() }
+        }
+        if package.is_empty() {
+            unknown.push(l.name.clone())
+            continue
+        }
+        if package == "libc6" {
+            for v in l.versions {
+                let (major, minor) = glibc_version(v)
+                if major > newest.0 || (major == newest.0 && minor > newest.1) { newest = (major, minor) }
+            }
+        }
+        if !packages.contains(package) { packages.push(move package) }
+    }
+    if newest.0 > 0 {
+        for p in mut packages {
+            if p == "libc6" { p = "libc6 (>= ${newest.0}.${newest.1})" }
+        }
+    }
+    (packages, unknown)
+}
+
+/// The processor the folder's program is for.
+priv fn folder_arch(app: App, folder: Tree) -> str fails { Problem } {
+    let exe = program_name(app.name)
+    let .Some(arch) = elf_arch(part(folder, exe)?) else {
+        fail Problem { message: "$exe is not a Linux program for x86_64 or aarch64" }
+    }
+    arch
+}
+
+/// `<name>_<version>_<arch>.deb` of the folder of [[linux_folder]]. `time` is the time of every file, in
+/// seconds since 1970; the same one makes the same bytes.
+pub fn deb(app: App, folder: Tree, time: i64) -> Package fails { Problem } {
+    let arch = if folder_arch(app, folder)? == "aarch64" { "arm64" } else { "amd64" }
+    let name = package_name(app.name)
+    let version = package_version(app.version)?
+    let files = linux_prefix(app, folder, "usr")?
+    let (packages, unknown) = deb_packages(outside_libraries(folder))
+    let warnings: Vec<str> = []
+    for l in unknown {
+        if app.linux.deb_depends.is_empty() {
+            warnings.push("the app needs $l, and its Debian package is not known here: name it in `linux.deb_depends`")
+        }
+    }
+    for d in app.linux.deb_depends {
+        let line = one_line(d)
+        if line.is_empty() || packages.contains(line) { continue }
+        packages.push(move line)
+    }
+    let control = Tree.new()
+    control.text("control", deb_control(app, name, version, arch, packages, files))?
+    let sums = ""
+    for e in files.entries {
+        if e.content is .File { bytes } { sums.push("${std.enc.hex_str(std.crypto.md5(bytes))}  ${e.path}\n") }
+    }
+    control.text("md5sums", sums)?
+    let out: Vec<u8> = b"!<arch>\n"
+    push_member(mut out, "debian-binary", b"2.0\n", time)
+    push_member(mut out, "control.tar.gz", tar_gz(control, "", time)?, time)
+    push_member(mut out, "data.tar.gz", tar_gz(files, "", time)?, time)
+    Package { name: "${name}_${version}_$arch.deb", bytes: move out, warnings: move warnings }
+}
+
+priv fn push_member(mut out: Vec<u8>, name: str, body: [u8], time: i64) {
+    let line = ""
+    let fields: Vec<(str, u64)> = [(name.clone(), 16), ("$time", 12), ("0", 6), ("0", 6), ("100644", 8), ("${body.len}", 10)]
+    for (text, width) in fields {
+        line.push(text)
+        line.push(" ".repeat(width.saturating_sub(text.len)))
+    }
+    out.push_str(line)
+    out.push_str("`\n")
+    out.push_bytes(body)
+    if body.len % 2 == 1 { out.push_byte('\n') }
+}
+
+priv fn deb_control(app: App, name: str, version: str, arch: str, packages: Vec<str>, files: Tree) -> str {
+    let l = app.listing.clone()
+    let kib: u64 = 0
+    for e in files.entries { kib += std.num.max((e.bytes().len + 1023) / 1024, 1) }
+    let maintainer = one_line(l.maintainer)
+    if maintainer.is_empty() { maintainer = one_line(l.developer) }
+    if maintainer.is_empty() { maintainer = one_line(app.name) }
+    let out = "Package: $name\nVersion: $version\nArchitecture: $arch\nMaintainer: $maintainer\nInstalled-Size: $kib\n"
+    if !packages.is_empty() { out.push("Depends: ${std.text.join(packages, ", ")}\n") }
+    out.push("Section: misc\nPriority: optional\n")
+    let homepage = one_line(l.homepage)
+    if !homepage.is_empty() { out.push("Homepage: $homepage\n") }
+    let summary = one_line(l.summary)
+    out.push("Description: ${if summary.is_empty() { one_line(app.name) } else { summary }}\n")
+    for line in l.description.trim().lines() {
+        let text = line.trim_end()
+        out.push(if text.is_empty() { " .\n" } else { " $text\n" })
+    }
+    out
+}

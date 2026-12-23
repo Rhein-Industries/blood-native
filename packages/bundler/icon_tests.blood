@@ -1,0 +1,147 @@
+// Ported from nsh crates/nsh-cli/src/package.rs, icon_resize.rs and windows.rs (Apache-2.0, Copyright 2026
+// Longbridge), changed.
+namespace bundler
+
+/// The four bytes of a pixel.
+priv fn pixel(i: image.Image, x: u64, y: u64) -> Vec<u8> {
+    let at = (y * i.w.to_u64() + x) * 4
+    owned(i.pixels.view_of()[at..at + 4])
+}
+
+/// `count` pixels of one color.
+priv fn filled(color: [u8], count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..count { out.push_bytes(color) }
+    out
+}
+
+const WIDE_SVG: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 40 20\"><rect width=\"40\" height=\"20\" fill=\"red\" opacity=\"0.5\"/></svg>"
+
+test "an SVG is centered with its own alpha" {
+    let i = read_icon(WIDE_SVG)?
+    assert i.w == 1024 && i.h == 1024
+    assert pixel(i, 512, 128) == b"\x00\x00\x00\x00"
+    assert pixel(i, 512, 512) == b"\xff\x00\x00\x80"
+    let tall = read_icon("\n<?xml version=\"1.0\"?>${WIDE_SVG.replace("0 0 40 20", "0 0 20 40").replace("width=\"40\" height=\"20\"", "width=\"20\" height=\"40\"")}")?
+    assert pixel(tall, 128, 512) == b"\x00\x00\x00\x00"
+    assert pixel(tall, 512, 100) == b"\xff\x00\x00\x80"
+}
+
+test "a picture is centered, not stretched" {
+    let wide = image.Image { w: 4, h: 2, pixels: filled(b"\x01\x02\x03\xff", 8) }
+    let i = read_icon(image.png_encode(wide)?)?
+    assert i.w == 4 && i.h == 4
+    assert pixel(i, 0, 0) == b"\x00\x00\x00\x00"
+    assert pixel(i, 0, 1) == b"\x01\x02\x03\xff"
+    assert pixel(i, 3, 2) == b"\x01\x02\x03\xff"
+    assert pixel(i, 3, 3) == b"\x00\x00\x00\x00"
+    expect_problem(try read_icon(b"not a picture"), "neither an SVG nor a picture")
+    expect_problem(try read_icon([]), "neither an SVG nor a picture")
+}
+
+test "the edges of a white tile stay white" {
+    let pixels: Vec<u8> = []
+    for y in 0u32..256 {
+        for x in 0u32..256 {
+            let dx = x.to_f64() - 127.5
+            let dy = y.to_f64() - 127.5
+            let a = 100.0 - (dx * dx + dy * dy).sqrt()
+            let alpha: u8 = if a >= 1.0 { 255 } else if a <= 0.0 { 0 } else { (a * 255.0).to_u8() }
+            let color: u8 = if alpha > 0 { 255 } else { 0 }
+            pixels.push_bytes([color, color, color, alpha])
+        }
+    }
+    let small = scaled(image.Image { w: 256, h: 256, pixels: move pixels }, 32)?
+    let edges: u64 = 0
+    for i in 0..small.pixels.len() / 4 {
+        let alpha = small.pixels[i * 4 + 3]
+        if alpha <= 8 || alpha >= 247 { continue }
+        edges += 1
+        for c in 0u64..3 { assert small.pixels[i * 4 + c] >= 250 }
+    }
+    assert edges > 0
+}
+
+test "an icns file has every size" {
+    let b = icns(read_icon(WIDE_SVG)?)?
+    assert be32(b, 4).to_u64() == b.len()
+    let names: Vec<str> = []
+    let at: u64 = 8
+    while at < b.len() {
+        let name = std.text.from_utf8_lossy(b.view_of()[at..at + 4])
+        let size = be32(b, at + 4).to_u64()
+        for (png, side) in ICNS_PNGS {
+            if png == name {
+                // The width in the PNG's own header.
+                assert be32(b, at + 8 + 16) == side
+            }
+        }
+        if name == "s8mk" { assert size == 8 + 256 }
+        if name == "l8mk" { assert size == 8 + 1024 }
+        names.push(name)
+        at += size
+    }
+    assert at == b.len()
+    assert std.text.join(names, " ") == "is32 s8mk il32 l8mk ic11 ic12 ic07 ic13 ic08 ic14 ic09 ic10"
+}
+
+test "runs of a color are packed" {
+    let out: Vec<u8> = []
+    pack_runs(b"\x01\x02\x02\x03\x03\x03\x03\x04", mut out)
+    assert out == b"\x02\x01\x02\x02\x81\x03\x00\x04"
+    let long: Vec<u8> = []
+    long.resize_u8(131, 9)
+    out = []
+    pack_runs(long, mut out)
+    assert out == b"\xff\x09\x00\x09"
+}
+
+priv fn two_parts() -> Vec<IconPart> {
+    let small: Vec<u8> = []
+    small.resize_u8(10, 1)
+    let large: Vec<u8> = []
+    large.resize_u8(300, 2)
+    [IconPart { size: 16, data: move small }, IconPart { size: 256, data: move large }]
+}
+
+test "an icon group lists its pictures" {
+    let g = icon_group(two_parts())
+    assert g.len() == 6 + 14 * 2
+    assert g.view_of()[0..6] == b"\x00\x00\x01\x00\x02\x00"
+    assert g.view_of()[6..10] == b"\x10\x10\x00\x00"
+    assert le32(g, 14) == 10 && le16(g, 18) == 1
+    // 256 is written as 0.
+    assert g.view_of()[20..24] == b"\x00\x00\x00\x00"
+    assert le32(g, 28) == 300 && le16(g, 32) == 2
+}
+
+test "an ico file points to its pictures" {
+    let f = ico(two_parts())
+    let head: u64 = 6 + 16 * 2
+    assert f.len() == head + 310
+    assert f.view_of()[0..6] == b"\x00\x00\x01\x00\x02\x00"
+    assert f.view_of()[6..10] == b"\x10\x10\x00\x00"
+    assert le32(f, 14) == 10 && le32(f, 18).to_u64() == head
+    assert f.view_of()[22..26] == b"\x00\x00\x00\x00"
+    assert le32(f, 34).to_u64() == head + 10
+    assert f[head] == 1 && f[head + 10] == 2
+}
+
+test "a bitmap has the picture and its mask" {
+    let d = dib(image.Image { w: 16, h: 16, pixels: filled(b"\x01\x02\x03\x04", 256) })
+    assert d.len() == 40 + 16 * 16 * 4 + 16 * 4
+    assert le32(d, 8) == 32
+    assert d.view_of()[40..44] == b"\x03\x02\x01\x04"
+    // Its first row is the picture's last one.
+    let pixels = filled(b"\x01\x02\x03\x04", 256)
+    pixels[15 * 16 * 4] = 9
+    assert dib(image.Image { w: 16, h: 16, pixels: move pixels })[42] == 9
+}
+
+test "a Windows icon has eight sizes" {
+    let parts = icon_parts(read_icon(WIDE_SVG)?)?
+    let sizes: Vec<u32> = parts.map { p => p.size }
+    let want: Vec<u32> = [16, 20, 24, 32, 40, 48, 64, 256]
+    assert sizes == want
+    assert be32(parts[7].data, 0) == 0x89504e47
+}

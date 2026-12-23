@@ -1,0 +1,192 @@
+// Ported from nsh crates/nsh-base/src/listbox.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A listbox that is always there, with one stop of the keyboard focus. nsh has the list only
+/// inside a select or a combobox; the keys that move and type are its own, and choosing several
+/// with Shift, Ctrl and Cmd follows the desktops' lists.
+namespace choices
+
+/// What the app says about a listbox, at each update.
+pub struct Listbox.Props {
+    pub items: Vec<Item> = []
+    pub choosing: Choosing = .Single
+    /// The chosen values, when the app keeps them. `.None`: the listbox does.
+    pub value: Option<Vec<str>> = .None
+    /// What is chosen at first when the listbox keeps the values.
+    pub default_value: Vec<str> = []
+    /// Shows only the options whose title or a keyword holds this.
+    pub query: str = ""
+    pub disabled: bool = false
+    /// The options are still coming: the list is busy, and empty is no answer yet.
+    pub loading: bool = false
+    /// Up from the first option goes to the last, and Down back. Never while Shift chooses.
+    pub wrap: bool = true
+}
+
+@derive(Eq, Show) pub enum Listbox.Event {
+    /// The chosen values, in the order they were chosen.
+    Change(Vec<str>)
+}
+
+pub struct Listbox {
+    priv props: Listbox.Props
+    priv list: OptionList
+    priv selection: Selection
+    priv focused: bool = false
+}
+
+pub fn Listbox.new(move props: Listbox.Props) -> Listbox {
+    let first = props.value.clone() ?? props.default_value.clone()
+    let box = Listbox {
+        list: OptionList.new([])
+        selection: Selection.new(props.choosing, first)
+        props: Listbox.Props {}
+    }
+    box.update(props)
+    box
+}
+
+/// Takes the app's props as they are now, its answer to the last events included: with `value`
+/// set, a change the app did not keep is taken back here.
+pub fn Listbox.update(mut box: Listbox, move props: Listbox.Props) {
+    if props.value.clone() is .Some(value) { box.selection.set(value) }
+    box.selection.choosing = props.choosing
+    let unlit = box.list.highlighted().is_none()
+    if box.list.update(props.items.clone(), props.query, false) { box.list.keep_highlight() }
+    if unlit {
+        // Options that came late: without the focus nothing needs a highlight yet.
+        box.list.set_highlight(.None, .Pointer)
+        if box.focused && !props.disabled { box.start() }
+    }
+    if props.disabled { box.list.stop_typing() }
+    box.props = props
+}
+
+/// The keyboard focus reached the listbox: an option is highlighted if none is, the first chosen
+/// one or else the first.
+pub fn Listbox.focus(mut box: Listbox) {
+    box.focused = true
+    if !box.props.disabled && box.list.highlighted().is_none() { box.start() }
+}
+
+/// The keyboard focus left it.
+pub fn Listbox.blur(mut box: Listbox) {
+    box.focused = false
+    box.list.stop_typing()
+}
+
+/// A key while the listbox has the keyboard focus. Up, Down, Home, End and the page keys move the
+/// highlight, letters jump to a title, Space and Enter choose. With `Extended` moving chooses too,
+/// unless Ctrl or Cmd is down. Shift with a move or Space chooses a range, and Ctrl or Cmd with A
+/// everything, unless only one option can be chosen.
+pub fn Listbox.key(mut box: Listbox, press: Press) -> Reply<Listbox.Event> {
+    if box.props.disabled { return Reply {} }
+    let several = box.props.choosing != .Single
+    let extended = box.props.choosing == .Extended
+    if press.key == Key.Space && press.is_plain() && !press.repeat && box.list.is_typing(press.at) {
+        box.typed(" ", press.at)
+        return Reply { used: true }
+    }
+    if press.text() is .Some(text) {
+        return Reply { events: box.typed(text, press.at), used: true }
+    }
+    if press.alt || press.other { return Reply {} }
+    if press.command && press.key is .Text(letter) {
+        if !several || press.shift || fold(letter) != "a" { return Reply {} }
+        let order = box.order()
+        let changed = box.selection.choose_all(order)
+        return Reply { events: box.changes(changed), used: true }
+    }
+    if press.key == Key.Space || press.key == Key.Enter {
+        // Enter has no use for modifiers, and Ctrl+Space toggles.
+        if !press.is_plain() && (!several || press.key == Key.Enter) { return Reply {} }
+        if press.repeat { return Reply { used: true } }
+        let .Some(item) = box.list.highlighted() else { return Reply { used: true } }
+        return Reply { events: box.choose(item, Modifiers { shift: press.shift, command: press.command }), used: true }
+    }
+    if (press.shift && !several) || (press.command && !extended) { return Reply {} }
+    let from = box.list.highlighted()
+    if (press.shift || !box.props.wrap) && box.at_edge(press.key) { return Reply { used: true } }
+    if !box.list.move_key(Press.new(press.key.clone()), false) { return Reply {} }
+    let .Some(item) = box.list.highlighted() else { return Reply { used: true } }
+    if press.shift {
+        // A range starts at the option the highlight came from when nothing was pressed yet.
+        if from is .Some(start) && !box.selection.has_anchor() { box.start_range(start) }
+        return Reply { events: box.choose(item, Modifiers { shift: true, command: press.command }), used: true }
+    }
+    if extended && !press.command { return Reply { events: box.choose(item, Modifiers {}), used: true } }
+    Reply { used: true }
+}
+
+/// A press on option `item`'s row, with the modifiers held. A disabled option takes none.
+pub fn Listbox.press(mut box: Listbox, item: u64, held: Modifiers) -> Vec<Listbox.Event> {
+    if box.props.disabled || !box.list.shown().is_enabled(item) { return [] }
+    box.list.set_highlight(.Some(item), .Key)
+    box.choose(item, held)
+}
+
+/// Whether the option of `value` is chosen.
+pub fn Listbox.is_chosen(box: Listbox, value: str) -> bool { box.selection.contains(value) }
+
+pub fn Listbox.values(box: Listbox) -> view Vec<str> { box.selection.values() }
+
+/// The rows and the highlight.
+pub fn Listbox.list(box: Listbox) -> view OptionList { box.list }
+
+/// The list told which rows are wholly in view.
+pub fn Listbox.set_in_view(mut box: Listbox, rows: Option<RowSpan>) { box.list.set_in_view(rows) }
+
+/// Where to scroll for the highlighted option, once.
+pub fn Listbox.take_scroll(mut box: Listbox) -> Option<Scroll> { box.list.take_scroll() }
+
+/// Whether to say that nothing is there: no row shows and none is on its way.
+pub fn Listbox.is_empty(box: Listbox) -> bool { box.list.shown().rows.is_empty() && !box.props.loading }
+
+/// Whether screen readers hear that the list is busy.
+pub fn Listbox.is_busy(box: Listbox) -> bool { box.props.loading }
+
+/// Highlights the first chosen option, or else the first.
+priv fn Listbox.start(mut box: Listbox) {
+    let chosen = box.list.first_of(box.selection.values())
+    if chosen.is_some() { box.list.set_highlight(chosen, .Key) } else { box.list.highlight_first() }
+}
+
+/// Letters jump to a title, which `Extended` chooses.
+priv fn Listbox.typed(mut box: Listbox, text: str, at: u64) -> Vec<Listbox.Event> {
+    let was = box.list.highlighted()
+    box.list.type_text(text, at)
+    let now = box.list.highlighted()
+    if box.props.choosing != .Extended || now == was { return [] }
+    let .Some(item) = now else { return [] }
+    box.choose(item, Modifiers {})
+}
+
+priv fn Listbox.choose(mut box: Listbox, item: u64, held: Modifiers) -> Vec<Listbox.Event> {
+    let .Some(value) = box.list.choosable(item) else { return [] }
+    let order = box.order()
+    let changed = box.selection.press(order, value, held)
+    box.changes(changed)
+}
+
+/// Makes option `item` where ranges start, chosen or not.
+priv fn Listbox.start_range(mut box: Listbox, item: u64) {
+    if box.list.choosable(item) is .Some(value) { box.selection.set_anchor(value) }
+}
+
+/// The values a press or a range can choose, from the top.
+priv fn Listbox.order(box: Listbox) -> Vec<str> {
+    [box.list.items()[place.item].value.clone() for place in box.list.shown().enabled]
+}
+
+/// Whether `key` would go past the first or the last option.
+priv fn Listbox.at_edge(box: Listbox, key: Key) -> bool {
+    let .Some(item) = box.list.highlighted() else { return false }
+    let shown = box.list.shown()
+    match key {
+        .Up => shown.step(.None, .First) == Option.Some(item)
+        .Down => shown.step(.None, .Last) == Option.Some(item)
+        _ => false
+    }
+}
+
+priv fn Listbox.changes(box: Listbox, changed: bool) -> Vec<Listbox.Event> {
+    if changed { [.Change(box.selection.values().to_owned())] } else { [] }
+}

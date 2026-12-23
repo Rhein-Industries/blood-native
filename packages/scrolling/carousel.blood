@@ -1,0 +1,329 @@
+// Ported from nsh crates/nsh-base/src/carousel.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Slides shown one place at a time: where each one lies and rests, which one shows, and how they go
+/// around the ends. The platform scrolls the view they are in, and the app owns which one shows.
+///
+/// Offsets here count in reading order from the first slide, unless they are said to be the view's: in
+/// a mirrored one, where the slides run from the right, those count from the other end.
+namespace scrolling
+
+/// A scroll of the user's must go this far to take the next slide instead of the nearest: less is an
+/// unsteady hand, and one notch of a mouse wheel is more.
+priv const NUDGE: f64 = 10.0
+
+/// Slides of one length in a row. In a loop that spans the view and one slide more, the content has
+/// room for three turns, and each slide lies in the turn nearest the middle of the view. Then the ends
+/// meet without a seam. Shorter loops go back across all their slides instead.
+@derive(Copy, Eq) pub struct Slides {
+    pub count: u64 = 0
+    /// How much shows of the row, and the length of a slide.
+    pub viewport: f64 = 0.0
+    pub length: f64 = 0.0
+    pub gap: f64 = 0.0
+    /// Room before the first slide and after the last. Each slide rests as far from the edge as the first.
+    pub pad: f64 = 0.0
+    pub looping: bool = false
+    pub mirrored: bool = false
+}
+
+/// How slides share a view.
+@derive(Copy) pub struct SlideFit {
+    /// So many fill it, `2.5` two of them and half the next.
+    pub per_view: f64 = 1.0
+    pub gap: f64 = 0.0
+    /// How much of the slides beside those shows as well.
+    pub peek: f64 = 0.0
+    pub looping: bool = false
+    pub mirrored: bool = false
+}
+
+pub fn Slides.fitting(viewport: f64, count: u64, fit: SlideFit = SlideFit {}) -> Slides {
+    let shown = fit.per_view.max(1.0)
+    let pad = if fit.peek > 0.0 { fit.peek + fit.gap } else { 0.0 }
+    let length = ((viewport - 2.0 * pad - fit.gap * (shown.ceil() - 1.0)) / shown).max(1.0)
+    Slides { count, viewport, length, gap: fit.gap, pad, looping: fit.looping, mirrored: fit.mirrored }
+}
+
+priv fn at_most(n: u64, most: u64) -> u64 { if n < most { n } else { most } }
+
+/// From the start of a slide to the next one's.
+pub fn Slides.pitch(s: Slides) -> f64 { s.length + s.gap }
+
+/// One turn of a loop.
+pub fn Slides.period(s: Slides) -> f64 { s.count.to_f64() * s.pitch() }
+
+/// Whether the ends meet.
+pub fn Slides.is_seamless(s: Slides) -> bool {
+    s.looping && s.count > 1 && s.viewport > 0.0 && s.period() + 0.5 >= s.viewport + s.length
+}
+
+/// How long the content of the view has to be.
+pub fn Slides.content(s: Slides) -> f64 {
+    if s.count == 0 { 0.0 }
+    else if s.is_seamless() { 3.0 * s.period() + s.viewport }
+    else { 2.0 * s.pad + s.period() - s.gap }
+}
+
+priv fn Slides.max(s: Slides) -> f64 { (s.content() - s.viewport).max(0.0) }
+
+/// The view's offset for one in reading order, and the other way around.
+priv fn Slides.turned(s: Slides, x: f64) -> f64 { if s.mirrored { s.max() - x } else { x } }
+
+/// Where slide `index` rests, in a loop in the middle one of the turns.
+pub fn Slides.rest(s: Slides, index: u64) -> f64 {
+    let at = index.to_f64() * s.pitch()
+    if s.is_seamless() { s.period() + at } else { at.min(s.max()) }
+}
+
+/// The last slide with a place of its own. Those after it cannot come farther and rest with it.
+pub fn Slides.last(s: Slides) -> u64 {
+    if s.count == 0 { return 0 }
+    if s.is_seamless() { return s.count - 1 }
+    at_most(((s.max() - 0.5) / s.pitch()).ceil().max(0.0).to_u64(), s.count - 1)
+}
+
+/// The slide that slide `index` rests with: itself, or the last that has a place.
+pub fn Slides.stop(s: Slides, index: u64) -> u64 { at_most(index, s.last()) }
+
+/// The slide one step from slide `index`, around the ends in a loop. `.None` at an end.
+pub fn Slides.step(s: Slides, index: u64, forward: bool) -> Option<u64> {
+    let last = s.last()
+    let at = at_most(index, last)
+    if last == 0 { .None }
+    else if forward { if at < last { .Some(at + 1) } else if s.looping { .Some(0) } else { .None } }
+    else if at > 0 { .Some(at - 1) }
+    else if s.looping { .Some(last) }
+    else { .None }
+}
+
+/// A place to rest: the slide there, the offset, and which turn of a loop it is in, `0` for the middle one.
+@derive(Copy) pub struct Stop { pub index: u64, pub at: f64, pub turn: i64 }
+
+/// The place number `n` from the start of the content.
+priv fn Slides.place(s: Slides, n: f64) -> Stop {
+    if s.is_seamless() {
+        let k = held(n, 0.0, (3 * s.count).to_f64()).to_u64()
+        Stop { index: k % s.count, at: k.to_f64() * s.pitch(), turn: (k / s.count).to_i64() - 1 }
+    } else {
+        let k = held(n, 0.0, s.last().to_f64()).to_u64()
+        Stop { index: k, at: s.rest(k), turn: 0 }
+    }
+}
+
+/// Where the row comes to rest from `at` after the user scrolled it by `by`: on the next place in that
+/// direction, or on the nearest with `by` too small to tell or `0`.
+pub fn Slides.settle(s: Slides, at: f64, by: f64) -> Stop {
+    let before = s.place((at / s.pitch()).floor())
+    let after = s.place((at / s.pitch()).floor() + 1.0)
+    let nearest = if (at - before.at).abs() <= (after.at - at).abs() { before } else { after }
+    if by.abs() < NUDGE || meets(at, nearest.at) { nearest } else if by > 0.0 { after } else { before }
+}
+
+/// Where slide `index` lies in the content of the view while that is at `offset`, in reading order.
+priv fn Slides.start(s: Slides, index: u64, offset: f64) -> f64 {
+    let own = s.pad + index.to_f64() * s.pitch()
+    if !s.is_seamless() { return own }
+    let period = s.period()
+    let away = offset + s.viewport / 2.0 - (own + period + s.length / 2.0)
+    own + period * (1.0 + held((away / period).round(), -1.0, 1.0))
+}
+
+// Which one shows.
+
+/// The user's choice until the app has answered it.
+@derive(Copy) priv struct Chosen { index: u64, at: f64 }
+
+/// A carousel between two updates.
+pub struct Carousel {
+    pub slides: Slides = Slides {}
+    /// The user stopped slides that move on by themselves.
+    pub paused: bool = false
+    priv settle: Settle = Settle {}
+    /// The slide the view is at, or on its way to.
+    priv shown: u64 = 0
+    priv chosen: Option<Chosen> = .None
+    /// Which way a step was asked for: with two slides either is a neighbour of the other both ways.
+    priv ahead: Option<bool> = .None
+    priv next_at: Option<f64> = .None
+    /// The pointer drags the slides: where it went down and where they were.
+    priv drag: Option<SlideDrag> = .None
+}
+@derive(Copy) priv struct SlideDrag { from: f64, at: f64 }
+
+pub fn Carousel.new() -> Carousel { Carousel {} }
+
+/// What to do after `Carousel.follow`. Offsets are the view's.
+@derive(Copy) pub struct Follow {
+    /// Scroll there at once.
+    pub jump: Option<f64> = .None
+    /// Then ease there.
+    pub ease: Option<f64> = .None
+    /// The user came to rest on this slide. The app may show it by passing it as `index` from now on;
+    /// if it does not, the view goes back.
+    pub chosen: Option<u64> = .None
+    /// Call `follow` again at this time.
+    pub wake: Option<f64> = .None
+}
+
+priv fn Follow.wake_at(mut f: Follow, at: f64) { f.wake = .Some(if f.wake is .Some(t) { t.min(at) } else { at }) }
+
+/// How a view is used.
+@derive(Copy) pub struct Following {
+    /// The user asked for less motion: nothing eases.
+    pub still: bool = false
+    /// Fingers scroll it. They let go where they mean to, and the nearest slide it is.
+    pub touch: bool = false
+}
+
+/// Call it in each update with the slides as they are, the app's `index` and the offset of the view.
+pub fn Carousel.follow(mut c: Carousel, slides: Slides, index: u64, offset: f64, now: f64, how: Following = Following {}) -> Follow {
+    let f = Follow {}
+    if slides.count == 0 || slides.viewport <= 0.0 {
+        c.slides = slides
+        return f
+    }
+    let wanted = at_most(index, slides.count - 1)
+    let known = c.slides == slides
+    c.slides = slides
+    c.settle.follow(offset, now)
+    if c.chosen is .Some(x) { if wanted == x.index || now > x.at || !known { c.chosen = .None } }
+    if !known {
+        // Another size keeps the slide where it was.
+        c.shown = wanted
+        f.jump = c.jump(slides.rest(wanted))
+    } else if c.chosen.is_none() && wanted != c.shown {
+        c.travel(mut f, wanted, now, how)
+    }
+    match if c.drag.is_some() { Settled.Still } else { c.settle.check(now) } {
+        .Still => ()
+        .Moving(at) => f.wake_at(at)
+        .Arrived => f.jump = c.recenter()
+        .Stuck(_) => f.jump = c.jump(slides.rest(c.shown))
+        .User(by) => c.land(mut f, wanted, if how.touch { 0.0 } else if slides.mirrored { -by } else { by }, now, how)
+    }
+    if c.chosen is .Some(x) { f.wake_at(x.at + 1.0) }
+    f
+}
+
+/// Where the view is, in reading order.
+priv fn Carousel.offset(c: Carousel) -> f64 { c.slides.turned(c.settle.at) }
+
+priv fn Carousel.jump(mut c: Carousel, to: f64) -> Option<f64> {
+    let at = c.slides.turned(to)
+    if c.settle.jump_to(at) { .Some(at) } else { .None }
+}
+
+priv fn Carousel.ease(mut c: Carousel, to: f64, now: f64) -> Option<f64> {
+    let at = c.slides.turned(to)
+    c.settle.go(at, now)
+    .Some(at)
+}
+
+/// A row that rests in the first or the last turn moves to the middle one, where it looks the same.
+priv fn Carousel.recenter(mut c: Carousel) -> Option<f64> {
+    let at = c.slides.settle(c.offset(), 0.0)
+    if at.turn == 0 { .None } else { c.jump(at.at - at.turn.to_f64() * c.slides.period()) }
+}
+
+/// The app or a control asked for another slide.
+priv fn Carousel.travel(mut c: Carousel, mut f: Follow, index: u64, now: f64, how: Following) {
+    let s = c.slides
+    let from = c.shown
+    let asked = std.mem.replace(mut c.ahead, .None)
+    c.shown = index
+    c.next_at = .None
+    if how.still {
+        f.jump = c.jump(s.rest(index))
+        return
+    }
+    if !s.is_seamless() {
+        f.ease = c.ease(s.rest(index), now)
+        return
+    }
+    // Over the ends between the last and the first, as they are neighbours.
+    let on = from == s.count - 1 && index == 0 && (s.count > 2 || asked == .Some(true))
+    let back = from == 0 && index == s.count - 1 && (s.count > 2 || asked == .Some(false))
+    let turn = s.settle(c.offset(), 0.0).turn
+    let to: i64 = if on { turn + 1 } else if back { turn - 1 } else { turn }
+    if to > 1 || to < -1 {
+        f.jump = c.jump(c.offset() - turn.to_f64() * s.period())
+        to -= turn
+    }
+    f.ease = c.ease(s.rest(index) + to.to_f64() * s.period(), now)
+}
+
+/// The user's scroll came to rest.
+priv fn Carousel.land(mut c: Carousel, mut f: Follow, wanted: u64, by: f64, now: f64, how: Following) {
+    let s = c.slides
+    let stop = s.settle(c.offset(), by)
+    if meets(stop.at, c.offset()) { f.jump = c.recenter() }
+    else if how.still { f.jump = c.jump(s.rest(stop.index)) }
+    else {
+        f.ease = c.ease(stop.at, now)
+        f.wake_at(now + REST_ASKED)
+    }
+    c.next_at = .None
+    c.shown = wanted
+    if stop.index != s.stop(wanted) {
+        c.shown = stop.index
+        c.chosen = .Some(Chosen { index: stop.index, at: now })
+        f.chosen = .Some(stop.index)
+    }
+}
+
+/// The pointer goes down on the slides at `from`, along them, to drag them where no finger does that.
+pub fn Carousel.press(mut c: Carousel, from: f64) { c.drag = .Some(SlideDrag { from, at: c.settle.at }) }
+
+/// The pointer is at `to` now. Answers where to scroll the view at once.
+pub fn Carousel.drag_to(mut c: Carousel, to: f64) -> Option<f64> {
+    let .Some(d) = c.drag else { return .None }
+    .Some(held(d.at + d.from - to, 0.0, c.slides.max()))
+}
+
+/// The pointer lifted: the next `follow` finds the view at rest.
+pub fn Carousel.release(mut c: Carousel) { c.drag = .None; c.settle.hurry() }
+pub fn Carousel.is_dragged(c: Carousel) -> bool { c.drag.is_some() }
+
+/// The slide that shows: the user's choice, or else the app's.
+pub fn Carousel.index(c: Carousel) -> u64 { c.shown }
+
+/// Whether the user or a step moves the slides.
+pub fn Carousel.is_moving(c: Carousel) -> bool { c.settle.is_moving() }
+
+/// The slide for a control or a key that goes one step, for the app to show. `.None` at an end.
+pub fn Carousel.step(mut c: Carousel, forward: bool) -> Option<u64> {
+    let to = c.slides.step(c.shown, forward)
+    if to.is_some() { c.ahead = .Some(forward) }
+    to
+}
+
+/// Where slide `index` lies in the content of the view now, from the left or the top.
+pub fn Carousel.start_of(c: Carousel, index: u64) -> f64 {
+    let at = c.slides.start(index, c.offset())
+    if c.slides.mirrored { c.slides.content() - at - c.slides.length } else { at }
+}
+
+/// Whether slide `index` is in the view or at most a view away from it. The others need no content.
+pub fn Carousel.is_close(c: Carousel, index: u64) -> bool {
+    let at = c.start_of(index)
+    let view = c.slides.viewport
+    at < c.settle.at + 2.0 * view && at + c.slides.length > c.settle.at - view
+}
+
+/// The slide to show next where they move on by themselves, once it is time: `every` milliseconds after
+/// the last one came to rest. Nothing moves while it is `held`, by the pointer or the focus, or paused.
+pub fn Carousel.play(mut c: Carousel, every: f64, held: bool, now: f64) -> Option<u64> {
+    if every <= 0.0 || held || c.paused || c.is_dragged() || c.is_moving() || c.slides.last() == 0 {
+        c.next_at = .None
+        return .None
+    }
+    let .Some(at) = c.next_at else {
+        c.next_at = .Some(now + every)
+        return .None
+    }
+    if now < at { return .None }
+    c.next_at = .Some(now + every)
+    .Some(c.step(true) ?? 0)
+}
+
+/// When `play` has the next slide.
+pub fn Carousel.plays_at(c: Carousel) -> Option<f64> { c.next_at }

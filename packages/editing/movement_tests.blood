@@ -1,0 +1,309 @@
+// Ported from nsh crates/nsh-base/src/editor/movement.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace editing
+
+/// Rows of at most `wrap` chars (one row per line without), each char 10
+/// wide.
+struct CharRows {
+    rows: Vec<Span>,
+    text: str,
+}
+
+fn CharRows.new(text: str, wrap: Option<u64>) -> CharRows {
+    let rows: Vec<Span> = []
+    let start: u64 = 0
+    for line in text.split("\n") {
+        let end = start + line.len()
+        while true {
+            let cut = if wrap is .Some(most) { start + char_to_byte(text[start..end], most) } else { end }
+            rows.push(Span { start, end: cut })
+            start = cut
+            if cut == end {
+                break
+            }
+        }
+        start = end + 1
+    }
+    CharRows { rows: move rows, text: text.clone() }
+}
+
+impl RowLayout for CharRows {
+    fn row_count(l: Self) -> u64 { l.rows.len() }
+
+    fn locate(l: Self, offset: u64) -> RowPlace {
+        let row = l.rows.count { r => r.start <= offset } - 1
+        RowPlace { row, x: char_len(l.text[l.rows[row].start..offset]).to_f64() * 10.0 }
+    }
+
+    fn offset_at(l: Self, row: u64, x: f64) -> u64 {
+        let range = l.rows[row]
+        let chars = std.num.max((x / 10.0 + 0.5).to_i64(), 0).to_u64()
+        range.start + char_to_byte(l.text[range.start..range.end], chars)
+    }
+
+    fn row_range(l: Self, row: u64) -> Span { l.rows[row] }
+}
+
+priv fn rights(text: str, word_chars: str) -> Vec<u64> {
+    let r = Rope.new(text)
+    let stops: Vec<u64> = []
+    let at: u64 = 0
+    while at < r.len() {
+        at = next_word_end(r, at, word_chars)
+        stops.push(at)
+    }
+    stops
+}
+
+priv fn lefts(text: str, word_chars: str) -> Vec<u64> {
+    let r = Rope.new(text)
+    let stops: Vec<u64> = []
+    let at = r.len()
+    while at > 0 {
+        at = prev_word_start(r, at, word_chars)
+        stops.push(at)
+    }
+    stops
+}
+
+test "clusters at the ends and on an empty text" {
+    let empty = Rope.new("")
+    assert empty.next_cluster(0) == 0
+    assert empty.prev_cluster(0) == 0
+    let r = Rope.new("ab")
+    assert r.next_cluster(2) == 2
+    assert r.next_cluster(99) == 2
+    assert r.prev_cluster(99) == 1
+    // CRLF is one line break once normalized.
+    let crlf = Buffer.new("a\r\nb")
+    assert crlf.text.next_cluster(1) == 2
+    assert crlf.text.prev_cluster(3) == 2
+}
+
+test "forward by words as in VS Code" {
+    assert rights("foo bar  baz", "") == [3, 7, 12]
+    // A single dot before a word goes with it; a run of them stops.
+    assert rights("foo.bar", "") == [3, 7]
+    assert rights("a..b", "") == [1, 3, 4]
+    assert rights("f(x);", "") == [1, 3, 5]
+    // Line ends: the next line's first word.
+    assert rights("ab\n  cd\n", "") == [2, 7, 8]
+    let r = Rope.new("hello world")
+    assert next_word_end(r, 2, "") == 5
+    assert next_word_end(r, 11, "") == 11
+}
+
+test "back by words as in VS Code" {
+    assert lefts("foo bar  baz", "") == [9, 4, 0]
+    assert lefts("foo.bar", "") == [4, 0]
+    assert lefts("f(x);", "") == [3, 2, 0]
+    assert lefts("ab\n  cd", "") == [5, 3, 0]
+    let empty = Rope.new("")
+    assert prev_word_start(empty, 0, "") == 0
+    assert next_word_end(empty, 0, "") == 0
+}
+
+test "a language's word chars, and scripts" {
+    assert rights("$$foo.$$bar", "$") == [4, 9]
+    assert rights("$$foo", "") == [4]
+    // CJK runs apart from Latin words.
+    assert rights("abc中文def", "") == [3, 9, 12]
+    // Tabs are whitespace; emoji with modifiers stay whole.
+    assert rights("\tx 👍🏽 y", "") == [2, 11, 13]
+}
+
+test "what a double click selects" {
+    let r = Rope.new("let foo_bar = (x);\n\nend")
+    assert word_range(r, 5, "") == span(4, 11)
+    // At a word's end, the word before rather than the space.
+    assert word_range(r, 11, "") == span(4, 11)
+    assert word_range(r, 12, "") == span(12, 13)
+    // Between `(` and `x`, the word.
+    assert word_range(r, 15, "") == span(15, 16)
+    assert word_range(r, 16, "") == span(15, 16)
+    assert word_range(r, 17, "") == span(16, 18)
+    assert word_range(r, 19, "") == Span.at(19)
+    assert word_range(r, 23, "") == span(20, 23)
+    let t = Rope.new("é中文👍🏽")
+    assert word_range(t, 0, "") == span(0, 2)
+    assert word_range(t, 2, "") == span(2, 8)
+    assert word_range(t, 8, "") == span(2, 8)
+    assert word_range(t, 16, "") == span(8, 16)
+}
+
+test "where lines start after their indent" {
+    let r = Rope.new("  a\n\t\tb\n   \n")
+    assert first_non_blank(r, 0) == 2
+    assert first_non_blank(r, 1) == 6
+    assert first_non_blank(r, 2) == 11
+    assert first_non_blank(r, 3) == 12
+}
+
+test "Home and End on lines" {
+    let text = "    let x;\nend"
+    let r = Rope.new(text)
+    let rows = CharRows.new(text, .None)
+    assert smart_home(r, rows, 8) == 4
+    assert smart_home(r, rows, 4) == 0
+    assert smart_home(r, rows, 0) == 4
+    assert smart_home(r, rows, 2) == 4
+    assert smart_end(r, rows, 2) == 10
+    assert smart_end(r, rows, 10) == 10
+    assert smart_end(r, rows, 11) == 14
+}
+
+test "Home and End on wrapped rows" {
+    // Rows of 4 chars: "  ab", "cdef", "gh".
+    let text = "  abcdefgh"
+    let r = Rope.new(text)
+    let rows = CharRows.new(text, .Some(4))
+    assert rows.row_count() == 3
+    assert smart_home(r, rows, 6) == 4
+    assert smart_home(r, rows, 4) == 2
+    assert smart_home(r, rows, 9) == 8
+    assert smart_end(r, rows, 5) == 8
+    assert smart_end(r, rows, 9) == 10
+    assert smart_end(r, rows, 10) == 10
+}
+
+priv fn moved(offset: u64, goal: f64) -> Vertical { Vertical { offset, goal } }
+
+test "vertical moves keep their x" {
+    let text = "abcdef\nab\nabcdef"
+    let rows = CharRows.new(text, .None)
+    assert vertical(rows, 5, .None, 1, 16) == moved(9, 50.0)
+    assert vertical(rows, 9, .Some(50.0), 1, 16) == moved(15, 50.0)
+    // Past the ends.
+    assert vertical(rows, 3, .None, -1, 16) == moved(0, 30.0)
+    assert vertical(rows, 12, .None, 5, 16) == moved(16, 20.0)
+    assert vertical(rows, 12, .None, -2, 16) == moved(2, 20.0)
+    // Multibyte: x counts chars, offsets are bytes.
+    let cjk = CharRows.new("中文字\nabc", .None)
+    assert vertical(cjk, 6, .None, -1, 13) == moved(0, 20.0)
+    assert vertical(cjk, 12, .None, -1, 13) == moved(6, 20.0)
+    let empty = CharRows.new("", .None)
+    assert vertical(empty, 0, .None, 1, 0) == moved(0, 0.0)
+    assert vertical(empty, 0, .None, -1, 0) == moved(0, 0.0)
+}
+
+test "vertical moves over wrapped rows" {
+    let rows = CharRows.new("abcdefgh\nxy", .Some(4))
+    assert vertical(rows, 1, .None, 1, 11) == moved(5, 10.0)
+    assert vertical(rows, 5, .None, 1, 11) == moved(10, 10.0)
+    assert vertical(rows, 3, .Some(30.0), 2, 11) == moved(11, 30.0)
+}
+
+const PAIRS: [Brackets; 3] = [
+    Brackets { open: '(', close: ')' },
+    Brackets { open: '[', close: ']' },
+    Brackets { open: '{', close: '}' },
+]
+
+priv fn matched(open: u64, close: u64) -> Option<BracketMatch> { .Some(BracketMatch { open, close }) }
+
+test "matching brackets" {
+    let r = Rope.new("f(a[1], (b)) {\n  x\n}")
+    assert matching_bracket(r, 1, PAIRS) == matched(1, 11)
+    assert matching_bracket(r, 12, PAIRS) == matched(1, 11)
+    assert matching_bracket(r, 11, PAIRS) == matched(1, 11)
+    assert matching_bracket(r, 10, PAIRS) == matched(8, 10)
+    assert matching_bracket(r, 3, PAIRS) == matched(3, 5)
+    assert matching_bracket(r, 13, PAIRS) == matched(13, 19)
+    assert matching_bracket(r, 20, PAIRS) == matched(13, 19)
+    assert matching_bracket(r, 16, PAIRS) is .None
+    assert matching_bracket(Rope.new("((a)"), 0, PAIRS) is .None
+    assert matching_bracket(Rope.new(""), 0, PAIRS) is .None
+    assert matching_bracket(Rope.new("(中)"), 5, PAIRS) == matched(0, 4)
+}
+
+test "a bracket search gives up in the end" {
+    let near = std.text.repeat("x", BRACKET_SCAN_LIMIT - 1)
+    assert matching_bracket(Rope.new("($near)"), 0, PAIRS) == matched(0, BRACKET_SCAN_LIMIT)
+    let far = Rope.new("(${near}x)")
+    assert matching_bracket(far, 0, PAIRS) is .None
+    assert matching_bracket(far, far.len(), PAIRS) is .None
+}
+
+test "brackets around a range" {
+    let r = Rope.new("{ a(b, [c]) d }")
+    assert enclosing_brackets(r, span(8, 9), PAIRS) == matched(7, 9)
+    assert enclosing_brackets(r, span(7, 10), PAIRS) == matched(3, 10)
+    assert enclosing_brackets(r, span(4, 5), PAIRS) == matched(3, 10)
+    assert enclosing_brackets(r, span(2, 12), PAIRS) == matched(0, 14)
+    assert enclosing_brackets(r, span(12, 12), PAIRS) == matched(0, 14)
+    assert enclosing_brackets(r, span(0, 15), PAIRS) is .None
+    // A range reaching past an inner pair's end belongs to the outer one.
+    assert enclosing_brackets(r, span(5, 12), PAIRS) == matched(0, 14)
+    assert enclosing_brackets(Rope.new("()"), span(1, 1), PAIRS) == matched(0, 1)
+    assert enclosing_brackets(Rope.new(""), span(0, 0), PAIRS) is .None
+}
+
+test "whole lines" {
+    let r = Rope.new("a\nbb\nccc")
+    assert lines_range(r, 0, 0) == span(0, 2)
+    assert lines_range(r, 1, 1) == span(2, 5)
+    // The last line, without a line break: the one before it goes.
+    assert lines_range(r, 2, 2) == span(4, 8)
+    assert lines_range(r, 1, 2) == span(1, 8)
+    assert lines_range(r, 0, 2) == span(0, 8)
+    let trailing = Rope.new("a\n")
+    assert lines_range(trailing, 0, 0) == span(0, 2)
+    assert lines_range(trailing, 1, 1) == span(1, 2)
+    assert lines_range(Rope.new(""), 0, 0) == span(0, 0)
+}
+
+priv fn sub_rights(text: str) -> Vec<u64> {
+    let r = Rope.new(text)
+    let stops: Vec<u64> = []
+    let at: u64 = 0
+    while at < r.len() {
+        at = next_subword_end(r, at, "")
+        stops.push(at)
+    }
+    stops
+}
+
+priv fn sub_lefts(text: str) -> Vec<u64> {
+    let r = Rope.new(text)
+    let stops: Vec<u64> = []
+    let at = r.len()
+    while at > 0 {
+        at = prev_subword_start(r, at, "")
+        stops.push(at)
+    }
+    stops
+}
+
+test "parts of camel and snake case words" {
+    assert sub_rights("fooBar_baz") == [3, 6, 10]
+    assert sub_lefts("fooBar_baz") == [7, 3, 0]
+    assert sub_rights("HTMLParser") == [4, 10]
+    assert sub_rights("__init__") == [6, 8]
+    assert sub_rights("get2Fast") == [4, 8]
+    // Spaces are passed into the next word's first part; punctuation moves as by words.
+    assert sub_rights("a  fooBar") == [1, 6, 9]
+    assert sub_lefts("fooBar  x") == [8, 3, 0]
+    assert sub_rights("f(x)") == [1, 3, 4]
+    // Multibyte letters keep their case rules.
+    assert sub_rights("éÉé") == [2, 6]
+    let empty = Rope.new("")
+    assert next_subword_end(empty, 0, "") == 0
+    assert prev_subword_start(empty, 0, "") == 0
+}
+
+test "paragraphs end at blank lines" {
+    // Lines: 0 "a", 1 "b", 2 "", 3 "  ", 4 "c", 5 "", 6 "d".
+    let r = Rope.new("a\nb\n\n  \nc\n\nd")
+    assert next_paragraph(r, 0) == r.line_start(2)
+    assert next_paragraph(r, r.line_start(2)) == r.line_start(5)
+    assert next_paragraph(r, r.line_start(3)) == r.line_start(5)
+    assert next_paragraph(r, r.line_start(5)) == r.len()
+    assert next_paragraph(r, r.len()) == r.len()
+    assert prev_paragraph(r, r.len()) == r.line_start(5)
+    assert prev_paragraph(r, r.line_start(5)) == r.line_start(3)
+    assert prev_paragraph(r, r.line_start(4)) == r.line_start(3)
+    assert prev_paragraph(r, r.line_start(3)) == 0
+    assert prev_paragraph(r, 1) == 0
+    let empty = Rope.new("")
+    assert next_paragraph(empty, 0) == 0
+    assert prev_paragraph(empty, 0) == 0
+}

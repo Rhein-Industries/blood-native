@@ -1,0 +1,934 @@
+// Ported from nsh crates/nsh-core/src/text_edit.rs and
+// crates/gpui/nsh-platform-gpui/src/text_input.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// The model of a text field: what an app keeps in its state for one. Input
+// goes in as plain data (`key`, `press`, `drag`, `commit`, `compose`), what
+// it did comes back as a `Reply`; the field draws nothing and reads no
+// clipboard. Undo keeps the edits made, not copies of the text as in nsh.
+namespace editing
+
+/// The undo steps a field keeps.
+const FIELD_UNDO_STEPS: u64 = 200
+
+/// What stands for each char of a password.
+const BULLET: str = "•"
+
+/// What the return key does.
+@derive(Copy, Eq, Show)
+enum Submit {
+    /// Submits and keeps the focus.
+    Keep,
+    /// Submits and leaves the field.
+    Leave,
+    /// Breaks the line; submits and leaves a field of one line.
+    Newline,
+}
+
+struct FieldOptions {
+    editable: bool = true,
+    /// Whether the text may have line breaks.
+    multiline: bool = false,
+    /// A password: shown as bullets, never copied out, and its memory
+    /// zeroed as edits let go of it.
+    secure: bool = false,
+    /// The most chars (Unicode scalar values) typing and pasting may reach.
+    max_length: Option<u64> = .None,
+    accept: Accept = .Any,
+    /// Without one, return breaks the line in a field of several lines, and
+    /// submits and leaves one of a single line.
+    submit: Option<Submit> = .None,
+    select_text_on_focus: bool = false,
+    /// The rows Page Up and Page Down move by: those that fit the field.
+    page_rows: u64 = 10,
+}
+
+/// What an input method is composing, not in the text yet.
+@derive(Eq, Show)
+struct Composition {
+    text: str,
+    /// Its caret, in bytes of `text`.
+    cursor: u64,
+    /// The clause being converted, drawn with a thicker underline.
+    target: Option<Span> = .None,
+}
+
+/// What an offset of the shown text counts: bytes for a layout of Blood's,
+/// UTF-16 units for the platforms' input methods and accessibility.
+@derive(Copy, Eq, Show)
+enum Shown { Bytes, Utf16 }
+
+/// What the host does after an input.
+@derive(Eq, Show)
+enum Ask {
+    Nothing,
+    /// Put the text on the clipboard.
+    Copy(str),
+    /// Read the clipboard and call `Field.paste` with its text.
+    Paste,
+    /// The return key submitted the text; `leave` when the field is to lose
+    /// the focus.
+    Submit { leave: bool },
+}
+
+/// What an input did to a field.
+@derive(Eq, Show)
+struct Reply {
+    /// The key was the field's: nothing else is to act on it.
+    handled: bool = false,
+    /// The text changed.
+    edited: bool = false,
+    /// The caret or the selection moved.
+    moved: bool = false,
+    /// The key to tell a key listener: "Backspace", "Enter", "Escape" or the
+    /// text typed; empty for none.
+    pressed: str = "",
+    ask: Ask = .Nothing,
+}
+
+/// One edit to undo: at `at`, `old` became `new`.
+@derive(Default)
+priv struct FieldEdit {
+    at: u64,
+    old: str,
+    new: str,
+    before: Selection,
+    after: Selection,
+}
+
+impl std.Default for Selection {
+    fn default() -> Self { Selection {} }
+}
+
+/// How a drag goes on from the press that started it.
+@derive(Copy, Eq, Show)
+priv enum Drag {
+    None,
+    /// The press selected all by focusing the field; moving off it selects
+    /// from there.
+    All(u64),
+    Char,
+    Word(Span),
+    Line(Span),
+}
+
+struct Field {
+    options: FieldOptions = FieldOptions {},
+    /// Read it freely; change it only through the functions below.
+    text: str = "",
+    selection: Selection = Selection {},
+    composition: Option<Composition> = .None,
+    focused: bool = false,
+    /// The text the last kill took, for `Yank`. A host with several fields
+    /// carries it from one to the next.
+    killed: str = "",
+    priv drag: Drag = .None,
+    priv undo_steps: Vec<FieldEdit> = [],
+    priv redo_steps: Vec<FieldEdit> = [],
+    /// What the last edit was, for the next to join; None once the caret
+    /// moved.
+    priv last: Option<EditKind> = .None,
+    priv now_ms: Option<f64> = .None,
+    priv edited_ms: Option<f64> = .None,
+}
+
+/// A field with `text`, its caret at the end.
+fn Field.new(text: str, move options: FieldOptions) -> Field {
+    Field { options: move options, text: text.clone(), selection: Selection.caret(text.len()) }
+}
+
+// ---- The text and the selection ----
+
+/// The caret: the end of the selection that moves.
+fn Field.caret(f: Field) -> u64 { f.selection.head }
+
+fn Field.has_selection(f: Field) -> bool { !f.selection.is_empty() }
+
+fn Field.selected(f: Field) -> view str from { f } {
+    let range = f.selection.range()
+    f.text[range.start..range.end]
+}
+
+/// The selection as platforms count it. A caret where the composition's is
+/// while one is composed.
+fn Field.selection_utf16(f: Field) -> Span {
+    if f.is_composing() {
+        return Span.at(f.shown_caret(.Utf16))
+    }
+    let range = f.selection.range()
+    Span { start: byte_to_utf16(f.text, range.start), end: byte_to_utf16(f.text, range.end) }
+}
+
+/// Replaces the text from outside, without history. The caret stays where it
+/// was, or at the end if it was there.
+fn Field.set_text(mut f: Field, text: str) {
+    let at_end = f.selection.head >= f.text.len()
+    let caret = if at_end { text.len() } else { floor_offset(text, f.selection.head) }
+    put_text(mut f, text.clone())
+    f.selection = Selection.caret(caret)
+    // The old history would bring back text this replaced.
+    forget_edits(mut f.undo_steps)
+    forget_edits(mut f.redo_steps)
+    f.last = .None
+    f.composition = .None
+    f.drag = .None
+}
+
+/// Selects from `anchor` to `head`, moved into the text and out of any char.
+fn Field.select(mut f: Field, anchor: u64, head: u64) {
+    let next = Selection { anchor: floor_offset(f.text, anchor), head: floor_offset(f.text, head) }
+    if next.anchor != f.selection.anchor || next.head != f.selection.head {
+        f.last = .None
+    }
+    f.selection = next
+}
+
+/// Selects UTF-16 positions of the shown text, as a platform's input method
+/// asks; not while one composes.
+fn Field.select_utf16(mut f: Field, range: Span) -> Reply {
+    let before = f.selection
+    if !f.is_composing() {
+        let at = f.text_range(range)
+        f.select(at.start, at.end)
+    }
+    Reply { moved: !same_place(before, f.selection) }
+}
+
+fn Field.select_all(mut f: Field) {
+    let len = f.text.len()
+    f.select(0, len)
+}
+
+/// Moves the caret to `to`; with `extend`, selecting up to there.
+fn Field.move_to(mut f: Field, to: u64, extend: bool) {
+    let anchor = if extend { f.selection.anchor } else { to }
+    f.select(anchor, to)
+}
+
+/// The offset a `unit` away from `at`.
+fn Field.boundary(f: Field, at: u64, unit: Unit, way: Way) -> u64 {
+    let forward = way == .Forward
+    match unit {
+        .Char => if forward { next_cluster(f.text, at) } else { prev_cluster(f.text, at) },
+        .Word => if forward { word_right(f.text, at) } else { word_left(f.text, at) },
+        .PlainWord => far_edge(f.text, at, forward, false),
+        .Spaced => far_edge(f.text, at, forward, true),
+    }
+}
+
+/// From `at` over what is no word, then over the word: letters and digits,
+/// or anything but spaces.
+priv fn far_edge(text: str, at: u64, forward: bool, spaced: bool) -> u64 {
+    let i = at
+    for inside in [false, true] {
+        loop {
+            let next = if forward { next_cluster(text, i) } else { prev_cluster(text, i) }
+            if next == i {
+                break
+            }
+            let c = std.text.scalar_at(text, std.num.min(i, next))
+            let wordy = if spaced { !is_space(c) } else { std.text.is_alphanumeric(std.text.Char(c)) }
+            if wordy != inside {
+                break
+            }
+            i = next
+        }
+    }
+    i
+}
+
+/// Moves the caret by a `unit`. Without `extend`, a step of a char ends a
+/// selection at its end in that direction instead.
+fn Field.step(mut f: Field, unit: Unit, way: Way, extend: bool) {
+    let range = f.selection.range()
+    if !extend && !range.is_empty() && unit == .Char {
+        let to = if way == .Forward { range.end } else { range.start }
+        f.select(to, to)
+        return
+    }
+    let to = f.boundary(f.selection.head, unit, way)
+    f.move_to(to, extend)
+}
+
+// ---- Editing ----
+
+/// The time of the input that comes next, in milliseconds of any clock that
+/// runs forward: edits a pause apart are undone apart. `key` tells it by
+/// itself; tell it before the others.
+fn Field.tick(mut f: Field, now_ms: f64) {
+    f.now_ms = .Some(now_ms)
+    if f.edited_ms is .Some(last) && now_ms - last >= UNDO_PAUSE_MS {
+        f.last = .None
+    }
+}
+
+/// Puts `text` in place of the selection, clipped to what `max_length`
+/// leaves room for (see `clip_chars`). Gives what went in; None when nothing
+/// changed. It asks neither `editable` nor `accept`: `commit` and `paste` do.
+fn Field.insert(mut f: Field, text: str) -> Option<str> {
+    let range = f.selection.range()
+    let room = if f.options.max_length is .Some(most) {
+        let kept = char_len(f.text) - char_len(f.selected())
+        if most > kept { most - kept } else { 0 }
+    } else {
+        text.len()
+    }
+    let fit = clip_chars(text, room).to_owned()
+    if fit.is_empty() && range.is_empty() {
+        return .None
+    }
+    // A run of typing is one step to undo; a paste or a replaced selection its own.
+    let typed = range.is_empty() && fit != "\n" && next_cluster(fit, 0) == fit.len()
+    replace_range(mut f, range, fit, if typed { .Typing } else { .Other })
+    .Some(move fit)
+}
+
+/// Deletes the selection, or a `unit` from the caret. Backspace takes one
+/// code point, so an accent typed after its letter goes alone. False when
+/// there was nothing to delete.
+fn Field.delete(mut f: Field, unit: Unit, way: Way) -> bool {
+    let range = f.selection.range()
+    let empty = range.is_empty()
+    if empty {
+        let at = f.selection.head
+        let to = if unit == .Char && way == .Back { backspace_start(f.text, at) } else { f.boundary(at, unit, way) }
+        range = Span { start: std.num.min(at, to), end: std.num.max(at, to) }
+    }
+    if range.is_empty() {
+        return false
+    }
+    replace_range(mut f, range, "", if empty && unit == .Char { .Deleting } else { .Other })
+    true
+}
+
+/// Where Backspace at `at` deletes from: a code point back, `\r\n` whole.
+priv fn backspace_start(text: str, at: u64) -> u64 {
+    let start = prev_char(text, at)
+    if start > 0 && text.byte(start) == '\n' && text.byte(start - 1) == '\r' { start - 1 } else { start }
+}
+
+/// The text of `range` becomes `with`, the caret after it, as a step to undo
+/// or a part of the last one.
+priv fn replace_range(mut f: Field, range: Span, with: str, kind: EditKind) {
+    let before = f.selection
+    let old = f.text[range.start..range.end].clone()
+    let next = std.text.with_capacity(f.text.len() - range.len() + with.len())
+    next.push(f.text[0..range.start])
+    next.push(with)
+    next.push(f.text[range.end..])
+    put_text(mut f, move next)
+    f.selection = Selection.caret(range.start + with.len())
+    let after = f.selection
+    forget_edits(mut f.redo_steps)
+    let joins = kind != .Other && f.last == .Some(kind)
+    f.last = .Some(kind)
+    f.edited_ms = f.now_ms
+    let count = f.undo_steps.len()
+    if joins && count > 0 {
+        let step = std.mem.take(mut f.undo_steps[count - 1])
+        if kind == .Typing {
+            step.new.push(with)
+        } else if range.start < step.at {
+            step.at = range.start
+            step.old = "$old${step.old}"
+        } else {
+            step.old.push(old)
+        }
+        step.after = after
+        f.undo_steps[count - 1] = move step
+        return
+    }
+    f.undo_steps.push(FieldEdit { at: range.start, old: move old, new: with.clone(), before, after })
+    if f.undo_steps.len() > FIELD_UNDO_STEPS && f.undo_steps.try_remove(0) is .Some(oldest) {
+        forget_edit(move oldest)
+    }
+}
+
+/// The text becomes `next`; a password's old text is zeroed.
+priv fn put_text(mut f: Field, move next: str) {
+    if f.options.secure {
+        std.text.zeroize(mut f.text)
+    }
+    f.text = move next
+}
+
+priv fn forget_edit(move e: FieldEdit) {
+    std.text.zeroize(mut e.old)
+    std.text.zeroize(mut e.new)
+}
+
+priv fn forget_edits(mut edits: Vec<FieldEdit>) {
+    let taken = std.mem.take(mut edits)
+    for e in move taken {
+        forget_edit(move e)
+    }
+}
+
+/// Zeroes what the field holds of its text, its history included, as far as
+/// Blood lets a program reach its own memory. Call it before letting go of a
+/// password field: nothing runs by itself when a value ends.
+fn Field.wipe(mut f: Field) {
+    std.text.zeroize(mut f.text)
+    std.text.zeroize(mut f.killed)
+    forget_edits(mut f.undo_steps)
+    forget_edits(mut f.redo_steps)
+    f.composition = .None
+    f.selection = Selection {}
+    f.last = .None
+}
+
+fn Field.can_undo(f: Field) -> bool { !f.undo_steps.is_empty() }
+
+fn Field.can_redo(f: Field) -> bool { !f.redo_steps.is_empty() }
+
+/// Undoes the last step; false without one.
+fn Field.undo(mut f: Field) -> bool {
+    let .Some(step) = f.undo_steps.try_pop() else { return false }
+    swap_back(mut f, step.at, step.new.len(), step.old, step.before)
+    f.redo_steps.push(move step)
+    true
+}
+
+/// Redoes the last step undone; false without one.
+fn Field.redo(mut f: Field) -> bool {
+    let .Some(step) = f.redo_steps.try_pop() else { return false }
+    swap_back(mut f, step.at, step.old.len(), step.new, step.after)
+    f.undo_steps.push(move step)
+    true
+}
+
+priv fn swap_back(mut f: Field, at: u64, len: u64, with: str, selection: Selection) {
+    let next = "${f.text[0..at]}$with${f.text[at + len..]}"
+    put_text(mut f, move next)
+    f.selection = Selection { anchor: selection.anchor, head: selection.head }
+    f.last = .None
+}
+
+/// Pastes `text`: its line breaks as the field takes them, and what the
+/// field does not accept left out.
+fn Field.paste(mut f: Field, text: str) -> Reply {
+    if !f.options.editable {
+        return Reply {}
+    }
+    let clean = filtered(pasted(text, f.options.multiline), f.options.accept, true)
+    if clean.is_empty() {
+        return Reply {}
+    }
+    let edited = f.insert(clean) is .Some(_)
+    Reply { edited, moved: edited }
+}
+
+// ---- Input methods and typing ----
+
+/// Text typed, or committed by an input method: it goes in place of what is
+/// composed, else of `range` (UTF-16 positions of the shown text) or the
+/// selection. The return key is not text: `key` handles it.
+fn Field.commit(mut f: Field, text: str, range: Option<Span>) -> Reply {
+    let before = f.selection
+    let composed = f.composition is .Some(_)
+    f.composition = .None
+    if !f.options.editable {
+        return Reply {}
+    }
+    if range is .Some(at) && !composed {
+        let to = f.text_range(at)
+        f.select(to.start, to.end)
+    }
+    let clean = filtered(text, f.options.accept, false)
+    let typed: Option<str> = if clean.is_empty() { .None } else { f.insert(clean) }
+    let edited = typed is .Some(_)
+    Reply { handled: true, edited, moved: !same_place(before, f.selection), pressed: typed ?? "" }
+}
+
+/// An input method shows `text` before it is in the text. `selected` is what
+/// it selects in `text` (UTF-16): its end is the caret, and a range in it
+/// the clause being converted. A new composition first takes the place of
+/// `range` (UTF-16 positions of the shown text) or of the selection. Empty
+/// text ends the composition.
+fn Field.compose(mut f: Field, text: str, selected: Option<Span>, range: Option<Span>) -> Reply {
+    if !f.options.editable {
+        return Reply {}
+    }
+    let before = f.selection
+    let edited = false
+    if f.composition is .None && !text.is_empty() {
+        if range is .Some(at) {
+            let to = f.text_range(at)
+            f.select(to.start, to.end)
+        }
+        if f.has_selection() {
+            edited = f.delete(.Char, .Back)
+        }
+    }
+    f.composition = if text.is_empty() {
+        .None
+    } else if selected is .Some(s) {
+        let clause = Span { start: utf16_to_byte(text, s.start), end: utf16_to_byte(text, s.end) }
+        .Some(Composition {
+            text: text.clone(),
+            cursor: clause.end,
+            target: if clause.is_empty() { .None } else { .Some(clause) },
+        })
+    } else {
+        .Some(Composition { text: text.clone(), cursor: text.len() })
+    }
+    Reply { handled: true, edited, moved: !same_place(before, f.selection) }
+}
+
+/// Ends the composition, keeping what it composed as if typed.
+fn Field.finish_composing(mut f: Field) -> Reply {
+    let composed = std.mem.replace(mut f.composition, .None)
+    let .Some(c) = composed else { return Reply {} }
+    f.commit(c.text, .None)
+}
+
+/// Whether an input method is composing.
+fn Field.is_composing(f: Field) -> bool { if f.composition is .Some(c) { !c.text.is_empty() } else { false } }
+
+// ---- What is shown ----
+
+/// The text to draw: with the composition at the caret, and a bullet for
+/// each char of a password.
+fn Field.display(f: Field) -> str {
+    let at = f.selection.head
+    let composed: view str = if f.composition is .Some(c) { c.text } else { "" }
+    if f.options.secure {
+        return std.text.repeat(BULLET, char_len(f.text) + char_len(composed))
+    }
+    "${f.text[0..at]}$composed${f.text[at..]}"
+}
+
+/// The length of `text` as it is shown.
+priv fn Field.shown_len(f: Field, text: str, unit: Shown) -> u64 {
+    if f.options.secure {
+        char_len(text) * if unit == .Bytes { BULLET.len() } else { 1 }
+    } else if unit == .Bytes {
+        text.len()
+    } else {
+        utf16_len(text)
+    }
+}
+
+/// Where text offset `at` is in the shown text.
+fn Field.to_shown(f: Field, at: u64, unit: Shown) -> u64 {
+    let before: view str = f.text[0..std.num.min(at, f.text.len())]
+    let shown = f.shown_len(before, unit)
+    if f.composition is .Some(c) && at > f.selection.head { shown + f.shown_len(c.text, unit) } else { shown }
+}
+
+/// The text offset of offset `at` of the shown text; one in the composition
+/// is the caret.
+fn Field.from_shown(f: Field, at: u64, unit: Shown) -> u64 {
+    let left = at
+    if f.composition is .Some(c) {
+        let start = f.to_shown(f.selection.head, unit)
+        let len = f.shown_len(c.text, unit)
+        if left >= start + len {
+            left -= len
+        } else if left > start {
+            return f.selection.head
+        }
+    }
+    if f.options.secure {
+        char_to_byte(f.text, if unit == .Bytes { left / BULLET.len() } else { left })
+    } else if unit == .Bytes {
+        floor_offset(f.text, left)
+    } else {
+        utf16_to_byte(f.text, left)
+    }
+}
+
+/// Where the caret is in the shown text: in the composition while there is
+/// one.
+fn Field.shown_caret(f: Field, unit: Shown) -> u64 {
+    let base = f.to_shown(f.selection.head, unit)
+    let .Some(c) = f.composition else { return base }
+    let before: view str = c.text[0..floor_offset(c.text, c.cursor)]
+    base + f.shown_len(before, unit)
+}
+
+/// The selection in the shown text, to fill behind it.
+fn Field.shown_selection(f: Field, unit: Shown) -> Span {
+    let range = f.selection.range()
+    Span { start: f.to_shown(range.start, unit), end: f.to_shown(range.end, unit) }
+}
+
+/// What is composed, in the shown text: what to underline, and what a
+/// platform calls the marked text.
+fn Field.shown_composition(f: Field, unit: Shown) -> Option<Span> {
+    let .Some(c) = f.composition else { return .None }
+    let start = f.to_shown(f.selection.head, unit)
+    if c.text.is_empty() { .None } else { .Some(Span { start, end: start + f.shown_len(c.text, unit) }) }
+}
+
+/// The clause being converted, in the shown text.
+fn Field.shown_target(f: Field, unit: Shown) -> Option<Span> {
+    let .Some(c) = f.composition else { return .None }
+    let .Some(target) = c.target else { return .None }
+    let base = f.to_shown(f.selection.head, unit)
+    let before: view str = c.text[0..target.start]
+    let clause: view str = c.text[target.start..target.end]
+    let start = base + f.shown_len(before, unit)
+    .Some(Span { start, end: start + f.shown_len(clause, unit) })
+}
+
+/// The shown text of a range of UTF-16 positions, for an input method; none
+/// of a password.
+fn Field.text_for_range(f: Field, range: Span) -> Option<str> {
+    if f.options.secure {
+        return .None
+    }
+    let shown = f.display()
+    let start = utf16_to_byte(shown, range.start)
+    .Some(shown[start..std.num.max(start, utf16_to_byte(shown, range.end))].clone())
+}
+
+/// The text offsets of a range of UTF-16 positions of the shown text.
+priv fn Field.text_range(f: Field, range: Span) -> Span {
+    let a = f.from_shown(range.start, .Utf16)
+    let b = f.from_shown(range.end, .Utf16)
+    Span { start: std.num.min(a, b), end: std.num.max(a, b) }
+}
+
+priv fn same_place(a: Selection, b: Selection) -> bool { a.anchor == b.anchor && a.head == b.head }
+
+// ---- Keys ----
+
+/// Whether a focused field leaves `stroke` to the views around it: function
+/// keys always, Tab and Shift+Tab when it is single-line. Not while an input
+/// method composes; None is a key no stroke names.
+fn Field.passes(f: Field, stroke: Option<Stroke>) -> bool {
+    let .Some(s) = stroke else { return false }
+    if f.is_composing() {
+        return false
+    }
+    match s.key {
+        .F(_) => true,
+        .Tab => !f.options.multiline && !s.mods.ctrl && !s.mods.alt && !s.mods.cmd,
+        _ => false,
+    }
+}
+
+/// A key went down. `rows` is the layout of the shown text (`display`), as
+/// drawn last. Keys are the input method's while one composes. A key that
+/// types is not handled here: its text comes through `commit`.
+fn Field.key<L: RowLayout>(mut f: Field, press: KeyPress, platform: Platform, rows: L) -> Reply {
+    if f.is_composing() {
+        return Reply {}
+    }
+    f.tick(press.now_ms)
+    let .Some(action) = field_action(press, platform, f.options.multiline) else { return Reply {} }
+    if action == .Escape && press.repeat {
+        return Reply {}
+    }
+    f.run(action, rows)
+}
+
+/// Does `action`, as a key or a menu asks.
+fn Field.run<L: RowLayout>(mut f: Field, action: FieldAction, rows: L) -> Reply {
+    let before = f.selection
+    let reply = f.act(action, rows)
+    reply.moved = !same_place(before, f.selection)
+    // Only a run of vertical moves keeps its x.
+    if !(action is .Vertical { .. } | .Page { .. }) {
+        f.selection.goal = .None
+    }
+    reply
+}
+
+priv fn Field.act<L: RowLayout>(mut f: Field, action: FieldAction, rows: L) -> Reply {
+    let done = Reply { handled: true }
+    match action {
+        .Step { unit, way, select } => f.step(unit, way, select),
+        .RowEdge { end, select } => {
+            let row = rows.row_range(rows.locate(f.shown_caret(.Bytes)).row)
+            let to = f.from_shown(if end { row.end } else { row.start }, .Bytes)
+            f.move_to(to, select)
+        },
+        .LineEdge { end, select } => {
+            let line = line_at(f.text, f.selection.head)
+            f.move_to(if end { line.end } else { line.start }, select)
+        },
+        .TextEdge { end, select } => {
+            let to = if end { f.text.len() } else { 0 }
+            f.move_to(to, select)
+        },
+        .Vertical { down, select } => move_rows(mut f, if down { 1 } else { -1 }, select, rows),
+        .Page { down, select } => {
+            let page = std.num.max(f.options.page_rows, 1).to_i64()
+            let row = rows.locate(vertical_origin(f, down, select)).row
+            let by = rows.paged(row, if down { page } else { -page }) - row.to_i64()
+            move_rows(mut f, by, select, rows)
+        },
+        .Delete { unit, way } => return f.erase(unit, way),
+        .DeleteLine { way } => {
+            if f.options.editable && !f.has_selection() {
+                f.move_to(line_end_from(f, way), true)
+            }
+            return f.erase(.Char, way)
+        },
+        .Kill { unit, way } => {
+            let to = f.boundary(f.selection.head, unit, way)
+            return f.kill(to)
+        },
+        .KillLine { way } => {
+            let to = line_end_from(f, way)
+            // At the line's end, the line break.
+            return f.kill(if way == .Forward && to == f.selection.head { next_cluster(f.text, to) } else { to })
+        },
+        .Yank => done.edited = f.options.editable && f.insert(f.killed.clone()) is .Some(_),
+        .Transpose => done.edited = f.options.editable && f.transpose(),
+        .SelectAll => f.select_all(),
+        .Copy => {
+            if f.options.secure || !f.has_selection() {
+                return Reply {}
+            }
+            done.ask = .Copy(f.selected().to_owned())
+        },
+        .Cut => {
+            if f.options.editable && !f.options.secure && f.has_selection() {
+                done.ask = .Copy(f.selected().to_owned())
+                done.edited = f.delete(.Char, .Back)
+                done.pressed = "Backspace"
+            }
+        },
+        .Paste => {
+            if f.options.editable {
+                done.ask = .Paste
+            }
+        },
+        .Undo => done.edited = f.options.editable && f.undo(),
+        .Redo => done.edited = f.options.editable && f.redo(),
+        .Enter { newline } => return f.enter(newline),
+        // The field has no use for it: whoever is around it may.
+        .Escape => return Reply { pressed: "Escape" },
+    }
+    done
+}
+
+/// The caret's line end or start.
+priv fn line_end_from(f: Field, way: Way) -> u64 {
+    let line = line_at(f.text, f.selection.head)
+    if way == .Forward { line.end } else { line.start }
+}
+
+/// Where a vertical move starts in the shown text: the caret, or the end of
+/// the selection it leaves on that side.
+priv fn vertical_origin(f: Field, down: bool, select: bool) -> u64 {
+    if select || !f.has_selection() {
+        return f.shown_caret(.Bytes)
+    }
+    let range = f.selection.range()
+    f.to_shown(if down { range.end } else { range.start }, .Bytes)
+}
+
+priv fn move_rows<L: RowLayout>(mut f: Field, by: i64, select: bool, rows: L) {
+    let from = vertical_origin(f, by > 0, select)
+    let len = f.to_shown(f.text.len(), .Bytes)
+    let to = vertical(rows, from, f.selection.goal, by, len)
+    f.move_to(f.from_shown(to.offset, .Bytes), select)
+    f.selection.goal = .Some(to.goal)
+}
+
+/// Backspace and Delete. An empty field tells them too, so an app can remove
+/// what is before it.
+priv fn Field.erase(mut f: Field, unit: Unit, way: Way) -> Reply {
+    if !f.options.editable {
+        return Reply { handled: true }
+    }
+    let empty = f.text.is_empty()
+    let edited = f.delete(unit, way)
+    Reply { handled: true, edited, pressed: if edited || empty { "Backspace" } else { "" } }
+}
+
+/// Deletes the selection, or up to `to`, keeping it for `Yank`; a password
+/// is deleted without keeping it.
+priv fn Field.kill(mut f: Field, to: u64) -> Reply {
+    if !f.options.editable {
+        return Reply { handled: true }
+    }
+    if !f.has_selection() {
+        f.move_to(to, true)
+    }
+    if f.has_selection() && !f.options.secure {
+        f.killed = f.selected().to_owned()
+    }
+    Reply { handled: true, edited: f.delete(.Char, .Back) }
+}
+
+/// Swaps the clusters around the caret, or at the text's end the last two,
+/// and goes past them.
+priv fn Field.transpose(mut f: Field) -> bool {
+    let caret = f.selection.head
+    if f.has_selection() || caret == 0 {
+        return false
+    }
+    let middle = if caret == f.text.len() { prev_cluster(f.text, caret) } else { caret }
+    let start = prev_cluster(f.text, middle)
+    let end = next_cluster(f.text, middle)
+    let left = f.text[start..middle].clone()
+    let right = f.text[middle..end].clone()
+    if left.is_empty() || right.is_empty() || left.contains("\n") || right.contains("\n") {
+        return false
+    }
+    replace_range(mut f, Span { start, end }, "$right$left", .Other)
+    true
+}
+
+/// What return does in a field: None breaks the line, else it submits.
+fn FieldOptions.on_return(o: FieldOptions, newline: bool) -> Option<Submit> {
+    let submit = o.submit ?? if o.multiline { .Newline } else { .Leave }
+    if o.multiline && (newline || submit == .Newline) {
+        .None
+    } else if submit == .Keep {
+        .Some(.Keep)
+    } else {
+        .Some(.Leave)
+    }
+}
+
+priv fn Field.enter(mut f: Field, newline: bool) -> Reply {
+    if f.options.on_return(newline) is .Some(submit) {
+        return Reply { handled: true, pressed: "Enter", ask: .Submit { leave: submit == .Leave } }
+    }
+    if !f.options.editable {
+        return Reply { handled: true }
+    }
+    let edited = f.insert("\n") is .Some(_)
+    Reply { handled: true, edited, pressed: if edited { "Enter" } else { "" } }
+}
+
+// ---- The pointer and the focus ----
+
+/// A press in a field.
+@derive(Copy, Show)
+struct Press {
+    /// The text offset under it: `from_shown` of what the layout hit.
+    at: u64,
+    /// Which click of a series it is (see `Clicks`).
+    clicks: u64 = 1,
+    /// Whether Shift is held: the selection reaches to the press.
+    extend: bool = false,
+    /// The word at `at`, from the platform's dictionary (`word_at_with`);
+    /// None lets the field find it.
+    word: Option<Span> = .None,
+}
+
+/// A press: one click moves the caret, two select a word, three the line (or
+/// everything in a field of one line). A password has no words to tell.
+fn Field.press(mut f: Field, p: Press) -> Reply {
+    let start = f.selection
+    let composed = if f.focused { f.finish_composing() } else { Reply {} }
+    let keeps_all = !f.focused && p.clicks <= 1 && !p.extend && f.options.select_text_on_focus
+    let kept = f.selection
+    f.focus()
+    if p.extend {
+        // Extending starts from what was selected before the focus.
+        f.selection = kept
+    }
+    let at = floor_offset(f.text, p.at)
+    if p.clicks <= 1 {
+        if keeps_all {
+            f.drag = .All(at)
+        } else {
+            f.move_to(at, p.extend)
+            f.drag = .Char
+        }
+    } else if p.clicks == 2 && !f.options.secure {
+        let word = p.word ?? word_at(f.text, at)
+        f.select(word.start, word.end)
+        f.drag = .Word(word)
+    } else {
+        let line = f.line_around(at)
+        f.select(line.start, line.end)
+        f.drag = .Line(line)
+    }
+    f.selection.goal = .None
+    Reply { handled: true, moved: !same_place(start, f.selection), ..composed }
+}
+
+/// The pointer moved to text offset `at` with the press held; the selection
+/// grows by what the press selected by. `word` as in `Press`.
+fn Field.drag(mut f: Field, at: u64, word: Option<Span>) -> Reply {
+    let start = f.selection
+    let to = floor_offset(f.text, at)
+    match f.drag {
+        .None => return Reply {},
+        .All(from) => {
+            if to != from {
+                f.select(from, to)
+                f.drag = .Char
+            }
+        },
+        .Char => f.move_to(to, true),
+        .Word(first) => {
+            let here = word ?? word_at(f.text, to)
+            f.select_from(first, here, to)
+        },
+        .Line(first) => {
+            let here = f.line_around(to)
+            f.select_from(first, here, to)
+        },
+    }
+    Reply { handled: true, moved: !same_place(start, f.selection) }
+}
+
+/// The press ended; whether there was one.
+fn Field.release(mut f: Field) -> bool {
+    let held = f.drag != .None
+    f.drag = .None
+    held
+}
+
+/// Selects from `first`, what the press selected, over `here`.
+priv fn Field.select_from(mut f: Field, first: Span, here: Span, at: u64) {
+    if at < first.start { f.select(first.end, here.start) } else { f.select(first.start, std.num.max(here.end, first.end)) }
+}
+
+/// What a triple click at `at` selects.
+priv fn Field.line_around(f: Field, at: u64) -> Span {
+    if f.options.multiline && !f.options.secure { line_at(f.text, at) } else { Span { start: 0, end: f.text.len() } }
+}
+
+/// The field gets the focus: with `select_text_on_focus`, all is selected.
+fn Field.focus(mut f: Field) {
+    if !f.focused && f.options.select_text_on_focus {
+        f.select_all()
+    }
+    f.focused = true
+}
+
+/// The field loses the focus; what an input method composes is dropped.
+fn Field.blur(mut f: Field) {
+    f.focused = false
+    f.composition = .None
+    f.drag = .None
+    f.selection.goal = .None
+}
+
+/// Which items of a field's context menu can be chosen.
+@derive(Copy, Eq, Show)
+struct FieldMenu {
+    undo: bool,
+    redo: bool,
+    cut: bool,
+    copy: bool,
+    paste: bool,
+    delete: bool,
+    select_all: bool,
+}
+
+/// The context menu's items now; `has_text` is whether the clipboard has
+/// text. Run the chosen one as a `FieldAction`.
+fn Field.menu(f: Field, has_text: bool) -> FieldMenu {
+    let editable = f.options.editable
+    let selected = f.has_selection()
+    let open = !f.options.secure
+    FieldMenu {
+        undo: editable && f.can_undo(),
+        redo: editable && f.can_redo(),
+        cut: editable && selected && open,
+        copy: selected && open,
+        paste: editable && has_text,
+        delete: editable && selected,
+        select_all: !f.text.is_empty() && f.selection.range().len() < f.text.len(),
+    }
+}

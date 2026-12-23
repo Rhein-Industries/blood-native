@@ -1,0 +1,372 @@
+// Ported from nsh crates/nsh-base/src/editor/buffer.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace editing
+
+priv fn caret(at: u64) -> Selections { Selections.single(Selection.caret(at)) }
+
+priv fn carets(at: [u64]) -> Selections { Selections.new([Selection.caret(a) for a in at], 0) }
+
+priv fn swap(start: u64, end: u64, text: str) -> Replacement {
+    Replacement { range: Span { start, end }, text: text.clone() }
+}
+
+priv fn changed(start: u64, end: u64, new_len: u64) -> Change { Change { range: Span { start, end }, new_len } }
+
+/// One replacement, with carets that say nothing.
+priv fn put(mut b: Buffer, start: u64, end: u64, text: str) -> Vec<Change> {
+    b.edit([swap(start, end, text)], caret(0), caret(0), .Other)
+}
+
+/// Types `text` char by char at `at`, as the commands do.
+priv fn type_text(mut b: Buffer, at: u64, text: str) -> u64 {
+    let i = at
+    let from: u64 = 0
+    while from < text.len() {
+        let to = after_char(text, from)
+        b.edit([swap(i, i, text[from..to].clone())], caret(i), caret(i + to - from), .Typing)
+        i += to - from
+        from = to
+    }
+    i
+}
+
+priv fn backspace(mut b: Buffer, at: u64) -> u64 {
+    let start = b.text.clip(at - 1)
+    b.edit([swap(start, at, "")], caret(at), caret(start), .Deleting)
+    start
+}
+
+/// Checks the line index against a walk of the text.
+priv fn expect_lines(b: Buffer) {
+    let text = b.text.to_str()
+    let parts = text.split("\n")
+    assert b.text.line_count() == parts.len()
+    let start: u64 = 0
+    for i in 0..parts.len() {
+        assert b.text.line_range(i) == Span { start, end: start + parts[i].len() }
+        assert b.text.line_text(i) == parts[i]
+        assert b.text.line_of(start) == i
+        assert b.text.line_of(start + parts[i].len()) == i
+        start += parts[i].len() + 1
+    }
+}
+
+test "line breaks are normalized" {
+    let b = Buffer.new("a\r\nb\rc\n\r\n")
+    assert b.text.to_str() == "a\nb\nc\n\n"
+    assert b.text.line_count() == 5
+    assert b.text.line_text(4) == ""
+    assert normalize_breaks("\r\r\n\r") == "\n\n\n"
+}
+
+test "slices move onto boundaries" {
+    let b = Buffer.new("a名👍🏽b")
+    assert b.slice(Span { start: 1, end: 8 }) == "名👍"
+    assert b.slice(Span { start: 8, end: 1 }) == ""
+    assert b.slice(Span { start: 2, end: 100 }) == "名👍🏽b"
+}
+
+test "edits apply together" {
+    let b = Buffer.new("one two three")
+    let changes = b.edit([swap(0, 3, "1"), swap(4, 4, "and "), swap(8, 13, "3")], caret(0), caret(0), .Other)
+    assert b.text.to_str() == "1 and two 3"
+    assert changes == [changed(0, 3, 1), changed(2, 2, 4), changed(10, 15, 1)]
+    assert b.version == 1
+}
+
+test "edits normalize and clip" {
+    let b = Buffer.new("名x")
+    // Ranges inside 名 and past the end clip onto boundaries: the second starts at 名.
+    b.edit([swap(1, 1, "a\r\nb"), swap(2, 90, "\r")], caret(0), caret(0), .Other)
+    assert b.text.to_str() == "a\nb\n"
+    expect_lines(b)
+}
+
+test "unchanged edits change nothing" {
+    let b = Buffer.new("same")
+    let changes = b.edit([swap(0, 4, "same"), swap(4, 4, "")], caret(0), caret(0), .Other)
+    assert changes.is_empty()
+    assert b.version == 0
+    assert !b.can_undo()
+    assert b.last_lines is .None
+}
+
+test "undo and redo restore the text and the selections" {
+    let b = Buffer.new("hello")
+    let before = Selections.single(Selection { anchor: 0, head: 5 })
+    b.edit([swap(0, 5, "bye\nnow")], before, caret(7), .Other)
+    assert b.can_undo()
+    let .Some(undone) = b.undo() else { return assert false }
+    assert b.text.to_str() == "hello"
+    assert undone.selections == before
+    assert undone.changes == [changed(0, 7, 5)]
+    assert b.last_lines == .Some(LineSpan { first: 0, old_count: 2, new_count: 1 })
+    assert b.can_redo()
+    let .Some(redone) = b.redo() else { return assert false }
+    assert b.text.to_str() == "bye\nnow"
+    assert redone.selections == caret(7)
+    assert redone.changes == [changed(0, 5, 7)]
+    assert b.version == 3
+    assert b.redo() is .None
+}
+
+test "the changes of an undo follow each other" {
+    let b = Buffer.new("a b c")
+    b.edit([swap(0, 1, "xx"), swap(2, 3, "yyy"), swap(4, 5, "")], carets([0, 2, 4]), carets([2, 6, 7]), .Other)
+    assert b.text.to_str() == "xx yyy "
+    let .Some(undone) = b.undo() else { return assert false }
+    assert b.text.to_str() == "a b c"
+    let text = Rope.new("xx yyy ")
+    let olds: Vec<str> = ["c", "b", "a"]
+    for i in 0..3 {
+        assert undone.changes[i].new_len == olds[i].len()
+        text.replace(undone.changes[i].range, olds[i])
+    }
+    assert text.to_str() == "a b c"
+}
+
+test "typing groups by word" {
+    let b = Buffer.new("")
+    type_text(mut b, 0, "foo bar")
+    b.undo()
+    assert b.text.to_str() == "foo"
+    b.undo()
+    assert b.text.to_str() == ""
+    assert !b.can_undo()
+    b.redo()
+    b.redo()
+    assert b.text.to_str() == "foo bar"
+}
+
+test "typing after a move or a break is a new step" {
+    let b = Buffer.new("")
+    type_text(mut b, 0, "ab")
+    // The caret moved back before typing on.
+    type_text(mut b, 0, "cd")
+    assert b.text.to_str() == "cdab"
+    b.undo()
+    assert b.text.to_str() == "ab"
+    let c = Buffer.new("")
+    let at = type_text(mut c, 0, "ab")
+    c.break_undo_group()
+    type_text(mut c, at, "cd")
+    c.undo()
+    assert c.text.to_str() == "ab"
+}
+
+test "a pause starts a new undo step" {
+    let b = Buffer.new("")
+    b.tick(1000.0)
+    let at = type_text(mut b, 0, "ab")
+    b.tick(1000.0 + UNDO_PAUSE_MS - 1.0)
+    at = type_text(mut b, at, "cd")
+    // The pause counts from the last edit, not from the step's first.
+    b.tick(1000.0 + UNDO_PAUSE_MS + 200.0)
+    at = type_text(mut b, at, "ef")
+    b.tick(1000.0 + 3.0 * UNDO_PAUSE_MS)
+    type_text(mut b, at, "gh")
+    b.undo()
+    assert b.text.to_str() == "abcdef"
+    b.undo()
+    assert b.text.to_str() == ""
+}
+
+test "deleting groups" {
+    let b = Buffer.new("hello 名")
+    let at = b.text.len()
+    for _i in 0..4 {
+        at = backspace(mut b, at)
+    }
+    assert b.text.to_str() == "hel"
+    let .Some(undone) = b.undo() else { return assert false }
+    // The run is kept as one replacement.
+    assert undone.changes == [changed(3, 3, 6)]
+    assert b.text.to_str() == "hello 名"
+    assert undone.selections == caret(b.text.len())
+    // Forward deletes at one place.
+    let c = Buffer.new("abcd")
+    for _i in 0..3 {
+        c.edit([swap(0, 1, "")], caret(0), caret(0), .Deleting)
+    }
+    assert c.text.to_str() == "d"
+    c.undo()
+    assert c.text.to_str() == "abcd"
+    assert !c.can_undo()
+}
+
+test "typing then deleting are two steps" {
+    let b = Buffer.new("")
+    let at = type_text(mut b, 0, "abc")
+    backspace(mut b, at)
+    b.undo()
+    assert b.text.to_str() == "abc"
+    b.undo()
+    assert b.text.to_str() == ""
+}
+
+test "other edits never merge" {
+    let b = Buffer.new("")
+    for i in 0..3 {
+        b.edit([swap(i, i, "x")], caret(i), caret(i + 1), .Other)
+    }
+    b.undo()
+    assert b.text.to_str() == "xx"
+}
+
+test "typing at several carets merges" {
+    let b = Buffer.new("a\nb")
+    b.edit([swap(1, 1, "x"), swap(3, 3, "x")], carets([1, 3]), carets([2, 5]), .Typing)
+    b.edit([swap(2, 2, "y"), swap(5, 5, "y")], carets([2, 5]), carets([3, 7]), .Typing)
+    assert b.text.to_str() == "axy\nbxy"
+    let .Some(undone) = b.undo() else { return assert false }
+    assert b.text.to_str() == "a\nb"
+    assert undone.selections == carets([1, 3])
+    assert !b.can_undo()
+}
+
+test "a new edit clears redo" {
+    let b = Buffer.new("")
+    type_text(mut b, 0, "a")
+    b.undo()
+    assert b.can_redo()
+    type_text(mut b, 0, "b")
+    assert !b.can_redo()
+}
+
+test "history is capped" {
+    let b = Buffer.new("")
+    for i in 0..MAX_UNDO_STEPS + 5 {
+        b.edit([swap(i, i, "x")], caret(i), caret(i + 1), .Other)
+    }
+    let steps: u64 = 0
+    while b.undo() is .Some(_) {
+        steps += 1
+    }
+    assert steps == MAX_UNDO_STEPS
+    assert b.text.len() == 5
+}
+
+test "setting the text changes only the difference" {
+    let b = Buffer.new("let a = 1;\nlet b = 2;\n")
+    assert b.set_text("let a = 1;\nlet c = 3;\n", caret(0), caret(0)) == [changed(15, 20, 5)]
+    assert b.last_lines == .Some(LineSpan { first: 1, old_count: 1, new_count: 1 })
+    b.undo()
+    assert b.text.to_str() == "let a = 1;\nlet b = 2;\n"
+    // é and è share their first byte: the change starts at the char.
+    let accent = Buffer.new("aé")
+    assert accent.set_text("aè", caret(0), caret(0)) == [changed(1, 3, 2)]
+    assert accent.text.to_str() == "aè"
+    // These emoji share their last byte too.
+    let emoji = Buffer.new("x😀y")
+    emoji.set_text("x🙀y", caret(0), caret(0))
+    assert emoji.text.to_str() == "x🙀y"
+    let again = Buffer.new("abab")
+    assert again.set_text("ab", caret(0), caret(0)) == [changed(2, 4, 0)]
+    assert again.set_text("ab", caret(0), caret(0)).is_empty()
+    again.set_text("x\r\nab", caret(0), caret(0))
+    assert again.text.to_str() == "x\nab"
+    again.set_text("", caret(0), caret(0))
+    assert again.text.is_empty()
+}
+
+test "setting a big text finds the difference across pieces" {
+    let left = std.text.repeat("ab界", 1000)
+    let right = std.text.repeat("界cd", 1000)
+    for pair in [("😀", "🙀"), ("", "x"), ("x", "")] {
+        let old = "$left${pair.0}$right"
+        let new = "$left${pair.1}$right"
+        let b = Buffer.new(old)
+        let changes = b.set_text(new, caret(0), caret(0))
+        assert changes == [changed(left.len(), left.len() + pair.0.len(), pair.1.len())]
+        assert b.text.to_str() == new
+        b.undo()
+        assert b.text.to_str() == old
+        b.redo()
+        assert b.text.to_str() == new
+    }
+}
+
+test "a reset drops the history" {
+    let b = Buffer.new("a\nb\nc")
+    type_text(mut b, 0, "x")
+    let version = b.version
+    b.reset("new\r\ntext")
+    assert b.text.to_str() == "new\ntext"
+    assert b.version > version
+    assert !b.can_undo() && !b.can_redo()
+    assert b.last_lines == .Some(LineSpan { first: 0, old_count: 3, new_count: 2 })
+}
+
+test "line spans cover what changed" {
+    let b = Buffer.new("a\nb\nc\nd")
+    put(mut b, 3, 3, "\n")
+    assert b.last_lines == .Some(LineSpan { first: 1, old_count: 1, new_count: 2 })
+    // "a\nb\n\nc\nd": join lines 1 to 3, and edit line 4.
+    b.edit([swap(3, 5, ""), swap(7, 8, "dd\ne")], caret(0), caret(0), .Other)
+    assert b.text.to_str() == "a\nbc\ndd\ne"
+    assert b.last_lines == .Some(LineSpan { first: 1, old_count: 4, new_count: 3 })
+    // Edits far apart: the span covers the lines between them.
+    let far = Buffer.new("0\n1\n2\n3\n4")
+    far.edit([swap(0, 1, "x\ny"), swap(8, 9, "")], caret(0), caret(0), .Other)
+    assert far.last_lines == .Some(LineSpan { first: 0, old_count: 5, new_count: 6 })
+}
+
+test "offsets are carried through changes" {
+    let changes = [changed(2, 2, 3), changed(8, 10, 1)]
+    assert map_offset(changes, 1, .Left) == 1
+    assert map_offset(changes, 2, .Left) == 2
+    assert map_offset(changes, 2, .Right) == 5
+    assert map_offset(changes, 3, .Left) == 6
+    // 5 goes to 8 by the insertion, the replaced range's start.
+    assert map_offset(changes, 5, .Right) == 8
+    // 6 goes to 9, inside the replaced range.
+    assert map_offset(changes, 6, .Left) == 8
+    assert map_offset(changes, 6, .Right) == 9
+    // 7 goes to 10, its end: its new end.
+    assert map_offset(changes, 7, .Left) == 9
+    assert map_offset(changes, 20, .Left) == 22
+    assert map_offset([], 4, .Right) == 4
+}
+
+test "carried offsets follow real edits" {
+    let b = Buffer.new("abc def ghi")
+    let changes = b.edit([swap(0, 0, "1"), swap(4, 7, "D"), swap(11, 11, "!")], caret(0), caret(0), .Other)
+    assert b.text.to_str() == "1abc D ghi!"
+    // "g" stays "g".
+    assert map_offset(changes, 8, .Left) == 7
+    assert map_offset(changes, 11, .Left) == 10
+    assert map_offset(changes, 11, .Right) == 11
+}
+
+const EDIT_PIECES: [str; 9] = ["", "x", "\n", "名", "👍🏽", "\r\n", "\t", "ab\ncd\n", "\u{2028}"]
+
+test "edits match a model, then undo and redo all the way" {
+    let original = "first\n\tsecond 名前\n\nfourth😀\u{0C}\nlast"
+    let b = Buffer.new(original)
+    let model = original.clone()
+    let dice = Dice {}
+    for _round in 0..300 {
+        let x = b.text.clip(dice.roll(model.len() + 1))
+        let y = b.text.clip(dice.roll(model.len() + 1))
+        let start = std.num.min(x, y)
+        let end = std.num.max(x, y)
+        let piece = EDIT_PIECES[dice.roll(9)].clone()
+        let changes = put(mut b, start, end, piece)
+        let old_lines = model.split("\n").len()
+        model = "${model[0..start]}${normalize_breaks(piece)}${model[end..]}"
+        assert b.text.to_str() == model
+        if !changes.is_empty() {
+            let .Some(lines) = b.last_lines else { return assert false }
+            // Lines outside the span stay.
+            assert old_lines - lines.old_count == model.split("\n").len() - lines.new_count
+        }
+        expect_lines(b)
+    }
+    while b.undo() is .Some(_) {
+    }
+    assert b.text.to_str() == original
+    expect_lines(b)
+    while b.redo() is .Some(_) {
+    }
+    assert b.text.to_str() == model
+    expect_lines(b)
+}

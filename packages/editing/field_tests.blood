@@ -1,0 +1,699 @@
+// Ported from nsh crates/nsh-core/src/text_edit.rs and
+// crates/gpui/nsh-platform-gpui/src/text_input.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace editing
+
+priv fn field(text: str) -> Field { Field.new(text, FieldOptions {}) }
+
+priv fn limited(text: str, max: u64) -> Field { Field.new(text, FieldOptions { max_length: .Some(max) }) }
+
+priv fn secret(text: str) -> Field { Field.new(text, FieldOptions { secure: true }) }
+
+priv fn area(text: str) -> Field { Field.new(text, FieldOptions { multiline: true }) }
+
+priv fn type_all(mut f: Field, text: str) {
+    let at: u64 = 0
+    while at < text.len() {
+        let next = next_cluster(text, at)
+        f.insert(text[at..next])
+        at = next
+    }
+}
+
+priv fn drawn(f: Field) -> TextRows { TextRows.grid(f.display(), CELL, .None) }
+
+const PLAIN: Mods = Mods {}
+const SHIFT: Mods = Mods { shift: true }
+const CTRL: Mods = Mods { ctrl: true }
+const ALT: Mods = Mods { alt: true }
+const CMD: Mods = Mods { cmd: true }
+
+/// Presses a key, laid out one row per line.
+priv fn hit(mut f: Field, key: Key, mods: Mods, platform: Platform) -> Reply {
+    let rows = drawn(f)
+    f.key(KeyPress { stroke: Stroke { key, mods } }, platform, rows)
+}
+
+test "a length limit clips what goes in" {
+    let f = limited("abc", 5)
+    assert f.insert("defg") == .Some("de")
+    assert f.text == "abcde"
+    assert f.insert("x") is .None
+    // Replacing a selection frees its room.
+    f.select(0, 2)
+    assert f.insert("xyz") == .Some("xy")
+    assert f.text == "xycde"
+}
+
+test "a length limit counts chars, not UTF-16 units" {
+    let f = limited("", 1500)
+    for _i in 0..800 {
+        assert f.insert("😀") == .Some("😀")
+    }
+    assert char_len(f.text) == 800
+    assert utf16_len(f.text) == 1600
+    // At the limit nothing more goes in, an emoji or a letter.
+    let full = limited(std.text.repeat("😀", 1500), 1500)
+    assert full.insert("😀") is .None
+    assert full.insert("a") is .None
+    // Replacing an emoji frees one char's room, not two.
+    let two = limited("😀😀", 2)
+    two.select(0, 4)
+    assert two.insert("ab") == .Some("a")
+    assert two.text == "a😀"
+}
+
+test "a length limit cuts a paste between user-perceived chars" {
+    let f = limited("12345", 10)
+    assert f.insert("ABCD😀👍🏽XYZ") == .Some("ABCD😀")
+    assert f.text == "12345ABCD😀"
+    let g = limited("12345", 9)
+    assert g.insert("ABC👍🏽XYZ") == .Some("ABC")
+}
+
+test "setting the text keeps the caret" {
+    let f = field("hello")
+    assert f.caret() == 5
+    f.set_text("hello world")
+    assert f.caret() == 11
+    f.select(2, 2)
+    f.set_text("héllo")
+    // 2 is inside é: moved back onto a boundary.
+    assert f.caret() == 1
+    f.select(3, 3)
+    f.set_text("hé!")
+    assert f.caret() == 3
+}
+
+test "typing and deleting" {
+    let f = field("")
+    type_all(mut f, "abc")
+    assert f.text == "abc"
+    assert f.delete(.Char, .Back)
+    assert f.text == "ab"
+    f.move_to(0, false)
+    assert !f.delete(.Char, .Back)
+    assert f.delete(.Char, .Forward)
+    assert f.text == "b"
+    let g = field("one two three")
+    assert g.delete(.Word, .Back)
+    assert g.text == "one two "
+    g.move_to(0, false)
+    assert g.delete(.Word, .Forward)
+    assert g.text == "two "
+    // Backspace takes a code point, not the cluster; a line break whole.
+    let accent = field("e\u{301}")
+    accent.delete(.Char, .Back)
+    assert accent.text == "e"
+    let crlf = area("a\r\n")
+    crlf.delete(.Char, .Back)
+    assert crlf.text == "a"
+}
+
+test "undo takes runs back" {
+    let f = field("")
+    type_all(mut f, "hi yo")
+    f.delete(.Char, .Back)
+    f.delete(.Char, .Back)
+    assert f.text == "hi "
+    assert f.undo()
+    assert f.text == "hi yo"
+    assert f.caret() == 5
+    assert f.undo()
+    assert f.text == ""
+    assert !f.undo()
+    assert f.redo()
+    assert f.text == "hi yo"
+    assert f.redo()
+    assert f.text == "hi "
+    assert !f.redo()
+    // Moving the caret ends a run.
+    let g = field("")
+    g.insert("a")
+    g.move_to(0, false)
+    g.insert("b")
+    g.undo()
+    assert g.text == "a"
+    // A paste is a step of its own.
+    g.move_to(1, false)
+    g.insert("c")
+    g.insert("pasted")
+    g.undo()
+    assert g.text == "ac"
+}
+
+test "Backspace and Delete at one place undo together" {
+    let f = field("abcdef")
+    f.move_to(3, false)
+    f.delete(.Char, .Forward)
+    f.delete(.Char, .Back)
+    f.delete(.Char, .Forward)
+    f.delete(.Char, .Back)
+    assert f.text == "af"
+    assert f.undo()
+    assert f.text == "abcdef"
+    assert f.caret() == 3
+    assert f.redo()
+    assert f.text == "af"
+    assert f.caret() == 1
+}
+
+test "a pause ends a run of typing" {
+    let f = field("")
+    f.tick(0.0)
+    type_all(mut f, "ab")
+    f.tick(UNDO_PAUSE_MS - 1.0)
+    type_all(mut f, "cd")
+    f.tick(2.0 * UNDO_PAUSE_MS)
+    type_all(mut f, "ef")
+    f.undo()
+    assert f.text == "abcd"
+    f.undo()
+    assert f.text == ""
+}
+
+test "the oldest undo steps are dropped" {
+    let f = field("")
+    for _i in 0..FIELD_UNDO_STEPS + 5 {
+        f.insert("xy")
+    }
+    let steps: u64 = 0
+    while f.undo() {
+        steps += 1
+    }
+    assert steps == FIELD_UNDO_STEPS
+    assert f.text == "xyxyxyxyxy"
+}
+
+test "random edits undo and redo all the way" {
+    let dice = Dice { seed: 31 }
+    let f = area("start 名前")
+    let states: Vec<str> = [f.text.clone()]
+    for _i in 0..120 {
+        let a = dice.roll(f.text.len() + 1)
+        f.select(a, if dice.roll(3) == 0 { dice.roll(f.text.len() + 1) } else { a })
+        // Selecting where it was joins the last run: end it.
+        f.last = .None
+        let edited = if dice.roll(2) == 0 {
+            f.insert(PIECES[dice.roll(10)]) is .Some(_)
+        } else {
+            f.delete(if dice.roll(2) == 0 { .Char } else { .Word }, if dice.roll(2) == 0 { .Forward } else { .Back })
+        }
+        if edited {
+            states.push(f.text.clone())
+        }
+    }
+    for i in 1..states.len() {
+        assert f.undo()
+        assert f.text == states[states.len() - 1 - i]
+    }
+    assert !f.can_undo()
+    for i in 1..states.len() {
+        assert f.redo()
+        assert f.text == states[i]
+    }
+}
+
+test "selection steps" {
+    let f = field("abcdef")
+    f.select(1, 4)
+    assert f.selected() == "bcd"
+    f.step(.Char, .Back, false)
+    assert f.selection == Selection.caret(1)
+    f.step(.Char, .Forward, true)
+    f.step(.Char, .Forward, true)
+    assert f.selection.range() == span(1, 3)
+    f.step(.Char, .Forward, false)
+    assert f.selection == Selection.caret(3)
+    let emoji = field("a😀")
+    emoji.step(.Char, .Back, false)
+    assert emoji.caret() == 1
+}
+
+test "a composition shows at the caret" {
+    let f = field("ab")
+    f.move_to(1, false)
+    f.compose("ni", .Some(span(1, 1)), .None)
+    assert f.display() == "anib"
+    assert f.to_shown(1, .Utf16) == 1
+    assert f.to_shown(2, .Utf16) == 4
+    assert f.shown_caret(.Utf16) == 2
+    assert f.from_shown(0, .Utf16) == 0
+    // In the composition: the caret.
+    assert f.from_shown(2, .Utf16) == 1
+    assert f.from_shown(4, .Utf16) == 2
+    assert f.selection_utf16() == Span.at(2)
+    // A password shows one bullet per char.
+    let s = secret("a😀b")
+    assert s.display() == "•••"
+    assert s.to_shown(5, .Utf16) == 2
+    assert s.to_shown(5, .Bytes) == 6
+    assert s.from_shown(2, .Utf16) == 5
+    assert s.from_shown(6, .Bytes) == 5
+    assert s.from_shown(9, .Utf16) == 6
+}
+
+/// A field composing `text` at `at`, its caret `cursor` bytes in.
+priv fn composing(move f: Field, at: u64, text: str, cursor: u64) -> Field {
+    f.move_to(at, false)
+    f.composition = .Some(Composition { text: text.clone(), cursor })
+    f
+}
+
+test "a password's composition counts chars" {
+    assert composing(secret("a😀b"), 1, "😀x", 4).shown_caret(.Utf16) == 2
+    assert composing(field("a😀b"), 1, "😀x", 4).shown_caret(.Utf16) == 3
+    assert composing(secret("a😀b"), 5, "😀x", 5).shown_caret(.Utf16) == 4
+    assert composing(field("a😀b"), 5, "😀x", 5).shown_caret(.Utf16) == 6
+}
+
+test "a composition's caret aligns and clamps" {
+    // Inside a char: its start.
+    assert composing(secret("a😀b"), 1, "😀x", 2).shown_caret(.Utf16) == 1
+    assert composing(field("a😀b"), 1, "😀x", 2).shown_caret(.Utf16) == 1
+    assert composing(secret("a😀b"), 1, "😀🎉", 6).shown_caret(.Utf16) == 2
+    assert composing(field("a😀b"), 1, "😀🎉", 6).shown_caret(.Utf16) == 3
+    // Past its end: the end.
+    assert composing(secret("a😀b"), 1, "😀x", 99).shown_caret(.Utf16) == 3
+    assert composing(field("a😀b"), 1, "😀x", 99).shown_caret(.Utf16) == 4
+}
+
+test "what an input method selects in its composition" {
+    let f = field("")
+    f.compose("nǐ hǎo", .None, .None)
+    assert f.composition == .Some(Composition { text: "nǐ hǎo", cursor: 8 })
+    // The caret after "nǐ" (UTF-16 2), then a clause over "hǎo".
+    f.compose("nǐ hǎo", .Some(span(2, 2)), .None)
+    assert f.composition == .Some(Composition { text: "nǐ hǎo", cursor: 3 })
+    f.compose("nǐ hǎo", .Some(span(3, 6)), .None)
+    assert f.composition == .Some(Composition { text: "nǐ hǎo", cursor: 8, target: .Some(span(4, 8)) })
+    assert f.shown_target(.Utf16) == .Some(span(3, 6))
+    assert f.shown_target(.Bytes) == .Some(span(4, 8))
+    f.compose("", .None, .None)
+    assert f.composition is .None
+}
+
+test "what an input method sees of a composition" {
+    let f = field("ab")
+    f.select(1, 1)
+    f.compose("中文", .None, .None)
+    assert f.shown_composition(.Utf16) == .Some(span(1, 3))
+    assert f.shown_composition(.Bytes) == .Some(span(1, 7))
+    assert f.display() == "a中文b"
+    assert f.shown_caret(.Utf16) == 3
+    assert f.text_for_range(span(1, 3)) == .Some("中文")
+    assert f.text_for_range(span(3, 99)) == .Some("b")
+    assert secret("ab").text_for_range(span(0, 2)) is .None
+}
+
+test "a composition takes the place of the selection, and committing it is one edit" {
+    let f = field("hello world")
+    f.select(0, 5)
+    let started = f.compose("n", .None, .None)
+    assert started.edited && started.moved
+    assert f.display() == "n world"
+    assert !f.compose("ni", .None, .None).edited
+    let reply = f.commit("你", .None)
+    assert reply.edited && reply.pressed == "你"
+    assert f.text == "你 world"
+    assert f.composition is .None
+    f.undo()
+    assert f.text == " world"
+    f.undo()
+    assert f.text == "hello world"
+}
+
+test "an input method replaces a range it names" {
+    let f = field("teh cat")
+    // Autocorrection: UTF-16 positions 0 to 3.
+    assert f.commit("the", .Some(span(0, 3))).edited
+    assert f.text == "the cat"
+    assert f.caret() == 3
+    // While it composes, the composition is what it replaces.
+    f.compose("x", .None, .None)
+    f.commit("y", .Some(span(0, 3)))
+    assert f.text == "they cat"
+    // A composition over text already there.
+    f.compose("they", .None, .Some(span(0, 4)))
+    assert f.text == " cat"
+    assert f.display() == "they cat"
+    assert f.finish_composing().pressed == "they"
+    assert f.text == "they cat"
+}
+
+test "committed text has no control chars, and an empty commit types nothing" {
+    let f = field("ab")
+    assert !f.commit("\r\u{7F}", .None).edited
+    assert f.text == "ab"
+    assert f.commit("c\td\n", .None).pressed == "cd"
+    f.compose("x", .None, .None)
+    assert !f.commit("", .None).edited
+    assert f.composition is .None
+    assert f.text == "abcd"
+}
+
+test "losing the focus drops a composition" {
+    let f = field("ab")
+    f.focus()
+    f.compose("ni", .None, .None)
+    f.blur()
+    assert f.composition is .None
+    assert f.text == "ab"
+}
+
+test "a field that cannot be edited lets text be read, not changed" {
+    let f = Field.new("abc", FieldOptions { editable: false })
+    assert !f.commit("x", .None).edited
+    assert !f.compose("x", .None, .None).edited
+    assert !f.paste("x").edited
+    for key in [Key.Backspace, .Delete] {
+        let reply = hit(mut f, key, PLAIN, .Other)
+        assert reply.handled && !reply.edited
+    }
+    assert hit(mut f, .Char('v'), CTRL, .Other).ask == .Nothing
+    hit(mut f, .Char('a'), CTRL, .Other)
+    assert hit(mut f, .Char('c'), CTRL, .Other).ask == .Copy("abc")
+    assert hit(mut f, .Char('x'), CTRL, .Other).ask == .Nothing
+    assert f.text == "abc"
+}
+
+test "pasting follows the field's rules" {
+    let one = field("")
+    assert one.paste("a\r\nb\u{0}\r\n").edited
+    assert one.text == "a b"
+    let many = area("")
+    many.paste("a\r\nb\tc\r\n")
+    assert many.text == "a\nb\tc\n"
+    let digits = Field.new("", FieldOptions { accept: .Digits, max_length: .Some(4) })
+    digits.paste("(12) 345")
+    assert digits.text == "1234"
+    assert !digits.paste("abc").edited
+    // A paste that replaces a selection with nothing it accepts changes nothing.
+    digits.select_all()
+    assert !digits.paste("abc").edited
+    assert digits.text == "1234"
+}
+
+test "what return does" {
+    let one = FieldOptions {}
+    assert one.on_return(false) == .Some(.Leave)
+    assert FieldOptions { submit: .Some(.Newline) }.on_return(false) == .Some(.Leave)
+    assert FieldOptions { submit: .Some(.Keep) }.on_return(true) == .Some(.Keep)
+    let many = FieldOptions { multiline: true }
+    assert many.on_return(false) is .None
+    assert FieldOptions { submit: .Some(.Keep), multiline: true }.on_return(false) == .Some(.Keep)
+    assert FieldOptions { submit: .Some(.Leave), multiline: true }.on_return(false) == .Some(.Leave)
+    assert FieldOptions { submit: .Some(.Keep), multiline: true }.on_return(true) is .None
+}
+
+test "return submits or breaks the line" {
+    let f = field("ab")
+    assert hit(mut f, .Enter, PLAIN, .Other) ==
+        Reply { handled: true, pressed: "Enter", ask: .Submit { leave: true } }
+    assert f.text == "ab"
+    let g = area("ab")
+    assert hit(mut g, .Enter, PLAIN, .Apple) == Reply { handled: true, edited: true, moved: true, pressed: "Enter" }
+    assert g.text == "ab\n"
+    let chat = Field.new("ab", FieldOptions { multiline: true, submit: .Some(.Keep) })
+    assert hit(mut chat, .Enter, PLAIN, .Other).ask == .Submit { leave: false }
+    hit(mut chat, .Enter, SHIFT, .Other)
+    hit(mut chat, .Enter, ALT, .Apple)
+    assert chat.text == "ab\n\n"
+}
+
+test "keys on Windows and Linux" {
+    let f = field("one two three")
+    hit(mut f, .Left, CTRL, .Other)
+    assert f.caret() == 8
+    hit(mut f, .Left, Mods { ctrl: true, shift: true }, .Other)
+    assert f.selected() == "two "
+    assert hit(mut f, .Delete, SHIFT, .Other).ask == .Copy("two ")
+    assert f.text == "one three"
+    assert hit(mut f, .Insert, SHIFT, .Other).ask == .Paste
+    hit(mut f, .Backspace, CTRL, .Other)
+    assert f.text == "three"
+    hit(mut f, .Char('z'), CTRL, .Other)
+    assert f.text == "one three"
+    hit(mut f, .Char('y'), CTRL, .Other)
+    assert f.text == "three"
+    hit(mut f, .End, SHIFT, .Other)
+    assert hit(mut f, .Insert, CTRL, .Other).ask == .Copy("three")
+    hit(mut f, .Home, PLAIN, .Other)
+    assert f.selection == Selection.caret(0)
+    // Alt with an arrow is not the field's, nor is a letter.
+    assert !hit(mut f, .Right, ALT, .Other).handled
+    assert !hit(mut f, .Char('a'), PLAIN, .Other).handled
+    assert !hit(mut f, .Tab, PLAIN, .Other).handled
+    assert f.caret() == 0
+}
+
+test "keys on Apple platforms" {
+    let f = area("one two\nthree four")
+    hit(mut f, .Left, ALT, .Apple)
+    assert f.caret() == 14
+    hit(mut f, .Left, CMD, .Apple)
+    assert f.caret() == 8
+    hit(mut f, .Right, Mods { cmd: true, shift: true }, .Apple)
+    assert f.selected() == "three four"
+    hit(mut f, .Up, CMD, .Apple)
+    assert f.caret() == 0
+    hit(mut f, .Down, CMD, .Apple)
+    assert f.caret() == 18
+    hit(mut f, .Backspace, ALT, .Apple)
+    assert f.text == "one two\nthree "
+    hit(mut f, .Backspace, CMD, .Apple)
+    assert f.text == "one two\n"
+    // At the line's start, it takes the line break.
+    hit(mut f, .Backspace, CMD, .Apple)
+    assert f.text == "one two"
+    hit(mut f, .Char('a'), CTRL, .Apple)
+    assert f.caret() == 0
+    hit(mut f, .Char('z'), CMD, .Apple)
+    assert f.text == "one two\n"
+    hit(mut f, .Char('z'), Mods { cmd: true, shift: true }, .Apple)
+    assert f.text == "one two"
+    // Control's letters are not the clipboard's here.
+    f.select_all()
+    assert !hit(mut f, .Char('c'), CTRL, .Apple).handled
+    assert hit(mut f, .Char('c'), CMD, .Apple).ask == .Copy("one two")
+}
+
+test "readline moves, kills, yanks and transposes" {
+    let f = field("")
+    f.paste("one two")
+    hit(mut f, .Char('a'), CTRL, .Terminal)
+    hit(mut f, .Char('f'), ALT, .Terminal)
+    hit(mut f, .Char('d'), ALT, .Terminal)
+    assert f.text == "one"
+    hit(mut f, .Char('y'), CTRL, .Terminal)
+    hit(mut f, .Char('w'), CTRL, .Terminal)
+    assert f.text == "one "
+    hit(mut f, .Char('y'), CTRL, .Terminal)
+    hit(mut f, .Char('u'), CTRL, .Terminal)
+    assert f.text == ""
+    hit(mut f, .Char('y'), CTRL, .Terminal)
+    hit(mut f, .Char('a'), CTRL, .Terminal)
+    hit(mut f, .Char('f'), CTRL, .Terminal)
+    hit(mut f, .Char('t'), CTRL, .Terminal)
+    assert f.text == "noe two"
+    hit(mut f, .Char('k'), CTRL, .Terminal)
+    assert f.text == "no"
+    hit(mut f, .Char('b'), CTRL, .Terminal)
+    hit(mut f, .Char('d'), CTRL, .Terminal)
+    hit(mut f, .Char('h'), CTRL, .Terminal)
+    assert f.text == ""
+}
+
+test "readline's words and its whitespace kills end in different places" {
+    let f = field("foo.bar baz")
+    hit(mut f, .Char('b'), ALT, .Terminal)
+    assert f.caret() == 8
+    hit(mut f, .Char('b'), ALT, .Terminal)
+    assert f.caret() == 4
+    hit(mut f, .Char('a'), CTRL, .Terminal)
+    hit(mut f, .Char('f'), ALT, .Terminal)
+    assert f.caret() == 3
+    hit(mut f, .Char('d'), ALT, .Terminal)
+    assert f.text == "foo baz"
+    hit(mut f, .Char('a'), CTRL, .Terminal)
+    hit(mut f, .Char('y'), CTRL, .Terminal)
+    hit(mut f, .Char('e'), CTRL, .Terminal)
+    hit(mut f, .Char('w'), CTRL, .Terminal)
+    hit(mut f, .Char('w'), CTRL, .Terminal)
+    assert f.text == ""
+}
+
+test "killing a line at its end takes the line break" {
+    let f = area("ab\ncd")
+    f.move_to(1, false)
+    hit(mut f, .Char('k'), CTRL, .Terminal)
+    assert f.text == "a\ncd"
+    hit(mut f, .Char('k'), CTRL, .Terminal)
+    assert f.text == "acd"
+    assert f.killed == "\n"
+}
+
+test "swapping chars keeps clusters whole and stays on the line" {
+    let f = field("ab👍🏽")
+    assert hit(mut f, .Char('t'), CTRL, .Apple).edited
+    assert f.text == "a👍🏽b"
+    let g = area("ab\ncd")
+    g.move_to(3, false)
+    assert !hit(mut g, .Char('t'), CTRL, .Apple).edited
+    assert g.text == "ab\ncd"
+}
+
+test "a password is not copied, cut or killed out" {
+    let f = secret("hunter2")
+    f.select_all()
+    assert hit(mut f, .Char('c'), CTRL, .Other) == Reply {}
+    assert hit(mut f, .Char('x'), CTRL, .Other) == Reply { handled: true }
+    assert f.text == "hunter2"
+    let g = secret("hunter2")
+    hit(mut g, .Char('u'), CTRL, .Terminal)
+    assert g.text == "" && g.killed == ""
+    assert g.undo()
+    assert g.text == "hunter2"
+    g.wipe()
+    assert g.text == "" && !g.can_undo() && !g.can_redo()
+}
+
+test "Backspace in an empty field is told, Escape goes on" {
+    let f = field("")
+    assert hit(mut f, .Backspace, PLAIN, .Other) == Reply { handled: true, pressed: "Backspace" }
+    assert hit(mut f, .Escape, PLAIN, .Other) == Reply { pressed: "Escape" }
+    let rows = drawn(f)
+    assert f.key(KeyPress { stroke: Stroke { key: .Escape }, repeat: true }, .Other, rows) == Reply {}
+}
+
+test "keys are the input method's while it composes" {
+    let f = field("ab")
+    f.compose("ni", .None, .None)
+    for key in [Key.Left, .Backspace, .Enter, .Escape] {
+        assert hit(mut f, key, PLAIN, .Other) == Reply {}
+    }
+    assert f.text == "ab" && f.is_composing()
+}
+
+test "up and down keep their x and leave a selection at its side" {
+    let f = area("abcdef\nab\nabcdef")
+    f.move_to(5, false)
+    hit(mut f, .Down, PLAIN, .Other)
+    assert f.caret() == 9
+    hit(mut f, .Down, PLAIN, .Other)
+    assert f.caret() == 15
+    // Another move forgets the x.
+    hit(mut f, .Up, PLAIN, .Other)
+    hit(mut f, .Left, PLAIN, .Other)
+    hit(mut f, .Up, PLAIN, .Other)
+    assert f.caret() == 1
+    f.select(8, 12)
+    hit(mut f, .Down, PLAIN, .Other)
+    assert f.caret() == 16
+    f.select(8, 12)
+    hit(mut f, .Up, PLAIN, .Other)
+    assert f.caret() == 1
+    f.select(8, 12)
+    hit(mut f, .Up, SHIFT, .Other)
+    assert f.selection.range() == span(8, 9)
+    // Past the first row, the text's start; a field of one line has no rows to move by.
+    hit(mut f, .PageUp, PLAIN, .Other)
+    assert f.caret() == 0
+    let one = field("abc")
+    assert !hit(mut one, .Up, PLAIN, .Other).handled
+}
+
+test "rows are those of the wrapped text" {
+    let f = area("abcdefghij")
+    f.move_to(5, false)
+    let rows = TextRows.grid(f.display(), CELL, .Some(4))
+    f.key(KeyPress { stroke: Stroke { key: .Home } }, .Other, rows)
+    assert f.caret() == 4
+    f.key(KeyPress { stroke: Stroke { key: .End, mods: SHIFT } }, .Other, rows)
+    assert f.selection.range() == span(4, 8)
+    f.move_to(5, false)
+    f.key(KeyPress { stroke: Stroke { key: .Down } }, .Other, rows)
+    assert f.caret() == 9
+}
+
+test "a press moves the caret, selects a word, then the line" {
+    let f = area("one two\nthree")
+    f.press(Press { at: 5 })
+    assert f.selection == Selection.caret(5) && f.focused
+    f.press(Press { at: 1, extend: true })
+    assert f.selection == Selection { anchor: 5, head: 1 }
+    f.press(Press { at: 5, clicks: 2 })
+    assert f.selected() == "two"
+    f.press(Press { at: 5, clicks: 3 })
+    assert f.selected() == "one two"
+    let one = field("one two")
+    one.press(Press { at: 5, clicks: 3 })
+    assert one.selected() == "one two"
+    // A password's double click tells nothing of its words.
+    let s = secret("one two")
+    s.press(Press { at: 5, clicks: 2 })
+    assert s.selected() == "one two"
+    // The platform's dictionary decides where it knows a word.
+    let cjk = field("请选择")
+    cjk.press(Press { at: 4, clicks: 2, word: .Some(span(3, 9)) })
+    assert cjk.selected() == "选择"
+}
+
+test "a drag selects by what the press selected" {
+    let f = area("one two three\nfour five")
+    f.press(Press { at: 5 })
+    f.drag(9, .None)
+    assert f.selection == Selection { anchor: 5, head: 9 }
+    f.press(Press { at: 5, clicks: 2 })
+    f.drag(9, .None)
+    assert f.selected() == "two three"
+    // Back over the start: the word pressed stays selected.
+    f.drag(1, .None)
+    assert f.selection == Selection { anchor: 7, head: 0 }
+    f.press(Press { at: 15, clicks: 3 })
+    f.drag(1, .None)
+    assert f.selection == Selection { anchor: 23, head: 0 }
+    assert f.release()
+    assert !f.release()
+    assert f.drag(3, .None) == Reply {}
+}
+
+test "a field that selects all on focus keeps it until the pointer moves" {
+    let f = Field.new("abcdef", FieldOptions { select_text_on_focus: true })
+    f.press(Press { at: 2 })
+    assert f.selected() == "abcdef"
+    f.drag(2, .None)
+    assert f.selected() == "abcdef"
+    f.drag(4, .None)
+    assert f.selected() == "cd"
+    // Focused already, a press moves the caret.
+    f.press(Press { at: 3 })
+    assert f.selection == Selection.caret(3)
+    // Shift extends what was selected before the focus.
+    f.blur()
+    f.press(Press { at: 5, extend: true })
+    assert f.selection == Selection { anchor: 3, head: 5 }
+}
+
+test "a press keeps what is composed as typed" {
+    let f = field("ab")
+    f.focus()
+    f.compose("你", .None, .None)
+    let reply = f.press(Press { at: 0 })
+    assert reply.edited && reply.pressed == "你"
+    assert f.text == "ab你" && f.caret() == 0
+}
+
+test "the context menu's items" {
+    let f = field("abc")
+    assert f.menu(true) == FieldMenu {
+        undo: false, redo: false, cut: false, copy: false, paste: true, delete: false, select_all: true,
+    }
+    f.insert("d")
+    f.select_all()
+    assert f.menu(false) == FieldMenu {
+        undo: true, redo: false, cut: true, copy: true, paste: false, delete: true, select_all: false,
+    }
+    let s = secret("abc")
+    s.select_all()
+    assert !s.menu(true).copy && !s.menu(true).cut && s.menu(true).delete
+}

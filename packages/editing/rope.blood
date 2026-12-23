@@ -1,0 +1,724 @@
+// The text store behind the editing buffer. nsh keeps its text in the
+// `ropey` crate; this is Blood's own balanced tree with the same job.
+namespace editing
+
+/// A range of bytes of a text, `start` included, `end` not.
+@derive(Copy, Eq, Show)
+struct Span {
+    start: u64 = 0,
+    end: u64 = 0,
+}
+
+fn Span.at(offset: u64) -> Span { Span { start: offset, end: offset } }
+
+fn Span.len(s: Span) -> u64 { s.end - s.start }
+
+fn Span.is_empty(s: Span) -> bool { s.end <= s.start }
+
+fn Span.contains(s: Span, offset: u64) -> bool { s.start <= offset && offset < s.end }
+
+/// What a piece of text measures in each of the units an offset can be in.
+@derive(Copy, Eq, Show)
+struct Measure {
+    bytes: u64 = 0,
+    /// Unicode scalar values.
+    chars: u64 = 0,
+    /// UTF-16 code units: a char past U+FFFF counts twice.
+    units: u64 = 0,
+    /// Line breaks (`\n`).
+    breaks: u64 = 0,
+}
+
+fn Measure.of(text: str) -> Measure {
+    let m = Measure {}
+    let bytes: [u8] = text
+    for b in bytes {
+        // A byte 10xxxxxx continues a char; 11110xxx starts one of four bytes.
+        let starts = b & 0xC0 != 0x80
+        if starts {
+            m.chars += 1
+            m.units += if b >= 0xF0 { 2 } else { 1 }
+        }
+        if b == '\n' {
+            m.breaks += 1
+        }
+    }
+    m.bytes = text.len()
+    m
+}
+
+fn Measure.plus(a: Measure, b: Measure) -> Measure {
+    Measure {
+        bytes: a.bytes + b.bytes,
+        chars: a.chars + b.chars,
+        units: a.units + b.units,
+        breaks: a.breaks + b.breaks,
+    }
+}
+
+const LEAF_MAX: u64 = 2048
+const LEAF_MIN: u64 = 512
+const FAN_MAX: u64 = 16
+const FAN_MIN: u64 = 4
+/// A definite cluster border is looked for around this many bytes at a time.
+const CLUSTER_WINDOW: u64 = 32
+
+/// A node of the tree: a leaf holds text, any other node its children. Every
+/// leaf is equally deep.
+priv struct Node {
+    sum: Measure,
+    text: str = "",
+    kids: Vec<Node> = [],
+}
+
+/// A UTF-8 text in a balanced tree of small pieces, so inserting, deleting
+/// and turning an offset into a line, a UTF-16 position or back take a time
+/// that grows with the logarithm of its length. Offsets are bytes.
+struct Rope {
+    priv root: Node = Node { sum: Measure {} },
+}
+
+/// One piece of a rope's text, and the offset of its first byte.
+@derive(Copy)
+struct Chunk {
+    text: view str,
+    start: u64,
+}
+
+priv fn leaf(move text: str) -> Node {
+    Node { sum: Measure.of(text), text: move text }
+}
+
+priv fn parent(move kids: Vec<Node>) -> Node {
+    let sum = Measure {}
+    for kid in kids {
+        sum = sum.plus(kid.sum)
+    }
+    Node { sum, kids: move kids }
+}
+
+priv fn measure_again(mut node: Node) {
+    if node.kids.is_empty() {
+        node.sum = Measure.of(node.text)
+        return
+    }
+    let sum = Measure {}
+    for kid in node.kids {
+        sum = sum.plus(kid.sum)
+    }
+    node.sum = sum
+}
+
+/// Where to cut `text` near `at`, between two chars and not inside `\r\n`.
+priv fn cut_near(text: str, at: u64) -> u64 {
+    let cut = text.floor_char_boundary(at)
+    if cut > 0 && cut < text.len() && text.byte(cut) == '\n' && text.byte(cut - 1) == '\r' { cut - 1 } else { cut }
+}
+
+/// The nodes one level above `nodes`, each with FAN_MIN to FAN_MAX of them.
+priv fn grouped(move nodes: Vec<Node>) -> Vec<Node> {
+    let total = nodes.len()
+    let half: u64 = FAN_MAX / 2
+    let groups = (total + half - 1) / half
+    let out: Vec<Node> = Vec.with_capacity<Node>(groups)
+    let group: Vec<Node> = []
+    let taken: u64 = 0
+    for node in move nodes {
+        group.push(move node)
+        taken += 1
+        // Spread evenly, so no group is left with a node or two.
+        if taken * groups >= (out.len() + 1) * total {
+            out.push(parent(std.mem.take(mut group)))
+        }
+    }
+    out
+}
+
+fn Rope.new(text: str) -> Rope {
+    if text.len() <= LEAF_MAX {
+        return Rope { root: leaf(text.clone()) }
+    }
+    let nodes: Vec<Node> = []
+    let at: u64 = 0
+    let size: u64 = LEAF_MAX / 2
+    while at < text.len() {
+        // What is left goes in one leaf rather than leaving a tiny last one.
+        let end = if text.len() - at <= size + LEAF_MIN { text.len() } else { cut_near(text, at + size) }
+        nodes.push(leaf(text[at..end].clone()))
+        at = end
+    }
+    while nodes.len() > 1 {
+        nodes = grouped(move nodes)
+    }
+    Rope { root: nodes.try_pop() ?? leaf("") }
+}
+
+fn Rope.measure(r: Rope) -> Measure { r.root.sum }
+
+fn Rope.len(r: Rope) -> u64 { r.root.sum.bytes }
+
+fn Rope.is_empty(r: Rope) -> bool { r.root.sum.bytes == 0 }
+
+/// The lines of the text: one more than its line breaks.
+fn Rope.line_count(r: Rope) -> u64 { r.root.sum.breaks + 1 }
+
+// ---- Changing ----
+
+/// Puts `text` (at most half a leaf) at `at` of the node; the node that
+/// broke off to its right when it got too big.
+priv fn insert_in(mut node: Node, at: u64, text: str) -> Option<Node> {
+    if node.kids.is_empty() {
+        let next = std.text.with_capacity(node.text.len() + text.len())
+        next.push(node.text[0..at])
+        next.push(text)
+        next.push(node.text[at..])
+        if next.len() <= LEAF_MAX {
+            node.text = move next
+            node.sum = node.sum.plus(Measure.of(text))
+            return .None
+        }
+        let cut = cut_near(next, next.len() / 2)
+        let right = leaf(next[cut..].clone())
+        node.text = next[0..cut].clone()
+        node.sum = Measure.of(node.text)
+        return .Some(move right)
+    }
+    let i: u64 = 0
+    let offset = at
+    while i + 1 < node.kids.len() && offset > node.kids[i].sum.bytes {
+        offset -= node.kids[i].sum.bytes
+        i += 1
+    }
+    let broke = insert_in(mut node.kids[i], offset, text)
+    node.sum = node.sum.plus(Measure.of(text))
+    if move broke is .Some(right) {
+        put_node(mut node.kids, i + 1, move right)
+    }
+    if node.kids.len() <= FAN_MAX {
+        return .None
+    }
+    let right = parent(split_off(mut node.kids, node.kids.len() / 2))
+    measure_again(mut node)
+    .Some(move right)
+}
+
+priv fn put_node(mut nodes: Vec<Node>, at: u64, move node: Node) {
+    nodes.push(move node)
+    let i = nodes.len() - 1
+    while i > at {
+        nodes.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// The nodes from `at` on, taken out of `nodes`.
+priv fn split_off(mut nodes: Vec<Node>, at: u64) -> Vec<Node> {
+    let tail: Vec<Node> = Vec.with_capacity<Node>(nodes.len() - at)
+    while nodes.len() > at {
+        if nodes.try_pop() is .Some(node) {
+            tail.push(move node)
+        }
+    }
+    tail.reverse()
+    tail
+}
+
+priv fn is_small(node: Node) -> bool {
+    if node.kids.is_empty() { node.sum.bytes < LEAF_MIN } else { node.kids.len() < FAN_MIN }
+}
+
+/// Joins `right` to the end of `left`, equally deep; what broke off when
+/// both together are too big.
+priv fn join_nodes(mut left: Node, move right: Node) -> Option<Node> {
+    if left.kids.is_empty() && right.kids.is_empty() {
+        left.text.push(right.text)
+        left.sum = left.sum.plus(right.sum)
+        if left.text.len() <= LEAF_MAX {
+            return .None
+        }
+        let cut = cut_near(left.text, left.text.len() / 2)
+        let rest = leaf(left.text[cut..].clone())
+        left.text = left.text[0..cut].clone()
+        left.sum = Measure.of(left.text)
+        return .Some(move rest)
+    }
+    left.sum = left.sum.plus(right.sum)
+    left.kids.append_move(move right.kids)
+    settle(mut left)
+    if left.kids.len() <= FAN_MAX {
+        return .None
+    }
+    let rest = parent(split_off(mut left.kids, left.kids.len() / 2))
+    measure_again(mut left)
+    .Some(move rest)
+}
+
+/// Drops the node's empty children and joins its small ones to a neighbor.
+priv fn settle(mut node: Node) {
+    node.kids.retain { kid => kid.sum.bytes > 0 }
+    let i: u64 = 0
+    while i < node.kids.len() && node.kids.len() > 1 {
+        if !is_small(node.kids[i]) {
+            i += 1
+            continue
+        }
+        let left = if i > 0 { i - 1 } else { i }
+        let .Some(right) = node.kids.try_remove(left + 1) else { return }
+        let rest = join_nodes(mut node.kids[left], move right)
+        if move rest is .Some(more) {
+            put_node(mut node.kids, left + 1, move more)
+            i = left + 2
+        } else {
+            i = left
+        }
+    }
+}
+
+priv fn delete_in(mut node: Node, from: u64, to: u64) {
+    if node.kids.is_empty() {
+        let next = std.text.with_capacity(node.text.len() - (to - from))
+        next.push(node.text[0..from])
+        next.push(node.text[to..])
+        node.text = move next
+        node.sum = Measure.of(node.text)
+        return
+    }
+    let start: u64 = 0
+    for i in 0..node.kids.len() {
+        let end = start + node.kids[i].sum.bytes
+        if start < to && from < end {
+            if from <= start && end <= to {
+                node.kids[i] = leaf("")
+            } else {
+                let first = if from > start { from - start } else { 0 }
+                let last = std.num.min(to, end) - start
+                delete_in(mut node.kids[i], first, last)
+            }
+        }
+        start = end
+    }
+    settle(mut node)
+    measure_again(mut node)
+}
+
+/// Puts `text` at `at`, a boundary between two chars.
+fn Rope.insert(mut r: Rope, at: u64, text: str) {
+    let size: u64 = LEAF_MAX / 2
+    if text.len() > size && r.is_empty() {
+        r.root = Rope.new(text).root
+        return
+    }
+    let done: u64 = 0
+    while done < text.len() {
+        let end = if text.len() - done <= size { text.len() } else { cut_near(text, done + size) }
+        let piece: view str = text[done..end]
+        if insert_in(mut r.root, at + done, piece) is .Some(right) {
+            let kids: Vec<Node> = []
+            kids.push(std.mem.replace(mut r.root, leaf("")))
+            kids.push(move right)
+            r.root = parent(move kids)
+        }
+        done = end
+    }
+}
+
+/// Deletes the bytes of `range`, whose ends are boundaries between chars.
+fn Rope.delete(mut r: Rope, range: Span) {
+    if range.is_empty() {
+        return
+    }
+    if range.start == 0 && range.end >= r.len() {
+        r.root = leaf("")
+        return
+    }
+    delete_in(mut r.root, range.start, range.end)
+    // A single child is the whole text: it becomes the root.
+    while r.root.kids.len() == 1 {
+        let .Some(only) = r.root.kids.try_pop() else { return }
+        r.root = move only
+    }
+}
+
+/// Replaces the bytes of `range` with `text`.
+fn Rope.replace(mut r: Rope, range: Span, text: str) {
+    r.delete(range)
+    r.insert(range.start, text)
+}
+
+// ---- Reading ----
+
+priv fn chunk_in(node: Node, at: u64, base: u64) -> Chunk from { node } {
+    if node.kids.is_empty() {
+        return Chunk { text: node.text, start: base }
+    }
+    let i: u64 = 0
+    let start = base
+    while i + 1 < node.kids.len() && at >= start + node.kids[i].sum.bytes {
+        start += node.kids[i].sum.bytes
+        i += 1
+    }
+    chunk_in(node.kids[i], at, start)
+}
+
+/// The piece of the text holding the byte at `offset` (the last piece at the
+/// text's end). Walk the text by asking for the piece at the end of the one
+/// before.
+fn Rope.chunk_at(r: Rope, offset: u64) -> Chunk from { r } { chunk_in(r.root, offset, 0) }
+
+/// The byte at `offset`, before the text's end.
+fn Rope.byte(r: Rope, offset: u64) -> u8 {
+    let chunk = r.chunk_at(offset)
+    chunk.text.byte(offset - chunk.start)
+}
+
+/// Whether `offset` is between two chars (or an end of the text).
+fn Rope.is_boundary(r: Rope, offset: u64) -> bool {
+    offset == 0 || offset == r.len() || offset < r.len() && r.byte(offset) & 0xC0 != 0x80
+}
+
+/// `offset` in the text and not inside a char: the char's start if it is.
+fn Rope.clip(r: Rope, offset: u64) -> u64 {
+    let at = std.num.min(offset, r.len())
+    while !r.is_boundary(at) {
+        at -= 1
+    }
+    at
+}
+
+/// The char at `offset`, a boundary; None at the text's end.
+fn Rope.char_at(r: Rope, offset: u64) -> Option<u32> {
+    if offset >= r.len() {
+        return .None
+    }
+    let chunk = r.chunk_at(offset)
+    .Some(std.text.scalar_at(chunk.text, offset - chunk.start))
+}
+
+/// The char ending at `offset`, a boundary; None at the text's start.
+fn Rope.char_before(r: Rope, offset: u64) -> Option<u32> {
+    if offset == 0 || offset > r.len() {
+        return .None
+    }
+    r.char_at(r.char_start_before(offset))
+}
+
+/// Where the char ending at `offset` (a boundary past the start) starts.
+fn Rope.char_start_before(r: Rope, offset: u64) -> u64 {
+    let chunk = r.chunk_at(offset - 1)
+    chunk.start + std.text.char_start_before(chunk.text, offset - chunk.start)
+}
+
+/// Calls `f` with the offset and the char of each char from `offset` (a
+/// boundary) on, until it answers false.
+fn Rope.each_char_from(r: Rope, offset: u64, f: (u64, u32) -> bool) {
+    let at = offset
+    while at < r.len() {
+        let chunk = r.chunk_at(at)
+        while at - chunk.start < chunk.text.len() {
+            let d = std.text.decode_char(chunk.text, at - chunk.start)
+            if !f(at, d.c) {
+                return
+            }
+            at += d.len
+        }
+    }
+}
+
+/// Calls `f` with the offset and the char of each char before `offset` (a
+/// boundary), nearest first, until it answers false.
+fn Rope.each_char_before(r: Rope, offset: u64, f: (u64, u32) -> bool) {
+    let at = std.num.min(offset, r.len())
+    while at > 0 {
+        let chunk = r.chunk_at(at - 1)
+        while at > chunk.start {
+            at = chunk.start + std.text.char_start_before(chunk.text, at - chunk.start)
+            if !f(at, std.text.scalar_at(chunk.text, at - chunk.start)) {
+                return
+            }
+        }
+    }
+}
+
+/// The text of `range`.
+fn Rope.slice(r: Rope, range: Span) -> str {
+    let end = std.num.min(range.end, r.len())
+    let at = range.start
+    let out = ""
+    if at < end {
+        out.reserve(end - at)
+    }
+    while at < end {
+        let chunk = r.chunk_at(at)
+        let stop = std.num.min(end - chunk.start, chunk.text.len())
+        out.push(chunk.text[at - chunk.start..stop])
+        at = chunk.start + stop
+    }
+    out
+}
+
+fn Rope.to_str(r: Rope) -> str { r.slice(Span { start: 0, end: r.len() }) }
+
+/// Whether `range` reads `text`, without copying it.
+fn Rope.equals(r: Rope, range: Span, text: str) -> bool {
+    range.end <= r.len() && range.len() == text.len() && r.common_prefix(range, text) == text.len()
+}
+
+/// How many bytes `text` and the text from `range`'s start agree on, within
+/// `range`.
+fn Rope.common_prefix(r: Rope, range: Span, text: str) -> u64 {
+    let limit = std.num.min(range.len(), text.len())
+    let done: u64 = 0
+    let theirs: [u8] = text
+    while done < limit {
+        let chunk = r.chunk_at(range.start + done)
+        let ours: [u8] = chunk.text
+        let i = range.start + done - chunk.start
+        while i < ours.len() && done < limit {
+            if ours[i] != theirs[done] {
+                return done
+            }
+            i += 1
+            done += 1
+        }
+    }
+    done
+}
+
+/// How many bytes `text` and the text up to `range`'s end agree on, counted
+/// from their ends, within `range`.
+fn Rope.common_suffix(r: Rope, range: Span, text: str) -> u64 {
+    let limit = std.num.min(range.len(), text.len())
+    let done: u64 = 0
+    let theirs: [u8] = text
+    while done < limit {
+        let chunk = r.chunk_at(range.end - done - 1)
+        let ours: [u8] = chunk.text
+        let i = range.end - done - chunk.start
+        while i > 0 && done < limit {
+            if ours[i - 1] != theirs[theirs.len() - done - 1] {
+                return done
+            }
+            i -= 1
+            done += 1
+        }
+    }
+    done
+}
+
+// ---- Units ----
+
+/// What the text before `offset` (a boundary) measures.
+fn Rope.measure_to(r: Rope, offset: u64) -> Measure {
+    let at = std.num.min(offset, r.len())
+    let m = Measure {}
+    measure_before(r.root, at, mut m)
+    m
+}
+
+priv fn measure_before(node: Node, at: u64, mut m: Measure) {
+    if at == 0 {
+        return
+    }
+    if at >= node.sum.bytes {
+        m = m.plus(node.sum)
+        return
+    }
+    if node.kids.is_empty() {
+        m = m.plus(Measure.of(node.text[0..at]))
+        return
+    }
+    let left = at
+    for kid in node.kids {
+        if left <= kid.sum.bytes {
+            measure_before(kid, left, mut m)
+            return
+        }
+        m = m.plus(kid.sum)
+        left -= kid.sum.bytes
+    }
+}
+
+/// The unit an offset is given in.
+@derive(Copy, Eq, Show)
+priv enum Unit16 { Chars, Units, Breaks }
+
+priv fn unit_of(m: Measure, unit: Unit16) -> u64 {
+    match unit {
+        .Chars => m.chars,
+        .Units => m.units,
+        .Breaks => m.breaks,
+    }
+}
+
+/// The offset where `count` of a unit are passed: just after them for line
+/// breaks, and for a UTF-16 unit inside a pair, past the pair.
+priv fn offset_in(node: Node, count: u64, unit: Unit16) -> u64 {
+    if count == 0 {
+        return 0
+    }
+    if count > unit_of(node.sum, unit) {
+        return node.sum.bytes
+    }
+    if !node.kids.is_empty() {
+        let left = count
+        let base: u64 = 0
+        for kid in node.kids {
+            let has = unit_of(kid.sum, unit)
+            if left <= has {
+                return base + offset_in(kid, left, unit)
+            }
+            left -= has
+            base += kid.sum.bytes
+        }
+        return base
+    }
+    let left = count
+    let at: u64 = 0
+    while at < node.text.len() && left > 0 {
+        let lead = node.text.byte(at)
+        let used: u64 = match unit {
+            .Chars => 1,
+            .Units => if lead >= 0xF0 { 2 } else { 1 },
+            .Breaks => if lead == '\n' { 1 } else { 0 },
+        }
+        left = if used > left { 0 } else { left - used }
+        at += std.text.scalar_len(lead)
+    }
+    at
+}
+
+/// The offset of the `count`th char; the text's end past the last one.
+fn Rope.offset_of_char(r: Rope, count: u64) -> u64 { offset_in(r.root, count, .Chars) }
+
+/// The offset of UTF-16 position `units`; past the char when it is inside a
+/// surrogate pair, the text's end when it is past it.
+fn Rope.offset_of_utf16(r: Rope, units: u64) -> u64 { offset_in(r.root, units, .Units) }
+
+/// Where line `line` (from 0) starts; a line past the last is the last.
+fn Rope.line_start(r: Rope, line: u64) -> u64 {
+    offset_in(r.root, std.num.min(line, r.root.sum.breaks), .Breaks)
+}
+
+/// The line `offset` is on.
+fn Rope.line_of(r: Rope, offset: u64) -> u64 { r.measure_to(offset).breaks }
+
+/// Where line `line` ends, before its line break.
+fn Rope.line_end(r: Rope, line: u64) -> u64 {
+    if line + 1 >= r.line_count() { r.len() } else { r.line_start(line + 1) - 1 }
+}
+
+/// What line `line` spans, without its line break.
+fn Rope.line_range(r: Rope, line: u64) -> Span { Span { start: r.line_start(line), end: r.line_end(line) } }
+
+/// The text of line `line`, without its line break.
+fn Rope.line_text(r: Rope, line: u64) -> str { r.slice(r.line_range(line)) }
+
+// ---- Positions ----
+
+/// A line and what is before the position on it, both from 0. The column is
+/// in bytes or in UTF-16 units, as the function using it says.
+@derive(Copy, Eq, Ord, Show)
+struct Position {
+    line: u64 = 0,
+    column: u64 = 0,
+}
+
+/// The line of `offset` and the bytes before it there.
+fn Rope.position(r: Rope, offset: u64) -> Position {
+    let at = r.clip(offset)
+    let line = r.line_of(at)
+    Position { line, column: at - r.line_start(line) }
+}
+
+/// The offset of a position in bytes, at most its line's end and not inside
+/// a char.
+fn Rope.offset_of(r: Rope, p: Position) -> u64 {
+    let line = r.line_range(p.line)
+    r.clip(line.start + std.num.min(p.column, line.len()))
+}
+
+/// The line of `offset` and the UTF-16 units before it there: the positions
+/// of language servers and most platform APIs.
+fn Rope.position_utf16(r: Rope, offset: u64) -> Position {
+    let m = r.measure_to(r.clip(offset))
+    Position { line: m.breaks, column: m.units - r.measure_to(r.line_start(m.breaks)).units }
+}
+
+/// The offset of a UTF-16 position: a column past the line's end is its end,
+/// a line past the last the text's end, a column inside a surrogate pair the
+/// start of its char.
+fn Rope.offset_of_utf16_position(r: Rope, p: Position) -> u64 {
+    if p.line >= r.line_count() {
+        return r.len()
+    }
+    let line = r.line_range(p.line)
+    let units = r.measure_to(line.start).units + std.num.min(p.column, line.len())
+    let at = std.num.min(r.offset_of_utf16(units), line.end)
+    if r.measure_to(at).units > units { r.char_start_before(at) } else { at }
+}
+
+// ---- Clusters ----
+
+/// Where the grapheme cluster starting at `offset` ends (UAX #29, extended);
+/// the text's end there. A cluster never crosses more of the text than it
+/// has, however the text is cut in pieces.
+fn Rope.next_cluster(r: Rope, offset: u64) -> u64 {
+    let start = r.clip(offset)
+    if start >= r.len() {
+        return r.len()
+    }
+    let reach = CLUSTER_WINDOW
+    loop {
+        let end = r.clip(start + reach)
+        let window = r.slice(Span { start, end })
+        if !window.is_empty() {
+            let next = start + std.text.next_grapheme(window, 0)
+            // Reaching the window's edge, it may go on past it.
+            if next < end || end == r.len() {
+                break next
+            }
+        }
+        reach *= 2
+    }
+}
+
+/// Where the grapheme cluster ending at `offset` starts; 0 at the text's
+/// start.
+fn Rope.prev_cluster(r: Rope, offset: u64) -> u64 {
+    let end = r.clip(offset)
+    if end == 0 {
+        return 0
+    }
+    let start = r.definite_border(r.clip(if end > CLUSTER_WINDOW { end - CLUSTER_WINDOW } else { 0 }))
+    let window = r.slice(Span { start, end })
+    start + std.text.prev_grapheme(window, window.len())
+}
+
+/// The nearest offset at or before `offset` where a cluster starts whatever
+/// comes before it: the pair of chars there parts, and the one before is no
+/// joiner, mark or flag letter whose own past decides.
+priv fn Rope.definite_border(r: Rope, offset: u64) -> u64 {
+    let at = offset
+    while at > 0 {
+        let before = r.char_start_before(at)
+        let c = r.char_at(before) ?? 0
+        let next = r.char_at(at) ?? 0
+        if c < 0x80 && next < 0x80 {
+            if !(c == '\r' && next == '\n') {
+                return at
+            }
+        } else if parts(c, next) && parts('a', c) {
+            return at
+        }
+        at = before
+    }
+    0
+}
+
+/// Whether a cluster ends between `a` and `b` on their own.
+priv fn parts(a: u32, b: u32) -> bool {
+    let pair = std.text.from_scalar(a)
+    let first = pair.len()
+    pair.push(std.text.from_scalar(b))
+    std.text.next_grapheme(pair, 0) == first
+}

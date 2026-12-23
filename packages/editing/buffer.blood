@@ -1,0 +1,322 @@
+// Ported from nsh crates/nsh-base/src/editor/buffer.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Blood's own rope counts only `\n` as a line break, so nsh's second line index is not needed.
+namespace editing
+
+/// The undo steps kept; older ones are dropped.
+const MAX_UNDO_STEPS: u64 = 1000
+/// A step with this many replacements takes no more: undoing it stays quick.
+const MAX_EDITS_PER_STEP: u64 = 10000
+/// A pause this long in typing or deleting starts a new undo step, for a
+/// text that is told the time (`Buffer.tick`, `Field.tick`).
+const UNDO_PAUSE_MS: f64 = 500.0
+
+/// One change as applied: `range`, in the text as the earlier changes of the
+/// same list left it, became `new_len` bytes. Following a list in order
+/// turns the old text into the new one.
+@derive(Copy, Eq, Show)
+struct Change {
+    range: Span,
+    new_len: u64,
+}
+
+/// How an edit groups into undo steps: a run of typing, or of deleting, at
+/// one place is one step.
+@derive(Copy, Eq, Show)
+enum EditKind {
+    Typing,
+    /// Backspace or Delete.
+    Deleting,
+    /// Anything else, a step of its own.
+    Other,
+}
+
+/// Which side of an edit an offset at its border keeps to: before what was
+/// put in, or after it.
+@derive(Copy, Eq, Show)
+enum Bias { Left, Right }
+
+/// The `old_count` lines from `first` on became `new_count` lines.
+@derive(Copy, Eq, Show)
+struct LineSpan {
+    first: u64,
+    old_count: u64,
+    new_count: u64,
+}
+
+/// `text` in place of the bytes of `range`; at an empty range, an insertion.
+@derive(Eq, Show)
+struct Replacement {
+    range: Span,
+    text: str = "",
+}
+
+/// One replacement of an undo step: at `offset`, in the text as the earlier
+/// ones of the step left it, `old` became `new`.
+@derive(Default)
+priv struct Edit {
+    offset: u64,
+    old: str,
+    new: str,
+}
+
+priv struct Step {
+    edits: Vec<Edit>,
+    before: Selections,
+    after: Selections,
+    kind: EditKind,
+}
+
+/// What an undo or a redo did: the changes made, and the selections to put
+/// back.
+struct Replayed {
+    changes: Vec<Change>,
+    selections: Selections,
+}
+
+/// An editor's text with its undo history. Line breaks are `\n`: `\r\n` and
+/// `\r` become it on their way in. Read it through `text`; change it only
+/// through these functions, which keep the history right.
+struct Buffer {
+    text: Rope = Rope {},
+    /// Grows with every change (edits, undo, redo, reset).
+    version: u64 = 0,
+    /// The lines the last change list touched: one span over all of it, for
+    /// what is laid out or colored line by line.
+    last_lines: Option<LineSpan> = .None,
+    priv undo: std.VecDeque<Step> = std.VecDeque.new<Step>(),
+    priv redo: Vec<Step> = [],
+    /// Whether the next edit may join the last undo step.
+    priv open: bool = false,
+    priv now_ms: Option<f64> = .None,
+    priv edited_ms: Option<f64> = .None,
+}
+
+fn Buffer.new(text: str) -> Buffer { Buffer { text: Rope.new(normalize_breaks(text)) } }
+
+/// The text of `range`, its ends moved into the text and out of any char.
+fn Buffer.slice(b: Buffer, range: Span) -> str {
+    let start = b.text.clip(range.start)
+    b.text.slice(Span { start, end: std.num.max(start, b.text.clip(range.end)) })
+}
+
+/// The time of the input that comes next, in milliseconds of any clock that
+/// runs forward: edits a pause apart are undone apart. Without it only the
+/// kind of an edit and its place group edits, as in nsh.
+fn Buffer.tick(mut b: Buffer, now_ms: f64) {
+    b.now_ms = .Some(now_ms)
+    if b.edited_ms is .Some(last) && now_ms - last >= UNDO_PAUSE_MS {
+        b.open = false
+    }
+}
+
+/// Applies `edits` at once: ranges of the text as it is now, sorted, none
+/// overlapping another. `before` are the selections undoing it puts back,
+/// `after` those redoing it does. Gives the changes made, none when every
+/// range read its replacement already.
+fn Buffer.edit(mut b: Buffer, move edits: Vec<Replacement>, before: Selections, after: Selections, kind: EditKind) -> Vec<Change> {
+    let len = b.text.len()
+    let applied: Vec<Edit> = []
+    let changes: Vec<Change> = []
+    let lines: Option<LineSpan> = .None
+    // How much longer the edits so far made what is before the next one.
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    let floor: u64 = 0
+    let word_break = false
+    for e in edits {
+        let first = std.num.min(e.range.start, len)
+        let last = std.num.clamp(e.range.end, first, len)
+        let start = std.num.max(b.text.clip(first + grown - shrunk), floor)
+        let end = std.num.max(b.text.clip(last + grown - shrunk), start)
+        let range = Span { start, end }
+        let new = normalize_breaks(e.text)
+        if b.text.equals(range, new) {
+            floor = end
+            continue
+        }
+        if kind == .Typing && begins_with_space(new) && ends_in_word(b.text, start) {
+            word_break = true
+        }
+        let old = b.text.slice(range)
+        swap_text(mut b, start, old, new, mut lines)
+        grown += new.len()
+        shrunk += old.len()
+        floor = start + new.len()
+        changes.push(Change { range, new_len: new.len() })
+        applied.push(Edit { offset: start, old: move old, new: move new })
+    }
+    b.last_lines = lines
+    if changes.is_empty() {
+        return changes
+    }
+    b.version += 1
+    b.redo.clear()
+    record(mut b, move applied, before, after, kind, word_break)
+    changes
+}
+
+/// Replaces the whole text as one edit that can be undone, changing only
+/// what is between the start and the end both texts share.
+fn Buffer.set_text(mut b: Buffer, text: str, before: Selections, after: Selections) -> Vec<Change> {
+    let new = normalize_breaks(text)
+    let old_len = b.text.len()
+    let prefix = floor_offset(new, b.text.common_prefix(Span { start: 0, end: old_len }, new))
+    let rest: view str = new[prefix..]
+    let suffix = b.text.common_suffix(Span { start: prefix, end: old_len }, rest)
+    while !new.is_char_boundary(new.len() - suffix) {
+        suffix -= 1
+    }
+    let range = Span { start: prefix, end: old_len - suffix }
+    b.edit([Replacement { range, text: new[prefix..new.len() - suffix].clone() }], before, after, .Other)
+}
+
+/// A new document: the text, without history.
+fn Buffer.reset(mut b: Buffer, text: str) {
+    let old_count = b.text.line_count()
+    let next = Buffer.new(text)
+    next.version = b.version + 1
+    next.last_lines = .Some(LineSpan { first: 0, old_count, new_count: next.text.line_count() })
+    next.now_ms = b.now_ms
+    b = move next
+}
+
+/// Undoes the last step; None without one.
+fn Buffer.undo(mut b: Buffer) -> Option<Replayed> {
+    let .Some(step) = b.undo.pop_back() else { return .None }
+    let lines: Option<LineSpan> = .None
+    let changes: Vec<Change> = []
+    for i in 0..step.edits.len() {
+        let e = step.edits[step.edits.len() - 1 - i]
+        swap_text(mut b, e.offset, e.new, e.old, mut lines)
+        changes.push(Change { range: Span { start: e.offset, end: e.offset + e.new.len() }, new_len: e.old.len() })
+    }
+    replayed(mut b, lines)
+    let selections = step.before.clone()
+    b.redo.push(move step)
+    .Some(Replayed { changes: move changes, selections: move selections })
+}
+
+/// Redoes the last step undone; None without one.
+fn Buffer.redo(mut b: Buffer) -> Option<Replayed> {
+    let .Some(step) = b.redo.try_pop() else { return .None }
+    let lines: Option<LineSpan> = .None
+    let changes: Vec<Change> = []
+    for e in step.edits {
+        swap_text(mut b, e.offset, e.old, e.new, mut lines)
+        changes.push(Change { range: Span { start: e.offset, end: e.offset + e.old.len() }, new_len: e.new.len() })
+    }
+    replayed(mut b, lines)
+    let selections = step.after.clone()
+    b.undo.push_back(move step)
+    .Some(Replayed { changes: move changes, selections: move selections })
+}
+
+priv fn replayed(mut b: Buffer, lines: Option<LineSpan>) {
+    b.version += 1
+    b.last_lines = lines
+    b.open = false
+}
+
+fn Buffer.can_undo(b: Buffer) -> bool { !b.undo.is_empty() }
+
+fn Buffer.can_redo(b: Buffer) -> bool { !b.redo.is_empty() }
+
+/// The next edit starts a new undo step.
+fn Buffer.break_undo_group(mut b: Buffer) { b.open = false }
+
+/// `old` at `start` becomes `new`; `lines` grows by the lines it touches.
+priv fn swap_text(mut b: Buffer, start: u64, old: str, new: str, mut lines: Option<LineSpan>) {
+    let first = b.text.line_of(start)
+    let old_count = 1 + Measure.of(old).breaks
+    let new_count = 1 + Measure.of(new).breaks
+    lines = match lines {
+        .None => .Some(LineSpan { first, old_count, new_count }),
+        .Some(so_far) => {
+            let low = std.num.min(so_far.first, first)
+            let high = std.num.max(so_far.first + so_far.new_count, first + old_count)
+            .Some(LineSpan {
+                first: low,
+                old_count: high + so_far.old_count - so_far.new_count - low,
+                new_count: high + new_count - old_count - low,
+            })
+        },
+    }
+    b.text.replace(Span { start, end: start + old.len() }, new)
+}
+
+/// Keeps `edits` as a new undo step or joins them to the last one.
+priv fn record(mut b: Buffer, move edits: Vec<Edit>, before: Selections, after: Selections, kind: EditKind, word_break: bool) {
+    let joins = b.open && kind != .Other && !word_break && last_step_takes(b, before, kind)
+    b.open = true
+    b.edited_ms = b.now_ms
+    if joins {
+        let .Some(last) = b.undo.pop_back() else { return }
+        last.after = after.clone()
+        for e in move edits {
+            coalesce(mut last.edits, move e)
+        }
+        b.undo.push_back(move last)
+        return
+    }
+    b.undo.push_back(Step { edits: move edits, before: before.clone(), after: after.clone(), kind })
+    if b.undo.len() > MAX_UNDO_STEPS {
+        let _dropped = b.undo.pop_front()
+    }
+}
+
+priv fn last_step_takes(b: Buffer, before: Selections, kind: EditKind) -> bool {
+    let .Some(last) = b.undo.back() else { return false }
+    last.kind == kind && last.edits.len() < MAX_EDITS_PER_STEP && last.after.same_places(before)
+}
+
+/// Adds `e` to a step's edits, joined with the last when both make one
+/// replacement: a run of typing, of backspaces or of deletes.
+priv fn coalesce(mut edits: Vec<Edit>, move e: Edit) {
+    let i = edits.len()
+    if i > 0 {
+        let last = std.mem.take(mut edits[i - 1])
+        let joined = true
+        if e.old.is_empty() && e.offset == last.offset + last.new.len() {
+            last.new.push(e.new)
+        } else if e.new.is_empty() && last.new.is_empty() && e.offset + e.old.len() == last.offset {
+            last.offset = e.offset
+            last.old = "${e.old}${last.old}"
+        } else if e.new.is_empty() && last.new.is_empty() && e.offset == last.offset {
+            last.old.push(e.old)
+        } else {
+            joined = false
+        }
+        edits[i - 1] = move last
+        if joined {
+            return
+        }
+    }
+    edits.push(move e)
+}
+
+priv fn begins_with_space(text: str) -> bool { !text.is_empty() && is_space(std.text.scalar_at(text, 0)) }
+
+priv fn ends_in_word(text: Rope, at: u64) -> bool { if text.char_before(at) is .Some(c) { is_word_char(c) } else { false } }
+
+/// `offset` carried through `changes`: one inside a replaced range goes to
+/// its start or its new end by `bias`; at an insertion, before or after it.
+fn map_offset(changes: [Change], offset: u64, bias: Bias) -> u64 {
+    let at = offset
+    for change in changes {
+        let start = change.range.start
+        let end = change.range.end
+        if at < start {
+            continue
+        }
+        if start == end {
+            if at > start || bias == .Right {
+                at += change.new_len
+            }
+        } else if at >= end {
+            at = at - (end - start) + change.new_len
+        } else if at > start {
+            at = if bias == .Left { start } else { start + change.new_len }
+        }
+    }
+    at
+}

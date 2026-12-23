@@ -1,0 +1,247 @@
+// Ported from nsh crates/nsh-core/src/storage.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace appdata
+
+/// Whether `value` is refused for want of room.
+priv fn is_refused(mut s: Storage, key: str, value: str) -> bool {
+    try { s.set(key, value)?; false } catch {
+        StorageFull.OverQuota { .. } => true,
+        StorageFull.Refused { .. } => false,
+    }
+}
+
+test "a change is made at once and waits to be kept" {
+    let s = Storage.of([("a", "1")])
+    assert s.get("a") == .Some("1")
+    assert !s.has_unsaved()
+    s.set("b", "2")?
+    s.remove("a")
+    assert !s.remove("missing")
+    assert s.keys() == ["b"]
+    assert s.has_unsaved()
+    let changes: Vec<StorageChange> = [.Remove { key: "a" }, .Set { key: "b", value: "2" }]
+    assert s.take_unsaved() == changes
+    assert !s.has_unsaved()
+    // The same value again changes nothing.
+    s.set("b", "2")?
+    s.remove("missing")
+    assert !s.has_unsaved()
+    s.clear()
+    let cleared: Vec<StorageChange> = [.Clear]
+    assert s.take_unsaved() == cleared
+    s.clear()
+    assert !s.has_unsaved()
+}
+
+test "a key changed twice is kept once, as it is now" {
+    let s = Storage.of([("a", "1"), ("b", "2")])
+    for i in 0..5 { s.set("a", "${i}")? }
+    s.set("new", "x")?
+    s.remove("new")
+    let changes: Vec<StorageChange> = [.Set { key: "a", value: "4" }, .Remove { key: "new" }]
+    assert s.take_unsaved() == changes
+    // What went with a clear is not removed once more.
+    s.set("c", "3")?
+    s.clear()
+    s.set("d", "4")?
+    s.set("e", "5")?
+    s.remove("e")
+    let after: Vec<StorageChange> = [.Clear, .Set { key: "d", value: "4" }]
+    assert s.take_unsaved() == after
+}
+
+test "keys come in order" {
+    let s = Storage.new()
+    s.set("b", "2")?
+    s.set("a", "1")?
+    s.set("ab", "3")?
+    assert s.keys() == ["a", "ab", "b"]
+    assert s.entries() == [("a", "1"), ("ab", "3"), ("b", "2")]
+    assert s.len() == 3
+    assert s.has("ab") && !s.has("c")
+    assert s.get("c") == .None
+}
+
+test "the quota is checked" {
+    let s = Storage.new()
+    s.set("k", std.text.repeat("x", STORAGE_QUOTA - 1))?
+    assert is_refused(mut s, "j", "y")
+    // Replacing a value counts the new one only.
+    s.set("k", std.text.repeat("z", STORAGE_QUOTA - 1))?
+    assert s.bytes() == STORAGE_QUOTA
+}
+
+test "the quota counts UTF-8 bytes and is freed on removal" {
+    let s = Storage.new(100)
+    // "键" is three bytes, "😀" four.
+    s.set("键", std.text.repeat("😀", 24))?
+    assert s.bytes() == 99
+    assert is_refused(mut s, "x", "y")
+    // A refused value leaves the entries as they were.
+    assert s.keys() == ["键"]
+    assert s.bytes() == 99
+    s.remove("键")
+    assert s.bytes() == 0
+    s.set("x", std.text.repeat("y", 99))?
+    s.clear()
+    assert s.is_empty()
+    s.set("x", std.text.repeat("y", 99))?
+}
+
+test "the quota counts what was loaded" {
+    let s = Storage.of([("k", std.text.repeat("v", 99))], 100)
+    assert is_refused(mut s, "a", "b")
+    s.set("k", "small")?
+    s.set("a", "b")?
+    assert s.bytes() == 8
+}
+
+test "a value that does not grow the storage is kept over the quota" {
+    let s = Storage.of([("k", std.text.repeat("v", 110))], 100)
+    // Only a value that would grow it is refused.
+    assert is_refused(mut s, "k", std.text.repeat("v", 111))
+    assert is_refused(mut s, "a", "b")
+    s.set("k", std.text.repeat("w", 110))?
+    s.set("k", std.text.repeat("v", 105))?
+    assert s.get("k").unwrap_or("").len() == 105
+}
+
+test "a refusal says how much was asked" {
+    let s = Storage.new(10)
+    let why = try { s.set("key", "12345678")?; "" } catch { full => "${full}" }
+    assert why == "storage is full: 11 bytes would exceed the quota of 10"
+}
+
+test "a value the device refuses is not kept" {
+    let s = Storage.of([("draft", "old")])
+    let other = s.watch()
+    let why = try { s.set_kept("draft", "new", Watcher {}) { _ => false }?; "" } catch { full => "${full}" }
+    assert why == "the device refused to keep 8 bytes"
+    let refused = try { s.set_kept("added", "1", Watcher {}) { _ => false }?; false } catch {
+        StorageFull.Refused { bytes } => bytes == 6,
+        StorageFull.OverQuota { .. } => false,
+    }
+    assert refused
+    assert s.get("draft") == .Some("old")
+    assert s.keys() == ["draft"]
+    assert s.heard(other).is_empty()
+}
+
+test "a value the device keeps is not unsaved" {
+    let s = Storage.of([("draft", "old")])
+    let kept = ""
+    s.set_kept("draft", "new", Watcher {}) { change => kept = "${change.key() ?? ""}=${change.value() ?? ""}"; true }?
+    assert kept == "draft=new"
+    assert s.get("draft") == .Some("new")
+    assert !s.has_unsaved()
+    // The same value is not asked for again.
+    let asked = false
+    s.set_kept("draft", "new", Watcher {}) { _ => asked = true; true }?
+    assert !asked
+}
+
+test "changes made elsewhere are taken in and not kept again" {
+    let s = Storage.of([("a", "1")])
+    s.changed_elsewhere(.Set { key: "a", value: "2" })
+    s.changed_elsewhere(.Set { key: "b", value: "3" })
+    assert s.get("a") == .Some("2")
+    assert s.keys() == ["a", "b"]
+    s.changed_elsewhere(.Remove { key: "a" })
+    assert s.keys() == ["b"]
+    s.changed_elsewhere(.Clear)
+    assert s.is_empty()
+    assert !s.has_unsaved()
+    s.reloaded([("a", "1")])
+    assert s.get("a") == .Some("1")
+    assert !s.has_unsaved()
+}
+
+test "changes made elsewhere count toward the quota" {
+    let s = Storage.new(100)
+    s.changed_elsewhere(.Set { key: "k", value: std.text.repeat("x", 99) })
+    assert is_refused(mut s, "j", "y")
+    s.changed_elsewhere(.Set { key: "k", value: "x" })
+    // "k" and "x", then "j" and its value: the quota exactly.
+    s.set("j", std.text.repeat("y", 97))?
+    s.changed_elsewhere(.Remove { key: "j" })
+    s.set("i", std.text.repeat("y", 97))?
+    assert s.bytes() == 100
+}
+
+test "watchers hear others' changes only" {
+    let s = Storage.of([("a", "1")])
+    let first = s.watch()
+    let second = s.watch()
+    s.set("theme", "dark", first)?
+    // Unchanged: nothing to hear.
+    s.set("theme", "dark", first)?
+    s.remove("missing", first)
+    s.remove("a")
+    s.set("own", "x", second)?
+    s.clear()
+    s.clear()
+    let by_first: Vec<StorageChange> = [.Remove { key: "a" }, .Set { key: "own", value: "x" }, .Clear]
+    assert s.heard(first) == by_first
+    let by_second: Vec<StorageChange> = [.Set { key: "theme", value: "dark" }, .Remove { key: "a" }, .Clear]
+    assert s.heard(second) == by_second
+    // Heard once.
+    assert s.heard(second).is_empty()
+    s.unwatch(first)
+    s.set("b", "2")?
+    assert s.heard(first).is_empty()
+    assert s.heard(second).len() == 1
+}
+
+test "watchers hear what other programs changed" {
+    let s = Storage.of([("a", "1"), ("b", "2")])
+    let w = s.watch()
+    s.changed_elsewhere(.Set { key: "a", value: "one" })
+    // What the entries hold already.
+    s.changed_elsewhere(.Set { key: "a", value: "one" })
+    s.changed_elsewhere(.Remove { key: "missing" })
+    s.changed_elsewhere(.Remove { key: "b" })
+    let told: Vec<StorageChange> = [.Set { key: "a", value: "one" }, .Remove { key: "b" }]
+    assert s.heard(w) == told
+    // Read again: what changed is told key by key.
+    s.reloaded([("a", "1"), ("b", "2")])
+    let again: Vec<StorageChange> = [.Set { key: "a", value: "1" }, .Set { key: "b", value: "2" }]
+    assert s.heard(w) == again
+    s.changed_elsewhere(.Set { key: "c", value: "3" })
+    s.changed_elsewhere(.Remove { key: "a" })
+    s.heard(w)
+    s.reloaded([("a", "1"), ("b", "2")])
+    let differs: Vec<StorageChange> = [.Set { key: "a", value: "1" }, .Remove { key: "c" }]
+    assert s.heard(w) == differs
+    s.changed_elsewhere(.Clear)
+    s.changed_elsewhere(.Clear)
+    let cleared: Vec<StorageChange> = [.Clear]
+    assert s.heard(w) == cleared
+}
+
+test "a change names its key and value" {
+    let set: StorageChange = .Set { key: "k", value: "v" }
+    assert set.key() == .Some("k")
+    assert set.value() == .Some("v")
+    let removed: StorageChange = .Remove { key: "k" }
+    assert removed.key() == .Some("k")
+    assert removed.value() == .None
+    let cleared: StorageChange = .Clear
+    assert cleared.key() == .None
+    assert cleared.value() == .None
+}
+
+@derive(Eq, std.Json)
+priv struct Settings { theme: str, size: u32 }
+
+test "a value of any JSON type is kept as its text" {
+    let s = Storage.new()
+    s.set_as("settings", Settings { theme: "dark", size: 14 })?
+    assert s.get("settings") == .Some("{\"theme\":\"dark\",\"size\":14}")
+    assert s.get_as<Settings>("settings") == .Some(Settings { theme: "dark", size: 14 })
+    s.set_as("open", true)?
+    assert s.get_as<bool>("open") == .Some(true)
+    // Another type, a missing key and text that is no JSON answer nothing.
+    assert s.get_as<Settings>("open") == .None
+    assert s.get_as<bool>("missing") == .None
+    s.set("plain", "hello")?
+    assert s.get_as<str>("plain") == .None
+}

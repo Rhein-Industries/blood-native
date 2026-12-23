@@ -1,0 +1,118 @@
+// Ported from nsh crates/nsh-engine/src/storage.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace appdata
+
+priv fn data_with(platform: Platform, vars: [(str, str)]) -> Option<str> fails { std.Malformed } {
+    let map = std.sys.EnvMap.from(vars)?
+    provide { std.sys.Env.Fixed(move map) } { support_dir(platform) }
+}
+
+priv fn cache_with(platform: Platform, vars: [(str, str)]) -> Option<str> fails { std.Malformed } {
+    let map = std.sys.EnvMap.from(vars)?
+    provide { std.sys.Env.Fixed(move map) } { cache_dir(platform) }
+}
+
+test "data folders follow each platform" {
+    let home: Vec<(str, str)> = [("HOME", "/home/a"), ("APPDATA", r"C:\Users\a\AppData\Roaming")]
+    assert data_with(.Linux, home)? == .Some("/home/a/.local/share")
+    assert data_with(.Linux, [("XDG_DATA_HOME", "/data"), ("HOME", "/home/a")])? == .Some("/data")
+    // An empty variable counts as unset.
+    assert data_with(.Linux, [("XDG_DATA_HOME", ""), ("HOME", "/home/a")])? == .Some("/home/a/.local/share")
+    assert data_with(.MacOs, home)? == .Some("/home/a/Library/Application Support")
+    assert data_with(.Ios, home)? == .Some("/home/a/Library/Application Support")
+    assert data_with(.Windows, home)? == .Some(r"C:\Users\a\AppData\Roaming")
+    // Android's folder is the host's to give.
+    assert data_with(.Android, home)? == .None
+    assert data_with(.Linux, [("OTHER", "x")])? == .None
+}
+
+test "cache folders follow each platform" {
+    let home: Vec<(str, str)> = [("HOME", "/home/a"), ("LOCALAPPDATA", r"C:\Users\a\AppData\Local")]
+    assert cache_with(.Linux, home)? == .Some("/home/a/.cache")
+    assert cache_with(.Linux, [("XDG_CACHE_HOME", "/c"), ("HOME", "/home/a")])? == .Some("/c")
+    assert cache_with(.MacOs, home)? == .Some("/home/a/Library/Caches")
+    assert cache_with(.Windows, home)? == .Some(r"C:\Users\a\AppData\Local")
+    assert cache_with(.Android, home)? == .None
+}
+
+test "apps get folders of their own" {
+    assert app_dir_name("com.example.app") == "com.example.app"
+    assert app_dir_name("..app") == "..app"
+    // An id that is no folder name cannot reach another folder.
+    let bad: Vec<str> = ["", ".", "..", "../etc", "a/b", r"a\b", "a\0b", "C:", "C:x", "a:stream"]
+    for id in bad { assert app_dir_name(id) == "default" }
+}
+
+test "an app's folders sit under its name" {
+    let linux = std.sys.EnvMap.from([("HOME", "/home/a")])?
+    provide { std.sys.Env.Fixed(move linux) } {
+        assert AppDirs.of("com.example.app", .Linux) == .Some(AppDirs {
+            data: "/home/a/.local/share/com.example.app",
+            cache: "/home/a/.cache/com.example.app",
+            logs: "/home/a/.local/share/com.example.app/logs",
+        })
+        // A data folder of the app's own holds the logs too.
+        assert AppDirs.of("com.example.app", .Linux, .Some("/srv/notes")) == .Some(AppDirs {
+            data: "/srv/notes",
+            cache: "/home/a/.cache/com.example.app",
+            logs: "/srv/notes/logs",
+        })
+        // The host names a phone's folder, and the cache then goes in it.
+        assert AppDirs.of("x", .Android) == .None
+        assert AppDirs.of("x", .Android, .Some("/data/user/0/x/files")) == .Some(AppDirs {
+            data: "/data/user/0/x/files",
+            cache: "/data/user/0/x/files/cache",
+            logs: "/data/user/0/x/files/logs",
+        })
+    }
+    let windows = std.sys.EnvMap.from([("APPDATA", r"C:\Data"), ("LOCALAPPDATA", r"C:\Local"), ("USERPROFILE", r"C:\Users\a")])?
+    provide { std.sys.Env.Fixed(move windows) } {
+        assert AppDirs.of("", .Windows) == .Some(AppDirs {
+            data: r"C:\Data\default",
+            cache: r"C:\Local\default",
+            logs: r"C:\Data\default\logs",
+        })
+        assert home_dir(.Windows) == .Some(r"C:\Users\a")
+        assert home_dir(.Linux) == .None
+    }
+}
+
+priv fn resolved(template: str, home: Option<str>, platform: Platform) -> Option<str> {
+    try { .Some(resolve_data_dir(template, home, platform)?) } catch { Refused { .. } => .None }
+}
+
+test "an app's data folder is absolute or under the person's folder" {
+    let home: Option<str> = .Some("/home/a")
+    assert resolved(r"${homeDir}/.myapp", home, .Linux) == .Some("/home/a/.myapp")
+    assert resolved(r"${homeDir}/.myapp/ui", home, .Linux) == .Some("/home/a/.myapp/ui")
+    assert resolved(r"${homeDir}", home, .Linux) == .Some("/home/a")
+    assert resolved("/srv/myapp", .None, .Linux) == .Some("/srv/myapp")
+    // Refused: relative, other variables, `..`, a person's folder that is not known.
+    assert resolved(".myapp", home, .Linux) == .None
+    assert resolved(r"${homeDir}.myapp", home, .Linux) == .None
+    assert resolved(r"${appId}/data", home, .Linux) == .None
+    assert resolved(r"${homeDir}/${appId}", home, .Linux) == .None
+    assert resolved(r"${homeDir}/../elsewhere", home, .Linux) == .None
+    assert resolved("/srv/../etc", home, .Linux) == .None
+    // Refused: a rooted rest, which joining takes for a replacement of the person's folder.
+    assert resolved(r"${homeDir}//elsewhere", home, .Linux) == .None
+    assert resolved(r"${homeDir}/.myapp", .None, .Linux) == .None
+    assert resolved(r"${homeDir}/.myapp", .Some(""), .Linux) == .None
+}
+
+test "a data folder on Windows keeps to its drive and folder" {
+    let home: Option<str> = .Some(r"C:\Users\a")
+    assert resolved(r"${homeDir}/notes", home, .Windows) == .Some(r"C:\Users\a\notes")
+    assert resolved(r"${homeDir}\notes", home, .Windows) == .Some(r"C:\Users\a\notes")
+    assert resolved(r"D:\notes", home, .Windows) == .Some(r"D:\notes")
+    assert resolved(r"${homeDir}/\\elsewhere", home, .Windows) == .None
+    assert resolved(r"${homeDir}/C:/elsewhere", home, .Windows) == .None
+    assert resolved(r"${homeDir}\\srv\share\x", home, .Windows) == .None
+    assert resolved(r"${homeDir}/\\srv\share\x", home, .Windows) == .None
+    assert resolved(r"\notes", home, .Windows) == .None
+    assert resolved(r"D:\a\..\b", home, .Windows) == .None
+}
+
+test "a refused data folder says why" {
+    let why = try { resolve_data_dir("notes", .None, .Linux)? } catch { Refused { why } => why }
+    assert why == "the data folder `notes` is not an absolute path"
+}

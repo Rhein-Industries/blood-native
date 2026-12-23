@@ -21,9 +21,10 @@ namespace termview
     pub action: vt.KeyAction = .Press
     /// What the key types with its modifiers, if anything.
     pub text: str = ""
-    /// What a character key types with Shift, and what it types on a US keyboard. For programs that
-    /// ask for kitty's alternate keys.
+    /// What a character key types with Shift.
     pub shifted: Option<u32> = .None
+    /// What the key types on a US keyboard, without Shift. On a keyboard with other letters (Cyrillic,
+    /// Greek) this is what Ctrl+C and the like go by.
     pub base: Option<u32> = .None
 }
 
@@ -38,7 +39,7 @@ pub fn Press.named(name: str, mods: Mods) -> Option<Press> {
     let c: u32 = d.c
     if d.len != name.len() || c < 32 || c == 127 { return .None }
     let types = !mods.ctrl && !mods.cmd
-    let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    let low: u32 = std.text.lower_char(std.text.Char(c))
     .Some(Press {
         key: .Char(low)
         mods
@@ -94,7 +95,7 @@ priv fn function_key(name: str) -> Option<vt.Key> {
 /// On every system they are Ctrl+Tab, Ctrl+Shift with a letter, and Command or Super with anything
 /// but the three line editing keys of a Mac.
 pub fn encode_key(p: Press, k: Keyboard) -> Option<std.bytes.Bytes> {
-    if clipboard_key(p, k.apple).is_some() || left_to_system(p, k.apple) { return .None }
+    if clipboard_chord(p, k.apple).is_some() || left_to_system(p, k.apple) { return .None }
     let out = std.bytes.Bytes.new()
     if p.mods.cmd {
         let line = if k.apple && p.action != .Release { apple_line_key(p) } else { "" }
@@ -108,13 +109,16 @@ pub fn encode_key(p: Press, k: Keyboard) -> Option<std.bytes.Bytes> {
             out.push_str(word)
             return .Some(out)
         }
-    } else if types_text(p, k.apple) && !k.kitty.report_all() && !k.modes.win32_input { return .None }
+    } else if types_text(p, k.apple) && p.action != .Release && !k.kitty.report_all() && !k.modes.win32_input { return .None }
+    // The other protocols tell the program both keys.
+    let key = if k.kitty.is_empty() && k.modes.modify_other_keys == .Off && !k.modes.win32_input { latin_key(p) } else { p.key }
+    let same = key == p.key
     let ev = vt.KeyEvent {
-        key: p.key
+        key
         mods: vt.KeyMods { shift: p.mods.shift, alt: p.mods.alt, ctrl: p.mods.ctrl }
         action: p.action
-        text: p.text.clone()
-        shifted_key: p.shifted
+        text: if same || p.text.is_empty() { p.text.clone() } else { latin_text(key, p.mods.shift) }
+        shifted_key: if same { p.shifted } else { .None }
         base_layout_key: p.base
     }
     let alt: vt.OptionAsAlt = if k.apple { .None } else { .Both }
@@ -128,12 +132,16 @@ pub fn encode_key(p: Press, k: Keyboard) -> Option<std.bytes.Bytes> {
 /// Command with C and V on Apple's systems. Elsewhere Ctrl+Shift with them, as in other terminals,
 /// where Ctrl+C is the program's, and Ctrl+Insert and Shift+Insert.
 pub fn clipboard_key(p: Press, apple: bool) -> Option<Clipboard> {
-    if p.action == .Release || p.mods.alt { return .None }
+    if p.action == .Release { .None } else { clipboard_chord(p, apple) }
+}
+
+priv fn clipboard_chord(p: Press, apple: bool) -> Option<Clipboard> {
+    if p.mods.alt { return .None }
     let m = p.mods
     if p.key is .Insert && !apple && !m.cmd && m.ctrl != m.shift { return .Some(if m.ctrl { .Copy } else { .Paste }) }
     let held = if apple { m.cmd && !m.ctrl && !m.shift } else { m.ctrl && m.shift && !m.cmd }
     if !held { return .None }
-    let .Char(c) = p.key else { return .None }
+    let .Char(c) = latin_key(p) else { return .None }
     match c {
         'c' | 'C' => .Some(.Copy)
         'v' | 'V' => .Some(.Paste)
@@ -141,9 +149,25 @@ pub fn clipboard_key(p: Press, apple: bool) -> Option<Clipboard> {
     }
 }
 
+/// The key as shortcuts know it: by what it types on a US keyboard, where it types a letter of
+/// another script. Not the top row's digits: a French keyboard types `é` there. Alt with a bracket
+/// would begin a sequence.
+priv fn latin_key(p: Press) -> vt.Key {
+    if p.key is .Char(c) && c >= 128 && p.base is .Some(b) && (is_letter(b) || !p.mods.alt && b >= '[' && b <= ']') {
+        .Char(b)
+    } else { p.key }
+}
+
+priv fn latin_text(key: vt.Key, shift: bool) -> str {
+    let .Char(c) = key else { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if shift { std.text.ascii_upper(c.to_u8()) } else { c.to_u8() })
+    out.to_str() ?? ""
+}
+
 priv fn left_to_system(p: Press, apple: bool) -> bool {
     let m = p.mods
-    match p.key {
+    match latin_key(p) {
         .Char('q') if !apple => m == (Mods { ctrl: true })
         .F(11) if !apple => m == (Mods {})
         // Alt+F4 and its like.
@@ -180,7 +204,7 @@ priv fn word_key(p: Press) -> str {
 /// Whether a key sends anything without a keyboard mode.
 priv fn is_bound(p: Press, k: Keyboard) -> bool {
     let m = p.mods
-    match p.key {
+    match latin_key(p) {
         .Char(c) => !types_text(p, k.apple) && (!m.ctrl || has_control(c) || shifted_has_control(p))
         .Tab | .Escape => !m.alt && !m.ctrl
         .Insert => m == (Mods {})

@@ -1,0 +1,329 @@
+// Ported from nsh crates/nsh-base/src/plot/{mod,keys}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The row under the pointer, a finger or the keys, and what a tooltip says of it and where it
+/// goes. Each function that can change the row returns whether it did.
+namespace plot
+
+/// The hovered row of a plot. The app keeps one per plot and gives it to `Laid.draw`.
+pub struct Hover {
+    pub row: Option<u64> = .None
+    /// The row before the last change, for a move from it and for fading out.
+    pub last: Option<u64> = .None
+    /// Where the pointer is on the drawing, unless the keys chose the row.
+    pub pointer: Option<layout.Point> = .None
+    /// Where a finger went down, and whether it moves the hover.
+    touch: Option<layout.Point> = .None
+    scrubbing: bool = false
+}
+
+priv fn Hover.go(mut h: Hover, row: Option<u64>) -> bool {
+    if h.row == row { return false }
+    h.last = h.row
+    h.row = row
+    true
+}
+
+/// Where a point of the drawing is on the plot, unless it is outside.
+priv fn Laid.inside(l: Laid, at: layout.Point) -> Option<layout.Point> {
+    let f = l.frame
+    if at.x < f.x || at.y < f.y || at.x > f.x + f.w || at.y > f.y + f.h { return .None }
+    .Some(layout.Point { x: at.x - f.x, y: at.y - f.y })
+}
+
+/// Whether the plot has dots or cells, which the pointer finds one by one.
+priv fn has_targets(l: Laid) -> bool {
+    for s in l.shapes { if s.kind is .Dots(_) | .Cells(_) { return true } }
+    false
+}
+
+/// The row at a point of the drawing: that of the nearest dot in reach or of the cell there, or
+/// without dots and cells the row nearest along the axis that the rows run on.
+pub fn Laid.row_at(l: Laid, at: layout.Point) -> Option<u64> {
+    let p = l.inside(at)?
+    if !has_targets(l) { return l.near.find(if l.across { p.y } else { p.x }) }
+    let best: Option<(u64, f64)> = .None
+    for s in l.shapes {
+        let .Dots(d) = s.kind else { continue }
+        let .Some(found) = dot_near(d.dots, p, d.hit) else { continue }
+        if best is .Some(b) && b.1 < found.1 { continue }
+        best = .Some(found)
+    }
+    if best is .Some(b) { return .Some(b.0) }
+    let (.Bands(x), .Bands(y)) = (l.x, l.y) else { return .None }
+    // Across a gap, the nearer of the two cells beside it.
+    let reach = std.f64.max(x.step() - x.width(), y.step() - y.width()) + 1.0
+    let i = l.shapes.len()
+    while i > 0 {
+        i -= 1
+        if l.shapes[i].kind is .Cells(c) && cell_at(c, p, reach) is .Some(row) { return .Some(row) }
+    }
+    .None
+}
+
+/// Whether the hover can be on a row: it has a place, or a dot or cell where the plot has those.
+pub fn Laid.holds(l: Laid, row: u64) -> bool {
+    if row >= l.rows { return false }
+    if !has_targets(l) { return row < l.places.len() && std.f64.is_finite(l.places[row]) }
+    for s in l.shapes {
+        if s.kind is .Dots(d) { for x in d.dots { if x.row == row { return true } } }
+        if s.kind is .Cells(c) { for x in c { if x.row == row { return true } } }
+    }
+    false
+}
+
+/// The pointer is at a point of the drawing, with no button down.
+pub fn Hover.point(mut h: Hover, l: Laid, at: layout.Point) -> bool {
+    if !l.interactive || l.inside(at).is_none() { return h.leave() }
+    h.pointer = .Some(at)
+    h.go(l.row_at(at))
+}
+
+/// The pointer left the plot, or the plot is gone or lost the focus.
+pub fn Hover.leave(mut h: Hover) -> bool {
+    h.pointer = .None
+    h.go(.None)
+}
+
+/// The plot was laid out again. A row that is no longer there is not hovered either.
+pub fn Hover.refresh(mut h: Hover, l: Laid) -> bool {
+    if h.last is .Some(row) && !l.holds(row) { h.last = .None }
+    let .Some(row) = h.row else { return false }
+    if l.interactive && l.holds(row) { return false }
+    let changed = h.leave()
+    if !l.holds(row) { h.last = .None }
+    changed
+}
+
+/// What became of an event: whether the plot took it, and whether the hovered row changed.
+@derive(Copy, Eq, Show) pub struct Taken { pub taken: bool = false, pub changed: bool = false }
+
+/// The first row from `from` in a direction that the hover can be on.
+priv fn row_from(l: Laid, from: u64, back: bool) -> Option<u64> {
+    let i = from
+    while i < l.rows {
+        if l.holds(i) { return .Some(i) }
+        if back && i == 0 { return .None }
+        i = if back { i - 1 } else { i + 1 }
+    }
+    .None
+}
+
+/// The row that a step from `from` goes to. Without a row it starts at the first one, or going back
+/// at the last, and at either end it stays. A row that is gone goes to the nearest end.
+priv fn step_row(l: Laid, from: Option<u64>, step: Step) -> Option<u64> {
+    let last: Option<u64> = if l.rows == 0 { .None } else { row_from(l, l.rows - 1, true) }
+    match step {
+        .First => row_from(l, 0, false)
+        .Last => last
+        .Up | .Down => if from is .Some(i) && l.holds(i) { from } else { .None }
+        .Next => {
+            let .Some(i) = from else { return row_from(l, 0, false) }
+            let found = row_from(l, i + 1, false)
+            if found.is_some() { found } else if l.holds(i) { from } else { last }
+        }
+        .Previous => {
+            let .Some(i) = from else { return last }
+            let before = std.num.min(i, l.rows)
+            let found: Option<u64> = if before == 0 { .None } else { row_from(l, before - 1, true) }
+            if found.is_some() { return found }
+            if l.holds(i) { from } else { row_from(l, 0, false) }
+        }
+    }
+}
+
+/// The cells of the last mark that has some.
+priv fn grid_of(l: Laid) -> Option<Vec<Cell>> {
+    for s in l.shapes { if s.kind is .Cells(c) { return .Some(c.clone()) } }
+    .None
+}
+
+/// Moves the hover by a step through the rows, or across the grid of cells. `Previous` is the row
+/// before, wherever it is on the screen.
+pub fn Hover.step(mut h: Hover, l: Laid, step: Step) -> bool {
+    if !l.interactive { return false }
+    let to = if grid_of(l) is .Some(cells) { cell_step(cells, h.row, step) } else { step_row(l, h.row, step) }
+    if to.is_none() { return false }
+    h.pointer = .None
+    h.go(to)
+}
+
+/// A key pressed while the plot has the focus: the arrows go to the row on that side, Home and End
+/// to the first and the last, and Escape clears the hover. Up and Down are taken only by a grid of
+/// cells, and Escape only while a row is hovered.
+pub fn Hover.key(mut h: Hover, l: Laid, key: str) -> Taken {
+    if !l.interactive { return Taken {} }
+    let grid = grid_of(l).is_some()
+    // On a reversed scale the next row is on the left.
+    let mirrored = !grid && !has_targets(l) && !l.across && l.x.is_backward()
+    let step = match key {
+        "left" | "ArrowLeft" => if mirrored { Step.Next } else { Step.Previous }
+        "right" | "ArrowRight" => if mirrored { Step.Previous } else { Step.Next }
+        "home" | "Home" => Step.First
+        "end" | "End" => Step.Last
+        "up" | "ArrowUp" => if grid { Step.Up } else { return Taken {} }
+        "down" | "ArrowDown" => if grid { Step.Down } else { return Taken {} }
+        "escape" | "Escape" => {
+            if h.row.is_none() { return Taken {} }
+            return Taken { taken: true, changed: h.leave() }
+        }
+        _ => return Taken {}
+    }
+    Taken { taken: true, changed: h.step(l, step) }
+}
+
+/// How far a finger moves along the plot before it hovers, or across before it is left to what
+/// scrolls around the plot.
+priv const SLOP: f64 = 10.0
+
+pub fn Hover.touch_down(mut h: Hover, at: layout.Point) {
+    h.touch = .Some(at)
+    h.scrubbing = false
+}
+
+/// A finger that moves sideways first drags the hover along, even past the ends of the plot. While
+/// this takes the touch, nothing around the plot should scroll.
+pub fn Hover.touch_move(mut h: Hover, l: Laid, at: layout.Point) -> Taken {
+    let .Some(start) = h.touch else { return Taken {} }
+    if !l.interactive { return Taken {} }
+    if !h.scrubbing {
+        if std.f64.abs(at.y - start.y) > SLOP {
+            h.touch = .None
+            return Taken {}
+        }
+        if std.f64.abs(at.x - start.x) <= SLOP { return Taken {} }
+        h.scrubbing = true
+    }
+    let f = l.frame
+    let kept = layout.Point { x: std.f64.clamp(at.x, f.x, f.x + f.w), y: std.f64.clamp(at.y, f.y, f.y + f.h) }
+    Taken { taken: true, changed: h.point(l, kept) }
+}
+
+/// The finger lifted, which ends its hover.
+pub fn Hover.touch_up(mut h: Hover) -> bool {
+    let was = h.scrubbing
+    h.touch = .None
+    h.scrubbing = false
+    was && h.leave()
+}
+
+/// Where a row is along x, or down the plot when the rows run that way.
+pub fn Laid.place(l: Laid, row: u64) -> Option<f64> {
+    if row >= l.places.len() || !std.f64.is_finite(l.places[row]) { return .None }
+    .Some(l.places[row])
+}
+
+/// The point of a row on the first mark that has one there: where the keys put a tooltip.
+priv fn point_of(l: Laid, row: u64) -> Option<layout.Point> {
+    let place = l.place(row)?
+    for s in l.shapes {
+        match s.kind {
+            .Series(x) => if x.point_near(place) is .Some(i) { return .Some(x.points[i]) }
+            .Dots(d) => for x in d.dots { if x.row == row { return .Some(layout.Point { x: x.x, y: x.y }) } }
+            .Cells(c) => for x in c { if x.row == row { return .Some(center_of(x.frame)) } }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Where a tooltip goes.
+@derive(Copy, Eq, Show) pub enum TipSide {
+    /// At the top of the plot, centered on the hovered row.
+    Top
+    /// Beside the row and the pointer, on the side toward the middle of the plot.
+    Pointer
+}
+
+/// Where the top left corner of a tooltip of `size` goes on the drawing, `offset` away from what it
+/// is beside. It stays inside the plot, except that at the top `offset` may move it out.
+pub fn Laid.tip_at(l: Laid, h: Hover, size: layout.Size, side: TipSide, offset: f64) -> Option<layout.Point> {
+    let row = h.row?
+    let f = l.frame
+    let at = point_of(l, row)
+    let middle = layout.Point { x: f.w / 2.0, y: f.h / 2.0 }
+    let from = if h.pointer is .Some(p) { layout.Point { x: p.x - f.x, y: p.y - f.y } } else { at ?? middle }
+    let place = l.place(row)
+    // Beside the pointer itself on a dot or a cell, which it has to be on.
+    let x = if l.across || has_targets(l) { from.x } else { place ?? from.x }
+    let y = if l.across && h.pointer.is_none() { place ?? from.y } else { from.y }
+    let room_x = std.f64.max(f.w - size.w, 0.0)
+    let room_y = std.f64.max(f.h - size.h, 0.0)
+    let (left, top) = match side {
+        .Top => (x - size.w / 2.0, offset)
+        .Pointer => {
+            let beside = if x > f.w / 2.0 { x - offset - size.w } else { x + offset }
+            let below = if y > f.h / 2.0 { y - offset - size.h } else { y + offset }
+            (beside, std.f64.clamp(below, 0.0, room_y))
+        }
+    }
+    .Some(layout.Point { x: f.x + std.f64.clamp(left, 0.0, room_x), y: f.y + top })
+}
+
+/// What one mark shows at a row.
+pub struct Reading { pub name: str, pub value: f64, pub text: str, pub color: style.Color }
+
+/// What a tooltip says of a row.
+pub struct Details { pub row: u64, pub title: str, pub readings: Vec<Reading> }
+
+priv fn value_text(v: f64) -> str { number_text(v, precision(v, v, 1.0)) }
+
+priv fn row_title(p: Plot, l: Laid, row: u64) -> str {
+    if row < p.names.len() { return p.names[row].clone() }
+    let r = if l.across { l.y } else { l.x }
+    if r is .Values(v) {
+        let at = if p.x.is_empty() { row.to_f64() } else { p.x.get_cloned(row) ?? std.f64.NAN }
+        if v.spread != .Time { return value_text(at) }
+        let c = Clock.at(at, v.zone)
+        return time_text(at, v.zone, if c.hour == 0 && c.minute == 0 && c.second == 0 { "%b %d, %Y" } else { "%b %d, %Y %H:%M" })
+    }
+    let names = if l.across { l.y_names } else { l.x_names }
+    if row < names.len() { names[row].clone() } else { "${row}" }
+}
+
+/// The name of a row and the value of each mark there. A series with rows of its own shows the one
+/// nearest to the row.
+pub fn Plot.details(p: Plot, l: Laid, row: u64) -> Details {
+    let out = Details { row, title: row_title(p, l, row), readings: [] }
+    for i in 0..std.num.min(p.marks.len(), l.shapes.len()) {
+        let s = l.shapes[i]
+        let color = if row < s.colors.len() { s.colors[row] } else { s.color }
+        let (name, category, value): (str, str, f64) = match p.marks[i] {
+            .Line(x) => (x.name.clone(), "", series_value(x.y, x.x, s.kind, l, row))
+            .Area(x) => (x.name.clone(), "", series_value(x.y, x.x, s.kind, l, row))
+            .Bars(x) => (x.name.clone(), x.categories.get_cloned(row) ?? "", x.values.get_cloned(row) ?? std.f64.NAN)
+            .Rules(x) => (x.name.clone(), x.categories.get_cloned(row) ?? "", x.values.get_cloned(row) ?? std.f64.NAN)
+            .Dots(x) => (x.name.clone(), x.categories.get_cloned(row) ?? "", x.values.get_cloned(row) ?? std.f64.NAN)
+            .Cells(x) => {
+                if s.kind is .Cells(cells) { for c in cells { if c.row == row { color = c.color } } }
+                let place = "${x.y.get_cloned(row) ?? ""}, ${x.x.get_cloned(row) ?? ""}"
+                if row >= p.names.len() { out.title = move place }
+                (x.name.clone(), x.categories.get_cloned(row) ?? "", x.values.get_cloned(row) ?? std.f64.NAN)
+            }
+            _ => continue
+        }
+        if !std.f64.is_finite(value) && category.is_empty() { continue }
+        out.readings.push(Reading { name: if name.is_empty() { category.clone() } else { move name }, value, text: if std.f64.is_finite(value) { value_text(value) } else { move category }, color })
+    }
+    move out
+}
+
+priv fn series_value(ys: Vec<f64>, xs: Vec<f64>, kind: ShapeKind, l: Laid, row: u64) -> f64 {
+    if xs.is_empty() { return ys.get_cloned(row) ?? std.f64.NAN }
+    let .Series(s) = kind else { return std.f64.NAN }
+    let .Some(i) = s.point_near(l.place(row) ?? std.f64.NAN) else { return std.f64.NAN }
+    ys[s.rows[i]]
+}
+
+/// The details in one line, as a screen reader says them: `Mon: Visitors 1,820, Sales 12`.
+pub fn Details.line(d: Details) -> str {
+    let out = d.title.clone()
+    for i in 0..d.readings.len() {
+        let r = d.readings[i]
+        out.push(if i == 0 { ": " } else { ", " })
+        if !r.name.is_empty() && r.name != r.text {
+            out.push(r.name)
+            out.push(" ")
+        }
+        out.push(r.text)
+    }
+    move out
+}

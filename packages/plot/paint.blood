@@ -1,0 +1,626 @@
+// Ported from nsh crates/nsh-base/src/plot/{mod,line,area,bar,rule,dot,cell,grid,axis}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Draws a plot that is laid out, with its hover, and lists what a screen reader finds in it.
+namespace plot
+
+/// How far a plot's animations are, each from 0 to 1. The app runs them, with an easing of its own.
+/// At rest nothing has to be said here.
+@derive(Copy) pub struct Motion {
+    /// Of the plot's first showing: lines and areas are uncovered from their first row, bars grow
+    /// from their base, and dots and cells from their middle.
+    pub appear: f64 = 1.0
+    /// How visible the look of the hover is while there is one.
+    pub fade: f64 = 1.0
+    /// How visible the look of the last hover still is after it ended.
+    pub leaving: f64 = 0.0
+    /// The way of the hover from the row before to its new one.
+    pub glide: f64 = 1.0
+}
+
+/// How far the mark of a row is while the plot appears. Rows start one after another over the
+/// first `spread` of the time, and each takes the rest of it, so the last ends with the plot.
+pub fn grown(appear: f64, row: u64, rows: u64, spread: f64) -> f64 {
+    let t = std.f64.clamp(appear, 0.0, 1.0)
+    if rows < 2 { return t }
+    let s = std.f64.clamp(spread, 0.0, 0.95)
+    let start = s * std.num.min(row, rows - 1).to_f64() / (rows - 1).to_f64()
+    std.f64.clamp((t - start) / (1.0 - s), 0.0, 1.0)
+}
+
+/// Where the hover is drawn: between two rows while it glides.
+@derive(Copy) priv struct Cursor {
+    row: Option<u64>
+    was: Option<u64>
+    /// Along the rows' axis, `NaN` without a hover.
+    at: f64
+    shown: f64
+    glide: f64
+}
+
+priv fn cursor_of(l: Laid, h: Hover, m: Motion) -> Cursor {
+    let none = Cursor { row: .None, was: .None, at: std.f64.NAN, shown: 0.0, glide: 1.0 }
+    if !l.interactive { return none }
+    let left = h.row.is_none()
+    let .Some(row) = (if left { h.last } else { h.row }) else { return none }
+    let shown = std.f64.clamp(if left { m.leaving } else { m.fade }, 0.0, 1.0)
+    if shown == 0.0 || !l.holds(row) { return none }
+    let to = l.place(row) ?? std.f64.NAN
+    let glide = std.f64.clamp(m.glide, 0.0, 1.0)
+    if !left && glide < 1.0 && h.last is .Some(last) && l.holds(last) {
+        let from = l.place(last) ?? to
+        return Cursor { row: .Some(row), was: .Some(last), at: from + (to - from) * glide, shown, glide }
+    }
+    Cursor { row: .Some(row), was: .None, at: to, shown, glide: 1.0 }
+}
+
+/// The share of the hover that is on a row.
+priv fn Cursor.on_row(c: Cursor, row: u64) -> f64 {
+    if c.row == .Some(row) { c.glide } else if c.was == .Some(row) { 1.0 - c.glide } else { 0.0 }
+}
+
+/// The opacity of a row whose mark is at `at`, on an axis where rows are `step` apart.
+priv fn Cursor.near_opacity(c: Cursor, at: f64, step: f64, inactive: f64) -> f64 {
+    if inactive >= 1.0 || !std.f64.is_finite(c.at) { return 1.0 }
+    let away = if step > 0.0 { std.f64.min(std.f64.abs(c.at - at) / step, 1.0) } else if at == c.at { 0.0 } else { 1.0 }
+    1.0 - c.shown * (1.0 - inactive) * away
+}
+
+priv fn Cursor.row_opacity(c: Cursor, row: u64, inactive: f64) -> f64 {
+    if inactive >= 1.0 || c.row.is_none() { 1.0 } else { 1.0 - c.shown * (1.0 - inactive) * (1.0 - c.on_row(row)) }
+}
+
+/// Moves a line of `width` onto whole device pixels, and by one more to be inside `limit`. `from`
+/// is where the plot starts on the drawing.
+priv fn crisp(at: f64, from: f64, limit: f64, width: f64, ratio: f64) -> f64 {
+    if !(ratio > 0.0) { return at }
+    let pixels = std.f64.max(std.f64.round(width * ratio), 1.0)
+    let half = std.f64.floor(pixels / 2.0)
+    let middle = pixels / 2.0 - half
+    let p = std.f64.floor((from + at) * ratio)
+    if p + middle + pixels / 2.0 > limit * ratio && p > half { p = std.f64.floor(limit * ratio) - half - middle * 2.0 }
+    (p + middle) / ratio - from
+}
+
+priv fn set_stroke(mut d: draw.Drawing, s: Stroke, color: style.Color) {
+    d.stroke_color(s.color ?? color)
+    d.push(.LineWidth(s.width))
+    if !s.dash.is_empty() { d.push(.Dash { segments: s.dash.clone(), offset: 0.0 }) }
+}
+
+priv fn put_line(mut d: draw.Drawing, x0: f64, y0: f64, x1: f64, y1: f64) {
+    d.move_to(x0, y0)
+    d.line_to(x1, y1)
+}
+
+priv fn put_circle(mut d: draw.Drawing, x: f64, y: f64, radius: f64) {
+    d.begin()
+    d.push(.Path(.Arc { x, y, radius, start: 0.0, end: 2.0 * std.f64.PI, ccw: false }))
+}
+
+/// A dot with its ring around it.
+priv fn put_dot(mut d: draw.Drawing, x: f64, y: f64, look: DotLook, color: style.Color) {
+    if look.radius <= 0.0 { return }
+    d.fill_color(look.fill ?? color)
+    put_circle(mut d, x, y, look.radius)
+    d.fill()
+    if look.ring_width <= 0.0 || look.ring.is_clear() { return }
+    d.stroke_color(look.ring)
+    d.push(.LineWidth(look.ring_width))
+    put_circle(mut d, x, y, look.radius + look.ring_width / 2.0)
+    d.stroke()
+}
+
+priv fn put_box(mut d: draw.Drawing, r: layout.Rect, c: style.Corners) {
+    if c.tl == 0.0 && c.tr == 0.0 && c.br == 0.0 && c.bl == 0.0 { d.push(.Path(.Rect { x: r.x, y: r.y, w: r.w, h: r.h })) } else { d.push(.Path(.RoundRect { x: r.x, y: r.y, w: r.w, h: r.h, radius: c })) }
+}
+
+/// Texts share the style of the first one, except for its color.
+priv fn put_labels(mut d: draw.Drawing, labels: Vec<Label>, opacity: |Label| -> f64) {
+    if labels.is_empty() { return }
+    d.push(.Font(labels[0].style.clone()))
+    d.push(.Align { x: .Start, y: .Middle })
+    let color: Option<style.Color> = .None
+    let alpha = 1.0
+    for t in labels {
+        let a = opacity(t)
+        if a <= 0.0 { continue }
+        if a != alpha {
+            d.push(.Alpha(a))
+            alpha = a
+        }
+        if color != .Some(t.style.color) {
+            d.fill_color(t.style.color)
+            color = .Some(t.style.color)
+        }
+        d.text(t.text, t.frame.x, t.frame.y + t.frame.h / 2.0)
+    }
+    if alpha != 1.0 { d.push(.Alpha(1.0)) }
+}
+
+/// The stops of a gradient that repeats, written out from start to end.
+priv fn all_stops(g: style.Gradient) -> Vec<style.Stop> {
+    if !g.repeating || g.stops.is_empty() { return g.stops.clone() }
+    let lo = g.stops[0].at
+    let length = g.stops[g.stops.len() - 1].at - lo
+    if !(length > 0.001) { return g.stops.clone() }
+    let out: Vec<style.Stop> = []
+    let k = -std.f64.ceil(lo / length)
+    while lo + k * length < 1.0 {
+        for s in g.stops { out.push(style.Stop { color: s.color, at: s.at + k * length }) }
+        k += 1.0
+    }
+    move out
+}
+
+/// Fills the current path with a gradient over `r`, as CSS lays one over a box.
+priv fn fill_gradient(mut d: draw.Drawing, g: style.Gradient, r: layout.Rect) {
+    if g.stops.is_empty() || r.w <= 0.0 || r.h <= 0.0 { return }
+    let stops = cut_stops(all_stops(g))
+    let c = center_of(r)
+    match g.kind {
+        .Linear { angle } => {
+            let a = angle * std.f64.PI / 180.0
+            let (dx, dy) = (std.f64.sin(a), -std.f64.cos(a))
+            let half = (std.f64.abs(r.w * dx) + std.f64.abs(r.h * dy)) / 2.0
+            d.push(.FillWith(.Linear { x0: c.x - dx * half, y0: c.y - dy * half, x1: c.x + dx * half, y1: c.y + dy * half, stops: move stops }))
+            d.fill()
+        }
+        .Conic { x, y, from } => {
+            d.push(.FillWith(.Conic { angle: (from - 90.0) * std.f64.PI / 180.0, x: r.x + r.w * x, y: r.y + r.h * y, stops: move stops }))
+            d.fill()
+        }
+        .Radial { x, y, circle } => {
+            let (px, py) = (r.x + r.w * x, r.y + r.h * y)
+            // To the farthest corner. An ellipse has the proportions of the farthest sides.
+            let far_x = r.w * std.f64.max(x, 1.0 - x)
+            let far_y = r.h * std.f64.max(y, 1.0 - y)
+            let round = std.f64.hypot(far_x, far_y)
+            let (rx, ry) = if circle { (round, round) } else { (far_x * std.f64.sqrt(2.0), far_y * std.f64.sqrt(2.0)) }
+            // The path keeps its place while the paint is stretched.
+            d.push(.Save)
+            d.push(.Translate { x: px, y: py })
+            d.push(.Scale { x: rx, y: ry })
+            d.push(.FillWith(.Radial { x0: 0.0, y0: 0.0, r0: 0.0, x1: 0.0, y1: 0.0, r1: 1.0, stops: move stops }))
+            d.fill()
+            d.push(.Restore)
+        }
+    }
+}
+
+/// Stops between 0 and 1, as a canvas takes them, with the colors that the gradient has there.
+priv fn cut_stops(stops: Vec<style.Stop>) -> Vec<style.Stop> {
+    let out: Vec<style.Stop> = []
+    for i in 0..stops.len() {
+        let s = stops[i]
+        if i > 0 {
+            let p = stops[i - 1]
+            for edge in [0.0f64, 1.0] {
+                if p.at < edge && s.at > edge { out.push(style.Stop { color: blend(p.color, s.color, (edge - p.at) / (s.at - p.at)), at: edge }) }
+            }
+        }
+        if s.at >= 0.0 && s.at <= 1.0 { out.push(s) }
+    }
+    if out.is_empty() { out.push(style.Stop { color: if stops[0].at > 1.0 { stops[0].color } else { stops[stops.len() - 1].color }, at: 0.0 }) }
+    move out
+}
+
+/// Between two colors channel by channel, as gradients go.
+priv fn blend(a: style.Color, b: style.Color, t: f64) -> style.Color {
+    let out = 0u32
+    for shift in [0u32, 8, 16, 24] {
+        let x = (a.rgba >> shift & 255).to_f64()
+        let y = (b.rgba >> shift & 255).to_f64()
+        out |= std.f64.round(x + (y - x) * t).to_u32() << shift
+    }
+    style.Color { rgba: out }
+}
+
+/// Leaves only what is uncovered so far of a series, with `extra` for what it draws past the plot.
+priv fn uncover(mut d: draw.Drawing, l: Laid, appear: f64, extra: f64) {
+    if appear >= 1.0 { return }
+    let shown = l.frame.w * std.f64.clamp(appear, 0.0, 1.0)
+    let x = if l.x.is_backward() { l.frame.w - shown } else { -extra }
+    d.begin()
+    d.push(.Path(.Rect { x, y: -extra, w: shown + extra, h: l.frame.h + 2.0 * extra }))
+    d.push(.Clip(.NonZero))
+}
+
+/// How far around its place a series may draw: its curve past the plot, and its stroke.
+priv fn series_extra(s: Series, height: f64, width: f64) -> f64 {
+    let over = overshoot(s.points, s.top, height)
+    if !s.lows.is_empty() { over = std.f64.max(over, overshoot(s.lows, s.bottom, height)) }
+    std.f64.max(std.f64.max(over, std.f64.max(-s.base, s.base - height)), 0.0) + width + 1.0
+}
+
+priv fn trace(mut d: draw.Drawing, path: Vec<draw.PathOp>) { for op in path { d.push(.Path(op)) } }
+
+priv fn trace_top(mut d: draw.Drawing, s: Series) {
+    d.begin()
+    d.move_to(s.points[0].x, s.points[0].y)
+    trace(mut d, s.top)
+}
+
+priv fn draw_line(mut d: draw.Drawing, l: Laid, m: Line, s: Series, color: style.Color, motion: Motion) {
+    if s.points.is_empty() { return }
+    let dot = if m.dot is .Some(look) { look.radius + look.ring_width } else { 0.0 }
+    uncover(mut d, l, motion.appear, series_extra(s, l.frame.h, std.f64.max(m.stroke.width, dot)))
+    if m.stroke.width > 0.0 {
+        set_stroke(mut d, m.stroke, color)
+        // A sharp peak would reach past its value with corners drawn out.
+        d.push(.Join(.Round))
+        trace_top(mut d, s)
+        d.stroke()
+    }
+    if m.dot is .Some(look) { for p in s.points { put_dot(mut d, p.x, p.y, look, color) } }
+}
+
+priv fn draw_area(mut d: draw.Drawing, l: Laid, m: Area, s: Series, color: style.Color, motion: Motion) {
+    if s.points.is_empty() { return }
+    uncover(mut d, l, motion.appear, series_extra(s, l.frame.h, if m.stroke is .Some(k) { k.width } else { 0.0 }))
+    trace_top(mut d, s)
+    let last = s.points[s.points.len() - 1]
+    if s.lows.is_empty() {
+        d.line_to(last.x, s.base)
+        d.line_to(s.points[0].x, s.base)
+    } else {
+        let end = s.lows[s.lows.len() - 1]
+        d.line_to(end.x, end.y)
+        trace(mut d, s.bottom)
+    }
+    d.close()
+    if m.background is .Some(g) { fill_gradient(mut d, g, series_box(s)) }
+    if m.fill.is_some() || m.background.is_none() {
+        d.fill_color(m.fill ?? color)
+        d.fill()
+    }
+    if m.stroke is .Some(k) && k.width > 0.0 {
+        set_stroke(mut d, k, color)
+        d.push(.Join(.Round))
+        trace_top(mut d, s)
+        d.stroke()
+    }
+}
+
+/// The box around an area, from its points rather than from the swings of its curve.
+priv fn series_box(s: Series) -> layout.Rect {
+    let x: Option<Domain> = .None
+    let y: Option<Domain> = if s.lows.is_empty() { Domain.with(.None, s.base) } else { .None }
+    for p in s.points {
+        x = Domain.with(x, p.x)
+        y = Domain.with(y, p.y)
+    }
+    for p in s.lows { y = Domain.with(y, p.y) }
+    let a = x ?? Domain { lo: 0.0, hi: 0.0 }
+    let b = y ?? Domain { lo: 0.0, hi: 0.0 }
+    layout.Rect { x: a.lo, y: b.lo, w: a.hi - a.lo, h: b.hi - b.lo }
+}
+
+priv fn row_color(s: Shape, row: u64) -> style.Color { if row < s.colors.len() { s.colors[row] } else { s.color } }
+
+priv fn draw_bars(mut d: draw.Drawing, l: Laid, m: Bars, s: Shape, bars: BarShape, c: Cursor, motion: Motion) {
+    let filled = m.fill.is_some() || m.background.is_none() || !s.colors.is_empty()
+    // Bars of one color and opacity are one path.
+    let color: Option<style.Color> = .None
+    let alpha = 1.0
+    for b in bars.bars {
+        let r = bars.frame(b, grown(motion.appear, b.row, m.values.len(), m.stagger))
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+        let a = c.near_opacity(l.place(b.row) ?? std.f64.NAN, bars.step, m.inactive)
+        if m.background is .Some(g) {
+            d.push(.Alpha(a))
+            d.begin()
+            put_box(mut d, r, m.corners)
+            fill_gradient(mut d, g, r)
+            if filled {
+                d.fill_color(row_color(s, b.row))
+                d.fill()
+            }
+            continue
+        }
+        let own = row_color(s, b.row)
+        if color != .Some(own) || a != alpha {
+            if color.is_some() { d.fill() }
+            if a != alpha { d.push(.Alpha(a)) }
+            if color != .Some(own) { d.fill_color(own) }
+            d.begin()
+            color = .Some(own)
+            alpha = a
+        }
+        put_box(mut d, r, m.corners)
+    }
+    if color.is_some() { d.fill() }
+    let rows = m.values.len()
+    let (appear, spread, inactive) = (motion.appear, m.stagger, m.inactive)
+    d.push(.Alpha(1.0))
+    put_labels(mut d, s.labels, { t =>
+        let row = t.row ?? 0
+        grown(appear, row, rows, spread) * c.near_opacity(l.place(row) ?? std.f64.NAN, bars.step, inactive)
+    })
+}
+
+priv fn draw_rules(mut d: draw.Drawing, m: Rules, s: Shape, bars: BarShape, c: Cursor, motion: Motion) {
+    if m.stroke.width <= 0.0 { return }
+    set_stroke(mut d, m.stroke, s.color)
+    let color = s.color
+    let alpha = 1.0
+    let open = false
+    for b in bars.bars {
+        let t = grown(motion.appear, b.row, m.values.len(), m.stagger)
+        let to = b.from + (b.to - b.from) * t
+        if to == b.from { continue }
+        let own = row_color(s, b.row)
+        let a = c.near_opacity(b.start, bars.step, m.inactive)
+        if !open || own != color || a != alpha {
+            if open { d.stroke() }
+            if a != alpha { d.push(.Alpha(a)) }
+            if own != color { d.stroke_color(own) }
+            d.begin()
+            color = own
+            alpha = a
+            open = true
+        }
+        if bars.across { put_line(mut d, b.from, b.start, to, b.start) } else { put_line(mut d, b.start, b.from, b.start, to) }
+    }
+    if open { d.stroke() }
+}
+
+priv fn draw_dots(mut d: draw.Drawing, m: Dots, s: Shape, dots: Vec<Dot>, c: Cursor, motion: Motion) {
+    if m.stroke is .Some(k) { set_stroke(mut d, k, s.color) }
+    let alpha = 1.0
+    for x in dots {
+        let r = x.r * grown(motion.appear, x.row, m.values.len(), m.stagger)
+        if r <= 0.0 { continue }
+        let a = c.row_opacity(x.row, m.inactive)
+        if a != alpha {
+            d.push(.Alpha(a))
+            alpha = a
+        }
+        d.fill_color(row_color(s, x.row))
+        put_circle(mut d, x.x, x.y, r)
+        d.fill()
+        if m.stroke is .Some(k) && k.width > 0.0 { d.stroke() }
+    }
+}
+
+priv fn draw_cells(mut d: draw.Drawing, m: Cells, s: Shape, cells: Vec<Cell>, c: Cursor, motion: Motion) {
+    if m.stroke is .Some(k) { set_stroke(mut d, k, s.color) }
+    let rows = std.num.min(m.x.len(), m.y.len())
+    let alpha = 1.0
+    for x in cells {
+        let t = grown(motion.appear, x.row, rows, m.stagger)
+        if t <= 0.0 || x.frame.w <= 0.0 || x.frame.h <= 0.0 { continue }
+        let a = c.row_opacity(x.row, m.inactive)
+        if a != alpha {
+            d.push(.Alpha(a))
+            alpha = a
+        }
+        d.fill_color(x.color)
+        d.begin()
+        put_box(mut d, scale_about_middle(x.frame, t), m.corners)
+        d.fill()
+        if m.stroke is .Some(k) && k.width > 0.0 { d.stroke() }
+    }
+    if alpha != 1.0 { d.push(.Alpha(1.0)) }
+    let (appear, spread, inactive) = (motion.appear, m.stagger, m.inactive)
+    put_labels(mut d, s.labels, { t =>
+        let row = t.row ?? 0
+        grown(appear, row, rows, spread) * c.row_opacity(row, inactive)
+    })
+}
+
+priv fn draw_axis(mut d: draw.Drawing, l: Laid, a: Axis, s: Shape, shape: AxisShape) {
+    let level = along_x(a.edge)
+    let f = l.frame
+    let (from, limit) = if level { (f.y, l.size.h) } else { (f.x, l.size.w) }
+    if a.line is .Some(k) && k.width > 0.0 {
+        set_stroke(mut d, k, s.color)
+        d.begin()
+        let at = crisp(shape.at, from, limit, k.width, l.ratio)
+        if level { put_line(mut d, 0.0, at, f.w, at) } else { put_line(mut d, at, 0.0, at, f.h) }
+        d.stroke()
+        d.push(.Dash { segments: [], offset: 0.0 })
+    }
+    if a.marks is .Some(t) && t.stroke.width > 0.0 {
+        set_stroke(mut d, t.stroke, s.color)
+        d.begin()
+        // Toward the labels.
+        let out = (a.edge == .Bottom || a.edge == .Right) != a.inside
+        let end = shape.at + (if out { t.length } else { -t.length })
+        for p in shape.places {
+            if !std.f64.is_finite(p) { continue }
+            if level {
+                let x = crisp(p, f.x, l.size.w, t.stroke.width, l.ratio)
+                put_line(mut d, x, shape.at, x, end)
+            } else {
+                let y = crisp(p, f.y, l.size.h, t.stroke.width, l.ratio)
+                put_line(mut d, shape.at, y, end, y)
+            }
+        }
+        d.stroke()
+    }
+    put_labels(mut d, shape.labels, { _ => 1.0 })
+}
+
+/// The line and the tint of the hovered row, for under the marks.
+priv fn draw_cross(mut d: draw.Drawing, p: Plot, l: Laid, c: Cursor) {
+    if !std.f64.is_finite(c.at) { return }
+    let f = l.frame
+    let tint = !p.cross.band.is_clear()
+    let line = if p.cross.stroke is .Some(k) { k.width > 0.0 } else { false }
+    if !tint && !line { return }
+    d.push(.Save)
+    d.push(.Alpha(c.shown))
+    if tint && (if l.across { l.y } else { l.x }) is .Bands(b) {
+        d.fill_color(p.cross.band)
+        let w = b.width()
+        d.fill_rect(if l.across { layout.Rect { x: 0.0, y: c.at - w / 2.0, w: f.w, h: w } } else { layout.Rect { x: c.at - w / 2.0, y: 0.0, w, h: f.h } })
+    }
+    if line && p.cross.stroke is .Some(k) {
+        set_stroke(mut d, k, p.ink)
+        d.begin()
+        let (from, limit) = if l.across { (f.y, l.size.h) } else { (f.x, l.size.w) }
+        // Whole pixels at rest only, or it would move in jumps.
+        let at = if c.glide < 1.0 { c.at } else { crisp(c.at, from, limit, k.width, l.ratio) }
+        if l.across { put_line(mut d, 0.0, at, f.w, at) } else { put_line(mut d, at, 0.0, at, f.h) }
+        d.stroke()
+    }
+    d.push(.Restore)
+}
+
+/// What the hover draws over the marks: a dot on each series at its point nearest to the row, and
+/// over the hovered dot or around the hovered cell what its mark asks for.
+priv fn draw_hover(mut d: draw.Drawing, p: Plot, l: Laid, c: Cursor) {
+    let .Some(row) = c.row else { return }
+    d.push(.Save)
+    d.push(.Alpha(c.shown))
+    for i in 0..std.num.min(p.marks.len(), l.shapes.len()) {
+        let s = l.shapes[i]
+        match s.kind {
+            .Series(x) => {
+                let look = match p.marks[i] { .Line(m) => m.hover_dot ?? p.dot, .Area(m) => m.hover_dot ?? p.dot, _ => p.dot }
+                let .Some(to) = x.point_near(l.place(row) ?? std.f64.NAN) else { continue }
+                let at = x.points[to]
+                if c.was is .Some(was) && x.point_near(l.place(was) ?? std.f64.NAN) is .Some(from) {
+                    let a = x.points[from]
+                    at = layout.Point { x: a.x + (at.x - a.x) * c.glide, y: a.y + (at.y - a.y) * c.glide }
+                }
+                put_dot(mut d, at.x, at.y, look, s.color)
+            }
+            .Dots(x) => {
+                let .Dots(m) = p.marks[i] else { continue }
+                let .Some(look) = m.hover_dot else { continue }
+                for dot in x.dots {
+                    if dot.row == row { put_dot(mut d, dot.x, dot.y, DotLook { radius: dot.r, ..look }, row_color(s, row)) }
+                }
+            }
+            .Cells(x) => {
+                let .Cells(m) = p.marks[i] else { continue }
+                let .Some(ring) = m.hover_ring else { continue }
+                if ring.width <= 0.0 { continue }
+                for cell in x {
+                    if cell.row != row { continue }
+                    d.push(.Save)
+                    set_stroke(mut d, ring, p.ink)
+                    d.begin()
+                    put_box(mut d, cell.frame, m.corners)
+                    d.stroke()
+                    d.push(.Restore)
+                }
+            }
+            _ => {}
+        }
+    }
+    d.push(.Restore)
+}
+
+/// The box of a row on the drawing: its cell, its dot, or its share of the plot.
+pub fn Laid.row_frame(l: Laid, row: u64) -> Option<layout.Rect> {
+    let f = l.frame
+    for s in l.shapes {
+        if s.kind is .Cells(c) { for x in c { if x.row == row { return .Some(moved(x.frame, f.x, f.y)) } } }
+        if s.kind is .Dots(d) { for x in d.dots { if x.row == row { return .Some(layout.Rect { x: f.x + x.x - x.r, y: f.y + x.y - x.r, w: 2.0 * x.r, h: 2.0 * x.r }) } } }
+    }
+    let at = l.place(row)?
+    let whole = if l.across { f.h } else { f.w }
+    let r = if l.across { l.y } else { l.x }
+    let share = if r is .Bands(b) { b.width() } else { spacing(l.places) }
+    if share <= 0.0 { share = whole }
+    let lo = std.f64.clamp(at - share / 2.0, 0.0, whole)
+    let hi = std.f64.clamp(at + share / 2.0, 0.0, whole)
+    .Some(if l.across { layout.Rect { x: f.x, y: f.y + lo, w: f.w, h: hi - lo } } else { layout.Rect { x: f.x + lo, y: f.y, w: hi - lo, h: f.h } })
+}
+
+priv fn describe(mut d: draw.Drawing, p: Plot, l: Laid, h: Hover) {
+    if !p.label.is_empty() { d.marks.push(draw.Mark { label: p.label.clone(), frame: layout.Rect { x: 0.0, y: 0.0, w: l.size.w, h: l.size.h } }) }
+    if !l.interactive { return }
+    let all = l.rows <= p.described
+    for row in 0..l.rows {
+        let hovered = h.row == .Some(row)
+        if !all && !hovered || !l.holds(row) { continue }
+        let .Some(frame) = l.row_frame(row) else { continue }
+        d.marks.push(draw.Mark { label: p.details(l, row).line(), frame, selected: hovered })
+    }
+}
+
+priv fn draw_legend(mut d: draw.Drawing, s: LegendShape) {
+    for i in s.items {
+        let k = i.key
+        let c = center_of(k)
+        match i.entry.key {
+            .Square => {
+                d.fill_color(i.entry.color)
+                d.begin()
+                put_box(mut d, k, style.Corners { tl: 2.0, tr: 2.0, br: 2.0, bl: 2.0 })
+                d.fill()
+            }
+            .Line => {
+                d.stroke_color(i.entry.color)
+                d.push(.LineWidth(2.0))
+                d.begin()
+                put_line(mut d, k.x, c.y, k.x + k.w, c.y)
+                d.stroke()
+            }
+            .Dot => {
+                d.fill_color(i.entry.color)
+                put_circle(mut d, c.x, c.y, k.w / 2.0)
+                d.fill()
+            }
+        }
+        put_labels(mut d, [i.label.clone()], { _ => 1.0 })
+    }
+    let n = s.ramp_colors.len()
+    if n > 0 && s.ramp.w > 0.0 {
+        let stops = [style.Stop { color: s.ramp_colors[i], at: if n > 1 { i.to_f64() / (n - 1).to_f64() } else { 0.0 } } for i in 0..n]
+        d.push(.FillWith(.Linear { x0: s.ramp.x, y0: 0.0, x1: s.ramp.x + s.ramp.w, y1: 0.0, stops: move stops }))
+        d.fill_rect(s.ramp)
+    }
+    put_labels(mut d, s.ramp_labels, { _ => 1.0 })
+}
+
+/// The drawing of a plot laid out from `p`.
+pub fn Laid.draw(l: Laid, p: Plot, h: Hover, motion: Motion) -> draw.Drawing {
+    let d = draw.new()
+    let c = cursor_of(l, h, motion)
+    d.push(.Save)
+    d.push(.Translate { x: l.frame.x, y: l.frame.y })
+    let crossed = false
+    for i in 0..std.num.min(p.marks.len(), l.shapes.len()) {
+        let s = l.shapes[i]
+        let mark = p.marks[i]
+        if !crossed && !(mark is .Grid(_)) {
+            draw_cross(mut d, p, l, c)
+            crossed = true
+        }
+        d.push(.Save)
+        match mark {
+            .Line(m) => if s.kind is .Series(x) { draw_line(mut d, l, m, x, s.color, motion) }
+            .Area(m) => if s.kind is .Series(x) { draw_area(mut d, l, m, x, s.color, motion) }
+            .Bars(m) => if s.kind is .Bars(x) { draw_bars(mut d, l, m, s, x, c, motion) }
+            .Rules(m) => if s.kind is .Bars(x) { draw_rules(mut d, m, s, x, c, motion) }
+            .Dots(m) => if s.kind is .Dots(x) { draw_dots(mut d, m, s, x.dots, c, motion) }
+            .Cells(m) => if s.kind is .Cells(x) { draw_cells(mut d, m, s, x, c, motion) }
+            .Axis(m) => if s.kind is .Axis(x) { draw_axis(mut d, l, m, s, x) }
+            .Note(_) => put_labels(mut d, s.labels, { _ => 1.0 })
+            .Grid(m) => if s.kind is .Grid { columns, lines } && m.stroke.width > 0.0 {
+                set_stroke(mut d, m.stroke, s.color)
+                d.begin()
+                for x in columns {
+                    if !std.f64.is_finite(x) { continue }
+                    let at = crisp(x, l.frame.x, l.size.w, m.stroke.width, l.ratio)
+                    put_line(mut d, at, 0.0, at, l.frame.h)
+                }
+                for y in lines {
+                    if !std.f64.is_finite(y) { continue }
+                    let at = crisp(y, l.frame.y, l.size.h, m.stroke.width, l.ratio)
+                    put_line(mut d, 0.0, at, l.frame.w, at)
+                }
+                d.stroke()
+            }
+        }
+        d.push(.Restore)
+    }
+    draw_hover(mut d, p, l, c)
+    d.push(.Restore)
+    if l.legend is .Some(s) { draw_legend(mut d, s) }
+    describe(mut d, p, l, h)
+    move d
+}

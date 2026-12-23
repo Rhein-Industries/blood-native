@@ -1,0 +1,224 @@
+// Ported from nsh crates/nsh-base/src/term/keys.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What keys send to a program. Without a keyboard mode it is nsh's table, which is xterm's with
+/// readline's word moves. A program that asks for modifyOtherKeys, kitty's keyboard protocol or
+/// Windows' input mode gets those, which nsh does not have.
+namespace termview
+
+@derive(Copy, Eq, Show) pub struct Mods {
+    pub shift: bool = false
+    /// Option on Apple's keyboards.
+    pub alt: bool = false
+    pub ctrl: bool = false
+    /// Command on Apple's keyboards, the Windows or Super key elsewhere.
+    pub cmd: bool = false
+}
+
+/// A key going down or up.
+@derive(Eq, Show) pub struct Press {
+    /// A character key is named by what it types without Shift.
+    pub key: vt.Key
+    pub mods: Mods = Mods {}
+    pub action: vt.KeyAction = .Press
+    /// What the key types with its modifiers, if anything.
+    pub text: str = ""
+    /// What a character key types with Shift, and what it types on a US keyboard. For programs that
+    /// ask for kitty's alternate keys.
+    pub shifted: Option<u32> = .None
+    pub base: Option<u32> = .None
+}
+
+pub fn Press.new(key: vt.Key, mods: Mods) -> Press { Press { key, mods } }
+
+/// A press of the key that browsers and nsh call `name`: "Enter", "ArrowLeft", "PageUp", "F5" or the
+/// character it types. `.None` for keys that send nothing, such as "Shift" and "MediaPlay".
+pub fn Press.named(name: str, mods: Mods) -> Option<Press> {
+    if named_key(name) is .Some(key) { return .Some(Press { key, mods }) }
+    if name.is_empty() { return .None }
+    let d = std.text.decode_char(name, 0)
+    let c: u32 = d.c
+    if d.len != name.len() || c < 32 || c == 127 { return .None }
+    let types = !mods.ctrl && !mods.cmd
+    let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    .Some(Press {
+        key: .Char(low)
+        mods
+        text: if types { name.clone() } else { "" }
+        shifted: if low != c { .Some(c) } else { .None }
+    })
+}
+
+priv fn named_key(name: str) -> Option<vt.Key> {
+    match name {
+        "Enter" => .Some(.Enter)
+        "Tab" => .Some(.Tab)
+        "Backspace" => .Some(.Backspace)
+        "Escape" => .Some(.Escape)
+        "Insert" => .Some(.Insert)
+        "Delete" => .Some(.Delete)
+        "ArrowLeft" => .Some(.Left)
+        "ArrowRight" => .Some(.Right)
+        "ArrowUp" => .Some(.Up)
+        "ArrowDown" => .Some(.Down)
+        "Home" => .Some(.Home)
+        "End" => .Some(.End)
+        "PageUp" => .Some(.PageUp)
+        "PageDown" => .Some(.PageDown)
+        _ => function_key(name)
+    }
+}
+
+priv fn function_key(name: str) -> Option<vt.Key> {
+    if name.len() < 2 || name.len() > 3 || name.byte(0) != 'F' { return .None }
+    let n: u64 = 0
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    if n >= 1 && n <= 35 { .Some(.F(n.to_u8())) } else { .None }
+}
+
+/// What decides the bytes of a key besides the key.
+@derive(Copy) pub struct Keyboard {
+    pub modes: vt.Modes = vt.Modes.default()
+    pub kitty: vt.KittyFlags = vt.KittyFlags.empty()
+    /// Apple's keyboards: Control is free of the app's shortcuts, Option types characters, and
+    /// Command edits the line.
+    pub apple: bool = false
+}
+
+/// The bytes a key sends. `.None` when it is not the program's: a key that types text, which comes
+/// through the text input, or one that belongs to the app or the system.
+///
+/// Off Apple's systems those are Ctrl+Q, F11, Alt with a function key and the clipboard's keys.
+/// On every system they are Ctrl+Tab, Ctrl+Shift with a letter, and Command or Super with anything
+/// but the three line editing keys of a Mac.
+pub fn encode_key(p: Press, k: Keyboard) -> Option<std.bytes.Bytes> {
+    if clipboard_key(p, k.apple).is_some() || left_to_system(p, k.apple) { return .None }
+    let out = std.bytes.Bytes.new()
+    if p.mods.cmd {
+        let line = if k.apple && p.action != .Release { apple_line_key(p) } else { "" }
+        out.push_str(line)
+        return if line.is_empty() { .None } else { .Some(out) }
+    }
+    if k.kitty.is_empty() && k.modes.modify_other_keys == .Off && !k.modes.win32_input {
+        if p.action == .Release || !is_bound(p, k) { return .None }
+        let word = word_key(p)
+        if !word.is_empty() {
+            out.push_str(word)
+            return .Some(out)
+        }
+    } else if types_text(p, k.apple) && !k.kitty.report_all() && !k.modes.win32_input { return .None }
+    let ev = vt.KeyEvent {
+        key: p.key
+        mods: vt.KeyMods { shift: p.mods.shift, alt: p.mods.alt, ctrl: p.mods.ctrl }
+        action: p.action
+        text: p.text.clone()
+        shifted_key: p.shifted
+        base_layout_key: p.base
+    }
+    let alt: vt.OptionAsAlt = if k.apple { .None } else { .Both }
+    vt.encode_key_into(ev, vt.KeyEncodeConfig { modes: k.modes, kitty: k.kitty, option_as_alt: alt }, mut out)
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// What the clipboard's keys ask for.
+@derive(Copy, Eq, Show) pub enum Clipboard { Copy, Paste }
+
+/// Command with C and V on Apple's systems. Elsewhere Ctrl+Shift with them, as in other terminals,
+/// where Ctrl+C is the program's, and Ctrl+Insert and Shift+Insert.
+pub fn clipboard_key(p: Press, apple: bool) -> Option<Clipboard> {
+    if p.action == .Release || p.mods.alt { return .None }
+    let m = p.mods
+    if p.key is .Insert && !apple && !m.cmd && m.ctrl != m.shift { return .Some(if m.ctrl { .Copy } else { .Paste }) }
+    let held = if apple { m.cmd && !m.ctrl && !m.shift } else { m.ctrl && m.shift && !m.cmd }
+    if !held { return .None }
+    let .Char(c) = p.key else { return .None }
+    match c {
+        'c' | 'C' => .Some(.Copy)
+        'v' | 'V' => .Some(.Paste)
+        _ => .None
+    }
+}
+
+priv fn left_to_system(p: Press, apple: bool) -> bool {
+    let m = p.mods
+    match p.key {
+        .Char('q') if !apple => m == (Mods { ctrl: true })
+        .F(11) if !apple => m == (Mods {})
+        // Alt+F4 and its like.
+        .F(_) if !apple => m.alt
+        .Tab => m.ctrl
+        .Char(c) => m.ctrl && m.shift && !m.alt && is_letter(c)
+        _ => false
+    }
+}
+
+/// Command's line editing, as Mac terminals send it: to the line's start, to its end, and deleting
+/// to its start.
+priv fn apple_line_key(p: Press) -> str {
+    if p.mods != (Mods { cmd: true }) { return "" }
+    match p.key {
+        .Backspace => "\x15"
+        .Left => "\x01"
+        .Right => "\x05"
+        _ => ""
+    }
+}
+
+/// Alt with an arrow is readline's move by a word, not xterm's modified arrow.
+priv fn word_key(p: Press) -> str {
+    if p.mods != (Mods { alt: true }) { return "" }
+    match p.key {
+        .Left => "\x1bb"
+        .Right => "\x1bf"
+        .Backspace => "\x1b\x7f"
+        _ => ""
+    }
+}
+
+/// Whether a key sends anything without a keyboard mode.
+priv fn is_bound(p: Press, k: Keyboard) -> bool {
+    let m = p.mods
+    match p.key {
+        .Char(c) => !types_text(p, k.apple) && (!m.ctrl || has_control(c) || shifted_has_control(p))
+        .Tab | .Escape => !m.alt && !m.ctrl
+        .Insert => m == (Mods {})
+        // The digits and signs of the keypad are typed, unless the program asked for their codes.
+        .Keypad(x) => k.modes.app_keypad || !is_keypad_text(x)
+        _ => true
+    }
+}
+
+/// Whether a key types text rather than doing something. Alt does on Apple's keyboards, and so does
+/// AltGr elsewhere, which some systems report as Ctrl with Alt.
+priv fn types_text(p: Press, apple: bool) -> bool {
+    let m = p.mods
+    if p.key is .Keypad(x) { return is_keypad_text(x) && !m.ctrl && !m.alt }
+    if !(p.key is .Char(_)) { return false }
+    if m.ctrl && m.alt { return !apple && is_printable(p.text) }
+    if m.alt { return apple }
+    !m.ctrl
+}
+
+priv fn is_printable(s: str) -> bool { !s.is_empty() && s.byte(0) >= 32 && s.byte(0) != 127 }
+
+priv fn is_letter(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+/// Whether xterm has a control character for Ctrl with this one.
+priv fn has_control(c: u32) -> bool {
+    is_letter(c) || c >= '[' && c <= '_' || c >= '2' && c <= '8' || c == '@' || c == ' ' || c == '?' || c == '/'
+}
+
+priv fn shifted_has_control(p: Press) -> bool {
+    if !p.mods.shift { return false }
+    if p.shifted is .Some(c) { return has_control(c) }
+    p.text.len() == 1 && has_control(p.text.byte(0).to_u32())
+}
+
+priv fn is_keypad_text(k: vt.KeypadKey) -> bool {
+    match k {
+        .Enter | .Left | .Right | .Up | .Down | .PageUp | .PageDown | .Home | .End | .Insert | .Delete | .Begin => false
+        _ => true
+    }
+}

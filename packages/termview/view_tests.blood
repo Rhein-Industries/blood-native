@@ -1,0 +1,308 @@
+// Ported from nsh crates/nsh-base/src/term/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace termview
+
+/// The bytes for the program among some events, as text.
+priv fn data_text(events: [Event]) -> str {
+    let out = std.bytes.Bytes.new()
+    for e in events { if e is .Data(b) { out.push_bytes(b.view_of()) } }
+    out.to_str() ?? "?"
+}
+
+priv fn tap(mut v: View, name: str) -> Reply {
+    let .Some(p) = Press.named(name, Mods {}) else { return Reply {} }
+    v.key(p, 0.0)
+}
+
+priv fn cells_box(cols: f64, rows: f64) -> layout.Rect { layout.Rect { w: cols * 10.0, h: rows * 20.0 } }
+
+priv const CELL: layout.Size = layout.Size { w: 10.0, h: 20.0 }
+
+test "as many cells as fit whole" {
+    assert fit_size(layout.Rect { w: 105.0, h: 59.0 }, CELL) == .Some(Size { cols: 10, rows: 2 })
+    // A box smaller than a cell is a hidden tab's, not a size to fit.
+    assert fit_size(layout.Rect { w: 9.0, h: 59.0 }, CELL) == .None
+    assert fit_size(layout.Rect { w: 100.0, h: 0.0 }, CELL) == .None
+    assert fit_size(layout.Rect { w: 100.0, h: 100.0 }, layout.Size {}) == .None
+    assert fit_size(layout.Rect { w: 1000000.0, h: 20.0 }, CELL) == .Some(Size { cols: 4096, rows: 1 })
+}
+
+test "the first size applies at once and is told even when it is the default" {
+    let v = View.new(Options { theme: Theme.light() })
+    assert v.size() == (Size { cols: 80, rows: 24 })
+    assert v.fit(cells_box(80.0, 24.0), CELL, 0.0) == [.Resize(Size { cols: 80, rows: 24 })]
+    assert v.fit(cells_box(80.0, 24.0), CELL, 1.0).is_empty()
+}
+
+test "a later size waits until it has held" {
+    let v = view_of(80, 24)
+    assert v.fit(cells_box(70.0, 24.0), CELL, 1000.0).is_empty()
+    assert v.next_tick(1000.0) == .Some(1080.0)
+    // Another one starts the wait again.
+    assert v.fit(cells_box(60.0, 24.0), CELL, 1050.0).is_empty()
+    assert v.tick(1080.0).is_empty()
+    assert v.size() == (Size { cols: 80, rows: 24 })
+    // The same one does not.
+    assert v.fit(cells_box(60.0, 24.0), CELL, 1100.0).is_empty()
+    assert v.tick(1130.0) == [.Resize(Size { cols: 60, rows: 24 })]
+    assert v.size() == (Size { cols: 60, rows: 24 })
+    assert v.next_tick(1130.0) == .None
+}
+
+test "going back to the size it has cancels the wait" {
+    let v = view_of(80, 24)
+    let _ = v.fit(cells_box(70.0, 24.0), CELL, 0.0)
+    let _ = v.fit(cells_box(80.0, 24.0), CELL, 40.0)
+    assert v.tick(500.0).is_empty()
+    assert v.size() == (Size { cols: 80, rows: 24 })
+}
+
+test "a hidden view keeps its size" {
+    let v = view_of(80, 24)
+    let _ = v.fit(layout.Rect {}, CELL, 0.0)
+    assert v.tick(500.0).is_empty()
+    assert v.size() == (Size { cols: 80, rows: 24 })
+}
+
+test "programs hear of the size in points" {
+    let v = view_of(20, 5)
+    assert data_text(v.write_str("\x1b[14t", 0.0)) == "\x1b[4;100;200t"
+    // A larger font in a larger box: as many cells, each of more points.
+    let _ = v.fit(layout.Rect { w: 240.0, h: 120.0 }, layout.Size { w: 12.0, h: 24.0 }, 0.0)
+    assert data_text(v.write_str("\x1b[14t", 0.0)) == "\x1b[4;120;240t"
+}
+
+test "keys are sent as the program's modes say" {
+    let v = view_of(20, 5)
+    assert data_text(tap(mut v, "ArrowUp").events) == "\x1b[A"
+    let _ = v.write_str("\x1b[?1h", 0.0)
+    assert data_text(tap(mut v, "ArrowUp").events) == "\x1bOA"
+    // Letters type text into the hidden input.
+    assert tap(mut v, "a") == Reply {}
+    assert v.input("a", 0.0) == [.Data([97])]
+}
+
+test "letting go of a key moves nothing" {
+    let v = view_of(6, 2)
+    let _ = v.write_str("a\r\nb\r\nc\x1b[>11u", 0.0)
+    assert v.scroll_by(-1)
+    let up = v.key(Press { key: .Up, action: .Release }, 0.0)
+    assert data_text(up.events) == "\x1b[1;1:3A"
+    assert v.scrolled().first == 0
+    let _ = v.key(Press { key: .Up }, 0.0)
+    assert v.scrolled().first == 1
+}
+
+test "enter empties the hidden input" {
+    let v = view_of(20, 5)
+    assert v.input("ls", 0.0) == [.Data([108, 115])]
+    assert tap(mut v, "Enter").events == [.Data([13]), .ClearInput(2)]
+    // The app emptied it.
+    assert v.input("", 0.0).is_empty()
+    assert tap(mut v, "Enter").events == [.Data([13])]
+    // A software keyboard's return key.
+    let _ = v.input("x", 0.0)
+    assert v.submit(0.0) == [.Data([13]), .ClearInput(1)]
+}
+
+test "a software keyboard's delete in an empty input erases" {
+    let v = view_of(20, 5)
+    assert v.input_backspace(0.0) == [.Data([127])]
+    let _ = v.input("a", 0.0)
+    // The input's text changes, and that is reported.
+    assert v.input_backspace(0.0).is_empty()
+    assert v.input("", 0.0) == [.Data([127])]
+}
+
+test "composed text is drawn at the cursor and sent once" {
+    let v = view_of(20, 5)
+    let _ = v.focus(0.0)
+    let _ = v.write_str("$$ ", 0.0)
+    assert v.compose(.Some("ni"), 0.0).is_empty()
+    assert v.input("ni", 0.0).is_empty()
+    let f = v.frame(0.0)
+    assert f.composed == .Some(Composed { spot: Spot { row: 0, col: 2 }, text: "ni" })
+    // It has no caret, so there is none.
+    assert f.cursor == .None
+    let _ = v.input("你", 0.0)
+    assert data_text(v.compose(.None, 0.0)) == "你"
+    assert v.frame(0.0).composed == .None
+    assert v.frame(0.0).cursor.is_some()
+}
+
+test "text composed at the edge is moved to show its end" {
+    let v = view_of(6, 1)
+    let _ = v.write_str("abcd", 0.0)
+    let _ = v.compose(.Some("你好"), 0.0)
+    assert v.frame(0.0).composed == .Some(Composed { spot: Spot { row: 0, col: 2 }, text: "你好" })
+}
+
+test "sent as it is composed, text is not drawn by the view" {
+    let v = View.new(Options { theme: Theme.light(), send_composing: true })
+    let _ = v.compose(.Some("h"), 0.0)
+    assert data_text(v.input("h", 0.0)) == "h"
+    assert data_text(v.input("ho", 0.0)) == "o"
+    assert v.frame(0.0).composed == .None
+    assert v.frame(0.0).cursor.is_some()
+}
+
+test "a paste is bracketed when the program asked for it" {
+    let v = view_of(20, 5)
+    assert data_text(v.paste("a\nb", 0.0)) == "a\rb"
+    let _ = v.write_str("\x1b[?2004h", 0.0)
+    assert data_text(v.paste("a\nb", 0.0)) == "\x1b[200~a\rb\x1b[201~"
+}
+
+test "a read-only view sends nothing but answers" {
+    let v = View.new(Options { theme: Theme.light(), read_only: true })
+    let _ = v.fit(cells_box(20.0, 5.0), CELL, 0.0)
+    assert tap(mut v, "Enter") == Reply {}
+    assert v.input("a", 0.0).is_empty() && v.paste("a", 0.0).is_empty() && v.submit(0.0).is_empty()
+    assert v.input_backspace(0.0).is_empty()
+    assert v.focus(0.0).is_empty() && !v.is_focused()
+    // nsh answers queries here too: the program may wait for them.
+    assert data_text(v.write_str("\x1b[6n", 0.0)) == "\x1b[1;1R"
+    assert v.frame(0.0).cursor == .None
+}
+
+test "becoming read-only drops the focus and what is composed" {
+    let v = view_of(20, 5)
+    let _ = v.focus(0.0)
+    let _ = v.compose(.Some("ni"), 0.0)
+    let _ = v.update(Options { theme: Theme.light(), read_only: true })
+    assert !v.is_focused()
+    assert v.frame(0.0).composed == .None
+}
+
+test "programs that ask hear of the focus" {
+    let v = view_of(20, 5)
+    assert v.focus(0.0).is_empty()
+    assert v.blur().is_empty()
+    let _ = v.write_str("\x1b[?1004h", 0.0)
+    assert data_text(v.focus(0.0)) == "\x1b[I"
+    // Once.
+    assert v.focus(0.0).is_empty()
+    assert data_text(v.blur()) == "\x1b[O"
+}
+
+test "typing goes to the end and output does not" {
+    let v = view_of(6, 2)
+    let _ = v.write_str("a\r\nb\r\nc\r\nd", 0.0)
+    assert v.scrolled() == (Scrolled { first: 2, shown: 2, lines: 4 })
+    assert v.scroll_by(-1)
+    assert v.scrolled().first == 1
+    // New lines leave what the user reads in place.
+    let _ = v.write_str("\r\ne", 0.0)
+    assert v.scrolled() == (Scrolled { first: 1, shown: 2, lines: 5 })
+    let _ = v.input("x", 0.0)
+    assert v.scrolled().first == 3
+    // The top is the end of it.
+    assert v.scroll_to(0) && v.scrolled().first == 0
+    assert !v.scroll_by(-5)
+    v.scroll_to_end()
+    assert v.scrolled().first == 3
+}
+
+test "prompts are found by the marks shells make" {
+    let v = view_of(10, 2)
+    for i in 0..3 { let _ = v.write_str("\x1b]133;A\x07$$ $i\r\n1\r\n2\r\n3\r\n", 0.0) }
+    assert v.scroll_to_prompt(true)
+    assert row_text(v, v.scrolled().first) == "$$ 2"
+    assert v.scroll_to_prompt(true)
+    assert row_text(v, v.scrolled().first) == "$$ 1"
+    assert v.scroll_to_prompt(false)
+    assert row_text(v, v.scrolled().first) == "$$ 2"
+}
+
+test "the cursor blinks with the focus, and shows when something happens" {
+    let v = view_of(20, 5)
+    assert v.next_tick(0.0) == .None
+    let _ = v.focus(1000.0)
+    let at = v.next_tick(1000.0)
+    assert at == .Some(1530.0)
+    assert v.frame(1000.0).cursor == .Some(Caret { spot: Spot { row: 0, col: 0 }, cols: 1, shape: .Block, filled: true, shown: true })
+    assert v.frame(1600.0).cursor is .Some(c) && !c.shown
+    // Output that moves it, and a key.
+    let _ = v.write_str("a", 1600.0)
+    assert v.frame(1600.0).cursor is .Some(c) && c.shown
+    let _ = v.input("b", 2300.0)
+    assert v.frame(2300.0).cursor is .Some(c) && c.shown
+    let _ = v.blur()
+    assert v.frame(2900.0).cursor is .Some(c) && c.shown && !c.filled
+}
+
+test "nothing blinks when it should not" {
+    let v = View.new(Options { theme: Theme.light(), cursor_blink: false })
+    let _ = v.focus(0.0)
+    assert v.next_tick(0.0) == .None
+    let calm = View.new(Options { theme: Theme.light(), reduced_motion: true })
+    let _ = calm.focus(0.0)
+    assert calm.next_tick(0.0) == .None
+    // On Linux it stops after ten seconds.
+    let linux = View.new(Options { theme: Theme.light(), platform: .Linux })
+    let _ = linux.focus(0.0)
+    assert linux.next_tick(10000.0) == .None
+    let mac = View.new(Options { theme: Theme.light(), platform: .Apple })
+    let _ = mac.focus(0.0)
+    assert mac.next_tick(10000.0).is_some()
+}
+
+test "a program that draws holds the view for a moment" {
+    let v = view_of(20, 5)
+    let _ = v.write_str("\x1b[?2026h", 100.0)
+    assert v.is_held(100.0)
+    assert v.next_tick(100.0) == .Some(250.0)
+    // Not longer, should the program never finish.
+    assert !v.is_held(250.0)
+    let _ = v.write_str("\x1b[?2026l", 120.0)
+    assert !v.is_held(120.0)
+}
+
+test "colors a program changes are drawn and told" {
+    let v = view_of(20, 5)
+    assert data_text(v.write_str("\x1b]11;?\x1b\\", 0.0)) == "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"
+    let _ = v.write_str("\x1b]4;1;rgb:11/22/33\x1b\\\x1b]4;99;#445566\x1b\\\x1b]11;#010203\x1b\\", 0.0)
+    let t = v.colors()
+    assert t.color(.Indexed(1)) == style.rgb(0x112233)
+    assert t.color(.Indexed(99)) == style.rgb(0x445566)
+    assert t.background == style.rgb(0x010203) && t.paints_background
+    let _ = v.write_str("\x1b]104\x1b\\\x1b]111\x1b\\", 0.0)
+    assert v.colors().color(.Indexed(1)) == Theme.light().color(.Indexed(1))
+    assert !v.colors().paints_background
+}
+
+test "a program's colors win over the app's own indexed ones" {
+    let app = Theme.light()
+    app.others = [IndexedColor { index: 20, color: style.rgb(0x111111) }, IndexedColor { index: 21, color: style.rgb(0x222222) }]
+    let v = View.new(Options { theme: app })
+    let _ = v.write_str("\x1b]4;20;#aabbcc\x1b\\", 0.0)
+    assert v.colors().color(.Indexed(20)) == style.rgb(0xaabbcc)
+    assert v.colors().color(.Indexed(21)) == style.rgb(0x222222)
+}
+
+test "reversed video swaps the view's two colors" {
+    let v = view_of(20, 5)
+    let _ = v.write_str("\x1b[?5h", 0.0)
+    let t = v.colors()
+    assert t.foreground == Theme.light().background && t.background == Theme.light().foreground
+    assert t.paints_background
+}
+
+test "a new theme changes what programs are told" {
+    let v = view_of(20, 5)
+    let _ = v.update(Options { theme: Theme.dark() })
+    assert data_text(v.write_str("\x1b]11;?\x1b\\", 0.0)) == "\x1b]11;rgb:0a0a/0a0a/0a0a\x1b\\"
+}
+
+test "where the program works is told" {
+    let v = view_of(20, 5)
+    assert v.write_str("\x1b]7;file://host/tmp\x1b\\", 0.0) == [.Directory("file://host/tmp")]
+}
+
+test "the hidden input is at the cursor" {
+    let v = view_of(20, 2)
+    let _ = v.fit(layout.Rect { x: 5.0, y: 7.0, w: 200.0, h: 50.0 }, CELL, 0.0)
+    let _ = v.write_str("ab\r\nabc", 0.0)
+    let r = v.input_rect()
+    // The rows end at the bottom: what is left of a row's height is above them.
+    assert r.x == 35.0 && r.y == 37.0 && r.w == 1.0 && r.h == 20.0
+}

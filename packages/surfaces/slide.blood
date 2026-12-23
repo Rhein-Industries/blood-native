@@ -1,0 +1,173 @@
+// Ported from nsh crates/nsh-base/src/popup.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A panel that slides in from an edge while its backdrop fades in, and out again: the motion of
+/// sheets, drawers and menus shown as sheets.
+namespace surfaces
+
+/// The edge of the window a panel is on.
+@derive(Copy, Eq, Show) pub enum Side { Bottom, Top, Left, Right }
+
+/// What a panel has to know of its window.
+@derive(Copy) pub struct Room {
+    pub window: layout.Size = layout.Size {}
+    /// How far the status bar reaches in from the top, and the home indicator from the bottom.
+    pub safe_top: f64 = 0.0
+    pub safe_bottom: f64 = 0.0
+    pub safe_left: f64 = 0.0
+    pub safe_right: f64 = 0.0
+    /// The height of the software keyboard, the bottom safe area under it included. 0: none is up.
+    pub keyboard: f64 = 0.0
+    /// The user asked for less motion: everything moves at once.
+    pub reduce_motion: bool = false
+}
+
+/// How far the keyboard lifts what is docked to the bottom. The safe area does not count twice, as
+/// the panel pads itself by it.
+pub fn Room.lift(r: Room) -> f64 { std.f64.max(r.keyboard - r.safe_bottom, 0.0) }
+
+/// The tallest a panel at the bottom gets: below the status bar and above the keyboard.
+pub fn Room.bottom_height(r: Room) -> f64 { std.f64.max(r.window.h - r.safe_top - r.lift(), 0.0) }
+
+/// The room between the safe areas and above the keyboard, less `margin` on each side.
+pub fn Room.inside(r: Room, margin: f64) -> layout.Rect {
+    let x = r.safe_left + margin
+    let y = r.safe_top + margin
+    let w = std.f64.max(r.window.w - r.safe_right - margin - x, 0.0)
+    layout.Rect { x, y, w, h: std.f64.max(r.window.h - r.safe_bottom - r.lift() - margin - y, 0.0) }
+}
+
+/// Where a card of `size` goes: in the middle of that room, and no larger than it, so that its
+/// content scrolls instead of running off the screen.
+pub fn Room.centered(r: Room, size: layout.Size, margin: f64) -> layout.Rect {
+    let room = r.inside(margin)
+    let w = std.f64.min(size.w, room.w)
+    let h = std.f64.min(size.h, room.h)
+    layout.Rect { x: room.x + (room.w - w) / 2.0, y: room.y + (room.h - h) / 2.0, w, h }
+}
+
+/// How long a panel takes to come in and to go.
+priv const IN_MS: f64 = 280.0
+priv const OUT_MS: f64 = 200.0
+
+/// Where a sliding panel is in its life.
+@derive(Copy, Eq, Show) pub enum Phase {
+    Hidden
+    /// Made, and out of sight until its size is known.
+    Waiting
+    Entering
+    /// All there.
+    There
+    Leaving
+}
+
+pub struct Slide {
+    pub reduce_motion: bool = false
+    /// The panel stays made while closed (a drawer that keeps its content). No layout tells its size
+    /// as it opens again, so it comes in from as far as it was last measured.
+    pub keeps_panel: bool = false
+    pub phase: Phase = .Hidden
+    /// How far in it is: 0 out of sight, 1 there. Also the backdrop's opacity.
+    pub fade: Moving = Moving {}
+    /// How far below its place a drag or a lower resting height holds it.
+    pub drag: Moving = Moving {}
+    /// Where `drag` rests.
+    pub rest: f64 = 0.0
+    /// `drag` stays as it is while the panel leaves.
+    pub holds_drag: bool = false
+    /// Its size as last measured.
+    pub size: Option<layout.Size> = .None
+    priv side: Side = .Bottom
+    priv away: layout.Point = layout.Point {}
+    /// It started to leave and has not been gone or all there since.
+    priv left: bool = false
+}
+
+/// Whether the panel is on screen, or about to be.
+pub fn Slide.is_shown(s: Slide) -> bool { s.phase != .Hidden }
+
+pub fn Slide.is_settled(s: Slide) -> bool { s.phase == .There }
+
+/// Whether it counts as opened: from when it was all there, or began to leave before that, until it
+/// is gone.
+pub fn Slide.counts(s: Slide) -> bool { s.phase == .There || s.phase != .Hidden && s.left }
+
+pub fn Slide.is_moving(s: Slide) -> bool { s.fade.is_moving() || s.drag.is_moving() }
+
+/// How far the entrance or the exit has it from its place, without `drag`.
+pub fn Slide.away(s: Slide) -> layout.Point {
+    let left = 1.0 - s.fade.at
+    layout.Point { x: s.away.x * left, y: s.away.y * left }
+}
+
+priv fn Slide.set_away(mut s: Slide, size: layout.Size) {
+    s.away = match s.side {
+        .Bottom => layout.Point { y: size.h }
+        .Top => layout.Point { y: -size.h }
+        .Left => layout.Point { x: -size.w }
+        .Right => layout.Point { x: size.w }
+    }
+}
+
+/// Follows whether it is open, on `side` of a window of size `window`.
+pub fn Slide.follow(mut s: Slide, open: bool, side: Side, window: layout.Size, now: f64) {
+    s.side = side
+    if open {
+        // On its way out it turns back from where it is.
+        if s.phase == .Leaving { return s.come_in(now) }
+        if s.phase != .Hidden { return }
+        s.fade.set(0.0)
+        s.drag.set(s.rest)
+        if s.keeps_panel && s.size is .Some(size) {
+            s.set_away(size)
+            return s.come_in(now)
+        }
+        s.set_away(window)
+        s.phase = .Waiting
+        return
+    }
+    if s.phase == .Hidden || s.phase == .Leaving { return }
+    if s.reduce_motion {
+        s.phase = .Hidden
+        s.left = false
+        s.fade.set(0.0)
+        return
+    }
+    s.phase = .Leaving
+    s.left = true
+    if !s.holds_drag { s.drag.ease(0.0, .EaseIn, OUT_MS, now) }
+    s.fade.ease(0.0, .EaseIn, OUT_MS, now)
+    if !s.fade.is_moving() { s.arrive() }
+}
+
+/// The panel was measured. Content that fills in while the panel is on its way makes it larger
+/// without starting it over: it stays as far in, by its new size.
+pub fn Slide.laid_out(mut s: Slide, size: layout.Size, now: f64) {
+    s.size = .Some(size)
+    s.set_away(size)
+    if s.phase == .Waiting { s.come_in(now) }
+}
+
+/// Sends it to its place from where it is.
+pub fn Slide.come_in(mut s: Slide, now: f64) {
+    if s.reduce_motion {
+        s.drag.set(s.rest)
+        s.fade.set(1.0)
+    } else {
+        s.drag.ease(s.rest, .EaseOut, IN_MS, now)
+        s.fade.ease(1.0, .EaseOut, IN_MS, now)
+    }
+    if s.phase != .There { s.phase = .Entering }
+    if !s.fade.is_moving() { s.arrive() }
+}
+
+priv fn Slide.arrive(mut s: Slide) {
+    s.phase = if s.phase == .Leaving { .Hidden } else { .There }
+    s.left = false
+}
+
+/// Moves it on to `now`. Answers whether it still moves.
+pub fn Slide.frame(mut s: Slide, now: f64) -> bool {
+    let _ = s.drag.frame(now)
+    let going = s.phase == .Entering || s.phase == .Leaving
+    if !s.fade.frame(now) && going { s.arrive() }
+    s.is_moving()
+}

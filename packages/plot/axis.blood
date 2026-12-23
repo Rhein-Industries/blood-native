@@ -1,0 +1,175 @@
+// Ported from nsh crates/nsh-base/src/plot/axis.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The labels of an axis on their places beside the plot.
+namespace plot
+
+/// Measures a text on one line, as the host draws it.
+pub service TextSize { fn measure(text: str, style: style.TextStyle) -> layout.Size; }
+
+/// For tests: each character is 0.6 of the text's size wide, and a line 1.2 of it tall.
+pub layer TextSize.Fixed: TextSize {
+    fn measure(text: str, style: style.TextStyle) -> layout.Size {
+        let n = 0u64
+        for _ in text.chars() { n += 1 }
+        layout.Size { w: n.to_f64() * style.size * 0.6 + n.to_f64() * style.spacing, h: if style.line_height > 0.0 { style.line_height } else { style.size * 1.2 } }
+    }
+}
+
+/// A text laid out. `row` is the row of the plot that it belongs to.
+pub struct Label {
+    pub text: str
+    pub frame: layout.Rect
+    pub style: style.TextStyle
+    pub row: Option<u64> = .None
+}
+
+/// An axis laid out. `places` are its ticks along the edge, and `at` is where the edge is across.
+pub struct AxisShape { pub places: Vec<f64> = [], pub at: f64 = 0.0, pub labels: Vec<Label> = [] }
+
+/// `s` where it says something, else `base`.
+priv fn inherit(s: style.TextStyle, base: style.TextStyle) -> style.TextStyle {
+    let out = s.clone()
+    if out.color.is_clear() { out.color = base.color }
+    if out.size == 0.0 { out.size = base.size }
+    if out.weight == 0 { out.weight = base.weight }
+    if out.family.is_empty() { out.family = base.family.clone() }
+    if out.line_height == 0.0 { out.line_height = base.line_height }
+    move out
+}
+
+priv fn along_x(e: Edge) -> bool { e == .Bottom || e == .Top }
+
+/// The texts of an axis with their sizes, before anything is placed.
+priv struct AxisTexts { ticks: Ticks, texts: Vec<str>, sizes: Vec<layout.Size>, style: style.TextStyle }
+
+priv fn axis_texts(a: Axis, r: Ruler, rows: u64, names: Vec<str>, base: style.TextStyle) -> AxisTexts needs { TextSize } {
+    let ticks = if a.at.is_empty() { r.ticks(rows, a.ticks) } else { r.ticks_at(a.at) }
+    let look = inherit(a.style, base)
+    let texts: Vec<str> = []
+    let sizes: Vec<layout.Size> = []
+    for i in 0..ticks.values.len() {
+        let text = ticks.text(r, i, a.format, names)
+        sizes.push(if text.is_empty() { layout.Size {} } else { TextSize.measure(text, look) })
+        texts.push(move text)
+    }
+    AxisTexts { ticks: move ticks, texts: move texts, sizes: move sizes, style: move look }
+}
+
+/// How far the labels reach away from the edge, the gap included. Nothing without labels.
+priv fn axis_reach(a: Axis, t: AxisTexts) -> f64 {
+    let most = 0.0
+    for s in t.sizes { most = std.f64.max(most, if along_x(a.edge) { s.h } else { s.w }) }
+    if most > 0.0 { most + a.gap } else { 0.0 }
+}
+
+/// How much of the top and the bottom of a plot the labels beside it need, so that those at the
+/// ends stay within its height: `shares` are the ticks' places from the top (0) to the bottom (1).
+/// Each takes a third of the height at most.
+priv fn label_insets(heights: Vec<f64>, shares: Vec<f64>, height: f64) -> (f64, f64) {
+    let top = 0.0
+    let bottom = 0.0
+    // The two depend on each other, and settle fast.
+    for _ in 0..4 {
+        let t = 0.0
+        for i in 0..std.num.min(heights.len(), shares.len()) {
+            let f = std.f64.clamp(shares[i], 0.0, 1.0)
+            if f < 1.0 { t = std.f64.max(t, (heights[i] / 2.0 - f * (height - bottom)) / (1.0 - f)) }
+        }
+        top = std.f64.min(t, height / 3.0)
+        let b = 0.0
+        for i in 0..std.num.min(heights.len(), shares.len()) {
+            let f = std.f64.clamp(shares[i], 0.0, 1.0)
+            if f > 0.0 { b = std.f64.max(b, (heights[i] / 2.0 - (1.0 - f) * (height - top)) / f) }
+        }
+        bottom = std.f64.min(b, height / 3.0)
+    }
+    (top, bottom)
+}
+
+/// Where a label of `length` starts so that it is centered on `at`, or moved inward to stay between
+/// zero and `extent`.
+priv fn centered(at: f64, length: f64, extent: f64) -> f64 {
+    let room = std.f64.max(std.f64.min(at, extent - at), 0.0)
+    if length <= 2.0 * room { at - length / 2.0 } else if at <= extent / 2.0 { at - room } else { at + room - length }
+}
+
+/// Whether no two of these labels touch. They are in order, whichever way the scale runs.
+priv fn apart(kept: Vec<u64>, starts: Vec<f64>, lengths: Vec<f64>) -> bool {
+    let last: Option<u64> = .None
+    for i in kept {
+        if lengths[i] == 0.0 || !std.f64.is_finite(starts[i]) { continue }
+        if last is .Some(j) {
+            let gap = if starts[i] >= starts[j] { starts[i] - (starts[j] + lengths[j]) } else { starts[j] - (starts[i] + lengths[i]) }
+            if gap < 4.0 { return false }
+        }
+        last = .Some(i)
+    }
+    true
+}
+
+/// How round a value is: 1 for a power of ten, 2 for twice or five times one, else 9.
+priv fn roundness(value: f64) -> u64 {
+    if !(value > 0.0) { return 1 }
+    let m = std.f64.round(value / power10(floor_log10(value))).to_u64()
+    if m == 1 || m == 10 { 1 } else if m == 2 || m == 5 { 2 } else { 9 }
+}
+
+/// The labels to show so that no two of them touch: every so many, and on a log scale those of the
+/// roundest values.
+priv fn thinned(values: Vec<f64>, starts: Vec<f64>, lengths: Vec<f64>, log: bool) -> Vec<u64> {
+    let all: Vec<u64> = [i for i in 0..values.len()]
+    if apart(all, starts, lengths) { return move all }
+    if log {
+        for least in [2u64, 1] {
+            all = [i for i in all if roundness(values[i]) <= least]
+            if apart(all, starts, lengths) { return move all }
+        }
+    }
+    let stride = 2u64
+    while stride < all.len() {
+        let kept: Vec<u64> = [all[i * stride] for i in 0..(all.len() + stride - 1) / stride]
+        if apart(kept, starts, lengths) { return move kept }
+        stride += 1
+    }
+    all.truncate(1)
+    move all
+}
+
+/// A place on the plot, or `NaN` for one past its ends, as ticks of values outside the domain have.
+priv fn within(at: Option<f64>, extent: f64) -> f64 {
+    let .Some(x) = at else { return std.f64.NAN }
+    if x < -0.5 || x > extent + 0.5 { std.f64.NAN } else { x }
+}
+
+/// Places the labels along the edge of a plot of `size`. Along x they stay between the ends of the
+/// plot. Beside it, outside, each is centered on its tick, and inside, it stands on it, as on the
+/// grid line there.
+priv fn lay_axis(a: Axis, t: AxisTexts, r: Ruler, size: layout.Size) -> AxisShape {
+    let level = along_x(a.edge)
+    let extent = if level { size.w } else { size.h }
+    let out = AxisShape { at: match a.edge { .Bottom => size.h, .Right => size.w, _ => 0.0 } }
+    let starts: Vec<f64> = []
+    for i in 0..t.ticks.values.len() {
+        let at = within(r.at(t.ticks.values[i]), extent)
+        out.places.push(at)
+        starts.push(if level { centered(at, t.sizes[i].w, extent) } else if a.inside { std.f64.max(at - t.sizes[i].h, 0.0) } else { at - t.sizes[i].h / 2.0 })
+    }
+    let log = if r is .Values(v) { v.spread == .Log } else { false }
+    let lengths = [if level { s.w } else { s.h } for s in t.sizes]
+    let shown = if a.thin { thinned(t.ticks.values, starts, lengths, log) } else { [i for i in 0..starts.len()] }
+    for i in shown {
+        if t.texts[i].is_empty() || !std.f64.is_finite(starts[i]) { continue }
+        let s = t.sizes[i]
+        let across = match a.edge {
+            .Bottom => if a.inside { size.h - a.gap - s.h } else { size.h + a.gap }
+            .Top => if a.inside { a.gap } else { -a.gap - s.h }
+            .Left => if a.inside { a.gap } else { -a.gap - s.w }
+            .Right => if a.inside { size.w - a.gap - s.w } else { size.w + a.gap }
+        }
+        out.labels.push(Label {
+            text: t.texts[i].clone()
+            frame: if level { layout.Rect { x: starts[i], y: across, w: s.w, h: s.h } } else { layout.Rect { x: across, y: starts[i], w: s.w, h: s.h } }
+            style: t.style.clone()
+        })
+    }
+    move out
+}

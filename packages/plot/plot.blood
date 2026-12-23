@@ -1,0 +1,670 @@
+// Ported from nsh crates/nsh-base/src/plot/{mod,tween,moves}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Charts. A `Plot` says what a chart shows: its rows, its scales and its marks. `Plot.layout` puts
+/// that on places for a size, and gives a `Laid` that draws itself (`Laid.draw`) and finds the row
+/// under a pointer (`Hover`). Nothing here keeps state, so an app makes the plot again whenever its
+/// data change and keeps only its `Hover`.
+///
+/// In nsh a mark reads the fields of the app's rows. Here each mark holds its values, one for each
+/// row, with `NaN` for a row without one.
+///
+/// ```
+/// let p = plot.Plot {
+///     names: ["Mon", "Tue", "Wed"]
+///     marks: [.Bars(plot.Bars { values: [3.0, 5.0, 4.0] }), .Axis(plot.Axis {})]
+/// }
+/// let laid = p.layout(size, ratio)
+/// let drawing = laid.draw(p, hover, plot.Motion {})
+/// ```
+namespace plot
+
+/// Space around a plot for what is drawn beside it.
+@derive(Copy, Eq, Show) pub struct Insets { pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0, pub left: f64 = 0.0 }
+
+/// What marks the hovered row across the plot: a line in its middle, and a color over its band,
+/// under the marks. In a plot of dots on an x scale without bands, the line goes through the pointer
+/// and not through the dot that it finds.
+pub struct CrossLook { pub stroke: Option<Stroke> = .None, pub band: style.Color = style.Color {} }
+
+pub struct Plot {
+    /// What the chart shows, for a screen reader.
+    pub label: str = ""
+    /// Up to how many rows a screen reader finds as elements of their own. In a plot with more it
+    /// finds the hovered one, which the keys move.
+    pub described: u64 = 100
+    /// How many rows there are. Without a number, as many as the longest mark has.
+    pub rows: Option<u64> = .None
+    /// The rows' names, for the ticks of rows and bands and for the pointer.
+    pub names: Vec<str> = []
+    /// Where each row is on an x scale of numbers. Without values, at its index.
+    pub x: Vec<f64> = []
+    /// Without a scale, rows in order: in bands for bars and cells, else on points. When only y
+    /// has bands, bars run across and x is linear.
+    pub x_scale: Option<Scale> = .None
+    pub y_scale: Scale = .Values(ValueScale {})
+    /// For the marks that are `on` it: values of another unit beside those of the first scale.
+    pub y2_scale: Scale = .Values(ValueScale {})
+    /// Where both y scales have values and neither a domain, their ticks fall on the same lines.
+    pub align: bool = true
+    pub colors: Option<ColorScale> = .None
+    /// Drawn in order, each over the ones before it.
+    pub marks: Vec<Mark> = []
+    pub legend: Option<Legend> = .None
+    /// Without one, as much as the axes and the legend need. Marks at the edges of the plot reach
+    /// past it, as a dot there does by half. Where the host cuts a drawing off at its size, that
+    /// needs a margin.
+    pub margin: Option<Insets> = .None
+    /// The color of what says none of its own.
+    pub ink: style.Color = style.rgb(0x6b7280)
+    /// The look of texts, where theirs says nothing.
+    pub text: style.TextStyle = style.TextStyle { size: 11.0 }
+    /// Without this the pointer and the keys find nothing, as in a sparkline.
+    pub interactive: bool = true
+    pub cross: CrossLook = CrossLook {}
+    /// The dot at the hovered row on each line and area. With a radius of zero there is none, which
+    /// is what nsh does until an app gives it a look.
+    pub dot: DotLook = DotLook {}
+}
+
+/// What a mark looks like on its places. Places are from the top left corner of `Laid.frame`.
+pub enum ShapeKind {
+    Series(Series)
+    /// Bars or rules.
+    Bars(BarShape)
+    Dots(DotShape)
+    Cells(Vec<Cell>)
+    Grid { columns: Vec<f64>, lines: Vec<f64> }
+    Axis(AxisShape)
+    Texts
+}
+
+pub struct Shape {
+    pub kind: ShapeKind
+    /// The color that stands for the mark, in the legend and at the pointer.
+    pub color: style.Color
+    /// The color of each row, or empty when all have that of the mark.
+    pub colors: Vec<style.Color> = []
+    pub labels: Vec<Label> = []
+}
+
+/// The domains of the scales of numbers.
+pub struct Domains { pub x: Option<Domain> = .None, pub y: Option<Domain> = .None, pub y2: Option<Domain> = .None }
+
+/// A plot on its places.
+pub struct Laid {
+    pub size: layout.Size
+    /// Where the marks are, inside the margins.
+    pub frame: layout.Rect
+    pub rows: u64
+    pub x: Ruler
+    pub y: Ruler
+    pub y2: Ruler
+    /// The names of the bands or the rows along each axis.
+    pub x_names: Vec<str>
+    pub y_names: Vec<str>
+    /// One for each mark, in order.
+    pub shapes: Vec<Shape>
+    pub legend: Option<LegendShape>
+    /// The rows run down the plot, not along x.
+    pub across: bool
+    /// Where each row is along x, or down the plot when they run that way. `NaN` for none.
+    pub places: Vec<f64>
+    pub interactive: bool
+    /// Device pixels per point.
+    pub ratio: f64
+    /// The colors that categories have so far.
+    pub palette: Palette
+    /// The domain of a color ramp.
+    pub ramp: Option<Domain>
+    near: Nearest
+    targets: Targets
+    /// The smallest distance between two rows.
+    pitch: f64
+}
+
+pub fn Laid.ruler(l: Laid, on: On) -> Ruler { if on == .Y2 { l.y2 } else { l.y } }
+
+priv fn mark_rows(m: Mark) -> u64 {
+    match m {
+        .Line(l) => if l.x.is_empty() { l.y.len() } else { 0 }
+        .Area(a) => if a.x.is_empty() { a.y.len() } else { 0 }
+        .Bars(b) => b.values.len()
+        .Rules(r) => r.values.len()
+        .Dots(d) => d.values.len()
+        .Cells(c) => std.num.min(c.x.len(), c.y.len())
+        _ => 0
+    }
+}
+
+pub fn Plot.row_count(p: Plot) -> u64 {
+    if p.rows is .Some(n) { return n }
+    let n = std.num.max(p.names.len(), p.x.len())
+    for m in p.marks { n = std.num.max(n, mark_rows(m)) }
+    n
+}
+
+priv fn default_x(p: Plot) -> Scale {
+    for m in p.marks { if m is .Cells(_) { return Scale.bands() } }
+    if p.y_scale.has_bands() { return Scale.linear() }
+    for m in p.marks { if m is .Bars(_) { return Scale.bands().gaps(0.2, 0.1) } }
+    Scale.rows()
+}
+
+/// The names of the bands of an axis: those its scale lists, or the ones that cells name along it,
+/// in the order they are met.
+priv fn band_names(s: Scale, marks: Vec<Mark>, along_x: bool) -> Option<Vec<str>> {
+    let .Bands(b) = s else { return .None }
+    if !b.names.is_empty() { return .Some(unique(b.names)) }
+    let met: Vec<str> = []
+    let any = false
+    for m in marks {
+        let .Cells(c) = m else { continue }
+        any = true
+        for n in if along_x { c.x } else { c.y } { if !n.is_empty() { met.push(n.clone()) } }
+    }
+    if any { .Some(unique(met)) } else { .None }
+}
+
+/// The values that the marks put on each scale. A log scale leaves out those it has no place for.
+priv struct Reach { spreads: [Spread; 3], domains: [Option<Domain>; 3] }
+
+priv const X_WAY: u64 = 0
+
+priv fn way(on: On) -> u64 { if on == .Y2 { 2 } else { 1 } }
+
+priv fn Reach.add(mut r: Reach, axis: u64, value: f64) {
+    if r.spreads[axis] == .Log && value <= 0.0 { return }
+    r.domains[axis] = Domain.with(r.domains[axis], value)
+}
+
+priv fn Reach.add_all(mut r: Reach, axis: u64, values: Vec<f64>) { for v in values { r.add(axis, v) } }
+
+priv fn Reach.add_base(mut r: Reach, axis: u64, base: Base) {
+    match base { .At(v) => r.add(axis, v), .Rows(all) => r.add_all(axis, all) }
+}
+
+priv fn spread_of(s: Scale) -> Spread { if s is .Values(v) { v.spread } else { .Linear } }
+
+priv fn reach_of(p: Plot, x_scale: Scale, rows: u64, across: bool, stacks: Vec<Stacked>) -> Reach {
+    let r = Reach { spreads: [spread_of(x_scale), spread_of(p.y_scale), spread_of(p.y2_scale)], domains: [.None, .None, .None] }
+    r.add_all(X_WAY, p.x)
+    if !across && p.x.is_empty() { for i in 0..rows { r.add(X_WAY, i.to_f64()) } }
+    let stacked = 0u64
+    for m in p.marks {
+        match m {
+            .Line(l) => {
+                r.add_all(way(l.on), l.y)
+                r.add_all(X_WAY, l.x)
+            }
+            .Area(a) => {
+                r.add_all(way(a.on), a.y)
+                if a.low is .Some(low) { r.add_base(way(a.on), low) }
+                r.add_all(X_WAY, a.x)
+            }
+            .Bars(b) => {
+                let axis = if across { X_WAY } else { way(b.on) }
+                if stacks[stacked].extent(b.base) is .Some(d) {
+                    r.add(axis, d.lo)
+                    r.add(axis, d.hi)
+                }
+                if r.spreads[axis] == .Log { for s in stacks[stacked].spans { r.add(axis, s.to) } }
+                stacked += 1
+            }
+            .Rules(u) => {
+                let axis = if across { X_WAY } else { way(u.on) }
+                r.add_all(axis, u.values)
+                r.add_base(axis, u.base)
+            }
+            .Dots(d) => r.add_all(if across { X_WAY } else { way(d.on) }, d.values)
+            _ => {}
+        }
+    }
+    move r
+}
+
+/// The domain of a scale of numbers: its own, or that of the values on it.
+priv fn domain_of(s: Scale, values: Option<Domain>) -> Option<Domain> {
+    let .Values(v) = s else { return .None }
+    if v.domain is .Some(d) { return .Some(d) }
+    let d = values ?? Domain { lo: 0.0, hi: 0.0 }
+    if !v.nice { return .Some(d) }
+    .Some(match v.spread { .Log => nice_log(d), .Time => nice_time(d, TICKS.to_f64(), v.zone), _ => d.nice(TICKS.to_f64()) })
+}
+
+/// Lays a scale out from `from` to `to`, or the other way when it is reversed.
+priv fn ruler_of(s: Scale, count: u64, domain: Option<Domain>, step: Option<f64>, from: f64, to: f64) -> Ruler {
+    let (a, b) = if s.is_reversed() { (to, from) } else { (from, to) }
+    match s {
+        .Rows { .. } => .Rows { count, from: a, to: b }
+        .Bands(bands) => .Bands(BandRuler.new(count, from, to, bands))
+        .Values(v) => {
+            let d = domain ?? Domain { lo: 0.0, hi: 0.0 }
+            .Values(ValueRuler { spread: v.spread, lo: d.lo, hi: d.hi, from: a, to: b, step, zone: v.zone })
+        }
+    }
+}
+
+/// The steps that both y scales share, where they do.
+priv fn shared_steps(p: Plot, r: Reach, height: f64) -> Option<(Stepped, Stepped)> {
+    let .Values(a) = p.y_scale else { return .None }
+    let .Values(b) = p.y2_scale else { return .None }
+    if !p.align || a.domain.is_some() || b.domain.is_some() || a.spread != .Linear || b.spread != .Linear { return .None }
+    // A step takes 32 points at least.
+    let most = std.f64.clamp(std.f64.floor(height / 32.0), 2.0, 10.0).to_u64()
+    align(r.domains[1]?, r.domains[2]?, most)
+}
+
+/// The entries of a legend that lists none: the categories of the marks that have them, and the
+/// names of the others.
+priv fn legend_entries(p: Plot, mut palette: Palette) -> Vec<LegendEntry> {
+    let out: Vec<LegendEntry> = []
+    let named: Set<str> = Set.new()
+    for m in p.marks {
+        let (name, own, key): (str, Option<style.Color>, Key) = match m {
+            .Line(l) => (l.name.clone(), l.stroke.color, .Line)
+            .Area(a) => (a.name.clone(), area_color(a), .Square)
+            .Bars(b) => (b.name.clone(), if b.categories.is_empty() { bars_color(b) } else { b.fill }, .Square)
+            .Rules(r) => (r.name.clone(), r.stroke.color, .Line)
+            .Dots(d) => (d.name.clone(), d.fill, .Dot)
+            .Cells(c) => (c.name.clone(), c.fill, .Square)
+            _ => ("", .None, .Square)
+        }
+        let categories: Vec<str> = match m {
+            .Bars(b) => b.categories.clone()
+            .Rules(r) => r.categories.clone()
+            .Dots(d) => d.categories.clone()
+            .Cells(c) => c.categories.clone()
+            _ => []
+        }
+        if own.is_none() && !categories.is_empty() {
+            // Those that the scale lists and those that are met, in the order of their colors.
+            let shown: Set<str> = Set.new()
+            if p.colors is .Some(.Names(s)) { for n in s.names { shown.insert(n.clone()) } }
+            for n in categories {
+                palette.color(n)
+                shown.insert(n.clone())
+            }
+            for n in palette.names() {
+                if !shown.contains(n) || named.contains(n) { continue }
+                let c = palette.color(n) ?? p.ink
+                out.push(LegendEntry { name: n.clone(), color: c, key })
+                named.insert(n.clone())
+            }
+            continue
+        }
+        if name.is_empty() || named.contains(name) { continue }
+        let c = own ?? palette.color(name) ?? p.ink
+        out.push(LegendEntry { name: name.clone(), color: c, key })
+        named.insert(move name)
+    }
+    move out
+}
+
+/// The color of a gradient that is the least see-through, to stand for it.
+priv fn densest(g: style.Gradient) -> Option<style.Color> {
+    let best: Option<style.Color> = .None
+    for s in g.stops {
+        let more = if best is .Some(c) { s.color.rgba & 255 > c.rgba & 255 } else { true }
+        if more { best = .Some(s.color) }
+    }
+    if best is .Some(c) && !c.is_clear() { .Some(style.Color { rgba: c.rgba | 255 }) } else { .None }
+}
+
+priv fn bars_color(b: Bars) -> Option<style.Color> { if b.fill is .Some(c) { .Some(c) } else if b.background is .Some(g) { densest(g) } else { .None } }
+
+priv fn area_color(a: Area) -> Option<style.Color> {
+    if a.stroke is .Some(s) && s.color is .Some(c) { return .Some(c) }
+    if a.fill.is_none() && a.background is .Some(g) { return densest(g) }
+    let c = a.fill?
+    // A fill is often see-through, which a dot and a key in the legend should not be.
+    .Some(if c.is_clear() { c } else { style.Color { rgba: c.rgba | 255 } })
+}
+
+/// The colors of a mark's rows by their categories, or none when they have none.
+priv fn row_colors(mut palette: Palette, own: Option<style.Color>, categories: Vec<str>, base: style.Color) -> Vec<style.Color> {
+    if own.is_some() { return [] }
+    [palette.color(n) ?? base for n in categories]
+}
+
+/// The rows' places on a scale of rows, bands or numbers.
+priv fn row_places(r: Ruler, rows: u64, values: Vec<f64>) -> Vec<f64> {
+    if r is .Values(v) && !values.is_empty() { return [v.at(values.get_cloned(i) ?? std.f64.NAN) ?? std.f64.NAN for i in 0..rows] }
+    if r is .Bands(b) { return [b.middle(i) ?? std.f64.NAN for i in 0..rows] }
+    [r.at(i.to_f64()) ?? std.f64.NAN for i in 0..rows]
+}
+
+priv fn along(r: Ruler, values: Vec<f64>) -> Vec<f64> { [r.at(v) ?? std.f64.NAN for v in values] }
+
+priv fn start_of(r: Ruler) -> f64 {
+    match r { .Rows { from, .. } => from, .Values(v) => v.from, .Bands(b) => b.start + b.length }
+}
+
+priv fn colors_of(p: Plot) -> Palette { if p.colors is .Some(.Names(s)) { Palette.new(s) } else { Palette.new(NameColors {}) } }
+
+/// Lays the plot out for a size in points on a screen of `ratio` device pixels per point.
+pub fn Plot.layout(p: Plot, size: layout.Size, ratio: f64) -> Laid needs { TextSize } { lay_out(p, size, ratio, colors_of(p), Domains {}, 1.0) }
+
+/// Lays the plot out after an earlier layout of it, so that categories keep their colors. With a
+/// `way` below one it is that share of the way from there: scales of numbers move to their new
+/// domains, and dots and cells move, grow and shrink. A new size moves nothing, and neither does a
+/// new place of a row among the others: those show at once.
+pub fn Plot.layout_from(p: Plot, size: layout.Size, ratio: f64, before: Laid, way: f64) -> Laid needs { TextSize } {
+    let t = if way < 1.0 { std.f64.max(way, 0.0) } else { 1.0 }
+    let same = if p.colors is .Some(.Names(s)) { before.palette.is_of(s) } else { false }
+    let out = lay_out(p, size, ratio, if same { before.palette.clone() } else { colors_of(p) }, before.domains(), t)
+    if t >= 1.0 { return move out }
+    let wider = if before.frame.w > 0.0 { out.frame.w / before.frame.w } else { 1.0 }
+    let taller = if before.frame.h > 0.0 { out.frame.h / before.frame.h } else { 1.0 }
+    for i in 0..std.num.min(out.shapes.len(), before.shapes.len()) {
+        if before.shapes[i].kind is .Dots(a) && out.shapes[i].kind is .Dots(b) {
+            // The old values on the scales as they are now, so that a move of a scale and one of
+            // the values are not counted twice.
+            let on = if p.marks[i] is .Dots(m) { m.on } else { On.Y }
+            let was = [Dot { x: carried(before.x, out.x, d.x, d.row), y: carried(if out.across { before.y } else { before.ruler(on) }, if out.across { out.y } else { out.ruler(on) }, d.y, d.row), ..d } for d in a.dots]
+            out.shapes[i].kind = .Dots(DotShape { dots: mix_dots(was, b.dots, t), hit: b.hit })
+        }
+        if before.shapes[i].kind is .Cells(a) && out.shapes[i].kind is .Cells(b) {
+            let was = [Cell { frame: layout.Rect { x: c.frame.x * wider, y: c.frame.y * taller, w: c.frame.w * wider, h: c.frame.h * taller }, ..c } for c in a]
+            out.shapes[i].kind = .Cells(mix_cells(was, b, t))
+        }
+    }
+    move out
+}
+
+/// Where the value that was at `at` on one scale of numbers is on another, or on a scale of rows or
+/// bands the place of the row.
+priv fn carried(from: Ruler, to: Ruler, at: f64, row: u64) -> f64 {
+    let .Values(b) = to else { return to.at(row.to_f64()) ?? at }
+    let .Values(a) = from else { return at }
+    b.at(a.value(at)) ?? at
+}
+
+pub fn Laid.domains(l: Laid) -> Domains {
+    Domains { x: ruler_domain(l.x), y: ruler_domain(l.y), y2: ruler_domain(l.y2) }
+}
+
+priv fn ruler_domain(r: Ruler) -> Option<Domain> { if r is .Values(v) { .Some(Domain { lo: v.lo, hi: v.hi }) } else { .None } }
+
+priv fn toward(before: Option<Domain>, to: Option<Domain>, t: f64) -> Option<Domain> {
+    if t < 1.0 && before is .Some(a) && to is .Some(b) { return .Some(Domain.mix(a, b, t)) }
+    to
+}
+
+priv fn lay_out(p: Plot, size: layout.Size, ratio: f64, move palette: Palette, before: Domains, t: f64) -> Laid needs { TextSize } {
+    let rows = p.row_count()
+    let x_scale = if p.x_scale is .Some(s) { s.clone() } else { default_x(p) }
+    let across = p.y_scale.has_bands() && !x_scale.has_bands()
+    let text = p.text.clone()
+    if text.color.is_clear() { text.color = p.ink }
+    let (slots, stacks) = stack(p.marks)
+    let reach = reach_of(p, x_scale, rows, across, stacks)
+    let x_bands = band_names(x_scale, p.marks, true)
+    let y_bands = band_names(p.y_scale, p.marks, false)
+    let x_count = if x_bands is .Some(n) { n.len() } else { rows }
+    let y_count = if y_bands is .Some(n) { n.len() } else { rows }
+    let x_names = x_bands ?? (if across { [] } else { p.names.clone() })
+    let y_names = y_bands ?? (if across { p.names.clone() } else { [] })
+    let ramp: Option<Domain> = if p.colors is .Some(.Ramp(r)) {
+        let values: Option<Domain> = .None
+        for m in p.marks { if m is .Cells(c) { for v in c.values { values = Domain.with(values, v) } } }
+        r.over(values)
+    } else { .None }
+
+    // The legend, then the margins above and below, then what depends on the height, then the width.
+    let legend: Option<LegendShape> = .None
+    if p.legend is .Some(l) {
+        let entries = if l.entries.is_empty() { legend_entries(p, mut palette) } else { l.entries.clone() }
+        if p.colors is .Some(.Ramp(r)) && ramp is .Some(d) && l.entries.is_empty() {
+            // Mixed as the marks are, which a gradient between the colors themselves would not be.
+            let shades = [r.color(d.lo + (d.hi - d.lo) * i.to_f64() / 16.0, d) ?? style.Color {} for i in 0u64..17]
+            legend = .Some(lay_ramp(l, shades, d, text, size.w))
+        } else if !entries.is_empty() {
+            legend = .Some(lay_entries(l, entries, text, size.w))
+        }
+    }
+    let x_domain = domain_of(x_scale, reach.domains[X_WAY])
+    let x_goal = ruler_of(x_scale, x_count, x_domain, .None, 0.0, 1.0)
+    let margin = p.margin ?? Insets {}
+    if p.margin.is_none() {
+        for m in p.marks {
+            let .Axis(a) = m else { continue }
+            if a.inside || !along_x(a.edge) { continue }
+            let reach = axis_reach(a, axis_texts(a, x_goal, x_count, x_names, text))
+            if a.edge == .Bottom { margin.bottom = std.f64.max(margin.bottom, reach) } else { margin.top = std.f64.max(margin.top, reach) }
+        }
+        if p.legend is .Some(l) && legend is .Some(shape) {
+            match l.edge {
+                .Bottom => margin.bottom += shape.size.h + l.gap
+                .Top => margin.top += shape.size.h + l.gap
+                _ => {}
+            }
+        }
+    }
+    let height = std.f64.max(size.h - margin.top - margin.bottom, 0.0)
+
+    // Labels beside the plot keep the ends of the y scales inside it, which can change their ticks.
+    let (top, bottom) = (0.0f64, 0.0f64)
+    let y_goal: Ruler = .Rows { count: 0, from: 0.0, to: 0.0 }
+    let y2_goal = y_goal
+    for _ in 0..3 {
+        let shared = shared_steps(p, reach, height - top - bottom)
+        let (a, b) = if shared is .Some(s) { (Option.Some(s.0.domain), Option.Some(s.1.domain)) } else { (domain_of(p.y_scale, reach.domains[1]), domain_of(p.y2_scale, reach.domains[2])) }
+        y_goal = y_ruler(p.y_scale, y_count, a, if shared is .Some(s) { .Some(s.0.step) } else { .None }, height, top, bottom)
+        y2_goal = y_ruler(p.y2_scale, y_count, b, if shared is .Some(s) { .Some(s.1.step) } else { .None }, height, top, bottom)
+        let heights: Vec<f64> = []
+        let shares: Vec<f64> = []
+        let (left, right) = (0.0f64, 0.0f64)
+        for m in p.marks {
+            let .Axis(axis) = m else { continue }
+            if axis.inside || along_x(axis.edge) { continue }
+            let r = if axis.on == .Y2 { y2_goal } else { y_goal }
+            let texts = axis_texts(axis, r, y_count, y_names, text)
+            if axis.edge == .Left { left = std.f64.max(left, axis_reach(axis, texts)) } else { right = std.f64.max(right, axis_reach(axis, texts)) }
+            let .Values(v) = r else { continue }
+            let span = height - top - bottom
+            for i in 0..texts.sizes.len() {
+                let at = within(v.at(texts.ticks.values[i]), height)
+                if !std.f64.is_finite(at) { continue }
+                heights.push(texts.sizes[i].h)
+                shares.push(if span > 0.0 { (at - top) / span } else { 0.5 })
+            }
+        }
+        if p.margin.is_none() {
+            margin.left = left
+            margin.right = right
+        }
+        let (new_top, new_bottom) = label_insets(heights, shares, height)
+        if std.f64.abs(new_top - top) < 0.01 && std.f64.abs(new_bottom - bottom) < 0.01 { break }
+        top = new_top
+        bottom = new_bottom
+    }
+    if p.margin.is_none() && p.legend is .Some(l) && legend is .Some(shape) {
+        if l.edge == .Left { margin.left += shape.size.w + l.gap }
+        if l.edge == .Right { margin.right += shape.size.w + l.gap }
+    }
+    let frame = layout.Rect { x: margin.left, y: margin.top, w: std.f64.max(size.w - margin.left - margin.right, 0.0), h: height }
+    if p.legend is .Some(l) && legend is .Some(shape) {
+        let (x, y): (f64, f64) = match l.edge {
+            .Top => (0.0, 0.0)
+            .Bottom => (0.0, size.h - shape.size.h)
+            .Left => (0.0, frame.y)
+            .Right => (size.w - shape.size.w, frame.y)
+        }
+        let placed = shape.clone()
+        move_legend(mut placed, x, y)
+        legend = .Some(move placed)
+    }
+
+    x_goal = ruler_of(x_scale, x_count, x_domain, .None, 0.0, frame.w)
+    // While the domains move, ticks are those of the new ones on the scale between.
+    let x = moved_ruler(x_goal, before.x, t)
+    let y = moved_ruler(y_goal, before.y, t)
+    let y2 = moved_ruler(y2_goal, before.y2, t)
+    let places = if across { row_places(y, rows, []) } else { row_places(x, rows, p.x) }
+    let out = Laid {
+        size
+        frame
+        rows
+        x
+        y
+        y2
+        x_names: move x_names
+        y_names: move y_names
+        shapes: []
+        legend: move legend
+        across
+        near: Nearest.new(places)
+        pitch: spacing(places)
+        targets: Targets {}
+        places: move places
+        interactive: p.interactive
+        ratio
+        palette: move palette
+        ramp
+    }
+    let area = layout.Size { w: frame.w, h: frame.h }
+    // Where lines and areas have the plot's rows along x, whichever way those run.
+    let row_xs = if across { row_places(x, rows, p.x) } else { out.places.clone() }
+    let stacked = 0u64
+    for m in p.marks {
+        let shape = match m {
+            .Line(l) => {
+                let own = along(x, l.x)
+                let color = l.stroke.color ?? out.palette.color(l.name) ?? p.ink
+                let s = Series.new(if l.x.is_empty() { row_xs } else { own }, along(out.ruler(l.on), l.y), .None, l.curve, ratio)
+                if across { s.near = Nearest.new([q.y for q in s.points]) }
+                Shape { kind: .Series(move s), color }
+            }
+            .Area(a) => {
+                let r = out.ruler(a.on)
+                let own = along(x, a.x)
+                let lows: Option<Vec<f64>> = if a.low is .Some(.Rows(all)) { .Some(along(r, all)) } else { .None }
+                let s = Series.new(if a.x.is_empty() { row_xs } else { own }, along(r, a.y), lows, a.curve, ratio)
+                if across { s.near = Nearest.new([q.y for q in s.points]) }
+                s.base = if a.low is .Some(.At(v)) { bar_end(r, v) ?? start_of(r) } else { start_of(r) }
+                let color = area_color(a) ?? out.palette.color(a.name) ?? p.ink
+                Shape { kind: .Series(move s), color }
+            }
+            .Bars(b) => {
+                let along_bars = if across { y } else { x }
+                let s = if along_bars is .Bands(bands) { lay_bars(stacks[stacked], slots, bands, if across { x } else { out.ruler(b.on) }, across) } else { BarShape { across } }
+                stacked += 1
+                let color = bars_color(b) ?? out.palette.color(b.name) ?? p.ink
+                let colors = row_colors(mut out.palette, b.fill, b.categories, color)
+                let labels = bar_labels(b, s, text)
+                Shape { kind: .Bars(move s), color, colors: move colors, labels: move labels }
+            }
+            .Rules(r) => {
+                let color = r.stroke.color ?? out.palette.color(r.name) ?? p.ink
+                let colors = row_colors(mut out.palette, r.stroke.color, r.categories, color)
+                Shape { kind: .Bars(lay_rules(r, out.places, if across { x } else { out.ruler(r.on) }, across)), color, colors: move colors }
+            }
+            .Dots(d) => {
+                let values = along(if across { x } else { out.ruler(d.on) }, d.values)
+                let radii = d.radius.of(d.values.len())
+                let color = d.fill ?? out.palette.color(d.name) ?? p.ink
+                let colors = row_colors(mut out.palette, d.fill, d.categories, color)
+                let dots = if across { lay_dots(values, out.places, radii) } else { lay_dots(out.places, values, radii) }
+                Shape { kind: .Dots(DotShape { dots: move dots, hit: d.hit }), color, colors: move colors }
+            }
+            .Cells(c) => lay_cells(p, c, mut out, text)
+            .Grid(g) => {
+                let ticks = g.x.is_empty() && g.y.is_empty()
+                let goal = if g.on == .Y2 { y2_goal } else { y_goal }
+                let columns = if ticks { if across { x_goal.ticks(x_count, g.ticks).values } else { [] } } else { g.x.clone() }
+                let lines = if ticks { if across { [] } else { goal.ticks(y_count, g.ticks).values } } else { g.y.clone() }
+                let color = g.stroke.color ?? p.ink
+                Shape { kind: .Grid { columns: [within(x.at(v), area.w) for v in columns], lines: [within(out.ruler(g.on).at(v), area.h) for v in lines] }, color }
+            }
+            .Axis(a) => {
+                let level = along_x(a.edge)
+                let goal = if level { x_goal } else if a.on == .Y2 { y2_goal } else { y_goal }
+                let texts = axis_texts(a, goal, if level { x_count } else { y_count }, if level { out.x_names } else { out.y_names }, text)
+                Shape { kind: .Axis(lay_axis(a, texts, if level { x } else { out.ruler(a.on) }, area)), color: p.ink }
+            }
+            .Note(n) => {
+                let labels: Vec<Label> = []
+                if x.at(n.x) is .Some(at_x) && out.ruler(n.on).at(n.y) is .Some(at_y) {
+                    let look = inherit(n.style, text)
+                    let s = TextSize.measure(n.text, look)
+                    let start = match n.align { .Start => at_x, .Center => at_x - s.w / 2.0, .End => at_x - s.w }
+                    labels.push(Label { text: n.text.clone(), frame: layout.Rect { x: start, y: at_y, w: s.w, h: s.h }, style: move look })
+                }
+                Shape { kind: .Texts, color: p.ink, labels: move labels }
+            }
+        }
+        out.shapes.push(move shape)
+    }
+    out.targets = targets_in(out.shapes, rows)
+    move out
+}
+
+/// Values go up from the bottom edge, rows and bands down from the top one. The insets of the
+/// labels are for values only.
+priv fn y_ruler(s: Scale, count: u64, d: Option<Domain>, step: Option<f64>, height: f64, top: f64, bottom: f64) -> Ruler {
+    if s is .Values(_) { ruler_of(s, count, d, step, height - bottom, top) } else { ruler_of(s, count, d, step, 0.0, height) }
+}
+
+priv fn moved_ruler(to: Ruler, before: Option<Domain>, t: f64) -> Ruler {
+    let .Values(v) = to else { return to }
+    let .Some(d) = toward(before, ruler_domain(to), t) else { return to }
+    .Values(ValueRuler { lo: d.lo, hi: d.hi, ..v })
+}
+
+/// The labels of bars, past the ends that their values are at.
+priv fn bar_labels(b: Bars, s: BarShape, base: style.TextStyle) -> Vec<Label> needs { TextSize } {
+    let out: Vec<Label> = []
+    if b.labels.is_empty() { return move out }
+    let look = inherit(b.label_style, base)
+    for bar in s.bars {
+        if bar.row >= b.labels.len() || b.labels[bar.row].is_empty() { continue }
+        let text = b.labels[bar.row]
+        let size = TextSize.measure(text, look)
+        let middle = bar.start + bar.thick / 2.0
+        // On the side away from the base.
+        let frame = if s.across {
+            layout.Rect { x: if bar.to >= bar.from { bar.to + b.label_gap } else { bar.to - b.label_gap - size.w }, y: middle - size.h / 2.0, w: size.w, h: size.h }
+        } else {
+            layout.Rect { x: middle - size.w / 2.0, y: if bar.to <= bar.from { bar.to - b.label_gap - size.h } else { bar.to + b.label_gap }, w: size.w, h: size.h }
+        }
+        out.push(Label { text: text.clone(), frame, style: look.clone(), row: .Some(bar.row) })
+    }
+    move out
+}
+
+priv fn lay_cells(p: Plot, c: Cells, mut l: Laid, base: style.TextStyle) -> Shape needs { TextSize } {
+    let color = c.fill ?? l.palette.color(c.name) ?? p.ink
+    let cells: Vec<Cell> = []
+    let labels: Vec<Label> = []
+    let (.Bands(columns), .Bands(lines)) = (l.x, l.y) else { return Shape { kind: .Cells(move cells), color } }
+    let column_places = places_of(l.x_names)
+    let line_places = places_of(l.y_names)
+    let look = inherit(c.label_style, base)
+    let colors = Vec.filled(l.rows, color)
+    for row in 0..std.num.min(l.rows, std.num.min(c.x.len(), c.y.len())) {
+        let .Some(column) = column_places.lookup(c.x[row]) else { continue }
+        let .Some(line) = line_places.lookup(c.y[row]) else { continue }
+        let .Some(x) = columns.at(column) else { continue }
+        let .Some(y) = lines.at(line) else { continue }
+        let own = c.fill
+        if own.is_none() && p.colors is .Some(.Ramp(r)) {
+            // A row that the ramp has no color for is not drawn.
+            let .Some(d) = l.ramp else { continue }
+            let .Some(shade) = r.color(c.values.get_cloned(row) ?? std.f64.NAN, d) else { continue }
+            own = .Some(shade)
+        }
+        if own.is_none() && row < c.categories.len() { own = l.palette.color(c.categories[row]) }
+        let cell = Cell { row, frame: layout.Rect { x, y, w: columns.width(), h: lines.width() }, color: own ?? color }
+        cells.push(cell)
+        colors[row] = cell.color
+        // Its band is that of its category, not of its index.
+        if row < l.places.len() { l.places[row] = center_of(cell.frame).x }
+        if row >= c.labels.len() || c.labels[row].is_empty() { continue }
+        let size = TextSize.measure(c.labels[row], look)
+        if size.w > cell.frame.w || size.h > cell.frame.h { continue }
+        let middle = center_of(cell.frame)
+        let shown = look.clone()
+        if c.label_on_dark is .Some(light) && is_dark(cell.color) { shown.color = light }
+        labels.push(Label { text: c.labels[row].clone(), frame: layout.Rect { x: middle.x - size.w / 2.0, y: middle.y - size.h / 2.0, w: size.w, h: size.h }, style: move shown, row: .Some(row) })
+    }
+    Shape { kind: .Cells(move cells), color, colors: move colors, labels: move labels }
+}

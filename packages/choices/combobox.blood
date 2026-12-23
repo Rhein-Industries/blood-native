@@ -1,0 +1,411 @@
+// Ported from nsh crates/nsh-base/src/combobox.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// One or several values chosen by typing in an input that filters a list under it.
+///
+/// The UI layer keeps a `Combobox`, calls `update` with the app's props at each update, shows
+/// `text` in the input, and passes it the input's keys, presses and text. Each answers with what
+/// happened, in order.
+namespace choices
+
+/// What the app says about a combobox, at each update.
+pub struct Combobox.Props {
+    pub items: Vec<Item> = []
+    /// A choice toggles its option and the list stays open. Without it a choice replaces the
+    /// value and closes.
+    pub multiple: bool = false
+    /// The chosen values, when the app keeps them. `.None`: the combobox does.
+    pub value: Option<Vec<str>> = .None
+    pub default_value: Vec<str> = []
+    /// Whether the list is open, when the app keeps that.
+    pub open: Option<bool> = .None
+    pub default_open: bool = false
+    /// The query, when the app keeps it.
+    pub query: Option<str> = .None
+    /// The query at each opening.
+    pub default_query: str = ""
+    /// The query hides the options that do not match. Off, the app answers it with other `items`.
+    pub filterable: bool = true
+    /// Options are still coming: the list is busy, and empty is no answer yet.
+    pub loading: bool = false
+    /// Takes text that is no option as a value of its own. Not in nsh. Typing then highlights an
+    /// option only when the text is its whole title; Enter, Tab and a press outside take the
+    /// text, and Escape drops it.
+    pub free: bool = false
+    /// A button clears the value.
+    pub cleanable: bool = false
+    pub placeholder: str = ""
+    pub disabled: bool = false
+}
+
+/// What gave a combobox's input the keyboard focus.
+@derive(Copy, Eq, Show) pub enum FocusBy { Key, Mouse, Touch, App }
+
+@derive(Eq, Show) pub enum Combobox.Event {
+    /// The user changed the values to these, in the order they were chosen.
+    Change(Vec<str>)
+    /// The list closed with these values, whoever closed it: once for each closing.
+    Confirm(Vec<str>)
+    /// The user typed this.
+    QueryChange(str)
+    /// The user opened or closed the list. An app that keeps `open` answers in its next props.
+    OpenChange { open: bool, reason: Reason }
+    /// The user closed the list without choosing. `OpenChange` follows.
+    Cancel
+    /// The list is all there, whoever opened it.
+    Open
+    /// The list is all gone.
+    Close
+}
+
+pub struct Combobox {
+    priv props: Combobox.Props
+    priv drop: Dropdown
+    /// The values as the user last left them, ahead of an app that keeps them until it answers.
+    priv values: Vec<str>
+    /// Something was typed since the list opened: the input shows the query, not the chosen title.
+    priv typed: bool = false
+    /// What was typed while the list was closed, for the opening it asks for.
+    priv pending: Option<str> = .None
+    /// The chosen title that typing started after. It is no part of the query while the input
+    /// still holds it.
+    priv replaced: Option<str> = .None
+    /// The tap that focused the input opened the list, and does not close it again.
+    priv focus_opened: bool = false
+}
+
+pub fn Combobox.new(move props: Combobox.Props) -> Combobox {
+    let c = Combobox {
+        values: props.default_value.clone()
+        drop: new_dropdown(props.default_open, props.disabled)
+        props: Combobox.Props {}
+    }
+    let _ = c.update(props)
+    c
+}
+
+/// Takes the app's props as they are now, which also answer the last events: a value or an open
+/// state the app keeps and did not change is taken back here.
+pub fn Combobox.update(mut c: Combobox, move props: Combobox.Props) -> Vec<Combobox.Event> {
+    if props.value.clone() is .Some(values) { c.values = values }
+    let list = ListProps {
+        items: props.items.clone()
+        open: props.open
+        query: props.query.clone()
+        default_query: props.default_query.clone()
+        searchable: true
+        filterable: props.filterable
+        disabled: props.disabled
+    }
+    let unlit = c.drop.list.highlighted().is_none()
+    let new_query = props.query != c.props.query
+    c.props = props
+    if c.props.disabled {
+        c.pending = .None
+        c.replaced = .None
+        c.focus_opened = false
+    }
+    let turn = update_list(mut c.drop, list, c.values)
+    if c.typed && turn == .Same && (unlit || new_query) { c.highlight_exact() }
+    c.turned(turn)
+}
+
+/// A key while the input has the keyboard focus. Closed, Down opens the list at its start and Up
+/// at its end; Enter and Space are the input's. Open, Up, Down and the page keys move the
+/// highlight, Enter chooses, Enter with Ctrl or Cmd closes with the values as they are, Escape
+/// closes, and Tab closes and goes on.
+pub fn Combobox.key(mut c: Combobox, press: Press) -> Reply<Combobox.Event> {
+    if c.props.disabled { return Reply {} }
+    if !c.is_open() {
+        let how: Opening = match press.key {
+            .Down => .Down
+            .Up => .Up
+            _ => { return Reply {} }
+        }
+        if !press.is_plain() { return Reply {} }
+        if press.repeat { return Reply { used: true } }
+        c.drop.opening = how
+        return Reply { events: c.change(true, .TriggerPress), used: true }
+    }
+    if press.key == Key.Enter && press.command && !press.shift && !press.alt && !press.other {
+        return Reply { events: if press.repeat { [] } else { c.change(false, .Select) }, used: true }
+    }
+    match list_key(mut c.drop, press) {
+        .Unused => Reply {}
+        .Used => {
+            let takes = press.key == Key.Enter && !press.repeat && c.drop.list.highlighted().is_none()
+            Reply { events: if takes { c.take_text(.Select) } else { [] }, used: true }
+        }
+        .Choose(item) => {
+            let events = c.press_item(item)
+            if c.props.free && c.props.multiple && c.typed { events.append_move(c.empty_text()) }
+            Reply { events, used: true }
+        }
+        .Leave => {
+            let events = c.take_text(.Focus)
+            events.append_move(c.change(false, .Focus))
+            Reply { events }
+        }
+        .Cancel => Reply { events: c.dismiss(.Cancel), used: true }
+    }
+}
+
+/// The input's text is now `text`: it is the query, and typing opens the list. Typed after the
+/// chosen title, it replaces the title.
+pub fn Combobox.edit(mut c: Combobox, text: str) -> Vec<Combobox.Event> {
+    if c.props.disabled { return [] }
+    let title = if c.props.multiple {
+        ""
+    } else if c.typed {
+        c.replaced.clone() ?? ""
+    } else {
+        c.text()
+    }
+    let query = text.clone()
+    c.replaced = .None
+    if !title.is_empty() && text.len() > title.len() && text.starts_with(title) {
+        query = text[title.len()..].clone()
+        c.replaced = .Some(title)
+    }
+    c.typed = true
+    let events: Vec<Combobox.Event> = []
+    if c.is_open() {
+        edit_query(mut c.drop, query)
+        c.highlight_exact()
+    } else {
+        c.pending = .Some(query.clone())
+        c.drop.opening = .Press
+        events = c.change(true, .InputChange)
+    }
+    // The pending text went with an opening; one the app has not answered keeps it.
+    events.push(.QueryChange(query))
+    events
+}
+
+/// A press on option `item`'s row: it replaces the value and closes the list, or with `multiple`
+/// toggles. A disabled option takes none.
+pub fn Combobox.press_item(mut c: Combobox, item: u64) -> Vec<Combobox.Event> {
+    if c.props.disabled { return [] }
+    let .Some(value) = c.drop.list.choosable(item) else { return [] }
+    if c.props.multiple {
+        let next = if c.values.contains(value) {
+            [v.clone() for v in c.values if v != value]
+        } else {
+            let more = c.values.clone()
+            more.push(value)
+            more
+        }
+        return c.report(next)
+    }
+    let events = c.report([value])
+    events.append_move(c.change(false, .Select))
+    events
+}
+
+/// The keyboard focus reached the input. A tap on a touch screen opens the list with it.
+pub fn Combobox.focus(mut c: Combobox, by: FocusBy) -> Vec<Combobox.Event> {
+    if c.props.disabled || by != .Touch || c.is_open() { return [] }
+    c.drop.opening = .Press
+    c.focus_opened = true
+    c.change(true, .TriggerPress)
+}
+
+/// The keyboard focus left the input.
+pub fn Combobox.blur(mut c: Combobox) { c.focus_opened = false }
+
+/// A press on the input opens the list or closes it. Once something is typed it only places the
+/// caret: closing would drop the query. Report the focus it gave first.
+pub fn Combobox.press_input(mut c: Combobox) -> Vec<Combobox.Event> {
+    if std.mem.replace(mut c.focus_opened, false) { return [] }
+    if c.is_open() && c.typed { return [] }
+    c.press_trigger()
+}
+
+/// A press on the button beside the input opens the list, or closes it.
+pub fn Combobox.press_trigger(mut c: Combobox) -> Vec<Combobox.Event> {
+    c.drop.opening = .Press
+    let open = !c.is_open()
+    c.change(open, .TriggerPress)
+}
+
+/// A press on the clear button: nothing is chosen any more, and the list stays as it is.
+pub fn Combobox.press_clear(mut c: Combobox) -> Vec<Combobox.Event> {
+    if c.props.disabled { [] } else { c.report([]) }
+}
+
+/// The user closed the list without choosing: Escape, a press outside, the backdrop, a swipe.
+pub fn Combobox.dismiss(mut c: Combobox, reason: Reason) -> Vec<Combobox.Event> {
+    if !c.is_open() { return [] }
+    let events: Vec<Combobox.Event> = if reason == .PressOutside { c.take_text(reason) } else { [] }
+    if events.is_empty() { events.push(.Cancel) }
+    events.append_move(c.change(false, reason))
+    events
+}
+
+/// The pointer is over option `item`, at `at`, and takes the highlight.
+pub fn Combobox.hover(mut c: Combobox, item: u64, at: layout.Point) { if c.is_open() { c.drop.list.hover(item, at) } }
+
+/// The pointer left option `item`.
+pub fn Combobox.leave(mut c: Combobox, item: u64) { if c.is_open() { c.drop.list.leave(item) } }
+
+/// The popup or sheet is all there. Without motion, that is as soon as it opened.
+pub fn Combobox.arrived(mut c: Combobox) -> Vec<Combobox.Event> {
+    if c.drop.there { return [] }
+    c.drop.there = true
+    [.Open]
+}
+
+/// The popup or sheet is all gone.
+pub fn Combobox.gone(mut c: Combobox) -> Vec<Combobox.Event> {
+    if !c.drop.there { return [] }
+    left_screen(mut c.drop)
+    [.Close]
+}
+
+/// Whether the input takes the keyboard focus back from a list that just closed. Ask once, and
+/// only on a desktop: on a touch screen the focus brings up the keyboard.
+pub fn Combobox.gives_focus_back(mut c: Combobox) -> bool { gives_back(mut c.drop) }
+
+/// The list told which rows are wholly in view.
+pub fn Combobox.set_in_view(mut c: Combobox, rows: Option<RowSpan>) { c.drop.list.set_in_view(rows) }
+
+/// Where to scroll for the highlighted option, once.
+pub fn Combobox.take_scroll(mut c: Combobox) -> Option<Scroll> { c.drop.list.take_scroll() }
+
+/// Whether the list shows. Never while disabled.
+pub fn Combobox.is_open(c: Combobox) -> bool { is_shown(c.drop) }
+
+pub fn Combobox.values(c: Combobox) -> view Vec<str> { c.values }
+
+pub fn Combobox.is_chosen(c: Combobox, value: str) -> bool { c.values.contains(value) }
+
+/// The chosen titles, in the order they were chosen and separated by commas: what screen readers
+/// hear as the value. A value that is no option counts only with `free`, as its own title.
+pub fn Combobox.titles(c: Combobox) -> Option<str> {
+    if !c.props.free { return chosen_titles(c.drop.list.items(), c.values) }
+    if c.values.is_empty() { return .None }
+    let items = c.drop.list.items()
+    let titles = [if position_of(items, value) is .Some(at) { items[at].title.clone() } else { value.clone() } for value in c.values]
+    .Some(std.text.join(titles, ", "))
+}
+
+/// What the input shows: the query once something is typed, and always with `multiple`; else the
+/// chosen title.
+pub fn Combobox.text(c: Combobox) -> str {
+    if c.typed || c.props.multiple { return query_of(c.drop) }
+    if c.values.is_empty() { return "" }
+    let items = c.drop.list.items()
+    if position_of(items, c.values[0]) is .Some(at) { return items[at].title.clone() }
+    if c.props.free { c.values[0].clone() } else { "" }
+}
+
+pub fn Combobox.placeholder(c: Combobox) -> view str { c.props.placeholder }
+
+/// Whether the input selects its text as it gets the focus: a chosen title, which typing replaces.
+pub fn Combobox.selects_text(c: Combobox) -> bool {
+    !c.props.disabled && !c.props.multiple && !c.typed && !c.text().is_empty()
+}
+
+/// The query: what filters the options.
+pub fn Combobox.query(c: Combobox) -> str { query_of(c.drop) }
+
+/// The value that Enter would take from the text as it is, with `free`: for a line that offers to
+/// add it. `.None` when an option has that title.
+pub fn Combobox.new_value(c: Combobox) -> Option<str> {
+    let text = query_of(c.drop).trim()
+    if !c.props.free || !c.typed || text.is_empty() || c.titled(text).is_some() { .None } else { .Some(text) }
+}
+
+/// Whether the clear button shows.
+pub fn Combobox.shows_clear(c: Combobox) -> bool { c.props.cleanable && !c.values.is_empty() }
+
+/// Whether to say that nothing matches: no row shows and none is on its way.
+pub fn Combobox.is_empty(c: Combobox) -> bool { c.drop.list.shown().rows.is_empty() && !c.props.loading }
+
+/// Whether screen readers hear that the list is busy.
+pub fn Combobox.is_busy(c: Combobox) -> bool { c.props.loading }
+
+/// The rows and the highlight.
+pub fn Combobox.list(c: Combobox) -> view OptionList { c.drop.list }
+
+/// Takes `next` as the values, and says so if they are others.
+priv fn Combobox.report(mut c: Combobox, move next: Vec<str>) -> Vec<Combobox.Event> {
+    if next == c.values { return [] }
+    c.values = next
+    [.Change(c.values.clone())]
+}
+
+priv fn Combobox.change(mut c: Combobox, open: bool, reason: Reason) -> Vec<Combobox.Event> {
+    if !request(mut c.drop, open, reason) { return [] }
+    let events: Vec<Combobox.Event> = [.OpenChange { open, reason }]
+    let turn = settle(mut c.drop, c.values)
+    events.append_move(c.turned(turn))
+    events
+}
+
+/// The list opened, with what was typed as its query, or closed, which confirms the values.
+priv fn Combobox.turned(mut c: Combobox, turn: Turn) -> Vec<Combobox.Event> {
+    match turn {
+        .Same => []
+        .Closed => {
+            c.typed = false
+            c.replaced = .None
+            [.Confirm(c.values.clone())]
+        }
+        .Opened => {
+            c.typed = false
+            if std.mem.take(mut c.pending) is .Some(text) {
+                c.typed = true
+                edit_query(mut c.drop, text)
+                c.highlight_exact()
+            }
+            []
+        }
+    }
+}
+
+/// With `free`, the text itself is what Enter takes: only an option it names in full is
+/// highlighted.
+priv fn Combobox.highlight_exact(mut c: Combobox) {
+    if !c.props.free { return }
+    let named = c.titled(query_of(c.drop).trim())
+    let lit: Option<u64> = .None
+    if named is .Some(item) && c.drop.list.shown().is_enabled(item) { lit = .Some(item) }
+    c.drop.list.set_highlight(lit, .Key)
+}
+
+/// The option whose whole title is `text`, in any case.
+priv fn Combobox.titled(c: Combobox, text: str) -> Option<u64> {
+    let folded = fold(text)
+    let items = c.drop.list.items()
+    for i in 0..items.len() {
+        if fold(items[i].title) == folded { return .Some(i) }
+    }
+    .None
+}
+
+/// With `free`, takes the typed text as a value: the option it names, or itself. Erased text
+/// takes the one value away. The list closes for `.Select` when one value is all there is; with
+/// `multiple` the text goes to make room for the next.
+priv fn Combobox.take_text(mut c: Combobox, reason: Reason) -> Vec<Combobox.Event> {
+    if !c.props.free || !c.typed { return [] }
+    let text = query_of(c.drop).trim()
+    let value: Option<str> = if c.titled(text) is .Some(item) { c.drop.list.choosable(item) } else { .Some(text.clone()) }
+    let .Some(value) = value else { return [] }
+    if !c.props.multiple {
+        let events = c.report(if text.is_empty() { [] } else { [value] })
+        if reason == .Select { events.append_move(c.change(false, .Select)) }
+        return events
+    }
+    if text.is_empty() { return [] }
+    let next = c.values.clone()
+    if !next.contains(value) { next.push(value) }
+    let events = c.report(next)
+    if reason == .Select { events.append_move(c.empty_text()) }
+    events
+}
+
+/// Empties the input after a value was taken from it.
+priv fn Combobox.empty_text(mut c: Combobox) -> Vec<Combobox.Event> {
+    edit_query(mut c.drop, "")
+    c.highlight_exact()
+    [.QueryChange("")]
+}

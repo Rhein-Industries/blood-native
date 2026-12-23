@@ -1,0 +1,205 @@
+// Ported from nsh crates/nsh-base/src/listbox.rs and popup.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The list that opens under a field: what a select and a combobox share.
+namespace choices
+
+/// Why the user opened or closed a list.
+@derive(Copy, Eq, Show) pub enum Reason {
+    /// The trigger was pressed, or a key on it opened the list.
+    TriggerPress
+    /// A press elsewhere, which also decides where the keyboard focus goes.
+    PressOutside
+    BackdropPress
+    /// A sheet was swiped away.
+    Swipe
+    /// Escape, or a system's back.
+    Cancel
+    /// A choice closed it.
+    Select
+    /// Tab moved the focus on.
+    Focus
+    /// Typing in a combobox's input opened it.
+    InputChange
+}
+
+/// What asked for the list to open, which says what is highlighted when nothing is chosen: a
+/// press nothing, Down the first option and Up the last.
+@derive(Copy, Eq) priv enum Opening { Press, Down, Up }
+
+/// What a list did once its state settled.
+@derive(Copy, Eq) priv enum Turn { Same, Opened, Closed }
+
+/// What a key asks of an open list's owner.
+@derive(Copy, Eq) priv enum ListKey { Unused, Used, Choose(u64), Leave, Cancel }
+
+/// What the owner's props say about the list.
+priv struct ListProps {
+    items: Vec<Item>
+    open: Option<bool>
+    query: Option<str>
+    default_query: str
+    searchable: bool
+    filterable: bool
+    disabled: bool
+}
+
+priv struct Dropdown {
+    list: OptionList
+    /// Whether it is open: the app's word, or its own state while the app says nothing.
+    app_open: Option<bool> = .None
+    own_open: bool = false
+    /// What the app was asked for and has not answered.
+    asked: Option<bool> = .None
+    /// Why the user closed it, until it is read or the list opens again.
+    closed_by: Option<Reason> = .None
+    opening: Opening = .Press
+    /// Open as it last settled.
+    shown: bool = false
+    /// Its popup or sheet is on the screen, also on its way out.
+    there: bool = false
+    app_query: Option<str> = .None
+    own_query: str = ""
+    default_query: str = ""
+    searchable: bool = false
+    filterable: bool = true
+    disabled: bool = false
+}
+
+priv fn new_dropdown(default_open: bool, disabled: bool) -> Dropdown {
+    // Enabling a select later does not open a list that was held back at the start.
+    Dropdown { list: OptionList.new([]), own_open: default_open && !disabled }
+}
+
+/// Whether the list shows: a disabled field never shows one.
+priv fn is_shown(d: Dropdown) -> bool { (d.app_open ?? d.own_open) && !d.disabled }
+
+/// The query now: the app's, or what the field holds.
+priv fn query_of(d: Dropdown) -> str {
+    if d.app_query is .Some(query) { query.clone() } else { d.own_query.clone() }
+}
+
+/// Shows the options for the query now. Without a search field, or with filtering off, no query
+/// hides any.
+priv fn refresh(mut d: Dropdown) {
+    let query = if d.searchable && d.filterable { query_of(d) } else { "" }
+    if d.list.requery(query) { d.list.keep_highlight() }
+}
+
+/// Takes the props, which answer whatever the app was asked, and settles.
+priv fn update_list(mut d: Dropdown, move props: ListProps, chosen: Vec<str>) -> Turn {
+    let new_query = props.query.is_some() && props.query != d.app_query
+    d.app_open = props.open
+    d.app_query = props.query
+    d.default_query = props.default_query
+    d.searchable = props.searchable
+    d.filterable = props.filterable
+    d.disabled = props.disabled
+    d.asked = .None
+    if d.disabled {
+        d.own_open = false
+        d.opening = .Press
+        d.list.stop_typing()
+    }
+    // The app kept it open: the reason goes with the refusal.
+    if is_shown(d) { d.closed_by = .None }
+    if !d.searchable { d.own_query = "" }
+    let query = if d.searchable && d.filterable { query_of(d) } else { "" }
+    if d.list.update(props.items, query, false) { d.list.keep_highlight() }
+    // The app's query is as good as a typed one.
+    if new_query && d.shown && d.searchable { d.list.highlight_first() }
+    settle(mut d, chosen)
+}
+
+/// Asks for the list to be `open`. Returns whether that is news to report: then its own state
+/// follows, or the app is waited for.
+priv fn request(mut d: Dropdown, open: bool, reason: Reason) -> bool {
+    if d.disabled || is_shown(d) == open { return false }
+    if !open { d.closed_by = .Some(reason) }
+    if d.asked == Option.Some(open) { return false }
+    if d.app_open.is_some() { d.asked = .Some(open) } else { d.own_open = open }
+    true
+}
+
+/// Starts or ends an opening if the state now says so. An opening highlights the first of
+/// `chosen` that can be, or else what asked for it says.
+priv fn settle(mut d: Dropdown, chosen: Vec<str>) -> Turn {
+    let now = is_shown(d)
+    if now == d.shown { return .Same }
+    d.shown = now
+    if !now {
+        // On its way out it shows the rows it showed, not every option again.
+        if !d.there { reset_query(mut d) }
+        d.list.stop_typing()
+        d.list.drop_pointer()
+        return .Closed
+    }
+    d.closed_by = .None
+    reset_query(mut d)
+    d.list.restart()
+    let how = std.mem.replace(mut d.opening, .Press)
+    let start = d.list.first_of(chosen)
+    if start.is_none() && how != .Press {
+        start = d.list.shown().step(.None, if how == .Down { Move.First } else { Move.Last })
+    }
+    d.list.set_highlight(start, .Key)
+    .Opened
+}
+
+priv fn reset_query(mut d: Dropdown) {
+    d.own_query = d.default_query.clone()
+    refresh(mut d)
+}
+
+/// The popup or sheet is gone: its rows need not stay as they were.
+priv fn left_screen(mut d: Dropdown) {
+    d.there = false
+    if !d.shown { reset_query(mut d) }
+}
+
+/// The user typed `text` in the field that searches. An app that sets the query is waited for.
+priv fn edit_query(mut d: Dropdown, text: str) {
+    if d.app_query.is_some() { return }
+    d.own_query = text.clone()
+    refresh(mut d)
+    d.list.highlight_first()
+}
+
+/// A key while the list is open. With a search field Home, End, Space and letters are the
+/// field's; without one letters jump to a title, and Space is one of them while typing.
+priv fn list_key(mut d: Dropdown, press: Press) -> ListKey {
+    let editing = d.searchable
+    if !editing {
+        if press.text() is .Some(text) {
+            d.list.type_text(text, press.at)
+            return .Used
+        }
+        if press.key == Key.Space && press.is_plain() && !press.repeat && d.list.is_typing(press.at) {
+            d.list.type_text(" ", press.at)
+            return .Used
+        }
+    }
+    if d.list.move_key(press, editing) { return .Used }
+    if press.key == Key.Tab && !press.command && !press.alt && !press.other {
+        return if press.repeat { .Unused } else { .Leave }
+    }
+    if !press.is_plain() { return .Unused }
+    match press.key {
+        .Enter => pressed(d, press.repeat)
+        .Space if !editing => pressed(d, press.repeat)
+        .Escape => if press.repeat { .Used } else { .Cancel }
+        _ => .Unused
+    }
+}
+
+/// Enter or Space on the highlighted option. A held key chooses nothing.
+priv fn pressed(d: Dropdown, repeat: bool) -> ListKey {
+    let .Some(item) = d.list.highlighted() else { return .Used }
+    if repeat { .Used } else { .Choose(item) }
+}
+
+/// Whether a list that just closed gives the keyboard focus back to its field, asked once: not
+/// after a press outside or Tab, which put it elsewhere, nor for a disabled field.
+priv fn gives_back(mut d: Dropdown) -> bool {
+    let reason = d.closed_by
+    d.closed_by = .None
+    !d.disabled && reason != Option.Some(Reason.PressOutside) && reason != Option.Some(Reason.Focus)
+}

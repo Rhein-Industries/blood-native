@@ -264,7 +264,8 @@ pub fn Scene.render<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View
     s.show(move nodes, state, draw)
 }
 
-/// Declares the nodes for `state`, not laid out yet, and collects what components send by themselves.
+/// Declares the nodes for `state`, not laid out yet, and collects what components send by themselves:
+/// because their time is up, or because of what `state` tells them.
 priv fn Scene.declare<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View<Msg>) -> ()) -> (Vec<Node>, Vec<Msg>) {
     s.mem.wants_frame = false
     s.mem.wake_at = .None
@@ -294,17 +295,6 @@ priv fn Scene.show<S, Msg: Storable>(mut s: Scene, move nodes: Vec<Node>, state:
     s.nodes = move nodes
     s.follow_overlays()
     move ops
-}
-
-/// Draws because the time for it came: a frame or a wake that a component asked for. What components
-/// send then, such as the next step of a button that is held down, goes to `on` as after an event.
-pub fn Scene.tick<S, Msg: Storable>(
-    mut s: Scene, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
-    mut later: Vec<Later<Msg>>,
-) -> Update needs { Gauge } {
-    let (nodes, sent) = s.declare(state, draw)
-    if sent.is_empty() { return Update { ops: s.show(move nodes, state, draw), commands: [] } }
-    s.deliver(move sent, mut state, draw, on, mut later)
 }
 
 /// Whether the node `id` is `around` or was declared somewhere inside it.
@@ -337,14 +327,17 @@ pub fn Scene.stops(s: Scene, around: u64) -> Vec<u64> {
     out
 }
 
-/// Moves the focus into an overlay that takes it, and back once that is gone.
+/// Moves the focus into an overlay that takes it, and back once that is gone or no longer asks for
+/// the focus, as while it leaves.
 priv fn Scene.follow_overlays(mut s: Scene) {
     let focused = s.mem.focused()
-    let back: Option<u64> = .None
     let open: Vec<Holder> = []
+    let closed: Vec<Holder> = []
     for h in s.holders {
-        if s.find(h.overlay).is_some() { open.push(h) } else if back.is_none() { back = .Some(h.before) }
+        let holds = match s.find(h.overlay) { .Some(i) => s.nodes[i].wants & (MODAL | TAKES_FOCUS) != 0, .None => false }
+        if holds { open.push(h) } else { closed.push(h) }
     }
+    let back: Option<u64> = if closed.is_empty() { .None } else { .Some(closed[0].before) }
     let into: Option<u64> = .None
     for n in s.nodes {
         if n.wants & (MODAL | TAKES_FOCUS) == 0 { continue }
@@ -357,8 +350,11 @@ priv fn Scene.follow_overlays(mut s: Scene) {
     s.holders = move open
     if into is .Some(overlay) {
         s.focus_on = .Some(s.stops(overlay).get(0) ?? overlay)
-    } else if back is .Some(id) && focused.is_none() && s.find(id).is_some() {
-        s.focus_on = back
+    } else if back is .Some(id) && s.find(id).is_some() {
+        // If the user moved the focus out of the overlay, it stays where it is.
+        let left = focused.is_none()
+        if focused is .Some(at) { for h in closed { if s.is_inside(at, h.overlay) { left = true } } }
+        if left { s.focus_on = back }
     }
 }
 
@@ -450,14 +446,36 @@ pub fn Scene.send<S, Msg: Storable>(
     u
 }
 
-/// Hands messages to `on` and draws the result.
+/// Draws without an event, because the time for it came or the surroundings changed. What components
+/// send then, such as the next step of a button that is held down, goes to `on` as after an event.
+pub fn Scene.tick<S, Msg: Storable>(
+    mut s: Scene, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
+    mut later: Vec<Later<Msg>>,
+) -> Update needs { Gauge } { s.deliver([], mut state, draw, on, mut later) }
+
+/// Components that never stop sending are heard this often in one update.
+priv const ROUNDS: u64 = 8
+
+/// Hands messages to `on` and draws the result. What components send because of that goes to `on`
+/// as well, before anything is shown.
 pub fn Scene.deliver<S, Msg: Storable>(
     mut s: Scene, move sent: Vec<Msg>, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
     mut later: Vec<Later<Msg>>,
 ) -> Update needs { Gauge } {
     let cx = Cx.new<Msg>(s.mem.env)
-    for msg in move sent { on(mut state, move msg, mut cx) }
-    let ops = s.render(state, draw)
+    let next = move sent
+    let round: u64 = 0
+    let nodes: Vec<Node> = []
+    while true {
+        let now = std.mem.take(mut next)
+        for msg in move now { on(mut state, move msg, mut cx) }
+        let (drawn, more) = s.declare(state, draw)
+        nodes = move drawn
+        next = move more
+        round += 1
+        if next.is_empty() || round == ROUNDS { break }
+    }
+    let ops = s.show(move nodes, state, draw)
     let Cx { commands, later: more, .. } = move cx
     for l in move more { later.push(move l) }
     let quit = false

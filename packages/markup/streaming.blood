@@ -1,0 +1,652 @@
+// Ported from nsh crates/nsh-base/src/text_view/markdown/streaming.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// The end of Markdown that is still arriving, repaired so the syntax it leaves open shows as it
+/// will once closed: `**bold` as bold, `[text](htt` as its text, a table's header as a table. Only
+/// the last block is touched. A last line whose meaning the next characters decide (a list marker
+/// or a heading's `#` alone, a line of `-` or `=`, a fence being typed) is held back until what
+/// follows settles it.
+namespace markup
+
+/// `source` with the syntax its last block leaves open closed. A text with nothing to repair comes
+/// back as it is.
+///
+///     markup.repair_streaming("Some **bold") == "Some **bold**"
+pub fn repair_streaming(source: str) -> str {
+    let blanks: Vec<u64> = []
+    match move repair(source, false, false, mut blanks) {
+        .Text(text) => move text
+        .Same | .Before => cut(source, 0, source.len())
+    }
+}
+
+/// What repairing a text gives.
+@derive(Eq)
+enum Repair {
+    /// The text as it is.
+    Same
+    Text(str)
+    /// A line held back at the start of the text leaves the repair to the block before it.
+    Before
+}
+
+/// The repair of `tail`, the end of a source from the start of a line after a blank line outside
+/// its fenced blocks (`after`), or all of it: the repair of the whole is the text before `tail` as
+/// written, then this. `blanks` gets where each line after a blank line of `tail` outside its fenced
+/// blocks starts.
+fn repair_tail(tail: str, after: bool, mut blanks: Vec<u64>) -> Repair { repair(tail, after, false, mut blanks) }
+
+/// The blank lines of `source` outside its fenced blocks, as the repair reads them: where the line
+/// after each starts goes to `blanks`.
+fn blank_lines(source: str, mut blanks: Vec<u64>) { let _ = last_block(source, mut blanks) }
+
+/// `source` repaired; with `tail`, `Before` when the repair would reach the text before `source`.
+/// With `last_line_ended`, the last line of `source` had ended (a held line followed it): no marker
+/// on it is held.
+priv fn repair(source: str, tail: bool, last_line_ended: bool, mut blanks: Vec<u64>) -> Repair {
+    let start: u64 = 0
+    match last_block(source, mut blanks) {
+        .Block(at) => start = at
+        .Fenced => return .Same
+        .Hold(at) => {
+            // The rest is repaired as if the held line had not arrived.
+            let kept = source[0..text_end(source, at)].clone()
+            if tail && kept.is_empty() { return .Before }
+            let ignored: Vec<u64> = []
+            let repaired = repair(kept, tail, true, mut ignored)
+            return match move repaired {
+                .Same => .Text(move kept)
+                other => move other
+            }
+        }
+    }
+    let block = source[start..source.len()].clone()
+    if is_blank_text(block) { return .Same }
+    let repaired = repair_block(block, last_line_ended)
+    if repaired == block { return .Same }
+    if start == 0 { return .Text(move repaired) }
+    let out = source[0..start].clone()
+    out.push(repaired)
+    .Text(move out)
+}
+
+/// The last block of a source repaired.
+priv fn repair_block(block: str, last_line_ended: bool) -> str {
+    if repair_table(block) is .Some(table) { return move table }
+    if last_line_ended { return repair_inline(block) }
+    // The line before a held one had ended: it is not held.
+    if held_line(block) is .Some(at) { return repair_inline(block[0..text_end(block, at)]) }
+    let text = repair_inline(block)
+    // Checked again after the repair, which may leave the last line's marker alone (`- **` without
+    // its `**`), but not on a line before it that had ended.
+    if held_line(text) is .Some(at) && count_lines(text, at) == count_lines(block, block.len()) {
+        return repair_inline(text[0..text_end(text, at)])
+    }
+    move text
+}
+
+/// The line breaks before `to`.
+priv fn count_lines(s: str, to: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..to { if s.byte(i) == '\n' { count += 1 } }
+    count
+}
+
+/// Where the last block of a streamed source starts.
+@derive(Copy)
+priv enum Last {
+    /// After its last blank line or fenced block, at this offset.
+    Block(u64)
+    /// Inside a fenced block of code or a formula, which runs to the end and needs no repair.
+    Fenced
+    /// A fence's opening line or the start of its closer is being typed on the last line, held back
+    /// from this offset.
+    Hold(u64)
+}
+
+/// Where the last block of `source` starts. `blanks` gets where the line after each blank line
+/// outside fenced blocks starts.
+priv fn last_block(source: str, mut blanks: Vec<u64>) -> Last {
+    let code: Option<Fence> = .None
+    let math = false
+    let start: u64 = 0
+    let tail: u64 = 0
+    while start < source.len() {
+        let end = find_byte(source, start, '\n')
+        // The last line, its end not arrived: what follows may change it.
+        let open_end = end == source.len()
+        let next = end + 1
+        let line = strip_containers(source[start..end])
+        if code is .Some(fence) {
+            if fence_closes(line, fence) {
+                code = .None
+                tail = next
+            } else if open_end && closer_typed(line, fence) {
+                return .Hold(start)
+            }
+        } else if math {
+            if line.starts_with("$$$$") {
+                math = false
+                tail = next
+            }
+        } else if fence_opens(line) is .Some(fence) {
+            // The info string is still arriving: no empty block of code before its first line.
+            if open_end { return .Hold(start) }
+            code = .Some(fence)
+        } else if line.starts_with("$$$$") && find_byte(line, 2, '$') == line.len() {
+            math = true
+        } else if is_blank_line(line) && !open_end {
+            // Markers alone on the last line (`- `) are no blank line yet.
+            tail = next
+            blanks.push(next)
+        }
+        start = next
+    }
+    if code is .Some(_) || math { return .Fenced }
+    .Block(std.num.min<u64>(tail, source.len()))
+}
+
+/// Whether `line` is the start of a closing fence: fewer of its characters so far.
+priv fn closer_typed(line: str, fence: Fence) -> bool {
+    let len = run_of(line, 0, fence.mark)
+    len > 0 && len < fence.len && is_blank_line(line[len..line.len()])
+}
+
+/// Where the last line of `tail` starts when its end has not arrived and what it holds so far means
+/// nothing yet, or something else once more arrives: a list marker alone (`-`, `2.`), digits that
+/// may become one, an item's task box alone, a heading's `#` alone, or a line of `-` or `=` (a
+/// heading's underline now; a rule, an item or text later).
+priv fn held_line(tail: str) -> Option<u64> {
+    if tail.is_empty() || tail.ends_with("\n") { return .None }
+    let start = line_start(tail, tail.len())
+    let line = tail[start..tail.len()]
+    // White space alone is a blank line once it ends: nothing to hold.
+    if is_blank_text(line) { return .None }
+    let content = strip_containers(line)
+    let trimmed = content[0..text_end(content, content.len())]
+    // Digits start an item only where the line's content starts (`2.`), not as an item's content.
+    let from: u64 = 0
+    while from < line.len() && (line.byte(from) == '>' || line.byte(from) == ' ' || line.byte(from) == '\t') { from += 1 }
+    let to = text_end(line, line.len())
+    let unquoted = if from < to { line[from..to] } else { line[line.len()..line.len()] }
+    let digits = digits_at(unquoted, 0)
+    let number = digits > 0 && digits < 10 && (digits == unquoted.len() || (digits + 1 == unquoted.len() && (byte_is(unquoted, digits, '.') || byte_is(unquoted, digits, ')'))))
+    let marker = trimmed.is_empty() || trimmed == "-" || trimmed == "*" || trimmed == "+" || number
+    // An item's task box alone (`- [`, `- [x`, `- [x]`): an item showing `[x` now, a box once its
+    // content arrives.
+    let boxed = trimmed == "[" || trimmed == "[x" || trimmed == "[X" || trimmed == "[ ]" || trimmed == "[x]" || trimmed == "[X]"
+    let task_box = boxed && trimmed.len() < unquoted.len()
+    let underline = is_underline(trimmed)
+    // A heading's markers start within 3 columns: more is indented code.
+    let hashes = run_of(content, 0, '#')
+    let heading = indent_columns(line) < 4 && hashes >= 1 && hashes <= 6 && is_blank_line(content[hashes..content.len()])
+    if marker || task_box || underline || heading { .Some(start) } else { .None }
+}
+
+/// Whether `line` is only `=`, or only `-` and white space.
+priv fn is_underline(line: str) -> bool {
+    if run_of(line, 0, '=') == line.len() { return true }
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b != '-' && b != ' ' && b != '\t' { return false }
+    }
+    true
+}
+
+/// The width in columns of the spaces and tabs `line` starts with.
+fn indent_columns(line: str) -> u64 {
+    let column: u64 = 0
+    for i in 0..line.len() {
+        match line.byte(i) {
+            '\t' => column = column / 4 * 4 + 4
+            ' ' => column += 1
+            _ => break
+        }
+    }
+    column
+}
+
+/// Where the line that holds the byte before `at` starts.
+fn line_start(s: str, at: u64) -> u64 {
+    let start = at
+    while start > 0 && s.byte(start - 1) != '\n' { start -= 1 }
+    start
+}
+
+/// A table's header followed by its delimiter row being typed (`| a | b |` then `| --`): the
+/// delimiter row completed to the header's width, so the header shows as a table (and not, for a
+/// lone `-`, as a heading).
+priv fn repair_table(tail: str) -> Option<str> {
+    let end = tail.len()
+    while end > 0 && tail.byte(end - 1) == '\n' { end -= 1 }
+    let split = find_byte(tail, 0, '\n')
+    if split >= end { return .None }
+    let header = tail[0..split]
+    if find_byte(tail, split + 1, '\n') < end || find_byte(header, 0, '|') == header.len() { return .None }
+    let delimiter = trim_text(tail[split + 1..end])
+    if delimiter.is_empty() { return .None }
+    let dashes = false
+    for i in 0..delimiter.len() {
+        match delimiter.byte(i) {
+            '-' => dashes = true
+            '|' | ':' | ' ' | '\t' => {}
+            _ => return .None
+        }
+    }
+    // Nothing a column could be made of yet: the header alone.
+    if !dashes { return .Some(header.clone()) }
+    let named = table_cells(header)
+    let columns = if named.is_empty() { 1 } else { named.len() }
+    let typed = table_cells(delimiter)
+    let out = "${header}\n|"
+    for i in 0..columns {
+        let left = false
+        let right = false
+        if i < typed.len() {
+            let cell = typed[i]
+            left = cell.starts_with(":")
+            right = cell.len() > 1 && cell.ends_with(":")
+        }
+        out.push(if left { " :---" } else { " ---" })
+        if right { out.push(":") }
+        out.push(" |")
+    }
+    .Some(move out)
+}
+
+/// The inline syntax the last block leaves open, closed.
+priv fn repair_inline(tail: str) -> str {
+    let text = cut(tail, 0, tail.len())
+    if repair_tex(text) is .Some(next) { text = move next }
+    if repair_links(text) is .Some(next) { text = move next }
+    if repair_tag(text) is .Some(next) { text = move next }
+    if close_markers(text) is .Some(next) { text = move next }
+    if text != tail {
+        let end = text_end(text, text.len())
+        if end < text.len() { text = cut(text, 0, end) }
+    }
+    move text
+}
+
+/// The first occurrence of a fixed pattern at or after an offset that never decreases, searched
+/// again only once passed.
+@derive(Copy, Default)
+struct Search { known: bool = false, at: Option<u64> = .None }
+
+/// Where `pattern` next is in `text` from `from` on.
+fn Search.find(mut s: Search, text: str, from: u64, pattern: str) -> Option<u64> {
+    if s.known {
+        let .Some(at) = s.at else { return .None }
+        if at >= from { return .Some(at) }
+    }
+    s.known = true
+    s.at = if from > text.len() { .None } else { std.text.find_sub_in(text, from, text.len(), pattern) }
+    s.at
+}
+
+/// Where TeX formulas (`\(..\)`, `\[..\]`) end, for openers visited left to right.
+@derive(Copy, Default)
+struct TexEnd { round: Search = Search {}, square: Search = Search {} }
+
+/// The end, after its closer, of the formula that opens at `at`, if closed.
+fn TexEnd.end(mut t: TexEnd, text: str, at: u64) -> Option<u64> {
+    if at + 1 >= text.len() { return .None }
+    let found: Option<u64> = match text.byte(at + 1) {
+        '(' => t.round.find(text, at + 2, r"\)")
+        '[' => t.square.find(text, at + 2, r"\]")
+        _ => .None
+    }
+    if found is .Some(i) { .Some(i + 2) } else { .None }
+}
+
+/// A run of bytes: where it starts and ends.
+@derive(Copy, Eq, Show)
+struct Range { start: u64, end: u64 }
+
+/// The code of a text, whose content is left alone: its spans, and the opening run of backticks
+/// that nothing closes (from its start to its end). A scan asks about bytes from the start of the
+/// text to its end, so it passes each span once.
+struct Code {
+    spans: Vec<Range>
+    open: Option<Range>
+    /// The first span that may hold a byte not asked about yet.
+    next: u64 = 0
+}
+
+/// The span holding the byte `i`, which is no less than at the call before.
+fn Code.span_at(mut c: Code, i: u64) -> Option<Range> {
+    while c.next < c.spans.len() && c.spans[c.next].end <= i { c.next += 1 }
+    if c.next < c.spans.len() && c.spans[c.next].start <= i { .Some(c.spans[c.next]) } else { .None }
+}
+
+/// Whether the byte `i`, which is no less than at the call before, is outside code.
+fn Code.outside(mut c: Code, i: u64) -> bool {
+    if c.span_at(i) is .Some(_) { return false }
+    match c.open {
+        .Some(open) => i < open.start
+        .None => true
+    }
+}
+
+/// The code of `text`: its spans of inline code, with `tex` its TeX formulas too.
+fn code_of(text: str, tex: bool) -> Code {
+    let spans: Vec<Range> = []
+    let ends = TexEnd {}
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' {
+            if tex && ends.end(text, i) is .Some(end) {
+                spans.push(Range { start: i, end })
+                i = end
+            } else {
+                i += 2
+            }
+            continue
+        }
+        if b != '`' {
+            i += 1
+            continue
+        }
+        let len = run_of(text, i, '`')
+        let .Some(end) = code_end(text, i + len, len) else {
+            return Code { spans: move spans, open: .Some(Range { start: i, end: i + len }) }
+        }
+        spans.push(Range { start: i, end })
+        i = end
+    }
+    Code { spans: move spans, open: .None }
+}
+
+/// The end of the first run of exactly `len` backticks from `from` on.
+priv fn code_end(text: str, from: u64, len: u64) -> Option<u64> {
+    let at = from
+    loop {
+        at = find_byte(text, at, '`')
+        if at >= text.len() { return .None }
+        let run = run_of(text, at, '`')
+        at += run
+        if run == len { return .Some(at) }
+    }
+}
+
+/// A TeX formula left open (`\(x`, `\[` and lines of it) closed, or removed while nothing follows
+/// its opener.
+priv fn repair_tex(text: str) -> Option<str> {
+    if !text.contains(r"\(") && !text.contains(r"\[") { return .None }
+    let code = code_of(text, false)
+    let ends = TexEnd {}
+    let i: u64 = 0
+    while i < text.len() {
+        if !code.outside(i) || text.byte(i) != '\\' {
+            i += 1
+            continue
+        }
+        if !byte_is(text, i + 1, '(') && !byte_is(text, i + 1, '[') {
+            i += 2
+            continue
+        }
+        if ends.end(text, i) is .Some(end) {
+            i = end
+            continue
+        }
+        let end = std.num.max<u64>(text_end(text, text.len()), i + 2)
+        // An odd backslash at the end is the closer arriving (`\[1\`): without it the body reads as
+        // it will once closed. An even run is TeX's line break (`\\`).
+        let slashes: u64 = 0
+        while end - slashes > i + 2 && text.byte(end - slashes - 1) == '\\' { slashes += 1 }
+        if slashes % 2 == 1 { end -= 1 }
+        let body = text[i + 2..end]
+        if is_blank_text(body) { return .Some(text[0..text_end(text, i)].clone()) }
+        let out = text[0..text_end(text, end)].clone()
+        if text.byte(i + 1) == '(' {
+            out.push(r"\)")
+        } else {
+            // The closer of a display formula of lines of its own is on a line of its own.
+            if find_byte(body, 0, '\n') < body.len() { out.push("\n") }
+            out.push(r"\]")
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Links and images that are not finished: `[text`, `[text]` at the end and `[text](partial` as
+/// their text, `![alt`, `![alt]` and `![alt](partial` removed.
+priv fn repair_links(text: str) -> Option<str> {
+    if find_byte(text, 0, '[') == text.len() { return .None }
+    let code = code_of(text, true)
+    let remove: Vec<Range> = []
+    let brackets: Vec<u64> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if !code.outside(i) {
+            i += 1
+            continue
+        }
+        let b = text.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b == '[' { brackets.push(i) }
+        if b == ']' && brackets.try_pop() is .Some(start) {
+            let image = start > 0 && text.byte(start - 1) == '!'
+            if byte_is(text, i + 1, '(') && !destination_ends(text, i + 2) {
+                // The destination runs to the end: drop it.
+                if image {
+                    remove.push(Range { start: start - 1, end: text.len() })
+                } else {
+                    remove.push(Range { start, end: start + 1 })
+                    remove.push(Range { start: i, end: text.len() })
+                }
+                brackets.clear()
+                break
+            }
+            // Closed at the end, where its destination's `(` may come next: shown as while it was
+            // open. A footnote's reference and an alert's marker (`[!NOTE]`) are complete.
+            if i + 1 == text.len() && !byte_is(text, start + 1, '^') && !byte_is(text, start + 1, '!') {
+                if image {
+                    remove.push(Range { start: start - 1, end: text.len() })
+                } else {
+                    remove.push(Range { start, end: start + 1 })
+                    remove.push(Range { start: i, end: i + 1 })
+                }
+            }
+        }
+        i += 1
+    }
+    for start in brackets {
+        let image = start > 0 && text.byte(start - 1) == '!'
+        if image || byte_is(text, start + 1, '^') {
+            // An image's alt text or a footnote's label being typed shows nothing.
+            remove.push(Range { start: if image { start - 1 } else { start }, end: text.len() })
+        } else {
+            remove.push(Range { start, end: start + 1 })
+        }
+    }
+    if remove.is_empty() { return .None }
+    remove.sort_by(|a, b| a.start.cmp(b.start))
+    let out = ""
+    let at: u64 = 0
+    for range in remove {
+        if range.start > at { out.push(text[at..range.start]) }
+        at = std.num.max<u64>(at, range.end)
+    }
+    if at < text.len() { out.push(text[at..text.len()]) }
+    .Some(move out)
+}
+
+/// Whether the link destination that starts at `from` ends (its `)` has arrived).
+priv fn destination_ends(text: str, from: u64) -> bool {
+    let depth: u64 = 0
+    let i = from
+    while i < text.len() {
+        match text.byte(i) {
+            '\\' => i += 1
+            '(' => depth += 1
+            ')' => {
+                if depth == 0 { return true }
+                depth -= 1
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+/// An HTML tag or autolink being typed at the end (`<`, `<di`, `<a href="x`, `</`), removed.
+priv fn repair_tag(text: str) -> Option<str> {
+    let at = text.rfind("<") ?? { return .None }
+    if find_byte(text, at, '>') < text.len() || (at > 0 && text.byte(at - 1) == '\\') { return .None }
+    if at + 1 < text.len() {
+        let b = text.byte(at + 1)
+        if !is_ascii_letter(b) && b != '/' && b != '!' { return .None }
+    }
+    if find_byte(text, at, '\n') < text.len() { return .None }
+    let code = code_of(text, true)
+    if !code.outside(at) { return .None }
+    let end = at
+    while end > 0 && (text.byte(end - 1) == ' ' || text.byte(end - 1) == '\t') { end -= 1 }
+    .Some(text[0..end].clone())
+}
+
+/// A marker that is open: its character, how many of them, where its run starts.
+@derive(Copy)
+priv struct Marker { mark: u8, len: u64, at: u64 }
+
+/// Inline code and emphasis (`**`, `*`, `__`, `_`, `~~`) and formulas (`$$`, `$`) left open, closed
+/// in the reverse order they opened; a marker with nothing after it yet is removed instead.
+priv fn close_markers(source: str) -> Option<str> {
+    if std.text.find_byte_from(source, 0, |b| b == '*' || b == '_' || b == '~' || b == '$' || b == '`') is .None { return .None }
+    let code = code_of(source, true)
+    let open = code.open
+    let text = source[0..without_idle_runs(source, open)]
+    let scan_end = if open is .Some(o) { o.start } else { text.len() }
+    let stack: Vec<Marker> = []
+    // The run of markers ending the text, when it neither opened nor closed anything.
+    let idle: Option<Marker> = .None
+    let i: u64 = 0
+    while i < scan_end {
+        if code.span_at(i) is .Some(span) && span.start == i {
+            i = span.end
+            continue
+        }
+        let b = text.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b != '*' && b != '_' && b != '~' && b != '$' {
+            i += 1
+            continue
+        }
+        let len = std.num.min<u64>(run_of(text, i, b), scan_end - i)
+        if !step_markers(text, i, b, len, mut stack) && i + len == text.len() { idle = .Some(Marker { mark: b, len, at: i }) }
+        i += len
+    }
+
+    let end = text.len()
+    // A closer typed in part (`**bold*`, `~~del~`): a run at the end that did nothing, shorter than
+    // an open run of its marker, is the start of that run's closer. The whole closer is added below.
+    if idle is .Some(run) {
+        for m in stack { if m.mark == run.mark && m.len > run.len { end = run.at } }
+    }
+    let closer: u64 = 0
+    if open is .Some(o) {
+        // Fewer backticks at the end than opened the span are the start of its closer, likewise.
+        let len = o.end - o.start
+        let typed: u64 = 0
+        while typed < text.len() && text.byte(text.len() - typed - 1) == '`' { typed += 1 }
+        let body_end = if typed < len { text.len() - typed } else { text.len() }
+        if is_blank_text(text[std.num.min<u64>(o.end, body_end)..body_end]) {
+            // A code span with nothing in it yet: its backticks removed.
+            end = std.num.min<u64>(end, o.start)
+        } else {
+            end = std.num.min<u64>(end, body_end)
+            closer = len
+        }
+    }
+    // Markers with nothing after them yet: removed.
+    while closer == 0 && stack.len() > 0 {
+        let at = stack[stack.len() - 1].at
+        let from = at
+        while from < end && is_marker(text.byte(from)) { from += 1 }
+        if !is_blank_text(text[from..std.num.max<u64>(from, end)]) { break }
+        end = std.num.min<u64>(end, at)
+        let _ = stack.try_pop()
+    }
+    if closer == 0 && stack.is_empty() {
+        let keep = if end != text.len() { text_end(text, end) } else { end }
+        return if keep != source.len() { .Some(text[0..keep].clone()) } else { .None }
+    }
+    let out = text[0..text_end(text, end)].clone()
+    for _ in 0..closer { out.push("`") }
+    while stack.try_pop() is .Some(m) {
+        for _ in 0..m.len { out.push_scalar(m.mark.to_u32()) }
+    }
+    .Some(move out)
+}
+
+priv fn is_marker(b: u8) -> bool { b == '*' || b == '_' || b == '~' || b == '$' }
+
+/// Where `text` ends without the runs of markers after a space at its end, which open nothing yet
+/// (`a **`), one after another. `open` is the code span it leaves open.
+priv fn without_idle_runs(text: str, open: Option<Range>) -> u64 {
+    let end = text.len()
+    loop {
+        let trimmed = text_end(text, end)
+        let run = trimmed
+        while run > 0 && (text.byte(run - 1) == '*' || text.byte(run - 1) == '_' || text.byte(run - 1) == '~') { run -= 1 }
+        if run == trimmed { return end }
+        if char_before(text, run) is .Some(c) && !is_space(c) { return end }
+        if open is .Some(o) && o.start <= run { return end }
+        end = text_end(text, run)
+    }
+}
+
+/// Opens and closes markers of the run of `len` characters `b` at `at`; `false` when it does
+/// neither.
+priv fn step_markers(text: str, at: u64, b: u8, len: u64, mut stack: Vec<Marker>) -> bool {
+    let before = char_before(text, at)
+    let after = char_after(text, at + len)
+    // A lone `*` inside a word (`a*b`, `2*3`) is as often text as emphasis: left for the rest to
+    // decide, never closed.
+    let in_word = b == '*' && len == 1 && in_spaced_word(before) && in_spaced_word(after)
+    let can_open = !in_word && after is .Some(c) && !is_space(c) && (b != '_' || !is_word(before)) && (b != '$' || c < 48 || c > 57)
+    let can_close = before is .Some(p) && !is_space(p) && (b != '_' || !is_word(after))
+    // `***` is an emphasis inside a strong.
+    let single = if b == '~' { false } else { len == 1 || (len == 3 && b != '$') }
+    let double = len == 2 || (len == 3 && b != '$' && b != '~')
+    let done = false
+    let open_single = false
+    let open_double = false
+    if single {
+        if can_close && close_marker(mut stack, b, 1) { done = true } else if can_open { open_single = true }
+    }
+    if double {
+        if can_close && close_marker(mut stack, b, 2) { done = true } else if can_open { open_double = true }
+    }
+    if open_double { stack.push(Marker { mark: b, len: 2, at }) }
+    if open_single { stack.push(Marker { mark: b, len: 1, at }) }
+    done || open_single || open_double
+}
+
+/// Takes the last marker of `len` characters `b` off `stack`.
+priv fn close_marker(mut stack: Vec<Marker>, b: u8, len: u64) -> bool {
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        if stack[i].mark == b && stack[i].len == len {
+            let _ = stack.remove(i) ?? { return false }
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_word(c: Option<u32>) -> bool { c is .Some(x) && is_alphanumeric(x) }
+
+/// Whether `c` is a letter or digit of a word with spaces between words. Chinese or Japanese text
+/// has none, so its emphasis is the CJK-friendly rule's.
+priv fn in_spaced_word(c: Option<u32>) -> bool { c is .Some(x) && is_alphanumeric(x) && !is_cjk(x) }

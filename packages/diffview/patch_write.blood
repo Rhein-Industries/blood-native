@@ -1,0 +1,171 @@
+/// Making patches and writing them the way `git diff` does. nsh only reads them.
+namespace diffview
+
+/// What a file's changes from `old` to `new` are as a patch, with `context` equal lines around them.
+/// Leave out the old path of a file added and the new path of one deleted. Paths that differ make a
+/// rename. Set the modes and the similarity on the result if you know them.
+pub fn make_patch(old_path: Option<str>, new_path: Option<str>, old: str, new: str, context: u64 = 3) -> FilePatch {
+    let d = compare(old, new)
+    let out = FilePatch { old_path: old_path.clone(), new_path: new_path.clone() }
+    if old_path is .Some(a) && new_path is .Some(b) { out.renamed = a != b }
+    let i: u64 = 0
+    while i < d.hunks.len() {
+        // Changes with no more lines between them than both would show go together.
+        let last = i
+        while last + 1 < d.hunks.len() && d.hunks[last + 1].old.start - d.hunks[last].old.end <= context * 2 { last += 1 }
+        out.hunks.push(patch_hunk(d, old, new, span(i, last + 1), context))
+        i = last + 1
+    }
+    move out
+}
+
+priv fn patch_hunk(d: Diff, old: str, new: str, changes: Span, context: u64) -> PatchHunk {
+    let first = d.hunks[changes.start]
+    let last = d.hunks[changes.end - 1]
+    let above = std.num.min(context, first.old.start)
+    let below = std.num.min(context, d.old.count() - last.old.end)
+    let was = span(first.old.start - above, last.old.end + below)
+    let is = span(first.new.start - above, last.new.end + below)
+    let out = PatchHunk {
+        // An empty side is counted from the line before it.
+        old_start: if was.is_empty() { was.start } else { was.start + 1 }
+        old_count: was.len()
+        new_start: if is.is_empty() { is.start } else { is.start + 1 }
+        new_count: is.len()
+        header: function_above(d.old, old, was.start)
+    }
+    let at = was.start
+    for k in changes.start..changes.end {
+        let h = d.hunks[k]
+        while at < h.old.start {
+            out.lines.push(.Context(d.old.line(old, at).to_owned()))
+            at += 1
+        }
+        while at < h.old.end {
+            out.lines.push(.Deleted(d.old.line(old, at).to_owned()))
+            at += 1
+        }
+        if at == d.old.count() && !h.old.is_empty() && !d.old.final_newline { out.lines.push(.NoNewline) }
+        for j in h.new.start..h.new.end { out.lines.push(.Added(d.new.line(new, j).to_owned())) }
+        if h.new.end == d.new.count() && !h.new.is_empty() && !d.new.final_newline { out.lines.push(.NoNewline) }
+    }
+    while at < was.end {
+        out.lines.push(.Context(d.old.line(old, at).to_owned()))
+        at += 1
+        if at == d.old.count() && !d.old.final_newline { out.lines.push(.NoNewline) }
+    }
+    move out
+}
+
+/// The nearest line above `line` that starts with a letter, `_` or `$`, as git finds it for languages it
+/// does not know: 80 bytes of it at most.
+priv fn function_above(lines: Lines, text: str, line: u64) -> str {
+    let i = line
+    while i > 0 {
+        i -= 1
+        let found = lines.line(text, i)
+        if found.len() == 0 { continue }
+        let c = found.byte(0)
+        if std.text.is_ascii_alpha(c) || c == '_' || c == '$' {
+            let end = found.floor_char_boundary(std.num.min(found.len(), 80))
+            return found[0..end].trim_end_view().to_owned()
+        }
+    }
+    ""
+}
+
+/// The files as one patch that `git apply` and `parse_patch` read.
+pub fn write_patch(files: Vec<FilePatch>) -> str {
+    let out = ""
+    for f in files { write_file(mut out, f) }
+    move out
+}
+
+/// The mode of a plain file, for one added or deleted without a mode.
+priv const PLAIN_FILE: str = "100644"
+
+priv fn write_file(mut out: str, f: FilePatch) {
+    let old: str = (f.old_path ?? f.new_path ?? "").clone()
+    let new: str = (f.new_path ?? f.old_path ?? "").clone()
+    out.push("diff --git ")
+    push_name(mut out, "a/$old")
+    out.push(" ")
+    push_name(mut out, "b/$new")
+    out.push("\n")
+    if f.old_path.is_none() {
+        write_entry(mut out, "new file mode ", f.new_mode ?? PLAIN_FILE)
+    } else if f.new_path.is_none() {
+        write_entry(mut out, "deleted file mode ", f.old_mode ?? PLAIN_FILE)
+    } else {
+        if f.old_mode is .Some(mode) { write_entry(mut out, "old mode ", mode) }
+        if f.new_mode is .Some(mode) { write_entry(mut out, "new mode ", mode) }
+    }
+    if f.similarity is .Some(share) { out.push("similarity index $share%\n") }
+    if f.renamed || f.copied {
+        let verb = if f.renamed { "rename" } else { "copy" }
+        out.push("$verb from ")
+        push_name(mut out, old)
+        out.push("\n$verb to ")
+        push_name(mut out, new)
+        out.push("\n")
+    }
+    if f.index is .Some(ids) { write_entry(mut out, "index ", ids) }
+    if f.binary && f.binary_data.len() > 0 {
+        out.push("GIT binary patch\n")
+        out.push(f.binary_data)
+        return
+    }
+    if f.binary {
+        out.push("Binary files ")
+        if f.old_path.is_none() { out.push("/dev/null") } else { push_name(mut out, "a/$old") }
+        out.push(" and ")
+        if f.new_path.is_none() { out.push("/dev/null") } else { push_name(mut out, "b/$new") }
+        out.push(" differ\n")
+        return
+    }
+    if f.hunks.len() == 0 { return }
+    write_side(mut out, "--- ", if f.old_path.is_none() { "/dev/null" } else { "a/$old" })
+    write_side(mut out, "+++ ", if f.new_path.is_none() { "/dev/null" } else { "b/$new" })
+    for h in f.hunks { write_hunk(mut out, h) }
+}
+
+priv fn write_entry(mut out: str, name: str, value: str) {
+    out.push(name)
+    out.push(value)
+    out.push("\n")
+}
+
+/// A `---` or `+++` line. A tab ends a name with spaces in it.
+priv fn write_side(mut out: str, mark: str, name: str) {
+    out.push(mark)
+    push_name(mut out, name)
+    out.push(if name.contains(" ") { "\t\n" } else { "\n" })
+}
+
+priv fn write_hunk(mut out: str, h: PatchHunk) {
+    out.push("@@ -")
+    push_counted(mut out, h.old_start, h.old_count)
+    out.push(" +")
+    push_counted(mut out, h.new_start, h.new_count)
+    out.push(" @@")
+    if h.header.len() > 0 {
+        out.push(" ")
+        out.push(h.header)
+    }
+    out.push("\n")
+    for l in h.lines {
+        match l {
+            .Context(line) => write_entry(mut out, " ", line)
+            .Added(line) => write_entry(mut out, "+", line)
+            .Deleted(line) => write_entry(mut out, "-", line)
+            .NoNewline => out.push("\\ No newline at end of file\n")
+        }
+    }
+}
+
+priv fn push_counted(mut out: str, start: u64, count: u64) {
+    out.push_u64(start)
+    if count == 1 { return }
+    out.push(",")
+    out.push_u64(count)
+}

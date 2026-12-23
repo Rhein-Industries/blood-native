@@ -1,0 +1,240 @@
+// Ported from nsh crates/nsh-base/src/diff/files.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The files of a patch in one view. Each file's texts are compared alone, then joined into the two
+/// sides, so rows, colors and selection work on one pair of texts, as for a single file.
+///
+/// Lines, hunks and hunk headers count across files. In the joined texts every file's text ends with a
+/// line break, so no two files share a line.
+namespace diffview
+
+@derive(Copy, Eq, Show)
+pub enum FileStatus { Added, Deleted, Renamed, Copied, Modified }
+
+/// A file of a patch, for a list or a header.
+@derive(Eq, Show)
+pub struct FileInfo {
+    pub index: u64 = 0
+    /// Its new path, or its old one when it was deleted.
+    pub path: str = ""
+    /// Where a renamed or copied file came from.
+    pub old_path: Option<str> = .None
+    pub status: FileStatus = .Modified
+    pub binary: bool = false
+    pub added: u64 = 0
+    pub deleted: u64 = 0
+    pub hunks: u64 = 0
+    /// Its first hunk among those of all files.
+    pub first_hunk: u64 = 0
+    pub collapsed: bool = false
+}
+
+/// From line `line` of a text on, lines are numbered from `number`.
+@derive(Copy, Eq, Show)
+pub struct Numbering { pub line: u64, pub number: u64 }
+
+/// A file's own diff, and where it is in the joined texts.
+pub struct Section {
+    /// Its `collapsed` is not kept here: ask `Files.file`.
+    pub info: FileInfo
+    pub diff: Diff
+    /// Its texts, as bytes of the joined ones.
+    pub old: Span
+    pub new: Span
+    /// Its hunks' headers, in its own lines.
+    pub headers: Vec<Header>
+    /// Its first line in the joined texts.
+    pub at: Place
+    /// Its first hunk header among those of all files.
+    pub first_header: u64
+}
+
+/// The files of a patch as one pair of texts.
+pub struct Joined {
+    pub old: str = ""
+    pub new: str = ""
+    pub diff: Diff = Diff {}
+    pub old_numbers: Vec<Numbering> = []
+    pub new_numbers: Vec<Numbering> = []
+    pub old_segments: Vec<Segment> = []
+    pub new_segments: Vec<Segment> = []
+    pub sections: Vec<Section> = []
+}
+
+/// Joins the files of a patch. `language` colors them all; empty, each file's name decides. With
+/// `ignore_whitespace`, lines that differ only in whitespace are equal.
+pub fn join_files(files: Vec<FilePatch>, language: str = "", ignore_whitespace: bool = false) -> Joined {
+    let out = Joined {}
+    let hunks: Vec<Hunk> = []
+    let at = Place {}
+    let first_header: u64 = 0
+    for index in 0..files.len() {
+        let f = files[index].clone()
+        let t = f.texts()
+        // The patch lists every change itself; only without whitespace must all lines be compared.
+        let d = if ignore_whitespace { compare(t.old, t.new, true) } else { compare_within(t.old, t.new, f.blocks().view_of()) }
+        let starts = f.text_starts()
+        let headers: Vec<Header> = []
+        for i in 0..f.hunks.len() {
+            headers.push(Header { old: starts[i].old, new: starts[i].new, text: f.hunks[i].header.trim() })
+            out.old_numbers.push(Numbering { line: at.old + starts[i].old, number: t.starts[i].old + 1 })
+            out.new_numbers.push(Numbering { line: at.new + starts[i].new, number: t.starts[i].new + 1 })
+        }
+        let path: str = (f.new_path ?? f.old_path ?? "").clone()
+        let color = if language.len() > 0 { known_language(language) } else { language_of(path) }
+        for i in 0..starts.len() {
+            let last = i + 1 == starts.len()
+            let olds = span(starts[i].old, if last { d.old.count() } else { starts[i + 1].old })
+            let news = span(starts[i].new, if last { d.new.count() } else { starts[i + 1].new })
+            if !olds.is_empty() { out.old_segments.push(segment(moved(olds, at.old), color)) }
+            if !news.is_empty() { out.new_segments.push(segment(moved(news, at.new), color)) }
+        }
+        let first_hunk = hunks.len()
+        for h in d.hunks { hunks.push(Hunk { old: moved(h.old, at.old), new: moved(h.new, at.new) }) }
+        let stats = d.stats()
+        let info = FileInfo {
+            index, path, status: status_of(f), binary: f.binary, added: stats.added, deleted: stats.deleted
+            hunks: d.hunks.len(), first_hunk
+        }
+        if f.renamed || f.copied { info.old_path = f.old_path.clone() }
+        let next = Place { old: at.old + d.old.count(), new: at.new + d.new.count() }
+        out.sections.push(Section {
+            info: move info, diff: move d, headers: move headers, at, first_header
+            old: span(out.old.len(), out.old.len() + t.old.len()), new: span(out.new.len(), out.new.len() + t.new.len())
+        })
+        append_text(mut out.old, t.old)
+        append_text(mut out.new, t.new)
+        at = next
+        first_header += f.hunks.len()
+    }
+    out.diff = known(out.old, out.new, move hunks)
+    move out
+}
+
+priv fn append_text(mut joined: str, text: str) {
+    joined.push(text)
+    if text.len() > 0 && !text.ends_with("\n") { joined.push("\n") }
+}
+
+priv fn status_of(f: FilePatch) -> FileStatus {
+    if f.old_path.is_none() && f.new_path.is_some() {
+        .Added
+    } else if f.old_path.is_some() && f.new_path.is_none() {
+        .Deleted
+    } else if f.renamed {
+        .Renamed
+    } else if f.copied { .Copied } else { .Modified }
+}
+
+/// The files a view shows, and which are collapsed to their header.
+pub struct Files {
+    pub sections: Vec<Section> = []
+    /// By path, so that they stay collapsed in another patch that has them.
+    priv collapsed: Set<str> = Set.new()
+}
+
+/// Shows other files. Those that were collapsed stay so while they are there.
+pub fn Files.set(mut f: Files, move sections: Vec<Section>) {
+    let paths: Set<str> = Set.new()
+    for s in sections { paths.insert(s.info.path.clone()) }
+    f.collapsed.retain(|path: str| -> bool { paths.contains(path) })
+    f.sections = move sections
+}
+
+pub fn Files.count(f: Files) -> u64 { f.sections.len() }
+
+/// A file and whether it is collapsed.
+pub fn Files.file(f: Files, index: u64) -> Option<FileInfo> {
+    if index >= f.sections.len() { return .None }
+    let info = f.sections[index].info.clone()
+    info.collapsed = f.collapsed.contains(info.path)
+    .Some(move info)
+}
+
+pub fn Files.list(f: Files) -> Vec<FileInfo> {
+    let out: Vec<FileInfo> = []
+    for s in f.sections {
+        let info = s.info.clone()
+        info.collapsed = f.collapsed.contains(info.path)
+        out.push(move info)
+    }
+    move out
+}
+
+/// The index of the file at `path`.
+pub fn Files.index(f: Files, path: str) -> Option<u64> {
+    for i in 0..f.sections.len() { if f.sections[i].info.path == path { return .Some(i) } }
+    .None
+}
+
+/// The file that line `line` of a side belongs to, `None` for two plain texts. A file without lines on
+/// a side starts where the next one does: the line is of the last that starts there.
+pub fn Files.file_of(f: Files, side: Side, line: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = f.sections.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if f.sections[mid].at.of(side) <= line { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { .None } else { .Some(lo - 1) }
+}
+
+/// The lines of file `index` in a side's joined text, which has `total`.
+pub fn Files.lines(f: Files, index: u64, side: Side, total: u64) -> Span {
+    let start = f.sections[index].at.of(side)
+    let end = if index + 1 < f.sections.len() { f.sections[index + 1].at.of(side) } else { total }
+    Span { start, end: std.num.max(start, end) }
+}
+
+/// The file that hunk `index` of all files is in.
+pub fn Files.file_of_hunk(f: Files, index: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = f.sections.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if f.sections[mid].info.first_hunk <= index { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let info = f.sections[lo - 1].info.clone()
+    if index < info.first_hunk + info.hunks { .Some(lo - 1) } else { .None }
+}
+
+pub fn Files.is_collapsed(f: Files, index: u64) -> bool { index < f.sections.len() && f.collapsed.contains(f.sections[index].info.path) }
+
+/// Collapses a file or opens it again. Returns whether that changed anything.
+pub fn Files.collapse(mut f: Files, path: str, collapsed: bool) -> bool {
+    if f.index(path).is_none() || f.collapsed.contains(path) == collapsed { return false }
+    if collapsed { f.collapsed.insert(path.clone()) } else { f.collapsed.remove(path) }
+}
+
+/// Opens a collapsed file and collapses an open one.
+pub fn Files.toggle(mut f: Files, path: str) -> bool { f.collapse(path, !f.collapsed.contains(path)) }
+
+/// The rows of all files, each under its header when `headers`; a collapsed one has no others.
+pub fn Files.rows(f: Files, old: str, new: str, layout: Layout, headers: bool = true) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..f.sections.len() {
+        if headers { out.push(.File(i)) }
+        if f.is_collapsed(i) { continue }
+        let s = f.sections[i].at
+        let options = RowOptions { layout, context: 0, expand_all: true, headers: f.sections[i].headers.clone() }
+        let own = diff_rows(f.sections[i].diff, old[f.sections[i].old.start..f.sections[i].old.end], new[f.sections[i].new.start..f.sections[i].new.end], options, Expansions {})
+        for r in own {
+            match r {
+                .Line(line) => out.push(.Line(Line {
+                    old: if line.old is .Some(x) { .Some(x + s.old) } else { .None }
+                    new: if line.new is .Some(x) { .Some(x + s.new) } else { .None }
+                    kind: line.kind
+                    hunk: if line.hunk is .Some(x) { .Some(x + f.sections[i].info.first_hunk) } else { .None }
+                }))
+                .Header(k) => out.push(.Header(k + f.sections[i].first_header))
+                _ => out.push(r)
+            }
+        }
+    }
+    move out
+}
+
+/// The text of a hunk header, by its index among those of all files.
+pub fn Files.header(f: Files, index: u64) -> str {
+    for s in f.sections { if index >= s.first_header && index < s.first_header + s.headers.len() { return s.headers[index - s.first_header].text.clone() } }
+    ""
+}

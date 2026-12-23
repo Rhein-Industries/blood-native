@@ -1,0 +1,142 @@
+// Ported from imara-diff 0.2.0 (Apache-2.0, Copyright Pascal Kuthe), changed; nsh diffs lines with it.
+/// The histogram diff: finds the longest run both sides share that holds the rarest pieces, keeps it,
+/// and diffs what is before and after it. It reads better than a shortest diff.
+namespace diffview
+
+/// Pieces that repeat more often than this say too little: Myers takes over.
+priv const MAX_CHAIN: u32 = 63
+priv const NO_POS: u32 = 0xffffffff
+
+/// Which pieces of each side are not in the other one.
+priv struct Changes { old: Vec<bool>, new: Vec<bool> }
+
+/// Where the pieces of the old side are, as one chain of positions a distinct piece.
+priv struct Chains { first: Vec<u32>, last: Vec<u32>, count: Vec<u32>, next: Vec<u32> }
+
+/// `old` and `new` ranges still to diff.
+@derive(Copy)
+priv struct Part { old: Span, new: Span }
+
+@derive(Copy)
+priv struct Shared { old: u64 = 0, new: u64 = 0, len: u64 = 0 }
+
+/// Diffs by the histogram.
+priv fn histogram(t: Tokens) -> Changes {
+    let out = Changes { old: [false for _ in t.old], new: [false for _ in t.new] }
+    let n = t.indents.len()
+    let chains = Chains { first: [NO_POS for _ in 0..n], last: [NO_POS for _ in 0..n], count: [0 for _ in 0..n], next: [NO_POS for _ in t.old] }
+    let scratch = myers(n)
+    let work: Vec<Part> = [common_edges(t.old, t.new, Part { old: span(0, t.old.len()), new: span(0, t.new.len()) })]
+    while work.len() > 0 {
+        let part = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        if part.old.is_empty() || part.new.is_empty() {
+            mark(mut out.old, part.old)
+            mark(mut out.new, part.new)
+            continue
+        }
+        chains.fill(t.old, part.old)
+        let found = rarest(t, part, chains)
+        chains.clear(t.old, part.old)
+        if found is .Some(run) {
+            if run.len == 0 {
+                mark(mut out.old, part.old)
+                mark(mut out.new, part.new)
+            } else {
+                work.push(Part { old: span(run.old + run.len, part.old.end), new: span(run.new + run.len, part.new.end) })
+                work.push(Part { old: span(part.old.start, run.old), new: span(part.new.start, run.new) })
+            }
+        } else {
+            myers_diff(mut scratch, t, part, mut out)
+        }
+    }
+    move out
+}
+
+priv fn mark(mut changed: Vec<bool>, at: Span) {
+    for i in at.start..at.end { changed[i] = true }
+}
+
+/// `part` without the pieces both sides start and end with.
+priv fn common_edges(old: Vec<u32>, new: Vec<u32>, part: Part) -> Part {
+    let p = part
+    while p.old.start < p.old.end && p.new.start < p.new.end && old[p.old.start] == new[p.new.start] {
+        p.old.start += 1
+        p.new.start += 1
+    }
+    while p.old.start < p.old.end && p.new.start < p.new.end && old[p.old.end - 1] == new[p.new.end - 1] {
+        p.old.end -= 1
+        p.new.end -= 1
+    }
+    p
+}
+
+priv fn Chains.fill(mut c: Chains, tokens: Vec<u32>, at: Span) {
+    for i in at.start..at.end {
+        let id = tokens[i].to_u64()
+        c.next[i] = NO_POS
+        if c.count[id] > MAX_CHAIN { continue }
+        if c.count[id] == 0 { c.first[id] = i.to_u32() } else { c.next[c.last[id].to_u64()] = i.to_u32() }
+        c.last[id] = i.to_u32()
+        c.count[id] += 1
+    }
+}
+
+priv fn Chains.clear(mut c: Chains, tokens: Vec<u32>, at: Span) {
+    for i in at.start..at.end { c.count[tokens[i].to_u64()] = 0 }
+}
+
+/// The run to keep: empty when the sides share nothing, `None` when all they share repeats too often.
+priv fn rarest(t: Tokens, part: Part, c: Chains) -> Option<Shared> {
+    let best = Shared {}
+    let rarity = MAX_CHAIN + 1
+    let shares = false
+    let pos = part.new.start
+    while pos < part.new.end {
+        let id = t.new[pos].to_u64()
+        if c.count[id] == 0 {
+            pos += 1
+            continue
+        }
+        shares = true
+        if c.count[id] > rarity {
+            pos += 1
+            continue
+        }
+        pos = longest_at(t, part, c, pos, mut best, mut rarity)
+    }
+    if !shares || rarity <= MAX_CHAIN { .Some(best) } else { .None }
+}
+
+/// Grows a run around the piece at `pos` of the new side for each place the old side has it. Returns
+/// where to look next.
+priv fn longest_at(t: Tokens, part: Part, c: Chains, pos: u64, mut best: Shared, mut rarity: u32) -> u64 {
+    let id = t.new[pos].to_u64()
+    let next = pos + 1
+    let at = c.first[id]
+    while at != NO_POS {
+        let count = c.count[id]
+        let old = span(at.to_u64(), at.to_u64() + 1)
+        let new = span(pos, pos + 1)
+        while old.start > part.old.start && new.start > part.new.start && t.old[old.start - 1] == t.new[new.start - 1] {
+            old.start -= 1
+            new.start -= 1
+            count = std.num.min(count, c.count[t.old[old.start].to_u64()])
+        }
+        while old.end < part.old.end && new.end < part.new.end && t.old[old.end] == t.new[new.end] {
+            count = std.num.min(count, c.count[t.old[old.end].to_u64()])
+            old.end += 1
+            new.end += 1
+        }
+        next = std.num.max(next, new.end)
+        if best.len < new.len() || rarity > count {
+            rarity = count
+            best = Shared { old: old.start, new: new.start, len: new.len() }
+        }
+        // The next place, past the run in the new side's own count of lines: the original's test,
+        // which decides between equal runs.
+        at = c.next[at.to_u64()]
+        while at != NO_POS && at.to_u64() - part.old.start <= new.end - part.new.start { at = c.next[at.to_u64()] }
+    }
+    next
+}

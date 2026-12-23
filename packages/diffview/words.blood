@@ -1,0 +1,158 @@
+// Ported from nsh crates/nsh-base/src/diff/model.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What changed within a pair of lines: words or characters.
+namespace diffview
+
+/// What to mark within a pair of changed lines.
+@derive(Copy, Eq, Show)
+pub enum Inline {
+    /// Words, those one character apart as one.
+    Phrases
+    Words
+    Characters
+    None
+}
+
+/// Changed bytes of an old and a new line.
+@derive(Eq, Show)
+pub struct Marks { pub old: Vec<Span> = [], pub new: Vec<Span> = [] }
+
+/// When more than this share of a line changed, the color of the line says enough.
+priv const MOSTLY_CHANGED: f64 = 0.7
+/// Longer lines (in bytes) get no marks: finding them costs more than they help.
+priv const MAX_INLINE: u64 = 10000
+
+/// The changed bytes of two lines, given without their line breaks. Runs of letters, digits and `_`
+/// are words, so are runs of whitespace; any other character stands alone, and so do ideographs, kana
+/// and hangul. Nothing when over 70 % of either line changed, or when a line has over 10,000 bytes.
+pub fn inline_changes(old: str, new: str, mode: Inline = .Phrases) -> Marks {
+    if mode == .None || old.eq(new) || old.len() == 0 || new.len() == 0 || old.len() > MAX_INLINE || new.len() > MAX_INLINE {
+        return Marks {}
+    }
+    let a = if mode == .Characters { characters(old) } else { words(old) }
+    let b = if mode == .Characters { characters(new) } else { words(new) }
+    let t = tokens(old, a.view_of(), new, b.view_of())
+    // The pieces of a line repeat too often for the histogram.
+    let c = shortest(t)
+    settle(t, mut c, false)
+    let out = Marks {}
+    for h in hunks_of(c) {
+        if !h.old.is_empty() { out.old.push(bytes_of(a, h.old, old.len())) }
+        if !h.new.is_empty() { out.new.push(bytes_of(b, h.new, new.len())) }
+    }
+    if mode == .Phrases {
+        out.old = join_close(out.old, old)
+        out.new = join_close(out.new, new)
+    }
+    if mostly(out.old, old.len()) || mostly(out.new, new.len()) { return Marks {} }
+    move out
+}
+
+priv fn bytes_of(starts: Vec<u64>, pieces: Span, end: u64) -> Span {
+    Span { start: starts[pieces.start], end: if pieces.end < starts.len() { starts[pieces.end] } else { end } }
+}
+
+priv fn mostly(marks: Vec<Span>, len: u64) -> bool {
+    let n: u64 = 0
+    for m in marks { n += m.len() }
+    n.to_f64() > MOSTLY_CHANGED * len.to_f64()
+}
+
+/// Joins marks at most one character apart.
+priv fn join_close(marks: Vec<Span>, line: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for m in marks {
+        if out.len() > 0 {
+            let last = out.len() - 1
+            let gap = out[last].end
+            if gap == m.start || gap + line.decode_char(gap).len == m.start {
+                out[last].end = m.end
+                continue
+            }
+        }
+        out.push(m)
+    }
+    move out
+}
+
+@derive(Copy, Eq)
+priv enum Class { Word, Space, Other }
+
+priv fn class_of(c: std.text.Char) -> Class {
+    if std.text.is_whitespace(c) { .Space } else if (c == '_' || std.text.is_alphanumeric(c)) && !is_wide_script(c) { .Word } else { .Other }
+}
+
+/// Scripts written without spaces: as whole runs, one changed character would mark a sentence.
+priv fn is_wide_script(c: std.text.Char) -> bool {
+    (c >= 0x3040 && c <= 0x30ff) || (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0x20000 && c <= 0x3ffff)
+}
+
+/// Where the words of `line` start.
+priv fn words(line: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let last = Class.Other
+    let at: u64 = 0
+    while at < line.len() {
+        let class = class_of(line.decode_char(at).c)
+        if out.len() == 0 || class != last || class == .Other { out.push(at) }
+        last = class
+        at = std.text.next_grapheme(line, at)
+    }
+    move out
+}
+
+/// Where the characters (grapheme clusters) of `line` start.
+priv fn characters(line: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at < line.len() {
+        out.push(at)
+        at = std.text.next_grapheme(line, at)
+    }
+    move out
+}
+
+/// A line for comparing with others: trimmed, and its words sorted, whitespace left out.
+priv struct LineWords { text: str, words: Vec<str> }
+
+priv fn line_words(line: str) -> LineWords {
+    let starts = words(line)
+    let found: Vec<str> = []
+    for i in 0..starts.len() {
+        let at = bytes_of(starts, span(i, i + 1), line.len())
+        if class_of(line.decode_char(at.start).c) != .Space { found.push(line[at.start..at.end].clone()) }
+    }
+    found.sort()
+    LineWords { text: line.trim(), words: move found }
+}
+
+/// How alike two lines are, 0 to 1: the better of what they start and end with, which finds an edit in
+/// place, and of the words they share, which finds words moved.
+priv fn similarity(a: LineWords, b: LineWords) -> f64 {
+    let x: [u8] = a.text
+    let y: [u8] = b.text
+    if x.eq(y) { return 1.0 }
+    if x.len == 0 || y.len == 0 { return 0.0 }
+    let short = std.num.min(x.len, y.len)
+    let head: u64 = 0
+    while head < short && x[head] == y[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < short - head && x[x.len - 1 - tail] == y[y.len - 1 - tail] { tail += 1 }
+    let edges = (head + tail).to_f64() / std.num.max(x.len, y.len).to_f64()
+    if a.words.len() == 0 || b.words.len() == 0 { return edges }
+    let i: u64 = 0
+    let j: u64 = 0
+    let common: u64 = 0
+    while i < a.words.len() && j < b.words.len() {
+        match a.words[i].cmp(b.words[j]) {
+            .Less => i += 1
+            .Greater => j += 1
+            .Equal => {
+                common += 1
+                i += 1
+                j += 1
+            }
+        }
+    }
+    let shared = (2 * common).to_f64() / (a.words.len() + b.words.len()).to_f64()
+    std.num.max(edges, shared)
+}

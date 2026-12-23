@@ -1,0 +1,253 @@
+// Ported from nsh crates/nsh-base/src/diff/view.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Selecting and copying code: characters, words and lines of one column.
+///
+/// Each side is a text of its own, so a selection never goes over into the other one. A copy has every
+/// line between its ends, those out of view too, as they show: with spaces for tabs, and without the rows
+/// where the column has no line. Wrapped lines are whole in it.
+namespace diffview
+
+/// A place in the code of a column: a row, and a byte of its code as it shows, with spaces for tabs.
+@derive(Copy, Eq, Ord, Show)
+pub struct CodeAt { pub row: u64 = 0, pub byte: u64 = 0 }
+
+/// Selected code, `start` before `end`.
+@derive(Copy, Eq, Show)
+pub struct CodeRange { pub column: Column = .Both, pub start: CodeAt = CodeAt {}, pub end: CodeAt = CodeAt {} }
+
+/// What a selection grows by: a press makes it characters, a second one words, a third one lines.
+@derive(Copy, Eq)
+priv enum Grain { Character, Word, Line }
+
+/// What a selection extends from.
+@derive(Copy)
+priv struct CodeAnchor { column: Column, start: CodeAt, end: CodeAt, grain: Grain }
+
+/// The code of a row in a column as it shows. `None` where there is no line.
+pub fn Viewer.code(v: Viewer, row: u64, column: Column) -> Option<str> {
+    let .Some(line) = line_in(v, row, column) else { return .None }
+    .Some(if line.side == .Old { expand_tabs(v.old.line(line.line)) } else { expand_tabs(v.new.line(line.line)) })
+}
+
+/// The line that a row shows in a column. In one column a line of both texts is the new one's.
+priv fn line_in(v: Viewer, row: u64, column: Column) -> Option<LineAt> {
+    if row >= v.rows.len() { return .None }
+    let .Line(line) = v.rows[row] else { return .None }
+    let side = column.side() ?? (if line.new.is_some() { .New } else { .Old })
+    let .Some(at) = line.of(side) else { return .None }
+    .Some(LineAt { side, line: at })
+}
+
+/// Where the code of a column starts: the left of its first character.
+pub fn Viewer.code_left(v: Viewer, column: Column) -> f64 { v.column_rect(column).x + v.gutter_width() + PAD - v.scroll_x }
+
+/// Where a column shows code: what it draws is cut there.
+pub fn Viewer.code_area(v: Viewer, column: Column) -> layout.Rect {
+    let r = v.column_rect(column)
+    let gutter = std.num.min(v.gutter_width(), r.w)
+    layout.Rect { x: r.x + gutter, y: r.y, w: r.w - gutter, h: r.h }
+}
+
+/// The place in the code of a column nearest to a point: between the two characters it is nearest to. A row
+/// without a line counts as the end of the code above. `None` when the column has no code.
+pub fn Viewer.code_at(v: Viewer, column: Column, at: layout.Point) -> Option<CodeAt> {
+    if v.rows.len() == 0 { return .None }
+    let y = at.y - v.options.inset.top
+    let row = v.geometry.row_at(std.num.max(y, 0.0))
+    let .Some(text) = v.code(row, column) else { return code_near(v, column, row) }
+    let starts = wrapped_starts(v, text)
+    // Under its lines is still its last one.
+    let part = if y < 0.0 { 0 } else { std.num.min(((y - v.geometry.top(row)) / v.line_height).floor().to_u64(), starts.len() - 1) }
+    let end = if part + 1 < starts.len() { starts[part + 1] } else { text.len() }
+    let byte = byte_at(text[starts[part]..end], (at.x - v.code_left(column)) / v.column_width)
+    // A wrapped line's end is the next one's start: a place in this one is before its last character.
+    if part + 1 < starts.len() && starts[part] + byte == end && byte > 0 { byte = last_grapheme(text[starts[part]..end]) }
+    .Some(CodeAt { row, byte: starts[part] + byte })
+}
+
+/// The end of the code above a row without a line, else the start of the code below.
+priv fn code_near(v: Viewer, column: Column, row: u64) -> Option<CodeAt> {
+    let i = row
+    while i > 0 {
+        i -= 1
+        if v.code(i, column) is .Some(text) { return .Some(CodeAt { row: i, byte: text.len() }) }
+    }
+    for i in row..v.rows.len() { if line_in(v, i, column).is_some() { return .Some(CodeAt { row: i }) } }
+    .None
+}
+
+priv fn wrapped_starts(v: Viewer, text: str) -> Vec<u64> { if v.wrap is .Some(columns) { wrap_starts(text, columns) } else { [0] } }
+
+/// The byte of a line that `columns` from its start are nearest to.
+priv fn byte_at(text: view str, columns: f64) -> u64 {
+    let left = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.next_grapheme(text, at)
+        let width = columns_of(text[at..end]).to_f64()
+        if columns < left + width / 2.0 { return at }
+        left += width
+        at = end
+    }
+    text.len()
+}
+
+priv fn last_grapheme(text: view str) -> u64 {
+    let last: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        last = at
+        at = std.text.next_grapheme(text, at)
+    }
+    last
+}
+
+/// A press on the code of a column. `clicks` 1 puts the caret there, 2 selects the word, 3 the line; `extend`
+/// (shift) moves the end of the selection there instead. Returns whether the column has code.
+pub fn Viewer.press_code(mut v: Viewer, column: Column, at: layout.Point, clicks: u64 = 1, extend: bool = false) -> bool {
+    let .Some(to) = v.code_at(column, at) else { return false }
+    if extend && v.code_from is .Some(from) && from.column == column {
+        extend_code(mut v, to)
+    } else {
+        let grain: Grain = if clicks >= 3 { .Line } else if clicks == 2 { .Word } else { .Character }
+        let r = grown(v, column, to, grain)
+        v.code_from = .Some(CodeAnchor { column, start: r.start, end: r.end, grain })
+        v.code_selection = .Some(r)
+    }
+    v.selecting_code = true
+    true
+}
+
+/// The pointer is at `at` while it is pressed on code. Returns whether the selection changed.
+pub fn Viewer.drag_code(mut v: Viewer, at: layout.Point) -> bool {
+    if !v.selecting_code { return false }
+    let .Some(from) = v.code_from else { return false }
+    let .Some(to) = v.code_at(from.column, at) else { return false }
+    let was = v.code_selection
+    extend_code(mut v, to)
+    was != v.code_selection
+}
+
+priv fn extend_code(mut v: Viewer, to: CodeAt) {
+    let .Some(from) = v.code_from else { return }
+    let r = grown(v, from.column, to, from.grain)
+    v.code_selection = .Some(CodeRange { column: from.column, start: std.num.min(from.start, r.start), end: std.num.max(from.end, r.end) })
+}
+
+/// The word or the line at a place.
+priv fn grown(v: Viewer, column: Column, at: CodeAt, grain: Grain) -> CodeRange {
+    let r = CodeRange { column, start: at, end: at }
+    if grain == .Character { return r }
+    let text = v.code(at.row, column) ?? ""
+    let part = if grain == .Line { span(0, text.len()) } else { word_at(text, at.byte) }
+    r.start.byte = part.start
+    r.end.byte = part.end
+    r
+}
+
+/// The word around a byte: characters of its kind on both sides. At the end of a line its last word.
+priv fn word_at(text: str, byte: u64) -> Span {
+    let starts = words(text)
+    let i = starts.len()
+    while i > 0 {
+        i -= 1
+        if starts[i] <= byte && (starts[i] < text.len()) { return Span { start: starts[i], end: if i + 1 < starts.len() { starts[i + 1] } else { text.len() } } }
+    }
+    Span {}
+}
+
+/// Selects all code of a column.
+pub fn Viewer.select_all_code(mut v: Viewer, column: Column) {
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for i in 0..v.rows.len() {
+        if line_in(v, i, column).is_none() { continue }
+        if first.is_none() { first = .Some(i) }
+        last = i
+    }
+    let .Some(row) = first else { return }
+    let start = CodeAt { row }
+    let end = CodeAt { row: last, byte: (v.code(last, column) ?? "").len() }
+    v.code_from = .Some(CodeAnchor { column, start, end, grain: .Character })
+    v.code_selection = .Some(CodeRange { column, start, end })
+}
+
+pub fn Viewer.clear_code_selection(mut v: Viewer) {
+    v.code_selection = .None
+    v.code_from = .None
+    v.selecting_code = false
+}
+
+/// The selected code, for the clipboard. Empty when nothing is selected.
+pub fn Viewer.selected_code(v: Viewer) -> str {
+    let .Some(r) = v.code_selection else { return "" }
+    let out = ""
+    let first = true
+    for row in r.start.row..r.end.row + 1 {
+        let .Some(text) = v.code(row, r.column) else { continue }
+        if !first { out.push("\n") }
+        first = false
+        let part = selected_part(r, row, text.len())
+        out.push(text[part.start..part.end])
+    }
+    move out
+}
+
+/// The bytes of a row's code that are selected.
+priv fn selected_part(r: CodeRange, row: u64, len: u64) -> Span {
+    if row < r.start.row || row > r.end.row { return Span {} }
+    let start = if row == r.start.row { std.num.min(r.start.byte, len) } else { 0 }
+    Span { start, end: std.num.max(if row == r.end.row { std.num.min(r.end.byte, len) } else { len }, start) }
+}
+
+/// The boxes behind the selected code of `rows`, one for each wrapped line. A line whose end is selected
+/// has one character more, so that empty lines show too.
+pub fn Viewer.code_rects(v: Viewer, rows: Span) -> Vec<layout.Rect> {
+    let out: Vec<layout.Rect> = []
+    let .Some(r) = v.code_selection else { return move out }
+    if r.start == r.end { return move out }
+    let left = v.code_left(r.column)
+    for row in std.num.max(rows.start, r.start.row)..std.num.min(rows.end, r.end.row + 1) {
+        let .Some(text) = v.code(row, r.column) else { continue }
+        let part = selected_part(r, row, text.len())
+        let starts = wrapped_starts(v, text)
+        for i in 0..starts.len() {
+            let end = if i + 1 < starts.len() { starts[i + 1] } else { text.len() }
+            let from = std.num.clamp(part.start, starts[i], end)
+            let to = std.num.clamp(part.end, starts[i], end)
+            let broken = i + 1 == starts.len() && row < r.end.row
+            if from == to && !(broken && part.end >= starts[i]) { continue }
+            let width = columns_of(text[from..to]) + if broken { 1 } else { 0 }
+            let x = left + columns_of(text[starts[i]..from]).to_f64() * v.column_width
+            let y = v.options.inset.top + v.geometry.top(row) + i.to_f64() * v.line_height
+            out.push(layout.Rect { x, y, w: width.to_f64() * v.column_width, h: v.line_height })
+        }
+    }
+    move out
+}
+
+/// The ends of a selection by their lines, which stay when rows move.
+priv struct CodeKept { column: Column, ends: [LineAt; 4], bytes: [u64; 4], grain: Grain }
+
+priv fn code_lines(v: Viewer) -> Option<CodeKept> {
+    let .Some(r) = v.code_selection else { return .None }
+    let .Some(from) = v.code_from else { return .None }
+    let .Some(a) = line_in(v, r.start.row, r.column) else { return .None }
+    let .Some(b) = line_in(v, r.end.row, r.column) else { return .None }
+    let .Some(c) = line_in(v, from.start.row, r.column) else { return .None }
+    let .Some(d) = line_in(v, from.end.row, r.column) else { return .None }
+    .Some(CodeKept { column: r.column, ends: [a, b, c, d], bytes: [r.start.byte, r.end.byte, from.start.byte, from.end.byte], grain: from.grain })
+}
+
+/// Selects the same code in new rows, nothing when one of its ends does not show any more.
+priv fn keep_code(mut v: Viewer, move kept: Option<CodeKept>) {
+    v.clear_code_selection()
+    let .Some(k) = kept else { return }
+    if (k.column == .Both) != (v.options.layout == .Unified) { return }
+    let at: Vec<CodeAt> = []
+    for i in 0..4u64 {
+        let .Some(row) = row_of(v.rows, k.ends[i].side, k.ends[i].line) else { return }
+        at.push(CodeAt { row, byte: k.bytes[i] })
+    }
+    v.code_selection = .Some(CodeRange { column: k.column, start: at[0], end: at[1] })
+    v.code_from = .Some(CodeAnchor { column: k.column, start: at[2], end: at[3], grain: k.grain })
+}

@@ -1,0 +1,287 @@
+/// The core without a platform: declaring, routing, laying out and diffing.
+namespace native
+
+/// A stand-in for a host: carries out the changes on a plain tree and refuses impossible ones.
+priv struct Fake { kids: Map<u64, Vec<u64>>, kind: Map<u64, Kind>, parent: Map<u64, u64> }
+
+priv fn Fake.new() -> Fake {
+    let f = Fake { kids: Map.new(), kind: Map.new(), parent: Map.new() }
+    f.kids.insert(0, [])
+    move f
+}
+
+priv fn Fake.detach(mut f: Fake, id: u64) {
+    let p = f.parent.get(id) ?? 0
+    let left: Vec<u64> = [k for k in f.kids.get(p) ?? [] if k != id]
+    f.kids.insert(p, move left)
+}
+
+priv fn Fake.attach(mut f: Fake, id: u64, p: u64, after: u64) {
+    let out: Vec<u64> = []
+    if after == 0 { out.push(id) }
+    let found = after == 0
+    for k in f.kids.get(p) ?? [] {
+        out.push(k)
+        if k == after { out.push(id); found = true }
+    }
+    assert found
+    f.kids.insert(p, move out)
+    f.parent.insert(id, p)
+}
+
+priv fn Fake.drop_all(mut f: Fake, id: u64) {
+    for k in f.kids.get(id) ?? [] { f.drop_all(k) }
+    let _ = f.kids.remove(id)
+    let _ = f.kind.remove(id)
+    let _ = f.parent.remove(id)
+}
+
+priv fn Fake.apply(mut f: Fake, ops: Vec<Op>, nodes: Vec<Node>) {
+    for op in ops {
+        match op {
+            .Create { at, after } => {
+                let n = nodes[at]
+                assert !f.kind.contains(n.id)
+                assert f.kids.contains(n.parent)
+                f.kind.insert(n.id, n.kind)
+                f.kids.insert(n.id, [])
+                f.attach(n.id, n.parent, after)
+            }
+            .Remove { id } => {
+                assert f.kind.contains(id)
+                f.detach(id)
+                f.drop_all(id)
+            }
+            .Move { id, after } => {
+                let p = f.parent.get(id) ?? 0
+                f.detach(id)
+                f.attach(id, p, after)
+            }
+            .Frame { at } | .Look { at } | .Content { at } | .Wants { at } | .Access { at } | .Extent { at } => assert f.kind.contains(nodes[at].id)
+        }
+    }
+}
+
+/// The host's tree is the declared one, with siblings in the order of `z`.
+priv fn Fake.matches(f: Fake, nodes: Vec<Node>) -> bool {
+    if f.kind.len() != nodes.len() { return false }
+    let kids: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..nodes.len() {
+        let list = kids.remove(nodes[i].parent) ?? []
+        list.push(i)
+        kids.insert(nodes[i].parent, move list)
+    }
+    for p in kids.keys_view() {
+        let want = kids.get(p) ?? []
+        by_depth(mut want, nodes)
+        let ids: Vec<u64> = [nodes[i].id for i in want]
+        if ids != (f.kids.get(p) ?? []) { return false }
+    }
+    true
+}
+
+@overflow(wrap) priv fn next(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+priv fn random_tree(mut seed: u64) -> Vec<Node> {
+    let nodes: Vec<Node> = [Node { id: 1, parent: 0, owner: 0, kind: .View }]
+    let left: Vec<u64> = [i for i in 2..14u64]
+    while left.len() > 0 {
+        let pick = next(mut seed) % left.len()
+        let last = left.len() - 1
+        left.swap(pick, last)
+        let id = left.pop() ?? 0
+        if next(mut seed) % 4 == 0 { continue }
+        let parent = nodes[next(mut seed) % nodes.len()].id
+        let kind: Kind = if next(mut seed) % 5 == 0 { .Scroll } else { .View }
+        let z = if next(mut seed) % 6 == 0 { (next(mut seed) % 3).to_i32() - 1 } else { 0 }
+        nodes.push(Node { id, parent, owner: parent, kind, look: style.Look { z } })
+    }
+    move nodes
+}
+
+test "random changes leave the host with the declared tree" {
+    let seed: u64 = 7
+    let fake = Fake.new()
+    let old: Vec<Node> = []
+    for _ in 0..2000u64 {
+        let new = random_tree(mut seed)
+        fake.apply(diff(old, new), new)
+        assert fake.matches(new)
+        old = move new
+    }
+}
+
+priv enum Msg { Add, Name(str), Tick(bool), Remove(u64), Close, Up, Enter }
+priv struct App { n: u64 = 0, name: str = "", items: Vec<u64> = [], on: bool = false, open: bool = false, log: str = "" }
+
+priv fn draw_app(a: App, mut v: View<Msg>) {
+    v.view("page", style.new().fill().pad(10.0).gap(5.0).font_size(20.0)) { mut v =>
+        v.text("count", "Count: ${a.n}")
+        v.button("add", "Add", .Add, enabled: a.n < 3)
+        v.field("name", Field { text: a.name.clone(), hint: "Name" }, style.new().h(30.0)) { move t => Msg.Name(move t) }
+        v.checkbox("tick", "Tick", a.on) { on => Msg.Tick(on) }
+        v.view("list", style.new()) { mut v =>
+            for i in a.items {
+                v.pressable("item-$i", style.new().h(20.0), Msg.Remove(i)) { mut v => v.text("t", "Item $i") }
+            }
+            v.on_key("ArrowUp", .Up)
+        }
+        v.on_key("Enter", .Enter)
+        if a.open {
+            v.overlay("menu", Anchor { to: v.id_of("add"), gap: 4.0 }, style.new().size(100.0, 50.0), .Close) { mut v => v.text("m", "Menu") }
+        }
+    }
+}
+
+priv fn on_app(mut a: App, move msg: Msg, mut cx: Cx<Msg>) {
+    match move msg {
+        .Add => { a.n += 1; a.items.push(a.n) }
+        .Name(t) => if t.len() < 6 { a.name = move t }
+        .Tick(on) => { a.on = on; cx.title("Ticked") }
+        .Remove(i) => a.items = [x for x in a.items if x != i]
+        .Close => a.open = false
+        .Up => a.log = "up"
+        .Enter => { a.log = "enter"; cx.after(50.0, .Add) }
+    }
+}
+
+priv struct Run { app: App, scene: Scene, fake: Fake, later: Vec<Later<Msg>> }
+
+priv fn start(move app: App) -> Run needs { Gauge } {
+    let r = Run { app: move app, scene: Scene.new(Env { width: 400.0, height: 300.0 }), fake: Fake.new(), later: [] }
+    let ops = r.scene.render(r.app, draw_app)
+    r.fake.apply(ops, r.scene.nodes)
+    move r
+}
+
+priv fn Run.send(mut r: Run, path: [str], move input: Input) -> Update needs { Gauge } {
+    let u = r.scene.send(Event { id: id(path), input: move input }, mut r.app, draw_app, on_app, mut r.later)
+    r.fake.apply(u.ops, r.scene.nodes)
+    assert r.fake.matches(r.scene.nodes)
+    move u
+}
+
+test "a press reaches the app and changes only what differs" {
+    provide { Gauge.Estimate } {
+        let r = start(App {})
+        let u = r.send(["page", "add"], .Press {})
+        assert r.app.n == 1
+        let made: u64 = 0
+        let texts: u64 = 0
+        for op in u.ops { if op is .Create { .. } { made += 1 }; if op is .Content { .. } { texts += 1 } }
+        // The new item and its text; the changed count and the new text.
+        assert made == 2
+        assert texts == 2
+    }
+}
+
+test "a disabled button sends nothing" {
+    provide { Gauge.Estimate } {
+        let r = start(App { n: 3 })
+        let u = r.send(["page", "add"], .Press {})
+        assert r.app.n == 3
+        assert u.ops.len() == 0
+    }
+}
+
+test "an accepted edit is not echoed and a refused one is put right" {
+    provide { Gauge.Estimate } {
+        let r = start(App {})
+        assert r.send(["page", "name"], .Text("Ada")).ops.len() == 0
+        assert r.app.name == "Ada"
+        let u = r.send(["page", "name"], .Text("Ada Lovelace"))
+        assert r.app.name == "Ada"
+        assert u.ops.len() == 1
+        assert u.ops[0] is .Content { .. }
+    }
+}
+
+test "keys go outwards until something takes them" {
+    provide { Gauge.Estimate } {
+        let r = start(App { items: [1, 2] })
+        let _ = r.send(["page", "list", "item-1"], .Key(Key { key: "ArrowUp" }))
+        assert r.app.log == "up"
+        let _ = r.send(["page", "list", "item-1"], .Key(Key { key: "Enter" }))
+        assert r.app.log == "enter"
+        assert r.later.len() == 1
+        assert r.later[0].at == 50.0
+        // A key pressed elsewhere does not reach the list.
+        r.app.log = ""
+        let _ = r.send(["page", "name"], .Key(Key { key: "ArrowUp" }))
+        assert r.app.log == ""
+    }
+}
+
+test "commands come back with the update" {
+    provide { Gauge.Estimate } {
+        let r = start(App {})
+        let u = r.send(["page", "tick"], .Toggle(true))
+        assert u.commands.len() == 1
+        assert u.commands[0] is .Title(t) && t == "Ticked"
+    }
+}
+
+test "text takes its style from the container" {
+    provide { Gauge.Estimate } {
+        let r = start(App {})
+        let i = r.scene.find(id(["page", "count"])) ?? 0
+        assert r.scene.nodes[i].content is .Text(t) && t.spans[0].style.size == 20.0
+        // Nine letters, half as wide as high.
+        assert r.scene.nodes[i].frame.h == 25.0
+        assert r.scene.nodes[i].frame.x == 10.0
+    }
+}
+
+test "an overlay hangs under its anchor and closes from outside" {
+    provide { Gauge.Estimate } {
+        let r = start(App { open: true })
+        let i = r.scene.find(id(["page", "menu"])) ?? 0
+        let b = r.scene.mem.bounds_of(id(["page", "add"])) ?? layout.Rect {}
+        assert r.scene.nodes[i].parent == 0
+        assert r.scene.nodes[i].frame.y == b.y + b.h + 4.0
+        assert r.scene.nodes[i].frame.w == 100.0
+        let _ = r.send(["page", "menu"], .Dismiss)
+        assert !r.app.open
+        assert r.scene.find(id(["page", "menu"])).is_none()
+    }
+}
+
+test "an overlay without room below goes above" {
+    let on = layout.Rect { x: 350.0, y: 250.0, w: 40.0, h: 20.0 }
+    let at = anchor_at(Anchor { gap: 4.0 }, on, layout.Rect { w: 100.0, h: 100.0 }, layout.Size { w: 400.0, h: 300.0 })
+    assert at.y == 146.0
+    assert at.x == 292.0
+}
+
+test "hover is remembered while the node lives" {
+    provide { Gauge.Estimate } {
+        let r = start(App { items: [1] })
+        let item = id(["page", "list", "item-1"])
+        let _ = r.send(["page", "list", "item-1"], .Hover(true))
+        assert r.scene.mem.state(item).hovered
+        let _ = r.send(["page", "list", "item-1"], .Press {})
+        assert r.app.items.len() == 0
+        assert !r.scene.mem.state(item).hovered
+    }
+}
+
+test "events for nodes that are gone do nothing" {
+    provide { Gauge.Estimate } {
+        let r = start(App {})
+        assert r.send(["nowhere"], .Press {}).ops.len() == 0
+        assert r.app.n == 0
+    }
+}
+
+test "the buffer starts with the version and ends with zero" {
+    provide { Gauge.Estimate } {
+        let r = start(App {})
+        let b = encode(diff([], r.scene.nodes), r.scene.nodes, [.Title("Hi")])
+        let v = b.view_of()
+        assert v[0].to_u32() == WIRE_VERSION
+        assert v[v.len() - 1] == 0
+    }
+}

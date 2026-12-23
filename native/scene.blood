@@ -1,0 +1,329 @@
+/// The scene keeps the declared tree between updates: it routes events through `draw` and `on`,
+/// lays the tree out and works out what the platform has to change.
+namespace native
+
+/// Stands for a width or height that is not known yet.
+pub const UNKNOWN: f64 = -1.0
+
+/// Sizes what a host draws itself. `blob` is `content` as `encode_content` gives it. A known
+/// width or height is given, an unknown one is `UNKNOWN`. A `room_w` of `1e9` means any width.
+pub service Gauge {
+    fn size(content: Content, blob: [u8], w: f64, h: f64, room_w: f64) -> layout.LeafSize;
+}
+
+/// A remembered size. `key` is a hash of the content and the room it was given.
+@derive(Copy) priv struct Slot { key: u64 = 0, size: layout.LeafSize = layout.LeafSize {} }
+
+/// Sizes asked for before, so text that stays the same is not measured again. The table has a
+/// fixed number of places and a new entry takes the place of an old one.
+pub struct Sizes { priv slots: Vec<std.cell.Cell<Slot>> }
+
+priv const SLOTS: u64 = 4096
+
+priv fn Sizes.new() -> Sizes { Sizes { slots: [std.cell.Cell.new(Slot {}) for _ in 0..SLOTS] } }
+
+/// Sizes leaves through the platform's `Gauge`.
+priv layer Measured(nodes: view Vec<Node>, sizes: view Sizes): layout.Measure needs { Gauge } {
+    fn leaf(at: u64, known_w: Option<f64>, known_h: Option<f64>, room_w: layout.Space, room_h: layout.Space) -> layout.LeafSize {
+        let n = nodes[at]
+        if n.content is .Canvas { .. } || n.content is .None { return layout.LeafSize { w: known_w ?? 0.0, h: known_h ?? 0.0 } }
+        let w = known_w ?? UNKNOWN
+        let h = known_h ?? UNKNOWN
+        let room = match room_w { .Definite(x) => x, .MinContent => 0.0, .MaxContent => 1.0e9 }
+        let blob = encode_content(n.content)
+        let key = mix(mix(mix(std.hash.wyhash(blob.view_of(), 0), w.to_bits()), h.to_bits()), room.to_bits())
+        let slot = key % SLOTS
+        let had = sizes.slots[slot].get()
+        if had.key == key { return had.size }
+        let size = Gauge.size(n.content, blob.view_of(), w, h, room)
+        sizes.slots[slot].set(Slot { key, size })
+        size
+    }
+}
+
+@overflow(wrap) priv fn mix(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * 0x9e3779b97f4a7c15
+    y ^ (y >> 29)
+}
+
+/// Sizes without a platform, for tests and tools: a letter is half as wide as the text is high
+/// and a line 1.25 times as high. Breaks lines at spaces.
+pub layer Gauge.Estimate: Gauge {
+    fn size(content: Content, blob: [u8], w: f64, h: f64, room_w: f64) -> layout.LeafSize {
+        let own = match content {
+            .Text(t) => fixed_text(t, if w == UNKNOWN { room_w } else { w })
+            .Control(k) => match k.kind {
+                .Button => layout.LeafSize { w: k.label.len().to_f64() * 8.0 + 24.0, h: 32.0, baseline: 21.0 }
+                .Checkbox => layout.LeafSize { w: k.label.len().to_f64() * 8.0 + 24.0, h: 20.0, baseline: 15.0 }
+                .Switch => layout.LeafSize { w: 44.0, h: 24.0, baseline: 24.0 }
+                .Slider | .Progress => layout.LeafSize { w: 120.0, h: 20.0, baseline: 20.0 }
+                .Spinner => layout.LeafSize { w: 16.0, h: 16.0, baseline: 16.0 }
+            }
+            .Field(f) => {
+                let size = if f.style.size > 0.0 { f.style.size } else { 14.0 }
+                layout.LeafSize { w: 160.0, h: size * 1.25, baseline: size }
+            }
+            _ => layout.LeafSize {}
+        }
+        layout.LeafSize { w: if w == UNKNOWN { own.w } else { w }, h: if h == UNKNOWN { own.h } else { h }, baseline: own.baseline }
+    }
+}
+
+priv fn fixed_text(t: Text, limit: f64) -> layout.LeafSize {
+    let size = 14.0
+    if t.spans.len() > 0 && t.spans[0].style.size > 0.0 { size = t.spans[0].style.size }
+    let line = size * 1.25
+    let glyph = size * 0.5
+    let widest: f64 = 0.0
+    let lines: u64 = 1
+    let x: f64 = 0.0
+    let word: f64 = 0.0
+    for s in t.spans {
+        for i in 0..s.text.len() {
+            let c = s.text.byte(i)
+            // Count characters, not the bytes that continue one.
+            if c >= 0x80 && c < 0xc0 { continue }
+            if c == '\n' {
+                lines += 1
+                x = 0.0
+                word = 0.0
+                continue
+            }
+            x += glyph
+            if c == ' ' { word = 0.0; continue }
+            word += glyph
+            if t.wrap && x > limit && x > word { lines += 1; x = word }
+            if x > widest { widest = x }
+        }
+    }
+    if t.lines > 0 && lines > t.lines.to_u64() { lines = t.lines.to_u64() }
+    layout.LeafSize { w: widest, h: line * lines.to_f64(), baseline: size }
+}
+
+pub struct Scene {
+    pub nodes: Vec<Node>
+    pub mem: Memory
+    priv sizes: Sizes
+}
+
+/// What one update leads to.
+pub struct Update { pub ops: Vec<Op>, pub commands: Vec<Command>, pub quit: bool = false }
+
+pub fn Scene.new(env: Env = Env {}) -> Scene {
+    let mem = Memory.new()
+    mem.env = env
+    Scene { nodes: [], mem: move mem, sizes: Sizes.new() }
+}
+
+/// The node with this id, or `.None` if it is not declared.
+pub fn Scene.find(s: Scene, id: u64) -> Option<u64> {
+    for i in 0..s.nodes.len() { if s.nodes[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn points(l: layout.Length, of: f64) -> f64 { match l { .Px(x) => x, .Percent(p) => p * of, .Auto => 0.0 } }
+
+priv fn sides(e: layout.Edges, of: f64) -> Sides {
+    Sides { top: points(e.top, of), right: points(e.right, of), bottom: points(e.bottom, of), left: points(e.left, of) }
+}
+
+/// Lays out the page and then each overlay, which may be tied to anything laid out before it.
+priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>) needs { Gauge } {
+    let env = s.mem.env
+    let window = layout.Size { w: env.width, h: env.height }
+    let seen: Map<u64, layout.Rect> = Map.new()
+    // Overlays are declared among the nodes of the page. Give each its own list.
+    let layer_of: Vec<u64> = [0 for _ in nodes]
+    let layers: Vec<Vec<u64>> = [[]]
+    let index: Map<u64, u64> = Map.new()
+    for i in 0..nodes.len() {
+        index.insert(nodes[i].id, i)
+        if nodes[i].parent == 0 && i > 0 {
+            layer_of[i] = layers.len()
+            layers.push([i])
+        } else {
+            let l = if i == 0 { 0 } else { layer_of[index.get(nodes[i].parent) ?? 0] }
+            layer_of[i] = l
+            layers[l].push(i)
+        }
+    }
+    for l in 0..layers.len() {
+        let part = std.mem.take(mut layers[l])
+        let top = part[0]
+        let anchor = nodes[top].anchor
+        let on = match anchor {
+            .Some(a) => if a.at_point || a.to == 0 { layout.Rect { x: a.point.x, y: a.point.y } } else { seen.get(a.to) ?? layout.Rect {} }
+            .None => layout.Rect {}
+        }
+        // The solver wants its items in one list with indexes into that list.
+        let local: Map<u64, u64> = Map.new()
+        let items: Vec<layout.Item> = []
+        // Only an overlay gets the extra first item that stands for the window.
+        let kept: Vec<Node> = if anchor.is_some() { [Node { id: 0, parent: 0, owner: 0, kind: .View }] } else { [] }
+        for k in 0..part.len() {
+            let i = part[k]
+            local.insert(nodes[i].id, k)
+            let n = std.mem.replace(mut nodes[i], Node { id: 0, parent: 0, owner: 0, kind: .View })
+            let leaf = match n.kind { .View | .Scroll => false, _ => true }
+            items.push(layout.Item { parent: local.get(n.parent) ?? 0, style: std.mem.replace(mut n.box, layout.Style {}), leaf })
+            kept.push(move n)
+        }
+        if anchor is .Some(a) {
+            // The solver stretches its first item to the whole room, so an overlay goes inside one.
+            items = under_window(move items)
+            if a.match_width && items[1].style.min_width is .Auto { items[1].style.min_width = .Px(on.w) }
+        }
+        let placed = provide { Measured(kept, s.sizes) } { layout.solve(items, window) }
+        let skip: u64 = if anchor.is_some() { 1 } else { 0 }
+        if anchor is .Some(a) && !(a.side == .Center && a.to == 0 && !a.at_point && fills(items[1].style)) {
+            let at = anchor_at(a, on, placed[1].frame, window)
+            placed[1].frame.x = at.x
+            placed[1].frame.y = at.y
+        }
+        for k in skip..kept.len() {
+            let i = part[k - skip]
+            let n = std.mem.replace(mut kept[k], Node { id: 0, parent: 0, owner: 0, kind: .View })
+            n.box = std.mem.replace(mut items[k].style, layout.Style {})
+            n.frame = snap(placed[k].frame, env.scale)
+            n.extent = placed[k].content
+            let of = if k == skip { window.w } else { placed[items[k].parent].frame.w }
+            n.border = sides(n.box.border, of)
+            n.pad = sides(n.box.padding, of)
+            // Where it stands in the window, for anchors and for components.
+            let from = if n.parent == 0 { layout.Rect {} } else { seen.get(n.parent) ?? layout.Rect {} }
+            let off = s.mem.scroll(n.parent)
+            seen.insert(n.id, layout.Rect { x: from.x + n.frame.x - off.x, y: from.y + n.frame.y - off.y, w: n.frame.w, h: n.frame.h })
+            nodes[i] = move n
+        }
+    }
+    s.mem.bounds = move seen
+}
+
+priv fn fills(s: layout.Style) -> bool { s.width is .Percent(_) && s.height is .Percent(_) }
+
+priv fn under_window(move items: Vec<layout.Item>) -> Vec<layout.Item> {
+    let out: Vec<layout.Item> = [layout.Item { style: layout.Style { align_items: .Start } }]
+    let first = true
+    for item in move items {
+        let it = move item
+        it.parent = if first { 0 } else { it.parent + 1 }
+        first = false
+        out.push(move it)
+    }
+    move out
+}
+
+/// Puts edges on whole pixels, so that lines stay sharp and neighbours touch.
+priv fn snap(r: layout.Rect, scale: f64) -> layout.Rect {
+    let x = (r.x * scale).round() / scale
+    let y = (r.y * scale).round() / scale
+    layout.Rect { x, y, w: ((r.x + r.w) * scale).round() / scale - x, h: ((r.y + r.h) * scale).round() / scale - y }
+}
+
+/// Places an overlay of the size of `own` next to `on`: on the wanted side, on the other one if
+/// there is more room, and moved along the edge until it fits.
+priv fn anchor_at(a: Anchor, on: layout.Rect, own: layout.Rect, window: layout.Size) -> layout.Point {
+    if a.side == .Center {
+        let w = if a.to == 0 { layout.Rect { w: window.w, h: window.h } } else { on }
+        return layout.Point { x: w.x + (w.w - own.w) / 2.0, y: w.y + (w.h - own.h) / 2.0 }
+    }
+    let above = on.y - a.gap - a.margin
+    let below = window.h - on.y - on.h - a.gap - a.margin
+    let before = on.x - a.gap - a.margin
+    let behind = window.w - on.x - on.w - a.gap - a.margin
+    let side = match a.side {
+        .Top => if above < own.h && below > above { Side.Bottom } else { Side.Top }
+        .Bottom => if below < own.h && above > below { Side.Top } else { Side.Bottom }
+        .Left => if before < own.w && behind > before { Side.Right } else { Side.Left }
+        .Right => if behind < own.w && before > behind { Side.Left } else { Side.Right }
+        .Center => Side.Center
+    }
+    let along_x = match a.align { .Start => on.x, .Center => on.x + (on.w - own.w) / 2.0, .End => on.x + on.w - own.w }
+    let along_y = match a.align { .Start => on.y, .Center => on.y + (on.h - own.h) / 2.0, .End => on.y + on.h - own.h }
+    match side {
+        .Top => layout.Point { x: within(along_x, own.w, window.w, a.margin), y: on.y - a.gap - own.h }
+        .Bottom | .Center => layout.Point { x: within(along_x, own.w, window.w, a.margin), y: on.y + on.h + a.gap }
+        .Left => layout.Point { x: on.x - a.gap - own.w, y: within(along_y, own.h, window.h, a.margin) }
+        .Right => layout.Point { x: on.x + on.w + a.gap, y: within(along_y, own.h, window.h, a.margin) }
+    }
+}
+
+priv fn within(x: f64, size: f64, room: f64, margin: f64) -> f64 {
+    let y = x
+    if y + size > room - margin { y = room - margin - size }
+    if y < margin { margin } else { y }
+}
+
+/// Declares the nodes for `state` and returns what has to change natively.
+pub fn Scene.render<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View<Msg>) -> ()) -> Vec<Op> needs { Gauge } {
+    s.mem.wants_frame = false
+    s.mem.wake_at = .None
+    let v = View.new<Msg>(std.mem.replace(mut s.mem, Memory.new()), .None, [])
+    draw(state, mut v)
+    let (nodes, mem, _) = View.finish(move v)
+    s.mem = move mem
+    let live: Set<u64> = Set.new()
+    for n in nodes { let _ = live.insert(n.id) }
+    s.mem.forget(live)
+    s.place(mut nodes)
+    let ops = diff(s.nodes, nodes)
+    s.nodes = move nodes
+    move ops
+}
+
+/// Records what the user already changed on screen. The next diff then corrects the view if the
+/// app turned the edit down, and leaves it (and the text cursor) alone if the app accepted it.
+priv fn Scene.mirror(mut s: Scene, event: Event) {
+    let .Some(i) = s.find(event.id) else { return }
+    let was = std.mem.replace(mut s.nodes[i].content, .None)
+    s.nodes[i].content = match move was {
+        .Field(f) => {
+            let g = move f
+            if event.input is .Text(next) { g.text = next.clone() }
+            .Field(move g)
+        }
+        .Control(c) => {
+            let g = move c
+            if event.input is .Toggle(on) { g.value = if on { 1.0 } else { 0.0 } }
+            if event.input is .Number(x) { g.value = x }
+            .Control(move g)
+        }
+        other => move other
+    }
+}
+
+/// Routes one event: the node it belongs to sends messages, `on` updates the state for each, and
+/// the result is what has to change natively. An event for a node that is gone does nothing.
+pub fn Scene.send<S, Msg: Storable>(
+    mut s: Scene, move event: Event, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
+    mut later: Vec<Later<Msg>>,
+) -> Update needs { Gauge } {
+    s.mem.note(event)
+    s.mirror(event)
+    let path: Vec<u64> = []
+    let at = s.find(event.id)
+    while at is .Some(i) {
+        path.push(s.nodes[i].id)
+        at = if s.nodes[i].owner == 0 { .None } else { s.find(s.nodes[i].owner) }
+    }
+    let v = View.new<Msg>(std.mem.replace(mut s.mem, Memory.new()), .Some(move event), move path)
+    draw(state, mut v)
+    let (_, mem, sent) = View.finish(move v)
+    s.mem = move mem
+    s.deliver(move sent, mut state, draw, on, mut later)
+}
+
+/// Hands messages to `on` and draws the result.
+pub fn Scene.deliver<S, Msg: Storable>(
+    mut s: Scene, move sent: Vec<Msg>, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
+    mut later: Vec<Later<Msg>>,
+) -> Update needs { Gauge } {
+    let cx = Cx.new<Msg>(s.mem.env)
+    for msg in move sent { on(mut state, move msg, mut cx) }
+    let ops = s.render(state, draw)
+    let Cx { commands, later: more, .. } = move cx
+    for l in move more { later.push(move l) }
+    let quit = false
+    for c in commands { if c is .Quit { quit = true } }
+    Update { ops: move ops, commands: move commands, quit }
+}

@@ -1,0 +1,309 @@
+/// The bytes a host reads: one buffer for each update, little-endian. `host/bn_wire.h` decodes the
+/// same layout, so change both together.
+namespace native
+
+/// Goes up with every change to the format. A host refuses a buffer of another version.
+pub const WIRE_VERSION: u32 = 2
+
+priv struct Out { b: std.bytes.Bytes }
+
+priv fn Out.u8(mut o: Out, x: u8) { o.b.push_byte(x) }
+priv fn Out.flag(mut o: Out, x: bool) { o.b.push_byte(if x { 1 } else { 0 }) }
+priv fn Out.u16(mut o: Out, x: u16) { o.b.push_u16_le(x) }
+priv fn Out.u32(mut o: Out, x: u32) { o.b.push_u32_le(x) }
+priv fn Out.u64(mut o: Out, x: u64) { o.b.push_u64_le(x) }
+priv fn Out.f32(mut o: Out, x: f64) { o.b.push_u32_le(x.to_f32().to_bits()) }
+priv fn Out.f64(mut o: Out, x: f64) { o.b.push_u64_le(x.to_bits()) }
+priv fn Out.color(mut o: Out, c: style.Color) { o.b.push_u32_le(c.rgba) }
+priv fn Out.text(mut o: Out, s: str) {
+    o.b.push_u32_le(s.len().to_u32())
+    o.b.push_str(s)
+}
+
+priv fn kind_code(k: Kind) -> u8 {
+    match k { .View => 0, .Text => 1, .Image => 2, .Scroll => 3, .Input => 4, .Canvas => 5, .Control => 6 }
+}
+priv fn border_code(b: style.BorderStyle) -> u8 { match b { .Solid => 0, .Dashed => 1, .Dotted => 2, .None => 3 } }
+priv fn cursor_code(x: style.Cursor) -> u8 {
+    match x {
+        .Auto => 0, .Default => 1, .Pointer => 2, .Text => 3, .Move => 4, .Grab => 5,
+        .Grabbing => 6, .NotAllowed => 7, .Wait => 8, .Progress => 9, .Crosshair => 10,
+        .Help => 11, .ResizeX => 12, .ResizeY => 13, .ResizeNwse => 14, .ResizeNesw => 15,
+        .ColResize => 16, .RowResize => 17, .ZoomIn => 18, .ZoomOut => 19, .None => 20
+    }
+}
+priv fn role_code(x: Role) -> u8 {
+    match x {
+        .None => 0, .Button => 1, .Link => 2, .Checkbox => 3, .Switch => 4, .Radio => 5,
+        .RadioGroup => 6, .Slider => 7, .Progress => 8, .TextField => 9, .Image => 10,
+        .Heading => 11, .List => 12, .ListItem => 13, .Listbox => 14, .Option => 15,
+        .Combobox => 16, .Menu => 17, .MenuBar => 18, .MenuItem => 19, .MenuItemCheckbox => 20,
+        .MenuItemRadio => 21, .Tab => 22, .TabList => 23, .TabPanel => 24, .Dialog => 25,
+        .AlertDialog => 26, .Tooltip => 27, .Status => 28, .Alert => 29, .Table => 30, .Row => 31,
+        .Cell => 32, .ColumnHeader => 33, .RowHeader => 34, .Grid => 35, .Tree => 36,
+        .TreeItem => 37, .Toolbar => 38, .Separator => 39, .Group => 40, .Region => 41,
+        .Navigation => 42, .Search => 43, .Form => 44, .Document => 45, .Code => 46,
+        .Figure => 47
+    }
+}
+priv fn blend_code(x: draw.Blend) -> u8 {
+    match x {
+        .SourceOver => 0, .SourceIn => 1, .SourceOut => 2, .SourceAtop => 3,
+        .DestinationOver => 4, .DestinationIn => 5, .DestinationOut => 6, .DestinationAtop => 7,
+        .Lighter => 8, .Copy => 9, .Xor => 10, .Multiply => 11, .Screen => 12, .Overlay => 13,
+        .Darken => 14, .Lighten => 15, .ColorDodge => 16, .ColorBurn => 17, .HardLight => 18,
+        .SoftLight => 19, .Difference => 20, .Exclusion => 21, .Hue => 22, .Saturation => 23,
+        .Color => 24, .Luminosity => 25
+    }
+}
+
+// Groups of a look, present if their bit is set, in this order.
+priv const LOOK_BG: u32 = 1
+priv const LOOK_GRADIENTS: u32 = 2
+priv const LOOK_RADIUS: u32 = 4
+priv const LOOK_BORDER: u32 = 8
+priv const LOOK_SHADOWS: u32 = 16
+priv const LOOK_OUTLINE: u32 = 32
+priv const LOOK_OPACITY: u32 = 64
+priv const LOOK_CLIP: u32 = 128
+priv const LOOK_TRANSFORM: u32 = 256
+priv const LOOK_BLUR: u32 = 512
+priv const LOOK_CURSOR: u32 = 1024
+priv const LOOK_HIDDEN: u32 = 2048
+priv const LOOK_INERT: u32 = 4096
+priv const LOOK_TRANSITION: u32 = 8192
+
+priv fn Out.stops(mut o: Out, stops: Vec<style.Stop>) {
+    o.u16(stops.len().to_u16())
+    for s in stops { o.color(s.color); o.f32(s.at) }
+}
+
+priv fn Out.gradient(mut o: Out, g: style.Gradient) {
+    match g.kind {
+        .Linear { angle } => { o.u8(0); o.f32(angle); o.f32(0.0); o.f32(0.0) }
+        .Radial { x, y, circle } => { o.u8(1); o.f32(if circle { 1.0 } else { 0.0 }); o.f32(x); o.f32(y) }
+        .Conic { x, y, from } => { o.u8(2); o.f32(from); o.f32(x); o.f32(y) }
+    }
+    o.flag(g.repeating)
+    o.stops(g.stops)
+}
+
+priv fn Out.look(mut o: Out, l: style.Look, border: Sides) {
+    let plain = style.Look {}
+    let f: u32 = 0
+    if !l.bg.is_clear() { f |= LOOK_BG }
+    if l.gradients.len() > 0 { f |= LOOK_GRADIENTS }
+    if l.radius != plain.radius { f |= LOOK_RADIUS }
+    if border != (Sides {}) { f |= LOOK_BORDER }
+    if l.shadows.len() > 0 { f |= LOOK_SHADOWS }
+    if l.outline.width > 0.0 { f |= LOOK_OUTLINE }
+    if l.opacity != 1.0 { f |= LOOK_OPACITY }
+    if l.clip { f |= LOOK_CLIP }
+    if l.transform != plain.transform { f |= LOOK_TRANSFORM }
+    if l.blur > 0.0 { f |= LOOK_BLUR }
+    if l.cursor != .Auto { f |= LOOK_CURSOR }
+    if l.hidden { f |= LOOK_HIDDEN }
+    if l.inert { f |= LOOK_INERT }
+    if l.transition.is_some() { f |= LOOK_TRANSITION }
+    o.u32(f)
+    if f & LOOK_BG != 0 { o.color(l.bg) }
+    if f & LOOK_GRADIENTS != 0 {
+        o.u16(l.gradients.len().to_u16())
+        for g in l.gradients { o.gradient(g) }
+    }
+    if f & LOOK_RADIUS != 0 { o.f32(l.radius.tl); o.f32(l.radius.tr); o.f32(l.radius.br); o.f32(l.radius.bl) }
+    if f & LOOK_BORDER != 0 {
+        o.u8(border_code(l.border_style))
+        o.f32(border.top); o.f32(border.right); o.f32(border.bottom); o.f32(border.left)
+        o.color(l.border_top); o.color(l.border_right); o.color(l.border_bottom); o.color(l.border_left)
+    }
+    if f & LOOK_SHADOWS != 0 {
+        o.u16(l.shadows.len().to_u16())
+        for s in l.shadows { o.f32(s.x); o.f32(s.y); o.f32(s.blur); o.f32(s.spread); o.color(s.color); o.flag(s.inset) }
+    }
+    if f & LOOK_OUTLINE != 0 { o.u8(border_code(l.outline.style)); o.f32(l.outline.width); o.f32(l.outline.offset); o.color(l.outline.color) }
+    if f & LOOK_OPACITY != 0 { o.f32(l.opacity) }
+    if f & LOOK_TRANSFORM != 0 {
+        let t = l.transform
+        o.f32(t.x); o.f32(t.y); o.f32(t.scale_x); o.f32(t.scale_y); o.f32(t.rotate)
+        o.f32(t.skew_x); o.f32(t.skew_y); o.f32(t.origin_x); o.f32(t.origin_y)
+    }
+    if f & LOOK_BLUR != 0 { o.f32(l.blur) }
+    if f & LOOK_CURSOR != 0 { o.u8(cursor_code(l.cursor)) }
+    if l.transition is .Some(t) {
+        o.f32(t.ms); o.f32(t.delay); o.u32(t.props)
+        o.f32(t.easing.x1); o.f32(t.easing.y1); o.f32(t.easing.x2); o.f32(t.easing.y2)
+    }
+}
+
+priv fn Out.text_style(mut o: Out, t: style.TextStyle) {
+    o.color(t.color); o.f32(t.size); o.u16(t.weight.to_u16()); o.flag(t.italic)
+    o.f32(t.line_height); o.f32(t.spacing)
+    o.u8(match t.decoration { .None => 0, .Underline => 1, .Strike => 2, .Both => 3 })
+    o.u8(match t.case { .None => 0, .Upper => 1, .Lower => 2, .Capitalize => 3 })
+    o.color(t.bg); o.text(t.family)
+}
+
+priv fn Out.content(mut o: Out, c: Content) {
+    match c {
+        .None => {}
+        .Text(t) => {
+            o.u8(match t.align { .Start => 0, .Center => 1, .End => 2, .Justify => 3 })
+            o.u32(t.lines); o.flag(t.selectable); o.flag(t.wrap)
+            o.u32(t.spans.len().to_u32())
+            for s in t.spans { o.text(s.text); o.text(s.link); o.text_style(s.style) }
+        }
+        .Image(i) => {
+            o.u8(match i.fit { .Contain => 0, .Cover => 1, .Fill => 2, .None => 3, .ScaleDown => 4 })
+            o.color(i.tint); o.f32(i.density); o.text(i.uri)
+        }
+        .Field(i) => {
+            o.u8(match i.purpose { .Text => 0, .Password => 1, .Email => 2, .Number => 3, .Phone => 4, .Url => 5, .Search => 6 })
+            o.u8(match i.style.align { .Start => 0, .Center => 1, .End => 2, .Justify => 3 })
+            o.flag(i.multiline); o.flag(i.read_only); o.u32(i.max_len)
+            o.color(i.hint_color); o.text_style(i.style); o.text(i.hint); o.text(i.text)
+        }
+        .Control(k) => {
+            o.u8(match k.kind { .Button => 0, .Checkbox => 1, .Switch => 2, .Slider => 3, .Progress => 4, .Spinner => 5 })
+            o.f64(k.value); o.f64(k.lo); o.f64(k.hi); o.text(k.label)
+        }
+        .Scroll(a) => { o.flag(a.x); o.flag(a.y); o.flag(a.bars) }
+        .Canvas { drawing, .. } => o.drawing(drawing)
+    }
+}
+
+priv fn Out.rect(mut o: Out, r: layout.Rect) { o.f32(r.x); o.f32(r.y); o.f32(r.w); o.f32(r.h) }
+
+priv fn Out.paint(mut o: Out, p: draw.Paint) {
+    match p {
+        .Color(c) => { o.u8(0); o.color(c) }
+        .Linear { x0, y0, x1, y1, stops } => { o.u8(1); o.f32(x0); o.f32(y0); o.f32(x1); o.f32(y1); o.stops(stops) }
+        .Radial { x0, y0, r0, x1, y1, r1, stops } => { o.u8(2); o.f32(x0); o.f32(y0); o.f32(r0); o.f32(x1); o.f32(y1); o.f32(r1); o.stops(stops) }
+        .Conic { angle, x, y, stops } => { o.u8(3); o.f32(angle); o.f32(x); o.f32(y); o.stops(stops) }
+    }
+}
+
+priv fn rule(r: draw.FillRule) -> u8 { match r { .NonZero => 0, .EvenOdd => 1 } }
+
+/// Operations are numbered from 1 in the order of `draw.Op`, with those on paths from 40.
+priv fn Out.drawing(mut o: Out, d: draw.Drawing) {
+    o.u32(d.ops.len().to_u32())
+    for op in d.ops {
+        match op {
+            .Save => o.u8(1)
+            .Restore => o.u8(2)
+            .Translate { x, y } => { o.u8(3); o.f32(x); o.f32(y) }
+            .Scale { x, y } => { o.u8(4); o.f32(x); o.f32(y) }
+            .Rotate(a) => { o.u8(5); o.f32(a) }
+            .Transform(m) => { o.u8(6); o.f32(m.a); o.f32(m.b); o.f32(m.c); o.f32(m.d); o.f32(m.e); o.f32(m.f) }
+            .Begin => o.u8(7)
+            .Path(p) => o.path(p)
+            .Fill(r) => { o.u8(8); o.u8(rule(r)) }
+            .Stroke => o.u8(9)
+            .Clip(r) => { o.u8(10); o.u8(rule(r)) }
+            .FillRect(r) => { o.u8(11); o.rect(r) }
+            .StrokeRect(r) => { o.u8(12); o.rect(r) }
+            .ClearRect(r) => { o.u8(13); o.rect(r) }
+            .FillWith(p) => { o.u8(14); o.paint(p) }
+            .StrokeWith(p) => { o.u8(15); o.paint(p) }
+            .LineWidth(x) => { o.u8(16); o.f32(x) }
+            .Cap(c) => { o.u8(17); o.u8(match c { .Butt => 0, .Round => 1, .Square => 2 }) }
+            .Join(j) => { o.u8(18); o.u8(match j { .Miter => 0, .Round => 1, .Bevel => 2 }) }
+            .MiterLimit(x) => { o.u8(19); o.f32(x) }
+            .Dash { segments, offset } => {
+                o.u8(20); o.f32(offset); o.u16(segments.len().to_u16())
+                for s in segments { o.f32(s) }
+            }
+            .Alpha(x) => { o.u8(21); o.f32(x) }
+            .BlendWith(b) => { o.u8(22); o.u8(blend_code(b)) }
+            .Shadow { x, y, blur, color } => { o.u8(23); o.f32(x); o.f32(y); o.f32(blur); o.color(color) }
+            .Font(t) => { o.u8(24); o.text_style(t) }
+            .Align { x, y } => {
+                o.u8(25)
+                o.u8(match x { .Start => 0, .Center => 1, .End => 2 })
+                o.u8(match y { .Alphabetic => 0, .Top => 1, .Middle => 2, .Bottom => 3 })
+            }
+            .Text { text, x, y, max_width, stroke } => { o.u8(26); o.f32(x); o.f32(y); o.f32(max_width); o.flag(stroke); o.text(text) }
+            .Image { uri, src, dst } => { o.u8(27); o.rect(src); o.rect(dst); o.text(uri) }
+        }
+    }
+}
+
+priv fn Out.path(mut o: Out, p: draw.PathOp) {
+    match p {
+        .Move { x, y } => { o.u8(40); o.f32(x); o.f32(y) }
+        .Line { x, y } => { o.u8(41); o.f32(x); o.f32(y) }
+        .Quad { cx, cy, x, y } => { o.u8(42); o.f32(cx); o.f32(cy); o.f32(x); o.f32(y) }
+        .Cubic { c1x, c1y, c2x, c2y, x, y } => { o.u8(43); o.f32(c1x); o.f32(c1y); o.f32(c2x); o.f32(c2y); o.f32(x); o.f32(y) }
+        .Arc { x, y, radius, start, end, ccw } => { o.u8(44); o.f32(x); o.f32(y); o.f32(radius); o.f32(start); o.f32(end); o.flag(ccw) }
+        .ArcTo { x1, y1, x2, y2, radius } => { o.u8(45); o.f32(x1); o.f32(y1); o.f32(x2); o.f32(y2); o.f32(radius) }
+        .Ellipse { x, y, rx, ry, rotation, start, end, ccw } => {
+            o.u8(46); o.f32(x); o.f32(y); o.f32(rx); o.f32(ry); o.f32(rotation); o.f32(start); o.f32(end); o.flag(ccw)
+        }
+        .Rect { x, y, w, h } => { o.u8(47); o.f32(x); o.f32(y); o.f32(w); o.f32(h) }
+        .RoundRect { x, y, w, h, radius } => {
+            o.u8(48); o.f32(x); o.f32(y); o.f32(w); o.f32(h)
+            o.f32(radius.tl); o.f32(radius.tr); o.f32(radius.br); o.f32(radius.bl)
+        }
+        .Close => o.u8(49)
+    }
+}
+
+priv fn tri(t: Tri) -> u8 { match t { .Unset => 0, .No => 1, .Yes => 2, .Mixed => 3 } }
+
+/// The bytes of a node's content, which hosts also measure.
+pub fn encode_content(c: Content) -> std.bytes.Bytes {
+    let o = Out { b: std.bytes.Bytes.new() }
+    o.content(c)
+    let Out { b } = move o
+    move b
+}
+
+/// `ops` on the tree `nodes`, then `commands`, as one buffer.
+pub fn encode(ops: Vec<Op>, nodes: Vec<Node>, commands: Vec<Command>) -> std.bytes.Bytes {
+    let o = Out { b: std.bytes.Bytes.new() }
+    o.u32(WIRE_VERSION)
+    for op in ops {
+        match op {
+            .Create { at, after } => { o.u8(1); o.u64(nodes[at].id); o.u64(nodes[at].parent); o.u64(after); o.u8(kind_code(nodes[at].kind)); o.u32(nodes[at].layer) }
+            .Remove { id } => { o.u8(2); o.u64(id) }
+            .Move { id, after } => { o.u8(3); o.u64(id); o.u64(after) }
+            .Frame { at } => {
+                let n = nodes[at]
+                o.u8(4); o.u64(n.id); o.rect(n.frame)
+                o.f32(n.pad.top); o.f32(n.pad.right); o.f32(n.pad.bottom); o.f32(n.pad.left)
+            }
+            .Look { at } => { o.u8(5); o.u64(nodes[at].id); o.look(nodes[at].look, nodes[at].border) }
+            .Content { at } => { o.u8(6); o.u64(nodes[at].id); o.content(nodes[at].content) }
+            .Wants { at } => { o.u8(7); o.u64(nodes[at].id); o.u32(nodes[at].wants) }
+            .Access { at } => {
+                let a = nodes[at].access
+                o.u8(8); o.u64(nodes[at].id); o.u8(role_code(a.role))
+                o.u8(tri(a.checked)); o.u8(tri(a.selected)); o.u8(tri(a.expanded)); o.flag(a.disabled); o.flag(a.hidden)
+                o.u32(a.level); o.text(a.label); o.text(a.hint); o.text(a.value)
+            }
+            .Extent { at } => { o.u8(9); o.u64(nodes[at].id); o.f32(nodes[at].extent.w); o.f32(nodes[at].extent.h) }
+        }
+    }
+    for c in commands {
+        match c {
+            .Focus(id) => { o.u8(20); o.u64(id) }
+            .Blur => o.u8(21)
+            .Reveal(id) => { o.u8(22); o.u64(id) }
+            .ScrollTo { id, to, smooth } => { o.u8(23); o.u64(id); o.f32(to.x); o.f32(to.y); o.flag(smooth) }
+            .Select { id, from, to } => { o.u8(24); o.u64(id); o.u64(from); o.u64(to) }
+            .Title(t) => { o.u8(25); o.text(t) }
+            .Copy(t) => { o.u8(26); o.text(t) }
+            .OpenUrl(t) => { o.u8(27); o.text(t) }
+            .Resize { width, height } => { o.u8(28); o.f32(width); o.f32(height) }
+            .Minimize => o.u8(29)
+            .Maximize => o.u8(30)
+            .Fullscreen(on) => { o.u8(31); o.flag(on) }
+            // The core ends the loop itself.
+            .Quit => {}
+        }
+    }
+    o.u8(0)
+    let Out { b } = move o
+    move b
+}

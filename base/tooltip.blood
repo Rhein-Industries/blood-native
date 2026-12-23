@@ -1,0 +1,178 @@
+// Ported from nsh crates/nsh-base/src/tooltip.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A hint beside the node it explains. It shows when the pointer rests there or the keyboard brings the
+/// focus, and takes no presses and no keys.
+namespace base
+
+pub struct TooltipOptions {
+    /// The side of its node, or the other one where that has no room.
+    pub side: native.Side = .Top
+    pub align: native.Across = .Center
+    /// How far from its node.
+    pub gap: f64 = 4.0
+    /// Moves it along its node's edge.
+    pub along: f64 = 0.0
+    /// What it keeps from the window's edges.
+    pub margin: f64 = 4.0
+    /// Milliseconds the pointer rests on its node first. Right after another tooltip it takes none.
+    /// With `std.f64.INFINITY` only the app shows it.
+    pub delay: f64 = placement.HINT_DELAY
+    pub arrow: bool = false
+    /// The keys that do the same, shown behind the text.
+    pub shortcut: str = ""
+    pub enabled: bool = true
+    /// Whether it shows, when the app decides that.
+    pub open: Option<bool> = .None
+    /// It shows from the start, until the pointer or the focus leaves.
+    pub starts_open: bool = false
+    /// What a screen reader says about the node besides its name: the text unless this says otherwise.
+    pub label: str = ""
+    pub style: style.Style = style.Style {}
+}
+
+/// Gives the node called `key`, declared just before in the same container, a tooltip with `text`:
+/// `base.tooltip(mut v, "save", "Save the document", shortcut: "Ctrl+S")`. A button without a text still
+/// needs a `label` of its own.
+pub fn tooltip<Msg>(mut v: native.View<Msg>, key: str, text: str, move o: TooltipOptions = TooltipOptions {}) {
+    let own = move o
+    let keys = std.mem.take(mut own.shortcut)
+    if own.label.is_empty() { own.label = text.clone() }
+    let .Some(f) = open_tooltip(mut v, key, "tooltip", move own, { _ => .None }) else { return }
+    let soft = v.colors().muted_foreground
+    let _ = v.open("line", style.new().row().gap(8.0))
+    v.text("text", text, style.new().shrink(1.0))
+    if !keys.is_empty() { v.text("keys", keys, style.new().shrink(0.0).color(soft)) }
+    v.close()
+    close_float(mut v, f)
+}
+
+/// `tooltip` with content of your own. `label` should say the same in words.
+pub fn tooltip_box<Msg>(mut v: native.View<Msg>, key: str, move o: TooltipOptions = TooltipOptions {}, body: (mut native.View<Msg>) -> ()) {
+    tooltip_with(mut v, key, { _ => .None }, move o, body)
+}
+
+/// `tooltip_box` that tells what happens to it. `send` turns that into a message, or into none:
+/// `base.tooltip_with(mut v, "save", { e => .Some(.Heard(e)) }, delay: 200.0) { mut v => … }`.
+pub fn tooltip_with<Msg>(
+    mut v: native.View<Msg>, key: str, send: (PopupEvent) -> Option<Msg>, move o: TooltipOptions = TooltipOptions {},
+    body: (mut native.View<Msg>) -> (),
+) {
+    if open_tooltip(mut v, key, "tooltip", move o, send) is .Some(f) {
+        body(mut v)
+        close_float(mut v, f)
+    }
+}
+
+/// Follows the tooltip of the node called `key`. While it is on screen it is opened, to be filled until
+/// `close_float`. A node may have several, told apart by `name`.
+priv fn open_tooltip<Msg>(mut v: native.View<Msg>, key: str, name: str, move o: TooltipOptions, send: (PopupEvent) -> Option<Msg>) -> Option<Floating> {
+    let TooltipOptions { side, align, gap, along, margin, delay: wait, arrow, enabled, open, starts_open, label, style: own, .. } = move o
+    let env = v.env()
+    let id = v.id_of(key)
+    let there = v.amend(id) { mut n =>
+        n.wants = n.wants | native.WANTS_HOVER
+        if !label.is_empty() && n.access.hint.is_empty() && n.access.label != label { n.access.hint = label.clone() }
+    }
+    if !there { return .None }
+    // A terminal shows it at once.
+    let rest = if env.os == .Terminal && placement.delay(wait).is_some() { 0.0 } else { wait }
+    let change = follow_hint(mut v, id, name, rest)
+    let place = v.beside(id, name)
+    let kept = v.model(place)
+    if change.is_none() && kept.is_none() && !starts_open && open != .Some(true) { return .None }
+
+    let t = match kept {
+        .Some(.Tooltip(t)) => move t
+        _ => placement.tooltip(starts_open)
+    }
+    let events: Vec<PopupEvent> = []
+    t.delay = rest
+    t.motion = placement.Motion { enters: true, exit_ms: FLOAT_OUT }
+    t.open.answer(open)
+    t.set_disabled(!enabled)
+    if change is .Some(c) {
+        match t.ask(c) {
+            .Some(x) => events.push(.Change { open: x.open, reason: x.reason })
+            .None => if c.shown && !t.is_open() { refuse_hint(mut v, id) }
+        }
+    } else if !t.is_open() {
+        refuse_hint(mut v, id)
+    }
+    let was = t.life.status
+    let told = t.follow(env.now, host_of(env, false))
+    let begun = v.beside(id, "$name-begun")
+    live_on(mut v, mut t.life, was, told, begun, mut events)
+    if t.life.wake() is .Some(at) { v.wake(at) }
+
+    for e in events { if send(e) is .Some(m) { v.send(move m) } }
+    let status = t.life.status
+    if t.is_open() || status != .Gone || starts_open || change.is_some() { v.keep(place, .Model(.Tooltip(move t))) }
+    if status == .Gone { return .None }
+    let c = v.colors()
+    let look = panel(c).pad_x(8.0).pad_y(5.0).max_w(320.0).font_size(12.0).weight(400).with(own)
+    .Some(open_float(mut v, "$key-$name", Float {
+        to: id, side, align, gap, along, margin, arrow, status, wants: native.PASSIVE | native.NO_POINTER, role: .Tooltip, label: move label, look: move look,
+    }))
+}
+
+/// What the one record of the window's hints says about the node `id`, declared before with all that is
+/// in it: `.Some` when its hint `name` is to show or to hide now. Every node with a hint calls this in every
+/// pass, inner ones first.
+priv fn follow_hint<Msg>(mut v: native.View<Msg>, id: u64, name: str, delay: f64) -> Option<placement.HintChange> {
+    let env = v.env()
+    let shared = v.beside(native.ROOT, "hints")
+    let h = match v.model(shared) { .Some(.Hints(h)) => move h, _ => placement.hints() }
+    // Whether the pointer was on it the last time, and why its hint shows: 1 for the pointer, 2 for the
+    // focus, 0 when it does not.
+    let on_place = v.beside(id, "$name-over")
+    let why_place = v.beside(id, "$name-why")
+    let was_on = v.flag(on_place)
+    let why = v.number(why_place, -1.0)
+    // One that is new here has nothing to do with an earlier one of the same name.
+    if why < 0.0 { let _ = h.gone(id) }
+    let reason: Option<placement.HintReason> = .None
+
+    let on = v.mem.state(id).hovered && !env.touch
+    let over: Option<u64> = match h.over { .Some(o) => .Some(o.id), .None => .None }
+    if over is .Some(o) && !v.mem.state(o).hovered {
+        let _ = h.hover([], layout.Point {}, env.now)
+        over = .None
+    }
+    // The pointer counts for the innermost node with a hint only.
+    let comes = match over { .None => on, .Some(o) => on && !was_on && o != id && !v.is_inside(o, id) }
+    if comes { for c in h.hover([placement.Hint { id, delay }], layout.Point {}, env.now) { if c.id == id { reason = .Some(c.reason) } } }
+    if v.is_pressing(id) || v.mem.state(id).pressed { let _ = h.press([id]) }
+
+    // So does the focus, as long as it is not in a popup of the node.
+    let focused = v.mem.focused()
+    if focused is .Some(f) && v.is_inside(f, id, true) {
+        let taken = h.focused is .Some(o) && v.is_inside(o, id, true)
+        if !taken { for c in h.focus(.Some(id), host_of(env, v.mem.state(f).focus_visible)) { if c.id == id { reason = .Some(c.reason) } } }
+    } else if h.focused == Option.Some(id) {
+        let _ = h.focus(.None, host_of(env, false))
+    }
+
+    if h.over is .Some(o) && o.id == id {
+        let _ = h.tick(env.now)
+        if h.wake() is .Some(at) { v.wake(at) }
+    }
+    let shows = h.shows(id)
+    let pointed = h.by_pointer == Option.Some(id)
+    v.keep(shared, .Model(.Hints(move h)))
+    v.keep(on_place, .Flag(on))
+    if shows == (why > 0.0) {
+        if why < 0.0 { v.keep(why_place, .Number(0.0)) }
+        return .None
+    }
+    let by_pointer = if shows { pointed } else { why == 1.0 }
+    let r = reason ?? if by_pointer { placement.HintReason.Pointer } else { placement.HintReason.Focus }
+    v.keep(why_place, .Number(if !shows { 0.0 } else if r == .Focus { 2.0 } else { 1.0 }))
+    .Some(placement.HintChange { id, shown: shows, reason: r })
+}
+
+/// The hint of the node `id` was to show and does not: the next one has to wait again.
+priv fn refuse_hint<Msg>(mut v: native.View<Msg>, id: u64) {
+    let shared = v.beside(native.ROOT, "hints")
+    let h = match v.model(shared) { .Some(.Hints(h)) => move h, _ => placement.hints() }
+    h.refused(id)
+    v.keep(shared, .Model(.Hints(move h)))
+}

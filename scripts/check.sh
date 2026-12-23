@@ -3,14 +3,26 @@
 # On Linux without a display it uses Xvfb.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# One after the other: two `blood` commands in one checkout cancel each other.
 blood check
 blood lint
 blood test
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 blood build checks.main -o "$out/checks"
-if [ "$(uname)" = Linux ] && [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-    GSK_RENDERER=cairo timeout 60 xvfb-run -a "$out/checks"
-else
+if [ "$(uname)" != Linux ]; then
     "$out/checks"
+    exit
 fi
+run=()
+if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then run=(xvfb-run -a); fi
+# Mostly waiting for the next frame of the screen, so the parts run side by side.
+pids=()
+for from in 1 101 201 301; do
+    GSK_RENDERER=cairo timeout 60 "${run[@]}" "$out/checks" "$from" "$((from + 100))" >"$out/$from.txt" 2>&1 &
+    pids+=($!)
+done
+failed=0
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+cat "$out"/*.txt
+exit "$failed"

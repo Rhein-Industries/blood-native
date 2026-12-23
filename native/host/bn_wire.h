@@ -1,0 +1,296 @@
+/* Decodes the change buffer that native/wire.blood writes. Hosts in C, C++ and Objective-C share
+ * this file. All numbers are little-endian; text is UTF-8 and not NUL-terminated. A read past the
+ * end gives zeros and sets `bad`, after which the host stops applying the buffer. */
+#ifndef BLOOD_NATIVE_WIRE_H
+#define BLOOD_NATIVE_WIRE_H
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define BN_WIRE_VERSION 2
+
+typedef struct { const uint8_t *p, *end; int bad; } BnIn;
+typedef struct { const char *p; uint32_t len; } BnStr;
+
+enum { BN_KIND_VIEW, BN_KIND_TEXT, BN_KIND_IMAGE, BN_KIND_SCROLL, BN_KIND_INPUT, BN_KIND_CANVAS, BN_KIND_CONTROL };
+enum { BN_BUTTON, BN_CHECKBOX, BN_SWITCH, BN_SLIDER, BN_PROGRESS, BN_SPINNER };
+/* Changes to nodes, then commands. */
+enum {
+    BN_OP_END, BN_OP_CREATE, BN_OP_REMOVE, BN_OP_MOVE, BN_OP_FRAME, BN_OP_LOOK, BN_OP_CONTENT,
+    BN_OP_WANTS, BN_OP_ACCESS, BN_OP_EXTENT,
+    BN_OP_FOCUS = 20, BN_OP_BLUR, BN_OP_REVEAL, BN_OP_SCROLL_TO, BN_OP_SELECT, BN_OP_TITLE,
+    BN_OP_COPY, BN_OP_OPEN_URL, BN_OP_RESIZE, BN_OP_MINIMIZE, BN_OP_MAXIMIZE, BN_OP_FULLSCREEN
+};
+enum {
+    BN_WANTS_PRESS = 1, BN_WANTS_HOVER = 2, BN_WANTS_ACTIVE = 4, BN_WANTS_FOCUS = 8, BN_WANTS_KEYS = 16,
+    BN_WANTS_POINTER = 32, BN_WANTS_WHEEL = 64, BN_WANTS_CONTEXT = 128, BN_WANTS_DROP = 256,
+    BN_WANTS_SCROLL = 512, BN_FOCUSABLE = 1024, BN_TAB_STOP = 2048, BN_DISABLED = 4096,
+    BN_WINDOW_DRAG = 8192
+};
+enum { BN_SHIFT = 1, BN_CTRL = 2, BN_ALT = 4, BN_SUPER = 8 };
+enum {
+    BN_ROLE_NONE, BN_ROLE_BUTTON, BN_ROLE_LINK, BN_ROLE_CHECKBOX, BN_ROLE_SWITCH, BN_ROLE_RADIO,
+    BN_ROLE_RADIO_GROUP, BN_ROLE_SLIDER, BN_ROLE_PROGRESS, BN_ROLE_TEXT_FIELD, BN_ROLE_IMAGE,
+    BN_ROLE_HEADING, BN_ROLE_LIST, BN_ROLE_LIST_ITEM, BN_ROLE_LISTBOX, BN_ROLE_OPTION,
+    BN_ROLE_COMBOBOX, BN_ROLE_MENU, BN_ROLE_MENU_BAR, BN_ROLE_MENU_ITEM,
+    BN_ROLE_MENU_ITEM_CHECKBOX, BN_ROLE_MENU_ITEM_RADIO, BN_ROLE_TAB, BN_ROLE_TAB_LIST,
+    BN_ROLE_TAB_PANEL, BN_ROLE_DIALOG, BN_ROLE_ALERT_DIALOG, BN_ROLE_TOOLTIP, BN_ROLE_STATUS,
+    BN_ROLE_ALERT, BN_ROLE_TABLE, BN_ROLE_ROW, BN_ROLE_CELL, BN_ROLE_COLUMN_HEADER,
+    BN_ROLE_ROW_HEADER, BN_ROLE_GRID, BN_ROLE_TREE, BN_ROLE_TREE_ITEM, BN_ROLE_TOOLBAR,
+    BN_ROLE_SEPARATOR, BN_ROLE_GROUP, BN_ROLE_REGION, BN_ROLE_NAVIGATION, BN_ROLE_SEARCH,
+    BN_ROLE_FORM, BN_ROLE_DOCUMENT, BN_ROLE_CODE, BN_ROLE_FIGURE
+};
+enum {
+    BN_CURSOR_AUTO, BN_CURSOR_DEFAULT, BN_CURSOR_POINTER, BN_CURSOR_TEXT, BN_CURSOR_MOVE,
+    BN_CURSOR_GRAB, BN_CURSOR_GRABBING, BN_CURSOR_NOT_ALLOWED, BN_CURSOR_WAIT, BN_CURSOR_PROGRESS,
+    BN_CURSOR_CROSSHAIR, BN_CURSOR_HELP, BN_CURSOR_RESIZE_X, BN_CURSOR_RESIZE_Y,
+    BN_CURSOR_RESIZE_NWSE, BN_CURSOR_RESIZE_NESW, BN_CURSOR_COL_RESIZE, BN_CURSOR_ROW_RESIZE,
+    BN_CURSOR_ZOOM_IN, BN_CURSOR_ZOOM_OUT, BN_CURSOR_NONE
+};
+enum {
+    BN_BLEND_SOURCE_OVER, BN_BLEND_SOURCE_IN, BN_BLEND_SOURCE_OUT, BN_BLEND_SOURCE_ATOP,
+    BN_BLEND_DESTINATION_OVER, BN_BLEND_DESTINATION_IN, BN_BLEND_DESTINATION_OUT,
+    BN_BLEND_DESTINATION_ATOP, BN_BLEND_LIGHTER, BN_BLEND_COPY, BN_BLEND_XOR, BN_BLEND_MULTIPLY,
+    BN_BLEND_SCREEN, BN_BLEND_OVERLAY, BN_BLEND_DARKEN, BN_BLEND_LIGHTEN, BN_BLEND_COLOR_DODGE,
+    BN_BLEND_COLOR_BURN, BN_BLEND_HARD_LIGHT, BN_BLEND_SOFT_LIGHT, BN_BLEND_DIFFERENCE,
+    BN_BLEND_EXCLUSION, BN_BLEND_HUE, BN_BLEND_SATURATION, BN_BLEND_COLOR, BN_BLEND_LUMINOSITY
+};
+enum { BN_ALIGN_START, BN_ALIGN_CENTER, BN_ALIGN_END, BN_ALIGN_JUSTIFY };
+enum { BN_LINE_SOLID, BN_LINE_DASHED, BN_LINE_DOTTED, BN_LINE_NONE };
+enum { BN_FIT_CONTAIN, BN_FIT_COVER, BN_FIT_FILL, BN_FIT_NONE, BN_FIT_SCALE_DOWN };
+enum { BN_ANIMATE_COLORS = 1, BN_ANIMATE_OPACITY = 2, BN_ANIMATE_TRANSFORM = 4, BN_ANIMATE_FRAME = 8, BN_ANIMATE_SHADOW = 16 };
+
+static inline const uint8_t *bn_take(BnIn *in, size_t n) {
+    static const uint8_t zeros[8];
+    if (in->bad || (size_t)(in->end - in->p) < n) {
+        in->bad = 1;
+        return n <= sizeof zeros ? zeros : NULL;
+    }
+    const uint8_t *at = in->p;
+    in->p += n;
+    return at;
+}
+static inline uint8_t bn_u8(BnIn *in) { return *bn_take(in, 1); }
+static inline uint16_t bn_u16(BnIn *in) { uint16_t v; memcpy(&v, bn_take(in, 2), 2); return v; }
+static inline uint32_t bn_u32(BnIn *in) { uint32_t v; memcpy(&v, bn_take(in, 4), 4); return v; }
+static inline uint64_t bn_u64(BnIn *in) { uint64_t v; memcpy(&v, bn_take(in, 8), 8); return v; }
+static inline float bn_f32(BnIn *in) { float v; memcpy(&v, bn_take(in, 4), 4); return v; }
+static inline double bn_f64(BnIn *in) { double v; memcpy(&v, bn_take(in, 8), 8); return v; }
+static inline BnStr bn_str(BnIn *in) {
+    BnStr s = {"", bn_u32(in)};
+    const uint8_t *p = s.len ? bn_take(in, s.len) : NULL;
+    if (p && !in->bad) s.p = (const char *)p;
+    else s.len = 0;
+    return s;
+}
+
+typedef struct { float x, y, w, h; } BnRect;
+typedef struct { float top, right, bottom, left; } BnSides;
+typedef struct { uint32_t color; float at; } BnStop;
+typedef struct { uint8_t kind; /* 0 linear, 1 radial, 2 conic */ float angle, x, y; uint8_t repeating; uint16_t n; BnStop *stops; } BnGradient;
+typedef struct { float x, y, blur, spread; uint32_t color; uint8_t inset; } BnShadow;
+typedef struct { float x, y, scale_x, scale_y, rotate, skew_x, skew_y, origin_x, origin_y; } BnTransform;
+
+typedef struct {
+    uint32_t bg;
+    uint16_t n_gradients, n_shadows;
+    BnGradient *gradients;
+    BnShadow *shadows;
+    float radius[4]; /* top left, top right, bottom right, bottom left */
+    uint8_t border_style;
+    BnSides border;
+    uint32_t border_color[4]; /* top, right, bottom, left */
+    uint8_t outline_style;
+    float outline_width, outline_offset;
+    uint32_t outline_color;
+    float opacity, blur;
+    uint8_t clip, hidden, inert, cursor, transformed;
+    BnTransform transform;
+    uint8_t animated;
+    float ms, delay;
+    uint32_t animate; /* BN_ANIMATE_* */
+    float easing[4];
+} BnLook;
+
+static inline void bn_look_free(BnLook *l) {
+    for (int i = 0; i < l->n_gradients; i++) free(l->gradients[i].stops);
+    free(l->gradients);
+    free(l->shadows);
+    l->gradients = NULL;
+    l->shadows = NULL;
+    l->n_gradients = l->n_shadows = 0;
+}
+
+static inline void bn_look_plain(BnLook *l) {
+    memset(l, 0, sizeof *l);
+    l->opacity = 1;
+    l->transform.scale_x = l->transform.scale_y = 1;
+    l->transform.origin_x = l->transform.origin_y = 0.5f;
+}
+
+static inline BnStop *bn_stops(BnIn *in, uint16_t *n) {
+    *n = bn_u16(in);
+    if ((size_t)(in->end - in->p) < (size_t)*n * 8) in->bad = 1;
+    if (in->bad) *n = 0;
+    BnStop *s = (BnStop *)calloc(*n ? *n : 1, sizeof *s);
+    for (int i = 0; i < *n; i++) { s[i].color = bn_u32(in); s[i].at = bn_f32(in); }
+    return s;
+}
+
+/* The result belongs to the caller: end it with bn_look_free. */
+static inline BnLook bn_look(BnIn *in) {
+    BnLook l;
+    bn_look_plain(&l);
+    uint32_t f = bn_u32(in);
+    if (f & 1) l.bg = bn_u32(in);
+    if (f & 2) {
+        uint16_t n = bn_u16(in);
+        l.gradients = (BnGradient *)calloc(n ? n : 1, sizeof *l.gradients);
+        for (; l.n_gradients < n && !in->bad; l.n_gradients++) {
+            BnGradient *g = &l.gradients[l.n_gradients];
+            g->kind = bn_u8(in); g->angle = bn_f32(in); g->x = bn_f32(in); g->y = bn_f32(in);
+            g->repeating = bn_u8(in);
+            g->stops = bn_stops(in, &g->n);
+        }
+    }
+    if (f & 4) for (int i = 0; i < 4; i++) l.radius[i] = bn_f32(in);
+    if (f & 8) {
+        l.border_style = bn_u8(in);
+        l.border.top = bn_f32(in); l.border.right = bn_f32(in); l.border.bottom = bn_f32(in); l.border.left = bn_f32(in);
+        for (int i = 0; i < 4; i++) l.border_color[i] = bn_u32(in);
+    }
+    if (f & 16) {
+        uint16_t n = bn_u16(in);
+        l.shadows = (BnShadow *)calloc(n ? n : 1, sizeof *l.shadows);
+        for (; l.n_shadows < n && !in->bad; l.n_shadows++) {
+            BnShadow *s = &l.shadows[l.n_shadows];
+            s->x = bn_f32(in); s->y = bn_f32(in); s->blur = bn_f32(in); s->spread = bn_f32(in);
+            s->color = bn_u32(in); s->inset = bn_u8(in);
+        }
+    }
+    if (f & 32) { l.outline_style = bn_u8(in); l.outline_width = bn_f32(in); l.outline_offset = bn_f32(in); l.outline_color = bn_u32(in); }
+    if (f & 64) l.opacity = bn_f32(in);
+    l.clip = (f & 128) != 0;
+    if (f & 256) {
+        BnTransform *t = &l.transform;
+        l.transformed = 1;
+        t->x = bn_f32(in); t->y = bn_f32(in); t->scale_x = bn_f32(in); t->scale_y = bn_f32(in); t->rotate = bn_f32(in);
+        t->skew_x = bn_f32(in); t->skew_y = bn_f32(in); t->origin_x = bn_f32(in); t->origin_y = bn_f32(in);
+    }
+    if (f & 512) l.blur = bn_f32(in);
+    if (f & 1024) l.cursor = bn_u8(in);
+    l.hidden = (f & 2048) != 0;
+    l.inert = (f & 4096) != 0;
+    if (f & 8192) {
+        l.animated = 1;
+        l.ms = bn_f32(in); l.delay = bn_f32(in); l.animate = bn_u32(in);
+        for (int i = 0; i < 4; i++) l.easing[i] = bn_f32(in);
+    }
+    return l;
+}
+
+typedef struct {
+    uint32_t color; /* 0: the system's text color */
+    float size;     /* 0: the system's */
+    uint16_t weight;
+    uint8_t italic;
+    float line_height, spacing;
+    uint8_t decoration; /* 1 underline, 2 strike, 3 both */
+    uint8_t text_case;  /* 1 upper, 2 lower, 3 capitalize */
+    uint32_t bg;
+    BnStr family;
+} BnTextStyle;
+
+static inline BnTextStyle bn_text_style(BnIn *in) {
+    BnTextStyle t;
+    t.color = bn_u32(in); t.size = bn_f32(in); t.weight = bn_u16(in); t.italic = bn_u8(in);
+    t.line_height = bn_f32(in); t.spacing = bn_f32(in); t.decoration = bn_u8(in); t.text_case = bn_u8(in);
+    t.bg = bn_u32(in); t.family = bn_str(in);
+    return t;
+}
+
+/* Followed by `spans` times bn_span. */
+typedef struct { uint8_t align; uint32_t lines; uint8_t selectable, wrap; uint32_t spans; } BnText;
+typedef struct { BnStr text, link; BnTextStyle style; } BnSpan;
+static inline BnText bn_text(BnIn *in) {
+    BnText t;
+    t.align = bn_u8(in); t.lines = bn_u32(in); t.selectable = bn_u8(in); t.wrap = bn_u8(in); t.spans = bn_u32(in);
+    return t;
+}
+static inline BnSpan bn_span(BnIn *in) {
+    BnSpan s;
+    s.text = bn_str(in); s.link = bn_str(in); s.style = bn_text_style(in);
+    return s;
+}
+
+typedef struct { uint8_t fit; uint32_t tint; float density; BnStr uri; } BnImage;
+static inline BnImage bn_image(BnIn *in) {
+    BnImage i;
+    i.fit = bn_u8(in); i.tint = bn_u32(in); i.density = bn_f32(in); i.uri = bn_str(in);
+    return i;
+}
+
+/* purpose: 0 text, 1 password, 2 email, 3 number, 4 phone, 5 url, 6 search */
+typedef struct { uint8_t purpose, align, multiline, read_only; uint32_t max_len, hint_color; BnTextStyle style; BnStr hint, text; } BnField;
+static inline BnField bn_field(BnIn *in) {
+    BnField f;
+    f.purpose = bn_u8(in); f.align = bn_u8(in); f.multiline = bn_u8(in); f.read_only = bn_u8(in);
+    f.max_len = bn_u32(in); f.hint_color = bn_u32(in); f.style = bn_text_style(in); f.hint = bn_str(in); f.text = bn_str(in);
+    return f;
+}
+
+typedef struct { uint8_t kind; double value, lo, hi; BnStr label; } BnControl;
+static inline BnControl bn_control(BnIn *in) {
+    BnControl c;
+    c.kind = bn_u8(in); c.value = bn_f64(in); c.lo = bn_f64(in); c.hi = bn_f64(in); c.label = bn_str(in);
+    return c;
+}
+
+/* checked, selected, expanded: 0 not set, 1 no, 2 yes, 3 mixed */
+typedef struct { uint8_t role, checked, selected, expanded, disabled, hidden; uint32_t level; BnStr label, hint, value; } BnAccess;
+static inline BnAccess bn_access(BnIn *in) {
+    BnAccess a;
+    a.role = bn_u8(in); a.checked = bn_u8(in); a.selected = bn_u8(in); a.expanded = bn_u8(in);
+    a.disabled = bn_u8(in); a.hidden = bn_u8(in); a.level = bn_u32(in);
+    a.label = bn_str(in); a.hint = bn_str(in); a.value = bn_str(in);
+    return a;
+}
+
+/* Progress of a CSS cubic-bezier at time `t`, both from 0 to 1. */
+static inline float bn_ease(const float e[4], float t) {
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    float lo = 0, hi = 1, u = t;
+    for (int i = 0; i < 24; i++) {
+        float v = 1 - u, x = 3 * v * v * u * e[0] + 3 * v * u * u * e[2] + u * u * u;
+        if (x < t) lo = u; else hi = u;
+        u = (lo + hi) / 2;
+    }
+    float v = 1 - u;
+    return 3 * v * v * u * e[1] + 3 * v * u * u * e[3] + u * u * u;
+}
+
+static inline uint32_t bn_mix_color(uint32_t a, uint32_t b, float t) {
+    /* A clear color takes the other's hue, so fading in does not pass through black. */
+    if (!(a & 0xff)) a = b & 0xffffff00;
+    if (!(b & 0xff)) b = a & 0xffffff00;
+    uint32_t out = 0;
+    for (int s = 0; s < 32; s += 8) {
+        float x = (float)((a >> s) & 0xff), y = (float)((b >> s) & 0xff);
+        out |= (uint32_t)(x + (y - x) * t + 0.5f) << s;
+    }
+    return out;
+}
+
+/* Events, as bytes in the same encoding: u8 kind, u64 node, f64 time (ms), f64 a b c d, u32 mods,
+ * u32 code, text. */
+enum {
+    BN_EV_NONE, BN_EV_PRESS, BN_EV_CONTEXT, BN_EV_HOVER, BN_EV_ACTIVE, BN_EV_FOCUS, BN_EV_KEY, BN_EV_POINTER,
+    BN_EV_WHEEL, BN_EV_TEXT, BN_EV_SELECT, BN_EV_SUBMIT, BN_EV_NUMBER, BN_EV_TOGGLE, BN_EV_SCROLL,
+    BN_EV_DRAG_OVER, BN_EV_DROP_FILES, BN_EV_DROP_TEXT, BN_EV_DISMISS, BN_EV_ENV, BN_EV_FRAME, BN_EV_CLOSE,
+    BN_EV_KEY_TEXT, BN_EV_OPEN_URL
+};
+#define BN_EVENT_HEAD (1 + 8 + 8 * 5 + 4 * 3)
+
+#endif

@@ -1,0 +1,108 @@
+/// The platform host: real widgets behind a small C interface (`host/native_host.h`).
+namespace native
+
+pub extern service Host {
+    fn open(title: [u8], width: f64, height: f64) -> u32 = "bn_open"
+    fn close() = "bn_close"
+    fn apply(bytes: [u8]) -> u32 = "bn_apply"
+    fn measure(kind: u32, bytes: [u8], w: f64, h: f64, room_w: f64, mut out: [f64]) = "bn_measure"
+    fn next(ms: f64) -> std.ffi.CSize = "bn_next"
+    fn read(mut out: [u8]) = "bn_read"
+    fn want_frame() = "bn_want_frame"
+    fn now() -> f64 = "bn_now"
+    fn wake() = "bn_wake"
+}
+
+/// Drives and describes the real views, for tests. `what` is a `BN_EV_*` of `host/bn_wire.h`.
+pub extern service Probe {
+    fn act(what: u32, id: u64, a: f64, b: f64, text: [u8]) -> u32 = "bn_probe"
+    fn dump(mut out: [u8]) -> std.ffi.CSize = "bn_probe_dump"
+}
+
+/// Asks the platform for sizes.
+pub layer Gauge.Native: Gauge needs { Host } {
+    fn size(content: Content, blob: [u8], w: f64, h: f64, room_w: f64) -> layout.LeafSize {
+        let kind: u32 = match content { .Text(_) => 1, .Image(_) => 2, .Field(_) => 4, .Control(_) => 6, _ => 0 }
+        let out: [f64; 3] = [0.0, 0.0, 0.0]
+        Host.measure(kind, blob, w, h, room_w, mut out)
+        layout.LeafSize { w: out[0], h: out[1], baseline: out[2] }
+    }
+}
+
+/// What came from the platform's event loop.
+pub enum Signal {
+    /// Nothing happened in the given time.
+    Idle
+    Input(Event)
+    /// The window changed its size, its theme or whether it is in front.
+    Env(Env)
+    /// The frame asked for is due.
+    Frame
+    /// The user closed the window.
+    Close
+}
+
+priv fn f64_at(b: [u8], at: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(b, at)) }
+
+/// Reads one event as the host encodes it; see the end of `host/bn_wire.h`.
+pub fn read_signal(b: [u8]) -> Signal {
+    if b.len() < 61 { return .Idle }
+    let kind = b[0]
+    let id = std.bytes.load_u64_le(b, 1)
+    let now = f64_at(b, 9)
+    let x = f64_at(b, 17)
+    let y = f64_at(b, 25)
+    let z = f64_at(b, 33)
+    let mods = std.bytes.load_u32_le(b, 49)
+    let code = std.bytes.load_u32_le(b, 53)
+    let text = std.text.from_utf8_lossy(b[61..b.len()])
+    let at = layout.Point { x, y }
+    let input: Input = match kind {
+        1 => .Press { mods, clicks: x.to_u32() }
+        2 => .Context(at)
+        3 => .Hover(x != 0.0)
+        4 => .Active(x != 0.0)
+        5 => .Focus { on: x != 0.0, visible: y != 0.0 }
+        6 => {
+            let parts = text.split("\u{1f}")
+            .Key(Key { key: parts.get(0) ?? "", text: parts.get(1) ?? "", mods, down: x != 0.0, repeat: y != 0.0 })
+        }
+        7 => .Pointer(Pointer { phase: phase_of(code & 0xff), at, button: code >> 8, mods, clicks: z.to_u32() })
+        8 => .Wheel(Wheel { dx: x, dy: y, mods, precise: z != 0.0 })
+        9 => .Text(move text)
+        11 => .Submit
+        12 => .Number(x)
+        13 => .Toggle(x != 0.0)
+        14 => .Scroll(at)
+        15 => .DragOver(x != 0.0)
+        16 => .Drop(.Files(text.split("\u{1f}")))
+        17 => .Drop(.Text(move text))
+        18 => .Dismiss
+        19 => return .Env(Env {
+            width: x, height: y, scale: if z > 0.0 { z } else { 1.0 }, dark: mods & 1 != 0, reduced_motion: mods & 2 != 0,
+            high_contrast: mods & 4 != 0, rtl: mods & 8 != 0, active: mods & 16 != 0, now,
+        })
+        20 => return .Frame
+        21 => return .Close
+        _ => return .Idle
+    }
+    .Input(Event { id, input: move input })
+}
+
+priv fn phase_of(code: u32) -> Phase { match code { 0 => .Down, 1 => .Move, 2 => .Up, 3 => .Cancel, _ => .Hover } }
+
+/// Takes the next event, waiting up to `ms` milliseconds for one, or without end if `ms` is negative.
+pub fn next_signal(ms: f64) -> Signal needs { Host } {
+    let size = Host.next(ms).to_u64()
+    if size == 0 { return .Idle }
+    let bytes: Vec<u8> = [0 for _ in 0..size]
+    Host.read(mut bytes)
+    read_signal(bytes)
+}
+
+/// Carries out an update on the native views.
+pub fn show(nodes: Vec<Node>, u: Update) needs { Host } {
+    if u.ops.len() == 0 && u.commands.len() == 0 { return }
+    let bytes = encode(u.ops, nodes, u.commands)
+    let _ = Host.apply(bytes.view_of())
+}

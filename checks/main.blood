@@ -1,0 +1,301 @@
+/// Drives the real widgets through the host and compares what the platform holds with what the core
+/// declared. Exits `1` if anything differs.
+///
+/// `checks FROM TO` tries only the random trees with these numbers, so that several can run at once.
+namespace checks
+
+priv fn dump() -> str needs { native.Probe } {
+    let none: [u8; 1] = [0]
+    let len = native.Probe.dump(mut none).to_u64()
+    let bytes: Vec<u8> = [0 for _ in 0..len + 1]
+    let _ = native.Probe.dump(mut bytes)
+    let _ = bytes.pop() ?? 0
+    std.text.from_utf8(bytes) ?? "(not UTF-8)"
+}
+
+@derive(Copy) priv struct Report { failed: u64 = 0 }
+
+priv fn Report.check(mut r: Report, name: str, got: str, want: str) needs { std.sys.Stdio } {
+    if got == want {
+        std.sys.Stdio.eprintln("ok    $name")
+    } else {
+        r.failed += 1
+        std.sys.Stdio.eprintln("FAIL  $name\n  got  $got\n  want $want")
+    }
+}
+
+@overflow(wrap) priv fn next(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+@derive(Copy) priv struct Tree { seed: u64 }
+@derive(Copy) priv enum None { Nothing }
+
+priv const WORDS: [str; 6] = ["Blood", "native", "a longer line of text", "Gr\u{fc}\u{df}e", "x", "wrapped text that needs several lines in a narrow box"]
+
+/// Boxes, texts and controls, different for each seed but with keys that come back, so that nodes
+/// are kept, moved and removed.
+priv fn grow(mut v: native.View<None>, mut seed: u64, depth: u64) {
+    let n = next(mut seed) % 5
+    let from = next(mut seed) % 7
+    for i in 0..n {
+        let key = "k${(from + i * 3) % 7}"
+        let s = style.new().pad((next(mut seed) % 9).to_f64()).gap((next(mut seed) % 5).to_f64())
+        if next(mut seed) % 3 == 0 { s = (move s).row() }
+        if next(mut seed) % 4 == 0 { s = (move s).grow(1.0) }
+        if next(mut seed) % 4 == 0 { s = (move s).bg(style.rgb((next(mut seed) % 0xffffff).to_u32())).rounded(4.0).border(1.0, style.rgb(0x333333)) }
+        if next(mut seed) % 9 == 0 { s = (move s).z((next(mut seed) % 5).to_i32() - 2) }
+        match next(mut seed) % 8 {
+            0 | 1 => v.text(key, WORDS[next(mut seed) % 6], move s)
+            2 => v.button(key, WORDS[next(mut seed) % 6], .Nothing)
+            3 => v.checkbox(key, WORDS[next(mut seed) % 6], next(mut seed) % 2 == 0) { _on => None.Nothing }
+            4 => v.slider(key, 1.0, 0.0, 9.0) { _x => None.Nothing }
+            5 if depth > 0 => {
+                let _ = v.open(key, (move s).h(80.0), native.WANTS_SCROLL, native.Access {}, .Scroll(native.ScrollAxes {}))
+                grow(mut v, mut seed, depth - 1)
+                v.close()
+            }
+            _ => {
+                let _ = v.open(key, move s)
+                if depth > 0 { grow(mut v, mut seed, depth - 1) }
+                v.close()
+            }
+        }
+    }
+}
+
+priv fn draw_tree(t: Tree, mut v: native.View<None>) {
+    let seed = t.seed
+    grow(mut v, mut seed, 4)
+}
+
+priv fn depth_of(nodes: Vec<native.Node>, id: u64) -> u64 {
+    let n: u64 = 0
+    for m in nodes { if m.id == id { return if m.parent == 0 { 0 } else { 1 + depth_of(nodes, m.parent) } } }
+    n
+}
+
+/// Every view the platform has, compared with the core: which, how deep, and where on screen.
+priv fn differences(scene: native.Scene, text: str) -> str {
+    let out = ""
+    let lines = text.trim().split("\n")
+    if lines.len() != scene.nodes.len() { out.push("${lines.len()} views for ${scene.nodes.len()} nodes") }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..scene.nodes.len() { at.insert("${scene.nodes[i].id}", i) }
+    for line in lines {
+        let f = line.split(" ")
+        if f.len() < 7 { out.push("odd line [$line] "); continue }
+        let .Some(i) = at.lookup(f[1]) else { out.push("unknown view ${f[1]} "); continue }
+        let n = scene.nodes[i]
+        if f[0] != "${depth_of(scene.nodes, n.id)}" { out.push("${n.key} is ${f[0]} deep ") }
+        let b = scene.mem.bounds_of(n.id) ?? layout.Rect {}
+        let want: Vec<f64> = [b.x, b.y, b.w, b.h]
+        for k in 0..4u64 {
+            let got = std.num.parse_f64(f[3 + k]) ?? -9999.0
+            if (got - want[k]).abs() > 0.51 { out.push("${n.key} (kind ${f[2]}, line [$line]) has ${f[3 + k]} for ${want[k]} in place $k; ") }
+        }
+    }
+    move out
+}
+
+/// Lets GTK lay out, and returns the events that came in, leaving out sizes and frames.
+priv fn settle() -> u64 needs { native.Host } {
+    let n: u64 = 0
+    for _ in 0..4u64 {
+        native.Host.want_frame()
+        while true {
+            match native.next_signal(200.0) {
+                .Frame | .Idle => break
+                .Env(_) => {}
+                _ => n += 1
+            }
+        }
+    }
+    n
+}
+
+priv fn check_random(mut r: Report, env: native.Env, from: u64, to: u64) needs { native.Host, native.Probe, native.Gauge, std.sys.Stdio } {
+    let scene = native.Scene.new(env)
+    let views: u64 = 0
+    let events: u64 = 0
+    for seed in from..to {
+        let ops = scene.render<Tree, None>(Tree { seed: seed * 977 }, draw_tree)
+        let some = ops.len() > 0
+        native.show(scene.nodes, native.Update { ops: move ops, commands: [] })
+        if some { events += settle() }
+        let wrong = differences(scene, dump())
+        if !wrong.is_empty() {
+            r.check("random tree $seed", wrong, "")
+            break
+        }
+        views += scene.nodes.len()
+    }
+    if r.failed == 0 { r.check("random trees $from to ${to - 1}, $views views in all, stand where the core put them", "", "") }
+    r.check("updates made by the app are not events", "$events", "0")
+    let ops = native.diff(scene.nodes, [])
+    native.show([], native.Update { ops: move ops, commands: [] })
+    r.check("nothing is left", dump(), "")
+}
+
+priv enum Msg { Press, Tick(bool), Name(str), Level(f64), Card, Close, Open, Escape }
+priv struct State { presses: u64 = 0, ticked: bool = false, name: str = "", level: f64 = 0.0, cards: u64 = 0, open: bool = false, log: str = "" }
+
+priv fn draw(s: State, mut v: native.View<Msg>) {
+    v.view("page", style.new().fill()) { mut v =>
+        v.button("press", "Press ${s.presses}", .Press, enabled: s.presses < 2)
+        v.checkbox("tick", "Tick", s.ticked) { on => Msg.Tick(on) }
+        v.field("name", native.Field { text: s.name.clone(), hint: "Name" }, style.new()) { move t => Msg.Name(move t) }
+        v.slider("level", s.level, 0.0, 100.0) { x => Msg.Level(x) }
+        v.pressable("card", style.new().size(80.0, 30.0), .Card) { mut v => v.text("t", "Card ${s.cards}") }
+        v.scroll("list", style.new().h(60.0)) { mut v =>
+            for i in 0..20u64 { v.view("row-$i", style.new().h(20.0)) { mut v => v.text("t", "Row $i") } }
+        }
+        v.button("open", "Open", .Open)
+        if s.open {
+            v.overlay("menu", native.Anchor { to: v.id_of("open") }, style.new().size(100.0, 40.0), .Close) { mut v => v.text("m", "Menu") }
+        }
+        v.on_key("Escape", .Escape)
+    }
+}
+
+/// Accepts names of up to four letters, so longer ones have to be put back.
+priv fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
+    match move msg {
+        .Press => s.presses += 1
+        .Tick(on) => s.ticked = on
+        .Name(name) => if name.len() <= 4 { s.name = move name }
+        .Level(x) => s.level = x
+        .Card => { s.cards += 1; cx.focus(["page", "name"]); cx.reveal(["page", "list", "row-10"]) }
+        .Close => s.open = false
+        .Open => s.open = true
+        .Escape => s.log = "escape"
+    }
+}
+
+/// Handles everything the user did and returns how many events there were.
+priv fn work(mut scene: native.Scene, mut s: State) -> u64 needs { native.Host, native.Gauge } {
+    let n: u64 = 0
+    let later: Vec<native.Later<Msg>> = []
+    while true {
+        match native.next_signal(0.0) {
+            .Input(event) => {
+                let u = scene.send(move event, mut s, draw, on, mut later)
+                native.show(scene.nodes, u)
+                n += 1
+            }
+            .Env(_) | .Frame => {}
+            _ => break
+        }
+    }
+    n
+}
+
+/// The line of the dump for the view at `path`, without depth and id.
+priv fn line_of(path: [str]) -> str needs { native.Probe } {
+    let id = "${native.id(path)}"
+    for line in dump().split("\n") {
+        let f = line.split(" ")
+        if f.len() > 7 && f[1] == id {
+            let out = ""
+            for i in 7..f.len() { if i > 7 { out.push(" ") }; out.push(f[i]) }
+            return move out
+        }
+    }
+    "(none)"
+}
+
+// The numbers of `BN_EV_*`.
+priv const PRESS: u32 = 1
+priv const FOCUS: u32 = 5
+priv const KEY: u32 = 6
+priv const TEXT: u32 = 9
+priv const NUMBER: u32 = 12
+priv const SCROLL: u32 = 14
+
+priv fn check_input(mut r: Report, env: native.Env) needs { native.Host, native.Probe, native.Gauge, std.sys.Stdio } {
+    let s = State {}
+    let scene = native.Scene.new(env)
+    let first = scene.render(s, draw)
+    native.show(scene.nodes, native.Update { ops: move first, commands: [] })
+    let _ = settle()
+    r.check("first frame", differences(scene, dump()), "")
+
+    let press = native.id(["page", "press"])
+    let _ = native.Probe.act(PRESS, press, 0.0, 0.0, "")
+    let n = work(mut scene, mut s)
+    r.check("a press reaches the app once", "$n ${s.presses}", "1 1")
+    let _ = native.Probe.act(PRESS, press, 0.0, 0.0, "")
+    let _ = work(mut scene, mut s)
+    let took = native.Probe.act(PRESS, press, 0.0, 0.0, "")
+    r.check("a disabled button does nothing", "$took ${work(mut scene, mut s)} ${s.presses}", "0 0 2")
+
+    let _ = native.Probe.act(PRESS, native.id(["page", "tick"]), 0.0, 0.0, "")
+    let ticks = work(mut scene, mut s)
+    r.check("a tick reaches the app once", "$ticks ${s.ticked}", "1 true")
+
+    let name = native.id(["page", "name"])
+    let _ = native.Probe.act(TEXT, name, 0.0, 0.0, "h\u{e9}")
+    let _ = work(mut scene, mut s)
+    let _ = native.Probe.act(TEXT, name, 0.0, 0.0, "y")
+    let _ = work(mut scene, mut s)
+    r.check("typing keeps the text and the cursor", line_of(["page", "name"]), "h\u{e9}y|3")
+    let _ = native.Probe.act(TEXT, name, 0.0, 0.0, "!!")
+    let edits = work(mut scene, mut s)
+    r.check("a refused edit is put back", "$edits ${line_of(["page", "name"])}", "1 h\u{e9}y|3")
+
+    let _ = native.Probe.act(NUMBER, native.id(["page", "level"]), 40.0, 0.0, "")
+    let _ = work(mut scene, mut s)
+    r.check("a slide reaches the app", "${s.level.to_u64()}", "40")
+
+    let _ = native.Probe.act(PRESS, native.id(["page", "card"]), 0.0, 0.0, "")
+    let _ = work(mut scene, mut s)
+    let _ = settle()
+    r.check("a view can be pressed and its text follows", line_of(["page", "card", "t"]), "Card 1")
+    r.check("a command moves the focus", line_of(["page", "name"]), "h\u{e9}y|3 [focus]")
+    let _ = work(mut scene, mut s)
+    r.check("a command scrolls a row into view", "${scene.mem.scroll(native.id(["page", "list"])).y.to_u64()}", "160")
+
+    let _ = native.Probe.act(KEY, 0, 0.0, 0.0, "Escape")
+    let _ = work(mut scene, mut s)
+    r.check("a key reaches the page from inside", s.log, "escape")
+    s.log = ""
+    let _ = native.Probe.act(PRESS, native.id(["page", "open"]), 0.0, 0.0, "")
+    let _ = work(mut scene, mut s)
+    let _ = settle()
+    r.check("an overlay stands where the core put it", "${s.open} ${differences(scene, dump())}", "true ")
+    let _ = native.Probe.act(KEY, 0, 0.0, 0.0, "Escape")
+    let _ = work(mut scene, mut s)
+    r.check("Escape closes the overlay and nothing else", "${s.open} ${s.log}", "false ")
+
+    // The event is queued before the view goes away.
+    let _ = native.Probe.act(TEXT, name, 0.0, 0.0, "x")
+    native.show([], native.Update { ops: native.diff(scene.nodes, []), commands: [] })
+    scene.nodes = []
+    let _ = scene.render<State, Msg>(s) { _s, mut _v => () }
+    let _ = work(mut scene, mut s)
+    r.check("an event for a removed view is dropped", s.name, "h\u{e9}y")
+}
+
+priv fn window() -> native.Env needs { native.Host } {
+    while true { if native.next_signal(2000.0) is .Env(e) && e.width > 0.0 { return e } }
+    native.Env {}
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let r = Report {}
+    let args = std.os.args()
+    let from = std.num.parse_u64(args.get(0) ?? "1") ?? 1
+    let to = std.num.parse_u64(args.get(1) ?? "401") ?? 401
+    provide { native.Host, native.Probe, native.Gauge.Native } {
+        if native.Host.open("Checks", 480.0, 640.0) == 0 {
+            std.sys.Stdio.eprintln("no display: run scripts/check.sh")
+            return 1
+        }
+        let env = window()
+        check_random(mut r, env, from, to)
+        check_input(mut r, env)
+        native.Host.close()
+    }
+    if r.failed == 0 { 0 } else { 1 }
+}

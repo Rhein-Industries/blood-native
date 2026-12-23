@@ -1,48 +1,40 @@
 /* The interface between `native` and a platform host. `native/host.blood` declares the same
- * functions. A host creates and updates the platform's own widgets and queues what the user does;
- * it holds no app state. Every call happens on the main thread.
+ * functions. A host creates and updates the platform's own views and queues what the user does; it
+ * holds no app state. Every call happens on the main thread, except bn_wake.
  *
- * `id` is never 0. An id the host does not know is ignored. Text is UTF-8 and not NUL-terminated.
- * Changes made through these functions must not come back as events. */
+ * Changes made through bn_apply must not come back as events. A node the host does not know is
+ * ignored. */
 #ifndef BLOOD_NATIVE_HOST_H
 #define BLOOD_NATIVE_HOST_H
 
-#include <stddef.h>
-#include <stdint.h>
-
-enum { BN_COLUMN, BN_ROW, BN_LABEL, BN_BUTTON, BN_CHECKBOX, BN_FIELD, BN_SLIDER };
-enum { BN_EV_NONE, BN_EV_PRESS, BN_EV_TOGGLE, BN_EV_TEXT, BN_EV_NUMBER, BN_EV_CLOSE };
+#include "bn_wire.h"
 
 /* Opens the window. Returns 0 if there is no display. */
-uint32_t bn_open(const uint8_t *title, size_t title_len, uint32_t width, uint32_t height);
+uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double height);
 void bn_close(void);
 
-/* `after` is the sibling to follow, or 0 to come first. `parent` 0 is the window itself. */
-void bn_create(uint64_t id, uint32_t kind, uint64_t parent, uint64_t after);
-void bn_remove(uint64_t id);
-void bn_move(uint64_t id, uint64_t after);
+/* Carries out one change buffer (see bn_wire.h). Returns 0 if it could not be read to its end. */
+uint32_t bn_apply(const uint8_t *bytes, size_t len);
 
-void bn_set_text(uint64_t id, const uint8_t *text, size_t len);
-void bn_set_hint(uint64_t id, const uint8_t *text, size_t len);
-void bn_set_range(uint64_t id, double lo, double hi);
-void bn_set_value(uint64_t id, double value);
-void bn_set_enabled(uint64_t id, uint32_t on);
-void bn_set_box(uint64_t id, uint32_t gap, uint32_t pad, uint32_t grow);
+/* Sizes the content of a node of kind `kind`. A width or height below 0 is not known yet. Writes
+ * width, height and the distance from the top to the first baseline. */
+void bn_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, double h, double room_w, double *out, size_t cap);
 
-/* Takes the next event and returns its BN_EV_* kind. With `block`, sleeps until there is one;
- * otherwise handles what is pending and returns BN_EV_NONE if nothing came of it. The other
- * functions describe the event last taken. */
-uint32_t bn_next(uint32_t block);
-uint64_t bn_event_id(void);
-double bn_event_number(void);
-size_t bn_event_text_len(void);
-void bn_event_text(uint8_t *out, size_t cap);
+/* Waits up to `ms` milliseconds for an event, without end if `ms` is below 0, and returns its size
+ * in bytes, or 0 if there was none. bn_read copies the event last returned. */
+size_t bn_next(double ms);
+void bn_read(uint8_t *out, size_t cap);
 
-/* For tests: acts on a widget the way the user would, and describes the widgets that exist.
- * bn_probe_dump returns the length of the description, whatever `cap` is. */
-void bn_probe_press(uint64_t id);
-void bn_probe_type(uint64_t id, const uint8_t *text, size_t len);
-void bn_probe_slide(uint64_t id, double value);
+/* Asks for one BN_EV_FRAME when the next frame is due. */
+void bn_want_frame(void);
+/* Milliseconds since the host started. */
+double bn_now(void);
+/* Makes bn_next return, from any thread. */
+void bn_wake(void);
+
+/* For tests: acts on a node the way the user would (`what` is a BN_EV_*), and describes the views
+ * that exist. bn_probe_dump returns the length of the description, whatever `cap` is. */
+uint32_t bn_probe(uint32_t what, uint64_t id, double a, double b, const uint8_t *text, size_t len);
 size_t bn_probe_dump(uint8_t *out, size_t cap);
 
 #endif

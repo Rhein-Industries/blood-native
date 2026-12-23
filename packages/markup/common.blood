@@ -1,0 +1,287 @@
+// Ported from nsh crates/nsh-base/src/text_view/common.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// What the Markdown and HTML readers share: pushing inline content, declared patterns, headings'
+/// anchors.
+namespace markup
+
+/// Adds `text` to `out`, to its last text when it ends with one.
+fn push_text(mut out: Vec<Inline>, text: str) {
+    if text.is_empty() { return }
+    let joined = ""
+    if out.len() > 0 && out[out.len() - 1] is .Text { .. } {
+        let last = out.try_pop()
+        if move last is .Some(.Text { text: before }) { joined = move before }
+    }
+    joined.push(text)
+    out.push(.Text { text: move joined })
+}
+
+/// Adds `inline` to `out`, joining text to text.
+fn push_inline(mut out: Vec<Inline>, move inline: Inline) {
+    match move inline {
+        .Text { text } => push_text(mut out, text)
+        other => out.push(move other)
+    }
+}
+
+/// Adds `more` to `out`, joining text to text.
+fn extend_inlines(mut out: Vec<Inline>, move more: Vec<Inline>) {
+    for inline in move more { push_inline(mut out, move inline) }
+}
+
+/// Whether content shows nothing.
+fn is_blank_content(content: Vec<Inline>) -> bool {
+    for inline in content {
+        if !(inline is .Text { text } && is_blank_text(text)) { return false }
+    }
+    true
+}
+
+/// What a formatting element does to its content.
+enum Format { Strong, Emphasis, Strikethrough, Underline, Highlight(Option<str>), TextStyle(Option<str>), Superscript, Subscript, Small }
+
+/// `content` formatted.
+fn Format.of(move format: Format, move content: Vec<Inline>) -> Inline {
+    match move format {
+        .Strong => .Strong { content: move content }
+        .Emphasis => .Emphasis { content: move content }
+        .Strikethrough => .Strikethrough { content: move content }
+        .Underline => .Underline { content: move content }
+        .Highlight(color) => .Highlight { content: move content, color: move color }
+        .TextStyle(color) => .TextStyle { content: move content, color: move color }
+        .Superscript => .Superscript { content: move content }
+        .Subscript => .Subscript { content: move content }
+        .Small => .Small { content: move content }
+    }
+}
+
+/// An inline taken apart: a formatting element's format and content, or any other inline whole.
+enum Taken { Formatted(Format, Vec<Inline>), Other(Inline) }
+
+/// `inline` taken apart. A link is not formatting: each reader treats its content in its own way.
+fn take_format(move inline: Inline) -> Taken {
+    match move inline {
+        .Strong { content } => .Formatted(.Strong, move content)
+        .Emphasis { content } => .Formatted(.Emphasis, move content)
+        .Strikethrough { content } => .Formatted(.Strikethrough, move content)
+        .Underline { content } => .Formatted(.Underline, move content)
+        .Highlight { content, color } => .Formatted(.Highlight(move color), move content)
+        .TextStyle { content, color } => .Formatted(.TextStyle(move color), move content)
+        .Superscript { content } => .Formatted(.Superscript, move content)
+        .Subscript { content } => .Formatted(.Subscript, move content)
+        .Small { content } => .Formatted(.Small, move content)
+        other => .Other(move other)
+    }
+}
+
+/// `inlines` with the links and images `options` leaves off made plain: a link is its content, an
+/// image its `alt` text.
+fn without_links_and_images(options: Options, move inlines: Vec<Inline>) -> Vec<Inline> {
+    if options.links && options.images { return move inlines }
+    let out: Vec<Inline> = Vec.with_capacity(inlines.len())
+    for inline in move inlines {
+        match move take_format(move inline) {
+            .Formatted(format, content) => out.push(Format.of(move format, without_links_and_images(options, move content)))
+            .Other(.Text { text }) => push_text(mut out, text)
+            .Other(.Link { url, title, content }) => {
+                let plain = without_links_and_images(options, move content)
+                if options.links {
+                    out.push(.Link { url: move url, title: move title, content: move plain })
+                } else {
+                    extend_inlines(mut out, move plain)
+                }
+            }
+            .Other(.Image { image }) => if options.images { out.push(.Image { image: move image }) } else { push_text(mut out, image.alt) }
+            .Other(.Custom { node }) => {
+                let changed = move node
+                changed.content = without_links_and_images(options, std.mem.take(mut changed.content))
+                out.push(.Custom { node: move changed })
+            }
+            .Other(other) => out.push(move other)
+        }
+    }
+    move out
+}
+
+/// `content` with the links in it replaced by their own content: links do not contain links, and a
+/// bare URL in a link's text is read as one.
+fn unlink(move content: Vec<Inline>) -> Vec<Inline> {
+    if !has_link(content) { return move content }
+    let out: Vec<Inline> = Vec.with_capacity(content.len())
+    for inline in move content {
+        match move take_format(move inline) {
+            .Formatted(format, inner) => push_inline(mut out, Format.of(move format, unlink(move inner)))
+            .Other(other) => match move other {
+                .Link { content: inner, .. } => extend_inlines(mut out, unlink(move inner))
+                plain => push_inline(mut out, move plain)
+            }
+        }
+    }
+    move out
+}
+
+priv fn has_link(content: Vec<Inline>) -> bool {
+    for inline in content {
+        match inline {
+            .Link { .. } => return true
+            .Strong { content: inner }
+            | .Emphasis { content: inner }
+            | .Strikethrough { content: inner }
+            | .Underline { content: inner }
+            | .Highlight { content: inner, .. }
+            | .TextStyle { content: inner, .. }
+            | .Superscript { content: inner }
+            | .Subscript { content: inner }
+            | .Small { content: inner } => if has_link(inner) { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `inlines` with the matches of `patterns` turned into custom nodes named by their extension.
+/// Text inside code, links, keys, formulas and custom nodes is left alone.
+fn apply_patterns(patterns: Vec<Pattern>, move inlines: Vec<Inline>) -> Vec<Inline> {
+    if patterns.is_empty() { return move inlines }
+    let out: Vec<Inline> = Vec.with_capacity(inlines.len())
+    for inline in move inlines {
+        match move take_format(move inline) {
+            .Formatted(format, content) => out.push(Format.of(move format, apply_patterns(patterns, move content)))
+            .Other(.Text { text }) => split_at_patterns(patterns, text, mut out)
+            .Other(other) => out.push(move other)
+        }
+    }
+    move out
+}
+
+/// A pattern's next match: `Unknown` until it is searched, `End` when there is none.
+@derive(Copy)
+priv enum NextMatch { Unknown, At(u64, u64), End }
+
+/// Splits `text` at the patterns' matches into `out`: at each point the earliest match wins, the
+/// first declared on a tie. A pattern is searched again only once passed, so many matches take one
+/// scan of the text for each pattern.
+priv fn split_at_patterns(patterns: Vec<Pattern>, text: str, mut out: Vec<Inline>) {
+    let next: Vec<NextMatch> = [.Unknown for _ in 0..patterns.len()]
+    let at: u64 = 0
+    loop {
+        let best: Option<(u64, u64, u64)> = .None
+        for i in 0..patterns.len() {
+            let stale = match next[i] {
+                .Unknown => true
+                .At(from, _) => from < at
+                .End => false
+            }
+            if stale {
+                next[i] = match find_non_empty(patterns[i].matcher, text, at) {
+                    .Some((from, to)) => .At(from, to)
+                    .None => .End
+                }
+            }
+            if next[i] is .At(from, to) {
+                let earlier = match best {
+                    .Some((first, _, _)) => from < first
+                    .None => true
+                }
+                if earlier { best = .Some((from, to, i)) }
+            }
+        }
+        let .Some((from, to, i)) = best else { break }
+        if from > at { out.push(.Text { text: cut(text, at, from) }) }
+        out.push(.Custom { node: match_node(patterns[i], text, from) })
+        at = to
+    }
+    if at < text.len() { out.push(.Text { text: cut(text, at, text.len()) }) }
+}
+
+/// The first match of `matcher` in `text` from `from` on that is not empty.
+priv fn find_non_empty(matcher: regex.Matcher, text: str, from: u64) -> Option<(u64, u64)> {
+    let at = from
+    while at < text.len() {
+        let span = matcher.find_bytes_at(text, at)?
+        if span.hi > span.lo { return .Some((span.lo, span.hi)) }
+        at = span.hi
+        let .Some(c) = char_after(text, at) else { return .None }
+        at += char_len(c)
+    }
+    .None
+}
+
+/// The node of the match of `pattern` that starts at `from`.
+priv fn match_node(pattern: Pattern, text: str, from: u64) -> CustomNode {
+    let node = CustomNode { name: pattern.name.clone() }
+    let .Some(found) = pattern.matcher.captures_at(text, from) else { return move node }
+    let names = pattern.matcher.capture_names()
+    for i in 0..found.len() {
+        let .Some(span) = found.get(i) else { continue }
+        let group: str = cut(text, span.lo, span.hi)
+        if i == 0 {
+            node.text = move group
+            continue
+        }
+        put_attribute(mut node.attributes, "$i", group)
+        if i - 1 < names.len() && !names[i - 1].is_empty() { put_attribute(mut node.attributes, names[i - 1], group) }
+    }
+    move node
+}
+
+/// GitHub's anchor of a heading of text `text`: lower case, punctuation removed, spaces as hyphens
+/// (`Getting started!` is `getting-started`).
+pub fn heading_slug(text: str) -> str {
+    let out = ""
+    for c in trim_text(text).chars() {
+        let code: u32 = c
+        if code == 32 {
+            out.push("-")
+        } else if code == 45 || code == 95 || std.text.is_alphanumeric(c) {
+            out.push_char(std.text.lower_char(c))
+        }
+    }
+    move out
+}
+
+/// The anchors of the headings of one document, made unique as GitHub makes them: the second
+/// `intro` is `intro-1`, the third `intro-2`.
+pub struct Slugger {
+    seen: std.Map<str, u32>
+    /// Since [[Slugger.mark]]: each name changed and the count it had, `None` for a new name.
+    changed: Option<Vec<(str, Option<u32>)>>
+}
+
+pub fn Slugger.new() -> Slugger { Slugger { seen: std.Map.new(), changed: .None } }
+
+/// The anchor of the next heading of text `text`.
+pub fn Slugger.slug(mut s: Slugger, text: str) -> str {
+    let base = heading_slug(text)
+    let candidate = base.clone()
+    while s.seen.contains(candidate) {
+        let count = s.seen.get(base) ?? 0
+        s.note(base, .Some(count))
+        s.seen.insert(base.clone(), count + 1)
+        candidate = "$base-${count + 1}"
+    }
+    s.note(candidate, .None)
+    s.seen.insert(candidate.clone(), 0)
+    move candidate
+}
+
+fn Slugger.note(mut s: Slugger, name: str, count: Option<u32>) {
+    if s.changed is .None { return }
+    let changed = std.mem.replace(mut s.changed, .None) ?? []
+    changed.push((owned(name), count))
+    s.changed = .Some(move changed)
+}
+
+/// Remembers the headings so far: [[Slugger.rewind]] forgets the ones after them.
+pub fn Slugger.mark(mut s: Slugger) { s.changed = .Some([]) }
+
+/// Forgets the headings since [[Slugger.mark]], whose anchors are free again.
+pub fn Slugger.rewind(mut s: Slugger) {
+    let changed = std.mem.replace(mut s.changed, .None) ?? []
+    while changed.try_pop() is .Some((name, count)) {
+        match count {
+            .Some(n) => { let _ = s.seen.insert(name.clone(), n) }
+            .None => { let _ = s.seen.remove(name) }
+        }
+    }
+}

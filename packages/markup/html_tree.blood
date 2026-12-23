@@ -1,0 +1,1039 @@
+/// The tree a browser builds from HTML, unclosed and misplaced tags included: the living standard's
+/// tree construction for what is in the body. Frames and forms' special cases are left out, and so
+/// are comments.
+namespace markup
+
+/// A node of the tree: an element, or text when it has no `name`.
+struct HtmlNode {
+    name: str
+    text: str = ""
+    attributes: Vec<Attribute> = []
+    children: Vec<u64> = []
+    parent: u64
+    /// In MathML or SVG, whose elements close themselves with `/>`.
+    foreign: bool = false
+}
+
+/// The nodes of an HTML text. The first is its body.
+struct HtmlTree { nodes: Vec<HtmlNode> }
+
+/// Elements deeper than this are next to each other: a text may open any number of them.
+priv const MAX_OPEN_ELEMENTS: u64 = 400
+
+/// How many formatting elements are opened again in each new block.
+priv const MAX_FORMATS: u64 = 64
+
+priv struct TreeBuilder {
+    nodes: Vec<HtmlNode>
+    /// The elements that are open, the body first.
+    open: Vec<u64>
+    /// The formatting elements that go on in the next block, `None` where a cell or an object
+    /// starts.
+    formats: Vec<Option<u64>> = []
+    /// How many tables are open.
+    tables: u64 = 0
+    /// Whether what is misplaced in a table goes before it.
+    foster: bool = false
+    /// Whether the body has content yet: the white space before it is none.
+    started: bool = false
+    /// Without a doctype a table stays in the paragraph it is in.
+    quirks: bool = true
+    /// The next text starts after a `<pre>`, whose first line break is none.
+    after_pre: bool = false
+    /// The form that is open: there is no other one inside it.
+    form: Option<u64> = .None
+}
+
+/// The tree of `source`, a fragment or a page. The elements `closing` have no content when their tag
+/// ends with `/>`.
+fn parse_html_tree(source: str, closing: Vec<str>) -> HtmlTree {
+    let b = TreeBuilder { nodes: [HtmlNode { name: "body", parent: 0 }], open: [0] }
+    let i: u64 = 0
+    // The text since the last tag or comment.
+    let text = ""
+    while i < source.len() {
+        if b.in_foreign() && std.text.matches_at(source, i, "<![CDATA[") {
+            b.text(std.mem.take(mut text))
+            let start = i + 9
+            let end = std.text.find_sub_in(source, start, source.len(), "]]>") ?? source.len()
+            b.insert_text(source[start..end])
+            i = std.num.min<u64>(end + 3, source.len())
+            continue
+        }
+        let (token, end) = html_token(source, i)
+        i = end
+        let after_pre = std.mem.replace(mut b.after_pre, false)
+        if token is .Some(.Text { text: more }) {
+            text.push(if after_pre { more.strip_prefix("\n") ?? more } else { more })
+            continue
+        }
+        b.text(std.mem.take(mut text))
+        match move token {
+            .Some(.Open { name, attributes, closed }) => {
+                let html = !b.in_foreign()
+                let raw = html && is_raw_element(name)
+                let place = b.nodes.len()
+                b.open_tag(name, move attributes, closed)
+                if closed && closing.contains(name) {
+                    b.close_tag(name)
+                    continue
+                }
+                if raw && b.nodes.len() > place {
+                    // Its content is text up to its closing tag.
+                    let to = if name == "plaintext" { source.len() } else { raw_text_end(source, i, name) }
+                    let text: str = if name == "textarea" || name == "title" { html_text(source[i..to], false) } else { cut(source, i, to) }
+                    b.insert_text(text)
+                    let element = b.nodes.len() - 1
+                    if b.nodes[element].name.is_empty() { element = b.nodes[element].parent }
+                    b.pop_through(element)
+                    i = if to == source.len() { to } else { std.num.min<u64>(find_byte(source, to, '>') + 1, source.len()) }
+                }
+            }
+            .Some(.Close { name }) => b.close_tag(name)
+            .Some(.Doctype { quirks }) => if !b.started { b.quirks = quirks }
+            .Some(.Text { .. }) | .None => {}
+        }
+    }
+    b.text(move text)
+    HtmlTree { nodes: std.mem.take(mut b.nodes) }
+}
+
+priv fn is_raw_element(name: str) -> bool {
+    match name {
+        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "title" | "textarea" | "plaintext" => true
+        _ => false
+    }
+}
+
+// --- The open elements -------------------------------------------------------
+
+priv fn TreeBuilder.current(b: TreeBuilder) -> u64 { b.open[b.open.len() - 1] }
+
+/// Whether the node `node` is an element of HTML of this name.
+priv fn TreeBuilder.is(b: TreeBuilder, node: u64, name: str) -> bool { !b.nodes[node].foreign && b.nodes[node].name == name }
+
+/// Closes the last open element.
+priv fn TreeBuilder.pop(mut b: TreeBuilder) {
+    if b.open.len() < 2 { return }
+    let node = b.current()
+    if b.is(node, "table") { b.tables -= 1 }
+    let _ = b.open.try_pop()
+}
+
+/// Closes the open elements up to the element `node`.
+priv fn TreeBuilder.pop_through(mut b: TreeBuilder, node: u64) {
+    if !b.open.contains(node) { return }
+    while b.open.len() > 1 && b.current() != node { b.pop() }
+    b.pop()
+}
+
+/// Closes the open elements up to the last one named `name`.
+priv fn TreeBuilder.pop_until(mut b: TreeBuilder, name: str) {
+    while b.open.len() > 1 {
+        let done = b.is(b.current(), name)
+        b.pop()
+        if done { return }
+    }
+}
+
+/// Closes the elements whose end tag may be left out, but not one named `but`.
+priv fn TreeBuilder.imply_ends(mut b: TreeBuilder, but: str) {
+    while b.open.len() > 1 && !b.nodes[b.current()].foreign {
+        let name = b.nodes[b.current()].name
+        if name == but { return }
+        match name {
+            "dd" | "dt" | "li" | "optgroup" | "option" | "p" | "rb" | "rp" | "rt" | "rtc" => {}
+            _ => return
+        }
+        b.pop()
+    }
+}
+
+/// What the search for an open element does not look past.
+@derive(Copy, Eq)
+priv enum Scope { Element, Button, ListItem, Table }
+
+/// The last open element named `name` in `scope`.
+priv fn TreeBuilder.in_scope(b: TreeBuilder, name: str, scope: Scope) -> Option<u64> {
+    let i = b.open.len()
+    while i > 1 {
+        i -= 1
+        let node = b.open[i]
+        if b.is(node, name) { return .Some(node) }
+        if b.ends_scope(node, scope) { return .None }
+    }
+    .None
+}
+
+priv fn TreeBuilder.ends_scope(b: TreeBuilder, node: u64, scope: Scope) -> bool {
+    let name = b.nodes[node].name
+    if b.nodes[node].foreign { return scope != .Table && b.is_integration_point(node) }
+    match name {
+        "table" | "template" | "html" => true
+        "applet" | "caption" | "td" | "th" | "marquee" | "object" => scope != .Table
+        "button" => scope == .Button
+        "ol" | "ul" => scope == .ListItem
+        _ => false
+    }
+}
+
+/// Whether `name` is an element that ends the search for an open one its closing tag names.
+priv fn is_special(name: str) -> bool {
+    if is_heading_name(name) { return true }
+    match name {
+        "address" | "applet" | "area" | "article" | "aside" | "base" | "basefont" | "bgsound" | "blockquote" | "body" | "br" | "button" => true
+        "caption" | "center" | "col" | "colgroup" | "dd" | "details" | "dir" | "div" | "dl" | "dt" | "embed" | "fieldset" | "figcaption" => true
+        "figure" | "footer" | "form" | "frame" | "frameset" | "head" | "header" | "hgroup" | "hr" | "html" | "iframe" | "img" | "input" => true
+        "li" | "link" | "listing" | "main" | "marquee" | "menu" | "meta" | "nav" | "noembed" | "noframes" | "noscript" | "object" | "ol" => true
+        "p" | "param" | "plaintext" | "pre" | "script" | "section" | "select" | "source" | "style" | "summary" | "table" | "tbody" | "td" => true
+        "template" | "textarea" | "tfoot" | "th" | "thead" | "title" | "tr" | "track" | "ul" | "wbr" | "xmp" => true
+        _ => false
+    }
+}
+
+priv fn is_heading_name(name: str) -> bool { name.len() == 2 && name.byte(0) == 'h' && name.byte(1) >= '1' && name.byte(1) <= '6' }
+
+/// The blocks that close a paragraph and are closed by their own tag.
+priv fn is_plain_block(name: str) -> bool {
+    match name {
+        "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" => true
+        "figure" | "footer" | "header" | "hgroup" | "main" | "menu" | "nav" | "ol" | "search" | "section" | "summary" | "ul" => true
+        _ => false
+    }
+}
+
+priv fn is_format_name(name: str) -> bool {
+    match name {
+        "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s" | "small" | "strike" | "strong" | "tt" | "u" => true
+        _ => false
+    }
+}
+
+priv fn is_table_part(name: str) -> bool {
+    match name {
+        "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => true
+        _ => false
+    }
+}
+
+priv fn is_table_section(name: str) -> bool { name == "tbody" || name == "tfoot" || name == "thead" }
+
+// --- Insertion ----------------------------------------------------------------
+
+/// Where a node goes that is inserted in `target`: its parent, and its place among the children.
+priv fn TreeBuilder.place(b: TreeBuilder, target: u64) -> (u64, u64) {
+    let name = b.nodes[target].name
+    if b.foster && !b.nodes[target].foreign && (name == "table" || is_table_section(name) || name == "tr") {
+        let i = b.open.len()
+        while i > 1 {
+            i -= 1
+            if b.is(b.open[i], "table") {
+                let table = b.open[i]
+                let parent = b.nodes[table].parent
+                let siblings = b.nodes[parent].children
+                let at = siblings.len()
+                while at > 0 {
+                    at -= 1
+                    if siblings[at] == table { return (parent, at) }
+                }
+                return (b.open[i - 1], b.nodes[b.open[i - 1]].children.len())
+            }
+        }
+    }
+    (target, b.nodes[target].children.len())
+}
+
+/// Puts the node `node` at a place [[TreeBuilder.place]] gave.
+priv fn TreeBuilder.put(mut b: TreeBuilder, node: u64, place: (u64, u64)) {
+    let (parent, at) = place
+    b.nodes[node].parent = parent
+    let _ = b.nodes[parent].children.insert(at, node) ?? ()
+}
+
+/// Adds an element to what is open and opens it.
+priv fn TreeBuilder.insert(mut b: TreeBuilder, name: str, move attributes: Vec<Attribute>) -> u64 {
+    let node = b.insert_whole(name, move attributes, false)
+    b.push_open(node)
+    node
+}
+
+/// Adds an element that is not opened.
+priv fn TreeBuilder.insert_whole(mut b: TreeBuilder, name: str, move attributes: Vec<Attribute>, foreign: bool) -> u64 {
+    let place = b.place(b.current())
+    b.nodes.push(HtmlNode { name: owned(name), attributes: move attributes, parent: 0, foreign })
+    let node = b.nodes.len() - 1
+    b.put(node, place)
+    node
+}
+
+priv fn TreeBuilder.push_open(mut b: TreeBuilder, node: u64) {
+    if b.open.len() >= MAX_OPEN_ELEMENTS { return }
+    if b.is(node, "table") { b.tables += 1 }
+    b.open.push(node)
+}
+
+/// Adds text, to the text before it.
+priv fn TreeBuilder.insert_text(mut b: TreeBuilder, text: str) {
+    if text.is_empty() { return }
+    let (parent, at) = b.place(b.current())
+    if at > 0 {
+        let last = b.nodes[parent].children[at - 1]
+        if b.nodes[last].name.is_empty() {
+            b.nodes[last].text.push(text)
+            return
+        }
+    }
+    b.nodes.push(HtmlNode { name: "", text: owned(text), parent: 0 })
+    b.put(b.nodes.len() - 1, (parent, at))
+}
+
+priv fn TreeBuilder.text(mut b: TreeBuilder, move text: str) {
+    if text.is_empty() { return }
+    let start = blank_end(text)
+    let blank = start == text.len()
+    if !b.started {
+        if blank { return }
+        b.started = true
+        text = cut(text, start, text.len())
+    }
+    if b.in_foreign() {
+        b.insert_text(text)
+        return
+    }
+    let mode = b.mode()
+    if mode == .ColumnGroup && !blank {
+        b.insert_text(text[0..start])
+        text = cut(text, start, text.len())
+        b.pop()
+        mode = b.mode()
+    }
+    if !blank && (mode == .Table || mode == .TableBody || mode == .Row) {
+        b.foster = true
+        b.reopen_formats()
+        b.insert_text(text)
+        b.foster = false
+        return
+    }
+    if mode == .Body || mode == .Cell || mode == .Caption { b.reopen_formats() }
+    b.insert_text(text)
+}
+
+/// Where the white space `text` starts with ends.
+fn blank_end(text: str) -> u64 {
+    let i: u64 = 0
+    while i < text.len() && is_html_space(text.byte(i)) { i += 1 }
+    i
+}
+
+/// What part of a table is open.
+@derive(Copy, Eq)
+priv enum TreeMode { Body, Table, Caption, ColumnGroup, TableBody, Row, Cell }
+
+priv fn TreeBuilder.mode(b: TreeBuilder) -> TreeMode {
+    if b.tables == 0 { return .Body }
+    let i = b.open.len()
+    while i > 1 {
+        i -= 1
+        let node = b.open[i]
+        if b.nodes[node].foreign { continue }
+        match b.nodes[node].name {
+            "td" | "th" => return .Cell
+            "tr" => return .Row
+            "tbody" | "tfoot" | "thead" => return .TableBody
+            "caption" => return .Caption
+            "colgroup" => return .ColumnGroup
+            "table" => return .Table
+            "template" => return .Body
+            _ => {}
+        }
+    }
+    .Body
+}
+
+// --- Formatting elements ------------------------------------------------------
+
+/// Opens again the formatting elements that a block has closed.
+priv fn TreeBuilder.reopen_formats(mut b: TreeBuilder) {
+    let i = b.formats.len()
+    while i > 0 {
+        match b.formats[i - 1] {
+            .Some(node) => if b.open.contains(node) { break }
+            .None => break
+        }
+        i -= 1
+    }
+    while i < b.formats.len() {
+        if b.formats[i] is .Some(node) {
+            let name = b.nodes[node].name.clone()
+            let attributes = b.nodes[node].attributes.clone()
+            b.formats[i] = .Some(b.insert(name, move attributes))
+        }
+        i += 1
+    }
+}
+
+/// Opens the formatting element `name`.
+priv fn TreeBuilder.insert_format(mut b: TreeBuilder, name: str, move attributes: Vec<Attribute>) {
+    b.reopen_formats()
+    let node = b.insert(name, move attributes)
+    // At most three equal ones go on.
+    let same: u64 = 0
+    let first: u64 = 0
+    let i = b.formats.len()
+    while i > 0 {
+        i -= 1
+        let .Some(other) = b.formats[i] else { break }
+        if b.nodes[other].name == name && b.nodes[other].attributes == b.nodes[node].attributes {
+            same += 1
+            first = i
+        }
+    }
+    if same >= 3 { let _ = b.formats.remove(first) ?? .None }
+    if b.formats.len() >= MAX_FORMATS { let _ = b.formats.remove(0) ?? .None }
+    b.formats.push(.Some(node))
+}
+
+/// Forgets the formatting elements since the last cell or object started.
+priv fn TreeBuilder.clear_formats(mut b: TreeBuilder) {
+    while b.formats.try_pop() is .Some(format) {
+        if format is .None { return }
+    }
+}
+
+/// The place in the formatting elements of the last `name` since a cell or object started.
+priv fn TreeBuilder.format_named(b: TreeBuilder, name: str) -> Option<u64> {
+    let i = b.formats.len()
+    while i > 0 {
+        i -= 1
+        let .Some(node) = b.formats[i] else { return .None }
+        if b.nodes[node].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn TreeBuilder.format_place(b: TreeBuilder, node: u64) -> Option<u64> {
+    for i in 0..b.formats.len() {
+        if b.formats[i] is .Some(other) && other == node { return .Some(i) }
+    }
+    .None
+}
+
+priv fn TreeBuilder.open_place(b: TreeBuilder, node: u64) -> Option<u64> {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        if b.open[i] == node { return .Some(i) }
+    }
+    .None
+}
+
+/// Closes the formatting element `name` (the standard's adoption agency): what a block inside it
+/// still holds stays formatted.
+priv fn TreeBuilder.close_format(mut b: TreeBuilder, name: str) {
+    if b.is(b.current(), name) && b.format_place(b.current()) is .None {
+        b.pop()
+        return
+    }
+    for _ in 0..8 {
+        let .Some(at) = b.format_named(name) else {
+            b.close_any(name)
+            return
+        }
+        let .Some(format) = b.formats[at] else { return }
+        let .Some(place) = b.open_place(format) else {
+            let _ = b.formats.remove(at) ?? .None
+            return
+        }
+        if b.in_scope(name, .Element) is .None { return }
+        // The first block inside it.
+        let block = place + 1
+        while block < b.open.len() && !(is_special(b.nodes[b.open[block]].name) && !b.nodes[b.open[block]].foreign) { block += 1 }
+        if block == b.open.len() {
+            b.pop_through(format)
+            let _ = b.formats.remove(at) ?? .None
+            return
+        }
+        let furthest = b.open[block]
+        let ancestor = b.open[place - 1]
+        let bookmark = at
+        let last = furthest
+        let i = block
+        let count: u64 = 0
+        while i > place + 1 {
+            i -= 1
+            count += 1
+            let node = b.open[i]
+            let listed = b.format_place(node)
+            if count > 3 && listed is .Some(l) {
+                let _ = b.formats.remove(l) ?? .None
+                if l < bookmark { bookmark -= 1 }
+                listed = .None
+            }
+            let .Some(l) = listed else {
+                let _ = b.open.remove(i) ?? 0
+                continue
+            }
+            let copy = b.copy_of(node)
+            b.formats[l] = .Some(copy)
+            b.open[i] = copy
+            if last == furthest { bookmark = l + 1 }
+            b.detach(last)
+            b.put(last, (copy, b.nodes[copy].children.len()))
+            last = copy
+        }
+        b.detach(last)
+        let foster = std.mem.replace(mut b.foster, true)
+        let to = b.place(ancestor)
+        b.foster = foster
+        b.put(last, to)
+        // What the block holds goes into a copy of the element.
+        let copy = b.copy_of(format)
+        let children = std.mem.take(mut b.nodes[furthest].children)
+        for child in children { b.nodes[child].parent = copy }
+        b.nodes[copy].children = move children
+        b.put(copy, (furthest, 0))
+        let old = b.format_place(format)
+        if old is .Some(o) {
+            let _ = b.formats.remove(o) ?? .None
+            if o < bookmark { bookmark -= 1 }
+        }
+        let _ = b.formats.insert(std.num.min<u64>(bookmark, b.formats.len()), .Some(copy)) ?? ()
+        if b.open_place(format) is .Some(o) { let _ = b.open.remove(o) ?? 0 }
+        if b.open_place(furthest) is .Some(f) { let _ = b.open.insert(f + 1, copy) ?? () }
+    }
+}
+
+/// An element like `node` that is nowhere yet.
+priv fn TreeBuilder.copy_of(mut b: TreeBuilder, node: u64) -> u64 {
+    let copy = HtmlNode { name: b.nodes[node].name.clone(), attributes: b.nodes[node].attributes.clone(), parent: 0 }
+    b.nodes.push(move copy)
+    b.nodes.len() - 1
+}
+
+/// Takes `node` out of its parent.
+priv fn TreeBuilder.detach(mut b: TreeBuilder, node: u64) {
+    let parent = b.nodes[node].parent
+    let i = b.nodes[parent].children.len()
+    while i > 0 {
+        i -= 1
+        if b.nodes[parent].children[i] == node {
+            let _ = b.nodes[parent].children.remove(i) ?? 0
+            return
+        }
+    }
+}
+
+// --- Tags ---------------------------------------------------------------------
+
+priv fn TreeBuilder.open_tag(mut b: TreeBuilder, name: str, move attributes: Vec<Attribute>, closed: bool) {
+    match name {
+        // Before the body's content they are in the head.
+        "html" | "body" | "head" | "frameset" | "frame" => return
+        "base" | "basefont" | "bgsound" | "link" | "meta" | "script" | "style" | "title" | "template" | "noframes" => {}
+        _ => b.started = true
+    }
+    if b.in_foreign() {
+        if !leaves_foreign(name, attributes) {
+            let node = b.insert_whole(name, move attributes, true)
+            if !closed { b.push_open(node) }
+            return
+        }
+        while b.nodes[b.current()].foreign && !b.is_integration_point(b.current()) { b.pop() }
+    }
+    if b.in_select() {
+        match name {
+            "option" | "optgroup" | "hr" => {
+                b.imply_ends("")
+                let node = b.insert_whole(name, move attributes, false)
+                if name != "hr" { b.push_open(node) }
+                return
+            }
+            // A second one only ends the first.
+            "select" => {
+                b.pop_until("select")
+                return
+            }
+            "script" | "template" => {
+                let _ = b.insert(name, move attributes)
+                return
+            }
+            "input" | "keygen" | "textarea" => b.pop_until("select")
+            _ => {
+                // It holds nothing else. In a table, a part of the table ends it.
+                if b.mode() == .Body || name == "col" || name == "colgroup" || !(name == "table" || is_table_part(name)) { return }
+                b.pop_until("select")
+            }
+        }
+    }
+    // A tag that ends a part of a table is read again in what is around it.
+    let mode = b.mode()
+    while mode != .Body {
+        match b.open_in_table(name, mode) {
+            .Done => {
+                let _ = b.insert(name, move attributes)
+                if name == "col" { b.pop() }
+                if name == "td" || name == "th" || name == "caption" { b.formats.push(.None) }
+                return
+            }
+            .Again => mode = b.mode()
+            .Outside => {
+                if name == "form" {
+                    // It stays, empty: what follows is not inside it.
+                    if b.form is .None { b.form = .Some(b.insert_whole(name, move attributes, false)) }
+                    return
+                }
+                // What a table cannot hold goes before it.
+                b.foster = true
+                b.open_in_body(name, move attributes, closed)
+                b.foster = false
+                return
+            }
+            .Body => {
+                b.open_in_body(name, move attributes, closed)
+                return
+            }
+        }
+    }
+    b.open_in_body(name, move attributes, closed)
+}
+
+/// What becomes of a tag in a table: inserted now, read again, put before the table, or read as
+/// anywhere.
+@derive(Copy, Eq)
+priv enum InTable { Done, Again, Outside, Body }
+
+/// Makes the open elements ready for the tag `name` in the part `mode` of a table.
+priv fn TreeBuilder.open_in_table(mut b: TreeBuilder, name: str, mode: TreeMode) -> InTable {
+    let part = is_table_part(name)
+    match mode {
+        .Body => .Body
+        .Cell => {
+            if !part { return .Body }
+            b.close_cell()
+            .Again
+        }
+        .Caption => {
+            if !part { return .Body }
+            b.imply_ends("")
+            b.pop_until("caption")
+            b.clear_formats()
+            .Again
+        }
+        .ColumnGroup => {
+            if name == "col" { return .Done }
+            b.pop_until("colgroup")
+            .Again
+        }
+        .Row => {
+            if name == "td" || name == "th" {
+                b.pop_to("tr")
+                return .Done
+            }
+            if !part { return b.in_table_itself(name) }
+            b.pop_until("tr")
+            .Again
+        }
+        .TableBody => {
+            if name == "tr" || name == "td" || name == "th" {
+                b.pop_to_section()
+                if name == "tr" { return .Done }
+                let _ = b.insert("tr", [])
+                return .Again
+            }
+            if !part { return b.in_table_itself(name) }
+            b.pop_to_section()
+            b.pop()
+            .Again
+        }
+        .Table => {
+            if !part { return b.in_table_itself(name) }
+            b.pop_to("table")
+            if name == "tr" || name == "td" || name == "th" {
+                let _ = b.insert("tbody", [])
+                return .Again
+            }
+            if name == "col" {
+                let _ = b.insert("colgroup", [])
+                return .Again
+            }
+            .Done
+        }
+    }
+}
+
+/// A tag in a table that is none of its parts: another table ends it.
+priv fn TreeBuilder.in_table_itself(mut b: TreeBuilder, name: str) -> InTable {
+    if name == "table" {
+        b.pop_until("table")
+        return .Again
+    }
+    if name == "style" || name == "script" || name == "template" { return .Body }
+    .Outside
+}
+
+/// Closes the open elements inside the last `name`.
+priv fn TreeBuilder.pop_to(mut b: TreeBuilder, name: str) {
+    while b.open.len() > 1 && !b.is(b.current(), name) { b.pop() }
+}
+
+priv fn TreeBuilder.pop_to_section(mut b: TreeBuilder) {
+    while b.open.len() > 1 && !(is_table_section(b.nodes[b.current()].name) && !b.nodes[b.current()].foreign) { b.pop() }
+}
+
+priv fn TreeBuilder.close_cell(mut b: TreeBuilder) {
+    b.imply_ends("")
+    while b.open.len() > 1 {
+        let done = b.is(b.current(), "td") || b.is(b.current(), "th")
+        b.pop()
+        if done { break }
+    }
+    b.clear_formats()
+}
+
+/// Closes the open paragraph.
+priv fn TreeBuilder.close_paragraph(mut b: TreeBuilder) {
+    if b.in_scope("p", .Button) is .None { return }
+    b.imply_ends("p")
+    b.pop_until("p")
+}
+
+priv fn TreeBuilder.open_in_body(mut b: TreeBuilder, name: str, move attributes: Vec<Attribute>, closed: bool) {
+    if name == "form" {
+        if b.form is .Some(_) { return }
+        b.close_paragraph()
+        b.form = .Some(b.insert(name, move attributes))
+        return
+    }
+    if is_plain_block(name) || name == "p" {
+        b.close_paragraph()
+        let _ = b.insert(name, move attributes)
+        return
+    }
+    if is_heading_name(name) {
+        b.close_paragraph()
+        if is_heading_name(b.nodes[b.current()].name) && !b.nodes[b.current()].foreign { b.pop() }
+        let _ = b.insert(name, move attributes)
+        return
+    }
+    if is_format_name(name) {
+        if name == "a" && b.format_named("a") is .Some(at) {
+            // A link does not hold another one.
+            let before = b.formats[at]
+            b.close_format("a")
+            if before is .Some(node) {
+                if b.format_place(node) is .Some(left) { let _ = b.formats.remove(left) ?? .None }
+                if b.open_place(node) is .Some(left) { let _ = b.open.remove(left) ?? 0 }
+            }
+        }
+        if name == "nobr" {
+            b.reopen_formats()
+            if b.in_scope("nobr", .Element) is .Some(_) { b.close_format("nobr") }
+        }
+        b.insert_format(name, move attributes)
+        return
+    }
+    if is_table_part(name) { return }
+    match name {
+        "li" | "dd" | "dt" => {
+            b.close_items(name)
+            b.close_paragraph()
+            let _ = b.insert(name, move attributes)
+        }
+        "pre" | "listing" => {
+            b.close_paragraph()
+            let _ = b.insert(name, move attributes)
+            b.after_pre = true
+        }
+        "plaintext" => {
+            b.close_paragraph()
+            let _ = b.insert(name, move attributes)
+        }
+        "xmp" => {
+            b.close_paragraph()
+            b.reopen_formats()
+            let _ = b.insert(name, move attributes)
+        }
+        "button" => {
+            if b.in_scope("button", .Element) is .Some(_) {
+                b.imply_ends("")
+                b.pop_until("button")
+            }
+            b.reopen_formats()
+            let _ = b.insert(name, move attributes)
+        }
+        "applet" | "marquee" | "object" => {
+            b.reopen_formats()
+            let _ = b.insert(name, move attributes)
+            b.formats.push(.None)
+        }
+        "table" => {
+            if !b.quirks { b.close_paragraph() }
+            let _ = b.insert(name, move attributes)
+        }
+        "area" | "br" | "embed" | "img" | "image" | "keygen" | "wbr" | "input" => {
+            b.reopen_formats()
+            let _ = b.insert_whole(if name == "image" { "img" } else { name }, move attributes, false)
+        }
+        "param" | "source" | "track" | "base" | "basefont" | "bgsound" | "link" | "meta" => {
+            let _ = b.insert_whole(name, move attributes, false)
+        }
+        "hr" => {
+            b.close_paragraph()
+            let _ = b.insert_whole(name, move attributes, false)
+        }
+        "template" => {
+            let _ = b.insert(name, move attributes)
+            b.formats.push(.None)
+        }
+        "script" | "style" | "title" | "noframes" | "textarea" | "iframe" | "noembed" | "noscript" => {
+            let _ = b.insert(name, move attributes)
+        }
+        "optgroup" | "option" => {
+            if b.is(b.current(), "option") { b.pop() }
+            b.reopen_formats()
+            let _ = b.insert(name, move attributes)
+        }
+        "rb" | "rtc" | "rp" | "rt" => {
+            if b.in_scope("ruby", .Element) is .Some(_) { b.imply_ends(if name == "rp" || name == "rt" { "rtc" } else { "" }) }
+            let _ = b.insert(name, move attributes)
+        }
+        "math" | "svg" => {
+            b.reopen_formats()
+            let node = b.insert_whole(name, move attributes, true)
+            if !closed { b.push_open(node) }
+        }
+        _ => {
+            b.reopen_formats()
+            let _ = b.insert(name, move attributes)
+        }
+    }
+}
+
+/// Closes the item that the item `name` follows.
+priv fn TreeBuilder.close_items(mut b: TreeBuilder, name: str) {
+    let i = b.open.len()
+    while i > 1 {
+        i -= 1
+        let node = b.open[i]
+        let other = b.nodes[node].name.clone()
+        if other == name || (name != "li" && (other == "dd" || other == "dt")) {
+            b.imply_ends(other)
+            b.pop_until(other)
+            return
+        }
+        if is_special(other) && other != "address" && other != "div" && other != "p" { return }
+    }
+}
+
+priv fn TreeBuilder.close_tag(mut b: TreeBuilder, name: str) {
+    if b.nodes[b.current()].foreign {
+        let i = b.open.len()
+        while i > 1 {
+            i -= 1
+            let node = b.open[i]
+            if !b.nodes[node].foreign { break }
+            if b.nodes[node].name == name {
+                b.pop_through(node)
+                return
+            }
+        }
+    }
+    if (name == "p" || name == "br") && b.in_foreign() {
+        while b.nodes[b.current()].foreign && !b.is_integration_point(b.current()) { b.pop() }
+    }
+    let mode = b.mode()
+    let ends_part = name == "table" || is_table_part(name)
+    if b.in_select() {
+        if name == "option" || name == "optgroup" || name == "select" {
+            if name != "option" { b.imply_ends(name) }
+            if b.is(b.current(), name) { b.pop() } else if name == "select" { b.pop_until(name) }
+            return
+        }
+        // Only the end of a table around it is not one misplaced in it.
+        if !ends_part || mode == .Body || b.in_scope(name, .Table) is .None { return }
+        b.pop_until("select")
+    }
+    if !ends_part || mode == .Body {
+        // A tag misplaced in a table is what it would be before it.
+        if mode == .ColumnGroup { b.pop() }
+        b.foster = mode != .Body
+        b.close_in_body(name)
+        b.foster = false
+        return
+    }
+    match mode {
+        .Cell => {
+            if name == "td" || name == "th" {
+                if b.in_scope(name, .Table) is .None { return }
+                b.imply_ends("")
+                b.pop_until(name)
+                b.clear_formats()
+                return
+            }
+            if name == "caption" || name == "col" || name == "colgroup" || b.in_scope(name, .Table) is .None { return }
+            b.close_cell()
+            b.close_tag(name)
+        }
+        .Caption => {
+            if name != "caption" && name != "table" { return }
+            b.imply_ends("")
+            b.pop_until("caption")
+            b.clear_formats()
+            if name == "table" { b.close_tag(name) }
+        }
+        .ColumnGroup => {
+            if name == "col" { return }
+            b.pop_until("colgroup")
+            if name != "colgroup" { b.close_tag(name) }
+        }
+        .Row => {
+            if name != "tr" && name != "table" && !is_table_section(name) { return }
+            if name != "table" && b.in_scope(name, .Table) is .None { return }
+            b.pop_until("tr")
+            if name != "tr" { b.close_tag(name) }
+        }
+        .TableBody => {
+            if name != "table" && !is_table_section(name) { return }
+            if name != "table" && b.in_scope(name, .Table) is .None { return }
+            b.pop_to_section()
+            b.pop()
+            if name == "table" { b.close_tag(name) }
+        }
+        .Table => if name == "table" { b.pop_until("table") }
+        .Body => {}
+    }
+}
+
+priv fn TreeBuilder.close_in_body(mut b: TreeBuilder, name: str) {
+    if name == "form" {
+        let .Some(form) = b.form else { return }
+        b.form = .None
+        if b.in_scope("form", .Element) is .None { return }
+        b.imply_ends("")
+        // What is open inside it stays open.
+        if b.open_place(form) is .Some(at) { let _ = b.open.remove(at) ?? 0 }
+        return
+    }
+    if is_plain_block(name) || name == "button" || name == "pre" || name == "listing" {
+        if b.in_scope(name, .Element) is .None { return }
+        b.imply_ends("")
+        b.pop_until(name)
+        return
+    }
+    if is_format_name(name) {
+        b.close_format(name)
+        return
+    }
+    if is_heading_name(name) {
+        // Any heading's tag closes the open one.
+        for level in ["h1", "h2", "h3", "h4", "h5", "h6"] {
+            if b.in_scope(level, .Element) is .Some(_) {
+                b.imply_ends("")
+                while b.open.len() > 1 {
+                    let done = is_heading_name(b.nodes[b.current()].name)
+                    b.pop()
+                    if done { return }
+                }
+                return
+            }
+        }
+        return
+    }
+    match name {
+        "p" => {
+            if b.in_scope("p", .Button) is .None { let _ = b.insert("p", []) }
+            b.close_paragraph()
+        }
+        "li" | "dd" | "dt" => {
+            if b.in_scope(name, if name == "li" { .ListItem } else { .Element }) is .None { return }
+            b.imply_ends(name)
+            b.pop_until(name)
+        }
+        "applet" | "marquee" | "object" => {
+            if b.in_scope(name, .Element) is .None { return }
+            b.imply_ends("")
+            b.pop_until(name)
+            b.clear_formats()
+        }
+        "template" => {
+            if b.in_scope(name, .Table) is .None { return }
+            b.imply_ends("")
+            b.pop_until(name)
+            b.clear_formats()
+        }
+        "br" => {
+            b.reopen_formats()
+            let _ = b.insert_whole("br", [], false)
+        }
+        "body" | "html" | "head" => {}
+        _ => b.close_any(name)
+    }
+}
+
+/// Closes the last open element `name` unless a block is open inside it.
+priv fn TreeBuilder.close_any(mut b: TreeBuilder, name: str) {
+    let i = b.open.len()
+    while i > 1 {
+        i -= 1
+        let node = b.open[i]
+        if b.is(node, name) {
+            b.imply_ends(name)
+            b.pop_through(node)
+            return
+        }
+        if is_special(b.nodes[node].name) && !b.nodes[node].foreign { return }
+    }
+}
+
+/// Whether the next tag is directly inside a list of options.
+priv fn TreeBuilder.in_select(b: TreeBuilder) -> bool {
+    let i = b.open.len()
+    while i > 1 {
+        i -= 1
+        let node = b.open[i]
+        if b.is(node, "select") { return true }
+        if !b.is(node, "option") && !b.is(node, "optgroup") { return false }
+    }
+    false
+}
+
+// --- MathML and SVG -----------------------------------------------------------
+
+/// Whether what follows is read as MathML or SVG.
+priv fn TreeBuilder.in_foreign(b: TreeBuilder) -> bool {
+    let node = b.current()
+    b.nodes[node].foreign && !b.is_integration_point(node)
+}
+
+/// Whether the element of MathML or SVG `node` holds HTML.
+priv fn TreeBuilder.is_integration_point(b: TreeBuilder, node: u64) -> bool {
+    if !b.nodes[node].foreign { return false }
+    // Each of the two languages has its own.
+    let root = node
+    while b.nodes[b.nodes[root].parent].foreign { root = b.nodes[root].parent }
+    let svg = b.nodes[root].name == "svg"
+    match b.nodes[node].name {
+        "foreignobject" | "desc" | "title" => svg
+        _ if svg => false
+        "mi" | "mo" | "mn" | "ms" | "mtext" => true
+        "annotation-xml" => {
+            for a in b.nodes[node].attributes {
+                if a.name == "encoding" { return a.value.eq_ignore_ascii_case("text/html") || a.value.eq_ignore_ascii_case("application/xhtml+xml") }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether the tag `name` ends MathML and SVG: one of HTML that they have not.
+priv fn leaves_foreign(name: str, attributes: Vec<Attribute>) -> bool {
+    if is_heading_name(name) { return true }
+    match name {
+        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl" | "dt" | "em" | "embed" | "head" | "hr" => true
+        "i" | "img" | "li" | "listing" | "menu" | "meta" | "nobr" | "ol" | "p" | "pre" | "ruby" | "s" | "small" | "span" | "strong" => true
+        "strike" | "sub" | "sup" | "table" | "tt" | "u" | "ul" | "var" => true
+        "font" => has_attribute(attributes, "color") || has_attribute(attributes, "face") || has_attribute(attributes, "size")
+        _ => false
+    }
+}

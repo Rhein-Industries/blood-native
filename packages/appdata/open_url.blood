@@ -1,0 +1,247 @@
+// Ported from nsh crates/nsh-core/src/{open_url,access}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace appdata
+
+/// Schemes no app opens: they run code, or reach the app's own files and data and not another app.
+priv const NEVER_OPENED: [str; 7] = ["javascript", "vbscript", "data", "blob", "file", "about", "asset"]
+
+/// Checks a URL an app asks to open outside itself: a web page in the browser, `mailto:` in the
+/// mail app, a scheme another app claimed. It is absolute, at most [[URL_MAX]] bytes, holds no
+/// white space, names a host when it is a web address, and does not run code or name a file.
+pub fn admit_open_url(url: str) fails { Refused } {
+    admit_address(url, "a URL to open")?
+    let parsed = parsed_url(url, "what to open")?
+    // `C:/Windows/notepad.exe` reads as a URL of the scheme `c`, and Windows would run it.
+    if parsed.scheme.len() == 1 { fail Refused { why: "`${parsed.scheme}:` begins a file's path, and files are not opened (${url})" } }
+    if is_one_of(parsed.scheme, NEVER_OPENED) { fail Refused { why: "`${parsed.scheme}:` URLs are not opened" } }
+    if (parsed.scheme == "http" || parsed.scheme == "https") && parsed.host.is_empty() {
+        fail Refused { why: "a web address has a host (${url})" }
+    }
+}
+
+/// Which URLs an app may open outside itself.
+@derive(Eq, Show)
+pub struct OpenUrlGrant {
+    /// Off: none.
+    pub on: bool = true
+    /// In lower case. Empty: every scheme that is opened at all.
+    pub schemes: Vec<str> = []
+}
+
+/// Checks a URL an app asks to open: one that is opened at all ([[admit_open_url]]), of a scheme
+/// the app may open.
+pub fn OpenUrlGrant.admit(grant: OpenUrlGrant, url: str) fails { Refused } {
+    admit_open_url(url)?
+    let scheme = std.text.ascii_lower_str(before_colon(url) ?? "")
+    if !grant.on || !(grant.schemes.is_empty() || grant.schemes.contains(scheme)) {
+        fail Refused { why: "the app may not open `${scheme}:` URLs" }
+    }
+}
+
+/// Where a link goes, as one line to show before it is opened. `head` is the scheme and the host,
+/// and never cut, so a long path cannot push the host out of sight.
+@derive(Eq, Show)
+pub struct LinkHint { pub head: str, pub rest: str }
+
+/// The characters a hint keeps of a path, however long its host is.
+priv const HINT_REST: u64 = 12
+
+/// The characters a hint shows of a `user:password@`, so a long one that passes for a host cannot
+/// hide the real one.
+priv const HINT_USER: u64 = 16
+
+/// The hint of a link, `.None` for an empty one.
+///
+/// A URL shows as it is parsed: an international host in its ASCII form, so a letter of another
+/// script that passes for a Latin one shows as what it is, and characters that are not seen or turn
+/// the text around as their escapes. A link into the app shows as it is written. The path of a file
+/// shows decoded, so its name reads. The middle of the rest is cut when the line passes `max`
+/// characters, but never below 12, and the head is not cut at all, so a line can be longer.
+pub fn link_hint(link: str, max: u64) -> Option<LinkHint> {
+    let text = link.trim()
+    if text.is_empty() { return .None }
+    let hint = whole_hint(text)
+    let head = std.text.char_count(hint.head)
+    hint.rest = cut_middle(hint.rest, if max > head { max - head } else { 0 })
+    .Some(hint)
+}
+
+priv fn whole_hint(link: str) -> LinkHint {
+    if link.starts_with("//") { return hostless_scheme_hint(link) }
+    try {
+        let url = std.url.parse(link)?
+        let hint = parsed_hint(url)
+        // A `file:` URL, or a path of Windows, whose drive reads as a scheme.
+        if url.scheme == "file" || url.scheme.len() == 1 { hint.rest = file_hint(hint.rest) }
+        hint
+    } catch {
+        std.Malformed { .. } => if is_scheme_name(before_colon(link) ?? "") {
+            LinkHint { head: "", rest: escaped(link, .Ascii) }
+        } else {
+            LinkHint { head: "", rest: file_hint(link) }
+        },
+    }
+}
+
+/// `//cdn.example.com/a`, which takes the scheme of the page it is on.
+priv fn hostless_scheme_hint(link: str) -> LinkHint {
+    let shown_whole = LinkHint { head: "", rest: escaped(link, .Ascii) }
+    let url = try { std.url.parse("https:${link}")? } catch { std.Malformed { .. } => return shown_whole }
+    if url.host.is_empty() { return shown_whole }
+    let hint = parsed_hint(url)
+    let head = hint.head["https:".len()..].clone()
+    // The parser drops 443 as the port of https, but the page may be of http.
+    if url.port.is_none() && writes_port(link) { head.push(":443") }
+    LinkHint { head, rest: hint.rest }
+}
+
+/// A parsed URL as the scheme with the host and the port, and what follows.
+priv fn parsed_hint(url: std.url.Url) -> LinkHint {
+    let text = url.text
+    let after_scheme = url.scheme.len() + 1
+    if url.host.is_empty() { return LinkHint { head: text[..after_scheme].clone(), rest: text[after_scheme..].clone() } }
+    let start = after_scheme + 2
+    let end = first_of(text, start, "/?#")
+    let head = text[..start].clone()
+    if !url.userinfo.is_empty() {
+        if std.text.char_count(url.userinfo) > HINT_USER {
+            head.push(url.userinfo[..char_offset(url.userinfo, HINT_USER - 1)])
+            head.push("…@")
+        } else {
+            head.push(url.userinfo)
+            head.push("@")
+        }
+    }
+    head.push(url.host)
+    if url.port is .Some(port) { head.push(":${port}") }
+    LinkHint { head, rest: text[end..].clone() }
+}
+
+/// The path of a file with its escapes decoded, and a query or anchor after it as written.
+priv fn file_hint(path_and_more: str) -> str {
+    let end = first_of(path_and_more, 0, "?#")
+    let path = path_and_more[..end].clone()
+    let shown = escaped(decoded_path(path) ?? path, .FilePath)
+    shown.push(escaped(path_and_more[end..].clone(), .Written))
+    shown
+}
+
+/// The path decoded, but for the escapes of `/`, `\`, `?`, `#` and `:`, which would change its
+/// parts. `.None` when an escape is broken or it decodes to no text.
+priv fn decoded_path(path: str) -> Option<str> {
+    let bytes: [u8] = path
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let at: u64 = 0
+    while at < bytes.len {
+        if bytes[at] != '%' {
+            out.push_byte(bytes[at])
+            at += 1
+            continue
+        }
+        let byte = escape_at(bytes, at)?
+        if byte == '/' || byte == '\\' || byte == '?' || byte == '#' || byte == ':' {
+            out.push_bytes(bytes[at..at + 3])
+        } else {
+            out.push_byte(byte)
+        }
+        at += 3
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Whether `//host:443/` writes a port, read as a parser of web addresses does: tabs and line ends
+/// are ignored, and `\` counts as `/`.
+priv fn writes_port(link: str) -> bool {
+    let text = link.replace("\t", "").replace("\n", "").replace("\r", "").replace("\\", "/")
+    let start: u64 = 0
+    while start < text.len() && text.byte(start) == '/' { start += 1 }
+    let authority = text[start..first_of(text, start, "/?#")].clone()
+    let from: u64 = 0
+    for i in 0..authority.len() {
+        let c = authority.byte(i)
+        // The host comes after the last `@`, and a `:` in brackets is a part of it.
+        if c == '@' || c == ']' { from = i + 1 }
+    }
+    let after_colon = false
+    for i in from..authority.len() {
+        if after_colon && std.text.is_ascii_digit(authority.byte(i)) { return true }
+        if authority.byte(i) == ':' { after_colon = true }
+    }
+    false
+}
+
+/// `rest` in at most `room` characters but no fewer than [[HINT_REST]], its middle an ellipsis.
+priv fn cut_middle(rest: str, room: u64) -> str {
+    let count = std.text.char_count(rest)
+    let keep = std.num.max(if room > 0 { room - 1 } else { 0 }, HINT_REST)
+    if count <= room || keep >= count { return rest.clone() }
+    let back = keep / 2
+    let out = rest[..char_offset(rest, keep - back)].clone()
+    out.push("…")
+    out.push(rest[char_offset(rest, count - back)..])
+    out
+}
+
+/// What a hint may show of a text.
+@derive(Copy, Eq)
+priv enum Shown {
+    /// A path of a file, decoded, with its spaces.
+    FilePath
+    Written
+    /// ASCII alone: a text that looks like a URL and is none.
+    Ascii
+}
+
+/// `text` with the characters that are not seen, or turn text around, as their escapes.
+priv fn escaped(text: str, shown: Shown) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let hidden = is_control(c.c)
+            || (std.text.is_whitespace(c.c) && !(shown == .FilePath && c.c == ' '))
+            || is_invisible(c.c)
+            || (shown == .Ascii && c.c > 0x7f)
+        if hidden {
+            for i in at..at + c.len {
+                out.push("%")
+                out.push(std.text.fmt_hex_u64_upper(text.byte(i).to_u64(), 2))
+            }
+        } else {
+            out.push(text[at..at + c.len])
+        }
+        at += c.len
+    }
+    out
+}
+
+/// Marks that have no width, turn the text around, or leave a blank where nothing seems to be.
+priv fn is_invisible(c: u32) -> bool {
+    c == 0x061c || c == 0x115f || c == 0x1160 || c == 0x180e || (c >= 0x200b && c <= 0x200f)
+        || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0x3164
+        || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || c == 0xffa0
+}
+
+/// Where the first of `any`, all ASCII, stands from `from` on, else the end.
+priv fn first_of(text: str, from: u64, any: str) -> u64 {
+    for i in from..text.len() {
+        for k in 0..any.len() {
+            if text.byte(i) == any.byte(k) { return i }
+        }
+    }
+    text.len()
+}
+
+/// The byte the character number `n` starts at.
+priv fn char_offset(text: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..n {
+        if at >= text.len() { return at }
+        at += std.text.decode_char(text, at).len
+    }
+    at
+}
+
+priv fn is_one_of(text: str, list: [str]) -> bool {
+    for one in list { if one == text { return true } }
+    false
+}

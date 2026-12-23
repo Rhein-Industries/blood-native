@@ -1,0 +1,156 @@
+// Ported from nsh crates/nsh-core/src/{file_type,platform}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace appdata
+
+priv fn types_of(json: str) -> FileTypesRead fails { std.json.Bad } { FileType.list_from_json(std.json.Value.parse(json)?) }
+
+test "file types are read and checked" {
+    let text = """
+    [
+        {"name": "Video", "extensions": ["MP4", "mov", "mp4"], "mimeTypes": ["video/mp4"], "role": "editor"},
+        {"name": "Movie", "contentTypes": ["public.movie"]},
+        {"name": "Bad", "extensions": [".mp4"]},
+        {"name": "Empty"},
+        {"extensions": ["txt"]},
+        {"name": "Role", "extensions": ["x"], "role": "owner"}
+    ]
+    """
+    let read = types_of(text)?
+    assert read.types.len() == 2
+    let video = read.types[0].clone()
+    assert video == FileType { name: "Video", extensions: ["mp4", "mov"], mime_types: ["video/mp4"], role: .Editor }
+    assert read.types[1] == FileType { name: "Movie", content_types: ["public.movie"] }
+    assert read.left_out == [
+        "fileTypes: `Bad`: \".mp4\" is not valid in `extensions`",
+        "fileTypes: `Empty` names no files: give `extensions` or `contentTypes`",
+        "fileTypes: {\"extensions\":[\"txt\"]} has no `name`",
+        "fileTypes: `Role`: `role` is `\"viewer\"` or `\"editor\"`",
+    ]
+    assert video.matches("/a/clip.MOV")
+    assert !video.matches("/a/clip.txt")
+    // Written back as read.
+    assert FileType.from_json(video.to_json())? == video
+    assert read.types[1].to_json().encode() == "{\"name\":\"Movie\",\"contentTypes\":[\"public.movie\"]}"
+    assert types_of("[]")?.types.is_empty()
+    let wrong = types_of("{}")?
+    assert wrong.types.is_empty() && wrong.left_out.len() == 1
+}
+
+test "MIME types and type identifiers keep their form" {
+    let bad: Vec<str> = [
+        "{\"name\":\"x\",\"extensions\":[\"a\"],\"mimeTypes\":[\"video\"]}",
+        "{\"name\":\"x\",\"extensions\":[\"a\"],\"mimeTypes\":[\"/mp4\"]}",
+        "{\"name\":\"x\",\"extensions\":[\"a\"],\"mimeTypes\":[\"video/mp4;x=1\"]}",
+        "{\"name\":\"x\",\"extensions\":[\"a\"],\"mimeTypes\":\"video/mp4\"}",
+        "{\"name\":\"x\",\"contentTypes\":[\"public movie\"]}",
+        "{\"name\":\"x\",\"extensions\":[1]}",
+        "{\"name\":\" \",\"extensions\":[\"a\"]}",
+        "\"mp4\"",
+    ]
+    for one in bad { assert types_of("[${one}]")?.types.is_empty() }
+}
+
+test "extensions with dots match the end of the name" {
+    let archive = FileType { name: "Archive", extensions: ["tar.gz", "zip"] }
+    let yes: Vec<str> = ["/a/backup.tar.gz", "/a/BACKUP.TAR.GZ", "/a/x.zip", r"C:\a\x.zip", "日本.zip"]
+    for path in yes { assert archive.matches(path) }
+    // A name that is the extension alone has nothing before it.
+    let no: Vec<str> = ["/a/backup.gz", "/a/backup.tar", "/a/footar.gz", "/a/.zip", "/a/zip", "/a/日本", "/a/x.zip/", ""]
+    for path in no { assert !archive.matches(path) }
+}
+
+test "folders open only when a type is folders" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.with_prefix("types")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("project.txt")?)?
+        std.sys.Fs.write(t.join("notes.txt")?, [120])?
+        let text: Vec<FileType> = [FileType { name: "Text", extensions: ["txt"] }]
+        let by_mime: Vec<FileType> = [text[0].clone(), FileType { name: "Folder", mime_types: ["inode/directory"] }]
+        let by_uti: Vec<FileType> = [FileType { name: "Folder", content_types: ["public.folder"] }]
+        assert !text[0].is_folder() && by_mime[1].is_folder() && by_uti[0].is_folder()
+        // A folder, even one named like a file of the types, needs a type that is folders.
+        assert !opens_path(text, t.path())
+        assert !opens_path(text, t.join("project.txt")?)
+        assert opens_path(by_mime, t.path())
+        assert opens_path(by_uti, t.join("project.txt")?)
+        // Files still go by their extension, and a folder type opens none.
+        assert opens_path(text, t.join("notes.txt")?)
+        assert !opens_path(by_uti, t.join("notes.txt")?)
+        assert !opens_path(by_mime, t.join("missing.txt")?)
+    }
+}
+
+test "MIME types come from the name alone" {
+    let known: Vec<(str, str)> = [
+        ("file:///tmp/a%20b.PNG", "image/png"), ("file:///tmp/%E4%B8%AD.jpeg", "image/jpeg"),
+        ("/Users/me/Report.pdf", "application/pdf"), ("file:///tmp/notes.md?x=1#y", "text/markdown"),
+        ("C:/Users/me/Clip.mov", "video/quicktime"), ("backup.tar.gz", "application/gzip"),
+    ]
+    for (file, mime) in known { assert mime_type(file) == .Some(mime.clone()) }
+    // A folder, no extension, a name that starts with its only dot, an extension not in the table.
+    let none: Vec<str> = ["file:///tmp/photos.d/", "file:///tmp/README", "file:///tmp/.env", "file:///tmp/a.unknownext", "a.", ""]
+    for file in none { assert mime_type(file) == .None }
+}
+
+test "the names of a kind lead to each other" {
+    assert mime_of_extension("JPG") == .Some("image/jpeg")
+    assert extension_of_mime("image/jpeg") == .Some("jpg")
+    assert extension_of_mime("Text/HTML; charset=utf-8") == .Some("html")
+    assert uti_of_extension("webp") == .Some("org.webmproject.webp")
+    assert uti_of_mime("image/tiff") == .Some("public.tiff")
+    assert mime_of_uti("com.compuserve.gif") == .Some("image/gif")
+    assert mime_of_uti("PUBLIC.PNG") == .Some("image/png")
+    // Apple declares none for these.
+    assert uti_of_extension("ogg") == .None
+    assert mime_of_uti("") == .None
+    assert extension_of_mime(MIME_BYTES) == .None
+    assert mime_of_extension("") == .None
+}
+
+test "the table has each extension once, with names in their form" {
+    for i in 0..KINDS.len {
+        let (extension, mime, uti) = KINDS[i]
+        assert is_extension(extension) && is_mime_type(mime)
+        assert uti.is_empty() || is_content_type(uti)
+        // Each is found at its own row.
+        assert mime_of_extension(extension) == .Some(mime.clone())
+        for k in 0..i {
+            let (other, _, _) = KINDS[k]
+            assert other != extension
+        }
+    }
+}
+
+test "a file's URL names its path" {
+    let unix: Vec<(str, Option<str>)> = [
+        ("file:///tmp/a%20b.txt", .Some("/tmp/a b.txt")), ("FILE:///tmp/x", .Some("/tmp/x")),
+        ("file://localhost/tmp/x", .Some("/tmp/x")), ("file:///tmp/%E4%B8%AD", .Some("/tmp/中")),
+        // Another computer, no text, an end in the middle, no file.
+        ("file://server/x", .None), ("file:///tmp/%FF", .None), ("file:///tmp/%00x", .None), ("https://a.com/x", .None), ("/tmp/x", .None),
+    ]
+    for (url, path) in unix { assert file_path(url, .Linux) == path }
+    let windows: Vec<(str, Option<str>)> = [
+        ("file:///C:/Users/a%20b/x.txt", .Some(r"C:\Users\a b\x.txt")), ("file:///d:/", .Some(r"d:\")),
+        ("file://server/share/x", .Some(r"\\server\share\x")), ("file:///Users/a", .None),
+    ]
+    for (url, path) in windows { assert file_path(url, .Windows) == path }
+}
+
+test "a path's URL leads back to it" {
+    assert file_url("/tmp/a b#1.txt", .Linux) == .Some("file:///tmp/a%20b%231.txt")
+    assert file_url(r"C:\Users\a b", .Windows) == .Some("file:///C:/Users/a%20b")
+    assert file_url(r"\\server\share\x", .Windows) == .Some("file://server/share/x")
+    for path in ["/", "/tmp/100% ?.txt", "/中文/é"] { assert file_path(file_url(path, .MacOs) ?? "", .MacOs) == .Some(path.clone()) }
+    for path in [r"C:\", r"C:\a%b\c", r"\\nas\files\x y"] { assert file_path(file_url(path, .Windows) ?? "", .Windows) == .Some(path.clone()) }
+    assert file_url("tmp/x", .Linux) == .None
+    assert file_url(r"\tmp", .Windows) == .None
+    assert file_url(r"\\server", .Windows) == .None
+    assert file_url(r"\\?\C:\Docs\a b.txt", .Windows) == .Some("file:///C:/Docs/a%20b.txt")
+    assert file_url(r"\\?\Volume{x}\a", .Windows) == .None
+    assert file_url(r"\\.\COM1", .Windows) == .None
+}
+
+test "a file's URL is told by its scheme" {
+    assert is_file_url("file:///tmp/x") && is_file_url("File:/x")
+    assert !is_file_url("files:///x") && !is_file_url("file") && !is_file_url("/file:/x") && !is_file_url("")
+}

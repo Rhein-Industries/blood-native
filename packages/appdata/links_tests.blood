@@ -1,0 +1,184 @@
+// Ported from nsh crates/nsh-core/src/url_scheme.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace appdata
+
+priv fn links_of(json: str) -> AppLinksRead fails { std.json.Bad } { AppLinks.from_json(std.json.Value.parse(json)?) }
+
+priv fn is_claimed(links: AppLinks, url: str) -> bool { try { links.admit(url)?; true } catch { Refused { .. } => false } }
+
+priv fn scheme_or_none(scheme: str) -> Option<str> { try { .Some(claimed_scheme(scheme)?) } catch { Refused { .. } => .None } }
+
+priv fn host_or_none(host: str) -> Option<str> {
+    try { .Some(WebLink.new(host)?.host().to_owned()) } catch { Refused { .. } => .None }
+}
+
+priv fn takes_path(path: str) -> bool { try { WebLink.new("example.com", [path.clone()])?; true } catch { Refused { .. } => false } }
+
+test "schemes are claimed in lower case" {
+    let read = links_of("{\"schemes\":[\"myapp\",\"My-App.2+x\"]}")?
+    assert read.links.schemes() == ["myapp", "my-app.2+x"]
+    assert read.left_out.is_empty()
+    assert links_of("{\"schemes\":[]}")?.links.is_empty()
+}
+
+test "schemes of the system and of other apps are refused" {
+    let bad: Vec<str> = ["", "1app", "my app", "myapp:", "https", "HTTP", "mailto", "javascript", "file", "nsh", "é"]
+    for scheme in bad { assert scheme_or_none(scheme) == .None }
+    // Left out alone: the others are claimed.
+    let read = links_of("{\"schemes\":[\"https\",\"MyApp\",1,\"myapp\"]}")?
+    assert read.links.schemes() == ["myapp"]
+    assert read.left_out.len() == 3
+    assert read.left_out[1] == "schemes: 1 is not a string"
+    assert read.left_out[2] == "schemes: `myapp` is listed twice"
+    // Not a list: none.
+    let text = links_of("{\"schemes\":\"myapp\"}")?
+    assert text.links.is_empty() && text.left_out.len() == 1
+}
+
+test "an app says its links in its code" {
+    let links = AppLinks.new(["MyApp"], [WebLink.new("Example.com", ["/orders/*"])?])?
+    assert links.schemes() == ["myapp"]
+    assert links.web()[0].host() == "example.com"
+    let why = try { AppLinks.new(["myapp", "MYAPP"])?; "" } catch { Refused { why } => why.clone() }
+    assert why == "`myapp` is listed twice"
+}
+
+test "links of claimed schemes are taken" {
+    let links = AppLinks.new(["myapp"])?
+    let urls: Vec<str> = ["myapp://open/item/42?ref=mail#top", "MyApp://open", "myapp:item/42"]
+    for url in urls { assert is_claimed(links, url) }
+}
+
+test "other links are dropped" {
+    let links = AppLinks.new(["myapp"])?
+    let urls: Vec<str> = ["", "myapp", "/item/42", "other://item/42", "https://example.com", "myapp://item/4 2", "myapp://item/42\n"]
+    for url in urls { assert !is_claimed(links, url) }
+    assert !is_claimed(AppLinks.new()?, "myapp://x")
+    let long = std.text.repeat("a", URL_MAX)
+    assert !is_claimed(links, "myapp://${long}")
+}
+
+test "hosts are domain names in lower case ASCII" {
+    let good: Vec<(str, str)> = [
+        ("example.com", "example.com"), ("Shop.Example.COM", "shop.example.com"),
+        ("*.example.com", "*.example.com"), ("*.Example.com", "*.example.com"),
+        ("bücher.example", "xn--bcher-kva.example"), ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+        ("a-b.co", "a-b.co"),
+    ]
+    for (host, kept) in good { assert host_or_none(host) == .Some(kept.clone()) }
+    let bad: Vec<str> = [
+        "", "*.", "example", "localhost", "*.com", "https://example.com", "example.com/path",
+        "example.com:8443", "user@example.com", "*example.com", "a.*.example.com", "**.example.com",
+        "-a.example.com", "a-.example.com", "a..example.com", "a_b.example.com", "example.com.",
+        "exa mple.com", "exa%6dple.com", "192.0.2.1", "[::1]", "0x7f.1",
+    ]
+    for host in bad { assert host_or_none(host) == .None }
+    // Good labels, but longer than DNS takes.
+    let labels = std.text.repeat("a.", HOST_MAX / 2)
+    let long = "${labels}com"
+    assert long.len() > HOST_MAX
+    assert host_or_none(long) == .None
+    assert host_or_none(long[long.len() - HOST_MAX..].clone()).is_some()
+}
+
+test "an address is told from a wrong name" {
+    let why = try { WebLink.new("192.0.2.1")?; "" } catch { Refused { why } => why.clone() }
+    assert why.contains("is an IP address")
+}
+
+test "paths are absolute and end in their star" {
+    let good: Vec<str> = ["/", "/*", "/orders/*", "/orders/42", "/a:b@c!$$&'()+,;=", "/café/*"]
+    for path in good { assert takes_path(path) }
+    let bad: Vec<str> = [
+        "", "*", "orders/*", "/orders/*/edit", "/orders/**", "/*/x", "/orders?id=1", "/orders#top",
+        "/caf%C3%A9", "/a b", "/a\\b", "/a\n",
+    ]
+    for path in bad { assert !takes_path(path) }
+    let long = std.text.repeat("a", URL_MAX)
+    assert !takes_path("/${long}")
+}
+
+test "an app's links read their schemes and web links" {
+    let text = "{\"schemes\":[\"MyApp\"],\"links\":[{\"host\":\"Example.com\",\"paths\":[\"/orders/*\",\"/about\"]},{\"host\":\"*.example.com\"}],\"other\":true}"
+    let read = links_of(text)?
+    assert read.left_out.is_empty()
+    let links = read.links.clone()
+    assert links.schemes() == ["myapp"]
+    assert links.web().len() == 2
+    assert links.web()[0].host() == "example.com"
+    assert links.web()[0].paths() == ["/orders/*", "/about"]
+    assert links.web()[1].host() == "*.example.com"
+    assert links.web()[1].paths().is_empty()
+    // Written back as read, and read again the same.
+    let written = links.to_json()
+    assert written.encode() == "{\"schemes\":[\"myapp\"],\"links\":[{\"host\":\"example.com\",\"paths\":[\"/orders/*\",\"/about\"]},{\"host\":\"*.example.com\"}]}"
+    assert AppLinks.from_json(written).links == links
+    assert AppLinks.new()?.to_json().encode() == "{}"
+    assert links_of("{}")?.links.is_empty()
+}
+
+test "a link that is not understood whole is left out whole" {
+    let text = """
+    {"links": [
+        {"host": "ok.example"},
+        "example.com",
+        {"paths": ["/x"]},
+        {"host": 7},
+        {"host": "new.example", "exclude": ["/admin/*"]},
+        {"host": "empty.example", "paths": []},
+        {"host": "mixed.example", "paths": ["/fine", "bad"]},
+        {"host": "typed.example", "paths": ["/fine", 3]},
+        {"host": "shape.example", "paths": "/fine"},
+        {"host": "dup.example", "paths": ["/a", "/a"]},
+        {"host": "192.0.2.1"},
+        {"host": "OK.example", "paths": ["/again"]}
+    ]}
+    """
+    let read = links_of(text)?
+    assert read.links.web().len() == 1
+    assert read.links.web()[0].host() == "ok.example"
+    assert read.links.web()[0].paths().is_empty()
+    assert read.left_out.len() == 11
+    // Not a list: none.
+    let one = links_of("{\"links\":{\"host\":\"example.com\"}}")?
+    assert one.links.web().is_empty() && one.left_out.len() == 1
+}
+
+test "web links of claimed hosts and paths are taken" {
+    let text = """
+    {"schemes": ["myapp"], "links": [
+        {"host": "example.com", "paths": ["/orders/*", "/about"]},
+        {"host": "*.shop.example"},
+        {"host": "café.example", "paths": ["/menü/*"]}
+    ]}
+    """
+    let links = links_of(text)?.links
+    let taken: Vec<str> = [
+        "https://example.com/orders/7?ref=mail#top", "https://example.com/orders/", "https://EXAMPLE.com/about",
+        "https://example.com:443/about", "https://eu.shop.example/cart", "https://a.b.shop.example/",
+        "https://eu.shop.example", "https://xn--caf-dma.example/men%C3%BC/1", "https://café.example/menü/1",
+        "myapp://open",
+    ]
+    for url in taken { assert is_claimed(links, url) }
+    let dropped: Vec<str> = [
+        // The systems verify `https` alone.
+        "http://example.com/orders/7",
+        // Paths are whole or the start of one, with their case.
+        "https://example.com/", "https://example.com", "https://example.com/orders", "https://example.com/Orders/7",
+        "https://example.com/about/team", "https://example.com/blog",
+        // `..` is resolved before the path is compared.
+        "https://example.com/orders/../admin", "https://example.com/orders/%2E%2E/admin",
+        // Hosts are whole, `*.` is for subdomains alone.
+        "https://www.example.com/orders/7", "https://example.com.evil.test/orders/7", "https://evilexample.com/orders/7",
+        "https://shop.example/", "https://evilshop.example/",
+        // Every step before a `*.` host is a name.
+        "https://..shop.example/", "https://a..shop.example/", "https://192.0.2.1/",
+        // No port or user: the systems open neither.
+        "https://example.com:8443/orders/7", "https://user@example.com/orders/7", "https://user:pw@example.com/orders/7",
+        "other://example.com", "https://example.com/orders/7 x",
+    ]
+    for url in dropped { assert !is_claimed(links, url) }
+    // Without web links, no web address opens the app.
+    let schemes_only = AppLinks.new(["myapp"])?
+    assert !is_claimed(schemes_only, "https://example.com/")
+    assert is_claimed(schemes_only, "myapp://x")
+}

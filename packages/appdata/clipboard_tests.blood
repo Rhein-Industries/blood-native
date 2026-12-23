@@ -1,0 +1,143 @@
+// Ported from nsh crates/nsh-core/src/platform/clipboard.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace appdata
+
+/// The signature and the head of a PNG file of 3 by 2 pixels.
+priv const PNG: [u8; 29] = [
+    0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 3, 0, 0, 0, 2, 8, 6, 0, 0, 0,
+]
+
+priv fn png_of(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in PNG { out.push(c) }
+    while out.len() < len { out.push(0) }
+    out
+}
+
+priv fn info(mime: str, width: u32, height: u32) -> Option<ImageInfo> { .Some(ImageInfo { mime_type: mime.clone(), width, height }) }
+
+test "an image's head gives its type and size" {
+    assert ImageInfo.of(PNG) == info("image/png", 3, 2)
+    assert ImageInfo.of(b"GIF89a\x05\x00\x04\x00") == info("image/gif", 5, 4)
+    // Seven wide and six high, stored from the top.
+    assert ImageInfo.of(b"BM\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\xfa\xff\xff\xff") == info("image/bmp", 7, 6)
+    // A segment of the program that wrote it, then the frame: 9 high and 10 wide.
+    let jpeg: [u8; 21] = [0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8, 0, 9, 0, 10, 3, 0, 0, 0]
+    assert ImageInfo.of(jpeg) == info("image/jpeg", 10, 9)
+    assert image_mime(b"II*\x00rest") == .Some("image/tiff")
+    assert ImageInfo.of(b"II*\x00rest") == .None
+    assert ImageInfo.of(b"plain text") == .None
+}
+
+priv fn both(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in a { out.push(c) }
+    for c in b { out.push(c) }
+    out
+}
+
+test "each kind of WebP file has its size" {
+    let head = b"RIFF\x00\x00\x00\x00WEBP"
+    let lossy = both(head, b"VP8 \x00\x00\x00\x00\x00\x00\x00\x9d\x01\x2a\x20\x03\x58\x02")
+    assert ImageInfo.of(lossy) == info("image/webp", 800, 600)
+    // 14 bits for the width less one, then 14 for the height less one.
+    let lossless = both(head, b"VP8L\x00\x00\x00\x00\x2f\x1f\xc3\x95\x00")
+    assert ImageInfo.of(lossless) == info("image/webp", 800, 600)
+    let extended = both(head, b"VP8X\x00\x00\x00\x00\x00\x00\x00\x00\x1f\x03\x00\x57\x02\x00")
+    assert ImageInfo.of(extended) == info("image/webp", 800, 600)
+}
+
+test "a file that ends early has no size" {
+    let whole = png_of(0)
+    for len in 0..24 { assert ImageInfo.of(whole[..len]) == .None }
+    assert ImageInfo.of(b"\xff\xd8\xff\xe0\x00\x04") == .None
+    assert ImageInfo.of(b"\xff\xd8\xff\xe0\x00\x00\x00\x00\x00\x00\x00\x00\x00") == .None
+}
+
+test "data URLs lead back to their bytes" {
+    let whole = png_of(0)
+    for len in 0..whole.len() {
+        let url = data_url("image/png", whole[..len])
+        assert DataUrl.parse(url) == .Some(DataUrl { mime_type: "image/png", bytes: whole[..len].to_vec() })
+        assert data_url_len(url) == len
+    }
+    assert data_url("text/plain", b"hi") == "data:text/plain;base64,aGk="
+    // Without its `=`, with white space, and with the letters of URLs.
+    assert data_url_len("data:text/plain;base64,aGk") == 2
+    assert DataUrl.parse("data:text/plain;base64, a\nGk ") == .Some(DataUrl { mime_type: "text/plain", bytes: b"hi".to_vec() })
+    assert DataUrl.parse("data:;base64,-_-_") == DataUrl.parse("data:;base64,+/+/")
+    assert DataUrl.parse("data:text/plain,hi") == .None
+    assert DataUrl.parse("data:;base64,a*b") == .None
+    assert DataUrl.parse("data:;base64") == .None
+    assert DataUrl.parse("https://example.com/a.png") == .None
+    assert data_url_len("https://example.com/a.png") == 0
+}
+
+priv fn place_in(html: str, name: str) -> u64 { head_place(html, name) ?? 0 }
+
+test "the places in the HTML of Windows point at the page and the piece" {
+    let piece = "<p>a <b>b</b> 中</p>"
+    let out = windows_html(piece)
+    assert out.starts_with("Version:0.9\r\n")
+    assert out[place_in(out, "StartHTML")..].starts_with("<html>")
+    assert place_in(out, "EndHTML") == out.len()
+    assert out[place_in(out, "StartFragment")..place_in(out, "EndFragment")] == piece
+    let ended = "${out}\0rest"
+    assert html_of_windows(ended) == .Some(piece)
+}
+
+test "the HTML of other programs is read as far as it goes" {
+    // Neither places nor marks: the page is still HTML.
+    assert html_of_windows("Version:0.9\r\n<html><body><p>x</p></body></html>") == .Some("<html><body><p>x</p></body></html>")
+    // Places that are outside: the marks tell.
+    let wrong = "Version:0.9\r\nStartFragment:5\r\nEndFragment:9999\r\n<b><!--StartFragment-->x<!--EndFragment--></b>"
+    assert html_of_windows(wrong) == .Some("x")
+    // Places of the page only.
+    let page = "Version:1.0\r\nStartHTML:0000000055\r\nEndHTML:0000000063\r\n<b>x</b>rest"
+    assert html_of_windows(page) == .Some("<b>x</b>")
+    // A place in the middle of a character.
+    assert html_of_windows("Version:1.0\r\nStartFragment:51\r\nEndFragment:53\r\n<b>é</b>") == .Some("\u{fffd}<")
+    assert html_of_windows("<p>plain html</p>") == .None
+    assert html_of_windows("Version:0.9\r\n") == .None
+    assert html_of_windows("") == .None
+}
+
+test "an image over the limit answers its size" {
+    let image = png_of(CLIPBOARD_IMAGE_MAX)
+    assert ClipboardAnswer.of_image(image) is .Image { image: .Some(kept) } && kept.bytes.len() == CLIPBOARD_IMAGE_MAX
+    image.push(0)
+    let answer = ClipboardAnswer.of_image(image)
+    assert answer == .ImageTooLarge { bytes: CLIPBOARD_IMAGE_MAX + 1 }
+    let refused = try { let _ = answer.image()?; false } catch { Refused { .. } => true }
+    assert refused
+    let not_made = try { let _ = ClipboardImage.of(image)?; false } catch { Refused { .. } => true }
+    assert not_made
+    // Something that is no image is none.
+    assert ClipboardAnswer.of_image(b"text".to_vec()) == .Image { image: .None }
+}
+
+test "an answer to a read is text, none or a refusal" {
+    assert ClipboardAnswer.Item { item: .Some(ClipboardItem { text: "a", html: .Some("<b>a</b>") }) }.text()? == "a"
+    assert ClipboardAnswer.Item { item: .None }.text()? == ""
+    let why = try { ClipboardAnswer.Refused { why: "the person said no" }.text()? } catch { Refused { why: said } => said.clone() }
+    assert why == "the person said no"
+}
+
+test "a clipboard in memory holds one thing at a time" {
+    let clipboard = MemoryClipboard {}
+    assert clipboard.answer(.Read) == .Item { item: .None }
+    assert clipboard.answer(.HasText) == .Has { has: false }
+    let item = ClipboardItem { text: "a", html: .Some("<b>a</b>") }
+    assert clipboard.answer(.Write { item: item.clone() }) == .Wrote { result: .Written }
+    assert clipboard.answer(.Read) == .Item { item: .Some(item.clone()) }
+    assert clipboard.answer(.HasText) == .Has { has: true }
+    let image = ClipboardImage.of(png_of(0))?
+    assert clipboard.answer(.WriteImage { image: image.clone() }) == .Wrote { result: .Written }
+    assert clipboard.answer(.HasImage) == .Has { has: true }
+    assert clipboard.answer(.ReadImage).image()? == .Some(image.clone())
+    // The text went.
+    assert clipboard.answer(.HasText) == .Has { has: false }
+    let copied = MemoryClipboard { files: ["file:///a"] }
+    assert copied.answer(.ReadFiles) == .Files { urls: ["file:///a"] }
+    let _ = copied.answer(.Write { item })
+    assert copied.answer(.ReadFiles) == .Files { urls: [] }
+}

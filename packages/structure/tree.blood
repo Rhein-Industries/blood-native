@@ -1,0 +1,590 @@
+// Ported from nsh crates/nsh-base/src/tree.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A tree: items that hold items, opened and closed, selected, checked, filtered and moved.
+///
+/// The UI layer keeps a `Tree`, draws the rows of `row(i)` for `i` below `len()` (a virtual list
+/// asks only for those in view), and hands presses and keys over. What a person did comes back
+/// as events, in the order it happened. The tree has changed already then; where nsh lets an app
+/// keep the open and selected items itself, an app that wants something else sets it with
+/// `set_expanded` and `set_selected`, which report nothing.
+///
+/// Items are known by their ids, which outlive them: an id that no item has any more opens and
+/// selects nothing, and counts again when an item has it again.
+namespace structure
+
+/// Something a person did to a tree.
+@derive(Eq, Show) pub enum Tree.Event {
+    /// These items are open now, in the order they were opened.
+    ExpandedChange(Vec<str>)
+    /// These items are selected now: at most one, unless the tree is `multiple`.
+    SelectedChange(Vec<str>)
+    /// These leaves are checked now, in the order of the tree.
+    CheckedChange(Vec<str>)
+    Expand(str)
+    Collapse(str)
+    /// This item was opened with nothing in it, for the first time. `set_children` brings its
+    /// items, `fail_load` gives up on them.
+    Load(str)
+    /// A person acts on the item: Enter on a leaf, or a double press on any.
+    Action(str)
+    /// An item was pressed: after what the press selected and opened, before an `Action`. Keys
+    /// never report it.
+    ItemPress { id: str, clicks: u64 }
+    /// These items were dropped at a new place, where they are now.
+    Move(Relocation)
+}
+
+/// Where items were moved.
+@derive(Eq, Show) pub struct Relocation {
+    /// The items that moved, in the order of the tree. What is under them went along.
+    pub ids: Vec<str>
+    /// The item they are under now, or none for the top.
+    pub parent: Option<str>
+    /// The place of the first among what is under `parent`, counted without those that moved.
+    pub index: u64
+}
+
+/// The state of a checkbox. A folder's is that of the leaves under it.
+@derive(Copy, Eq, Show) pub enum Check {
+    Off
+    /// Some of the leaves under it are checked, and some are not.
+    Mixed
+    On
+}
+
+/// One row of a tree.
+@derive(Eq, Show) pub struct TreeRow {
+    pub id: str
+    pub label: str
+    /// 0 at the top. Screen readers hear one more, as the item's level.
+    pub depth: u64
+    /// It opens and closes.
+    pub folder: bool
+    pub expanded: bool = false
+    pub selected: bool = false
+    /// The row that keys act on, while the tree has the keyboard focus.
+    pub focused: bool = false
+    /// Nobody can press it: the item is disabled, or the tree is.
+    pub disabled: bool = false
+    /// It is open and waits for its items.
+    pub loading: bool = false
+    /// Its checkbox, in a `checkable` tree.
+    pub check: Option<Check> = .None
+    /// The filter looks for it. False for a folder that only shows for what is under it; true for
+    /// every row without a filter.
+    pub matches: bool = true
+}
+
+/// What a filter shows.
+priv struct TreeFilter {
+    /// What it looks for: a text in the labels, folded, or these ids.
+    wanted: Wanted
+    /// For each node, whether the filter looks for it, and whether it shows: it, or something
+    /// under it, is looked for.
+    matches: Vec<bool> = []
+    kept: Vec<bool> = []
+    /// The folders that a person closed while the filter is on.
+    closed: Set<str> = Set.new()
+}
+
+priv enum Wanted { Text(str), Ids(Set<str>) }
+
+pub struct Tree {
+    /// Several items can be selected: with Shift from the last one, with Cmd or Ctrl one by one.
+    pub multiple: bool = false
+    /// Rows have checkboxes, which Space checks.
+    pub checkable: bool = false
+    /// The text runs from right to left: Left opens and Right closes.
+    pub rtl: bool = false
+    priv disabled: bool = false
+    priv outline: Outline = Outline {}
+    priv expanded: Vec<str> = []
+    priv selected: Vec<str> = []
+    /// The same as `selected`, to look them up.
+    priv picked: Set<str> = Set.new()
+    /// The item that keys go on from, and the one that Shift selects from.
+    priv lead: Option<str> = .None
+    priv anchor: Option<str> = .None
+    priv focused: bool = false
+    priv typed: Typeahead = Typeahead {}
+    /// The nodes that show, and for each node whether it is open and its row.
+    priv rows: Vec<u64> = []
+    priv open: Vec<bool> = []
+    priv row_of: Vec<Option<u64>> = []
+    priv filter: Option<TreeFilter> = .None
+    priv loading: Set<str> = Set.new()
+    priv loaded: Set<str> = Set.new()
+    /// The checked leaves, and the state of each node's checkbox.
+    priv checked: Set<str> = Set.new()
+    priv checks: Vec<Check> = []
+}
+
+pub fn Tree.new(items: Vec<TreeItem>) -> Tree {
+    let t = Tree {}
+    t.set_items(items)
+    t
+}
+
+/// Takes the items as they are now. What is open, selected and checked stays, by its id.
+pub fn Tree.set_items(mut t: Tree, items: Vec<TreeItem>) { take_outline(mut t, Outline.new(items)) }
+
+/// Puts another outline in place and brings all that goes by nodes in line with it.
+priv fn take_outline(mut t: Tree, move outline: Outline) {
+    t.outline = outline
+    let waiting: Set<str> = Set.new()
+    for i in 0..t.outline.len() {
+        let node = t.outline.nodes[i].clone()
+        if node.end == i + 1 && t.loading.contains(node.id) { waiting.insert(node.id) }
+    }
+    t.loading = waiting
+    settle_checks(mut t)
+    refilter(mut t)
+    refresh(mut t)
+}
+
+/// The items as they are now: after a move, what an app saves.
+pub fn Tree.items(t: Tree) -> Vec<TreeItem> { t.outline.to_items() }
+
+/// The items flattened, for what the tree itself does not answer.
+pub fn Tree.outline(t: Tree) -> Outline { t.outline.clone() }
+
+/// Puts `items` under the item `id`, in place of what is there, and ends its loading. False when
+/// no item has the id.
+pub fn Tree.set_children(mut t: Tree, id: str, items: Vec<TreeItem>) -> bool {
+    let .Some(at) = t.outline.find(id) else { return false }
+    t.loading.remove(id)
+    t.loaded.insert(id.clone())
+    let outline = std.mem.replace(mut t.outline, Outline {})
+    outline.set_children(at, items)
+    take_outline(mut t, move outline)
+    true
+}
+
+/// The items of `id` could not be loaded: it closes, and opening it asks for them again.
+pub fn Tree.fail_load(mut t: Tree, id: str) {
+    if !t.loading.remove(id) { return }
+    t.expanded.retain { open => open != id }
+    refresh(mut t)
+}
+
+/// The open items, in the order they were opened, with those that no item has any more.
+pub fn Tree.expanded(t: Tree) -> Vec<str> { t.expanded.clone() }
+
+/// Opens these items and closes all others. An empty folder opened here does not ask for its items.
+pub fn Tree.set_expanded(mut t: Tree, move ids: Vec<str>) {
+    t.expanded = ids
+    refresh(mut t)
+}
+
+/// Opens every folder.
+pub fn Tree.expand_all(mut t: Tree) { t.set_expanded([t.outline.id(i) for i in 0..t.outline.len() if t.outline.is_folder(i)]) }
+
+pub fn Tree.selected(t: Tree) -> Vec<str> { t.selected.clone() }
+
+/// Selects these items and no others: only the first, unless the tree is `multiple`.
+pub fn Tree.set_selected(mut t: Tree, move ids: Vec<str>) {
+    if !t.multiple { ids.truncate(1) }
+    pick(mut t, move ids)
+    let stays = if t.lead is .Some(lead) { t.picked.contains(lead) } else { false }
+    if !stays { t.lead = if t.selected.is_empty() { .None } else { .Some(t.selected[t.selected.len() - 1].clone()) } }
+    t.anchor = t.lead.clone()
+}
+
+/// Makes these the selected ids.
+priv fn pick(mut t: Tree, move ids: Vec<str>) {
+    t.picked.clear()
+    for id in ids { t.picked.insert(id.clone()) }
+    t.selected = ids
+}
+
+/// A disabled tree shows what it shows and takes no presses, keys or focus: it loses the focus
+/// as it is disabled and does not get it back by itself.
+pub fn Tree.set_disabled(mut t: Tree, disabled: bool) {
+    t.disabled = disabled
+    if disabled { t.focused = false }
+}
+
+pub fn Tree.is_disabled(t: Tree) -> bool { t.disabled }
+
+/// The keyboard focus came to the tree, which is one stop of Tab. False when it cannot take it.
+pub fn Tree.focus(mut t: Tree) -> bool {
+    t.focused = !t.disabled
+    t.focused
+}
+
+/// The keyboard focus left the tree.
+pub fn Tree.blur(mut t: Tree) { t.focused = false }
+
+pub fn Tree.is_focused(t: Tree) -> bool { t.focused }
+
+// The rows.
+
+/// How many rows show.
+pub fn Tree.len(t: Tree) -> u64 { t.rows.len() }
+
+/// Whether nothing shows: no items, or none that the filter looks for.
+pub fn Tree.is_empty(t: Tree) -> bool { t.rows.is_empty() }
+
+/// The row at a place from 0 to `len()`.
+pub fn Tree.row(t: Tree, at: u64) -> TreeRow {
+    let node = t.rows[at]
+    let item = t.outline.nodes[node].clone()
+    let first = t.outline.find(item.id) == Option.Some(node)
+    TreeRow {
+        depth: item.depth
+        folder: item.is_folder(node)
+        expanded: t.open[node]
+        selected: first && t.picked.contains(item.id)
+        focused: t.focused && t.cursor() == Option.Some(at)
+        disabled: t.disabled || item.disabled
+        loading: first && t.loading.contains(item.id)
+        check: if t.checkable { .Some(t.checks[node]) } else { .None }
+        matches: if t.filter is .Some(f) { f.matches[node] } else { true }
+        id: item.id
+        label: item.label
+    }
+}
+
+/// The rows from `first` to before `end`, or to the last: those a virtual list has in view.
+pub fn Tree.rows(t: Tree, first: u64, end: u64) -> Vec<TreeRow> { [t.row(i) for i in first..std.num.min(end, t.rows.len())] }
+
+/// The row of an item, while it shows.
+pub fn Tree.row_of(t: Tree, id: str) -> Option<u64> {
+    let .Some(node) = t.outline.find(id) else { return .None }
+    t.row_of[node]
+}
+
+/// The row that keys act on, which the UI layer scrolls into view after each key: the selected
+/// one, or the closed folder that hides it, or the first that is enabled.
+pub fn Tree.cursor(t: Tree) -> Option<u64> { if lead_row(t) is .Some(row) { .Some(row) } else { step_row(t, .None, .First, false) } }
+
+/// The row of the item that keys go on from, or of the nearest item above it that shows.
+priv fn lead_row(t: Tree) -> Option<u64> {
+    let .Some(id) = t.lead else { return .None }
+    let .Some(node) = t.outline.find(id) else { return .None }
+    row_near(t, node)
+}
+
+priv fn row_near(t: Tree, node: u64) -> Option<u64> {
+    if t.row_of[node] is .Some(row) { return .Some(row) }
+    for above in t.outline.ancestors(node) {
+        if t.row_of[above] is .Some(row) { return .Some(row) }
+    }
+    .None
+}
+
+/// Whether a person can select, open and check the node.
+priv fn is_live(t: Tree, node: u64) -> bool { !t.disabled && t.outline.is_enabled(node) }
+
+/// The line of a row in a terminal: two cells for each depth, and a mark on folders.
+pub fn TreeRow.line(row: TreeRow) -> str {
+    let line = ""
+    for _ in 0..row.depth { line.push("  ") }
+    let mark = if !row.folder { "  " } else if row.expanded { "▾ " } else { "▸ " }
+    line.push(mark)
+    line.push(row.label)
+    line
+}
+
+/// Finds the rows again after what is open, the items or the filter changed.
+priv fn refresh(mut t: Tree) {
+    let count = t.outline.len()
+    let open: Vec<bool> = [false for _ in 0..count]
+    if t.filter is .Some(f) {
+        for i in 0..count {
+            // Its last child ends where it does, so one of those that show under it is kept.
+            if !f.kept[i] || f.closed.contains(t.outline.nodes[i].id) { continue }
+            for child in t.outline.children(.Some(i)) { if f.kept[child] { open[i] = true } }
+        }
+    } else {
+        for i in t.outline.folders(t.expanded) { open[i] = true }
+    }
+    let rows: Vec<u64> = []
+    let row_of: Vec<Option<u64>> = [Option<u64>.None for _ in 0..count]
+    let i: u64 = 0
+    while i < count {
+        let shows = if t.filter is .Some(f) { f.kept[i] } else { true }
+        if shows {
+            row_of[i] = .Some(rows.len())
+            rows.push(i)
+        }
+        i = if shows && open[i] { i + 1 } else { t.outline.nodes[i].end }
+    }
+    t.open = open
+    t.rows = rows
+    t.row_of = row_of
+}
+
+// Opening and selecting.
+
+/// Opens or closes a folder and reports it. Nothing happens to a leaf, or when it is so already.
+priv fn set_open(mut t: Tree, node: u64, open: bool, mut events: Vec<Tree.Event>) {
+    if !t.outline.is_folder(node) || t.open[node] == open { return }
+    let id = t.outline.id(node)
+    // An item that has the id of another cannot be opened.
+    if t.outline.find(id) != Option.Some(node) { return }
+    if std.mem.take(mut t.filter) is .Some(filter) {
+        if open { filter.closed.remove(id) } else { filter.closed.insert(id.clone()) }
+        t.filter = .Some(filter)
+        refresh(mut t)
+        // A folder that the filter shows without anything under it stays closed.
+        if t.open[node] != open { return }
+    } else {
+        if open { t.expanded.push(id.clone()) } else { t.expanded.retain { other => other != id } }
+        refresh(mut t)
+        events.push(.ExpandedChange(t.expanded.clone()))
+    }
+    events.push(if open { .Expand(id.clone()) } else { .Collapse(id.clone()) })
+    if open { ask_to_load(mut t, node, mut events) }
+}
+
+/// Reports a folder that was opened empty for the first time.
+priv fn ask_to_load(mut t: Tree, node: u64, mut events: Vec<Tree.Event>) {
+    let id = t.outline.id(node)
+    if t.outline.nodes[node].end > node + 1 || t.loading.contains(id) || t.loaded.contains(id) { return }
+    t.loading.insert(id.clone())
+    events.push(.Load(id))
+}
+
+/// Opens or closes the item `id`: a press on the mark of its row, which selects nothing.
+pub fn Tree.toggle(mut t: Tree, id: str) -> Vec<Tree.Event> {
+    let events: Vec<Tree.Event> = []
+    if t.outline.find(id) is .Some(node) && is_live(t, node) {
+        let open = !t.open[node]
+        set_open(mut t, node, open, mut events)
+    }
+    events
+}
+
+/// Selects the node and nothing else. Keys go on from it.
+priv fn pick_only(mut t: Tree, node: u64, mut events: Vec<Tree.Event>) {
+    let id = t.outline.id(node)
+    t.lead = .Some(id.clone())
+    t.anchor = .Some(id.clone())
+    if t.selected.len() == 1 && t.selected[0] == id { return }
+    pick(mut t, [id])
+    events.push(.SelectedChange(t.selected.clone()))
+}
+
+/// Selects the node beside the others, or no longer.
+priv fn pick_also(mut t: Tree, node: u64, mut events: Vec<Tree.Event>) {
+    let id = t.outline.id(node)
+    t.lead = .Some(id.clone())
+    t.anchor = .Some(id.clone())
+    let next: Vec<str> = [other.clone() for other in t.selected if other != id]
+    if next.len() == t.selected.len() { next.push(id) }
+    pick_in_order(mut t, next, mut events)
+}
+
+/// Selects the rows from the anchor to `row`, and those selected before too with `also`.
+priv fn pick_to(mut t: Tree, row: u64, also: bool, mut events: Vec<Tree.Event>) {
+    let from = row
+    if t.anchor is .Some(id) {
+        if t.outline.find(id) is .Some(node) { from = row_near(t, node) ?? row }
+    }
+    if t.anchor.is_none() { t.anchor = .Some(t.outline.id(t.rows[row])) }
+    t.lead = .Some(t.outline.id(t.rows[row]))
+    let next: Vec<str> = if also { t.selected.clone() } else { [] }
+    for i in std.num.min(from, row)..std.num.max(from, row) + 1 {
+        if is_live(t, t.rows[i]) { next.push(t.outline.id(t.rows[i])) }
+    }
+    pick_in_order(mut t, next, mut events)
+}
+
+/// Selects `ids` in the order of the tree, each once, and reports it when that is a change. Ids
+/// that no item has stay after the others.
+priv fn pick_in_order(mut t: Tree, ids: Vec<str>, mut events: Vec<Tree.Event>) {
+    let nodes: Vec<u64> = []
+    let lost: Vec<str> = []
+    for id in ids {
+        if t.outline.find(id) is .Some(node) { nodes.push(node) } else if !lost.contains(id) { lost.push(id.clone()) }
+    }
+    nodes.sort()
+    nodes.dedup()
+    let next: Vec<str> = [t.outline.id(i) for i in nodes]
+    next.append_move(lost)
+    if next == t.selected { return }
+    pick(mut t, move next)
+    events.push(.SelectedChange(t.selected.clone()))
+}
+
+/// A press on the row of `id`: it selects the item and opens or closes a folder. `clicks` is 1 for
+/// a click or tap, 2 for a double one, which also acts on the item, and 0 for a screen reader's.
+/// In a `multiple` tree Shift selects from the last one and Cmd or Ctrl one by one; those only
+/// select. The tree has the keyboard focus after it.
+pub fn Tree.press(mut t: Tree, id: str, clicks: u64, modifiers: Modifiers) -> Vec<Tree.Event> {
+    let events: Vec<Tree.Event> = []
+    let .Some(node) = t.outline.find(id) else { return events }
+    if !is_live(t, node) { return events }
+    t.focused = true
+    let selects = t.multiple && (modifiers.shift || modifiers.command)
+    if selects {
+        if t.row_of[node] is .Some(row) && modifiers.shift {
+            pick_to(mut t, row, modifiers.command, mut events)
+        } else {
+            pick_also(mut t, node, mut events)
+        }
+    } else {
+        pick_only(mut t, node, mut events)
+        let open = !t.open[node]
+        set_open(mut t, node, open, mut events)
+    }
+    events.push(.ItemPress { id: id.clone(), clicks })
+    if clicks == 2 && !selects { events.push(.Action(id.clone())) }
+    events
+}
+
+/// Selects every row that is enabled, in a `multiple` tree.
+pub fn Tree.select_all(mut t: Tree) -> Vec<Tree.Event> {
+    let events: Vec<Tree.Event> = []
+    if !t.multiple || t.disabled { return events }
+    let ids: Vec<str> = [t.outline.id(node) for node in t.rows if t.outline.is_enabled(node)]
+    pick_in_order(mut t, ids, mut events)
+    events
+}
+
+/// Opens every closed item above `id` so that it shows, and reports it as if a person did. The
+/// UI layer then scrolls to `row_of(id)`. Nothing happens for an unknown id, or to an item that
+/// shows or that the filter hides.
+pub fn Tree.reveal(mut t: Tree, id: str) -> Vec<Tree.Event> {
+    let events: Vec<Tree.Event> = []
+    let .Some(node) = t.outline.find(id) else { return events }
+    let above = t.outline.ancestors(node)
+    above.reverse()
+    if t.filter is .Some(f) {
+        if f.kept[node] { for i in above { set_open(mut t, i, true, mut events) } }
+        return events
+    }
+    // One report of what is open, then one for each item, the outermost first.
+    let opened: Vec<u64> = []
+    for i in above {
+        if t.open[i] || t.outline.find(t.outline.id(i)) != Option.Some(i) { continue }
+        t.expanded.push(t.outline.id(i))
+        opened.push(i)
+    }
+    if opened.is_empty() { return events }
+    refresh(mut t)
+    events.push(.ExpandedChange(t.expanded.clone()))
+    for i in opened { events.push(.Expand(t.outline.id(i))) }
+    events
+}
+
+// The filter.
+
+/// Shows only the items whose label has `text` in it, whatever its case, and the items above
+/// them. The folders that lead to one show open, whatever was open; opening and closing them now
+/// changes nothing of that, and is forgotten with the filter. An empty text ends it.
+pub fn Tree.set_filter(mut t: Tree, text: str) { start_filter(mut t, if text.is_empty() { .None } else { .Some(.Text(fold(text))) }) }
+
+/// The same for the items an app found itself, with a fuzzy search or on a server.
+pub fn Tree.set_filter_ids(mut t: Tree, ids: Vec<str>) {
+    let wanted: Set<str> = Set.new()
+    for id in ids { wanted.insert(id.clone()) }
+    start_filter(mut t, .Some(.Ids(wanted)))
+}
+
+pub fn Tree.clear_filter(mut t: Tree) { start_filter(mut t, .None) }
+
+pub fn Tree.is_filtered(t: Tree) -> bool { t.filter.is_some() }
+
+/// How many items the filter looks for; all of them without one.
+pub fn Tree.match_count(t: Tree) -> u64 {
+    let .Some(f) = t.filter else { return t.outline.len() }
+    f.matches.count { m => m }
+}
+
+priv fn start_filter(mut t: Tree, move wanted: Option<Wanted>) {
+    t.filter = if wanted is .Some(w) { .Some(TreeFilter { wanted: w.clone() }) } else { .None }
+    refilter(mut t)
+    refresh(mut t)
+}
+
+/// Finds again what the filter shows after it or the items changed.
+priv fn refilter(mut t: Tree) {
+    let .Some(old) = t.filter else { return }
+    let f = old.clone()
+    f.matches = [is_wanted(f.wanted, node) for node in t.outline.nodes]
+    f.kept = f.matches.clone()
+    let i = t.outline.len()
+    while i > 0 {
+        i -= 1
+        if f.kept[i] && t.outline.nodes[i].parent is .Some(parent) { f.kept[parent] = true }
+    }
+    t.filter = .Some(f)
+}
+
+priv fn is_wanted(wanted: Wanted, node: Node) -> bool {
+    match wanted {
+        .Text(text) => contains_folded(node.label, text)
+        .Ids(ids) => ids.contains(node.id)
+    }
+}
+
+// The checkboxes.
+
+/// The checked leaves, in the order of the tree. An empty folder counts as a leaf.
+pub fn Tree.checked(t: Tree) -> Vec<str> { [t.outline.id(i) for i in 0..t.outline.len() if is_leaf(t, i) && t.checks[i] == .On] }
+
+/// Checks these items and no others; a folder stands for all that is under it.
+pub fn Tree.set_checked(mut t: Tree, ids: Vec<str>) {
+    t.checked.clear()
+    for id in ids { t.checked.insert(id.clone()) }
+    settle_checks(mut t)
+}
+
+/// The state of an item's checkbox. A folder's counts every leaf under it, disabled or not.
+pub fn Tree.check_of(t: Tree, id: str) -> Check { if t.outline.find(id) is .Some(node) { t.checks[node] } else { .Off } }
+
+/// A press on the checkbox of `id`: checks it and all that is under it, or no longer when all of
+/// it is checked already. Disabled leaves stay as they are, and so do those a filter hides.
+pub fn Tree.check(mut t: Tree, id: str) -> Vec<Tree.Event> {
+    let events: Vec<Tree.Event> = []
+    let .Some(top) = t.outline.find(id) else { return events }
+    if !t.checkable || !is_live(t, top) { return events }
+    let leaves: Vec<u64> = []
+    let all = true
+    for i in top..t.outline.nodes[top].end {
+        let shows = if t.filter is .Some(f) { f.kept[i] } else { true }
+        if !is_leaf(t, i) || !t.outline.is_enabled(i) || !shows { continue }
+        leaves.push(i)
+        if t.checks[i] != .On { all = false }
+    }
+    if leaves.is_empty() { return events }
+    for i in leaves { if all { t.checked.remove(t.outline.id(i)) } else { t.checked.insert(t.outline.id(i)) } }
+    settle_checks(mut t)
+    events.push(.CheckedChange(t.checked()))
+    events
+}
+
+priv fn is_leaf(t: Tree, node: u64) -> bool { t.outline.nodes[node].end == node + 1 }
+
+/// Works out every checkbox from the checked ids. A checked folder that has items, because they
+/// were loaded since or an app said so, hands its check down to them.
+priv fn settle_checks(mut t: Tree) {
+    let count = t.outline.len()
+    let checks: Vec<Check> = [Check.Off for _ in 0..count]
+    // Where the subtree of the last checked folder ends.
+    let covered: u64 = 0
+    for i in 0..count {
+        let id = t.outline.id(i)
+        let first = t.outline.find(id) == Option.Some(i)
+        if is_leaf(t, i) {
+            if i < covered && first { t.checked.insert(id.clone()) }
+            if first && t.checked.contains(id) { checks[i] = .On }
+        } else if first && t.checked.remove(id) {
+            covered = std.num.max(covered, t.outline.nodes[i].end)
+        }
+    }
+    let i = count
+    while i > 0 {
+        i -= 1
+        if is_leaf(t, i) { continue }
+        let on: u64 = 0
+        let off: u64 = 0
+        for child in t.outline.children(.Some(i)) {
+            if checks[child] != .Off { on += 1 }
+            if checks[child] != .On { off += 1 }
+        }
+        checks[i] = if on == 0 { .Off } else if off == 0 { .On } else { .Mixed }
+    }
+    t.checks = checks
+}

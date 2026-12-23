@@ -1,0 +1,111 @@
+/// Runs a `native` app inside a web page. An app is a WebAssembly module with two exports, which
+/// call `start` and `step`; `js/native.js` loads it, shows its views as elements of the page and
+/// hands it what the user does:
+///
+///     @export("bn_start") pub fn start() -> u64 { web.start<State, Msg>(State {}) }
+///     @export("bn_step") pub fn step(app: u64, event: [u8], now: f64) needs { web.Page } {
+///         web.step<State, Msg>(app, event, now, draw, on)
+///     }
+///
+/// Its package lists both names under `ffi.symbols` and allows `web` to use the FFI. Such a package
+/// links for the browser only, so keep an app with tests in one of its own.
+/// `web/build.sh PACKAGE OUTDIR` builds it.
+namespace web
+
+/// What the page does for the app: `App.imports` in `js/native.js`.
+pub extern service Page {
+    /// Carries out the bytes of `native.encode`.
+    fn apply(update: [u8]) = "bn_apply"
+    /// Writes width, height and baseline of a content to `out`.
+    fn measure(kind: u32, content: [u8], w: f64, h: f64, room_w: f64, mut out: [f64]) = "bn_measure"
+    /// Ends a step. `wait` is how long until something is due, in milliseconds, negative for never;
+    /// `used` says that a key was, `frame` asks for a frame and `quit` ends the app.
+    fn settle(wait: f64, used: bool, frame: bool, quit: bool) = "bn_settle"
+}
+
+/// Sizes contents as the page would show them.
+pub layer Sizes: native.Gauge needs { Page } {
+    fn size(content: native.Content, blob: [u8], w: f64, h: f64, room_w: f64) -> layout.LeafSize {
+        let kind: u32 = match content { .Text(_) => 1, .Image(_) => 2, .Field(_) => 4, .Control(_) => 6, _ => 0 }
+        let out: [f64; 3] = [0.0, 0.0, 0.0]
+        Page.measure(kind, blob, w, h, room_w, mut out)
+        layout.LeafSize { w: out[0], h: out[1], baseline: out[2] }
+    }
+}
+
+/// Besides the events of the core: an image or a font came in, so sizes have to be taken again.
+priv const RESIZED: u8 = 100
+
+/// Starts an app with `state` and returns the handle that `step` takes.
+pub fn start<S: std.Storable, Msg: std.Storable>(move state: S) -> u64 {
+    std.hot.box_new<native.Session<S, Msg>>(native.Session.new<S, Msg>(move state, native.Env {}))
+}
+
+/// Works off one event of the page. `now` is in milliseconds since the app started.
+///
+/// `draw` declares the view for the state. `on` changes the state for each message.
+pub fn step<S: std.Storable, Msg: std.Storable>(
+    app: u64, event: [u8], now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) needs { Page } {
+    // An app that failed in the middle of a step is gone, and so is its handle.
+    let .Some(a) = std.hot.try_box_take<native.Session<S, Msg>>(app) else { return }
+    provide { Sizes } {
+        let signal = native.read_signal(event)
+        if event.len() > 0 && event[0] == RESIZED {
+            forget_sizes(mut a)
+            if a.ready { signal = .Env(a.scene.mem.env) }
+        }
+        let (u, used) = press(mut a, move signal, now, draw, on)
+        show(a.scene.nodes, u)
+        let quit = u.quit
+        if !quit {
+            let more = a.catch_up(now, draw, on)
+            show(a.scene.nodes, more)
+            quit = more.quit
+        }
+        Page.settle(a.patience(now), used, a.needs_frame(), quit)
+    }
+    std.hot.box_put<native.Session<S, Msg>>(app, move a)
+}
+
+/// A scene keeps the sizes it asked for. A new one has none, and takes over all else.
+priv fn forget_sizes<S, Msg>(mut a: native.Session<S, Msg>) {
+    let fresh = native.Scene.new(a.scene.mem.env)
+    fresh.nodes = std.mem.take(mut a.scene.nodes)
+    fresh.mem = std.mem.replace(mut a.scene.mem, native.Memory.new())
+    a.scene = move fresh
+}
+
+/// Hands an event to the app. Also returns whether something took the key that it is, as the page
+/// then has to keep the browser from scrolling or searching with it. The core does not say so by
+/// itself, but the key is gone after the drawing that something took it in.
+priv fn press<S, Msg: std.Storable>(
+    mut a: native.Session<S, Msg>, move event: native.Signal, now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) -> (native.Update, bool) needs { native.Gauge } {
+    let used = std.cell.Cell.new(false)
+    let u = a.handle(move event, now, { s, mut v =>
+        let given = v.key_at(native.ROOT).is_some()
+        draw(s, mut v)
+        if given && v.key_at(native.ROOT).is_none() { used.set(true) }
+    }, on)
+    (move u, used.get())
+}
+
+/// Carries out an update on the page.
+priv fn show(nodes: Vec<native.Node>, u: native.Update) needs { Page } {
+    if u.ops.len() == 0 && u.commands.len() == 0 { return }
+    let bytes = native.encode(u.ops, nodes, u.commands)
+    Page.apply(bytes.view_of())
+}
+
+/// The name of a file dropped on the app. The browser does not tell its path, so the path the app
+/// gets is an address that `v.image` can show, with the name behind it.
+pub fn file_name(path: str) -> str {
+    let parts = path.split("#")
+    if parts.len() < 2 { return path.clone() }
+    let name = ""
+    std.enc.push_percent_decode_lossy(mut name, parts[parts.len() - 1])
+    move name
+}

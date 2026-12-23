@@ -1,0 +1,167 @@
+// Reads the bytes that native/wire.blood writes and writes the events native/signal.blood reads.
+// Both are little-endian; change them together.
+
+export const WIRE_VERSION = 2
+
+export const Kind = { VIEW: 0, TEXT: 1, IMAGE: 2, SCROLL: 3, INPUT: 4, CANVAS: 5, CONTROL: 6 }
+export const Control = { BUTTON: 0, CHECKBOX: 1, SWITCH: 2, SLIDER: 3, PROGRESS: 4, SPINNER: 5 }
+
+export const Wants = {
+  PRESS: 1, HOVER: 2, ACTIVE: 4, FOCUS: 8, KEYS: 16, POINTER: 32, WHEEL: 64, CONTEXT: 128,
+  DROP: 256, SCROLL: 512, FOCUSABLE: 1024, TAB_STOP: 2048, DISABLED: 4096, WINDOW_DRAG: 8192, SELECT: 0x80000,
+  // How an overlay behaves. Without any, a press outside closes it and does nothing else.
+  MODAL: 0x4000, TAKES_FOCUS: 0x8000, PASSIVE: 0x10000, PRESS_THROUGH: 0x20000, NO_POINTER: 0x40000,
+}
+
+export const Mod = { SHIFT: 1, CTRL: 2, ALT: 4, SUPER: 8 }
+
+export const Ev = {
+  IDLE: 0, PRESS: 1, CONTEXT: 2, HOVER: 3, ACTIVE: 4, FOCUS: 5, KEY: 6, POINTER: 7, WHEEL: 8,
+  TEXT: 9, SELECT: 10, SUBMIT: 11, NUMBER: 12, TOGGLE: 13, SCROLL: 14, DRAG_OVER: 15, DROP_FILES: 16,
+  DROP_TEXT: 17, DISMISS: 18, ENV: 19, FRAME: 20, CLOSE: 21, LINK: 23, LOCALE: 24,
+  // Only between this page and web/host.blood: sizes measured before no longer hold.
+  RESIZED: 100,
+}
+
+/** Bits of an ENV event, which also has the system in `code`. */
+export const Env = { DARK: 1, LESS_MOTION: 2, CONTRAST: 4, RTL: 8, ACTIVE: 16, TOUCH: 32, APPLE: 64, OS_WEB: 5 }
+
+export const Phase = { DOWN: 0, MOVE: 1, UP: 2, CANCEL: 3, HOVER: 4 }
+
+const utf8 = new TextDecoder()
+const toUtf8 = new TextEncoder()
+
+export class Reader {
+  /** Reads `len` bytes of `buffer` from `at`. */
+  constructor(buffer, at, len) {
+    this.bytes = new Uint8Array(buffer, at, len)
+    this.view = new DataView(buffer, at, len)
+    this.at = 0
+  }
+
+  get left() { return this.bytes.length - this.at }
+  u8() { return this.view.getUint8(this.at++) }
+  flag() { return this.u8() !== 0 }
+  u16() { this.at += 2; return this.view.getUint16(this.at - 2, true) }
+  u32() { this.at += 4; return this.view.getUint32(this.at - 4, true) }
+  u64() { this.at += 8; return this.view.getBigUint64(this.at - 8, true) }
+  f32() { this.at += 4; return this.view.getFloat32(this.at - 4, true) }
+  f64() { this.at += 8; return this.view.getFloat64(this.at - 8, true) }
+  floats(n) { const out = []; for (let i = 0; i < n; i++) out.push(this.f32()); return out }
+
+  /** A view of the next `n` bytes, valid only until the call that brought them returns. */
+  part(n) {
+    if (n > this.left) throw new RangeError('the update ends too early')
+    this.at += n
+    return this.bytes.subarray(this.at - n, this.at)
+  }
+
+  text() { return utf8.decode(this.part(this.u32())) }
+
+  /** A CSS color, or '' for one that is fully clear. */
+  color() {
+    const c = this.u32()
+    return c & 0xff ? '#' + c.toString(16).padStart(8, '0') : ''
+  }
+
+  stops() {
+    const out = []
+    for (let n = this.u16(); n > 0; n--) out.push({ color: this.color() || '#00000000', at: this.f32() })
+    return out
+  }
+
+  textStyle() {
+    return {
+      color: this.color(), size: this.f32(), weight: this.u16(), italic: this.flag(), lineHeight: this.f32(),
+      spacing: this.f32(), decoration: this.u8(), case: this.u8(), bg: this.color(), family: this.text(),
+    }
+  }
+}
+
+const LINES = ['solid', 'dashed', 'dotted', 'none']
+
+/** Everything a view's look says, with what the update leaves out at its default. */
+export function readLook(r) {
+  const f = r.u32()
+  const look = { bg: '', gradients: [], radius: null, border: null, shadows: [], outline: null, opacity: 1, clip: false, transform: null, blur: 0, cursor: 0, hidden: false, inert: false, transition: null }
+  if (f & 1) look.bg = r.color()
+  if (f & 2) {
+    for (let n = r.u16(); n > 0; n--) look.gradients.push({ kind: r.u8(), angle: r.f32(), x: r.f32(), y: r.f32(), repeating: r.flag(), stops: r.stops() })
+  }
+  if (f & 4) look.radius = r.floats(4)
+  if (f & 8) look.border = { style: LINES[r.u8()], widths: r.floats(4), colors: [r.color(), r.color(), r.color(), r.color()] }
+  if (f & 16) {
+    for (let n = r.u16(); n > 0; n--) look.shadows.push({ x: r.f32(), y: r.f32(), blur: r.f32(), spread: r.f32(), color: r.color(), inset: r.flag() })
+  }
+  if (f & 32) look.outline = { style: LINES[r.u8()], width: r.f32(), offset: r.f32(), color: r.color() }
+  if (f & 64) look.opacity = r.f32()
+  look.clip = (f & 128) !== 0
+  if (f & 256) {
+    look.transform = { x: r.f32(), y: r.f32(), scaleX: r.f32(), scaleY: r.f32(), rotate: r.f32(), skewX: r.f32(), skewY: r.f32(), originX: r.f32(), originY: r.f32() }
+  }
+  if (f & 512) look.blur = r.f32()
+  if (f & 1024) look.cursor = r.u8()
+  look.hidden = (f & 2048) !== 0
+  look.inert = (f & 4096) !== 0
+  if (f & 8192) look.transition = { ms: r.f32(), delay: r.f32(), props: r.u32(), easing: r.floats(4) }
+  return look
+}
+
+export function readText(r) {
+  const t = { align: r.u8(), lines: r.u32(), selectable: r.flag(), wrap: r.flag(), spans: [] }
+  for (let n = r.u32(); n > 0; n--) t.spans.push({ text: r.text(), link: r.text(), style: r.textStyle() })
+  return t
+}
+
+export function readImage(r) {
+  return { fit: r.u8(), tint: r.color(), density: r.f32() || 1, uri: r.text() }
+}
+
+export function readField(r) {
+  return { purpose: r.u8(), align: r.u8(), multiline: r.flag(), readOnly: r.flag(), maxLen: r.u32(), hintColor: r.color(), style: r.textStyle(), hint: r.text(), text: r.text() }
+}
+
+export function readControl(r) {
+  return { kind: r.u8(), value: r.f64(), lo: r.f64(), hi: r.f64(), label: r.text() }
+}
+
+export function readAccess(r) {
+  return { role: r.u8(), checked: r.u8(), selected: r.u8(), expanded: r.u8(), disabled: r.flag(), hidden: r.flag(), level: r.u32(), label: r.text(), hint: r.text(), value: r.text() }
+}
+
+const HEAD = 61
+
+/** The bytes of an event: `{ kind, id, a, b, c, d, mods, code, text }`, all but `kind` optional. */
+export function encodeEvent(e, now) {
+  const text = e.text ? toUtf8.encode(e.text) : null
+  const out = new Uint8Array(HEAD + (text ? text.length : 0))
+  const v = new DataView(out.buffer)
+  v.setUint8(0, e.kind)
+  v.setBigUint64(1, e.id ?? 0n, true)
+  v.setFloat64(9, now, true)
+  v.setFloat64(17, Number(e.a ?? 0), true)
+  v.setFloat64(25, Number(e.b ?? 0), true)
+  v.setFloat64(33, Number(e.c ?? 0), true)
+  v.setFloat64(41, Number(e.d ?? 0), true)
+  v.setUint32(49, e.mods ?? 0, true)
+  v.setUint32(53, e.code ?? 0, true)
+  v.setUint32(57, text ? text.length : 0, true)
+  if (text) out.set(text, HEAD)
+  return out
+}
+
+/** How many bytes the UTF-8 form of `text` takes up to `end`. */
+export const bytesBefore = (text, end) => toUtf8.encode(text.slice(0, end)).length
+
+/** Where byte `n` of the UTF-8 form of `text` falls in `text` itself. */
+export function indexOfByte(text, n) {
+  let bytes = 0
+  let i = 0
+  for (const c of text) {
+    if (bytes >= n) break
+    const code = c.codePointAt(0)
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+    i += c.length
+  }
+  return i
+}

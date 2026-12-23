@@ -29,10 +29,11 @@ priv fn is_wordy(class: Class) -> bool { class is .Word | .Ideograph }
 /// its line.
 priv fn cluster_class(text: Rope, at: u64, word_chars: str) -> Option<Class> {
     let .Some(c) = text.char_at(at) else { return .None }
-    if c == '\n' {
-        return .None
-    }
-    .Some(if is_space(c) {
+    if c == '\n' { .None } else { .Some(char_class(c, word_chars)) }
+}
+
+priv fn char_class(c: u32, word_chars: str) -> Class {
+    if is_space(c) {
         .Space
     } else if is_ideograph(c) {
         .Ideograph
@@ -40,7 +41,7 @@ priv fn cluster_class(text: Rope, at: u64, word_chars: str) -> Option<Class> {
         .Word
     } else {
         .Punct
-    })
+    }
 }
 
 /// The class of the cluster before `at`; None at the start of its line.
@@ -62,6 +63,29 @@ priv fn run_start(text: Rope, at: u64, class: Class, word_chars: str) -> u64 {
     let start = at
     while class_before(text, start, word_chars) == .Some(class) {
         start = text.prev_cluster(start)
+        // The rest char by char: going back over a flag reads the whole run of
+        // flags before it, which again for each would be slow.
+        let first = start
+        let mark: Option<u32> = .None
+        text.each_char_before(start) { i, c =>
+            if extends(c) {
+                mark = .Some(c)
+                return true
+            }
+            // A mark after a tab or the like is a cluster of its own.
+            let alone = if mark is .Some(m) { parts(c, m) } else { false }
+            if c == '\n' || alone || char_class(c, word_chars) != class {
+                return false
+            }
+            first = i
+            mark = .None
+            true
+        }
+        if first < start {
+            // Where that is inside a cluster of another class, after it.
+            let from = text.prev_cluster(first + std.text.scalar_len(text.byte(first)))
+            start = if from == first { first } else { std.num.min(text.next_cluster(from), start) }
+        }
     }
     start
 }
@@ -286,12 +310,43 @@ priv fn find_open(text: Rope, from: u64, pair: Brackets) -> Option<u64> {
     found
 }
 
+/// The closing brackets of one pair after an offset that no bracket after it
+/// opens, read only as far as asked.
+priv struct Unopened {
+    /// Where reading goes on.
+    at: u64,
+    read: u64 = 0,
+    depth: u64 = 0,
+    found: Vec<u64> = [],
+}
+
+/// Number `n` of them, from 0: what closes the bracket that `n` others, all
+/// left open too, follow before the offset. None when there are fewer near by.
+priv fn Unopened.nth(mut u: Unopened, text: Rope, pair: Brackets, n: u64) -> Option<u64> {
+    if u.found.len() <= n && u.read < BRACKET_SCAN_LIMIT {
+        text.each_char_from(u.at) { at, c =>
+            u.at = after_scalar(at, c)
+            u.read += 1
+            if c == pair.close {
+                if u.depth == 0 { u.found.push(at) } else { u.depth -= 1 }
+            } else if c == pair.open {
+                u.depth += 1
+            }
+            u.found.len() <= n && u.read < BRACKET_SCAN_LIMIT
+        }
+    }
+    if n < u.found.len() { .Some(u.found[n]) } else { .None }
+}
+
 /// The innermost pair of brackets around `range`.
 fn enclosing_brackets(text: Rope, range: Span, pairs: [Brackets]) -> Option<BracketMatch> {
     let start = text.clip(range.start)
     let end = std.num.max(start, text.clip(range.end))
     // Per pair, how many closing brackets going back still wait for theirs.
     let depths: Vec<u64> = Vec.filled<u64>(pairs.len(), 0)
+    // Per pair, the brackets found open so far, and what closes such ones.
+    let opened: Vec<u64> = Vec.filled<u64>(pairs.len(), 0)
+    let closings: Vec<Unopened> = [Unopened { at: start } for _pair in pairs]
     let read: u64 = 0
     let found: Option<BracketMatch> = .None
     text.each_char_before(start) { at, c =>
@@ -305,8 +360,12 @@ fn enclosing_brackets(text: Rope, range: Span, pairs: [Brackets]) -> Option<Brac
             }
             if depths[i] > 0 {
                 depths[i] -= 1
-            } else if find_close(text, after_scalar(at, c), pairs[i]) is .Some(close) && close >= end {
-                // One left open encloses nothing: the next one out may.
+                break
+            }
+            let n = opened[i]
+            opened[i] += 1
+            // One left open encloses nothing: the next one out may.
+            if closings[i].nth(text, pairs[i], n) is .Some(close) && close >= end {
                 found = .Some(BracketMatch { open: at, close })
                 return false
             }

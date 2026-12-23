@@ -1,0 +1,121 @@
+// Ported from nsh crates/nsh-base/src/editor/controller.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// What a mouse selects in an editor. A press says how the drag after it goes
+// on; nsh keeps that in the editor, here the host does between its events.
+namespace editing
+
+/// A press in an editor's text.
+@derive(Copy, Show)
+struct EditorPress {
+    /// The row under it, and the x in it.
+    at: RowPlace,
+    /// Which click of a series it is (see `Clicks`): the second selects the
+    /// word, the third the line with its break.
+    clicks: u64 = 1,
+    /// The primary selection reaches to the press.
+    extend: bool = false,
+    /// What it selects comes next to the other selections.
+    add: bool = false,
+    /// Dragging selects a block of columns from here.
+    block: bool = false,
+}
+
+/// The press that the modifiers ask for: Shift extends, Alt adds, both
+/// select a block. On `linux` Control+Alt does too, as window managers there
+/// take Alt drags.
+fn editor_press(at: RowPlace, clicks: u64, mods: Mods, linux: bool) -> EditorPress {
+    let once = clicks <= 1
+    EditorPress {
+        at,
+        clicks,
+        extend: once && mods.shift,
+        add: mods.alt,
+        block: once && mods.alt && (mods.shift || linux && mods.ctrl),
+    }
+}
+
+/// How a drag goes on from its press.
+@derive(Copy, Eq, Show)
+enum EditorDrag {
+    /// Nothing is pressed.
+    None,
+    /// The primary selection grows from this one, by chars.
+    Chars(Selection),
+    /// By words.
+    Words(Selection),
+    /// By whole lines.
+    Lines(Selection),
+    /// A block of columns from there.
+    Block(RowPlace),
+}
+
+/// A press: moves the carets, and gives what `drag` goes on with. An undo
+/// step ends here.
+fn Editor.press<L: RowLayout>(mut e: Editor, p: EditorPress, rows: L) -> EditorDrag {
+    let at = e.buffer.text.clip(row_offset(rows, p.at))
+    let unit = e.pressed_unit(at, p.clicks)
+    if p.block {
+        e.selections = Selections.single(Selection.caret(at))
+    } else if p.extend && p.clicks <= 1 {
+        e.set_primary(e.selections.primary().extend_to(at))
+    } else if p.add {
+        e.selections.push(unit)
+    } else {
+        e.selections = Selections.single(unit)
+    }
+    e.buffer.break_undo_group()
+    if p.block {
+        return .Block(p.at)
+    }
+    let from = if p.extend { e.selections.primary() } else { unit }
+    if p.clicks <= 1 { .Chars(from) } else if p.clicks == 2 { .Words(from) } else { .Lines(from) }
+}
+
+/// The pointer moved to `to` with the press held.
+fn Editor.drag<L: RowLayout>(mut e: Editor, d: EditorDrag, to: RowPlace, rows: L) -> Outcome {
+    let before = e.selections.clone()
+    let at = e.buffer.text.clip(row_offset(rows, to))
+    match d {
+        .None => return .Nothing,
+        .Chars(from) => e.set_primary(from.extend_to(at)),
+        .Words(from) => e.set_primary(grown_over(from, e.pressed_unit(at, 2).range(), at)),
+        .Lines(from) => e.set_primary(grown_over(from, e.pressed_unit(at, 3).range(), at)),
+        .Block(from) => e.selections = select_block(rows, from, to),
+    }
+    if e.selections.same_places(before) { .Nothing } else { .Moved }
+}
+
+/// The offset at `place`, a row past the last being the last.
+priv fn row_offset<L: RowLayout>(rows: L, place: RowPlace) -> u64 {
+    rows.offset_at(std.num.min(place.row, rows.row_count() - 1), place.x)
+}
+
+/// What the click number `clicks` at `at` selects.
+priv fn Editor.pressed_unit(e: Editor, at: u64, clicks: u64) -> Selection {
+    if clicks <= 1 {
+        return Selection.caret(at)
+    }
+    let text = e.buffer.text
+    if clicks == 2 {
+        return Selection.of(word_range(text, at, e.rules.word_chars))
+    }
+    let line = text.line_of(at)
+    Selection { anchor: text.line_start(line), head: line_after(text, line) }
+}
+
+/// The primary selection becomes `one`.
+priv fn Editor.set_primary(mut e: Editor, one: Selection) {
+    let index = e.selections.primary_index()
+    let list = e.selections.all().view_of().to_vec()
+    list[index] = one
+    e.selections = Selections.new(move list, index)
+}
+
+/// From `from`, which stays selected, over `here`, what is at `at`.
+priv fn grown_over(from: Selection, here: Span, at: u64) -> Selection {
+    let first = from.range()
+    if at < first.start {
+        Selection { anchor: first.end, head: here.start }
+    } else {
+        Selection { anchor: first.start, head: std.num.max(here.end, first.end) }
+    }
+}

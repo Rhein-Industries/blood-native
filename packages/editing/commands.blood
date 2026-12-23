@@ -28,10 +28,12 @@ struct Editor {
     selections: Selections = Selections.single(Selection {}),
     options: EditOptions = EditOptions {},
     rules: CodeRules = CodeRules {},
+    /// What an input method is composing, not in the text yet: the host draws
+    /// it at the primary caret, and leaves the keys to the input method.
+    composition: Option<Composition> = .None,
 }
 
-/// A case to change text to, char by char: "ß" stays as it is, where nsh
-/// writes "SS".
+/// A case to change text to, by Unicode's full mapping: "ß" becomes "SS".
 @derive(Copy, Eq, Show)
 enum Case {
     Upper,
@@ -336,23 +338,56 @@ priv fn Editor.with_occurrence(e: Editor, forward: bool) -> Selections {
     }
     let range = primary.range()
     let needle = e.buffer.slice(range)
-    let found = places_of(e.buffer.text.to_str(), needle)
-    let count = found.len()
-    let first = if forward {
-        found.view_of().partition_point { at => at < range.end }
-    } else {
-        found.view_of().partition_point { at => at + needle.len() <= range.start }
+    let next = e.selections.clone()
+    if needle.is_empty() {
+        return next
     }
-    for i in 0..count {
-        let at = found[if forward { (first + i) % count } else { (first + count - 1 - i) % count }]
-        let one = Span { start: at, end: at + needle.len() }
-        if !e.selections.all().any({ s => s.range() == one }) {
-            let next = e.selections.clone()
-            next.push(Selection.of(one))
-            return next
+    // Each side is read on its own: no place found overlaps the primary one.
+    let text = e.buffer.text.to_str()
+    let after = Span { start: std.num.min(range.end, text.len()), end: text.len() }
+    let before = Span { start: 0, end: range.start }
+    let sides: [Span] = if forward { [after, before] } else { [before, after] }
+    for side in sides {
+        if e.unselected(text, needle, side, forward) is .Some(place) {
+            next.push(Selection.of(place))
+            break
         }
     }
-    e.selections.clone()
+    next
+}
+
+/// The first place in `within`, from its start or its end, that reads as
+/// `needle` and is not selected yet.
+priv fn Editor.unselected(e: Editor, text: str, needle: str, within: Span, forward: bool) -> Option<Span> {
+    let part: view str = text[within.start..within.end]
+    let from: u64 = 0
+    let to = part.len()
+    loop {
+        let found = if forward { std.text.find_sub_in(part, from, to, needle) } else { rfind(part, needle, to) }
+        let .Some(at) = found else { return .None }
+        let place = Span { start: within.start + at, end: within.start + at + needle.len() }
+        if !e.selects(place) {
+            return .Some(place)
+        }
+        if forward {
+            from = at + needle.len()
+        } else {
+            to = at
+        }
+    }
+}
+
+/// Whether one of the selections is exactly `place`.
+priv fn Editor.selects(e: Editor, place: Span) -> bool {
+    let all = e.selections.all()
+    let i = all.view_of().partition_point { s => s.range().start < place.start }
+    while i < all.len() && all[i].range().start == place.start {
+        if all[i].range() == place {
+            return true
+        }
+        i += 1
+    }
+    false
 }
 
 /// Where `needle` is in `text`, none overlapping the one before.
@@ -477,11 +512,25 @@ priv fn plan_lines(e: Editor, command: Command) -> Option<Plan> {
 
 priv fn plan_for(e: Editor) -> Plan { Plan { primary: e.selections.primary_index() } }
 
+/// An input method shows `text` before it is in the text; `selected` as in
+/// `Field.compose`. Empty text ends the composition, and so does `insert`,
+/// which commits it.
+fn Editor.compose(mut e: Editor, text: str, selected: Option<Span>) {
+    e.composition = if e.options.read_only { .None } else { composition_of(text, selected) }
+}
+
+/// Ends the composition, putting what it composed in as typed.
+fn Editor.finish_composing(mut e: Editor) -> Outcome {
+    let composed = std.mem.replace(mut e.composition, .None)
+    if composed is .Some(c) { e.insert(c.text) } else { .Nothing }
+}
+
 /// Puts `text` in at every selection, as typed or committed by an input
 /// method. One line break is `Command.Newline`. One char may close itself,
 /// wrap the selection, step over the same closing char, or take a closing
 /// bracket out to its opening one's indentation.
 fn Editor.insert(mut e: Editor, text: str) -> Outcome {
+    e.composition = .None
     if e.options.read_only || text.is_empty() {
         return .Nothing
     }
@@ -658,8 +707,8 @@ priv fn plan_case(e: Editor, case: Case) -> Plan {
         let range = (if s.is_empty() { e.word_at(s) ?? s } else { s }).range()
         let old = e.buffer.slice(range)
         let new = match case {
-            .Upper => std.text.upper(old),
-            .Lower => std.text.lower(old),
+            .Upper => upper_case(old),
+            .Lower => lower_case(old),
             .Title => title_case(old),
         }
         if new == old {
@@ -675,27 +724,6 @@ priv fn plan_case(e: Editor, case: Case) -> Plan {
         if s.is_empty() { add_caret(mut plan, .New { edit, at }) } else { add_selection_inside(mut plan, edit, 0, len, s) }
     }
     plan
-}
-
-/// Each word's first letter upper case and the others lower. An apostrophe
-/// in a word does not start another ("Don't").
-priv fn title_case(text: str) -> str {
-    let out = ""
-    let in_word = false
-    let at: u64 = 0
-    while at < text.len() {
-        let c = std.text.scalar_at(text, at)
-        let next = after_char(text, at)
-        if std.text.is_alphanumeric(std.text.Char(c)) {
-            out.push(if in_word { std.text.lower(text[at..next]) } else { std.text.upper(text[at..next]) })
-            in_word = true
-        } else {
-            out.push(text[at..next])
-            in_word = in_word && c == '\''
-        }
-        at = next
-    }
-    out
 }
 
 priv fn plan_trim(e: Editor) -> Plan {

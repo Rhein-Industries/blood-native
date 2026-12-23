@@ -2,11 +2,11 @@
 // (Apache-2.0, Copyright 2026 Longbridge), changed.
 /// SVG files as drawings, sharp at every size.
 ///
-/// Shapes, groups, `use`, `symbol`, nested `svg`, clip paths, gradients, dashes, blend modes and
-/// style sheets are drawn. `currentColor` takes the color of the text around the picture. What a
+/// Shapes, groups, `use`, `symbol`, nested `svg`, clip paths, gradients, dashes, markers, blend
+/// modes and style sheets are drawn. `currentColor` takes the color of the text around the picture. What a
 /// drawing has no operation for comes as near as it can: a group's opacity goes to each of its
 /// shapes, a gradient does not repeat, masks and filters are left out so that what they apply to
-/// shows whole, and patterns, markers, text and images are not drawn.
+/// shows whole, and patterns, text and images are not drawn.
 namespace images
 
 @derive(Eq, Show) pub enum SvgError {
@@ -52,7 +52,7 @@ priv fn gunzip(bytes: [u8], most: u64, start_only: bool) -> Vec<u8> fails { SvgE
     let packed: view [u8] = bytes[from..bytes.len()]
     if start_only {
         let head: Vec<u8> = []
-        let _ = try std.compress.deflate.inflate_prefix_into(packed, options, WINDOW, mut head)
+        std.compress.deflate.inflate_prefix_into(packed, options, WINDOW, mut head) catch { _ => fail .Invalid("a broken .svgz") }
         return head
     }
     std.compress.deflate.inflate(packed, options) catch {
@@ -312,6 +312,8 @@ priv struct SvgReader {
     ops: Vec<draw.Op> = []
     currents: Vec<Current> = []
     pen: Pen = Pen {}
+    /// Whether it draws a marker, whose own lines have none.
+    marking: bool = false
     /// The elements visited, against documents that use parts of themselves over and over.
     visits: u64 = 0
 }
@@ -352,14 +354,14 @@ priv fn SvgReader.children(mut r: SvgReader, x: Xml, node: u64, css: Css, of: Ru
     }
 }
 
-priv fn SvgReader.element(mut r: SvgReader, x: Xml, node: u64, up: Css, of: Rule100, alpha: f64, depth: u64) fails { SvgError } {
+priv fn SvgReader.element(mut r: SvgReader, x: Xml, node: u64, up: Css, around: Rule100, faded: f64, depth: u64) fails { SvgError } {
     r.visit(depth)?
     let p = props_of(x, r.sheet, node)
     if prop(p, "display") is .Some(s) && s == "none" { return }
-    let alpha = alpha * svg_alpha(p)
+    let alpha = faded * svg_alpha(p)
     if alpha <= 0.0 { return }
-    let css = css_of(up, p, of)
-    let of = Rule100 { w: of.w, h: of.h, font: css.font }
+    let css = css_of(up, p, around)
+    let of = Rule100 { w: around.w, h: around.h, font: css.font }
     let m = if prop(p, "transform") is .Some(s) { read_transform(s) } else { draw.Matrix {} }
     let blend: Option<draw.Blend> = if prop(p, "mix-blend-mode") is .Some(s) { blend_of(s) } else { .None }
     let clip: Option<u64> = if prop(p, "clip-path") is .Some(s) { link_to(x, s, "clipPath") } else { .None }
@@ -387,7 +389,10 @@ priv fn SvgReader.element(mut r: SvgReader, x: Xml, node: u64, up: Css, of: Rule
         name => {
             if css.visible {
                 let path = shape_path(name, p, of)
-                if !path.is_empty() { r.shape(x, path, css, alpha) }
+                if !path.is_empty() {
+                    r.shape(x, path, css, alpha)
+                    if !css.markers.is_empty() && has_corners(name) { r.markers(x, path, css, of, alpha, depth)? }
+                }
             }
         }
     }
@@ -483,7 +488,7 @@ priv fn shape_path(name: str, p: Props, of: Rule100) -> Vec<draw.PathOp> {
             let c = Radius { w: rx.min(w / 2.0).max(0.0), h: ry.min(h / 2.0).max(0.0) }
             let frame = layout.Rect { x: length_or(p, "x", of, .X, 0.0), y: length_or(p, "y", of, .Y, 0.0), w, h }
             if c.w <= 0.0 || c.h <= 0.0 { return box_path(frame) }
-            rounded_rect(frame, Radii { tl: c, tr: c, br: c, bl: c }, false, false)
+            rounded_rect(frame, Radii { tl: c, tr: c, br: c, bl: c }, Outline {})
         }
         "circle" => {
             let radius = length_or(p, "r", of, .Both, 0.0)
@@ -630,16 +635,156 @@ priv fn SvgReader.clip_rule(r: SvgReader, x: Xml, clip: u64, own: Css, of: Rule1
     found ?? .NonZero
 }
 
+// Markers -------------------------------------------------------------------------------------
+
+/// A corner of a line: where it is, and the angles that the line comes in and leaves at.
+@derive(Copy) priv struct Corner { x: f64, y: f64, into: Option<f64> = .None, out: Option<f64> = .None }
+
+/// The shapes that may have markers.
+priv fn has_corners(name: str) -> bool { name == "path" || name == "line" || name == "polyline" || name == "polygon" }
+
+/// The angle from the first of `points` to the next one that is elsewhere.
+priv fn heading(points: [(f64, f64)]) -> Option<f64> {
+    for i in 1..points.len() {
+        let (dx, dy) = (points[i].0 - points[0].0, points[i].1 - points[0].1)
+        if dx != 0.0 || dy != 0.0 { return .Some(dy.atan2(dx)) }
+    }
+    .None
+}
+
+priv fn turned_back(angle: Option<f64>) -> Option<f64> {
+    let .Some(a) = angle else { return .None }
+    .Some(a + std.f64.PI)
+}
+
+priv fn corners(path: [draw.PathOp]) -> Vec<Corner> {
+    let out: Vec<Corner> = []
+    // Where the part that is being walked starts.
+    let first: u64 = 0
+    for op in path {
+        if op is .Move { x, y } {
+            first = out.len()
+            out.push(Corner { x, y })
+            continue
+        }
+        if out.is_empty() { continue }
+        let last = out.len() - 1
+        let from = (out[last].x, out[last].y)
+        match op {
+            .Line { x, y } => {
+                let a = heading([from, (x, y)])
+                out[last].out = a
+                out.push(Corner { x, y, into: a })
+            }
+            .Quad { cx, cy, x, y } => {
+                out[last].out = heading([from, (cx, cy), (x, y)])
+                out.push(Corner { x, y, into: turned_back(heading([(x, y), (cx, cy), from])) })
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                out[last].out = heading([from, (c1x, c1y), (c2x, c2y), (x, y)])
+                out.push(Corner { x, y, into: turned_back(heading([(x, y), (c2x, c2y), (c1x, c1y), from])) })
+            }
+            .Close => {
+                let start = out[first]
+                let a = heading([from, (start.x, start.y)])
+                if a.is_some() {
+                    out[last].out = a
+                    out.push(Corner { x: start.x, y: start.y, into: a })
+                }
+                // Its ends are one corner now.
+                let end = out.len() - 1
+                out[first].into = out[end].into
+                out[end].out = start.out
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The angle halfway between how a line comes to a corner and how it leaves it.
+priv fn Corner.angle(c: Corner) -> f64 {
+    match (c.into, c.out) {
+        (.Some(a), .Some(b)) => {
+            let (x, y) = (a.cos() + b.cos(), a.sin() + b.sin())
+            if x.hypot(y) < 0.000001 { a + std.f64.PI / 2.0 } else { y.atan2(x) }
+        }
+        (.Some(a), .None) => a,
+        (.None, .Some(b)) => b,
+        _ => 0.0,
+    }
+}
+
+/// Draws the markers of a line on its corners.
+priv fn SvgReader.markers(mut r: SvgReader, x: Xml, path: [draw.PathOp], css: Css, of: Rule100, alpha: f64, depth: u64) fails { SvgError } {
+    if r.marking { return }
+    let found = corners(path)
+    for i in 0..found.len() {
+        for part in 0..3u64 {
+            let here = if part == 0 { i == 0 } else if part == 2 { i == found.len() - 1 } else { i > 0 && i < found.len() - 1 }
+            if !here { continue }
+            let .Some(node) = x.ids.get_cloned(css.markers[part]) else { continue }
+            if x.nodes[node].name != "marker" { continue }
+            r.marking = true
+            r.marker(x, node, found[i], part == 0, css.width, of, alpha, depth + 1)?
+            r.marking = false
+        }
+    }
+}
+
+priv fn SvgReader.marker(mut r: SvgReader, x: Xml, node: u64, at: Corner, start: bool, width: f64, of: Rule100, alpha: f64, depth: u64) fails { SvgError } {
+    r.visit(depth)?
+    let p = props_of(x, r.sheet, node)
+    let size = layout.Size { w: length_or(p, "markerWidth", of, .X, 3.0), h: length_or(p, "markerHeight", of, .Y, 3.0) }
+    let unit = if prop(p, "markerUnits") is .Some(s) && s == "userSpaceOnUse" { 1.0 } else { width }
+    if !(size.w > 0.0 && size.h > 0.0 && unit > 0.0) { return }
+    let view_box = read_view_box(prop(p, "viewBox"))
+    let inner = if view_box.w > 0.0 { read_aspect(prop(p, "preserveAspectRatio")).matrix(view_box, size) } else { draw.Matrix {} }
+    let units = if view_box.w > 0.0 { Rule100 { w: view_box.w, h: view_box.h } } else { of }
+    // Its own point goes on the corner, turned as the line goes.
+    let (rx, ry) = mapped(inner, length_or(p, "refX", units, .X, 0.0), length_or(p, "refY", units, .Y, 0.0))
+    let angle = 0.0
+    if prop(p, "orient") is .Some(s) {
+        if s == "auto" || s == "auto-start-reverse" {
+            angle = at.angle() * 180.0 / std.f64.PI + if start && s != "auto" { 180.0 } else { 0.0 }
+        } else {
+            angle = css_number(s[0..number_end(s, 0)]) ?? 0.0
+        }
+    }
+    let turn = within(draw.Matrix { a: unit, d: unit, e: at.x, f: at.y }, turned(angle))
+    let pen = r.pen.clone()
+    r.ops.push(.Save)
+    r.ops.push(.Transform(within(turn, draw.Matrix { e: 0.0 - rx, f: 0.0 - ry })))
+    if !(prop(p, "overflow") is .Some(s) && (s == "visible" || s == "auto")) {
+        r.ops.push(.Begin)
+        r.ops.push(.Path(.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h }))
+        r.ops.push(.Clip(.NonZero))
+    }
+    if !is_plain(inner) { r.ops.push(.Transform(inner)) }
+    r.children(x, node, r.css_at(x, node, of), units, alpha * svg_alpha(p), depth)?
+    r.ops.push(.Restore)
+    r.pen = move pen
+}
+
+/// What an element's children take from it where it stands in the document.
+priv fn SvgReader.css_at(r: SvgReader, x: Xml, node: u64, of: Rule100) -> Css {
+    let up: Vec<u64> = [node]
+    while x.nodes[up[up.len() - 1]].parent is .Some(p) { up.push(p) }
+    let css = Css {}
+    for i in 0..up.len() { css = css_of(css, props_of(x, r.sheet, up[up.len() - 1 - i]), of) }
+    css
+}
+
 // Painting ------------------------------------------------------------------------------------
 
 /// Fills and strokes one outline.
 priv fn SvgReader.shape(mut r: SvgReader, x: Xml, path: [draw.PathOp], css: Css, alpha: f64) {
     let ready = false
     for stroke in [css.stroke_first, !css.stroke_first] {
-        let ink = if stroke { css.stroke.clone() } else { css.fill.clone() }
         let part = alpha * if stroke { css.stroke_alpha } else { css.fill_alpha }
-        if ink is .None || part <= 0.0 || (stroke && css.width <= 0.0) { continue }
-        let .Some(paint) = r.paint(x, ink, css, path, part) else { continue }
+        if part <= 0.0 || (stroke && css.width <= 0.0) { continue }
+        let painted = if stroke { r.paint(x, css.stroke, css, path, part) } else { r.paint(x, css.fill, css, path, part) }
+        let .Some(paint) = painted else { continue }
         if stroke { r.set_pen(css) }
         if paint.own_space is .Some(m) && !stroke {
             // The gradient is an ellipse here: it is drawn where it is a circle.
@@ -834,7 +979,8 @@ priv fn SvgReader.stops(r: SvgReader, x: Xml, node: u64, alpha: f64, mut out: Ve
 priv fn inherited_color(x: Xml, sheet: Sheet, node: u64) -> Option<style.Color> {
     let at = Option.Some(node)
     while at is .Some(n) {
-        if prop(props_of(x, sheet, n), "color") is .Some(s) && css_color(s) is .Some(c) { return .Some(c) }
+        let own = props_of(x, sheet, n)
+        if prop(own, "color") is .Some(s) { if css_color(s) is .Some(c) { return .Some(c) } }
         at = x.nodes[n].parent
     }
     .None

@@ -1,176 +1,289 @@
-/// The solver. This first version covers single-line flex boxes and absolute boxes.
+// Ported from Taffy (https://github.com/DioxusLabs/taffy, MIT) and nsh crates/nsh-core/src/core/text_measure.rs (Apache-2.0,
+// Copyright 2026 Longbridge), changed.
+/// Lays out a tree of boxes: the entry points, the tree, and which algorithm a box is laid out with.
+///
+/// An algorithm (`flex`, `block`, `leaf`) is a function of an item and an `Input`. Asked for a size
+/// only, it answers and leaves no trace. Asked to place, it also writes where the item's children
+/// go, with `set`. It asks for its children through `run`, which keeps the answers, and ends with
+/// `absolutes`, which places the absolute items the box holds. `math.blood`, `align.blood` and
+/// `reach.blood` have what the algorithms share.
 namespace layout
 
-priv const NONE: u64 = 0xffffffffffffffff
+@derive(Copy, Eq) priv enum Axis { Both, X, Y }
 
-priv struct Tree { first: Vec<u64>, next: Vec<u64> }
-
-priv fn links(items: Vec<Item>) -> Tree {
-    let first: Vec<u64> = [NONE for _ in items]
-    let next: Vec<u64> = [NONE for _ in items]
-    let last: Vec<u64> = [NONE for _ in items]
-    for i in 1..items.len() {
-        let p = items[i].parent
-        if last[p] == NONE { first[p] = i } else { next[last[p]] = i }
-        last[p] = i
-    }
-    Tree { first: move first, next: move next }
+/// What an item is asked.
+priv struct Input {
+    /// Lay the item out for good, instead of only sizing it.
+    place: bool = false
+    /// Whether the item's own width and height count. A flex box has already taken them in.
+    styled: bool = false
+    /// Whether the margins of a block box and those of its children may collapse into one.
+    flows: bool = false
+    /// Whether percentages inside may use the known height: not if it came from the content.
+    firm_h: bool = true
+    /// The side that is asked for.
+    axis: Axis = .Both
+    known: Known = Known {}
+    /// What percentages of the item's own style are of.
+    parent: Known = Known {}
+    /// The room for the border box.
+    room: Room
 }
 
-priv fn px(l: Length, of: f64) -> Option<f64> {
-    match l { .Px(x) => .Some(x), .Percent(p) => .Some(p * of), .Auto => .None }
+/// Margins that collapse: the largest and the most negative one count.
+@derive(Copy) priv struct Margins { up: f64 = 0.0, down: f64 = 0.0 }
+
+priv struct Output {
+    size: Size = Size {}
+    reach: Sides = Sides {}
+    /// Whether a box that scrolls does so from the right, and from the bottom.
+    from_right: bool = false
+    from_bottom: bool = false
+    /// The first line's baseline, from the top of the border box.
+    base: Option<f64> = .None
+    /// A block box's margins, with those of its children that collapse with them.
+    top: Margins = Margins {}
+    bottom: Margins = Margins {}
+    /// Whether the two collapse with each other, through a box without a height.
+    through: bool = false
 }
 
-priv fn px0(l: Length, of: f64) -> f64 { px(l, of) ?? 0.0 }
+priv struct Final { key: Key, out: Output }
 
-priv fn less(x: Option<f64>, by: f64) -> Option<f64> {
-    if x is .Some(v) { return .Some(v - by) }
-    .None
+/// An item's place in the tree, and where its answers are.
+priv struct Node {
+    first: u64 = NONE
+    last: u64 = NONE
+    next: u64 = NONE
+    /// Not taken out by `Display.None`, on it or around it.
+    shown: bool = false
+    reads_w: bool = false
+    reads_h: bool = false
+    placed: bool = false
+    /// An absolute item's place in `Solver.stills`.
+    still: u64 = NONE
+    /// The absolute items placed against this one, in order.
+    first_held: u64 = NONE
+    last_held: u64 = NONE
+    answers: u64 = NONE
+    last_answer: u64 = NONE
+    kept: u64 = 0
+    hand: u64 = NONE
 }
 
-priv fn clamp(x: f64, lo: Option<f64>, hi: Option<f64>) -> f64 {
-    let y = x
-    if hi is .Some(h) && y > h { y = h }
-    if lo is .Some(l) && y < l { y = l }
-    if y < 0.0 { 0.0 } else { y }
+/// Lays out trees, and keeps its memory from one to the next. `solve` is enough for a single one.
+pub struct Solver {
+    /// One entry per item, from the last layout.
+    pub placed: Vec<Placed> = []
+    /// How many layouts and sizes the last layout worked out.
+    pub computed: u64 = 0
+    /// How many it asked for and already had.
+    pub recalled: u64 = 0
+    priv nodes: Vec<Node> = []
+    priv finals: Vec<Final> = []
+    priv answers: Vec<Answer> = []
+    priv stills: Vec<Still> = []
+    /// Absolute items that nothing in the tree holds, in order.
+    priv first_loose: u64 = NONE
+    priv last_loose: u64 = NONE
+    /// Work space of the algorithms, each a stack that a box takes the top of.
+    priv flex_items: Vec<FlexItem> = []
+    priv flex_lines: Vec<FlexLine> = []
+    priv corners: Vec<Corner> = []
 }
 
-/// Sizes item `at` and places its children. A known outer width or height is kept.
-priv fn size_of(items: Vec<Item>, tree: Tree, at: u64, w: Option<f64>, h: Option<f64>, room: Size, mut out: Vec<Placed>) -> Size needs { Measure } {
-    let s = items[at].style
-    let ex = px0(s.padding.left, room.w) + px0(s.padding.right, room.w) + px0(s.border.left, room.w) + px0(s.border.right, room.w)
-    let ey = px0(s.padding.top, room.w) + px0(s.padding.bottom, room.w) + px0(s.border.top, room.w) + px0(s.border.bottom, room.w)
-    let ow = w
-    let oh = h
-    if items[at].leaf {
-        let m = Measure.leaf(at, less(ow, ex), less(oh, ey), .Definite(room.w - ex), .MaxContent)
-        return Size { w: ow ?? (m.w + ex), h: oh ?? (m.h + ey) }
-    }
-    let row = s.dir == .Row || s.dir == .RowReverse
-    let inner = Size { w: (ow ?? room.w) - ex, h: (oh ?? room.h) - ey }
-    let gap = if row { px0(s.gap_col, inner.w) } else { px0(s.gap_row, inner.h) }
-    // Hypothetical sizes.
-    let kids: Vec<u64> = []
-    let main: Vec<f64> = []
-    let cross: Vec<f64> = []
-    let grow = 0.0
-    let used = 0.0
-    let i = tree.first[at]
-    while i != NONE {
-        let c = items[i].style
-        if c.display != .None && c.position == .Relative {
-            let align = c.align_self ?? s.align_items
-            let cw = px(c.width, inner.w)
-            let ch = px(c.height, inner.h)
-            if row && px(c.basis, inner.w) is .Some(b) { cw = .Some(b) }
-            if !row && px(c.basis, inner.h) is .Some(b) { ch = .Some(b) }
-            if !row && align == .Stretch && cw.is_none() && ow.is_some() { cw = .Some(inner.w - px0(c.margin.left, inner.w) - px0(c.margin.right, inner.w)) }
-            let z = size_of(items, tree, i, cw, ch, inner, mut out)
-            z.w = clamp(z.w, px(c.min_width, inner.w), px(c.max_width, inner.w))
-            z.h = clamp(z.h, px(c.min_height, inner.h), px(c.max_height, inner.h))
-            kids.push(i)
-            main.push(if row { z.w } else { z.h })
-            cross.push(if row { z.h } else { z.w })
-            grow += c.grow
-            used += (if row { z.w + px0(c.margin.left, inner.w) + px0(c.margin.right, inner.w) } else { z.h + px0(c.margin.top, inner.w) + px0(c.margin.bottom, inner.w) })
-        }
-        i = tree.next[i]
-    }
-    if kids.len() > 1 { used += gap * (kids.len() - 1).to_f64() }
-    let max_cross = 0.0
-    for k in 0..kids.len() {
-        let c = items[kids[k]].style
-        let m = if row { px0(c.margin.top, inner.w) + px0(c.margin.bottom, inner.w) } else { px0(c.margin.left, inner.w) + px0(c.margin.right, inner.w) }
-        if cross[k] + m > max_cross { max_cross = cross[k] + m }
-    }
-    let known_main = if row { ow } else { oh }
-    let main_room = match known_main { .Some(x) => x - (if row { ex } else { ey }), .None => used }
-    let known_cross = if row { oh } else { ow }
-    let cross_room = match known_cross { .Some(x) => x - (if row { ey } else { ex }), .None => max_cross }
-    let free = main_room - used
-    let scrolls = if row { s.overflow_x == .Scroll } else { s.overflow_y == .Scroll }
-    if free > 0.0 && grow > 0.0 {
-        for k in 0..kids.len() { main[k] = main[k] + free * items[kids[k]].style.grow / (if grow < 1.0 { 1.0 } else { grow }) }
-        free = 0.0
-    } else if free < 0.0 && !scrolls {
-        let weight = 0.0
-        for k in 0..kids.len() { weight += items[kids[k]].style.shrink * main[k] }
-        if weight > 0.0 {
-            for k in 0..kids.len() { main[k] = clamp(main[k] + free * items[kids[k]].style.shrink * main[k] / weight, .None, .None) }
-        }
-        free = 0.0
-    }
-    let n = kids.len().to_f64()
-    let lead = match s.justify {
-        .Center => free / 2.0
-        .End => free
-        .SpaceAround => free / n / 2.0
-        .SpaceEvenly => free / (n + 1.0)
-        _ => 0.0
-    }
-    let between = match s.justify {
-        .SpaceBetween => if n > 1.0 { free / (n - 1.0) } else { 0.0 }
-        .SpaceAround => free / n
-        .SpaceEvenly => free / (n + 1.0)
-        _ => 0.0
-    }
-    let left = px0(s.padding.left, room.w) + px0(s.border.left, room.w)
-    let top = px0(s.padding.top, room.w) + px0(s.border.top, room.w)
-    let pos = lead
-    let reach = Size {}
-    let reverse = s.dir == .RowReverse || s.dir == .ColumnReverse
-    for j in 0..kids.len() {
-        let k = if reverse { kids.len() - 1 - j } else { j }
-        let c = items[kids[k]].style
-        let align = c.align_self ?? s.align_items
-        let m0 = if row { px0(c.margin.left, inner.w) } else { px0(c.margin.top, inner.w) }
-        let m1 = if row { px0(c.margin.right, inner.w) } else { px0(c.margin.bottom, inner.w) }
-        let x0 = if row { px0(c.margin.top, inner.w) } else { px0(c.margin.left, inner.w) }
-        let x1 = if row { px0(c.margin.bottom, inner.w) } else { px0(c.margin.right, inner.w) }
-        let own = if row { px(c.height, inner.h) } else { px(c.width, inner.w) }
-        let across = if align == .Stretch && own.is_none() { cross_room - x0 - x1 } else { cross[k] }
-        let kw = if row { main[k] } else { across }
-        let kh = if row { across } else { main[k] }
-        let z = size_of(items, tree, kids[k], .Some(kw), .Some(kh), inner, mut out)
-        let slack = cross_room - x0 - x1 - across
-        let off = x0 + (match align { .Center => slack / 2.0, .End => slack, _ => 0.0 })
-        let f = if row { Rect { x: left + pos + m0, y: top + off, w: z.w, h: z.h } } else { Rect { x: left + off, y: top + pos + m0, w: z.w, h: z.h } }
-        out[kids[k]].frame = f
-        if f.x + f.w > reach.w { reach.w = f.x + f.w }
-        if f.y + f.h > reach.h { reach.h = f.y + f.h }
-        pos += m0 + main[k] + m1 + gap + between
-    }
-    let size = Size { w: ow ?? ((if row { main_room } else { cross_room }) + ex), h: oh ?? ((if row { cross_room } else { main_room }) + ey) }
-    out[at].content = Size { w: reach.w + px0(s.padding.right, room.w), h: reach.h + px0(s.padding.bottom, room.w) }
-    // Absolute children.
-    i = tree.first[at]
-    while i != NONE {
-        let c = items[i].style
-        if c.display != .None && c.position == .Absolute {
-            let l = px(c.inset.left, size.w)
-            let r = px(c.inset.right, size.w)
-            let t = px(c.inset.top, size.h)
-            let b = px(c.inset.bottom, size.h)
-            let cw = px(c.width, size.w)
-            let ch = px(c.height, size.h)
-            if cw.is_none() && l is .Some(a) && r is .Some(z) { cw = .Some(clamp(size.w - a - z, .None, .None)) }
-            if ch.is_none() && t is .Some(a) && b is .Some(z) { ch = .Some(clamp(size.h - a - z, .None, .None)) }
-            let z = size_of(items, tree, i, cw, ch, size, mut out)
-            let x = l ?? (match r { .Some(q) => size.w - q - z.w, .None => left })
-            let y = t ?? (match b { .Some(q) => size.h - q - z.h, .None => top })
-            out[i].frame = Rect { x, y, w: z.w, h: z.h }
-        }
-        i = tree.next[i]
-    }
-    size
-}
-
-/// Lays out `items` in a box of `room`. The answer has one entry per item.
+/// Lays out `items` with the root as large as `room`. The answer has one entry per item.
 pub fn solve(items: Vec<Item>, room: Size) -> Vec<Placed> needs { Measure } {
-    let out: Vec<Placed> = [Placed {} for _ in items]
-    if items.len() == 0 { return move out }
-    let tree = links(items)
-    let _ = size_of(items, tree, 0, .Some(room.w), .Some(room.h), room, mut out)
-    out[0].frame = Rect { w: room.w, h: room.h }
-    move out
+    let v = Solver {}
+    v.solve(items, room)
+    std.mem.take(mut v.placed)
+}
+
+/// Lays out `items` with the root sized and placed in `width` and `height` as its style says.
+pub fn solve_in(items: Vec<Item>, width: Space, height: Space) -> Vec<Placed> needs { Measure } {
+    let v = Solver {}
+    v.solve_in(items, width, height)
+    std.mem.take(mut v.placed)
+}
+
+/// As the function `solve`; the answer is in `placed`.
+pub fn Solver.solve(mut v: Solver, items: Vec<Item>, room: Size) needs { Measure } {
+    v.plant(items)
+    if items.len() == 0 || !v.nodes[0].shown { return }
+    let all = Room { w: .Definite(room.w), h: .Definite(room.h) }
+    let out = run(items, mut v, 0, Input { place: true, styled: true, known: all_known(room), parent: all_known(room), room: all })
+    set(items, mut v, 0, 0.0, 0.0, out, .Some(room.w))
+    v.solve_loose(items, all)
+}
+
+/// As the function `solve_in`; the answer is in `placed`.
+pub fn Solver.solve_in(mut v: Solver, items: Vec<Item>, width: Space, height: Space) needs { Measure } {
+    v.plant(items)
+    if items.len() == 0 || !v.nodes[0].shown { return }
+    let room = Room { w: width, h: height }
+    if items[0].style.position == .Absolute && definite(width) is .Some(w) && definite(height) is .Some(h) {
+        let edge = if items[0].style.rtl { w } else { 0.0 }
+        v.stills[0].x = Rest { from: edge, to: edge, edge: if items[0].style.rtl { .End } else { .Start } }
+        let f = Frame { scrolls: false, size: Size { w, h }, from_right: false, from_bottom: false, padding: Sides {} }
+        let _ = absolute(items, mut v, 0, Rect { w, h }, Holder { f, from: Point {}, rtl: items[0].style.rtl, scroll_x: false, scroll_y: false })
+    } else {
+        v.solve_root(items, room)
+    }
+    v.solve_loose(items, room)
+}
+
+/// The root among its room, as if it was the only child of a box there.
+priv fn Solver.solve_root(mut v: Solver, items: Vec<Item>, room: Room) needs { Measure } {
+    let s = items[0].style
+    let of = Known { w: definite(room.w), h: definite(room.h) }
+    let margin = sides(s.margin, of.w)
+    let left = Room {
+        w: room_floored(room_plus(room.w, -margin.left - margin.right), 0.0)
+        h: room_floored(room_plus(room.h, -margin.top - margin.bottom), 0.0)
+    }
+    let known = Known {}
+    if s.display == .Block {
+        // A block box fills the width.
+        let edges = sums(sides_plus(sides(s.padding, of.w), sides(s.border, of.w)))
+        let ratio = ratio_of(s)
+        let lo = own_least(s, of, edges, ratio)
+        let hi = own_most(s, of, edges, ratio)
+        known = known_or(decided(lo, hi), known_clamped(own_size(s, of, edges, ratio), lo, hi))
+        known = known_floored(known_or(known, Known { w: definite(left.w) }), edges)
+    }
+    let out = run(items, mut v, 0, Input { place: true, styled: true, known, parent: of, room: left })
+    let x = if s.rtl && of.w is .Some(w) { w - out.size.w - margin.right } else { margin.left }
+    let y = margin.top
+    if s.anchor {
+        let by = shift(s, of, s.rtl)
+        x += by.x
+        y += by.y
+    }
+    // A block box without a room has its padding from its own width.
+    let width = if s.display == .Block && v.nodes[0].first != NONE { either(of.w, .Some(out.size.w)) } else { of.w }
+    set(items, mut v, 0, x, y, out, width)
+}
+
+/// Places what nothing in the tree holds against the room the root was given. Along an axis without
+/// a size that is the root's inside.
+priv fn Solver.solve_loose(mut v: Solver, items: Vec<Item>, room: Room) needs { Measure } {
+    if v.first_loose == NONE { return }
+    let root = v.placed[0]
+    let s = items[0].style
+    let edge = sides_plus(root.border, root.bars)
+    let area = Size {
+        w: if definite(room.w) is .Some(w) { big(w - root.bars.left - root.bars.right, 0.0) } else { root.frame.w - edge.left - edge.right }
+        h: if definite(room.h) is .Some(h) { big(h - root.bars.bottom, 0.0) } else { root.frame.h - edge.top - edge.bottom }
+    }
+    let from = Point {
+        x: if definite(room.w).is_some() { -root.frame.x } else { edge.left }
+        y: if definite(room.h).is_some() { -root.frame.y } else { edge.top }
+    }
+    let f = Frame { scrolls: scrolls_any(s), size: area, from_right: s.rtl, from_bottom: false, padding: Sides {} }
+    let holder = Holder { f, from, rtl: s.rtl, scroll_x: scrolls(s.overflow_x), scroll_y: scrolls(s.overflow_y) }
+    let i = v.first_loose
+    while i != NONE {
+        let at = v.stills[i].at
+        let _ = absolute(items, mut v, at, Rect { x: from.x, y: from.y, w: area.w, h: area.h }, holder)
+        i = v.stills[i].next
+    }
+}
+
+/// Links the items to their children, and each absolute one to the box it is placed against.
+priv fn Solver.plant(mut v: Solver, items: Vec<Item>) {
+    let n = items.len()
+    v.computed = 0
+    v.recalled = 0
+    v.first_loose = NONE
+    v.last_loose = NONE
+    v.nodes.clear()
+    v.finals.clear()
+    v.answers.clear()
+    v.stills.clear()
+    v.placed.clear()
+    v.nodes.reserve(n)
+    v.finals.reserve(n)
+    v.placed.reserve(n)
+    for i in 0..n {
+        let s = items[i].style
+        let p = items[i].parent
+        let shown = s.display != .None && (i == 0 || (p < i && v.nodes[p].shown && !items[p].leaf))
+        v.nodes.push(Node { shown, reads_w: reads_width(s), reads_h: reads_height(s) })
+        v.finals.push(Final { key: Key { w: 0, h: 0, parent_w: 0, parent_h: 0, kind: 0 }, out: Output {} })
+        v.placed.push(Placed {})
+        if !shown { continue }
+        if i > 0 {
+            let last = v.nodes[p].last
+            if last == NONE { v.nodes[p].first = i } else { v.nodes[last].next = i }
+            v.nodes[p].last = i
+        }
+        if s.position == .Absolute { v.hold(items, i) }
+    }
+}
+
+/// Finds the box that absolute item `at` is placed against.
+priv fn Solver.hold(mut v: Solver, items: Vec<Item>, at: u64) {
+    let new = v.stills.len()
+    v.stills.push(Still { at })
+    v.nodes[at].still = new
+    if at == 0 { return }
+    let p = items[at].parent
+    while p != 0 && !items[p].style.anchor { p = items[p].parent }
+    if items[at].style.fixed || !items[p].style.anchor {
+        if v.last_loose == NONE { v.first_loose = new } else { v.stills[v.last_loose].next = new }
+        v.last_loose = new
+        return
+    }
+    let last = v.nodes[p].last_held
+    if last == NONE { v.nodes[p].first_held = new } else { v.stills[last].next = new }
+    v.nodes[p].last_held = new
+}
+
+/// The answer of item `at` to `q`, worked out unless it is already known.
+priv fn run(items: Vec<Item>, mut v: Solver, at: u64, q: Input) -> Output needs { Measure } {
+    let key = key_of(q, v.nodes[at].reads_w, v.nodes[at].reads_h)
+    if recall(mut v, at, key, q) is .Some(o) {
+        v.recalled += 1
+        return o
+    }
+    v.computed += 1
+    let out = if v.nodes[at].first == NONE {
+        leaf(items, at, q)
+    } else {
+        match items[at].style.display {
+            .Flex => flex(items, mut v, at, q)
+            // The grid algorithm goes here: a function like the others, in `grid.blood`. Its absolute
+            // items have areas of their own: `absolute` takes one for each.
+            .Block | .Grid => block(items, mut v, at, q)
+            .None => Output {}
+        }
+    }
+    keep(mut v, at, key, q, out)
+    out
+}
+
+/// Writes down where item `at` ends up: at `x`, `y` from its parent's outer corner, laid out as
+/// `out`. `width` is what percentages of its padding and border are of.
+priv fn set(items: Vec<Item>, mut v: Solver, at: u64, x: f64, y: f64, out: Output, width: Option<f64>) {
+    let s = items[at].style
+    let border = sides(s.border, width)
+    let bars = bar_sides(bars_of(s), s.rtl)
+    v.placed[at] = Placed {
+        frame: Rect { x, y, w: out.size.w, h: out.size.h }
+        content: Size {
+            w: if out.from_right { out.size.w - border.left - bars.left - out.reach.left } else { border.left + bars.left + out.reach.right }
+            h: if out.from_bottom { out.size.h - border.top - out.reach.top } else { border.top + out.reach.bottom }
+        }
+        padding: sides(s.padding, width), border, bars
+        from_right: out.from_right, from_bottom: out.from_bottom
+    }
+}
+
+/// How far `inset` moves a relative box in a parent of size `of`: the start side wins, and right to
+/// left (`rtl`) that is the right one.
+priv fn shift(s: Style, of: Known, rtl: bool) -> Point {
+    let left = px(s.inset.left, of.w)
+    let right = px(s.inset.right, of.w)
+    let x = if rtl { if right is .Some(r) { -r } else { left ?? 0.0 } } else { left ?? -(right ?? 0.0) }
+    Point { x, y: px(s.inset.top, of.h) ?? -(px(s.inset.bottom, of.h) ?? 0.0) }
 }

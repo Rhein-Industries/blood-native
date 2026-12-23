@@ -5,6 +5,10 @@ namespace lists
 
 /// "No old row" in a table of old rows.
 priv const NONE: u64 = 18_446_744_073_709_551_615
+/// The most rows that `Diff.of_rows` puts in a table to tell a replaced stretch from rows that moved.
+priv const SPLICE_MOST: u64 = 4096
+/// How many rows `Diff.near` looks at on each side of the rows it follows.
+priv const NEAR: u64 = 256
 
 /// A stretch of a list's new rows.
 @derive(Copy, Eq, Show) pub enum Run {
@@ -106,7 +110,8 @@ pub fn Diff.partial<K: Eq + Hash + Clone>(old: [Option<K>], new: [Option<K>]) ->
 
 /// Like `Diff.new`, but only finds where the old rows `rows` went, in two passes over the keys. A
 /// list of a million rows shows and has measured a few of them, and asks for those alone. Such a
-/// diff answers `new_indices` for `rows`, and takes every other changed row for a new one.
+/// diff answers `new_indices` for `rows`, and takes every other changed row for a new one. When one
+/// stretch of rows was replaced, it is that splice.
 pub fn Diff.of_rows<K: Eq + Hash + Clone>(old: [K], new: [K], rows: [u64]) -> Option<Diff> {
     let (start, end) = common_ends<K>(old, new)
     let (removed, inserted) = (old.len() - start - end, new.len() - start - end)
@@ -118,8 +123,77 @@ pub fn Diff.of_rows<K: Eq + Hash + Clone>(old: [K], new: [K], rows: [u64]) -> Op
     asked.sort_by { a, b => a.cmp(b) }
     asked.dedup()
     let pairs = sparse_pairs<K>(old, new, asked, start, end)
+    if pairs.len() == 0 && std.num.min(removed, inserted) <= SPLICE_MOST && !share_a_key<K>(old[start..old.len() - end], new[start..new.len() - end]) {
+        return .Some(Diff.splice(old.len(), Splice { at: start, removed, inserted }))
+    }
     pairs.sort_by { a, b => a.from.cmp(b.from) }
     .Some(Diff { old_len: old.len(), new_len: new.len(), pairing: .Pairs { start, end, pairs: move pairs } })
+}
+
+/// How a list changed whose keys are too many to make for each change: from the rows of its cells
+/// alone. `rows` are their old indices, sorted, and `keys` the keys they were drawn for. `key_at`
+/// gives the key of a new row, and is asked for a few hundred of them around those rows. A row that
+/// went farther than that counts as removed. When rows changed before them, measured rows without a
+/// cell go back to the estimate.
+pub fn Diff.near<K: Eq + Hash + Clone>(old_len: u64, new_len: u64, rows: [u64], keys: [K], key_at: |u64| -> K) -> Option<Diff> {
+    let live = std.num.min(rows.len(), keys.len())
+    while live > 0 && rows[live - 1] >= old_len { live -= 1 }
+    let common = std.num.min(old_len, new_len)
+    let at_end: Splice = Splice { at: common, removed: old_len - common, inserted: new_len - common }
+    if live == 0 || new_len == 0 { return if old_len == new_len { .None } else { .Some(Diff.splice(old_len, at_end)) } }
+    // Nothing the list shows moved, so what changed is after it, or out of sight.
+    let still = for n in 0..live {
+        if rows[n] >= new_len || key_at(rows[n]) != keys[n] { break false }
+    } else {
+        true
+    }
+    if still { return if old_len == new_len { .None } else { .Some(Diff.splice(old_len, at_end)) } }
+    let pairs: Vec<Pair> = []
+    // Everything it shows moved by as much as the list grew: rows came or went before it.
+    if old_len != new_len {
+        let together = for n in 0..live {
+            // As far from the end as before.
+            let left = old_len - rows[n]
+            if left > new_len || key_at(new_len - left) != keys[n] { break false }
+            pairs.push(Pair { from: rows[n], to: new_len - left })
+        } else {
+            true
+        }
+        if together {
+            if rows[0] == 0 { return .Some(Diff.splice(old_len, Splice { at: 0, removed: 0, inserted: new_len - old_len })) }
+            return .Some(Diff.of_pairs(old_len, new_len, move pairs))
+        }
+        pairs.clear()
+    }
+    // The old rows of each key, in order, and how many of them were found.
+    let wanted: Map<K, Vec<u64>> = Map.new()
+    for n in 0..live {
+        let same = wanted.get_cloned(keys[n]) ?? []
+        same.push(rows[n])
+        wanted.insert(keys[n].clone(), move same)
+    }
+    let found: Map<K, u64> = Map.new()
+    let (lowest, highest) = (rows[0], rows[live - 1])
+    let shifted_end = std.num.min((highest + new_len).saturating_sub(old_len) + NEAR + 1, new_len)
+    let around: [Span; 2] = [
+        Span { first: lowest.saturating_sub(NEAR), last: std.num.min(highest + NEAR + 1, new_len) },
+        Span { first: (lowest + new_len).saturating_sub(old_len).saturating_sub(NEAR), last: shifted_end },
+    ]
+    if around[1].first < around[0].first { around = [around[1], around[0]] }
+    let next: u64 = 0
+    for s in around {
+        for j in std.num.max(s.first, next)..s.last {
+            let k = key_at(j)
+            let .Some(from) = wanted.get_view(k) else { continue }
+            let n = found.get_cloned(k) ?? 0
+            if n < from.len() {
+                pairs.push(Pair { from: from[n], to: j })
+                found.insert(k.clone(), n + 1)
+            }
+        }
+        next = std.num.max(next, s.last)
+    }
+    .Some(Diff.of_pairs(old_len, new_len, move pairs))
 }
 
 /// A diff that knows only where the rows of `pairs` went.
@@ -298,7 +372,8 @@ pub fn Diff.new_indices_of(d: Diff, rows: [u64]) -> Vec<Option<u64>> {
 /// Where an old row is now, and whether it moved among the others.
 @derive(Copy, Eq, Show) pub struct Place { pub row: u64, pub moved: bool }
 
-/// Old row `old`'s new place, or `None` when it was removed.
+/// Old row `old`'s new place, or `None` when it was removed. It works out the runs, so ask for many
+/// rows with `new_indices_of`.
 pub fn Diff.new_index(d: Diff, old: u64) -> Option<Place> {
     let at: u64 = 0
     for r in d.runs() {
@@ -439,6 +514,17 @@ priv fn find_pair(pairs: [Pair], from: u64) -> Option<u64> {
         if pairs[mid].from < from { lo = mid + 1 } else { hi = mid }
     }
     if lo < pairs.len() && pairs[lo].from == from { .Some(pairs[lo].to) } else { .None }
+}
+
+/// Whether a row of `a` has the key of a row of `b`.
+priv fn share_a_key<K: Eq + Hash + Clone>(a: [K], b: [K]) -> bool {
+    let (few, many) = if a.len() < b.len() { (a, b) } else { (b, a) }
+    let keys: Set<K> = Set.new()
+    for k in few { keys.insert(k.clone()) }
+    for k in many {
+        if keys.contains(k) { return true }
+    }
+    false
 }
 
 priv fn same_key<K: Eq>(a: Option<K>, b: Option<K>) -> bool { a is .Some(x) && b is .Some(y) && x == y }

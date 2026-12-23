@@ -565,10 +565,15 @@ test "a drag held at the edge scrolls the list, and drops where the rows are the
     s.scroll(4600.0)
     let _ = s.settle()
     assert !d.auto_scroll(mut s.list, 9000)
-    let _ = d.move_to(Spot { along: -500.0 })
+    // Nor does it scroll while the pointer is outside of it, on any side.
+    for (along, across) in [(-1.0f64, 10.0f64), (401.0, 10.0), (2.0, -1.0), (2.0, 321.0)] {
+        let _ = d.move_to(Spot { along, across })
+        assert !d.auto_scroll(mut s.list, 9100)
+    }
+    let _ = d.move_to(Spot { along: 0.0, across: 320.0 })
     assert d.auto_scroll(mut s.list, 9100)
     let _ = s.settle()
-    assert s.offset == 4600.0 - FASTEST
+    assert s.offset == 4600.0 + edge_speed(0.0, 400.0, INNER) && s.offset < 4600.0 - SLOWEST
 }
 
 test "random scrolling, splicing and resizing never misplaces a row in view" {
@@ -696,4 +701,278 @@ test "an inverted list that loads at its start holds what is read while new rows
             assert (on_screen(s.list, read + new, s.list.row_len(read + new)) - top).abs() < 0.01
         }
     }
+}
+
+test "a list of one row, and of none after it" {
+    for inverted in [false, true] {
+        let s = stage_of(1, 80.0, Options { inverted, sticky: [0], follow_end: .Some(20.0) })
+        let _ = s.settle()
+        assert s.wrong() == "" && s.list.rows() == 1
+        assert s.content == (if inverted { 400.0 } else { 80.0 })
+        assert s.list.set_keys<str>(["a"], ["a"]) is .None
+        // Another row in its place starts over with the estimate.
+        assert s.list.set_keys<str>(["a"], ["é"]) is .Some(_)
+        s.sizes = [500.0]
+        let _ = s.settle()
+        assert s.wrong() == "" && s.content == 500.0
+        s.list.splice(0, 1, 0)
+        s.sizes = []
+        let _ = s.settle()
+        assert s.content == (if inverted { 400.0 } else { 0.0 }) && s.list.count == 0
+        assert s.last.cells.len() == 0
+        s.list.set_count(2)
+        s.sizes = [30.0, 40.0]
+        let _ = s.settle()
+        assert s.wrong() == "" && s.last.cells.len() == 2
+    }
+}
+
+/// A list of rows with keys, and how tall the row of each key is.
+priv struct Keyed { stage: Stage, keys: Vec<u64> }
+
+priv fn tall(key: u64) -> f64 { 10.0 + (key * 7919 % 120).to_f64() }
+
+priv fn Keyed.to(mut k: Keyed, new: [u64], whole: bool) {
+    if whole {
+        if Diff.new<u64>(k.keys, new) is .Some(d) { k.stage.list.reorder(d) }
+    } else {
+        let _ = k.stage.list.set_keys<u64>(k.keys, new)
+    }
+    k.keys = new.to_vec()
+    k.stage.sizes = [tall(x) for x in new]
+    let _ = k.stage.settle()
+}
+
+/// `keys` after a random change: some go, some come, some move, a stretch is replaced or all turn around.
+priv fn shaken(keys: [u64], mut noise: Noise, mut next: u64) -> Vec<u64> {
+    let out = keys.to_vec()
+    let kind = next_below(mut noise, 6)
+    let times = 1 + next_below(mut noise, 4)
+    if kind == 0 {
+        out.reverse()
+        return out
+    }
+    for _ in 0..times {
+        let at = next_below(mut noise, out.len())
+        if kind == 1 || kind == 2 {
+            // One stretch, for the most part.
+            let _ = out.try_remove(at)
+        }
+        if kind == 2 || kind == 3 {
+            out.insert(std.num.min(at, out.len()), next) ?? ()
+            next += 1
+        }
+        if kind >= 4 {
+            let k = out[at]
+            let _ = out.try_remove(at)
+            let to = if kind == 4 { next_below(mut noise, out.len() + 1) } else { std.num.min(at + 1, out.len()) }
+            out.insert(to, k) ?? ()
+        }
+    }
+    out
+}
+
+test "changing the items by key shows the same as the whole diff, whatever changes" {
+    let noise = Noise { state: 77 }
+    let next: u64 = 1000
+    for round in 0..8 {
+        let inverted = round % 2 == 1
+        let keys = count_to(160)
+        let a = Keyed { stage: stage_of(160, 0.0, Options { inverted, more_at_start: .Some(1.0) }), keys: keys.clone() }
+        let b = Keyed { stage: stage_of(160, 0.0, Options { inverted, more_at_start: .Some(1.0) }), keys: keys.clone() }
+        a.stage.sizes = [tall(x) for x in keys]
+        b.stage.sizes = [tall(x) for x in keys]
+        let _ = a.stage.settle()
+        let _ = b.stage.settle()
+        for step in 0..30 {
+            if step % 2 == 0 {
+                let to = next_below(mut noise, 9000).to_f64()
+                a.stage.scroll(to)
+                b.stage.scroll(to)
+                let _ = a.stage.settle()
+                let _ = b.stage.settle()
+            }
+            let new = shaken(a.keys, mut noise, mut next)
+            a.to(new, true)
+            b.to(new, false)
+            assert a.stage.wrong() == ""
+            assert b.stage.wrong() == ""
+            let same = a.stage.offset == b.stage.offset && a.stage.content == b.stage.content
+            assert (if same { "" } else { "round ${round} step ${step}: ${a.stage.offset} of ${a.stage.content}, ${b.stage.offset} of ${b.stage.content}" }) == ""
+        }
+    }
+}
+
+/// `Stage.wrong` for rows of several items, whose tallest one gives the row its length.
+priv fn Stage.wrong_grid(s: Stage) -> str {
+    if (s.offset - s.list.offset).abs() > SLACK { return "the list is at ${s.list.offset}, the view at ${s.offset}" }
+    let columns = s.list.options.columns
+    let gap = s.list.options.content.row_gap
+    let at = if s.header is .Some(h) { h + gap } else { 0.0 }
+    let first: u64 = 0
+    while first < s.sizes.len() {
+        let end = std.num.min(first + columns, s.sizes.len())
+        let len: f64 = 0.0
+        for i in first..end { len = len.max(s.list.measured_size(i) ?? s.list.options.estimated) }
+        for i in first..end {
+            let h = s.sizes[i]
+            // The items of a row in an inverted list start where the tallest of them does.
+            let y = if s.list.options.inverted { s.content - at - len } else { at }
+            if y + len <= s.offset || y >= s.offset + s.tall { continue }
+            let .Some(r) = s.rect_of(i) else { return "item ${i} has no cell at ${s.offset}" }
+            if (r.y - y).abs() > 0.001 || r.h != h { return "item ${i} is at ${r.y}, not ${y}" }
+            let x = s.list.column(s.wide, i % columns, .None).at
+            if r.x != x { return "item ${i} is ${r.x} across, not ${x}" }
+        }
+        at += len + gap
+        first = end
+    }
+    ""
+}
+
+test "random changes of a grid never misplace an item in view" {
+    let noise = Noise { state: 99 }
+    for round in 0..10 {
+        let inverted = round % 2 == 1
+        let s = stage_of(300, 0.0, Options { inverted, columns: 1 + round / 2, content: Content { row_gap: 3.0, column_gap: 5.0 } })
+        if round % 3 == 0 { s.header = .Some(45.0) }
+        for i in 0..300 { s.sizes[i] = 5.0 + next_below(mut noise, 90).to_f64() }
+        let _ = s.settle()
+        assert s.wrong_grid() == ""
+        for step in 0..40 {
+            let n = s.sizes.len()
+            let what = next_below(mut noise, 6)
+            match what {
+                0 => s.scroll(next_below(mut noise, 9000).to_f64()),
+                1 => s.scroll(s.offset + next_below(mut noise, 400).to_f64() - 200.0),
+                2 => {
+                    let at = next_below(mut noise, n)
+                    let removed = std.num.min(next_below(mut noise, 9), n - at - 1)
+                    let inserted = next_below(mut noise, 9)
+                    s.list.splice(at, removed, inserted)
+                    for _ in 0..removed { let _ = s.sizes.remove(at)? }
+                    for _ in 0..inserted { s.sizes.insert(at, 5.0 + next_below(mut noise, 90).to_f64())? }
+                },
+                3 => {
+                    if Diff.moved(n, next_below(mut noise, n), 1 + next_below(mut noise, 5), next_below(mut noise, n)) is .Some(d) {
+                        s.list.reorder(d)
+                        s.sizes = d.apply(s.sizes, s.sizes)
+                    }
+                },
+                4 => { let _ = s.list.set_columns(1 + next_below(mut noise, 7)) },
+                _ => {
+                    let left = std.num.max(n.saturating_sub(next_below(mut noise, 6)), 20)
+                    s.list.set_count(left)
+                    s.sizes.truncate(left)
+                },
+            }
+            let _ = s.settle()
+            let wrong = s.wrong_grid()
+            assert (if wrong == "" { "" } else { "round ${round} step ${step} change ${what}: ${wrong}" }) == ""
+        }
+    }
+}
+
+/// A page that scrolls: something above the list, the list at its full length and something below.
+priv struct Paged { list: List, sizes: Vec<f64>, above: f64, below: f64, tall: f64 = 500.0, offset: f64 = 0.0, cells: Vec<Placed> = [], binds: Vec<Bind> = [] }
+
+priv fn Paged.most(p: Paged) -> f64 { (p.above + p.list.content_len() + p.below - p.tall).max(0.0) }
+
+priv fn Paged.settle(mut p: Paged) {
+    for _ in 0..12 {
+        for b in std.mem.take(mut p.binds) { p.list.drawn(b.slot, b.index) }
+        let cells: Vec<Cell> = []
+        for slot in 0..p.list.slots.len() {
+            let c = p.list.slots[slot]
+            if c.made && c.drawn is .Some(i) && i < p.sizes.len() { cells.push(Cell { slot, size: layout.Size { w: 300.0, h: p.sizes[i] } }) }
+        }
+        let page = Page { start: p.above, offset: p.offset, viewport: p.tall, max: p.most() }
+        let up = p.list.update(Layout { size: layout.Size { w: 300.0, h: p.list.content_len() }, cells: move cells, page: .Some(page) })
+        for x in up.scrolls {
+            match x {
+                .By(d) => p.offset += d,
+                .To { offset, .. } => p.offset = offset,
+            }
+        }
+        p.offset = p.offset.max(0.0).min(p.most())
+        p.cells = move up.cells
+        p.binds = move up.binds
+        if !up.again { return }
+    }
+}
+
+priv fn Paged.wrong(p: Paged) -> str {
+    let at = p.above
+    for i in 0..p.sizes.len() {
+        let len = p.list.measured_size(i) ?? p.list.options.estimated
+        if at + len > p.offset && at < p.offset + p.tall {
+            let found = false
+            for c in p.cells {
+                if c.index == i { found = (p.above + c.rect.y - at).abs() < 0.001 && c.rect.h == p.sizes[i] }
+            }
+            if !found { return "row ${i} is not at ${at}, with the page at ${p.offset}" }
+        }
+        at += len
+    }
+    ""
+}
+
+test "random changes in a page never misplace a row in view" {
+    let noise = Noise { state: 1234 }
+    for round in 0..6 {
+        let p = Paged { list: List.new(200, Options { in_page: true }), sizes: Vec.filled<f64>(200, 0.0), above: 300.0 * round.to_f64(), below: 250.0 }
+        for i in 0..200 { p.sizes[i] = 10.0 + next_below(mut noise, 120).to_f64() }
+        p.settle()
+        assert p.wrong() == ""
+        for step in 0..40 {
+            let n = p.sizes.len()
+            let what = next_below(mut noise, 5)
+            // The first row that starts in view stays where the reader sees it when rows above it change.
+            let read = first_read(p.list)
+            let top = in_viewport(p.list, read)
+            let holds = false
+            match what {
+                0 => p.offset = next_below(mut noise, 14_000).to_f64().min(p.most()),
+                1 => p.offset = (p.offset + next_below(mut noise, 500).to_f64() - 250.0).max(0.0).min(p.most()),
+                2 => {
+                    let at = next_below(mut noise, n)
+                    let removed = std.num.min(next_below(mut noise, 4), n - at - 1)
+                    let inserted = next_below(mut noise, 4)
+                    holds = p.offset > p.above && at + removed <= read
+                    if holds { read = read - removed + inserted }
+                    p.list.splice(at, removed, inserted)
+                    for _ in 0..removed { let _ = p.sizes.remove(at)? }
+                    for _ in 0..inserted { p.sizes.insert(at, 10.0 + next_below(mut noise, 120).to_f64())? }
+                },
+                3 => p.sizes[next_below(mut noise, n)] = 10.0 + next_below(mut noise, 120).to_f64(),
+                // What is above the list grows or shrinks, and the page scrolls along as it anchors.
+                _ => {
+                    let by = next_below(mut noise, 200).to_f64() - 100.0
+                    p.above = (p.above + by).max(0.0)
+                },
+            }
+            p.settle()
+            let wrong = p.wrong()
+            assert (if wrong == "" { "" } else { "round ${round} step ${step} change ${what}: ${wrong}" }) == ""
+            if holds && p.offset > p.above && p.offset < p.most() {
+                let moved = in_viewport(p.list, read) - top
+                assert (if moved.abs() < 0.01 { "" } else { "round ${round} step ${step}: row ${read} by ${moved}" }) == ""
+            }
+        }
+    }
+}
+
+test "rows that arrive above a list in a page do not take its window along" {
+    let p = Paged { list: List.new(400, Options { in_page: true }), sizes: Vec.filled<f64>(400, 50.0), above: 200.0, below: 0.0 }
+    p.offset = 10_200.0
+    p.settle()
+    assert p.list.offset == 10_000.0
+    p.list.splice(0, 0, 100)
+    for _ in 0..100 { p.sizes.push(50.0) }
+    let page = Page { start: p.above, offset: p.offset, viewport: p.tall, max: p.most() }
+    let up = p.list.update(Layout { size: layout.Size { w: 300.0, h: p.list.content_len() }, page: .Some(page) })
+    assert up.scrolls == [Scroll.By(5000.0)]
+    // The same rows show, so the cells only learn their new indices.
+    assert p.list.offset == 15_000.0
+    for b in up.binds { assert b.index >= 290 }
 }

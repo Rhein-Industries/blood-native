@@ -1,0 +1,176 @@
+/// The solver. This first version covers single-line flex boxes and absolute boxes.
+namespace layout
+
+priv const NONE: u64 = 0xffffffffffffffff
+
+priv struct Tree { first: Vec<u64>, next: Vec<u64> }
+
+priv fn links(items: Vec<Item>) -> Tree {
+    let first: Vec<u64> = [NONE for _ in items]
+    let next: Vec<u64> = [NONE for _ in items]
+    let last: Vec<u64> = [NONE for _ in items]
+    for i in 1..items.len() {
+        let p = items[i].parent
+        if last[p] == NONE { first[p] = i } else { next[last[p]] = i }
+        last[p] = i
+    }
+    Tree { first: move first, next: move next }
+}
+
+priv fn px(l: Length, of: f64) -> Option<f64> {
+    match l { .Px(x) => .Some(x), .Percent(p) => .Some(p * of), .Auto => .None }
+}
+
+priv fn px0(l: Length, of: f64) -> f64 { px(l, of) ?? 0.0 }
+
+priv fn less(x: Option<f64>, by: f64) -> Option<f64> {
+    if x is .Some(v) { return .Some(v - by) }
+    .None
+}
+
+priv fn clamp(x: f64, lo: Option<f64>, hi: Option<f64>) -> f64 {
+    let y = x
+    if hi is .Some(h) && y > h { y = h }
+    if lo is .Some(l) && y < l { y = l }
+    if y < 0.0 { 0.0 } else { y }
+}
+
+/// Sizes item `at` and places its children. A known outer width or height is kept.
+priv fn size_of(items: Vec<Item>, tree: Tree, at: u64, w: Option<f64>, h: Option<f64>, room: Size, mut out: Vec<Placed>) -> Size needs { Measure } {
+    let s = items[at].style
+    let ex = px0(s.padding.left, room.w) + px0(s.padding.right, room.w) + px0(s.border.left, room.w) + px0(s.border.right, room.w)
+    let ey = px0(s.padding.top, room.w) + px0(s.padding.bottom, room.w) + px0(s.border.top, room.w) + px0(s.border.bottom, room.w)
+    let ow = w
+    let oh = h
+    if items[at].leaf {
+        let m = Measure.leaf(at, less(ow, ex), less(oh, ey), .Definite(room.w - ex), .MaxContent)
+        return Size { w: ow ?? (m.w + ex), h: oh ?? (m.h + ey) }
+    }
+    let row = s.dir == .Row || s.dir == .RowReverse
+    let inner = Size { w: (ow ?? room.w) - ex, h: (oh ?? room.h) - ey }
+    let gap = if row { px0(s.gap_col, inner.w) } else { px0(s.gap_row, inner.h) }
+    // Hypothetical sizes.
+    let kids: Vec<u64> = []
+    let main: Vec<f64> = []
+    let cross: Vec<f64> = []
+    let grow = 0.0
+    let used = 0.0
+    let i = tree.first[at]
+    while i != NONE {
+        let c = items[i].style
+        if c.display != .None && c.position == .Relative {
+            let align = c.align_self ?? s.align_items
+            let cw = px(c.width, inner.w)
+            let ch = px(c.height, inner.h)
+            if row && px(c.basis, inner.w) is .Some(b) { cw = .Some(b) }
+            if !row && px(c.basis, inner.h) is .Some(b) { ch = .Some(b) }
+            if !row && align == .Stretch && cw.is_none() && ow.is_some() { cw = .Some(inner.w - px0(c.margin.left, inner.w) - px0(c.margin.right, inner.w)) }
+            let z = size_of(items, tree, i, cw, ch, inner, mut out)
+            z.w = clamp(z.w, px(c.min_width, inner.w), px(c.max_width, inner.w))
+            z.h = clamp(z.h, px(c.min_height, inner.h), px(c.max_height, inner.h))
+            kids.push(i)
+            main.push(if row { z.w } else { z.h })
+            cross.push(if row { z.h } else { z.w })
+            grow += c.grow
+            used += (if row { z.w + px0(c.margin.left, inner.w) + px0(c.margin.right, inner.w) } else { z.h + px0(c.margin.top, inner.w) + px0(c.margin.bottom, inner.w) })
+        }
+        i = tree.next[i]
+    }
+    if kids.len() > 1 { used += gap * (kids.len() - 1).to_f64() }
+    let max_cross = 0.0
+    for k in 0..kids.len() {
+        let c = items[kids[k]].style
+        let m = if row { px0(c.margin.top, inner.w) + px0(c.margin.bottom, inner.w) } else { px0(c.margin.left, inner.w) + px0(c.margin.right, inner.w) }
+        if cross[k] + m > max_cross { max_cross = cross[k] + m }
+    }
+    let known_main = if row { ow } else { oh }
+    let main_room = match known_main { .Some(x) => x - (if row { ex } else { ey }), .None => used }
+    let known_cross = if row { oh } else { ow }
+    let cross_room = match known_cross { .Some(x) => x - (if row { ey } else { ex }), .None => max_cross }
+    let free = main_room - used
+    let scrolls = if row { s.overflow_x == .Scroll } else { s.overflow_y == .Scroll }
+    if free > 0.0 && grow > 0.0 {
+        for k in 0..kids.len() { main[k] = main[k] + free * items[kids[k]].style.grow / (if grow < 1.0 { 1.0 } else { grow }) }
+        free = 0.0
+    } else if free < 0.0 && !scrolls {
+        let weight = 0.0
+        for k in 0..kids.len() { weight += items[kids[k]].style.shrink * main[k] }
+        if weight > 0.0 {
+            for k in 0..kids.len() { main[k] = clamp(main[k] + free * items[kids[k]].style.shrink * main[k] / weight, .None, .None) }
+        }
+        free = 0.0
+    }
+    let n = kids.len().to_f64()
+    let lead = match s.justify {
+        .Center => free / 2.0
+        .End => free
+        .SpaceAround => free / n / 2.0
+        .SpaceEvenly => free / (n + 1.0)
+        _ => 0.0
+    }
+    let between = match s.justify {
+        .SpaceBetween => if n > 1.0 { free / (n - 1.0) } else { 0.0 }
+        .SpaceAround => free / n
+        .SpaceEvenly => free / (n + 1.0)
+        _ => 0.0
+    }
+    let left = px0(s.padding.left, room.w) + px0(s.border.left, room.w)
+    let top = px0(s.padding.top, room.w) + px0(s.border.top, room.w)
+    let pos = lead
+    let reach = Size {}
+    let reverse = s.dir == .RowReverse || s.dir == .ColumnReverse
+    for j in 0..kids.len() {
+        let k = if reverse { kids.len() - 1 - j } else { j }
+        let c = items[kids[k]].style
+        let align = c.align_self ?? s.align_items
+        let m0 = if row { px0(c.margin.left, inner.w) } else { px0(c.margin.top, inner.w) }
+        let m1 = if row { px0(c.margin.right, inner.w) } else { px0(c.margin.bottom, inner.w) }
+        let x0 = if row { px0(c.margin.top, inner.w) } else { px0(c.margin.left, inner.w) }
+        let x1 = if row { px0(c.margin.bottom, inner.w) } else { px0(c.margin.right, inner.w) }
+        let own = if row { px(c.height, inner.h) } else { px(c.width, inner.w) }
+        let across = if align == .Stretch && own.is_none() { cross_room - x0 - x1 } else { cross[k] }
+        let kw = if row { main[k] } else { across }
+        let kh = if row { across } else { main[k] }
+        let z = size_of(items, tree, kids[k], .Some(kw), .Some(kh), inner, mut out)
+        let slack = cross_room - x0 - x1 - across
+        let off = x0 + (match align { .Center => slack / 2.0, .End => slack, _ => 0.0 })
+        let f = if row { Rect { x: left + pos + m0, y: top + off, w: z.w, h: z.h } } else { Rect { x: left + off, y: top + pos + m0, w: z.w, h: z.h } }
+        out[kids[k]].frame = f
+        if f.x + f.w > reach.w { reach.w = f.x + f.w }
+        if f.y + f.h > reach.h { reach.h = f.y + f.h }
+        pos += m0 + main[k] + m1 + gap + between
+    }
+    let size = Size { w: ow ?? ((if row { main_room } else { cross_room }) + ex), h: oh ?? ((if row { cross_room } else { main_room }) + ey) }
+    out[at].content = Size { w: reach.w + px0(s.padding.right, room.w), h: reach.h + px0(s.padding.bottom, room.w) }
+    // Absolute children.
+    i = tree.first[at]
+    while i != NONE {
+        let c = items[i].style
+        if c.display != .None && c.position == .Absolute {
+            let l = px(c.inset.left, size.w)
+            let r = px(c.inset.right, size.w)
+            let t = px(c.inset.top, size.h)
+            let b = px(c.inset.bottom, size.h)
+            let cw = px(c.width, size.w)
+            let ch = px(c.height, size.h)
+            if cw.is_none() && l is .Some(a) && r is .Some(z) { cw = .Some(clamp(size.w - a - z, .None, .None)) }
+            if ch.is_none() && t is .Some(a) && b is .Some(z) { ch = .Some(clamp(size.h - a - z, .None, .None)) }
+            let z = size_of(items, tree, i, cw, ch, size, mut out)
+            let x = l ?? (match r { .Some(q) => size.w - q - z.w, .None => left })
+            let y = t ?? (match b { .Some(q) => size.h - q - z.h, .None => top })
+            out[i].frame = Rect { x, y, w: z.w, h: z.h }
+        }
+        i = tree.next[i]
+    }
+    size
+}
+
+/// Lays out `items` in a box of `room`. The answer has one entry per item.
+pub fn solve(items: Vec<Item>, room: Size) -> Vec<Placed> needs { Measure } {
+    let out: Vec<Placed> = [Placed {} for _ in items]
+    if items.len() == 0 { return move out }
+    let tree = links(items)
+    let _ = size_of(items, tree, 0, .Some(room.w), .Some(room.h), room, mut out)
+    out[0].frame = Rect { w: room.w, h: room.h }
+    move out
+}

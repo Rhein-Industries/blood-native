@@ -27,8 +27,8 @@ struct FieldOptions {
     editable: bool = true,
     /// Whether the text may have line breaks.
     multiline: bool = false,
-    /// A password: shown as bullets, never copied out, and its memory
-    /// zeroed as edits let go of it.
+    /// A password: shown as bullets and never copied out. The text it held
+    /// is zeroed when it changes (see also `Field.wipe`).
     secure: bool = false,
     /// The most chars (Unicode scalar values) typing and pasting may reach.
     max_length: Option<u64> = .None,
@@ -147,14 +147,10 @@ fn Field.selected(f: Field) -> view str from { f } {
     f.text[range.start..range.end]
 }
 
-/// The selection as platforms count it. A caret where the composition's is
-/// while one is composed.
+/// The selection as an input method counts it: UTF-16 positions of the shown
+/// text. While one composes, a caret where the composition's is.
 fn Field.selection_utf16(f: Field) -> Span {
-    if f.is_composing() {
-        return Span.at(f.shown_caret(.Utf16))
-    }
-    let range = f.selection.range()
-    Span { start: byte_to_utf16(f.text, range.start), end: byte_to_utf16(f.text, range.end) }
+    if f.is_composing() { Span.at(f.shown_caret(.Utf16)) } else { f.shown_selection(.Utf16) }
 }
 
 /// Replaces the text from outside, without history. The caret stays where it
@@ -318,11 +314,11 @@ priv fn replace_range(mut f: Field, range: Span, with: str, kind: EditKind) {
     f.selection = Selection.caret(range.start + with.len())
     let after = f.selection
     forget_edits(mut f.redo_steps)
-    let joins = kind != .Other && f.last == .Some(kind)
+    let joins = f.last == .Some(kind) && continues_last(f, range, kind)
     f.last = .Some(kind)
     f.edited_ms = f.now_ms
     let count = f.undo_steps.len()
-    if joins && count > 0 {
+    if joins {
         let step = std.mem.take(mut f.undo_steps[count - 1])
         if kind == .Typing {
             step.new.push(with)
@@ -339,6 +335,20 @@ priv fn replace_range(mut f: Field, range: Span, with: str, kind: EditKind) {
     f.undo_steps.push(FieldEdit { at: range.start, old: move old, new: with.clone(), before, after })
     if f.undo_steps.len() > FIELD_UNDO_STEPS && f.undo_steps.try_remove(0) is .Some(oldest) {
         forget_edit(move oldest)
+    }
+}
+
+/// Whether an edit of `kind` at `range` goes on where the last step ended.
+priv fn continues_last(f: Field, range: Span, kind: EditKind) -> bool {
+    let count = f.undo_steps.len()
+    if count == 0 {
+        return false
+    }
+    let at = f.undo_steps[count - 1].at
+    match kind {
+        .Typing => range.start == at + f.undo_steps[count - 1].new.len(),
+        .Deleting => range.start == at || range.end == at,
+        .Other => false,
     }
 }
 
@@ -362,15 +372,19 @@ priv fn forget_edits(mut edits: Vec<FieldEdit>) {
     }
 }
 
-/// Zeroes what the field holds of its text, its history included, as far as
-/// Blood lets a program reach its own memory. Call it before letting go of a
-/// password field: nothing runs by itself when a value ends.
+/// Zeroes what the field holds of its text, its history included. Call it
+/// before letting go of a password field: nothing runs by itself when a value
+/// ends. What strings left behind as they grew is out of reach.
 fn Field.wipe(mut f: Field) {
     std.text.zeroize(mut f.text)
     std.text.zeroize(mut f.killed)
     forget_edits(mut f.undo_steps)
     forget_edits(mut f.redo_steps)
-    f.composition = .None
+    let composed = std.mem.replace(mut f.composition, .None)
+    if composed is .Some(c) {
+        let text = c.text
+        std.text.zeroize(mut text)
+    }
     f.selection = Selection {}
     f.last = .None
 }
@@ -748,7 +762,10 @@ priv fn Field.kill(mut f: Field, to: u64) -> Reply {
     if !f.has_selection() {
         f.move_to(to, true)
     }
-    if f.has_selection() && !f.options.secure {
+    if !f.has_selection() {
+        return Reply { handled: true }
+    }
+    if !f.options.secure {
         f.killed = f.selected().to_owned()
     }
     Reply { handled: true, edited: f.delete(.Char, .Back) }
@@ -880,7 +897,11 @@ fn Field.release(mut f: Field) -> bool {
 
 /// Selects from `first`, what the press selected, over `here`.
 priv fn Field.select_from(mut f: Field, first: Span, here: Span, at: u64) {
-    if at < first.start { f.select(first.end, here.start) } else { f.select(first.start, std.num.max(here.end, first.end)) }
+    if at < first.start {
+        f.select(first.end, here.start)
+    } else {
+        f.select(first.start, std.num.max(here.end, first.end))
+    }
 }
 
 /// What a triple click at `at` selects.

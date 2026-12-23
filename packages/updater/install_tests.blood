@@ -1,0 +1,344 @@
+// Ported from nsh crates/nsh-updater/src/install.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// Installs a 2.0.0 of `name` over a 1.0.0, and gives back the installed app's directory.
+priv fn upgrade(dir: str, name: str) -> Installation needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let app = package("$dir/apps", name, "App", "1.0.0")?
+    put("${app.root}/${data_in(name)}gone", b"old")?
+    let new = package("$dir/build", name, "App", "2.0.0")?
+    put("${new.root}/${data_in(name)}added", b"new")?
+    let program = app.install(pack(new, "$dir/new.tar.gz")?)?
+    assert program == "${app.root}/${app.executable}"
+    app
+}
+
+test "only a packaged app is an installation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        for name in ["App", "App.app"] {
+            let app = package(at, name, "App", "1.0.0")?
+            let program = "${app.root}/${app.executable}"
+            assert Installation.of(program, PACKED) == .Some(app.clone())
+            // An app inside this one, with its own source of updates.
+            assert Installation.of(program, b"{other}") is .None
+            // Linux's name for a program that was replaced meanwhile.
+            provide { Program("$program (deleted)", 0), std.sys.Env.Test } { assert Installation.current(PACKED) == .Some(app.clone()) }
+        }
+        assert Installation.of("$at/bare/host", PACKED) is .None && Installation.of("host", PACKED) is .None
+        assert Installation.directory("$at/App", "$at/Apple/App") is .None && Installation.directory("$at/App", "$at/App/../x") is .None
+    }
+}
+
+test "an app in an AppImage is installed as the image" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let app = package("$at/mount/usr/lib", "example", "App", "1.0.0")?
+        provide { Program("${app.root}/App", 0), std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("APPIMAGE", "/home/me/App.AppImage")
+            std.sys.Env.TestControl.set("APPDIR", "$at/mount")
+            assert Installation.current(PACKED) == .Some(Installation.file("/home/me/App.AppImage"))
+            assert Installation.current(b"{other}") is .None
+            // Another AppImage started this one: the variables are not about it.
+            std.sys.Env.TestControl.set("APPDIR", "$at/other")
+            assert Installation.current(PACKED) == .Some(app)
+        }
+    }
+}
+
+test "a directory named like a .app is still a directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        put_program("$at/com.example.app/App", b"1.0.0")?
+        put("$at/com.example.app/$CONFIG", PACKED)?
+        let app = Installation.of("$at/com.example.app/App", PACKED) ?? Installation.file("none")
+        put("$at/new", tar_of([file_item("com.example.next.app/App", "2.0.0", 0o755)])?)?
+        // It keeps its name, where a real `.app` would take the new one.
+        assert app.install("$at/new")? == "$at/com.example.app/App" && file_is("$at/com.example.app/App", b"2.0.0")
+        assert names_at(at)? == "com.example.app new" && names_at(app.root)? == "App"
+    }
+}
+
+test "an archive replaces the app and leaves nothing beside it" {
+    for no_exchange in [false, true] {
+        for name in ["App", "App.app"] {
+            provide { std.sys.Host } {
+                let dir = std.r#test.TempDir.with_prefix("updater")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let at = dir.path()
+                provide { Flaky(std.sync.Shared.new_mutex<Faults>(Faults { no_exchange })) } {
+                    let app = upgrade(at, name)?
+                    assert version_at(app.root) == "2.0.0" && is_there("${app.root}/${data_in(name)}added")
+                    assert !is_there("${app.root}/${data_in(name)}gone") && names_at("$at/apps")? == name
+                    assert file_is("${app.root}/${app.executable}", b"2.0.0")
+                    if name == "App.app" { assert names_at(app.root)? == "Contents" }
+                }
+            }
+        }
+    }
+}
+
+test "a .app stays the same directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let app = package("$at/apps", "App.app", "App", "1.0.0")?
+        let before = std.sys.Fs.stat(app.root)?.inode
+        assert version_at(upgrade(at, "App.app")?.root) == "2.0.0"
+        assert std.sys.Fs.stat(app.root)?.inode == before
+    }
+}
+
+test "a .zip and a .tar install too" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let app = package(at, "App", "App", "1.0.0")?
+        put("$at/new", zip_of([file_item("App/App", "2.0.0", 0o755), file_item("App/version", "2.0.0", 0o644)])?)?
+        let _ = app.install("$at/new")?
+        assert version_at(app.root) == "2.0.0"
+        // With what macOS's tar adds.
+        let items: Vec<Item> = [file_item("._App", "x", 0o644), file_item("App/._App", "x", 0o644), file_item("App/App", "3.0.0", 0o755), file_item("App/version", "3.0.0", 0o644)]
+        put("$at/new", tar_of(items)?)?
+        let _ = app.install("$at/new")?
+        assert version_at(app.root) == "3.0.0" && names_at(app.root)? == "App version" && names_at(at)? == "App new"
+    }
+}
+
+test "a patch from the installed app installs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        for name in ["App", "App.app"] {
+            let app = package(at, name, "App", "1.0.0")?
+            let new = package("$at/build", name, "App", "2.0.0")?
+            // The publisher makes it from its own copy of the old release.
+            let released = package("$at/old", name, "App", "1.0.0")?
+            let result = app_archive(new.root)?
+            let patch = make_patch(base_archive(released.root)?, result)
+            put("$at/patched.tar", apply_patch(base_archive(app.root)?, patch, sha256(result), 1_000_000)?)?
+            let _ = app.install("$at/patched.tar")?
+            assert version_at(app.root) == "2.0.0"
+        }
+    }
+}
+
+test "an app can take a new name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        // A directory keeps its place, because launchers name it. Its program is found.
+        let pal = package("$at/apps", "Pal", "Pal", "1.0.0")?
+        let endless = package("$at/build", "Endless", "Endless", "2.0.0")?
+        let program = pal.install(pack(endless, "$at/new")?)?
+        assert program == "$at/apps/Pal/Endless" && version_at(pal.root) == "2.0.0" && !is_there("$at/apps/Pal/Pal")
+        // A `.app` takes its new name.
+        let old = package("$at/mac", "Pal.app", "Pal", "1.0.0")?
+        let new = package("$at/build", "Endless.app", "Endless", "2.0.0")?
+        // Its name is in the property list, and there are two programs.
+        put_program("${new.root}/Contents/MacOS/helper", b"x")?
+        put("${new.root}/Contents/Info.plist", bytes_of("<dict>\n<key>CFBundleExecutable</key>\n  <string>Endless</string>\n</dict>"))?
+        let archive = pack(new, "$at/new")?
+        assert old.install(archive)? == "$at/mac/Endless.app/Contents/MacOS/Endless"
+        assert names_at("$at/mac")? == "Endless.app" && version_at("$at/mac/Endless.app") == "2.0.0"
+        // Unless something has that name already.
+        let again = package("$at/mac", "Pal.app", "Pal", "1.0.0")?
+        assert again.install(archive)? == "$at/mac/Pal.app/Contents/MacOS/Endless"
+        assert names_at("$at/mac")? == "Endless.app Pal.app"
+    }
+}
+
+/// Tries to install `items`, and gives the error. The app must be as it was.
+priv fn refusal(at: str, app: Installation, items: Vec<Item>) -> str needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, tar.Error } {
+    put("$at/bad", tar_of(items)?)?
+    let why: str = ""
+    let _ = app.install("$at/bad") catch { Error.Install { why: text } => { why = text.clone(); "" }, _ => ? }
+    assert version_at(app.root) == "1.0.0" && file_is("${app.root}/${app.executable}", b"1.0.0") && names_at(at)? == "App bad"
+    why
+}
+
+test "an archive without the app changes nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let app = package(at, "App", "App", "1.0.0")?
+        let program = file_item("App/App", "2.0.0", 0o755)
+        assert refusal(at, app, [file_item("App/One", "", 0o755), file_item("App/Two", "", 0o755)])?.contains("no single app executable")
+        assert refusal(at, app, [file_item("App/data/App", "", 0o755)])?.contains("no single app executable")
+        assert refusal(at, app, [file_item("App/App", "2.0.0", 0o644)])? == "the new app is not executable"
+        // A link to a program outside is not one.
+        assert refusal(at, app, [link_item("App/App", "One"), file_item("App/Two", "", 0o644)])?.contains("no single app executable")
+        assert refusal(at, app, [program.clone(), file_item("More/x", "", 0o644)])? == "the archive must hold one directory, the app"
+        assert refusal(at, app, [file_item("App", "2.0.0", 0o755)])? == "the archive must hold one directory, the app"
+        assert refusal(at, app, [])? == "not a .tar.gz, .tar or .zip"
+        assert refusal(at, app, [program, file_item("../App/App", "3.0.0", 0o755)])?.starts_with("unpack: ")
+        put("$at/bad", b"not an archive")?
+        let done: Option<str> = try app.install("$at/bad")
+        assert done is .None && version_at(app.root) == "1.0.0" && names_at(at)? == "App bad"
+    }
+}
+
+test "a prepared update replaces the app only when it's finished" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let app = package("$at/apps", "App", "App", "1.0.0")?
+        let archive = pack(package("$at/build", "App", "App", "2.0.0")?, "$at/new")?
+        app.stage(archive)?.discard()
+        assert version_at(app.root) == "1.0.0" && names_at("$at/apps")? == "App"
+        let first = app.stage(archive)?
+        let second = app.stage(archive)?
+        // One that fails leaves the others alone.
+        put("$at/bad", b"not an archive")?
+        let third: Option<Staged> = try app.stage("$at/bad")
+        assert third is .None && std.sys.Fs.list("$at/apps")?.len() == 3 && version_at(app.root) == "1.0.0"
+        first.discard()
+        assert std.sys.Fs.list("$at/apps")?.len() == 2
+        let _ = second.finish()?
+        assert version_at(app.root) == "2.0.0" && names_at("$at/apps")? == "App"
+    }
+}
+
+test "finishing after the app has moved changes nothing" {
+    for name in ["App", "App.app"] {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("updater")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let at = dir.path()
+            let app = package("$at/apps", name, "App", "1.0.0")?
+            let staged = app.stage(pack(package("$at/build", name, "App", "2.0.0")?, "$at/new")?)?
+            std.sys.Fs.rename(app.root, "$at/apps/moved-$name")?
+            let done: Option<str> = try staged.finish()
+            assert done is .None && version_at("$at/apps/moved-$name") == "1.0.0" && names_at("$at/apps")? == "moved-$name"
+        }
+    }
+}
+
+test "whichever rename fails, the installed app is as it was" {
+    for name in ["App", "App.app"] {
+        let failures: u64 = 0
+        for nth in 1..10 {
+            provide { std.sys.Host } {
+                let dir = std.r#test.TempDir.with_prefix("updater")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let at = dir.path()
+                let app = package("$at/apps", name, "App", "1.0.0")?
+                put("${app.root}/more", b"old")?
+                let new = package("$at/build", name, "App", "2.0.0")?
+                put("${new.root}/other", b"new")?
+                let staged = app.stage(pack(new, "$at/new")?)?
+                provide { Flaky(std.sync.Shared.new_mutex<Faults>(Faults { fail_rename: nth })) } {
+                    let done: Option<str> = try staged.finish()
+                    if done is .None {
+                        failures += 1
+                        assert version_at(app.root) == "1.0.0" && is_there("${app.root}/more") && !is_there("${app.root}/other")
+                    } else {
+                        assert version_at(app.root) == "2.0.0" && !is_there("${app.root}/more") && is_there("${app.root}/other")
+                    }
+                    assert names_at("$at/apps")? == name && !names_at(app.root)?.contains(STAGING)
+                }
+            }
+        }
+        // Two for a directory. Two entries go and two come for a `.app`.
+        assert failures == (if name == "App" { 2 } else { 4 })
+    }
+}
+
+test "an app where only the system writes can't be replaced" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        for name in ["App", "App.app"] {
+            let app = package("$at/$name", name, "App", "1.0.0")?
+            assert app.can_install() && names_at("$at/$name")? == name
+            provide { Flaky(std.sync.Shared.new_mutex<Faults>(Faults { read_only: true })) } { assert !app.can_install() }
+        }
+        assert !(Installation.file("$at/nowhere/App.AppImage")).can_install()
+    }
+}
+
+test "leftovers are those of this app whose process has ended" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let app = package(at, "App.app", "App", "1.0.0")?
+        let shell = std.sys.command("/bin/sh")
+        shell.args = ["-c", "echo $$$$"]
+        let dead = std.sys.Process.run_status(shell)?.stdout.trim_end().clone()
+        let own = std.sys.Process.pid()
+        // Process 1 always runs.
+        let gone: Vec<str> = ["$STAGED$dead-App.app", "$STAGED$dead.7-App.app", "$OLD$dead-App.app", "App.app/$OLD$dead-Contents"]
+        let kept: Vec<str> = [
+            "$STAGED$own.1-App.app", "${STAGED}1-App.app", "${STAGED}1.2-App.app", "$STAGED$dead-Other.app", "$STAGED$dead-x-App.app",
+            "${STAGED}0-App.app", "$STAGED-1-App.app", "$STAGED$dead.x-App.app", "${STAGED}99999999999-App.app", "${STAGED}App.app",
+            "App.app/${OLD}1-Contents", "App.app/$STAGING$dead", "App.app/Contents",
+        ]
+        for name in gone { std.sys.Fs.make_dir_all("$at/$name/deep")? }
+        for name in kept { std.sys.Fs.make_dir_all("$at/$name/deep")? }
+        app.remove_leftovers()
+        for name in gone { assert !is_there("$at/$name") }
+        for name in kept { assert is_there("$at/$name") }
+        assert version_at(app.root) == "1.0.0"
+    }
+}
+
+/// The first bytes of a Linux program for `machine`, maybe an AppImage, and `text`.
+priv fn linux_program(machine: u8, app_image: bool, text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(64)
+    out.copy_from_slice(0, b"\x7fELF\x02\x01\x01", 0, 7)
+    if app_image { out.copy_from_slice(8, b"AI\x02", 0, 3) }
+    out[18] = machine
+    out.push_str(text)
+    out
+}
+
+test "an AppImage is replaced as one file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let path = "$at/App-x86_64.AppImage"
+        let app = Installation.file(path)
+        let old = linux_program(62, true, "1.0.0")
+        put_program(path, old)?
+        // Another processor's, a plain program, a script, an archive, a cut one.
+        let bad: Vec<Vec<u8>> = [
+            linux_program(183, true, "2"), linux_program(62, false, "2"), bytes_of("#!/bin/sh\nrm -rf ~\n"),
+            tar_of([file_item("App/App", "2", 0o755)])?, linux_program(62, true, "")[..40].to_vec(), [],
+        ]
+        for bytes in bad {
+            put("$at/new", bytes)?
+            let done: Option<str> = try app.install("$at/new")
+            assert done is .None && file_is(path, old) && names_at(at)? == "App-x86_64.AppImage new"
+        }
+        let new = linux_program(62, true, "2.0.0")
+        let patch = make_patch(base_archive(path)?, new)
+        put("$at/new", apply_patch(base_archive(path)?, patch, sha256(new), 1000)?)?
+        assert app.install("$at/new")? == path
+        assert file_is(path, new) && is_executable(path) && names_at(at)? == "App-x86_64.AppImage new"
+    }
+}
+
+test "codesign decides whether a .app is as it was signed" {
+    provide { std.sys.Process.Test } {
+        for (code, good) in [(0u8, true), (1u8, false), (3u8, false)] {
+            provide { Program("", code) } {
+                let done: Option<()> = try check_code_signature("/tmp/App.app")
+                assert done is .Some(_) == good
+            }
+        }
+    }
+}

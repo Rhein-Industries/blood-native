@@ -1,0 +1,84 @@
+// Ported from nsh crates/nsh-core/src/runtime/updater.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// The app's HTTP client, as updates use it. This package has none of its own: the app provides a
+/// layer over the platform's client, and tests provide one without a network.
+///
+/// A layer sends GET requests without cookies or credentials, checks TLS certificates, gives up on
+/// a server that stalls, and follows a redirect only where [[may_redirect]] allows it. Nothing it
+/// returns is trusted: signatures and hashes are checked here.
+pub service Transport {
+    /// Asks for `url` from byte `offset` on, with `Range: bytes=<offset>-` when it isn't 0, and
+    /// returns when the headers are in. Every status is a reply, not a failure.
+    fn open(url: str, offset: u64) -> Reply fails { Unreachable };
+    /// Adds the body's next bytes to `into` and returns how many: 0 when the body is over.
+    fn read(body: u64, mut into: std.bytes.Bytes) -> u64 fails { Unreachable };
+    /// Ends the request, whether or not the body is over. Called once for each reply.
+    fn close(body: u64);
+}
+
+/// The headers of a response.
+@derive(Copy, Eq, Show)
+pub struct Reply {
+    /// The layer's own name for the body, passed back to `read` and `close`.
+    pub body: u64
+    /// The HTTP status, after redirects.
+    pub status: u16
+    /// The first byte the body has, from a 206's `Content-Range`. 0 for a whole file.
+    pub start: u64 = 0
+    /// The whole file's size, if the server says: a 206's `Content-Range` total, a 200's
+    /// `Content-Length`.
+    pub total: Option<u64> = .None
+}
+
+/// A request that got no response, or a body that broke off.
+@derive(Eq)
+pub struct Unreachable {
+    /// For the user: `connection reset`.
+    pub why: str
+    /// Whether trying again may help. Not after a redirect that was refused, for example.
+    pub again: bool = true
+}
+
+/// A transfer that failed but may work if it's tried again.
+priv struct Dropped { why: str }
+
+/// The most a manifest, a signature or a notes file may have.
+priv const SMALL_FILE: u64 = 1_048_576
+
+/// How much of a body is asked for before it's written.
+priv const CHUNK: u64 = 65_536
+
+/// The whole of a small file.
+priv fn get_small(url: str) -> Vec<u8> needs { Transport } fails { Error } {
+    let reply = Transport.open(url, 0) catch { Unreachable { why, .. } => fail Error.Download { why: "$url: $why" } }
+    defer Transport.close(reply.body)
+    if reply.status != 200 { fail Error.Download { why: "$url: HTTP ${reply.status}" } }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let more = Transport.read(reply.body, mut bytes) catch { Unreachable { why, .. } => fail Error.Download { why: "$url: $why" } }
+        if bytes.len() > SMALL_FILE { fail Error.Download { why: "$url: over 1 MiB" } }
+        if more == 0 { break }
+    }
+    if reply.total is .Some(total) && total != bytes.len() { fail Error.Download { why: "$url: ended at byte ${bytes.len()} of $total" } }
+    bytes.into_vec()
+}
+
+/// Downloads `feed`'s manifest and signature and says what they offer, as [[Feed.check]] does.
+/// Whether to look at all, and how often, is the app's choice.
+pub fn Feed.look(feed: Feed, platform: str, audience: Audience) -> Option<Available> needs { Transport } fails { Error } {
+    let manifest = get_small(feed.url)?
+    let signature: Option<Vec<u8>> = .None
+    if feed.signature_url() is .Some(url) { signature = .Some(get_small(url)?) }
+    feed.check(manifest, signature, platform, audience)?
+}
+
+/// The notes to show in `locale`: its own file, downloaded and checked, or else the update's
+/// `notes`. A file that can't be had falls back too, so notes never hold up an update.
+pub fn Available.read_notes(update: Available, locale: str) -> Option<str> needs { Transport } {
+    if notes_for(update.localized_notes, locale) is .Some(file) {
+        let text: Option<str> = try { file.open(get_small(file.url)?)? }
+        if text is .Some(_) { return text }
+    }
+    update.notes.clone()
+}

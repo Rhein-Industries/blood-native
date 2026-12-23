@@ -1,0 +1,221 @@
+// Ported from nsh crates/nsh-updater/src/install.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// A new version, unpacked and checked beside the app but not yet in its place. End it with
+/// [[Staged.finish]] or [[Staged.discard]]. What a process that ended without either left is removed by
+/// [[Installation.remove_leftovers]].
+@derive(Eq, Show)
+pub struct Staged {
+    priv app: Installation
+    /// The directory unpacked into, beside the app.
+    priv scratch: str
+    /// The new app, in `scratch`.
+    priv new: str
+    /// Where it goes: the app's place, or for a `.app` with a new name beside it.
+    priv target: str
+    /// The new app's program, relative to it. Empty when it is the program.
+    priv executable: str
+}
+
+/// Replaces the app with the archive at `archive`, which must be downloaded and checked already. It
+/// returns the new app's program, for the restart: its name may have changed. The running app goes
+/// on as it is. If this fails the app is as it was.
+pub fn Installation.install(app: Installation, archive: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    app.stage(archive)?.finish()?
+}
+
+/// The first half of [[Installation.install]]: unpacks `archive` beside the app and checks that there
+/// is an app that runs, so that what can fail fails while the app can still say so. The installed app
+/// isn't touched. Several may wait at once.
+///
+/// The archive holds one directory or `.app`. For an app that is one file it's the new file itself.
+pub fn Installation.stage(app: Installation, archive: str) -> Staged needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let scratch = make_scratch(app)?
+    errdefer { let _ = try_remove(scratch) }
+    if app.executable == "" {
+        let new = "$scratch/${name_of(app)}"
+        copy_program(archive, new, app.root)?
+        return Staged { app: app.clone(), scratch, new, target: app.root.clone(), executable: "" }
+    }
+    unpack(archive, scratch)?
+    let new = "$scratch/${single_entry(scratch)?}"
+    let executable = new_executable(new, app)?
+    let bundled = is_bundle(Installation { root: new.clone(), executable: executable.clone() })
+    if bundled && std.os.target() is .MacOs { check_code_signature(new)? }
+    // Elsewhere the directory is what the user's launchers name.
+    let target = if bundled && is_bundle(app) { target_of(app, new)? } else { app.root.clone() }
+    Staged { app: app.clone(), scratch, new, target, executable }
+}
+
+/// Puts the new version in the app's place, for example as the app quits, and returns its program.
+/// If this fails, for example because the app has been moved meanwhile, the installed app is as it
+/// was. Either way the prepared one is gone.
+///
+/// Both versions change places in one step where the file system can do that, so there is an app
+/// there at every moment, also if the power fails. Elsewhere it's two renames, undone if the second
+/// fails. Of a `.app` only the contents change places: the Dock and Launch Services follow the
+/// directory, and would show the new app as another one.
+pub fn Staged.finish(staged: Staged) -> str needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    defer { let _ = try_remove(staged.scratch) }
+    let app = staged.app.clone()
+    // The next start, under the new name, wouldn't know these.
+    if staged.target != app.root { app.remove_leftovers() }
+    if staged.target == app.root && is_bundle(app) {
+        swap_entries(app.root, staged.new)?
+    } else {
+        swap_whole(app, staged.new, staged.target)?
+    }
+    // A rename lasts once its directory is written. Not every file system can do that.
+    let _lasts = (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_of(app)))) is .Ok(_)
+    if staged.executable == "" { staged.target.clone() } else { "${staged.target}/${staged.executable}" }
+}
+
+/// Removes the prepared version. The installed app stays.
+pub fn Staged.discard(staged: Staged) needs { std.sys.Fs } { let _ = try_remove(staged.scratch) }
+
+/// Removes what is at `path`, and says whether it's gone. What stays is removed by a later start or
+/// check, so nobody has to ask.
+priv fn try_remove(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove_tree(path)) is .Ok(_) }
+
+/// A new directory beside `app`, only for this user, named so that the app's next start knows it for
+/// its own.
+priv fn make_scratch(app: Installation) -> str needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let name = name_of(app)
+    if name == "" { fail Error.Install { why: "the app has no directory name" } }
+    for number in 1..1000 {
+        let path = "${parent_of(app)}/$STAGED${std.sys.Process.pid()}.$number-$name"
+        std.sys.Fs.create_dir_mode(path, 0o700) catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            _ => ?,
+        }
+        return path
+    }
+    fail Error.Install { why: "too many updates are waiting beside the app" }
+}
+
+/// The name of the one directory in `dir`.
+priv fn single_entry(dir: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    if entries.len() != 1 || !(entries[0].kind is .Dir) { fail Error.Install { why: "the archive must hold one directory, the app" } }
+    entries[0].name.clone()
+}
+
+/// Copies the program at `from` to `to`, if it can take the place of the one at `old`.
+priv fn copy_program(from: str, to: str, old: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(from)?
+    let new_kind = arch_of(bytes)
+    if new_kind is .None { fail Error.Install { why: "the new app is not a program" } }
+    let had = std.sys.Fs.read(old)?
+    if new_kind != arch_of(had) || is_app_image(bytes) != is_app_image(had) {
+        fail Error.Install { why: "the new app is another kind of program than the installed one" }
+    }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+    std.sys.Fs.sync(file, .Ordered)?
+}
+
+/// Whether a program carries AppImage's mark, in the padding of the ELF identification.
+priv fn is_app_image(program: [u8]) -> bool { program.len() > 11 && program[8..10] == b"AI" }
+
+/// The program of the app at `new`, relative to it: where the installed app has its own
+/// (`app`), else the one a `.app` names, else the one executable file in that directory.
+priv fn new_executable(new: str, app: Installation) -> str needs { std.sys.Fs } fails { Error } {
+    let found = app.executable.clone()
+    if !is_file("$new/$found") {
+        found = if is_bundle(app) { bundle_executable(new) ?? "" } else { "" }
+        if found == "" || !is_file("$new/$found") { found = only_executable(new, std.path.parent(app.executable) ?? "")? }
+    }
+    if !is_executable("$new/$found") { fail Error.Install { why: "the new app is not executable" } }
+    found
+}
+
+priv fn only_executable(new: str, dir: str) -> str needs { std.sys.Fs } fails { Error } {
+    let prefix = if dir == "" { "" } else { "$dir/" }
+    let found: Vec<str> = []
+    for entry in std.sys.Fs.list("$new/$dir") ?? [] {
+        if is_executable("$new/$prefix${entry.name}") { found.push("$prefix${entry.name}") }
+    }
+    if found.len() != 1 { fail Error.Install { why: "the archive has no single app executable in \"$dir\"" } }
+    found[0].clone()
+}
+
+/// Whether there is a file, not a link to one.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }).kind is .File }
+
+priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    info.kind is .File && info.mode & 0o111 != 0
+}
+
+/// `CFBundleExecutable` of the XML `Info.plist` in the `.app` at `bundle`, as a path in it.
+priv fn bundle_executable(bundle: str) -> str needs { std.sys.Fs } fails { std.NotFound } {
+    let text = std.sys.Fs.read_text("$bundle/Contents/Info.plist") catch { _ => fail std.NotFound {} }
+    let key = "<key>CFBundleExecutable</key>"
+    let rest = text[text.find(key)? + key.len()..].trim_start().clone()
+    if !rest.starts_with("<string>") { fail std.NotFound {} }
+    let name = rest[8..rest.find("</string>")?].clone()
+    if name == "" || !is_plain_path(name) || name.contains("/") { fail std.NotFound {} }
+    "Contents/MacOS/$name"
+}
+
+/// Asks macOS whether the `.app` is as it was signed.
+priv fn check_code_signature(bundle: str) needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let command = std.sys.command("/usr/bin/codesign")
+    command.args = ["--verify", "--deep", "--strict", bundle.clone()]
+    if !(std.sys.Process.run_status(command)?.status is .Code { code: 0 }) {
+        fail Error.Install { why: "the new app's code signature is not valid" }
+    }
+}
+
+/// Where the `.app` at `new` goes: beside the installed one if it has a new name and that is free.
+priv fn target_of(app: Installation, new: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let renamed = "${parent_of(app)}/${std.path.file_name(new) ?? name_of(app)}"
+    if renamed == app.root || std.sys.Fs.exists(renamed)? { app.root.clone() } else { renamed }
+}
+
+/// Puts `new` in the app's place, or at `target` when it has a new name. The old one ends up in the
+/// directory `new` was in, or is removed.
+priv fn swap_whole(app: Installation, new: str, target: str) needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    if target == app.root && (try std.sys.Fs.exchange(new, app.root)) is .Ok(_) { return }
+    let old = "${parent_of(app)}/$OLD${std.sys.Process.pid()}-${name_of(app)}"
+    std.sys.Fs.rename(app.root, old)?
+    if (try std.sys.Fs.rename(new, target)) is .Err(why) {
+        std.sys.Fs.rename(old, app.root) catch { _ => fail Error.Install { why: "the app could not be put back and is at $old" } }
+        fail why
+    }
+    let _ = try_remove(old)
+}
+
+/// Swaps what is in the directory `root` for what is in `new`, so that `root` stays the same
+/// directory. Undone if a step fails.
+priv fn swap_entries(root: str, new: str) needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let before = names_in(root)?
+    let after = names_in(new)?
+    if before.len() == 1 && after == before && (try std.sys.Fs.exchange("$new/${before[0]}", "$root/${before[0]}")) is .Ok(_) { return }
+    let moves: Vec<(str, str)> = []
+    for name in before { moves.push(("$root/$name", "$root/$OLD${std.sys.Process.pid()}-$name")) }
+    for name in after { moves.push(("$new/$name", "$root/$name")) }
+    for i in 0..moves.len() {
+        let (from, to) = moves[i].clone()
+        if (try std.sys.Fs.rename(from, to)) is .Err(why) {
+            for back in 1..=i {
+                let (from, to) = moves[i - back].clone()
+                std.sys.Fs.rename(to, from) catch { _ => fail Error.Install { why: "a part of the app could not be put back and is at $to" } }
+            }
+            fail why
+        }
+    }
+    for i in 0..before.len() {
+        let (_, old) = moves[i].clone()
+        let _ = try_remove(old)
+    }
+}
+
+/// The names in `dir`, sorted, without what an update left there.
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? { if !entry.name.starts_with(STAGING) { names.push(entry.name.clone()) } }
+    names.sort()
+    names
+}

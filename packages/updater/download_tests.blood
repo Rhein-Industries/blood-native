@@ -1,0 +1,202 @@
+// Ported from nsh crates/nsh-core/src/runtime/updater.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+priv const HOST: str = "https://dl.example.com"
+
+/// A release server with the app of 2.0.0: whole, and as a patch from the app at `old`.
+priv struct Shop { files: std.Map<str, Vec<u8>>, update: Available, tar: Vec<u8> }
+
+priv fn shop(dir: str, old: Installation) -> Shop needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let new = package("$dir/build", "App", "App", "2.0.0")?
+    put("${new.root}/data", noise(3_000))?
+    let tar = app_archive(new.root)?
+    let whole = std.compress.gzip.compress(tar)
+    let base = base_archive(old.root)?
+    let patch = make_patch(base, tar)
+    let delta = Delta {
+        from: "1.0.0", base: sha256(base), url: "$HOST/a.patch", sha256: sha256(patch), size: patch.len(),
+        // Hashes may be in capitals.
+        result: std.text.ascii_upper_str(sha256(tar)).clone(),
+    }
+    let files: std.Map<str, Vec<u8>> = std.Map.new()
+    let update = Available {
+        version: "2.0.0", notes: .None, localized_notes: std.Map.new(), url: "$HOST/a.tar.gz",
+        sha256: .Some(sha256(whole)), size: .Some(whole.len()), delta: .Some(delta),
+    }
+    files.insert("$HOST/a.tar.gz", whole)
+    files.insert("$HOST/a.patch", patch)
+    Shop { files, update, tar }
+}
+
+/// How a download into `dir` ended, and which files the server was asked for from which byte.
+priv struct Got { path: str, why: str, asked: str }
+
+/// The path, or why there is none.
+priv fn download_end(
+    update: Available,
+    dir: str,
+    app: Option<Installation>,
+    go_on: |Progress| -> bool,
+) -> (str, str) needs { Transport, std.sys.Fs, std.sys.Clock } {
+    let path = update.download(dir, app, once(), go_on) catch {
+        Error.Canceled => return ("", "canceled"),
+        std.sys.IoError { path, .. } => return ("", "file system: $path"),
+        e => return ("", "$e"),
+    }
+    (path, "")
+}
+
+priv fn get(
+    dir: str,
+    files: std.Map<str, Vec<u8>>,
+    update: Available,
+    app: Option<Installation>,
+    go_on: |Progress| -> bool,
+) -> Got needs { std.sys.Fs } {
+    let shelf = server(files, [], 101)
+    let (path, why) = provide { Scripted(shelf.share()), std.sys.Clock.Test } { download_end(update, dir, app, go_on) }
+    let asked = std.sync.Shared.with_mutex<Server, str>(shelf, |mut s: Server| -> str {
+        let names: Vec<str> = []
+        for (url, at) in s.asked { names.push("${url[HOST.len() + 1..]}@$at") }
+        std.text.join(names, " ")
+    })
+    release_server(move shelf)
+    Got { path, why, asked }
+}
+
+test "an update with a patch downloads only the patch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let app = package("$at/apps", "App", "App", "1.0.0")?
+        put("${app.root}/data", noise(3_000))?
+        let made = shop(at, app)?
+        assert made.update.delta is .Some(delta) && delta.size < 1000
+        let name = "delta-${sha256(made.tar)}"
+        let first = get("$at/updates", made.files, made.update, .Some(app.clone()), yes)
+        assert first.path == "$at/updates/$name.tar" && first.asked == "a.patch@0" && file_is(first.path, made.tar)
+        assert names_at("$at/updates")? == "$name.patch.part.lock $name.tar"
+        // Again: it's there already.
+        let again = get("$at/updates", made.files, made.update, .Some(app.clone()), yes)
+        assert again.path == first.path && again.asked == ""
+        let _ = app.install(first.path)?
+        assert version_at(app.root) == "2.0.0"
+    }
+}
+
+test "without a patch that works it downloads the whole app" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let app = package("$at/apps", "App", "App", "1.0.0")?
+        let made = shop(at, app)?
+        let whole = made.files.get_cloned("$HOST/a.tar.gz") ?? []
+        let changed = package("$at/changed", "App", "App", "1.0.0")?
+        put("${changed.root}/version", b"1.0.0 with a change")?
+        let bad = made.files.get_cloned("$HOST/a.patch") ?? []
+        bad[bad.len() / 2] = bad[bad.len() / 2] ^ 1
+        let tampered = made.files.clone()
+        tampered.insert("$HOST/a.patch", bad)
+        // A patch with a hash of its own that makes something else than the manifest says.
+        let base = base_archive(app.root)?
+        let other = make_patch(base, b"another app")
+        let wrong = made.update.clone()
+        wrong.delta = .Some(Delta { from: "1.0.0", base: sha256(base), url: "$HOST/a.patch", sha256: sha256(other), size: other.len(), result: sha256(made.tar) })
+        let served = made.files.clone()
+        served.insert("$HOST/a.patch", other)
+        let missing = made.files.clone()
+        let _ = missing.remove("$HOST/a.patch")
+        let cases: Vec<(Option<Installation>, std.Map<str, Vec<u8>>, Available, str)> = [
+            (.None, made.files.clone(), made.update.clone(), "a.tar.gz@0"),
+            // Not even asked for: the installed app isn't what the patch is for.
+            (.Some(changed), made.files.clone(), made.update.clone(), "a.tar.gz@0"),
+            (.Some(app.clone()), tampered, made.update.clone(), "a.patch@0 a.tar.gz@0"),
+            (.Some(app.clone()), served, wrong, "a.patch@0 a.tar.gz@0"),
+            (.Some(app.clone()), missing, made.update.clone(), "a.patch@0 a.tar.gz@0"),
+        ]
+        for i in 0..cases.len() {
+            let (installed, files, update, want) = cases[i].clone()
+            let into = "$at/updates$i"
+            let got = get(into, files, update, installed, yes)
+            assert got.asked == want && got.path == "$into/download-${sha256(whole)}" && file_is(got.path, whole)
+            assert !names_at(into)?.contains(".tar") && !names_at(into)?.contains(".patch ")
+        }
+    }
+}
+
+test "a download that isn't what the manifest says is never there" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let app = package("$at/apps", "App", "App", "1.0.0")?
+        let made = shop(at, app)?
+        let whole = made.files.get_cloned("$HOST/a.tar.gz") ?? []
+        let flipped = whole.clone()
+        flipped[100] = flipped[100] ^ 1
+        let longer = whole.clone()
+        longer.push(0)
+        let bad: Vec<Vec<u8>> = [flipped, longer, whole.view_of()[..whole.len() - 1].to_vec(), []]
+        for bytes in bad {
+            let files: std.Map<str, Vec<u8>> = std.Map.new()
+            files.insert("$HOST/a.tar.gz", bytes.clone())
+            let got = get("$at/updates", files, made.update, .None, yes)
+            assert got.path == "" && got.why != "" && !is_there("$at/updates/download-${sha256(whole)}")
+        }
+    }
+}
+
+test "a page and a bad hash are not downloaded" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let files: std.Map<str, Vec<u8>> = std.Map.new()
+        files.insert("$HOST/a", b"x")
+        let hashes: Vec<Option<str>> = [.None, .Some(""), .Some("../../x"), .Some("$SOME_HASH/../x")]
+        for hash in hashes {
+            let update = Available { version: "2.0.0", notes: .None, localized_notes: std.Map.new(), url: "$HOST/a", sha256: hash.clone(), size: .None, delta: .None }
+            let got = get("$at/updates", files, update, .None, yes)
+            assert got.path == "" && got.why != "" && got.asked == "" && !is_there("$at/updates")
+        }
+    }
+}
+
+test "downloads of other versions are removed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let app = package("$at/apps", "App", "App", "1.0.0")?
+        let made = shop(at, app)?
+        let whole = made.files.get_cloned("$HOST/a.tar.gz") ?? []
+        let key = "download-${sha256(whole)}"
+        for name in ["download-old", "download-old.part", "download-old.part.lock", "delta-old.tar", "prompt.json", "install-id"] { put("$at/updates/$name", b"x")? }
+        // The start of this one goes on.
+        put("$at/updates/$key.part", whole.view_of()[..100].to_vec())?
+        assert get("$at/updates", made.files, made.update, .None, yes).asked == "a.tar.gz@100"
+        assert names_at("$at/updates")? == "$key $key.part.lock install-id prompt.json"
+        remove_downloads("$at/updates")
+        assert names_at("$at/updates")? == "install-id prompt.json"
+    }
+}
+
+test "a canceled download stops, with a patch too, and goes on later" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let app = package("$at/apps", "App", "App", "1.0.0")?
+        let made = shop(at, app)?
+        let cases: Vec<(Option<Installation>, str)> = [(.Some(app), "a.patch"), (.None, "a.tar.gz")]
+        for (installed, file) in cases {
+            // No other file is asked for after the cancel.
+            let stopped = get("$at/updates", made.files, made.update, installed, { now => now.received < 50 })
+            assert stopped.why == "canceled" && stopped.asked == "$file@0"
+            let later = get("$at/updates", made.files, made.update, installed, yes)
+            assert later.path != "" && later.asked.starts_with("$file@") && !later.asked.ends_with("@0")
+        }
+    }
+}

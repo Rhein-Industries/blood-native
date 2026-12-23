@@ -1,0 +1,319 @@
+// Ported from nsh crates/nsh-core/src/runtime/updater.rs and crates/nsh-updater/src/lib.rs
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// A file to download and what it must turn out to be.
+@derive(Eq)
+pub struct Wanted {
+    pub url: str
+    /// In hex.
+    pub sha256: str
+    /// In bytes, if the manifest says.
+    pub size: Option<u64>
+}
+
+/// How a download behaves on a bad connection.
+@derive(Copy, Eq)
+pub struct Options {
+    /// Retries in a row without a new byte before it gives up.
+    pub attempts: u32 = 5
+    /// The first wait before a retry. It doubles with each one that brought nothing, up to 16 times.
+    pub backoff: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+    /// The most to download when the manifest gives no size. nsh has no such limit.
+    pub max_size: u64 = 4_294_967_296
+}
+
+/// How far a download is.
+@derive(Copy, Eq, Show)
+pub struct Progress { pub received: u64, pub total: Option<u64> }
+
+/// The most partial answers one request may be split into by a server that caps them.
+priv const MAX_SLICES: u64 = 1024
+
+/// What arrives, counted and hashed: it takes no more bytes than the manifest says, and
+/// [[Check.finish]] accepts only the manifest's size and hash.
+pub struct Check {
+    priv hash: std.crypto.Sha256
+    priv sha256: str
+    priv size: Option<u64>
+    priv limit: u64
+    pub received: u64
+}
+
+pub fn Check.new(wanted: Wanted, options: Options) -> Check {
+    Check {
+        hash: std.crypto.Sha256.new(),
+        sha256: std.text.ascii_lower_str(wanted.sha256).clone(),
+        size: wanted.size,
+        limit: wanted.size ?? options.max_size,
+        received: 0,
+    }
+}
+
+/// Counts and hashes `chunk`, and returns the bytes so far.
+pub fn Check.update(mut c: Check, chunk: [u8]) -> u64 fails { Error } {
+    if chunk.len() > c.limit - c.received {
+        let source: str = if c.size is .None { "allowed" } else { "the manifest says" }
+        fail Error.Download { why: "more than the ${c.limit} bytes $source" }
+    }
+    c.hash.update(chunk)
+    c.received += chunk.len()
+    c.received
+}
+
+/// Fails unless what arrived is exactly what the manifest says.
+pub fn Check.finish(c: Check) fails { Error } {
+    if c.size is .Some(size) && size != c.received {
+        fail Error.Download { why: "${c.received} bytes, the manifest says $size" }
+    }
+    let digest: [u8; 32] = [0; 32]
+    c.hash.finish_into(mut digest)
+    let actual = std.enc.hex_32(digest)
+    if actual != c.sha256 { fail Error.Download { why: "SHA-256 $actual, the manifest says ${c.sha256}" } }
+}
+
+/// Downloads `wanted` to `dest`, resuming what an earlier run left in `dest.part`. A broken
+/// connection is retried. `dest` only ever appears complete and with the manifest's hash, and a
+/// `dest` that is already right is used without a request.
+///
+/// `report` gets the progress, also while it waits to try again. If it answers `false` the
+/// download fails with `Error.Canceled`, and the part stays for the next time.
+pub fn fetch(
+    wanted: Wanted,
+    dest: str,
+    options: Options,
+    report: |Progress| -> bool,
+) needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let failures: u32 = 0
+    let furthest: u64 = 0
+    loop {
+        let reached: u64 = 0
+        let dropped: str = ""
+        try {
+            fetch_once(wanted, dest, options, { now =>
+                reached = std.num.max<u64>(reached, now.received)
+                report(now)
+            })?
+            return
+        } catch {
+            Dropped { why } => { dropped = why.clone() },
+            _ => ?,
+        }
+        if reached > furthest {
+            furthest = reached
+            failures = 0
+        }
+        failures += 1
+        if failures > options.attempts { fail Error.Download { why: dropped } }
+        wait(options.backoff, failures, { => report(Progress { received: furthest, total: wanted.size }) })?
+    }
+}
+
+/// Waits before retry number `retry`, asking `go_on` every 50 ms.
+priv fn wait(first: std.time.Duration, retry: u32, go_on: || -> bool) needs { std.sys.Clock } fails { Error } {
+    let doublings = std.num.min<u32>(retry - 1, 4)
+    let left = std.num.max<i64>(first.ns, 0) * (1 << doublings.to_i64())
+    let beat: i64 = 50_000_000
+    while left > 0 {
+        if !go_on() { fail Error.Canceled }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min<i64>(left, beat) })
+        left -= beat
+    }
+    if !go_on() { fail Error.Canceled }
+}
+
+/// One try. Only one runs for a file at a time, also across processes, because they would write
+/// into the same part.
+priv fn fetch_once(
+    wanted: Wanted,
+    dest: str,
+    options: Options,
+    report: |Progress| -> bool,
+) needs { Transport, std.sys.Fs } fails { Error, std.sys.IoError, Dropped } {
+    std.sys.Fs.with_lock("$dest.part.lock", .ExclusiveNonBlocking, { => fetch_locked(wanted, dest, options, report)? }) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail Error.Download { why: "another download of this update is in progress" },
+        _ => ?,
+    }
+}
+
+priv fn fetch_locked(
+    wanted: Wanted,
+    dest: str,
+    options: Options,
+    report: |Progress| -> bool,
+) needs { Transport, std.sys.Fs } fails { Error, std.sys.IoError, Dropped } {
+    let part = "$dest.part"
+    if std.sys.Fs.exists(dest)? {
+        let whole: Option<u64> = try check_file(wanted, dest, options)
+        if whole is .Some(received) {
+            if std.sys.Fs.exists(part)? { std.sys.Fs.remove(part)? }
+            let _ = report(Progress { received, total: .Some(received) })
+            return
+        }
+        std.sys.Fs.remove_tree(dest)?
+    }
+    fill(wanted, part, true, options, report) catch {
+        // What was kept, or the file on the server, has changed: once more, from the start.
+        Stale {} => fill(wanted, part, false, options, report) catch {
+            Stale {} => fail Error.Download { why: "the file changed while it was downloaded" },
+            _ => ?,
+        },
+        _ => ?,
+    }
+    std.sys.Fs.rename(part, dest)?
+}
+
+/// How many bytes the file at `path` has, if it's exactly what's wanted.
+priv fn check_file(wanted: Wanted, path: str, options: Options) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let c = Check.new(wanted, options)
+    let _ = hash_file(mut c, file)?
+    let received = c.received
+    c.finish()?
+    received
+}
+
+/// Takes in `file`, and says whether all of it fits.
+priv fn hash_file(mut c: Check, file: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        if std.sys.Fs.read_at(file, c.received, CHUNK, mut chunk)? == 0 { return true }
+        if (try c.update(chunk.view_of())) is .Err(_) { return false }
+    }
+}
+
+/// The bytes kept from an earlier run don't belong to the file on the server.
+@derive(Copy)
+priv struct Stale {}
+
+/// Fills `part` with what's wanted, after the bytes it already has if `resume`. A part that turned
+/// out wrong is removed; one that is only incomplete stays.
+priv fn fill(
+    wanted: Wanted,
+    part: str,
+    resume: bool,
+    options: Options,
+    report: |Progress| -> bool,
+) needs { Transport, std.sys.Fs } fails { Error, std.sys.IoError, Dropped, Stale } {
+    defer drop_empty(part)
+    let file = std.sys.Fs.open(part, .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    fill_file(wanted, file, resume, options, report)?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+/// Removes `part` if nothing got into it.
+priv fn drop_empty(part: str) needs { std.sys.Fs } {
+    if (std.sys.Fs.stat(part) catch { std.sys.IoError { .. } => return }).len == 0 { let _ = try_remove(part) }
+}
+
+priv fn fill_file(
+    wanted: Wanted,
+    file: std.os.Fd,
+    resume: bool,
+    options: Options,
+    report: |Progress| -> bool,
+) needs { Transport, std.sys.Fs } fails { Error, std.sys.IoError, Dropped, Stale } {
+    let c = Check.new(wanted, options)
+    if resume {
+        if !hash_file(mut c, file)? { restart(mut c, wanted, file, options)? }
+        // An earlier run got everything but didn't get to the rename.
+        if c.received > 0 && wanted.size == .Some(c.received) {
+            if (try c.finish()) is .Ok(_) {
+                let _ = report(Progress { received: c.received, total: wanted.size })
+                return
+            }
+            restart(mut c, wanted, file, options)?
+        }
+    } else {
+        std.sys.Fs.truncate(file, 0)?
+    }
+    let kept = c.received > 0
+    receive(mut c, mut kept, wanted, file, options, report)?
+    let right = try c.finish()
+    if right is .Err(_) { spoil(file, kept)? }
+    right?
+}
+
+/// Forgets what `file` has.
+priv fn restart(mut c: Check, wanted: Wanted, file: std.os.Fd, options: Options) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.truncate(file, 0)?
+    c = Check.new(wanted, options)
+}
+
+/// Empties `file`, which has turned out wrong. It fails with `Stale` if that may be because of what
+/// was kept, so that a download from the start is worth it.
+priv fn spoil(file: std.os.Fd, kept: bool) needs { std.sys.Fs } fails { std.sys.IoError, Stale } {
+    std.sys.Fs.truncate(file, 0)?
+    if kept { fail Stale {} }
+}
+
+/// Asks for the rest of the file until it's all there, more than once if the server gives it in
+/// slices. `kept` says whether bytes from before are part of it.
+priv fn receive(
+    mut c: Check,
+    mut kept: bool,
+    wanted: Wanted,
+    file: std.os.Fd,
+    options: Options,
+    report: |Progress| -> bool,
+) needs { Transport, std.sys.Fs } fails { Error, std.sys.IoError, Dropped, Stale } {
+    for _slice in 0..MAX_SLICES {
+        let offset = c.received
+        let reply = Transport.open(wanted.url, offset) catch {
+            Unreachable { why, again: true } => fail Dropped { why: why.clone() },
+            Unreachable { why, .. } => fail Error.Download { why: why.clone() },
+        }
+        receive_body(mut c, mut kept, reply, wanted, file, options, report)?
+        let whole = wanted.size ?? reply.total ?? c.received
+        if reply.status != 206 || c.received == offset || c.received >= whole { return }
+    }
+}
+
+/// Appends the body of `reply` to `file` and ends the request.
+priv fn receive_body(
+    mut c: Check,
+    mut kept: bool,
+    reply: Reply,
+    wanted: Wanted,
+    file: std.os.Fd,
+    options: Options,
+    report: |Progress| -> bool,
+) needs { Transport, std.sys.Fs } fails { Error, std.sys.IoError, Dropped, Stale } {
+    defer Transport.close(reply.body)
+    let total = if wanted.size is .Some(_) { wanted.size } else { reply.total }
+    match reply.status {
+        // The server took no notice of the range, or there was none.
+        200 => if c.received > 0 {
+            restart(mut c, wanted, file, options)?
+            kept = false
+        },
+        206 => {
+            if reply.start != c.received { fail Dropped { why: "the body starts at byte ${reply.start}, not ${c.received}" } }
+            if c.received > 0 && !report(Progress { received: c.received, total }) { fail Error.Canceled }
+        },
+        // Nothing after what's there: all of it, if its hash is right.
+        416 if c.received > 0 => return,
+        code if code == 408 || code == 429 || code >= 500 => fail Dropped { why: "HTTP ${reply.status}" },
+        _ => fail Error.Download { why: "HTTP ${reply.status}" },
+    }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let more = Transport.read(reply.body, mut chunk) catch { Unreachable { why, .. } => fail Dropped { why: why.clone() } }
+        if more == 0 { break }
+        let at = c.received
+        let fits = try c.update(chunk.view_of())
+        if fits is .Err(_) { spoil(file, kept)? }
+        let received = fits?
+        let _ = std.sys.Fs.write_at(file, at, chunk.view_of())?
+        if !report(Progress { received, total }) { fail Error.Canceled }
+    }
+    if c.received == 0 { fail Dropped { why: "empty response" } }
+    // A body cut short: the rest can still come.
+    if reply.status == 200 && reply.total is .Some(all) && c.received < all {
+        fail Dropped { why: "the body ended at byte ${c.received} of $all" }
+    }
+}

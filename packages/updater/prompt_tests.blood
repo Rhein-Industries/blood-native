@@ -1,0 +1,144 @@
+// Ported from nsh crates/nsh-base/src/updater_prompt.rs and
+// crates/nsh-core/src/runtime/updater/prompt.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+priv fn test_prompt(can_install: bool, notes: Option<str>) -> Prompt {
+    Prompt { app: "Demo", current: "1.0.0", version: "1.2.0", notes: notes.clone(), can_install }
+}
+
+priv fn texts(p: Prompt) -> str { std.text.join(p.buttons().map({ button => button.text.clone() }), ", ") }
+
+priv fn at(received: u64, total: Option<u64>) -> Progress { Progress { received, total } }
+
+test "the prompt asks, downloads, and installs when the user says" {
+    let p = test_prompt(true, .Some("# New\n\n- faster"))
+    assert p.title() == "A new version of Demo is available"
+    assert p.subtitle() == "Demo 1.2.0 is now available\u{2014}you have 1.0.0. Would you like to download it now?"
+    assert texts(p) == "Skip This Version, Remind Me Later, Install Update" && p.status() == ""
+    assert p.checkbox() == .Some("Automatically download and install updates in the future")
+
+    assert p.press(.Install) == .Download
+    // A statement now, and no choice about later.
+    assert p.subtitle() == "Demo 1.2.0 is now available\u{2014}you have 1.0.0." && p.checkbox() is .None
+    assert texts(p) == "Cancel" && p.status() == "Downloading update\u{2026}" && p.percent() is .None && p.amount() == "0.0 MB"
+    p.progress(at(3_200_000, .Some(18_400_000)))
+    assert p.amount() == "3.2 MB of 18.4 MB"
+    p.progress(at(4_600_000, .Some(18_400_000)))
+    assert p.percent() == .Some(25.0)
+    p.progress(at(512_000, .None))
+    assert p.amount() == "0.5 MB" && p.percent() is .None
+
+    p.done(.None)
+    assert p.stage is .Ready && texts(p) == "Install on Quit, Install and Relaunch" && p.status() == "Ready to install"
+    // Late news of the download.
+    p.progress(at(1, .None))
+    assert p.stage is .Ready && p.amount() == ""
+
+    let later = p.clone()
+    assert p.press(.Relaunch) == .InstallAndRelaunch
+    assert p.status() == "Installing update\u{2026}" && !p.enabled()
+    // Twice does it once.
+    assert p.press(.Relaunch) == .Nothing && p.press(.OnQuit) == .Nothing
+    p.done(.Some("no space"))
+    assert p.status() == "The update failed: no space" && texts(p) == "Close" && !p.closed
+    assert p.press(.Close) == .Nothing && p.closed
+
+    assert later.press(.OnQuit) == .InstallOnQuit && !later.closed
+    later.done(.None)
+    assert later.closed
+}
+
+test "every way out of the prompt closes it" {
+    let skipped = test_prompt(true, .None)
+    assert skipped.press(.Skip) == .Skip && skipped.closed
+    // A closed prompt takes nothing more.
+    assert skipped.press(.Install) == .Nothing && skipped.stage is .Ask
+    let later = test_prompt(true, .None)
+    assert later.press(.Later) == .Nothing && later.closed
+    let canceled = test_prompt(true, .None)
+    let _ = canceled.press(.Install)
+    assert canceled.press(.Cancel) == .StopDownload && canceled.closed
+    let failed = test_prompt(true, .None)
+    let _ = failed.press(.Install)
+    failed.done(.Some("HTTP 404"))
+    assert failed.status() == "The update failed: HTTP 404"
+    // Without the means to install, a page opens.
+    let page = test_prompt(false, .None)
+    assert page.checkbox() is .None && page.press(.Install) == .OpenPage && page.closed
+    // Buttons of another stage do nothing.
+    let asking = test_prompt(true, .None)
+    for press in [Press.Cancel, Press.OnQuit, Press.Relaunch, Press.Close] { assert asking.press(press) == .Nothing }
+    asking.done(.None)
+    assert asking.stage is .Ask && !asking.closed
+}
+
+test "the window is high for its notes only if there are some" {
+    let with = test_prompt(true, .Some("- faster"))
+    assert with.window() == PromptWindow { title: "Software Update", width: 560.0, height: 540.0, fit_height: false }
+    assert test_prompt(true, .None).window().fit_height
+    for blank in ["", " \n\t"] {
+        let without = test_prompt(true, .Some(blank.clone()))
+        assert without.shown_notes() is .None && without.window().fit_height && without.window().height == 200.0
+    }
+}
+
+test "amounts round to a tenth of a megabyte" {
+    for (bytes, text) in [(0u64, "0.0 MB"), (49_999, "0.0 MB"), (50_000, "0.1 MB"), (999_999, "1.0 MB"), (1_949_999, "1.9 MB"), (123_456_789, "123.5 MB")] {
+        assert megabytes(bytes) == text
+    }
+    // A server that sends more than it said, and one that said nothing.
+    let p = test_prompt(true, .None)
+    let _ = p.press(.Install)
+    p.progress(at(20, .Some(10)))
+    assert p.percent() == .Some(100.0)
+    p.progress(at(20, .Some(0)))
+    assert p.percent() is .None
+}
+
+test "an alert asks where there is no window" {
+    let asked = test_prompt(true, .Some("  - faster \n")).alert()
+    assert asked.title == "A new version of Demo is available!"
+    assert asked.text == "Demo 1.2.0 is now available\u{2014}you have 1.0.0.\n\n- faster"
+    assert asked.buttons[0].text == "Install Update" && asked.buttons[1].press == .Skip && asked.buttons[2].press == .Later
+    let page = test_prompt(false, .None).alert()
+    assert page.text.ends_with("you have 1.0.0.") && page.buttons[0].text == "Update"
+    // Long notes are cut between characters.
+    let long = std.text.repeat("\u{e9}", 601)
+    let cut = test_prompt(true, .Some(long)).alert().text
+    assert cut.ends_with("\n\n${std.text.repeat("\u{e9}", 600)}\u{2026}")
+    let whole = test_prompt(true, .Some(std.text.repeat("\u{e9}", 600))).alert().text
+    assert whole.ends_with("\u{e9}")
+    assert up_to_date_alert("Demo", "1.0.0").text == "Demo 1.0.0 is currently the newest version available."
+    assert check_failed_alert("no network").text.ends_with("try again later.\n\nno network")
+}
+
+test "a quiet check respects what the user chose" {
+    let quiet = Audience.Install { id: "x" }
+    let none = Preferences { skipped: .None }
+    let skipped = Preferences { skipped: .Some("1.2.0") }
+    let automatic = Preferences { skipped: .None, automatic: true }
+    assert none.next("1.2.0", true, quiet) == .Ask
+    assert skipped.next("1.2.0", true, quiet) == .Nothing && skipped.next("1.3.0", true, quiet) == .Ask
+    assert automatic.next("1.2.0", true, quiet) == .InstallOnQuit && automatic.next("1.2.0", false, quiet) == .Ask
+    // Who asks is answered.
+    for p in [none, skipped, automatic] { assert p.next("1.2.0", true, .Everyone) == .Ask }
+    let both = Preferences { skipped: .Some("1.2.0"), automatic: true }
+    assert both.next("1.2.0", true, quiet) == .Nothing
+}
+
+test "the choices survive a restart, and a broken file is as none" {
+    provide { std.sys.MemFs() } {
+        let none = Preferences { skipped: .None }
+        assert load_preferences("/data") == none
+        let p = load_preferences("/data")
+        p.skip("1.2.0")
+        p.automatic = true
+        p.save("/data")?
+        assert load_preferences("/data") == p
+        assert std.sys.Fs.read_text("/data/updates/prompt.json")? == "{\"skipped\":\"1.2.0\",\"automatic\":true}"
+        put("/data/updates/prompt.json", b"{\"automatic\":true}")?
+        assert load_preferences("/data").automatic
+        put("/data/updates/prompt.json", b"{\"automatic\":")?
+        assert load_preferences("/data") == none
+    }
+}

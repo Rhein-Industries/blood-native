@@ -1,0 +1,180 @@
+// Ported from nsh crates/nsh-updater/src/install.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// The most an archive may unpack to, in all.
+priv const MAX_UNPACKED: u64 = 17_179_869_184
+
+/// Unpacks the `.tar.gz`, `.tar` or `.zip` at `archive` into the empty directory `into`.
+///
+/// An entry or link that leaves its place fails the whole archive, and nothing is written outside
+/// `into`. Of the modes only the executable bit is kept, so nothing arrives setuid or writable by
+/// others. AppleDouble files (`._<name>`), which macOS's `tar` adds, are left out: beside the app
+/// they are a second entry, in it they break its signature.
+priv fn unpack(archive: str, into: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let file = std.sys.Fs.open(archive, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, 0, 512, mut head)?
+    let start = head.view_of()
+    if std.bytes.starts_with(start, [0x1f, 0x8b]) { return unpack_tar(file, true, into)? }
+    if start.len() > 262 && start[257..262] == b"ustar" { return unpack_tar(file, false, into)? }
+    if std.bytes.starts_with(start, b"PK") { return unpack_zip(std.sys.Fs.read(archive)?, into)? }
+    fail Error.Install { why: "not a .tar.gz, .tar or .zip" }
+}
+
+priv fn cannot_unpack(why: str) -> Error { Error.Install { why: "unpack: $why" } }
+
+/// Links, made after everything else so that no entry is written through one.
+priv struct Link { path: str, target: str }
+
+priv fn make_links(links: Vec<Link>, into: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    for link in links { if !stays_inside(link.path, link.target) { fail cannot_unpack("the link ${link.path} leaves the app") } }
+    for link in links {
+        make_parent(into, link.path)?
+        std.sys.Fs.symlink(link.target, "$into/${link.path}")?
+    }
+}
+
+/// Whether `target`, from the link at `path`, stays under the first directory of `path`. That is
+/// where the app is, and the only thing that moves to its place. A `..` after a name is refused,
+/// because the name may be a link to somewhere else.
+priv fn stays_inside(path: str, target: str) -> bool {
+    if target == "" || target.starts_with("/") || target.contains("\\") { return false }
+    let depth = std.text.split(path, "/").len() - 1
+    let named = false
+    for part in std.text.split(target, "/") {
+        if part == ".." {
+            if named || depth <= 1 { return false }
+            depth -= 1
+        } else if part != "." && part != "" {
+            named = true
+        }
+    }
+    depth >= 1
+}
+
+priv fn is_apple_double(path: str) -> bool { (std.path.file_name(path) ?? "").starts_with("._") }
+
+priv fn make_parent(into: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slash = path.rfind("/") catch { std.NotFound {} => return }
+    std.sys.Fs.make_dir_all("$into/${path[..slash]}")?
+}
+
+/// A new file for `path`. It fails if there is anything at that place.
+priv fn new_file(into: str, path: str, executable: bool) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_parent(into, path)?
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$into/$path"), .CreateNew, if executable { 0o755 } else { 0o644 })?
+}
+
+/// Where a tar reader's bytes come from.
+priv struct Archive { gzip: bool, decoder: std.compress.gzip.Decoder, at: u64, over: bool }
+
+/// Gives `reader` the next bytes of `file`.
+priv fn more(mut src: Archive, file: std.os.Fd, mut reader: tar.Reader) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count = std.sys.Fs.read_at(file, src.at, CHUNK, mut chunk)?
+    src.at += count
+    src.over = count == 0
+    if src.gzip {
+        let plain: Vec<u8> = []
+        if src.over {
+            let _ = src.decoder.finish(mut plain) catch { e => fail cannot_unpack("$e") }
+        } else {
+            let _ = src.decoder.push_bounded(chunk.view_of(), 0, mut plain) catch { e => fail cannot_unpack("$e") }
+        }
+        reader.push(plain)
+    } else {
+        reader.push(chunk.view_of())
+    }
+    if src.over { reader.finish() }
+}
+
+priv fn unpack_tar(file: std.os.Fd, gzip: bool, into: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_UNPACKED })
+    let src = Archive { gzip, decoder: move decoder, at: 0, over: false }
+    // Refuses paths and links that leave the archive, one path twice, and entries under a link.
+    let reader = tar.Reader.with_options(tar.Options { fold_ascii_case: !(std.os.target() is .Linux), ..tar.Options.extract() })
+    let links: Vec<Link> = []
+    loop {
+        match reader.next() catch { e => fail cannot_unpack("$e") } {
+            .NeedMore => more(mut src, file, mut reader)?,
+            .Entry { header } => {
+                if is_apple_double(header.path) { continue }
+                match header.kind {
+                    .Directory => std.sys.Fs.make_dir_all("$into/${header.path}")?,
+                    .Symlink => links.push(Link { path: header.path.clone(), target: header.link.clone() }),
+                    .Hardlink => {
+                        make_parent(into, header.path)?
+                        std.sys.Fs.link_os(std.path.OsPath.from_str("$into/${header.link}"), std.path.OsPath.from_str("$into/${header.path}"))?
+                    },
+                    .Regular => {
+                        let out = new_file(into, header.path, header.mode & 0o111 != 0)?
+                        defer std.sys.Fs.close_quiet(move out)
+                        copy_entry(mut reader, mut src, file, out)?
+                    },
+                }
+            },
+            // What is left of an entry that isn't wanted.
+            .Data { .. } | .EntryEnd => {},
+            .End => break,
+        }
+    }
+    // Up to the last byte: a file cut short at its end, or with something after it, is no archive.
+    while !src.over { more(mut src, file, mut reader)? }
+    reader.expect_end() catch { e => fail cannot_unpack("$e") }
+    make_links(links, into)?
+}
+
+/// Writes the entry `reader` is in to `out`.
+priv fn copy_entry(mut reader: tar.Reader, mut src: Archive, file: std.os.Fd, out: std.os.Fd) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    loop {
+        match reader.next() catch { e => fail cannot_unpack("$e") } {
+            .NeedMore => more(mut src, file, mut reader)?,
+            .Data { at, len } => std.sys.Fs.write_all(out, reader.buffer()[at..at + len])?,
+            .EntryEnd => return,
+            .Entry { .. } | .End => fail cannot_unpack("an entry without an end"),
+        }
+    }
+}
+
+priv fn unpack_zip(bytes: [u8], into: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let options = zip.Options {
+        max_entries: 1_000_000,
+        max_archive_bytes: MAX_UNPACKED,
+        max_entry_bytes: MAX_UNPACKED,
+        max_inflated_bytes: MAX_UNPACKED,
+        max_inflate_bytes: MAX_UNPACKED,
+    }
+    let archive = zip.Archive.from_bytes_with(bytes, options) catch { e => fail cannot_unpack("$e") }
+    // All names first, because the zip reader takes any.
+    for entry in archive.entries() { if !is_plain_path(entry.path) { fail cannot_unpack("the entry ${entry.path} leaves its place") } }
+    let links: Vec<Link> = []
+    for i in 0..archive.entries().len() {
+        let path = archive.entries()[i].path.clone()
+        if is_apple_double(path) { continue }
+        if path.ends_with("/") { std.sys.Fs.make_dir_all("$into/${path[..path.len() - 1]}")?; continue }
+        let data = archive.bytes_at(i, options) catch { e => fail cannot_unpack("$e") }
+        // The Unix mode is in the high half.
+        let mode = archive.entries()[i].external_attrs >> 16
+        if mode & 0o170_000 == 0o120_000 {
+            let target = std.text.from_utf8_slice(data) catch { _ => fail cannot_unpack("the link $path is not UTF-8") }
+            links.push(Link { path: path.clone(), target: target.clone() })
+            continue
+        }
+        let out = new_file(into, path, mode & 0o111 != 0)?
+        defer std.sys.Fs.close_quiet(move out)
+        std.sys.Fs.write_all(out, data)?
+    }
+    make_links(links, into)?
+}
+
+/// Whether `path` names a place under where it's unpacked, on any system: relative, with no `..`,
+/// empty part, backslash or drive.
+priv fn is_plain_path(path: str) -> bool {
+    let name = if path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() }
+    if name.contains("\\") || name.contains("\0") { return false }
+    for part in std.text.split(name, "/") {
+        if part == "" || part == "." || part == ".." || (part.len() > 1 && part.byte(1) == ':') { return false }
+    }
+    true
+}

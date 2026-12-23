@@ -1,0 +1,120 @@
+// Ported from nsh crates/nsh-updater/src/install.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// The name of the packaged [[Config]]: an asset of the app, so it's beside the program on Linux
+/// and in `Contents/Resources` on macOS.
+pub const CONFIG: str = "updater.json"
+
+/// Starts the name of everything an update leaves next to the app or in it.
+priv const STAGING: str = ".nsh-updater-"
+/// The old app or a part of it, before it's removed: `<OLD><pid>-<name>`.
+priv const OLD: str = ".nsh-updater-old-"
+/// An update waiting to replace the app: `<STAGED><pid>.<number>-<name of the app>`.
+priv const STAGED: str = ".nsh-updater-staged-"
+
+/// The app on disk, as an update replaces it: a directory with the program in it, a macOS `.app`, or
+/// one file such as an AppImage.
+@derive(Eq, Show)
+pub struct Installation {
+    /// What is replaced.
+    pub root: str
+    /// The program, relative to `root`. Empty when `root` is the program.
+    pub executable: str
+}
+
+/// The running app, if it's the package `config` (the bytes of its [[CONFIG]]) came from. Anything
+/// else has no installation: a build run from its project, or an app inside another one.
+pub fn Installation.current(config: [u8]) -> Option<Installation> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let program = program_path() catch { std.sys.IoError { .. } => return .None }
+    // In an AppImage the program runs from where the image is mounted.
+    let image = std.sys.Env.var("APPIMAGE") ?? ""
+    let mounted = std.sys.Env.var("APPDIR") ?? ""
+    if image != "" && mounted != "" && program.starts_with("$mounted/") {
+        let inside = Installation.of(program, config)
+        return if inside is .Some(_) { .Some(Installation.file(image)) } else { .None }
+    }
+    Installation.of(program, config)
+}
+
+/// The app whose program is at `program`, if it's the package `config` came from.
+pub fn Installation.of(program: str, config: [u8]) -> Option<Installation> needs { std.sys.Fs } {
+    let slash = program.rfind("/") catch { std.NotFound {} => return .None }
+    let folder = program[..slash].clone()
+    let bundled = "/Contents/MacOS"
+    let (root, held) = if folder.ends_with(".app$bundled") {
+        let root = folder[..folder.len() - bundled.len()].clone()
+        (root.clone(), "$root/Contents/Resources/$CONFIG")
+    } else {
+        (folder.clone(), "$folder/$CONFIG")
+    }
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(held)
+    if bytes is .Some(have) && have.view_of() == config { Installation.directory(root, program) } else { .None }
+}
+
+/// A directory replaced as a whole. `None` when `program` isn't in `root`.
+pub fn Installation.directory(root: str, program: str) -> Option<Installation> {
+    if !program.starts_with("$root/") || !is_plain_path(program[root.len() + 1..].clone()) { return .None }
+    .Some(Installation { root: root.clone(), executable: program[root.len() + 1..].clone() })
+}
+
+/// A program that is one file, such as an AppImage.
+pub fn Installation.file(path: str) -> Installation { Installation { root: path.clone(), executable: "" } }
+
+/// Whether the user can replace the app: not where only the system writes. If not, send the user to
+/// the download.
+pub fn Installation.can_install(app: Installation) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !can_make_in(parent_of(app)) { return false }
+    !is_bundle(app) || can_make_in(app.root)
+}
+
+priv fn can_make_in(dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let probe = "$dir/${STAGING}probe-${std.sys.Process.pid()}"
+    if (try std.sys.Fs.create_dir_mode(probe, 0o700)) is .Err(e) && !(e.kind is .Exists) { return false }
+    (try std.sys.Fs.remove_tree(probe)) is .Ok(_)
+}
+
+/// Removes what earlier updates of this app couldn't: the old version if it was in use, and updates
+/// that were prepared by a process that is gone. Call it when the app starts.
+pub fn Installation.remove_leftovers(app: Installation) needs { std.sys.Fs, std.sys.Process } {
+    let name = name_of(app)
+    for entry in std.sys.Fs.list(parent_of(app)) ?? [] {
+        if is_abandoned(entry.name, name) { let _ = try_remove("${parent_of(app)}/${entry.name}") }
+    }
+    if !is_bundle(app) { return }
+    for entry in std.sys.Fs.list(app.root) ?? [] {
+        if entry.name.starts_with(OLD) && is_abandoned(entry.name, "") { let _ = try_remove("${app.root}/${entry.name}") }
+    }
+}
+
+/// Whether `name` is what an update of `app` left whose process has ended. With an empty `app`, of
+/// anything.
+priv fn is_abandoned(name: str, app: str) -> bool needs { std.sys.Process } {
+    let rest = if name.starts_with(STAGED) { name[STAGED.len()..].clone() } else if name.starts_with(OLD) { name[OLD.len()..].clone() } else { return false }
+    let dash = rest.find("-") catch { std.NotFound {} => return false }
+    if app != "" && rest[dash + 1..] != app { return false }
+    let owner = rest[..dash].clone()
+    let dot = owner.find(".") ?? owner.len()
+    let pid: Option<u64> = try std.text.parse_u64(owner[..dot])
+    let number: Option<u64> = if dot == owner.len() { .Some(0) } else { try std.text.parse_u64(owner[dot + 1..]) }
+    pid is .Some(id) && number is .Some(_) && is_gone(id)
+}
+
+/// Whether process `pid` has certainly ended. One that can't be asked about hasn't.
+priv fn is_gone(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 || pid > 0x7fff_ffff || pid == std.sys.Process.pid().to_u64() { return false }
+    (try std.sys.Process.kill(pid, 0)) is .Err(e) && e.code == std.os.ESRCH
+}
+
+/// Where the app is: a new one is unpacked there, because a rename needs the same volume.
+priv fn parent_of(app: Installation) -> str {
+    let slash = app.root.rfind("/") catch { std.NotFound {} => return "." }
+    if slash == 0 { "/" } else { app.root[..slash].clone() }
+}
+
+priv fn name_of(app: Installation) -> str {
+    let slash = app.root.rfind("/") catch { std.NotFound {} => return app.root.clone() }
+    app.root[slash + 1..].clone()
+}
+
+/// Whether it's a macOS app. The name alone doesn't say so: `com.example.app` is a good id too.
+priv fn is_bundle(app: Installation) -> bool { app.root.ends_with(".app") && app.executable.starts_with("Contents/MacOS/") }

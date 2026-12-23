@@ -1,0 +1,379 @@
+// Ported from nsh crates/nsh-core/src/scroll.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What moves a scroll view by itself, frame by frame, and what the app asks of it.
+namespace scrolling
+
+/// Below this speed a release does not glide...
+priv const GLIDE_MIN: f64 = 0.05
+/// ...and below this one a glide stops.
+priv const GLIDE_STOP: f64 = 0.01
+/// A mouse wheel says nothing when it ends: it has after this long without a notch.
+priv const WHEEL_IDLE: f64 = 150.0
+/// The speed a mouse wheel snaps with, enough to move on to the next snap point.
+priv const WHEEL_SNAP: f64 = 0.6
+
+/// When to call `State.frame` next.
+@derive(Copy, Eq) pub enum Wake {
+    /// Nothing moves until the next input.
+    Never
+    /// On the next frame of the screen.
+    Frame
+    /// At this time. Nothing changes before.
+    At(f64)
+}
+
+// Events.
+
+/// Queues the offset if it changed since it was last reported.
+priv fn report(mut s: State) {
+    if !s.unreported { return }
+    s.unreported = false
+    if s.zoom != s.reported_zoom {
+        s.reported_zoom = s.zoom
+        s.events.push(.Zoomed(s.zoom))
+    }
+    s.events.push(.Scrolled(s.reported()))
+}
+
+priv fn note(mut s: State, move e: Event) {
+    report(mut s)
+    s.events.push(move e)
+}
+
+/// The events since this was last called, in order. Call it after input and after each frame.
+pub fn State.take_events(mut s: State) -> Vec<Event> {
+    report(mut s)
+    std.mem.take(mut s.events)
+}
+
+// Moving.
+
+/// Stops the spinner once the content is back below it.
+priv fn end_dismissal(mut s: State) {
+    s.dismissing = false
+    if !s.refreshing {
+        s.spin_start = .None
+        s.spin = 0.0
+    }
+}
+
+/// Puts the offset at `to`, past the edges too, and shows the indicator.
+priv fn move_to(mut s: State, to: layout.Point, now: f64) {
+    // One bad number from a platform would stay in the offset for good.
+    if same(pos(s), to) || !to.x.is_finite() || !to.y.is_finite() { return }
+    s.x = to.x
+    s.y = to.y
+    if !s.horizontal && s.y >= 0.0 { end_dismissal(mut s) }
+    show_indicator(mut s, now)
+    s.unreported = true
+}
+
+priv fn show_indicator(mut s: State, now: f64) {
+    if !s.indicator { return }
+    s.shown = now
+    s.alpha = 1.0
+}
+
+/// Ends what moves the view because something else takes over.
+priv fn interrupt(mut s: State) {
+    let momentum = has_momentum(s)
+    s.phase = .Idle
+    if momentum { note(mut s, .MomentumEnd(s.reported())) }
+}
+
+/// Eases to `to`, held to the limits.
+priv fn animate(mut s: State, to: layout.Point, duration: f64, momentum: bool, end: bool, now: f64) {
+    let from = pos(s)
+    let target = clamped(rest(s), to)
+    if apart(from, target) < 0.5 || duration <= 0.0 {
+        s.phase = .Idle
+        move_to(mut s, target, now)
+        if momentum { note(mut s, .MomentumEnd(s.reported())) }
+        if end { note(mut s, .End(s.reported())) }
+        return
+    }
+    s.phase = .Animate { from, to: target, start: now, duration, momentum, end }
+}
+
+/// Eases to `to` along the main axis.
+priv fn animate_along(mut s: State, to: f64, duration: f64, end: bool, now: f64) {
+    let target = put(pos(s), s.horizontal, to)
+    animate(mut s, target, duration, false, end, now)
+}
+
+/// The user let go at `v`: the view bounces back, snaps, glides or rests. Snapping goes by
+/// `snap_velocity` where a mouse wheel, which has no speed of its own, gives one.
+priv fn release(mut s: State, v: layout.Point, snap_velocity: f64, now: f64) {
+    let at = pos(s)
+    let r = rest(s)
+    if overscrolled(s) {
+        animate(mut s, clamped(r, at), ANIMATION, false, true, now)
+        return
+    }
+    let main = along(v, s.horizontal)
+    let start = lead(s)
+    let dim = length_of(s.viewport, s.horizontal)
+    // Snap points are offsets of the content without its inset. Zoomed content does not snap.
+    let snap: Option<f64> = if s.behavior.zooms() { .None } else {
+        s.behavior.snap_target(
+            s.offset() - start
+            scrolling.projected(s.offset(), main, s.behavior.rate()) - start
+            if snap_velocity == 0.0 { main } else { snap_velocity }
+            dim
+            along(r.hi, s.horizontal) + dim - start
+        )
+    }
+    if snap is .Some(to) {
+        let duration = scrolling.snap_duration(to + start - s.offset(), main)
+        if duration > 0.0 { note(mut s, .MomentumStart(s.reported())) }
+        let target = put(at, s.horizontal, to + start)
+        animate(mut s, target, duration, duration > 0.0, true, now)
+        return
+    }
+    let free = has_room(v.x, at.x, r.lo.x, r.hi.x) || has_room(v.y, at.y, r.lo.y, r.hi.y)
+    if v.x.abs().max(v.y.abs()) > GLIDE_MIN && free {
+        s.phase = .Glide { velocity: v, last: now }
+        note(mut s, .MomentumStart(s.reported()))
+    } else {
+        s.phase = .Idle
+        note(mut s, .End(s.reported()))
+    }
+}
+
+priv fn has_room(v: f64, at: f64, min: f64, max: f64) -> bool { (v > 0.0 && at < max) || (v < 0.0 && at > min) }
+
+// The frame clock.
+
+/// One axis of a glide after a frame. It stops when it is slow or meets an edge.
+@derive(Copy) priv struct Slid { at: f64, velocity: f64, stopped: bool }
+
+priv fn slide(v: f64, at: f64, rate: f64, dt: f64, min: f64, max: f64) -> Slid {
+    let step = scrolling.glide(v, rate, dt)
+    let next = at + step.distance
+    let stopped = step.velocity.abs() < GLIDE_STOP || next <= min || next >= max
+    Slid { at: held(next, min, max), velocity: if stopped { 0.0 } else { step.velocity }, stopped }
+}
+
+/// Moves the view to where it is at `now`, and answers when to call this again.
+pub fn State.frame(mut s: State, now: f64) -> Wake {
+    match s.phase {
+        .Glide { velocity, last } => {
+            let r = rest(s)
+            let rate = s.behavior.rate()
+            let dt = (now - last).max(0.0)
+            let x = slide(velocity.x, s.x, rate, dt, r.lo.x, r.hi.x)
+            let y = slide(velocity.y, s.y, rate, dt, r.lo.y, r.hi.y)
+            move_to(mut s, layout.Point { x: x.at, y: y.at }, now)
+            if x.stopped && y.stopped {
+                s.phase = .Idle
+                note(mut s, .MomentumEnd(s.reported()))
+                note(mut s, .End(s.reported()))
+            } else {
+                s.phase = .Glide { velocity: layout.Point { x: x.velocity, y: y.velocity }, last: now }
+            }
+        }
+        .Animate { from, to, start, duration, momentum, end } => {
+            let t = (now - start) / duration
+            // The limits may have changed on the way.
+            move_to(mut s, mix(from, clamped(rest(s), to), scrolling.ease_out(t)), now)
+            if t >= 1.0 {
+                s.phase = .Idle
+                if momentum { note(mut s, .MomentumEnd(s.reported())) }
+                if end { note(mut s, .End(s.reported())) }
+            }
+        }
+        .Zoom { from, to, from_c, to_c, at, start } => {
+            let t = (now - start) / ANIMATION
+            let k = scrolling.ease_out(t)
+            zoom_at(mut s, if k < 1.0 { from + (to - from) * k } else { to }, mix(from_c, to_c, k), at, now)
+            if t >= 1.0 { s.phase = .Idle }
+        }
+        .Wheel { last, total, gesture, to, glide } if !gesture => {
+            if !same(pos(s), to) { move_to(mut s, glide.value(to, now), now) }
+            if now >= glide.end() && now >= last + WHEEL_IDLE {
+                // Snapping views move on in the direction of the wheel.
+                let snaps = s.behavior.snaps() || s.behavior.paging
+                s.phase = .Idle
+                release(mut s, layout.Point {}, if snaps { onward(total) } else { 0.0 }, now)
+            }
+        }
+        .Idle => if overscrolled(s) { move_to(mut s, clamped(rest(s), pos(s)), now) }
+        _ => ()
+    }
+    draw_indicator(mut s, now)
+    draw_spinner(mut s, now)
+    s.wake(now)
+}
+
+/// The velocity a wheel that scrolled `total` snaps with.
+priv fn onward(total: f64) -> f64 { if total.abs() < 1.0 { 0.0 } else if total > 0.0 { WHEEL_SNAP } else { -WHEEL_SNAP } }
+
+priv fn draw_indicator(mut s: State, now: f64) {
+    if !s.indicator { s.alpha = 0.0 }
+    // The mouse holds it, and it stays until it is let go.
+    else if s.phase is .Thumb(_) { s.shown = now }
+    else if s.alpha > 0.0 { s.alpha = scrolling.indicator_alpha(now - s.shown) }
+}
+
+/// Whether the spinner turns by itself. The app draws its own indicator, if it has one.
+priv fn spins(s: State) -> bool {
+    !s.horizontal && s.y < 0.0 && (s.refreshing || s.dismissing) && s.behavior.refresh_height.is_none()
+}
+
+/// One turn a second, counted from when it began so that a clock that ran for months stays exact.
+priv fn draw_spinner(mut s: State, now: f64) {
+    if s.phase is .Idle && s.dismissing { end_dismissal(mut s) }
+    if !spins(s) { return }
+    let start = s.spin_start ?? now
+    s.spin_start = .Some(start)
+    s.spin = (now - start).max(0.0).rem_euclid(1000.0) / 1000.0 * std.f64.TAU
+}
+
+/// When to call `frame` next. Ask after input, after `resize` or `set_behavior`, and after `frame`,
+/// which answers the same. Content that no longer reaches the offset pulls it back in that frame and
+/// not before, so that a `shift` that belongs to the same change can come first.
+pub fn State.wake(s: State, now: f64) -> Wake {
+    if spins(s) || (s.phase is .Idle && (s.dismissing || overscrolled(s))) { return .Frame }
+    let at = std.f64.INFINITY
+    match s.phase {
+        .Glide { .. } => return .Frame
+        .Animate { .. } => return .Frame
+        .Zoom { .. } => return .Frame
+        .Wheel { last, gesture, to, .. } if !gesture => {
+            if !same(pos(s), to) || now >= last + WHEEL_IDLE { return .Frame }
+            at = last + WHEEL_IDLE
+        }
+        _ => ()
+    }
+    let holding = s.phase is .Thumb(_)
+    if s.alpha > 0.0 && !holding {
+        // It holds without a frame, or following the end of a stream would draw every one.
+        if !s.indicator || now >= s.shown + INDICATOR_HOLD { return .Frame }
+        at = at.min(s.shown + INDICATOR_HOLD)
+    }
+    if at.is_finite() { .At(at) } else { .Never }
+}
+
+/// When the motion comes to its end, for a window that draws no frames: a `frame` then ends the
+/// scroll and reports it on time. `.None` while nothing runs that ends by itself.
+pub fn State.deadline(s: State, now: f64) -> Option<f64> {
+    let rate = s.behavior.rate()
+    let end = match s.phase {
+        .Glide { velocity, last } => {
+            let speed = velocity.x.abs().max(velocity.y.abs())
+            if speed < GLIDE_STOP { last } else { last + ((GLIDE_STOP / speed).ln() / rate.ln()).max(0.0) }
+        }
+        .Animate { start, duration, .. } => start + duration
+        .Zoom { start, .. } => start + ANIMATION
+        .Wheel { last, gesture, glide, .. } if !gesture => (last + WHEEL_IDLE).max(glide.end())
+        _ => return .None
+    }
+    // A millisecond past it, so that rounding cannot leave it short.
+    .Some(end.max(now) + 1.0)
+}
+
+// What the app asks.
+
+/// The way the content goes on.
+@derive(Copy, Eq) pub enum Axis {
+    Vertical
+    Horizontal
+    /// Horizontal from right to left, as where Arabic or Hebrew is read.
+    Mirrored
+}
+
+/// Changes the axis. What moved the view along the old one stops.
+pub fn State.set_axis(mut s: State, axis: Axis) {
+    let horizontal = axis != .Vertical
+    if s.horizontal != horizontal {
+        s.phase = .Idle
+        s.pin = .None
+        s.end = .None
+    }
+    s.horizontal = horizontal
+    s.mirrored = axis == .Mirrored
+}
+
+/// Changes how the view scrolls. New zoom limits hold at once; a refresh keeps the room of the
+/// indicator now showing.
+pub fn State.set_behavior(mut s: State, move b: Behavior, now: f64) {
+    let room = b.refresh_room()
+    let moved_room = room != s.behavior.refresh_room() || b.refresh_height.is_some() != s.behavior.refresh_height.is_some()
+    s.behavior = move b
+    if !s.behavior.enabled {
+        let by_user = match s.phase { .Drag { .. } => true, .Thumb(_) => true, .Wheel { .. } => true, _ => false }
+        if by_user { s.phase = .Idle }
+    }
+    let zoom = if s.behavior.zooms() { limit_zoom(s.behavior, s.zoom, false) } else { 1.0 }
+    if zoom != s.zoom { s.zoom_to(zoom, .None, false, now) }
+    let dragging = s.phase is .Drag { .. }
+    if moved_room && !s.horizontal && s.refreshing && s.y < 0.0 && !dragging {
+        animate_along(mut s, -room, ANIMATION, false, now)
+    }
+}
+
+/// Shows the refresh spinner above the content, scrolling to it from the top, or takes it away.
+pub fn State.set_refreshing(mut s: State, on: bool, now: f64) {
+    if s.horizontal || s.refreshing == on { return }
+    s.refreshing = on
+    s.dismissing = !on && s.y < 0.0
+    if !on && !s.dismissing { end_dismissal(mut s) }
+    if s.phase is .Drag { .. } { return }
+    if on && s.y <= 0.5 { animate_along(mut s, -s.behavior.refresh_room(), ANIMATION, false, now) }
+    else if !on && s.y < 0.0 { animate_along(mut s, 0.0, ANIMATION, false, now) }
+}
+
+/// Moves the view with content that changed size above it, so that what shows stays where it is. A
+/// gesture or an eased scroll goes on from there. Not held to the content, whose size may follow.
+pub fn State.shift(mut s: State, by: layout.Point, now: f64) {
+    let d = if s.behavior.zooms() { by } else { put(layout.Point {}, s.horizontal, along(by, s.horizontal)) }
+    if d.x == 0.0 && d.y == 0.0 { return }
+    // A held indicator stays under the pointer instead: its next move goes to where it points.
+    s.phase = match s.phase {
+        .Drag { start, moved } => .Drag { start: plus(start, d), moved }
+        .Animate { from, to, start, duration, momentum, end } => .Animate { from: plus(from, d), to: plus(to, d), start, duration, momentum, end }
+        .Wheel { last, total, gesture, to, glide } => .Wheel { last, total, gesture, to: plus(to, d), glide: glide.shifted(d) }
+        _ => s.phase
+    }
+    move_to(mut s, plus(pos(s), d), now)
+}
+
+/// Scrolls to an offset as `reported` gives it, along the main axis or, zoomed, along both.
+pub fn State.scroll_to(mut s: State, to: layout.Point, animated: bool, now: f64) {
+    let i = s.behavior.content_inset
+    let target = layout.Point { x: to.x + i.left, y: to.y + i.top }
+    go(mut s, if s.behavior.zooms() { target } else { put(pos(s), s.horizontal, along(target, s.horizontal)) }, animated, now)
+}
+
+/// Goes to `offset` along the main axis, as `State.offset` counts it, at once: for a scroll bar.
+pub fn State.jump_to(mut s: State, offset: f64, now: f64) { go(mut s, put(pos(s), s.horizontal, offset), false, now) }
+
+/// Scrolls to the end and stays with it while what shows there is measured. A view that has no size
+/// yet goes there with its first `resize`.
+pub fn State.scroll_to_end(mut s: State, animated: bool, now: f64) {
+    go(mut s, put(pos(s), s.horizontal, s.limits().max), animated, now)
+    if !s.behavior.zooms() { s.pin = .Some(Pin { edge: .End, calm: false }) }
+}
+
+priv fn go(mut s: State, to: layout.Point, animated: bool, now: f64) {
+    interrupt(mut s)
+    s.pin = .None
+    let from = pos(s)
+    let target = clamped(rest(s), to)
+    if animated { animate(mut s, target, ANIMATION, false, true, now) }
+    else {
+        move_to(mut s, target, now)
+        if !same(from, target) { note(mut s, .End(s.reported())) }
+    }
+}
+
+/// Stops everything where it is, without a glide, a refresh or an event, and puts what was pulled
+/// past the limits back. For a view that leaves the screen, or a pointer that is taken away.
+pub fn State.cancel(mut s: State, now: f64) {
+    s.phase = .Idle
+    let zoom = if s.behavior.zooms() { limit_zoom(s.behavior, s.zoom, false) } else { s.zoom }
+    if zoom != s.zoom {
+        let middle = layout.Point { x: s.viewport.w / 2.0, y: s.viewport.h / 2.0 }
+        zoom_at(mut s, zoom, s.to_content(middle), middle, now)
+    } else { move_to(mut s, clamped(rest(s), pos(s)), now) }
+    end_dismissal(mut s)
+}

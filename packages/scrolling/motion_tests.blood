@@ -1,0 +1,334 @@
+// Ported from nsh crates/nsh-core/src/scroll.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace scrolling
+
+/// The events since the last call, as words.
+priv fn heard(mut s: State) -> str {
+    let out = ""
+    for e in s.take_events() {
+        if out.len() > 0 { out.push(", ") }
+        out.push(match e {
+            .Zoomed(z) => "zoom $z"
+            .Scrolled(p) => "scroll ${p.x} ${p.y}"
+            .DragStart(_) => "drag"
+            .DragEnd(_) => "drop"
+            .MomentumStart(_) => "glide"
+            .MomentumEnd(_) => "glided"
+            .End(_) => "end"
+            .Refresh => "refresh"
+        })
+    }
+    out
+}
+
+/// Runs the view from `now` until nothing moves it, as a window without frames does, and answers how
+/// many calls that took.
+priv fn finish(mut s: State, now: f64) -> u64 {
+    let t = now
+    let calls = 0
+    while s.deadline(t) is .Some(next) {
+        t = next
+        let _ = s.frame(t)
+        calls += 1
+        if calls > 20 { break }
+    }
+    calls
+}
+
+/// A view 300 by 400 over content 900 square, scrolled to `x`, `y`.
+priv fn square(x: f64, y: f64) -> State {
+    State { viewport: size(300.0, 400.0), content: size(900.0, 900.0), x, y, horizontal: true }
+}
+
+test "content that shrank pulls the offset back a frame later" {
+    let s = square(120.0, 70.0)
+    s.set_axis(.Vertical)
+    assert s.wake(0.0) == .Never
+    // The other axis keeps a place that is still there.
+    let _ = s.frame(0.0)
+    assert near_point(s.origin(), 120.0, 70.0)
+    s.content = size(300.0, 900.0)
+    s.shift(at(0.0, 25.0), 0.0)
+    assert near_point(s.origin(), 120.0, 95.0)
+    assert s.wake(0.0) == .Frame
+    let _ = s.frame(1.0)
+    assert near_point(s.origin(), 0.0, 95.0)
+    assert heard(mut s) == "scroll 0.0 95.0"
+}
+
+test "a rubber band left on the old axis springs back" {
+    let s = square(-30.0, 70.0)
+    s.set_axis(.Vertical)
+    assert s.wake(0.0) == .Frame
+    let _ = s.frame(0.0)
+    assert near_point(s.origin(), 0.0, 70.0)
+}
+
+test "a new axis ends the motion along the old one" {
+    let s = square(120.0, 70.0)
+    s.scroll_to(at(240.0, 0.0), true, 0.0)
+    // The same axis again leaves it running.
+    s.set_axis(.Horizontal)
+    let _ = s.frame(150.0)
+    assert near_point(s.origin(), 225.0, 70.0)
+    s.set_axis(.Vertical)
+    let _ = s.frame(200.0)
+    assert near_point(s.origin(), 225.0, 70.0)
+    s.scroll_to(at(0.0, 170.0), true, 200.0)
+    let _ = s.frame(500.0)
+    assert near_point(s.origin(), 225.0, 170.0)
+}
+
+test "a viewport that grew past the end pulls the offset back" {
+    let s = tall(2000.0)
+    s.y = 1500.0
+    assert s.wake(0.0) == .Never
+    s.viewport = size(300.0, 800.0)
+    assert s.wake(0.0) == .Frame
+    let _ = s.frame(16.0)
+    assert s.y == 1200.0
+    assert heard(mut s) == "scroll 0.0 1200.0"
+}
+
+test "an inset taken away pulls the offset back" {
+    let s = square(500.0, 0.0)
+    s.set_behavior(Behavior { content_inset: Insets { right: 80.0 } }, 0.0)
+    s.scroll_to(at(680.0, 0.0), false, 0.0)
+    assert s.x == 680.0
+    s.set_behavior(Behavior {}, 0.0)
+    let _ = s.frame(1.0)
+    assert s.x == 600.0
+}
+
+test "limits that change on the way bound an eased scroll" {
+    let s = tall(900.0)
+    s.scroll_to(at(0.0, 400.0), true, 0.0)
+    s.viewport = size(300.0, 800.0)
+    let _ = s.frame(300.0)
+    assert s.y == 100.0
+    // The bounce back keeps its path.
+    let b = tall(900.0)
+    b.y = -40.0
+    b.scroll_to(at(0.0, 0.0), true, 0.0)
+    let _ = b.frame(150.0)
+    assert b.y == -5.0 && b.pulled() == 5.0
+    let _ = b.frame(300.0)
+    assert b.y == 0.0
+}
+
+test "an instant scroll ends when the offset changed" {
+    let s = tall(2000.0)
+    s.scroll_to(at(0.0, 100.0), false, 0.0)
+    assert s.y == 100.0
+    assert heard(mut s) == "scroll 0.0 100.0, end"
+    s.scroll_to(at(0.0, 100.0), false, 0.0)
+    assert heard(mut s) == ""
+    s.scroll_to_end(false, 0.0)
+    assert s.y == 1500.0
+    s.scroll_to(at(0.0, 99999.0), false, 0.0)
+    assert s.y == 1500.0
+}
+
+test "an eased scroll arrives exactly and ends once" {
+    let s = tall(2000.0)
+    s.scroll_to(at(0.0, 400.3), true, 10.0)
+    assert s.is_moving() && s.goal() == 400.3
+    assert s.frame(160.0) == .Frame
+    assert near(s.y, 400.3 * 0.875)
+    let _ = s.frame(310.0)
+    assert s.y == 400.3 && !s.is_moving()
+    assert heard(mut s) == "scroll 0.0 400.3, end"
+}
+
+test "moves between two looks are reported as one" {
+    let s = tall(2000.0)
+    s.wheel(at(0.0, 10.0), 0.0)
+    s.wheel(at(0.0, 10.0), 8.0)
+    assert heard(mut s) == "scroll 0.0 20.0"
+    assert heard(mut s) == ""
+}
+
+test "content that moves takes a gesture along" {
+    let s = tall(4000.0)
+    s.y = 1000.0
+    s.drag_begin()
+    s.drag_by(at(0.0, -50.0), 0.0)
+    s.shift(at(0.0, 300.0), 0.0)
+    assert s.y == 1350.0
+    s.drag_by(at(0.0, -10.0), 0.0)
+    assert s.y == 1360.0
+    let e = tall(4000.0)
+    e.y = 1000.0
+    e.scroll_to(at(0.0, 1400.0), true, 0.0)
+    e.shift(at(0.0, 300.0), 0.0)
+    assert e.goal() == 1700.0
+    let _ = e.frame(300.0)
+    assert e.y == 1700.0
+    // Only along the axis it scrolls.
+    e.shift(at(40.0, 0.0), 400.0)
+    assert near_point(e.origin(), 0.0, 1700.0)
+}
+
+test "a glide and an eased scroll end at their deadlines" {
+    let still = tall(100_000.0)
+    assert still.deadline(0.0).is_none()
+    let g = tall(100_000.0)
+    g.drag_begin()
+    g.drag_end(at(0.0, -2.0), 0.0)
+    assert finish(mut g, 0.0) < 5
+    assert (g.y - scrolling.projected(0.0, 2.0, 0.998)).abs() < 6.0
+    assert !g.is_moving()
+    let e = tall(100_000.0)
+    e.scroll_to(at(0.0, 400.0), true, 0.0)
+    assert (e.deadline(0.0) ?? 0.0) == 301.0
+    assert finish(mut e, 0.0) == 1 && e.y == 400.0
+}
+
+test "the indicator holds without frames, then fades" {
+    let s = tall(2000.0)
+    s.shift(at(0.0, 100.0), 0.0)
+    assert s.alpha == 1.0
+    assert s.frame(100.0) == .At(700.0)
+    // Another scroll holds it again.
+    s.shift(at(0.0, 50.0), 300.0)
+    assert s.frame(300.0) == .At(1000.0)
+    // The old time comes: nothing to draw yet.
+    assert s.frame(700.0) == .At(1000.0)
+    assert s.alpha == 1.0
+    assert s.frame(1000.0) == .Frame
+    assert s.frame(1150.0) == .Frame
+    assert near(s.alpha, 0.5)
+    assert s.frame(1300.0) == .Never
+    assert s.alpha == 0.0
+}
+
+test "a view without an indicator asks for no frames" {
+    let s = tall(2000.0)
+    s.indicator = false
+    s.shift(at(0.0, 100.0), 0.0)
+    assert s.alpha == 0.0 && s.wake(0.0) == .Never
+    // Turned off while it shows, it is gone a frame later.
+    let t = tall(2000.0)
+    t.shift(at(0.0, 100.0), 0.0)
+    t.indicator = false
+    assert t.wake(0.0) == .Frame && t.frame(1.0) == .Never
+    assert t.alpha == 0.0
+}
+
+/// A view that shows its refresh spinner, 300 ms in.
+priv fn refreshed() -> State {
+    let s = tall(1000.0)
+    s.set_refreshing(true, 0.0)
+    let _ = s.frame(300.0)
+    s
+}
+
+priv fn progress(s: State) -> f64 { if s.spinner() is .Some(p) { p.progress } else { -1.0 } }
+priv fn faded(s: State) -> f64 { if s.spinner() is .Some(p) { p.alpha } else { -1.0 } }
+priv fn turned(s: State) -> f64 { if s.spinner() is .Some(p) { p.spin } else { -1.0 } }
+
+test "a refresh that ends keeps its spinner until the content is back" {
+    let s = refreshed()
+    assert s.y == -56.0
+    assert s.frame(425.0) == .Frame
+    // An eighth of a turn, from the first frame it showed.
+    let before = turned(s)
+    assert near(before, std.f64.TAU / 8.0)
+    s.set_refreshing(false, 425.0)
+    assert progress(s) == 1.0 && faded(s) == 1.0
+    assert s.frame(575.0) == .Frame
+    assert s.y < 0.0 && s.y > -56.0
+    assert progress(s) == 1.0
+    assert near(faded(s), -s.y / 56.0)
+    assert turned(s) > before
+    let _ = s.frame(725.0)
+    assert s.y == 0.0 && s.spinner().is_none()
+    // A new pull counts from nothing.
+    s.behavior.refreshable = true
+    s.y = -32.0
+    assert progress(s) == 0.5 && faded(s) == 1.0
+}
+
+test "a wheel that interrupts the way back does not strand the spinner" {
+    let s = refreshed()
+    s.set_refreshing(false, 300.0)
+    s.wheel(at(0.0, 10.0), 300.0)
+    assert s.y == -46.0
+    let _ = s.frame(450.0)
+    assert s.goal() == 0.0 && s.is_moving()
+    let _ = s.frame(600.0)
+    assert s.y < 0.0 && s.y > -46.0
+    let _ = s.frame(750.0)
+    assert s.y == 0.0 && s.spinner().is_none()
+    // Less than half a point goes at once.
+    let t = refreshed()
+    t.set_refreshing(false, 300.0)
+    t.wheel(at(0.0, 55.7), 300.0)
+    assert near(t.y, -0.3)
+    let _ = t.frame(450.0)
+    assert t.y == 0.0
+}
+
+test "a drag takes over from a refresh that ends" {
+    let s = refreshed()
+    s.behavior.refreshable = true
+    s.set_refreshing(false, 300.0)
+    s.drag_begin()
+    assert progress(s) == 56.0 / 64.0 && faded(s) == 1.0
+    s.drag_end(at(0.0, 0.0), 300.0)
+    let _ = s.frame(600.0)
+    assert s.y == 0.0
+}
+
+test "the spinner turns evenly on a clock that ran for months" {
+    let s = tall(1000.0)
+    let base = 10_000_000_000.0
+    s.set_refreshing(true, base - 300.0)
+    let _ = s.frame(base)
+    for step in 0..8 {
+        assert s.frame(base + step.to_f64() * 125.0) == .Frame
+        let .Some(p) = s.spinner() else { assert false; return }
+        assert scrolling.spokes(1.0, p.spin)[step].alpha == 1.0
+    }
+}
+
+test "a refresh keeps the room of the indicator showing now" {
+    let s = tall(1000.0)
+    s.set_behavior(Behavior { refresh_height: .Some(72.0) }, 0.0)
+    s.set_refreshing(true, 0.0)
+    let _ = s.frame(1000.0)
+    assert s.y == -72.0
+    s.set_behavior(Behavior {}, 1000.0)
+    let _ = s.frame(2000.0)
+    assert s.y == -56.0
+    s.set_behavior(Behavior {}, 2000.0)
+    assert !s.is_moving()
+}
+
+test "a refresh away from the top moves nothing" {
+    let s = tall(1000.0)
+    s.y = 200.0
+    s.set_refreshing(true, 0.0)
+    assert !s.is_moving() && s.is_refreshing()
+    s.set_refreshing(false, 0.0)
+    assert !s.is_moving() && s.y == 200.0
+}
+
+test "cancelling puts everything back within the limits" {
+    let s = tall(1000.0)
+    s.behavior.refreshable = true
+    s.drag_begin()
+    s.drag_by(at(0.0, 250.0), 0.0)
+    assert s.y < -64.0
+    let _ = s.take_events()
+    s.cancel(10.0)
+    assert s.y == 0.0 && !s.is_refreshing() && !s.is_held()
+    assert heard(mut s) == "scroll 0.0 0.0"
+}
+
+test "numbers that are none move nothing" {
+    let s = tall(1000.0)
+    s.wheel(at(0.0, std.f64.NAN), 0.0)
+    s.scroll_to(at(0.0, std.f64.NAN), false, 0.0)
+    s.shift(at(0.0, std.f64.INFINITY), 0.0)
+    assert s.y == 0.0
+}

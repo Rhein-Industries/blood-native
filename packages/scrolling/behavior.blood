@@ -1,0 +1,142 @@
+// Ported from nsh crates/nsh-core/src/mount.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Scrolling without a toolkit: where a scroll view is, how wheels, drags, keys and the app move it,
+/// and what its scroll bar looks like. Lengths are points, times are milliseconds on any clock that
+/// only goes forward, and velocities are points per millisecond unless a name says otherwise.
+namespace scrolling
+
+/// Room at the four edges, in points.
+@derive(Copy, Eq) pub struct Insets { pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0, pub left: f64 = 0.0 }
+
+pub fn Insets.all(x: f64) -> Insets { Insets { top: x, right: x, bottom: x, left: x } }
+
+/// Which point of an item snapped to meets the same point of the viewport.
+@derive(Copy, Eq) pub enum SnapAlign { Start, Center, End }
+
+/// How far the content fades out at each end of the axis.
+@derive(Copy, Eq) pub struct Fading { pub start: f64 = 0.0, pub end: f64 = 0.0 }
+
+pub fn Fading.both(length: f64) -> Fading { Fading { start: length, end: length } }
+
+/// How a scroll view scrolls.
+pub struct Behavior {
+    /// Stops at multiples of the viewport.
+    pub paging: bool = false
+    /// Stops at multiples of this length; `0` turns it off.
+    pub snap_interval: f64 = 0.0
+    /// Stops at these offsets.
+    pub snap_offsets: Vec<f64> = []
+    pub snap_align: SnapAlign = .Start
+    /// A fling moves one snap point at most.
+    pub one_step: bool = false
+    /// Velocity kept per millisecond after a fling; `0` takes the default, 0.998, or 0.99 with snapping.
+    pub deceleration: f64 = 0.0
+    /// The user can scroll it. The app always can.
+    pub enabled: bool = true
+    /// Drags go past the edges and spring back. Wheels always stop at them.
+    pub bounces: bool = true
+    /// Notches of a mouse wheel glide.
+    pub smooth_wheel: bool = false
+    /// Points one line of a mouse wheel scrolls; `0` is the platform's own.
+    pub wheel_line: f64 = 0.0
+    /// Room around the content.
+    pub content_inset: Insets = Insets {}
+    /// How far the indicator keeps from each edge of the view.
+    pub indicator_inset: Insets = Insets {}
+    pub fading: Fading = Fading {}
+    /// Goes along with the end of the content as it grows, as a chat or a log does, while the view is
+    /// within this many points of it.
+    pub follow_end: Option<f64> = .None
+    /// Eases to an end that moved by a quarter of the viewport or more at once.
+    pub follow_smoothly: bool = false
+    /// A vertical view pulled past its top asks for a refresh.
+    pub refreshable: bool = false
+    /// Height of the app's own refresh indicator; without one there is room for a spinner.
+    pub refresh_height: Option<f64> = .None
+    /// Pinching zooms the content when `max_zoom` is above `min_zoom`.
+    pub min_zoom: f64 = 1.0
+    pub max_zoom: f64 = 1.0
+    /// The user can pinch. The app can zoom without it.
+    pub pinch: bool = true
+    /// Pinching goes past the limits and springs back.
+    pub bounces_zoom: bool = true
+    /// Zoomable content smaller than the viewport is centered.
+    pub center_content: bool = false
+}
+
+/// How far past the top a released pull refreshes with a spinner.
+pub const REFRESH_PULL: f64 = 64.0
+/// The room a spinner keeps above the content while it refreshes.
+pub const REFRESH_ROOM: f64 = 56.0
+/// Slower releases settle at the nearest snap point.
+priv const SNAP_SLOW: f64 = 0.3
+
+/// Whether its limits let it zoom, scrolling both ways while zoomed in.
+pub fn Behavior.zooms(b: Behavior) -> bool { b.max_zoom > b.min_zoom }
+
+/// Whether flings end at snap points. Pages are apart: see `paging`.
+pub fn Behavior.snaps(b: Behavior) -> bool { b.snap_interval > 0.0 || b.snap_offsets.len() > 0 }
+
+/// How far past the top a released pull refreshes.
+pub fn Behavior.refresh_threshold(b: Behavior) -> f64 { b.refresh_height ?? REFRESH_PULL }
+
+/// The room kept above the content while it refreshes.
+pub fn Behavior.refresh_room(b: Behavior) -> f64 { b.refresh_height ?? REFRESH_ROOM }
+
+/// Whether a view let go at `offset`, negative past its top, is pulled far enough to refresh.
+pub fn Behavior.refreshes_at(b: Behavior, offset: f64) -> bool { offset <= -b.refresh_threshold() }
+
+/// Velocity kept per millisecond of a glide.
+pub fn Behavior.rate(b: Behavior) -> f64 {
+    if b.deceleration > 0.0 && b.deceleration < 1.0 { b.deceleration }
+    else if b.snaps() || b.paging { 0.99 }
+    else { 0.998 }
+}
+
+priv fn Behavior.snap_count(b: Behavior, viewport: f64, max: f64) -> u64 {
+    if b.snap_interval > 0.0 { ((max + b.snap_shift(viewport)) / b.snap_interval).ceil().max(0.0).to_u64() + 1 }
+    else if b.snap_offsets.len() > 0 { b.snap_offsets.len() }
+    else if b.paging { (max / viewport.max(1.0)).ceil().to_u64() + 1 }
+    else { 0 }
+}
+
+/// Moves the item at a multiple of the interval to where it aligns.
+priv fn Behavior.snap_shift(b: Behavior, viewport: f64) -> f64 {
+    match b.snap_align {
+        .Start => 0.0
+        .Center => (viewport - b.snap_interval) / 2.0
+        .End => viewport - b.snap_interval
+    }
+}
+
+priv fn Behavior.snap_point(b: Behavior, i: u64, viewport: f64, max: f64) -> f64 {
+    if b.snap_interval > 0.0 { held(i.to_f64() * b.snap_interval - b.snap_shift(viewport), 0.0, max) }
+    else if b.snap_offsets.len() > 0 { held(b.snap_offsets[i], 0.0, max) }
+    else { (i.to_f64() * viewport.max(1.0)).min(max) }
+}
+
+/// The snap point a fling ends at, or `.None` without snapping or paging. `offset` is where the drag
+/// ended and `projected` where the fling would glide to. Pages and `one_step` move one snap point;
+/// other snapping rounds `projected` in the direction of the fling.
+pub fn Behavior.snap_target(b: Behavior, offset: f64, projected: f64, velocity: f64, viewport: f64, content: f64) -> Option<f64> {
+    let max = (content - viewport).max(0.0)
+    let count = b.snap_count(viewport, max)
+    if count == 0 { return .None }
+    let step = b.one_step || (b.paging && !b.snaps())
+    // With one step the current point does not count; otherwise the projected one does.
+    let from = if step { offset } else { projected }
+    let slack = if step { 0.5 } else { -0.5 }
+    let best: Option<f64> = .None
+    for i in 0..count {
+        let p = b.snap_point(i, viewport, max)
+        let better = if velocity > SNAP_SLOW {
+            let beyond = if step { p > from + slack } else { p >= from + slack }
+            beyond && (if best is .Some(q) { p < q } else { true })
+        } else if velocity < -SNAP_SLOW {
+            let beyond = if step { p < from - slack } else { p <= from - slack }
+            beyond && (if best is .Some(q) { p > q } else { true })
+        } else if best is .Some(q) { (p - from).abs() < (q - from).abs() }
+        else { true }
+        if better { best = .Some(p) }
+    }
+    .Some(best ?? (if velocity > 0.0 { max } else { 0.0 }))
+}

@@ -1,0 +1,152 @@
+// Ported from nsh crates/nsh-core/src/input.rs and crates/nsh-platform-{linux,windows}/src (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Which of the nested views under the pointer a wheel moves, and what platforms' numbers mean.
+namespace scrolling
+
+/// Notches this far apart still go to the same view.
+priv const WHEEL_LATCH: f64 = 200.0
+/// A touchpad that reports no end has stopped after this long.
+priv const TOUCHPAD_IDLE: f64 = 150.0
+/// How much one notch zooms.
+priv const ZOOM_STEP: f64 = 1.1
+/// Points of a touchpad's scroll that zoom as much as a notch.
+pub const ZOOM_NOTCH: f64 = 48.0
+/// What a wheel of high resolution counts a whole notch as.
+pub const WHEEL_UNITS: f64 = 120.0
+
+/// A view under the pointer that takes wheels.
+@derive(Copy) pub struct Under {
+    pub id: u64
+    /// Along which axis it takes them; `.Both` for a zoomed view, or a canvas that pans.
+    pub axis: WheelAxis
+    /// Whether this wheel moves it, as `State.can_scroll` tells: false at the edge it is headed for.
+    pub can_move: bool
+}
+
+@derive(Copy, Eq) pub enum WheelAxis { Vertical, Horizontal, Both }
+
+/// Whether a wheel is mostly sideways.
+pub fn is_sideways(by: layout.Point) -> bool { by.x.abs() > by.y.abs() }
+
+/// The view a wheel moves, of those under the pointer, innermost first. A view passes a wheel on at
+/// its edges. One that scrolls along the wheel's axis comes first, so that a vertical wheel over a
+/// row scrolls the page around it; where nothing does, a row takes vertical wheels as well.
+pub fn wheel_target(under: [Under], by: layout.Point) -> Option<u64> {
+    let axis: WheelAxis = if scrolling.is_sideways(by) { .Horizontal } else { .Vertical }
+    let any = false
+    for v in under { if v.axis == axis || v.axis == .Both { any = true } }
+    for v in under {
+        if v.can_move && (!any || v.axis == axis || v.axis == .Both) { return .Some(v.id) }
+    }
+    .None
+}
+
+/// Where in a scroll a wheel event is.
+@derive(Copy, Eq) pub enum WheelStep {
+    /// A touchpad gesture began. Its first event that moves decides where all of it goes.
+    Begin
+    /// The gesture goes on, or its momentum does.
+    Continue
+    End
+    /// A notch of a mouse wheel.
+    Notch
+    /// A step of a touchpad on a platform that reports no gestures. It stays on its view whichever
+    /// way it turns.
+    Smooth
+}
+
+@derive(Copy) priv enum Latched {
+    Nothing
+    /// A gesture that has not moved yet.
+    Undecided
+    /// A gesture; `.None` when nothing could take it.
+    Gesture(Option<u64>)
+    Steps { id: u64, sideways: bool, last: f64 }
+}
+
+/// Keeps one scroll on one view: a view that comes under the pointer meanwhile does not take it over,
+/// and a view that reaches its edge does not hand the rest to the one around it. Keep one for each
+/// window.
+@derive(Copy) pub struct WheelLatch { priv state: Latched = .Nothing }
+
+/// The view this event goes to. `under` is asked only when the scroll is not on a view yet.
+pub fn WheelLatch.route(mut l: WheelLatch, step: WheelStep, by: layout.Point, under: [Under], now: f64) -> Option<u64> {
+    let moved = by.x != 0.0 || by.y != 0.0
+    let going = l.state
+    match step {
+        .Begin => l.decide(moved, by, under)
+        .Continue => match going {
+            .Gesture(view) => view
+            .Undecided => l.decide(moved, by, under)
+            // A platform that sent no beginning.
+            _ => if moved { l.decide(true, by, under) } else { .None }
+        }
+        .End => {
+            l.state = .Nothing
+            match going {
+                .Gesture(view) => view
+                .Steps { id, .. } => .Some(id)
+                _ => .None
+            }
+        }
+        .Notch => l.step(moved, false, by, under, now)
+        .Smooth => l.step(moved, true, by, under, now)
+    }
+}
+
+priv fn WheelLatch.decide(mut l: WheelLatch, moved: bool, by: layout.Point, under: [Under]) -> Option<u64> {
+    if !moved {
+        l.state = .Undecided
+        return .None
+    }
+    let view = scrolling.wheel_target(under, by)
+    l.state = .Gesture(view)
+    view
+}
+
+priv fn WheelLatch.step(mut l: WheelLatch, moved: bool, any_way: bool, by: layout.Point, under: [Under], now: f64) -> Option<u64> {
+    if !moved { return .None }
+    let sideways = scrolling.is_sideways(by)
+    if l.state is .Steps { id, sideways: was, last } {
+        if now - last < WHEEL_LATCH && (any_way || was == sideways) {
+            l.state = .Steps { id, sideways, last: now }
+            return .Some(id)
+        }
+    }
+    let view = scrolling.wheel_target(under, by)
+    l.state = if view is .Some(id) { .Steps { id, sideways, last: now } } else { .Nothing }
+    view
+}
+
+/// The view the scroll going on is on.
+pub fn WheelLatch.view(l: WheelLatch) -> Option<u64> {
+    match l.state { .Gesture(view) => view, .Steps { id, .. } => .Some(id), _ => .None }
+}
+
+/// Lets go of a view that is gone. The rest of a gesture on it goes nowhere.
+pub fn WheelLatch.forget(mut l: WheelLatch, id: u64) {
+    match l.state {
+        .Gesture(view) => if view == .Some(id) { l.state = .Gesture(.None) }
+        .Steps { id: on, .. } => if on == id { l.state = .Nothing }
+        _ => ()
+    }
+}
+
+/// How long to wait for more of a touchpad's scroll whose last step came at `last`, or `.None` when
+/// it has ended.
+pub fn touchpad_wait(last: f64, now: f64) -> Option<f64> {
+    if now - last < TOUCHPAD_IDLE { .Some((TOUCHPAD_IDLE - (now - last)).max(1.0)) } else { .None }
+}
+
+// What platforms' numbers mean.
+
+/// Points for `units` of a wheel that counts 120 a notch. The defaults are those of Windows.
+pub fn wheel_points(units: f64, lines: f64 = 3.0, line: f64 = 16.0) -> f64 { units / WHEEL_UNITS * lines * line }
+
+/// Points a notch scrolls in a viewport of this length, as GTK has it: more in a larger view.
+pub fn notch_length(viewport: f64) -> f64 { std.f64.pow(viewport.max(1.0), 2.0 / 3.0) }
+
+/// A mouse wheel turned with Shift held scrolls sideways.
+pub fn sideways(by: layout.Point) -> layout.Point { if by.x == 0.0 { layout.Point { x: by.y } } else { by } }
+
+/// How much a wheel with Control held zooms: a notch up is a step in.
+pub fn zoom_factor(notches: f64) -> f64 { std.f64.pow(ZOOM_STEP, -notches) }

@@ -5,6 +5,9 @@
 /// Keep a `SplitView` in the UI's memory. On each update set its public fields from the app, call
 /// `place`, and lay every column out at its `frame`. A column without a frame is hidden and should
 /// stay in the tree, so that it keeps its pages and its state.
+///
+/// Offsets and arrow keys go to the right, also with `rtl`, so there a divider that moves right makes
+/// its column narrower.
 namespace panes
 
 /// The width of the sidebar the app gives no width.
@@ -117,8 +120,19 @@ pub fn ColumnWidth.resolve(w: ColumnWidth, standard: f64) -> ColumnRange {
 /// The widths the user gave the columns, to store and give back to `restore`.
 @derive(Copy, Eq) pub struct SavedWidths { pub sidebar: Option<f64> = .None, pub content: Option<f64> = .None }
 
-/// A width of the user's, and the app's `ideal` at that time.
+/// A width of the user's, and the app's `ideal` at that time. It counts while the app has that one.
 @derive(Copy) priv struct Kept { ideal: Option<f64>, width: f64 }
+
+/// The width of the user's that counts for a column the app makes `w` wide.
+priv fn active(k: Option<Kept>, w: ColumnWidth) -> Option<f64> {
+    if k is .Some(x) && x.ideal == w.normalized().ideal { return .Some(x.width) }
+    .None
+}
+
+priv fn kept(width: Option<f64>, w: ColumnWidth) -> Option<Kept> {
+    if positive(width) is .Some(x) { return .Some(Kept { ideal: w.normalized().ideal, width: x }) }
+    .None
+}
 
 /// A drag of the sidebar's edge: its width at the press, and where the pointer wants it.
 @derive(Copy) priv struct Pull { from: f64, raw: f64 }
@@ -127,7 +141,11 @@ pub struct SplitView {
     /// There are three columns, with one between the sidebar and the detail.
     pub has_content: bool = false
     pub visibility: ColumnVisibility = .Automatic
-    /// A new `ideal` replaces the width the user gave the column. New limits only bound it.
+    /// The sidebar is on the right, as where text runs right to left. nsh turns the columns around too,
+    /// but there a drag of the sidebar's edge counts as if it were still on the left.
+    pub rtl: bool = false
+    /// Another `ideal` replaces the width the user gave the column, until the app goes back to the one
+    /// before. Other limits only bound it.
     pub sidebar_width: ColumnWidth = ColumnWidth {}
     pub content_width: ColumnWidth = ColumnWidth {}
     /// In a terminal, the size of a cell: a divider is one cell thick.
@@ -135,6 +153,7 @@ pub struct SplitView {
     priv size: layout.Size = layout.Size {}
     priv compact: bool = false
     priv sidebar: Option<Kept> = .None
+    priv content: Option<Kept> = .None
     priv pull: Option<Pull> = .None
     priv edge: Handle = Handle {}
     /// The content and the detail.
@@ -142,25 +161,29 @@ pub struct SplitView {
 }
 
 /// Lays the columns out in `size`. `compact` shows one of them, as `is_compact` decides. Call it
-/// after every change.
+/// after every change. A drag ends where it was when its column hides.
 pub fn SplitView.place(mut s: SplitView, size: layout.Size, compact: bool) {
     if compact || !s.shows(.Sidebar) { let _ = s.release_sidebar() }
-    if compact { let _ = s.center.release() }
-    s.size = size
+    if compact || !s.shows(.Content) { let _ = s.release_content() }
+    s.size = sane(size)
     s.compact = compact
     let r = s.content_width.resolve(CONTENT_WIDTH)
     s.center.cell = s.cell
+    s.center.rtl = s.rtl
     s.center.set_panels([
         Panel {
             id: "content"
-            size: .Some(s.content_width.normalized().ideal ?? CONTENT_WIDTH)
+            size: .Some(active(s.content, s.content_width) ?? r.initial)
             min: r.limits.min
             max: .Some(r.limits.max)
             visible: s.shows(.Content)
         }
         Panel { id: "detail" }
     ])
-    if !compact { let _ = s.center.place(layout.Size { w: (size.w - s.sidebar_now()).max(0.0), h: size.h }) }
+    if compact { return }
+    // A new width for the two ends a drag of the divider between them.
+    let ended = s.center.place(layout.Size { w: (s.size.w - s.sidebar_now()).max(0.0), h: s.size.h })
+    if ended.is_some() { s.keep_content() }
 }
 
 /// Whether `column` shows where there is room.
@@ -168,16 +191,20 @@ priv fn SplitView.shows(s: SplitView, column: Column) -> bool { s.visibility.sho
 
 priv fn SplitView.sizing(s: SplitView) -> DockSizing {
     let l = s.sidebar_width.resolve(SIDEBAR_WIDTH).limits
-    DockSizing { side: .Left, area: layout.Rect { w: s.size.w, h: s.size.h }, min: l.min, max: .Some(l.max) }
+    DockSizing { side: if s.rtl { .Right } else { .Left }, area: layout.Rect { w: s.size.w, h: s.size.h }, min: l.min, max: .Some(l.max) }
 }
 
 /// The sidebar's width as placed, and 0 while it is hidden.
 priv fn SplitView.sidebar_now(s: SplitView) -> f64 {
     if !s.shows(.Sidebar) { return 0.0 }
     if s.pull is .Some(p) { return s.sizing().dragged(p.raw) }
-    let width = s.sidebar_width.resolve(SIDEBAR_WIDTH).initial
-    if s.sidebar is .Some(k) && k.ideal == s.sidebar_width.normalized().ideal { width = k.width }
-    s.sizing().fit(width)
+    s.sizing().fit(active(s.sidebar, s.sidebar_width) ?? s.sidebar_width.resolve(SIDEBAR_WIDTH).initial)
+}
+
+/// Where the sidebar starts, and where the other columns do.
+priv fn SplitView.starts(s: SplitView) -> (f64, f64) {
+    let side = s.sidebar_now()
+    if s.rtl { (s.size.w - side, 0.0) } else { (0.0, side) }
 }
 
 /// Whether one column shows at a time.
@@ -189,30 +216,31 @@ pub fn SplitView.frame(s: SplitView, column: Column) -> Option<layout.Rect> {
         if s.visibility.compact_column(s.has_content) != column { return .None }
         return .Some(layout.Rect { w: s.size.w, h: s.size.h })
     }
-    let side = s.sidebar_now()
+    let (side, rest) = s.starts()
     if column == .Sidebar {
         if !s.shows(.Sidebar) { return .None }
         // In a terminal the divider has a cell of its own.
-        let line = if s.cell is .Some(c) { c.w } else { 0.0 }
-        return .Some(layout.Rect { w: (side - line).max(0.0), h: s.size.h })
+        let line = if s.cell is .Some(c) { c.w.min(s.sidebar_now()) } else { 0.0 }
+        return .Some(layout.Rect { x: if s.rtl { side + line } else { side }, w: s.sidebar_now() - line, h: s.size.h })
     }
     let .Some(f) = s.center.frame(if column == .Content { "content" } else { "detail" }) else { return .None }
-    .Some(layout.Rect { x: side + f.x, ..f })
+    .Some(layout.Rect { x: rest + f.x, ..f })
 }
 
 /// Where `divider` is. `.None` while there is nothing for it to resize.
 pub fn SplitView.bar(s: SplitView, divider: Divider) -> Option<Bar> {
     if s.compact { return .None }
-    let side = s.sidebar_now()
+    let (side, rest) = s.starts()
     match divider {
         .Sidebar => {
             if !s.shows(.Sidebar) { return .None }
-            .Some(Bar.hugging(.Horizontal, .Trailing, layout.Size { w: side, h: s.size.h }, s.cell))
+            let room = layout.Size { w: s.sidebar_now(), h: s.size.h }
+            .Some(Bar.hugging(.Horizontal, s.sizing().edge(), room, s.cell).offset(side, 0.0))
         }
         .Content => {
             let bars = s.center.handles()
             if bars.is_empty() { return .None }
-            .Some(bars[0].offset(side, 0.0))
+            .Some(bars[0].offset(rest, 0.0))
         }
     }
 }
@@ -231,6 +259,9 @@ pub fn SplitView.divider_at(s: SplitView, p: layout.Point, touch: bool) -> Optio
     .None
 }
 
+/// Whether a pointer has a divider.
+priv fn SplitView.is_held(s: SplitView) -> bool { s.edge.state.is_active() || s.center.handle_state(0).is_active() }
+
 /// How far the pointer has gone with `divider`.
 pub fn SplitView.divider_state(s: SplitView, divider: Divider) -> HandleState {
     match divider { .Sidebar => s.edge.state, .Content => s.center.handle_state(0) }
@@ -238,7 +269,7 @@ pub fn SplitView.divider_state(s: SplitView, divider: Divider) -> HandleState {
 
 /// The pointer is over `divider`, or over none.
 pub fn SplitView.hover(mut s: SplitView, divider: Option<Divider>) {
-    if s.edge.state.is_active() || s.center.handle_state(0).is_active() { return }
+    if s.is_held() { return }
     if divider == .Some(.Sidebar) { s.edge.enter() } else { s.edge.leave() }
     s.center.hover(if divider == .Some(.Content) { .Some(0) } else { .None })
 }
@@ -257,43 +288,62 @@ pub fn SplitView.press(mut s: SplitView, divider: Divider) -> bool {
 /// The pointer that is down on a divider is `by` to the right of where it went down. The columns
 /// follow it once they are placed again.
 pub fn SplitView.drag(mut s: SplitView, by: f64) {
-    if !by.is_finite() { return }
     s.center.drag(by)
-    if s.edge.drag(by).is_some() && s.pull is .Some(p) { s.pull = .Some(Pull { raw: p.from + by, ..p }) }
+    if s.edge.drag(by).is_some() { s.pull_by(by) }
+}
+
+priv fn SplitView.pull_by(mut s: SplitView, by: f64) {
+    if s.pull is .Some(p) { s.pull = .Some(Pull { raw: s.sizing().after(p.from, by), ..p }) }
 }
 
 /// The pointer was lifted, or the system took it away. Answers whether a column has another width.
 pub fn SplitView.release(mut s: SplitView) -> bool {
     let a = s.release_sidebar()
-    let b = s.center.release()
-    a || b.is_some()
+    let b = s.release_content()
+    a || b
 }
 
 priv fn SplitView.release_sidebar(mut s: SplitView) -> bool {
     let _ = s.edge.release(0.0)
     let .Some(p) = std.mem.take(mut s.pull) else { return false }
-    let width = s.sizing().released(p.raw) ?? p.from
     // Let go where it was pressed, the sidebar keeps what it wanted, which may be more than fits now.
-    if same(width, p.from) { return false }
-    s.sidebar = .Some(Kept { ideal: s.sidebar_width.normalized().ideal, width })
+    if same(s.sizing().dragged(p.raw), p.from) { return false }
+    s.sidebar = kept(s.sizing().released(p.raw), s.sidebar_width)
     true
 }
 
-/// Moves `divider` by `by` at once, as a whole drag. Answers whether that changed a width.
-pub fn SplitView.step(mut s: SplitView, divider: Divider, by: f64) -> bool {
-    if divider == .Content { return !s.compact && s.center.step(0, by).is_some() }
-    if s.edge.state.is_active() || !s.press(.Sidebar) { return false }
-    s.drag(by)
-    s.release()
+priv fn SplitView.release_content(mut s: SplitView) -> bool {
+    if s.center.release().is_none() { return false }
+    s.keep_content()
+    true
 }
 
-/// `key` went down while `divider` has the keyboard focus. `left` and `right` move it. Answers
-/// whether the key is the divider's, so that it should go no further.
+/// The content column got another width by a drag or a step that is over.
+priv fn SplitView.keep_content(mut s: SplitView) {
+    for p in s.center.saved() { if p.id == "content" && p.size.is_some() { s.content = kept(p.size, s.content_width) } }
+}
+
+/// Moves `divider` by `by` at once, as a whole drag. Answers whether that changed a width, which it
+/// does not while a pointer has a divider.
+pub fn SplitView.step(mut s: SplitView, divider: Divider, by: f64) -> bool {
+    if !by.is_finite() || s.is_held() || s.bar(divider).is_none() { return false }
+    if divider == .Sidebar {
+        let from = s.sidebar_now()
+        s.pull = .Some(Pull { from, raw: from })
+        s.pull_by(by)
+        return s.release_sidebar()
+    }
+    if s.center.step(0, by).is_none() { return false }
+    s.keep_content()
+    true
+}
+
+/// `key` went down, without modifiers, while `divider` has the keyboard focus. The left and right
+/// arrows move it. Answers whether the key is the divider's, so that it should go no further.
 pub fn SplitView.key(mut s: SplitView, divider: Divider, key: str) -> bool {
-    if s.divider_state(divider).is_active() || s.bar(divider).is_none() { return false }
-    let far = if s.cell is .Some(c) { c.w } else { STEP }
-    if key != "left" && key != "right" { return false }
-    let _ = s.step(divider, if key == "left" { -far } else { far })
+    if s.is_held() || s.bar(divider).is_none() { return false }
+    let .Some(by) = arrow(.Horizontal, key, s.cell) else { return false }
+    let _ = s.step(divider, by)
     true
 }
 
@@ -304,14 +354,20 @@ pub fn SplitView.reset(mut s: SplitView, divider: Divider) {
             s.pull = .None
             s.sidebar = .None
         }
-        .Content => { let _ = s.center.reset(0) }
+        .Content => {
+            // The second click's own press began a drag from the width that goes now.
+            let _ = s.center.release()
+            let _ = s.center.reset(0)
+            s.content = .None
+        }
     }
 }
 
-/// The value of `divider` for assistive technologies: the width of the column before it.
+/// The value of `divider` for assistive technologies: the width of the column it gives one to.
 pub fn SplitView.value(s: SplitView, divider: Divider) -> Option<HandleValue> {
     if s.bar(divider).is_none() { return .None }
-    if divider == .Content { return s.center.value(0) }
+    // The content is on the right of the two with `rtl`.
+    if divider == .Content { return s.center.value(if s.rtl { 1 } else { 0 }) }
     let l = s.sidebar_width.resolve(SIDEBAR_WIDTH).limits
     .Some(HandleValue { now: s.sidebar_now().round(), min: l.min, max: if l.max < MAX_SIZE { .Some(l.max) } else { .None } })
 }
@@ -325,16 +381,16 @@ pub fn SplitView.showed(mut s: SplitView, next: ColumnVisibility) -> bool {
     true
 }
 
-/// The widths the user gave the columns.
+/// The widths the user gave the columns, for the `ideal` that each has now. A drag counts once it is
+/// over.
 pub fn SplitView.saved(s: SplitView) -> SavedWidths {
-    let content: Option<f64> = .None
-    for p in s.center.saved() { if p.id == "content" { content = p.size } }
-    SavedWidths { sidebar: if s.sidebar is .Some(k) { .Some(k.width) } else { .None }, content }
+    SavedWidths { sidebar: active(s.sidebar, s.sidebar_width), content: active(s.content, s.content_width) }
 }
 
-/// Gives back what `saved` answered, for the widths the app has now.
+/// Gives back what `saved` answered, for the `ideal` that each column has now, so set those first.
 pub fn SplitView.restore(mut s: SplitView, saved: SavedWidths) {
-    let ideal = s.sidebar_width.normalized().ideal
-    s.sidebar = if positive(saved.sidebar) is .Some(width) { .Some(Kept { ideal, width }) } else { .None }
-    s.center.restore([Saved { id: "content", size: saved.content }])
+    s.reset(.Sidebar)
+    s.reset(.Content)
+    s.sidebar = kept(saved.sidebar, s.sidebar_width)
+    s.content = kept(saved.content, s.content_width)
 }

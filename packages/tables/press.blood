@@ -1,0 +1,521 @@
+// Ported from nsh crates/nsh-base/src/data_table/{controller,view}.rs and resizable/resize_handle.rs
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace tables
+
+/// How far the pointer goes with a title before the column moves, and with a handle before it is
+/// a drag and not a press.
+priv const SLOP: f64 = 4.0
+/// Two presses on a handle within this many milliseconds fit the column.
+priv const DOUBLE_PRESS: u64 = 400
+/// How wide the band at a title's trailing edge is that resizes its column, and how much further
+/// a finger reaches it on either side.
+priv const HANDLE: f64 = 5.0
+priv const TOUCH_SLOP: f64 = 10.0
+/// How near the right and bottom edges a drag starts to scroll.
+priv const EDGE: f64 = 8.0
+
+/// The part of a table under a point.
+@derive(Copy, Eq, Show)
+pub enum Area {
+    Outside,
+    /// Over the row numbers, beside the titles.
+    Corner,
+    Group,
+    Title,
+    /// The trailing edge of a title, which resizes the column.
+    Handle,
+    Number,
+    Body,
+}
+
+/// What is under a point. In the body, the row or the column is missing past the last one.
+@derive(Copy, Eq, Show)
+pub struct Hit {
+    pub area: Area = .Outside,
+    pub row: Option<u64> = .None,
+    pub column: Option<u64> = .None,
+}
+
+/// What the pointer is doing since it went down.
+@derive(Copy, Eq, Show)
+pub enum Drag {
+    None,
+    /// It is down and dragged nothing: it presses when it goes up on the same thing.
+    Press(Hit),
+    /// It selects a range of cells.
+    Range { range: CellRange, x: f64, y: f64, moved: bool },
+    /// It resizes a column that was `width` wide when the pointer went down at `x`.
+    Resize { column: u64, width: f64, x: f64 },
+    /// It moves the column at place `from` to place `to`, once `moving`.
+    Move { from: u64, to: u64, x: f64, y: f64, moving: bool },
+}
+
+@derive(Copy)
+priv struct Streak {
+    priv hit: Hit,
+    priv clicks: u64,
+}
+
+@derive(Copy)
+priv struct HandleTap {
+    priv column: u64,
+    priv at: u64,
+}
+
+/// What is under a point of the table's view. With `touch`, a handle reaches further.
+pub fn Table.hit(table: Table, at: layout.Point, touch: bool) -> Hit {
+    if !(at.x >= 0.0 && at.y >= 0.0 && at.x < table.view.w && at.y < table.view.h) {
+        return Hit {}
+    }
+    let g = table.geometry()
+    let number = at.x < g.numbers
+    if at.y < g.header {
+        if number {
+            return Hit { area: .Corner }
+        }
+        if at.y < g.header - g.title_height {
+            return Hit { area: .Group }
+        }
+        if handle_at(table, g, at.x, touch) is .Some(column) {
+            return Hit { area: .Handle, column: .Some(column) }
+        }
+        return Hit { area: .Title, column: column_at(table, g, at.x) }
+    }
+    let r = ((g.y + at.y - g.header) / g.row_height).floor().to_u64()
+    let row: Option<u64> = if r < table.row_count() { .Some(r) } else { .None }
+    if number {
+        return Hit { area: .Number, row }
+    }
+    Hit { area: .Body, row, column: column_at(table, g, at.x) }
+}
+
+/// The column under `x` of the view.
+priv fn column_at(table: Table, g: Geometry, x: f64) -> Option<u64> {
+    let place = table.columns.at(x - g.numbers, g.x, g.columns_view())?
+    table.columns.index_at(place)
+}
+
+/// The column whose handle is under `x` of the view, when it resizes.
+priv fn handle_at(table: Table, g: Geometry, x: f64, touch: bool) -> Option<u64> {
+    let slop = if touch { TOUCH_SLOP } else { 0.0 }
+    // The column under the finger first, then the one that ends just before it.
+    let tries: Vec<f64> = [x, x - slop]
+    for near in tries {
+        if near >= g.numbers && column_at(table, g, near) is .Some(column) && table.resizable(column) {
+            let place = table.columns.place_of(column) ?? 0
+            let end = place_x(table, g, place) + table.columns.width_at(place)
+            if x >= end - HANDLE - slop && x < end + slop {
+                return .Some(column)
+            }
+        }
+    }
+    .None
+}
+
+/// Where the column at a place starts in the table's view, wherever it is scrolled; past the last
+/// column, where the columns end.
+priv fn place_x(table: Table, g: Geometry, place: u64) -> f64 {
+    let start = table.columns.start(place)
+    let right = table.columns.right_start()
+    if place < table.columns.left_len() {
+        g.numbers + start
+    } else if place >= right && right < table.columns.len() {
+        g.numbers + table.columns.right_left(g.columns_view(), g.x) + (start - table.columns.start(right))
+    } else {
+        g.numbers + start - g.x
+    }
+}
+
+/// Whether a drag of its edge resizes a column.
+pub fn Table.resizable(table: Table, column: u64) -> bool {
+    column < table.defs.len() && (table.defs[column].resizable ?? table.options.resizable)
+}
+
+/// Whether a drag of its title moves a column.
+pub fn Table.movable(table: Table, column: u64) -> bool {
+    column < table.defs.len() && (table.defs[column].movable ?? table.options.movable)
+}
+
+/// What the pointer is doing.
+pub fn Table.drag(table: Table) -> Drag {
+    table.drag
+}
+
+/// A press that isn't followed as a drag: `clicks` is how many in a row the platform counted, or 0
+/// for one that isn't a pointer's. Use this or the `pointer_` functions, not both.
+pub fn Table.press(mut table: Table, at: layout.Point, clicks: u64, mods: Mods) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    press_hit(mut table, table.hit(at, false), clicks, mods, mut changes)
+    refresh(mut table, mut changes)
+    changes
+}
+
+/// A press of a row's cell, or of its number without a column, by a screen reader or a key.
+pub fn Table.press_row(mut table: Table, row: u64, column: Option<u64>, clicks: u64, mods: Mods) -> Vec<Change> {
+    let area: Area = if column is .None { .Number } else { .Body }
+    let changes: Vec<Change> = []
+    if row < table.row_count() {
+        press_hit(mut table, Hit { area, row: .Some(row), column }, clicks, mods, mut changes)
+        refresh(mut table, mut changes)
+    }
+    changes
+}
+
+/// A press of a column's title, as `press_row`.
+pub fn Table.press_title(mut table: Table, column: u64, clicks: u64, mods: Mods) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    if column < table.defs.len() {
+        press_hit(mut table, Hit { area: .Title, column: .Some(column) }, clicks, mods, mut changes)
+        refresh(mut table, mut changes)
+    }
+    changes
+}
+
+priv fn press_hit(mut table: Table, hit: Hit, clicks: u64, mods: Mods, mut changes: Vec<Change>) {
+    if stays_in_edit(mut table, hit, mut changes) {
+        return
+    }
+    let counted = clicks_on(mut table, hit, clicks)
+    match hit.area {
+        .Title => if hit.column is .Some(column) {
+            press_column(mut table, column, counted, mods, mut changes)
+        },
+        .Number | .Body => {
+            table.mark = .None
+            if hit.row is .Some(row) {
+                press_cell(mut table, row, hit.column, counted, mods, mut changes)
+            }
+        },
+        .Outside | .Corner | .Group | .Handle => {},
+    }
+}
+
+/// A cell when cells select, and the row of a press on its number or where cells don't select. A
+/// press on the selected cell selects its row, when no row numbers are there to do it.
+priv fn press_cell(mut table: Table, row: u64, column: Option<u64>, clicks: u64, mods: Mods, mut changes: Vec<Change>) {
+    let can = table.selectable()
+    let selects = selects_on(table, mods)
+    let next: Option<Selection> = if can.cells && column is .Some(c) {
+        let cell = Cell.new(row, c)
+        if !table.defs[c].selectable || !selects {
+            .None
+        } else if mods.shift && !secondary(mods, table.options.apple) && table.options.ranges_selectable {
+            .Some(.Range(range_to(table.selection, cell, true)))
+        } else if table.selection == .Cell(cell) && can.rows && clicks != 2 && !table.row_numbers_show() {
+            .Some(.Row(row))
+        } else {
+            .Some(.Cell(cell))
+        }
+    } else if can.rows && selects {
+        .Some(.Row(row))
+    } else {
+        .None
+    }
+    if next is .Some(selection) {
+        set_selection(mut table, selection, mut changes)
+    }
+    changes.push(.RowPressed { row, column, clicks, mods })
+    if clicks == 2 {
+        changes.push(.DoublePressed(Target { row: .Some(row), column }))
+        if column is .Some(c) && editable(table, Cell.new(row, c)) {
+            open_edit(mut table, Cell.new(row, c), .None, mut changes)
+        }
+    }
+}
+
+priv fn press_column(mut table: Table, column: u64, clicks: u64, mods: Mods, mut changes: Vec<Change>) {
+    if table.options.columns_selectable && table.defs[column].selectable && selects_on(table, mods) {
+        set_selection(mut table, .Column(column), mut changes)
+    }
+    changes.push(.ColumnPressed { column, clicks, mods })
+    if clicks == 2 {
+        changes.push(.DoublePressed(Target { column: .Some(column) }))
+    }
+}
+
+/// Whether a press with these modifiers selects, or is left to the app.
+priv fn selects_on(table: Table, mods: Mods) -> bool {
+    table.options.select_on_modifier_press || !(secondary(mods, table.options.apple) || mods.shift)
+}
+
+/// The clicks in a row on the same thing: the platform counts them wherever they land, and a quick
+/// press of another cell is a first press.
+priv fn clicks_on(mut table: Table, hit: Hit, clicks: u64) -> u64 {
+    if clicks == 0 {
+        return 0
+    }
+    let counted = streak_clicks(table.streak, hit, clicks)
+    table.streak = .Some(Streak { hit, clicks: counted })
+    counted
+}
+
+priv fn streak_clicks(last: Option<Streak>, hit: Hit, clicks: u64) -> u64 {
+    if last is .Some(streak) && clicks > 1 && streak.hit == hit {
+        std.num.min(streak.clicks + 1, clicks)
+    } else {
+        1
+    }
+}
+
+/// The range a drag to `cell` selects. With `extend` it goes on from what is selected.
+priv fn range_to(selection: Selection, cell: Cell, extend: bool) -> CellRange {
+    if extend && selection is .Range(range) {
+        return CellRange { end: cell, ..range }
+    }
+    if extend && selection is .Cell(start) {
+        return CellRange.new(start, cell)
+    }
+    CellRange.new(cell, cell)
+}
+
+/// Asks for a context menu at a point: a right press or a long one. Its target keeps its mark until
+/// `close_menu`, or a press on the rows.
+pub fn Table.open_menu(mut table: Table, at: layout.Point) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    let hit = table.hit(at, false)
+    stays_in_edit(mut table, hit, mut changes)
+    // Where rows select and cells don't, the menu is the whole row's.
+    let whole_row = hit.row is .Some(_) && !table.options.cells_selectable
+    table.mark = .Some(Target { row: hit.row, column: if whole_row { .None } else { hit.column } })
+    changes.push(.MenuAsked { target: Target { row: hit.row, column: hit.column }, x: at.x, y: at.y })
+    refresh(mut table, mut changes)
+    changes
+}
+
+pub fn Table.close_menu(mut table: Table) {
+    table.mark = .None
+}
+
+/// The pointer went down: on a handle it will resize, on a title move its column, and on a cell
+/// select a range when ranges select and it isn't a finger. Then pass `pointer_move`, and
+/// `pointer_up` or `pointer_cancel`. A press in an open field is the field's and does nothing here.
+pub fn Table.pointer_down(mut table: Table, at: layout.Point, mods: Mods, touch: bool) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    let hit = table.hit(at, touch)
+    table.drag = .None
+    if stays_in_edit(mut table, hit, mut changes) {
+        return changes
+    }
+    table.drag = .Press(hit)
+    if hit.column is .Some(column) && table.columns.place_of(column) is .Some(place) {
+        if hit.area is .Handle {
+            table.drag = .Resize { column, width: table.columns.width(column), x: at.x }
+        } else if hit.area is .Title && table.movable(column) {
+            table.drag = .Move { from: place, to: place, x: at.x, y: at.y, moving: false }
+        } else if hit.area is .Body && !touch && hit.row is .Some(row) && drags_range(table, column, mods) {
+            let range = range_to(table.selection, Cell.new(row, column), mods.shift)
+            table.drag = .Range { range, x: at.x, y: at.y, moved: false }
+        }
+    }
+    refresh(mut table, mut changes)
+    changes
+}
+
+priv fn drags_range(table: Table, column: u64, mods: Mods) -> bool {
+    table.options.ranges_selectable && table.options.cells_selectable && table.defs[column].selectable
+        && !secondary(mods, table.options.apple)
+        && (!mods.shift || table.options.select_on_modifier_press)
+}
+
+pub fn Table.pointer_move(mut table: Table, at: layout.Point) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    follow_pointer(mut table, at, mut changes)
+    refresh(mut table, mut changes)
+    changes
+}
+
+priv fn follow_pointer(mut table: Table, at: layout.Point, mut changes: Vec<Change>) {
+    match table.drag {
+        .None | .Press(_) => {},
+        .Resize { column, width, x } => {
+            set_width(mut table, column, width + (at.x - x), mut changes)
+            show_trailing_edge(mut table, column)
+        },
+        .Move { from, x, y, moving, .. } => {
+            let sideways = (at.x - x).abs()
+            let to = drop_place(table, from, at.x)
+            let started = moving || (sideways > SLOP && sideways > (at.y - y).abs())
+            table.drag = .Move { from, to, x, y, moving: started }
+        },
+        .Range { range, moved, .. } => {
+            table.drag = .Range { range, x: at.x, y: at.y, moved }
+            let g = table.geometry()
+            extend_drag(mut table, cell_near(table, g, at), mut changes)
+        },
+    }
+}
+
+/// The place a column dragged from `from` drops at: under `x`, within its own zone.
+priv fn drop_place(table: Table, from: u64, x: f64) -> u64 {
+    let g = table.geometry()
+    let zone = table.columns.zone_of(from)
+    let last = if zone.to > zone.from { zone.to - 1 } else { zone.from }
+    let inside = x - g.numbers
+    let under = table.columns.at(std.num.max(inside, 0.0), g.x, g.columns_view())
+    let place = under ?? (if inside < 0.0 { zone.from } else { last })
+    std.num.min(std.num.max(place, zone.from), last)
+}
+
+/// Moves the end of the dragged range, and selects it once it left the cell it started in.
+priv fn extend_drag(mut table: Table, end: Option<Cell>, mut changes: Vec<Change>) {
+    if table.drag is .Range { range, x, y, .. } && end is .Some(cell) && cell != range.end {
+        let next = CellRange { end: cell, ..range }
+        table.drag = .Range { range: next, x, y, moved: true }
+        // The app may have taken rows away, or stopped selecting ranges, since the drag began.
+        let selects = table.options.ranges_selectable && table.options.cells_selectable
+        if selects && Selection.Range(next).within(table.row_count(), table.defs.len()) {
+            table.mark = .None
+            set_selection(mut table, .Range(next), mut changes)
+        }
+    }
+}
+
+/// The cell nearest to a point that may be outside the rows. A column that doesn't select has none.
+priv fn cell_near(table: Table, g: Geometry, at: layout.Point) -> Option<Cell> {
+    let count = table.row_count()
+    if count == 0 || table.columns.len() == 0 {
+        return .None
+    }
+    let row = std.num.min(((g.y + at.y - g.header) / g.row_height).floor().to_u64(), count - 1)
+    let width = g.columns_view()
+    let x = within(at.x - g.numbers, 0.0, std.num.max(width - 0.5, 0.0))
+    let place = table.columns.at(x, g.x, width) ?? (table.columns.len() - 1)
+    let column = table.columns.index_at(place)?
+    if table.defs[column].selectable { .Some(Cell.new(row, column)) } else { .None }
+}
+
+/// Whether the pointer drags a range past an edge, so `tick` has to run every frame.
+pub fn Table.needs_tick(table: Table) -> bool {
+    if table.drag is .Range { x, y, .. } {
+        let by = edge_scroll(table.geometry(), x, y)
+        by.x != 0.0 || by.y != 0.0
+    } else {
+        false
+    }
+}
+
+/// One frame, about 16 milliseconds, of a drag held past an edge: scrolls on and selects what comes
+/// into view, faster the further out the pointer is.
+pub fn Table.tick(mut table: Table) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    if table.drag is .Range { x, y, .. } {
+        let g = table.geometry()
+        let by = edge_scroll(g, x, y)
+        let to_x = g.columns.clamp(g.x + by.x)
+        let to_y = g.rows.clamp(g.y + by.y)
+        if (to_x - g.x).abs() > 0.5 || (to_y - g.y).abs() > 0.5 {
+            table.x = to_x
+            table.y = to_y
+            let near = cell_near(table, table.geometry(), layout.Point { x, y })
+            extend_drag(mut table, near, mut changes)
+        }
+    }
+    refresh(mut table, mut changes)
+    changes
+}
+
+/// How far a frame scrolls with the pointer at a point of the view.
+priv fn edge_scroll(g: Geometry, x: f64, y: f64) -> layout.Point {
+    layout.Point {
+        x: edge_step(x, g.numbers, g.numbers + g.columns_view() - EDGE),
+        y: edge_step(y, g.header, g.header + g.rows.viewport - EDGE),
+    }
+}
+
+priv fn edge_step(at: f64, low: f64, high: f64) -> f64 {
+    if at < low {
+        -within((low - at) * 0.45, 6.0, 36.0)
+    } else if at > high {
+        within((at - high) * 0.45, 6.0, 36.0)
+    } else {
+        0.0
+    }
+}
+
+/// The pointer went up. `clicks` is as in `press`, and `now` is any clock in milliseconds: two
+/// presses on a handle in a short time ask to fit the column.
+pub fn Table.pointer_up(mut table: Table, at: layout.Point, clicks: u64, mods: Mods, now: u64) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    follow_pointer(mut table, at, mut changes)
+    let drag = table.drag
+    table.drag = .None
+    match drag {
+        .None => {},
+        .Press(hit) => press_again(mut table, hit, at, clicks, mods, mut changes),
+        .Range { range, moved, .. } => {
+            if !moved {
+                let hit = table.hit(at, false)
+                if hit.area is .Body && hit.row == .Some(range.end.row) && hit.column == .Some(range.end.column) {
+                    press_hit(mut table, hit, clicks, mods, mut changes)
+                }
+            }
+        },
+        .Resize { column, x, .. } => handle_pressed(mut table, column, at.x - x, now, mut changes),
+        .Move { from, to, moving, .. } => {
+            if moving {
+                put_column(mut table, from, to, mut changes)
+            } else {
+                press_again(mut table, Hit { area: .Title, column: table.columns.index_at(from) }, at, clicks, mods, mut changes)
+            }
+        },
+    }
+    refresh(mut table, mut changes)
+    changes
+}
+
+/// A press counts when the pointer goes up on what it went down on.
+priv fn press_again(mut table: Table, down: Hit, at: layout.Point, clicks: u64, mods: Mods, mut changes: Vec<Change>) {
+    if table.hit(at, false) == down {
+        press_hit(mut table, down, clicks, mods, mut changes)
+    }
+}
+
+/// The pointer was taken away, by a scroll for instance: nothing is pressed and no column moves. A
+/// width or a range that was dragged stays.
+pub fn Table.pointer_cancel(mut table: Table) {
+    table.drag = .None
+}
+
+/// A handle that went up where it went down was pressed; the second press in a row fits its column.
+priv fn handle_pressed(mut table: Table, column: u64, by: f64, now: u64, mut changes: Vec<Change>) {
+    let last = table.tap
+    table.tap = .None
+    if by.abs() > SLOP {
+        return
+    }
+    if last is .Some(tap) && tap.column == column && now >= tap.at && now - tap.at < DOUBLE_PRESS {
+        changes.push(.FitAsked(column))
+    } else {
+        table.tap = .Some(HandleTap { column, at: now })
+    }
+}
+
+/// Sets a column's width, within its limits. It keeps it from then on instead of growing.
+pub fn Table.set_column_width(mut table: Table, column: u64, width: f64) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    set_width(mut table, column, width, mut changes)
+    refresh(mut table, mut changes)
+    changes
+}
+
+priv fn set_width(mut table: Table, column: u64, width: f64, mut changes: Vec<Change>) {
+    if table.columns.set_width(column, width) {
+        changes.push(.ColumnResized { key: table.defs[column].key.clone(), width: table.columns.width(column) })
+    }
+}
+
+/// Moves the column at place `from` to place `to`, among those pinned to the same side.
+pub fn Table.move_column(mut table: Table, from: u64, to: u64) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    put_column(mut table, from, to, mut changes)
+    refresh(mut table, mut changes)
+    changes
+}
+
+priv fn put_column(mut table: Table, from: u64, to: u64, mut changes: Vec<Change>) {
+    let index = table.columns.index_at(from) ?? 0
+    if table.columns.move_to(from, to) {
+        let order: Vec<str> = [table.defs[i].key.clone() for i in table.columns.all]
+        changes.push(.ColumnMoved { key: table.defs[index].key.clone(), from, to, order: move order })
+    }
+}

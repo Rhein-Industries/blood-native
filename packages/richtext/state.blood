@@ -1,0 +1,138 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/state/editor_state.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The state of an editor.
+namespace richtext
+
+/// All there is to an editor: its schema, document and selection, the marks text typed next gets,
+/// and what can be undone. Only transactions change it.
+pub struct EditorState {
+    priv schema: Schema
+    priv doc: Node
+    priv selection: Selection
+    priv stored_marks: Option<Vec<Mark>> = .None
+    priv history: History = History {}
+    priv revision: u64 = 0
+    priv scroll_count: u64 = 0
+}
+
+/// What a new state starts with.
+pub struct StateOptions {
+    /// The least the schema's top node takes where it is none.
+    pub doc: Option<Node> = .None
+    /// The first place in the document where it is none.
+    pub selection: Option<Selection> = .None
+    pub stored_marks: Option<Vec<Mark>> = .None
+    pub history: HistoryOptions = HistoryOptions {}
+}
+
+/// Makes a state. Fails when the document does not follow the schema.
+pub fn EditorState.new(move schema: Schema, options: StateOptions = StateOptions {}) -> EditorState fails { Error } {
+    let doc: Node = match options.doc {
+        .Some(d) => d.clone(),
+        .None => schema.top_node_type().create_and_fill(schema, Attrs.new(), Fragment.new(), []) ?? fail state_error("The top node cannot be filled"),
+    }
+    doc.check(schema)?
+    let selection = options.selection ?? Selection.at_start(doc)
+    selection.check(doc)?
+    EditorState { schema: move schema, doc, selection, stored_marks: options.stored_marks.clone(), history: History.new(options.history) }
+}
+
+pub fn EditorState.schema(s: EditorState) -> view Schema { s.schema }
+pub fn EditorState.doc(s: EditorState) -> view Node { s.doc }
+pub fn EditorState.selection(s: EditorState) -> Selection { s.selection }
+
+/// The marks that text typed next gets, where they are set. Only a cursor has them.
+pub fn EditorState.stored_marks(s: EditorState) -> Option<Vec<Mark>> { s.stored_marks.clone() }
+
+pub fn EditorState.history(s: EditorState) -> view History { s.history }
+
+/// How many transactions were applied.
+pub fn EditorState.revision(s: EditorState) -> u64 { s.revision }
+
+/// How many of them asked to scroll the selection into view.
+pub fn EditorState.scroll_count(s: EditorState) -> u64 { s.scroll_count }
+
+/// A transaction to change this state with. It has a copy of the document to work on.
+pub fn EditorState.tr(s: EditorState) -> Transaction {
+    Transaction { transform: Transform.new(s.doc.clone()), base_revision: s.revision, selection: s.selection, stored_marks: s.stored_marks.clone() }
+}
+
+/// Puts a transaction in effect. The state is as it was when this fails: when the document would not
+/// follow the schema, or the transaction was made for another one.
+pub fn EditorState.apply(mut s: EditorState, move tr: Transaction) fails { Error } {
+    if tr.base_revision != s.revision && (tr.travel is .Some(_) || tr.transform.before(s.schema)? != s.doc) {
+        fail state_error("The transaction was made for another state")
+    }
+    if tr.transform.is_changed() { tr.transform.doc.check(s.schema)? }
+    let selection = tr.selection(s.schema)
+    let marks: Option<Vec<Mark>> = if selection.cursor() is .Some(_) { tr.stored_marks() } else { .None }
+    record_change(mut s.history, tr, s.selection)
+    s.selection = selection
+    s.stored_marks = marks
+    s.revision += 1
+    if tr.is_scrolling { s.scroll_count += 1 }
+    if tr.transform.is_changed() { s.doc = (move tr).transform.into_doc() }
+}
+
+/// How often `EditorState.apply_all` asks for more before it gives up.
+priv const MAX_APPEND_ROUNDS: u64 = 64
+
+/// Applies a transaction and those that `append` makes in answer, until it makes none. It is given
+/// the state after the transactions and those it has not seen. All or none are applied: this fails
+/// when one does, and when there is no end to them. Returns what was applied.
+pub fn EditorState.apply_all(mut s: EditorState, move tr: Transaction, append: |EditorState, Vec<Transaction>| -> Option<Transaction>) -> Vec<Transaction> fails { Error } {
+    let old = s.clone()
+    let all: Vec<Transaction> = []
+    let next = move tr
+    for _ in 0..MAX_APPEND_ROUNDS {
+        try { s.apply(next.clone())? } catch { e => {
+            s = move old
+            fail e
+        } }
+        let news: Vec<Transaction> = [next.clone()]
+        all.push(move next)
+        let .Some(more) = append(s, news) else { return all }
+        next = more.clone()
+        next.is_appended = true
+    }
+    s = move old
+    fail state_error("There is no end to the transactions that answer each other")
+}
+
+/// The transaction that undoes the last event. None when there is nothing to undo.
+pub fn EditorState.undo(s: EditorState) -> Option<Transaction> { travel(s, false) }
+
+/// The transaction that does again what was undone last. None when there is nothing to redo.
+pub fn EditorState.redo(s: EditorState) -> Option<Transaction> { travel(s, true) }
+
+priv fn travel(s: EditorState, is_redo: bool) -> Option<Transaction> {
+    let popped = pop_event(if is_redo { s.history.undone } else { s.history.done }, s.schema, s.doc) ?? return .None
+    let selection = popped.selection.resolve(popped.transform.doc, s.schema)
+    .Some(Transaction {
+        transform: popped.transform.clone(),
+        origin: .Some(.History),
+        is_undoable: false,
+        is_scrolling: true,
+        base_revision: s.revision,
+        selection,
+        selection_steps: popped.transform.steps.len(),
+        is_selection_set: true,
+        travel: .Some(Travel { is_redo, keep: popped.keep, extra: popped.extra.clone() }),
+    })
+}
+
+/// The document, the selection and the stored marks. What can be undone is not in it.
+pub fn EditorState.to_json(s: EditorState) -> std.json.Value {
+    let o = std.json.object()
+    put_member(mut o, "doc", s.doc.to_json(s.schema))
+    put_member(mut o, "selection", s.selection.to_json())
+    if s.stored_marks is .Some(marks) { put_member(mut o, "storedMarks", marks_to_json(s.schema, marks)) }
+    o.finish()
+}
+
+pub fn EditorState.from_json(move schema: Schema, json: std.json.Value, history: HistoryOptions = HistoryOptions {}) -> EditorState fails { Error } {
+    let doc = Node.from_json(schema, json.get_view("doc") ?? fail json_error("doc is missing"))?
+    let selection = match json.get_view("selection") { .Some(v) => Selection.from_json(doc, v)?, .None => Selection.at_start(doc) }
+    let marks: Option<Vec<Mark>> = .None
+    if json.get_view("storedMarks") is .Some(v) && !v.is_null() { marks = .Some(marks_from_json(schema, v)?) }
+    EditorState.new(move schema, StateOptions { doc: .Some(doc), selection: .Some(selection), stored_marks: marks, history })?
+}

@@ -1,0 +1,117 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/model/schema.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace richtext
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+test "types know what they are" {
+    let s = test_schema()?
+    let p = tk(s, "paragraph")?
+    assert p.is_block()
+    assert p.is_textblock()
+    assert !p.is_leaf()
+    let image = tk(s, "image")?
+    assert image.is_inline()
+    assert image.is_leaf()
+    assert image.is_atom()
+    assert image.has_required_attrs()
+    assert s.text_type().is_text()
+    assert s.text_type().is_inline()
+    assert s.top_node_type().name(s) == "doc"
+    let em = tmk(s, "em")?
+    assert !tk(s, "code_block")?.allows_mark_type(s, em)
+    assert p.allows_mark_type(s, em)
+    assert !tk(s, "doc")?.allows_mark_type(s, em)
+    assert tk(s, "code_block")?.keeps_whitespace()
+    assert !p.keeps_whitespace()
+    assert p == tk(s, "paragraph")?
+    assert p == tk(test_schema()?, "paragraph")?
+    let other = expr_schema("block+")?
+    assert p != tk(other, "paragraph")?
+}
+
+priv fn refusal(text: str) -> str fails { std.json.Bad } {
+    let value = json(text)?
+    try { let _ = Schema.from_json(value)?; "" } catch { e => error_kind(e) }
+}
+
+test "specs that do not hold together are refused" {
+    assert refusal(r#"{"nodes": [["doc", {"content": "text*"}]]}"#)? == "spec"
+    assert refusal(r#"{"nodes": [["doc", {}]]}"#)? == "spec"
+    assert refusal(r#"{"nodes": [["text", {}]]}"#)? == "spec"
+    assert refusal(r#"{"nodes": [["doc", {"content": "nope+"}], ["text", {}]]}"#)? == "expression"
+    assert refusal(r#"{"nodes": [["doc", {"content": "text*"}], ["text", {"attrs": {"a": {}}}]]}"#)? == "spec"
+    assert refusal(r#"{"nodes": [["doc", {"content": "text*"}], ["text", {}]], "marks": [["doc", {}]]}"#)? == "spec"
+    assert refusal(r#"{"nodes": [["doc", {"content": "text*"}], ["doc", {}], ["text", {}]]}"#)? == "spec"
+    assert refusal(r#"{"nodes": [["doc", {"content": "text*", "marks": "zz"}], ["text", {}]]}"#)? == "spec"
+    assert refusal(r#"{"nodes": [["doc", {"content": "text*"}], ["text", {}], ["b", {"linebreakReplacement": true}]]}"#)? == "spec"
+    // A node that cannot be made from nothing, where one is required.
+    assert refusal(r#"{"nodes": [["doc", {"content": "img"}], ["img", {"attrs": {"src": {}}}], ["text", {}]]}"#)? == "expression"
+}
+
+priv fn attr_refused(s: Schema, name: str, attrs: Attrs) -> bool {
+    try { let _ = s.node(name, attrs.clone(), Fragment.new(), [])?; false } catch { e => error_kind(e) == "attr" }
+}
+
+test "attributes get their defaults and are checked" {
+    let s = test_schema()?
+    let h = tn(s, "heading", [])?
+    assert h.attr("level") == .Some(std.json.Value.from_u64(1))
+    assert attr_refused(s, "heading", Attrs.new().with_str("level", "x"))
+    assert attr_refused(s, "image", Attrs.new())
+    assert (try s.mark("link", Attrs.new())).ok() is .None
+    assert tlink(s, "x")?.attrs.has("href")
+    let image = tk(s, "image")?
+    let attrs = Attrs.new().with_str("src", "a.png").with("alt", .Null)
+    image.check_attrs(s, attrs)?
+    attrs.set("extra", .Bool(true))
+    assert (try image.check_attrs(s, attrs)).ok() is .None
+}
+
+test "marks exclude what they name" {
+    let s = Schema.from_json(json(r#"{"nodes": [["doc", {"content": "text*"}], ["text", {}]],
+        "marks": [["a", {"group": "g"}], ["b", {"excludes": "g"}], ["c", {"excludes": ""}], ["d", {"excludes": "_"}]]}"#)?)?
+    let a = tmk(s, "a")?
+    let b = tmk(s, "b")?
+    let c = tmk(s, "c")?
+    let d = tmk(s, "d")?
+    assert a.excludes(s, a)
+    assert b.excludes(s, a)
+    assert !b.excludes(s, b)
+    assert !c.excludes(s, c)
+    assert d.excludes(s, a)
+    assert d.excludes(s, d)
+}
+
+test "what a split keeps is the spec's" {
+    let s = Schema.from_json(json(r#"{"nodes": [["doc", {"content": "p+"}], ["p", {"content": "text*",
+        "attrs": {"id": {"default": null, "keepOnSplit": false}, "align": {"default": "left"}}, "toDOM": ["p", 0]}], ["text", {}],
+        ["br", {"inline": true, "linebreakReplacement": true, "leafText": "\n"}]],
+        "marks": [["c", {"code": true, "exitable": true, "keepOnSplit": false}]]}"#)?)?
+    let c = tmk(s, "c")?
+    assert c.is_code()
+    assert c.is_exitable()
+    assert !c.is_kept_on_split()
+    assert c.spec(s).extra.get_view("code") == .Some(std.json.Value.Bool(true))
+    let p = tk(s, "p")?
+    assert p.spec(s).extra.has("toDOM")
+    let split = p.split_attrs(s, Attrs.new().with_str("id", "a").with_str("align", "right"))
+    assert split == Attrs.new().with("id", .Null).with_str("align", "right")
+    assert marks_kept_on_split([s.mark("c", Attrs.new())?]).len() == 0
+    let .Some(br) = s.linebreak_replacement() else { assert false }
+    assert br.name(s) == "br"
+    assert br.spec(s).leaf_text == "\n"
+    assert Schema.new(s.spec())?.node_types() == s.node_types()
+}
+
+test "nodes are made with what they require" {
+    let s = test_schema()?
+    let .Some(d) = s.top_node_type().create_and_fill(s, Attrs.new(), Fragment.new(), []) else { assert false }
+    assert d.debug(s) == "doc(paragraph)"
+    let .Some(item) = tk(s, "list_item")?.create_and_fill(s, Attrs.new(), Fragment.new(), []) else { assert false }
+    assert item.debug(s) == "list_item(paragraph)"
+    let list = Fragment.of([tn(s, "bullet_list", [item.clone()])?])
+    let .Some(nested) = tk(s, "list_item")?.create_and_fill(s, Attrs.new(), list, []) else { assert false }
+    assert nested.debug(s) == "list_item(paragraph, bullet_list(list_item(paragraph)))"
+    assert tk(s, "image")?.create_and_fill(s, Attrs.new(), Fragment.new(), []) is .None
+    assert (try tk(s, "doc")?.create_checked(s, Attrs.new(), Fragment.new(), [])).ok() is .None
+}

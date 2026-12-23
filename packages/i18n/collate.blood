@@ -1,0 +1,253 @@
+// Ported from nsh crates/nsh-js/src/web/format/collate.rs (Apache-2.0, Copyright 2026 Longbridge),
+// changed.
+namespace i18n
+
+/// Compares texts as people sort them: first their letters, then the accents, then case. Spaces and
+/// punctuation come before digits, and digits before letters.
+///
+/// It has the letters that a European language sorts apart, and not the tables of the Unicode
+/// Collation Algorithm: Chinese is in the order of the code points and not by sound or stroke, and
+/// two letters that sort as one (Czech `ch`) are two.
+pub struct Collator {
+    pub sensitivity: Sensitivity = .Variant
+    /// Compare runs of digits as numbers: `file 2` before `file 10`.
+    pub numeric: bool = false
+    /// `A` before `a` where only case tells them apart.
+    pub upper_first: bool = false
+    pub ignore_punctuation: bool = false
+    /// Turkish and Azeri: `I` is the capital of `ı`, and `İ` of `i`.
+    priv turkic: bool = false
+    priv own: Vec<OwnLetter> = []
+}
+
+/// What makes two letters differ. `Base`: `a = á = A`. `Accent`: `a = A`. `Case`: `a = á`.
+@derive(Copy, Eq, Show) pub enum Sensitivity { Base, Accent, Case, Variant }
+
+/// A letter that the language sorts apart from the letter it looks like.
+@derive(Copy) priv struct OwnLetter {
+    letter: u32
+    weight: u32
+    /// Tells letters apart that have the same weight.
+    accent: u32
+}
+
+/// The letters a language sorts apart, in the notation of the CLDR: `&z<å<ä<<æ` puts `å` after `z`,
+/// and then `ä`, of which `æ` is a variant.
+priv const OWN_LETTERS: [(str, str); 13] = [
+    ("sv fi", "&z<å<ä<<æ<ö<<ø"),
+    ("da nb nn no", "&z<æ<<ä<ø<<ö<å"),
+    ("es", "&n<ñ"),
+    ("tr az", "&c<ç&g<ğ&ı<i&o<ö&s<ş&u<ü"),
+    ("pl", "&a<ą&c<ć&e<ę&l<ł&n<ń&o<ó&s<ś&z<ź<ż"),
+    ("cs sk", "&c<č&r<ř&s<š&z<ž"),
+    ("et", "&s<š&z<ž&w<õ<ä<ö<ü"),
+    ("hu", "&o<ö<<ő&u<ü<<ű"),
+    ("ro", "&a<ă<â&i<î&s<ș<<ş&t<ț<<ţ"),
+    ("is", "&a<á&d<ð&e<é&i<í&o<ó&u<ú&y<ý&z<þ<æ<ö"),
+    ("lt", "&c<č&s<š&z<ž"),
+    ("lv", "&c<č&g<ģ&k<ķ&l<ļ&n<ņ&s<š&z<ž"),
+    ("hr bs sl", "&c<č<ć&d<đ&s<š&z<ž"),
+]
+
+/// Letters that sort as a variant of others: `(letter, others, accent)`.
+priv const VARIANTS: [(str, str, u32); 11] = [
+    ("ø", "o", 0x338), ("đ", "d", 0x335), ("ð", "d", 0x335), ("ł", "l", 0x337), ("ħ", "h", 0x335), ("ŧ", "t", 0x335),
+    ("ı", "i", 0x131), ("ß", "ss", 0xdf), ("æ", "ae", 0xe6), ("œ", "oe", 0x153), ("þ", "th", 0xfe),
+]
+
+/// Marks that belong to the letter before them.
+priv const MARKS: [(u32, u32); 14] = [
+    (0x300, 0x36f), (0x483, 0x489), (0x591, 0x5bd), (0x610, 0x61a), (0x64b, 0x65f), (0xe31, 0xe31), (0xe34, 0xe3a), (0xe47, 0xe4e),
+    (0x1ab0, 0x1aff), (0x1dc0, 0x1dff), (0x20d0, 0x20ff), (0x302a, 0x302f), (0x3099, 0x309a), (0xfe20, 0xfe2f),
+]
+
+priv const PUNCTUATION: u32 = 0x100_0000
+priv const DIGIT: u32 = 0x200_0000
+priv const LETTER: u32 = 0x300_0000
+
+/// Letters are 16 apart, which leaves room for those a language puts after one.
+priv fn letter_weight(c: u32) -> u32 { LETTER + c * 16 }
+
+/// The order of the language of `tag`. The tag's keywords can ask for numbers (`de-u-kn`) and for
+/// upper case first (`da-u-kf-upper`).
+pub fn Collator.of(tag: str) -> Collator {
+    let language = (Locale.parse(tag) ?? Locale.default()).language()
+    let c = Collator { turkic: language == "tr" || language == "az", numeric: asks_numeric(tag), upper_first: same_name(keyword(tag, "kf") ?? "", "upper") }
+    for (languages, rules) in OWN_LETTERS {
+        if languages.split(" ").any(|l| l == language) { c.own = own_letters(rules) }
+    }
+    c
+}
+
+/// `kn` alone is `true`.
+priv fn asks_numeric(tag: str) -> bool {
+    if keyword(tag, "kn") is .Some(value) { return same_name(value, "true") }
+    let parts = subtags_of(tag, "-")
+    let inside = false
+    for i in 0..parts.len() {
+        if parts[i].len() == 1 { inside = same_name(parts[i], "u") }
+        if inside && same_name(parts[i], "kn") { return i + 1 == parts.len() || parts[i + 1].len() <= 2 }
+    }
+    false
+}
+
+priv fn own_letters(rules: str) -> Vec<OwnLetter> {
+    let out: Vec<OwnLetter> = []
+    for rule in rules.split("&") {
+        let letters = rule.split("<")
+        if letters.len() < 2 { continue }
+        let after = first_code(letters[0])
+        // Turkish `i` is after `ı`, which itself sorts as a variant of `i`.
+        if variant_of(after) is .Some(found) && found.0.len() == 1 { after = found.0[0] }
+        let weight = letter_weight(after)
+        let accent: u32 = 0
+        let i: u64 = 1
+        while i < letters.len() {
+            // `<<` leaves an empty name before the letter.
+            if letters[i].is_empty() {
+                i += 1
+                accent += 1
+            } else {
+                weight += 1
+                accent = 0
+            }
+            out.push(OwnLetter { letter: first_code(letters[i]), weight, accent })
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn first_code(s: str) -> u32 { scalars(s)[0] }
+
+priv fn variant_of(c: u32) -> Option<(Vec<u32>, u32)> {
+    if c < 0xdf || c > 0x167 { return .None }
+    for (letter, others, accent) in VARIANTS {
+        if first_code(letter) == c { return .Some((scalars(others), accent)) }
+    }
+    .None
+}
+
+priv fn is_mark(c: u32) -> bool {
+    if c < FIRST_MARK { return false }
+    for (first, last) in MARKS {
+        if c >= first && c <= last { return true }
+    }
+    false
+}
+
+/// `Less` when `a` sorts before `b`.
+pub fn Collator.compare(c: Collator, a: str, b: str) -> std.Ordering {
+    if a == b { return .Equal }
+    let left = c.key(a)
+    let right = c.key(b)
+    for i in 0..std.num.min<u64>(left.len(), right.len()) {
+        if left[i] != right[i] { return if left[i] < right[i] { .Less } else { .Greater } }
+    }
+    left.len().cmp(right.len())
+}
+
+/// Sorts `texts`; those that compare equal keep their order.
+pub fn Collator.sort(c: Collator, mut texts: Vec<str>) { texts.sort_by_key(|t| c.key(t)) }
+
+/// Numbers that compare as `text` does, to sort by it without reading it again:
+/// `people.sort_by_key(|p| c.key(p.name))`.
+pub fn Collator.key(c: Collator, text: str) -> Vec<u32> {
+    let k = LetterKey {}
+    // Composed first, so that a letter typed as a letter and a mark is the language's letter.
+    let codes = nfc(scalars(text))
+    let i: u64 = 0
+    while i < codes.len() {
+        let code = codes[i]
+        i += 1
+        let small = if c.turkic && code == 'I' { 0x131 } else { lower_code(code) }
+        let upper = small != code
+        if c.own_letter(small) is .Some(own) {
+            put_own(mut k, own, upper)
+        } else if is_digit_code(code) {
+            if !c.numeric {
+                put_letter(mut k, DIGIT + code - '0', false)
+                continue
+            }
+            let digits: Vec<u32> = [code - '0']
+            while i < codes.len() && is_digit_code(codes[i]) {
+                digits.push(codes[i] - '0')
+                i += 1
+            }
+            // More digits are a larger number, so their count is first, without zeros before it.
+            let from: u64 = 0
+            while from + 1 < digits.len() && digits[from] == 0 { from += 1 }
+            put_letter(mut k, DIGIT + 0x10000 + (digits.len() - from).to_u32(), false)
+            for d in digits[from..] { put_letter(mut k, DIGIT + d, false) }
+        } else {
+            for part in nfd([small]) { put_code(mut k, c, part, upper) }
+        }
+    }
+    // The levels follow each other. A level is over before a text with more letters: 0 is before
+    // every letter.
+    let out = move k.letters
+    out.push(0)
+    if c.sensitivity == .Accent || c.sensitivity == .Variant { for accent in k.accents { out.push(accent) } }
+    if c.sensitivity == .Case || c.sensitivity == .Variant {
+        for upper in k.capitals { out.push(if upper == c.upper_first { 0 } else { 1 }) }
+    }
+    out
+}
+
+/// The levels of a text, each with one entry for every letter.
+priv struct LetterKey {
+    letters: Vec<u32> = []
+    accents: Vec<u32> = []
+    capitals: Vec<bool> = []
+}
+
+priv fn put_letter(mut k: LetterKey, weight: u32, upper: bool) {
+    k.letters.push(weight)
+    k.accents.push(0)
+    k.capitals.push(upper)
+}
+
+/// Adds an accent to the last letter.
+@overflow(wrap)
+priv fn put_accent(mut k: LetterKey, mark: u32) {
+    let n = k.accents.len()
+    if n > 0 { k.accents[n - 1] = k.accents[n - 1] * 0x400 + mark }
+}
+
+priv fn put_own(mut k: LetterKey, own: OwnLetter, upper: bool) {
+    put_letter(mut k, own.weight, upper)
+    put_accent(mut k, own.accent)
+}
+
+priv fn put_code(mut k: LetterKey, c: Collator, code: u32, upper: bool) {
+    if is_mark(code) {
+        put_accent(mut k, code)
+    } else if variant_of(code) is .Some(found) {
+        for other in found.0 { put_letter(mut k, letter_weight(other), upper) }
+        put_accent(mut k, found.1)
+    } else if is_letter_code(code) {
+        if c.own_letter(code) is .Some(own) { put_own(mut k, own, upper) } else { put_letter(mut k, letter_weight(code), upper) }
+    } else if is_number_code(code) {
+        put_letter(mut k, DIGIT + 0x20000 + code, false)
+    } else if !c.ignore_punctuation {
+        put_letter(mut k, PUNCTUATION + code, false)
+    }
+}
+
+priv fn Collator.own_letter(c: Collator, code: u32) -> Option<OwnLetter> {
+    for own in c.own {
+        if own.letter == code { return .Some(own) }
+    }
+    .None
+}
+
+priv fn is_digit_code(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn as_char(c: u32) -> std.text.Char { std.text.Char.check(c) ?? std.text.Char(0xfffd) }
+
+priv fn lower_code(c: u32) -> u32 { std.text.lower_char(as_char(c)) }
+
+priv fn is_letter_code(c: u32) -> bool { std.text.is_alphabetic(as_char(c)) }
+
+/// Also the numbers that are not digits: `½`, `Ⅷ`.
+priv fn is_number_code(c: u32) -> bool { std.text.is_alphanumeric(as_char(c)) }

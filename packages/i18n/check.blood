@@ -1,0 +1,141 @@
+// Ported from nsh crates/nsh-bundler/src/types.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Finds gaps in translations before users do: keys a language lacks, and texts whose arguments
+/// differ from the reference language's.
+///
+/// The reference is English, or the first language when there is no English; for a key it lacks, the
+/// first language that has the key.
+namespace i18n
+
+/// Something wrong with the translations.
+@derive(Eq, Show) pub enum Problem {
+    /// The text of `key` in `tag` takes other arguments than the one in `base`.
+    Arguments { tag: str, key: str, found: Vec<str>, expected: Vec<str>, base: str }
+    /// Keys another language has. A language that falls back to a shorter tag is not reported.
+    Missing { tag: str, keys: Vec<str> }
+}
+
+/// The names of the arguments in `text`, sorted, each once. `locale` is not one: nsh reserves it.
+pub fn placeholders(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while text.find_sub_in(at, text.len(), "%{") is .Some(start) {
+        let .Some(end) = text.find_sub_in(start, text.len(), "}") else { break }
+        let name = text[start + 2..end].clone()
+        if is_name(name) && name != "locale" && !out.contains(name) { out.push(move name) }
+        at = end + 1
+    }
+    out.sort()
+    out
+}
+
+priv fn is_name(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return false }
+    }
+    s.len() > 0
+}
+
+/// The problems of `t`, language by language.
+///
+/// Languages count differently, so of a key with forms (`files.one`, `files.other`) only
+/// `files.other` can be missing, not where there is a `files`, and whether a form writes `%{count}`
+/// is its own matter.
+pub fn check(t: Translations) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    let tags = t.locales()
+    if tags.len() < 2 { return out }
+    let base = if tags.contains("en") { "en" } else { tags[0].clone() }
+    // By key, the language it is measured against.
+    let owners: Map<str, str> = Map.new()
+    for key in t.keys(base) { owners.insert(key.clone(), base.clone()) }
+    for tag in tags {
+        for key in t.keys(tag) {
+            if !owners.contains(key) { owners.insert(key.clone(), tag.clone()) }
+        }
+    }
+    let all = owners.keys()
+    all.sort()
+    for tag in tags {
+        for key in t.keys(tag) {
+            let owner = owners.lookup(key) ?? base.clone()
+            if owner == tag { continue }
+            let form = counts(key)
+            let found = arguments(t, tag, key, form)
+            let expected = arguments(t, owner, key, form)
+            if found != expected { out.push(.Arguments { tag: tag.clone(), key: key.clone(), found: move found, expected: move expected, base: move owner }) }
+        }
+        if has_parent(t, tag) { continue }
+        let missing: Vec<str> = []
+        for key in all {
+            if t.own(tag, key).is_none() && !stands_in(t, tag, key) { missing.push(key.clone()) }
+        }
+        if !missing.is_empty() { out.push(.Missing { tag: tag.clone(), keys: move missing }) }
+    }
+    out
+}
+
+/// The keys `tag` shows in another language: those that neither it nor a shorter tag of it has.
+pub fn missing_keys(t: Translations, tag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for other in t.locales() {
+        for key in t.keys(other) {
+            if out.contains(key) { continue }
+            let found = false
+            for l in parents(tag) { found = found || t.own(l, key).is_some() || stands_in(t, l, key) }
+            if !found { out.push(key.clone()) }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn arguments(t: Translations, tag: str, key: str, form: bool) -> Vec<str> {
+    let names = match t.own(tag, key) { .Some(text) => placeholders(text), .None => [] }
+    if form { names.retain({ n => n != "count" }) }
+    names
+}
+
+/// Whether a key's last part is a form for counting.
+priv fn counts(key: str) -> bool { key.contains(".") && Plural.parse(after_last(key, ".")).is_some() }
+
+/// Whether `tag` has another text that is taken where `key` is asked for: `files.other` or `files`
+/// for `files.few`, and `files.other` for `files`, which a language with one form can write alone.
+priv fn stands_in(t: Translations, tag: str, key: str) -> bool {
+    if t.own(tag, "$key.other").is_some() { return true }
+    if !counts(key) { return false }
+    let stem = key[..key.len() - after_last(key, ".").len() - 1].clone()
+    t.own(tag, "$stem.other").is_some() || t.own(tag, stem).is_some()
+}
+
+priv fn has_parent(t: Translations, tag: str) -> bool {
+    let tags = t.locales()
+    let shorter = parents(tag.replace("_", "-"))
+    for i in 1..shorter.len() {
+        if tags.contains(shorter[i]) { return true }
+    }
+    false
+}
+
+/// The most keys a message lists.
+priv const LISTED: u64 = 5
+
+/// The problem as a line for a developer.
+pub fn Problem.message(p: Problem) -> str {
+    match p {
+        .Arguments { tag, key, found, expected, base } =>
+            "locales: `$tag` key ${std.text.fmt_quoted(key)} has placeholders ${listed(found)} (expected ${listed(expected)} from `$base`)"
+        .Missing { tag, keys } => {
+            let shown: Vec<str> = []
+            for i in 0..std.num.min<u64>(keys.len(), LISTED) { shown.push(std.text.fmt_quoted(keys[i])) }
+            let noun = if keys.len() == 1 { "key" } else { "keys" }
+            let tail = if keys.len() > LISTED { " (and ${keys.len() - LISTED} more)" } else { "" }
+            "locales: `$tag` is missing ${keys.len()} $noun: ${joined(shown, ", ")}$tail"
+        }
+    }
+}
+
+priv fn listed(names: Vec<str>) -> str {
+    if names.is_empty() { return "none" }
+    joined(names.map({ n => "`%{$n}`" }), ", ")
+}

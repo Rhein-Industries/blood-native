@@ -1,0 +1,340 @@
+// Ported from nsh crates/nsh-testing/src/headless/pointer.rs and drag.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Steps that need a pointer: finding what a selector means for them, checking that a pointer gets
+/// there, and moving it.
+namespace testing
+
+/// What the parts of a double click are apart, in milliseconds.
+priv const CLICK_GAP: f64 = 80.0
+
+/// How far a drag goes in one frame, in points.
+priv const DRAG_STEP: f64 = 10.0
+
+@derive(Copy) priv struct Pressing { clicks: u32 = 1, button: u32 = 0, mods: u32 = 0, at: Option<layout.Point> = .None, hold: f64 = 0.0 }
+
+/// What a step is after, which decides which node around a match it means.
+@derive(Copy, Eq) priv enum Aim { Any, Press, Context, Drop, Drag }
+
+/// Whether the node takes part in what a step is after.
+priv fn takes(scene: native.Scene, i: u64, aim: Aim) -> bool {
+    let n = scene.nodes[i]
+    match aim {
+        .Any => true
+        .Context => n.wants & native.WANTS_CONTEXT != 0
+        .Drop => n.wants & native.WANTS_DROP != 0
+        .Drag => n.wants & (native.WANTS_POINTER | native.WANTS_PRESS) != 0 && n.kind != .Control || n.content is .Control(c) && c.kind == .Slider
+        .Press => n.content is .Field(_) || is_interactive(n) || n.kind != .Control && n.wants & (native.WANTS_PRESS | native.WANTS_POINTER | native.FOCUSABLE) != 0
+    }
+}
+
+/// The nearest node from `i` outwards that takes part, or `NONE`.
+priv fn taker(p: Platform, scene: native.Scene, i: u64, aim: Aim) -> u64 {
+    for k in outwards(p.screen, i) { if takes(scene, k, aim) { return k } }
+    NONE
+}
+
+/// A match and the node around it that a step is for, by id, as both may move with every event.
+@derive(Copy) priv struct Target { seen: u64, taker: u64 }
+
+priv fn aim_name(aim: Aim) -> str {
+    match aim { .Any => "view", .Press => "pressable view", .Context => "view with a context menu", .Drop => "view that takes drops", .Drag => "view that can be dragged" }
+}
+
+/// What the selector means for a step. Several matches inside one taker are one.
+priv fn target_of(p: Platform, scene: native.Scene, on: str, aim: Aim) -> Target fails { Failure } {
+    let sel = Selector.parse(on)?
+    let found = resolve(p.screen, scene, p.focused, sel)
+    if found.len() == 0 { fail not_there(p, scene, sel, aim_name(aim)) }
+    let targets: Vec<Target> = []
+    let off: Vec<u64> = []
+    for i in found {
+        let t = taker(p, scene, i, aim)
+        if t == NONE { continue }
+        let known = false
+        for x in targets { if x.taker == scene.nodes[t].id { known = true } }
+        if known || off.contains(t) { continue }
+        // Hovering a disabled view is fine. Everything else is not.
+        if aim != .Any && p.screen.disabled[t] { off.push(t); continue }
+        targets.push(Target { seen: scene.nodes[i].id, taker: scene.nodes[t].id })
+    }
+    if targets.len() == 1 { return targets[0] }
+    if targets.len() > 1 {
+        fail refused(p, scene, .Ambiguous, "`$on` matches ${targets.len()} ${aim_name(aim)}s: say which (`$on >> nth=0`), or look inside a view around it (`id:list >> $on`)", [index_of(scene, t.seen) ?? 0 for t in targets])
+    }
+    if off.len() > 0 { fail refused(p, scene, .Disabled, "`$on` is disabled", off) }
+    let why = match aim { .Press => "hears a press", .Context => "asks for a context menu", .Drop => "takes a drop", .Drag => "can be dragged", .Any => "is there" }
+    fail refused(p, scene, .NotFound, "nothing at `$on` $why, nor does anything around it", found)
+}
+
+/// Says that nothing matches, and whether something would if the user could see it.
+priv fn not_there(p: Platform, scene: native.Scene, sel: Selector, what: str) -> Failure {
+    let message = "no $what matches `${sel.source}`"
+    let about: Vec<u64> = []
+    let all = p.screen.clone()
+    for on in mut all.shown { on = true }
+    let unseen = resolve(all, scene, p.focused, sel)
+    if unseen.len() > 0 {
+        let i = unseen[0]
+        message.push("; ${called(p, scene, i)} is declared but ${if p.screen.hidden[i] { "hidden" } else if is_empty(p.screen.drawn[i]) { "has no size" } else { "cut off by what is around it" }}")
+        about.push(i)
+    }
+    message.push(on_screen(p, scene))
+    refused(p, scene, .NotFound, move message, about)
+}
+
+/// How messages name a node: the shortest selector that finds only it, or its text.
+priv fn called(p: Platform, scene: native.Scene, i: u64) -> str {
+    if i == 0 { return "the window itself" }
+    let n = scene.nodes[i]
+    let same: u64 = 0
+    for k in 0..scene.nodes.len() { if scene.nodes[k].key == n.key && (p.screen.shown[k] || k == i) { same += 1 } }
+    if n.key.is_empty() { return "`view:${n.id}`" }
+    if same == 1 { "`id:${n.key}`" } else { "`id:${path_of(p.screen, scene.nodes, i)}`" }
+}
+
+/// Where a pointer has to go for a step, once what it is for has been scrolled into view.
+priv fn place_of<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str, t: Target, at: Option<layout.Point>, aim: Aim) -> layout.Point fails { Failure } {
+    pump(mut d)?
+    let i = index_of(d.app.scene, t.seen) ?? 0
+    if is_empty(d.platform.screen.visible[i]) {
+        reveal(mut d.platform, d.app.scene, i)
+        pump(mut d)?
+        i = index_of(d.app.scene, t.seen) ?? 0
+    }
+    if i == 0 { fail refused(d.platform, d.app.scene, .NotFound, "`$on` went away when it was scrolled into view", []) }
+    let seen = d.platform.screen.visible[i]
+    if is_empty(seen) { fail refused(d.platform, d.app.scene, .Covered, "`$on` is out of sight, and scrolling does not show it", [i]) }
+    let to = match at { .Some(own) => mapped(d.platform.screen.at[i], own), .None => middle(seen) }
+    if at is .Some(own) && !holds(seen, to) { fail refused(d.platform, d.app.scene, .Invalid, "${shown_point(own)} is not a place in `$on` that can be seen", [i]) }
+    check_reach(d.platform, d.app.scene, on, t, to, aim)?
+    to
+}
+
+/// Fails unless a pointer at `at` gets to the taker rather than to something in front of it.
+priv fn check_reach(p: Platform, scene: native.Scene, on: str, t: Target, at: layout.Point, aim: Aim) fails { Failure } {
+    let .Some(want) = index_of(scene, t.taker) else { fail refused(p, scene, .NotFound, "`$on` went away when the pointer came", []) }
+    // A press meant for something disabled was refused before, so this is news.
+    if aim != .Any && p.screen.disabled[want] { fail refused(p, scene, .Disabled, "`$on` turned disabled when the pointer came", [want]) }
+    let i = hit(p.screen, scene.nodes, at, aim == .Any)
+    let does = match aim { .Any => "the pointer", .Press | .Context => "a press there", .Drop => "a drop there", .Drag => "a drag there" }
+    if aim == .Press || aim == .Context || aim == .Drag {
+        let front = in_front_of(p.screen, scene, i)
+        if front.len() > 0 {
+            fail refused(p, scene, .Covered, "`$on` is behind ${called(p, scene, front[0])}, which is open: $does only closes that", [want, front[0]])
+        }
+    }
+    let got = if aim == .Any { if is_within(p.screen, i, want) { want } else { i } } else { taker(p, scene, i, aim) }
+    if got == want { return }
+    for k in outwards(p.screen, want) {
+        if scene.nodes[k].look.inert { fail refused(p, scene, .Covered, "`$on` lets the pointer through: ${called(p, scene, k)} is inert", [want]) }
+    }
+    fail refused(p, scene, .Covered, "`$on` is covered: $does reaches ${called(p, scene, if got == NONE { i } else { got })}", [want, if got == NONE { i } else { got }])
+}
+
+/// Brings the pointer to what a step is for. The view may change as the pointer arrives, so it is
+/// looked at again after that.
+priv fn go_to<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str, t: Target, at: Option<layout.Point>, mods: u32, aim: Aim) fails { Failure } {
+    let to = place_of(mut d, on, t, at, aim)?
+    point_to(mut d.platform, d.app.scene, .Some(to), mods)
+    pump(mut d)?
+    check_reach(d.platform, d.app.scene, on, t, to, aim)?
+}
+
+priv fn check_free(p: Platform) fails { Failure } {
+    if p.held is .Some(_) { fail failed(.Invalid, "the mouse button is still down: `release` it first") }
+}
+
+priv fn do_press<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str, how: Pressing) fails { Failure } {
+    check_free(d.platform)?
+    if how.button != 0 && how.button != 2 { fail failed(.Unsupported, "apps hear of presses of the main button (0) and the secondary one (2), not of button ${how.button}") }
+    let aim = if how.button == 2 { Aim.Context } else { Aim.Press }
+    let t = target_of(d.platform, d.app.scene, on, aim)?
+    go_to(mut d, on, t, how.at, how.mods, aim)?
+    for n in 1..how.clicks + 1 {
+        press_down(mut d.platform, d.app.scene, how.button, how.mods, n)
+        pump(mut d)?
+        if how.hold > 0.0 { let end = later_by(d, how.hold)?; run_until(mut d, end)? }
+        press_up(mut d.platform, d.app.scene, how.mods)
+        pump(mut d)?
+        if n < how.clicks { let end = d.platform.now + CLICK_GAP; run_until(mut d, end)? }
+    }
+}
+
+priv fn do_press_outside<S, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
+    check_free(d.platform)?
+    if front_overlay(d.platform.screen).is_none() { fail refused(d.platform, d.app.scene, .NotFound, "nothing is open that a press outside could close", []) }
+    // Anywhere will do where the press reaches something further back.
+    for y in 0..20 {
+        for x in 0..20 {
+            let at = layout.Point { x: d.platform.env.width * (x.to_f64() + 0.5) / 20.0, y: d.platform.env.height * (y.to_f64() + 0.5) / 20.0 }
+            if in_front_of(d.platform.screen, d.app.scene, hit(d.platform.screen, d.app.scene.nodes, at)).len() == 0 { continue }
+            point_to(mut d.platform, d.app.scene, .Some(at), 0)
+            pump(mut d)?
+            press_down(mut d.platform, d.app.scene, 0, 0, 1)
+            pump(mut d)?
+            press_up(mut d.platform, d.app.scene, 0)
+            return
+        }
+    }
+    let front = front_overlay(d.platform.screen) ?? 0
+    fail refused(d.platform, d.app.scene, .Covered, "${called(d.platform, d.app.scene, front)} covers the whole window, so there is no outside", [front])
+}
+
+priv fn do_hover<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str) fails { Failure } {
+    let t = target_of(d.platform, d.app.scene, on, .Any)?
+    if d.platform.held.is_none() { go_to(mut d, on, t, .None, 0, .Any)?; return }
+    // What is dragged may well be in front, so a held button only needs the place.
+    let i = index_of(d.app.scene, t.seen) ?? 0
+    let seen = d.platform.screen.visible[i]
+    if is_empty(seen) { fail refused(d.platform, d.app.scene, .Covered, "`$on` is out of sight, so there is no dragging to it: scroll until it can be seen", [i]) }
+    point_to(mut d.platform, d.app.scene, .Some(middle(seen)), 0)
+}
+
+priv fn pointer_at(p: Platform) -> layout.Point fails { Failure } {
+    match p.pointer { .Some(at) => at, .None => fail failed(.Invalid, "the pointer is not in the window: `hover` something first") }
+}
+
+/// The longest way to move or scroll, in points: far more than any window has.
+priv const FARTHEST: f64 = 1000000.0
+
+priv fn check_distance(dx: f64, dy: f64) fails { Failure } {
+    let ok = dx.abs() <= FARTHEST && dy.abs() <= FARTHEST
+    if !ok { fail failed(.Invalid, "$dx, $dy is no distance to go: give numbers of points") }
+}
+
+priv fn do_move<S, Msg: Storable>(mut d: Driver<S, Msg>, dx: f64, dy: f64, mods: u32) fails { Failure } {
+    check_distance(dx, dy)?
+    let at = pointer_at(d.platform)?
+    point_to(mut d.platform, d.app.scene, .Some(layout.Point { x: at.x + dx, y: at.y + dy }), mods)
+}
+
+priv fn do_hold<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str, mods: u32, at: Option<layout.Point>) fails { Failure } {
+    check_free(d.platform)?
+    let t = target_of(d.platform, d.app.scene, on, .Press)?
+    go_to(mut d, on, t, at, mods, .Press)?
+    press_down(mut d.platform, d.app.scene, 0, mods, 1)
+}
+
+priv fn do_release<S, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
+    if d.platform.held.is_none() { fail failed(.Invalid, "no mouse button is down") }
+    press_up(mut d.platform, d.app.scene, 0)
+}
+
+/// Drags by a distance, or to the middle of what `to` names.
+priv fn do_drag<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str, to: str, dx: f64, dy: f64, mods: u32, hold: f64) fails { Failure } {
+    check_free(d.platform)?
+    check_distance(dx, dy)?
+    let t = target_of(d.platform, d.app.scene, on, .Drag)?
+    go_to(mut d, on, t, .None, mods, .Drag)?
+    let from = pointer_at(d.platform)?
+    let end = layout.Point { x: from.x + dx, y: from.y + dy }
+    if !to.is_empty() {
+        let there = target_of(d.platform, d.app.scene, to, .Any)?
+        let i = index_of(d.app.scene, there.seen) ?? 0
+        if is_empty(d.platform.screen.visible[i]) { fail refused(d.platform, d.app.scene, .Covered, "`$to` is out of sight, so there is no dragging to it: scroll until both can be seen", [i]) }
+        end = middle(d.platform.screen.visible[i])
+    }
+    press_down(mut d.platform, d.app.scene, 0, mods, 1)
+    pump(mut d)?
+    if hold > 0.0 { let t = later_by(d, hold)?; run_until(mut d, t)? }
+    let way = std.f64.hypot(end.x - from.x, end.y - from.y)
+    let steps = std.f64.max(std.f64.ceil(way / DRAG_STEP), 1.0).to_u64()
+    for k in 1..steps + 1 {
+        let part = k.to_f64() / steps.to_f64()
+        point_to(mut d.platform, d.app.scene, .Some(layout.Point { x: from.x + (end.x - from.x) * part, y: from.y + (end.y - from.y) * part }), mods)
+        let next = d.platform.now + FRAME
+        run_until(mut d, next)?
+        if d.platform.quit { return }
+    }
+    press_up(mut d.platform, d.app.scene, mods)
+}
+
+// ---- scrolling ----
+
+/// The scroll view that the node is, stands in or holds.
+priv fn scroller_of(p: Platform, scene: native.Scene, i: u64) -> u64 {
+    for k in outwards(p.screen, i) { if scene.nodes[k].kind == .Scroll { return k } }
+    for k in i + 1..scene.nodes.len() { if p.screen.shown[k] && is_within(p.screen, k, i) && scene.nodes[k].kind == .Scroll { return k } }
+    NONE
+}
+
+priv fn cannot_scroll(p: Platform, scene: native.Scene, on: str, i: u64, dx: f64, dy: f64) -> Failure {
+    let at = p.offsets.get(scene.nodes[i].id) ?? layout.Point {}
+    let end = scroll_room(scene.nodes[i])
+    refused(p, scene, .Unexpected, "`$on` cannot scroll by ${shown_number(dx)}, ${shown_number(dy)}: it is at ${shown_point(at)} of ${shown_point(end)}", [i])
+}
+
+priv fn do_wheel<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str, wheel: native.Wheel) fails { Failure } {
+    check_distance(wheel.dx, wheel.dy)?
+    let t = target_of(d.platform, d.app.scene, on, .Any)?
+    go_to(mut d, on, t, .None, wheel.mods, .Any)?
+    let at = pointer_at(d.platform)?
+    if turn_wheel(mut d.platform, d.app.scene, at, wheel) { return }
+    let i = index_of(d.app.scene, t.seen) ?? 0
+    for k in outwards(d.platform.screen, i) {
+        if d.app.scene.nodes[k].kind == .Scroll { fail cannot_scroll(d.platform, d.app.scene, on, k, wheel.dx, wheel.dy) }
+    }
+    fail refused(d.platform, d.app.scene, .NotFound, "nothing at `$on` scrolls or hears the wheel, nor does anything around it", [i])
+}
+
+priv fn do_scroll<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str, dx: f64, dy: f64) fails { Failure } {
+    check_distance(dx, dy)?
+    let sel = Selector.parse(on)?
+    let found = resolve(d.platform.screen, d.app.scene, d.platform.focused, sel)
+    if found.len() == 0 { fail not_there(d.platform, d.app.scene, sel, "scroll view") }
+    let views: Vec<u64> = []
+    for i in found {
+        let k = scroller_of(d.platform, d.app.scene, i)
+        if k != NONE && !views.contains(k) { views.push(k) }
+    }
+    if views.len() == 0 { fail refused(d.platform, d.app.scene, .NotFound, "`$on` does not scroll, nor does anything around or in it", found) }
+    if views.len() > 1 { fail refused(d.platform, d.app.scene, .Ambiguous, "`$on` matches ${views.len()} scroll views: say which (`$on >> nth=0`)", views) }
+    let i = views[0]
+    let id = d.app.scene.nodes[i].id
+    go_to(mut d, on, Target { seen: id, taker: id }, .None, 0, .Any)?
+    let k = index_of(d.app.scene, id) ?? 0
+    let off = d.platform.offsets.get(id) ?? layout.Point {}
+    if !scroll_node(mut d.platform, d.app.scene, k, layout.Point { x: off.x + dx, y: off.y + dy }) { fail cannot_scroll(d.platform, d.app.scene, on, k, dx, dy) }
+}
+
+priv fn do_reveal<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str) fails { Failure } {
+    let t = target_of(d.platform, d.app.scene, on, .Any)?
+    reveal(mut d.platform, d.app.scene, index_of(d.app.scene, t.seen) ?? 0)
+    pump(mut d)?
+    let .Some(i) = index_of(d.app.scene, t.seen) else { fail refused(d.platform, d.app.scene, .NotFound, "`$on` went away when it was scrolled into view", []) }
+    if is_empty(d.platform.screen.visible[i]) { fail refused(d.platform, d.app.scene, .Covered, "`$on` is out of sight, and scrolling does not show it", [i]) }
+}
+
+// ---- things from other apps ----
+
+priv fn do_drag_over<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str) fails { Failure } {
+    let t = target_of(d.platform, d.app.scene, on, .Drop)?
+    let _ = place_of(mut d, on, t, .None, .Drop)?
+    drag_over(mut d.platform, t.taker)
+}
+
+priv fn do_drop<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str, move what: native.Drop) fails { Failure } {
+    do_drag_over(mut d, on)?
+    let id = d.platform.dragging
+    pump(mut d)?
+    if index_of(d.app.scene, id).is_none() { fail refused(d.platform, d.app.scene, .NotFound, "`$on` went away when something was dragged over it", []) }
+    d.platform.dragging = 0
+    tell(mut d.platform, id, .Drop(move what))
+}
+
+// ---- sliders ----
+
+priv fn do_slide<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str, to: f64) fails { Failure } {
+    let t = target_of(d.platform, d.app.scene, on, .Drag)?
+    let i = index_of(d.app.scene, t.taker) ?? 0
+    let is_slider = d.app.scene.nodes[i].content is .Control(_)
+    if !is_slider { fail refused(d.platform, d.app.scene, .NotFound, "`$on` is not one of the platform's sliders: `drag` it", [i]) }
+    if d.app.scene.nodes[i].content is .Control(c) {
+        let inside = to >= c.lo && to <= c.hi
+        if !inside { fail refused(d.platform, d.app.scene, .Invalid, "`$on` goes from ${shown_number(c.lo)} to ${shown_number(c.hi)}, not to ${shown_number(to)}", [i]) }
+    }
+    go_to(mut d, on, t, .None, 0, .Drag)?
+    let k = index_of(d.app.scene, t.taker) ?? 0
+    d.platform.by_key = false
+    set_focus(mut d.platform, d.app.scene, t.taker)
+    if d.app.scene.nodes[k].content is .Control(c) { slide(mut d.platform, t.taker, c, to) }
+}

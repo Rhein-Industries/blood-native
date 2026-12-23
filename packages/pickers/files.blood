@@ -1,0 +1,243 @@
+// Ported from nsh crates/nsh-core/src/picker.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Picking images and files: what is asked of the system's picker, what is done with an image it
+/// gives back, and what the app gets. Showing the picker, reading files and coding images are the
+/// platform's part.
+namespace pickers
+
+/// No pick gives more files than this.
+pub const MAX_PICKED: u64 = 100
+
+/// A larger file is not read, whatever the app asks, since all of it would have to fit in memory.
+pub const MAX_PICKED_FILE_BYTES: u64 = 512 * 1024 * 1024
+
+pub const DEFAULT_JPEG_QUALITY: f64 = 0.9
+
+@derive(Copy, Eq, Show) pub enum ImageFormat {
+    /// What every browser and server takes: JPEG, PNG, GIF and WebP stay, others become a JPEG.
+    Compatible
+    /// As the image is stored, unless it has to be coded again for another reason.
+    Current
+}
+
+/// A pick of images.
+@derive(Copy, Eq, Show) pub struct ImagePick {
+    /// At most this many, from 1 to `MAX_PICKED`. Other numbers count as the nearest of those.
+    pub limit: u64 = 1
+    /// Images with a longer side than this are scaled down to it.
+    pub max_side: Option<u32> = .None
+    /// Of the JPEGs that are written, from 0 for the smallest to 1 for the best. Without it a JPEG
+    /// that needs no other change stays as it is.
+    pub quality: Option<f64> = .None
+    pub format: ImageFormat = .Compatible
+}
+
+/// How to write a picked image again, or not to.
+@derive(Copy, Eq, Show) pub enum Coding { Keep, Png, Jpeg }
+
+/// What to do with one picked image.
+@derive(Eq) pub struct ImagePlan {
+    /// Unless it is `Keep`, decode the image, turn it upright, scale it to `size` and write it so.
+    pub coding: Coding
+    /// The type of the bytes that come out.
+    pub mime: str
+    pub size: PixelSize
+    pub quality: f64
+}
+
+/// Whether the user may pick several.
+pub fn ImagePick.is_multiple(p: ImagePick) -> bool { allowed(p.limit) > 1 }
+
+priv fn allowed(limit: u64) -> u64 { std.num.min(std.num.max(limit, 1), MAX_PICKED) }
+
+/// What to do with an image of type `mime` that shows `size` pixels, with its orientation applied.
+/// An image of an unknown size stays as it is.
+pub fn ImagePick.plan(p: ImagePick, mime: str, size: PixelSize) -> ImagePlan {
+    let kind = std.text.lower(mime)
+    let quality = std.f64.clamp(p.quality ?? DEFAULT_JPEG_QUALITY, 0.0, 1.0)
+    let coding = if size.is_empty() { Coding.Keep } else { p.coding(kind, size) }
+    match coding {
+        .Keep => ImagePlan { coding, mime: kind, size, quality }
+        .Png => ImagePlan { coding, mime: "image/png", size: p.scaled(size), quality }
+        .Jpeg => ImagePlan { coding, mime: "image/jpeg", size: p.scaled(size), quality }
+    }
+}
+
+priv fn ImagePick.coding(p: ImagePick, mime: str, size: PixelSize) -> Coding {
+    let scales = p.scaled(size) != size
+    // The other formats lose what a PNG keeps, such as transparency.
+    if scales && mime == "image/png" { return .Png }
+    let converts = p.format == .Compatible && !["image/jpeg", "image/png", "image/gif", "image/webp"].to_vec().contains(mime)
+    if scales || converts || p.quality.is_some() && mime == "image/jpeg" { .Jpeg } else { .Keep }
+}
+
+/// `size` made to fit `max_side`, with its proportions.
+pub fn ImagePick.scaled(p: ImagePick, size: PixelSize) -> PixelSize {
+    let longer = std.num.max(size.width, size.height)
+    let max = std.num.max(p.max_side ?? longer, 1)
+    if longer <= max { return size }
+    PixelSize { width: fitted(size.width, max, longer), height: fitted(size.height, max, longer) }
+}
+
+/// `side` times `max / longer`, rounded and at least 1.
+priv fn fitted(side: u32, max: u32, longer: u32) -> u32 {
+    let whole = longer.to_u64()
+    std.num.max((side.to_u64() * max.to_u64() + whole / 2) / whole, 1).to_u32()
+}
+
+/// The open dialog for a platform without a picker of images, whose filter is called `label`. A
+/// platform that cannot code images again gets only those that need not be.
+pub fn ImagePick.dialog(p: ImagePick, label: str) -> OpenDialog {
+    let extensions: Vec<str> = ["jpg", "jpeg", "jpe", "png", "gif", "webp"]
+    if p.format == .Current {
+        for ext in ["heic", "heif", "avif", "tif", "tiff", "bmp"] { extensions.push(ext.clone()) }
+    }
+    OpenDialog { multiple: p.is_multiple(), filters: [FileFilter { name: label.clone(), extensions }] }
+}
+
+/// What the app gets of the images a picker gave.
+pub fn ImagePick.finish(p: ImagePick, move files: Vec<PickedFile>) -> Vec<PickedFile> {
+    files.truncate(allowed(p.limit))
+    for f in mut files { f.complete() }
+    files
+}
+
+/// A pick of files of any type.
+@derive(Eq) pub struct FilePick {
+    /// At most this many, from 1 to `MAX_PICKED`. Other numbers count as the nearest of those.
+    pub limit: u64 = 1
+    /// The types offered, the first one chosen. A picker may let other files through all the same.
+    pub filters: Vec<FileFilter> = []
+    /// Larger files come with their name and size only. `MAX_PICKED_FILE_BYTES` holds in any case.
+    pub max_bytes: Option<u64> = .None
+}
+
+pub fn FilePick.is_multiple(p: FilePick) -> bool { allowed(p.limit) > 1 }
+
+/// Whether a file of `len` bytes is read. Of a larger one the app gets a `PickedFile.too_large`.
+pub fn FilePick.reads(p: FilePick, len: u64) -> bool {
+    len <= std.num.min(p.max_bytes ?? MAX_PICKED_FILE_BYTES, MAX_PICKED_FILE_BYTES)
+}
+
+pub fn FilePick.dialog(p: FilePick) -> OpenDialog {
+    OpenDialog { multiple: p.is_multiple(), filters: usable(p.filters) }
+}
+
+/// What the app gets of the files a picker gave. One that turns out to be larger than the pick
+/// reads loses its bytes.
+pub fn FilePick.finish(p: FilePick, move files: Vec<PickedFile>) -> Vec<PickedFile> {
+    files.truncate(allowed(p.limit))
+    for f in mut files {
+        if f.mime.is_empty() { f.mime = mime_of_file(f.name, f.data) }
+        if f.status == .Read {
+            f.len = f.data.len()
+            if !p.reads(f.len) {
+                f.status = .TooLarge
+                f.data = []
+            }
+        }
+        f.name = last_part(f.name)
+        if f.name.is_empty() { f.name = "file" }
+    }
+    files
+}
+
+@derive(Copy, Eq, Show) pub enum PickedStatus {
+    Read
+    /// Larger than the pick reads. Only the name, the type and `len` are known.
+    TooLarge
+}
+
+/// A file the user picked.
+@derive(Eq) pub struct PickedFile {
+    pub name: str = ""
+    pub mime: str = ""
+    pub data: Vec<u8> = []
+    /// Of an image, in pixels as it shows. Empty for other files.
+    pub size: PixelSize = PixelSize {}
+    /// When it was last changed, in milliseconds since 1970.
+    pub modified_ms: Option<i64> = .None
+    /// In bytes. Of a file that was not read, what the system says.
+    pub len: u64 = 0
+    pub status: PickedStatus = .Read
+}
+
+/// A file with its bytes. An empty `mime` is found from the bytes and the name, the size of an
+/// image from its bytes, and an image's name gets the extension of its type.
+pub fn PickedFile.new(name: str, mime: str, move data: Vec<u8>) -> PickedFile {
+    let f = PickedFile { name: name.clone(), mime: mime.clone(), data }
+    f.complete()
+    f
+}
+
+/// A file of `len` bytes that was not read.
+pub fn PickedFile.too_large(name: str, mime: str, len: u64) -> PickedFile {
+    PickedFile {
+        name: name.clone(), len, status: .TooLarge
+        mime: if mime.is_empty() { mime_of_file(name, b"") } else { mime.clone() }
+    }
+}
+
+priv fn PickedFile.complete(mut f: PickedFile) {
+    if f.status == .Read { f.len = f.data.len() }
+    if f.mime.is_empty() { f.mime = mime_of_file(f.name, f.data) }
+    if f.size.is_empty() { f.size = image_size(f.data) ?? PixelSize {} }
+    f.name = name_with_type(f.name, f.mime)
+}
+
+/// The extension of an image's type, `jpg` for `image/jpeg`.
+pub fn image_extension(mime: str) -> Option<str> {
+    match std.text.lower(mime) {
+        "image/jpeg" => .Some("jpg")
+        "image/png" => .Some("png")
+        "image/gif" => .Some("gif")
+        "image/webp" => .Some("webp")
+        "image/heic" => .Some("heic")
+        "image/heif" => .Some("heif")
+        "image/avif" => .Some("avif")
+        "image/tiff" => .Some("tiff")
+        "image/bmp" => .Some("bmp")
+        _ => .None
+    }
+}
+
+/// The type of a file: that of its bytes if they are an image, else that of its name, else
+/// `application/octet-stream`.
+pub fn mime_of_file(name: str, bytes: [u8]) -> str {
+    if image_type(bytes) is .Some(t) { return t.mime() }
+    let ext = std.text.lower(split_extension(last_part(name)).1)
+    match ext {
+        "jpe" => "image/jpeg"
+        "log" => "text/plain"
+        "doc" => "application/msword"
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "xls" => "application/vnd.ms-excel"
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "ppt" => "application/vnd.ms-powerpoint"
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        _ => std.mime.from_extension(ext) ?? "application/octet-stream"
+    }
+}
+
+/// The name before the last dot and what follows it, which is empty without a dot.
+priv fn split_extension(name: str) -> (str, str) {
+    let dot = name.len()
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = i }
+    }
+    if dot == name.len() { return (name.clone(), "") }
+    (name[..dot].clone(), name[dot + 1..].clone())
+}
+
+/// The name of an image with the extension of its type, without folders: `IMG_0042.HEIC` as a JPEG
+/// is `IMG_0042.jpg`. A file of another type keeps its name.
+pub fn name_with_type(name: str, mime: str) -> str {
+    let own = last_part(name)
+    let .Some(ext) = image_extension(mime) else { return if own.is_empty() { "file" } else { own } }
+    let parts = split_extension(own)
+    let named = mime_of_file(own, b"")
+    // A long last part is a piece of the name, as in `v1.2 draft`.
+    let is_extension = image_extension(named).is_some() || parts.1.len() <= 4
+    let stem = if is_extension { parts.0.clone() } else { own.clone() }
+    if stem.is_empty() { return "image.$ext" }
+    if named == std.text.lower(mime) { own } else { "$stem.$ext" }
+}

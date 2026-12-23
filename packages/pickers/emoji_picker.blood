@@ -1,0 +1,398 @@
+// Ported from nsh crates/nsh-base/src/emoji_picker/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// An emoji picker: a search field over the emoji in rows of cells, one of which is highlighted.
+/// The keyboard focus stays in the search field, or on the picker if it has none.
+///
+/// The view shows `grid()`, asks `entry_at` what to put in a cell and `header` in a header row,
+/// says which rows are in view with `viewed`, and does what the events ask.
+namespace pickers
+
+@derive(Eq) pub struct EmojiHeading { pub group: EmojiGroup, pub text: str }
+
+@derive(Eq) pub struct EmojiOptions {
+    /// Cells in a row.
+    pub columns: u64 = 8
+    /// The groups to show, in order.
+    pub groups: Vec<EmojiGroup> = [
+        .Recent, .SmileysEmotion, .PeopleBody, .AnimalsNature, .FoodDrink, .TravelPlaces, .Activities, .Objects, .Symbols, .Flags,
+    ]
+    /// The emoji used last, the newest first. See `add_recent`.
+    pub recent: Vec<str> = []
+    /// A group without a heading has no header row, unless `all_headers` is set.
+    pub headings: Vec<EmojiHeading> = []
+    /// For headers that show an icon instead of words.
+    pub all_headers: bool = false
+    /// Names in the app's language.
+    pub names: Vec<EmojiName> = []
+    /// Leaves out emoji added after this version, which older systems have no pictures for.
+    pub newest: Option<Version> = .None
+    pub searchable: bool = true
+    /// The tone of every emoji that has skin tones.
+    pub skin_tone: SkinTone = .None
+    /// The layout runs from right to left.
+    pub rtl: bool = false
+}
+
+/// What an emoji is.
+@derive(Eq) pub struct EmojiEntry {
+    /// As it is shown and chosen, with the skin tone.
+    pub emoji: str
+    /// Without a skin tone, which is what to keep as a recent one.
+    pub base: str
+    /// In the app's language if the app named it.
+    pub name: str
+    pub keywords: Vec<str>
+    pub group: EmojiGroup
+    pub version: Version
+    pub has_skin_tones: bool
+}
+
+/// What a header row shows. `heading` is empty if the app gave none, and `first` is the first emoji
+/// of the group.
+@derive(Eq) pub struct EmojiHeader { pub group: EmojiGroup, pub heading: str, pub first: str }
+
+@derive(Copy, Eq, Show) pub enum Edge { Top, Bottom }
+
+@derive(Eq) pub enum EmojiEvent {
+    /// The user changed the text of the search field, or Escape cleared it.
+    Query(str)
+    /// Another emoji is highlighted, or none.
+    Highlight(Option<EmojiEntry>)
+    /// A screen reader should say this name: the keys moved the highlight, not the focus.
+    Announce(str)
+    /// Scroll so that this row lies at the edge of the view.
+    Scroll { row: u64, to: Edge }
+    /// Another group is at the top of the view.
+    Group(EmojiGroup)
+    Select { entry: EmojiEntry, skin_tone: SkinTone }
+    /// Escape without a query: close whatever holds the picker.
+    Cancel
+}
+
+pub struct EmojiPicker {
+    options: EmojiOptions
+    catalog: EmojiCatalog
+    index: EmojiIndex
+    /// The text of the search field.
+    query: str = ""
+    /// The query as it is searched for. Empty while the groups show.
+    wanted: str = ""
+    /// The matches of `wanted` in the whole catalog.
+    matches: Vec<u64> = []
+    grid: EmojiGrid = EmojiGrid {}
+    /// The highlighted cell, and the emoji in it, which the highlight follows to another cell.
+    cell: Option<u64> = .None
+    highlighted: Option<u64> = .None
+    /// The first and last row wholly in view.
+    view_rows: Option<(u64, u64)> = .None
+    /// The highlight has to come into view as soon as the view says what it shows.
+    is_waiting: bool = false
+    /// The group last reported at the top.
+    group: Option<EmojiGroup> = .None
+    pointer: Option<(f64, f64)> = .None
+}
+
+/// The rows of a page before the view says how many it shows.
+priv const PAGE: u64 = 6
+
+/// Whether the highlight moved with the keyboard, and has to be shown and said.
+@derive(Copy) priv enum Via { Keys, Pointer }
+
+pub fn EmojiPicker.new(move options: EmojiOptions) -> EmojiPicker {
+    EmojiPicker.with_catalog(EmojiCatalog.new(), move options)
+}
+
+/// A picker of other emoji than Unicode's, or of a table in another language.
+pub fn EmojiPicker.with_catalog(move catalog: EmojiCatalog, move options: EmojiOptions) -> EmojiPicker {
+    let index = EmojiIndex.new(catalog, options.names)
+    let p = EmojiPicker { options, catalog, index }
+    p.lay_rows()
+    p
+}
+
+pub fn EmojiPicker.options(p: EmojiPicker) -> view EmojiOptions { p.options }
+
+pub fn EmojiPicker.catalog(p: EmojiPicker) -> view EmojiCatalog { p.catalog }
+
+pub fn EmojiPicker.grid(p: EmojiPicker) -> view EmojiGrid { p.grid }
+
+pub fn EmojiPicker.query(p: EmojiPicker) -> str { p.query.clone() }
+
+/// Whether the matches of a query show instead of the groups.
+pub fn EmojiPicker.is_searching(p: EmojiPicker) -> bool { !p.wanted.is_empty() }
+
+/// How many emoji show.
+pub fn EmojiPicker.count(p: EmojiPicker) -> u64 { p.grid.cells.len() }
+
+pub fn EmojiPicker.highlighted_cell(p: EmojiPicker) -> Option<u64> { p.cell }
+
+/// The highlighted emoji.
+pub fn EmojiPicker.highlighted(p: EmojiPicker) -> Option<EmojiEntry> { .Some(p.entry_of(p.highlighted?)) }
+
+/// What `emoji` is, whether it shows or not.
+pub fn EmojiPicker.entry(p: EmojiPicker, emoji: str) -> Option<EmojiEntry> { .Some(p.entry_of(p.catalog.find(emoji)?)) }
+
+pub fn EmojiPicker.entry_at(p: EmojiPicker, cell: u64) -> Option<EmojiEntry> {
+    .Some(p.entry_of(p.grid.cells.get_cloned(cell)?))
+}
+
+priv fn EmojiPicker.entry_of(p: EmojiPicker, emoji: u64) -> EmojiEntry {
+    let e = p.catalog.at(emoji)
+    let name = e.name.clone()
+    let keywords = e.keywords.clone()
+    if p.index.own_name(emoji) is .Some(own) {
+        name = own.name.clone()
+        for word in own.keywords { keywords.push(word.clone()) }
+    }
+    EmojiEntry {
+        emoji: e.with_tone(p.options.skin_tone), base: e.text.clone(), name, keywords
+        group: e.group, version: e.version, has_skin_tones: e.has_skin_tones()
+    }
+}
+
+/// What header row `row` shows, `None` for a row of cells.
+pub fn EmojiPicker.header(p: EmojiPicker, row: u64) -> Option<EmojiHeader> {
+    let .Header(section) = p.grid.rows.get_cloned(row)? else { return .None }
+    let group = p.grid.sections[section].group
+    let first = if p.grid.rows.get_cloned(row + 1)? is .Cells { section: s, start, count } { p.entry_at(start)?.emoji } else { "" }
+    .Some(EmojiHeader { group, heading: p.heading(group) ?? "", first })
+}
+
+priv fn EmojiPicker.heading(p: EmojiPicker, group: EmojiGroup) -> Option<str> {
+    for h in p.options.headings {
+        if h.group == group { return .Some(h.text.clone()) }
+    }
+    .None
+}
+
+// Changes from the app.
+
+/// Takes other options. The highlight stays on its emoji while that shows.
+pub fn EmojiPicker.set_options(mut p: EmojiPicker, move options: EmojiOptions) -> Vec<EmojiEvent> {
+    let renamed = options.names != p.options.names
+    p.options = move options
+    if renamed {
+        p.index = EmojiIndex.new(p.catalog, p.options.names)
+        p.matches = if p.is_searching() { ranked(p.index, p.wanted, .None) } else { [] }
+    }
+    let out: Vec<EmojiEvent> = []
+    p.search(mut out)
+    out
+}
+
+pub fn EmojiPicker.set_recent(mut p: EmojiPicker, move recent: Vec<str>) -> Vec<EmojiEvent> {
+    p.options.recent = move recent
+    let out: Vec<EmojiEvent> = []
+    p.search(mut out)
+    out
+}
+
+pub fn EmojiPicker.set_skin_tone(mut p: EmojiPicker, tone: SkinTone) { p.options.skin_tone = tone }
+
+/// Sets the text of the search field for the app. Unlike `typed`, it reports no `Query`.
+pub fn EmojiPicker.set_query(mut p: EmojiPicker, text: str) -> Vec<EmojiEvent> {
+    p.query = text.clone()
+    let out: Vec<EmojiEvent> = []
+    p.search(mut out)
+    out
+}
+
+/// Highlights `emoji` and brings it into view. Not used if it does not show.
+pub fn EmojiPicker.highlight(mut p: EmojiPicker, emoji: str) -> Reply<EmojiEvent> {
+    let .Some(number) = p.catalog.find(emoji) else { return Reply {} }
+    let .Some(cell) = p.grid.cell_of(number) else { return Reply {} }
+    let out: Vec<EmojiEvent> = []
+    p.set_highlight(.Some(cell), .Keys, mut out)
+    Reply { events: out, used: true }
+}
+
+/// Goes to a group, as its tab does. Not used if the group does not show.
+pub fn EmojiPicker.go_to(mut p: EmojiPicker, group: EmojiGroup) -> Reply<EmojiEvent> {
+    let .Some(row) = p.grid.row_of_group(group) else { return Reply {} }
+    let out: Vec<EmojiEvent> = [.Scroll { row, to: .Top }]
+    if !p.is_searching() { p.report_group(group, mut out) }
+    Reply { events: out, used: true }
+}
+
+// What the user does.
+
+/// The user changed the text of the search field.
+pub fn EmojiPicker.typed(mut p: EmojiPicker, text: str) -> Vec<EmojiEvent> {
+    let out: Vec<EmojiEvent> = [.Query(text.clone())]
+    p.query = text.clone()
+    p.search(mut out)
+    out
+}
+
+/// A key while the search field, or the picker without one, has the focus. Up, Down and the page
+/// keys move along the columns. Left and Right move along the cells while the field is empty, and
+/// are the caret's after that. Home and End are the field's too. Enter chooses, and so does Space
+/// without a field. Escape clears the query, then cancels.
+pub fn EmojiPicker.key(mut p: EmojiPicker, press: Press) -> Reply<EmojiEvent> {
+    if press.command || press.shift { return Reply {} }
+    let field = p.options.searchable
+    let along = !field || !p.is_searching()
+    match press.directed(p.options.rtl).key {
+        .Up => p.go(.Up)
+        .Down => p.go(.Down)
+        .Left if along => p.go(.Previous)
+        .Right if along => p.go(.Next)
+        .PageUp => p.go(.PageUp(p.page()))
+        .PageDown => p.go(.PageDown(p.page()))
+        .Home if !field => p.go(.First)
+        .End if !field => p.go(.Last)
+        .Enter => Reply { events: p.accept(press.repeat), used: true }
+        .Space if !field => Reply { events: p.accept(press.repeat), used: true }
+        .Escape => Reply { events: p.escape(press.repeat), used: true }
+        _ => Reply {}
+    }
+}
+
+/// The pointer moved over cell `cell`, to `at` in the window. A pointer that rests while the cells
+/// scroll below it highlights nothing.
+pub fn EmojiPicker.hover(mut p: EmojiPicker, cell: u64, at: layout.Point) -> Vec<EmojiEvent> {
+    let out: Vec<EmojiEvent> = []
+    let here: Option<(f64, f64)> = .Some((at.x, at.y))
+    if p.pointer == here || cell >= p.grid.cells.len() { return out }
+    p.pointer = here
+    if p.cell != Option.Some(cell) { p.set_highlight(.Some(cell), .Pointer, mut out) }
+    out
+}
+
+/// A press on cell `cell`.
+pub fn EmojiPicker.press(p: EmojiPicker, cell: u64) -> Vec<EmojiEvent> {
+    if p.entry_at(cell) is .Some(entry) { [.Select { entry, skin_tone: p.options.skin_tone }] } else { [] }
+}
+
+/// The first and last row that show wholly now, `None` if none does. Call it when the view scrolls
+/// and when its size or rows change.
+pub fn EmojiPicker.viewed(mut p: EmojiPicker, rows: Option<(u64, u64)>) -> Vec<EmojiEvent> {
+    let out: Vec<EmojiEvent> = []
+    p.view_rows = rows
+    let .Some(shown) = rows else { return out }
+    if p.is_waiting && p.grid.row_of(p.cell ?? p.count()) is .Some(row) { p.bring_into_view(row, shown, mut out) }
+    p.is_waiting = false
+    if !p.is_searching() && p.grid.group_of_row(shown.0) is .Some(group) { p.report_group(group, mut out) }
+    out
+}
+
+priv fn EmojiPicker.go(mut p: EmojiPicker, by: GridMove) -> Reply<EmojiEvent> {
+    let out: Vec<EmojiEvent> = []
+    let next = p.grid.step(p.cell, by)
+    if next.is_some() { p.set_highlight(next, .Keys, mut out) }
+    Reply { events: out, used: true }
+}
+
+priv fn EmojiPicker.page(p: EmojiPicker) -> u64 {
+    match p.view_rows {
+        .Some((first, last)) => if last < first { 1 } else { last + 1 - first }
+        .None => PAGE
+    }
+}
+
+priv fn EmojiPicker.accept(p: EmojiPicker, held: bool) -> Vec<EmojiEvent> {
+    if held { return [] }
+    if p.cell is .Some(cell) { p.press(cell) } else { [] }
+}
+
+priv fn EmojiPicker.escape(mut p: EmojiPicker, held: bool) -> Vec<EmojiEvent> {
+    if held { return [] }
+    if p.options.searchable && !p.query.is_empty() { p.typed("") } else { [.Cancel] }
+}
+
+// The rows and the highlight.
+
+/// Finds what the query and the options ask for, and moves the highlight along.
+priv fn EmojiPicker.search(mut p: EmojiPicker, mut out: Vec<EmojiEvent>) {
+    let wanted = if p.options.searchable { folded(p.query) } else { "" }
+    let changed = wanted != p.wanted
+    if changed {
+        // A longer query can only match what the shorter one did.
+        let narrower = p.is_searching() && wanted.contains(p.wanted)
+        p.matches = if wanted.is_empty() { [] } else { ranked(p.index, wanted, if narrower { .Some(p.matches.clone()) } else { .None }) }
+        p.wanted = move wanted
+        // The group at the top is reported again after the query.
+        if p.is_searching() { p.group = .None }
+    }
+    p.lay_rows()
+    p.follow(changed, mut out)
+}
+
+priv fn EmojiPicker.lay_rows(mut p: EmojiPicker) {
+    let sections: Vec<EmojiSection> = if p.is_searching() { [p.matched_section()] } else { p.group_sections() }
+    p.grid = EmojiGrid.new(sections, p.options.columns)
+}
+
+priv fn EmojiPicker.is_shown(p: EmojiPicker, emoji: u64) -> bool {
+    if p.options.newest is .Some(v) { p.catalog.at(emoji).version <= v } else { true }
+}
+
+priv fn EmojiPicker.matched_section(p: EmojiPicker) -> EmojiSection {
+    let emoji: Vec<u64> = []
+    for i in p.matches {
+        if p.is_shown(i) && p.options.groups.contains(p.catalog.at(i).group) { emoji.push(i) }
+    }
+    let group: EmojiGroup = if emoji.is_empty() { .SmileysEmotion } else { p.catalog.at(emoji[0]).group }
+    EmojiSection { group, emoji, header: false }
+}
+
+priv fn EmojiPicker.group_sections(p: EmojiPicker) -> Vec<EmojiSection> {
+    let out: Vec<EmojiSection> = []
+    for group in p.options.groups {
+        let emoji: Vec<u64> = []
+        if group == .Recent {
+            for text in p.options.recent {
+                if p.catalog.find(text) is .Some(i) {
+                    if p.is_shown(i) && !emoji.contains(i) { emoji.push(i) }
+                }
+            }
+        } else {
+            for i in 0..p.catalog.len() {
+                if p.catalog.at(i).group == group && p.is_shown(i) { emoji.push(i) }
+            }
+        }
+        out.push(EmojiSection { group, emoji, header: p.options.all_headers || p.heading(group).is_some() })
+    }
+    out
+}
+
+/// The rows changed. A new query highlights its first match, which Enter then chooses. Otherwise
+/// the highlight stays on its emoji, and browsing the groups highlights nothing by itself.
+priv fn EmojiPicker.follow(mut p: EmojiPicker, new_query: bool, mut out: Vec<EmojiEvent>) {
+    let next: Option<u64> = .None
+    if !new_query && p.highlighted is .Some(emoji) { next = p.grid.cell_of(emoji) }
+    if next.is_none() && p.is_searching() { next = p.grid.step(.None, .First) }
+    let via: Via = if new_query && next.is_some() { .Keys } else { .Pointer }
+    p.set_highlight(next, via, mut out)
+}
+
+priv fn EmojiPicker.set_highlight(mut p: EmojiPicker, cell: Option<u64>, via: Via, mut out: Vec<EmojiEvent>) {
+    let emoji: Option<u64> = if cell is .Some(c) { p.grid.cells.get_cloned(c) } else { .None }
+    let changed = emoji != p.highlighted
+    p.cell = cell
+    p.highlighted = emoji
+    if changed {
+        let entry = p.highlighted()
+        let name = if entry is .Some(e) { e.name.clone() } else { "" }
+        out.push(.Highlight(entry))
+        if via is .Keys && emoji.is_some() { out.push(.Announce(name)) }
+    }
+    if via is .Keys && cell is .Some(c) {
+        let .Some(row) = p.grid.row_of(c) else { return }
+        if p.view_rows is .Some(shown) { p.bring_into_view(row, shown, mut out) } else { p.is_waiting = true }
+    }
+}
+
+/// Going up, the header above the first row of a group comes along.
+priv fn EmojiPicker.bring_into_view(p: EmojiPicker, row: u64, shown: (u64, u64), mut out: Vec<EmojiEvent>) {
+    if row > shown.1 { out.push(.Scroll { row, to: .Bottom }) }
+    if row < shown.0 {
+        let headed = row > 0 && p.grid.rows[row - 1] is .Header(n)
+        out.push(.Scroll { row: if headed { row - 1 } else { row }, to: .Top })
+    }
+}
+
+priv fn EmojiPicker.report_group(mut p: EmojiPicker, group: EmojiGroup, mut out: Vec<EmojiEvent>) {
+    if p.group == Option.Some(group) { return }
+    p.group = .Some(group)
+    out.push(.Group(group))
+}

@@ -1,0 +1,297 @@
+// Ported from nsh crates/nsh-core/src/core/list.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Where a list is scrolled to. The list and the platform's scroll view both move it, and reports of
+/// the platform may be older than what the list sent, so every scroll sent is counted.
+namespace lists
+
+/// How long a released scroll waits without moving before the list takes it back, in milliseconds.
+priv const SETTLE_QUIET: u64 = 500
+/// What a scroll's step keeps of a longer one just before it.
+priv const LEAD_DECAY: f64 = 0.75
+
+/// A scroll the list asked the platform for.
+@derive(Copy, Eq, Show) pub enum Scroll {
+    By(f64)
+    To { offset: f64, animated: bool }
+}
+
+/// A scroll with its number, until a report counts it.
+@derive(Copy) priv struct Sent { number: u64, scroll: Scroll }
+
+/// What a scroll command shows. The list follows it while the rows around it are measured, as their
+/// estimates put the first offset off.
+@derive(Copy, Eq) priv enum Target {
+    End
+    Index { index: u64, position: f64, shift: f64 }
+}
+
+/// A target the list follows and the offset it was last sent to for it.
+@derive(Copy) priv struct Pin {
+    target: Target
+    at: f64
+    /// The platform still runs the animated scroll.
+    animating: bool
+    /// The nearest to `at` a report showed the list since `at` was set. An animation only comes
+    /// nearer, so a report from farther away is the user's doing.
+    nearest: f64
+}
+
+/// Who holds the scroll of a list that follows its end. While the user does, the list stays put.
+@derive(Copy, Eq) priv enum Ownership {
+    Idle
+    Dragging
+    /// Let go, or gliding, since this time.
+    Settling(u64)
+}
+
+/// What the user's hand does to the scroll.
+@derive(Copy, Eq, Show) pub enum Gesture {
+    DragStart
+    DragEnd
+    /// The glide after a release starts.
+    GlideStart
+    /// The scroll came to rest.
+    Rest
+}
+
+/// A scroll the app asked for, sent with the next update.
+@derive(Copy) priv enum Command {
+    ToIndex { index: u64, position: f64, shift: f64, animated: bool }
+    ToEnd { animated: bool }
+    To { offset: f64, animated: bool }
+}
+
+/// Scrolls item `index` into view: `position` places it, 0 at the start of the viewport, 0.5 in its
+/// middle and 1 at its end, and `shift` moves it further. The list follows the item while the rows
+/// around it are measured, until the user scrolls or the items change.
+pub fn List.scroll_to_index(mut l: List, index: u64, position: f64, shift: f64, animated: bool) {
+    l.commands.push(.ToIndex { index, position, shift, animated })
+    l.dirty = true
+}
+
+/// Scrolls to the end of the content, or to the first items of an inverted list, and follows it while
+/// rows are measured. Takes the scroll back even from a finger that holds it.
+pub fn List.scroll_to_end(mut l: List, animated: bool) {
+    l.commands.push(.ToEnd { animated })
+    l.dirty = true
+}
+
+pub fn List.scroll_to(mut l: List, offset: f64, animated: bool) {
+    l.commands.push(.To { offset, animated })
+    l.dirty = true
+}
+
+/// The platform's scroll view is at `offset` after applying `applied` of the scrolls the list sent.
+/// The ones it has not applied yet still count, so an old report does not move the window back.
+pub fn List.reported(mut l: List, offset: f64, applied: u64, now: u64) {
+    l.now = now
+    let waiting: Vec<Sent> = [s for s in l.pending if s.number > applied]
+    l.pending = move waiting
+    let at = replayed(offset, l.pending) + l.splice_anchor
+    moved_to(mut l, at, l.settled())
+}
+
+/// Where the content shows when the platform last reported `offset`: with the instant scrolls it has
+/// not counted yet. An animated one has not moved the content before the platform says so.
+pub fn List.shown_offset(l: List, offset: f64) -> f64 { replayed_shown(offset, l.pending) }
+
+/// No scroll the list sent, or is about to send, waits for the platform.
+pub fn List.settled(l: List) -> bool { l.pending.len() == 0 && l.splice_anchor == 0.0 }
+
+/// The list still follows the target of its last scroll command.
+pub fn List.following(l: List) -> bool { l.pin is .Some(_) }
+
+/// Stops following the target of a scroll command.
+pub fn List.stop_following(mut l: List) { l.pin = .None }
+
+/// The user's hand on the scroll. A list that follows its end needs these: it holds its place while
+/// the user drags it or it glides, and follows again after.
+pub fn List.gesture(mut l: List, g: Gesture, now: u64) {
+    l.now = now
+    if !l.watches_gestures() { return }
+    let dragging = l.ownership is .Dragging
+    match g {
+        .DragStart => {
+            l.ownership = .Dragging
+            l.pin = .None
+        },
+        // Not idle yet: a glide or a bounce may still come.
+        .DragEnd => if dragging { l.ownership = .Settling(now) },
+        .GlideStart => {
+            if !dragging { l.ownership = .Settling(now) }
+            l.pin = .None
+        },
+        // The end of an older scroll is not the end of a new drag.
+        .Rest => if !dragging { l.ownership = .Idle },
+    }
+}
+
+/// Whether the list follows its end and so needs to know who scrolls.
+pub fn List.watches_gestures(l: List) -> bool {
+    !l.options.in_page && !l.options.inverted && (l.options.follow_end is .Some(_) || l.options.alignment is .Bottom)
+}
+
+/// A list that stopped watching forgets who held it, so that watching again starts afresh.
+priv fn let_go(mut l: List) { if !l.watches_gestures() { l.ownership = .Idle } }
+
+priv fn user_holds(mut l: List) -> bool {
+    match l.ownership {
+        .Idle => false,
+        .Dragging => true,
+        .Settling(since) => {
+            if l.now.saturating_sub(since) < SETTLE_QUIET { return true }
+            l.ownership = .Idle
+            false
+        },
+    }
+}
+
+/// A command takes the scroll back: one to the end even from a held finger, the others only from a
+/// scroll that settles.
+priv fn command_scrolled(mut l: List, to_end: bool) { if to_end || l.ownership is .Settling(_) { l.ownership = .Idle } }
+
+/// Records a scroll that the platform is about to get.
+priv fn send(mut l: List, scroll: Scroll) {
+    l.issued += 1
+    push_sent(mut l.pending, Sent { number: l.issued, scroll })
+}
+
+/// Appends a scroll and drops the ones it makes pointless: an instant one to an offset replaces all
+/// before it, and an animated one the animated one just before it.
+priv fn push_sent(mut pending: Vec<Sent>, s: Sent) {
+    if s.scroll is .To { animated, .. } {
+        if !animated {
+            pending.clear()
+        } else if pending.len() > 0 && pending[pending.len() - 1].scroll is .To { animated: before, .. } && before {
+            pending.truncate(pending.len() - 1)
+        }
+    }
+    pending.push(s)
+}
+
+/// Where `offset` ends up once the scrolls in `pending` are applied.
+priv fn replayed(offset: f64, pending: [Sent]) -> f64 {
+    let at = offset
+    for s in pending {
+        match s.scroll {
+            .By(d) => at += d,
+            .To { offset: to, .. } => at = to,
+        }
+    }
+    at
+}
+
+priv fn replayed_shown(offset: f64, pending: [Sent]) -> f64 {
+    let at = offset
+    for s in pending {
+        match s.scroll {
+            .By(d) => at += d,
+            .To { offset: to, animated } => if !animated { at = to },
+        }
+    }
+    at
+}
+
+/// The step the window looks ahead by after a move of `step`: the move, unless a longer recent one in
+/// the same direction outlasts it. One slow frame between fast ones changes little that way.
+priv fn next_lead(lead: f64, step: f64, viewport: f64) -> f64 {
+    let kept = lead.abs() * LEAD_DECAY
+    let same = (step >= 0.0) == (lead >= 0.0)
+    if same && lead.abs() <= viewport && kept > step.abs() { if lead < 0.0 { -kept } else { kept } } else { step }
+}
+
+/// The list is at `offset`. When `settled`, every scroll it sent is applied, so a followed target it
+/// is away from was left by the user.
+priv fn moved_to(mut l: List, offset: f64, settled: bool) {
+    // Within a pixel's rounding the list's own offset stands. Taking the rounded one would leave the
+    // list a fraction short each time, and those add up until it takes itself for scrolled away.
+    let most = (l.content_len() - l.viewport).max(0.0)
+    let within = offset >= 0.0 && offset <= most && l.offset >= 0.0 && l.offset <= most
+    let at = if within && (offset - l.offset).abs() <= SLACK { l.offset } else { offset }
+    if at != l.offset {
+        if l.ownership is .Settling(_) { l.ownership = .Settling(l.now) }
+        let step = if inverted(l) { l.offset - at } else { at - l.offset }
+        l.lead = next_lead(l.lead, step, l.viewport)
+        if step.abs() > SLACK {
+            l.scrolled = true
+            l.kept_item = .None
+        }
+        l.offset = at
+        l.dirty = true
+    }
+    let .Some(pin) = l.pin else { return }
+    if !settled { return }
+    let away = (at - pin.at).abs()
+    if away <= SLACK {
+        if pin.animating {
+            // Landed. A correction may follow.
+            pin.animating = false
+            l.pin = .Some(pin)
+            l.dirty = true
+        }
+    } else if !pin.animating || away > pin.nearest + SLACK {
+        l.pin = .None
+    } else {
+        pin.nearest = pin.nearest.min(away)
+        l.pin = .Some(pin)
+    }
+}
+
+/// Follows `target` after a command sent the list to `offset`. Without a target, stops following.
+priv fn follow(mut l: List, target: Option<Target>, offset: f64, animated: bool) {
+    l.scrolled = true
+    l.kept_item = .None
+    l.pin = if target is .Some(t) { Option.Some(Pin { target: t, at: offset, animating: animated, nearest: std.f64.INFINITY }) } else { .None }
+}
+
+/// The offset of `target` with the sizes known now.
+priv fn target_offset(l: List, target: Target) -> f64 {
+    match target {
+        .End => l.end_offset(),
+        .Index { index, position, shift } => l.offset_for_index(index, position, shift),
+    }
+}
+
+/// The platform is about to scroll to `offset`, and the window goes there right away.
+priv fn jump(mut l: List, offset: f64) {
+    l.offset = offset
+    if inverted(l) { l.anchored_end = .Some(own_end(l)) }
+    l.dirty = true
+}
+
+/// Where a list goes for the target it follows, after measurements moved it. It stops following once
+/// it is there and every item in the viewport is measured, as nothing in view can move it any more.
+priv fn follow_target(mut l: List, anchored: f64) -> Option<Scroll> {
+    let .Some(pin) = l.pin else { return .None }
+    if l.viewport <= 0.0 { return .None }
+    let target = target_offset(l, pin.target)
+    if pin.animating {
+        // The anchoring scroll moves an animation in flight along, or at least where it goes.
+        pin.at += anchored
+        pin.nearest += anchored.abs()
+        let away = (target - pin.at).abs() > SLACK
+        if away {
+            pin.at = target
+            pin.nearest = std.f64.INFINITY
+        }
+        l.pin = .Some(pin)
+        return if away { .Some(.To { offset: target, animated: true }) } else { .None }
+    }
+    let by = target - l.offset
+    if by != 0.0 { jump(mut l, target) }
+    pin.at = target
+    l.pin = if l.viewport_measured() { Option<Pin>.None } else { .Some(pin) }
+    if by == 0.0 { .None } else { .Some(.By(by)) }
+}
+
+/// Whether every item in the viewport has its real size.
+pub fn List.viewport_measured(l: List) -> bool {
+    let top = natural_offset(l)
+    let .Some(seen) = items_in(l, top, top + l.viewport) else { return true }
+    for i in seen.first..seen.last + 1 {
+        if !l.sizes.contains(i) { return false }
+    }
+    true
+}
+
+/// An animated scroll to the end is on its way.
+priv fn animating_to_end(l: List) -> bool { l.pin is .Some(p) && p.animating && p.target is .End }

@@ -1,4 +1,4 @@
-// Ported from nsh crates/nsh-base/src/plot/{mod,line,area,bar,rule,dot,cell,grid,axis}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh crates/nsh-base/src/plot/{mod,line,area,bar,rule,dot,cell,grid,axis,label}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /// Draws a plot that is laid out, with its hover, and lists what a screen reader finds in it.
 namespace plot
 
@@ -6,13 +6,14 @@ namespace plot
 /// At rest nothing has to be said here.
 @derive(Copy) pub struct Motion {
     /// Of the plot's first showing: lines and areas are uncovered from their first row, bars grow
-    /// from their base, and dots and cells from their middle.
+    /// from their base, dots and cells from their middle, and notes fade in.
     pub appear: f64 = 1.0
     /// How visible the look of the hover is while there is one.
     pub fade: f64 = 1.0
     /// How visible the look of the last hover still is after it ended.
     pub leaving: f64 = 0.0
-    /// The way of the hover from the row before to its new one.
+    /// The way of the hover from the row before to its new one, after a step of the keys. Under a
+    /// pointer it is always there at once, so that it never trails the hand.
     pub glide: f64 = 1.0
 }
 
@@ -32,12 +33,14 @@ pub fn grown(appear: f64, row: u64, rows: u64, spread: f64) -> f64 {
     was: Option<u64>
     /// Along the rows' axis, `NaN` without a hover.
     at: f64
+    /// Where the line across the plot is on that axis.
+    line: f64
     shown: f64
     glide: f64
 }
 
 priv fn cursor_of(l: Laid, h: Hover, m: Motion) -> Cursor {
-    let none = Cursor { row: .None, was: .None, at: std.f64.NAN, shown: 0.0, glide: 1.0 }
+    let none = Cursor { row: .None, was: .None, at: std.f64.NAN, line: std.f64.NAN, shown: 0.0, glide: 1.0 }
     if !l.interactive { return none }
     let left = h.row.is_none()
     let .Some(row) = (if left { h.last } else { h.row }) else { return none }
@@ -45,11 +48,15 @@ priv fn cursor_of(l: Laid, h: Hover, m: Motion) -> Cursor {
     if shown == 0.0 || !l.holds(row) { return none }
     let to = l.place(row) ?? std.f64.NAN
     let glide = std.f64.clamp(m.glide, 0.0, 1.0)
-    if !left && glide < 1.0 && h.last is .Some(last) && l.holds(last) {
+    let pointer = if left { h.left } else { h.pointer }
+    if !left && glide < 1.0 && pointer.is_none() && h.last is .Some(last) && l.holds(last) {
         let from = l.place(last) ?? to
-        return Cursor { row: .Some(row), was: .Some(last), at: from + (to - from) * glide, shown, glide }
+        let at = from + (to - from) * glide
+        return Cursor { row: .Some(row), was: .Some(last), at, line: at, shown, glide }
     }
-    Cursor { row: .Some(row), was: .None, at: to, shown, glide: 1.0 }
+    // Over dots the line goes through the pointer, except where it marks a band.
+    let line = if pointer is .Some(p) && has_targets(l) && !l.across && !(l.x is .Bands(_)) { p.x - l.frame.x } else { to }
+    Cursor { row: .Some(row), was: .None, at: to, line, shown, glide: 1.0 }
 }
 
 /// The share of the hover that is on a row.
@@ -297,12 +304,13 @@ priv fn series_box(s: Series) -> layout.Rect {
 priv fn row_color(s: Shape, row: u64) -> style.Color { if row < s.colors.len() { s.colors[row] } else { s.color } }
 
 priv fn draw_bars(mut d: draw.Drawing, l: Laid, m: Bars, s: Shape, bars: BarShape, c: Cursor, motion: Motion) {
-    let filled = m.fill.is_some() || m.background.is_none() || !s.colors.is_empty()
+    let filled = m.fill.is_some() || m.background.is_none()
+    let rows = appearing_rows(l)
     // Bars of one color and opacity are one path.
     let color: Option<style.Color> = .None
     let alpha = 1.0
     for b in bars.bars {
-        let r = bars.frame(b, grown(motion.appear, b.row, m.values.len(), m.stagger))
+        let r = bars.frame(b, grown(motion.appear, b.row, rows, m.stagger))
         if r.w <= 0.0 || r.h <= 0.0 { continue }
         let a = c.near_opacity(l.place(b.row) ?? std.f64.NAN, bars.step, m.inactive)
         if m.background is .Some(g) {
@@ -328,23 +336,40 @@ priv fn draw_bars(mut d: draw.Drawing, l: Laid, m: Bars, s: Shape, bars: BarShap
         put_box(mut d, r, m.corners)
     }
     if color.is_some() { d.fill() }
-    let rows = m.values.len()
-    let (appear, spread, inactive) = (motion.appear, m.stagger, m.inactive)
+    if s.labels.is_empty() { return }
     d.push(.Alpha(1.0))
-    put_labels(mut d, s.labels, { t =>
-        let row = t.row ?? 0
-        grown(appear, row, rows, spread) * c.near_opacity(l.place(row) ?? std.f64.NAN, bars.step, inactive)
-    })
+    let (appear, spread) = (motion.appear, m.stagger)
+    if appear >= 1.0 {
+        put_labels(mut d, s.labels, { _ => 1.0 })
+        return
+    }
+    // Each label rides on the end of its bar. Both are in the order of the rows.
+    let labels = s.labels.clone()
+    let i = 0u64
+    for b in bars.bars {
+        if i == labels.len() { break }
+        if labels[i].row != .Some(b.row) { continue }
+        let back = (b.origin - b.to) * (1.0 - grown(appear, b.row, rows, spread))
+        labels[i].frame = if bars.across { moved(labels[i].frame, back, 0.0) } else { moved(labels[i].frame, 0.0, back) }
+        i += 1
+    }
+    put_labels(mut d, labels, { t => grown(appear, t.row ?? 0, rows, spread) })
 }
 
-priv fn draw_rules(mut d: draw.Drawing, m: Rules, s: Shape, bars: BarShape, c: Cursor, motion: Motion) {
+/// How many rows appear one after another: all of them, and the places kept for more.
+priv fn appearing_rows(l: Laid) -> u64 {
+    let r = if l.across { l.y } else { l.x }
+    if r is .Bands(b) && !has_targets(l) { std.num.max(l.rows, b.count) } else { l.rows }
+}
+
+priv fn draw_rules(mut d: draw.Drawing, l: Laid, m: Rules, s: Shape, bars: BarShape, c: Cursor, motion: Motion) {
     if m.stroke.width <= 0.0 { return }
     set_stroke(mut d, m.stroke, s.color)
     let color = s.color
     let alpha = 1.0
     let open = false
     for b in bars.bars {
-        let t = grown(motion.appear, b.row, m.values.len(), m.stagger)
+        let t = grown(motion.appear, b.row, l.rows, m.stagger)
         let to = b.from + (b.to - b.from) * t
         if to == b.from { continue }
         let own = row_color(s, b.row)
@@ -363,11 +388,11 @@ priv fn draw_rules(mut d: draw.Drawing, m: Rules, s: Shape, bars: BarShape, c: C
     if open { d.stroke() }
 }
 
-priv fn draw_dots(mut d: draw.Drawing, m: Dots, s: Shape, dots: Vec<Dot>, c: Cursor, motion: Motion) {
+priv fn draw_dots(mut d: draw.Drawing, l: Laid, m: Dots, s: Shape, dots: Vec<Dot>, c: Cursor, motion: Motion) {
     if m.stroke is .Some(k) { set_stroke(mut d, k, s.color) }
     let alpha = 1.0
     for x in dots {
-        let r = x.r * grown(motion.appear, x.row, m.values.len(), m.stagger)
+        let r = x.r * grown(motion.appear, x.row, l.rows, m.stagger)
         if r <= 0.0 { continue }
         let a = c.row_opacity(x.row, m.inactive)
         if a != alpha {
@@ -381,9 +406,9 @@ priv fn draw_dots(mut d: draw.Drawing, m: Dots, s: Shape, dots: Vec<Dot>, c: Cur
     }
 }
 
-priv fn draw_cells(mut d: draw.Drawing, m: Cells, s: Shape, cells: Vec<Cell>, c: Cursor, motion: Motion) {
+priv fn draw_cells(mut d: draw.Drawing, l: Laid, m: Cells, s: Shape, cells: Vec<Cell>, c: Cursor, motion: Motion) {
     if m.stroke is .Some(k) { set_stroke(mut d, k, s.color) }
-    let rows = std.num.min(m.x.len(), m.y.len())
+    let rows = l.rows
     let alpha = 1.0
     for x in cells {
         let t = grown(motion.appear, x.row, rows, m.stagger)
@@ -454,12 +479,12 @@ priv fn draw_cross(mut d: draw.Drawing, p: Plot, l: Laid, c: Cursor) {
         let w = b.width()
         d.fill_rect(if l.across { layout.Rect { x: 0.0, y: c.at - w / 2.0, w: f.w, h: w } } else { layout.Rect { x: c.at - w / 2.0, y: 0.0, w, h: f.h } })
     }
-    if line && p.cross.stroke is .Some(k) {
+    if line && std.f64.is_finite(c.line) && p.cross.stroke is .Some(k) {
         set_stroke(mut d, k, p.ink)
         d.begin()
         let (from, limit) = if l.across { (f.y, l.size.h) } else { (f.x, l.size.w) }
         // Whole pixels at rest only, or it would move in jumps.
-        let at = if c.glide < 1.0 { c.at } else { crisp(c.at, from, limit, k.width, l.ratio) }
+        let at = if c.glide < 1.0 { c.line } else { crisp(c.line, from, limit, k.width, l.ratio) }
         if l.across { put_line(mut d, 0.0, at, f.w, at) } else { put_line(mut d, at, 0.0, at, f.h) }
         d.stroke()
     }
@@ -515,14 +540,11 @@ priv fn draw_hover(mut d: draw.Drawing, p: Plot, l: Laid, c: Cursor) {
 /// The box of a row on the drawing: its cell, its dot, or its share of the plot.
 pub fn Laid.row_frame(l: Laid, row: u64) -> Option<layout.Rect> {
     let f = l.frame
-    for s in l.shapes {
-        if s.kind is .Cells(c) { for x in c { if x.row == row { return .Some(moved(x.frame, f.x, f.y)) } } }
-        if s.kind is .Dots(d) { for x in d.dots { if x.row == row { return .Some(layout.Rect { x: f.x + x.x - x.r, y: f.y + x.y - x.r, w: 2.0 * x.r, h: 2.0 * x.r }) } } }
-    }
+    if target_of(l, row) is .Some(r) { return .Some(moved(r, f.x, f.y)) }
     let at = l.place(row)?
     let whole = if l.across { f.h } else { f.w }
     let r = if l.across { l.y } else { l.x }
-    let share = if r is .Bands(b) { b.width() } else { spacing(l.places) }
+    let share = if r is .Bands(b) { b.width() } else { l.pitch }
     if share <= 0.0 { share = whole }
     let lo = std.f64.clamp(at - share / 2.0, 0.0, whole)
     let hi = std.f64.clamp(at + share / 2.0, 0.0, whole)
@@ -595,11 +617,14 @@ pub fn Laid.draw(l: Laid, p: Plot, h: Hover, motion: Motion) -> draw.Drawing {
             .Line(m) => if s.kind is .Series(x) { draw_line(mut d, l, m, x, s.color, motion) }
             .Area(m) => if s.kind is .Series(x) { draw_area(mut d, l, m, x, s.color, motion) }
             .Bars(m) => if s.kind is .Bars(x) { draw_bars(mut d, l, m, s, x, c, motion) }
-            .Rules(m) => if s.kind is .Bars(x) { draw_rules(mut d, m, s, x, c, motion) }
-            .Dots(m) => if s.kind is .Dots(x) { draw_dots(mut d, m, s, x.dots, c, motion) }
-            .Cells(m) => if s.kind is .Cells(x) { draw_cells(mut d, m, s, x, c, motion) }
+            .Rules(m) => if s.kind is .Bars(x) { draw_rules(mut d, l, m, s, x, c, motion) }
+            .Dots(m) => if s.kind is .Dots(x) { draw_dots(mut d, l, m, s, x.dots, c, motion) }
+            .Cells(m) => if s.kind is .Cells(x) { draw_cells(mut d, l, m, s, x, c, motion) }
             .Axis(m) => if s.kind is .Axis(x) { draw_axis(mut d, l, m, s, x) }
-            .Note(_) => put_labels(mut d, s.labels, { _ => 1.0 })
+            .Note(_) => {
+                let shown = std.f64.clamp(motion.appear, 0.0, 1.0)
+                put_labels(mut d, s.labels, { _ => shown })
+            }
             .Grid(m) => if s.kind is .Grid { columns, lines } && m.stroke.width > 0.0 {
                 set_stroke(mut d, m.stroke, s.color)
                 d.begin()

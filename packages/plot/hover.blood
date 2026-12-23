@@ -10,6 +10,10 @@ pub struct Hover {
     pub last: Option<u64> = .None
     /// Where the pointer is on the drawing, unless the keys chose the row.
     pub pointer: Option<layout.Point> = .None
+    /// Where the pointer was when the hover ended, for what fades out there.
+    left: Option<layout.Point> = .None
+    /// The pointer is over the plot, whether or not the keys moved the hover since.
+    over: bool = false
     /// Where a finger went down, and whether it moves the hover.
     touch: Option<layout.Point> = .None
     scrubbing: bool = false
@@ -25,36 +29,70 @@ priv fn Hover.go(mut h: Hover, row: Option<u64>) -> bool {
 /// Where a point of the drawing is on the plot, unless it is outside.
 priv fn Laid.inside(l: Laid, at: layout.Point) -> Option<layout.Point> {
     let f = l.frame
-    if at.x < f.x || at.y < f.y || at.x > f.x + f.w || at.y > f.y + f.h { return .None }
+    if !(at.x >= f.x && at.y >= f.y && at.x <= f.x + f.w && at.y <= f.y + f.h) { return .None }
     .Some(layout.Point { x: at.x - f.x, y: at.y - f.y })
 }
 
-/// Whether the plot has dots or cells, which the pointer finds one by one.
-priv fn has_targets(l: Laid) -> bool {
-    for s in l.shapes { if s.kind is .Dots(_) | .Cells(_) { return true } }
-    false
+/// The dots and cells of a plot, which the pointer finds one by one, for each mark that has them.
+/// They are where the plot has them at rest, whatever still moves there.
+priv struct Targets {
+    marks: Vec<ShapeKind> = []
+    /// The box of each row's dot or cell on the topmost mark that has one, and whether it has one.
+    frames: Vec<layout.Rect> = []
+    there: Vec<bool> = []
 }
 
-/// The row at a point of the drawing: that of the nearest dot in reach or of the cell there, or
-/// without dots and cells the row nearest along the axis that the rows run on.
+priv fn targets_in(shapes: Vec<Shape>, rows: u64) -> Targets {
+    let out = Targets {}
+    for s in shapes { if s.kind is .Dots(_) | .Cells(_) { out.marks.push(s.kind.clone()) } }
+    if out.marks.is_empty() { return move out }
+    out.frames = Vec.filled(rows, layout.Rect {})
+    out.there = Vec.filled(rows, false)
+    for m in out.marks {
+        match m {
+            .Dots(d) => for x in d.dots {
+                if x.row >= rows { continue }
+                out.frames[x.row] = layout.Rect { x: x.x - x.r, y: x.y - x.r, w: 2.0 * x.r, h: 2.0 * x.r }
+                out.there[x.row] = true
+            }
+            .Cells(c) => for x in c {
+                if x.row >= rows { continue }
+                out.frames[x.row] = x.frame
+                out.there[x.row] = true
+            }
+            _ => {}
+        }
+    }
+    move out
+}
+
+/// Whether the plot has marks whose dots or cells the pointer finds.
+priv fn has_targets(l: Laid) -> bool { !l.targets.marks.is_empty() }
+
+/// The box of the dot or the cell of a row, on the topmost mark that has one.
+priv fn target_of(l: Laid, row: u64) -> Option<layout.Rect> {
+    if row < l.targets.there.len() && l.targets.there[row] { .Some(l.targets.frames[row]) } else { .None }
+}
+
+/// The row at a point of the drawing: that of the nearest dot in reach or of the cell there, on the
+/// topmost mark that has one, or without dots and cells the row nearest along the axis that the
+/// rows run on.
 pub fn Laid.row_at(l: Laid, at: layout.Point) -> Option<u64> {
     let p = l.inside(at)?
     if !has_targets(l) { return l.near.find(if l.across { p.y } else { p.x }) }
-    let best: Option<(u64, f64)> = .None
-    for s in l.shapes {
-        let .Dots(d) = s.kind else { continue }
-        let .Some(found) = dot_near(d.dots, p, d.hit) else { continue }
-        if best is .Some(b) && b.1 < found.1 { continue }
-        best = .Some(found)
-    }
-    if best is .Some(b) { return .Some(b.0) }
-    let (.Bands(x), .Bands(y)) = (l.x, l.y) else { return .None }
-    // Across a gap, the nearer of the two cells beside it.
-    let reach = std.f64.max(x.step() - x.width(), y.step() - y.width()) + 1.0
-    let i = l.shapes.len()
+    let i = l.targets.marks.len()
     while i > 0 {
         i -= 1
-        if l.shapes[i].kind is .Cells(c) && cell_at(c, p, reach) is .Some(row) { return .Some(row) }
+        let found: Option<u64> = match l.targets.marks[i] {
+            .Dots(d) => dot_at(d.dots, p, d.hit)
+            .Cells(c) => {
+                let (.Bands(x), .Bands(y)) = (l.x, l.y) else { continue }
+                // Across a gap, the nearer of the two cells beside it.
+                cell_at(c, p, std.f64.max(x.step() - x.width(), y.step() - y.width()) + 1.0)
+            }
+            _ => .None
+        }
+        if found.is_some() { return found }
     }
     .None
 }
@@ -62,33 +100,42 @@ pub fn Laid.row_at(l: Laid, at: layout.Point) -> Option<u64> {
 /// Whether the hover can be on a row: it has a place, or a dot or cell where the plot has those.
 pub fn Laid.holds(l: Laid, row: u64) -> bool {
     if row >= l.rows { return false }
-    if !has_targets(l) { return row < l.places.len() && std.f64.is_finite(l.places[row]) }
-    for s in l.shapes {
-        if s.kind is .Dots(d) { for x in d.dots { if x.row == row { return true } } }
-        if s.kind is .Cells(c) { for x in c { if x.row == row { return true } } }
-    }
-    false
+    if has_targets(l) { target_of(l, row).is_some() } else { l.place(row).is_some() }
 }
 
 /// The pointer is at a point of the drawing, with no button down.
 pub fn Hover.point(mut h: Hover, l: Laid, at: layout.Point) -> bool {
     if !l.interactive || l.inside(at).is_none() { return h.leave() }
+    let before = h.pointer
+    h.over = true
     h.pointer = .Some(at)
-    h.go(l.row_at(at))
+    let changed = h.go(l.row_at(at))
+    if changed && h.row.is_none() { h.left = before }
+    changed
 }
 
-/// The pointer left the plot, or the plot is gone or lost the focus.
-pub fn Hover.leave(mut h: Hover) -> bool {
+/// Ends the hover, wherever the pointer is.
+priv fn Hover.clear(mut h: Hover) -> bool {
+    if h.row.is_some() { h.left = h.pointer }
     h.pointer = .None
     h.go(.None)
 }
+
+/// The pointer left the plot, or the plot is gone.
+pub fn Hover.leave(mut h: Hover) -> bool {
+    h.over = false
+    h.clear()
+}
+
+/// The plot lost the focus of the keys. Their hover goes with it, but one under the pointer stays.
+pub fn Hover.blur(mut h: Hover) -> bool { !h.over && h.clear() }
 
 /// The plot was laid out again. A row that is no longer there is not hovered either.
 pub fn Hover.refresh(mut h: Hover, l: Laid) -> bool {
     if h.last is .Some(row) && !l.holds(row) { h.last = .None }
     let .Some(row) = h.row else { return false }
     if l.interactive && l.holds(row) { return false }
-    let changed = h.leave()
+    let changed = if l.interactive { h.clear() } else { h.leave() }
     if !l.holds(row) { h.last = .None }
     changed
 }
@@ -130,20 +177,36 @@ priv fn step_row(l: Laid, from: Option<u64>, step: Step) -> Option<u64> {
     }
 }
 
-/// The cells of the last mark that has some.
-priv fn grid_of(l: Laid) -> Option<Vec<Cell>> {
-    for s in l.shapes { if s.kind is .Cells(c) { return .Some(c.clone()) } }
+/// The topmost mark with cells, among those that the pointer finds.
+priv fn grid_of(l: Laid) -> Option<u64> {
+    let i = l.targets.marks.len()
+    while i > 0 {
+        i -= 1
+        if l.targets.marks[i] is .Cells(c) && !c.is_empty() { return .Some(i) }
+    }
     .None
 }
 
-/// Moves the hover by a step through the rows, or across the grid of cells. `Previous` is the row
-/// before, wherever it is on the screen.
-pub fn Hover.step(mut h: Hover, l: Laid, step: Step) -> bool {
-    if !l.interactive { return false }
-    let to = if grid_of(l) is .Some(cells) { cell_step(cells, h.row, step) } else { step_row(l, h.row, step) }
+/// The hover goes where the keys put it, away from the pointer.
+priv fn Hover.go_by_key(mut h: Hover, to: Option<u64>) -> bool {
     if to.is_none() { return false }
     h.pointer = .None
     h.go(to)
+}
+
+/// Moves the hover by a step of the keys: through the rows, or across a grid of cells. `Previous`
+/// is the row before, wherever it is on the screen.
+pub fn Hover.step(mut h: Hover, l: Laid, step: Step) -> bool {
+    if !l.interactive { return false }
+    let to = if grid_of(l) is .Some(i) && l.targets.marks[i] is .Cells(c) { cell_step(c, h.row, step) } else { step_row(l, h.row, step) }
+    h.go_by_key(to)
+}
+
+/// Moves the hover to the next row or the one before in the order of the rows, over a grid of cells
+/// too: what `increment` and `decrement` of a screen reader do.
+pub fn Hover.adjust(mut h: Hover, l: Laid, forward: bool) -> bool {
+    if !l.interactive { return false }
+    h.go_by_key(step_row(l, h.row, if forward { Step.Next } else { Step.Previous }))
 }
 
 /// A key pressed while the plot has the focus: the arrows go to the row on that side, Home and End
@@ -163,7 +226,7 @@ pub fn Hover.key(mut h: Hover, l: Laid, key: str) -> Taken {
         "down" | "ArrowDown" => if grid { Step.Down } else { return Taken {} }
         "escape" | "Escape" => {
             if h.row.is_none() { return Taken {} }
-            return Taken { taken: true, changed: h.leave() }
+            return Taken { taken: true, changed: h.clear() }
         }
         _ => return Taken {}
     }
@@ -179,13 +242,13 @@ pub fn Hover.touch_down(mut h: Hover, at: layout.Point) {
     h.scrubbing = false
 }
 
-/// A finger that moves sideways first drags the hover along, even past the ends of the plot. While
-/// this takes the touch, nothing around the plot should scroll.
+/// A finger that goes down on the plot and moves sideways first drags the hover along, even past
+/// the ends of the plot. While this takes the touch, nothing around the plot should scroll.
 pub fn Hover.touch_move(mut h: Hover, l: Laid, at: layout.Point) -> Taken {
     let .Some(start) = h.touch else { return Taken {} }
     if !l.interactive { return Taken {} }
     if !h.scrubbing {
-        if std.f64.abs(at.y - start.y) > SLOP {
+        if std.f64.abs(at.y - start.y) > SLOP || l.inside(start).is_none() {
             h.touch = .None
             return Taken {}
         }
@@ -197,7 +260,7 @@ pub fn Hover.touch_move(mut h: Hover, l: Laid, at: layout.Point) -> Taken {
     Taken { taken: true, changed: h.point(l, kept) }
 }
 
-/// The finger lifted, which ends its hover.
+/// The finger lifted, or something around the plot took it, which ends its hover.
 pub fn Hover.touch_up(mut h: Hover) -> bool {
     let was = h.scrubbing
     h.touch = .None
@@ -211,17 +274,13 @@ pub fn Laid.place(l: Laid, row: u64) -> Option<f64> {
     .Some(l.places[row])
 }
 
-/// The point of a row on the first mark that has one there: where the keys put a tooltip.
+/// Where the keys put a tooltip: at the middle of the row's dot or cell, else at its point on the
+/// first line or area. Rows that run down the plot have it in the middle between its sides.
 priv fn point_of(l: Laid, row: u64) -> Option<layout.Point> {
+    if target_of(l, row) is .Some(r) { return .Some(center_of(r)) }
     let place = l.place(row)?
-    for s in l.shapes {
-        match s.kind {
-            .Series(x) => if x.point_near(place) is .Some(i) { return .Some(x.points[i]) }
-            .Dots(d) => for x in d.dots { if x.row == row { return .Some(layout.Point { x: x.x, y: x.y }) } }
-            .Cells(c) => for x in c { if x.row == row { return .Some(center_of(x.frame)) } }
-            _ => {}
-        }
-    }
+    if l.across { return .None }
+    for s in l.shapes { if s.kind is .Series(x) && x.point_near(place) is .Some(i) { return .Some(x.points[i]) } }
     .None
 }
 
@@ -264,13 +323,14 @@ pub struct Reading { pub name: str, pub value: f64, pub text: str, pub color: st
 /// What a tooltip says of a row.
 pub struct Details { pub row: u64, pub title: str, pub readings: Vec<Reading> }
 
-priv fn value_text(v: f64) -> str { number_text(v, precision(v, v, 1.0)) }
+priv fn value_text(v: f64) -> str { number_text(v, own_places(v)) }
 
 priv fn row_title(p: Plot, l: Laid, row: u64) -> str {
     if row < p.names.len() { return p.names[row].clone() }
     let r = if l.across { l.y } else { l.x }
     if r is .Values(v) {
         let at = if p.x.is_empty() { row.to_f64() } else { p.x.get_cloned(row) ?? std.f64.NAN }
+        if !std.f64.is_finite(at) { return "${row}" }
         if v.spread != .Time { return value_text(at) }
         let c = Clock.at(at, v.zone)
         return time_text(at, v.zone, if c.hour == 0 && c.minute == 0 && c.second == 0 { "%b %d, %Y" } else { "%b %d, %Y %H:%M" })
@@ -287,13 +347,12 @@ pub fn Plot.details(p: Plot, l: Laid, row: u64) -> Details {
         let s = l.shapes[i]
         let color = if row < s.colors.len() { s.colors[row] } else { s.color }
         let (name, category, value): (str, str, f64) = match p.marks[i] {
-            .Line(x) => (x.name.clone(), "", series_value(x.y, x.x, s.kind, l, row))
-            .Area(x) => (x.name.clone(), "", series_value(x.y, x.x, s.kind, l, row))
+            .Line(x) => (x.name.clone(), "", series_value(x.y, x.x, p.x, s.kind, l, row))
+            .Area(x) => (x.name.clone(), "", series_value(x.y, x.x, p.x, s.kind, l, row))
             .Bars(x) => (x.name.clone(), x.categories.get_cloned(row) ?? "", x.values.get_cloned(row) ?? std.f64.NAN)
             .Rules(x) => (x.name.clone(), x.categories.get_cloned(row) ?? "", x.values.get_cloned(row) ?? std.f64.NAN)
             .Dots(x) => (x.name.clone(), x.categories.get_cloned(row) ?? "", x.values.get_cloned(row) ?? std.f64.NAN)
             .Cells(x) => {
-                if s.kind is .Cells(cells) { for c in cells { if c.row == row { color = c.color } } }
                 let place = "${x.y.get_cloned(row) ?? ""}, ${x.x.get_cloned(row) ?? ""}"
                 if row >= p.names.len() { out.title = move place }
                 (x.name.clone(), x.categories.get_cloned(row) ?? "", x.values.get_cloned(row) ?? std.f64.NAN)
@@ -306,11 +365,18 @@ pub fn Plot.details(p: Plot, l: Laid, row: u64) -> Details {
     move out
 }
 
-priv fn series_value(ys: Vec<f64>, xs: Vec<f64>, kind: ShapeKind, l: Laid, row: u64) -> f64 {
-    if xs.is_empty() { return ys.get_cloned(row) ?? std.f64.NAN }
+/// The value of a line or an area at a row: along y, or along x when the rows run down the plot.
+/// `own` are the places of a series with rows of its own, `rows` those of the plot's.
+priv fn series_value(ys: Vec<f64>, own: Vec<f64>, rows: Vec<f64>, kind: ShapeKind, l: Laid, row: u64) -> f64 {
     let .Series(s) = kind else { return std.f64.NAN }
-    let .Some(i) = s.point_near(l.place(row) ?? std.f64.NAN) else { return std.f64.NAN }
-    ys[s.rows[i]]
+    let at = row
+    if !own.is_empty() {
+        let .Some(i) = s.point_near(l.place(row) ?? std.f64.NAN) else { return std.f64.NAN }
+        at = s.rows[i]
+    }
+    let y = ys.get_cloned(at) ?? std.f64.NAN
+    if !l.across || !std.f64.is_finite(y) { return y }
+    (if own.is_empty() { rows.get_cloned(at) } else { own.get_cloned(at) }) ?? std.f64.NAN
 }
 
 /// The details in one line, as a screen reader says them: `Mon: Visitors 1,820, Sales 12`.

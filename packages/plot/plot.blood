@@ -1,4 +1,4 @@
-// Ported from nsh crates/nsh-base/src/plot/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh crates/nsh-base/src/plot/{mod,tween,moves}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /// Charts. A `Plot` says what a chart shows: its rows, its scales and its marks. `Plot.layout` puts
 /// that on places for a size, and gives a `Laid` that draws itself (`Laid.draw`) and finds the row
 /// under a pointer (`Hover`). Nothing here keeps state, so an app makes the plot again whenever its
@@ -21,7 +21,8 @@ namespace plot
 @derive(Copy, Eq, Show) pub struct Insets { pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0, pub left: f64 = 0.0 }
 
 /// What marks the hovered row across the plot: a line in its middle, and a color over its band,
-/// under the marks.
+/// under the marks. In a plot of dots on an x scale without bands, the line goes through the pointer
+/// and not through the dot that it finds.
 pub struct CrossLook { pub stroke: Option<Stroke> = .None, pub band: style.Color = style.Color {} }
 
 pub struct Plot {
@@ -59,7 +60,8 @@ pub struct Plot {
     /// Without this the pointer and the keys find nothing, as in a sparkline.
     pub interactive: bool = true
     pub cross: CrossLook = CrossLook {}
-    /// The dot at the hovered row on each line and area.
+    /// The dot at the hovered row on each line and area. With a radius of zero there is none, which
+    /// is what nsh does until an app gives it a look.
     pub dot: DotLook = DotLook {}
 }
 
@@ -114,6 +116,9 @@ pub struct Laid {
     /// The domain of a color ramp.
     pub ramp: Option<Domain>
     near: Nearest
+    targets: Targets
+    /// The smallest distance between two rows.
+    pitch: f64
 }
 
 pub fn Laid.ruler(l: Laid, on: On) -> Ruler { if on == .Y2 { l.y2 } else { l.y } }
@@ -181,11 +186,8 @@ priv fn spread_of(s: Scale) -> Spread { if s is .Values(v) { v.spread } else { .
 
 priv fn reach_of(p: Plot, x_scale: Scale, rows: u64, across: bool, stacks: Vec<Stacked>) -> Reach {
     let r = Reach { spreads: [spread_of(x_scale), spread_of(p.y_scale), spread_of(p.y2_scale)], domains: [.None, .None, .None] }
-    if !across {
-        if p.x.is_empty() {
-            for i in 0..rows { r.add(X_WAY, i.to_f64()) }
-        } else { r.add_all(X_WAY, p.x) }
-    }
+    r.add_all(X_WAY, p.x)
+    if !across && p.x.is_empty() { for i in 0..rows { r.add(X_WAY, i.to_f64()) } }
     let stacked = 0u64
     for m in p.marks {
         match m {
@@ -255,7 +257,7 @@ priv fn shared_steps(p: Plot, r: Reach, height: f64) -> Option<(Stepped, Stepped
 /// names of the others.
 priv fn legend_entries(p: Plot, mut palette: Palette) -> Vec<LegendEntry> {
     let out: Vec<LegendEntry> = []
-    let names: Vec<str> = []
+    let named: Set<str> = Set.new()
     for m in p.marks {
         let (name, own, key): (str, Option<style.Color>, Key) = match m {
             .Line(l) => (l.name.clone(), l.stroke.color, .Line)
@@ -274,27 +276,27 @@ priv fn legend_entries(p: Plot, mut palette: Palette) -> Vec<LegendEntry> {
             _ => []
         }
         if own.is_none() && !categories.is_empty() {
-            // In the order of the scale, then as they are met.
-            for n in categories { palette.color(n) }
+            // Those that the scale lists and those that are met, in the order of their colors.
+            let shown: Set<str> = Set.new()
+            if p.colors is .Some(.Names(s)) { for n in s.names { shown.insert(n.clone()) } }
+            for n in categories {
+                palette.color(n)
+                shown.insert(n.clone())
+            }
             for n in palette.names() {
-                if !categories.contains(n) && !p.lists(n) || names.contains(n) { continue }
+                if !shown.contains(n) || named.contains(n) { continue }
                 let c = palette.color(n) ?? p.ink
                 out.push(LegendEntry { name: n.clone(), color: c, key })
-                names.push(n.clone())
+                named.insert(n.clone())
             }
             continue
         }
-        if name.is_empty() || names.contains(name) { continue }
+        if name.is_empty() || named.contains(name) { continue }
         let c = own ?? palette.color(name) ?? p.ink
         out.push(LegendEntry { name: name.clone(), color: c, key })
-        names.push(move name)
+        named.insert(move name)
     }
     move out
-}
-
-/// Whether the color scale lists `name` itself.
-priv fn Plot.lists(p: Plot, name: str) -> bool {
-    if p.colors is .Some(.Names(s)) { s.names.contains(name) } else { false }
 }
 
 /// The color of a gradient that is the least see-through, to stand for it.
@@ -342,29 +344,37 @@ priv fn colors_of(p: Plot) -> Palette { if p.colors is .Some(.Names(s)) { Palett
 pub fn Plot.layout(p: Plot, size: layout.Size, ratio: f64) -> Laid needs { TextSize } { lay_out(p, size, ratio, colors_of(p), Domains {}, 1.0) }
 
 /// Lays the plot out after an earlier layout of it, so that categories keep their colors. With a
-/// `t` below one it is that share of the way from there: scales of numbers move to their new
-/// domains, and dots and cells move, grow and shrink.
-pub fn Plot.layout_from(p: Plot, size: layout.Size, ratio: f64, before: Laid, t: f64) -> Laid needs { TextSize } {
+/// `way` below one it is that share of the way from there: scales of numbers move to their new
+/// domains, and dots and cells move, grow and shrink. A new size moves nothing, and neither does a
+/// new place of a row among the others: those show at once.
+pub fn Plot.layout_from(p: Plot, size: layout.Size, ratio: f64, before: Laid, way: f64) -> Laid needs { TextSize } {
+    let t = if way < 1.0 { std.f64.max(way, 0.0) } else { 1.0 }
     let same = if p.colors is .Some(.Names(s)) { before.palette.is_of(s) } else { false }
     let out = lay_out(p, size, ratio, if same { before.palette.clone() } else { colors_of(p) }, before.domains(), t)
     if t >= 1.0 { return move out }
+    let wider = if before.frame.w > 0.0 { out.frame.w / before.frame.w } else { 1.0 }
+    let taller = if before.frame.h > 0.0 { out.frame.h / before.frame.h } else { 1.0 }
     for i in 0..std.num.min(out.shapes.len(), before.shapes.len()) {
         if before.shapes[i].kind is .Dots(a) && out.shapes[i].kind is .Dots(b) {
             // The old values on the scales as they are now, so that a move of a scale and one of
             // the values are not counted twice.
             let on = if p.marks[i] is .Dots(m) { m.on } else { On.Y }
-            let was = [Dot { x: carried(before.x, out.x, d.x), y: carried(before.ruler(on), out.ruler(on), d.y), ..d } for d in a.dots]
+            let was = [Dot { x: carried(before.x, out.x, d.x, d.row), y: carried(if out.across { before.y } else { before.ruler(on) }, if out.across { out.y } else { out.ruler(on) }, d.y, d.row), ..d } for d in a.dots]
             out.shapes[i].kind = .Dots(DotShape { dots: mix_dots(was, b.dots, t), hit: b.hit })
         }
-        if before.shapes[i].kind is .Cells(a) && out.shapes[i].kind is .Cells(b) { out.shapes[i].kind = .Cells(mix_cells(a, b, t)) }
+        if before.shapes[i].kind is .Cells(a) && out.shapes[i].kind is .Cells(b) {
+            let was = [Cell { frame: layout.Rect { x: c.frame.x * wider, y: c.frame.y * taller, w: c.frame.w * wider, h: c.frame.h * taller }, ..c } for c in a]
+            out.shapes[i].kind = .Cells(mix_cells(was, b, t))
+        }
     }
     move out
 }
 
-/// Where the value that was at `at` on one scale of numbers is on another.
-priv fn carried(from: Ruler, to: Ruler, at: f64) -> f64 {
+/// Where the value that was at `at` on one scale of numbers is on another, or on a scale of rows or
+/// bands the place of the row.
+priv fn carried(from: Ruler, to: Ruler, at: f64, row: u64) -> f64 {
+    let .Values(b) = to else { return to.at(row.to_f64()) ?? at }
     let .Values(a) = from else { return at }
-    let .Values(b) = to else { return at }
     b.at(a.value(at)) ?? at
 }
 
@@ -503,6 +513,8 @@ priv fn lay_out(p: Plot, size: layout.Size, ratio: f64, move palette: Palette, b
         legend: move legend
         across
         near: Nearest.new(places)
+        pitch: spacing(places)
+        targets: Targets {}
         places: move places
         interactive: p.interactive
         ratio
@@ -510,19 +522,24 @@ priv fn lay_out(p: Plot, size: layout.Size, ratio: f64, move palette: Palette, b
         ramp
     }
     let area = layout.Size { w: frame.w, h: frame.h }
+    // Where lines and areas have the plot's rows along x, whichever way those run.
+    let row_xs = if across { row_places(x, rows, p.x) } else { out.places.clone() }
     let stacked = 0u64
     for m in p.marks {
         let shape = match m {
             .Line(l) => {
-                let xs = if l.x.is_empty() { out.places.clone() } else { along(x, l.x) }
+                let own = along(x, l.x)
                 let color = l.stroke.color ?? out.palette.color(l.name) ?? p.ink
-                Shape { kind: .Series(Series.new(xs, along(out.ruler(l.on), l.y), .None, l.curve, ratio)), color }
+                let s = Series.new(if l.x.is_empty() { row_xs } else { own }, along(out.ruler(l.on), l.y), .None, l.curve, ratio)
+                if across { s.near = Nearest.new([q.y for q in s.points]) }
+                Shape { kind: .Series(move s), color }
             }
             .Area(a) => {
                 let r = out.ruler(a.on)
-                let xs = if a.x.is_empty() { out.places.clone() } else { along(x, a.x) }
+                let own = along(x, a.x)
                 let lows: Option<Vec<f64>> = if a.low is .Some(.Rows(all)) { .Some(along(r, all)) } else { .None }
-                let s = Series.new(xs, along(r, a.y), lows, a.curve, ratio)
+                let s = Series.new(if a.x.is_empty() { row_xs } else { own }, along(r, a.y), lows, a.curve, ratio)
+                if across { s.near = Nearest.new([q.y for q in s.points]) }
                 s.base = if a.low is .Some(.At(v)) { bar_end(r, v) ?? start_of(r) } else { start_of(r) }
                 let color = area_color(a) ?? out.palette.color(a.name) ?? p.ink
                 Shape { kind: .Series(move s), color }
@@ -577,6 +594,7 @@ priv fn lay_out(p: Plot, size: layout.Size, ratio: f64, move palette: Palette, b
         }
         out.shapes.push(move shape)
     }
+    out.targets = targets_in(out.shapes, rows)
     move out
 }
 
@@ -621,7 +639,8 @@ priv fn lay_cells(p: Plot, c: Cells, mut l: Laid, base: style.TextStyle) -> Shap
     let column_places = places_of(l.x_names)
     let line_places = places_of(l.y_names)
     let look = inherit(c.label_style, base)
-    for row in 0..std.num.min(c.x.len(), c.y.len()) {
+    let colors = Vec.filled(l.rows, color)
+    for row in 0..std.num.min(l.rows, std.num.min(c.x.len(), c.y.len())) {
         let .Some(column) = column_places.lookup(c.x[row]) else { continue }
         let .Some(line) = line_places.lookup(c.y[row]) else { continue }
         let .Some(x) = columns.at(column) else { continue }
@@ -636,6 +655,7 @@ priv fn lay_cells(p: Plot, c: Cells, mut l: Laid, base: style.TextStyle) -> Shap
         if own.is_none() && row < c.categories.len() { own = l.palette.color(c.categories[row]) }
         let cell = Cell { row, frame: layout.Rect { x, y, w: columns.width(), h: lines.width() }, color: own ?? color }
         cells.push(cell)
+        colors[row] = cell.color
         // Its band is that of its category, not of its index.
         if row < l.places.len() { l.places[row] = center_of(cell.frame).x }
         if row >= c.labels.len() || c.labels[row].is_empty() { continue }
@@ -646,5 +666,5 @@ priv fn lay_cells(p: Plot, c: Cells, mut l: Laid, base: style.TextStyle) -> Shap
         if c.label_on_dark is .Some(light) && is_dark(cell.color) { shown.color = light }
         labels.push(Label { text: c.labels[row].clone(), frame: layout.Rect { x: middle.x - size.w / 2.0, y: middle.y - size.h / 2.0, w: size.w, h: size.h }, style: move shown, row: .Some(row) })
     }
-    Shape { kind: .Cells(move cells), color, labels: move labels }
+    Shape { kind: .Cells(move cells), color, colors: move colors, labels: move labels }
 }

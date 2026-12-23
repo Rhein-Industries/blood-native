@@ -20,7 +20,7 @@ pub struct Animator {
     priv index: Map<u64, u64> = Map.new()
     priv nodes: Vec<Node> = []
     /// The keys that read a key, one that is not there included.
-    priv readers: Map<u64, Vec<u64>> = Map.new()
+    priv readers: Map<u64, Set<u64>> = Map.new()
     /// Keys whose readers have not seen their change.
     priv dirty: Vec<u64> = []
     /// Counts the refreshes, to mark the nodes that one goes over.
@@ -29,9 +29,18 @@ pub struct Animator {
     priv moving: Vec<u64> = []
     /// How many values are in motion.
     priv running: u64 = 0
+    /// Counts the ticks, to step no value twice in one.
+    priv ticks: u64 = 0
+    /// The timelines in the order in which they were played, with some that are over.
     priv programs: Vec<Program> = []
+    /// Where each timeline that plays is in `programs`.
+    priv plays: Map<u64, u64> = Map.new()
+    /// The timelines that move a value.
+    priv users: Map<u64, Vec<u64>> = Map.new()
     /// Set while the programs are being advanced, and so are not in `programs`.
     priv advancing: bool = false
+    /// The id of the timeline that is being advanced.
+    priv player: u64 = 0
     /// Counts the steps of timelines, to tell one that was replaced.
     priv last_leaf: u64 = 0
     /// How the steps of timelines ended that their programs have not seen yet, and when.
@@ -91,7 +100,11 @@ priv struct Node {
     animation: Option<Running> = .None
     /// The step of a timeline that `animation` is, 0 for one of its own.
     leaf: u64 = 0
+    /// The timeline of that step.
+    owner: u64 = 0
+    /// Whether it is in `moving`, and the tick in which it was last stepped from there.
     listed: bool = false
+    stepped: u64 = 0
     // Of a clamp: its last input and output, and where it settles.
     last: Option<(f64, f64)> = .None
     snap: Option<Snap> = .None
@@ -240,8 +253,7 @@ pub fn Animator.stop(mut a: Animator, key: u64) {
 /// that was to move one of them ends, and so does one with the same `id`.
 pub fn Animator.play(mut a: Animator, id: u64, t: Timeline) {
     let keys = t.keys()
-    let keep: Set<u64> = Set.new()
-    for key in keys { if starts_at_once(t, key) { keep.insert(key) } }
+    let keep = first_keys(t)
     end_program(mut a, id, keep)
     let origin: Vec<(u64, f64)> = []
     for key in keys {
@@ -249,13 +261,12 @@ pub fn Animator.play(mut a: Animator, id: u64, t: Timeline) {
         if value_index(a, key) is .Some(i) { origin.push((key, a.nodes[i].value)) }
     }
     a.origins.insert(id, move origin)
+    a.plays.insert(id, a.programs.len())
+    for key in keys { a.users.push_entry(key, id) }
     a.programs.push(Program { id, keys: move keys, root: step_of(t), frame_rate: t.frame_rate() })
 }
 
-pub fn Animator.is_playing(a: Animator, id: u64) -> bool {
-    for p in a.programs { if p.id == id { return true } }
-    false
-}
+pub fn Animator.is_playing(a: Animator, id: u64) -> bool { a.plays.contains(id) }
 
 /// Stops timeline `id`. Its values stay where they are.
 pub fn Animator.stop_timeline(mut a: Animator, id: u64) { end_program(mut a, id, Set.new()) }
@@ -292,7 +303,7 @@ pub fn Animator.settle(mut a: Animator, source: u64) -> bool {
     for held in passes {
         if held && !started { break }
         for key in clamps {
-            let i = a.index.lookup(key) ?? 0
+            let .Some(i) = a.index.lookup(key) else { continue }
             let .Some(c) = clamp_of(a.nodes[i]) else { continue }
             if !a.depends(c.0, source) { continue }
             let bounds = bounds_in(a, c.1, c.2, a.round + 1)
@@ -313,13 +324,13 @@ pub fn Animator.settle(mut a: Animator, source: u64) -> bool {
 // Time.
 
 /// Whether a frame is needed: something moves, or something that ended is still to be told.
-pub fn Animator.animating(a: Animator) -> bool { a.running > 0 || a.programs.len() > 0 || a.snaps.len() > 0 || a.ended.len() > 0 }
+pub fn Animator.animating(a: Animator) -> bool { a.running > 0 || a.plays.len() > 0 || a.snaps.len() > 0 || a.ended.len() > 0 }
 
 /// The same without timelines that repeat until they are stopped: what a test or a transition
 /// that waits for all to be still waits for.
 pub fn Animator.finishing(a: Animator) -> bool {
     if a.snaps.len() > 0 || a.ended.len() > 0 { return true }
-    for p in a.programs { if !endless_step(p.root) { return true } }
+    for p in a.programs { if !p.over && !endless_step(p.root) { return true } }
     for key in a.moving { if own_animation(a, key).is_some() { return true } }
     false
 }
@@ -335,6 +346,7 @@ pub fn Animator.frame_rate(a: Animator) -> Option<f64> {
         }
     }
     for p in a.programs {
+        if p.over { continue }
         let hz = p.frame_rate?
         most = .Some(std.f64.max(most ?? hz, hz))
     }
@@ -347,7 +359,7 @@ pub fn Animator.deadline(a: Animator, now: f64) -> Option<f64> {
     let next: Option<f64> = if a.ended.len() > 0 { .Some(now) } else { .None }
     for key in a.moving { if own_animation(a, key) is .Some(r) { next = earlier(next, .Some(r.deadline(now))) } }
     for p in a.programs {
-        if endless_step(p.root) { continue }
+        if p.over || endless_step(p.root) { continue }
         next = earlier(next, if p.at.is_none() { .Some(now) } else { step_deadline(p.root, a, now) })
     }
     for key in a.snaps {
@@ -363,7 +375,7 @@ pub fn Animator.deadline(a: Animator, now: f64) -> Option<f64> {
 pub fn Animator.tick(mut a: Animator, now: f64) -> Tick {
     a.changed = false
     step_values(mut a, now)
-    if a.programs.len() > 0 { run_programs(mut a, now) }
+    if a.plays.len() > 0 { run_programs(mut a, now) } else { a.programs.clear() }
     for key in std.mem.replace(mut a.handed, []) { drop_velocity(mut a, key) }
     if a.snaps.len() > 0 { step_snaps(mut a, now) }
     refresh(mut a)
@@ -379,6 +391,7 @@ pub fn Animator.tick_frame(mut a: Animator, now: f64) -> Tick {
         r.frame(now)
         a.nodes[i].animation = .Some(move r)
     }
+    pack_programs(mut a)
     let programs = std.mem.replace(mut a.programs, [])
     for p in mut programs {
         if p.first_frame is .Some(first) {

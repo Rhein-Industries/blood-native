@@ -2,13 +2,24 @@
 namespace animate
 
 /// A box as the layout has it now.
-pub struct Placed { pub key: u64, pub frame: layout.Rect, pub look: style.Look = style.Look {} }
+pub struct Placed {
+    pub key: u64
+    pub frame: layout.Rect
+    pub look: style.Look = style.Look {}
+    /// The color of its text if that has only one, which moves by the transition of the look too.
+    pub text: Option<style.Color> = .None
+    /// It starts when it is another than the box was placed with before, and never with less
+    /// motion.
+    pub effect: Option<Effect> = .None
+}
 
 /// A box as it is to be drawn.
 pub struct Shown {
     pub key: u64
     pub frame: layout.Rect
     pub look: style.Look
+    /// The color to draw all of its text in, over that of its parts.
+    pub text: Option<style.Color>
     /// It is no longer in the layout and takes no pointer.
     pub leaving: bool
 }
@@ -18,8 +29,9 @@ pub struct Shown {
 /// each frame while `animating`.
 pub struct Stage { priv actors: Vec<Actor> = [] }
 
-/// `frame` and `look` are what is drawn, `to` and `target` what it was placed with last.
-priv struct Actor { key: u64, live: Live, frame: layout.Rect, to: layout.Rect, look: style.Look, target: style.Look }
+/// `frame` and `look` are what is drawn, `to`, `target`, `text` and `effect` what it was placed
+/// with last.
+priv struct Actor { key: u64, live: Live, frame: layout.Rect, to: layout.Rect, look: style.Look, target: style.Look, text: Option<style.Color>, effect: Option<Effect> = .None }
 
 pub fn stage() -> Stage { Stage {} }
 
@@ -27,8 +39,8 @@ pub fn stage() -> Stage { Stage {} }
 /// counts. What is new, has moved or is not among them any more changes as `animation` says, and
 /// at once without one or with `reduced`, for people who asked for less motion. The transition of
 /// a box's look moves the look, and the frame too if it covers `style.TRANSITION_FRAME` and
-/// `animation` has nothing for it. For the first boxes of a page leave `animation` out, unless
-/// they shall come in.
+/// `animation` has nothing for it. A box whose frame was nothing yet, all zeros, does not fly in
+/// from there. For the first boxes of a page leave `animation` out, unless they shall come in.
 pub fn Stage.place(mut s: Stage, boxes: Vec<Placed>, animation: Option<LayoutAnimation>, reduced: bool) {
     let anim = LayoutAnimation {}
     if !reduced && animation is .Some(a) { anim = a.clone() }
@@ -53,8 +65,9 @@ pub fn Stage.place(mut s: Stage, boxes: Vec<Placed>, animation: Option<LayoutAni
             stay(mut actor, boxes[i], anim, reduced)
             s.actors.push(move actor)
         } else {
-            let one = Actor { key: boxes[i].key, live: live(), frame: boxes[i].frame, to: boxes[i].frame, look: boxes[i].look.clone(), target: boxes[i].look.clone() }
+            let one = Actor { key: boxes[i].key, live: live(), frame: boxes[i].frame, to: boxes[i].frame, look: boxes[i].look.clone(), target: boxes[i].look.clone(), text: boxes[i].text }
             if anim.create is .Some(t) { one.live.appear(t) }
+            change_effect(mut one, boxes[i], reduced)
             s.actors.push(move one)
         }
     }
@@ -75,16 +88,27 @@ priv fn stay(mut a: Actor, now: Placed, anim: LayoutAnimation, reduced: bool) {
         a.to = now.frame
         let pace: Option<Pace> = .None
         if anim.update is .Some(p) { pace = .Some(p.clone()) } else if !reduced && now.look.transition is .Some(t) && has(t.props, style.TRANSITION_FRAME) { pace = .Some(transition_pace(t)) }
-        if pace is .Some(p) { a.live.move_frame(a.frame, a.to, p) } else {
+        if pace is .Some(p) && !same_rect(a.frame, layout.Rect {}) { a.live.move_frame(a.frame, a.to, p) } else {
             a.live.stop_frame()
             a.frame = a.to
         }
     }
+    change_effect(mut a, now, reduced)
+    if a.text != now.text {
+        let _ = a.live.recolor(a.text, now.text, now.look.transition, reduced)
+        a.text = now.text
+    }
     if same_look(a.target, now.look) { return }
     a.target = now.look.clone()
     let next = now.look.clone()
-    let _ = a.live.restyle(a.look, mut next, reduced)
+    let _ = follow_look(mut a.live, a.look, mut next, reduced)
     a.look = move next
+}
+
+priv fn change_effect(mut a: Actor, now: Placed, reduced: bool) {
+    if a.effect == now.effect { return }
+    a.effect = now.effect.clone()
+    if !reduced && now.effect is .Some(e) { a.live.play_effect(e) } else { a.live.stop_effect() }
 }
 
 priv fn same_rect(a: layout.Rect, b: layout.Rect) -> bool { a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h }
@@ -112,25 +136,29 @@ pub fn Stage.step(mut s: Stage, now: f64) -> Vec<u64> { advance_stage(mut s, now
 pub fn Stage.step_frame(mut s: Stage, now: f64) -> Vec<u64> { advance_stage(mut s, now, true) }
 
 priv fn advance_stage(mut s: Stage, now: f64, drawn: bool) -> Vec<u64> {
-    let gone: Vec<u64> = []
+    let keys: Vec<u64> = []
     for a in mut s.actors {
         if !a.live.animating() { continue }
         let frame = a.frame
         let look = std.mem.replace(mut a.look, style.Look {})
-        if advance_live(mut a.live, now, drawn, mut frame, mut look).removed { gone.push(a.key) }
+        if advance_live(mut a.live, now, drawn, mut frame, mut look).removed { keys.push(a.key) }
         a.frame = frame
         a.look = move look
     }
-    if gone.len() > 0 { s.actors.retain { a => !gone.contains(a.key) } }
-    move gone
+    if keys.len() > 0 { s.actors.retain { a => !gone(a.live) } }
+    move keys
 }
 
 /// The boxes to draw, in order. One that leaves stays before the box that it was before.
 pub fn Stage.shown(s: Stage) -> Vec<Shown> {
-    [Shown { key: a.key, frame: a.frame, look: a.live.drawn(a.look, a.frame.h), leaving: a.live.dying() } for a in s.actors]
+    [Shown { key: a.key, frame: a.frame, look: a.live.drawn(a.look, a.frame.h), text: text_of(a), leaving: a.live.dying() } for a in s.actors]
 }
 
-/// Starts an effect on a box, or with `.None` ends the one it has. Whether the box is there.
+priv fn text_of(a: Actor) -> Option<style.Color> { if a.live.text_color() is .Some(c) { .Some(c) } else { a.text } }
+
+/// Starts an effect on a box, or with `.None` ends the one it has, until it is placed with
+/// another. Whether the box is there. It looks through all of them: give many boxes theirs with
+/// `Placed.effect`.
 pub fn Stage.set_effect(mut s: Stage, key: u64, effect: Option<Effect>) -> bool {
     for a in mut s.actors {
         if a.key != key { continue }

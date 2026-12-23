@@ -101,17 +101,29 @@ pub fn Live.appear(mut l: Live, t: LayoutTransition) {
     if l.dying && l.presence is .Some(p) { from = p.value }
     l.dying = false
     enter(mut l, t, from, 1.0)
-    let .Some(p) = l.presence else { return }
-    l.opacity = presence_opacity(p)
-    l.extra = presence_extra(p)
+    show_presence(mut l)
 }
 
 /// The box was removed: it goes as `t` says, from where it is if it was still coming. Draw it
-/// until a step says that it is `removed`.
+/// until a step says that it is `removed`; after that it is not seen. One that goes already goes
+/// on as it does.
 pub fn Live.disappear(mut l: Live, t: LayoutTransition) {
+    if l.dying { return }
     let from = if l.presence is .Some(p) { p.value } else { 1.0 }
     l.dying = true
     enter(mut l, t, from, 0.0)
+}
+
+/// Whether the box has gone, and is only waiting to be dropped.
+priv fn gone(l: Live) -> bool { l.dying && l.presence.is_none() }
+
+/// The opacity and the transform without an effect.
+priv fn show_presence(mut l: Live) {
+    l.opacity = if gone(l) { 0.0 } else { 1.0 }
+    l.extra = Extra {}
+    let .Some(p) = l.presence else { return }
+    l.opacity = presence_opacity(p)
+    l.extra = presence_extra(p)
 }
 
 priv fn enter(mut l: Live, t: LayoutTransition, from: f64, to: f64) { l.presence = .Some(Presence { property: t.property, from, to, value: from, clock: clock(t.pace) }) }
@@ -148,7 +160,8 @@ pub fn Live.leave_with_ancestor(mut l: Live) {
 }
 
 /// The frame moves from `from`, where the box is seen, to `to`. This is a FLIP transition: lay out
-/// the new state at once and move only what is drawn.
+/// the new state at once and move only what is drawn. Each call starts a new move, so leave it out
+/// while `frame_target` is where the frame shall go.
 pub fn Live.move_frame(mut l: Live, from: layout.Rect, to: layout.Rect, pace: Pace) { l.frame = .Some(FrameTrack { from, to, clock: clock(pace) }) }
 
 /// Where the frame is moving to.
@@ -187,20 +200,36 @@ priv fn scale_to(content: layout.Size, size: layout.Size) -> Option<(f64, layout
 
 /// The look changes from `old`, which is drawn, to `look`. If the transition of `look` covers what
 /// differs, `look` is written back as it was and moves to the new one with each step; whether it
-/// does. Otherwise the new look is there at once. `reduced` is for people who asked for less
-/// motion. The first look of a box is no change.
+/// does. Otherwise the new look is there at once. A look that it is on its way to already is no
+/// change, and neither is the first look of a box: from a look with nothing set it is there at
+/// once. `reduced` is for people who asked for less motion.
 pub fn Live.restyle(mut l: Live, old: style.Look, mut look: style.Look, reduced: bool) -> bool {
-    let .Some(t) = look.transition else {
+    if same_look(old, style.Look {}) {
         l.look = .None
         return false
     }
-    l.restyle_at(old, mut look, transition_pace(t), t.props, reduced)
+    follow_look(mut l, old, mut look, reduced)
 }
 
-/// The same at a pace of its own, such as that of a spring, for the groups of the look in `props`.
-pub fn Live.restyle_at(mut l: Live, old: style.Look, mut look: style.Look, pace: Pace, props: u32, reduced: bool) -> bool {
+/// `restyle` from a look that is known to have been drawn.
+priv fn follow_look(mut l: Live, old: style.Look, mut look: style.Look, reduced: bool) -> bool {
+    let t = look.transition ?? style.Transition { ms: 0.0 }
+    if takes_time(t) { return l.restyle_at(old, mut look, transition_pace(t), t.props, reduced) }
     l.look = .None
-    if reduced || pace.total_ms() <= 0.0 || !look_differs(old, look, props) { return false }
+    false
+}
+
+/// The same at a pace of its own, such as that of a spring, for the groups of the look in `props`,
+/// and from any look.
+pub fn Live.restyle_at(mut l: Live, old: style.Look, mut look: style.Look, pace: Pace, props: u32, reduced: bool) -> bool {
+    let track = l.look.take()
+    if reduced || pace.total_ms() <= 0.0 { return false }
+    if track is .Some(way) && way.props == props && same_look(way.to, look) {
+        look = old.clone()
+        l.look = move track
+        return true
+    }
+    if !look_differs(old, look, props) { return false }
     let from = mix_look(old, look, props, 0.0)
     let to = std.mem.replace(mut look, from)
     l.look = .Some(LookTrack { from: old.clone(), to: move to, props, clock: clock(pace) })
@@ -235,7 +264,7 @@ pub fn TextColor.recolor(mut c: TextColor, from: Option<style.Color>, to: Option
     let .Some(end) = to else { return false }
     let .Some(start) = from else { return false }
     let pace = transition_pace(t)
-    if reduced || pace.total_ms() <= 0.0 || (t.props & style.TRANSITION_COLORS) == 0 { return false }
+    if reduced || !takes_time(t) || (t.props & style.TRANSITION_COLORS) == 0 { return false }
     if start == end {
         let same = if old is .Some(track) { track.to == end } else { false }
         if same { c.track = move old }
@@ -268,11 +297,7 @@ pub fn Live.play_effect(mut l: Live, effect: Effect) { l.effect = .Some(EffectRu
 
 pub fn Live.stop_effect(mut l: Live) {
     l.effect = .None
-    l.opacity = 1.0
-    l.extra = Extra {}
-    let .Some(p) = l.presence else { return }
-    l.opacity = presence_opacity(p)
-    l.extra = presence_extra(p)
+    show_presence(mut l)
 }
 
 // ---- Steps ----
@@ -322,22 +347,16 @@ priv fn change_look(mut l: Live, now: f64, drawn: bool, mut look: style.Look) ->
 
 /// Whether the box has gone.
 priv fn change_presence(mut l: Live, now: f64, drawn: bool) -> bool {
-    l.opacity = 1.0
-    l.extra = Extra {}
-    let .Some(p) = l.presence.take() else { return false }
-    let ended = false
-    if clock_step(mut p.clock, now, drawn) is .Some((x, done)) {
-        p.value = if done { p.to } else { mix(p.from, p.to, x) }
-        ended = done
+    if l.presence.take() is .Some(p) {
+        let ended = false
+        if clock_step(mut p.clock, now, drawn) is .Some((x, done)) {
+            p.value = if done { p.to } else { mix(p.from, p.to, x) }
+            ended = done
+        }
+        if !ended { l.presence = .Some(move p) }
     }
-    // One that has gone stays out of sight if it is drawn once more.
-    if !ended || l.dying {
-        l.opacity = presence_opacity(p)
-        l.extra = presence_extra(p)
-    }
-    if ended { return l.dying }
-    l.presence = .Some(move p)
-    false
+    show_presence(mut l)
+    gone(l)
 }
 
 priv fn run_effect(mut l: Live, now: f64) {

@@ -1,0 +1,364 @@
+// Ported from nsh crates/nsh-base/src/carousel.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A carousel: slides in a row that shows some of them, moved by hand, by keys and controls, or
+/// by themselves, and at rest always on a slide.
+///
+/// The UI layer keeps a `Carousel` and gives it the places of the slides after each layout. It
+/// draws slide `i` at `place(i, now)` of the view, draws frames while `is_moving`, and calls
+/// `tick` at `next_tick`. nsh hands the scrolling to the platform and hears where it came to
+/// rest; here the carousel moves by itself, so a slide is reported as soon as it is on its way.
+///
+/// The slide has changed already when a `Change` is reported. An app that wants another one says
+/// so with `set_index`, and the carousel goes back the way it came.
+namespace structure
+
+/// A release faster than this, in points per second, goes on to the next slide.
+priv const FLING: f64 = 200.0
+/// How long the pointer's moves count for its speed, in milliseconds.
+priv const SPEED_SPAN: f64 = 100.0
+/// How long after the last turn of a wheel it settles on a slide.
+priv const WHEEL_REST: f64 = 120.0
+
+/// How a carousel moves to a slide.
+pub fn carousel_spring() -> Spring { spring(400.0) }
+
+/// Something that happened to a carousel.
+@derive(Copy, Eq, Show) pub enum Carousel.Event {
+    /// This slide is the one it shows now.
+    Change(u64)
+    /// A person took hold of the slides. An app that moves them itself waits until `DragEnd`.
+    DragStart
+    /// They were let go: before the `Change` that the drag makes.
+    DragEnd
+}
+
+pub struct Carousel {
+    pub axis: Axis = .Horizontal
+    /// After the last slide comes the first. Without enough slides to go around without a seam
+    /// it goes back across them all.
+    pub looping: bool = false
+    /// How it moves: `.None` jumps and never moves by itself, as reduced motion asks for.
+    pub motion: Option<Spring> = .None
+    /// Goes on to the next slide each time this many milliseconds passed, and after the last to
+    /// the first. It waits while a person is at it: during a drag, under the pointer, or with
+    /// the keyboard focus.
+    pub autoplay: Option<f64> = .None
+    priv count: u64 = 0
+    priv index: u64 = 0
+    /// The places of the slides, once they are laid out.
+    priv track: Option<Track> = .None
+    priv offset: Glide = Glide {}
+    priv drag: Option<SlideDrag> = .None
+    /// When a turn of the wheel settles.
+    priv wheel: Option<f64> = .None
+    /// Since when the time to the next slide counts.
+    priv since: Option<f64> = .None
+    priv stopped: bool = false
+    priv hovered: bool = false
+    priv focused: bool = false
+}
+
+/// A drag of the slides.
+priv struct SlideDrag {
+    /// Where the pointer was when it took hold, and the offset then.
+    from: f64
+    offset: f64
+    /// Where it was lately, for its speed.
+    samples: Vec<(f64, f64)>
+}
+
+/// A carousel of `count` slides that shows the one at `index` and moves with `carousel_spring`.
+pub fn Carousel.new(count: u64, index: u64) -> Carousel { Carousel { count, index: bounded(index, count), motion: .Some(carousel_spring()) } }
+
+priv fn bounded(index: u64, count: u64) -> u64 { if index < count { index } else if count > 0 { count - 1 } else { 0 } }
+
+/// Takes the places of the slides along the axis, in their order, and the length of the view they
+/// show in, both without padding. It shows the same slide as before, without a motion: a list
+/// that changed or a view that was resized does not scroll.
+pub fn Carousel.layout(mut c: Carousel, slides: Vec<Span>, view: f64, now: f64) {
+    c.count = slides.len()
+    c.index = bounded(c.index, c.count)
+    c.track = if slides.is_empty() { .None } else { .Some(Track.new(slides, view, c.looping)) }
+    if c.since.is_none() { c.since = .Some(now) }
+    let .Some(track) = c.track else { return }
+    if c.drag.is_some() || c.wheel.is_some() { return }
+    let rest = track.rest(c.index)
+    // On its way to where the slide still rests, it goes on.
+    let round = track.round ?? 0.0
+    if c.offset.is_moving(now) && std.f64.abs(c.offset.to - rest - round * rounds_to(track, c.index, c.offset.to)) <= SAME { return }
+    c.offset.jump(rest)
+}
+
+/// How many rounds from the first `offset` is when it rests on `slide`.
+priv fn rounds_to(track: Track, slide: u64, offset: f64) -> f64 { if track.round is .Some(round) { std.f64.round((offset - track.rests[slide]) / round) } else { 0.0 } }
+
+pub fn Carousel.len(c: Carousel) -> u64 { c.count }
+
+/// The slide it shows, or is on its way to.
+pub fn Carousel.index(c: Carousel) -> u64 { c.index }
+
+/// The places of the slides, once laid out.
+pub fn Carousel.track(c: Carousel) -> Option<Track> { c.track.clone() }
+
+/// How far it is scrolled at `now`. A seamless one may be some rounds away from the first.
+pub fn Carousel.offset(c: Carousel, now: f64) -> f64 { c.offset.at(now).0 }
+
+/// Where the slide starts in the view at `now`: off screen until it is laid out.
+pub fn Carousel.place(c: Carousel, slide: u64, now: f64) -> f64 { if c.track is .Some(track) && slide < track.len() { track.place(slide, c.offset(now)) } else { std.f64.INFINITY } }
+
+/// Whether any of the slide shows at `now`.
+pub fn Carousel.is_in_view(c: Carousel, slide: u64, now: f64) -> bool { if c.track is .Some(track) && slide < track.len() { track.is_in_view(slide, c.offset(now)) } else { false } }
+
+/// Whether it is on its way at `now`: the UI layer draws frames until it is not.
+pub fn Carousel.is_moving(c: Carousel, now: f64) -> bool { c.offset.is_moving(now) }
+
+pub fn Carousel.is_dragged(c: Carousel) -> bool { c.drag.is_some() }
+
+// Going to a slide.
+
+/// The slide that `next` goes to, or `previous` with `back`: the nearest at which it rests
+/// elsewhere, since several slides in view rest together at the end. None at an end, unless it
+/// goes around.
+priv fn slide_beside(c: Carousel, back: bool) -> Option<u64> {
+    for n in 1..c.count {
+        let i = if back { c.index + c.count - n } else { c.index + n }
+        // Counted from the slide before the first.
+        let inside = if back { i >= c.count } else { i < c.count }
+        if !inside && !c.looping { return .None }
+        let slide = i % c.count
+        let .Some(track) = c.track else { return .Some(slide) }
+        if !track.is_same_rest(slide, c.index) { return .Some(track.first_at(slide)) }
+    }
+    .None
+}
+
+/// Whether `next` goes anywhere: a control for it is disabled otherwise. One that turns disabled
+/// while it has the keyboard focus gives it to the carousel, so that the keys go on.
+pub fn Carousel.can_next(c: Carousel) -> bool { slide_beside(c, false).is_some() }
+pub fn Carousel.can_previous(c: Carousel) -> bool { slide_beside(c, true).is_some() }
+
+/// Goes on to the next slide at `now`.
+pub fn Carousel.next(mut c: Carousel, now: f64) -> Vec<Carousel.Event> { if slide_beside(c, false) is .Some(i) { go_to(mut c, i, .Some(false), now) } else { [] } }
+
+/// Goes back to the slide before at `now`.
+pub fn Carousel.previous(mut c: Carousel, now: f64) -> Vec<Carousel.Event> { if slide_beside(c, true) is .Some(i) { go_to(mut c, i, .Some(true), now) } else { [] } }
+
+/// Goes to a slide: a press on its mark in a pagination. Nothing happens for the one it shows, or
+/// for one that is not there.
+pub fn Carousel.go(mut c: Carousel, index: u64, now: f64) -> Vec<Carousel.Event> { if index < c.count { go_to(mut c, index, .None, now) } else { [] } }
+
+/// Shows a slide because the app says so: it moves there and reports nothing.
+pub fn Carousel.set_index(mut c: Carousel, index: u64, now: f64) {
+    let _ = go_to(mut c, bounded(index, c.count), .None, now)
+}
+
+priv fn go_to(mut c: Carousel, index: u64, back: Option<bool>, now: f64) -> Vec<Carousel.Event> {
+    if index == c.index { return [] }
+    let from = c.index
+    c.index = index
+    c.since = .Some(now)
+    c.wheel = .None
+    // The drag goes on and ends where the hand lets go.
+    if c.drag.is_some() { return [.Change(index)] }
+    let .Some(track) = c.track else { return [.Change(index)] }
+    let round = track.round ?? 0.0
+    let to = track.rest(index) + round * (rounds_to(track, from, c.offset.to) + turn(track, from, index, back))
+    if std.f64.abs(to - c.offset.to) > SAME { c.offset.go(to, c.motion, now) }
+    [.Change(index)]
+}
+
+/// The rounds to add on the way from one slide to another: from the last to the first of a
+/// seamless track goes on across the seam, and back the same way. With two slides that is only so
+/// when a step says which way it goes.
+priv fn turn(track: Track, from: u64, to: u64, back: Option<bool>) -> f64 {
+    let last = track.first_at(track.len() - 1)
+    let forward = from == last && to == 0 && (track.len() > 2 || back == Option.Some(false))
+    let backward = from == 0 && to == last && (track.len() > 2 || back == Option.Some(true))
+    let way: f64 = if forward { 1.0 } else if backward { -1.0 } else { 0.0 }
+    // Slides that run backwards come round the other way.
+    if track.is_reversed() { -way } else { way }
+}
+
+/// A key while the carousel or one of its controls has the keyboard focus: the arrows along its
+/// axis go to the slide beside, Home and End to the ends.
+pub fn Carousel.key(mut c: Carousel, press: Press) -> Reply<Carousel.Event> {
+    if !c.focused || !press.is_plain() || c.count == 0 { return Reply {} }
+    let across = c.axis == .Horizontal
+    let reversed = if c.track is .Some(track) { track.is_reversed() } else { false }
+    let last = if c.track is .Some(track) { track.first_at(c.count - 1) } else { c.count - 1 }
+    let events: Vec<Carousel.Event> = match press.key.mirrored(reversed && across) {
+        .Right if across => c.next(press.at)
+        .Left if across => c.previous(press.at)
+        .Down if !across => c.next(press.at)
+        .Up if !across => c.previous(press.at)
+        .Home => c.go(0, press.at)
+        .End => c.go(last, press.at)
+        _ => { return Reply {} }
+    }
+    Reply { events, used: true }
+}
+
+// Moving by hand.
+
+/// A pointer at `at` along the axis takes hold of the slides at `now`, wherever they are on their
+/// way.
+pub fn Carousel.drag_start(mut c: Carousel, at: f64, now: f64) -> Vec<Carousel.Event> {
+    if c.drag.is_some() || c.track.is_none() { return [] }
+    let offset = c.offset(now)
+    c.offset.jump(offset)
+    c.wheel = .None
+    c.drag = .Some(SlideDrag { from: at, offset, samples: [(now, at)] })
+    [.DragStart]
+}
+
+/// The pointer moved to `at`: the slides follow it, and less past an end.
+pub fn Carousel.drag_to(mut c: Carousel, at: f64, now: f64) {
+    let .Some(track) = c.track else { return }
+    let .Some(drag) = std.mem.take(mut c.drag) else { return }
+    drag.samples.push((now, at))
+    drag.samples.retain { s => now - s.0 <= SPEED_SPAN }
+    c.offset.jump(resisted(track, drag.offset + drag.from - at))
+    c.drag = .Some(drag)
+}
+
+/// The pointer let go at `now`. The slides go on to the nearest one, or, when they were thrown,
+/// to the next one that way: never further than one stop. `speed` is the pointer's, in points
+/// per second along the axis; without one it is taken from its last moves.
+pub fn Carousel.drag_end(mut c: Carousel, speed: Option<f64>, now: f64) -> Vec<Carousel.Event> {
+    let .Some(drag) = std.mem.take(mut c.drag) else { return [] }
+    let events: Vec<Carousel.Event> = [.DragEnd]
+    events.append_move(settle(mut c, -(speed ?? speed_of(drag.samples, now)), now))
+    c.since = .Some(now)
+    events
+}
+
+/// The speed of a pointer from its last places, per second. One that rested before it let go has
+/// none.
+priv fn speed_of(samples: Vec<(f64, f64)>, now: f64) -> f64 {
+    let first: Option<(f64, f64)> = .None
+    let last: (f64, f64) = (now, 0.0)
+    for s in samples {
+        if now - s.0 > SPEED_SPAN { continue }
+        if first.is_none() { first = .Some(s) }
+        last = s
+    }
+    let .Some(from) = first else { return 0.0 }
+    if last.0 - from.0 <= 0.0 { return 0.0 }
+    (last.1 - from.1) / (last.0 - from.0) * 1000.0
+}
+
+/// Lets the slides go at a velocity: they settle on a slide, which is reported when it is another
+/// one.
+priv fn settle(mut c: Carousel, velocity: f64, now: f64) -> Vec<Carousel.Event> {
+    let .Some(track) = c.track else { return [] }
+    let at = c.offset(now)
+    let stop = nearest_stop(track, at)
+    if std.f64.abs(velocity) >= FLING { stop = stop_beyond(track, at, velocity < 0.0) ?? stop }
+    c.offset.throw_to(stop.at, at, velocity, c.motion, now)
+    // One of several slides that rest there may be the one it shows already.
+    if track.is_same_rest(stop.slide, c.index) { return [] }
+    c.index = track.first_at(stop.slide)
+    c.since = .Some(now)
+    [.Change(c.index)]
+}
+
+/// A wheel or a trackpad scrolled by `by` at `now`: the slides follow it and settle a moment
+/// after its last turn, in `tick`. It is no drag, and reports none.
+pub fn Carousel.scroll_by(mut c: Carousel, by: f64, now: f64) {
+    let .Some(track) = c.track else { return }
+    if c.drag.is_some() { return }
+    let to = c.offset(now) + by
+    if track.round.is_none() {
+        let most = 0.0
+        for at in track.rests { most = std.f64.max(most, at) }
+        to = std.f64.clamp(to, 0.0, most)
+    }
+    c.offset.jump(to)
+    c.wheel = .Some(now + WHEEL_REST)
+    c.since = .Some(now)
+}
+
+// Moving by itself.
+
+/// The pointer is over the carousel, or no longer.
+pub fn Carousel.set_hovered(mut c: Carousel, hovered: bool, now: f64) {
+    c.hovered = hovered
+    c.since = .Some(now)
+}
+
+/// The keyboard focus came to the carousel: to it, a control, or something in a slide.
+pub fn Carousel.focus(mut c: Carousel, now: f64) {
+    c.focused = true
+    c.since = .Some(now)
+}
+
+/// The keyboard focus left it.
+pub fn Carousel.blur(mut c: Carousel, now: f64) {
+    c.focused = false
+    c.since = .Some(now)
+}
+
+/// Stops the slides from moving by themselves, or lets them go on: the button for it that
+/// WAI-ARIA asks for.
+pub fn Carousel.set_playing(mut c: Carousel, playing: bool, now: f64) {
+    c.stopped = !playing
+    c.since = .Some(now)
+}
+
+/// Whether the slides move by themselves, when nobody is at them.
+pub fn Carousel.is_playing(c: Carousel) -> bool { c.autoplay.is_some() && !c.stopped && c.motion.is_some() }
+
+/// When it goes on to the next slide. None while it waits.
+priv fn plays_at(c: Carousel) -> Option<f64> {
+    let .Some(every) = c.autoplay else { return .None }
+    let .Some(since) = c.since else { return .None }
+    let at_it = c.hovered || c.focused || c.drag.is_some() || c.wheel.is_some()
+    if !c.is_playing() || at_it || c.count < 2 { .None } else { .Some(since + every) }
+}
+
+/// When `tick` has something to do next. None while nothing happens by itself.
+pub fn Carousel.next_tick(c: Carousel) -> Option<f64> {
+    let soonest: Option<f64> = .None
+    for time in [c.wheel, plays_at(c), c.offset.ends()] {
+        if time is .Some(at) { soonest = .Some(std.f64.min(at, soonest ?? at)) }
+    }
+    soonest
+}
+
+/// Does what is due at `now`: settles after a wheel, ends a motion, goes on to the next slide.
+/// After a long sleep it goes on by one slide, not by all it missed.
+pub fn Carousel.tick(mut c: Carousel, now: f64) -> Vec<Carousel.Event> {
+    if c.wheel is .Some(at) && now >= at {
+        c.wheel = .None
+        return settle(mut c, 0.0, now)
+    }
+    if c.offset.ends() is .Some(end) && now >= end { come_to_rest(mut c) }
+    if plays_at(c) is .Some(at) && now >= at {
+        let next = slide_beside(c, false) ?? 0
+        c.since = .Some(now)
+        return go_to(mut c, next, .Some(false), now)
+    }
+    []
+}
+
+/// Ends a motion, and counts the offset from the first round again: nothing moves by that.
+priv fn come_to_rest(mut c: Carousel) {
+    let at = c.offset.to
+    if c.track is .Some(track) { at -= (track.round ?? 0.0) * nearest_stop(track, at).round }
+    c.offset.jump(at)
+}
+
+// Pagination.
+
+/// The slides that a short pagination has a mark for: one for each place it rests at. nsh gives a
+/// mark to each slide, which `go` takes as well.
+pub fn Carousel.stops(c: Carousel) -> Vec<u64> {
+    let .Some(track) = c.track else { return [i for i in 0..c.count] }
+    [i for i in 0..c.count if track.first_at(i) == i]
+}
+
+/// Which of `stops` it is at.
+pub fn Carousel.stop(c: Carousel) -> u64 {
+    let .Some(track) = c.track else { return c.index }
+    let stops = c.stops()
+    stops.find_index { i => track.is_same_rest(i, c.index) } ?? 0
+}

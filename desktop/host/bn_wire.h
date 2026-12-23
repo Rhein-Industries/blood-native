@@ -28,7 +28,8 @@ enum {
     BN_WANTS_SCROLL = 512, BN_FOCUSABLE = 1024, BN_TAB_STOP = 2048, BN_DISABLED = 4096,
     BN_WINDOW_DRAG = 8192,
     /* Overlays: see native/node.blood. */
-    BN_MODAL = 0x4000, BN_TAKES_FOCUS = 0x8000, BN_PASSIVE = 0x10000, BN_PRESS_THROUGH = 0x20000, BN_NO_POINTER = 0x40000
+    BN_MODAL = 0x4000, BN_TAKES_FOCUS = 0x8000, BN_PASSIVE = 0x10000, BN_PRESS_THROUGH = 0x20000, BN_NO_POINTER = 0x40000,
+    BN_WANTS_SELECT = 0x80000
 };
 enum { BN_SHIFT = 1, BN_CTRL = 2, BN_ALT = 4, BN_SUPER = 8 };
 enum {
@@ -77,8 +78,19 @@ static inline uint8_t bn_u8(BnIn *in) { return *bn_take(in, 1); }
 static inline uint16_t bn_u16(BnIn *in) { uint16_t v; memcpy(&v, bn_take(in, 2), 2); return v; }
 static inline uint32_t bn_u32(BnIn *in) { uint32_t v; memcpy(&v, bn_take(in, 4), 4); return v; }
 static inline uint64_t bn_u64(BnIn *in) { uint64_t v; memcpy(&v, bn_take(in, 8), 8); return v; }
-static inline float bn_f32(BnIn *in) { float v; memcpy(&v, bn_take(in, 4), 4); return v; }
-static inline double bn_f64(BnIn *in) { double v; memcpy(&v, bn_take(in, 8), 8); return v; }
+/* What is not a number is 0, and what no screen can hold is cut down, so that hosts can turn what
+ * they read into whole numbers without looking. */
+#define BN_MOST 1e7f
+static inline float bn_f32(BnIn *in) {
+    float v;
+    memcpy(&v, bn_take(in, 4), 4);
+    return v != v ? 0 : v > BN_MOST ? BN_MOST : v < -BN_MOST ? -BN_MOST : v;
+}
+static inline double bn_f64(BnIn *in) {
+    double v;
+    memcpy(&v, bn_take(in, 8), 8);
+    return v - v == 0 ? v : 0;
+}
 static inline BnStr bn_str(BnIn *in) {
     BnStr s = {"", bn_u32(in)};
     const uint8_t *p = s.len ? bn_take(in, s.len) : NULL;
@@ -279,8 +291,9 @@ static inline uint32_t bn_mix_color(uint32_t a, uint32_t b, float t) {
     if (!(b & 0xff)) b = a & 0xffffff00;
     uint32_t out = 0;
     for (int s = 0; s < 32; s += 8) {
-        float x = (float)((a >> s) & 0xff), y = (float)((b >> s) & 0xff);
-        out |= (uint32_t)(x + (y - x) * t + 0.5f) << s;
+        float x = (float)((a >> s) & 0xff), y = (float)((b >> s) & 0xff), v = x + (y - x) * t + 0.5f;
+        /* Some curves go past their end for a while. */
+        out |= (uint32_t)(v < 0 ? 0 : v > 255 ? 255 : v) << s;
     }
     return out;
 }
@@ -291,14 +304,19 @@ enum {
     BN_EV_NONE, BN_EV_PRESS, BN_EV_CONTEXT, BN_EV_HOVER, BN_EV_ACTIVE, BN_EV_FOCUS, BN_EV_KEY, BN_EV_POINTER,
     BN_EV_WHEEL, BN_EV_TEXT, BN_EV_SELECT, BN_EV_SUBMIT, BN_EV_NUMBER, BN_EV_TOGGLE, BN_EV_SCROLL,
     BN_EV_DRAG_OVER, BN_EV_DROP_FILES, BN_EV_DROP_TEXT, BN_EV_DISMISS, BN_EV_ENV, BN_EV_FRAME, BN_EV_CLOSE,
-    BN_EV_KEY_TEXT, BN_EV_OPEN_URL,
+    BN_EV_KEY_TEXT, /* not used */
+    BN_EV_LINK,     /* a press on the part of a text with the address in `text` */
     /* The user's language, as text such as "de-AT". */
     BN_EV_LOCALE
 };
-/* In BN_EV_ENV: a b c are the width, the height and the scale, `mods` holds these bits, `code` the
- * system, and `text` the safe area as five numbers with \x1f between them (top, right, bottom,
- * left, keyboard on screen), or nothing. */
-enum { BN_ENV_DARK = 1, BN_ENV_LESS_MOTION = 2, BN_ENV_CONTRAST = 4, BN_ENV_RTL = 8, BN_ENV_ACTIVE = 16, BN_ENV_TOUCH = 32, BN_ENV_APPLE = 64 };
+/* For tests, besides these: an input method shows this text, which is not part of the field yet. */
+enum { BN_PROBE_COMPOSE = 100 };
+/* In BN_EV_ENV: a b c are the width, the height and the scale, d goes up when the system's fonts
+ * changed and all text has to be measured anew, `mods` holds these bits, `code` the system, and
+ * `text` the safe area as five numbers with \x1f between them (top, right, bottom, left, keyboard
+ * on screen), or nothing. With BN_ENV_CORE_KEYS the host sends every Tab as a key and moves neither
+ * the focus nor what scrolls by itself: the core does. */
+enum { BN_ENV_DARK = 1, BN_ENV_LESS_MOTION = 2, BN_ENV_CONTRAST = 4, BN_ENV_RTL = 8, BN_ENV_ACTIVE = 16, BN_ENV_TOUCH = 32, BN_ENV_APPLE = 64, BN_ENV_CORE_KEYS = 128 };
 enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_WEB, BN_OS_TERMINAL };
 #define BN_EVENT_HEAD (1 + 8 + 8 * 5 + 4 * 3)
 

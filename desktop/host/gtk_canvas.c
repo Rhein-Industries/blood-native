@@ -11,6 +11,56 @@ typedef struct {
     uint32_t shadow;
 } State;
 
+/* Cairo counts in 1/256 points with 32 bits, and what does not fit makes it crash or take a curve
+ * apart without end. So points are kept this near, where they still lie far outside of any screen. */
+#define FAR 1e6
+
+static void keep_near(cairo_t *cr, double *x, double *y) {
+    double at_x = *x, at_y = *y;
+    cairo_user_to_device(cr, &at_x, &at_y);
+    if (fabs(at_x) <= FAR && fabs(at_y) <= FAR) return;
+    at_x = CLAMP(at_x, -FAR, FAR);
+    at_y = CLAMP(at_y, -FAR, FAR);
+    cairo_device_to_user(cr, &at_x, &at_y);
+    *x = isfinite(at_x) ? at_x : 0;
+    *y = isfinite(at_y) ? at_y : 0;
+}
+
+/* How large a length is on the screen, along the axis where it is largest. */
+static double on_screen(cairo_t *cr, double length) {
+    cairo_matrix_t m;
+    cairo_get_matrix(cr, &m);
+    return fabs(length) * MAX(hypot(m.xx, m.yx), hypot(m.xy, m.yy));
+}
+
+static void line_to(cairo_t *cr, double x, double y) { keep_near(cr, &x, &y); cairo_line_to(cr, x, y); }
+
+static void curve_to(cairo_t *cr, double x1, double y1, double x2, double y2, double x, double y) {
+    keep_near(cr, &x1, &y1);
+    keep_near(cr, &x2, &y2);
+    keep_near(cr, &x, &y);
+    cairo_curve_to(cr, x1, y1, x2, y2, x, y);
+}
+
+static void add_rect(cairo_t *cr, BnRect r) {
+    double x = r.x, y = r.y, x2 = (double)r.x + r.w, y2 = (double)r.y + r.h;
+    keep_near(cr, &x, &y);
+    keep_near(cr, &x2, &y2);
+    cairo_rectangle(cr, x, y, x2 - x, y2 - y);
+}
+
+/* As on the web: more than a turn is one turn. */
+static void add_arc(cairo_t *cr, double x, double y, double r, double a, double b, gboolean back) {
+    const double turn = 2 * G_PI;
+    double at_x = x, at_y = y;
+    cairo_user_to_device(cr, &at_x, &at_y);
+    if (r < 0) return;
+    if (on_screen(cr, r) > FAR || fabs(at_x) > FAR || fabs(at_y) > FAR) { line_to(cr, x + r * cos(b), y + r * sin(b)); return; }
+    double sweep = back ? a - b : b - a;
+    sweep = sweep >= turn ? turn : fmod(fmod(sweep, turn) + turn, turn);
+    if (back) cairo_arc_negative(cr, x, y, r, a, a - sweep); else cairo_arc(cr, x, y, r, a, a + sweep);
+}
+
 static cairo_pattern_t *solid(uint32_t c) {
     GdkRGBA k = bn_rgba(c);
     return cairo_pattern_create_rgba(k.red, k.green, k.blue, k.alpha);
@@ -77,6 +127,20 @@ static cairo_pattern_t *paint(BnIn *in) {
     return solid(bn_u32(in));
 }
 
+/* Strokes the path and keeps it. More dashes than anybody can see are left out: each takes memory. */
+static void stroke_path(cairo_t *cr) {
+    int n = cairo_get_dash_count(cr);
+    double *d = g_new0(double, n + 1), offset = 0, sum = 0, x1, y1, x2, y2;
+    cairo_get_dash(cr, d, &offset);
+    for (int i = 0; i < n; i++) sum += d[i];
+    cairo_path_extents(cr, &x1, &y1, &x2, &y2);
+    gboolean too_many = n && (x2 - x1 + y2 - y1) / 10000 > sum;
+    if (too_many) cairo_set_dash(cr, NULL, 0, 0);
+    cairo_stroke_preserve(cr);
+    if (too_many) cairo_set_dash(cr, d, n, offset);
+    g_free(d);
+}
+
 static void set_source(cairo_t *cr, cairo_pattern_t *p, double alpha, void (*draw)(cairo_t *)) {
     cairo_set_source(cr, p);
     if (alpha >= 1) { draw(cr); return; }
@@ -93,18 +157,21 @@ static void drop_shadow(cairo_t *cr, const State *s, gboolean stroke) {
     int steps = s->shadow_blur > 0 ? 8 : 1;
     cairo_path_t *path = cairo_copy_path(cr);
     cairo_save(cr);
-    cairo_translate(cr, s->shadow_x, s->shadow_y);
+    /* A shadow falls the same way however the drawing is turned. */
+    double dx = s->shadow_x, dy = s->shadow_y;
+    cairo_device_to_user_distance(cr, &dx, &dy);
+    cairo_translate(cr, dx, dy);
     cairo_new_path(cr);
     cairo_append_path(cr, path);
-    double line = cairo_get_line_width(cr);
+    double line = cairo_get_line_width(cr), blur = CLAMP(s->shadow_blur, 0, 1000);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
     for (int i = 0; i < steps; i++) {
         cairo_set_source_rgba(cr, c.red, c.green, c.blue, c.alpha * s->alpha / steps);
-        double grow = steps > 1 ? s->shadow_blur * (double)i / steps : 0;
+        double grow = blur * i / steps;
         if (!stroke) cairo_fill_preserve(cr);
         if (stroke || grow > 0) {
             cairo_set_line_width(cr, (stroke ? line : 0) + grow);
-            cairo_stroke_preserve(cr);
+            stroke_path(cr);
         }
     }
     cairo_restore(cr);
@@ -114,13 +181,13 @@ static void drop_shadow(cairo_t *cr, const State *s, gboolean stroke) {
 }
 
 static void round_rect(cairo_t *cr, float x, float y, float w, float h, const float r[4]) {
-    float m = MIN(w, h) / 2;
-    float tl = MIN(r[0], m), tr = MIN(r[1], m), br = MIN(r[2], m), bl = MIN(r[3], m);
+    float m = MAX(MIN(w, h) / 2, 0);
+    float tl = CLAMP(r[0], 0, m), tr = CLAMP(r[1], 0, m), br = CLAMP(r[2], 0, m), bl = CLAMP(r[3], 0, m);
     cairo_new_sub_path(cr);
-    cairo_arc(cr, x + w - tr, y + tr, tr, -G_PI / 2, 0);
-    cairo_arc(cr, x + w - br, y + h - br, br, 0, G_PI / 2);
-    cairo_arc(cr, x + bl, y + h - bl, bl, G_PI / 2, G_PI);
-    cairo_arc(cr, x + tl, y + tl, tl, G_PI, 3 * G_PI / 2);
+    add_arc(cr, x + w - tr, y + tr, tr, -G_PI / 2, 0, FALSE);
+    add_arc(cr, x + w - br, y + h - br, br, 0, G_PI / 2, FALSE);
+    add_arc(cr, x + bl, y + h - bl, bl, G_PI / 2, G_PI, FALSE);
+    add_arc(cr, x + tl, y + tl, tl, G_PI, 3 * G_PI / 2, FALSE);
     cairo_close_path(cr);
 }
 
@@ -130,26 +197,28 @@ static void arc_to(cairo_t *cr, double x1, double y1, double x2, double y2, doub
     if (cairo_has_current_point(cr)) cairo_get_current_point(cr, &x0, &y0);
     double ax = x0 - x1, ay = y0 - y1, bx = x2 - x1, by = y2 - y1;
     double la = hypot(ax, ay), lb = hypot(bx, by), cross = ax * by - ay * bx;
-    if (r <= 0 || la == 0 || lb == 0 || fabs(cross) < 1e-9 * la * lb) { cairo_line_to(cr, x1, y1); return; }
+    if (r <= 0 || la == 0 || lb == 0 || fabs(cross) < 1e-9 * la * lb) { line_to(cr, x1, y1); return; }
     double half = acos(CLAMP((ax * bx + ay * by) / (la * lb), -1, 1)) / 2;
     double t = r / tan(half), k = r / sin(half);
     double mx = ax / la + bx / lb, my = ay / la + by / lb, lm = hypot(mx, my);
     double cx = x1 + mx / lm * k, cy = y1 + my / lm * k;
     double sx = x1 + ax / la * t, sy = y1 + ay / la * t, ex = x1 + bx / lb * t, ey = y1 + by / lb * t;
     double a0 = atan2(sy - cy, sx - cx), a1 = atan2(ey - cy, ex - cx);
-    if (cross < 0) cairo_arc(cr, cx, cy, r, a0, a1);
-    else cairo_arc_negative(cr, cx, cy, r, a0, a1);
+    add_arc(cr, cx, cy, r, a0, a1, cross >= 0);
 }
 
 static void draw_text(cairo_t *cr, BnIn *in, const State *s, PangoContext *cx) {
     float x = bn_f32(in), y = bn_f32(in), max = bn_f32(in);
     uint8_t stroke = bn_u8(in);
     BnStr t = bn_str(in);
+    if (on_screen(cr, MAX(s->font.size, 1)) > 20000) return;
     PangoLayout *l = pango_layout_new(cx);
     PangoAttrList *attrs = bn_text_attrs(s->font, 0, G_MAXUINT, pango_attr_list_new());
     pango_layout_set_attributes(l, attrs);
     pango_attr_list_unref(attrs);
-    pango_layout_set_text(l, t.p, (int)t.len);
+    char *text = bn_dup(t);
+    pango_layout_set_text(l, text, -1);
+    g_free(text);
     int w, h;
     pango_layout_get_size(l, &w, &h);
     double pw = (double)w / PANGO_SCALE, ph = (double)h / PANGO_SCALE, base = (double)pango_layout_get_baseline(l) / PANGO_SCALE;
@@ -157,12 +226,13 @@ static void draw_text(cairo_t *cr, BnIn *in, const State *s, PangoContext *cx) {
     double dx = s->align_x == 1 ? -pw * squeeze / 2 : s->align_x == 2 ? -pw * squeeze : 0;
     double dy = s->base_y == 0 ? -base : s->base_y == 2 ? -ph / 2 : s->base_y == 3 ? -ph : 0;
     cairo_save(cr);
+    cairo_path_t *path = cairo_copy_path(cr);
     cairo_new_path(cr);
     cairo_translate(cr, x + dx, y + dy);
     cairo_scale(cr, squeeze, 1);
     if (stroke) {
         pango_cairo_layout_path(cr, l);
-        set_source(cr, s->stroke, s->alpha, cairo_stroke);
+        set_source(cr, s->stroke, s->alpha, stroke_path);
     } else {
         cairo_set_source(cr, s->fill);
         if (s->alpha < 1) cairo_push_group(cr);
@@ -171,6 +241,9 @@ static void draw_text(cairo_t *cr, BnIn *in, const State *s, PangoContext *cx) {
         if (s->alpha < 1) { cairo_pop_group_to_source(cr); cairo_paint_with_alpha(cr, s->alpha); }
     }
     cairo_restore(cr);
+    cairo_new_path(cr);
+    cairo_append_path(cr, path);
+    cairo_path_destroy(path);
     g_object_unref(l);
 }
 
@@ -180,30 +253,41 @@ static BnRect rect(BnIn *in) {
     return r;
 }
 
+/* A picture as Cairo needs it, kept with the texture, which is kept while it is in use. */
+static cairo_surface_t *surface_of(GdkTexture *t) {
+    static const char *const key = "bn-surface";
+    cairo_surface_t *s = g_object_get_data(G_OBJECT(t), key);
+    if (s) return s;
+    s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, gdk_texture_get_width(t), gdk_texture_get_height(t));
+    if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
+        gdk_texture_download(t, cairo_image_surface_get_data(s), (gsize)cairo_image_surface_get_stride(s));
+        cairo_surface_mark_dirty(s);
+    }
+    g_object_set_data_full(G_OBJECT(t), key, s, (GDestroyNotify)cairo_surface_destroy);
+    return s;
+}
+
 static void draw_image(cairo_t *cr, BnIn *in, double alpha) {
     BnRect src = rect(in), dst = rect(in);
-    char *path = bn_dup(bn_str(in));
-    GdkPixbuf *b = gdk_pixbuf_new_from_file(path, NULL);
-    g_free(path);
-    if (!b) return;
-    if (src.w <= 0 || src.h <= 0) src = (BnRect){0, 0, (float)gdk_pixbuf_get_width(b), (float)gdk_pixbuf_get_height(b)};
-    int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, gdk_pixbuf_get_width(b));
-    GdkTexture *t = gdk_texture_new_for_pixbuf(b);
-    guchar *data = g_malloc((gsize)stride * (gsize)gdk_pixbuf_get_height(b));
-    gdk_texture_download(t, data, (gsize)stride);
-    cairo_surface_t *s = cairo_image_surface_create_for_data(data, CAIRO_FORMAT_ARGB32, gdk_pixbuf_get_width(b), gdk_pixbuf_get_height(b), stride);
+    char *uri = bn_dup(bn_str(in));
+    GdkTexture *t = dst.w > 0 && dst.h > 0 ? bn_texture(uri) : NULL;
+    g_free(uri);
+    if (!t) return;
+    if (src.w <= 0 || src.h <= 0) src = (BnRect){0, 0, (float)gdk_texture_get_width(t), (float)gdk_texture_get_height(t)};
     cairo_save(cr);
-    cairo_rectangle(cr, dst.x, dst.y, dst.w, dst.h);
+    /* What the app has drawn so far of a path stays as it is. */
+    cairo_path_t *path = cairo_copy_path(cr);
+    cairo_new_path(cr);
+    add_rect(cr, dst);
     cairo_clip(cr);
     cairo_translate(cr, dst.x, dst.y);
     cairo_scale(cr, dst.w / src.w, dst.h / src.h);
-    cairo_set_source_surface(cr, s, -src.x, -src.y);
+    cairo_set_source_surface(cr, surface_of(t), -src.x, -src.y);
     cairo_paint_with_alpha(cr, alpha);
     cairo_restore(cr);
-    cairo_surface_destroy(s);
-    g_free(data);
+    cairo_append_path(cr, path);
+    cairo_path_destroy(path);
     g_object_unref(t);
-    g_object_unref(b);
 }
 
 static const cairo_operator_t blends[] = {
@@ -254,7 +338,7 @@ void bn_canvas_paint(cairo_t *cr, BnIn *in, PangoContext *text, GdkRGBA ink) {
             break;
         case 9:
             drop_shadow(cr, &now, TRUE);
-            set_source(cr, now.stroke, now.alpha, cairo_stroke_preserve);
+            set_source(cr, now.stroke, now.alpha, stroke_path);
             break;
         case 10: cairo_set_fill_rule(cr, bn_u8(in) ? CAIRO_FILL_RULE_EVEN_ODD : CAIRO_FILL_RULE_WINDING); cairo_clip_preserve(cr); break;
         case 11: case 12: case 13: {
@@ -262,9 +346,9 @@ void bn_canvas_paint(cairo_t *cr, BnIn *in, PangoContext *text, GdkRGBA ink) {
             BnRect r = rect(in);
             cairo_path_t *path = cairo_copy_path(cr);
             cairo_new_path(cr);
-            cairo_rectangle(cr, r.x, r.y, r.w, r.h);
+            add_rect(cr, r);
             if (op == 11) { drop_shadow(cr, &now, FALSE); set_source(cr, now.fill, now.alpha, cairo_fill); }
-            else if (op == 12) { drop_shadow(cr, &now, TRUE); set_source(cr, now.stroke, now.alpha, cairo_stroke); }
+            else if (op == 12) { drop_shadow(cr, &now, TRUE); set_source(cr, now.stroke, now.alpha, stroke_path); }
             else { cairo_save(cr); cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR); cairo_fill(cr); cairo_restore(cr); }
             cairo_new_path(cr);
             cairo_append_path(cr, path);
@@ -273,7 +357,7 @@ void bn_canvas_paint(cairo_t *cr, BnIn *in, PangoContext *text, GdkRGBA ink) {
         }
         case 14: cairo_pattern_destroy(now.fill); now.fill = paint(in); break;
         case 15: cairo_pattern_destroy(now.stroke); now.stroke = paint(in); break;
-        case 16: cairo_set_line_width(cr, bn_f32(in)); break;
+        case 16: cairo_set_line_width(cr, CLAMP(bn_f32(in), 0, 1e4)); break;
         case 17: { uint8_t c = bn_u8(in); cairo_set_line_cap(cr, c == 1 ? CAIRO_LINE_CAP_ROUND : c == 2 ? CAIRO_LINE_CAP_SQUARE : CAIRO_LINE_CAP_BUTT); break; }
         case 18: { uint8_t j = bn_u8(in); cairo_set_line_join(cr, j == 1 ? CAIRO_LINE_JOIN_ROUND : j == 2 ? CAIRO_LINE_JOIN_BEVEL : CAIRO_LINE_JOIN_MITER); break; }
         case 19: cairo_set_miter_limit(cr, bn_f32(in)); break;
@@ -293,19 +377,19 @@ void bn_canvas_paint(cairo_t *cr, BnIn *in, PangoContext *text, GdkRGBA ink) {
         case 25: now.align_x = bn_u8(in); now.base_y = bn_u8(in); break;
         case 26: draw_text(cr, in, &now, text); break;
         case 27: draw_image(cr, in, now.alpha); break;
-        case 40: { float x = bn_f32(in), y = bn_f32(in); cairo_move_to(cr, x, y); break; }
-        case 41: { float x = bn_f32(in), y = bn_f32(in); cairo_line_to(cr, x, y); break; }
+        case 40: { double x = bn_f32(in), y = bn_f32(in); keep_near(cr, &x, &y); cairo_move_to(cr, x, y); break; }
+        case 41: { float x = bn_f32(in), y = bn_f32(in); line_to(cr, x, y); break; }
         case 42: {
             float cx = bn_f32(in), cy = bn_f32(in), x = bn_f32(in), y = bn_f32(in);
             double x0 = cx, y0 = cy;
             if (cairo_has_current_point(cr)) cairo_get_current_point(cr, &x0, &y0);
-            cairo_curve_to(cr, x0 + 2.0 / 3 * (cx - x0), y0 + 2.0 / 3 * (cy - y0), x + 2.0 / 3 * (cx - x), y + 2.0 / 3 * (cy - y), x, y);
+            curve_to(cr, x0 + 2.0 / 3 * (cx - x0), y0 + 2.0 / 3 * (cy - y0), x + 2.0 / 3 * (cx - x), y + 2.0 / 3 * (cy - y), x, y);
             break;
         }
-        case 43: { float v[6]; for (int k = 0; k < 6; k++) v[k] = bn_f32(in); cairo_curve_to(cr, v[0], v[1], v[2], v[3], v[4], v[5]); break; }
+        case 43: { float v[6]; for (int k = 0; k < 6; k++) v[k] = bn_f32(in); curve_to(cr, v[0], v[1], v[2], v[3], v[4], v[5]); break; }
         case 44: {
             float x = bn_f32(in), y = bn_f32(in), r = bn_f32(in), a = bn_f32(in), b = bn_f32(in);
-            if (bn_u8(in)) cairo_arc_negative(cr, x, y, r, a, b); else cairo_arc(cr, x, y, r, a, b);
+            add_arc(cr, x, y, r, a, b, bn_u8(in) != 0);
             break;
         }
         case 45: { float v[5]; for (int k = 0; k < 5; k++) v[k] = bn_f32(in); arc_to(cr, v[0], v[1], v[2], v[3], v[4]); break; }
@@ -318,11 +402,11 @@ void bn_canvas_paint(cairo_t *cr, BnIn *in, PangoContext *text, GdkRGBA ink) {
             cairo_translate(cr, x, y);
             cairo_rotate(cr, turn);
             cairo_scale(cr, rx, ry);
-            if (ccw) cairo_arc_negative(cr, 0, 0, 1, a, b); else cairo_arc(cr, 0, 0, 1, a, b);
+            add_arc(cr, 0, 0, 1, a, b, ccw != 0);
             cairo_set_matrix(cr, &was);
             break;
         }
-        case 47: { BnRect r = rect(in); cairo_rectangle(cr, r.x, r.y, r.w, r.h); break; }
+        case 47: add_rect(cr, rect(in)); break;
         case 48: { BnRect r = rect(in); float c[4]; for (int k = 0; k < 4; k++) c[k] = bn_f32(in); round_rect(cr, r.x, r.y, r.w, r.h, c); break; }
         case 49: cairo_close_path(cr); break;
         default: in->bad = 1;

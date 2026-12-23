@@ -2,8 +2,10 @@
  * functions. A host creates and updates the platform's own views and queues what the user does; it
  * holds no app state. Every call happens on the main thread, except bn_wake.
  *
- * Changes made through bn_apply must not come back as events. A node the host does not know is
- * ignored. */
+ * Changes made through bn_apply must not come back as events, and neither must an event come from a
+ * view that is gone, even if another has its number by now. A node the host does not know is
+ * ignored. A field that the user changed again since the last event keeps what is in it, and so
+ * does one in which an input method is at work: the app answers the newer text next. */
 #ifndef BLOOD_NATIVE_HOST_H
 #define BLOOD_NATIVE_HOST_H
 
@@ -13,7 +15,8 @@
 uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double height);
 void bn_close(void);
 
-/* Carries out one change buffer (see bn_wire.h). Returns 0 if it could not be read to its end. */
+/* Carries out one change buffer (see bn_wire.h). Returns 0 if it could not be read to its end; what
+ * came before the part that makes no sense has been carried out then. */
 uint32_t bn_apply(const uint8_t *bytes, size_t len);
 
 /* Sizes the content of a node of kind `kind`. A width or height below 0 is not known yet. Writes
@@ -32,8 +35,11 @@ double bn_now(void);
 /* Makes bn_next return, from any thread. */
 void bn_wake(void);
 
-/* For tests: acts on a node the way the user would (`what` is a BN_EV_*), and describes the views
- * that exist. bn_probe_dump returns the length of the description, whatever `cap` is. */
+/* For tests: acts on a node the way the user would and returns whether that was possible. `what` is
+ * a BN_EV_* or a BN_PROBE_*. A key goes to whatever has the focus: `a` holds the modifiers and
+ * `text` its name. bn_probe_dump describes the views that exist, a line for each: its depth, id and
+ * kind, its place in the window, and what is in it. It returns the length of the description,
+ * whatever `cap` is. */
 uint32_t bn_probe(uint32_t what, uint64_t id, double a, double b, const uint8_t *text, size_t len);
 size_t bn_probe_dump(uint8_t *out, size_t cap);
 

@@ -79,17 +79,22 @@ priv fn resource_types(b: [u8]) -> Option<Vec<u16>> {
     .Some(move out)
 }
 
-/// The most entries read from one table of resources; no program has so many.
-const RESOURCE_LIMIT: u64 = 0x10000
+/// Windows loads no program of 2 GB.
+const PE_LARGEST: u64 = 0x7fff0000
 
-/// The entries of the table at `at`: key and offset, whose high bit says that it is a table too.
+/// The most a file aligns its parts to.
+const PE_FILE_ALIGNMENT: u64 = 0x10000
+
+/// The entries of the table at `at`: key and offset, whose high bit says that it is a table too. `left` is how
+/// many lines all tables together can still have. Damaged tables can point back to themselves, and end so.
 @overflow(wrap)
-priv fn resource_table(b: [u8], root: u64, at: u64) -> Vec<(ResourceKey, u32)> {
+priv fn resource_table(b: [u8], root: u64, at: u64, mut left: u64) -> Vec<(ResourceKey, u32)> {
     let out: Vec<(ResourceKey, u32)> = []
     let count = le16(b, root + at + 12).to_u64() + le16(b, root + at + 14).to_u64()
     for i in 0..count {
         let line = root + at + 16 + i * 8
-        if line + 8 > b.len { break }
+        if line + 8 > b.len || left == 0 { break }
+        left -= 1
         let key = ResourceKey { id: le32(b, line) }
         if key.id >= 0x80000000 {
             let text = root + (key.id & 0x7fffffff).to_u64()
@@ -111,12 +116,14 @@ priv fn pe_resources(b: [u8]) -> Option<Vec<FileResource>> {
     let address = le32(b, h.directories + 16).to_u64()
     if address == 0 { return .Some(move out) }
     let root = pe_offset(b, h, address)
-    for (kind, names) in resource_table(b, root, 0) {
+    // A line has 8 bytes, so the file has no more of them.
+    let left = b.len / 8
+    for (kind, names) in resource_table(b, root, 0, mut left) {
         if names < 0x80000000 { continue }
-        for (id, languages) in resource_table(b, root, (names & 0x7fffffff).to_u64()) {
+        for (id, languages) in resource_table(b, root, (names & 0x7fffffff).to_u64(), mut left) {
             if languages < 0x80000000 { continue }
-            for (language, entry) in resource_table(b, root, (languages & 0x7fffffff).to_u64()) {
-                if entry >= 0x80000000 || out.len() >= RESOURCE_LIMIT { continue }
+            for (language, entry) in resource_table(b, root, (languages & 0x7fffffff).to_u64(), mut left) {
+                if entry >= 0x80000000 { continue }
                 let at = root + entry.to_u64()
                 let start = pe_offset(b, h, le32(b, at).to_u64())
                 let size = le32(b, at + 4).to_u64()
@@ -180,6 +187,7 @@ pub fn set_resources(b: [u8], resources: Vec<Resource>) -> Vec<u8> fails { Probl
     // The new section goes after everything the file has, in memory and on disk.
     let page = std.num.max(le32(b, h.optional + 32), 1).to_u64()
     let block = std.num.max(le32(b, h.optional + 36), 1).to_u64()
+    if block > PE_FILE_ALIGNMENT { fail Problem { message: "the Windows program has a damaged header" } }
     let end: u64 = 0
     let first = b.len
     for i in 0..h.count {
@@ -198,12 +206,12 @@ pub fn set_resources(b: [u8], resources: Vec<Resource>) -> Vec<u8> fails { Probl
     }
     if !free { fail Problem { message: "the Windows program's header has no room for the app's icon and version" } }
     let address = align(end, page)
+    let total = b.len
+    for r in all { total += r.kind.name.len() + r.id.name.len() + r.language.name.len() + r.data.len() + 80 }
+    if address >= PE_LARGEST || total >= PE_LARGEST { fail Problem { message: "the Windows program is too large" } }
     let section = resource_section(all, address)
     let at = align(b.len, block)
     let size = align(section.len(), block)
-    if at + size > 0xffffffff || address + section.len() > 0xffffffff {
-        fail Problem { message: "the Windows program is too large" }
-    }
 
     let out: Vec<u8> = []
     out.reserve_u8(at + size)
@@ -224,7 +232,7 @@ pub fn set_resources(b: [u8], resources: Vec<Resource>) -> Vec<u8> fails { Probl
     let count = (h.count + 1).to_u32()
     out[h.file + 2] = (count & 0xff).to_u8()
     out[h.file + 3] = (count >> 8).to_u8()
-    out.put_u32_le(h.optional + 8, le32(b, h.optional + 8) + size.to_u32())
+    out.put_u32_le(h.optional + 8, le32(b, h.optional + 8).wrapping_add(size.to_u32()))
     out.put_u32_le(h.optional + 56, align(address + section.len(), page).to_u32())
     out.put_u32_le(h.directories + 16, address.to_u32())
     out.put_u32_le(h.directories + 20, section.len().to_u32())
@@ -251,52 +259,56 @@ priv fn pe_checksum(b: [u8]) -> u32 {
         i += 1
     }
     while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16) }
-    sum.to_u32() + b.len.to_u32()
+    sum.to_u32().wrapping_add(b.len.to_u32())
 }
 
 /// The section for the sorted resources, loaded at `address`: three levels of tables (type, number,
 /// language), the names, the place of each resource, and their data.
 priv fn resource_section(all: Vec<FileResource>, address: u64) -> Vec<u8> {
-    // Where a new type starts, and where a new type or number does.
+    // Where a new type or number starts, and which of those start a type.
     let kinds: Vec<u64> = []
     let ids: Vec<u64> = []
     for i in 0..all.len() {
         let kind = i == 0 || all[i].kind != all[i - 1].kind
-        if kind { kinds.push(i) }
+        if kind { kinds.push(ids.len()) }
         if kind || all[i].id != all[i - 1].id { ids.push(i) }
     }
-    let second = 16 + 8 * kinds.len()
-    let third = second + 16 * kinds.len() + 8 * ids.len()
-    let places = third + 16 * ids.len() + 8 * all.len()
+    kinds.push(ids.len())
+    ids.push(all.len())
+    let kind_count = kinds.len() - 1
+    let id_count = ids.len() - 1
+    let second = 16 + 8 * kind_count
+    let third = second + 16 * kind_count + 8 * id_count
+    let places = third + 16 * id_count + 8 * all.len()
     let names_at = places + 16 * all.len()
     let names: Vec<u8> = []
     let out: Vec<u8> = []
 
-    push_table(mut out, kinds.map { i => all[i].kind.clone() })
+    let keys: Vec<ResourceKey> = []
+    for k in 0..kind_count { keys.push(all[ids[kinds[k]]].kind.clone()) }
+    push_table(mut out, keys)
     let at = second
-    for k in 0..kinds.len() {
-        push_key(mut out, all[kinds[k]].kind, names_at, mut names)
+    for k in 0..kind_count {
+        push_key(mut out, all[ids[kinds[k]]].kind, names_at, mut names)
         out.push_u32_le(0x80000000 | at.to_u32())
-        at += 16 + 8 * within(ids, kinds, k, all.len()).len()
+        at += 16 + 8 * (kinds[k + 1] - kinds[k])
     }
     at = third
-    for k in 0..kinds.len() {
-        let mine = within(ids, kinds, k, all.len())
-        push_table(mut out, mine.map { i => all[i].id.clone() })
-        for i in mine {
-            push_key(mut out, all[i].id, names_at, mut names)
+    for k in 0..kind_count {
+        keys.clear()
+        for n in kinds[k]..kinds[k + 1] { keys.push(all[ids[n]].id.clone()) }
+        push_table(mut out, keys)
+        for n in kinds[k]..kinds[k + 1] {
+            push_key(mut out, all[ids[n]].id, names_at, mut names)
             out.push_u32_le(0x80000000 | at.to_u32())
-            let next = ids.find_index({ j => j > i })
-            let end = if next is .Some(n) { ids[n] } else { all.len() }
-            at += 16 + 8 * (end - i)
+            at += 16 + 8 * (ids[n + 1] - ids[n])
         }
     }
-    for n in 0..ids.len() {
-        let end = if n + 1 < ids.len() { ids[n + 1] } else { all.len() }
-        let languages: Vec<ResourceKey> = []
-        for i in ids[n]..end { languages.push(all[i].language.clone()) }
-        push_table(mut out, languages)
-        for i in ids[n]..end {
+    for n in 0..id_count {
+        keys.clear()
+        for i in ids[n]..ids[n + 1] { keys.push(all[i].language.clone()) }
+        push_table(mut out, keys)
+        for i in ids[n]..ids[n + 1] {
             push_key(mut out, all[i].language, names_at, mut names)
             out.push_u32_le((places + 16 * i).to_u32())
         }
@@ -315,13 +327,6 @@ priv fn resource_section(all: Vec<FileResource>, address: u64) -> Vec<u8> {
         out.push_bytes(r.data)
     }
     out
-}
-
-/// The items of `ids` from the `k`th start in `kinds` to the next one.
-priv fn within(ids: Vec<u64>, kinds: Vec<u64>, k: u64, end: u64) -> Vec<u64> {
-    let stop = if k + 1 < kinds.len() { kinds[k + 1] } else { end }
-    let start = kinds[k]
-    ids.filter { i => i >= start && i < stop }
 }
 
 /// The head of a table: how many of its keys are names and how many are numbers.

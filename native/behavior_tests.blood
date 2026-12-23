@@ -1,0 +1,656 @@
+/// How the core treats odd cases: keys used twice, overlays at the edges, events that come late.
+namespace native
+
+@derive(Copy) priv enum Did { Took(u64), Outer, Inner, Closed, Level(f64), Flip(bool) }
+
+/// Any page: the tests below set what they need of it.
+priv struct Page {
+    twins: Vec<u64> = []
+    did: Vec<u64> = []
+    outer: u64 = 0
+    inner: u64 = 0
+    closed: u64 = 0
+    /// Refuses changes of the controls.
+    stubborn: bool = false
+    level: f64 = 1.0
+    flip: bool = false
+}
+
+priv fn on_page_did(mut p: Page, move msg: Did, mut _cx: Cx<Did>) {
+    match msg {
+        .Took(i) => p.did.push(i)
+        .Outer => p.outer += 1
+        .Inner => p.inner += 1
+        .Closed => p.closed += 1
+        .Level(x) => if !p.stubborn { p.level = x }
+        .Flip(on) => if !p.stubborn { p.flip = on }
+    }
+}
+
+/// A scene with its state, as `Session` has them.
+priv struct Rig { page: Page, scene: Scene, later: Vec<Later<Did>> = [] }
+
+priv fn rig(move page: Page, env: Env, draw: (Page, mut View<Did>) -> ()) -> Rig needs { Gauge } {
+    let r = Rig { page: move page, scene: Scene.new(env) }
+    let _ = r.scene.render(r.page, draw)
+    move r
+}
+
+priv fn Rig.send(mut r: Rig, path: [str], move input: Input, draw: (Page, mut View<Did>) -> ()) -> Update needs { Gauge } {
+    r.scene.send(Event { id: id(path), input: move input }, mut r.page, draw, on_page_did, mut r.later)
+}
+
+priv fn Rig.node(r: Rig, path: [str]) -> view Node { r.scene.nodes[r.scene.find(id(path)) ?? 0] }
+priv fn Rig.bounds(r: Rig, path: [str]) -> layout.Rect { r.scene.mem.bounds_of(id(path)) ?? layout.Rect { x: -1.0 } }
+
+priv const SMALL: Env = Env { width: 400.0, height: 300.0 }
+
+// ---- keys used twice ----
+
+priv fn draw_twins(p: Page, mut v: View<Did>) {
+    for i in p.twins { v.pressable("twin", style.new().h(20.0), .Took(i)) { mut v => v.text("t", "Twin $i") } }
+}
+
+test "siblings with the same key are all shown and all work" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page { twins: [7, 8, 9] }, SMALL, draw_twins)
+        let ids: Vec<u64> = [n.id for n in r.scene.nodes if n.key == "twin"]
+        assert ids.len() == 3
+        assert ids[0] == id(["twin"]) && ids[1] == child_id(ROOT, "twin", 1) && ids[2] == child_id(ROOT, "twin", 2)
+        for i in ids { let _ = r.scene.send(Event { id: i, input: .Press {} }, mut r.page, draw_twins, on_page_did, mut r.later) }
+        assert r.page.did == [7, 8, 9]
+        // They stand below each other, and the text of each is its own.
+        assert r.scene.nodes[3].frame.y == 20.0 || r.scene.nodes[3].parent == ids[1]
+        // When one goes the rest keep their order, and nothing is made anew.
+        r.page.twins = [8, 9]
+        let ops = r.scene.render(r.page, draw_twins)
+        for op in ops { assert !(op is .Create { .. } | .Move { .. }) }
+        r.page.did = []
+        let _ = r.send(["twin"], .Press {}, draw_twins)
+        assert r.page.did == [8]
+    }
+}
+
+test "many siblings with the same key do not slow each other down" {
+    provide { Gauge.Estimate } {
+        // Trying one copy after the other would take 200 million steps here.
+        let r = rig(Page { twins: [i for i in 0..20000u64] }, SMALL, draw_twins)
+        assert r.scene.nodes.len() == 40001
+    }
+}
+
+// ---- overlays ----
+
+/// Where a 100 by 50 overlay goes that is tied to `on` in a window of 400 by 300.
+priv fn put(a: Anchor, on: layout.Rect, rtl: bool = false, own: layout.Rect = layout.Rect { w: 100.0, h: 50.0 }) -> (f64, f64) {
+    let p = Tie { a, on, inside: false, area: layout.Rect { x: 8.0, y: 8.0, w: 384.0, h: 284.0 }, rtl }.place(own)
+    (p.x, p.y)
+}
+
+test "an overlay goes to the side asked for, or to the other one, and stays in the window" {
+    let mid = layout.Rect { x: 150.0, y: 130.0, w: 60.0, h: 20.0 }
+    assert put(Anchor { gap: 4.0 }, mid) == (150.0, 154.0)
+    assert put(Anchor { side: .Top, align: .End, gap: 4.0 }, mid) == (110.0, 76.0)
+    assert put(Anchor { side: .Right, align: .Center }, mid) == (210.0, 115.0)
+    assert put(Anchor { side: .Left, align: .End }, mid) == (50.0, 100.0)
+    assert put(Anchor { side: .Center }, mid) == (130.0, 115.0)
+    // Without room on the side asked for.
+    assert put(Anchor { side: .Top }, layout.Rect { x: 150.0, y: 20.0, w: 60.0, h: 20.0 }) == (150.0, 40.0)
+    assert put(Anchor {}, layout.Rect { x: 150.0, y: 260.0, w: 60.0, h: 20.0 }) == (150.0, 210.0)
+    assert put(Anchor { side: .Left }, layout.Rect { x: 50.0, y: 100.0, w: 60.0, h: 20.0 }) == (110.0, 100.0)
+    assert put(Anchor { side: .Right }, layout.Rect { x: 320.0, y: 100.0, w: 60.0, h: 20.0 }) == (220.0, 100.0)
+    // Moved along the edge until it fits.
+    assert put(Anchor {}, layout.Rect { x: 350.0, y: 100.0, w: 40.0, h: 20.0 }) == (292.0, 120.0)
+    assert put(Anchor { side: .Right }, layout.Rect { x: 100.0, y: 280.0, w: 60.0, h: 10.0 }) == (160.0, 242.0)
+    // Room on neither side: the side with more, and then never outside.
+    assert put(Anchor {}, layout.Rect { x: 0.0, y: 100.0, w: 400.0, h: 20.0 }, false, layout.Rect { w: 100.0, h: 250.0 }) == (8.0, 42.0)
+    assert put(Anchor {}, layout.Rect { x: 0.0, y: 100.0, w: 400.0, h: 20.0 }, false, layout.Rect { w: 900.0, h: 900.0 }) == (8.0, 8.0)
+    // The anchor itself is out of sight.
+    assert put(Anchor {}, layout.Rect { x: 600.0, y: -90.0, w: 60.0, h: 20.0 }) == (292.0, 8.0)
+}
+
+test "right to left turns around where an overlay starts" {
+    let mid = layout.Rect { x: 150.0, y: 130.0, w: 60.0, h: 20.0 }
+    assert put(Anchor {}, mid, true) == (110.0, 150.0)
+    assert put(Anchor { align: .End }, mid, true) == (150.0, 150.0)
+    // Beside something, the start is still the top.
+    assert put(Anchor { side: .Right }, mid, true) == (210.0, 130.0)
+}
+
+priv fn draw_places(_p: Page, mut v: View<Did>) {
+    v.view("box", style.new().absolute().left(100.0).top(40.0).size(50.0, 20.0)) { mut v =>
+        v.overlay("lost", Anchor { to: 12345 }, style.new().size(30.0, 30.0), .Closed) { mut _v => () }
+    }
+    v.overlay("corner", Anchor { side: .Bottom, align: .End, gap: 2.0 }, style.new().size(30.0, 30.0), .Closed) { mut _v => () }
+    v.overlay("point", Anchor { side: .Center, at_point: true, point: layout.Point { x: 200.0, y: 100.0 } }, style.new().size(30.0, 30.0), .Closed) { mut _v => () }
+    v.overlay("middle", Anchor { side: .Center }, style.new().size(100.0, 100.0), .Closed) { mut _v => () }
+    v.overlay("cover", Anchor { side: .Center }, style.new().fill(), .Closed) { mut _v => () }
+    v.overlay("tall", Anchor {}, style.new().w(50.0), .Closed) { mut v =>
+        v.scroll("list", style.new()) { mut v => for i in 0..40u64 { v.view("row-$i", style.new().h(20.0).shrink(0.0)) { mut _v => () } } }
+    }
+}
+
+test "overlays tied to the window, to a point or to nothing that is there" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page {}, SMALL, draw_places)
+        // Its anchor is not declared, so it goes beside what it was declared in.
+        assert r.bounds(["box", "lost"]) == layout.Rect { x: 100.0, y: 60.0, w: 30.0, h: 30.0 }
+        assert r.bounds(["corner"]) == layout.Rect { x: 362.0, y: 260.0, w: 30.0, h: 30.0 }
+        assert r.bounds(["point"]) == layout.Rect { x: 185.0, y: 85.0, w: 30.0, h: 30.0 }
+        assert r.bounds(["middle"]) == layout.Rect { x: 150.0, y: 100.0, w: 100.0, h: 100.0 }
+        assert r.bounds(["cover"]) == layout.Rect { w: 400.0, h: 300.0 }
+        // Taller than the window: as tall as fits, and the list in it can be scrolled.
+        assert r.bounds(["tall"]) == layout.Rect { x: 8.0, y: 8.0, w: 50.0, h: 284.0 }
+        // A keyboard on screen takes room from below.
+        r.scene.mem.env.insets = Insets { bottom: 10.0, keyboard: 100.0 }
+        let _ = r.scene.render(r.page, draw_places)
+        assert r.bounds(["corner"]).y == 160.0
+    }
+}
+
+priv fn draw_stack(_p: Page, mut v: View<Did>) {
+    v.overlay("low", Anchor {}, style.new().size(10.0, 10.0).z(-3), .Closed) { mut _v => () }
+    v.overlay("high", Anchor {}, style.new().size(50.0, 50.0).z(5), .Outer) { mut v =>
+        v.pressable("open", style.new().h(20.0), .Took(1)) { mut _v => () }
+        v.overlay("sub", Anchor {}, style.new().size(40.0, 40.0).z(1), .Inner) { mut v =>
+            v.pressable("item", style.new().h(20.0), .Took(2)) { mut _v => () }
+        }
+    }
+    v.pressable("page", style.new().h(20.0), .Took(3)) { mut _v => () }
+}
+
+test "overlays stand above the page and above the overlay they are declared in" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page {}, SMALL, draw_stack)
+        let fake = Fake.new()
+        fake.apply(diff([], r.scene.nodes), r.scene.nodes)
+        let top = fake.kids.get(0) ?? []
+        assert top == [ROOT, id(["low"]), id(["high"]), id(["high", "sub"])]
+        // A press inside of the inner overlay is not outside of the one around it, but outside of
+        // others.
+        let item = id(["high", "sub", "item"])
+        let _ = r.send(["high"], .Dismiss { outside: true, on: item }, draw_stack)
+        assert r.page.outer == 0
+        let _ = r.send(["low"], .Dismiss { outside: true, on: item }, draw_stack)
+        assert r.page.closed == 1
+        let _ = r.send(["high"], .Dismiss { outside: true, on: id(["page"]) }, draw_stack)
+        assert r.page.outer == 1
+        let _ = r.send(["high"], .Dismiss {}, draw_stack)
+        assert r.page.outer == 2
+    }
+}
+
+priv fn draw_scrolled(p: Page, mut v: View<Did>) {
+    v.scroll("list", style.new().h(100.0)) { mut v =>
+        for i in 0..10u64 {
+            v.view("row-$i", style.new().h(30.0).shrink(0.0)) { mut v =>
+                if i == 2 { v.overlay("menu", Anchor { to: v.here() }, style.new().size(50.0, 20.0), .Closed) { mut _v => () } }
+            }
+        }
+    }
+    if p.flip {
+        let at = v.bounds_of(id(["list", "row-5"])) ?? layout.Rect {}
+        v.text("at", "${at.y}")
+    }
+}
+
+test "an overlay follows what it is tied to when that scrolls" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page {}, SMALL, draw_scrolled)
+        assert r.bounds(["list", "row-2", "menu"]).y == 90.0
+        let u = r.send(["list"], .Scroll(layout.Point { y: 25.0 }), draw_scrolled)
+        assert r.bounds(["list", "row-2"]).y == 35.0
+        assert r.bounds(["list", "row-2", "menu"]).y == 65.0
+        assert u.ops.len() == 1 && u.ops[0] is .Frame { .. }
+    }
+}
+
+test "what is drawn from the place of a node is drawn again when that scrolls" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page { flip: true }, SMALL, draw_scrolled)
+        let _ = r.scene.render(r.page, draw_scrolled)
+        assert r.node(["at"]).content is .Text(t) && t.spans[0].text == "150.0"
+        let _ = r.send(["list"], .Scroll(layout.Point { y: 25.0 }), draw_scrolled)
+        assert r.node(["at"]).content is .Text(t) && t.spans[0].text == "125.0"
+    }
+}
+
+priv fn draw_quiet(_p: Page, mut v: View<Did>) {
+    v.scroll("list", style.new().h(100.0)) { mut v => v.view("tall", style.new().h(500.0).shrink(0.0)) { mut _v => () } }
+}
+
+test "other scrolling is not worth an update" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page {}, SMALL, draw_quiet)
+        assert r.node(["list"]).extent.h == 500.0
+        assert r.send(["list"], .Scroll(layout.Point { y: 25.0 }), draw_quiet).ops.is_empty()
+        assert r.bounds(["list", "tall"]).y == -25.0
+    }
+}
+
+// ---- layout ----
+
+priv fn draw_thirds(_p: Page, mut v: View<Did>) {
+    v.row("row", style.new().pad(3.3)) { mut v =>
+        for i in 0..7u64 {
+            v.view("cell-$i", style.new().grow(1.0).h(10.3)) { mut v => v.view("inside", style.new().fill()) { mut _v => () } }
+        }
+    }
+    v.view("wide", style.new().w(200.0).pad_x(50.0)) { mut v => v.view("part", style.new().h(10.0)) { mut _v => () } }
+}
+
+test "edges are on whole pixels and neighbours touch at any scale" {
+    provide { Gauge.Estimate } {
+        for scale in [1.0f64, 1.25, 1.5, 2.0, 3.0] {
+            let env = SMALL
+            env.scale = scale
+            let r = rig(Page {}, env, draw_thirds)
+            for n in r.scene.nodes {
+                let b = r.scene.mem.bounds_of(n.id) ?? layout.Rect {}
+                for x in [b.x, b.y, b.x + b.w, b.y + b.h] { assert ((x * scale).round() - x * scale).abs() < 0.001 }
+            }
+            for i in 0..6u64 {
+                let a = r.bounds(["row", "cell-$i"])
+                let b = r.bounds(["row", "cell-${i + 1}"])
+                assert (a.x + a.w - b.x).abs() < 0.001
+                let c = r.bounds(["row", "cell-$i", "inside"])
+                assert (c.x - a.x).abs() < 0.001 && (c.w - a.w).abs() < 0.001
+            }
+        }
+    }
+}
+
+priv fn draw_percent(_p: Page, mut v: View<Did>) {
+    v.view("card", style.new().w(200.0).pad_x(50.0)) { mut v =>
+        let s = style.new().h(20.0)
+        s.box.padding = layout.Edges.all(.Percent(0.1))
+        v.view("part", move s) { mut _v => () }
+    }
+    let gone = style.new()
+    gone.box.display = .None
+    v.view("gone", move gone) { mut v => v.text("t", "Unseen") }
+}
+
+test "a percentage is of the room inside, and what is taken out is not shown" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page {}, SMALL, draw_percent)
+        assert r.node(["card", "part"]).pad.left == 10.0
+        assert r.node(["gone"]).look.hidden
+        assert !r.node(["card"]).look.hidden
+    }
+}
+
+/// Counts how often the platform is asked.
+priv layer Counted(asked: view std.cell.Cell<u64>): Gauge {
+    fn size(content: Content, blob: [u8], w: f64, h: f64, room_w: f64) -> layout.LeafSize {
+        asked.set(asked.get() + 1)
+        layout.LeafSize { w: if w == UNKNOWN { 10.4 } else { w }, h: if h == UNKNOWN { 10.0 } else { h } }
+    }
+}
+
+priv fn draw_many(p: Page, mut v: View<Did>) {
+    for i in 0..3000u64 { v.text("t-$i", if i == 5 && p.flip { "Changed" } else { "Text $i" }) }
+}
+
+test "only what changed is measured again" {
+    let asked = std.cell.Cell.new(0u64)
+    provide { Counted(asked) } {
+        let r = rig(Page {}, SMALL, draw_many)
+        let first = asked.get()
+        assert first >= 3000
+        let _ = r.scene.render(r.page, draw_many)
+        assert asked.get() == first
+        r.page.flip = true
+        let ops = r.scene.render(r.page, draw_many)
+        assert asked.get() > first && asked.get() < first + 10
+        assert ops.len() == 1
+        // Text gets whole pixels.
+        let n = r.node(["t-5"])
+        assert n.frame.w == n.frame.w.round()
+        // Other fonts, other sizes.
+        r.scene.mem.env.fonts += 1
+        let before = asked.get()
+        let _ = r.scene.render(r.page, draw_many)
+        assert asked.get() >= before + 3000
+    }
+}
+
+// ---- text ----
+
+priv fn draw_rich(_p: Page, mut v: View<Did>) {
+    v.view("box", style.new().font_size(20.0).color(style.rgb(0x112233)).text_align(.Center)) { mut v =>
+        let spans: Vec<Span> = [Span { text: "plain " }, Span { text: "small", style: style.TextStyle { size: 9.0 } }, Span { text: "link", link: "https://example.com" }]
+        let bold = style.new().weight(700).lines(2)
+        bold.nowrap = true
+        v.rich("t", Text { spans: move spans }, move bold)
+        v.text("own", "x", style.new().font_size(8.0))
+    }
+}
+
+test "text in several styles takes what it leaves open from its style and its container" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page {}, SMALL, draw_rich)
+        let n = r.node(["box", "t"])
+        assert n.content is .Text(_)
+        if n.content is .Text(t) {
+            assert t.align == .Center && t.lines == 2 && !t.wrap
+            assert t.spans[0].style.size == 20.0 && t.spans[0].style.weight == 700 && t.spans[0].style.color == style.rgb(0x112233)
+            assert t.spans[1].style.size == 9.0 && t.spans[1].style.weight == 700
+        }
+        assert r.node(["box", "own"]).content is .Text(t) && t.spans[0].style.size == 8.0 && t.spans[0].style.weight == 0
+        assert r.node(["box", "t"]).wants == WANTS_PRESS
+        let u = r.send(["box", "t"], .Link("https://example.com"), draw_rich)
+        r.scene.add_asked(mut u)
+        assert u.commands.len() == 1 && u.commands[0] is .OpenUrl(url) && url == "https://example.com"
+    }
+}
+
+// ---- events ----
+
+priv fn draw_nest(p: Page, mut v: View<Did>) {
+    v.view("outer", style.new()) { mut v =>
+        // Asks before its children do.
+        v.on_key("a", .Outer)
+        v.on_key("b", .Outer)
+        v.view("inner", style.new()) { mut v =>
+            v.on_key("a", .Inner)
+            v.pressable("leaf", style.new().h(20.0), .Took(1), enabled: !p.flip) { mut v => v.text("t", "Leaf") }
+        }
+        let _ = v.open("off", style.new(), DISABLED)
+        v.pressable("leaf", style.new().h(20.0), .Took(2)) { mut _v => () }
+        v.slider("level", p.level, 0.0, 9.0) { x => Did.Level(x) }
+        v.close()
+        v.slider("level", p.level, 0.0, 9.0) { x => Did.Level(x) }
+        v.switch("flip", p.flip) { on => Did.Flip(on) }
+    }
+}
+
+test "the innermost container that wants a key gets it, whoever asked first" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page {}, SMALL, draw_nest)
+        let _ = r.send(["outer", "inner", "leaf"], .Key(Key { key: "a" }), draw_nest)
+        assert r.page.inner == 1 && r.page.outer == 0
+        let _ = r.send(["outer", "inner", "leaf"], .Key(Key { key: "b" }), draw_nest)
+        assert r.page.inner == 1 && r.page.outer == 1
+        let _ = r.send(["outer", "level"], .Key(Key { key: "a" }), draw_nest)
+        assert r.page.inner == 1 && r.page.outer == 2
+        // Neither the end of a press nor another combination is that key.
+        let _ = r.send(["outer", "level"], .Key(Key { key: "a", down: false }), draw_nest)
+        let _ = r.send(["outer", "level"], .Key(Key { key: "a", mods: CTRL }), draw_nest)
+        assert r.page.inner == 1 && r.page.outer == 2
+    }
+}
+
+test "nothing inside of a disabled container works, and what it shows is put back" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page {}, SMALL, draw_nest)
+        let _ = r.send(["outer", "off", "leaf"], .Press {}, draw_nest)
+        assert r.page.did.is_empty()
+        let u = r.send(["outer", "off", "level"], .Number(5.0), draw_nest)
+        assert r.page.level == 1.0
+        assert u.ops.len() == 1 && u.ops[0] is .Content { at } && r.scene.nodes[at].id == id(["outer", "off", "level"])
+    }
+}
+
+test "a control goes back when the app turns a change down" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page { stubborn: true }, SMALL, draw_nest)
+        let u = r.send(["outer", "level"], .Number(5.0), draw_nest)
+        assert u.ops.len() == 1 && u.ops[0] is .Content { .. }
+        let w = r.send(["outer", "flip"], .Toggle(true), draw_nest)
+        assert w.ops.len() == 1 && w.ops[0] is .Content { .. }
+        r.page.stubborn = false
+        // The other slider shows the same level.
+        assert r.send(["outer", "level"], .Number(5.0), draw_nest).ops.len() == 1
+        assert r.page.level == 5.0
+    }
+}
+
+priv fn draw_keys(p: Page, mut v: View<Did>) {
+    v.view("page", style.new()) { mut v =>
+        v.on_key("Enter", .Outer)
+        if p.flip { v.overlay("menu", Anchor {}, style.new(), .Closed) { mut v => v.on_key("Enter", .Inner) } }
+        if p.stubborn {
+            let _ = v.open_overlay("dialog", Anchor {}, style.new(), MODAL)
+            v.on_key("x", .Inner)
+            v.close_overlay()
+            let _ = v.open_overlay("hint", Anchor {}, style.new().z(9), PASSIVE)
+            v.on_key("Enter", .Took(1))
+            v.close_overlay()
+        }
+    }
+    v.view("other", style.new()) { mut v => v.on_key("y", .Took(9)) }
+}
+
+test "a key without a focus goes to what is in front" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page {}, SMALL, draw_keys)
+        let _ = r.send([], .Key(Key { key: "Enter" }), draw_keys)
+        let _ = r.send([], .Key(Key { key: "y" }), draw_keys)
+        assert r.page.outer == 1 && r.page.did == [9]
+        r.page.flip = true
+        let _ = r.scene.render(r.page, draw_keys)
+        let _ = r.send([], .Key(Key { key: "Enter" }), draw_keys)
+        assert r.page.outer == 1 && r.page.inner == 1
+        // Past a modal overlay a key only gets to where that was declared.
+        r.page.stubborn = true
+        let _ = r.scene.render(r.page, draw_keys)
+        let _ = r.send([], .Key(Key { key: "y" }), draw_keys)
+        assert r.page.did == [9]
+        let _ = r.send([], .Key(Key { key: "Enter" }), draw_keys)
+        assert r.page.outer == 2 && r.page.did == [9]
+    }
+}
+
+/// Counts how often it is drawn.
+priv struct Drawn2 { times: std.cell.Cell<u64> }
+
+priv fn draw_counted(d: Drawn2, mut v: View<Did>) {
+    d.times.set(d.times.get() + 1)
+    v.view("page", style.new()) { mut v => v.on_key("a", .Inner) }
+}
+
+test "a key that nobody wants costs no update" {
+    provide { Gauge.Estimate } {
+        let d = Drawn2 { times: std.cell.Cell.new(0u64) }
+        let scene = Scene.new(SMALL)
+        let later: Vec<Later<Did>> = []
+        let _ = scene.render<Drawn2, Did>(d, draw_counted)
+        let _ = scene.send(Event { id: id(["page"]), input: .Key(Key { key: "b" }) }, mut d, draw_counted, { mut _d, move _m, mut _cx => () }, mut later)
+        assert d.times.get() == 2
+        let _ = scene.send(Event { id: id(["page"]), input: .Key(Key { key: "a" }) }, mut d, draw_counted, { mut _d, move _m, mut _cx => () }, mut later)
+        assert d.times.get() == 4
+    }
+}
+
+// ---- memory ----
+
+priv fn draw_changing(p: Page, mut v: View<Did>) {
+    if p.level == 0.0 { return }
+    v.pressable("a", style.new().h(20.0), .Took(1), enabled: !p.flip, role: if p.stubborn { .Link } else { .Button }) { mut _v => () }
+    v.keep(v.id_of("a"), .Number(4.0))
+    let _ = v.scroll_of(v.id_of("s"))
+    if p.stubborn { v.view("s", style.new().h(20.0)) { mut _v => () } } else {
+        v.scroll("s", style.new().h(20.0)) { mut v => v.view("tall", style.new().h(99.0).shrink(0.0)) { mut _v => () } }
+    }
+}
+
+test "a new view starts untouched, even under an old name" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page {}, SMALL, draw_changing)
+        let _ = r.send(["a"], .Hover(true), draw_changing)
+        let _ = r.send(["a"], .Focus { on: true, visible: true }, draw_changing)
+        let _ = r.send(["s"], .Scroll(layout.Point { y: 30.0 }), draw_changing)
+        assert r.scene.mem.state(id(["a"])).hovered && r.scene.mem.scroll(id(["s"])).y == 30.0
+        assert r.scene.mem.focused() == .Some(id(["a"])) && !r.scene.mem.wants_frame
+        // Another role and another kind need other native views.
+        r.page.stubborn = true
+        let _ = r.scene.render(r.page, draw_changing)
+        assert r.scene.mem.state(id(["a"])) == (State {}) && r.scene.mem.scroll(id(["s"])).y == 0.0
+        assert r.scene.mem.focused().is_none()
+        // It was drawn as if it were hovered still.
+        assert r.scene.mem.wants_frame
+        let _ = r.scene.render(r.page, draw_changing)
+        assert !r.scene.mem.wants_frame
+    }
+}
+
+test "a button that is disabled while it is held is let go" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page {}, SMALL, draw_changing)
+        let _ = r.send(["a"], .Hover(true), draw_changing)
+        let _ = r.send(["a"], .Active(true), draw_changing)
+        assert r.scene.mem.state(id(["a"])).pressed
+        r.page.flip = true
+        let _ = r.scene.render(r.page, draw_changing)
+        assert r.scene.mem.state(id(["a"])) == (State {}) && r.scene.mem.wants_frame
+    }
+}
+
+test "nothing is remembered of nodes that are gone" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page {}, SMALL, draw_changing)
+        let _ = r.send(["a"], .Hover(true), draw_changing)
+        let _ = r.send(["s"], .Scroll(layout.Point { y: 30.0 }), draw_changing)
+        let m = r.scene.mem.states.len() + r.scene.mem.locals.len() + r.scene.mem.scrolls.len() + r.scene.mem.followed.len()
+        assert m == 4
+        r.page.level = 0.0
+        let _ = r.scene.render(r.page, draw_changing)
+        assert r.scene.mem.states.is_empty() && r.scene.mem.locals.is_empty() && r.scene.mem.scrolls.is_empty()
+        assert r.scene.mem.followed.is_empty() && r.scene.mem.places.len() == 1 && r.scene.mem.index.len() == 1
+    }
+}
+
+// ---- Tab ----
+
+priv fn draw_tabs(p: Page, mut v: View<Did>) {
+    for i in p.twins {
+        v.pressable("p-$i", (if i == 3 { style.new().h(0.0) } else { style.new().h(10.0) }), .Took(i), enabled: i != 2) { mut _v => () }
+        if i == 4 {
+            let _ = v.open_overlay("pop", Anchor {}, style.new())
+            v.button("in", "In", .Inner)
+            v.close_overlay()
+            let hidden = style.new().h(10.0)
+            hidden.look.hidden = true
+            v.view("hidden", move hidden) { mut v => v.button("in", "In", .Inner) }
+        }
+    }
+}
+
+/// Presses Tab and lets the focus follow, as a host does. Returns the key of the node that has it.
+priv fn Rig.tab(mut r: Rig, back: bool = false) -> str needs { Gauge } {
+    let was = r.scene.mem.focused()
+    let key: Input = .Key(Key { key: "Tab", mods: if back { SHIFT } else { 0 } })
+    let u = r.scene.send(Event { id: was ?? ROOT, input: move key }, mut r.page, draw_tabs, on_page_did, mut r.later)
+    r.scene.add_asked(mut u)
+    let to: u64 = 0
+    for c in u.commands { if c is .Focus(id) { to = id } }
+    if to == 0 { return "nowhere" }
+    if was is .Some(id) { let _ = r.scene.send(Event { id, input: .Focus { on: false, visible: false } }, mut r.page, draw_tabs, on_page_did, mut r.later) }
+    let _ = r.scene.send(Event { id: to, input: .Focus { on: true, visible: true } }, mut r.page, draw_tabs, on_page_did, mut r.later)
+    r.scene.nodes[r.scene.find(to) ?? 0].key.clone()
+}
+
+test "Tab goes through the stops as declared, and on from one that is gone" {
+    provide { Gauge.Estimate } {
+        let env = SMALL
+        env.core_tabs = true
+        let r = rig(Page { twins: [1, 2, 3, 4, 5, 6] }, env, draw_tabs)
+        // Neither the disabled one nor the one without a size, and into the overlay where it was
+        // declared.
+        let seen: Vec<str> = [r.tab() for _ in 0..6u64]
+        assert seen == ["p-1", "p-4", "in", "p-5", "p-6", "p-1"]
+        assert r.tab(true) == "p-6"
+        assert r.tab(true) == "p-5"
+        // The focused one goes away: nothing has the focus, and Tab goes on from its place.
+        r.page.twins = [1, 2, 3, 4, 6]
+        let _ = r.scene.render(r.page, draw_tabs)
+        assert r.scene.mem.focused().is_none()
+        assert r.tab() == "p-6"
+        r.page.twins = [1, 4]
+        let _ = r.scene.render(r.page, draw_tabs)
+        assert r.tab(true) == "in"
+        r.page.twins = []
+        let _ = r.scene.render(r.page, draw_tabs)
+        assert r.tab() == "nowhere"
+    }
+}
+
+test "Tab is left to a platform that has its own" {
+    provide { Gauge.Estimate } {
+        let r = rig(Page { twins: [1, 4] }, SMALL, draw_tabs)
+        assert r.tab() == "nowhere"
+    }
+}
+
+// ---- time ----
+
+test "messages are due in the order of their times, then as sent" {
+    let later: Vec<Later<u64>> = [
+        Later<u64> { at: 5.0, msg: 1 }, Later<u64> { at: 3.0, msg: 2 }, Later<u64> { at: 5.0, msg: 3 }, Later<u64> { at: 9.0, msg: 4 }, Later<u64> { at: 3.0, msg: 5 },
+    ]
+    assert due(mut later, 2.9).is_empty()
+    assert due(mut later, 5.0) == [2, 5, 1, 3]
+    assert later.len() == 1
+    assert due(mut later, 100.0) == [4]
+    // A wait that is not a time is none.
+    let cx = Cx.new<u64>(Env { now: 10.0 })
+    cx.after(-5.0, 1)
+    cx.after(std.f64.NAN, 2)
+    assert cx.later[0].at == 10.0 && cx.later[1].at == 10.0
+}
+
+priv fn draw_late(p: Page, mut v: View<Did>) {
+    v.wake(p.level)
+    v.wake(p.level + 50.0)
+    v.text("now", "${v.env().now}")
+}
+
+test "a time that has passed is the next frame, not a loop" {
+    provide { Gauge.Estimate } {
+        let a: Session<Page, Did> = Session.new(Page { level: 120.0 }, Env {})
+        // The event is older than the clock.
+        let _ = a.handle(.Env(Env { width: 200.0, height: 100.0, now: 3.0 }), 100.0, draw_late, on_page_did)
+        assert a.scene.mem.env.now == 100.0
+        assert a.patience(100.0) == 20.0 && !a.needs_frame()
+        let _ = a.handle(.Idle, 120.0, draw_late, on_page_did)
+        assert a.patience(120.0) == 50.0 && a.needs_frame()
+        let _ = a.handle(.Frame, 130.0, draw_late, on_page_did)
+        assert a.patience(130.0) == 40.0 && a.needs_frame()
+    }
+}
+
+// ---- hosts ----
+
+test "any bytes from a host can be read" {
+    let seed: u64 = 11
+    let events: u64 = 0
+    for round in 0..20000u64 {
+        let n = if round % 3 == 0 { next(mut seed) % 80 } else { 61 + next(mut seed) % 20 }
+        let b: Vec<u8> = [(next(mut seed) % 256).to_u8() for _ in 0..n]
+        if n > 0 { b[0] = (round % 30).to_u8() }
+        match read_signal(b) { .Input(_) => events += 1, _ => assert n < 61 || b[0] == 0 || b[0] > 18 }
+    }
+    assert events > 9000
+    // Infinity and huge counts.
+    for x in [std.f64.INFINITY, std.f64.NAN, -1.0e300, 1.0e300] {
+        for kind in 0..30u8 {
+            let b: Vec<u8> = [0 for _ in 0..61u64]
+            b[0] = kind
+            for at in [9u64, 17, 25, 33, 41] { b.put_u64_le(at, x.to_bits()) }
+            if read_signal(b) is .Env(e) { assert e.width.is_finite() && e.scale > 0.0 }
+        }
+    }
+}
+
+test "a selection and a link are read" {
+    let b: Vec<u8> = [0 for _ in 0..61u64]
+    b[0] = 10
+    b.put_u64_le(1, 77)
+    b.put_u64_le(17, 2.0f64.to_bits())
+    b.put_u64_le(25, 5.0f64.to_bits())
+    assert read_signal(b) is .Input(e) && e.id == 77 && e.input is .Select { from, to } && from == 2 && to == 5
+    b[0] = 23
+    b.push_str("https://example.com")
+    assert read_signal(b) is .Input(e) && e.input is .Link(url) && url == "https://example.com"
+}

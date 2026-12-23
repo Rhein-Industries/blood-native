@@ -8,7 +8,10 @@ pub const ROOT: u64 = 1
 pub struct View<Msg> {
     pub mem: Memory
     priv nodes: Vec<Node>
-    priv seen: Set<u64>
+    /// Where each id stands in `nodes`.
+    priv index: Map<u64, u64>
+    /// How many nodes share an id's key, for keys used more than once in one container.
+    priv copies: Map<u64, u64>
     /// Indexes of the containers being filled.
     priv open: Vec<u64>
     /// Text style handed down to the children, one for each open container.
@@ -18,16 +21,24 @@ pub struct View<Msg> {
     priv event: Option<Event>
     /// The addressed node and everything around it, innermost first.
     priv path: Vec<u64>
+    /// What `on_key` answers the pending key with, and the place in `path` of the node that does.
+    priv answer: Option<Msg>
+    priv answerer: u64
+    /// A component looked at the pending key, so it may have changed what it remembers.
+    priv looked: bool
     priv sent: Vec<Msg>
 }
 
 pub fn View.new<Msg>(move mem: Memory, move event: Option<Event>, move path: Vec<u64>) -> View<Msg> {
     let palette = if mem.env.dark { style.Palette.dark() } else { style.Palette.light() }
+    // As many as last time is the best guess.
+    let many = mem.places.len() + 16
     let v = View<Msg> {
-        mem: move mem, nodes: [], seen: Set.new(), open: [], inherited: [], layers: 0, palette,
-        event: move event, path: move path, sent: [],
+        mem: move mem, nodes: Vec.with_capacity(many), index: Map.with_capacity(many), copies: Map.new(), open: [], inherited: [],
+        layers: 0, palette, event: move event, path: move path, answer: .None, answerer: 0, looked: false, sent: [],
     }
     v.nodes.push(Node { id: ROOT, parent: 0, owner: 0, kind: .View, box: style.new().fill().box })
+    v.index.insert(ROOT, 0)
     v.open.push(0)
     v.inherited.push(style.TextStyle {})
     move v
@@ -37,14 +48,17 @@ pub fn View.new<Msg>(move mem: Memory, move event: Option<Event>, move path: Vec
 /// first is `0`.
 @overflow(wrap)
 pub fn child_id(parent: u64, key: str, copy: u64) -> u64 {
-    // FNV-1a over the parent's id, the key and the copy. 0xff never occurs in UTF-8, so a copy
-    // cannot be mistaken for a longer key or for a child of the first node.
-    let h: u64 = 0xcbf29ce484222325
-    for i in 0..8u64 { h = (h ^ ((parent >> (i * 8)) & 0xff)) * 0x100000001b3 }
-    for i in 0..key.len() { h = (h ^ key.byte(i).to_u64()) * 0x100000001b3 }
-    if copy > 0 { h = (((h ^ 0xff) * 0x100000001b3) ^ copy) * 0x100000001b3 }
+    let bytes: [u8] = key
+    let h = std.hash.wyhash(bytes, parent)
+    if copy > 0 { h = mix(h, copy) }
     // `0` means "no node" and `1` the window.
     if h < 2 { h + 2 } else { h }
+}
+
+/// Stirs `x` into the hash `h`.
+@overflow(wrap) priv fn mix(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * 0x9e3779b97f4a7c15
+    y ^ (y >> 29)
 }
 
 /// The id of a node by its path of keys, such as `native.id(["list", "task-3", "done"])`.
@@ -60,15 +74,21 @@ pub fn View.here<Msg>(v: View<Msg>) -> u64 { v.nodes[v.open[v.open.len() - 1]].i
 /// The id that `key` gets in the container being filled.
 pub fn View.id_of<Msg>(v: View<Msg>, key: str) -> u64 { child_id(v.here(), key, 0) }
 
-/// Reserves the id for `key`. A key used twice in one container still gets its own node.
+/// The id for a new node called `key`. Siblings should have keys of their own. If two share one,
+/// both are shown and work: the first is the one that `id_of`, `state` and commands mean, and the
+/// others are told apart by their order alone, so what is remembered for them stays with the place
+/// when one of them goes.
 priv fn View.claim<Msg>(mut v: View<Msg>, key: str) -> u64 {
     let parent = v.here()
-    let copy: u64 = 0
+    let first = child_id(parent, key, 0)
+    if !v.index.contains(first) { return first }
+    let copy = v.copies.lookup(first) ?? 1
     let at = child_id(parent, key, copy)
-    while !v.seen.insert(at) {
+    while v.index.contains(at) {
         copy += 1
         at = child_id(parent, key, copy)
     }
+    v.copies.insert(first, copy + 1)
     at
 }
 
@@ -103,8 +123,10 @@ pub fn View.keep<Msg>(mut v: View<Msg>, id: u64, move value: Local) { v.mem.loca
 /// Asks for another frame, for as long as something moves by itself.
 pub fn View.animate<Msg>(mut v: View<Msg>) { v.mem.wants_frame = true }
 
-/// Asks to be drawn again at `at`, on the clock of `env().now`.
+/// Asks to be drawn again at `at`, on the clock of `env().now`: with the next frame if that has
+/// passed.
 pub fn View.wake<Msg>(mut v: View<Msg>, at: f64) {
+    if !(at > v.mem.env.now) { v.mem.wants_frame = true; return }
     if v.mem.wake_at is .Some(t) && t <= at { return }
     v.mem.wake_at = .Some(at)
 }
@@ -117,7 +139,10 @@ pub fn View.scroll_of<Msg>(mut v: View<Msg>, id: u64) -> layout.Point {
 
 /// Where the node `id` stood in the window after the last update. Whoever asks is drawn again when
 /// a node around it scrolls.
-pub fn View.bounds_of<Msg>(mut v: View<Msg>, id: u64) -> Option<layout.Rect> { v.mem.bounds_of(id) }
+pub fn View.bounds_of<Msg>(mut v: View<Msg>, id: u64) -> Option<layout.Rect> {
+    v.mem.watched.push(id)
+    v.mem.bounds_of(id)
+}
 
 // ---- messages and events ----
 
@@ -136,31 +161,50 @@ pub fn View.take<Msg>(mut v: View<Msg>, id: u64) -> Option<Input> {
     .Some(e.input)
 }
 
+/// The place of the node `id` on the pending event's way outwards.
+priv fn View.place_on_path<Msg>(v: View<Msg>, id: u64) -> Option<u64> {
+    for i in 0..v.path.len() { if v.path[i] == id { return .Some(i) } }
+    .None
+}
+
 /// The key pressed while the focus is on the node `id` or inside it, unless something further in
 /// took it. Call it after declaring the children, and `stop` it if it was handled.
-pub fn View.key_at<Msg>(v: View<Msg>, id: u64) -> Option<Key> {
-    let around = false
-    for at in v.path { if at == id { around = true } }
-    if !around { return .None }
-    match v.event {
-        .Some(e) => match e.input { .Key(k) if k.down => .Some(k.clone()), _ => .None }
-        .None => .None
-    }
+pub fn View.key_at<Msg>(mut v: View<Msg>, id: u64) -> Option<Key> {
+    let k = v.key_for(id)
+    if k.is_some() { v.looked = true }
+    move k
+}
+
+priv fn View.key_for<Msg>(v: View<Msg>, id: u64) -> Option<Key> {
+    let key = match v.event { .Some(e) => match e.input { .Key(k) if k.down => k.clone(), _ => return .None }, .None => return .None }
+    let .Some(at) = v.place_on_path(id) else { return .None }
+    if v.answer.is_some() && v.answerer < at { return .None }
+    .Some(move key)
 }
 
 /// `key_at` for the container being filled.
-pub fn View.key_here<Msg>(v: View<Msg>) -> Option<Key> { v.key_at(v.here()) }
+pub fn View.key_here<Msg>(mut v: View<Msg>) -> Option<Key> { v.key_at(v.here()) }
 
 /// Ends the pending event's way: containers further out no longer see it.
-pub fn View.stop<Msg>(mut v: View<Msg>) { v.event = .None }
+pub fn View.stop<Msg>(mut v: View<Msg>) {
+    v.event = .None
+    v.answer = .None
+}
 
-/// A key that belongs to this container: `v.on_key("Escape", .Close)`. Call it after the children.
+/// A key that belongs to this container: `v.on_key("Escape", .Close)`. If containers around each
+/// other want the same key, the innermost gets it.
 pub fn View.on_key<Msg>(mut v: View<Msg>, key: str, move msg: Msg, mods: u32 = 0) {
-    if v.key_here() is .Some(k) && k.key == key && k.mods == mods {
-        v.stop()
-        v.send(move msg)
+    let at = v.here()
+    if v.key_for(at) is .Some(k) && k.key == key && k.mods == mods {
+        let place = v.place_on_path(at) ?? 0
+        if v.answer.is_some() && v.answerer == place { return }
+        v.answerer = place
+        v.answer = .Some(move msg)
     }
 }
+
+/// Whether nothing took the pending event.
+fn View.is_unused<Msg>(v: View<Msg>) -> bool { v.event.is_some() && v.answer.is_none() }
 
 // ---- declaring ----
 
@@ -190,10 +234,12 @@ pub fn View.add<Msg>(
     move content: Content = .None, wants: u32 = 0, move access: Access = Access {},
 ) -> u64 {
     let id = v.claim(key)
-    let holder = v.here()
+    let up = v.open[v.open.len() - 1]
+    let holder = v.nodes[up].id
     let style.Style { box, look, .. } = move s
+    v.index.insert(id, v.nodes.len())
     v.nodes.push(Node {
-        id, parent: holder, owner: holder, kind, key: key.clone(), box: move box, look: move look,
+        id, parent: holder, owner: holder, up, kind, key: key.clone(), box: move box, look: move look,
         content: move content, wants, access: move access, layer: v.layers,
     })
     id
@@ -249,12 +295,23 @@ pub fn View.text<Msg>(mut v: View<Msg>, key: str, text: str, move s: style.Style
     let _ = v.add(key, .Text, move s, .Text(Text { spans: move spans, align, lines, wrap, selectable }))
 }
 
-/// Text in several styles. What a span leaves open comes from `s`, then from the container.
+/// Text in several styles. What a span leaves open comes from `s`, then from the container. A press
+/// on a span with a `link` opens it.
 pub fn View.rich<Msg>(mut v: View<Msg>, key: str, move text: Text, move s: style.Style = style.Style {}) {
     let base = inherit(s.text, v.text_style())
     let t = move text
-    for span in mut t.spans { span.style = inherit(span.style, base) }
-    let _ = v.add(key, .Text, move s, .Text(move t))
+    let links = false
+    for span in mut t.spans {
+        span.style = inherit(span.style, base)
+        if span.style.bg.is_clear() { span.style.bg = base.bg }
+        if !span.link.is_empty() { links = true }
+    }
+    if t.align == .Start { t.align = base.align }
+    if t.lines == 0 { t.lines = s.lines }
+    if s.nowrap { t.wrap = false }
+    if s.selectable { t.selectable = true }
+    let id = v.add(key, .Text, move s, .Text(move t), if links { WANTS_PRESS } else { 0 })
+    if v.take(id) is .Some(.Link(url)) { v.ask(.OpenUrl(url.clone())) }
 }
 
 pub fn View.image<Msg>(mut v: View<Msg>, key: str, move image: Image, move s: style.Style, label: str = "") {
@@ -286,10 +343,13 @@ pub fn View.pressable<Msg>(
 /// `label` is what a screen reader says for a control without text of its own.
 pub struct ControlOptions { pub enabled: bool = true, pub style: style.Style = style.Style {}, pub label: str = "" }
 
+/// What every control that can have the focus wants. Tab stops at them without being told.
+priv fn control_wants(enabled: bool) -> u32 { WANTS_FOCUS | (if enabled { 0 } else { DISABLED }) }
+
 /// The platform's own button.
 pub fn View.button<Msg>(mut v: View<Msg>, key: str, text: str, move msg: Msg, move options: ControlOptions = ControlOptions {}) {
     let ControlOptions { enabled, style: s, label } = move options
-    let wants = WANTS_PRESS | (if enabled { 0 } else { DISABLED })
+    let wants = WANTS_PRESS | control_wants(enabled)
     let id = v.add(key, .Control, move s, .Control(Control { kind: .Button, label: text.clone() }), wants, Access { role: .Button, label: move label })
     if v.take(id) is .Some(.Press { .. }) && enabled { v.send(move msg) }
 }
@@ -308,14 +368,14 @@ priv fn View.toggle<Msg>(mut v: View<Msg>, key: str, kind: ControlKind, text: st
     let ControlOptions { enabled, style: s, label } = move options
     let value = if on { 1.0 } else { 0.0 }
     let role: Role = if kind == .Switch { .Switch } else { .Checkbox }
-    let id = v.add(key, .Control, move s, .Control(Control { kind, label: text.clone(), value }), if enabled { 0 } else { DISABLED }, Access { role, label: move label })
+    let id = v.add(key, .Control, move s, .Control(Control { kind, label: text.clone(), value }), control_wants(enabled), Access { role, label: move label })
     if v.take(id) is .Some(.Toggle(next)) && enabled { v.send(send(next)) }
 }
 
 /// The platform's own slider from `lo` to `hi`. `send` turns each new position into a message.
 pub fn View.slider<Msg>(mut v: View<Msg>, key: str, value: f64, lo: f64, hi: f64, move options: ControlOptions = ControlOptions {}, send: (f64) -> Msg) {
     let ControlOptions { enabled, style: s, label } = move options
-    let id = v.add(key, .Control, move s, .Control(Control { kind: .Slider, value, lo, hi }), if enabled { 0 } else { DISABLED }, Access { role: .Slider, label: move label })
+    let id = v.add(key, .Control, move s, .Control(Control { kind: .Slider, value, lo, hi }), control_wants(enabled), Access { role: .Slider, label: move label })
     if v.take(id) is .Some(.Number(x)) && enabled { v.send(send(x)) }
 }
 
@@ -334,7 +394,7 @@ pub fn View.field<Msg>(mut v: View<Msg>, key: str, move field: Field, move s: st
     let i = move field
     i.style = inherit(s.text, inherit(i.style, v.text_style()))
     if i.hint_color.is_clear() { i.hint_color = (if i.style.color.is_clear() { style.rgb(0x808080) } else { i.style.color }).opacity(0.55) }
-    let access = Access { role: .TextField, label: i.hint.clone() }
+    let access = Access { role: .TextField, label: if i.label.is_empty() { i.hint.clone() } else { i.label.clone() } }
     let id = v.add(key, .Input, move s, .Field(move i), WANTS_FOCUS | WANTS_KEYS | FOCUSABLE | TAB_STOP, move access)
     if v.take(id) is .Some(.Text(next)) { v.send(send(next.clone())) }
 }
@@ -346,11 +406,18 @@ pub fn View.on_submit<Msg>(mut v: View<Msg>, key: str, move msg: Msg) {
 }
 
 /// Opens a container above the rest of the window, placed by `anchor`; what is declared until
-/// `close_overlay` goes inside. A press outside or Escape comes as `.Dismiss` for its id.
+/// `close_overlay` goes inside. A press outside or Escape comes as `.Dismiss` for its id. Overlays
+/// stand above the page and above the overlay they are declared in, whatever their `z`; among
+/// themselves the ones with a higher `z`, then the later ones, are in front.
 pub fn View.open_overlay<Msg>(mut v: View<Msg>, key: str, anchor: Anchor, move s: style.Style, wants: u32 = 0, move access: Access = Access {}) -> u64 {
     v.layers += 1
-    let id = v.open(key, move s, wants, move access)
+    let floor: i32 = 0
+    for at in v.open { if v.nodes[at].anchor.is_some() && v.nodes[at].look.z > floor { floor = v.nodes[at].look.z } }
+    // One without anything to focus takes the focus itself.
+    let more = if wants & (MODAL | TAKES_FOCUS) != 0 { FOCUSABLE | WANTS_FOCUS } else { 0 }
+    let id = v.open(key, move s, wants | more, move access)
     let at = v.nodes.len() - 1
+    if v.nodes[at].look.z < floor { v.nodes[at].look.z = floor }
     v.nodes[at].parent = 0
     v.nodes[at].anchor = .Some(anchor)
     v.nodes[at].layer = v.layers
@@ -370,8 +437,18 @@ pub fn View.overlay<Msg>(mut v: View<Msg>, key: str, anchor: Anchor, move s: sty
     v.close_overlay()
 }
 
-/// Ends the pass: the tree, the memory and the messages the event led to.
-pub fn View.finish<Msg>(move v: View<Msg>) -> (Vec<Node>, Memory, Vec<Msg>) {
-    let View { nodes, mem, sent, .. } = move v
+/// What a pass over the app's `draw` leads to.
+struct Drawn<Msg> { nodes: Vec<Node>, index: Map<u64, u64>, mem: Memory, sent: Vec<Msg>, looked: bool }
+
+fn View.end<Msg>(move v: View<Msg>) -> Drawn<Msg> requires v.open.len() == 1 {
+    let View { nodes, index, mem, sent, answer, looked, .. } = move v
+    if move answer is .Some(msg) { sent.push(move msg) }
+    Drawn<Msg> { nodes: move nodes, index: move index, mem: move mem, sent: move sent, looked }
+}
+
+/// Ends the pass: the tree, the memory and the messages the event led to. Every `open` needs its
+/// `close` by then.
+pub fn View.finish<Msg>(move v: View<Msg>) -> (Vec<Node>, Memory, Vec<Msg>) requires v.open.len() == 1 {
+    let Drawn { nodes, mem, sent, .. } = View.end(move v)
     (move nodes, move mem, move sent)
 }

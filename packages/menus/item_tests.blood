@@ -1,0 +1,130 @@
+// Ported from nsh crates/nsh-core/src/desktop.rs and crates/gpui/nsh-platform-gpui/src/chrome/menus.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace menus
+
+/// The labels in order, a separator as `-`, a disabled item in parentheses, a submenu with its items.
+priv fn outline(items: Vec<Item>) -> str {
+    let parts: Vec<str> = []
+    for x in items {
+        let label = match x.kind {
+            .Separator => "-"
+            .Submenu => {
+                let inner = outline(x.items)
+                "${x.label}[$inner]"
+            }
+            .Section => "section"
+            .Action | .Heading => x.label.clone()
+        }
+        parts.push(if x.disabled { "($label)" } else { label })
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn named(label: str) -> Item { action("", label.clone()) }
+
+test "sections expand between separators" {
+    let items: Vec<Item> = [
+        named("New"), section("Danger", [named("Delete"), named("Wipe")]), named("Quit")
+        submenu("More", [named("Share"), section("Nested", [named("Deep")])])
+    ]
+    assert outline(expanded(items)) == "New - Delete Wipe - Quit More[Share - Deep]"
+    assert outline(expanded([section("Only", [named("A"), named("B")])])) == "A B"
+    let after: Vec<Item> = [named("A"), section("Group", [named("B")]), separator(), named("C")]
+    assert outline(expanded(after)) == "A - B - C"
+}
+
+test "a separator that leads a section is not doubled" {
+    let body: Vec<Item> = [separator(), named("B")]
+    assert outline(expanded([named("A"), section("Group", body.clone())])) == "A - B"
+    assert outline(expanded([section("Group", body), named("C")])) == "B - C"
+}
+
+test "a disabled section disables its items" {
+    let group = section("Group", [named("B"), submenu("More", [named("C")])])
+    assert outline(expanded([named("A"), group.clone()])) == "A - B More[C]"
+    assert outline(expanded([named("A"), group.disabled_if(true)])) == "A - (B) (More[C])"
+}
+
+test "separators only show between items" {
+    let items: Vec<Item> = [separator(), named("a"), separator(), separator(), named("b"), separator()]
+    assert outline(shown(items, .Linux, Labels {}, "")) == "a - b"
+    // A command that is left out leaves no separator behind.
+    let mac: Vec<Item> = [named("a"), separator(), standard(.HideOthers), separator(), standard(.Quit)]
+    assert outline(shown(mac, .Linux, Labels {}, "")) == "a - Quit"
+    assert outline(shown(mac, .MacOs, Labels {}, "Demo")) == "a - Hide Others - Quit Demo"
+}
+
+test "role items take their label and shortcut from the system" {
+    let labels = Labels {}
+    let items: Vec<Item> = [standard(.Copy), standard(.Copy).with_label("Mine"), submenu("More", [standard(.Cut)])]
+    assert outline(shown(items, .Linux, labels, "Demo")) == "Copy Mine More[Cut]"
+    labels.set(.Copy, "复制")
+    labels.set(.About, "关于 %{app}")
+    let translated = shown([standard(.About), standard(.Copy), standard(.Cut)], .MacOs, labels, "Demo")
+    assert outline(translated) == "关于 Demo 复制 Cut"
+    assert translated[0].shortcut is .None
+    assert translated[1].shortcut == Option.Some(plain(.Char('c')).with_meta())
+    let off_mac = shown([standard(.Copy), named("x").with_shortcut(primary('n'))], .Windows, labels, "")
+    assert off_mac[0].shortcut == Option.Some(plain(.Char('c')).with_ctrl())
+    assert off_mac[1].shortcut == Option.Some(plain(.Char('n')).with_ctrl())
+}
+
+test "shortcuts find items" {
+    let copy = primary('c')
+    let new = primary('n')
+    let menu: Vec<Item> = [submenu("File", [
+        action("new", "New").with_shortcut(new), separator(), standard(.Copy), standard(.Quit)
+        action("old", "Old").with_shortcut(primary('o')).disabled_if(true)
+    ])]
+    let .Some(found) = find_shortcut(menu, new, .Linux, false) else { assert false; return }
+    assert found.id == "new"
+    let pressed = plain(.Char('n')).with_ctrl()
+    assert find_shortcut(menu, pressed, .Linux, false) is .Some(_)
+    assert find_shortcut(menu, pressed, .MacOs, false) is .None
+    // A text field keeps its own shortcuts, and a disabled item has none.
+    assert find_shortcut(menu, copy, .Linux, false) is .None
+    assert find_shortcut(menu, primary('o'), .Linux, false) is .None
+    let .Some(quit) = find_shortcut(menu, plain(.F(4)).with_alt(), .Windows, false) else { assert false; return }
+    assert quit.role == Option.Some(Role.Quit)
+    menu[0].disabled = true
+    assert find_shortcut(menu, new, .Linux, false) is .None
+}
+
+priv fn fires_editing(keys: str, when: When) -> bool fails { BadShortcut } {
+    let menu: Vec<Item> = [action("x", "X").with_keys(keys)?.with_when(when)]
+    find_shortcut(menu, Shortcut.parse(keys)?, .Linux, true) is .Some(_)
+}
+
+test "items leave a focused field the keys it uses when asked" {
+    assert fires_editing("ctrl+z", .Always)?
+    assert !fires_editing("ctrl+z", .Auto)?
+    assert !fires_editing("ctrl+y", .Auto)?
+    assert fires_editing("ctrl+y", .Always)?
+    assert !fires_editing("delete", .Auto)?
+    assert !fires_editing("ctrl+enter", .Auto)?
+    assert !fires_editing("space", .Auto)?
+    assert fires_editing("ctrl+shift+n", .Auto)?
+    assert fires_editing("f5", .Auto)?
+    assert !fires_editing("ctrl+shift+n", .NotEditing)?
+}
+
+test "items are found by id" {
+    let menu: Vec<Item> = [named("x"), submenu("More", [action("deep", "Deep")]).with_id("more")]
+    let .Some(deep) = find(menu, "deep") else { assert false; return }
+    assert deep.label == "Deep"
+    assert find(menu, "more") is .Some(_)
+    assert find(menu, "") is .None
+    assert find(menu, "gone") is .None
+}
+
+test "a selection menu keeps plain items, copy and select all" {
+    let items: Vec<Item> = [
+        separator(), standard(.Copy), standard(.Paste), separator(), separator(), submenu("More", [named("Deep")])
+        section("Group", [action("look", "Look Up").with_shortcut(primary('l')), check("on", "On", true)])
+        named(""), separator()
+    ]
+    let kept = selection_items(items)
+    assert outline(kept) == " - Look Up On"
+    assert kept[0].role == Option.Some(Role.Copy)
+    assert kept[2].shortcut is .None
+    assert kept[3].checked is .None
+}

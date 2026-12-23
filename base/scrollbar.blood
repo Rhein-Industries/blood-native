@@ -1,0 +1,151 @@
+// Ported from nsh crates/nsh-base/src/scrollbar.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A scroll bar in the look of the theme, for any view that scrolls. The platform still does the
+/// scrolling: the bar only shows where the view is and asks for another place when it is used.
+/// `base.scroll_area` has bars already.
+namespace base
+
+/// How much of the edge a bar takes. Its thumb is thinner.
+priv const BAR_ROOM: f64 = 16.0
+/// Room between the track's edges and the thumb.
+priv const BAR_PAD: f64 = 4.0
+/// How much thicker the thumb gets under the pointer.
+priv const BAR_SWELL: f64 = 2.0
+priv const BAR_SWELL_TIME: f64 = 300.0
+/// Slowly at first.
+priv const BAR_LEAVES: style.Easing = style.Easing { x1: 0.4, y1: 0.0, x2: 1.0, y2: 1.0 }
+/// A step of a mouse wheel over the bar.
+priv const BAR_NOTCH: f64 = 48.0
+
+pub struct ScrollbarOptions {
+    /// It scrolls the view sideways and lies along the bottom edge.
+    pub horizontal: bool = false
+    pub show: scrolling.BarMode = .Hover
+    /// `enter` and `exit` count for a change that starts, in milliseconds. The user's wish for less
+    /// motion goes first.
+    pub motion: scrolling.BarMotion = scrolling.BarMotion { enter: 300.0, exit: 500.0, thumb_entrance: .SlideAndFade }
+    /// The shortest its thumb gets.
+    pub min_thumb: f64 = 48.0
+    pub thickness: f64 = 6.0
+    /// Where the view starts in the box, if not at its edge.
+    pub before: f64 = 0.0
+    /// Room to leave free at its end, where another bar crosses.
+    pub after: f64 = 0.0
+    /// The strip it takes over the edge, clear by default. On a touch screen that is only as long as the
+    /// thumb: the rest lets taps through.
+    pub style: style.Style = style.Style {}
+    /// The thumb. A `bg` here is for all its states.
+    pub thumb: style.Style = style.Style {}
+}
+
+priv fn along(p: layout.Point, horizontal: bool) -> f64 { if horizontal { p.x } else { p.y } }
+priv fn length_along(s: layout.Size, horizontal: bool) -> f64 { if horizontal { s.w } else { s.h } }
+
+/// `a` mixed into the opaque `b`.
+priv fn mixed_into(a: style.Color, share: f64, b: style.Color) -> style.Color {
+    let out: u32 = 0
+    for shift in [24u32, 16, 8] {
+        let x = ((a.rgba >> shift) & 0xff).to_f64() * share + ((b.rgba >> shift) & 0xff).to_f64() * (1.0 - share)
+        out = out | (x.round().to_u32() << shift)
+    }
+    style.rgba(out | 0xff)
+}
+
+/// Scrolls the view `of` along one axis and leaves the other where it is.
+priv fn scroll_along<Msg>(mut v: native.View<Msg>, of: u64, horizontal: bool, to: f64, smooth: bool) {
+    let at = v.scroll_of(of)
+    if horizontal { at.x = to } else { at.y = to }
+    v.ask(.ScrollTo { id: of, to: at, smooth })
+}
+
+/// Declare it after the view, in the same box: it lies over that box's right edge, the left one where
+/// text runs from the right, or the bottom. `of` is the view's id: `v.id_of("list")` before or after
+/// `v.scroll("list", …, bars: false)`. It is left out of what screen readers tell, which know the view.
+pub fn scrollbar<Msg>(mut v: native.View<Msg>, key: str, of: u64, move o: ScrollbarOptions = ScrollbarOptions {}) {
+    let _ = draw_scrollbar(mut v, key, of, move o)
+}
+
+/// Answers whether the user holds it.
+priv fn draw_scrollbar<Msg>(mut v: native.View<Msg>, key: str, of: u64, move o: ScrollbarOptions) -> bool {
+    let ScrollbarOptions { horizontal, show, motion, min_thumb, thickness, before, after, style: own, thumb: own_thumb } = move o
+    let env = v.env()
+    let c = v.colors()
+    let id = v.id_of(key)
+    let t = match v.model(id) { .Some(.Track(t)) => move t, _ => scrolling.Track.new(if env.touch { 2.0 } else { BAR_PAD }) }
+    t.bar.mode = show
+    t.bar.min_thumb = min_thumb
+    t.bar.touch = env.touch
+    t.bar.reduce_motion = env.reduced_motion
+    // The platform eases it in and out.
+    t.bar.motion = scrolling.BarMotion { idle: motion.idle, entrance: motion.entrance, thumb_entrance: motion.thumb_entrance }
+
+    let at = along(v.scroll_of(of), horizontal)
+    let viewport = length_along(v.size_of(of) ?? layout.Size {}, horizontal)
+    let content = length_along(v.extent_of(of) ?? layout.Size {}, horizontal)
+    t.fit(if env.touch { viewport - after } else { length_along(v.size_of(id) ?? layout.Size {}, horizontal) })
+    let to = t.follow(viewport, content, at, env.now)
+
+    // A finger holds the thumb itself, which moves along: its places count in the window.
+    let there = if env.touch { v.bounds_of(id) ?? layout.Rect {} } else { layout.Rect {} }
+    let origin = if horizontal { there.x } else { there.y }
+    match v.take(id) {
+        .Some(.Hover(over)) => if !over { t.hover(.None, env.now) }
+        .Some(.Wheel(w)) => {
+            let by = if horizontal && w.dx != 0.0 { w.dx } else { w.dy }
+            to = .Some((at + by * (if w.precise { 1.0 } else { BAR_NOTCH })).min(content - viewport).max(0.0))
+        }
+        .Some(.Pointer(p)) => {
+            let here = origin + along(p.at, horizontal)
+            match p.phase {
+                .Hover => t.hover(.Some(here), env.now)
+                .Down => if p.button == 0 { if env.touch { t.grab(here, env.now) } else { to = t.press(here, env.now) } }
+                .Move => to = t.drag(here)
+                .Up | .Cancel => t.bar.release(env.now)
+            }
+        }
+        _ => ()
+    }
+    if to is .Some(x) { scroll_along(mut v, of, horizontal, x, false) }
+    if t.bar.frame(env.now) is .At(later) { v.wake(later) }
+
+    let shown = t.bar.is_shown()
+    let still = env.reduced_motion || show == .Always
+    let hot = t.is_hot()
+    let left = env.rtl && !horizontal
+    let start = before + t.pad + t.bar.thumb_start()
+    let length = t.bar.thumb_length()
+    let look = style.new().absolute().clip()
+    look = if horizontal { (move look).bottom(0.0).h(BAR_ROOM) } else if left { (move look).left(0.0).w(BAR_ROOM) } else { (move look).right(0.0).w(BAR_ROOM) }
+    if env.touch { look = if horizontal { (move look).left(start).w(length) } else { (move look).top(start).h(length) } }
+    else { look = if horizontal { (move look).left(before).right(after) } else { (move look).top(before).bottom(after) } }
+    look = (move look).with(move own)
+    look.look.inert = look.look.inert || !t.bar.takes_thumb()
+    let _ = v.open(key, move look, native.WANTS_HOVER | native.WANTS_POINTER | native.WANTS_WHEEL, native.Access { hidden: true })
+
+    // Off its edge while it is hidden, so that it can come in from there.
+    let out = if shown { 0.0 } else if left { -BAR_ROOM } else { BAR_ROOM }
+    let rail = style.new().absolute().top(0.0).left(0.0).right(0.0).bottom(0.0).opacity(if shown { 1.0 } else { 0.0 })
+        .transform(if horizontal { style.Transform { y: out } } else { style.Transform { x: out } })
+    if !still {
+        let props = style.TRANSITION_OPACITY | (if !shown || t.slides { style.TRANSITION_TRANSFORM } else { 0 })
+        rail = (move rail).transition(style.Transition { ms: if shown { motion.enter } else { motion.exit }, easing: if shown { style.Easing { x1: 0.0 } } else { BAR_LEAVES }, props })
+    }
+    rail.look.inert = true
+    let _ = v.open("rail", move rail)
+    let on = if env.touch { 0.0 } else { start - before }
+    let place = style.new().absolute()
+    place = if horizontal { (move place).left(on).w(length).top(0.0).bottom(0.0) } else { (move place).top(on).h(length).left(0.0).right(0.0) }
+    let _ = v.open("thumb", move place)
+    let thick = if env.touch { thickness / 2.0 } else if hot { thickness + BAR_SWELL } else { thickness }
+    let grip = style.new().absolute().rounded(thick / 2.0).bg(mixed_into(c.muted_foreground, if hot { 0.8 } else { 0.5 }, c.background))
+    grip = if horizontal { (move grip).left(0.0).right(0.0).bottom(t.pad).h(thick) }
+        else if left { (move grip).top(0.0).bottom(0.0).left(t.pad).w(thick) }
+        else { (move grip).top(0.0).bottom(0.0).right(t.pad).w(thick) }
+    if !env.reduced_motion { grip = (move grip).transition(style.Transition { ms: BAR_SWELL_TIME, props: style.TRANSITION_COLORS | style.TRANSITION_FRAME }) }
+    let _ = v.add("grip", .View, (move grip).with(move own_thumb))
+    v.close()
+    v.close()
+    v.close()
+    let held = t.bar.is_dragged()
+    v.keep(id, .Model(.Track(move t)))
+    held
+}

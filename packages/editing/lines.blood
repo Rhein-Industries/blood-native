@@ -1,0 +1,554 @@
+// Ported from nsh crates/nsh-base/src/editor/commands.rs and its folder commands
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+// What an editor's commands do to whole lines: indentation, comments, and
+// moving, copying, joining and sorting them.
+namespace editing
+
+/// A run of lines that selections touch, and those selections.
+priv struct Block {
+    first: u64,
+    last: u64,
+    selections: Vec<Selection> = [],
+}
+
+@derive(Copy)
+priv struct Lines {
+    first: u64,
+    last: u64,
+}
+
+/// The lines `s` touches; not the last when it only ends at its start.
+priv fn lines_of(text: Rope, s: Selection) -> Lines {
+    let range = s.range()
+    let first = text.line_of(range.start)
+    let last = text.line_of(range.end)
+    if last > first && range.end == text.line_start(last) {
+        last -= 1
+    }
+    Lines { first, last }
+}
+
+/// The runs of lines the selections touch, in order; runs next to each other
+/// are one.
+priv fn blocks_of(e: Editor) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    for s in e.selections.all().view_of() {
+        let lines = lines_of(e.buffer.text, s)
+        let count = blocks.len()
+        if count > 0 && lines.first <= blocks[count - 1].last + 1 {
+            blocks[count - 1].last = std.num.max(blocks[count - 1].last, lines.last)
+            blocks[count - 1].selections.push(s)
+        } else {
+            blocks.push(Block { first: lines.first, last: lines.last, selections: [s] })
+        }
+    }
+    blocks
+}
+
+/// A block's text, without the last line's break.
+priv fn block_range(e: Editor, block: Block) -> Span {
+    Span { start: e.buffer.text.line_start(block.first), end: e.buffer.text.line_end(block.last) }
+}
+
+priv fn is_blank_char(c: u32) -> bool { c == ' ' || c == '\t' }
+
+/// The bytes of spaces and tabs `line` starts with.
+priv fn blanks_at_start(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && is_blank_char(line.byte(n).to_u32()) {
+        n += 1
+    }
+    n
+}
+
+/// `line`'s length without the spaces and tabs it ends with.
+priv fn length_without_blanks(line: str) -> u64 {
+    let n = line.len()
+    while n > 0 && is_blank_char(line.byte(n - 1).to_u32()) {
+        n -= 1
+    }
+    n
+}
+
+/// The column after `text`, a tab going to the next stop and any other char
+/// counting one.
+priv fn column_after(text: str, tab: u64) -> u64 {
+    let column: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        column += if text.byte(at) == '\t' { tab - column % tab } else { 1 }
+        at = after_char(text, at)
+    }
+    column
+}
+
+priv fn tab_of(e: Editor) -> u64 { std.num.max(e.options.tab_size, 1) }
+
+/// One level of indentation.
+priv fn level_of(e: Editor) -> str {
+    if e.options.hard_tabs { "\t" } else { std.text.repeat(" ", tab_of(e)) }
+}
+
+// ---- New lines ----
+
+/// The indentation a line after `before` gets, `before` being the text of
+/// its line up to the break.
+priv fn Editor.next_indent(e: Editor, before: str) -> str {
+    let indent = before[0..blanks_at_start(before)].clone()
+    if e.rules.indents_next(before) { "$indent${level_of(e)}" } else { indent }
+}
+
+priv fn break_lines(mut e: Editor) -> Outcome {
+    if e.options.read_only {
+        return .Nothing
+    }
+    let text = e.buffer.text
+    let plan = plan_for(e)
+    for s in e.selections.all().view_of() {
+        let range = s.range()
+        if !e.options.auto_indent {
+            add_text(mut plan, range, "\n")
+            continue
+        }
+        let before = text.slice(Span { start: text.line_start(text.line_of(range.start)), end: range.start })
+        if !e.is_between_brackets(before, range.end) {
+            add_text(mut plan, range, "\n${e.next_indent(before)}")
+            continue
+        }
+        // The closing bracket goes on a line of its own below the caret.
+        let indent = before[0..blanks_at_start(before)].clone()
+        let line = "\n$indent${level_of(e)}"
+        let caret = line.len()
+        let edit = add_edit(mut plan, range, "$line\n$indent")
+        add_caret(mut plan, .New { edit, at: caret })
+    }
+    commit_plan(mut e, move plan, .Other)
+}
+
+/// Whether `before` ends in an opening bracket and its closing one is at
+/// `after`.
+priv fn Editor.is_between_brackets(e: Editor, before: str, after: u64) -> bool {
+    let end = length_without_blanks(before)
+    if end == 0 {
+        return false
+    }
+    let open = std.text.scalar_at(before, prev_char(before, end))
+    let .Some(close) = e.buffer.text.char_at(after) else { return false }
+    e.rules.brackets.contains(Brackets { open, close })
+}
+
+priv fn plan_new_lines(e: Editor, below: bool) -> Plan {
+    let text = e.buffer.text
+    let plan = plan_for(e)
+    for s in e.selections.all().view_of() {
+        let line = text.line_of(s.head)
+        let line_text = text.line_text(line)
+        if below {
+            let indent = if e.options.auto_indent { e.next_indent(line_text) } else { "" }
+            add_text(mut plan, Span.at(text.line_end(line)), "\n$indent")
+            continue
+        }
+        let indent = ""
+        if e.options.auto_indent {
+            indent = line_text[0..blanks_at_start(line_text)].clone()
+            if e.rules.outdents(line_text) {
+                indent.push(level_of(e))
+            }
+        }
+        let at = indent.len()
+        let edit = add_edit(mut plan, Span.at(text.line_start(line)), "$indent\n")
+        add_caret(mut plan, .New { edit, at })
+    }
+    plan
+}
+
+// ---- Typing one char ----
+
+/// Plans what typing `c` at `s` does besides going in; false when it only
+/// goes in.
+priv fn plan_char(e: Editor, mut plan: Plan, s: Selection, c: u32) -> bool {
+    let text = e.buffer.text
+    if e.options.auto_close {
+        let after = text.char_at(s.head)
+        if s.is_empty() && after == .Some(c) && e.rules.auto_close.any({ pair => pair.close == c }) {
+            add_caret(mut plan, .Old { at: after_scalar(s.head, c), bias: .Right })
+            return true
+        }
+        for pair in e.rules.auto_close {
+            if pair.open != c {
+                continue
+            }
+            let both = ""
+            std.text.push_scalar(mut both, pair.open)
+            let inside = both.len()
+            if !s.is_empty() {
+                let range = s.range()
+                both.push(e.buffer.slice(range))
+                std.text.push_scalar(mut both, pair.close)
+                let edit = add_edit(mut plan, range, move both)
+                add_selection_inside(mut plan, edit, inside, range.len(), s)
+                return true
+            }
+            if e.rules.closes_itself(c, text.char_before(s.head), after) {
+                std.text.push_scalar(mut both, pair.close)
+                let edit = add_edit(mut plan, Span.at(s.head), move both)
+                add_caret(mut plan, .New { edit, at: inside })
+                return true
+            }
+            break
+        }
+    }
+    if e.options.auto_indent && s.is_empty() && e.closing_indent(s.head, c) is .Some(indent) {
+        let new = indent.clone()
+        std.text.push_scalar(mut new, c)
+        add_text(mut plan, Span { start: text.line_start(text.line_of(s.head)), end: s.head }, move new)
+        return true
+    }
+    false
+}
+
+/// The indentation of a closing bracket `c` typed at `head`, with only
+/// blanks before it: that of its opening bracket's line, or one level out
+/// without one. None when it stays as it is.
+priv fn Editor.closing_indent(e: Editor, head: u64, c: u32) -> Option<str> {
+    let text = e.buffer.text
+    let start = text.line_start(text.line_of(head))
+    let before = text.slice(Span { start, end: head })
+    if before.is_empty() || blanks_at_start(before) != before.len() {
+        return .None
+    }
+    for pair in e.rules.brackets {
+        if pair.close != c {
+            continue
+        }
+        let indent = if find_open(text, start, pair) is .Some(open) {
+            let line = text.line_text(text.line_of(open))
+            line[0..blanks_at_start(line)].clone()
+        } else {
+            e.one_level_out(before)
+        }
+        return if indent == before { .None } else { .Some(move indent) }
+    }
+    .None
+}
+
+/// `indent` without its last tab, or its spaces back to the tab stop before.
+priv fn Editor.one_level_out(e: Editor, indent: str) -> str {
+    if indent.ends_with("\t") {
+        return indent[0..indent.len() - 1].clone()
+    }
+    let spaces: u64 = 0
+    while spaces < indent.len() && indent.byte(indent.len() - 1 - spaces) == ' ' {
+        spaces += 1
+    }
+    if spaces == 0 {
+        return indent.clone()
+    }
+    let remove = (column_after(indent, tab_of(e)) - 1) % tab_of(e) + 1
+    indent[0..indent.len() - std.num.min(remove, spaces)].clone()
+}
+
+// ---- Indentation ----
+
+priv fn plan_indent(e: Editor) -> Plan {
+    let text = e.buffer.text
+    let plan = plan_for(e)
+    let on_one_line = e.selections.all().all { s =>
+        let range = s.range()
+        text.line_of(range.start) == text.line_of(range.end)
+    }
+    if on_one_line {
+        for s in e.selections.all().view_of() {
+            let range = s.range()
+            let before = text.slice(Span { start: text.line_start(text.line_of(range.start)), end: range.start })
+            let to_stop = tab_of(e) - column_after(before, tab_of(e)) % tab_of(e)
+            add_text(mut plan, range, if e.options.hard_tabs { "\t" } else { std.text.repeat(" ", to_stop) })
+        }
+        return plan
+    }
+    for block in blocks_of(e) {
+        for line in block.first..block.last + 1 {
+            let range = text.line_range(line)
+            if !range.is_empty() {
+                add_edit(mut plan, Span.at(range.start), level_of(e))
+            }
+        }
+        for s in block.selections {
+            add_followed(mut plan, s)
+        }
+    }
+    plan
+}
+
+priv fn plan_outdent(e: Editor) -> Plan {
+    let plan = plan_for(e)
+    for block in blocks_of(e) {
+        for line in block.first..block.last + 1 {
+            let line_text = e.buffer.text.line_text(line)
+            let remove = if line_text.starts_with("\t") { 1 } else { std.num.min(spaces_at_start(line_text), tab_of(e)) }
+            if remove > 0 {
+                let start = e.buffer.text.line_start(line)
+                add_edit(mut plan, Span { start, end: start + remove }, "")
+            }
+        }
+        for s in block.selections {
+            add_followed(mut plan, s)
+        }
+    }
+    plan
+}
+
+// ---- Comments ----
+
+/// Comments with the language's line comment, or without one its block
+/// comment.
+priv fn plan_comment(e: Editor) -> Option<Plan> {
+    let .Some(mark) = e.rules.line_comment else { return plan_block_comment(e) }
+    let plan = plan_for(e)
+    for block in blocks_of(e) {
+        e.toggle_line_comments(mut plan, block, mark)
+        for s in block.selections {
+            add_followed(mut plan, s)
+        }
+    }
+    .Some(move plan)
+}
+
+/// Takes `mark` off the block's lines when each has it, else puts it before
+/// each at the least indentation of them. Blank lines count only when there
+/// are no others.
+priv fn Editor.toggle_line_comments(e: Editor, mut plan: Plan, block: Block, mark: str) {
+    let text = e.buffer.text
+    let filled: Vec<u64> = [line for line in block.first..block.last + 1 if !is_blank_line(text, line)]
+    if filled.is_empty() {
+        filled = [line for line in block.first..block.last + 1]
+    }
+    let least: Option<u64> = .None
+    let commented = true
+    for line in filled {
+        let line_text = text.line_text(line)
+        let indent = blanks_at_start(line_text)
+        commented = commented && line_text[indent..].starts_with(mark)
+        least = .Some(std.num.min(least ?? indent, indent))
+    }
+    for line in filled {
+        let start = text.line_start(line)
+        if !commented {
+            add_edit(mut plan, Span.at(start + (least ?? 0)), "$mark ")
+            continue
+        }
+        let line_text = text.line_text(line)
+        let at = blanks_at_start(line_text)
+        let len = mark.len()
+        if line_text[at + len..].starts_with(" ") {
+            len += 1
+        }
+        add_edit(mut plan, Span { start: start + at, end: start + at + len }, "")
+    }
+}
+
+/// Puts each selection, or the text of a caret's line, in a block comment,
+/// or takes it out of one that is around all of it.
+priv fn plan_block_comment(e: Editor) -> Option<Plan> {
+    let .Some(marks) = e.rules.block_comment else { return .None }
+    let text = e.buffer.text
+    let plan = plan_for(e)
+    for s in e.selections.all().view_of() {
+        let range = s.range()
+        if s.is_empty() {
+            let line = text.line_of(s.head)
+            range = Span { start: first_non_blank(text, line), end: text.line_end(line) }
+        }
+        if inside_comment(text.slice(range), marks) is .Some(inner) {
+            let lead = marks.open.len() + if inner.starts_with(" ") { 1 } else { 0 }
+            let trail = marks.close.len() + if inner.len() > 1 && inner.ends_with(" ") { 1 } else { 0 }
+            add_edit(mut plan, Span { start: range.start, end: range.start + lead }, "")
+            add_edit(mut plan, Span { start: range.end - trail, end: range.end }, "")
+        } else {
+            add_edit(mut plan, Span.at(range.start), "${marks.open} ")
+            add_edit(mut plan, Span.at(range.end), " ${marks.close}")
+        }
+        add_followed(mut plan, s)
+    }
+    .Some(move plan)
+}
+
+/// What is inside when one comment is around all of `text`.
+priv fn inside_comment(text: str, marks: BlockComment) -> Option<str> {
+    if text.len() < marks.open.len() + marks.close.len() || !text.starts_with(marks.open) || !text.ends_with(marks.close) {
+        return .None
+    }
+    let inner = text[marks.open.len()..text.len() - marks.close.len()].clone()
+    if ends_second_comment(inner, marks) { .None } else { .Some(move inner) }
+}
+
+/// Whether the closing mark after `inner` ends a comment that starts in
+/// `inner`, after another ended there: `a */ x /* b`. Read from the end, as
+/// a closing mark may also be in the text of a comment or of a string.
+priv fn ends_second_comment(inner: str, marks: BlockComment) -> bool {
+    let depth: u64 = 1
+    let parts = inner.split(marks.close)
+    let left = parts.len()
+    while left > 0 {
+        left -= 1
+        let opens = places_of(parts[left], marks.open).len()
+        if opens >= depth {
+            return left > 0
+        }
+        depth = depth - opens + 1
+    }
+    false
+}
+
+// ---- Whole lines ----
+
+priv fn delete_lines(mut e: Editor) -> Outcome {
+    if e.options.read_only {
+        return .Nothing
+    }
+    let text = e.buffer.text
+    let plan = plan_for(e)
+    for block in blocks_of(e) {
+        let edit = add_edit(mut plan, lines_range(text, block.first, block.last), "")
+        for s in block.selections {
+            // The caret keeps its column on the line that comes to its place.
+            let column = text.position(s.head).column
+            if block.last + 1 < text.line_count() {
+                let next = block.last + 1
+                add_caret(mut plan, .New { edit, at: text.offset_of(Position { line: next, column }) - text.line_start(next) })
+            } else if block.first > 0 {
+                add_caret(mut plan, .Old { at: text.offset_of(Position { line: block.first - 1, column }), bias: .Left })
+            } else {
+                add_caret(mut plan, .New { edit, at: 0 })
+            }
+        }
+    }
+    commit_plan(mut e, move plan, .Other)
+}
+
+/// The blocks swap with the line above or below; those at the text's end
+/// stay.
+priv fn plan_move_lines(e: Editor, down: bool) -> Plan {
+    let text = e.buffer.text
+    let plan = plan_for(e)
+    for block in blocks_of(e) {
+        if if down { block.last + 1 >= text.line_count() } else { block.first == 0 } {
+            for s in block.selections {
+                add_followed(mut plan, s)
+            }
+            continue
+        }
+        let range = block_range(e, block)
+        let lines = text.slice(range)
+        let shift: u64 = 0
+        let edit = if down {
+            let next = text.line_text(block.last + 1)
+            shift = next.len() + 1
+            add_edit(mut plan, Span { start: range.start, end: text.line_end(block.last + 1) }, "$next\n$lines")
+        } else {
+            let above = text.line_range(block.first - 1)
+            add_edit(mut plan, Span { start: above.start, end: range.end }, "$lines\n${text.slice(above)}")
+        }
+        e.keep_places(mut plan, block, edit, shift)
+    }
+    plan
+}
+
+priv fn plan_copy_lines(e: Editor, down: bool) -> Plan {
+    let plan = plan_for(e)
+    for block in blocks_of(e) {
+        let range = block_range(e, block)
+        let lines = e.buffer.slice(range)
+        if down {
+            let edit = add_edit(mut plan, Span.at(range.end), "\n$lines")
+            e.keep_places(mut plan, block, edit, 1)
+        } else {
+            let edit = add_edit(mut plan, Span.at(range.start), "$lines\n")
+            e.keep_places(mut plan, block, edit, 0)
+        }
+    }
+    plan
+}
+
+/// The block's selections stay where they are in its lines, which are now
+/// in edit `edit`'s text from `shift` on.
+priv fn Editor.keep_places(e: Editor, mut plan: Plan, block: Block, edit: u64, shift: u64) {
+    let start = e.buffer.text.line_start(block.first)
+    for s in block.selections {
+        add_selection(mut plan, .New { edit, at: shift + s.anchor - start }, .New { edit, at: shift + s.head - start })
+    }
+}
+
+priv fn plan_join_lines(e: Editor) -> Plan {
+    let text = e.buffer.text
+    let plan = plan_for(e)
+    for block in blocks_of(e) {
+        let alone = block.first == block.last
+        let last = if alone { block.first + 1 } else { block.last }
+        if last >= text.line_count() {
+            for s in block.selections {
+                add_followed(mut plan, s)
+            }
+            continue
+        }
+        let join: u64 = 0
+        for line in block.first..last {
+            // The blanks around the break become a space, or none next to an empty side.
+            let this = text.line_text(line)
+            let next = text.line_text(line + 1)
+            let kept = length_without_blanks(this)
+            let skipped = blanks_at_start(next)
+            let range = Span { start: text.line_start(line) + kept, end: text.line_start(line + 1) + skipped }
+            join = add_edit(mut plan, range, if kept == 0 || skipped == next.len() { "" } else { " " })
+        }
+        for s in block.selections {
+            if alone && s.is_empty() { add_caret(mut plan, .New { edit: join, at: 0 }) } else { add_followed(mut plan, s) }
+        }
+    }
+    plan
+}
+
+/// Sorts each block's lines by code point; one caret sorts the whole text,
+/// but not the empty line after its last line break.
+priv fn plan_sort_lines(e: Editor, descending: bool) -> Plan {
+    let text = e.buffer.text
+    let blocks = blocks_of(e)
+    if e.selections.len() == 1 && e.selections.only_carets() {
+        let last = text.line_count() - 1
+        if last > 0 && text.line_start(last) == text.len() {
+            last -= 1
+        }
+        blocks = [Block { first: 0, last, selections: [e.selections.primary()] }]
+    }
+    let plan = plan_for(e)
+    for block in blocks {
+        let range = block_range(e, block)
+        let old = text.slice(range)
+        let lines = old.split("\n")
+        lines.sort()
+        if descending {
+            lines.reverse()
+        }
+        let new = std.text.join(lines, "\n")
+        if new == old {
+            for s in block.selections {
+                add_followed(mut plan, s)
+            }
+            continue
+        }
+        let edit = add_edit(mut plan, range, new.clone())
+        for s in block.selections {
+            add_selection(mut plan, place_in(range, edit, new, s.anchor), place_in(range, edit, new, s.head))
+        }
+    }
+    plan
+}
+
+/// Where `offset` stays when `new`, as long as the old text, replaces
+/// `range`.
+priv fn place_in(range: Span, edit: u64, new: str, offset: u64) -> Place {
+    if offset < range.start || offset > range.end {
+        return .Old { at: offset, bias: .Right }
+    }
+    .New { edit, at: floor_offset(new, offset - range.start) }
+}

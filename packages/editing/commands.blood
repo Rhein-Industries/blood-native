@@ -1,0 +1,718 @@
+// Ported from nsh crates/nsh-base/src/editor/commands.rs and its folder commands
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+// An editor of code or prose: a buffer, several selections, and the commands
+// that act at every one of them at once.
+namespace editing
+
+/// How an editor edits.
+@derive(Copy, Eq, Show)
+struct EditOptions {
+    /// The columns of a level of indentation and between two tab stops.
+    tab_size: u64 = 4,
+    /// Indents with tabs instead of spaces.
+    hard_tabs: bool = false,
+    /// Typing an opening bracket or quote closes it.
+    auto_close: bool = true,
+    /// New lines and closing brackets follow the text's indentation.
+    auto_indent: bool = true,
+    /// Nothing changes the text; the selections still move.
+    read_only: bool = false,
+    /// The rows Page Up and Page Down move by.
+    page_rows: u64 = 10,
+}
+
+/// The state of an editor. `run`, `insert`, `paste` and the others act on
+/// it; replacing `selections` moves the carets.
+struct Editor {
+    buffer: Buffer = Buffer {},
+    selections: Selections = Selections.single(Selection {}),
+    options: EditOptions = EditOptions {},
+    rules: CodeRules = CodeRules {},
+}
+
+/// A case to change text to, char by char: "ß" stays as it is, where nsh
+/// writes "SS".
+@derive(Copy, Eq, Show)
+enum Case {
+    Upper,
+    Lower,
+    /// Each word's first letter upper case, the others lower.
+    Title,
+}
+
+/// What an editor does at each selection. Moves with `select` keep the
+/// anchor.
+@derive(Copy, Eq, Show)
+enum Command {
+    /// One cluster left; a selection ends at its start instead.
+    Left { select: bool },
+    Right { select: bool },
+    /// One row up, at the same x.
+    Up { select: bool },
+    Down { select: bool },
+    PageUp { select: bool },
+    PageDown { select: bool },
+    WordLeft { select: bool },
+    WordRight { select: bool },
+    /// By the parts of a word, as in camelCase and snake_case.
+    SubwordLeft { select: bool },
+    SubwordRight { select: bool },
+    /// Home: the first char after the indent, then the line's start.
+    LineStart { select: bool },
+    /// End: the row's end, then the line's.
+    LineEnd { select: bool },
+    /// To the blank line before the paragraph.
+    ParagraphUp { select: bool },
+    ParagraphDown { select: bool },
+    TextStart { select: bool },
+    TextEnd { select: bool },
+    /// To the bracket that pairs with the one at the caret.
+    MatchingBracket,
+    SelectAll,
+    /// Whole lines, and one more each time.
+    SelectLine,
+    /// The word at each caret.
+    SelectWord,
+    /// Adds the next place that reads as the primary selection; a caret
+    /// first selects its word.
+    SelectNextOccurrence,
+    SelectPreviousOccurrence,
+    SelectAllOccurrences,
+    /// Adds a caret a row above the primary one.
+    AddCaretAbove,
+    AddCaretBelow,
+    /// Back to the primary selection; that one alone becomes a caret.
+    SingleSelection,
+    /// Each selection over several lines becomes one per line.
+    SplitSelectionIntoLines,
+    /// Deletes before the caret: a cluster, spaces of the indent back to the
+    /// tab stop before, or an empty pair that closed itself.
+    Backspace,
+    Delete,
+    DeleteWordLeft,
+    DeleteWordRight,
+    /// Deletes to the line's start, and there the line break.
+    DeleteToLineStart,
+    DeleteToLineEnd,
+    DeleteLine,
+    /// A line break, indented as the text around it asks.
+    Newline,
+    /// A new line below the caret's, the caret on it.
+    NewlineBelow,
+    NewlineAbove,
+    /// To the next tab stop; selected lines go one level in.
+    Indent,
+    Outdent,
+    /// Comments the lines out or back in.
+    ToggleComment,
+    ToggleBlockComment,
+    /// The lines swap with the one above.
+    MoveLinesUp,
+    MoveLinesDown,
+    /// Copies the lines; the selections stay on the upper copy.
+    DuplicateLinesUp,
+    DuplicateLinesDown,
+    /// Joins the lines, or the caret's with the next, by a space.
+    JoinLines,
+    /// Swaps the clusters around the caret; at a line's end, the two before.
+    TransposeChars,
+    /// Sorts the selected lines by code point; with one caret, all lines.
+    SortLines { descending: bool },
+    /// Changes the case of the selections, or of the word at a caret.
+    ChangeCase(Case),
+    /// Removes the spaces at the end of every line.
+    TrimTrailingSpaces,
+    Undo,
+    Redo,
+}
+
+/// What a command did.
+@derive(Eq, Show)
+enum Outcome {
+    Nothing,
+    /// Only the selections changed.
+    Moved,
+    /// The text changed, and maybe the selections: the changes, for what
+    /// else holds offsets of the text (`map_offset`).
+    Edited(Vec<Change>),
+}
+
+/// What an editor copies.
+@derive(Eq, Show)
+struct Clip {
+    text: str,
+    /// Whole lines, copied from carets: pasting puts them above the caret's
+    /// line. The host keeps the flag next to the clipboard's text.
+    line_wise: bool = false,
+}
+
+/// An editor of `text`, the caret at its start.
+fn Editor.new(text: str, move options: EditOptions, move rules: CodeRules) -> Editor {
+    Editor { buffer: Buffer.new(text), options, rules: move rules }
+}
+
+/// Runs `command`. `rows` is the layout of the text as it is now, for the
+/// moves by rows.
+fn Editor.run<L: RowLayout>(mut e: Editor, command: Command, rows: L) -> Outcome {
+    if e.moved(command, rows) is .Some(next) {
+        return place_selections(mut e, move next)
+    }
+    e.change_text(command)
+}
+
+/// Runs `command` in an editor that shows each line as one row, in a
+/// fixed-width font.
+fn Editor.run_unwrapped(mut e: Editor, command: Command) -> Outcome {
+    let next = e.moved(command, LineRows { text: e.buffer.text, tab: e.options.tab_size })
+    if next is .Some(selections) {
+        return place_selections(mut e, move selections)
+    }
+    e.change_text(command)
+}
+
+/// The new selections, and whether that moved any.
+priv fn place_selections(mut e: Editor, move next: Selections) -> Outcome {
+    let same = e.selections.same_places(next)
+    e.selections = move next
+    if same { .Nothing } else { .Moved }
+}
+
+// ---- Moving and selecting ----
+
+/// The selections after `command`; None when it is one that edits.
+priv fn Editor.moved<L: RowLayout>(e: Editor, command: Command, rows: L) -> Option<Selections> {
+    let text = e.buffer.text
+    let chars = e.rules.word_chars
+    let page = std.num.max(e.options.page_rows, 1).to_i64()
+    let select = false
+    let list: Vec<Selection> = []
+    for s in e.selections.all().view_of() {
+        let range = s.range()
+        let to = match command {
+            .Left { select: extend } => {
+                select = extend
+                if extend || s.is_empty() { text.prev_cluster(s.head) } else { range.start }
+            },
+            .Right { select: extend } => {
+                select = extend
+                if extend || s.is_empty() { text.next_cluster(s.head) } else { range.end }
+            },
+            .Up { select: extend } => {
+                list.push(by_rows(text, rows, s, extend, -1, false))
+                continue
+            },
+            .Down { select: extend } => {
+                list.push(by_rows(text, rows, s, extend, 1, false))
+                continue
+            },
+            .PageUp { select: extend } => {
+                list.push(by_rows(text, rows, s, extend, -page, true))
+                continue
+            },
+            .PageDown { select: extend } => {
+                list.push(by_rows(text, rows, s, extend, page, true))
+                continue
+            },
+            .WordLeft { select: extend } => {
+                select = extend
+                prev_word_start(text, s.head, chars)
+            },
+            .WordRight { select: extend } => {
+                select = extend
+                next_word_end(text, s.head, chars)
+            },
+            .SubwordLeft { select: extend } => {
+                select = extend
+                prev_subword_start(text, s.head, chars)
+            },
+            .SubwordRight { select: extend } => {
+                select = extend
+                next_subword_end(text, s.head, chars)
+            },
+            .LineStart { select: extend } => {
+                select = extend
+                smart_home(text, rows, s.head)
+            },
+            .LineEnd { select: extend } => {
+                select = extend
+                smart_end(text, rows, s.head)
+            },
+            .ParagraphUp { select: extend } => {
+                select = extend
+                prev_paragraph(text, s.head)
+            },
+            .ParagraphDown { select: extend } => {
+                select = extend
+                next_paragraph(text, s.head)
+            },
+            .TextStart { select: extend } => {
+                select = extend
+                0
+            },
+            .TextEnd { select: extend } => {
+                select = extend
+                text.len()
+            },
+            .MatchingBracket => other_bracket(text, s.head, e.rules.brackets),
+            _ => return e.selected(command, rows),
+        }
+        list.push(if select { s.extend_to(to) } else { Selection.caret(to) })
+    }
+    .Some(Selections.new(move list, e.selections.primary_index()))
+}
+
+/// `s` moved `by` rows, or by that many rows of a page. A selection that is
+/// not extended starts from its end on that side, without the x it kept.
+priv fn by_rows<L: RowLayout>(text: Rope, rows: L, s: Selection, select: bool, by: i64, page: bool) -> Selection {
+    let range = s.range()
+    let from = if select || s.is_empty() { s } else { Selection.caret(if by < 0 { range.start } else { range.end }) }
+    let count = if page {
+        let row = rows.locate(text.clip(from.head)).row
+        rows.paged(row, by) - row.to_i64()
+    } else {
+        by
+    }
+    let to = vertical(rows, text.clip(from.head), from.goal, count, text.len())
+    Selection { anchor: if select { s.anchor } else { to.offset }, head: to.offset, goal: .Some(to.goal) }
+}
+
+/// Near an opening bracket, before its closing one; else before the opening
+/// one. Where there is no pair, `head`.
+priv fn other_bracket(text: Rope, head: u64, pairs: [Brackets]) -> u64 {
+    let .Some(found) = matching_bracket(text, head, pairs) else { return head }
+    // Inside an empty pair, both are near: back to the opening one.
+    if head < found.close && head <= text.next_cluster(found.open) { found.close } else { found.open }
+}
+
+/// The selections after a command that selects.
+priv fn Editor.selected<L: RowLayout>(e: Editor, command: Command, rows: L) -> Option<Selections> {
+    let text = e.buffer.text
+    let primary = e.selections.primary()
+    match command {
+        .SelectAll => .Some(Selections.single(Selection { anchor: 0, head: text.len() })),
+        .SelectLine => .Some(e.selections.map { s =>
+            let range = s.range()
+            // A selection of whole lines ends where the next starts, so again takes that one too.
+            let end = line_after(text, text.line_of(range.end))
+            Selection { anchor: text.line_start(text.line_of(range.start)), head: end }
+        }),
+        .SelectWord => .Some(e.selections.map { s => if e.word_at(s) is .Some(word) { word } else { s } }),
+        .SelectNextOccurrence => .Some(e.with_occurrence(true)),
+        .SelectPreviousOccurrence => .Some(e.with_occurrence(false)),
+        .SelectAllOccurrences => .Some(e.all_occurrences()),
+        .AddCaretAbove => .Some(e.with_caret(rows, -1)),
+        .AddCaretBelow => .Some(e.with_caret(rows, 1)),
+        .SingleSelection => .Some(
+            Selections.single(if e.selections.len() > 1 { primary } else { Selection.caret(primary.head) }),
+        ),
+        .SplitSelectionIntoLines => .Some(e.split_by_line()),
+        _ => .None,
+    }
+}
+
+/// The start of the line after `line`, the text's end after the last.
+priv fn line_after(text: Rope, line: u64) -> u64 {
+    if line + 1 < text.line_count() { text.line_start(line + 1) } else { text.len() }
+}
+
+/// The word at a caret; None for a selection, and where there is none.
+priv fn Editor.word_at(e: Editor, s: Selection) -> Option<Selection> {
+    if !s.is_empty() {
+        return .None
+    }
+    let word = word_range(e.buffer.text, s.head, e.rules.word_chars)
+    if word.is_empty() { .None } else { .Some(Selection.of(word)) }
+}
+
+/// The selections with the next or previous place that reads as the primary
+/// one, going on from the text's other end; at a caret, its word.
+priv fn Editor.with_occurrence(e: Editor, forward: bool) -> Selections {
+    let primary = e.selections.primary()
+    if primary.is_empty() {
+        let .Some(word) = e.word_at(primary) else { return e.selections.clone() }
+        let list = e.selections.all().view_of().to_vec()
+        list[e.selections.primary_index()] = word
+        return Selections.new(move list, e.selections.primary_index())
+    }
+    let range = primary.range()
+    let needle = e.buffer.slice(range)
+    let found = places_of(e.buffer.text.to_str(), needle)
+    let count = found.len()
+    let first = if forward {
+        found.view_of().partition_point { at => at < range.end }
+    } else {
+        found.view_of().partition_point { at => at + needle.len() <= range.start }
+    }
+    for i in 0..count {
+        let at = found[if forward { (first + i) % count } else { (first + count - 1 - i) % count }]
+        let one = Span { start: at, end: at + needle.len() }
+        if !e.selections.all().any({ s => s.range() == one }) {
+            let next = e.selections.clone()
+            next.push(Selection.of(one))
+            return next
+        }
+    }
+    e.selections.clone()
+}
+
+/// Where `needle` is in `text`, none overlapping the one before.
+priv fn places_of(text: str, needle: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let from: u64 = 0
+    while from + needle.len() <= text.len() {
+        let at = text.find_from(needle, from) ?? text.len()
+        if at == text.len() {
+            break
+        }
+        found.push(at)
+        from = at + needle.len()
+    }
+    found
+}
+
+priv fn Editor.all_occurrences(e: Editor) -> Selections {
+    let primary = e.selections.primary()
+    let target = e.word_at(primary) ?? primary
+    let range = target.range()
+    if range.is_empty() {
+        return e.selections.clone()
+    }
+    let list: Vec<Selection> = []
+    let main: u64 = 0
+    for at in places_of(e.buffer.text.to_str(), e.buffer.slice(range)) {
+        if at == range.start {
+            main = list.len()
+        }
+        list.push(Selection { anchor: at, head: at + range.len() })
+    }
+    Selections.new(move list, main)
+}
+
+priv fn Editor.with_caret<L: RowLayout>(e: Editor, rows: L, by: i64) -> Selections {
+    let next = e.selections.clone()
+    let primary = next.primary()
+    let to = vertical(rows, primary.head, primary.goal, by, e.buffer.text.len())
+    if rows.locate(to.offset).row != rows.locate(primary.head).row {
+        next.push(Selection { anchor: to.offset, head: to.offset, goal: .Some(to.goal) })
+    }
+    next
+}
+
+/// Per line what a selection has of it; not the line it only ends at the
+/// start of. The primary one's last line is primary.
+priv fn Editor.split_by_line(e: Editor) -> Selections {
+    let text = e.buffer.text
+    let list: Vec<Selection> = []
+    let main: u64 = 0
+    for k in 0..e.selections.len() {
+        let s = e.selections.all()[k]
+        let range = s.range()
+        let lines = lines_of(text, s)
+        if lines.first == lines.last {
+            list.push(s)
+        } else {
+            for line in lines.first..lines.last + 1 {
+                list.push(Selection {
+                    anchor: std.num.max(range.start, text.line_start(line)),
+                    head: std.num.min(range.end, text.line_end(line)),
+                })
+            }
+        }
+        if k == e.selections.primary_index() {
+            main = list.len() - 1
+        }
+    }
+    Selections.new(move list, main)
+}
+
+// ---- Editing ----
+
+/// Does a command that edits.
+priv fn Editor.change_text(mut e: Editor, command: Command) -> Outcome {
+    if e.options.read_only {
+        return .Nothing
+    }
+    match command {
+        .Undo => e.replay(true),
+        .Redo => e.replay(false),
+        .Newline => break_lines(mut e),
+        .DeleteLine => delete_lines(mut e),
+        .Backspace | .Delete | .DeleteWordLeft | .DeleteWordRight => {
+            let plan = plan_deletions(e, command)
+            commit_plan(mut e, move plan, .Deleting)
+        },
+        .DeleteToLineStart | .DeleteToLineEnd => {
+            let plan = plan_deletions(e, command)
+            commit_plan(mut e, move plan, .Other)
+        },
+        _ => {
+            let .Some(plan) = plan_lines(e, command) else { return .Nothing }
+            commit_plan(mut e, move plan, .Other)
+        },
+    }
+}
+
+/// The plan of a command that edits lines; None for one without anything to
+/// do.
+priv fn plan_lines(e: Editor, command: Command) -> Option<Plan> {
+    match command {
+        .NewlineBelow => .Some(plan_new_lines(e, true)),
+        .NewlineAbove => .Some(plan_new_lines(e, false)),
+        .Indent => .Some(plan_indent(e)),
+        .Outdent => .Some(plan_outdent(e)),
+        .ToggleComment => plan_comment(e),
+        .ToggleBlockComment => plan_block_comment(e),
+        .MoveLinesUp => .Some(plan_move_lines(e, false)),
+        .MoveLinesDown => .Some(plan_move_lines(e, true)),
+        .DuplicateLinesUp => .Some(plan_copy_lines(e, false)),
+        .DuplicateLinesDown => .Some(plan_copy_lines(e, true)),
+        .JoinLines => .Some(plan_join_lines(e)),
+        .TransposeChars => .Some(plan_transpose(e)),
+        .SortLines { descending } => .Some(plan_sort_lines(e, descending)),
+        .ChangeCase(case) => .Some(plan_case(e, case)),
+        .TrimTrailingSpaces => .Some(plan_trim(e)),
+        _ => .None,
+    }
+}
+
+priv fn plan_for(e: Editor) -> Plan { Plan { primary: e.selections.primary_index() } }
+
+/// Puts `text` in at every selection, as typed or committed by an input
+/// method. One line break is `Command.Newline`. One char may close itself,
+/// wrap the selection, step over the same closing char, or take a closing
+/// bracket out to its opening one's indentation.
+fn Editor.insert(mut e: Editor, text: str) -> Outcome {
+    if e.options.read_only || text.is_empty() {
+        return .Nothing
+    }
+    let new = normalize_breaks(text)
+    if new == "\n" {
+        return break_lines(mut e)
+    }
+    let single = after_char(new, 0) == new.len()
+    let plan = plan_for(e)
+    for s in e.selections.all().view_of() {
+        if !single || !plan_char(e, mut plan, s, std.text.scalar_at(new, 0)) {
+            add_text(mut plan, s.range(), new.clone())
+        }
+    }
+    commit_plan(mut e, move plan, .Typing)
+}
+
+/// Pastes `text`: each selection gets a line of it when there are as many,
+/// else all of it. `line_wise` text goes above the lines of the carets.
+fn Editor.paste(mut e: Editor, text: str, line_wise: bool) -> Outcome {
+    if e.options.read_only || text.is_empty() {
+        return .Nothing
+    }
+    let new = normalize_breaks(text)
+    let count = e.selections.len()
+    let body = if new.ends_with("\n") { new[0..new.len() - 1].clone() } else { new.clone() }
+    let lines = body.split("\n")
+    let spread = count > 1 && lines.len() == count
+    let plan = plan_for(e)
+    let above = line_wise && e.selections.only_carets()
+    for k in 0..count {
+        let s = e.selections.all()[k]
+        if above {
+            let start = e.buffer.text.line_start(e.buffer.text.line_of(s.head))
+            let piece: view str = if spread { lines[k] } else { body }
+            add_edit(mut plan, Span.at(start), "$piece\n")
+            add_followed(mut plan, s)
+        } else {
+            add_text(mut plan, s.range(), if spread { lines[k].clone() } else { new.clone() })
+        }
+    }
+    commit_plan(mut e, move plan, .Other)
+}
+
+/// The selections' texts, one per line; with only carets, their whole lines.
+fn Editor.copied(e: Editor) -> Clip {
+    if e.selections.only_carets() {
+        let out = ""
+        for block in blocks_of(e) {
+            out.push(e.buffer.slice(block_range(e, block)))
+            out.push("\n")
+        }
+        return Clip { text: move out, line_wise: true }
+    }
+    let texts: Vec<str> = [e.buffer.slice(s.range()) for s in e.selections.all().view_of() if !s.is_empty()]
+    Clip { text: std.text.join(texts, "\n") }
+}
+
+/// Copies and deletes what it copied. A `read_only` editor only copies.
+fn Editor.cut(mut e: Editor) -> (Clip, Outcome) {
+    let clip = e.copied()
+    if e.options.read_only {
+        return (move clip, .Nothing)
+    }
+    if clip.line_wise {
+        let outcome = delete_lines(mut e)
+        return (move clip, move outcome)
+    }
+    let plan = plan_for(e)
+    for s in e.selections.all().view_of() {
+        if s.is_empty() { add_followed(mut plan, s) } else { add_text(mut plan, s.range(), "") }
+    }
+    let outcome = commit_plan(mut e, move plan, .Other)
+    (move clip, move outcome)
+}
+
+/// Replaces ranges of the text, sorted and apart, as one step to undo; the
+/// selections follow the text they were at.
+fn Editor.replace(mut e: Editor, edits: [Replacement]) -> Outcome {
+    if e.options.read_only {
+        return .Nothing
+    }
+    let plan = plan_for(e)
+    for one in edits {
+        let start = e.buffer.text.clip(one.range.start)
+        let end = std.num.max(start, e.buffer.text.clip(one.range.end))
+        add_edit(mut plan, Span { start, end }, normalize_breaks(one.text))
+    }
+    for s in e.selections.all().view_of() {
+        add_followed(mut plan, s)
+    }
+    commit_plan(mut e, move plan, .Other)
+}
+
+priv fn Editor.replay(mut e: Editor, back: bool) -> Outcome {
+    let done = if back { e.buffer.undo() } else { e.buffer.redo() }
+    let .Some(replayed) = done else { return .Nothing }
+    e.selections = replayed.selections.clamp(e.buffer.text.len())
+    .Edited(replayed.changes.clone())
+}
+
+/// Deletes each selection, or what `command` deletes from a caret.
+priv fn plan_deletions(e: Editor, command: Command) -> Plan {
+    let text = e.buffer.text
+    let chars = e.rules.word_chars
+    let plan = plan_for(e)
+    for s in e.selections.all().view_of() {
+        let range = s.range()
+        if range.is_empty() {
+            let head = s.head
+            let line = text.line_range(text.line_of(head))
+            range = match command {
+                .Backspace => e.backspace_range(head),
+                .DeleteWordLeft => Span { start: prev_word_start(text, head, chars), end: head },
+                .DeleteWordRight => Span { start: head, end: next_word_end(text, head, chars) },
+                .DeleteToLineStart if head > line.start => Span { start: line.start, end: head },
+                .DeleteToLineStart => Span { start: text.prev_cluster(head), end: head },
+                .DeleteToLineEnd if head < line.end => Span { start: head, end: line.end },
+                _ => Span { start: head, end: text.next_cluster(head) },
+            }
+        }
+        if range.is_empty() { add_followed(mut plan, s) } else { add_text(mut plan, range, "") }
+    }
+    plan
+}
+
+priv fn Editor.backspace_range(e: Editor, head: u64) -> Span {
+    let text = e.buffer.text
+    if e.options.auto_close && text.char_before(head) is .Some(before) && text.char_at(head) is .Some(after)
+        && e.rules.auto_close.contains(Brackets { open: before, close: after }) {
+        return Span { start: text.char_start_before(head), end: after_scalar(head, after) }
+    }
+    let before = text.slice(Span { start: text.line_start(text.line_of(head)), end: head })
+    if !before.is_empty() && spaces_at_start(before) == before.len() {
+        // Back to the tab stop before.
+        return Span { start: head - ((before.len() - 1) % tab_of(e) + 1), end: head }
+    }
+    Span { start: text.prev_cluster(head), end: head }
+}
+
+/// The spaces, without tabs, that `line` starts with.
+priv fn spaces_at_start(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' {
+        n += 1
+    }
+    n
+}
+
+priv fn plan_transpose(e: Editor) -> Plan {
+    let text = e.buffer.text
+    let plan = plan_for(e)
+    for s in e.selections.all().view_of() {
+        let line = text.line_range(text.line_of(s.head))
+        let middle = if s.head == line.end { text.prev_cluster(s.head) } else { s.head }
+        if !s.is_empty() || s.head == line.start || middle <= line.start {
+            add_followed(mut plan, s)
+            continue
+        }
+        let start = text.prev_cluster(middle)
+        let end = text.next_cluster(middle)
+        let left = text.slice(Span { start, end: middle })
+        let right = text.slice(Span { start: middle, end })
+        add_text(mut plan, Span { start, end }, "$right$left")
+    }
+    plan
+}
+
+/// Changes the case and keeps the text selected; a caret stays where it was
+/// in its word while the length stays.
+priv fn plan_case(e: Editor, case: Case) -> Plan {
+    let plan = plan_for(e)
+    for s in e.selections.all().view_of() {
+        let range = (if s.is_empty() { e.word_at(s) ?? s } else { s }).range()
+        let old = e.buffer.slice(range)
+        let new = match case {
+            .Upper => std.text.upper(old),
+            .Lower => std.text.lower(old),
+            .Title => title_case(old),
+        }
+        if new == old {
+            add_followed(mut plan, s)
+            continue
+        }
+        let len = new.len()
+        let at = s.head - range.start
+        if s.is_empty() && (len != old.len() || !new.is_char_boundary(at)) {
+            at = len
+        }
+        let edit = add_edit(mut plan, range, move new)
+        if s.is_empty() { add_caret(mut plan, .New { edit, at }) } else { add_selection_inside(mut plan, edit, 0, len, s) }
+    }
+    plan
+}
+
+/// Each word's first letter upper case and the others lower. An apostrophe
+/// in a word does not start another ("Don't").
+priv fn title_case(text: str) -> str {
+    let out = ""
+    let in_word = false
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        let next = after_char(text, at)
+        if std.text.is_alphanumeric(std.text.Char(c)) {
+            out.push(if in_word { std.text.lower(text[at..next]) } else { std.text.upper(text[at..next]) })
+            in_word = true
+        } else {
+            out.push(text[at..next])
+            in_word = in_word && c == '\''
+        }
+        at = next
+    }
+    out
+}
+
+priv fn plan_trim(e: Editor) -> Plan {
+    let plan = plan_for(e)
+    let start: u64 = 0
+    for line in e.buffer.text.to_str().split("\n") {
+        let kept = line.len()
+        while kept > 0 && is_space(std.text.scalar_at(line, prev_char(line, kept))) {
+            kept = prev_char(line, kept)
+        }
+        if kept < line.len() {
+            add_edit(mut plan, Span { start: start + kept, end: start + line.len() }, "")
+        }
+        start += line.len() + 1
+    }
+    for s in e.selections.all().view_of() {
+        add_followed(mut plan, s)
+    }
+    plan
+}

@@ -1,0 +1,142 @@
+// Ported from nsh crates/nsh-core/src/{animation/driver,element/animated,navigation}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Dialogs, sheets, alerts and toasts: what is open and how far along, what a press, a key, a drag or
+/// the time does to it, and where each part stands. Every state here is a plain struct that the view
+/// keeps. Times are milliseconds on a clock of the caller's choice, distances are points, and speeds
+/// are points per second.
+///
+/// The view tells a state what happened, asks it for the geometry to draw, and calls its `frame` once
+/// per display frame for as long as that answers true. What the app should hear waits in
+/// `take_events`.
+namespace surfaces
+
+/// How a number gets to its target.
+@derive(Copy) pub enum Course {
+    /// It is there.
+    Still
+    /// CSS `ease-in`.
+    EaseIn
+    /// CSS `ease-out`.
+    EaseOut
+    /// A cubic ease out, which screens and dialogs slide with.
+    Glide
+    /// A spring that would swing `turn` radians per second if nothing damped it.
+    Swing { turn: f64, damping: f64 }
+}
+
+/// A number that moves to a target over time.
+pub struct Moving {
+    /// Where it is, as of the last `frame`.
+    pub at: f64 = 0.0
+    /// Where it goes.
+    pub to: f64 = 0.0
+    /// How fast a spring moves it, per second. An eased one carries no speed on.
+    pub speed: f64 = 0.0
+    pub course: Course = .Still
+    priv from: f64 = 0.0
+    priv kick: f64 = 0.0
+    priv began: f64 = 0.0
+    priv span: f64 = 0.0
+}
+
+/// A spring has arrived when it is this close to its target and this slow.
+priv const REST: f64 = 0.001
+
+priv fn curve(a: f64, b: f64, t: f64) -> f64 {
+    let u = 1.0 - t
+    3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+}
+
+/// The height at `x` of the CSS curve `cubic-bezier(x1, 0, x2, 1)`.
+priv fn bezier(x1: f64, x2: f64, x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    let low = 0.0
+    let high = 1.0
+    // `x` grows with the parameter, so halving always closes in on it.
+    for _ in 0..50 {
+        let mid = (low + high) / 2.0
+        if curve(x1, x2, mid) < x { low = mid } else { high = mid }
+    }
+    curve(0.0, 1.0, (low + high) / 2.0)
+}
+
+/// How far along a course of a fixed length is at `x`, 0 to 1, of its time.
+priv fn eased(course: Course, x: f64) -> f64 {
+    match course {
+        .EaseIn => bezier(0.42, 1.0, x)
+        .EaseOut => bezier(0.0, 0.58, x)
+        .Glide => {
+            let left = 1.0 - clamp(x, 0.0, 1.0)
+            1.0 - left * left * left
+        }
+        .Still | .Swing { .. } => 1.0
+    }
+}
+
+/// `x` between `low` and `high`, and `low` when they cross.
+priv fn clamp(x: f64, low: f64, high: f64) -> f64 { std.f64.max(std.f64.min(x, high), low) }
+
+/// Where a spring is `t` seconds after it was `x0` from its target, moving at `v0`, and how fast.
+priv fn swing(turn: f64, damping: f64, x0: f64, v0: f64, t: f64) -> (f64, f64) {
+    if damping < 1.0 {
+        let wd = turn * std.f64.sqrt(1.0 - damping * damping)
+        let b = (v0 + damping * turn * x0) / wd
+        let fall = std.f64.exp(-damping * turn * t)
+        let sin = std.f64.sin(wd * t)
+        let cos = std.f64.cos(wd * t)
+        let x = fall * (x0 * cos + b * sin)
+        let v = fall * ((b * wd - damping * turn * x0) * cos - (x0 * wd + damping * turn * b) * sin)
+        return (x, v)
+    }
+    // Critically damped. Nothing here uses a slower spring.
+    let b = v0 + turn * x0
+    let fall = std.f64.exp(-turn * t)
+    (fall * (x0 + b * t), fall * (b - turn * (x0 + b * t)))
+}
+
+/// A number at rest.
+pub fn still(at: f64) -> Moving { Moving { at, to: at } }
+
+/// Whether it has yet to arrive.
+pub fn Moving.is_moving(m: Moving) -> bool { !(m.course is .Still) }
+
+/// Puts it at `at`, at rest.
+pub fn Moving.set(mut m: Moving, at: f64) { m = still(at) }
+
+/// Sends it to `to` in `span` ms, from where it is.
+pub fn Moving.ease(mut m: Moving, to: f64, course: Course, span: f64, now: f64) {
+    if m.at == to || !(span > 0.0) { return m.set(to) }
+    m = Moving { at: m.at, to, course, from: m.at, began: now, span }
+}
+
+/// Sends it to `to` on a spring that responds in `response` ms. `damping` 1 is the least that does
+/// not swing past. It starts at `kick` per second, or else at the speed it has.
+pub fn Moving.spring(mut m: Moving, to: f64, response: f64, damping: f64, kick: Option<f64>, now: f64) {
+    let speed = kick ?? m.speed
+    if std.f64.abs(m.at - to) < REST && std.f64.abs(speed) < REST { return m.set(to) }
+    let turn = std.f64.TAU / (response / 1000.0)
+    let course: Course = .Swing { turn, damping: clamp(damping, 0.05, 1.0) }
+    m = Moving { at: m.at, to, speed, course, from: m.at, kick: speed, began: now }
+}
+
+/// Moves it on to `now`. Answers whether it has yet to arrive.
+pub fn Moving.frame(mut m: Moving, now: f64) -> bool {
+    let passed = std.f64.max(now - m.began, 0.0)
+    if m.course is .Still { return false }
+    if m.course is .Swing { turn, damping } {
+        let (x, v) = swing(turn, damping, m.from - m.to, m.kick, passed / 1000.0)
+        if std.f64.abs(x) < REST && std.f64.abs(v) < REST {
+            m.set(m.to)
+            return false
+        }
+        m.at = m.to + x
+        m.speed = v
+        return true
+    }
+    if passed >= m.span {
+        m.set(m.to)
+        return false
+    }
+    m.at = m.from + (m.to - m.from) * eased(m.course, passed / m.span)
+    true
+}

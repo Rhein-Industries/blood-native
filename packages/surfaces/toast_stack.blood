@@ -1,0 +1,187 @@
+// Ported from nsh crates/nsh-base/src/toast/stack.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// How toasts lie: closed up behind each other, or spread out into a list while the pointer or a
+/// finger is on them.
+namespace surfaces
+
+/// The edge of the window toasts are at. The newest is nearest it.
+@derive(Copy, Eq, Show) pub enum Anchor {
+    TopLeft
+    TopCenter
+    TopRight
+    BottomLeft
+    BottomCenter
+    BottomRight
+    LeftCenter
+    RightCenter
+}
+
+/// Whether the stack grows up from the bottom. The others grow down.
+pub fn Anchor.is_bottom(a: Anchor) -> bool { a is .BottomLeft | .BottomCenter | .BottomRight }
+
+/// Where something of `size` at this edge goes in `room`.
+pub fn Anchor.within(a: Anchor, room: layout.Rect, size: layout.Size) -> layout.Rect {
+    let across = match a {
+        .TopLeft | .BottomLeft | .LeftCenter => 0.0
+        .TopCenter | .BottomCenter => 0.5
+        .TopRight | .BottomRight | .RightCenter => 1.0
+    }
+    let down = match a {
+        .TopLeft | .TopCenter | .TopRight => 0.0
+        .LeftCenter | .RightCenter => 0.5
+        .BottomLeft | .BottomCenter | .BottomRight => 1.0
+    }
+    layout.Rect { x: room.x + (room.w - size.w) * across, y: room.y + (room.h - size.h) * down, w: size.w, h: size.h }
+}
+
+/// How tall a stack of toasts of these heights is, oldest first: closed up and spread out.
+pub fn stack_heights(heights: Vec<f64>, gap: f64, peek: f64) -> (f64, f64) {
+    let n = heights.len()
+    if n == 0 { return (0.0, 0.0) }
+    // Behind a tall toast in front the others still peek out.
+    let closed = heights[n - 1] + peek * (n - 1).to_f64()
+    let open = 0.0
+    for i in 0..n {
+        closed = std.f64.max(closed, heights[i] + peek * (n - 1 - i).to_f64())
+        open += heights[i] + if i > 0 { gap } else { 0.0 }
+    }
+    (closed, open)
+}
+
+/// How far the `i`th toast is from the edge the stack is at: closed up and spread out.
+pub fn stack_distance(heights: Vec<f64>, i: u64, gap: f64, peek: f64) -> (f64, f64) {
+    let open = 0.0
+    let closed = 0.0
+    for j in i + 1..heights.len() {
+        open += heights[j] + gap
+        closed += peek
+    }
+    (closed, open)
+}
+
+priv struct Placed {
+    id: str
+    height: f64 = 0.0
+    y: Moving = Moving {}
+    scale: Moving = still(1.0)
+    opacity: Moving = still(1.0)
+    shows: bool = true
+    /// It has no place yet, and so does not move to its first one.
+    fresh: bool = true
+}
+
+/// Where a toast of a stack is.
+@derive(Copy) pub struct StackPlace {
+    /// How far it is from the edge the stack is at, up or down.
+    pub y: f64
+    /// How wide it is drawn, as a share of its width.
+    pub scale: f64
+    pub opacity: f64
+    /// It takes presses. The ones hidden behind the others do not.
+    pub shows: bool
+}
+
+pub struct ToastStack {
+    pub motion: ToastMotion = ToastMotion {}
+    pub anchor: Anchor = .TopRight
+    pub reduce_motion: bool = false
+    priv list: Vec<Placed> = []
+    priv hovered: bool = false
+    priv touched: bool = false
+}
+
+/// Whether it is spread out: the pointer is on it, or a finger is down on it.
+pub fn ToastStack.is_expanded(s: ToastStack) -> bool { s.hovered || s.touched }
+
+pub fn ToastStack.hover(mut s: ToastStack, on: bool, now: f64) {
+    s.hovered = on
+    s.aim(now)
+}
+
+pub fn ToastStack.touch(mut s: ToastStack, on: bool, now: f64) {
+    s.touched = on
+    s.aim(now)
+}
+
+/// The toasts in it now, oldest first. A new one takes its place at once and the others make room.
+/// A stack that is empty has nothing for the pointer to be on, and closes up.
+pub fn ToastStack.update(mut s: ToastStack, ids: Vec<str>, now: f64) {
+    let old = std.mem.take(mut s.list)
+    for id in ids {
+        let kept: Option<Placed> = .None
+        for i in 0..old.len() {
+            if old[i].id == id {
+                kept = old.try_remove(i)
+                break
+            }
+        }
+        if move kept is .Some(p) { s.list.push(move p) } else { s.list.push(Placed { id: id.clone() }) }
+    }
+    if s.list.len() == 0 {
+        s.hovered = false
+        s.touched = false
+    }
+    s.aim(now)
+}
+
+/// A toast was measured.
+pub fn ToastStack.measured(mut s: ToastStack, id: str, height: f64, now: f64) {
+    for p in mut s.list { if p.id == id { p.height = height } }
+    s.aim(now)
+}
+
+priv fn ToastStack.heights(s: ToastStack) -> Vec<f64> { [p.height for p in s.list] }
+
+/// How tall it is.
+pub fn ToastStack.height(s: ToastStack) -> f64 {
+    let (closed, open) = stack_heights(s.heights(), s.motion.gap, s.motion.peek)
+    if s.is_expanded() { open } else { closed }
+}
+
+/// Sends every toast to its place.
+priv fn ToastStack.aim(mut s: ToastStack, now: f64) {
+    let heights = s.heights()
+    let expanded = s.is_expanded()
+    let m = s.motion
+    let up = s.anchor.is_bottom()
+    let calm = s.reduce_motion
+    let response = std.f64.max(span_or(m.duration, ToastMotion {}.duration), 10.0)
+    let visible = std.num.max(m.visible, 1)
+    let n = heights.len()
+    let i: u64 = 0
+    for p in mut s.list {
+        let rank = n - 1 - i
+        let (closed, open) = stack_distance(heights, i, m.gap, m.peek)
+        let far = if expanded { open } else { closed }
+        let y = if up { -far } else { far }
+        let scale = if expanded { 1.0 } else { 1.0 - m.scale_step * std.num.min(rank, visible - 1).to_f64() }
+        p.shows = expanded || rank < visible
+        let opacity = if p.shows { 1.0 } else { 0.0 }
+        let jump = p.fresh || calm
+        send(mut p.y, y, response, jump, now)
+        send(mut p.scale, scale, response, jump, now)
+        send(mut p.opacity, opacity, response, jump, now)
+        p.fresh = false
+        i += 1
+    }
+}
+
+/// Without overshoot: a height or an opacity past its target looks like a mistake.
+priv fn send(mut m: Moving, to: f64, response: f64, jump: bool, now: f64) {
+    if jump { m.set(to) } else if m.to != to { m.spring(to, response, 1.0, .None, now) }
+}
+
+/// Moves it on to `now`. Answers whether anything still moves.
+pub fn ToastStack.frame(mut s: ToastStack, now: f64) -> bool {
+    let moving = false
+    for p in mut s.list {
+        if p.y.frame(now) { moving = true }
+        if p.scale.frame(now) { moving = true }
+        if p.opacity.frame(now) { moving = true }
+    }
+    moving
+}
+
+pub fn ToastStack.place(s: ToastStack, id: str) -> Option<StackPlace> {
+    for p in s.list { if p.id == id { return .Some(StackPlace { y: p.y.at, scale: p.scale.at, opacity: p.opacity.at, shows: p.shows }) } }
+    .None
+}

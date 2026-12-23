@@ -1,0 +1,243 @@
+// Ported from nsh crates/nsh-base/src/listbox.rs and command.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The rows of a list of options, which a select, a combobox and a command palette draw alike. A
+/// row's height is known before it is drawn, so a list of any length draws only the rows in view.
+namespace base
+
+@derive(Copy) priv struct OptionSizes { item: f64, header: f64, line: f64 }
+
+/// `item` is the height of an option's row, `0` for the usual one.
+priv fn option_sizes(env: native.Env, item: f64 = 0.0) -> OptionSizes {
+    let usual: f64 = if env.touch { 44.0 } else { 32.0 }
+    OptionSizes { item: if item > 0.0 { item } else { usual }, header: if env.touch { 32.0 } else { 28.0 }, line: 9.0 }
+}
+
+/// Lists up to this long are drawn whole, so that they scroll without the app.
+priv const WHOLE_LIST: u64 = 60
+
+/// Where the rows of a list stand and which of them are drawn.
+priv struct OptionPlan {
+    /// Where each row starts, and behind the last one where it ends.
+    tops: Vec<f64>
+    /// The room around the rows.
+    pad: f64
+    /// The height of the list and how far it is scrolled.
+    height: f64
+    at: f64
+}
+
+/// Places `rows` in a list no higher than `room` that is scrolled by `at`.
+priv fn OptionPlan.new(rows: Vec<choices.Row>, sizes: OptionSizes, room: f64, pad: f64, at: f64) -> OptionPlan {
+    let tops: Vec<f64> = Vec.with_capacity(rows.len() + 1)
+    let y = pad
+    for r in rows {
+        tops.push(y)
+        y += match r { .Item(_) => sizes.item, .Header(_) => sizes.header, .Separator => sizes.line }
+    }
+    tops.push(y)
+    let height = (y + pad).min(room.max(0.0))
+    OptionPlan { tops: move tops, pad, height, at: at.min(y + pad - height).max(0.0) }
+}
+
+/// The height of all rows with the room around them.
+priv fn OptionPlan.extent(p: OptionPlan) -> f64 { p.tops[p.tops.len() - 1] + p.pad }
+priv fn OptionPlan.count(p: OptionPlan) -> u64 { p.tops.len() - 1 }
+
+/// How many rows end at or above `y`.
+priv fn OptionPlan.ended(p: OptionPlan, y: f64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, p.count())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.tops[mid + 1] <= y { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The rows that show whole, for the model to know what a page is and where it has to scroll.
+priv fn OptionPlan.in_view(p: OptionPlan) -> Option<choices.RowSpan> {
+    // Half a point is no reason to scroll.
+    let first = p.ended(p.at - 0.5)
+    if first < p.count() && p.tops[first] < p.at - 0.5 { first += 1 }
+    let end = p.ended(p.at + p.height + 0.5)
+    if first < end { .Some(choices.RowSpan { first, last: end - 1 }) } else { .None }
+}
+
+/// The rows to draw, the second number not included: those in view and a screenful on each side.
+priv fn options_drawn(p: OptionPlan) -> (u64, u64) {
+    if p.count() <= WHOLE_LIST { return (0, p.count()) }
+    (p.ended(p.at - p.height), std.num.min(p.ended(p.at + 2.0 * p.height) + 1, p.count()))
+}
+
+/// How far to scroll for what the model asks. The room above the first row comes with it.
+priv fn OptionPlan.offset(p: OptionPlan, to: choices.Scroll) -> f64 {
+    let y = match to {
+        .ToTop(row) => if row == 0 { 0.0 } else { p.tops[row] }
+        .ToBottom(row) => (if row + 1 == p.count() { p.extent() } else { p.tops[row + 1] }) - p.height
+    }
+    y.min(p.extent() - p.height).max(0.0)
+}
+
+/// The height of the list with all `items` in it, for a list no higher than `enough` to count.
+priv fn whole_list(items: [choices.Item], sizes: OptionSizes, enough: f64) -> f64 {
+    let y = items.len().to_f64() * sizes.item
+    for i in 0..items.len() {
+        if y >= enough { break }
+        if items[i].group.is_some() && (i == 0 || items[i].group != items[i - 1].group) { y += sizes.header }
+    }
+    y
+}
+
+/// A model with a list of options in it.
+priv trait Listed {
+    fn options(m: Self) -> view choices.OptionList;
+    fn in_view(mut m: Self, rows: Option<choices.RowSpan>);
+    fn scroll(mut m: Self) -> Option<choices.Scroll>;
+}
+impl Listed for choices.Select {
+    fn options(m: Self) -> view choices.OptionList { m.list() }
+    fn in_view(mut m: Self, rows: Option<choices.RowSpan>) { m.set_in_view(rows) }
+    fn scroll(mut m: Self) -> Option<choices.Scroll> { m.take_scroll() }
+}
+impl Listed for choices.Combobox {
+    fn options(m: Self) -> view choices.OptionList { m.list() }
+    fn in_view(mut m: Self, rows: Option<choices.RowSpan>) { m.set_in_view(rows) }
+    fn scroll(mut m: Self) -> Option<choices.Scroll> { m.take_scroll() }
+}
+impl Listed for choices.Palette {
+    fn options(m: Self) -> view choices.OptionList { m.list() }
+    fn in_view(mut m: Self, rows: Option<choices.RowSpan>) { m.set_in_view(rows) }
+    fn scroll(mut m: Self) -> Option<choices.Scroll> { m.take_scroll() }
+}
+
+/// Places the rows of `m` for the list `id` and scrolls to the highlighted one if a key moved it
+/// out of view.
+priv fn plan_options<Msg, M: Listed>(mut v: native.View<Msg>, id: u64, mut m: M, sizes: OptionSizes, room: f64, pad: f64 = 0.0) -> OptionPlan {
+    let p = OptionPlan.new(Listed.options(m).shown().rows, sizes, room, pad, v.mem.scroll(id).y)
+    // Rows come and go with the scrolling, so that has to draw.
+    if p.count() > WHOLE_LIST { let _ = v.scroll_of(id) }
+    Listed.in_view(mut m, p.in_view())
+    if Listed.scroll(mut m) is .Some(s) {
+        let to = layout.Point { y: p.offset(s) }
+        v.ask(.ScrollTo { id, to, smooth: false })
+        // Noted here as well, or the rows there would be missing until the platform answers.
+        v.mem.note(native.Event { id, input: .Scroll(to) })
+        p.at = to.y
+    }
+    move p
+}
+
+/// What the user did to an option's row.
+@derive(Copy) priv enum OptionHit { None, Press(u64), Hover(u64, layout.Point), Leave(u64) }
+
+/// Draws the list as `p` has it. `body` fills the row of an option; it gets the option's index, the
+/// option and whether it is chosen. Where a closure cannot do that, `open_options`, `open_option`,
+/// `close_option` and `close_options` are what this is made of.
+priv fn draw_options<Msg>(
+    mut v: native.View<Msg>, key: str, list: choices.OptionList, p: OptionPlan, label: str, chosen: u64 -> bool,
+    body: (mut native.View<Msg>, u64, move choices.Item, bool) -> (),
+) -> OptionHit {
+    let hit: OptionHit = .None
+    let from = open_options(mut v, key, p, label)
+    let (first, end) = options_drawn(p)
+    for i in first..end {
+        let .Item(n) = list.shown().rows[i] else { draw_break(mut v, list, p, i); continue }
+        let on = chosen(n)
+        let row = open_option(mut v, list, p, i, n, on)
+        body(mut v, n, list.items()[n].clone(), on)
+        close_option(mut v, p, i, n, row, from, mut hit)
+    }
+    close_options(mut v, p)
+    hit
+}
+
+/// Opens the list and leaves the room of the rows above. Returns where it stands in the window.
+priv fn open_options<Msg>(mut v: native.View<Msg>, key: str, p: OptionPlan, label: str) -> layout.Rect {
+    let id = v.open(key, style.new().h(p.height).shrink(0.0).pad_x(p.pad), native.WANTS_SCROLL, native.Access { role: .Listbox, label: label.clone() }, .Scroll(native.ScrollAxes {}))
+    let (first, _end) = options_drawn(p)
+    let _ = v.add("above", .View, style.new().shrink(0.0).h(p.tops[first]))
+    v.bounds_of(id) ?? layout.Rect {}
+}
+
+priv fn close_options<Msg>(mut v: native.View<Msg>, p: OptionPlan) {
+    let (_first, end) = options_drawn(p)
+    let _ = v.add("below", .View, style.new().shrink(0.0).h(p.extent() - p.tops[end]))
+    v.close()
+}
+
+/// Draws row `i` if it is a header or the line between two sections.
+priv fn draw_break<Msg>(mut v: native.View<Msg>, list: choices.OptionList, p: OptionPlan, i: u64) {
+    let c = v.colors()
+    let look = style.new().shrink(0.0).h(p.tops[i + 1] - p.tops[i]).justify(.Center)
+    let key = "row-${list.shown().keys[i]}"
+    if list.shown().rows[i] is .Header(n) {
+        let _ = v.open(key, (move look).pad_x(8.0), 0, native.Access { role: .Heading })
+        v.text("title", list.items()[n].group ?? "", style.new().font_size(12.0).weight(500).color(c.muted_foreground).truncate())
+    } else {
+        let _ = v.open(key, move look, 0, native.Access { hidden: true })
+        let _ = v.add("line", .View, style.new().h(1.0).bg(c.border))
+    }
+    v.close()
+}
+
+/// Opens row `i`, which is that of option `n`, and returns its id.
+priv fn open_option<Msg>(mut v: native.View<Msg>, list: choices.OptionList, p: OptionPlan, i: u64, n: u64, chosen: bool) -> u64 {
+    let item = list.items()[n]
+    let wants = native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_POINTER | (if item.disabled { native.DISABLED } else { 0 })
+    let look = option_look(list.highlighted() == Option.Some(n), !item.disabled, p.tops[i + 1] - p.tops[i], v.env(), v.colors())
+    v.open("row-${list.shown().keys[i]}", move look, wants, native.Access {
+        role: .Option, label: item.title.clone(), selected: if chosen { .Yes } else { .No }, disabled: item.disabled
+    })
+}
+
+/// Closes the row `id` and notes in `hit` what the user did to it.
+priv fn close_option<Msg>(mut v: native.View<Msg>, p: OptionPlan, i: u64, n: u64, id: u64, from: layout.Rect, mut hit: OptionHit) {
+    v.close()
+    match v.take(id) {
+        .Some(.Press { .. }) => hit = .Press(n)
+        // Where the pointer is in the window tells a move of it from rows that scroll under it.
+        .Some(.Pointer(at)) => if at.phase == .Hover && !v.env().touch { hit = .Hover(n, layout.Point { x: from.x + at.at.x, y: from.y + p.tops[i] - p.at + at.at.y }) }
+        .Some(.Hover(on)) => if !on { hit = .Leave(n) }
+        _ => ()
+    }
+}
+
+/// What stands below the list, with a line that keeps it from the rows.
+priv fn under_list(h: f64, c: style.Palette) -> style.Style {
+    let s = style.new().h(h).shrink(0.0)
+    s.box.border.top = .Px(1.0)
+    s.look.border_top = c.border
+    s
+}
+
+/// Children side by side from where reading starts.
+priv fn option_line(env: native.Env) -> style.Style {
+    let s = style.new()
+    s.box.dir = if env.rtl { .RowReverse } else { .Row }
+    s
+}
+
+priv fn option_look(lit: bool, enabled: bool, h: f64, env: native.Env, c: style.Palette) -> style.Style {
+    let s = option_line(env).shrink(0.0).items(.Center).gap(8.0).h(h).pad_x(8.0).rounded(small_radius(c)).font_size(14.0)
+    if lit { s = (move s).bg(c.accent).color(c.accent_foreground) }
+    dimmed(move s, enabled)
+}
+
+/// The usual row of an item: its title, with a tick behind it if it is chosen.
+priv fn option_title<Msg>(mut v: native.View<Msg>, title: str, chosen: bool) {
+    v.text("title", title, style.new().grow(1.0).truncate())
+    if chosen { icon(mut v, "check", icons.CHECK) } else { let _ = v.add("room", .View, style.new().size(16.0, 16.0).shrink(0.0)) }
+}
+
+/// Says that there is nothing to choose from.
+priv fn no_options<Msg>(mut v: native.View<Msg>, text: str) {
+    v.text("empty", text, style.new().pad_y(24.0).pad_x(8.0).font_size(14.0).text_align(.Center).color(v.colors().muted_foreground))
+}
+priv const NO_OPTIONS: f64 = 68.0
+
+/// Makes a list as wide as its widest option, whichever of them the query or the scrolling shows.
+priv fn hold_option_width<Msg>(mut v: native.View<Msg>, items: Vec<choices.Item>) {
+    if choices.widest(items) is .Some(n) {
+        let _ = v.open("widest", option_line(v.env()).gap(8.0).pad_x(8.0).h(0.0).shrink(0.0).clip().font_size(14.0), 0, native.Access { hidden: true })
+        option_title(mut v, items[n].title, false)
+        v.close()
+    }
+}

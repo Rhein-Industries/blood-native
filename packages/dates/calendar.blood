@@ -73,7 +73,8 @@ pub enum CalendarItem {
 pub enum CalendarEvent {
     /// Nothing: the calendar has no use for it here.
     Ignored
-    /// The keyboard moved or other months, years or another view show.
+    /// The keyboard moved, or other months, years or another view show. Also for a key that is the
+    /// calendar's and had nowhere to go.
     Moved
     /// The user started a range. It shows half picked until a pick ends it, and the calendar's value
     /// stays as it was.
@@ -155,10 +156,12 @@ pub struct Calendar {
 
 /// A calendar showing `value`. `today` is [`Zone.today`] or the date of [`local_now`].
 pub fn Calendar.new(today: Date, value: Selection, move options: CalendarOptions) -> Calendar {
-    let first = value.start() ?? options.month ?? today
+    prepare(mut options)
+    let own = value.shaped(options.mode)
+    let first = own.start() ?? options.month ?? today
     Calendar {
         today,
-        value: value.shaped(options.mode),
+        value: own,
         draft: .None,
         picked: .None,
         view: .Days,
@@ -169,6 +172,13 @@ pub fn Calendar.new(today: Date, value: Selection, move options: CalendarOptions
         pick_cursor: .None,
         reach: .None,
         options,
+    }
+}
+
+/// Sorts the dates that cannot be picked, for [`Calendar.is_disabled`].
+priv fn prepare(mut options: CalendarOptions) {
+    if options.disabled is .Some(matcher) {
+        options.disabled = .Some(sort_dates(matcher))
     }
 }
 
@@ -208,6 +218,7 @@ pub fn Calendar.options(c: Calendar) -> CalendarOptions {
 pub fn Calendar.set_options(mut c: Calendar, move options: CalendarOptions) {
     let held = c.focus == .Days && c.cursor is .Some(day) && c.is_shown(day)
     c.options = options
+    prepare(mut c.options)
     if c.value.mode() != c.options.mode {
         c.set_value(c.value.clone())
     }
@@ -272,22 +283,32 @@ pub fn Calendar.cell(c: Calendar, index: u64, date: Date) -> DayCell {
         range: Span {},
         preview: Span {},
     }
-    match c.shown() {
+    if c.half_start() is .Some(start) {
+        cell.selected = date == start
+        // A pick before the start starts again: no range to show.
+        if c.reach is .Some(reach) && reach >= start {
+            cell.preview = span_of(date, start, reach)
+        }
+        return cell
+    }
+    match c.value {
+        .Single(picked) => cell.selected = picked == .Some(date),
         .Range(.Some(start), .Some(end)) => {
             cell.range = span_of(date, start, end)
             cell.selected = date >= start && date <= end
         },
-        .Range(.Some(start), .None) => {
-            cell.selected = date == start
-            // A pick before the start starts again: no range to show.
-            if c.reach is .Some(reach) && reach >= start {
-                cell.preview = span_of(date, start, reach)
-            }
-        },
         .Range(_, _) => {},
-        shown => cell.selected = shown.is_active(date),
+        .Multiple(dates) => cell.selected = has_date(dates, date),
     }
     cell
+}
+
+/// The start of a range that waits for its end.
+priv fn Calendar.half_start(c: Calendar) -> Option<Date> {
+    if c.draft is .Some(half) {
+        return half.start()
+    }
+    if c.value is .Range(.Some(start), .None) { .Some(start) } else { .None }
 }
 
 priv fn span_of(date: Date, start: Date, end: Date) -> Span {
@@ -296,7 +317,7 @@ priv fn span_of(date: Date, start: Date, end: Date) -> Span {
 
 /// Whether `date` cannot be picked.
 pub fn Calendar.is_disabled(c: Calendar, date: Date) -> bool {
-    if c.options.disabled is .Some(matcher) { matcher.matches(date) } else { false }
+    if c.options.disabled is .Some(matcher) { has_match(matcher, date, true) } else { false }
 }
 
 /// The items of the open month or year view, in rows of [`MONTHS_PER_ROW`] or
@@ -416,7 +437,7 @@ pub fn Calendar.hover(mut c: Calendar, date: Date) -> bool {
         return false
     }
     c.reach = .Some(date)
-    is_half(c.shown())
+    c.half_start() is .Some(_)
 }
 
 /// Gives the keyboard to the days, or to the open view's months or years, on the item Tab reaches.
@@ -443,6 +464,9 @@ pub fn Calendar.focus_item(mut c: Calendar, item: CalendarItem) -> bool {
             true
         },
         (.Month(month), .Months) => {
+            if month < 1 || month > 12 {
+                return false
+            }
             c.focus = .Picks
             c.pick_cursor = .Some(month.to_i64())
             true
@@ -482,7 +506,8 @@ pub fn Calendar.focused(c: Calendar) -> Option<CalendarItem> {
 /// Among the days the arrows move a day or a week, Home and End go to the week's ends, Page Up and Page
 /// Down move a month and with Shift a year, Enter and Space pick. Disabled days are passed over. Among
 /// months and years the arrows move by one or by a row, Home and End go to the row's ends, Page Up and
-/// Page Down move a page of years, Enter and Space choose and give the keyboard to the days.
+/// Page Down move a page of years (among months they do nothing), Enter and Space choose and give the
+/// keyboard to the days.
 pub fn Calendar.key(mut c: Calendar, press: Press) -> CalendarEvent {
     if press.modified || c.focus == .Elsewhere {
         return .Ignored
@@ -558,6 +583,7 @@ priv fn Calendar.pick_key(mut c: Calendar, press: Press) -> CalendarEvent {
         .End => c.pick_row(from).1,
         .PageUp if years => clamp_i64(from - YEARS_PER_PAGE.to_i64(), first, end - 1),
         .PageDown if years => clamp_i64(from + YEARS_PER_PAGE.to_i64(), first, end - 1),
+        .PageUp | .PageDown => return .Moved,
         _ => return .Ignored,
     }
     if to < first || to >= end {
@@ -589,6 +615,9 @@ priv fn Calendar.choose(mut c: Calendar, value: i64) -> CalendarEvent {
     let year = c.page.year.to_i64()
     let month = c.page.month.to_i64()
     if c.view == .Months {
+        if value < 1 || value > 12 {
+            return .Ignored
+        }
         month = value
     } else {
         let (start, end) = c.years()
@@ -616,7 +645,7 @@ priv fn Calendar.stop(c: Calendar) -> Date {
         return day
     }
     let day = c.page
-    if c.shown().start() is .Some(start) && c.is_shown(start) {
+    if c.first_selected() is .Some(start) && c.is_shown(start) {
         day = start
     } else if c.is_shown(c.today) {
         day = c.today
@@ -635,6 +664,25 @@ priv fn Calendar.stop(c: Calendar) -> Date {
         }
     }
     day
+}
+
+/// The selected day the keyboard starts from: of several the first one from the shown months on.
+priv fn Calendar.first_selected(c: Calendar) -> Option<Date> {
+    if c.draft is .Some(half) {
+        return half.start()
+    }
+    let .Multiple(dates) = c.value else { return c.value.start() }
+    let low: u64 = 0
+    let high = dates.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if dates[middle] < c.page {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low < dates.len() { .Some(dates[low]) } else { .None }
 }
 
 /// The month or the year Tab reaches: the keyboard's, else the shown one, else the page's first year.
@@ -680,7 +728,7 @@ priv fn Calendar.years(c: Calendar) -> (i64, i64) {
     if c.options.years is .Some(range) && range.start < range.end {
         return (range.start.to_i64(), range.end.to_i64())
     }
-    let year = c.today.year.to_i64()
+    let year = clamp_i64(c.today.year.to_i64(), std.i32.MIN.to_i64() + 50, std.i32.MAX.to_i64() - 50)
     (year - 50, year + 50)
 }
 

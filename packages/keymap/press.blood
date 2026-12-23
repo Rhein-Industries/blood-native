@@ -53,7 +53,8 @@ pub enum KeyStep {
 /// list.
 ///
 /// Of `focus`, `editing`, `multiline` and `control` are used; the window is the caller's, which has
-/// one [[PendingKeys]] for each.
+/// one [[PendingKeys]] for each. Do not press a key that an input method is composing, nor one that a
+/// password field keeps ([[secure_field_keeps]]).
 pub fn Keymap.press(map: Keymap, mut pending: PendingKeys, stroke: Keystroke, chain: [KeyContext], focus: KeyFocus, now_ms: u64, repeat: bool = false) -> Vec<KeyStep> {
     let steps: Vec<KeyStep> = []
     if repeat {
@@ -84,7 +85,9 @@ pub fn Keymap.press(map: Keymap, mut pending: PendingKeys, stroke: Keystroke, ch
             .Begins { runs_too } => {
                 steps.push(.Hold)
                 if !repeat {
-                    pending.deadline_ms = now_ms + (if runs_too { map.short_wait_ms } else { map.long_wait_ms })
+                    // A wait of `u64.MAX` never ends.
+                    let wait = if runs_too { map.short_wait_ms } else { map.long_wait_ms }
+                    pending.deadline_ms = std.u64.saturating_add(now_ms, wait)
                     pending.strokes = strokes.clone()
                 }
                 return steps
@@ -137,23 +140,37 @@ priv enum Look {
 
 priv fn Keymap.look(map: Keymap, strokes: [Keystroke], chain: [KeyContext], focus: KeyFocus) -> Look {
     let runs = map.runs_now(strokes, chain, focus)
-    for binding in map.bindings {
+    // The binding that decides about each chord that begins with these keystrokes.
+    let longer: Map<Chord, Place> = Map.new()
+    let reach = focus.reach(strokes[0], chain.len)
+    for index in 0..map.bindings.len() {
+        let binding: view ActionBinding = map.bindings[index]
         if binding.chord.strokes.len() <= strokes.len || !binding.chord.starts_with(strokes) { continue }
-        let whole = binding.chord.strokes.view_of()
-        let .Some(chord) = map.runs_now(whole, chain, focus) else { continue }
-        if runs is .Some(short) && decides_over(short, chord) { continue }
+        let .Some(depth) = depth_of(binding, chain) else { continue }
+        if depth >= reach { continue }
+        let place = Place { depth, index }
+        let better = if longer.get_view(binding.chord) is .Some(found) { decides_over(place, found) } else { true }
+        if better { longer.insert(binding.chord.clone(), place) }
+    }
+    for place in longer.values_view() {
+        if map.bindings[place.index].action is .None { continue }
+        if runs is .Some(short) && decides_over(short, place) { continue }
         return .Begins { runs_too: runs is .Some(_) }
     }
     if runs is .Some(place) { .Runs { index: place.index } } else { .Nothing }
 }
 
+/// The depth in a focus chain of `length` contexts from which on keys that begin with `first` reach
+/// no binding: the view with the focus keeps them. The root is at the depth `length`.
+priv fn KeyFocus.reach(focus: KeyFocus, first: Keystroke, length: u64) -> u64 {
+    let own = focus.editing && first.edits_field(focus.multiline) || focus.control && !focus.editing && first.presses_control()
+    if own { return if length == 0 { 0 } else { 1 } }
+    if focus.editing && first.edits_text() { length } else { length + 1 }
+}
+
 /// The binding that these keystrokes run now, if one does: the one that decides, unless it unbinds
 /// them, among those the view with the focus leaves them to.
 priv fn Keymap.runs_now(map: Keymap, strokes: [Keystroke], chain: [KeyContext], focus: KeyFocus) -> Option<Place> {
-    let first = strokes[0]
-    let own = focus.editing && first.edits_field(focus.multiline) || focus.control && !focus.editing && first.presses_control()
-    // Contexts are asked up to this depth; the root's is the chain's length.
-    let reach = if own { 1 } else if focus.editing && first.edits_text() { chain.len } else { chain.len + 1 }
-    let .Some(place) = deciding(map, strokes, chain, if own && chain.len == 0 { 0 } else { reach }) else { return .None }
+    let .Some(place) = deciding(map, strokes, chain, focus.reach(strokes[0], chain.len)) else { return .None }
     if map.bindings[place.index].action is .None { .None } else { .Some(place) }
 }

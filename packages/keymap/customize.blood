@@ -25,9 +25,10 @@ pub struct KeyConflict {
 /// What the keymap binds, for a settings page: each binding with an action that no later one of the
 /// same keys and context has replaced or unbound.
 pub fn Keymap.active_bindings(map: Keymap) -> Vec<ActionBinding> {
+    let newest = newest_of_each(map)
     let found: Vec<ActionBinding> = []
     for i in 0..map.bindings.len() {
-        if is_active(map, i) { found.push(map.bindings[i].clone()) }
+        if newest[i] && map.bindings[i].action is .Some(_) { found.push(map.bindings[i].clone()) }
     }
     found
 }
@@ -40,30 +41,33 @@ priv fn has_chord(binding: ActionBinding, chord: Option<Chord>) -> bool {
     if chord is .Some(keys) { binding.chord == keys } else { false }
 }
 
-priv fn is_active(map: Keymap, index: u64) -> bool {
-    let binding: view ActionBinding = map.bindings[index]
-    if binding.action is .None { return false }
-    last_of(map, binding.chord, binding.context) is .Some(last) && last == index
-}
+/// What one binding replaces another by.
+@derive(Eq, Hash)
+priv struct BoundAt { chord: Chord, context: Option<Predicate> }
 
-/// The last binding of the chord for exactly this context.
-priv fn last_of(map: Keymap, chord: Chord, context: Option<Predicate>) -> Option<u64> {
+/// Whether each binding of the keymap is the last of its keys for exactly its context.
+priv fn newest_of_each(map: Keymap) -> Vec<bool> {
+    let newest: Vec<bool> = Vec.filled(map.bindings.len(), false)
+    let later: Set<BoundAt> = Set.new()
     let at = map.bindings.len()
     while at > 0 {
         at -= 1
-        if map.bindings[at].chord == chord && map.bindings[at].context == context { return .Some(at) }
+        let binding: view ActionBinding = map.bindings[at]
+        newest[at] = later.insert(BoundAt { chord: binding.chord.clone(), context: binding.context.clone() })
     }
-    .None
+    newest
 }
 
 /// What `chord` would meet with if `action` had it in `context`: a settings page says so before it
 /// calls [[Keymap.rebind]]. Those of the same context come first.
 pub fn Keymap.conflicts(map: Keymap, chord: Chord, action: Action, context: Option<str> = .None) -> Vec<KeyConflict> fails { Error } {
     let applies = read_context(context)?
+    let newest = newest_of_each(map)
     let same: Vec<KeyConflict> = []
     let others: Vec<KeyConflict> = []
     for i in 0..map.bindings.len() {
-        let binding = map.bindings[i].clone()
+        let binding: view ActionBinding = map.bindings[i]
+        if !newest[i] || binding.action is .None || runs_action(binding, action) { continue }
         let clash: Clash = if binding.chord == chord {
             .Same
         } else if binding.chord.starts_with(chord.strokes.view_of()) {
@@ -73,11 +77,10 @@ pub fn Keymap.conflicts(map: Keymap, chord: Chord, action: Action, context: Opti
         } else {
             continue
         }
-        if !is_active(map, i) || runs_action(binding, action) { continue }
-        let conflict = KeyConflict { clash, same_context: binding.context == applies, binding }
+        let conflict = KeyConflict { clash, same_context: binding.context == applies, binding: map.bindings[i].clone() }
         if conflict.same_context { same.push(conflict) } else { others.push(conflict) }
     }
-    for conflict in others { same.push(conflict.clone()) }
+    same.append_move(others)
     same
 }
 
@@ -85,10 +88,16 @@ pub fn Keymap.conflicts(map: Keymap, chord: Chord, action: Action, context: Opti
 /// platform's too, no longer run it. What had the chord in that context loses it. Without a chord
 /// the action has no keys there.
 ///
-/// Fails when the system keeps one of the keystrokes for itself ([[Keystroke.reserved]]).
+/// Fails when the system keeps one of the keystrokes for itself ([[Keystroke.reserved]]), and when
+/// [[Keymap.user_json]] could not write the action or the keys: a chord without keystrokes, or one
+/// that no text names.
 pub fn Keymap.rebind(mut map: Keymap, action: Action, chord: Option<Chord>, context: Option<str> = .None) fails { Error } {
-    if chord is .Some(keys) && keys.reserved(map.os) is .Some(why) {
-        fail Error { message: "\"$keys\" cannot be bound: $why" }
+    check_action_name(action.name)?
+    if chord is .Some(keys) {
+        if keys.reserved(map.os) is .Some(why) { fail Error { message: "\"$keys\" cannot be bound: $why" } }
+        if parse_chord("$keys", map.apple)? != keys {
+            fail Error { message: "\"$keys\" cannot be bound: no text names these keys" }
+        }
     }
     let applies = read_context(context)?
     // The user's earlier choices for the action, or for the chord, are over.
@@ -133,14 +142,17 @@ pub fn Keymap.reset(mut map: Keymap, action: Action, context: Option<str> = .Non
 pub fn Keymap.reset_all(mut map: Keymap) { map.bindings.retain(|binding| binding.origin != .User) }
 
 /// The user's bindings as a table that [[Keymap.load_json]] reads, for the app to save. Keys are
-/// written as this platform's: `ctrl` or `cmd`, and not `mod`.
+/// written as this platform's: `ctrl` or `cmd`, and not `mod`. One that a later one of the same keys
+/// and context replaces is left out.
 pub fn Keymap.user_json(map: Keymap) -> str {
     let sections: Vec<std.json.Value> = []
     let bindings = std.json.object()
     let context: Option<Predicate> = .None
     let any = false
-    for binding in map.bindings {
-        if binding.origin != .User { continue }
+    let newest = newest_of_each(map)
+    for i in 0..map.bindings.len() {
+        let binding: view ActionBinding = map.bindings[i]
+        if binding.origin != .User || !newest[i] { continue }
         if any && binding.context != context {
             sections.push(section_json(context, bindings.finish()))
             bindings = std.json.object()

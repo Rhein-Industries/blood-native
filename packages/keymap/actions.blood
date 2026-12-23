@@ -13,6 +13,11 @@ pub struct Action {
 /// The action `name`: a namespace and a name joined by `::`, both of ASCII letters, digits and `_`,
 /// the name with a capital first. `null` arguments are none.
 pub fn Action.new(name: str, move args: std.json.Value = .Null) -> Action fails { Error } {
+    check_action_name(name)?
+    Action { name: name.clone(), args: if args.is_null() { .None } else { .Some(args) } }
+}
+
+priv fn check_action_name(name: str) fails { Error } {
     let colons = name.find("::") ?? name.len
     let namespace_ok = colons > 0 && name.skip_bytes(0, is_name_byte) == colons
     let start = colons + 2
@@ -22,7 +27,6 @@ pub fn Action.new(name: str, move args: std.json.Value = .Null) -> Action fails 
             message: "${std.text.fmt_quoted(name)} is not an action name: write it as namespace::Name, such as \"editor::Rename\"",
         }
     }
-    Action { name: name.clone(), args: if args.is_null() { .None } else { .Some(args) } }
 }
 
 priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
@@ -73,24 +77,27 @@ pub fn Keymap.empty(os: Os, apple_keyboard: bool = false) -> Keymap {
 
 /// Binds the keys of `keys` (`"mod+k"`, `"mod+k mod+s"`) to `action`, or unbinds them. `context` is
 /// a predicate (`"Editor && !read_only"`); without one the binding is the root's. Keys that the
-/// system keeps can be bound, and never come: [[Chord.reserved]] tells.
+/// system keeps can be bound, and never come: [[Chord.reserved]] tells. To load many, use
+/// [[Keymap.load_json]].
 pub fn Keymap.bind(mut map: Keymap, keys: str, move action: Option<Action>, context: Option<str> = .None, origin: Origin = .App) fails { Error } {
+    if action is .Some(runs) { check_action_name(runs.name)? }
     let chord = parse_chord(keys, map.apple)?
-    add_binding(mut map, ActionBinding { chord, context: read_context(context)?, action, origin })
+    add_bindings(mut map, [ActionBinding { chord, context: read_context(context)?, action, origin }], origin)
 }
 
 priv fn read_context(context: Option<str>) -> Option<Predicate> fails { Error } {
     if context is .Some(text) { .Some(Predicate.parse(text)?) } else { .None }
 }
 
-/// Puts the binding over those of its origin and the lesser ones.
-priv fn add_binding(mut map: Keymap, move binding: ActionBinding) {
-    map.bindings.push(binding)
-    let at = map.bindings.len() - 1
-    while at > 0 && rank(map.bindings[at - 1].origin) > rank(map.bindings[at].origin) {
-        map.bindings.swap(at - 1, at)
-        at -= 1
-    }
+/// Puts the bindings, all of `origin`, over those of that origin and the lesser ones.
+priv fn add_bindings(mut map: Keymap, move added: Vec<ActionBinding>, origin: Origin) {
+    let below = map.bindings.len()
+    while below > 0 && rank(map.bindings[below - 1].origin) > rank(origin) { below -= 1 }
+    let before = map.bindings.len()
+    let end = before + added.len()
+    map.bindings.append_move(added)
+    let all: [ActionBinding] = map.bindings.view_of_mut()
+    all.rotate(below, before, end)
 }
 
 priv fn rank(origin: Origin) -> u64 { match origin { .Platform => 0, .App => 1, .User => 2 } }
@@ -120,7 +127,7 @@ pub fn Keymap.load_json(mut map: Keymap, text: str, origin: Origin = .App) fails
     }
     let added: Vec<ActionBinding> = []
     for i in 0..sections.len() { read_section(sections[i], map.apple, origin, mut added)? }
-    for binding in added { add_binding(mut map, binding.clone()) }
+    add_bindings(mut map, added, origin)
 }
 
 priv fn read_section(section: std.json.Value, apple: bool, origin: Origin, mut added: Vec<ActionBinding>) fails { Error } {
@@ -204,23 +211,44 @@ pub fn Keymap.resolve_chord(map: Keymap, strokes: [Keystroke], chain: [KeyContex
 /// The keys that run `action` with this focus chain, in the order they were bound: what a menu or a
 /// hint shows. Keys that never get to it, since a part of them runs something first, are left out.
 pub fn Keymap.chords_for(map: Keymap, action: str, chain: [KeyContext]) -> Vec<Chord> {
-    let found: Vec<Chord> = []
+    // What decides about the chords that some binding gives the action, and about what they begin with.
+    let places: Map<Chord, Option<Place>> = Map.new()
     for binding in map.bindings {
+        let .Some(runs) = binding.action else { continue }
+        if runs.name != action { continue }
         let strokes = binding.chord.strokes.view_of()
-        if found.contains(binding.chord) { continue }
-        let .Some(place) = deciding(map, strokes, chain) else { continue }
+        for length in 1..strokes.len + 1 { places.insert(Chord { strokes: strokes[0..length].to_vec() }, .None) }
+    }
+    if places.is_empty() { return [] }
+    for index in 0..map.bindings.len() {
+        let binding: view ActionBinding = map.bindings[index]
+        let .Some(known) = places.get_view(binding.chord) else { continue }
+        let .Some(depth) = depth_of(binding, chain) else { continue }
+        let place = Place { depth, index }
+        let better = if known is .Some(found) { decides_over(place, found) } else { true }
+        if better { places.insert(binding.chord.clone(), .Some(place)) }
+    }
+    let found: Vec<Chord> = []
+    let looked_at: Set<Chord> = Set.new()
+    for binding in map.bindings {
+        let .Some(known) = places.get_view(binding.chord) else { continue }
+        let .Some(place) = known else { continue }
+        if !looked_at.insert(binding.chord.clone()) { continue }
         let .Some(runs) = map.bindings[place.index].action else { continue }
-        if runs.name == action && !runs_early(map, strokes, place, chain) { found.push(binding.chord.clone()) }
+        if runs.name == action && !runs_early(map, binding.chord, place, places) { found.push(binding.chord.clone()) }
     }
     found
 }
 
-/// Whether the first of these keystrokes run something that decides over the binding at `place`, so
-/// that the last are never waited for.
-priv fn runs_early(map: Keymap, strokes: [Keystroke], place: Place, chain: [KeyContext]) -> bool {
-    for length in 1..strokes.len {
-        if deciding(map, strokes[0..length], chain) is .Some(shorter) && decides_over(shorter, place)
-            && map.bindings[shorter.index].action is .Some(_) { return true }
+/// Whether the first keystrokes of `chord` run something that decides over the binding at `place`, so
+/// that the last are never waited for. `places` has what decides about them.
+priv fn runs_early(map: Keymap, chord: Chord, place: Place, places: Map<Chord, Option<Place>>) -> bool {
+    for length in 1..chord.strokes.len() {
+        let start = Chord { strokes: chord.strokes.view_of()[0..length].to_vec() }
+        let .Some(known) = places.get_view(start) else { continue }
+        if known is .Some(shorter) && decides_over(shorter, place) && map.bindings[shorter.index].action is .Some(_) {
+            return true
+        }
     }
     false
 }
@@ -234,8 +262,9 @@ pub fn Keymap.label_for(map: Keymap, action: str, chain: [KeyContext]) -> Option
 /// Every chord the keymap mentions, once each, in the order they were bound.
 pub fn Keymap.chords(map: Keymap) -> Vec<Chord> {
     let found: Vec<Chord> = []
+    let known: Set<Chord> = Set.new()
     for binding in map.bindings {
-        if !found.contains(binding.chord) { found.push(binding.chord.clone()) }
+        if known.insert(binding.chord.clone()) { found.push(binding.chord.clone()) }
     }
     found
 }

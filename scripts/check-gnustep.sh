@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the widget checks against native/host/appkit.m on Linux, with GNUstep standing in for
+# Runs the widget checks against desktop/host/appkit.m on Linux, with GNUstep standing in for
 # AppKit. It covers creating, moving, updating and removing widgets and their events. It does not
 # cover sizing, and it is no substitute for scripts/check.sh on a Mac.
 # Needs: clang, gobjc, libgnustep-gui-dev, gnustep-back, xvfb.

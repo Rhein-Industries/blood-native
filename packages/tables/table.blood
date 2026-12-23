@@ -1,0 +1,558 @@
+// Ported from nsh crates/nsh-base/src/data_table/{controller,mod}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace tables
+
+/// How a table behaves. The defaults select rows and columns, not cells.
+@derive(Eq, Show)
+pub struct Options {
+    pub row_height: f64 = 32.0,
+    /// The height of the titles, and of each level of groups; the rows' when it isn't given.
+    pub header_height: Option<f64> = .None,
+    /// How many rows the table has when it only holds some of them.
+    pub row_count: Option<u64> = .None,
+    /// The number of the first row the table holds: the rows before it are counted, not held.
+    pub data_start: u64 = 0,
+    pub rows_selectable: bool = true,
+    pub columns_selectable: bool = true,
+    pub cells_selectable: bool = false,
+    /// Whether a drag, Shift with a press, and Shift with a key select a range of cells. It needs
+    /// `cells_selectable`.
+    pub ranges_selectable: bool = false,
+    /// Whether a press with Shift or the platform's modifier selects. Off, the app reads them from
+    /// the press.
+    pub select_on_modifier_press: bool = true,
+    /// Whether a key past an end goes around to the other.
+    pub wrap: bool = true,
+    /// Whether a column of row numbers leads the table; when cells select, if it isn't given.
+    pub row_numbers: Option<bool> = .None,
+    /// Whether every other row has its own look.
+    pub stripe: bool = false,
+    pub resizable: bool = true,
+    pub movable: bool = true,
+    /// Whether a sort button adds its column to the sorts instead of replacing them. Shift with
+    /// the button does so either way.
+    pub many_sorts: bool = false,
+    /// Rows are on their way: no more are asked for, and an empty table doesn't say it is empty.
+    pub loading: bool = false,
+    pub has_more: bool = false,
+    /// How many rows before the end more are asked for.
+    pub load_more_threshold: u64 = 20,
+    /// Whether the platform's modifier is Command, as on Apple's systems, and not Control.
+    pub apple: bool = false,
+}
+
+/// The modifier keys that are down.
+@derive(Copy, Eq, Show)
+pub struct Mods {
+    pub shift: bool = false,
+    pub control: bool = false,
+    pub alt: bool = false,
+    /// Command, or the Windows key.
+    pub platform: bool = false,
+}
+
+/// A cell, a row (no column) or a column (no row).
+@derive(Copy, Eq, Show)
+pub struct Target {
+    pub row: Option<u64> = .None,
+    pub column: Option<u64> = .None,
+}
+
+/// What changed in a table. Every function that can change one returns these, in order, also for
+/// what the app asked for itself. Columns are named by their index in the app's list.
+@derive(Eq, Show)
+pub enum Change {
+    Selected(Selection),
+    /// A press on a row, whether or not it selected something. The column is missing on a row's
+    /// number. `clicks` is 0 for a press that isn't a pointer's, such as a screen reader's.
+    RowPressed { row: u64, column: Option<u64>, clicks: u64, mods: Mods },
+    ColumnPressed { column: u64, clicks: u64, mods: Mods },
+    DoublePressed(Target),
+    /// Enter on the selected row.
+    RowActivated(u64),
+    /// Open a context menu for the target, at this point of the table's view.
+    MenuAsked { target: Target, x: f64, y: f64 },
+    /// Sort the rows by these and give them again: `Rows.order` and `Rows.pick` do it.
+    Sorted(Vec<Sort>),
+    ColumnResized { key: str, width: f64 },
+    /// A column moved from one place to another. `order` has every key, hidden columns too.
+    ColumnMoved { key: str, from: u64, to: u64, order: Vec<str> },
+    /// The content offset.
+    Scrolled { x: f64, y: f64 },
+    /// The rows in view.
+    RowsShown(Span),
+    /// The places of the scrolling columns in view.
+    ColumnsShown(Span),
+    /// The rows in view come near the end of those there are.
+    LoadMore,
+    /// Put this text on the clipboard.
+    Copied(str),
+    /// Fit this column: call `Table.fit_column` with a way to measure text.
+    FitAsked(u64),
+    /// Escape with nothing selected: take the focus away from the table.
+    Left,
+    /// A cell shows a field for its text.
+    EditStarted(Cell),
+    /// The field closed. The table's rows have the new value already.
+    Edited { cell: Cell, key: str, before: Value, after: Value },
+    /// The field closed and nothing changed.
+    EditEnded(Cell),
+}
+
+/// A data table: what it shows, what is selected, and where it is scrolled to.
+///
+/// It draws nothing and knows no window. Give it columns, rows and a size, pass it the pointer and
+/// the keys, act on the changes it returns, and draw what its frames and values say. Points are
+/// in the table's view: 0, 0 is its left top corner, over the titles.
+pub struct Table {
+    priv defs: Vec<Column> = [],
+    priv columns: Columns = Columns {},
+    priv groups: Vec<Vec<Group>> = [],
+    priv rows: Rows = Rows {},
+    priv options: Options = Options {},
+    priv view: layout.Size = layout.Size {},
+    /// The content offsets: exact, whatever the number of rows.
+    priv x: f64 = 0.0,
+    priv y: f64 = 0.0,
+    /// How wide a digit is, for the row numbers.
+    priv digit: f64 = 8.0,
+    priv selection: Selection = .None,
+    priv mark: Option<Target> = .None,
+    priv sorts: Vec<Sort> = [],
+    priv drag: Drag = .None,
+    priv streak: Option<Streak> = .None,
+    priv tap: Option<HandleTap> = .None,
+    priv edit: Option<Edit> = .None,
+    priv told: Told = Told {},
+}
+
+/// What the app was told last, so it hears each thing once.
+priv struct Told {
+    priv x: f64 = 0.0,
+    priv y: f64 = 0.0,
+    priv rows: Option<Span> = .None,
+    priv columns: Option<Span> = .None,
+    priv load_more: Option<u64> = .None,
+}
+
+pub fn Table.new(move columns: Vec<Column>, options: Options) -> Table {
+    let made = Columns.new([spec_of(c) for c in columns])
+    Table { defs: move columns, columns: move made, options: options.clone() }
+}
+
+pub fn Table.options(table: Table) -> Options {
+    table.options.clone()
+}
+
+/// The app's columns, by index.
+pub fn Table.defs(table: Table) -> Vec<Column> {
+    table.defs.clone()
+}
+
+/// The places and widths of the columns.
+pub fn Table.columns(table: Table) -> view Columns {
+    table.columns
+}
+
+/// The rows the table holds.
+pub fn Table.rows(table: Table) -> view Rows {
+    table.rows
+}
+
+pub fn Table.selection(table: Table) -> Selection {
+    table.selection
+}
+
+pub fn Table.sorts(table: Table) -> Vec<Sort> {
+    table.sorts.clone()
+}
+
+/// What the open context menu is for.
+pub fn Table.menu_target(table: Table) -> Option<Target> {
+    table.mark
+}
+
+/// How many rows there are, held or not.
+pub fn Table.row_count(table: Table) -> u64 {
+    table.options.row_count ?? (table.options.data_start + table.rows.count)
+}
+
+/// The index of the column with this key.
+pub fn Table.column_index(table: Table, key: str) -> Option<u64> {
+    table.defs.find_index { c => c.key == key }
+}
+
+/// What the table selects.
+pub fn Table.selectable(table: Table) -> Selectable {
+    Selectable {
+        rows: table.options.rows_selectable,
+        columns: table.options.columns_selectable,
+        cells: table.options.cells_selectable,
+    }
+}
+
+/// Whether the column of row numbers shows.
+pub fn Table.row_numbers_show(table: Table) -> bool {
+    table.options.row_numbers ?? table.options.cells_selectable
+}
+
+/// Whether the table has nothing to show and isn't loading: the app shows its empty state.
+pub fn Table.is_empty(table: Table) -> bool {
+    table.row_count() == 0 && !table.options.loading
+}
+
+/// What a cell holds; `.Empty` in a row the table doesn't hold.
+pub fn Table.value(table: Table, cell: Cell) -> Value {
+    if held(table, cell) is .Some(value) { value.to_owned() } else { .Empty }
+}
+
+/// The text a cell shows, on one line.
+pub fn Table.cell_text(table: Table, cell: Cell) -> str {
+    single_line(table.value(cell).text())
+}
+
+/// The title of a column, on one line.
+pub fn Table.title(table: Table, column: u64) -> str {
+    if column < table.defs.len() { single_line(table.defs[column].label()) } else { "" }
+}
+
+/// A hash of everything a row holds, 0 for a row the table doesn't hold.
+pub fn Table.row_hash(table: Table, row: u64) -> u64 {
+    let first = table.options.data_start
+    if row >= first && row - first < table.rows.count { table.rows.row_hash(row - first) } else { 0 }
+}
+
+/// The value of a cell in a row the table holds.
+priv fn held(table: Table, cell: Cell) -> Option<view Value> {
+    let first = table.options.data_start
+    if cell.row < first || cell.row - first >= table.rows.count || cell.column >= table.defs.len() {
+        return .None
+    }
+    value_at(table.rows, cell.row - first, table.defs[cell.column].key, cell.column)
+}
+
+/// Gives the table its size.
+pub fn Table.resize(mut table: Table, size: layout.Size) -> Vec<Change> {
+    table.view = layout.Size { w: at_least(size.w, 0.0), h: at_least(size.h, 0.0) }
+    let changes: Vec<Change> = []
+    refresh(mut table, mut changes)
+    changes
+}
+
+/// Gives the table other rows. The scroll offset stays, also between two rows, and a selection of
+/// a row that is gone goes.
+pub fn Table.set_rows(mut table: Table, move rows: Rows) -> Vec<Change> {
+    table.rows = move rows
+    let changes: Vec<Change> = []
+    keep_valid(mut table, mut changes)
+    refresh(mut table, mut changes)
+    changes
+}
+
+pub fn Table.set_options(mut table: Table, options: Options) -> Vec<Change> {
+    table.options = options.clone()
+    let changes: Vec<Change> = []
+    keep_valid(mut table, mut changes)
+    refresh(mut table, mut changes)
+    changes
+}
+
+/// Gives the table labels over its columns, the lowest level first: it stands on the titles.
+pub fn Table.set_groups(mut table: Table, move levels: Vec<Vec<Group>>) -> Vec<Change> {
+    table.groups = move levels
+    let changes: Vec<Change> = []
+    refresh(mut table, mut changes)
+    changes
+}
+
+/// Gives the table other columns. A column is known by its key: it keeps its width, its selection
+/// and the context menu that is open for it. Drags in progress end.
+///
+/// The same columns again change nothing, so an app may give them every time it draws.
+pub fn Table.set_columns(mut table: Table, move columns: Vec<Column>) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    if columns == table.defs {
+        return changes
+    }
+    let before: Map<str, u64> = Map.new()
+    for i in 0..table.defs.len() {
+        before.insert(table.defs[i].key.clone(), i)
+    }
+    let after: Map<str, u64> = Map.new()
+    for i in 0..columns.len() {
+        after.insert(columns[i].key.clone(), i)
+    }
+    let old_of: Vec<Option<u64>> = [before.lookup(c.key) for c in columns]
+    let new_of: Vec<Option<u64>> = [after.lookup(c.key) for c in table.defs]
+    table.columns = table.columns.updated([spec_of(c) for c in columns], old_of)
+    table.defs = move columns
+    table.drag = .None
+    table.tap = .None
+    let moved = remapped(table.selection, new_of)
+    if moved != table.selection {
+        table.selection = moved
+        changes.push(.Selected(moved))
+    }
+    if table.mark is .Some(target) && target.column is .Some(old) {
+        let kept = new_index(new_of, old)
+        table.mark = if kept is .Some(i) && table.columns.place_of(i) is .Some(_) {
+            .Some(Target { column: .Some(i), ..target })
+        } else {
+            .None
+        }
+    }
+    if std.mem.take(mut table.edit) is .Some(edit) {
+        if new_cell(new_of, edit.cell) is .Some(cell) {
+            table.edit = .Some(Edit { cell, text: edit.text.clone(), select_all: edit.select_all })
+        } else {
+            changes.push(.EditEnded(edit.cell))
+        }
+    }
+    keep_valid(mut table, mut changes)
+    refresh(mut table, mut changes)
+    changes
+}
+
+priv fn new_index(new_of: Vec<Option<u64>>, old: u64) -> Option<u64> {
+    if old < new_of.len() { new_of[old] } else { .None }
+}
+
+/// The selection of the same columns at their new indexes.
+priv fn remapped(selection: Selection, new_of: Vec<Option<u64>>) -> Selection {
+    match selection {
+        .None | .Row(_) => selection,
+        .Column(old) => if new_index(new_of, old) is .Some(i) { .Column(i) } else { .None },
+        .Cell(cell) => if new_cell(new_of, cell) is .Some(to) { .Cell(to) } else { .None },
+        .Range(range) => {
+            if new_cell(new_of, range.start) is .Some(start) && new_cell(new_of, range.end) is .Some(end) {
+                let active: Option<Cell> = if range.active is .Some(cell) { new_cell(new_of, cell) } else { .None }
+                .Range(CellRange { start, end, active })
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn new_cell(new_of: Vec<Option<u64>>, cell: Cell) -> Option<Cell> {
+    let column = new_index(new_of, cell.column)?
+    .Some(Cell { row: cell.row, column })
+}
+
+/// Clears a selection that is outside the rows and columns, on a hidden column, or of a kind the
+/// table no longer selects, and closes a field whose cell is gone.
+priv fn keep_valid(mut table: Table, mut changes: Vec<Change>) {
+    let kept = table.selection.clamp(table.selectable(), table.row_count(), table.defs.len())
+    set_selection(mut table, if on_hidden(table, kept) { .None } else { kept }, mut changes)
+    if table.edit is .Some(edit) && !editable(table, edit.cell) {
+        close_edit(mut table, mut changes)
+    }
+}
+
+priv fn on_hidden(table: Table, selection: Selection) -> bool {
+    match selection {
+        .None | .Row(_) => false,
+        .Column(column) => table.columns.place_of(column) is .None,
+        .Cell(cell) => table.columns.place_of(cell.column) is .None,
+        .Range(range) => table.columns.place_of(range.start.column) is .None
+            || table.columns.place_of(range.end.column) is .None
+            || table.columns.place_of(range.active_cell().column) is .None,
+    }
+}
+
+priv fn set_selection(mut table: Table, next: Selection, mut changes: Vec<Change>) {
+    if next != table.selection {
+        table.selection = next
+        changes.push(.Selected(next))
+    }
+}
+
+/// Selects something and scrolls it into view. A row or column the table doesn't have, and a
+/// hidden column, leave the selection as it is; a kind the table doesn't select clears it.
+pub fn Table.select(mut table: Table, selection: Selection) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    if !selection.within(table.row_count(), table.defs.len()) || on_hidden(table, selection) {
+        return changes
+    }
+    let next: Selection = if selection.fits(table.selectable()) { selection } else { .None }
+    set_selection(mut table, next, mut changes)
+    show_selection(mut table)
+    refresh(mut table, mut changes)
+    changes
+}
+
+/// Shows these sorts without asking for them, for rows the app sorted already.
+pub fn Table.set_sorts(mut table: Table, move sorts: Vec<Sort>) {
+    table.sorts = move sorts
+}
+
+/// A press on a column's sort button: the next sort. `add` keeps the other columns' sorts.
+pub fn Table.sort(mut table: Table, column: u64, add: bool) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    sort_next(mut table, column, add, mut changes)
+    changes
+}
+
+priv fn sort_next(mut table: Table, column: u64, add: bool, mut changes: Vec<Change>) {
+    if column < table.defs.len() {
+        table.sorts = next_sorts(table.sorts, table.defs[column].key, add || table.options.many_sorts)
+        changes.push(.Sorted(table.sorts.clone()))
+    }
+}
+
+/// A key a table knows.
+@derive(Eq, Show)
+pub enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Tab,
+    Enter,
+    Space,
+    Escape,
+    F2,
+    /// Any other key, by the text it types.
+    Text(str),
+}
+
+/// A key while the table has the focus. `.None` means the table doesn't use it, so it goes on to
+/// whoever is next: Tab past the last cell moves the focus out of the table.
+///
+/// The arrows, pages, Home and End move the selection, and with Shift the end of a range. Tab and
+/// Shift+Tab go through the cells. Enter activates the selected row or sorts the selected column,
+/// and Space sorts it too. Escape clears the selection, then leaves the table. The platform's
+/// modifier with C copies. In a cell that can be edited, F2 or typing opens its field; while it is
+/// open, Enter and Tab keep the text, Escape drops it, and the other keys are the field's.
+pub fn Table.key(mut table: Table, key: Key, mods: Mods) -> Option<Vec<Change>> {
+    let changes: Vec<Change> = []
+    let used = if table.edit is .Some(_) {
+        edit_key(mut table, key, mods, mut changes)
+    } else {
+        table_key(mut table, key, mods, mut changes)
+    }
+    if !used {
+        return .None
+    }
+    refresh(mut table, mut changes)
+    .Some(move changes)
+}
+
+priv fn table_key(mut table: Table, key: Key, mods: Mods, mut changes: Vec<Change>) -> bool {
+    if key is .Text(text) && secondary(mods, table.options.apple) && !mods.alt && !mods.shift && text.lower() == "c" {
+        if table.selection_text() is .Some(copied) {
+            changes.push(.Copied(copied.clone()))
+        }
+        return true
+    }
+    if mods.control || mods.alt || mods.platform {
+        return false
+    }
+    if step_of(key) is .Some(step) {
+        if mods.shift && !table.options.ranges_selectable {
+            return false
+        }
+        move_selection(mut table, step, mods.shift, mut changes)
+        return true
+    }
+    if key is .Tab {
+        let to = nav_of(table).tab(table.selection, !mods.shift)
+        if to is .Some(next) {
+            set_selection(mut table, next, mut changes)
+            show_selection(mut table)
+            return true
+        }
+        return false
+    }
+    if start_edit_by_key(mut table, key, mut changes) {
+        return true
+    }
+    if mods.shift {
+        return false
+    }
+    match key {
+        .Enter => {
+            if table.selection.row() is .Some(row) {
+                changes.push(.RowActivated(row))
+            } else {
+                sort_selected(mut table, mut changes)
+            }
+            true
+        },
+        .Space => {
+            sort_selected(mut table, mut changes)
+            true
+        },
+        .Escape => {
+            if table.selection is .None {
+                changes.push(.Left)
+            } else {
+                set_selection(mut table, .None, mut changes)
+            }
+            true
+        },
+        .Up | .Down | .Left | .Right | .PageUp | .PageDown | .Home | .End | .Tab | .F2 | .Text(_) => false,
+    }
+}
+
+priv fn sort_selected(mut table: Table, mut changes: Vec<Change>) {
+    if table.selection is .Column(column) && column < table.defs.len() && table.defs[column].sortable {
+        sort_next(mut table, column, false, mut changes)
+    }
+}
+
+priv fn step_of(key: Key) -> Option<Step> {
+    match key {
+        .Up => .Some(.Up),
+        .Down => .Some(.Down),
+        .Left => .Some(.Left),
+        .Right => .Some(.Right),
+        .PageUp => .Some(.PageUp),
+        .PageDown => .Some(.PageDown),
+        .Home => .Some(.First),
+        .End => .Some(.Last),
+        .Tab | .Enter | .Space | .Escape | .F2 | .Text(_) => .None,
+    }
+}
+
+/// Moves the selection a step, or its range's end when `extend`, and shows what moved.
+priv fn move_selection(mut table: Table, step: Step, extend: bool, mut changes: Vec<Change>) {
+    let nav = nav_of(table)
+    if extend && nav.extend(table.selection, step) is .Some(next) {
+        set_selection(mut table, next, mut changes)
+        if next is .Range(range) {
+            show_row(mut table, range.end.row)
+            show_column(mut table, range.end.column)
+        } else {
+            show_selection(mut table)
+        }
+    } else if nav.step(table.selection, step) is .Some(next) {
+        set_selection(mut table, next, mut changes)
+        show_selection(mut table)
+    }
+}
+
+/// What the keys move the selection with now.
+priv fn nav_of(table: Table) -> Nav {
+    let g = table.geometry()
+    Nav {
+        selectable: table.selectable(),
+        rows: table.row_count(),
+        columns: [i for i in table.columns.order if table.defs[i].selectable],
+        page: std.num.max((g.rows.viewport / g.row_height).floor().to_u64(), 1),
+        wrap: table.options.wrap,
+    }
+}
+
+/// Whether the platform's own modifier is down: Command on Apple's systems, Control elsewhere.
+priv fn secondary(mods: Mods, apple: bool) -> bool {
+    if apple { mods.platform } else { mods.control }
+}
+
+/// `x`, or `low` when it is less or not a number.
+priv fn at_least(x: f64, low: f64) -> f64 {
+    if x >= low { x } else { low }
+}

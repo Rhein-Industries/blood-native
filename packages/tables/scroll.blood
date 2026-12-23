@@ -1,0 +1,245 @@
+// Ported from nsh crates/nsh-base/src/data_table/{controller,view}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace tables
+
+/// The narrowest the column of row numbers gets.
+priv const NUMBERS_MIN: f64 = 40.0
+/// How many rows and columns past the view's edges are worth making, so that a small scroll shows
+/// no blank.
+priv const ROWS_AROUND: u64 = 4
+priv const COLUMNS_AROUND: u64 = 1
+
+/// The sizes of a table's parts and where it is scrolled to.
+@derive(Eq, Show)
+pub struct Geometry {
+    pub row_height: f64,
+    /// The height of the titles, and of each level of groups.
+    pub title_height: f64,
+    /// The height of the titles and groups together: the rows start under it.
+    pub header: f64,
+    /// The width of the row numbers, 0 when they don't show.
+    pub numbers: f64,
+    /// The width of the columns pinned left, and of those pinned right.
+    pub left: f64,
+    pub right: f64,
+    /// The rows' extent, and the height below the header.
+    pub rows: Axis,
+    /// The scrolling columns' extent, and the width between the pinned ones.
+    pub columns: Axis,
+    /// The content offsets.
+    pub x: f64,
+    pub y: f64,
+}
+
+/// The width the columns show in: all of the view but the row numbers.
+pub fn Geometry.columns_view(g: Geometry) -> f64 {
+    g.left + g.columns.viewport + g.right
+}
+
+pub fn Table.geometry(table: Table) -> Geometry {
+    let row_height = at_least(table.options.row_height, 1.0)
+    let title_height = at_least(table.options.header_height ?? row_height, 1.0)
+    let header = title_height * (table.groups.len() + 1).to_f64()
+    let numbers = numbers_width(table)
+    let left = table.columns.left_width()
+    let right = table.columns.right_width()
+    let rows = Axis.new(table.row_count().to_f64() * row_height, std.num.max(table.view.h - header, 0.0))
+    let columns = Axis.new(table.columns.scroll_width(), std.num.max(table.view.w - numbers - left - right, 0.0))
+    Geometry { row_height, title_height, header, numbers, left, right, rows, columns, x: table.x, y: table.y }
+}
+
+/// Wide enough for the greatest row number.
+priv fn numbers_width(table: Table) -> f64 {
+    if !table.row_numbers_show() {
+        return 0.0
+    }
+    let digits: u64 = 1
+    let n = table.row_count() / 10
+    while n > 0 {
+        digits += 1
+        n /= 10
+    }
+    std.num.max(table.digit * digits.to_f64(), NUMBERS_MIN)
+}
+
+/// The rows in view, those cut by its edges included.
+pub fn Table.visible_rows(table: Table) -> Span {
+    let g = table.geometry()
+    let count = table.row_count()
+    let from = std.num.min((g.y / g.row_height).floor().to_u64(), count)
+    let to = std.num.min(((g.y + g.rows.viewport) / g.row_height).ceil().to_u64(), count)
+    Span { from, to: std.num.max(to, from) }
+}
+
+/// The places of the scrolling columns in view. The pinned columns always are.
+pub fn Table.visible_columns(table: Table) -> Span {
+    let g = table.geometry()
+    table.columns.visible(g.left + g.x, g.left + g.x + g.columns.viewport)
+}
+
+/// The rows worth making: those in view and a few around them.
+pub fn Table.row_window(table: Table) -> Span {
+    let seen = table.visible_rows()
+    Span {
+        from: if seen.from > ROWS_AROUND { seen.from - ROWS_AROUND } else { 0 },
+        to: std.num.min(seen.to + ROWS_AROUND, table.row_count()),
+    }
+}
+
+/// The places of the scrolling columns worth making: those in view and one on each side.
+pub fn Table.column_window(table: Table) -> Span {
+    let seen = table.visible_columns()
+    if seen.is_empty() {
+        return seen
+    }
+    Span {
+        from: std.num.max(if seen.from > COLUMNS_AROUND { seen.from - COLUMNS_AROUND } else { 0 }, table.columns.left_len()),
+        to: std.num.min(seen.to + COLUMNS_AROUND, table.columns.right_start()),
+    }
+}
+
+/// After any change: shares the width among the columns, keeps the offsets inside the content, and
+/// tells what came into view.
+priv fn refresh(mut table: Table, mut changes: Vec<Change>) {
+    if table.view.w > 0.0 {
+        table.columns.set_room(std.num.max(table.view.w - numbers_width(table), 0.0))
+    }
+    let g = table.geometry()
+    table.x = g.columns.clamp(g.x)
+    table.y = g.rows.clamp(g.y)
+    // A table that has no size yet, or is out of sight, keeps its place and tells nothing.
+    if table.view.w <= 0.0 || table.view.h <= 0.0 {
+        return
+    }
+    if table.x != table.told.x || table.y != table.told.y {
+        table.told.x = table.x
+        table.told.y = table.y
+        changes.push(.Scrolled { x: table.x, y: table.y })
+    }
+    let rows = table.visible_rows()
+    if table.told.rows != .Some(rows) {
+        table.told.rows = .Some(rows)
+        changes.push(.RowsShown(rows))
+    }
+    let columns = table.visible_columns()
+    if table.told.columns != .Some(columns) {
+        table.told.columns = .Some(columns)
+        changes.push(.ColumnsShown(columns))
+    }
+    let count = table.row_count()
+    let near = count > 0 && rows.to.saturating_add(table.options.load_more_threshold) >= count
+    if near && table.options.has_more && !table.options.loading && table.told.load_more != .Some(count) {
+        table.told.load_more = .Some(count)
+        changes.push(.LoadMore)
+    }
+}
+
+/// Scrolls to a content offset, kept inside the content. Numbers that aren't finite do nothing.
+pub fn Table.scroll_to(mut table: Table, x: f64, y: f64) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    if x.is_finite() && y.is_finite() {
+        table.x = x
+        table.y = y
+        refresh(mut table, mut changes)
+    }
+    changes
+}
+
+pub fn Table.scroll_by(mut table: Table, x: f64, y: f64) -> Vec<Change> {
+    table.scroll_to(table.x + x, table.y + y)
+}
+
+/// What a wheel's turn is counted in.
+@derive(Copy, Eq, Show)
+pub enum WheelUnit {
+    /// A touchpad's.
+    Points,
+    /// A mouse's notches: a line is as high as a row.
+    Lines,
+}
+
+/// A turn of the wheel, or two fingers on a touchpad. Shift turns a mouse's notches sideways.
+pub fn Table.wheel(mut table: Table, x: f64, y: f64, unit: WheelUnit, shift: bool) -> Vec<Change> {
+    let by = wheel_points(x, y, unit, shift, at_least(table.options.row_height, 1.0))
+    table.scroll_by(by.x, by.y)
+}
+
+priv fn wheel_points(x: f64, y: f64, unit: WheelUnit, shift: bool, line: f64) -> layout.Point {
+    match unit {
+        .Points => layout.Point { x, y },
+        .Lines => if shift && x == 0.0 { layout.Point { x: y * line } } else { layout.Point { x: x * line, y: y * line } },
+    }
+}
+
+/// The content offset that shows a row at the top, or as near as the last page lets it.
+pub fn Table.row_offset(table: Table, row: u64) -> Option<f64> {
+    if row >= table.row_count() {
+        return .None
+    }
+    let g = table.geometry()
+    .Some(g.rows.clamp(row.to_f64() * g.row_height))
+}
+
+/// The content offset that shows a column first; `.None` for one that is hidden or never scrolls.
+pub fn Table.column_offset(table: Table, column: u64) -> Option<f64> {
+    let place = table.columns.place_of(column)?
+    if table.columns.is_pinned(place) {
+        return .None
+    }
+    let g = table.geometry()
+    .Some(g.columns.clamp(table.columns.start(place) - g.left))
+}
+
+/// Scrolls a row to the top. A row the table doesn't have does nothing.
+pub fn Table.scroll_to_row(mut table: Table, row: u64) -> Vec<Change> {
+    table.scroll_to(table.x, table.row_offset(row) ?? table.y)
+}
+
+/// Scrolls a column to the start. A hidden or pinned one does nothing.
+pub fn Table.scroll_to_column(mut table: Table, column: u64) -> Vec<Change> {
+    table.scroll_to(table.column_offset(column) ?? table.x, table.y)
+}
+
+/// Scrolls the least that brings a cell into view.
+pub fn Table.reveal(mut table: Table, cell: Cell) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    show_row(mut table, cell.row)
+    show_column(mut table, cell.column)
+    refresh(mut table, mut changes)
+    changes
+}
+
+priv fn show_selection(mut table: Table) {
+    if table.selection.row() is .Some(row) {
+        show_row(mut table, row)
+    }
+    if table.selection.column() is .Some(column) {
+        show_column(mut table, column)
+    }
+}
+
+priv fn show_row(mut table: Table, row: u64) {
+    if row < table.row_count() {
+        let g = table.geometry()
+        let top = row.to_f64() * g.row_height
+        table.y = g.rows.reveal(g.y, top, top + g.row_height)
+    }
+}
+
+priv fn show_column(mut table: Table, column: u64) {
+    if table.columns.place_of(column) is .Some(place) && !table.columns.is_pinned(place) {
+        let g = table.geometry()
+        let start = table.columns.start(place) - g.left
+        table.x = g.columns.reveal(g.x, start, start + table.columns.width_at(place))
+    }
+}
+
+/// Scrolls so that a column's trailing edge shows, when it passed the view's end.
+priv fn show_trailing_edge(mut table: Table, column: u64) {
+    if table.columns.place_of(column) is .Some(place) && !table.columns.is_pinned(place) {
+        let g = table.geometry()
+        let end = table.columns.start(place) - g.left + table.columns.width_at(place)
+        if end > g.x + g.columns.viewport {
+            table.x = g.columns.reveal(g.x, end - 1.0, end)
+        }
+    }
+}

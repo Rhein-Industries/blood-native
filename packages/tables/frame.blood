@@ -1,0 +1,347 @@
+// Ported from nsh crates/nsh-base/src/data_table/view.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace tables
+
+/// How far the outline of a range goes past the edge of a zone it goes on behind, so that the zone
+/// clips its line there.
+priv const PAST_EDGE: f64 = 16.0
+/// How thick the line is where a dragged column will drop.
+priv const DROP_LINE: f64 = 2.0
+
+/// The parts of a table side by side. Each clips what it holds: scrolled columns pass under the
+/// pinned ones.
+@derive(Copy, Eq, Show)
+pub enum Zone { Numbers, Left, Scroll, Right }
+
+/// Where a zone's rows show, below the header. The rows' and the columns' scroll bars run along
+/// `.Scroll`, whose columns are the ones that move.
+pub fn Table.body(table: Table, zone: Zone) -> layout.Rect {
+    let g = table.geometry()
+    let across = zone_span(table, g, zone)
+    layout.Rect { y: g.header, h: g.rows.viewport, ..across }
+}
+
+/// Where a zone's titles and groups show.
+pub fn Table.head(table: Table, zone: Zone) -> layout.Rect {
+    let g = table.geometry()
+    let across = zone_span(table, g, zone)
+    layout.Rect { h: std.num.min(g.header, table.view.h), ..across }
+}
+
+/// The zone of the column at a place.
+pub fn Table.zone_at(table: Table, place: u64) -> Zone {
+    if place < table.columns.left_len() {
+        .Left
+    } else if place >= table.columns.right_start() {
+        .Right
+    } else {
+        .Scroll
+    }
+}
+
+/// Where a zone starts and how wide it is.
+priv fn zone_span(table: Table, g: Geometry, zone: Zone) -> layout.Rect {
+    let scroll = g.numbers + g.left
+    // Columns narrower than the view leave no gap before those pinned right.
+    let right = if g.right > 0.0 {
+        g.numbers + table.columns.right_left(g.columns_view(), g.x)
+    } else {
+        scroll + g.columns.viewport
+    }
+    match zone {
+        .Numbers => layout.Rect { w: g.numbers },
+        .Left => layout.Rect { x: g.numbers, w: g.left },
+        .Scroll => layout.Rect { x: scroll, w: std.num.max(right - scroll, 0.0) },
+        .Right => layout.Rect { x: right, w: g.right },
+    }
+}
+
+/// A row, across the whole view and wherever it is scrolled.
+pub fn Table.row_frame(table: Table, row: u64) -> layout.Rect {
+    let g = table.geometry()
+    layout.Rect { y: row_y(g, row), w: table.view.w, h: g.row_height }
+}
+
+priv fn row_y(g: Geometry, row: u64) -> f64 {
+    g.header + (row.to_f64() * g.row_height - g.y)
+}
+
+/// A cell, wherever it is scrolled: its zone's body clips it. `.None` in a hidden column.
+pub fn Table.cell_frame(table: Table, cell: Cell) -> Option<layout.Rect> {
+    let place = table.columns.place_of(cell.column)?
+    let g = table.geometry()
+    .Some(layout.Rect { x: place_x(table, g, place), y: row_y(g, cell.row), w: table.columns.width_at(place), h: g.row_height })
+}
+
+/// A column's title, which its zone's head clips. `.None` for a hidden column.
+pub fn Table.title_frame(table: Table, column: u64) -> Option<layout.Rect> {
+    let place = table.columns.place_of(column)?
+    let g = table.geometry()
+    .Some(layout.Rect {
+        x: place_x(table, g, place), y: g.header - g.title_height, w: table.columns.width_at(place), h: g.title_height,
+    })
+}
+
+/// The band at the end of a title that resizes its column. `.None` when nothing does.
+pub fn Table.handle_frame(table: Table, column: u64) -> Option<layout.Rect> {
+    let title = table.title_frame(column)?
+    if !table.resizable(column) {
+        return .None
+    }
+    let w = std.num.min(HANDLE, title.w)
+    .Some(layout.Rect { x: title.x + title.w - w, w, ..title })
+}
+
+/// A label over some columns, in one zone. A group over columns of two zones has one in each, as
+/// wide as all its columns, and the zones clip them.
+pub struct GroupFrame {
+    /// Which of the groups given to `set_groups` it is.
+    pub level: u64,
+    pub group: u64,
+    /// The places of its columns.
+    pub columns: Span,
+    pub zone: Zone,
+    pub frame: layout.Rect,
+}
+
+/// The group labels to draw: those over a pinned column or over a scrolling one worth making.
+pub fn Table.group_frames(table: Table) -> Vec<GroupFrame> {
+    let g = table.geometry()
+    let n = table.columns.len()
+    let left = table.columns.left_len()
+    let right = table.columns.right_start()
+    let window = table.column_window()
+    let zones: Vec<(Zone, Span)> = [
+        (.Scroll, window), (.Left, Span { from: 0, to: left }), (.Right, Span { from: right, to: n }),
+    ]
+    let frames: Vec<GroupFrame> = []
+    for level in 0..table.groups.len() {
+        // The first level stands on the titles.
+        let y = g.header - g.title_height * (level + 2).to_f64()
+        let from: u64 = 0
+        for group in 0..table.groups[level].len() {
+            let to = std.num.min(from + std.num.max(table.groups[level][group].span, 1), n)
+            if from >= n {
+                break
+            }
+            for (zone, shown) in zones {
+                if from < shown.to && to > shown.from {
+                    let start = table.columns.start(from)
+                    let frame = layout.Rect {
+                        x: zone_origin(table, g, zone) + start, y, w: table.columns.start(to) - start, h: g.title_height,
+                    }
+                    frames.push(GroupFrame { level, group, columns: Span { from, to }, zone, frame })
+                }
+            }
+            from = to
+        }
+    }
+    frames
+}
+
+/// Where the first column of all would start in the view if every column were in this zone.
+priv fn zone_origin(table: Table, g: Geometry, zone: Zone) -> f64 {
+    match zone {
+        .Numbers | .Left => g.numbers,
+        .Scroll => g.numbers - g.x,
+        .Right => zone_span(table, g, zone).x - table.columns.start(table.columns.right_start()),
+    }
+}
+
+/// The lines between the scrolling columns and the pinned ones, 1 wide, as far down as there are
+/// rows. The titles' own lines are the app's.
+pub fn Table.pinned_edges(table: Table) -> Vec<layout.Rect> {
+    let g = table.geometry()
+    let h = std.num.min(g.rows.total - g.y, g.rows.viewport)
+    let edges: Vec<layout.Rect> = []
+    if h > 0.0 && g.left > 0.0 {
+        edges.push(layout.Rect { x: g.numbers + g.left - 1.0, y: g.header, w: 1.0, h })
+    }
+    if h > 0.0 && g.right > 0.0 {
+        edges.push(layout.Rect { x: zone_span(table, g, .Right).x, y: g.header, w: 1.0, h })
+    }
+    edges
+}
+
+/// The line over the titles where the dragged column will drop.
+pub fn Table.drop_line(table: Table) -> Option<layout.Rect> {
+    if table.drag is .Move { from, to, moving, .. } && moving {
+        let g = table.geometry()
+        // At the target's trailing edge when the column moves right.
+        let place = std.num.min(if to > from { to + 1 } else { to }, table.columns.len())
+        let scroll = zone_span(table, g, .Scroll)
+        let x = if place < table.columns.left_len() || place > table.columns.right_start() {
+            place_x(table, g, place)
+        } else {
+            within(zone_origin(table, g, .Scroll) + table.columns.start(place), scroll.x, scroll.x + scroll.w)
+        }
+        return .Some(layout.Rect { x: x - DROP_LINE / 2.0, w: DROP_LINE, h: g.header })
+    }
+    .None
+}
+
+/// How to draw a selected range in one zone.
+pub struct RangeBoxes {
+    /// Around all of the range. It goes on past the zone's edge where the range does, so clip it to
+    /// the zone's body, and only its true edges show.
+    pub outline: Option<layout.Rect> = .None,
+    /// Over its cells in view, all but the active one: up to four, none over another.
+    pub fills: Vec<layout.Rect> = [],
+}
+
+/// The boxes of the selected range in a zone; none when nothing of it is in view there.
+pub fn Table.range_boxes(table: Table, zone: Zone) -> RangeBoxes {
+    if table.selection is .Range(range) && range_places(table, range) is .Some(places) {
+        let columns: Span = match zone {
+            .Numbers => Span {},
+            .Left => Span { from: 0, to: table.columns.left_len() },
+            .Scroll => Span { from: table.columns.left_len(), to: table.columns.right_start() },
+            .Right => Span { from: table.columns.right_start(), to: table.columns.len() },
+        }
+        let clip = table.body(zone)
+        if places.from >= columns.to || places.to <= columns.from || clip.w <= 0.0 {
+            return RangeBoxes {}
+        }
+        let g = table.geometry()
+        let origin = zone_origin(table, g, zone)
+        let rows = range.rows()
+        let x0 = if places.from < columns.from { clip.x - PAST_EDGE } else { origin + table.columns.start(places.from) }
+        let x1 = if places.to > columns.to { clip.x + clip.w + PAST_EDGE } else { origin + table.columns.start(places.to) }
+        let all = layout.Rect { x: x0, y: row_y(g, rows.from), w: x1 - x0, h: rows.len().to_f64() * g.row_height }
+        if overlap(all, clip) is .None {
+            return RangeBoxes {}
+        }
+        let around = layout.Rect {
+            x: clip.x - PAST_EDGE, y: clip.y - PAST_EDGE, w: clip.w + PAST_EDGE * 2.0, h: clip.h + PAST_EDGE * 2.0,
+        }
+        let parts: Vec<layout.Rect> = [all]
+        let active = range.active_cell()
+        if table.columns.place_of(active.column) is .Some(place) && columns.contains(place) {
+            let x = origin + table.columns.start(place)
+            let hole = layout.Rect { x, y: row_y(g, active.row), w: table.columns.width_at(place), h: g.row_height }
+            parts = around_hole(all, hole)
+        }
+        let fills: Vec<layout.Rect> = []
+        for part in parts {
+            if overlap(part, clip) is .Some(seen) {
+                fills.push(seen)
+            }
+        }
+        return RangeBoxes { outline: overlap(all, around), fills: move fills }
+    }
+    RangeBoxes {}
+}
+
+/// `all` without `hole`: above it, below it, and on its left and right.
+priv fn around_hole(all: layout.Rect, hole: layout.Rect) -> Vec<layout.Rect> {
+    let right = all.x + all.w
+    let bottom = all.y + all.h
+    let x0 = within(hole.x, all.x, right)
+    let x1 = within(hole.x + hole.w, all.x, right)
+    let y0 = within(hole.y, all.y, bottom)
+    let y1 = within(hole.y + hole.h, all.y, bottom)
+    [
+        layout.Rect { h: y0 - all.y, ..all },
+        layout.Rect { y: y1, h: bottom - y1, ..all },
+        layout.Rect { x: all.x, y: y0, w: x0 - all.x, h: y1 - y0 },
+        layout.Rect { x: x1, y: y0, w: right - x1, h: y1 - y0 },
+    ]
+}
+
+/// Where two rectangles meet, when that has an area.
+priv fn overlap(a: layout.Rect, b: layout.Rect) -> Option<layout.Rect> {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    let w = std.num.min(a.x + a.w, b.x + b.w) - x
+    let h = std.num.min(a.y + a.h, b.y + b.h) - y
+    if w > 0.0 && h > 0.0 { .Some(layout.Rect { x, y, w, h }) } else { .None }
+}
+
+/// The item a view shows when `slots` views are made once and used again while the table scrolls.
+///
+/// `window` holds the items worth making, such as `Table.row_window`, and `slots` is the most it
+/// ever held. Each slot shows the item that leaves its number when it is divided by `slots`, so a
+/// scroll by one item changes what one view shows and keeps the others. `.None` for a slot with
+/// nothing to show.
+pub fn slot_item(window: Span, slots: u64, slot: u64) -> Option<u64> {
+    if slot >= slots {
+        return .None
+    }
+    let item = window.from + (slot + slots - window.from % slots) % slots
+    if item < window.to { .Some(item) } else { .None }
+}
+
+/// What sets a row apart.
+@derive(Copy, Eq, Show)
+pub struct RowLook {
+    /// Every other row, when the table stripes.
+    pub odd: bool = false,
+    pub selected: bool = false,
+    /// The open context menu is for it.
+    pub marked: bool = false,
+    /// A selected range goes through it: its number is highlighted.
+    pub in_range: bool = false,
+}
+
+/// What sets a cell apart from the others of its row.
+@derive(Copy, Eq, Show)
+pub struct CellLook {
+    pub selected: bool = false,
+    pub column_selected: bool = false,
+    /// The open context menu is for it.
+    pub marked: bool = false,
+}
+
+/// What sets a title apart.
+@derive(Copy, Eq, Show)
+pub struct TitleLook {
+    /// Its column is selected, or a selected range goes through it.
+    pub selected: bool = false,
+    pub dragged: bool = false,
+    pub sort: Option<Direction> = .None,
+    /// Its place among the sorts, from 0, for a table sorted by several columns.
+    pub sort_place: u64 = 0,
+}
+
+/// How to draw a row. The row under the pointer is the one `Table.hit` gives.
+pub fn Table.row_look(table: Table, row: u64) -> RowLook {
+    let in_range = if table.selection is .Range(range) { range.rows().contains(row) } else { false }
+    RowLook {
+        odd: table.options.stripe && row % 2 == 1,
+        selected: table.selection == .Row(row),
+        marked: table.mark == .Some(Target { row: .Some(row) }),
+        in_range,
+    }
+}
+
+/// How to draw a cell. The cells of a range have no look of their own: `Table.range_boxes` covers
+/// them.
+pub fn Table.cell_look(table: Table, cell: Cell) -> CellLook {
+    CellLook {
+        selected: table.selection == .Cell(cell),
+        column_selected: table.selection == .Column(cell.column),
+        marked: table.mark == .Some(Target { row: .Some(cell.row), column: .Some(cell.column) }),
+    }
+}
+
+/// How to draw a column's title.
+pub fn Table.title_look(table: Table, column: u64) -> TitleLook {
+    if column >= table.defs.len() {
+        return TitleLook {}
+    }
+    let look = TitleLook { selected: table.selection == .Column(column) }
+    if table.columns.place_of(column) is .Some(place) {
+        if table.selection is .Range(range) && range_places(table, range) is .Some(places) {
+            look.selected = places.contains(place)
+        }
+        if table.drag is .Move { from, moving, .. } {
+            look.dragged = moving && from == place
+        }
+    }
+    for i in 0..table.sorts.len() {
+        if table.sorts[i].key == table.defs[column].key {
+            look.sort = .Some(table.sorts[i].direction)
+            look.sort_place = i
+        }
+    }
+    look
+}

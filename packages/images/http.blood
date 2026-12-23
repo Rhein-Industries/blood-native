@@ -1,0 +1,234 @@
+// Ported from nsh crates/nsh-core/src/image/cache.rs (Apache-2.0, Copyright 2026 Longbridge),
+// changed.
+/// What a cache of downloaded images does with HTTP's caching headers: how long a copy is fresh,
+/// how to ask whether it still is, and what to do with the answer. Storing files is the caller's.
+/// Times are seconds since 1970.
+namespace images
+
+/// A response's headers that matter to a cache. Empty means absent.
+@derive(Eq, Show) pub struct CacheHeaders {
+    pub cache_control: str = ""
+    pub expires: str = ""
+    pub date: str = ""
+    pub age: str = ""
+    pub etag: str = ""
+    pub last_modified: str = ""
+    pub vary: str = ""
+    pub pragma: str = ""
+}
+
+/// Takes one header of a response, if it is one of them. The values of a header that comes again
+/// are one list.
+pub fn CacheHeaders.add(mut h: CacheHeaders, name: str, value: str) {
+    match std.text.lower(name) {
+        "cache-control" => join_value(mut h.cache_control, value),
+        "expires" => join_value(mut h.expires, value),
+        "date" => join_value(mut h.date, value),
+        "age" => join_value(mut h.age, value),
+        "etag" => join_value(mut h.etag, value),
+        "last-modified" => join_value(mut h.last_modified, value),
+        "vary" => join_value(mut h.vary, value),
+        "pragma" => join_value(mut h.pragma, value),
+        _ => {}
+    }
+}
+
+priv fn join_value(mut old: str, value: str) {
+    if !old.is_empty() { old.push(", ") }
+    old.push(value.trim())
+}
+
+/// These headers after a 304 said `newer` ones.
+pub fn CacheHeaders.updated(h: CacheHeaders, newer: CacheHeaders) -> CacheHeaders {
+    CacheHeaders {
+        cache_control: newest(h.cache_control, newer.cache_control),
+        expires: newest(h.expires, newer.expires),
+        date: newest(h.date, newer.date),
+        age: newest(h.age, newer.age),
+        etag: newest(h.etag, newer.etag),
+        last_modified: newest(h.last_modified, newer.last_modified),
+        vary: newest(h.vary, newer.vary),
+        pragma: newest(h.pragma, newer.pragma),
+    }
+}
+
+priv fn newest(old: str, new: str) -> str { if new.is_empty() { old.clone() } else { new.clone() } }
+
+/// What headers say about keeping a response.
+@derive(Copy, Eq, Show) pub struct Policy {
+    /// It may be kept.
+    pub store: bool
+    /// Until when a copy serves without asking.
+    pub fresh_until: i64
+    /// A copy that is not fresh never serves, even when the server cannot be asked.
+    pub strict: bool
+}
+
+/// The longest a copy counts as fresh when only its age says so: a week.
+pub const MAX_GUESSED: i64 = 604800
+
+/// The policy of a response that came at `now`.
+pub fn CacheHeaders.policy(h: CacheHeaders, now: i64) -> Policy {
+    let (no_store, no_cache, must): (bool, bool, bool) = (false, false, false)
+    let max_age: Option<i64> = .None
+    if h.cache_control.is_empty() { no_cache = std.text.lower(h.pragma).contains("no-cache") }
+    for directive in h.cache_control.split(",") {
+        let at = (try directive.find("=")).ok()
+        let name = std.text.lower(directive[0..at ?? directive.len()].trim())
+        match name {
+            "no-store" => { no_store = true }
+            // `no-cache="field"` speaks of that field only.
+            "no-cache" => { no_cache = no_cache || at.is_none() }
+            "must-revalidate" => { must = true }
+            "max-age" => {
+                let from = (at ?? directive.len() - 1) + 1
+                max_age = whole_number(std.text.trim_matches(directive[from..directive.len()].trim(), "\""))
+            }
+            _ => {}
+        }
+    }
+    let vary_all = false
+    for field in h.vary.split(",") { vary_all = vary_all || field.trim() == "*" }
+    let date = http_date(h.date)
+    // The caches on the way say how old it is, or the server says when it made it.
+    let age = std.num.max(whole_number(h.age) ?? 0, std.num.max(now - (date ?? now), 0))
+    let made = date ?? now
+    let lifetime: i64 = if no_cache {
+        0
+    } else if max_age is .Some(seconds) {
+        seconds
+    } else if !h.expires.is_empty() {
+        // What is no date is in the past.
+        std.num.max((http_date(h.expires) ?? made) - made, 0)
+    } else if http_date(h.last_modified) is .Some(modified) {
+        std.num.clamp((made - modified) / 10, 0, MAX_GUESSED)
+    } else {
+        0
+    }
+    Policy {
+        store: !no_store && !vary_all,
+        fresh_until: now.saturating_add(std.num.max(lifetime - age, 0)),
+        strict: must || no_cache,
+    }
+}
+
+priv fn whole_number(s: str) -> Option<i64> {
+    let s = s.trim()
+    if s.is_empty() { return .None }
+    let n: i64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        // A number past any use stays there.
+        n = std.num.min(n * 10 + (c - '0').to_i64(), 1 << 50)
+    }
+    .Some(n)
+}
+
+/// Reads an HTTP date, `Sun, 06 Nov 1994 08:49:37 GMT`, or one of the two older forms
+/// (`Sunday, 06-Nov-94 08:49:37 GMT`, `Sun Nov  6 08:49:37 1994`).
+pub fn http_date(s: str) -> Option<i64> {
+    let w: Vec<str> = []
+    for part in s.trim().split(" ") { if !part.is_empty() { w.push(part.clone()) } }
+    if w.len() == 6 && w[5] == "GMT" { return moment(w[1], w[2], w[3], w[4]) }
+    if w.len() == 5 { return moment(w[2], w[1], w[4], w[3]) }
+    if w.len() != 4 || w[3] != "GMT" { return .None }
+    let d: Vec<str> = []
+    for part in w[1].split("-") { d.push(part.clone()) }
+    if d.len() != 3 { return .None }
+    let .Some(year) = whole_number(d[2]) else { return .None }
+    moment(d[0], d[1], "${if year < 70 { year + 2000 } else { year + 1900 }}", w[2])
+}
+
+priv fn moment(day: str, month: str, year: str, time: str) -> Option<i64> {
+    let .Some(d) = whole_number(day) else { return .None }
+    let .Some(y) = whole_number(year) else { return .None }
+    let clock: Vec<i64> = []
+    for part in time.split(":") {
+        let .Some(n) = whole_number(part) else { return .None }
+        clock.push(n)
+    }
+    if clock.len() != 3 || clock[0] > 23 || clock[1] > 59 || clock[2] > 60 || y < 1970 || y > 9999 { return .None }
+    let names = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let .Ok(at) = try names.find(month) else { return .None }
+    if month.len() != 3 || at % 3 != 0 { return .None }
+    let m = (at / 3).to_i64() + 1
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    let days: i64 = if m == 2 { if leap { 29 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+    if d < 1 || d > days { return .None }
+    // Days since 1970, counting years from March so that the leap day comes last.
+    let (yy, mm) = (if m <= 2 { y - 1 } else { y }, if m <= 2 { m + 9 } else { m - 3 })
+    let whole = yy * 365 + yy / 4 - yy / 100 + yy / 400 + (mm * 153 + 2) / 5 + d - 1 - 719468
+    .Some(whole * 86400 + clock[0] * 3600 + clock[1] * 60 + clock[2])
+}
+
+/// What a cache keeps of a response beside its bytes.
+@derive(Eq, Show) pub struct Stored { pub headers: CacheHeaders, pub policy: Policy }
+
+/// Whether the copy serves at `now` without asking the server.
+pub fn Stored.is_fresh(s: Stored, now: i64) -> bool { now < s.policy.fresh_until }
+
+/// The headers to ask with whether the copy is still current: the server then answers 304 instead
+/// of sending it again. Empty when the response gave nothing to compare.
+pub fn Stored.request_headers(s: Stored) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !s.headers.etag.is_empty() { out.push(("If-None-Match", s.headers.etag.clone())) }
+    if !s.headers.last_modified.is_empty() { out.push(("If-Modified-Since", s.headers.last_modified.clone())) }
+    out
+}
+
+/// How a request ended.
+pub enum Response {
+    /// The server answered.
+    Answer { status: u32, headers: CacheHeaders }
+    /// It could not be asked, with the reason.
+    Failed(str)
+    /// It sent the request on to a place the app may not load from.
+    Refused(str)
+}
+
+/// What to do with the end of a request.
+pub enum Verdict {
+    /// Show the response's bytes and keep them with this.
+    Store(Stored)
+    /// Show the response's bytes and keep nothing, the old copy included.
+    Show
+    /// Show the kept copy, and keep it with this.
+    Renew(Stored)
+    /// Show the kept copy, and drop it.
+    Last
+    /// Show the kept copy as it is: the server could not be asked.
+    Stale
+    /// Show nothing. `drop` says that the kept copy goes too.
+    Fail { message: str, drop: bool }
+}
+
+/// Decides, from how a request at `now` ended and the copy that is kept of its image, if any.
+pub fn verdict(stored: Option<Stored>, response: Response, now: i64) -> Verdict {
+    match response {
+        .Failed(message) => unasked(stored, message),
+        .Refused(message) => .Fail { message: message.clone(), drop: true },
+        .Answer { status, headers } => {
+            if status == 200 || status == 203 {
+                let policy = headers.policy(now)
+                return if policy.store { .Store(Stored { headers: headers.clone(), policy }) } else { .Show }
+            }
+            if status == 304 {
+                let .Some(old) = stored else { return .Fail { message: "HTTP 304 without a cached copy", drop: false } }
+                let headers = old.headers.updated(headers)
+                let policy = headers.policy(now)
+                return if policy.store { .Renew(Stored { headers: move headers, policy }) } else { .Last }
+            }
+            // A part of an image, or none: nothing to keep, and no word on the copy.
+            if status > 200 && status < 300 { return .Show }
+            if status >= 500 && status < 600 { return unasked(stored, "HTTP $status") }
+            if status >= 300 && status < 400 { return .Fail { message: "redirect refused (HTTP $status)", drop: true } }
+            .Fail { message: "HTTP $status", drop: true }
+        }
+    }
+}
+
+/// The kept copy, if it may stand in for a server that does not answer.
+priv fn unasked(stored: Option<Stored>, message: str) -> Verdict {
+    if stored is .Some(s) && !s.policy.strict { .Stale } else { .Fail { message: message.clone(), drop: false } }
+}

@@ -1,0 +1,169 @@
+// Ported from nsh crates/nsh-core/src/image/loader/tests.rs (Apache-2.0, Copyright 2026
+// Longbridge), changed.
+namespace images
+
+priv fn url(s: str) -> Location { .Url(s.clone()) }
+
+/// The ticket of a read that had to be queued.
+priv fn wait(mut l: Loader, at: str, priority: Priority, now: i64) -> Ticket {
+    let r = l.ask(url(at), priority, now)
+    let .Waiting(t) = r.asked else { assert false }
+    t
+}
+
+priv fn started(mut q: Queue) -> str {
+    let .Some(s) = q.start() else { return "-" }
+    s.key.clone()
+}
+
+test "one read serves everyone who waits, then the bytes are at hand" {
+    let l = Loader {}
+    let a = wait(mut l, "http://a.org/x", .Normal, 0)
+    let b = wait(mut l, "http://a.org/x", .Normal, 0)
+    let c = wait(mut l, "http://a.org/x", .Normal, 0)
+    let .Some(read) = l.start() else { assert false }
+    assert l.start().is_none()
+    assert read.key == "http://a.org/x"
+    assert l.finish(read, b"png") == [a, b, c]
+    assert l.ask(url("http://a.org/x"), .Normal, 1).asked is .Ready
+    assert l.encoded.get_view("http://a.org/x") is .Some(bytes) && bytes.len() == 3
+}
+
+test "the most needed read starts first, and need can change" {
+    let q = Queue.new(Slots { running: 9 })
+    let _ = q.ask("prefetch", "", .Prefetch)
+    let _ = q.ask("normal", "", .Normal)
+    let _ = q.ask("later", "", .Normal)
+    let moved = q.ask("visible", "", .Visible)
+    let last = q.ask("moved", "", .Prefetch)
+    if moved.ticket is .Some(t) { q.set_priority(t, .Prefetch) }
+    if last.ticket is .Some(t) { q.set_priority(t, .Visible) }
+    for key in ["moved", "normal", "later", "prefetch", "visible", "-"] { assert started(mut q) == key }
+}
+
+test "a job is needed as much as the waiter that needs it most" {
+    let q = Queue.new(Slots { running: 1 })
+    let _ = q.ask("a", "", .Normal)
+    let _ = q.ask("b", "", .Prefetch)
+    let .Some(eager) = q.ask("b", "", .Visible).ticket else { assert false }
+    let .Some(s) = q.start() else { assert false }
+    assert s.key == "b" && s.priority is .Visible
+    let _ = q.finish("b", s.id)
+    let _ = q.ask("b", "", .Prefetch)
+    q.set_priority(eager, .Visible)
+    // That waiter is long gone.
+    assert started(mut q) == "a"
+}
+
+test "a read nobody waits for never starts, one that somebody still needs does" {
+    let q = Queue.new(Slots { running: 9 })
+    let .Some(gone) = q.ask("gone", "", .Normal).ticket else { assert false }
+    let .Some(one) = q.ask("kept", "", .Normal).ticket else { assert false }
+    let .Some(two) = q.ask("kept", "", .Normal).ticket else { assert false }
+    assert q.cancel(gone).is_none()
+    assert q.cancel(one).is_none()
+    assert q.waiting() == 1
+    let .Some(s) = q.start() else { assert false }
+    assert s.key == "kept"
+    assert q.start().is_none()
+    assert q.finish("kept", s.id) == [two]
+    // Given up twice, nothing happens.
+    assert q.cancel(one).is_none()
+}
+
+test "a running read that nobody needs can stop, and a new one takes its key" {
+    let q = Queue.new(Slots { running: 2 })
+    let .Some(first) = q.ask("a", "x.org", .Normal).ticket else { assert false }
+    let .Some(old) = q.start() else { assert false }
+    assert q.cancel(first) == Option.Some(old.id)
+    // It holds its place until it has ended.
+    assert q.running() == 1
+    let .Some(second) = q.ask("a", "x.org", .Normal).ticket else { assert false }
+    let .Some(new) = q.start() else { assert false }
+    assert new.id != old.id
+    assert q.finish("a", old.id).is_empty()
+    assert q.finish("a", new.id) == [second]
+    assert q.finish("a", new.id).is_empty()
+    assert q.running() == 0
+}
+
+test "a failure is remembered for a while" {
+    let l = Loader {}
+    let t = wait(mut l, "http://a.org/x", .Normal, 1000)
+    let .Some(read) = l.start() else { assert false }
+    assert l.fail_read(read, "404", 1000) == [t]
+    assert l.ask(url("http://a.org/x"), .Normal, 1000 + RETRY_MS - 1).asked is .Failed(m) && m == "404"
+    assert l.ask(url("http://a.org/x"), .Normal, 1000 + RETRY_MS).asked is .Waiting(_)
+}
+
+test "a read that was stopped is no failure" {
+    let l = Loader {}
+    let t = wait(mut l, "http://a.org/x", .Normal, 0)
+    let .Some(read) = l.start() else { assert false }
+    assert l.cancel(t) == Option.Some(read.id)
+    assert l.fail_read(read, "stopped", 1).is_empty()
+    assert l.failure("http://a.org/x", 2).is_none()
+}
+
+test "a full queue turns away what is needed least" {
+    let q = Queue.new(Slots { running: 1, queued: 3 })
+    let _ = q.ask("a", "", .Normal)
+    let _ = q.ask("b", "", .Prefetch)
+    let newest = q.ask("c", "", .Prefetch)
+    // One more of the same need is itself too many.
+    let refused = q.ask("d", "", .Prefetch)
+    assert refused.ticket.is_none() && refused.turned_away.is_empty()
+    let seen = q.ask("e", "", .Visible)
+    assert seen.ticket.is_some()
+    assert Option.Some(seen.turned_away[0]) == newest.ticket
+    assert q.waiting() == 3
+    // To wait for a job that is there takes no room.
+    assert q.ask("b", "", .Prefetch).ticket.is_some()
+    for key in ["e"] { assert started(mut q) == key }
+    assert q.waiting() == 2
+}
+
+test "a host has only so many reads at once" {
+    let q = Queue.new(Slots { running: 6, per_host: 4 })
+    for i in 0..8 { let _ = q.ask("a$i", "a.org", .Normal) }
+    let _ = q.ask("b", "b.org", .Prefetch)
+    for i in 0..4 { assert started(mut q) == "a$i" }
+    // The host is busy: the next is another's, though it is needed less.
+    let .Some(b) = q.start() else { assert false }
+    assert b.key == "b"
+    assert started(mut q) == "-"
+    let _ = q.finish("b", b.id)
+    assert started(mut q) == "-"
+    // Reads without a host have only the limit of all.
+    for i in 0..3 { let _ = q.ask("file$i", "", .Normal) }
+    assert started(mut q) == "file0"
+    assert started(mut q) == "file1"
+    assert started(mut q) == "-"
+}
+
+test "downloads report now and then, and always at their end" {
+    let l = Loader {}
+    let a = wait(mut l, "http://a.org/x", .Normal, 0)
+    let .Some(read) = l.start() else { assert false }
+    assert l.progress(read, 10, 100, 0) == [a]
+    assert l.progress(read, 20, 100, PROGRESS_MS - 1).is_empty()
+    assert l.progress(read, 30, 100, PROGRESS_MS) == [a]
+    assert l.progress(read, 100, 100, PROGRESS_MS + 1) == [a]
+    // Without a total, no report is known to be the last.
+    assert l.progress(read, 100, 0, PROGRESS_MS + 2).is_empty()
+}
+
+test "bytes too large to keep are read again" {
+    let l = Loader {}
+    l.encoded.set_limit(40)
+    let _ = wait(mut l, "http://a.org/x", .Normal, 0)
+    let .Some(read) = l.start() else { assert false }
+    assert l.finish(read, zeros(11)).len() == 1
+    assert l.ask(url("http://a.org/x"), .Normal, 1).asked is .Waiting(_)
+    assert check_size(MAX_FILE).is_none()
+    assert check_size(MAX_FILE + 1) is .Some(m) && m.contains("larger than")
+}
+
+test "decodes leave a processor for the interface" {
+    for (cores, n) in [(1u64, 1u64), (2, 1), (3, 2), (8, 4), (0, 1)] { assert decodes(cores).running == n }
+}

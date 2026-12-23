@@ -1,0 +1,373 @@
+// Ported from nsh crates/nsh-core/src/canvas.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// SVG path data, as in `<path d="M0 0 L10 10">`.
+namespace images
+
+/// Reads path data into operations with absolute coordinates: smooth curves have their control
+/// points written out, and arcs are cubic curves of at most a quarter turn. Reading stops at the
+/// first mistake and keeps what came before it, as browsers do.
+pub fn path(d: str) -> Vec<draw.PathOp> {
+    let r = PathReader { d }
+    // Every step may fail at the end or at a mistake. What was read stays in `r.out`.
+    let _ = try r.read()
+    r.out
+}
+
+priv struct PathReader {
+    d: view str
+    pos: u64 = 0
+    out: Vec<draw.PathOp> = []
+    x: f64 = 0.0
+    y: f64 = 0.0
+    /// Where the current outline began, which `Z` goes back to.
+    sx: f64 = 0.0
+    sy: f64 = 0.0
+    /// The last control point, for the curve that goes on smoothly.
+    cubic: Option<(f64, f64)> = .None
+    quad: Option<(f64, f64)> = .None
+}
+
+priv fn PathReader.read(mut r: PathReader) fails { NotFound } {
+    let command: u8 = 0
+    loop {
+        r.skip()
+        if r.pos >= r.d.len() { return }
+        let b = r.d.byte(r.pos)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            command = b
+            r.pos += 1
+        } else if command == 'M' {
+            // More points after a move are lines.
+            command = 'L'
+        } else if command == 'm' {
+            command = 'l'
+        } else if command == 0 {
+            return
+        }
+        r.step(command)?
+        // `Z` takes no numbers, so a number after it starts nothing.
+        if command == 'z' || command == 'Z' { command = 0 }
+    }
+}
+
+priv fn PathReader.step(mut r: PathReader, command: u8) fails { NotFound } {
+    let relative = command >= 'a'
+    let (ox, oy): (f64, f64) = if relative { (r.x, r.y) } else { (0.0, 0.0) }
+    let (cubic, quad) = (r.cubic, r.quad)
+    r.cubic = .None
+    r.quad = .None
+    match command & 0xdf {
+        'M' => {
+            let (x, y) = r.point(ox, oy)?
+            r.out.push(.Move { x, y })
+            r.x = x
+            r.y = y
+            r.sx = x
+            r.sy = y
+        }
+        'L' => {
+            let (x, y) = r.point(ox, oy)?
+            r.line(x, y)
+        }
+        'H' => {
+            let x = r.number()? + ox
+            r.line(x, r.y)
+        }
+        'V' => {
+            let y = r.number()? + oy
+            r.line(r.x, y)
+        }
+        'C' | 'S' => {
+            let (c1x, c1y) = if command & 0xdf == 'C' { r.point(ox, oy)? } else { mirrored(cubic, r.x, r.y) }
+            let (c2x, c2y) = r.point(ox, oy)?
+            let (x, y) = r.point(ox, oy)?
+            r.out.push(.Cubic { c1x, c1y, c2x, c2y, x, y })
+            r.cubic = .Some((c2x, c2y))
+            r.x = x
+            r.y = y
+        }
+        'Q' | 'T' => {
+            let (cx, cy) = if command & 0xdf == 'Q' { r.point(ox, oy)? } else { mirrored(quad, r.x, r.y) }
+            let (x, y) = r.point(ox, oy)?
+            r.out.push(.Quad { cx, cy, x, y })
+            r.quad = .Some((cx, cy))
+            r.x = x
+            r.y = y
+        }
+        'A' => {
+            let (rx, ry) = (r.number()?.abs(), r.number()?.abs())
+            let turned = r.number()? * std.f64.PI / 180.0
+            let (large, sweep) = (r.flag()?, r.flag()?)
+            let (x, y) = r.point(ox, oy)?
+            push_arc(mut r.out, r.x, r.y, rx, ry, turned, large, sweep, x, y)
+            r.x = x
+            r.y = y
+        }
+        'Z' => {
+            r.out.push(.Close)
+            r.x = r.sx
+            r.y = r.sy
+        }
+        _ => fail NotFound {},
+    }
+}
+
+priv fn PathReader.line(mut r: PathReader, x: f64, y: f64) {
+    r.out.push(.Line { x, y })
+    r.x = x
+    r.y = y
+}
+
+/// The control point on the other side of (x, y), or that point itself after any other command.
+priv fn mirrored(control: Option<(f64, f64)>, x: f64, y: f64) -> (f64, f64) {
+    let .Some((cx, cy)) = control else { return (x, y) }
+    (2.0 * x - cx, 2.0 * y - cy)
+}
+
+priv fn PathReader.skip(mut r: PathReader) {
+    while r.pos < r.d.len() && is_separator(r.d.byte(r.pos)) { r.pos += 1 }
+}
+
+priv fn is_separator(b: u8) -> bool { b == ' ' || b == ',' || (b >= 9 && b <= 13) }
+
+priv fn PathReader.point(mut r: PathReader, ox: f64, oy: f64) -> (f64, f64) fails { NotFound } {
+    let x = r.number()?
+    let y = r.number()?
+    (x + ox, y + oy)
+}
+
+/// The next number. Numbers need nothing between them where it is clear: `.5.5` is two.
+priv fn PathReader.number(mut r: PathReader) -> f64 fails { NotFound } {
+    r.skip()
+    let end = number_end(r.d, r.pos)
+    if end == r.pos { fail NotFound {} }
+    let .Ok(n) = try std.num.parse_f64(r.d[r.pos..end]) else { fail NotFound {} }
+    r.pos = end
+    if n.is_finite() { n } else { fail NotFound {} }
+}
+
+/// Where the number that starts at `start` ends. `start` when there is none.
+priv fn number_end(s: str, start: u64) -> u64 {
+    let i = start
+    if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+    let whole = digits_end(s, i)
+    let digits = whole - i
+    i = whole
+    if i < s.len() && s.byte(i) == '.' {
+        let part = digits_end(s, i + 1)
+        digits += part - i - 1
+        i = part
+    }
+    if digits == 0 { return start }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let j = i + 1
+        if j < s.len() && (s.byte(j) == '+' || s.byte(j) == '-') { j += 1 }
+        // Without digits after it, the letter is the start of something else, as in `2em`.
+        if digits_end(s, j) > j { i = digits_end(s, j) }
+    }
+    i
+}
+
+priv fn digits_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    i
+}
+
+/// An arc's flag is one digit, and the next number may follow at once: `a1 1 0 0110 10`.
+priv fn PathReader.flag(mut r: PathReader) -> bool fails { NotFound } {
+    r.skip()
+    if r.pos >= r.d.len() { fail NotFound {} }
+    let b = r.d.byte(r.pos)
+    if b != '0' && b != '1' { fail NotFound {} }
+    r.pos += 1
+    b == '1'
+}
+
+/// An arc of an ellipse from (x1, y1) to (x2, y2) as cubic curves, by the implementation notes of
+/// the SVG standard. `turned` is in radians. An ellipse too small to reach both is made larger.
+priv fn push_arc(mut out: Vec<draw.PathOp>, x1: f64, y1: f64, radius_x: f64, radius_y: f64, turned: f64, large: bool, sweep: bool, x2: f64, y2: f64) {
+    if x1 == x2 && y1 == y2 { return }
+    if radius_x == 0.0 || radius_y == 0.0 {
+        out.push(.Line { x: x2, y: y2 })
+        return
+    }
+    let (sin, cos) = (turned.sin(), turned.cos())
+    // The first point, seen from the middle of the two and along the ellipse's axes.
+    let (dx, dy) = ((x1 - x2) / 2.0, (y1 - y2) / 2.0)
+    let (px, py) = (cos * dx + sin * dy, cos * dy - sin * dx)
+    let grow = (px * px / (radius_x * radius_x) + py * py / (radius_y * radius_y)).sqrt().max(1.0)
+    let (rx, ry) = (radius_x * grow, radius_y * grow)
+    let across = rx * rx * py * py + ry * ry * px * px
+    let away = ((rx * rx * ry * ry - across) / across).max(0.0).sqrt() * if large == sweep { -1.0 } else { 1.0 }
+    let (qx, qy) = (away * rx * py / ry, 0.0 - away * ry * px / rx)
+    let (cx, cy) = (cos * qx - sin * qy + (x1 + x2) / 2.0, sin * qx + cos * qy + (y1 + y2) / 2.0)
+    let from = ((py - qy) / ry).atan2((px - qx) / rx)
+    let to = ((0.0 - py - qy) / ry).atan2((0.0 - px - qx) / rx)
+    let turn = to - from
+    if sweep && turn < 0.0 { turn += std.f64.TAU }
+    if !sweep && turn > 0.0 { turn -= std.f64.TAU }
+    let parts = (turn.abs() / (std.f64.PI / 2.0) - 0.000000001).ceil().max(1.0).to_u64()
+    let step = turn / parts.to_f64()
+    let k = 4.0 / 3.0 * (step / 4.0).tan()
+    for i in 0..parts {
+        let (a, b) = (from + step * i.to_f64(), from + step * (i + 1).to_f64())
+        let (ax, ay) = (rx * a.cos(), ry * a.sin())
+        let (bx, by) = (rx * b.cos(), ry * b.sin())
+        // Along the ellipse, a quarter turn ahead of the point.
+        let (ux, uy) = (ax - k * rx * a.sin(), ay + k * ry * a.cos())
+        let (vx, vy) = (bx + k * rx * b.sin(), by - k * ry * b.cos())
+        let last = i + 1 == parts
+        out.push(.Cubic {
+            c1x: cx + ux * cos - uy * sin,
+            c1y: cy + ux * sin + uy * cos,
+            c2x: cx + vx * cos - vy * sin,
+            c2y: cy + vx * sin + vy * cos,
+            x: if last { x2 } else { cx + bx * cos - by * sin },
+            y: if last { y2 } else { cy + bx * sin + by * cos },
+        })
+    }
+}
+
+// Shapes --------------------------------------------------------------------------------------
+
+/// An ellipse, clockwise from its right end. Nothing without both radii.
+pub fn ellipse(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<draw.PathOp> {
+    let out: Vec<draw.PathOp> = []
+    if !(rx > 0.0 && ry > 0.0) { return out }
+    out.push(.Move { x: cx + rx, y: cy })
+    push_arc(mut out, cx + rx, cy, rx, ry, 0.0, false, true, cx, cy + ry)
+    push_arc(mut out, cx, cy + ry, rx, ry, 0.0, false, true, cx - rx, cy)
+    push_arc(mut out, cx - rx, cy, rx, ry, 0.0, false, true, cx, cy - ry)
+    push_arc(mut out, cx, cy - ry, rx, ry, 0.0, false, true, cx + rx, cy)
+    out.push(.Close)
+    out
+}
+
+/// Lines through `points`, pairs of x and y as in `points="0,0 10,5"`. `close` makes it a polygon.
+/// A number without its pair is left out.
+pub fn polyline(points: str, close: bool) -> Vec<draw.PathOp> {
+    let r = PathReader { d: points }
+    while (try r.point(0.0, 0.0)) is .Ok((x, y)) { r.out.push(if r.out.is_empty() { .Move { x, y } } else { .Line { x, y } }) }
+    if close && !r.out.is_empty() { r.out.push(.Close) }
+    r.out
+}
+
+/// Path data that `path` reads back as `ops`. It has lines and curves only: `Arc`, `ArcTo` and
+/// `Ellipse`, which `path` never makes, are left out.
+pub fn path_data(ops: [draw.PathOp]) -> str {
+    let out = ""
+    for op in ops {
+        match op {
+            .Move { x, y } => out.push("M${number(x)} ${number(y)}"),
+            .Line { x, y } => out.push("L${number(x)} ${number(y)}"),
+            .Quad { cx, cy, x, y } => out.push("Q${number(cx)} ${number(cy)} ${number(x)} ${number(y)}"),
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                out.push("C${number(c1x)} ${number(c1y)} ${number(c2x)} ${number(c2y)} ${number(x)} ${number(y)}")
+            }
+            .Rect { x, y, w, h } => out.push("M${number(x)} ${number(y)}h${number(w)}v${number(h)}h${number(0.0 - w)}Z"),
+            .RoundRect { x, y, w, h, radius } => {
+                out.push(path_data(rounded_rect(layout.Rect { x, y, w, h }, radii(radius), false, false)))
+            }
+            .Close => out.push("Z"),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The smallest box around `ops`, curves followed exactly. `.None` when they draw nothing. `Arc`
+/// and `Ellipse` count as whole ellipses, and `ArcTo` by its corner.
+pub fn path_bounds(ops: [draw.PathOp]) -> Option<layout.Rect> {
+    let b = Extent {}
+    let (x0, y0): (f64, f64) = (0.0, 0.0)
+    for op in ops {
+        match op {
+            .Move { x, y } => { b.take(x, y) }
+            .Line { x, y } => { b.take(x, y) }
+            .Quad { cx, cy, x, y } => {
+                // The same curve as a cubic one.
+                let (ax, ay) = (x0 + (cx - x0) * 2.0 / 3.0, y0 + (cy - y0) * 2.0 / 3.0)
+                b.take_curve(x0, ax, x + (cx - x) * 2.0 / 3.0, x, y0, ay, y + (cy - y) * 2.0 / 3.0, y)
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => { b.take_curve(x0, c1x, c2x, x, y0, c1y, c2y, y) }
+            .Arc { x, y, radius, .. } => {
+                b.take(x - radius, y - radius)
+                b.take(x + radius, y + radius)
+            }
+            .Ellipse { x, y, rx, ry, rotation, .. } => {
+                let (c, s) = (rotation.cos(), rotation.sin())
+                let (w, h) = ((rx * c).hypot(ry * s), (rx * s).hypot(ry * c))
+                b.take(x - w, y - h)
+                b.take(x + w, y + h)
+            }
+            .ArcTo { x1, y1, x2, y2, .. } => {
+                b.take(x1, y1)
+                b.take(x2, y2)
+            }
+            .Rect { x, y, w, h } => {
+                b.take(x, y)
+                b.take(x + w, y + h)
+            }
+            .RoundRect { x, y, w, h, .. } => {
+                b.take(x, y)
+                b.take(x + w, y + h)
+            }
+            .Close => {}
+        }
+        let (x, y) = path_end_of(op, x0, y0)
+        x0 = x
+        y0 = y
+    }
+    if b.x1 < b.x0 { return .None }
+    .Some(layout.Rect { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 })
+}
+
+/// Where the pen is after `op`, for the curves that follow it.
+priv fn path_end_of(op: draw.PathOp, x0: f64, y0: f64) -> (f64, f64) {
+    match op {
+        .Move { x, y } => (x, y),
+        .Line { x, y } => (x, y),
+        .Quad { x, y, .. } => (x, y),
+        .Cubic { x, y, .. } => (x, y),
+        .Rect { x, y, .. } => (x, y),
+        .RoundRect { x, y, .. } => (x, y),
+        _ => (x0, y0),
+    }
+}
+
+@derive(Copy) priv struct Extent {
+    x0: f64 = std.f64.INFINITY
+    y0: f64 = std.f64.INFINITY
+    x1: f64 = std.f64.NEG_INFINITY
+    y1: f64 = std.f64.NEG_INFINITY
+}
+
+priv fn Extent.take(mut b: Extent, x: f64, y: f64) {
+    b.x0 = b.x0.min(x)
+    b.y0 = b.y0.min(y)
+    b.x1 = b.x1.max(x)
+    b.y1 = b.y1.max(y)
+}
+
+/// A cubic curve, given by its four x and its four y.
+priv fn Extent.take_curve(mut b: Extent, xa: f64, xb: f64, xc: f64, xd: f64, ya: f64, yb: f64, yc: f64, yd: f64) {
+    b.take(xa, ya)
+    b.take(xd, yd)
+    for t in turning(xa, xb, xc, xd) { if t > 0.0 && t < 1.0 { b.take(bezier(xa, xb, xc, xd, t), ya) } }
+    for t in turning(ya, yb, yc, yd) { if t > 0.0 && t < 1.0 { b.take(xa, bezier(ya, yb, yc, yd, t)) } }
+}
+
+priv fn bezier(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
+    let u = 1.0 - t
+    a * u * u * u + 3.0 * b * u * u * t + 3.0 * c * u * t * t + d * t * t * t
+}
+
+/// Where along the curve this coordinate turns back. -1 stands for nowhere.
+priv fn turning(a: f64, b: f64, c: f64, d: f64) -> [f64; 2] {
+    let (p, q, r) = (d - 3.0 * c + 3.0 * b - a, 2.0 * (c - 2.0 * b + a), b - a)
+    if p.abs() < 0.000000000001 { return if q == 0.0 { [-1.0, -1.0] } else { [0.0 - r / q, -1.0] } }
+    let root = q * q - 4.0 * p * r
+    if root < 0.0 { return [-1.0, -1.0] }
+    let s = root.sqrt()
+    [(s - q) / (2.0 * p), (0.0 - s - q) / (2.0 * p)]
+}

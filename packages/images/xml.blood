@@ -1,0 +1,348 @@
+/// The part of XML that an SVG file needs, read into a tree: elements, attributes, the text of
+/// style sheets, comments, CDATA and the entities a document declares itself. Prefixes are dropped
+/// from names. Nothing outside the document is ever read.
+namespace images
+
+/// Elements in the order they open. The root is the first.
+priv struct Xml {
+    nodes: Vec<XmlNode> = []
+    /// The first element with each id.
+    ids: Map<str, u64> = Map.new()
+}
+
+priv struct XmlNode {
+    name: str
+    attrs: Vec<(str, str)> = []
+    children: Vec<u64> = []
+    parent: Option<u64> = .None
+    /// Its text, kept for `style` elements only.
+    text: str = ""
+}
+
+/// The deepest an element may be nested.
+priv const MAX_DEPTH: u64 = 256
+/// The most elements a document may have.
+priv const MAX_NODES: u64 = 1 << 18
+/// The longest text that entities may make of one value.
+priv const MAX_EXPANDED: u64 = 1 << 16
+
+priv fn attr(x: Xml, node: u64, name: str) -> Option<view str> {
+    for i in 0..x.nodes[node].attrs.len() {
+        if x.nodes[node].attrs[i].0 == name { return .Some(x.nodes[node].attrs[i].1) }
+    }
+    .None
+}
+
+priv struct XmlReader { s: view str, pos: u64 = 0, entities: Map<str, str> = Map.new(), tree: Xml = Xml {} }
+
+/// Reads `text`. `root_only` stops after the root's own tag, which holds an image's size.
+priv fn read_xml(text: str, root_only: bool) -> Xml fails { SvgError } {
+    let r = XmlReader { s: text }
+    if text.starts_with("\u{feff}") { r.pos = 3 }
+    r.read(root_only)?
+    r.tree
+}
+
+priv fn bad(at: u64, what: str) -> SvgError { .Invalid("$what at byte $at") }
+
+priv fn XmlReader.has(r: XmlReader, what: str) -> bool { r.s[r.pos..r.s.len()].starts_with(what) }
+
+/// Goes past the next `what`.
+priv fn XmlReader.past(mut r: XmlReader, what: str) fails { SvgError } {
+    let .Ok(at) = try r.s.find_from(what, r.pos) else { fail bad(r.pos, "`$what` is missing after this") }
+    r.pos = at + what.len()
+}
+
+priv fn XmlReader.space(mut r: XmlReader) {
+    while r.pos < r.s.len() && is_xml_space(r.s.byte(r.pos)) { r.pos += 1 }
+}
+
+priv fn is_xml_space(b: u8) -> bool { b == ' ' || b == 9 || b == 10 || b == 13 }
+
+priv fn XmlReader.read(mut r: XmlReader, root_only: bool) fails { SvgError } {
+    // The elements that are open.
+    let open: Vec<u64> = []
+    let done = false
+    while r.pos < r.s.len() {
+        if r.s.byte(r.pos) != '<' {
+            r.text(open, done)?
+            continue
+        }
+        if r.has("<!--") {
+            r.pos += 4
+            r.past("-->")?
+        } else if r.has("<?") {
+            r.past("?>")?
+        } else if r.has("<![CDATA[") {
+            let from = r.pos + 9
+            r.past("]]>")?
+            if open.is_empty() { fail bad(from, "text outside the root") }
+            let part = r.s[from..r.pos - 3].clone()
+            r.keep_text(open, part)
+        } else if r.has("<!DOCTYPE") {
+            if !r.tree.nodes.is_empty() { fail bad(r.pos, "a doctype inside the document") }
+            r.doctype()?
+        } else if r.has("</") {
+            let at = r.pos
+            r.pos += 2
+            let name = r.name()?
+            let .Ok(node) = try open.pop() else { fail bad(at, "a closing tag that opens nothing") }
+            if r.tree.nodes[node].name != name { fail bad(at, "`</$name>` closes another element") }
+            r.space()
+            if !r.has(">") { fail bad(r.pos, "a closing tag that does not end") }
+            r.pos += 1
+            done = open.is_empty()
+        } else {
+            if done { fail bad(r.pos, "a second root") }
+            if open.len() >= MAX_DEPTH || r.tree.nodes.len() >= MAX_NODES { fail .TooComplex }
+            let parent: Option<u64> = if open.is_empty() { .None } else { .Some(open[open.len() - 1]) }
+            let ended = r.open_tag(parent)?
+            let node = r.tree.nodes.len() - 1
+            if root_only { return }
+            if ended { done = open.is_empty() } else { open.push(node) }
+        }
+    }
+    if !done { fail bad(r.pos, if open.is_empty() { "no element" } else { "an element that is not closed" }) }
+}
+
+/// The text up to the next tag.
+priv fn XmlReader.text(mut r: XmlReader, open: [u64], done: bool) fails { SvgError } {
+    let from = r.pos
+    let end = (try r.s.find_from("<", r.pos)).ok() ?? r.s.len()
+    r.pos = end
+    if open.is_empty() {
+        if r.s[from..end].trim().is_empty() { return }
+        fail bad(from, if done { "text after the root" } else { "text before the root" })
+    }
+    if r.tree.nodes[open[open.len() - 1]].name != "style" { return }
+    let part = r.expand(r.s[from..end].clone(), from, 0)?
+    r.keep_text(open, part)
+}
+
+priv fn XmlReader.keep_text(mut r: XmlReader, open: [u64], part: str) {
+    let node = open[open.len() - 1]
+    if r.tree.nodes[node].name == "style" { r.tree.nodes[node].text.push(part) }
+}
+
+/// A name without its prefix.
+priv fn XmlReader.name(mut r: XmlReader) -> str fails { SvgError } {
+    let (prefix, name) = r.full_name()?
+    let _ = prefix
+    name
+}
+
+priv fn XmlReader.full_name(mut r: XmlReader) -> (str, str) fails { SvgError } {
+    let from = r.pos
+    let colon: Option<u64> = .None
+    while r.pos < r.s.len() {
+        let b = r.s.byte(r.pos)
+        let letter = (b | 0x20) >= 'a' && (b | 0x20) <= 'z'
+        let other = (b >= '0' && b <= '9') || b == '-' || b == '.'
+        if b == ':' {
+            colon = .Some(r.pos)
+        } else if !letter && b != '_' && b < 0x80 && !(other && r.pos > from) {
+            break
+        }
+        r.pos += 1
+    }
+    if r.pos == from { fail bad(from, "a name is missing") }
+    if colon is .Some(at) && at > from { return (r.s[from..at].clone(), r.s[at + 1..r.pos].clone()) }
+    ("", r.s[from..r.pos].clone())
+}
+
+/// Reads an opening tag into a new node. True when it closes itself.
+priv fn XmlReader.open_tag(mut r: XmlReader, parent: Option<u64>) -> bool fails { SvgError } {
+    r.pos += 1
+    let node = XmlNode { name: r.name()?, parent }
+    let at = r.tree.nodes.len()
+    loop {
+        let before = r.pos
+        r.space()
+        if r.pos >= r.s.len() { fail bad(r.pos, "a tag that does not end") }
+        let ended = r.has("/>")
+        if ended || r.has(">") {
+            r.pos += if ended { 2 } else { 1 }
+            for a in node.attrs { if a.0 == "id" && !r.tree.ids.contains(a.1) { r.tree.ids.insert(a.1.clone(), at) } }
+            r.tree.nodes.push(move node)
+            if parent is .Some(p) { r.tree.nodes[p].children.push(at) }
+            return ended
+        }
+        if r.pos == before { fail bad(r.pos, "a space is missing") }
+        let (prefix, name) = r.full_name()?
+        r.space()
+        if !r.has("=") { fail bad(r.pos, "`=` is missing") }
+        r.pos += 1
+        r.space()
+        let value = r.value()?
+        // `xlink:href` and `xml:space` go by their own names. Other prefixes belong to editors.
+        if prefix.is_empty() || prefix == "xlink" || prefix == "xml" { node.attrs.push((move name, move value)) }
+    }
+}
+
+/// A quoted value with its entities replaced and its line breaks made spaces.
+priv fn XmlReader.value(mut r: XmlReader) -> str fails { SvgError } {
+    let from = r.pos + 1
+    if r.pos >= r.s.len() || (r.s.byte(r.pos) != '"' && r.s.byte(r.pos) != '\'') { fail bad(r.pos, "a quoted value is missing") }
+    let quote = if r.s.byte(r.pos) == '"' { "\"" } else { "'" }
+    r.pos = from
+    r.past(quote)?
+    let raw = r.s[from..r.pos - 1].clone()
+    if raw.contains("<") { fail bad(from, "`<` in a value") }
+    r.expand(raw, from, 0)?
+}
+
+/// `raw` with its entities replaced. `depth` counts entities that name others.
+priv fn XmlReader.expand(r: XmlReader, raw: str, at: u64, depth: u64) -> str fails { SvgError } {
+    if !raw.contains("&") { return raw.clone() }
+    if depth > 8 { fail bad(at, "entities within entities") }
+    let out = ""
+    let from: u64 = 0
+    while (try raw.find_from("&", from)) is .Ok(start) {
+        out.push(raw[from..start])
+        let .Ok(end) = try raw.find_from(";", start) else { fail bad(at, "an entity that does not end") }
+        let name: view str = raw[start + 1..end]
+        match name {
+            "amp" => out.push("&"),
+            "lt" => out.push("<"),
+            "gt" => out.push(">"),
+            "quot" => out.push("\""),
+            "apos" => out.push("'"),
+            _ => {
+                if name.starts_with("#") {
+                    let .Some(c) = numbered(name[1..name.len()]) else { fail bad(at, "`&$name;` is no character") }
+                    out.push(c)
+                } else {
+                    let .Some(text) = r.entities.get_cloned(name.to_owned()) else { fail bad(at, "`&$name;` is not declared") }
+                    out.push(r.expand(text, at, depth + 1)?)
+                }
+            }
+        }
+        if out.len() > MAX_EXPANDED { fail .TooComplex }
+        from = end + 1
+    }
+    out.push(raw[from..raw.len()])
+    out
+}
+
+/// The character `&#65;` or `&#x41;` stands for.
+priv fn numbered(digits: str) -> Option<str> {
+    let hex = digits.starts_with("x")
+    let base: u32 = if hex { 16 } else { 10 }
+    let code: u32 = 0
+    let from: u64 = if hex { 1 } else { 0 }
+    if digits.len() == from || digits.len() > from + 8 { return .None }
+    for i in from..digits.len() {
+        let b = digits.byte(i)
+        let d = std.enc.hex_nibble(b) ?? 99
+        if d.to_u32() >= base { return .None }
+        code = std.num.min(code * base + d.to_u32(), 0x110000)
+    }
+    if code == 0 || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { return .None }
+    let out = std.bytes.Bytes.new()
+    if code < 0x80 {
+        out.push_byte(code.to_u8())
+    } else if code < 0x800 {
+        out.push_byte((0xc0 | (code >> 6)).to_u8())
+        out.push_byte((0x80 | (code & 63)).to_u8())
+    } else if code < 0x10000 {
+        out.push_byte((0xe0 | (code >> 12)).to_u8())
+        out.push_byte((0x80 | ((code >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (code & 63)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (code >> 18)).to_u8())
+        out.push_byte((0x80 | ((code >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((code >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (code & 63)).to_u8())
+    }
+    (try out.to_str()).ok()
+}
+
+/// Goes past a doctype and takes the entities that it declares in place.
+priv fn XmlReader.doctype(mut r: XmlReader) fails { SvgError } {
+    let from = r.pos
+    let .Some(end) = doctype_end(std.bytes.of_str(r.s), from) else { fail bad(from, "a doctype that does not end") }
+    let part = r.s[from..end].clone()
+    let at: u64 = 0
+    while (try part.find_from("<!", at)) is .Ok(start) {
+        at = start + 2
+        if part[at..part.len()].starts_with("--") {
+            at = (try part.find_from("-->", at)).ok() ?? part.len()
+            continue
+        }
+        if !part[at..part.len()].starts_with("ENTITY") { continue }
+        let inner = XmlReader { s: part, pos: at + 6 }
+        inner.space()
+        // `%` declares an entity for the doctype alone.
+        if inner.has("%") { continue }
+        let name = inner.name()?
+        inner.space()
+        // `SYSTEM` and `PUBLIC` name something outside: it stays undeclared.
+        if inner.has("\"") || inner.has("'") {
+            let open = inner.pos
+            inner.pos += 1
+            inner.past(part[open..open + 1])?
+            if !r.entities.contains(name) { r.entities.insert(move name, part[open + 1..inner.pos - 1].clone()) }
+            at = inner.pos
+        }
+    }
+    r.pos = end
+}
+
+/// Where the doctype that starts at `start` ends: past its `>`. What it holds between `[` and `]`
+/// may have brackets of its own in quotes and comments.
+priv fn doctype_end(bytes: [u8], start: u64) -> Option<u64> {
+    let at = start + 2
+    let inside = false
+    while at < bytes.len() {
+        let b = bytes[at]
+        at += 1
+        if b == '"' || b == '\'' {
+            while at < bytes.len() && bytes[at] != b { at += 1 }
+            at += 1
+        } else if b == '[' {
+            inside = true
+        } else if b == ']' {
+            inside = false
+        } else if b == '>' && !inside {
+            return .Some(at)
+        } else if b == '<' && inside && starts(bytes, at, b"!--") {
+            let .Some(end) = after(bytes, at, b"-->") else { return .None }
+            at = end
+        } else if b == '<' && inside && starts(bytes, at, b"?") {
+            let .Some(end) = after(bytes, at, b"?>") else { return .None }
+            at = end
+        }
+    }
+    .None
+}
+
+/// Past the next `what` from `start`.
+priv fn after(bytes: [u8], start: u64, what: [u8]) -> Option<u64> {
+    let at = start
+    while at + what.len() <= bytes.len() {
+        if starts(bytes, at, what) { return .Some(at + what.len()) }
+        at += 1
+    }
+    .None
+}
+
+/// Whether `bytes` are an SVG file: its root is `svg`, after whatever may come before it.
+priv fn sniff_svg(bytes: [u8]) -> bool {
+    let at: u64 = if starts(bytes, 0, b"\xef\xbb\xbf") { 3 } else { 0 }
+    loop {
+        while at < bytes.len() && is_xml_space(bytes[at]) { at += 1 }
+        let next = if starts(bytes, at, b"<?") {
+            after(bytes, at, b"?>")
+        } else if starts(bytes, at, b"<!--") {
+            after(bytes, at, b"-->")
+        } else if starts(bytes, at, b"<!") {
+            doctype_end(bytes, at)
+        } else {
+            break
+        }
+        let .Some(n) = next else { return false }
+        at = n
+    }
+    starts(bytes, at, b"<svg") && at + 4 < bytes.len()
+        && (is_xml_space(bytes[at + 4]) || bytes[at + 4] == '>' || bytes[at + 4] == '/')
+}

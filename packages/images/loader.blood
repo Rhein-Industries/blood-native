@@ -1,0 +1,318 @@
+// Ported from nsh crates/nsh-core/src/image/loader.rs and image/decoded.rs (Apache-2.0, Copyright
+// 2026 Longbridge), changed.
+/// Which reads and decodes run, and who waits for them: plain state that a program with threads or
+/// an event loop drives. Nothing here reads, decodes or looks at a clock.
+namespace images
+
+/// How much a view needs an image, least first.
+@derive(Copy, Eq, Show, Ord) pub enum Priority {
+    /// Not on screen, and may never be.
+    Prefetch
+    Normal
+    /// On screen.
+    Visible
+}
+
+/// What a waiter is known by.
+@derive(Copy, Eq, Show, Hash) pub struct Ticket { priv id: u64 }
+
+/// What a queue has room for.
+@derive(Copy, Show) pub struct Slots {
+    pub running: u64
+    /// Of those, for one host.
+    pub per_host: u64 = std.u64.MAX
+    /// The most that wait to start.
+    pub queued: u64 = std.u64.MAX
+}
+
+/// Downloads and file reads: 6 at once, 4 of them from one host.
+pub const READS: Slots = Slots { running: 6, per_host: 4, queued: 512 }
+
+/// Decodes on a machine with `cores` processors: it leaves one for the interface, and stops at 4,
+/// since each decode takes a full bitmap's memory.
+pub fn decodes(cores: u64) -> Slots { Slots { running: std.num.clamp(cores.saturating_sub(1), 1, 4) } }
+
+/// Jobs by key, and who waits for each. Those who ask for the same key share one job. The most
+/// needed job starts first, the oldest among equals.
+pub struct Queue {
+    priv slots: Slots
+    priv jobs: Map<str, Job> = Map.new()
+    /// The key each ticket waits for.
+    priv tickets: Map<Ticket, str> = Map.new()
+    /// Running jobs, of each host that has any.
+    priv hosts: Map<str, u64> = Map.new()
+    /// Running jobs nobody waits for any more, by what `Job.id` they had: their host.
+    priv lost: Map<u64, str> = Map.new()
+    priv running: u64 = 0
+    priv waiting: u64 = 0
+    priv next: u64 = 1
+}
+
+priv struct Job { host: str, id: u64, running: bool = false, waiters: Vec<Waiter> = [] }
+@derive(Copy) priv struct Waiter { ticket: Ticket, priority: Priority }
+
+pub fn Queue.new(slots: Slots) -> Queue { Queue { slots } }
+
+/// What became of asking a queue.
+pub struct Queued {
+    /// `.None`: the queue is full of jobs needed at least as much.
+    pub ticket: Option<Ticket> = .None
+    /// The waiters of the job turned away to make room, the newest of the least needed.
+    pub turned_away: Vec<Ticket> = []
+}
+
+/// Waits for the job at `key`, a new one unless it is there. `host` may be empty: then no limit
+/// for each host counts.
+pub fn Queue.ask(mut q: Queue, key: str, host: str, priority: Priority) -> Queued {
+    let out = Queued {}
+    if !q.jobs.contains(key) {
+        if q.waiting >= q.slots.queued {
+            let .Some(victim) = least_needed(q, priority) else { return out }
+            out.turned_away = end_job(mut q, victim)
+        }
+        q.jobs.insert(key.clone(), Job { host: host.clone(), id: q.next })
+        q.next += 1
+        q.waiting += 1
+    }
+    let ticket = Ticket { id: q.next }
+    q.next += 1
+    if q.jobs.index_of_opt(key) is .Some(i) {
+        let jobs: [Job] = q.jobs.values_view_mut()
+        jobs[i].waiters.push(Waiter { ticket, priority })
+    }
+    q.tickets.insert(ticket, key.clone())
+    out.ticket = .Some(ticket)
+    out
+}
+
+priv fn Job.priority(j: Job) -> Priority {
+    let most = Priority.Prefetch
+    for w in j.waiters { if w.priority > most { most = w.priority } }
+    most
+}
+
+/// The waiting job to turn away for one of `priority`: the newest of the least needed, if it is
+/// needed less.
+priv fn least_needed(q: Queue, priority: Priority) -> Option<str> {
+    let (found, least, id): (Option<str>, Priority, u64) = (.None, priority, 0)
+    for i in 0..q.jobs.len() {
+        let job = q.jobs.values_view()[i]
+        let p = job.priority()
+        if !job.running && (p < least || (found.is_some() && p == least && job.id > id)) {
+            found = .Some(q.jobs.keys_view()[i].clone())
+            least = p
+            id = job.id
+        }
+    }
+    found
+}
+
+/// Takes the job at `key` out and gives its waiters.
+priv fn end_job(mut q: Queue, key: str) -> Vec<Ticket> {
+    let gone: Vec<Ticket> = []
+    let .Some(job) = q.jobs.remove(key) else { return gone }
+    if !job.running { q.waiting -= 1 }
+    for w in job.waiters {
+        let _ = q.tickets.remove(w.ticket)
+        gone.push(w.ticket)
+    }
+    gone
+}
+
+/// A job to run now. End it with `Queue.finish` whatever happens to it.
+@derive(Eq, Show) pub struct Started { pub key: str, pub id: u64, pub priority: Priority }
+
+/// The job to start next, or `.None` while the limits are reached or nothing waits. Call it until
+/// it gives none, after every `ask` and `finish`.
+pub fn Queue.start(mut q: Queue) -> Option<Started> {
+    if q.running >= q.slots.running { return .None }
+    let (best, most, id): (Option<u64>, Priority, u64) = (.None, .Prefetch, 0)
+    for i in 0..q.jobs.len() {
+        let job = q.jobs.values_view()[i]
+        if job.running || (!job.host.is_empty() && host_running(q, job.host) >= q.slots.per_host) { continue }
+        let p = job.priority()
+        if best.is_none() || p > most || (p == most && job.id < id) {
+            best = .Some(i)
+            most = p
+            id = job.id
+        }
+    }
+    let .Some(i) = best else { return .None }
+    let host: str = q.jobs.values_view()[i].host.clone()
+    let jobs: [Job] = q.jobs.values_view_mut()
+    jobs[i].running = true
+    q.waiting -= 1
+    q.running += 1
+    let now = host_running(q, host) + 1
+    q.hosts.insert(move host, now)
+    .Some(Started { key: q.jobs.keys_view()[i].clone(), id, priority: most })
+}
+
+priv fn host_running(q: Queue, host: str) -> u64 { q.hosts.get_cloned(host) ?? 0 }
+
+/// The job `id` at `key` is over. Those who wait for it, first come first; none when they all gave
+/// up, even if somebody has asked for `key` anew since.
+pub fn Queue.finish(mut q: Queue, key: str, id: u64) -> Vec<Ticket> {
+    let host = ""
+    let ours = false
+    if q.jobs.get_view(key) is .Some(job) && job.id == id && job.running {
+        host = job.host.clone()
+        ours = true
+    } else if q.lost.remove(id) is .Some(left) {
+        host = move left
+    } else {
+        return []
+    }
+    q.running -= 1
+    let left = host_running(q, host).saturating_sub(1)
+    if left == 0 { let _ = q.hosts.remove(host) } else { q.hosts.insert(move host, left) }
+    if ours { end_job(mut q, key) } else { [] }
+}
+
+/// A waiter gives up. Gives the id of its job when that runs for nobody now, so that it can stop;
+/// it still counts until `finish`. A job that has not started just goes.
+pub fn Queue.cancel(mut q: Queue, ticket: Ticket) -> Option<u64> {
+    let .Some(key) = q.tickets.remove(ticket) else { return .None }
+    let .Some(i) = q.jobs.index_of_opt(key) else { return .None }
+    let jobs: [Job] = q.jobs.values_view_mut()
+    for k in 0..jobs[i].waiters.len() {
+        if jobs[i].waiters[k].ticket == ticket {
+            let _ = try jobs[i].waiters.remove(k)
+            break
+        }
+    }
+    if !jobs[i].waiters.is_empty() { return .None }
+    let .Some(job) = q.jobs.remove(key) else { return .None }
+    if !job.running {
+        q.waiting -= 1
+        return .None
+    }
+    q.lost.insert(job.id, job.host.clone())
+    .Some(job.id)
+}
+
+/// Changes how much a waiter needs its image, as when its view scrolls in or out.
+pub fn Queue.set_priority(mut q: Queue, ticket: Ticket, priority: Priority) {
+    let .Some(key) = q.tickets.get_view(ticket) else { return }
+    let .Some(i) = q.jobs.index_of_opt(key) else { return }
+    let jobs: [Job] = q.jobs.values_view_mut()
+    for k in 0..jobs[i].waiters.len() {
+        if jobs[i].waiters[k].ticket == ticket { jobs[i].waiters[k].priority = priority }
+    }
+}
+
+/// Who waits for `key`, first come first.
+pub fn Queue.waiters(q: Queue, key: str) -> Vec<Ticket> {
+    let out: Vec<Ticket> = []
+    if q.jobs.get_view(key) is .Some(job) { for w in job.waiters { out.push(w.ticket) } }
+    out
+}
+
+/// Jobs that run, those nobody waits for included.
+pub fn Queue.running(q: Queue) -> u64 { q.running }
+/// Jobs that have not started.
+pub fn Queue.waiting(q: Queue) -> u64 { q.waiting }
+
+// Reading -------------------------------------------------------------------------------------
+
+/// The most bytes an image file may have.
+pub const MAX_FILE: u64 = 64 << 20
+/// How long a download may take, in milliseconds.
+pub const TIMEOUT_MS: i64 = 60000
+/// How many redirects a download follows.
+pub const MAX_REDIRECTS: u64 = 20
+/// How long a failed read is not tried again, in milliseconds.
+pub const RETRY_MS: i64 = 30000
+/// How long views hear nothing between two reports of a download, in milliseconds.
+pub const PROGRESS_MS: i64 = 100
+
+/// Reads files' bytes for the views that show them: each place once, with the bytes kept for a
+/// while and a failure remembered for `RETRY_MS`. The caller reads; this decides what and when.
+/// Times are milliseconds of any clock that only goes forward.
+pub struct Loader {
+    priv queue: Queue = Queue.new(READS)
+    /// The bytes read, for the next decode.
+    pub encoded: Encoded = Encoded {}
+    priv failures: Map<str, Failure> = Map.new()
+    /// When each running job was last reported.
+    priv reported: Map<u64, i64> = Map.new()
+}
+
+priv struct Failure { at: i64, message: str }
+
+pub enum Asked {
+    /// The bytes are in `Loader.encoded`, at the location's key.
+    Ready
+    /// It failed not long ago.
+    Failed(str)
+    /// A read will end, and `Loader.finish` then names this ticket.
+    Waiting(Ticket)
+}
+
+/// What became of asking a loader, and whom it turned away for it.
+pub struct Reading { pub asked: Asked, pub turned_away: Vec<Ticket> = [] }
+
+/// What those turned away are told.
+pub const TOO_MANY: str = "too many images are loading"
+
+/// Asks for the bytes at `location`. `now` is the time.
+pub fn Loader.ask(mut l: Loader, location: Location, priority: Priority, now: i64) -> Reading {
+    let key = location.key()
+    if l.encoded.touch(key) { return Reading { asked: .Ready } }
+    if l.failure(key, now) is .Some(message) { return Reading { asked: .Failed(move message) } }
+    let queued = l.queue.ask(key, location.host(), priority)
+    let .Some(ticket) = queued.ticket else { return Reading { asked: .Failed(TOO_MANY.clone()) } }
+    Reading { asked: .Waiting(ticket), turned_away: move queued.turned_away }
+}
+
+/// Why `key` failed, if it did less than `RETRY_MS` ago.
+pub fn Loader.failure(l: Loader, key: str, now: i64) -> Option<str> {
+    let .Some(f) = l.failures.get_view(key) else { return .None }
+    if now - f.at < RETRY_MS { .Some(f.message.clone()) } else { .None }
+}
+
+/// The read to start next. See `Queue.start`.
+pub fn Loader.start(mut l: Loader) -> Option<Started> { l.queue.start() }
+
+/// `loaded` bytes of a running read came in, of `total` (0: unknown). Who should hear of it: all
+/// its waiters, but not more often than every `PROGRESS_MS`, except for the end.
+pub fn Loader.progress(mut l: Loader, read: Started, loaded: u64, total: u64, now: i64) -> Vec<Ticket> {
+    let done = total > 0 && loaded >= total
+    if !done && l.reported.get_cloned(read.id) is .Some(last) && now - last < PROGRESS_MS { return [] }
+    l.reported.insert(read.id, now)
+    l.queue.waiters(read.key)
+}
+
+/// A read ended with `bytes`: who waited for them. They are kept in `encoded` unless they are too
+/// large for it.
+pub fn Loader.finish(mut l: Loader, read: Started, bytes: [u8]) -> Vec<Ticket> {
+    // Bytes that nobody waits for were paid for: they are kept too.
+    if bytes.len() <= l.encoded.limit() / 4 { let _ = l.encoded.insert(read.key, bytes.to_vec()) }
+    let _ = l.failures.remove(read.key)
+    let _ = l.reported.remove(read.id)
+    l.queue.finish(read.key, read.id)
+}
+
+/// A read failed: who waited for it. Failures are remembered only for reads somebody waited for,
+/// since the others were stopped.
+pub fn Loader.fail_read(mut l: Loader, read: Started, message: str, now: i64) -> Vec<Ticket> {
+    let _ = l.reported.remove(read.id)
+    let waited = l.queue.finish(read.key, read.id)
+    if !waited.is_empty() { l.failures.insert(read.key.clone(), Failure { at: now, message: message.clone() }) }
+    waited
+}
+
+/// A waiter gives up. See `Queue.cancel`.
+pub fn Loader.cancel(mut l: Loader, ticket: Ticket) -> Option<u64> { l.queue.cancel(ticket) }
+pub fn Loader.set_priority(mut l: Loader, ticket: Ticket, priority: Priority) { l.queue.set_priority(ticket, priority) }
+
+/// Forgets the bytes and the failures it keeps.
+pub fn Loader.clear(mut l: Loader) {
+    l.encoded.clear()
+    l.failures.clear()
+}
+
+/// Whether a file of `size` bytes may be read, `.None` when its size is not known yet.
+pub fn check_size(size: u64) -> Option<str> {
+    if size <= MAX_FILE { .None } else { .Some("the image is larger than ${MAX_FILE >> 20} MiB") }
+}

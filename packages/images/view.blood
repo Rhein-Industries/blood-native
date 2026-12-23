@@ -1,0 +1,281 @@
+// Ported from nsh crates/nsh-platform-linux/src/image.rs (Apache-2.0, Copyright 2026 Longbridge),
+// changed.
+/// What one image view is doing: loading, showing a placeholder, fading in, playing. It asks for
+/// loads and is told how they end; it never loads itself. Times are in milliseconds.
+namespace images
+
+/// What a view shows and how.
+pub struct Look {
+    pub source: Source = Source {}
+    pub fit: Fit = .Cover
+    pub at: Position = Position {}
+    /// Shown while the source loads, and if it fails.
+    pub placeholder: Option<Source> = .None
+    /// How long an image that had to be waited for takes to fade in. 0 shows it at once.
+    pub fade_ms: i64 = 0
+}
+
+/// A decoded image, as a cache holds it.
+pub struct Picture {
+    pub lease: Lease
+    pub natural: Natural
+    /// The longest side it was decoded with, in pixels.
+    pub side: u32
+    /// The density of the file it came from, by its name.
+    pub density: f64 = 1.0
+    /// How its frames play. One frame or none is a still picture.
+    pub frames: Frames = Frames {}
+}
+
+/// Something to load for a view. Tell the view how it ends, with its `id`.
+pub struct Request {
+    pub id: u64
+    pub source: Source
+    /// The size it is for. `Want.longest` turns it into pixels once the header is read.
+    pub want: Want
+}
+
+/// What an app hears of a load. A larger size of an image that already shows is loaded silently.
+@derive(Eq, Show) pub enum Event {
+    /// The source is on its way.
+    LoadStart
+    /// Bytes that came in, of a total that is 0 while unknown.
+    Progress { loaded: u64, total: u64 }
+    /// It shows, with its natural size in whole points.
+    Load(Pixels)
+    Error(str)
+    /// It ended, one way or the other.
+    LoadEnd
+}
+
+priv struct Load { id: u64, waited: bool = false }
+
+pub struct View {
+    pub look: Look = Look {}
+    priv image: Option<Picture> = .None
+    priv load: Option<Load> = .None
+    priv under: Option<Picture> = .None
+    priv under_load: Option<Load> = .None
+    /// The source failed, or the placeholder did: no more loads until they change.
+    priv failed: bool = false
+    priv under_failed: bool = false
+    /// When the image began to fade in.
+    priv fade: Option<i64> = .None
+    /// The frame that shows, for an animation.
+    pub playing: Timeline = Timeline {}
+    priv next: u64 = 1
+    /// Leases this view is done with, and loads it no longer wants.
+    priv released: Vec<Lease> = []
+    priv stopped: Vec<u64> = []
+}
+
+/// Shows `look` from now on. The same source keeps its picture; another one starts over, with the
+/// placeholder. True when something changed that must be drawn or loaded.
+pub fn View.set(mut v: View, move look: Look) -> bool {
+    let same = v.look.source.same(look.source)
+    let same_under = match v.look.placeholder {
+        .Some(old) => look.placeholder is .Some(new) && old.same(new),
+        .None => look.placeholder.is_none(),
+    }
+    let same_way = v.look.fit == look.fit && v.look.at.css() == look.at.css()
+    v.look = move look
+    if !same {
+        give_back(mut v.released, std.mem.replace(mut v.image, .None))
+        stop(mut v.stopped, std.mem.replace(mut v.load, .None))
+        v.fade = .None
+        v.playing = Timeline {}
+        v.failed = false
+    }
+    if !same_under {
+        give_back(mut v.released, std.mem.replace(mut v.under, .None))
+        stop(mut v.stopped, std.mem.replace(mut v.under_load, .None))
+        v.under_failed = false
+    }
+    !same || !same_under || !same_way
+}
+
+priv fn give_back(mut released: Vec<Lease>, move picture: Option<Picture>) {
+    if picture is .Some(p) { released.push(p.lease.clone()) }
+}
+
+priv fn stop(mut stopped: Vec<u64>, load: Option<Load>) {
+    if load is .Some(l) { stopped.push(l.id) }
+}
+
+/// What to load for the view, now that it is `size` points large on a screen of `scale` pixels a
+/// point. Call it after layout: a view without a size asks for nothing. It asks for its source,
+/// for its placeholder while the source is away, and for a larger or much smaller decode of a
+/// picture whose size no longer fits the view. Loads that run are not asked for again.
+pub fn View.requests(mut v: View, size: layout.Size, scale: f64) -> Vec<Request> {
+    let out: Vec<Request> = []
+    if size.w <= 0.0 && size.h <= 0.0 { return out }
+    let want = Want { size, scale, fit: v.look.fit }
+    if !v.look.source.uri.is_empty() && v.load.is_none() && !v.failed {
+        let due = match v.image {
+            .None => true,
+            .Some(p) => needs_reload(want.longest(p.natural, p.density, v.look.source.size), p.side),
+        }
+        if due {
+            v.load = .Some(Load { id: v.next })
+            out.push(Request { id: v.next, source: v.look.source.clone(), want })
+            v.next += 1
+        }
+    }
+    if v.look.placeholder is .Some(source) && v.image.is_none() && v.under.is_none() && v.under_load.is_none() && !v.under_failed {
+        v.under_load = .Some(Load { id: v.next })
+        out.push(Request { id: v.next, source: source.clone(), want })
+        v.next += 1
+    }
+    out
+}
+
+/// Whether a picture decoded with a longest side of `side` pixels must be decoded again to show
+/// with `longest`: it would look soft, or it is so much larger that drawing it loses detail.
+pub fn needs_reload(longest: u32, side: u32) -> bool { side < longest || side > longest.saturating_add(longest / 2) }
+
+/// Load `id` did not end at once: it reads or waits. An image that had to be waited for fades in.
+pub fn View.waiting(mut v: View, id: u64) -> Option<Event> {
+    if !is_load(v.load, id) { return .None }
+    v.load = .Some(Load { id, waited: true })
+    if v.image.is_none() { .Some(.LoadStart) } else { .None }
+}
+
+/// Bytes of load `id` came in.
+pub fn View.progress(v: View, id: u64, loaded: u64, total: u64) -> Option<Event> {
+    if is_load(v.load, id) && v.image.is_none() { .Some(.Progress { loaded, total }) } else { .None }
+}
+
+priv fn is_load(load: Option<Load>, id: u64) -> bool { load is .Some(l) && l.id == id }
+
+/// Load `id` ended with `picture`, at the time `now`. Gives what the app hears. A picture that came
+/// too late, for a source that changed since, goes to `take_released` at once.
+pub fn View.loaded(mut v: View, id: u64, move picture: Picture, now: i64) -> Vec<Event> {
+    if is_load(v.under_load, id) {
+        v.under_load = .None
+        // It is needed only until the image covers it.
+        if v.image.is_none() || v.fade.is_some() {
+            v.under = .Some(move picture)
+        } else {
+            v.released.push(picture.lease.clone())
+        }
+        return []
+    }
+    let waited = v.load is .Some(l) && l.id == id && l.waited
+    if !is_load(v.load, id) {
+        v.released.push(picture.lease.clone())
+        return []
+    }
+    v.load = .None
+    let first = v.image.is_none()
+    let size = picture.natural.reported()
+    give_back(mut v.released, std.mem.replace(mut v.image, .Some(move picture)))
+    // The same image at another size: an animation plays on from the frame it shows.
+    if !first { return [] }
+    v.playing = Timeline {}
+    if waited && v.look.fade_ms > 0 { v.fade = .Some(now) } else { drop_placeholder(mut v) }
+    [.Load(size), .LoadEnd]
+}
+
+/// Load `id` failed. The placeholder stays. A picture that only failed to load larger stays too.
+pub fn View.fail_load(mut v: View, id: u64, message: str) -> Vec<Event> {
+    if is_load(v.under_load, id) {
+        v.under_load = .None
+        v.under_failed = true
+        return []
+    }
+    if !is_load(v.load, id) { return [] }
+    v.load = .None
+    v.failed = true
+    if v.image.is_some() { return [] }
+    [.Error(message.clone()), .LoadEnd]
+}
+
+/// Lets a source that failed load again.
+pub fn View.retry(mut v: View) {
+    v.failed = false
+    v.under_failed = false
+}
+
+priv fn drop_placeholder(mut v: View) {
+    give_back(mut v.released, std.mem.replace(mut v.under, .None))
+    stop(mut v.stopped, std.mem.replace(mut v.under_load, .None))
+}
+
+/// Moves time on: the fade, and the frames of an animation. `on_screen` pauses the animation when
+/// false.
+pub fn View.tick(mut v: View, now: i64, on_screen: bool) -> Ticked {
+    let out = Ticked {}
+    if v.fade is .Some(start) {
+        out.changed = true
+        if now - start >= v.look.fade_ms {
+            v.fade = .None
+            drop_placeholder(mut v)
+        } else {
+            out.next = .Some(now)
+        }
+    }
+    if v.image is .Some(p) {
+        if !on_screen {
+            v.playing.pause()
+        } else {
+            let s = v.playing.advance(p.frames.delays, p.frames.plays, now)
+            out.changed = out.changed || s.changed
+            if s.running && out.next.is_none() { out.next = v.playing.due }
+        }
+    }
+    out
+}
+
+@derive(Copy, Show) pub struct Ticked {
+    /// The view looks different now.
+    pub changed: bool = false
+    /// When to tick again. Not later than the next frame when it is this very moment. `.None`:
+    /// nothing moves.
+    pub next: Option<i64> = .None
+}
+
+/// What to draw, from the back: the placeholder, then the image. `.None`: nothing to draw yet.
+pub struct Layers { pub placeholder: Option<Lease> = .None, pub image: Option<Lease> = .None, pub alpha: f64 = 1.0 }
+
+/// What the view draws at the time `now`. `alpha` is the image's.
+pub fn View.layers(v: View, now: i64) -> Layers {
+    let out = Layers {}
+    if v.image is .Some(p) { out.image = .Some(p.lease.clone()) }
+    if v.under is .Some(p) { out.placeholder = .Some(p.lease.clone()) }
+    if v.fade is .Some(start) && v.look.fade_ms > 0 {
+        out.alpha = ((now - start).to_f64() / v.look.fade_ms.to_f64()).clamp(0.0, 1.0)
+    }
+    out
+}
+
+/// Where the image goes in a box of `size` points, or the placeholder while it stands in.
+pub fn View.place(v: View, size: layout.Size) -> layout.Rect {
+    let natural = layout.Size {}
+    if v.image is .Some(p) {
+        natural = v.look.source.size ?? p.natural.points(p.density)
+    } else if v.under is .Some(p) {
+        if v.look.placeholder is .Some(s) { natural = s.size ?? p.natural.points(p.density) }
+    }
+    v.look.fit.place(natural, size, v.look.at)
+}
+
+/// How far the source is.
+@derive(Copy, Eq, Show) pub enum Stage { Empty, Loading, Shown, Failed }
+
+pub fn View.stage(v: View) -> Stage {
+    if v.image.is_some() { return .Shown }
+    if v.failed { return .Failed }
+    if v.look.source.uri.is_empty() { .Empty } else { .Loading }
+}
+
+/// The leases to give back to the cache.
+pub fn View.take_released(mut v: View) -> Vec<Lease> { std.mem.take(mut v.released) }
+
+/// The ids of the loads to stop, since nothing waits for them any more.
+pub fn View.take_stopped(mut v: View) -> Vec<u64> { std.mem.take(mut v.stopped) }
+
+/// The view goes away: gives up what it holds and what it loads.
+pub fn View.close(mut v: View) {
+    let _ = v.set(Look {})
+    drop_placeholder(mut v)
+}

@@ -1,0 +1,267 @@
+// Ported from nsh crates/nsh-core/src/ops.rs, style.rs, css.rs, image/memory.rs and
+// image/decoded.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Placing an image in its box, and the size to decode it at so that it looks sharp there.
+namespace images
+
+/// How an image fills its box. The names of CSS's `object-fit` are accepted by `Fit.parse`.
+@derive(Copy, Eq, Show) pub enum Fit {
+    /// Covers the box and is cropped to it. What an image does unless told otherwise.
+    Cover
+    /// Fits inside the box, whole.
+    Contain
+    /// Takes the shape of the box. CSS calls it `fill`.
+    Stretch
+    /// Keeps its natural size and is cropped where it is larger. CSS calls it `none`.
+    Center
+    /// Keeps its natural size, or shrinks to fit inside a smaller box.
+    ScaleDown
+}
+
+pub fn Fit.parse(name: str) -> Option<Fit> {
+    match name {
+        "cover" => .Some(.Cover),
+        "contain" => .Some(.Contain),
+        "fill" | "stretch" => .Some(.Stretch),
+        "none" | "center" => .Some(.Center),
+        "scale-down" => .Some(.ScaleDown),
+        _ => .None,
+    }
+}
+
+/// The scale an image of `natural` size gets in a box of `size`. `Stretch` has none.
+priv fn Fit.scale(f: Fit, natural: layout.Size, size: layout.Size) -> f64 {
+    let (x, y) = (size.w / natural.w, size.h / natural.h)
+    match f {
+        .Cover => x.max(y),
+        .Contain => x.min(y),
+        .ScaleDown => x.min(y).min(1.0),
+        .Center | .Stretch => 1.0,
+    }
+}
+
+/// Where an image of `natural` size goes in a box of `size`, from the box's corner. It may reach
+/// outside the box, which crops it. An image without a size fills the box.
+pub fn Fit.place(f: Fit, natural: layout.Size, size: layout.Size, at: Position) -> layout.Rect {
+    if natural.w <= 0.0 || natural.h <= 0.0 || f is .Stretch {
+        return layout.Rect { w: size.w, h: size.h }
+    }
+    let scale = f.scale(natural, size)
+    let (w, h) = (natural.w * scale, natural.h * scale)
+    layout.Rect { x: at.x.resolve(size.w - w), y: at.y.resolve(size.h - h), w, h }
+}
+
+/// What to copy to show an image in `frame`: the part of the image that is seen, in the units of
+/// `natural`, and the part of the frame it lands on. For hosts that cannot clip.
+pub fn Fit.crop(f: Fit, natural: layout.Size, frame: layout.Rect, at: Position) -> Crop {
+    let r = f.place(natural, layout.Size { w: frame.w, h: frame.h }, at)
+    let (x0, y0) = (r.x.max(0.0), r.y.max(0.0))
+    let (x1, y1) = ((r.x + r.w).min(frame.w), (r.y + r.h).min(frame.h))
+    if !(x1 > x0 && y1 > y0) || r.w <= 0.0 || r.h <= 0.0 { return Crop {} }
+    let (sx, sy) = (natural.w / r.w, natural.h / r.h)
+    Crop {
+        src: layout.Rect { x: (x0 - r.x) * sx, y: (y0 - r.y) * sy, w: (x1 - x0) * sx, h: (y1 - y0) * sy },
+        dst: layout.Rect { x: frame.x + x0, y: frame.y + y0, w: x1 - x0, h: y1 - y0 },
+    }
+}
+
+/// Both empty when nothing of the image is seen.
+@derive(Copy) pub struct Crop { pub src: layout.Rect = layout.Rect {}, pub dst: layout.Rect = layout.Rect {} }
+
+// Position ------------------------------------------------------------------------------------
+
+/// A place along one side of a box, as a length or as a part of the free room, from its start or
+/// from its end. `layout.Length.Auto` counts as 0.
+@derive(Copy) pub struct Axis { pub offset: layout.Length = .Percent(0.5), pub from_end: bool = false }
+
+/// The start of the content along this axis when `free` is what the box has left over. `free` is
+/// below 0 when the content is larger.
+pub fn Axis.resolve(a: Axis, free: f64) -> f64 {
+    let d = match a.offset {
+        .Px(x) => x,
+        .Percent(p) => free * p,
+        .Auto => 0.0,
+    }
+    if a.from_end { free - d } else { d }
+}
+
+/// Where an image sits in its box: CSS's `object-position`. The center by default.
+@derive(Copy) pub struct Position { pub x: Axis = Axis {}, pub y: Axis = Axis {} }
+
+priv enum Word { Left, Right, Top, Bottom, Center, At(layout.Length) }
+
+/// Reads CSS's `<position>`: one or two keywords, percentages or lengths (`top`, `left bottom`,
+/// `25% 75%`, `10px 0`), or two edges with their offsets (`right 10px bottom 20%`).
+pub fn Position.parse(s: str) -> Option<Position> {
+    let words: Vec<Word> = []
+    for w in s.split(" ") {
+        let w = w.trim()
+        if w.is_empty() { continue }
+        let .Some(word) = position_word(w) else { return .None }
+        words.push(move word)
+    }
+    match words.len() {
+        1 => {
+            if words[0] is .Top || words[0] is .Bottom { return position_of(.Center, words[0]) }
+            position_of(words[0], .Center)
+        }
+        2 => {
+            // Two keywords go in either order.
+            let keywords = !(words[0] is .At(_)) && !(words[1] is .At(_))
+            let swapped = words[0] is .Top || words[0] is .Bottom || words[1] is .Left || words[1] is .Right
+            if keywords && swapped { return position_of(words[1], words[0]) }
+            position_of(words[0], words[1])
+        }
+        4 => {
+            let x: Option<Axis> = .None
+            let y: Option<Axis> = .None
+            for i in [0u64, 2] {
+                let .At(offset) = words[i + 1] else { return .None }
+                let horizontal = words[i] is .Left || words[i] is .Right
+                if !horizontal && !(words[i] is .Top) && !(words[i] is .Bottom) { return .None }
+                let axis = Axis { offset, from_end: words[i] is .Right || words[i] is .Bottom }
+                if horizontal { x = .Some(axis) } else { y = .Some(axis) }
+            }
+            let .Some(x) = x else { return .None }
+            let .Some(y) = y else { return .None }
+            .Some(Position { x, y })
+        }
+        _ => .None,
+    }
+}
+
+priv fn position_word(w: str) -> Option<Word> {
+    match w {
+        "left" => .Some(.Left),
+        "right" => .Some(.Right),
+        "top" => .Some(.Top),
+        "bottom" => .Some(.Bottom),
+        "center" => .Some(.Center),
+        _ => {
+            let .Some(l) = css_length(w) else { return .None }
+            .Some(.At(l))
+        }
+    }
+}
+
+priv fn position_of(x: Word, y: Word) -> Option<Position> {
+    let x = match x {
+        .Left => Axis { offset: .Px(0.0) },
+        .Right => Axis { offset: .Px(0.0), from_end: true },
+        .Center => Axis {},
+        .At(offset) => Axis { offset },
+        _ => return .None,
+    }
+    let y = match y {
+        .Top => Axis { offset: .Px(0.0) },
+        .Bottom => Axis { offset: .Px(0.0), from_end: true },
+        .Center => Axis {},
+        .At(offset) => Axis { offset },
+        _ => return .None,
+    }
+    .Some(Position { x, y })
+}
+
+/// `10px`, `6pt`, `1rem` (16 points), `25%`, or a bare number of points.
+priv fn css_length(s: str) -> Option<layout.Length> {
+    let units: [(str, f64); 4] = [("px", 1.0), ("pt", 4.0 / 3.0), ("rem", 16.0), ("%", 0.01)]
+    for (unit, size) in units {
+        if s.ends_with(unit) {
+            let .Some(n) = css_number(s[0..s.len() - unit.len()]) else { return .None }
+            return .Some(if unit == "%" { .Percent(n / 100.0) } else { .Px(n * size) })
+        }
+    }
+    let .Some(n) = css_number(s) else { return .None }
+    .Some(.Px(n))
+}
+
+priv fn css_number(s: str) -> Option<f64> {
+    let .Ok(n) = try std.num.parse_f64(s) else { return .None }
+    if n.is_finite() { .Some(n) } else { .None }
+}
+
+/// CSS's four-value form, `left 50% top 10px`, which every position can be written in.
+pub fn Position.css(p: Position) -> str {
+    let (x, y) = (if p.x.from_end { "right" } else { "left" }, if p.y.from_end { "bottom" } else { "top" })
+    "$x ${axis_css(p.x)} $y ${axis_css(p.y)}"
+}
+
+priv fn axis_css(a: Axis) -> str {
+    match a.offset {
+        .Px(x) => "${number(x)}px",
+        .Percent(p) => "${number(p * 100.0)}%",
+        .Auto => "0px",
+    }
+}
+
+// Decode sizes --------------------------------------------------------------------------------
+
+/// The smallest longest side that `natural` can be decoded at and still be sharp in a box of
+/// `size`, fitted by `fit`: pixels for a box in pixels. A box with one side fits by that side
+/// alone. 0 means the natural size: the box is empty, or the image has no size.
+pub fn wanted(natural: layout.Size, size: layout.Size, fit: Fit) -> u32 {
+    if natural.w <= 0.0 || natural.h <= 0.0 || (size.w <= 0.0 && size.h <= 0.0) { return 0 }
+    let shown = if size.w > 0.0 && size.h > 0.0 {
+        let r = fit.place(natural, size, Position {})
+        // A stretched image needs its pixels along the side it is stretched most.
+        (r.w / natural.w).max(r.h / natural.h)
+    } else if size.w > 0.0 {
+        size.w / natural.w
+    } else {
+        size.h / natural.h
+    }
+    (natural.w.max(natural.h) * shown - NOISE).ceil().max(1.0).to_u32()
+}
+
+/// The size to decode an image of longest side `natural` at when `wanted` pixels are needed:
+/// `wanted` rounded up to a power of the square root of 2, so that views of nearly the same size
+/// share one decode. Never above the natural size, which 0 also asks for.
+pub fn bucket(natural: u32, wanted: u32) -> u32 {
+    if wanted == 0 || wanted >= natural { return natural }
+    let step: f64 = 0.0
+    loop {
+        let side = (step * 0.5).exp2().round()
+        if side >= wanted.to_f64() { return std.num.min(side.to_u32(), natural) }
+        step += 1.0
+    }
+}
+
+/// The largest view, in pixels, whose image decodes at exactly the size shown rather than at a
+/// bucket: an icon scaled by a few pixels looks soft.
+pub const EXACT_SIDE: u32 = 64
+
+/// The largest bitmap decoded at an exact size. Decoding a photo again for each size costs more
+/// than its softness.
+pub const EXACT_NATURAL: u32 = 1024
+
+/// The longest side a drawing is drawn at.
+pub const MAX_SIDE: u32 = 8192
+
+/// How a view shows an image: a box in points on a screen of `scale` pixels a point.
+@derive(Copy) pub struct Want { pub size: layout.Size = layout.Size {}, pub scale: f64 = 1.0, pub fit: Fit = .Cover }
+
+/// An image at its own size, as a canvas takes it.
+pub fn Want.natural(scale: f64) -> Want { Want { scale, fit: .Center } }
+
+/// The longest side in pixels to decode at. `density` is the one in the file's name, and
+/// `declared` the size in points the source gives itself, which wins over both when it is usable.
+pub fn Want.longest(w: Want, natural: Natural, density: f64, declared: Option<layout.Size>) -> u32 {
+    let own = natural.points(density)
+    if declared is .Some(size) && usable_size(size) { own = size }
+    let px = (wanted(own, w.size, w.fit).to_f64() * w.scale - NOISE).ceil().to_u32()
+    let small = px > 0 && px <= EXACT_SIDE
+    match natural {
+        .Vector(points) => {
+            if small { return px }
+            if px == 0 { px = std.num.max((points.w.max(points.h) * w.scale - NOISE).ceil().to_u32(), 1) }
+            bucket(MAX_SIDE, px)
+        }
+        .Pixels(p) => {
+            if small && p.longest() <= EXACT_NATURAL { return std.num.min(px, p.longest()) }
+            bucket(p.longest(), px)
+        }
+    }
+}
+
+/// What rounding errors add to a size that is a whole number of pixels: it must not become the
+/// next one.
+priv const NOISE: f64 = 0.000001

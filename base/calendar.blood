@@ -1,0 +1,441 @@
+// Ported from nsh crates/nsh-base/src/calendar.rs (Apache-2.0, Copyright 2026 Longbridge), changed. The
+// look follows nsh examples/nsh-gallery-ui and shadcn/ui's calendar.
+/// Days picked from months laid out in weeks, with views of the months and years to go far.
+namespace base
+
+pub struct CalendarOptions {
+    /// How many months stand side by side; fewer where the window is too narrow for them.
+    pub months: u64 = 1
+    /// A day of the month to show at first while nothing is picked; today's without one.
+    pub month: Option<dates.Date> = .None
+    /// The first and the last day that can be picked.
+    pub min: Option<dates.Date> = .None
+    pub max: Option<dates.Date> = .None
+    /// Other days that cannot be picked: weekends, single dates, a span.
+    pub disabled: Option<dates.Matcher> = .None
+    /// The years to choose from. Without them: those of `min` and `max`, else 50 to each side of today's.
+    pub years: Option<dates.YearRange> = .None
+    /// The weekday weeks begin on, `0` for Sunday; the language's without one.
+    pub first_day: Option<u8> = .None
+    /// Numbers the weeks as ISO 8601 does, by their Thursday.
+    pub week_numbers: bool = false
+    /// Picks the whole week of the pressed day. The value is then a range.
+    pub whole_weeks: bool = false
+    /// Fills the first and the last week with days of the months around.
+    pub outside_days: bool = true
+    /// Sends the start of a range, too, as a range without an end. An app that keeps it as its value
+    /// decides what becomes of it; otherwise it is dropped with the calendar.
+    pub sends_start: bool = false
+    pub enabled: bool = true
+    pub size: Size = .Medium
+    /// The language of the names and digits, such as `de-AT`; the user's when empty.
+    pub language: str = ""
+    pub words: DateWords = DateWords {}
+    /// What a screen reader calls it.
+    pub label: str = ""
+    /// Draws a border around it.
+    pub framed: bool = true
+    pub style: style.Style = style.Style {}
+}
+
+/// The shape of `value` says what is picked: one day (`.Single(.None)` while there is none), any number
+/// of days (`.Multiple([])`) or a range (`.Range(.None, .None)`). `send` gets each complete pick. An app
+/// that keeps its old value turns the pick down. `today` is the date of `dates.local_now()`.
+pub fn calendar<Msg>(
+    mut v: native.View<Msg>, key: str, value: dates.Selection, today: dates.Date, move o: CalendarOptions = CalendarOptions {},
+    send: (dates.Selection) -> Msg,
+) {
+    calendar_with(mut v, key, value, today, { mut _, move _ => () }, move o, send)
+}
+
+/// `calendar` with something of the app's own under the number of each day, such as a price or a dot.
+pub fn calendar_with<Msg>(
+    mut v: native.View<Msg>, key: str, value: dates.Selection, today: dates.Date, under: (mut native.View<Msg>, move dates.DayCell) -> (),
+    move o: CalendarOptions = CalendarOptions {}, send: (dates.Selection) -> Msg,
+) {
+    let CalendarOptions {
+        months, month, min, max, disabled, years, first_day, week_numbers, whole_weeks, outside_days, sends_start, enabled, size, language, words, label, framed, style: own
+    } = move o
+    let env = v.env()
+    let c = v.colors()
+    let id = v.id_of(key)
+    let s = CalendarSetup {
+        l: dates_locale(v, language), words: move words, cell: calendar_cell(size, env), months, month, min, max, disabled: move disabled, years, first_day,
+        week_numbers, whole_weeks, outside_days, enabled,
+    }
+    let wanted = if whole_weeks { value.shaped(.Range) } else { value.clone() }
+    let options = calendar_options(s, wanted.mode(), today, env)
+    let m = match v.model(id) { .Some(.Calendar(m)) => move m, _ => dates.Calendar.new(today, wanted, options.clone()) }
+    let before = calendar_focus_id(id, m)
+    m.set_options(move options)
+    m.set_today(today)
+    calendar_take_value(mut m, wanted, whole_weeks)
+
+    let look = style.new().self_align(.Start).shrink(0.0).gap(12.0)
+    if framed { look = (move look).pad(12.0).border(1.0, c.border).rounded(c.radius).bg(c.background).color(c.foreground) }
+    let _ = v.open(key, dimmed(move look, enabled).with(own), 0, native.Access { role: .Group, label: move label, disabled: !enabled })
+    let act = calendar_face(mut v, m, s, under)
+    let event: dates.CalendarEvent = .Ignored
+    let from_focus = act is .Some(.Focus(_)) | .Some(.Blur(_))
+    if act is .Some(what) && enabled { event = calendar_act(mut m, what, whole_weeks, env.touch) }
+    if enabled && v.key_at(id) is .Some(k) && dates_press(k) is .Some(press) {
+        event = calendar_key(mut m, press, whole_weeks)
+        if event != .Ignored { v.stop() }
+    }
+    v.close()
+
+    let after = calendar_focus_id(id, m)
+    if !from_focus && after != 0 && after != before { v.ask(.Focus(after)) }
+    match event {
+        .Changed(next) => v.send(send(next))
+        .Started(half) => if sends_start { v.send(send(half)) }
+        _ => ()
+    }
+    v.keep(id, .Model(.Calendar(move m)))
+}
+
+// ---- what the date pickers use, too ----
+
+priv const CALENDAR_MONTH_GAP: f64 = 16.0
+priv const CALENDAR_WEEK_GAP: f64 = 4.0
+priv const CALENDAR_WEEKDAYS: f64 = 24.0
+
+/// How a calendar is set up, for its model and for drawing it.
+priv struct CalendarSetup {
+    l: dates.Locale
+    words: DateWords
+    /// The side of a day.
+    cell: f64
+    /// The room something else takes beside the months.
+    beside: f64 = 0.0
+    months: u64
+    month: Option<dates.Date>
+    min: Option<dates.Date>
+    max: Option<dates.Date>
+    disabled: Option<dates.Matcher>
+    years: Option<dates.YearRange>
+    first_day: Option<u8>
+    week_numbers: bool
+    whole_weeks: bool
+    outside_days: bool
+    enabled: bool
+}
+
+/// What the user did in the drawn calendar.
+priv enum CalendarAct { Press(dates.CalendarItem), Hover(dates.Date), Focus(dates.CalendarItem), Blur(dates.CalendarItem) }
+
+/// A day is smaller than a button for the pointer, and as large as a finger needs on touch screens.
+priv fn calendar_cell(size: Size, env: native.Env) -> f64 { if env.touch { control_height(size, env).max(44.0) } else { size.height() - 4.0 } }
+
+priv fn calendar_month_width(s: CalendarSetup) -> f64 { s.cell * (if s.week_numbers { 8.0 } else { 7.0 }) }
+
+priv fn calendar_options(s: CalendarSetup, mode: dates.SelectionMode, today: dates.Date, env: native.Env) -> dates.CalendarOptions {
+    let fits = ((env.width - s.beside - 48.0 + CALENDAR_MONTH_GAP) / (calendar_month_width(s) + CALENDAR_MONTH_GAP)).max(1.0).to_u64()
+    let years = s.years
+    if years.is_none() && (s.min.is_some() || s.max.is_some()) {
+        let first = if s.min is .Some(d) { d.year } else { today.year - 50 }
+        let last = if s.max is .Some(d) { d.year } else { today.year + 49 }
+        years = .Some(dates.YearRange { start: first, end: last + 1 })
+    }
+    dates.CalendarOptions {
+        mode, months: std.num.clamp(s.months, 1, fits), first_day: s.first_day ?? s.l.first_day, disabled: dates_rules(s.min, s.max, s.disabled), years, month: s.month,
+        controlled: true, rtl: env.rtl,
+    }
+}
+
+/// Hands the app's value to the calendar. A week picked as a whole may begin or end in another month:
+/// the shown one stays.
+priv fn calendar_take_value(mut m: dates.Calendar, value: dates.Selection, whole_weeks: bool) {
+    let shown = m.month(0)
+    let last = m.month(m.month_count() - 1).month_end()
+    m.set_value(value)
+    if !whole_weeks || m.view() != .Days { return }
+    if value is .Range(.Some(start), .Some(end)) && end >= shown && start <= last {
+        for _ in 0..2u64 { if m.month(0) != shown { let _ = m.turn(shown > m.month(0)) } }
+    }
+}
+
+priv fn calendar_act(mut m: dates.Calendar, act: CalendarAct, whole_weeks: bool, touch: bool) -> dates.CalendarEvent {
+    match act {
+        .Press(item) => {
+            // What is pressed has the keyboard from then on. A day of a month that is not shown yet gets
+            // it when the picked value turns to its month.
+            let holds = !touch && item is .Day(_) | .Month(_) | .Year(_)
+            if holds && !m.focus_item(item) { m.focus() }
+            let event = if whole_weeks && item is .Day(day) { calendar_week(m, day) } else { m.press(item) }
+            if holds { let _ = m.focus_item(item) }
+            event
+        }
+        .Hover(day) => { let _ = m.hover(day); .Ignored }
+        .Focus(item) => { let _ = m.focus_item(item); .Ignored }
+        .Blur(item) => { if m.focused() == .Some(item) { m.blur() }; .Ignored }
+    }
+}
+
+priv fn calendar_key(mut m: dates.Calendar, press: dates.Press, whole_weeks: bool) -> dates.CalendarEvent {
+    if whole_weeks && press.key is .Enter | .Space && !press.shift && !press.modified && !press.repeat && m.focused() is .Some(.Day(day)) { return calendar_week(m, day) }
+    m.key(press)
+}
+
+priv fn calendar_week(m: dates.Calendar, day: dates.Date) -> dates.CalendarEvent {
+    if m.is_disabled(day) { .Ignored } else { .Changed(dates.Selection.week(day, m.options().first_day)) }
+}
+
+/// The node of an item in the calendar whose parts are in the node `root`, or `0` if it does not show.
+priv fn calendar_item_id(root: u64, m: dates.Calendar, item: dates.CalendarItem) -> u64 {
+    let body = native.child_id(root, "body", 0)
+    match item {
+        .Day(day) => {
+            let at = m.month(0).months_until(day)
+            if at < 0 || at >= m.month_count().to_i64() || m.view() != .Days { return 0 }
+            let row = m.weeks(at.to_u64())[0][0].days_until(day) / 7
+            native.child_id(native.child_id(native.child_id(body, "month-$at", 0), "week-$row", 0), day.iso(), 0)
+        }
+        .Month(n) => calendar_pick_id(body, n.to_i64() - 1, dates.MONTHS_PER_ROW, "$n")
+        .Year(y) => {
+            let picks = m.picks()
+            if m.view() != .Years || picks.is_empty() { return 0 }
+            calendar_pick_id(body, (y - picks[0].value).to_i64(), m.options().years_per_row, "$y")
+        }
+        _ => 0
+    }
+}
+priv fn calendar_pick_id(body: u64, index: i64, per_row: u64, key: str) -> u64 {
+    native.child_id(native.child_id(native.child_id(body, "picks", 0), "row-${index / per_row.to_i64()}", 0), key, 0)
+}
+
+/// The node of the day, month or year that has the keyboard, or `0`.
+priv fn calendar_focus_id(root: u64, m: dates.Calendar) -> u64 { if m.focused() is .Some(item) { calendar_item_id(root, m, item) } else { 0 } }
+
+/// Declares the header and the body of a calendar in the container being filled, and says what the
+/// event on its way did there.
+priv fn calendar_face<Msg>(mut v: native.View<Msg>, m: dates.Calendar, s: CalendarSetup, under: (mut native.View<Msg>, move dates.DayCell) -> ()) -> Option<CalendarAct> {
+    let env = v.env()
+    let act: Option<CalendarAct> = .None
+    calendar_head(mut v, m, s, mut act)
+    // As high as six weeks, so that nothing jumps when the months turn.
+    let rows = CALENDAR_WEEKDAYS + 6.0 * (s.cell + CALENDAR_WEEK_GAP)
+    let _ = v.open("body", dates_row(env).gap(CALENDAR_MONTH_GAP).min_h(rows))
+    if m.view() == .Days {
+        for i in 0..m.month_count() {
+            let look = style.new().grow(1.0).min_w(calendar_month_width(s)).gap(CALENDAR_WEEK_GAP)
+            let _ = v.open("month-$i", move look, 0, native.Access { role: .Grid, label: s.l.month_title(m.month(i)) })
+            calendar_weekdays(mut v, m, s)
+            let weeks = m.weeks(i)
+            for w in 0..weeks.len() { calendar_days(mut v, m, s, i, w, weeks[w], mut act, under) }
+            v.close()
+        }
+    } else {
+        calendar_picks(mut v, m, s, mut act)
+    }
+    v.close()
+    act
+}
+
+/// Previous and Next, and between them the month and the year to choose others, or with several months
+/// the name of each.
+priv fn calendar_head<Msg>(mut v: native.View<Msg>, m: dates.Calendar, s: CalendarSetup, mut act: Option<CalendarAct>) {
+    let env = v.env()
+    let months = m.month_count()
+    let years = m.view() == .Years
+    let back = m.can_turn(false) && (m.view() != .Days || !(s.min is .Some(d) && m.month(0) <= d.month_start()))
+    let on = m.can_turn(true) && (m.view() != .Days || !(s.max is .Some(d) && m.month(months - 1) >= d.month_start()))
+    let _ = v.open("head", dates_row(env).gap(CALENDAR_MONTH_GAP))
+    for i in 0..months {
+        let _ = v.open("head-$i", dates_row(env).items(.Center).grow(1.0).min_w(calendar_month_width(s)))
+        if i == 0 {
+            let name = if years { s.words.previous_years } else { s.words.previous_month }
+            if calendar_arrow(mut v, "previous", name, if env.rtl { icons.CHEVRON_RIGHT } else { icons.CHEVRON_LEFT }, back && s.enabled, s.cell) { act = .Some(.Press(.Previous)) }
+        } else {
+            let _ = v.add("room-before", .View, style.new().size(s.cell, s.cell))
+        }
+        let _ = v.open("title", dates_row(env).center().gap(2.0).grow(1.0).font_size(14.0).weight(500), 0, native.Access { role: .Heading, level: 2 })
+        if months > 1 {
+            v.text("name", s.l.month_title(m.month(i)), style.new().truncate())
+        } else {
+            // In the language's order: October 2026, but 2026年10月.
+            let year_first = s.l.text[0].field == .Year
+            if year_first { calendar_toggle(mut v, m, s, true, mut act) }
+            calendar_toggle(mut v, m, s, false, mut act)
+            if !year_first { calendar_toggle(mut v, m, s, true, mut act) }
+        }
+        v.close()
+        if i + 1 == months {
+            let name = if years { s.words.next_years } else { s.words.next_month }
+            if calendar_arrow(mut v, "next", name, if env.rtl { icons.CHEVRON_LEFT } else { icons.CHEVRON_RIGHT }, on && s.enabled, s.cell) { act = .Some(.Press(.Next)) }
+        } else {
+            let _ = v.add("room-after", .View, style.new().size(s.cell, s.cell))
+        }
+        v.close()
+    }
+    v.close()
+}
+
+priv fn calendar_arrow<Msg>(mut v: native.View<Msg>, key: str, label: str, mark: icons.Icon, enabled: bool, cell: f64) -> bool {
+    let look = button_look(.Ghost, .Medium, true, v.state(key), enabled, v.env(), v.colors()).size(cell, cell)
+    let pressed = v.open_press(key, move look, enabled: enabled, label: label.clone())
+    icon(mut v, "icon", mark)
+    v.close()
+    pressed
+}
+
+/// The shown month or year, which opens the view to choose another.
+priv fn calendar_toggle<Msg>(mut v: native.View<Msg>, m: dates.Calendar, s: CalendarSetup, year: bool, mut act: Option<CalendarAct>) {
+    let c = v.colors()
+    let key = if year { "year" } else { "month" }
+    let at = v.state(key)
+    let shown = m.month(0)
+    let name = if year { calendar_year_name(s.l, shown.year) } else { s.l.month_name(shown.month, .Long) }
+    let open = m.view() == (if year { dates.CalendarView.Years } else { .Months })
+    let look = style.new().row().items(.Center).gap(2.0).pad_x(6.0).h((s.cell - 4.0).max(24.0)).rounded(small_radius(c)).cursor(.Pointer)
+        .bg(if open || (at.hovered && s.enabled) { c.accent } else { style.Color.clear() })
+    let wants = native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_ACTIVE | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP | (if s.enabled { 0 } else { native.DISABLED })
+    let label = if year { s.words.choose_year.clone() } else { s.words.choose_month.clone() }
+    let id = v.open(key, ring(move look, at, c), wants, native.Access { role: .Button, label: move label, value: name.clone(), expanded: if open { .Yes } else { .No }, disabled: !s.enabled })
+    if v.take(id) is .Some(.Press { .. }) { act = .Some(.Press(if year { .YearToggle } else { .MonthToggle })) }
+    v.text("name", name)
+    icon(mut v, "arrow", if open { icons.CHEVRON_UP } else { icons.CHEVRON_DOWN }, size: 14.0, color: c.muted_foreground)
+    v.close()
+}
+
+/// The year with its unit where the language writes one: 2026年.
+priv fn calendar_year_name(l: dates.Locale, year: i32) -> str {
+    let out = l.year_name(year)
+    if l.unit_separators { for part in l.text { if part.field == .Year { out.push(part.after) } } }
+    move out
+}
+
+priv fn calendar_weekdays<Msg>(mut v: native.View<Msg>, m: dates.Calendar, s: CalendarSetup) {
+    let look = style.new().center().grow(1.0).min_w(s.cell).font_size(12.0).color(v.colors().muted_foreground)
+    let _ = v.open("weekdays", dates_row(v.env()).h(CALENDAR_WEEKDAYS - CALENDAR_WEEK_GAP), 0, native.Access { role: .Row })
+    if s.week_numbers { let _ = v.add("room", .View, style.new().w(s.cell)) }
+    for day in m.weekdays() {
+        let _ = v.open("day-$day", look.clone(), 0, native.Access { role: .ColumnHeader, label: s.l.weekday_name(day, .Long) })
+        v.text("name", s.l.weekday_name(day, .Short), style.new().truncate())
+        v.close()
+    }
+    v.close()
+}
+
+/// A week of the shown month `month`.
+priv fn calendar_days<Msg>(
+    mut v: native.View<Msg>, m: dates.Calendar, s: CalendarSetup, month: u64, row: u64, week: [dates.Date; 7], mut act: Option<CalendarAct>,
+    under: (mut native.View<Msg>, move dates.DayCell) -> (),
+) {
+    let c = v.colors()
+    let hot = s.whole_weeks && v.state("week-$row").hovered
+    let id = v.open("week-$row", dates_row(v.env()), if s.whole_weeks { native.WANTS_HOVER } else { 0 }, native.Access { role: .Row })
+    let _ = v.take(id)
+    if s.week_numbers {
+        // Every week has one Thursday, which decides its number.
+        let number: u8 = 0
+        for day in week { if day.weekday() == 4 { number = day.iso_week().week } }
+        let _ = v.open("number", style.new().center().size(s.cell, s.cell).font_size(12.0).color(c.muted_foreground), 0, native.Access { role: .RowHeader, label: "${s.words.week} $number" })
+        v.text("n", s.l.numbering.write("$number"))
+        v.close()
+    }
+    let cells = [m.cell(month, day) for day in week]
+    for cell in cells { if s.whole_weeks && cell.focused { hot = true } }
+    for i in 0..cells.len() {
+        let cell = cells[i]
+        if cell.outside && !s.outside_days {
+            let _ = v.add(cell.date.iso(), .View, style.new().grow(1.0).min_w(s.cell).min_h(s.cell))
+            continue
+        }
+        if hot { cell.preview = dates.Span { middle: true } }
+        if calendar_day(mut v, s, cell, i, under) is .Some(what) { act = .Some(what) }
+    }
+    v.close()
+}
+
+priv fn calendar_day<Msg>(mut v: native.View<Msg>, s: CalendarSetup, cell: dates.DayCell, column: u64, under: (mut native.View<Msg>, move dates.DayCell) -> ()) -> Option<CalendarAct> {
+    let c = v.colors()
+    let env = v.env()
+    let key = cell.date.iso()
+    let at = v.state(key)
+    let live = s.enabled && !cell.disabled
+    let wants = native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_ACTIVE | native.WANTS_FOCUS | native.WANTS_KEYS
+        | (if live { native.FOCUSABLE } else { native.DISABLED }) | (if live && cell.stop { native.TAB_STOP } else { 0 })
+    let access = native.Access {
+        role: .Button, label: s.l.format_date(cell.date, .Full), hint: if cell.today { s.words.today.clone() } else { "" },
+        selected: if cell.selected { .Yes } else { .No }, disabled: !live,
+    }
+    let id = v.open(key, style.new().items(.Center).grow(1.0).min_w(s.cell).min_h(s.cell).cursor(if live { .Pointer } else { .Default }), wants, move access)
+    let act: Option<CalendarAct> = match v.take(id) {
+        .Some(.Press { .. }) => .Some(.Press(.Day(cell.date)))
+        .Some(.Hover(on)) => if on && !env.touch { .Some(.Hover(cell.date)) } else { .None }
+        .Some(.Focus { on, .. }) => if on { .Some(.Focus(.Day(cell.date))) } else { .Some(.Blur(.Day(cell.date))) }
+        _ => .None
+    }
+    let filled = cell.selected && !cell.range.middle
+    let span = if cell.preview == (dates.Span {}) { cell.range } else { cell.preview }
+    if span.middle || span.start != span.end {
+        let _ = v.add("band", .View, calendar_band(span, column, filled, s.cell, env.rtl, c), .None, 0, native.Access { hidden: true })
+    }
+    let lit = cell.today && !cell.selected || at.hovered && live && !env.touch
+    let look = style.new().center().size(s.cell, s.cell).rounded(control_radius(c)).font_size(if env.touch { 16.0 } else { 14.0 })
+        .bg(if filled { c.primary } else if lit { c.accent } else { style.Color.clear() })
+        .color(if filled { c.primary_foreground } else if cell.outside || cell.disabled { c.muted_foreground } else { c.foreground })
+    if at.pressed && live { look = (move look).opacity(0.7) }
+    if cell.disabled { look = (move look).opacity(0.5) }
+    let _ = v.open("face", ring(move look, at, c))
+    v.text("n", s.l.day_name(cell.date.day), style.new().truncate())
+    v.close()
+    under(mut v, cell)
+    v.close()
+    act
+}
+
+/// A range is a band behind its days. It ends under the middle of a filled day, and with rounded corners
+/// at the edges of the week and at the day the mouse or the keyboard is on.
+priv fn calendar_band(span: dates.Span, column: u64, filled: bool, height: f64, rtl: bool, c: style.Palette) -> style.Style {
+    let look = style.new().absolute().top(0.0).h(height).bg(c.accent)
+    let ends_left = if rtl { span.end } else { span.start }
+    let ends_right = if rtl { span.start } else { span.end }
+    look.box.inset.left = if ends_left && filled { .Percent(0.5) } else { .Px(0.0) }
+    look.box.inset.right = if ends_right && filled { .Percent(0.5) } else { .Px(0.0) }
+    let r = control_radius(c)
+    let left = if column == (if rtl { 6 } else { 0 }) || ends_left { r } else { 0.0 }
+    let right = if column == (if rtl { 0 } else { 6 }) || ends_right { r } else { 0.0 }
+    look.look.radius = style.Corners { tl: left, bl: left, tr: right, br: right }
+    move look
+}
+
+/// The twelve months, or a page of years.
+priv fn calendar_picks<Msg>(mut v: native.View<Msg>, m: dates.Calendar, s: CalendarSetup, mut act: Option<CalendarAct>) {
+    let env = v.env()
+    let c = v.colors()
+    let months = m.view() == .Months
+    let per_row = if months { dates.MONTHS_PER_ROW } else { m.options().years_per_row }
+    let picks = m.picks()
+    let title = if months { s.words.choose_month.clone() } else { s.words.choose_year.clone() }
+    let _ = v.open("picks", style.new().grow(1.0).min_w(calendar_month_width(s)), 0, native.Access { role: .Grid, label: move title })
+    for row in 0..(picks.len() + per_row - 1) / per_row {
+        let _ = v.open("row-$row", dates_row(env).items(.Center).gap(4.0).grow(1.0), 0, native.Access { role: .Row })
+        for i in row * per_row..std.num.min((row + 1) * per_row, picks.len()) {
+            let pick = picks[i]
+            let key = "${pick.value}"
+            let at = v.state(key)
+            let item: dates.CalendarItem = if months { .Month(pick.value.to_u8()) } else { .Year(pick.value) }
+            let look = style.new().center().flex(1.0).h(s.cell).rounded(control_radius(c)).cursor(.Pointer)
+                .bg(if pick.selected { c.primary } else if at.hovered && s.enabled { c.accent } else { style.Color.clear() })
+                .color(if pick.selected { c.primary_foreground } else { c.foreground }).font_size(14.0)
+            if at.pressed { look = (move look).opacity(0.7) }
+            let wants = native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_ACTIVE | native.WANTS_FOCUS | native.WANTS_KEYS
+                | (if s.enabled { native.FOCUSABLE } else { native.DISABLED }) | (if s.enabled && pick.stop { native.TAB_STOP } else { 0 })
+            let name = if months { s.l.month_name(pick.value.to_u8(), .Long) } else { calendar_year_name(s.l, pick.value) }
+            let id = v.open(key, ring(move look, at, c), wants, native.Access { role: .Button, label: move name, selected: if pick.selected { .Yes } else { .No }, disabled: !s.enabled })
+            match v.take(id) {
+                .Some(.Press { .. }) => act = .Some(.Press(item))
+                .Some(.Focus { on, .. }) => act = if on { .Some(.Focus(item)) } else { .Some(.Blur(item)) }
+                _ => ()
+            }
+            v.text("name", if months { s.l.month_name(pick.value.to_u8(), .Short) } else { s.l.year_name(pick.value) }, style.new().truncate())
+            v.close()
+        }
+        // A last row that is not full keeps its columns.
+        for i in picks.len()..std.num.max((row + 1) * per_row, picks.len()) { let _ = v.add("room-$i", .View, style.new().flex(1.0)) }
+        v.close()
+    }
+    v.close()
+}

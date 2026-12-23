@@ -1,0 +1,191 @@
+/// The widget tree an app declares. `draw` rebuilds it from state on every update; `native.diff`
+/// then works out which native widgets really have to change.
+namespace native
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Column, Row, Label, Button, Checkbox, Field, Slider }
+
+/// Space around and between a container's children, in points.
+@derive(Copy, Eq)
+pub struct Box {
+    pub gap: u32 = 8
+    pub pad: u32 = 0
+    /// Take the free space along the parent's direction.
+    pub grow: bool = false
+}
+
+@derive(Copy)
+pub struct LabelOptions {
+    /// Take the free space along the parent's direction.
+    pub grow: bool = false
+}
+
+@derive(Copy)
+pub struct ButtonOptions { pub enabled: bool = true }
+
+/// One declared widget. Nodes are stored in pre-order, so a parent always precedes its children.
+pub struct Node {
+    /// Hash of the key path from the root, so a widget keeps its identity when siblings change.
+    pub id: u64
+    /// `0` for the top of the tree.
+    pub parent: u64
+    pub kind: Kind
+    /// Label and button caption, checkbox caption, or the content of a field.
+    pub text: str = ""
+    /// Placeholder of a field.
+    pub hint: str = ""
+    /// Slider position, or `1.0` for a ticked checkbox.
+    pub value: f64 = 0.0
+    pub lo: f64 = 0.0
+    pub hi: f64 = 0.0
+    pub enabled: bool = true
+    pub box: Box = Box {}
+}
+
+/// What the user did to a widget.
+pub enum Input {
+    Press
+    Toggle(bool)
+    Text(str)
+    Number(f64)
+}
+
+pub struct Event {
+    pub id: u64
+    pub input: Input
+}
+
+/// Builder passed to `draw`. While an event is being routed it also collects the app's reply: the
+/// widget the event belongs to turns it into a message, so handlers are never stored.
+pub struct View<Msg> {
+    priv nodes: Vec<Node>
+    priv seen: Set<u64>
+    priv open: Vec<u64>
+    priv event: Option<Event>
+    priv reply: Option<Msg>
+}
+
+pub fn View.new<Msg>(move event: Option<Event>) -> View<Msg> {
+    View<Msg> { nodes: [], seen: Set.new(), open: [], event: move event, reply: .None }
+}
+
+/// The id of the widget called `key` inside the container `parent` (`0` at the top). `copy` tells
+/// apart widgets that share a key: the first is `0`.
+@overflow(wrap)
+pub fn child_id(parent: u64, key: str, copy: u64) -> u64 {
+    // FNV-1a over the parent's id, the key and the copy. 0xff never occurs in UTF-8, so a copy
+    // cannot be mistaken for a longer key or for a child of the first widget.
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..8u64 {
+        h = (h ^ ((parent >> (i * 8)) & 0xff)) * 0x100000001b3
+    }
+    for i in 0..key.len() {
+        h = (h ^ key.byte(i).to_u64()) * 0x100000001b3
+    }
+    if copy > 0 { h = (((h ^ 0xff) * 0x100000001b3) ^ copy) * 0x100000001b3 }
+    // `0` means "no widget" to the hosts.
+    if h == 0 { 1 } else { h }
+}
+
+/// The id of a widget by its path of keys, such as `native.id(["root", "buttons", "add"])`.
+pub fn id(path: [str]) -> u64 {
+    let at: u64 = 0
+    for key in path { at = child_id(at, key, 0) }
+    at
+}
+
+priv fn View.parent_id<Msg>(v: View<Msg>) -> u64 {
+    if v.open.len() == 0 { 0 } else { v.open[v.open.len() - 1] }
+}
+
+/// Reserves the id for `key`. A key used twice in one container still gets its own widget.
+priv fn View.claim<Msg>(mut v: View<Msg>, key: str) -> u64 {
+    let parent = v.parent_id()
+    let copy: u64 = 0
+    let at = child_id(parent, key, copy)
+    while !v.seen.insert(at) {
+        copy += 1
+        at = child_id(parent, key, copy)
+    }
+    at
+}
+
+/// Takes the pending event's input if it is addressed to `id`.
+priv fn View.take_input<Msg>(mut v: View<Msg>, id: u64) -> Option<Input> {
+    let mine = match v.event { .Some(e) => e.id == id, .None => false }
+    if !mine { return .None }
+    let .Some(e) = std.mem.replace(mut v.event, .None) else { return .None }
+    .Some(e.input)
+}
+
+/// Opens a container; what is declared until the matching `close` goes inside it. Use this in a
+/// function that calls itself, where Blood cannot pass `col` and `row` a closure.
+pub fn View.open<Msg>(mut v: View<Msg>, kind: Kind, key: str, box: Box) requires kind == .Column || kind == .Row {
+    let parent = v.parent_id()
+    let id = v.claim(key)
+    v.nodes.push(Node { id, parent, kind, box })
+    v.open.push(id)
+}
+
+/// Closes the container opened last.
+pub fn View.close<Msg>(mut v: View<Msg>) requires v.open.len() > 0 {
+    let _ = v.open.pop() ?? 0
+}
+
+/// Stacks its children top to bottom.
+pub fn View.col<Msg>(mut v: View<Msg>, key: str, box: Box, body: |mut View<Msg>| -> ()) {
+    v.open(.Column, key, box)
+    body(mut v)
+    v.close()
+}
+
+/// Lays its children out left to right.
+pub fn View.row<Msg>(mut v: View<Msg>, key: str, box: Box, body: |mut View<Msg>| -> ()) {
+    v.open(.Row, key, box)
+    body(mut v)
+    v.close()
+}
+
+pub fn View.label<Msg>(mut v: View<Msg>, key: str, text: str, options: LabelOptions = LabelOptions {}) {
+    let parent = v.parent_id()
+    let id = v.claim(key)
+    v.nodes.push(Node { id, parent, kind: .Label, text: text.clone(), box: Box { grow: options.grow } })
+}
+
+pub fn View.button<Msg>(mut v: View<Msg>, key: str, text: str, move msg: Msg, options: ButtonOptions = ButtonOptions {}) {
+    let parent = v.parent_id()
+    let id = v.claim(key)
+    if v.take_input(id) is .Some(.Press) { v.reply = .Some(move msg) }
+    v.nodes.push(Node { id, parent, kind: .Button, text: text.clone(), enabled: options.enabled })
+}
+
+/// `send` turns the new state of the tick into a message.
+pub fn View.checkbox<Msg>(mut v: View<Msg>, key: str, text: str, checked: bool, send: |bool| -> Msg) {
+    let parent = v.parent_id()
+    let id = v.claim(key)
+    if v.take_input(id) is .Some(.Toggle(on)) { v.reply = .Some(send(on)) }
+    let value = if checked { 1.0 } else { 0.0 }
+    v.nodes.push(Node { id, parent, kind: .Checkbox, text: text.clone(), value })
+}
+
+/// A single-line text field showing `text`. `send` turns each edit into a message.
+pub fn View.field<Msg>(mut v: View<Msg>, key: str, text: str, hint: str, send: |move str| -> Msg) {
+    let parent = v.parent_id()
+    let id = v.claim(key)
+    if v.take_input(id) is .Some(.Text(next)) { v.reply = .Some(send(next.clone())) }
+    v.nodes.push(Node { id, parent, kind: .Field, text: text.clone(), hint: hint.clone(), box: Box { grow: true } })
+}
+
+/// A slider from `lo` to `hi`. `send` turns each new position into a message.
+pub fn View.slider<Msg>(mut v: View<Msg>, key: str, value: f64, lo: f64, hi: f64, send: |f64| -> Msg) {
+    let parent = v.parent_id()
+    let id = v.claim(key)
+    if v.take_input(id) is .Some(.Number(x)) { v.reply = .Some(send(x)) }
+    v.nodes.push(Node { id, parent, kind: .Slider, value, lo, hi, box: Box { grow: true } })
+}
+
+/// Ends the pass: the declared tree and, when an event was routed, the message it produced.
+pub fn View.finish<Msg>(move v: View<Msg>) -> (Vec<Node>, Option<Msg>) {
+    let View { nodes, reply, .. } = move v
+    (move nodes, move reply)
+}

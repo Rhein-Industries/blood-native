@@ -1,0 +1,206 @@
+// Ported from nsh crates/nsh-base/src/popup.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Whether a popup is open, who decides that, and its life from its first frame to the end of its
+/// exit.
+namespace placement
+
+/// Why a popup opened or closed.
+@derive(Copy, Eq, Show) pub enum Reason {
+    TriggerPress
+    PressOutside
+    /// The backdrop of a sheet was pressed.
+    BackdropPress
+    /// A sheet was swiped toward its edge.
+    Swipe
+    /// Escape or the back button.
+    Cancel
+    /// An item was chosen.
+    Select
+    /// The pointer rested on its trigger, or left it.
+    Hover
+    /// The keyboard focus came or went.
+    Focus
+    /// A finger was held on its trigger.
+    LongPress
+    /// A context menu was asked for: a secondary click, the menu key or an assistive technology.
+    ContextMenu
+    /// The user typed in its input.
+    InputChange
+}
+
+/// The user opened or closed a popup.
+@derive(Copy, Eq, Show) pub struct Change { pub open: bool, pub reason: Reason }
+
+/// Whether a popup is open. It keeps that itself, unless the app controls it: then the app is asked,
+/// and what it says next is the answer.
+@derive(Copy) pub struct OpenState {
+    priv own: bool = false
+    priv controlled: Option<bool> = .None
+    /// What the app was asked for and has not answered.
+    priv asked: Option<bool> = .None
+    priv closed_by: Option<Reason> = .None
+}
+
+/// One that starts out open.
+pub fn OpenState.opened() -> OpenState { OpenState { own: true } }
+
+/// One the app controls.
+pub fn OpenState.controlled_as(open: bool) -> OpenState { OpenState { controlled: .Some(open) } }
+
+pub fn OpenState.is_open(o: OpenState) -> bool { o.controlled ?? o.own }
+
+/// The user asks for it to be `open`. `.Some` when that is a change, which the app hears of; asking
+/// again before the app answered is none.
+pub fn OpenState.ask(mut o: OpenState, open: bool, reason: Reason) -> Option<Change> {
+    if !open { o.closed_by = .Some(reason) }
+    if (o.asked ?? o.is_open()) == open { return .None }
+    if o.controlled.is_some() { o.asked = .Some(open) } else { o.own = open }
+    .Some(Change { open, reason })
+}
+
+/// The app says whether it is open: after it heard of a [[Change]], and whenever it likes. A popup
+/// it says that of is controlled from then on. `None` leaves it to the popup again.
+pub fn OpenState.answer(mut o: OpenState, open: Option<bool>) {
+    // Kept open against the user's wish: the reason goes with the refusal.
+    if o.asked is .Some(false) && (open ?? false) { o.closed_by = .None }
+    if open.is_none() && o.controlled is .Some(was) { o.own = was }
+    o.controlled = open
+    o.asked = .None
+}
+
+/// Why the user closed it, read once as it goes. `None` when the app closed it.
+pub fn OpenState.take_closed_by(mut o: OpenState) -> Option<Reason> {
+    let by = o.closed_by
+    o.closed_by = .None
+    by
+}
+
+/// Closes it without a word to the app when it keeps its own state: a trigger that is disabled while
+/// its popup is open does not open it again when it is enabled.
+pub fn OpenState.reset(mut o: OpenState) { if o.controlled.is_none() { o.own = false } }
+
+/// Where a popup is in its life.
+@derive(Copy, Eq, Show) pub enum Status {
+    /// Not there.
+    Gone
+    /// In its first frame, with its starting look.
+    Starting
+    Open
+    /// Closed, with its ending look until its exit has run. It takes no presses and no keys.
+    Ending
+}
+
+/// How a popup comes and goes.
+@derive(Copy, Eq) pub struct Motion {
+    /// It has a starting look, which it moves on from.
+    pub enters: bool = false
+    /// How long its exit runs. 0: it goes at once.
+    pub exit_ms: f64 = 0.0
+}
+
+/// What the app hears of a popup's life, whoever opened or closed it.
+@derive(Copy, Eq, Show) pub enum Life {
+    /// It is all there: focus can move into it.
+    Opened
+    /// It is all gone.
+    Closed
+}
+
+/// How long a popup waits for its first frame before it counts as drawn without one (a window that
+/// is not on screen).
+priv const FIRST_FRAME: f64 = 50.0
+/// The longest a popup stays for its exit.
+priv const EXIT_CAP: f64 = 2000.0
+
+/// A popup's life. Call [[Presence.follow]] after every event and at [[Presence.wake]], and
+/// [[Presence.drawn]] when a frame with the popup in it was drawn.
+@derive(Copy) pub struct Presence {
+    pub status: Status = .Gone
+    /// The app heard that it opened.
+    priv told: bool = false
+    priv until: f64 = 0.0
+}
+
+/// On screen: open or on its way out.
+pub fn Presence.is_shown(p: Presence) -> bool { p.status != .Gone }
+
+/// Follows whether the popup is `open` and how far its exit is. Opened on its way out it is taken
+/// back, without a word to the app.
+pub fn Presence.follow(mut p: Presence, open: bool, m: Motion, now: f64) -> Option<Life> {
+    if open && !(p.status is .Starting | .Open) {
+        p.status = if p.status == .Gone && m.enters { .Starting } else { .Open }
+        p.until = now + FIRST_FRAME
+    } else if !open && p.status is .Starting | .Open {
+        p.status = .Ending
+        // An exit without a length ends right here.
+        p.until = now + m.exit_ms.min(EXIT_CAP).max(0.0)
+    }
+    if !(p.wake() is .Some(at) && now >= at) { return .None }
+    // No frame came, or the exit has run.
+    if p.status != .Ending { return p.drawn() }
+    p.status = .Gone
+    // Gone before it was ever drawn: it neither opened nor closed.
+    if !p.told { return .None }
+    p.told = false
+    .Some(.Closed)
+}
+
+/// A frame with the popup in it was drawn: from the next one on it has its open look.
+pub fn Presence.drawn(mut p: Presence) -> Option<Life> {
+    if p.status != .Starting && p.status != .Open { return .None }
+    p.status = .Open
+    if p.told { return .None }
+    p.told = true
+    .Some(.Opened)
+}
+
+/// When to call [[Presence.follow]] again without an event. `None`: nothing is due.
+pub fn Presence.wake(p: Presence) -> Option<f64> {
+    if p.status == .Gone || (p.status != .Ending && p.told) { .None } else { .Some(p.until) }
+}
+
+/// What the app runs on, and how it is used right now.
+@derive(Copy, Eq) pub struct Host {
+    /// A touch screen: popups have backdrops, and nothing hovers.
+    pub touch: bool = false
+    /// macOS or iOS: a popup the pointer opened gives the focus back to where it was, and the focus
+    /// shows no tooltips.
+    pub apple: bool = false
+    /// The last input was a key.
+    pub keyboard: bool = false
+    /// The user asked for less motion.
+    pub reduced_motion: bool = false
+}
+
+/// The motion as the user wants it: none when they asked for less.
+pub fn Motion.on(m: Motion, host: Host) -> Motion { if host.reduced_motion { Motion {} } else { m } }
+
+/// Where the keyboard focus goes when a popup closes.
+@derive(Copy, Eq, Show) pub enum FocusBack {
+    /// It stays where it is.
+    Stay
+    ToTrigger
+    /// To the view that had it when the popup opened.
+    ToOrigin
+}
+
+/// Where the focus goes as a popup that has it closes for `closed_by`. A press outside has put the
+/// focus where it pressed, and a finger asks for no focus on the trigger. `opened_by_keys` says
+/// whether a key was the last input as it opened.
+pub fn focus_back(host: Host, closed_by: Option<Reason>, opened_by_keys: bool) -> FocusBack {
+    if (closed_by is .Some(.PressOutside)) || (host.touch && !host.keyboard) { return .Stay }
+    if host.apple && !opened_by_keys { .ToOrigin } else { .ToTrigger }
+}
+
+/// How a list or menu is presented.
+@derive(Copy, Eq, Show) pub enum Presentation {
+    /// A sheet on touch screens, a popup at its trigger elsewhere.
+    Auto
+    Popover
+    Sheet
+}
+
+/// Whether it is a sheet at the bottom of the screen. While it is on screen pass what it is now in
+/// `shown`: it stays that until it is gone.
+pub fn Presentation.is_sheet(p: Presentation, host: Host, shown: Option<bool> = .None) -> bool {
+    shown ?? match p { .Auto => host.touch, .Popover => false, .Sheet => true }
+}

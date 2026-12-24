@@ -1,5 +1,7 @@
 # Porting Native Shell (nsh) to Blood: guide for agents
 
+**Before you start, and again after each merge of the trunk:** read the parts of `/tmp/claude-0/s/582132403189/scratchpad/for-others.md` that concern your folders. Finished packages say there what they need from hosts, components and tools. In short, since 24 December 14:31 UTC: the wire is at version 4 (each operation carries its length; the list for hosts is at the end of `desktop/host/bn_wire.h`), hosts send the new facts, exit codes and access actions, call `bn_turn` inside the system's own loops, and take messages from outside as posts.
+
 We are porting nsh (Rust, native-UI framework) to **Blood** as the public beta repository
 `blood-native`. You own ONE package. Work from nsh's real source, not from memory of similar tools.
 

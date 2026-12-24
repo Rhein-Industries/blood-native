@@ -1,0 +1,209 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/transform/replace.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Replacing and deleting as someone editing expects it: a range that covers a node whole takes the
+/// node too, and pasted content keeps the nodes that define it.
+namespace richtext
+
+/// Replaces a part of the document with a slice, reading `from`, `to` and the slice's open start as
+/// hints. The range may grow over nodes it covers whole, and a node of the slice that its type says
+/// defines its content, such as a heading, stays around it.
+pub fn Transform.replace_range(mut t: Transform, schema: Schema, from: u64, to: u64, slice: Slice) fails { Error } {
+    check_range(t.doc, from, to)?
+    if !is_open_as_said(slice) { fail replace_error("The slice is open deeper than it is") }
+    if slice.size() == 0 {
+        t.delete_range(schema, from, to)?
+        return
+    }
+    let step = plan_replace_range(t.doc, schema, from, to, slice)
+    if step is .Some(s) { t.step(schema, s.clone())? }
+}
+
+priv fn plan_replace_range(doc: Node, schema: Schema, from: u64, to: u64, slice: Slice) -> Option<Step> {
+    let a = resolve_in(doc, from)
+    let b = resolve_in(doc, to)
+    if fits_as_is(a, b, schema, slice) { return .Some(Step.replace(from, to, slice.clone())) }
+
+    // The depths whose node may be replaced, the document itself never. Negative ones replace from
+    // before their node, but only to `to`.
+    let preferred: i64 = 0 - a.depth.to_i64() - 1
+    let covered = covered_depths(a, b).filter({ d => d > 0 })
+    let targets: Vec<i64> = []
+    // Rather a node that is covered whole, as long as none that defines its content is left for it.
+    let d = a.depth
+    let start = from
+    while d > 0 {
+        let kind = a.node(d).kind
+        if kind.is_defining_as_context() || kind.is_isolating() { break }
+        start = start.saturating_sub(1)
+        if covered.contains(d) { preferred = d.to_i64() }
+        else if a.before(d) == start { targets.push(0 - d.to_i64()) }
+        d -= 1
+    }
+    targets.push(0 - a.depth.to_i64() - 1)
+    targets.reverse()
+    for d in covered { targets.push(d.to_i64()) }
+    let first_target = targets.find_index({ d => d == preferred }) ?? 0
+
+    // The nodes down the slice's open start.
+    let left: Vec<view Node> = []
+    let level: view Fragment = slice.content
+    while level.nodes.len() > 0 {
+        let n: view Node = level.nodes[0]
+        left.push(n)
+        if left.len() > slice.open_start { break }
+        level = n.content
+    }
+    // Keep the nodes right above the content that define it, and maybe a plain textblock between.
+    let kept = slice.open_start
+    let around: view Node = a.node(preferred.abs().to_u64() - 1)
+    let i = slice.open_start
+    while i > 0 {
+        i -= 1
+        if i >= left.len() { break }
+        let n: view Node = left[i]
+        let defines = n.kind.is_defining_for_content()
+        if defines && !n.same_markup(around) { kept = i }
+        else if defines || !n.is_textblock() { break }
+    }
+
+    let j = slice.open_start + 1
+    while j > 0 {
+        j -= 1
+        let open = (j + kept + 1) % (slice.open_start + 1)
+        if open >= left.len() { continue }
+        let insert: view Node = left[open]
+        for i in 0..targets.len() {
+            // From the preferred one on, around.
+            let target = targets[(i + first_target) % targets.len()]
+            let depth = target.abs().to_u64()
+            let index = a.index(depth - 1)
+            if !a.node(depth - 1).can_replace_with(schema, index, index, insert.kind, insert.marks) { continue }
+            let closed = Slice { content: close_content(schema, slice.content, 0, slice.open_start, open, .None), open_start: open, open_end: slice.open_end }
+            return replace_step(doc, schema, a.before(depth), if target < 0 { to } else { b.after(depth) }, closed)
+        }
+    }
+
+    // Nothing takes it as it is: fit it in, over more and more of the covered nodes.
+    let start_at = from
+    let end_at = to
+    let i = targets.len()
+    while i > 0 {
+        i -= 1
+        let step = replace_step(doc, schema, start_at, end_at, slice)
+        if step is .Some(_) { return step }
+        if targets[i] < 0 { continue }
+        let depth = targets[i].to_u64()
+        start_at = a.before(depth)
+        end_at = b.after(depth)
+    }
+    .None
+}
+
+/// The content of a slice that was open `old_open` deep as it is when only open `new_open` deep:
+/// the nodes that are now closed get what they need.
+priv fn close_content(schema: Schema, content: Fragment, depth: u64, old_open: u64, new_open: u64, parent: Option<NodeType>) -> Fragment {
+    let out = content.clone()
+    if depth < old_open && content.nodes.len() > 0 {
+        let first: view Node = content.nodes[0]
+        out = out.with_child(0, first.with_content(close_content(schema, first.content, depth + 1, old_open, new_open, .Some(first.kind))))
+    }
+    if depth > new_open && parent is .Some(p) {
+        let at = p.content_match()
+        if at.fill_before(schema, out, false, 0) is .Some(before) {
+            let all = before.clone()
+            all.append(out)
+            out = all
+        }
+        if at.match_fragment(schema, out, 0, out.len()) is .Some(end) && end.fill_before(schema, Fragment.new(), true, 0) is .Some(after) {
+            out.append(after.clone())
+        }
+    }
+    out
+}
+
+/// Replaces a part of the document with a node. When there is nothing in the range and the node
+/// cannot be there, it goes to the nearest place around it that takes it.
+pub fn Transform.replace_range_with(mut t: Transform, schema: Schema, from: u64, to: u64, move node: Node) fails { Error } {
+    let start = from
+    let end = to
+    if !node.is_inline() && from == to && t.doc.resolve(from)?.parent().content.size > 0
+        && insert_point(t.doc, schema, from, node.kind) is .Some(point) {
+        start = point
+        end = point
+    }
+    t.replace_range(schema, start, end, Slice.new(Fragment.of([move node]), 0, 0))?
+}
+
+/// Deletes a part of the document, with the nodes it covers whole as far as what is left is valid.
+pub fn Transform.delete_range(mut t: Transform, schema: Schema, from: u64, to: u64) fails { Error } {
+    check_range(t.doc, from, to)?
+    let r = deleted_range(t.doc, schema, from, to)
+    t.delete(schema, r.from, r.to)?
+}
+
+priv fn deleted_range(doc: Node, schema: Schema, from: u64, to: u64) -> Range {
+    let start = from
+    let end = to
+    let first = resolve_in(doc, from)
+    let last = resolve_in(doc, to)
+    // From the start of one textblock to the start of another it is the blocks before the second.
+    if first.parent().is_textblock() && last.parent().is_textblock() && first.start(first.depth) != last.start(last.depth)
+        && first.parent_offset == 0 && last.parent_offset == 0 {
+        let shared = first.shared_depth(to)
+        if !isolates_below(first, shared) && !isolates_below(last, shared) {
+            start = before_starts(first)
+            end = before_starts(last)
+        }
+    }
+    let a = resolve_in(doc, start)
+    let b = resolve_in(doc, end)
+    let covered = covered_depths(a, b)
+    for i in 0..covered.len() {
+        let d = covered[i]
+        let is_last = i == covered.len() - 1
+        if (is_last && d == 0) || a.node(d).kind.content_match().valid_end(schema) { return Range { from: a.start(d), to: b.end(d) } }
+        if d > 0 && (is_last || a.node(d - 1).can_replace(schema, a.index(d - 1), b.index_after(d - 1), Fragment.new(), 0, 0)) {
+            return Range { from: a.before(d), to: b.after(d) }
+        }
+    }
+    let d: u64 = 1
+    while d <= a.depth && d <= b.depth {
+        if start - a.start(d) == a.depth - d && end > a.end(d) && b.end(d) - end != b.depth - d && a.start(d - 1) == b.start(d - 1)
+            && a.node(d - 1).can_replace(schema, a.index(d - 1), b.index(d - 1), Fragment.new(), 0, 0) {
+            return Range { from: a.before(d), to: end }
+        }
+        d += 1
+    }
+    Range { from: start, to: end }
+}
+
+priv fn isolates_below(p: ResolvedPos, depth: u64) -> bool {
+    for d in depth + 1..p.depth + 1 {
+        if p.node(d).kind.is_isolating() { return true }
+    }
+    false
+}
+
+/// The position moved out of the start of every node it is at the start of.
+priv fn before_starts(p: ResolvedPos) -> u64 {
+    let pos = p.pos
+    let d = p.depth
+    while d > 0 && pos == p.start(d) {
+        pos = p.before(d)
+        d -= 1
+    }
+    pos
+}
+
+/// The depths at which all of the node's content is between two positions, innermost first.
+priv fn covered_depths(a: ResolvedPos, b: ResolvedPos) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let d = std.num.min<u64>(a.depth, b.depth) + 1
+    while d > 0 {
+        d -= 1
+        let start = a.start(d)
+        if start + (a.depth - d) < a.pos || b.end(d) > b.pos + (b.depth - d) || a.node(d).kind.is_isolating() || b.node(d).kind.is_isolating() { break }
+        let next_blocks = d > 0 && d == a.depth && d == b.depth && a.parent().is_textblock() && b.parent().is_textblock() && b.start(d - 1) + 1 == start
+        if start == b.start(d) || next_blocks { out.push(d) }
+    }
+    out
+}

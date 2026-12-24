@@ -1,0 +1,179 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/transform/transform.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Marks given to and taken from parts of a document.
+namespace richtext
+
+/// Which marks to take away.
+@derive(Eq) pub enum MarkMatch {
+    /// This mark, with these attributes.
+    Mark { mark: Mark }
+    /// Every mark of a type.
+    Type { kind: MarkType }
+    All
+}
+
+priv fn pick_marks(m: MarkMatch, set: Vec<Mark>) -> Vec<Mark> {
+    match m {
+        .Mark { mark } => set.filter({ other => other == mark }),
+        .Type { kind } => set.filter({ other => other.kind == kind }),
+        .All => set.clone(),
+    }
+}
+
+/// A mark over a part of a document.
+priv struct MarkSpan { mark: Mark, from: u64, to: u64 }
+
+/// Gives `mark` to the inline content between two positions that can have it, in place of the marks
+/// it excludes.
+pub fn Transform.add_mark(mut t: Transform, schema: Schema, from: u64, to: u64, mark: Mark) fails { Error } {
+    check_range(t.doc, from, to)?
+    let removed: Vec<MarkSpan> = []
+    let added: Vec<MarkSpan> = []
+    let walk = t.doc.walk(from, to)
+    while walk.next() {
+        let n = walk.node()
+        let .Some(parent) = walk.parent() else { continue }
+        if !n.is_inline() || mark.is_in_set(n.marks) || !parent.kind.allows_mark_type(schema, mark.kind) { continue }
+        let start = std.num.max<u64>(walk.pos(), from)
+        let end = std.num.min<u64>(walk.pos() + n.size(), to)
+        let set = mark.add_to_set(schema, n.marks)
+        for m in n.marks {
+            if !m.is_in_set(set) { extend_span(mut removed, m, start, end) }
+        }
+        extend_span(mut added, mark, start, end)
+    }
+    let steps: Vec<Step> = []
+    for s in removed { steps.push(.RemoveMark { from: s.from, to: s.to, mark: s.mark.clone() }) }
+    for s in added { steps.push(.AddMark { from: s.from, to: s.to, mark: s.mark.clone() }) }
+    step_all(mut t, schema, steps)?
+}
+
+/// Makes the last span longer when it is of the same mark and ends where this one starts.
+priv fn extend_span(mut spans: Vec<MarkSpan>, mark: Mark, from: u64, to: u64) {
+    let i = spans.len()
+    if i > 0 && spans[i - 1].to == from && spans[i - 1].mark == mark {
+        spans[i - 1].to = to
+    } else {
+        spans.push(MarkSpan { mark: mark.clone(), from, to })
+    }
+}
+
+/// Takes marks from the inline content between two positions.
+pub fn Transform.remove_mark(mut t: Transform, schema: Schema, from: u64, to: u64, which: MarkMatch) fails { Error } {
+    check_range(t.doc, from, to)?
+    let spans: Vec<MarkSpan> = []
+    // Where in `spans` those are that the inline node before this one was in. A mark that goes on
+    // from there is one span.
+    let open: Vec<u64> = []
+    let walk = t.doc.walk(from, to)
+    while walk.next() {
+        let n = walk.node()
+        if !n.is_inline() { continue }
+        let end = std.num.min<u64>(walk.pos() + n.size(), to)
+        let going_on: Vec<u64> = []
+        for mark in pick_marks(which, n.marks) {
+            if open.find_index({ i => spans[i].mark == mark }) is .Some(at) {
+                spans[open[at]].to = end
+                going_on.push(open[at])
+            } else {
+                going_on.push(spans.len())
+                spans.push(MarkSpan { mark: mark.clone(), from: std.num.max<u64>(walk.pos(), from), to: end })
+            }
+        }
+        open = move going_on
+    }
+    // The last one first: texts that are alike then join behind a change, and few are left to move.
+    spans.reverse()
+    step_all(mut t, schema, spans.map({ s => Step.RemoveMark { from: s.from, to: s.to, mark: s.mark.clone() } }))?
+}
+
+/// Gives a mark to the node at `pos` itself, in place of those it excludes.
+pub fn Transform.add_node_mark(mut t: Transform, schema: Schema, pos: u64, mark: Mark) fails { Error } {
+    let at = node_path(t.doc, pos)?
+    let set = mark.add_to_set(schema, at.node.marks)
+    let gone = at.node.marks.filter({ m => !set.contains(m) })
+    let steps: Vec<Step> = []
+    // What undoes a step brings back one mark, so where more have to go they go first.
+    if gone.len() > 1 {
+        for m in gone { steps.push(.RemoveNodeMark { pos, mark: m.clone() }) }
+    }
+    steps.push(.AddNodeMark { pos, mark: mark.clone() })
+    step_all(mut t, schema, steps)?
+}
+
+/// Takes marks from the node at `pos` itself.
+pub fn Transform.remove_node_mark(mut t: Transform, schema: Schema, pos: u64, which: MarkMatch) fails { Error } {
+    let steps: Vec<Step> = []
+    let at = node_path(t.doc, pos)?
+    for mark in pick_marks(which, at.node.marks) { steps.push(.RemoveNodeMark { pos, mark: mark.clone() }) }
+    steps.reverse()
+    step_all(mut t, schema, steps)?
+}
+
+/// Removes the content and marks of the node at `pos` that a node of type `parent` does not take,
+/// and adds what it then lacks. With `start`, its content goes on from there.
+pub fn Transform.clear_incompatible(mut t: Transform, schema: Schema, pos: u64, parent: NodeType, start: Option<ContentMatch> = .None) fails { Error } {
+    let from = t.steps.len()
+    try { clear_unfit(mut t, schema, pos, parent, start, true)? } catch { e => {
+        roll_back(mut t, schema, from)
+        fail e
+    } }
+}
+
+/// As `clear_incompatible`. With `clear_newlines`, line breaks in texts become spaces where the type
+/// does not keep whitespace. Steps made before a failure stay.
+priv fn clear_unfit(mut t: Transform, schema: Schema, pos: u64, parent: NodeType, start: Option<ContentMatch>, clear_newlines: bool) fails { Error } {
+    let unmark: Vec<Step> = []
+    let replace: Vec<Step> = []
+    let at = start ?? parent.content_match()
+    let end: u64 = 0
+    {
+        let node = t.doc.node_at(pos) ?? fail step_error("There is no node at $pos")
+        end = pos + 1
+        for child in node.content.nodes {
+            let from = end
+            end = from + child.size()
+            let .Some(next) = at.match_type(schema, child.kind) else {
+                replace.push(Step.replace(from, end, Slice.empty()))
+                continue
+            }
+            at = next
+            for mark in child.marks {
+                if !parent.allows_mark_type(schema, mark.kind) { unmark.push(.RemoveMark { from, to: end, mark: mark.clone() }) }
+            }
+            if clear_newlines && child.is_text() && !parent.keeps_whitespace() {
+                for b in line_breaks(child.text) {
+                    let space = schema.text(" ", parent.allowed_marks(schema, child.marks))
+                    replace.push(Step.replace(from + b.start, from + b.start + b.len, Slice.new(Fragment.of([space]), 0, 0)))
+                }
+            }
+        }
+    }
+    step_all(mut t, schema, unmark)?
+    if !at.valid_end(schema) && at.fill_before(schema, Fragment.new(), true, 0) is .Some(fill) {
+        t.replace(schema, end, end, Slice.new(fill.clone(), 0, 0))?
+    }
+    replace.reverse()
+    step_all(mut t, schema, replace)?
+}
+
+/// A line break in a text: where it is and how long, in UTF-16 units.
+@derive(Copy, Eq, Show) priv struct LineBreak { start: u64, len: u64 }
+
+/// The line breaks in a text: `\n`, `\r` and the two together.
+priv fn line_breaks(text: str) -> Vec<LineBreak> {
+    let bytes: [u8] = text
+    let out: Vec<LineBreak> = []
+    let pos: u64 = 0
+    let last: u8 = 0
+    for b in bytes {
+        if b == '\n' && last == '\r' {
+            out[out.len() - 1].len = 2
+        } else if b == '\n' || b == '\r' {
+            out.push(LineBreak { start: pos, len: 1 })
+        }
+        last = b
+        if (b & 0xc0) != 0x80 { pos += 1 }
+        if b >= 0xf0 { pos += 1 }
+    }
+    out
+}

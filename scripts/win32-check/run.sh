@@ -8,7 +8,8 @@
 # random trees to try (400), ROUNDS how long to go on with random and broken changes (60).
 #
 # Needs, on Ubuntu: gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine64 wine xvfb xauth x11-xkb-utils
-# xdotool imagemagick, and clang for a second opinion on the sources.
+# xdotool imagemagick, and clang, no older than the one that Blood uses (CLANG if it has another name),
+# for a second opinion on the sources and for a program that is for Windows altogether.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -41,8 +42,8 @@ for c in "$repo"/desktop/host/win32*.c; do
     objects+=("$o")
 done
 echo "gcc: ${#objects[@]} files"
-if command -v clang >/dev/null; then
-    for c in "$repo"/desktop/host/win32*.c; do clang --target=x86_64-w64-mingw32 "${strict[@]}" -Wno-unknown-warning-option -fsyntax-only "$c"; done
+if command -v "${CLANG:=clang}" >/dev/null; then
+    for c in "$repo"/desktop/host/win32*.c; do "$CLANG" --target=x86_64-w64-mingw32 "${strict[@]}" -Wno-unknown-warning-option -fsyntax-only "$c"; done
     echo "clang: ${#objects[@]} files"
 fi
 $gcc "${strict[@]}" -o "$out/host.exe" "$here/host.c" "${objects[@]}" -static "${libs[@]}"
@@ -59,6 +60,19 @@ cp "$here"/{bridge.c,link.h} "$out/copy/desktop/host/"
 sed -i 's/"checks"\]/"checks", "pages"]/' "$out/copy/workspace.blood"
 sed -i '/^ *linux: Link {/,/^        }/c\        linux: Link { c_sources: ["host/bridge.c"], c_flags: ["-std=gnu17"] }' "$out/copy/desktop/package.blood"
 for n in checks pages; do (cd "$out/copy" && ${BLOOD:-blood} build $n.main -o "$out/bin/$n"); done
+
+# And one that is for Windows altogether. Blood has the linker of Visual Studio make it; here MinGW-w64
+# takes what Blood hands to that.
+if command -v "${CLANG:=clang}" >/dev/null; then
+    ir=$out/ir
+    rm -rf "$ir"
+    (cd "$out/copy" && ${BLOOD:-blood} build checks.main --emit-ir --target x86_64-pc-windows-msvc -o "$ir")
+    mkdir "$ir/objects"
+    (cd "$ir" && ls -- *.ll | xargs -P "$(nproc)" -I{} "$CLANG" --target=x86_64-pc-windows-msvc -O1 -Wno-override-module -c {} -o objects/{}.o)
+    $gcc "${strict[@]}" -o "$out/checks.exe" "$ir"/objects/*.o "$repo/desktop/host/post.c" "$here/names.c" "${objects[@]}" -static "${libs[@]}" -lws2_32 -lbcrypt -lsynchronization \
+        -Wl,--defsym,__chkstk=___chkstk_ms,--defsym,blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit,--defsym,blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async
+    rm -rf "$ir"
+fi
 
 export WINEPREFIX=$out/wine WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml="
 export BN_HOST_EXE="exec wine $out/host.exe 2>/dev/null"
@@ -83,6 +97,12 @@ tail -1 "$out/slots.log"
 say "The checks of all hosts"
 code=0; timeout 3600 xvfb-run -a -s "-screen 0 1400x1200x24 -noreset" "$out/bin/checks" 1 $((${TREES:-400} + 1)) >"$out/checks.log" 2>&1 || code=$?
 result "$out/checks.log" $code
+
+if [ -e "$out/checks.exe" ]; then
+    say "The same checks as a program for Windows"
+    code=0; screen 600 wine "$out/checks.exe" 1 21 >"$out/checks-exe.log" || code=$?
+    result "$out/checks-exe.log" $code
+fi
 
 pages="looks text controls controls-open canvas images roles input"
 say "Pages of the core, recorded"

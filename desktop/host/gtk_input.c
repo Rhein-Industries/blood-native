@@ -553,7 +553,7 @@ static gboolean is_native(BnView *v) { return v && v->inner && v->kind != BN_KIN
 /* Enter with Ctrl, Alt or Super in a field of several lines, which sends a comment: the app's, as in a
  * browser. GTK would break the line and say nothing. */
 static gboolean sends_field(BnView *v, const char *name, uint32_t mods) {
-    return GTK_IS_TEXT_VIEW(v->inner) && !strcmp(name, "Enter") && mods & (BN_CTRL | BN_ALT | BN_SUPER);
+    return GTK_IS_TEXT_VIEW(v->edit) && !strcmp(name, "Enter") && mods & (BN_CTRL | BN_ALT | BN_SUPER);
 }
 
 /* The next view outwards, also from an overlay to nothing. */

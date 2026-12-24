@@ -319,3 +319,124 @@ test "JSON that is no step is refused" {
 test "line breaks are found in UTF-16 units" {
     assert line_breaks("a😀\r\nb\rc\n") == [LineBreak { start: 3, len: 2 }, LineBreak { start: 6, len: 1 }, LineBreak { start: 8, len: 1 }]
 }
+
+test "steps far outside the document are refused" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "ab")?, tp(s, "cd")?])?
+    let t = Transform.new(d.clone())
+    let big: u64 = 18446744073709551615
+    let x = Slice.new(Fragment.of([tt(s, "x")]), 0, 0)
+    let em = s.mark("em", Attrs.new())?
+    let steps: Vec<Step> = [
+        Step.replace(big, big, x.clone()), .Replace { from: big - 1, to: big, slice: x.clone(), structure: true },
+        .ReplaceAround { from: 1, to: big, gap_from: 2, gap_to: big, slice: x.clone(), insert: 0, structure: false },
+        .ReplaceAround { from: 0, to: 4, gap_from: 1, gap_to: 3, slice: x.clone(), insert: big, structure: false },
+        .AddMark { from: big, to: big, mark: em.clone() }, .RemoveMark { from: 0, to: big, mark: em.clone() },
+        .AddNodeMark { pos: big, mark: em.clone() }, .RemoveNodeMark { pos: big, mark: em.clone() },
+        .Attr { pos: big, name: "level", value: .Null },
+    ]
+    for step in steps { assert (try t.step(s, step.clone())) is .Err(_) }
+    let paragraph = tk(s, "paragraph")?
+    assert (try t.split(s, big)) is .Err(_)
+    assert (try t.split(s, 1, big)) is .Err(_)
+    assert (try t.join(s, big)) is .Err(_)
+    assert (try t.join(s, 4, big)) is .Err(_)
+    assert (try t.join(s, 4, 0)) is .Err(_)
+    assert (try t.set_node_markup(s, big, Attrs.new())) is .Err(_)
+    assert (try t.clear_incompatible(s, big, paragraph)) is .Err(_)
+    assert (try t.delete_range(s, 0, big)) is .Err(_)
+    assert !can_split(d, s, big) && !can_split(d, s, 1, big) && !can_join(d, s, big)
+    assert join_point(d, s, big) is .None && insert_point(d, s, big, paragraph) is .None
+    assert !t.is_changed() && t.doc() == d
+}
+
+test "a character of two units is replaced whole" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "a😀b😀😀")?, tp(s, "😀")?])?
+    let em = s.mark("em", Attrs.new())?
+    let count: u64 = 0
+    for from in 0..d.content().size() + 1 {
+        for to in from..d.content().size() + 1 {
+            for what in 0..4 {
+                let t = Transform.new(d.clone())
+                let made: Result<(), Error> = match what {
+                    0 => try t.delete(s, from, to),
+                    1 => try t.replace(s, from, to, Slice.new(Fragment.of([tt(s, "x")]), 0, 0)),
+                    2 => try t.add_mark(s, from, to, em),
+                    _ => try t.delete_range(s, from, to),
+                }
+                if made is .Err(_) { continue }
+                count += 1
+                t.doc().check(s)?
+                assert t.before(s)? == d
+                assert t.mapping().map(d.content().size(), .After) == t.doc().content().size()
+            }
+        }
+    }
+    assert count > 100
+    let t = Transform.new(d.clone())
+    assert (try t.delete(s, 3, 4)) is .Err(e) && e.message() == "The position 3 is inside a character"
+    t.delete(s, 2, 4)?
+    assert t.doc().child(0).text_content(s) == "ab😀😀"
+}
+
+test "a mark on a node that takes the place of several" {
+    let marks: Vec<MarkSpec> = [MarkSpec { name: "a" }, MarkSpec { name: "b" }, MarkSpec { name: "c", excludes: .Some("a b") }]
+    let nodes: Vec<NodeSpec> = [NodeSpec { name: "doc", content: "p", marks: .Some("_") }, NodeSpec { name: "p", content: "text*" }, NodeSpec { name: "text" }]
+    let s = Schema.new(SchemaSpec { nodes, marks })?
+    let p = s.node("p", Attrs.new(), Fragment.new(), [s.mark("a", Attrs.new())?, s.mark("b", Attrs.new())?])?
+    let t = Transform.new(tdoc(s, [p])?)
+    t.add_node_mark(s, 0, s.mark("c", Attrs.new())?)?
+    assert t.doc().debug(s) == "doc(c(p))"
+    check_steps(s, t)?
+}
+
+test "marks that come and go by turns" {
+    let s = test_schema()?
+    let texts: Vec<Node> = []
+    for i in 0..40 { texts.push(tm(s, "ab", if i % 3 == 0 { "em" } else if i % 3 == 1 { "strong" } else { "code" })?) }
+    let t = Transform.new(tdoc(s, [tn(s, "paragraph", texts)?, tn(s, "paragraph", [tm(s, "cd", "em")?])?])?)
+    t.remove_mark(s, 0, t.doc().content().size(), .All)?
+    assert t.doc().child(0).len() == 1
+    // One for each text, as none goes on in the next but the last, in the next block.
+    assert t.steps().len == 40
+    check_steps(s, t)?
+}
+
+test "a change does not copy the rest of the document" {
+    let s = test_schema()?
+    let count: u64 = 1000
+    let blocks: Vec<Node> = []
+    for _ in 0..count { blocks.push(tp(s, "some text")?) }
+    let d = tdoc(s, [tn(s, "blockquote", blocks)?])?
+    let whole = d.content().size()
+    let start = std.perf.heap_allocs()
+    let t = Transform.new(d)
+    t.set_block_type(s, 0, whole, tk(s, "heading")?)?
+    assert t.steps().len == count
+    assert t.doc().child(0).child(count - 1).name(s) == "heading"
+    t.replace(s, 5, 6, Slice.new(Fragment.of([tt(s, "x")]), 0, 0))?
+    t.split(s, 5)?
+    t.join(s, 6)?
+    let p = t.doc().resolve(1)?
+    let .Some(range) = p.block_range(t.doc().resolve(20)?) else { assert false }
+    assert lift_target(t.doc(), s, range) is .Some(0)
+    // One copy more for each block would be over it.
+    assert std.perf.heap_allocs() - start < count * 60
+}
+
+test "changes many levels down" {
+    let s = test_schema()?
+    let depth: u64 = 1000
+    let n = tp(s, "x")?
+    for _ in 0..depth { n = tn(s, "blockquote", [n])? }
+    let d = tdoc(s, [n])?
+    let state = EditorState.new(s.clone(), StateOptions { doc: .Some(d) })?
+    assert state.selection() == Selection.cursor_at(depth + 1)
+    let tr = state.tr()
+    tr.insert_text(s, "y")?
+    tr.transform.split(s, depth + 2)?
+    check_steps(s, tr.transform)?
+    state.apply(tr)?
+    assert state.doc().text_content(s) == "yx"
+}

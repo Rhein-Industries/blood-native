@@ -38,7 +38,7 @@ pub fn Decoration.inline(from: u64, to: u64, attrs: Attrs) -> Decoration {
 pub fn Decoration.hidden(from: u64, to: u64) -> Decoration { Decoration { from, to, kind: .Hidden } }
 
 /// Draws the character at `pos` as `glyph`. For characters of one UTF-16 unit only.
-pub fn Decoration.glyph(pos: u64, glyph: str) -> Decoration { Decoration { from: pos, to: pos + 1, kind: .Glyph { glyph: glyph.clone() } } }
+pub fn Decoration.glyph(pos: u64, glyph: str) -> Decoration { Decoration { from: pos, to: pos.saturating_add(1), kind: .Glyph { glyph: glyph.clone() } } }
 
 pub fn Decoration.widget(pos: u64, key: str, side: i64 = 0) -> Decoration { Decoration { from: pos, to: pos, kind: .Widget { key: key.clone(), side } } }
 
@@ -60,7 +60,7 @@ priv fn is_range_fit(d: Decoration) -> bool {
     match d.kind {
         .Inline { .. } => d.from <= d.to,
         .Hidden | .Node { .. } => d.from < d.to,
-        .Glyph { .. } => d.to == d.from + 1,
+        .Glyph { .. } => d.from < d.to && d.to - d.from == 1,
         .Widget { .. } => d.from == d.to,
     }
 }
@@ -92,11 +92,13 @@ pub fn Decoration.map_range<M: Mappable>(d: Decoration, over: M) -> Option<Range
 /// Decorations in the order of where they start, and then of where they end.
 @derive(Eq) pub struct DecorationSet {
     priv items: Vec<Decoration> = []
-    /// The furthest end of the first items, up to and with each one.
-    priv reach: Vec<u64> = []
+    /// A tree of the furthest ends: the node `i` is over the nodes `2 * i` and `2 * i + 1`, the root
+    /// is 1, and the second half are the items.
+    priv ends: Vec<u64> = []
 }
 
-/// The decorations of a document. Ones that do not fit in it or are empty are left out.
+/// The decorations of a document. Ones that do not fit in it, or whose range is not one for their
+/// kind, are left out.
 pub fn DecorationSet.new(doc: Node, move items: Vec<Decoration>) -> DecorationSet {
     let set = DecorationSet {}
     set.add(items.filter({ d => d.to <= doc.content.size }))
@@ -113,34 +115,47 @@ pub fn DecorationSet.find(set: DecorationSet, from: u64, to: u64) -> Vec<Decorat
 /// The decorations that touch what is from `from` to `to` and that `pick` takes.
 pub fn DecorationSet.find_by(set: DecorationSet, from: u64, to: u64, pick: |Decoration| -> bool) -> Vec<Decoration> {
     let out: Vec<Decoration> = []
-    let first = std.slice.partition_point(set.reach.view_of(), { end => end < from })
     let last = std.slice.partition_point(set.items.view_of(), { d => d.from <= to })
-    for i in first..last {
-        let d: view Decoration = set.items[i]
-        if d.to >= from && pick(d) { out.push(d.to_owned()) }
+    let half = set.ends.len() / 2
+    // Down from the root, only to where one ends far enough.
+    let below: Vec<u64> = if last > 0 { [1] } else { [] }
+    while below.try_pop() is .Some(i) {
+        if set.ends[i] < from { continue }
+        let first = i
+        while first < half { first *= 2 }
+        if first - half >= last { continue }
+        if i < half {
+            below.push(i * 2 + 1)
+            below.push(i * 2)
+        } else {
+            let d: view Decoration = set.items[i - half]
+            if pick(d) { out.push(d.to_owned()) }
+        }
     }
     out
 }
 
 /// Moves them with the changes of `over`, in the changed document. Those for what is gone go.
 pub fn DecorationSet.map<M: Mappable>(mut set: DecorationSet, doc: Node, over: M) {
-    let moved: Vec<Decoration> = []
+    let kept: Vec<Decoration> = []
     let is_changed = false
-    for d in set.items {
+    for d in move std.mem.take(mut set.items) {
         let range = d.map_range(over)
         if range is .Some(r) && r.to <= doc.content.size {
-            if r.from != d.from || r.to != d.to { is_changed = true }
-            moved.push(Decoration { from: r.from, to: r.to, kind: d.kind.clone(), data: d.data.clone() })
+            is_changed = is_changed || r.from != d.from || r.to != d.to
+            d.from = r.from
+            d.to = r.to
+            kept.push(move d)
         } else {
             is_changed = true
         }
     }
-    if !is_changed { return }
-    set.items = move moved
-    arrange(mut set)
+    set.items = move kept
+    if is_changed { arrange(mut set) }
 }
 
-/// Adds decorations, after those with the same range. Ones that are empty are left out.
+/// Adds decorations, after those with the same range. Ones whose range is not one for their kind are
+/// left out.
 pub fn DecorationSet.add(mut set: DecorationSet, move items: Vec<Decoration>) {
     let has = set.items.len()
     for d in move items {
@@ -151,18 +166,38 @@ pub fn DecorationSet.add(mut set: DecorationSet, move items: Vec<Decoration>) {
 
 /// Takes out every decoration that is equal to one of these.
 pub fn DecorationSet.remove(mut set: DecorationSet, items: Vec<Decoration>) {
-    set.items.retain({ d => !items.contains(d) })
+    let gone = items.clone()
+    gone.sort_by({ a, b => by_range(a, b) })
+    set.items.retain({ d => !is_among(d, gone) })
     arrange(mut set)
 }
 
-/// Puts the items in order.
-priv fn arrange(mut set: DecorationSet) {
-    set.items.sort_by({ a, b => if a.from == b.from { a.to.cmp(b.to) } else { a.from.cmp(b.from) } })
-    let reach: Vec<u64> = []
-    let furthest: u64 = 0
-    for d in set.items {
-        furthest = std.num.max<u64>(furthest, d.to)
-        reach.push(furthest)
+/// Whether `d` is one of `sorted`, which are in order.
+priv fn is_among(d: Decoration, sorted: Vec<Decoration>) -> bool {
+    let i = std.slice.partition_point(sorted.view_of(), { other => by_range(other, d) == .Less })
+    while i < sorted.len() && by_range(sorted[i], d) == .Equal {
+        if sorted[i] == d { return true }
+        i += 1
     }
-    set.reach = reach
+    false
+}
+
+priv fn by_range(a: Decoration, b: Decoration) -> std.Ordering {
+    if a.from == b.from { a.to.cmp(b.to) } else { a.from.cmp(b.from) }
+}
+
+/// Puts the items in order and notes where they end.
+priv fn arrange(mut set: DecorationSet) {
+    set.items.sort_by({ a, b => by_range(a, b) })
+    let count = set.items.len()
+    let half: u64 = 1
+    while half < count { half *= 2 }
+    let ends: Vec<u64> = if count == 0 { [] } else { Vec.filled(half * 2, 0) }
+    for i in 0..count { ends[half + i] = set.items[i].to }
+    let i = if count == 0 { 1 } else { half }
+    while i > 1 {
+        i -= 1
+        ends[i] = std.num.max<u64>(ends[i * 2], ends[i * 2 + 1])
+    }
+    set.ends = ends
 }

@@ -19,8 +19,8 @@ priv fn pick_marks(m: MarkMatch, set: Vec<Mark>) -> Vec<Mark> {
     }
 }
 
-/// A mark over a part of a document. `last` counts the inline nodes, to see which follow each other.
-priv struct MarkSpan { mark: Mark, from: u64, to: u64, last: u64 = 0 }
+/// A mark over a part of a document.
+priv struct MarkSpan { mark: Mark, from: u64, to: u64 }
 
 /// Gives `mark` to the inline content between two positions that can have it, in place of the marks
 /// it excludes.
@@ -61,33 +61,43 @@ priv fn extend_span(mut spans: Vec<MarkSpan>, mark: Mark, from: u64, to: u64) {
 pub fn Transform.remove_mark(mut t: Transform, schema: Schema, from: u64, to: u64, which: MarkMatch) fails { Error } {
     check_range(t.doc, from, to)?
     let spans: Vec<MarkSpan> = []
-    let count: u64 = 0
+    // Where in `spans` those are that the inline node before this one was in. A mark that goes on
+    // from there is one span.
+    let open: Vec<u64> = []
     let walk = t.doc.walk(from, to)
     while walk.next() {
         let n = walk.node()
         if !n.is_inline() { continue }
-        count += 1
         let end = std.num.min<u64>(walk.pos() + n.size(), to)
+        let going_on: Vec<u64> = []
         for mark in pick_marks(which, n.marks) {
-            // A mark that goes on from the inline node before this one is one span.
-            let i = spans.len()
-            while i > 0 && !(spans[i - 1].last + 1 == count && spans[i - 1].mark == mark) { i -= 1 }
-            if i > 0 {
-                spans[i - 1].to = end
-                spans[i - 1].last = count
+            if open.find_index({ i => spans[i].mark == mark }) is .Some(at) {
+                spans[open[at]].to = end
+                going_on.push(open[at])
             } else {
-                spans.push(MarkSpan { mark: mark.clone(), from: std.num.max<u64>(walk.pos(), from), to: end, last: count })
+                going_on.push(spans.len())
+                spans.push(MarkSpan { mark: mark.clone(), from: std.num.max<u64>(walk.pos(), from), to: end })
             }
         }
+        open = move going_on
     }
-    let steps: Vec<Step> = []
-    for s in spans { steps.push(.RemoveMark { from: s.from, to: s.to, mark: s.mark.clone() }) }
-    step_all(mut t, schema, steps)?
+    // The last one first: texts that are alike then join behind a change, and few are left to move.
+    spans.reverse()
+    step_all(mut t, schema, spans.map({ s => Step.RemoveMark { from: s.from, to: s.to, mark: s.mark.clone() } }))?
 }
 
-/// Gives a mark to the node at `pos` itself.
+/// Gives a mark to the node at `pos` itself, in place of those it excludes.
 pub fn Transform.add_node_mark(mut t: Transform, schema: Schema, pos: u64, mark: Mark) fails { Error } {
-    t.step(schema, .AddNodeMark { pos, mark: mark.clone() })?
+    let at = node_path(t.doc, pos)?
+    let set = mark.add_to_set(schema, at.node.marks)
+    let gone = at.node.marks.filter({ m => !set.contains(m) })
+    let steps: Vec<Step> = []
+    // What undoes a step brings back one mark, so where more have to go they go first.
+    if gone.len() > 1 {
+        for m in gone { steps.push(.RemoveNodeMark { pos, mark: m.clone() }) }
+    }
+    steps.push(.AddNodeMark { pos, mark: mark.clone() })
+    step_all(mut t, schema, steps)?
 }
 
 /// Takes marks from the node at `pos` itself.
@@ -115,9 +125,10 @@ priv fn clear_unfit(mut t: Transform, schema: Schema, pos: u64, parent: NodeType
     let unmark: Vec<Step> = []
     let replace: Vec<Step> = []
     let at = start ?? parent.content_match()
-    let end = pos + 1
+    let end: u64 = 0
     {
         let node = t.doc.node_at(pos) ?? fail step_error("There is no node at $pos")
+        end = pos + 1
         for child in node.content.nodes {
             let from = end
             end = from + child.size()

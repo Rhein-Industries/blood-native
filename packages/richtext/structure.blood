@@ -19,7 +19,7 @@ pub fn lift_target(doc: Node, schema: Schema, range: NodeRange) -> Option<u64> {
     let a = doc.resolve(range.from) ?? return .None
     let b = doc.resolve(range.to) ?? return .None
     if range.depth > a.depth || range.depth > b.depth { return .None }
-    let content: view Fragment = a.node(range.depth).content
+    let around: view Node = a.node(range.depth)
     let before: u64 = 0
     let after: u64 = 0
     let depth = range.depth
@@ -27,7 +27,7 @@ pub fn lift_target(doc: Node, schema: Schema, range: NodeRange) -> Option<u64> {
         let n: view Node = a.node(depth)
         let index = a.index(depth) + before
         let end = b.index_after(depth).saturating_sub(after)
-        if depth < range.depth && n.can_replace(schema, index, end, content, range.start_index, range.end_index) { return .Some(depth) }
+        if depth < range.depth && n.can_replace(schema, index, end, around.content, range.start_index, range.end_index) { return .Some(depth) }
         if depth == 0 || n.kind.is_isolating() || !can_cut(n, schema, index, end) { return .None }
         if index > 0 { before = 1 }
         if end < n.len() { after = 1 }
@@ -156,22 +156,23 @@ pub fn Transform.set_block_type_with(mut t: Transform, schema: Schema, from: u64
 }
 
 priv fn change_blocks(mut t: Transform, schema: Schema, blocks: Vec<BlockChange>, kind: NodeType) fails { Error } {
-    let map_from = t.steps.len()
     let breaks = break_change(schema, kind)
+    let old_size = t.doc.content.size
     // Textblocks inside one that was changed are its content, not blocks of their own.
     let done_to: u64 = 0
     for b in blocks {
         if b.pos < done_to { continue }
+        // All steps so far were in blocks before this one, so it only moved.
+        let pos = b.pos + t.doc.content.size - old_size
         let attrs = kind.compute_attrs(schema, b.attrs)?
-        if b.node.has_markup(kind, attrs, b.node.marks) || !can_change_type(t.doc, schema, t.mapping.map_from(map_from, b.pos, .After), kind) { continue }
+        if b.node.has_markup(kind, attrs, b.node.marks) || !can_change_type(t.doc, schema, pos, kind) { continue }
         done_to = b.pos + b.node.size()
-        if breaks == .ToText { replace_break_nodes(mut t, schema, b.node, b.pos, map_from)? }
-        clear_unfit(mut t, schema, t.mapping.map_from(map_from, b.pos, .After), kind, .None, breaks == .Keep)?
-        let from = t.mapping.map_from(map_from, b.pos, .After)
-        let to = t.mapping.map_from(map_from, done_to, .After)
+        if breaks == .ToText { replace_break_nodes(mut t, schema, pos)? }
+        clear_unfit(mut t, schema, pos, kind, .None, breaks == .Keep)?
+        let end = done_to + t.doc.content.size - old_size
         let node = kind.create(schema, attrs, Fragment.new(), b.node.marks.clone())?
-        t.step(schema, around_content(from, to, node))?
-        if breaks == .ToNodes { replace_break_texts(mut t, schema, b.node, b.pos, map_from)? }
+        t.step(schema, around_content(pos, end, node))?
+        if breaks == .ToNodes { replace_break_texts(mut t, schema, pos)? }
     }
 }
 
@@ -190,38 +191,49 @@ priv fn break_change(schema: Schema, kind: NodeType) -> BreakChange {
     if kind.keeps_whitespace() && !takes_node { .ToText } else if !kind.keeps_whitespace() && takes_node { .ToNodes } else { .Keep }
 }
 
-/// Replaces the line breaks in the texts of `node`, which was at `pos` before the steps from
-/// `map_from` on, by nodes.
-priv fn replace_break_texts(mut t: Transform, schema: Schema, node: Node, pos: u64, map_from: u64) fails { Error } {
+/// Replaces the line breaks in the texts of the node at `pos` by nodes.
+priv fn replace_break_texts(mut t: Transform, schema: Schema, pos: u64) fails { Error } {
     let .Some(kind) = schema.linebreak_replacement() else { return }
-    let at = pos + 1
-    for child in node.content.nodes {
-        for b in line_breaks(child.text) {
-            let from = t.mapping.map_from(map_from, at + b.start, .After)
-            t.replace_with(schema, from, from + b.len, [kind.create(schema, Attrs.new(), Fragment.new(), [])?])?
+    let found: Vec<Range> = []
+    if t.doc.node_at(pos) is .Some(node) {
+        let at = pos + 1
+        for child in node.content.nodes {
+            for b in line_breaks(child.text) { found.push(Range { from: at + b.start, to: at + b.start + b.len }) }
+            at += child.size()
         }
-        at += child.size()
     }
+    replace_each(mut t, schema, found, kind.create(schema, Attrs.new(), Fragment.new(), [])?)?
 }
 
-/// Replaces the nodes for line breaks in `node` by texts, as `replace_break_texts` does the other
-/// way.
-priv fn replace_break_nodes(mut t: Transform, schema: Schema, node: Node, pos: u64, map_from: u64) fails { Error } {
+/// Replaces the nodes for line breaks in the node at `pos` by texts.
+priv fn replace_break_nodes(mut t: Transform, schema: Schema, pos: u64) fails { Error } {
     let .Some(kind) = schema.linebreak_replacement() else { return }
-    let at = pos + 1
-    for child in node.content.nodes {
-        if child.kind == kind {
-            let from = t.mapping.map_from(map_from, at, .After)
-            t.replace_with(schema, from, from + 1, [schema.text("\n", [])])?
+    let found: Vec<Range> = []
+    if t.doc.node_at(pos) is .Some(node) {
+        let at = pos + 1
+        for child in node.content.nodes {
+            if child.kind == kind { found.push(Range { from: at, to: at + 1 }) }
+            at += child.size()
         }
-        at += child.size()
+    }
+    replace_each(mut t, schema, found, schema.text("\n", []))?
+}
+
+/// Replaces each of `ranges`, which are in order, by a node: the last one first, so that the others
+/// stay where they are.
+priv fn replace_each(mut t: Transform, schema: Schema, ranges: Vec<Range>, node: Node) fails { Error } {
+    let i = ranges.len()
+    while i > 0 {
+        i -= 1
+        t.replace_with(schema, ranges[i].from, ranges[i].to, [node.clone()])?
     }
 }
 
 priv fn can_change_type(doc: Node, schema: Schema, pos: u64, kind: NodeType) -> bool {
     let p = doc.resolve(pos) ?? return false
     let i = p.index(p.depth)
-    p.parent().can_replace_with(schema, i, i + 1, kind, [])
+    let before = match_before(p.parent(), schema, i)
+    before is .Some(b) && b.match_type(schema, kind) is .Some(m) && goes_on(p.parent(), schema, m, before, i, i + 1)
 }
 
 /// Changes the type, attributes and marks of the node at `pos`. Without a type or marks it keeps
@@ -358,7 +370,8 @@ pub fn join_point(doc: Node, schema: Schema, pos: u64, direction: Direction = .B
 /// Joins the blocks before and after `pos`, and with a `depth` over 1 the last and first nodes in
 /// them that many levels down.
 pub fn Transform.join(mut t: Transform, schema: Schema, pos: u64, depth: u64 = 1) fails { Error } {
-    if depth > pos || pos + depth > t.doc.content.size { fail step_error("There is nothing to join at $pos") }
+    let size = t.doc.content.size
+    if depth == 0 || depth > pos || pos > size || depth > size - pos { fail step_error("There is nothing to join at $pos") }
     let start = t.steps.len()
     try { join_blocks(mut t, schema, pos, depth)? } catch { e => {
         roll_back(mut t, schema, start)
@@ -371,8 +384,8 @@ priv fn join_blocks(mut t: Transform, schema: Schema, pos: u64, depth: u64) fail
     let kind = t.doc.resolve(pos - depth)?.parent().kind
     let breaks: BreakChange = if kind.inline_content() { break_change(schema, kind) } else { .Keep }
     if breaks == .ToText {
-        let after = innermost_node(t.doc, pos + depth)?
-        replace_break_nodes(mut t, schema, after.node, after.pos, map_from)?
+        let after = innermost_pos(t.doc, pos + depth)?
+        replace_break_nodes(mut t, schema, after)?
     }
     if kind.inline_content() {
         let at = match_at(t.doc, schema, pos - depth)?
@@ -382,18 +395,16 @@ priv fn join_blocks(mut t: Transform, schema: Schema, pos: u64, depth: u64) fail
     let to = t.mapping.map_from(map_from, pos + depth, .Before)
     t.step(schema, .Replace { from, to, slice: Slice.empty(), structure: true })?
     if breaks == .ToNodes {
-        let joined = innermost_node(t.doc, from)?
-        replace_break_texts(mut t, schema, joined.node, joined.pos, t.steps.len())?
+        let joined = innermost_pos(t.doc, from)?
+        replace_break_texts(mut t, schema, joined)?
     }
 }
 
-/// The node a position is in, and where it is.
-priv struct PlacedNode { pos: u64, node: Node }
-
-priv fn innermost_node(doc: Node, pos: u64) -> PlacedNode fails { Error } {
+/// Where the innermost node that a position is in starts.
+priv fn innermost_pos(doc: Node, pos: u64) -> u64 fails { Error } {
     let p = doc.resolve(pos)?
     if p.depth == 0 { fail step_error("There is nothing to join at $pos") }
-    PlacedNode { pos: p.before(p.depth), node: p.parent().to_owned() }
+    p.before(p.depth)
 }
 
 /// The match of the content before a position in the node it is in.

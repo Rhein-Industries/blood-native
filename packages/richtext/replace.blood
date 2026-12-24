@@ -22,8 +22,10 @@ priv fn splice_at(mut n: Node, path: Vec<u64>, level: u64, from: u64, to: u64, m
         splice_fragment(mut n.content, from, to, move nodes)
         return
     }
-    splice_at(mut n.content.nodes[path[level]], path, level + 1, from, to, move nodes)
-    measure_fragment(mut n.content)
+    let i = path[level]
+    let old = n.content.nodes[i].size()
+    splice_at(mut n.content.nodes[i], path, level + 1, from, to, move nodes)
+    resize_child(mut n.content, i, old)
 }
 
 priv fn plan_replace(doc: Node, schema: Schema, from: u64, to: u64, slice: Slice) -> Change fails { Error } {
@@ -32,6 +34,7 @@ priv fn plan_replace(doc: Node, schema: Schema, from: u64, to: u64, slice: Slice
     if from > to { fail replace_error("The range ends before it starts") }
     if slice.open_start > a.depth { fail replace_error("Inserted content deeper than insertion position") }
     if slice.open_end > b.depth || a.depth - slice.open_start != b.depth - slice.open_end { fail replace_error("Inconsistent open depths") }
+    if !is_open_as_said(slice) { fail replace_error("The slice is open deeper than it is") }
     // Down to the innermost node that holds the whole change.
     let path: Vec<u64> = []
     let depth: u64 = 0
@@ -66,31 +69,51 @@ priv fn plan_replace(doc: Node, schema: Schema, from: u64, to: u64, slice: Slice
     change
 }
 
-/// Fails unless the node's content is valid with the change made.
+/// Fails unless the node's content is valid with the change made. What stays is taken to be valid
+/// where it is, so that a change among many children does not look at them all.
 priv fn check_change(parent: Node, schema: Schema, change: Change) fails { Error } {
-    let kept = change.from + change.nodes.len()
-    let total = kept + parent.len() - change.to
-    let at: Option<ContentMatch> = .Some(parent.kind.content_match())
+    let count = change.nodes.len()
+    let before = match_before(parent, schema, change.from)
+    let at = before
     let marks = true
-    for i in 0..total {
-        let child = changed_child(parent, change, i)
-        marks = marks && parent.kind.allows_marks(schema, child.marks)
-        // Texts that meet at the sides of the change become one.
-        if i > 0 && (i == change.from || i == kept) && child.is_text() && child.same_markup(changed_child(parent, change, i - 1)) { continue }
-        at = match at { .Some(m) => m.match_type(schema, child.kind), .None => .None }
+    // Texts that meet at the sides of the change become one.
+    for i in 0..count {
+        let n: view Node = change.nodes[i]
+        marks = marks && parent.kind.allows_marks(schema, n.marks)
+        if i == 0 && change.from > 0 && is_same_text(parent.child(change.from - 1), n) { continue }
+        at = match at { .Some(m) => m.match_type(schema, n.kind), .None => .None }
     }
-    let fits = match at { .Some(m) => m.valid_end(schema), .None => false }
-    if fits && marks { return }
-    let content = parent.content.clone()
-    splice_fragment(mut content, change.from, change.to, change.nodes.clone())
-    fail content_error(parent.kind, schema, content)
+    let rest = change.to
+    if rest < parent.len() {
+        let n = parent.child(rest)
+        let joins = if count > 0 { is_same_text(change.nodes[count - 1], n) } else { change.from > 0 && is_same_text(parent.child(change.from - 1), n) }
+        if joins { rest += 1 }
+    }
+    if marks && at is .Some(m) && goes_on(parent, schema, m, before, change.from, rest) { return }
+    let changed = parent.content.clone()
+    splice_fragment(mut changed, change.from, change.to, change.nodes.clone())
+    fail content_error(parent.kind, schema, changed)
 }
 
-priv fn changed_child(parent: Node, change: Change, i: u64) -> view Node from { parent, change } {
-    let kept = change.from + change.nodes.len()
-    if i < change.from { parent.content.nodes[i] }
-    else if i < kept { change.nodes[i - change.from] }
-    else { parent.content.nodes[i - kept + change.to] }
+priv fn is_same_text(a: Node, b: Node) -> bool { a.is_text() && a.same_markup(b) }
+
+/// The match after the children before `index`, which are valid.
+priv fn match_before(parent: Node, schema: Schema, index: u64) -> Option<ContentMatch> {
+    let at = parent.kind.content_match()
+    for i in 0..index {
+        if is_settled(at, schema) { break }
+        at = at.match_type(schema, parent.content.nodes[i].kind)?
+    }
+    .Some(at)
+}
+
+/// Whether the children from `to` on, which are valid where they are, are so after `m`: there the
+/// match got from `before`, that of the child `from`, to before.
+priv fn goes_on(parent: Node, schema: Schema, m: ContentMatch, before: Option<ContentMatch>, from: u64, to: u64) -> bool {
+    let content: view Fragment = parent.content
+    if before is .Some(b) && b.match_fragment(schema, content, from, to) is .Some(old) && old == m { return true }
+    let .Some(end) = m.match_fragment(schema, content, to, content.len()) else { return false }
+    end.valid_end(schema)
 }
 
 /// Puts `middle` in the place of the children `from` to `to`, joining texts at both sides.
@@ -107,25 +130,21 @@ priv fn splice_fragment(mut f: Fragment, from: u64, to: u64, move middle: Vec<No
         join_node(mut nodes, f.nodes[last].clone())
         last += 1
     }
-    if nodes.len() == last - first {
-        let i = first
+    if last - first == 1 && nodes.len() == 1 {
         for n in move nodes {
-            f.nodes[i] = move n
-            i += 1
+            let old = f.nodes[first].size()
+            f.nodes[first] = move n
+            resize_child(mut f, first, old)
         }
-    } else {
-        let old = std.mem.take(mut f.nodes)
-        let out: Vec<Node> = Vec.with_capacity(old.len() + nodes.len())
-        let i: u64 = 0
-        for n in move old {
-            if i == first { out.append_move(std.mem.take(mut nodes)) }
-            if i < first || i >= last { out.push(move n) }
-            i += 1
-        }
-        out.append_move(move nodes)
-        f.nodes = move out
+        return
     }
-    measure_fragment(mut f)
+    // Those after it, last one first.
+    let after: Vec<Node> = []
+    while f.nodes.len() > last && f.nodes.try_pop() is .Some(n) { after.push(move n) }
+    f.nodes.truncate(first)
+    f.nodes.append_move(move nodes)
+    while after.try_pop() is .Some(n) { f.nodes.push(move n) }
+    measure_from(mut f, first)
 }
 
 priv fn check_join(main: Node, sub: Node, schema: Schema) fails { Error } {

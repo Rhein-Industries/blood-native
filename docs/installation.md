@@ -1,7 +1,7 @@
 # Installation
 
-You need the Blood compiler and a C compiler, and on Linux the headers of GTK 4. The library itself comes with each
-app as a Git submodule ([Your first app](first-app.md)), so there is nothing to install for it.
+You need the Blood compiler and a C compiler, and on Linux the headers of GTK 4. The tool `blood-native` makes and runs apps. It
+fetches the library itself for each app.
 
 Apps are known to work on Linux, in a window and in a terminal, and in browsers. The hosts for macOS, Windows, iOS and
 Android are new and have not run on the real system: see [what works where](../README.md#what-works-where).
@@ -58,6 +58,20 @@ calls its Windows support experimental, and its first build for Windows is 0.0.2
 here. Blood 0.0.22 refuses some of the library's code, so changing the pin is not enough. To work on an app now, use WSL 2 and
 follow the steps for Linux.
 
+## The tool
+
+Build `blood-native` from a checkout of the library, and put it into a folder of your `PATH`:
+
+```sh
+git clone -b nsh-port https://github.com/Rhein-Industries/blood-native.git
+cd blood-native
+mkdir -p ~/.local/bin
+blood build blood_native.main -o ~/.local/bin/blood-native
+blood-native doctor
+```
+
+`doctor` says what your machine lacks for building apps, and how to get it. Then make [your first app](first-app.md).
+
 ## Terminals
 
 The package `console` shows an app in a terminal. It needs what the list for your system above says, but no GTK:
@@ -81,11 +95,9 @@ has run either of them on a phone yet.
 
 ## See that it works
 
-This runs an example from the repository:
+This runs an example, in the checkout of the library:
 
 ```sh
-git clone -b nsh-port https://github.com/Rhein-Industries/blood-native.git
-cd blood-native
 blood run counter.main
 ```
 

@@ -62,8 +62,8 @@ blood run webreader.main   # loads an address
 blood run terminal_tasks.main        # the task list in this terminal
 ```
 
-[Installation](docs/installation.md) has the details, and [Your first app](docs/first-app.md) takes you from an empty folder
-to a tested app.
+The tool `blood-native` makes an app of your own: [Installation](docs/installation.md) shows how to get it, and
+[Your first app](docs/first-app.md) takes you from an empty folder to a package that people can install.
 
 ## What is in it
 
@@ -85,6 +85,8 @@ to a tested app.
 - **Models without a window:** Markdown, code editing, translations, dates in 19 languages, charts, a terminal and more in
   `packages/`
 - **Tests** that press, type and wait without a display
+- **The tool `blood-native`:** makes an app, starts it again after each change, tests it, builds it for the desktop, the terminal
+  and the web, and makes packages of it
 
 ## What works where
 
@@ -100,8 +102,7 @@ to a tested app.
 
 A row changes when its checks pass on the real system.
 
-Missing on all of them: more than one window, hot reload, sound and video, and a command that makes and packages apps. The
-parts for packaging are there, in the package `bundler`.
+Missing on all of them: more than one window, sound and video, and changes to the code of an app while it runs.
 
 ## Documentation
 

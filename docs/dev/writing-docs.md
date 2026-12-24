@@ -37,7 +37,8 @@ changes the library that a sample no longer fits.
 
 The script also follows links, and what the text says in code has to be there: files, public names such as `cx.after`, and the
 examples that commands run. `scripts/docs.py --web` asks other sites as well.
-`scripts/docs.py --app` makes the app of [Your first app](../first-app.md) in an empty folder and builds it.
+`scripts/docs.py --app` makes the app of [Your first app](../first-app.md) in an empty folder with `blood-native`, then one with
+[the library beside the app](../project-structure.md#the-library-beside-the-app), and tests and builds both.
 
 ## Pictures
 

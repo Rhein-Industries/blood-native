@@ -1,72 +1,34 @@
 # Your first app
 
-You build a counter, run it, split off a component and test it without a window. First
-[install](installation.md) Blood and what your system needs.
+You build a counter, run it, split off a component, test it without a window and make a package of it. First
+[install](installation.md) Blood, what your system needs, and the tool `blood-native`.
 
 ## Make a project
 
-An app and the library live side by side in one Blood workspace. The library comes in as a Git submodule, so your
-project remembers the exact commit:
-
 ```sh
-blood new my_app --workspace
+blood-native new my_app --branch nsh-port
 cd my_app
-git init
-git submodule add -b nsh-port https://github.com/Rhein-Industries/blood-native.git
-blood new app
+blood-native add base
 ```
 
-Two files say what belongs together. `workspace.blood` lists the packages and pins the compiler:
+`new` writes an app that runs as it is and fetches the library from GitHub. Without `--branch` it looks at `main`, which still
+holds the first version of the library. `add` brings the package `base` with the components, and allows what
+that needs: its terminal calls C and reads the environment.
 
-<!-- blood: file workspace.blood -->
-```blood
-Workspace {
-    members: ["app", "blood-native/*", "blood-native/packages/*"]
-    toolchain: "0.0.20"
-}
-```
-
-`app/package.blood` says what the app uses:
-
-<!-- blood: file app/package.blood -->
-```blood
-Package {
-    name: "my_app"
-    version: "0.1.0"
-    entry: "my_app.main"
-    deps: [
-        Dep { name: "native" }
-        Dep { name: "desktop", allow_ffi: true }
-        Dep { name: "base", caps: [.Env], allow_ffi: true }
-        Dep { name: "style" }
-    ]
-    test_deps: [Dep { name: "rig" }]
-}
-```
-
-| Package | What it is for |
+| File | What it is |
 |---|---|
-| `native` | The view, events and messages. Pure Blood, no platform code. |
-| `desktop` | Opens the window and runs the app. It calls C, which `allow_ffi` permits. |
-| `base` | Components: buttons, inputs, menus, dialogs and many more. Its terminal calls C and reads the environment, which `allow_ffi` and `caps` permit. |
-| `style` | Colors, sizes and looks. |
-| `rig` | Runs an app without a window, for tests. |
-
-Then let Blood fetch the few packages of its own that the library uses, and pin them in `package.lock`:
-
-```sh
-blood pkg lock
-```
-
-> [!NOTE]
-> A direct Git dependency (`blood pkg add github:...`) does not work yet. Blood gives a fetched package no access to
-> the clock and to files, and two packages of the library contain functions that ask for them.
+| `main.blood` | The app: its state, what the window shows, what the messages change |
+| `main_tests.blood` | Its tests |
+| `app.toml` | Its name, id, version, icon and window |
+| `package.blood` | The packages it uses |
+| `workspace.blood` | The version of the compiler, and what fetched packages may do |
+| `package.lock` | The exact state of everything fetched. Commit it. |
 
 ## The app
 
-Replace `app/main.blood`:
+Replace `main.blood`:
 
-<!-- blood: file app/main.blood -->
+<!-- blood: file main.blood -->
 ```blood
 namespace my_app
 
@@ -91,10 +53,6 @@ pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
     }
     cx.title("Count: ${s.count}")
 }
-
-pub fn main() -> u8 {
-    provide { desktop.Host } { desktop.run<State, Msg>("Counter", 320.0, 240.0, State {}, draw, on) }
-}
 ```
 
 An app has four parts:
@@ -113,20 +71,28 @@ same one from one update to the next ([Keys and identity](state.md#keys-and-iden
 `style.new().fill().center()` fills the window and puts the content in the middle. Colors come from
 `v.colors()`, so the app follows the light or dark appearance of the system.
 
+There is no `main`. For each platform, `blood-native` writes a small program that starts the app, into `build/platforms`. The
+size of the window is in `app.toml`.
+
 ## Run it
 
 ```sh
-blood run my_app.main
+blood-native dev
 ```
 
-The first build compiles the library and takes a while; later ones reuse it. On Linux you see this:
+The first build compiles the library and takes a minute or more; later ones reuse it. On Linux you see this:
 
 ![The counter: the number 3 above the buttons Add one and Reset](first-app.png)
 
-If your Clang has a version in its name, say so: `BLOOD_CC=clang-19 blood run my_app.main`. There is no hot reload yet: stop the
-app, change the code and run it again. `blood check app` finds mistakes without building.
+Leave it running. When you save a change, it builds the app and starts it again, in a few seconds. The app begins with
+a fresh state then. If the change does not compile, the errors show in the terminal and the old window stays.
 
-`blood build my_app.main -o counter` writes a program that starts without Blood. This one is smaller than 2 MB, and needs GTK 4 on the computer it runs on.
+The same app runs in a terminal, and in a browser as a folder for any web server:
+
+```sh
+blood-native run --target terminal
+blood-native build --target web      # writes build/web
+```
 
 ## Split off a component
 
@@ -152,10 +118,10 @@ buttons(mut v, s.count != 0)
 
 ## Test it
 
-`rig` runs the app with everything but a window. It finds nodes by their path of keys. Put this into
-`app/main_tests.blood`:
+The package `rig` runs the app with everything but a window. It finds nodes by their path of keys. Replace
+`main_tests.blood`:
 
-<!-- blood: file app/main_tests.blood -->
+<!-- blood: file main_tests.blood -->
 ```blood
 namespace my_app
 
@@ -178,18 +144,25 @@ test "the buttons count and reset" {
 ```
 
 ```sh
-blood test app
+blood-native test
 ```
-
-Name the folder. Without one, `blood test` runs the tests of the whole library as well, which takes minutes and more
-than 9 GB of memory.
 
 `native.Gauge.Estimate` guesses the size of texts, which only a platform can measure. The test runs in
 milliseconds and needs no display, so it works on every machine.
 
+## Give it away
+
+```sh
+blood-native package
+```
+
+This makes packages in `build/package`. On Linux these are a folder with the program, a `.tar.gz`, a `.deb` and an `.rpm`, each
+smaller than 2 MB. They need GTK 4 on the computer they run on, but not Blood. Before you publish one, give the app an `id` of
+your own in `app.toml`.
+
 ## Next
 
-- [Project structure](project-structure.md): larger apps in several files
+- [Project structure](project-structure.md): larger apps in several files, pictures, updates
 - [State and messages](state.md): the model in full
 - [Components](components.md): write your own, and keep small state in them
 - [Background work](background-work.md): timers and slow jobs

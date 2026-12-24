@@ -57,6 +57,7 @@ scripts/check.sh types tests    # only these parts; the head of the script lists
 | Types and ownership | `blood check` |
 | Lint, which has to find nothing in our own code | `scripts/check.sh lint` |
 | All tests, in parts, for 8 GB of memory | `scripts/test.py` |
+| A new app of `blood-native`, from the first command to its package | `scripts/check.sh app` |
 | Real widgets of this platform, on Linux without a display through Xvfb | `scripts/check.sh widgets` |
 | What a screen reader is told of the task list and of every page of the gallery, on Linux | `scripts/check.sh access` |
 | The network, against servers on your machine | `scripts/check.sh network` |

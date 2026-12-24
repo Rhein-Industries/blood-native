@@ -175,7 +175,8 @@ pub fn main() -> u8 {
 }
 ```
 
-Add `Dep { name: "work" }` to `package.blood`.
+Add `Dep { name: "work" }` to `package.blood`. The library has to be part of your workspace for this:
+[The library beside the app](project-structure.md#the-library-beside-the-app).
 
 `work.start` takes more, by name:
 

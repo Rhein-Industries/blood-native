@@ -5,8 +5,8 @@
                              repository map, then checks the links
     scripts/docs.py --check  changes nothing; fails if something is out of date or a link is dead
     scripts/docs.py --web    also asks the web about links to other sites
-    scripts/docs.py --app    also makes the app of docs/first-app.md from the last commit, as a reader would,
-                             in a folder outside, and checks, tests and builds it
+    scripts/docs.py --app    also makes the apps of docs/first-app.md and docs/project-structure.md from the last
+                             commit, as a reader would, in folders outside, and tests and builds them
 
 A block marked `blood` in README.md or docs/ is a sample. The samples of a page become one package in
 docs/samples/, a member of the workspace, so `blood check` compiles them and `blood test` runs the tests
@@ -241,6 +241,10 @@ def write_packages(known, check):
 
 # What the pages call the things whose methods an app uses.
 THINGS = {"v": ("native", "View"), "cx": ("native", "Cx"), "r": ("rig", "Rig"), "t": ("work", "Task")}
+# `app.toml` is a file and no name of the package `app`.
+ENDINGS = {"toml", "json", "js", "sh", "html", "wasm"}
+# On a page beside JavaScript, `app` is the app that its script started.
+OWN_APP = {"web/README.md"}
 
 
 def public_names(known):
@@ -280,6 +284,7 @@ def check_names(pages, known, files):
                 of, what = m.groups()
                 package, kind = THINGS.get(of, (of, ""))
                 if package not in public or what == "main" or what == "blood": continue
+                if (what in ENDINGS and not code[m.end(2):].startswith("(")) or (of == "app" and str(page.relative_to(ROOT)) in OWN_APP): continue
                 count += 1
                 if (f"{kind}.{what}" if kind else what) not in public[package]: problem(page, n, f"`{package}` has no public `{of}.{what}`")
         for n, line in shell_of(page):
@@ -346,7 +351,8 @@ def anchors_of(page):
 def check_links(pages, files):
     """Checks the links inside the repository and returns those that lead out of it."""
     folders = {"/".join(f.split("/")[:n]) for f in files for n in range(1, f.count("/") + 1)}
-    tops = {f.split("/")[0] for f in files if "/" in f}
+    # The folder of the package `app` has the name that the guides give to the reader's own.
+    tops = {f.split("/")[0] for f in files if "/" in f} - {"app"}
     web, count = {}, 0
     for page in pages:
         given = {m.lower() for _, line in prose_of(page) for m in re.findall(r"^\[([^\]]+)\]:", line)}
@@ -392,25 +398,47 @@ def reach(url):
     return why
 
 
-def make_app(page):
-    """Follows the page: writes its files beside a copy of the last commit and runs the commands on them."""
-    with tempfile.TemporaryDirectory() as folder:
-        there = pathlib.Path(folder)
-        subprocess.run(["git", "clone", "-q", "--shared", ROOT, there / "blood-native"], check=True)
-        for name, text in FILES[page].items():
-            (there / name).parent.mkdir(parents=True, exist_ok=True)
-            (there / name).write_text(text)
-        for command in ("pkg lock", "check app", "test app", "build my_app.main -o counter"):
-            print(f"blood {command}", flush=True)
-            if subprocess.run(["blood", *command.split()], cwd=there).returncode:
-                return problem(page, 1, f"the app made from this page fails at `blood {command}`")
+def follow(page, folder, commands):
+    """Runs commands one after the other. The first that fails is a problem of the page."""
+    for command in commands:
+        print(" ".join(map(str, command)), flush=True)
+        if subprocess.run(command, cwd=folder).returncode:
+            problem(page, 1, f"the app made from this page fails at `{' '.join(map(str, command))}`")
+            return False
+    return True
+
+
+def write_files(there, texts):
+    for name, text in texts.items():
+        (there / name).parent.mkdir(parents=True, exist_ok=True)
+        (there / name).write_text(text)
+
+
+def make_app(folder, page):
+    """Makes the app of the page with `blood-native`, and puts the page's files into it."""
+    tool, app = folder / "blood-native", folder / "my_app"
+    if not follow(page, ROOT, [["blood", "build", "blood_native.main", "--dev", "-o", tool]]): return
+    # From this checkout instead of GitHub, so that it is this version of the library that is tried.
+    if not follow(page, folder, [[tool, "new", app, "--template", "counter", "--source", ROOT], [tool, "add", "base", "--app", app]]): return
+    write_files(app, FILES[page])
+    follow(page, app, [[tool, "test"], [tool, "check"], [tool, "package"]])
+
+
+def make_app_beside(there, page, first):
+    """Puts a copy of the last commit where the page has its submodule, with the app of the first page beside it."""
+    subprocess.run(["git", "clone", "-q", "--shared", ROOT, there / "blood-native"], check=True)
+    write_files(there, FILES[page] | {f"app/{name}": text for name, text in FILES[first].items()})
+    # The first page has no `main`, as the tool writes one. This is the page's.
+    start = next(t for kind, _, _, t in parts_of(page) if kind == "code" and t[0].startswith("pub fn main("))
+    write_files(there, {"app/start.blood": "\n".join(["namespace my_app", "", *start, ""])})
+    follow(page, there, [["blood", *c.split()] for c in ("pkg lock", "check app", "test app", "build my_app.main -o counter")])
 
 
 def main():
     ask = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ask.add_argument("--check", action="store_true", help="change nothing, fail if docs/samples/ is out of date")
     ask.add_argument("--web", action="store_true", help="also ask the web about links to other sites")
-    ask.add_argument("--app", action="store_true", help="make the app of docs/first-app.md from the last commit, and test and build it")
+    ask.add_argument("--app", action="store_true", help="make the apps of docs/first-app.md and docs/project-structure.md from the last commit, and test and build them")
     ask = ask.parse_args()
     files = tracked()
     known = packages(files)
@@ -431,7 +459,11 @@ def main():
                     print(f"cannot tell: {url} turns programs away")
                 elif why: problem(page, n, f"{url} {why}")
         asked = f", {untold} of them not told" if untold else ""
-    if ask.app: make_app(ROOT / "docs/first-app.md")
+    if ask.app:
+        with tempfile.TemporaryDirectory() as folder:
+            make_app(pathlib.Path(folder), ROOT / "docs/first-app.md")
+        with tempfile.TemporaryDirectory() as folder:
+            make_app_beside(pathlib.Path(folder), ROOT / "docs/project-structure.md", ROOT / "docs/first-app.md")
     print("\n".join(problems) or f"ok: samples of {made} pages, {names} names and commands, {links} links in {len(pages)} pages, {len(web)} other sites{asked}")
     return 1 if problems else 0
 

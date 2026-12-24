@@ -18,7 +18,7 @@ Linux, AppKit's on macOS and so on. So these things come from the system and beh
 The look belongs to you. The components in `base` have a calm look that follows a theme; you can change every part
 of it, or draw your own.
 
-What you give up, compared to nsh: there is no TypeScript, no hot reload and no signal graph. An app is one compiled
+What you give up, compared to nsh: there is no TypeScript, no signal graph, and a changed app starts again instead of going on. An app is one compiled
 program. The gain is a model that fits on one page.
 
 ## The model
@@ -41,8 +41,8 @@ The library draws again and changes only the native views that differ.
 
 ## Start here
 
-1. [Installation](installation.md): what each system needs
-2. [Your first app](first-app.md): a counter, step by step, with a test
+1. [Installation](installation.md): what each system needs, and the tool `blood-native`
+2. [Your first app](first-app.md): a counter, step by step, with a test and a package
 3. [Project structure](project-structure.md): files, packages and updates
 4. [State and messages](state.md): the model in full, drawing twice, keys and identity
 5. [Components](components.md): use them and write your own

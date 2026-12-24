@@ -5,6 +5,7 @@
 | `native/` | The core: tree, events, keys, layout pass, comparison, the buffer for the hosts |
 | `desktop/` | Runs an app in a window. The hosts in C are in `desktop/host/`. |
 | `base/` | Components |
+| `app/` | What an app knows about itself on every platform: its settings from `app.toml` and the files it ships |
 | `console/` | Runs an app in a terminal |
 | `mobile/` | Runs an app where the system owns the loop. The host for iOS is in `mobile/ios/`; `mobile/android/` is a package of its own. |
 | `web/` | Runs an app in a browser, as a page of HTML elements |
@@ -12,7 +13,7 @@
 | `work/` | Jobs on other threads, files, programs, values that load |
 | `net/` | Requests, WebSockets and TCP. The hosts in C are in `net/host/`, checks with servers in `net/checks/`. |
 | `packages/` | Models and other packages without platform code, listed below |
-| `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, `examples/webreader`, and `examples/gallery` with a page for each component |
+| `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, `examples/notebook` for the browser, `examples/webreader`, and `examples/gallery` with a page for each component |
 | `checks/` | A program that drives real widgets, checks of the GTK host in C, and measurements of speed and memory |
 | `docs/` | These pages. `docs/samples/` is written from them by a script. |
 | `scripts/` | Checks and generators |
@@ -60,6 +61,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 |---|---|
 | `packages/animate` | Easing, springs, decay, keyframes and style transitions as plain state stepped in ms |
 | `packages/appdata` | App services that are mostly data: stored values, folders, links, file types, and what an app and its host say to each other about dialogs, notifications, the clipboard, media and drags |
+| `packages/cli` | The tool to start, run, test and ship apps made with `native` |
 | `packages/bundler` | Turns a built program into something people can install, on macOS, Linux and Windows |
 | `packages/charts` | The charts of `plot` in an app: the theme's colors, what a chart keeps from one update to the next, moves to new data, charts from plain lists, and the words for a screen reader |
 | `packages/choices` | Choosing from options with the keyboard, the pointer or a query |

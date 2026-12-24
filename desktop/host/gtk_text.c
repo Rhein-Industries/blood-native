@@ -299,6 +299,18 @@ static void read_more(PangoLayout *l, PangoAttrList *attrs, BnIn *in, const BnTe
         if (x.selection) need_extras(l)->selection = x.selection;
         if (x.pretty) need_extras(l)->pretty = TRUE;
     }
+    for (int n = bn_more(in) ? bn_u16(in) : 0; n > 0 && !in->bad; n--) {
+        BnHole h = bn_hole(in);
+        if (in->bad || h.span >= t->spans) break;
+        /* Its middle goes where the middle of the letters is. */
+        PangoFontDescription *font = font_of(spans[h.span].style);
+        PangoFontMetrics *m = pango_context_get_metrics(cx, font, NULL);
+        double high = CLAMP((double)h.h, 0, 1e5), up = high / 2 + (double)(pango_font_metrics_get_ascent(m) - pango_font_metrics_get_descent(m)) / 2 / PANGO_SCALE;
+        PangoRectangle r = {0, -bn_units(up), bn_units(CLAMP((double)h.w, 0, 1e5)), bn_units(high)};
+        add(attrs, pango_attr_shape_new(&r, &r), spans[h.span].from, spans[h.span].to);
+        pango_font_metrics_unref(m);
+        pango_font_description_free(font);
+    }
     pango_layout_set_attributes(l, attrs);
     if (casts->len && !in->bad) make_shades(l, need_extras(l), casts, (guint)strlen(pango_layout_get_text(l)));
     g_array_unref(casts);

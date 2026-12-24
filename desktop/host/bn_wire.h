@@ -477,7 +477,9 @@ static inline BnSpan bn_span(BnIn *in) {
 /* How a text ends that has more lines than it may, or that does not fit into its line. */
 enum { BN_CUT_END, BN_CUT_START, BN_CUT_MIDDLE, BN_CUT_CLIP };
 /* `at` is where the lines are in a box that is higher: 0 at the top, 1 at the bottom. Behind it come `n` times the
- * number of a span and its bn_letters. */
+ * number of a span and its bn_letters, and then, if there are any, how many spans (u16) are holes, which other
+ * views lie in, each with bn_hole. Its text is U+FFFC. The middle of a hole is in the middle of the letters of its
+ * line, and nothing is drawn there. */
 typedef struct { uint8_t cut; float at; uint16_t n; } BnTextMore;
 static inline BnTextMore bn_text_more(BnIn *in) {
     BnTextMore m = {0, 0, 0};
@@ -485,6 +487,9 @@ static inline BnTextMore bn_text_more(BnIn *in) {
     m.cut = bn_u8(in); m.at = bn_f32(in); m.n = bn_u16(in);
     return m;
 }
+
+typedef struct { uint32_t span; float w, h; } BnHole;
+static inline BnHole bn_hole(BnIn *in) { BnHole h; h.span = bn_u32(in); h.w = bn_f32(in); h.h = bn_f32(in); return h; }
 
 /* `x` and `y` are where the picture is in its box: a length, and a share of the room that is left, which is below
  * 0 for a picture that is larger. `hard` shows its pixels as squares. */
@@ -696,6 +701,18 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   answers the system's own gesture for that. Send BN_EV_ACTION.
  * - Lengths are in points of the window, in both directions. An app that zooms its interface has all of
  *   them multiplied by the core before they get here.
+ *
+ * What came later without another version, since a host goes past what it does not know. All of it is there in
+ * the GTK host; a host that lacks some of it shows the rest as before:
+ *
+ * - BnRare, for filters, what is behind a box, cuts, masks, turns in space, motion that goes on by itself and
+ *   times of their own for some of what changes. BN_ANIMATE_FILTER and its like tell what eases of it.
+ * - bn_text_more and BnLetters behind a text and a field: where lines are cut and stand, lines under letters,
+ *   shadows, raised letters, features and axes of fonts, colors of the caret and of what is selected, and holes that
+ *   other views lie in. A picture has its place and hard pixels.
+ * - bn_stick behind a frame, for hosts that say `can stick`.
+ * - BN_OP_CARRY and BN_EV_CARRIED, BN_OP_WINDOW with BN_ENV_BARE, and BN_OP_FONT, after which `d` of BN_EV_ENV
+ *   goes up.
  *
  * And what came with version 3:
  *

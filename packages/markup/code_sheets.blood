@@ -1,0 +1,138 @@
+/// Reads a line of a style sheet: CSS, SCSS, Sass and Less.
+namespace markup
+
+@derive(Copy, Eq)
+enum SheetKind {
+    Css
+    Scss
+    /// Without braces: a declaration ends with its line.
+    Sass
+    Less
+}
+
+/// Where a line of a style sheet starts.
+@derive(Copy, Eq)
+struct SheetPlace {
+    comment: bool = false
+    /// How many braces are open.
+    depth: u64 = 0
+    /// After the `:` of a declaration.
+    value: bool = false
+    /// After an `@` rule's name.
+    rule: bool = false
+}
+
+/// The rules of CSS that Less has: any other `@name` is a variable of it.
+priv const RULES: str = "charset container counter-style font-face import keyframes layer media namespace page plugin property supports"
+
+/// Reads `line` on from where the last one ended, and adds its runs to `out`.
+fn read_sheet(mut p: SheetPlace, kind: SheetKind, line: str, mut out: Vec<CodeRun>) {
+    let at: u64 = 0
+    // Where the declaration or the selector that `at` is in ends.
+    let stop = declaration_end(line, 0)
+    while at < line.len() {
+        let b = line.byte(at)
+        if p.comment || starts_at(line, at, "/*") {
+            let (end, closed) = string_end(line, if p.comment { at } else { at + 2 }, "*/", "")
+            add_run(mut out, at, end, .Comment)
+            p.comment = !closed
+            at = end
+        } else if kind != .Css && starts_at(line, at, "//") {
+            add_run(mut out, at, line.len(), .Comment)
+            at = line.len()
+        } else if b == '"' || b == '\'' {
+            let (end, _) = string_end(line, at + 1, line[at..at + 1], "\\")
+            add_run(mut out, at, end, .String)
+            at = end
+        } else if starts_at(line, at, "#{") {
+            at += 2
+        } else if b == '{' || b == '}' || b == ';' {
+            if b == '{' { p.depth += 1 } else if b == '}' && p.depth > 0 { p.depth -= 1 }
+            p.value = false
+            p.rule = false
+            at += 1
+        } else if b == '!' && at + 1 < line.len() && is_word_byte(line.byte(at + 1)) {
+            let end = sheet_name_end(line, at + 1)
+            add_run(mut out, at, end, .Keyword)
+            at = end
+        } else {
+            if stop < at { stop = declaration_end(line, at) }
+            at = read_sheet_word(mut p, kind, line, at, stop, mut out)
+        }
+    }
+    if kind == .Sass {
+        p.value = false
+        p.rule = false
+    }
+}
+
+/// Where the first `{`, `}` or `;` from `at` on is.
+priv fn declaration_end(line: str, at: u64) -> u64 { std.text.skip_bytes(line, at) { c => c != '{' && c != ';' && c != '}' } }
+
+/// Reads the number, name or sign at `at`, and gives where it ends. `stop` is its
+/// [[declaration_end]].
+priv fn read_sheet_word(mut p: SheetPlace, kind: SheetKind, line: str, at: u64, stop: u64, mut out: Vec<CodeRun>) -> u64 {
+    let b = line.byte(at)
+    let next: u8 = if at + 1 < line.len() { line.byte(at + 1) } else { ' ' }
+    if is_ascii_digit(b) || ((b == '.' || ((b == '-' || b == '+') && p.value)) && is_ascii_digit(next)) {
+        let end = number_end(line, at)
+        if byte_is(line, end, '%') { end += 1 }
+        add_run(mut out, at, end, .Number)
+        return end
+    }
+    if b == '$' || b == '@' || b == '#' || b == '.' || b == ':' || b == '%' {
+        let from = if b == ':' && next == ':' { at + 2 } else { at + 1 }
+        let end = sheet_name_end(line, from)
+        if end == from { return from }
+        let name = line[from..end]
+        if b == '@' && (kind != .Less || has_word(RULES, name) || name.starts_with("-")) {
+            add_run(mut out, at, end, .Keyword)
+            p.rule = true
+            return end
+        }
+        let color = b == '#' && (p.value || p.rule)
+        add_run(mut out, at, end, if color { .Number } else { .Attribute })
+        // A variable that is set here.
+        if (b == '$' || b == '@') && !p.value && byte_is(line, end, ':') {
+            p.value = true
+            return end + 1
+        }
+        return end
+    }
+    let end = sheet_name_end(line, at)
+    if end == at { return at + 1 }
+    let is_called = byte_is(line, end, '(')
+    if !p.value && !is_called && is_property(p, kind, line, end, stop) {
+        add_run(mut out, at, end, .Attribute)
+        if p.rule { return end }
+        p.value = true
+        return find_byte(line, end, ':') + 1
+    }
+    if starts_at(line, at, "--") {
+        add_run(mut out, at, end, .Attribute)
+    } else if is_called {
+        add_run(mut out, at, end, .Type)
+    } else if p.value {
+        add_run(mut out, at, end, .Number)
+    } else if !p.rule {
+        add_run(mut out, at, end, .Type)
+    } else if has_word("and else from if in not only or through to", line[at..end]) {
+        add_run(mut out, at, end, .Keyword)
+    }
+    end
+}
+
+/// Whether the name that ends at `end` is a property and what follows its value, not a selector with
+/// a state: `color: red;`, `a:hover {`.
+priv fn is_property(p: SheetPlace, kind: SheetKind, line: str, end: u64, stop: u64) -> bool {
+    let at = skip_blanks(line, end)
+    if !byte_is(line, at, ':') { return false }
+    let spaced = at + 1 >= line.len() || line.byte(at + 1) == ' ' || line.byte(at + 1) == '\t'
+    if kind == .Sass || p.rule { return spaced }
+    if p.depth == 0 { return false }
+    // An interpolation is no block.
+    if byte_is(line, stop, '{') { return spaced && line.byte(stop - 1) == '#' }
+    spaced || stop < line.len()
+}
+
+priv fn sheet_name_end(line: str, at: u64) -> u64 { std.text.skip_bytes(line, at) { b => is_word_byte(b) || b == '-' } }

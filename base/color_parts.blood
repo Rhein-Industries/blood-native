@@ -1,0 +1,423 @@
+// Ported from nsh crates/nsh-base/src/color_picker/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// The looks follow nsh examples/nsh-gallery-ui/look/color.tsx.
+/// The parts of a color picker, for an app that lays them out itself: the area of saturation and
+/// brightness, a slider for any channel, fields and swatches. They share one color. `color_picker`
+/// puts them together the usual way.
+///
+/// No host offers an eyedropper yet, so there is no part for one.
+namespace base
+
+/// What the user did with a color.
+@derive(Eq) pub struct ColorChange {
+    pub color: style.Color
+    /// The color as the picker's `format` writes it, ready to be saved.
+    pub text: str
+    pub format: pickers.ColorFormat
+    /// The change is over: the pointer was let go, the key pressed, the field left. Until then
+    /// colors follow one another. An undo step belongs here.
+    pub done: bool
+}
+
+/// What the parts of one picker share while they are declared.
+pub struct ColorParts {
+    priv id: u64
+    priv picker: pickers.ColorPicker
+    priv events: Vec<pickers.ColorEvent> = []
+    /// Whatever holds the parts is about to close, so what was typed counts now.
+    priv leaving: bool = false
+}
+
+/// The color the parts show, which is the app's or already the user's next one.
+pub fn ColorParts.color(p: ColorParts) -> style.Color { p.picker.color() }
+
+/// The color as `format` writes it.
+pub fn ColorParts.text(p: ColorParts, format: pickers.ColorFormat) -> str { p.picker.model().format(format) }
+
+pub struct ColorPartsOptions {
+    /// How the changes write the color.
+    pub format: pickers.ColorFormat = .Hex
+    pub enabled: bool = true
+    /// What a screen reader calls the group of parts.
+    pub label: str = ""
+    pub style: style.Style = style.Style {}
+}
+
+/// Holds parts that change `color`: `base.color_parts(mut v, "tint", s.tint, { x => Msg.Tint(x.color) }) { mut v, mut p => … }`.
+/// The picker keeps the channels as the user set them, so a gray keeps its hue. A color that the
+/// app sets by itself replaces them, and one that it does not take over is turned down.
+pub fn color_parts<Msg>(
+    mut v: native.View<Msg>, key: str, color: style.Color, send: (ColorChange) -> Msg, move o: ColorPartsOptions = ColorPartsOptions {},
+    body: (mut native.View<Msg>, mut ColorParts) -> (),
+) {
+    let ColorPartsOptions { format, enabled, label, style: own } = move o
+    let id = v.open(key, dimmed(style.new().gap(10.0), enabled).with(own), 0, native.Access { role: .Group, label: move label, disabled: !enabled })
+    let p = take_color(mut v, id, color, [format], enabled)
+    body(mut v, mut p)
+    v.close()
+    keep_color(mut v, move p, send)
+}
+
+/// The kept picker of the node `id`, following the app's `color`. It writes the color in one of
+/// `formats`, the first until the user chose another.
+priv fn take_color<Msg>(mut v: native.View<Msg>, id: u64, color: style.Color, formats: Vec<pickers.ColorFormat>, enabled: bool) -> ColorParts {
+    let (picker, fresh) = match v.model(id) { .Some(.Color(m)) => (move m, false), _ => (pickers.ColorPicker.new(color), true) }
+    if fresh || !formats.contains(picker.format) { picker.format = formats.get(0) ?? pickers.ColorFormat.Hex }
+    picker.disabled = !enabled
+    picker.follow(color)
+    ColorParts { id, picker: move picker }
+}
+
+/// Tells the app what the parts did, and keeps the picker for the next update.
+priv fn keep_color<Msg>(mut v: native.View<Msg>, move p: ColorParts, send: (ColorChange) -> Msg) {
+    let ColorParts { id, picker, events, .. } = move p
+    let format = picker.format
+    for e in events {
+        v.send(send(match e {
+            .Change { color, text } => ColorChange { color, text: text.clone(), format, done: false }
+            .End { color, text } => ColorChange { color, text: text.clone(), format, done: true }
+        }))
+    }
+    v.keep(id, .Model(.Color(move picker)))
+}
+
+/// The key as `pickers` reads it. The models trade left and right themselves.
+priv fn picker_press(k: native.Key) -> pickers.Press {
+    pickers.Press {
+        key: match k.key {
+            "ArrowUp" => .Up, "ArrowDown" => .Down, "ArrowLeft" => .Left, "ArrowRight" => .Right
+            "Home" => .Home, "End" => .End, "PageUp" => .PageUp, "PageDown" => .PageDown
+            "Enter" => .Enter, " " => .Space, "Escape" => .Escape, _ => .Other
+        }
+        shift: k.mods & native.SHIFT != 0, command: k.mods & (native.CTRL | native.ALT | native.SUPER) != 0, repeat: k.repeat,
+    }
+}
+
+// ---- thumbs and fields of colors ----
+
+priv const DRAGGED: u32 = native.WANTS_POINTER | native.WANTS_KEYS | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP
+
+priv fn thumb_size(env: native.Env) -> f64 { if env.touch { 22.0 } else { 16.0 } }
+
+/// A thumb with its center at these fractions of the box it is declared in. It sits on whatever
+/// color the user picks, so its ring is white in both themes, with a dark line around it.
+priv fn color_thumb<Msg>(mut v: native.View<Msg>, x: f64, y: f64, fill: style.Color, at: native.State) {
+    let size = thumb_size(v.env())
+    let look = style.new().absolute().size(size, size).rounded(size / 2.0).bg(fill).border(2.0, style.rgb(0xffffff))
+        .shadow(style.Shadow { spread: 1.0, color: style.rgba(0x00000026) }).shadow(style.Shadow { y: 1.0, blur: 3.0, color: style.rgba(0x00000033) })
+        .transform(style.Transform { x: -size / 2.0, y: -size / 2.0 })
+    look.box.inset.left = .Percent(x)
+    look.box.inset.top = .Percent(y)
+    let _ = v.add("thumb", .View, ring(move look, at, v.colors()), .None, native.NO_POINTER, native.Access { hidden: true })
+}
+
+/// A hairline laid over a field of colors, so that its light end shows on a light page.
+priv fn color_edge<Msg>(mut v: native.View<Msg>, radius: f64) {
+    let _ = v.add("edge", .View, style.new().fill().rounded(radius).border(1.0, v.colors().foreground.opacity(0.1)), .None, native.NO_POINTER, native.Access { hidden: true })
+}
+
+/// The squares that show through a translucent color, over the first `w` by `h` points of the box
+/// they are declared in, which clips the rest.
+priv fn checkers<Msg>(mut v: native.View<Msg>, w: f64, h: f64) {
+    let side = 4.0
+    let color = v.colors().foreground.opacity(0.15)
+    let d = draw.new()
+    d.fill_color(color)
+    d.begin()
+    for row in 0..(h / side).ceil().to_u64() {
+        let y = row.to_f64() * side
+        let x = if row % 2 == 0 { 0.0 } else { side }
+        while x < w {
+            d.push(.Path(.Rect { x, y, w: side, h: side }))
+            x += 2.0 * side
+        }
+    }
+    d.fill()
+    let _ = v.add("checkers", .Canvas, style.new().fill(), .Canvas { drawing: move d, rev: color.rgba.to_u64() ^ (w.to_bits() << 1) ^ (h.to_bits() >> 7) }, 0, native.Access { hidden: true })
+}
+
+/// What a pointer does to an area or a slider.
+@derive(Copy) priv enum Drag { None, Start(layout.Point), Move(layout.Point), End }
+
+/// The next step of a drag with the main button on the node `id`.
+priv fn drag_of<Msg>(mut v: native.View<Msg>, id: u64) -> Drag {
+    let .Some(.Pointer(e)) = v.take(id) else { return .None }
+    match e.phase {
+        .Down => if e.button == 0 { .Start(e.at) } else { .None }
+        .Move => .Move(e.at)
+        .Up | .Cancel => .End
+        .Hover => .None
+    }
+}
+
+/// The number that a screen reader reads and changes.
+priv fn spoken_range(s: pickers.Spoken) -> native.ValueRange { native.ValueRange { now: s.now, min: s.min, max: s.max } }
+
+// ---- the area ----
+
+pub struct ColorAreaOptions { pub enabled: bool = true, pub label: str = "Saturation and brightness", pub style: style.Style = style.Style {} }
+
+/// The colors of one hue: more saturation along the reading direction, more brightness upwards.
+/// Arrows move by one percent, with Shift by ten; Page Up and Page Down change the brightness by ten.
+pub fn color_area<Msg>(mut v: native.View<Msg>, mut p: ColorParts, key: str, move o: ColorAreaOptions = ColorAreaOptions {}) {
+    let ColorAreaOptions { enabled, label, style: own } = move o
+    let env = v.env()
+    let rtl = v.is_rtl()
+    p.picker.rtl = rtl
+    let id = v.next_id(key)
+    let at = v.mem.state(id)
+    let a = match v.model(id) { .Some(.ColorArea(m)) => m, _ => pickers.ColorArea.new() }
+    a.disabled = !enabled
+    let live = enabled && !p.picker.disabled
+    if !live { p.events.append_move(a.cancel(mut p.picker)) }
+    let radius = control_radius(v.colors())
+    let white = style.rgb(0xffffff)
+    let black = style.rgb(0)
+    let look = style.new().h(if env.touch { 192.0 } else { 160.0 }).shrink(0.0).rounded(radius).bg(p.picker.model().hue_color())
+        .gradient(style.Gradient { kind: .Linear { angle: 180.0 }, stops: [style.Stop { color: black.opacity(0.0), at: 0.0 }, style.Stop { color: black, at: 1.0 }] })
+        .gradient(style.Gradient { kind: .Linear { angle: if rtl { 270.0 } else { 90.0 } }, stops: [style.Stop { color: white, at: 0.0 }, style.Stop { color: white.opacity(0.0), at: 1.0 }] })
+    let said = a.spoken(p.picker)
+    let access = native.Access { role: .Slider, label: move label, value: said.text.clone(), range: .Some(spoken_range(said)), disabled: !live }
+    let _ = v.open(key, (move look).with(own), DRAGGED | (if live { 0 } else { native.DISABLED }), move access)
+    let size = v.size_of(id) ?? layout.Size {}
+    let frame = layout.Rect { w: size.w, h: size.h }
+    match drag_of(mut v, id) {
+        .None => ()
+        .Start(to) => p.events.append_move(a.press(mut p.picker, frame, to))
+        .Move(to) => p.events.append_move(a.drag_to(mut p.picker, frame, to))
+        .End => p.events.append_move(a.release(mut p.picker))
+    }
+    if v.key_at(id) is .Some(k) {
+        let reply = a.key(mut p.picker, picker_press(k))
+        if reply.used { v.stop() }
+        p.events.append_move(move reply.events)
+    }
+    color_edge(mut v, radius)
+    let thumb = a.thumb(p.picker, layout.Rect { w: 1.0, h: 1.0 })
+    color_thumb(mut v, thumb.x, thumb.y, p.picker.model().opaque(), at)
+    v.close()
+    v.keep(id, .Model(.ColorArea(a)))
+}
+
+// ---- sliders ----
+
+pub struct ColorSliderOptions {
+    /// Runs upwards. It is 160 high unless `style` says otherwise.
+    pub vertical: bool = false
+    pub enabled: bool = true
+    /// What a screen reader calls it; the channel's name without one.
+    pub label: str = ""
+    pub style: style.Style = style.Style {}
+}
+
+/// One channel of the color, or its alpha. The track shows where each value leads while the other
+/// channels stay. Arrows move by one step, with Shift or by page ten, Home and End go to the ends.
+/// A channel that `space` does not have is its first one.
+pub fn color_slider<Msg>(mut v: native.View<Msg>, mut p: ColorParts, key: str, space: pickers.ColorSpace, channel: pickers.ColorChannel, move o: ColorSliderOptions = ColorSliderOptions {}) {
+    let ColorSliderOptions { vertical, enabled, label, style: own } = move o
+    let env = v.env()
+    let rtl = v.is_rtl()
+    p.picker.rtl = rtl
+    let id = v.next_id(key)
+    let at = v.mem.state(id)
+    let m = match v.model(id) { .Some(.ColorSlider(m)) => m, _ => pickers.ColorSlider.new(space, channel) }
+    m.space = space
+    m.channel = space.resolve(channel)
+    m.vertical = vertical
+    m.disabled = !enabled
+    let live = enabled && !p.picker.disabled
+    if !live { p.events.append_move(m.cancel(mut p.picker)) }
+    let thumb = thumb_size(env)
+    // Half a thumb is free at each end, so that the whole thumb stays inside, where it can be pressed.
+    let wide = if env.touch { 44.0 } else { thumb }
+    let look = if vertical { style.new().w(wide).h(160.0).pad_y(thumb / 2.0) } else { style.new().row().h(wide).pad_x(thumb / 2.0) }
+    let said = m.spoken(p.picker)
+    let access = native.Access {
+        role: .Slider, label: if label.is_empty() { channel_name(m.channel) } else { move label }, value: said.text.clone(), range: .Some(spoken_range(said))
+        orientation: if vertical { .Vertical } else { .Horizontal }, disabled: !live,
+    }
+    let _ = v.open(key, (move look).items(.Center).shrink(0.0).with(own), DRAGGED | (if live { 0 } else { native.DISABLED }), move access)
+    // The track and its place in the slider, as they were laid out.
+    let rail = native.child_id(id, "track", 0)
+    let outer = v.bounds_now(id) ?? layout.Rect {}
+    let inner = v.bounds_now(rail) ?? outer
+    let track = layout.Rect { x: inner.x - outer.x, y: inner.y - outer.y, w: inner.w, h: inner.h }
+    match drag_of(mut v, id) {
+        .None => ()
+        .Start(to) => {
+            let center = m.thumb(p.picker, track)
+            let off = if vertical { to.y - center.y } else { to.x - center.x }
+            if off.abs() <= thumb / 2.0 { m.press_thumb(p.picker, track, to) } else { p.events.append_move(m.press(mut p.picker, track, to)) }
+        }
+        .Move(to) => p.events.append_move(m.drag_to(mut p.picker, track, to))
+        .End => p.events.append_move(m.release(mut p.picker))
+    }
+    if v.key_at(id) is .Some(k) {
+        let reply = m.key(mut p.picker, picker_press(k))
+        if reply.used { v.stop() }
+        p.events.append_move(move reply.events)
+    }
+
+    let thick = if env.touch { 14.0 } else { 12.0 }
+    let line = if vertical { style.new().w(thick) } else { style.new().h(thick) }
+    let _ = v.open("track", (move line).grow(1.0), native.NO_POINTER, native.Access { hidden: true })
+    if m.channel == .Alpha {
+        let _ = v.open("under", style.new().fill().rounded(thick / 2.0).clip().bg(v.colors().background))
+        let room = v.size_of(rail) ?? layout.Size {}
+        checkers(mut v, room.w, room.h)
+        v.close()
+    }
+    let angle = if vertical { 0.0 } else if rtl { 270.0 } else { 90.0 }
+    let _ = v.add("colors", .View, style.new().fill().rounded(thick / 2.0).gradient(style.Gradient { kind: .Linear { angle }, stops: m.stops(p.picker) }))
+    color_edge(mut v, thick / 2.0)
+    let to = m.thumb(p.picker, layout.Rect { w: 1.0, h: 1.0 })
+    color_thumb(mut v, to.x, to.y, m.thumb_color(p.picker), at)
+    v.close()
+    v.close()
+    v.keep(id, .Model(.ColorSlider(m)))
+}
+
+pub fn channel_name(channel: pickers.ColorChannel) -> str {
+    match channel {
+        .Red => "Red", .Green => "Green", .Blue => "Blue", .Hue => "Hue", .Saturation => "Saturation", .Lightness => "Lightness"
+        .Brightness => "Brightness", .Chroma => "Chroma", .Alpha => "Opacity"
+    }
+}
+
+// ---- fields ----
+
+/// What a field of a picker takes.
+@derive(Copy, Eq) pub enum ColorValue {
+    /// The whole color. It is written in this format and read in any that CSS knows.
+    Whole(pickers.ColorFormat)
+    /// The number of one channel.
+    Channel(pickers.ColorSpace, pickers.ColorChannel)
+}
+
+pub struct ColorFieldOptions {
+    /// Shown while the field is empty.
+    pub hint: str = ""
+    pub enabled: bool = true
+    /// What a screen reader calls it; the channel's name or `Color` without one.
+    pub label: str = ""
+    pub style: style.Style = style.Style {}
+}
+
+/// The color or one of its channels as text. A channel changes with each number typed, the whole
+/// color when the field is left or Enter pressed, if the text reads as one.
+pub fn color_field<Msg>(mut v: native.View<Msg>, mut p: ColorParts, key: str, what: ColorValue, move o: ColorFieldOptions = ColorFieldOptions {}) {
+    let ColorFieldOptions { hint, enabled, label, style: own } = move o
+    let c = v.colors()
+    let look = style.new().h(control_height(.Small, v.env())).pad_x(8.0).rounded(control_radius(c)).border(1.0, c.input).bg(c.background)
+    if v.mem.state(v.next_id(key)).focused { look = field_ring(move look, c) }
+    color_input(mut v, mut p, key, what, dimmed(move look, enabled).with(own), enabled, if label.is_empty() { value_name(what) } else { move label }, move hint)
+}
+
+priv fn value_name(what: ColorValue) -> str { match what { .Whole(_) => "Color", .Channel(space, channel) => channel_name(space.resolve(channel)) } }
+
+/// The ring of what can be typed in, which shows however the focus came.
+priv fn field_ring(move s: style.Style, c: style.Palette) -> style.Style {
+    let t = (move s).outline(3.0, 0.0, c.ring.opacity(0.5))
+    t.look.border_top = c.ring
+    t.look.border_right = c.ring
+    t.look.border_bottom = c.ring
+    t.look.border_left = c.ring
+    move t
+}
+
+/// `color_field` without a frame.
+priv fn color_input<Msg>(mut v: native.View<Msg>, mut p: ColorParts, key: str, what: ColorValue, move look: style.Style, enabled: bool, move label: str, move hint: str) {
+    let id = v.next_id(key)
+    let f = match v.model(id) { .Some(.ColorField(m)) => move m, _ => pickers.ColorField.new(.Hex) }
+    match what {
+        .Whole(format) => { f.channel = .None; f.format = format }
+        .Channel(space, channel) => { f.space = space; f.channel = .Some(space.resolve(channel)) }
+    }
+    f.disabled = !enabled
+    let live = enabled && !p.picker.disabled
+    let c = v.colors()
+    let text = look.text.clone()
+    if text.size == 0.0 { text.size = 13.0 }
+    if text.color.is_clear() { text.color = c.foreground }
+    let field = native.Field { text: f.text(p.picker), hint: move hint, hint_color: c.muted_foreground, style: move text, purpose: if f.is_number() { .Number } else { .Text }, read_only: !live }
+    let wants = native.WANTS_FOCUS | native.WANTS_KEYS | native.FOCUSABLE | native.TAB_STOP | (if live { 0 } else { native.DISABLED })
+    let _ = v.add(key, .Input, move look, .Field(move field), wants, native.Access { role: .TextField, label: move label, disabled: !live })
+    if v.take(id) is .Some(.Text(next)) { p.events.append_move(f.edit(mut p.picker, next)) }
+    if f.is_editing() {
+        let entered = false
+        if v.key_at(id) is .Some(k) && k.key == "Enter" { entered = true }
+        if entered { v.stop() }
+        if entered || p.leaving || !live || !v.mem.state(id).focused { p.events.append_move(f.commit(mut p.picker)) }
+    }
+    v.keep(id, .Model(.ColorField(move f)))
+}
+
+// ---- swatches ----
+
+pub struct ColorSwatchOptions {
+    pub size: f64 = 24.0
+    pub enabled: bool = true
+    /// What a screen reader calls it; the color in hex without one.
+    pub label: str = ""
+    pub style: style.Style = style.Style {}
+}
+
+/// A color to choose with one press. It carries a tick while it is the picker's color.
+pub fn color_swatch<Msg>(mut v: native.View<Msg>, mut p: ColorParts, key: str, color: style.Color, move o: ColorSwatchOptions = ColorSwatchOptions {}) {
+    let live = o.enabled && !p.picker.disabled
+    let picked = p.picker.is_picked(color)
+    if swatch_chip(mut v, key, color, picked, live, move o) { p.events.append_move(p.picker.pick(color)) }
+}
+
+/// A swatch on its own, such as one of a palette. `chosen` puts a tick on it.
+pub fn color_chip<Msg>(mut v: native.View<Msg>, key: str, color: style.Color, chosen: bool, move msg: Msg, move o: ColorSwatchOptions = ColorSwatchOptions {}) {
+    let live = o.enabled
+    if swatch_chip(mut v, key, color, chosen, live, move o) { v.send(move msg) }
+}
+
+/// Whether the swatch was pressed.
+priv fn swatch_chip<Msg>(mut v: native.View<Msg>, key: str, color: style.Color, chosen: bool, enabled: bool, move o: ColorSwatchOptions) -> bool {
+    let ColorSwatchOptions { size, label, style: own, .. } = move o
+    let c = v.colors()
+    let env = v.env()
+    let at = v.mem.state(v.next_id(key))
+    let radius = small_radius(c)
+    let look = style.new().size(size, size).shrink(0.0).center().rounded(radius).cursor(.Pointer)
+    if !env.reduced_motion { look = (move look).transition(style.Transition { props: style.TRANSITION_TRANSFORM }) }
+    if at.hovered && enabled { look = (move look).transform(style.Transform { scale_x: 1.1, scale_y: 1.1 }) }
+    let wants = native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP | (if enabled { 0 } else { native.DISABLED })
+    let access = native.Access { role: .Button, label: if label.is_empty() { pickers.swatch_label(color) } else { move label }, pressed: if chosen { .Yes } else { .No }, disabled: !enabled }
+    let id = v.open(key, dimmed(ring(move look, at, c), enabled).with(own), wants, move access)
+    let pressed = v.take(id) is .Some(.Press { .. }) && enabled
+    chip_colors(mut v, color, size, radius)
+    if chosen { icon(mut v, "tick", icons.CHECK, size: (size * 0.6).min(16.0), color: ink_on(color, c.background)) }
+    v.close()
+    pressed
+}
+
+/// Shows the picker's color, for a look at it next to the parts that change it.
+pub fn color_preview<Msg>(mut v: native.View<Msg>, p: ColorParts, key: str, move o: ColorSwatchOptions = ColorSwatchOptions {}) {
+    let ColorSwatchOptions { size, label, style: own, enabled } = move o
+    let radius = small_radius(v.colors())
+    let color = p.picker.color()
+    let access = native.Access { role: .Image, label: if label.is_empty() { pickers.swatch_label(color) } else { move label } }
+    let _ = v.open(key, dimmed(style.new().size(size, size).shrink(0.0).rounded(radius), enabled).with(own), 0, move access)
+    chip_colors(mut v, color, size, radius)
+    v.close()
+}
+
+/// The color over what shows through it.
+priv fn chip_colors<Msg>(mut v: native.View<Msg>, color: style.Color, size: f64, radius: f64) {
+    let _ = v.open("fill", style.new().fill().rounded(radius).clip().bg(v.colors().background), native.NO_POINTER, native.Access { hidden: true })
+    if color.rgba & 0xff != 0xff { checkers(mut v, size, size) }
+    let _ = v.add("color", .View, style.new().fill().bg(color))
+    v.close()
+    color_edge(mut v, radius)
+}
+
+/// Black or white, whichever reads better on `color` over `page`.
+priv fn ink_on(color: style.Color, page: style.Color) -> style.Color {
+    let light = pickers.ColorModel.new(color).channel(.Oklch, .Lightness)
+    let behind = pickers.ColorModel.new(page).channel(.Oklch, .Lightness)
+    let a = (color.rgba & 0xff).to_f64() / 255.0
+    if light * a + behind * (1.0 - a) > 68.0 { style.rgb(0) } else { style.rgb(0xffffff) }
+}

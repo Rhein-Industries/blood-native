@@ -1,0 +1,175 @@
+// Ported from nsh crates/nsh-base/src/editor/language.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// nsh keeps functions for a language's indentation; here it is data, so an app
+// can write its own, and names one of the grammars words cannot describe.
+namespace editing
+
+/// What opens and closes a comment inside a line or over several.
+@derive(Eq, Show)
+struct BlockComment {
+    open: str,
+    close: str,
+}
+
+/// How the text of one language is edited. The defaults are plain text's:
+/// brackets close and indent, quotes stay single, as prose is full of
+/// apostrophes.
+@derive(Eq, Show)
+struct CodeRules {
+    /// What starts a comment to the line's end: "//", "#", "--".
+    line_comment: Option<str> = .None,
+    block_comment: Option<BlockComment> = .None,
+    /// The pairs that bracket matching and indentation use.
+    brackets: Vec<Brackets> = round_square_curly(),
+    /// The pairs that typing the opening char closes: brackets and quotes.
+    auto_close: Vec<Brackets> = round_square_curly(),
+    /// The chars of a word besides letters, digits and `_`: "$" in
+    /// JavaScript, "-" in CSS.
+    word_chars: str = "",
+    /// The quotes of strings on one line, so that what looks like a comment
+    /// in a string is not taken for one.
+    string_quotes: str = "",
+    /// What at a line's end indents the next line besides an opening
+    /// bracket: ":" in Python; "then" and "do" in a shell. A word counts
+    /// only whole.
+    indents_after: Vec<str> = [],
+    /// The words that start a line one level out of the lines before it:
+    /// "end", "else".
+    outdents_at: Vec<str> = [],
+    /// What else indents the next line.
+    grammar: Grammar = .Words,
+}
+
+priv fn round_square_curly() -> Vec<Brackets> {
+    [Brackets { open: '(', close: ')' }, Brackets { open: '[', close: ']' }, Brackets { open: '{', close: '}' }]
+}
+
+/// Whether `c` is part of a word.
+fn CodeRules.is_word_char(r: CodeRules, c: u32) -> bool { editing.is_word_char(c) || holds_char(r.word_chars, c) }
+
+/// Whether the line after `line` goes one level in.
+fn CodeRules.indents_next(r: CodeRules, line: str) -> bool {
+    let code = r.code(line)
+    if code.is_empty() {
+        return false
+    }
+    let last = std.text.scalar_at(code, prev_char(code, code.len()))
+    r.brackets.any { b => b.open == last } || r.indents_after.any { end => ends_with_word(code, end) }
+        || r.grammar.indents(line, code)
+}
+
+/// Whether `line` goes one level out by how it starts: with a closing
+/// bracket or one of `outdents_at`.
+fn CodeRules.outdents(r: CodeRules, line: str) -> bool {
+    let start = indent_len(line)
+    if start == line.len() {
+        return false
+    }
+    let first = std.text.scalar_at(line, start)
+    r.brackets.any { b => b.close == first } || r.outdents_at.any { word => starts_with_word(line, start, word) }
+}
+
+/// Whether typing `open` between the chars `before` and `after` closes it
+/// too: only before a space, the line's end, punctuation or something that
+/// closes, and a quote not right after a word.
+fn CodeRules.closes_itself(r: CodeRules, open: u32, before: Option<u32>, after: Option<u32>) -> bool {
+    if !r.auto_close.any({ pair => pair.open == open }) {
+        return false
+    }
+    if after is .Some(c) {
+        let clear = is_space(c) || holds_char(";:.,=>", c) || r.brackets.any { b => b.close == c }
+            || r.auto_close.any { pair => pair.close == c }
+        if !clear {
+            return false
+        }
+    }
+    if open != '\'' && open != '"' {
+        return true
+    }
+    if before is .Some(c) { !r.is_word_char(c) } else { true }
+}
+
+/// Whether `text` ends with `end`; a word only as a word of its own ("do",
+/// not "todo" or "it.do").
+priv fn ends_with_word(text: str, end: str) -> bool {
+    if end.is_empty() || !text.ends_with(end) {
+        return false
+    }
+    let at = text.len() - end.len()
+    if at == 0 || !is_word_char(std.text.scalar_at(end, 0)) {
+        return true
+    }
+    let before = std.text.scalar_at(text, prev_char(text, at))
+    !is_word_char(before) && before != '.'
+}
+
+/// Whether `word` is at `at`; a word only as a word of its own ("end", not
+/// "endpoint").
+priv fn starts_with_word(text: str, at: u64, word: str) -> bool {
+    let rest: view str = text[at..]
+    if word.is_empty() || !rest.starts_with(word) {
+        return false
+    }
+    rest.len() == word.len() || !is_word_char(std.text.scalar_at(word, prev_char(word, word.len())))
+        || !is_word_char(std.text.scalar_at(rest, word.len()))
+}
+
+/// `line` without the spaces around it and without the comment that ends it.
+priv fn CodeRules.code(r: CodeRules, line: str) -> str {
+    let end = line.len()
+    if r.line_comment is .Some(mark) && r.comment_start(line, mark) is .Some(at) {
+        end = at
+    }
+    let code = line[0..end].trim().clone()
+    if r.block_comment is .Some(block) && code.ends_with(block.close)
+        && rfind(code, block.open, code.len() - block.close.len()) is .Some(at) {
+        return code[0..at].trim().clone()
+    }
+    code
+}
+
+/// Where `mark` starts a comment in `line`, outside strings.
+priv fn CodeRules.comment_start(r: CodeRules, line: str, mark: str) -> Option<u64> {
+    let quote: Option<u32> = .None
+    let escaped = false
+    let before: Option<u32> = .None
+    let at: u64 = 0
+    while at < line.len() {
+        let c = std.text.scalar_at(line, at)
+        if quote is .Some(q) {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == q {
+                quote = .None
+            }
+        } else {
+            // `#` starts a comment only as a word of its own: not in a shell's `$#`.
+            let own = if before is .Some(b) { is_space(b) } else { true }
+            if (own || mark != "#") && line[at..].starts_with(mark) {
+                return .Some(at)
+            }
+            if holds_char(r.string_quotes, c) {
+                quote = .Some(c)
+            }
+        }
+        before = .Some(c)
+        at = after_char(line, at)
+    }
+    .None
+}
+
+/// Where the last `needle` that ends at `end` or before starts in `text`.
+priv fn rfind(text: str, needle: str, end: u64) -> Option<u64> {
+    if needle.is_empty() || end < needle.len() {
+        return .None
+    }
+    let at = end - needle.len() + 1
+    while at > 0 {
+        at -= 1
+        if text.is_char_boundary(at) && text[at..].starts_with(needle) {
+            return .Some(at)
+        }
+    }
+    .None
+}

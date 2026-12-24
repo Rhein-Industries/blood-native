@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # One after the other: two `blood` commands in one checkout cancel each other.
+scripts/docs_test.py
 scripts/docs.py --check
 blood check
 blood lint

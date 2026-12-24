@@ -44,7 +44,7 @@
 | `scripts/check-gnustep.sh` | The checks of the AppKit host on Linux, with GNUstep in place of AppKit |
 | `scripts/first-mac.sh` | The first run of the AppKit host on a Mac, with a list of what to look at |
 | `scripts/test.py` | All tests, in parts that need less memory |
-| `scripts/docs.py` | Writes the samples of the docs into `docs/samples/`, checks links, and fills in the table below |
+| `scripts/docs.py` | Writes the samples of the docs into `docs/samples/`, checks links, names and commands in the text, and fills in the table below. `scripts/docs_test.py` tests it. |
 | `scripts/gallery.py` | Writes `examples/gallery/main.blood` from the pages next to it |
 | `scripts/icons.py` | Writes the icons from Lucide's SVG files |
 | `scripts/style-with.py` | Writes `packages/style/with.blood` from the fields of the style structs |

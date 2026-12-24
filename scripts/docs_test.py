@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Tests of scripts/docs.py: each kind of mistake in a page is found, and a page without one passes."""
+import contextlib, io, pathlib, subprocess, sys, tempfile, unittest
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import docs
+
+PAGE = """# A page
+
+```blood
+pub fn draw(mut v: native.View<None>) { v.text("a", "b") }
+```
+
+See [the other](docs/other.md#second-part), `native/view.blood`, `v.text(key, text)` and `native.id`.
+
+```sh
+blood run tasks.main -- --all   # examples/none is only said here
+scripts/go.sh
+```
+"""
+FILES = {
+    "README.md": PAGE,
+    "docs/other.md": "# Other\n\n## Second part\n\n```text\n[no link](nowhere.md)\n```\n",
+    "docs/dev/repository-map.md": "`native/` `docs/` `scripts/` `examples/`\n\n<!-- packages -->\n<!-- end of packages -->\n",
+    "native/package.blood": 'Package { name: "native" }\n',
+    "native/view.blood": "pub fn View.text<Msg>() {}\npub fn id(path: [str]) -> u64 { 0 }\nfn hidden() {}\n",
+    "examples/tasks/package.blood": 'Package {\n    name: "tasks"\n    entry: "tasks.main"\n}\n',
+    "scripts/go.sh": "",
+    "workspace.blood": 'Workspace { toolchain: "1.2.3" }\n',
+}
+
+
+class Docs(unittest.TestCase):
+    def run_on(self, changes={}, check=True):
+        """What the script says about a small repository with `changes` made after its samples were written."""
+        with tempfile.TemporaryDirectory() as folder:
+            docs.ROOT = pathlib.Path(folder).resolve()
+            docs.SAMPLES = docs.ROOT / "docs/samples"
+            subprocess.run(["git", "init", "-q", folder], check=True)
+            self.write(FILES)
+            code, said = self.run_script()
+            self.assertEqual(code, 0, said)
+            self.write(changes)
+            before = {p: p.read_bytes() for p in docs.ROOT.rglob("*") if p.is_file()}
+            code, said = self.run_script(*(["--check"] if check else []))
+            if check: self.assertEqual(before, {p: p.read_bytes() for p in docs.ROOT.rglob("*") if p.is_file()}, "--check wrote something")
+            self.assertEqual(code, 0 if said.startswith("ok") else 1, said)
+            return said
+
+    def write(self, files):
+        for name, text in files.items():
+            path = docs.ROOT / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if text is None: path.unlink()
+            else: path.write_text(text)
+
+    def run_script(self, *args):
+        docs.problems.clear()
+        docs.FILES.clear()
+        out, was = io.StringIO(), sys.argv
+        sys.argv = ["docs.py", *args]
+        try:
+            with contextlib.redirect_stdout(out): code = docs.main()
+        finally: sys.argv = was
+        return code, out.getvalue().strip()
+
+    def finds(self, more, *words):
+        """With `more` at the end of README.md the script says all `words`."""
+        said = self.run_on({"README.md": PAGE + "\n" + more + "\n"})
+        for w in words: self.assertIn(w, said)
+
+    def test_a_good_page_passes(self):
+        self.assertRegex(self.run_on(), r"^ok: samples of 1 pages")
+
+    def test_links(self):
+        self.finds("[x](docs/none.md)", "README.md:14: there is no docs/none.md")
+        self.finds("[x](docs/other.md#none)", "no heading for #none")
+        self.finds("[x](../../etc/passwd)", "there is no ../../etc/passwd")
+        self.finds("[x][nobody]", "nothing says where [nobody] leads")
+        self.finds("[x][it]\n\n[it]: docs/other.md", "ok:")
+        self.finds("`native/none.blood`", "there is no `native/none.blood`")
+
+    def test_a_file_that_goes_is_missed(self):
+        self.assertIn("there is no docs/other.md", self.run_on({"docs/other.md": None}))
+
+    def test_names(self):
+        self.finds("`v.txt(key)`", "`native` has no public `v.txt`")
+        self.finds("`native.hidden`", "`native` has no public `native.hidden`")
+        self.finds("`blood show native.none`", "`native` has no public `native.none`")
+
+    def test_commands(self):
+        self.finds("`blood run nobody.main`", "`blood` finds no nobody.main")
+        self.finds("```sh\nblood build nobody.main -o x\n```", "`blood` finds no nobody.main")
+        self.finds("```sh\nscripts/none.sh\n```", "there is no scripts/none.sh")
+
+    def test_samples(self):
+        self.finds("```blood\npub fn more() {}\n```", "docs/samples/front/samples.blood:1: out of date")
+        self.finds("```\nwhat is it\n```", "say what this block holds")
+        self.finds("```Blood\npub fn more() {}\n```", "small letters")
+        self.finds("> ```blood\n> pub fn more() {}\n> ```", "on a line of its own")
+        self.finds("- ```blood\n  pub fn more() {}\n  ```", "on a line of its own")
+        self.finds("```blood\npub fn more() {}", "this block has no end")
+        self.finds("<!-- blood: in fn x() -->", "has no sample after it")
+        self.finds("<!-- blood: what is this -->", "no such instruction: what")
+
+    def test_manifests(self):
+        self.finds('```blood\nPackage { deps: [Dep { name: "nothing" }] }\n```', "has no package `nothing`", "the samples use `native`")
+        self.finds('```blood\nWorkspace { members: ["blood-native/*"], toolchain: "1.0.0" }\n```', "the toolchain is not the one")
+        self.finds('```blood\nWorkspace { members: ["app"], toolchain: "1.2.3" }\n```', "native is needed, and no member")
+
+    def test_versions(self):
+        self.finds("Blood is `1.2.2` at the moment.", "workspace.blood pins 1.2.3, not 1.2.2")
+        flow = {".github/workflows/linux.yml": "      - uses: a/setup-blood@0123 # v1.2.2\n"}
+        self.assertIn("linux.yml:1: workspace.blood pins 1.2.3", self.run_on(flow))
+
+    def test_it_writes_what_is_out_of_date(self):
+        more = PAGE + "\n```blood\npub fn more() {}\n```\n"
+        self.assertRegex(self.run_on({"README.md": more, "docs/a page.md": "[näher](<other.md>)\n", "docs/größe.md": "[hier](größe.md)\n"}, check=False), "^ok")
+
+
+if __name__ == "__main__":
+    unittest.main()

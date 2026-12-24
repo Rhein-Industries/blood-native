@@ -28,6 +28,9 @@ A sample holds whole definitions. What a reader does not need to see goes into c
     <!-- blood: needs Dep { name: "pty", source: .Blood, allow_ffi: true } -->
         A package that the script does not list by itself, or that needs more said. One line for each.
 
+What the text says in code is checked as well: `cx.after(...)`, `base.select` and `native.WANTS_DROP` have to be public names,
+`scripts/check.sh` a file, and the example of `blood run tasks.main` has to be there.
+
 A sample that begins with `Package {` or `Workspace {` is a manifest: what it names has to exist, and the
 dependencies have to cover the packages that the page uses. Code that does not compile, or is no Blood, is marked otherwise (`text`).
 """
@@ -46,8 +49,8 @@ def problem(file, line, text):
 
 def tracked():
     """Every file of the repository, new ones included, so that a build folder cannot satisfy a link."""
-    out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=ROOT, text=True, capture_output=True, check=True)
-    return {p for p in out.stdout.splitlines() if (ROOT / p).exists()}
+    out = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard"], cwd=ROOT, text=True, capture_output=True, check=True)
+    return {p for p in out.stdout.split("\0") if p and (ROOT / p).exists()}
 
 
 def packages(files):
@@ -105,6 +108,10 @@ def parts_of(page):
                 problem(page, start + 1, "`blood: in` has to stand before a sample")
             elif lang == "":
                 problem(page, start + 1, "say what this block holds, `text` if nothing else fits")
+            elif lang.lower() == "blood":
+                problem(page, start + 1, f"write `blood` in small letters, or nobody compiles this `{lang}`")
+        elif re.match(r"\s*((>|[-*+]|\d+[.)])\s*)+(`{3,}|~{3,})", line):
+            problem(page, i + 1, "a block has to begin on a line of its own, or nobody compiles it")
         i += 1
     if wrap: problem(page, len(lines), "`blood: in` has no sample after it")
     return parts
@@ -222,6 +229,84 @@ def write_packages(known, check):
     else: page.write_text(new)
 
 
+# ---- names, commands and versions in the text ----
+
+# What the pages call the things whose methods an app uses.
+THINGS = {"v": ("native", "View"), "cx": ("native", "Cx"), "r": ("rig", "Rig"), "t": ("work", "Task")}
+
+
+def public_names(known):
+    """The public names of each package. Those of a type are written `Type.name`."""
+    out = {}
+    for name, folder in known.items():
+        names = out[name] = set()
+        for f in (ROOT / folder).glob("*.blood"):
+            if f.name.endswith("_tests.blood"): continue
+            names |= set(re.findall(r"^(?:@.*\) )?pub (?:fn|struct|enum|const|service|layer|type) ([\w.]+)", f.read_text(), re.M))
+    return out
+
+
+def check_names(pages, known, files):
+    """Whether what the text names in code is there: functions, constants, and what the commands run."""
+    public = public_names(known)
+    tops = {f.split("/")[0] for f in files if "/" in f}
+    folders = {"/".join(f.split("/")[:n]) for f in files for n in range(1, f.count("/") + 1)}
+    entries = {m for d in known.values() for m in re.findall(r'^    entry: "([^"]+)"', (ROOT / d / "package.blood").read_text(), re.M)}
+    # Those that a page has its reader make.
+    entries |= {m for page in FILES.values() for text in page.values() for m in re.findall(r'entry: "([^"]+)"', text)}
+    count = 0
+
+    def check_command(page, n, text):
+        nonlocal count
+        for entry in re.findall(r"\bblood (?:run|build) ([\w.]+)", text):
+            count += 1
+            if entry not in entries: problem(page, n, f"`blood` finds no {entry}")
+
+    for page in pages:
+        for n, line in prose_of(page):
+            for code in re.findall(r"`([^`]+)`", line):
+                check_command(page, n, code)
+                # `base.select`, `cx.after(ms, msg)`, `blood show base.select`
+                m = re.match(r"(?:blood show )?([a-z]\w*)\.(\w+)(?:$|[^\w/.])", code)
+                if not m: continue
+                of, what = m.groups()
+                package, kind = THINGS.get(of, (of, ""))
+                if package not in public or what == "main" or what == "blood": continue
+                count += 1
+                if (f"{kind}.{what}" if kind else what) not in public[package]: problem(page, n, f"`{package}` has no public `{of}.{what}`")
+        for n, line in shell_of(page):
+            check_command(page, n, line)
+            for word in re.findall(r"(?<![\w./:$~-])([\w.-]+(?:/[\w.-]+)+)", line.split("#")[0]):
+                if word.split("/")[0] not in tops: continue
+                count += 1
+                if word not in files and word not in folders: problem(page, n, f"there is no {word}")
+    return count
+
+
+def shell_of(page):
+    """The lines of the `sh` blocks of a page, numbered."""
+    fence, shell = None, False
+    for n, line in enumerate(page.read_text().split("\n"), 1):
+        mark = re.match(r"\s*(`{3,}|~{3,})\s*(\S*)", line)
+        if fence:
+            if mark and line.strip().startswith(fence): fence = None
+            elif shell: yield n, line
+        elif mark: fence, shell = mark.group(1), mark.group(2) in ("sh", "bash")
+
+
+def check_versions(pages, files):
+    """The version of Blood that a page or a workflow names is the one in workspace.blood."""
+    pin = re.search(r'toolchain: "([^"]+)"', (ROOT / "workspace.blood").read_text()).group(1)
+    for page in pages:
+        for n, line in prose_of(page):
+            for said in re.findall(r"`(\d+\.\d+\.\d+)` at the moment", line):
+                if said != pin: problem(page, n, f"workspace.blood pins {pin}, not {said}")
+    for f in sorted(files):
+        if not f.startswith(".github/workflows/"): continue
+        for n, line in enumerate((ROOT / f).read_text().split("\n"), 1):
+            if (m := re.search(r"setup-blood@\S+ # v(\S+)", line)) and m.group(1) != pin: problem(ROOT / f, n, f"workspace.blood pins {pin}, not {m.group(1)}")
+
+
 # ---- links ----
 
 def prose_of(page):
@@ -256,7 +341,10 @@ def check_links(pages, files):
     tops = {f.split("/")[0] for f in files if "/" in f}
     web, count = {}, 0
     for page in pages:
+        given = {m.lower() for _, line in prose_of(page) for m in re.findall(r"^\[([^\]]+)\]:", line)}
         for n, line in prose_of(page):
+            for text, to in re.findall(r"\[([^\[\]]+)\]\[([^\[\]]*)\]", re.sub(r"`[^`]*`", "``", line)):
+                if (to or text).lower() not in given: problem(page, n, f"nothing says where [{to or text}] leads")
             bare = re.sub(r"`[^`]*`", "``", line)
             found = re.findall(r"\]\(\s*<?([^)\s>]+)", bare) + re.findall(r"^\[[^\]]+\]:\s*(\S+)", bare)
             found += re.findall(r'(?:href|src)="([^"]+)"', bare) + re.findall(r"<(https?://[^>]+)>", bare)
@@ -322,6 +410,8 @@ def main():
     ours = [p for p in pages if p == ROOT / "README.md" or ROOT / "docs" in p.parents]
     write_packages(known, ask.check)
     made = write_samples(ours, known, ask.check)
+    names = check_names(pages, known, files)
+    check_versions(ours, files)
     web, links = check_links(pages, tracked())
     asked = " not asked"
     if ask.web:
@@ -334,7 +424,7 @@ def main():
                 elif why: problem(page, n, f"{url} {why}")
         asked = f", {untold} of them not told" if untold else ""
     if ask.app: make_app(ROOT / "docs/first-app.md")
-    print("\n".join(problems) or f"ok: samples of {made} pages, {links} links in {len(pages)} pages, {len(web)} other sites{asked}")
+    print("\n".join(problems) or f"ok: samples of {made} pages, {names} names and commands, {links} links in {len(pages)} pages, {len(web)} other sites{asked}")
     return 1 if problems else 0
 
 

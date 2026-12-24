@@ -57,5 +57,5 @@ Then:
 - `blood show NAME`, for example `blood show base.select`: the documentation of any function
 - [Notes for contributors](dev/README.md)
 
-Guides for styling, layout, lists, forms, accessibility and packaging are not written yet. The comments in the code
-are: every public name has one.
+Guides for styling, layout, lists, forms, accessibility and packaging are not written yet. Until then the comments in the
+code are the reference: components, their options and most other functions have one.

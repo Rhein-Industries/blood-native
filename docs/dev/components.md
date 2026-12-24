@@ -14,8 +14,8 @@
 
 ## Form
 
-- The signature is `base.thing(mut v, "key", data, value, options) { x => Msg.Thing(x) }`. What the component cannot do
-  without is a parameter. The rest is in `ThingOptions` with defaults.
+- The signature is `base.select(mut v, "key", items, value, options) { x => Msg.Pick(x) }`. What the component cannot do
+  without is a parameter. The rest is in a struct with defaults, here `SelectOptions`.
 - Every one takes `enabled`, `label` and `style`. The caller's style goes over the usual look with `look.with(own)`.
 - Lists come in as slices, `[choices.Item]`.
 - The app owns the value. It goes in, and the new one comes back through `send`. A value the app does not change stays.

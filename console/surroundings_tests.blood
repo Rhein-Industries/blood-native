@@ -1,0 +1,101 @@
+/// What the app learns of its surroundings, and the line at the foot of the screen.
+namespace console
+
+priv fn vars_of(list: [(str, str)]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (k, v) in list { out.insert(k.clone(), v.clone()) }
+    out
+}
+
+test "all languages of the environment come in the order of the user" {
+    assert languages_of(vars_of([])).is_empty() && languages_of(vars_of([("LANG", "C.UTF-8"), ("LANGUAGE", "nl")])).is_empty()
+    assert languages_of(vars_of([("LANG", "de_AT.UTF-8"), ("LANGUAGE", "nl:en_GB::de_AT:C")])) == ["nl", "en-GB", "de-AT"]
+    assert languages_of(vars_of([("LANG", "de_AT.UTF-8@euro"), ("LC_ALL", "he_IL")])) == ["he-IL"]
+}
+
+test "a time zone is a name that others know, too" {
+    assert zone_in(":Europe/Vienna") == "Europe/Vienna" && zone_in("America/Argentina/Buenos_Aires\n") == "America/Argentina/Buenos_Aires"
+    assert zone_in("/usr/share/zoneinfo/posix/Etc/GMT+3") == "Etc/GMT+3" && zone_in("../usr/share/zoneinfo/UTC") == "UTC"
+    assert zone_in("/var/db/timezone/zoneinfo/Asia/Tokyo") == "Asia/Tokyo"
+    for bad in ["CET-1CEST", "", "/etc/localtime", "<+03>-3", "a/b c", "../x/y"] { assert zone_in(bad) == "" }
+    assert version_in("6.18.44-generic") == native.Version { major: 6, minor: 18, patch: 44 }
+    assert version_in("15.2</string>") == native.Version { major: 15, minor: 2 } && version_in("x1") == native.Version {}
+}
+
+test "the surroundings of a program" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000 })
+        let all = surroundings(vars_of([("TZ", "Asia/Tokyo"), ("LANG", "ja_JP.UTF-8")]))
+        assert all.contains(native.Fact.TimeZone("Asia/Tokyo")) && all.contains(native.Fact.Languages(["ja-JP"])) && all.contains(native.Fact.Can(native.CAN_ANNOUNCE))
+        assert all.contains(native.Fact.Clock { unix: 5000.0, utc_offset: 0 })
+        // What the user set counts, also if it is no name.
+        assert !surroundings(vars_of([("TZ", "CET-1CEST")])).any({ f => f is .TimeZone(_) })
+    }
+}
+
+test "the app hears when the clock was set and after sleep, and not that time passes" {
+    provide { std.sys.Clock.Test } {
+        let w = Watch {}
+        assert w.look(0.0).is_empty()
+        // Three minutes later on both clocks.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 180_000_000_000 })
+        assert w.look(180000.0).is_empty()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 3_000_000_000 })
+        assert w.look(181000.0) == [native.Fact.Clock { unix: 183000.0, utc_offset: 0 }]
+        assert w.look(181010.0).is_empty()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 3600_000_000_000 })
+        let news = w.look(181020.0)
+        assert news.len() == 2 && news[1] == .Woke
+    }
+}
+
+priv enum Say { Say(str), Now(str), Look }
+priv struct Speaker { seen: str = "" }
+impl rig.App<Say> for Speaker {
+    fn draw(_s: Speaker, mut v: native.View<Say>) {
+        let r = v.regional()
+        v.view("page", style.new().fill()) { mut v =>
+            v.text("around", "${std.text.join(r.languages, ",")} ${r.time_zone} ${v.env().device} ${v.env().can(native.CAN_ANNOUNCE)} ${v.env().unix}")
+            v.button("say", "Say", .Say("3 results"))
+            v.button("long", "Long", .Say("Saved, and all of the rest is ready"))
+            v.button("now", "Now", .Now("Lost the\nserver"))
+            v.scroll("s", style.new().grow(1.0).h(0.0)) { mut v => for i in 0..9 { v.text("t$i", "row $i of the page") } }
+        }
+    }
+    fn on(mut _s: Speaker, move msg: Say, mut cx: native.Cx<Say>) {
+        match msg { .Say(t) => cx.announce(t), .Now(t) => cx.announce(t, true), .Look => {} }
+    }
+}
+
+test "facts reach the app before it is drawn" {
+    provide { std.sys.SystemFs } {
+        let h: Headless<Speaker, Say> = Headless.new(Speaker {}, 60, 4, Theme {})
+        h.stage.speak("nl")
+        h.stage.surround([.Device(.Terminal), .Can(native.CAN_ANNOUNCE), .Languages(["nl", "de-AT"]), .TimeZone("Europe/Vienna"), .Clock { unix: 1000.0, utc_offset: 60 }])
+        h.run({ s, mut v => rig.App.draw(s, mut v) }, { mut s, move msg, mut cx => rig.App.on(mut s, move msg, mut cx) })
+        assert h.text().contains("nl,de-AT Europe/Vienna Device.Terminal true 1000.0")
+        assert h.app.scene.mem.locale == "nl"
+    }
+}
+
+test "announcements show at the foot of the screen one after the other, and what is urgent at once" {
+    provide { std.sys.SystemFs } {
+        let d: Driver<Speaker, Say> = open(Speaker {}, Screen { cols: 24, rows: 8 })
+        let before = d.screen()
+        d.press("role:button[Say]")
+        assert d.stage().status() == "3 results" && d.stage().paper.line(7).starts_with(" 3 results ")
+        // Only as much of the row as it needs.
+        assert d.stage().paper.line(7).len() > 11
+        d.press("role:button[Long]")
+        assert d.stage().status() == "3 results"
+        d.wait(2500.0)
+        // Too long for the row, it says so.
+        assert d.stage().paper.line(7) == " Saved, and all of the\u{2026}"
+        d.press("role:button[Say]")
+        d.press("role:button[Now]")
+        assert d.stage().paper.line(7).starts_with(" Lost the server ")
+        d.wait(9000.0)
+        assert d.stage().status() == "" && d.screen().contains("row 4") == before.contains("row 4")
+        assert d.stage().next_tick() == std.f64.INFINITY
+    }
+}

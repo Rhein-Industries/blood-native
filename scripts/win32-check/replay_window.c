@@ -812,4 +812,5 @@ void page_start(void) {
     check("and can try again", ok != 0, "it cannot");
     bn_close();
     first_orders();
+    first_away();
 }

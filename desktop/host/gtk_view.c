@@ -6,115 +6,11 @@
 static void speaks_init(GtkAccessibleInterface *a);
 G_DEFINE_FINAL_TYPE_WITH_CODE(BnView, bn_view, GTK_TYPE_WIDGET, G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE, speaks_init))
 
-/* A larger blur looks much the same and takes seconds to draw. */
-#define MOST_BLUR 200.f
-/* Cairo counts in 1/256 points with 32 bits. Over what does not fit it crashes, or takes a curve
- * apart without end. So larger views are drawn up to here only, and one that lies farther away from
- * the window is not drawn. */
+/* Larger views are drawn up to here only, and one that lies farther away than BN_FAR from the window is not
+ * drawn. */
 #define MOST_SIZE 4e6f
-#define FAR 2e6f
-#define MOST_LINE 1e4f
-
-static float line(float x) { return CLAMP(x, -MOST_LINE, MOST_LINE); }
 
 /* ---- drawing ---- */
-
-static GskRoundedRect rounded(const BnLook *l, float w, float h, float grow) {
-    GskRoundedRect r;
-    graphene_rect_t box = GRAPHENE_RECT_INIT(-grow, -grow, w + 2 * grow, h + 2 * grow);
-    graphene_size_t c[4];
-    /* Radii that do not fit are all scaled down alike, as in CSS. */
-    float k = 1;
-    const float *q = l->radius;
-    if (q[0] + q[1] > w && q[0] + q[1] > 0) k = MIN(k, w / (q[0] + q[1]));
-    if (q[2] + q[3] > w && q[2] + q[3] > 0) k = MIN(k, w / (q[2] + q[3]));
-    if (q[0] + q[3] > h && q[0] + q[3] > 0) k = MIN(k, h / (q[0] + q[3]));
-    if (q[1] + q[2] > h && q[1] + q[2] > 0) k = MIN(k, h / (q[1] + q[2]));
-    for (int i = 0; i < 4; i++) {
-        float v = q[i] > 0 ? CLAMP(q[i] * k + grow, 0, MOST_LINE) : 0;
-        c[i] = GRAPHENE_SIZE_INIT(v, v);
-    }
-    gsk_rounded_rect_init(&r, &box, &c[0], &c[1], &c[2], &c[3]);
-    return r;
-}
-
-/* What the border and `pad` leave of a shape, with the corners that go with it. */
-static GskRoundedRect inner_shape(const BnLook *l, GskRoundedRect shape, BnSides pad) {
-    const BnSides *b = &l->border;
-    gsk_rounded_rect_shrink(&shape, line(b->top + pad.top), line(b->right + pad.right), line(b->bottom + pad.bottom), line(b->left + pad.left));
-    return shape;
-}
-
-static void add_gradient(GtkSnapshot *snap, const BnGradient *g, const graphene_rect_t *box) {
-    if (!g->n) return;
-    float w = box->size.width, h = box->size.height;
-    GskColorStop *s = g_new0(GskColorStop, MAX(g->n, 2));
-    float last = 0;
-    for (int i = 0; i < MAX(g->n, 2); i++) {
-        const BnStop *from = &g->stops[MIN(i, g->n - 1)];
-        last = CLAMP(MAX(from->at, last), 0, 1);
-        s[i] = (GskColorStop){last, bn_rgba(from->color)};
-    }
-    gsize n = (gsize)MAX(g->n, 2);
-    if (g->kind == 0) {
-        /* The line through the center is long enough for the corners to get the end colors. */
-        double a = g->angle * G_PI / 180, dx = sin(a), dy = -cos(a);
-        double half = (fabs(w * dx) + fabs(h * dy)) / 2;
-        graphene_point_t p0 = GRAPHENE_POINT_INIT((float)(w / 2 - dx * half), (float)(h / 2 - dy * half));
-        graphene_point_t p1 = GRAPHENE_POINT_INIT((float)(w / 2 + dx * half), (float)(h / 2 + dy * half));
-        if (g->repeating) gtk_snapshot_append_repeating_linear_gradient(snap, box, &p0, &p1, s, n);
-        else gtk_snapshot_append_linear_gradient(snap, box, &p0, &p1, s, n);
-    } else {
-        graphene_point_t c = GRAPHENE_POINT_INIT(g->x * w, g->y * h);
-        if (g->kind == 1) {
-            /* Farthest corner: an ellipse with the proportions of the farthest sides. */
-            float rx = MAX(c.x, w - c.x), ry = MAX(c.y, h - c.y);
-            if (g->angle != 0) { rx = ry = hypotf(rx, ry); } else { rx *= (float)G_SQRT2; ry *= (float)G_SQRT2; }
-            if (rx <= 0 || ry <= 0) { g_free(s); return; }
-            if (g->repeating) gtk_snapshot_append_repeating_radial_gradient(snap, box, &c, rx, ry, 0, 1, s, n);
-            else gtk_snapshot_append_radial_gradient(snap, box, &c, rx, ry, 0, 1, s, n);
-        } else {
-            gtk_snapshot_append_conic_gradient(snap, box, &c, g->angle, s, n);
-        }
-    }
-    g_free(s);
-}
-
-static void add_line_border(GtkSnapshot *snap, const BnLook *l, float w, float h) {
-    if (l->border_style == BN_LINE_NONE) return;
-    float widths[4] = {line(l->border.top), line(l->border.right), line(l->border.bottom), line(l->border.left)};
-    if (l->border_style == BN_LINE_SOLID) {
-        GskRoundedRect r = rounded(l, w, h, 0);
-        GdkRGBA c[4];
-        for (int i = 0; i < 4; i++) c[i] = bn_rgba(l->border_color[i]);
-        gtk_snapshot_append_border(snap, &r, widths, c);
-        return;
-    }
-    for (int i = 0; i < 4; i++) {
-        float t = widths[i];
-        if (t <= 0) continue;
-        GdkRGBA c = bn_rgba(l->border_color[i]);
-        /* Each side runs from the middle of one corner to the middle of the next. */
-        GskPathBuilder *b = gsk_path_builder_new();
-        for (int end = 0; end < 2; end++) {
-            int k = (i + end) % 4;
-            float r = CLAMP(l->radius[k], 0, MIN(MIN(w, h) / 2, MOST_LINE)), in = r > 0 ? r : t / 2, out = MAX(r - t / 2, 0);
-            float x = k == 0 || k == 3 ? in : w - in, y = k < 2 ? in : h - in, from = (float)G_PI * (1 + (float)k / 2 + (end ? 0 : 0.25f)), to = from + (float)G_PI / 4;
-            if (end) gsk_path_builder_line_to(b, x + out * cosf(from), y + out * sinf(from));
-            else gsk_path_builder_move_to(b, x + out * cosf(from), y + out * sinf(from));
-            if (out > 0) gsk_path_builder_svg_arc_to(b, out, out, 0, FALSE, TRUE, x + out * cosf(to), y + out * sinf(to));
-        }
-        GskPath *path = gsk_path_builder_free_to_path(b);
-        GskStroke *stroke = gsk_stroke_new(t);
-        gsk_stroke_set_line_cap(stroke, l->border_style == BN_LINE_DOTTED ? GSK_LINE_CAP_ROUND : GSK_LINE_CAP_BUTT);
-        /* Those that are too fine to see are too many to draw. */
-        float dash[2] = {l->border_style == BN_LINE_DASHED ? 3 * t : 0, l->border_style == BN_LINE_DASHED ? 3 * t : 2 * t};
-        if (t * 1e4f > w + h) gsk_stroke_set_dash(stroke, dash, 2);
-        gtk_snapshot_append_stroke(snap, path, stroke, &c);
-        gsk_stroke_free(stroke);
-        gsk_path_unref(path);
-    }
-}
 
 static void add_image(GtkSnapshot *snap, BnView *v, graphene_rect_t box) {
     BnIn in = {v->content, v->content + v->content_len, 0};
@@ -135,8 +31,9 @@ static void add_image(GtkSnapshot *snap, BnView *v, graphene_rect_t box) {
     gtk_snapshot_push_clip(snap, &box);
     if (i.tint) gtk_snapshot_push_mask(snap, GSK_MASK_MODE_ALPHA);
     gtk_snapshot_save(snap);
-    gtk_snapshot_translate(snap, &GRAPHENE_POINT_INIT((float)(box.origin.x + (box.size.width - w) / 2), (float)(box.origin.y + (box.size.height - h) / 2)));
-    gdk_paintable_snapshot(v->image, snap, w, h);
+    gtk_snapshot_translate(snap, &GRAPHENE_POINT_INIT((float)(box.origin.x + i.x.px + i.x.share * (box.size.width - w)), (float)(box.origin.y + i.y.px + i.y.share * (box.size.height - h))));
+    if (i.hard && GDK_IS_TEXTURE(v->image)) gtk_snapshot_append_scaled_texture(snap, GDK_TEXTURE(v->image), GSK_SCALING_FILTER_NEAREST, &GRAPHENE_RECT_INIT(0, 0, (float)w, (float)h));
+    else gdk_paintable_snapshot(v->image, snap, w, h);
     gtk_snapshot_restore(snap);
     if (i.tint) {
         GdkRGBA c = bn_rgba(i.tint);
@@ -162,32 +59,43 @@ static void mix_shadows(BnView *v, BnLook *l, float t) {
     l->n_shadows = (uint16_t)n;
 }
 
+static float mix(float a, float b, float t) { return a + (b - a) * t; }
+
 /* The look at this moment, on the way from `from` to `look`. Its lists belong to the view. */
 static BnLook current_look(BnView *v) {
     BnLook l = v->look;
     if (!v->since) return l;
-    float t = v->progress;
     const BnLook *a = &v->from;
-    if (l.animate & BN_ANIMATE_COLORS) {
+    gboolean moves;
+#define WAY(group) bn_progress(&v->look, group, v->ms, &moves)
+    if (bn_eases(&l, BN_ANIMATE_COLORS)) {
+        float t = WAY(BN_ANIMATE_COLORS);
         l.bg = bn_mix_color(a->bg, l.bg, t);
         for (int i = 0; i < 4; i++) l.border_color[i] = bn_mix_color(a->border_color[i], l.border_color[i], t);
         l.outline_color = bn_mix_color(a->outline_color, l.outline_color, t);
     }
-    if (l.animate & BN_ANIMATE_SHADOW && (a->n_shadows || l.n_shadows)) mix_shadows(v, &l, t);
-    if (l.animate & BN_ANIMATE_OPACITY) l.opacity = a->opacity + (l.opacity - a->opacity) * t;
-    if (l.animate & BN_ANIMATE_TRANSFORM) {
+    if (bn_eases(&l, BN_ANIMATE_SHADOW) && (a->n_shadows || l.n_shadows)) mix_shadows(v, &l, WAY(BN_ANIMATE_SHADOW));
+    if (bn_eases(&l, BN_ANIMATE_OPACITY)) l.opacity = mix(a->opacity, l.opacity, WAY(BN_ANIMATE_OPACITY));
+    if (bn_eases(&l, BN_ANIMATE_FILTER)) l.blur = MAX(mix(a->blur, l.blur, WAY(BN_ANIMATE_FILTER)), 0);
+    if (bn_eases(&l, BN_ANIMATE_TRANSFORM)) {
         const float *x = (const float *)&a->transform;
-        float *y = (float *)&l.transform;
-        for (size_t i = 0; i < sizeof l.transform / sizeof(float); i++) y[i] = x[i] + (y[i] - x[i]) * t;
+        float *y = (float *)&l.transform, t = WAY(BN_ANIMATE_TRANSFORM);
+        for (size_t i = 0; i < sizeof l.transform / sizeof(float); i++) y[i] = mix(x[i], y[i], t);
         l.transformed = a->transformed || l.transformed;
     }
+#undef WAY
+    l.rare = v->mixed_rare;
     return l;
 }
 
+/* Where what goes on by itself is. FALSE if nothing does. */
+static gboolean current_play(BnView *v, BnPlay *p) { return v->play && v->look.rare && bn_play(v->look.rare, v->played_ms, p); }
+
 static BnRect current_frame(BnView *v) {
     BnRect f = v->frame, a = v->from_frame;
-    if (!v->since || !(v->look.animate & BN_ANIMATE_FRAME)) return f;
-    float t = v->progress;
+    gboolean moves;
+    if (!v->since || !bn_eases(&v->look, BN_ANIMATE_FRAME)) return f;
+    float t = bn_progress(&v->look, BN_ANIMATE_FRAME, v->ms, &moves);
     return (BnRect){a.x + (f.x - a.x) * t, a.y + (f.y - a.y) * t, MAX(a.w + (f.w - a.w) * t, 0), MAX(a.h + (f.h - a.h) * t, 0)};
 }
 
@@ -197,27 +105,22 @@ graphene_rect_t bn_inside(BnView *v, const BnLook *l, float w, float h) {
 }
 
 /* Whatever a scrolling view does not show is left out: long lists are slow to draw otherwise. */
-static void add_shown(BnView *holder, GtkWidget *child, GtkSnapshot *snap) {
-    GtkAdjustment *x = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(gtk_widget_get_ancestor(GTK_WIDGET(holder), GTK_TYPE_SCROLLED_WINDOW)));
-    GtkAdjustment *y = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(gtk_widget_get_ancestor(GTK_WIDGET(holder), GTK_TYPE_SCROLLED_WINDOW)));
+static gboolean is_shown(BnView *holder, GskRenderNode *node) {
+    GtkScrolledWindow *s = GTK_SCROLLED_WINDOW(gtk_widget_get_ancestor(GTK_WIDGET(holder), GTK_TYPE_SCROLLED_WINDOW));
+    GtkAdjustment *x = gtk_scrolled_window_get_hadjustment(s), *y = gtk_scrolled_window_get_vadjustment(s);
     graphene_rect_t page = GRAPHENE_RECT_INIT((float)gtk_adjustment_get_value(x), (float)gtk_adjustment_get_value(y), (float)gtk_adjustment_get_page_size(x), (float)gtk_adjustment_get_page_size(y)), at;
-    GtkSnapshot *own = gtk_snapshot_new();
-    gtk_widget_snapshot_child(GTK_WIDGET(holder), child, own);
-    GskRenderNode *node = gtk_snapshot_free_to_node(own);
-    if (!node) return;
     gsk_render_node_get_bounds(node, &at);
-    if (graphene_rect_intersection(&page, &at, NULL)) gtk_snapshot_append_node(snap, node);
-    gsk_render_node_unref(node);
+    return graphene_rect_intersection(&page, &at, NULL);
 }
 
 /* Whether a child of `v` at `f` is too far away from the window. One far down in a long list is not
  * once the list is scrolled there. */
 static gboolean is_far(BnView *v, BnRect f) {
-    if (fabsf(f.x) <= FAR && fabsf(f.y) <= FAR) return FALSE;
+    if (fabsf(f.x) <= BN_FAR && fabsf(f.y) <= BN_FAR) return FALSE;
     graphene_point_t at;
     if (!bn_stage || !gtk_widget_compute_point(GTK_WIDGET(v), GTK_WIDGET(bn_stage), &GRAPHENE_POINT_INIT(f.x, f.y), &at)) return TRUE;
     /* A large one may start far above and still reach into the window. */
-    gboolean near = at.x <= FAR && at.y <= FAR && at.x >= -4 * FAR && at.y >= -4 * FAR && at.x + f.w >= -FAR && at.y + f.h >= -FAR;
+    gboolean near = at.x <= BN_FAR && at.y <= BN_FAR && at.x >= -4 * BN_FAR && at.y >= -4 * BN_FAR && at.x + f.w >= -BN_FAR && at.y + f.h >= -BN_FAR;
     return !near;
 }
 
@@ -230,69 +133,199 @@ void bn_view_look_again(BnView *v) {
     }
 }
 
-static void add_children(BnView *v, GtkSnapshot *snap) {
-    for (GtkWidget *c = gtk_widget_get_first_child(GTK_WIDGET(v)); c; c = gtk_widget_get_next_sibling(c)) {
-        if (v->is_holder) { add_shown(v, c, snap); continue; }
-        if (BN_IS_VIEW(c) && is_far(v, current_frame(BN_VIEW(c)))) {
-            for (GtkWidget *w = GTK_WIDGET(v); w; w = gtk_widget_get_parent(w)) if (BN_IS_VIEW(w)) BN_VIEW(w)->leaves_out = TRUE;
-            continue;
-        }
-        gtk_widget_snapshot_child(GTK_WIDGET(v), c, snap);
+/* ---- what is behind a view ---- */
+
+/* A view that blurs or mixes with what is behind it has to know what that is. So every view around such a one
+ * draws in parts and leaves here what it has drawn so far, with the place of the child that it draws next. GTK
+ * knows nothing of this and may show again what it kept of a view, so such children are drawn without asking it.
+ * What is in a scrolling view knows only what that has inside: `nodes` is NULL there. */
+typedef struct { GPtrArray *nodes; GskTransform *child; } Behind;
+static GArray *behind;
+
+static void append_all(GtkSnapshot *snap, GPtrArray *nodes) { for (guint i = 0; i < nodes->len; i++) gtk_snapshot_append_node(snap, nodes->pdata[i]); }
+
+/* Draws all that is behind the view at hand, the farthest first. */
+static void append_behind(GtkSnapshot *snap) {
+    guint n = behind ? behind->len : 0, from = n;
+    while (from > 0 && g_array_index(behind, Behind, from - 1).nodes) from--;
+    for (guint i = from; i < n; i++) {
+        /* From the view at hand to that one, and back. */
+        GskTransform *there = NULL;
+        for (guint k = i; k < n; k++) there = gsk_transform_transform(there, g_array_index(behind, Behind, k).child);
+        gboolean flat = !there;
+        GskTransform *back = gsk_transform_invert(there);
+        if (!back && !flat) continue;
+        gtk_snapshot_save(snap);
+        gtk_snapshot_transform(snap, back);
+        append_all(snap, g_array_index(behind, Behind, i).nodes);
+        gtk_snapshot_restore(snap);
+        gsk_transform_unref(back);
     }
 }
 
-static void snapshot(GtkWidget *w, GtkSnapshot *snap) {
-    BnView *v = BN_VIEW(w);
-    /* GTK knows whole points only, which are too coarse on a screen with a scale such as 1.25. */
-    BnRect f = current_frame(v);
-    float width = MIN(v->id ? f.w : (float)gtk_widget_get_width(w), MOST_SIZE), height = MIN(v->id ? f.h : (float)gtk_widget_get_height(w), MOST_SIZE);
-    BnLook l = current_look(v);
-    GskRoundedRect shape = rounded(&l, width, height, 0);
-    graphene_rect_t box = GRAPHENE_RECT_INIT(0, 0, width, height);
-    /* GSK blurs a picture of all that is inside. One that is too large would leave the whole window
-     * empty, so such a view stays sharp. */
-    gboolean blurs = l.blur > 0 && width < 16000 && height < 16000 && width * height < 4e7f;
-    if (blurs) {
-        gtk_snapshot_push_blur(snap, MIN(l.blur, MOST_BLUR) * 2);
-        gtk_snapshot_push_clip(snap, &GRAPHENE_RECT_INIT(-1000, -1000, width + 2000, height + 2000));
-    }
-    for (int i = l.n_shadows - 1; i >= 0; i--) {
-        const BnShadow *s = &l.shadows[i];
-        GdkRGBA c = bn_rgba(s->color);
-        /* GSK, like CSS, blurs with half the given radius as deviation. */
-        if (!s->inset) gtk_snapshot_append_outset_shadow(snap, &shape, &c, line(s->x), line(s->y), line(s->spread), CLAMP(s->blur, 0, MOST_BLUR));
-    }
-    if (l.bg & 0xff || l.n_gradients) {
-        gtk_snapshot_push_rounded_clip(snap, &shape);
-        GdkRGBA c = bn_rgba(l.bg);
-        if (l.bg & 0xff) gtk_snapshot_append_color(snap, &c, &box);
-        for (int i = l.n_gradients - 1; i >= 0; i--) add_gradient(snap, &l.gradients[i], &box);
-        gtk_snapshot_pop(snap);
-    }
-    for (int i = l.n_shadows - 1; i >= 0; i--) {
-        const BnShadow *s = &l.shadows[i];
-        GdkRGBA c = bn_rgba(s->color);
-        if (s->inset) gtk_snapshot_append_inset_shadow(snap, &shape, &c, line(s->x), line(s->y), line(s->spread), CLAMP(s->blur, 0, MOST_BLUR));
-    }
-    add_line_border(snap, &l, width, height);
+static void enter(GPtrArray *nodes, GskTransform *child) {
+    if (!behind) behind = g_array_new(FALSE, FALSE, sizeof(Behind));
+    Behind b = {nodes, child};
+    g_array_append_val(behind, b);
+}
+static void leave(void) { g_array_set_size(behind, behind->len - 1); }
 
-    graphene_rect_t inside = bn_inside(v, &l, width, height);
-    gboolean clip = l.clip || v->kind == BN_KIND_SCROLL;
-    GskRoundedRect hole = inner_shape(&l, shape, (BnSides){0});
-    if (clip) gtk_snapshot_push_rounded_clip(snap, &hole);
+/* The parts of a drawing: `into` while they are made. */
+typedef struct { GtkSnapshot *snap, *into; GPtrArray *nodes; } Parts;
+
+static void next_part(Parts *p) {
+    if (!p->nodes) return;
+    GskRenderNode *node = p->into ? gtk_snapshot_free_to_node(p->into) : NULL;
+    p->into = NULL;
+    if (!node) return;
+    gtk_snapshot_append_node(p->snap, node);
+    g_ptr_array_add(p->nodes, node);
+}
+static GtkSnapshot *part(Parts *p) {
+    if (!p->nodes) return p->snap;
+    if (!p->into) p->into = gtk_snapshot_new();
+    return p->into;
+}
+
+static const GskBlendMode blends[] = {
+    [BN_BLEND_MULTIPLY] = GSK_BLEND_MODE_MULTIPLY, [BN_BLEND_SCREEN] = GSK_BLEND_MODE_SCREEN, [BN_BLEND_OVERLAY] = GSK_BLEND_MODE_OVERLAY,
+    [BN_BLEND_DARKEN] = GSK_BLEND_MODE_DARKEN, [BN_BLEND_LIGHTEN] = GSK_BLEND_MODE_LIGHTEN, [BN_BLEND_COLOR_DODGE] = GSK_BLEND_MODE_COLOR_DODGE,
+    [BN_BLEND_COLOR_BURN] = GSK_BLEND_MODE_COLOR_BURN, [BN_BLEND_HARD_LIGHT] = GSK_BLEND_MODE_HARD_LIGHT, [BN_BLEND_SOFT_LIGHT] = GSK_BLEND_MODE_SOFT_LIGHT,
+    [BN_BLEND_DIFFERENCE] = GSK_BLEND_MODE_DIFFERENCE, [BN_BLEND_EXCLUSION] = GSK_BLEND_MODE_EXCLUSION, [BN_BLEND_HUE] = GSK_BLEND_MODE_HUE,
+    [BN_BLEND_SATURATION] = GSK_BLEND_MODE_SATURATION, [BN_BLEND_COLOR] = GSK_BLEND_MODE_COLOR, [BN_BLEND_LUMINOSITY] = GSK_BLEND_MODE_LUMINOSITY};
+
+/* GSK has no sums of colors, so the last two of BN_BLEND_* for boxes are drawn as they are. */
+static GskBlendMode blend_of(BnView *v) { return v->look.rare && v->look.rare->blend < G_N_ELEMENTS(blends) ? blends[v->look.rare->blend] : GSK_BLEND_MODE_DEFAULT; }
+
+static gboolean needs_behind(const BnLook *l) { return l->rare && (l->rare->n_backdrop || (l->rare->blend && l->rare->blend < G_N_ELEMENTS(blends) && blends[l->rare->blend])); }
+
+static void snapshot(GtkWidget *w, GtkSnapshot *snap);
+
+static gboolean only_noting; /* nothing is drawn now */
+
+/* What GTK does to show a child. */
+static void add_child_itself(BnView *v, BnView *c, GtkSnapshot *snap) {
+    GtkWidget *w = GTK_WIDGET(c);
+    if (!gtk_widget_get_mapped(w)) return;
+    double opacity = gtk_widget_get_opacity(w);
+    /* GTK passes a wish to draw on to the views around only once, until it has drawn the view. So it has to
+     * believe that it did. */
+    GtkSnapshot *none = gtk_snapshot_new();
+    only_noting = TRUE;
+    gtk_widget_snapshot_child(GTK_WIDGET(v), w, none);
+    only_noting = FALSE;
+    g_object_unref(none);
+    if (opacity <= 0) return;
+    gboolean cuts = gtk_widget_get_overflow(w) == GTK_OVERFLOW_HIDDEN;
+    gtk_snapshot_save(snap);
+    gtk_snapshot_transform(snap, c->placed);
+    if (opacity < 1) gtk_snapshot_push_opacity(snap, opacity);
+    if (cuts) gtk_snapshot_push_clip(snap, &GRAPHENE_RECT_INIT(0, 0, (float)gtk_widget_get_width(w), (float)gtk_widget_get_height(w)));
+    snapshot(w, snap);
+    if (cuts) gtk_snapshot_pop(snap);
+    if (opacity < 1) gtk_snapshot_pop(snap);
+    gtk_snapshot_restore(snap);
+}
+
+static void add_child(BnView *v, GtkWidget *c, Parts *p) {
+    if (!v->is_holder && !p->nodes) { gtk_widget_snapshot_child(GTK_WIDGET(v), c, p->snap); return; }
+    GtkSnapshot *own = gtk_snapshot_new();
+    BnView *in = BN_IS_VIEW(c) && BN_VIEW(c)->behind && p->nodes ? BN_VIEW(c) : NULL;
+    enter(in ? p->nodes : NULL, in ? in->placed : NULL);
+    if (in) add_child_itself(v, in, own); else gtk_widget_snapshot_child(GTK_WIDGET(v), c, own);
+    leave();
+    GskRenderNode *node = gtk_snapshot_free_to_node(own);
+    if (!node) return;
+    if (v->is_holder && !is_shown(v, node)) { gsk_render_node_unref(node); return; }
+    GskBlendMode blend = in ? blend_of(in) : GSK_BLEND_MODE_DEFAULT;
+    if (blend != GSK_BLEND_MODE_DEFAULT) {
+        graphene_rect_t box;
+        gsk_render_node_get_bounds(node, &box);
+        own = gtk_snapshot_new();
+        gtk_snapshot_push_clip(own, &box);
+        gtk_snapshot_push_blend(own, blend);
+        append_behind(own);
+        append_all(own, p->nodes);
+        gtk_snapshot_pop(own);
+        gtk_snapshot_append_node(own, node);
+        gtk_snapshot_pop(own);
+        gtk_snapshot_pop(own);
+        gsk_render_node_unref(node);
+        node = gtk_snapshot_free_to_node(own);
+        if (!node) return;
+    }
+    gtk_snapshot_append_node(p->snap, node);
+    if (p->nodes) g_ptr_array_add(p->nodes, node); else gsk_render_node_unref(node);
+}
+
+/* How long the shortest and the longest of the lines come out that were one long. */
+static void stretch(const graphene_matrix_t *m, float *least, float *most) {
+    float a = graphene_matrix_get_value(m, 0, 0), b = graphene_matrix_get_value(m, 0, 1), c = graphene_matrix_get_value(m, 1, 0), d = graphene_matrix_get_value(m, 1, 1);
+    float all = hypotf(a + d, b - c), off = hypotf(a - d, b + c);
+    *least = fabsf(all - off) / 2;
+    *most = (all + off) / 2;
+}
+
+/* Whether a view is so flat or so large that there is nothing to see of it but a line or a color. For its shadows
+ * Cairo needs a picture that is larger the flatter it is, and for its letters a font of that size. GTK falls over
+ * both if it cannot have them. */
+static gboolean is_out_of_scale(BnView *c) {
+    if (gsk_transform_get_category(c->placed) >= GSK_TRANSFORM_CATEGORY_2D_TRANSLATE) return FALSE;
+    graphene_matrix_t m;
+    gsk_transform_to_matrix(c->placed, &m);
+    float least, most;
+    stretch(&m, &least, &most);
+    if (least > 0.5f && most < 2) return FALSE;
+    /* What is around it may add to that. */
+    if (least >= 0.01f && most <= 200 && bn_window && gtk_widget_compute_transform(GTK_WIDGET(c), bn_window, &m)) stretch(&m, &least, &most);
+    return least < 0.01f || most > 200;
+}
+
+static void add_children(BnView *v, Parts *p) {
+    for (GtkWidget *c = gtk_widget_get_first_child(GTK_WIDGET(v)); c; c = gtk_widget_get_next_sibling(c)) {
+        if (!v->is_holder && BN_IS_VIEW(c) && is_far(v, current_frame(BN_VIEW(c)))) {
+            for (GtkWidget *w = GTK_WIDGET(v); w; w = gtk_widget_get_parent(w)) if (BN_IS_VIEW(w)) BN_VIEW(w)->leaves_out = TRUE;
+            continue;
+        }
+        if (BN_IS_VIEW(c) && is_out_of_scale(BN_VIEW(c))) continue;
+        add_child(v, c, p);
+    }
+}
+
+/* Counts for the view and all around it. */
+static void count(BnView *v, int behind_too, int stuck) {
+    if (!behind_too && !stuck) return;
+    for (GtkWidget *w = GTK_WIDGET(v); w; w = gtk_widget_get_parent(w)) if (BN_IS_VIEW(w)) { BN_VIEW(w)->behind += (guint)behind_too; BN_VIEW(w)->stuck += (guint)stuck; }
+}
+
+void bn_view_count(BnView *v) {
+    GtkWidget *around = gtk_widget_get_parent(GTK_WIDGET(v));
+    if (BN_IS_VIEW(around)) count(BN_VIEW(around), (int)v->behind, (int)v->stuck);
+}
+
+void bn_view_uncount(BnView *v) { count(v, -(int)v->behind, -(int)v->stuck); }
+
+/* ---- a view ---- */
+
+static void add_content(BnView *v, const BnLook *l, GtkSnapshot *snap, GskRoundedRect shape, float width, float height) {
+    graphene_rect_t inside = bn_inside(v, l, width, height);
     GdkRGBA ink;
-    gtk_widget_get_color(w, &ink);
-    if (v->layout && !v->inner) {
-        if (pango_layout_get_width(v->layout) >= 0) pango_layout_set_width(v->layout, bn_units(inside.size.width + BN_HAIR));
-        gtk_snapshot_save(snap);
-        gtk_snapshot_translate(snap, &GRAPHENE_POINT_INIT(inside.origin.x + bn_text_shift(v->layout, inside.size.width), inside.origin.y));
-        gtk_snapshot_append_layout(snap, v->layout, &ink);
-        gtk_snapshot_restore(snap);
+    gtk_widget_get_color(GTK_WIDGET(v), &ink);
+    if (v->layout && (!v->inner || v->drawn_over)) {
+        graphene_point_t at = bn_text_fit(v->layout, inside);
+        if (l->rare && l->rare->bg_in_text) {
+            gtk_snapshot_push_mask(snap, GSK_MASK_MODE_ALPHA);
+            bn_add_letters(snap, v->layout, at);
+            gtk_snapshot_pop(snap);
+            bn_add_fill(snap, l, &GRAPHENE_RECT_INIT(0, 0, width, height));
+            gtk_snapshot_pop(snap);
+        }
+        bn_add_text(snap, v->layout, at, inside, &ink);
     }
     if (v->image) {
-        gboolean round = l.radius[0] > 0 || l.radius[1] > 0 || l.radius[2] > 0 || l.radius[3] > 0;
-        GskRoundedRect frame = inner_shape(&l, shape, v->pad);
-        if (round) gtk_snapshot_push_rounded_clip(snap, &frame);
+        gboolean round = l->radius[0] > 0 || l->radius[1] > 0 || l->radius[2] > 0 || l->radius[3] > 0;
+        GskRoundedRect frame = bn_inner_outline(l, shape, v->pad);
+        if (round) bn_push_outline(snap, l, &frame);
         add_image(snap, v, inside);
         if (round) gtk_snapshot_pop(snap);
     }
@@ -306,46 +339,162 @@ static void snapshot(GtkWidget *w, GtkSnapshot *snap) {
         bn_canvas_paint(cr, &in, bn_pango(), ink);
         cairo_destroy(cr);
     }
-    add_children(v, snap);
-    if (v->hint && GTK_IS_TEXT_VIEW(v->edit) && !v->composing && gtk_text_buffer_get_char_count(gtk_text_view_get_buffer(GTK_TEXT_VIEW(v->edit))) == 0) {
-        pango_layout_set_width(v->hint, bn_units(inside.size.width));
-        gtk_snapshot_save(snap);
-        gtk_snapshot_translate(snap, &inside.origin);
-        gtk_snapshot_append_layout(snap, v->hint, &ink);
-        gtk_snapshot_restore(snap);
+}
+
+static void add_hint(BnView *v, const BnLook *l, GtkSnapshot *snap, float width, float height) {
+    if (!v->hint || !GTK_IS_TEXT_VIEW(v->edit) || v->composing || gtk_text_buffer_get_char_count(gtk_text_view_get_buffer(GTK_TEXT_VIEW(v->edit))) != 0) return;
+    graphene_rect_t inside = bn_inside(v, l, width, height);
+    GdkRGBA ink;
+    gtk_widget_get_color(GTK_WIDGET(v), &ink);
+    pango_layout_set_width(v->hint, bn_units(inside.size.width));
+    gtk_snapshot_save(snap);
+    gtk_snapshot_translate(snap, &inside.origin);
+    gtk_snapshot_append_layout(snap, v->hint, &ink);
+    gtk_snapshot_restore(snap);
+}
+
+/* What is behind the view, seen through its filters. */
+static void add_backdrop(const BnLook *l, GtkSnapshot *snap, const GskRoundedRect *shape, float width, float height) {
+    if (!l->rare || !l->rare->n_backdrop || width <= 0 || height <= 0) return;
+    float more = 0;
+    for (int i = 0; i < l->rare->n_backdrop; i++) if (l->rare->backdrop[i].kind == BN_FILTER_BLUR) more += CLAMP(l->rare->backdrop[i].v[0], 0, 200) * 3;
+    bn_push_outline(snap, l, shape);
+    int n = bn_push_filters(snap, l->rare->backdrop, l->rare->n_backdrop, width + 2 * more, height + 2 * more);
+    /* The whole window would be blurred otherwise. */
+    gtk_snapshot_push_clip(snap, &GRAPHENE_RECT_INIT(-more, -more, width + 2 * more, height + 2 * more));
+    append_behind(snap);
+    gtk_snapshot_pop(snap);
+    while (n-- > 0) gtk_snapshot_pop(snap);
+    gtk_snapshot_pop(snap);
+}
+
+static void snapshot(GtkWidget *w, GtkSnapshot *snap) {
+    if (only_noting) return;
+    BnView *v = BN_VIEW(w);
+    /* GTK knows whole points only, which are too coarse on a screen with a scale such as 1.25. */
+    BnRect f = current_frame(v);
+    float width = MIN(v->id ? f.w : (float)gtk_widget_get_width(w), MOST_SIZE), height = MIN(v->id ? f.h : (float)gtk_widget_get_height(w), MOST_SIZE);
+    BnLook l = current_look(v);
+    if (bn_is_turned_away(&l)) return;
+    GskRoundedRect shape = bn_outline(&l, width, height, 0);
+    graphene_rect_t box = GRAPHENE_RECT_INIT(0, 0, width, height);
+    int effects = bn_push_effects(snap, &l, width, height);
+    add_backdrop(&l, snap, &shape, width, height);
+    Parts p = {snap, NULL, v->behind > (needs_behind(&v->look) ? 1 : 0) ? g_ptr_array_new_with_free_func((GDestroyNotify)gsk_render_node_unref) : NULL};
+    GtkSnapshot *into = part(&p);
+    bn_add_shadows(into, &l, width, height, FALSE);
+    /* Behind letters alone it comes with them. */
+    if ((l.bg & 0xff || l.n_gradients) && !(v->layout && l.rare && l.rare->bg_in_text)) {
+        bn_push_outline(into, &l, &shape);
+        bn_add_fill(into, &l, &box);
+        gtk_snapshot_pop(into);
     }
+    bn_add_shadows(into, &l, width, height, TRUE);
+    bn_add_border(into, &l, width, height);
+    next_part(&p);
+
+    gboolean clip = l.clip || v->kind == BN_KIND_SCROLL;
+    GskRoundedRect hole = bn_inner_outline(&l, shape, (BnSides){0});
+    if (clip) bn_push_outline(snap, &l, &hole);
+    /* What is selected is behind the letters. */
+    if (v->drawn_over) add_children(v, &p);
+    add_content(v, &l, part(&p), shape, width, height);
+    next_part(&p);
+    if (!v->drawn_over) add_children(v, &p);
+    add_hint(v, &l, snap, width, height);
     if (clip) gtk_snapshot_pop(snap);
-    if (l.outline_width > 0) {
-        float wide = line(l.outline_width);
-        GskRoundedRect r = rounded(&l, width, height, line(l.outline_offset) + wide);
-        float widths[4] = {wide, wide, wide, wide};
-        GdkRGBA c = bn_rgba(l.outline_color), cs[4] = {c, c, c, c};
-        gtk_snapshot_append_border(snap, &r, widths, cs);
-    }
-    if (blurs) {
-        gtk_snapshot_pop(snap);
-        gtk_snapshot_pop(snap);
-    }
+    bn_add_ring(snap, &l, width, height);
+    if (p.nodes) g_ptr_array_unref(p.nodes);
+    while (effects-- > 0) gtk_snapshot_pop(snap);
 }
 
 /* ---- layout ---- */
 
-static GskTransform *child_transform(BnView *c, BnRect f, float dx, float dy) {
-    BnLook l = current_look(c);
-    GskTransform *t = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(f.x - dx, f.y - dy));
-    if (!l.transformed) return t;
-    const BnTransform *m = &l.transform;
-    float ox = CLAMP(f.w * m->origin_x, -FAR, FAR), oy = CLAMP(f.h * m->origin_y, -FAR, FAR);
-    t = gsk_transform_translate(t, &GRAPHENE_POINT_INIT(ox + CLAMP(m->x, -FAR, FAR), oy + CLAMP(m->y, -FAR, FAR)));
-    /* GSK takes a full turn off again and again, which has no end for an angle that is large enough. One on
-     * the way with a curve that goes far past its ends is. */
-    if (m->rotate != 0) t = gsk_transform_rotate(t, remainderf(m->rotate, 360));
-    /* A quarter turn would make it endless. */
-    if (m->skew_x != 0 || m->skew_y != 0) t = gsk_transform_skew(t, CLAMP(remainderf(m->skew_x, 180), -89, 89), CLAMP(remainderf(m->skew_y, 180), -89, 89));
-    /* A scale of zero has no inverse, which GTK needs to find what is under the pointer. */
-    float sx = m->scale_x == 0 ? 0.0001f : CLAMP(m->scale_x, -100, 100), sy = m->scale_y == 0 ? 0.0001f : CLAMP(m->scale_y, -100, 100);
-    if (sx != 1 || sy != 1) t = gsk_transform_scale(t, sx, sy);
-    return gsk_transform_translate(t, &GRAPHENE_POINT_INIT(-ox, -oy));
+/* Whether what GTK draws with can show a box that is turned in space. Some of its renderers paint a pink one, so a
+ * small one is drawn to see. */
+static gboolean has_depth(void) {
+    static int can = -1;
+    GskRenderer *r = can < 0 && bn_window ? gtk_native_get_renderer(GTK_NATIVE(bn_window)) : NULL;
+    if (!r) return can > 0;
+    graphene_vec3_t axis;
+    GdkRGBA green = {0, 1, 0, 1};
+    GskRenderNode *box = gsk_color_node_new(&green, &GRAPHENE_RECT_INIT(0, 0, 16, 16));
+    GskTransform *t = gsk_transform_rotate_3d(gsk_transform_perspective(NULL, 100), 20, graphene_vec3_init_from_vec3(&axis, graphene_vec3_y_axis()));
+    GskRenderNode *turned = gsk_transform_node_new(box, t);
+    GdkTexture *shown = gsk_renderer_render_texture(r, turned, &GRAPHENE_RECT_INIT(0, 0, 16, 16));
+    guchar dots[16 * 16 * 4] = {0};
+    if (gdk_texture_get_width(shown) == 16 && gdk_texture_get_height(shown) == 16) gdk_texture_download(shown, dots, 16 * 4);
+    const guchar *dot = dots + 4 * (16 * 8 + 6);
+    can = dot[1] > 200 && dot[0] < 50 && dot[2] < 50; /* in every order of the channels GTK has here */
+    g_object_unref(shown);
+    gsk_render_node_unref(turned);
+    gsk_render_node_unref(box);
+    gsk_transform_unref(t);
+    return can;
+}
+
+/* What is left of a look where nothing can be shown in space: boxes that are turned there are narrow. */
+static BnLook flattened(BnLook l) {
+    static BnRare flat;
+    static BnTransformStep steps[32];
+    if (!l.rare || (!l.rare->n_steps && l.rare->perspective <= 0) || has_depth()) return l;
+    flat = *l.rare;
+    flat.perspective = 0;
+    flat.steps = steps;
+    flat.n_steps = MIN(l.rare->n_steps, G_N_ELEMENTS(steps));
+    for (int i = 0; i < flat.n_steps; i++) {
+        BnTransformStep s = l.rare->steps[i];
+        if (s.kind == BN_STEP_ROTATE_X || s.kind == BN_STEP_ROTATE_Y) s = (BnTransformStep){s.kind == BN_STEP_ROTATE_X ? BN_STEP_SCALE_Y : BN_STEP_SCALE_X, cosf(s.by * (float)G_PI / 180)};
+        if (s.kind == BN_STEP_PERSPECTIVE) s.by = 0;
+        steps[i] = s;
+    }
+    l.rare = &flat;
+    return l;
+}
+
+/* ---- views that are held in sight ---- */
+
+/* How far a view is moved along one direction: it is `size` long at `from`, its parent has room for it from
+ * `room_from` to `room_to`, and what shows starts at `start` and is `page` long. native/stick.blood has the same. */
+static float held_along(float from, float size, float room_from, float room_to, float start, float page, const float *near, const float *far) {
+    if (near) return MIN(MAX(start + *near - from, 0), MAX(room_to - size - from, 0));
+    if (far) return MAX(MIN(start + page - *far - size - from, 0), MIN(room_from - from, 0));
+    return 0;
+}
+
+static graphene_point_t held_by(BnView *v, BnRect f) {
+    graphene_point_t by = GRAPHENE_POINT_INIT(0, 0);
+    if (!v->stick.sides) return by;
+    BnView *p = bn_owner(gtk_widget_get_parent(GTK_WIDGET(v))), *s = p;
+    float x = 0, y = 0;
+    for (; s && !s->holder; s = bn_owner(gtk_widget_get_parent(GTK_WIDGET(s)))) { x += s->frame.x; y += s->frame.y; }
+    if (!s || !s->inner) return by;
+    const BnSides *b = &p->look.border, *e = &s->look.border;
+    GtkScrolledWindow *in = GTK_SCROLLED_WINDOW(s->inner);
+    float w = p->frame.w, h = p->frame.h;
+    /* What scrolls has room for all that it holds. */
+    if (p == s) { w = MAX(s->holder->extent_w + b->left + b->right, w); h = MAX(s->holder->extent_h + b->top + b->bottom, h); }
+    const float *at = v->stick.at;
+    uint8_t on = v->stick.sides;
+    if (s->scroll_x) by.x = held_along(x + f.x, f.w, x + b->left + p->pad.left, x + w - b->right - p->pad.right, (float)gtk_adjustment_get_value(gtk_scrolled_window_get_hadjustment(in)) + e->left, s->frame.w - e->left - e->right, on & 8 ? &at[3] : NULL, on & 2 ? &at[1] : NULL);
+    if (s->scroll_y) by.y = held_along(y + f.y, f.h, y + b->top + p->pad.top, y + h - b->bottom - p->pad.bottom, (float)gtk_adjustment_get_value(gtk_scrolled_window_get_vadjustment(in)) + e->top, s->frame.h - e->top - e->bottom, on & 1 ? &at[0] : NULL, on & 4 ? &at[2] : NULL);
+    return by;
+}
+
+void bn_view_hold(BnView *v) {
+    if (!v->stuck) return;
+    GtkWidget *around = gtk_widget_get_parent(GTK_WIDGET(v)); /* none yet if it is new */
+    if (v->stick.sides && around) gtk_widget_queue_allocate(around);
+    for (GtkWidget *c = gtk_widget_get_first_child(GTK_WIDGET(v)); c; c = gtk_widget_get_next_sibling(c)) if (BN_IS_VIEW(c)) bn_view_hold(BN_VIEW(c));
+}
+
+/* Where a child goes, from the corner of the view around it. */
+static GskTransform *child_transform(BnView *c, BnRect f, float dx, float dy, GskTransform *around) {
+    BnLook l = flattened(current_look(c));
+    BnPlay play;
+    graphene_point_t by = held_by(c, f);
+    GskTransform *t = gsk_transform_translate(around, &GRAPHENE_POINT_INIT(f.x - dx + by.x, f.y - dy + by.y));
+    return bn_transform(t, &l, current_play(c, &play) ? &play : NULL, f.w, f.h);
 }
 
 static void measure(GtkWidget *w, GtkOrientation o, int for_size, int *min, int *nat, int *min_base, int *nat_base) {
@@ -370,11 +519,16 @@ static void size_allocate(GtkWidget *w, int width, int height, int baseline) {
         BnView *s = bn_owner(gtk_widget_get_parent(w));
         if (s) { dx = s->look.border.left; dy = s->look.border.top; }
     }
+    /* Only what it does to its children counts here, and that is gone when something is flat. */
+    BnLook own = current_look(v);
+    if (own.rare && own.rare->perspective > 0 && !has_depth()) own.rare = NULL;
     for (GtkWidget *c = gtk_widget_get_first_child(w); c; c = gtk_widget_get_next_sibling(c)) {
         if (!gtk_widget_should_layout(c)) continue;
         if (BN_IS_VIEW(c)) {
             BnRect f = current_frame(BN_VIEW(c));
-            gtk_widget_allocate(c, whole_points(f.w), whole_points(f.h), -1, child_transform(BN_VIEW(c), f, dx, dy));
+            gsk_transform_unref(BN_VIEW(c)->placed);
+            BN_VIEW(c)->placed = child_transform(BN_VIEW(c), f, dx, dy, bn_perspective(NULL, &own, (float)width, (float)height));
+            gtk_widget_allocate(c, whole_points(f.w), whole_points(f.h), -1, gsk_transform_ref(BN_VIEW(c)->placed));
         } else if (c == v->inner) {
             gboolean whole = v->kind == BN_KIND_SCROLL;
             float left = v->look.border.left + (whole ? 0 : v->pad.left), top = v->look.border.top + (whole ? 0 : v->pad.top);
@@ -409,36 +563,57 @@ static gboolean move_focus(GtkWidget *w, GtkDirectionType d) { (void)w, (void)d;
 
 /* ---- easing ---- */
 
+static const uint32_t groups[] = {BN_ANIMATE_COLORS, BN_ANIMATE_OPACITY, BN_ANIMATE_TRANSFORM, BN_ANIMATE_FRAME, BN_ANIMATE_SHADOW, BN_ANIMATE_FILTER, BN_ANIMATE_SHAPE, BN_ANIMATE_MASK};
+
+static gboolean eases(const BnLook *l) {
+    if (!l->animated && !(l->rare && l->rare->n_timings)) return FALSE;
+    for (size_t i = 0; i < G_N_ELEMENTS(groups); i++) if (bn_eases(l, groups[i])) return TRUE;
+    return FALSE;
+}
+
 static void rest(BnView *v) {
     v->since = 0;
     bn_look_free(&v->from);
+    bn_rare_free(v->mixed_rare);
+    v->mixed_rare = NULL;
     if (v->tick) gtk_widget_remove_tick_callback(GTK_WIDGET(v), v->tick);
     v->tick = 0;
 }
 
 static void refresh(BnView *v) {
     BnLook l = current_look(v);
+    BnPlay play;
     GtkWidget *w = GTK_WIDGET(v), *p = gtk_widget_get_parent(w);
-    gtk_widget_set_opacity(w, l.opacity);
+    gtk_widget_set_opacity(w, l.opacity * (current_play(v, &play) ? play.opacity : 1));
     if (p) gtk_widget_queue_allocate(p);
-    gtk_widget_queue_draw(w);
+    if (l.rare && l.rare->perspective > 0) gtk_widget_queue_allocate(w);
+    if (v->look.rare && v->look.rare->back_hidden) bn_view_aim(v);
+}
+
+static void redraw(BnView *v) {
+    refresh(v);
+    gtk_widget_queue_draw(GTK_WIDGET(v));
+}
+
+static void go_to(BnView *v, double ms) {
+    v->ms = ms;
+    BnRare *was = v->mixed_rare;
+    v->mixed_rare = bn_mix_rare(&v->from, &v->look, ms);
+    bn_rare_free(was);
 }
 
 static gboolean step(GtkWidget *w, GdkFrameClock *clock, gpointer data) {
     (void)data;
     BnView *v = BN_VIEW(w);
-    double ms = (double)(gdk_frame_clock_get_frame_time(clock) - v->since) / 1000 - v->look.delay;
-    float t = v->look.ms > 0 ? (float)(ms / v->look.ms) : 1;
-    v->progress = bn_ease(v->look.easing, t);
-    if (t >= 1) {
-        v->tick = 0;
-        v->since = 0;
-        bn_look_free(&v->from);
-        refresh(v);
-        return G_SOURCE_REMOVE;
+    gboolean moves = FALSE;
+    go_to(v, (double)(gdk_frame_clock_get_frame_time(clock) - v->since) / 1000);
+    for (size_t i = 0; i < G_N_ELEMENTS(groups); i++) if (bn_eases(&v->look, groups[i])) bn_progress(&v->look, groups[i], v->ms, &moves);
+    if (!moves) {
+        v->tick = 0; /* what is returned ends it */
+        rest(v);
     }
-    refresh(v);
-    return G_SOURCE_CONTINUE;
+    redraw(v);
+    return moves ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
 }
 
 static gboolean can_ease(BnView *v) {
@@ -459,11 +634,55 @@ static void ease_from(BnView *v, BnLook look, BnRect frame) {
     size_t bytes = look.n_shadows * sizeof(BnShadow);
     v->from.shadows = bytes ? malloc(bytes) : NULL;
     if (bytes) memcpy(v->from.shadows, look.shadows, bytes);
+    v->from.rare = bn_copy_rare(look.rare);
     bn_look_free(&was);
     v->from_frame = frame;
-    v->progress = 0;
     v->since = gdk_frame_clock_get_frame_time(gtk_widget_get_frame_clock(GTK_WIDGET(v)));
+    go_to(v, 0);
     if (!v->tick) v->tick = gtk_widget_add_tick_callback(GTK_WIDGET(v), step, NULL, NULL);
+}
+
+/* ---- what goes on by itself ---- */
+
+static void stop_play(BnView *v) {
+    if (v->play) gtk_widget_remove_tick_callback(GTK_WIDGET(v), v->play);
+    v->play = 0;
+    v->played = 0;
+    v->played_ms = 0;
+}
+
+static gboolean play_on(GtkWidget *w, GdkFrameClock *clock, gpointer data) {
+    (void)data;
+    BnView *v = BN_VIEW(w);
+    gint64 now = gdk_frame_clock_get_frame_time(clock);
+    if (!v->played) v->played = now;
+    double ms = (double)(now - v->played) / 1000;
+    float fps = v->look.rare ? v->look.rare->fps : 0;
+    if (fps > 0 && ms - v->played_ms < 1000 / (double)fps - 1) return G_SOURCE_CONTINUE;
+    v->played_ms = ms;
+    BnPlay play;
+    if (!v->look.rare || !bn_play(v->look.rare, ms, &play)) {
+        v->play = 0;
+        refresh(v);
+        return G_SOURCE_REMOVE;
+    }
+    refresh(v);
+    return G_SOURCE_CONTINUE;
+}
+
+static gboolean plays_alike(const BnRare *a, const BnRare *b) {
+    return a && b && a->animation && b->animation && a->keyframes == b->keyframes && a->ms == b->ms && a->delay == b->delay && a->times == b->times
+        && memcmp(a->easing, b->easing, sizeof a->easing) == 0;
+}
+
+/* Goes on where it is if nothing about it changed. */
+static void start_play(BnView *v, gboolean alike) {
+    gboolean moves = TRUE;
+    if (alike) return;
+    stop_play(v);
+    if (!v->look.rare || !v->look.rare->animation) return;
+    g_object_get(gtk_widget_get_settings(GTK_WIDGET(v)), "gtk-enable-animations", &moves, NULL);
+    if (moves) v->play = gtk_widget_add_tick_callback(GTK_WIDGET(v), play_on, NULL, NULL);
 }
 
 static const char *const cursor_names[] = {
@@ -476,39 +695,69 @@ void bn_view_cursor(BnView *v, const char *over) {
     gtk_widget_set_cursor_from_name(GTK_WIDGET(v), over ? over : own);
 }
 
+void bn_view_aim(BnView *v) {
+    BnView *around = bn_owner(gtk_widget_get_parent(GTK_WIDGET(v)));
+    BnLook l = current_look(v);
+    gboolean to_itself = around && around->look.rare && around->look.rare->presses == 2;
+    gtk_widget_set_can_target(GTK_WIDGET(v), !v->look.inert && !(v->wants & BN_NO_POINTER) && !to_itself && !bn_is_turned_away(&l));
+}
+
 void bn_view_set_look(BnView *v, BnLook look) {
     BnLook at = current_look(v);
     BnRect frame = current_frame(v);
-    gboolean ease = look.animated && look.ms > 0 && can_ease(v);
+    gboolean ease = eases(&look) && can_ease(v);
     BnLook old = v->look;
+    if ((old.rare && old.rare->perspective > 0) || (look.rare && look.rare->perspective > 0)) gtk_widget_queue_allocate(GTK_WIDGET(v));
+    gboolean alike = plays_alike(old.rare, look.rare);
+    int behind_now = needs_behind(&look), presses = look.rare ? look.rare->presses : 0, pressed = old.rare ? old.rare->presses : 0;
+    count(v, behind_now - needs_behind(&old), 0);
     v->look = look;
     if (ease) ease_from(v, at, frame);
     else rest(v);
     bn_look_free(&old);
+    start_play(v, alike);
     GtkWidget *w = GTK_WIDGET(v);
     if (look.cursor != at.cursor) bn_view_cursor(v, NULL);
     if (look.hidden) bn_drop_focus(w);
     /* This tells GTK that what is cut off is not under the pointer. It cuts what is drawn around the
      * view, too, so one with a shadow or a ring goes without. */
-    gboolean cuts = (look.clip || v->kind == BN_KIND_SCROLL) && !(look.outline_width > 0);
+    gboolean cuts = (look.clip || v->kind == BN_KIND_SCROLL) && !(look.outline_width > 0) && presses != 1;
     for (int i = 0; i < look.n_shadows; i++) if (!look.shadows[i].inset) cuts = FALSE;
-    gtk_widget_set_overflow(w, cuts ? GTK_OVERFLOW_HIDDEN : GTK_OVERFLOW_VISIBLE);
+    gtk_widget_set_overflow(w, cuts || (look.rare && look.rare->shaped) ? GTK_OVERFLOW_HIDDEN : GTK_OVERFLOW_VISIBLE);
     gtk_widget_set_visible(w, !look.hidden);
-    gtk_widget_set_can_target(w, !look.inert && !(v->wants & BN_NO_POINTER));
-    refresh(v);
+    bn_view_aim(v);
+    if ((presses == 2) != (pressed == 2)) for (GtkWidget *c = gtk_widget_get_first_child(GTK_WIDGET(bn_holder(v))); c; c = gtk_widget_get_next_sibling(c)) if (BN_IS_VIEW(c)) bn_view_aim(BN_VIEW(c));
+    if (v->kind == BN_KIND_CONTROL) bn_view_accent(v);
+    redraw(v);
 }
 
-void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad) {
+/* Whether a point is on the view itself, for the pointer. */
+static gboolean contains(GtkWidget *w, double x, double y) {
+    BnView *v = BN_VIEW(w);
+    if (!v->is_holder && v != bn_stage) {
+        /* GTK counts the edge in, so that a view without a size would be found on its line. */
+        if (v->frame.w <= 0 || v->frame.h <= 0) return FALSE;
+        BnLook l = current_look(v);
+        BnRect f = current_frame(v);
+        if ((l.rare && l.rare->presses == 1) || !bn_is_in_shape(&l, f.w, f.h, x, y)) return FALSE;
+    }
+    return GTK_WIDGET_CLASS(bn_view_parent_class)->contains(w, x, y);
+}
+
+void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad, BnStick stick) {
     BnRect at = current_frame(v);
     BnLook look = current_look(v);
     gboolean moved = memcmp(&frame, &v->frame, sizeof frame) != 0;
-    gboolean ease = moved && v->look.animated && (v->look.animate & BN_ANIMATE_FRAME) && v->look.ms > 0 && can_ease(v);
+    gboolean ease = moved && bn_eases(&v->look, BN_ANIMATE_FRAME) && can_ease(v);
     v->frame = frame;
     v->pad = pad;
+    count(v, 0, (stick.sides != 0) - (v->stick.sides != 0));
+    v->stick = stick;
+    if (v->stuck) bn_view_hold(v);
     if (v->inner) bn_update_bars(v);
     if (ease) ease_from(v, look, at);
     gtk_widget_queue_allocate(GTK_WIDGET(v));
-    refresh(v);
+    redraw(v);
 }
 
 /* ---- life ---- */
@@ -519,9 +768,12 @@ static void dispose(GObject *o) {
     /* Losing the focus or its text while it is torn down must not reach the app as an edit. */
     bn_view_drop_content(v);
     rest(v);
+    stop_play(v);
+    g_clear_pointer(&v->placed, gsk_transform_unref);
     if (v->glide) gtk_widget_remove_tick_callback(GTK_WIDGET(v), v->glide);
     v->glide = 0;
     v->press = NULL;
+    g_clear_object(&v->carried);
     GtkWidget *c;
     while ((c = gtk_widget_get_first_child(GTK_WIDGET(o)))) gtk_widget_unparent(c);
     G_OBJECT_CLASS(bn_view_parent_class)->dispose(o);
@@ -550,6 +802,7 @@ static void bn_view_class_init(BnViewClass *k) {
     w->size_allocate = size_allocate;
     w->grab_focus = grab_focus;
     w->focus = move_focus;
+    w->contains = contains;
     gtk_widget_class_set_css_name(w, "bnview");
 }
 

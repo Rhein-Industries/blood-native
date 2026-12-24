@@ -1,0 +1,353 @@
+// Ported from nsh crates/nsh-engine/src/net.rs and crates/nsh-core/src/access.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Sending a request and taking its answer, whole or piece by piece.
+namespace net
+
+/// How far a request is.
+@derive(Copy, Eq, Show) pub struct Progress {
+    /// Bytes of the body that went out.
+    pub sent: u64 = 0
+    /// Of so many, if that is known.
+    pub to_send: Option<u64> = .None
+    /// Bytes of the answer that came, unpacked.
+    pub got: u64 = 0
+    /// Of so many, if the server says and the answer is not compressed.
+    pub size: Option<u64> = .None
+}
+
+/// Between 0 and 1: how much of the answer is there, if its size is known.
+pub fn Progress.part(p: Progress) -> Option<f64> {
+    let size = p.size?
+    if size == 0 { return .Some(1.0) }
+    .Some(std.f64.min(p.got.to_f64() / size.to_f64(), 1.0))
+}
+
+/// Sends the request and waits for all of the answer. An error status is an answer, too. It fails if
+/// there is none: no network, a time limit, an answer over `most`.
+pub fn Request.fetch(r: Request) -> Answer needs { Net } fails { Failure } {
+    drive(r, false, { => Option<Vec<u8>>.None }, { _ => () }, false, { _, _ => true })?
+}
+
+/// `fetch` that tells how far it is, whenever something moved: `{ p => t.latest(.Loading(p)) }`.
+pub fn Request.fetch_with(r: Request, tell: (Progress) -> ()) -> Answer needs { Net } fails { Failure } {
+    drive(r, false, { => Option<Vec<u8>>.None }, tell, false, { _, _ => true })?
+}
+
+/// The answer as text. Fails with `.Status` if the status is not a good one.
+pub fn Request.fetch_text(r: Request) -> str needs { Net } fails { Failure } { r.fetch_good()?.text() }
+
+/// The bytes of the answer. Fails with `.Status` if the status is not a good one.
+pub fn Request.fetch_bytes(r: Request) -> Vec<u8> needs { Net } fails { Failure } {
+    let Answer { body, .. } = r.fetch_good()?
+    body
+}
+
+/// The answer, read as JSON. Fails with `.Status` if the status is not a good one, and with `.NotJson` if
+/// it is something else than a `T`.
+pub fn Request.fetch_json<T: std.Json>(r: Request) -> T needs { Net } fails { Failure } {
+    let asks = find_header(r.headers, "accept").is_some()
+    let a = (if asks { r.clone() } else { r.clone().with_header("Accept", "application/json") }).fetch_good()?
+    a.json<T>()?
+}
+
+priv fn Request.fetch_good(r: Request) -> Answer needs { Net } fails { Failure } {
+    let a = r.fetch()?
+    if !a.is_ok() { fail Failure { of: host_of(a.url), why: .Status(a.status) } }
+    a
+}
+
+/// Sends a body that `next` makes piece by piece, until it returns `.None`. It is asked only when there is
+/// room, so nothing piles up. In place of `Request.body`.
+///
+/// Such a body cannot be sent twice. A redirect that wants it again (307, 308) fails.
+pub fn Request.fetch_from(r: Request, next: () -> Option<Vec<u8>>) -> Answer needs { Net } fails { Failure } {
+    drive(r, true, next, { _ => () }, false, { _, _ => true })?
+}
+
+/// Gives `take` the bytes of the answer as they come, along with its status and headers. As long as `take`
+/// is busy, the server waits. `false` from it ends the request: `{ a, bytes => t.tell(.Got(bytes.clone())) }`.
+///
+/// If the status is not a good one, `take` is not called. The body is in the answer then.
+pub fn Request.stream(r: Request, take: (Answer, Vec<u8>) -> bool) -> Answer needs { Net } fails { Failure } {
+    drive(r, false, { => Option<Vec<u8>>.None }, { _ => () }, true, take)?
+}
+
+/// `stream` for text. No letter is cut in two, wherever the pieces end.
+pub fn Request.stream_text(r: Request, take: (str) -> bool) -> Answer needs { Net } fails { Failure } {
+    let d = TextPieces.new()
+    let begun = false
+    let on = true
+    let a = r.stream { a, bytes =>
+        if !begun {
+            d = TextPieces.for_type(a.header("content-type") ?? "")
+            begun = true
+        }
+        let text = d.push(bytes)
+        on = text.is_empty() || take(text)
+        on
+    }?
+    let rest = d.end()
+    if on && !rest.is_empty() { let _ = take(rest) }
+    a
+}
+
+/// `stream` for lines, each without its end.
+pub fn Request.lines(r: Request, take: (str) -> bool) -> Answer needs { Net } fails { Failure } {
+    let l = LinePieces.new()
+    let on = true
+    let a = r.stream_text { text =>
+        for line in l.push(text) { if on { on = take(line) } }
+        on
+    }?
+    if on && l.end() is .Some(line) { let _ = take(line) }
+    a
+}
+
+/// `stream` for the events of a server (`text/event-stream`), as chats and feeds send them:
+/// `{ e => t.tell(.Word(e.data.clone())) }`.
+///
+/// It ends when the server ends the stream. To go on, ask again with the header `Last-Event-ID`.
+pub fn Request.events(r: Request, take: (ServerEvent) -> bool) -> Answer needs { Net } fails { Failure } {
+    let p = EventPieces.new()
+    let l = LinePieces.new()
+    let asks = find_header(r.headers, "accept").is_some()
+    let asking = if asks { r.clone() } else { r.clone().with_header("Accept", "text/event-stream") }
+    asking.stream_text { text =>
+        let on = true
+        for line in l.push(text) { if on && p.push(line) is .Some(e) { on = take(e) } }
+        on
+    }?
+}
+
+/// Writes the answer into the file at `path`, and tells `tell` how far it is. The file appears when all of
+/// it is there; what stood at `path` before stays until then. If the status is not a good one, nothing is
+/// written.
+pub fn Request.save(r: Request, path: str, tell: (Progress) -> ()) -> Answer needs { Net, std.sys.Fs } fails { Failure } {
+    let part = "$path.part-${std.bytes.load_u64_le(Net.random(8), 0)}"
+    let fd = std.sys.Fs.open(part, .Truncate) catch { e => fail Failure { of: path.clone(), why: .Wrong(e.kind.message()) } }
+    let broken: Option<str> = .None
+    let got: u64 = 0
+    let end = try r.stream { a, bytes =>
+        got += bytes.len()
+        broken = try { std.sys.Fs.write_all(fd, bytes)?; Option<str>.None } catch { e => .Some(e.kind.message()) }
+        if broken.is_none() { tell(Progress { got, size: a.size() }) }
+        broken.is_none()
+    }
+    if broken.is_none() && end is .Ok(_) { broken = try { std.sys.Fs.sync(fd, .Stable)?; Option<str>.None } catch { e => .Some(e.kind.message()) } }
+    std.sys.Fs.close_quiet(move fd)
+    let good = end is .Ok(a) && a.is_ok()
+    if good && broken.is_none() {
+        broken = try { std.sys.Fs.rename(part, path)?; Option<str>.None } catch { e => .Some(e.kind.message()) }
+    }
+    if !good || broken.is_some() { std.sys.Fs.remove(part) ?? () }
+    let a = end?
+    if broken is .Some(what) { fail Failure { of: path.clone(), why: .Wrong(what.clone()) } }
+    a
+}
+
+// ---- one request with its redirects ----
+
+/// How many redirects are followed.
+pub const MOST_REDIRECTS: u64 = 20
+
+/// What an answer with an error status may bring along where the app takes only pieces.
+priv const LARGEST_ERROR: work.ByteSize = work.ByteSize { bytes: 1048576 }
+
+/// A request on its way from address to address.
+priv struct Trip {
+    url: std.url.Url
+    method: str
+    headers: Vec<(str, str)>
+    parts: Vec<Part>
+    /// Its body comes from the app, piece by piece.
+    more: bool
+    /// How many redirects it followed.
+    hops: u64 = 0
+    /// When its time is over.
+    until: Option<f64>
+}
+
+priv fn Trip.failed(t: Trip, move why: Why) -> Failure { Failure { of: t.url.host.clone(), why: move why } }
+
+priv fn now_ms() -> f64 { std.perf.now_ns().to_f64() / 1.0e6 }
+
+/// Checks a request and gets it ready.
+priv fn prepare(r: Request, more: bool) -> Trip needs { Net } fails { Failure } {
+    let url = web_address(r.url)?
+    if url.scheme != "http" && url.scheme != "https" { fail Failure { of: url.host, why: .Wrong("A request goes to http:// or https://") } }
+    let (parts, kind) = if more { (Vec.new<Part>(), Option<str>.None) } else { r.body.parts("blood-native-${std.text.to_hex(Net.random(12))}") }
+    let t = Trip {
+        url: move url, method: r.method.clone(), headers: [], parts: move parts, more,
+        until: if r.limit > 0.0 { .Some(now_ms() + r.limit) } else { .None },
+    }
+    if !is_token(r.method) { fail t.failed(.Wrong("${std.text.fmt_quoted(r.method)} is not a method")) }
+    for h in r.headers {
+        if !is_token(h.0) { fail t.failed(.Wrong("${std.text.fmt_quoted(h.0)} is not the name of a header")) }
+        if !is_header_value(h.1) { fail t.failed(.Wrong("The header ${h.0} has a line break or another control character in it")) }
+        // Its mark is known only here, and without it no server can read the form.
+        if r.body is .Multipart(_) && std.text.eq_ignore_ascii_case(h.0, "content-type") { continue }
+        t.headers.push((h.0.clone(), h.1.trim()))
+    }
+    if kind is .Some(kind) && find_header(t.headers, "content-type").is_none() { t.headers.push(("Content-Type", kind.clone())) }
+    if t.url.userinfo != "" && find_header(t.headers, "authorization").is_none() {
+        let who = ""
+        std.url.decode_component(t.url.username(), mut who) ?? ()
+        let secret = ""
+        std.url.decode_component(t.url.password(), mut secret) ?? ()
+        t.headers.push(("Authorization", "Basic ${std.enc.base64_str("$who:$secret", .Standard)}"))
+    }
+    if r.cache == .Reload && find_header(t.headers, "cache-control").is_none() {
+        t.headers.push(("Cache-Control", "no-cache"))
+        t.headers.push(("Pragma", "no-cache"))
+    }
+    if find_header(t.headers, "user-agent").is_none() { t.headers.push(("User-Agent", "blood-native/0.1")) }
+    t
+}
+
+/// Sends a request, follows its redirects, and takes the answer. `pieces`: whether `take` gets the bytes
+/// of a good answer. Otherwise they are kept.
+priv fn drive(
+    r: Request, more: bool, produce: () -> Option<Vec<u8>>, tell: (Progress) -> (),
+    pieces: bool, take: (Answer, Vec<u8>) -> bool,
+) -> Answer needs { Net } fails { Failure } {
+    if r.url.len() > 5 && std.text.eq_ignore_ascii_case(r.url[0..5], "data:") {
+        let a = read_data_url(r.url)?
+        if pieces { 
+            let body = std.mem.replace(mut a.body, [])
+            let _ = take(a, body)
+        }
+        return a
+    }
+    if r.cache == .OnlyCached { fail Failure { of: host_of(r.url), why: .NotCached } }
+    let t = prepare(r, more)?
+    while true {
+        let a = one_hop(r, mut t, produce, tell, pieces, take)?
+        if a is .Some(a) { return a.clone() }
+        t.hops += 1
+        if t.hops > MOST_REDIRECTS { fail t.failed(.TooManyRedirects) }
+    }
+    fail t.failed(.TooManyRedirects)
+}
+
+/// Asks the address where the trip is now. `.None` if it was sent on: the trip is at the next then.
+priv fn one_hop(
+    r: Request, mut t: Trip, produce: () -> Option<Vec<u8>>, tell: (Progress) -> (),
+    pieces: bool, take: (Answer, Vec<u8>) -> bool,
+) -> Option<Answer> needs { Net } fails { Failure } {
+    let id = Net.begin(Call {
+        method: t.method.clone(), url: bare(t.url), headers: t.headers.clone(), body: t.parts.clone(), more: t.more,
+        connect_limit: r.connect_limit, proxy: r.proxy.clone(), cookies: r.cookies, unpack: true,
+    })?
+    defer Net.end(id)
+    let head: Option<Answer> = .None
+    let body = std.bytes.Bytes.new()
+    let p = Progress {}
+    let producing = t.more
+    let (written, waiting): (u64, u64) = (0, 0)
+    // Until something is known of the connection, the network itself looks after the time.
+    let quiet = now_ms() + r.connect_limit + r.answer_limit
+    while true {
+        if std.tasks.scope_cancelled() { fail t.failed(.Cancelled) }
+        if producing && waiting < MOST_WAITING {
+            match produce() {
+                .Some(bytes) => {
+                    written += bytes.len()
+                    if !bytes.is_empty() { waiting = Net.write(id, bytes, .Bytes) }
+                }
+                .None => {
+                    producing = false
+                    Net.finish(id, 0, "")
+                }
+            }
+            quiet = now_ms() + r.answer_limit + (if p.sent == 0 { r.connect_limit } else { 0.0 })
+        }
+        let now = now_ms()
+        let end = if head.is_none() { quiet } else { std.f64.INFINITY }
+        if t.until is .Some(u) { end = std.f64.min(end, u) }
+        let ms = if producing && waiting < MOST_WAITING { 0.0 } else if end == std.f64.INFINITY { -1.0 } else { std.f64.max(end - now, 0.0) }
+        match (move Net.next(id, ms)) {
+            .Nothing => {
+                if t.until is .Some(u) && now_ms() >= u { fail t.failed(.TimedOut(.Whole)) }
+                if head.is_none() && now_ms() >= quiet { fail t.failed(.TimedOut(.Answer)) }
+            }
+            .Reached => quiet = now_ms() + r.answer_limit
+            .Sent { bytes, of } => {
+                quiet = now_ms() + r.answer_limit
+                waiting = if t.more { written.saturating_sub(bytes) } else { 0 }
+                p.sent = bytes
+                p.to_send = of
+                tell(p)
+            }
+            .Head { status, headers } => {
+                let a = Answer { status, url: t.url.text.clone(), redirected: t.hops > 0, headers: headers.clone() }
+                if goes_on(status) && r.redirects != .ByHand && a.header("location") is .Some(to) {
+                    let next = t.url.resolve(to) catch { std.Malformed { .. } => fail t.failed(.Protocol("a redirect to nowhere")) }
+                    if r.redirects == .Refuse { fail t.failed(.Redirected(next.text)) }
+                    t.turn(status, move next)?
+                    return .None
+                }
+                p.size = a.size()
+                if a.is_ok() == false && producing {
+                    // It has no use for the rest.
+                    producing = false
+                }
+                if !pieces && p.size is .Some(n) && n > r.most.bytes && t.method != "HEAD" { fail t.failed(.TooLarge(r.most)) }
+                head = .Some(move a)
+            }
+            .Data(bytes) => {
+                let .Some(a) = head else { fail t.failed(.Protocol("a body without a head")) }
+                p.got += bytes.len()
+                if pieces && a.is_ok() {
+                    if !take(a, bytes) { return .Some(a.clone()) }
+                } else {
+                    body.push_bytes(bytes)
+                    let most = if pieces { LARGEST_ERROR } else { r.most }
+                    if body.len() > most.bytes {
+                        if !pieces { fail t.failed(.TooLarge(most)) }
+                        // The beginning of an error says enough.
+                        body.truncate(most.bytes)
+                        return .Some(Answer { body: body.into_vec(), ..a.clone() })
+                    }
+                }
+                tell(p)
+            }
+            .End => {
+                let .Some(a) = head else { fail t.failed(.Dropped("")) }
+                return .Some(Answer { body: body.into_vec(), ..a.clone() })
+            }
+            .Failed(why) => fail t.failed(why.clone())
+            _ => fail t.failed(.Protocol("a message without a WebSocket"))
+        }
+    }
+    .None
+}
+
+/// Whether an answer with this status sends the request on.
+priv fn goes_on(status: u16) -> bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
+
+/// Sends the trip on, as browsers do: what must not reach another origin stays behind, and after most
+/// redirects a `POST` becomes a `GET`.
+priv fn Trip.turn(mut t: Trip, status: u16, move next: std.url.Url) fails { Failure } {
+    if next.scheme != "http" && next.scheme != "https" { fail t.failed(.Redirected(next.text)) }
+    let to_get = (status == 303 && t.method != "GET" && t.method != "HEAD") || (status < 303 && t.method == "POST")
+    if to_get {
+        t.method = "GET"
+        t.parts = []
+        t.more = false
+    } else if t.more {
+        fail t.failed(.Wrong("A redirect wants the body again, which was made piece by piece"))
+    }
+    let away = next.origin() != t.url.origin()
+    let old = std.mem.replace(mut t.headers, [])
+    for h in old {
+        let name = std.text.lower(h.0)
+        if away && (name == "authorization" || name == "cookie" || name == "proxy-authorization") { continue }
+        if to_get && (name.starts_with("content-") || name == "transfer-encoding") { continue }
+        t.headers.push(h.clone())
+    }
+    // `#part` goes along unless the redirect has its own.
+    if next.fragment.is_none() && t.url.fragment is .Some(f) {
+        next.text.push("#$f")
+        next.fragment = .Some(f.clone())
+    }
+    t.url = move next
+}

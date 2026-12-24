@@ -1,0 +1,152 @@
+// Ported from nsh crates/nsh-cli/src/init.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace blood_native
+
+/// The text of one of the plan's files.
+priv fn text_of(p: Plan, path: str) -> str {
+    for f in p.files { if f.path == path { return f.text.clone() } }
+    ""
+}
+
+priv fn problem_of(r: Result<Plan, Problem>) -> str { match r { .Ok(_) => "no problem", .Err(p) => p.message.clone() } }
+
+test "the counter has everything an app needs" {
+    provide { std.sys.MemFs } {
+        let p = plan_app(NewApp { folder: "/work/my-counter" }, .None)?
+        let paths = p.files.map { f => f.path.clone() }
+        assert paths == ["package.blood", "main.blood", "main_tests.blood", "app.toml", "assets/icon.svg", "README.md", ".gitignore", ".gitattributes"]
+        assert p.folder == "/work/my-counter"
+        let m = read_manifest(text_of(p, "package.blood"))?
+        assert m.name == "my-counter"
+        assert m.entry == "my_counter.main"
+        assert m.toolchain == TOOLCHAIN
+        assert m.dependency("desktop") == .Some(Dependency {
+            name: "desktop", source: .Git(GitSource { url: REPOSITORY, branch: "main", path: "desktop" }), allow_ffi: true,
+        })
+        assert m.dependency("style") == .Some(Dependency { name: "style", source: .Git(GitSource { url: REPOSITORY, branch: "main", path: "packages/style" }) })
+        assert (m.dependency("rig") ?? Dependency { name: "" }).for_tests
+        let app = bundler.read_app(text_of(p, "app.toml"))?
+        assert app.warnings.is_empty()
+        assert app.app.name == "my-counter"
+        assert app.app.id == "com.example.mycounter"
+        assert app.app.version == "1.0.0"
+        app.app.check()?
+        assert text_of(p, "main.blood").contains("namespace my_counter\n")
+    }
+}
+
+test "no text keeps a mark of the template" {
+    provide { std.sys.MemFs } {
+        for t in [Template.Counter, Template.App] {
+            let p = plan_app(NewApp { folder: "/work/x", name: "My App", template: t }, .None)?
+            for f in p.files { assert !f.text.contains("__") }
+            assert text_of(p, "README.md").starts_with("# My App\n")
+            for package in t.packages() { assert text_of(p, "package.blood").contains("name: \"$package\"") }
+        }
+    }
+}
+
+test "an app from a checkout says what Blood needs for it" {
+    provide { std.sys.MemFs } {
+        let p = plan_app(NewApp { folder: "/work/x" }, .Some(GitSource { url: "file:///r", rev: "abc", path: "ui" }))?
+        assert text_of(p, "README.md").contains("BLOOD_PKG_ALLOW_LOCAL=1")
+        assert read_manifest(text_of(p, "package.blood"))?.dependency("icons") == .None
+        assert text_of(p, "package.blood").contains("{ url: \"file:///r\", rev: \"abc\", path: \"ui/packages/style\" }")
+        assert !text_of(plan_app(NewApp { folder: "/work/x" }, .None)?, "README.md").contains("BLOOD_PKG")
+    }
+}
+
+test "the icon of a template can go into a package" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/x/assets")?
+        std.sys.Fs.write("/work/x/assets/icon.svg", std.bytes.of_str(ICON))?
+        let app = bundler.read_app("name = \"X\"\nicon = \"assets/icon.svg\"")?
+        for os in [bundler.Os.Linux, bundler.Os.Macos, bundler.Os.Windows] { assert bundler.load_icon(app.app, os, "/work/x")?.is_some() }
+    }
+}
+
+test "names become packages and stay readable" {
+    let cases: Vec<(str, str, str)> = [
+        ("My App", "x", "my-app"), ("你好", "Greeter", "greeter"), ("你好", "世界", "app"), ("123 APP / demo", "x", "app-123-app-demo"),
+        ("native", "x", "native-app"), ("  -- A__b", "x", "a-b"), ("Orders 2", "x", "orders-2"),
+    ]
+    for (name, folder, want) in cases { assert package_name(name, folder) == want }
+}
+
+test "a name with signs of its own still makes valid files" {
+    provide { std.sys.MemFs } {
+        let p = plan_app(NewApp { folder: "/work/price", name: "$5 & more's" }, .None)?
+        assert text_of(p, "main.blood").contains("const TITLE: str = \"$$5 & more's\"")
+        assert bundler.read_app(text_of(p, "app.toml"))?.app.name == "$5 & more's"
+        assert read_manifest(text_of(p, "package.blood"))?.name == "app-5-more-s"
+    }
+}
+
+test "what cannot be a name or an id is refused" {
+    provide { std.sys.MemFs } {
+        for name in ["a\"b\nc", "a/b", ".."] {
+            assert problem_of(try plan_app(NewApp { folder: "/work/x", name: name.clone() }, .None)).starts_with("an app cannot be called")
+        }
+        assert problem_of(try plan_app(NewApp { folder: "/work/x", id: "orders" }, .None)).starts_with("\"orders\" is no id")
+        assert plan_app(NewApp { folder: "/work/x", id: "com.acme.orders" }, .None)?.names.id == "com.acme.orders"
+    }
+}
+
+test "files that are there are neither replaced nor joined" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/work/used")?
+        std.sys.Fs.write("/work/used/main.blood", std.bytes.of_str("mine"))?
+        assert problem_of(try plan_app(NewApp { folder: "/work/used" }, .None)) == "/work/used/main.blood already exists: make the app in a new folder"
+        assert (try create_app(Voice {}, NewApp { folder: "/work/used" })) is .Err(_)
+        assert std.sys.Fs.read_text("/work/used/main.blood")? == "mine"
+        assert !exists("/work/used/package.blood")
+        // A repository that has only a readme takes an app, and keeps it.
+        std.sys.Fs.make_dir_all("/work/fresh")?
+        std.sys.Fs.write("/work/fresh/README.md", std.bytes.of_str("ours"))?
+        assert create_app(Voice {}, NewApp { folder: "/work/fresh" })? == "/work/fresh"
+        assert std.sys.Fs.read_text("/work/fresh/README.md")? == "ours"
+        assert exists("/work/fresh/assets/icon.svg")
+        assert find_project("/work/fresh/assets")?.manifest.entry == "fresh.main"
+    }
+}
+
+test "an app in blood-native's own workspace uses its packages by name" {
+    provide { std.sys.MemFs } {
+        for (path, text) in [("workspace.blood", "Workspace { members: [\"native\", \"desktop\", \"examples/*\"] }"), ("native/package.blood", "Package { name: \"native\" }"), ("desktop/package.blood", "Package { name: \"desktop\" }")] {
+            write_text("/repo/$path", text)?
+        }
+        let m = read_manifest(text_of(plan_app(NewApp { folder: "/repo/examples/notes" }, .None)?, "package.blood"))?
+        assert m.toolchain == ""
+        assert m.dependency("style") == .Some(Dependency { name: "style" })
+        assert problem_of(try plan_app(NewApp { folder: "/repo/notes" }, .None)).starts_with("/repo/notes is inside the workspace /repo, which does not list it")
+        // Another workspace has none of them: they come from the repository.
+        write_text("/mine/workspace.blood", "Workspace { members: [\"apps/*\"] }")?
+        let m = read_manifest(text_of(plan_app(NewApp { folder: "/mine/apps/notes", tag: "v1.0.0" }, .None)?, "package.blood"))?
+        assert m.toolchain == ""
+        assert m.dependency("native") == .Some(Dependency { name: "native", source: .Git(GitSource { url: REPOSITORY, tag: "v1.0.0", path: "native" }) })
+    }
+}
+
+test "a checkout has to be one, and gives its last commit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("checkout")?
+        defer { dir.close_quiet() }
+        let at = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$at/repo")?
+        match (try create_app(Voice {}, NewApp { folder: "$at/app", checkout: "$at/repo" })) {
+            .Ok(_) => assert false,
+            .Err(p) => assert p.message == "--source: $at/repo is not a checkout of blood-native",
+        }
+        assert !exists("$at/app")
+        for path in ["workspace.blood", "native/package.blood", "desktop/package.blood"] { write_text("$at/repo/$path", "")? }
+        assert (try checkout_source(Voice {}, "$at/repo")) is .Err(_)
+        let steps: Vec<Vec<str>> = [["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"]]
+        for args in steps {
+            let done = std.sys.Process.run_status(call("git", args, "$at/repo"))?
+            assert succeeded(done.status)
+        }
+        let g = checkout_source(Voice {}, "$at/repo")?
+        assert g.url == "file://$at/repo"
+        assert g.rev.len() == 40
+        assert g.path == ""
+    }
+}

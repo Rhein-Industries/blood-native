@@ -1,0 +1,237 @@
+// Ported from nsh crates/nsh-cli/src/ui.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What the tool prints: one line per step, and the output of other programs only when they fail. All of it
+/// goes to standard error, so that standard output carries nothing but a command's result.
+///
+/// `✓` is a step that finished, `→` where to go next, `•` something that happened, and `warn` and `error`
+/// are problems.
+namespace blood_native
+
+/// Why a command stops. An empty message means that the reason is on screen already.
+@derive(Eq, Show)
+pub struct Problem { pub message: str, pub code: u8 = 1 }
+
+/// Which terminal the tool talks to, and how much it says.
+@derive(Copy, Eq, Show)
+pub struct Voice {
+    pub color: bool = false
+    /// The terminal's width; 0 when standard error is no terminal, which also turns spinners off.
+    pub columns: u64 = 0
+    /// Shows what other programs print as it comes, and the commands themselves.
+    pub verbose: bool = false
+}
+
+/// Looks at standard error. `NO_COLOR` turns colors off, as on <https://no-color.org>.
+pub fn Voice.detect(verbose: bool) -> Voice needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+    if !std.sys.Stdio.is_tty(2) { return Voice { verbose } }
+    let plain = (std.sys.Env.var("NO_COLOR") ?? "") != "" || (std.sys.Env.var("TERM") ?? "") == "dumb"
+    Voice { color: !plain, columns: stderr_columns(), verbose }
+}
+
+priv fn stderr_columns() -> u64 needs { std.sys.Tty } {
+    // The descriptor is only lent for the question: standard error stays open.
+    let fd = std.os.from_raw(2)
+    let size = try std.sys.Tty.winsize(fd)
+    let _ = std.os.into_raw(move fd)
+    match size {
+        .Ok(s) => if s.cols > 20 { s.cols.to_u64() } else { 80 },
+        .Err(_) => 80,
+    }
+}
+
+const DIM: str = "2"
+const RED: str = "31"
+const GREEN: str = "32"
+const YELLOW: str = "33"
+const CYAN: str = "36"
+
+pub fn Voice.paint(v: Voice, code: str, text: str) -> str {
+    if v.color { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() }
+}
+
+/// Secondary text, such as times and sizes.
+pub fn Voice.dim(v: Voice, text: str) -> str { v.paint(DIM, text) }
+
+/// `✓ message`: a step has finished.
+pub fn Voice.done(v: Voice, message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${v.paint(GREEN, "✓")} ${sentence(message)}")
+}
+
+/// `→ message`: what to do or where to look next.
+pub fn Voice.note(v: Voice, message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${v.paint(CYAN, "→")} $message")
+}
+
+/// `• message`: something that happened while a command runs on.
+pub fn Voice.event(v: Voice, message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${v.paint(CYAN, "•")} $message")
+}
+
+/// More about the line above.
+pub fn Voice.detail(v: Voice, message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("  ${v.dim(message)}")
+}
+
+/// A line of the command's result, on standard output.
+priv fn print_line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+pub fn Voice.warn(v: Voice, message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(wrap(v.paint(YELLOW, "warn"), message, v.room(4)))
+}
+
+pub fn Voice.error(v: Voice, message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(wrap(v.paint(RED, "error"), message, v.room(5)))
+}
+
+/// Something only a verbose run shows.
+pub fn Voice.debug(v: Voice, message: str) needs { std.sys.Stdio } {
+    if v.verbose { std.sys.Stdio.eprintln(v.dim(message)) }
+}
+
+/// The columns left after a tag of this width and a space, or 0 where lines have no end.
+priv fn Voice.room(v: Voice, tag: u64) -> u64 {
+    if v.columns == 0 { 0 } else { std.num.max<u64>(v.columns.saturating_sub(tag + 1), 20) }
+}
+
+/// `tag message`, broken at spaces into lines of `room` columns that start under the first word. The
+/// message's own line breaks stay, and a word longer than a line, such as a path, stays whole.
+priv fn wrap(tag: str, message: str, room: u64) -> str {
+    let margin = " ".repeat(columns_of(tag) + 1)
+    let out = "$tag "
+    let first = true
+    for line in message.lines() {
+        if !first { out.push("\n$margin") }
+        first = false
+        let at: u64 = 0
+        let start = true
+        for word in line.split(" ") {
+            let w = columns_of(word)
+            if !start {
+                if room > 0 && at + 1 + w > room && w <= room {
+                    out.push("\n$margin")
+                    at = 0
+                } else {
+                    out.push(" ")
+                    at += 1
+                }
+            }
+            start = false
+            out.push(word)
+            at += w
+        }
+    }
+    out
+}
+
+/// `text` without its escape sequences for colors and links.
+priv fn strip_ansi(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != 27 {
+            out.push(bytes[i])
+            i += 1
+            continue
+        }
+        let kind: u8 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 }
+        i += 2
+        if kind == '[' {
+            // Parameters, then one byte from `@` to `~`.
+            while i < bytes.len() && !(bytes[i] >= '@' && bytes[i] <= '~') { i += 1 }
+            i += 1
+        } else if kind == ']' {
+            // Up to a bell, or an escape with a backslash.
+            while i < bytes.len() && bytes[i] != 7 && bytes[i] != 27 { i += 1 }
+            i += if i < bytes.len() && bytes[i] == 27 { 2 } else { 1 }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn columns_of(text: str) -> u64 { strip_ansi(text).str_width() }
+
+/// The text with a capital first letter, as a line starts. One that starts with a path, code or a number
+/// stays as it is.
+priv fn sentence(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    if b.is_empty() || !std.text.is_ascii_lower(b[0]) { return text.clone() }
+    let first = text[0..1].clone()
+    "${first.ascii_upper_str()}${text[1..]}"
+}
+
+/// A size as people read it: `500 B`, `3.2 KB`, `1.4 MB`.
+pub fn size_text(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    let (unit, name): (u64, str) = if n < 1024 * 1024 { (1024, "KB") } else { (1024 * 1024, "MB") }
+    let tenths = (n * 10 + unit / 2) / unit
+    "${tenths / 10}.${tenths % 10} $name"
+}
+
+/// A time as people read it: `21ms`, `5.0s`, `1m 3s`.
+pub fn time_text(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    if ms < 60_000 {
+        let tenths = ms / 100
+        return "${tenths / 10}.${tenths % 10}s"
+    }
+    "${ms / 60_000}m ${ms % 60_000 / 1000}s"
+}
+
+/// A path as the user would write it: relative when it is inside the current folder.
+pub fn short_path(path: str) -> str needs { std.sys.Fs } {
+    let here = std.sys.Fs.resolve(".") ?? ""
+    let full = std.sys.Fs.resolve(path) ?? path.clone()
+    if here.is_empty() || here == "/" { return path.clone() }
+    if full == here { return "." }
+    let prefix = "$here/"
+    if full.starts_with(prefix) { full[prefix.len()..].clone() } else { path.clone() }
+}
+
+/// One answer of [[Voice.choose]]: its name, and what it means.
+pub struct Choice { pub name: str, pub about: str }
+
+/// Whether there is someone to ask: a terminal to type in and one to read from.
+priv fn interactive() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
+}
+
+/// Asks for one of `choices` by its number or name and returns its index. Enter, and the end of the input,
+/// choose the first; anything else asks again.
+pub fn Voice.choose(v: Voice, question: str, choices: Vec<Choice>) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let widest: u64 = 0
+    for c in choices { widest = std.num.max<u64>(widest, c.name.str_width()) }
+    std.sys.Stdio.eprintln("${v.paint(CYAN, "?")} $question")
+    for i in 0..choices.len() {
+        let pad = " ".repeat(widest - choices[i].name.str_width())
+        std.sys.Stdio.eprintln("  ${v.dim("${i + 1}.")} ${choices[i].name}$pad  ${v.dim(choices[i].about)}")
+    }
+    loop {
+        std.sys.Stdio.write_err_bytes("${v.paint(CYAN, "?")} ${v.dim("1-${choices.len()}, or Enter for ${choices[0].name}: ")}")?
+        let .Some(line) = read_line()? else {
+            std.sys.Stdio.eprintln("")
+            return 0
+        }
+        let answer = line.trim()
+        if answer.is_empty() { return 0 }
+        if picked(choices, answer) is .Some(i) { return i }
+        v.warn("\"$answer\" is none of them")
+    }
+}
+
+priv fn picked(choices: Vec<Choice>, answer: str) -> Option<u64> {
+    let n = std.text.parse_u64(answer) ?? 0
+    if n >= 1 && n <= choices.len() { return .Some(n - 1) }
+    choices.find_index { c => c.name.lower() == answer.lower() }
+}
+
+/// The next line of standard input without its end, or nothing after the last one.
+priv fn read_line() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        // One byte at a time: what follows the line belongs to whoever reads next.
+        let before = line.len()
+        let got = std.sys.Stdio.read_in_max(mut line, 1)?
+        if got == 0 { return if before == 0 { .None } else { .Some(line.to_str() ?? "") } }
+        if line.view_range(before, before + 1) == b"\n" { return .Some((line.to_str() ?? "").trim()) }
+    }
+}

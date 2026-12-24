@@ -1,0 +1,197 @@
+// Ported from nsh crates/nsh-cli/src/{main,nshm}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// `blood-native add`, `remove` and `update`: the packages an app uses. Blood's own `pkg` command edits
+/// `package.blood` and `package.lock`; this finds blood-native's packages by name.
+namespace blood_native
+
+/// A package of blood-native.
+@derive(Eq, Show)
+priv struct Component {
+    name: str
+    /// Its folder in the repository.
+    folder: str
+    /// What it is for, in a sentence.
+    about: str
+    /// It calls C, which an app that uses it has to allow.
+    calls_c: bool = false
+}
+
+/// `add`: without a name, lists what there is.
+pub fn add_packages(v: Voice, o: AddOptions) -> u8 needs { Shell } fails { Problem } {
+    let p = open_project(v, o.app)?
+    let named = o.packages.filter { n => !is_address(n) }
+    let state = o.tag is .Some(_) || o.branch is .Some(_) || o.rev is .Some(_) || o.path is .Some(_)
+    if state && !named.is_empty() {
+        fail Problem {
+            message: "--tag, --branch, --rev and --path are for the address of a repository; ${named[0]} comes from where the app has the others of blood-native",
+            code: 2,
+        }
+    }
+    let origin = origin_of(p)
+    let known: Vec<Component> = if o.packages.is_empty() || !named.is_empty() { p.components(v, origin)? } else { [] }
+    if o.packages.is_empty() {
+        list_components(v, p, known)
+        return 0
+    }
+    // All of them are looked up before the first is added.
+    let calls: Vec<(str, Vec<str>)> = []
+    for wanted in o.packages {
+        if is_address(wanted) { calls.push((wanted.clone(), address_arguments(wanted, o))); continue }
+        if p.manifest.dependency(wanted) is .Some(_) { v.note("${p.app.name} uses $wanted already"); continue }
+        let .Some(c) = known.find { k => k.name == wanted } else {
+            let close = known.filter({ k => k.name.contains(wanted) || wanted.contains(k.name) }).map { k => k.name.clone() }
+            let hint = if close.is_empty() { "." } else { ". Did you mean ${std.text.join(close, " or ")}?" }
+            fail Problem { message: "blood-native has no package $wanted$hint `blood-native add` lists them; one from elsewhere needs its address" }
+        }
+        calls.push((c.name.clone(), component_arguments(p, c, origin, o.for_tests)))
+    }
+    for (name, args) in calls {
+        let _ = v.must_run("adding $name", p.package_command(args)?, "could not add $name")?
+        v.done("added $name")
+    }
+    0
+}
+
+/// `remove`.
+pub fn remove_packages(v: Voice, o: RemoveOptions) -> u8 needs { Shell } fails { Problem } {
+    let p = open_project(v, o.app)?
+    if o.packages.is_empty() { fail Problem { message: "name the packages to remove", code: 2 } }
+    for name in o.packages {
+        if p.manifest.dependency(name) is .None {
+            let used = std.text.join(p.manifest.deps.map { d => d.name.clone() }, ", ")
+            fail Problem { message: "${p.app.name} does not use $name: its packages are $used" }
+        }
+    }
+    for name in o.packages {
+        let _ = v.must_run("removing $name", p.package_command(["pkg", "remove", name.clone()])?, "could not remove $name")?
+        v.done("removed $name")
+    }
+    0
+}
+
+/// `update`.
+pub fn update_packages(v: Voice, o: UpdateOptions) -> u8 needs { Shell } fails { Problem } {
+    let p = open_project(v, o.app)?
+    let args: Vec<str> = ["pkg", "update"]
+    for name in o.packages { args.push(name.clone()) }
+    let _ = v.must_run("updating packages", p.package_command(args)?, "could not update the packages")?
+    v.done(if o.packages.is_empty() { "the packages are up to date" } else { "${std.text.join(o.packages, ", ")}: up to date" })
+    0
+}
+
+/// A call of Blood that changes the app's own `package.blood`.
+pub fn Project.package_command(p: Project, args: Vec<str>) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let c = p.blood(args)?
+    c.cwd = p.folder.clone()
+    // An address on this machine that is only being added is not in the file yet.
+    if args.any({ a => a.starts_with("file://") }) { with_variable(mut c, "BLOOD_PKG_ALLOW_LOCAL", "1") }
+    c
+}
+
+/// Whether the text says where a package is, and not what it is called.
+priv fn is_address(text: str) -> bool { text.contains("/") || text.contains(":") }
+
+priv fn address_arguments(address: str, o: AddOptions) -> Vec<str> {
+    let url = if after(address, "github:") is .Some(rest) { "https://github.com/$rest" } else { address.clone() }
+    let args: Vec<str> = ["pkg", "add", move url]
+    for (name, value) in [("--tag", text_or(o.tag)), ("--branch", text_or(o.branch)), ("--rev", text_or(o.rev)), ("--path", text_or(o.path))] {
+        if !value.is_empty() { args.push(name.clone()); args.push(value.clone()) }
+    }
+    if o.allow_ffi { args.push("--allow-ffi") }
+    if o.for_tests { args.push("--test") }
+    args
+}
+
+priv fn component_arguments(p: Project, c: Component, origin: Origin, for_tests: bool) -> Vec<str> {
+    let args: Vec<str> = ["pkg", "add"]
+    match origin {
+        .Workspace => args.push(std.path.relative(p.folder, "${p.root}/${c.folder}"))
+        .Git(g) => {
+            let path = if g.path.is_empty() { c.folder.clone() } else { "${g.path}/${c.folder}" }
+            args.push(g.url.clone())
+            for (name, value) in [("--name", c.name.clone()), ("--path", path), ("--rev", g.rev.clone()), ("--tag", g.tag.clone()), ("--branch", g.branch.clone())] {
+                if !value.is_empty() { args.push(name.clone()); args.push(value.clone()) }
+            }
+        }
+    }
+    if c.calls_c { args.push("--allow-ffi") }
+    if for_tests { args.push("--test") }
+    args
+}
+
+/// Where the app has `native` from, and so where the others come from: one app does not mix two states of
+/// blood-native.
+priv fn origin_of(p: Project) -> Origin {
+    for name in ["native", "desktop", "base", "style"] {
+        let .Some(d) = p.manifest.dependency(name) else { continue }
+        match d.source {
+            .Member => return .Workspace
+            .Git(g) => {
+                let g = g.clone()
+                let own = folder_of(name)
+                g.path = if g.path == own { "" } else { before(g.path, "/$own") ?? "" }
+                return .Git(g)
+            }
+            _ => {}
+        }
+    }
+    .Git(GitSource { url: REPOSITORY.clone(), branch: "main" })
+}
+
+/// The packages of blood-native in the state that the app uses.
+pub fn Project.components(p: Project, v: Voice, origin: Origin) -> Vec<Component> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let .Git(g) = origin else { return read_components(p.root) }
+    let folder = "${p.output()}/.blood-native"
+    let _ = std.sys.Fs.remove_tree(folder) ?? ()
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => fail Problem { message: "cannot write $folder: $kind" } }
+    let state = if !g.rev.is_empty() { g.rev.clone() } else if !g.tag.is_empty() { "refs/tags/${g.tag}" } else { g.branch.clone() }
+    let wanted = if state.is_empty() { "HEAD" } else { move state }
+    let steps: Vec<Vec<str>> = [
+        ["init", "-q"], ["fetch", "-q", "--depth", "1", g.url.clone(), move wanted], ["checkout", "-q", "FETCH_HEAD"],
+    ]
+    let read = try {
+        for args in steps { let _ = v.must_run("looking up the packages of blood-native", call("git", args, folder), "cannot fetch ${g.url}")? }
+        read_components(if g.path.is_empty() { folder.clone() } else { "$folder/${g.path}" })
+    }
+    let _ = std.sys.Fs.remove_tree(folder) ?? ()
+    read?
+}
+
+/// The packages in a checkout of blood-native, by name.
+priv fn read_components(root: str) -> Vec<Component> needs { std.sys.Fs } {
+    let folders: Vec<str> = ["native", "desktop", "base"]
+    for e in std.sys.Fs.list("$root/packages") ?? [] { folders.push("packages/${e.name}") }
+    let out: Vec<Component> = []
+    for folder in folders {
+        let .Ok(text) = try read_file("$root/$folder/package.blood") else { continue }
+        let .Ok(m) = try read_manifest(text) else { continue }
+        // A program, such as this tool, is nothing to use in another.
+        if !m.entry.is_empty() { continue }
+        out.push(Component { name: m.name.clone(), folder: folder.clone(), about: summary_of(text, m.name), calls_c: m.calls_c })
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// The first sentence of the comment at the top of `package.blood`, without the package's name before it.
+priv fn summary_of(text: str, name: str) -> str {
+    let all = ""
+    for line in text.lines() {
+        let .Some(said) = after(line, "///") else { break }
+        if !all.is_empty() { all.push(" ") }
+        all.push(said.trim())
+    }
+    if after(all, "`$name`: ") is .Some(rest) { all = move rest }
+    if (try all.find(". ")) is .Ok(end) { all = all[..end].clone() }
+    if before(all, ".") is .Some(whole) { all = move whole }
+    all
+}
+
+priv fn list_components(v: Voice, p: Project, known: Vec<Component>) needs { std.sys.Stdio } {
+    let widest: u64 = 0
+    for c in known { widest = std.num.max<u64>(widest, c.name.len()) }
+    for c in known {
+        let mark = if p.manifest.dependency(c.name) is .Some(_) { "✓" } else { " " }
+        print_line("$mark ${c.name}${" ".repeat(widest - c.name.len())}  ${c.about}")
+    }
+    v.note("✓ marks those that ${p.app.name} uses. blood-native add NAME adds another")
+}

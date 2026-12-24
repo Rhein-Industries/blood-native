@@ -1,0 +1,99 @@
+// Ported from nsh crates/nsh-cli/src/check.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// `blood-native check`: everything that can be known to be wrong without building the app.
+namespace blood_native
+
+/// Something `check` found.
+@derive(Eq, Show)
+pub struct Finding {
+    pub severity: Severity
+    /// What found it: `blood` for the compiler, `app` for `app.toml` and the files it names.
+    pub source: str
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    /// The app does not build, or cannot be packaged.
+    Error
+    /// It builds, but not as it says.
+    Warning
+}
+
+/// Checks the app, reports what is wrong and returns the code to end with: 1 for an error.
+pub fn check_app(v: Voice, o: CheckOptions) -> u8 needs { Shell, std.sys.Clock } fails { Problem } {
+    let p = find_project(o.app)?
+    let start = std.sys.Clock.now()
+    let findings = check_files(p)
+    let out = p.run_blood(v, "checking ${p.app.name}", ["--json", "check", p.member()], .Apart)?
+    let said = if succeeded(out.status) { [] } else { read_diagnostics(out.stdout) }
+    if !succeeded(out.status) && said.is_empty() { said.push("${out.stdout}${out.stderr}".trim()) }
+    for message in said { findings.push(Finding { severity: .Error, source: "blood", message: message.clone() }) }
+    let errors = findings.count { f => f.severity == .Error }
+    if o.format == .Json {
+        print_line(findings_json(findings))
+        return if errors > 0 { 1 } else { 0 }
+    }
+    for f in findings { if f.severity == .Warning { v.warn(f.message) } else { v.error(f.message) } }
+    if errors > 0 { return 1 }
+    v.done("${p.app.name} has no errors${v.dim(" (${time_text((std.sys.Clock.now() - start) / 1_000_000)})")}")
+    0
+}
+
+/// What is wrong with `app.toml` and the files it names, on every system the app may be packaged for.
+priv fn check_files(p: Project) -> Vec<Finding> needs { std.sys.Fs } {
+    let out: Vec<Finding> = []
+    for w in p.warnings { out.push(Finding { severity: .Warning, source: "app", message: w.clone() }) }
+    if !exists("${p.folder}/app.toml") {
+        out.push(Finding { severity: .Warning, source: "app", message: "there is no app.toml: the app has no name, icon or id of its own in its packages" })
+        return out
+    }
+    let wrong = try { p.app.check()? }
+    if wrong is .Err(bundler.Problem { message }) { out.push(Finding { severity: .Error, source: "app", message: "app.toml: $message" }) }
+    if p.app.is_placeholder() {
+        out.push(Finding { severity: .Warning, source: "app", message: "app.toml: ${p.app.id} is an example. Give the app an id below a domain of yours before you give it away, and keep it from then on" })
+    }
+    for os in [bundler.Os.Linux, bundler.Os.Macos, bundler.Os.Windows] {
+        let there = try { let _ = bundler.load_icon(p.app, os, p.folder)?; let _ = bundler.load_assets(p.app, os, p.folder)? }
+        if there is .Err(bundler.Problem { message }) {
+            // The same file is missing on each of them.
+            let text = "app.toml: $message"
+            if !out.any({ f => f.message == text }) { out.push(Finding { severity: .Error, source: "app", message: move text }) }
+        }
+    }
+    out
+}
+
+/// The errors in a report of `blood --json`, each with its place in the source.
+priv fn read_diagnostics(report: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(v) = try std.json.Value.parse(report) else {
+        if !report.trim().is_empty() { out.push(report.trim()) }
+        return out
+    }
+    let .Some(list) = v.get_view("diagnostics") else { return out }
+    for i in 0..list.len() {
+        let .Some(one) = list.at_view(i) else { continue }
+        let text = one.as_str() ?? (if one.get_view("message") is .Some(m) { m.as_str() ?? one.encode() } else { one.encode() })
+        if !out.contains(text) { out.push(move text) }
+    }
+    out
+}
+
+priv fn findings_json(findings: Vec<Finding>) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.key("findings")
+        w.array { mut w =>
+            for f in findings {
+                w.object { mut w =>
+                    w.field_str("severity", if f.severity == .Error { "error" } else { "warning" })
+                    w.field_str("source", f.source)
+                    w.field_str("message", f.message)
+                }
+            }
+        }
+        w.field_u64("errors", findings.count { f => f.severity == .Error })
+        w.field_u64("warnings", findings.count { f => f.severity == .Warning })
+    }
+    (move w).finish()
+}

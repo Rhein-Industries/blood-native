@@ -1,0 +1,172 @@
+// Ported from nsh crates/nsh-cli/src/test.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// `blood-native test`: runs the app's tests and reports them, for people or for a CI service.
+namespace blood_native
+
+/// What Blood says of a test it ran.
+@derive(std.Json)
+priv struct Observation { stop: str = "", detail: str = "", stdout: str = "", stderr: str = "" }
+
+/// One test in Blood's report.
+@derive(std.Json)
+priv struct TestEntry { name: str, refusal: str = "", observation: Option<Observation> = .None, cached: bool = false }
+
+/// The part of the report of `blood --json test` that the tool reads.
+@derive(std.Json)
+priv struct TestRun { ok: bool = false, choices: Vec<TestEntry> = [] }
+
+/// How a test went.
+@derive(Copy, Eq, Show)
+priv enum Outcome {
+    Passed
+    Failed
+    /// It does not compile.
+    Refused
+    /// It did not run, because another failed first.
+    Skipped
+}
+
+/// A test with the reason why it failed.
+@derive(Eq, Show)
+priv struct Case { name: str, outcome: Outcome, why: str = "" }
+
+/// Runs the tests and returns the code to end with: 1 when one failed.
+pub fn test_app(v: Voice, o: TestOptions, more: Vec<str>) -> u8 needs { Shell, std.sys.Clock } fails { Problem } {
+    refuse_target("test", o.target)?
+    let p = open_project(v, o.app)?
+    let args = test_arguments(p, o, more)
+    let start = std.sys.Clock.now()
+    let out = p.run_blood(v, "testing ${p.app.name}", args, .Apart)?
+    let took = (std.sys.Clock.now() - start) / 1_000_000
+    if o.reporter == .Json {
+        std.sys.Stdio.write_out(out.stdout) ?? ()
+        if !out.stderr.is_empty() { v.detail(out.stderr.trim_end()) }
+        if o.junit is .None { return exit_code(out.status) }
+    }
+    let cases = read_cases(out.stdout) catch { std.json.Bad { .. } => fail failure("the tests of ${p.app.name} could not run", everything(out)) }
+    if cases.is_empty() && !succeeded(out.status) && !out.stdout.contains("\"choices\"") {
+        fail Problem { message: "the tests of ${p.app.name} could not run\n${std.text.join(read_diagnostics(out.stdout), "\n")}" }
+    }
+    if o.junit is .Some(file) {
+        write_text(absolute(file)?, junit(p.app.name, cases, took))?
+        v.debug("wrote ${short_path(file)}")
+    }
+    if o.reporter == .Json { return exit_code(out.status) }
+    if o.list {
+        for c in cases { print_line(c.name) }
+        return 0
+    }
+    report_cases(v, cases, took, o)
+}
+
+priv fn everything(o: std.sys.Output) -> std.sys.Output {
+    std.sys.Output { status: o.status, stdout: "${o.stdout}${o.stderr}", stderr: "", elapsed_ms: o.elapsed_ms }
+}
+
+priv fn test_arguments(p: Project, o: TestOptions, more: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["--json", "test"]
+    if p.folder != p.root { args.push(p.member()) }
+    for f in o.filter { args.push("-k"); args.push(f.clone()) }
+    if o.only_failed { args.push("--failed") }
+    if o.bail { args.push("--fail-fast") }
+    if o.release { args.push("--release") }
+    if o.list { args.push("--list") }
+    for a in more { args.push(a.clone()) }
+    args
+}
+
+priv fn read_cases(report: str) -> Vec<Case> fails { std.json.Bad } {
+    let run: TestRun = std.json.decode<TestRun>(report)?
+    let out: Vec<Case> = []
+    for c in run.choices {
+        if !c.refusal.is_empty() { out.push(Case { name: c.name.clone(), outcome: .Refused, why: c.refusal.clone() }); continue }
+        let .Some(seen) = c.observation else {
+            // A listed test has none, and neither has one whose last result still holds.
+            out.push(Case { name: c.name.clone(), outcome: if c.cached { .Passed } else { .Skipped } })
+            continue
+        }
+        if seen.stop == "Complete" { out.push(Case { name: c.name.clone(), outcome: .Passed }); continue }
+        let why = seen.detail.trim_end().clone()
+        if !seen.stdout.trim().is_empty() { why.push("\nstandard output:\n${seen.stdout.trim_end()}") }
+        if !seen.stderr.trim().is_empty() { why.push("\nstandard error:\n${seen.stderr.trim_end()}") }
+        if why.is_empty() { why = seen.stop.clone() }
+        out.push(Case { name: c.name.clone(), outcome: .Failed, why: move why })
+    }
+    out
+}
+
+/// Prints what failed and why, then the counts.
+priv fn report_cases(v: Voice, cases: Vec<Case>, took: u64, o: TestOptions) -> u8 needs { std.sys.Stdio } {
+    if cases.is_empty() {
+        if !o.filter.is_empty() { v.error("no test has ${std.text.join(o.filter.map { f => "\"$f\"" }, " or ")} in its name"); return 1 }
+        if o.only_failed { v.done("no test failed last time"); return 0 }
+        v.note("the app has no tests. A file that ends with _tests.blood is the place for them")
+        return 0
+    }
+    // Tests that do not compile often share their reason: say it once.
+    let said: Vec<str> = []
+    for c in cases {
+        if c.outcome != .Failed && c.outcome != .Refused { continue }
+        std.sys.Stdio.eprintln("${v.paint(RED, "✗")} ${c.name}${if c.outcome == .Refused { v.dim(" (does not compile)") } else { "" }}")
+        if said.contains(c.why) { std.sys.Stdio.eprintln("  ${v.dim("for the same reason")}"); continue }
+        for line in c.why.lines() { std.sys.Stdio.eprintln("  $line") }
+        said.push(c.why.clone())
+    }
+    let passed = count_of(cases, .Passed)
+    let bad = count_of(cases, .Failed) + count_of(cases, .Refused)
+    let skipped = count_of(cases, .Skipped)
+    let rest = "${if skipped > 0 { ", $skipped not run" } else { "" }}${v.dim(" (${time_text(took)})")}"
+    if bad > 0 { v.error("$bad of ${tests(cases.len())} failed$rest"); return 1 }
+    v.done("${tests(passed)} passed$rest")
+    0
+}
+
+priv fn count_of(cases: Vec<Case>, outcome: Outcome) -> u64 {
+    let n: u64 = 0
+    for c in cases { if c.outcome == outcome { n += 1 } }
+    n
+}
+
+priv fn tests(n: u64) -> str { if n == 1 { "1 test" } else { "$n tests" } }
+
+/// The report that CI services read. Blood gives no times for single tests.
+priv fn junit(app: str, cases: Vec<Case>, took: u64) -> str {
+    let failed = count_of(cases, .Failed)
+    let errors = count_of(cases, .Refused)
+    let skipped = count_of(cases, .Skipped)
+    let counts = "tests=\"${cases.len()}\" failures=\"$failed\" errors=\"$errors\" skipped=\"$skipped\" time=\"${took / 1000}.${pad3(took % 1000)}\""
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites $counts>\n  <testsuite name=\"${xml_text(app)}\" $counts>\n"
+    for c in cases {
+        out.push("    <testcase classname=\"${xml_text(app)}\" name=\"${xml_text(c.name)}\"")
+        let lines = c.why.lines()
+        let first = if lines.is_empty() { "" } else { lines[0].clone() }
+        match c.outcome {
+            .Passed => out.push("/>\n")
+            .Skipped => out.push(">\n      <skipped/>\n    </testcase>\n")
+            .Failed => out.push(">\n      <failure message=\"${xml_text(first)}\">${xml_text(c.why)}</failure>\n    </testcase>\n")
+            .Refused => out.push(">\n      <error message=\"${xml_text(first)}\">${xml_text(c.why)}</error>\n    </testcase>\n")
+        }
+    }
+    out.push("  </testsuite>\n</testsuites>\n")
+    out
+}
+
+priv fn pad3(n: u64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
+
+/// Text for an attribute or an element of XML. Line breaks are written out so that attributes keep them, and
+/// control characters, which XML has no way to write, are left out.
+priv fn xml_text(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        match c {
+            '&' => out.push("&amp;")
+            '<' => out.push("&lt;")
+            '>' => out.push("&gt;")
+            '"' => out.push("&quot;")
+            '\'' => out.push("&apos;")
+            '\n' => out.push("&#10;")
+            '\t' => out.push("\t")
+            _ => if c >= ' ' { out.push_char(c) }
+        }
+    }
+    out
+}

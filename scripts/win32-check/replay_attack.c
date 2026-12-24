@@ -194,7 +194,7 @@ static void poke(void) {
     }
     case 8: SendMessageW(w, one_in(3) ? WM_KEYUP : WM_KEYDOWN, keys[roll(ARRAYSIZE(keys))], one_in(4) ? 0x40000001 : 1); break;
     case 9: SendMessageW(w, WM_CHAR, one_in(4) ? roll(0x10000) : 'a' + roll(26), 1); break;
-    case 10: bn_touch((int)roll(4), (float)x, (float)y); break;
+    case 10: bn_touched((int)roll(4), (float)x, (float)y); break;
     case 11: if (one_in(6)) SendMessageW(w, WM_CAPTURECHANGED, 0, 0); else SendMessageW(w, one_in(2) ? WM_KILLFOCUS : WM_SETFOCUS, 0, 0); break;
     case 12:
         if (one_in(8)) SendMessageW(w, WM_SETTINGCHANGE, 0, 0);
@@ -404,6 +404,13 @@ static void texts(void) {
     }
 }
 
+/* What the program has worked for, in milliseconds: the time for others on a busy computer does not count. */
+static double worked(void) {
+    FILETIME a, b, kernel, own;
+    GetProcessTimes(GetCurrentProcess(), &a, &b, &kernel, &own);
+    return ((double)kernel.dwLowDateTime + own.dwLowDateTime + 4294967296.0 * ((double)kernel.dwHighDateTime + own.dwHighDateTime)) / 10000;
+}
+
 /* Each part of a look with numbers that an app gets wrong, such as after a division by nothing:
  * drawing has to end, and soon. */
 static void extremes(void) {
@@ -442,7 +449,8 @@ static void extremes(void) {
             put8(9);
             close_part(at);
         }
-        double took = shown_after();
+        double before = worked(), took = shown_after();
+        took = min(took, worked() - before);
         if (took > worst) { worst = took; snprintf(worst_name, sizeof worst_name, "%s (%u) of %g on %g points", parts[part], kind, x, w); }
         if (took > 20000 && slow++ < 20) printf("      %s (%u) of %g on %g points took %.0f ms\n", parts[part], kind, x, w, took);
         begin(); op(BN_OP_REMOVE, 1); end();

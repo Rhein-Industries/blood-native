@@ -471,8 +471,11 @@ void bn_group_end(BnGroup *g, float opacity, BnGeometry *shape, float blur) {
     free(g);
 }
 
+int bn_told_parts;
+
 BOOL bn_gfx_end(BOOL show, const RECT *parts, int n) {
     clip_off();
+    bn_told_parts = n;
     HRESULT hr = bn_gfx.dc->v->EndDraw(bn_gfx.dc, NULL, NULL);
     if (SUCCEEDED(hr) && show) {
         DXGI_PRESENT_PARAMETERS what = {(UINT)n, (RECT *)(uintptr_t)parts, NULL, NULL};

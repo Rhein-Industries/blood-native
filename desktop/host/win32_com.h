@@ -226,7 +226,7 @@ typedef struct {
     INT16 strike_at;
     UINT16 strike;
 } BnFontMetrics;
-typedef struct { UINT32 len, trailing, newline; float height, baseline; BOOL trimmed; } BnLine;
+typedef struct { UINT32 len, trailing, newline; float height, baseline; BOOL trimmed; } BnTextLine;
 typedef struct { float left, top, width, width_all, height, max_w, max_h; UINT32 levels, lines; } BnTextSize;
 typedef struct { float width; UINT16 len, flags; } BnCluster;
 enum { BN_CLUSTER_BREAK = 1, BN_CLUSTER_SPACE = 2, BN_CLUSTER_NEWLINE = 4 };
@@ -315,7 +315,7 @@ typedef struct {
     void *SetInlineObject, *SetTypography, *SetLocaleName;
     void *layout_getters[16];
     HRESULT(BN_CALL *Draw)(BnLayout *, void *context, BnDrawer *, float x, float y);
-    HRESULT(BN_CALL *GetLineMetrics)(BnLayout *, BnLine *, UINT32 cap, UINT32 *n);
+    HRESULT(BN_CALL *GetLineMetrics)(BnLayout *, BnTextLine *, UINT32 cap, UINT32 *n);
     HRESULT(BN_CALL *GetMetrics)(BnLayout *, BnTextSize *);
     void *GetOverhangMetrics;
     HRESULT(BN_CALL *GetClusterMetrics)(BnLayout *, BnCluster *, UINT32 cap, UINT32 *n);

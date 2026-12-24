@@ -1,0 +1,198 @@
+// Ported from nsh crates/nsh-cli/src/{entry,dev,build}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Finding apps, and running them with a compiler that is a shell script: it copies the file `program` of the
+/// app to where the program goes, fails when there is a file `broken`, and notes what it was called with.
+namespace blood_native
+
+const COMPILER: str = r#"#!/bin/sh
+echo "$*" >> calls
+if [ "$1 $2" = "pkg lock" ]; then echo locked > package.lock; exit 0; fi
+if [ -e unlocked ]; then rm unlocked; echo "package.lock: run blood pkg lock"; exit 1; fi
+if [ -e broken ]; then echo "main.blood:3:1: no such name"; exit 1; fi
+while [ $# -gt 0 ]; do if [ "$1" = -o ]; then out=$2; fi; shift; done
+mkdir -p "$(dirname "$out")" && cp program "$out" && chmod +x "$out"
+"#
+
+/// Makes an app below `dir` whose program is the shell script `program`, with the compiler next to it, and
+/// returns its folder.
+priv fn bench(dir: str, program: str) -> str needs { std.sys.Host } fails { Problem } {
+    let top = std.sys.Fs.resolve(dir) ?? dir.clone()
+    write_text("$top/app/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+    write_text("$top/app/main.blood", "namespace app\n")?
+    write_text("$top/app/program", "#!/bin/sh\n$program\n")?
+    write_text("$top/blood", COMPILER)?
+    let _ = (Voice {}).must_run("making it a program", call("chmod", ["+x", "$top/blood"]), "no chmod")?
+    "$top/app"
+}
+
+priv fn with_compiler(app: str, display: str = ":0") -> std.sys.EnvPatch {
+    match (try { std.sys.EnvPatch.new().set("BLOOD", "$app/../blood")?.set("DISPLAY", display)?.unset("WAYLAND_DISPLAY") }) {
+        .Ok(patch) => patch,
+        .Err(_) => std.sys.EnvPatch.new(),
+    }
+}
+
+priv fn calls_of(app: str) -> Vec<str> needs { std.sys.Fs } { (read_file("$app/calls") ?? "").lines().map { l => l.replace(app, "APP") } }
+
+test "an app is found from inside it, with what app.toml says" {
+    provide { std.sys.MemFs } {
+        write_text("/work/app/package.blood", "Package { name: \"my-app\", entry: \"my_app.main\" }")?
+        write_text("/work/app/parts/list.blood", "")?
+        let p = find_project("/work/app/parts/list.blood")?
+        assert p.folder == "/work/app" && p.root == "/work/app" && p.app.name == "my-app" && p.member() == "."
+        write_text("/work/app/app.toml", "name = \"My App\"\nid = \"com.acme.my\"\nsize = 3\n[dev]\nignore = [\"a\", 2]\nport = 1\n")?
+        let p = find_project("/work/app")?
+        assert p.app.name == "My App" && p.ignore == ["a"]
+        assert p.warnings.map({ w => warning_text(w) }) == ["app.toml:3: unknown key `size`", "app.toml:5: dev.ignore takes folders as texts", "app.toml:6: unknown key `dev.port`"]
+        assert p.program(.Linux) == "MyApp" && p.program(.Windows) == "My App.exe"
+    }
+}
+
+test "where there is no app, the reason says what to do" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/empty")?
+        match (try find_project("/empty")) { .Ok(_) => assert false, .Err(p) => assert p.message.ends_with("`blood-native new NAME` makes one") }
+        match (try find_project("/gone")) { .Ok(_) => assert false, .Err(p) => assert p.message == "/gone does not exist" }
+        write_text("/repo/workspace.blood", "Workspace { members: [\"apps/*\", \"./parts\", \"gone\"] }")?
+        write_text("/repo/apps/two/package.blood", "Package { name: \"two\", entry: \"two.main\" }")?
+        write_text("/repo/apps/one/package.blood", "Package { name: \"one\", entry: \"one.main\" }")?
+        write_text("/repo/parts/package.blood", "Package { name: \"parts\" }")?
+        match (try find_project("/repo")) { .Ok(_) => assert false, .Err(p) => assert p.message == "/repo is a workspace. Name one of its apps: apps/one, apps/two" }
+        let p = find_project("/repo/apps/two")?
+        assert p.root == "/repo" && p.member() == "apps/two"
+        // A folder that the workspace does not list stands for itself.
+        write_text("/repo/other/package.blood", "Package { name: \"other\" }")?
+        assert find_project("/repo/other")?.root == "/repo/other"
+    }
+}
+
+test "an app is built where it belongs, and its size and time are said" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-native")?
+        defer { dir.close_quiet() }
+        let app = bench(dir.path(), "exit 0")?
+        provide { std.sys.Env.Overlay(with_compiler(app)), std.sys.Stdio.Capture } {
+            assert build_app(Voice {}, BuildOptions { app: app.clone() })? == "$app/build/app"
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("✓ Built ")
+            assert build_app(Voice {}, BuildOptions { app: app.clone(), dev: true, target: .Some("macos-arm64") }, ["--lto", "thin"])? == "$app/build/macos-arm64/app"
+            assert build_app(Voice {}, BuildOptions { app: app.clone(), out: .Some("$app/out/mine") })? == "$app/out/mine"
+            assert calls_of(app) == [
+                "build app.main --release -o APP/build/app", "build app.main --dev -o APP/build/macos-arm64/app --target macos-arm64 --lto thin",
+                "build app.main --release -o APP/out/mine",
+            ]
+            match (try build_app(Voice {}, BuildOptions { app: app.clone(), out: .Some("$app/out") })) {
+                .Ok(_) => assert false, .Err(p) => assert p.message == "$app/out is a folder: name a file for the program",
+            }
+            match (try build_app(Voice {}, BuildOptions { app: app.clone(), target: .Some("wasm32-wasi") })) {
+                .Ok(_) => assert false, .Err(p) => assert p.message.contains("linux-x64, linux-arm64, macos-arm64"),
+            }
+        }
+    }
+}
+
+test "a build that fails says why, and one that needs its packages fetches them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-native")?
+        defer { dir.close_quiet() }
+        let app = bench(dir.path(), "exit 0")?
+        provide { std.sys.Env.Overlay(with_compiler(app)), std.sys.Stdio.Null } {
+            write_text("$app/broken", "")?
+            match (try build_app(Voice {}, BuildOptions { app: app.clone() })) {
+                .Ok(_) => assert false, .Err(p) => assert p == Problem { message: "app does not build", details: "main.blood:3:1: no such name" },
+            }
+            std.sys.Fs.remove("$app/broken")?
+            write_text("$app/unlocked", "")?
+            let _ = build_app(Voice {}, BuildOptions { app: app.clone() })?
+            assert calls_of(app)[1..].to_vec() == ["build app.main --release -o APP/build/app", "pkg lock", "build app.main --release -o APP/build/app"]
+            // A package from elsewhere and no lock: it is made before anything is built.
+            std.sys.Fs.remove("$app/package.lock")?
+            std.sys.Fs.remove("$app/calls")?
+            write_text("$app/package.blood", "Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"toml\", source: .Blood }] }")?
+            let _ = build_app(Voice {}, BuildOptions { app: app.clone() })?
+            assert calls_of(app)[0] == "pkg lock"
+        }
+    }
+}
+
+test "run passes the arguments on and ends as the app does" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-native")?
+        defer { dir.close_quiet() }
+        let app = bench(dir.path(), "echo \"$*\" > \"$(dirname \"$0\")/seen\"; exit 7")?
+        provide { std.sys.Env.Overlay(with_compiler(app)), std.sys.Stdio.Capture } {
+            assert run_app(Voice {}, RunOptions { app: app.clone() }, ["--name", "a b"])? == 7
+            assert read_file("$app/build/dev/seen")? == "--name a b\n"
+            write_text("$app/program", "#!/bin/sh\nkill -SEGV $$$$\n")?
+            assert run_app(Voice {}, RunOptions { app: app.clone(), release: true }, [])? == 128 + 11
+            assert std.sys.Stdio.Capture.stderr_text()? == "error app was ended by signal 11 (invalid memory access)\n"
+        }
+    }
+}
+
+test "an app that cannot open its window is told why" {
+    if host_os() != .Linux { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-native")?
+        defer { dir.close_quiet() }
+        let app = bench(dir.path(), "exit 2")?
+        provide { std.sys.Env.Overlay(with_compiler(app, "")), std.sys.Stdio.Capture } {
+            assert run_app(Voice {}, RunOptions { app: app.clone() }, [])? == 2
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("→ this session has no display")
+        }
+        provide { std.sys.Env.Overlay(with_compiler(app)), std.sys.Stdio.Capture } {
+            assert run_app(Voice {}, RunOptions { app: app.clone() }, [])? == 2
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "dev builds after a change, keeps the app through a mistake and ends with it" {
+    provide { std.sys.Host, std.os.Libc } {
+        // The app plays the user: it breaks the sources, sees that it still runs, then mends them. The next
+        // one says so and ends.
+        let dir = std.r#test.TempDir.with_prefix("blood-native")?
+        defer { dir.close_quiet() }
+        let app = bench(dir.path(), """
+            cd "$$(dirname "$$0")/../.."
+            echo first >> log
+            touch broken; echo x >> main.blood
+            sleep 1; echo "still first" >> log
+            printf '#!/bin/sh\ncd "$$(dirname "$$0")/../.."\necho "second $$1" >> log\nexit 0\n' > program
+            rm broken; echo y >> main.blood
+            sleep 20; echo late >> log
+
+            """)?
+        provide { std.sys.Env.Overlay(with_compiler(app)), std.sys.Stdio.Capture } {
+            assert dev_app(Voice {}, DevOptions { app: app.clone() }, ["now"])? == 0
+            assert read_file("$app/log")? == "first\nstill first\nsecond now\n"
+            let said = std.sys.Stdio.Capture.stderr_text()?
+            assert said.starts_with("✓ App runs (")
+            assert said.contains("error app does not build\n")
+            assert said.contains("→ app runs on as it was\n")
+            assert said.contains("✓ App runs again after a change in ")
+        }
+    }
+}
+
+test "dev waits after a crash, and a change that changes nothing starts nothing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("blood-native")?
+        defer { dir.close_quiet() }
+        let app = bench(dir.path(), """
+            cd "$$(dirname "$$0")/../.."
+            echo run >> log
+            if [ "$$(wc -l < log)" = 1 ]; then
+                echo "// a comment" >> main.blood; sleep 1
+                [ "$$(wc -l < log)" = 1 ] && echo alone >> log
+                (sleep 1; echo "# more" >> program) &
+                exit 3
+            fi
+            exit 0
+
+            """)?
+        provide { std.sys.Env.Overlay(with_compiler(app)), std.sys.Stdio.Capture } {
+            assert dev_app(Voice {}, DevOptions { app: app.clone() }, [])? == 0
+            assert read_file("$app/log")? == "run\nalone\nrun\n"
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("error app ended with code 3\n→ waiting for a change\n")
+        }
+    }
+}

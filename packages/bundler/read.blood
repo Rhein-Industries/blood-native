@@ -1,40 +1,88 @@
 // Ported from nsh crates/nsh-cli/src/package.rs, nsh-core/src/{file_type,url_scheme}.rs (Apache-2.0, Copyright 2026
 // Longbridge), changed.
-/// Reading `app.toml`.
+/// Reading `app.toml`, the one file about an app. All of it may be left out but `name`, and `id` for a release.
 ///
 /// ```toml
 /// name = "Orders"
 /// id = "com.acme.orders"
 /// version = "1.4.0"
-/// build = 7
+/// build = 7                       # counts the builds that a store gets
+/// blood_native = ">=0.1"          # the versions of blood-native that the app is written for
+/// root = "orders.ui"              # the namespace with State, Msg, draw and on; the package's name otherwise
+/// names.de = "Bestellungen"
 /// icon = "assets/icon.png"        # or a table: icon.macos, icon.windows, icon.linux
-/// assets = ["sounds"]
+/// assets = ["sounds"]             # `asset:/sounds/bell.wav` in the code; macos.assets and so on add their own
+/// theme = "theme.css"             # the app's colors, as CSS or as shadcn/ui's JSON
+/// tailwind = "tailwind.json"      # colors and sizes besides those of Tailwind
+/// appearance = "dark"             # light, dark or system
+/// quit_mode = "last_window"       # platform, last_window or explicit
+/// data_dir = "${homeDir}/.orders" # and log_dir
+/// single_instance = true
 /// schemes = ["orders"]
 /// locales = ["en", "de"]
-/// names.de = "Bestellungen"
+///
+/// [window]                        # the first one on a desktop
+/// title = "All orders"
+/// width = 900
+/// height = 640
+/// min_width = 400                 # and min_height, max_width, max_height, resizable, centered
+/// title_bar = "hidden"            # the app draws its own; or system
+///
+/// [[links]]                       # web links that open the app
+/// host = "example.com"
+/// paths = ["/orders/*"]
 ///
 /// [[file_types]]
 /// name = "Order"
 /// extensions = ["order"]
 /// role = "editor"
 ///
+/// [updater]                       # or github = "acme/orders"
+/// url = "https://dl.example.com/latest.json"
+/// public_key = "..."
+///
+/// [status_bar]                    # on phones
+/// text = "light"                  # auto, light or dark; and hidden
+///
+/// [launch_screen]                 # what a phone shows until the app has drawn
+/// background = { light = "#ffffff", dark = "#131312" }
+/// image = "launch.png"
+///
 /// [listing]
 /// summary = "Every order in one place"
 ///
-/// [macos.info]
+/// [macos.info]                    # and ios.info
 /// LSApplicationCategoryType = "public.app-category.business"
+///
+/// [web]
+/// base = "/apps/orders/"          # and language
+///
+/// [android]
+/// min_sdk = 28                    # and target_sdk, orientation, cleartext, backup
+/// permissions = ["android.permission.CAMERA"]
 /// ```
+///
+/// All of it goes into the packages, and with `app.json` to the running app. What becomes of it there is for the
+/// hosts, and they do not do all of it yet: see `app.Settings`.
 namespace bundler
 
-/// An app and what its file had that could not be used, one sentence each.
-pub struct AppFile { pub app: App, pub warnings: Vec<str> }
+/// Something in an `app.toml` that could not be used.
+@derive(Eq, Show) pub struct Warning {
+    /// Counted from 1.
+    pub line: u64
+    /// A sentence, with the key that it is about.
+    pub text: str
+}
+
+/// An app, what its file had that could not be used, and where its keys stand.
+pub struct AppFile { pub app: App, pub warnings: Vec<Warning>, pub lines: Lines }
 
 /// The app an `app.toml` describes. Unknown keys and values of the wrong form are left out with a warning,
 /// so a file written for a newer version still builds; text that is no TOML and what would make a broken
 /// package are refused.
 pub fn read_app(text: str) -> AppFile fails { Problem } {
     let doc = try { toml.parse(text)? } catch {
-        toml.Error { line, col, msg, .. } => fail Problem { message: "app.toml, line $line, column $col: $msg" },
+        toml.Error { line, col, msg, .. } => fail Problem { message: "app.toml:$line:$col: $msg" },
     }
     let app = App { name: "", id: "" }
     let w: Vec<str> = []
@@ -42,8 +90,20 @@ pub fn read_app(text: str) -> AppFile fails { Problem } {
         for e in entries { read_key(mut app, mut w, e.key, e.value) }
     }
     if app.name.is_empty() { app.name = "App" }
-    check_macos(app)?
-    AppFile { app: move app, warnings: move w }
+    let lines = Lines.read(text)
+    // What would make a broken package names its line, too.
+    check_macos(app) catch { Problem { message, key } => fail Problem { message: placed(lines, key, message), key } }
+    let warnings = w.map { t => Warning { line: lines.find(key_in(t)), text: t.clone() } }
+    // They were found one part after the other.
+    warnings.sort_by { a, b => a.line.cmp(b.line) }
+    AppFile { app: move app, warnings: move warnings, lines: move lines }
+}
+
+/// `message` with the place of `key` in front: `app.toml:7: ...`, or without a line when the file has no such key.
+/// Without `key` it is the one that the message starts with.
+pub fn placed(lines: Lines, key: str, message: str) -> str {
+    let line = lines.find(if key.is_empty() { key_in(message) } else { key.clone() })
+    if line == 0 { "app.toml: $message" } else { "app.toml:$line: $message" }
 }
 
 priv fn read_key(mut app: App, mut w: Vec<str>, key: str, v: toml.Value) {
@@ -107,10 +167,33 @@ priv fn read_key(mut app: App, mut w: Vec<str>, key: str, v: toml.Value) {
                 }
             }
         },
+        "blood_native" => app.blood_native = text(mut w, key, v),
+        "root" => {
+            let t = text(mut w, key, v)
+            let ok = !t.is_empty() && all_bytes(t, |b| std.text.is_ascii_alnum(b) || b == '_' || b == '.')
+            if ok { app.root = t } else { w.push("root: \"$t\" is no namespace, such as `orders`") }
+        },
+        "theme" => app.theme = read_path(mut w, key, v),
+        "tailwind" => app.tailwind = read_path(mut w, key, v),
+        "window" => read_window(mut app.window, mut w, v),
+        "quit_mode" => {
+            app.quit_mode = match one_of(mut w, key, v, ["platform", "last_window", "explicit"]) {
+                "last_window" => .LastWindow,
+                "explicit" => .Explicit,
+                _ => .Platform,
+            }
+        },
+        "links" => app.links = read_links(mut w, v),
+        "status_bar" => app.status_bar = read_status_bar(mut w, v),
+        "launch_screen" => app.launch_screen = read_launch_screen(mut w, v),
+        "updater" => app.updater = read_updater(mut w, v),
         "listing" => read_listing(mut app.listing, mut w, v),
         "macos" => read_macos(mut app.macos, mut w, v),
         "linux" => read_linux(mut app.linux, mut w, v),
         "windows" => read_windows(mut app.windows, mut w, v),
+        "web" => read_web(mut app.web, mut w, v),
+        "ios" => read_ios(mut app.ios, mut w, v),
+        "android" => read_android(mut app.android, mut w, v),
         _ => w.push("unknown key `$key`"),
     }
 }
@@ -148,23 +231,36 @@ priv fn read_macos(mut m: Macos, mut w: Vec<str>, v: toml.Value) {
             "info" => m.info = read_dict(mut w, at, e.value),
             "entitlements" => m.entitlements = read_dict(mut w, at, e.value),
             "menu_bar_only" => m.menu_bar_only = flag(mut w, at, e.value),
-            "info_texts" => {
-                for lang in members(mut w, at, e.value) {
-                    let inside = "$at.${lang.key}"
-                    let texts: Vec<LocaleText> = []
-                    for t in members(mut w, inside, lang.value) {
-                        if t.value is .Str { v: s } {
-                            texts.push(LocaleText { locale: t.key.clone(), text: s.clone() })
-                        } else {
-                            w.push("$inside.${t.key}: ${show(t.value)} is not text")
-                        }
-                    }
-                    m.info_texts.push(InfoTexts { language: lang.key.clone(), texts: move texts })
-                }
-            },
+            "info_texts" => m.info_texts = read_info_texts(mut w, at, e.value),
             _ => w.push("unknown key `$at`"),
         }
     }
+}
+
+/// Texts of `Info.plist` by language.
+priv fn read_info_texts(mut w: Vec<str>, at: str, v: toml.Value) -> Vec<InfoTexts> {
+    let out: Vec<InfoTexts> = []
+    for lang in members(mut w, at, v) {
+        let inside = "$at.${lang.key}"
+        let texts: Vec<LocaleText> = []
+        for t in members(mut w, inside, lang.value) {
+            if t.value is .Str { v: s } {
+                texts.push(LocaleText { locale: t.key.clone(), text: s.clone() })
+            } else {
+                w.push("$inside.${t.key}: ${show(t.value)} is not text")
+            }
+        }
+        out.push(InfoTexts { language: lang.key.clone(), texts: move texts })
+    }
+    out
+}
+
+/// A file inside the app's folder.
+priv fn read_path(mut w: Vec<str>, key: str, v: toml.Value) -> str {
+    let t = text(mut w, key, v)
+    if asset_path(t) is .Some(clean) { return clean.clone() }
+    w.push("$key: \"$t\" is not a path inside the app")
+    ""
 }
 
 priv fn read_linux(mut l: Linux, mut w: Vec<str>, v: toml.Value) {

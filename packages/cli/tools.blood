@@ -1,0 +1,271 @@
+// Ported from nsh crates/nsh-cli/src/ui.rs and dev/host.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The programs the tool runs: Blood's compiler, git, the packaging tools and the app itself.
+namespace blood_native
+
+/// What a command works with: the machine's files, its programs, the environment, the terminal and the
+/// signals that stop it.
+priv bundle Shell = { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+/// What a step works with.
+priv bundle Steps = { std.sys.Process, std.sys.Signals, std.sys.Stdio }
+
+/// How often a waiting command looks at its child, its signals and its spinner.
+const TICK: u64 = 80_000_000
+/// Without a terminal, a step that runs longer than this says once what it is.
+const ANNOUNCE_AFTER: u64 = 2_000_000_000
+const SPINNER: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+/// Blood's compiler: `$$BLOOD`, or `blood` on the PATH, or where its installer puts it.
+pub fn find_blood() -> str needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let named = std.sys.Env.var("BLOOD") ?? ""
+    if !named.is_empty() {
+        if std.sys.which(named, .BinaryOnly) is .Some(path) { return path.clone() }
+        fail Problem { message: "BLOOD is set to $named, which is not a program" }
+    }
+    if std.sys.which("blood", .BinaryOnly) is .Some(path) { return path.clone() }
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    if !home.is_empty() {
+        if std.sys.which("$home/.blood/bin/blood", .BinaryOnly) is .Some(path) { return path.clone() }
+    }
+    fail Problem { message: "the Blood compiler is not on the PATH: install it from https://github.com/anomalyco/blood#get-started, or name it in the variable BLOOD" }
+}
+
+/// A call of `program` with `args` in the folder `cwd`, or in the current one without it.
+priv fn call(program: str, args: [str], cwd: str = "") -> std.sys.Command {
+    let c = std.sys.command(program)
+    for a in args { c.args.push(a.clone()) }
+    c.cwd = cwd.clone()
+    c
+}
+
+/// Adds a variable to what the program inherits.
+priv fn with_variable(mut c: std.sys.Command, name: str, value: str) needs { std.sys.Env } {
+    let own: Vec<str> = if c.env is .Some(entries) { entries.clone() } else { [] }
+    if own.is_empty() {
+        for (k, v) in std.sys.Env.vars() { if k != name { own.push("$k=$v") } }
+    }
+    own.push("$name=$value")
+    c.env = .Some(move own)
+}
+
+/// The command as someone would type it.
+priv fn command_line(c: std.sys.Command) -> str {
+    let out = quoted(c.program)
+    for a in c.args { out.push(" ${quoted(a)}") }
+    out
+}
+
+/// A word for a POSIX shell.
+priv fn quoted(word: str) -> str {
+    let plain = !word.is_empty()
+    for b in std.bytes.of_str(word) {
+        let safe = match b { '-' | '_' | '.' | '/' | '=' | ':' | ',' | '+' | '@' | '%' => true, _ => std.text.is_ascii_alnum(b) }
+        if !safe { plain = false }
+    }
+    if plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}
+
+priv fn cannot_start(c: std.sys.Command, e: std.sys.IoError) -> Problem {
+    if e.kind is .NotFound { Problem { message: "cannot find the program ${c.program}" } } else { Problem { message: "cannot run ${c.program}: ${e.kind}" } }
+}
+
+/// What becomes of the output of a step.
+@derive(Copy, Eq)
+pub enum Keep {
+    /// Both outputs in one, for people. A verbose run passes them through as they come instead of returning them.
+    Together
+    /// The standard output by itself, for the tool to read.
+    Apart
+}
+
+/// Runs a step of the tool and returns what it printed and how it ended. A spinner with `label` turns
+/// while it runs. A signal that asks this tool to end stops the step and fails without a message.
+pub fn Voice.run_step(v: Voice, label: str, c: std.sys.Command, keep: Keep = .Together) -> std.sys.Output needs { Steps } fails { Problem } {
+    v.debug(command_line(c))
+    let through = v.verbose && keep == .Together
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: if through { .Inherit } else { .Capture },
+        stderr: if through { .Inherit } else if keep == .Apart { .Capture } else { .MergeStdout },
+        own_group: false, reset_sigpipe: true,
+    }
+    let signals = watch_signals()?
+    match (try std.sys.spawn_io(c, options)) {
+        .Err(e) => {
+            unwatch(move signals)
+            fail cannot_start(c, e)
+        }
+        .Ok(child) => {
+            let end = v.attend(label, mut child, signals, through)
+            unwatch(move signals)
+            match end {
+                .Exited => {}
+                .Stopped(n) => {
+                    stop(move child)
+                    fail stopped_by(n)
+                }
+                .Lost => {
+                    child.abort()
+                    fail Problem { message: "lost track of ${c.program}" }
+                }
+            }
+            child.close() catch { std.sys.IoError { kind, path } => fail cannot_start(c, std.sys.IoError { kind, path }) }
+        }
+    }
+}
+
+/// How waiting for a step came to its end.
+@derive(Copy, Eq)
+priv enum StepEnd { Exited, Stopped(i32), Lost }
+
+/// Turns the spinner until the step or this tool ends, and takes it off the terminal.
+priv fn Voice.attend(v: Voice, label: str, mut child: std.sys.IoChild, signals: std.sys.SignalWatcher, through: bool) -> StepEnd needs { Steps } {
+    let waited: u64 = 0
+    let frame: u64 = 0
+    let drawn = false
+    let announced = false
+    let end = loop {
+        match (try child.wait_within(TICK)) {
+            .Ok(.Some(_)) => break StepEnd.Exited
+            .Ok(.None) => {}
+            .Err(_) => break StepEnd.Lost
+        }
+        if signal_of(signals) is .Some(n) { break StepEnd.Stopped(n) }
+        waited += TICK
+        if through { continue }
+        if v.columns > 0 {
+            let _ = std.sys.Stdio.write_err_bytes(spinner_line(v, label, frame, waited / 1_000_000_000)) ?? ()
+            frame += 1
+            drawn = true
+        } else if !announced && waited >= ANNOUNCE_AFTER {
+            std.sys.Stdio.eprintln("${sentence(label)}…")
+            announced = true
+        }
+    }
+    if drawn { let _ = std.sys.Stdio.write_err_bytes("\r\u{1b}[2K") ?? () }
+    // The terminal's Ctrl-C ends the step as well, maybe before its signal is seen here.
+    if signal_of(signals) is .Some(n) { StepEnd.Stopped(n) } else { end }
+}
+
+/// The end of a command that the signal `n` stopped. The user knows why.
+priv fn stopped_by(n: i32) -> Problem { Problem { message: "", code: signal_code(n) } }
+
+/// What a shell reports for a program that this signal ended.
+priv fn signal_code(n: i32) -> u8 { if n >= 0 && n < 128 { 128 + n.to_u8() } else { 1 } }
+
+/// Whether the user stopped the command: there is nothing more to say or do then.
+fn Problem.is_stop(p: Problem) -> bool { p.message.is_empty() && p.code > 128 }
+
+/// One frame, cut to the terminal's width: a line that wraps could not be taken back.
+priv fn spinner_line(v: Voice, label: str, frame: u64, seconds: u64) -> str {
+    let text = "${sentence(label)}…"
+    let time = if seconds > 0 { " ${seconds}s" } else { "" }
+    let room = v.columns.saturating_sub(4)
+    let shown = ""
+    for c in text.chars() {
+        if shown.str_width() >= room { break }
+        shown.push_char(c)
+    }
+    if shown.str_width() + time.len() > room { time = "" }
+    "\r${v.paint(CYAN, SPINNER[frame % SPINNER.len()])} $shown${v.dim(time)}\u{1b}[K"
+}
+
+priv fn succeeded(e: std.sys.Exit) -> bool { e is .Code { code: 0 } }
+
+/// What a shell reports for a program that ended this way.
+priv fn exit_code(e: std.sys.Exit) -> u8 {
+    match e { .Code { code } => code, .Signal { number } => if number < 128 { 128 + number } else { 255 }, .Unknown => 1 }
+}
+
+/// Runs a step that has to succeed. When it fails, `failed` is the reason, with what the program printed
+/// under it.
+pub fn Voice.must_run(v: Voice, label: str, c: std.sys.Command, failed: str) -> str needs { Steps } fails { Problem } {
+    let out = v.run_step(label, c)?
+    if succeeded(out.status) { return out.stdout.clone() }
+    fail failure(failed, out)
+}
+
+priv fn failure(reason: str, out: std.sys.Output) -> Problem {
+    let why = if out.status is .Signal { number } { "$reason (signal $number)" } else { reason.clone() }
+    Problem { message: move why, details: out.stdout.trim_end() }
+}
+
+/// How a program that the user looks at came to its end.
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    Ended(std.sys.Exit)
+    /// The user stopped the tool with this signal, and the tool stopped the program.
+    Stopped(i32)
+}
+
+/// Starts a program that talks to the user itself.
+priv fn start(c: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { Problem } {
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    std.sys.spawn_io(c, options) catch { std.sys.IoError { kind, path } => fail cannot_start(c, std.sys.IoError { kind, path }) }
+}
+
+/// Ends a program: asks it first, and makes it stop if it takes longer than a second.
+priv fn stop(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let pid = child.pid()
+    if pid > 0 { let _ = std.sys.Process.kill(pid.to_u64(), std.sys.Signal.Term.number()) ?? () }
+    let _ = child.wait_within(1_000_000_000) ?? .None
+    child.abort()
+}
+
+/// Runs a program in the foreground until it ends, or until the user or the system stops this tool.
+priv fn run_shown(c: std.sys.Command) -> Ending needs { std.sys.Process, std.sys.Signals } fails { Problem } {
+    let signals = watch_signals()?
+    match (try start(c)) {
+        .Ok(child) => {
+            let ending = follow(move child, signals)
+            unwatch(move signals)
+            ending
+        }
+        .Err(p) => {
+            unwatch(move signals)
+            fail p
+        }
+    }
+}
+
+/// Waits for the program's end or for a signal, which ends it too.
+priv fn follow(move child: std.sys.IoChild, signals: std.sys.SignalWatcher) -> Ending needs { std.sys.Process, std.sys.Signals } {
+    let ending = loop {
+        if signal_of(signals) is .Some(n) { break Ending.Stopped(n) }
+        match (try child.wait_within(TICK)) {
+            .Ok(.Some(e)) => break Ending.Ended(e),
+            .Ok(.None) => {},
+            .Err(_) => break Ending.Ended(.Unknown),
+        }
+    }
+    stop(move child)
+    ending
+}
+
+priv fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Problem } {
+    std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "cannot listen for signals: $kind" },
+    }
+}
+
+priv fn signal_of(w: std.sys.SignalWatcher) -> Option<i32> needs { std.sys.Signals } {
+    match (std.sys.Signals.try_recv(w) ?? .None) { .Some(s) => .Some(s.number()), .None => .None }
+}
+
+priv fn unwatch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = std.sys.Signals.close(move w) ?? () }
+
+/// The code this tool ends with after the app did. An app that crashed is worth a word.
+pub fn Voice.report_ending(v: Voice, name: str, e: Ending) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .Stopped(n) => signal_code(n),
+        .Ended(exit) => {
+            if exit is .Signal { number } { v.error("$name was ended by signal $number${signal_name(number)}") }
+            exit_code(exit)
+        }
+    }
+}
+
+priv fn signal_name(n: u8) -> str {
+    match n {
+        4 => " (illegal instruction)", 6 => " (aborted)", 8 => " (arithmetic error)", 9 => " (killed)",
+        11 => " (invalid memory access)", 15 => " (terminated)", _ => "",
+    }
+}

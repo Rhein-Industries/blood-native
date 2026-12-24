@@ -1,0 +1,101 @@
+// Ported from nsh crates/nsh-cli/src/package.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace blood_native
+
+priv fn chosen(os: bundler.Os, asked: Vec<PackageFormat>, notarized: bool = false, store: bool = false) -> str {
+    match (try formats_for(os, asked, notarized, store)) { .Ok(f) => std.text.join(f.map { x => format_name(x) }, " "), .Err(p) => "refused: ${p.message}" }
+}
+
+test "each system has its packages, and only those" {
+    assert chosen(.Linux, []) == "folder tar.gz deb rpm"
+    assert chosen(.Windows, []) == "folder zip iss msix"
+    assert chosen(.Macos, []) == "app"
+    assert chosen(.Linux, [.Deb]) == "deb"
+    assert chosen(.Macos, [.Deb]) == "refused: deb is no package for macOS: there are app, zip, pkg"
+    // The installer's script is of no use without the files it takes in.
+    assert chosen(.Windows, [.Iss]) == "iss folder"
+    assert chosen(.Macos, [], true) == "app zip"
+    assert chosen(.Macos, [], false, true) == "app pkg"
+    assert chosen(.Macos, [.Pkg]).starts_with("refused: a .pkg is for the Mac App Store")
+}
+
+test "a target is for a system" {
+    for (target, os) in [
+        ("linux-arm64", bundler.Os.Linux), ("x86_64-unknown-linux-musl", bundler.Os.Linux), ("macos-x64", bundler.Os.Macos), ("aarch64-apple-darwin", bundler.Os.Macos),
+        ("windows-x64", bundler.Os.Windows), ("aarch64-pc-windows-msvc", bundler.Os.Windows),
+    ] { assert os_of(target)? == os }
+    for (name, platform) in [("", Platform.Desktop), ("linux-x64", .Desktop), ("terminal", .Terminal), ("web", .Web), ("android", .Android), ("ios", .Ios), ("ios-simulator", .Ios)] { assert target_of(name)?.platform == platform }
+    for target in ["wasm32-wasi", "ios-arm64", "android-arm64", "aarch64-linux-android28", "beos"] { assert (try os_of(target)) is .Err(_) }
+}
+
+/// A program for Linux on x86-64, as far as its first bytes tell.
+priv fn program_file() -> Vec<u8> {
+    let out: Vec<u8> = [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 62, 0]
+    while out.len() < 200 { out.push(0) }
+    out
+}
+
+/// Packages `/work/app` for Linux and returns the names in its output folder.
+priv fn packaged(o: PackageOptions) -> Vec<str> needs { std.sys.Host } fails { Problem } {
+    let folder = o.app.clone()
+    let code = package_app(Voice {}, o)?
+    if code != 0 { fail Problem { message: "code $code" } }
+    let names = (std.sys.Fs.list("$folder/build/package") ?? []).map { e => e.name.clone() }
+    names.sort()
+    names
+}
+
+test "packages go to their folder, a failed run leaves the last ones, and the app's name can be another" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("package")?
+        defer { dir.close_quiet() }
+        let app = "${dir.path()}/app"
+        write_text("$app/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+        write_text("$app/app.toml", "name = \"Orders\"\nid = \"com.acme.orders\"\nversion = \"1.2.0\"\nicon = \"icon.svg\"\n")?
+        write_text("$app/icon.svg", ICON)?
+        std.sys.Fs.write("$app/program", program_file())?
+        let program = Option.Some("$app/program")
+        let all = packaged(PackageOptions { app: app.clone(), program: program.clone() })?
+        assert all.len() == 4 && all[0] == "Orders" && all[1] == "Orders.tar.gz"
+        assert all.any({ n => n.ends_with(".deb") }) && all.any({ n => n.ends_with(".rpm") })
+        assert std.sys.Fs.read("$app/build/package/Orders/Orders")? == program_file()
+
+        let before = std.sys.Fs.read("$app/build/package/Orders.tar.gz")?
+        match (try packaged(PackageOptions { app: app.clone(), program: program.clone(), icon: .Some("$app/gone.png") })) {
+            .Ok(_) => assert false,
+            .Err(p) => assert p.message.contains("gone.png"),
+        }
+        assert std.sys.Fs.read("$app/build/package/Orders.tar.gz")? == before
+        assert !exists("$app/build/package/.making")
+
+        // Only the one that was asked for is replaced or added.
+        let more = packaged(PackageOptions { app: app.clone(), program: program.clone(), format: [.TarGz], name: .Some("Orders Beta") })?
+        assert more.len() == 5 && more.contains("Orders Beta.tar.gz") && !more.contains("Orders Beta")
+        match (try packaged(PackageOptions { app: app.clone(), program, format: [.AppImage] })) {
+            .Ok(_) => assert false,
+            .Err(p) => assert p.message.starts_with("the format appimage needs appimagetool"),
+        }
+    }
+}
+
+test "a package does not take the place of the app" {
+    provide { std.sys.MemFs } {
+        write_text("/work/Orders/package.blood", "Package { name: \"orders\" }")?
+        let k = Packing {
+            p: find_project("/work/Orders/")?, os: .Linux, formats: [], out: "/work", work: "", stem: "Orders", time: 0, signing: bundler.Signing { identity: "-" },
+        }
+        assert (try k.guard("/work/Orders")) is .Err(_)
+        assert (try k.guard("/work")) is .Err(_)
+        k.guard("/work/Orders.deb")?
+        k.guard("/work/Orders/build")?
+    }
+}
+
+test "the time of a release can be given" {
+    provide { std.sys.Host } {
+        let at = std.sys.EnvPatch.new().set("SOURCE_DATE_EPOCH", "1700000000")?
+        provide { std.sys.Env.Overlay(move at) } { assert release_time()? == 1700000000 }
+        let at = std.sys.EnvPatch.new().set("SOURCE_DATE_EPOCH", "today")?
+        provide { std.sys.Env.Overlay(move at) } { assert (try release_time()) is .Err(_) }
+        assert release_time()? > 1700000000
+    }
+}

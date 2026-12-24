@@ -1,0 +1,382 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/input_rules.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Input rules: what typing turns into something else, as `**bold**` or `# ` at the start of a line.
+namespace richtext
+
+/// Where an attribute of what a rule makes gets its value.
+@derive(Eq) pub enum RuleValue {
+    /// The text of a group of the pattern, null when it matched nothing.
+    Group { index: u64 }
+    /// A group as a number, null when it is none.
+    Number { index: u64 }
+    /// Whether a group is this text.
+    Matches { index: u64, text: str }
+    /// Always the same.
+    Always { value: std.json.Value }
+}
+
+/// An attribute of what a rule makes.
+@derive(Eq) pub struct RuleAttr { pub name: str, pub value: RuleValue }
+
+/// What a rule makes of what it finds. Types are named; a rule does nothing where the schema does not
+/// have the type.
+@derive(Eq) pub enum RuleAction {
+    /// Puts text in the place of the first group, or of all that was found when it has none.
+    Text { text: str }
+    /// Puts the block in a node and takes out what was found. A node of the same type right before it is
+    /// joined; when `is_numbered` only if the first group is the number after its last child, counted
+    /// from its attribute `start`.
+    Wrap { node: str, attrs: Vec<RuleAttr> = [], is_numbered: bool = false }
+    /// Makes the textblock one of a type and takes out what was found.
+    SetBlock { node: str, attrs: Vec<RuleAttr> = [] }
+    /// Puts a mark on what the last group found, or another group, and takes out what is around it but the
+    /// white space before. Not on nothing but white space, and not where another mark excludes it.
+    Mark { mark: str, attrs: Vec<RuleAttr> = [], group: Option<u64> = .None }
+    /// Puts a node in the place of the first group, or of all that was found. A block goes before the
+    /// textblock.
+    Node { node: str, attrs: Vec<RuleAttr> = [] }
+}
+
+/// Whether a rule is for text in blocks of code.
+@derive(Copy, Eq, Show) pub enum InCode { No, Yes, Only }
+
+/// Something to do when the text before the cursor, with what is typed, is as a pattern says.
+@derive(Eq) pub struct InputRule {
+    /// A regular expression that ends with `$`. An atom in the text is the character U+FFFC to it.
+    pub pattern: str
+    pub action: RuleAction
+    /// Whether `Command.UndoInputRule` takes it back.
+    pub is_undoable: bool = true
+    pub in_code: InCode = .No
+    /// Whether it is for text with a mark for code, too.
+    pub in_code_mark: bool = false
+    /// Text that must not come right before what is found.
+    pub not_after: str = ""
+    /// Whether no letter or digit may come right before what is found.
+    pub not_in_word: bool = false
+}
+
+/// How much text before the cursor rules look at, in characters.
+priv const MAX_MATCH: u64 = 500
+
+/// Input rules that can be used: their patterns are read.
+pub struct InputRules { priv rules: Vec<ReadRule> = [] }
+
+priv struct ReadRule { rule: InputRule, pattern: regex.Pike }
+
+/// Reads the patterns. Fails when one is not a regular expression.
+pub fn InputRules.new(rules: Vec<InputRule>) -> InputRules fails { Error } {
+    let out: Vec<ReadRule> = []
+    for r in rules { out.push(ReadRule { rule: r.clone(), pattern: read_pattern(r.pattern)? }) }
+    InputRules { rules: out }
+}
+
+priv fn read_pattern(pattern: str) -> regex.Pike fails { Error } {
+    (try regex.pike_unicode(pattern)).ok() ?? fail .Spec { message: "The pattern `$pattern` cannot be read" }
+}
+
+/// A part of what a rule found. Offsets are in UTF-16 units from where that starts.
+priv struct FoundGroup { at: u64, text: str }
+
+/// What a rule found.
+priv struct Found {
+    text: str
+    /// The groups from the first on.
+    groups: Vec<Option<FoundGroup>>
+}
+
+priv fn read_found(text: str, c: regex.Captures) -> Option<Found> {
+    let (start, end) = c.group(0) ?? return .None
+    let groups: Vec<Option<FoundGroup>> = []
+    for i in 1..c.len() {
+        if c.group(i) is .Some(g) { groups.push(.Some(FoundGroup { at: utf16_len(text[start..g.0]), text: text[g.0..g.1].clone() })) } else { groups.push(.None) }
+    }
+    .Some(Found { text: text[start..end].clone(), groups })
+}
+
+/// A group by its number, where 0 is all.
+priv fn Found.group(f: Found, index: u64) -> Option<str> {
+    if index == 0 { return .Some(f.text.clone()) }
+    if index > f.groups.len() { return .None }
+    match f.groups[index - 1] { .Some(g) => .Some(g.text.clone()), .None => .None }
+}
+
+/// What a pattern finds that ends where the text ends.
+priv fn find_rule(r: ReadRule, text: str) -> Option<Found> {
+    let work = r.pattern.work()
+    let c = regex.captures_bytes(r.pattern, mut work, text, 0) ?? return .None
+    let (start, end) = c.group(0) ?? return .None
+    if end != text.len() || start == end { return .None }
+    if r.rule.not_after != "" && text[0..start].ends_with(r.rule.not_after) { return .None }
+    if r.rule.not_in_word && is_in_word(char_before(text, start)) { return .None }
+    read_found(text, c)
+}
+
+/// The attributes a rule gives what it makes.
+priv fn rule_attrs(attrs: Vec<RuleAttr>, f: Found) -> Attrs {
+    let out = Attrs.new()
+    for a in attrs {
+        let value: std.json.Value = match a.value {
+            .Group { index } => match f.group(index) { .Some(t) => .Str(t), .None => .Null },
+            .Number { index } => match (try std.num.parse_u64(f.group(index) ?? "")).ok() { .Some(n) => std.json.Value.from_u64(n), .None => .Null },
+            .Matches { index, text } => .Bool((f.group(index) ?? "") == text),
+            .Always { value } => value.clone(),
+        }
+        out.set(a.name, value)
+    }
+    out
+}
+
+/// The name under which a transaction's `meta` says that a rule made it: what was typed and where.
+pub const INPUT_RULE_META: str = "inputRule"
+
+/// What typing text in the place of what is between two positions makes, as changes to apply in turn.
+/// The first is the typing and the second what a rule makes of it, so that undoing takes back only
+/// that. Where no rule applies there are none.
+pub fn InputRules.typed(rules: InputRules, s: EditorState, from: u64, to: u64, text: str) -> Vec<Transaction> {
+    let rule_tr = applied_rule(rules, s, from, to, text) ?? return []
+    if text == "" { return [rule_tr] }
+    let typed = s.tr()
+    if (try typed.insert_text_at(s.schema, text, from, to)) is .Err(_) { return [rule_tr] }
+    typed.origin = .Some(.Input)
+    let next = state_at(s, typed.doc(), typed.selection(s.schema))
+    next.revision += 1
+    next.stored_marks = typed.stored_marks()
+    let converting = next.tr()
+    let undo = typed.transform.inverted.clone()
+    undo.reverse()
+    for step in undo { if !step_in(mut converting, s.schema, step.clone()) { return [rule_tr] } }
+    if !add_transaction(mut converting, s.schema, rule_tr) { return [rule_tr] }
+    converting.closes_history = true
+    if rule_tr.meta.has(INPUT_RULE_META) { converting.meta.set(INPUT_RULE_META, typed_meta(from, from + utf16_len(text), text, true)) }
+    [typed, converting]
+}
+
+/// What a rule makes of Enter after the text before the cursor.
+pub fn InputRules.entered(rules: InputRules, s: EditorState) -> Option<Transaction> {
+    let pos = s.selection.cursor() ?? return .None
+    let tr = applied_rule(rules, s, pos, pos, "\n") ?? return .None
+    if tr.meta.has(INPUT_RULE_META) { tr.meta.set(INPUT_RULE_META, typed_meta(pos, pos, "", false)) }
+    .Some(move tr)
+}
+
+priv fn typed_meta(from: u64, to: u64, text: str, is_typed: bool) -> std.json.Value {
+    let o = std.json.object()
+    put_pos(mut o, "from", from)
+    put_pos(mut o, "to", to)
+    put_member(mut o, "text", .Str(text.clone()))
+    put_member(mut o, "typed", .Bool(is_typed))
+    o.finish()
+}
+
+/// What the first rule that applies makes, from the state before the text is typed.
+priv fn applied_rule(rules: InputRules, s: EditorState, from: u64, to: u64, text: str) -> Option<Transaction> {
+    if from > to || to > s.doc.content.size { return .None }
+    let start = resolve_in(s.doc, from)
+    if !start.parent().inline_content() { return .None }
+    let before = "${last_chars(start.parent().text_between(s.schema, 0, start.parent_offset, "", .Some("\u{FFFC}")), MAX_MATCH)}$text"
+    let typed = utf16_len(text)
+    let has_code_mark = start.marks().any({ m => m.kind.is_code() })
+    let is_code = start.parent().kind.is_code()
+    for r in rules.rules {
+        if has_code_mark && !r.rule.in_code_mark { continue }
+        if is_code && r.rule.in_code == .No { continue }
+        if !is_code && r.rule.in_code == .Only { continue }
+        let .Some(f) = find_rule(r, before) else { continue }
+        let length = utf16_len(f.text)
+        if length < typed || from < length - typed { continue }
+        let there = length - typed
+        let .Some(tr) = apply_rule(s, r.rule.action, f, from - there, to, there) else { continue }
+        tr.closes_history = true
+        if r.rule.is_undoable { tr.meta.set(INPUT_RULE_META, typed_meta(from, to, text, false)) }
+        return .Some(move tr)
+    }
+    .None
+}
+
+/// The last characters of a text.
+priv fn last_chars(text: str, count: u64) -> str {
+    let all = char_count(text)
+    if all <= count { return text.clone() }
+    let out = ""
+    let i: u64 = 0
+    for c in text.chars() {
+        if i >= all - count { std.text.push_char(mut out, std.text.Char(c)) }
+        i += 1
+    }
+    out
+}
+
+/// What an action does with what is found from `start` to `end`, of which the first `there` units are
+/// in the document already.
+priv fn apply_rule(s: EditorState, action: RuleAction, f: Found, start: u64, end: u64, there: u64) -> Option<Transaction> {
+    match action {
+        .Text { text } => put_text(s, text, f, start, end),
+        .Wrap { node, attrs, is_numbered } => wrap_by_rule(s, s.schema.node_type(node) ?? return .None, rule_attrs(attrs, f), if is_numbered { f.group(1) } else { .None }, is_numbered, start, end),
+        .SetBlock { node, attrs } => set_block_by_rule(s, s.schema.node_type(node) ?? return .None, rule_attrs(attrs, f), start, end),
+        .Mark { mark, attrs, group } => mark_by_rule(s, s.schema.mark_type(mark) ?? return .None, rule_attrs(attrs, f), f, group ?? f.groups.len(), start, end, there),
+        .Node { node, attrs } => node_by_rule(s, s.schema.node_type(node) ?? return .None, rule_attrs(attrs, f), f, start, end),
+    }
+}
+
+priv fn put_text(s: EditorState, text: str, f: Found, start: u64, end: u64) -> Option<Transaction> {
+    let insert = text.clone()
+    let from = start
+    if f.groups.len() > 0 && f.groups[0] is .Some(g) {
+        let all = utf16_len(f.text)
+        insert.push(utf16_slice(f.text, g.at + utf16_len(g.text), all))
+        from += g.at
+        if from > end {
+            // The group starts in what is typed: what is typed before it goes in, too.
+            insert = "${utf16_slice(f.text, g.at - (from - end), g.at)}$insert"
+            from = end
+        }
+    }
+    let tr = s.tr()
+    if (try tr.insert_text_at(s.schema, insert, from, end)) is .Err(_) { return .None }
+    .Some(move tr)
+}
+
+priv fn wrap_by_rule(s: EditorState, kind: NodeType, attrs: Attrs, number: Option<str>, is_numbered: bool, start: u64, end: u64) -> Option<Transaction> {
+    let schema: view Schema = s.schema
+    let tr = s.tr()
+    if (try tr.transform.delete(schema, start, end)) is .Err(_) { return .None }
+    let at = resolve_in(tr.doc(), start)
+    let range = at.block_range(at) ?? return .None
+    let wrappers = find_wrapping(tr.doc(), schema, range, kind, attrs) ?? return .None
+    if (try tr.transform.wrap(schema, range, wrappers)) is .Err(_) { return .None }
+    let joins = false
+    if resolve_in(tr.doc(), start - 1).node_before() is .Some(before) && before.kind == kind && can_join(tr.doc(), schema, start - 1) {
+        let next = before.len() + (before.attrs.get_u64("start") ?? 1)
+        joins = !is_numbered || (try std.num.parse_u64(number ?? "")).ok() == .Some(next)
+    }
+    if joins && (try tr.transform.join(schema, start - 1)) is .Err(_) { return .None }
+    .Some(move tr)
+}
+
+priv fn set_block_by_rule(s: EditorState, kind: NodeType, attrs: Attrs, start: u64, end: u64) -> Option<Transaction> {
+    let at = resolve_in(s.doc, start)
+    if at.depth == 0 { return .None }
+    let d = at.depth - 1
+    if !at.node(d).can_replace_with(s.schema, at.index(d), at.index_after(d), kind, []) { return .None }
+    let tr = s.tr()
+    if (try tr.transform.delete(s.schema, start, end)) is .Err(_) { return .None }
+    if (try tr.transform.set_block_type(s.schema, start, start, kind, attrs)) is .Err(_) { return .None }
+    .Some(move tr)
+}
+
+priv fn mark_by_rule(s: EditorState, kind: MarkType, attrs: Attrs, f: Found, group: u64, start: u64, end: u64, there: u64) -> Option<Transaction> {
+    if !resolve_in(s.doc, start).parent().kind.allows_mark_type(s.schema, kind) { return .None }
+    let mark = (try kind.create(s.schema, attrs)).ok() ?? return .None
+    let tr = s.tr()
+    if !mark_found(mut tr, s, f, group, start, end, there, mark) { return .None }
+    tr.remove_stored_mark(s.schema, .Type { kind })
+    .Some(move tr)
+}
+
+/// How many UTF-16 units of white space a text starts with.
+priv fn leading_space(text: str) -> u64 {
+    let out: u64 = 0
+    for c in text.chars() {
+        if !std.text.is_whitespace(std.text.Char(c)) { return out }
+        out += if c > 0xFFFF { 2 } else { 1 }
+    }
+    out
+}
+
+/// Leaves a group of what is found, with a mark on it, and the white space before all. The end of what
+/// is found may be only typed and not in the document.
+priv fn mark_found(mut tr: Transaction, s: EditorState, f: Found, group: u64, start: u64, end: u64, there: u64, mark: Mark) -> bool {
+    if group == 0 || group > f.groups.len() { return false }
+    let .Some(g) = f.groups[group - 1] else { return false }
+    if g.text.trim() == "" { return false }
+    let schema: view Schema = s.schema
+    let length = utf16_len(g.text)
+    let spaces = std.num.min<u64>(leading_space(f.text), g.at)
+    let mark_start = start + spaces
+    let text_start = start + g.at
+    let text_end = text_start + length
+    // Where what is in the document of it ends.
+    let known = std.num.min<u64>(start + there, end)
+    let from = std.num.min<u64>(text_start, known)
+    let to = std.num.min<u64>(text_end, known)
+    if from < to {
+        let w = s.doc.walk(from, to)
+        while w.next() { if w.node().is_text() && w.node().marks.any({ m => m.kind != mark.kind && m.kind.excludes(schema, mark.kind) }) { return false } }
+    }
+    if to < end && (try tr.transform.delete(schema, to, end)) is .Err(_) { return false }
+    if from > mark_start && (try tr.transform.delete(schema, mark_start, from)) is .Err(_) { return false }
+    if mark_start > known && (try tr.insert_text_at(schema, utf16_slice(f.text, known - start, spaces), known, known)) is .Err(_) { return false }
+    let has = std.num.min<u64>(known.saturating_sub(text_start), length)
+    if has < length && (try tr.insert_text_at(schema, utf16_slice(g.text, has, length), mark_start + has, mark_start + has)) is .Err(_) { return false }
+    !((try tr.transform.add_mark(schema, mark_start, mark_start + length, mark)) is .Err(_))
+}
+
+priv fn node_by_rule(s: EditorState, kind: NodeType, attrs: Attrs, f: Found, start: u64, end: u64) -> Option<Transaction> {
+    let schema: view Schema = s.schema
+    let node = (try kind.create(schema, attrs.clone(), Fragment.new(), [])).ok() ?? return .None
+    let tr = s.tr()
+    let place: Option<FoundGroup> = if f.groups.len() > 0 { f.groups[0].clone() } else { .None }
+    if place is .Some(g) && g.text != "" {
+        // The node takes the group's place. What is typed after the group stays.
+        let from = std.num.min<u64>(start + g.at, end)
+        let to = std.num.min<u64>(start + g.at + utf16_len(g.text), end)
+        let rest = utf16_slice(f.text, g.at + utf16_len(g.text), utf16_len(f.text))
+        if rest != "" && (try tr.insert_text_at(schema, rest, to, end)) is .Err(_) { return .None }
+        if (try tr.transform.replace_with(schema, from, to, [node])) is .Err(_) { return .None }
+    } else {
+        if !kind.is_inline() && start == 0 { return .None }
+        if (try tr.transform.insert(schema, if kind.is_inline() { start } else { start - 1 }, [node])) is .Err(_) { return .None }
+        let from = tr.transform.mapping.map(start, .After)
+        let to = tr.transform.mapping.map(end, .After)
+        if (try tr.transform.delete(schema, from, to)) is .Err(_) { return .None }
+    }
+    tr.is_scrolling = true
+    .Some(move tr)
+}
+
+// Taking a rule back.
+
+/// What the last input rule did, until something else changes.
+priv struct LastRule {
+    /// The steps that take back what it did, in turn.
+    undo: Vec<Step>
+    from: u64
+    to: u64
+    text: str
+    /// Whether the text was typed before the rule made something of it.
+    is_typed: bool
+}
+
+/// What a transaction leaves of the record of the last rule.
+priv fn next_last_rule(before: Option<LastRule>, tr: Transaction) -> Option<LastRule> {
+    if tr.meta.get_view(INPUT_RULE_META) is .Some(m) {
+        let undo = tr.transform.inverted.clone()
+        undo.reverse()
+        return .Some(LastRule {
+            undo, from: number_in(m, "from"), to: number_in(m, "to"),
+            text: match m.get_view("text") { .Some(t) => t.as_str() ?? "", .None => "" },
+            is_typed: match m.get_view("typed") { .Some(t) => t.as_bool() ?? false, .None => false },
+        })
+    }
+    if tr.is_selection_set || tr.transform.is_changed() { .None } else { before.clone() }
+}
+
+priv fn number_in(m: std.json.Value, name: str) -> u64 { match m.get_view(name) { .Some(v) => v.as_u64() ?? 0, .None => 0 } }
+
+/// Takes back what the last input rule made, and leaves what was typed.
+priv fn run_undo_input_rule(s: EditorState, mut out: Out) -> bool {
+    let .Some(rule) = s.last_rule else { return false }
+    if !out.is_run { return true }
+    let tr = s.tr()
+    for step in rule.undo { if !step_in(mut tr, s.schema, step.clone()) { return false } }
+    if !rule.is_typed {
+        if rule.text == "" {
+            if rule.from < rule.to && (try tr.transform.delete(s.schema, rule.from, rule.to)) is .Err(_) { return false }
+        } else {
+            let marks = resolve_in(tr.doc(), rule.from).marks()
+            if (try tr.transform.replace_with(s.schema, rule.from, rule.to, [s.schema.text(rule.text, marks)])) is .Err(_) { return false }
+        }
+    }
+    put(mut out, move tr)
+    true
+}

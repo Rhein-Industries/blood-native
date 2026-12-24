@@ -1,0 +1,377 @@
+// Ported from nsh crates/nsh-base/src/dock/{dock_area,compact}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Where everything in an area is once it has a size: tab bars, what they show, docks, and the
+/// handles between them.
+namespace docks
+
+/// An area narrower than this is better drawn `compact`.
+pub const COMPACT_WIDTH: f64 = 600.0
+/// What a drawer leaves of an area beside it, for a press that puts it away.
+pub const DRAWER_GAP: f64 = 48.0
+
+/// What an area is drawn in, and how.
+@derive(Copy) pub struct Room {
+    pub size: layout.Size = layout.Size {}
+    /// The height of a tab bar.
+    pub bar: f64 = 36.0
+    /// The height of a strip above each dock, for its title.
+    pub header: f64 = 0.0
+    /// One group of the center at a time under one bar with the tabs of all of them, and one dock at a
+    /// time above it: `Area.presented`.
+    pub compact: bool = false
+    /// Everything goes from right to left, so the left dock is on the right.
+    pub rtl: bool = false
+}
+
+/// A tab bar and what it shows.
+pub struct Spot {
+    /// The group, or 0 for the bar of a compact area.
+    pub group: u64
+    pub place: Place = .Center
+    /// The panels that have a tab in the bar, in order.
+    pub tabs: Vec<str>
+    /// The one of them that is displayed.
+    pub shown: Option<str>
+    pub bar: layout.Rect
+    pub content: layout.Rect
+    /// Off for what is in a closed dock or behind a zoomed group. It is where it would be otherwise.
+    pub visible: bool = true
+}
+
+/// What a handle moves: the boundary after the visible node `at` of a split, counted from the start,
+/// or the edge of a dock.
+@derive(Copy, Eq) pub enum Grip { Split { split: u64, at: u64 }, Edge(panes.Side) }
+
+pub struct Handle {
+    pub grip: Grip
+    pub axis: panes.Axis
+    /// One point thick, and all of the room that the handle takes.
+    pub line: layout.Rect
+    /// The split it is in, or the whole area for the edge of a dock.
+    pub within: layout.Rect
+    /// The size of what is before it, or of the dock.
+    pub value: panes.HandleValue
+    pub visible: bool = true
+}
+
+/// The surface of a dock.
+pub struct DockSpot { pub side: panes.Side, pub frame: layout.Rect, pub header: layout.Rect, pub visible: bool = true }
+
+pub enum Piece { Bar(Spot), Handle(Handle), Dock(DockSpot) }
+
+/// The pieces of an area in the order they are read: first the left dock, the center, then the docks
+/// at the bottom and on the right. A dock comes before its bars. In a compact area all docks come
+/// last, as they are above the center.
+pub struct Plan {
+    pub room: Room
+    pub pieces: Vec<Piece> = []
+    /// The center, if nothing in it is shown.
+    pub empty: Option<layout.Rect> = .None
+}
+
+/// The panel of group `id` that is displayed: the active one, or the first one that shows if that one
+/// is in `hidden`.
+pub fn Area.shown(a: Area, id: u64, hidden: Set<str>) -> Option<str> {
+    let .Some(n) = a.node(id) else { return .None }
+    if n.active < n.panels.len() && !hidden.contains(n.panels[n.active]) { return .Some(n.panels[n.active].clone()) }
+    for p in n.panels { if !hidden.contains(p) { return .Some(p.clone()) } }
+    .None
+}
+
+/// The group that a compact area shows: the one of the center that was used last, or its first.
+pub fn Area.front(a: Area, hidden: Set<str>) -> Option<u64> {
+    if a.center.find(a.current).is_some() && a.shown(a.current, hidden).is_some() { return .Some(a.current) }
+    for g in a.groups() { if g.place == .Center && a.shown(g.id, hidden).is_some() { return .Some(g.id) } }
+    .None
+}
+
+/// Whether anything in or under the node shows.
+priv fn has_shown(n: Node, hidden: Set<str>) -> bool {
+    for p in n.panels { if !hidden.contains(p) { return true } }
+    for c in n.children { if has_shown(c, hidden) { return true } }
+    false
+}
+
+/// The nodes of a split as panels of a group whose handles share the room among them. The last one
+/// that shows takes what is left, whatever size it was given.
+priv fn split_panels(n: Node, hidden: Set<str>) -> Vec<panes.Panel> {
+    let out: Vec<panes.Panel> = []
+    let last: Option<u64> = .None
+    for i in 0..n.children.len() {
+        let visible = has_shown(n.children[i], hidden)
+        if visible { last = .Some(i) }
+        out.push(panes.Panel { id: "${n.children[i].id}", size: n.children[i].size, visible })
+    }
+    if last is .Some(i) { out[i].size = .None }
+    move out
+}
+
+/// The model that shares `size` among the nodes of a split.
+priv fn split_group(n: Node, hidden: Set<str>, size: layout.Size) -> panes.Group {
+    let g = panes.Group.new(n.axis())
+    g.set_panels(split_panels(n, hidden))
+    let _ = g.place(size)
+    move g
+}
+
+/// What a split stores once its visible nodes have the sizes `shown`: those, and for the others what
+/// they had.
+priv fn split_sizes(n: Node, hidden: Set<str>, shown: Vec<f64>) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    let at: u64 = 0
+    for c in n.children {
+        if !has_shown(c, hidden) || at >= shown.len() {
+            out.push(c.size)
+            continue
+        }
+        out.push(.Some(shown[at]))
+        at += 1
+    }
+    move out
+}
+
+priv fn rect_of(place: layout.Rect, inside: layout.Rect) -> layout.Rect {
+    layout.Rect { x: place.x + inside.x, y: place.y + inside.y, ..inside }
+}
+
+/// `r` without `length` at its top, and that part.
+priv fn cut_top(r: layout.Rect, length: f64) -> (layout.Rect, layout.Rect) {
+    let h = length.min(r.h)
+    (layout.Rect { h, ..r }, layout.Rect { y: r.y + h, h: r.h - h, ..r })
+}
+
+/// Collects the pieces of one part of an area.
+priv struct Sketch { room: Room, hidden: Set<str>, visible: bool = true, pieces: Vec<Piece> = [] }
+
+priv fn lay_node(mut k: Sketch, a: Area, n: Node, place: Place, r: layout.Rect, live: Live) {
+    if !n.is_split() {
+        let (bar, content) = cut_top(r, k.room.bar)
+        let tabs: Vec<str> = [p.clone() for p in n.panels if !k.hidden.contains(p)]
+        let visible = k.visible && !tabs.is_empty()
+        k.pieces.push(.Bar(Spot { group: n.id, place, tabs: move tabs, shown: a.shown(n.id, k.hidden), bar, content, visible }))
+        return
+    }
+    let size = layout.Size { w: r.w, h: r.h }
+    let g = split_group(n, k.hidden, size)
+    // While one of its handles is dragged, the sizes are the drag's.
+    if live.split is .Some(d) && d.split == n.id {
+        g = d.group.clone()
+        let _ = g.place(size)
+    }
+    let frames = g.frames()
+    let bars = g.handles()
+    let at: u64 = 0
+    for i in 0..n.children.len() {
+        let c = n.children[i]
+        // A node that is not shown is as large as the split: it has no room of its own.
+        let .Some(f) = frames[i] else {
+            let was = k.visible
+            k.visible = false
+            lay_node(mut k, a, c, place, r, live)
+            k.visible = was
+            continue
+        }
+        lay_node(mut k, a, c, place, rect_of(r, f), live)
+        if at < bars.len() {
+            let value = g.value(at) ?? panes.HandleValue { now: 0.0, min: 0.0, max: .None }
+            k.pieces.push(.Handle(Handle { grip: .Split { split: n.id, at }, axis: n.axis(), line: rect_of(r, bars[at].line), within: r, value, visible: k.visible }))
+        }
+        at += 1
+    }
+}
+
+/// The sizing of the dock along `side`, in an area `size` large where the one opposite takes
+/// `opposite`.
+priv fn sizing(d: Dock, size: layout.Size, opposite: f64) -> panes.DockSizing {
+    panes.DockSizing { side: d.side, area: layout.Rect { w: size.w, h: size.h }, opposite, collapsible: d.collapsible }
+}
+
+/// What the dock along `side` is shown at while it is open.
+priv fn Area.dock_room(a: Area, side: panes.Side, size: layout.Size, hidden: Set<str>, live: Live) -> f64 {
+    let .Some(d) = a.dock(side) else { return 0.0 }
+    let s = sizing(d, size, opposite(a, side, hidden))
+    if live.edge is .Some(e) && e.side == side { return s.dragged(e.raw) }
+    s.fit(d.size)
+}
+
+/// The room that the dock across from `side` wants.
+priv fn opposite(a: Area, side: panes.Side, hidden: Set<str>) -> f64 {
+    let other: panes.Side = match side { .Left => .Right, .Right => .Left, .Bottom => return 0.0 }
+    if a.takes_room(other, hidden) && a.dock(other) is .Some(d) { d.size } else { 0.0 }
+}
+
+/// Whether the dock along `side` is open and has something to show.
+priv fn Area.takes_room(a: Area, side: panes.Side, hidden: Set<str>) -> bool { a.is_dock_open(side) && !a.is_dock_empty(side, hidden) }
+
+priv fn lay_dock(mut k: Sketch, a: Area, side: panes.Side, r: layout.Rect, live: Live) {
+    let .Some(d) = a.dock(side) else { return }
+    let inner = r
+    let edge: Option<Piece> = .None
+    // The line is on the edge that faces the center. A drawer has none.
+    if !k.room.compact {
+        let s = sizing(d, k.room.size, opposite(a, side, k.hidden))
+        let bar = panes.Bar.hugging(s.axis(), s.edge(), layout.Size { w: r.w, h: r.h }, .None)
+        let thick = panes.HANDLE_LINE
+        inner = match side {
+            .Left => layout.Rect { w: (r.w - thick).max(0.0), ..r }
+            .Right => layout.Rect { x: r.x + thick, w: (r.w - thick).max(0.0), ..r }
+            .Bottom => layout.Rect { y: r.y + thick, h: (r.h - thick).max(0.0), ..r }
+        }
+        let value = panes.HandleValue { now: s.axis().length(r).round(), min: s.min, max: .Some(s.clamp(panes.MAX_SIZE)) }
+        edge = .Some(.Handle(Handle { grip: .Edge(side), axis: s.axis(), line: rect_of(r, bar.line), within: s.area, value, visible: k.visible }))
+    }
+    let (header, content) = cut_top(inner, k.room.header)
+    k.pieces.push(.Dock(DockSpot { side, frame: r, header, visible: k.visible }))
+    let first = side != .Left
+    if first && edge is .Some(e) { k.pieces.push(e.clone()) }
+    lay_node(mut k, a, d.root, d.place(), content, live)
+    if !first && edge is .Some(e) { k.pieces.push(e.clone()) }
+}
+
+/// Lays the area out. Panels in `hidden` have no tab, and what holds only such panels takes no room.
+/// `live` says what is on its way: a handle that is dragged, or a drawer.
+pub fn Area.arrange(a: Area, room: Room, hidden: Set<str>, live: Live) -> Plan {
+    let k = Sketch { room, hidden: hidden.clone() }
+    let empty = if room.compact { a.lay_compact(mut k, live) } else { a.lay_full(mut k, live) }
+    let Sketch { pieces, .. } = move k
+    let p = Plan { room, pieces: move pieces, empty }
+    if room.rtl { p.mirror() }
+    move p
+}
+
+priv fn Area.lay_full(a: Area, mut k: Sketch, live: Live) -> Option<layout.Rect> {
+    let w = k.room.size.w
+    let h = k.room.size.h
+    let left = a.dock_room(.Left, k.room.size, k.hidden, live)
+    let right = a.dock_room(.Right, k.room.size, k.hidden, live)
+    let has_left = a.takes_room(.Left, k.hidden)
+    let has_right = a.takes_room(.Right, k.hidden)
+    // Two docks that are wider than the area together share it.
+    if has_left && has_right && left + right > w && left + right > 0.0 {
+        let part = w / (left + right)
+        left *= part
+        right *= part
+    }
+    let bottom = a.dock_room(.Bottom, k.room.size, k.hidden, live)
+    let x = if has_left { left } else { 0.0 }
+    let room_w = (w - x - (if has_right { right } else { 0.0 })).max(0.0)
+    let has_bottom = a.takes_room(.Bottom, k.hidden)
+    let room_h = (h - (if has_bottom { bottom } else { 0.0 })).max(0.0)
+    let clear = a.zoomed == 0
+
+    k.visible = clear && has_left
+    lay_dock(mut k, a, .Left, layout.Rect { w: left, h }, live)
+    let center = layout.Rect { x, w: room_w, h: room_h }
+    k.visible = clear
+    lay_node(mut k, a, a.center, .Center, center, live)
+    k.visible = clear && has_bottom
+    lay_dock(mut k, a, .Bottom, layout.Rect { x, y: h - bottom, w: room_w, h: bottom }, live)
+    k.visible = clear && has_right
+    lay_dock(mut k, a, .Right, layout.Rect { x: w - right, w: right, h }, live)
+
+    if clear { return if has_shown(a.center, k.hidden) { .None } else { .Some(center) } }
+    let (bar, content) = cut_top(layout.Rect { w, h }, k.room.bar)
+    for x in mut k.pieces { x = in_front(x.clone(), a.zoomed, bar, content) }
+    .None
+}
+
+/// The piece, all over the area if it is the bar of `group`.
+priv fn in_front(move x: Piece, group: u64, bar: layout.Rect, content: layout.Rect) -> Piece {
+    match move x {
+        .Bar(s) if s.group == group => .Bar(Spot { bar, content, visible: true, ..s })
+        other => move other
+    }
+}
+
+priv fn Area.lay_compact(a: Area, mut k: Sketch, live: Live) -> Option<layout.Rect> {
+    let w = k.room.size.w
+    let h = k.room.size.h
+    let all = layout.Rect { w, h }
+    let (bar, content) = cut_top(all, k.room.bar)
+    let front = a.front(k.hidden)
+    let tabs: Vec<str> = [p.clone() for p in a.center.all_panels() if !k.hidden.contains(p)]
+    let shown: Option<str> = if front is .Some(id) { a.shown(id, k.hidden) } else { .None }
+    k.pieces.push(.Bar(Spot { group: 0, tabs: move tabs, shown, bar, content, visible: front.is_some() }))
+    for d in a.docks {
+        let across = if d.side == .Bottom { h } else { w }
+        let least = across.min(panes.MIN_SIZE)
+        let size = d.size.min((across - DRAWER_GAP).max(least))
+        // It slides in from outside of the area.
+        let part = live.drawer_part(d.side)
+        k.visible = live.drawer is .Some(x) && x.side == d.side
+        let r = match d.side {
+            .Left => layout.Rect { x: size * (part - 1.0), w: size, h }
+            .Right => layout.Rect { x: w - size * part, w: size, h }
+            .Bottom => layout.Rect { y: h - size * part, w, h: size }
+        }
+        lay_dock(mut k, a, d.side, r, live)
+    }
+    if front.is_some() { .None } else { .Some(all) }
+}
+
+/// The dock that is above the center of a compact area.
+pub fn Area.drawer(a: Area, hidden: Set<str>) -> Option<panes.Side> {
+    if a.presented is .Some(side) && !a.is_dock_empty(side, hidden) { return .Some(side) }
+    .None
+}
+
+priv fn Plan.mirror(mut p: Plan) {
+    let w = p.room.size.w
+    for x in mut p.pieces {
+        x = match x.clone() {
+            .Bar(s) => .Bar(Spot { bar: flipped(s.bar, w), content: flipped(s.content, w), ..s })
+            .Handle(h) => .Handle(Handle { line: flipped(h.line, w), within: flipped(h.within, w), ..h })
+            .Dock(d) => .Dock(DockSpot { frame: flipped(d.frame, w), header: flipped(d.header, w), ..d })
+        }
+    }
+    if p.empty is .Some(r) { p.empty = .Some(flipped(r, w)) }
+}
+
+priv fn flipped(r: layout.Rect, w: f64) -> layout.Rect { layout.Rect { x: w - r.x - r.w, ..r } }
+
+/// The bars of the area, in order.
+pub fn Plan.bars(p: Plan) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for x in p.pieces { if x is .Bar(s) { out.push(s.clone()) } }
+    move out
+}
+
+/// The bar with the tab of `panel`.
+pub fn Plan.bar_of(p: Plan, panel: str) -> Option<Spot> {
+    for i in 0..p.pieces.len() { if p.pieces[i] is .Bar(s) && s.tabs.contains(panel) { return .Some(s.clone()) } }
+    .None
+}
+
+pub fn Plan.handle(p: Plan, grip: Grip) -> Option<Handle> {
+    for i in 0..p.pieces.len() { if p.pieces[i] is .Handle(h) && h.grip == grip { return .Some(h.clone()) } }
+    .None
+}
+
+/// The group next to `group` on `side` as drawn: the nearest one, or of those the one with the longest
+/// edge in common.
+pub fn Plan.beside(p: Plan, group: u64, side: placement.Side) -> Option<u64> {
+    let from: Option<layout.Rect> = .None
+    for s in p.bars() { if s.visible && s.group == group { from = .Some(frame_of(s)) } }
+    let .Some(a) = from else { return .None }
+    let best: Option<u64> = .None
+    let nearest = std.f64.INFINITY
+    let longest = 0.0
+    for s in p.bars() {
+        if !s.visible || s.group == group { continue }
+        let b = frame_of(s)
+        let far = match side {
+            .Left => a.x - b.x - b.w
+            .Right => b.x - a.x - a.w
+            .Top => a.y - b.y - b.h
+            .Bottom => b.y - a.y - a.h
+        }
+        let shared = if side.is_horizontal() { (a.y + a.h).min(b.y + b.h) - a.y.max(b.y) } else { (a.x + a.w).min(b.x + b.w) - a.x.max(b.x) }
+        // Handles, and what rounding leaves, are between neighbors.
+        if far < -1.0 || shared <= 0.0 || far > nearest || (far == nearest && shared <= longest) { continue }
+        nearest = far
+        longest = shared
+        best = .Some(s.group)
+    }
+    best
+}
+
+priv fn frame_of(s: Spot) -> layout.Rect { layout.Rect { h: s.bar.h + s.content.h, ..s.bar } }

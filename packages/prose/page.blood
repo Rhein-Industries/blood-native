@@ -1,0 +1,776 @@
+/// A document laid out: where each of its blocks and lines is. Plain data, made again only for the
+/// blocks that change.
+namespace prose
+
+/// What stands at a place of the page.
+@derive(Eq) pub enum PartKind {
+    Text { block: TextBlock }
+    Rule
+    /// `is_sized` once its shape is known, so that it fills its place.
+    Image { src: str, alt: str, is_sized: bool }
+    /// The line beside a quote.
+    Bar
+    /// The dot or number of a list item.
+    Marker { text: str }
+    Check { checked: bool }
+    /// Behind a block of code.
+    Panel
+    /// Around all cells of a table.
+    Table
+    Cell { is_header: bool }
+    /// A node without text that the page has no picture for, shown by its name.
+    Other { name: str }
+}
+
+@derive(Eq) pub struct TextBlock {
+    pub lines: Vec<Line>
+    pub align: Align = .Start
+    pub is_rtl: bool = false
+    pub is_code: bool = false
+    /// 1 to 6 for a heading, 0 for other text.
+    pub level: u64 = 0
+    /// The size and color of its text.
+    pub base: style.TextStyle
+}
+
+/// Something to draw. Its place is within the section it belongs to.
+@derive(Eq) pub struct Part {
+    pub kind: PartKind
+    /// The node's own range; for text the range inside of it. From the start of the section.
+    pub from: u64
+    pub to: u64
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    /// The innermost cell of a table that it stands in, as where that starts.
+    pub cell: Option<u64> = .None
+}
+
+/// Whether the cursor can go to it.
+priv fn Part.is_stop(p: Part) -> bool { p.kind is .Text { .. } | .Image { .. } | .Rule | .Other { .. } }
+
+/// A cell of a table: its node, and the rows and columns it covers.
+@derive(Copy, Eq) pub struct GridCell { pub from: u64, pub to: u64, pub rect: richtext.CellRect }
+
+/// The rows and columns of a table. Its places are within the section it belongs to.
+@derive(Eq) pub struct Grid {
+    /// The range of the table's node.
+    pub from: u64
+    pub to: u64
+    /// The cell of another table that it stands in.
+    pub cell: Option<u64> = .None
+    /// Where the columns start, and where the last one ends.
+    pub xs: Vec<f64>
+    /// The same for the rows.
+    pub ys: Vec<f64>
+    pub cells: Vec<GridCell>
+    /// Whether the user can make its columns and rows larger, and the last column too.
+    pub is_resizable: bool = true
+    pub is_last_resizable: bool = true
+    pub min_width: f64 = 25.0
+}
+
+/// Where a column is, from its left.
+pub fn Grid.column(g: Grid, at: u64) -> (f64, f64) { (std.num.min<f64>(g.xs[at], g.xs[at + 1]), std.f64.abs(g.xs[at + 1] - g.xs[at])) }
+
+/// A column or row of a table that is being made larger or smaller.
+@derive(Copy, Eq) pub struct Resize {
+    /// Where the table starts in the document.
+    pub table: u64
+    pub axis: richtext.Axis
+    pub index: u64
+    pub size: f64
+}
+
+/// A block of the document with all that is in it.
+pub struct Section {
+    priv node: richtext.Node
+    /// Whether some widths were guessed.
+    priv is_guess: bool = false
+    /// Where it starts in the document.
+    pub pos: u64
+    /// Where it starts on the page.
+    pub y: f64
+    pub h: f64
+    pub parts: Vec<Part>
+    /// The tables in it, those around others first.
+    pub grids: Vec<Grid>
+}
+
+/// How many positions the section takes.
+pub fn Section.size(s: Section) -> u64 { s.node.size() }
+
+pub struct Page {
+    pub width: f64
+    pub height: f64
+    pub sections: Vec<Section>
+    pub widths: Widths
+    /// How large the images are by themselves, as far as that is known.
+    priv images: Vec<(str, layout.Size)>
+    priv theme: Theme
+    priv is_rtl: bool
+    /// What the user is about to change a table to.
+    priv resize: Option<Resize> = .None
+    /// The section that is being laid out: where it starts, and its tables.
+    priv at: u64 = 0
+    priv grids: Vec<Grid> = []
+}
+
+/// An empty page. [[prose.Page.update]] fills it.
+pub fn Page.new(theme: Theme) -> Page {
+    Page { width: 0.0, height: 0.0, sections: [], widths: Widths {}, images: [], theme: theme.clone(), is_rtl: false }
+}
+
+/// Tells how large an image is by itself. The next update gives it that room, up to the width of the page.
+/// False when that was known.
+pub fn Page.set_image_size(mut p: Page, src: str, size: layout.Size) -> bool {
+    if size.w <= 0.0 || size.h <= 0.0 || image_size(p, src) == .Some(size) { return false }
+    p.images = p.images.filter({ one => one.0 != src })
+    p.images.push((src.clone(), size))
+    for i in 0..p.sections.len() {
+        if p.sections[i].parts.any({ part => part.kind is .Image { src: own, .. } && own == src }) { p.sections[i].is_guess = true }
+    }
+    true
+}
+
+/// Shows a table with a column or row as large as the user is making it, or as it is again. The next update
+/// does that.
+pub fn Page.set_resize(mut p: Page, resize: Option<Resize>) {
+    if p.resize == resize { return }
+    for now in [p.resize, resize] {
+        if now is .Some(r) && !p.sections.is_empty() {
+            let i = p.section_of(r.table)
+            p.sections[i].is_guess = true
+        }
+    }
+    p.resize = resize
+}
+
+priv fn image_size(p: Page, src: str) -> Option<layout.Size> {
+    for (own, size) in p.images { if own == src { return .Some(size) } }
+    .None
+}
+
+/// Where a place in the text stands: a part of a section and a line of it.
+@derive(Copy, Eq, Show) pub struct Spot { pub section: u64, pub part: u64, pub line: u64 }
+
+/// Lays `doc` out. Blocks that are as before keep their lines.
+pub fn Page.update(mut p: Page, doc: richtext.Node, s: richtext.Schema, theme: Theme, width: f64, is_rtl: bool) {
+    let old = std.mem.take(mut p.sections)
+    if p.width != width || p.theme != theme || p.is_rtl != is_rtl { old.clear() }
+    p.width = width
+    p.is_rtl = is_rtl
+    if p.theme != theme { p.theme = theme.clone() }
+    p.widths.missing.clear()
+    let blocks = doc.content().nodes()
+    // What is the same at the start and at the end stays.
+    let head: u64 = 0
+    while head < old.len() && head < blocks.len && old[head].node == blocks[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < old.len() - head && tail < blocks.len - head && old[old.len() - 1 - tail].node == blocks[blocks.len - 1 - tail] { tail += 1 }
+    let gone = old.len() - head - tail
+    // Taken from the end, so that the first comes first.
+    old.reverse()
+    let (pos, y): (u64, f64) = (0, 0.0)
+    for i in 0..blocks.len {
+        if i == head { for _ in 0..gone { let _ = old.try_pop() } }
+        let known: Option<Section> = if i < head || i >= blocks.len - tail { old.try_pop() } else { .None }
+        let section = match move known { .Some(before) if !before.is_guess => move before, _ => section_of(mut p, blocks[i], s, pos) }
+        section.pos = pos
+        section.y = y
+        y += section.h + p.theme.gap
+        pos += blocks[i].size()
+        p.sections.push(move section)
+    }
+    p.height = std.num.max<f64>(y - p.theme.gap, 0.0)
+}
+
+priv fn section_of(mut p: Page, node: richtext.Node, s: richtext.Schema, pos: u64) -> Section {
+    p.widths.is_guess = false
+    p.at = pos
+    let parts: Vec<Part> = []
+    let h = place_block(mut p, mut parts, node, s, 0, 0.0, 0.0, p.width, Around {})
+    // From right to left, everything stands the other way round.
+    let grids = std.mem.take(mut p.grids)
+    if p.is_rtl {
+        for part in mut parts { part.x = p.width - part.x - part.w }
+        for grid in mut grids { for x in mut grid.xs { x = p.width - x } }
+    }
+    Section { node: node.clone(), is_guess: p.widths.is_guess, pos: 0, y: 0.0, h, parts, grids }
+}
+
+/// What a block stands in.
+@derive(Copy) priv struct Around { cell: Option<u64> = .None, is_quoted: bool = false, depth: u64 = 0 }
+
+/// Between the cells of a table and what is in them.
+priv const CELL_PAD: f64 = 8.0
+priv const RULE_HEIGHT: f64 = 17.0
+priv const QUOTE_INDENT: f64 = 18.0
+
+/// Puts a block at `x` and `y`, as wide as `w`, and tells how high it is. `pos` is where it starts.
+priv fn place_block(mut p: Page, mut parts: Vec<Part>, n: richtext.Node, s: richtext.Schema, pos: u64, x: f64, y: f64, w: f64, around: Around) -> f64 {
+    let whole = Part { kind: .Rule, from: pos, to: pos + n.size(), x, y, w, h: 0.0, cell: around.cell }
+    if n.is_textblock() {
+        let base = p.theme.block_text(n, s, around.is_quoted)
+        let is_code = n.kind().is_code()
+        let pad = if is_code { p.theme.pad } else { 0.0 }
+        let is_rtl = !is_code && (first_reads_rtl(n.text_content(s)) ?? p.is_rtl)
+        let room = std.num.max<f64>(w - 2.0 * pad, 20.0)
+        let theme = p.theme.clone()
+        let lines = lines_of(n, s, theme, base, room, is_rtl, mut p.widths)
+        let h = lines[lines.len() - 1].y + lines[lines.len() - 1].h
+        if is_code {
+            let panel = whole.clone()
+            panel.kind = .Panel
+            panel.h = h + 2.0 * pad
+            parts.push(panel)
+        }
+        let align: Align = match str_attr(n.attrs(), "textAlign") { "center" => .Center, "right" | "end" => .End, _ => .Start }
+        // A text aligned to the right that reads from there is at its start.
+        let side: Align = if align == .End && is_rtl { .Start } else if str_attr(n.attrs(), "textAlign") == "left" && is_rtl { .End } else { align }
+        let level = if is_a(n, s, "heading") { std.num.clamp<u64>(number_attr(n.attrs(), "level", 1), 1, 6) } else { 0 }
+        parts.push(Part { kind: .Text { block: TextBlock { lines, align: side, is_rtl, is_code, level, base } }, from: pos + 1, to: pos + 1 + n.content().size(), x: x + pad, y: y + pad, w: room, h, ..whole })
+        return h + 2.0 * pad
+    }
+    let name = n.name(s)
+    if n.is_leaf() {
+        let (kind, h): (PartKind, f64) = match name {
+            "horizontalRule" => (.Rule, RULE_HEIGHT),
+            "image" => {
+                let src = str_attr(n.attrs(), "src")
+                let (iw, ih) = (length_attr(n, "width"), length_attr(n, "height"))
+                // One length, or none, goes by the shape of the image itself.
+                if (iw == 0.0 || ih == 0.0) && image_size(p, src) is .Some(own) {
+                    if iw == 0.0 { iw = if ih > 0.0 { own.w * ih / own.h } else { own.w } }
+                    if ih == 0.0 { ih = own.h * iw / own.w }
+                }
+                let shown = std.num.min<f64>(if iw > 0.0 { iw } else { w }, w)
+                whole.w = shown
+                (.Image { src, alt: str_attr(n.attrs(), "alt"), is_sized: iw > 0.0 && ih > 0.0 }, if iw > 0.0 && ih > 0.0 { ih * shown / iw } else if ih > 0.0 { ih } else { p.theme.image_height })
+            }
+            _ => (.Other { name: name.to_owned() }, std.f64.round(p.theme.size * p.theme.line_height)),
+        }
+        whole.kind = kind
+        whole.h = h
+        parts.push(whole)
+        return h
+    }
+    if name == "table" { return place_table(mut p, mut parts, n, s, whole, around) }
+    let inner = around
+    inner.depth += 1
+    let kind = list_kind(n, s)
+    if name == "blockquote" {
+        inner.is_quoted = true
+        let at = parts.len()
+        whole.kind = .Bar
+        parts.push(whole)
+        let h = place_blocks(mut p, mut parts, n, s, pos + 1, x + QUOTE_INDENT, y, w - QUOTE_INDENT, inner, p.theme.gap)
+        parts[at].h = h
+        return h
+    }
+    let .Some(list) = kind else { return place_blocks(mut p, mut parts, n, s, pos + 1, x, y, w, inner, p.theme.gap) }
+    let (at, h): (u64, f64) = (pos + 1, 0.0)
+    let line = std.f64.round(p.theme.size * p.theme.line_height)
+    let number = number_attr(n.attrs(), "start", 1)
+    for item in n.content().nodes() {
+        let mark: PartKind = match list {
+            .Numbers => .Marker { text: "$number." },
+            .Tasks => .Check { checked: is_checked(item) },
+            .Bullets => .Marker { text: match around.depth % 3 { 0 => "\u{2022}", 1 => "\u{25e6}", _ => "\u{25aa}" } },
+        }
+        parts.push(Part { kind: mark, from: at, to: at + item.size(), x, y: y + h, w: p.theme.indent, h: line, cell: around.cell })
+        h += place_blocks(mut p, mut parts, item, s, at + 1, x + p.theme.indent, y + h, w - p.theme.indent, inner, p.theme.item_gap) + p.theme.item_gap
+        at += item.size()
+        number += 1
+    }
+    std.num.max<f64>(h - p.theme.item_gap, 0.0)
+}
+
+/// Puts the blocks of a node below each other.
+priv fn place_blocks(mut p: Page, mut parts: Vec<Part>, n: richtext.Node, s: richtext.Schema, pos: u64, x: f64, y: f64, w: f64, around: Around, gap: f64) -> f64 {
+    let (at, h): (u64, f64) = (pos, 0.0)
+    for child in n.content().nodes() {
+        if h > 0.0 { h += gap }
+        h += place_block(mut p, mut parts, child, s, at, x, y + h, w, around)
+        at += child.size()
+    }
+    h
+}
+
+/// A length in an attribute, as a number or as text such as `120px`. 0 without one.
+priv fn length_attr(n: richtext.Node, name: str) -> f64 {
+    let .Some(value) = n.attr(name) else { return 0.0 }
+    if value.as_f64() is .Some(x) { return std.num.clamp<f64>(x, 0.0, 10000.0) }
+    std.num.clamp<f64>(points(value.as_str() ?? ""), 0.0, 10000.0)
+}
+
+// ---- finding places ----
+
+/// The sections that touch what is between two heights.
+pub fn Page.between(p: Page, top: f64, bottom: f64) -> (u64, u64) {
+    let first = section_at_y(p, top)
+    let end = first
+    while end < p.sections.len() && p.sections[end].y <= bottom { end += 1 }
+    (first, end)
+}
+
+/// The last section that starts at or above a height.
+priv fn section_at_y(p: Page, y: f64) -> u64 {
+    let (low, high): (u64, u64) = (0, p.sections.len())
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if p.sections[middle].y <= y { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// The section that a position is in or next to.
+pub fn Page.section_of(p: Page, pos: u64) -> u64 {
+    let (low, high): (u64, u64) = (0, p.sections.len())
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if p.sections[middle].pos <= pos { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// The line that a position in text is on.
+pub fn Page.spot_of(p: Page, pos: u64, side: richtext.Affinity = .Downstream) -> Option<Spot> {
+    if p.sections.is_empty() { return .None }
+    let section = p.section_of(pos)
+    let at = pos - p.sections[section].pos
+    for i in 0..p.sections[section].parts.len() {
+        let part: view Part = p.sections[section].parts[i]
+        let .Text { block } = part.kind else { continue }
+        if at < part.from || at > part.to { continue }
+        return .Some(Spot { section, part: i, line: line_at(block, at - part.from, side) })
+    }
+    .None
+}
+
+/// The line that holds an offset in a block. Where a line goes on in the next one, `.Upstream` is its end.
+priv fn line_at(block: TextBlock, at: u64, side: richtext.Affinity) -> u64 {
+    let line: u64 = 0
+    while line + 1 < block.lines.len() && block.lines[line + 1].from <= at { line += 1 }
+    if side == .Upstream && line > 0 && block.lines[line].from == at && block.lines[line - 1].is_wrapped { line - 1 } else { line }
+}
+
+/// The text block at a spot, which has to be one of text.
+pub fn Page.block(p: Page, at: Spot) -> Option<view TextBlock> from { p } {
+    match p.sections[at.section].parts[at.part].kind { .Text { block } => .Some(block), _ => .None }
+}
+
+/// The first and last position of a line where the cursor can stand, and the side it is on at the last.
+pub fn Page.line_range(p: Page, at: Spot) -> (u64, u64, richtext.Affinity) {
+    let base = p.sections[at.section].pos + p.sections[at.section].parts[at.part].from
+    let .Some(block) = p.block(at) else { return (base, base, .Downstream) }
+    let line: view Line = block.lines[at.line]
+    if at.line + 1 == block.lines.len() { return (base + line.from, base + line.to, .Downstream) }
+    // The space or line break at the end is left out. Without one, both sides of a break are one position.
+    let to = line.to - (if !line.is_wrapped { 1 } else { trailing_space(line) })
+    (base + line.from, base + to, if to == line.to { .Upstream } else { .Downstream })
+}
+
+/// How many positions of space end a line.
+priv fn trailing_space(line: Line) -> u64 {
+    if line.pieces.is_empty() { return 0 }
+    let last: view Piece = line.pieces[line.pieces.len() - 1]
+    if !last.is_text { return 0 }
+    std.num.min<u64>(last.text.len() - std.text.trim_end_view(last.text).len(), last.units)
+}
+
+/// Pieces that are drawn as one text, next to each other in reading and on the page.
+@derive(Copy, Eq) pub struct Chunk {
+    /// From the left of the part and the top of its line.
+    pub x: f64
+    pub y: f64
+    pub from: u64
+    pub to: u64
+}
+
+/// Where each piece of a line starts, from the left of its part. `measure` tells how wide a text is.
+pub fn TextBlock.places(b: TextBlock, line: u64, w: f64, measure: |str, style.TextStyle| -> f64) -> Vec<f64> {
+    let l: view Line = b.lines[line]
+    let is_simple = b.align == .Start && !b.is_rtl
+    let out: Vec<f64> = []
+    for _ in l.pieces { out.push(0.0) }
+    let x: f64 = 0.0
+    for i in 0..l.order.len() {
+        let piece: view Piece = l.pieces[l.order[i]]
+        out[l.order[i]] = x
+        // The last width only matters for what is not at the left.
+        if !is_simple || i + 1 < l.order.len() { x += measure(piece.text, piece.look) }
+    }
+    if is_simple || l.pieces.is_empty() { return out }
+    let last: view Piece = l.pieces[l.pieces.len() - 1]
+    let space = if last.is_text && last.text.ends_with(" ") { measure(last.text, last.look) - measure(std.text.trim_end(last.text), last.look) } else { 0.0 }
+    // Space at the end hangs over the edge that the text ends at.
+    let left = match b.align {
+        .Start => w - x,
+        .Center => (w - x + space) / 2.0 - (if b.is_rtl { space } else { 0.0 }),
+        .End => if b.is_rtl { -space } else { w - x + space },
+    }
+    for x in mut out { x += left }
+    out
+}
+
+/// The texts to draw a line with.
+pub fn TextBlock.chunks(b: TextBlock, line: u64, places: Vec<f64>) -> Vec<Chunk> {
+    let l: view Line = b.lines[line]
+    let out: Vec<Chunk> = []
+    for i in l.order {
+        let piece: view Piece = l.pieces[i]
+        let goes_on = i > 0 && !out.is_empty() && out[out.len() - 1].to == i && !piece.is_rtl && !l.pieces[i - 1].is_rtl && piece.lift == 0.0 && l.pieces[i - 1].lift == 0.0
+        if goes_on { out[out.len() - 1].to = i + 1 } else { out.push(Chunk { x: places[i], y: 0.0 - piece.lift, from: i, to: i + 1 }) }
+    }
+    out
+}
+
+/// Where the cursor stands in a line, from the left of its part.
+pub fn TextBlock.x_of(b: TextBlock, line: u64, at: u64, w: f64, places: Vec<f64>, measure: |str, style.TextStyle| -> f64) -> f64 {
+    let l: view Line = b.lines[line]
+    if l.pieces.is_empty() {
+        return match b.align { .Center => w / 2.0, .Start => if b.is_rtl { w } else { 0.0 }, .End => if b.is_rtl { 0.0 } else { w } }
+    }
+    let i: u64 = 0
+    while i + 1 < l.pieces.len() && at > l.pieces[i].from + l.pieces[i].units { i += 1 }
+    // Between two pieces that read alike, the cursor is where the next one starts.
+    if i + 1 < l.pieces.len() && at == l.pieces[i + 1].from && !l.pieces[i].is_rtl && !l.pieces[i + 1].is_rtl { i += 1 }
+    let piece: view Piece = l.pieces[i]
+    let inside = std.num.min<u64>(at.saturating_sub(piece.from), piece.units)
+    let before = if inside == 0 { 0.0 } else if inside == piece.units { measure(piece.text, piece.look) }
+        else if piece.is_text { measure(richtext.utf16_slice(piece.text, 0, inside).to_owned(), piece.look) } else { measure(piece.text, piece.look) }
+    if piece.is_rtl { places[i] + measure(piece.text, piece.look) - before } else { places[i] + before }
+}
+
+/// The cursor at a position in text, on the page.
+pub fn Page.caret(p: Page, pos: u64, side: richtext.Affinity, measure: |str, style.TextStyle| -> f64) -> Option<layout.Rect> {
+    let spot = p.spot_of(pos, side)?
+    let section: view Section = p.sections[spot.section]
+    let part: view Part = section.parts[spot.part]
+    let .Text { block } = part.kind else { return .None }
+    let line: view Line = block.lines[spot.line]
+    let at = pos - section.pos - part.from
+    let places = block.places(spot.line, part.w, measure)
+    let x = block.x_of(spot.line, at, part.w, places, measure)
+    let size = block.base.size
+    for piece in line.pieces { if at > piece.from && at <= piece.from + piece.units { size = std.num.max<f64>(piece.look.size, size * 0.7) } }
+    let h = std.num.min<f64>(std.f64.round(size * 1.35), line.h)
+    .Some(layout.Rect { x: part.x + x, y: section.y + part.y + line.y + (line.h - h) / 2.0, w: 0.0, h })
+}
+
+/// What is behind the selected text between two positions, for the lines from `top` to `bottom`.
+pub fn Page.selected(p: Page, from: u64, to: u64, top: f64, bottom: f64, measure: |str, style.TextStyle| -> f64) -> Vec<layout.Rect> {
+    let out: Vec<layout.Rect> = []
+    if from >= to || p.sections.is_empty() { return out }
+    let (first, end) = p.between(top, bottom)
+    for i in first..end {
+        let section: view Section = p.sections[i]
+        if section.pos >= to { break }
+        for part in section.parts {
+            let base = section.pos + part.from
+            let y = section.y + part.y
+            if y > bottom || y + part.h < top || base > to || section.pos + part.to < from { continue }
+            let block = match part.kind {
+                .Text { block } => block,
+                .Image { .. } | .Rule | .Other { .. } => {
+                    if base >= from && base < to { out.push(layout.Rect { x: part.x, y, w: part.w, h: part.h }) }
+                    continue
+                }
+                _ => continue,
+            }
+            let a = from.saturating_sub(base)
+            let b = to - base
+            for k in 0..block.lines.len() {
+                let line: view Line = block.lines[k]
+                if y + line.y > bottom || y + line.y + line.h < top { continue }
+                if line.from >= b { break }
+                // Only behind the last line is a position of its own.
+                if line.to < a || (line.to == a && k + 1 < block.lines.len()) { continue }
+                let places = block.places(k, part.w, measure)
+                let at = layout.Rect { x: 0.0, y: y + line.y, w: 0.0, h: line.h }
+                for n in 0..line.pieces.len() {
+                    let piece: view Piece = line.pieces[n]
+                    let (s, e) = (std.num.max<u64>(a, piece.from), std.num.min<u64>(b, piece.from + piece.units))
+                    if s >= e { continue }
+                    let (x0, x1) = (within(piece, s, measure), within(piece, e, measure))
+                    at.x = part.x + places[n] + std.num.min<f64>(x0, x1)
+                    at.w = std.f64.abs(x1 - x0)
+                    let joins = !out.is_empty() && out[out.len() - 1].y == at.y && std.f64.abs(out[out.len() - 1].x + out[out.len() - 1].w - at.x) < 0.5
+                    if joins { out[out.len() - 1].w += at.w } else { out.push(at) }
+                }
+                // An end of a line that is selected shows as a narrow space.
+                if b > line.to || (b == line.to && !line.is_wrapped && k + 1 < block.lines.len()) {
+                    if line.is_wrapped { continue }
+                    let x = block.x_of(k, line.to, part.w, places, measure)
+                    out.push(layout.Rect { x: part.x + x - (if block.is_rtl { NEWLINE } else { 0.0 }), y: y + line.y, w: NEWLINE, h: line.h })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How wide a selected end of a line shows.
+priv const NEWLINE: f64 = 5.0
+
+/// Where a position is in a piece, from its left.
+priv fn within(piece: Piece, at: u64, measure: |str, style.TextStyle| -> f64) -> f64 {
+    let inside = at - piece.from
+    let all = if inside == piece.units || piece.is_rtl { measure(piece.text, piece.look) } else { 0.0 }
+    let before = if inside == 0 { 0.0 } else if inside == piece.units { all } else if piece.is_text { measure(richtext.utf16_slice(piece.text, 0, inside).to_owned(), piece.look) } else { 0.0 }
+    if piece.is_rtl { all - before } else { before }
+}
+
+/// Everything that is laid out for a range, such as a selected image or table.
+pub fn Page.bounds(p: Page, from: u64, to: u64) -> Option<layout.Rect> {
+    if p.sections.is_empty() { return .None }
+    let section: view Section = p.sections[p.section_of(from)]
+    let out: Option<layout.Rect> = .None
+    for part in section.parts {
+        if section.pos + part.from < from || section.pos + part.to > to { continue }
+        let at = layout.Rect { x: part.x, y: section.y + part.y, w: part.w, h: part.h }
+        out = .Some(match out {
+            .None => at,
+            .Some(r) => joined(r, at),
+        })
+    }
+    out
+}
+
+/// The smallest box around two.
+priv fn joined(a: layout.Rect, b: layout.Rect) -> layout.Rect {
+    let (x, y) = (std.num.min<f64>(a.x, b.x), std.num.min<f64>(a.y, b.y))
+    layout.Rect { x, y, w: std.num.max<f64>(a.x + a.w, b.x + b.w) - x, h: std.num.max<f64>(a.y + a.h, b.y + b.h) - y }
+}
+
+/// A cursor between blocks, where there is no text: a short line above what follows or below what is before.
+pub fn Page.gap(p: Page, pos: u64) -> Option<layout.Rect> {
+    if p.sections.is_empty() { return .None }
+    let last = p.sections.len() - 1
+    let section: view Section = p.sections[p.section_of(pos)]
+    let half = p.theme.gap / 2.0
+    for part in section.parts {
+        if section.pos + part.from == pos && !(part.kind is .Text { .. }) { return .Some(layout.Rect { x: part.x, y: section.y + part.y - half, w: 24.0, h: 0.0 }) }
+    }
+    for part in section.parts {
+        if section.pos + part.to == pos && !(part.kind is .Text { .. }) { return .Some(layout.Rect { x: part.x, y: section.y + part.y + part.h + half, w: 24.0, h: 0.0 }) }
+    }
+    if pos >= p.sections[last].pos { .Some(layout.Rect { x: 0.0, y: p.height + half, w: 24.0, h: 0.0 }) } else { .None }
+}
+
+/// What a point of the page belongs to.
+@derive(Copy, Eq, Show) pub enum Target {
+    Text { pos: u64, side: richtext.Affinity }
+    /// An image or a rule.
+    Node { pos: u64 }
+    /// The box of a task, by where its item starts.
+    Check { pos: u64, checked: bool }
+}
+
+/// What is at a point, or next to it. None only on an empty page.
+pub fn Page.hit(p: Page, x: f64, y: f64, measure: |str, style.TextStyle| -> f64) -> Option<Target> {
+    if p.sections.is_empty() { return .None }
+    let i = section_at_y(p, y)
+    // Between two blocks, the nearer one counts.
+    if i + 1 < p.sections.len() && y > p.sections[i].y + p.sections[i].h && p.sections[i + 1].y - y < y - p.sections[i].y - p.sections[i].h { i += 1 }
+    let section: view Section = p.sections[i]
+    let top = y - section.y
+    // In a table only the cell under the point counts, or the nearest.
+    let within: (u64, u64) = (0, section.size())
+    let best: f64 = 1.0e12
+    for part in section.parts {
+        match part.kind {
+            .Cell { .. } => {
+                // Of cells in cells, the inner one comes later.
+                let far = outside(x, part.x, part.w)
+                if outside(top, part.y, part.h) == 0.0 && far <= best {
+                    best = far
+                    within = (part.from, part.to)
+                }
+            }
+            .Check { checked } => if outside(top, part.y, part.h) == 0.0 && outside(x, part.x, part.w) == 0.0 { return .Some(.Check { pos: section.pos + part.from, checked }) }
+            _ => ()
+        }
+    }
+    let found: Option<u64> = .None
+    best = 1.0e12
+    for k in 0..section.parts.len() {
+        let part: view Part = section.parts[k]
+        if !part.is_stop() || part.from < within.0 || part.to > within.1 { continue }
+        let far = outside(top, part.y, part.h) * 1000.0 + outside(x, part.x, part.w)
+        if far < best {
+            best = far
+            found = .Some(k)
+        }
+    }
+    let part: view Part = section.parts[found?]
+    let .Text { block } = part.kind else { return .Some(.Node { pos: section.pos + part.from }) }
+    let line: u64 = 0
+    while line + 1 < block.lines.len() && block.lines[line + 1].y + part.y <= top { line += 1 }
+    p.at_x(Spot { section: i, part: found?, line }, x, measure)
+}
+
+/// How far a number is outside of a range.
+priv fn outside(x: f64, from: f64, size: f64) -> f64 { if x < from { from - x } else if x > from + size { x - from - size } else { 0.0 } }
+
+/// The position in a line that is nearest to a place on the page from its left.
+pub fn Page.at_x(p: Page, spot: Spot, x: f64, measure: |str, style.TextStyle| -> f64) -> Option<Target> {
+    let section: view Section = p.sections[spot.section]
+    let part: view Part = section.parts[spot.part]
+    let .Text { block } = part.kind else { return .Some(.Node { pos: section.pos + part.from }) }
+    let line: view Line = block.lines[spot.line]
+    let (first, last, side) = p.line_range(spot)
+    if line.pieces.is_empty() { return .Some(.Text { pos: first, side: .Downstream }) }
+    let places = block.places(spot.line, part.w, measure)
+    let left = x - part.x
+    let (best, pos): (f64, u64) = (1.0e12, first)
+    for i in 0..line.pieces.len() {
+        let piece: view Piece = line.pieces[i]
+        let w = measure(piece.text, piece.look)
+        // A piece that the point is not in can only give one of its ends.
+        let is_in = left > places[i] && left < places[i] + w
+        let base = section.pos + part.from + piece.from
+        let (from, to) = if piece.is_rtl { (places[i] + w, places[i]) } else { (places[i], places[i] + w) }
+        if std.f64.abs(left - from) < best {
+            best = std.f64.abs(left - from)
+            pos = base
+        }
+        if std.f64.abs(left - to) < best {
+            best = std.f64.abs(left - to)
+            pos = base + piece.units
+        }
+        if !is_in || !piece.is_text { continue }
+        let about = p.widths.about(piece.text, piece.look)
+        let scale = if about > 0.0 { w / about } else { 1.0 }
+        let (at, units, run): (u64, u64, f64) = (0, 0, 0.0)
+        while at < piece.text.len() {
+            let end = std.text.next_grapheme(piece.text, at)
+            run += p.widths.about(piece.text[at..end], piece.look) * scale
+            units += richtext.utf16_len(piece.text[at..end])
+            let far = std.f64.abs(left - (if piece.is_rtl { places[i] + w - run } else { places[i] + run }))
+            if far < best {
+                best = far
+                pos = base + units
+            }
+            at = end
+        }
+    }
+    if pos >= last { .Some(.Text { pos: last, side }) } else { .Some(.Text { pos, side: .Downstream }) }
+}
+
+/// The line, image or rule above or below a spot. In a table that is what is above or below in the
+/// column that `x` is in.
+pub fn Page.beside(p: Page, from: Spot, down: bool, x: f64) -> Option<Spot> {
+    let section: view Section = p.sections[from.section]
+    let own: view Part = section.parts[from.part]
+    if own.kind is .Text { block } {
+        if down && from.line + 1 < block.lines.len() { return .Some(Spot { line: from.line + 1, ..from }) }
+        if !down && from.line > 0 { return .Some(Spot { line: from.line - 1, ..from }) }
+    }
+    // First in the same cell, then in the one below or above, then out of the table.
+    // The range of a text is inside of its node, and that of an empty one would hold itself.
+    let edge: u64 = if own.kind is .Text { .. } { 1 } else { 0 }
+    let (low, high) = (own.from - edge, own.to + edge)
+    let around = own.cell
+    while around is .Some(at) {
+        let Some((i, cell)) = cell_at(section, at) else { break }
+        let grid: view Grid = section.grids[i]
+        let inside = if down { section.enter(high, cell.to, x, true) } else { section.enter(cell.from, low, x, false) }
+        if inside is .Some(part) { return .Some(p.spot_on(from.section, part, down)) }
+        if (if down { cell.rect.bottom < grid.ys.len() - 1 } else { cell.rect.top > 0 }) && grid.cell_near(if down { cell.rect.bottom } else { cell.rect.top - 1 }, x) is .Some(next) {
+            if section.enter(next.from, next.to, x, down) is .Some(part) { return .Some(p.spot_on(from.section, part, down)) }
+        }
+        low = grid.from
+        high = grid.to
+        around = grid.cell
+    }
+    if (if down { section.enter(high, section.size(), x, true) } else { section.enter(0, low, x, false) }) is .Some(part) { return .Some(p.spot_on(from.section, part, down)) }
+    let i = from.section
+    while (if down { i + 1 < p.sections.len() } else { i > 0 }) {
+        i = if down { i + 1 } else { i - 1 }
+        if p.sections[i].enter(0, p.sections[i].size(), x, down) is .Some(part) { return .Some(p.spot_on(i, part, down)) }
+    }
+    .None
+}
+
+/// The table that a cell is in, and the cell, by where it starts in the section.
+priv fn cell_at(s: Section, from: u64) -> Option<(u64, GridCell)> {
+    for i in 0..s.grids.len() { for cell in s.grids[i].cells { if cell.from == from { return .Some((i, cell)) } } }
+    .None
+}
+
+/// The first line of a part for a way down to it, or its last one.
+priv fn Page.spot_on(p: Page, section: u64, part: u64, down: bool) -> Spot {
+    let line = match p.sections[section].parts[part].kind { .Text { block } if !down => block.lines.len() - 1, _ => 0 }
+    Spot { section, part, line }
+}
+
+/// What comes first on the way down into a range, or up into it: the first or last part, and in a table
+/// the one that is nearest to `x` in its first or last row.
+priv fn Section.enter(s: Section, from: u64, to: u64, x: f64, down: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.parts.len() {
+        if !s.parts[i].is_stop() || s.parts[i].from < from || s.parts[i].to > to { continue }
+        found = .Some(i)
+        if down { break }
+    }
+    let part = found?
+    let at = s.parts[part].from
+    // The outermost table in the range that it is in.
+    for grid in s.grids {
+        if grid.from < from || grid.to > to || at < grid.from || at >= grid.to { continue }
+        let cell = grid.cell_near(if down { 0 } else { grid.ys.len() - 2 }, x) ?? return found
+        return s.enter(cell.from, cell.to, x, down)
+    }
+    found
+}
+
+/// The cell in a row that is nearest to a place from the left.
+priv fn Grid.cell_near(g: Grid, row: u64, x: f64) -> Option<GridCell> {
+    let out: Option<GridCell> = .None
+    let best: f64 = 1.0e12
+    for cell in g.cells {
+        if row < cell.rect.top || row >= cell.rect.bottom { continue }
+        let (a, b) = (g.xs[cell.rect.left], g.xs[cell.rect.right])
+        let far = outside(x, std.num.min<f64>(a, b), std.f64.abs(b - a))
+        if far < best {
+            best = far
+            out = .Some(cell)
+        }
+    }
+    out
+}
+
+/// The part of the page that a cell takes, by where it starts in the document.
+pub fn Page.cell(p: Page, pos: u64) -> Option<layout.Rect> {
+    if p.sections.is_empty() { return .None }
+    let section: view Section = p.sections[p.section_of(pos)]
+    for part in section.parts {
+        if section.pos + part.from == pos && part.kind is .Cell { .. } { return .Some(layout.Rect { x: part.x, y: section.y + part.y, w: part.w, h: part.h }) }
+    }
+    .None
+}
+
+/// The spot of an image or rule by its position.
+pub fn Page.node_spot(p: Page, pos: u64) -> Option<Spot> {
+    if p.sections.is_empty() { return .None }
+    let section = p.section_of(pos)
+    for i in 0..p.sections[section].parts.len() {
+        let part: view Part = p.sections[section].parts[i]
+        if p.sections[section].pos + part.from == pos && !(part.kind is .Text { .. } | .Marker { .. } | .Check { .. }) { return .Some(Spot { section, part: i, line: 0 }) }
+    }
+    .None
+}
+
+/// The spot of what comes first at or after a position, for a cursor that is not in text.
+pub fn Page.spot_near(p: Page, pos: u64) -> Option<Spot> {
+    if p.sections.is_empty() { return .None }
+    let section = p.section_of(pos)
+    for i in 0..p.sections[section].parts.len() {
+        let part: view Part = p.sections[section].parts[i]
+        if part.is_stop() && p.sections[section].pos + part.to >= pos { return .Some(Spot { section, part: i, line: 0 }) }
+    }
+    .None
+}

@@ -92,10 +92,12 @@ priv fn rich_text<Msg>(mut v: native.View<Msg>, doc: prose.Editor, o: RichEditor
     let own = v.here()
     let area = v.id_of("text")
     let theme = if o.theme is .Some(own) { own.clone() } else { prose.Theme.of(c) }
-    let m = match v.model(area) { .Some(.Prose(m)) => move m, _ => prose.Reader.new(theme) }
+    // The menu keeps its own at `area`.
+    let place = v.beside(area, "document")
+    let m = match v.model(place) { .Some(.Prose(m)) => move m, _ => prose.Reader.new(theme) }
     let edits = o.enabled && !o.read_only && doc.core.is_editable
     let label = if !o.label.is_empty() { o.label } else if !o.placeholder.is_empty() { o.placeholder } else { "Text" }
-    let wants = native.WANTS_KEYS | native.WANTS_FOCUS | (if edits { native.WANTS_TEXT } else { 0 }) | (if o.enabled { native.FOCUSABLE | native.TAB_STOP } else { native.DISABLED })
+    let wants = native.WANTS_KEYS | native.WANTS_FOCUS | (if edits { native.WANTS_TEXT } else { 0 }) | (if o.enabled { native.FOCUSABLE | native.TAB_STOP | native.WANTS_CONTEXT } else { native.DISABLED })
     let access = native.Access { role: if o.read_only { .Document } else { .TextField }, label: label.clone(), disabled: !o.enabled }
     // This and not the frame cuts off what is scrolled, as a node that does so has no ring around it.
     let box = (if o.min_h == 0.0 && o.max_h == 0.0 { style.new().col().grow(1.0).min_h(0.0) } else { style.new().col().shrink(0.0) }).clip()
@@ -105,6 +107,7 @@ priv fn rich_text<Msg>(mut v: native.View<Msg>, doc: prose.Editor, o: RichEditor
         box.look.radius = style.Corners { tl: above, tr: above, br: round, bl: round }
     }
     let _ = v.open("text", move box, wants, move access)
+    let asked: Option<layout.Point> = .None
     match v.take(area) {
         .Some(.Typed(text)) => if edits {
             m.composing = .None
@@ -116,16 +119,18 @@ priv fn rich_text<Msg>(mut v: native.View<Msg>, doc: prose.Editor, o: RichEditor
             if !on { m.composing = .None }
             m.moved_at = env.now
         }
+        .Some(.Context(at)) => asked = .Some(at)
         _ => ()
     }
     let composed: Option<prose.Editor> = if m.composing is .Some(typed) { doc.composed(typed) } else { .None }
-    if composed is .Some(with_it) { rich_page(mut v, with_it, o, theme, own, area, mut m, mut deeds) } else { rich_page(mut v, doc, o, theme, own, area, mut m, mut deeds) }
+    if composed is .Some(with_it) { rich_page(mut v, with_it, o, theme, own, area, asked, mut m, mut deeds) } else { rich_page(mut v, doc, o, theme, own, area, asked, mut m, mut deeds) }
     v.close()
-    v.keep(area, .Model(.Prose(move m)))
+    v.keep(place, .Model(.Prose(move m)))
 }
 
-/// The page with `shown` on it: the document, with what is being composed in it.
-priv fn rich_page<Msg>(mut v: native.View<Msg>, shown: prose.Editor, o: RichEditorOptions, theme: prose.Theme, own: u64, area: u64, mut m: prose.Reader, mut deeds: Vec<prose.Deed>) {
+/// The page with `shown` on it: the document, with what is being composed in it. `asked` is where in
+/// `area` the user asks for the menu now.
+priv fn rich_page<Msg>(mut v: native.View<Msg>, shown: prose.Editor, o: RichEditorOptions, theme: prose.Theme, own: u64, area: u64, asked: Option<layout.Point>, mut m: prose.Reader, mut deeds: Vec<prose.Deed>) {
     let env = v.env()
     let c = v.colors()
     let edits = o.enabled && !o.read_only && shown.core.is_editable
@@ -167,13 +172,10 @@ priv fn rich_page<Msg>(mut v: native.View<Msg>, shown: prose.Editor, o: RichEdit
     box.box.overflow_y = .Scroll
     let _ = v.open("scroll", move box, native.WANTS_SCROLL, native.Access {}, .Scroll(native.ScrollAxes {}))
     let high = std.num.max<f64>(m.page.height + 2.0 * o.pad, if grows { o.min_h } else { room.h })
-    let _ = v.open("page", style.new().shrink(0.0).h(high).cursor(.Text), native.WANTS_POINTER | native.WANTS_CONTEXT)
-    match v.take(page_id) {
-        // A press while an input method works ends that first.
-        .Some(.Pointer(p)) => if o.enabled && m.composing is .None { rich_pointer(mut v, shown, mut m, p, sheet, offset.y, room.h, area, mut deeds) }
-        .Some(.Context(at)) => if o.enabled { open_context(mut v, shown, mut m, at, sheet, page_id, area, mut deeds) }
-        _ => ()
-    }
+    let _ = v.open("page", style.new().shrink(0.0).h(high).cursor(.Text), native.WANTS_POINTER)
+    // A press while an input method works ends that first.
+    if v.take(page_id) is .Some(.Pointer(p)) && o.enabled && m.composing is .None { rich_pointer(mut v, shown, mut m, p, sheet, offset.y, room.h, area, mut deeds) }
+    if asked is .Some(at) && o.enabled { point_at(mut v, shown, mut m, at, sheet, offset.y, area, mut deeds) }
     if m.drag is .Some(d) && d.beyond != 0.0 { drag_on(mut v, shown, mut m, d, offset.y, room.h, high, scroll, o.pad, mut deeds) }
     draw_found(mut v, shown, m.page, sheet)
     let sizes: Vec<(str, layout.Size)> = []
@@ -192,12 +194,16 @@ priv fn rich_page<Msg>(mut v: native.View<Msg>, shown: prose.Editor, o: RichEdit
     if v.model(tools) is .Some(.ProseTools(t)) {
         // A panel does not come back by itself when the editor may be written in again.
         if !edits { t.open = .None }
-        if t.open is .Some(_) && t.near != 0 && caret is .Some(r) { let _ = v.add("spot", .View, over(sheet, r), .None, native.NO_POINTER) }
+        if t.near != 0 && caret is .Some(r) { let _ = v.add("spot", .View, over(sheet, r), .None, native.NO_POINTER) }
         v.keep(tools, .Model(.ProseTools(move t)))
     }
     v.close()
     v.close()
-    if m.menu is .Some(point) { context_menu(mut v, shown, mut m, point, edits, area, mut deeds) }
+    // Where the cursor is in the window, or the edge that it is scrolled behind.
+    let cursor: Option<layout.Rect> = if caret is .Some(r) && v.bounds_of(area) is .Some(a) {
+        .Some(layout.Rect { x: a.x + o.pad + r.x, y: a.y + (o.pad + r.y - offset.y).min(a.h - r.h).max(0.0), ..r })
+    } else { .None }
+    edit_menu(mut v, shown, o.enabled, edits, area, asked, cursor, mut deeds)
     if v.key_at(area) is .Some(k) && o.enabled {
         if (k.key == "k" || k.key == "K") && k.mods == (if env.apple { native.SUPER } else { native.CTRL }) && o.toolbar && edits {
             // The panel for a link opens at the cursor.
@@ -662,14 +668,14 @@ priv fn copy_selected<Msg>(mut v: native.View<Msg>, doc: prose.Editor) {
     v.ask(.Copy(if text.is_empty() { doc.selected_markdown() } else { text }))
 }
 
-/// Opens the menu where the pointer is. What is selected there stays, otherwise the cursor comes along.
-priv fn open_context<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: prose.Reader, at: layout.Point, p: Sheet, page: u64, area: u64, mut deeds: Vec<prose.Deed>) {
-    let around = v.bounds_of(page) ?? layout.Rect {}
+/// Gets the text ready for its menu: what is selected below the pointer stays, otherwise the cursor
+/// comes along.
+priv fn point_at<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: prose.Reader, at: layout.Point, p: Sheet, scrolled: f64, area: u64, mut deeds: Vec<prose.Deed>) {
     m.drag = .None
     m.tap = .None
-    m.menu = .Some(layout.Point { x: around.x + at.x, y: around.y + at.y })
     v.ask(.Focus(area))
-    let hit = m.page.hit(at.x - p.pad, at.y - p.pad) { text, look => v.width_of(text, look) ?? m.page.widths.about(text, look) }
+    if is_menu_key(at, v.bounds_of(area) ?? layout.Rect {}, v.env()) { return }
+    let hit = m.page.hit(at.x - p.pad, at.y + scrolled - p.pad) { text, look => v.width_of(text, look) ?? m.page.widths.about(text, look) }
     let selection = doc.selection()
     if hit is .Some(.Text { pos, side }) && (selection.is_empty() || pos < selection.from() || pos > selection.to()) {
         // A finger that is held down takes the word below it.
@@ -677,30 +683,28 @@ priv fn open_context<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: pro
     }
 }
 
-priv fn context_menu<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: prose.Reader, at: layout.Point, edits: bool, area: u64, mut deeds: Vec<prose.Deed>) {
-    let c = v.colors()
-    let has_some = !doc.selection().is_empty()
-    let main = if v.env().apple { "\u{2318}" } else { "Ctrl+" }
-    let menu = v.open_overlay("menu", native.Anchor { point: at, at_point: true }, panel(c).pad(4.0).min_w(180.0), native.TAKES_FOCUS, native.Access { role: .Menu, label: "Edit" })
-    if v.take(menu) is .Some(.Dismiss { .. }) { m.menu = .None }
-    let rows: Vec<ActionRow> = [
-        ActionRow { key: "cut", picture: icons.SCISSORS, label: "Cut", hint: "${main}X", enabled: edits && has_some },
-        ActionRow { key: "copy", picture: icons.COPY, label: "Copy", hint: "${main}C", enabled: has_some },
-        ActionRow { key: "paste", picture: icons.CLIPBOARD_PASTE, label: "Paste", hint: "${main}V", enabled: edits },
-        ActionRow { key: "all", picture: icons.TEXT_CURSOR, label: "Select all", hint: "${main}A" },
+/// The menu to cut, copy and paste with.
+priv fn edit_menu<Msg>(mut v: native.View<Msg>, doc: prose.Editor, enabled: bool, edits: bool, area: u64, asked: Option<layout.Point>, cursor: Option<layout.Rect>, mut deeds: Vec<prose.Deed>) {
+    let nothing = doc.selection().is_empty()
+    let items: Vec<menus.Item> = [
+        menus.standard(.Cut).with_icon(icons.SCISSORS.name.clone()).disabled_if(!edits || nothing),
+        menus.standard(.Copy).with_icon(icons.COPY.name.clone()).disabled_if(nothing),
+        menus.standard(.Paste).with_icon(icons.CLIPBOARD_PASTE.name.clone()).disabled_if(!edits),
+        menus.standard(.SelectAll).with_icon(icons.TEXT_CURSOR.name.clone()),
     ]
-    let chosen = action_rows(mut v, rows)
-    v.close_overlay()
-    let .Some(i) = chosen else { return }
-    m.menu = .None
-    if i < 2 { copy_selected(mut v, doc) }
-    match i {
-        0 => deeds.push(.Run { command: .DeleteSelection }),
-        2 => v.ask(.Paste(area)),
-        3 => deeds.push(.Run { command: .SelectAll }),
-        _ => (),
+    let panels = MenuPanels { gap: 0.0, sheet: menu_is_sheet(.Auto, v.env()), label: "Edit", icons: [icons.SCISSORS, icons.COPY, icons.CLIPBOARD_PASTE, icons.TEXT_CURSOR] }
+    for e in context_run(mut v, items, area, enabled, .None, mut panels, asked, cursor) {
+        // The text gets the focus, also if it did not have it before.
+        if e is .Closed { level: 0, .. } && v.holds_focus(area) { v.ask(.Focus(area)) }
+        let .Chosen { role: .Some(role), .. } = e else { continue }
+        if role is .Cut | .Copy { copy_selected(mut v, doc) }
+        match role {
+            .Cut => deeds.push(.Run { command: .DeleteSelection })
+            .Paste => v.ask(.Paste(area))
+            .SelectAll => deeds.push(.Run { command: .SelectAll })
+            _ => ()
+        }
     }
-    v.ask(.Focus(area))
 }
 
 // ---- the keyboard ----

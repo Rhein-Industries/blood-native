@@ -289,7 +289,9 @@ uint32_t CGDisplayUnitNumber(CGDirectDisplayID display);
 
 @interface UTType : NSObject
 + (instancetype)typeWithFilenameExtension:(NSString *)extension;
-@property (readonly) NSString *preferredMIMEType;
++ (instancetype)typeWithMIMEType:(NSString *)type;
+@property (readonly) NSString *identifier, *preferredMIMEType;
+@property (readonly, getter=isDynamic) BOOL dynamic;
 @end
 extern UTType *const UTTypeImage;
 @interface NSSavePanel (BnApple)
@@ -304,6 +306,14 @@ extern UTType *const UTTypeImage;
 @end
 @interface NSButton (BnApple)
 @property BOOL hasDestructiveAction;
+@end
+@interface NSWindow (BnAppleSheets)
+- (void)endSheet:(NSWindow *)sheet returnCode:(NSModalResponse)code;
+@end
+enum { NSEventMaskKeyDown = NSKeyDownMask };
+@interface NSEvent (BnAppleMonitor)
++ (id)addLocalMonitorForEventsMatchingMask:(NSUInteger)mask handler:(NSEvent *(^)(NSEvent *event))handler;
++ (void)removeMonitor:(id)monitor;
 @end
 
 /* ---- the clipboard ---- */
@@ -407,6 +417,7 @@ extern NSString *const UNNotificationDefaultActionIdentifier, *const UNNotificat
 + (instancetype)actionWithIdentifier:(NSString *)identifier title:(NSString *)title options:(UNNotificationActionOptions)options;
 @end
 @interface UNNotificationCategory : NSObject
+@property (readonly, copy) NSString *identifier;
 + (instancetype)categoryWithIdentifier:(NSString *)identifier actions:(NSArray<UNNotificationAction *> *)actions intentIdentifiers:(NSArray<NSString *> *)intents options:(UNNotificationCategoryOptions)options;
 @end
 @protocol UNUserNotificationCenterDelegate;
@@ -415,6 +426,7 @@ extern NSString *const UNNotificationDefaultActionIdentifier, *const UNNotificat
 + (UNUserNotificationCenter *)currentNotificationCenter;
 - (void)requestAuthorizationWithOptions:(UNAuthorizationOptions)options completionHandler:(void (^)(BOOL granted, NSError *error))done;
 - (void)setNotificationCategories:(NSSet<UNNotificationCategory *> *)categories;
+- (void)getNotificationCategoriesWithCompletionHandler:(void (^)(NSSet<UNNotificationCategory *> *categories))done;
 - (void)getNotificationSettingsWithCompletionHandler:(void (^)(UNNotificationSettings *settings))done;
 - (void)addNotificationRequest:(UNNotificationRequest *)request withCompletionHandler:(void (^)(NSError *error))done;
 - (void)getPendingNotificationRequestsWithCompletionHandler:(void (^)(NSArray<UNNotificationRequest *> *requests))done;

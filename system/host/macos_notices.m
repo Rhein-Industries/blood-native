@@ -42,10 +42,35 @@ static BOOL is_ours(UNNotificationRequest *r) { return r.content.userInfo[mark] 
 
 static BNNotices *listener;
 
+/* Sets of buttons, which the system knows by their names: those of this run, and those that were there. */
+static NSMutableDictionary<NSString *, UNNotificationCategory *> *sets;
+static NSSet<UNNotificationCategory *> *earlier;
+enum { MOST_SETS = 200 };
+
+/* The system takes all of them at once. Those of other code stay, and those of earlier runs, whose notifications
+ * may still show and would lose their buttons. */
+static void give_sets(void) {
+    @synchronized(sets) {
+        NSMutableSet *all = [NSMutableSet setWithArray:sets.allValues];
+        /* An app that writes other labels each time would make them more and more. */
+        for (UNNotificationCategory *k in earlier) if (!sets[k.identifier] && (earlier.count < MOST_SETS || ![k.identifier hasPrefix:mark])) [all addObject:k];
+        [center() setNotificationCategories:all];
+    }
+}
+
 void sys_notices_begin(void) {
     UNUserNotificationCenter *c = center();
+    if (!c) return;
+    if (!sets) {
+        sets = [NSMutableDictionary dictionary];
+        [c getNotificationCategoriesWithCompletionHandler:^(NSSet<UNNotificationCategory *> *known) {
+            BOOL late;
+            @synchronized(sets) { earlier = known; late = sets.count > 0; }
+            if (late) give_sets();
+        }];
+    }
     /* Another part of the program may have taken them for itself. */
-    if (!c || c.delegate) return;
+    if (c.delegate) return;
     listener = [BNNotices new];
     c.delegate = listener;
 }
@@ -59,19 +84,18 @@ static void look_up_permission(NSString *tag) {
     [center() getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *s) { tell_permission(tag, s.authorizationStatus); }];
 }
 
-/* The system knows buttons by the name of a set of them, which has to be there before a notification uses it. */
+/* The name of the set with these buttons, which has to be there before a notification uses it. One without
+ * buttons has a set too, or nobody would hear that it was closed. */
 static NSString *set_of_buttons(NSArray<NSArray<NSString *> *> *buttons) {
-    static NSMutableDictionary<NSString *, UNNotificationCategory *> *sets;
-    if (!sets) sets = [NSMutableDictionary dictionary];
-    NSMutableArray *actions = [NSMutableArray array], *parts = [NSMutableArray array];
+    NSMutableArray *actions = [NSMutableArray array], *parts = [NSMutableArray arrayWithObject:mark];
     for (NSArray<NSString *> *b in buttons) {
         [actions addObject:[UNNotificationAction actionWithIdentifier:b[0] title:b[1] options:UNNotificationActionOptionForeground]];
         [parts addObjectsFromArray:b];
     }
     NSString *name = [parts componentsJoinedByString:@"\x1f"];
     if (!sets[name]) {
-        sets[name] = [UNNotificationCategory categoryWithIdentifier:name actions:actions intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction];
-        [center() setNotificationCategories:[NSSet setWithArray:sets.allValues]];
+        @synchronized(sets) { sets[name] = [UNNotificationCategory categoryWithIdentifier:name actions:actions intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction]; }
+        give_sets();
     }
     return name;
 }
@@ -80,7 +104,9 @@ static NSString *set_of_buttons(NSArray<NSArray<NSString *> *> *buttons) {
 static UNNotificationAttachment *attachment(NSString *path, NSError **e) {
     NSString *copy = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:path.pathExtension.length ? path.pathExtension : @"png"]];
     if (![NSFileManager.defaultManager copyItemAtPath:path toPath:copy error:e]) return nil;
-    return [UNNotificationAttachment attachmentWithIdentifier:@"picture" URL:[NSURL fileURLWithPath:copy] options:nil error:e];
+    UNNotificationAttachment *a = [UNNotificationAttachment attachmentWithIdentifier:@"picture" URL:[NSURL fileURLWithPath:copy] options:nil error:e];
+    if (!a) [NSFileManager.defaultManager removeItemAtPath:copy error:NULL];
+    return a;
 }
 
 static void notify(NSString *tag, In *in) {

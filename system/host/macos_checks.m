@@ -144,6 +144,19 @@ static void window(void) {
     u8(o, 5); text(o, @"no such display");
     hand(o); run(50);
     CHECK(refused(@"w") == BN_NO_MISSING);
+    /* What was placed a moment ago is where a window that fills the screen goes back to. */
+    hand(placed(3, 130, 90, 380, 260));
+    o = ask(BN_ASK_WINDOW_CHANGE, @"w"); u8(o, 0); u8(o, BN_MODE_ZOOMED); hand(o);
+    run(600);
+    CHECK(window_told(&t) && t.mode == BN_MODE_ZOOMED); CHECK(near(t.x, 130)); CHECK(near(t.y, 90)); CHECK(near(t.w, 380)); CHECK(near(t.h, 260));
+#ifdef GNUSTEP
+    /* Its zoom does not go back. */
+    o = ask(BN_ASK_WINDOW_CHANGE, @"w"); u8(o, 4); u8(o, 0); f64(o, 380); f64(o, 260); u8(o, 1); f64(o, 130); u8(o, 1); f64(o, 90); hand(o);
+#else
+    o = ask(BN_ASK_WINDOW_CHANGE, @"w"); u8(o, 0); u8(o, BN_MODE_NORMAL); hand(o);
+#endif
+    run(600);
+    CHECK(window_told(&t) && t.mode == BN_MODE_NORMAL); CHECK(near(t.x, 130)); CHECK(near(t.w, 380));
     /* Away and back. */
     o = ask(BN_ASK_WINDOW, @"w"); u8(o, 0);
     CHECK(done(o, @"w"));
@@ -168,8 +181,9 @@ static void choose(NSMenu *m, NSInteger at) {
 
 static void menus(void) {
     NSMutableData *o = ask(BN_ASK_MENU_BAR, @"bar");
-    u32(o, 13);
+    u32(o, 14);
     entry(o, 1, 0, SUBMENU, @"Notes", @"", @"", NO, 0, 0, @"");
+    entry(o, 14, 1, ACTION, @"About %{app}", @"", @"about", NO, 0, 0, @"");
     entry(o, 2, 1, ACTION, @"Quit Notes", @"", @"quit", NO, 0, 8, @"q");
     entry(o, 3, 0, SUBMENU, @"File", @"file", @"", NO, 0, 0, @"");
     entry(o, 4, 3, ACTION, @"New", @"new", @"", NO, 0, 8 | 4, @"n");
@@ -185,6 +199,7 @@ static void menus(void) {
     CHECK(done(o, @"bar"));
     NSMenu *bar = NSApp.mainMenu;
     CHECK(bar.numberOfItems == 4);
+    CHECK([[[bar itemAtIndex:0].submenu itemAtIndex:0].title isEqual:@"About Checks"]);
     NSMenu *file = [bar itemAtIndex:1].submenu;
     CHECK(file.numberOfItems == 5); CHECK([file itemAtIndex:1].isSeparatorItem);
     NSMenuItem *new = [file itemAtIndex:0];
@@ -257,6 +272,20 @@ static void clipboard(void) {
     hand(ask(BN_ASK_PASTE, @"p")); run(60);
     h = last(BN_TELL_TEXT, @"p");
     if (h) { In in = inside(h); CHECK(sys_u8(&in)); CHECK([sys_text(&in) isEqual:@"card"]); CHECK(!sys_u8(&in)); }
+    /* What Safari copies is a list with the page in it. One that is broken is none. */
+    NSString *archive = @"com.apple.webarchive";
+    NSDictionary *main = @{@"WebResourceData": [@"<b>é</b>" dataUsingEncoding:NSUTF16LittleEndianStringEncoding], @"WebResourceTextEncodingName": @"UTF-16LE"};
+    for (NSData *d in @[[NSPropertyListSerialization dataWithPropertyList:@{@"WebMainResource": main} format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL],
+                        [NSPropertyListSerialization dataWithPropertyList:@{@"WebMainResource": @[@1]} format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL], [NSData dataWithBytes:"no list" length:7]]) {
+        static int nth;
+        [NSPasteboard.generalPasteboard declareTypes:@[archive] owner:nil];
+        [NSPasteboard.generalPasteboard setData:d forType:archive];
+        hand(ask(BN_ASK_PASTE, @"p")); run(60);
+        h = last(BN_TELL_TEXT, @"p");
+        CHECK(h != nil);
+        if (h) { In in = inside(h); BOOL there = sys_u8(&in) != 0; CHECK(there == !nth); if (there) { CHECK(!sys_text(&in).length); CHECK([sys_maybe_text(&in) isEqual:@"<b>é</b>"]); } }
+        nth++;
+    }
     /* A picture comes back as one that every app reads. */
     NSBitmapImageRep *r = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:3 pixelsHigh:2 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
     memset(r.bitmapData, 200, (size_t)(r.bytesPerRow * 2));
@@ -271,9 +300,11 @@ static void clipboard(void) {
         CHECK(sys_u8(&in));
         NSData *png = sys_bytes(&in);
         CHECK(png.length > 8 && !memcmp(png.bytes, "\x89PNG", 4));
-        o = ask(BN_ASK_COPY_IMAGE, @"c"); sys_put_bytes(o, png);
-        CHECK(done(o, @"c"));
-        CHECK(has(BN_ASK_HAS_IMAGE));
+        for (NSData *d in @[png, r.TIFFRepresentation]) {
+            o = ask(BN_ASK_COPY_IMAGE, @"c"); sys_put_bytes(o, d);
+            CHECK(done(o, @"c"));
+            CHECK(has(BN_ASK_HAS_IMAGE));
+        }
     }
     o = ask(BN_ASK_COPY_IMAGE, @"c"); sys_put_bytes(o, [NSData dataWithBytes:"no picture at all" length:17]);
     hand(o); run(60);
@@ -438,10 +469,12 @@ int main(void) {
                 fflush(stdout);
             }
         }
+        /* The place of a window that is closed is the one it was just given. */
+        hand(placed(3, 60, 80, 333, 222));
         bn_close();
         double last_place[5];
         bn_sys_window(last_place, 5);
-        CHECK(last_place[0] > 100 && last_place[1] > 100);
+        CHECK(near(last_place[0], 333)); CHECK(near(last_place[1], 222)); CHECK(near(last_place[3], 60)); CHECK(near(last_place[4], 80));
         bn_sys_stop();
         /* The next start is the first again. */
         CHECK(bn_sys_start((const uint8_t *)id_, strlen(id_), (const uint8_t *)"Checks", 6, 1, NULL, 0) == 1);

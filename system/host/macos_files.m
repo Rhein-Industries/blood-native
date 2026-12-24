@@ -21,9 +21,22 @@ static void offer(NSSavePanel *p, NSArray<NSString *> *extensions) {
     p.allowedFileTypes = extensions;
 }
 
+static NSMutableArray<NSSavePanel *> *open_panels;
+
+/* The app is gone, and nobody is left to choose for. */
+void sys_files_stop(void) {
+    NSArray<NSSavePanel *> *all = [open_panels copy];
+    [open_panels removeAllObjects];
+    for (NSSavePanel *p in all) [p cancel:nil];
+}
+
 /* Calls `then` with what was chosen, which is nothing if the person cancelled. */
 static void show(NSSavePanel *p, void (^then)(NSArray<NSURL *> *chosen)) {
+    if (!open_panels) open_panels = [NSMutableArray array];
+    [open_panels addObject:p];
     void (^closed)(NSInteger) = ^(NSInteger response) {
+        if (![open_panels containsObject:p]) return;
+        [open_panels removeObject:p];
         NSArray<NSURL *> *all = @[];
         if (response == NSModalResponseOK) all = [p isKindOfClass:[NSOpenPanel class]] ? ((NSOpenPanel *)p).URLs : p.URL ? @[p.URL] : @[];
         then(all);

@@ -282,6 +282,8 @@ void bn_sys_stop(void) {
     @autoreleasepool {
         sys_window_stop();
         sys_alert_stop();
+        sys_files_stop();
+        sys_dock_stop();
         sys_menus_stop();
         sys_keys_stop();
         sys_media_stop();

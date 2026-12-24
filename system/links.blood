@@ -1,0 +1,286 @@
+// Ported from nsh crates/nsh-platform-linux/src/links.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Links and files that open the app. The desktop finds the app for `myapp://` and for a kind of file
+/// through the desktop entry named after the app's id. An app that says what it opens makes sure as it
+/// starts that the entry is there:
+///
+/// - where there is none, it writes one with a mark of its own, and keeps that one right when the
+///   program moves;
+/// - an entry from an installer that starts this program gets the types it lacks, and keeps every other
+///   line;
+/// - an entry that starts another copy of the app stays as it is.
+///
+/// The app also becomes the one that opens its schemes, unless another app does already.
+namespace system
+
+/// The key that says that this package wrote an entry, which may then be written again.
+priv const MARK: str = "X-Blood-Generated"
+
+priv const NO_PROGRAM: str = "the system does not say which file this program is"
+
+/// The types of an entry.
+priv struct Types {
+    /// `x-scheme-handler/myapp` for each scheme.
+    schemes: Vec<str> = []
+    all: Vec<str> = []
+    /// How `Exec` takes URLs: `%U` for several, as when files are opened, else `%u`.
+    code: str = "%u"
+}
+
+priv fn types_of(app: App) -> Types {
+    let t = Types {}
+    for s in app.schemes { t.schemes.push("x-scheme-handler/${std.text.ascii_lower_str(s)}") }
+    for s in t.schemes { if !has_type(t.all, s) { t.all.push(s.clone()) } }
+    for kind in app.opens {
+        t.code = "%U"
+        for m in kind.mime_types { if !has_type(t.all, m) { t.all.push(m.clone()) } }
+    }
+    t
+}
+
+priv fn has_type(types: Vec<str>, name: str) -> bool { types.any { t => std.text.eq_ignore_ascii_case(t, name) } }
+
+/// What the desktop knows of the apps that open things.
+priv service Handlers {
+    /// Whether an app opens this type already.
+    fn has(kind: str) -> bool
+    /// Reads the desktop entries of a folder again.
+    fn refresh(folder: str)
+}
+
+priv layer Installed: Handlers needs { Backend } {
+    fn has(kind: str) -> bool { Backend.opens(kind) != 0 }
+    fn refresh(folder: str) { Backend.refresh(folder) }
+}
+
+/// Writes down that the app opens its links and files. Fails with why it does not.
+priv fn register(app: App, program: str) needs { Handlers, std.sys.Env, std.sys.Fs } fails { appdata.Refused, std.sys.IoError } {
+    if app.schemes.is_empty() && app.opens.is_empty() { return }
+    // A package says it on the other systems, and in a Flatpak or a Snap.
+    if !(HERE is .Linux) || is_boxed(program) { return }
+    if program.is_empty() { fail appdata.Refused { why: NO_PROGRAM } }
+    if !names_file(app.id) { fail appdata.Refused { why: "the app id `${app.id}` cannot name a file" } }
+    let .Some(data) = xdg_folder("XDG_DATA_HOME", ".local/share") else { fail appdata.Refused { why: "there is no home folder" } }
+    let folder = "$data/applications"
+    let file = "${app.id}.desktop"
+    let types = types_of(app)
+    let current = read_entry("$folder/$file")?
+    let starts_this = match current {
+        .Some(text) => match entry_value(text, "Exec") {
+            .Some(exec) => match program_of(exec) { .Some(p) => is_same_program(p, program), .None => false }
+            .None => false
+        }
+        .None => true
+    }
+    // Asked before the entry is there: from then on the app itself is an answer.
+    let free: Vec<str> = []
+    for s in types.schemes { if !Handlers.has(s) { free.push(s.clone()) } }
+    match plan(current, own_entry(app, program, icon_beside(app, program), types), types, starts_this) {
+        .Foreign => fail appdata.Refused { why: "$folder/$file starts another copy of the app, so links and files open that one" }
+        .Current => {}
+        .Write(text) => {
+            save_whole(folder, file, text)?
+            // With a cache of types in the folder the desktop reads only that.
+            if std.sys.Fs.exists("$folder/mimeinfo.cache")? { Handlers.refresh(folder) }
+        }
+    }
+    if free.is_empty() { return }
+    let .Some(settings) = xdg_folder("XDG_CONFIG_HOME", ".config") else { return }
+    let text = read_entry("$settings/mimeapps.list")? ?? ""
+    for s in free { text = with_default(text, s, file) }
+    // Some keep their settings elsewhere and have only links to them here.
+    let path = resolved("$settings/mimeapps.list") ?? "$settings/mimeapps.list"
+    save_whole(std.path.parent(path) ?? settings, std.path.file_name(path) ?? "mimeapps.list", text)?
+}
+
+/// Whether the first word of an `Exec` is `program`, by its path or by its name on the `PATH`.
+priv fn is_same_program(word: str, program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if word.starts_with("/") { return word == program || resolved(word) == .Some(resolved(program) ?? program.clone()) }
+    if word.contains("/") { return false }
+    for dir in (std.sys.Env.var_non_empty("PATH") ?? "").split(":") {
+        // A folder of that name starts nothing, so the search goes on.
+        if resolved("$dir/$word") is .Some(real) && !is_folder(real) { return real == (resolved(program) ?? program.clone()) }
+    }
+    false
+}
+
+/// The file that `path` leads to, if there is one.
+priv fn resolved(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.resolve(path)?) } else { .None } } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// The app's icon as an entry names it: the picture next to the program if there is one, for an app that
+/// was only unpacked somewhere, else the one of its id in the desktop's theme.
+priv fn icon_beside(app: App, program: str) -> str needs { std.sys.Fs } {
+    let icon = std.path.join(std.path.parent(program) catch { std.NotFound { .. } => return app.id.clone() }, "${app.id}.png")
+    if resolved(icon) is .Some(real) && !is_folder(real) { icon } else { app.id.clone() }
+}
+
+@derive(Eq, Show) priv enum Plan {
+    /// It opens the links and files as it is.
+    Current
+    /// This text does.
+    Write(str)
+    /// It starts another program.
+    Foreign
+}
+
+/// What has to become of the entry `current`. `starts_this` is whether it starts the running program.
+priv fn plan(current: Option<str>, ours: str, types: Types, starts_this: bool) -> Plan {
+    let .Some(text) = current else { return .Write(ours.clone()) }
+    if entry_value(text, MARK) == .Some("true") { return if text == ours { .Current } else { .Write(ours.clone()) } }
+    if !starts_this { return .Foreign }
+    match completed(text, types) { .Some(more) => .Write(more), .None => .Current }
+}
+
+priv fn own_entry(app: App, program: str, icon: str, types: Types) -> str {
+    let types_line = ""
+    for t in types.all { types_line.push("$t;") }
+    "[Desktop Entry]\nType=Application\nName=${escaped(one_line(app.name))}\nExec=${exec_word(program)} ${types.code}\nTryExec=${escaped(program)}\nIcon=${escaped(icon)}\nStartupWMClass=${escaped(app.id)}\nTerminal=false\nMimeType=$types_line\n$MARK=true\n"
+}
+
+/// The entry with the types it lacks and with a place for URLs in its `Exec`, or none when it has both.
+/// Only these two lines change, and of a key that is there twice the last.
+priv fn completed(text: str, types: Types) -> Option<str> {
+    let lines = text.split("\n")
+    let last_key: Option<u64> = .None
+    let mime: Option<u64> = .None
+    let exec: Option<u64> = .None
+    let inside = false
+    for i in 0..lines.len() {
+        let line = ascii_trimmed(lines[i])
+        if line.starts_with("[") && line.ends_with("]") {
+            inside = line == "[Desktop Entry]"
+            if inside { last_key = .Some(i) }
+            continue
+        }
+        if !inside || line.starts_with("#") { continue }
+        let .Some(at) = line.find_byte_from(0, { c => c == '=' }) else { continue }
+        last_key = .Some(i)
+        match ascii_trimmed(line[..at]) {
+            "MimeType" => mime = .Some(i)
+            "Exec" => exec = .Some(i)
+            _ => {}
+        }
+    }
+    let changed = false
+    if exec is .Some(i) && with_url_code(unescaped(written_value(lines[i])), types.code) is .Some(better) {
+        lines[i] = with_value(lines[i], escaped(better))
+        changed = true
+    }
+    let listed = match mime { .Some(i) => written_value(lines[i]), .None => "" }
+    let known: Vec<str> = []
+    for t in listed.split(";") { known.push(ascii_trimmed(t)) }
+    let missing = ""
+    for t in types.all { if !has_type(known, t) { missing.push("$t;") } }
+    if !missing.is_empty() {
+        let value = if listed.is_empty() || listed.ends_with(";") { "$listed$missing" } else { "$listed;$missing" }
+        match mime {
+            .Some(i) => lines[i] = with_value(lines[i], value)
+            .None => {
+                let after = last_key?
+                let end = if lines[after].ends_with("\r") { "\r" } else { "" }
+                // The file may end here without a line break.
+                if after + 1 == lines.len() { lines.push("") }
+                let _ = lines.insert(after + 1, "MimeType=$value$end") catch { NotFound { .. } => return .None }
+            }
+        }
+        changed = true
+    }
+    if changed { .Some(std.text.join(lines, "\n")) } else { .None }
+}
+
+/// The value of a line `key=value` as it is written.
+priv fn written_value(line: str) -> str {
+    match line.find_byte_from(0, { c => c == '=' }) { .Some(at) => ascii_trimmed(line[at + 1..]), .None => "" }
+}
+
+/// The line with another value, and with the same key and line break.
+priv fn with_value(line: str, value: str) -> str {
+    let at = line.find_byte_from(0, { c => c == '=' }) ?? line.len()
+    let end = if line.ends_with("\r") { "\r" } else { "" }
+    "${line[..at]}=$value$end"
+}
+
+/// `exec` so that it takes URLs, or none if it does. A place for files (`%f`, `%F`) becomes one for as
+/// many URLs, for files come as `file:` URLs then. Else `code` goes to the end.
+priv fn with_url_code(exec: str, code: str) -> Option<str> {
+    let files: Option<u64> = .None
+    // Only a word of its own counts, and none in quotes.
+    let is_quoted = false
+    let start: Option<u64> = .None
+    let is_plain = true
+    let at: u64 = 0
+    while at <= exec.len() {
+        let c = if at == exec.len() { ' ' } else { exec.byte(at) }
+        if is_quoted && at < exec.len() {
+            if c == '\\' { at += 1 } else if c == '"' { is_quoted = false }
+        } else if c == ' ' || c == '\t' {
+            if start is .Some(from) && is_plain {
+                match exec[from..at].clone() {
+                    "%u" | "%U" => return .None
+                    "%f" | "%F" => if files.is_none() { files = .Some(from) }
+                    _ => {}
+                }
+            }
+            start = .None
+            is_plain = true
+        } else {
+            if start.is_none() { start = .Some(at) }
+            if c == '"' {
+                is_quoted = true
+                is_plain = false
+            }
+        }
+        at += 1
+    }
+    let .Some(from) = files else { return .Some("$exec $code") }
+    let u = if exec.byte(from + 1) == 'F' { "U" } else { "u" }
+    .Some("${exec[..from + 1]}$u${exec[from + 2..]}")
+}
+
+/// The list of default apps with `file` for `kind`, in its group `[Default Applications]`, before the ones
+/// that were there, which are gone or this would not be asked for.
+priv fn with_default(text: str, kind: str, file: str) -> str {
+    let lines: Vec<str> = if text.is_empty() { [] } else { text.split("\n") }
+    while !lines.is_empty() && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    let entry = "$kind=$file"
+    for i in 0..lines.len() {
+        if ascii_trimmed(lines[i]) != "[Default Applications]" { continue }
+        // Of a line that is there twice readers take the last, so there may be only one.
+        for k in i + 1..lines.len() {
+            let line = ascii_trimmed(lines[k])
+            if line.starts_with("[") { break }
+            let .Some(at) = line.find_byte_from(0, { c => c == '=' }) else { continue }
+            if ascii_trimmed(line[..at]) != kind { continue }
+            lines[k] = with_value(lines[k], "$file;${written_value(line)}")
+            return "${std.text.join(lines, "\n")}\n"
+        }
+        let _ = lines.insert(i + 1, entry) catch { NotFound { .. } => return text.clone() }
+        return "${std.text.join(lines, "\n")}\n"
+    }
+    lines.push("[Default Applications]")
+    lines.push(entry)
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// What an app hears about the arguments it was started with: its links, and the files it opens.
+priv fn openings(app: App, launch: appdata.Launch) -> Vec<Event> needs { std.sys.Fs } {
+    let out: Vec<Event> = []
+    let links = appdata.AppLinks.new(app.schemes) catch { appdata.Refused { .. } => return out }
+    for arg in launch.args {
+        if (try links.admit(arg)).is_ok() {
+            out.push(.Link(arg.clone()))
+            continue
+        }
+        if app.opens.is_empty() || arg.starts_with("-") { continue }
+        let path = if appdata.is_file_url(arg) { appdata.file_path(arg, .Linux) ?? "" } else if arg.starts_with("/") { arg.clone() } else {
+            match launch.folder { .Some(folder) => std.path.join(folder, arg), .None => arg.clone() }
+        }
+        if !path.is_empty() && appdata.opens_path(app.opens, path) { out.push(.Open(path)) }
+    }
+    out
+}

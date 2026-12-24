@@ -1,0 +1,249 @@
+// Ported from nsh crates/nsh-base/src/carousel.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Slides shown one place at a time: a product's photos, the steps of an introduction, a row of cards.
+/// They move by a swipe, the wheel, the pointer, the arrows, the dots and the keyboard, and come to rest
+/// on a slide. The platform scrolls them; the app owns which one shows.
+namespace base
+
+@derive(Copy, Eq) pub enum CarouselArrows {
+    None
+    /// Over the slides, at their edges.
+    Over
+    Beside
+    /// With the dots.
+    Below
+}
+
+/// What screen readers say. `{n}` is the number of a slide and `{count}` how many there are.
+pub struct CarouselTexts {
+    pub previous: str = "Previous slide"
+    pub next: str = "Next slide"
+    /// All the dots together, and one of them.
+    pub dots: str = "Choose a slide"
+    pub slide: str = "Slide {n}"
+    pub place: str = "{n} of {count}"
+    pub pause: str = "Stop moving on"
+    pub play: str = "Move on by itself"
+}
+
+pub struct CarouselOptions {
+    pub vertical: bool = false
+    /// The first slide follows the last. Without a seam while the slides span the view and one more.
+    pub looping: bool = false
+    /// Slides side by side in the view; `2.5` shows a half to say there is more.
+    pub per_view: f64 = 1.0
+    pub gap: f64 = 0.0
+    /// How much shows of the slides beside the ones in the view.
+    pub peek: f64 = 0.0
+    pub arrows: CarouselArrows = .Over
+    pub dots: bool = true
+    /// With more places than this a count stands for the dots.
+    pub max_dots: u64 = 12
+    /// Moves on by itself every so many milliseconds, with a button that stops it. It waits while the
+    /// pointer is over it or the keyboard is in it, and for users who want less motion.
+    pub autoplay: f64 = 0.0
+    pub enabled: bool = true
+    /// What the slides are: `"Featured products"`.
+    pub label: str = ""
+    /// What each slide shows, for screen readers.
+    pub names: Vec<str> = []
+    pub texts: CarouselTexts = CarouselTexts {}
+    /// The box of each slide. Its size along the way it goes comes from `per_view`.
+    pub slide: style.Style = style.Style {}
+    /// All of it. A vertical one is 320 points tall unless you say.
+    pub style: style.Style = style.Style {}
+}
+
+/// Up to so many slides are all there all the time. Of more, only those near the view.
+priv const SLIDES_KEPT: u64 = 24
+priv const ARROW_INSET: f64 = 12.0
+
+/// `base.carousel(mut v, "photos", 5, s.at, { i => .At(i) }, looping: true) { mut v, i => photo(mut v, i) }`:
+/// `index` is the slide that shows, and `send` has the one the user went to. The view stays there when
+/// the app takes it, and goes back when it does not. With several in the view `index` is the first.
+pub fn carousel<Msg>(mut v: native.View<Msg>, key: str, count: u64, index: u64, send: (u64) -> Msg, move o: CarouselOptions = CarouselOptions {}, slide: (mut native.View<Msg>, u64) -> ()) {
+    let CarouselOptions { vertical, looping, per_view, gap, peek, arrows, dots, max_dots, autoplay, enabled, label, names, texts, slide: slide_style, style: own } = move o
+    let env = v.env()
+    let c = v.colors()
+    let rtl = reads_left(v, own)
+    let id = v.next_id(key)
+    let band = native.child_id(id, "band", 0)
+    let frame = native.child_id(band, "frame", 0)
+    let view = native.child_id(frame, "view", 0)
+    let m = match v.model(id) { .Some(.Carousel(m)) => move m, _ => scrolling.Carousel.new() }
+    let horizontal = !vertical
+    let to: Option<u64> = .None
+
+    if v.take(view) is .Some(.Pointer(p)) {
+        match p.phase {
+            .Down => if p.button == 0 && enabled { m.press(along(p.at, horizontal)) }
+            .Move => if m.drag_to(along(p.at, horizontal)) is .Some(x) { scroll_along(mut v, view, horizontal, x, false) }
+            .Up | .Cancel => m.release()
+            .Hover => ()
+        }
+    }
+    let size = v.size_of(view) ?? layout.Size {}
+    let slides = scrolling.Slides.fitting(length_along(size, horizontal), count, per_view: per_view, gap: gap, peek: peek, looping: looping, mirrored: rtl && horizontal)
+    let f = m.follow(slides, index, along(v.scroll_of(view), horizontal), env.now, scrolling.Following { still: env.reduced_motion, touch: env.touch })
+    if f.jump is .Some(x) { scroll_along(mut v, view, horizontal, x, false) }
+    if f.ease is .Some(x) { scroll_along(mut v, view, horizontal, x, true) }
+    if f.wake is .Some(at) { v.wake(at) }
+    if f.chosen.is_some() { to = f.chosen }
+
+    let typing = v.holds_focus(id) && (if v.mem.focused() is .Some(on) { v.mem.state(on).focus_visible } else { false })
+    if m.play(autoplay, v.mem.state(id).hovered || typing || env.reduced_motion || !enabled, env.now) is .Some(next) { to = .Some(next) }
+    if m.plays_at() is .Some(at) { v.wake(at) }
+
+    let stops = slides.last() + 1
+    let shown = slides.stop(m.index())
+    let moves = stops > 1
+    let back = slides.step(shown, false).is_some()
+    let on = slides.step(shown, true).is_some()
+
+    let look = if vertical { style.new().row().h(320.0) } else { style.new().w_full() }
+    look = (move look).gap(12.0)
+    let _ = v.open(key, dimmed(move look, enabled).with(move own), native.WANTS_HOVER | (if enabled { 0 } else { native.DISABLED }), native.Access { role: .Region, label: move label, disabled: !enabled })
+    let pressed: Option<bool> = .None
+    let line = if vertical { style.new().h_full() } else { style.new().row() }
+    let _ = v.open("band", (move line).grow(1.0).items(.Center).gap(8.0).min_w(0.0))
+    if arrows == .Beside && moves && carousel_arrow(mut v, "previous", false, vertical, enabled, back, view, texts.previous, style.new()) { pressed = .Some(false) }
+    let hold = style.new().grow(1.0).min_w(0.0).self_align(.Stretch)
+    hold = if vertical { (move hold).w_full().h(0.0) } else { (move hold).w(0.0) }
+    let _ = v.open("frame", ring((move hold).rounded(c.radius), v.mem.state(view), c))
+    // The model has the slides at places from the left, also where they run from the right.
+    let row = style.new().grow(1.0).min_h(0.0).rounded(c.radius).ltr()
+    row.box.overflow_x = if horizontal { .Scroll } else { .Hidden }
+    row.box.overflow_y = if vertical { .Scroll } else { .Hidden }
+    let wants = native.WANTS_SCROLL | (if !env.touch && moves { native.WANTS_POINTER } else { 0 }) | (if moves && enabled { native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP } else { 0 })
+    row.look.inert = !enabled
+    let _ = v.open("view", move row, wants, native.Access { role: .Group }, .Scroll(native.ScrollAxes { x: horizontal, y: vertical, bars: false }))
+    let strip = v.id_of("strip")
+    m.reading = draw_slides(mut v, m, vertical, rtl, names, texts.place, move slide_style, slide)
+    v.close()
+    if arrows == .Over && moves {
+        let across = (length_along(size, !horizontal) - control_height(.Medium, env)) / 2.0
+        let place = style.new().absolute()
+        let first = if vertical { (move place).left(across).top(ARROW_INSET) } else if rtl { (move place).top(across).right(ARROW_INSET) } else { (move place).top(across).left(ARROW_INSET) }
+        if carousel_arrow(mut v, "previous", false, vertical, enabled, back, view, texts.previous, move first) { pressed = .Some(false) }
+        let last = style.new().absolute()
+        last = if vertical { (move last).left(across).bottom(ARROW_INSET) } else if rtl { (move last).top(across).left(ARROW_INSET) } else { (move last).top(across).right(ARROW_INSET) }
+        if carousel_arrow(mut v, "next", true, vertical, enabled, on, view, texts.next, move last) { pressed = .Some(true) }
+    }
+    v.close()
+    if arrows == .Beside && moves && carousel_arrow(mut v, "next", true, vertical, enabled, on, view, texts.next, style.new()) { pressed = .Some(true) }
+    v.close()
+
+    let dot: Option<u64> = .None
+    if moves && (dots || autoplay > 0.0 || arrows == .Below) {
+        let foot = if vertical { style.new().h_full() } else { style.new().row() }
+        let _ = v.open("foot", (move foot).center().gap(8.0).shrink(0.0))
+        if arrows == .Below && carousel_arrow(mut v, "previous", false, vertical, enabled, back, view, texts.previous, style.new()) { pressed = .Some(false) }
+        if autoplay > 0.0 {
+            let at = if enabled { v.state("play") } else { native.State {} }
+            if v.open_press("play", button_look(.Ghost, .Small, true, at, true, env, c), enabled: enabled, label: if m.paused { texts.play.clone() } else { texts.pause.clone() }) { m.paused = !m.paused }
+            icon(mut v, "icon", if m.paused { icons.PLAY } else { icons.PAUSE }, size: 14.0)
+            v.close()
+        }
+        if dots && stops <= max_dots { dot = carousel_dots(mut v, stops, shown, vertical, enabled, texts) }
+        else if dots { v.text("count", counted(texts.place, shown, stops), style.new().font_size(13.0).color(c.muted_foreground)) }
+        if arrows == .Below && carousel_arrow(mut v, "next", true, vertical, enabled, on, view, texts.next, style.new()) { pressed = .Some(true) }
+        v.close()
+    }
+
+    // Keys pressed in a slide are its own: they would take it, and the focus with it, out of sight.
+    if enabled && moves && !v.is_in_field() && !v.holds_focus(strip) {
+        if v.key_at(id) is .Some(k) && k.mods == 0 {
+            let forward = if vertical { "ArrowDown" } else if rtl { "ArrowLeft" } else { "ArrowRight" }
+            let backward = if vertical { "ArrowUp" } else if rtl { "ArrowRight" } else { "ArrowLeft" }
+            let goal: Option<u64> = if k.key == forward { m.step(true) } else if k.key == backward { m.step(false) }
+                else if k.key == "Home" { .Some(0) } else if k.key == "End" { .Some(slides.last()) } else { .None }
+            if goal is .Some(x) {
+                v.stop()
+                if x != shown { to = goal }
+                // The focus on a dot goes along.
+                let group = native.child_id(native.child_id(id, "foot", 0), "dots", 0)
+                if dots && stops <= max_dots && v.holds_focus(group) { v.ask(.Focus(native.child_id(group, "$x", 0))) }
+            }
+        }
+    }
+    v.close()
+    if pressed is .Some(forward) { to = m.step(forward) }
+    if dot.is_some() { to = dot }
+    v.keep(id, .Model(.Carousel(move m)))
+    if to is .Some(x) { v.send(send(x)) }
+}
+
+/// The slides one after the other, each moved to where the model has it: with margins, so that the
+/// tallest one still gives the view its height. Answers the slide that has the keyboard focus in it,
+/// which stays there however far away it is.
+priv fn draw_slides<Msg>(mut v: native.View<Msg>, m: scrolling.Carousel, vertical: bool, rtl: bool, names: [str], place: str, move own: style.Style, slide: (mut native.View<Msg>, u64) -> ()) -> Option<u64> {
+    let s = m.slides
+    let strip = style.new().shrink(0.0)
+    strip = if vertical { (move strip).h(s.content()) } else { (move strip).row().w(s.content()).grow(1.0) }
+    let _ = v.open("strip", move strip)
+    let end = 0.0
+    let reading: Option<u64> = .None
+    for i in if s.count > SLIDES_KEPT { m.close() } else { [i for i in 0..s.count] } {
+        let at = m.start_of(i)
+        let box = if rtl { style.new().shrink(0.0).rtl() } else { style.new().shrink(0.0) }
+        box = if vertical { (move box).h(s.length) } else { (move box).w(s.length) }
+        box = (move box).with(own.clone())
+        if vertical { box.box.margin.top = .Px(at - end) } else { box.box.margin.left = .Px(at - end) }
+        end = at + s.length
+        let label = counted(place, i, s.count)
+        if i < names.len() && !names[i].is_empty() { label = "$label: ${names[i]}" }
+        if v.holds_focus(v.id_of("$i")) { reading = .Some(i) }
+        let _ = v.open("$i", move box, 0, native.Access { role: .Group, label: move label })
+        slide(mut v, i)
+        v.close()
+    }
+    v.close()
+    reading
+}
+
+priv fn counted(text: str, index: u64, count: u64) -> str { text.replace("{n}", "${index + 1}").replace("{count}", "$count") }
+
+/// One of the two arrows. Where it `leads` nowhere it is disabled, and hands the focus to the slides. A
+/// carousel that is disabled is dimmed as a whole, not its arrows once more.
+priv fn carousel_arrow<Msg>(mut v: native.View<Msg>, key: str, forward: bool, vertical: bool, enabled: bool, leads: bool, view: u64, label: str, move place: style.Style) -> bool {
+    let env = v.env()
+    let at = if enabled { v.state(key) } else { native.State {} }
+    if !leads && at.focused { v.ask(.Focus(view)) }
+    let look = button_look(.Outline, .Medium, true, at, leads || !enabled, env, v.colors()).rounded(control_height(.Medium, env) / 2.0).with(move place)
+    let pressed = v.open_press(key, move look, enabled: enabled && leads, label: label.clone())
+    icon(mut v, "icon", if vertical { if forward { icons.CHEVRON_DOWN } else { icons.CHEVRON_UP } } else if forward != v.is_rtl() { icons.CHEVRON_RIGHT } else { icons.CHEVRON_LEFT })
+    v.close()
+    pressed
+}
+
+/// One dot for each place, a longer one where it is. Answers which one was pressed. Tab comes to the
+/// longer one only; the arrow keys go on from there.
+priv fn carousel_dots<Msg>(mut v: native.View<Msg>, count: u64, shown: u64, vertical: bool, enabled: bool, texts: CarouselTexts) -> Option<u64> {
+    let env = v.env()
+    let c = v.colors()
+    let pressed: Option<u64> = .None
+    let _ = v.open("dots", if vertical { style.new() } else { style.new().row() }, 0, native.Access { role: .Group, label: texts.dots.clone() })
+    for i in 0..count {
+        let key = "$i"
+        let at = v.state(key)
+        let id = v.id_of(key)
+        let current = i == shown
+        // The room around the dot is for the pointer. Dots are close together, as they are everywhere.
+        let across: f64 = if env.touch { 44.0 } else { 20.0 }
+        let step: f64 = if env.touch { 28.0 } else { 20.0 }
+        let long: f64 = if current { step + 12.0 } else { step }
+        let s = style.new().center().rounded(10.0).cursor(.Pointer).size(if vertical { across } else { long }, if vertical { long } else { across })
+        if !enabled { s = (move s).cursor(.Default) }
+        let wants = native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_ACTIVE | native.WANTS_FOCUS | native.FOCUSABLE
+            | (if current { native.TAB_STOP } else { 0 }) | (if enabled { 0 } else { native.DISABLED })
+        let _ = v.open(key, ring(move s, at, c), wants, native.Access { role: .Button, label: counted(texts.slide, i, count), selected: if current { .Yes } else { .No }, disabled: !enabled })
+        if v.take(id) is .Some(.Press { .. }) && enabled && !current { pressed = .Some(i) }
+        let ink = if current { c.primary } else { c.muted_foreground.opacity(if at.hovered && enabled { 0.8 } else { 0.5 }) }
+        let mark = style.new().size(if vertical || !current { 8.0 } else { 20.0 }, if vertical && current { 20.0 } else { 8.0 }).rounded(4.0).bg(ink)
+        mark.look.inert = true
+        if !env.reduced_motion { mark = (move mark).transition(style.Transition { ms: 200.0, props: style.TRANSITION_COLORS | style.TRANSITION_FRAME }) }
+        let _ = v.add("mark", .View, move mark)
+        v.close()
+    }
+    v.close()
+    pressed
+}

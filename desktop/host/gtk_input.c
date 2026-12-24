@@ -18,6 +18,9 @@ static void set_active(BnView *v, gboolean on);
 /* The next view outwards, also from an overlay to nothing. */
 static BnView *around(BnView *v) { return v->parent_id ? bn_find(v->parent_id) : NULL; }
 
+/* GTK's own widgets get keys first: they edit, select and slide. */
+static gboolean is_native(BnView *v) { return v && v->inner && v->kind != BN_KIND_SCROLL; }
+
 /* ---- typed text ---- */
 
 /* The input method of the node that has the focus, when text is typed into it (BN_WANTS_TEXT). */
@@ -146,6 +149,8 @@ void bn_set_hovered(BnView *v, gboolean on) {
     bn_push((BnEvent){.kind = BN_EV_HOVER, .id = v->id, .a = on});
 }
 
+void bn_claim(GtkGesture *g) { gtk_gesture_set_state(g, GTK_EVENT_SEQUENCE_CLAIMED); }
+
 /* GTK looks past widgets that are disabled, but a press on one is not meant for what is around it. */
 static gboolean hits_disabled(BnView *v, double x, double y) {
     GtkWidget *hit = gtk_widget_pick(GTK_WIDGET(v), x, y, GTK_PICK_INSENSITIVE);
@@ -156,10 +161,10 @@ static void on_pressed(GtkGestureClick *g, int n, double x, double y, gpointer d
     (void)n;
     BnView *v = data;
     guint button = gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(g));
-    if (hits_disabled(v, x, y)) { gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED); return; }
+    if (hits_disabled(v, x, y)) { bn_claim(GTK_GESTURE(g)); return; }
     if (button == GDK_BUTTON_SECONDARY) {
         if (!(v->wants & BN_WANTS_CONTEXT)) return;
-        gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
+        bn_claim(GTK_GESTURE(g));
         bn_push((BnEvent){.kind = BN_EV_CONTEXT, .id = v->id, .a = x, .b = y});
         return;
     }
@@ -168,8 +173,8 @@ static void on_pressed(GtkGestureClick *g, int n, double x, double y, gpointer d
     if (v->edit) { if (focus_view() != v) bn_grab(v, FALSE); return; }
     if (v->wants & BN_FOCUSABLE) bn_grab(v, FALSE);
     if (!(v->wants & BN_WANTS_PRESS)) return;
-    gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
     set_active(v, TRUE);
+    bn_claim(GTK_GESTURE(g));
 }
 
 static void on_released(GtkGestureClick *g, int n, double x, double y, gpointer data) {
@@ -189,7 +194,7 @@ static void on_link_pressed(GtkGestureClick *g, int n, double x, double y, gpoin
     (void)n;
     const char *url = bn_link_at(data, x, y);
     g_object_set_data_full(G_OBJECT(g), "bn-link", g_strdup(url), g_free);
-    if (url) gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
+    if (url) bn_claim(GTK_GESTURE(g));
 }
 
 static void on_link_released(GtkGestureClick *g, int n, double x, double y, gpointer data) {
@@ -204,7 +209,7 @@ static void push_pointer(BnView *v, uint32_t phase, uint32_t button, double x, d
 }
 
 /* GTK's drag gesture does not count clicks. */
-static int count_clicks(BnView *v, uint32_t button, double x, double y) {
+int bn_count_clicks(BnView *v, uint32_t button, double x, double y) {
     static double last_x, last_y, last;
     static guint64 last_on;
     static uint32_t last_button;
@@ -227,33 +232,29 @@ static uint32_t button_of(GtkGestureDrag *g) {
     return b ? b - 1 : 0;
 }
 
-static void move_window(BnView *v, GtkGestureDrag *g, double x, double y) {
-    GdkSurface *s = gtk_native_get_surface(gtk_widget_get_native(GTK_WIDGET(v)));
-    double wx = x, wy = y;
-    graphene_point_t p = GRAPHENE_POINT_INIT((float)x, (float)y), q;
-    if (gtk_widget_compute_point(GTK_WIDGET(v), bn_window, &p, &q)) { wx = q.x; wy = q.y; }
-    if (GDK_IS_TOPLEVEL(s)) gdk_toplevel_begin_move(GDK_TOPLEVEL(s), gtk_gesture_get_device(GTK_GESTURE(g)), 1, wx, wy, gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(g)));
-}
-
 static void on_drag_begin(GtkGestureDrag *g, double x, double y, gpointer data) {
     BnView *v = data;
     uint32_t button = button_of(g);
     v->dragging = FALSE;
-    /* The secondary button asks for a menu. */
-    if (button > 1) return;
-    if (hits_disabled(v, x, y)) { gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED); return; }
+    gboolean bar = (v->wants & (BN_WINDOW_DRAG | BN_RESIZE_ANY)) != 0;
+    /* The secondary button asks for a menu, and what lies beyond has no meaning here. */
+    if (button > (bar ? 2 : 1)) return;
+    if (hits_disabled(v, x, y)) { bn_claim(GTK_GESTURE(g)); return; }
     if (!(v->wants & BN_WANTS_POINTER)) {
         /* What can be pressed is a button in the title bar. */
-        if (button == 0 && !(v->wants & BN_WANTS_PRESS)) move_window(v, g, x, y);
+        if (!(v->wants & BN_WANTS_PRESS)) bn_bar_pressed(v, GTK_GESTURE(g), button + 1, x, y);
         return;
     }
+    if (button > 1) return;
     v->dragging = TRUE;
-    gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
-    push_pointer(v, 0, button, x, y, mods_of(GTK_EVENT_CONTROLLER(g)), count_clicks(v, button, x, y));
+    push_pointer(v, 0, button, x, y, mods_of(GTK_EVENT_CONTROLLER(g)), bn_count_clicks(v, button, x, y));
+    /* Last, as this may already end it again. */
+    bn_claim(GTK_GESTURE(g));
 }
 
 static void on_drag_move(GtkGestureDrag *g, double dx, double dy, gpointer data) {
     double x, y;
+    if (!((BnView *)data)->dragging && !(((BnView *)data)->wants & (BN_WANTS_POINTER | BN_WANTS_PRESS))) bn_bar_dragged(data, g, dx, dy);
     if (!((BnView *)data)->dragging || !gtk_gesture_drag_get_start_point(g, &x, &y)) return;
     push_pointer(data, 1, button_of(g), x + dx, y + dy, mods_of(GTK_EVENT_CONTROLLER(g)), 1);
 }
@@ -335,37 +336,95 @@ static gboolean on_scroller_wheel(GtkEventControllerScroll *s, double dx, double
 
 /* ---- what is dropped ---- */
 
+/* A link as browsers built on Firefox's code or Chromium pass it on: UTF-16, the address and then a line
+ * with its title. Chromium offers a link as nothing else. */
+#define LINK_MIME "text/x-moz-url"
+enum { LONGEST_LINK = 16384 };
+
+static GType link_type(void) {
+    static GType t;
+    if (!t) t = g_boxed_type_register_static("BnDroppedLink", (GBoxedCopyFunc)(void (*)(void))g_strdup, g_free);
+    return t;
+}
+
+static char *read_link(const guint8 *p, gsize n) {
+    gboolean big = n > 1 && p[0] == 0xfe && p[1] == 0xff;
+    if (big || (n > 1 && p[0] == 0xff && p[1] == 0xfe)) { p += 2; n -= 2; }
+    GString *s = g_string_new(NULL);
+    for (gsize i = 0; i + 1 < n; i += 2) {
+        gunichar c = big ? (gunichar)(p[i] << 8 | p[i + 1]) : (gunichar)(p[i + 1] << 8 | p[i]);
+        if (!c || c == '\n' || c == '\r') break;
+        /* An address is written in letters without accents, or in those of the first plane. */
+        if (c < 0xd800 || c > 0xdfff) g_string_append_unichar(s, c);
+    }
+    return g_string_free(s, FALSE);
+}
+
+static void on_link_bytes(GObject *stream, GAsyncResult *r, gpointer data) {
+    GdkContentDeserializer *d = data;
+    GError *e = NULL;
+    gsize n = 0;
+    g_input_stream_read_all_finish(G_INPUT_STREAM(stream), r, &n, &e);
+    if (e) { gdk_content_deserializer_return_error(d, e); return; }
+    g_value_take_boxed(gdk_content_deserializer_get_value(d), read_link(gdk_content_deserializer_get_task_data(d), n));
+    gdk_content_deserializer_return_success(d);
+}
+
+static void load_link(GdkContentDeserializer *d) {
+    guint8 *bytes = g_malloc(LONGEST_LINK);
+    gdk_content_deserializer_set_task_data(d, bytes, g_free);
+    g_input_stream_read_all_async(gdk_content_deserializer_get_input_stream(d), bytes, LONGEST_LINK, gdk_content_deserializer_get_priority(d), gdk_content_deserializer_get_cancellable(d), on_link_bytes, d);
+}
+
+/* A desktop may have chosen to move what is dragged before anybody could answer. Nothing is taken away
+ * from where it was if there is a choice. */
 static GdkDragAction on_drop_enter(GtkDropTarget *t, double x, double y, gpointer data) {
-    (void)t, (void)x, (void)y;
-    bn_push((BnEvent){.kind = BN_EV_DRAG_OVER, .id = ((BnView *)data)->id, .a = 1});
-    return GDK_ACTION_COPY;
+    (void)x, (void)y;
+    BnView *v = data;
+    v->over = TRUE;
+    bn_push((BnEvent){.kind = BN_EV_DRAG_OVER, .id = v->id, .a = 1});
+    GdkDrop *d = gtk_drop_target_get_current_drop(t);
+    return !d || gdk_drop_get_actions(d) & GDK_ACTION_COPY ? GDK_ACTION_COPY : GDK_ACTION_MOVE;
+}
+static GdkDragAction on_drop_motion(GtkDropTarget *t, double x, double y, gpointer data) {
+    (void)x, (void)y, (void)data;
+    GdkDrop *d = gtk_drop_target_get_current_drop(t);
+    return !d || gdk_drop_get_actions(d) & GDK_ACTION_COPY ? GDK_ACTION_COPY : GDK_ACTION_MOVE;
 }
 static void on_drop_leave(GtkDropTarget *t, gpointer data) {
     (void)t;
-    bn_push((BnEvent){.kind = BN_EV_DRAG_OVER, .id = ((BnView *)data)->id, .a = 0});
+    BnView *v = data;
+    if (v->over) bn_push((BnEvent){.kind = BN_EV_DRAG_OVER, .id = v->id, .a = 0});
+    v->over = FALSE;
 }
+
+/* Files of this computer come as their paths, and every other address as text. A file manager says it like
+ * this for both, and so does a browser for a link. */
 static gboolean on_drop(GtkDropTarget *t, const GValue *value, double x, double y, gpointer data) {
     (void)t;
-    uint64_t id = ((BnView *)data)->id;
-    if (G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) {
-        GString *paths = g_string_new(NULL);
-        GSList *files = gdk_file_list_get_files(g_value_get_boxed(value));
-        for (GSList *f = files; f; f = f->next) {
-            char *path = g_file_get_path(f->data);
-            /* A name may hold a line break but never this. */
-            if (path) g_string_append_printf(paths, "%s%s", paths->len ? "\x1f" : "", path);
-            g_free(path);
-        }
-        g_slist_free(files);
-        bn_push((BnEvent){.kind = BN_EV_DROP_FILES, .id = id, .a = x, .b = y, .text = paths->str});
-        g_string_free(paths, TRUE);
-        return TRUE;
+    GSList *files = NULL;
+    /* A drop says itself that nothing is over it any more. GTK does so only when the next drag begins. */
+    ((BnView *)data)->over = FALSE;
+    if (G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) files = gdk_file_list_get_files(g_value_get_boxed(value));
+    else if (G_VALUE_HOLDS(value, link_type())) files = g_slist_prepend(NULL, g_file_new_for_uri(g_value_get_boxed(value)));
+    GString *paths = g_string_new(NULL), *links = g_string_new(G_VALUE_HOLDS_STRING(value) ? g_value_get_string(value) : "");
+    for (GSList *f = files; f; f = f->next) {
+        gboolean web = g_file_has_uri_scheme(f->data, "http") || g_file_has_uri_scheme(f->data, "https");
+        char *path = web ? NULL : g_file_get_path(f->data), *uri = path ? NULL : g_file_get_uri(f->data);
+        /* A name may hold a line break but never this. */
+        if (path) g_string_append_printf(paths, "%s%s", paths->len ? "\x1f" : "", path);
+        else if (uri) g_string_append_printf(links, "%s%s", links->len ? "\n" : "", uri);
+        g_free(path);
+        g_free(uri);
     }
-    if (G_VALUE_HOLDS_STRING(value)) {
-        bn_push((BnEvent){.kind = BN_EV_DROP_TEXT, .id = id, .a = x, .b = y, .text = g_value_get_string(value)});
-        return TRUE;
-    }
-    return FALSE;
+    if (G_VALUE_HOLDS(value, link_type())) g_slist_free_full(files, g_object_unref); else g_slist_free(files);
+    BnEvent ev = {.id = ((BnView *)data)->id, .a = x, .b = y};
+    gboolean any = paths->len || links->len;
+    if (paths->len) { ev.kind = BN_EV_DROP_FILES; ev.text = paths->str; bn_push(ev); }
+    if (links->len) { ev.kind = BN_EV_DROP_TEXT; ev.text = links->str; bn_push(ev); }
+    g_string_free(paths, TRUE);
+    g_string_free(links, TRUE);
+    return any;
 }
 
 /* ---- what a view listens to ---- */
@@ -423,9 +482,14 @@ static GtkEventController *make_wheel(BnView *v) {
     return s;
 }
 static GtkEventController *make_drop(BnView *v) {
-    GtkDropTarget *t = gtk_drop_target_new(G_TYPE_INVALID, GDK_ACTION_COPY);
-    gtk_drop_target_set_gtypes(t, (GType[]){GDK_TYPE_FILE_LIST, G_TYPE_STRING}, 2);
+    static gboolean known;
+    if (!known) gdk_content_register_deserializer(LINK_MIME, link_type(), load_link, NULL, NULL);
+    known = TRUE;
+    GtkDropTarget *t = gtk_drop_target_new(G_TYPE_INVALID, GDK_ACTION_COPY | GDK_ACTION_MOVE);
+    /* The first one that is offered counts. */
+    gtk_drop_target_set_gtypes(t, (GType[]){GDK_TYPE_FILE_LIST, link_type(), G_TYPE_STRING}, 3);
     g_signal_connect(t, "enter", G_CALLBACK(on_drop_enter), v);
+    g_signal_connect(t, "motion", G_CALLBACK(on_drop_motion), v);
     g_signal_connect(t, "leave", G_CALLBACK(on_drop_leave), v);
     g_signal_connect(t, "drop", G_CALLBACK(on_drop), v);
     return GTK_EVENT_CONTROLLER(t);
@@ -459,10 +523,13 @@ void bn_view_wants(BnView *v, uint32_t wants) {
     gboolean own = v->kind == BN_KIND_CONTROL, off = (wants & BN_DISABLED) != 0, linked = v->links != NULL;
     uint32_t told = off ? 0 : wants;
     if (wants & ~v->wants & BN_WANTS_LOAD && v->uri) bn_push((BnEvent){.kind = BN_EV_LOADED, .id = v->id, .a = v->image != NULL});
+    gboolean edge = ((v->wants ^ wants) & BN_RESIZE_ANY) != 0;
     v->wants = wants;
+    if (edge) bn_view_cursor(v, NULL);
     /* The core forgets these as well, so nobody waits for their end. */
     if (!(told & BN_WANTS_HOVER)) v->hovered = FALSE;
     if (!(told & BN_WANTS_ACTIVE)) v->active = FALSE;
+    if (!(told & BN_WANTS_DROP)) v->over = FALSE;
     /* GTK would pass the focus on by itself. What is inside loses it only when all of this is off. */
     if (off || (gtk_widget_is_focus(GTK_WIDGET(v)) && !(wants & BN_FOCUSABLE))) bn_drop_focus(GTK_WIDGET(v));
     gtk_widget_set_focusable(GTK_WIDGET(v), (told & BN_FOCUSABLE) && !v->edit && !own);
@@ -472,7 +539,7 @@ void bn_view_wants(BnView *v, uint32_t wants) {
     attach(v, &v->click, clicks, linked ? make_link_click : make_click);
     if (linked) g_object_set_data(G_OBJECT(v->click), "bn-links", GINT_TO_POINTER(TRUE));
     if (!(told & BN_WANTS_POINTER)) v->dragging = FALSE;
-    gboolean drags = (wants & (BN_WANTS_POINTER | BN_WINDOW_DRAG)) != 0;
+    gboolean drags = (wants & (BN_WANTS_POINTER | BN_WINDOW_DRAG | BN_RESIZE_ANY)) != 0;
     /* The one that came last hears of the pointer first. */
     if (v->click && v->drag && !linked && !v->dragging && !gtk_gesture_is_grouped_with(GTK_GESTURE(v->click), GTK_GESTURE(v->drag))) attach(v, &v->drag, FALSE, NULL);
     attach(v, &v->drag, drags, make_drag);
@@ -532,6 +599,18 @@ gboolean bn_is_reached(BnView *v) {
     return in != NULL;
 }
 
+/* A press on an empty place beside a field ends its editing, so that a list hears its keys again. What can be
+ * pressed or dragged but does not take the focus leaves it on purpose, such as the choices below the
+ * field, a button that acts on its text or a bar that scrolls. */
+static void leave_field(GtkWidget *hit, BnView *on, BnView *in) {
+    BnView *f = focus_view(), *own = f && f->edit ? root_of(f) : NULL;
+    if (!own || (in ? in != own : own->layer > 0)) return;
+    if (hit && (!gtk_widget_is_sensitive(hit) || GTK_IS_SCROLLBAR(hit) || gtk_widget_get_ancestor(hit, GTK_TYPE_SCROLLBAR))) return;
+    const uint32_t uses = BN_WANTS_PRESS | BN_WANTS_POINTER | BN_FOCUSABLE | BN_WINDOW_DRAG | BN_RESIZE_ANY;
+    for (BnView *v = on; v; v = around(v)) if (v->wants & uses || is_native(v)) return;
+    gtk_window_set_focus(GTK_WINDOW(bn_window), NULL);
+}
+
 /* A press closes the overlays in front of what it lands on, and does nothing else then. Those are
  * told what was pressed: the core knows which overlays belong together. */
 static void on_stage_pressed(GtkGestureClick *g, int n, double x, double y, gpointer data) {
@@ -539,7 +618,8 @@ static void on_stage_pressed(GtkGestureClick *g, int n, double x, double y, gpoi
     by_key = by_tab = FALSE;
     gtk_window_set_focus_visible(GTK_WINDOW(bn_window), FALSE);
     tell_ring();
-    BnView *on = bn_owner(gtk_widget_pick(GTK_WIDGET(bn_stage), x, y, GTK_PICK_INSENSITIVE)), *in = on ? root_of(on) : NULL;
+    GtkWidget *hit = gtk_widget_pick(GTK_WIDGET(bn_stage), x, y, GTK_PICK_INSENSITIVE);
+    BnView *on = bn_owner(hit), *in = on ? root_of(on) : NULL;
     /* A press on a notice is not one beside what is open. */
     if (in && in->layer > 0 && in->wants & BN_PASSIVE) return;
     gboolean any = FALSE;
@@ -550,7 +630,8 @@ static void on_stage_pressed(GtkGestureClick *g, int n, double x, double y, gpoi
         bn_push((BnEvent){.kind = BN_EV_DISMISS, .id = v->id, .a = 1, .text = id});
         if (!(v->wants & BN_PRESS_THROUGH)) any = TRUE;
     }
-    if (any) gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
+    if (any) bn_claim(GTK_GESTURE(g));
+    else if (gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(g)) == GDK_BUTTON_PRIMARY) leave_field(hit, on, in);
 }
 
 /* A finger that rests on a view asks for its menu. Fields and texts have GTK's own there. */
@@ -563,7 +644,7 @@ static void on_stage_held(GtkGestureLongPress *g, double x, double y, gpointer d
     graphene_point_t p = GRAPHENE_POINT_INIT((float)x, (float)y), at;
     if (!v || !gtk_widget_compute_point(GTK_WIDGET(bn_stage), GTK_WIDGET(v), &p, &at)) return;
     /* Whatever was pressed or dragged under it comes to nothing. */
-    gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
+    bn_claim(GTK_GESTURE(g));
     bn_push((BnEvent){.kind = BN_EV_CONTEXT, .id = v->id, .a = at.x, .b = at.y});
 }
 
@@ -649,9 +730,6 @@ static uint32_t mods_after(const char *name, GdkModifierType state, gboolean dow
 }
 
 static gboolean is_plain_tab(const char *name, uint32_t mods) { return !strcmp(name, "Tab") && !(mods & ~(uint32_t)BN_SHIFT); }
-
-/* GTK's own widgets get keys first: they edit, select and slide. */
-static gboolean is_native(BnView *v) { return v && v->inner && v->kind != BN_KIND_SCROLL; }
 
 /* The menu key opens the menu of the nearest view that has one, at its lower corner. */
 static gboolean open_context(BnView *v) {
@@ -805,8 +883,21 @@ static void on_active(GObject *o, GParamSpec *p, gpointer data) {
 static guint button_down;
 static double up_early;
 
+/* When one gesture takes a press from others, GTK ends those and then still reads the last event they
+ * had, which may be gone with them (gtk_widget_cancel_event_sequence, seen in 4.14). So the newest are
+ * kept here for a while. */
+static GdkEvent *kept[16];
+
+static void keep_event(GdkEvent *e) {
+    static guint at;
+    GdkEvent *old = kept[at % G_N_ELEMENTS(kept)];
+    kept[at++ % G_N_ELEMENTS(kept)] = e ? gdk_event_ref(e) : NULL;
+    if (old) gdk_event_unref(old);
+}
+
 static gboolean on_pointer(GtkEventController *c, GdkEvent *e, gpointer data) {
     (void)c, (void)data;
+    keep_event(e);
     switch ((int)gdk_event_get_event_type(e)) {
     case GDK_BUTTON_PRESS:
         button_down = gdk_button_event_get_button(e);
@@ -827,6 +918,8 @@ static gboolean on_pointer(GtkEventController *c, GdkEvent *e, gpointer data) {
     }
     return GDK_EVENT_PROPAGATE;
 }
+
+void bn_pointer_taken(void) { button_down = 0; }
 
 void bn_input_open(void) {
     button_down = 0;
@@ -861,6 +954,7 @@ void bn_input_open(void) {
 }
 
 void bn_input_close(void) {
+    for (size_t i = 0; i < G_N_ELEMENTS(kept); i++) keep_event(NULL);
     type_into(NULL);
     g_clear_object(&typing);
     g_signal_handlers_disconnect_by_func(bn_window, on_focus_widget, NULL);

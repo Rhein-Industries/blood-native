@@ -420,7 +420,8 @@ static gboolean step(GtkWidget *w, GdkFrameClock *clock, gpointer data) {
 }
 
 static gboolean can_ease(BnView *v) {
-    gboolean on = TRUE;
+    gboolean on = !bn_is_new(v);
+    if (!on) return FALSE;
     g_object_get(gtk_widget_get_settings(GTK_WIDGET(v)), "gtk-enable-animations", &on, NULL);
     /* A view that has not been shown yet has nothing to start from. */
     return on && gtk_widget_get_mapped(GTK_WIDGET(v)) && gtk_widget_get_frame_clock(GTK_WIDGET(v)) && v->frame.w > 0;
@@ -449,6 +450,7 @@ static const char *const cursor_names[] = {
 
 void bn_view_cursor(BnView *v, const char *over) {
     const char *own = v->look.cursor < G_N_ELEMENTS(cursor_names) ? cursor_names[v->look.cursor] : NULL;
+    if (!own) own = bn_edge_cursor(v->wants);
     gtk_widget_set_cursor_from_name(GTK_WIDGET(v), over ? over : own);
 }
 

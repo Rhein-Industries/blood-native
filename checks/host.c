@@ -869,7 +869,7 @@ static void speed(void) {
     check(*views() == 0, "a long list comes and goes");
 }
 
-static void frame(uint64_t id, float x, float y, float w, float h) { u8(BN_OP_FRAME); u64(id); f32(x); f32(y); f32(w); f32(h); for (int n = 0; n < 4; n++) f32(0); }
+static void frame(uint64_t id, float x, float y, float w, float h) { tell(BN_OP_FRAME); u64(id); f32(x); f32(y); f32(w); f32(h); for (int n = 0; n < 4; n++) f32(0); }
 
 /* The color the window shows there, near its corner. */
 static uint32_t seen(int x, int y) {
@@ -893,13 +893,13 @@ static uint32_t seen(int x, int y) {
 static void more_room(void) {
     begin();
     create(1, 0, 0, BN_KIND_SCROLL, 0);
-    u8(BN_OP_CONTENT); u64(1); u32(3); u8(0); u8(1); u8(1);
-    u8(BN_OP_EXTENT); u64(1); f32(60); f32(400);
+    tell(BN_OP_CONTENT); u64(1); u32(3); u8(0); u8(1); u8(1);
+    tell(BN_OP_EXTENT); u64(1); f32(60); f32(400);
     frame(1, 0, 0, 60, 15);
     for (uint64_t row = 2; row < 22; row++) {
         create(row, 1, row > 2 ? row - 1 : 0, BN_KIND_VIEW, 0);
         frame(row, 0, (float)(row - 2) * 20, 60, 20);
-        u8(BN_OP_LOOK); u64(row); u32(1); u32(BLUE);
+        tell(BN_OP_LOOK); u64(row); u32(1); u32(BLUE);
     }
     shown_after();
     gboolean before = about(seen(10, 10), BLUE) && !about(seen(10, 30), BLUE);

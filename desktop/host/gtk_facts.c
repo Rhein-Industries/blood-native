@@ -110,6 +110,8 @@ static void apply_look(void) {
     } else if (light_theme) {
         gtk_settings_reset_property(s, "gtk-theme-name");
         light_theme = FALSE;
+        /* The desktop may have another one by now. */
+        read_theme(s);
     }
     g_object_get(s, DARK_SETTING, &is, NULL);
     if (is != dark) g_object_set(s, DARK_SETTING, dark, NULL);
@@ -117,10 +119,26 @@ static void apply_look(void) {
     setting--;
 }
 
+static struct { gboolean dark, contrast, still; } told_look;
+
+static void note_look(void) {
+    told_look.dark = bn_system_dark();
+    told_look.contrast = bn_system_contrast();
+    told_look.still = less_motion;
+}
+
+/* What the environment says of it goes to the app if it is another now. */
+static void look_changed(void) {
+    apply_look();
+    if (told_look.dark == bn_system_dark() && told_look.contrast == bn_system_contrast() && told_look.still == less_motion) return;
+    note_look();
+    bn_push_env();
+}
+
 void bn_force_look(uint8_t look) {
     if (look == forced || look > 2) return;
     forced = look;
-    apply_look();
+    look_changed();
 }
 
 static void on_look(GObject *o, GParamSpec *p, gpointer data) {
@@ -128,8 +146,7 @@ static void on_look(GObject *o, GParamSpec *p, gpointer data) {
     if (setting) return;
     if (strcmp(p->name, DARK_SETTING) == 0) g_object_get(o, DARK_SETTING, &own_dark, NULL);
     else read_theme(GTK_SETTINGS(o));
-    apply_look();
-    bn_push_env();
+    look_changed();
 }
 
 /* ---- what the settings portal says ---- */
@@ -169,19 +186,6 @@ static void portal_says(const char *space, const char *key, GVariant *boxed) {
     g_variant_unref(v);
 }
 
-static struct { gboolean dark, contrast, still; } told_look;
-
-/* The rest of what the portal says is in the environment. */
-static void look_changed(void) {
-    tell();
-    apply_look();
-    if (told_look.dark == bn_system_dark() && told_look.contrast == bn_system_contrast() && told_look.still == less_motion) return;
-    told_look.dark = bn_system_dark();
-    told_look.contrast = bn_system_contrast();
-    told_look.still = less_motion;
-    bn_push_env();
-}
-
 static void on_setting(GDBusConnection *c, const char *from, const char *path, const char *iface, const char *signal, GVariant *args, gpointer data) {
     (void)c, (void)from, (void)path, (void)iface, (void)signal, (void)data;
     if (!g_variant_is_of_type(args, G_VARIANT_TYPE("(ssv)"))) return;
@@ -190,6 +194,7 @@ static void on_setting(GDBusConnection *c, const char *from, const char *path, c
     g_variant_get(args, "(&s&sv)", &space, &key, &value);
     portal_says(space, key, value);
     g_variant_unref(value);
+    tell();
     look_changed();
 }
 
@@ -214,6 +219,7 @@ static void on_settings(GObject *o, GAsyncResult *r, gpointer data) {
     }
     g_variant_iter_free(spaces);
     g_variant_unref(v);
+    tell();
     look_changed();
 }
 
@@ -341,8 +347,10 @@ static char *zone;     /* the computer's, as the desktop said last; NULL to look
 static int alarm_fd = -1;
 static guint alarm_source;
 
-/* The name of a time zone, out of a path to its file if it is one. NULL for a rule such as CET-1CEST. */
+/* The name of a time zone, out of a path to its file if it is one. NULL for a rule such as CET-1CEST, but some names
+ * read like one. */
 static const char *zone_name(const char *s) {
+    static const char *const like_rules[] = {"EST5EDT", "CST6CDT", "MST7MDT", "PST8PDT", "GMT0", "GMT+0", "GMT-0", NULL};
     if (*s == ':') s++;
     const char *in = strstr(s, "zoneinfo/");
     if (in) s = in + strlen("zoneinfo/");
@@ -353,7 +361,7 @@ static const char *zone_name(const char *s) {
         if (!g_ascii_isalnum(*c) && !strchr("/_+-", *c)) return NULL;
         digits |= g_ascii_isdigit(*c);
     }
-    return digits && !strchr(s, '/') ? NULL : s;
+    return digits && !strchr(s, '/') && !g_strv_contains(like_rules, s) ? NULL : s;
 }
 
 static char *current_zone(void) {
@@ -389,9 +397,22 @@ static void set_alarm(GTimeZone *z, gint64 now, gint32 offset) {
     timerfd_settime(alarm_fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &at, NULL);
 }
 
+/* The clock of a process whose TZ is a rule goes by that, though there is no name to tell. */
+static GTimeZone *rule_zone(void) {
+    const char *tz = g_getenv("TZ");
+    if (!tz || !*tz || strchr(tz, '/') || zone_name(tz)) return NULL;
+    GTimeZone *z = g_time_zone_new_identifier(tz);
+    if (z) return z;
+    /* GLib does not read all of them. */
+    time_t now = time(NULL);
+    struct tm t;
+    return localtime_r(&now, &t) ? g_time_zone_new_offset((gint32)t.tm_gmtoff) : NULL;
+}
+
 static void tell_clock(void) {
     char *name = current_zone(), s[64];
-    GTimeZone *z = *name ? g_time_zone_new_identifier(name) : NULL;
+    GTimeZone *z = rule_zone();
+    if (!z && *name) z = g_time_zone_new_identifier(name);
     if (!z) z = g_time_zone_new_local();
     gint64 now = g_get_real_time();
     gint32 offset = g_time_zone_get_offset(z, g_time_zone_find_interval(z, G_TIME_TYPE_UNIVERSAL, now / G_USEC_PER_SEC));
@@ -573,9 +594,7 @@ void bn_facts_open(void) {
     guint timer = g_timeout_add(100, on_late, &late);
     while (!portal_answered && !late) g_main_context_iteration(NULL, TRUE);
     if (!late) g_source_remove(timer);
-    told_look.dark = bn_system_dark();
-    told_look.contrast = bn_system_contrast();
-    told_look.still = less_motion;
+    note_look();
     tell();
 }
 

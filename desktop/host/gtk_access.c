@@ -5,6 +5,8 @@
 #include <dlfcn.h>
 #include <math.h>
 
+typedef struct { char *name, *label; } BnAct; /* one of the app's own actions, in `acts` of a view */
+
 GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind) {
     static const GtkAccessibleRole roles[] = {
         [BN_ROLE_BUTTON] = GTK_ACCESSIBLE_ROLE_BUTTON, [BN_ROLE_LINK] = GTK_ACCESSIBLE_ROLE_LINK,
@@ -237,11 +239,11 @@ static GBytes *told_around(GtkAccessibleText *t, unsigned int at, GtkAccessibleT
     guint all = (guint)g_utf8_strlen(text, -1);
     guint from = MIN(at, all), to = MIN(from + 1, all);
     if (what == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE && v->told_lines && v->told_lines->len) {
-        /* As the app draws them. */
+        /* As the app draws them. What lies between two belongs to the first. */
         uint64_t byte = (uint64_t)(g_utf8_offset_to_pointer(text, from) - text);
-        for (guint i = 0; i < v->told_lines->len; i++) {
+        for (guint i = v->told_lines->len; i--;) {
             BnLine l = g_array_index(v->told_lines, BnLine, i);
-            if (byte < l.from || (byte >= l.to && i + 1 < v->told_lines->len)) continue;
+            if (byte < l.from && i) continue;
             from = letters_in(text, l.from);
             to = letters_in(text, l.to);
             break;
@@ -290,7 +292,27 @@ static void told_defaults(GtkAccessibleText *t, char ***names, char ***values) {
     if (values) *values = g_new0(char *, 1);
 }
 
+#if GTK_CHECK_VERSION(4, 22, 0)
+/* The user of a screen reader moves the caret or selects, which the app hears as from a field. */
+static gboolean ask_selection(GtkAccessibleText *t, guint from, guint to) {
+    BnView *v = drawn(t);
+    const char *text = v->told ? v->told : "";
+    guint all = (guint)g_utf8_strlen(text, -1);
+    if (from > all || to > all || v->said.disabled || v->wants & BN_DISABLED || !bn_is_reached(v)) return FALSE;
+    bn_push((BnEvent){.kind = BN_EV_SELECT, .id = v->id, .a = (double)(g_utf8_offset_to_pointer(text, from) - text), .b = (double)(g_utf8_offset_to_pointer(text, to) - text)});
+    return TRUE;
+}
+static gboolean set_told_caret(GtkAccessibleText *t, unsigned int at) { return ask_selection(t, at, at); }
+static gboolean set_told_selection(GtkAccessibleText *t, gsize i, GtkAccessibleTextRange *r) {
+    return i == 0 && r->start <= G_MAXINT && r->length <= G_MAXINT && ask_selection(t, (guint)r->start, (guint)(r->start + r->length));
+}
+#endif
+
 static void tells_text(GtkAccessibleTextInterface *i) {
+#if GTK_CHECK_VERSION(4, 22, 0)
+    i->set_caret_position = set_told_caret;
+    i->set_selection = set_told_selection;
+#endif
     i->get_contents = told_part;
     i->get_contents_at = told_around;
     i->get_caret_position = told_caret;
@@ -299,11 +321,18 @@ static void tells_text(GtkAccessibleTextInterface *i) {
     i->get_default_attributes = told_defaults;
 }
 
-/* A screen reader that sets a number asks for more or less, which goes to the app as the keys do. */
+static gboolean has_act(BnView *v, const char *name) {
+    for (guint i = 0; v->acts && i < v->acts->len; i++) if (strcmp(g_array_index(v->acts, BnAct, i).name, name) == 0) return TRUE;
+    return FALSE;
+}
+
+/* A screen reader that sets a number asks for more or less, which goes to the app as the keys do, or as the action that
+ * it has for that. */
 static gboolean set_number(GtkAccessibleRange *r, double to) {
     BnView *v = BN_VIEW(r);
     if (!v->said.ranged || to == v->said.now || v->said.disabled || v->wants & BN_DISABLED || !bn_is_reached(v)) return FALSE;
-    const char *key = to > v->said.now ? "ArrowUp" : "ArrowDown";
+    const char *key = to > v->said.now ? "ArrowUp" : "ArrowDown", *act = to > v->said.now ? "increment" : "decrement";
+    if (has_act(v, act)) { bn_push((BnEvent){.kind = BN_EV_ACTION, .id = v->id, .text = act}); return TRUE; }
     for (int down = 1; down >= 0; down--) bn_push((BnEvent){.kind = BN_EV_KEY, .id = v->id, .a = down, .text = key});
     return TRUE;
 }
@@ -328,7 +357,6 @@ GType bn_type_for(uint8_t role, uint32_t kind) {
 
 /* ---- all of it ---- */
 
-typedef struct { char *name, *label; } BnAct;
 static void drop_act(gpointer p) { BnAct *a = p; g_free(a->name); g_free(a->label); }
 
 static void on_act(GSimpleAction *a, GVariant *p, gpointer data) {

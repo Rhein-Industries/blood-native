@@ -6,8 +6,8 @@ and TypeScript.
 
 ## What native means here
 
-Your app describes its view. A **host** for each platform makes real views from that: on Linux, GTK 4 widgets with
-Pango's text. So these things come from the system and behave as people know them:
+Your app describes its view. A **host** for each platform makes real views from that: GTK 4 widgets on
+Linux, AppKit's on macOS and so on. So these things come from the system and behave as people know them:
 
 - text fields with the cursor, the selection and the input methods of the platform
 - scrolling

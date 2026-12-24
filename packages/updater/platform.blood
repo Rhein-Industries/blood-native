@@ -1,0 +1,110 @@
+// Ported from nsh crates/nsh-updater/src/lib.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// This machine's key in a manifest's `platforms`: `linux-x86_64`, `linux-aarch64`,
+/// `macos-aarch64`, `windows-x86_64`. The architecture is the running program's, read from its own
+/// file, because Blood has no constant for it. A universal macOS app is on the one it runs as. A
+/// mobile host passes its own key instead: `ios`, `android` or `android-aarch64`.
+pub fn platform() -> str needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let os: str = match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => fail Error.Config { why: "a web app has nothing to update" },
+    }
+    let path = program_path()?
+    let .Some(arch) = arch_here(program_head(path)?) else {
+        fail Error.Config { why: "$path is for an architecture updates have no name for" }
+    }
+    "$os-$arch"
+}
+
+/// Where the running program was started from. Linux says more once an update has replaced it.
+priv fn program_path() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let path = std.sys.Process.self_path()?
+    if path.ends_with(" (deleted)") { path[..path.len() - 10].clone() } else { path.clone() }
+}
+
+/// The first bytes of the program at `path`, enough for [[arch_of]].
+priv fn program_head(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let _ = std.sys.Fs.read_at(file, 0, 4096, mut head)?
+    head.into_vec()
+}
+
+/// What a universal macOS program is for: more than one architecture.
+priv const UNIVERSAL: str = "universal"
+
+/// The architecture the program that starts with `head` runs as on this machine.
+priv fn arch_here(head: [u8]) -> Option<str> {
+    let arch = arch_of(head)
+    if arch != .Some(UNIVERSAL) { return arch }
+    // The kernel answers a program that Rosetta translates with what it's translated from.
+    match std.os.host_arch_raw() {
+        .Some(.X86_64) => .Some("x86_64"),
+        .Some(.Aarch64) => .Some("aarch64"),
+        .None => .None,
+    }
+}
+
+/// The architecture a program's first bytes say it's for: ELF, Mach-O or PE, 64-bit and
+/// little-endian, or [[UNIVERSAL]]. `.None` for any other.
+priv fn arch_of(head: [u8]) -> Option<str> {
+    if head.len() < 64 { return .None }
+    if std.bytes.starts_with(head, b"\x7fELF\x02\x01") {
+        return match std.bytes.load_u16_le(head, 18) {
+            62 => .Some("x86_64"),
+            183 => .Some("aarch64"),
+            _ => .None,
+        }
+    }
+    if std.bytes.load_u32_le(head, 0) == 0xfeedfacf {
+        return match std.bytes.load_u32_le(head, 4) {
+            0x01000007 => .Some("x86_64"),
+            0x0100000c => .Some("aarch64"),
+            _ => .None,
+        }
+    }
+    // Java's class files start with the same four bytes, then a version of 45 or more where a
+    // universal program has the number of its parts.
+    if std.bytes.starts_with(head, [0xca, 0xfe, 0xba, 0xbe]) {
+        let parts = std.bytes.load_u32_be(head, 4)
+        return if parts >= 1 && parts < 43 { .Some(UNIVERSAL) } else { .None }
+    }
+    if !std.bytes.starts_with(head, b"MZ") { return .None }
+    let pe = std.bytes.load_u32_le(head, 60).to_u64()
+    if pe + 6 > head.len() || std.bytes.load_u32_le(head, pe) != 0x4550 { return .None }
+    match std.bytes.load_u16_le(head, pe + 4) {
+        0x8664 => .Some("x86_64"),
+        0xaa64 => .Some("aarch64"),
+        _ => .None,
+    }
+}
+
+/// Whether version `have` is at least `needs`, compared by one to three numbers: a missing part is
+/// 0, and whatever follows `-` or `+` is ignored. False if either isn't such a version. For
+/// minimum versions; [[Feed.check]] compares by semver.
+pub fn version_at_least(have: str, needs: str) -> bool {
+    let .Some(mine) = version_numbers(have) else { return false }
+    let .Some(least) = version_numbers(needs) else { return false }
+    for i in 0..3 {
+        if mine[i] != least[i] { return mine[i] > least[i] }
+    }
+    true
+}
+
+priv fn version_numbers(text: str) -> Option<[u64; 3]> {
+    let end = std.text.find_byte_from(text, 0, { c => c == '-' || c == '+' }) ?? text.len()
+    let out: [u64; 3] = [0; 3]
+    let parts = std.text.split(text[..end].clone(), ".")
+    if parts.len() > 3 { return .None }
+    for i in 0..parts.len() {
+        for at in 0..parts[i].len() {
+            if !std.text.is_ascii_digit(parts[i].byte(at)) { return .None }
+        }
+        out[i] = try { std.text.parse_u64(parts[i])? } catch { std.Malformed | std.Overflow => return .None }
+    }
+    .Some(out)
+}

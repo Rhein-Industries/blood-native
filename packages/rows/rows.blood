@@ -1,0 +1,305 @@
+// Ported from nsh crates/nsh-base/src/listbox.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A long list to choose from. The rules are those of `choices.Listbox`, for lists too long to copy
+/// at each update: a row is known by a number of the app's, its key, which goes where the row goes.
+/// `lists.List` says which rows are drawn and where; this says what is chosen and highlighted.
+namespace rows
+
+/// How presses choose.
+@derive(Copy, Eq, Show) pub enum Choosing {
+    /// Rows are only looked at, or opened.
+    None
+    /// One row at a time.
+    Single
+    /// Each press toggles its row, and Shift adds everything from the last one pressed.
+    Multiple
+    /// A press chooses its row alone, Ctrl or Cmd toggles it, and Shift chooses everything from the
+    /// last one pressed.
+    Extended
+}
+
+pub struct Rows {
+    pub list: lists.List
+    priv keys: Vec<u64> = []
+    /// Where each key is: the first place, if two rows have the same.
+    priv places: Map<u64, u64> = Map.new()
+    /// The size of every row, if they all have one.
+    priv size: Option<f64> = .None
+    /// The rows that head a section, from the top.
+    priv headers: Vec<u64> = []
+    /// Keys of rows that cannot be chosen.
+    priv off: Set<u64> = Set.new()
+    priv choosing: Choosing = .None
+    /// The chosen keys in the order they were chosen, and the same to look up.
+    priv chosen: Vec<u64> = []
+    priv chosen_set: Set<u64> = Set.new()
+    /// The key of the highlighted row, and where it was last.
+    priv highlight: Option<u64> = .None
+    priv highlight_at: u64 = 0
+    /// The keyboard is what moves it, so it has to be seen.
+    pub keyed: bool = false
+    /// The key pressed last without Shift, where ranges start.
+    priv anchor: Option<u64> = .None
+    /// What was chosen when the anchor was pressed: a range that grows and shrinks again leaves this
+    /// as it was.
+    priv base: Vec<u64> = []
+    /// The letters typed so far to jump to a row, folded, and when the last one came.
+    priv typed: str = ""
+    priv typed_at: Option<u64> = .None
+    priv spot: Spot = Spot {}
+    /// The last wish of the app's that the list went after.
+    pub wish: u64 = 0
+    /// The rows in view that the app heard of, the ones it has not, and when it should.
+    priv view: Option<lists.Span> = .None
+    priv next_view: Option<lists.Span> = .None
+    priv view_at: Option<u64> = .None
+    /// How far the list was scrolled when the app heard of it last.
+    priv offset: f64 = 0.0
+}
+
+/// Rows with these keys. The list opens where `options.opening` says.
+pub fn Rows.new(keys: [u64], move options: lists.Options) -> Rows {
+    let r = Rows { list: lists.List.new(keys.len(), move options), keys: keys.to_vec() }
+    r.index()
+    r
+}
+
+priv fn Rows.index(mut r: Rows) {
+    r.places = Map.new()
+    let n = r.keys.len()
+    for i in 0..n { r.places.insert(r.keys[n - 1 - i], n - 1 - i) }
+}
+
+/// A name for the node of the row at `at` that no other row has, also when two rows have the same key.
+pub fn Rows.tag(r: Rows, at: u64) -> str {
+    let key = r.key_at(at) ?? 0
+    if r.places.lookup(key) == .Some(at) { "row-${key}" } else { "row-${key}-${at}" }
+}
+
+/// Takes the rows as they are now. Each one that stays keeps its size, and what is in view stays
+/// where it is. When the highlighted row went, the one now in its place takes the highlight.
+pub fn Rows.set_keys(mut r: Rows, keys: [u64]) {
+    if r.keys.view_of() == keys { return }
+    let _ = r.list.set_keys<u64>(r.keys, keys)
+    r.keys = keys.to_vec()
+    r.index()
+    if r.highlight.is_none() { return }
+    if r.highlighted() is .Some(i) {
+        r.highlight_at = i
+        return
+    }
+    r.highlight = .None
+    let near = nearest(r, r.highlight_at)
+    if near is .Some(i) { set_highlight(mut r, i) }
+}
+
+/// All rows are of this size now, or each has its own. After a change nothing measured before counts, and
+/// the row at the top stays there.
+pub fn Rows.set_size(mut r: Rows, size: Option<f64>) {
+    if r.size == size { return }
+    r.size = size
+    // A list forgets its sizes when the number of columns changes, so it changes and changes back.
+    let columns = r.list.options.columns
+    let _ = r.list.set_columns(columns + 1)
+    let _ = r.list.set_columns(columns)
+}
+
+/// Which rows are headers, by their places, and which keys cannot be chosen.
+pub fn Rows.set_fixed(mut r: Rows, headers: [u64], off: [u64]) {
+    if r.headers.view_of() != headers {
+        r.headers = headers.to_vec()
+        r.headers.sort()
+    }
+    let same = off.len() == r.off.len()
+    for key in off { if !r.off.contains(key) { same = false } }
+    if same { return }
+    r.off = Set.new()
+    for key in off { let _ = r.off.insert(key) }
+}
+
+/// Takes what the app says is chosen. The same rows in another order leave a range as it is.
+pub fn Rows.set_chosen(mut r: Rows, choosing: Choosing, chosen: [u64]) {
+    r.choosing = choosing
+    if r.chosen.view_of() == chosen { return }
+    if chosen.len() == r.chosen_set.len() && chosen.len() == r.chosen.len() {
+        let same = for key in chosen { if !r.chosen_set.contains(key) { break false } } else { true }
+        if same {
+            r.chosen = chosen.to_vec()
+            return
+        }
+    }
+    r.base = chosen.to_vec()
+    let _ = r.replace(chosen.to_vec())
+}
+
+pub fn Rows.count(r: Rows) -> u64 { r.keys.len() }
+pub fn Rows.key_at(r: Rows, at: u64) -> Option<u64> { if at < r.keys.len() { .Some(r.keys[at]) } else { .None } }
+pub fn Rows.place_of(r: Rows, key: u64) -> Option<u64> { r.places.lookup(key) }
+/// The chosen keys, in the order they were chosen.
+pub fn Rows.chosen(r: Rows) -> view Vec<u64> { r.chosen }
+pub fn Rows.is_chosen(r: Rows, at: u64) -> bool { at < r.keys.len() && r.chosen_set.contains(r.keys[at]) }
+pub fn Rows.highlighted(r: Rows) -> Option<u64> {
+    let .Some(key) = r.highlight else { return .None }
+    if r.key_at(r.highlight_at) == .Some(key) { .Some(r.highlight_at) } else { r.places.lookup(key) }
+}
+
+pub fn Rows.is_header(r: Rows, at: u64) -> bool {
+    let (lo, hi): (u64, u64) = (0, r.headers.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if r.headers[mid] < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo < r.headers.len() && r.headers[lo] == at
+}
+
+/// Whether the row can be highlighted and chosen: it is there, no header and not disabled.
+pub fn Rows.is_enabled(r: Rows, at: u64) -> bool { at < r.keys.len() && !r.is_header(at) && !r.off.contains(r.keys[at]) }
+
+/// The enabled row at `at`, or else the next one, or else the one before.
+priv fn nearest(r: Rows, at: u64) -> Option<u64> {
+    for i in at..r.keys.len() { if r.is_enabled(i) { return .Some(i) } }
+    last_before(r, at)
+}
+
+priv fn last_before(r: Rows, end: u64) -> Option<u64> {
+    let i = std.num.min(end, r.keys.len())
+    while i > 0 {
+        i -= 1
+        if r.is_enabled(i) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn set_highlight(mut r: Rows, at: u64) {
+    r.highlight = r.key_at(at)
+    r.highlight_at = at
+}
+
+/// The keyboard focus reached the list: a row is highlighted if none is, the first chosen one or
+/// else the first that is all in view.
+pub fn Rows.focus(mut r: Rows) {
+    if r.highlighted().is_some() || r.keys.is_empty() { return }
+    let first = r.first_chosen()
+    if first.is_none() { first = nearest(r, r.first_in_view()) }
+    if first is .Some(i) { set_highlight(mut r, i) }
+}
+
+priv fn Rows.first_chosen(r: Rows) -> Option<u64> {
+    for key in r.chosen { if r.places.lookup(key) is .Some(i) && r.is_enabled(i) { return .Some(i) } }
+    .None
+}
+
+/// The first enabled row that is not cut off, or else the first one that shows at all.
+priv fn Rows.first_in_view(r: Rows) -> u64 {
+    let .Some(seen) = r.list.viewable_items() else { return 0 }
+    for i in seen.first..seen.last + 1 {
+        if r.is_enabled(i) && r.start_of(i) >= r.list.offset + r.cover(i) && r.start_of(i) + r.list.row_len(i) <= r.list.offset + r.list.viewport { return i }
+    }
+    seen.first
+}
+
+/// Where a row starts in the content.
+fn Rows.start_of(r: Rows, at: u64) -> f64 { r.list.to_content(r.list.item_at(at), r.list.row_len(at)) }
+
+/// The keyboard focus left it.
+pub fn Rows.blur(mut r: Rows) { stop_typing(mut r) }
+
+/// The focus went into the row itself, to a field in it for example.
+pub fn Rows.entered(mut r: Rows, at: u64) { if r.is_enabled(at) { set_highlight(mut r, at) } }
+
+/// A press on a row, with the modifiers held. Returns whether what is chosen changed. With `toggles`
+/// a press never drops the other rows, for fingers, which hold no modifiers.
+pub fn Rows.press(mut r: Rows, at: u64, held: choices.Modifiers, toggles: bool = false) -> bool {
+    if !r.is_enabled(at) { return false }
+    if held.shift { start_range(mut r) }
+    set_highlight(mut r, at)
+    r.keyed = false
+    choose(mut r, at, if toggles && r.choosing == .Extended { choices.Modifiers { command: true, ..held } } else { held })
+}
+
+/// A range starts at the row pressed last. Without one, it starts at the highlighted row, or else at
+/// the first chosen one.
+fn start_range(mut r: Rows) {
+    if r.anchor is .Some(key) && r.places.contains(key) { return }
+    let from = r.highlighted()
+    if from.is_none() { from = r.first_chosen() }
+    let .Some(i) = from else { return }
+    r.anchor = r.key_at(i)
+    r.base = r.chosen.clone()
+}
+
+priv fn choose(mut r: Rows, at: u64, held: choices.Modifiers) -> bool {
+    if r.choosing == .None || !r.is_enabled(at) { return false }
+    let key = r.keys[at]
+    if r.choosing != .Single && held.shift && r.anchor is .Some(from) && r.places.lookup(from) is .Some(start) {
+        let next: Vec<u64> = if r.choosing == .Extended && !held.command { [] } else { r.base.clone() }
+        r.join(mut next, std.num.min(start, at), std.num.max(start, at))
+        return r.replace(move next)
+    }
+    let toggles = r.choosing == .Multiple || (r.choosing == .Extended && held.command)
+    let next: Vec<u64> = if !toggles { [key] } else if r.chosen_set.contains(key) { [k for k in r.chosen if k != key] } else { r.chosen.clone() }
+    if toggles && !r.chosen_set.contains(key) { next.push(key) }
+    let changed = r.replace(move next)
+    r.anchor = .Some(key)
+    r.base = r.chosen.clone()
+    changed
+}
+
+/// Adds the enabled rows from `first` to `last` that `next` does not have.
+priv fn Rows.join(r: Rows, mut next: Vec<u64>, first: u64, last: u64) {
+    let have: Set<u64> = Set.new()
+    for key in next { let _ = have.insert(key) }
+    for i in first..last + 1 { if r.is_enabled(i) && have.insert(r.keys[i]) { next.push(r.keys[i]) } }
+}
+
+/// Chooses every row, unless only one can be chosen.
+pub fn Rows.choose_all(mut r: Rows) -> bool {
+    if r.choosing == .None || r.choosing == .Single || r.keys.is_empty() { return false }
+    let next = r.chosen.clone()
+    r.join(mut next, 0, r.keys.len() - 1)
+    let changed = r.replace(move next)
+    r.base = r.chosen.clone()
+    changed
+}
+
+priv fn Rows.replace(mut r: Rows, move next: Vec<u64>) -> bool {
+    if next == r.chosen { return false }
+    r.chosen_set = Set.new()
+    for key in next { let _ = r.chosen_set.insert(key) }
+    r.chosen = next
+    true
+}
+
+/// Other rows are in view since `now`. The app hears of it once they stayed for `least` milliseconds.
+pub fn Rows.saw(mut r: Rows, view: Option<lists.Span>, least: u64, now: u64) {
+    r.next_view = view
+    r.view_at = .Some(now + least)
+}
+
+/// When `take_view` has something to say.
+pub fn Rows.view_due(r: Rows) -> Option<u64> { r.view_at }
+
+/// The rows in view, for the app: once after each change.
+pub fn Rows.take_view(mut r: Rows, now: u64) -> Option<Option<lists.Span>> {
+    if !(r.view_at is .Some(at) && now >= at) { return .None }
+    r.view_at = .None
+    if r.next_view == r.view { return .None }
+    r.view = r.next_view
+    .Some(r.view)
+}
+
+/// Where a list is: so far from the start of its content, which is in the row with this key and so far
+/// past the start of that. In a header it is the first row, and less than nothing past it.
+@derive(Copy, Eq, Show) pub struct Place { pub offset: f64 = 0.0, pub key: Option<u64> = .None, pub past: f64 = 0.0 }
+
+/// Where the list is, once after each scroll.
+pub fn Rows.take_place(mut r: Rows) -> Option<Place> {
+    let now = r.list.offset
+    if r.offset == now { return .None }
+    r.offset = now
+    let place = Place { offset: now }
+    if r.list.position() is .Some(p) {
+        place.key = r.key_at(p.index)
+        place.past = p.past
+    }
+    .Some(place)
+}

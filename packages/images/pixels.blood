@@ -1,0 +1,170 @@
+// Ported from nsh crates/nsh-core/src/image.rs and desktop/menu_icon.rs (Apache-2.0, Copyright 2026
+// Longbridge), changed.
+/// Work on raw pixels, four bytes each with alpha last: preparing them for a screen, tinting icons,
+/// and writing them as a file. Rows go from the top without padding unless said otherwise.
+namespace images
+
+/// Straight RGBA pixels as premultiplied ones, the way screens want them. `sample` averages each
+/// block of that many pixels a side into one; 1 keeps every pixel. Blocks that would reach past
+/// the right or the bottom edge are left out, but a side never gets shorter than one pixel. `stride`
+/// is the bytes from one row to the next, at least a row; the bytes between are 0.
+pub fn premultiply(rgba: [u8], size: Pixels, sample: u32, stride: u64) -> Vec<u8> fails { WrongLength } {
+    let (w, h, s) = (size.w.to_u64(), size.h.to_u64(), std.num.max(sample, 1).to_u64())
+    let (out_w, out_h) = (std.num.max(w / s, 1), std.num.max(h / s, 1))
+    if w == 0 || h == 0 || rgba.len() != w * h * 4 { fail WrongLength { want: w * h * 4, got: rgba.len() } }
+    if stride < out_w * 4 { fail WrongLength { want: out_w * 4, got: stride } }
+    let out: Vec<u8> = Vec.filled(stride * (out_h - 1) + out_w * 4, 0)
+    for oy in 0..out_h {
+        for ox in 0..out_w {
+            let (x0, y0) = (ox * s, oy * s)
+            let (x1, y1) = (std.num.min(x0 + s, w), std.num.min(y0 + s, h))
+            let (r, g, b, a): (u64, u64, u64, u64) = (0, 0, 0, 0)
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * w + x) * 4
+                    let alpha = rgba[i + 3].to_u64()
+                    r += rgba[i].to_u64() * alpha
+                    g += rgba[i + 1].to_u64() * alpha
+                    b += rgba[i + 2].to_u64() * alpha
+                    a += alpha
+                }
+            }
+            let n = (x1 - x0) * (y1 - y0)
+            let o = oy * stride + ox * 4
+            out[o] = ((r + 255 * n / 2) / (255 * n)).to_u8()
+            out[o + 1] = ((g + 255 * n / 2) / (255 * n)).to_u8()
+            out[o + 2] = ((b + 255 * n / 2) / (255 * n)).to_u8()
+            out[o + 3] = ((a + n / 2) / n).to_u8()
+        }
+    }
+    out
+}
+
+/// Straight RGBA pixels as a PNG file. It is not compressed: made in no time, for hosts that take
+/// files only.
+pub fn png_file(rgba: [u8], size: Pixels) -> Vec<u8> fails { WrongLength } {
+    let row = size.w.to_u64() * 4
+    let want = row * size.h.to_u64()
+    if want == 0 || rgba.len() != want { fail WrongLength { want, got: rgba.len() } }
+    // Each row is a filter byte, 0 for none, and its pixels.
+    let raw = std.bytes.Bytes.new()
+    for y in 0..size.h.to_u64() {
+        raw.push_byte(0)
+        raw.push_bytes(rgba[y * row..(y + 1) * row])
+    }
+    let data: [u8] = raw.view_of()
+    let packed = std.bytes.Bytes.new()
+    packed.push_byte(0x78)
+    packed.push_byte(1)
+    let at: u64 = 0
+    while at < data.len() {
+        let n = std.num.min(data.len() - at, 0xffff)
+        packed.push_byte(if at + n == data.len() { 1 } else { 0 })
+        for part in [n, 0xffff - n] {
+            packed.push_byte((part & 0xff).to_u8())
+            packed.push_byte((part >> 8).to_u8())
+        }
+        packed.push_bytes(data[at..at + n])
+        at += n
+    }
+    push_big(mut packed, std.compress.deflate.adler32(data))
+    let head = std.bytes.Bytes.new()
+    push_big(mut head, size.w)
+    push_big(mut head, size.h)
+    // 8 bits a channel, RGBA, and the only kinds of compression, filter and order there are.
+    for b in [8u8, 6, 0, 0, 0] { head.push_byte(b) }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    push_chunk(mut out, b"IHDR", head)
+    push_chunk(mut out, b"IDAT", packed)
+    push_chunk(mut out, b"IEND", b"")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_big(mut out: std.bytes.Bytes, n: u32) {
+    for shift in [24u32, 16, 8, 0] { out.push_byte(((n >> shift) & 0xff).to_u8()) }
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, name: [u8], body: [u8]) {
+    push_big(mut out, body.len().to_u32())
+    out.push_bytes(name)
+    out.push_bytes(body)
+    push_big(mut out, std.hash.crc32_from(std.hash.crc32(name), body))
+}
+
+/// The order of the channels in premultiplied pixels.
+@derive(Copy, Eq, Show) pub enum Order { Rgba, Bgra }
+
+/// Paints `color` through the alpha of premultiplied pixels: a one-colored icon in the color of
+/// the text beside it. A translucent color makes the icon as translucent.
+pub fn tint(mut pixels: Vec<u8>, color: style.Color, order: Order) {
+    let (r, g, b, a) = (part_of(color, 24), part_of(color, 16), part_of(color, 8), part_of(color, 0))
+    let (first, third) = if order is .Rgba { (r, b) } else { (b, r) }
+    let i: u64 = 0
+    while i + 4 <= pixels.len() {
+        let alpha = pixels[i + 3].to_f64() * a
+        pixels[i] = (first * alpha).round().to_u8()
+        pixels[i + 1] = (g * alpha).round().to_u8()
+        pixels[i + 2] = (third * alpha).round().to_u8()
+        pixels[i + 3] = alpha.round().to_u8()
+        i += 4
+    }
+}
+
+priv fn part_of(color: style.Color, shift: u32) -> f64 { ((color.rgba >> shift) & 0xff).to_f64() / 255.0 }
+
+/// Makes premultiplied pixels as opaque as `opacity` says, from 0 to 1: the icon of an item that
+/// cannot be used now.
+pub fn fade(mut pixels: Vec<u8>, opacity: f64) {
+    let by = opacity.clamp(0.0, 1.0)
+    for p in mut pixels { p = (p.to_f64() * by).round().to_u8() }
+}
+
+/// The side of the square a menu shows an icon in, in points.
+pub const MENU_ICON: f64 = 16.0
+
+/// The size of an image in a square of `side`: its longer side fills it. A small one grows as a
+/// large one shrinks, so that the icons of a menu weigh the same.
+pub fn icon_size(size: Pixels, side: f64) -> layout.Size {
+    let (w, h) = (std.num.max(size.w, 1).to_f64(), std.num.max(size.h, 1).to_f64())
+    let scale = side / w.max(h)
+    layout.Size { w: w * scale, h: h * scale }
+}
+
+/// Premultiplied pixels scaled to fit a square of `side` pixels and centered in it, for hosts whose
+/// menus line their labels up by the size of the bitmaps. Each new pixel is the average of those it
+/// covers, which keeps thin lines when an icon shrinks. All clear when there are too few bytes.
+pub fn icon_square(pixels: [u8], size: Pixels, side: u32) -> Vec<u8> {
+    let (w, h, n) = (size.w.to_u64(), size.h.to_u64(), side.to_u64())
+    let out: Vec<u8> = Vec.filled(n * n * 4, 0)
+    if w == 0 || h == 0 || n == 0 || pixels.len() < w * h * 4 { return out }
+    let fit = icon_size(size, side.to_f64())
+    let fit_w = std.num.clamp(fit.w.round().to_u64(), 1, n)
+    let fit_h = std.num.clamp(fit.h.round().to_u64(), 1, n)
+    let (left, top) = ((n - fit_w) / 2, (n - fit_h) / 2)
+    for y in 0..fit_h {
+        let (y0, y1) = covered(y, fit_h, h)
+        for x in 0..fit_w {
+            let (x0, x1) = covered(x, fit_w, w)
+            let sum: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            let weight: f64 = 0.0
+            for sy in y0.floor().to_u64()..std.num.min(y1.ceil().to_u64(), h) {
+                let tall = y1.min(sy.to_f64() + 1.0) - y0.max(sy.to_f64())
+                for sx in x0.floor().to_u64()..std.num.min(x1.ceil().to_u64(), w) {
+                    let part = (x1.min(sx.to_f64() + 1.0) - x0.max(sx.to_f64())) * tall
+                    for c in 0..4 { sum[c] += pixels[(sy * w + sx) * 4 + c].to_f64() * part }
+                    weight += part
+                }
+            }
+            let at = ((top + y) * n + left + x) * 4
+            for c in 0..4 { out[at + c] = (sum[c] / weight).round().to_u8() }
+        }
+    }
+    out
+}
+
+/// The part of `source` pixels that pixel `i` of `count` covers.
+priv fn covered(i: u64, count: u64, source: u64) -> (f64, f64) {
+    let step = source.to_f64() / count.to_f64()
+    (i.to_f64() * step, ((i + 1).to_f64() * step).min(source.to_f64()))
+}

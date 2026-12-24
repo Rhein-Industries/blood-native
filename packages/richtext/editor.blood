@@ -1,0 +1,315 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/view/session.rs, state/editor_state.rs and extensions/extension.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// An editor without a view: a state, the kit that it is made with, and what follows its changes.
+namespace richtext
+
+/// What a new editor starts with.
+pub struct EditorOptions {
+    /// The least the schema takes where it is none.
+    pub doc: Option<Node> = .None
+    /// The first place in the document where it is none.
+    pub selection: Option<Selection> = .None
+    /// Whether keys, typing and pasting change it. The app may always change it.
+    pub is_editable: bool = true
+}
+
+/// An editor: give it what the user does (`press`, `type_text`, `paste`, `click`) and commands (`run`), and
+/// show its `state` with its `decorations` and `placeholders`.
+pub struct Editor {
+    pub is_editable: bool = true
+    /// The time in milliseconds of what happens next. Changes close to each other are undone together,
+    /// and those without a time are not.
+    pub now: Option<u64> = .None
+    /// How long the document may be.
+    pub limit: CharacterLimit = CharacterLimit {}
+    /// What is looked for. Set it with `Editor.look_for`.
+    pub search: Search = Search {}
+    /// What is typed for menus, one for each `Suggest` of the kit.
+    pub suggestions: Vec<Suggestion> = []
+    priv kit: Kit
+    priv state: EditorState
+    priv placeholder: Option<PlaceholderOptions> = .None
+    priv links: Option<LinkOptions> = .None
+    priv has_undo: bool = false
+}
+
+/// Makes an editor. Fails when the document does not follow the schema of the kit.
+pub fn Editor.new(kit: Kit, options: EditorOptions = EditorOptions {}) -> Editor fails { Error } {
+    let history = HistoryOptions {}
+    for b in kit.behaviors { if b is .Undo { options: o } { history = o } }
+    let start = StateOptions { doc: options.doc.clone(), selection: options.selection, history }
+    let e = Editor { is_editable: options.is_editable, kit: kit.clone(), state: EditorState.new(kit.schema.clone(), start)? }
+    for b in kit.behaviors {
+        match b {
+            .Undo { .. } => { e.has_undo = true }
+            .Links { options: o } => { e.links = .Some(o.clone()) }
+            .Suggest { options: o } => e.suggestions.push(Suggestion.new(o)),
+            .Limit { limit } => { e.limit = limit }
+            .Placeholder { options: o } => { e.placeholder = .Some(o.clone()) }
+            .Search { options: o } => { e.search = Search.new(o) }
+            _ => {}
+        }
+    }
+    if e.limit.trimmed(e.state) is .Some(tr) {
+        let trimming = tr.clone()
+        trimming.is_undoable = false
+        e.state.apply(trimming)?
+    }
+    e
+}
+
+pub fn Editor.state(e: Editor) -> view EditorState { e.state }
+pub fn Editor.doc(e: Editor) -> view Node { e.state.doc }
+pub fn Editor.schema(e: Editor) -> view Schema { e.kit.schema }
+pub fn Editor.kit(e: Editor) -> view Kit { e.kit }
+
+/// A transaction to change the editor with, for `Editor.apply`.
+pub fn Editor.tr(e: Editor) -> Transaction { e.state.tr() }
+
+/// Applies a transaction, and those that the kit makes in answer. Returns what was applied: nothing when
+/// the document would get too long. Fails, and nothing changes, when the document would not follow the
+/// schema or the transaction was made for another state.
+pub fn Editor.apply(mut e: Editor, move tr: Transaction) -> Vec<Transaction> fails { Error } {
+    if !e.limit.allows(e.state, tr) { return [] }
+    let old = e.state.clone()
+    let done: Vec<Transaction> = []
+    // The document and the selection before each of `done`.
+    let docs: Vec<Node> = [old.doc.clone()]
+    let selections: Vec<Selection> = [old.selection]
+    try { e.apply_one(move tr, mut done)? } catch { x => {
+        e.state = move old
+        fail x
+    } }
+    // How many of `done` each behavior has seen. Its own answers it does not see.
+    let seen: Vec<u64> = Vec.filled(e.kit.behaviors.len(), 0)
+    let goes_on = true
+    while goes_on {
+        goes_on = false
+        for i in 0..seen.len() {
+            let from = seen[i]
+            if from >= done.len() { continue }
+            let answer = e.answer(e.kit.behaviors[i], done[from..done.len()], docs[from], selections[from])
+            seen[i] = done.len()
+            let .Some(more) = answer else { continue }
+            if !e.limit.allows(e.state, more) { continue }
+            docs.push(e.state.doc.clone())
+            selections.push(e.state.selection)
+            let next = more.clone()
+            next.is_appended = true
+            try { e.apply_one(move next, mut done)? } catch { x => {
+                e.state = move old
+                fail x
+            } }
+            seen[i] = done.len()
+            goes_on = true
+        }
+        if done.len() > MAX_ANSWERS {
+            e.state = move old
+            fail state_error("There is no end to the transactions that answer each other")
+        }
+    }
+    for t in done {
+        e.search.update(t)
+        for g in mut e.suggestions { g.update(t, e.state, e.is_editable) }
+    }
+    done
+}
+
+/// How many transactions may answer one before it is taken for endless.
+priv const MAX_ANSWERS: u64 = 256
+
+priv fn Editor.apply_one(mut e: Editor, move tr: Transaction, mut done: Vec<Transaction>) fails { Error } {
+    if tr.time is .None { tr.time = e.now }
+    if !e.has_undo { tr.is_undoable = false }
+    e.state.apply(tr.clone())?
+    done.push(move tr)
+}
+
+/// What a behavior does about transactions, given the document and the selection before them.
+priv fn Editor.answer(e: Editor, b: Behavior, trs: [Transaction], before: Node, selection: Selection) -> Option<Transaction> {
+    match b {
+        .TrailingBlock { options } => if trs.any({ tr => tr.meta.has(SKIP_TRAILING_BLOCK_META) }) { .None } else { e.state.add_trailing_block(options) },
+        .ClearEmptied => clear_emptied(trs, before, selection, e.state),
+        .FixTables => e.state.fix_tables(.Some(before.clone())),
+        .SelectCells { allow_table_node } => {
+            let fitted = e.state.selection.fitted_to_tables(e.state.doc, allow_table_node) ?? return .None
+            let tr = e.state.tr()
+            select_in(mut tr, fitted)
+            .Some(tr)
+        }
+        .Links { options } => autolinks(e.kit.links ?? return .None, options, trs, before, e.state),
+        _ => .None,
+    }
+}
+
+priv fn Editor.apply_found(mut e: Editor, move tr: Option<Transaction>) -> bool {
+    let .Some(found) = tr else { return false }
+    let done = (try e.apply(found.clone())).ok() ?? return false
+    done.len() > 0
+}
+
+/// Whether a command has something to do.
+pub fn Editor.can(e: Editor, command: Command) -> bool { e.state.can(e.with_protocols(command)) }
+
+/// Does a command. False, and nothing changes, when it does not apply. The commands for links also allow
+/// the protocols that the kit has.
+pub fn Editor.run(mut e: Editor, command: Command) -> bool { e.apply_found(e.state.plan(e.with_protocols(command))) }
+
+priv fn Editor.with_protocols(e: Editor, command: Command) -> Command {
+    let .Some(options) = e.links else { return command.clone() }
+    if options.protocols.len() == 0 { return command.clone() }
+    match command {
+        .SetLink { href, attrs, mark, protocols } => .SetLink { href: href.clone(), attrs: attrs.clone(), mark: mark.clone(), protocols: both(protocols, options.protocols) },
+        .ToggleLink { href, attrs, mark, protocols } => .ToggleLink { href: href.clone(), attrs: attrs.clone(), mark: mark.clone(), protocols: both(protocols, options.protocols) },
+        .Chain { commands } => .Chain { commands: commands.map({ c => e.with_protocols(c) }) },
+        .FirstOf { commands } => .FirstOf { commands: commands.map({ c => e.with_protocols(c) }) },
+        _ => command.clone(),
+    }
+}
+
+priv fn both(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out = a.clone()
+    for x in b { out.push(x.clone()) }
+    out
+}
+
+/// Takes a key. True when it did something: the app then does nothing more with it. A character that no
+/// binding is for is not typed: give that to `Editor.type_text`. Backspace, Delete and arrows within a
+/// text do nothing here: what they delete or move over depends on how the view shows it.
+pub fn Editor.press(mut e: Editor, press: KeyPress) -> bool {
+    if !e.is_editable { return false }
+    for i in 0..e.suggestions.len() { if e.suggestions[i].plan(e.state, press) is .Some(tr) { return e.apply_found(.Some(tr)) } }
+    if press.key == "Enter" {
+        if e.kit.input_rules.entered(e.state) is .Some(tr) { return e.apply_found(.Some(tr)) }
+        if e.state.selection is .Gap { .. } && is_plain(press) { return e.run(.FillGap) }
+    }
+    if press.key == "ArrowRight" && is_plain(press) && e.run(.LeaveMark) { return true }
+    e.apply_found(e.kit.plan(e.state, press))
+}
+
+priv fn is_plain(p: KeyPress) -> bool { !p.shift && !p.ctrl && !p.alt && !p.meta }
+
+/// Types text in the place of the selection, or of what is between two positions, and does what the
+/// input rules make of it. Text that an input method is not done with is given with `is_composing`: rules
+/// wait for its end.
+pub fn Editor.type_text(mut e: Editor, text: str, range: Option<Range> = .None, is_composing: bool = false) -> bool {
+    if !e.is_editable || text == "" { return false }
+    let place = range ?? Range { from: e.state.selection.from(), to: e.state.selection.to() }
+    if !is_composing && !(range is .None && e.state.selection is .Cells { .. }) {
+        let made = e.kit.input_rules.typed(e.state, place.from, place.to, text)
+        if made.len() > 0 {
+            let is_done = true
+            for tr in made { is_done = is_done && e.apply_found(.Some(tr.clone())) }
+            return is_done
+        }
+    }
+    let tr = e.state.tr()
+    let is_typed = if range is .None { !((try tr.insert_text(e.kit.schema, text)) is .Err(_)) } else { !((try tr.insert_text_at(e.kit.schema, text, place.from, place.to)) is .Err(_)) }
+    if !is_typed { return false }
+    tr.origin = .Some(.Input)
+    tr.is_scrolling = true
+    e.apply_found(.Some(tr))
+}
+
+/// Pastes content in the place of the selection: into cells when cells are selected or pasted into, as a
+/// link when it is an address and text is selected, and else after the paste rules.
+pub fn Editor.paste(mut e: Editor, slice: Slice) -> bool {
+    if !e.is_editable { return false }
+    let schema: view Schema = e.kit.schema
+    let made = slice.clone()
+    if !resolve_in(e.state.doc, e.state.selection.from()).parent().kind.is_code() { made = e.kit.paste_rules.applied(schema, made) }
+    if e.kit.links is .Some(finder) && e.links is .Some(options) { made = with_links(finder, options, e.state, made) }
+    made = e.limit.fitted(e.state, made)
+    if e.kit.behaviors.any({ b => b is .SelectCells { .. } }) && e.state.paste_in_table(made) is .Some(tr) {
+        let into_cells = tr.clone()
+        into_cells.origin = .Some(.Paste)
+        return e.apply_found(.Some(into_cells))
+    }
+    if e.kit.links is .Some(finder) && e.links is .Some(options) && paste_as_link(finder, options, e.state, made) is .Some(tr) { return e.apply_found(.Some(tr)) }
+    let tr = e.state.tr()
+    if (try tr.replace_selection(e.kit.schema, made)) is .Err(_) { return false }
+    tr.origin = .Some(.Paste)
+    tr.is_scrolling = true
+    e.apply_found(.Some(tr))
+}
+
+/// Pastes plain text, a block for each of its lines.
+pub fn Editor.paste_text(mut e: Editor, text: str) -> bool {
+    if text == "" { return false }
+    let at = resolve_in(e.state.doc, e.state.selection.from())
+    e.paste(slice_from_text(e.kit.schema, text, at, e.state.stored_marks ?? at.marks()))
+}
+
+/// What a click at a position does about links, for the app to do: which to open and what to select. The
+/// selection is set already.
+pub fn Editor.click(mut e: Editor, pos: u64, with_mod: bool = false) -> Option<LinkPress> {
+    let options = e.links ?? return .None
+    let press = options.press(e.state, pos, with_mod || !e.is_editable) ?? return .None
+    if press.selection is .Some(selection) {
+        let tr = e.state.tr()
+        select_in(mut tr, selection)
+        let _ = e.apply_found(.Some(tr))
+    }
+    .Some(press)
+}
+
+/// What is drawn over the text: what a search finds, and the text of suggestions.
+pub fn Editor.decorations(e: Editor) -> DecorationSet {
+    let all = e.search.decorations(e.state.selection)
+    for g in e.suggestions { all.append_move(g.decorations()) }
+    DecorationSet.new(e.state.doc, all)
+}
+
+/// What empty blocks say.
+pub fn Editor.placeholders(e: Editor, is_composing: bool = false) -> Vec<ShownPlaceholder> {
+    match e.placeholder { .Some(o) => o.shown(e.state, e.is_editable, if is_composing { .Some(e.state.selection.head()) } else { .None }), .None => [] }
+}
+
+/// How many characters the document has, as its limit counts them.
+pub fn Editor.character_count(e: Editor) -> u64 { e.state.doc.character_count(e.kit.schema, e.limit.mode) }
+pub fn Editor.word_count(e: Editor) -> u64 { e.state.doc.word_count(e.kit.schema) }
+
+// Searching.
+
+/// Looks for something, in all of the document or in a range.
+pub fn Editor.look_for(mut e: Editor, query: SearchQuery, range: Option<Range> = .None) { e.search.set(e.state.doc, query, range) }
+
+/// Selects the next or the previous of what is found. False when there is none.
+pub fn Editor.find(mut e: Editor, direction: Direction = .Forward, wraps: bool = true) -> bool { e.apply_found(e.search.go(e.state, direction, wraps)) }
+
+/// Replaces what is found and selected, and goes on to the next.
+pub fn Editor.replace_found(mut e: Editor, then: AfterReplace = .Next) -> bool { e.apply_found(e.search.replace(e.state, then)) }
+
+pub fn Editor.replace_all_found(mut e: Editor) -> bool { e.apply_found(e.search.replace_all(e.state)) }
+
+// Suggestions, by their key.
+
+/// The suggestion of a key.
+pub fn Editor.suggestion(e: Editor, key: str = "suggestion") -> Option<Suggestion> {
+    let i = e.suggestions.find_index({ g => g.options.key == key }) ?? return .None
+    .Some(e.suggestions[i].clone())
+}
+
+/// Closes a suggestion until something else is typed there.
+pub fn Editor.exit_suggestion(mut e: Editor, key: str = "suggestion") -> bool {
+    let g = e.suggestion(key) ?? return false
+    e.apply_found(g.exit(e.state))
+}
+
+/// Shows or hides the menu of a suggestion. False when it is not active.
+pub fn Editor.open_suggestion(mut e: Editor, open: bool, key: str = "suggestion") -> bool {
+    let g = e.suggestion(key) ?? return false
+    if g.is_active && g.is_open == open { return true }
+    e.apply_found(g.set_open(e.state, open))
+}
+
+/// Puts nodes in the place of what is typed for a suggestion.
+pub fn Editor.replace_suggestion(mut e: Editor, nodes: Vec<Node>, key: str = "suggestion") -> bool {
+    let g = e.suggestion(key) ?? return false
+    e.apply_found(g.replace(e.state, nodes))
+}
+
+/// Puts a mention in the place of what is typed for a suggestion.
+pub fn Editor.mention(mut e: Editor, attrs: Attrs, node: str = "mention", key: str = "suggestion") -> bool {
+    let g = e.suggestion(key) ?? return false
+    g.is_active && e.run(.InsertMention { from: g.range.from, to: g.range.to, attrs: attrs.clone(), node: node.clone() })
+}

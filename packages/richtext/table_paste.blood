@@ -1,0 +1,258 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/tables/copypaste.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Pasting cells into tables: over the selected cells, or from the cell of the cursor on.
+namespace richtext
+
+/// Pasted cells as rows of the same width.
+priv struct CellArea { width: u64, height: u64, rows: Vec<Fragment> }
+
+/// A slice as the content of a node of a type, closed where it was open.
+priv fn fitted(schema: Schema, kind: NodeType, slice: Slice) -> Option<Node> {
+    let n = kind.create_and_fill(schema, Attrs.new(), Fragment.new(), []) ?? return .None
+    let size = n.content.size
+    let t = Transform.new(move n)
+    if (try t.replace(schema, 0, size, slice)) is .Err(_) { return .None }
+    .Some(t.into_doc())
+}
+
+/// The cells of a slice that holds nothing but rows, cells or one table.
+priv fn pasted_cells(schema: Schema, slice: Slice) -> Option<CellArea> {
+    let types = schema.table_types() ?? return .None
+    let content = slice.content.clone()
+    let open_start = slice.open_start
+    let open_end = slice.open_end
+    while content.len() == 1 && ((open_start > 0 && open_end > 0) || content.nodes[0].kind.is_table()) {
+        open_start = open_start.saturating_sub(1)
+        open_end = open_end.saturating_sub(1)
+        let inner = content.nodes[0].content.clone()
+        content = move inner
+    }
+    if content.len() == 0 { return .None }
+    let role = content.nodes[0].kind.table_role() ?? return .None
+    if role == .Table { return .None }
+    let rows: Vec<Fragment> = []
+    if role != .Row {
+        let cells = if open_start > 0 || open_end > 0 { (fitted(schema, types.row, Slice.new(content.clone(), open_start, open_end)) ?? return .None).content } else { content.clone() }
+        rows.push(cells)
+        return same_width(schema, rows)
+    }
+    let count = content.len()
+    for i in 0..count {
+        let cells = content.nodes[i].content.clone()
+        let left = if i > 0 { 0 } else { open_start.saturating_sub(1) }
+        let right = if i + 1 < count { 0 } else { open_end.saturating_sub(1) }
+        if left > 0 || right > 0 {
+            let whole = fitted(schema, types.row, Slice.new(cells.clone(), left, right)) ?? return .None
+            cells = whole.content.clone()
+        }
+        rows.push(cells)
+    }
+    same_width(schema, rows)
+}
+
+/// Rows with empty cells at the end of those that have fewer than the widest.
+priv fn same_width(schema: Schema, rows: Vec<Fragment>) -> Option<CellArea> {
+    let types = schema.table_types() ?? return .None
+    let widths: Vec<u64> = []
+    let all = rows.clone()
+    for i in 0..rows.len() {
+        for cell in rows[i].nodes {
+            let down = rowspan(cell)
+            if i + down > MAX_SLOTS { return .None }
+            if widths.len() < i + down {
+                let more: Vec<u64> = Vec.filled(i + down - widths.len(), 0)
+                widths.append_move(more)
+            }
+            for r in i..i + down { widths[r] += colspan(cell) }
+        }
+    }
+    let width: u64 = 0
+    for w in widths { width = std.num.max<u64>(width, w) }
+    if widths.len() > 0 && width > MAX_SLOTS / widths.len() { return .None }
+    let empty = empty_cell(schema, types.cell) ?? return .None
+    for r in 0..widths.len() {
+        if r >= all.len() { all.push(Fragment.new()) }
+        if widths[r] < width { all[r].append(Fragment.of(Vec.filled(width - widths[r], empty.clone()))) }
+    }
+    .Some(CellArea { width, height: all.len(), rows: all })
+}
+
+/// Cells cut or repeated until they have a size.
+priv fn cells_sized(area: CellArea, width: u64, height: u64) -> CellArea {
+    let rows: Vec<Fragment> = area.rows.clone()
+    if area.width != width {
+        // How many columns of each row cells above it cover.
+        let taken: Vec<u64> = Vec.filled(rows.len(), 0)
+        let next: Vec<Fragment> = []
+        for r in 0..rows.len() {
+            let cells: Vec<Node> = []
+            let col = taken[r]
+            let i: u64 = 0
+            while rows[r].len() > 0 && col < width {
+                let cell = rows[r].nodes[i % rows[r].len()].clone()
+                let span = colspan(cell)
+                if col + span > width { cell.attrs = without_columns(cell.attrs, width - col, col + span - width) }
+                let kept = colspan(cell)
+                col += kept
+                for j in 1..rowspan(cell) { if r + j < taken.len() { taken[r + j] += kept } }
+                cells.push(cell)
+                i += 1
+            }
+            next.push(Fragment.of(cells))
+        }
+        rows = move next
+    }
+    if area.height != height && area.height > 0 {
+        let next: Vec<Fragment> = []
+        for r in 0..height {
+            let cells: Vec<Node> = []
+            for c in rows[r % area.height].nodes {
+                let cell = c.clone()
+                // One that would reach below the last row ends there.
+                if r + rowspan(cell) > height { cell.attrs = with_rowspan(cell.attrs, height - r) }
+                cells.push(cell)
+            }
+            next.push(Fragment.of(cells))
+        }
+        rows = move next
+    }
+    CellArea { width, height, rows }
+}
+
+/// The table that pasting changes, as it is after the last change.
+priv struct PasteTable { part: TablePart, from: u64 }
+
+priv fn moved(tr: Transaction, t: PasteTable, pos: u64) -> u64 { tr.transform.mapping.map_from(t.from, t.part.start + pos, .After) }
+
+priv fn read_again(mut t: PasteTable, tr: Transaction) -> bool {
+    t.from = tr.transform.mapping.len()
+    refresh(mut t.part, tr.doc())
+}
+
+/// Adds columns and rows until the table has a size.
+priv fn grow_table(mut tr: Transaction, schema: Schema, mut t: PasteTable, width: u64, height: u64) -> bool {
+    let types = schema.table_types() ?? return false
+    let plain = empty_cell(schema, types.cell) ?? return false
+    let header = empty_cell(schema, types.header_cell) ?? return false
+    let had_width = t.part.map.width
+    let had_height = t.part.map.height
+    if width > had_width {
+        for r in 0..had_height {
+            let row = t.part.table.child(r)
+            let is_header = row.content.last() is .Some(c) && c.kind.table_role() == .Some(.HeaderCell)
+            let at = moved(tr, t, t.part.table.content.offset_at(r) + row.size() - 1)
+            if (try tr.transform.insert(schema, at, Vec.filled(width - had_width, if is_header { header.clone() } else { plain.clone() }))) is .Err(_) { return false }
+        }
+    }
+    if height > had_height {
+        let cells: Vec<Node> = []
+        for i in 0..std.num.max<u64>(width, had_width) {
+            let is_header = i < had_width && had_height > 0 && is_header_at(t.part.table, t.part.map.slots[(had_height - 1) * had_width + i])
+            cells.push(if is_header { header.clone() } else { plain.clone() })
+        }
+        let row = (try types.row.create(schema, Attrs.new(), Fragment.of(cells), [])).ok() ?? return false
+        let at = moved(tr, t, t.part.table.content.size)
+        if (try tr.transform.insert(schema, at, Vec.filled(height - had_height, row))) is .Err(_) { return false }
+    }
+    if width > had_width || height > had_height { return read_again(mut t, tr) }
+    true
+}
+
+/// Splits the cells that span over the line above row `row`, from column `left` to `right`.
+priv fn split_at_row(mut tr: Transaction, schema: Schema, mut t: PasteTable, row: u64, left: u64, right: u64) -> bool {
+    let m = t.part.map.clone()
+    if row == 0 || row >= m.height { return true }
+    let is_split = false
+    let col = left
+    while col < right {
+        let index = row * m.width + col
+        let pos = m.slots[index]
+        let .Some(cell) = cell_in(t.part.table, pos) else {
+            col += 1
+            continue
+        }
+        if m.slots[index - m.width] != pos {
+            col += 1
+            continue
+        }
+        let r = m.find_cell(pos) ?? return false
+        is_split = true
+        if (try tr.transform.set_node_markup(schema, moved(tr, t, pos), with_rowspan(cell.attrs, row - r.top))) is .Err(_) { return false }
+        let rest = empty_cell(schema, cell.kind, with_rowspan(cell.attrs, r.top + rowspan(cell) - row)) ?? return false
+        let at = moved(tr, t, m.position_at(row, r.left, t.part.table))
+        if (try tr.transform.insert(schema, at, [rest])) is .Err(_) { return false }
+        col += colspan(cell)
+    }
+    if is_split { read_again(mut t, tr) } else { true }
+}
+
+/// Splits the cells that span over the line before column `col`, from row `top` to `bottom`.
+priv fn split_at_column(mut tr: Transaction, schema: Schema, mut t: PasteTable, col: u64, top: u64, bottom: u64) -> bool {
+    let m = t.part.map.clone()
+    if col == 0 || col >= m.width { return true }
+    let is_split = false
+    let row = top
+    while row < bottom {
+        let index = row * m.width + col
+        let pos = m.slots[index]
+        let .Some(cell) = cell_in(t.part.table, pos) else {
+            row += 1
+            continue
+        }
+        if m.slots[index - 1] != pos {
+            row += 1
+            continue
+        }
+        let r = m.find_cell(pos) ?? return false
+        is_split = true
+        let before = col - r.left
+        let at = moved(tr, t, pos)
+        if (try tr.transform.set_node_markup(schema, at, without_columns(cell.attrs, before, colspan(cell) - before))) is .Err(_) { return false }
+        let rest = empty_cell(schema, cell.kind, without_columns(cell.attrs, 0, before)) ?? return false
+        if (try tr.transform.insert(schema, at + cell.size(), [rest])) is .Err(_) { return false }
+        row += rowspan(cell)
+    }
+    if is_split { read_again(mut t, tr) } else { true }
+}
+
+/// Puts cells in a table in the place of those from the first slot of `part.rect` on, and selects them.
+priv fn insert_cells(s: EditorState, part: TablePart, area: CellArea) -> Option<Transaction> {
+    let top = part.rect.top
+    let left = part.rect.left
+    let bottom = top + area.height
+    let right = left + area.width
+    if area.width == 0 || area.height == 0 { return .None }
+    if std.num.max<u64>(right, part.map.width) > MAX_SLOTS / std.num.max<u64>(bottom, part.map.height) { return .None }
+    let schema: view Schema = s.schema
+    let tr = s.tr()
+    let t = PasteTable { part: part.clone(), from: 0 }
+    if !grow_table(mut tr, schema, mut t, right, bottom) { return .None }
+    if !split_at_row(mut tr, schema, mut t, top, left, right) || !split_at_row(mut tr, schema, mut t, bottom, left, right) { return .None }
+    if !split_at_column(mut tr, schema, mut t, left, top, bottom) || !split_at_column(mut tr, schema, mut t, right, top, bottom) { return .None }
+    for row in top..bottom {
+        let from = moved(tr, t, t.part.map.position_at(row, left, t.part.table))
+        let to = moved(tr, t, t.part.map.position_at(row, right, t.part.table))
+        if (try tr.transform.replace(schema, from, to, Slice.new(area.rows[row - top].clone(), 0, 0))) is .Err(_) { return .None }
+    }
+    if !read_again(mut t, tr) { return .None }
+    let first = t.part.start + t.part.map.position_at(top, left, t.part.table)
+    let last = t.part.start + t.part.map.position_at(bottom - 1, right - 1, t.part.table)
+    if Selection.cells(tr.doc(), first, last) is .Some(found) { select_in(mut tr, found) }
+    .Some(move tr)
+}
+
+/// What pasting a slice in a table does. Over selected cells it fills them, repeating the cells or
+/// cutting them, and content that is not of cells goes in each. In one cell, cells go from there on,
+/// and the table grows for them. None when it is an ordinary paste.
+pub fn EditorState.paste_in_table(s: EditorState, slice: Slice) -> Option<Transaction> {
+    let part = table_inside(s) ?? return .None
+    let cells = pasted_cells(s.schema, slice)
+    if s.selection is .Cells { .. } {
+        let types = s.schema.table_types() ?? return .None
+        let area = match move cells {
+            .Some(a) => a,
+            .None => CellArea { width: 1, height: 1, rows: [Fragment.of([fitted(s.schema, types.cell, slice) ?? return .None])] },
+        }
+        return insert_cells(s, part, cells_sized(area, part.rect.right - part.rect.left, part.rect.bottom - part.rect.top))
+    }
+    insert_cells(s, part, cells ?? return .None)
+}

@@ -1,0 +1,207 @@
+// Ported from nsh crates/nsh-core/src/actions.rs and crates/nsh-core/src/actions/platform_tests.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace keymap
+
+/// The platforms with a table of their own.
+const DESKTOPS: [Os; 3] = [.MacOs, .Windows, .Linux]
+
+/// The smallest context the predicate holds for: its names and values outside a `!`, and the left
+/// side of each `||`.
+priv fn smallest_context(predicate: Predicate, mut into: KeyContext) {
+    match predicate {
+        .Has { name } => into.names.push(name.clone()),
+        .Equal { key, value } => into.values.push(ContextValue { key: key.clone(), value: value.clone() }),
+        .NotEqual { .. } | .Not { .. } => {},
+        .And { left, right } => {
+            smallest_context(left.view(), mut into)
+            smallest_context(right.view(), mut into)
+        },
+        .Or { left, .. } => smallest_context(left.view(), mut into),
+    }
+}
+
+/// The focus chain where the binding applies: its own context and nothing around it.
+priv fn chain_for(binding: ActionBinding) -> Vec<KeyContext> {
+    let .Some(predicate) = binding.context else { return [] }
+    let context = KeyContext {}
+    smallest_context(predicate, mut context)
+    assert predicate.holds(context)
+    [context]
+}
+
+test "every default runs its action on its platform" {
+    for os in DESKTOPS {
+        let map = Keymap.defaults(os)
+        assert map.bindings.len() == match os { .MacOs => 229, .Windows => 212, _ => 210 }
+        for binding in map.bindings {
+            assert binding.origin == .Platform
+            let chain = chain_for(binding)
+            assert map.resolve_chord(binding.chord.strokes.view_of(), chain.view_of()) == binding.action
+        }
+    }
+}
+
+test "no key is bound twice in one context" {
+    for os in DESKTOPS {
+        let map = Keymap.defaults(os)
+        for i in 0..map.bindings.len() {
+            for j in 0..i {
+                let same = map.bindings[i].chord == map.bindings[j].chord && map.bindings[i].context == map.bindings[j].context
+                assert !same
+            }
+        }
+    }
+}
+
+/// Whether `map` has a key for the action in exactly that context.
+priv fn has_key(map: Keymap, wanted: ActionBinding) -> bool {
+    for binding in map.bindings {
+        if binding.action == wanted.action && binding.context == wanted.context { return true }
+    }
+    false
+}
+
+test "every action has a key on every platform" {
+    // Conventions of text on macOS, with no counterpart elsewhere: use the selection to find,
+    // swap two letters, and take back the last change of the selection.
+    let only_mac: Vec<str> = ["editor::FindWithSelection", "editor::TransposeChars", "editor::UndoSelection"]
+    let mac = Keymap.defaults(.MacOs)
+    let windows = Keymap.defaults(.Windows)
+    let linux = Keymap.defaults(.Linux)
+    for binding in mac.bindings {
+        let .Some(action) = binding.action else { continue }
+        let expected = !only_mac.contains(action.name)
+        assert has_key(windows, binding) == expected
+        assert has_key(linux, binding) == expected
+    }
+    for binding in windows.bindings {
+        assert has_key(mac, binding)
+        assert has_key(linux, binding)
+    }
+    for binding in linux.bindings { assert has_key(windows, binding) }
+}
+
+test "each platform keeps its conventions" {
+    for os in DESKTOPS {
+        let map = Keymap.defaults(os)
+        for binding in map.bindings {
+            for stroke in binding.chord.strokes {
+                // A Mac's function keys are the system's, and so is the Windows key.
+                if os is .MacOs { assert !(stroke.key is .F { .. }) } else { assert !stroke.modifiers.cmd }
+                assert stroke.reserved(os) is .None
+            }
+        }
+        let editing: Vec<(str, str)> = [
+            ("mod+z", "editor::Undo"), ("mod+a", "editor::SelectAll"), ("mod+c", "editor::Copy"),
+            ("mod+x", "editor::Cut"), ("mod+v", "editor::Paste"), ("mod+f", "editor::Find"),
+        ]
+        for (keys, action) in editing { assert runs(map, keys, "Editor")? == action }
+        // The other platforms' command key runs nothing.
+        assert runs(map, if os is .MacOs { "ctrl+z" } else { "alt+z" }, "Editor")? == "none"
+        assert runs(map, "mod+shift+p", "")? == "command::Toggle"
+    }
+}
+
+test "the keys that differ" {
+    let mac = Keymap.defaults(.MacOs)
+    let on_mac: Vec<(str, str)> = [
+        ("cmd+left", "editor::LineStart"), ("cmd+right", "editor::LineEnd"), ("cmd+up", "editor::DocumentStart"),
+        ("cmd+down", "editor::DocumentEnd"), ("alt+left", "editor::WordLeft"), ("ctrl+cmd+e", "editor::Rename"),
+        ("cmd+shift+z", "editor::Redo"), ("cmd+shift+\\", "editor::MatchingBracket"), ("cmd+alt+[", "editor::Fold"),
+        ("ctrl+y", "none"), ("f2", "none"),
+    ]
+    for (keys, action) in on_mac { assert runs(mac, keys, "Editor")? == action }
+    let windows = Keymap.defaults(.Windows)
+    let linux = Keymap.defaults(.Linux)
+    let elsewhere: Vec<(str, str)> = [
+        ("home", "editor::LineStart"), ("end", "editor::LineEnd"), ("ctrl+home", "editor::DocumentStart"),
+        ("ctrl+end", "editor::DocumentEnd"), ("ctrl+left", "editor::WordLeft"), ("f2", "editor::Rename"),
+        ("ctrl+shift+z", "editor::Redo"), ("ctrl+shift+\\", "editor::MatchingBracket"),
+    ]
+    for (keys, action) in elsewhere {
+        assert runs(windows, keys, "Editor")? == action
+        assert runs(linux, keys, "Editor")? == action
+    }
+    // Windows has two keys for it, and shows the first.
+    assert runs(windows, "ctrl+y", "Editor")? == "editor::Redo"
+    assert windows.label_for("editor::Redo", [KeyContext.new("Editor")]) == Option.Some("Ctrl+Shift+Z")
+    assert runs(linux, "ctrl+y", "Editor")? == "none"
+}
+
+test "iOS, Android and browsers take a desktop's table" {
+    assert Keymap.defaults(.Ios).bindings == Keymap.defaults(.MacOs).bindings
+    assert Keymap.defaults(.Android).bindings == Keymap.defaults(.Linux).bindings
+    assert Keymap.defaults(.Web, true).bindings == Keymap.defaults(.MacOs).bindings
+    assert Keymap.defaults(.Web).bindings == Keymap.defaults(.Windows).bindings
+}
+
+test "every built-in control has its keys" {
+    let contexts: Vec<str> = [
+        "Editor", "TextField", "RichEditor", "Slider", "NumberInput", "TimeField", "Tabs", "Select", "Combobox",
+        "Listbox", "Tree", "DataTable", "Calendar", "EmojiPicker", "Menu", "MenuBar", "CommandPalette", "Dialog",
+        "Popover", "Sheet", "Tooltip",
+    ]
+    for os in DESKTOPS {
+        let map = Keymap.defaults(os)
+        for context in contexts {
+            let wanted: Option<Predicate> = .Some(.Has { name: context.clone() })
+            let found = false
+            for binding in map.bindings { found = found || binding.context == wanted }
+            assert found
+        }
+        assert runs(map, "right", "Slider")? == "slider::Increment"
+    }
+}
+
+test "Escape closes each popup, and is unbound for one alone" {
+    let popups: Vec<str> = ["Dialog", "Popover", "Sheet", "Tooltip", "Menu", "MenuBar"]
+    for os in DESKTOPS {
+        let map = Keymap.defaults(os)
+        for popup in popups { assert runs(map, "escape", popup)? == "overlay::Dismiss" }
+        map.load_json(r#"[{ "context": "Sheet", "bindings": { "escape": null } }]"#)?
+        assert runs(map, "escape", "Sheet")? == "none"
+        // A dialog in a sheet still closes; the sheet under it does not.
+        assert runs(map, "escape", "Dialog,Sheet")? == "overlay::Dismiss"
+        // An open list of completions takes Escape before the editor's dialog.
+        assert runs(map, "escape", "Editor completing,Dialog")? == "completion::Dismiss"
+    }
+}
+
+test "an app rebinds and unbinds every default" {
+    let other = Action.new("app::Other")?
+    for os in DESKTOPS {
+        let base = Keymap.defaults(os)
+        for i in 0..base.bindings.len() {
+            let binding = base.bindings[i].clone()
+            let chain = chain_for(binding)
+            let strokes = binding.chord.strokes.view_of()
+            let map = base.clone()
+            let context: Option<str> = if binding.context is .Some(predicate) { .Some("$predicate") } else { .None }
+            map.bind("${binding.chord}", .Some(other.clone()), context)?
+            assert map.resolve_chord(strokes, chain.view_of()) == Option.Some(other.clone())
+            // The defaults around it stay, those of the same key in another context too.
+            let from = if i == 0 { 0 } else { i - 1 }
+            for j in from..(if i + 2 < base.bindings.len() { i + 2 } else { base.bindings.len() }) {
+                if j == i { continue }
+                let near = base.bindings[j].clone()
+                let around = chain_for(near)
+                assert map.resolve_chord(near.chord.strokes.view_of(), around.view_of()) == near.action
+            }
+            map.bind("${binding.chord}", .None, context)?
+            assert map.resolve_chord(strokes, chain.view_of()) is .None
+            map.bind("${binding.chord}", .Some(other.clone()), context)?
+            assert map.resolve_chord(strokes, chain.view_of()) == Option.Some(other.clone())
+        }
+    }
+}
+
+test "rebinding a key in one context leaves it in the others" {
+    let map = Keymap.defaults(.Windows)
+    map.load_json(r#"[{ "context": "Editor", "bindings": { "f2": "editor::Find", "ctrl+y": null, "ctrl+z": null } }]"#)?
+    assert runs(map, "f2", "Editor")? == "editor::Find"
+    assert runs(map, "ctrl+y", "Editor")? == "none"
+    assert runs(map, "ctrl+z", "Editor")? == "none"
+    assert runs(map, "ctrl+y", "TextField")? == "text::Redo"
+    assert runs(map, "ctrl+z", "RichEditor")? == "rich_text::Undo"
+    map.bind("ctrl+y", .Some(Action.new("editor::Redo")?), .Some("Editor"))?
+    assert runs(map, "ctrl+y", "Editor")? == "editor::Redo"
+}

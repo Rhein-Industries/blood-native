@@ -1,0 +1,245 @@
+// Ported from nsh crates/nsh-base/src/diff/patch.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Unified diffs, as `git diff`, `git format-patch` and `diff -u` print them: reading them.
+///
+/// A patch's lines end at `\n` alone: those of a file with `\r\n` line breaks keep their `\r`, which
+/// applying them needs. Only header lines lose it.
+namespace diffview
+
+/// What a patch does to one file.
+@derive(Eq, Show)
+pub struct FilePatch {
+    /// The path before, without git's `a/`. `None` for a file added.
+    pub old_path: Option<str> = .None
+    /// The path after, without git's `b/`. `None` for a file deleted.
+    pub new_path: Option<str> = .None
+    pub hunks: Vec<PatchHunk> = []
+    /// A binary file: there are no lines to show.
+    pub binary: bool = false
+    /// The mode before and after as git prints it, `100644`; only where it changes, starts or ends.
+    pub old_mode: Option<str> = .None
+    pub new_mode: Option<str> = .None
+    pub renamed: bool = false
+    pub copied: bool = false
+    /// How alike the two files are, in percent, for a rename or a copy.
+    pub similarity: Option<u64> = .None
+    /// What git's `index` line says: the ids of both contents, and the mode when it stays.
+    pub index: Option<str> = .None
+    /// The encoded contents of a `GIT binary patch`, as the patch has them.
+    pub binary_data: str = ""
+}
+
+/// One hunk of a patch, as its header counts it: from line 1, or the line before for an empty side.
+@derive(Eq, Show)
+pub struct PatchHunk {
+    pub old_start: u64 = 0
+    pub old_count: u64 = 0
+    pub new_start: u64 = 0
+    pub new_count: u64 = 0
+    /// The text after the second `@@`: the function the hunk is in.
+    pub header: str = ""
+    pub lines: Vec<PatchLine> = []
+}
+
+/// A line without its first character and its line break.
+@derive(Eq, Show)
+pub enum PatchLine {
+    Context(str)
+    Added(str)
+    Deleted(str)
+    /// `\ No newline at end of file`: the line before ends its file, or files, without a line break.
+    NoNewline
+}
+
+/// Why a patch cannot be read. Lines count from 1.
+@derive(Eq, Show)
+pub enum PatchError {
+    BadHeader { line: u64, text: str }
+    /// A line that is none of a hunk's.
+    Unexpected { line: u64, text: str }
+    /// More lines than the header, at line `hunk`, counts.
+    TooLong { line: u64, hunk: u64 }
+    TooShort { line: u64, hunk: u64 }
+}
+
+pub fn PatchError.message(e: PatchError) -> str {
+    match e {
+        .BadHeader { line, text } => "line $line: malformed hunk header ${text.fmt_quoted()}"
+        .Unexpected { line, text } => "line $line: unexpected ${text.fmt_quoted()} in a hunk"
+        .TooLong { line, hunk } => "line $line: the hunk at line $hunk has more lines than its header counts"
+        .TooShort { line, hunk } => "line $line: the hunk at line $hunk ends early"
+    }
+}
+
+/// Reads the files a patch changes, in order. Text before the first file, such as a commit message, is
+/// skipped.
+pub fn parse_patch(text: str) -> Vec<FilePatch> fails { PatchError } {
+    let lines = text.split_views("\n")
+    let count = if text.len() == 0 || text.ends_with("\n") { lines.len() - 1 } else { lines.len() }
+    let files: Vec<FilePatch> = []
+    // Whether the last file has a `diff --git` header, whose names start with `a/` and `b/`.
+    let git = false
+    let i: u64 = 0
+    while i < count {
+        let line = without_return(lines[i])
+        if after(line, "diff --git ") is .Some(names) {
+            git = true
+            let file = FilePatch {}
+            if git_names(names) is .Some((old, new)) {
+                file.old_path = .Some(old.clone())
+                file.new_path = .Some(new.clone())
+            }
+            files.push(move file)
+            i += 1
+            continue
+        }
+        let last = if files.len() > 0 { files.len() - 1 } else { 0 }
+        if git && files.len() > 0 && files[last].hunks.len() == 0 && extended_header(mut files[last], line) {
+            i += 1
+            if line.eq("GIT binary patch") { i = binary_data(lines, i, count, mut files[last].binary_data) }
+            continue
+        }
+        if line.starts_with("--- ") && i + 1 < count && lines[i + 1].starts_with("+++ ") {
+            // The names of a git file, or the start of a `diff -u` one.
+            if files.len() == 0 || files[last].hunks.len() > 0 || !git {
+                git = false
+                files.push(FilePatch {})
+                last = files.len() - 1
+            }
+            let next = without_return(lines[i + 1])
+            files[last].old_path = patch_name(line[4..line.len()], if git { "a/" } else { "" })
+            files[last].new_path = patch_name(next[4..next.len()], if git { "b/" } else { "" })
+            i += 2
+            continue
+        }
+        if line.starts_with("@@ ") {
+            if files.len() == 0 { files.push(FilePatch {}) }
+            let .Some(hunk) = hunk_header(line) else { fail PatchError.BadHeader { line: i + 1, text: line.to_owned() } }
+            i = hunk_lines(lines, i, count, mut hunk)?
+            files[files.len() - 1].hunks.push(move hunk)
+            continue
+        }
+        i += 1
+    }
+    move files
+}
+
+/// Reads the lines of the hunk whose header is at `at`. Returns where the next line is.
+priv fn hunk_lines(lines: Vec<view str>, at: u64, count: u64, mut hunk: PatchHunk) -> u64 fails { PatchError } {
+    let old_left = hunk.old_count
+    let new_left = hunk.new_count
+    let i = at + 1
+    while i < count {
+        let line = lines[i]
+        if old_left == 0 && new_left == 0 && !line.starts_with("\\") { break }
+        let mark: u8 = if line.len() == 0 { ' ' } else { line.byte(0) }
+        let whole = line.eq("\r")
+        if mark == '\\' {
+            hunk.lines.push(.NoNewline)
+            i += 1
+            continue
+        }
+        if mark != '+' && mark != '-' && mark != ' ' && !whole { fail PatchError.Unexpected { line: i + 1, text: line.to_owned() } }
+        if (mark != '+' && old_left == 0) || (mark != '-' && new_left == 0) { fail PatchError.TooLong { line: i + 1, hunk: at + 1 } }
+        // A blank line of both files may have lost its space.
+        let text: str = if whole || line.len() == 0 { line.to_owned() } else { line[1..line.len()].clone() }
+        if mark == '+' {
+            hunk.lines.push(.Added(move text))
+            new_left -= 1
+        } else if mark == '-' {
+            hunk.lines.push(.Deleted(move text))
+            old_left -= 1
+        } else {
+            hunk.lines.push(.Context(move text))
+            old_left -= 1
+            new_left -= 1
+        }
+        i += 1
+    }
+    if old_left > 0 || new_left > 0 { fail PatchError.TooShort { line: i, hunk: at + 1 } }
+    i
+}
+
+/// Reads the one or two blocks of a `GIT binary patch`: a `literal` or `delta` line, then lines up to
+/// an empty one.
+priv fn binary_data(lines: Vec<view str>, at: u64, count: u64, mut out: str) -> u64 {
+    let i = at
+    for _ in 0..2 {
+        if i >= count || !(lines[i].starts_with("literal ") || lines[i].starts_with("delta ")) { break }
+        loop {
+            if i >= count { break }
+            let line = without_return(lines[i])
+            out.push(line)
+            out.push("\n")
+            i += 1
+            if line.len() == 0 { break }
+        }
+    }
+    i
+}
+
+priv fn without_return(line: view str) -> view str { if line.ends_with("\r") { line[0..line.len() - 1] } else { line } }
+
+/// What follows `prefix`, if the line starts with it.
+priv fn after(line: view str, prefix: view str) -> Option<view str> from { line } {
+    if line.starts_with(prefix) { .Some(line[prefix.len()..line.len()]) } else { .None }
+}
+
+/// Reads one of git's extended header lines. `false` when it is not one.
+priv fn extended_header(mut file: FilePatch, line: view str) -> bool {
+    if after(line, "new file mode ") is .Some(mode) {
+        file.old_path = .None
+        file.new_mode = .Some(mode.to_owned())
+    } else if after(line, "deleted file mode ") is .Some(mode) {
+        file.new_path = .None
+        file.old_mode = .Some(mode.to_owned())
+    } else if after(line, "old mode ") is .Some(mode) {
+        file.old_mode = .Some(mode.to_owned())
+    } else if after(line, "new mode ") is .Some(mode) {
+        file.new_mode = .Some(mode.to_owned())
+    } else if after(line, "rename from ") is .Some(name) {
+        file.renamed = true
+        file.old_path = .Some(unquote_name(name))
+    } else if after(line, "rename to ") is .Some(name) {
+        file.renamed = true
+        file.new_path = .Some(unquote_name(name))
+    } else if after(line, "copy from ") is .Some(name) {
+        file.copied = true
+        file.old_path = .Some(unquote_name(name))
+    } else if after(line, "copy to ") is .Some(name) {
+        file.copied = true
+        file.new_path = .Some(unquote_name(name))
+    } else if after(line, "similarity index ") is .Some(share) {
+        let end = place_of(share, "%") ?? share.len()
+        file.similarity = (try share[0..end].parse_u64()).ok()
+    } else if after(line, "index ") is .Some(ids) {
+        file.index = .Some(ids.to_owned())
+    } else if line.starts_with("Binary files ") || line.eq("GIT binary patch") {
+        file.binary = true
+    } else {
+        return false
+    }
+    true
+}
+
+/// Reads `@@ -a,b +c,d @@ header`. A count left out is 1.
+priv fn hunk_header(line: str) -> Option<PatchHunk> {
+    let let_go: Option<PatchHunk> = .None
+    let .Some(body) = after(line, "@@ ") else { return let_go }
+    let .Some(end) = place_of(body, " @@") else { return let_go }
+    let ranges = body[0..end].split_whitespace()
+    if ranges.len() != 2 { return let_go }
+    let .Some((old_start, old_count)) = counted(ranges[0], "-") else { return let_go }
+    let .Some((new_start, new_count)) = counted(ranges[1], "+") else { return let_go }
+    let header: view str = body[end + 3..body.len()]
+    .Some(PatchHunk { old_start, old_count, new_start, new_count, header: (after(header, " ") ?? header).to_owned() })
+}
+
+/// The start and the count of `-3,2`.
+priv fn counted(range: str, sign: view str) -> Option<(u64, u64)> {
+    let .Some(body) = after(range, sign) else { return .None }
+    let comma = place_of(body, ",") ?? body.len()
+    let .Some(start) = (try body[0..comma].parse_u64()).ok() else { return .None }
+    if comma == body.len() { return .Some((start, 1)) }
+    let .Some(count) = (try body[comma + 1..body.len()].parse_u64()).ok() else { return .None }
+    .Some((start, count))
+}

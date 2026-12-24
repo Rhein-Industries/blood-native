@@ -1,0 +1,167 @@
+// Ported from nsh crates/nsh-engine/src/{storage,app_directory,logging}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace appdata
+
+/// The systems an app runs on, as far as their folders differ.
+@derive(Copy, Eq, Show)
+pub enum Platform { Linux, MacOs, Windows, Ios, Android, Web }
+
+/// The system this program was built for. A build for a phone says so itself, with `.Ios` or
+/// `.Android`: std tells only the desktop systems and the web apart.
+pub fn Platform.host() -> Platform {
+    match std.os.target() {
+        .Linux => .Linux,
+        .MacOs => .MacOs,
+        .Windows => .Windows,
+        .Wasm => .Web,
+    }
+}
+
+/// The folder apps keep their data in: `~/Library/Application Support`, `%APPDATA%`, or
+/// `$XDG_DATA_HOME` and else `~/.local/share`. `.None` where the environment names none, and on
+/// Android and the web, whose host hands the app a folder of its own.
+pub fn support_dir(platform: Platform) -> Option<str> needs { std.sys.Env } {
+    match platform {
+        .Android | .Web => .None,
+        .MacOs | .Ios => under_var(platform, "HOME", "Library/Application Support"),
+        .Windows => std.sys.Env.var_non_empty("APPDATA"),
+        .Linux => match std.sys.Env.var_non_empty("XDG_DATA_HOME") {
+            .Some(dir) => .Some(dir),
+            .None => under_var(platform, "HOME", ".local/share"),
+        },
+    }
+}
+
+/// The folder apps keep what they can make again in: `~/Library/Caches`, `%LOCALAPPDATA%`, or
+/// `$XDG_CACHE_HOME` and else `~/.cache`.
+pub fn cache_dir(platform: Platform) -> Option<str> needs { std.sys.Env } {
+    match platform {
+        .Android | .Web => .None,
+        .MacOs | .Ios => under_var(platform, "HOME", "Library/Caches"),
+        .Windows => std.sys.Env.var_non_empty("LOCALAPPDATA"),
+        .Linux => match std.sys.Env.var_non_empty("XDG_CACHE_HOME") {
+            .Some(dir) => .Some(dir),
+            .None => under_var(platform, "HOME", ".cache"),
+        },
+    }
+}
+
+/// The person's own folder.
+pub fn home_dir(platform: Platform) -> Option<str> needs { std.sys.Env } {
+    match platform {
+        .Android | .Web => .None,
+        .Windows => std.sys.Env.var_non_empty("USERPROFILE"),
+        _ => std.sys.Env.var_non_empty("HOME"),
+    }
+}
+
+/// The folder of app `id` inside a data folder: the id, or `default` for an app without one or
+/// with one that is no folder name.
+pub fn app_dir_name(id: str) -> str {
+    if is_dir_name(id) { id.clone() } else { "default" }
+}
+
+/// The folders one app keeps its files in.
+@derive(Eq, Show)
+pub struct AppDirs {
+    /// What the app must not lose, such as its storage.
+    pub data: str
+    /// What it can make again.
+    pub cache: str
+    pub logs: str
+}
+
+/// The folders of app `id`. `data` replaces the data folder, as an app sets it itself
+/// ([[resolve_data_dir]]). `.None` where the system has no folder for apps.
+pub fn AppDirs.of(id: str, platform: Platform, data: Option<str> = .None) -> Option<AppDirs> needs { std.sys.Env } {
+    let name = app_dir_name(id)
+    let flavor = flavor_of(platform)
+    let own = match data {
+        .Some(dir) => dir.clone(),
+        .None => match support_dir(platform) {
+            .Some(dir) => std.path.join_in(flavor, dir, name),
+            .None => return .None,
+        },
+    }
+    let logs = std.path.join_in(flavor, own, "logs")
+    let cache = match cache_dir(platform) {
+        .Some(dir) => std.path.join_in(flavor, dir, name),
+        .None => std.path.join_in(flavor, own, "cache"),
+    }
+    .Some(AppDirs { data: own, cache, logs })
+}
+
+/// The data folder an app's settings name: an absolute path, or `${homeDir}` with names after it,
+/// as in `${homeDir}/.notes`. `home` is the person's folder ([[home_dir]]).
+pub fn resolve_data_dir(template: str, home: Option<str>, platform: Platform) -> str fails { Refused } {
+    let flavor = flavor_of(platform)
+    let variable = r"${homeDir}"
+    if !template.starts_with(variable) {
+        if template.contains(r"${") {
+            fail Refused { why: "the data folder `${template}` has a variable other than a leading `$${homeDir}`" }
+        }
+        if !is_absolute(flavor, template) { fail Refused { why: "the data folder `${template}` is not an absolute path" } }
+        if has_parent_step(flavor, template) { fail Refused { why: "the data folder `${template}` has a `..`" } }
+        return template.clone()
+    }
+    let rest: view str = template[variable.len()..]
+    if rest.contains(r"${") {
+        fail Refused { why: "the data folder `${template}` has a variable other than a leading `$${homeDir}`" }
+    }
+    let base = match home {
+        .Some(dir) if !dir.is_empty() => dir.clone(),
+        _ => fail Refused { why: "the data folder `${template}` needs the person's folder, which the environment does not name" },
+    }
+    // `HOME=.` would keep the app's data wherever it was started.
+    if !is_absolute(flavor, base) || has_parent_step(flavor, base) {
+        fail Refused { why: "the data folder `${template}` needs the person's folder, and `${base}` is not an absolute path without `..`" }
+    }
+    if rest.is_empty() { return base }
+    // An app writes one setting for all systems, so either separator does here.
+    if rest.byte(0) != '/' && rest.byte(0) != '\\' {
+        fail Refused { why: "the data folder `${template}` has text right after `$${homeDir}`" }
+    }
+    let names = rest[1..].clone()
+    if names.is_empty() { return base }
+    // Joining would let a rooted or drive path replace the person's folder.
+    if std.path.is_sep_in(flavor, names.byte(0)) || (platform is .Windows && names.contains(":")) {
+        fail Refused { why: "the data folder `${template}` leaves `$${homeDir}`" }
+    }
+    if has_parent_step(flavor, names) { fail Refused { why: "the data folder `${template}` has a `..`" } }
+    std.path.join_in(flavor, base, names)
+}
+
+/// A `:` would name a drive or a file's side stream on Windows.
+priv fn is_dir_name(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." { return false }
+    let bytes: [u8] = id
+    for c in bytes {
+        if c == '/' || c == '\\' || c == ':' || c == 0 { return false }
+    }
+    true
+}
+
+priv fn flavor_of(platform: Platform) -> std.path.PathFlavor {
+    if platform is .Windows { .Windows } else { .Posix }
+}
+
+priv fn is_absolute(flavor: std.path.PathFlavor, path: str) -> bool {
+    if flavor is .Windows { std.path.is_fully_qualified_win(path) } else { std.path.is_abs_in(flavor, path) }
+}
+
+priv fn has_parent_step(flavor: std.path.PathFlavor, path: str) -> bool {
+    let start: u64 = 0
+    for i in 0..=path.len() {
+        if i == path.len() || std.path.is_sep_in(flavor, path.byte(i)) {
+            if i - start == 2 && path.byte(start) == '.' && path.byte(start + 1) == '.' { return true }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn under_var(platform: Platform, name: str, rest: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name) {
+        .Some(dir) => .Some(std.path.join_in(flavor_of(platform), dir, rest)),
+        .None => .None,
+    }
+}

@@ -1,0 +1,606 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/tables/commands.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Changing tables: rows and columns, merging and splitting cells, header cells, sizes.
+namespace richtext
+
+/// A table and the part of it that commands work on.
+priv struct TablePart {
+    table: Node
+    /// Where the table's content starts.
+    start: u64
+    map: TableMap
+    rect: CellRect
+}
+
+/// The table of the selection, with the selected cells or the one that the selection is in.
+priv fn table_part(s: EditorState) -> Option<TablePart> {
+    if selected_rect(s.doc, s.selection) is .Some(c) { return .Some(TablePart { table: c.at.table.to_owned(), start: c.at.start, map: c.at.map.clone(), rect: c.rect }) }
+    let pos = s.current_cell() ?? return .None
+    let p = resolve_in(s.doc, pos)
+    if !points_at_cell(p) { return .None }
+    let at = table_around(p)
+    let rect = at.map.find_cell(pos - at.start) ?? return .None
+    .Some(TablePart { table: at.table.to_owned(), start: at.start, map: at.map.clone(), rect })
+}
+
+/// The table of the selection where the selection is in it, not only next to it.
+priv fn table_inside(s: EditorState) -> Option<TablePart> { if s.is_in_table() { table_part(s) } else { .None } }
+
+/// The table that starts at `pos`, or without one the table of the selection.
+priv fn table_named(s: EditorState, pos: Option<u64>) -> Option<TablePart> {
+    let at = pos ?? table_at(s.doc, s.selection.head()) ?? return .None
+    let table = s.doc.node_at(at) ?? return .None
+    if !table.kind.is_table() { return .None }
+    .Some(TablePart { table: table.to_owned(), start: at + 1, map: TableMap.of(table), rect: CellRect { left: 0, top: 0, right: 0, bottom: 0 } })
+}
+
+/// The cell at a position of a table's content. None where the map has no cell.
+priv fn cell_in(table: Node, pos: u64) -> Option<view Node> {
+    let n = table.node_at(pos) ?? return .None
+    if n.kind.is_cell() { .Some(n) } else { .None }
+}
+
+/// A cell of a type with nothing but what its content needs.
+priv fn empty_cell(schema: Schema, kind: NodeType, attrs: Attrs = Attrs {}) -> Option<Node> { kind.create_and_fill(schema, attrs, Fragment.new(), []) }
+
+/// Reads the table that starts before `part.start` again after a change in it.
+priv fn refresh(mut part: TablePart, doc: Node) -> bool {
+    let .Some(table) = doc.node_at(part.start - 1) else { return false }
+    part.map = TableMap.of(table)
+    part.table = table.to_owned()
+    true
+}
+
+priv fn with_rowspan(attrs: Attrs, rows: u64) -> Attrs { attrs.clone().with_u64("rowspan", rows) }
+
+// Columns.
+
+/// Which row or column new cells take their types from: the one before a place, the one after it when
+/// the one before has only header cells, and none at the edges.
+@derive(Copy) priv enum CellSource { Before, After, Plain }
+
+priv fn cell_source(at: u64, count: u64, has_headers: bool) -> CellSource {
+    if !has_headers { return if at > 0 { .Before } else { .After } }
+    if at == 0 || at == count { .Plain } else { .After }
+}
+
+/// Puts an empty column before column `col`. Cells that span over the place get wider.
+priv fn add_column(mut tr: Transaction, schema: Schema, part: TablePart, col: u64) -> bool {
+    let types = schema.table_types() ?? return false
+    let m: view TableMap = part.map
+    let source = cell_source(col, m.width, m.is_header_column(part.table, col.saturating_sub(1)))
+    let row: u64 = 0
+    while row < m.height {
+        let index = row * m.width + col
+        if col > 0 && col < m.width && m.slots[index - 1] == m.slots[index] {
+            let pos = m.slots[index]
+            if cell_in(part.table, pos) is .Some(cell) && m.find_cell(pos) is .Some(r) {
+                let at = tr.transform.mapping.map(part.start + pos, .After)
+                if (try tr.transform.set_node_markup(schema, at, with_columns(cell.attrs, col - r.left, 1))) is .Err(_) { return false }
+                row += rowspan(cell)
+                continue
+            }
+        } else {
+            let kind = match source { .Before => kind_in(part.table, m.slots[index - 1], types.cell), .After => kind_in(part.table, m.slots[index], types.cell), .Plain => types.cell }
+            let .Some(cell) = empty_cell(schema, kind) else { return false }
+            let at = tr.transform.mapping.map(part.start + m.position_at(row, col, part.table), .After)
+            if (try tr.transform.insert(schema, at, [cell])) is .Err(_) { return false }
+        }
+        row += 1
+    }
+    true
+}
+
+priv fn kind_in(table: Node, pos: u64, other: NodeType) -> NodeType { match cell_in(table, pos) { .Some(c) => c.kind, .None => other } }
+
+priv fn run_add_column(s: EditorState, after: bool, mut out: Out) -> bool {
+    let part = table_inside(s) ?? return false
+    if !out.is_run { return true }
+    let tr = s.tr()
+    if !add_column(mut tr, s.schema, part, if after { part.rect.right } else { part.rect.left }) { return false }
+    put(mut out, move tr)
+    true
+}
+
+/// Takes a column out. Cells that span over it get narrower.
+priv fn remove_column(mut tr: Transaction, schema: Schema, part: TablePart, col: u64) -> bool {
+    let m: view TableMap = part.map
+    let from = tr.transform.mapping.len()
+    let row: u64 = 0
+    while row < m.height {
+        let index = row * m.width + col
+        let pos = m.slots[index]
+        let .Some(cell) = cell_in(part.table, pos) else {
+            row += 1
+            continue
+        }
+        let at = tr.transform.mapping.map_from(from, part.start + pos, .After)
+        if (col > 0 && m.slots[index - 1] == pos) || (col + 1 < m.width && m.slots[index + 1] == pos) {
+            let left = match m.find_cell(pos) { .Some(r) => r.left, .None => col }
+            if (try tr.transform.set_node_markup(schema, at, without_columns(cell.attrs, col - left, 1))) is .Err(_) { return false }
+        } else if (try tr.transform.delete(schema, at, at + cell.size())) is .Err(_) { return false }
+        row += rowspan(cell)
+    }
+    true
+}
+
+priv fn run_delete_column(s: EditorState, mut out: Out) -> bool {
+    let part = table_inside(s) ?? return false
+    let rect = part.rect
+    // All of them is the whole table, which is another command.
+    if rect.left == 0 && rect.right == part.map.width { return false }
+    if !out.is_run { return true }
+    let tr = s.tr()
+    for i in 0..rect.right - rect.left {
+        if i > 0 && !refresh(mut part, tr.doc()) { break }
+        if !remove_column(mut tr, s.schema, part, rect.right - 1 - i) { return false }
+    }
+    keep_in_table(mut tr, s.schema, part.start - 1)
+    put(mut out, move tr)
+    true
+}
+
+/// Moves the selection to the end of the table when a change took it out of it.
+priv fn keep_in_table(mut tr: Transaction, schema: Schema, table: u64) {
+    let pos = tr.transform.mapping.map(table, .After)
+    if table_at(tr.doc(), tr.selection(schema).from()) == .Some(pos) { return }
+    let .Some(n) = tr.doc().node_at(pos) else { return }
+    let near = Selection.near(tr.doc(), pos + n.size() - 1, .Backward)
+    select_in(mut tr, near)
+}
+
+// Rows.
+
+/// Puts an empty row before row `row`. Cells that span over the place get higher.
+priv fn add_row(mut tr: Transaction, schema: Schema, part: TablePart, row: u64) -> bool {
+    let types = schema.table_types() ?? return false
+    let m: view TableMap = part.map
+    let place = part.start + part.table.content.offset_at(row)
+    let before = std.num.min<u64>(row.saturating_sub(1), m.height.saturating_sub(1))
+    let source = cell_source(row, m.height, m.is_header_row(part.table, before))
+    let cells: Vec<Node> = []
+    let col: u64 = 0
+    while col < m.width {
+        let index = m.width * row + col
+        if row > 0 && row < m.height && m.slots[index] == m.slots[index - m.width] {
+            if cell_in(part.table, m.slots[index]) is .Some(cell) {
+                if (try tr.transform.set_node_markup(schema, part.start + m.slots[index], with_rowspan(cell.attrs, rowspan(cell) + 1))) is .Err(_) { return false }
+                col += colspan(cell)
+                continue
+            }
+        } else {
+            let kind = match source { .Before => kind_in(part.table, m.slots[index - m.width], types.cell), .After => kind_in(part.table, m.slots[index], types.cell), .Plain => types.cell }
+            cells.push(empty_cell(schema, kind) ?? return false)
+        }
+        col += 1
+    }
+    let .Some(made) = (try types.row.create(schema, Attrs.new(), Fragment.of(cells), [])).ok() else { return false }
+    !((try tr.transform.insert(schema, place, [made])) is .Err(_))
+}
+
+priv fn run_add_row(s: EditorState, after: bool, mut out: Out) -> bool {
+    let part = table_inside(s) ?? return false
+    if !out.is_run { return true }
+    let tr = s.tr()
+    if !add_row(mut tr, s.schema, part, if after { part.rect.bottom } else { part.rect.top }) { return false }
+    put(mut out, move tr)
+    true
+}
+
+/// Takes a row out. Cells that span over it get lower, and one that starts in it moves to the next.
+priv fn remove_row(mut tr: Transaction, schema: Schema, part: TablePart, row: u64) -> bool {
+    let m: view TableMap = part.map
+    let at = part.start + part.table.content.offset_at(row)
+    let from = tr.transform.mapping.len()
+    if (try tr.transform.delete(schema, at, at + part.table.child(row).size())) is .Err(_) { return false }
+    let seen: std.Set<u64> = std.Set.new()
+    let col: u64 = 0
+    while col < m.width {
+        let index = row * m.width + col
+        let pos = m.slots[index]
+        let .Some(cell) = cell_in(part.table, pos) else {
+            col += 1
+            continue
+        }
+        if !seen.insert(pos) {
+            col += 1
+            continue
+        }
+        if row > 0 && pos == m.slots[index - m.width] {
+            let place = tr.transform.mapping.map_from(from, part.start + pos, .After)
+            if (try tr.transform.set_node_markup(schema, place, with_rowspan(cell.attrs, rowspan(cell) - 1))) is .Err(_) { return false }
+            col += colspan(cell)
+        } else if row + 1 < m.height && pos == m.slots[index + m.width] {
+            let copy = cell.to_owned()
+            copy.attrs = with_rowspan(cell.attrs, rowspan(cell) - 1)
+            let place = tr.transform.mapping.map_from(from, part.start + m.position_at(row + 1, col, part.table), .After)
+            if (try tr.transform.insert(schema, place, [copy])) is .Err(_) { return false }
+            col += colspan(cell)
+        } else { col += 1 }
+    }
+    true
+}
+
+priv fn run_delete_row(s: EditorState, mut out: Out) -> bool {
+    let part = table_inside(s) ?? return false
+    let rect = part.rect
+    if rect.top == 0 && rect.bottom == part.map.height { return false }
+    if !out.is_run { return true }
+    let tr = s.tr()
+    for i in 0..rect.bottom - rect.top {
+        if i > 0 && !refresh(mut part, tr.doc()) { break }
+        if !remove_row(mut tr, s.schema, part, rect.bottom - 1 - i) { return false }
+    }
+    keep_in_table(mut tr, s.schema, part.start - 1)
+    put(mut out, move tr)
+    true
+}
+
+// Merging and splitting.
+
+priv fn is_blank_cell(cell: Node) -> bool { cell.len() == 1 && cell.child(0).is_textblock() && cell.child(0).len() == 0 }
+
+/// Whether a cell is partly in a rectangle and partly out of it.
+priv fn cuts_cells(m: TableMap, rect: CellRect) -> bool {
+    m.cells.any({ c => {
+        let r = c.rect
+        let meets = r.left < rect.right && rect.left < r.right && r.top < rect.bottom && rect.top < r.bottom
+        meets && (r.left < rect.left || r.right > rect.right || r.top < rect.top || r.bottom > rect.bottom)
+    } })
+}
+
+/// Makes the selected cells one, with the content of all that have any.
+priv fn run_merge_cells(s: EditorState, mut out: Out) -> bool {
+    if !(s.selection is .Cells { anchor, head, .. } && anchor != head) { return false }
+    let part = table_part(s) ?? return false
+    let rect = part.rect
+    if cuts_cells(part.map, rect) { return false }
+    if !out.is_run { return true }
+    let cells = part.map.cells_in(rect)
+    if cells.len() == 0 { return false }
+    let first = part.table.node_at(cells[0]) ?? return false
+    let content = Fragment.new()
+    let tr = s.tr()
+    for i in 1..cells.len() {
+        let .Some(cell) = cell_in(part.table, cells[i]) else { continue }
+        if !is_blank_cell(cell) { content.append(cell.content.clone()) }
+        let at = tr.transform.mapping.map(cells[i] + part.start, .After)
+        if (try tr.transform.delete(s.schema, at, at + cell.size())) is .Err(_) { return false }
+    }
+    let span = colspan(first)
+    let attrs = with_rowspan(with_columns(first.attrs, span, (rect.right - rect.left).saturating_sub(span)), rect.bottom - rect.top)
+    let at = cells[0] + part.start
+    if (try tr.transform.set_node_markup(s.schema, at, attrs)) is .Err(_) { return false }
+    if content.size > 0 {
+        let end = at + 1 + first.content.size
+        let from = if is_blank_cell(first) { at + 1 } else { end }
+        let slice = Slice.new(move content, 0, 0)
+        if (try tr.transform.replace(s.schema, from, end, slice)) is .Err(_) { return false }
+    }
+    if Selection.cells(tr.doc(), at, at) is .Some(found) { select_in(mut tr, found) }
+    put(mut out, move tr)
+    true
+}
+
+/// Makes a cell that spans rows or columns one for each slot. The content stays in the first.
+priv fn run_split_cell(s: EditorState, mut out: Out) -> bool {
+    let pos = if s.selection is .Cells { anchor, head, .. } {
+        if anchor != head { return false }
+        anchor
+    } else { cell_around(s.doc, s.selection.from()) ?? return false }
+    let part = table_part(s) ?? return false
+    let cell = s.doc.node_at(pos) ?? return false
+    if colspan(cell) == 1 && rowspan(cell) == 1 { return false }
+    let rect = part.map.find_cell(pos.saturating_sub(part.start)) ?? return false
+    if !out.is_run { return true }
+    let widths = cell_widths(cell.attrs)
+    let attrs: Vec<Attrs> = []
+    for i in 0..rect.right - rect.left {
+        let own = with_rowspan(cell.attrs, 1).with_u64("colspan", 1)
+        if widths is .Some(all) {
+            let width = if i < all.len() { all[i] } else { 0.0 }
+            own.set("colwidth", if width > 0.0 { widths_json([width]) } else { std.json.Value.Null })
+        }
+        attrs.push(own)
+    }
+    let tr = s.tr()
+    let last = pos
+    for row in rect.top..rect.bottom {
+        let place = part.start + part.map.position_at(row, rect.left, part.table)
+        if row == rect.top { place += cell.size() }
+        for i in 0..rect.right - rect.left {
+            if row == rect.top && i == 0 { continue }
+            let .Some(made) = empty_cell(s.schema, cell.kind, attrs[i]) else { return false }
+            last = tr.transform.mapping.map(place, .After)
+            if (try tr.transform.insert(s.schema, last, [made])) is .Err(_) { return false }
+        }
+    }
+    if (try tr.transform.set_node_markup(s.schema, pos, attrs[0].clone())) is .Err(_) { return false }
+    if s.selection is .Cells { .. } && Selection.cells(tr.doc(), pos, last) is .Some(found) { select_in(mut tr, found) }
+    put(mut out, move tr)
+    true
+}
+
+// Attributes and header cells.
+
+/// Sets an attribute of the selected cells, or of the one that the selection is in. Applies where one
+/// has another value.
+priv fn run_set_cell_attr(s: EditorState, name: str, value: std.json.Value, mut out: Out) -> bool {
+    if !s.is_in_table() { return false }
+    let cells = s.selection.cell_positions(s.doc)
+    if cells.len() == 0 { cells.push(s.current_cell() ?? return false) }
+    let tr = s.tr()
+    for pos in cells {
+        let .Some(cell) = s.doc.node_at(pos) else { continue }
+        if !cell.attrs.has(name) || cell.attrs.get_view(name) == .Some(value) { continue }
+        if (try tr.transform.set_node_attr(s.schema, pos, name, value.clone())) is .Err(_) { return false }
+    }
+    if !tr.transform.is_changed() { return false }
+    put(mut out, move tr)
+    true
+}
+
+priv fn all_headers(part: TablePart, rect: CellRect) -> bool {
+    for pos in part.map.cells_in(rect) { if cell_in(part.table, pos) is .Some(c) && c.kind.table_role() != .Some(.HeaderCell) { return false } }
+    true
+}
+
+/// Makes the first row or column of the table header cells or plain ones. The corner stays a header
+/// while the other of the two has them.
+priv fn run_toggle_header(s: EditorState, axis: Axis, mut out: Out) -> bool {
+    let types = s.schema.table_types() ?? return false
+    let part = table_inside(s) ?? return false
+    if !out.is_run { return true }
+    let row = CellRect { left: 0, top: 0, right: part.map.width, bottom: 1 }
+    let column = CellRect { left: 0, top: 0, right: 1, bottom: part.map.height }
+    let has_row = all_headers(part, row)
+    let has_column = all_headers(part, column)
+    let is_row = axis == .Horizontal
+    let rect = if is_row { CellRect { left: if has_column { 1 } else { 0 }, ..row } } else { CellRect { top: if has_row { 1 } else { 0 }, ..column } }
+    let kind = if (if is_row { has_row } else { has_column }) { types.cell } else { types.header_cell }
+    let tr = s.tr()
+    if !set_cell_kinds(mut tr, s.schema, part, part.map.cells_in(rect), kind) { return false }
+    put(mut out, move tr)
+    true
+}
+
+/// Gives cells another type.
+priv fn set_cell_kinds(mut tr: Transaction, schema: Schema, part: TablePart, cells: Vec<u64>, kind: NodeType) -> bool {
+    for pos in cells {
+        let .Some(cell) = cell_in(part.table, pos) else { continue }
+        if cell.kind == kind { continue }
+        if (try tr.transform.set_node_markup(schema, part.start + pos, cell.attrs.clone(), .Some(kind))) is .Err(_) { return false }
+    }
+    true
+}
+
+/// Makes the selected header cells plain ones, or when there are none all of them header cells.
+priv fn run_toggle_header_cell(s: EditorState, mut out: Out) -> bool {
+    let types = s.schema.table_types() ?? return false
+    let part = table_inside(s) ?? return false
+    if !out.is_run { return true }
+    let cells = part.map.cells_in(part.rect)
+    let tr = s.tr()
+    if !set_cell_kinds(mut tr, s.schema, part, cells, types.cell) { return false }
+    if !tr.transform.is_changed() && !set_cell_kinds(mut tr, s.schema, part, cells, types.header_cell) { return false }
+    put(mut out, move tr)
+    true
+}
+
+// Moving between cells.
+
+/// Where the next cell in the order of the document starts, or the one before. None at the end of the
+/// table.
+priv fn neighbor_cell(doc: Node, pos: u64, direction: Direction) -> Option<u64> {
+    let p = resolve_in(doc, pos)
+    if !points_at_cell(p) { return .None }
+    let d = p.depth
+    let table = p.node(d - 1)
+    let row = p.index(d - 1)
+    if direction == .Forward {
+        if p.index(d) + 1 < p.parent().len() { return .Some(pos + p.parent().child(p.index(d)).size()) }
+        for i in row + 1..table.len() { if table.child(i).len() > 0 { return .Some(p.start(d - 1) + table.content.offset_at(i) + 1) } }
+        return .None
+    }
+    if p.index(d) > 0 { return .Some(pos - p.parent().child(p.index(d) - 1).size()) }
+    for k in 0..row {
+        let i = row - 1 - k
+        if table.child(i).content.last() is .Some(last) { return .Some(p.start(d - 1) + table.content.offset_at(i + 1) - 1 - last.size()) }
+    }
+    .None
+}
+
+/// Selects what is in the next cell or the one before.
+priv fn run_next_cell(s: EditorState, direction: Direction, mut out: Out) -> bool {
+    if !s.is_in_table() { return false }
+    let next = neighbor_cell(s.doc, s.current_cell() ?? return false, direction) ?? return false
+    if out.is_run {
+        let tr = s.tr()
+        select_cell_content(mut tr, next)
+        send(mut out, move tr)
+    }
+    true
+}
+
+priv fn select_cell_content(mut tr: Transaction, pos: u64) {
+    let .Some(cell) = tr.doc().node_at(pos) else { return }
+    let found = Selection.between(tr.doc(), pos, pos + cell.size())
+    select_in(mut tr, found)
+}
+
+/// As `run_next_cell`, with a new row at the end of the table.
+priv fn run_next_cell_or_add_row(s: EditorState, mut out: Out) -> bool {
+    if run_next_cell(s, .Forward, mut out) { return true }
+    let part = table_inside(s) ?? return false
+    let cell = s.current_cell() ?? return false
+    if !out.is_run { return true }
+    let tr = s.tr()
+    if !add_row(mut tr, s.schema, part, part.rect.bottom) { return false }
+    let at = tr.transform.mapping.map(cell, .After)
+    if neighbor_cell(tr.doc(), at, .Forward) is .Some(next) { select_cell_content(mut tr, next) }
+    send(mut out, move tr)
+    true
+}
+
+// Whole tables.
+
+priv fn run_delete_table(s: EditorState, only_when_selected: bool, mut out: Out) -> bool {
+    if only_when_selected && !(s.selection is .Cells { reach, .. } && reach == .Table) { return false }
+    let pos = table_at(s.doc, s.selection.anchor()) ?? return false
+    let table = s.doc.node_at(pos) ?? return false
+    if out.is_run {
+        let tr = s.tr()
+        if (try tr.transform.delete(s.schema, pos, pos + table.size())) is .Err(_) { return false }
+        send(mut out, move tr)
+    }
+    true
+}
+
+/// A table of empty cells. None when the schema has no tables, there would be no cells or more than
+/// `MAX_SLOTS`.
+pub fn Schema.new_table(s: Schema, rows: u64, columns: u64, header_row: bool = true) -> Option<Node> {
+    let types = s.table_types() ?? return .None
+    if rows == 0 || columns == 0 || columns > MAX_SLOTS / rows { return .None }
+    let plain = empty_cell(s, types.cell) ?? return .None
+    let header = empty_cell(s, types.header_cell) ?? return .None
+    let all: Vec<Node> = []
+    for i in 0..rows {
+        let cells: Vec<Node> = Vec.filled(columns, if header_row && i == 0 { header.clone() } else { plain.clone() })
+        all.push((try types.row.create_checked(s, Attrs.new(), Fragment.of(cells), [])).ok() ?? return .None)
+    }
+    (try types.table.create_checked(s, Attrs.new(), Fragment.of(all), [])).ok()
+}
+
+priv fn run_insert_table(s: EditorState, rows: u64, columns: u64, header_row: bool, mut out: Out) -> bool {
+    let table = s.schema.new_table(rows, columns, header_row) ?? return false
+    let tr = s.tr()
+    if (try tr.replace_selection_with(s.schema, table.clone(), false)) is .Err(_) || !tr.transform.is_changed() { return false }
+    if !out.is_run { return true }
+    // The cursor goes in its first cell.
+    let start = tr.transform.mapping.map(s.selection.from(), .Before)
+    let found: Option<u64> = .None
+    let w = tr.doc().walk(start, tr.doc().content.size)
+    while w.next() {
+        if w.pos() >= start && w.node().kind == table.kind && w.node().size() == table.size() {
+            found = .Some(w.pos())
+            break
+        }
+    }
+    if found is .Some(at) {
+        let near = Selection.near(tr.doc(), at + 1)
+        select_in(mut tr, near)
+    }
+    send(mut out, move tr)
+    true
+}
+
+priv fn run_select_cells(s: EditorState, anchor: u64, head: Option<u64>, mut out: Out) -> bool {
+    let found = Selection.cells(s.doc, anchor, head ?? anchor) ?? return false
+    run_select(s, found, mut out)
+}
+
+// Moving rows and columns.
+
+/// Some rows or columns next to each other: from `start` to before `end`.
+@derive(Copy) priv struct Lines { start: u64, end: u64 }
+
+/// The rows or columns that have to move with one, as cells span over them.
+priv fn lines_with(m: TableMap, index: u64, axis: Axis) -> Option<Lines> {
+    if index >= (if axis == .Vertical { m.height } else { m.width }) { return .None }
+    let out = Lines { start: index, end: index + 1 }
+    loop {
+        let next = out
+        for c in m.cells {
+            let start = if axis == .Vertical { c.rect.top } else { c.rect.left }
+            let end = if axis == .Vertical { c.rect.bottom } else { c.rect.right }
+            if start >= next.end || end <= next.start { continue }
+            next = Lines { start: std.num.min<u64>(next.start, start), end: std.num.max<u64>(next.end, end) }
+        }
+        if next.start == out.start && next.end == out.end { return .Some(out) }
+        out = next
+    }
+}
+
+/// The order of rows or columns after some moved to where others are: before those when they come
+/// from after them, after them when they come from before.
+priv fn moved_order(count: u64, from: Lines, to: Lines) -> Vec<u64> {
+    let place = if to.start < from.start { to.start } else { to.end }
+    let out: Vec<u64> = []
+    for i in 0..count + 1 {
+        if i == place { for k in from.start..from.end { out.push(k) } }
+        if i < count && (i < from.start || i >= from.end) { out.push(i) }
+    }
+    out
+}
+
+/// Moves the row or column `from`, with those that cells span over with it, to where `to` is.
+priv fn run_move_lines(s: EditorState, axis: Axis, from: u64, to: u64, table: Option<u64>, select: bool, mut out: Out) -> bool {
+    let part = table_named(s, table) ?? return false
+    let m: view TableMap = part.map
+    if m.problems.len() > 0 { return false }
+    let origin = lines_with(m, from, axis) ?? return false
+    let target = lines_with(m, to, axis) ?? return false
+    if to >= origin.start && to < origin.end { return false }
+    if !out.is_run { return true }
+    let order = moved_order(if axis == .Vertical { m.height } else { m.width }, origin, target)
+    let rows: Vec<Node> = []
+    if axis == .Vertical {
+        for i in order { rows.push(part.table.child(i).to_owned()) }
+    } else {
+        for r in 0..m.height {
+            let cells: Vec<Node> = []
+            for i in order {
+                for c in m.cells { if c.rect.top == r && c.rect.left == i && part.table.node_at(c.pos) is .Some(cell) { cells.push(cell.to_owned()) } }
+            }
+            rows.push(part.table.child(r).with_content(Fragment.of(cells)))
+        }
+    }
+    let first = order.find_index({ i => i == origin.start }) ?? 0
+    let last = first + origin.end - origin.start - 1
+    let moved = part.table.with_content(Fragment.of(rows))
+    let tr = s.tr()
+    let at = part.start - 1
+    let next = TableMap.of(moved)
+    if (try tr.transform.replace_with(s.schema, at, at + part.table.size(), [moved])) is .Err(_) { return false }
+    if select && next.slots.len() > 0 {
+        let found = if axis == .Vertical { Selection.rows(tr.doc(), part.start + next.slots[first * next.width], part.start + next.slots[last * next.width + next.width - 1]) }
+            else { Selection.columns(tr.doc(), part.start + next.slots[first], part.start + next.slots[(next.height - 1) * next.width + last]) }
+        if found is .Some(lines) { select_in(mut tr, lines) }
+    }
+    put(mut out, move tr)
+    true
+}
+
+// Sizes.
+
+/// Sets the width of a column in points, in every cell of it, or takes it away.
+priv fn run_set_column_width(s: EditorState, column: u64, width: Option<f64>, table: Option<u64>, mut out: Out) -> bool {
+    let part = table_named(s, table) ?? return false
+    if column >= part.map.width { return false }
+    let tr = s.tr()
+    for c in part.map.cells {
+        if column < c.rect.left || column >= c.rect.right { continue }
+        let .Some(cell) = cell_in(part.table, c.pos) else { continue }
+        let widths = cell_widths(cell.attrs) ?? []
+        while widths.len() < colspan(cell) { widths.push(0.0) }
+        widths.truncate(colspan(cell))
+        widths[column - c.rect.left] = std.f64.max(width ?? 0.0, 0.0)
+        let value = if widths.any({ w => w > 0.0 }) { widths_json(widths) } else { std.json.Value.Null }
+        if cell.attrs.get_view("colwidth") == .Some(value) { continue }
+        if (try tr.transform.set_node_attr(s.schema, part.start + c.pos, "colwidth", value)) is .Err(_) { return false }
+    }
+    if !tr.transform.is_changed() { return false }
+    put(mut out, move tr)
+    true
+}
+
+/// Sets the least height of a row in points, or takes it away.
+priv fn run_set_row_height(s: EditorState, row: u64, height: Option<f64>, table: Option<u64>, mut out: Out) -> bool {
+    let part = table_named(s, table) ?? return false
+    if row >= part.table.len() { return false }
+    let value = match height { .Some(h) => width_json(std.f64.max(h, 0.0)), .None => std.json.Value.Null }
+    if (part.table.child(row).attrs.get_view("height") ?? std.json.Value.Null) == value { return false }
+    let tr = s.tr()
+    if (try tr.transform.set_node_attr(s.schema, part.start + part.table.content.offset_at(row), "height", value)) is .Err(_) { return false }
+    put(mut out, move tr)
+    true
+}

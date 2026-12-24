@@ -1,0 +1,194 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/tables/editing.rs, tables/fix.rs and tables/copypaste.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Tests of keys, selections, repairs and pasting in tables.
+namespace richtext
+
+/// Repairs until nothing is left, as an editor does after each change.
+priv fn fixed(s: Schema, text: str) -> str fails { Error } {
+    let state = cursor_in_cell(s, table_doc(s, text)?, "a")?
+    for _ in 0..4 {
+        let .Some(tr) = state.fix_tables() else { break }
+        state.apply(tr)?
+    }
+    let table = first_table(state.doc)
+    if TableMap.of(table).problems.len() > 0 { fail state_error("still broken: ${shape(s, table)}") }
+    shape(s, table)
+}
+
+test "tables are made full grids" {
+    let s = kit_schema()?
+    assert in_cell(s, "a|b/c|d", "a")?.fix_tables() is .None
+    assert fixed(s, "a|b/c")? == "a|b/c|"
+    assert fixed(s, "a(1,3)|b/c")? == "a(1,2)|b/c"
+    // `c` loses the column that `b` has there, and its row gets cells for it.
+    assert fixed(s, "a|b(1,2)/c(2,1)")? == "|a|b(1,2)|/||c"
+    assert table_after(in_cell(s, "a|b/c", "a")?, .FixTables)? == "a|b/c|"
+    assert table_after(in_cell(s, "a|b/c|d", "a")?, .FixTables)? == "no"
+}
+
+test "a table without cells goes, and rows of headers get headers" {
+    let s = kit_schema()?
+    let empty = tdoc(s, [kp(s, "x")?, tn(s, "table", [tn(s, "tableRow", [])?])?])?
+    let state = EditorState.new(s.clone(), StateOptions { doc: .Some(empty) })?
+    let .Some(tr) = state.fix_tables() else { assert false }
+    assert tr.doc() == tdoc(s, [kp(s, "x")?])?
+    assert tr.meta.get_bool(FIX_TABLES_META) == .Some(true)
+    assert fixed(s, "a|b|c/*d")? == "a|b|c/*d|*|*"
+}
+
+test "cells get the width of their column" {
+    let s = kit_schema()?
+    let wide = cell_with(s, "tableCell", "a", Attrs.new().with("colwidth", widths_json([100.0])))?
+    let doc = tdoc(s, [tn(s, "table", [tn(s, "tableRow", [wide])?, tn(s, "tableRow", [tds(s, "b", 1, 1)?])?])?])?
+    let state = cursor_in_cell(s, doc, "a")?
+    let .Some(tr) = state.fix_tables() else { assert false }
+    state.apply(tr)?
+    assert first_table(state.doc).child(1).child(0).attr("colwidth") == .Some(widths_json([100.0]))
+}
+
+test "only tables that changed are looked at" {
+    let s = kit_schema()?
+    let doc = tdoc(s, [grid(s, "a|b/c")?, kp(s, "x")?, grid(s, "d|e/f|g")?])?
+    let state = cursor_in_cell(s, doc, "d")?
+    let at = cell_pos(s, doc, "g")
+    let tr = state.tr()
+    tr.transform.delete(s, at, at + 5)?
+    state.apply(tr)?
+    let .Some(fix) = state.fix_tables(.Some(doc)) else { assert false }
+    assert shape(s, first_table(fix.doc())) == "a|b/c"
+    let .Some(second) = fix.doc().node_at(fix.doc().child(0).size() + 3) else { assert false }
+    assert shape(s, second) == "d|e/f|"
+    assert state.fix_tables(.Some(state.doc.clone())) is .None
+}
+
+test "arrow keys go to the next cell at the edge of one" {
+    let s = kit_schema()?
+    let right: Command = .CellArrow { axis: .Horizontal, direction: .Forward }
+    let down: Command = .CellArrow { axis: .Vertical, direction: .Forward }
+    let state = in_cell(s, "ab|cd/ef|gh", "ab")?
+    let first = state.selection.head()
+    assert !state.can(right)
+    assert does(mut state, .SelectText { from: first + 2, to: first + 2 })?
+    let across = state.clone()
+    assert does(mut across, right)?
+    assert cell_text(across) == "cd" && across.selection.head() == cell_pos(s, across.doc, "cd") + 2
+    let below = state.clone()
+    assert does(mut below, down)?
+    assert cell_text(below) == "ef" && below.selection.head() == cell_pos(s, below.doc, "ef") + 2
+    // Inside of the text the key is for the view.
+    assert does(mut state, .SelectText { from: first + 1, to: first + 1 })?
+    assert !state.can(right) && !state.can(down)
+}
+
+test "arrow keys leave the table at its edge" {
+    let s = kit_schema()?
+    let doc = tdoc(s, [kp(s, "x")?, grid(s, "a|b")?, kp(s, "y")?])?
+    let state = cursor_in_cell(s, doc, "a")?
+    let up = state.clone()
+    assert does(mut up, .CellArrow { axis: .Vertical, direction: .Backward })?
+    assert up.selection == Selection.cursor_at(2)
+    assert does(mut state, .SelectTextblockEnd)?
+    assert does(mut state, .CellArrow { axis: .Vertical, direction: .Forward })?
+    assert state.selection == Selection.cursor_at(doc.content.size - 2)
+}
+
+test "shift and arrow keys select more cells" {
+    let s = kit_schema()?
+    let state = in_cell(s, "ab|cd/ef|gh", "ab")?
+    let doc = state.doc.clone()
+    assert does(mut state, .SelectTextblockEnd)?
+    assert does(mut state, .GrowCells { axis: .Horizontal, direction: .Forward })?
+    assert state.selection.anchor() != 0
+    assert Option.Some(state.selection) == select(s, doc, "ab", "cd")
+    assert does(mut state, .GrowCells { axis: .Vertical, direction: .Forward })?
+    assert Option.Some(state.selection) == select(s, doc, "ab", "gh")
+    assert !state.can(.GrowCells { axis: .Vertical, direction: .Forward })
+    assert does(mut state, .GrowCells { axis: .Horizontal, direction: .Backward })?
+    assert Option.Some(state.selection) == select(s, doc, "ab", "ef")
+}
+
+test "selected cells are emptied" {
+    let s = kit_schema()?
+    assert table_after(cells_state(s, "a|b/c|d", "a", "b")?, .ClearCells)? == "|/c|d"
+    assert table_after(in_cell(s, "a|b/c|d", "a")?, .ClearCells)? == "no"
+}
+
+test "selected cells, rows and tables are selections of cells" {
+    let s = kit_schema()?
+    let doc = table_doc(s, "a|b/c|d")?
+    let cell = found(Selection.node_at(doc, cell_pos(s, doc, "b")))?
+    assert cell.fitted_to_tables(doc) == select(s, doc, "b", "b")
+    let row = found(Selection.node_at(doc, cell_pos(s, doc, "c") - 1))?
+    assert found(row.fitted_to_tables(doc))?.is_rows()
+    assert row.fitted_to_tables(doc) == select(s, doc, "c", "d")
+    let table = found(Selection.node_at(doc, 0))?
+    assert table.fitted_to_tables(doc) == select(s, doc, "a", "d")
+    assert table.fitted_to_tables(doc, true) is .None
+}
+
+test "text from one cell to another is a selection of cells" {
+    let s = kit_schema()?
+    let doc = table_doc(s, "a|b/c|d")?
+    let a = cell_pos(s, doc, "a") + 2
+    let b = cell_pos(s, doc, "b") + 2
+    let d = cell_pos(s, doc, "d") + 2
+    assert Selection.text(a + 1, d + 1).fitted_to_tables(doc) == select(s, doc, "a", "d")
+    assert Selection.text(d + 1, a).fitted_to_tables(doc) == select(s, doc, "d", "a")
+    assert Selection.text(a, a + 1).fitted_to_tables(doc) is .None
+    // Nothing is selected between the end of one and the start of the next, and up to the start of a
+    // cell the end is not in it.
+    assert Selection.text(a + 1, b).fitted_to_tables(doc) == .Some(Selection.cursor_at(a + 1))
+    assert Selection.text(a, d).fitted_to_tables(doc) == .Some(Selection.text(a, a + 1))
+}
+
+priv fn pasted(state: EditorState, slice: Slice) -> str fails { Error } {
+    let .Some(tr) = state.paste_in_table(slice) else { return "no" }
+    let now = state.clone()
+    now.apply(tr)?
+    now.doc.check(now.schema)?
+    let table = first_table(now.doc)
+    if TableMap.of(table).problems.len() > 0 { fail state_error("broken: ${shape(now.schema, table)}") }
+    shape(now.schema, table)
+}
+
+priv fn copied(s: Schema, table: str, from: str, to: str) -> Slice fails { Error } {
+    let doc = table_doc(s, table)?
+    found(select(s, doc, from, to))?.content(doc)
+}
+
+test "cells are pasted from the cell of the cursor on" {
+    let s = kit_schema()?
+    assert pasted(in_cell(s, "a|b|c/||", "")?, copied(s, "a|b|c/||", "a", "c")?)? == "a|b|c/a|b|c"
+    // The table grows for them.
+    assert pasted(in_cell(s, "a|b/c|d", "d")?, copied(s, "a|b/c|d", "a", "d")?)? == "a|b|/c|a|b/|c|d"
+    assert pasted(in_cell(s, "*a|*b/c|d", "b")?, copied(s, "x|y", "x", "y")?)? == "*a|x|y/c|d|"
+}
+
+test "selected cells are filled with the pasted ones again and again" {
+    let s = kit_schema()?
+    assert pasted(cells_state(s, "a|b|c/x|y|z", "x", "z")?, copied(s, "a|b|c", "a", "a")?)? == "a|b|c/a|a|a"
+    assert pasted(cells_state(s, "a|b/c|d", "a", "c")?, copied(s, "x|y", "x", "y")?)? == "x|b/x|d"
+    // Other content goes in each.
+    let text = Slice.new(Fragment.of([tt(s, "hi")]), 0, 0)
+    assert pasted(cells_state(s, "a|b/c|d", "a", "b")?, text)? == "hi|hi/c|d"
+}
+
+test "cells that span over the edge of what is pasted are split" {
+    let s = kit_schema()?
+    assert pasted(in_cell(s, "a(1,2)|b/d", "d")?, copied(s, "x|y", "x", "x")?)? == "a(1,2)|b/x"
+    assert pasted(cells_state(s, "a(2,1)|e/c|d|f", "d", "f")?, copied(s, "x|y/z|w", "x", "w")?)? == "a(2,1)|e/c|x|y"
+    assert pasted(in_cell(s, "a|b/c(2,1)/d|e", "b")?, copied(s, "x/y", "x", "y")?)? == "a|x/c|y/d|e"
+    assert pasted(in_cell(s, "a|b(1,2)/c/d|e", "c")?, copied(s, "x|y", "x", "y")?)? == "a|b/x|y/d|e"
+}
+
+test "pasted cells that span are cut at the edge of the selection" {
+    let s = kit_schema()?
+    assert pasted(cells_state(s, "a|b/c|d", "a", "b")?, copied(s, "x(3,1)/y|z|w", "x", "x")?)? == "x(2,1)/c|d"
+    assert pasted(cells_state(s, "a|b/c|d", "a", "c")?, copied(s, "x(1,3)|y/z/w", "x", "x")?)? == "x(1,2)|b/d"
+}
+
+test "what is not of cells is pasted as usual" {
+    let s = kit_schema()?
+    let text = Slice.new(Fragment.of([tt(s, "hi")]), 0, 0)
+    assert pasted(in_cell(s, "a|b", "a")?, text)? == "no"
+    assert pasted(written_state(s, "doc(p('<a>x'))")?, copied(s, "x|y", "x", "y")?)? == "no"
+}

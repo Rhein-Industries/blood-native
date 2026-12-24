@@ -181,6 +181,7 @@ priv fn work(mut scene: native.Scene, mut s: State) -> u64 needs { desktop.Host,
         match desktop.next_signal(0.0) {
             .Input(event) => {
                 let u = scene.send(move event, mut s, draw, on, mut later)
+                scene.add_asked(mut u)
                 desktop.show(scene.nodes, u)
                 n += 1
             }
@@ -277,6 +278,237 @@ priv fn check_input(mut r: Report, env: native.Env) needs { desktop.Host, deskto
     r.check("an event for a removed view is dropped", s.name, "h\u{e9}y")
 }
 
+priv enum Typed { Name(str), Second(str), Ask, Drop, Shut, Key(str) }
+priv struct Form { name: str = "", second: str = "", asks: bool = false, dropped: bool = false, keys: str = "" }
+
+/// A form with a question in front of it, for all that has to do with the keyboard.
+priv fn draw_form(s: Form, mut v: native.View<Typed>) {
+    v.view("page", style.new().fill()) { mut v =>
+        v.pressable("ask", style.new().size(80.0, 30.0), .Ask) { mut v => v.text("t", "Ask") }
+        v.field("name", native.Field { text: s.name.clone() }, style.new()) { move t => Typed.Name(move t) }
+        if !s.dropped { v.field("second", native.Field { text: s.second.clone(), multiline: true }, style.new().h(40.0)) { move t => Typed.Second(move t) } }
+        v.pressable("drop", style.new().size(80.0, 30.0), .Drop) { mut v => v.text("t", "Drop") }
+        v.pressable("off", style.new().size(80.0, 30.0), .Drop, enabled: false) { mut v => v.text("t", "Off") }
+        if s.asks {
+            let id = v.open_overlay("question", native.Anchor { side: .Center, align: .Center }, style.new().size(200.0, 100.0), native.MODAL | native.TAKES_FOCUS, native.Access { role: .Dialog, label: "Question" })
+            if v.take(id) is .Some(.Dismiss { .. }) { v.send(.Shut) }
+            v.pressable("yes", style.new().size(80.0, 30.0), .Shut) { mut v => v.text("t", "Yes") }
+            v.field("why", native.Field { text: s.second.clone() }, style.new()) { move t => Typed.Second(move t) }
+            v.close_overlay()
+        }
+        v.on_key("ArrowDown", .Key("down"))
+        v.on_key("a", .Key("select"), native.CTRL)
+    }
+}
+
+priv fn on_form(mut s: Form, move msg: Typed, mut _cx: native.Cx<Typed>) {
+    match move msg {
+        // Writes everything in capitals, so what the user typed is always answered with another text.
+        .Name(t) => s.name = t.replace("a", "A").replace("b", "B")
+        .Second(t) => s.second = move t
+        .Ask => s.asks = true
+        .Drop => s.dropped = true
+        .Shut => s.asks = false
+        .Key(k) => s.keys.push("$k ")
+    }
+}
+
+priv fn work_form(mut scene: native.Scene, mut s: Form) needs { desktop.Host, native.Gauge } {
+    let later: Vec<native.Later<Typed>> = []
+    for _ in 0..3u64 {
+        while true {
+            match desktop.next_signal(5.0) {
+                .Input(event) => {
+                    let u = scene.send(move event, mut s, draw_form, on_form, mut later)
+                    scene.add_asked(mut u)
+                    desktop.show(scene.nodes, u)
+                }
+                .Env(_) | .Frame => {}
+                _ => break
+            }
+        }
+    }
+}
+
+/// The key of the view with the focus, as GTK has it.
+priv fn focused(scene: native.Scene) -> str needs { desktop.Probe } {
+    for line in dump().split("\n") {
+        if !line.ends_with("[focus]") { continue }
+        let f = line.split(" ")
+        for n in scene.nodes { if f[1] == "${n.id}" { return n.key.clone() } }
+    }
+    "nothing"
+}
+
+priv const COMPOSE: u32 = 100
+
+priv fn check_keys(mut r: Report, env: native.Env) needs { desktop.Host, desktop.Probe, native.Gauge, std.sys.Stdio } {
+    let s = Form {}
+    let scene = native.Scene.new(env)
+    let first = scene.render(s, draw_form)
+    desktop.show(scene.nodes, native.Update { ops: move first, commands: [] })
+    let _ = settle()
+    let walked = ""
+    for _ in 0..5u64 {
+        let _ = desktop.Probe.act(KEY, 0, 0.0, 0.0, "Tab")
+        work_form(mut scene, mut s)
+        walked.push("${focused(scene)} ")
+    }
+    r.check("Tab goes from view to view and around, past the disabled one", walked, "ask name second drop ask ")
+    let _ = desktop.Probe.act(KEY, 0, 1.0, 0.0, "Tab")
+    work_form(mut scene, mut s)
+    r.check("Shift+Tab goes back", focused(scene), "drop")
+
+    let name = native.id(["page", "name"])
+    let _ = desktop.Probe.act(FOCUS, name, 0.0, 0.0, "")
+    let _ = desktop.Probe.act(TEXT, name, 0.0, 0.0, "a")
+    let _ = desktop.Probe.act(COMPOSE, name, 0.0, 0.0, "n")
+    work_form(mut scene, mut s)
+    r.check("an update while an input method is at work leaves the field alone", "${s.name} ${line_of(["page", "name"])}", "A a|1 [focus]")
+    let _ = desktop.Probe.act(COMPOSE, name, 0.0, 0.0, "")
+    let _ = desktop.Probe.act(TEXT, name, 0.0, 0.0, "b")
+    work_form(mut scene, mut s)
+    r.check("what it puts in arrives, and the answer is shown", "${s.name} ${line_of(["page", "name"])}", "AB AB|2 [focus]")
+
+    let _ = desktop.Probe.act(KEY, 0, 0.0, 0.0, "ArrowDown")
+    let _ = desktop.Probe.act(KEY, 0, 2.0, 0.0, "a")
+    work_form(mut scene, mut s)
+    r.check("a key goes from the field to the page", s.keys, "down select ")
+
+    let _ = desktop.Probe.act(FOCUS, native.id(["page", "ask"]), 0.0, 0.0, "")
+    let _ = desktop.Probe.act(KEY, 0, 0.0, 0.0, "Enter")
+    work_form(mut scene, mut s)
+    r.check("Enter presses, and what opens takes the focus", "${s.asks} ${focused(scene)}", "true yes")
+    let took = desktop.Probe.act(PRESS, native.id(["page", "drop"]), 0.0, 0.0, "")
+    r.check("the page behind cannot be pressed", "$took", "0")
+    walked = ""
+    for _ in 0..3u64 {
+        let _ = desktop.Probe.act(KEY, 0, 0.0, 0.0, "Tab")
+        work_form(mut scene, mut s)
+        walked.push("${focused(scene)} ")
+    }
+    r.check("Tab stays inside", walked, "why yes why ")
+    let _ = desktop.Probe.act(KEY, 0, 0.0, 0.0, "Escape")
+    work_form(mut scene, mut s)
+    r.check("Escape closes it and the focus goes back", "${s.asks} ${focused(scene)}", "false ask")
+
+    let second = native.id(["page", "second"])
+    let _ = desktop.Probe.act(FOCUS, second, 0.0, 0.0, "")
+    let _ = desktop.Probe.act(TEXT, second, 0.0, 0.0, "two\nlines")
+    work_form(mut scene, mut s)
+    r.check("a text area gives what is typed", s.second, "two\nlines")
+    s.dropped = true
+    let ops = scene.render(s, draw_form)
+    desktop.show(scene.nodes, native.Update { ops: move ops, commands: [] })
+    work_form(mut scene, mut s)
+    r.check("a field that goes away takes the focus with it", focused(scene), "nothing")
+    let _ = desktop.Probe.act(KEY, 0, 0.0, 0.0, "Tab")
+    work_form(mut scene, mut s)
+    r.check("and Tab goes on after the place where it was", focused(scene), "drop")
+    s.dropped = false
+    let back = scene.render(s, draw_form)
+    desktop.show(scene.nodes, native.Update { ops: move back, commands: [] })
+    let _ = desktop.Probe.act(KEY, 0, 0.0, 0.0, " ")
+    work_form(mut scene, mut s)
+    r.check("the space bar presses", "${s.dropped}", "true")
+
+    let ops = native.diff(scene.nodes, [])
+    desktop.show([], native.Update { ops: move ops, commands: [] })
+    r.check("the form is gone", dump(), "")
+}
+
+// ---- a view that text is typed into ----
+
+priv const DROP: u32 = 17
+priv const TYPED: u32 = 22
+priv const COMPOSED: u32 = 25
+/// A picture of one pixel.
+priv const DOT: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+priv struct Board { broken: bool = false, log: str = "" }
+
+priv fn draw_board(b: Board, mut v: native.View<str>) {
+    let wants = native.WANTS_TEXT | native.WANTS_KEYS | native.WANTS_FOCUS | native.FOCUSABLE | native.WANTS_DROP
+    let range = native.ValueRange { now: 2.0, min: 1.0, max: 9.0 }
+    let id = v.add("board", .View, style.new().size(100.0, 40.0), .None, wants, native.Access { role: .Slider, label: "Board", range: .Some(range) })
+    match v.take(id) {
+        .Some(.Typed(text)) => v.send("typed $text")
+        .Some(.Compose { text, from, to }) => v.send("composes $text $from $to")
+        .Some(.Paste(text)) => v.send("pasted $text")
+        .Some(.Drop { what: .Text(text), at }) => v.send("dropped $text ${at.x.to_u64()} ${at.y.to_u64()}")
+        _ => ()
+    }
+    if v.key_at(id) is .Some(k) && k.key == "Enter" { v.send("enter") }
+    let uri = if b.broken { "data:image/png;base64,AAAA" } else { DOT }
+    let picture = v.add("picture", .Image, style.new().size(20.0, 20.0), .Image(native.Image { uri: uri.clone() }), native.WANTS_LOAD)
+    if v.take(picture) is .Some(.Loaded(fine)) { v.send(if fine { "loaded" } else { "broken" }) }
+}
+
+priv fn on_board(mut b: Board, move msg: str, mut cx: native.Cx<str>) {
+    b.log.push("$msg; ")
+    let board = native.id(["board"])
+    if msg.starts_with("typed") {
+        cx.copy_text("from the clipboard")
+        cx.paste(["board"])
+        cx.commands.push(.TypeAt { id: board, at: layout.Rect { x: 4.0, y: 4.0, w: 1.0, h: 14.0 } })
+    }
+}
+
+/// Lets the board work off what comes in and returns what it heard.
+priv fn work_board(mut scene: native.Scene, mut b: Board) -> str needs { desktop.Host, native.Gauge } {
+    let later: Vec<native.Later<str>> = []
+    b.log = ""
+    for _ in 0..5u64 {
+        while true {
+            match desktop.next_signal(20.0) {
+                .Input(event) => {
+                    let u = scene.send(move event, mut b, draw_board, on_board, mut later)
+                    scene.add_asked(mut u)
+                    desktop.show(scene.nodes, u)
+                }
+                .Env(_) | .Frame => {}
+                _ => break
+            }
+        }
+    }
+    b.log.clone()
+}
+
+priv fn check_typing(mut r: Report, env: native.Env) needs { desktop.Host, desktop.Probe, native.Gauge, std.sys.Stdio } {
+    let b = Board {}
+    let scene = native.Scene.new(env)
+    let first = scene.render(b, draw_board)
+    desktop.show(scene.nodes, native.Update { ops: move first, commands: [] })
+    r.check("a picture says that it is there", work_board(mut scene, mut b), "loaded; ")
+    b.broken = true
+    let next = scene.render(b, draw_board)
+    desktop.show(scene.nodes, native.Update { ops: move next, commands: [] })
+    r.check("or that it cannot be read", work_board(mut scene, mut b), "broken; ")
+
+    let board = native.id(["board"])
+    let _ = desktop.Probe.act(FOCUS, board, 0.0, 0.0, "")
+    let _ = desktop.Probe.act(TYPED, board, 0.0, 0.0, "\u{e9}")
+    r.check("what is typed into a view arrives, and so does the clipboard", work_board(mut scene, mut b), "typed \u{e9}; pasted from the clipboard; ")
+    let _ = desktop.Probe.act(COMPOSED, board, 0.0, 2.0, "\u{e9}n")
+    let _ = desktop.Probe.act(DROP, board, 12.0, 7.0, "text")
+    let _ = desktop.Probe.act(KEY, 0, 0.0, 0.0, "Enter")
+    r.check("what is composed or dropped there, and other keys", work_board(mut scene, mut b), "composes \u{e9}n 0 2; dropped text 12 7; enter; ")
+
+    let ops = native.diff(scene.nodes, [])
+    desktop.show([], native.Update { ops: move ops, commands: [] })
+    r.check("the board is gone", dump(), "")
+}
+
+/// What code outside the window leaves for the app wakes it, and comes in order and whole.
+priv fn check_posts(mut r: Report) needs { desktop.Host, std.sys.Stdio } {
+    desktop.Host.post("clock", "ten")
+    desktop.Host.post("", "")
+    let _ = desktop.next_signal(2000.0)
+    let said = ""
+    while desktop.next_post() is .Some(p) { said.push("${p.of}:${std.text.from_utf8_lossy(p.bytes)}; ") }
+    r.check("what comes from outside the window arrives", said, "clock:ten; :; ")
+}
+
 priv fn window() -> native.Env needs { desktop.Host } {
     while true { if desktop.next_signal(2000.0) is .Env(e) && e.width > 0.0 { return e } }
     native.Env {}
@@ -285,6 +517,10 @@ priv fn window() -> native.Env needs { desktop.Host } {
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let r = Report {}
     let args = std.os.args()
+    if (args.get(0) ?? "") == "speed" {
+        speed()
+        return 0
+    }
     let from = std.num.parse_u64(args.get(0) ?? "1") ?? 1
     let to = std.num.parse_u64(args.get(1) ?? "401") ?? 401
     provide { desktop.Host, desktop.Probe, desktop.Sizes } {
@@ -295,6 +531,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         let env = window()
         check_random(mut r, env, from, to)
         check_input(mut r, env)
+        check_keys(mut r, env)
+        check_typing(mut r, env)
+        check_posts(mut r)
         desktop.Host.close()
     }
     if r.failed == 0 { 0 } else { 1 }

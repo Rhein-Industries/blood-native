@@ -29,15 +29,16 @@ pub enum Trouble {
     NeedsSize
 }
 
-/// A declaration that was not set.
+/// A declaration that was not set, with its value as the list has it.
 @derive(Eq, Show)
 pub struct Problem { pub name: str, pub value: str, pub trouble: Trouble }
 
 /// Sets a declaration list, such as `padding: 4px 8px; background: tomato`, on a style. What cannot be
 /// set is left as it was, and reported.
 ///
-/// Later declarations win over earlier ones. Names may also be written as `paddingLeft`. `em` and
-/// `currentColor` go by the size and the color that the list itself sets, wherever it does.
+/// Later declarations win over earlier ones, and those with `!important` over all others. Names may also
+/// be written as `paddingLeft`. `em` and `currentColor` go by the size and the color that the list itself
+/// sets, wherever it does. `inherit`, `initial`, `unset` and `var()` are not supported.
 ///
 /// Different from CSS: a box is a column until `display: flex` or `flex-direction` says otherwise,
 /// borders and outlines are solid unless `none` hides them, and left stands for the start of a line.
@@ -50,20 +51,25 @@ pub fn apply(mut s: style.Style, decls: str, around: Around = Around {}) -> Vec<
         for x in list {
             if x.name.starts_with("grid-template-") != late { continue }
             d.trouble = .InvalidValue
-            if !(set(mut s, mut d, around, x.name, x.value) is .Some(true)) {
-                problems.push(Problem { name: x.name.clone(), value: x.value.clone(), trouble: d.trouble })
-            }
+            // `font-size` and the size in `font` are measured by the text around the box.
+            let own = x.name == "font-size" || x.name == "font" || x.name == "font-family"
+            let value = if own { x.value.clone() } else { with_ems(x.value, d.font_size) }
+            if set(mut s, mut d, around, x.name, value) is .Some(true) { continue }
+            let trouble = if d.trouble is .InvalidValue && is_general(x.value) { Trouble.Unsupported } else { d.trouble }
+            problems.push(Problem { name: x.name.clone(), value: x.written.clone(), trouble })
         }
     }
     finish(mut s, d)
     problems
 }
 
-priv struct Declaration { name: str, value: str }
+/// `value` has the values of `env()` filled in; `written` is what the list says.
+priv struct Declaration { name: str, value: str, written: str }
 
-/// The declarations in a list, with the values of `env()` filled in.
+/// The declarations in a list, the important ones last.
 priv fn declarations(s: str, around: Around, mut problems: Vec<Problem>) -> Vec<Declaration> {
     let out: Vec<Declaration> = []
+    let last: Vec<Declaration> = []
     for part in unquoted_split(uncommented(s), ';') {
         if part.len() == 0 { continue }
         let sides = unquoted_split(part, ':')
@@ -73,39 +79,55 @@ priv fn declarations(s: str, around: Around, mut problems: Vec<Problem>) -> Vec<
             continue
         }
         // Only the first colon counts.
-        let value = part[sides[0].len()..part.len()].trim()
-        value = value[1..value.len()].trim()
+        let written = part[sides[0].len()..part.len()].trim()
+        written = written[1..written.len()].trim()
+        let length = unmarked(written)
+        let important = length < written.len()
+        let value = written[0..length].trim()
         if value.len() == 0 {
-            problems.push(Problem { name, value, trouble: .Syntax })
-        } else if with_env(value, around.env) is .Some(filled) {
-            out.push(Declaration { name, value: filled })
-        } else {
-            problems.push(Problem { name, value, trouble: .InvalidValue })
+            problems.push(Problem { name, value: "", trouble: .Syntax })
+            continue
         }
+        let .Some(filled) = with_env(value, around.env, 0) else {
+            problems.push(Problem { name, value: written, trouble: .InvalidValue })
+            continue
+        }
+        let d = Declaration { name, value: filled, written: written.clone() }
+        if important { last.push(move d) } else { out.push(move d) }
     }
+    out.append_move(last)
     out
+}
+
+/// How long a value is without its `!important`.
+priv fn unmarked(s: str) -> u64 {
+    let .Some(rest) = before_unit(s, "important") else { return s.len() }
+    if rest.trim().ends_with("!") { rest.trim_end().len() - 1 } else { s.len() }
+}
+
+/// Whether a value is one that CSS has for every property.
+priv fn is_general(v: str) -> bool {
+    let word = std.text.ascii_lower_str(v)
+    (word is "inherit" | "initial" | "unset" | "revert" | "revert-layer") || index_of(word, "var(") is .Some(_)
 }
 
 /// The text without its comments.
 priv fn uncommented(s: str) -> str {
     let out = ""
-    let quote: u8 = 0
+    let quotes = Quotes {}
     let from: u64 = 0
     let i: u64 = 0
     while i < s.len() {
-        let b = s.byte(i)
-        if quote == 0 && b == '/' && i + 1 < s.len() && s.byte(i + 1) == '*' {
-            out.push(s[from..i])
-            out.push(" ")
-            // Past the opening, because `/*/` does not also end the comment.
-            i += 3
-            while i < s.len() && !(s.byte(i) == '/' && s.byte(i - 1) == '*') { i += 1 }
+        if quoted(mut quotes, s.byte(i)) || !is_at(s, i, "/*") {
             i += 1
-            from = std.num.min(i, s.len())
             continue
         }
-        if quote == b { quote = 0 } else if quote == 0 && (b == '"' || b == '\'') { quote = b }
-        i += 1
+        out.push(s[from..i])
+        out.push(" ")
+        i += 2
+        while i < s.len() && !is_at(s, i, "*/") { i += 1 }
+        i = std.num.min(i + 2, s.len())
+        from = i
     }
     out.push(s[from..s.len()])
     out
@@ -114,16 +136,13 @@ priv fn uncommented(s: str) -> str {
 /// Splits at `sep` outside of quotes and parentheses, and trims the parts.
 priv fn unquoted_split(s: str, sep: u8) -> Vec<str> {
     let out: Vec<str> = []
-    let quote: u8 = 0
+    let quotes = Quotes {}
     let depth: i64 = 0
     let start: u64 = 0
     for i in 0..s.len() {
         let b = s.byte(i)
-        if quote != 0 {
-            if b == quote { quote = 0 }
-        } else if b == '"' || b == '\'' {
-            quote = b
-        } else if b == '(' {
+        if quoted(mut quotes, b) { continue }
+        if b == '(' {
             depth += 1
         } else if b == ')' {
             depth -= 1
@@ -136,22 +155,91 @@ priv fn unquoted_split(s: str, sep: u8) -> Vec<str> {
     out
 }
 
-/// Replaces `env(name)` and `env(name, fallback)`. `.None` if there is neither a value nor a fallback.
-priv fn with_env(s: str, env: Vec<(str, f64)>) -> Option<str> {
-    let at = index_of(std.text.ascii_lower_str(s), "env(") ?? s.len()
-    if at == s.len() || (at > 0 && std.text.is_ascii_alnum(s.byte(at - 1))) { return .Some(s.clone()) }
-    let rest = s[at..s.len()].clone()
-    let end = closing(rest)?
-    let args = rest[4..end - 1].clone()
-    let comma = index_of(args, ",") ?? args.len()
-    let name = std.text.ascii_lower_str(args[0..comma].trim())
-    let found: Option<str> = .None
-    for (key, x) in env { if key == name { found = .Some("${x}px") } }
-    if found is .None && (name == "keyboard-inset-height" || name.starts_with("safe-area-inset-")) { found = .Some("0px") }
-    if found is .None && comma < args.len() { found = .Some(args[comma + 1..args.len()].trim()) }
-    let after = with_env(rest[end..rest.len()].clone(), env)?
-    .Some("${s[0..at]}${found?}$after")
+/// Replaces `env(name)` and `env(name, fallback)`; `depth` counts the fallbacks around the text. `.None` if
+/// there is neither a value nor a fallback.
+priv fn with_env(s: str, env: Vec<(str, f64)>, depth: u64) -> Option<str> {
+    if depth > DEEPEST { return .None }
+    let out = ""
+    let quotes = Quotes {}
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if quoted(mut quotes, s.byte(i)) || !is_at(s, i, "env(") || (i > 0 && is_name_byte(s.byte(i - 1))) {
+            i += 1
+            continue
+        }
+        let end = closing(s, i)?
+        let args = s[i + 4..end - 1].clone()
+        let comma = index_of(args, ",") ?? args.len()
+        out.push(s[from..i])
+        if env_value(std.text.ascii_lower_str(args[0..comma].trim()), env) is .Some(x) {
+            out.push("${x}px")
+        } else if comma < args.len() {
+            out.push(with_env(args[comma + 1..args.len()].trim(), env, depth + 1)?)
+        } else {
+            return .None
+        }
+        i = end
+        from = end
+    }
+    out.push(s[from..s.len()])
+    .Some(out)
 }
+
+priv fn env_value(name: str, env: Vec<(str, f64)>) -> Option<f64> {
+    for (key, x) in env { if is_word(key, name) { return .Some(x) } }
+    if name == "keyboard-inset-height" || name.starts_with("safe-area-inset-") { .Some(0.0) } else { .None }
+}
+
+/// Replaces lengths in `em` by points.
+priv fn with_ems(s: str, size: f64) -> str {
+    let out = ""
+    let quotes = Quotes {}
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if quoted(mut quotes, s.byte(i)) || !starts_number(s, i) {
+            i += 1
+            continue
+        }
+        let end = number_end(s, i)
+        let alone = end + 2 == s.len() || (end + 2 < s.len() && !is_name_byte(s.byte(end + 2)))
+        if is_at(s, end, "em") && alone && scaled(s[i..end], size) is .Some(x) {
+            out.push(s[from..i])
+            out.push("${x}px")
+            from = end + 2
+            i = from
+        } else {
+            i = std.num.max(end, i + 1)
+        }
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// Whether a number without its sign starts at `at`, and not in the middle of a name, a color or another
+/// number.
+priv fn starts_number(s: str, at: u64) -> bool {
+    let b = s.byte(at)
+    if !is_digit(b) && b != '.' { return false }
+    if at == 0 { return true }
+    let before = s.byte(at - 1)
+    if before == '-' { return at == 1 || !is_name_byte(s.byte(at - 2)) }
+    !is_name_byte(before) && before != '.' && before != '#'
+}
+
+/// Past the digits, the fraction and the exponent of the number at `at`.
+priv fn number_end(s: str, at: u64) -> u64 {
+    let end = at
+    while end < s.len() && (is_digit(s.byte(end)) || s.byte(end) == '.') { end += 1 }
+    if !is_at(s, end, "e") { return end }
+    let digits = if is_at(s, end + 1, "-") || is_at(s, end + 1, "+") { end + 2 } else { end + 1 }
+    if digits >= s.len() || !is_digit(s.byte(digits)) { return end }
+    while digits < s.len() && is_digit(s.byte(digits)) { digits += 1 }
+    digits
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
 
 /// What is known while a list is being set.
 priv struct Draft {
@@ -171,6 +259,8 @@ priv struct Draft {
     outline_shown: bool
     outline_lined: bool = false
     outline_colored: bool = false
+    /// Text that is cut off is to end in an ellipsis.
+    ellipsis: bool = false
     turns: Turns = Turns {}
     /// The transform that the style had before.
     before: style.Transform
@@ -223,6 +313,7 @@ priv fn set(mut s: style.Style, mut d: Draft, around: Around, name: str, v: str)
     if set_line(mut s, mut d, around, name, v)? { return .Some(true) }
     if set_look(mut s, mut d, around, name, v)? { return .Some(true) }
     if set_text(mut s.text, mut d, around, name, v)? { return .Some(true) }
+    if set_lines(mut s, mut d, name, v)? { return .Some(true) }
     refuse(mut d, if is_known(name) { .Unsupported } else { .UnknownProperty })
 }
 
@@ -233,24 +324,30 @@ priv fn refuse(mut d: Draft, why: Trouble) -> Option<bool> {
 
 /// Whether a property that nothing here sets is one that CSS or Native Shell has.
 priv fn is_known(name: str) -> bool {
-    if name.starts_with("--") || name.starts_with("animation") || name.starts_with("mask") || name.starts_with("scroll-") {
-        return true
-    }
+    for start in KNOWN_STARTS { if name.starts_with(start) { return true } }
     for x in KNOWN { if x == name { return true } }
     false
 }
 
-priv const KNOWN: [str; 47] = [
-    "accent-color", "backdrop-filter", "backface-visibility", "background-position", "background-repeat", "background-size",
-    "border-curve", "caret-color", "clip-path", "content", "direction", "fill", "font-feature-settings", "font-smoothing",
-    "font-stretch", "font-variant", "font-variant-numeric", "font-variation-settings", "glass-effect", "glass-tint-color",
-    "grid-area", "grid-template", "image-rendering", "isolation", "line-clamp", "mix-blend-mode", "number-of-lines", "object-fit",
-    "object-position", "perspective", "placeholder-color", "selection-color", "stroke", "stroke-dasharray", "stroke-width",
-    "text-align-vertical", "text-decoration-color", "text-decoration-style", "text-decoration-thickness", "text-indent",
-    "text-overflow", "text-shadow", "text-underline-offset", "tint-color", "user-select", "vertical-align", "white-space",
+priv const KNOWN_STARTS: [str; 10] = ["--", "-webkit-", "-moz-", "-ms-", "animation-", "column-rule", "mask-", "overscroll-", "scroll-", "stroke-"]
+
+priv const KNOWN: [str; 85] = [
+    "accent-color", "all", "animation", "appearance", "backdrop-filter", "backface-visibility", "background-attachment",
+    "background-blend-mode", "background-origin", "background-position", "background-repeat", "background-size", "border-curve",
+    "border-image", "caret-color",
+    "clear", "clip-path", "column-count", "columns", "contain", "content", "content-visibility", "counter-increment", "counter-reset",
+    "direction", "fill", "float", "font-feature-settings", "font-kerning", "font-optical-sizing", "font-smoothing", "font-stretch",
+    "font-variant", "font-variant-numeric", "font-variation-settings", "glass-effect", "glass-tint-color", "grid", "grid-template",
+    "grid-template-areas", "hyphens", "image-rendering", "isolation", "line-break", "list-style", "mask", "mix-blend-mode", "object-fit",
+    "object-position", "order", "overflow-anchor", "overflow-wrap", "perspective", "perspective-origin", "placeholder-color", "quotes",
+    "resize", "selection-color", "stroke", "tab-size", "text-align-last", "text-align-vertical", "text-decoration-color",
+    "text-decoration-skip-ink", "text-decoration-style", "text-decoration-thickness", "text-emphasis", "text-indent", "text-justify",
+    "text-rendering", "text-shadow", "text-underline-offset", "tint-color", "touch-action", "transform-box", "transform-style",
+    "unicode-bidi", "vertical-align", "will-change", "word-break", "word-spacing", "word-wrap", "writing-direction", "writing-mode", "zoom",
 ]
 
-/// Lines that the list draws in no color have the text's.
+/// What takes the whole list to know: the color of lines that it draws in none, which is the text's, and
+/// whether text on one line ends in an ellipsis.
 priv fn finish(mut s: style.Style, d: Draft) {
     let look = s.look.clone()
     if d.lined[0] && !d.colored[0] && look.border_top.is_clear() { s.look.border_top = d.color }
@@ -258,6 +355,7 @@ priv fn finish(mut s: style.Style, d: Draft) {
     if d.lined[2] && !d.colored[2] && look.border_bottom.is_clear() { s.look.border_bottom = d.color }
     if d.lined[3] && !d.colored[3] && look.border_left.is_clear() { s.look.border_left = d.color }
     if d.outline_lined && !d.outline_colored && look.outline.color.is_clear() { s.look.outline.color = d.color }
+    if d.ellipsis && s.nowrap && s.lines == 0 && !(s.box.overflow_x is .Visible) { s.lines = 1 }
 }
 
 // Sides.

@@ -250,7 +250,7 @@ def public_names(known):
         names = out[name] = set()
         for f in (ROOT / folder).glob("*.blood"):
             if f.name.endswith("_tests.blood"): continue
-            names |= set(re.findall(r"^(?:@.*\) )?pub (?:fn|struct|enum|const|service|layer|type) ([\w.]+)", f.read_text(), re.M))
+            names |= set(re.findall(r"^(?:@.*\) )?pub (?:fn|struct|enum|const|service|layer|bundle|type) ([\w.]+)", f.read_text(), re.M))
     return out
 
 

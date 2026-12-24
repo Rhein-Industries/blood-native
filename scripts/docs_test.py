@@ -88,6 +88,8 @@ class Docs(unittest.TestCase):
         self.finds("`v.txt(key)`", "`native` has no public `v.txt`")
         self.finds("`native.hidden`", "`native` has no public `native.hidden`")
         self.finds("`blood show native.none`", "`native` has no public `native.none`")
+        said = self.run_on({"native/live.blood": "pub bundle Live = { Wire }\n", "README.md": PAGE + "\n`native.Live`\n"})
+        self.assertRegex(said, r"^ok:")
 
     def test_commands(self):
         self.finds("`blood run nobody.main`", "`blood` finds no nobody.main")

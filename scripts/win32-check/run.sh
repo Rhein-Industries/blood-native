@@ -100,7 +100,7 @@ result "$out/checks.log" $code
 
 if [ -e "$out/checks.exe" ]; then
     say "The same checks as a program for Windows"
-    code=0; screen 600 wine "$out/checks.exe" 1 21 >"$out/checks-exe.log" || code=$?
+    code=0; screen 1800 wine "$out/checks.exe" 1 $((${TREES:-400} + 1)) >"$out/checks-exe.log" || code=$?
     result "$out/checks-exe.log" $code
 fi
 

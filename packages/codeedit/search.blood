@@ -116,8 +116,10 @@ fn Finder.find_every(mut f: Finder, buffer: editing.Buffer) -> Vec<editing.Span>
 
 /// The edits that replace `ranges`, matches of a search that is up to date,
 /// with `with`. For a regular expression, `$1`, `$name` and `${name}` in it
-/// are the groups of the match and `$$` is a `$`; where the text no longer
-/// matches, and for a plain query, it goes in as written.
+/// are the groups of the match and `$$` is a `$`: a name without braces goes
+/// on as long as it can, so `$1st` is the group "1st", and a group there is
+/// none of is empty. Where the text no longer matches, and for a plain query,
+/// it goes in as written.
 fn Finder.replacements(
     mut f: Finder, buffer: editing.Buffer, ranges: [editing.Span], with: str,
 ) -> Vec<editing.Replacement> {
@@ -164,20 +166,21 @@ fn previous_match(matches: [editing.Span], offset: u64) -> Option<u64> {
     .Some(if index == 0 { matches.len() - 1 } else { index - 1 })
 }
 
-/// The matches that lie inside one of the ranges of `scope`.
+/// The matches, given in order, that lie inside one of the ranges of `scope`.
 fn within(matches: [editing.Span], scope: [editing.Span]) -> Vec<editing.Span> {
     let ordered = scope.to_vec()
-    ordered.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { a.end.cmp(b.end) } }
+    ordered.sort_by { a, b => a.start.cmp(b.start) }
     let found: Vec<editing.Span> = []
+    let passed: u64 = 0
+    // How far the ranges that start before a match reach.
+    let reach: Option<u64> = .None
     for m in matches {
-        // The nearest range before it holds it, unless the ranges overlap.
-        let i = ordered.view_of().partition_point { r => r.start <= m.start }
-        while i > 0 {
-            i -= 1
-            if m.end <= ordered[i].end {
-                found.push(m)
-                break
-            }
+        while passed < ordered.len() && ordered[passed].start <= m.start {
+            reach = .Some(std.num.max(reach ?? 0, ordered[passed].end))
+            passed += 1
+        }
+        if reach is .Some(end) && m.end <= end {
+            found.push(m)
         }
     }
     found
@@ -287,9 +290,11 @@ priv fn scan(
             break
         }
         let empty = m.lo == m.hi
-        if empty && last_end == .Some(from + m.lo) || whole_word && !is_whole_word(text, m.lo, m.hi) {
+        // A pattern without Unicode (`(?-u:.)`) can match a part of a char.
+        let parted = !text.is_char_boundary(m.lo) || !text.is_char_boundary(m.hi)
+        if parted || empty && last_end == .Some(from + m.lo) || whole_word && !is_whole_word(text, m.lo, m.hi) {
             // One it hides may start inside it: "ab" in "xab ab".
-            at = after_scalar(text, m.lo)
+            at = after_scalar(text, text.floor_char_boundary(m.lo))
             continue
         }
         found.push(editing.Span { start: from + m.lo, end: from + m.hi })
@@ -306,7 +311,58 @@ priv fn expanded(mut c: Compiled, text: str, at: u64, with: str) -> str {
     if whole.lo != at {
         return with.clone()
     }
-    regex.expand_template(with, text, groups).into_str_lossy()
+    filled(with, text, groups)
+}
+
+/// `with` with the groups it names put in, as Rust's regex crate reads it.
+priv fn filled(with: str, text: str, groups: regex.Captures) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < with.len() {
+        let dollar = with.find_from("$$", at) ?? with.len()
+        out.push(with[at..dollar])
+        at = dollar
+        if at < with.len() {
+            if at + 1 < with.len() && with.byte(at + 1) == '$' {
+                out.push("$$")
+                at += 2
+            } else if group_name(with, at + 1) is .Some(name) {
+                if group_span(groups, with[name.start..name.end]) is .Some(span) {
+                    out.push(text[span.lo..span.hi])
+                }
+                at = if with.byte(at + 1) == '{' { name.end + 1 } else { name.end }
+            } else {
+                out.push("$$")
+                at += 1
+            }
+        }
+    }
+    out
+}
+
+/// The group's name that starts at `at`, after a `$`: what braces hold, or
+/// all the letters, digits and `_` there are. None when there is no such.
+priv fn group_name(with: str, at: u64) -> Option<editing.Span> {
+    if at < with.len() && with.byte(at) == '{' {
+        let close = with.find_from("}", at) ?? with.len()
+        return if close < with.len() { .Some(editing.Span { start: at + 1, end: close }) } else { .None }
+    }
+    let end = at
+    while end < with.len() && is_name_byte(with.byte(end)) {
+        end += 1
+    }
+    if end > at { .Some(editing.Span { start: at, end }) } else { .None }
+}
+
+priv fn is_name_byte(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '_' }
+
+/// What the group called `name`, or of that number, holds.
+priv fn group_span(groups: regex.Captures, name: str) -> Option<regex.Span> {
+    let index: Option<u64> = try { .Some(std.num.parse_u64(name)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if index is .Some(i) { groups.get(i) } else { groups.name(name) }
 }
 
 /// Whether neither end of `lo..hi` is between two word chars. So a query

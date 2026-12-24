@@ -102,6 +102,35 @@ static void goes_and_comes(void) {
     CHECK(bn_window.isVisible);
 }
 
+/* A second is spent filling the screen or leaving it, and what is asked meanwhile is held. */
+static void hidden_while_it_turns(void) {
+    apply();
+    bn_window_turns(YES);
+    bn_show_window(NO);
+    bn_set_mode(BN_MODE_NORMAL); /* asked after it, which does not undo it */
+    CHECK(bn_window.isVisible);
+    bn_window_turns(NO);
+    run(100);
+    CHECK(!bn_window.isVisible);
+    bn_show_window(YES);
+    run(100);
+    CHECK(bn_window.isVisible);
+}
+
+/* Out of sight, what was decoded of pictures goes. */
+static void forgets_out_of_sight(void) {
+    apply();
+    NSString *dot = @"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    CGImageRef before = CGImageRetain(bn_load_image(dot));
+    CHECK(before != NULL); CHECK(bn_load_image(dot) == before);
+    bn_show_window(NO);
+    run(100);
+    CHECK(bn_load_image(dot) != before);
+    CGImageRelease(before);
+    bn_show_window(YES);
+    run(100);
+}
+
 static void surroundings(void) {
     bn_tell_surroundings();
     run(50);
@@ -370,7 +399,8 @@ static void drawn_texts(void) {
 }
 
 const Check app_checks[] = {
-    {"the app is asked before it ends", asked_to_end}, {"it lives on without its window", goes_and_comes}, {"what surrounds it", surroundings},
+    {"the app is asked before it ends", asked_to_end}, {"it lives on without its window", goes_and_comes},
+    {"hidden while it turns", hidden_while_it_turns}, {"pictures go out of sight", forgets_out_of_sight}, {"what surrounds it", surroundings},
     {"the standard menus", standard_menus}, {"edits by command", edits}, {"commands about nothing", unknown_commands}, {"turns in the system's loops", turns_in_loops},
     {"what the host leaves to others", companion}, {"actions of the app's own", own_actions}, {"tables", tables}, {"texts that the app draws", drawn_texts}, {NULL, NULL}
 };

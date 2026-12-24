@@ -3,7 +3,8 @@
 #include "gtk_host.h"
 #include <math.h>
 
-G_DEFINE_FINAL_TYPE(BnView, bn_view, GTK_TYPE_WIDGET)
+static void speaks_init(GtkAccessibleInterface *a);
+G_DEFINE_FINAL_TYPE_WITH_CODE(BnView, bn_view, GTK_TYPE_WIDGET, G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE, speaks_init))
 
 /* A larger blur looks much the same and takes seconds to draw. */
 #define MOST_BLUR 200.f
@@ -510,6 +511,21 @@ static void bn_view_class_init(BnViewClass *k) {
     w->grab_focus = grab_focus;
     w->focus = move_focus;
     gtk_widget_class_set_css_name(w, "bnview");
+}
+
+/* GTK shows screen readers what is marked as hidden all the same, so it is left out here. */
+static GtkAccessible *first_told(GtkWidget *w) {
+    while (w && BN_IS_VIEW(w) && BN_VIEW(w)->said.hidden) w = gtk_widget_get_next_sibling(w);
+    return w ? g_object_ref(GTK_ACCESSIBLE(w)) : NULL;
+}
+
+static GtkAccessible *first_child_told(GtkAccessible *a) { return first_told(gtk_widget_get_first_child(GTK_WIDGET(a))); }
+
+static GtkAccessible *next_told(GtkAccessible *a) { return first_told(gtk_widget_get_next_sibling(GTK_WIDGET(a))); }
+
+static void speaks_init(GtkAccessibleInterface *a) {
+    a->get_first_accessible_child = first_child_told;
+    a->get_next_accessible_sibling = next_told;
 }
 
 static void bn_view_init(BnView *v) {

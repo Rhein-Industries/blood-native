@@ -1,0 +1,306 @@
+// Ported in part from nsh crates/nsh-core/src/element/desktop.rs, element/quit.rs and desktop.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// How an app starts, closes its window and ends. What happens to it goes to whoever asks for it in
+/// `draw`; `on` answers.
+///
+///     fn draw(s: App, mut v: native.View<Msg>) {
+///         v.on_start(.Load)
+///         // Only while there is something to lose: otherwise the window closes at once.
+///         if s.unsaved { v.on_close { why => .AskToSave } }
+///         v.on_quit(.SavePlace)
+///         …
+///     }
+///
+///     fn on(mut s: App, move msg: Msg, mut cx: native.Cx<Msg>) {
+///         match msg {
+///             .AskToSave => s.asking = true
+///             .Save => { s.save(); cx.quit() }
+///             .DontSave => cx.quit()
+///             .Cancel => { s.asking = false; cx.stay() }
+///             …
+namespace native
+
+/// Why the app is asked whether it may end.
+@derive(Copy, Eq, Show) pub enum Leave {
+    /// The user closed the window.
+    Window
+    /// The user quits the app: with its menu, in the Dock, or with Ctrl+Q.
+    Quit
+    /// The user logs out, or the computer shuts down. The system waits a while for an answer, and some
+    /// systems end the app whatever it is.
+    Logout
+    /// The system or another program tells the app to end (`SIGTERM`).
+    Terminate
+}
+
+/// Something that happens to the whole app.
+@derive(Eq) pub enum Moment {
+    Leave(Leave)
+    /// The window is closed and the app runs on.
+    Closed
+    /// It is over: the last moment to save.
+    Quitting
+    /// The user wants the window back: the app was opened again, or its icon in the Dock was pressed.
+    Reopened
+    /// The app was brought back after a mistake in its code ended a step: see `Backup`.
+    Failed(str)
+}
+
+/// What a system gets that asked whether the app may end. That it does end is the third answer.
+@derive(Copy, Eq, Show) pub enum Answer {
+    /// The app asks the user first. Wait as long as the system lets you, then take it for a no.
+    Wait
+    /// The app stays.
+    No
+}
+
+/// When closing the window ends the app.
+@derive(Copy, Eq, Show) pub enum QuitMode {
+    /// As apps of the platform do: on a Mac the app runs on without a window, elsewhere it ends.
+    Platform
+    Closed
+    /// It runs on until it is quit: for an app that stays in the tray.
+    Asked
+}
+
+// What `draw` asked for the last time it ran.
+priv const HEARS_LEAVE: u32 = 1
+priv const HEARS_CLOSED: u32 = 2
+priv const HEARS_QUITTING: u32 = 4
+priv const HEARS_REOPENED: u32 = 8
+priv const HEARS_FAILED: u32 = 16
+
+/// Sends `msg` once, when the app starts: to load what it needs, start a timer or set the focus. `on` hears
+/// it before the first picture is shown.
+pub fn View.on_start<Msg>(mut v: View<Msg>, move msg: Msg) { if !v.mem.started { v.send(move msg) } }
+
+/// Notes that somebody listens for `what`, and gives the moment that is on its way.
+priv fn View.moment<Msg>(mut v: View<Msg>, what: u32) -> Option<Moment> {
+    v.mem.hears |= what
+    match v.event { .Some(e) => match e.input { .Life(m) => .Some(m.clone()), _ => .None }, .None => .None }
+}
+
+/// Keeps the window open when the user closes it or quits the app, and sends the message for `why`
+/// instead. Declare it only while there is a reason, such as text that was not saved.
+///
+/// The app then ends with `cx.quit()`, closes only the window with `cx.close_window()`, or says with
+/// `cx.stay()` that it goes on, which stops a logout where the system allows it. If several places
+/// ask, the first one declared gets the question.
+pub fn View.on_close<Msg>(mut v: View<Msg>, send: (Leave) -> Msg) {
+    if v.moment(HEARS_LEAVE) is .Some(.Leave(why)) {
+        v.stop()
+        v.send(send(why))
+    }
+}
+
+/// Sends `msg` when the app is about to end, however that came: the last moment to save. It ends when
+/// `on` is done with it. For more time, as when something outside has to answer first, `on` calls
+/// `cx.linger`. A system in a hurry may not wait.
+pub fn View.on_quit<Msg>(mut v: View<Msg>, move msg: Msg) { if v.moment(HEARS_QUITTING) is .Some(.Quitting) { v.send(move msg) } }
+
+/// Sends `msg` when the window was closed and the app runs on, as `quit_mode` tells.
+pub fn View.on_closed<Msg>(mut v: View<Msg>, move msg: Msg) { if v.moment(HEARS_CLOSED) is .Some(.Closed) { v.send(move msg) } }
+
+/// Sends `msg` when the user opens the app again while it runs. Its window comes back by itself.
+pub fn View.on_reopen<Msg>(mut v: View<Msg>, move msg: Msg) { if v.moment(HEARS_REOPENED) is .Some(.Reopened) { v.send(move msg) } }
+
+/// Sends a message with what went wrong when a mistake in the app's code ended a step and the host
+/// brought the app back as it was before: tell the user, or offer to start anew. Not every platform can
+/// do that: see `Backup`.
+pub fn View.on_failure<Msg>(mut v: View<Msg>, send: (str) -> Msg) { if v.moment(HEARS_FAILED) is .Some(.Failed(why)) { v.send(send(why)) } }
+
+/// Says whether the app ends with its window: `v.quit_mode(if s.in_tray { .Asked } else { .Platform })`.
+/// A window that the platform cannot hide (`CAN_HIDE`) takes the app with it in any case.
+pub fn View.quit_mode<Msg>(mut v: View<Msg>, mode: QuitMode) { v.mem.quit_mode = mode }
+
+/// Ends the app after this update, with `code` for whoever started it.
+pub fn Cx.quit<Msg>(mut cx: Cx<Msg>, code: i32 = 0) {
+    if code != 0 { cx.commands.push(.Exit(code)) }
+    cx.commands.push(.Quit)
+}
+
+/// Quits and starts the app again, where the platform can: `CAN_RESTART`.
+pub fn Cx.restart<Msg>(mut cx: Cx<Msg>) { cx.commands.push(.Restart) }
+
+/// Closes the window without asking, which ends the app or not: see `View.quit_mode`.
+pub fn Cx.close_window<Msg>(mut cx: Cx<Msg>) { cx.commands.push(.CloseWindow) }
+
+/// Answers `View.on_close`: the app goes on.
+pub fn Cx.stay<Msg>(mut cx: Cx<Msg>) { cx.commands.push(.Stay) }
+
+/// Lets the app run on for up to `ms` milliseconds after `View.on_quit`, to finish saving, or until
+/// `quit`. There is an end after `LONGEST_LINGER`, and a system that shuts down may wait less.
+pub fn Cx.linger<Msg>(mut cx: Cx<Msg>, ms: f64) { cx.commands.push(.Linger(ms)) }
+
+/// Puts the window away while the app runs on, where the platform can (`CAN_HIDE`), or brings it back.
+pub fn Cx.show_window<Msg>(mut cx: Cx<Msg>, on: bool = true) { cx.commands.push(.Show(on)) }
+
+/// How long an app may take to end, in milliseconds.
+pub const LONGEST_LINGER: f64 = 10000.0
+
+// ---- between two events ----
+
+/// What `catch_up` tells the app next.
+priv enum Next { Leave(Leave), Closed, Quitting, Failed(str) }
+
+/// How far the app is on its way to its end.
+priv struct End {
+    next: Option<Next> = .None
+    /// The system asked whether the app may end and has no answer yet.
+    asked: bool = false
+    /// It asked just now, so if there is none it has to be told to wait.
+    waits: bool = false
+    /// It has heard that it ends.
+    told: bool = false
+    /// Until when it may finish what it does, and until when at the latest.
+    until: Option<f64> = .None
+    latest: f64 = 0.0
+    linger: f64 = 0.0
+    code: i32 = 0
+    restart: bool = false
+}
+
+/// Whether the platform's keys for quitting were pressed, where the host leaves them to the app.
+priv fn is_quit_key(e: Event, env: Env) -> bool {
+    (env.os == .Linux || env.os == .Windows) && e.input is .Key(k) && k.down && k.mods == CTRL && (k.key == "q" || k.key == "Q" || k.base == "q")
+}
+
+/// Whether the app may end now, or asks its user first.
+priv fn Session.leave<S, Msg: Storable>(
+    mut a: Session<S, Msg>, why: Leave, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
+) -> Update needs { Gauge } {
+    if !a.ready { return Update { quit: true } }
+    a.end.asked = why != .Window
+    a.end.waits = a.end.asked
+    if a.scene.mem.hears & HEARS_LEAVE != 0 && !a.end.told {
+        return a.scene.send(Event { id: ROOT, input: .Life(.Leave(why)) }, mut a.state, draw, on, mut a.later)
+    }
+    let u = Update {}
+    if why == .Window { a.close_window(mut u) } else { u.quit = true }
+    u
+}
+
+/// Closes the window. That ends the app unless it runs on without one.
+priv fn Session.close_window<S, Msg>(mut a: Session<S, Msg>, mut u: Update) {
+    let mode = a.scene.mem.quit_mode
+    let env = a.scene.mem.env
+    let stays = env.can(CAN_HIDE) && (mode == .Asked || mode == .Platform && env.os == .MacOs)
+    if !stays { u.quit = true; return }
+    u.commands.push(.Show(false))
+    if a.scene.mem.hears & HEARS_CLOSED != 0 { a.end.next = .Some(.Closed) }
+}
+
+/// Works out what `u` means for the end of the app. `now` is the time.
+priv fn Session.conclude<S, Msg>(mut a: Session<S, Msg>, mut u: Update, now: f64) {
+    let closes = false
+    let stays = false
+    for c in u.commands {
+        match c {
+            .Exit(code) => a.end.code = code
+            .Restart => { a.end.restart = true; u.quit = true }
+            .CloseWindow => closes = true
+            .Stay => stays = true
+            .Linger(ms) => if ms > a.end.linger { a.end.linger = ms }
+            _ => {}
+        }
+    }
+    u.commands.retain { c => !(c is .Exit(_) | .CloseWindow | .Stay | .Linger(_)) }
+    if closes && !u.quit { a.close_window(mut u) }
+    if a.end.asked && (closes || stays) && !u.quit { u.commands.push(.Answer(.No)) }
+    if closes || stays || u.quit { a.end.asked = false }
+    if u.quit && !a.end.told && a.ready && a.scene.mem.hears & HEARS_QUITTING != 0 {
+        // `catch_up` tells it.
+        u.quit = false
+        a.end.next = .Some(.Quitting)
+    }
+    if a.end.until is .Some(_) && a.end.linger > 0.0 {
+        a.end.until = .Some((now + a.end.linger).min(a.end.latest))
+        a.end.linger = 0.0
+    }
+    u.code = a.end.code
+    u.restart = a.end.restart
+}
+
+/// Tells the app what `conclude` left for it.
+priv fn Session.go_on<S, Msg: Storable>(
+    mut a: Session<S, Msg>, move next: Next, now: f64, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
+) -> Update needs { Gauge } {
+    let quits = next is .Quitting
+    let moment: Moment = match move next {
+        .Leave(why) => {
+            let u = a.leave(why, draw, on)
+            a.scene.add_asked(mut u)
+            a.conclude(mut u, now)
+            return u
+        }
+        .Closed => .Closed
+        .Quitting => .Quitting
+        .Failed(why) => .Failed(why)
+    }
+    a.end.linger = 0.0
+    if quits { a.end.told = true }
+    let u = a.scene.send(Event { id: ROOT, input: .Life(move moment) }, mut a.state, draw, on, mut a.later)
+    a.scene.add_asked(mut u)
+    if quits {
+        a.end.latest = now + LONGEST_LINGER
+        a.end.until = .Some(now)
+    }
+    a.conclude(mut u, now)
+    // Without more time it is over right away.
+    if quits && a.end.until == .Some(now) { u.quit = true }
+    u
+}
+
+/// The time at which the app has to be over, or when it has something to hear.
+priv fn End.due(e: End, now: f64) -> Option<f64> { if e.next.is_some() { .Some(now) } else { e.until } }
+
+// ---- after a mistake ----
+
+/// An app as it was before a step, for a host whose platform survives a mistake in the app's code that
+/// ends the program elsewhere: an index out of range, a sum that overflows. The app itself is lost with
+/// the step that failed, so such a host takes a backup before each `handle` and `catch_up`, and goes on
+/// with `restore` if one of them does not come back.
+///
+///     let safe = a.backup()
+///     … a.handle(…) …          // The platform says that this failed, and why.
+///     a = safe.restore(why)
+///     …                         // Removes every view: the app starts with an empty window.
+///     … a.catch_up(…) …        // Tells the app, and draws it.
+///
+/// It is a copy of the whole state each time, which an app with much of it may not want. What components
+/// remember by themselves, such as an open list, starts anew.
+pub struct Backup<S, Msg> {
+    priv state: S
+    priv later: Vec<Later<Msg>>
+    priv around: Around
+    priv locale: str
+    priv end: End
+    priv ready: bool
+    /// How often the app was brought back since something that the user did went well. A host that sees this
+    /// go up should give up: the app fails wherever it starts.
+    pub failures: u32
+}
+
+/// What it takes to go on from here: see `Backup`.
+pub fn Session.backup<S: std.Clone, Msg: Storable + std.Clone>(a: Session<S, Msg>) -> Backup<S, Msg> {
+    Backup {
+        state: a.state.clone(), later: a.later.clone(), around: a.scene.mem.around.clone(), locale: a.scene.mem.locale.clone(), end: a.end.clone(),
+        ready: a.ready, failures: a.failures,
+    }
+}
+
+/// The app as it was, with an empty window. The next `catch_up` tells it `why` (see `View.on_failure`) and
+/// draws it.
+pub fn Backup.restore<S, Msg>(move b: Backup<S, Msg>, why: str) -> Session<S, Msg> {
+    let Backup { state, later, around, locale, end, ready, failures } = move b
+    let a: Session<S, Msg> = Session.new(move state, around.given)
+    a.later = move later
+    a.later.retain { l => l.gone == 0 }
+    a.scene.mem.around = move around
+    a.scene.mem.locale = move locale
+    a.scene.mem.started = true
+    a.ready = ready
+    a.end = move end
+    a.end.next = .Some(.Failed(why.clone()))
+    a.failures = failures + 1
+    move a
+}

@@ -7,6 +7,7 @@
  *   start    what is put right before GTK starts
  * checks/host.sh builds this with the sanitizers and runs all of them. */
 #include "drive.h"
+#include <X11/XF86keysym.h>
 
 static BnView *view(uint64_t id) { return bn_find(id); }
 
@@ -337,6 +338,8 @@ static void beside_a_field(void) {
     expect("2 ring, 2 blur", "a list is an empty place as well");
     point_at(2, 20, 15); click(1); point_at(4, 20, 15); click(1);
     expect("2 ring, 2 blur, 4 press 1", "and a button that takes the focus has it");
+    type(XF86XK_Back, 0);
+    expect("4 key GoBack", "the key that goes back is one for the app");
     begin(); remove_it(1); remove_it(7); end();
     drain(0);
 }

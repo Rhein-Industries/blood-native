@@ -293,16 +293,24 @@ static GtkEventController *make_drop(BnView *v) {
     return GTK_EVENT_CONTROLLER(t);
 }
 
-static void on_press_action(GSimpleAction *a, GVariant *p, gpointer data) { (void)a, (void)p; bn_press(data); }
+static void on_press_action(GSimpleAction *a, GVariant *p, gpointer data) {
+    (void)a, (void)p;
+    BnView *v = data;
+    if (v->kind != BN_KIND_CONTROL) bn_press(v);
+    else if (v->inner && bn_is_reached(v)) gtk_widget_activate(v->inner);
+}
 
-/* A screen reader presses a view through an action of its widget. GTK's own widgets have one. */
-static void offer_press(BnView *v, gboolean on) {
+/* A screen reader presses a view through an action of its widget. GTK's buttons and switches have
+ * one, but not its checkboxes. */
+void bn_offer_press(BnView *v) {
+    gboolean box = v->kind == BN_KIND_CONTROL && GTK_IS_CHECK_BUTTON(v->inner);
+    gboolean on = !(v->wants & BN_DISABLED) && (box || (v->kind != BN_KIND_CONTROL && v->wants & BN_WANTS_PRESS && !v->links));
     if (on && !v->press) {
         GSimpleActionGroup *group = g_simple_action_group_new();
         v->press = g_simple_action_new("press", NULL);
         g_signal_connect_object(v->press, "activate", G_CALLBACK(on_press_action), v, 0);
         g_action_map_add_action(G_ACTION_MAP(group), G_ACTION(v->press));
-        gtk_widget_insert_action_group(GTK_WIDGET(v), "view", G_ACTION_GROUP(group));
+        gtk_widget_insert_action_group(box ? v->inner : GTK_WIDGET(v), "view", G_ACTION_GROUP(group));
         g_object_unref(v->press);
         g_object_unref(group);
     }
@@ -328,7 +336,7 @@ void bn_view_wants(BnView *v, uint32_t wants) {
     attach(v, &v->motion, linked || (wants & (BN_WANTS_HOVER | BN_WANTS_POINTER)) != 0, make_motion);
     attach(v, &v->wheel, (wants & BN_WANTS_WHEEL) != 0, make_wheel);
     attach(v, &v->drop, (wants & BN_WANTS_DROP) != 0, make_drop);
-    offer_press(v, (told & BN_WANTS_PRESS) && !own && !linked);
+    bn_offer_press(v);
     gtk_widget_set_can_target(GTK_WIDGET(v), !v->look.inert && !(wants & BN_NO_POINTER));
 }
 
@@ -556,10 +564,10 @@ void bn_input_open(void) {
     GtkEventController *k = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(k, GTK_PHASE_CAPTURE);
     g_signal_connect(k, "key-pressed", G_CALLBACK(on_key_first), NULL);
+    g_signal_connect(k, "key-released", G_CALLBACK(on_key_up), NULL);
     gtk_widget_add_controller(bn_window, k);
     k = gtk_event_controller_key_new();
     g_signal_connect(k, "key-pressed", G_CALLBACK(on_key_last), NULL);
-    g_signal_connect(k, "key-released", G_CALLBACK(on_key_up), NULL);
     gtk_widget_add_controller(bn_window, k);
     GtkGesture *g = gtk_gesture_click_new();
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g), 0);

@@ -30,6 +30,7 @@ static void release_inner(BnView *v) {
     }
     if (v->inner) g_signal_handlers_disconnect_by_data(v->inner, v);
     v->edit = NULL;
+    if (v->kind == BN_KIND_CONTROL) v->press = NULL; /* it went with the widget */
     v->composing = FALSE;
     g_clear_pointer(&v->held, g_free);
 }
@@ -344,6 +345,7 @@ static void set_control(BnView *v, BnIn *in) {
         if (c.kind == BN_CHECKBOX) g_signal_connect(w, "toggled", G_CALLBACK(on_check), v);
         if (c.kind == BN_SWITCH) g_signal_connect(w, "notify::active", G_CALLBACK(on_switch), v);
         if (c.kind == BN_SLIDER) g_signal_connect(w, "value-changed", G_CALLBACK(on_slide), v);
+        bn_offer_press(v);
         bn_view_speak(v);
     }
     char *label = bn_dup(c.label);

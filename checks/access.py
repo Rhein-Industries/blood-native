@@ -75,8 +75,10 @@ def find(app, kind, name=None, wait=3.0):
 
 def act(node):
     """What a screen reader does to press something."""
-    names = [node.get_action_name(i) for i in range(node.get_n_actions())]
-    return bool(names) and node.do_action(0)
+    if node.get_n_actions() == 0:
+        check(f"{describe(node)} can be pressed", False, "no action")
+        return False
+    return node.do_action(0)
 
 
 def tree(app):
@@ -114,7 +116,7 @@ def screen_reader(app):
     check("a press on the button reaches the app, which adds a checkbox with a name", box is not None)
     if box is None:
         return
-    check("the field is empty again", field.get_character_count() == 0, field.get_character_count())
+    check("the field is empty again", text_of(field) == "", text_of(field))
     check("a new task is not checked", "CHECKED" not in states(box), states(box))
     act(box)
     settle(300)
@@ -153,7 +155,7 @@ def at_middle(window, node):
 
 
 def text_of(field):
-    return field.get_text(0, field.get_character_count())
+    return Atspi.Text.get_text(field, 0, Atspi.Text.get_character_count(field))
 
 
 def keys_and_pointer(app):

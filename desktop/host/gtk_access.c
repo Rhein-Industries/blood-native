@@ -131,7 +131,9 @@ void bn_read_out(guint64 since) {
         last = in;
         GString *all = g_string_new(NULL);
         collect(GTK_WIDGET(in), all);
-        if (all->len) gtk_accessible_announce(GTK_ACCESSIBLE(in), all->str, in->role == BN_ROLE_ALERT ? GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH : GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+        /* GTK drops without a word what a view announces that no screen reader has looked at yet. It
+         * always knows the window. */
+        if (all->len) gtk_accessible_announce(GTK_ACCESSIBLE(bn_window), all->str, in->role == BN_ROLE_ALERT ? GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH : GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
         g_string_free(all, TRUE);
     }
     if (changed) g_ptr_array_set_size(changed, 0);

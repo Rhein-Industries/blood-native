@@ -97,6 +97,7 @@ void bn_command_focus(BnView *v);
 void bn_update_reach(void);
 gboolean bn_is_reached(BnView *v);
 gboolean bn_press(BnView *v);
+void bn_offer_press(BnView *v);
 gboolean bn_press_link(BnView *v, const char *url);
 void bn_key(const char *name, uint32_t mods);
 void bn_set_hovered(BnView *v, gboolean on);

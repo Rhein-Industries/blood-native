@@ -56,10 +56,12 @@ static uint32_t end(void) { u8(BN_OP_END); return send(out->len); }
 static uint32_t roll(uint32_t n) { return (uint32_t)g_rand_int_range(dice, 0, (gint32)n); }
 static gboolean one_in(uint32_t n) { return roll(n) == 0; }
 
+static gboolean quick; /* leaves out what takes long to draw */
+
 /* Mostly sizes that occur, now and then ones that do not. */
 static float number(void) {
     static const float odd[] = {0, -1, 0.5f, 1e6f, -1e6f, 1e30f, -1e30f, 1e-30f, NAN, INFINITY, -INFINITY};
-    return one_in(20) ? odd[roll(G_N_ELEMENTS(odd))] : (float)g_rand_double_range(dice, 0, 300);
+    return !quick && one_in(20) ? odd[roll(G_N_ELEMENTS(odd))] : (float)g_rand_double_range(dice, 0, 300);
 }
 static const char *words(void) {
     static const char *const all[] = {"", "x", "Hello", "several words that need more than one line", "Gr\xc3\xbc\xc3\x9f\x65", "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d", "a\nb\nc", "\xf0\x9f\x98\x80", "broken \xff\xc3 bytes", "<b>&amp;</b>", "\"; } * { color: red"};
@@ -82,13 +84,13 @@ static void stops(void) {
 static void look(void) {
     uint32_t f = g_rand_int(dice) & 0x3fff;
     if (!one_in(6)) f &= ~2048u; /* mostly to be seen */
-    if (!one_in(8)) f &= ~512u; /* a blur takes long to draw */
+    if (quick || !one_in(8)) f &= ~512u; /* a blur takes long to draw */
     u32(f);
     if (f & 1) u32(g_rand_int(dice));
     if (f & 2) { uint32_t n = roll(3); u16((uint16_t)n); while (n--) { u8((uint8_t)roll(4)); f32(number()); f32(0.5f); f32(number()); u8((uint8_t)roll(2)); stops(); } }
     if (f & 4) for (int i = 0; i < 4; i++) f32(number());
     if (f & 8) { u8((uint8_t)roll(5)); for (int i = 0; i < 4; i++) f32((float)roll(9)); for (int i = 0; i < 4; i++) u32(g_rand_int(dice)); }
-    if (f & 16) { uint32_t n = roll(4); u16((uint16_t)n); while (n--) { for (int i = 0; i < 4; i++) f32(one_in(50) ? number() : (float)roll(12)); u32(g_rand_int(dice)); u8((uint8_t)roll(2)); } }
+    if (f & 16) { uint32_t n = roll(4); u16((uint16_t)n); while (n--) { for (int i = 0; i < 4; i++) f32(!quick && one_in(50) ? number() : (float)roll(12)); u32(g_rand_int(dice)); u8((uint8_t)roll(2)); } }
     if (f & 32) { u8((uint8_t)roll(4)); f32((float)roll(4)); f32((float)roll(4)); u32(g_rand_int(dice)); }
     if (f & 64) f32(one_in(9) ? number() : 0.5f);
     if (f & 256) { for (int i = 0; i < 9; i++) f32(i == 2 || i == 3 ? (float)roll(3) : number()); }
@@ -528,6 +530,7 @@ static long resident(void) {
 
 static void many_updates(uint32_t updates) {
     long at[5];
+    quick = TRUE;
     for (uint32_t i = 0; i < updates; i++) {
         g_rand_set_seed(dice, i % 200);
         begin();
@@ -551,6 +554,184 @@ static void many_updates(uint32_t updates) {
     }
     fprintf(stderr, "      resident memory in KiB after each fifth of %u updates: %ld %ld %ld %ld %ld\n", updates, at[0], at[1], at[2], at[3], at[4]);
     check(at[4] - at[1] < at[1] / 20, "memory levels off");
+}
+
+/* ---- drawings ---- */
+
+enum { SIDE = 40 };
+static cairo_surface_t *paper;
+static uint32_t steps;
+
+static void op(uint8_t code) { u8(code); steps++; }
+static void begin_drawing(void) { g_byte_array_set_size(out, 0); steps = 0; u32(0); }
+
+/* Paints what `out` holds on new paper. The bytes have to be read to their end, not less nor more. */
+static gboolean painted(void) {
+    if (paper) cairo_surface_destroy(paper);
+    paper = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, SIDE, SIDE);
+    cairo_t *cr = cairo_create(paper);
+    BnIn in = {out->data, out->data + out->len, 0};
+    bn_canvas_paint(cr, &in, bn_pango(), (GdkRGBA){0, 0, 0, 1});
+    gboolean fine = !in.bad && in.p == in.end && cairo_status(cr) == CAIRO_STATUS_SUCCESS;
+    if (!fine) fprintf(stderr, "      bad %d, %td bytes left, %s\n", in.bad, in.end - in.p, cairo_status_to_string(cairo_status(cr)));
+    cairo_destroy(cr);
+    cairo_surface_flush(paper);
+    return fine;
+}
+
+static gboolean draw_it(void) { memcpy(out->data, &steps, 4); return painted(); }
+
+/* Red, green, blue and alpha, as the wire has them. The colors are already dimmed by the alpha. */
+static uint32_t at(int x, int y) {
+    uint32_t c;
+    memcpy(&c, cairo_image_surface_get_data(paper) + y * cairo_image_surface_get_stride(paper) + x * 4, 4);
+    return c << 8 | c >> 24;
+}
+
+static gboolean about(uint32_t c, uint32_t want) {
+    for (int i = 0; i < 32; i += 8) if (abs((int)(c >> i & 255) - (int)(want >> i & 255)) > 2) return FALSE;
+    return TRUE;
+}
+
+static void points(uint8_t code, int n, const float *x) { op(code); for (int i = 0; i < n; i++) f32(x[i]); }
+#define P(code, ...) points(code, sizeof((float[]){__VA_ARGS__}) / 4, (float[]){__VA_ARGS__})
+static void fill_with(uint32_t c) { op(14); u8(0); u32(c); }
+static void stroke_with(uint32_t c, float width) { op(15); u8(0); u32(c); P(16, width); }
+static void fill(uint8_t rule) { op(8); u8(rule); }
+
+static const uint32_t RED = 0xff0000ff, BLUE = 0x0000ffff;
+
+static void lines(void) {
+    begin_drawing();
+    stroke_with(RED, 4);
+    op(7); P(40, 8, 20); P(41, 32, 20); op(9);
+    check(draw_it() && at(20, 19) == RED && at(20, 23) == 0 && at(6, 20) == 0, "a line has its color, width and ends");
+    begin_drawing();
+    stroke_with(RED, 6);
+    op(17); u8(1); op(18); u8(1);
+    op(7); P(40, 8, 20); P(41, 32, 20); op(9);
+    check(draw_it() && at(6, 20) == RED && at(3, 20) == 0, "round ends");
+    begin_drawing();
+    stroke_with(RED, 4);
+    op(20); f32(0); u16(2); f32(8); f32(6);
+    op(7); P(40, 4, 20); P(41, 36, 20); op(9);
+    check(draw_it() && at(8, 20) == RED && at(15, 20) == 0 && at(22, 20) == RED && at(29, 20) == 0, "dashes");
+}
+
+static void fills(void) {
+    begin_drawing();
+    P(21, 0.5f); fill_with(RED); P(11, 5, 5, 20, 20);
+    P(21, 1); fill_with(BLUE); P(11, 28, 28, 8, 8);
+    check(draw_it() && about(at(10, 10), 0x80000080) && at(30, 30) == BLUE && at(26, 26) == 0, "a faint area, and none after it");
+    begin_drawing();
+    fill_with(RED); P(11, 0, 0, 40, 40);
+    op(22); u8(6); P(21, 0.5f); P(11, 0, 0, 20, 40);
+    check(draw_it() && about(at(10, 10), 0x80000080) && at(30, 10) == RED, "a faint eraser takes away half");
+    begin_drawing();
+    fill_with(RED); P(11, 0, 0, 40, 40); P(13, 10, 10, 10, 10);
+    check(draw_it() && at(15, 15) == 0 && at(5, 5) == RED, "clearing");
+    for (uint8_t rule = 0; rule < 2; rule++) {
+        begin_drawing();
+        fill_with(RED);
+        op(7); P(47, 5, 5, 30, 30); P(47, 15, 15, 10, 10); fill(rule);
+        check(draw_it() && at(8, 8) == RED && at(20, 20) == (rule ? 0 : RED), rule ? "an area with a hole" : "an area in an area");
+    }
+    begin_drawing();
+    op(14); u8(1); f32(0); f32(0); f32(40); f32(0); u16(2); u32(RED); f32(0); u32(BLUE); f32(1);
+    P(11, 0, 0, 40, 40);
+    check(draw_it() && at(1, 20) >> 24 > 230 && (at(38, 20) >> 8 & 255) > 230 && about(at(19, 20), 0x82007dff), "from one color to the other");
+    begin_drawing();
+    op(23); f32(10); f32(10); f32(0); u32(0x00000080);
+    fill_with(RED); P(11, 5, 5, 15, 15);
+    check(draw_it() && at(10, 10) == RED && about(at(25, 25), 0x80) && at(35, 35) == 0, "a shadow");
+}
+
+static void shapes(void) {
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(44, 20, 20, 15, 0, 20); u8(0); fill(0);
+    check(draw_it() && at(20, 20) == RED && at(20, 6) == RED && at(8, 8) == 0, "more than a turn is a circle");
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(44, 20, 20, 15, 0, (float)G_PI); u8(1); fill(0);
+    check(draw_it() && at(20, 10) == RED && at(20, 30) == 0, "half a circle, against the clock");
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(46, 20, 20, 18, 6, (float)G_PI / 2, 0, 7); u8(0); fill(0);
+    check(draw_it() && at(20, 5) == RED && at(5, 20) == 0, "a turned ellipse");
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(48, 0, 0, 40, 40, 20, 0, 0, 0); fill(0);
+    check(draw_it() && at(2, 2) == 0 && at(37, 2) == RED && at(37, 37) == RED, "one round corner");
+    begin_drawing();
+    stroke_with(RED, 4);
+    op(7); P(40, 0, 4); P(45, 36, 4, 36, 40, 20); P(41, 36, 40); op(9);
+    check(draw_it() && at(8, 4) == RED && at(30, 10) == RED && at(36, 4) == 0 && at(36, 34) == RED, "a line around a corner");
+    begin_drawing();
+    stroke_with(RED, 3);
+    op(7); P(40, 2, 2); P(42, 38, 2, 38, 38); op(9);
+    op(7); P(40, 2, 38); P(43, 2, 38, 2, 38, 18, 22); op(49); op(9);
+    check(draw_it() && at(29, 11) == RED && at(20, 20) == 0 && at(10, 30) == RED, "curves");
+}
+
+static void states(void) {
+    begin_drawing();
+    fill_with(RED);
+    op(1); fill_with(BLUE); P(3, 20, 0); P(4, 2, 2); P(11, 0, 0, 5, 5); op(2);
+    P(11, 0, 30, 5, 5);
+    check(draw_it() && at(29, 9) == BLUE && at(31, 9) == 0 && at(2, 32) == RED && at(2, 2) == 0, "what was saved comes back");
+    begin_drawing();
+    fill_with(RED);
+    P(6, 0, 1, -1, 0, 40, 0); P(11, 0, 0, 10, 20);
+    check(draw_it() && at(30, 5) == RED && at(5, 5) == 0 && at(30, 15) == 0, "a matrix");
+    begin_drawing();
+    fill_with(RED);
+    op(1); op(7); P(47, 0, 0, 20, 40); op(10); u8(0); P(11, 0, 0, 40, 20); op(2);
+    P(11, 30, 30, 5, 5);
+    check(draw_it() && at(10, 10) == RED && at(30, 10) == 0 && at(32, 32) == RED, "a clip ends with what was saved");
+    /* What draws at once leaves the path that is being made alone. */
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(47, 0, 0, 10, 10);
+    P(11, 30, 0, 5, 5);
+    P(27, 0, 0, 1, 1, 15, 15, 10, 10); str(DOT);
+    op(26); f32(0); f32(30); f32(0); u8(0); str("i");
+    fill_with(BLUE); fill(0);
+    check(draw_it() && at(5, 5) == BLUE && at(32, 2) == RED && at(20, 20) != 0 && at(20, 20) != BLUE && at(12, 12) == 0, "a picture in the middle of a path");
+}
+
+static void writing(void) {
+    int left = 0, right = 0;
+    begin_drawing();
+    op(24); u32(RED); f32(14); u16(700); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
+    fill_with(RED);
+    op(25); u8(2); u8(1);
+    op(26); f32(20); f32(5); f32(0); u8(0); str("mm");
+    gboolean fine = draw_it();
+    for (int y = 0; y < SIDE; y++) for (int x = 0; x < SIDE; x++) if (at(x, y) & 255) { if (x < 20) left++; else right++; }
+    check(fine && left > 30 && right < 5, "a text ends where it should");
+}
+
+static void drawings(void) {
+    lines();
+    fills();
+    shapes();
+    states();
+    writing();
+    int misread = 0;
+    for (int i = 0; i < 3000; i++) {
+        g_byte_array_set_size(out, 0);
+        drawing();
+        double from = bn_now();
+        if (!painted()) misread++;
+        if (bn_now() - from > 300) {
+            fprintf(stderr, "      drawing %d took %.0f ms\n", i, bn_now() - from);
+            if (g_getenv("BN_SHOW") && !g_file_test(g_getenv("BN_SHOW"), G_FILE_TEST_EXISTS)) g_file_set_contents(g_getenv("BN_SHOW"), (const char *)out->data, out->len, NULL);
+        }
+    }
+    check(misread == 0, "3000 random drawings are read to their end");
+    cairo_surface_destroy(paper);
+    paper = NULL;
 }
 
 /* ---- speed ---- */
@@ -623,10 +804,13 @@ int main(int argc, char **argv) {
         typing_ahead(TRUE);
         modal();
         ends();
+        drawings();
         extremes();
         cut_short();
         broken_bytes(100 * seeds);
         random_updates(seeds, 60);
+    } else if (!strcmp(mode, "drawings")) {
+        drawings();
     } else if (!strcmp(mode, "speed")) {
         speed();
     } else if (!strcmp(mode, "extremes")) {

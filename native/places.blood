@@ -14,15 +14,16 @@ namespace native
 /// One question that drawing asked: the caret before a byte of a text, or what a point in it means.
 @derive(Copy, Eq) priv enum Ask { Caret(u64), Point(layout.Point) }
 @derive(Copy, Eq) priv enum Found { Caret(layout.Rect), Point(TextPoint) }
-@derive(Copy) priv struct Question { id: u64, ask: Ask, found: Option<Found> = .None }
+/// `text` stands for the text and the width of its box that `found` is about.
+@derive(Copy) priv struct Question { id: u64, ask: Ask, found: Option<Found> = .None, text: u64 = 0 }
 
 /// Asked from drawing: what the last update found, and the question again for the next one.
 priv fn Memory.look_up(mut m: Memory, id: u64, ask: Ask) -> Option<Found> {
     for q in m.questions { if q.id == id && q.ask == ask { return q.found } }
-    let found: Option<Found> = .None
-    for q in m.answers { if q.id == id && q.ask == ask { found = q.found } }
-    m.questions.push(Question { id, ask, found })
-    found
+    let known = Question { id, ask }
+    for q in m.answers { if q.id == id && q.ask == ask { known = q } }
+    m.questions.push(known)
+    known.found
 }
 
 pub fn Memory.point_in(mut m: Memory, id: u64, at: layout.Point) -> Option<TextPoint> {
@@ -33,7 +34,7 @@ pub fn Memory.caret_at(mut m: Memory, id: u64, byte: u64) -> Option<layout.Rect>
 }
 
 /// Finds what drawing asked about texts, in the tree that stands. Tells whether anything is another
-/// answer than drawing got.
+/// answer than drawing got. What was found stays true while the text and the width of its box do.
 fn Scene.answer(mut s: Scene) -> bool needs { Gauge } {
     let questions = std.mem.take(mut s.mem.questions)
     let news = false
@@ -44,7 +45,10 @@ fn Scene.answer(mut s: Scene) -> bool needs { Gauge } {
                 let n = s.nodes[i]
                 let x = n.border.left + n.pad.left
                 let y = n.border.top + n.pad.top
-                let ruler = Ruler.new(t, n.frame.w - x - n.border.right - n.pad.right)
+                let ruler = Ruler.new(s.nodes[i].content, t, n.frame.w - x - n.border.right - n.pad.right, s.sizes)
+                let key = mix(mix(ruler.key, x.to_bits()), y.to_bits())
+                if q.text == key && q.found is .Some(_) { continue }
+                q.text = key
                 Option<Found>.Some(match q.ask {
                     .Point(at) => .Point(ruler.point(layout.Point { x: at.x - x, y: at.y - y }))
                     .Caret(byte) => {
@@ -62,17 +66,18 @@ fn Scene.answer(mut s: Scene) -> bool needs { Gauge } {
     news
 }
 
-/// A text in a box of a width, to be measured in parts.
-priv struct Ruler { text: view Text, all: str, width: f64, rtl: bool }
+/// A text in a box of a width, to be measured in parts. `key` stands for both.
+priv struct Ruler { text: view Text, all: str, width: f64, rtl: bool, key: u64, sizes: view Sizes }
 
 /// A line of it: the bytes, and from where to where it reaches down the box.
 @derive(Copy) priv struct Line { from: u64, to: u64, top: f64, bottom: f64 }
 
-priv fn Ruler.new(text: view Text, width: f64) -> Ruler {
+priv fn Ruler.new(content: view Content, text: view Text, width: f64, sizes: view Sizes) -> Ruler {
     let all = ""
     for span in text.spans { all.push(span.text) }
     let rtl = runs_left(all)
-    Ruler { text, all: move all, width, rtl }
+    let key = mix(std.hash.wyhash(encode_content(content).view_of(), 0), width.to_bits())
+    Ruler { text, all: move all, width, rtl, key, sizes }
 }
 
 /// Whether the first letter with a direction is one of a script written from right to left.
@@ -85,8 +90,20 @@ priv fn runs_left(text: str) -> bool {
     false
 }
 
-/// The size of the bytes `from..to`, broken into lines at the width of the box or kept on one.
+/// The size of the bytes `from..to`, broken into lines at the width of the box or kept on one, with
+/// `more` behind them. Remembered with the sizes of whole texts: a pointer that moves over a text
+/// and the questions about the ends of a selection come back to the same parts.
 priv fn Ruler.size(r: Ruler, from: u64, to: u64, broken: bool, more: str = "") -> layout.LeafSize needs { Gauge } {
+    let key = mix(mix(mix(r.key, from), to), std.hash.wyhash(more, if broken { 1 } else { 2 }))
+    let slot = key % SLOTS
+    let had = r.sizes.slots[slot].get()
+    if had.key == key { return had.size }
+    let size = r.measure(from, to, broken, more)
+    r.sizes.slots[slot].set(Slot { key, size })
+    size
+}
+
+priv fn Ruler.measure(r: Ruler, from: u64, to: u64, broken: bool, more: str) -> layout.LeafSize needs { Gauge } {
     let part = Text { align: r.text.align, wrap: broken }
     let at: u64 = 0
     for span in r.text.spans {

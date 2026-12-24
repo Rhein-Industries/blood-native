@@ -119,9 +119,22 @@ priv fn Cx.take_back<Msg, Own>(mut cx: Cx<Msg>, move part: Cx<Own>, wrap: (move 
 
 /// Has the component at a path of keys do something that is its own business, such as
 /// `cx.call(["country"], "open")`. Which names it knows, and what `value` means for each, is in its
-/// documentation. It happens within the same update. Nothing happens if there is no such node.
+/// documentation. It happens within the same update, or right after it for a component that the update
+/// brings, such as one in a page that opens with it. Nothing happens if there is no such node then either.
 pub fn Cx.call<Msg>(mut cx: Cx<Msg>, path: [str], name: str, value: str = "") {
     cx.calls.push(Event { id: id_in(cx.at, path), input: .Call { name: name.clone(), value: value.clone() } })
+}
+
+/// Passes on the calls that came before their nodes. Returns whether there are any whose node is there now.
+fn Scene.take_early(mut s: Scene) -> bool {
+    let all = std.mem.take(mut s.mem.early)
+    let any = false
+    for event in move all {
+        if s.find(event.id).is_none() { continue }
+        s.mem.passed.push(move event)
+        any = true
+    }
+    any
 }
 
 /// The `value` of a `Cx.call` of `name` that is on its way to the node `id`.
@@ -140,7 +153,8 @@ pub fn View.called<Msg>(mut v: View<Msg>, id: u64, name: str) -> Option<str> {
 /// filled, at any depth, until the container ends: a density, a unit, the item that a row is about. What is
 /// further in may set another value for its part. Read it with `handed` or one of its short forms.
 ///
-/// Colors go down with `use_colors`, text styles with the style of a container.
+/// A value of a type of the app's own goes down with `hand_down_own`, colors with `use_colors`, text styles with
+/// the style of a container.
 pub fn View.hand_down<Msg>(mut v: View<Msg>, name: str, move value: Local) { v.handed.push(Handed { name: name.clone(), value: move value }) }
 
 /// The value that the containers around hand down as `name`.
@@ -162,6 +176,14 @@ pub fn View.handed_number<Msg>(v: View<Msg>, name: str, otherwise: f64 = 0.0) ->
 /// `handed` for a text; empty if there is none.
 pub fn View.handed_text<Msg>(v: View<Msg>, name: str) -> str { match v.handed(name) { .Some(.Text(t)) => t.clone(), _ => "" } }
 
+/// `hand_down` for a value of a type of the app's own, written down as for `keep_own`:
+/// `v.hand_down_own("row", Row { index: i, last: i + 1 == n })`.
+pub fn View.hand_down_own<T: bind.Pack, Msg>(mut v: View<Msg>, name: str, value: T) { v.hand_down(name, .Own(own_of(value))) }
+
+/// The value that the containers around hand down as `name` with `hand_down_own`, or `otherwise` if there is
+/// none that can be read as one of this type.
+pub fn View.handed_own<T: bind.Pack, Msg>(v: View<Msg>, name: str, move otherwise: T) -> T { read_own(v.handed(name), move otherwise) }
+
 priv struct Handed { name: str, value: Local }
 
 /// What is put back when a container ends.
@@ -180,34 +202,69 @@ pub fn View.children<Msg>(v: View<Msg>) -> Vec<u64> {
 ///
 ///     body(mut v)
 ///     let all = v.children()
-///     for i in 0..all.len() { let _ = v.wrap(all[i], "cell-$i", look(i, all.len())) }
+///     if !all.is_empty() { let _ = v.wrap(all[all.len() - 1], "last", look) }
 ///
-/// The node keeps its id. Returns the id of the new container, or `.None` if the node is not there.
+/// The node keeps its id. Returns the id of the new container, or `.None` if the node is not there. What is
+/// declared behind the node has to make room each time, so for many of them there is `wrap_each`.
 pub fn View.wrap<Msg>(mut v: View<Msg>, id: u64, key: str, move s: style.Style, move access: Access = Access {}) -> Option<u64> {
     let up = v.open[v.open.len() - 1]
     let .Some(at) = v.index.lookup(id) else { return .None }
     if at <= up || v.nodes[at].up != up || v.nodes[at].parent == 0 { return .None }
     let around = v.add(key, .View, move s, .None, 0, move access)
     let .Some(made) = v.nodes.try_pop() else { return .None }
-    let waiting: Option<Node> = .Some(move made)
-    let all = std.mem.take(mut v.nodes)
-    v.nodes = Vec.with_capacity(all.len() + 1)
-    for n in move all {
+    v.put_around([at], [move made])
+    .Some(around)
+}
+
+/// `wrap` for all `children` at once. `look` gives the style of each new container and what assistive
+/// technologies are told of it, from the place of the child, `0` for the first, and how many there are:
+///
+///     body(mut v)
+///     let _ = v.wrap_each("cell") { i, n => (cell_look(i + 1 == n), native.Access { role: .Cell, position: (i + 1).to_u32() }) }
+///
+/// A container belongs to its child, and stays with it when others come and go. Returns their ids, first to last.
+pub fn View.wrap_each<Msg>(mut v: View<Msg>, key: str, look: (u64, u64) -> (style.Style, Access)) -> Vec<u64> {
+    let up = v.open[v.open.len() - 1]
+    let places = [i for i in up + 1..v.nodes.len() if v.nodes[i].up == up && v.nodes[i].parent != 0]
+    let ids: Vec<u64> = Vec.with_capacity(places.len())
+    let made: Vec<Node> = Vec.with_capacity(places.len())
+    for i in 0..places.len() {
+        let (s, access) = look(i, places.len())
+        ids.push(v.add("$key ${v.nodes[places[i]].id}", .View, move s, .None, 0, move access))
+        if v.nodes.try_pop() is .Some(n) { made.push(move n) }
+    }
+    v.put_around(places, move made)
+    move ids
+}
+
+/// Puts each of the containers in `made` around the node at the same place of `places`, which go up.
+priv fn View.put_around<Msg>(mut v: View<Msg>, places: Vec<u64>, move made: Vec<Node>) {
+    if places.is_empty() { return }
+    let first = places[0]
+    let behind: Vec<Node> = Vec.with_capacity(v.nodes.len() - first)
+    while v.nodes.len() > first { if v.nodes.try_pop() is .Some(n) { behind.push(move n) } }
+    behind.reverse()
+    made.reverse()
+    // Where each of those went.
+    let to: Vec<u64> = Vec.with_capacity(behind.len())
+    let next: u64 = 0
+    for n in move behind {
         let node = move n
-        if node.id == id {
-            if std.mem.replace(mut waiting, .None) is .Some(w) {
-                v.index.insert(around, at)
-                v.nodes.push(w)
+        if node.up >= first { node.up = to[node.up - first] }
+        if next < places.len() && places[next] == first + to.len() {
+            next += 1
+            if made.try_pop() is .Some(w) {
+                node.up = v.nodes.len()
+                node.parent = w.id
+                node.owner = w.id
+                v.index.insert(w.id, v.nodes.len())
+                v.nodes.push(move w)
             }
-            node.up = at
-            node.parent = around
-            node.owner = around
-        } else if node.up >= at { node.up += 1 }
-        // Everything behind it moves back by one.
-        if v.nodes.len() > at { v.index.insert(node.id, v.nodes.len()) }
+        }
+        to.push(v.nodes.len())
+        v.index.insert(node.id, v.nodes.len())
         v.nodes.push(move node)
     }
-    .Some(around)
 }
 
 // ---- state of a component's own type ----
@@ -228,19 +285,25 @@ pub fn View.wrap<Msg>(mut v: View<Msg>, id: u64, key: str, move s: style.Style, 
 /// not part of the app's state, so the app can neither read nor save it. A node has one place for it, as for
 /// `keep`; `beside` gives more.
 pub fn View.keep_own<T: bind.Pack, Msg>(mut v: View<Msg>, id: u64, value: T) {
+    v.keep(id, .Own(own_of(value)))
+}
+
+priv fn own_of<T: bind.Pack>(value: T) -> Own {
     let b: buf<u8> = std.buf.new()
     value.pack(mut b)
-    v.keep(id, .Own(Own { size: std.mem.size_of<T>(), bytes: Vec { items: move b } }))
+    Own { size: std.mem.size_of<T>(), bytes: Vec { items: move b } }
 }
 
 /// The value that `keep_own` stored for the node `id`, or `otherwise` if there is none that can be read as one of
 /// this type. Read it as the type that was kept: the bytes do not say which that was.
-pub fn View.own<T: bind.Pack, Msg>(v: View<Msg>, id: u64, move otherwise: T) -> T {
-    let kept: Option<T> = match v.mem.locals.get_view(id) { .Some(.Own(o)) => if o.size == std.mem.size_of<T>() { read_own(o.bytes) } else { .None }, _ => .None }
-    match move kept { .Some(value) => move value, .None => move otherwise }
+pub fn View.own<T: bind.Pack, Msg>(v: View<Msg>, id: u64, move otherwise: T) -> T { read_own(v.mem.locals.get_view(id), move otherwise) }
+
+priv fn read_own<T: bind.Pack>(kept: Option<view Local>, move otherwise: T) -> T {
+    let value: Option<T> = match kept { .Some(.Own(o)) => if o.size == std.mem.size_of<T>() { unpacked(o.bytes) } else { .None }, _ => .None }
+    match move value { .Some(x) => move x, .None => move otherwise }
 }
 
-priv fn read_own<T: bind.Pack>(bytes: [u8]) -> Option<T> {
+priv fn unpacked<T: bind.Pack>(bytes: [u8]) -> Option<T> {
     try {
         let r = bind.reader(bytes)?
         let value: T = bind.Pack.unpack(bytes, mut r)?

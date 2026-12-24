@@ -78,12 +78,13 @@ as it was, the box goes back. That is how you turn down an edit, limit a text or
 | Call | What it does |
 |---|---|
 | `cx.focus(path)`, `cx.reveal(path)`, `cx.select(path, from, to)` | focuses, shows or selects in the node at a path of keys |
-| `cx.after(ms, msg)` | sends a message later ([Background work](background-work.md)) |
+| `cx.after(ms, msg, key)`, `cx.stop(key)` | sends a message later ([Background work](background-work.md)) |
+| `cx.call(path, name)` | has a component do something, such as open its list |
 | `cx.title(text)`, `cx.resize(w, h)`, `cx.fullscreen(on)` | the window |
 | `cx.copy_text(text)`, `cx.open_url(url)` | the clipboard, the browser |
 | `cx.quit()` | ends the app |
 
-All of them are in `native/event.blood`.
+`blood map --sig native` lists them all.
 
 ## From an event to the screen
 
@@ -136,43 +137,82 @@ Give each part of the app its own state, messages, `draw` and `on`, and hold the
 
 <!-- blood: new parts -->
 ```blood
-pub struct Profile { pub name: str = "" }
-pub enum ProfileMsg { Name(str) }
+pub struct Profile { pub name: str = "", pub saved: bool = false }
+pub enum ProfileMsg { Name(str), Save }
 
-pub fn draw_profile(p: Profile, mut v: native.View<Msg>) {
-    v.field("name", native.Field { text: p.name.clone(), hint: "Name" }, style.new()) { move t => Msg.Profile(.Name(move t)) }
+pub fn draw_profile(p: Profile, mut v: native.View<ProfileMsg>) {
+    v.field("name", native.Field { text: p.name.clone(), hint: "Name" }, style.new()) { move t => ProfileMsg.Name(move t) }
+    v.button("save", if p.saved { "Saved" } else { "Save" }, .Save)
 }
 
-pub fn on_profile(mut p: Profile, move msg: ProfileMsg) {
-    match move msg { .Name(text) => p.name = move text }
-}
-
-@derive(Copy) pub enum Page { Home, Profile }
-pub struct State { pub page: Page = .Home, pub profile: Profile = Profile {} }
-pub enum Msg { Open(Page), Profile(ProfileMsg) }
-
-pub fn draw(s: State, mut v: native.View<Msg>) {
-    v.view("page", style.new().fill().pad(16.0)) { mut v =>
-        match s.page {
-            .Home => v.button("profile", "Profile", .Open(.Profile))
-            .Profile => draw_profile(s.profile, mut v)
-        }
+pub fn on_profile(mut p: Profile, move msg: ProfileMsg, mut cx: native.Cx<ProfileMsg>) {
+    match move msg {
+        .Name(text) => { p.name = move text; p.saved = false }
+        .Save => { p.saved = true; cx.focus(["name"]) }
     }
 }
 
-pub fn on(mut s: State, move msg: Msg, mut _cx: native.Cx<Msg>) {
+pub struct State { pub profile: Profile = Profile {} }
+pub enum Msg { Profile(ProfileMsg) }
+
+pub fn draw(s: State, mut v: native.View<Msg>) {
+    v.view("page", style.new().fill().pad(16.0)) { mut v =>
+        v.part({ move m => Msg.Profile(move m) }) { mut v => draw_profile(s.profile, mut v) }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
     match move msg {
-        .Open(page) => s.page = page
-        .Profile(m) => on_profile(mut s.profile, move m)
+        .Profile(m) => cx.pass(["page"], move m, { move m => Msg.Profile(move m) }) { move m, mut cx => on_profile(mut s.profile, move m, mut cx) }
     }
 }
 ```
 
-The part's view is a `native.View<Msg>` of the whole app, and it wraps its messages: `Msg.Profile(.Name(...))`.
-`examples/gallery` holds more than fifty pages together this way.
+The part knows nothing of the app around it. `v.part` and `cx.pass` wrap its messages into one of the app's. The path given to
+`cx.pass` is that of the container the part is declared in: from there on, `cx.focus(["name"])` counts, and the part's timers
+have names of their own.
 
-Hand down what several parts need as a parameter. The theme's colors are in the view already: `v.colors()`, set
-for everything below with `v.use_colors(...)`.
+Hand down what several parts need as a parameter. What everything inside a container may ask for, such as a density, goes
+down with `v.hand_down(name, value)`. The theme's colors are in the view already: `v.colors()`, set for everything below with
+`v.use_colors(...)`.
+
+## Start, change and end
+
+These are declared in `draw` and send a message when their time has come:
+
+| Call | When it sends |
+|---|---|
+| `v.on_start(msg)` | once, before the first picture: load what the app needs |
+| `v.on_change(key, value, msg)` | when `value` is another one than in the last picture, whoever changed it |
+| `v.on_close { why => msg }` | when the user closes the window, which then stays open. Declare it only while there is something to lose, and answer with `cx.quit()` or `cx.stay()`. |
+| `v.on_quit(msg)` | when the app is about to end: the last moment to save |
+
+<!-- blood: new ending -->
+```blood
+pub struct Draft { pub text: str = "", pub saved: bool = true, pub asking: bool = false }
+pub enum DraftMsg { Text(str), Ask, Discard, Keep }
+
+pub fn draw_draft(s: Draft, mut v: native.View<DraftMsg>) {
+    if !s.saved { v.on_close { _why => DraftMsg.Ask } }
+    v.field("text", native.Field { text: s.text.clone(), multiline: true }, style.new().grow(1.0)) { move t => DraftMsg.Text(move t) }
+    if s.asking {
+        v.row("ask", style.new().gap(8.0)) { mut v =>
+            v.text("question", "Close without saving?")
+            v.button("discard", "Close", .Discard)
+            v.button("keep", "Go on writing", .Keep)
+        }
+    }
+}
+
+pub fn on_draft(mut s: Draft, move msg: DraftMsg, mut cx: native.Cx<DraftMsg>) {
+    match move msg {
+        .Text(text) => { s.text = move text; s.saved = false }
+        .Ask => s.asking = true
+        .Discard => cx.quit()
+        .Keep => { s.asking = false; cx.stay() }
+    }
+}
+```
 
 ## If you know signals
 
@@ -180,9 +220,9 @@ for everything below with `v.use_colors(...)`.
 |---|---|
 | a signal | a field of the state |
 | `computed`, a memo | a function of the state |
-| an effect | the line in `on` that changes the value |
+| an effect | the line in `on` that changes the value, or `v.on_change` |
 | a resource | a `work.Load` in the state ([Loading a value](background-work.md#loading-a-value)) |
-| a context | a parameter |
+| a context | a parameter, or `v.hand_down` |
 | an error boundary | none: a mistake such as reading past the end of a list ends the app, so expected failures belong in the state |
 | cleanup when a component goes | nothing: state kept for a node goes with the node |
 

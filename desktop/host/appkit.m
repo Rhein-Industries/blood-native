@@ -39,7 +39,17 @@ double bn_scale(void) {
     return s > 0 ? s : 1;
 }
 
-BOOL bn_is_rtl(void) { return NSApp.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft; }
+/* The way the user reads. AppKit's own answer is that of the languages the package of the app names, which
+ * for most apps are none. The user's languages stay the same as long as a program runs. */
+BOOL bn_is_rtl(void) {
+#ifdef GNUSTEP
+    return NSApp.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft;
+#else
+    static int rtl = -1;
+    if (rtl < 0) { NSString *first = NSLocale.preferredLanguages.firstObject; rtl = first && [NSLocale characterDirectionForLanguage:first] == NSLocaleLanguageDirectionRightToLeft; }
+    return rtl;
+#endif
+}
 
 BOOL bn_may_move(void) {
     return !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;

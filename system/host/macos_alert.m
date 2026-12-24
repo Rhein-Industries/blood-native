@@ -12,11 +12,13 @@
     BOOL needed;
     NSUInteger cancel; /* its button in the order of the app, or NSNotFound */
     NSArray<NSNumber *> *order; /* the app's button behind each of the box */
+    id escapes; /* hears the Escape key where the cancel button has Enter already */
 }
 @end
 
 static NSMutableArray<BNAlert *> *alone; /* those that stand for themselves, the first of them open */
 static BNAlert *open_now;
+static NSMutableArray<BNAlert *> *sheets;
 
 @implementation BNAlert
 /* While nothing is in a field that is needed only the cancel button works. */
@@ -34,6 +36,10 @@ static BNAlert *open_now;
 }
 - (void)closed:(NSModalResponse)response {
     [NSNotificationCenter.defaultCenter removeObserver:self];
+#ifndef GNUSTEP
+    if (escapes) [NSEvent removeMonitor:escapes];
+    escapes = nil;
+#endif
     NSInteger n = response - NSAlertFirstButtonReturn;
     NSMutableData *o = sys_event(BN_TELL_CHOSEN, tag);
     sys_put_u32(o, n >= 0 && n < (NSInteger)order.count ? order[(NSUInteger)n].unsignedIntValue : BN_SYS_NONE);
@@ -63,8 +69,9 @@ void sys_alert(NSString *tag, In *in) {
     BNAlert *a = [BNAlert new];
     a->tag = tag;
     a->alert = [NSAlert new];
-    a->alert.messageText = title;
-    a->alert.informativeText = text;
+    /* Without a text of its own AppKit writes "Alert". */
+    a->alert.messageText = title.length ? title : text;
+    a->alert.informativeText = title.length ? text : @"";
     a->cancel = cancel < buttons.count ? cancel : NSNotFound;
     if (sys_u8(in)) {
         NSString *content = sys_text(in), *hint = sys_text(in);
@@ -80,7 +87,7 @@ void sys_alert(NSString *tag, In *in) {
     uint32_t loses = sys_u32(in);
     /* AppKit puts the first button on the right, and three or more below each other from the top. Read
      * from left to right or from the top they stay as the app has them, but for the cancel button, which people
-     * look for on the left or at the foot. */
+     * look for on the left or at the foot. Of three or more AppKit moves the one for Enter to the top. */
     NSMutableArray<NSNumber *> *order = [NSMutableArray array];
     for (NSUInteger i = 0; i < buttons.count; i++) if (i != a->cancel) [order addObject:@(i)];
     if (buttons.count < 3) order = [[order.reverseObjectEnumerator allObjects] mutableCopy];
@@ -96,20 +103,46 @@ void sys_alert(NSString *tag, In *in) {
         (void)loses;
 #endif
     }
+#ifndef GNUSTEP
+    /* A button has only one key. The safe answer is often the one for both. */
+    if (preferred == a->cancel) {
+        __weak BNAlert *box = a;
+        NSUInteger at = [order indexOfObject:@(a->cancel)];
+        a->escapes = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
+            BNAlert *b = box;
+            if (!b || e.window != b->alert.window || ![e.charactersIgnoringModifiers isEqual:@"\033"]) return e;
+            [(NSButton *)b->alert.buttons[at] performClick:nil];
+            return nil;
+        }];
+    }
+#endif
     if (a->field) {
         [a->alert.window setInitialFirstResponder:a->field];
         [NSNotificationCenter.defaultCenter addObserver:a selector:@selector(shown:) name:NSWindowDidBecomeKeyNotification object:a->alert.window];
         [a look];
     }
     NSWindow *w = sys_sheet_window();
-    if (w) { [a->alert beginSheetModalForWindow:w completionHandler:^(NSModalResponse r) { [a closed:r]; }]; return; }
+    if (w) {
+        if (!sheets) sheets = [NSMutableArray array];
+        [sheets addObject:a];
+        [a->alert beginSheetModalForWindow:w completionHandler:^(NSModalResponse r) { if (![sheets containsObject:a]) return; [a closed:r]; [sheets removeObject:a]; }];
+        return;
+    }
     if (!alone) alone = [NSMutableArray array];
     [alone addObject:a];
     /* Not in the middle of what the app is doing, nor while a menu is open. */
     sys_calmly(^{ run_alone(); });
 }
 
+/* The program may go on without the app, and nobody is left to answer. */
 void sys_alert_stop(void) {
+    NSArray<BNAlert *> *all = [sheets copy];
+    [sheets removeAllObjects];
+#ifndef GNUSTEP
+    for (BNAlert *a in all) { NSWindow *w = a->alert.window; [w.sheetParent endSheet:w returnCode:NSModalResponseAbort]; }
+#else
+    (void)all;
+#endif
     NSUInteger open = open_now ? 1 : 0;
     if (alone.count > open) [alone removeObjectsInRange:NSMakeRange(open, alone.count - open)];
 }

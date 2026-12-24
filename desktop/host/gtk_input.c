@@ -731,6 +731,12 @@ static uint32_t mods_after(const char *name, GdkModifierType state, gboolean dow
 
 static gboolean is_plain_tab(const char *name, uint32_t mods) { return !strcmp(name, "Tab") && !(mods & ~(uint32_t)BN_SHIFT); }
 
+/* Enter with Ctrl, Alt or Super in a field of several lines, which sends a comment: the app's, as in a
+ * browser. GTK would break the line and say nothing. */
+static gboolean sends_field(BnView *v, const char *name, uint32_t mods) {
+    return GTK_IS_TEXT_VIEW(v->edit) && !strcmp(name, "Enter") && mods & (BN_CTRL | BN_ALT | BN_SUPER);
+}
+
 /* The menu key opens the menu of the nearest view that has one, at its lower corner. */
 static gboolean open_context(BnView *v) {
     while (v && !(v->wants & BN_WANTS_CONTEXT)) v = around(v);
@@ -815,7 +821,7 @@ static gboolean on_key_first(GtkEventControllerKey *k, guint key, guint code, Gd
     if (!name || (v && v->composing)) return FALSE;
     uint32_t mods = mods_after(name, state, TRUE);
     note_key(name, mods);
-    if (is_native(v) && !is_plain_tab(name, mods) && !(strcmp(name, "Backspace") == 0 && !mods && is_at_start(v))) return FALSE;
+    if (is_native(v) && !is_plain_tab(name, mods) && !(strcmp(name, "Backspace") == 0 && !mods && is_at_start(v)) && !sends_field(v, name, mods)) return FALSE;
     send_key(k, code, name, mods, TRUE, repeats);
     /* Shortcuts may also be GTK's or the desktop's. */
     return !(mods & (BN_CTRL | BN_ALT | BN_SUPER)) || g_utf8_strlen(name, -1) > 1;

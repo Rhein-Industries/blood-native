@@ -37,6 +37,7 @@ static void stops(void) {
     for (uint32_t i = 0; i < n; i++) { u32(g_rand_int(dice)); f32(one_in(8) ? number() : (float)i / 4); }
 }
 
+#include <limits.h>
 #include "looks.h"
 
 static void look(void) {
@@ -844,7 +845,11 @@ static void many_updates(uint32_t updates, gboolean drawn) {
             fprintf(stderr, "      %u updates: %ld KiB resident, %ld KiB in use (%.0f ms)\n", i + 1, at[fifth], used[fifth], bn_now());
         }
     }
-    if (drawn) check(at[4] - at[1] < at[1] / 20, "memory levels off while the views are drawn");
+    /* Cairo keeps pictures of the letters it drew, some of them megabytes large, up to a number. They come at any time
+     * and only once, while what is never given back would come with every step. */
+    long step = LONG_MAX;
+    for (int i = 2; i < 5; i++) step = MIN(step, at[i] - at[i - 1]);
+    if (drawn) check(step < at[1] / 60, "memory levels off while the views are drawn");
     else check(used[4] - used[1] < used[1] / 200, "views that come and go leave nothing behind");
 }
 

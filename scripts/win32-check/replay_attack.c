@@ -148,7 +148,7 @@ static void change_one(void) {
     case 20:
         op(BN_OP_TOUCH, id);
         for (int i = 0; i < 4; i++) putf(one_in(4) ? number() : roll(20));
-        put8(roll(16)); put8(one_in(3)); putf(one_in(3) ? 300 : 0); put8(roll(5));
+        put8(roll(one_in(2) ? 256 : 16)); put8(one_in(3)); putf(one_in(3) ? 300 : 0); put8(roll(5));
         break;
     case 21:
         if (one_in(2)) {

@@ -31,6 +31,7 @@ typedef struct {
     uint8_t ways;       /* where it goes for somebody who waits for that */
     BOOL free, at_once; /* it may scroll, and without going far first */
     BOOL given;         /* the core gave it to somebody */
+    BOOL stays;         /* it went where `raw` keeps it */
     BOOL active;        /* `press` looks pressed */
     int other;
 } Finger;
@@ -151,12 +152,25 @@ static void begins_to_scroll(Finger *f, BnView *pan, double now) {
     if (pan) bn_scroll_pull(pan, 0, 0, 0, 0);
 }
 
+static uint8_t way_of(float dx, float dy) { return fabsf(dx) > fabsf(dy) ? (dx < 0 ? BN_WAY_LEFT : BN_WAY_RIGHT) : dy < 0 ? BN_WAY_UP : BN_WAY_DOWN; }
+
+/* A view that has its fingers for itself may leave those that go one way to what scrolls around it. */
+static void may_leave(Finger *f, double now) {
+    float dx = f->x - f->from_x, dy = f->y - f->from_y;
+    if (f->given || f->stays || !f->raw || hypotf(dx, dy) < SLOP) return;
+    BnView *pan = f->raw->leaves & way_of(dx, dy) ? pannable(f->raw->parent, -dx, -dy) : NULL;
+    if (!pan || is_taken(pan)) { f->stays = TRUE; return; }
+    tell(f, BN_POINTER_CANCEL);
+    f->raw = NULL;
+    begins_to_scroll(f, pan, now);
+}
+
 static void waits(Finger *f, float was_x, float was_y, double now) {
     float dx = f->x - f->from_x, dy = f->y - f->from_y;
     if (!f->at_once && hypotf(dx, dy) < SLOP) return;
     if (f->at_once) { dx = f->x - was_x; dy = f->y - was_y; }
     if (dx == 0 && dy == 0) return;
-    uint8_t way = fabsf(dx) > fabsf(dy) ? (dx < 0 ? BN_WAY_LEFT : BN_WAY_RIGHT) : dy < 0 ? BN_WAY_UP : BN_WAY_DOWN;
+    uint8_t way = way_of(dx, dy);
     /* Whose it is will be known soon. */
     if (!f->free && f->ways & way) return;
     if (way & (BN_WAY_UP | BN_WAY_DOWN) && scrolls_field(f, -dy)) { begins_to_scroll(f, NULL, now); return; }
@@ -314,6 +328,7 @@ void bn_finger(uint32_t pointer, int phase, float x, float y, const BnHow *how) 
     if (f->state == WAITS) waits(f, was_x, was_y, now);
     else if (f->state == SCROLLS) scrolls(f, was_x, was_y, now);
     else if (f->state == ZOOMS) zooms(f);
+    else if (f->state == OWNED) may_leave(f, now);
     f->at = now;
 }
 

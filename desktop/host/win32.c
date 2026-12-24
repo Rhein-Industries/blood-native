@@ -1123,6 +1123,7 @@ static void carry_out(uint8_t op, BnIn *in) {
         if (!v || in->bad) break;
         v->shares = !t.for_good;
         v->ways = t.ways;
+        v->leaves = t.leaves;
         v->slop = t.slop;
         v->long_ms = t.long_ms;
         bn_reopeners += (t.finds == BN_FINDS_ALL) - (v->finds == BN_FINDS_ALL);

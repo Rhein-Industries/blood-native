@@ -220,6 +220,25 @@ static void swipes(void) {
     check("a finger that the system takes is cancelled where it was last", strstr(s, "cancel touch1.0=100,") != NULL && !strstr(s, "press"), "%s", s);
     begin(); op(BN_OP_SCROLL_TO, 1); putf(0); putf(0); put8(0); end();
 
+    /* A view that has them for itself, but for those that go up and down. */
+    begin(); touch_of(2, 0, (BN_WAY_UP | BN_WAY_DOWN) << 4, TRUE, 0, 0); end();
+    heard();
+    bn_finger(7, 0, 100, 100, NULL);
+    drag_by(7, 100, 100, 100, 60);
+    s = heard();
+    check("a view can leave a finger to what scrolls around it", strncmp(s, "down touch1.0=100,100 #2; ", 26) == 0 && strstr(s, "cancel touch1.0=") && bn_find(1)->at_y > 20, "%s", s);
+    Sleep(80);
+    bn_finger(7, 2, 100, 60, NULL);
+    begin(); op(BN_OP_SCROLL_TO, 1); putf(0); putf(0); put8(0); end();
+    bn_finger(7, 0, 100, 100, NULL);
+    drag_by(7, 100, 100, 50, 100);
+    drag_by(7, 50, 100, 50, 40);
+    s = heard();
+    check("one that went elsewhere first stays with it", !strstr(s, "cancel") && bn_find(1)->at_y == 0, "%s", s);
+    bn_finger(7, 2, 50, 40, NULL);
+    begin(); touch_of(2, 0, BN_WAY_LEFT | BN_WAY_RIGHT, FALSE, 0, 0); end();
+    heard();
+
     /* Two of them. */
     bn_finger(7, 0, 100, 30, NULL);
     bn_finger(9, 0, 200, 40, NULL);

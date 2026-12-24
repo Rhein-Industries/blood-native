@@ -78,6 +78,7 @@ struct BnView {
     uint8_t role;
     BOOL shares;        /* a finger on it may still press and scroll what is there */
     uint8_t ways;       /* BN_WAY_*: where a finger goes that is for the app all the same */
+    uint8_t leaves;     /* BN_WAY_*: where a finger that is the view's own goes to scroll what is around it */
     uint8_t finds;      /* BN_FINDS_* */
     BnSides slop;       /* it is found so far beyond its edges */
     float long_ms;      /* holding a finger on it so long does something else than open a menu, 0 if not */

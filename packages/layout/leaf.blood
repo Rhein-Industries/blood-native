@@ -1,6 +1,9 @@
 // Ported from Taffy (https://github.com/DioxusLabs/taffy, MIT) and nsh crates/nsh-core/src/core/text_measure.rs (Apache-2.0,
 // Copyright 2026 Longbridge), changed.
 /// Items without children: their size is what `Measure` says, or nothing but padding and border.
+///
+/// From Native Shell, not from Taffy: a text wraps in the width it is held to while its container
+/// is sized, and an image keeps its shape within its bounds.
 namespace layout
 
 /// The bounds on a leaf's border box. An aspect ratio is of the box that sizes are of: `out` is
@@ -30,11 +33,27 @@ priv fn leaf_used(b: Bounds, wanted: Known, m: Size) -> Size {
     Size { w, h: bound_h(b, h) }
 }
 
-/// The least a leaf says when both sides are known: nothing it answers would count.
+/// What is in the item. A leaf is not asked when both sides are known: its answer would not count.
 priv fn leaf_size(items: Vec<Item>, at: u64, w: Option<f64>, h: Option<f64>, room: Room) -> LeafSize needs { Measure } {
-    if !items[at].leaf { return LeafSize { w: w ?? 0.0, h: h ?? 0.0 } }
+    if !items[at].leaf { return LeafSize {} }
     if w is .Some(a) && h is .Some(b) { return LeafSize { w: a, h: b } }
     Measure.leaf(at, w, h, room.w, room.h)
+}
+
+/// The same for an item that is `replaced`: it keeps its shape. A side that is not known follows
+/// from the other one, and if neither is, a bound on one side counts for both. It stands on its
+/// bottom, whatever baseline it answers.
+priv fn picture_size(items: Vec<Item>, at: u64, w: Option<f64>, h: Option<f64>, lo: Known, hi: Known) -> LeafSize needs { Measure } {
+    // Without a known side it is asked for its size by itself, which has nothing to do with the room.
+    let m = leaf_size(items, at, w, h, Room { w: room_or(w, .MaxContent), h: room_or(h, .MaxContent) })
+    let ratio = m.w / m.h
+    if w.is_some() || h.is_some() || !(ratio > 0.0 && ratio.is_finite()) {
+        return LeafSize { w: w ?? clamp(m.w, lo.w, hi.w), h: h ?? clamp(m.h, lo.h, hi.h) }
+    }
+    let wide = clamp(m.w, lo.w, hi.w)
+    let high = clamp(wide / ratio, lo.h, hi.h)
+    if high != wide / ratio { wide = clamp(high * ratio, lo.w, hi.w) }
+    LeafSize { w: wide, h: high }
 }
 
 priv fn leaf(items: Vec<Item>, at: u64, q: Input) -> Output needs { Measure } {
@@ -42,12 +61,15 @@ priv fn leaf(items: Vec<Item>, at: u64, q: Input) -> Output needs { Measure } {
     let padding = sides(s.padding, q.parent.w)
     let border = sides(s.border, q.parent.w)
     let edges = sums(sides_plus(padding, border))
-    let b = Bounds { lo: Known {}, hi: Known {}, edges, out: left_out(s, edges), ratio: .None }
+    // What is measured is not larger than the style allows even where that does not count yet: a row
+    // as wide as its items would go past a text that is held to a width.
+    let most = own_most(s, q.parent, edges, .None)
+    let b = Bounds { lo: Known {}, hi: Known { w: if q.known.w.is_none() { most.w } else { .None }, h: if q.known.h.is_none() { most.h } else { .None } }, edges, out: left_out(s, edges), ratio: .None }
     let own = Known {}
     if q.styled {
         b.ratio = ratio_of(s)
         b.lo = own_least(s, q.parent, edges, b.ratio)
-        b.hi = own_most(s, q.parent, edges, .None)
+        b.hi = most
         own = own_size(s, q.parent, edges, .None)
     }
     let wanted = leaf_wanted(b, q.known, own)
@@ -59,17 +81,30 @@ priv fn leaf(items: Vec<Item>, at: u64, q: Input) -> Output needs { Measure } {
     if !q.place && solid && wanted.w.is_some() && wanted.h.is_some() {
         return Output { size: leaf_used(b, wanted, Size {}) }
     }
+    // The content has no less than no room, even in a box that is smaller than what is around it.
     let room = Room {
-        w: room_plus(room_clamped(room_or(wanted.w, q.room.w), b.lo.w, b.hi.w), -around.w)
-        h: room_plus(room_clamped(room_or(wanted.h, q.room.h), b.lo.h, b.hi.h), -around.h)
+        w: room_floored(room_plus(room_bounded(room_or(wanted.w, q.room.w), b.lo.w, b.hi.w), -around.w), 0.0)
+        h: room_floored(room_plus(room_bounded(room_or(wanted.h, q.room.h), b.lo.h, b.hi.h), -around.h), 0.0)
     }
-    // Placed for good, a leaf keeps a width that is settled, and says how far down it reaches.
-    let known_w = if q.place { either(q.known.w, own.w) } else { q.known.w }
-    let known_h: Option<f64> = if q.place { .None } else { q.known.h }
-    let m = leaf_size(items, at, floored(plus(known_w, -around.w), 0.0), floored(plus(known_h, -around.h), 0.0), room)
+    let picture = s.replaced && items[at].leaf
+    let m = if picture {
+        let lo = known_plus(own_least(s, q.parent, edges, .None), -edges.w, -edges.h)
+        let hi = known_plus(most, -edges.w, -edges.h)
+        let w: Option<f64> = if wanted.w.is_some() { definite(room.w) } else { .None }
+        let h: Option<f64> = if wanted.h.is_some() { definite(room.h) } else { .None }
+        picture_size(items, at, w, h, known_floored(lo, Size {}), known_floored(hi, Size {}))
+    } else if q.place {
+        // Placed for good, a leaf keeps a width that is settled, and says how far down it reaches.
+        let settled = q.known.w.is_some() || own.w.is_some()
+        leaf_size(items, at, if settled { definite(room.w) } else { .None }, .None, room)
+    } else {
+        leaf_size(items, at, floored(plus(q.known.w, -around.w), 0.0), floored(plus(q.known.h, -around.h), 0.0), room)
+    }
     let size = leaf_used(b, wanted, Size { w: m.w + around.w, h: m.h + around.h })
     let out = Output { size, through: !solid && size.h == 0.0 && m.h == 0.0 }
     if !q.place { return out }
+    // It is drawn inside its box, however large it is by itself.
+    if picture { m = LeafSize { w: small(m.w, big(size.w - around.w, 0.0)), h: small(m.h, big(size.h - around.h, 0.0)) } }
     if m.baseline > 0.0 { out.base = .Some(border.top + padding.top + m.baseline) }
     let inside = Size { w: size.w - border.left - border.right - bars.w, h: size.h - border.top - border.bottom - bars.h }
     let f = Frame { scrolls: scrolls_any(s), size: inside, from_right: s.rtl, from_bottom: false, padding }

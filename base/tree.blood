@@ -21,7 +21,8 @@ pub struct TreeOptions {
     pub guides: bool = true
     /// A folder or a file before each name. Turn them off to draw others with `tree_with`.
     pub icons: bool = true
-    /// Leaves the names to the app too, which draws them with `tree_with`.
+    /// Leaves the names to the app too, which draws them with `tree_with`: all but the one of `renaming()`,
+    /// which has a field in its place.
     pub own_names: bool = false
     /// Rows glide to their new places when a folder opens or closes.
     pub animate: bool = false
@@ -31,8 +32,11 @@ pub struct TreeOptions {
     pub indent: f64 = 16.0
     /// What shows when no item does.
     pub empty: str = ""
-    /// The look of every row, over the default one.
+    /// The look of every row, over the default one. Its place, height and inner edges stay the tree's: see
+    /// `row_height` and `indent`.
     pub row: style.Style = style.Style {}
+    /// The look of the selected rows, over that.
+    pub selected: style.Style = style.Style {}
     /// Give the tree a height, or `grow` where its parent has one: the rows scroll inside it.
     pub style: style.Style = style.Style {}
 }
@@ -43,7 +47,7 @@ pub enum TreePart {
     Head
     /// Between the mark that opens a folder and the name: an icon.
     Lead(structure.TreeRow)
-    /// Behind the name, at the end of the row: a badge, buttons.
+    /// Behind the name, at the end of the row: a badge, buttons. It keeps its size where the name gets shorter.
     Tail(structure.TreeRow)
     /// In place of the rows when there are none.
     Empty
@@ -57,7 +61,8 @@ priv const TREE_EDGE: f64 = 28.0
 /// Room around the rows, and before what is in a row.
 priv const TREE_PAD: f64 = 4.0
 priv const TREE_INSET: f64 = 6.0
-priv const TREE_MARK: f64 = 16.0
+/// What the deepest rows of a narrow tree keep for their mark, icon and name.
+priv const TREE_NAME: f64 = 100.0
 
 /// `state` is the app's, and `send` turns what the tree notices into a message, which `on` hands
 /// back to it:
@@ -78,21 +83,26 @@ pub fn tree_with<Msg>(
     let c = v.colors()
     let live = o.enabled && !state.tree.is_disabled()
     let steps: Vec<TreeStep> = []
+    let base = style.new().clip()
+    // Without a row that could show it, the ring goes around the tree.
+    if state.tree.is_empty() && v.state(key).focus_visible { base = (move base).outline(2.0, -2.0, c.ring) }
 
     let wants = native.WANTS_FOCUS | native.WANTS_KEYS | native.FOCUSABLE | native.TAB_STOP
-    let root = v.open(key, style.new().clip().with(o.style.clone()), if live { wants } else { 0 }, native.Access { role: .Tree, label: o.label.clone(), disabled: !live })
+    let root = v.open(key, (move base).with(o.style.clone()), if live { wants } else { 0 }, native.Access { role: .Tree, label: o.label.clone(), disabled: !live })
     let list = v.id_of("list")
     let rows = native.child_id(list, "rows", 0)
     let head = native.child_id(list, "head", 0)
     let seen = v.bounds_of(list)
     let at = seen ?? layout.Rect { h: env.height }
     let g = TreeGeo {
-        row_h: if o.row_height > 0.0 { o.row_height } else if env.touch { 44.0 } else { 28.0 }, indent: o.indent,
+        row_h: if o.row_height > 0.0 { o.row_height } else if env.touch { 44.0 } else { 28.0 }, indent: o.indent, mark: if env.touch { 24.0 } else { 16.0 }
         count: state.tree.len(), top: TREE_PAD + (if v.bounds_of(head) is .Some(b) { b.h } else { 0.0 }), off: 0.0, view: at, rtl: env.rtl,
     }
     g.off = v.scroll_of(list).y.min(g.furthest()).max(0.0)
 
     if v.take(root) is .Some(.Focus { on, visible }) { steps.push(.Focus { on, visible }) }
+    // A tree that was disabled gives the focus away.
+    if !live && v.mem.state(root).focused { v.ask(.Blur) }
     if v.take(list) is .Some(.Scroll(_)) && state.held is .Some(held) && state.is_dragging() { steps.push(g.drag_step(held.at, env.now)) }
 
     // The row that a key went to, or that the app asked for.
@@ -133,6 +143,8 @@ pub fn tree_with<Msg>(
     let end = std.num.min(g.row_at(g.off + at.h - g.top) + TREE_SPARE + 1, g.count)
     // A row that is dragged or edited stays, as it holds the pointer or the focus.
     let kept: Option<u64> = if state.renaming is .Some(e) { state.tree.row_of(e.id) } else if state.held is .Some(h) { state.tree.row_of(h.id) } else { .None }
+    // One that went away or was disabled meanwhile will not say that the pointer is up or the name is done.
+    let lost = if kept is .Some(i) { !live || state.tree.row(i).disabled } else { true }
     if kept is .Some(i) && i < first { tree_row(mut v, state, o, g, i, live, root, mut steps, draw) }
     for i in first..end { tree_row(mut v, state, o, g, i, live, root, mut steps, draw) }
     if kept is .Some(i) && i >= end { tree_row(mut v, state, o, g, i, live, root, mut steps, draw) }
@@ -141,9 +153,13 @@ pub fn tree_with<Msg>(
     v.close()
     v.close()
 
-    if state.held is .Some(held) && state.tree.row_of(held.id).is_none() {
-        // The row went away under the pointer, and will not say that the pointer is up.
-        steps.push(.Cancel)
+    if lost && (state.renaming.is_some() || state.held.is_some()) {
+        if state.renaming.is_some() {
+            steps.push(.CancelRename)
+            // The field had the focus, which would go to whatever comes next.
+            if live { v.ask(.Focus(root)) } else { v.ask(.Blur) }
+        }
+        if state.held.is_some() { steps.push(.Cancel) }
         v.animate()
     } else if state.held is .Some(held) && state.drag is .Some(d) {
         let speed = g.pull(held.at)
@@ -170,7 +186,7 @@ pub fn tree_with<Msg>(
 
 /// Where the rows are. `top` is above the first one in what scrolls, `off` is how far it is scrolled,
 /// and `view` is the part of the window that it shows in.
-@derive(Copy) priv struct TreeGeo { row_h: f64, indent: f64, count: u64, top: f64, off: f64, view: layout.Rect, rtl: bool }
+@derive(Copy) priv struct TreeGeo { row_h: f64, indent: f64, mark: f64, count: u64, top: f64, off: f64, view: layout.Rect, rtl: bool }
 
 priv fn TreeGeo.row_top(g: TreeGeo, row: u64) -> f64 { g.top + row.to_f64() * g.row_h }
 priv fn TreeGeo.furthest(g: TreeGeo) -> f64 { (g.row_top(g.count) + TREE_PAD - g.view.h).max(0.0) }
@@ -178,8 +194,13 @@ priv fn TreeGeo.furthest(g: TreeGeo) -> f64 { (g.row_top(g.count) + TREE_PAD - g
 /// The row at `y` below the top of the first one: the number of rows below the last.
 priv fn TreeGeo.row_at(g: TreeGeo, y: f64) -> u64 { if y <= 0.0 { 0 } else { std.num.min((y / g.row_h).floor().to_u64(), g.count) } }
 
-/// Where the mark of an item so deep starts, from the edge that the text starts at.
-priv fn TreeGeo.start_of(g: TreeGeo, depth: u64) -> f64 { TREE_INSET + depth.to_f64() * g.indent }
+/// Where the mark of an item so deep starts, from the edge that the text starts at. Where the tree is too
+/// narrow for its depth the deepest levels stand one below the other, so that every name has some room.
+priv fn TreeGeo.start_of(g: TreeGeo, depth: u64) -> f64 { (TREE_INSET + depth.to_f64() * g.indent).min(g.last_start()) }
+priv fn TreeGeo.last_start(g: TreeGeo) -> f64 { if g.view.w > 0.0 { (g.view.w - TREE_PAD * 2.0 - TREE_NAME).max(TREE_INSET) } else { std.f64.INFINITY } }
+
+/// The depth that a pointer `x` points from that edge means.
+priv fn TreeGeo.depth_at(g: TreeGeo, x: f64) -> u64 { if x >= g.last_start() { std.u64.MAX } else { structure.drop_depth(x, TREE_INSET, g.indent) } }
 
 /// Where to scroll so that `row` shows, if it does not.
 priv fn TreeGeo.bring(g: TreeGeo, row: u64) -> Option<f64> {
@@ -193,11 +214,12 @@ priv fn TreeGeo.bring(g: TreeGeo, row: u64) -> Option<f64> {
 
 /// The drag of a pointer at `at`, in the part that shows.
 priv fn TreeGeo.drag_step(g: TreeGeo, at: layout.Point, now: f64) -> TreeStep {
-    let y = at.y + g.off - g.top
+    // Just outside it means the row at the edge: the mark is always where it can be seen.
+    let y = at.y.max(0.0).min(g.view.h - 1.0) + g.off - g.top
     let row = g.row_at(y)
     let x = (if g.rtl { g.view.w - at.x } else { at.x }) - TREE_PAD
     let inside = at.x >= -40.0 && at.x <= g.view.w + 40.0 && at.y >= -40.0 && at.y <= g.view.h + 40.0
-    .Drag { at, row, fraction: (y / g.row_h - row.to_f64()).max(0.0).min(1.0), depth: structure.drop_depth(x, TREE_INSET, g.indent), inside, now }
+    .Drag { at, row, fraction: (y / g.row_h - row.to_f64()).max(0.0).min(1.0), depth: g.depth_at(x), inside, now }
 }
 
 /// How fast the rows run under a dragged item near the upper or lower edge, in points a second.
@@ -220,15 +242,16 @@ priv fn tree_row<Msg>(
     let row = state.tree.row(i)
     let on = live && !row.disabled
     let at = v.state(row.id)
-    let edit: Option<str> = if on && state.renaming is .Some(e) && e.id == row.id { .Some(e.text.clone()) } else { .None }
+    // Of two items with one id the first is meant.
+    let edit: Option<str> = if on && state.renaming is .Some(e) && e.id == row.id && state.tree.row_of(e.id) == Option.Some(i) { .Some(e.text.clone()) } else { .None }
     let moving = if state.drag is .Some(d) { d.ids.contains(row.id) } else { false }
     let drags = o.movable && !env.touch
 
-    let look = style.new().absolute().top(i.to_f64() * g.row_h).left(0.0).right(0.0).h(g.row_h).row().items(.Center).gap(4.0)
-        .rounded(small_radius(c)).font_size(14.0)
+    let look = style.new().row().items(.Center).gap(4.0).rounded(small_radius(c)).font_size(14.0).with(o.row.clone())
+    if row.selected { look = (move look).bg(c.primary.opacity(0.1)).with(o.selected.clone()) } else if at.hovered && on && !state.is_dragging() { look = (move look).bg(c.accent) }
+    look = (move look).absolute().top(i.to_f64() * g.row_h).left(0.0).right(0.0).h(g.row_h)
     if g.rtl { look.box.dir = .RowReverse }
     look = if g.rtl { tree_ends(move look, TREE_INSET, g.start_of(row.depth)) } else { tree_ends(move look, g.start_of(row.depth), TREE_INSET) }
-    if row.selected { look = (move look).bg(c.primary.opacity(0.1)) } else if at.hovered && on && !state.is_dragging() { look = (move look).bg(c.accent) }
     if !row.matches { look = (move look).color(c.muted_foreground) }
     if row.focused && state.keyed && live && edit.is_none() { look = (move look).outline(2.0, -2.0, c.ring) }
     // While items are dragged the rows stand still, so that the pointer is where it seems to be.
@@ -243,7 +266,7 @@ priv fn tree_row<Msg>(
         expanded: if !row.folder { .Unset } else if row.expanded { .Yes } else { .No }
         checked: match row.check { .None => .Unset, .Some(.On) => .Yes, .Some(.Off) => .No, .Some(.Mixed) => .Mixed }
     }
-    let node = v.open(row.id, dimmed(move look, !row.disabled && !moving && o.enabled).with(o.row.clone()), wants, move access)
+    let node = v.open(row.id, dimmed(move look, !row.disabled && !moving && o.enabled), wants, move access)
 
     let told = steps.len()
     tree_arrow(mut v, row, g, on, mut steps)
@@ -252,8 +275,17 @@ priv fn tree_row<Msg>(
     if o.icons { icon(mut v, "icon", if !row.folder { icons.FILE } else if row.expanded { icons.FOLDER_OPEN } else { icons.FOLDER }, color: c.muted_foreground) }
     draw(mut v, .Lead(row.clone()))
     if edit is .Some(text) { tree_field(mut v, row, text, g, root, mut steps) }
-    else if !o.own_names { v.text("name", row.label, style.new().grow(1.0).shrink(1.0).text_align(if g.rtl { .End } else { .Start }).truncate()) }
+    else if !o.own_names {
+        // No wider than it is: a name that runs the other way stays beside its icon, too.
+        v.text("name", tree_line(row.label), style.new().shrink(1.0).text_align(if g.rtl { .End } else { .Start }).truncate())
+    }
+    // Where it is narrow the name gets shorter, and what is behind it keeps its size.
+    let tail = style.new().row().items(.Center).justify(.End).gap(4.0).shrink(0.0)
+    if g.rtl { tail.box.dir = .RowReverse }
+    if edit.is_none() && !o.own_names { tail = (move tail).grow(1.0) }
+    let _ = v.open("tail", move tail)
     draw(mut v, .Tail(row.clone()))
+    v.close()
     v.close()
 
     let point = layout.Point { x: TREE_PAD, y: g.row_top(i) - g.off }
@@ -269,6 +301,7 @@ priv fn tree_row<Msg>(
                 .Down => if p.button == 0 { steps.push(.Hold { id: row.id, at: to, clicks: p.clicks.to_u64() }) }
                 .Move => if state.held is .Some(h) {
                     let far = (to.x - h.at.x).abs().max((to.y - h.at.y).abs())
+                    if !state.is_dragging() && far > TREE_SLOP { tree_focus(mut v, root) }
                     if state.is_dragging() || far > TREE_SLOP { steps.push(g.drag_step(to, env.now)) }
                 }
                 .Up => if state.is_dragging() { steps.push(.Drop) } else if state.held is .Some(h) {
@@ -285,6 +318,9 @@ priv fn tree_row<Msg>(
     }
 }
 
+/// The name on one line, whatever is in it.
+priv fn tree_line(label: str) -> str { if label.contains("\n") { std.text.join(label.split("\n"), " ") } else { label.clone() } }
+
 /// The keys go on from what was pressed. On touch screens there are none.
 priv fn tree_focus<Msg>(mut v: native.View<Msg>, id: u64) { if !v.env().touch && !v.mem.state(id).focused { v.ask(.Focus(id)) } }
 
@@ -297,7 +333,7 @@ priv fn tree_ends(move s: style.Style, left: f64, right: f64) -> style.Style {
 /// The arrow that opens a folder: a press on it selects nothing. Turns when the folder opens.
 priv fn tree_arrow<Msg>(mut v: native.View<Msg>, row: structure.TreeRow, g: TreeGeo, on: bool, mut steps: Vec<TreeStep>) {
     let takes = on && row.folder && !row.loading
-    let id = v.open("mark", style.new().size(TREE_MARK, g.row_h).shrink(0.0).center(), if takes { native.WANTS_PRESS } else { 0 }, native.Access { hidden: true })
+    let id = v.open("mark", style.new().size(g.mark, g.row_h).shrink(0.0).center(), if takes { native.WANTS_PRESS } else { 0 }, native.Access { hidden: true })
     if row.loading {
         v.spinner("busy", style.new().size(14.0, 14.0))
     } else if row.folder {
@@ -311,7 +347,7 @@ priv fn tree_arrow<Msg>(mut v: native.View<Msg>, row: structure.TreeRow, g: Tree
 
 priv fn tree_check<Msg>(mut v: native.View<Msg>, row: structure.TreeRow, check: structure.Check, g: TreeGeo, on: bool, mut steps: Vec<TreeStep>) {
     let c = v.colors()
-    let id = v.open("check", style.new().h(g.row_h).shrink(0.0).center().pad_x(2.0), if on { native.WANTS_PRESS } else { 0 }, native.Access { hidden: true })
+    let id = v.open("check", style.new().h(g.row_h).shrink(0.0).center().pad_x(if v.env().touch { 14.0 } else { 2.0 }), if on { native.WANTS_PRESS } else { 0 }, native.Access { hidden: true })
     let box = style.new().size(16.0, 16.0).center().rounded(4.0).bg(if check == .Off { c.background } else { c.primary }).border(1.0, if check == .Off { c.input } else { c.primary })
     let _ = v.open("box", move box)
     if check != .Off { icon(mut v, "tick", if check == .On { icons.CHECK } else { icons.MINUS }, size: 12.0, color: c.primary_foreground) }
@@ -336,7 +372,7 @@ priv fn tree_field<Msg>(mut v: native.View<Msg>, row: structure.TreeRow, text: s
         .Some(.Focus { on, .. }) => if !on { steps.push(if v.number(box) == TREE_CANCELS { .CancelRename } else { .Rename }) }
         _ => ()
     }
-    let _ = v.text_input("name", native.Field { text: text.clone() }, style.new().w_full().font_size(14.0).text_align(align))
+    let _ = v.text_input("name", native.Field { text: text.clone(), hint: row.label.clone() }, style.new().w_full().font_size(14.0).text_align(align))
     if v.key_at(id) is .Some(k) && (k.key == "Enter" || k.key == "Escape") {
         v.stop()
         if k.key == "Escape" { v.keep(box, .Number(TREE_CANCELS)) }
@@ -363,13 +399,15 @@ priv fn tree_guides<Msg>(mut v: native.View<Msg>, t: structure.Tree, g: TreeGeo,
     let deepest: u64 = 0
     for d in depths { deepest = std.num.max(deepest, d) }
     for level in 0..deepest {
+        // The levels that stand one below the other have no room for lines.
+        if g.start_of(level + 1) < g.start_of(level) + g.indent { break }
         let from: Option<u64> = .None
         let runs: u64 = 0
         for k in 0..depths.len() + 1 {
             let under = k < depths.len() && depths[k] > level
             if under && from.is_none() { from = .Some(k) }
             if !under && from is .Some(start) {
-                let look = tree_start(style.new().absolute().top((first + start).to_f64() * g.row_h).w(1.0).h((k - start).to_f64() * g.row_h).bg(c.border), g.start_of(level) + TREE_MARK / 2.0, g.rtl)
+                let look = tree_start(style.new().absolute().top((first + start).to_f64() * g.row_h).w(1.0).h((k - start).to_f64() * g.row_h).bg(c.border), g.start_of(level) + g.mark / 2.0, g.rtl)
                 look.look.inert = true
                 let _ = v.add("guide-$level-$runs", .View, move look, .None, 0, native.Access { hidden: true })
                 from = .None
@@ -402,7 +440,7 @@ priv fn tree_ghost<Msg>(mut v: native.View<Msg>, t: structure.Tree, d: structure
     let _ = v.open_overlay("ghost", anchor, panel(c).row().items(.Center).gap(6.0).pad_x(8.0).pad_y(4.0).font_size(13.0).max_w(240.0),
         native.PASSIVE | native.NO_POINTER, native.Access { hidden: true })
     let id = d.ids.get(0) ?? ""
-    v.text("name", if t.row_of(id) is .Some(i) { t.row(i).label } else { id }, style.new().shrink(1.0).truncate())
+    v.text("name", if t.row_of(id) is .Some(i) { tree_line(t.row(i).label) } else { id }, style.new().shrink(1.0).truncate())
     if d.ids.len() > 1 { v.text("more", "+${d.ids.len() - 1}", style.new().shrink(0.0).color(c.muted_foreground)) }
     v.close_overlay()
 }
@@ -447,8 +485,8 @@ priv fn tree_step(state: TreeState, o: TreeOptions, press: structure.Press, k: n
     }
     if o.menu && !row.disabled && (k.key == "ContextMenu" || (k.key == "F10" && k.mods == native.SHIFT)) {
         // Below the row, where its name starts.
-        let x = g.start_of(row.depth) + TREE_MARK
-        let y = g.row_top((state.tree.row_of(row.id) ?? 0) + 1) - g.off
+        let x = g.start_of(row.depth) + g.mark
+        let y = (g.row_top((state.tree.row_of(row.id) ?? 0) + 1) - g.off).max(0.0).min(g.view.h)
         return .Some(.Menu { id: row.id, keyed: true, at: layout.Point { x: g.view.x + (if g.rtl { g.view.w - x } else { x }), y: g.view.y + y } })
     }
     if press.text() is .Some(text) && text == "*" { return .Some(.OpenAll) }

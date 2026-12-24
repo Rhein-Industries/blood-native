@@ -1,0 +1,191 @@
+/// What tooltips, hover cards and popovers have in common: a panel beside the node it belongs to, with
+/// an arrow that points there. It grows out of that node and fades away.
+namespace base
+
+/// What an app hears of a tooltip, a hover card or a popover.
+@derive(Copy, Eq, Show) pub enum PopupEvent {
+    /// The user opened or closed it. When the app says itself whether it is open, this only asks.
+    Change { open: bool, reason: placement.Reason }
+    /// The user tried to close a popover by Escape or a press outside, whether that closes it or not.
+    Tried(placement.Reason)
+    /// It is all there.
+    Shown
+    /// It is all gone, whoever closed it. One that closes before a frame showed it tells neither.
+    Gone
+}
+
+/// How a tooltip, a hover card or a popover comes and goes: the look that it starts from, and has again when
+/// it is gone. In a terminal and where the user wants less motion it is there and gone at once.
+@derive(Copy) pub struct PopupMotion {
+    /// Milliseconds it takes to come and to go, `0.0` for none.
+    pub enter: f64 = 150.0
+    pub exit: f64 = 100.0
+    pub opacity: f64 = 0.0
+    pub scale: f64 = 0.96
+    /// How far it is from its place, toward its node.
+    pub shift: f64 = 4.0
+}
+
+/// The longest one takes, as `placement` has it for the exit.
+priv const FLOAT_LONGEST: f64 = 2000.0
+
+/// The same for the models.
+priv fn steps_of(m: PopupMotion, env: native.Env) -> placement.Motion {
+    if env.os == .Terminal { return placement.Motion {} }
+    placement.Motion { enters: m.enter > 0.0, exit_ms: m.exit }
+}
+
+priv const ARROW: placement.ArrowOptions = placement.ArrowOptions { base: 12.0, height: 6.0 }
+
+priv struct Float {
+    /// The node it stands beside.
+    to: u64
+    side: native.Side
+    align: native.Across
+    gap: f64
+    along: f64
+    margin: f64
+    arrow: bool
+    /// Its content scrolls when there is not enough room for all of it.
+    scrolls: bool = false
+    status: placement.Status
+    motion: PopupMotion
+    wants: u32
+    role: native.Role
+    label: str
+    /// The panel's.
+    look: style.Style
+}
+
+/// An open one. What is declared next goes inside until `close_float`.
+@derive(Copy) priv struct Floating { overlay: u64, scrolls: bool, arrow: bool, bg: style.Color, line: style.Color, width: f64, corner: f64 }
+
+/// The node called `key` that something is attached to, the last one if several have that key, and the key
+/// of the overlay `name` beside it.
+priv fn attached<Msg>(v: native.View<Msg>, key: str, name: str) -> Option<(u64, str)> {
+    let .Some(id) = v.latest(key) else { return .None }
+    .Some((id, if id == v.id_of(key) { "$key-$name" } else { "$key-$id-$name" }))
+}
+
+/// How the platform is used, for the models. `keys`: the last input came from the keyboard.
+priv fn host_of(env: native.Env, keys: bool) -> placement.Host {
+    placement.Host { touch: env.touch, apple: env.apple, keyboard: keys, reduced_motion: env.reduced_motion, terminal: env.os == .Terminal }
+}
+
+/// Puts what a model's life tells into `events`, and moves one that just came on from its first look
+/// once a frame shows it. `was` is what it was before it was followed.
+priv fn live_on<Msg>(mut v: native.View<Msg>, mut life: placement.Presence, was: placement.Status, told: Option<placement.Life>, begun: u64, mut events: Vec<PopupEvent>) {
+    let now = v.env().now
+    let more = told
+    if life.status == .Starting {
+        if was != .Starting { v.keep(begun, .Number(now)) }
+        if now > v.number(begun, now) { more = life.drawn() } else { v.animate() }
+    }
+    if more is .Some(l) { events.push(if l == .Opened { .Shown } else { .Gone }) }
+}
+
+priv fn open_float<Msg>(mut v: native.View<Msg>, key: str, move f: Float) -> Floating {
+    let Float { to, side: wanted, align, gap, along, margin, arrow, scrolls, status, motion, wants, role, label, look } = move f
+    let anchor = native.Anchor { to, side: wanted, align, gap: gap + (if arrow { ARROW.height } else { 0.0 }), along, margin, fit: scrolls }
+    // Up to the first layout it is where it wants to be. Asking gets it drawn again if it is not.
+    let spot = v.spot_of(v.id_of(key))
+    let side: placement.Side = match wanted { .Top => .Top, .Left => .Left, .Right => .Right, _ => .Bottom }
+    if spot is .Some(p) { side = p.placed.side }
+    let moves = style.new().transition(style.Transition {
+        ms: (if status == .Ending { motion.exit } else { motion.enter }).max(0.0).min(FLOAT_LONGEST), easing: style.Easing { x1: 0.16, y1: 1.0, x2: 0.3, y2: 1.0 },
+        props: style.TRANSITION_OPACITY | style.TRANSITION_TRANSFORM,
+    })
+    // It grows from where it points.
+    let t = style.Transform { origin_x: 0.5, origin_y: 0.5 }
+    if spot is .Some(p) {
+        t.origin_x = part_along(p.anchor.x + p.anchor.w / 2.0 - p.placed.frame.x, p.placed.frame.w)
+        t.origin_y = part_along(p.anchor.y + p.anchor.h / 2.0 - p.placed.frame.y, p.placed.frame.h)
+    }
+    if status is .Starting | .Ending {
+        moves.look.opacity = motion.opacity
+        t.scale_x = motion.scale
+        t.scale_y = motion.scale
+        let by = motion.shift
+        match side { .Top => t.y = by, .Bottom => t.y = -by, .Left => t.x = by, .Right => t.x = -by }
+    }
+    moves.look.transform = move t
+    let gone = status == .Ending
+    let overlay = v.open_overlay(key, anchor, move moves, if gone { native.PASSIVE | native.NO_POINTER } else { wants }, native.Access { role, label: move label, hidden: gone })
+    let own = Floating { overlay, scrolls, arrow, bg: look.look.bg, line: look.look.border_top, width: match look.box.border.top { .Px(x) => x, _ => 0.0 }, corner: look.look.radius.tl }
+    let s = move look
+    if scrolls {
+        // The padding goes around what scrolls, so that nothing is cut off at the panel's edge.
+        s.box.min_height = .Px(0.0)
+        s.box.overflow_y = .Scroll
+        s.box.overflow_x = .Hidden
+        let _ = v.open("panel", move s, native.WANTS_SCROLL, native.Access {}, .Scroll(native.ScrollAxes {}))
+    } else {
+        let _ = v.open("panel", move s)
+    }
+    own
+}
+
+/// `x` as a part of `of`, inside it.
+priv fn part_along(x: f64, of: f64) -> f64 { if of <= 0.0 { 0.5 } else { (x / of).max(0.0).min(1.0) } }
+
+priv fn close_float<Msg>(mut v: native.View<Msg>, f: Floating) {
+    v.close()
+    if f.arrow { if v.spot_of(f.overlay) is .Some(p) { arrow_of(mut v, f, p) } }
+    v.close_overlay()
+}
+
+/// The arrow at the edge of the panel that faces the node. It lies over the panel's border there and
+/// goes on with it, so that both look like one shape.
+priv fn arrow_of<Msg>(mut v: native.View<Msg>, f: Floating, p: native.Spot) {
+    let a = placement.arrow(p.placed, p.anchor, placement.ArrowOptions { corner: f.corner, ..ARROW })
+    // Pushed too far along to point at the node, it would point at something else.
+    let across = a.edge.is_horizontal()
+    let tip = if across { p.placed.frame.y + a.tip.y } else { p.placed.frame.x + a.tip.x }
+    let (from, to) = if across { (p.anchor.y, p.anchor.y + p.anchor.h) } else { (p.anchor.x, p.anchor.x + p.anchor.w) }
+    if tip < from || tip > to { return }
+    // Room around it for the ends of the line.
+    let edge: f64 = 1.0
+    let long = ARROW.base + 2.0 * edge
+    let deep = ARROW.height + f.width + 2.0 * edge
+    let start = (if across { a.base_a.y } else { a.base_a.x }) - edge
+    let box = style.new().absolute()
+    box = match a.edge {
+        .Top => (move box).left(start).top(-ARROW.height - edge).size(long, deep)
+        .Bottom => (move box).left(start).top(a.base_a.y - f.width - edge).size(long, deep)
+        .Left => (move box).left(-ARROW.height - edge).top(start).size(deep, long)
+        .Right => (move box).left(a.base_a.x - f.width - edge).top(start).size(deep, long)
+    }
+    let mid = ARROW.base / 2.0
+    let line = f.width / 2.0
+    // Along the panel's edge, and how far out from the inner side of its border.
+    let shape: [(f64, f64); 5] = [(0.0, 0.0), (0.0, line), (mid, line + ARROW.height), (ARROW.base, line), (ARROW.base, 0.0)]
+    let corners: Vec<layout.Point> = []
+    for s in shape {
+        let x = s.0 + edge
+        let y = if a.edge is .Top | .Left { deep - edge - s.1 } else { edge + s.1 }
+        corners.push(if across { layout.Point { x: y, y: x } } else { layout.Point { x, y } })
+    }
+    let d = draw.new()
+    d.fill_color(f.bg)
+    d.begin()
+    d.move_to(corners[0].x, corners[0].y)
+    for i in 1..5u64 { d.line_to(corners[i].x, corners[i].y) }
+    d.close()
+    d.fill()
+    if f.width > 0.0 {
+        d.stroke_color(f.line)
+        d.push(.LineWidth(f.width))
+        d.push(.Join(.Round))
+        d.begin()
+        d.move_to(corners[1].x, corners[1].y)
+        for i in 2..4u64 { d.line_to(corners[i].x, corners[i].y) }
+        d.stroke()
+    }
+    let edge_no: u64 = match a.edge { .Top => 0, .Right => 1, .Bottom => 2, .Left => 3 }
+    let _ = v.add("arrow", .Canvas, move box, .Canvas { drawing: move d, rev: arrow_rev(f, edge_no) }, 0, native.Access { hidden: true })
+}
+
+/// Another number for another drawing.
+@overflow(wrap) priv fn arrow_rev(f: Floating, edge: u64) -> u64 {
+    ((f.bg.rgba.to_u64() << 32) ^ f.line.rgba.to_u64()) * 31 + edge * 7 + f.width.to_bits()
+}

@@ -1,0 +1,234 @@
+// Ported from nsh crates/nsh-updater/src/delta.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// The first bytes of a patch made here.
+priv const PATCH_MAGIC: [u8; 8] = b"BNPATCH1"
+/// The first bytes of a zstd frame, as nsh and `zstd --patch-from` write.
+priv const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd]
+/// How long a common run must be to be looked for.
+priv const RUN: u64 = 32
+/// Every how many bytes of the base a run is indexed.
+priv const STEP: u64 = 16
+/// How many bytes a run elsewhere must match better than the current one goes on.
+priv const BETTER: u64 = 8
+
+/// The patch that makes `result` from `base`, usually [[base_archive]] of the old app and
+/// [[app_archive]] of the new one. Reads both into memory; the time is linear in their size.
+///
+/// It isn't nsh's format, which the library's compressor can only write for files under 8 MB. This
+/// one stores where each part of `result` is in `base`, the differences between the two (mostly
+/// zeros, also where code moved and its addresses changed) and what is new, each compressed.
+/// [[apply_patch]] reads both formats.
+pub fn make_patch(base: [u8], result: [u8]) -> Vec<u8> {
+    let index = index_runs(base)
+    let ops: Vec<u8> = []
+    let diff: Vec<u8> = []
+    let fresh: Vec<u8> = []
+    // The part being matched: `result[new..]` against `base[old..]`.
+    let old: u64 = 0
+    let new: u64 = 0
+    // Where the next part is written from.
+    let read: u64 = 0
+    let at: u64 = 0
+    loop {
+        let next_old = old
+        let found = false
+        while at + RUN <= result.len() {
+            let same = base_offset(old, new, at)
+            let run = if same < base.len() { std.bytes.common_prefix_len(result[at..], base[same..]) } else { 0 }
+            if run >= RUN { at += run; continue }
+            if find_run(index, base, result, at) is .Some(there) && there != same
+                && equal_bytes(result, at, base, same) + BETTER < RUN {
+                next_old = there
+                found = true
+                break
+            }
+            at += 1
+        }
+        let end = if found { at } else { result.len() }
+        // How far the current part holds, a byte here and there being different.
+        let copy = best_length(result, new, base, old, end - new)
+        let back = if found { best_length_back(result, end, base, next_old, end - new) } else { 0 }
+        if new + copy + back > end { back = end - new - copy }
+        put_varint(mut ops, copy)
+        put_varint(mut ops, end - back - new - copy)
+        put_varint(mut ops, zigzag(old, read))
+        for i in 0..copy { diff.push(result[new + i].wrapping_sub(base[old + i])) }
+        fresh.push_bytes(result[new + copy..end - back])
+        read = old + copy
+        if !found { break }
+        new = end - back
+        old = next_old - back
+        at = end + RUN
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(PATCH_MAGIC)
+    let ops_packed = std.compress.zstd.compress(ops)
+    let diff_packed = std.compress.zstd.compress(diff)
+    for size in [result.len(), ops_packed.len(), diff_packed.len()] {
+        let at = out.len()
+        pad(mut out, 8)
+        out.put_u64_le(at, size)
+    }
+    out.push_bytes(ops_packed)
+    out.push_bytes(diff_packed)
+    out.push_bytes(std.compress.zstd.compress(fresh))
+    out
+}
+
+/// Makes the new version from `base` and `patch`. It fails unless the outcome has the SHA-256
+/// `result`, so a wrong base or a damaged patch never gives an app. `max_size` limits what a patch
+/// may unpack to, before the hash can tell.
+pub fn apply_patch(base: [u8], patch: [u8], result: str, max_size: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = if std.bytes.starts_with(patch, PATCH_MAGIC) {
+        rebuild(base, patch[8..], max_size) catch { _ => fail broken_patch() }
+    } else if std.bytes.starts_with(patch, ZSTD_MAGIC) {
+        std.compress.zstd.decompress_with_dict(patch, std.compress.zstd.Dict.raw_content(base), max_size) catch { _ => fail broken_patch() }
+    } else {
+        fail broken_patch()
+    }
+    let actual = sha256(out)
+    if actual != std.text.ascii_lower_str(result) {
+        fail Error.Download { why: "what the patch made has SHA-256 $actual, the manifest says $result" }
+    }
+    out
+}
+
+priv fn broken_patch() -> Error { Error.Download { why: "the patch does not apply" } }
+
+/// A patch that says something impossible.
+@derive(Copy)
+priv struct Broken {}
+
+priv fn rebuild(base: [u8], patch: [u8], max_size: u64) -> Vec<u8> fails { Broken } {
+    if patch.len() < 24 { fail Broken {} }
+    let size = std.bytes.load_u64_le(patch, 0)
+    let ops_len = std.bytes.load_u64_le(patch, 8)
+    let diff_len = std.bytes.load_u64_le(patch, 16)
+    let rest = patch[24..]
+    if size > max_size || ops_len > rest.len() || diff_len > rest.len() - ops_len { fail Broken {} }
+    // An operation takes at most 30 bytes and, but for the first and last, makes 32 or more.
+    let ops = std.compress.zstd.decompress(rest[..ops_len], size.saturating_add(60)) catch { _ => fail Broken {} }
+    let diff = std.compress.zstd.decompress(rest[ops_len..ops_len + diff_len], size) catch { _ => fail Broken {} }
+    let fresh = std.compress.zstd.decompress(rest[ops_len + diff_len..], size) catch { _ => fail Broken {} }
+    if diff.len() + fresh.len() != size { fail Broken {} }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let at: u64 = 0
+    let old: u64 = 0
+    let diff_at: u64 = 0
+    let fresh_at: u64 = 0
+    while at < ops.len() {
+        let copy = take_varint(ops, mut at)?
+        let insert = take_varint(ops, mut at)?
+        old = unzigzag(old, take_varint(ops, mut at)?)
+        if old > base.len() || copy > base.len() - old || copy > diff.len() - diff_at || insert > fresh.len() - fresh_at { fail Broken {} }
+        for i in 0..copy { out.push(base[old + i].wrapping_add(diff[diff_at + i])) }
+        out.push_bytes(fresh[fresh_at..fresh_at + insert])
+        old += copy
+        diff_at += copy
+        fresh_at += insert
+    }
+    if out.len() != size { fail Broken {} }
+    out
+}
+
+/// Where in the base `result[at]` is, if the part goes on. Past the base's end when it's before it.
+priv fn base_offset(old: u64, new: u64, at: u64) -> u64 { old + (at - new) }
+
+/// The first place of each indexed run, by hash. 0 is none, else the run's number and 1.
+priv struct Runs { places: Vec<u32>, shift: u64 }
+
+priv fn index_runs(base: [u8]) -> Runs {
+    let bits: u64 = 10
+    while bits < 28 && (1 << bits) < base.len() / STEP * 2 { bits += 1 }
+    let runs = Runs { places: Vec.filled(1 << bits, 0), shift: 64 - bits }
+    let at: u64 = 0
+    while at + RUN <= base.len() {
+        let slot = run_hash(base, at) >> runs.shift
+        if runs.places[slot] == 0 { runs.places[slot] = (at / STEP + 1).to_u32() }
+        at += STEP
+    }
+    runs
+}
+
+/// Where `base` has the bytes at `at` of `result`, if the index knows.
+priv fn find_run(runs: Runs, base: [u8], result: [u8], at: u64) -> Option<u64> {
+    let place = runs.places[run_hash(result, at) >> runs.shift].to_u64()
+    if place == 0 { return .None }
+    let there = (place - 1) * STEP
+    if base[there..there + RUN] == result[at..at + RUN] { .Some(there) } else { .None }
+}
+
+priv fn run_hash(bytes: [u8], at: u64) -> u64 {
+    let hash: u64 = 0
+    for i in 0..4 {
+        hash = (hash ^ std.bytes.load_u64_le(bytes, at + i * 8)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        hash = hash ^ (hash >> 29)
+    }
+    hash.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+}
+
+/// How many of the run's bytes at `a[i]` and `b[j]` are equal.
+priv fn equal_bytes(a: [u8], i: u64, b: [u8], j: u64) -> u64 {
+    let equal: u64 = 0
+    for k in 0..RUN { if i + k < a.len() && j + k < b.len() && a[i + k] == b[j + k] { equal += 1 } }
+    equal
+}
+
+/// How much of `result[new..]`, at most `limit`, is worth taking from `base[old..]`: the length with
+/// the most equal bytes over different ones.
+priv fn best_length(result: [u8], new: u64, base: [u8], old: u64, limit: u64) -> u64 {
+    let score: i64 = 0
+    let best: i64 = 0
+    let length: u64 = 0
+    let i: u64 = 0
+    while i < limit && old + i < base.len() {
+        score += if result[new + i] == base[old + i] { 1 } else { -1 }
+        i += 1
+        if score > best { best = score; length = i }
+    }
+    length
+}
+
+/// The same backwards from before `result[new]` and `base[old]`.
+priv fn best_length_back(result: [u8], new: u64, base: [u8], old: u64, limit: u64) -> u64 {
+    let score: i64 = 0
+    let best: i64 = 0
+    let length: u64 = 0
+    let i: u64 = 1
+    while i <= limit && i <= old {
+        score += if result[new - i] == base[old - i] { 1 } else { -1 }
+        if score > best { best = score; length = i }
+        i += 1
+    }
+    length
+}
+
+/// `to` as a distance from `from`, small either way.
+priv fn zigzag(to: u64, from: u64) -> u64 { if to >= from { (to - from) * 2 } else { (from - to) * 2 - 1 } }
+
+priv fn unzigzag(from: u64, code: u64) -> u64 {
+    if code % 2 == 0 { from.saturating_add(code / 2) } else if code / 2 < from { from - code / 2 - 1 } else { std.u64.MAX }
+}
+
+priv fn put_varint(mut out: Vec<u8>, value: u64) {
+    let left = value
+    while left >= 128 {
+        out.push((left % 128).to_u8() + 128)
+        left /= 128
+    }
+    out.push(left.to_u8())
+}
+
+priv fn take_varint(bytes: [u8], mut at: u64) -> u64 fails { Broken } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= bytes.len() || shift > 56 { fail Broken {} }
+        let byte = bytes[at].to_u64()
+        at += 1
+        value = value | ((byte % 128) << shift)
+        if byte < 128 { return value }
+        shift += 7
+    }
+}

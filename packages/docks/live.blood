@@ -1,0 +1,233 @@
+// Ported from nsh crates/nsh-base/src/dock/{dock_area,tab_group,compact}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What a user does to an area, and what is on its way until that is done.
+///
+/// The app owns the `Area` and is told of a change once it is complete, as an `Edit`. What comes
+/// before that, such as a handle that is being dragged, is `Live` and belongs to whatever draws the
+/// area.
+namespace docks
+
+/// What the user did to an area. `Area.apply` carries it out. An app that wants a say does so first:
+/// it may ask whether to save what a panel shows before it closes, say.
+@derive(Eq) pub enum Edit {
+    /// A tab was pressed, or the arrow keys went to it. Comes for the displayed one, too.
+    Select(str)
+    Close(str)
+    Move { panel: str, to: Target }
+    /// A handle of a split was moved. `sizes` has the room of each of its nodes.
+    Resize { split: u64, sizes: Vec<Option<f64>> }
+    DockOpen { side: panes.Side, open: bool }
+    DockSize { side: panes.Side, size: f64 }
+    /// In a compact area the dock above the center was put away, or another one shown.
+    Present(Option<panes.Side>)
+    /// A tab was dropped outside of the window, at a point in the window's coordinates. This changes
+    /// nothing in the area. The app could open a window for the panel.
+    DropOutside { panel: str, at: layout.Point }
+}
+
+/// Does what the user did. Answers whether that changed the area.
+pub fn Area.apply(mut a: Area, edit: Edit) -> bool {
+    match edit {
+        .Select(panel) => a.select(panel)
+        .Close(panel) => a.remove(panel)
+        .Move { panel, to } => a.move_to(panel, to)
+        .Resize { split, sizes } => a.resize(split, sizes)
+        .DockOpen { side, open } => a.set_dock_open(side, open)
+        .DockSize { side, size } => a.set_dock_size(side, size)
+        .Present(side) => a.present(side)
+        .DropOutside { .. } => false
+    }
+}
+
+/// How long the app may take to do what the user wanted for the focus to follow, in milliseconds.
+pub const FOLLOW: f64 = 500.0
+
+/// How long a drawer takes to slide in or out, in milliseconds.
+pub const SLIDE: f64 = 200.0
+
+pub struct SplitDrag { pub split: u64, pub at: u64, pub group: panes.Group }
+
+/// The edge of a dock that was `from` large, and would be `raw` large by the pointer.
+@derive(Copy) pub struct EdgeDrag { pub side: panes.Side, pub from: f64, pub raw: f64 }
+
+/// The drawer of a compact area. `part` goes from 0, out of sight, to 1.
+@derive(Copy) pub struct Drawer { pub side: panes.Side, pub part: f64 = 0.0, priv at: f64 = 0.0 }
+
+/// Where the focus belongs once the app has done what the user wanted with a panel: on the panel's tab,
+/// or after it was `closed` on the one that `group` displays then.
+pub struct Follow {
+    pub panel: str
+    pub group: u64
+    /// The node that was the panel's tab.
+    pub from: u64
+    pub closed: bool = false
+    /// When the user did it.
+    pub now: f64
+    /// When the tab that is to get the focus was first drawn, if that was after `now`.
+    pub drawn: Option<f64> = .None
+}
+
+priv struct Revealed { panel: str, width: f64 }
+
+pub struct Live {
+    /// The tab that is being dragged.
+    pub tab: Option<TabDrag> = .None
+    /// The handle that is being dragged: that of a split or the edge of a dock.
+    pub split: Option<SplitDrag> = .None
+    pub edge: Option<EdgeDrag> = .None
+    /// Where the dragged handle took the pointer. It stays there until it is let go, as the pointer
+    /// says where it is inside of it.
+    pub held: layout.Rect = layout.Rect {}
+    /// Where in the handle that was, along its axis.
+    pub from: f64 = 0.0
+    pub drawer: Option<Drawer> = .None
+    /// The dock that got the focus as it slid in, and the node that had the focus before.
+    pub presented: Option<panes.Side> = .None
+    pub before: u64 = 0
+    pub follow: Option<Follow> = .None
+    /// When a strip was last scrolled for a tab that is held near its end.
+    pub scrolled: f64 = 0.0
+    /// The displayed tab that each strip has scrolled to, and how wide the strip was.
+    priv seen: Map<u64, Revealed> = Map.new()
+}
+
+pub fn Live.new() -> Live { Live {} }
+
+/// Ends what the area no longer allows: a drag of a panel or a handle that has gone, or of a tab where
+/// tabs are fixed.
+pub fn Live.check(mut l: Live, a: Area, fixed: bool) {
+    if l.tab is .Some(d) && (fixed || !a.has(d.panel)) { l.tab = .None }
+    if l.split is .Some(d) && a.node(d.split).is_none() { l.split = .None }
+    if l.edge is .Some(d) && !a.is_dock_open(d.side) { l.edge = .None }
+}
+
+/// The user goes on without the drag of a tab or a handle. Answers whether there was one.
+pub fn Live.cancel(mut l: Live) -> bool {
+    let had = l.split.is_some() || l.edge.is_some() || (l.tab is .Some(d) && d.moving)
+    l.tab = .None
+    l.split = .None
+    l.edge = .None
+    had
+}
+
+pub fn Live.holds(l: Live, grip: Grip) -> bool {
+    match grip {
+        .Split { split, at } => l.split is .Some(d) && d.split == split && d.at == at
+        .Edge(side) => l.edge is .Some(d) && d.side == side
+    }
+}
+
+/// The pointer went down on `h`.
+pub fn Live.grab(mut l: Live, a: Area, h: Handle, hidden: Set<str>) {
+    let _ = l.cancel()
+    match h.grip {
+        .Split { split, at } => {
+            let .Some(n) = a.node(split) else { return }
+            let g = split_group(n, hidden, layout.Size { w: h.within.w, h: h.within.h })
+            if g.press(at) { l.split = .Some(SplitDrag { split, at, group: move g }) }
+        }
+        .Edge(side) => {
+            let size = h.value.now
+            l.edge = .Some(EdgeDrag { side, from: size, raw: size })
+        }
+    }
+}
+
+/// The pointer is `by` along the axis from where it went down, to the right or downwards.
+pub fn Live.pull(mut l: Live, by: f64, rtl: bool) {
+    if l.split is .Some(d) {
+        let g = d.group.clone()
+        g.drag(if rtl && g.axis() == .Horizontal { -by } else { by })
+        l.split = .Some(SplitDrag { split: d.split, at: d.at, group: move g })
+    }
+    if l.edge is .Some(d) { l.edge = .Some(EdgeDrag { raw: d.from + outward(d.side, by, rtl), ..d }) }
+}
+
+/// How much a dock grows when its edge moves by `by`.
+priv fn outward(side: panes.Side, by: f64, rtl: bool) -> f64 {
+    let grows = match side { .Left => !rtl, .Right => rtl, .Bottom => false }
+    if grows { by } else { -by }
+}
+
+/// The handle was let go.
+pub fn Live.release(mut l: Live, a: Area, room: Room, hidden: Set<str>) -> Option<Edit> {
+    if std.mem.take(mut l.split) is .Some(d) {
+        let g = d.group.clone()
+        return a.resized(d.split, g.release(), hidden)
+    }
+    let .Some(d) = std.mem.take(mut l.edge) else { return .None }
+    // A press that did not move is not a resize.
+    if d.raw == d.from { return .None }
+    a.edge_let_go(d.side, d.raw, room, hidden)
+}
+
+priv fn Area.edge_let_go(a: Area, side: panes.Side, raw: f64, room: Room, hidden: Set<str>) -> Option<Edit> {
+    let .Some(d) = a.dock(side) else { return .None }
+    let .Some(size) = sizing(d, room.size, opposite(a, side, hidden)).released(raw) else { return .Some(.DockOpen { side, open: false }) }
+    if size == d.size { return .None }
+    .Some(.DockSize { side, size })
+}
+
+priv fn Area.resized(a: Area, split: u64, change: Option<panes.Change>, hidden: Set<str>) -> Option<Edit> {
+    let .Some(n) = a.node(split) else { return .None }
+    if change is .Some(.Resized { sizes, .. }) { return .Some(.Resize { split, sizes: split_sizes(n, hidden, sizes) }) }
+    .None
+}
+
+/// Moves `h` by `by` at once, to the right or downwards, as with an arrow key.
+pub fn Area.nudge(a: Area, h: Handle, by: f64, room: Room, hidden: Set<str>) -> Option<Edit> {
+    match h.grip {
+        .Split { split, at } => {
+            let .Some(n) = a.node(split) else { return .None }
+            let g = split_group(n, hidden, layout.Size { w: h.within.w, h: h.within.h })
+            a.resized(split, g.step(at, if room.rtl && h.axis == .Horizontal { -by } else { by }), hidden)
+        }
+        .Edge(side) => {
+            let .Some(d) = a.dock(side) else { return .None }
+            let s = sizing(d, room.size, opposite(a, side, hidden))
+            // Keys do not close it by accident.
+            let size = s.clamp(s.fit(d.size) + outward(side, by, room.rtl))
+            if size == d.size { .None } else { .Some(.DockSize { side, size }) }
+        }
+    }
+}
+
+/// Gives the two nodes beside `h` the same room, or a dock the size it has by default.
+pub fn Area.even(a: Area, h: Handle, room: Room, hidden: Set<str>) -> Option<Edit> {
+    match h.grip {
+        .Split { split, at } => {
+            let .Some(n) = a.node(split) else { return .None }
+            let g = split_group(n, hidden, layout.Size { w: h.within.w, h: h.within.h })
+            let .Some(sizes) = g.sizes() else { return .None }
+            if at + 1 >= sizes.len() { return .None }
+            a.resized(split, g.step(at, (sizes[at + 1] - sizes[at]) / 2.0), hidden)
+        }
+        .Edge(side) => if a.dock(side) is .Some(d) && d.size != DOCK_SIZE { a.edge_let_go(side, DOCK_SIZE, room, hidden) } else { .None }
+    }
+}
+
+/// The drawer goes on its way to `target` at the time `now`. Answers whether it is still moving.
+pub fn Live.slide(mut l: Live, target: Option<panes.Side>, now: f64, still: bool) -> bool {
+    if target is .Some(side) && !(l.drawer is .Some(d) && d.side == side) { l.drawer = .Some(Drawer { side, at: now }) }
+    let .Some(d) = l.drawer else { return false }
+    let shown = target.is_some()
+    let by = if still { 1.0 } else { (now - d.at).max(0.0) / SLIDE }
+    let part = (if shown { d.part + by } else { d.part - by }).min(1.0).max(0.0)
+    l.drawer = if !shown && part == 0.0 { .None } else { .Some(Drawer { side: d.side, part, at: now }) }
+    if shown { part < 1.0 } else { part > 0.0 }
+}
+
+/// How much of the drawer on `side` is in sight, slowing down towards the end.
+pub fn Live.drawer_part(l: Live, side: panes.Side) -> f64 {
+    let .Some(d) = l.drawer else { return 0.0 }
+    if d.side != side { return 0.0 }
+    let rest = 1.0 - d.part
+    1.0 - rest * rest * rest
+}
+
+/// Whether the strip of the bar `group` should scroll to the tab of `panel`, the displayed one, now
+/// that it is `width` wide: when it was not displayed before, and when the strip got narrower.
+pub fn Live.reveals(mut l: Live, group: u64, panel: str, width: f64) -> bool {
+    let was = l.seen.remove(group)
+    l.seen.insert(group, Revealed { panel: panel.clone(), width })
+    if was is .Some(s) { s.panel != panel || width < s.width } else { true }
+}

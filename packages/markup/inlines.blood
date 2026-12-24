@@ -1,0 +1,465 @@
+// Ported from nsh crates/nsh-base/src/text_view/markdown/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// The inline syntax of CommonMark and GitHub's Markdown: the spans of a paragraph's text. One pass
+/// finds code, links, HTML, line breaks and runs of markers, a second one writes the spans.
+namespace markup
+
+/// What a span of text is.
+@derive(Copy, Eq, Show)
+enum SpanKind {
+    Text
+    Emphasis
+    Strong
+    Delete
+    Code
+    Math
+    Break
+    Link
+    Image
+    FootnoteReference
+    Html
+}
+
+/// A span of inline content.
+@derive(Eq)
+struct Span {
+    kind: SpanKind
+    /// The text, the code, the formula, the HTML, an image's alternative text, a footnote's label
+    /// as it is matched.
+    text: str = ""
+    /// Where a link or an image points.
+    target: Option<Target> = .None
+    /// Its place in the text.
+    start: u64
+    end: u64
+    /// The span after it and all it holds.
+    next: u64 = 0
+}
+
+/// A part of the text in the first pass.
+priv struct Piece { part: Part, start: u64, end: u64 }
+
+priv enum Part {
+    /// Text as it is written.
+    Raw
+    /// Text that is written another way.
+    Written(str)
+    Break
+    Code(str)
+    Math(str)
+    Html
+    Footnote(str)
+    /// The run of markers at this place among the runs.
+    Run(u64)
+    /// The start of a link, or of an image.
+    Open(Target, bool)
+    /// The end of a link or an image.
+    Close
+}
+
+/// A `[` whose `]` has not been found yet.
+@derive(Copy)
+priv struct Bracket {
+    kind: BracketKind
+    /// Its piece, the text after it and the first run after it.
+    piece: u64
+    start: u64
+    run: u64
+}
+
+@derive(Copy, Eq)
+priv enum BracketKind { Link, Image, Footnote }
+
+/// The first pass over a text.
+priv struct Scan {
+    pieces: Vec<Piece> = []
+    runs: Vec<Run> = []
+    brackets: Vec<Bracket> = []
+    /// How many of the first brackets are around a link: no links themselves then.
+    around: u64 = 0
+    /// Where the text that is in no piece yet starts.
+    raw: u64 = 0
+    /// The lengths of the fences of code and formulas nothing closes any more.
+    open_code: Vec<u64> = []
+    open_math: Vec<u64> = []
+    /// The HTML constructs nothing closes any more.
+    open_html: Vec<HtmlEnd> = []
+    urls: UrlSearch = UrlSearch {}
+}
+
+/// The spans of `text`, each before what it holds. In a table's cell, `\|` is a `|` also in code.
+fn parse_inlines(text: str, definitions: Definitions, options: Options, cell: bool) -> Vec<Span> {
+    let s = Scan {}
+    let i: u64 = 0
+    while i < text.len() {
+        let end: Option<u64> = match text.byte(i) {
+            '\n' => .Some(s.line_break(text, i))
+            '\\' => s.escape(text, i)
+            '&' => s.reference(text, i)
+            '`' => .Some(s.raw_text(text, i, cell))
+            '$' => if options.math { .Some(s.raw_text(text, i, cell)) } else { .None }
+            '*' | '_' | '~' => .Some(s.run(text, i))
+            '<' => s.angle(text, i)
+            '[' => .Some(if byte_is(text, i + 1, '^') { s.bracket(i, i + 2, .Footnote) } else { s.bracket(i, i + 1, .Link) })
+            '!' => if byte_is(text, i + 1, '[') && !byte_is(text, i + 2, '^') { .Some(s.bracket(i, i + 2, .Image)) } else { .None }
+            ']' => s.close_bracket(text, i, definitions)
+            'h' | 'H' | 'w' | 'W' => s.url(text, i)
+            _ => .None
+        }
+        i = end ?? i + 1
+    }
+    s.text_to(text.len())
+    match_runs(mut s.runs, 0)
+    write_spans(text, s)
+}
+
+/// Ends the text before `at`.
+priv fn Scan.text_to(mut s: Scan, at: u64) {
+    if s.raw < at { s.pieces.push(Piece { part: .Raw, start: s.raw, end: at }) }
+    s.raw = at
+}
+
+/// Adds the part from `start` to `end`, after the text before it. Returns its end.
+priv fn Scan.add(mut s: Scan, move part: Part, start: u64, end: u64) -> u64 {
+    s.text_to(start)
+    s.pieces.push(Piece { part: move part, start, end })
+    s.raw = end
+    end
+}
+
+/// The line break at `at`: a hard one after two or more spaces.
+priv fn Scan.line_break(mut s: Scan, text: str, at: u64) -> u64 {
+    let start = at
+    let spaces = true
+    while start > s.raw && (text.byte(start - 1) == ' ' || text.byte(start - 1) == '\t') {
+        start -= 1
+        spaces = spaces && text.byte(start) == ' '
+    }
+    let hard = spaces && at - start >= 2
+    s.add(if hard { .Break } else { .Written("\n") }, start, skip_blanks(text, at + 1))
+}
+
+/// The `\` at `at`: before punctuation it makes it text, before a line break a hard one.
+priv fn Scan.escape(mut s: Scan, text: str, at: u64) -> Option<u64> {
+    if at + 1 >= text.len() { return .None }
+    let b = text.byte(at + 1)
+    if b == '\n' { return .Some(s.add(.Break, at, skip_blanks(text, at + 2))) }
+    if !is_ascii_punctuation(b) { return .None }
+    .Some(s.add(.Written(cut(text, at + 1, at + 2)), at, at + 2))
+}
+
+priv fn Scan.reference(mut s: Scan, text: str, at: u64) -> Option<u64> {
+    let (end, meant) = character_reference(text, at)?
+    .Some(s.add(.Written(meant), at, end))
+}
+
+/// The run of backticks or dollars at `at`: code or a formula up to the next run as long, else
+/// text.
+priv fn Scan.raw_text(mut s: Scan, text: str, at: u64, cell: bool) -> u64 {
+    let mark = text.byte(at)
+    let len = run_of(text, at, mark)
+    let from = at + len
+    let code = mark == '`'
+    if (if code { s.open_code.contains(len) } else { s.open_math.contains(len) }) { return from }
+    let close = from
+    loop {
+        close = find_byte(text, close, mark)
+        if close == text.len() {
+            if code { s.open_code.push(len) } else { s.open_math.push(len) }
+            return from
+        }
+        let size = run_of(text, close, mark)
+        if size == len { break }
+        close += size
+    }
+    let end = close + len
+    // A single `$` is a price unless text is right inside the pair and no digit after it.
+    if !code && len == 1 && (starts_or_ends_blank(text[from..close]) || (end < text.len() && is_ascii_digit(text.byte(end)))) { return from }
+    let content = cut(text, from, close)
+    if cell && content.contains("\\|") { content = std.text.replace(content, "\\|", "|") }
+    if content.len() > 2 && content.starts_with(" ") && content.ends_with(" ") && run_of(content, 0, ' ') < content.len() { content = cut(content, 1, content.len() - 1) }
+    s.add(if code { .Code(move content) } else { .Math(move content) }, at, end)
+}
+
+priv fn starts_or_ends_blank(s: str) -> bool { text_start(s, 0) > 0 || text_end(s, s.len()) < s.len() }
+
+priv fn Scan.run(mut s: Scan, text: str, at: u64) -> u64 {
+    let end = at + run_of(text, at, text.byte(at))
+    let spaced = s.urls.stop is .Some(stop) && stop == end
+    s.runs.push(read_run(text, at, end, spaced))
+    let run = s.runs.len() - 1
+    s.add(.Run(run), at, end)
+}
+
+/// The `<` at `at`: a URL in angle brackets, or HTML.
+priv fn Scan.angle(mut s: Scan, text: str, at: u64) -> Option<u64> {
+    if bracketed_url(text, at) is .Some((end, mail)) {
+        let url: str = cut(text, at + 1, end - 1)
+        return .Some(s.link_to(if mail { "mailto:$url" } else { url.clone() }, at, at + 1, end - 1, end))
+    }
+    let kind: Option<HtmlEnd> = match if at + 1 < text.len() { text.byte(at + 1) } else { ' ' } {
+        '?' => .Some(.Instruction)
+        '!' => if byte_is(text, at + 2, '-') { .Some(.Comment) } else if byte_is(text, at + 2, '[') { .Some(.Cdata) } else { .Some(.Declaration) }
+        _ => .None
+    }
+    if kind is .Some(k) && s.open_html.contains(k) { return .None }
+    let .Some(end) = html_end(text, at, text.len()) else {
+        // Its end is not further on either, unless this is no start of one.
+        if kind is .Some(k) && (k == .Instruction || std.text.matches_at(text, at, "<!--") || std.text.matches_at(text, at, "<![CDATA[")) { s.open_html.push(k) }
+        return .None
+    }
+    .Some(s.add(.Html, at, end))
+}
+
+/// A link from `start` to `end` whose text is written from `from` to `to`.
+priv fn Scan.link_to(mut s: Scan, move url: str, start: u64, from: u64, to: u64, end: u64) -> u64 {
+    let _ = s.add(.Open(Target { url: move url, title: .None }, false), start, from)
+    let _ = s.add(.Raw, from, to)
+    s.add(.Close, to, end)
+}
+
+/// The bare URL at `at`.
+priv fn Scan.url(mut s: Scan, text: str, at: u64) -> Option<u64> {
+    let end = s.urls.bare_url(text, at)?
+    let url: str = cut(text, at, end)
+    .Some(s.link_to(if url.byte(0) == 'w' || url.byte(0) == 'W' { "http://$url" } else { url.clone() }, at, at, end, end))
+}
+
+/// The start of a link, an image or a footnote's label from `at` to `end`.
+priv fn Scan.bracket(mut s: Scan, at: u64, end: u64, kind: BracketKind) -> u64 {
+    let _ = s.add(.Raw, at, end)
+    s.brackets.push(Bracket { kind, piece: s.pieces.len() - 1, start: end, run: s.runs.len() })
+    end
+}
+
+/// The `]` at `at`: with the last `[` a link, an image or a reference to a footnote, else text.
+priv fn Scan.close_bracket(mut s: Scan, text: str, at: u64, definitions: Definitions) -> Option<u64> {
+    let bracket = s.brackets.try_pop()?
+    let inside = s.brackets.len()
+    let refused = inside < s.around && bracket.kind != .Image
+    s.around = std.num.min<u64>(s.around, inside)
+    if refused { return .None }
+
+    let label = text[bracket.start..at]
+    if bracket.kind == .Footnote {
+        let name = label_name(label, definitions.notes.len())
+        if definitions.notes.contains(name) {
+            s.pieces.truncate(bracket.piece)
+            s.runs.truncate(bracket.run)
+            s.raw = bracket.start - 2
+            s.around = inside
+            return .Some(s.add(.Footnote(move name), bracket.start - 2, at + 1))
+        }
+    }
+
+    let after = at + 1
+    let found: Option<(u64, Target)> = .None
+    if byte_is(text, after, '(') { found = resource(text, after) }
+    if found is .None {
+        // A label after it says what it refers to; `[]` says it does itself.
+        let reference = if byte_is(text, after, '[') { label_end(text, after) } else { Option.Some(after) }
+        let own = text[(if bracket.kind == .Footnote { bracket.start - 1 } else { bracket.start })..at]
+        let name = ""
+        match reference {
+            .Some(end) => {
+                name = label_name(if end > after { text[after + 1..end - 1] } else { own }, definitions.links.len())
+                after = end
+            }
+            .None => if byte_is(text, after + 1, ']') {
+                name = label_name(own, definitions.links.len())
+                after += 2
+            }
+        }
+        if definitions.links.lookup(name) is .Some(target) { found = .Some((after, move target)) }
+    }
+    let (end, target) = found?
+    s.text_to(at)
+    match_runs(mut s.runs, bracket.run)
+    s.pieces[bracket.piece].part = .Open(move target, bracket.kind == .Image)
+    if bracket.kind == .Footnote {
+        // Its `^` is the first character of the link's text.
+        s.pieces[bracket.piece].end -= 1
+        let _ = s.pieces.insert(bracket.piece + 1, Piece { part: .Raw, start: bracket.start - 1, end: bracket.start }) ?? ()
+    }
+    if bracket.kind != .Image { s.around = inside }
+    .Some(s.add(.Close, at, end))
+}
+
+/// The label `text` as it is matched, empty when there are no definitions (`count`) or it is too
+/// long for one.
+priv fn label_name(text: str, count: u64) -> str { if count == 0 || text.len() > 4000 { "" } else { normalize_label(text) } }
+
+/// The destination and title in parentheses at `at` (`(url "title")`), and where they end.
+priv fn resource(text: str, at: u64) -> Option<(u64, Target)> {
+    let i = skip_space(text, at + 1, text.len())
+    if byte_is(text, i, ')') { return .Some((i + 1, Target { url: "", title: .None })) }
+    let (end, url) = destination(text, i)?
+    let title: Option<str> = .None
+    i = skip_space(text, end, text.len())
+    if i > end && link_title(text, i) is .Some((after, written)) {
+        title = .Some(written)
+        i = skip_space(text, after, text.len())
+    }
+    if byte_is(text, i, ')') { .Some((i + 1, Target { url: move url, title: move title })) } else { .None }
+}
+
+/// The second pass: spans that are inside each other, and the text between them in one piece.
+priv struct Writer {
+    spans: Vec<Span> = []
+    open: Vec<u64> = []
+    /// How many links and images are open.
+    links: u64 = 0
+    /// Text as it is written that is not in a span yet.
+    from: u64 = 0
+    to: u64 = 0
+    /// Whether text goes on in the last span.
+    joins: bool = false
+}
+
+priv fn write_spans(text: str, move s: Scan) -> Vec<Span> {
+    let w = Writer {}
+    for piece in move s.pieces {
+        let start = piece.start
+        let end = piece.end
+        match move piece.part {
+            .Raw => w.raw(text, start, end)
+            .Run(at) => {
+                let run = start
+                for kind in s.runs[at].closes {
+                    run += marker_size(kind)
+                    w.close(text, run)
+                }
+                w.raw(text, s.runs[at].start, s.runs[at].end)
+                let opens = s.runs[at].opens
+                run = s.runs[at].end
+                for i in 0..opens.len() {
+                    let kind = opens[opens.len() - 1 - i]
+                    w.open(text, Span { kind, start: run, end: run })
+                    run += marker_size(kind)
+                }
+            }
+            .Written(written) => w.write(text, .Text, move written, start, end)
+            .Break => w.write(text, .Break, "", start, end)
+            .Code(code) => w.write(text, .Code, move code, start, end)
+            .Math(tex) => w.write(text, .Math, move tex, start, end)
+            .Html => w.write(text, .Html, without_indents(text[start..end]), start, end)
+            .Footnote(label) => w.write(text, .FootnoteReference, move label, start, end)
+            .Open(target, image) => {
+                w.open(text, Span { kind: if image { .Image } else { .Link }, target: .Some(move target), start, end })
+                w.links += 1
+            }
+            .Close => {
+                w.close(text, end)
+                w.links -= 1
+            }
+        }
+    }
+    w.end_raw(text)
+    std.mem.take(mut w.spans)
+}
+
+priv fn marker_size(kind: SpanKind) -> u64 { if kind == .Emphasis { 1 } else { 2 } }
+
+/// Adds the text from `from` to `to` as it is written.
+priv fn Writer.raw(mut w: Writer, text: str, from: u64, to: u64) {
+    if from == to { return }
+    if from != w.to { w.end_raw(text) }
+    if w.from == w.to { w.from = from }
+    w.to = to
+}
+
+/// Writes the text not in a span yet, the mail addresses in it as links.
+priv fn Writer.end_raw(mut w: Writer, text: str) {
+    let from = w.from
+    let to = w.to
+    w.from = to
+    if from == to { return }
+    if w.links == 0 {
+        let at = std.text.find_byte_in(text, from, to, '@')
+        while at < to {
+            if bare_mail(text, from, at, to) is .Some(mail) {
+                w.push(.Text, cut(text, from, mail.start), from, mail.start)
+                w.push_open(Span { kind: .Link, target: .Some(Target { url: mail.url.clone(), title: .None }), start: mail.start, end: mail.end })
+                w.push(.Text, cut(text, mail.start, mail.end), mail.start, mail.end)
+                w.pop_open(mail.end)
+                from = mail.end
+                at = mail.end
+            } else {
+                at += 1
+            }
+            at = std.text.find_byte_in(text, at, to, '@')
+        }
+    }
+    w.push(.Text, cut(text, from, to), from, to)
+}
+
+/// Adds a span that holds no others, after the text before it.
+priv fn Writer.write(mut w: Writer, text: str, kind: SpanKind, move content: str, start: u64, end: u64) {
+    w.end_raw(text)
+    w.push(kind, move content, start, end)
+}
+
+/// Adds a span that holds no others: text to the text before it.
+priv fn Writer.push(mut w: Writer, kind: SpanKind, move content: str, start: u64, end: u64) {
+    let last = w.spans.len()
+    if kind == .Text {
+        if content.is_empty() { return }
+        if w.joins {
+            w.spans[last - 1].text.push(content)
+            w.spans[last - 1].end = end
+            return
+        }
+    }
+    w.joins = kind == .Text
+    w.spans.push(Span { kind, text: move content, start, end, next: last + 1 })
+}
+
+priv fn Writer.open(mut w: Writer, text: str, move span: Span) {
+    w.end_raw(text)
+    w.push_open(move span)
+}
+
+priv fn Writer.push_open(mut w: Writer, move span: Span) {
+    w.joins = false
+    w.spans.push(move span)
+    w.open.push(w.spans.len() - 1)
+}
+
+/// Ends the last open span at `end`.
+priv fn Writer.close(mut w: Writer, text: str, end: u64) {
+    w.end_raw(text)
+    w.pop_open(end)
+}
+
+priv fn Writer.pop_open(mut w: Writer, end: u64) {
+    let .Some(at) = w.open.try_pop() else { return }
+    w.joins = false
+    if w.spans[at].kind == .Image {
+        // An image is its text only.
+        let alt = ""
+        let i = at + 1
+        while i < w.spans.len() {
+            let span = w.spans[i].kind
+            if span == .Text || span == .Code || span == .Math || span == .Html { alt.push(w.spans[i].text) }
+            i = if span == .Image { w.spans[i].next } else { i + 1 }
+        }
+        w.spans.truncate(at + 1)
+        w.spans[at].text = move alt
+    }
+    w.spans[at].end = end
+    w.spans[at].next = w.spans.len()
+}
+
+/// `text` without the white space its lines after the first one start with.
+priv fn without_indents(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) != '\n' || i < from { continue }
+        out.push(text[from..i + 1])
+        from = i + 1
+        while from < text.len() && (text.byte(from) == ' ' || text.byte(from) == '\t') { from += 1 }
+    }
+    out.push(text[from..text.len()])
+    move out
+}

@@ -1,0 +1,241 @@
+// Ported from nsh crates/nsh-core/src/image/header.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The type and the size of an image, read from its first bytes without decoding it.
+namespace pickers
+
+/// A size in pixels.
+@derive(Copy, Eq, Show, Hash) pub struct PixelSize { pub width: u32 = 0, pub height: u32 = 0 }
+
+/// Whether it holds no pixels, which stands for a size that is not known.
+pub fn PixelSize.is_empty(s: PixelSize) -> bool { s.width == 0 || s.height == 0 }
+
+@derive(Copy, Eq, Show, Hash) pub enum ImageType { Png, Jpeg, Gif, Webp, Bmp, Tiff, Heic, Avif }
+
+/// `image/png`.
+pub fn ImageType.mime(t: ImageType) -> str {
+    match t {
+        .Png => "image/png"
+        .Jpeg => "image/jpeg"
+        .Gif => "image/gif"
+        .Webp => "image/webp"
+        .Bmp => "image/bmp"
+        .Tiff => "image/tiff"
+        .Heic => "image/heic"
+        .Avif => "image/avif"
+    }
+}
+
+/// The type of the image `bytes` holds, or `None` if it is none of these.
+pub fn image_type(bytes: [u8]) -> Option<ImageType> {
+    if has(bytes, 0, b"\x89PNG\r\n\x1a\n") { return .Some(.Png) }
+    if has(bytes, 0, b"\xff\xd8\xff") { return .Some(.Jpeg) }
+    if has(bytes, 0, b"GIF87a") || has(bytes, 0, b"GIF89a") { return .Some(.Gif) }
+    if has(bytes, 0, b"RIFF") && has(bytes, 8, b"WEBP") { return .Some(.Webp) }
+    if has(bytes, 0, b"II*\0") || has(bytes, 0, b"MM\0*") { return .Some(.Tiff) }
+    // Two letters alone could begin a text, so the length of the second header has to fit too.
+    if has(bytes, 0, b"BM") && is_bmp_header(low(bytes, 14, 4)?) { return .Some(.Bmp) }
+    if has(bytes, 4, b"ftyp") { return heif_type(bytes) }
+    .None
+}
+
+priv fn is_bmp_header(size: u64) -> bool {
+    match size {
+        12 | 16 | 40 | 52 | 56 | 64 | 108 | 124 => true
+        _ => false
+    }
+}
+
+/// The size of the image `bytes` holds, turned as its file format says. An orientation in the Exif
+/// data of a photo is not applied. `None` if the bytes hold no image or end before its size.
+pub fn image_size(bytes: [u8]) -> Option<PixelSize> {
+    let size = match image_type(bytes)? {
+        .Png => if has(bytes, 12, b"IHDR") { sized(high(bytes, 16, 4)?, high(bytes, 20, 4)?) } else { return .None }
+        .Jpeg => jpeg_size(bytes)?
+        .Gif => sized(low(bytes, 6, 2)?, low(bytes, 8, 2)?)
+        .Webp => webp_size(bytes)?
+        .Bmp => bmp_size(bytes)?
+        .Tiff => tiff_size(bytes)?
+        .Heic => heif_size(bytes)?
+        .Avif => heif_size(bytes)?
+    }
+    if size.is_empty() { .None } else { .Some(size) }
+}
+
+priv fn sized(width: u64, height: u64) -> PixelSize {
+    if width > 0xffff_ffff || height > 0xffff_ffff { return PixelSize {} }
+    PixelSize { width: width.to_u32(), height: height.to_u32() }
+}
+
+/// Whether `part` stands at `at`.
+priv fn has(bytes: [u8], at: u64, part: [u8]) -> bool {
+    at <= bytes.len && bytes.len - at >= part.len && std.bytes.eq(bytes[at..at + part.len], part)
+}
+
+/// The number in `count` bytes at `at`, the highest byte first.
+priv fn high(bytes: [u8], at: u64, count: u64) -> Option<u64> {
+    if at > bytes.len || bytes.len - at < count { return .None }
+    let n: u64 = 0
+    for i in at..at + count { n = n << 8 | bytes[i].to_u64() }
+    .Some(n)
+}
+
+/// The number in `count` bytes at `at`, the lowest byte first.
+priv fn low(bytes: [u8], at: u64, count: u64) -> Option<u64> {
+    if at > bytes.len || bytes.len - at < count { return .None }
+    let n: u64 = 0
+    for i in 0..count { n = n | bytes[at + i].to_u64() << (8 * i) }
+    .Some(n)
+}
+
+/// Walks the segments to the frame header.
+priv fn jpeg_size(bytes: [u8]) -> Option<PixelSize> {
+    let at: u64 = 2
+    loop {
+        if high(bytes, at, 1)? != 0xff { return .None }
+        // Any number of these may come before a marker.
+        while high(bytes, at, 1)? == 0xff { at += 1 }
+        let marker = high(bytes, at, 1)?
+        at += 1
+        if marker == 0x01 || marker >= 0xd0 && marker <= 0xd8 { continue }
+        if marker == 0xd9 || marker == 0xda { return .None }
+        let is_frame = marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc
+        if is_frame { return .Some(sized(high(bytes, at + 5, 2)?, high(bytes, at + 3, 2)?)) }
+        at += high(bytes, at, 2)?
+    }
+}
+
+priv fn webp_size(bytes: [u8]) -> Option<PixelSize> {
+    if has(bytes, 12, b"VP8 ") { return .Some(sized(low(bytes, 26, 2)? & 0x3fff, low(bytes, 28, 2)? & 0x3fff)) }
+    if has(bytes, 12, b"VP8L") {
+        let packed = low(bytes, 21, 4)?
+        return .Some(sized((packed & 0x3fff) + 1, (packed >> 14 & 0x3fff) + 1))
+    }
+    if has(bytes, 12, b"VP8X") { return .Some(sized(low(bytes, 24, 3)? + 1, low(bytes, 27, 3)? + 1)) }
+    .None
+}
+
+priv fn bmp_size(bytes: [u8]) -> Option<PixelSize> {
+    let header = low(bytes, 14, 4)?
+    if header == 12 { return .Some(sized(low(bytes, 18, 2)?, low(bytes, 20, 2)?)) }
+    let height = low(bytes, 22, 4)?
+    // Below zero the rows run from the top down.
+    .Some(sized(low(bytes, 18, 4)?, if height >= 0x8000_0000 { 0x1_0000_0000 - height } else { height }))
+}
+
+priv fn tiff_size(bytes: [u8]) -> Option<PixelSize> {
+    let little = has(bytes, 0, b"II")
+    let directory = ordered(bytes, little, 4, 4)?
+    let width: u64 = 0
+    let height: u64 = 0
+    for i in 0..ordered(bytes, little, directory, 2)? {
+        let entry = directory + 2 + i * 12
+        let tag = ordered(bytes, little, entry, 2)?
+        if tag != 0x100 && tag != 0x101 { continue }
+        // A short number lies in the first two bytes of the value.
+        let value = ordered(bytes, little, entry + 8, if ordered(bytes, little, entry + 2, 2)? == 3 { 2 } else { 4 })?
+        if tag == 0x100 { width = value } else { height = value }
+        if width > 0 && height > 0 { break }
+    }
+    .Some(sized(width, height))
+}
+
+/// A number of a TIFF, which says itself which byte comes first.
+priv fn ordered(bytes: [u8], little: bool, at: u64, count: u64) -> Option<u64> {
+    if little { low(bytes, at, count) } else { high(bytes, at, count) }
+}
+
+/// A box of a HEIF file: what it holds lies between `from` and `to`.
+@derive(Copy) priv struct Part { name: u64, from: u64, to: u64 }
+
+/// The box at `at` of those that end at `to`.
+priv fn part_at(bytes: [u8], at: u64, to: u64) -> Option<Part> {
+    if at >= to { return .None }
+    let size = high(bytes, at, 4)?
+    let name = high(bytes, at + 4, 4)?
+    let from = at + 8
+    if size == 1 {
+        size = high(bytes, from, 8)?
+        from += 8
+    }
+    // Zero reaches to the end.
+    let end = if size == 0 { to } else if size > to - at { return .None } else { at + size }
+    if end < from { return .None }
+    .Some(Part { name, from, to: end })
+}
+
+priv fn find_part(bytes: [u8], from: u64, to: u64, name: [u8]) -> Option<Part> {
+    let wanted = high(name, 0, 4)?
+    let at = from
+    loop {
+        let p = part_at(bytes, at, to)?
+        if p.name == wanted { return .Some(p) }
+        at = p.to
+    }
+}
+
+/// The brands in the first box say what the images inside are coded with.
+priv fn heif_type(bytes: [u8]) -> Option<ImageType> {
+    let brands = part_at(bytes, 0, bytes.len)?
+    let at = brands.from
+    let still = false
+    while at + 4 <= brands.to {
+        if has(bytes, at, b"avif") || has(bytes, at, b"avis") { return .Some(.Avif) }
+        for hevc in [b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx"] {
+            if has(bytes, at, hevc) { return .Some(.Heic) }
+        }
+        if has(bytes, at, b"mif1") || has(bytes, at, b"msf1") { still = true }
+        // After the first brand comes its version.
+        at += if at == brands.from { 8 } else { 4 }
+    }
+    if still { .Some(.Heic) } else { .None }
+}
+
+/// The size of the main image. Its properties are found by their numbers, because the tiles and the
+/// thumbnail have sizes of their own.
+priv fn heif_size(bytes: [u8]) -> Option<PixelSize> {
+    let meta = find_part(bytes, 0, bytes.len, b"meta")?
+    let all = find_part(bytes, meta.from + 4, meta.to, b"iprp")?
+    let list = find_part(bytes, all.from, all.to, b"ipco")?
+    let own = main_properties(bytes, meta, all) ?? []
+    let largest = PixelSize {}
+    let main = PixelSize {}
+    let turned = false
+    let number: u64 = 1
+    let size_name = high(b"ispe", 0, 4)?
+    let turn_name = high(b"irot", 0, 4)?
+    let at = list.from
+    while part_at(bytes, at, list.to) is .Some(p) {
+        if p.name == size_name {
+            let size = sized(high(bytes, p.from + 4, 4)?, high(bytes, p.from + 8, 4)?)
+            if own.contains(number) { main = size }
+            if size.width.to_u64() * size.height.to_u64() > largest.width.to_u64() * largest.height.to_u64() { largest = size }
+        }
+        if p.name == turn_name && own.contains(number) { turned = high(bytes, p.from, 1)? & 1 == 1 }
+        at = p.to
+        number += 1
+    }
+    let size = if main.is_empty() { largest } else { main }
+    .Some(if turned { PixelSize { width: size.height, height: size.width } } else { size })
+}
+
+/// The numbers of the main image's properties.
+priv fn main_properties(bytes: [u8], meta: Part, all: Part) -> Option<Vec<u64>> {
+    let main = find_part(bytes, meta.from + 4, meta.to, b"pitm")?
+    let id = high(bytes, main.from + 4, if high(bytes, main.from, 1)? == 0 { 2 } else { 4 })?
+    let links = find_part(bytes, all.from, all.to, b"ipma")?
+    let id_size: u64 = if high(bytes, links.from, 1)? == 0 { 2 } else { 4 }
+    let is_wide = high(bytes, links.from + 3, 1)? & 1 == 1
+    let at = links.from + 8
+    for i in 0..high(bytes, links.from + 4, 4)? {
+        let item = high(bytes, at, id_size)?
+        let count = high(bytes, at + id_size, 1)?
+        at += id_size + 1
+        let out: Vec<u64> = []
+        for k in 0..count {
+            // The highest bit says that a reader must know the property.
+            out.push(if is_wide { high(bytes, at, 2)? & 0x7fff } else { high(bytes, at, 1)? & 0x7f })
+            at += if is_wide { 2 } else { 1 }
+        }
+        if item == id { return .Some(out) }
+    }
+    .None
+}

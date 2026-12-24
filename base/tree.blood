@@ -85,9 +85,10 @@ pub fn tree_with<Msg>(
     let steps: Vec<TreeStep> = []
     let base = style.new().clip()
     // Without a row that could show it, the ring goes around the tree.
-    if state.tree.is_empty() && v.state(key).focus_visible { base = (move base).outline(2.0, -2.0, c.ring) }
+    if state.tree.is_empty() && v.mem.state(v.next_id(key)).focus_visible { base = (move base).outline(2.0, -2.0, c.ring) }
 
-    let wants = native.WANTS_FOCUS | native.WANTS_KEYS | native.FOCUSABLE | native.TAB_STOP
+    // Escape ends a drag or the editing before it closes a dialog around the tree.
+    let wants = native.WANTS_FOCUS | native.WANTS_KEYS | native.WANTS_ESCAPE | native.FOCUSABLE | native.TAB_STOP
     let root = v.open(key, (move base).with(o.style.clone()), if live { wants } else { 0 }, native.Access { role: .Tree, label: o.label.clone(), disabled: !live })
     let list = v.id_of("list")
     let rows = native.child_id(list, "rows", 0)
@@ -96,7 +97,7 @@ pub fn tree_with<Msg>(
     let at = seen ?? layout.Rect { h: env.height }
     let g = TreeGeo {
         row_h: if o.row_height > 0.0 { o.row_height } else if env.touch { 44.0 } else { 28.0 }, indent: o.indent, mark: if env.touch { 24.0 } else { 16.0 }
-        count: state.tree.len(), top: TREE_PAD + (if v.bounds_of(head) is .Some(b) { b.h } else { 0.0 }), off: 0.0, view: at, rtl: env.rtl,
+        count: state.tree.len(), top: TREE_PAD + (if v.bounds_of(head) is .Some(b) { b.h } else { 0.0 }), off: 0.0, view: at, rtl: v.is_rtl(),
     }
     g.off = v.scroll_of(list).y.min(g.furthest()).max(0.0)
 
@@ -148,6 +149,7 @@ pub fn tree_with<Msg>(
     if kept is .Some(i) && i < first { tree_row(mut v, state, o, g, i, live, root, mut steps, draw) }
     for i in first..end { tree_row(mut v, state, o, g, i, live, root, mut steps, draw) }
     if kept is .Some(i) && i >= end { tree_row(mut v, state, o, g, i, live, root, mut steps, draw) }
+    if live && state.tree.cursor() is .Some(i) { tree_active(mut v, root, v.id_of(state.tree.row(i).id)) }
     if o.guides { tree_guides(mut v, state.tree, g, first, end) }
     if state.drag is .Some(d) && d.drop is .Some(drop) { tree_mark(mut v, state.tree, g, drop) }
     v.close()
@@ -175,7 +177,7 @@ pub fn tree_with<Msg>(
         tree_ghost(mut v, state.tree, d, layout.Point { x: at.x + held.at.x, y: at.y + held.at.y })
     }
     if live && state.renaming.is_none() && v.mem.state(root).focused && v.key_at(root) is .Some(k) {
-        if tree_step(state, o, tree_press(k, env), k, g) is .Some(step) {
+        if tree_step(state, o, tree_press(k, env, g.rtl), k, g) is .Some(step) {
             v.stop()
             steps.push(step)
         }
@@ -241,7 +243,7 @@ priv fn tree_row<Msg>(
     let c = v.colors()
     let row = state.tree.row(i)
     let on = live && !row.disabled
-    let at = v.state(row.id)
+    let at = v.mem.state(v.next_id(row.id))
     // Of two items with one id the first is meant.
     let edit: Option<str> = if on && state.renaming is .Some(e) && e.id == row.id && state.tree.row_of(e.id) == Option.Some(i) { .Some(e.text.clone()) } else { .None }
     let moving = if state.drag is .Some(d) { d.ids.contains(row.id) } else { false }
@@ -250,7 +252,6 @@ priv fn tree_row<Msg>(
     let look = style.new().row().items(.Center).gap(4.0).rounded(small_radius(c)).font_size(14.0).with(o.row.clone())
     if row.selected { look = (move look).bg(c.primary.opacity(0.1)).with(o.selected.clone()) } else if at.hovered && on && !state.is_dragging() { look = (move look).bg(c.accent) }
     look = (move look).absolute().top(i.to_f64() * g.row_h).left(0.0).right(0.0).h(g.row_h)
-    if g.rtl { look.box.dir = .RowReverse }
     look = if g.rtl { tree_ends(move look, TREE_INSET, g.start_of(row.depth)) } else { tree_ends(move look, g.start_of(row.depth), TREE_INSET) }
     if !row.matches { look = (move look).color(c.muted_foreground) }
     if row.focused && state.keyed && live && edit.is_none() { look = (move look).outline(2.0, -2.0, c.ring) }
@@ -262,7 +263,7 @@ priv fn tree_row<Msg>(
     let hears = on && edit.is_none()
     let wants = native.WANTS_HOVER | (if !hears { 0 } else if drags { native.WANTS_POINTER } else { native.WANTS_PRESS })
     let access = native.Access {
-        role: .TreeItem, label: row.label.clone(), level: row.depth.to_u32() + 1, disabled: !on, selected: if row.selected { .Yes } else { .No }
+        role: .TreeItem, label: row.label.clone(), level: row.depth.to_u32() + 1, disabled: !on, selected: if row.selected { .Yes } else { .No }, busy: row.loading
         expanded: if !row.folder { .Unset } else if row.expanded { .Yes } else { .No }
         checked: match row.check { .None => .Unset, .Some(.On) => .Yes, .Some(.Off) => .No, .Some(.Mixed) => .Mixed }
     }
@@ -277,11 +278,10 @@ priv fn tree_row<Msg>(
     if edit is .Some(text) { tree_field(mut v, row, text, g, root, mut steps) }
     else if !o.own_names {
         // No wider than it is: a name that runs the other way stays beside its icon, too.
-        v.text("name", tree_line(row.label), style.new().shrink(1.0).text_align(if g.rtl { .End } else { .Start }).truncate())
+        v.text("name", tree_line(row.label), style.new().shrink(1.0).min_w(0.0).truncate())
     }
     // Where it is narrow the name gets shorter, and what is behind it keeps its size.
     let tail = style.new().row().items(.Center).justify(.End).gap(4.0).shrink(0.0)
-    if g.rtl { tail.box.dir = .RowReverse }
     if edit.is_none() && !o.own_names { tail = (move tail).grow(1.0) }
     let _ = v.open("tail", move tail)
     draw(mut v, .Tail(row.clone()))
@@ -321,10 +321,16 @@ priv fn tree_row<Msg>(
 /// The name on one line, whatever is in it.
 priv fn tree_line(label: str) -> str { if label.contains("\n") { std.text.join(label.split("\n"), " ") } else { label.clone() } }
 
+/// The focus stays on the tree, so a screen reader is told which row the keys act on, while there is one.
+priv fn tree_active<Msg>(mut v: native.View<Msg>, root: u64, row: u64) {
+    if v.is_inside(row, root) { let _ = v.amend(root, { mut n => n.access.active = row }) }
+}
+
 /// The keys go on from what was pressed. On touch screens there are none.
 priv fn tree_focus<Msg>(mut v: native.View<Msg>, id: u64) { if !v.env().touch && !v.mem.state(id).focused { v.ask(.Focus(id)) } }
 
 priv fn tree_ends(move s: style.Style, left: f64, right: f64) -> style.Style {
+    s.box.padding = layout.Edges.all(.Px(0.0))
     s.box.padding.left = .Px(left)
     s.box.padding.right = .Px(right)
     s
@@ -361,7 +367,6 @@ priv fn tree_check<Msg>(mut v: native.View<Msg>, row: structure.TreeRow, check: 
 /// field goes away with it.
 priv fn tree_field<Msg>(mut v: native.View<Msg>, row: structure.TreeRow, text: str, g: TreeGeo, root: u64, mut steps: Vec<TreeStep>) {
     let c = v.colors()
-    let align: style.TextAlign = if g.rtl { .End } else { .Start }
     let frame = style.new().grow(1.0).w(0.0).h((g.row_h - 4.0).min(28.0)).justify(.Center).pad_x(3.0).rounded(small_radius(c)).bg(c.background).border(1.0, c.ring)
     // The frame is drawn around the place of the name, which stays where it was.
     if g.rtl { frame.box.margin.right = .Px(-4.0) } else { frame.box.margin.left = .Px(-4.0) }
@@ -372,7 +377,7 @@ priv fn tree_field<Msg>(mut v: native.View<Msg>, row: structure.TreeRow, text: s
         .Some(.Focus { on, .. }) => if !on { steps.push(if v.number(box) == TREE_CANCELS { .CancelRename } else { .Rename }) }
         _ => ()
     }
-    let _ = v.text_input("name", native.Field { text: text.clone(), hint: row.label.clone() }, style.new().w_full().font_size(14.0).text_align(align))
+    let _ = v.text_input("name", native.Field { text: text.clone(), label: row.label.clone() }, style.new().w_full().font_size(14.0))
     if v.key_at(id) is .Some(k) && (k.key == "Enter" || k.key == "Escape") {
         v.stop()
         if k.key == "Escape" { v.keep(box, .Number(TREE_CANCELS)) }
@@ -436,11 +441,11 @@ priv fn tree_mark<Msg>(mut v: native.View<Msg>, t: structure.Tree, g: TreeGeo, d
 /// What is being dragged, beside the pointer.
 priv fn tree_ghost<Msg>(mut v: native.View<Msg>, t: structure.Tree, d: structure.TreeDrag, at: layout.Point) {
     let c = v.colors()
-    let anchor = native.Anchor { side: .Bottom, gap: 12.0, point: layout.Point { x: at.x + 12.0, y: at.y }, at_point: true }
+    let anchor = native.Anchor { side: .Bottom, gap: 12.0, along: 12.0, point: at, at_point: true }
     let _ = v.open_overlay("ghost", anchor, panel(c).row().items(.Center).gap(6.0).pad_x(8.0).pad_y(4.0).font_size(13.0).max_w(240.0),
         native.PASSIVE | native.NO_POINTER, native.Access { hidden: true })
     let id = d.ids.get(0) ?? ""
-    v.text("name", if t.row_of(id) is .Some(i) { tree_line(t.row(i).label) } else { id }, style.new().shrink(1.0).truncate())
+    v.text("name", if t.row_of(id) is .Some(i) { tree_line(t.row(i).label) } else { id }, style.new().shrink(1.0).min_w(0.0).truncate())
     if d.ids.len() > 1 { v.text("more", "+${d.ids.len() - 1}", style.new().shrink(0.0).color(c.muted_foreground)) }
     v.close_overlay()
 }
@@ -450,7 +455,7 @@ priv fn tree_mods(mods: u32, env: native.Env) -> structure.Modifiers {
 }
 
 /// The key as `structure` reads it, with left and right traded where the text runs from the right.
-priv fn tree_press(k: native.Key, env: native.Env) -> structure.Press {
+priv fn tree_press(k: native.Key, env: native.Env, rtl: bool) -> structure.Press {
     let named: structure.Key = match k.key {
         "ArrowUp" => .Up, "ArrowDown" => .Down, "ArrowLeft" => .Left, "ArrowRight" => .Right
         "Home" => .Home, "End" => .End, "PageUp" => .PageUp, "PageDown" => .PageDown
@@ -459,7 +464,7 @@ priv fn tree_press(k: native.Key, env: native.Env) -> structure.Press {
     }
     let m = tree_mods(k.mods, env)
     structure.Press {
-        key: named.mirrored(env.rtl), shift: m.shift, command: m.command, alt: k.mods & native.ALT != 0,
+        key: named.mirrored(rtl), shift: m.shift, command: m.command, alt: k.mods & native.ALT != 0,
         other: k.mods & (if env.apple { native.CTRL } else { native.SUPER }) != 0, repeat: k.repeat, at: env.now,
     }
 }

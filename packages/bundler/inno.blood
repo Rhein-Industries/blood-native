@@ -1,0 +1,204 @@
+// Ported from nsh crates/nsh-cli/src/windows.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The Windows installer: a script for Inno Setup 6, whose compiler makes the installer from it.
+///
+/// It installs for the current user without asking for an administrator, into
+/// `%LOCALAPPDATA%\Programs\<name>`, with a shortcut in the Start menu that has the app's id, which the
+/// taskbar and notifications go by. A newer version installs over the older one and closes the running app.
+/// The app's data stays, also when the app is uninstalled.
+namespace bundler
+
+/// `value` for a setting or a quoted parameter, where `{` starts a constant and `"` ends the text.
+priv fn inno_text(value: str) -> str { value.replace("{", "{{").replace("\"", "\"\"") }
+
+/// `value` for a Pascal string.
+priv fn pascal_text(value: str) -> str { value.replace("'", "''") }
+
+/// The paths `windows.remove_on_uninstall` names, as Inno Setup writes them: in the app's folder in
+/// `%APPDATA%`, or in its `data_dir`.
+priv fn uninstall_removes(app: App) -> Vec<str> fails { Problem } {
+    let home = "$${homeDir}"
+    let base = "{userappdata}\\${app.id}"
+    if app.data_dir.starts_with(home) {
+        let rest = app.data_dir[home.len..app.data_dir.len].clone().replace("/", "\\")
+        base = "{%USERPROFILE}${without_end(inno_text(rest))}"
+    } else if !app.data_dir.is_empty() {
+        base = without_end(inno_text(app.data_dir.replace("/", "\\")))
+    }
+    let out: Vec<str> = []
+    for path in app.windows.remove_on_uninstall {
+        if !is_data_path(path) {
+            fail Problem {
+                message: "windows.remove_on_uninstall: \"$path\" is not a path of names inside the app's data folder",
+            }
+        }
+        out.push("$base\\${inno_text(path.replace("/", "\\"))}")
+    }
+    out
+}
+
+/// `path` without the `\` at its end.
+priv fn without_end(path: str) -> str {
+    let end = path.len
+    while end > 0 && path.byte(end - 1) == '\\' { end -= 1 }
+    path[0..end].clone()
+}
+
+/// The Inno Setup script that installs the folder of [[windows_folder]]. Write it as `<stem>.iss` next to
+/// that folder, which is named `<stem>` too, where the stem is [[file_stem]] of the app's name.
+/// [[inno_setup]] compiles it.
+pub fn inno_script(app: App, folder: Tree) -> str fails { Problem } {
+    app.check()?
+    let name = inno_text(app.name)
+    // Setup reads the constants of these on the user's machine; its compiler takes the names of files here as
+    // they are.
+    let files = file_stem(app.name)
+    let stem = inno_text(files)
+    let exe_file = windows_program_name(app)
+    let exe = inno_text(exe_file)
+    let arch = match pe_arch(part(folder, exe_file)?) {
+        .Some("arm64") => "arm64",
+        .Some("x64") => "x64compatible",
+        _ => fail Problem { message: "$exe_file is not a Windows program for x64 or arm64" },
+    }
+    let out = """
+        ; Compile with Inno Setup 6 (ISCC.exe).
+        [Setup]
+        AppId=${app.id}
+        AppName=$name
+        AppVersion=${app.version}
+        AppVerName=$name ${app.version}
+        DefaultDirName={autopf}\\$stem
+        DefaultGroupName=$stem
+        DisableProgramGroupPage=yes
+        DisableDirPage=auto
+        PrivilegesRequired=lowest
+        ArchitecturesAllowed=$arch
+        ArchitecturesInstallIn64BitMode=$arch
+        MinVersion=10.0.17763
+        OutputBaseFilename=$files-setup
+        Compression=lzma2
+        SolidCompression=yes
+        WizardStyle=modern
+        CloseApplications=force
+        UninstallDisplayIcon={app}\\$exe
+        UninstallDisplayName=$name
+
+        """
+    if folder.find("icon.ico") is .Some(_) { out.push("SetupIconFile=$files\\icon.ico\n") }
+    out.push("\n[Tasks]\nName: \"desktopicon\"; Description: \"{cm:CreateDesktopIcon}\"; GroupDescription: \"{cm:AdditionalIcons}\"; Flags: unchecked\n")
+    // A file the last version had in one of these folders and this one has not must not stay.
+    let folders = folder.entries.filter { e => e.is_folder() && !e.path.contains("/") }
+    if !folders.is_empty() { out.push("\n[InstallDelete]\n") }
+    for f in folders { out.push("Type: filesandordirs; Name: \"{app}\\${inno_text(f.path)}\"\n") }
+    out.push("\n[Files]\nSource: \"$files\\*\"; DestDir: \"{app}\"; Flags: ignoreversion recursesubdirs createallsubdirs\n")
+    let shortcut = "$stem\"; Filename: \"{app}\\$exe\"; AppUserModelID: \"${app.id}\""
+    out.push("\n[Icons]\nName: \"{autoprograms}\\$shortcut\nName: \"{autodesktop}\\$shortcut; Tasks: desktopicon\n")
+    let removes = uninstall_removes(app)?
+    if !removes.is_empty() { out.push("\n[UninstallDelete]\n") }
+    for path in removes { out.push("Type: filesandordirs; Name: \"$path\"\n") }
+    // Inside a constant `%` starts an escape.
+    let title = app.name.replace("%", "%25").replace(",", "%2c").replace("{", "%7b").replace("}", "%7d")
+    let run = "Filename: \"{app}\\$exe\"; Description: \"{cm:LaunchProgram,${title.replace("\"", "\"\"")}}\""
+    out.push("\n[Run]\n$run; Flags: nowait postinstall skipifsilent\n")
+    out.push(uninstall_code(app.id, pascal_text(exe_file)))
+    out
+}
+
+/// A number of 128 bits.
+@derive(Copy)
+priv struct Wide { hi: u64, lo: u64 }
+
+/// Times the prime of the 128-bit FNV-1a hash, 2^88 + 0x13b, without what does not fit.
+@overflow(wrap)
+priv fn Wide.times_prime(n: Wide) -> Wide {
+    let low = (n.lo & 0xffffffff) * 0x13b
+    let high = (n.lo >> 32) * 0x13b + (low >> 32)
+    Wide { hi: n.hi * 0x13b + (high >> 32) + (n.lo << 24), lo: (high << 32) | (low & 0xffffffff) }
+}
+
+/// The class Windows starts when someone presses a notification of the app, as the registry names it. The app
+/// registers it while it runs, so the name has to follow from the app's id, and in the way nsh makes it.
+priv fn notification_class(id: str) -> str {
+    let hash = Wide { hi: 0x6c62272e07bb0142, lo: 0x62b821756295c58d }
+    for b in std.bytes.of_str("nsh.notifications:$id") {
+        hash.lo = hash.lo ^ b.to_u64()
+        hash = hash.times_prime()
+    }
+    // The version and the variant of a random class id.
+    let hi = std.text.fmt_hex_u64_upper((hash.hi & 0xffffffffffff0fff) | 0x4000, 16)
+    let lo = std.text.fmt_hex_u64_upper((hash.lo & 0x3fffffffffffffff) | 0x8000000000000000, 16)
+    "{${hi[0..8]}-${hi[8..12]}-${hi[12..16]}-${lo[0..4]}-${lo[4..16]}}"
+}
+
+/// What the uninstaller does besides removing files: the app's notification registration goes, and its login
+/// item (a value of the `Run` key named by the app's id) when that starts this installation's program. The
+/// value may be quoted, have `/`, a `\\?\` prefix or environment variables; both readings of it count,
+/// because Setup does not tell whether Windows would expand it.
+priv fn uninstall_code(id: str, exe: str) -> str {
+    let run = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    """
+
+        [Code]
+        function ExpandVariables(Source: String; Target: String; Size: DWORD): DWORD;
+          external 'ExpandEnvironmentStringsW@kernel32.dll stdcall';
+
+        function Expanded(const Value: String): String;
+        var
+          Buffer: String;
+          Size: DWORD;
+        begin
+          Result := Value;
+          Size := ExpandVariables(Value, #0, 0);
+          if Size = 0 then
+            Exit;
+          SetLength(Buffer, Size);
+          if ExpandVariables(Value, Buffer, Size) > 0 then
+            Result := Copy(Buffer, 1, Size - 1);
+        end;
+
+        function ProgramOf(Command: String): String;
+        var
+          Quote: Integer;
+        begin
+          StringChangeEx(Command, #9, ' ', True);
+          Result := TrimLeft(Command);
+          if Copy(Result, 1, 1) = '"' then
+          begin
+            Delete(Result, 1, 1);
+            Quote := Pos('"', Result);
+            if Quote > 0 then
+              Result := Copy(Result, 1, Quote - 1);
+          end
+          else if Pos(' ', Result) > 0 then
+            Result := Copy(Result, 1, Pos(' ', Result) - 1);
+          StringChangeEx(Result, '/', '\\', True);
+          if CompareText(Copy(Result, 1, 8), '\\\\?\\UNC\\') = 0 then
+            Result := '\\' + Copy(Result, 8, Length(Result))
+          else if Copy(Result, 1, 4) = '\\\\?\\' then
+            Delete(Result, 1, 4);
+        end;
+
+        procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+        var
+          Command, Exe: String;
+        begin
+          if CurUninstallStep <> usUninstall then
+            Exit;
+          RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\AppUserModelId\\$id');
+          RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\CLSID\\${notification_class(id)}');
+          if not RegQueryStringValue(HKEY_CURRENT_USER, '$run', '$id', Command) then
+            Exit;
+          Exe := ExpandConstant('{app}') + '\\$exe';
+          if (CompareText(ProgramOf(Command), Exe) = 0)
+            or (CompareText(ProgramOf(Expanded(Command)), Exe) = 0) then
+            RegDeleteValue(HKEY_CURRENT_USER, '$run', '$id');
+        end;
+
+        """
+}
+
+/// The command that compiles the script into `<stem>-setup.exe` in the folder `out`. Inno Setup only runs on
+/// Windows, or under Wine.
+pub fn inno_setup(script: str, out: str) -> Command {
+    Command { program: "ISCC.exe", args: ["/Q", "/O$out", script.clone()] }
+}

@@ -1,0 +1,659 @@
+// Ported from nsh crates/nsh-core/src/core/list.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace lists
+
+/// One layout: measures rows, then sends the scroll of the last change of the items, then anchors.
+priv fn lay_out(mut l: List, sizes: [(u64, f64)]) {
+    let kept = 0.0
+    for (i, size) in sizes { kept += l.measured(i, size) }
+    l.offset += kept
+    kept += take_splice_scroll(mut l)
+    let _ = anchor_end(mut l, kept)
+}
+
+/// Items `from` up to `to`, all of one size.
+priv fn all_of(from: u64, to: u64, size: f64) -> Vec<(u64, f64)> { [(i, size) for i in from..to] }
+
+test "measuring moves the rows below, and scrolls for a row above the viewport" {
+    let l = rows_of(100, 50.0, 400.0)
+    l.offset = 1000.0
+    assert l.measured(0, 80.0) == 30.0
+    assert l.item_at(1) == 80.0
+    assert l.blocks().total == 100.0 * 50.0 + 30.0
+    assert l.measured(30, 10.0) == 0.0
+    // The same size again, or none, changes nothing.
+    assert l.measured(0, 80.0) == 0.0
+    assert l.measured(0, 0.0 / 0.0) == 0.0
+    assert l.measured_size(0) == .Some(80.0)
+    assert l.measured(100, 80.0) == 0.0
+}
+
+test "a row below the end of content that shrank does not scroll" {
+    // A footer gives way to a new row.
+    let l = rows_of(1, 50.0, 145.0)
+    l.set_extra(.Footer, true)
+    let _ = l.measured_extra(.Footer, 235.0)
+    assert l.measured(0, 60.0) == 0.0
+    l.offset = 150.0
+    l.set_count(2)
+    // The content will end at 60 + 129 + 40 = 229, so the list reaches 84, above the new row.
+    assert l.measured_extra(.Footer, 40.0) == 0.0
+    assert l.measured(1, 129.0) == 0.0
+    assert l.blocks().total == 229.0
+}
+
+test "rows measured above the viewport together keep the rows in view, in any order" {
+    for order in [[47u64, 48, 49], [49, 48, 47], [48, 49, 47]] {
+        let l = rows_of(100, 50.0, 400.0)
+        l.offset = 2500.0
+        let scroll = 0.0
+        for i in order { scroll += l.measured(i, 200.0) }
+        assert scroll == 450.0
+        l.offset += scroll
+        let _ = anchor_end(mut l, scroll)
+        assert in_viewport(l, 50) == 0.0
+    }
+}
+
+/// 20 rows of 100 points under a header of 160, in a list that loads at its start.
+priv fn loads_above(header: f64) -> List {
+    let l = rows_of(20, 50.0, 650.0)
+    l.options.more_at_start = .Some(1.0)
+    l.header = .Some(header)
+    for i in 0..20 { let _ = measure(mut l, i, 100.0) }
+    l
+}
+
+test "rows that arrive in view above the first one keep it in place when measured" {
+    for header in [160.0f64, 0.0] {
+        for offset in [0.0f64, 13.0] {
+            for order in [[17u64, 18, 19], [19, 18, 17], [18, 17, 19]] {
+                let l = loads_above(header)
+                l.offset = offset
+                let before = in_viewport(l, 0)
+                l.splice(0, 0, 20)
+                let _ = take_splice_scroll(mut l)
+                assert in_viewport(l, 20) == before
+                // The new rows in view first, then the rest from the bottom up.
+                for i in order { let _ = measure(mut l, i, 100.0) }
+                for i in 0..17 { let _ = measure(mut l, 16 - i, 100.0) }
+                assert in_viewport(l, 20) == before
+            }
+        }
+    }
+}
+
+test "a row that arrives below the first one in view pushes the rows below it" {
+    // Row 10 starts the viewport. At 1030 it is cut, and row 11 starts 70 points down.
+    for (offset, first) in [(1000.0f64, 10u64), (1030.0, 11)] {
+        let l = rows_of(20, 50.0, 650.0)
+        for i in 0..20 { let _ = measure(mut l, i, 100.0) }
+        l.offset = offset
+        let top = in_viewport(l, first)
+        l.splice(first + 1, 0, 1)
+        let _ = take_splice_scroll(mut l)
+        let _ = measure(mut l, first + 1, 100.0)
+        assert in_viewport(l, first) == top
+        assert in_viewport(l, first + 2) == top + 200.0
+    }
+}
+
+test "the first layout does not scroll" {
+    let l = rows_of(20, 50.0, 650.0)
+    l.options.more_at_start = .Some(1.0)
+    l.header = .Some(160.0)
+    for i in [3u64, 0, 2, 1, 4, 5] { assert measure(mut l, i, 100.0) == 0.0 }
+    assert in_viewport(l, 0) == 160.0
+}
+
+test "a scroll command ends keeping the row that rows arrived above" {
+    let l = loads_above(160.0)
+    l.splice(0, 0, 20)
+    let _ = take_splice_scroll(mut l)
+    go_to(mut l, .Index { index: 0, position: 0.0, shift: 0.0 })
+    for i in 0..5 { assert measure(mut l, i, 100.0) == 0.0 }
+}
+
+test "a scroll of the user ends keeping the row that rows arrived above" {
+    let l = loads_above(160.0)
+    l.splice(0, 0, 20)
+    let _ = take_splice_scroll(mut l)
+    l.reported(l.offset - 300.0, 0, 0)
+    let before = in_viewport(l, 20)
+    assert measure(mut l, 19, 100.0) == 0.0
+    assert in_viewport(l, 20) == before + 50.0
+}
+
+test "a row cut by the start of the viewport and first measured there keeps the rows below" {
+    for (size, scroll) in [(46.0f64, -4.0f64), (80.0, 30.0)] {
+        // 30 of the 50 points of row 20 are above the viewport, and row 21 starts 20 points down.
+        let l = rows_of(100, 50.0, 400.0)
+        l.offset = 1030.0
+        assert measure(mut l, 20, size) == scroll
+        assert l.item_at(21) - l.offset == 20.0
+    }
+    // So does a row that arrives right after the cut one, now above the viewport.
+    let l = with_cells(100, 1030.0)
+    l.splice(21, 0, 1)
+    let _ = take_splice_scroll(mut l)
+    assert l.item_at(22) - l.offset == 20.0
+    assert l.item_at(21) < l.offset
+    assert measure(mut l, 21, 46.0) == -4.0
+    assert l.item_at(22) - l.offset == 20.0
+}
+
+test "a cut row measured before keeps its start when it changes" {
+    let l = rows_of(100, 50.0, 400.0)
+    let _ = measure(mut l, 20, 50.0)
+    l.offset = 1010.0
+    assert measure(mut l, 20, 180.0) == 0.0
+    assert l.item_at(20) - l.offset == -10.0
+    assert l.item_at(21) - l.offset == 170.0
+}
+
+test "a row in view moves the rows below it" {
+    let l = rows_of(100, 50.0, 400.0)
+    l.offset = 1030.0
+    assert measure(mut l, 22, 30.0) == 0.0
+    assert l.item_at(21) - l.offset == 20.0
+    assert l.item_at(23) - l.offset == 100.0
+    // At its start the list stays there.
+    let l = rows_of(100, 50.0, 400.0)
+    assert measure(mut l, 0, 30.0) == 0.0
+    assert l.offset == 0.0 && l.item_at(1) == 30.0
+    // A row that starts a pixel's rounding above the viewport shows whole.
+    let l = rows_of(100, 50.0, 400.0)
+    l.offset = 1000.5
+    assert measure(mut l, 20, 46.0) == 0.0
+    assert l.item_at(21) - l.offset == 45.5
+    // A row taller than the viewport, with no other starting in view.
+    let l = rows_of(100, 50.0, 400.0)
+    let _ = measure(mut l, 20, 600.0)
+    l.offset = 1100.0
+    assert measure(mut l, 20, 550.0) == 0.0
+    assert l.offset == 1100.0 && l.item_at(21) == 1550.0
+}
+
+test "a header at the top does not scroll the list" {
+    let l = rows_of(0, 50.0, 400.0)
+    l.set_extra(.Empty, true)
+    assert l.measured_extra(.Empty, 65.0) == 0.0
+    let l = rows_of(100, 50.0, 400.0)
+    // Only a part that the list has is measured.
+    assert l.measured_extra(.Header, 30.0) == 0.0 && l.blocks().body == 0.0
+    l.set_extra(.Header, true)
+    assert l.measured_extra(.Header, 30.0) == 0.0
+    // Scrolled past it, the rows in view stay.
+    l.offset = 500.0
+    assert l.measured_extra(.Header, 40.0) == 10.0
+    l.set_inverted(true)
+    assert l.measured_extra(.Header, 50.0) == 0.0
+}
+
+test "a list that rests at its end stays there while rows above are measured" {
+    let l = rows_of(100, 50.0, 400.0)
+    l.set_alignment(.Bottom)
+    let _ = anchor_end(mut l, 0.0)
+    let end = l.content_len() - 400.0
+    assert l.offset == end
+    // A row above comes out shorter and one in view taller by as much: the end stays.
+    let kept = l.measured(50, 30.0)
+    assert kept == -20.0
+    assert l.measured(99, 70.0) == 0.0
+    l.offset += kept
+    let scroll = anchor_end(mut l, kept)
+    assert l.content_len() - 400.0 == end
+    assert kept + scroll == 0.0 && l.offset == end
+    // The end is not lost while a row added there waits for its size either.
+    l.splice(100, 0, 1)
+    let _ = take_splice_scroll(mut l)
+    let kept = l.measured(51, 30.0)
+    l.offset += kept
+    assert anchor_end(mut l, kept) == 0.0
+    let _ = l.measured(100, 34.0)
+    assert anchor_end(mut l, 0.0) == 34.0
+    assert l.offset == l.content_len() - 400.0
+    // Scrolled up, the list stays where the user put it.
+    let up = l.content_len() - 400.0 - 500.0
+    l.reported(up, 0, 0)
+    let kept = l.measured(52, 30.0)
+    l.offset += kept
+    assert anchor_end(mut l, kept) == 0.0
+    assert l.offset == up + kept
+}
+
+test "an animated follow is for content that grows, not for a new size of the list" {
+    for resized in [false, true] {
+        let l = rows_of(100, 50.0, 400.0)
+        l.set_follow_end(.Some(40.0), true)
+        l.offset = l.content_len() - 400.0
+        let _ = anchor_end(mut l, 0.0)
+        // By more than a quarter of the viewport.
+        assert l.measured(99, 250.0) == 0.0
+        l.resized = resized
+        let scroll = anchor_end(mut l, 0.0)
+        assert l.animated_end == !resized
+        assert scroll == if resized { 200.0 } else { 0.0 }
+        assert !l.resized
+    }
+}
+
+test "small steps to the end are not animated" {
+    let l = rows_of(100, 50.0, 400.0)
+    l.set_follow_end(.Some(40.0), true)
+    l.offset = l.content_len() - 400.0
+    let _ = anchor_end(mut l, 0.0)
+    let _ = l.measured(99, 70.0)
+    assert anchor_end(mut l, 0.0) == 20.0
+    assert !l.animated_end
+}
+
+test "a row that grows under its own animation is not followed" {
+    let l = followed_list()
+    l.revealing = true
+    let _ = l.measured(99, 80.0)
+    assert anchor_end(mut l, 0.0) == 0.0
+    // The next growth is again.
+    let _ = l.measured(99, 90.0)
+    assert anchor_end(mut l, 0.0) == 40.0
+}
+
+test "lists that rest at their end" {
+    let l = rows_of(100, 50.0, 400.0)
+    l.set_alignment(.Bottom)
+    // The list opens there, with its window.
+    assert anchor_end(mut l, 0.0) == 4600.0
+    let _ = l.update_window()
+    assert bound(l).contains(99) && !bound(l).contains(0)
+    // A row added at the end moves none in the content, and one scroll follows once it is measured.
+    let row = l.to_content(l.item_at(90), 50.0)
+    l.splice(100, 0, 1)
+    assert take_splice_scroll(mut l) == 0.0
+    assert anchor_end(mut l, 0.0) == 0.0
+    assert l.measured(100, 34.0) == 0.0
+    assert anchor_end(mut l, 0.0) == 34.0
+    assert l.to_content(l.item_at(90), 50.0) == row
+    // So does the last row growing.
+    let anchor = l.measured(100, 80.0)
+    assert anchor + anchor_end(mut l, 0.0) == 46.0
+    assert l.to_content(l.item_at(90), 50.0) == row
+    // Rows added at the top leave what shows in place.
+    let before = on_screen(l, 95, 50.0)
+    l.splice(0, 0, 10)
+    assert take_splice_scroll(mut l) == 500.0
+    assert anchor_end(mut l, 0.0) == 0.0
+    assert on_screen(l, 105, 50.0) == before
+    // Scrolled up, growth below is let be. Back at the end it is followed again.
+    l.reported(l.content_len() - 900.0, 0, 0)
+    l.splice(l.count, 0, 1)
+    let _ = take_splice_scroll(mut l)
+    assert anchor_end(mut l, 0.0) == 0.0
+    let _ = l.measured(l.count - 1, 50.0)
+    let _ = anchor_end(mut l, 0.0)
+    l.reported(l.content_len() - 400.0, 0, 0)
+    l.splice(l.count, 0, 1)
+    let _ = take_splice_scroll(mut l)
+    assert anchor_end(mut l, 0.0) == 0.0
+    let _ = l.measured(l.count - 1, 50.0)
+    assert anchor_end(mut l, 0.0) == 50.0
+    // A page whose last row the window does not reach is followed by its estimate, as that row would
+    // never be measured otherwise.
+    l.splice(l.count, 0, 100)
+    assert anchor_end(mut l, 0.0) == 5000.0
+}
+
+test "the platform finishes its bounce at the end alone" {
+    let l = rows_of(20, 50.0, 400.0)
+    l.set_alignment(.Bottom)
+    l.set_follow_end(.Some(80.0), false)
+    for i in 0..20 { let _ = l.measured(i, 50.0) }
+    let _ = anchor_end(mut l, 0.0)
+    for past in [0.25f64, 10.0, 30.0, 60.0, 30.0, 10.0, 0.25, 0.0] {
+        l.reported(600.0 + past, 0, 0)
+        assert anchor_end(mut l, 0.0) == 0.0
+        assert l.offset == 600.0 + past
+    }
+}
+
+test "short content rests at the bottom" {
+    let l = rows_of(2, 50.0, 400.0)
+    l.set_alignment(.Bottom)
+    assert anchor_end(mut l, 0.0) == 0.0
+    assert l.content_len() == 400.0
+    assert l.to_content(l.item_at(0), 50.0) == 300.0
+    assert l.to_content(l.item_at(1), 50.0) == 350.0
+    assert l.update_window().binds.len() == 2
+    // With one more they rise, and nothing scrolls.
+    l.splice(2, 0, 1)
+    assert anchor_end(mut l, 0.0) == 0.0
+    assert l.to_content(l.item_at(0), 50.0) == 250.0
+}
+
+test "a list under a bar follows its end" {
+    // Offsets start at minus the leading inset, where short content rests.
+    let l = rows_of(2, 50.0, 956.0)
+    l.set_follow_end(.Some(80.0), false)
+    l.inset = Ends { start: 116.0, end: 0.0 }
+    assert l.measured(0, 176.0) == 0.0
+    assert l.measured(1, 176.0) == 0.0
+    l.reported(-116.0, 0, 0)
+    assert anchor_end(mut l, 0.0) == 0.0
+    assert l.offset_limits() == Ends { start: -116.0, end: -116.0 }
+    // A keyboard takes part of the viewport as the last row outgrows it.
+    l.viewport = 609.0
+    assert l.measured(1, 442.0) == 0.0
+    assert anchor_end(mut l, 0.0) == 125.0
+    assert l.offset == 9.0
+    // The trailing inset is scrolled past too.
+    l.inset = Ends { start: 116.0, end: 34.0 }
+    assert l.end_offset() == 43.0
+    assert l.offset_limits() == Ends { start: -116.0, end: 43.0 }
+    // Scrolled up past the threshold, growth below is let be.
+    let _ = anchor_end(mut l, 0.0)
+    l.reported(-116.0, 0, 0)
+    let _ = l.measured(1, 500.0)
+    assert anchor_end(mut l, 0.0) == 0.0
+}
+
+/// Where item 0 of an inverted list ends on the screen.
+priv fn first_ends_at(l: List) -> f64 { on_screen(l, 0, 50.0) + 50.0 }
+
+test "an inverted list rests with its first item above the trailing inset" {
+    // A chat with a card over its top and a composer over its bottom.
+    let l = rows_of(40, 50.0, 800.0)
+    l.set_inverted(true)
+    l.inset = Ends { start: 120.0, end: 100.0 }
+    let _ = anchor_end(mut l, 0.0)
+    assert first_ends_at(l) == 700.0
+    assert l.offset == l.offset_limits().end
+    // The rows in view are the ones above the composer.
+    assert natural_offset(l) == -100.0
+    assert l.viewable_items() == .Some(Span { first: 0, last: 13 })
+    // At its start a new message shows, until the user scrolls away.
+    l.options.more_at_start = .Some(1.0)
+    assert !keeps_rows_at(l, natural_offset(l))
+    l.offset -= 2.0 * SLACK
+    assert keeps_rows_at(l, natural_offset(l))
+    l.offset += 2.0 * SLACK
+    // The end, with the oldest rows, is at the top under the card.
+    assert l.end_offset() == -120.0
+    // The composer grows a line and shrinks again.
+    l.inset = Ends { start: 120.0, end: 140.0 }
+    assert anchor_end(mut l, 0.0) == 40.0
+    assert first_ends_at(l) == 660.0
+    l.inset = Ends { start: 120.0, end: 100.0 }
+    assert anchor_end(mut l, 0.0) == -40.0
+    assert first_ends_at(l) == 700.0
+    // One shorter than the screen lies between the insets.
+    let l = rows_of(3, 50.0, 800.0)
+    l.set_inverted(true)
+    l.inset = Ends { start: 120.0, end: 100.0 }
+    let _ = anchor_end(mut l, 0.0)
+    assert l.offset_limits() == Ends { start: -120.0, end: -120.0 }
+    assert l.offset == -120.0
+    assert first_ends_at(l) == 700.0
+    assert on_screen(l, 2, 50.0) == 550.0
+    assert l.viewable_items() == .Some(Span { first: 0, last: 2 })
+    l.inset = Ends { start: 120.0, end: 140.0 }
+    assert anchor_end(mut l, 0.0) == 0.0
+    assert l.offset == -120.0
+    assert first_ends_at(l) == 660.0
+}
+
+test "an inverted list scrolled within its trailing inset keeps the rows in view" {
+    let l = rows_of(100, 50.0, 400.0)
+    l.set_inverted(true)
+    l.options.more_at_start = .Some(1.0)
+    l.inset = Ends { start: 0.0, end: 100.0 }
+    let _ = anchor_end(mut l, 0.0)
+    assert l.offset == 4700.0
+    let _ = l.measured(0, 50.0)
+    let _ = anchor_end(mut l, 0.0)
+    l.reported(4650.0, 0, 0)
+    assert natural_offset(l) == -50.0
+    // Item 0 grows down under the composer, and the rows above stay.
+    let before = on_screen(l, 1, 50.0)
+    l.offset += l.measured(0, 60.0)
+    let _ = anchor_end(mut l, 0.0)
+    assert on_screen(l, 1, 50.0) == before
+    // So they do when a message arrives.
+    l.splice(0, 0, 1)
+    let _ = take_splice_scroll(mut l)
+    let _ = anchor_end(mut l, 0.0)
+    assert on_screen(l, 2, 50.0) == before
+}
+
+test "an inverted list that loads at its start keeps the rows in view" {
+    let l = rows_of(100, 50.0, 400.0)
+    l.set_inverted(true)
+    l.options.more_at_start = .Some(1.0)
+    let _ = anchor_end(mut l, 0.0)
+    assert !l.update_window().near_start
+    l.reported(5000.0 - 400.0 - 1000.0, 0, 0)
+    assert !l.update_window().near_start
+    l.reported(5000.0 - 400.0 - 200.0, 0, 0)
+    assert l.update_window().near_start
+    // Newer items arrive before item 0, and the rows on the screen stay.
+    let before = on_screen(l, 4, 50.0)
+    l.splice(0, 0, 4)
+    let scrolled = take_splice_scroll(mut l)
+    assert scrolled + anchor_end(mut l, 0.0) == 0.0
+    assert on_screen(l, 8, 50.0) == before
+    // Measuring them changes nothing either.
+    let offset = l.offset
+    let anchor = l.measured(0, 80.0)
+    l.offset += anchor
+    assert anchor + anchor_end(mut l, 0.0) == 0.0
+    assert l.offset == offset
+    // At the start, what arrives there shows.
+    let l = rows_of(100, 50.0, 400.0)
+    l.set_inverted(true)
+    l.options.more_at_start = .Some(1.0)
+    let _ = anchor_end(mut l, 0.0)
+    l.splice(0, 0, 1)
+    let _ = take_splice_scroll(mut l)
+    let _ = anchor_end(mut l, 0.0)
+    assert natural_offset(l) == 0.0
+    // One that does not load there keeps its distance from the end wherever it is.
+    let l = rows_of(100, 50.0, 400.0)
+    l.set_inverted(true)
+    let _ = anchor_end(mut l, 0.0)
+    l.reported(5000.0 - 400.0 - 200.0, 0, 0)
+    l.splice(0, 0, 4)
+    assert take_splice_scroll(mut l) == 0.0
+    let _ = anchor_end(mut l, 0.0)
+    assert natural_offset(l) == 200.0
+}
+
+test "inverted lists open at their end and keep their distance from it" {
+    let l = rows_of(100, 50.0, 400.0)
+    l.set_inverted(true)
+    assert anchor_end(mut l, 0.0) == 5000.0 - 400.0
+    assert l.to_content(l.item_at(0), 50.0) == 4950.0
+    let rows = indices(l.update_window().binds)
+    // The overscan past the end goes the other way.
+    assert rows == span_of(0, 24)
+    // Older items come after the last one.
+    l.set_count(120)
+    assert anchor_end(mut l, 0.0) == 1000.0
+    assert l.offset == 5600.0
+    assert l.to_content(l.item_at(0), 50.0) == 5950.0
+    // A short list is at the bottom.
+    let l = rows_of(2, 50.0, 400.0)
+    l.set_inverted(true)
+    let _ = anchor_end(mut l, 0.0)
+    assert l.offset == 0.0
+    assert l.to_content(l.item_at(0), 50.0) == 350.0
+}
+
+test "a list follows its end within the threshold" {
+    let l = rows_of(100, 50.0, 400.0)
+    l.set_follow_end(.Some(10.0), false)
+    // It opens where it is.
+    assert anchor_end(mut l, 0.0) == 0.0
+    l.offset = 5000.0 - 400.0
+    let _ = l.measured(99, 80.0)
+    assert anchor_end(mut l, 0.0) == 30.0
+    assert l.offset == 5030.0 - 400.0
+    // Scrolled up, what grows below is let be.
+    l.offset = 1000.0
+    let _ = l.measured(99, 120.0)
+    assert anchor_end(mut l, 0.0) == 0.0
+    assert l.offset == 1000.0
+    // Nothing follows without the option.
+    let l = rows_of(100, 50.0, 400.0)
+    let _ = anchor_end(mut l, 0.0)
+    l.offset = 5000.0 - 400.0
+    let _ = l.measured(99, 80.0)
+    assert anchor_end(mut l, 0.0) == 0.0
+}
+
+test "a list near its end and its start keeps a page that arrives above" {
+    let l = rows_of(12, 66.0, 449.0)
+    l.set_follow_end(.Some(100.0), false)
+    lay_out(mut l, all_of(0, 12, 66.0))
+    l.reported(30.0, 0, 0)
+    lay_out(mut l, [])
+    let before = on_screen(l, 0, 66.0)
+    l.splice(0, 0, 6)
+    lay_out(mut l, all_of(0, 6, 66.0))
+    assert l.offset < l.content_len() - l.viewport - 100.0
+    assert on_screen(l, 6, 66.0) == before
+}
+
+/// An inverted chat of 100 rows, scrolled up into its history: rows 84 to 92 are in view.
+priv fn inverted_history(loads: bool) -> List {
+    let l = rows_of(100, 50.0, 400.0)
+    l.set_inverted(true)
+    l.options.more_at_start = if loads { Option.Some(1.0) } else { .None }
+    let _ = anchor_end(mut l, 0.0)
+    l.reported(400.0, 0, 0)
+    l
+}
+
+test "an inverted list keeps the rows in view as a page arrives and rows are measured" {
+    let l = inverted_history(true)
+    let before = on_screen(l, 84, 50.0)
+    l.splice(100, 0, 10)
+    lay_out(mut l, [(93, 80.0)])
+    assert on_screen(l, 84, 50.0) == before
+    // In two layouts.
+    let l = inverted_history(true)
+    l.splice(100, 0, 10)
+    lay_out(mut l, [])
+    assert on_screen(l, 84, 50.0) == before
+    lay_out(mut l, [(93, 80.0)])
+    assert on_screen(l, 84, 50.0) == before
+    // With a row below the viewport that grows too.
+    let l = inverted_history(true)
+    l.splice(100, 0, 10)
+    lay_out(mut l, [(80, 80.0), (93, 80.0)])
+    assert on_screen(l, 84, 50.0) == before
+}
+
+test "an inverted list that does not load at its start keeps its distance from the end" {
+    let l = inverted_history(false)
+    let distance = l.content_len() - l.offset
+    l.splice(100, 0, 10)
+    lay_out(mut l, [(93, 80.0), (80, 80.0)])
+    assert l.content_len() - l.offset == distance
+    let l = inverted_near_its_end(20.0)
+    l.options.more_at_start = .None
+    let distance = l.content_len() - l.offset
+    lay_out(mut l, [(0, 120.0), (3, 90.0)])
+    assert l.content_len() - l.offset == distance
+}
+
+test "an inverted list at its start shows the newest row" {
+    let l = inverted_history(true)
+    l.reported(l.anchored_end ?? -1.0, 0, 0)
+    l.splice(100, 0, 10)
+    lay_out(mut l, [(0, 80.0), (8, 80.0)])
+    assert l.offset == l.content_len() - l.viewport
+    let l = inverted_near_its_end(0.0)
+    lay_out(mut l, [(0, 120.0)])
+    assert l.offset == l.content_len() - l.viewport
+}
+
+/// An inverted chat that loads at its start, its newest rows measured, scrolled up by `natural`.
+priv fn inverted_near_its_end(natural: f64) -> List {
+    let l = inverted_history(true)
+    l.reported(l.anchored_end ?? -1.0, 0, 0)
+    lay_out(mut l, all_of(0, 10, 50.0))
+    l.reported((l.anchored_end ?? -1.0) - natural, 0, 0)
+    lay_out(mut l, [])
+    l
+}
+
+priv fn top_on_screen(l: List, i: u64) -> f64 { on_screen(l, i, l.row_len(i)) }
+
+test "a row of an inverted list grows at its bottom while the user reads above" {
+    // 20 points of the newest row are below the viewport, and a reply streams into it.
+    let l = inverted_near_its_end(20.0)
+    let newest = top_on_screen(l, 0)
+    let above = top_on_screen(l, 1)
+    assert newest > 300.0 && newest < 400.0
+    for size in [80.0f64, 140.0, 141.5] {
+        lay_out(mut l, [(0, size)])
+        assert top_on_screen(l, 0) == newest
+        assert top_on_screen(l, 1) == above
+    }
+    // A row whole in view grows the same way: the newer rows below it move.
+    let row = top_on_screen(l, 3)
+    let older = top_on_screen(l, 4)
+    let newer = top_on_screen(l, 2)
+    lay_out(mut l, [(3, 90.0)])
+    assert top_on_screen(l, 3) == row
+    assert top_on_screen(l, 4) == older
+    assert top_on_screen(l, 2) == newer + 40.0
+    lay_out(mut l, [(3, 60.0)])
+    assert top_on_screen(l, 4) == older
+    assert top_on_screen(l, 2) == newer + 10.0
+}
+
+test "a row of an inverted list measured for the first time or cut at the top grows up" {
+    let l = inverted_near_its_end(20.0)
+    let below = top_on_screen(l, 7)
+    lay_out(mut l, [(8, 70.0)])
+    assert top_on_screen(l, 7) == below
+    let below = top_on_screen(l, 9)
+    lay_out(mut l, [(10, 70.0)])
+    assert top_on_screen(l, 9) == below
+}
+
+test "a list keeps the rows in view when rows above are measured" {
+    let l = rows_of(100, 50.0, 400.0)
+    l.reported(1000.0, 0, 0)
+    let before = l.item_at(25) - l.offset
+    l.splice(100, 0, 10)
+    lay_out(mut l, [(15, 80.0), (30, 80.0)])
+    assert l.item_at(25) - l.offset == before
+}
+
+test "a list at its end follows it through rounded offsets" {
+    // Each report is a little short of where the list put itself. That is not the user scrolling up.
+    let l = rows_of(100, 18.0, 677.714)
+    l.set_alignment(.Bottom)
+    for i in 0..100 { let _ = l.measured(i, 18.0) }
+    let _ = anchor_end(mut l, 0.0)
+    for _ in 0..30 {
+        let at = l.count
+        l.splice(at, 0, 3)
+        let _ = take_splice_scroll(mut l)
+        let _ = anchor_end(mut l, 0.0)
+        for i in at..l.count { let _ = l.measured(i, 18.381) }
+        assert anchor_end(mut l, 0.0) > 0.0
+        assert l.offset == l.content_len() - l.viewport
+        l.reported(l.offset - 1.4, 0, 0)
+    }
+}
+
+test "a list inside a row that scrolled this one is not counted twice" {
+    let l = rows_of(100, 50.0, 400.0)
+    let _ = measure(mut l, 10, 300.0)
+    l.offset = 700.0
+    // The list in row 10 grew by 100 above what shows of it, and scrolled this one for it.
+    l.scroll_for_child(100.0)
+    assert l.offset == 800.0
+    assert l.measured(10, 400.0) == 0.0
+    assert l.offset == 800.0
+}

@@ -1,0 +1,600 @@
+// Ported from nsh crates/nsh-base/src/text_view/markdown/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Markdown into a document: CommonMark and GitHub's tables, task lists, strikethrough, footnotes,
+/// alerts and bare URLs, formulas, front matter, the HTML in it, and the app's own syntax.
+namespace markup
+
+/// The document that the Markdown `source` is.
+pub fn Parser.markdown(parser: Parser, source: str) -> Document { markdown_at(parser, source, 0) }
+
+/// The document that `source` is, a text found `depth` deep in another.
+priv fn markdown_at(parser: Parser, source: str, depth: u64) -> Document {
+    let prepared = prepared_source(parser.options, source)
+    let reading = read_source(parser, prepared)
+    let c = Converter.new(parser.options)
+    c.depth = depth
+    let blocks: Vec<Block> = []
+    let place: u64 = 0
+    c.read_segments(parser, reading, reading.segments, mut place, mut blocks)
+    Document { blocks: move blocks, footnotes: c.footnotes(parser, reading) }
+}
+
+/// The document that the Markdown `source` is, read with the default [[Options]].
+pub fn parse_markdown(source: str) -> Document { Parser.new(Options {}, []).markdown(source) }
+
+/// Whether an extension of `parser` reads containers, which are cut out of the source first.
+fn has_containers(parser: Parser) -> bool {
+    for e in parser.extensions { if e.container is .Some(_) { return true } }
+    false
+}
+
+/// `source` as it is parsed: its line breaks as `\n`, its end repaired when it is still arriving,
+/// TeX's own delimiters as dollars.
+priv fn prepared_source(options: Options, source: str) -> str {
+    let text = with_plain_breaks(source)
+    if options.streaming { text = repair_streaming(text) }
+    if options.math { text = rewrite_tex(text) }
+    move text
+}
+
+/// `source` with its line breaks written as `\n`.
+fn with_plain_breaks(source: str) -> str {
+    if find_byte(source, 0, '\r') == source.len() { return owned(source) }
+    let out = std.text.with_capacity(source.len())
+    let start: u64 = 0
+    while start < source.len() {
+        let end = find_byte(source, start, '\r')
+        out.push(source[start..end])
+        if end < source.len() { out.push("\n") }
+        start = if byte_is(source, end + 1, '\n') { end + 2 } else { end + 1 }
+    }
+    move out
+}
+
+/// A parsed source: the blocks of its parts one after the other, each part's after a node for it.
+struct Reading {
+    nodes: Vec<Node>
+    segments: Vec<Segment>
+    definitions: Definitions
+}
+
+fn read_source(parser: Parser, source: str) -> Reading {
+    let reading = Reading { nodes: [], segments: [], definitions: Definitions.new() }
+    if has_containers(parser) { reading.segments = split_containers(source, parser.extensions) } else { reading.segments = [.Markdown(Range { start: 0, end: source.len() })] }
+    let parts: Vec<Range> = []
+    markdown_parts(reading.segments, mut parts)
+    for part in parts { reading.add(source[part.start..part.end], parser.options, part.start == 0) }
+    move reading
+}
+
+/// The Markdown of `segments`, in order.
+priv fn markdown_parts(segments: Vec<Segment>, mut out: Vec<Range>) {
+    for segment in segments {
+        match segment {
+            .Markdown(range) => out.push(range)
+            .Container { children, .. } => markdown_parts(children, mut out)
+        }
+    }
+}
+
+/// Parses the part `text`, the start of the document when `first`, after the ones before it.
+fn Reading.add(mut reading: Reading, text: str, options: Options, first: bool) {
+    let base = reading.nodes.len()
+    let tree = parse_blocks(text, options, first, base, mut reading.definitions)
+    for node in move tree.nodes {
+        node.next += base
+        reading.nodes.push(move node)
+    }
+}
+
+/// How deep blocks and inline content are read; what is deeper is its text.
+priv const MAX_DEPTH: u64 = 32
+
+/// Makes blocks of the nodes of a [[Reading]].
+struct Converter {
+    slugger: Slugger
+    /// The labels of the footnotes in the order of their first references, and their numbers.
+    notes: Vec<str> = []
+    numbers: std.Map<str, u32>
+    /// How deep the reading is.
+    depth: u64 = 0
+    /// Whether single line breaks stay line breaks.
+    keep_breaks: bool
+}
+
+fn Converter.new(options: Options) -> Converter { Converter { slugger: Slugger.new(), numbers: std.Map.new(), keep_breaks: options.preserve_line_breaks } }
+
+/// Reads `segments`; the nodes of the next one of Markdown start at `place`.
+priv fn Converter.read_segments(mut c: Converter, parser: Parser, reading: Reading, segments: Vec<Segment>, mut place: u64, mut out: Vec<Block>) {
+    for segment in segments {
+        match segment {
+            .Markdown(_) => {
+                let end = reading.nodes[place].next
+                c.read_nodes(parser, reading, place + 1, end, mut out)
+                place = end
+            }
+            .Container { name, attributes, children } => {
+                let inner: Vec<Block> = []
+                c.read_segments(parser, reading, children, mut place, mut inner)
+                out.push(.Custom { node: CustomNode { name: name.clone(), attributes: attributes.clone(), children: move inner } })
+            }
+        }
+    }
+}
+
+/// The footnotes that have been referred to; the ones that only their text refers to come after.
+fn Converter.footnotes(mut c: Converter, parser: Parser, reading: Reading) -> Vec<Footnote> {
+    let out: Vec<Footnote> = []
+    let i: u64 = 0
+    while i < c.notes.len() {
+        let place = reading.definitions.notes.get(c.notes[i]) ?? 0
+        i += 1
+        let children: Vec<Block> = []
+        c.read_nodes(parser, reading, place + 1, reading.nodes[place].next, mut children)
+        out.push(Footnote { label: unescaped(reading.nodes[place].info), index: i.to_u32(), children: move children })
+    }
+    move out
+}
+
+// --- Blocks -------------------------------------------------------------------
+
+/// Reads the nodes from `from` to `to`, siblings and what they hold.
+fn Converter.read_nodes(mut c: Converter, parser: Parser, reading: Reading, from: u64, to: u64, mut out: Vec<Block>) {
+    if from == to { return }
+    if c.depth >= MAX_DEPTH {
+        let text = ""
+        for i in from..to { push_node_source(reading, i, mut text) }
+        if !is_blank_text(text) { out.push(Block.paragraph([.Text { text: move text }])) }
+        return
+    }
+    let pairs = TagPairs.new()
+    if parser.options.html {
+        let at = from
+        while at < to {
+            if reading.nodes[at].kind == .Html { pairs.add(at, reading.nodes[at].text) }
+            at = reading.nodes[at].next
+        }
+    }
+    c.depth += 1
+    let i = from
+    while i < to {
+        let close = pairs.close(i)
+        i = if close is .Some(end) && c.read_element(parser, reading, i, end, mut out) {
+            reading.nodes[end].next
+        } else {
+            c.read_node(parser, reading, i, mut out)
+            reading.nodes[i].next
+        }
+    }
+    c.depth -= 1
+}
+
+/// The text of the node `at`, without that of the nodes in it.
+priv fn push_node_source(reading: Reading, at: u64, mut out: str) {
+    match reading.nodes[at].kind {
+        .Paragraph | .Heading(_) => push_spans_text(parse_inlines(reading.nodes[at].text, reading.definitions, Options {}, false), 0, mut out)
+        .Cell => push_spans_text(parse_inlines(reading.nodes[at].text, reading.definitions, Options {}, true), 0, mut out)
+        _ => out.push(reading.nodes[at].text)
+    }
+}
+
+priv fn Converter.read_node(mut c: Converter, parser: Parser, reading: Reading, at: u64, mut out: Vec<Block>) {
+    let next = reading.nodes[at].next
+    match reading.nodes[at].kind {
+        .Document => c.read_nodes(parser, reading, at + 1, next, mut out)
+        .Paragraph => {
+            let content = c.content(parser, reading, reading.nodes[at].text, false)
+            if !is_blank_content(content) { out.push(Block.paragraph(move content)) }
+        }
+        .Heading(level) => {
+            // A break in a heading is a space, so its anchor is the same with or without them.
+            let keep = std.mem.replace(mut c.keep_breaks, false)
+            let content = c.content(parser, reading, reading.nodes[at].text, false)
+            c.keep_breaks = keep
+            let slug = c.slugger.slug(inline_text(content))
+            out.push(.Heading { level, content: move content, anchor: if slug.is_empty() { .None } else { .Some(slug) }, align: .None })
+        }
+        .Quote => c.read_quote(parser, reading, at, mut out)
+        .List { ordered, start } => {
+            let items: Vec<ListItem> = []
+            let item = at + 1
+            while item < next {
+                items.push(c.read_item(parser, reading, item))
+                item = reading.nodes[item].next
+            }
+            out.push(.List { ordered, start, loose: reading.nodes[at].spread, items: move items })
+        }
+        .Code => out.push(code_node(parser, reading.nodes[at]))
+        .Math => out.push(.Math { tex: reading.nodes[at].text.clone() })
+        .Html => {
+            let html = reading.nodes[at].text
+            if parser.options.html && is_markup(parser, html) {
+                for block in html_blocks(parser, html) { out.push(block.clone()) }
+            } else if parser.options.html && c.depth < MAX_DEPTH {
+                // `<US tech>` alone on its line is text, and the lines it starts are Markdown.
+                let text = html[text_start(html, 0)..html.len()]
+                for block in markdown_at(parser, "\\$text", c.depth).blocks { out.push(block.clone()) }
+            } else {
+                out.push(Block.paragraph(literal_lines(html)))
+            }
+        }
+        .Rule => out.push(.Rule)
+        .Table => {
+            let table = Table { align: reading.nodes[at].align.clone() }
+            let row = at + 1
+            while row < next {
+                let end = reading.nodes[row].next
+                let cells: Vec<TableCell> = []
+                for cell in row + 1..end { cells.push(TableCell.new(c.content(parser, reading, reading.nodes[cell].text, true))) }
+                if row == at + 1 { table.head = move cells } else { table.rows.push(move cells) }
+                row = end
+            }
+            out.push(.Table { table: move table })
+        }
+        .Frontmatter => {
+            let node = CustomNode { name: "frontmatter", text: reading.nodes[at].text.clone() }
+            if reading.nodes[at].info == "+++" { node.set_attribute("format", "toml") }
+            out.push(.Custom { node: move node })
+        }
+        .Item | .Row | .Cell | .Footnote | .Definition => {}
+    }
+}
+
+priv fn Converter.read_item(mut c: Converter, parser: Parser, reading: Reading, at: u64) -> ListItem {
+    let item = ListItem {}
+    let next = reading.nodes[at].next
+    let first = at + 1
+    if first < next && reading.nodes[first].kind == .Paragraph && task_state(reading.nodes[first].text) is .Some((checked, start)) {
+        item.checked = .Some(checked)
+        let text = reading.nodes[first].text
+        c.read_first(parser, reading, cut(text, start, text.len()), 0, .None, mut item.children)
+        first = reading.nodes[first].next
+    }
+    c.read_nodes(parser, reading, first, next, mut item.children)
+    move item
+}
+
+/// The state of the task whose item starts with the paragraph `text` (`[x] done`), and where its
+/// text starts.
+priv fn task_state(text: str) -> Option<(bool, u64)> {
+    if text.len() < 5 || text.byte(0) != '[' || text.byte(2) != ']' { return .None }
+    let checked = text.byte(1) == 'x' || text.byte(1) == 'X'
+    if !checked && text.byte(1) != ' ' && text.byte(1) != '\t' && text.byte(1) != '\n' { return .None }
+    let end = skip_space(text, 3, text.len())
+    if end == 3 || end == text.len() { return .None }
+    // One white space belongs to the box, a whole line end with those around it too.
+    .Some((checked, if text[3..end].contains("\n") { end } else { 4 }))
+}
+
+/// Reads the paragraph `text`, the first one of a quote or an item, without its first `skip` spans
+/// and with `lead` as the text of the first one left.
+priv fn Converter.read_first(mut c: Converter, parser: Parser, reading: Reading, text: str, skip: u64, lead: Option<str>, mut out: Vec<Block>) {
+    let spans = parse_inlines(text, reading.definitions, parser.options, false)
+    if lead is .Some(first) { spans[skip].text = first.clone() }
+    if skip >= spans.len() { return }
+    if c.depth >= MAX_DEPTH {
+        let plain = ""
+        push_spans_text(spans, skip, mut plain)
+        if !is_blank_text(plain) { out.push(Block.paragraph([.Text { text: move plain }])) }
+        return
+    }
+    c.depth += 1
+    let content = apply_patterns(parser.patterns, c.read_spans(parser, reading, text, spans, skip, spans.len()))
+    if !is_blank_content(content) { out.push(Block.paragraph(move content)) }
+    c.depth -= 1
+}
+
+priv fn Converter.read_quote(mut c: Converter, parser: Parser, reading: Reading, at: u64, mut out: Vec<Block>) {
+    let children: Vec<Block> = []
+    let next = reading.nodes[at].next
+    let first = at + 1
+    let alert: Option<Alert> = .None
+    if parser.options.alerts && first < next && reading.nodes[first].kind == .Paragraph && reading.nodes[first].text.starts_with("[!") {
+        let text = reading.nodes[first].text
+        let spans = parse_inlines(text, reading.definitions, parser.options, false)
+        if quote_alert(spans) is .Some((kind, skip, lead)) {
+            alert = .Some(kind)
+            c.read_first(parser, reading, text, skip, lead, mut children)
+            first = reading.nodes[first].next
+        }
+    }
+    c.read_nodes(parser, reading, first, next, mut children)
+    out.push(.Quote { children: move children, alert })
+}
+
+/// The alert a quote is whose first paragraph is `spans`: its first line is `[!NOTE]`. Also how
+/// many spans that line is, and what is left of the text after it.
+priv fn quote_alert(spans: Vec<Span>) -> Option<(Alert, u64, Option<str>)> {
+    if spans.is_empty() || spans[0].kind != .Text || !spans[0].text.starts_with("[!") { return .None }
+    let text = spans[0].text
+    let end = find_byte(text, 2, ']')
+    if end == text.len() { return .None }
+    let alert: Alert = match ascii_lowered(text[2..end]) {
+        "note" => .Note
+        "tip" => .Tip
+        "important" => .Important
+        "warning" => .Warning
+        "caution" => .Caution
+        _ => return .None
+    }
+    let rest = skip_blanks(text, end + 1)
+    if rest == text.len() {
+        // The line ends with the text: the paragraph does, or a hard break follows.
+        if spans.len() == 1 { return .Some((alert, 1, .None)) }
+        return if spans[1].kind == .Break { .Some((alert, 2, .None)) } else { .None }
+    }
+    if text.byte(rest) != '\n' { return .None }
+    .Some((alert, 0, .Some(cut(text, rest + 1, text.len()))))
+}
+
+/// The block of the code `node`: a formula in `math`, a custom node in an extension's language.
+priv fn code_node(parser: Parser, node: Node) -> Block {
+    let info = node.info
+    let end: u64 = 0
+    while end < info.len() && info.byte(end) != ' ' && info.byte(end) != '\t' { end += 1 }
+    let language = unescaped(info[0..end])
+    let meta = unescaped(info[skip_blanks(info, end)..info.len()])
+    if language.is_empty() { return .Code { code: CodeBlock { code: node.text.clone() } } }
+    for e in parser.extensions {
+        if e.language is .Some(l) && l.eq_ignore_ascii_case(language) {
+            let custom = CustomNode { name: e.name.clone(), text: node.text.clone() }
+            if !meta.is_empty() { custom.set_attribute("meta", meta) }
+            return .Custom { node: move custom }
+        }
+    }
+    if parser.options.math && language.eq_ignore_ascii_case("math") { return .Math { tex: node.text.clone() } }
+    .Code { code: CodeBlock { language: .Some(move language), meta: if meta.is_empty() { .None } else { .Some(meta) }, code: node.text.clone() } }
+}
+
+/// Reads an element whose tags are blocks of their own (`open` to `close`) with Markdown between
+/// them. `false` when it is none that holds blocks: its tags are read alone then.
+priv fn Converter.read_element(mut c: Converter, parser: Parser, reading: Reading, open: u64, close: u64, mut out: Vec<Block>) -> bool {
+    let tag = reading.nodes[open].text
+    let .Some(name) = unclosed_name(tag) else { return false }
+    if !is_element(parser, name) { return false }
+    let end = reading.nodes[close].text
+    let from = reading.nodes[open].next
+    let read = html_blocks(parser, "$tag\n${trim_text(end)}")
+    let holds = read.len() > 0 && match read[read.len() - 1] {
+        .Details { .. } | .Quote { .. } | .Custom { .. } => true
+        _ => false
+    }
+    if holds {
+        let inner: Vec<Block> = []
+        c.read_nodes(parser, reading, from, close, mut inner)
+        let last = read.try_pop() ?? .Rule
+        for block in move read { out.push(move block) }
+        out.push(with_children(move last, move inner))
+        return true
+    }
+    // A README's `<div align="center">`: what is between its tags is aligned.
+    if !is_html_element(name) { return false }
+    let align = opening_align(parser, tag)
+    if align == .None { return false }
+    for block in html_blocks(parser, "$tag\n</$name>") { out.push(block.clone()) }
+    let inner: Vec<Block> = []
+    c.read_nodes(parser, reading, from, close, mut inner)
+    for block in align_all(move inner, align) { out.push(block.clone()) }
+    for block in html_blocks(parser, end) { out.push(block.clone()) }
+    true
+}
+
+/// `block` with `more` after the blocks it holds.
+priv fn with_children(move block: Block, move more: Vec<Block>) -> Block {
+    match move block {
+        .Details { open, summary, children } => .Details { open, summary: move summary, children: joined(move children, move more) }
+        .Quote { children, alert } => .Quote { children: joined(move children, move more), alert }
+        .Custom { node } => {
+            let custom = move node
+            custom.children = joined(std.mem.take(mut custom.children), move more)
+            if custom.content.is_empty() {
+                let text = ""
+                push_blocks_text(mut text, custom.children, "\n\n")
+                custom.text = move text
+            }
+            .Custom { node: move custom }
+        }
+        other => move other
+    }
+}
+
+priv fn joined(move blocks: Vec<Block>, move more: Vec<Block>) -> Vec<Block> {
+    let out = move blocks
+    for block in move more { out.push(move block) }
+    move out
+}
+
+// --- Inline content -----------------------------------------------------------
+
+/// The inline content that the text of a block is.
+priv fn Converter.content(mut c: Converter, parser: Parser, reading: Reading, text: str, cell: bool) -> Vec<Inline> {
+    let spans = parse_inlines(text, reading.definitions, parser.options, cell)
+    apply_patterns(parser.patterns, c.read_spans(parser, reading, text, spans, 0, spans.len()))
+}
+
+/// Reads the spans from `from` to `to` of `text`, siblings and what they hold.
+priv fn Converter.read_spans(mut c: Converter, parser: Parser, reading: Reading, text: str, spans: Vec<Span>, from: u64, to: u64) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    if from == to { return move out }
+    if c.depth >= MAX_DEPTH {
+        let plain = ""
+        for i in from..to { push_span_text(spans[i], mut plain) }
+        return [.Text { text: move plain }]
+    }
+    let pairs = TagPairs.new()
+    if parser.options.html {
+        let at = from
+        while at < to {
+            if spans[at].kind == .Html { pairs.add(at, spans[at].text) }
+            at = spans[at].next
+        }
+    }
+    c.depth += 1
+    let i = from
+    while i < to {
+        if pairs.close(i) is .Some(close) && unclosed_name(spans[i].text) is .Some(name) && is_element(parser, name) {
+            match c.read_format(parser, reading, text, spans, i, close) {
+                .Some(inline) => out.push(inline)
+                .None => extend_inlines(mut out, html_inlines(parser, text[spans[i].start..spans[close].end]))
+            }
+            i = spans[close].next
+        } else {
+            c.read_span(parser, reading, text, spans, i, mut out)
+            i = spans[i].next
+        }
+    }
+    c.depth -= 1
+    without_links_and_images(parser.options, move out)
+}
+
+/// Reads a formatting element of HTML whose content is Markdown (`<b>x *y*</b>`): the element as
+/// its opening tag says, holding what is between its tags. `None` for the others, whose content is
+/// HTML.
+priv fn Converter.read_format(mut c: Converter, parser: Parser, reading: Reading, text: str, spans: Vec<Span>, open: u64, close: u64) -> Option<Inline> {
+    let tag = spans[open].text
+    let name = ascii_lowered(unclosed_name(tag)?)
+    match name {
+        "a" | "b" | "cite" | "del" | "dfn" | "em" | "font" | "i" | "ins" | "mark" | "s" | "small" | "span" | "strike" | "strong" | "sub" | "sup" | "u" | "var" => {}
+        _ => return .None
+    }
+    // A character that stands for the content while the tag is read.
+    let read = html_inlines(parser, "$tag\u{e000}</$name>")
+    if read.len() != 1 { return .None }
+    match move take_format(read.try_pop() ?? .Break) {
+        .Formatted(format, content) => {
+            if !is_placeholder(content) { return .None }
+            .Some(Format.of(move format, c.read_spans(parser, reading, text, spans, open + 1, close)))
+        }
+        .Other(.Link { url, title, content }) => {
+            if !is_placeholder(content) { return .None }
+            .Some(.Link { url: move url, title: move title, content: unlink(c.read_spans(parser, reading, text, spans, open + 1, close)) })
+        }
+        .Other(_) => .None
+    }
+}
+
+priv fn is_placeholder(content: Vec<Inline>) -> bool { content.len() == 1 && content[0] is .Text { text } && text == "\u{e000}" }
+
+priv fn Converter.read_span(mut c: Converter, parser: Parser, reading: Reading, text: str, spans: Vec<Span>, at: u64, mut out: Vec<Inline>) {
+    let next = spans[at].next
+    match spans[at].kind {
+        .Text => c.push_written(spans[at].text, mut out)
+        .Emphasis => out.push(.Emphasis { content: c.read_spans(parser, reading, text, spans, at + 1, next) })
+        .Strong => out.push(.Strong { content: c.read_spans(parser, reading, text, spans, at + 1, next) })
+        .Delete => out.push(.Strikethrough { content: c.read_spans(parser, reading, text, spans, at + 1, next) })
+        .Code => out.push(.Code { code: spans[at].text.clone() })
+        .Math => out.push(.Math { tex: spans[at].text.clone() })
+        .Break => out.push(.Break)
+        .Link => {
+            let content = unlink(c.read_spans(parser, reading, text, spans, at + 1, next))
+            if spans[at].target is .Some(target) { out.push(.Link { url: target.url.clone(), title: target.title.clone(), content: move content }) }
+        }
+        .Image => if spans[at].target is .Some(target) { out.push(.Image { image: Image { src: target.url.clone(), alt: spans[at].text.clone(), title: target.title.clone() } }) }
+        .FootnoteReference => {
+            let label = spans[at].text
+            if !c.numbers.contains(label) {
+                c.notes.push(label.clone())
+                c.numbers.insert(label.clone(), c.notes.len().to_u32())
+            }
+            let written = text[spans[at].start + 2..spans[at].end - 1]
+            out.push(.FootnoteReference { label: unescaped(written), index: c.numbers.get(label) ?? 0 })
+        }
+        .Html => if parser.options.html && is_markup(parser, spans[at].text) { extend_inlines(mut out, html_inlines(parser, spans[at].text)) } else { c.push_written(spans[at].text, mut out) }
+    }
+}
+
+/// Adds text of the source: a line break in it is a space, or stays one.
+priv fn Converter.push_written(c: Converter, text: str, mut out: Vec<Inline>) {
+    if c.keep_breaks { extend_inlines(mut out, literal_lines(text)) } else { push_text(mut out, std.text.replace(text, "\n", " ")) }
+}
+
+/// `text` as it is written, its line breaks kept.
+priv fn literal_lines(text: str) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    let start: u64 = 0
+    loop {
+        let end = find_byte(text, start, '\n')
+        push_text(mut out, text[start..end])
+        if end == text.len() { return move out }
+        out.push(.Break)
+        start = end + 1
+    }
+}
+
+/// The text of the spans from `from` on, without markup.
+priv fn push_spans_text(spans: Vec<Span>, from: u64, mut out: str) { for i in from..spans.len() { push_span_text(spans[i], mut out) } }
+
+priv fn push_span_text(span: Span, mut out: str) {
+    match span.kind {
+        .Text | .Code | .Math | .Html => out.push(span.text)
+        _ => {}
+    }
+}
+
+// --- HTML in Markdown ---------------------------------------------------------
+
+/// Whether `name` is an element of HTML or of an extension: a tag of another name (`<US tech>`) is
+/// text.
+priv fn is_element(parser: Parser, name: str) -> bool { is_html_element(name) || tag_extension(parser, name) is .Some(_) }
+
+/// Whether `html` starts with an element's tag, a comment, a declaration or an instruction.
+priv fn is_markup(parser: Parser, html: str) -> bool {
+    let start = text_start(html, 0)
+    if byte_is(html, start, '<') { start += 1 }
+    if byte_is(html, start, '/') { start += 1 }
+    let end = start
+    while end < html.len() && is_name_byte(html.byte(end)) { end += 1 }
+    end == start || is_element(parser, html[start..end])
+}
+
+/// The name of the element that `html` opens and does not close (`<details>`).
+priv fn unclosed_name(html: str) -> Option<str> {
+    let at = text_start(html, 0)
+    if !byte_is(html, at, '<') || at + 1 >= html.len() || !is_ascii_letter(html.byte(at + 1)) { return .None }
+    let end = at + 1
+    while end < html.len() && is_name_byte(html.byte(end)) { end += 1 }
+    let name: str = cut(html, at + 1, end)
+    let tag = find_byte(html, end, '>')
+    if is_void_element(name) || tag == html.len() || html.byte(tag - 1) == '/' || finds_fold(html, end, "</${ascii_lowered(name)}") { return .None }
+    .Some(name)
+}
+
+/// The name of the element that `html` is the closing tag of.
+priv fn closed_name(html: str) -> Option<str> {
+    let text = trim_text(html)
+    if text.len() < 4 || !text.starts_with("</") || !text.ends_with(">") { return .None }
+    .Some(ascii_lowered(trim_text(text[2..text.len() - 1])))
+}
+
+/// The opening and closing tags among siblings that belong together, by their places.
+struct TagPairs {
+    /// The last tag of each name that is still open, and for each such tag the one before it.
+    last: std.Map<str, Option<u64>>
+    before: std.Map<u64, Option<u64>>
+    pairs: std.Map<u64, u64>
+    /// How many tags are still open.
+    open: u64 = 0
+}
+
+fn TagPairs.new() -> TagPairs { TagPairs { last: std.Map.new(), before: std.Map.new(), pairs: std.Map.new() } }
+
+/// Adds the next sibling that is HTML.
+fn TagPairs.add(mut t: TagPairs, at: u64, html: str) {
+    if unclosed_name(html) is .Some(name) {
+        let key = ascii_lowered(name)
+        t.before.insert(at, t.last.get(key) ?? .None)
+        t.last.insert(move key, .Some(at))
+        t.open += 1
+        return
+    }
+    let .Some(name) = closed_name(html) else { return }
+    let .Some(open) = t.last.get(name) ?? .None else { return }
+    t.pairs.insert(open, at)
+    t.open -= 1
+    t.last.insert(move name, t.before.get(open) ?? .None)
+}
+
+/// The closing tag of the opening tag at `at`.
+priv fn TagPairs.close(t: TagPairs, at: u64) -> Option<u64> {
+    if t.pairs.contains(at) { .Some(t.pairs.get(at) ?? at) } else { .None }
+}

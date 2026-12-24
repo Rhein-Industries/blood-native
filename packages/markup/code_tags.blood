@@ -1,0 +1,145 @@
+/// Reads a line of HTML or XML, with the scripts and the style sheets in it.
+namespace markup
+
+/// What the text after a tag is.
+@derive(Copy, Eq)
+enum TagContent { Markup, Script, Sheet(SheetKind) }
+
+/// Where a line of markup starts.
+@derive(Copy, Eq)
+enum TagPlace {
+    Content
+    Comment
+    /// `<![CDATA[`
+    Data
+    /// Between a tag's name and its `>`.
+    Tag(TagContent)
+    /// In the value of an attribute that this quote ends.
+    Value(TagContent, u8)
+    Script(syntax.Lexer)
+    Sheet(SheetKind, SheetPlace)
+}
+
+/// Reads `line` on from where the last one ended, and adds its runs to `out`.
+fn read_tags(mut place: TagPlace, line: str, mut out: Vec<CodeRun>) {
+    let at: u64 = 0
+    loop {
+        // An empty line counts in a script, too: its lexer may want it.
+        match place {
+            .Content => at = read_content(mut place, line, at, mut out)
+            .Comment | .Data => {
+                let is_comment = place == .Comment
+                let (end, closed) = string_end(line, at, if is_comment { "-->" } else { "]]>" }, "")
+                add_run(mut out, at, end, if is_comment { .Comment } else { .String })
+                if closed { place = .Content }
+                at = end
+            }
+            .Tag(content) => at = read_tag(mut place, content, line, at, mut out)
+            .Value(content, quote) => {
+                let end = find_byte(line, at, quote)
+                let to = std.num.min<u64>(end + 1, line.len())
+                add_run(mut out, at, to, .String)
+                if end < line.len() {
+                    place = .Tag(if content is .Sheet(kind) { .Sheet(sheet_kind(line[at..end], kind)) } else { content })
+                }
+                at = to
+            }
+            .Script(lexer) => {
+                let end = closing_tag(line, at, "</script")
+                let code: CodeReader = .Known(lexer)
+                read_part(mut code, line, at, end, mut out)
+                place = if end < line.len() { .Content } else if code is .Known(after) { .Script(after) } else { .Content }
+                at = end
+            }
+            .Sheet(kind, sheet) => {
+                let end = closing_tag(line, at, "</style")
+                let code: CodeReader = .Sheet(kind, sheet)
+                read_part(mut code, line, at, end, mut out)
+                place = if end < line.len() { .Content } else if code is .Sheet(_, after) { .Sheet(kind, after) } else { .Content }
+                at = end
+            }
+        }
+        if at >= line.len() { return }
+    }
+}
+
+/// The kind of style sheet that a style's `lang` names, else `kind`.
+priv fn sheet_kind(lang: str, kind: SheetKind) -> SheetKind {
+    match lang {
+        "scss" => .Scss
+        "sass" => .Sass
+        "less" => .Less
+        _ => kind
+    }
+}
+
+/// Where `tag`, in capitals or not, closes what is between `at` and it, or the line's end.
+priv fn closing_tag(line: str, at: u64, tag: str) -> u64 {
+    let from = find_byte(line, at, '<')
+    while from + tag.len() <= line.len() {
+        let same: u64 = 1
+        while same < tag.len() && (line.byte(from + same) == tag.byte(same) || (is_ascii_letter(line.byte(from + same)) && (line.byte(from + same) | 0x20) == tag.byte(same))) { same += 1 }
+        if same == tag.len() { return from }
+        from = find_byte(line, from + 1, '<')
+    }
+    line.len()
+}
+
+/// Reads text up to a tag, a comment or an entity, and the start of that.
+priv fn read_content(mut place: TagPlace, line: str, from: u64, mut out: Vec<CodeRun>) -> u64 {
+    let at = std.text.skip_bytes(line, from) { b => b != '<' && b != '&' }
+    if at >= line.len() { return at }
+    if line.byte(at) == '&' {
+        let end = std.text.skip_bytes(line, at + 1) { b => is_word_byte(b) || b == '#' }
+        if end == at + 1 || !byte_is(line, end, ';') { return end }
+        add_run(mut out, at, end + 1, .Number)
+        return end + 1
+    }
+    if starts_at(line, at, "<!--") {
+        add_run(mut out, at, at + 4, .Comment)
+        place = .Comment
+        return at + 4
+    }
+    if starts_at(line, at, "<![CDATA[") {
+        add_run(mut out, at, at + 9, .String)
+        place = .Data
+        return at + 9
+    }
+    let closes = byte_is(line, at + 1, '/')
+    let name = if closes || byte_is(line, at + 1, '!') || byte_is(line, at + 1, '?') { at + 2 } else { at + 1 }
+    let end = std.text.skip_bytes(line, name) { b => is_word_byte(b) || b == '-' || b == ':' || b == '.' }
+    if end == name { return name }
+    add_run(mut out, name, end, .Type)
+    let word = line[name..end]
+    place = .Tag(if closes { .Markup } else if std.text.eq_ignore_ascii_case(word, "script") { .Script } else if std.text.eq_ignore_ascii_case(word, "style") { .Sheet(.Css) } else { .Markup })
+    end
+}
+
+/// Reads one thing in a tag.
+priv fn read_tag(mut place: TagPlace, content: TagContent, line: str, at: u64, mut out: Vec<CodeRun>) -> u64 {
+    if at >= line.len() { return at }
+    let b = line.byte(at)
+    if b == '>' {
+        place = if at > 0 && line.byte(at - 1) == '/' { .Content } else {
+            match content {
+                .Markup => .Content
+                .Script => .Script(syntax.start("ts"))
+                .Sheet(kind) => .Sheet(kind, SheetPlace {})
+            }
+        }
+        return at + 1
+    }
+    if b == '"' || b == '\'' {
+        add_run(mut out, at, at + 1, .String)
+        place = .Value(content, b)
+        return at + 1
+    }
+    if !is_attribute_byte(b) { return at + 1 }
+    let end = std.text.skip_bytes(line, at) { c => is_attribute_byte(c) }
+    // Right after a `=` it is a value without quotes.
+    let before = std.text.rskip_bytes(line, at) { c => c == ' ' || c == '\t' }
+    add_run(mut out, at, end, if before > 0 && line.byte(before - 1) == '=' { .String } else { .Attribute })
+    end
+}
+
+priv fn is_attribute_byte(b: u8) -> bool { !has_byte(" \t>=/\"'{}?", b) }

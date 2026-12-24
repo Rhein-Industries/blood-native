@@ -1,0 +1,432 @@
+namespace base
+
+/// A page with a terminal, whose events it writes down.
+priv struct Desk {
+    terminal: TerminalState = TerminalState.new()
+    events: Vec<TerminalEvent> = []
+    read_only: bool = false
+    enabled: bool = true
+    guards: bool = false
+    own_links: bool = false
+    composes: bool = false
+    flashes: bool = false
+    height: f64 = 196.0
+}
+priv enum DeskMsg { Terminal(TerminalMsg), Write(str), Do(DeskAct), Outer }
+@derive(Copy) priv enum DeskAct { Focus, Paste, Copy, Search, All, Clear, Shut }
+
+impl rig.App<DeskMsg> for Desk {
+    fn draw(s: Self, mut v: native.View<DeskMsg>) {
+        let _ = v.open("page", style.new().w(400.0), native.WANTS_KEYS)
+        terminal(mut v, "t", s.terminal, label: "Shell", read_only: s.read_only, enabled: s.enabled, guards_paste: s.guards, own_links: s.own_links,
+            send_composing: s.composes, flashes: s.flashes, style: style.new().h(s.height).grow(0.0)) { move m => .Terminal(move m) }
+        if v.key_here().is_some() { v.send(.Outer) }
+        v.close()
+    }
+    fn on(mut s: Self, move msg: DeskMsg, mut cx: native.Cx<DeskMsg>) {
+        match move msg {
+            .Terminal(m) => {
+                let told = s.terminal.update(move m, mut cx)
+                s.events.append_move(move told)
+            }
+            .Write(text) => {
+                let told = s.terminal.write_str(text, mut cx)
+                s.events.append_move(move told)
+            }
+            .Do(act) => match act {
+                .Focus => s.terminal.focus()
+                .Paste => s.terminal.paste_clipboard(mut cx)
+                .Copy => { let _ = s.terminal.copy_selection(mut cx) }
+                .Search => s.terminal.open_search()
+                .All => s.terminal.select_all()
+                .Clear => s.terminal.clear_scrollback()
+                .Shut => s.terminal.close_search()
+            }
+            .Outer => s.events.push(.Directory("outer"))
+        }
+    }
+}
+
+priv fn desk(move s: Desk = Desk {}) -> rig.Rig<Desk, DeskMsg> needs { native.Gauge } {
+    let r = rig.start<Desk, DeskMsg>(move s)
+    r.app.state.events.clear()
+    move r
+}
+
+/// Hands the app a message, as a program that wrote something does.
+priv fn tell(mut r: rig.Rig<Desk, DeskMsg>, move msg: DeskMsg) needs { native.Gauge } {
+    r.app.later.push(native.Later { at: 0.0, msg: move msg })
+    r.signal(.Idle)
+}
+priv fn text_node() -> u64 { native.id(["page", "t", "text"]) }
+priv fn typed(mut r: rig.Rig<Desk, DeskMsg>, text: str) needs { native.Gauge } { r.send(text_node(), .Typed(text.clone())) }
+
+/// What the app put on the clipboard.
+priv fn copied(r: rig.Rig<Desk, DeskMsg>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in r.asked { if c is .Copy(text) { out.push(text.clone()) } }
+    out
+}
+
+/// All that went to the program since the last call.
+priv fn sent(mut r: rig.Rig<Desk, DeskMsg>) -> str {
+    let out = std.bytes.Bytes.new()
+    for e in r.app.state.events { if e is .Data(b) { out.push_bytes(b.view_of()) } }
+    r.app.state.events.clear()
+    out.to_str() ?? "?"
+}
+
+priv fn click(mut r: rig.Rig<Desk, DeskMsg>, x: f64, y: f64, mods: u32 = 0, clicks: u32 = 1) needs { native.Gauge } {
+    let p = native.Pointer { phase: .Hover, at: layout.Point { x, y }, mods, clicks }
+    r.send(text_node(), .Pointer(p))
+    p.phase = .Down
+    r.send(text_node(), .Pointer(p))
+    p.phase = .Up
+    r.send(text_node(), .Pointer(p))
+}
+
+priv fn drag(mut r: rig.Rig<Desk, DeskMsg>, from: layout.Point, to: layout.Point) needs { native.Gauge } {
+    r.send(text_node(), .Pointer(native.Pointer { phase: .Down, at: from }))
+    r.send(text_node(), .Pointer(native.Pointer { phase: .Move, at: to }))
+    r.send(text_node(), .Pointer(native.Pointer { phase: .Up, at: to }))
+}
+
+/// A point in the middle of a cell.
+priv fn cell(r: rig.Rig<Desk, DeskMsg>, col: u64, row: u64) -> layout.Point {
+    layout.Point { x: (col.to_f64() + 0.5) * r.app.state.terminal.cell.w, y: (row.to_f64() + 0.5) * 18.0 }
+}
+
+priv fn drawing(r: rig.Rig<Desk, DeskMsg>) -> str {
+    let out = ""
+    let .Some(i) = r.app.scene.find(native.id(["page", "t", "text", "cells"])) else { return out }
+    if r.app.scene.nodes[i].content is .Canvas { drawing: d, .. } { for op in d.ops { if op is .Text { text, .. } { out = "$out$text|" } } }
+    out
+}
+
+test "a terminal tells its size once it is laid out, and again when that has held" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Desk, DeskMsg>(Desk {})
+        let (cols, rows) = r.app.state.terminal.size()
+        assert rows == 10
+        assert cols > 30 && cols < 80
+        assert r.app.state.events == [.Resize { cols, rows }]
+        r.app.state.events.clear()
+        r.app.state.height = 106.0
+        r.signal(.Env(native.Env {}))
+        assert r.app.state.events.is_empty()
+        r.wait(100.0)
+        assert r.app.state.events == [.Resize { cols, rows: 5 }]
+    }
+}
+
+test "what a program writes is drawn, also in pieces of a character" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        tell(mut r, .Write("\x1b[1mbold\x1b[0m plain \x1b]0;Job\x07\x07"))
+        assert r.app.state.events == [.Title("Job"), .Bell]
+        assert r.app.state.terminal.title() == "Job"
+        assert drawing(r) == "bold| plain |"
+        assert r.access(["page", "t", "text"]).value == "bold plain"
+        let cx = native.Cx.new<DeskMsg>(native.Env {})
+        let _ = r.app.state.terminal.write([0xe4u8, 0xb8u8], mut cx)
+        let _ = r.app.state.terminal.write([0xadu8], mut cx)
+        assert r.app.state.terminal.text().starts_with("bold plain 中")
+    }
+}
+
+test "typed text and keys go to the program, the others to what is around" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        r.move_focus(text_node())
+        assert r.app.state.terminal.is_focused()
+        assert r.app.state.events == [.Focus(true)]
+        typed(mut r, "ls")
+        typed(mut r, " é")
+        r.key("Enter")
+        r.key("ArrowUp")
+        r.key("c", native.CTRL)
+        r.key("Tab")
+        assert sent(mut r) == "ls é\r\x1b[A\x03\t"
+        // After Enter nothing of the line before is sent again.
+        typed(mut r, "x")
+        r.key("Backspace")
+        typed(mut r, "y")
+        assert sent(mut r) == "x\x7fy"
+        r.key("q", native.SUPER)
+        assert r.app.state.events == [.Directory("outer")]
+    }
+}
+
+test "an input method's text shows at the cursor and is sent when it is done" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        r.move_focus(text_node())
+        tell(mut r, .Write("$ "))
+        r.send(text_node(), .Compose { text: "ni", from: 2, to: 2 })
+        assert drawing(r) == "$ |ni|"
+        assert sent(mut r) == ""
+        // Platforms tell the end before or after the text.
+        r.send(text_node(), .Compose { text: "", from: 0, to: 0 })
+        typed(mut r, "你")
+        assert sent(mut r) == "你"
+        r.send(text_node(), .Compose { text: "hao", from: 3, to: 3 })
+        typed(mut r, "好")
+        r.send(text_node(), .Compose { text: "", from: 0, to: 0 })
+        assert sent(mut r) == "好"
+        let told = false
+        for c in r.asked { if c is .TypeAt { id, at } && id == text_node() && at.x > 0.0 { told = true } }
+        assert told
+    }
+}
+
+test "words that are composed can be sent as they change" {
+    provide { native.Gauge.Estimate } {
+        let r = desk(Desk { composes: true })
+        r.move_focus(text_node())
+        r.send(text_node(), .Compose { text: "te", from: 2, to: 2 })
+        r.send(text_node(), .Compose { text: "the", from: 3, to: 3 })
+        assert sent(mut r) == "te\x7fhe"
+        typed(mut r, "the")
+        r.send(text_node(), .Compose { text: "", from: 0, to: 0 })
+        assert sent(mut r) == ""
+        r.send(text_node(), .Compose { text: "ab", from: 2, to: 2 })
+        r.send(text_node(), .Compose { text: "", from: 0, to: 0 })
+        assert sent(mut r) == "ab\x7f\x7f"
+    }
+}
+
+test "a drag selects, a double click takes a word, and the keys copy" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        tell(mut r, .Write("one two/three four\r\nnext"))
+        let from = cell(r, 1, 0)
+        // A selection begins at the edge that is nearer.
+        from.x -= 1.0
+        drag(mut r, from, cell(r, 1, 1))
+        assert r.focus == .Some(text_node())
+        let marked = r.app.state.terminal.selected_text()
+        assert marked == "ne two/three four\nne"
+        click(mut r, cell(r, 6, 0).x, 5.0, 0, 2)
+        assert r.app.state.terminal.selected_text() == "two/three"
+        r.asked.clear()
+        r.key("C", native.CTRL | native.SHIFT)
+        assert copied(r) == ["two/three"]
+        // Typing takes the selection away. Then the keys are the app's.
+        typed(mut r, "x")
+        assert r.app.state.terminal.selected_text() == ""
+        r.app.state.events.clear()
+        r.key("C", native.CTRL | native.SHIFT)
+        assert r.app.state.events == [.Directory("outer")]
+        tell(mut r, .Do(.All))
+        assert r.app.state.terminal.selected_text().trim_end().ends_with("next")
+    }
+}
+
+test "a paste asks for the clipboard and is wrapped when the program can tell" {
+    provide { native.Gauge.Estimate } {
+        let r = desk(Desk { guards: true })
+        r.move_focus(text_node())
+        r.asked.clear()
+        r.key("V", native.CTRL | native.SHIFT)
+        let asks = false
+        for c in r.asked { if c is .Paste(id) && id == text_node() { asks = true } }
+        assert asks
+        r.app.state.events.clear()
+        r.send(text_node(), .Paste("word"))
+        assert sent(mut r) == "word"
+        r.send(text_node(), .Paste("rm x\nrm y"))
+        assert r.app.state.events == [.Risky { text: "rm x\nrm y", lines: true, controls: false }]
+        tell(mut r, .Write("\x1b[?2004h"))
+        r.app.state.events.clear()
+        r.send(text_node(), .Paste("a\nb"))
+        assert sent(mut r) == "\x1b[200~a\rb\x1b[201~"
+        r.send(text_node(), .Drop(.Files(["/a/b.txt", "/my files/it's"])))
+        assert sent(mut r) == "\x1b[200~/a/b.txt '/my files/it'\\''s' \x1b[201~"
+    }
+}
+
+test "the scrollback scrolls with wheel, keys and bar, and typing goes back to the end" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        assert !r.shows(["page", "t", "bar"])
+        for i in 0..50u64 { tell(mut r, .Write("line $i\r\n")) }
+        assert r.shows(["page", "t", "bar"])
+        assert r.access(["page", "t", "text"]).value.starts_with("line 41")
+        r.send(text_node(), .Wheel(native.Wheel { dx: 0.0, dy: -1.0 }))
+        assert r.access(["page", "t", "text"]).value.starts_with("line 38")
+        r.send(text_node(), .Wheel(native.Wheel { dx: 0.0, dy: 18.0, precise: true }))
+        assert r.access(["page", "t", "text"]).value.starts_with("line 39")
+        r.move_focus(text_node())
+        r.key("PageUp", native.SHIFT)
+        assert r.access(["page", "t", "text"]).value.starts_with("line 30")
+        r.key("Home", native.SHIFT)
+        assert r.access(["page", "t", "text"]).value.starts_with("line 0")
+        // New output does not move it.
+        tell(mut r, .Write("more\r\n"))
+        assert r.access(["page", "t", "text"]).value.starts_with("line 0")
+        let bar = native.id(["page", "t", "bar"])
+        r.send(bar, .Pointer(native.Pointer { phase: .Down, at: layout.Point { x: 5.0, y: 3.0 } }))
+        r.send(bar, .Pointer(native.Pointer { phase: .Move, at: layout.Point { x: 5.0, y: 400.0 } }))
+        assert r.access(["page", "t", "text"]).value.ends_with("more")
+        r.key("Home", native.SHIFT)
+        typed(mut r, "x")
+        assert r.access(["page", "t", "text"]).value.ends_with("more")
+        tell(mut r, .Do(.Clear))
+        assert !r.shows(["page", "t", "bar"])
+    }
+}
+
+test "a program that asks for the mouse gets it, unless Shift is held" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        tell(mut r, .Write("hello\x1b[?1000h\x1b[?1006h"))
+        let at = cell(r, 2, 1)
+        click(mut r, at.x, at.y)
+        assert sent(mut r) == "\x1b[<0;3;2M\x1b[<0;3;2m"
+        r.send(text_node(), .Context(at))
+        assert sent(mut r) == "\x1b[<2;3;2M\x1b[<2;3;2m"
+        r.send(text_node(), .Wheel(native.Wheel { dx: 0.0, dy: 1.0 }))
+        assert sent(mut r) == "\x1b[<65;3;2M"
+        click(mut r, cell(r, 2, 0).x, 5.0, native.SHIFT, 2)
+        assert sent(mut r) == ""
+        assert r.app.state.terminal.selected_text() == "hello"
+    }
+}
+
+test "a link is underlined under the pointer and opens with Ctrl" {
+    provide { native.Gauge.Estimate } {
+        for own in [false, true] {
+            let r = desk(Desk { own_links: own })
+            tell(mut r, .Write("see https://example.com/a now"))
+            let at = cell(r, 6, 0)
+            r.send(text_node(), .Pointer(native.Pointer { phase: .Hover, at }))
+            assert r.app.state.terminal.frame.link.len() == 1
+            r.asked.clear()
+            click(mut r, at.x, at.y)
+            click(mut r, at.x, at.y, native.CTRL)
+            let opened: Vec<str> = []
+            for c in r.asked { if c is .OpenUrl(u) { opened.push(u.clone()) } }
+            assert opened.len() == if own { 0 } else { 1 }
+            assert r.app.state.events.contains(.Open("https://example.com/a")) == own
+            r.send(text_node(), .Hover(false))
+            assert r.app.state.terminal.frame.link.is_empty()
+        }
+    }
+}
+
+test "the search panel finds, steps and gives the focus back" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        for i in 0..30u64 { tell(mut r, .Write("item $i\r\n")) }
+        r.move_focus(text_node())
+        r.key("F", native.CTRL | native.SHIFT)
+        let query = native.id(["page", "t", "search", "query"])
+        assert r.focus == .Some(query)
+        r.send(query, .Text("item 1"))
+        assert r.has_text("11 of 11")
+        r.send(query, .Submit)
+        assert r.has_text("10 of 11")
+        r.press(["page", "t", "search", "down"])
+        r.press(["page", "t", "search", "down"])
+        assert r.has_text("1 of 11")
+        assert r.access(["page", "t", "text"]).value.contains("item 1\n")
+        // Matches come with the output.
+        tell(mut r, .Write("item 100\r\n"))
+        assert r.has_text("1 of 12")
+        r.send(query, .Text("ITEM"))
+        assert r.app.state.terminal.found.count == 31
+        r.press(["page", "t", "search", "case"])
+        assert r.access(["page", "t", "search", "case"]).checked == .Yes
+        assert r.has_text("No results")
+        r.send(query, .Key(native.Key { key: "Escape" }))
+        assert !r.shows(["page", "t", "search"])
+        assert r.focus == .Some(text_node())
+        assert r.app.state.terminal.frame.found.is_empty()
+        // It starts with what is selected.
+        click(mut r, cell(r, 0, 0).x, 5.0, 0, 2)
+        tell(mut r, .Do(.Search))
+        assert r.has_text("item")
+    }
+}
+
+test "read-only it scrolls, selects and copies, takes no input and answers the program" {
+    provide { native.Gauge.Estimate } {
+        let r = desk(Desk { read_only: true })
+        for i in 0..20u64 { tell(mut r, .Write("line $i\r\n")) }
+        r.move_focus(text_node())
+        assert !r.app.state.terminal.is_focused()
+        r.app.state.events.clear()
+        typed(mut r, "x")
+        r.send(text_node(), .Paste("x"))
+        assert sent(mut r) == ""
+        r.key("ArrowUp")
+        assert r.access(["page", "t", "text"]).value.starts_with("line 10")
+        assert r.access(["page", "t", "text"]).role == .Document
+        r.key("a")
+        assert r.app.state.events == [.Directory("outer")]
+        tell(mut r, .Write("\x1b[6n"))
+        assert sent(mut r).ends_with("R")
+        tell(mut r, .Do(.All))
+        r.asked.clear()
+        r.key("C", native.CTRL | native.SHIFT)
+        assert r.asked.len() == 1
+        let off = desk(Desk { enabled: false })
+        assert off.access(["page", "t", "text"]).disabled
+        tell(mut off, .Do(.Focus))
+        assert off.focus.is_none()
+    }
+}
+
+test "the cursor blinks while it has the focus, and is an outline without" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        assert r.app.state.terminal.frame.cursor is .Some(c) && !c.filled && c.shown
+        tell(mut r, .Do(.Focus))
+        assert r.focus == .Some(text_node())
+        assert r.app.state.terminal.frame.cursor is .Some(c) && c.filled && c.shown
+        r.wait(540.0)
+        assert r.app.state.terminal.frame.cursor is .Some(c) && !c.shown
+        r.wait(530.0)
+        assert r.app.state.terminal.frame.cursor is .Some(c) && c.shown
+        // The window is behind another one.
+        r.signal(.Env(native.Env { active: false }))
+        assert !r.app.state.terminal.is_focused()
+        r.signal(.Env(native.Env {}))
+        assert r.app.state.terminal.is_focused()
+    }
+}
+
+test "the bell flashes for a moment where that is wanted" {
+    provide { native.Gauge.Estimate } {
+        let r = desk(Desk { flashes: true })
+        tell(mut r, .Write("\x07"))
+        assert r.app.state.events == [.Bell]
+        assert r.shows(["page", "t", "flash"])
+        r.wait(130.0)
+        assert !r.shows(["page", "t", "flash"])
+    }
+}
+
+test "a finger scrolls the text and a double tap selects" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Desk, DeskMsg>(Desk {}, native.Env { touch: true })
+        for i in 0..30u64 { tell(mut r, .Write("line $i\r\n")) }
+        drag(mut r, cell(r, 3, 2), cell(r, 3, 6))
+        assert r.access(["page", "t", "text"]).value.starts_with("line 17")
+        assert r.app.state.terminal.selected_text() == ""
+        assert r.focus == .Some(text_node())
+        click(mut r, cell(r, 1, 0).x, 5.0, 0, 2)
+        assert r.app.state.terminal.selected_text() == "line"
+    }
+}
+
+test "a picture that a program holds back stays until it is done" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        tell(mut r, .Write("old"))
+        tell(mut r, .Write("\x1b[?2026h\r\x1b[Knew"))
+        assert drawing(r) == "old|"
+        tell(mut r, .Write("er\x1b[?2026l"))
+        assert drawing(r) == "newer|"
+    }
+}

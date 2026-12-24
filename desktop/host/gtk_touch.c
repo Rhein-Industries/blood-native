@@ -119,7 +119,7 @@ static gboolean is_for_native(GtkWidget *hit, BnView *v) {
 /* A view that comes not to want the mouse any more hears no end of it: the core forgets it as well. */
 static void tell_mouse(uint32_t button, uint32_t phase, int clicks) {
     BnView *v = held(mouse.raw[button]);
-    if (v && v->wants & BN_WANTS_POINTER) push(v, phase, button, mouse.down, mouse.x, mouse.y, clicks, 0, &how_now);
+    if (v && (v->wants & BN_WANTS_POINTER || button >= SIDE_BACK)) push(v, phase, button, mouse.down, mouse.x, mouse.y, clicks, 0, &how_now);
 }
 
 gboolean bn_mouse_down(uint32_t button, double x, double y) {
@@ -377,6 +377,8 @@ static void may_leave(Finger *f, double now) {
     begins_to_scroll(f, pan, now);
 }
 
+static void scrolls(Finger *f, double was_x, double was_y, double now);
+
 static void waits(Finger *f, double was_x, double was_y, double now) {
     double dx = f->x - f->from_x, dy = f->y - f->from_y;
     BnView *hit = held(f->hit);
@@ -391,7 +393,11 @@ static void waits(Finger *f, double was_x, double was_y, double now) {
     BnView *pan = pannable(hit, -dx, -dy);
     if (!pan) { stop_timer(&f->hold); return; }
     if (is_taken(pan)) { no_press(f); f->state = DONE; return; }
+    /* The first points only say that it scrolls. If it went so far before it was free to, it goes on from there. */
+    gboolean late = f->at_once || hypot(was_x - f->from_x, was_y - f->from_y) >= SLOP;
+    double before = f->at;
     begins_to_scroll(f, pan, now);
+    if (late) { f->at = before; scrolls(f, was_x, was_y, now); }
 }
 
 static void scrolls(Finger *f, double was_x, double was_y, double now) {

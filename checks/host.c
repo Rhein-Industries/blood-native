@@ -104,7 +104,9 @@ static void content(uint32_t kind) {
         break;
     }
     case BN_KIND_IMAGE: u8((uint8_t)roll(6)); u32(one_in(3) ? g_rand_int(dice) : 0); f32((float)roll(3)); str(one_in(2) ? DOT : one_in(2) ? "data:broken" : "/nowhere.png"); if (one_in(3)) { f32(number()); f32(1); f32(0); f32(number()); u8((uint8_t)roll(2)); } break;
-    case BN_KIND_SCROLL: u8((uint8_t)roll(2)); u8((uint8_t)roll(2)); u8((uint8_t)roll(2)); break;
+    case BN_KIND_SCROLL: u8((uint8_t)roll(2)); u8((uint8_t)roll(2)); u8((uint8_t)roll(2));
+        if (one_in(2)) { u8((uint8_t)roll(2)); u8((uint8_t)roll(4)); u8((uint8_t)roll(2)); f32(one_in(9) ? number() : (float)roll(60)); f32(one_in(3) ? 0.9f : 0); for (int i = 0; i < 4; i++) f32(one_in(9) ? number() : (float)roll(9)); f32(one_in(9) ? number() : 1); f32(one_in(9) ? number() : (float)roll(4)); u8((uint8_t)roll(3)); u8((uint8_t)roll(4)); }
+        break;
     case BN_KIND_INPUT: u8((uint8_t)roll(9)); u8((uint8_t)roll(5)); u8((uint8_t)roll(2)); u8(one_in(5)); u32(one_in(3) ? roll(9) : 0); u32(g_rand_int(dice)); style(); str(words()); str(words()); if (one_in(3)) rare_letters(); break;
     case BN_KIND_CANVAS: drawing(); break;
     case BN_KIND_CONTROL: {
@@ -139,8 +141,11 @@ static void access_of(void) {
 enum { NODES = 60 };
 static uint32_t kinds[NODES]; /* what the last buffer said a node is */
 
+static void change_ways(void);
+
 static void change(void) {
     uint64_t id = roll(NODES);
+    if (one_in(8)) { change_ways(); return; }
     switch (roll(20)) {
     case 0: case 1: case 2: case 3: {
         uint32_t kind = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 7);
@@ -181,12 +186,38 @@ static void change(void) {
     }
 }
 
+/* What came with fingers, fields and drops. */
+static void change_ways(void) {
+    uint64_t id = roll(NODES);
+    switch (roll(14)) {
+    case 0: case 1: tell(BN_OP_TOUCH); u64(id); for (int i = 0; i < 4; i++) f32(one_in(9) ? number() : (float)roll(20)); u8((uint8_t)roll(256)); u8((uint8_t)roll(2)); f32((float)roll(500)); u8((uint8_t)roll(5)); break;
+    case 2: case 3: tell(BN_OP_TYPING); u64(id); for (int i = 0; i < 8; i++) u8((uint8_t)roll(12)); u32(one_in(2) ? g_rand_int(dice) : 0); u32(one_in(2) ? g_rand_int(dice) : 0); u8((uint8_t)roll(8)); u32(roll(32)); f64(one_in(2) ? 0 : (double)number()); break;
+    case 4: tell(BN_OP_MENU); u64(id); { uint32_t n = roll(4); u16((uint16_t)n); while (n--) { str(words()); str(words()); } } break;
+    case 5: tell(BN_OP_FINGER); u32(roll(4)); u64(roll(3) ? id : 0); break;
+    case 6: tell(BN_OP_TAKE_DROP); u8((uint8_t)roll(2)); break;
+    case 7: tell(BN_OP_INSERT); u64(id); str(words()); break;
+    case 8: tell(BN_OP_END_COMPOSING); u64(id); break;
+    case 9: tell(BN_OP_EDIT); u8((uint8_t)roll(8)); u64(one_in(4) ? 0 : id); break;
+    case 10: tell(BN_OP_TAKE_KEYS); { static const char *const keys[] = {"*", "a", "Enter", "ArrowDown", ""}; uint32_t n = roll(3); u16((uint16_t)n); while (n--) { u32(roll(16)); str(keys[roll(5)]); } } break;
+    case 11: tell(BN_OP_TYPE_INTO); u64(one_in(2) ? 0 : id); break;
+    case 12: tell(BN_OP_PASS_KEY); u8((uint8_t)roll(2)); break;
+    default: tell(BN_OP_ZOOM_TO); u64(id); f32(one_in(9) ? number() : (float)roll(5)); f32(number()); f32(number()); u8((uint8_t)roll(2)); break;
+    }
+}
+
 /* ---- what the host does with them ---- */
 
 static void poke(void) {
     static const uint32_t what[] = {BN_EV_PRESS, BN_EV_TEXT, BN_EV_NUMBER, BN_EV_FOCUS, BN_EV_SCROLL, BN_EV_HOVER, BN_EV_LINK, BN_PROBE_COMPOSE};
     static const char *const keys[] = {"Tab", "Enter", " ", "Escape", "a", "ArrowDown", "ContextMenu"};
     if (one_in(3)) { const char *k = keys[roll(G_N_ELEMENTS(keys))]; bn_probe(BN_EV_KEY, 0, one_in(3), 0, (const uint8_t *)k, strlen(k)); return; }
+    if (one_in(3)) {
+        /* Fingers that come, go and are lost, and a touchpad. */
+        static double time;
+        double x = (double)roll(500), y = (double)roll(400);
+        if (one_in(6)) bn_pad_pinch(roll(4), x, y, g_rand_double_range(dice, 0, 3), (double)roll(30)); else bn_finger(GINT_TO_POINTER(1 + roll(3)), (int)roll(one_in(3) ? 4 : 2), x, y, time += (double)roll(200));
+        return;
+    }
     const char *t = one_in(2) ? "" : words();
     bn_probe(what[roll(G_N_ELEMENTS(what))], roll(NODES), one_in(2), (double)roll(200), (const uint8_t *)t, strlen(t));
 }
@@ -488,8 +519,6 @@ static void pointer(void) {
     begin(); remove_it(2); end();
 }
 
-static void finger(void) {}
-
 static void keyboard(void) {
     begin();
     create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_FOCUS | BN_FOCUSABLE);
@@ -639,7 +668,6 @@ static void rough_hands(uint32_t seeds) {
 static void input(void) {
     if (!has_input()) { check(FALSE, "libXtst.so.6 and an X server are needed for a real mouse and keyboard"); return; }
     pointer();
-    finger();
     keyboard();
     wheel();
     rough_hands(30);

@@ -386,7 +386,8 @@ void bn_scroll_set(BnView *v, BnIn *in) {
         s.zoom_min = s.zoom_max = 1;
     }
     if (!(s.zoom_min > 0.01f)) s.zoom_min = 0.01f;
-    if (!(s.zoom_max >= s.zoom_min)) s.zoom_max = s.zoom_min;
+    s.zoom_min = MIN(s.zoom_min, 100);
+    s.zoom_max = CLAMP(s.zoom_max, s.zoom_min, 100);
     v->how = s;
     set_bar(gtk_scrolled_window_get_hscrollbar(GTK_SCROLLED_WINDOW(v->inner)), &s);
     set_bar(gtk_scrolled_window_get_vscrollbar(GTK_SCROLLED_WINDOW(v->inner)), &s);

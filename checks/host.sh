@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the GTK host with the address and undefined-behavior sanitizers, drives it with
-# checks/host.c, its window with checks/window.c and its surroundings with checks/around.c, looks at its threads with the thread sanitizer, and
+# checks/host.c, what comes of hands with checks/hands.c, its window with checks/window.c and its surroundings with checks/around.c, looks at its threads with the thread sanitizer, and
 # then at its memory without them. Needs clang, GTK 4, D-Bus, Openbox and Xvfb, and python3-gi with AT-SPI for what
 # screen readers get. Where labwc and wl-clipboard are
 # installed the window is checked on Wayland too.
@@ -20,6 +20,7 @@ flags=(-std=c17 -g -Wall -Wextra -Werror $(pkg-config --cflags gtk4 pangoft2))
 libs=($(pkg-config --libs gtk4 pangoft2 fontconfig x11) -lm)
 "$cc" "${flags[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined "${host[@]}" checks/host.c -o "$dir/host-asan" "${libs[@]}"
 "$cc" "${flags[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined "${host[@]}" checks/window.c -rdynamic -o "$dir/window-asan" "${libs[@]}"
+"$cc" "${flags[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined "${host[@]}" checks/hands.c -o "$dir/hands-asan" "${libs[@]}"
 "$cc" "${flags[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined "${host[@]}" checks/around.c -o "$dir/around-asan" "${libs[@]}"
 "$cc" "${flags[@]}" -O1 -fsanitize=thread "${host[@]}" checks/host.c -o "$dir/host-tsan" "${libs[@]}"
 "$cc" "${flags[@]}" -O2 "${host[@]}" checks/host.c -o "$dir/host" "${libs[@]}"
@@ -29,6 +30,7 @@ export ASAN_OPTIONS=detect_leaks=0:hard_rss_limit_mb=2000
 run() { if [ -n "${DISPLAY:-}" ]; then "$@"; else xvfb-run -a -s "-screen 0 1000x800x24" "$@"; fi; }
 run "$dir/host-asan" all "${1:-60}"
 GTK_A11Y=none run "$dir/host-asan" desktop
+for part in fingers scrolling fields keys paste; do run "$dir/hands-asan" $part; done
 for part in asked managed own drop start; do run "$dir/window-asan" $part; done
 for part in settings gnome portal term; do run "$dir/around-asan" $part; done
 python=

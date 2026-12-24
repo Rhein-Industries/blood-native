@@ -222,8 +222,8 @@ static GtkIMContext *im_of(GtkWidget *edit) {
     return found;
 }
 
-/* As the user would, over what is selected: one step to undo. What GTK is told in another way empties the list
- * of steps. */
+/* As the user would, over what is selected. What GTK is told in another way empties the list of steps to undo. In a line
+ * what was selected is a step of its own, as it is when GTK pastes there. */
 static void insert(BnView *v, const char *text) {
     if (!bn_field_writes(v)) return;
     if (is_line(v)) {
@@ -235,7 +235,7 @@ static void insert(BnView *v, const char *text) {
         for (char *p = line; *p; p++) { if (*p == '\r' && p[1] == '\n') continue; *to++ = *p == '\n' || *p == '\r' ? ' ' : *p; }
         *to = 0;
         int from, end;
-        if (!*line && selection_of(v, &from, &end)) g_signal_emit_by_name(v->edit, "delete-from-cursor", GTK_DELETE_CHARS, 1);
+        if (selection_of(v, &from, &end)) g_signal_emit_by_name(v->edit, "delete-from-cursor", GTK_DELETE_CHARS, 1);
         if (*line) g_signal_emit_by_name(v->edit, "insert-at-cursor", line);
         g_free(line);
         return;
@@ -500,8 +500,8 @@ void bn_field_set(BnView *v, BnIn *in) {
 
 /* The text stays, as the user may have written on since the app last said what it is. */
 void bn_field_restyle(BnView *v) {
+    if (!v->edit || !v->content) return;
     BnIn in = {v->content, v->content + v->content_len, 0};
-    if (!v->edit) return;
     BnField f = bn_field(&in);
     if (!in.bad && !!f.multiline != is_line(v)) set_ways(v, f);
 }

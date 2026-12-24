@@ -511,7 +511,7 @@ static void measure(GtkWidget *w, GtkOrientation o, int for_size, int *min, int 
     gboolean across = o == GTK_ORIENTATION_HORIZONTAL;
     /* Only the content of a scrolling view tells GTK its size; the core decides all others. */
     BnView *s = v->is_holder ? bn_owner(gtk_widget_get_parent(w)) : NULL;
-    int size = s && bn_scrolls(s, across) ? (int)ceilf((across ? v->extent_w : v->extent_h) * s->zoom) : 0;
+    int size = s && bn_scrolls(s, across) ? (int)MIN(ceilf((across ? v->extent_w : v->extent_h) * s->zoom), 1e9f) : 0;
     *min = *nat = size;
     *min_base = *nat_base = -1;
 }

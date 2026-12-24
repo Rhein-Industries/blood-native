@@ -33,50 +33,67 @@ priv fn Laid.inside(l: Laid, at: layout.Point) -> Option<layout.Point> {
     .Some(layout.Point { x: at.x - f.x, y: at.y - f.y })
 }
 
-/// The dots and cells of a plot, which the pointer finds one by one, for each mark that has them.
-/// They are where the plot has them at rest, whatever still moves there.
+/// The dots, cells, slices and nodes of a plot, which the pointer finds one by one, for each mark
+/// that has them. They are where the plot has them at rest, whatever still moves there.
 priv struct Targets {
     marks: Vec<ShapeKind> = []
     /// The box of each row's dot or cell on the topmost mark that has one, and whether it has one.
     frames: Vec<layout.Rect> = []
     there: Vec<bool> = []
+    /// Where a tooltip that the keys show goes by.
+    points: Vec<layout.Point> = []
+}
+
+/// How large the box around a point of a radial line is, for a screen reader.
+priv const POINT_BOX: f64 = 16.0
+
+priv fn Targets.put(mut t: Targets, row: u64, frame: layout.Rect, at: layout.Point) {
+    if row >= t.there.len() { return }
+    t.frames[row] = frame
+    t.points[row] = at
+    t.there[row] = true
 }
 
 priv fn targets_in(shapes: Vec<Shape>, rows: u64) -> Targets {
     let out = Targets {}
-    for s in shapes { if s.kind is .Dots(_) | .Cells(_) { out.marks.push(s.kind.clone()) } }
+    for s in shapes { if s.kind is .Dots(_) | .Cells(_) | .Pie(_) | .RadialLine(_) | .RadialBars(_) | .Sankey(_) | .Treemap(_) { out.marks.push(s.kind.clone()) } }
     if out.marks.is_empty() { return move out }
     out.frames = Vec.filled(rows, layout.Rect {})
     out.there = Vec.filled(rows, false)
-    for m in out.marks {
+    out.points = Vec.filled(rows, layout.Point {})
+    for k in 0..out.marks.len() {
+        let m = out.marks[k].clone()
         match m {
-            .Dots(d) => for x in d.dots {
-                if x.row >= rows { continue }
-                out.frames[x.row] = layout.Rect { x: x.x - x.r, y: x.y - x.r, w: 2.0 * x.r, h: 2.0 * x.r }
-                out.there[x.row] = true
+            .Dots(d) => for x in d.dots { out.put(x.row, layout.Rect { x: x.x - x.r, y: x.y - x.r, w: 2.0 * x.r, h: 2.0 * x.r }, layout.Point { x: x.x, y: x.y }) }
+            .Cells(c) => for x in c { out.put(x.row, x.frame, center_of(x.frame)) }
+            .Pie(x) => for s in x.slices { out.put(s.row, sector_box(x.ring.x, x.ring.y, x.ring.sector(s.start, s.end)), x.middle(s)) }
+            .RadialLine(x) => for v in x.points {
+                let at = x.point(v)
+                out.put(v.row, layout.Rect { x: at.x - POINT_BOX / 2.0, y: at.y - POINT_BOX / 2.0, w: POINT_BOX, h: POINT_BOX }, at)
             }
-            .Cells(c) => for x in c {
-                if x.row >= rows { continue }
-                out.frames[x.row] = x.frame
-                out.there[x.row] = true
+            .RadialBars(x) => for b in x.bars {
+                let s = x.sector(b, 1.0)
+                out.put(b.row, sector_box(x.ring.x, x.ring.y, s), x.ring.point((s.lo + s.hi) / 2.0, (s.inner + s.outer) / 2.0))
             }
+            .Sankey(x) => for n in x.nodes { if n.value > 0.0 { out.put(n.row, n.frame, center_of(n.frame)) } }
+            .Treemap(x) => for n in x.nodes.nodes { out.put(n.row, n.tile.rect(), center_of(n.tile.rect())) }
             _ => {}
         }
     }
     move out
 }
 
-/// Whether the plot has marks whose dots or cells the pointer finds.
+/// Whether the plot has marks whose parts the pointer finds one by one.
 priv fn has_targets(l: Laid) -> bool { !l.targets.marks.is_empty() }
 
-/// The box of the dot or the cell of a row, on the topmost mark that has one.
+/// The box of the dot, cell, slice or node of a row, on the topmost mark that has one.
 priv fn target_of(l: Laid, row: u64) -> Option<layout.Rect> {
     if row < l.targets.there.len() && l.targets.there[row] { .Some(l.targets.frames[row]) } else { .None }
 }
 
-/// The row at a point of the drawing: that of the nearest dot in reach or of the cell there, on the
-/// topmost mark that has one, or without dots and cells the row nearest along the axis that the
-/// rows run on.
+/// The row at a point of the drawing: that of the nearest dot in reach or of the cell, the slice or
+/// the node there, on the topmost mark that has one, or without such marks the row nearest along
+/// the axis that the rows run on. A radial line has the row whose angle is nearest.
 pub fn Laid.row_at(l: Laid, at: layout.Point) -> Option<u64> {
     let p = l.inside(at)?
     if !has_targets(l) { return l.near.find(if l.across { p.y } else { p.x }) }
@@ -90,6 +107,11 @@ pub fn Laid.row_at(l: Laid, at: layout.Point) -> Option<u64> {
                 // Across a gap, the nearer of the two cells beside it.
                 cell_at(c, p, std.f64.max(x.step() - x.width(), y.step() - y.width()) + 1.0)
             }
+            .Pie(x) => x.row_at(p)
+            .RadialLine(x) => x.row_at(p)
+            .RadialBars(x) => x.row_at(p)
+            .Sankey(x) => x.row_at(p)
+            .Treemap(x) => x.nodes.row_at(p, x.reach)
             _ => .None
         }
         if found.is_some() { return found }
@@ -97,7 +119,8 @@ pub fn Laid.row_at(l: Laid, at: layout.Point) -> Option<u64> {
     .None
 }
 
-/// Whether the hover can be on a row: it has a place, or a dot or cell where the plot has those.
+/// Whether the hover can be on a row: it has a place, or a dot, cell, slice or node where the plot
+/// has those.
 pub fn Laid.holds(l: Laid, row: u64) -> bool {
     if row >= l.rows { return false }
     if has_targets(l) { target_of(l, row).is_some() } else { l.place(row).is_some() }
@@ -177,12 +200,14 @@ priv fn step_row(l: Laid, from: Option<u64>, step: Step) -> Option<u64> {
     }
 }
 
-/// The topmost mark with cells, among those that the pointer finds.
+/// The topmost mark whose rows are side by side both ways, cells or boxes, among those that the
+/// pointer finds.
 priv fn grid_of(l: Laid) -> Option<u64> {
     let i = l.targets.marks.len()
     while i > 0 {
         i -= 1
         if l.targets.marks[i] is .Cells(c) && !c.is_empty() { return .Some(i) }
+        if l.targets.marks[i] is .Treemap(x) && !x.boxes.is_empty() { return .Some(i) }
     }
     .None
 }
@@ -194,11 +219,12 @@ priv fn Hover.go_by_key(mut h: Hover, to: Option<u64>) -> bool {
     h.go(to)
 }
 
-/// Moves the hover by a step of the keys: through the rows, or across a grid of cells. `Previous`
-/// is the row before, wherever it is on the screen.
+/// Moves the hover by a step of the keys: through the rows, across a grid of cells, or to the leaf
+/// beside in a treemap. `Previous` is the row before, wherever it is on the screen.
 pub fn Hover.step(mut h: Hover, l: Laid, step: Step) -> bool {
     if !l.interactive { return false }
-    let to = if grid_of(l) is .Some(i) && l.targets.marks[i] is .Cells(c) { cell_step(c, h.row, step) } else { step_row(l, h.row, step) }
+    let .Some(i) = grid_of(l) else { return h.go_by_key(step_row(l, h.row, step)) }
+    let to: Option<u64> = match l.targets.marks[i] { .Cells(c) => cell_step(c, h.row, step), .Treemap(x) => x.nodes.step(h.row, step), _ => .None }
     h.go_by_key(to)
 }
 
@@ -211,7 +237,7 @@ pub fn Hover.adjust(mut h: Hover, l: Laid, forward: bool) -> bool {
 
 /// A key pressed while the plot has the focus: the arrows go to the row on that side, Home and End
 /// to the first and the last, and Escape clears the hover. Up and Down are taken only by a grid of
-/// cells, and Escape only while a row is hovered.
+/// cells and a treemap, and Escape only while a row is hovered.
 pub fn Hover.key(mut h: Hover, l: Laid, key: str) -> Taken {
     if !l.interactive { return Taken {} }
     let grid = grid_of(l).is_some()
@@ -274,10 +300,10 @@ pub fn Laid.place(l: Laid, row: u64) -> Option<f64> {
     .Some(l.places[row])
 }
 
-/// Where the keys put a tooltip: at the middle of the row's dot or cell, else at its point on the
-/// first line or area. Rows that run down the plot have it in the middle between its sides.
+/// Where the keys put a tooltip: at the middle of the row's dot, cell, slice or node, else at its
+/// point on the first line or area. Rows that run down the plot have it in the middle between its sides.
 priv fn point_of(l: Laid, row: u64) -> Option<layout.Point> {
-    if target_of(l, row) is .Some(r) { return .Some(center_of(r)) }
+    if target_of(l, row).is_some() { return .Some(l.targets.points[row]) }
     let place = l.place(row)?
     if l.across { return .None }
     for s in l.shapes { if s.kind is .Series(x) && x.point_near(place) is .Some(i) { return .Some(x.points[i]) } }
@@ -356,6 +382,23 @@ pub fn Plot.details(p: Plot, l: Laid, row: u64) -> Details {
                 let place = "${x.y.get_cloned(row) ?? ""}, ${x.x.get_cloned(row) ?? ""}"
                 if row >= p.names.len() { out.title = move place }
                 (x.name.clone(), x.categories.get_cloned(row) ?? "", x.values.get_cloned(row) ?? std.f64.NAN)
+            }
+            .Pie(x) => {
+                let named = x.categories.get_cloned(row) ?? ""
+                if row >= p.names.len() && !named.is_empty() { out.title = named.clone() }
+                (x.name.clone(), move named, x.values.get_cloned(row) ?? std.f64.NAN)
+            }
+            .RadialLine(x) => (x.name.clone(), "", x.values.get_cloned(row) ?? std.f64.NAN)
+            .RadialBars(x) => (x.name.clone(), x.categories.get_cloned(row) ?? "", x.values.get_cloned(row) ?? std.f64.NAN)
+            .Sankey(x) => {
+                if row >= p.names.len() && !(x.labels.get_cloned(row) ?? "").is_empty() { out.title = x.labels[row].clone() }
+                (x.name.clone(), x.categories.get_cloned(row) ?? "", if s.kind is .Sankey(flows) && row < flows.nodes.len() { flows.nodes[row].value } else { std.f64.NAN })
+            }
+            .Treemap(x) => {
+                let group = if s.kind is .Treemap(map) && map.nodes.node(row) is .Some(n) { n.group } else { false }
+                let named = (if group { x.group_labels.get_cloned(row) } else { x.labels.get_cloned(row) }) ?? ""
+                if row >= p.names.len() && !named.is_empty() { out.title = move named }
+                (x.name.clone(), x.categories.get_cloned(row) ?? "", if s.kind is .Treemap(map) { map.sums.get_cloned(row) ?? std.f64.NAN } else { std.f64.NAN })
             }
             _ => continue
         }

@@ -1,0 +1,299 @@
+// Ported from nsh crates/nsh-base/src/plot/sankey/{mod,pose,label}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Sankeys: the rows of the plot are nodes in columns, and ribbons between them are the flows. The
+/// values take no part in the plot's scales.
+namespace plot
+
+pub struct Sankey {
+    /// The flows, from row to row. Those that name a row that there is not or go round in a circle
+    /// draw nothing, which `SankeyShape.problem` tells.
+    pub links: Vec<Link> = []
+    pub options: FlowOptions = FlowOptions {}
+    /// The least width of a ribbon that carries something.
+    pub least: f64 = 1.0
+    /// The radius of the nodes' corners.
+    pub corner: f64 = 0.0
+    /// Of the nodes.
+    pub fill: Option<style.Color> = .None
+    /// Each node's own color, which goes before that of its category.
+    pub fills: Vec<style.Color> = []
+    pub stroke: Option<Stroke> = .None
+    pub categories: Vec<str> = []
+    /// Of the ribbons. Without a color, a background or a blend they have a fifth of that of
+    /// the nodes, where nsh gives them all of it.
+    pub link_fill: Option<style.Color> = .None
+    /// Each ribbon's own color, in the order of `links`.
+    pub link_fills: Vec<style.Color> = []
+    /// Colors each ribbon from its source's color to its target's, with this opacity.
+    pub link_blend: Option<f64> = .None
+    /// Fills each ribbon under its color, over the box around it.
+    pub link_background: Option<style.Gradient> = .None
+    pub link_stroke: Option<Stroke> = .None
+    pub name: str = ""
+    /// A text for each node: left of those in the first column, right of those in the last, and
+    /// above those between.
+    pub labels: Vec<str> = []
+    /// A line over that, such as how much flows through the node (`flow_through`).
+    pub values: Vec<str> = []
+    pub label_style: style.TextStyle = style.TextStyle {}
+    /// Of the values, where it differs from that of the labels.
+    pub value_style: style.TextStyle = style.TextStyle {}
+    pub label_gap: f64 = 6.0
+    /// Longer texts are cut to this.
+    pub label_width: Option<f64> = .None
+    /// The opacity of the ribbons that do not touch the hovered node.
+    pub inactive: f64 = 1.0
+}
+
+/// Where a node's label is.
+@derive(Copy, Eq, Show) pub enum Beside { Before, After, Above }
+
+@derive(Copy) pub struct SankeyNode {
+    pub row: u64
+    pub frame: layout.Rect
+    pub beside: Beside
+    /// The most that flows into it or out of it.
+    pub value: f64
+}
+
+/// A flow laid out, from the right side of one node to the left side of another.
+@derive(Eq, Show) pub struct Ribbon {
+    /// Its place among the links.
+    pub link: u64
+    pub source: u64
+    pub target: u64
+    /// How many links between the same two nodes come before it.
+    nth: u64
+    pub x0: f64
+    pub top0: f64
+    pub bottom0: f64
+    pub x1: f64
+    pub top1: f64
+    pub bottom1: f64
+}
+
+pub struct SankeyShape {
+    pub nodes: Vec<SankeyNode> = []
+    pub ribbons: Vec<Ribbon> = []
+    pub problem: Option<FlowProblem> = .None
+    least: f64 = 0.0
+}
+
+/// How much flows through each of `rows` nodes: the most into it or out of it.
+pub fn flow_through(rows: u64, links: Vec<Link>) -> Vec<f64> {
+    let into: Vec<f64> = Vec.filled(rows, 0.0)
+    let out: Vec<f64> = Vec.filled(rows, 0.0)
+    for l in links {
+        if l.source >= rows || l.target >= rows || !is_worth(l.value) { continue }
+        out[l.source] += l.value
+        into[l.target] += l.value
+    }
+    [std.f64.max(into[i], out[i]) for i in 0..rows]
+}
+
+/// How many nodes the links name, for a sankey whose rows have neither names nor labels.
+priv fn named_nodes(links: Vec<Link>) -> u64 {
+    let n = 0u64
+    for l in links { n = std.num.max(n, std.num.max(l.source, l.target) + 1) }
+    n
+}
+
+/// The path of a ribbon. Both edges leave and arrive level, and bend in the middle.
+pub fn Ribbon.path(r: Ribbon) -> Vec<draw.PathOp> {
+    let x = (r.x0 + r.x1) / 2.0
+    [.Move { x: r.x0, y: r.top0 }, .Cubic { c1x: x, c1y: r.top0, c2x: x, c2y: r.top1, x: r.x1, y: r.top1 }, .Line { x: r.x1, y: r.bottom1 }, .Cubic { c1x: x, c1y: r.bottom1, c2x: x, c2y: r.bottom0, x: r.x0, y: r.bottom0 }, .Close]
+}
+
+/// A ribbon as it is when it carries next to nothing: `width` wide around its middle.
+priv fn Ribbon.thin(r: Ribbon, width: f64) -> Ribbon {
+    let (a, b) = ((r.top0 + r.bottom0) / 2.0, (r.top1 + r.bottom1) / 2.0)
+    let half = std.f64.max(width, 0.0) / 2.0
+    Ribbon { top0: a - half, bottom0: a + half, top1: b - half, bottom1: b + half, ..r }
+}
+
+priv fn stretched_ribbon(r: Ribbon, x: f64, y: f64) -> Ribbon {
+    Ribbon { x0: r.x0 * x, x1: r.x1 * x, top0: r.top0 * y, bottom0: r.bottom0 * y, top1: r.top1 * y, bottom1: r.bottom1 * y, ..r }
+}
+
+/// The shape of a graph laid out. `through` is how much flows through each node.
+priv fn shape_flows(g: FlowGraph, through: Vec<f64>, least: f64) -> SankeyShape {
+    let out = SankeyShape { least }
+    let last = g.columns()
+    for row in 0..g.nodes.len() {
+        let n = g.nodes[row]
+        let beside = if n.column == 0 { Beside.Before } else if n.column + 1 == last { Beside.After } else { Beside.Above }
+        // Even a node that nothing flows through stays in sight.
+        let frame = layout.Rect { x: n.x0, y: n.y0, w: n.x1 - n.x0, h: std.f64.max(n.y1 - n.y0, 1.0) }
+        out.nodes.push(SankeyNode { row, frame, beside, value: through[row] })
+    }
+    let met: Map<(u64, u64), u64> = Map.new()
+    for i in 0..g.links.len() {
+        let l = g.links[i]
+        let nth = met.lookup((l.source, l.target)) ?? 0
+        met.insert((l.source, l.target), nth + 1)
+        if l.value <= 0.0 { continue }
+        let (a, b) = (std.f64.max(l.from_width, least) / 2.0, std.f64.max(l.to_width, least) / 2.0)
+        out.ribbons.push(Ribbon { link: i, source: l.source, target: l.target, nth, x0: g.nodes[l.source].x1, top0: l.from_y - a, bottom0: l.from_y + a, x1: g.nodes[l.target].x0, top1: l.to_y - b, bottom1: l.to_y + b })
+    }
+    move out
+}
+
+/// The row of the node at a point. One that nothing flows through is not found, as the keys do not
+/// go to it either.
+pub fn SankeyShape.row_at(s: SankeyShape, at: layout.Point) -> Option<u64> {
+    for n in s.nodes { if n.value > 0.0 && outside_by(n.frame, at) == 0.0 { return .Some(n.row) } }
+    .None
+}
+
+/// A sankey `t` of the way (0 to 1) from one layout to another: the nodes of rows in both move, new
+/// ones grow from their middle, and those that are gone are gone at once. Links are the same when
+/// they go between the same nodes, wherever they are among the others.
+pub fn mix_sankeys(from: SankeyShape, to: SankeyShape, t: f64) -> SankeyShape {
+    if t >= 1.0 { return to.clone() }
+    let out = SankeyShape { problem: to.problem, least: to.least }
+    let was: Map<u64, layout.Rect> = Map.new()
+    for n in from.nodes { was.insert(n.row, n.frame) }
+    for n in to.nodes {
+        let a = was.lookup(n.row) ?? layout.Rect { x: n.frame.x, y: n.frame.y + n.frame.h / 2.0, w: n.frame.w, h: 0.0 }
+        out.nodes.push(SankeyNode { frame: mix_rects(a, n.frame, t), ..n })
+    }
+    let flows: Map<(u64, u64, u64), Ribbon> = Map.new()
+    for r in from.ribbons { flows.insert((r.source, r.target, r.nth), r.clone()) }
+    for b in to.ribbons {
+        let a = flows.lookup((b.source, b.target, b.nth)) ?? b.thin(to.least)
+        out.ribbons.push(Ribbon {
+            x0: std.f64.lerp(a.x0, b.x0, t)
+            top0: std.f64.lerp(a.top0, b.top0, t)
+            bottom0: std.f64.lerp(a.bottom0, b.bottom0, t)
+            x1: std.f64.lerp(a.x1, b.x1, t)
+            top1: std.f64.lerp(a.top1, b.top1, t)
+            bottom1: std.f64.lerp(a.bottom1, b.bottom1, t)
+            ..b
+        })
+    }
+    move out
+}
+
+// Labels.
+
+/// The texts beside a node and how large they are: the value over the name, each empty for none.
+priv struct NodeText { value: str, name: str, value_size: layout.Size = layout.Size {}, name_size: layout.Size = layout.Size {} }
+
+priv fn node_text(m: Sankey, row: u64, look: style.TextStyle, value_look: style.TextStyle) -> NodeText needs { TextSize } {
+    let out = NodeText { value: m.values.get_cloned(row) ?? "", name: m.labels.get_cloned(row) ?? "" }
+    if m.label_width is .Some(w) {
+        out.value = cut_text(out.value, value_look, w)
+        out.name = cut_text(out.name, look, w)
+    }
+    if !out.value.is_empty() { out.value_size = TextSize.measure(out.value, value_look) }
+    if !out.name.is_empty() { out.name_size = TextSize.measure(out.name, look) }
+    move out
+}
+
+/// The point of a node that its label goes by.
+priv fn anchor_of(b: Beside, r: layout.Rect) -> layout.Point {
+    match b {
+        .Before => layout.Point { x: r.x, y: r.y + r.h / 2.0 }
+        .After => layout.Point { x: r.x + r.w, y: r.y + r.h / 2.0 }
+        .Above => layout.Point { x: r.x + r.w / 2.0, y: r.y }
+    }
+}
+
+priv fn lay_sankey(p: Plot, m: Sankey, mut l: Laid, base: style.TextStyle) -> Shape needs { TextSize } {
+    let color = m.fill ?? l.palette.color(m.name) ?? p.ink
+    let colors = own_colors(mut l.palette, m.fill, m.fills, m.categories, color)
+    let laid = SankeyShape {}
+    try { laid = shape_flows(flow_layout(l.rows, m.links, m.options, layout.Rect { x: 0.0, y: 0.0, w: l.frame.w, h: l.frame.h })?, flow_through(l.rows, m.links), std.f64.max(m.least, 0.0)) } catch { e => { laid = SankeyShape { problem: .Some(e) } } }
+    let labels = sankey_labels(m, laid, l.frame.h, base)
+    Shape { kind: .Sankey(move laid), color, colors: move colors, labels: move labels }
+}
+
+priv fn sankey_labels(m: Sankey, s: SankeyShape, height: f64, base: style.TextStyle) -> Vec<Label> needs { TextSize } {
+    let out: Vec<Label> = []
+    if m.labels.is_empty() && m.values.is_empty() { return move out }
+    let look = inherit(m.label_style, base)
+    let value_look = inherit(m.value_style, look)
+    for n in s.nodes {
+        let text = node_text(m, n.row, look, value_look)
+        let tall = text.value_size.h + text.name_size.h
+        if tall <= 0.0 { continue }
+        let at = anchor_of(n.beside, n.frame)
+        // Beside a node a label stays between the top and the bottom of the plot.
+        let top = if n.beside == .Above { at.y - m.label_gap - tall } else { std.f64.max(std.f64.min(at.y, height - tall / 2.0), tall / 2.0) - tall / 2.0 }
+        let x_of = [match n.beside { .Before => at.x - m.label_gap - w, .After => at.x + m.label_gap, .Above => at.x - w / 2.0 } for w in [text.value_size.w, text.name_size.w]]
+        if !text.value.is_empty() { out.push(Label { text: text.value.clone(), frame: layout.Rect { x: x_of[0], y: top, w: text.value_size.w, h: text.value_size.h }, style: value_look.clone(), row: .Some(n.row) }) }
+        if !text.name.is_empty() { out.push(Label { text: text.name.clone(), frame: layout.Rect { x: x_of[1], y: top + text.value_size.h, w: text.name_size.w, h: text.name_size.h }, style: look.clone(), row: .Some(n.row) }) }
+    }
+    move out
+}
+
+/// The room that the labels need around the plot.
+priv fn sankey_room(m: Sankey, rows: u64, base: style.TextStyle) -> Insets needs { TextSize } {
+    let out = Insets {}
+    if m.labels.is_empty() && m.values.is_empty() { return out }
+    // Links that cannot be laid out draw nothing, and the shape says why.
+    let .Some(g) = (try flow_topology(rows, m.links, m.options)).ok() else { return out }
+    let last = g.columns()
+    let look = inherit(m.label_style, base)
+    let value_look = inherit(m.value_style, look)
+    for row in 0..g.nodes.len() {
+        let column = g.nodes[row].column
+        let text = node_text(m, row, look, value_look)
+        let (w, h) = (std.f64.max(text.value_size.w, text.name_size.w), text.value_size.h + text.name_size.h)
+        if h <= 0.0 { continue }
+        if column == 0 { out.left = std.f64.max(out.left, w + m.label_gap) } else if column + 1 == last { out.right = std.f64.max(out.right, w + m.label_gap) } else { out.top = std.f64.max(out.top, h + m.label_gap) }
+    }
+    out
+}
+
+// Drawing.
+
+priv fn draw_sankey(mut d: draw.Drawing, l: Laid, m: Sankey, s: Shape, flows: SankeyShape, c: Cursor, motion: Motion) {
+    // It is uncovered from its first column. Its labels fade in, and are not cut.
+    d.push(.Save)
+    let wide = if m.stroke is .Some(k) { k.width } else { 0.0 }
+    if m.link_stroke is .Some(k) { wide = std.f64.max(wide, k.width) }
+    uncover(mut d, l, motion.appear, wide + flows.least + 1.0)
+    if m.link_stroke is .Some(k) { set_stroke(mut d, k, s.color) }
+    let bare = m.link_background.is_none() && m.link_blend.is_none()
+    let alpha = 1.0
+    for r in flows.ribbons {
+        let touched = std.f64.min(risen(c, r.source) + risen(c, r.target), 1.0)
+        let a = if c.row.is_none() { 1.0 } else { 1.0 - c.shown * (1.0 - m.inactive) * (1.0 - touched) }
+        if a != alpha {
+            d.push(.Alpha(a))
+            alpha = a
+        }
+        d.begin()
+        trace(mut d, r.path())
+        if m.link_background is .Some(g) {
+            let (top, bottom) = (std.f64.min(r.top0, r.top1), std.f64.max(r.bottom0, r.bottom1))
+            fill_gradient(mut d, g, layout.Rect { x: r.x0, y: top, w: r.x1 - r.x0, h: bottom - top })
+        }
+        if m.link_blend is .Some(share) {
+            let stops: Vec<style.Stop> = [style.Stop { color: row_color(s, r.source).opacity(share), at: 0.0 }, style.Stop { color: row_color(s, r.target).opacity(share), at: 1.0 }]
+            d.push(.FillWith(.Linear { x0: r.x0, y0: 0.0, x1: r.x1, y1: 0.0, stops: move stops }))
+            d.fill()
+        }
+        let own: Option<style.Color> = if r.link < m.link_fills.len() { .Some(m.link_fills[r.link]) } else { m.link_fill }
+        if own.is_some() || bare {
+            d.fill_color(own ?? s.color.opacity(0.2))
+            d.fill()
+        }
+        if m.link_stroke is .Some(k) && k.width > 0.0 { d.stroke() }
+    }
+    if alpha != 1.0 { d.push(.Alpha(1.0)) }
+    if m.link_stroke.is_some() { d.push(.Dash { segments: [], offset: 0.0 }) }
+    if m.stroke is .Some(k) { set_stroke(mut d, k, s.color) }
+    let corners = style.Corners { tl: m.corner, tr: m.corner, br: m.corner, bl: m.corner }
+    for n in flows.nodes {
+        if n.frame.w <= 0.0 || n.frame.h <= 0.0 { continue }
+        d.fill_color(row_color(s, n.row))
+        d.begin()
+        put_box(mut d, n.frame, corners)
+        d.fill()
+        if m.stroke is .Some(k) && k.width > 0.0 { d.stroke() }
+    }
+    d.push(.Restore)
+    let shown = std.f64.clamp(motion.appear, 0.0, 1.0)
+    put_labels(mut d, s.labels, { _ => shown })
+}

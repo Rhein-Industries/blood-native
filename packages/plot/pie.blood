@@ -1,0 +1,300 @@
+// Ported from nsh crates/nsh-base/src/plot/pie.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Pies and donuts, a whole split into slices by the values of the rows, and single arcs, as in a
+/// gauge. Both are around the middle of the plot, and their values take no part in its scales.
+namespace plot
+
+/// A slice for each row whose value is above zero, in the order of the rows.
+pub struct Pie {
+    pub values: Vec<f64> = []
+    /// Where the first slice starts and the last one ends, in radians from 12 o'clock. With an end
+    /// before the start the slices go the other way round.
+    pub start: f64 = 0.0
+    pub end: f64 = TURN
+    /// The angle between two slices at the rim. The gap keeps its width all the way in.
+    pub pad: f64 = 0.0
+    /// The radius of the hole, which makes a donut, and that of the rim: points, or a share of the
+    /// largest circle that the plot holds.
+    pub inner: layout.Length = .Px(0.0)
+    pub outer: layout.Length = .Percent(1.0)
+    /// The radius of the slices' corners. At most half the ring's width, and less on narrow slices.
+    pub corner: f64 = 0.0
+    pub fill: Option<style.Color> = .None
+    /// Each row's own color, which goes before that of its category.
+    pub fills: Vec<style.Color> = []
+    /// Around each slice. In the color of what is behind the plot it makes gaps.
+    pub stroke: Option<Stroke> = .None
+    pub categories: Vec<str> = []
+    pub name: str = ""
+    /// A text beside each slice, on the side of the plot that its middle is on. Texts that would lie
+    /// on each other are moved apart, which nsh leaves to the app.
+    pub labels: Vec<str> = []
+    pub label_style: style.TextStyle = style.TextStyle {}
+    /// From the rim to the labels.
+    pub label_gap: f64 = 15.0
+    /// The line from each slice to its label. Without a color it has that of the slice.
+    pub label_line: Option<Stroke> = .None
+    /// How far the hovered slice grows out of the ring.
+    pub hover_lift: f64 = 0.0
+    /// The opacity of the other slices while one is hovered.
+    pub inactive: f64 = 1.0
+}
+
+/// One sector: a ring, the arc of a gauge or its track. It is no row's, so the pointer does not find
+/// it. It sweeps in from its start, and to a new end when that changes.
+pub struct Arc {
+    pub start: f64 = 0.0
+    pub end: f64 = TURN
+    pub inner: layout.Length = .Px(0.0)
+    pub outer: layout.Length = .Percent(1.0)
+    pub corner: f64 = 0.0
+    pub fill: Option<style.Color> = .None
+    pub stroke: Option<Stroke> = .None
+    pub name: str = ""
+}
+
+@derive(Copy, Eq, Show) pub struct Slice { pub row: u64, pub start: f64, pub end: f64 }
+
+pub struct PieShape {
+    pub ring: Ring
+    /// Where the first slice starts and the last one ends.
+    pub start: f64
+    pub end: f64
+    /// In the order of the rows.
+    pub slices: Vec<Slice>
+    /// One slice takes the whole turn. It has no gap to itself, on its way there too.
+    whole: bool = false
+}
+
+@derive(Eq, Show) pub struct ArcShape { pub ring: Ring, pub start: f64, pub end: f64 }
+
+priv fn is_worth(v: f64) -> bool { v > 0.0 && std.f64.is_finite(v) }
+
+/// Each row's part (0 to 1) of the whole, zero for a row that is worth nothing: for labels of a pie.
+pub fn shares(values: Vec<f64>) -> Vec<f64> {
+    let sum = 0.0
+    for v in values { if is_worth(v) { sum += v } }
+    [if is_worth(v) { v / sum } else { 0.0 } for v in values]
+}
+
+/// The slices of `values` between two angles: one for each row above zero.
+pub fn slices_of(values: Vec<f64>, start: f64, end: f64) -> Vec<Slice> {
+    let out: Vec<Slice> = []
+    let at = start
+    let parts = shares(values)
+    for row in 0..parts.len() {
+        if parts[row] <= 0.0 { continue }
+        let to = at + parts[row] * (end - start)
+        out.push(Slice { row, start: at, end: to })
+        at = to
+    }
+    // Without what the sums rounded off, or a point beside the last end would be on no slice.
+    if !out.is_empty() {
+        let last = out.len() - 1
+        out[last].end = end
+    }
+    move out
+}
+
+/// The first of the slices, which are in the order of their rows, at or after `row`.
+priv fn slice_index(slices: Vec<Slice>, row: u64) -> u64 {
+    let (lo, hi) = (0u64, slices.len())
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if slices[middle].row < row { lo = middle + 1 } else { hi = middle }
+    }
+    lo
+}
+
+pub fn PieShape.slice(p: PieShape, row: u64) -> Option<Slice> {
+    let i = slice_index(p.slices, row)
+    if i < p.slices.len() && p.slices[i].row == row { .Some(p.slices[i]) } else { .None }
+}
+
+/// The row of the slice at a point of the plot, between the hole and the rim.
+pub fn PieShape.row_at(p: PieShape, at: layout.Point) -> Option<u64> {
+    let (angle, away) = p.ring.angle_of(at, std.f64.min(p.start, p.end))
+    if away < p.ring.inner || away > p.ring.outer { return .None }
+    for s in p.slices { if angle >= std.f64.min(s.start, s.end) && angle < std.f64.max(s.start, s.end) { return .Some(s.row) } }
+    .None
+}
+
+/// The middle of a slice, halfway between the hole and the rim.
+pub fn PieShape.middle(p: PieShape, s: Slice) -> layout.Point { p.ring.point((s.start + s.end) / 2.0, (p.ring.inner + p.ring.outer) / 2.0) }
+
+/// The slices `t` of the way (0 to 1) from one pie to another that starts at `start`. A row in both
+/// turns and changes its angle. A new one opens where the slice before it ended, and one that is
+/// gone closes at once, as its neighbors take its place. Rows from `GONE` on are gone.
+pub fn mix_slices(from: Vec<Slice>, to: Vec<Slice>, start: f64, t: f64) -> Vec<Slice> {
+    if t >= 1.0 { return to.clone() }
+    // A slice that is gone counts as part of the one before it, so that a new one opens after it.
+    let was: Vec<Slice> = []
+    for s in from {
+        if s.row < GONE { was.push(s) } else if !was.is_empty() {
+            let last = was.len() - 1
+            was[last] = Slice { end: s.end, ..was[last] }
+        }
+    }
+    let own: Map<u64, Slice> = Map.new()
+    for s in from { own.insert(s.row, s) }
+    was.sort_by { a, b => if a.row < b.row { Ordering.Less } else if a.row > b.row { Ordering.Greater } else { Ordering.Equal } }
+    let out: Vec<Slice> = []
+    for b in to {
+        let i = slice_index(was, b.row)
+        let open = if i > 0 { was[i - 1].end } else { start }
+        let a = own.lookup(b.row) ?? Slice { row: b.row, start: open, end: open }
+        out.push(Slice { row: b.row, start: a.start + (b.start - a.start) * t, end: a.end + (b.end - a.end) * t })
+    }
+    move out
+}
+
+priv fn mix_pies(from: PieShape, to: PieShape, size: layout.Size, t: f64) -> PieShape {
+    PieShape { ring: Ring.mix(from.ring, to.ring, size, t), start: to.start, end: to.end, slices: mix_slices(from.slices, to.slices, to.start, t), whole: to.whole }
+}
+
+priv fn mix_arcs(from: ArcShape, to: ArcShape, size: layout.Size, t: f64) -> ArcShape {
+    ArcShape { ring: Ring.mix(from.ring, to.ring, size, t), start: from.start + (to.start - from.start) * t, end: from.end + (to.end - from.end) * t }
+}
+
+/// The line from a slice to its label: from the rim to an elbow and on to the label's near end.
+@derive(Copy) priv struct Leader { rim: layout.Point, elbow: layout.Point, end: layout.Point }
+
+priv fn leader_of(r: Ring, angle: f64, gap: f64, lift: f64, right: bool) -> Leader {
+    let elbow = r.point(angle, r.outer + gap + lift)
+    let beside = if right { r.outer + gap } else { -(r.outer + gap) }
+    Leader { rim: r.point(angle, r.outer + lift), elbow, end: layout.Point { x: r.x + beside + lift * std.f64.sin(angle), y: elbow.y } }
+}
+
+priv fn beside_leader(k: Leader, w: f64, h: f64, right: bool) -> layout.Rect { layout.Rect { x: if right { k.end.x } else { k.end.x - w }, y: k.end.y - h / 2.0, w, h } }
+
+/// Labels under each other: the first of them in the order of their places, how many, how high they
+/// are together, and the sum of where each would have all of them start.
+@derive(Copy) priv struct Bunch { first: u64, count: u64, tall: f64, sum: f64 }
+
+priv fn Bunch.top(p: Bunch) -> f64 { p.sum / p.count.to_f64() }
+
+/// Moves labels up and down until none on the same side of `middle` lie on each other, as little as
+/// that takes.
+priv fn move_apart(mut labels: Vec<Label>, middle: f64) {
+    for right in [false, true] {
+        let at = [i for i in 0..labels.len() if (labels[i].frame.x + labels[i].frame.w / 2.0 > middle) == right]
+        at.sort_by { a, b =>
+            let (ya, yb) = (labels[a].frame.y, labels[b].frame.y)
+            if ya < yb { Ordering.Less } else if ya > yb { Ordering.Greater } else if a < b { Ordering.Less } else { Ordering.Greater }
+        }
+        let bunches: Vec<Bunch> = []
+        for n in 0..at.len() {
+            let f = labels[at[n]].frame
+            let bunch = Bunch { first: n, count: 1, tall: f.h, sum: f.y }
+            // A bunch that reaches into the one above it becomes one with it.
+            while !bunches.is_empty() {
+                let above = bunches[bunches.len() - 1]
+                if above.top() + above.tall <= bunch.top() { break }
+                bunch = Bunch { first: above.first, count: above.count + bunch.count, tall: above.tall + bunch.tall, sum: above.sum + bunch.sum - above.tall * bunch.count.to_f64() }
+                bunches.truncate(bunches.len() - 1)
+            }
+            bunches.push(bunch)
+        }
+        for p in bunches {
+            let y = p.top()
+            for n in p.first..p.first + p.count {
+                labels[at[n]].frame.y = y
+                y += labels[at[n]].frame.h
+            }
+        }
+    }
+}
+
+/// A slice narrower than this, half a degree, has no label.
+priv const LEAST_LABELED: f64 = 0.008726646259971648
+
+priv fn lay_pie(p: Plot, m: Pie, mut l: Laid, base: style.TextStyle) -> Shape needs { TextSize } {
+    let ring = Ring.of(layout.Size { w: l.frame.w, h: l.frame.h }, m.inner, m.outer)
+    let slices = slices_of(m.values, m.start, m.end)
+    let color = m.fill ?? l.palette.color(m.name) ?? p.ink
+    let colors = own_colors(mut l.palette, m.fill, m.fills, m.categories, color)
+    let look = inherit(m.label_style, base)
+    let labels: Vec<Label> = []
+    for s in slices {
+        if s.row >= m.labels.len() || m.labels[s.row].is_empty() || std.f64.abs(s.end - s.start) < LEAST_LABELED { continue }
+        let size = TextSize.measure(m.labels[s.row], look)
+        let angle = (s.start + s.end) / 2.0
+        let right = std.f64.sin(angle) > 0.0
+        labels.push(Label { text: m.labels[s.row].clone(), frame: beside_leader(leader_of(ring, angle, m.label_gap, 0.0, right), size.w, size.h, right), style: look.clone(), row: .Some(s.row) })
+    }
+    move_apart(mut labels, ring.x)
+    let whole = slices.len() == 1 && is_whole(m.end - m.start)
+    Shape { kind: .Pie(PieShape { ring, start: m.start, end: m.end, slices: move slices, whole }), color, colors: move colors, labels: move labels }
+}
+
+priv fn fill_sector(mut d: draw.Drawing, path: Vec<draw.PathOp>, fill: style.Color, stroke: Option<Stroke>) {
+    d.fill_color(fill)
+    d.begin()
+    trace(mut d, path)
+    d.fill()
+    if stroke is .Some(k) && k.width > 0.0 { d.stroke() }
+}
+
+/// The share of the time that a pie takes to appear after which its labels fade in.
+priv const LABELS_FROM: f64 = 0.7
+
+priv fn draw_pie(mut d: draw.Drawing, m: Pie, s: Shape, pie: PieShape, c: Cursor, appear: f64) {
+    let t = std.f64.clamp(appear, 0.0, 1.0)
+    let r = pie.ring
+    let pad = if pie.whole { 0.0 } else { m.pad }
+    if m.stroke is .Some(k) { set_stroke(mut d, k, s.color) }
+    let alpha = 1.0
+    for x in pie.slices {
+        // The slices sweep in from where the first one starts.
+        let sector = r.sector(pie.start + (x.start - pie.start) * t, pie.start + (x.end - pie.start) * t)
+        let path = sector_path(r.x, r.y, sector, m.hover_lift * c.shown * risen(c, x.row), pad, m.corner)
+        if path.is_empty() { continue }
+        let a = risen_opacity(c, x.row, m.inactive)
+        if a != alpha {
+            d.push(.Alpha(a))
+            alpha = a
+        }
+        fill_sector(mut d, path, row_color(s, x.row), m.stroke)
+    }
+    let shown = std.f64.clamp((t - LABELS_FROM) / (1.0 - LABELS_FROM), 0.0, 1.0)
+    if s.labels.is_empty() || shown <= 0.0 { return }
+    d.push(.Dash { segments: [], offset: 0.0 })
+    let labels = s.labels.clone()
+    let lines: Vec<Option<Leader>> = []
+    for l in mut labels {
+        let row = l.row ?? 0
+        let .Some(x) = pie.slice(row) else {
+            lines.push(.None)
+            continue
+        }
+        // A label stays on the side where it rests, whatever way its slice goes.
+        let right = l.frame.x + l.frame.w / 2.0 > r.x
+        let angle = pie.start + ((x.start + x.end) / 2.0 - pie.start) * t
+        let line = leader_of(r, angle, m.label_gap, m.hover_lift * c.shown * risen(c, row), right)
+        l.frame = beside_leader(line, l.frame.w, l.frame.h, right)
+        lines.push(.Some(line))
+    }
+    move_apart(mut labels, r.x)
+    if m.label_line is .Some(k) && k.width > 0.0 {
+        for i in 0..labels.len() {
+            let .Some(line) = lines[i] else { continue }
+            let y = labels[i].frame.y + labels[i].frame.h / 2.0
+            d.push(.Alpha(shown * labels[i].shown))
+            set_stroke(mut d, k, row_color(s, labels[i].row ?? 0))
+            d.begin()
+            d.move_to(line.rim.x, line.rim.y)
+            d.line_to(line.elbow.x, y)
+            d.line_to(line.end.x, y)
+            d.stroke()
+        }
+    }
+    d.push(.Alpha(1.0))
+    put_labels(mut d, labels, { _ => shown })
+}
+
+priv fn draw_arc(mut d: draw.Drawing, m: Arc, s: Shape, a: ArcShape, appear: f64) {
+    let t = std.f64.clamp(appear, 0.0, 1.0)
+    let path = sector_path(a.ring.x, a.ring.y, a.ring.sector(a.start, a.start + (a.end - a.start) * t), 0.0, 0.0, m.corner)
+    if path.is_empty() { return }
+    if m.stroke is .Some(k) { set_stroke(mut d, k, s.color) }
+    fill_sector(mut d, path, s.color, m.stroke)
+}

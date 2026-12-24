@@ -1,0 +1,244 @@
+/// Moves of marks between two data sets. A move is a function of how far it is, from 0 to 1: the app
+/// lays the new data out after the old layout (`Plot.layout_from`) once for each frame.
+///
+/// Rows are known by their index, or by `Plot.keys` where both data sets have them. In nsh only
+/// the nodes of treemaps have ids to be known by. With keys, bars, rules, lines and areas move too,
+/// which in nsh show their new places at once and move only with their scales.
+namespace plot
+
+/// Rows from here on are no rows of the plot: they were in an earlier layout and are leaving.
+pub const GONE: u64 = 1099511627776
+
+/// For each row before, the row now that has its key, or `GONE` and more. Nothing when the rows
+/// are to be known by their index.
+priv fn rows_by_key(before: Vec<str>, now: Vec<str>) -> Vec<u64> {
+    if before.is_empty() || now.is_empty() { return [] }
+    let at: Map<str, u64> = Map.new()
+    // Of two rows with one key the first has it.
+    for i in 0..now.len() { if !at.contains(now[i]) { at.insert(now[i].clone(), i) } }
+    let taken: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for i in 0..before.len() {
+        let row = at.lookup(before[i]) ?? GONE + i
+        if taken.contains(row) { row = GONE + i }
+        taken.insert(row)
+        out.push(row)
+    }
+    move out
+}
+
+/// The row now of a row before, by what `rows_by_key` found.
+priv fn row_now(rows: Vec<u64>, row: u64) -> u64 { if rows.is_empty() || row >= GONE { row } else if row < rows.len() { rows[row] } else { GONE + row } }
+
+priv fn mix_rects(a: layout.Rect, b: layout.Rect, t: f64) -> layout.Rect {
+    layout.Rect { x: std.f64.lerp(a.x, b.x, t), y: std.f64.lerp(a.y, b.y, t), w: std.f64.lerp(a.w, b.w, t), h: std.f64.lerp(a.h, b.h, t) }
+}
+
+priv fn mix_points(a: layout.Point, b: layout.Point, t: f64) -> layout.Point { layout.Point { x: std.f64.lerp(a.x, b.x, t), y: std.f64.lerp(a.y, b.y, t) } }
+
+/// The bars or rules `t` of the way (0 to 1) from one layout to another: a row in both moves to its
+/// new place and value, a new one grows from where it starts, and one that is gone shrinks there.
+pub fn mix_bars(from: Vec<Bar>, to: Vec<Bar>, t: f64) -> Vec<Bar> {
+    if t >= 1.0 { return to.clone() }
+    let was: Map<u64, Bar> = Map.new()
+    for a in from { was.insert(a.row, a) }
+    let now: Set<u64> = Set.new()
+    let out: Vec<Bar> = []
+    for b in to {
+        now.insert(b.row)
+        let a = was.lookup(b.row) ?? Bar { from: b.origin, to: b.origin, ..b }
+        out.push(Bar { row: b.row, start: std.f64.lerp(a.start, b.start, t), thick: std.f64.lerp(a.thick, b.thick, t), from: std.f64.lerp(a.from, b.from, t), to: std.f64.lerp(a.to, b.to, t), origin: std.f64.lerp(a.origin, b.origin, t) })
+    }
+    for a in from {
+        if now.contains(a.row) { continue }
+        out.push(Bar { from: std.f64.lerp(a.from, a.origin, t), to: std.f64.lerp(a.to, a.origin, t), ..a })
+    }
+    move out
+}
+
+/// Where the label of a bar goes by: the middle of its end.
+priv fn bar_anchor(b: Bar, across: bool) -> layout.Point {
+    let beside = b.start + b.thick / 2.0
+    if across { layout.Point { x: b.to, y: beside } } else { layout.Point { x: beside, y: b.to } }
+}
+
+/// The point of a row's mark that its label goes by.
+@derive(Copy) priv struct Anchor { row: u64, at: layout.Point }
+
+/// Moves the labels of marks at rest with those marks on their way. The label of a row that was
+/// not there `before` comes with it.
+priv fn ride(mut labels: Vec<Label>, rest: Vec<Anchor>, now: Vec<Anchor>, before: Vec<u64>, t: f64) {
+    if labels.is_empty() { return }
+    let known: Set<u64> = Set.new()
+    for row in before { known.insert(row) }
+    let places: Map<u64, layout.Point> = Map.new()
+    for a in now { places.insert(a.row, a.at) }
+    let away: Map<u64, layout.Point> = Map.new()
+    for a in rest { if places.lookup(a.row) is .Some(p) { away.insert(a.row, layout.Point { x: p.x - a.at.x, y: p.y - a.at.y }) } }
+    for i in 0..labels.len() {
+        let row = labels[i].row ?? 0
+        if away.lookup(row) is .Some(d) { labels[i].frame = moved(labels[i].frame, d.x, d.y) }
+        if !known.contains(row) { labels[i].shown = t }
+    }
+}
+
+/// A line or an area `t` of the way (0 to 1) from one layout to another. Rows in both move. A new
+/// one comes out of the point before it, and one that is gone goes into the point after it, so
+/// that the line never breaks. `ratio` is device pixels per point.
+pub fn mix_series(from: Series, to: Series, curve: Curve, t: f64, ratio: f64) -> Series {
+    if t >= 1.0 || from.points.is_empty() || to.points.is_empty() || from.lows.is_empty() != to.lows.is_empty() { return to.clone() }
+    let was: Map<u64, u64> = Map.new()
+    for i in 0..from.rows.len() { was.insert(from.rows[i], i) }
+    let stays: Set<u64> = Set.new()
+    for row in to.rows { stays.insert(row) }
+    // The old and the new point that each point goes between.
+    let pairs: Vec<(u64, u64)> = []
+    let rows: Vec<u64> = []
+    let next = 0u64
+    for j in 0..to.rows.len() {
+        let found = was.lookup(to.rows[j])
+        // Rows that changed their order go straight to their places.
+        if found is .Some(i) && i >= next {
+            for k in next..i {
+                if stays.contains(from.rows[k]) { continue }
+                pairs.push((k, j))
+                rows.push(GONE + k)
+            }
+            next = i + 1
+        }
+        pairs.push((found ?? (if next == 0 { 0 } else { next - 1 }), j))
+        rows.push(to.rows[j])
+    }
+    for k in next..from.rows.len() {
+        if stays.contains(from.rows[k]) { continue }
+        pairs.push((k, to.rows.len() - 1))
+        rows.push(GONE + k)
+    }
+    let points = [mix_points(from.points[q.0], to.points[q.1], t) for q in pairs]
+    let lows: Option<Vec<f64>> = if to.lows.is_empty() { .None } else { .Some([std.f64.lerp(from.lows[q.0].y, to.lows[q.1].y, t) for q in pairs]) }
+    let out = Series.new([p.x for p in points], [p.y for p in points], lows, curve, ratio)
+    out.base = std.f64.lerp(from.base, to.base, t)
+    out.rows = [rows[i] for i in out.rows]
+    move out
+}
+
+/// How far a move is, and what is the same before and after it.
+priv struct Moving {
+    /// The row now of each row before, or nothing when they are known by their index.
+    rows: Vec<u64>
+    /// How many times as large the plot is as it was.
+    wider: f64
+    taller: f64
+    t: f64
+    size: layout.Size
+}
+
+/// A place on a scale before, on the same scale now. The place of the row itself is its new one at
+/// once, unless rows are known by their keys: then it goes there from the old one.
+priv fn place_now(m: Moving, from: Ruler, to: Ruler, at: f64, row: u64, stretch: f64) -> f64 {
+    if m.rows.is_empty() || (from is .Values(_) && to is .Values(_)) { carried(from, to, at, row) } else { at * stretch }
+}
+
+priv fn stretched(r: layout.Rect, m: Moving) -> layout.Rect { layout.Rect { x: r.x * m.wider, y: r.y * m.taller, w: r.w * m.wider, h: r.h * m.taller } }
+
+/// Puts a shape of a new layout `m.t` of the way from the one of the same mark before. What is no
+/// mark of the same kind is not moved.
+priv fn move_shape(p: Plot, mut out: Laid, before: Laid, i: u64, m: Moving) needs { TextSize } {
+    let t = m.t
+    let keyed = !m.rows.is_empty()
+    let across = out.across
+    match before.shapes[i].kind {
+        .Dots(a) => if out.shapes[i].kind is .Dots(b) {
+            // The old values on the scales as they are now, so that a move of a scale and one of
+            // the values are not counted twice.
+            let on = if p.marks[i] is .Dots(x) { x.on } else { On.Y }
+            let (from, to) = if across { (before.y, out.y) } else { (before.ruler(on), out.ruler(on)) }
+            let was = [Dot { row: row_now(m.rows, d.row), x: place_now(m, before.x, out.x, d.x, d.row, m.wider), y: place_now(m, from, to, d.y, d.row, m.taller), r: d.r } for d in a.dots]
+            out.shapes[i].kind = .Dots(DotShape { dots: mix_dots(was, b.dots, t), hit: b.hit })
+        }
+        .Cells(a) => if out.shapes[i].kind is .Cells(b) {
+            let was = [Cell { row: row_now(m.rows, c.row), frame: stretched(c.frame, m), color: c.color } for c in a]
+            let now = mix_cells(was, b, t)
+            ride(mut out.shapes[i].labels, cell_anchors(b), cell_anchors(now), [c.row for c in was], t)
+            out.shapes[i].kind = .Cells(move now)
+        }
+        .Bars(a) => if keyed && out.shapes[i].kind is .Bars(b) && a.across == b.across {
+            let on = match p.marks[i] { .Bars(x) => x.on, .Rules(x) => x.on, _ => On.Y }
+            let (from, to) = if across { (before.x, out.x) } else { (before.ruler(on), out.ruler(on)) }
+            let (rows_from, rows_to) = if across { (before.y, out.y) } else { (before.x, out.x) }
+            let (beside, along) = if across { (m.taller, m.wider) } else { (m.wider, m.taller) }
+            let was = [Bar {
+                row: row_now(m.rows, x.row)
+                start: place_now(m, rows_from, rows_to, x.start, x.row, beside)
+                thick: x.thick * beside
+                from: place_now(m, from, to, x.from, x.row, along)
+                to: place_now(m, from, to, x.to, x.row, along)
+                origin: place_now(m, from, to, x.origin, x.row, along)
+            } for x in a.bars]
+            let now = mix_bars(was, b.bars, t)
+            ride(mut out.shapes[i].labels, [Anchor { row: x.row, at: bar_anchor(x, across) } for x in b.bars], [Anchor { row: x.row, at: bar_anchor(x, across) } for x in now], [x.row for x in was], t)
+            out.shapes[i].kind = .Bars(BarShape { bars: move now, across: b.across, step: b.step })
+        }
+        .Series(a) => if keyed && out.shapes[i].kind is .Series(b) {
+            let (on, curve, own) = match p.marks[i] { .Line(x) => (x.on, x.curve, !x.x.is_empty()), .Area(x) => (x.on, x.curve, !x.x.is_empty()), _ => (On.Y, Curve.Linear, false) }
+            let (from, to) = (before.ruler(on), out.ruler(on))
+            let was = Series { rows: if own { a.rows.clone() } else { [row_now(m.rows, row) for row in a.rows] }, base: place_now(m, from, to, a.base, 0, m.taller) }
+            for k in 0..a.points.len() {
+                let q = a.points[k]
+                was.points.push(layout.Point { x: place_now(m, before.x, out.x, q.x, a.rows[k], m.wider), y: place_now(m, from, to, q.y, a.rows[k], m.taller) })
+            }
+            for q in a.lows { was.lows.push(layout.Point { x: q.x, y: place_now(m, from, to, q.y, 0, m.taller) }) }
+            let now = mix_series(was, b, curve, t, out.ratio)
+            if across { now.near = Nearest.new([q.y for q in now.points]) }
+            out.shapes[i].kind = .Series(move now)
+        }
+        .Pie(a) => if out.shapes[i].kind is .Pie(b) {
+            let was = a.clone()
+            for s in mut was.slices { s.row = row_now(m.rows, s.row) }
+            ride(mut out.shapes[i].labels, [], [], [s.row for s in was.slices], t)
+            out.shapes[i].kind = .Pie(mix_pies(was, b, m.size, t))
+        }
+        .Arc(a) => if out.shapes[i].kind is .Arc(b) { out.shapes[i].kind = .Arc(mix_arcs(a, b, m.size, t)) }
+        .RadialLine(a) => if out.shapes[i].kind is .RadialLine(b) {
+            let was = RadialLineShape { ring: a.ring, points: [Vertex { row: row_now(m.rows, v.row), ..v } for v in a.points] }
+            let on = if p.marks[i] is .RadialLine(x) { x.on } else { On.Y }
+            out.shapes[i].kind = .RadialLine(mix_radial_lines(was, b, out.ruler(on), m.size, t))
+        }
+        .RadialGrid(a) => if out.shapes[i].kind is .RadialGrid(b) {
+            let on = if p.marks[i] is .RadialGrid(x) { x.on } else { On.Y }
+            out.shapes[i].kind = .RadialGrid(mix_radial_grids(a, b, out.ruler(on), m.size, t))
+        }
+        .RadialBars(a) => if out.shapes[i].kind is .RadialBars(b) {
+            let was = a.clone()
+            for x in mut was.bars { x.row = row_now(m.rows, x.row) }
+            let on = if p.marks[i] is .RadialBars(x) { x.on } else { On.Y }
+            out.shapes[i].kind = .RadialBars(mix_radial_bars(was, b, out.ruler(on), m.size, t))
+        }
+        .Sankey(a) => if out.shapes[i].kind is .Sankey(b) {
+            let was = a.clone()
+            for n in mut was.nodes {
+                n.row = row_now(m.rows, n.row)
+                n.frame = stretched(n.frame, m)
+            }
+            was.ribbons = [stretched_ribbon(Ribbon { source: row_now(m.rows, r.source), target: row_now(m.rows, r.target), ..r }, m.wider, m.taller) for r in was.ribbons]
+            let now = mix_sankeys(was, b, t)
+            ride(mut out.shapes[i].labels, node_anchors(b, b), node_anchors(b, now), [n.row for n in was.nodes], t)
+            out.shapes[i].kind = .Sankey(move now)
+        }
+        .Treemap(a) => if out.shapes[i].kind is .Treemap(b) && p.marks[i] is .Treemap(x) {
+            let was = a.boxes.clone()
+            for x in mut was { x.frame = stretched(x.frame, m) }
+            let boxes = mix_boxes(was, b.boxes, t)
+            out.shapes[i].labels = treemap_labels(x, boxes, base_text(p))
+            let now = b.clone()
+            now.boxes = move boxes
+            out.shapes[i].kind = .Treemap(move now)
+        }
+        _ => {}
+    }
+}
+
+priv fn cell_anchors(cells: Vec<Cell>) -> Vec<Anchor> { [Anchor { row: c.row, at: center_of(c.frame) } for c in cells] }
+
+/// The points of nodes that their labels go by, on the side where they are in `rest`.
+priv fn node_anchors(rest: SankeyShape, now: SankeyShape) -> Vec<Anchor> { [Anchor { row: now.nodes[i].row, at: anchor_of(rest.nodes[i].beside, now.nodes[i].frame) } for i in 0..std.num.min(rest.nodes.len(), now.nodes.len())] }

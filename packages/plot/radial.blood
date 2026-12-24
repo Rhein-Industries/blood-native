@@ -1,0 +1,452 @@
+// Ported from nsh crates/nsh-base/src/plot/radial_line.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Marks that go around the middle of the plot by their rows and out from it by their values: the
+/// lines and the grid of a radar, and bars bent around the middle. The values are on the plot's y
+/// scale, which has to be one of numbers.
+namespace plot
+
+/// A line around the middle, or an area when it has a fill. Rows without a value are skipped.
+pub struct RadialLine {
+    pub values: Vec<f64> = []
+    /// Where each row is around the middle, in radians from 12 o'clock. Without any, the rows go
+    /// evenly from `start` to `end`: around a whole turn the last is a step before the first.
+    pub angles: Vec<f64> = []
+    pub start: f64 = 0.0
+    pub end: f64 = TURN
+    /// The radius of the least value of the scale, where the area ends too, and of the greatest.
+    pub inner: layout.Length = .Px(0.0)
+    pub outer: layout.Length = .Percent(1.0)
+    pub on: On = .Y
+    pub curve: Curve = .Linear
+    /// It goes back from its last point to its first, as in a radar.
+    pub closed: bool = false
+    pub stroke: Stroke = Stroke {}
+    /// Of the area inside. Without one there is none.
+    pub fill: Option<style.Color> = .None
+    /// Fills the area under `fill`, over the box around the outer circle.
+    pub background: Option<style.Gradient> = .None
+    pub name: str = ""
+    /// A dot on every point.
+    pub dot: Option<DotLook> = .None
+    /// The dot at the hovered row, in place of the plot's.
+    pub hover_dot: Option<DotLook> = .None
+}
+
+/// The grid behind radial lines: rings at values of the scale, and a spoke at each row.
+pub struct RadialGrid {
+    /// The values of the rings. Without any they are at the ticks of the scale, which nsh leaves to
+    /// the app.
+    pub rings: Vec<f64> = []
+    /// About how many ticks there are.
+    pub ticks: Option<u64> = .Some(5)
+    pub spokes: bool = false
+    /// Rings are round. Otherwise they are polygons through the rows' angles, except with too few
+    /// rows for that.
+    pub circular: bool = false
+    pub start: f64 = 0.0
+    pub end: f64 = TURN
+    pub inner: layout.Length = .Px(0.0)
+    pub outer: layout.Length = .Percent(1.0)
+    pub on: On = .Y
+    pub stroke: Stroke = Stroke {}
+    /// Texts around the outside, one for each row. nsh leaves these to the app.
+    pub labels: Vec<str> = []
+    pub label_style: style.TextStyle = style.TextStyle {}
+    pub label_gap: f64 = 6.0
+}
+
+/// Which way the values of radial bars go.
+@derive(Copy, Eq, Show) pub enum Bend {
+    /// Around: each row has a ring of its own, the first the outermost.
+    Around
+    /// Out: each row has a slice of the turn, as in a rose chart.
+    Out
+}
+
+/// A bar for each row from zero to its value, bent around the middle. nsh has no such mark: there
+/// an app makes one of arcs, whose rows the pointer does not find.
+pub struct RadialBars {
+    pub values: Vec<f64> = []
+    pub bend: Bend = .Around
+    pub start: f64 = 0.0
+    pub end: f64 = TURN
+    pub inner: layout.Length = .Percent(0.3)
+    pub outer: layout.Length = .Percent(1.0)
+    pub on: On = .Y
+    /// The share of each row's place that is left free.
+    pub gap: f64 = 0.2
+    pub corner: f64 = 0.0
+    pub fill: Option<style.Color> = .None
+    /// Each row's own color, which goes before that of its category.
+    pub fills: Vec<style.Color> = []
+    pub stroke: Option<Stroke> = .None
+    /// Behind each bar, all along the scale.
+    pub track: style.Color = style.Color {}
+    pub categories: Vec<str> = []
+    pub name: str = ""
+    pub stagger: f64 = 0.0
+    /// The opacity of the other rows while one is hovered.
+    pub inactive: f64 = 1.0
+}
+
+/// A point of a radial line, `radius` out from the middle.
+@derive(Copy, Eq, Show) pub struct Vertex { pub row: u64, pub angle: f64, pub value: f64, pub radius: f64 }
+
+pub struct RadialLineShape { pub ring: Ring, pub points: Vec<Vertex> }
+
+pub struct RadialGridShape {
+    pub ring: Ring
+    /// The radius of each ring.
+    pub rings: Vec<f64>
+    pub angles: Vec<f64>
+    pub polygons: bool
+    values: Vec<f64>
+}
+
+/// A bar laid out. `near` and `far` are its sides, as shares of the way across all rows, and `from`
+/// and `to` its ends along the values: angles, or shares of the way out.
+@derive(Copy, Eq, Show) pub struct RadialBar {
+    pub row: u64
+    pub near: f64
+    pub far: f64
+    pub from: f64
+    pub to: f64
+    value: f64
+}
+
+pub struct RadialBarShape {
+    pub ring: Ring
+    pub start: f64
+    pub end: f64
+    pub bend: Bend
+    /// How many rows have a place.
+    pub count: u64
+    pub bars: Vec<RadialBar>
+}
+
+/// The angle of one of `count` rows that go evenly from `start` to `end`: around a whole turn the
+/// last is a step before the first, and over a part of one it is at the end.
+pub fn spoke_angle(row: u64, count: u64, start: f64, end: f64) -> f64 {
+    let span = end - start
+    let steps = if std.f64.abs(span) >= TURN - 0.0001 { count } else if count > 0 { count - 1 } else { 0 }
+    if steps == 0 { start } else { start + span * row.to_f64() / steps.to_f64() }
+}
+
+/// The y scale laid out from the middle outward, or from one angle to another. None on a scale of
+/// rows or bands.
+priv fn radial_ruler(r: Ruler, from: f64, to: f64) -> Option<ValueRuler> {
+    let .Values(v) = r else { return .None }
+    // The least value is at the bottom of a plot, unless its scale is reversed.
+    let (a, b) = if v.from < v.to { (to, from) } else { (from, to) }
+    .Some(ValueRuler { from: a, to: b, ..v })
+}
+
+/// A value below the least one of the scale could be on the far side of the middle. It is in it.
+priv fn radius_at(r: ValueRuler, value: f64) -> f64 { std.f64.max(r.at(value) ?? std.f64.NAN, 0.0) }
+
+priv fn area_of(l: Laid) -> layout.Size { layout.Size { w: l.frame.w, h: l.frame.h } }
+
+// Lines.
+
+priv fn lay_radial_line(m: RadialLine, l: Laid) -> RadialLineShape {
+    let ring = Ring.of(area_of(l), m.inner, m.outer)
+    let out = RadialLineShape { ring, points: [] }
+    let .Some(r) = radial_ruler(l.ruler(m.on), ring.inner, ring.outer) else { return move out }
+    for row in 0..m.values.len() {
+        let value = m.values[row]
+        let angle = if m.angles.is_empty() { spoke_angle(row, l.rows, m.start, m.end) } else { m.angles.get_cloned(row) ?? std.f64.NAN }
+        if !std.f64.is_finite(value) || !std.f64.is_finite(angle) || r.at(value).is_none() { continue }
+        out.points.push(Vertex { row, angle, value, radius: radius_at(r, value) })
+    }
+    move out
+}
+
+pub fn RadialLineShape.point(s: RadialLineShape, v: Vertex) -> layout.Point { s.ring.point(v.angle, v.radius) }
+
+priv fn vertex_of(points: Vec<Vertex>, row: u64) -> Option<Vertex> {
+    for v in points { if v.row == row { return .Some(v) } }
+    .None
+}
+
+/// The row whose angle is nearest to that of a point, within the outer radius.
+pub fn RadialLineShape.row_at(s: RadialLineShape, at: layout.Point) -> Option<u64> {
+    let (angle, away) = s.ring.angle_of(at, 0.0)
+    if away > s.ring.outer { return .None }
+    let best: Option<u64> = .None
+    let least = std.f64.INFINITY
+    for v in s.points {
+        let d = std.f64.rem_euclid(angle - v.angle, TURN)
+        let apart = std.f64.min(d, TURN - d)
+        if apart >= least { continue }
+        best = .Some(v.row)
+        least = apart
+    }
+    best
+}
+
+/// A line `t` of the way (0 to 1) from one to another, with `r` for the scale as it is on that way:
+/// a row in both goes to its new angle and value, and a new one grows out of the inner radius.
+priv fn mix_radial_lines(from: RadialLineShape, to: RadialLineShape, r: Ruler, size: layout.Size, t: f64) -> RadialLineShape {
+    let ring = Ring.mix(from.ring, to.ring, size, t)
+    let scale = radial_ruler(r, ring.inner, ring.outer)
+    let was: Map<u64, Vertex> = Map.new()
+    for v in from.points { was.insert(v.row, v) }
+    let out: Vec<Vertex> = []
+    for b in to.points {
+        let old = was.lookup(b.row)
+        let value = if old is .Some(a) { a.value + (b.value - a.value) * t } else { b.value }
+        let radius = if scale is .Some(s) { radius_at(s, value) } else { b.radius }
+        if old is .Some(a) {
+            out.push(Vertex { row: b.row, angle: a.angle + (b.angle - a.angle) * t, value, radius })
+        } else {
+            out.push(Vertex { row: b.row, angle: b.angle, value, radius: ring.inner + (radius - ring.inner) * t })
+        }
+    }
+    RadialLineShape { ring, points: move out }
+}
+
+/// Adds the path through `points`: from a move to the first one, or `joined` to where the path is
+/// by a line. `closed` goes on from the last point to the first.
+priv fn trace_round(mut out: Vec<draw.PathOp>, points: Vec<layout.Point>, curve: Curve, closed: bool, joined: bool) {
+    let n = points.len()
+    if n == 0 { return }
+    out.push(if joined { .Line { x: points[0].x, y: points[0].y } } else { .Move { x: points[0].x, y: points[0].y } })
+    let loops = closed && n > 2
+    for i in 0..if loops { n } else { n - 1 } {
+        let (a, b) = (points[i], points[(i + 1) % n])
+        match curve {
+            .Linear => out.push(.Line { x: b.x, y: b.y })
+            .Step => {
+                out.push(.Line { x: b.x, y: a.y })
+                out.push(.Line { x: b.x, y: b.y })
+            }
+            .Natural => {
+                // Past the ends of an open line there is nothing to turn toward.
+                let p = if loops { points[(i + n - 1) % n] } else if i > 0 { points[i - 1] } else { a }
+                let q = if loops { points[(i + 2) % n] } else { points[std.num.min(i + 2, n - 1)] }
+                out.push(.Cubic { c1x: a.x + (b.x - p.x) / 6.0, c1y: a.y + (b.y - p.y) / 6.0, c2x: b.x - (q.x - a.x) / 6.0, c2y: b.y - (q.y - a.y) / 6.0, x: b.x, y: b.y })
+            }
+        }
+    }
+    if loops { out.push(.Close) }
+}
+
+/// The path of a radial line through `points`.
+pub fn radial_path(points: Vec<layout.Point>, curve: Curve, closed: bool) -> Vec<draw.PathOp> {
+    let out: Vec<draw.PathOp> = []
+    trace_round(mut out, points, curve, closed, false)
+    move out
+}
+
+/// The path of the area between a radial line and the circle around `middle` that `inner` are its
+/// points on. Without those the area goes to the middle.
+pub fn radial_area(points: Vec<layout.Point>, inner: Vec<layout.Point>, middle: layout.Point, curve: Curve, closed: bool) -> Vec<draw.PathOp> {
+    let out = radial_path(points, curve, closed)
+    if points.len() < 2 { return move out }
+    // The hole goes the other way round, which leaves it empty.
+    let back = [inner[inner.len() - 1 - i] for i in 0..inner.len()]
+    let loops = closed && points.len() > 2
+    if !back.is_empty() { trace_round(mut out, back, curve, loops, !loops) } else if !loops { out.push(.Line { x: middle.x, y: middle.y }) }
+    if !loops { out.push(.Close) }
+    move out
+}
+
+priv fn draw_radial_line(mut d: draw.Drawing, m: RadialLine, s: RadialLineShape, color: style.Color, appear: f64) {
+    if s.points.is_empty() { return }
+    let t = std.f64.clamp(appear, 0.0, 1.0)
+    let r = s.ring
+    // It grows out of the inner radius.
+    let points = [r.point(v.angle, r.inner + (v.radius - r.inner) * t) for v in s.points]
+    if m.fill.is_some() || m.background.is_some() {
+        let hole: Vec<layout.Point> = if r.inner > 0.0 { [r.point(v.angle, r.inner) for v in s.points] } else { [] }
+        d.begin()
+        trace(mut d, radial_area(points, hole, layout.Point { x: r.x, y: r.y }, m.curve, m.closed))
+        if m.background is .Some(g) { fill_gradient(mut d, g, layout.Rect { x: r.x - r.outer, y: r.y - r.outer, w: 2.0 * r.outer, h: 2.0 * r.outer }) }
+        if m.fill is .Some(c) {
+            d.fill_color(c)
+            d.fill()
+        }
+    }
+    if m.stroke.width > 0.0 {
+        set_stroke(mut d, m.stroke, color)
+        d.push(.Join(.Round))
+        d.begin()
+        trace(mut d, radial_path(points, m.curve, m.closed))
+        d.stroke()
+    }
+    if m.dot is .Some(look) { for p in points { put_dot(mut d, p.x, p.y, look, color) } }
+}
+
+// The grid.
+
+/// How many rows a ring needs to be a polygon.
+priv fn fewest_corners(start: f64, end: f64) -> u64 { if is_whole(end - start) { 3 } else { 2 } }
+
+priv fn lay_radial_grid(m: RadialGrid, l: Laid, goal: Ruler, count: u64) -> RadialGridShape {
+    let ring = Ring.of(area_of(l), m.inner, m.outer)
+    let values = if m.rings.is_empty() && goal is .Values(_) { goal.ticks(count, m.ticks).values } else { m.rings.clone() }
+    let r = radial_ruler(l.ruler(m.on), ring.inner, ring.outer)
+    let polygons = !m.circular && l.rows >= fewest_corners(m.start, m.end)
+    RadialGridShape { ring, rings: ring_radii(r, values), angles: [spoke_angle(i, l.rows, m.start, m.end) for i in 0..l.rows], polygons, values: move values }
+}
+
+priv fn ring_radii(r: Option<ValueRuler>, values: Vec<f64>) -> Vec<f64> {
+    let .Some(s) = r else { return [] }
+    [radius_at(s, v) for v in values]
+}
+
+/// Texts around the outer circle: beside it on the sides, above and below it at the top and the
+/// bottom, and between those in between.
+priv fn lay_radial_labels(m: RadialGrid, s: RadialGridShape, base: style.TextStyle) -> Vec<Label> needs { TextSize } {
+    let out: Vec<Label> = []
+    let look = inherit(m.label_style, base)
+    for row in 0..std.num.min(m.labels.len(), s.angles.len()) {
+        if m.labels[row].is_empty() { continue }
+        let size = TextSize.measure(m.labels[row], look)
+        let a = s.angles[row]
+        let p = s.ring.point(a, s.ring.outer + m.label_gap)
+        let frame = layout.Rect { x: p.x + (std.f64.sin(a) - 1.0) / 2.0 * size.w, y: p.y - (std.f64.cos(a) + 1.0) / 2.0 * size.h, w: size.w, h: size.h }
+        out.push(Label { text: m.labels[row].clone(), frame, style: look.clone(), row: .Some(row) })
+    }
+    move out
+}
+
+priv fn mix_radial_grids(from: RadialGridShape, to: RadialGridShape, r: Ruler, size: layout.Size, t: f64) -> RadialGridShape {
+    let ring = Ring.mix(from.ring, to.ring, size, t)
+    let scale = radial_ruler(r, ring.inner, ring.outer)
+    RadialGridShape { ring, rings: ring_radii(scale, to.values), angles: to.angles.clone(), polygons: to.polygons, values: to.values.clone() }
+}
+
+priv fn draw_radial_grid(mut d: draw.Drawing, m: RadialGrid, s: Shape, grid: RadialGridShape) {
+    let r = grid.ring
+    if m.stroke.width > 0.0 {
+        set_stroke(mut d, m.stroke, s.color)
+        d.begin()
+        let whole = is_whole(m.end - m.start)
+        for radius in grid.rings {
+            if !std.f64.is_finite(radius) { continue }
+            if grid.polygons {
+                trace(mut d, radial_path([r.point(a, radius) for a in grid.angles], .Linear, whole))
+                continue
+            }
+            let p = r.point(m.start, radius)
+            d.move_to(p.x, p.y)
+            let span = m.end - m.start
+            d.push(.Path(arc_op(r.x, r.y, radius, m.start, if whole { TURN } else { std.f64.abs(span) }, span < 0.0 && !whole)))
+        }
+        if m.spokes {
+            for a in grid.angles {
+                let (p, q) = (r.point(a, r.inner), r.point(a, r.outer))
+                put_line(mut d, p.x, p.y, q.x, q.y)
+            }
+        }
+        d.stroke()
+    }
+    put_labels(mut d, s.labels, { _ => 1.0 })
+}
+
+// Bars.
+
+/// Where values are along a bar: angles, or shares of the way out.
+priv fn bar_ruler(r: Ruler, bend: Bend, start: f64, end: f64) -> Option<ValueRuler> {
+    if bend == .Around { radial_ruler(r, start, end) } else { radial_ruler(r, 0.0, 1.0) }
+}
+
+/// Where bars start: at zero, or at the end of the scale that is nearer to it.
+priv fn bar_origin(r: ValueRuler) -> f64 {
+    let zero = std.f64.clamp(0.0, std.f64.min(r.lo, r.hi), std.f64.max(r.lo, r.hi))
+    r.at(zero) ?? r.from
+}
+
+priv fn lay_radial_bars(m: RadialBars, l: Laid) -> RadialBarShape {
+    let out = RadialBarShape { ring: Ring.of(area_of(l), m.inner, m.outer), start: m.start, end: m.end, bend: m.bend, count: l.rows, bars: [] }
+    let .Some(r) = bar_ruler(l.ruler(m.on), m.bend, m.start, m.end) else { return move out }
+    let step = 1.0 / l.rows.to_f64()
+    let free = std.f64.clamp(m.gap, 0.0, 1.0) / 2.0
+    for row in 0..m.values.len() {
+        if row >= l.rows || !std.f64.is_finite(m.values[row]) { continue }
+        let .Some(to) = r.at(m.values[row]) else { continue }
+        let (a, b) = ((row.to_f64() + free) * step, ((row + 1).to_f64() - free) * step)
+        // The first ring is the outermost.
+        let (near, far) = if m.bend == .Around { (1.0 - b, 1.0 - a) } else { (a, b) }
+        out.bars.push(RadialBar { row, near, far, from: bar_origin(r), to, value: m.values[row] })
+    }
+    move out
+}
+
+/// The sector of a bar that has grown by `t` (0 to 1).
+pub fn RadialBarShape.sector(s: RadialBarShape, b: RadialBar, t: f64) -> Sector { sector_between(s, b, b.from, b.from + (b.to - b.from) * t) }
+
+/// The part of a row's place between two places along the values.
+priv fn sector_between(s: RadialBarShape, b: RadialBar, from: f64, to: f64) -> Sector {
+    let r = s.ring
+    let deep = r.outer - r.inner
+    if s.bend == .Around { return Ring { inner: r.inner + b.near * deep, outer: r.inner + b.far * deep, ..r }.sector(from, to) }
+    let span = s.end - s.start
+    Ring { inner: r.inner + std.f64.max(from, 0.0) * deep, outer: r.inner + std.f64.max(to, 0.0) * deep, ..r }.sector(s.start + b.near * span, s.start + b.far * span)
+}
+
+/// The row whose ring or slice of the turn a point is in, all along the scale, where the row has a
+/// bar.
+pub fn RadialBarShape.row_at(s: RadialBarShape, at: layout.Point) -> Option<u64> {
+    let (angle, away) = s.ring.angle_of(at, std.f64.min(s.start, s.end))
+    if away < s.ring.inner || away > s.ring.outer || angle > std.f64.max(s.start, s.end) { return .None }
+    let part = if s.bend == .Around { (s.ring.outer - away) / (s.ring.outer - s.ring.inner) } else { (angle - s.start) / (s.end - s.start) }
+    if !(part >= 0.0 && part <= 1.0) || s.count == 0 { return .None }
+    let row = std.num.min(std.f64.floor(part * s.count.to_f64()).to_u64(), s.count - 1)
+    for b in s.bars { if b.row == row { return .Some(row) } }
+    .None
+}
+
+/// Bars `t` of the way (0 to 1) from one layout to another, with `r` for the scale as it is on that
+/// way: a row in both goes to its new place and value, a new one grows, and one that is gone shrinks.
+priv fn mix_radial_bars(from: RadialBarShape, to: RadialBarShape, r: Ruler, size: layout.Size, t: f64) -> RadialBarShape {
+    let start = from.start + (to.start - from.start) * t
+    let end = from.end + (to.end - from.end) * t
+    let out = RadialBarShape { ring: Ring.mix(from.ring, to.ring, size, t), start, end, bend: to.bend, count: to.count, bars: [] }
+    let .Some(scale) = bar_ruler(r, to.bend, start, end) else { return move out }
+    let origin = bar_origin(scale)
+    let was: Map<u64, RadialBar> = Map.new()
+    if from.bend == to.bend { for b in from.bars { was.insert(b.row, b) } }
+    let now: Set<u64> = Set.new()
+    for b in to.bars {
+        now.insert(b.row)
+        let end_at = scale.at(b.value) ?? b.to
+        if was.lookup(b.row) is .Some(a) {
+            let value = a.value + (b.value - a.value) * t
+            out.bars.push(RadialBar { row: b.row, near: a.near + (b.near - a.near) * t, far: a.far + (b.far - a.far) * t, from: origin, to: scale.at(value) ?? end_at, value })
+        } else {
+            out.bars.push(RadialBar { from: origin, to: origin + (end_at - origin) * t, ..b })
+        }
+    }
+    if from.bend != to.bend { return move out }
+    for a in from.bars {
+        if now.contains(a.row) { continue }
+        let end_at = scale.at(a.value) ?? a.to
+        out.bars.push(RadialBar { from: origin, to: origin + (end_at - origin) * (1.0 - t), ..a })
+    }
+    move out
+}
+
+priv fn draw_radial_bars(mut d: draw.Drawing, l: Laid, m: RadialBars, s: Shape, bars: RadialBarShape, c: Cursor, motion: Motion) {
+    let r = bars.ring
+    if !m.track.is_clear() {
+        for b in bars.bars {
+            let all = if bars.bend == .Around { sector_between(bars, b, bars.start, bars.end) } else { sector_between(bars, b, 0.0, 1.0) }
+            let path = sector_path(r.x, r.y, all, 0.0, 0.0, m.corner)
+            if !path.is_empty() { fill_sector(mut d, path, m.track, .None) }
+        }
+    }
+    if m.stroke is .Some(k) { set_stroke(mut d, k, s.color) }
+    let alpha = 1.0
+    for b in bars.bars {
+        let sector = bars.sector(b, grown(motion.appear, b.row, l.rows, m.stagger))
+        let path = sector_path(r.x, r.y, sector, 0.0, 0.0, m.corner)
+        if path.is_empty() || sector.outer - sector.inner < TINY { continue }
+        let a = row_opacity(c, b.row, m.inactive)
+        if a != alpha {
+            d.push(.Alpha(a))
+            alpha = a
+        }
+        fill_sector(mut d, path, row_color(s, b.row), m.stroke)
+    }
+}

@@ -13,7 +13,7 @@ pub struct TextViewOptions {
     pub extensions: Vec<markup.Extension> = []
     pub selectable: bool = true
     /// What a copy of a selection holds: its text, or the Markdown or HTML of that part.
-    pub copies: CopyFormat = .Plain
+    pub copies: markup.CopyFormat = .Plain
     pub orders: SelectionOrders = SelectionOrders {}
     /// The text is still arriving. Syntax that its end leaves open shows as if closed, and with `caret` a
     /// bar stands at the end.
@@ -25,8 +25,9 @@ pub struct TextViewOptions {
     pub follow_anchors: bool = true
     /// Says where a link goes while the pointer rests on it.
     pub link_hints: bool = true
-    /// Matches of a search, in bytes of the text that `text_of_source` gives; `find_in_source` finds them.
-    pub matches: Vec<textview.Found> = []
+    /// Matches of a search, in order, in bytes of the text that `text_of_source` gives; `find_in_source`
+    /// finds them.
+    pub matches: Vec<markup.TextRange> = []
     /// Which of `matches` is the current one. The page scrolls there when it becomes another one.
     pub current: Option<u64> = .None
     /// A button on every block of code that copies it.
@@ -48,8 +49,6 @@ pub struct TextViewOptions {
     pub looks: TextLooks = TextLooks {}
     pub style: style.Style = style.Style {}
 }
-
-@derive(Copy, Eq, Show) pub enum CopyFormat { Plain, Markdown, Html }
 
 /// A button in the corner of blocks of code.
 pub struct CodeAction { pub id: str, pub label: str, pub icon: icons.Icon }
@@ -161,8 +160,10 @@ pub fn document_view<Msg, P: TextParts<Msg>>(
 /// The text of `source` as a selection and `matches` count it: without marks, blocks an empty line apart.
 pub fn text_of_source(source: str, o: TextViewOptions) -> str { read_source(source, o).plain_text() }
 
-/// Where `query` is in `source`, in any case, for `matches`.
-pub fn find_in_source(source: str, query: str, o: TextViewOptions) -> Vec<textview.Found> { textview.find(text_of_source(source, o), query) }
+/// Where `query` is in `source`, for `matches`. Without `how` in any case and also within words.
+pub fn find_in_source(source: str, query: str, o: TextViewOptions, how: markup.FindOptions = markup.FindOptions {}) -> Vec<markup.TextRange> {
+    markup.find_text(text_of_source(source, o), query, how)
+}
 
 priv fn read_source(source: str, o: TextViewOptions) -> markup.Document {
     let p = markup.Parser.new(markup.Options { streaming: o.streaming, ..o.reading }, o.extensions.clone())
@@ -244,7 +245,7 @@ priv fn draw_text<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, move m: textv
     for e in p.events { if e is .Link { url, .. } && o.open_links && has_scheme(url) { v.ask(.OpenUrl(url.clone())) } }
 
     if p.cut_from is .Some(from) && p.cut_to is .Some(to) && from < to {
-        area.copy = .Some(copy_of(m, from, to, o.copies))
+        area.copy = .Some(m.document().copied_range(m.origin(), markup.TextRange { start: from, end: to }, o.copies))
     }
     put_area(mut v, move area)
 
@@ -256,14 +257,6 @@ priv fn draw_text<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, move m: textv
     v.keep(column, .Model(.TextView(move m)))
     if close_area(mut v, a, o.menu, o.orders) is .Some(news) { events.push(.Selection(news.clone())) }
     move events
-}
-
-/// The part of the document from `from` to `to` with its marks; all of it is the source as it was written.
-priv fn copy_of(m: textview.View, from: u64, to: u64, format: CopyFormat) -> str {
-    let d = m.document()
-    if from == 0 && to >= d.plain_text().len() && m.source(if format == .Html { .Html } else { .Markdown }) is .Some(all) { return all.clone() }
-    let part = textview.cut(d, from, to)
-    if format == .Html { textview.to_html(part) } else { textview.to_markdown(part) }
 }
 
 /// Whether the app's row `r` belongs in a menu over `link`.
@@ -313,7 +306,7 @@ priv fn draw_caret_bar<Msg>(mut v: native.View<Msg>, column: u64, p: Page) {
 /// Scrolls to the current match when it is another one than before.
 priv fn reveal_match<Msg>(mut v: native.View<Msg>, mut m: textview.View, column: u64, p: Page) {
     let .Some(i) = p.current else { return }
-    let to = (p.found[i].from, p.found[i].to)
+    let to = (p.found[i].start, p.found[i].end)
     if m.revealed == .Some(to) { return }
     let .Some(spot) = p.match_at else { return }
     let .Some(c) = v.caret_at(spot.text, spot.byte) else { return }
@@ -331,7 +324,7 @@ priv const HINT_AFTER: f64 = 500.0
 
 /// Where a link goes, below the pointer that rests on it.
 priv fn draw_hint<Msg>(mut v: native.View<Msg>, l: textview.Link, area: textview.Area, on: u64) {
-    if l.url.is_empty() && l.title.is_empty() { return }
+    let .Some(says) = markup.link_hint(l.url, if l.title.is_empty() { .None } else { .Some(l.title.clone()) }) else { return }
     let now = v.env().now
     if now < area.since + HINT_AFTER { v.wake(area.since + HINT_AFTER); return }
     let c = v.colors()
@@ -340,21 +333,10 @@ priv fn draw_hint<Msg>(mut v: native.View<Msg>, l: textview.Link, area: textview
     let spot = style.new().absolute().left(root.x + area.pointer.x - column.x).top(root.y + area.pointer.y - column.y).size(0.0, 0.0)
     spot.look.inert = true
     let at = v.add("hint-at", .View, move spot, .None, 0, native.Access { hidden: true })
-    let look = panel(c).pad_x(8.0).pad_y(5.0).gap(2.0).max_w(480.0).rounded(small_radius(c)).font_size(12.0)
-    let _ = v.open_overlay("hint", native.Anchor { to: at, side: .Bottom, gap: 20.0 }, move look, native.PASSIVE | native.NO_POINTER, native.Access { role: .Tooltip })
-    if !l.title.is_empty() { v.text("title", l.title, style.new().weight(500)) }
-    if !l.url.is_empty() { v.text("url", short_url(l.url), style.new().color(c.muted_foreground)) }
+    let look = panel(c).pad_x(8.0).pad_y(5.0).gap(2.0).max_w(markup.HINT_TITLE_WIDTH + 16.0).rounded(small_radius(c)).font_size(12.0)
+    let _ = v.open_overlay("hint", native.Anchor { to: at, side: .Bottom, gap: markup.HINT_POINTER_GAP }, move look, native.PASSIVE | native.NO_POINTER, native.Access { role: .Tooltip })
+    if says.title is .Some(title) { v.text("title", title, style.new().weight(500)) }
+    let where = "${says.head}${says.rest}"
+    if !where.is_empty() { v.text("url", where, style.new().color(c.muted_foreground)) }
     v.close_overlay()
-}
-
-/// `url` with its middle left out where it is long. The host always shows.
-priv fn short_url(url: str) -> str {
-    if url.char_count() <= 72 { return url.clone() }
-    let host: u64 = 0
-    if has_scheme(url) { host = scheme_of(url).len() + 3; while host < url.len() && url.byte(host) != '/' { host += 1 } }
-    let from = url.floor_char_boundary(std.num.min<u64>(host + 24, url.len()))
-    let to = url.floor_char_boundary(url.len() - std.num.min<u64>(url.len() - from, 24))
-    let start: view str = url[0..from]
-    let end: view str = url[to..url.len()]
-    "$start\u{2026}$end"
 }

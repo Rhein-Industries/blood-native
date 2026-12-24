@@ -103,6 +103,8 @@ void bn_key(const char *name, uint32_t mods);
 void bn_set_hovered(BnView *v, gboolean on);
 /* Lets the wheel and the keys that nobody used go on from `scroller`, which is inside `v`. */
 void bn_watch_scroller(BnView *v, GtkWidget *scroller);
+/* Where the caret stands in the node that text is typed into. */
+void bn_type_at(BnView *v, BnRect at);
 
 /* gtk_view.c */
 BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role);
@@ -134,6 +136,8 @@ GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind);
 void bn_view_set_access(BnView *v, BnAccess a);
 /* Hands on what is known, to the widget that has it now. */
 void bn_view_speak(BnView *v);
+/* Joins views to others that they name, once all of an update is there. */
+void bn_link_views(void);
 /* A text that changed in a status or an alert is read out at the end of the update. */
 void bn_text_changed(BnView *v);
 void bn_read_out(guint64 since);

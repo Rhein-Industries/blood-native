@@ -461,6 +461,7 @@ static void set_image(BnView *v, BnIn *in) {
         v->image = t ? GDK_PAINTABLE(t) : NULL;
         g_free(v->uri);
         v->uri = g_strdup(uri);
+        if (v->wants & BN_WANTS_LOAD) bn_push((BnEvent){.kind = BN_EV_LOADED, .id = v->id, .a = t != NULL});
     }
     g_free(uri);
 }

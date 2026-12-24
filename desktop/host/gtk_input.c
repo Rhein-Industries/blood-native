@@ -18,6 +18,66 @@ static void set_active(BnView *v, gboolean on);
 /* The next view outwards, also from an overlay to nothing. */
 static BnView *around(BnView *v) { return v->parent_id ? bn_find(v->parent_id) : NULL; }
 
+/* ---- typed text ---- */
+
+/* The input method of the node that has the focus, when text is typed into it (BN_WANTS_TEXT). */
+static GtkIMContext *typing;
+static BnView *typed_into;
+
+static void on_typed(GtkIMContext *im, const char *text, gpointer data) {
+    (void)im, (void)data;
+    if (typed_into) bn_push((BnEvent){.kind = BN_EV_KEY_TEXT, .id = typed_into->id, .text = text});
+}
+
+static void on_composing(GtkIMContext *im, gpointer data) {
+    (void)data;
+    if (!typed_into) return;
+    char *text;
+    int caret;
+    PangoAttrList *attrs;
+    gtk_im_context_get_preedit_string(im, &text, &attrs, &caret);
+    double at = (double)(g_utf8_offset_to_pointer(text, caret) - text), from = at, to = at;
+    /* The part worked on is drawn the other way round. */
+    PangoAttrIterator *i = pango_attr_list_get_iterator(attrs);
+    do {
+        int a, b;
+        pango_attr_iterator_range(i, &a, &b);
+        if (pango_attr_iterator_get(i, PANGO_ATTR_BACKGROUND) && b > a) { from = a; to = (double)MIN((size_t)b, strlen(text)); }
+    } while (pango_attr_iterator_next(i));
+    pango_attr_iterator_destroy(i);
+    bn_push((BnEvent){.kind = BN_EV_COMPOSE, .id = typed_into->id, .a = from, .b = to, .text = text});
+    pango_attr_list_unref(attrs);
+    g_free(text);
+}
+
+static void type_into(BnView *v) {
+    if (v == typed_into) return;
+    if (typed_into) {
+        gtk_im_context_focus_out(typing);
+        gtk_im_context_reset(typing);
+        gtk_im_context_set_client_widget(typing, NULL);
+    }
+    typed_into = v;
+    if (!v) return;
+    if (!typing) {
+        typing = gtk_im_multicontext_new();
+        g_signal_connect(typing, "commit", G_CALLBACK(on_typed), NULL);
+        g_signal_connect(typing, "preedit-changed", G_CALLBACK(on_composing), NULL);
+    }
+    gtk_im_context_set_client_widget(typing, GTK_WIDGET(v));
+    gtk_im_context_focus_in(typing);
+}
+
+/* Whether the input method has a use for the key at hand. */
+static gboolean types_with(GtkEventControllerKey *k) {
+    GdkEvent *e = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(k));
+    return typed_into && e && gtk_im_context_filter_keypress(typing, e);
+}
+
+void bn_type_at(BnView *v, BnRect at) {
+    if (v == typed_into) gtk_im_context_set_cursor_location(typing, &(GdkRectangle){(int)at.x, (int)at.y, (int)ceilf(at.w), (int)ceilf(at.h)});
+}
+
 /* The node that has the focus. In a window that is not in front it keeps it, as elsewhere. */
 static BnView *focus_view(void) {
     GtkWidget *f = bn_window ? gtk_window_get_focus(GTK_WINDOW(bn_window)) : NULL;
@@ -28,6 +88,7 @@ void bn_focus_moved(void) {
     if (bn_applying || !bn_window) return;
     BnView *v = focus_view(), *old = focused ? bn_find(focused) : NULL;
     if (old && old->born != focused_born) old = NULL;
+    type_into(v && v->wants & BN_WANTS_TEXT ? v : NULL);
     if (v == old) return;
     focused = v ? v->id : 0;
     focused_born = v ? v->born : 0;
@@ -50,6 +111,7 @@ static void tell_ring(void) {
 static void on_focus_widget(GObject *o, GParamSpec *p, gpointer data) { (void)o, (void)p, (void)data; bn_focus_moved(); }
 
 void bn_drop_focus(GtkWidget *w) {
+    if (typed_into && (GTK_WIDGET(typed_into) == w || gtk_widget_is_ancestor(GTK_WIDGET(typed_into), w))) type_into(NULL);
     GtkWidget *f = bn_window ? gtk_window_get_focus(GTK_WINDOW(bn_window)) : NULL;
     if (f && (f == w || gtk_widget_is_ancestor(f, w))) gtk_window_set_focus(GTK_WINDOW(bn_window), NULL);
 }
@@ -283,7 +345,7 @@ static void on_drop_leave(GtkDropTarget *t, gpointer data) {
     bn_push((BnEvent){.kind = BN_EV_DRAG_OVER, .id = ((BnView *)data)->id, .a = 0});
 }
 static gboolean on_drop(GtkDropTarget *t, const GValue *value, double x, double y, gpointer data) {
-    (void)t, (void)x, (void)y;
+    (void)t;
     uint64_t id = ((BnView *)data)->id;
     if (G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) {
         GString *paths = g_string_new(NULL);
@@ -295,12 +357,12 @@ static gboolean on_drop(GtkDropTarget *t, const GValue *value, double x, double 
             g_free(path);
         }
         g_slist_free(files);
-        bn_push((BnEvent){.kind = BN_EV_DROP_FILES, .id = id, .text = paths->str});
+        bn_push((BnEvent){.kind = BN_EV_DROP_FILES, .id = id, .a = x, .b = y, .text = paths->str});
         g_string_free(paths, TRUE);
         return TRUE;
     }
     if (G_VALUE_HOLDS_STRING(value)) {
-        bn_push((BnEvent){.kind = BN_EV_DROP_TEXT, .id = id, .text = g_value_get_string(value)});
+        bn_push((BnEvent){.kind = BN_EV_DROP_TEXT, .id = id, .a = x, .b = y, .text = g_value_get_string(value)});
         return TRUE;
     }
     return FALSE;
@@ -396,6 +458,7 @@ void bn_offer_press(BnView *v) {
 void bn_view_wants(BnView *v, uint32_t wants) {
     gboolean own = v->kind == BN_KIND_CONTROL, off = (wants & BN_DISABLED) != 0, linked = v->links != NULL;
     uint32_t told = off ? 0 : wants;
+    if (wants & ~v->wants & BN_WANTS_LOAD && v->uri) bn_push((BnEvent){.kind = BN_EV_LOADED, .id = v->id, .a = v->image != NULL});
     v->wants = wants;
     /* The core forgets these as well, so nobody waits for their end. */
     if (!(told & BN_WANTS_HOVER)) v->hovered = FALSE;
@@ -541,6 +604,40 @@ static guint latin(guint key, guint code, GdkModifierType state) {
     return found;
 }
 
+/* The key's place, as the web names it. X11 and Wayland number keys as the kernel does, from 8. */
+static const char *place_name(guint code) {
+    static const char *const names[] = {
+        [1] = "Escape", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9", "Digit0", "Minus", "Equal", "Backspace",
+        "Tab", "KeyQ", "KeyW", "KeyE", "KeyR", "KeyT", "KeyY", "KeyU", "KeyI", "KeyO", "KeyP", "BracketLeft", "BracketRight", "Enter",
+        "ControlLeft", "KeyA", "KeyS", "KeyD", "KeyF", "KeyG", "KeyH", "KeyJ", "KeyK", "KeyL", "Semicolon", "Quote", "Backquote",
+        "ShiftLeft", "Backslash", "KeyZ", "KeyX", "KeyC", "KeyV", "KeyB", "KeyN", "KeyM", "Comma", "Period", "Slash", "ShiftRight",
+        "NumpadMultiply", "AltLeft", "Space", "CapsLock", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "NumLock", "ScrollLock",
+        "Numpad7", "Numpad8", "Numpad9", "NumpadSubtract", "Numpad4", "Numpad5", "Numpad6", "NumpadAdd", "Numpad1", "Numpad2", "Numpad3", "Numpad0", "NumpadDecimal",
+        [86] = "IntlBackslash", "F11", "F12", [96] = "NumpadEnter", "ControlRight", "NumpadDivide", "PrintScreen", "AltRight",
+        [102] = "Home", "ArrowUp", "PageUp", "ArrowLeft", "ArrowRight", "End", "ArrowDown", "PageDown", "Insert", "Delete",
+        [119] = "Pause", [125] = "MetaLeft", "MetaRight", "ContextMenu"};
+    const char *name = code >= 8 && code - 8 < G_N_ELEMENTS(names) ? names[code - 8] : NULL;
+    return name ? name : "";
+}
+
+/* What the key types without modifiers, in the layout at work. */
+static void base_text(GtkEventControllerKey *k, guint code, char buf[8]) {
+    buf[0] = 0;
+    GdkEvent *e = k ? gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(k)) : NULL;
+    int layout = e && (gdk_event_get_event_type(e) == GDK_KEY_PRESS || gdk_event_get_event_type(e) == GDK_KEY_RELEASE) ? (int)gdk_key_event_get_layout(e) : 0, n = 0;
+    GdkKeymapKey *keys = NULL;
+    guint *values = NULL;
+    if (!code || !gdk_display_map_keycode(gdk_display_get_default(), code, &keys, &values, &n)) return;
+    for (int i = 0; i < n; i++) {
+        gunichar c = gdk_keyval_to_unicode(values[i]);
+        if (keys[i].level != 0 || keys[i].group != layout || !c || g_unichar_iscntrl(c)) continue;
+        buf[g_unichar_to_utf8(c, buf)] = 0;
+        break;
+    }
+    g_free(keys);
+    g_free(values);
+}
+
 static gboolean is_modifier(const char *name) {
     return !strcmp(name, "Shift") || !strcmp(name, "Control") || !strcmp(name, "Alt") || !strcmp(name, "Meta") || !strcmp(name, "CapsLock");
 }
@@ -565,8 +662,9 @@ static gboolean open_context(BnView *v) {
     return TRUE;
 }
 
-/* Sends a key to the app, or what it stands for. */
-static void send_key(const char *name, uint32_t mods, gboolean down, gboolean repeat) {
+/* Sends a key to the app, or what it stands for. `k` and `code` are of the event it came with, if there
+ * is one. */
+static void send_key(GtkEventControllerKey *k, guint code, const char *name, uint32_t mods, gboolean down, gboolean repeat) {
     BnView *v = focus_view();
     gboolean enter = strcmp(name, "Enter") == 0, space = strcmp(name, " ") == 0;
     if (!down && space && space_on) {
@@ -589,7 +687,9 @@ static void send_key(const char *name, uint32_t mods, gboolean down, gboolean re
     }
     if (down && (strcmp(name, "ContextMenu") == 0 || (strcmp(name, "F10") == 0 && mods == BN_SHIFT)) && open_context(v)) return;
     gboolean types = !(mods & ~(uint32_t)BN_SHIFT) && g_utf8_strlen(name, -1) == 1;
-    char *text = g_strdup_printf("%s\x1f%s", name, types ? name : "");
+    char base[8];
+    base_text(k, code, base);
+    char *text = g_strdup_printf("%s\x1f%s\x1f%s\x1f%s", name, types ? name : "", place_name(code), base);
     bn_push((BnEvent){.kind = BN_EV_KEY, .id = v ? v->id : 1, .a = down, .b = repeat, .mods = mods, .text = text});
     g_free(text);
 }
@@ -607,8 +707,8 @@ static void note_key(const char *name, uint32_t mods) {
 
 void bn_key(const char *name, uint32_t mods) {
     note_key(name, mods);
-    send_key(name, mods, TRUE, FALSE);
-    send_key(name, mods, FALSE, FALSE);
+    send_key(NULL, 0, name, mods, TRUE, FALSE);
+    send_key(NULL, 0, name, mods, FALSE, FALSE);
 }
 
 static guint held_key;
@@ -627,29 +727,30 @@ static gboolean is_at_start(BnView *v) {
 /* On the way in: Tab, every key while no widget of GTK's has the focus, and Backspace where a field
  * has nothing to take away. */
 static gboolean on_key_first(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
-    (void)k, (void)data;
+    (void)data;
     char buf[8];
     BnView *v = focus_view();
     repeats = held_key == key;
     held_key = key;
     const char *name = key_name(latin(key, code, state), buf);
+    if (types_with(k)) { by_key = TRUE; by_tab = FALSE; tell_ring(); return TRUE; }
     if (!name || (v && v->composing)) return FALSE;
     uint32_t mods = mods_after(name, state, TRUE);
     note_key(name, mods);
     if (is_native(v) && !is_plain_tab(name, mods) && !(strcmp(name, "Backspace") == 0 && !mods && is_at_start(v))) return FALSE;
-    send_key(name, mods, TRUE, repeats);
+    send_key(k, code, name, mods, TRUE, repeats);
     /* Shortcuts may also be GTK's or the desktop's. */
     return !(mods & (BN_CTRL | BN_ALT | BN_SUPER)) || g_utf8_strlen(name, -1) > 1;
 }
 
 /* On the way out: what a widget of GTK's left over. */
 static gboolean on_key_last(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
-    (void)k, (void)data;
+    (void)data;
     char buf[8];
     BnView *v = focus_view();
     const char *name = key_name(latin(key, code, state), buf);
     if (!name || !is_native(v) || v->composing) return FALSE;
-    send_key(name, mods_after(name, state, TRUE), TRUE, repeats);
+    send_key(k, code, name, mods_after(name, state, TRUE), TRUE, repeats);
     /* GTK would move the focus with these. */
     return strncmp(name, "Arrow", 5) == 0;
 }
@@ -678,12 +779,13 @@ void bn_watch_scroller(BnView *v, GtkWidget *scroller) {
 }
 
 static void on_key_up(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
-    (void)k, (void)data;
+    (void)data;
     char buf[8];
     const char *name = key_name(latin(key, code, state), buf);
     BnView *v = focus_view();
     held_key = 0;
-    if (name && !(v && v->composing)) send_key(name, mods_after(name, state, FALSE), FALSE, FALSE);
+    if (types_with(k)) return;
+    if (name && !(v && v->composing)) send_key(k, code, name, mods_after(name, state, FALSE), FALSE, FALSE);
     if (name && !is_modifier(name)) tell_ring();
 }
 
@@ -759,6 +861,8 @@ void bn_input_open(void) {
 }
 
 void bn_input_close(void) {
+    type_into(NULL);
+    g_clear_object(&typing);
     g_signal_handlers_disconnect_by_func(bn_window, on_focus_widget, NULL);
     g_signal_handlers_disconnect_by_func(bn_window, on_active, NULL);
 }

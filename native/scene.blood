@@ -110,7 +110,10 @@ pub layer Gauge.Estimate: Gauge {
             }
             .Field(f) => {
                 let size = if f.style.size > 0.0 { f.style.size } else { 14.0 }
-                layout.LeafSize { w: 160.0, h: size * 1.25, baseline: size }
+                let all = Text { spans: [Span { text: f.text.clone(), style: f.style.clone() }] }
+                // One of several lines is as high as its text.
+                let high = if f.multiline { fixed_text(all, if w == UNKNOWN { room_w } else { w }).h } else { size * 1.25 }
+                layout.LeafSize { w: 160.0, h: high, baseline: size }
             }
             _ => layout.LeafSize {}
         }
@@ -157,6 +160,10 @@ pub struct Scene {
     priv holders: Vec<Holder> = []
     /// Where the focus belongs after the last update, if that changed it.
     priv focus_on: Option<u64> = .None
+    /// An overlay that the press on its way dismisses keeps it from what is behind.
+    priv held: bool = false
+    /// That press goes on to something that takes the focus, which is only heard of later.
+    priv lands: bool = false
     /// The node that last had the focus, or the one before it once that is gone: Tab goes on from
     /// there. `0` if nothing had it yet.
     priv spot: u64 = 0
@@ -165,7 +172,14 @@ pub struct Scene {
 @derive(Copy) priv struct Holder { overlay: u64, before: u64 }
 
 /// What one update leads to.
-pub struct Update { pub ops: Vec<Op>, pub commands: Vec<Command>, pub quit: bool = false }
+pub struct Update {
+    pub ops: Vec<Op> = []
+    pub commands: Vec<Command> = []
+    pub quit: bool = false
+    /// The app or the core did something with the event. A host that shares the keyboard or the wheel with
+    /// others, such as a page in a browser, leaves them what is not used.
+    pub used: bool = false
+}
 
 pub fn Scene.new(env: Env = Env {}) -> Scene {
     let mem = Memory.new()
@@ -224,12 +238,18 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
         layer_of.push(l)
         local.push(layers[l].len())
         layers[l].push(i)
-        places.push(Place { id: nodes[i].id, up: if alone { NONE } else { nodes[i].up }, frame: layout.Rect {} })
         if is_leaf(nodes[i]) { leaves += 1 }
         if nodes[i].box.display == .None { nodes[i].look.hidden = true }
+        let n = nodes[i]
+        places.push(Place {
+            id: n.id, up: if alone { NONE } else { n.up }, kind: n.kind, clips: n.look.clip || n.kind == .Scroll,
+            out: n.look.hidden || n.look.inert || n.wants & NO_POINTER != 0, modal: n.wants & MODAL != 0, z: n.look.z,
+        })
     }
     s.mem.index = move index
     s.mem.places = move places
+    s.mem.extents.clear()
+    s.mem.spots.clear()
     s.sizes.fit(leaves, env)
 
     // Corners in the window, unscrolled: as the layout has them, and on whole pixels.
@@ -252,15 +272,24 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
         }
         if tie is .Some(t) { t.limit(mut items[1].style) }
         let placed = provide { Measured(nodes, part, skip, s.sizes) } { layout.solve(items, window) }
+        let spot: Option<placement.Placed> = .None
+        if tie is .Some(t) && items[1].style.position != .Absolute {
+            let own = placed[1].frame
+            let p = t.place(own)
+            if p.frame.w < own.w || p.frame.h < own.h {
+                // Once more, for its content to scroll in the room there is.
+                if p.frame.w < own.w { items[1].style.max_width = .Px(p.frame.w) }
+                if p.frame.h < own.h { items[1].style.max_height = .Px(p.frame.h) }
+                placed = provide { Measured(nodes, part, skip, s.sizes) } { layout.solve(items, window) }
+            }
+            placed[1].frame.x = p.frame.x
+            placed[1].frame.y = p.frame.y
+            if !t.inside && t.a.side != .Center { spot = .Some(p) }
+        }
         for k in 0..part.len() {
             let i = part[k]
             nodes[i].box = std.mem.replace(mut items[k + skip].style, layout.Style {})
             let f = placed[k + skip].frame
-            if i == top && tie is .Some(t) && nodes[i].box.position != .Absolute {
-                let at = t.place(f)
-                f.x = at.x
-                f.y = at.y
-            }
             let up = if i == top { NONE } else { nodes[i].up }
             let around = if up == NONE { layout.Point {} } else { raw[up] }
             let corner = if up == NONE { layout.Point {} } else { sharp[up] }
@@ -278,15 +307,25 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
                 let reach = placed[k + skip].content
                 nodes[i].extent = layout.Size { w: pixel(x + reach.w, env.scale) - x0, h: pixel(y + reach.h, env.scale) - y0 }
             }
+            if i == top && spot is .Some(p) && tie is .Some(t) {
+                p.frame = nodes[i].frame
+                s.mem.spots.insert(nodes[i].id, Spot { placed: p, anchor: t.on })
+            }
             let of = if up == NONE { window.w } else if nodes[i].box.position == .Absolute { padded[up] } else { inner[up] }
             nodes[i].border = sides(nodes[i].box.border, of)
             nodes[i].pad = sides(nodes[i].box.padding, of)
             padded[i] = f.w - nodes[i].border.left - nodes[i].border.right
             inner[i] = padded[i] - nodes[i].pad.left - nodes[i].pad.right
+            if nodes[i].kind == .Scroll {
+                let n = nodes[i]
+                let whole = layout.Size { w: std.f64.max(n.frame.w, n.extent.w + n.border.right), h: std.f64.max(n.frame.h, n.extent.h + n.border.bottom) }
+                s.mem.extents.insert(n.id, whole)
+            }
         }
     }
-    let watched = std.mem.take(mut s.mem.watched)
-    for id in watched { if s.mem.index.lookup(id) is .Some(i) { s.mem.follow_around(i, nodes) } }
+    let told = std.mem.take(mut s.mem.told)
+    for t in told { if t is .Bounds { id, .. } && s.mem.index.lookup(id) is .Some(i) { s.mem.follow_around(i) } }
+    s.mem.told = move told
 }
 
 /// The edge between two pixels that is nearest to `x`.
@@ -305,7 +344,8 @@ priv fn Scene.tie(mut s: Scene, nodes: Vec<Node>, layer_of: Vec<u64>, at: u64, a
         x: env.insets.left, y: env.insets.top, w: env.width - env.insets.left - env.insets.right,
         h: env.height - env.insets.top - std.f64.max(env.insets.bottom, env.insets.keyboard),
     }
-    let area = layout.Rect { x: free.x + a.margin, y: free.y + a.margin, w: free.w - 2.0 * a.margin, h: free.h - 2.0 * a.margin }
+    let margin = finite(a.margin)
+    let area = layout.Rect { x: free.x + margin, y: free.y + margin, w: free.w - 2.0 * margin, h: free.h - 2.0 * margin }
     let on = layout.Rect { x: a.point.x, y: a.point.y }
     let inside = false
     if !a.at_point {
@@ -314,83 +354,152 @@ priv fn Scene.tie(mut s: Scene, nodes: Vec<Node>, layer_of: Vec<u64>, at: u64, a
         if layer_of[to] >= layer_of[at] { to = nodes[at].up }
         inside = to == 0
         on = if inside { layout.Rect { w: env.width, h: env.height } } else { s.mem.bounds_at(to) }
-        s.mem.follow_around(to, nodes)
+        s.mem.follow_around(to)
     }
     // Centered in the window it may cover all of it.
-    Tie { a, on, inside, area: if inside && a.side == .Center { layout.Rect { w: env.width, h: env.height } } else { area }, rtl: env.rtl }
+    Tie { a, on, inside, area: if inside && a.side == .Center { layout.Rect { w: env.width, h: env.height } } else { area }, rtl: nodes[nodes[at].up].box.rtl }
 }
 
-/// Keeps an overlay that says nothing else from growing out of its area, so that a list in it
+/// Keeps an overlay that says nothing of its largest size inside its area, so that a list in it
 /// scrolls, and makes it as wide as what it is tied to if that is asked for.
 priv fn Tie.limit(t: Tie, mut box: layout.Style) {
     if t.a.match_width && box.min_width is .Auto { box.min_width = .Px(t.on.w) }
-    if box.max_width is .Auto && box.width is .Auto { box.max_width = .Px(std.f64.max(t.area.w, 0.0)) }
-    if box.max_height is .Auto && box.height is .Auto { box.max_height = .Px(std.f64.max(t.area.h, 0.0)) }
+    if box.max_width is .Auto { box.max_width = .Px(std.f64.max(t.area.w, 0.0)) }
+    if box.max_height is .Auto { box.max_height = .Px(std.f64.max(t.area.h, 0.0)) }
 }
 
 /// Where an overlay of the size of `own` goes: on the wanted side, on the other one if only that has
 /// the room or it has more, then moved until it is inside the area, or from the start of that if it
 /// is larger. Tests ask it, too.
-fn Tie.place(t: Tie, own: layout.Rect) -> layout.Point {
+fn Tie.place(t: Tie, own: layout.Rect) -> placement.Placed {
     let a = t.a
     let on = t.on
+    if !t.inside && a.side != .Center {
+        let side: placement.Side = match a.side { .Top => .Top, .Bottom | .Center => .Bottom, .Left => .Left, .Right => .Right }
+        let align: placement.Align = match a.align { .Start => .Start, .Center => .Center, .End => .End }
+        let o = placement.Options { side, align, offset: finite(a.gap), align_offset: finite(a.along), flip: a.flip, rtl: t.rtl }
+        let size = layout.Size { w: own.w, h: own.h }
+        return if a.fit { placement.place_fitted(on, size, t.area, o) } else { placement.place(on, size, t.area, o) }
+    }
     let end_x = t.area.x + t.area.w
     let end_y = t.area.y + t.area.h
-    let above = on.y - a.gap - t.area.y
-    let below = end_y - on.y - on.h - a.gap
-    let before = on.x - a.gap - t.area.x
-    let behind = end_x - on.x - on.w - a.gap
-    let side = match a.side {
-        same if t.inside => same
-        .Top => if above < own.h && below > above { Side.Bottom } else { Side.Top }
-        .Bottom => if below < own.h && above > below { Side.Top } else { Side.Bottom }
-        .Left => if before < own.w && behind > before { Side.Right } else { Side.Left }
-        .Right => if behind < own.w && before > behind { Side.Left } else { Side.Right }
-        .Center => Side.Center
-    }
-    let flat = side == .Top || side == .Bottom
-    let align = if side == .Center { Across.Center } else if !(t.rtl && flat) { a.align } else {
+    let mirrored = t.rtl && (a.side == .Top || a.side == .Bottom)
+    let align = if a.side == .Center { Across.Center } else if !mirrored { a.align } else {
         match a.align { .Start => Across.End, .Center => Across.Center, .End => Across.Start }
     }
+    let by = if (align == .End) != (mirrored && align == .Center) { -a.along } else { a.along }
     let x = match align { .Start => on.x, .Center => on.x + (on.w - own.w) / 2.0, .End => on.x + on.w - own.w }
     let y = match align { .Start => on.y, .Center => on.y + (on.h - own.h) / 2.0, .End => on.y + on.h - own.h }
-    match side {
-        .Top => y = if t.inside { t.area.y + a.gap } else { on.y - a.gap - own.h }
-        .Bottom => y = if t.inside { end_y - a.gap - own.h } else { on.y + on.h + a.gap }
-        .Left => x = if t.inside { t.area.x + a.gap } else { on.x - a.gap - own.w }
-        .Right => x = if t.inside { end_x - a.gap - own.w } else { on.x + on.w + a.gap }
+    match a.side {
+        .Top => { x += by; y = t.area.y + a.gap }
+        .Bottom => { x += by; y = end_y - a.gap - own.h }
+        .Left => { y += by; x = t.area.x + a.gap }
+        .Right => { y += by; x = end_x - a.gap - own.w }
         .Center => {}
     }
-    layout.Point { x: within(x, own.w, t.area.x, end_x), y: within(y, own.h, t.area.y, end_y) }
+    let frame = layout.Rect { x: within(x, own.w, t.area.x, end_x), y: within(y, own.h, t.area.y, end_y), w: own.w, h: own.h }
+    placement.Placed { frame, available: layout.Size { w: t.area.w, h: t.area.h } }
 }
+
+/// A distance that an app computed, or none if that is no number.
+priv fn finite(x: f64) -> f64 { if x.is_finite() { x } else { 0.0 } }
 
 priv fn within(x: f64, size: f64, from: f64, to: f64) -> f64 { std.f64.max(std.f64.min(x, to - size), from) }
 
 // ---- updates ----
 
-/// Declares the nodes for `state` and returns what has to change natively.
+/// How often a view is drawn at most until it fits the sizes and places it asked for. Two are enough
+/// unless something inside such a view asks as well.
+priv const PASSES: u64 = 3
+
+/// Declares the nodes for `state` and returns what has to change natively. Nobody hears what components
+/// send by themselves then: see `tick`.
 pub fn Scene.render<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View<Msg>) -> ()) -> Vec<Op> needs { Gauge } {
-    if s.mem.focused() is .Some(id) { s.spot = id }
+    let drawn = s.declare(state, draw)
+    let unheard: Vec<Later<Msg>> = []
+    s.show(move drawn, state, draw, mut unheard)
+}
+
+/// Draws once, with an event or an action on its way or with none. What was drawn is not shown yet.
+fn Scene.hear<S, Msg: Storable>(mut s: Scene, move event: Option<Event>, move path: Vec<u64>, move plan: Plan, state: S, draw: (S, mut View<Msg>) -> ()) -> Drawn<Msg> {
+    let v = View.new<Msg>(std.mem.replace(mut s.mem, Memory.new()), move event, move path)
+    v.plan = move plan
+    draw(state, mut v)
+    // Every `open` needs its `close`.
+    assert v.open.len() == 1
+    end_keys(mut v)
+    let taker = decide(mut v)
+    s.mem = std.mem.replace(mut v.mem, Memory.new())
+    let nodes = std.mem.take(mut v.nodes)
+    let index = std.mem.replace(mut v.index, Map.new())
+    let sent = std.mem.take(mut v.sent)
+    Drawn<Msg> { nodes: move nodes, index: move index, sent: move sent, looked: v.looked, taker }
+}
+
+/// Declares the nodes for `state`, not laid out yet, along with what components send by themselves:
+/// because their time is up, or because of what `state` tells them.
+priv fn Scene.declare<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View<Msg>) -> ()) -> Drawn<Msg> {
     s.mem.wants_frame = false
     s.mem.wake_at = .None
     s.mem.followed.clear()
-    s.mem.watched.clear()
-    let v = View.new<Msg>(std.mem.replace(mut s.mem, Memory.new()), .None, [])
-    draw(state, mut v)
-    let Drawn { nodes, mem, index, .. } = View.end(move v)
-    s.mem = move mem
-    let pairs = pair(s.nodes, nodes, index)
-    // What is remembered of the user's hands belongs to a view, not to a name.
-    if !s.mem.states.is_empty() || !s.mem.scrolls.is_empty() {
-        for i in 0..nodes.len() { if pairs.from[i] == NONE { s.mem.renew(nodes[i].id) } }
+    s.mem.told.clear()
+    s.mem.questions.clear()
+    s.mem.texts.settle(s.mem.env)
+    s.hear(.None, [], Plan {}, state, draw)
+}
+
+/// `declare` again, after something was found out that drawing had asked. What components send is
+/// heard right after this update.
+priv fn Scene.redeclare<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View<Msg>) -> (), mut later: Vec<Later<Msg>>) -> Drawn<Msg> {
+    let Drawn { nodes, index, sent, looked, taker } = s.declare(state, draw)
+    for msg in move sent { later.push(Later<Msg> { at: s.mem.env.now, msg: move msg }) }
+    Drawn<Msg> { nodes: move nodes, index: move index, sent: [], looked, taker }
+}
+
+/// Lays out what `declare` gave for `state` in place of the last tree and returns what has to change
+/// natively.
+priv fn Scene.show<S, Msg: Storable>(
+    mut s: Scene, move first: Drawn<Msg>, state: S, draw: (S, mut View<Msg>) -> (), mut later: Vec<Later<Msg>>,
+) -> Vec<Op> needs { Gauge } {
+    let focused = s.mem.focused()
+    if focused is .Some(id) { s.spot = id }
+    let drawn = move first
+    let pass: u64 = 1
+    let pairs = Pairs { kept: [], from: [] }
+    while true {
+        // Before any layout, as that would be thrown away.
+        if pass < PASSES && s.mem.texts.measure() {
+            drawn = s.redeclare(state, draw, mut later)
+            pass += 1
+            continue
+        }
+        pairs = pair(s.nodes, drawn.nodes, drawn.index)
+        // What is remembered of the user's hands belongs to a view, not to a name.
+        if !s.mem.states.is_empty() || !s.mem.scrolls.is_empty() {
+            for i in 0..drawn.nodes.len() { if pairs.from[i] == NONE { s.mem.renew(drawn.nodes[i].id) } }
+        }
+        if s.spot != 0 && !drawn.index.contains(s.spot) { s.spot = s.nearest_before(s.spot, drawn.index) }
+        stamp_contents(mut drawn.nodes, s.nodes, pairs.from)
+        let index = std.mem.replace(mut drawn.index, Map.new())
+        s.place(mut drawn.nodes, move index)
+        let news = s.mem.answer(drawn.nodes)
+        if !news && !s.mem.is_outdated() { break }
+        if pass == PASSES {
+            s.mem.wants_frame = true
+            break
+        }
+        drawn = s.redeclare(state, draw, mut later)
+        pass += 1
     }
-    if s.spot != 0 && !index.contains(s.spot) { s.spot = s.nearest_before(s.spot, index) }
-    stamp_contents(mut nodes, s.nodes, pairs.from)
-    s.place(mut nodes, move index)
+    let Drawn { nodes, .. } = move drawn
     let ops = changes(s.nodes, nodes, s.mem.index, pairs)
+    // A view that was made anew, as when an overlay becomes a part of the page, came without the focus.
+    let anew = focused is .Some(id) && s.find(id) is .Some(i) && pairs.from[i] == NONE
     s.nodes = move nodes
     s.mem.settle(s.nodes)
     s.follow_overlays()
+    if anew && s.focus_on.is_none() { s.focus_on = focused }
+    s.trace_focus()
     move ops
 }
 
@@ -448,14 +557,17 @@ priv fn Scene.stops_at(s: Scene, around: u64) -> Vec<u64> {
     out
 }
 
-/// Moves the focus into an overlay that takes it, and back once that is gone.
+/// Moves the focus into an overlay that takes it, and back once that is gone or no longer asks for
+/// the focus, as while it leaves. Then to where a component passed it on.
 priv fn Scene.follow_overlays(mut s: Scene) {
     let focused = s.mem.focused()
-    let back: Option<u64> = .None
     let open: Vec<Holder> = []
+    let closed: Vec<Holder> = []
     for h in s.holders {
-        if s.find(h.overlay).is_some() { open.push(h) } else if back.is_none() { back = .Some(h.before) }
+        let holds = s.find(h.overlay) is .Some(i) && s.nodes[i].wants & (MODAL | TAKES_FOCUS) != 0
+        if holds { open.push(h) } else { closed.push(h) }
     }
+    let back: Option<u64> = if closed.is_empty() { .None } else { .Some(closed[0].before) }
     let into: Option<u64> = .None
     for n in s.nodes {
         if n.wants & (MODAL | TAKES_FOCUS) == 0 { continue }
@@ -468,27 +580,80 @@ priv fn Scene.follow_overlays(mut s: Scene) {
     s.holders = move open
     if into is .Some(overlay) {
         s.focus_on = .Some(s.stops(overlay).get(0) ?? overlay)
-    } else if back is .Some(id) && focused.is_none() && s.find(id).is_some() {
-        s.focus_on = back
+    } else if back is .Some(id) && s.find(id).is_some() {
+        // If the user moved the focus out of the overlay, it stays where it is.
+        let left = focused.is_none()
+        if focused is .Some(at) { for h in closed { if s.is_inside(at, h.overlay) { left = true } } }
+        if left && !s.lands { s.focus_on = back }
+    }
+    s.lands = false
+    if std.mem.replace(mut s.mem.past, .None) is .Some(p) { if s.stop_past(p.0, p.1) is .Some(id) { s.focus_on = .Some(id) } }
+}
+
+/// Follows a press outside of overlays, which each of them hears in turn, up to what it lands on.
+priv fn Scene.follow_press(mut s: Scene, event: Event) {
+    s.lands = false
+    let .Dismiss { outside: true, on } = event.input else {
+        s.held = false
+        return
+    }
+    for n in s.nodes { if n.anchor.is_some() && n.wants & (PASSIVE | PRESS_THROUGH) == 0 && !s.is_inside(on, n.id) { s.held = true } }
+    if s.held { return }
+    // On a Mac only text takes the focus by a press.
+    let at = s.find(on) ?? 0
+    while at != 0 {
+        let n = s.nodes[at]
+        if n.wants & (FOCUSABLE | DISABLED) == FOCUSABLE && (!s.mem.env.apple || n.content is .Field(_) || n.wants & WANTS_TEXT != 0) {
+            s.lands = true
+            return
+        }
+        at = n.up
+    }
+}
+
+/// The next stop of Tab behind the node `id` and what is in it, or the one before it, round the ends.
+priv fn Scene.stop_past(s: Scene, id: u64, back: bool) -> Option<u64> {
+    let from = s.find(id) ?? 0
+    let first: Option<u64> = .None
+    let before: Option<u64> = .None
+    let last: Option<u64> = .None
+    for at in s.stops_at(s.scope()) {
+        let stop = s.nodes[at].id
+        if s.is_inside(stop, id) { continue }
+        if at > from && !back { return .Some(stop) }
+        if first.is_none() { first = .Some(stop) }
+        if at < from { before = .Some(stop) }
+        last = .Some(stop)
+    }
+    if !back { first } else if before.is_some() { before } else { last }
+}
+
+/// Notes which nodes the focus is in.
+priv fn Scene.trace_focus(mut s: Scene) {
+    match s.mem.focused() {
+        .Some(id) => s.mem.focus_path = s.way_from(id)
+        .None => s.mem.focus_path.clear()
     }
 }
 
 /// The modal overlay in front, inside of which everything happens, or the page.
-priv fn Scene.scope(s: Scene) -> u64 {
+fn Scene.scope(s: Scene) -> u64 {
     let top: u64 = 0
     for i in 1..s.nodes.len() { if s.nodes[i].wants & MODAL != 0 && s.nodes[i].look.z >= s.nodes[top].look.z { top = i } }
     top
 }
 
 /// Moves the focus to the next stop in the order of declaration, round and round. While a modal
-/// overlay is open that is inside of it, whatever the platform would do.
-priv fn Scene.tab(mut s: Scene, back: bool) {
+/// overlay is open that is inside of it, whatever the platform would do. From a node that text is typed
+/// into the platform leaves it to the core. Returns whether it moved.
+priv fn Scene.tab(mut s: Scene, back: bool) -> bool {
     let scope = s.scope()
-    if scope == 0 && !s.mem.env.core_keys { return }
-    let stops = s.stops_at(scope)
-    if stops.is_empty() { return }
-    let to = if back { stops[stops.len() - 1] } else { stops[0] }
     let focused = s.mem.focused()
+    let typing = focused is .Some(id) && s.find(id) is .Some(i) && s.nodes[i].wants & WANTS_TEXT != 0
+    if scope == 0 && !s.mem.env.core_keys && !typing { return false }
+    let stops = s.stops_at(scope)
+    if stops.is_empty() { return false }
+    let to = if back { stops[stops.len() - 1] } else { stops[0] }
     if s.find(focused ?? s.spot) is .Some(at) {
         if back {
             // `spot` stands before the view that is gone, so it is the next one itself.
@@ -501,6 +666,7 @@ priv fn Scene.tab(mut s: Scene, back: bool) {
         }
     }
     s.focus_on = .Some(s.nodes[to].id)
+    true
 }
 
 /// What the key `k`, which nobody wanted, scrolls: the innermost node around the one with the id
@@ -511,7 +677,7 @@ priv fn Scene.scroll_with(s: Scene, k: Key, from: u64) -> Option<Command> {
     let .Some(at) = s.find(from) else { return .None }
     let paging = k.key == "PageUp" || k.key == "PageDown"
     // The others move the cursor of a text.
-    if s.nodes[at].kind == .Input && !paging { return .None }
+    if (s.nodes[at].kind == .Input || s.nodes[at].wants & WANTS_TEXT != 0) && !paging { return .None }
     let i = at
     while i != 0 {
         if s.scrolled(i, k) is .Some(to) { return .Some(.ScrollTo { id: s.nodes[i].id, to, smooth: !k.repeat }) }
@@ -578,7 +744,10 @@ pub fn Scene.asked(mut s: Scene) -> Vec<Command> {
 pub fn Scene.add_asked(mut s: Scene, mut u: Update) {
     let settled = moves_focus(u.commands)
     if settled { s.focus_on = .None }
-    for c in move s.asked() { if !(settled && c is .Focus(_)) { u.commands.push(move c) } }
+    for c in move s.asked() {
+        if c is .Quit { u.quit = true }
+        if !(settled && c is .Focus(_)) { u.commands.push(move c) }
+    }
 }
 
 priv fn moves_focus(commands: Vec<Command>) -> bool {
@@ -627,60 +796,131 @@ priv fn Scene.key_path(s: Scene) -> Vec<u64> {
     out
 }
 
+/// The nodes that what happens to the node `id` passes, innermost first. What happens while nothing
+/// has the focus belongs to what is in front.
+fn Scene.way_from(s: Scene, id: u64) -> Vec<u64> {
+    if id == ROOT { return s.key_path() }
+    let path: Vec<u64> = []
+    let i = s.find(id) ?? 0
+    while i != 0 {
+        path.push(s.nodes[i].id)
+        i = s.nodes[i].up
+    }
+    path.push(ROOT)
+    move path
+}
+
 /// Routes one event: the node it belongs to sends messages, `on` updates the state for each, and
 /// the result is what has to change natively. An event for a node that is gone does nothing, nor
 /// does what the user did to one that is disabled, by itself or by a node around it.
 pub fn Scene.send<S, Msg: Storable>(
-    mut s: Scene, move event: Event, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
+    mut s: Scene, move given: Event, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
     mut later: Vec<Later<Msg>>,
 ) -> Update needs { Gauge } {
-    let nothing = Update { ops: [], commands: [] }
-    let .Some(at) = s.find(event.id) else { return nothing }
+    let event = s.steer(move given)
+    let .Some(at) = s.find(event.id) else { return Update {} }
     // An overlay inside of another one is not outside of it, whoever holds its view.
-    if event.input is .Dismiss { on: pressed, .. } && pressed != 0 && s.is_inside(pressed, event.id) { return nothing }
+    if event.input is .Dismiss { on: pressed, .. } && pressed != 0 && s.is_inside(pressed, event.id) { return Update {} }
+    s.follow_press(event)
     s.mem.note(event)
     s.mirror(at, event.input)
+    if event.input is .Focus { .. } { s.trace_focus() }
     // Most scrolling is the platform's business alone.
-    if event.input is .Scroll(_) && !s.mem.follows_scroll(event.id) { return nothing }
-    let told = event.input is .Hover(_) | .Active(_) | .Focus { .. } | .Scroll(_) | .DragOver(_) | .Dismiss { .. }
-    if !told && s.is_shut(at) { return Update { ops: s.render(state, draw), commands: [] } }
+    if event.input is .Scroll(_) && !s.mem.follows_scroll(event.id) { return Update {} }
+    let told = is_told(event.input)
+    if !told && s.is_shut(at) { return s.deliver([], mut state, draw, on, mut later) }
 
-    let path: Vec<u64> = []
-    if event.id == ROOT && event.input is .Key(_) {
-        path = s.key_path()
-    } else {
-        let i = at
-        while i != 0 {
-            path.push(s.nodes[i].id)
-            i = s.nodes[i].up
+    s.note_way()
+    let cx = Cx.new<Msg>(s.mem.env)
+    if event.input is .Dismiss { outside: false, .. } && s.escape_taker(event.id) is .Some(id) {
+        let path = s.way_from(id)
+        let plan = Plan { typing: s.key_focus(id).0.editing }
+        let taker = s.pass_through(.Some(Event { id, input: .Key(Key { key: "Escape" }) }), move path, move plan, mut state, draw, on, mut cx)
+        if taker != .Nobody {
+            let u = s.deliver_with(move cx, [], mut state, draw, on, mut later)
+            u.used = true
+            return u
         }
-        path.push(ROOT)
     }
+    // Keys that began a chord were meant for where the focus was.
+    if event.input is .Focus { on: true, .. } | .Press { .. } | .Context(_) | .Dismiss { .. } { forget_chord(mut s.mem.keys) }
+    let chord = s.mem.keys.pending.waiting()
+    let id = event.id
+    let page: Vec<u64> = [ROOT]
+    let (path, near) = if event.input is .Key(_) || id != ROOT { s.key_way(id) } else { (move page, 1u64) }
+    let ahead = s.look_ahead(event, path, near)
+    s.let_go(ahead.first, id, mut state, draw, on, mut cx)
     let key: Option<Key> = match event.input { .Key(k) if k.down => .Some(k.clone()), _ => .None }
-    let event_id = event.id
-    let v = View.new<Msg>(std.mem.replace(mut s.mem, Memory.new()), .Some(move event), move path)
-    draw(state, mut v)
-    let unused = v.is_unused()
-    let Drawn { mem, sent, looked, .. } = View.end(move v)
-    s.mem = move mem
+    let plan = ahead.plan.clone()
+    plan.typing = s.key_focus(id).0.editing
+    plan.near = near
+    let Drawn { sent, looked, taker, .. } = s.hear(.Some(move event), move path, move plan, state, draw)
+    s.after_key(move ahead, taker, id)
+    // Where an event points is a place in what the user saw.
+    let asks = !s.mem.questions.is_empty()
+    if asks { let _ = s.mem.answer(s.nodes) }
     // Neither the app nor what is remembered of the user's hands changed.
-    let idle = unused && !told && !looked && sent.is_empty()
-    let u = if idle { move nothing } else { s.deliver(move sent, mut state, draw, on, mut later) }
-    if unused && key is .Some(k) {
-        if k.key == "Tab" && (k.mods == 0 || k.mods == SHIFT) { s.tab(k.mods == SHIFT) }
-        if s.scroll_with(k, event_id) is .Some(command) { u.commands.push(command) }
+    let idle = taker == .Nobody && !told && !looked && !chord && !asks && sent.is_empty() && !s.has_more(cx)
+    let u = if idle { Update {} } else { s.deliver_with(move cx, move sent, mut state, draw, on, mut later) }
+    u.used = taker != .Nobody
+    if taker == .Nobody && key is .Some(k) {
+        if k.key == "Tab" && (k.mods == 0 || k.mods == SHIFT) && s.tab(k.mods == SHIFT) { u.used = true }
+        if s.scroll_with(k, id) is .Some(command) {
+            u.commands.push(command)
+            u.used = true
+        }
     }
     u
 }
 
-/// Hands messages to `on` and draws the result.
+/// Draws without an event, because the time for it came or the surroundings changed. What components
+/// send then, such as the next step of a button that is held down, goes to `on` as after an event.
+pub fn Scene.tick<S, Msg: Storable>(
+    mut s: Scene, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
+    mut later: Vec<Later<Msg>>,
+) -> Update needs { Gauge } {
+    s.lands = false
+    s.deliver([], mut state, draw, on, mut later)
+}
+
+/// Components that never stop sending, and actions that lead to more actions without end, are heard
+/// this often in one update.
+priv const ROUNDS: u64 = 8
+/// After how many milliseconds what is left of that is heard: about a frame.
+priv const NEXT_ROUND: f64 = 16.0
+
+/// Hands messages to `on` and draws the result. What components send because of that goes to `on` as
+/// well, before anything is shown.
 pub fn Scene.deliver<S, Msg: Storable>(
     mut s: Scene, move sent: Vec<Msg>, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
     mut later: Vec<Later<Msg>>,
+) -> Update needs { Gauge } { s.deliver_with(Cx.new<Msg>(s.mem.env), move sent, mut state, draw, on, mut later) }
+
+/// Whether an action or an event between nodes still waits.
+priv fn Scene.has_more<Msg>(s: Scene, cx: Cx<Msg>) -> bool { !s.mem.passed.is_empty() || !s.mem.keys.queue.is_empty() || !cx.actions.is_empty() }
+
+/// `deliver` when `on` has already heard something in the same update, and left it in `cx`.
+fn Scene.deliver_with<S, Msg: Storable>(
+    mut s: Scene, move heard: Cx<Msg>, move sent: Vec<Msg>, mut state: S, draw: (S, mut View<Msg>) -> (),
+    on: (mut S, move Msg, mut Cx<Msg>) -> (), mut later: Vec<Later<Msg>>,
 ) -> Update needs { Gauge } {
-    let cx = Cx.new<Msg>(s.mem.env)
-    for msg in move sent { on(mut state, move msg, mut cx) }
-    let ops = s.render(state, draw)
+    let cx = move heard
+    let next = move sent
+    let round: u64 = 0
+    let drawn: Option<Drawn<Msg>> = .None
+    while drawn.is_none() {
+        let now = std.mem.take(mut next)
+        for msg in move now { on(mut state, move msg, mut cx) }
+        s.run_queued(mut state, draw, on, mut cx)
+        round += 1
+        if round < ROUNDS && s.pass_on(state, draw, mut next) { continue }
+        let one = s.declare(state, draw)
+        next = std.mem.take(mut one.sent)
+        if round >= ROUNDS || (next.is_empty() && !s.has_more(cx)) { drawn = .Some(move one) }
+    }
+    for msg in move next { later.push(Later<Msg> { at: s.mem.env.now + NEXT_ROUND, msg: move msg }) }
+    let ops: Vec<Op> = []
+    if move drawn is .Some(one) { ops = s.show(move one, state, draw, mut later) }
     let Cx { commands, later: more, .. } = move cx
     for l in move more { later.push(move l) }
     let quit = false

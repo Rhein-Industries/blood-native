@@ -1,0 +1,179 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/state/selection.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace richtext
+
+priv fn state_of(s: Schema, move blocks: Vec<Node>) -> EditorState fails { Error } {
+    EditorState.new(s.clone(), StateOptions { doc: .Some(tdoc(s, move blocks)?) })?
+}
+
+test "selected text moves with what is put in before it" {
+    let s = test_schema()?
+    let tr = state_of(s, [tp(s, "hello")?])?.tr()
+    tr.set_selection(Selection.text(2, 4))?
+    tr.transform.insert(s, 1, [tt(s, "ab")])?
+    assert tr.selection(s) == Selection.text(4, 6)
+    // Typing somewhere leaves a cursor at the end of what was selected.
+    tr.insert_text_at(s, "x", 1, 1)?
+    assert tr.selection(s) == Selection.cursor_at(7)
+}
+
+test "selections know their ends" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "abc")?, tn(s, "horizontal_rule", [])?])?
+    let back = Selection.text(3, 1)
+    assert back.anchor() == 3 && back.head() == 1
+    assert back.from() == 1 && back.to() == 3
+    assert back.cursor() is .None
+    assert Selection.cursor_at(2).cursor() == .Some(2)
+    assert back.content(d).debug(s) == r#"<paragraph("ab")>(1,1)"#
+    let .Some(rule) = Selection.node_at(d, 5) else { assert false }
+    assert rule == Selection.Node { from: 5, to: 6 }
+    let .Some(n) = rule.selected_node(d) else { assert false }
+    assert n.name(s) == "horizontal_rule"
+    assert rule.content(d).debug(s) == "<horizontal_rule>(0,0)"
+    assert Selection.node_at(d, 1) is .None
+    assert Selection.all(d).content(d).content == d.content()
+    for bad in [Selection.text(1, 9), Selection.Node { from: 0, to: 2 }, Selection.All { size: 3 }, Selection.Gap { pos: 7 }] {
+        assert (try bad.check(d)) is .Err(_)
+    }
+}
+
+test "the side of a caret stays through changes and JSON" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "hello")?])?
+    let at = Selection.cursor_at(3).with_affinity(.Upstream)
+    let written = at.to_json()
+    assert std.json.encode(written) == r#"{"type":"text","anchor":3,"head":3,"affinity":"upstream"}"#
+    assert Selection.from_json(d, written)? == at
+    assert at.map(d, s, StepMap.empty()).affinity() == .Upstream
+    assert at.bookmark().map(StepMap.empty()).resolve(d, s) == at
+}
+
+test "a selection reads and writes JSON" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "ab")?, tn(s, "horizontal_rule", [])?])?
+    let cases = [
+        r#"{"type":"text","anchor":3,"head":1}"#,
+        r#"{"type":"node","anchor":4}"#,
+        r#"{"type":"all"}"#,
+        r#"{"type":"gapcursor","pos":5}"#,
+    ]
+    for text in cases { assert std.json.encode(Selection.from_json(d, json(text)?)?.to_json()) == text }
+    for bad in ["{}", r#"{"type":"text","anchor":1}"#, r#"{"type":"text","anchor":1,"head":6}"#, r#"{"type":"node","anchor":5}"#,
+        r#"{"type":"gapcursor","pos":9}"#, r#"{"type":"cells"}"#] {
+        let value = json(bad)?
+        assert (try Selection.from_json(d, value)) is .Err(_)
+    }
+}
+
+test "the nearest selection takes the place of a deleted node" {
+    let s = test_schema()?
+    let tr = state_of(s, [tp(s, "a")?, tn(s, "horizontal_rule", [])?, tp(s, "b")?])?.tr()
+    tr.set_selection(Selection.Node { from: 3, to: 4 })?
+    tr.transform.delete(s, 3, 4)?
+    assert tr.selection(s) == Selection.cursor_at(4)
+}
+
+test "the first and last selections of a document" {
+    let s = test_schema()?
+    let d = tdoc(s, [tn(s, "horizontal_rule", [])?, tp(s, "x")?])?
+    assert Selection.at_start(d) == Selection.Node { from: 0, to: 1 }
+    assert Selection.at_end(d) == Selection.cursor_at(3)
+    assert Selection.near(d, 1) == Selection.cursor_at(2)
+    assert Selection.near(d, 1, .Backward) == Selection.Node { from: 0, to: 1 }
+    let nested = tdoc(s, [tn(s, "bullet_list", [tn(s, "list_item", [tp(s, "ab")?])?])?])?
+    assert Selection.at_start(nested) == Selection.cursor_at(3)
+    assert Selection.at_end(nested) == Selection.cursor_at(5)
+    // An image in text is no place to start: the text around it is.
+    let image = s.node("image", Attrs.new().with_str("src", "a"), Fragment.new(), [])?
+    assert Selection.at_start(tdoc(s, [tn(s, "paragraph", [image])?])?) == Selection.cursor_at(1)
+}
+
+test "ends outside text move to it" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "ab")?, tn(s, "horizontal_rule", [])?, tp(s, "cd")?])?
+    assert Selection.between(d, 2, 7) == Selection.text(2, 7)
+    assert Selection.between(d, 0, 9) == Selection.text(1, 8)
+    assert Selection.between(d, 9, 0) == Selection.text(8, 1)
+    assert Selection.between(d, 4, 4) == Selection.cursor_at(6)
+    assert Selection.between(d, 4, 4, .Backward) == Selection.cursor_at(3)
+    let rules = tdoc(s, [tn(s, "horizontal_rule", [])?])?
+    assert Selection.between(rules, 0, 1) == Selection.Node { from: 0, to: 1 }
+}
+
+test "bookmarks go through changes" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "hello")?])?
+    assert Selection.text(2, 4).bookmark().map(StepMap.offset(0)).resolve(d, s) == Selection.text(2, 4)
+    assert Selection.text(2, 4).bookmark().map(StepMap.offset(1)).resolve(d, s) == Selection.text(3, 5)
+    assert Selection.all(d).bookmark().resolve(d, s) == Selection.all(d)
+    let ruled = tdoc(s, [tn(s, "horizontal_rule", [])?, tp(s, "a")?])?
+    let rule = Selection.at_start(ruled).bookmark()
+    assert rule.resolve(ruled, s) == Selection.at_start(ruled)
+    assert rule.map(Step.replace(0, 1, Slice.empty()).map()).resolve(tdoc(s, [tp(s, "a")?])?, s) == Selection.cursor_at(1)
+}
+
+/// Two rules and a paragraph: gaps at 0 and 1, but not at 2, before the paragraph.
+priv fn rules(s: Schema) -> Node fails { Error } { tdoc(s, [tn(s, "horizontal_rule", [])?, tn(s, "horizontal_rule", [])?, tp(s, "x")?])? }
+
+test "gaps are between closed blocks only" {
+    let s = test_schema()?
+    let d = rules(s)?
+    assert is_gap(d, s, 0)
+    assert is_gap(d, s, 1)
+    assert !is_gap(d, s, 2)
+    assert !is_gap(d, s, 3)
+    let end = tdoc(s, [tp(s, "x")?, tn(s, "horizontal_rule", [])?])?
+    assert is_gap(end, s, 4)
+    assert !is_gap(end, s, 3)
+    // No textblock goes in a list, so a cursor there would have nothing to type into.
+    let listed = tdoc(s, [tn(s, "bullet_list", [tn(s, "list_item", [tp(s, "a")?, tn(s, "horizontal_rule", [])?])?])?])?
+    assert is_gap(listed, s, 6)
+    assert !is_gap(listed, s, 7)
+    let spec = SchemaSpec.from_json(json(TEST_SCHEMA)?)?
+    spec.nodes[0].extra.set("allowGapCursor", .Bool(false))
+    let strict = Schema.new(spec)?
+    assert !is_gap(rules(strict)?, strict, 0)
+}
+
+test "gaps are found both ways" {
+    let s = test_schema()?
+    let d = rules(s)?
+    assert find_gap(d, s, 0, .Forward) == .Some(0)
+    // A rule that can be selected comes first.
+    assert find_gap(d, s, 0, .Forward, true) is .None
+    assert find_gap(d, s, 2, .Backward) is .None
+    assert find_gap(d, s, 1, .Backward) == .Some(1)
+    let end = tdoc(s, [tp(s, "x")?, tn(s, "horizontal_rule", [])?])?
+    assert find_gap(end, s, 4, .Forward, true) is .None
+    assert find_gap(end, s, 4, .Backward) == .Some(4)
+    // Out of text at the end of the document's last block, and past what cannot be selected.
+    let spec = SchemaSpec.from_json(json(TEST_SCHEMA)?)?
+    for n in mut spec.nodes {
+        if n.name == "horizontal_rule" { n.selectable = false }
+    }
+    let plain = Schema.new(spec)?
+    let three = tdoc(plain, [tp(plain, "x")?, tn(plain, "horizontal_rule", [])?, tn(plain, "horizontal_rule", [])?])?
+    assert find_gap(three, plain, 2, .Forward, true) == .Some(4)
+    assert find_gap(three, plain, 4, .Forward, true) == .Some(5)
+}
+
+test "a gap goes through JSON, changes and bookmarks" {
+    let s = test_schema()?
+    let d = rules(s)?
+    let gap = Selection.Gap { pos: 1 }
+    assert gap.is_empty()
+    assert !gap.is_visible()
+    assert gap.content(d) == Slice.empty()
+    assert Selection.from_json(d, gap.to_json())? == gap
+    assert gap.map(d, s, StepMap.empty()) == gap
+    assert gap.bookmark().resolve(d, s) == gap
+    // Where there is none it is the nearest selection.
+    assert gap.bookmark().resolve(tdoc(s, [tp(s, "ab")?])?, s) == Selection.cursor_at(1)
+    // Typing in a gap makes a textblock.
+    let state = state_of(s, [tn(s, "horizontal_rule", [])?, tn(s, "horizontal_rule", [])?])?
+    let tr = state.tr()
+    tr.set_selection(gap)?
+    tr.insert_text(s, "a")?
+    assert tr.doc().debug(s) == r#"doc(horizontal_rule, paragraph("a"), horizontal_rule)"#
+    assert tr.selection(s) == Selection.cursor_at(3)
+}

@@ -1,0 +1,175 @@
+// Ported from nsh crates/nsh-core/src/scroll.rs and crates/nsh-base/src/scrollbar.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What a scroll area remembers from one update to the next.
+namespace scrolling
+
+pub struct Area {
+    /// Along each axis.
+    pub x: Settle = Settle {}
+    pub y: Settle = Settle {}
+    pub pull: Pull = Pull {}
+    /// What it scrolls sideways starts at its right end. Its offsets count from the left all the same.
+    pub mirrored: bool = false
+    /// It went to where it starts, along each axis.
+    priv begun_x: bool = false
+    priv begun_y: bool = false
+    priv viewport: layout.Size = layout.Size {}
+    priv content: layout.Size = layout.Size {}
+}
+
+pub fn Area.new() -> Area { Area {} }
+
+/// How far it scrolls.
+pub fn Area.range(a: Area, horizontal: bool) -> f64 { (length_of(a.content, horizontal) - length_of(a.viewport, horizontal)).max(0.0) }
+
+/// Turns an offset into the way from the start of the content, and such a way into an offset. They are
+/// the same but along a mirrored axis.
+pub fn Area.turned(a: Area, horizontal: bool, x: f64) -> f64 { if horizontal && a.mirrored { a.range(true) - x } else { x } }
+
+/// Where it goes at once now that the view and all its content are this large, in points.
+@derive(Copy, Eq) pub struct Refit { pub x: Option<f64> = .None, pub y: Option<f64> = .None }
+
+/// The view and all its content are this large now. `follow_end` keeps a view that is at its end there,
+/// and one that snaps stays on its page or goes to the nearest place, both along the axis that `b` is
+/// about. A mirrored axis keeps its distance from the right end.
+pub fn Area.resize(mut a: Area, b: Behavior, horizontal: bool, viewport: layout.Size, content: layout.Size) -> Refit {
+    let was = a.viewport
+    let had = a.content
+    a.viewport = viewport
+    a.content = content
+    let plain = Behavior {}
+    if horizontal { Refit { x: a.refit(b, true, was, had), y: a.refit(plain, false, was, had) } }
+    else { Refit { x: a.refit(plain, true, was, had), y: a.refit(b, false, was, had) } }
+}
+
+priv fn Area.refit(a: Area, b: Behavior, horizontal: bool, viewport: layout.Size, content: layout.Size) -> Option<f64> {
+    let was = length_of(viewport, horizontal)
+    let had = length_of(content, horizontal)
+    let now = length_of(a.viewport, horizontal)
+    let has = length_of(a.content, horizontal)
+    if was <= 0.0 || (was == now && had == has) { return .None }
+    let mirrored = horizontal && a.mirrored
+    let before = (had - was).max(0.0)
+    let at = if mirrored { before - a.goal(true) } else { a.goal(horizontal) }
+    let max = a.range(horizontal)
+    let to: Option<f64> = if b.follow_end is .Some(within) {
+        if at >= before - within { .Some(max) } else { .None }
+    } else if a.is_moving(horizontal) { .None }
+    else if b.paging { .Some((at / was).round() * now) }
+    else { b.next_rest(at, 0.0, now, has) }
+    if to.is_none() && !mirrored { return .None }
+    let there = a.turned(horizontal, held(to ?? at, 0.0, max))
+    if meets(there, a.goal(horizontal)) { .None } else { .Some(there) }
+}
+
+/// Where it starts, told once there is something to scroll along the axis: `start` points from the
+/// beginning of the content. `.None` if it is there.
+pub fn Area.begin(mut a: Area, horizontal: bool, start: f64) -> Option<f64> {
+    let range = a.range(horizontal)
+    if range <= 0.0 || (if horizontal { a.begun_x } else { a.begun_y }) { return .None }
+    if horizontal { a.begun_x = true } else { a.begun_y = true }
+    let to = a.turned(horizontal, if start > 0.0 { start.min(range) } else { 0.0 })
+    if meets(to, a.goal(horizontal)) { .None } else { .Some(to) }
+}
+
+/// Where it is along an axis, or on its way to.
+pub fn Area.goal(a: Area, horizontal: bool) -> f64 { if horizontal { a.x.goal() } else { a.y.goal() } }
+pub fn Area.is_moving(a: Area, horizontal: bool) -> bool { if horizontal { a.x.is_moving() } else { a.y.is_moving() } }
+
+/// It is told to ease there.
+pub fn Area.go(mut a: Area, horizontal: bool, to: f64, now: f64) { if horizontal { a.x.go(to, now) } else { a.y.go(to, now) } }
+
+/// It is told to be there at once.
+pub fn Area.jump(mut a: Area, horizontal: bool, to: f64) { let _ = if horizontal { a.x.jump_to(to) } else { a.y.jump_to(to) } }
+
+/// The same key in a view that starts at its right end, for ways from there: Left goes on.
+pub fn KeyScroll.mirrored(k: KeyScroll) -> KeyScroll {
+    KeyScroll { horizontal: k.horizontal, to: if k.horizontal && k.to is .Points(d) { .Points(-d) } else { k.to } }
+}
+
+/// Where a key brings a view that is `from` points from the start of its content, or on its way there,
+/// and whether it eases. `.None` when it is there already. In one that snaps each key moves by a place
+/// at least.
+pub fn KeyScroll.goal(k: KeyScroll, b: Behavior, from: f64, viewport: f64, content: f64) -> Option<KeyGoal> {
+    let max = (content - viewport).max(0.0)
+    let by = match k.to { .Points(d) => d, .Pages(n) => n * (viewport * KEY_PAGE).max(KEY_LINE), .Start => -max, .End => max }
+    let to = held(from + by, 0.0, max)
+    let edge = k.to == .Start || k.to == .End
+    if !edge && (b.paging || b.snaps()) {
+        let next = held(from + 2.0 * by.signum(), 0.0, max)
+        let place = b.snap_target(to, to, 0.0, viewport, content) ?? to
+        let least = b.snap_target(next, next, onward(2.0 * by), viewport, content) ?? to
+        to = if by > 0.0 { place.max(least) } else { place.min(least) }
+    }
+    if meets(to, from) { return .None }
+    .Some(KeyGoal { to, eases: !edge || (to - from).abs() <= KEY_JUMP * viewport })
+}
+@derive(Copy) pub struct KeyGoal { pub to: f64, pub eases: bool }
+
+/// The offset a view that snaps goes on to from `at`, where the user's scroll came to rest `by` points
+/// from the rest before: the next one that way, or the nearest with `by` too small to tell. `.None` if
+/// it is at one already.
+pub fn Behavior.next_rest(b: Behavior, at: f64, by: f64, viewport: f64, content: f64) -> Option<f64> {
+    let nearest = b.snap_target(at, at, 0.0, viewport, content)
+    if nearest is .Some(x) && meets(x, at) { return .None }
+    if by.abs() < NUDGE { nearest } else { b.snap_target(at, at, onward(by), viewport, content) }
+}
+
+/// A bar and the pointer on it, by places along its whole track. Only one node needs the pointer then,
+/// and one that stands still while the thumb moves.
+pub struct Track {
+    pub bar: Bar = Bar {}
+    /// Room between the ends of the track and of the rail, where the thumb goes.
+    pub pad: f64 = 4.0
+    /// It came in from its edge last, not only out of nothing.
+    pub slides: bool = false
+    /// Where the pointer went down.
+    priv from: f64 = 0.0
+}
+
+pub fn Track.new(pad: f64) -> Track { Track { pad } }
+
+/// The track is this long now.
+pub fn Track.fit(mut t: Track, length: f64) { t.bar.rail = (length - 2.0 * t.pad).max(0.0) }
+
+/// Whether the thumb is at `at`.
+priv fn Track.is_thumb(t: Track, at: f64) -> bool {
+    let on = at - t.pad - t.bar.thumb_start()
+    on >= 0.0 && on <= t.bar.thumb_length()
+}
+
+/// The pointer is at `at`, with no button held, or has left.
+pub fn Track.hover(mut t: Track, at: Option<f64>, now: f64) {
+    let was = t.bar.is_shown()
+    t.bar.hover_thumb(if at is .Some(x) { t.is_thumb(x) } else { false })
+    t.bar.hover(at.is_some(), now)
+    if !was && t.bar.is_shown() {
+        t.slides = (if t.bar.over_thumb { t.bar.motion.thumb_entrance } else { t.bar.motion.entrance }) == .SlideAndFade
+    }
+}
+
+/// A press at `at`: it takes the thumb, or brings it there. Answers the offset to scroll to.
+pub fn Track.press(mut t: Track, at: f64, now: f64) -> Option<f64> {
+    if t.is_thumb(at) { t.grab(at, now); return .None }
+    t.from = at
+    .Some(t.bar.press_track(at - t.pad, now))
+}
+
+/// A press on the thumb, with `at` by any measure that `drag` uses too.
+pub fn Track.grab(mut t: Track, at: f64, now: f64) {
+    t.from = at
+    t.bar.press_thumb(now)
+}
+
+/// The pointer is at `at` with the button held. Answers the offset to scroll to.
+pub fn Track.drag(mut t: Track, at: f64) -> Option<f64> { t.bar.drag(at - t.from) }
+
+/// The view's own report, as `Bar.follow` has it.
+pub fn Track.follow(mut t: Track, viewport: f64, content: f64, offset: f64, now: f64) -> Option<f64> {
+    let was = t.bar.is_shown()
+    let to = t.bar.follow(viewport, content, offset, now)
+    if !was && t.bar.is_shown() { t.slides = t.bar.motion.entrance == .SlideAndFade }
+    to
+}
+
+/// Whether the thumb is held, or the pointer is on it: it stands out then.
+pub fn Track.is_hot(t: Track) -> bool { t.bar.is_dragged() || (t.bar.over_track && t.bar.over_thumb) }

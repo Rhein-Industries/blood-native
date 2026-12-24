@@ -1,0 +1,145 @@
+// Ported from nsh crates/nsh-base/src/text_view/selection.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// The part of a document that a range of its plain text covers, with the marks, links, lists and
+/// tables around that part kept.
+namespace textview
+
+/// Walks the document as [[markup.Document.plain_text]] writes it and keeps what falls in the range.
+priv struct Cut { at: u64 = 0, from: u64, to: u64 }
+
+/// The blocks and footnotes of `d` as far as the bytes `from..to` of its plain text go.
+pub fn cut(d: markup.Document, from: u64, to: u64) -> markup.Document {
+    let c = Cut { from, to }
+    let out: Vec<markup.Block> = c.blocks(d.blocks, 2)
+    for note in d.footnotes {
+        for b in note.children {
+            if c.at > 0 { c.at += 2 }
+            if c.block(b) is .Some(kept) { out.push(kept.clone()) }
+        }
+    }
+    markup.Document.new(move out)
+}
+
+/// The part of `text`, which starts here, that is in the range.
+priv fn Cut.take(mut c: Cut, text: str) -> Option<str> {
+    let start = c.at
+    c.at += text.len()
+    if c.at <= c.from || start >= c.to { return .None }
+    let a = if c.from > start { text.floor_char_boundary(c.from - start) } else { 0 }
+    let b = std.num.min<u64>(c.to - start, text.len())
+    while b < text.len() && !text.is_char_boundary(b) { b += 1 }
+    if a >= b { return .None }
+    let part: view str = text[a..b]
+    .Some(part.to_owned())
+}
+
+/// Whether the next `len` bytes meet the range. Something without text does when it is inside.
+priv fn Cut.meets(mut c: Cut, len: u64) -> bool {
+    let start = c.at
+    c.at += len
+    if len == 0 { start > c.from && start < c.to } else { start < c.to && start + len > c.from }
+}
+
+priv fn Cut.inlines(mut c: Cut, content: Vec<markup.Inline>) -> Vec<markup.Inline> {
+    let out: Vec<markup.Inline> = []
+    for one in content { if c.inline(one) is .Some(kept) { out.push(kept.clone()) } }
+    move out
+}
+
+priv fn Cut.inline(mut c: Cut, one: markup.Inline) -> Option<markup.Inline> {
+    match one {
+        .Text { text } => { let text = c.take(text)?; .Some(.Text { text: move text }) }
+        .Keyboard { text } => { let text = c.take(text)?; .Some(.Keyboard { text: move text }) }
+        .Code { code } => { let code = c.take(code)?; .Some(.Code { code: move code }) }
+        .Strong { content } => { let content = c.some(content)?; .Some(.Strong { content: move content }) }
+        .Emphasis { content } => { let content = c.some(content)?; .Some(.Emphasis { content: move content }) }
+        .Strikethrough { content } => { let content = c.some(content)?; .Some(.Strikethrough { content: move content }) }
+        .Underline { content } => { let content = c.some(content)?; .Some(.Underline { content: move content }) }
+        .Highlight { content, color } => { let content = c.some(content)?; .Some(.Highlight { content: move content, color: color.clone() }) }
+        .TextStyle { content, color } => { let content = c.some(content)?; .Some(.TextStyle { content: move content, color: color.clone() }) }
+        .Superscript { content } => { let content = c.some(content)?; .Some(.Superscript { content: move content }) }
+        .Subscript { content } => { let content = c.some(content)?; .Some(.Subscript { content: move content }) }
+        .Small { content } => { let content = c.some(content)?; .Some(.Small { content: move content }) }
+        .Link { url, title, content } => { let content = c.some(content)?; .Some(.Link { url: url.clone(), title: title.clone(), content: move content }) }
+        _ => if c.meets(one.plain_text().len()) { .Some(one.clone()) } else { .None }
+    }
+}
+
+priv fn Cut.some(mut c: Cut, content: Vec<markup.Inline>) -> Option<Vec<markup.Inline>> {
+    let out = c.inlines(content)
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+priv fn Cut.blocks(mut c: Cut, blocks: Vec<markup.Block>, apart: u64) -> Vec<markup.Block> {
+    let out: Vec<markup.Block> = []
+    for i in 0..blocks.len() {
+        if i > 0 { c.at += apart }
+        if c.block(blocks[i]) is .Some(kept) { out.push(kept.clone()) }
+    }
+    move out
+}
+
+priv fn Cut.block(mut c: Cut, block: markup.Block) -> Option<markup.Block> {
+    match block {
+        .Paragraph { content, align } => { let content = c.some(content)?; .Some(.Paragraph { content: move content, align }) }
+        .Heading { level, content, anchor, align } => { let content = c.some(content)?; .Some(.Heading { level, content: move content, anchor: anchor.clone(), align }) }
+        .Quote { children, alert } => {
+            let kept = c.blocks(children, 2)
+            if kept.is_empty() { .None } else { .Some(.Quote { children: move kept, alert }) }
+        }
+        .List { ordered, start, loose, items } => {
+            let kept: Vec<markup.ListItem> = []
+            let first: Option<u64> = .None
+            for i in 0..items.len() {
+                if i > 0 { c.at += 1 }
+                let children = c.blocks(items[i].children, 1)
+                if children.is_empty() { continue }
+                if first.is_none() { first = .Some(i) }
+                kept.push(markup.ListItem { checked: items[i].checked, children: move children })
+            }
+            if kept.is_empty() { .None } else { .Some(.List { ordered, start: start + (first ?? 0).to_u32(), loose, items: move kept }) }
+        }
+        .Code { code } => {
+            let end = code.code.len()
+            while end > 0 && code.code.byte(end - 1) == '\n' { end -= 1 }
+            let part = c.take(code.code[0..end])?
+            .Some(.Code { code: markup.CodeBlock { code: move part, content: [], ..code.clone() } })
+        }
+        .Table { table } => c.table(table)
+        .Details { open, summary, children } => {
+            let said = c.inlines(summary)
+            let kept: Vec<markup.Block> = []
+            if children.len() > 0 { c.at += 2; kept = c.blocks(children, 2) }
+            if kept.is_empty() { return if said.is_empty() { .None } else { .Some(markup.Block.paragraph(move said)) } }
+            .Some(.Details { open, summary: summary.clone(), children: move kept })
+        }
+        _ => if c.meets(block.plain_text().len()) { .Some(block.clone()) } else { .None }
+    }
+}
+
+/// The rows in the range, under the table's own header.
+priv fn Cut.table(mut c: Cut, table: markup.Table) -> Option<markup.Block> {
+    let head: Vec<markup.TableCell> = []
+    let rows: Vec<Vec<markup.TableCell>> = []
+    let titled = table.head.len() > 0
+    if titled { head = c.row(table.head) ?? [] }
+    for i in 0..table.rows.len() {
+        if i > 0 || titled { c.at += 1 }
+        if c.row(table.rows[i]) is .Some(cells) { rows.push(cells.clone()) }
+    }
+    if head.is_empty() && rows.is_empty() { return .None }
+    if head.is_empty() { head = table.head.clone() }
+    .Some(.Table { table: markup.Table { align: table.align.clone(), head: move head, rows: move rows } })
+}
+
+priv fn Cut.row(mut c: Cut, row: Vec<markup.TableCell>) -> Option<Vec<markup.TableCell>> {
+    let out: Vec<markup.TableCell> = []
+    let any = false
+    for i in 0..row.len() {
+        if i > 0 { c.at += 1 }
+        let content = c.inlines(row[i].content)
+        if content.len() > 0 { any = true }
+        out.push(markup.TableCell { content: move content, colspan: row[i].colspan })
+    }
+    if any { .Some(move out) } else { .None }
+}

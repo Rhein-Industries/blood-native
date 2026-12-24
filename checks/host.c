@@ -167,8 +167,14 @@ static void content(uint32_t kind) {
 }
 
 static void access_of(void) {
-    for (int i = 0; i < 6; i++) u8(i ? (uint8_t)roll(4) : (uint8_t)roll(50));
-    u32(roll(7)); str(words()); str(words()); str(words());
+    uint32_t f = one_in(3) ? g_rand_int(dice) & 0xfff : 0;
+    u8((uint8_t)roll(52)); u32(f);
+    for (int i = 0; i < 4; i++) u8((uint8_t)roll(4));
+    str(words()); str(words()); str(words());
+    if (f & 256) u32(roll(7));
+    if (f & 512) { u32(roll(20)); u32(roll(20)); }
+    if (f & 1024) for (int i = 0; i < 3; i++) f64(number());
+    if (f & 2048) for (int i = 0; i < 3; i++) u64(roll(60));
 }
 
 enum { NODES = 60 };
@@ -188,7 +194,7 @@ static void change(void) {
     case 6: case 7: case 8: u8(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32((float)roll(9)); break;
     case 9: case 10: u8(BN_OP_LOOK); u64(id); look(); break;
     case 11: case 12: case 13: u8(BN_OP_CONTENT); u64(id); content(one_in(30) ? roll(8) : kinds[id]); break;
-    case 14: case 15: u8(BN_OP_WANTS); u64(id); u32(g_rand_int(dice) & (one_in(5) ? 0xfffff : 0xfff)); break;
+    case 14: case 15: u8(BN_OP_WANTS); u64(id); u32(g_rand_int(dice) & (one_in(5) ? 0x7fffff : 0xfff)); break;
     case 16: u8(BN_OP_ACCESS); u64(id); access_of(); break;
     case 17: u8(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:

@@ -1125,6 +1125,18 @@ async function checkTouch(browser) {
   await touch('touchEnd')
   await page.waitForTimeout(200)
   check('  or scrolls', Number((await state(page)).list) > 20, true)
+  // As a part of a page the app leaves it what it has no use for itself.
+  const swipe = async (x, y) => {
+    await touch('touchStart', x, y)
+    for (let i = 1; i <= 6; i++) await touch('touchMove', x, y - i * 20)
+    await touch('touchEnd')
+    await page.waitForTimeout(300)
+    return page.evaluate(() => { const y = scrollY; scrollTo(0, 0); return y > 40 })
+  }
+  await page.evaluate(() => { document.body.style.height = '2000px' })
+  const moved = await swipe(300, 480)
+  await page.evaluate(() => { app.root.classList.add('bn-full') })
+  check('a swipe beside everything moves the page around the app, but not under one that fills it', [moved, await swipe(300, 480)], [true, false])
   await page.context().close()
 }
 

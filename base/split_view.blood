@@ -1,0 +1,406 @@
+// Ported from nsh crates/nsh-base/src/split_view.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A sidebar, an optional content column and the detail that the others select, side by side. In a
+/// narrow window the sidebar becomes a drawer over the rest, or the columns show one at a time.
+namespace base
+
+/// What becomes of the columns in a narrow window.
+@derive(Copy, Eq, Show) pub enum NarrowSplit {
+    /// The sidebar opens as a drawer from the edge, over the content or the detail.
+    Drawer
+    /// One column shows at a time, the first that the visibility shows, as in nsh. The app shows the
+    /// way back to the column before.
+    OneColumn
+}
+
+/// What `body` is to declare, and how it is shown.
+@derive(Copy, Eq) pub struct SplitPart {
+    pub column: panes.Column
+    /// The window is narrow.
+    pub narrow: bool = false
+    /// The sidebar is a drawer now.
+    pub drawer: bool = false
+    /// Only the sidebar's strip of icons shows; see `SplitOptions.rail`.
+    pub rail: bool = false
+}
+
+pub struct SplitOptions {
+    /// There is a content column between the sidebar and the detail.
+    pub has_content: bool = false
+    /// 200 points wide unless this says otherwise. The user makes it wider and narrower within its limits.
+    pub sidebar_width: panes.ColumnWidth = panes.ColumnWidth {}
+    /// 320 points wide unless this says otherwise.
+    pub content_width: panes.ColumnWidth = panes.ColumnWidth {}
+    pub narrow: NarrowSplit = .Drawer
+    /// A window less wide than this is narrow.
+    pub narrow_below: f64 = panes.COMPACT_WIDTH
+    /// How much of the sidebar stays when it is hidden, for a strip of icons. `0.0`: nothing.
+    pub rail: f64 = 0.0
+    /// The user can hide the sidebar by dragging its edge well below its smallest width, or with Enter
+    /// on its handle, and gets it back by pulling the edge out again.
+    pub collapsible: bool = true
+    /// Off, the handles stay where they are.
+    pub enabled: bool = true
+    pub grip: Grip = .None
+    /// What a screen reader calls the drawer.
+    pub sidebar_label: str = "Sidebar"
+    /// What a screen reader calls the handles.
+    pub sidebar_handle: str = "Resize the sidebar"
+    pub content_handle: str = "Resize the list"
+    pub handle_style: style.Style = style.Style {}
+    pub sidebar_style: style.Style = style.Style {}
+    pub style: style.Style = style.Style {}
+}
+
+/// How long the sidebar takes to come and go.
+priv const SLIDE: f64 = 200.0
+/// The first picture of the sidebar is on the screen by then, and it can move on from there.
+priv const PAINTED: f64 = 17.0
+/// A drawer leaves at least this much of the window free, to be pressed to close it.
+priv const DRAWER_ROOM: f64 = 56.0
+/// A drawer is at least this wide where the window has the room.
+priv const DRAWER_WIDTH: f64 = 280.0
+
+/// The visibility after a press on the button that shows and hides the sidebar of a `split_view` with
+/// the same `has_content` and `narrow_below`: `cx.env` in `on` is the surroundings.
+pub fn sidebar_toggled(
+    now: panes.ColumnVisibility, env: native.Env, has_content: bool = false, narrow_below: f64 = panes.COMPACT_WIDTH,
+) -> panes.ColumnVisibility {
+    if env.width < narrow_below { return if now == .All { .Automatic } else { .All } }
+    if now.shows(.Sidebar, has_content) { without_sidebar(has_content) } else { .Automatic }
+}
+
+/// What shows once the sidebar is hidden.
+priv fn without_sidebar(has_content: bool) -> panes.ColumnVisibility { if has_content { .DoubleColumn } else { .DetailOnly } }
+
+/// `visibility` says which columns show, and `send` gets what the user wants to see instead. In a
+/// narrow window `.All` opens the drawer, and closing it brings back what was before. An app that
+/// keeps its value turns the user down. Every column is always declared, also while it is hidden, and
+/// so keeps its state.
+///
+/// The view fills its parent unless `style` says otherwise. Its handles take Tab, the arrow keys, Home,
+/// End and Enter as those of `resizable` do, with Up and Down for a wider and a narrower column, and a
+/// double press puts the app's width back.
+///
+/// ```
+/// base.split_view(mut v, "mail", s.columns, { x => Msg.Columns(x) }, has_content: true) { mut v, move part =>
+///     match part.column { .Sidebar => folders(s, mut v), .Content => messages(s, mut v), .Detail => message(s, mut v) }
+/// }
+/// ```
+pub fn split_view<Msg>(
+    mut v: native.View<Msg>, key: str, visibility: panes.ColumnVisibility, send: (panes.ColumnVisibility) -> Msg,
+    move o: SplitOptions = SplitOptions {}, body: (mut native.View<Msg>, move SplitPart) -> (),
+) {
+    let env = v.env()
+    let id = v.open(key, style.new().w_full().h_full().clip().with(o.style.clone()))
+    let known = v.model(id)
+    let first = known.is_none()
+    let m = match move known { .Some(.SplitView(m)) => move m, _ => panes.SplitView.new() }
+    let turned = first || m.is_compact() != (env.width < o.narrow_below)
+    let changed = !first && m.visibility != visibility
+    m.has_content = o.has_content
+    m.visibility = visibility
+    m.rtl = v.is_rtl()
+    m.sidebar_width = o.sidebar_width
+    m.content_width = o.content_width
+    let f = Frame { env, rtl: v.is_rtl(), narrow: env.width < o.narrow_below, visibility, has_content: o.has_content }
+
+    let columns = v.id_of("columns")
+    f.area = v.size_of(columns) ?? layout.Size {}
+    let _ = v.open("columns", style.new().flex(1.0).min_w(0.0).min_h(0.0))
+    f.drawer = f.narrow && o.narrow == .Drawer
+    f.shows = if f.drawer { visibility == .All } else if f.narrow { visibility.compact_column(o.has_content) == .Sidebar } else { visibility.shows(.Sidebar, o.has_content) }
+    if !f.narrow && !f.shows { f.rail = o.rail.max(0.0) }
+    let next: Option<panes.ColumnVisibility> = .None
+    // What the drawer lies over, and what its closing brings back.
+    let under = visibility
+    if visibility == .All { under = seen(v.number(columns)) } else { v.keep(columns, .Number(number_of(visibility))) }
+
+    // The columns are laid out beside the strip of icons.
+    let room = layout.Size { w: (f.area.w - f.rail).max(0.0), h: f.area.h }
+    m.place(room, f.narrow)
+    if !o.enabled {
+        let _ = m.release()
+        m.hover(.None)
+    } else if !f.narrow && f.area.w > 0.0 {
+        next = pull_sidebar(mut v, mut m, f, o)
+        pull_content(mut v, mut m, f)
+        m.place(room, f.narrow)
+    }
+    let p = slide(mut v, mut f, changed, turned)
+
+    let side = v.id_of("sidebar")
+    let part = SplitPart { column: .Sidebar, narrow: f.narrow, drawer: f.drawer, rail: f.rail > 0.0 }
+    let c = v.colors()
+    let look = style.new().clip().bg(c.sidebar).color(c.sidebar_foreground)
+    let width = if f.rail > 0.0 { f.rail } else { sidebar_width(m, o) }
+    if f.drawer && p.is_shown() {
+        if open_drawer(mut v, f, p, move look, width, o) { next = .Some(under) }
+        body(mut v, part)
+        v.close_overlay()
+    } else {
+        let from = if p.status == .Open { 0.0 } else { -width }
+        let at = if f.narrow { layout.Rect { w: f.area.w, h: f.area.h } } else { layout.Rect { x: if f.rtl { f.area.w - width - from } else { from }, w: width, h: f.area.h } }
+        let _ = v.open("sidebar", f.column(move look, at, p.is_shown()).with(o.sidebar_style.clone()))
+        body(mut v, part)
+        v.close()
+    }
+    v.keep(side, .Model(.Presence(p)))
+
+    // A sidebar that is made anew moves with the next picture. The columns wait for it.
+    let waits = p.status == .Starting && !f.narrow
+    if waits {
+        m.visibility = without_sidebar(o.has_content)
+        m.place(room, false)
+    }
+    // In a narrow window one of the others shows. A drawer lies over what showed before it opened.
+    let alone: panes.Column = if !f.drawer { visibility.compact_column(o.has_content) } else if o.has_content && under != .DetailOnly { .Content } else { .Detail }
+    for column in [panes.Column.Content, panes.Column.Detail] {
+        if column == .Content && !o.has_content { continue }
+        let at: Option<layout.Rect> = if !f.narrow { m.frame(column) } else if column == alone { .Some(layout.Rect { w: f.area.w, h: f.area.h }) } else { .None }
+        let r = at ?? layout.Rect {}
+        if !f.rtl { r.x += f.rail }
+        let _ = v.open(if column == .Content { "content" } else { "detail" }, f.column(style.new().clip(), r, at.is_some()))
+        body(mut v, SplitPart { column, narrow: f.narrow })
+        v.close()
+    }
+    if !f.narrow && f.area.w > 0.0 { split_handles(mut v, m, f, o) }
+    if waits {
+        m.visibility = visibility
+        m.place(room, false)
+    }
+    v.close()
+    v.close()
+    v.keep(id, .Model(.SplitView(move m)))
+    if next is .Some(to) && to != visibility { v.send(send(to)) }
+}
+
+/// What the parts of a split view have to know of it in one update.
+@derive(Copy) priv struct Frame {
+    env: native.Env
+    /// The sidebar is on the right.
+    rtl: bool
+    area: layout.Size = layout.Size {}
+    visibility: panes.ColumnVisibility
+    has_content: bool
+    /// The window is narrow.
+    narrow: bool
+    /// The sidebar is a drawer, open or not.
+    drawer: bool = false
+    /// The sidebar shows, or is to.
+    shows: bool = false
+    /// The width of the strip of icons, while that shows instead of the sidebar.
+    rail: f64 = 0.0
+    /// The columns are on their way to their places.
+    eases: bool = false
+}
+
+/// The look of a column at `at`.
+priv fn Frame.column(f: Frame, move s: style.Style, at: layout.Rect, shows: bool) -> style.Style {
+    let look = (move s).absolute().left(at.x).top(at.y).size(at.w, at.h)
+    if !shows { look.box.display = .None }
+    if f.eases { (move look).transition(style.Transition { ms: SLIDE, props: style.TRANSITION_FRAME }) } else { move look }
+}
+
+/// A visibility as a number, to keep for a node.
+priv fn number_of(x: panes.ColumnVisibility) -> f64 { match x { .Automatic => 0.0, .All => 1.0, .DoubleColumn => 2.0, .DetailOnly => 3.0 } }
+priv fn seen(x: f64) -> panes.ColumnVisibility { if x == 2.0 { .DoubleColumn } else if x == 3.0 { .DetailOnly } else { .Automatic } }
+
+/// Follows the sidebar on its way in or out. It moves only when it was shown or hidden, not when the
+/// window became narrow or wide.
+priv fn slide<Msg>(mut v: native.View<Msg>, mut f: Frame, changed: bool, turned: bool) -> placement.Presence {
+    let now = f.env.now
+    let since = v.id_of("detail")
+    let still = f.env.reduced_motion || (f.narrow && !f.drawer)
+    let p = match v.model(v.id_of("sidebar")) { .Some(.Presence(p)) => p, _ => placement.presence() }
+    if changed { v.keep(since, .Number(now)) }
+    let began = v.number(since, -SLIDE)
+    // The strip of icons is the sidebar, too.
+    let shows = f.shows || f.rail > 0.0
+    if turned { p.status = if shows { .Open } else { .Gone } } else {
+        let waited = p.status == .Starting && now >= began + PAINTED
+        let _ = p.follow(shows, placement.Motion { enters: !still, exit_ms: if still { 0.0 } else { SLIDE } }, now)
+        // It starts to move with the picture after the one that has it at its start.
+        if waited { let _ = p.drawn() }
+    }
+    if p.status == .Starting { v.animate() }
+    if p.status is .Starting | .Ending && p.wake() is .Some(at) { v.wake(at) }
+    let ends = began + PAINTED + SLIDE
+    f.eases = !still && !turned && !f.narrow && ends > now
+    // Later changes of the places, such as those of a drag, are not to be followed slowly.
+    if f.eases { v.wake(ends) }
+    p
+}
+
+/// How wide the sidebar is, or would be.
+priv fn sidebar_width(m: panes.SplitView, o: SplitOptions) -> f64 {
+    if !m.is_compact() && m.frame(.Sidebar) is .Some(r) { return r.w }
+    m.saved().sidebar ?? o.sidebar_width.resolve(panes.SIDEBAR_WIDTH).initial
+}
+
+/// Opens the sidebar as a drawer over a dimmed window, to be filled until `close_overlay`. Answers
+/// whether the user wants it gone.
+priv fn open_drawer<Msg>(mut v: native.View<Msg>, f: Frame, p: placement.Presence, move look: style.Style, width: f64, o: SplitOptions) -> bool {
+    let env = f.env
+    let there = p.status == .Open
+    let shade = shade_look().opacity(if there { 1.0 } else { 0.0 }).transition(style.Transition { ms: SLIDE, props: style.TRANSITION_OPACITY })
+    let _ = v.open_overlay("shade", native.Anchor { side: .Center }, move shade, native.PASSIVE | native.NO_POINTER, native.Access { hidden: true })
+    v.close_overlay()
+
+    // Half of a window too narrow for that.
+    let w = width.max(DRAWER_WIDTH).min((env.width - DRAWER_ROOM).max(env.width / 2.0))
+    let s = (move look).absolute().top(0.0).bottom(0.0).w(w)
+    s.box.padding.top = .Px(env.insets.top)
+    s.box.padding.bottom = .Px(env.insets.bottom.max(env.insets.keyboard))
+    s = if f.rtl { (move s).right(0.0) } else { (move s).left(0.0) }
+    s.look.transform.x = if there { 0.0 } else if f.rtl { w } else { -w }
+    s = (move s).shadow(style.Shadow { blur: 24.0, color: style.rgba(0x00000033) }).transition(style.Transition { ms: SLIDE, props: style.TRANSITION_TRANSFORM })
+    // On its way out it is in nobody's way.
+    let leaving = p.status == .Ending
+    let wants = if leaving { native.PASSIVE | native.NO_POINTER | native.DISABLED } else { native.MODAL }
+    let id = v.open_overlay("sidebar", native.Anchor { side: .Center }, (move s).with(o.sidebar_style.clone()), wants, native.Access { role: .Dialog, label: o.sidebar_label.clone(), hidden: leaving })
+    v.take(id) is .Some(.Dismiss { .. }) && !leaving
+}
+
+// ---- handles ----
+
+priv const SIDEBAR_HANDLE: str = "handle-sidebar"
+priv const CONTENT_HANDLE: str = "handle-content"
+
+/// Where the sidebar's handle is: at its edge, or at the edge of the view while it is hidden, for the
+/// user to pull it out by.
+priv fn sidebar_bar(m: panes.SplitView, f: Frame, o: SplitOptions) -> Option<panes.Bar> {
+    let edge = if f.shows { (m.frame(.Sidebar) ?? layout.Rect {}).w } else { f.rail }
+    if !f.shows && !(o.collapsible && o.enabled) { return .None }
+    if edge <= 0.0 { return .Some(panes.Bar.hugging(.Horizontal, if f.rtl { .Trailing } else { .Leading }, f.area, m.cell)) }
+    // On the last point of the sidebar.
+    .Some(panes.Bar.centered(.Horizontal, if f.rtl { f.area.w - edge + 0.5 } else { edge - 0.5 }, f.area.h, m.cell))
+}
+
+priv fn content_bar(m: panes.SplitView, f: Frame) -> Option<panes.Bar> {
+    if m.bar(.Content) is .Some(b) { .Some(b.offset(if f.rtl { 0.0 } else { f.rail }, 0.0)) } else { .None }
+}
+
+/// Gives the event on its way to the sidebar's handle. Answers what the user wants to see instead.
+priv fn pull_sidebar<Msg>(mut v: native.View<Msg>, mut m: panes.SplitView, f: Frame, o: SplitOptions) -> Option<panes.ColumnVisibility> {
+    let .Some(bar) = sidebar_bar(m, f, o) else { return .None }
+    let pull = pull_of(mut v, SIDEBAR_HANDLE, bar)
+    let typed = typed_at(mut v, SIDEBAR_HANDLE)
+    if !f.shows {
+        if typed == "Enter" { v.stop() }
+        return if pulls_open(pull) || typed == "Enter" { .Some(.Automatic) } else { .None }
+    }
+    // To the right it grows, or shrinks where it is on the right itself.
+    let wider = if f.rtl { -1.0 } else { 1.0 }
+    let width = (m.frame(.Sidebar) ?? layout.Rect {}).w
+    let least = if m.value(.Sidebar) is .Some(x) { x.min } else { 0.0 }
+    match pull {
+        .Down { clicks } => if clicks == 2 { m.reset(.Sidebar) } else { let _ = m.press(.Sidebar) }
+        .By(x) => m.drag(x)
+        // The end of a drag that has just opened it is no drag of its edge.
+        .Up(x) => if m.divider_state(.Sidebar).is_active() {
+            let start = panes.Axis.Horizontal.start(reach(bar, f.env))
+            let pressed = width - wider * (start - v.number(v.id_of(SIDEBAR_HANDLE), start))
+            m.drag(x)
+            let _ = m.release()
+            if o.collapsible && pressed + wider * x < least * panes.COLLAPSE_AT {
+                // It comes back as wide as it was.
+                m.restore(panes.SavedWidths { sidebar: .Some(pressed), content: m.saved().content })
+                return .Some(without_sidebar(f.has_content))
+            }
+        }
+        .Lost => { let _ = m.release() }
+        .Over(on) => m.hover(if on { .Some(.Sidebar) } else { .None })
+        .None => ()
+    }
+    let used = true
+    match typed {
+        "Home" => { let _ = m.step(.Sidebar, wider * (least - width)) }
+        "End" => { let _ = m.step(.Sidebar, wider * f.area.w) }
+        "Enter" => if o.collapsible { v.stop(); return .Some(without_sidebar(f.has_content)) } else { m.reset(.Sidebar) }
+        _ => if handle_step(typed) is .Some(by) { let _ = m.step(.Sidebar, wider * by) } else { used = m.key(.Sidebar, typed) }
+    }
+    if used { v.stop() }
+    .None
+}
+
+/// Gives the event on its way to the handle between the content and the detail.
+priv fn pull_content<Msg>(mut v: native.View<Msg>, mut m: panes.SplitView, f: Frame) {
+    let .Some(bar) = content_bar(m, f) else { return }
+    match pull_of(mut v, CONTENT_HANDLE, bar) {
+        .Down { clicks } => if clicks == 2 { m.reset(.Content) } else { let _ = m.press(.Content) }
+        .By(x) => m.drag(x)
+        .Up(x) => {
+            m.drag(x)
+            let _ = m.release()
+        }
+        .Lost => { let _ = m.release() }
+        .Over(on) => m.hover(if on { .Some(.Content) } else { .None })
+        .None => ()
+    }
+    let typed = typed_at(mut v, CONTENT_HANDLE)
+    let wider = if f.rtl { -1.0 } else { 1.0 }
+    let used = true
+    match typed {
+        "Home" => {
+            let least = if m.value(.Content) is .Some(x) { x.min } else { 0.0 }
+            let _ = m.step(.Content, wider * (least - (m.frame(.Content) ?? layout.Rect {}).w))
+        }
+        "End" => { let _ = m.step(.Content, wider * f.area.w) }
+        "Enter" => m.reset(.Content)
+        _ => if handle_step(typed) is .Some(by) { let _ = m.step(.Content, wider * by) } else { used = m.key(.Content, typed) }
+    }
+    if used { v.stop() }
+}
+
+/// Declares the handles, from the model as it is now.
+priv fn split_handles<Msg>(mut v: native.View<Msg>, m: panes.SplitView, f: Frame, o: SplitOptions) {
+    let eases = if f.eases { SLIDE } else { 0.0 }
+    if sidebar_bar(m, f, o) is .Some(bar) {
+        pane_handle(mut v, SIDEBAR_HANDLE, PaneHandle {
+            bar: bar.offset(0.0, 0.0), state: if f.shows { m.divider_state(.Sidebar) } else { .Idle }, enabled: o.enabled, grip: o.grip, label: o.sidebar_handle.clone(),
+            range: if f.shows { spoken(m, .Sidebar, f.area.w) } else { .None }, at_edge: !f.shows && f.rail <= 0.0, eases, line: o.handle_style.clone(),
+        })
+    }
+    if content_bar(m, f) is .Some(bar) {
+        pane_handle(mut v, CONTENT_HANDLE, PaneHandle {
+            bar: bar.offset(0.0, 0.0), state: m.divider_state(.Content), enabled: o.enabled, grip: o.grip, label: o.content_handle.clone(),
+            range: spoken(m, .Content, f.area.w), eases, line: o.handle_style.clone(),
+        })
+    }
+}
+
+/// How wide the column is that `d` gives its width to. The model leaves the least of a panel to the rest.
+priv fn spoken(m: panes.SplitView, d: panes.Divider, whole: f64) -> Option<native.ValueRange> {
+    let .Some(x) = m.value(d) else { return .None }
+    let rest = if d == .Sidebar { whole - x.now } else { (m.frame(.Detail) ?? layout.Rect {}).w }
+    .Some(range_of(x, (rest - panes.MIN_SIZE).max(0.0)))
+}
+
+// ---- the button ----
+
+pub struct SidebarButtonOptions {
+    /// As in the `split_view`.
+    pub has_content: bool = false
+    pub narrow_below: f64 = panes.COMPACT_WIDTH
+    pub size: Size = .Medium
+    pub enabled: bool = true
+    pub label: str = "Show or hide the sidebar"
+    pub style: style.Style = style.Style {}
+}
+
+/// The button that shows and hides the sidebar of a `split_view` with the same `visibility`. `send`
+/// gets the visibility to show then, the same message as the split view's.
+pub fn sidebar_button<Msg>(
+    mut v: native.View<Msg>, key: str, visibility: panes.ColumnVisibility, move o: SidebarButtonOptions = SidebarButtonOptions {},
+    send: (panes.ColumnVisibility) -> Msg,
+) {
+    let SidebarButtonOptions { has_content, narrow_below, size, enabled, label, style: own } = move o
+    let env = v.env()
+    let shows = if env.width < narrow_below { visibility == .All } else { visibility.shows(.Sidebar, has_content) }
+    let look = button_look(.Ghost, size, true, v.state(key), enabled, env, v.colors()).with(own)
+    let wants = native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_ACTIVE | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP | (if enabled { 0 } else { native.DISABLED })
+    let id = v.open(key, move look, wants, native.Access { role: .Button, label: move label, expanded: if shows { .Yes } else { .No }, disabled: !enabled })
+    if v.take(id) is .Some(.Press { .. }) && enabled { v.send(send(sidebar_toggled(visibility, env, has_content, narrow_below))) }
+    icon(mut v, "icon", if v.is_rtl() { icons.PANEL_RIGHT } else { icons.PANEL_LEFT })
+    v.close()
+}

@@ -13,12 +13,13 @@ else
     trap 'rm -rf "$dir"' EXIT
 fi
 cc=${CC:-clang}
+host=(desktop/host/gtk*.c desktop/host/post.c)
 flags=(-std=c17 -g -Wall -Wextra -Werror $(pkg-config --cflags gtk4))
 libs=($(pkg-config --libs gtk4 x11) -lm)
-"$cc" "${flags[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined desktop/host/*.c checks/host.c -o "$dir/host-asan" "${libs[@]}"
-"$cc" "${flags[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined desktop/host/*.c checks/window.c -o "$dir/window-asan" "${libs[@]}"
-"$cc" "${flags[@]}" -O1 -fsanitize=thread desktop/host/*.c checks/host.c -o "$dir/host-tsan" "${libs[@]}"
-"$cc" "${flags[@]}" -O2 desktop/host/*.c checks/host.c -o "$dir/host" "${libs[@]}"
+"$cc" "${flags[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined "${host[@]}" checks/host.c -o "$dir/host-asan" "${libs[@]}"
+"$cc" "${flags[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined "${host[@]}" checks/window.c -o "$dir/window-asan" "${libs[@]}"
+"$cc" "${flags[@]}" -O1 -fsanitize=thread "${host[@]}" checks/host.c -o "$dir/host-tsan" "${libs[@]}"
+"$cc" "${flags[@]}" -O2 "${host[@]}" checks/host.c -o "$dir/host" "${libs[@]}"
 export GSK_RENDERER=${GSK_RENDERER:-cairo}
 # What GTK and its libraries keep until the end is not ours to free.
 export ASAN_OPTIONS=detect_leaks=0:hard_rss_limit_mb=2000

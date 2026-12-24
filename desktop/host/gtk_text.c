@@ -113,6 +113,19 @@ G_GNUC_END_IGNORE_DEPRECATIONS
     return l;
 }
 
+float bn_text_shift(PangoLayout *l, float room) {
+    if (pango_layout_get_width(l) >= 0) return 0; /* Pango has it in place */
+    PangoAlignment side = pango_layout_get_alignment(l);
+    gboolean rtl = pango_layout_line_get_resolved_direction(pango_layout_get_line_readonly(l, 0)) == PANGO_DIRECTION_RTL;
+    if (side != PANGO_ALIGN_CENTER && rtl != (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL)) side = side == PANGO_ALIGN_LEFT ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_LEFT;
+    PangoRectangle r;
+    pango_layout_get_extents(l, NULL, &r);
+    float spare = room - (float)r.width / PANGO_SCALE;
+    /* A text that is too long runs over at its end. */
+    if (spare < 0) return rtl ? spare : 0;
+    return side == PANGO_ALIGN_LEFT ? 0 : side == PANGO_ALIGN_CENTER ? spare / 2 : spare;
+}
+
 /* ---- sizes ---- */
 
 static void sizes_of(PangoLayout *l, double *w, double *h, double *baseline) {

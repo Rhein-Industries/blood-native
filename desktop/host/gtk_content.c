@@ -435,25 +435,12 @@ static void set_text(BnView *v, BnIn *in) {
     g_clear_object(&was);
 }
 
-float bn_text_shift(BnView *v, float room) {
-    if (pango_layout_get_width(v->layout) >= 0) return 0; /* Pango has it in place */
-    PangoAlignment side = pango_layout_get_alignment(v->layout);
-    gboolean rtl = pango_layout_line_get_resolved_direction(pango_layout_get_line_readonly(v->layout, 0)) == PANGO_DIRECTION_RTL;
-    if (side != PANGO_ALIGN_CENTER && rtl != (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL)) side = side == PANGO_ALIGN_LEFT ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_LEFT;
-    PangoRectangle r;
-    pango_layout_get_extents(v->layout, NULL, &r);
-    float spare = room - (float)r.width / PANGO_SCALE;
-    /* A text that is too long runs over at its end. */
-    if (spare < 0) return rtl ? spare : 0;
-    return side == PANGO_ALIGN_LEFT ? 0 : side == PANGO_ALIGN_CENTER ? spare / 2 : spare;
-}
-
 const char *bn_link_at(BnView *v, double x, double y) {
     if (!v->links || !v->layout) return NULL;
     graphene_rect_t r = bn_inside(v, &v->look, v->frame.w, v->frame.h);
     if (pango_layout_get_width(v->layout) >= 0) pango_layout_set_width(v->layout, bn_units(r.size.width + BN_HAIR));
     int at, trailing;
-    if (!pango_layout_xy_to_index(v->layout, bn_units(x - r.origin.x - bn_text_shift(v, r.size.width)), bn_units(y - r.origin.y), &at, &trailing)) return NULL;
+    if (!pango_layout_xy_to_index(v->layout, bn_units(x - r.origin.x - bn_text_shift(v->layout, r.size.width)), bn_units(y - r.origin.y), &at, &trailing)) return NULL;
     for (guint i = 0; i < v->links->len; i++) {
         BnLink *l = &g_array_index(v->links, BnLink, i);
         if ((guint)at >= l->from && (guint)at < l->to) return l->url;

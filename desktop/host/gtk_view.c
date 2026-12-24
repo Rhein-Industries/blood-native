@@ -285,7 +285,7 @@ static void snapshot(GtkWidget *w, GtkSnapshot *snap) {
     if (v->layout && !v->inner) {
         if (pango_layout_get_width(v->layout) >= 0) pango_layout_set_width(v->layout, bn_units(inside.size.width + BN_HAIR));
         gtk_snapshot_save(snap);
-        gtk_snapshot_translate(snap, &GRAPHENE_POINT_INIT(inside.origin.x + bn_text_shift(v, inside.size.width), inside.origin.y));
+        gtk_snapshot_translate(snap, &GRAPHENE_POINT_INIT(inside.origin.x + bn_text_shift(v->layout, inside.size.width), inside.origin.y));
         gtk_snapshot_append_layout(snap, v->layout, &ink);
         gtk_snapshot_restore(snap);
     }

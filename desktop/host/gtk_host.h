@@ -153,7 +153,7 @@ const char *bn_link_at(BnView *v, double x, double y);
  * they were measured. */
 #define BN_HAIR 0.02
 /* How far a text whose lines are as long as they are starts from the left edge of `room`. */
-float bn_text_shift(BnView *v, float room);
+float bn_text_shift(PangoLayout *l, float room);
 
 /* gtk_access.c */
 GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind);

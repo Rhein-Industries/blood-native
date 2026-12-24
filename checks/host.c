@@ -1024,8 +1024,8 @@ static void label(uint64_t id, const char *text) {
     u32(0x202020ff); f32(14); u16(400); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
 }
 
-/* Where in a box 300 points wide a text begins, seen from the left, and where it ends. */
-static void reach_of(const char *text, uint8_t align, int *from, int *to) {
+/* Where in a box 300 points wide a text begins, seen from the left, and where it ends. With `whole` it breaks no lines. */
+static void reach_of(const char *text, uint8_t align, gboolean whole, int *from, int *to) {
     begin();
     label(1, text);
     guint at = 4 + 1 + 8 + 4; /* the version, the operation, the view and the length */
@@ -1033,7 +1033,9 @@ static void reach_of(const char *text, uint8_t align, int *from, int *to) {
     BnIn in = {out->data + at, out->data + out->len, 0};
     PangoLayout *l = bn_text_layout(bn_pango(), &in, NULL, 300, NULL);
     PangoRectangle r;
+    if (whole) pango_layout_set_width(l, -1);
     pango_layout_get_pixel_extents(l, NULL, &r);
+    r.x += (int)roundf(bn_text_shift(l, 300));
     *from = r.x;
     *to = r.x + r.width;
     g_object_unref(l);
@@ -1047,12 +1049,15 @@ static void sides(void) {
         gtk_widget_set_default_direction(rtl ? GTK_TEXT_DIR_RTL : GTK_TEXT_DIR_LTR);
         bn_pango_reset();
         gboolean fine = TRUE;
-        for (guint i = 0; i < G_N_ELEMENTS(texts); i++) {
+        for (guint i = 0; i < 2 * G_N_ELEMENTS(texts); i++) {
             int from, to;
-            reach_of(texts[i], BN_ALIGN_START, &from, &to);
+            gboolean whole = i & 1;
+            reach_of(texts[i / 2], BN_ALIGN_START, whole, &from, &to);
             fine = fine && (rtl ? to >= 299 && from > 150 : from == 0 && to < 150);
-            reach_of(texts[i], BN_ALIGN_END, &from, &to);
+            reach_of(texts[i / 2], BN_ALIGN_END, whole, &from, &to);
             fine = fine && (rtl ? from == 0 && to < 150 : to >= 299 && from > 150);
+            reach_of(texts[i / 2], BN_ALIGN_CENTER, whole, &from, &to);
+            fine = fine && abs(from + to - 300) <= 2;
         }
         check(fine, rtl ? "texts begin at the right in a window that is read from there" : "texts begin at the left");
     }

@@ -16,7 +16,6 @@ pub struct Driver<S, Msg> {
     priv app: native.Session<Program<S, Msg>, Msg>
     priv platform: Platform
     priv settle: f64
-    priv command_key: u32
     priv print: Option<fn(str) -> ()>
 }
 
@@ -31,11 +30,20 @@ pub struct Options {
     pub reduced_motion: bool = false
     pub high_contrast: bool = false
     pub rtl: bool = false
+    /// The system the app is told it runs on. What an app makes of it is the app's business: here only
+    /// `apple` and `touch` change what the steps do.
+    pub os: native.Os = .Linux
+    /// `mod` in keys, copying and pasting then take Command instead of Ctrl, and moving by words Alt.
+    pub apple: bool = false
+    /// Steps use a finger instead of a mouse: nothing hovers, only a press on a field moves the focus, and
+    /// `long_press` opens menus.
+    pub touch: bool = false
+    pub insets: native.Insets = native.Insets {}
+    /// The user's language.
+    pub locale: str = "en"
     /// After each step frames run while the app asks for them, at most for this long, in milliseconds
     /// of the app's time. `0` leaves every frame to `wait` and `frame`.
     pub settle: f64 = 2000.0
-    /// What `mod` stands for in keys, and what copies and pastes in fields: `native.SUPER` on a Mac.
-    pub command_key: u32 = native.CTRL
     /// Gets the whole message when a step or a check fails. The test runner of Blood 0.0.20 shows the
     /// first 200 bytes of it, which is the reason but not all of the tree. In the package of the test:
     /// `fn say(text: str) { let _ = dbg(text.clone()) }`, and `print: .Some(say)` here.
@@ -50,13 +58,16 @@ pub fn open<S, Msg: Storable>(
 ) -> Driver<S, Msg> needs { std.r#test.Asserts } {
     let env = native.Env {
         width: options.width, height: options.height, scale: options.scale, dark: options.dark, reduced_motion: options.reduced_motion,
-        high_contrast: options.high_contrast, rtl: options.rtl, active: true,
+        high_contrast: options.high_contrast, rtl: options.rtl, active: true, os: options.os, apple: options.apple, touch: options.touch,
+        insets: options.insets,
     }
     let app = native.Session.new<Program<S, Msg>, Msg>(Program<S, Msg> { state: move state, draw, on }, env)
     let platform = new_platform(app.scene, env)
     platform.title = options.title.clone()
-    let d = Driver<S, Msg> { app: move app, platform: move platform, settle: options.settle, command_key: options.command_key, print: options.print }
-    d.platform.pending.push(.Env(env))
+    let d = Driver<S, Msg> { app: move app, platform: move platform, settle: options.settle, print: options.print }
+    d.platform.locale = options.locale.clone()
+    d.platform.pending.push_back(.Locale(options.locale.clone()))
+    d.platform.pending.push_back(.Env(env))
     begin(mut d.platform.log, "open")
     settle(mut d) catch { f => end_test(d.print, "open: ${f.report()}") }
     move d
@@ -88,11 +99,10 @@ priv fn pump<S, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
             picks += 1
         }
         rounds += 1
-        if rounds > RESTLESS { fail failed(.Restless, "the app keeps causing itself events: $RESTLESS rounds of them at one moment") }
-        for signal in move std.mem.replace(mut d.platform.pending, []) {
-            if d.platform.quit { break }
-            hand_over(mut d, move signal)
-        }
+        if rounds > RESTLESS { fail failed(.Restless, "the app keeps causing itself events: more than $RESTLESS at one moment") }
+        // One at a time, as what one changes may take the next away.
+        let .Some(signal) = d.platform.pending.pop_front() else { break }
+        hand_over(mut d, move signal)
     }
 }
 
@@ -101,13 +111,15 @@ priv fn hand_over<S, Msg: Storable>(mut d: Driver<S, Msg>, move signal: native.S
     match signal {
         .Input(e) => note(mut d.platform.log, event_line(d.platform.screen, d.app.scene, e))
         .Env(e) => note(mut d.platform.log, "window of ${shown_number(e.width)} by ${shown_number(e.height)}${if e.dark { ", dark" } else { "" }}")
+        .Locale(tag) => note(mut d.platform.log, "the language is $tag")
         .Frame => note(mut d.platform.log, "frame")
         .Close => note(mut d.platform.log, "the window is asked to close")
         .Idle => {}
     }
     let now = d.platform.now
+    let told = match move signal { .Env(e) => native.Signal.Env(native.Env { now, ..e }), other => move other }
     let u = provide { native.Gauge.Estimate } {
-        d.app.handle(move signal, now, { p, v => { let draw = p.draw; draw(p.state, mut v) } }, { p, move msg, cx => { let on = p.on; on(mut p.state, move msg, mut cx) } })
+        d.app.handle(move told, now, { p, v => { let draw = p.draw; draw(p.state, mut v) } }, { p, move msg, cx => { let on = p.on; on(mut p.state, move msg, mut cx) } })
     }
     take_update(mut d, move u)
     if d.platform.quit { return }
@@ -121,7 +133,7 @@ priv fn hand_over<S, Msg: Storable>(mut d: Driver<S, Msg>, move signal: native.S
 priv fn take_update<S, Msg>(mut d: Driver<S, Msg>, move u: native.Update) {
     let native.Update { ops, commands, quit, .. } = move u
     if quit { note(mut d.platform.log, "quit"); d.platform.quit = true; return }
-    if ops.len() > 0 { refresh(mut d.platform, d.app.scene) }
+    if ops.len() > 0 { refresh(mut d.platform, d.app.scene, ops) }
     carry_out(mut d.platform, d.app.scene, move commands)
 }
 
@@ -146,8 +158,8 @@ priv fn next_due<S, Msg>(d: Driver<S, Msg>) -> Option<f64> {
 priv fn step_to<S, Msg: Storable>(mut d: Driver<S, Msg>, t: f64) fails { Failure } {
     d.platform.now = t
     glide(mut d.platform, d.app.scene)
-    if d.platform.frame_at is .Some(f) && f <= t { d.platform.frame_at = .None; d.platform.pending.push(.Frame) }
-    else { d.platform.pending.push(.Idle) }
+    if d.platform.frame_at is .Some(f) && f <= t { d.platform.frame_at = .None; d.platform.pending.push_back(.Frame) }
+    else { d.platform.pending.push_back(.Idle) }
     pump(mut d)?
 }
 

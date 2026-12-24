@@ -16,10 +16,16 @@ priv struct Platform {
     screen: Screen
     offsets: Map<u64, layout.Point>
     glides: Vec<Glide> = []
+    /// The user's language.
+    locale: str = "en"
     /// The focused node, or `0`.
     focused: u64 = 0
     /// The last thing the user touched was the keyboard, so a focus ring is drawn.
     by_key: bool = true
+    /// And it was Tab, which selects what is in the field it leads to.
+    by_tab: bool = false
+    /// The node that the space bar holds down, or `0`.
+    spaced: u64 = 0
     /// Where the pointer is, or `.None` while it is outside the window.
     pointer: Option<layout.Point> = .None
     held: Option<Held> = .None
@@ -37,7 +43,8 @@ priv struct Platform {
     quit: bool = false
     /// When the frame the app asked for comes.
     frame_at: Option<f64> = .None
-    pending: Vec<native.Signal> = []
+    /// What the app has not heard yet.
+    pending: std.VecDeque<native.Signal>
     log: Log = Log {}
 }
 
@@ -58,10 +65,10 @@ priv struct Holding { text: str, caret: Caret }
 
 priv fn new_platform(scene: native.Scene, env: native.Env) -> Platform {
     let offsets: Map<u64, layout.Point> = Map.new()
-    Platform { env, screen: screen_of(scene, offsets), offsets: move offsets, fields: Map.new() }
+    Platform { env, screen: screen_of(scene, offsets), offsets: move offsets, fields: Map.new(), pending: std.VecDeque.new() }
 }
 
-priv fn tell(mut p: Platform, id: u64, move input: native.Input) { p.pending.push(.Input(native.Event { id, input: move input })) }
+priv fn tell(mut p: Platform, id: u64, move input: native.Input) { p.pending.push_back(.Input(native.Event { id, input: move input })) }
 
 priv fn index_of(scene: native.Scene, id: u64) -> Option<u64> { if id == 0 { .None } else { scene.find(id) } }
 
@@ -71,9 +78,37 @@ priv fn wants(scene: native.Scene, id: u64, what: u32) -> bool {
 
 // ---- after an update ----
 
-/// Takes over what an update changed. A view that is gone or no longer takes input loses the focus,
-/// and content that got shorter scrolls back to its end.
-priv fn refresh(mut p: Platform, scene: native.Scene) {
+/// Forgets what was true of views that are gone. One that was made anew has nothing of the one that had
+/// its id before, and nobody hears any more what happened to that.
+priv fn forget_gone(mut p: Platform, scene: native.Scene, ops: Vec<native.Op>) {
+    let fresh: Set<u64> = Set.new()
+    for o in ops { if o is .Create { at, .. } { let _ = fresh.insert(scene.nodes[at].id) } }
+    for _ in 0..p.pending.len() {
+        let .Some(s) = p.pending.pop_front() else { break }
+        let late = match s { .Input(e) => fresh.contains(e.id) || index_of(scene, e.id).is_none(), _ => false }
+        if !late { p.pending.push_back(move s) }
+    }
+    p.hovered = [id for id in p.hovered if !fresh.contains(id) && index_of(scene, id).is_some()]
+    for id in p.offsets.keys() { if fresh.contains(id) { let _ = p.offsets.remove(id) } }
+    for id in p.fields.keys() { if fresh.contains(id) { let _ = p.fields.remove(id) } }
+    p.glides = [g for g in p.glides if !fresh.contains(g.id) && index_of(scene, g.id).is_some()]
+    let was = [p.focused, p.spaced, p.dragging]
+    let now = [if fresh.contains(id) || index_of(scene, id).is_none() { 0 } else { id } for id in was]
+    p.focused = now[0]
+    p.spaced = now[1]
+    p.dragging = now[2]
+    if p.held is .Some(h) {
+        let still = h
+        if fresh.contains(h.pressed) || index_of(scene, h.pressed).is_none() { still.pressed = 0 }
+        if fresh.contains(h.grabbed) || index_of(scene, h.grabbed).is_none() { still.grabbed = 0 }
+        p.held = .Some(still)
+    }
+}
+
+/// Takes over what an update changed. A view that no longer takes input loses the focus, and content
+/// that got shorter scrolls back to its end.
+priv fn refresh(mut p: Platform, scene: native.Scene, ops: Vec<native.Op>) {
+    forget_gone(mut p, scene, ops)
     p.screen = screen_of(scene, p.offsets)
     let clamped = false
     for id in p.offsets.keys() {
@@ -88,7 +123,6 @@ priv fn refresh(mut p: Platform, scene: native.Scene) {
         }
     }
     if clamped { p.screen = screen_of(scene, p.offsets) }
-    p.glides = [g for g in p.glides if index_of(scene, g.id).is_some()]
 
     for id in p.fields.keys() {
         let next: Option<str> = match index_of(scene, id) {
@@ -103,19 +137,7 @@ priv fn refresh(mut p: Platform, scene: native.Scene) {
         }
     }
 
-    if p.focused != 0 {
-        match index_of(scene, p.focused) {
-            .None => p.focused = 0
-            .Some(i) => if !can_focus(p.screen, scene, i) { set_focus(mut p, scene, 0) }
-        }
-    }
-    if p.held is .Some(h) {
-        let still = h
-        if index_of(scene, h.pressed).is_none() { still.pressed = 0 }
-        if index_of(scene, h.grabbed).is_none() { still.grabbed = 0 }
-        p.held = .Some(still)
-    }
-    if p.dragging != 0 && index_of(scene, p.dragging).is_none() { p.dragging = 0 }
+    if index_of(scene, p.focused) is .Some(i) && !can_focus(p.screen, scene, i) { set_focus(mut p, scene, 0) }
 }
 
 /// Does what the app asked for, in its order.
@@ -138,7 +160,7 @@ priv fn carry_out(mut p: Platform, scene: native.Scene, move commands: Vec<nativ
                 .Some(i) => {
                     note(mut p.log, "scroll ${path_of(p.screen, scene.nodes, i)} to ${shown_point(to)}")
                     p.glides = [g for g in p.glides if g.id != id]
-                    if smooth { p.glides.push(Glide { id, from: p.offsets.get(id) ?? layout.Point {}, to, since: p.now }) }
+                    if smooth && !p.env.reduced_motion { p.glides.push(Glide { id, from: p.offsets.get(id) ?? layout.Point {}, to, since: p.now }) }
                     else { let _ = scroll_node(mut p, scene, i, to) }
                 }
                 .None => note(mut p.log, "scroll view:$id, which is not there")
@@ -159,7 +181,7 @@ priv fn carry_out(mut p: Platform, scene: native.Scene, move commands: Vec<nativ
                 note(mut p.log, "resize to ${shown_number(width)} by ${shown_number(height)}")
                 p.env.width = width
                 p.env.height = height
-                p.pending.push(.Env(p.env))
+                p.pending.push_back(.Env(p.env))
             }
             .Minimize => { note(mut p.log, "minimize"); p.minimized = true }
             .Maximize => { note(mut p.log, "maximize"); p.maximized = !p.maximized }
@@ -181,58 +203,46 @@ priv fn can_focus(s: Screen, scene: native.Scene, i: u64) -> bool {
     n.content is .Field(_) || is_interactive(n) || (n.kind != .Control && n.wants & native.FOCUSABLE != 0)
 }
 
-/// Moves the focus to the node `id`, or away from all of them for `0`. A single line is selected as a
-/// whole, as platforms do.
+/// Moves the focus to the node `id`, or away from all of them for `0`. Tab selects a single line as a
+/// whole. Otherwise the cursor stays where it was in the field, and starts at the end.
 priv fn set_focus(mut p: Platform, scene: native.Scene, id: u64) {
     if p.focused == id { return }
     let was = p.focused
     p.focused = id
-    if wants(scene, was, native.WANTS_FOCUS) { tell(mut p, was, .Focus { on: false, visible: p.by_key }) }
-    if wants(scene, id, native.WANTS_FOCUS) { tell(mut p, id, .Focus { on: true, visible: p.by_key }) }
+    if p.spaced != 0 && p.spaced == was {
+        p.spaced = 0
+        if wants(scene, was, native.WANTS_ACTIVE) { tell(mut p, was, .Active(false)) }
+    }
+    if wants(scene, was, native.WANTS_FOCUS) { tell(mut p, was, .Focus { on: false, visible: false }) }
+    let field = false
     if index_of(scene, id) is .Some(i) && scene.nodes[i].content is .Field(f) {
+        field = true
         let end = f.text.len()
-        if !f.multiline { p.fields.insert(id, Holding { text: f.text.clone(), caret: Caret { at: end, anchor: 0 } }) }
+        if p.by_tab && !f.multiline { p.fields.insert(id, Holding { text: f.text.clone(), caret: Caret { at: end, anchor: 0 } }) }
         else if !p.fields.contains(id) { p.fields.insert(id, Holding { text: f.text.clone(), caret: caret_at(end) }) }
     }
+    // A field always shows where one types.
+    if wants(scene, id, native.WANTS_FOCUS) { tell(mut p, id, .Focus { on: true, visible: p.by_key || field }) }
 }
 
-/// The nodes Tab goes through, in its order: the page, then each overlay.
-priv fn tab_stops(p: Platform, scene: native.Scene) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for t in p.screen.tops { collect_stops(p.screen, scene, t, mut out) }
-    move out
-}
-
-priv fn collect_stops(s: Screen, scene: native.Scene, i: u64, mut out: Vec<u64>) {
-    let n = scene.nodes[i]
-    if can_focus(s, scene, i) && (n.content is .Field(_) || n.kind == .Control || n.wants & native.TAB_STOP != 0) { out.push(i) }
-    for k in s.kids[i] { collect_stops(s, scene, k, mut out) }
-}
-
-/// Tab, or Shift and Tab. An open overlay that has the focus keeps it.
+/// Tab, or Shift and Tab: to the next stop in the order the views were declared, and around.
 priv fn move_focus(mut p: Platform, scene: native.Scene, back: bool) {
-    let stops = tab_stops(p, scene)
-    let from = index_of(scene, p.focused)
-    if from is .Some(f) && p.screen.top[f] != 0 {
-        let top = p.screen.top[f]
-        stops = [i for i in stops if p.screen.top[i] == top]
+    let stops: Vec<u64> = []
+    for i in 0..scene.nodes.len() {
+        let n = scene.nodes[i]
+        if can_focus(p.screen, scene, i) && (n.content is .Field(_) || n.kind == .Control || n.wants & native.TAB_STOP != 0) { stops.push(i) }
     }
     if stops.len() == 0 { return }
-    let next = if back { stops.len() - 1 } else { 0 }
-    if from is .Some(f) {
-        let at = stops.index_of(f) catch { NotFound { .. } => NONE }
-        if at != NONE { next = if back { (at + stops.len() - 1) % stops.len() } else { (at + 1) % stops.len() } }
-        else {
-            // The focus is on something Tab passes over: go on from there.
-            for k in 0..stops.len() {
-                if back { if stops[stops.len() - 1 - k] < f { next = stops.len() - 1 - k; break } }
-                else if stops[k] > f { next = k; break }
-            }
+    let to = if back { stops[stops.len() - 1] } else { stops[0] }
+    if index_of(scene, p.focused) is .Some(from) {
+        // The focus may be on something Tab passes over.
+        for i in stops {
+            if back { if i < from { to = i } }
+            else if i > from { to = i; break }
         }
     }
-    let i = stops[next]
-    set_focus(mut p, scene, scene.nodes[i].id)
-    reveal(mut p, scene, i)
+    set_focus(mut p, scene, scene.nodes[to].id)
+    reveal(mut p, scene, to)
 }
 
 // ---- scrolling ----
@@ -261,9 +271,7 @@ priv fn reveal(mut p: Platform, scene: native.Scene, i: u64) {
         if a.content is .Scroll(_) {
             let port = port_of(a)
             let off = p.offsets.get(a.id) ?? layout.Point {}
-            let to = off
-            if x < off.x + port.x { to.x = x - port.x } else if x + n.frame.w > off.x + port.x + port.w { to.x = x + n.frame.w - port.w - port.x }
-            if y < off.y + port.y { to.y = y - port.y } else if y + n.frame.h > off.y + port.y + port.h { to.y = y + n.frame.h - port.h - port.y }
+            let to = layout.Point { x: shown_at(off.x, port.w, x - port.x, n.frame.w), y: shown_at(off.y, port.h, y - port.y, n.frame.h) }
             let _ = scroll_node(mut p, scene, at, to)
             let now = p.offsets.get(a.id) ?? layout.Point {}
             x -= now.x
@@ -273,6 +281,14 @@ priv fn reveal(mut p: Platform, scene: native.Scene, i: u64) {
         y += a.frame.y
         at = p.screen.parent[at]
     }
+}
+
+/// Where to scroll so that `at` to `at + size` shows, moving as little as possible. Of what is larger
+/// than the `page` the nearer end shows.
+priv fn shown_at(scroll: f64, page: f64, at: f64, size: f64) -> f64 {
+    let end = at + size
+    if at >= scroll && end <= scroll + page || at <= scroll && end >= scroll + page { return scroll }
+    if (at < scroll) == (size <= page) { at } else { end - page }
 }
 
 /// Moves the smooth scrolls on to the present time.
@@ -306,11 +322,11 @@ priv fn is_over(s: Screen, scene: native.Scene, i: u64, at: layout.Point) -> boo
 }
 
 /// Tells the nodes the pointer left and the ones it is in now. While a button is down it belongs to
-/// whatever took it, so nothing else changes. Says whether anything did.
+/// whatever took it, so nothing else changes, and a finger is in nothing. Says whether anything did.
 priv fn rehover(mut p: Platform, scene: native.Scene) -> bool {
     if p.held is .Some(_) { return false }
     let now: Vec<u64> = []
-    if p.pointer is .Some(at) {
+    if p.pointer is .Some(at) && !p.env.touch {
         for i in outwards(p.screen, hit(p.screen, scene.nodes, at)) {
             if scene.nodes[i].wants & native.WANTS_HOVER != 0 { now.push(scene.nodes[i].id) }
         }
@@ -341,7 +357,7 @@ priv fn point_to(mut p: Platform, scene: native.Scene, at: Option<layout.Point>,
             if index_of(scene, h.pressed) is .Some(i) { slide_to(mut p, scene, i, to) }
         }
         .None => for i in outwards(p.screen, hit(p.screen, scene.nodes, to)) {
-            if scene.nodes[i].wants & native.WANTS_POINTER != 0 { tell(mut p, scene.nodes[i].id, point_event(p, i, to, .Hover, 0, mods, 1)) }
+            if !p.env.touch && scene.nodes[i].wants & native.WANTS_POINTER != 0 { tell(mut p, scene.nodes[i].id, point_event(p, i, to, .Hover, 0, mods, 1)) }
         }
     }
 }
@@ -361,32 +377,42 @@ priv fn slide(mut p: Platform, id: u64, c: native.Control, to: f64) {
     if x != c.value { tell(mut p, id, .Number(x)) }
 }
 
-/// The overlays a press at the node `i` closes instead of reaching it, the one in front first.
+/// The overlays a press at the node `i` closes, the one in front first. A press on a notice is not one
+/// beside what is open.
 priv fn in_front_of(s: Screen, scene: native.Scene, i: u64) -> Vec<u64> {
-    let layer = scene.nodes[s.top[i]].layer
+    let top = if i == NONE { NONE } else { s.top[i] }
+    let layer: u32 = if top == NONE { 0 } else { scene.nodes[top].layer }
+    if layer > 0 && scene.nodes[top].wants & native.PASSIVE != 0 { return [] }
     let out: Vec<u64> = []
     for k in 0..s.tops.len() {
         let t = s.tops[s.tops.len() - 1 - k]
-        if t != s.top[i] && scene.nodes[t].layer > layer { out.push(t) }
+        if t != top && scene.nodes[t].layer > layer && scene.nodes[t].wants & native.PASSIVE == 0 { out.push(t) }
     }
     move out
+}
+
+/// The first of these overlays that keeps the press which closes it to itself, or `NONE`.
+priv fn swallower(scene: native.Scene, front: Vec<u64>) -> u64 {
+    for t in front { if scene.nodes[t].wants & native.PRESS_THROUGH == 0 { return t } }
+    NONE
 }
 
 /// Presses a mouse button where the pointer is.
 priv fn press_down(mut p: Platform, scene: native.Scene, button: u32, mods: u32, clicks: u32) {
     let .Some(at) = p.pointer else { return }
     p.by_key = false
+    p.by_tab = false
     p.held = .Some(Held { button, clicks })
-    let i = hit(p.screen, scene.nodes, at)
+    let i = hit(p.screen, scene.nodes, at, true)
     let front = in_front_of(p.screen, scene, i)
-    if front.len() > 0 {
-        for t in front { tell(mut p, scene.nodes[t].id, .Dismiss) }
-        return
-    }
+    for t in front { tell(mut p, scene.nodes[t].id, .Dismiss { outside: true, on: if i == NONE { 0 } else { scene.nodes[i].id } }) }
+    if swallower(scene, front) != NONE || i == NONE || p.screen.disabled[i] { return }
     let focused = false
     for k in outwards(p.screen, i) {
         let n = scene.nodes[k]
         if button == 2 {
+            // The menu of a field is the platform's own.
+            if n.content is .Field(_) { return }
             if n.wants & native.WANTS_CONTEXT != 0 { tell(mut p, n.id, .Context(inside_of(p.screen, k, at))); return }
             continue
         }
@@ -405,8 +431,8 @@ priv fn press_down(mut p: Platform, scene: native.Scene, button: u32, mods: u32,
         let presses = n.wants & native.WANTS_PRESS != 0
         let points = n.wants & native.WANTS_POINTER != 0
         if points { tell(mut p, n.id, point_event(p, k, at, .Down, button, mods, clicks)) }
-        // The innermost view that takes the focus gets it.
-        if !focused && can_focus(p.screen, scene, k) { focused = true; set_focus(mut p, scene, n.id) }
+        // The innermost view that takes the focus gets it, but a finger only presses.
+        if !focused && can_focus(p.screen, scene, k) && !(p.env.touch && presses) { focused = true; set_focus(mut p, scene, n.id) }
         if presses && n.wants & native.WANTS_ACTIVE != 0 { tell(mut p, n.id, .Active(true)) }
         if presses || points {
             p.held = .Some(Held { button, clicks, pressed: if presses { n.id } else { 0 }, grabbed: if points { n.id } else { 0 } })
@@ -420,6 +446,7 @@ priv fn press_up(mut p: Platform, scene: native.Scene, mods: u32) {
     let .Some(h) = p.held else { return }
     let .Some(at) = p.pointer else { return }
     p.held = .None
+    if p.env.touch { p.pointer = .None }
     if index_of(scene, h.grabbed) is .Some(i) { tell(mut p, h.grabbed, point_event(p, i, at, .Up, h.button, mods, 1)) }
     let .Some(i) = index_of(scene, h.pressed) else { return }
     let n = scene.nodes[i]
@@ -430,6 +457,21 @@ priv fn press_up(mut p: Platform, scene: native.Scene, mods: u32) {
             if n.wants & native.WANTS_ACTIVE != 0 { tell(mut p, n.id, .Active(false)) }
             if inside && n.wants & native.WANTS_PRESS != 0 { tell(mut p, n.id, .Press { mods, clicks: h.clicks }) }
         }
+    }
+}
+
+/// Ends what the pointer and the space bar hold down, without a press.
+priv fn let_go(mut p: Platform, scene: native.Scene) {
+    let at = p.pointer
+    if p.held is .Some(h) {
+        p.held = .None
+        if p.env.touch { p.pointer = .None }
+        if wants(scene, h.pressed, native.WANTS_ACTIVE) { tell(mut p, h.pressed, .Active(false)) }
+        if index_of(scene, h.grabbed) is .Some(i) && at is .Some(point) { tell(mut p, h.grabbed, point_event(p, i, point, .Cancel, h.button, 0, 1)) }
+    }
+    if p.spaced != 0 {
+        if wants(scene, p.spaced, native.WANTS_ACTIVE) { tell(mut p, p.spaced, .Active(false)) }
+        p.spaced = 0
     }
 }
 

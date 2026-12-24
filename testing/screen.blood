@@ -79,6 +79,8 @@ priv struct Screen {
     parent: Vec<u64>
     /// The node it was declared in.
     owner: Vec<u64>
+    /// Where what was declared in it ends: nodes are in pre-order.
+    end: Vec<u64>
     /// The page (`0`) or the overlay it is in.
     top: Vec<u64>
     /// What each node holds, from back to front.
@@ -138,7 +140,7 @@ priv fn screen_of(scene: native.Scene, offsets: Map<u64, layout.Point>) -> Scree
     let window = layout.Rect { w: scene.mem.env.width, h: scene.mem.env.height }
     let index: Map<u64, u64> = Map.new()
     let s = Screen {
-        parent: [], owner: [], top: [], kids: [[] for _ in 0..n], tops: [], at: [], drawn: [], visible: [], shown: [],
+        parent: [], owner: [], end: [i + 1 for i in 0..n], top: [], kids: [[] for _ in 0..n], tops: [], at: [], drawn: [], visible: [], shown: [],
         hidden: [], disabled: [], silent: [], order: [],
     }
     // What is left of the window inside each node, now and wherever it can be scrolled to.
@@ -190,6 +192,11 @@ priv fn screen_of(scene: native.Scene, offsets: Map<u64, layout.Point>) -> Scree
             reach.push(wide)
         }
     }
+    for k in 0..n {
+        let i = n - 1 - k
+        let around = s.owner[i]
+        if around != NONE { s.end[around] = std.num.max(s.end[around], s.end[i]) }
+    }
     for i in 0..n { sort_by_z(mut s.kids[i], nodes) }
     sort_by_z(mut s.tops, nodes)
     for k in 0..s.tops.len() {
@@ -199,27 +206,41 @@ priv fn screen_of(scene: native.Scene, offsets: Map<u64, layout.Point>) -> Scree
     move s
 }
 
-/// The overlay in front, or `.None` while there is none.
-priv fn front_overlay(s: Screen) -> Option<u64> {
-    if s.tops.len() < 2 { return .None }
-    let last = s.tops[s.tops.len() - 1]
-    if last == 0 { .None } else { .Some(last) }
+/// The overlay in front, or `.None` while there is none. Tooltips and notices do not count.
+priv fn front_overlay(s: Screen, nodes: Vec<native.Node>) -> Option<u64> {
+    for k in 0..s.tops.len() {
+        let t = s.tops[s.tops.len() - 1 - k]
+        if nodes[t].layer > 0 && nodes[t].wants & native.PASSIVE == 0 { return .Some(t) }
+    }
+    .None
+}
+
+/// The modal overlay in front, or `.None`. Nothing behind it can be used.
+priv fn open_modal(s: Screen, nodes: Vec<native.Node>) -> Option<u64> {
+    for k in 0..s.tops.len() {
+        let t = s.tops[s.tops.len() - 1 - k]
+        if nodes[t].wants & native.MODAL != 0 { return .Some(t) }
+    }
+    .None
 }
 
 // ---- what a pointer reaches ----
 
-/// The node in front at `p`, a point of the window. Outside every other one it is the window's own.
-/// Disabled views let the pointer through to what is behind or around them, unless `off` is set.
+/// The node in front at `p`, a point of the window. `NONE` outside the window and beside a modal
+/// overlay. Disabled views are looked past unless `off` is set: they hear neither the pointer nor the
+/// wheel nor what is dragged over them, but keep a press from what is behind or around them.
 priv fn hit(s: Screen, nodes: Vec<native.Node>, p: layout.Point, off: bool = false) -> u64 {
     for k in 0..s.tops.len() {
-        if pick(s, nodes, s.tops[s.tops.len() - 1 - k], p, off) is .Some(i) { return i }
+        let t = s.tops[s.tops.len() - 1 - k]
+        if pick(s, nodes, t, p, off) is .Some(i) { return i }
+        if nodes[t].wants & native.MODAL != 0 { return NONE }
     }
-    0
+    NONE
 }
 
 priv fn pick(s: Screen, nodes: Vec<native.Node>, i: u64, p: layout.Point, off: bool) -> Option<u64> {
     let n = nodes[i]
-    if n.look.hidden || n.look.inert || !off && s.disabled[i] { return .None }
+    if n.look.hidden || n.look.inert || n.wants & native.NO_POINTER != 0 || !off && s.disabled[i] { return .None }
     let .Some(own) = unmapped(s.at[i], p) else { return .None }
     let inside = holds(layout.Rect { w: n.frame.w, h: n.frame.h }, own)
     let cuts = n.look.clip || n.kind == .Scroll
@@ -244,14 +265,7 @@ priv fn is_within(s: Screen, i: u64, around: u64) -> bool {
 }
 
 /// Whether `i` was declared in `around`, however deep. Unlike `is_within` this goes through overlays.
-priv fn declared_in(s: Screen, i: u64, around: u64) -> bool {
-    let at = s.owner[i]
-    while at != NONE {
-        if at == around { return true }
-        at = s.owner[at]
-    }
-    false
-}
+priv fn declared_in(s: Screen, i: u64, around: u64) -> bool { i > around && i < s.end[around] }
 
 // ---- texts and names ----
 
@@ -283,8 +297,7 @@ priv fn texts_of(s: Screen, nodes: Vec<native.Node>) -> Vec<str> {
 /// The texts `i` shows and those declared in it, in order.
 priv fn texts_in(s: Screen, nodes: Vec<native.Node>, i: u64, spoken: bool) -> Vec<str> {
     let out: Vec<str> = []
-    for k in i..nodes.len() {
-        if k != i && !declared_in(s, k, i) { break }
+    for k in i..s.end[i] {
         if !s.shown[k] || (spoken && s.silent[k]) { continue }
         let t = own_text(nodes[k])
         if !t.is_empty() { out.push(move t) }
@@ -455,9 +468,17 @@ pub struct Element {
     pub checked: native.Tri
     pub selected: native.Tri
     pub expanded: native.Tri
+    /// What assistive technologies say besides its name, such as `3 of 5`.
+    pub value: str
+    /// Of a heading or a tree item.
+    pub level: u32
     /// How far it is scrolled, and how far it can be.
     pub scroll: layout.Point
     pub scroll_end: layout.Point
+    /// The colors, corners and shadows the app gave it. What the platform draws itself is not in here.
+    pub look: style.Look
+    /// The font and color of a field's text, or of where a text begins.
+    pub font: style.TextStyle
 }
 
 priv fn element_of(s: Screen, scene: native.Scene, offsets: Map<u64, layout.Point>, focused: u64, i: u64) -> Element {
@@ -472,6 +493,13 @@ priv fn element_of(s: Screen, scene: native.Scene, offsets: Map<u64, layout.Poin
         enabled: !s.disabled[i] && !(n.content is .Field(f) && f.read_only),
         focused: n.id == focused, hovered: touched.hovered, pressed: touched.pressed,
         checked: checked_of(n), selected: n.access.selected, expanded: n.access.expanded,
+        value: n.access.value.clone(), level: n.access.level,
         scroll: offsets.get(n.id) ?? layout.Point {}, scroll_end: scroll_room(n),
+        look: n.look.clone(),
+        font: match n.content {
+            .Field(f) => f.style.clone(),
+            .Text(t) => if t.spans.len() > 0 { t.spans[0].style.clone() } else { style.TextStyle {} }
+            _ => style.TextStyle {}
+        },
     }
 }

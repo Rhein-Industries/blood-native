@@ -65,6 +65,9 @@ priv fn chord_of(name: str, command: u32) -> Chord fails { Failure } {
     fail failed(.Invalid, "`$name`: there is no key `$rest`. Keys are single characters or have the names they have on the web, such as Enter, Escape, ArrowDown and F5")
 }
 
+/// The key that `mod` stands for.
+priv fn command_of(e: native.Env) -> u32 { if e.apple { native.SUPER } else { native.CTRL } }
+
 /// What `mods` is without Shift.
 priv fn plain(mods: u32) -> u32 { mods & (native.CTRL | native.ALT | native.SUPER) }
 
@@ -111,22 +114,23 @@ priv fn field_key(mut p: Platform, scene: native.Scene, i: u64, c: Chord, comman
             _ => {}
         }
     }
-    let word = mods == native.CTRL || mods == native.ALT
-    if (mods == 0 || word) && moved(h.text, h.caret, c.key, word, c.mods & native.SHIFT != 0, f.multiline) is .Some(to) {
+    if c.key == "ContextMenu" || c.key == "F10" && c.mods == native.SHIFT { return true }
+    let apple = command == native.SUPER
+    let word = mods == (if apple { native.ALT } else { native.CTRL })
+    // With Command an arrow goes all the way.
+    let far = apple && mods == native.SUPER
+    let key = match c.key { "ArrowLeft" | "ArrowUp" if far => "Home", "ArrowRight" | "ArrowDown" if far => "End", _ => c.key.clone() }
+    if (mods == 0 || word || far) && moved(h.text, h.caret, key, word || far && c.key != "ArrowLeft" && c.key != "ArrowRight", c.mods & native.SHIFT != 0, f.multiline) is .Some(to) {
         p.fields.insert(n.id, Holding { text: h.text.clone(), caret: to })
         return true
     }
+    if c.key == "Enter" && c.mods == 0 && !f.multiline { tell(mut p, n.id, .Submit); return true }
     if f.read_only { return false }
     if (mods == 0 || word) && (c.key == "Backspace" || c.key == "Delete") {
         if removed(h.text, h.caret, c.key == "Backspace", word) is .Some(e) { put(mut p, n.id, move e) }
         return true
     }
-    if mods == 0 && c.key == "Enter" {
-        if f.multiline { return type_into_focus(mut p, scene, "\n") }
-        tell(mut p, n.id, .Submit)
-        return true
-    }
-    if mods == 0 && c.key == "Tab" && c.mods == 0 && f.multiline { return type_into_focus(mut p, scene, "\t") }
+    if c.key == "Enter" && mods == 0 && f.multiline { return type_into_focus(mut p, scene, "\n") }
     false
 }
 
@@ -154,54 +158,95 @@ priv fn control_key(mut p: Platform, scene: native.Scene, i: u64, c: Chord) -> b
     true
 }
 
+priv fn is_modifier(key: str) -> bool { match key { "Shift" | "Control" | "Alt" | "Meta" | "CapsLock" => true, _ => false } }
+
 /// A key goes down: to the field or control that has the focus, to an open overlay, to the focus
-/// itself, and otherwise to the app. Says whether the platform used it, in which case the app does not
-/// hear it come up again either.
-priv fn key_down(mut p: Platform, scene: native.Scene, c: Chord, command: u32) -> bool {
-    p.by_key = true
+/// itself, and otherwise to the app. Says whether it stops there, in which case the app does not hear
+/// it come up again either. `again` is for a key that is held.
+priv fn key_down(mut p: Platform, scene: native.Scene, c: Chord, command: u32, again: bool = false) -> bool {
+    if !is_modifier(c.key) {
+        p.by_key = true
+        p.by_tab = c.key == "Tab" && plain(c.mods) == 0
+    }
     let at = index_of(scene, p.focused)
     if at is .Some(i) && (field_key(mut p, scene, i, c, command) || control_key(mut p, scene, i, c)) { return true }
-    if c.key == "Escape" && c.mods == 0 && front_overlay(p.screen) is .Some(o) { tell(mut p, scene.nodes[o].id, .Dismiss); return true }
+    if c.key == "Escape" && c.mods == 0 && front_overlay(p.screen, scene.nodes) is .Some(o) { tell(mut p, scene.nodes[o].id, .Dismiss {}); return false }
     if at is .Some(i) {
         let n = scene.nodes[i]
-        if n.kind != .Control && n.wants & native.WANTS_PRESS != 0 && c.mods == 0 && (c.key == "Enter" || c.key == " ") {
-            tell(mut p, n.id, .Press { clicks: 1 })
+        // One that asks for keys, too, gets these as keys.
+        let presses = n.kind != .Control && n.wants & (native.WANTS_PRESS | native.WANTS_KEYS) == native.WANTS_PRESS
+        if presses && plain(c.mods) == 0 && (c.key == "Enter" || c.key == " ") {
+            if again { return true }
+            if c.key == "Enter" { tell(mut p, n.id, .Press { clicks: 1 }); return true }
+            // The space bar holds it down, like the pointer.
+            p.spaced = n.id
+            if n.wants & native.WANTS_ACTIVE != 0 { tell(mut p, n.id, .Active(true)) }
             return true
         }
-        if n.wants & native.WANTS_CONTEXT != 0 && (c.key == "ContextMenu" && c.mods == 0 || c.key == "F10" && c.mods == native.SHIFT) {
-            tell(mut p, n.id, .Context(layout.Point { x: n.frame.w / 2.0, y: n.frame.h / 2.0 }))
-            return true
+        if c.key == "ContextMenu" || c.key == "F10" && c.mods == native.SHIFT {
+            for k in outwards(p.screen, i) {
+                let m = scene.nodes[k]
+                if m.wants & native.WANTS_CONTEXT == 0 || p.screen.disabled[k] { continue }
+                // At the lower corner, which leaves in sight what the menu is about.
+                tell(mut p, m.id, .Context(layout.Point { x: if p.env.rtl { m.frame.w } else { 0.0 }, y: m.frame.h }))
+                return false
+            }
         }
     }
-    tell_key(mut p, c, true)
-    if c.key == "Tab" && plain(c.mods) == 0 { move_focus(mut p, scene, c.mods & native.SHIFT != 0) }
+    tell_key(mut p, c, true, again)
+    // The app itself moves the focus while a modal overlay is open.
+    if c.key == "Tab" && plain(c.mods) == 0 && open_modal(p.screen, scene.nodes).is_none() { move_focus(mut p, scene, c.mods & native.SHIFT != 0) }
     false
 }
 
-priv fn tell_key(mut p: Platform, c: Chord, down: bool) {
-    let types = plain(c.mods) == 0 && std.text.grapheme_count(c.key) == 1
-    let to = if p.focused == 0 { native.ROOT } else { p.focused }
-    tell(mut p, to, .Key(native.Key { key: c.key.clone(), text: if types { c.key.clone() } else { "" }, mods: c.mods, down }))
+/// A key comes up. `used` is what `key_down` said about it.
+priv fn key_up(mut p: Platform, scene: native.Scene, c: Chord, used: bool) {
+    let id = p.spaced
+    if c.key != " " || id == 0 { if !used { tell_key(mut p, c, false) }; return }
+    p.spaced = 0
+    let .Some(i) = index_of(scene, id) else { return }
+    let n = scene.nodes[i]
+    if n.wants & native.WANTS_ACTIVE != 0 { tell(mut p, id, .Active(false)) }
+    if n.wants & native.WANTS_PRESS != 0 && !p.screen.disabled[i] { tell(mut p, id, .Press { clicks: 1 }) }
 }
 
-/// Presses a key and lets it go.
-priv fn strike<S, Msg: Storable>(mut d: Driver<S, Msg>, c: Chord) fails { Failure } {
-    let command = d.command_key
+priv fn tell_key(mut p: Platform, c: Chord, down: bool, repeat: bool = false) {
+    let types = plain(c.mods) == 0 && std.text.grapheme_count(c.key) == 1
+    let to = if p.focused == 0 { native.ROOT } else { p.focused }
+    tell(mut p, to, .Key(native.Key { key: c.key.clone(), text: if types { c.key.clone() } else { "" }, mods: c.mods, down, repeat }))
+}
+
+/// How long a key is held before it repeats, and what the repeats are apart, in milliseconds.
+priv const REPEAT_AFTER: f64 = 500.0
+priv const REPEAT_GAP: f64 = 32.0
+
+/// Presses a key, holds it for some repeats and lets it go.
+priv fn strike<S, Msg: Storable>(mut d: Driver<S, Msg>, c: Chord, repeats: u64 = 0) fails { Failure } {
+    let command = command_of(d.platform.env)
     if index_of(d.app.scene, d.platform.focused) is .Some(i) && d.app.scene.nodes[i].content is .Field(_)
         && plain(c.mods) == command && (c.key == "z" || c.key == "Z" || c.key == "y") {
         fail refused(d.platform, d.app.scene, .Unsupported, "undoing in a field is the platform's own business, and nothing here stands in for it", [i])
     }
     let used = key_down(mut d.platform, d.app.scene, c, command)
     pump(mut d)?
-    if !used && !d.platform.quit { tell_key(mut d.platform, c, false); pump(mut d)? }
+    for k in 0..repeats {
+        let next = d.platform.now + (if k == 0 { REPEAT_AFTER } else { REPEAT_GAP })
+        run_until(mut d, next)?
+        if d.platform.quit { return }
+        used = key_down(mut d.platform, d.app.scene, c, command, true)
+        pump(mut d)?
+    }
+    if d.platform.quit { return }
+    key_up(mut d.platform, d.app.scene, c, used)
+    pump(mut d)?
 }
 
-priv fn do_key<S, Msg: Storable>(mut d: Driver<S, Msg>, name: str, times: u64) fails { Failure } {
-    let c = chord_of(name, d.command_key)?
+priv fn do_key<S, Msg: Storable>(mut d: Driver<S, Msg>, name: str, times: u64, repeats: u64) fails { Failure } {
+    let c = chord_of(name, command_of(d.platform.env))?
     pump(mut d)?
     for _ in 0..times {
         if d.platform.quit { return }
-        strike(mut d, c)?
+        strike(mut d, c, repeats)?
     }
 }
 
@@ -219,14 +264,21 @@ priv fn do_focus<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str) fails { Failu
         fail refused(d.platform, d.app.scene, .NotFound, "`$on` takes no focus, nor does anything in it", found)
     }
     if stops.len() > 1 { fail refused(d.platform, d.app.scene, .Ambiguous, "`$on` matches ${stops.len()} views that take the focus: say which (`$on >> nth=0`)", stops) }
+    if open_modal(d.platform.screen, d.app.scene.nodes) is .Some(o) {
+        let nodes = d.app.scene.nodes
+        if nodes[d.platform.screen.top[stops[0]]].layer < nodes[o].layer {
+            fail refused(d.platform, d.app.scene, .Covered, "`$on` is behind ${called(d.platform, d.app.scene, o)}, which is modal: nothing else can be used", [stops[0], o])
+        }
+    }
     d.platform.by_key = true
+    d.platform.by_tab = false
     set_focus(mut d.platform, d.app.scene, d.app.scene.nodes[stops[0]].id)
     reveal(mut d.platform, d.app.scene, stops[0])
 }
 
 /// The node itself if it takes the focus, else the first one in it that does.
 priv fn focusable_at(p: Platform, scene: native.Scene, i: u64) -> u64 {
-    for k in i..scene.nodes.len() { if (k == i || declared_in(p.screen, k, i)) && can_focus(p.screen, scene, k) { return k } }
+    for k in i..p.screen.end[i] { if can_focus(p.screen, scene, k) { return k } }
     NONE
 }
 
@@ -239,8 +291,8 @@ priv fn field_of(p: Platform, scene: native.Scene, into: str) -> u64 fails { Fai
     if found.len() == 0 { fail not_there(p, scene, sel, "field") }
     let fields: Vec<u64> = []
     for i in found {
-        for k in i..scene.nodes.len() {
-            if (k == i || declared_in(p.screen, k, i)) && p.screen.shown[k] && scene.nodes[k].kind == .Input {
+        for k in i..p.screen.end[i] {
+            if p.screen.shown[k] && scene.nodes[k].kind == .Input {
                 if !fields.contains(k) { fields.push(k) }
                 break
             }

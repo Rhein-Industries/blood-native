@@ -368,7 +368,10 @@ static void create(BnIn *in) {
 
 static void forget(GtkWidget *w) {
     for (GtkWidget *c = gtk_widget_get_first_child(w); c; c = gtk_widget_get_next_sibling(c)) forget(c);
-    if (BN_IS_VIEW(w) && BN_VIEW(w)->id) g_hash_table_remove(views, &BN_VIEW(w)->id);
+    if (!BN_IS_VIEW(w) || !BN_VIEW(w)->id) return;
+    /* GTK keeps one that is being dragged until that is over. */
+    bn_view_goes(BN_VIEW(w));
+    g_hash_table_remove(views, &BN_VIEW(w)->id);
 }
 
 static void remove_view(BnView *v) {

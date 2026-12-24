@@ -1,0 +1,265 @@
+// Ported from nsh crates/nsh-core/src/selection.rs and crates/nsh-core/src/words.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// The words of a selection: a double click takes the word, a long press on a touch screen the token,
+/// a hostname, an address, a path or an id whole.
+///
+/// A word is a run of letters, digits, `_` and combining marks, with the apostrophes inside of it
+/// (`don't`); a run of spaces; or one other character: punctuation, an emoji, an ideograph or a kana,
+/// unless the platform's dictionary has a longer word there ([[TextPlaces]]).
+namespace markup
+
+@derive(Copy, Eq)
+enum WordKind {
+    /// Letters, digits, `_` and combining marks: a run of them is a word.
+    Word
+    /// Spaces and tabs, a run of which is a unit too.
+    Space
+    /// A unit on its own.
+    Single
+}
+
+fn word_kind(c: u32) -> WordKind {
+    if is_line_break(c) { return .Single }
+    if is_space(c) { return .Space }
+    if is_spaceless(c) { return .Single }
+    if is_alphanumeric(c) || c == '_' || is_word_mark(c) { .Word } else { .Single }
+}
+
+fn is_line_break(c: u32) -> bool { c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 }
+
+/// An apostrophe, typed or typographic: a part of the word between two letters, a quotation mark
+/// elsewhere.
+fn is_apostrophe(c: u32) -> bool { c == '\'' || c == 0x2019 }
+
+/// Marks that belong to the character before them.
+fn is_word_mark(c: u32) -> bool {
+    (c >= 0x300 && c <= 0x36f) || (c >= 0x1ab0 && c <= 0x1aff) || (c >= 0x1dc0 && c <= 0x1dff) || (c >= 0x20d0 && c <= 0x20ff) || (c >= 0xfe20 && c <= 0xfe2f) || c == 0x200d || c == 0xfe0f
+}
+
+/// Characters of scripts without spaces between words: CJK ideographs with their iteration and closing
+/// marks, and kana.
+fn is_spaceless(c: u32) -> bool {
+    if c < 0x3005 { return false }
+    c <= 0x3007 || c == 0x303b || (c >= 0x3040 && c <= 0x30ff) || (c >= 0x31f0 && c <= 0x31ff) || (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff66 && c <= 0xff9f) || (c >= 0x20000 && c <= 0x3ffff)
+}
+
+/// Variation selectors, which stay with the ideograph before them.
+priv fn is_selector(c: u32) -> bool { (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xe0100 && c <= 0xe01ef) }
+
+/// The offsets of `text` that a caret stops at: its start and end, and between two characters as a
+/// reader counts them. An accent, a joined emoji, a flag or a line break of two characters is one.
+fn caret_stops(text: str) -> Vec<u64> {
+    let stops: Vec<u64> = [0]
+    let at: u64 = 0
+    let before: u32 = 0
+    // The regional indicators, two of which are a flag, in the character so far.
+    let flags: u64 = 0
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        let regional = c >= 0x1f1e6 && c <= 0x1f1ff
+        let joins = is_word_mark(c) || before == 0x200d || is_selector(c) || (c >= 0x1f3fb && c <= 0x1f3ff) || (c >= 0xe0020 && c <= 0xe007f) || (regional && flags == 1) || (c == '\n' && before == '\r')
+        if at > 0 && !joins {
+            stops.push(at)
+            flags = 0
+        }
+        if regional { flags += 1 }
+        at += char_len(c)
+        before = c
+    }
+    if at > 0 { stops.push(at) }
+    move stops
+}
+
+/// The first of `stops` past `at`, the end when there is none.
+fn stop_after(stops: Vec<u64>, at: u64) -> Option<u64> {
+    let i = stops_to(stops, at)
+    if i < stops.len() { .Some(stops[i]) } else { .None }
+}
+
+/// The last of `stops` before `at`.
+fn stop_before(stops: Vec<u64>, at: u64) -> Option<u64> {
+    if at == 0 { return .None }
+    let i = stops_to(stops, at - 1)
+    if i > 0 { .Some(stops[i - 1]) } else { .None }
+}
+
+/// How many of `stops` are at `at` or before it.
+priv fn stops_to(stops: Vec<u64>, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = stops.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if stops[middle] <= at { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The kind of the character at the byte `at` of `text`: an apostrophe inside of a word is of the word.
+priv fn kind_at(text: str, at: u64) -> WordKind {
+    let c = std.text.scalar_at(text, at)
+    if !is_apostrophe(c) { return word_kind(c) }
+    let is_inside = char_before(text, at) is .Some(before) && word_kind(before) == .Word && char_after(text, at + char_len(c)) is .Some(after) && word_kind(after) == .Word
+    if is_inside { .Word } else { .Single }
+}
+
+/// The word at `offset` of `text`: that of the character after it, or of the one before it at the end
+/// of a line. With `tokens`, the token there when there is one. Empty on an empty line.
+fn word_range<P: TextPlaces>(places: P, text: str, offset: u64, tokens: bool) -> TextRange {
+    let at = snapped(text, offset)
+    if is_line_end(text, at) {
+        if at == 0 { return TextRange { start: at, end: at } }
+        let before = std.text.char_start_before(text, at)
+        if is_line_end(text, before) { return TextRange { start: at, end: at } }
+        at = before
+    }
+    if tokens && token_at(text, at) is .Some(range) { return range }
+    if is_spaceless(std.text.scalar_at(text, at)) && spaceless_word(places, text, at) is .Some(range) { return range }
+    let kind = kind_at(text, at)
+    let start = at
+    let end = next_char(text, at)
+    if kind != .Single {
+        while start > 0 {
+            let before = std.text.char_start_before(text, start)
+            if kind_at(text, before) != kind { break }
+            start = before
+        }
+        while end < text.len() && kind_at(text, end) == kind { end = next_char(text, end) }
+    }
+    // An emoji with a skin tone, a flag or a joined family is one, not its parts.
+    let stops = caret_stops(text)
+    let whole = stops[stops_to(stops, start) - 1]
+    TextRange { start: whole, end: stop_after(stops, end - 1) ?? end }
+}
+
+/// Whether the byte `at` of `text` is at the end of a line.
+priv fn is_line_end(text: str, at: u64) -> bool { at == text.len() || text.byte(at) == '\n' || text.byte(at) == '\r' }
+
+priv fn next_char(text: str, at: u64) -> u64 { at + char_len(std.text.scalar_at(text, at)) }
+
+/// The most characters on each side of the one asked for that the platform's dictionary gets: a word
+/// is far shorter.
+priv const REACH: u64 = 64
+
+/// The word of the platform's dictionary that has the character at `at` of `text`, which is of a
+/// script without spaces. It gets only the run of such characters around it.
+fn spaceless_word<P: TextPlaces>(places: P, text: str, at: u64) -> Option<TextRange> {
+    if at >= text.len() || !is_spaceless(std.text.scalar_at(text, at)) { return .None }
+    let start = at
+    for _ in 0..REACH {
+        if start == 0 { break }
+        let before = std.text.char_start_before(text, start)
+        if !is_in_run(std.text.scalar_at(text, before)) { break }
+        start = before
+    }
+    let end = at
+    for _ in 0..REACH + 1 {
+        if end == text.len() || !is_in_run(std.text.scalar_at(text, end)) { break }
+        end = next_char(text, end)
+    }
+    let run = cut(text, start, end)
+    let word = places.word_at(run, at - start)?
+    if word.start > at - start || word.end <= at - start || word.end > run.len() { return .None }
+    if !run.is_char_boundary(word.start) || !run.is_char_boundary(word.end) { return .None }
+    let last = word.end
+    while last < run.len() && is_selector(std.text.scalar_at(run, last)) { last = next_char(run, last) }
+    .Some(TextRange { start: start + word.start, end: start + last })
+}
+
+priv fn is_in_run(c: u32) -> bool { is_spaceless(c) || is_selector(c) }
+
+/// Punctuation that joins the words on both sides of it: the dots and hyphens of a hostname, the `/`
+/// of a path, the `://` and `%` of an address, `@`, `:`. In a `query` also `?`, `=`, `&` and `#`.
+priv fn is_joiner(b: u8, query: bool) -> bool { find_byte("-./:@~%", 0, b) < 7 || (query && is_query(b)) }
+
+priv fn is_query(b: u8) -> bool { b == '?' || b == '=' || b == '&' || b == '#' }
+
+/// Joiners that a token may start with: `/etc`, `~/a`, `./x`, `.env`, `--force`, `@name`.
+priv fn is_leading(b: u8) -> bool { find_byte("/~.-@", 0, b) < 5 }
+
+/// The token at the character at `at` of `text`: words joined by runs of joiners, after a run of
+/// leading joiners and before the last `/` of a folder. The punctuation of a query joins only after a
+/// `/`, so that `a=b` and `really?yes` are two words each. `None` for a joiner in no token and for
+/// anything that is neither a joiner nor of a word.
+priv fn token_at(text: str, at: u64) -> Option<TextRange> {
+    let whole = grow_token(text, at, true)?
+    for i in whole.start..whole.end {
+        if text.byte(i) == '/' { break }
+        if is_query(text.byte(i)) { return grow_token(text, at, false) }
+    }
+    .Some(whole)
+}
+
+priv fn is_word_at(text: str, at: u64) -> bool { at < text.len() && kind_at(text, at) == .Word }
+
+priv fn is_word_before(text: str, at: u64) -> bool { at > 0 && kind_at(text, std.text.char_start_before(text, at)) == .Word }
+
+priv fn is_joiner_at(text: str, at: u64, query: bool) -> bool { at < text.len() && is_joiner(text.byte(at), query) }
+
+priv fn grow_token(text: str, at: u64, query: bool) -> Option<TextRange> {
+    // A word of the token, to grow from.
+    let start = at
+    if !is_word_at(text, at) {
+        if !is_joiner_at(text, at, query) { return .None }
+        let end = at + 1
+        while start > 0 && is_joiner_at(text, start - 1, query) { start -= 1 }
+        while is_joiner_at(text, end, query) { end += 1 }
+        if is_word_before(text, start) && is_word_at(text, end) {
+            start = std.text.char_start_before(text, start)
+        } else if !is_word_before(text, start) && is_word_at(text, end) && is_all_leading(text, start, end) {
+            start = end
+        } else {
+            return .None
+        }
+    }
+    let end = next_char(text, start)
+    loop {
+        while is_word_at(text, end) { end = next_char(text, end) }
+        let next = end
+        while is_joiner_at(text, next, query) { next += 1 }
+        if next == end || !is_word_at(text, next) { break }
+        end = next
+    }
+    loop {
+        while is_word_before(text, start) { start = std.text.char_start_before(text, start) }
+        let next = start
+        while next > 0 && is_joiner_at(text, next - 1, query) { next -= 1 }
+        if next == start || !is_word_before(text, next) { break }
+        start = next
+    }
+    while start > 0 && is_leading(text.byte(start - 1)) { start -= 1 }
+    if byte_is(text, end, '/') { end += 1 }
+    .Some(TextRange { start, end })
+}
+
+priv fn is_all_leading(text: str, start: u64, end: u64) -> bool {
+    for i in start..end { if !is_leading(text.byte(i)) { return false } }
+    true
+}
+
+/// What `unit` selects around `at`: the character's place, its word or token, its paragraph. The word
+/// is looked for in the whole line: one that a wrap cut goes on in the texts around it.
+fn SelectionTexts.unit_at<P: TextPlaces>(t: SelectionTexts, level: TextLevel, places: P, at: TextPosition, unit: SelectionUnit) -> (TextPosition, TextPosition) {
+    if unit == .Character { return (at, at) }
+    let (first, last) = t.line_of(level, at.text)
+    if unit == .Paragraph { return (TextPosition { text: first }, t.end_of(level, last)) }
+    // At the end of a text, the character before.
+    let own = t.content(level, at.text)
+    let offset = if at.offset > 0 && at.offset == own.len() { std.text.char_start_before(own, at.offset) } else { at.offset }
+    if first == last {
+        let range = word_range(places, own, offset, unit == .Token)
+        if range.start == range.end { return (at, at) }
+        return (TextPosition { text: at.text, offset: range.start }, TextPosition { text: at.text, offset: range.end })
+    }
+    let line = ""
+    let starts: Vec<u64> = []
+    for i in first..last + 1 {
+        starts.push(line.len())
+        line.push(t.content(level, i))
+    }
+    let range = word_range(places, line, starts[at.text - first] + offset, unit == .Token)
+    if range.start == range.end { return (at, at) }
+    // The start is in the text of the first character, the end in that of the last.
+    let from = stops_to(starts, range.start) - 1
+    let to = stops_to(starts, range.end - 1) - 1
+    (TextPosition { text: first + from, offset: range.start - starts[from] }, TextPosition { text: first + to, offset: range.end - starts[to] })
+}

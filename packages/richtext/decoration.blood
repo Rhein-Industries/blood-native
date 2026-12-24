@@ -1,0 +1,203 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/state/decoration.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Decorations: how to draw parts of a document otherwise, without a change to it, as for what a
+/// search found. They move along with changes as a selection does.
+namespace richtext
+
+/// The ends where what is put in belongs to a decoration.
+@derive(Copy, Eq, Show) pub struct DecorationJoins { pub start: bool = false, pub end: bool = false }
+
+/// What a decoration does.
+@derive(Eq) pub enum DecorationKind {
+    /// Attributes, such as classes and styles, on the text and inline nodes of the range. What is
+    /// put in at its start or end is in it only when it `joins` there.
+    Inline { attrs: Attrs, joins: DecorationJoins }
+    /// Text that is not drawn. It keeps its positions.
+    Hidden
+    /// One character that is drawn as another.
+    Glyph { glyph: str }
+    /// Something of its own in the text at a position. The view knows by `key` what to draw. With a
+    /// negative `side` it goes with what is before it, else with what is after it.
+    Widget { key: str, side: i64 }
+    /// Attributes on the node that is the range.
+    Node { attrs: Attrs }
+}
+
+/// How to draw what is from `from` to `to`.
+@derive(Eq) pub struct Decoration {
+    pub from: u64
+    pub to: u64
+    pub kind: DecorationKind
+    /// Anything else, to find it by.
+    pub data: Attrs = Attrs {}
+}
+
+pub fn Decoration.inline(from: u64, to: u64, attrs: Attrs) -> Decoration {
+    Decoration { from, to, kind: .Inline { attrs: attrs.clone(), joins: DecorationJoins {} } }
+}
+
+pub fn Decoration.hidden(from: u64, to: u64) -> Decoration { Decoration { from, to, kind: .Hidden } }
+
+/// Draws the character at `pos` as `glyph`. For characters of one UTF-16 unit only.
+pub fn Decoration.glyph(pos: u64, glyph: str) -> Decoration { Decoration { from: pos, to: pos.saturating_add(1), kind: .Glyph { glyph: glyph.clone() } } }
+
+pub fn Decoration.widget(pos: u64, key: str, side: i64 = 0) -> Decoration { Decoration { from: pos, to: pos, kind: .Widget { key: key.clone(), side } } }
+
+pub fn Decoration.node(from: u64, to: u64, attrs: Attrs) -> Decoration { Decoration { from, to, kind: .Node { attrs: attrs.clone() } } }
+
+pub fn Decoration.with_data(move d: Decoration, move data: Attrs) -> Decoration {
+    d.data = move data
+    d
+}
+
+/// The same with what is put in at its start or end in it, or not. Only inline ones can have that.
+pub fn Decoration.with_joins(move d: Decoration, joins: DecorationJoins) -> Decoration {
+    if d.kind is .Inline { attrs, .. } { d.kind = .Inline { attrs: attrs.clone(), joins } }
+    d
+}
+
+/// Whether its range is one that its kind can have.
+priv fn is_range_fit(d: Decoration) -> bool {
+    match d.kind {
+        .Inline { .. } => d.from <= d.to,
+        .Hidden | .Node { .. } => d.from < d.to,
+        .Glyph { .. } => d.from < d.to && d.to - d.from == 1,
+        .Widget { .. } => d.from == d.to,
+    }
+}
+
+/// Its range after the changes of `over`. None when what it was for is gone: all of its text or, for
+/// a character, a node or a widget, what was right at it.
+pub fn Decoration.map_range<M: Mappable>(d: Decoration, over: M) -> Option<Range> {
+    let range: Range = match d.kind {
+        .Inline { joins, .. } => Range {
+            from: over.map_result(d.from, if joins.start { .Before } else { .After }).pos,
+            to: over.map_result(d.to, if joins.end { .After } else { .Before }).pos,
+        },
+        .Hidden => Range { from: over.map_result(d.from, .After).pos, to: over.map_result(d.to, .Before).pos },
+        .Widget { side, .. } => {
+            let at = over.map_result(d.from, if side < 0 { .Before } else { .After })
+            return if at.deleted { .None } else { .Some(Range { from: at.pos, to: at.pos }) }
+        }
+        .Glyph { .. } | .Node { .. } => {
+            let from = over.map_result(d.from, .After)
+            let to = over.map_result(d.to, .Before)
+            if from.deleted || to.deleted { return .None }
+            if d.kind is .Glyph { .. } && to.pos != from.pos + 1 { return .None }
+            Range { from: from.pos, to: to.pos }
+        }
+    }
+    if range.from < range.to { .Some(range) } else { .None }
+}
+
+/// Decorations in the order of where they start, and then of where they end.
+@derive(Eq) pub struct DecorationSet {
+    priv items: Vec<Decoration> = []
+    /// A tree of the furthest ends: the node `i` is over the nodes `2 * i` and `2 * i + 1`, the root
+    /// is 1, and the second half are the items.
+    priv ends: Vec<u64> = []
+}
+
+/// The decorations of a document. Ones that do not fit in it, or whose range is not one for their
+/// kind, are left out.
+pub fn DecorationSet.new(doc: Node, move items: Vec<Decoration>) -> DecorationSet {
+    let set = DecorationSet {}
+    set.add(items.filter({ d => d.to <= doc.content.size }))
+    set
+}
+
+pub fn DecorationSet.items(set: DecorationSet) -> view Vec<Decoration> { set.items }
+pub fn DecorationSet.len(set: DecorationSet) -> u64 { set.items.len() }
+pub fn DecorationSet.is_empty(set: DecorationSet) -> bool { set.items.len() == 0 }
+
+/// The decorations that touch what is from `from` to `to`.
+pub fn DecorationSet.find(set: DecorationSet, from: u64, to: u64) -> Vec<Decoration> { set.find_by(from, to, { _ => true }) }
+
+/// The decorations that touch what is from `from` to `to` and that `pick` takes.
+pub fn DecorationSet.find_by(set: DecorationSet, from: u64, to: u64, pick: |Decoration| -> bool) -> Vec<Decoration> {
+    let out: Vec<Decoration> = []
+    let last = std.slice.partition_point(set.items.view_of(), { d => d.from <= to })
+    let half = set.ends.len() / 2
+    // Down from the root, only to where one ends far enough.
+    let below: Vec<u64> = if last > 0 { [1] } else { [] }
+    while below.try_pop() is .Some(i) {
+        if set.ends[i] < from { continue }
+        let first = i
+        while first < half { first *= 2 }
+        if first - half >= last { continue }
+        if i < half {
+            below.push(i * 2 + 1)
+            below.push(i * 2)
+        } else {
+            let d: view Decoration = set.items[i - half]
+            if pick(d) { out.push(d.to_owned()) }
+        }
+    }
+    out
+}
+
+/// Moves them with the changes of `over`, in the changed document. Those for what is gone go.
+pub fn DecorationSet.map<M: Mappable>(mut set: DecorationSet, doc: Node, over: M) {
+    let kept: Vec<Decoration> = []
+    let is_changed = false
+    for d in move std.mem.take(mut set.items) {
+        let range = d.map_range(over)
+        if range is .Some(r) && r.to <= doc.content.size {
+            is_changed = is_changed || r.from != d.from || r.to != d.to
+            d.from = r.from
+            d.to = r.to
+            kept.push(move d)
+        } else {
+            is_changed = true
+        }
+    }
+    set.items = move kept
+    if is_changed { arrange(mut set) }
+}
+
+/// Adds decorations, after those with the same range. Ones whose range is not one for their kind are
+/// left out.
+pub fn DecorationSet.add(mut set: DecorationSet, move items: Vec<Decoration>) {
+    let has = set.items.len()
+    for d in move items {
+        if is_range_fit(d) { set.items.push(move d) }
+    }
+    if set.items.len() > has { arrange(mut set) }
+}
+
+/// Takes out every decoration that is equal to one of these.
+pub fn DecorationSet.remove(mut set: DecorationSet, items: Vec<Decoration>) {
+    let gone = items.clone()
+    gone.sort_by({ a, b => by_range(a, b) })
+    set.items.retain({ d => !is_among(d, gone) })
+    arrange(mut set)
+}
+
+/// Whether `d` is one of `sorted`, which are in order.
+priv fn is_among(d: Decoration, sorted: Vec<Decoration>) -> bool {
+    let i = std.slice.partition_point(sorted.view_of(), { other => by_range(other, d) == .Less })
+    while i < sorted.len() && by_range(sorted[i], d) == .Equal {
+        if sorted[i] == d { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn by_range(a: Decoration, b: Decoration) -> std.Ordering {
+    if a.from == b.from { a.to.cmp(b.to) } else { a.from.cmp(b.from) }
+}
+
+/// Puts the items in order and notes where they end.
+priv fn arrange(mut set: DecorationSet) {
+    set.items.sort_by({ a, b => by_range(a, b) })
+    let count = set.items.len()
+    let half: u64 = 1
+    while half < count { half *= 2 }
+    let ends: Vec<u64> = if count == 0 { [] } else { Vec.filled(half * 2, 0) }
+    for i in 0..count { ends[half + i] = set.items[i].to }
+    let i = if count == 0 { 1 } else { half }
+    while i > 1 {
+        i -= 1
+        ends[i] = std.num.max<u64>(ends[i * 2], ends[i * 2 + 1])
+    }
+    set.ends = ends
+}

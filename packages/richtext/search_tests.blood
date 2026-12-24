@@ -1,0 +1,124 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/search.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Tests of finding and replacing.
+namespace richtext
+
+priv fn spans(all: Vec<SearchMatch>) -> str { std.text.join(all.map({ m => "${m.from}-${m.to}" }), " ") }
+
+priv fn found_in(text: str, q: SearchQuery) -> str fails { Error } {
+    let kit = Kit.new(starter_kit())?
+    let doc = tagged(kit.schema(), text)?.doc
+    spans(q.find_all(doc, 0, doc.content.size))
+}
+
+test "what is found goes over marks but not over blocks" {
+    let text = "doc(p('he' b('llo')) p('lo'))"
+    assert found_in(text, SearchQuery { search: "hello" })? == "1-6"
+    assert found_in(text, SearchQuery { search: "ell" })? == "2-5"
+    assert found_in(text, SearchQuery { search: "lo" })? == "4-6 8-10"
+    assert found_in(text, SearchQuery { search: "olo" })? == ""
+    // Nor over another node in the text.
+    assert found_in("doc(p('ab' br 'ab'))", SearchQuery { search: "ab" })? == "1-3 4-6"
+    assert found_in("doc(p('🚀 ab'))", SearchQuery { search: "ab" })? == "4-6"
+}
+
+test "case, whole words and backslashes" {
+    let text = "doc(p('Élan élan elan a\\tb'))"
+    assert found_in(text, SearchQuery { search: "élan" })? == "1-5 6-10"
+    assert found_in(text, SearchQuery { search: "élan", case_sensitive: true })? == "6-10"
+    assert found_in(text, SearchQuery { search: "elan", whole_word: true })? == "11-15"
+    assert found_in(text, SearchQuery { search: "lan" })? == "2-5 7-10 12-15"
+    assert found_in(text, SearchQuery { search: "lan", whole_word: true })? == ""
+    // `\t` is a tab unless the query is literal.
+    assert found_in(text, SearchQuery { search: "\\t" })? == ""
+    assert found_in(text, SearchQuery { search: "\\t", literal: true })? == "17-19"
+}
+
+test "a replacement has the groups in it" {
+    let kit = Kit.new(starter_kit())?
+    let doc = tagged(kit.schema(), "doc(p('a1 b22'))")?.doc
+    let q = SearchQuery { search: r"([a-z])(\d+)", is_pattern: true, replacement: "$$2-$$1 [$$&] $$$$ $$9" }
+    let found = q.find_all(doc, 0, doc.content.size)
+    assert found.map({ m => q.replacement_for(m) }) == ["1-a [a1] $$ $$9", "22-b [b22] $$ $$9"]
+    assert !SearchQuery { search: "(", is_pattern: true }.is_valid() && SearchQuery { search: "(", is_pattern: true }.error() is .Some(_)
+    assert !SearchQuery {}.is_valid() && SearchQuery {}.error() is .None
+    let json = q.to_json()
+    assert SearchQuery.from_json(json)? == q
+    assert (try SearchQuery.from_json(std.json.Value.from_u64(1))) is .Err(_)
+}
+
+priv fn searching(text: str, q: SearchQuery) -> Editor fails { Error } {
+    let e = starter_editor(text, ["trailingNode", "typography", "link"])?
+    e.look_for(q)
+    e
+}
+
+priv fn selected_range(e: Editor) -> str { "${e.state().selection().from()}-${e.state().selection().to()}" }
+
+test "what is found follows the document" {
+    let e = searching("doc(p('<a>one two one') p('two'))", SearchQuery { search: "TWO" })?
+    assert spans(e.search.matches()) == "5-8 14-17" && e.decorations().len() == 2
+    assert e.type_text("two ")
+    assert spans(e.search.matches()) == "1-4 9-12 18-21"
+    // A range limits it and moves with its text.
+    e.look_for(SearchQuery { search: "two" }, .Some(Range { from: 1, to: 12 }))
+    assert spans(e.search.matches()) == "1-4 9-12"
+    assert e.type_text("x", .Some(Range { from: 1, to: 1 }))
+    assert e.search.range() == .Some(Range { from: 1, to: 13 }) && spans(e.search.matches()) == "2-5 10-13"
+}
+
+test "the next and the previous are selected, around the end" {
+    let e = searching("doc(p('<a>one two one') p('two'))", SearchQuery { search: "two" })?
+    let seen: Vec<str> = []
+    for direction in [Direction.Forward, Direction.Forward, Direction.Forward, Direction.Backward, Direction.Backward] {
+        assert e.find(direction)
+        seen.push(selected_range(e))
+    }
+    assert seen == ["5-8", "14-17", "5-8", "14-17", "5-8"]
+    assert !e.find(.Backward, false) && e.find(.Forward, false) && !e.find(.Forward, false)
+    e.look_for(SearchQuery { search: "(", is_pattern: true })
+    assert !e.find() && !e.replace_all_found()
+}
+
+test "the one that is selected looks different" {
+    let e = searching("doc(p('<a>ab ab'))", SearchQuery { search: "ab" })?
+    e.search.options = SearchOptions { class: "m", active_class: "a" }
+    assert e.find()
+    assert e.decorations().items().map({ d => match d.kind { .Inline { attrs, .. } => attrs.get_str("class") ?? "", _ => "" } }) == ["a", "m"]
+}
+
+test "replacing goes on to the next" {
+    let e = searching("doc(p('c<a>at cat cat'))", SearchQuery { search: "cat", replacement: "dog" })?
+    let seen: Vec<str> = []
+    for _ in 0..3 {
+        assert e.replace_found()
+        seen.push("${e.doc().text_content(e.schema())} ${selected_range(e)}")
+    }
+    assert e.replace_found(.Replacement)
+    seen.push("${e.doc().text_content(e.schema())} ${selected_range(e)}")
+    assert seen == ["cat cat cat 5-8", "cat dog cat 9-12", "cat dog dog 1-4", "dog dog dog 1-4"]
+    assert !e.replace_found(.Replacement)
+    // Not around the end.
+    let last = searching("doc(p('cat <a>cat'))", SearchQuery { search: "cat", replacement: "dog" })?
+    assert last.find(.Forward, false) && last.replace_found(.NextBelow)
+    assert last.doc().text_content(last.schema()) == "cat dog" && selected_range(last) == "5-8"
+}
+
+test "the only one is not found again while it is selected" {
+    let e = searching("doc(p('<a>one two one'))", SearchQuery { search: "two" })?
+    assert e.find() && !e.find() && !e.find(.Backward)
+}
+
+test "looking starts at the cursor" {
+    let e = searching("doc(p('a<a>aaa'))", SearchQuery { search: "aa", replacement: "<$$&>" })?
+    assert e.find() && selected_range(e) == "2-4"
+    assert e.replace_found(.Replacement)
+    assert e.doc().text_content(e.schema()) == "a<aa>a" && selected_range(e) == "2-6"
+}
+
+test "replacing all is one step to undo" {
+    let e = searching("doc(p('one two one') p('one'))", SearchQuery { search: "one", replacement: "1" })?
+    assert e.replace_all_found()
+    assert e.doc().text_between(e.schema(), 0, e.doc().content.size, "|") == "1 two 1|1" && e.search.matches().len() == 0
+    assert e.run(.Undo)
+    assert e.doc().text_between(e.schema(), 0, e.doc().content.size, "|") == "one two one|one" && e.search.matches().len() == 3
+}

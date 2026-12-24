@@ -10,6 +10,7 @@ static void on_scrolled(GtkAdjustment *a, gpointer data) {
     GtkScrolledWindow *s = GTK_SCROLLED_WINDOW(v->inner);
     /* Other children show now. */
     gtk_widget_queue_draw(GTK_WIDGET(v->holder));
+    bn_view_look_again(v->holder);
     if (v->wants & BN_WANTS_SCROLL) {
         bn_push((BnEvent){.kind = BN_EV_SCROLL, .id = v->id, .a = gtk_adjustment_get_value(gtk_scrolled_window_get_hadjustment(s)), .b = gtk_adjustment_get_value(gtk_scrolled_window_get_vadjustment(s))});
     }
@@ -19,6 +20,27 @@ static void on_scrolled(GtkAdjustment *a, gpointer data) {
 static void on_room(GtkAdjustment *a, gpointer data) {
     (void)a;
     gtk_widget_queue_draw(GTK_WIDGET(((BnView *)data)->holder));
+}
+
+/* GTK keeps a wheel that turns down from the page even over an area that only scrolls sideways. So what
+ * scrolls that area hears of its own direction alone, and of the other one while Shift swaps them. */
+static gboolean before_wheel(GtkEventControllerLegacy *c, GdkEvent *e, gpointer data) {
+    BnView *v = data;
+    if (gdk_event_get_event_type(e) != GDK_SCROLL) return FALSE;
+    gboolean swapped = (gdk_event_get_modifier_state(e) & GDK_SHIFT_MASK) != 0;
+    GListModel *all = gtk_widget_observe_controllers(gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c)));
+    for (guint i = 0; i < g_list_model_get_n_items(all); i++) {
+        GtkEventController *s = g_list_model_get_item(all, i);
+        if (GTK_IS_EVENT_CONTROLLER_SCROLL(s)) {
+            GtkEventControllerScrollFlags f = gtk_event_controller_scroll_get_flags(GTK_EVENT_CONTROLLER_SCROLL(s)) & ~GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES;
+            if (v->scroll_x || (swapped && v->scroll_y)) f |= GTK_EVENT_CONTROLLER_SCROLL_HORIZONTAL;
+            if (v->scroll_y || (swapped && v->scroll_x)) f |= GTK_EVENT_CONTROLLER_SCROLL_VERTICAL;
+            gtk_event_controller_scroll_set_flags(GTK_EVENT_CONTROLLER_SCROLL(s), f);
+        }
+        g_object_unref(s);
+    }
+    g_object_unref(all);
+    return FALSE;
 }
 
 static void release_inner(BnView *v) {
@@ -51,6 +73,10 @@ void bn_view_set_inner(BnView *v, GtkWidget *inner) {
     v->inner = inner;
     if (inner) gtk_widget_insert_before(inner, GTK_WIDGET(v), gtk_widget_get_first_child(GTK_WIDGET(v)));
     if (v->holder) {
+        GtkEventController *c = gtk_event_controller_legacy_new();
+        gtk_event_controller_set_propagation_phase(c, GTK_PHASE_CAPTURE);
+        g_signal_connect(c, "event", G_CALLBACK(before_wheel), v);
+        gtk_widget_add_controller(inner, c);
         g_signal_connect(gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(inner)), "value-changed", G_CALLBACK(on_scrolled), v);
         g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(inner)), "value-changed", G_CALLBACK(on_scrolled), v);
         g_signal_connect(gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(inner)), "changed", G_CALLBACK(on_room), v);

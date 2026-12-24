@@ -7,15 +7,33 @@ pub extern service Host {
     fn apply(bytes: [u8]) -> u32 = "bn_apply"
     fn measure(kind: u32, bytes: [u8], w: f64, h: f64, room_w: f64, mut out: [f64]) = "bn_measure"
     fn next(ms: f64) -> std.ffi.CSize = "bn_next"
+    /// `next` for the loop of an app: the system may call `turn` meanwhile, as `bn_turn` in
+    /// `host/native_host.h` says. `turn` returns whether the app wants to end.
+    fn wait(ms: f64, turn: |std.ffi.Ctx| -> u32, app: std.ffi.Ctx) -> std.ffi.CSize = "bn_wait"
     fn read(mut out: [u8]) = "bn_read"
     fn want_frame() = "bn_want_frame"
     fn now() -> f64 = "bn_now"
+    fn posted() -> std.ffi.CSize = "bn_posted"
+    fn read_post(mut out: [u8]) = "bn_read_post"
+}
+
+/// What any thread may do for the app: see `tell`.
+pub shareable extern service Bell {
+    /// Wakes the app, which then asks what is around it for posts.
     fn wake() = "bn_wake"
     /// Leaves `bytes` for the app, as if they came from `of`. The app hears of them later: see
     /// `native.View.post`.
     fn post(of: [u8], bytes: [u8]) = "bn_post"
-    fn posted() -> std.ffi.CSize = "bn_posted"
-    fn read_post(mut out: [u8]) = "bn_read_post"
+}
+
+/// Sends the app a message from any thread. `on` gets it as if a view had sent it. `false`, and the
+/// message is lost, if tens of thousands of them wait already.
+///
+/// Work that the app starts itself has better ways: see the package `work`.
+pub fn tell<Msg: Portable + Storable>(move msg: Msg) -> bool needs { Bell } {
+    let .Some(p) = native.letter(move msg) else { return false }
+    Bell.post(p.of, p.bytes)
+    true
 }
 
 /// Drives and describes the real views, for tests. `what` is a `BN_EV_*` of `host/bn_wire.h`.
@@ -32,11 +50,16 @@ pub layer Sizes: native.Gauge needs { Host } {
         Host.measure(kind, blob, w, h, room_w, mut out)
         layout.LeafSize { w: out[0], h: out[1], baseline: out[2] }
     }
+    fn fit(_nodes: Vec<native.Node>, _env: native.Env, mut _out: Vec<native.Fitted>) {}
 }
 
 /// Takes the next event, waiting up to `ms` milliseconds for one, or without end if `ms` is negative.
 pub fn next_signal(ms: f64) -> native.Signal needs { Host } {
-    let size = Host.next(ms).to_u64()
+    read_event(Host.next(ms).to_u64())
+}
+
+/// The event that `Host.next` or `Host.wait` found, given its size.
+priv fn read_event(size: u64) -> native.Signal needs { Host } {
     if size == 0 { return .Idle }
     let bytes: Vec<u8> = [0 for _ in 0..size]
     Host.read(mut bytes)
@@ -46,11 +69,11 @@ pub fn next_signal(ms: f64) -> native.Signal needs { Host } {
 /// Carries out an update on the native views.
 pub fn show(nodes: Vec<native.Node>, u: native.Update) needs { Host } {
     if u.ops.len() == 0 && u.commands.len() == 0 { return }
-    let bytes = native.encode(u.ops, nodes, u.commands)
+    let bytes = native.encode(u.ops, nodes, u.commands, u.zoom)
     let _ = Host.apply(bytes.view_of())
 }
 
-/// What code in C left for the app with `bn_post`, the oldest first.
+/// What was left for the app with `bn_post` or `tell`, the oldest first.
 pub fn next_post() -> Option<native.Post> needs { Host } {
     let size = Host.posted().to_u64()
     if size < 4 { return .None }
@@ -60,8 +83,8 @@ pub fn next_post() -> Option<native.Post> needs { Host } {
     .Some(native.Post { of: std.text.from_utf8_lossy(bytes[4..from]), bytes: std.slice.to_vec(bytes[from..size]) })
 }
 
-/// Nothing is around the window, except code in C that posts to the app. Take one that does more
-/// with `run_in`.
+/// Nothing is around the window, except other threads and code in C that post to the app. Take one that
+/// does more with `run_in`.
 pub layer Alone: native.Outside needs { Host } {
     fn opened() {}
     fn send(_post: native.Post) {}

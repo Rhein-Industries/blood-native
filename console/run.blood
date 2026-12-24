@@ -9,10 +9,9 @@ priv const ANSWER_NS: u64 = 200_000_000
 /// Asks for the text color and for images, then for something that every terminal answers.
 priv const QUESTIONS: str = "\u{1b}]10;?\u{1b}\\\u{1b}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\\u{1b}[c"
 
-/// Reports of the focus and of what is pasted, and of the mouse, which a multiplexer may have turned
-/// off while it showed another program.
-priv const MODES: str = "\u{1b}[?1004h\u{1b}[?2004h"
-priv const MOUSE_MODES: str = "\u{1b}[?1003h\u{1b}[?1006h"
+/// Bits of `terminal.Modes.on`: keys come in the form of kitty, and the mouse in pixels.
+priv const FULL_KEYS: u8 = 1
+priv const PIXELS: u8 = 2
 /// Has the wheel send arrow keys where the mouse is the terminal's own.
 priv const WHEEL_KEYS: str = "\u{1b}[?1007h"
 
@@ -32,29 +31,33 @@ priv struct Line {
 }
 
 /// Runs an app in the terminal until it quits, the user presses Ctrl+C or the terminal is gone.
-/// Returns `0`, or `2` if there is no terminal to draw on.
+/// Returns `0`, or `2` if there is no terminal to draw on, which it also says on standard error.
 ///
 /// `draw` declares the view for the state. `on` changes the state for each message. The terminal
-/// is as it was before when this returns, and also if the program is stopped or fails.
+/// is as it was before when this returns, and also if the program is stopped or fails. What was
+/// printed to standard error in the meantime, the text of a panic for one, comes after that.
 ///
 /// The package of the app needs `ffi: Ffi {}`, and its `main` looks like this:
 ///
 /// ```blood
 /// pub fn main() -> u8 {
-///     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+///     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, console.ErrorPipe } {
 ///         console.run<State, Msg>("Counter", State {}, draw, on)
 ///     }
 /// }
 /// ```
-pub fn run<S, Msg: Storable>(title: str, move state: S, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> ()) -> u8 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn run<S, Msg: Storable>(title: str, move state: S, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> ()) -> u8 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, std.sys.Process, ErrorPipe } {
     let vars = terminal_vars()
     let (depth, fixed) = depth_of(vars)
     let caps = terminal.caps_from_env()
     caps.color = depth
     let mouse = has_mouse(vars)
+    let errors = Errors.keep()
     let host = terminal.Host.open_options(terminal.HostOptions { mouse })
     if !host.is_tty() {
         let _ = terminal.Host.close(move host)
+        if errors is .Some(e) { e.show() }
+        let _ = (try std.os.Libc.write(2, "${title} needs a terminal to run in.\n")).ok()
         return 2
     }
     let size = host.size()
@@ -80,6 +83,7 @@ pub fn run<S, Msg: Storable>(title: str, move state: S, draw: (S, mut native.Vie
     loop_on(mut host, mut l, mut stage, mut app, draw, on)
     let _ = host.write("\u{1b}[23;0t")
     let _ = terminal.Host.close(move host)
+    if errors is .Some(e) { e.show() }
     0
 }
 
@@ -127,7 +131,7 @@ priv fn loop_on<S, Msg: Storable>(
             }
         }
         if !l.errands(mut host, mut stage) || over { return }
-        if stage.moving(app.scene.nodes) { stage.tick(now) }
+        if stage.moving(app.scene.nodes) { stage.tick(app.scene.nodes, now) }
         if !l.frame(mut host, mut stage, app.scene.nodes) { return }
         if app.needs_frame() { frame_at = .Some(now + FRAME_MS) }
         // Until when to wait for the user.
@@ -189,10 +193,21 @@ priv fn Line.hear(mut l: Line, mut stage: Stage, nodes: Vec<native.Node>, e: ter
     calm
 }
 
+/// Asks for reports of the focus, of what is pasted, of the mouse and of keys once more, which a
+/// multiplexer may have turned off while it showed another program. How the mouse and the keys are
+/// told stays as it is, as they are read that way.
+priv fn Line.again(l: Line) -> str {
+    let out = "\u{1b}[?1004h\u{1b}[?2004h"
+    let on = l.screen.modes.on
+    if l.mouse { out.push(if (on & PIXELS) != 0 { "\u{1b}[?1003h\u{1b}[?1016h" } else { "\u{1b}[?1003h\u{1b}[?1006h" }) }
+    if (on & FULL_KEYS) != 0 { out.push("\u{1b}[=${l.screen.modes.kitty}u") }
+    out
+}
+
 /// Does what the app asked for besides drawing. Returns whether the terminal is still there.
 priv fn Line.errands(mut l: Line, mut host: terminal.Host, mut stage: Stage) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Process } {
     let ok = true
-    if l.back { l.back = false; ok = host.write(MODES) && (!l.mouse || host.write(MOUSE_MODES)) }
+    if l.back { l.back = false; ok = host.write(l.again()) }
     for e in std.mem.replace(mut stage.errands, []) {
         let out = std.bytes.Bytes.new()
         match e {

@@ -1,0 +1,52 @@
+/// Standard error while an app is on the screen. What a panic or a library prints there would land
+/// between the cells and be gone with the app's screen, so a small shell keeps it and prints it when
+/// the program has ended, however it ended.
+namespace console
+
+/// The calls that lead standard error through a pipe.
+@target(os: "linux", os: "macos")
+pub extern service ErrorPipe {
+    fn popen(command: std.ffi.CStr, mode: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "popen"
+    fn pclose(f: std.ffi.Ptr<u8>) -> i32 = "pclose"
+    fn fputs(text: std.ffi.CStr, f: std.ffi.Ptr<u8>) -> i32 = "fputs"
+    fn fileno(f: std.ffi.Ptr<u8>) -> i32 = "fileno"
+    fn isatty(fd: i32) -> i32 = "isatty"
+    fn dup2(from: i32, to: i32) -> i32 = "dup2"
+}
+
+/// The command of `fcntl` that gives a file another number, on Linux and on macOS.
+priv const F_DUPFD: i32 = 0
+/// Text that ends it if the program goes on after its app, as others may hold the pipe open.
+priv const LAST: str = "-- end of the app --\n"
+/// Prints the end of what comes when no more does. `\u{24}` is a dollar sign for the shell.
+priv const KEEPER: str = "while IFS= read -r l || [ -n \"\u{24}l\" ]; do case \u{24}l in *'-- end of the app --') l=\u{24}{l%'-- end of the app --'}; [ -z \"\u{24}l\" ] || printf '%s\\n' \"\u{24}l\"; exit;; esac; printf '%s\\n' \"\u{24}l\"; done | tail -c 100000 >&2"
+
+/// Standard error on its way to the shell that keeps it.
+@derive(Copy) struct Errors { priv keeper: std.ffi.Ptr<u8>, priv out: i32 }
+
+/// Has standard error kept if it is the terminal. A file or a pipe is left as it is.
+fn Errors.keep() -> Option<Errors> needs { ErrorPipe, std.os.Libc } {
+    if std.os.target_os() >= 2u8 || ErrorPipe.isatty(2) == 0 { return .None }
+    let out = (try std.os.Libc.fcntl(2, F_DUPFD, 3)).ok() ?? return .None
+    provide { std.mem.Arena } {
+        let command = (try std.ffi.CStr.from_str(KEEPER)).ok()
+        let mode = (try std.ffi.CStr.from_str("w")).ok()
+        if command is .Some(c) && mode is .Some(w) && ErrorPipe.popen(c, w) is .Some(keeper) {
+            // Neither is for the programs that this one starts.
+            for fd in [out, ErrorPipe.fileno(keeper)] { let _ = (try std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)).ok() }
+            let _ = ErrorPipe.dup2(ErrorPipe.fileno(keeper), 2)
+            return .Some(Errors { keeper, out })
+        }
+    }
+    std.os.close_quiet(move std.os.from_raw(out))
+    .None
+}
+
+/// Prints what was kept, and has standard error go to the terminal again.
+fn Errors.show(e: Errors) needs { ErrorPipe, std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return }
+    let _ = ErrorPipe.dup2(e.out, 2)
+    std.os.close_quiet(move std.os.from_raw(e.out))
+    provide { std.mem.Arena } { if (try std.ffi.CStr.from_str(LAST)).ok() is .Some(last) { let _ = ErrorPipe.fputs(last, e.keeper) } }
+    let _ = ErrorPipe.pclose(e.keeper)
+}

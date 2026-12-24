@@ -1,0 +1,225 @@
+/// Fields, keys and editing commands, and what is dropped or pasted, done by the made-up user of `hands.blood`.
+namespace rig
+
+priv struct Chat { log: Vec<str> = [], text: str = "", open: bool = false, look: native.Field = native.Field { text: "" }, drops: native.DropOptions = native.DropOptions {}, holds: bool = false, first: Vec<str> = ["Tab", "ctrl+k"] }
+priv enum Told { Say(str), Typed(str), Sent, Do(native.Edit), Put, Open, Keep(str) }
+
+priv fn line(what: str, g: native.Goods) -> str {
+    let files: Vec<str> = ["${f.name}${if f.too_large { "!" } else { "" }}" for f in g.files]
+    "$what ${std.text.join(files, ",")} ${std.text.join(g.links, ",")} ${g.text}"
+}
+
+impl App<Told> for Chat {
+    fn draw(s: Self, mut v: native.View<Told>) {
+        v.view("room", style.new().w(300.0)) { mut v =>
+            v.capture_keys(s.first) { move k => .Say("first ${k.key}") }
+            v.type_into("message")
+            v.field("message", native.Field { text: s.text.clone(), ..s.look.clone() }, style.new().h(40.0)) { move t => .Typed(move t) }
+            v.on_submit("message", .Sent)
+            v.on_typing("message") { move k => .Say("key $k") }
+            v.on_composing("message") { move t => .Say("composing $t") }
+            v.on_caret("message") { r => .Say("caret ${r.x.to_u64()}") }
+            v.on_paste("message", hold: s.holds, most_bytes: 100.0) { move g => .Say(line("paste", g)) }
+            v.on_selection_item("message", "quote", "Quote") { move t => .Say("quote $t") }
+            if v.caret_box(v.id_of("message")) is .Some(b) { v.text("place", "at ${b.x} ${b.y}") }
+            if v.is_composing(v.id_of("message")) { v.text("busy", "composing") }
+            v.view("paper", style.new().h(50.0)) { mut _v => () }
+            v.on_drop("paper", native.DropOptions { kinds: s.drops.kinds.clone(), text: s.drops.text, links: s.drops.links, most: s.drops.most }) { move g => .Say(line("drop", g)) }
+            if v.offered("paper") is .Some(g) { v.text("n", "${g.kinds.len()} kinds") }
+            if v.state("paper").drag_over { v.text("over", "over") }
+        }
+        v.button("elsewhere", "Elsewhere", .Say("pressed"))
+        v.button("undo", "Undo", .Do(.Undo))
+        v.button("put", "Put", .Put)
+        let id = v.open("canvas", style.new().size(50.0, 50.0), native.WANTS_TEXT | native.WANTS_KEYS | native.WANTS_FOCUS | native.FOCUSABLE)
+        if v.edit_at(id) is .Some(e) { v.send(.Say("canvas $e")) }
+        v.close()
+        let plain = v.open("plain", style.new().size(50.0, 50.0), native.WANTS_KEYS | native.WANTS_FOCUS | native.FOCUSABLE)
+        if v.key_at(plain) is .Some(k) { v.send(.Say("plain ${k.mods} ${k.key}")) }
+        v.close()
+    }
+    fn on(mut s: Self, move msg: Told, mut cx: native.Cx<Told>) {
+        match move msg {
+            .Say(t) => s.log.push(move t)
+            .Typed(t) => s.text = move t
+            .Sent => { s.log.push("sent ${s.text}"); s.text = "" }
+            .Do(e) => cx.edit(e)
+            .Put => cx.insert(["room", "message"], ":-)")
+            .Open => s.open = true
+            .Keep(t) => s.text = move t
+        }
+    }
+}
+
+priv fn chat(look: native.Field = native.Field { text: "" }) -> Rig<Chat, Told> needs { native.Gauge } { start<Chat, Told>(Chat { look: look.clone() }, native.Env { width: 400.0, height: 400.0 }) }
+priv fn said(mut r: Rig<Chat, Told>) -> Vec<str> { std.mem.take(mut r.app.state.log) }
+priv fn message() -> u64 { native.id(["room", "message"]) }
+
+test "return sends, sends and leaves, or breaks the line" {
+    provide { native.Gauge.Estimate } {
+        let one = chat()
+        one.move_focus(message())
+        one.type("hi\n")
+        assert one.app.state.text == "" && said(mut one) == ["key h", "key i", "key Enter", "sent hi"] && one.focus == .Some(message())
+        let many = chat(native.Field { text: "", multiline: true })
+        many.move_focus(message())
+        many.type("a\nb")
+        assert many.app.state.text == "a\nb"
+        let sends = chat(native.Field { text: "", multiline: true, on_return: .Send })
+        sends.move_focus(message())
+        sends.type("a\nb")
+        assert sends.app.state.text == "b" && sends.focus == .Some(message())
+        let leaves = chat(native.Field { text: "", on_return: .SendAndLeave })
+        leaves.move_focus(message())
+        leaves.type("a\n")
+        assert leaves.focus.is_none() && said(mut leaves).contains("sent a")
+    }
+}
+
+test "what is typed while no field has the focus goes to the one for it" {
+    provide { native.Gauge.Estimate } {
+        let r = chat()
+        r.type("h")
+        assert r.focus == .Some(message()) && r.app.state.text == "h"
+        r.type("i")
+        assert r.app.state.text == "hi"
+        // Not from outside of the chat, and not for a shortcut or the space bar.
+        let other = chat()
+        other.move_focus(native.id(["elsewhere"]))
+        other.type("h")
+        assert other.app.state.text == "" && other.focus == .Some(native.id(["elsewhere"]))
+        let short = chat()
+        short.key("c", native.CTRL)
+        short.type(" ")
+        assert short.app.state.text == "" && short.focus.is_none()
+        // The host knows the field, for what an input method composes.
+        assert r.asked.any({ c => c is .TypeInto(id) && id == message() })
+    }
+}
+
+test "chosen keys come before the field and everybody else" {
+    provide { native.Gauge.Estimate } {
+        let r = chat()
+        r.move_focus(message())
+        assert r.asked.any({ c => c is .TakeKeys(keys) && keys.len() == 2 && keys[0].key == "Tab" && keys[1] == native.TakenKey { key: "k", mods: native.CTRL } })
+        r.key("Tab")
+        r.key("k", native.CTRL)
+        r.key("j", native.CTRL)
+        assert said(mut r) == ["first Tab", "first k"]
+        // One that the host holds back gets an answer in any case.
+        let asked = r.asked.len()
+        r.send(message(), .Key(native.Key { key: "Tab", waits: true }))
+        r.send(message(), .Key(native.Key { key: "x", waits: true }))
+        let answers: Vec<bool> = []
+        for i in asked..r.asked.len() { if r.asked[i] is .PassKey(on) { answers.push(on) } }
+        assert answers == [false, true]
+        // Elsewhere they are nobody's.
+        let elsewhere = chat()
+        elsewhere.move_focus(native.id(["elsewhere"]))
+        elsewhere.key("Tab")
+        assert said(mut elsewhere).is_empty()
+    }
+}
+
+test "nobody but the field hears what is typed into one with a secret" {
+    provide { native.Gauge.Estimate } {
+        let r = chat(native.Field { text: "", purpose: .Password })
+        r.app.state.first = ["*"]
+        r.signal(.Frame)
+        r.move_focus(message())
+        r.type("pw")
+        assert r.app.state.text == "pw" && !said(mut r).any({ l => l.starts_with("first") })
+        // A key that writes nothing is no secret.
+        r.key("Tab")
+        assert said(mut r) == ["first Tab"]
+    }
+}
+
+test "the app types into a field, and hears of its caret and of what is composed" {
+    provide { native.Gauge.Estimate } {
+        let r = chat()
+        r.move_focus(message())
+        r.type("a")
+        r.press(["put"])
+        assert r.focus == .Some(message()) && r.app.state.text == "a:-)"
+        r.send(message(), .Caret(layout.Rect { x: 20.0, y: 5.0, h: 18.0 }))
+        assert r.has_text("at 20.0 5.0") && said(mut r).contains("caret 20")
+        r.send(message(), .Composing("かな"))
+        assert r.has_text("composing") && said(mut r) == ["composing かな"]
+        r.send(message(), .Composing(""))
+        assert !r.has_text("composing") && said(mut r) == ["composing "]
+        r.send(message(), .MenuItem { name: "quote", text: "some" })
+        r.send(message(), .MenuItem { name: "other", text: "some" })
+        assert said(mut r) == ["quote some"]
+    }
+}
+
+test "undo and its like go to a field, to an editor of the app's own, or come as its keys" {
+    provide { native.Gauge.Estimate } {
+        let r = chat()
+        r.move_focus(message())
+        let _ = r.asked.len()
+        r.press(["undo"])
+        assert r.asked[r.asked.len() - 1] is .Edit { what: .Undo, id } && id == message()
+        r.move_focus(native.id(["canvas"]))
+        r.press(["undo"])
+        assert said(mut r) == ["canvas Edit.Undo"] && !(r.asked[r.asked.len() - 1] is .Edit { what: .Undo, id: 0 })
+        r.move_focus(native.id(["plain"]))
+        r.press(["undo"])
+        assert said(mut r) == ["plain ${native.CTRL} z"]
+        let nowhere = chat()
+        nowhere.press(["undo"])
+        assert nowhere.asked[nowhere.asked.len() - 1] is .Edit { what: .Undo, id: 0 }
+    }
+}
+
+test "what is pasted comes with its files, and its text only when the app wants it so" {
+    provide { native.Gauge.Estimate } {
+        let r = chat()
+        r.move_focus(message())
+        r.paste(native.Goods { files: [native.GoodsFile { name: "a.png", kind: "image/png", too_large: true }], text: "words" })
+        assert said(mut r) == ["paste a.png!  words"] && r.app.state.text == "words"
+        r.app.state.holds = true
+        r.signal(.Frame)
+        r.paste(native.Goods { text: "more" })
+        assert said(mut r) == ["paste   more"] && r.app.state.text == "words"
+    }
+}
+
+test "something dragged over a node shows what it is, and is let go only where it is wanted" {
+    provide { native.Gauge.Estimate } {
+        let r = chat()
+        r.app.state.drops = native.DropOptions { kinds: ["image/*", ".pdf"], links: true, most: 2 }
+        r.signal(.Frame)
+        let at = r.center(["room", "paper"])
+        r.drag_over(at, native.Goods { kinds: ["image/png", "text/plain"] })
+        assert r.takes && r.has_text("2 kinds") && r.has_text("over")
+        r.drag_over(at, native.Goods { kinds: ["video/mp4"] })
+        assert !r.takes && !r.has_text("over")
+        r.drag_over(layout.Point { x: 390.0, y: 390.0 }, native.Goods {})
+        assert !r.has_text("1 kinds") && said(mut r).is_empty()
+        r.drop(at, native.Goods { files: [native.GoodsFile { name: "a.png", kind: "image/png", path: "/a.png" }, native.GoodsFile { name: "b.PDF", path: "/b.PDF" }, native.GoodsFile { name: "c.txt", path: "/c.txt", kind: "text/plain" }] })
+        assert said(mut r).is_empty()
+        r.drop(at, native.Goods { files: [native.GoodsFile { name: "a.png", kind: "image/png", path: "/a.png" }, native.GoodsFile { name: "c.txt", path: "/c.txt", kind: "text/plain" }] })
+        r.drop(at, native.Goods { links: ["https://example.com"], text: "Example" })
+        r.drop(at, native.Goods { text: "only words" })
+        assert said(mut r) == ["drop a.png  ", "drop  https://example.com "] && !r.has_text("over")
+        // The short form, as a host may send it.
+        r.send(native.id(["room", "paper"]), .Drop { what: .Files(["/x/y.PNG"]) })
+        r.send(native.id(["room", "paper"]), .Drop { what: .Files(["/x/y.zip"]) })
+        assert said(mut r) == ["drop y.PNG  "]
+    }
+}
+
+test "a key tells its side, and shortcuts work on a layout with other letters" {
+    let shift = native.Key { key: "Shift", code: "ShiftLeft" }
+    assert shift.side() == .Left && native.Key { key: "Enter", code: "NumpadEnter" }.side() == .Numpad && native.Key { key: "a", code: "KeyA" }.side() == .Any
+    provide { native.Gauge.Estimate } {
+        let r = chat()
+        r.move_focus(message())
+        r.send(message(), .Key(native.Key { key: "л", text: "л", code: "KeyK", mods: native.CTRL }))
+        assert said(mut r) == ["first k"]
+        r.send(message(), .Key(native.Key { key: "л", text: "л", code: "KeyK" }))
+        assert said(mut r).is_empty()
+    }
+}

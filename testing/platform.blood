@@ -54,6 +54,11 @@ priv struct Platform {
     used: bool = false
     /// Only steps that say how much time passes move the clock.
     paused: bool = false
+    /// What else the clipboard holds besides `clipboard`: HTML, links and files.
+    goods: native.Goods = native.Goods {}
+    /// The keys that the app has before the field with the focus, and those it has not answered yet.
+    taken: Vec<native.TakenKey> = []
+    waiting: std.VecDeque<Waiting>
     /// On Linux: the text that was selected last, which the middle button pastes.
     last_selected: str = ""
     minimized: bool = false
@@ -96,6 +101,9 @@ priv struct Platform {
 }
 
 /// A key that is held, and whether the app heard nothing of it going down.
+/// A key that the app has a look at before the field `id` gets it.
+priv struct Waiting { id: u64, key: Chord, command: u32 }
+
 priv struct KeyDown { key: str, used: bool }
 
 /// What the platform's field holds. The app's own copy may differ for a moment.
@@ -105,7 +113,7 @@ priv struct Holding { text: str, caret: Caret }
 
 priv fn new_platform(scene: native.Scene, env: native.Env) -> Platform {
     let offsets: Map<u64, layout.Point> = Map.new()
-    Platform { env, screen: screen_of(scene, offsets), offsets: move offsets, fields: Map.new(), told_pictures: Map.new(), pending: std.VecDeque.new() }
+    Platform { env, screen: screen_of(scene, offsets), offsets: move offsets, fields: Map.new(), told_pictures: Map.new(), pending: std.VecDeque.new(), waiting: std.VecDeque.new() }
 }
 
 priv fn tell(mut p: Platform, id: u64, move input: native.Input) { p.pending.push_back(.Input(native.Event { id, input: move input })) }
@@ -244,7 +252,7 @@ priv fn carry_out(mut p: Platform, scene: native.Scene, move commands: Vec<nativ
                 .None => note(mut p.log, "select in view:$id, which is not there")
             }
             .Title(t) => { note(mut p.log, "title ${quoted(t)}"); p.title = move t }
-            .Copy(t) => { note(mut p.log, "copy ${quoted(t)}"); p.clipboard = move t }
+            .Copy(t) => { note(mut p.log, "copy ${quoted(t)}"); p.clipboard = move t; p.goods = native.Goods {} }
             .OpenUrl(url) => { note(mut p.log, "open $url"); p.opened.push(move url) }
             .Resize { width, height } => {
                 note(mut p.log, "resize to ${shown_number(width)} by ${shown_number(height)}")
@@ -274,10 +282,27 @@ priv fn carry_out(mut p: Platform, scene: native.Scene, move commands: Vec<nativ
             .Paste(id) => match index_of(scene, id) {
                 .Some(i) => {
                     note(mut p.log, "read the clipboard for ${path_of(p.screen, scene.nodes, i)}")
-                    let text = p.clipboard.clone()
-                    tell(mut p, id, .Paste(move text))
+                    paste_at(mut p, scene, i)
                 }
                 .None => note(mut p.log, "read the clipboard for view:$id, which is not there")
+            }
+            .Finger { node, .. } => if node != 0 { give_finger(mut p, scene, node) }
+            .TakeDrop(yes) => note(mut p.log, if yes { "takes what is dragged" } else { "does not take what is dragged" })
+            .Insert { id, text } => { note(mut p.log, "type ${quoted(text)} where the caret is"); let _ = type_into(mut p, scene, id, text) }
+            .EndComposing(id) => if p.focused == id { note(mut p.log, "end composing"); finish_composing(mut p, scene) }
+            .Edit { what, id } => { note(mut p.log, "$what"); edit(mut p, scene, what, id) }
+            .TakeKeys(keys) => p.taken = move keys
+            .PassKey(yes) => if p.waiting.pop_front() is .Some(w) {
+                if yes && index_of(scene, w.id) is .Some(i) && !p.screen.disabled[i] { let _ = field_key(mut p, scene, i, w.key, w.command) }
+            }
+            // Input methods go by it. Letters come by `Insert`.
+            .TypeInto(_) => {}
+            .ZoomTo { id, zoom, to, .. } => match index_of(scene, id) {
+                .Some(i) => {
+                    note(mut p.log, "zoom ${path_of(p.screen, scene.nodes, i)} to ${shown_number(zoom)}, which nothing here shows")
+                    let _ = scroll_node(mut p, scene, i, to)
+                }
+                .None => note(mut p.log, "zoom view:$id, which is not there")
             }
             // Only the window of an input method goes by it.
             .TypeAt { .. } => {}
@@ -298,7 +323,7 @@ priv fn carry_out(mut p: Platform, scene: native.Scene, move commands: Vec<nativ
             .AppSettings => note(mut p.log, "open the system's settings for the app")
             .Back(wanted) => note(mut p.log, if wanted { "wants to hear of back" } else { "has no use for back" })
             // The core does these.
-            .Restart | .Exit(_) | .CloseWindow | .Stay | .Linger(_) | .TextScale(_) | .Zoom(_) => {}
+            .RevealAt { .. } | .ZoomAt { .. } | .Restart | .Exit(_) | .CloseWindow | .Stay | .Linger(_) | .TextScale(_) | .Zoom(_) => {}
         }
     }
 }
@@ -330,7 +355,54 @@ priv fn keeps_focus(s: Screen, scene: native.Scene, i: u64) -> bool { can_focus(
 priv fn end_composing(mut p: Platform, scene: native.Scene) {
     if p.composing.is_empty() { return }
     p.composing = ""
-    if wants(scene, p.focused, native.WANTS_TEXT) { let id = p.focused; tell(mut p, id, .Compose { text: "", from: 0, to: 0 }) }
+    let id = p.focused
+    if wants(scene, id, native.WANTS_TEXT) { tell(mut p, id, .Compose { text: "", from: 0, to: 0 }) }
+    if tells(scene, id, native.TELLS_COMPOSING) { tell(mut p, id, .Composing("")) }
+}
+
+/// Ends it with what it has so far in the text.
+priv fn finish_composing(mut p: Platform, scene: native.Scene) {
+    let text = p.composing.clone()
+    if text.is_empty() { return }
+    end_composing(mut p, scene)
+    let id = p.focused
+    if wants(scene, id, native.WANTS_TEXT) { tell(mut p, id, .Typed(move text)) } else { let _ = type_into(mut p, scene, id, text) }
+}
+
+/// Whether the node `id` asks to be told what a field otherwise keeps to itself: `native.TELLS_PASTE` and its like.
+priv fn tells(scene: native.Scene, id: u64, what: u32) -> bool { index_of(scene, id) is .Some(i) && scene.nodes[i].typing.tells & what != 0 }
+
+/// The finger or the mouse belongs to `node` from now on. What else was held down with it comes up without a press.
+priv fn give_finger(mut p: Platform, scene: native.Scene, node: u64) {
+    let .Some(h) = p.held else { return }
+    if h.pressed != 0 && h.pressed != node && wants(scene, h.pressed, native.WANTS_ACTIVE) { tell(mut p, h.pressed, .Active(false)) }
+    p.held = .Some(Held { button: h.button, clicks: h.clicks, grabbed: if h.grabbed != 0 { h.grabbed } else { node } })
+}
+
+/// Does what an Edit menu does, in the field `id` or to the text that is selected.
+priv fn edit(mut p: Platform, scene: native.Scene, what: native.Edit, id: u64) {
+    if index_of(scene, id) is .Some(i) && scene.nodes[i].content is .Field(_) {
+        let key = match what { .Cut => "x", .Copy => "c", .Paste => "v", .SelectAll => "a", .Undo | .Redo => return }
+        let command = command_of(p.env)
+        let _ = field_key(mut p, scene, i, Chord { key, mods: command }, command)
+        return
+    }
+    if what == .Copy { let text = marked_text(p); if !text.is_empty() { p.clipboard = move text; p.goods = native.Goods {} } }
+}
+
+/// Pastes the clipboard into the node, as its keys and its menu do.
+priv fn paste_at(mut p: Platform, scene: native.Scene, i: u64) {
+    let n = scene.nodes[i]
+    let field = n.content is .Field(_)
+    let text = p.clipboard.clone()
+    if n.typing.tells & native.TELLS_PASTE != 0 {
+        let all = p.goods.clone()
+        all.text = text.clone()
+        for f in mut all.files { if n.typing.paste_most > 0.0 && f.size > n.typing.paste_most { f.too_large = true; f.path = "" } }
+        tell(mut p, n.id, .Pasted(move all))
+        if !field || n.typing.tells & native.HOLDS_PASTE != 0 { return }
+    }
+    if field { let _ = type_into(mut p, scene, n.id, text) } else { tell(mut p, n.id, .Paste(move text)) }
 }
 
 /// Moves the focus to the node `id`, or away from all of them for `0`. Tab selects a single line as a
@@ -349,7 +421,7 @@ priv fn set_focus(mut p: Platform, scene: native.Scene, id: u64) {
     if index_of(scene, id) is .Some(i) && scene.nodes[i].content is .Field(f) {
         field = true
         let end = f.text.len()
-        if p.by_tab && !f.multiline { hold(mut p, scene, id, f.text.clone(), Caret { at: end, anchor: 0 }) }
+        if p.by_tab && !f.multiline || scene.nodes[i].typing.select_on_focus { hold(mut p, scene, id, f.text.clone(), Caret { at: end, anchor: 0 }) }
         else if !p.fields.contains(id) { hold(mut p, scene, id, f.text.clone(), caret_at(end)) }
     }
     // A field always shows where one types.
@@ -520,7 +592,7 @@ priv fn press_down(mut p: Platform, scene: native.Scene, button: u32, mods: u32,
     for t in front { tell(mut p, scene.nodes[t].id, .Dismiss { outside: true, on: if i == NONE { 0 } else { scene.nodes[i].id } }) }
     if swallower(scene, front) != NONE || i == NONE || p.screen.disabled[i] { return }
     if button != 0 && button != 2 {
-        // Hosts give these to views that follow the pointer, and to nothing else.
+        // Hosts give these to views that follow the pointer. What nobody wants of the ones at the side goes to the window.
         for k in outwards(p.screen, i) {
             let n = scene.nodes[k]
             if n.content is .Field(f) {
@@ -536,6 +608,10 @@ priv fn press_down(mut p: Platform, scene: native.Scene, button: u32, mods: u32,
             tell(mut p, n.id, point_event(p, k, at, .Down, button, mods, clicks))
             p.held = .Some(Held { button, clicks, grabbed: n.id })
             return
+        }
+        if button == BACK || button == FORWARD {
+            tell(mut p, native.ROOT, point_event(p, 0, at, .Down, button, mods, clicks))
+            p.held = .Some(Held { button, clicks, grabbed: native.ROOT })
         }
         return
     }
@@ -586,10 +662,21 @@ priv fn press_down(mut p: Platform, scene: native.Scene, button: u32, mods: u32,
             return
         }
     }
+    if button == 0 && !focused { leave_field(mut p, scene, i) }
 }
 
 /// What the user selected with the mouse is for the middle button from now on, where the system has that.
 priv fn keep_selected(mut p: Platform, text: str) { if p.env.os == .Linux && !text.is_empty() { p.last_selected = text.clone() } }
+
+/// A press on an empty place beside a field ends its editing. What can be pressed or dragged there but takes no
+/// focus leaves it on purpose.
+priv fn leave_field(mut p: Platform, scene: native.Scene, i: u64) {
+    let .Some(f) = index_of(scene, p.focused) else { return }
+    if scene.nodes[f].kind != .Input || p.screen.top[f] != p.screen.top[i] { return }
+    let uses = native.WANTS_PRESS | native.WANTS_POINTER | native.FOCUSABLE | native.WINDOW_DRAG | native.RESIZE_TOP | native.RESIZE_RIGHT | native.RESIZE_BOTTOM | native.RESIZE_LEFT
+    for k in outwards(p.screen, i) { if scene.nodes[k].wants & uses != 0 || scene.nodes[k].kind == .Control { return } }
+    set_focus(mut p, scene, 0)
+}
 
 /// Lets the mouse button go.
 priv fn press_up(mut p: Platform, scene: native.Scene, mods: u32) {

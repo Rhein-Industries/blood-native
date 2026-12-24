@@ -29,6 +29,13 @@ if [ $# -gt 0 ]; then
     exit
 fi
 "$tool" test "$work/counter"
+# The app looks at itself: its version, its folders and where a file of its own is. Its tests know nothing of that.
+"$tool" add app --app "$work/counter"
+rm "$work/counter/main_tests.blood"
+sed -i.old -e 's|^pub fn draw(.*|pub fn draw(s: State, mut v: native.View<Msg>) needs { app.About, std.sys.Env } {|' \
+    -e 's|^\( *\)v.text("hint",.*|\1let about = app.About.settings()\n\1v.text("about", "${about.version} ${(app.About.asset("asset:/pictures/ada.png") ?? "").ends_with("pictures/ada.png")} ${about.folders().is_some()}", style.new())\n\1v.image("ada", native.Image { uri: "asset:/pictures/ada.png" }, style.new().size(60.0, 60.0), "Ada")|' \
+    "$work/counter/main.blood"
+rm "$work/counter/main.blood.old"
 "$tool" check "$work/counter"
 "$tool" package "$work/counter"
 packed=$(find "$work/counter/build/package" -name app.json | head -1)

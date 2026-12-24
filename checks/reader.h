@@ -38,7 +38,7 @@ static void later(uint8_t what) {
 }
 
 static int reader_views(void) {
-    if (!bn_open((const uint8_t *)"Reader", 6, 500, 500)) return 2;
+    if (!open_it()) return 2;
     begin();
     shown(4, 0, 0, BN_KIND_VIEW, BN_ROLE_TEXT_FIELD); wants(4, BN_FOCUSABLE | BN_WANTS_TEXT); drawn_text(4, "One word\nand more", 4, 4);
     shown(5, 0, 4, BN_KIND_VIEW, BN_ROLE_CODE); said(5, BN_ROLE_CODE, 0, "Rust", "", "");

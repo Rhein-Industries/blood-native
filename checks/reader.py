@@ -66,10 +66,13 @@ def main():
     process = subprocess.Popen([sys.argv[1], "reader"], stderr=subprocess.PIPE, text=True)
     try:
         look(process)
-        check("the app is still there", process.poll() is None)
+        code = process.poll()
+        check("the app is still there", code is None, f"it ended with {code}")
     finally:
         process.kill()
         said = process.communicate()[1]
+        if failed:
+            print(said[-3000:], flush=True)
     complaints = [line for line in said.splitlines() if re.match(r"\s+(Gtk|GLib|GObject|Gdk|Pango)\b.*:", line) or "Sanitizer" in line]
     check("GTK had nothing to complain about", not complaints, "\n       ".join(complaints[:5]))
     return 1 if failed else 0

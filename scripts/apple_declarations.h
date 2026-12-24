@@ -113,7 +113,7 @@ extern NSPasteboardReadingOptionKey const NSPasteboardURLReadingFileURLsOnlyKey;
 /* ---- AppKit: what assistive tools are told ---- */
 
 #define BN_SPOKEN \
-    @property (copy) NSString *accessibilityLabel, *accessibilityHelp, *accessibilityValueDescription; \
+    @property (copy) NSString *accessibilityLabel, *accessibilityHelp, *accessibilityValueDescription, *accessibilityIdentifier; \
     @property (copy) NSAccessibilityRole accessibilityRole; \
     @property (copy) NSAccessibilitySubrole accessibilitySubrole; \
     @property (strong) id accessibilityValue, accessibilityMinValue, accessibilityMaxValue; \

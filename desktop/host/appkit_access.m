@@ -9,20 +9,22 @@
 static BOOL plain(uint8_t role) { return role == BN_ROLE_NONE; }
 static BOOL folds(BNView *v) {
     uint8_t r = v->access.role;
-    return r == BN_ROLE_BUTTON || r == BN_ROLE_LINK || r == BN_ROLE_CHECKBOX || r == BN_ROLE_SWITCH || r == BN_ROLE_RADIO || r == BN_ROLE_TAB || r == BN_ROLE_MENU_ITEM
+    if (v->access.skipped) return NO;
+    return v->access.one || r == BN_ROLE_BUTTON || r == BN_ROLE_IMAGE_BUTTON || r == BN_ROLE_KEYBOARD_KEY || r == BN_ROLE_LINK || r == BN_ROLE_CHECKBOX || r == BN_ROLE_SWITCH || r == BN_ROLE_RADIO || r == BN_ROLE_TAB || r == BN_ROLE_MENU_ITEM
         || r == BN_ROLE_MENU_ITEM_CHECKBOX || r == BN_ROLE_MENU_ITEM_RADIO || r == BN_ROLE_OPTION || r == BN_ROLE_HEADING || (plain(r) && v->wants & BN_WANTS_PRESS);
 }
 
 /* What is an element of its own wherever it is. */
-static BOOL is_control(BNView *v) { return v->edit || v->kind == BN_KIND_CONTROL || (folds(v) && v->access.role != BN_ROLE_HEADING); }
+static BOOL is_control(BNView *v) { return v->edit || v->kind == BN_KIND_CONTROL || (folds(v) && v->access.role != BN_ROLE_HEADING && !v->access.one); }
 
-/* The text in a node, in the order in which it is read. */
-static void collect_text(BNView *v, NSMutableArray *out) {
+/* The text in a node, in the order in which it is read; with `all` also that of the controls in it. */
+static void collect(BNView *v, NSMutableArray *out, BOOL all) {
     if (v.isHidden || v->access.hidden) return;
     if (v->access_label.length) { [out addObject:v->access_label]; return; }
     if (v->text) [out addObject:v->text->plain];
-    for (BNView *c in bn_children(v)) if (!is_control(c)) collect_text(c, out);
+    for (BNView *c in bn_children(v)) if (all || !is_control(c)) collect(c, out, all);
 }
+static void collect_text(BNView *v, NSMutableArray *out) { collect(v, out, v->access.one); }
 
 static NSString *name_of(BNView *v) {
     if (v->access_label.length) return v->access_label;
@@ -32,11 +34,12 @@ static NSString *name_of(BNView *v) {
     return parts.count ? [parts componentsJoinedByString:@" "] : nil;
 }
 
-/* What explains a node: its own hint, and the text of the node that describes it. */
+/* What explains a node: its own hint, more about it, and the text of the node that describes it. */
 static NSString *help_of(BNView *v) {
     BNView *by = v->access.described_by ? bn_find(v->access.described_by) : nil;
     NSMutableArray *parts = [NSMutableArray array];
     if (v->access_hint.length) [parts addObject:v->access_hint];
+    if (v->access_more.length) [parts addObject:v->access_more];
     if (by) collect_text(by, parts);
     NSString *all = [parts componentsJoinedByString:@" "];
     return all.length ? all : nil;
@@ -59,6 +62,7 @@ void bn_view_flush_access(BNView *v) {
     v->told = (label ? 1 : 0) | (help ? 2 : 0) | (value ? 4 : 0);
     to.accessibilityHidden = v->access.hidden;
     to.accessibilityRequired = v->access.required;
+    to.accessibilityIdentifier = v->access_id;
 #else
     (void)v;
 #endif
@@ -71,9 +75,13 @@ void bn_view_set_access(BNView *v, BnAccess a) {
     BOOL new_active = a.active && a.active != v->access.active;
     v->access = a;
     /* The bytes behind these are gone with the buffer. */
-    v->access.label = v->access.hint = v->access.value = (BnStr){"", 0};
+    v->access.label = v->access.hint = v->access.value = v->access.description = v->access.test_id = (BnStr){"", 0};
+    v->access.n_actions = 0;
+    v->access.actions = (BnIn){0};
     v->access_label = label;
     v->access_hint = bn_string(a.hint);
+    v->access_more = bn_string(a.description);
+    v->access_id = bn_string(a.test_id);
     v->access_value = value;
     bn_view_flush_access(v);
     if (!v->shown) return;
@@ -90,9 +98,14 @@ void bn_view_set_access(BNView *v, BnAccess a) {
 
 static NSMutableOrderedSet<BNView *> *news;
 
+/* 0 if a change in it is not read out, 1 when nothing else is said, 2 at once. */
+static int urgency(BNView *v) {
+    return v->access.live ? v->access.live : v->access.role == BN_ROLE_ALERT ? 2 : v->access.role == BN_ROLE_STATUS ? 1 : 0;
+}
+
 void bn_text_changed(BNView *v) {
     for (; v; v = bn_parent(v)) {
-        if (v->access.role != BN_ROLE_STATUS && v->access.role != BN_ROLE_ALERT) continue;
+        if (!urgency(v)) continue;
         if (!news) news = [NSMutableOrderedSet orderedSet];
         [news addObject:v];
         return;
@@ -102,11 +115,11 @@ void bn_text_changed(BNView *v) {
 /* What was there from the start is not news, but an alert is, whenever it appears. */
 void bn_read_out(uint64_t since) {
     for (BNView *v in news) {
-        if (!v.window || (v->access.role == BN_ROLE_STATUS && v->born > since)) continue;
+        if (!v.window || (v->access.role != BN_ROLE_ALERT && v->born > since)) continue;
         NSMutableArray *parts = [NSMutableArray array];
         collect_text(v, parts);
         if (![parts componentsJoinedByString:@""].length) continue;
-        NSAccessibilityPriorityLevel level = v->access.role == BN_ROLE_ALERT ? NSAccessibilityPriorityHigh : NSAccessibilityPriorityMedium;
+        NSAccessibilityPriorityLevel level = urgency(v) == 2 ? NSAccessibilityPriorityHigh : NSAccessibilityPriorityMedium;
         NSAccessibilityPostNotificationWithUserInfo(NSApp.mainWindow ?: v.window, NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey: [parts componentsJoinedByString:@" "], NSAccessibilityPriorityKey: @(level)});
     }
@@ -121,7 +134,7 @@ static Kind kind_of(BNView *v) {
     /* A button that stays down, as WebKit has it. */
     if (v->access.role == BN_ROLE_BUTTON && v->access.pressed) return (Kind){NSAccessibilityCheckBoxRole, NSAccessibilityToggleSubrole};
     switch (v->access.role) {
-    case BN_ROLE_BUTTON: return (Kind){NSAccessibilityButtonRole, nil};
+    case BN_ROLE_BUTTON: case BN_ROLE_IMAGE_BUTTON: case BN_ROLE_KEYBOARD_KEY: return (Kind){NSAccessibilityButtonRole, nil};
     case BN_ROLE_LINK: return (Kind){NSAccessibilityLinkRole, nil};
     case BN_ROLE_CHECKBOX: return (Kind){NSAccessibilityCheckBoxRole, nil};
     case BN_ROLE_SWITCH: return (Kind){NSAccessibilityCheckBoxRole, NSAccessibilitySwitchSubrole};
@@ -149,6 +162,10 @@ static Kind kind_of(BNView *v) {
     case BN_ROLE_TOOLTIP: return (Kind){NSAccessibilityHelpTagRole, nil};
     case BN_ROLE_STATUS: return (Kind){NSAccessibilityGroupRole, @"AXApplicationStatus"};
     case BN_ROLE_ALERT: return (Kind){NSAccessibilityGroupRole, @"AXApplicationAlert"};
+    case BN_ROLE_STATIC_TEXT: return (Kind){NSAccessibilityStaticTextRole, nil};
+    case BN_ROLE_SCROLL_BAR: return (Kind){NSAccessibilityScrollBarRole, nil};
+    case BN_ROLE_TIMER: return (Kind){NSAccessibilityGroupRole, @"AXApplicationTimer"};
+    case BN_ROLE_SUMMARY: case BN_ROLE_ROW_GROUP: return (Kind){NSAccessibilityGroupRole, nil};
     case BN_ROLE_TABLE: case BN_ROLE_GRID: return (Kind){NSAccessibilityTableRole, nil};
     case BN_ROLE_ROW: return (Kind){NSAccessibilityRowRole, nil};
     case BN_ROLE_CELL: case BN_ROLE_COLUMN_HEADER: case BN_ROLE_ROW_HEADER: return (Kind){NSAccessibilityCellRole, nil};
@@ -269,7 +286,7 @@ static NSArray<BNSpan *> *links_in(BNView *v) {
 
 /* Whether it is told part by part. A text with a role of its own, such as a heading, is one element
  * that has its links inside. */
-static BOOL in_parts(BNView *v) { return v->text && v->text->has_links && plain(v->access.role) && !v->access_label.length; }
+static BOOL in_parts(BNView *v) { return !v->access.one && v->text && v->text->has_links && plain(v->access.role) && !v->access_label.length; }
 
 /* Attributes that WebKit has and AppKit declares nothing for. VoiceOver knows them. */
 static id web_attribute(BNView *v, NSString *name) {
@@ -278,6 +295,10 @@ static id web_attribute(BNView *v, NSString *name) {
     if ([name isEqual:@"AXElementBusy"]) return a->busy ? @YES : nil;
     if ([name isEqual:@"AXARIAPosInSet"]) return a->position ? @(a->position) : nil;
     if ([name isEqual:@"AXARIASetSize"]) return a->count ? @(a->count) : nil;
+    static NSString *const now[] = {nil, @"true", @"page", @"step", @"location", @"date", @"time"}, *const opens[] = {nil, @"menu", @"listbox", @"tree", @"grid", @"dialog"};
+    if ([name isEqual:@"AXARIACurrent"]) return a->current < 7 ? now[a->current] : nil;
+    if ([name isEqual:@"AXHasPopup"]) return a->popup ? @YES : nil;
+    if ([name isEqual:@"AXPopupValue"]) return a->popup < 6 ? opens[a->popup] : nil;
     return nil;
 }
 
@@ -296,7 +317,8 @@ static BOOL link_under(BNView *v, NSPoint on_screen) {
 @implementation BNView (Access)
 - (BOOL)isAccessibilityElement {
     if (self == bn_stage || access.hidden || edit || kind == BN_KIND_CONTROL) return NO;
-    if (in_parts(self)) return NO;
+    if (in_parts(self) || access.skipped) return NO;
+    if (access.one) return YES;
     if (!plain(access.role) || text || wants & BN_WANTS_PRESS) return YES;
     /* A picture without a name is decoration. */
     return access_label.length > 0;
@@ -305,6 +327,7 @@ static BOOL link_under(BNView *v, NSPoint on_screen) {
 - (NSAccessibilitySubrole)accessibilitySubrole { return kind_of(self).subrole; }
 - (NSString *)accessibilityRoleDescription { Kind k = kind_of(self); return NSAccessibilityRoleDescription(k.role, k.subrole); }
 - (NSString *)accessibilityLabel { return name_of(self); }
+- (NSString *)accessibilityIdentifier { return access_id.length ? access_id : nil; }
 - (NSString *)accessibilityHelp { return help_of(self); }
 - (id)accessibilityValue {
     if (access.pressed && access.role == BN_ROLE_BUTTON) return access.pressed == 3 ? @2 : @(access.pressed == 2);
@@ -342,7 +365,7 @@ static BOOL link_under(BNView *v, NSPoint on_screen) {
 }
 - (NSArray *)accessibilityAttributeNames {
     NSMutableArray *all = [NSMutableArray arrayWithArray:[NSView instancesRespondToSelector:_cmd] ? [super accessibilityAttributeNames] : @[]];
-    for (NSString *n in @[@"AXInvalid", @"AXElementBusy", @"AXARIAPosInSet", @"AXARIASetSize"]) if (web_attribute(self, n)) [all addObject:n];
+    for (NSString *n in @[@"AXInvalid", @"AXElementBusy", @"AXARIAPosInSet", @"AXARIASetSize", @"AXARIACurrent", @"AXHasPopup", @"AXPopupValue"]) if (web_attribute(self, n)) [all addObject:n];
     return all;
 }
 - (id)accessibilityAttributeValue:(NSString *)name { return web_attribute(self, name) ?: [NSView instancesRespondToSelector:_cmd] ? [super accessibilityAttributeValue:name] : nil; }
@@ -375,7 +398,7 @@ static BOOL link_under(BNView *v, NSPoint on_screen) {
 }
 - (NSArray *)accessibilityChildren {
     if (self == bn_stage) return elements(in_reach());
-    if (access.hidden) return @[];
+    if (access.hidden || access.one) return @[];
     if (in_parts(self)) return spans_in(self);
     if (!folds(self) || !self.isAccessibilityElement) return [super accessibilityChildren];
     NSMutableArray *out = [NSMutableArray array];
@@ -387,6 +410,7 @@ static BOOL link_under(BNView *v, NSPoint on_screen) {
     BNView *found = nil;
     for (BNView *v = bn_hit([self.window convertPointFromScreen:p]); v; v = bn_parent(v)) {
         if (v->access.hidden) found = nil;
+        else if (v->access.one) found = v;
         else if ((is_element(v) || in_parts(v)) && (!found || (folds(v) && !is_control(found)))) found = v;
     }
     if (!found) return bn_stage;

@@ -327,7 +327,7 @@ void bn_surroundings_changed(void) {
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
     (void)a;
     if (!bn_window) return NSTerminateNow;
-    bn_push((BnEvent){.kind = BN_EV_CLOSE});
+    bn_push((BnEvent){.kind = BN_EV_CLOSE, .code = BN_CLOSE_QUIT});
     return NSTerminateCancel;
 }
 - (void)displayOptionsChanged:(NSNotification *)n { (void)n; bn_surroundings_changed(); }
@@ -612,13 +612,14 @@ static void paste_into(BNView *v) {
     bn_say(v, (BnEvent){.kind = BN_EV_PASTE, .text = (s ?: @"").UTF8String});
 }
 
-static BOOL apply(BnIn *in) {
-    if (!bn_window || bn_u32(in) != BN_WIRE_VERSION) return NO;
-    while (!in->bad) {
-        uint8_t op = bn_u8(in);
+static BOOL apply(BnIn *all) {
+    if (!bn_window || bn_u32(all) != BN_WIRE_VERSION) return NO;
+    BnIn part, *in = &part;
+    while (!all->bad) {
+        uint8_t op = bn_next_op(all, in);
         /* Commands act on the views as the changes before them left them. */
         if (op == BN_OP_END || op >= BN_OP_FOCUS) bn_view_flush();
-        if (op == BN_OP_END) return !in->bad;
+        if (op == BN_OP_END) return !all->bad;
         /* Every operation up to the choice of a text names its node first, and so do two others. */
         BOOL about = (op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT;
         BNView *v = about ? bn_find(bn_u64(in)) : nil;
@@ -669,8 +670,9 @@ static BOOL apply(BnIn *in) {
             if (v && !in->bad) bn_type_at(v, r);
             break;
         }
-        default: in->bad = 1;
+        default: break; /* from a later version of the core */
         }
+        all->bad |= part.bad;
     }
     bn_view_flush();
     return NO;

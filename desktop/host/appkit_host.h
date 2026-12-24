@@ -109,7 +109,7 @@ typedef enum { BN_BY_LETTER, BN_BY_WORD, BN_BY_LINE_END, BN_BY_LINE, BN_BY_PARAG
     NSRect ink_all;     /* where there is something to draw */
     BOOL partly;        /* `ink` does not cover all of it */
     BnAccess access;    /* its strings are not kept: see the three below */
-    NSString *access_label, *access_hint, *access_value;
+    NSString *access_label, *access_hint, *access_value, *access_more, *access_id;
     uint8_t told;       /* which of these three `inner` has */
     BOOL hovered, active, focused;
     NSString *marked;   /* what an input method has not ended yet */

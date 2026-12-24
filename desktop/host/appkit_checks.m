@@ -25,33 +25,43 @@ void f32(double v) { float x = (float)v; put(&x, 4); }
 void f64(double v) { put(&v, 8); }
 void str(const char *s) { u32((uint32_t)strlen(s)); put(s, strlen(s)); }
 
-void begin(void) { used = 0; u32(BN_WIRE_VERSION); }
+/* Every operation says how long it is, which is known once the next one begins. */
+static size_t order_at;
+static void end_order(void) {
+    if (!order_at) return;
+    uint32_t n = (uint32_t)(used - order_at - 4);
+    memcpy(wire + order_at, &n, 4);
+    order_at = 0;
+}
+void order(int op) { end_order(); u8(op); order_at = used; u32(0); }
+void close_order(void) { end_order(); u8(BN_OP_END); }
+void begin(void) { order_at = 0; used = 0; u32(BN_WIRE_VERSION); }
 
 void frame(uint64_t id, double x, double y, double w, double h) {
-    u8(BN_OP_FRAME); u64(id); f32(x); f32(y); f32(w); f32(h);
+    order(BN_OP_FRAME); u64(id); f32(x); f32(y); f32(w); f32(h);
     for (int i = 0; i < 4; i++) f32(0);
 }
 void make(uint64_t id, uint64_t parent, uint64_t after, int kind, float x, float y, float w, float h) {
-    u8(BN_OP_CREATE); u64(id); u64(parent); u64(after); u8(kind); u32(0); u8(0);
+    order(BN_OP_CREATE); u64(id); u64(parent); u64(after); u8(kind); u32(0); u8(0);
     frame(id, x, y, w, h);
 }
 void make_overlay(uint64_t id, uint64_t after, int layer, float x, float y, float w, float h) {
-    u8(BN_OP_CREATE); u64(id); u64(0); u64(after); u8(0); u32((uint32_t)layer); u8(0);
+    order(BN_OP_CREATE); u64(id); u64(0); u64(after); u8(0); u32((uint32_t)layer); u8(0);
     frame(id, x, y, w, h);
 }
-void move(uint64_t id, uint64_t after) { u8(BN_OP_MOVE); u64(id); u64(after); }
-void take_away(uint64_t id) { u8(BN_OP_REMOVE); u64(id); }
-void wants(uint64_t id, uint32_t w) { u8(BN_OP_WANTS); u64(id); u32(w); }
-void focus_on(uint64_t id) { u8(BN_OP_FOCUS); u64(id); }
+void move(uint64_t id, uint64_t after) { order(BN_OP_MOVE); u64(id); u64(after); }
+void take_away(uint64_t id) { order(BN_OP_REMOVE); u64(id); }
+void wants(uint64_t id, uint32_t w) { order(BN_OP_WANTS); u64(id); u32(w); }
+void focus_on(uint64_t id) { order(BN_OP_FOCUS); u64(id); }
 
-void look(uint64_t id, uint32_t flags) { u8(BN_OP_LOOK); u64(id); u32(flags); }
+void look(uint64_t id, uint32_t flags) { order(BN_OP_LOOK); u64(id); u32(flags); }
 void transform(double x, double y, double sx, double sy, double turn, double origin) {
     f32(x); f32(y); f32(sx); f32(sy); f32(turn); f32(0); f32(0); f32(origin); f32(origin);
 }
 
 void style(void) { u32(0); f32(14); u16(400); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str(""); }
 static size_t open_at;
-void content(uint64_t id) { u8(BN_OP_CONTENT); u64(id); open_at = used; u32(0); }
+void content(uint64_t id) { order(BN_OP_CONTENT); u64(id); open_at = used; u32(0); }
 void close_content(void) { uint32_t n = (uint32_t)(used - open_at - 4); memcpy(wire + open_at, &n, 4); }
 void text(uint64_t id, const char *s, BOOL selectable) {
     content(id);
@@ -78,7 +88,7 @@ void check(BOOL ok, const char *what, const char *file, int line) {
     printf("FAIL %s, line %d: %s\n", file, line, what);
 }
 
-void apply(void) { u8(BN_OP_END); CHECK(bn_apply(wire, used)); }
+void apply(void) { close_order(); CHECK(bn_apply(wire, used)); }
 
 Seen seen[512];
 int count;
@@ -190,7 +200,7 @@ static void moves_keep_the_focus(void) {
     run(20);
     CHECK(event(BN_EV_FOCUS, 11)->a == 1);
     CHECK(shows(@"abc|3 [focus]")); /* one goes on typing at the end */
-    begin(); u8(BN_OP_SELECT); u64(11); u64(1); u64(1); apply();
+    begin(); order(BN_OP_SELECT); u64(11); u64(1); u64(1); apply();
     id editor = bn_window.firstResponder;
 
     begin(); move(11, 13); apply(); run(20);
@@ -265,7 +275,7 @@ static void transitions(void) {
 
 /* `flags` are those of bn_access; what they promise has to follow. */
 void said_of(uint64_t id, int role, uint32_t flags, int checked, int selected, int pressed, const char *label, const char *hint, const char *value) {
-    u8(BN_OP_ACCESS); u64(id);
+    order(BN_OP_ACCESS); u64(id);
     u8(role); u32(flags); u8(checked); u8(selected); u8(0); u8(pressed); str(label); str(hint); str(value);
 }
 static void named(uint64_t id, int role, int checked, int selected, int level, const char *label) {
@@ -457,7 +467,7 @@ static void fields(void) {
     key(13, 0); run(1);
     CHECK(number_of(BN_EV_SUBMIT) == 1);
     /* The app may set another text under the user's hands. */
-    begin(); u8(BN_OP_SELECT); u64(4); u64(1); u64(1); apply();
+    begin(); order(BN_OP_SELECT); u64(4); u64(1); u64(1); apply();
     begin(); field(4, "ABC", PLAIN, 3); apply(); run(1);
     CHECK(shows(@"ABC|1 [focus]")); CHECK(number_of(BN_EV_TEXT) == 0);
 }
@@ -550,7 +560,7 @@ static void keys_that_press(void) {
 
 static NSURL *opened;
 
-static void open_it(const char *s) { opened = nil; begin(); u8(BN_OP_OPEN_URL); str(s); apply(); }
+static void open_it(const char *s) { opened = nil; begin(); order(BN_OP_OPEN_URL); str(s); apply(); }
 
 void link_part(const char *s, const char *to) { str(s); str(to); style(); }
 
@@ -597,7 +607,7 @@ static void carets(void) {
         key(NSLeftArrowFunctionKey, 0); run(5);
         CHECK(event(BN_EV_SELECT, id)->a == 2); CHECK(number_of(BN_EV_TEXT) == 0);
         /* The app's own choice is no event, and never cuts a letter in two. */
-        begin(); u8(BN_OP_SELECT); u64(id); u64(3); u64(6); apply(); run(5);
+        begin(); order(BN_OP_SELECT); u64(id); u64(3); u64(6); apply(); run(5);
         CHECK(number_of(BN_EV_SELECT) == 0);
         CHECK(NSEqualRanges(bn_field_caret(bn_find(id)), NSMakeRange(1, 2)));
     }
@@ -645,25 +655,25 @@ static void modal(void) {
 static void scrolling(void) {
     make(2, 1, 0, BN_KIND_SCROLL, 0, 0, 200, 100); wants(2, BN_WANTS_SCROLL);
     content(2); u8(0); u8(1); u8(1); close_content();
-    u8(BN_OP_EXTENT); u64(2); f32(200); f32(2000);
+    order(BN_OP_EXTENT); u64(2); f32(200); f32(2000);
     make(3, 2, 0, 0, 0, 500, 100, 30);
     make(4, 2, 3, 0, 0, 800, 100, 300);
     apply(); run(20);
     BNView *v = bn_find(2);
     /* As little as is needed. */
-    begin(); u8(BN_OP_REVEAL); u64(3); apply();
+    begin(); order(BN_OP_REVEAL); u64(3); apply();
     CHECK(bn_scrolled(v).y == 430);
-    begin(); u8(BN_OP_REVEAL); u64(3); apply();
+    begin(); order(BN_OP_REVEAL); u64(3); apply();
     CHECK(bn_scrolled(v).y == 430);
     /* What is larger than the page shows its nearer end, and stays when it covers the page. */
-    begin(); u8(BN_OP_REVEAL); u64(4); apply();
+    begin(); order(BN_OP_REVEAL); u64(4); apply();
     CHECK(bn_scrolled(v).y == 800);
-    begin(); u8(BN_OP_SCROLL_TO); u64(2); f32(0); f32(900); u8(0); u8(BN_OP_REVEAL); u64(4); apply();
+    begin(); order(BN_OP_SCROLL_TO); u64(2); f32(0); f32(900); u8(0); order(BN_OP_REVEAL); u64(4); apply();
     CHECK(bn_scrolled(v).y == 900);
     /* Never past the ends. */
-    begin(); u8(BN_OP_SCROLL_TO); u64(2); f32(50); f32(1e9); u8(0); apply();
+    begin(); order(BN_OP_SCROLL_TO); u64(2); f32(50); f32(1e9); u8(0); apply();
     CHECK(bn_scrolled(v).y == 1900); CHECK(bn_scrolled(v).x == 0);
-    begin(); u8(BN_OP_EXTENT); u64(2); f32(200); f32(50); apply(); run(5);
+    begin(); order(BN_OP_EXTENT); u64(2); f32(200); f32(50); apply(); run(5);
     CHECK(bn_scrolled(v).y == 0);
 }
 
@@ -681,11 +691,11 @@ static void huge_texts(void) {
     BNView *v = bn_find(3);
     double h = v->text->h;
     CHECK(h > MANY * 10);
-    begin(); frame(3, 0, 0, 200, h); u8(BN_OP_EXTENT); u64(2); f32(200); f32(h); apply(); run(20);
+    begin(); frame(3, 0, 0, 200, h); order(BN_OP_EXTENT); u64(2); f32(200); f32(h); apply(); run(20);
     CHECK(v->partly); CHECK(v->ink.frame.size.height < 6000); CHECK(NSMinY(v->ink.frame) <= 0);
     double places[] = {h / 2, h / 2 + 30, h - 100, 0};
     for (int i = 0; i < 4; i++) {
-        begin(); u8(BN_OP_SCROLL_TO); u64(2); f32(0); f32(places[i]); u8(0); apply(); run(20);
+        begin(); order(BN_OP_SCROLL_TO); u64(2); f32(0); f32(places[i]); u8(0); apply(); run(20);
         CHECK(NSMinY(v->ink.frame) <= places[i]); CHECK(NSMaxY(v->ink.frame) >= places[i] + 100);
         CHECK(v->ink.frame.size.height < 6000);
     }

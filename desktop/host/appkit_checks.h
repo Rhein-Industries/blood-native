@@ -18,6 +18,8 @@ void f64(double v);
 void str(const char *s);
 
 void begin(void);
+void order(int op);      /* begins an operation; what it says follows */
+void close_order(void);  /* the end of the buffer */
 void apply(void);
 void make(uint64_t id, uint64_t parent, uint64_t after, int kind, float x, float y, float w, float h);
 void make_overlay(uint64_t id, uint64_t after, int layer, float x, float y, float w, float h);
@@ -68,7 +70,7 @@ BOOL press_key(const char *name, uint32_t mods);
 #ifdef GNUSTEP
 /* What a view tells VoiceOver, which only AppKit declares for every view. */
 @interface BNView (Spoken)
-@property (readonly) NSString *accessibilityRole, *accessibilitySubrole, *accessibilityLabel, *accessibilityHelp;
+@property (readonly) NSString *accessibilityRole, *accessibilitySubrole, *accessibilityLabel, *accessibilityHelp, *accessibilityIdentifier;
 @property (readonly) id accessibilityValue;
 @property (readonly) BOOL isAccessibilityElement, isAccessibilityEnabled, isAccessibilityExpanded;
 @property (getter=isAccessibilityFocused) BOOL accessibilityFocused;

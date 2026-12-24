@@ -123,14 +123,18 @@ static void some_content(uint32_t kind) {
 enum { NODES = 60 };
 
 static void some_access(void) {
-    uint32_t f = any() & 0xfff;
-    u8((int)roll(52)); u32(f);
+    uint32_t f = any() & 0xfffff;
+    u8((int)roll(60)); u32(f);
     for (int i = 0; i < 4; i++) u8((int)roll(4));
     for (int i = 0; i < 3; i++) str(words());
     if (f & 256) u32(roll(9));
     if (f & 512) { u32(roll(9)); u32(roll(9)); }
     if (f & 1024) for (int i = 0; i < 3; i++) f64((double)number());
     if (f & 2048) for (int i = 0; i < 3; i++) u64(roll(NODES));
+    for (uint32_t k = 0x4000; k < 0x20000; k <<= 1) if (f & k) u8((int)roll(9));
+    if (f & 0x20000) str(words());
+    if (f & 0x40000) { uint32_t n = roll(3); u16((int)n); while (n--) { str("open"); str(words()); } }
+    if (f & 0x80000) str(words());
 }
 
 static uint32_t kinds[NODES]; /* what the last buffer said a node is */
@@ -140,31 +144,31 @@ static void change(void) {
     switch (roll(20)) {
     case 0: case 1: case 2: case 3:
         kinds[id] = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 7);
-        u8(BN_OP_CREATE); u64(id); u64(one_in(3) ? 0 : roll(NODES)); u64(one_in(2) ? 0 : roll(NODES)); u8((int)kinds[id]); u32(one_in(6) ? roll(3) : 0); u8((int)roll(50));
+        order(BN_OP_CREATE); u64(id); u64(one_in(3) ? 0 : roll(NODES)); u64(one_in(2) ? 0 : roll(NODES)); u8((int)kinds[id]); u32(one_in(6) ? roll(3) : 0); u8((int)roll(50));
         break;
     case 4: take_away(id); break;
     case 5: move(id, roll(NODES)); break;
-    case 6: case 7: case 8: u8(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32(roll(9)); break;
-    case 9: case 10: u8(BN_OP_LOOK); u64(id); some_look(); break;
+    case 6: case 7: case 8: order(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32(roll(9)); break;
+    case 9: case 10: order(BN_OP_LOOK); u64(id); some_look(); break;
     case 11: case 12: case 13: content(id); some_content(one_in(30) ? roll(8) : kinds[id]); close_content(); break;
     case 14: case 15: wants(id, any() & (one_in(5) ? 0x7fffff : 0x300fff)); break;
-    case 16: u8(BN_OP_ACCESS); u64(id); some_access(); break;
-    case 17: u8(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
+    case 16: order(BN_OP_ACCESS); u64(id); some_access(); break;
+    case 17: order(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
         switch (roll(7)) {
         case 0: focus_on(id); break;
-        case 1: u8(BN_OP_BLUR); break;
-        case 2: u8(BN_OP_REVEAL); u64(id); break;
-        case 3: u8(BN_OP_SCROLL_TO); u64(id); f32(number()); f32(number()); u8((int)roll(2)); break;
-        case 4: u8(BN_OP_SELECT); u64(id); u64(roll(9)); u64(one_in(4) ? UINT64_MAX : roll(9)); break;
-        case 5: u8(BN_OP_PASTE); u64(id); break;
-        case 6: u8(BN_OP_TYPE_AT); u64(id); for (int i = 0; i < 4; i++) f32(number()); break;
+        case 1: order(BN_OP_BLUR); break;
+        case 2: order(BN_OP_REVEAL); u64(id); break;
+        case 3: order(BN_OP_SCROLL_TO); u64(id); f32(number()); f32(number()); u8((int)roll(2)); break;
+        case 4: order(BN_OP_SELECT); u64(id); u64(roll(9)); u64(one_in(4) ? UINT64_MAX : roll(9)); break;
+        case 5: order(BN_OP_PASTE); u64(id); break;
+        case 6: order(BN_OP_TYPE_AT); u64(id); for (int i = 0; i < 4; i++) f32(number()); break;
         }
         break;
     default:
-        if (one_in(4)) { u8(BN_OP_TITLE); str(words()); }
-        else if (one_in(20)) { u8(BN_OP_RESIZE); f32(100 + roll(400)); f32(100 + roll(400)); }
-        else if (one_in(10)) { u8(BN_OP_COPY); str(words()); }
+        if (one_in(4)) { order(BN_OP_TITLE); str(words()); }
+        else if (one_in(20)) { order(BN_OP_RESIZE); f32(100 + roll(400)); f32(100 + roll(400)); }
+        else if (one_in(10)) { order(BN_OP_COPY); str(words()); }
     }
 }
 
@@ -338,8 +342,8 @@ static void ends(void) {
         begin(); make(1, 0, 0, BN_KIND_SCROLL, 0, 0, 200, 100);
         make(2, 1, 0, BN_KIND_INPUT, 0, 0, 100, 24); field(2, "text", i % 2 ? LINES : PLAIN, 0); wants(2, BN_WANTS_FOCUS | BN_WANTS_SELECT);
         make(3, 1, 2, 0, 0, 30, 100, 30); wants(3, 0xfff);
-        u8(BN_OP_EXTENT); u64(1); f32(100); f32(5000);
-        u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32(900); u8(1);
+        order(BN_OP_EXTENT); u64(1); f32(100); f32(5000);
+        order(BN_OP_SCROLL_TO); u64(1); f32(0); f32(900); u8(1);
         focus_on(2); apply();
         bn_want_frame();
         drain(i * 4);
@@ -349,7 +353,7 @@ static void ends(void) {
         mouse(NSEventTypeLeftMouseDown, 10, 40, 1);
         bn_close();
         /* None of these has anything to act on now. */
-        begin(); make(1, 0, 0, 0, 0, 0, 10, 10); u8(BN_OP_END);
+        begin(); make(1, 0, 0, 0, 0, 0, 10, 10); close_order();
         CHECK(!bn_apply(wire, used)); CHECK(!bn_next(0)); CHECK(!press_key("a", 0)); CHECK(!probe(BN_EV_PRESS, 1, 0, "")); CHECK(dump().length == 0);
         bn_want_frame();
         bn_close();
@@ -375,7 +379,7 @@ static void cut_short(void) {
         seed(1000 + s);
         begin();
         for (int n = 0; n < 40; n++) change();
-        u8(BN_OP_END);
+        close_order();
         size_t len = used;
         for (size_t k = 0; k < len; k += 1 + roll(3)) { if (bn_apply(wire, k)) wrong++; cuts++; }
         if (!bn_apply(wire, len)) wrong++;
@@ -397,7 +401,7 @@ static void broken_bytes(void) {
                 for (int n = 0; n < 12; n++) change();
                 for (uint32_t n = 1 + roll(6); n && used > 5; n--) wire[4 + roll((uint32_t)used - 4)] = (uint8_t)roll(256);
             }
-            u8(BN_OP_END);
+            close_order();
             bn_apply(wire, used);
             if (one_in(40)) drain(5);
         }
@@ -405,7 +409,7 @@ static void broken_bytes(void) {
     /* Views with numbers that nobody knows are left now. */
     bn_close();
     CHECK(bn_open((const uint8_t *)"Checks", 6, 400, 300));
-    used = 0; u32(BN_WIRE_VERSION + 1); u8(BN_OP_END);
+    used = 0; u32(BN_WIRE_VERSION + 1); close_order();
     CHECK(!bn_apply(wire, used)); CHECK(!bn_apply(wire, 3)); CHECK(!bn_apply(wire, 0));
     seed(9);
     int none = 0;
@@ -436,13 +440,13 @@ static void random_updates(void) {
             @autoreleasepool {
                 begin();
                 for (uint32_t n = roll(30); n; n--) change();
-                u8(BN_OP_END);
+                close_order();
                 if (!bn_apply(wire, used)) unread++;
                 for (uint32_t n = roll(4); n; n--) poke();
                 if (one_in(30)) drain(one_in(4) ? 15 : 0);
             }
         }
-        begin(); u8(BN_OP_RESIZE); f32(400); f32(300); apply();
+        begin(); order(BN_OP_RESIZE); f32(400); f32(300); apply();
         take_all();
     }
     CHECK(unread == 0);
@@ -496,7 +500,7 @@ static void what_appkit_throws(void) {
         return NO;
     }));
     make(2, 1, 0, BN_KIND_TEXT, 0, 0, 100, 20); text(2, "words", YES);
-    u8(BN_OP_COPY); str("copied");
+    order(BN_OP_COPY); str("copied");
     make(3, 1, 2, 0, 0, 30, 100, 20); apply(); run(5);
     CHECK(bn_find(3) != nil);
     BNView *v = bn_find(2);
@@ -535,7 +539,7 @@ static void long_lists(void) {
     enum { ROWS = 10000 };
     make(2, 1, 0, BN_KIND_SCROLL, 0, 0, 200, 300);
     content(2); u8(0); u8(1); u8(1); close_content();
-    u8(BN_OP_EXTENT); u64(2); f32(200); f32(ROWS * 20.0);
+    order(BN_OP_EXTENT); u64(2); f32(200); f32(ROWS * 20.0);
     for (uint32_t i = 0; i < ROWS; i++) {
         uint64_t row = 10 + i * 2;
         char t[32];
@@ -549,7 +553,7 @@ static void long_lists(void) {
     run(1);
     for (int i = 0; i < 20; i++) {
         from = bn_now();
-        begin(); u8(BN_OP_SCROLL_TO); u64(2); f32(0); f32((i + 1) * 37); u8(0); apply();
+        begin(); order(BN_OP_SCROLL_TO); u64(2); f32(0); f32((i + 1) * 37); u8(0); apply();
         steps += (bn_now() - from) / 20;
         run(0);
         from = bn_now();
@@ -623,10 +627,10 @@ static void many_updates(void) {
             for (uint64_t id = 2; id < 26; id++) {
                 uint32_t kind = roll(7);
                 make(id, id > 5 && one_in(3) ? 2 : 1, 0, id == 2 ? BN_KIND_VIEW : (int)kind, 10, 10, 200, 120);
-                u8(BN_OP_LOOK); u64(id); some_look();
+                order(BN_OP_LOOK); u64(id); some_look();
                 content(id); some_content(id == 2 ? BN_KIND_VIEW : kind); close_content();
                 wants(id, any() & 0xfff);
-                u8(BN_OP_ACCESS); u64(id); some_access();
+                order(BN_OP_ACCESS); u64(id); some_access();
             }
             focus_on(2 + roll(24));
             apply();

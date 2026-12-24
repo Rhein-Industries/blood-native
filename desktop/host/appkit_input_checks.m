@@ -7,7 +7,7 @@
 
 /* ---- typing into what the app draws ---- */
 
-static void copy_out(const char *s) { begin(); u8(BN_OP_COPY); str(s); apply(); }
+static void copy_out(const char *s) { begin(); order(BN_OP_COPY); str(s); apply(); }
 
 /* What an input method does, call by call as AppKit makes them. */
 static void input_methods(void) {
@@ -49,7 +49,7 @@ static void input_methods(void) {
     NSRange actual = {9, 9};
     r = [v firstRectForCharacterRange:NSMakeRange(0, 1) actualRange:&actual];
     CHECK(NSEqualRects(r, NSMakeRect(NSMinX(home) + 20, NSMaxY(home) - 90, 200, 60))); CHECK(NSEqualRanges(actual, NSMakeRange(0, 1)));
-    begin(); u8(BN_OP_TYPE_AT); u64(2); f32(40); f32(10); f32(1); f32(14); apply();
+    begin(); order(BN_OP_TYPE_AT); u64(2); f32(40); f32(10); f32(1); f32(14); apply();
     r = [v firstRectForCharacterRange:NSMakeRange(0, 1) actualRange:NULL];
     CHECK(NSEqualRects(r, NSMakeRect(NSMinX(home) + 60, NSMaxY(home) - 54, 1, 14)));
     begin(); look(2, TRANSFORM); transform(0, 0, 2, 2, 0, 0); apply();
@@ -94,7 +94,7 @@ static void edit_commands(void) {
     CHECK(command('v')); CHECK(!command('q')); run(1);
     CHECK(count == 1); CHECK(event(BN_EV_KEY, 2)->mods == BN_SUPER); CHECK(event(BN_EV_KEY, 2)->text[0] == 'v');
     /* Without a focus they are the page's. */
-    begin(); u8(BN_OP_BLUR); apply();
+    begin(); order(BN_OP_BLUR); apply();
     CHECK(command('z')); run(1);
     CHECK(got(BN_EV_KEY, 1));
     begin(); focus_on(3); apply();
@@ -108,10 +108,10 @@ static void pasting(void) {
     make(3, 1, 2, BN_KIND_INPUT, 0, 70, 200, 24); field(3, "abc", PLAIN, 0);
     focus_on(2); apply(); run(10);
     copy_out("from \u00e9");
-    begin(); u8(BN_OP_PASTE); u64(2); apply(); run(1);
+    begin(); order(BN_OP_PASTE); u64(2); apply(); run(1);
     CHECK(said(BN_EV_PASTE, 2, "from \u00e9"));
     [NSPasteboard.generalPasteboard declareTypes:@[] owner:nil];
-    begin(); u8(BN_OP_PASTE); u64(2); apply(); run(1);
+    begin(); order(BN_OP_PASTE); u64(2); apply(); run(1);
     CHECK(said(BN_EV_PASTE, 2, ""));
     /* The app's menu, with the mouse. */
     copy_out("menu");
@@ -261,9 +261,9 @@ static void settings_that_change(void) {
 #endif
     set_dark(NO); run(10);
     /* So does the size, and a press of another window. */
-    begin(); u8(BN_OP_RESIZE); f32(420); f32(310); apply(); run(50);
+    begin(); order(BN_OP_RESIZE); f32(420); f32(310); apply(); run(50);
     CHECK(event(BN_EV_ENV, 0)->a == 420); CHECK(event(BN_EV_ENV, 0)->b == 310);
-    begin(); u8(BN_OP_RESIZE); f32(400); f32(300); apply(); run(50);
+    begin(); order(BN_OP_RESIZE); f32(400); f32(300); apply(); run(50);
     /* Another language, and fonts that were put in. */
     [NSNotificationCenter.defaultCenter postNotificationName:NSCurrentLocaleDidChangeNotification object:nil]; run(1);
     CHECK(number_of(BN_EV_LOCALE) == 1);
@@ -378,7 +378,7 @@ static void cut_texts(void) {
     CHECK(!hint());
     /* The app's own tooltip goes first, and one that shows goes with its text. */
     rest_at(20, 50);
-    begin(); u8(BN_OP_CREATE); u64(9); u64(0); u64(1); u8(0); u32(1); u8(BN_ROLE_TOOLTIP); frame(9, 200, 200, 50, 20); wants(9, BN_PASSIVE | BN_NO_POINTER); apply();
+    begin(); order(BN_OP_CREATE); u64(9); u64(0); u64(1); u8(0); u32(1); u8(BN_ROLE_TOOLTIP); frame(9, 200, 200, 50, 20); wants(9, BN_PASSIVE | BN_NO_POINTER); apply();
     rest_at(20, 20); run(800);
     CHECK(!hint());
     begin(); take_away(9); apply(); run(1);
@@ -536,8 +536,26 @@ static void more_for_voiceover(void) {
     CHECK(v.accessibilityHelp == nil); CHECK(v.accessibilityValue == nil); CHECK([v accessibilityAttributeValue:@"AXInvalid"] == nil); CHECK(v.accessibilitySelectedChildren.count == 0);
 }
 
+static void cards_for_voiceover(void) {
+    /* A card that is read as one, with a button in it that cannot be reached by itself. */
+    make(2, 1, 0, 0, 0, 0, 200, 60); said_of(2, 0, 0x2000 | 0x20000 | 0x80000, 0, 0, 0, "", "", ""); str("two days old"); str("card");
+    make(3, 2, 0, BN_KIND_TEXT, 0, 0, 100, 20); text(3, "Ada", NO);
+    make(4, 2, 3, 0, 0, 20, 100, 20); said_of(4, BN_ROLE_BUTTON, 0, 0, 0, 0, "Open", "", ""); wants(4, BN_WANTS_PRESS);
+    make(5, 1, 2, 0, 0, 100, 200, 60); said_of(5, BN_ROLE_LIST, 0x1000, 0, 0, 0, "", "", "");
+    make(6, 5, 0, 0, 0, 0, 100, 20); said_of(6, BN_ROLE_BUTTON, 0x8000 | 0x10000, 0, 0, 0, "March", "", ""); u8(2); u8(1);
+    make(7, 1, 5, 0, 0, 200, 200, 60); said_of(7, 0, 0x4000, 0, 0, 0, "", "", ""); u8(2);
+    apply(); run(10);
+    BNView *card = bn_find(2), *list = bn_find(5), *month = bn_find(6);
+    CHECK(card.isAccessibilityElement); CHECK(card.accessibilityChildren.count == 0); CHECK([card.accessibilityLabel isEqual:@"Ada Open"]);
+    CHECK([card.accessibilityHelp isEqual:@"two days old"]); CHECK([card.accessibilityIdentifier isEqual:@"card"]);
+    NSRect in = bn_find(4).accessibilityFrame;
+    CHECK([card accessibilityHitTest:NSMakePoint(NSMidX(in), NSMidY(in))] == card);
+    CHECK(!list.isAccessibilityElement); CHECK([list.accessibilityChildren containsObject:month] || list.accessibilityChildren.count == 1);
+    CHECK([[month accessibilityAttributeValue:@"AXARIACurrent"] isEqual:@"page"]); CHECK([[month accessibilityAttributeValue:@"AXPopupValue"] isEqual:@"menu"]); CHECK([month accessibilityAttributeValue:@"AXARIAPosInSet"] == nil);
+}
+
 const Check input_checks[] = {
     {"input methods", input_methods}, {"keys in an editor", keys_in_an_editor}, {"edit commands", edit_commands}, {"pasting", pasting}, {"loaded pictures", loaded_pictures},
     {"context menus", context_menus}, {"cursors", cursors}, {"moving the window", moving_the_window}, {"settings that change", settings_that_change},
     {"selecting by keys", selecting_by_keys}, {"cut texts", cut_texts}, {"font families", font_families}, {"bent controls", bent_controls},
-    {"links for VoiceOver", links_for_voiceover}, {"more for VoiceOver", more_for_voiceover}, {NULL, NULL}};
+    {"links for VoiceOver", links_for_voiceover}, {"more for VoiceOver", more_for_voiceover}, {"cards for VoiceOver", cards_for_voiceover}, {NULL, NULL}};

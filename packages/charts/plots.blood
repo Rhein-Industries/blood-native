@@ -1,0 +1,354 @@
+/// The charts that `plot` draws, on two axes: how they take the theme's colors, move to new data and
+/// are put together from plain lists.
+namespace charts
+
+/// A plot on its place, with everything in it that the theme gave.
+pub struct PlotScene { pub plot: plot.Plot, pub laid: plot.Laid }
+
+priv const UNSET_INK: style.Color = style.Color { rgba: 0x6b7280ff }
+
+/// The plot with the theme's colors where the app gave none: each mark the next of the chart's colors,
+/// thin lines for the grid, quiet texts, and a line or a tint at the hovered row.
+pub fn dress(p: plot.Plot, theme: Theme) -> plot.Plot {
+    let out = p.clone()
+    if out.ink == UNSET_INK { out.ink = theme.quiet }
+    if out.text.color.is_clear() { out.text.color = theme.quiet }
+    if out.text.family.is_empty() { out.text.family = theme.text.family.clone() }
+    let cells = false
+    let bands = false
+    let next: u64 = 0
+    let marks: Vec<plot.Mark> = []
+    let bare = std.mem.replace(mut out.marks, [])
+    for m in move bare {
+        if m is .Cells(_) { cells = true }
+        if m is .Bars(_) { bands = true }
+        let took = false
+        marks.push(dress_mark(move m, theme, theme.color(next), mut took))
+        if took { next += 1 }
+    }
+    out.marks = move marks
+    if out.colors.is_none() {
+        // A map of numbers from the faintest to the strongest, or a color for each category.
+        out.colors = .Some(if cells { plot.ColorScale.sequential([theme.line, theme.color(1), theme.ink]) } else { plot.ColorScale.names(theme.colors.clone()) })
+    }
+    if out.x_scale is .Some(s) { bands = s.has_bands() || out.y_scale.has_bands() }
+    if out.cross.stroke.is_none() && out.cross.band.is_clear() && !cells {
+        if bands { out.cross.band = theme.ink.opacity(0.06) } else { out.cross.stroke = .Some(plot.Stroke { color: .Some(theme.quiet.opacity(0.6)) }) }
+    }
+    if out.dot.ring.is_clear() && out.dot.ring_width == 0.0 {
+        out.dot.ring = theme.paper
+        out.dot.ring_width = 2.0
+    }
+    move out
+}
+
+/// A mark with its colors. Sets `took` when it uses `color`.
+priv fn dress_mark(move m: plot.Mark, theme: Theme, color: style.Color, mut took: bool) -> plot.Mark {
+    match move m {
+        .Line(x) => {
+            if x.stroke.color.is_none() {
+                x.stroke.color = .Some(color)
+                took = true
+            }
+            .Line(move x)
+        }
+        .Area(x) => {
+            if x.fill.is_none() && x.background.is_none() {
+                let own: Option<style.Color> = if x.stroke is .Some(k) { k.color } else { .None }
+                x.fill = .Some((own ?? color).opacity(0.2))
+                if own.is_none() {
+                    x.stroke = .Some(plot.Stroke { color: .Some(color), width: if x.stroke is .Some(k) { k.width } else { 2.0 } })
+                    took = true
+                }
+            }
+            .Area(move x)
+        }
+        .Bars(x) => {
+            if x.fill.is_none() && x.background.is_none() && x.categories.is_empty() {
+                x.fill = .Some(color)
+                took = true
+            }
+            .Bars(move x)
+        }
+        .Rules(x) => {
+            if x.stroke.color.is_none() && x.categories.is_empty() {
+                x.stroke.color = .Some(color)
+                took = true
+            }
+            .Rules(move x)
+        }
+        .Dots(x) => {
+            if x.fill.is_none() && x.categories.is_empty() {
+                x.fill = .Some(color)
+                took = true
+            }
+            .Dots(move x)
+        }
+        .Cells(x) => {
+            if x.hover_ring.is_none() { x.hover_ring = .Some(plot.Stroke { color: .Some(theme.ink), width: 2.0 }) }
+            if x.label_on_dark.is_none() { x.label_on_dark = .Some(style.Color { rgba: 0xffffffff }) }
+            .Cells(move x)
+        }
+        .Grid(x) => {
+            if x.stroke.color.is_none() { x.stroke.color = .Some(theme.line) }
+            .Grid(move x)
+        }
+        .Axis(x) => {
+            // Firmer than the grid, to stand on.
+            if x.line is .Some(k) && k.color.is_none() { x.line = .Some(plot.Stroke { color: .Some(theme.quiet.opacity(0.6)), ..k.clone() }) }
+            if x.marks is .Some(k) && k.stroke.color.is_none() { x.marks = .Some(plot.TickLook { length: k.length, stroke: plot.Stroke { color: .Some(theme.line), ..k.stroke.clone() } }) }
+            .Axis(move x)
+        }
+        .Note(x) => .Note(move x)
+    }
+}
+
+/// Each number part of the way from the one before. A row that is new starts at `fresh`, or is there
+/// at once.
+priv fn mix_nums(from: Vec<f64>, to: Vec<f64>, fresh: Option<f64>, t: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..to.len() {
+        let known = i < from.len() && std.f64.is_finite(from[i])
+        out.push(if known { lerp(from[i], to[i], t) } else if fresh is .Some(v) { lerp(v, to[i], t) } else { to[i] })
+    }
+    move out
+}
+
+priv fn mix_base(from: plot.Base, to: plot.Base, t: f64) -> plot.Base {
+    match to {
+        .At(b) => .At(if from is .At(a) { lerp(a, b, t) } else { b })
+        .Rows(b) => .Rows(match from { .At(a) => mix_nums([], b, .Some(a), t), .Rows(a) => mix_nums(a, b, .None, t) })
+    }
+}
+
+priv fn floor_of(b: plot.Base) -> Option<f64> { if b is .At(v) { .Some(v) } else { .None } }
+
+/// The marks of `to` with their values part of the way from those of `from`. Dots and cells are not
+/// touched: their layout moves them by itself.
+priv fn mix_marks(from: Vec<plot.Mark>, to: Vec<plot.Mark>, t: f64) -> Vec<plot.Mark> {
+    let out = to.clone()
+    for i in 0..std.num.min(from.len(), to.len()) {
+        match (from[i], to[i]) {
+            (.Line(a), .Line(b)) => out[i] = .Line(plot.Line { y: mix_nums(a.y, b.y, .None, t), x: mix_nums(a.x, b.x, .None, t), ..b.clone() })
+            (.Area(a), .Area(b)) => {
+                let low: Option<plot.Base> = if a.low is .Some(p) && b.low is .Some(q) { .Some(mix_base(p, q, t)) } else { b.low.clone() }
+                out[i] = .Area(plot.Area { y: mix_nums(a.y, b.y, .None, t), x: mix_nums(a.x, b.x, .None, t), low: move low, ..b.clone() })
+            }
+            (.Bars(a), .Bars(b)) => out[i] = .Bars(plot.Bars { values: mix_nums(a.values, b.values, if b.stack.is_empty() { floor_of(b.base) } else { .Some(0.0) }, t), base: mix_base(a.base, b.base, t), ..b.clone() })
+            (.Rules(a), .Rules(b)) => out[i] = .Rules(plot.Rules { values: mix_nums(a.values, b.values, floor_of(b.base), t), base: mix_base(a.base, b.base, t), ..b.clone() })
+            _ => {}
+        }
+    }
+    move out
+}
+
+priv fn fixed(s: plot.Scale, d: Option<plot.Domain>) -> plot.Scale {
+    if s is .Values(v) && d is .Some(x) { return .Values(plot.ValueScale { domain: .Some(x), nice: false, ..v }) }
+    s.clone()
+}
+
+/// More rows than this change at once. Moving them would take longer than a frame.
+priv const MOST_MOVING: u64 = 3000
+
+fn PlotScene.rows(s: PlotScene) -> u64 { s.laid.rows * std.num.max(s.plot.marks.len(), 1) }
+
+/// Whether two plots are alike enough for one to move to the other.
+fn PlotScene.can_move(from: PlotScene, to: PlotScene) -> bool {
+    if from.plot.marks.len() != to.plot.marks.len() || from.rows() > MOST_MOVING || to.rows() > MOST_MOVING { return false }
+    // Two scales that share their lines find them together, which a domain given to each would undo.
+    let (y, y2) = (to.laid.domains().y, to.laid.domains().y2)
+    if !to.plot.align || y.is_none() || y2.is_none() { return true }
+    for m in to.plot.marks { if is_second(m) { return false } }
+    true
+}
+
+priv fn is_second(m: plot.Mark) -> bool {
+    match m {
+        .Line(x) => x.on == .Y2
+        .Area(x) => x.on == .Y2
+        .Bars(x) => x.on == .Y2
+        .Rules(x) => x.on == .Y2
+        .Dots(x) => x.on == .Y2
+        _ => false
+    }
+}
+
+/// The scene part of the way from another one of the same size: values move, and so do the scales they
+/// are on.
+fn PlotScene.mix(from: PlotScene, to: PlotScene, t: f64) -> PlotScene needs { plot.TextSize } {
+    let p = to.plot.clone()
+    p.marks = mix_marks(from.plot.marks, to.plot.marks, t)
+    p.x = mix_nums(from.plot.x, to.plot.x, .None, t)
+    // The values between would make domains of their own.
+    let d = to.laid.domains()
+    p.y_scale = fixed(p.y_scale, d.y)
+    p.y2_scale = fixed(p.y2_scale, d.y2)
+    if p.x_scale is .Some(s) { p.x_scale = .Some(fixed(s, d.x)) }
+    let laid = p.layout_from(to.laid.size, to.laid.ratio, from.laid, t)
+    PlotScene { plot: move p, laid: move laid }
+}
+
+/// What a tooltip says of a row, with the values written as `f` says and both ends of a bar that does
+/// not start at zero.
+fn PlotScene.details(s: PlotScene, row: u64, f: plot.Format) -> plot.Details {
+    let out = s.plot.details(s.laid, row)
+    let k: u64 = 0
+    // Where the area before ended, to tell a stack from a band between two values.
+    let under: f64 = 0.0
+    for m in s.plot.marks {
+        if k >= out.readings.len() { break }
+        let r = out.readings[k].clone()
+        let low: f64 = match m {
+            .Bars(x) => if x.stack.is_empty() { low_at(x.base, row) } else { std.f64.NAN }
+            .Rules(x) => low_at(x.base, row)
+            .Area(x) => if x.low is .Some(b) { low_at(b, row) } else { std.f64.NAN }
+            .Line(_) => std.f64.NAN
+            .Dots(_) => std.f64.NAN
+            .Cells(_) => std.f64.NAN
+            _ => continue
+        }
+        // A mark without a value at the row has no reading.
+        if !(shows(m, row)) { continue }
+        k += 1
+        if !std.f64.is_finite(r.value) { continue }
+        let own = r.value
+        if m is .Area(_) && low == under {
+            own = r.value - low
+            low = std.f64.NAN
+        }
+        if m is .Area(_) { under = r.value }
+        let text = value_text(own, f)
+        out.readings[k - 1].value = own
+        out.readings[k - 1].text = if std.f64.is_finite(low) { "${value_text(low, f)} – $text" } else { move text }
+    }
+    move out
+}
+
+priv fn low_at(b: plot.Base, row: u64) -> f64 { if b is .Rows(all) && row < all.len() { all[row] } else { std.f64.NAN } }
+
+priv fn has(all: Vec<f64>, row: u64) -> bool { row < all.len() && std.f64.is_finite(all[row]) }
+
+priv fn shows(m: plot.Mark, row: u64) -> bool {
+    match m {
+        .Line(x) => !x.x.is_empty() || has(x.y, row)
+        .Area(x) => !x.x.is_empty() || has(x.y, row)
+        .Bars(x) => has(x.values, row) || row < x.categories.len()
+        .Rules(x) => has(x.values, row) || row < x.categories.len()
+        .Dots(x) => has(x.values, row) || row < x.categories.len()
+        .Cells(x) => has(x.values, row) || row < x.categories.len()
+        _ => false
+    }
+}
+
+// ---- charts from plain lists ----
+
+/// A list of numbers with its name.
+pub struct Series { pub name: str = "", pub values: Vec<f64> = [], pub color: Option<style.Color> = .None }
+
+@derive(Copy, Eq, Show) pub enum Grouping { SideBySide, Stacked }
+
+/// About how many values an axis names.
+priv const TICKS: u64 = 5
+
+/// The grid and the axes most charts have: lines at the values, and the rows' names at the bottom.
+priv fn scaffold(move names: Vec<str>, move marks: Vec<plot.Mark>, legend: bool, across: bool = false) -> plot.Plot {
+    let all: Vec<plot.Mark> = [.Grid(plot.Grid { ticks: .Some(TICKS) })]
+    for m in move marks { all.push(move m) }
+    // The axis with the names shows all that fit, on a firmer line.
+    let named = plot.Axis { edge: if across { .Left } else { .Bottom }, line: .Some(plot.Stroke {}) }
+    let valued = plot.Axis { edge: if across { .Bottom } else { .Left }, ticks: .Some(TICKS) }
+    all.push(.Axis(move valued))
+    all.push(.Axis(move named))
+    plot.Plot { names: move names, marks: move all, y_scale: plot.Scale.linear().nice(), legend: if legend { .Some(plot.Legend {}) } else { .None } }
+}
+
+/// A line for each series over the rows in `names`.
+pub fn lines(move names: Vec<str>, move series: Vec<Series>) -> plot.Plot {
+    let many = series.len() > 1
+    let marks: Vec<plot.Mark> = []
+    for s in move series { marks.push(.Line(plot.Line { y: s.values.clone(), name: s.name.clone(), stroke: plot.Stroke { color: s.color, width: 2.0 } })) }
+    scaffold(move names, move marks, many)
+}
+
+/// An area for each series, on top of each other when they are stacked.
+pub fn areas(move names: Vec<str>, move series: Vec<Series>, grouping: Grouping) -> plot.Plot {
+    let many = series.len() > 1
+    let marks: Vec<plot.Mark> = []
+    let below: Vec<f64> = [0.0 for _ in 0..names.len()]
+    for s in move series {
+        let top = s.values.clone()
+        let low: Option<plot.Base> = .None
+        if grouping == .Stacked {
+            // Each stands on the sum of those before it.
+            while below.len() < top.len() { below.push(0.0) }
+            low = .Some(.Rows([below[i] for i in 0..top.len()]))
+            for i in 0..top.len() {
+                top[i] += below[i]
+                if std.f64.is_finite(top[i]) { below[i] = top[i] }
+            }
+        }
+        let stroke: Option<plot.Stroke> = if s.color.is_some() { .Some(plot.Stroke { color: s.color, width: 2.0 }) } else { .None }
+        marks.push(.Area(plot.Area { y: move top, low: move low, name: s.name.clone(), stroke: move stroke }))
+    }
+    scaffold(move names, move marks, many)
+}
+
+/// Bars for each series, side by side or on top of each other. `across` lets them run to the right,
+/// with the names on the left.
+pub fn bars(move names: Vec<str>, move series: Vec<Series>, grouping: Grouping, across: bool) -> plot.Plot {
+    let many = series.len() > 1
+    let n = series.len()
+    let marks: Vec<plot.Mark> = []
+    let i: u64 = 0
+    for s in move series {
+        i += 1
+        // Only the end of a stack is round.
+        let round = if grouping == .Stacked && i < n { 0.0 } else { 4.0 }
+        let corners = if across { style.Corners { tr: round, br: round } } else { style.Corners { tl: round, tr: round } }
+        marks.push(.Bars(plot.Bars { values: s.values.clone(), name: s.name.clone(), fill: s.color, stack: if grouping == .Stacked { "all" } else { "" }, corners }))
+    }
+    let p = scaffold(move names, move marks, many, across)
+    if across {
+        p.y_scale = plot.Scale.bands().gaps(0.25, 0.12)
+        p.x_scale = .Some(plot.Scale.linear().nice())
+    } else {
+        p.x_scale = .Some(plot.Scale.bands().gaps(0.25, 0.12))
+    }
+    move p
+}
+
+/// Dots at `x` and `y`, one series.
+pub fn scatter(move x: Vec<f64>, move y: Vec<f64>) -> plot.Plot {
+    let p = scaffold([], [.Dots(plot.Dots { values: move y, radius: .At(4.0), hit: 12.0 })], false)
+    p.x = move x
+    p.marks[3] = .Axis(plot.Axis { edge: .Bottom, ticks: .Some(TICKS + 1), line: .Some(plot.Stroke {}) })
+    p.x_scale = .Some(plot.Scale.linear().nice())
+    move p
+}
+
+/// The prices of a time: at its start and its end, and the most and the least in between.
+@derive(Copy) pub struct Candle { pub open: f64, pub high: f64, pub low: f64, pub close: f64 }
+
+/// The words for candles.
+pub struct CandleWords { pub up: str = "Up", pub down: str = "Down", pub range: str = "Low – high", pub change: str = "Open – close" }
+
+/// A candle for each row: a thin line from the lowest price to the highest, and a bar from the first to
+/// the last in the color of its direction.
+pub fn candles(move names: Vec<str>, all: Vec<Candle>, up: style.Color, down: style.Color, words: CandleWords = CandleWords {}) -> plot.Plot {
+    let way = [if c.close >= c.open { words.up.clone() } else { words.down.clone() } for c in all]
+    let p = scaffold(move names, [
+        .Rules(plot.Rules { values: [c.high for c in all], base: .Rows([c.low for c in all]), categories: way.clone(), name: words.range.clone(), inactive: 0.4 }),
+        .Bars(plot.Bars { values: [c.close for c in all], base: .Rows([c.open for c in all]), categories: move way, name: words.change.clone(), corners: style.Corners { tl: 1.5, tr: 1.5, br: 1.5, bl: 1.5 }, inactive: 0.4 }),
+    ], false)
+    p.colors = .Some(.Names(plot.NameColors { names: [words.up.clone(), words.down.clone()], colors: [up, down] }))
+    p.x_scale = .Some(plot.Scale.bands().gaps(0.3, 0.1))
+    move p
+}
+
+/// A line alone, without axes and without a hover, for a table or beside a number.
+pub fn sparkline(move values: Vec<f64>, color: Option<style.Color> = .None) -> plot.Plot {
+    plot.Plot {
+        marks: [.Line(plot.Line { y: move values, stroke: plot.Stroke { color, width: 1.5 } })],
+        interactive: false, margin: .Some(plot.Insets { top: 2.0, right: 2.0, bottom: 2.0, left: 2.0 }),
+    }
+}

@@ -1,0 +1,451 @@
+namespace charts
+
+pub enum Chart {
+    Plot(plot.Plot)
+    Pie(Pie)
+    Radar(Radar)
+    Sankey(Sankey)
+    Treemap(Treemap)
+}
+
+/// A chart laid out for a size, or on the way between two.
+pub enum Scene {
+    Plot(PlotScene)
+    Pie(PieScene)
+    Radar(RadarScene)
+    Sankey(SankeyScene)
+    Treemap(TreemapScene)
+}
+
+/// Lays a chart out for a size in points on a screen of `ratio` device pixels per point. After
+/// `before` categories keep their colors.
+pub fn Chart.place(c: Chart, theme: Theme, size: layout.Size, ratio: f64, before: Option<Scene>) -> Scene needs { plot.TextSize } {
+    match c {
+        .Plot(p) => {
+            let p = dress(p, theme)
+            let laid = if before is .Some(.Plot(b)) { p.layout_from(size, ratio, b.laid, 1.0) } else { p.layout(size, ratio) }
+            .Plot(PlotScene { plot: move p, laid: move laid })
+        }
+        .Pie(p) => .Pie(p.place(theme, size, ratio))
+        .Radar(r) => .Radar(r.place(theme, size, ratio))
+        .Sankey(k) => .Sankey(k.place(theme, size, ratio))
+        .Treemap(t) => .Treemap(t.place(theme, size, ratio))
+    }
+}
+
+priv fn can_move(from: Scene, to: Scene) -> bool {
+    match (from, to) {
+        (.Plot(a), .Plot(b)) => a.can_move(b)
+        (.Pie(_), .Pie(_)) => true
+        (.Radar(_), .Radar(_)) => true
+        (.Sankey(_), .Sankey(_)) => true
+        (.Treemap(_), .Treemap(_)) => true
+        _ => false
+    }
+}
+
+/// The scene of `c` part of the way from another one.
+priv fn between(c: Chart, from: Scene, to: Scene, t: f64) -> Scene needs { plot.TextSize } {
+    match (from, to) {
+        (.Plot(a), .Plot(b)) => .Plot(a.mix(b, t))
+        (.Pie(a), .Pie(b)) => .Pie(a.mix(b, if c is .Pie(p) { p.start } else { 0.0 }, t))
+        (.Radar(a), .Radar(b)) => .Radar(a.mix(b, t))
+        (.Sankey(a), .Sankey(b)) => .Sankey(a.mix(b, t))
+        (.Treemap(a), .Treemap(b)) => .Treemap(a.mix(b, t))
+        _ => to.clone()
+    }
+}
+
+/// How long a chart's motions take, in milliseconds. Zero shows the end at once.
+@derive(Copy, Eq) pub struct Timing {
+    /// The first showing: lines are drawn from their first row, bars and slices grow. None by default.
+    pub appear: f64 = 0.0
+    /// To new data.
+    pub update: f64 = 400.0
+    /// The look of the hovered row, and its tooltip.
+    pub fade: f64 = 120.0
+    /// The way from row to row with the keys. Under the pointer the hover is there at once.
+    pub glide: f64 = 160.0
+}
+
+/// How far something is that began at `since` and takes `ms`. It starts fast and ends slowly.
+priv fn progress(now: f64, since: f64, ms: f64) -> f64 {
+    if !(ms > 0.0) || now - since >= ms { return 1.0 }
+    let left = 1.0 - std.f64.clamp((now - since) / ms, 0.0, 1.0)
+    1.0 - left * left * left
+}
+
+/// A chart from one update to the next: what it shows, where that is, the row under the pointer or
+/// the keys, and what still moves.
+pub struct State {
+    chart: Option<Chart> = .None
+    theme: Theme = Theme {}
+    size: layout.Size = layout.Size {}
+    ratio: f64 = 0.0
+    stamp: u64 = 0
+    look: u64 = 0
+    round: u64 = 0
+    /// Where everything goes, where it came from, and where it is on the way.
+    rest: Option<Scene> = .None
+    from: Option<Scene> = .None
+    live: Option<Scene> = .None
+    began: f64 = 0.0
+    born: f64 = 0.0
+    /// Laid out with sizes of texts that were a guess.
+    guessed: bool = false
+    pub hover: plot.Hover = plot.Hover {}
+    over: bool = false
+    finger: Option<layout.Point> = .None
+    scrubbed: bool = false
+    /// When the hover last went from row to row, and whether the keys did that.
+    turned: f64 = -1.0e9
+    by_key: bool = false
+    drawing: draw.Drawing = draw.Drawing {}
+    rev: u64 = 0
+    /// The drawing is not what there is to see any more. It is from `drawn_at`, and something moved.
+    stale: bool = true
+    drawn_at: f64 = -1.0
+    moving: bool = false
+    said: str = ""
+    said_for: u64 = 0
+}
+
+/// Takes what is to be shown from now on. What is new about it moves there, and a chart that comes
+/// up for the first time appears; with another `round` it does so again.
+pub fn State.show(mut s: State, move c: Chart, move theme: Theme, size: layout.Size, ratio: f64, round: u64, now: f64, timing: Timing) needs { plot.TextSize } {
+    let stamp = c.stamp()
+    let look = theme.stamp()
+    let sized = s.size == size && s.ratio == ratio
+    if s.rest.is_none() || s.round != round { s.born = now }
+    s.round = round
+    if s.rest.is_none() || !sized || stamp != s.stamp || look != s.look || s.guessed {
+        let next = c.place(theme, size, ratio, s.rest)
+        let moves = false
+        if sized && stamp != s.stamp && timing.update > 0.0 {
+            let was: Option<Scene> = if s.live.is_some() { std.mem.replace(mut s.live, .None) } else { std.mem.replace(mut s.rest, .None) }
+            if was is .Some(w) && can_move(w, next) {
+                s.from = was.clone()
+                s.began = now
+                moves = true
+            }
+        }
+        // A new size ends a move, and new colors are there at once.
+        if !moves && (!sized || stamp != s.stamp) { s.from = .None }
+        s.live = .None
+        s.rest = .Some(move next)
+        s.chart = .Some(move c)
+        s.theme = move theme
+        s.size = size
+        s.ratio = ratio
+        s.stamp = stamp
+        s.look = look
+        s.guessed = false
+        s.stale = true
+        s.recheck(now)
+    }
+    s.advance(now, timing)
+}
+
+/// The sizes of some texts were a guess: the next `show` lays it out again.
+pub fn State.guess(mut s: State) { s.guessed = true }
+
+fn State.advance(mut s: State, now: f64, timing: Timing) needs { plot.TextSize } {
+    if s.from.is_none() || s.live.is_some() && s.drawn_at == now { return }
+    let t = progress(now, s.began, timing.update)
+    if t >= 1.0 {
+        s.from = .None
+        s.live = .None
+        return
+    }
+    if s.from is .Some(a) && s.rest is .Some(b) && s.chart is .Some(c) { s.live = .Some(between(c, a, b, t)) }
+}
+
+/// Where everything is at the moment.
+fn State.scene(s: State) -> view Option<Scene> from { s } { if s.live.is_some() { s.live } else { s.rest } }
+
+/// Draws what changed. Returns whether something still moves, so that this has to be called for the
+/// next frame, too.
+pub fn State.paint(mut s: State, now: f64, timing: Timing) -> bool {
+    let appear = progress(now, s.born, timing.appear)
+    let ms = if s.by_key && s.hover.row.is_some() && s.hover.last.is_some() { std.f64.max(timing.glide, timing.fade) } else { timing.fade }
+    let turning = now - s.turned < ms
+    let busy = s.from.is_some() || appear < 1.0 || turning
+    // One more after the last motion, with everything at rest.
+    if !s.stale && !(s.drawn_at != now && (busy || s.moving)) { return busy }
+    s.stale = false
+    s.moving = busy
+    s.drawn_at = now
+    s.rev += 1
+    let fade = progress(now, s.turned, timing.fade)
+    let focus = Focus { now: s.hover.row, was: s.hover.last, t: fade }
+    let motion = plot.Motion {
+        appear, fade: if s.hover.last.is_none() { fade } else { 1.0 }, leaving: 1.0 - fade,
+        glide: if s.by_key { progress(now, s.turned, timing.glide) } else { 1.0 },
+    }
+    let next = s.picture(focus, motion)
+    s.drawing = move next
+    busy
+}
+
+fn State.picture(s: State, focus: Focus, motion: plot.Motion) -> draw.Drawing {
+    let .Some(x) = s.scene() else { return draw.new() }
+    let .Some(c) = s.chart else { return draw.new() }
+    match (x, c) {
+        (.Plot(p), _) => p.laid.draw(p.plot, s.hover, motion)
+        (.Pie(p), .Pie(d)) => p.draw(d, s.theme, focus, motion.appear)
+        (.Radar(p), .Radar(d)) => p.draw(d, s.theme, focus, motion.appear)
+        (.Sankey(p), .Sankey(d)) => p.draw(d, s.theme, focus, motion.appear)
+        (.Treemap(p), .Treemap(d)) => p.draw(d, s.theme, focus, motion.appear)
+        _ => draw.new()
+    }
+}
+
+/// How far the tooltip has come up.
+pub fn State.shown(s: State, now: f64, timing: Timing) -> f64 { if s.hover.last.is_some() { 1.0 } else { progress(now, s.turned, timing.fade) } }
+/// Whether the hover goes from row to row by the keys.
+pub fn State.is_gliding(s: State) -> bool { s.by_key && s.hover.last.is_some() }
+
+pub fn State.drawing(s: State) -> draw.Drawing { s.drawing.clone() }
+pub fn State.rev(s: State) -> u64 { s.rev }
+
+// ---- the hover ----
+
+/// The row at a point of the chart.
+fn Scene.row_at(s: Scene, c: Chart, at: layout.Point) -> Option<u64> {
+    match s {
+        .Plot(p) => p.laid.row_at(at)
+        .Pie(p) => p.row_at(at, if c is .Pie(d) { d.start } else { 0.0 })
+        .Radar(p) => p.row_at(at)
+        .Sankey(p) => p.row_at(at)
+        .Treemap(p) => p.row_at(at)
+    }
+}
+
+/// Whether there is something to hover for a row.
+fn Scene.holds(s: Scene, row: u64) -> bool {
+    match s {
+        .Plot(p) => p.laid.holds(row)
+        .Pie(p) => p.middle(row).is_some()
+        .Radar(p) => row < p.angles.len()
+        .Sankey(p) => row < p.nodes.len()
+        .Treemap(p) => p.tiles.of(row).is_some()
+    }
+}
+
+/// One more than the last row there may be.
+fn Scene.rows(s: Scene) -> u64 {
+    match s {
+        .Plot(p) => p.laid.rows
+        .Pie(p) => p.colors.len()
+        .Radar(p) => p.angles.len()
+        .Sankey(p) => p.nodes.len()
+        .Treemap(p) => p.tiles.of_row.len()
+    }
+}
+
+/// The point that stands for a row where there is no pointer.
+fn Scene.anchor(s: Scene, row: u64) -> Option<layout.Point> {
+    match s {
+        .Plot(_) => .None
+        .Pie(p) => p.middle(row)
+        .Radar(p) => p.point_of(row)
+        .Sankey(p) => if row < p.nodes.len() { .Some(center_of(p.nodes[row])) } else { .None }
+        .Treemap(p) => {
+            for x in p.spots { if x.row == .Some(row) { return .Some(center_of(x.frame)) } }
+            .None
+        }
+    }
+}
+
+fn Scene.step(s: Scene, from: Option<u64>, step: plot.Step) -> Option<u64> {
+    if s is .Treemap(t) { return t.tiles.step(from, step) }
+    let n = s.rows()
+    let at: Option<u64> = if from is .Some(i) && i < n { from } else { .None }
+    let (start, back): (u64, bool) = match step {
+        .First => (0, false)
+        .Last => (n, true)
+        .Next => (if at is .Some(i) { i + 1 } else { 0 }, false)
+        .Previous => (at ?? n, true)
+        _ => return from
+    }
+    let i = start
+    while (if back { i > 0 } else { i < n }) {
+        if back { i -= 1 }
+        if s.holds(i) { return .Some(i) }
+        if !back { i += 1 }
+    }
+    from
+}
+
+/// Notes that the hovered row is another one now.
+fn State.turn(mut s: State, now: f64, by_key: bool) {
+    s.turned = now
+    s.by_key = by_key
+    s.stale = true
+}
+
+fn State.go(mut s: State, row: Option<u64>) -> bool {
+    if s.hover.row == row { return false }
+    s.hover.last = s.hover.row
+    s.hover.row = row
+    true
+}
+
+/// A row that the new data does not have is not hovered either.
+fn State.recheck(mut s: State, now: f64) {
+    let gone = false
+    let hover = std.mem.replace(mut s.hover, plot.Hover {})
+    if s.rest is .Some(x) {
+        if x is .Plot(p) {
+            gone = hover.refresh(p.laid)
+        } else if hover.row is .Some(row) && !x.holds(row) {
+            gone = true
+            hover.row = .None
+            hover.last = .None
+        }
+    }
+    s.hover = move hover
+    if gone { s.turn(now, false) }
+}
+
+/// The pointer is at a point of the chart.
+pub fn State.point(mut s: State, at: layout.Point, now: f64) -> bool {
+    s.over = true
+    let changed = false
+    let through = false
+    let hover = std.mem.replace(mut s.hover, plot.Hover {})
+    let found: Option<u64> = .None
+    let plotted = false
+    if s.scene() is .Some(x) && s.chart is .Some(c) {
+        if x is .Plot(p) {
+            plotted = true
+            changed = hover.point(p.laid, at)
+            // Over dots the line across goes through the pointer itself.
+            for m in p.plot.marks { if m is .Dots(_) { through = true } }
+        } else {
+            found = x.row_at(c, at)
+        }
+    }
+    s.hover = move hover
+    if !plotted {
+        s.hover.pointer = .Some(at)
+        changed = s.go(found)
+    }
+    if changed { s.turn(now, false) } else if through { s.stale = true }
+    changed
+}
+
+/// The pointer left the chart.
+pub fn State.leave(mut s: State, now: f64) -> bool {
+    s.over = false
+    let changed = s.hover.leave()
+    if changed { s.turn(now, false) }
+    changed
+}
+
+/// The chart lost the focus: a hover of the keys ends, one under the pointer stays.
+pub fn State.blur(mut s: State, now: f64) -> bool { !s.over && s.leave(now) }
+
+/// A key while the chart has the focus: Left and Right go through its rows, Home and End to the first
+/// and the last, and Escape ends the hover. Cells and tiles have rows above and below, too. Returns whether the chart took the key.
+pub fn State.key(mut s: State, key: str, now: f64) -> bool {
+    let before = s.hover.row
+    let hover = std.mem.replace(mut s.hover, plot.Hover {})
+    let taken = false
+    if s.scene() is .Some(x) { taken = press(x, mut hover, key) }
+    s.hover = move hover
+    if s.hover.row != before { s.turn(now, true) }
+    taken
+}
+
+priv fn go_to(mut h: plot.Hover, row: Option<u64>) {
+    h.pointer = .None
+    if h.row == row { return }
+    h.last = h.row
+    h.row = row
+}
+
+priv fn press(x: Scene, mut h: plot.Hover, key: str) -> bool {
+    if x is .Plot(p) { return h.key(p.laid, key).taken }
+    // Only tiles have rows above and below. Elsewhere those keys scroll the page.
+    let tiles = x is .Treemap(_)
+    let step: Option<plot.Step> = match key {
+        "ArrowRight" => .Some(.Next)
+        "ArrowLeft" => .Some(.Previous)
+        "ArrowDown" if tiles => .Some(.Down)
+        "ArrowUp" if tiles => .Some(.Up)
+        "Home" => .Some(.First)
+        "End" => .Some(.Last)
+        _ => .None
+    }
+    if step is .Some(k) {
+        let to = x.step(h.row, k)
+        if to.is_some() { go_to(mut h, to) }
+        return true
+    }
+    if key != "Escape" || h.row.is_none() { return false }
+    go_to(mut h, .None)
+    true
+}
+
+/// How far a finger moves sideways before it drags the hover along.
+priv const SLOP: f64 = 10.0
+
+pub fn State.touch_down(mut s: State, at: layout.Point) {
+    s.finger = .Some(at)
+    s.scrubbed = false
+}
+
+/// A finger that moves sideways drags the hover along. One that moves up or down first is left to
+/// what scrolls around the chart.
+pub fn State.touch_move(mut s: State, at: layout.Point, now: f64) -> bool {
+    let .Some(start) = s.finger else { return false }
+    if !s.scrubbed {
+        if std.f64.abs(at.y - start.y) > SLOP {
+            s.finger = .None
+            return false
+        }
+        if std.f64.abs(at.x - start.x) <= SLOP { return false }
+        s.scrubbed = true
+    }
+    s.point(at, now)
+}
+
+/// The finger lifted. One that did not move was a tap, which shows the row there until the next one.
+pub fn State.touch_up(mut s: State, at: layout.Point, now: f64) -> bool {
+    let tap = s.finger.is_some() && !s.scrubbed
+    let drag = s.scrubbed
+    s.finger = .None
+    s.scrubbed = false
+    if tap { return s.point(at, now) }
+    drag && s.leave(now)
+}
+
+// ---- the tooltip ----
+
+/// What there is to say of a row. `f` says how a plot's values are written; the other charts have a
+/// format of their own.
+pub fn State.details(s: State, row: u64, f: plot.Format) -> Option<plot.Details> {
+    let .Some(x) = s.rest else { return .None }
+    let .Some(c) = s.chart else { return .None }
+    if !x.holds(row) { return .None }
+    match c {
+        .Plot(_) => if x is .Plot(p) { .Some(p.details(row, f)) } else { .None }
+        .Pie(p) => .Some(p.details(s.theme, row))
+        .Radar(r) => .Some(r.details(s.theme, row))
+        .Sankey(k) => .Some(k.details(s.theme, row))
+        .Treemap(t) => .Some(t.details(s.theme, row))
+    }
+}
+
+/// Where the top left corner of a tooltip of `size` goes, `offset` away from the hovered row.
+pub fn State.tip_at(s: State, size: layout.Size, side: plot.TipSide, offset: f64) -> Option<layout.Point> {
+    let row = s.hover.row?
+    let .Some(x) = s.scene() else { return .None }
+    if x is .Plot(p) { return p.laid.tip_at(s.hover, size, side, offset) }
+    let at = (if s.hover.pointer.is_some() { s.hover.pointer } else { x.anchor(row) })?
+    // On the side toward the middle, and inside the chart where it is large enough.
+    let beside = if at.x > s.size.w / 2.0 { at.x - offset - size.w } else { at.x + offset }
+    let below = if at.y > s.size.h / 2.0 { at.y - offset - size.h } else { at.y + offset }
+    .Some(layout.Point { x: std.f64.clamp(beside, 0.0, std.f64.max(s.size.w - size.w, 0.0)), y: std.f64.clamp(below, 0.0, std.f64.max(s.size.h - size.h, 0.0)) })
+}

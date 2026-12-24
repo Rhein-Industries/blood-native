@@ -1,0 +1,333 @@
+// Ported from nsh crates/nsh-base/src/plot/treemap/layout.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Where the tiles of a treemap go: d3's squarified layout. What it does differently: tiles are on
+/// whole points and never overlap, gaps are between neighbors only, and the bands for the names of
+/// groups are on all groups beside each other or on none.
+namespace charts
+
+/// Why a row of a treemap is not where the app may expect it.
+@derive(Eq, Show) pub enum TreeProblem {
+    /// Another row before it has this id, and the children.
+    DuplicateId { row: u64, id: str }
+    /// There is no such parent: the row is at the top.
+    UnknownParent { row: u64, parent: str }
+    /// The row is its own ancestor. Neither it nor anything below it is drawn.
+    Circle(u64)
+}
+
+pub struct Tree {
+    pub parent: Vec<Option<u64>> = []
+    pub children: Vec<Vec<u64>> = []
+    pub roots: Vec<u64> = []
+    /// What each row is worth, a group as much as all below it.
+    pub value: Vec<f64> = []
+    pub problems: Vec<TreeProblem> = []
+}
+
+/// The tree that rows make with the ids of their parents, empty for those at the top.
+pub fn tree_of(ids: Vec<str>, parents: Vec<str>, values: Vec<f64>) -> Tree {
+    let n = std.num.min(ids.len(), std.num.min(parents.len(), values.len()))
+    let t = Tree {}
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..n {
+        if by_id.contains(ids[i]) { t.problems.push(.DuplicateId { row: i, id: ids[i].clone() }) } else { by_id.insert(ids[i].clone(), i) }
+    }
+    for i in 0..n {
+        t.children.push([])
+        t.value.push(0.0)
+        let of: Option<u64> = if parents[i].is_empty() { .None } else { by_id.lookup(parents[i]) }
+        if of.is_none() && !parents[i].is_empty() { t.problems.push(.UnknownParent { row: i, parent: parents[i].clone() }) }
+        t.parent.push(of)
+    }
+    let lost = circles(mut t)
+    // Every row after what is above it, so that going back adds up from the leaves.
+    let order: Vec<u64> = []
+    for i in 0..n {
+        if lost[i] { continue }
+        if t.parent[i] is .Some(p) { t.children[p].push(i) } else {
+            t.roots.push(i)
+            order.push(i)
+        }
+    }
+    let at: u64 = 0
+    while at < order.len() {
+        for c in t.children[order[at]] { order.push(c) }
+        at += 1
+    }
+    for k in 0..order.len() {
+        let i = order[order.len() - 1 - k]
+        let sum = 0.0
+        if t.children[i].is_empty() {
+            if std.f64.is_finite(values[i]) && values[i] > 0.0 { sum = values[i] }
+        } else {
+            for c in t.children[i] { sum += t.value[c] }
+        }
+        t.value[i] = if std.f64.is_finite(sum) { sum } else { 1.0e300 }
+    }
+    move t
+}
+
+/// Which rows are below themselves or below such a row.
+priv fn circles(mut t: Tree) -> Vec<bool> {
+    let n = t.parent.len()
+    let lost: Vec<bool> = [false for _ in 0..n]
+    // 0: not seen, 1: on the way up from the row, 2: done.
+    let seen: Vec<u8> = [0 for _ in 0..n]
+    for start in 0..n {
+        let way: Vec<u64> = []
+        let round = false
+        let at: Option<u64> = .Some(start)
+        while at is .Some(i) {
+            if seen[i] == 2 {
+                round = lost[i]
+                break
+            }
+            if seen[i] == 1 {
+                round = true
+                t.problems.push(.Circle(i))
+                break
+            }
+            seen[i] = 1
+            way.push(i)
+            at = t.parent[i]
+        }
+        for i in way {
+            seen[i] = 2
+            lost[i] = round
+        }
+    }
+    move lost
+}
+
+pub fn Tree.is_group(t: Tree, row: u64) -> bool { row < t.children.len() && !t.children[row].is_empty() }
+
+pub struct TileLayout {
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    /// How wide a tile is to its height, about.
+    pub ratio: f64 = 1.618033988749895
+    /// The largest first. Otherwise in the order of the rows.
+    pub sorted: bool = true
+    /// Between tiles beside each other, around what is in a group, and for its name: one for each
+    /// level, the last one for all that are deeper.
+    pub gap: Vec<f64> = []
+    pub around: Vec<f64> = []
+    pub header: Vec<f64> = []
+}
+
+pub fn at_level(levels: Vec<f64>, level: u64) -> f64 {
+    if levels.is_empty() { 0.0 } else { std.f64.max(levels[std.num.min(level, levels.len() - 1)], 0.0) }
+}
+
+/// A row on its place.
+@derive(Copy) pub struct TileBox {
+    pub row: u64
+    pub depth: u64
+    pub frame: layout.Rect
+    /// It has tiles inside, which are those up to `last` in the layout.
+    pub group: bool = false
+    pub last: u64 = 0
+    /// How tall the band for the name of a group is.
+    pub header: f64 = 0.0
+    /// Where its tiles are.
+    pub inside: layout.Rect
+}
+
+/// The tiles, each group right before what is in it.
+pub struct Tiles { pub boxes: Vec<TileBox> = [], pub of_row: Vec<Option<u64>> = [] }
+
+/// The corners of a box. Edges that tiles share are the same number, so they round alike.
+@derive(Copy) priv struct Box4 { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+pub fn TileLayout.layout(o: TileLayout, t: Tree) -> Tiles {
+    let out = Tiles { of_row: [.None for _ in 0..t.value.len()] }
+    if o.w <= 0.0 || o.h <= 0.0 { return move out }
+    o.fill(t, mut out, t.roots, 0, Box4 { x0: 0.0, y0: 0.0, x1: o.w, y1: o.h })
+    move out
+}
+
+/// Puts rows beside each other into a box.
+fn TileLayout.fill(o: TileLayout, t: Tree, mut out: Tiles, rows: Vec<u64>, depth: u64, b: Box4) {
+    let kept = [r for r in rows if t.value[r] > 0.0]
+    if o.sorted {
+        kept.sort_by { a, b => if t.value[a] > t.value[b] { Ordering.Less } else if t.value[a] < t.value[b] { Ordering.Greater } else { a.cmp(b) } }
+    }
+    // Half a gap goes to each side of every tile, and half of one around them all.
+    let half = at_level(o.gap, depth) / 2.0
+    let tiles = squarify([t.value[r] for r in kept], Box4 { x0: b.x0 - half, y0: b.y0 - half, x1: b.x1 + half, y1: b.y1 + half }, o.ratio)
+    let band = at_level(o.header, depth)
+    let banded = band > 0.0
+    for i in 0..kept.len() {
+        let r = kept[i]
+        let w = tiles[i].x1 - tiles[i].x0 - 2.0 * half
+        let h = tiles[i].y1 - tiles[i].y0 - 2.0 * half
+        if t.is_group(r) && (w < 2.0 * band || h < 2.0 * band) { banded = false }
+    }
+    for i in 0..kept.len() {
+        let r = kept[i]
+        let c = tiles[i]
+        o.put(t, mut out, r, depth, Box4 { x0: c.x0 + half, y0: c.y0 + half, x1: c.x1 - half, y1: c.y1 - half }, if banded && t.is_group(r) { band } else { 0.0 })
+    }
+}
+
+fn TileLayout.put(o: TileLayout, t: Tree, mut out: Tiles, row: u64, depth: u64, b: Box4, header: f64) {
+    let x0 = std.f64.round(b.x0)
+    let y0 = std.f64.round(b.y0)
+    let x1 = std.f64.round(b.x1)
+    let y1 = std.f64.round(b.y1)
+    // Nothing to see.
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 { return }
+    let at = out.boxes.len()
+    let frame = layout.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    out.boxes.push(TileBox { row, depth, frame, last: at, inside: frame })
+    out.of_row[row] = .Some(at)
+    if !t.is_group(row) { return }
+    let around = at_level(o.around, depth)
+    let top = std.f64.min(y0 + around + header, y1)
+    let inside = Box4 { x0: x0 + around, y0: top, x1: std.f64.max(x1 - around, x0 + around), y1: std.f64.max(y1 - around, top) }
+    o.fill(t, mut out, t.children[row], depth + 1, inside)
+    if out.boxes.len() == at + 1 { return }
+    out.boxes[at].group = true
+    out.boxes[at].header = header
+    out.boxes[at].inside = layout.Rect { x: inside.x0, y: inside.y0, w: inside.x1 - inside.x0, h: inside.y1 - inside.y0 }
+    out.boxes[at].last = out.boxes.len() - 1
+}
+
+/// Shares an area among values so that the tiles are about `ratio` times as wide as high.
+priv fn squarify(values: Vec<f64>, area: Box4, ratio: f64) -> Vec<Box4> {
+    let n = values.len()
+    let out: Vec<Box4> = [Box4 { x1: area.x0, y1: area.y0, ..area } for _ in 0..n]
+    let unit = 0.0
+    for v in values { unit = std.f64.max(unit, v) }
+    let x0 = area.x0
+    let y0 = area.y0
+    if unit <= 0.0 || area.x1 <= x0 || area.y1 <= y0 { return move out }
+    let left = 0.0
+    for v in values { left += v / unit }
+    let goal = std.f64.max(ratio, 1.0)
+    let from: u64 = 0
+    let to: u64 = 0
+    while from < n {
+        let dx = area.x1 - x0
+        let dy = area.y1 - y0
+        let sum = values[to] / unit
+        to += 1
+        let least = sum
+        let most = sum
+        let alpha = std.f64.max(dy / dx, dx / dy) / (left * goal)
+        let beta = sum * sum * alpha
+        let worst = std.f64.max(most / beta, beta / least)
+        // As many in a row as make its tiles better.
+        while to < n {
+            let v = values[to] / unit
+            least = std.f64.min(least, v)
+            most = std.f64.max(most, v)
+            beta = (sum + v) * (sum + v) * alpha
+            let next = std.f64.max(most / beta, beta / least)
+            if next > worst { break }
+            sum += v
+            worst = next
+            to += 1
+        }
+        let last = to >= n
+        let share = if last { 1.0 } else { sum / left }
+        if dx < dy {
+            let end = if last { area.y1 } else { y0 + dy * share }
+            let x = x0
+            for i in from..to {
+                let next = if i + 1 == to { area.x1 } else { x + dx * (values[i] / unit) / sum }
+                out[i] = Box4 { x0: x, y0, x1: next, y1: end }
+                x = next
+            }
+            y0 = end
+        } else {
+            let end = if last { area.x1 } else { x0 + dx * share }
+            let y = y0
+            for i in from..to {
+                let next = if i + 1 == to { area.y1 } else { y + dy * (values[i] / unit) / sum }
+                out[i] = Box4 { x0, y0: y, x1: end, y1: next }
+                y = next
+            }
+            x0 = end
+        }
+        left -= sum
+        from = to
+    }
+    move out
+}
+
+pub fn Tiles.of(t: Tiles, row: u64) -> Option<TileBox> {
+    if row < t.of_row.len() && t.of_row[row] is .Some(i) { .Some(t.boxes[i]) } else { .None }
+}
+
+priv fn away_from(r: layout.Rect, x: f64, y: f64) -> f64 {
+    let dx = std.f64.max(std.f64.max(r.x - x, x - r.x - r.w), 0.0)
+    let dy = std.f64.max(std.f64.max(r.y - y, y - r.y - r.h), 0.0)
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+/// The leaf under a point or the nearest one across a gap. On the band and the edge of a group it is
+/// the group.
+pub fn Tiles.at(t: Tiles, x: f64, y: f64) -> Option<u64> {
+    let from: u64 = 0
+    let to = t.boxes.len()
+    let limit: f64 = 0.5
+    let found: Option<u64> = .None
+    while true {
+        let best: Option<u64> = .None
+        let i = from
+        while i < to {
+            let d = away_from(t.boxes[i].frame, x, y)
+            if d <= limit {
+                limit = d
+                if best is .Some(b) && away_from(t.boxes[b].frame, x, y) <= d { } else { best = .Some(i) }
+            }
+            i = t.boxes[i].last + 1
+        }
+        let .Some(b) = best else { return found }
+        let hit = t.boxes[b]
+        found = .Some(hit.row)
+        let r = hit.inside
+        if !hit.group || x < r.x || y < r.y || x > r.x + r.w || y > r.y + r.h { return found }
+        from = b + 1
+        to = hit.last + 1
+        limit = 1.0e300
+    }
+    found
+}
+
+/// The leaf that a key goes to from a row: the nearest on that side, one straight across first. Without
+/// a row it starts at the first leaf, or going back at the last.
+pub fn Tiles.step(t: Tiles, from: Option<u64>, step: plot.Step) -> Option<u64> {
+    let leaves = [b for b in t.boxes if !b.group]
+    if leaves.is_empty() { return .None }
+    let first = leaves[0].row
+    let last = leaves[leaves.len() - 1].row
+    if step == .First { return .Some(first) }
+    if step == .Last { return .Some(last) }
+    let here: Option<TileBox> = if from is .Some(row) { t.of(row) } else { .None }
+    let .Some(h) = here else { return .Some(if step is .Previous | .Up { last } else { first }) }
+    let best: Option<u64> = .None
+    let rank: (bool, f64, f64) = (false, 0.0, 0.0)
+    for b in leaves {
+        if b.row == h.row { continue }
+        let n = b.frame
+        let f = h.frame
+        let beside_x = n.x < f.x + f.w && n.x + n.w > f.x
+        let beside_y = n.y < f.y + f.h && n.y + n.h > f.y
+        let off_x = std.f64.abs(n.x + n.w / 2.0 - f.x - f.w / 2.0)
+        let off_y = std.f64.abs(n.y + n.h / 2.0 - f.y - f.h / 2.0)
+        let (straight, gap, off) = match step {
+            .Next => (beside_y, n.x - f.x - f.w, off_y)
+            .Previous => (beside_y, f.x - n.x - n.w, off_y)
+            .Down => (beside_x, n.y - f.y - f.h, off_x)
+            _ => (beside_x, f.y - n.y - n.h, off_x)
+        }
+        if gap < -0.5 { continue }
+        let nearer = if best.is_none() { true } else if straight != rank.0 { straight } else if gap != rank.1 { gap < rank.1 } else { off < rank.2 }
+        if nearer {
+            best = .Some(b.row)
+            rank = (straight, gap, off)
+        }
+    }
+    if best.is_some() { best } else { .Some(h.row) }
+}

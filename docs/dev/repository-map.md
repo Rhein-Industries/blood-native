@@ -71,6 +71,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/docks` | Areas of panels in tabs that split, move, dock to the sides and are saved |
 | `packages/draw` | What a canvas paints, as a list of operations that every host can replay |
 | `packages/editing` | Text fields and code editors as models: a rope, selections, undo, movement, commands, keys, languages and input-method text |
+| `packages/hostwire` | Reads what `native` writes for a host with the C header that hosts read it with, and says it in words |
 | `packages/i18n` | Translations with plurals, and numbers, dates, lists and units written in the user's language |
 | `packages/icons` | Lucide's icons as shapes to draw, so they look the same on every platform |
 | `packages/images` | Images and icons: natural size, fitting, loading, caching, animation timing, SVG and an icon set |

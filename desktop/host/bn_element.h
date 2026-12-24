@@ -86,7 +86,7 @@ BnElement *bn_element_make(uint64_t id, BnStr name, void *parent);
 void bn_element_attrs(BnElement *e, BnIn *in);
 void bn_element_command(BnElement *e, BnIn *in);
 int bn_element_focus(BnElement *e, int how);
-/* Tells the class where its view is, if that is another place than before. */
+/* Tells the class where its view is, if that is another place than before: once it is made, and whenever it moves. */
 void bn_element_place(BnElement *e, const BnPlace *at);
 /* Once for each. The host drops its view after it: get that with bn_element_view first. */
 void bn_element_end(BnElement *e);

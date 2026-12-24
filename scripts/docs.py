@@ -296,7 +296,8 @@ def anchors_of(page):
 def check_links(pages, files):
     """Checks the links inside the repository and returns those that lead out of it."""
     folders = {"/".join(f.split("/")[:n]) for f in files for n in range(1, f.count("/") + 1)}
-    tops = {f.split("/")[0] for f in files if "/" in f}
+    # The folder of the package `app` has the name that the guides give to the reader's own.
+    tops = {f.split("/")[0] for f in files if "/" in f} - {"app"}
     web, count = {}, 0
     for page in pages:
         for n, line in prose_of(page):

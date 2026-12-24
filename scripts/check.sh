@@ -45,7 +45,12 @@ python() { local p; for p in python3 /usr/bin/python3 python3.12; do "$p" -c "im
 
 docs() { scripts/docs.py --check && scripts/gallery.py --check; }
 types() { blood check; }
-lint() { blood lint; }
+# Named one by one, as it would find fault with the packages that are fetched, too.
+lint() {
+    local files
+    mapfile -t files < <(git ls-files '*.blood' ':!:*package.blood' ':!:docs/samples' ':!:scripts')
+    blood lint "${files[@]}"
+}
 tests() { scripts/test.py --timeout 120; }
 
 widgets_needs() { linux >/dev/null || return 0; [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || tools xvfb-run; }

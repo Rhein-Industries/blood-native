@@ -26,7 +26,7 @@ say() { printf '\n== %s\n' "$*"; }
 result() {
     local ok; ok=$(grep -c '^ok' "$1" || true)
     grep '^skip' "$1" || true
-    if [ "$2" = 0 ] && ! grep -q '^FAIL' "$1"; then echo "$ok ok"; else bad=1; grep -v '^ok\|^skip' "$1" || true; echo "$ok ok, but it ended with $2"; fi
+    if [ "$2" = 0 ] && [ "$ok" != 0 ] && ! grep -q '^FAIL' "$1"; then echo "$ok ok"; else bad=1; grep -v '^ok\|^skip' "$1" || true; echo "$ok ok, but it ended with $2"; fi
 }
 
 defines=(-DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE -DCOBJMACROS -D_CRT_SECURE_NO_WARNINGS)
@@ -85,7 +85,7 @@ export PAGES_PICTURE="Z:${out//\//\\}\\picture.png"
 convert \( -size 20x15 xc:red xc:lime +append \) \( -size 20x15 xc:blue xc:white +append \) -append -quality 95 -sampling-factor 1x1 "$out/record/photo.jpg"
 convert -size 48x48 gradient:red-blue -define icon:auto-resize=48,32,16 "$out/icon.ico"
 # A German keyboard, for dead keys and AltGr.
-screen() { timeout "$1" xvfb-run -a -s "-screen 0 1400x1200x24 -noreset" bash -c 'setxkbmap de; "$@" 2>/dev/null' _ "${@:2}"; }
+screen() { timeout "$1" xvfb-run -a -s "-screen 0 1400x1200x24 -noreset" bash -c 'setxkbmap de; "$@" 2>"${ERRORS:-/dev/null}"' _ "${@:2}"; }
 # The same with a window manager, which sizes windows, and does it in place of Windows.
 managed() { screen "$1" bash -c 'openbox >/dev/null 2>&1 & sleep 1; "$@"' _ "${@:2}"; }
 # Wine takes one program after another here; two X servers at once confuse it.
@@ -107,10 +107,10 @@ result "$out/checks.log" $code
 
 if [ -e "$out/checks.exe" ]; then
     say "The same checks as a program for Windows"
-    code=0; screen 1800 wine "$out/checks.exe" 1 $((${TREES:-400} + 1)) >"$out/checks-exe.log" || code=$?
+    code=0; ERRORS=$out/checks-exe.log screen 1800 wine "$out/checks.exe" 1 $((${TREES:-400} + 1)) || code=$?
     result "$out/checks-exe.log" $code
     say "Work in the background, there"
-    code=0; screen 300 wine "$out/checks.exe" work >"$out/work-exe.log" || code=$?
+    code=0; ERRORS=$out/work-exe.log screen 300 wine "$out/checks.exe" work || code=$?
     result "$out/work-exe.log" $code
 fi
 

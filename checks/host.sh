@@ -4,6 +4,7 @@
 # then at its memory without them. Needs clang, GTK 4, D-Bus, Openbox and Xvfb. Where labwc and wl-clipboard are
 # installed the window is checked on Wayland too.
 # Usage: checks/host.sh [SEEDS [UPDATES]]
+# With fewer than the usual 10,000 updates the caches that drawing fills are still growing, and the memory seems to as well.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ -n "${BUILD_DIR:-}" ]; then

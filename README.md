@@ -73,6 +73,7 @@ to a tested app.
   docks and a rich text editor
 - **Input:** pointer, wheel, keyboard shortcuts with contexts, input methods, drop
 - **Accessibility:** roles, names and states for screen readers, focus order, reduced motion
+- **App life:** start, changes, closing with a question, timers, parts with state and messages of their own
 - **Background work:** jobs on other threads with progress and a typed result, files, programs, and values that load
 - **The desktop around the window**, on Linux so far: file dialogs, message boxes, notifications, a tray icon, the
   clipboard, shortcuts that work everywhere, links that open the app, starting at login, with the package `system`

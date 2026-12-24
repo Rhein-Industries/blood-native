@@ -387,6 +387,11 @@ void bn_view_set_look(BnView *v, BnLook look) {
     gboolean ease = look.animated && look.ms > 0 && can_ease(v);
     BnLook old = v->look;
     v->look = look;
+    /* This tells GTK that what is cut off is not under the pointer. It cuts what is drawn around this
+     * node, too, so one with a shadow goes without. */
+    gboolean cuts = look.clip || v->kind == BN_KIND_SCROLL;
+    for (int i = 0; i < look.n_shadows; i++) if (!look.shadows[i].inset) cuts = FALSE;
+    gtk_widget_set_overflow(GTK_WIDGET(v), cuts ? GTK_OVERFLOW_HIDDEN : GTK_OVERFLOW_VISIBLE);
     if (ease) ease_from(v, at, frame);
     else rest(v);
     bn_look_free(&old);

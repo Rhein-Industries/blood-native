@@ -119,7 +119,7 @@ priv fn draw_part(w: Weather, i: u64, mut v: View<Gust>) {
             v.close()
         }
         2 => {
-            let axes = ScrollAxes { x: next(mut d) % 3 == 0, y: next(mut d) % 3 != 0 }
+            let axes = ScrollAxes { x: next(mut d) % 2 == 0, y: next(mut d) % 3 != 0 }
             s.box.overflow_x = if axes.x { .Scroll } else { .Hidden }
             s.box.overflow_y = if axes.y { .Scroll } else { .Hidden }
             let _ = v.open(key, move s, WANTS_SCROLL, Access {}, .Scroll(axes))
@@ -285,7 +285,7 @@ priv fn on_weather(mut w: Weather, move msg: Gust, mut cx: Cx<Gust>) {
 }
 
 /// A host with everything it was told of each view.
-priv struct Stand { fake: Fake, views: Map<u64, Node>, focus: Option<u64> = .None }
+priv struct Stand { fake: Fake, views: Map<u64, Node>, focus: Option<u64> = .None, scrolled: Map<u64, layout.Point> = Map.new(), scrolls: Vec<(u64, layout.Point)> = [] }
 
 priv fn Stand.show(mut h: Stand, u: Update, nodes: Vec<Node>) {
     h.fake.apply(u.ops, nodes)
@@ -294,6 +294,7 @@ priv fn Stand.show(mut h: Stand, u: Update, nodes: Vec<Node>) {
         match op {
             .Create { at, .. } => {
                 let n = nodes[at]
+                let _ = h.scrolled.remove(n.id)
                 h.views.insert(n.id, Node { id: n.id, parent: n.parent, owner: n.owner, kind: n.kind, access: Access { role: n.access.role } })
             }
             .Remove { .. } => removed = true
@@ -317,10 +318,12 @@ priv fn Stand.show(mut h: Stand, u: Update, nodes: Vec<Node>) {
         let gone: Vec<u64> = [id for id in h.views.keys_view() if !h.fake.kind.contains(id)]
         for id in gone {
             let _ = h.views.remove(id)
+            let _ = h.scrolled.remove(id)
             // It says nothing of a view that goes away with the focus.
             if h.focus == .Some(id) { h.focus = .None }
         }
     }
+    for c in u.commands { if c is .ScrollTo { id, to, .. } && h.views.contains(id) { h.scrolls.push((id, to)) } }
     let bytes = encode(u.ops, nodes, u.commands)
     assert bytes.len() >= 5
 }
@@ -328,6 +331,7 @@ priv fn Stand.show(mut h: Stand, u: Update, nodes: Vec<Node>) {
 /// What the user did shows on the screen before the app hears of it.
 priv fn Stand.feel(mut h: Stand, signal: Signal) {
     let .Input(e) = signal else { return }
+    if e.input is .Scroll(at) && h.views.get_view(e.id) is .Some(n) && n.kind == .Scroll { h.scrolled.insert(e.id, at) }
     if !(e.input is .Text(_) | .Toggle(_) | .Number(_)) { return }
     let .Some(was) = h.views.remove(e.id) else { return }
     let n = move was
@@ -349,9 +353,9 @@ priv fn Stand.feel(mut h: Stand, signal: Signal) {
 }
 
 /// What differs between the views and what the app declared, or nothing.
-priv fn Stand.fault(h: Stand, nodes: Vec<Node>) -> str {
-    if !h.fake.matches(nodes) { return "another tree" }
-    for n in nodes {
+priv fn Stand.fault(h: Stand, s: Scene) -> str {
+    if !h.fake.matches(s.nodes) { return "another tree" }
+    for n in s.nodes {
         let .Some(w) = h.views.get_view(n.id) else { return "a view is missing" }
         if !(w.frame == n.frame && w.pad == n.pad) { return "frame of ${n.key}" }
         if !(w.look == n.look && w.border == n.border) { return "look of ${n.key}" }
@@ -359,6 +363,14 @@ priv fn Stand.fault(h: Stand, nodes: Vec<Node>) -> str {
         if w.wants != n.wants { return "wants of ${n.key}" }
         if w.access != n.access { return "access of ${n.key}" }
         if n.kind == .Scroll && w.extent != n.extent { return "extent of ${n.key}" }
+        if n.kind == .Scroll {
+            let on = h.scrolled.lookup(n.id) ?? layout.Point {}
+            let at = s.mem.scroll(n.id)
+            let from = s.mem.starts.lookup(n.id) ?? layout.Point {}
+            // A platform may go a little too far, which only counts where nothing lies.
+            let far = (at.x - (if from.x > 0.0 { std.f64.max(on.x, 0.0) } else { on.x })).abs() + (at.y - (if from.y > 0.0 { std.f64.max(on.y, 0.0) } else { on.y })).abs()
+            if !(far < 0.001) { return "place that ${n.key} is scrolled to: ${on.x} ${on.y} for ${at.x} ${at.y}" }
+        }
     }
     ""
 }
@@ -423,7 +435,7 @@ priv const WORDS: [str; 8] = ["a", "b", "g", "Enter", "Escape", "Tab", "ArrowDow
 priv fn random_input(mut seed: u64, nodes: Vec<Node>) -> Input {
     let at = layout.Point { x: (next(mut seed) % 400).to_f64() - 20.0, y: (next(mut seed) % 300).to_f64() - 20.0 }
     let on = next(mut seed) % 2 == 0
-    match next(mut seed) % 24 {
+    match next(mut seed) % 27 {
         0 | 1 => .Press {}
         2 => .Context(at)
         3 => .Hover(on)
@@ -440,11 +452,17 @@ priv fn random_input(mut seed: u64, nodes: Vec<Node>) -> Input {
         20 => .Drop { what: .Text("dropped"), at }
         21 => .Typed("é")
         22 => .Link("https://example.com")
+        23 => .Compose { text: "é日", from: 0, to: 2 }
+        24 => .Paste("pasted")
+        25 => .Loaded(on)
         _ => .Dismiss { outside: on, on: if on { nodes[next(mut seed) % nodes.len()].id } else { 0 } }
     }
 }
 
-priv struct Storms { a: Session<Weather, Gust>, h: Stand, now: f64 = 0.0, seed: u64, gone: Vec<u64> = [], restless: u64 = 0, calm: u64 = 0 }
+priv struct Storms { a: Session<Weather, Gust>, h: Stand, now: f64 = 0.0, seed: u64, gone: Vec<u64> = [], restless: u64 = 0, calm: u64 = 0, fault: str = "" }
+
+/// Notes the first thing that is wrong.
+priv fn Storms.wrong(mut s: Storms, what: str) { if s.fault.is_empty() { s.fault = "$what, at ${s.now}" } }
 
 priv fn Storms.signal(mut s: Storms, move signal: Signal) needs { Gauge } {
     s.now += 1.0
@@ -458,6 +476,7 @@ priv fn Storms.signal(mut s: Storms, move signal: Signal) needs { Gauge } {
     s.check()
     if s.focus_wanted(more) is .Some(id) { to = .Some(id) }
     if to is .Some(id) { s.focus(if id == 0 { .None } else { .Some(id) }) }
+    for (id, at) in std.mem.take(mut s.h.scrolls) { if s.h.views.contains(id) { s.signal(.Input(Event { id, input: .Scroll(at) })) } }
 }
 
 /// Where an update moves the focus: `0` for nowhere.
@@ -493,45 +512,27 @@ priv fn Storms.focus(mut s: Storms, to: Option<u64>) needs { Gauge } {
 }
 
 priv fn Storms.check(mut s: Storms) needs { Gauge } {
-    let fault = s.h.fault(s.a.scene.nodes)
-    if !fault.is_empty() { let _ = dbg("fault $fault") }
-    assert fault.is_empty()
-    let wrong = memory_fault(s.a.scene)
-    if !wrong.is_empty() { let _ = dbg("wrong $wrong") }
-    assert wrong.is_empty()
+    // What the core knows of already stands at once. Of any other scroll the platform tells later.
+    let asked = std.mem.take(mut s.h.scrolls)
+    for (id, to) in asked { if s.h.views.contains(id) { if s.a.scene.mem.scroll(id) == to { s.h.scrolled.insert(id, to) } else { s.h.scrolls.push((id, to)) } } }
+    let fault = s.h.fault(s.a.scene)
+    if fault.is_empty() { fault = memory_fault(s.a.scene) }
+    if !fault.is_empty() { s.wrong(fault) }
     let f = s.a.scene.mem.focused()
-    assert f.is_none() || s.h.focus.is_none() || f == s.h.focus
+    if f.is_some() && s.h.focus.is_some() && f != s.h.focus { s.wrong("the focus is elsewhere") }
     let at = layout.Point { x: (next(mut s.seed) % 400).to_f64(), y: (next(mut s.seed) % 300).to_f64() }
     let hits = s.a.scene.mem.hits_at(at)
-    assert (if hits.is_empty() { 0 } else { hits[0].id }) == painted_at(s.a.scene, at)
-}
-
-/// Says what changed although nothing happened.
-priv fn Storms.tell(s: Storms, ops: Vec<Op>, was: Vec<layout.Rect>) {
-    for i in 0..s.a.scene.nodes.len() {
-        let n = s.a.scene.nodes[i]
-        let k = match n.kind { .View => "view", .Text => "text", .Image => "image", .Scroll => "scroll", .Input => "input", .Canvas => "canvas", .Control => "control" }
-        let _ = dbg("$i $k ${n.key} up ${n.up} parent0 ${n.parent == 0}: ${n.frame.x} ${n.frame.y} ${n.frame.w} ${n.frame.h} was ${if i < was.len() { "${was[i].x} ${was[i].y} ${was[i].w} ${was[i].h}" } else { "" }} scroll ${s.a.scene.mem.scroll(n.id).y} text ${match n.content { .Text(t) => t.spans[0].text.clone(), _ => "" }}")
-    }
-    let _ = dbg("env ${s.a.scene.mem.env.scale} ${s.a.scene.mem.env.width} senseless ${s.a.state.senseless} plain ${s.a.state.plain}")
-    for op in ops {
-        let at = match op { .Create { at, .. } | .Frame { at } | .Look { at } | .Content { at } | .Wants { at } | .Access { at } | .Extent { at } => at, .Remove { id } | .Move { id, .. } => s.a.scene.find(id) ?? 0 }
-        let n = s.a.scene.nodes[at]
-        let what = match op { .Create { .. } => "create", .Frame { .. } => "frame", .Look { .. } => "look", .Content { .. } => "content", .Wants { .. } => "wants", .Access { .. } => "access", .Extent { .. } => "extent", .Remove { .. } => "remove", .Move { .. } => "move" }
-        let _ = dbg("$what ${n.key} at $at in ${n.up}: ${n.frame.x} ${n.frame.y} ${n.frame.w} ${n.frame.h}, text ${match n.content { .Text(t) => t.spans[0].text.clone(), _ => "" }}")
-    }
+    let front = if hits.is_empty() { 0 } else { hits[0].id }
+    if front != painted_at(s.a.scene, at) { s.wrong("another node is in front at ${at.x} ${at.y}") }
 }
 
 /// What stands comes to rest: drawn once more, nothing is different.
 priv fn Storms.rest(mut s: Storms) needs { Gauge } {
     if s.a.scene.mem.wants_frame { s.restless += 1; return }
     s.calm += 1
-    let was: Vec<layout.Rect> = [n.frame for n in s.a.scene.nodes]
-    let u = Update { ops: s.a.scene.render(s.a.state, draw_weather) }
-    if !s.a.scene.mem.wants_frame {
-        if !u.ops.is_empty() { s.tell(u.ops, was) }
-        assert u.ops.is_empty()
-    }
+    let ops = s.a.scene.render(s.a.state, draw_weather)
+    let u = Update { ops: move ops, commands: std.mem.take(mut s.a.scene.moved) }
+    if !s.a.scene.mem.wants_frame && !(u.ops.is_empty() && u.commands.is_empty()) { s.wrong("not at rest: ${u.ops.len()} changes without a reason") }
     s.h.show(u, s.a.scene.nodes)
     s.check()
     if !s.a.state.plain { return }
@@ -540,11 +541,11 @@ priv fn Storms.rest(mut s: Storms) needs { Gauge } {
     let _ = other.render(s.a.state, draw_weather)
     other.mem.scrolls = s.a.scene.mem.scrolls.clone()
     let _ = other.render(s.a.state, draw_weather)
-    assert other.nodes.len() == s.a.scene.nodes.len()
+    if other.nodes.len() != s.a.scene.nodes.len() { s.wrong("another tree than in a new window"); return }
     for i in 0..other.nodes.len() {
         let x = other.nodes[i]
         let y = s.a.scene.nodes[i]
-        assert x.id == y.id && x.frame == y.frame && x.extent == y.extent && x.wants == y.wants && Content.same(x.content, y.content)
+        if !(x.id == y.id && x.frame == y.frame && x.extent == y.extent && x.wants == y.wants && Content.same(x.content, y.content)) { s.wrong("${y.key} is not as in a new window") }
     }
 }
 
@@ -604,10 +605,11 @@ priv fn weather(seed: u64, steps: u64, plain: bool, senseless: bool = false) -> 
                 let hears = match s.a.scene.find(pick) { .Some(i) => s.a.scene.nodes[i].access.role is .Button | .MenuItem && !s.a.scene.is_shut(i), .None => false }
                 let press = input is .Press { .. }
                 s.signal(.Input(Event { id: pick, input: move input }))
-                if press { assert s.a.state.presses == before + (if hears { 1 } else { 0 }) }
+                if press && s.a.state.presses != before + (if hears { 1 } else { 0 }) { s.wrong("a press did ${s.a.state.presses - before} times what it does") }
             }
         }
         s.rest()
+        if !s.fault.is_empty() { break }
     }
     move s
 }
@@ -615,6 +617,7 @@ priv fn weather(seed: u64, steps: u64, plain: bool, senseless: bool = false) -> 
 test "a random app shows what it declares, whatever happens to it" (seed: u64) {
     provide { Gauge.Estimate } {
         let s = weather(seed * 7919 + 1, 300, seed % 2 == 0, seed % 4 == 3)
+        assert s.fault == ""
         // Most of the time it stands still, so that this looked at something.
         assert s.calm > s.restless
     }

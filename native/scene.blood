@@ -167,6 +167,8 @@ pub struct Scene {
     /// The node that last had the focus, or the one before it once that is gone: Tab goes on from
     /// there. `0` if nothing had it yet.
     priv spot: u64 = 0
+    /// Scrolls that a new layout made necessary. They go before what anybody asked for.
+    priv moved: Vec<Command> = []
 }
 
 @derive(Copy) priv struct Holder { overlay: u64, before: u64 }
@@ -260,6 +262,7 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
     s.mem.places = move places
     s.mem.modal = modal
     s.mem.extents.clear()
+    s.mem.starts.clear()
     s.mem.spots.clear()
     s.sizes.fit(leaves, env)
 
@@ -314,10 +317,6 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
             // sharp, neighbours touch and no error adds up.
             nodes[i].frame = layout.Rect { x: x0 - corner.x, y: y0 - corner.y, w: pixel(x + f.w, env.scale) - x0, h: pixel(y + f.h, env.scale) - y0 }
             s.mem.places[i].frame = nodes[i].frame
-            if nodes[i].kind == .Scroll {
-                let reach = sane(layout.Rect { w: placed[k + skip].content.w, h: placed[k + skip].content.h })
-                nodes[i].extent = layout.Size { w: pixel(x + reach.w, env.scale) - x0, h: pixel(y + reach.h, env.scale) - y0 }
-            }
             if i == top && spot is .Some(p) && tie is .Some(t) {
                 p.frame = nodes[i].frame
                 s.mem.spots.insert(nodes[i].id, Spot { placed: p, anchor: t.on })
@@ -328,6 +327,17 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
             padded[i] = f.w - nodes[i].border.left - nodes[i].border.right
             inner[i] = padded[i] - nodes[i].pad.left - nodes[i].pad.right
             if nodes[i].kind == .Scroll {
+                let reach = sane(layout.Rect { w: placed[k + skip].content.w, h: placed[k + skip].content.h })
+                let extent = layout.Size { w: pixel(x + reach.w, env.scale) - x0, h: pixel(y + reach.h, env.scale) - y0 }
+                let from = starts_at(nodes[i], placed[k + skip], env.scale)
+                if from is .Some(at) {
+                    // A host scrolls from the left and the top, so what lies before those moves behind them.
+                    raw[i] = layout.Point { x: x + at.x, y: y + at.y }
+                    s.mem.starts.insert(nodes[i].id, at)
+                    if at.x > 0.0 { extent.w = nodes[i].frame.w - nodes[i].border.right + at.x }
+                    if at.y > 0.0 { extent.h = nodes[i].frame.h - nodes[i].border.bottom + at.y }
+                }
+                nodes[i].extent = extent
                 let n = nodes[i]
                 let whole = layout.Size { w: std.f64.max(n.frame.w, n.extent.w + n.border.right), h: std.f64.max(n.frame.h, n.extent.h + n.border.bottom) }
                 s.mem.extents.insert(n.id, whole)
@@ -337,6 +347,16 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
     let told = std.mem.take(mut s.mem.told)
     for t in told { if t is .Bounds { id, .. } && s.mem.index.lookup(id) is .Some(i) { s.mem.follow_around(i) } }
     s.mem.told = move told
+}
+
+/// How much of what a scrolling node holds lies before its left and its top edge, in whole pixels,
+/// or `.None` if it all begins there.
+priv fn starts_at(n: Node, p: layout.Placed, scale: f64) -> Option<layout.Point> {
+    let .Scroll(axes) = n.content else { return .None }
+    let over = p.scroll()
+    let x = if axes.x && p.from_right { pixels_up(within_reach(over.w), scale) } else { 0.0 }
+    let y = if axes.y && p.from_bottom { pixels_up(within_reach(over.h), scale) } else { 0.0 }
+    if x > 0.0 || y > 0.0 { .Some(layout.Point { x, y }) } else { .None }
 }
 
 /// The edge between two pixels that is nearest to `x`.
@@ -475,6 +495,7 @@ priv fn Scene.show<S, Msg: Storable>(
     let focused = s.mem.focused()
     if focused is .Some(id) { s.spot = id }
     let spot_at = s.find(s.spot)
+    let starts = s.mem.starts.clone()
     let drawn = move first
     let pass: u64 = 1
     let pairs = Pairs { kept: [], from: [] }
@@ -510,10 +531,34 @@ priv fn Scene.show<S, Msg: Storable>(
     let anew = focused is .Some(id) && s.find(id) is .Some(i) && pairs.from[i] == NONE
     s.nodes = move nodes
     s.mem.settle(s.nodes)
+    s.follow_starts(starts)
     s.follow_overlays()
     if anew && s.focus_on.is_none() { s.focus_on = focused }
     s.trace_focus()
     move ops
+}
+
+/// Has the platform scroll what begins at the right or at the bottom to where it is now. `before` has
+/// where each one started: the platform still shows them scrolled for that.
+priv fn Scene.follow_starts(mut s: Scene, before: Map<u64, layout.Point>) {
+    if before.is_empty() && s.mem.starts.is_empty() { return }
+    // Nobody may have taken what the last update asked for.
+    let old = std.mem.take(mut s.moved)
+    for n in s.nodes {
+        if n.kind != .Scroll { continue }
+        let was = before.lookup(n.id)
+        let now = s.mem.starts.lookup(n.id)
+        if was == now {
+            for c in old { if c is .ScrollTo { id, to, smooth } && id == n.id { s.moved.push(.ScrollTo { id, to, smooth }) } }
+            continue
+        }
+        let to = s.mem.scroll(n.id)
+        let from = now ?? layout.Point {}
+        // It starts elsewhere if it is read the other way now.
+        to = layout.Point { x: if from.x > 0.0 { std.f64.min(to.x, from.x) } else { std.f64.max(to.x, 0.0) }, y: if from.y > 0.0 { std.f64.min(to.y, from.y) } else { std.f64.max(to.y, 0.0) } }
+        s.mem.scrolls.insert(n.id, layout.Point { x: to.x - from.x, y: to.y - from.y })
+        s.moved.push(.ScrollTo { id: n.id, to, smooth: false })
+    }
 }
 
 /// The node at `at`, or the last one declared before it, that is also in the new tree with this `index`.
@@ -748,7 +793,8 @@ priv const KEY_PAGE: f64 = 0.9
 /// What components asked the platform for in the updates since the last call, and where the focus
 /// goes if an overlay opened or closed or the user pressed Tab.
 pub fn Scene.asked(mut s: Scene) -> Vec<Command> {
-    let out = std.mem.take(mut s.mem.asked)
+    let out = std.mem.take(mut s.moved)
+    for c in move std.mem.take(mut s.mem.asked) { out.push(move c) }
     let to = std.mem.replace(mut s.focus_on, .None)
     if to is .Some(id) && !moves_focus(out) {
         out.push(.Focus(id))
@@ -761,6 +807,10 @@ pub fn Scene.asked(mut s: Scene) -> Vec<Command> {
 pub fn Scene.add_asked(mut s: Scene, mut u: Update) {
     let settled = moves_focus(u.commands)
     if settled { s.focus_on = .None }
+    if !s.moved.is_empty() {
+        let own = std.mem.replace(mut u.commands, std.mem.take(mut s.moved))
+        for c in move own { u.commands.push(move c) }
+    }
     for c in move s.asked() {
         if c is .Quit { u.quit = true }
         if !(settled && c is .Focus(_)) { u.commands.push(move c) }

@@ -1,0 +1,114 @@
+// Ported from nsh crates/nsh-platform-tui/src/{app,lib}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// An app in one area of a program that draws the rest of the terminal itself with Blood's package `terminal`.
+/// The program keeps its loop and its screen; `examples/terminal_embed` shows all of it.
+namespace console
+
+/// Takes in what the terminal said, for the keys, the mouse, pastes, the focus and the colors. `screen` is the
+/// one that read it. Returns whether the app may hear of it together with what comes next.
+pub fn Stage.hear(mut s: Stage, nodes: Vec<native.Node>, e: terminal.Event, screen: terminal.Screen, now: f64) -> bool {
+    match e {
+        .Key { code, mods, kind, .. } => if key_of(code, mods, kind == terminal.KEY_REPEAT) is .Some(k) {
+            k.down = kind != terminal.KEY_RELEASE
+            let calm = !k.down || s.types(k)
+            s.key(nodes, k)
+            return calm
+        }
+        .Mouse { kind, button, col, row, mods, sub_x, sub_y } => if mouse_of(kind, button, col, row, mods, sub_x, sub_y) is .Some(m) {
+            s.mouse(nodes, m, now)
+            return m.act == .Move || m.act == .WheelUp || m.act == .WheelDown
+        }
+        .Paste { span } => s.paste(nodes, std.text.from_utf8_lossy(screen.rx.view_span(span)))
+        .Focus { gained } => s.activate(nodes, gained)
+        .Background { light, rgb } => {
+            let dark = match rgb { .Some(c) => is_dark(c), .None => !light }
+            s.recolor(s.theme.told(rgb, .None, dark))
+        }
+        .Foreground { rgb } => s.recolor(s.theme.told(.None, .Some(rgb), s.theme.dark))
+        _ => {}
+    }
+    false
+}
+
+/// An app that shows in one area. After anything that happened call `run`, then `print`, and wait no longer than
+/// `patience` says.
+pub struct Inset<S, Msg> {
+    pub app: native.Session<S, Msg>
+    /// What the app asks of the terminal is in its `errands`. The clipboard, for one, is the program's.
+    pub stage: Stage
+    /// The cells it has on the screen.
+    pub area: Rect
+    /// The app has quit.
+    pub over: bool = false
+}
+
+/// An app in `area`. It has the keyboard only after `focus`.
+pub fn Inset.new<S, Msg: Storable>(move state: S, area: Rect, theme: Theme, options: Options = Options {}) -> Inset<S, Msg> {
+    let shown = theme
+    if options.colors == .Terminal { shown.own = true }
+    let stage = Stage.new(std.num.max(area.width(), 1), std.num.max(area.height(), 1), shown)
+    stage.cell = cell_of_points(options.cell.w, options.cell.h)
+    stage.active = false
+    stage.push_env()
+    Inset { app: native.Session.new(move state, native.Env {}), stage: move stage, area }
+}
+
+/// Gives it other cells, as when the terminal got another size.
+pub fn Inset.place<S, Msg>(mut a: Inset<S, Msg>, area: Rect) {
+    a.area = area
+    a.stage.resize(std.num.max(area.width(), 1), std.num.max(area.height(), 1))
+}
+
+/// Gives or takes the keyboard. Without it no cursor and no focus shows.
+pub fn Inset.focus<S, Msg>(mut a: Inset<S, Msg>, on: bool) { a.stage.activate(a.app.scene.nodes, on) }
+
+/// Hands over an event that `screen` read, with the mouse at a cell of the whole screen. Returns whether it was
+/// for the app: keys and pastes while it has the keyboard, and the mouse over its area or dragged out of it.
+pub fn Inset.hear<S, Msg>(mut a: Inset<S, Msg>, e: terminal.Event, screen: terminal.Screen, now: f64) -> bool {
+    match e {
+        .Mouse { kind, button, col, row, mods, sub_x, sub_y } => {
+            let .Some(m) = mouse_of(kind, button, col, row, mods, sub_x, sub_y) else { return false }
+            let inside = a.area.has(m.x, m.y)
+            if !inside && !a.stage.holds() {
+                if a.stage.pointer().is_some() { a.stage.mouse(a.app.scene.nodes, Mouse { act: .Leave, x: 0, y: 0 }, now) }
+                return false
+            }
+            m.x -= a.area.left
+            m.y -= a.area.top
+            a.stage.mouse(a.app.scene.nodes, m, now)
+            true
+        }
+        // Whether the app has the keyboard is for the program to say.
+        .Focus { .. } | .Resize { .. } => false
+        .Key { .. } | .Paste { .. } => {
+            if a.stage.active { let _ = a.stage.hear(a.app.scene.nodes, e, screen, now) }
+            a.stage.active
+        }
+        _ => { let _ = a.stage.hear(a.app.scene.nodes, e, screen, now); false }
+    }
+}
+
+/// Lets the app work off what happened up to `now`, in milliseconds.
+pub fn Inset.run<S, Msg: Storable>(
+    mut a: Inset<S, Msg>, now: f64, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) needs { std.sys.Fs } {
+    if a.over { return }
+    if a.app.patience(now) == 0.0 { a.stage.tell(.Idle) }
+    if a.app.needs_frame() { a.stage.tell(.Frame) }
+    let cells = a.stage.cells()
+    a.over = provide { Sizes(cells) } { serve(mut a.stage, mut a.app, now, draw, on) }
+    if a.stage.moving(a.app.scene.nodes) { a.stage.tick(a.app.scene.nodes, now) }
+}
+
+/// Puts the app's cells into the program's grid. Its cursor is set there if the app shows one.
+pub fn Inset.print<S, Msg>(mut a: Inset<S, Msg>, mut g: terminal.Grid) {
+    if a.stage.stale { a.stage.paint(a.app.scene.nodes) }
+    a.stage.paper.print_at(mut g, a.area.left, a.area.top)
+}
+
+/// How long the program may wait before it calls `run` again, in milliseconds. Negative: until something happens.
+pub fn Inset.patience<S, Msg>(mut a: Inset<S, Msg>, now: f64) -> f64 {
+    let due = a.app.patience(now)
+    if a.app.scene.mem.wants_frame || a.stage.waits() { due = sooner(due, FRAME_MS) }
+    if a.stage.moving(a.app.scene.nodes) { due = sooner(due, a.stage.next_tick() - now) }
+    due
+}

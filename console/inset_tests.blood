@@ -1,0 +1,167 @@
+/// An app in one area of somebody else's screen, and what is typed into a node that draws its text itself.
+namespace console
+
+priv struct Pad { text: str = "", at: str = "" }
+priv enum PadMsg { Typed(str), Key(str), Pasted(str), Press, Took }
+
+/// An editor in one row: it draws its text and says where its caret is.
+priv fn pad(s: Pad, mut v: native.View<PadMsg>) {
+    v.view("page", style.new().fill()) { mut v =>
+        let id = v.open("pad", style.new().h(16.0), native.WANTS_TEXT | native.WANTS_KEYS | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP)
+        match v.take(id) {
+            .Some(.Typed(t)) => v.send(.Typed(t.clone()))
+            .Some(.Paste(t)) => v.send(.Pasted(t.clone()))
+            _ => {}
+        }
+        if v.key_at(id) is .Some(k) && k.key != "Tab" { v.send(.Key("${if k.mods != 0 { "${k.mods}+" } else { "" }}${k.key}")); v.stop() }
+        v.text("t", s.text)
+        v.close()
+        v.button("b", "Button", .Press)
+    }
+}
+
+priv fn on_pad(mut s: Pad, move m: PadMsg, mut cx: native.Cx<PadMsg>) {
+    match move m {
+        .Typed(t) => s.text.push(t)
+        .Pasted(t) => s.text.push("<$t>")
+        .Key(k) => if k == "2+v" { cx.paste(["page", "pad"]) } else { s.at = move k }
+        .Press => s.at = "pressed"
+        .Took => {}
+    }
+    cx.commands.push(.TypeAt { id: native.id(["page", "pad"]), at: layout.Rect { x: s.text.len().to_f64() * 8.0, y: 0.0, w: 1.0, h: 16.0 } })
+}
+
+test "text is typed and pasted into a node that draws it itself" {
+    provide { std.sys.SystemFs } {
+        let d: Driver<Pad, PadMsg> = open(Pad {}, Screen { cols: 20, rows: 4 })
+        d.key("Tab")
+        assert d.has_focus("id:pad")
+        for k in ["a", "B", "space", "\u{e9}"] { d.key(k) }
+        assert d.state().text == "aB \u{e9}" && d.state().at == ""
+        // What types nothing comes as a key, and so does what is held with Ctrl or Alt.
+        d.key("Enter")
+        assert d.state().at == "Enter"
+        d.key("alt+x")
+        assert d.state().at == "4+x"
+        d.key("ctrl+c")
+        assert d.state().at == "2+c" && !d.has_quit()
+        // The cursor of the terminal is where the text goes on, so that input methods show there.
+        assert d.stage().paper.cursor == .Some(Mark { x: 5, y: 0 })
+        d.paste("id:pad", "one\ntwo")
+        assert d.state().text.ends_with("<one\ntwo>")
+        // Asked for with a command, it is what was copied last.
+        d.h.stage.lend("clip")
+        d.key("ctrl+v")
+        assert d.state().text.ends_with("<clip>")
+        // Tab moves on when nothing uses it.
+        d.key("Tab")
+        assert d.has_focus("text:Button") && d.stage().paper.cursor.is_none()
+    }
+}
+
+impl rig.App<PadMsg> for Pad {
+    fn draw(s: Pad, mut v: native.View<PadMsg>) { pad(s, mut v) }
+    fn on(mut s: Pad, move msg: PadMsg, mut cx: native.Cx<PadMsg>) { on_pad(mut s, move msg, mut cx) }
+}
+
+priv fn grid_text(g: terminal.Grid, y: u64) -> str {
+    let out = ""
+    for x in 0..g.cols { out.push(terminal.cell_text(g, x, y)) }
+    out.trim_end()
+}
+
+priv fn key_event(c: u32) -> terminal.Event { .Key { code: c, mods: 0, kind: terminal.KEY_PRESS } }
+priv fn mouse_event(kind: u8, col: u32, row: u32) -> terminal.Event { .Mouse { kind, button: 0, col, row, mods: 0 } }
+
+test "an app takes one area of a screen and what happens there" {
+    provide { std.sys.SystemFs } {
+        let screen = terminal.Screen.from_caps(terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }, ui.tokens.Theme.Dark, 30, 6)
+        let a: Inset<Pad, PadMsg> = Inset.new(Pad {}, Rect.of(10, 2, 15, 3), Theme {})
+        a.run(0.0, pad, on_pad)
+        let _ = terminal.put_str(mut screen.grid, 0, 0, "the program's own", terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE })
+        a.print(mut screen.grid)
+        assert grid_text(screen.grid, 0) == "the program's own" && grid_text(screen.grid, 3) == "              Button"
+        // Without the keyboard no key is for it.
+        assert !a.hear(key_event('a'), screen, 1.0)
+        a.focus(true)
+        assert a.hear(key_event(terminal.KEY_TAB), screen, 1.0)
+        a.run(1.0, pad, on_pad)
+        assert a.hear(key_event('a'), screen, 2.0)
+        a.run(2.0, pad, on_pad)
+        a.print(mut screen.grid)
+        assert grid_text(screen.grid, 2) == "          a" && a.app.state.text == "a"
+        // Presses count from the corner of the screen, and those beside it are not for it.
+        assert !a.hear(mouse_event(terminal.MOUSE_PRESS, 2, 3), screen, 3.0)
+        assert a.hear(mouse_event(terminal.MOUSE_PRESS, 12, 3), screen, 3.0)
+        assert a.hear(mouse_event(terminal.MOUSE_RELEASE, 12, 3), screen, 3.0)
+        a.run(3.0, pad, on_pad)
+        assert a.app.state.at == "pressed"
+        // Moved, and partly beyond the edge.
+        a.place(Rect.of(26, 0, 10, 2))
+        a.run(4.0, pad, on_pad)
+        a.print(mut screen.grid)
+        assert grid_text(screen.grid, 0) == "the program's own         a" && a.app.scene.mem.env.width == 80.0
+        a.place(Rect.of(-3, 4, 10, 2))
+        a.run(5.0, pad, on_pad)
+        a.print(mut screen.grid)
+        assert grid_text(screen.grid, 5) == "utton"
+        assert a.patience(5.0) < 0.0
+    }
+}
+
+priv struct Pictures { said: str = "" }
+impl rig.App<str> for Pictures {
+    fn draw(s: Pictures, mut v: native.View<str>) { pictures(s.said, mut v) }
+    fn on(mut s: Pictures, move msg: str, mut _cx: native.Cx<str>) { s.said.push("$msg ") }
+}
+
+priv fn pictures(s: str, mut v: native.View<str>) {
+    v.view("page", style.new().fill()) { mut v =>
+        for uri in [PICTURE, "/no/such/file.png"] {
+            let id = v.add(if uri == PICTURE { "good" } else { "bad" }, .Image, style.new().size(32.0, 32.0), .Image(native.Image { uri: uri.clone() }), native.WANTS_LOAD)
+            if v.take(id) is .Some(.Loaded(ok)) { v.send(if ok { "loaded" } else { "broken" }) }
+        }
+        v.text("t", s)
+    }
+}
+
+/// Two pixels, red and blue.
+priv const PICTURE: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4zwAE/wEHAAH/4iOeWQAAAABJRU5ErkJggg=="
+
+test "an app hears once what came of loading a picture" {
+    provide { std.sys.SystemFs } {
+        let d: Driver<Pictures, str> = open(Pictures {}, Screen { cols: 20, rows: 8 })
+        assert d.state().said == "loaded broken "
+        d.wait(100.0)
+        d.resize(24, 9)
+        assert d.state().said == "loaded broken "
+        assert d.stage().paper.snapshot().contains("#ff0000")
+    }
+}
+
+priv struct Code { said: str = "" }
+impl rig.App<str> for Code {
+    fn draw(s: Code, mut v: native.View<str>) { code(s.said, mut v) }
+    fn on(mut s: Code, move msg: str, mut _cx: native.Cx<str>) { s.said.push("$msg ") }
+}
+
+priv fn code(s: str, mut v: native.View<str>) {
+    v.view("page", style.new().fill()) { mut v =>
+        let _ = v.add("f", .Input, style.new(), .Field(native.Field { text: "abc" }), native.WANTS_SELECT | native.FOCUSABLE | native.TAB_STOP)
+        if v.take(v.id_of("f")) is .Some(.Select { from, to }) { v.send("$from-$to") }
+        v.text("t", s)
+    }
+}
+
+test "a field says where its cursor is, if its app asks" {
+    provide { std.sys.SystemFs } {
+        let d: Driver<Code, str> = open(Code {}, Screen { cols: 20, rows: 4 })
+        d.key("Tab")
+        assert d.state().said == "0-3 "
+        d.key("Left")
+        d.key("shift+Right")
+        // Where it is already it is not said again.
+        d.key("shift+Right")
+        assert d.state().said == "0-3 0-0 0-1 0-2 "
+    }
+}

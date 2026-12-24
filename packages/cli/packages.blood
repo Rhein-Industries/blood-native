@@ -69,11 +69,13 @@ pub fn add_packages(v: Voice, o: AddOptions) -> u8 needs { Shell } fails { Probl
 
 /// What `add` did, by the name that the package has, which its address does not say.
 priv fn what_came(before: Manifest, now: Manifest) -> Option<str> {
+    let changed: Option<str> = .None
     for d in now.deps {
+        // One that is new counts for more than one that is allowed more on the way.
         let .Some(old) = before.deps.find({ b => b.name == d.name && b.for_tests == d.for_tests }) else { return .Some("added ${d.name}") }
-        if old != d { return .Some("changed ${d.name}") }
+        if old != d { changed = .Some("changed ${d.name}") }
     }
-    .None
+    changed
 }
 
 /// `remove`.
@@ -153,22 +155,38 @@ pub fn Project.change(p: Project, v: Voice, label: str, args: Vec<str>, failed: 
     let grants_file = if exists("${p.root}/workspace.blood") { "${p.root}/workspace.blood" } else { own_file.clone() }
     let before = (read_file(own_file)?, read_file(grants_file)?)
     let worked = try { p.change_allowing(v, label, args, own, trust, own_file, grants_file)? }
-    if worked is .Ok(true) { return }
+    if worked is .Ok(.Done) { return }
     put_back(own_file, before.0)
     put_back(grants_file, before.1)
-    let _ = worked?
+    if worked? is .Wants(wants) {
+        let files = if grants_file == own_file { "package.blood" } else { "package.blood, or a Grant in workspace.blood" }
+        let hint = if args.contains("add") { "--trust allows it, and so does this" } else { "This allows it" }
+        fail Problem {
+            message: "$failed: ${p.app.name} does not allow yet what is asked for. $hint in $files:",
+            details: std.text.join(wants.map { w => "  ${w.shown("asks to")}\n    ${w.snippet}" }, "\n"),
+        }
+    }
     // Once more, for what it says to people.
     let _ = v.must_run(label, p.package_command(args)?, failed)?
+}
+
+/// How a change of the packages went.
+priv enum Change {
+    Done
+    /// These are not allowed, and it is not for this tool to allow them.
+    Wants(Vec<Request>)
+    /// Blood refused it for another reason.
+    Refused
 }
 
 priv fn put_back(path: str, text: str) needs { std.sys.Fs } {
     if (try read_file(path)) is .Ok(now) { if now != text { write_text(path, text) ?? () } }
 }
 
-/// `change`, and whether it worked. The files are changed even when it did not.
+/// `change`, and how it went. The files may be changed even when it did not work.
 priv fn Project.change_allowing(
     p: Project, v: Voice, label: str, args: Vec<str>, own: Vec<str>, trust: bool, own_file: str, grants_file: str,
-) -> bool needs { Shell } fails { Problem } {
+) -> Change needs { Shell } fails { Problem } {
     let asked = args.clone()
     asked.insert(0, "--json") ?? ()
     let said: Vec<str> = []
@@ -177,20 +195,21 @@ priv fn Project.change_allowing(
         let out = v.run_step(label, p.package_command(asked)?, .Apart)?
         if succeeded(out.status) {
             for s in said { v.note(s) }
-            return true
+            return .Done
         }
         let reply = std.json.decode<PackageReply>(out.stdout) ?? PackageReply {}
         if idle_grants(reply.error) is .Some((first, last)) {
             let text = read_file(grants_file)?
             let rest = without_grants(text, first, last)?
-            if rest == text { return false }
+            if rest == text { return .Refused }
             write_text(grants_file, rest)?
             continue
         }
         let wants = reply.required.clone()
-        if wants.is_empty() || (!trust && wants.any({ w => !own.contains(w.root()) })) { return false }
+        if wants.is_empty() { return .Refused }
+        if !trust && wants.any({ w => !own.contains(w.root()) }) { return .Wants(move wants) }
         for w in wants {
-            said.push(w.shown())
+            said.push(w.shown("may"))
             if w.direct && !w.cli_flags.is_empty() && p.manifest.dependency(w.name) is .None {
                 for flag in w.cli_flags.split(" ") { asked.push(flag.clone()) }
             } else {
@@ -199,7 +218,7 @@ priv fn Project.change_allowing(
             }
         }
     }
-    false
+    .Refused
 }
 
 /// The grants that Blood does not want any more, by the first or the last package they name: those of a package
@@ -215,13 +234,13 @@ priv fn idle_grants(error: str) -> Option<(str, str)> {
 /// The package of the app that brings it in.
 priv fn Request.root(w: Request) -> str { if w.direct || w.via.is_empty() { w.name.clone() } else { w.via[0].clone() } }
 
-/// `vt may use Env, for termview`.
-priv fn Request.shown(w: Request) -> str {
-    let may: Vec<str> = []
-    if !w.caps.is_empty() { may.push("use ${std.text.join(w.caps, ", ")}") }
-    if w.allow_ffi { may.push("call C") }
+/// `vt may use Env, for termview`, or with another verb.
+fn Request.shown(w: Request, verb: str) -> str {
+    let what: Vec<str> = []
+    if !w.caps.is_empty() { what.push("use ${std.text.join(w.caps, ", ")}") }
+    if w.allow_ffi { what.push("call C") }
     let above = if w.via.len() > 1 { ", for ${w.via[w.via.len() - 2]}" } else { "" }
-    "${w.name} may ${std.text.join(may, " and ")}$above"
+    "${w.name} $verb ${std.text.join(what, " and ")}$above"
 }
 
 /// Whether the text says where a package is, and not what it is called.

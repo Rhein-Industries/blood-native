@@ -1,0 +1,225 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/commands/helpers.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Questions about a state: which nodes and marks are active, with which attributes, and where a mark
+/// or a parent reaches.
+namespace richtext
+
+/// Whether `attrs` has all of `wanted` with the same values. One that is missing counts as null, and
+/// numbers are compared as such: `1` is `1.0`.
+priv fn has_attrs(attrs: Attrs, wanted: Attrs) -> bool {
+    for w in wanted.items() {
+        let .Some(has) = attrs.get_view(w.name) else {
+            if !w.value.is_null() { return false }
+            continue
+        }
+        if has == w.value { continue }
+        let .Some(a) = has.as_f64() else { return false }
+        if w.value.as_f64() != .Some(a) { return false }
+    }
+    true
+}
+
+/// `base` with the values of `over` set over it.
+priv fn merged_attrs(base: Attrs, over: Attrs) -> Attrs {
+    let out = base.clone()
+    for a in over.items() { out.set(a.name, a.value.clone()) }
+    out
+}
+
+/// Where the innermost node around `pos` that `accept` takes starts. The document itself is not asked.
+pub fn parent_where(doc: Node, pos: u64, accept: |Node| -> bool) -> Option<u64> {
+    let p = resolve_in(doc, pos)
+    let d = p.depth
+    while d > 0 {
+        if accept(p.node(d)) { return .Some(p.before(d)) }
+        d -= 1
+    }
+    .None
+}
+
+priv fn mark_like(marks: Vec<Mark>, kind: MarkType, attrs: Attrs) -> bool { marks.any({ m => m.kind == kind && has_attrs(m.attrs, attrs) }) }
+
+/// How far the mark at `pos` goes over the nodes next to each other that have it. With no `attrs` it
+/// is the mark that is there; others of its type with other attributes end it. None when there is
+/// none.
+pub fn mark_range(doc: Node, pos: u64, kind: MarkType, attrs: Option<Attrs> = .None) -> Option<Range> {
+    let p = resolve_in(doc, pos)
+    let parent = p.parent()
+    let nodes = parent.content.nodes
+    let at = p.index(p.depth)
+    let start = p.pos - p.text_offset()
+    if at == nodes.len() || kind.find_in(nodes[at].marks) is .None {
+        // Else the one that ends here.
+        if p.text_offset() > 0 || at == 0 || kind.find_in(nodes[at - 1].marks) is .None { return .None }
+        at -= 1
+        start -= nodes[at].size()
+    }
+    let wanted = attrs ?? (kind.find_in(nodes[at].marks) ?? return .None).attrs
+    if !mark_like(nodes[at].marks, kind, wanted) { return .None }
+    let end = start + nodes[at].size()
+    let first = at
+    while first > 0 && mark_like(nodes[first - 1].marks, kind, wanted) {
+        first -= 1
+        start -= nodes[first].size()
+    }
+    let next = at + 1
+    while next < nodes.len() && mark_like(nodes[next].marks, kind, wanted) {
+        end += nodes[next].size()
+        next += 1
+    }
+    .Some(Range { from: start, to: end })
+}
+
+/// A mark and where it is.
+@derive(Eq) pub struct MarkedRange { pub mark: Mark, pub from: u64, pub to: u64 }
+
+/// The marks between two positions, each with the node that has it. At one position those of text
+/// put there, with how far each goes.
+pub fn marks_between(doc: Node, from: u64, to: u64) -> Vec<MarkedRange> {
+    let out: Vec<MarkedRange> = []
+    if from == to {
+        for m in resolve_in(doc, from).marks() {
+            if mark_range(doc, from, m.kind) is .Some(r) { out.push(MarkedRange { mark: m.clone(), from: r.from, to: r.to }) }
+        }
+        return out
+    }
+    let w = doc.walk(from, to)
+    while w.next() {
+        for m in w.node().marks { out.push(MarkedRange { mark: m.clone(), from: w.pos(), to: w.pos() + w.node().size() }) }
+    }
+    out
+}
+
+/// Whether all of the selection that can have a mark of a type has one with these attributes. A
+/// cursor: whether text typed there gets it.
+pub fn EditorState.is_mark_active(s: EditorState, kind: MarkType, attrs: Attrs = Attrs {}) -> bool {
+    if s.selection.is_empty() {
+        let marks = s.stored_marks ?? resolve_in(s.doc, s.selection.from()).marks()
+        return mark_like(marks, kind, attrs)
+    }
+    let total: u64 = 0
+    let marked: u64 = 0
+    let excluded: u64 = 0
+    for range in s.selection.ranges(s.doc) {
+        let w = s.doc.walk(range.from, range.to)
+        while w.next() {
+            let n = w.node()
+            if n.inline_content() && !n.kind.allows_mark_type(s.schema, kind) {
+                w.skip()
+                continue
+            }
+            if !n.is_text() && n.marks.len() == 0 { continue }
+            let size = std.num.min<u64>(range.to, w.pos() + n.size()) - std.num.max<u64>(range.from, w.pos())
+            total += size
+            for m in n.marks {
+                if m.kind == kind { if has_attrs(m.attrs, attrs) { marked += size } }
+                else if m.kind.excludes(s.schema, kind) { excluded += size }
+            }
+        }
+    }
+    // Text that cannot have it, like code, does not count against it.
+    marked > 0 && marked + excluded >= total
+}
+
+/// Whether the selection is in a node of a type with these attributes, or all of it is in such nodes.
+pub fn EditorState.is_node_active(s: EditorState, kind: NodeType, attrs: Attrs = Attrs {}) -> bool {
+    let from = s.selection.from()
+    let to = s.selection.to()
+    let found = false
+    let covered: u64 = 0
+    let w = s.doc.walk(from, to)
+    while w.next() {
+        let n = w.node()
+        if n.is_text() || n.kind != kind || !has_attrs(n.attrs, attrs) { continue }
+        found = true
+        covered += std.num.min<u64>(to, w.pos() + n.size()) - std.num.max<u64>(from, w.pos())
+    }
+    if from == to { found } else { covered >= to - from }
+}
+
+/// Whether the node or mark type `name` is active with these attributes.
+pub fn EditorState.is_active(s: EditorState, name: str, attrs: Attrs = Attrs {}) -> bool {
+    if s.schema.node_type(name) is .Some(kind) { return s.is_node_active(kind, attrs) }
+    if s.schema.mark_type(name) is .Some(kind) { return s.is_mark_active(kind, attrs) }
+    false
+}
+
+/// Whether the selected blocks have an attribute with this value, like `textAlign`.
+pub fn EditorState.has_attr(s: EditorState, name: str, value: std.json.Value) -> bool {
+    let wanted = Attrs.new().with(name, value.clone())
+    let from = s.selection.from()
+    let to = s.selection.to()
+    let w = s.doc.walk(from, to)
+    let covered: u64 = 0
+    let found = false
+    while w.next() {
+        let n = w.node()
+        if n.is_text() || !has_attrs(n.attrs, wanted) { continue }
+        found = true
+        covered += std.num.min<u64>(to, w.pos() + n.size()) - std.num.max<u64>(from, w.pos())
+    }
+    if from == to { found } else { covered >= to - from }
+}
+
+/// The attributes of the first mark of a type in the selection, or of the one text typed next gets.
+/// Empty when there is none.
+pub fn EditorState.mark_attrs(s: EditorState, kind: MarkType) -> Attrs {
+    if s.selection.is_empty() {
+        if s.stored_marks is .Some(stored) && kind.find_in(stored) is .Some(m) { return m.attrs.clone() }
+        return match kind.find_in(resolve_in(s.doc, s.selection.head()).marks()) { .Some(m) => m.attrs.clone(), .None => Attrs.new() }
+    }
+    let w = s.doc.walk(s.selection.from(), s.selection.to())
+    while w.next() { if kind.find_in(w.node().marks) is .Some(m) { return m.attrs.clone() } }
+    Attrs.new()
+}
+
+/// The attributes of the last node of a type that is selected or that the selection is in. Empty when
+/// there is none.
+pub fn EditorState.node_attrs(s: EditorState, kind: NodeType) -> Attrs {
+    let out = Attrs.new()
+    let w = s.doc.walk(s.selection.from(), s.selection.to())
+    while w.next() { if w.node().kind == kind { out = w.node().attrs.clone() } }
+    out
+}
+
+/// The attributes that the node or mark type `name` has in the selection.
+pub fn EditorState.attrs_of(s: EditorState, name: str) -> Attrs {
+    if s.schema.node_type(name) is .Some(kind) { return s.node_attrs(kind) }
+    if s.schema.mark_type(name) is .Some(kind) { return s.mark_attrs(kind) }
+    Attrs.new()
+}
+
+/// Whether the selection is a cursor at the start of its parent.
+pub fn EditorState.is_at_start_of_parent(s: EditorState) -> bool { s.selection.is_empty() && resolve_in(s.doc, s.selection.from()).parent_offset == 0 }
+
+/// Whether the selection is a cursor at the end of its parent.
+pub fn EditorState.is_at_end_of_parent(s: EditorState) -> bool {
+    let p = resolve_in(s.doc, s.selection.to())
+    s.selection.is_empty() && p.parent_offset == p.parent().content.size
+}
+
+/// Whether the anchor is at the end of the last text in the innermost node of a type around the
+/// selection, one level down: the end of the paragraph of a list item.
+priv fn is_at_end_of(s: EditorState, kind: NodeType) -> bool {
+    let .Some(at) = parent_where(s.doc, s.selection.from()) { n => n.kind == kind } else { return false }
+    let .Some(n) = s.doc.node_at(at) else { return false }
+    s.selection.anchor() + 1 == at + 1 + n.content.size
+}
+
+/// Whether there is nothing in a node: no text, and only nodes in which there is nothing. A leaf that
+/// is not text, like an image, is something. With `ignore_whitespace` blank text and line breaks are
+/// nothing.
+pub fn Node.is_empty(n: Node, schema: Schema, ignore_whitespace: bool = false) -> bool {
+    if ignore_whitespace {
+        if schema.linebreak_replacement() == .Some(n.kind) { return true }
+        if n.is_text() { return n.text.trim() == "" }
+    }
+    if n.is_text() { return n.text == "" }
+    if n.len() == 0 { return !n.is_atom() && !n.is_leaf() }
+    if n.is_atom() { return false }
+    for c in n.content.nodes { if !c.is_empty(schema, ignore_whitespace) { return false } }
+    true
+}
+
+/// Whether nothing is in the document but its first textblock, and that is empty: when a placeholder
+/// for the whole editor shows.
+pub fn EditorState.is_empty(s: EditorState) -> bool { s.doc.is_empty(s.schema) }

@@ -1,0 +1,305 @@
+// Ported from nsh crates/nsh-core/src/storage.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace appdata
+
+/// What one app's storage holds at most, in UTF-8 bytes of its keys and values together.
+pub const STORAGE_QUOTA: u64 = 5 * 1024 * 1024
+
+/// One change of a storage's entries.
+@derive(Eq, Show)
+pub enum StorageChange {
+    Set { key: str, value: str }
+    Remove { key: str }
+    Clear
+}
+
+/// The key a change is about. `.None` when every key goes.
+pub fn StorageChange.key(change: StorageChange) -> Option<view str> {
+    match change {
+        .Set { key, .. } => .Some(key),
+        .Remove { key } => .Some(key),
+        .Clear => .None,
+    }
+}
+
+/// The value a change sets.
+pub fn StorageChange.value(change: StorageChange) -> Option<view str> {
+    match change {
+        .Set { value, .. } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// A value was not kept. The storage is as it was.
+@derive(Copy, Eq)
+pub enum StorageFull {
+    /// The entries would take `bytes`, more than the `quota`.
+    OverQuota { bytes: u64, quota: u64 }
+    /// The device had no room for the `bytes` of a key and its value.
+    Refused { bytes: u64 }
+}
+
+impl Show for StorageFull {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .OverQuota { bytes, quota } => s.push("storage is full: ${bytes} bytes would exceed the quota of ${quota}"),
+            .Refused { bytes } => s.push("the device refused to keep ${bytes} bytes"),
+        }
+    }
+}
+
+/// One of several parts of a program that share a storage and hear what the others change
+/// ([[Storage.watch]]).
+@derive(Copy, Eq, Show)
+pub struct Watcher { priv id: u64 = 0 }
+
+/// An app's stored values: text by key, in key order, at most [[STORAGE_QUOTA]] of it.
+///
+/// This is the state. It changes at once and does no work of its own, so it can sit in an app's
+/// state and change with a message. What changed is kept by [[StorageFile.save]], or by a host
+/// that takes the changes itself ([[Storage.take_unsaved]]).
+pub struct Storage {
+    priv entries: std.BTreeMap<str, str>
+    /// Of the keys and values, in UTF-8.
+    priv bytes: u64 = 0
+    priv quota: u64 = STORAGE_QUOTA
+    /// Every entry went since the changes were last taken.
+    priv cleared: bool = false
+    /// The keys changed since then.
+    priv dirty: std.BTreeSet<str>
+    priv watchers: Vec<Hearing>
+    priv last_watcher: u64 = 0
+}
+
+/// What one watcher has not read yet.
+priv struct Hearing { watcher: Watcher, changes: Vec<StorageChange> }
+
+pub fn Storage.new(quota: u64 = STORAGE_QUOTA) -> Storage {
+    Storage {
+        entries: std.BTreeMap.new<str, str>(),
+        quota: quota,
+        dirty: std.BTreeSet.new<str>(),
+        watchers: [],
+    }
+}
+
+/// A storage that starts with `entries`, as they were kept. They count toward the quota.
+pub fn Storage.of(entries: Vec<(str, str)>, quota: u64 = STORAGE_QUOTA) -> Storage {
+    let s = Storage.new(quota)
+    for entry in entries {
+        let (key, value) = entry
+        put(mut s, key, value)
+    }
+    s
+}
+
+pub fn Storage.get(s: Storage, key: str) -> Option<str> { s.entries.get_cloned(key) }
+
+/// The value of `key` without a copy.
+pub fn Storage.get_view(s: Storage, key: str) -> Option<view str> { s.entries.get_view(key) }
+
+pub fn Storage.has(s: Storage, key: str) -> bool { s.entries.contains(key) }
+
+pub fn Storage.len(s: Storage) -> u64 { s.entries.len() }
+
+pub fn Storage.is_empty(s: Storage) -> bool { s.entries.is_empty() }
+
+/// The bytes the entries take of the quota.
+pub fn Storage.bytes(s: Storage) -> u64 { s.bytes }
+
+/// The keys, in order.
+pub fn Storage.keys(s: Storage) -> Vec<str> { s.entries.keys_cloned() }
+
+/// The entries, in key order.
+pub fn Storage.entries(s: Storage) -> Vec<(str, str)> { s.entries.entries_cloned() }
+
+/// Keeps `value` for `key`. Fails when it does not fit the quota and leaves the entries as they
+/// were; an entry of a storage already over its quota may still be replaced by one that takes no
+/// more. `by` is the watcher that makes the change and so does not hear it.
+pub fn Storage.set(mut s: Storage, key: str, value: str, by: Watcher = Watcher {}) fails { StorageFull } {
+    if !admit(s, key, value)? { return }
+    put(mut s, key, value)
+    s.dirty.insert(key.clone())
+    tell(mut s, by, .Set { key: key.clone(), value: value.clone() })
+}
+
+/// [[Storage.set]] for a device that may refuse a value, as a browser does. `keep` keeps the
+/// change and answers whether it could: a change it refused is not made. One it kept is not among
+/// the unsaved ones, unless a [[Storage.clear]] is: the device then has it to do once more, after it
+/// cleared.
+pub fn Storage.set_kept(mut s: Storage, key: str, value: str, by: Watcher, keep: |StorageChange| -> bool) fails { StorageFull } {
+    if !admit(s, key, value)? { return }
+    let change: StorageChange = .Set { key: key.clone(), value: value.clone() }
+    if !keep(change) { fail .Refused { bytes: key.len() + value.len() } }
+    put(mut s, key, value)
+    kept_elsewhere(mut s, key)
+    tell(mut s, by, change)
+}
+
+/// Whether there was an entry to remove.
+pub fn Storage.remove(mut s: Storage, key: str, by: Watcher = Watcher {}) -> bool {
+    if !drop_entry(mut s, key) { return false }
+    s.dirty.insert(key.clone())
+    tell(mut s, by, .Remove { key: key.clone() })
+    true
+}
+
+pub fn Storage.clear(mut s: Storage, by: Watcher = Watcher {}) {
+    if s.is_empty() { return }
+    s.entries.clear()
+    s.bytes = 0
+    s.dirty.clear()
+    s.cleared = true
+    tell(mut s, by, .Clear)
+}
+
+/// A value of any JSON type, such as a settings struct. `.None` where the entry is missing or
+/// holds no such value.
+pub fn Storage.get_as<T: std.Json>(s: Storage, key: str) -> Option<T> {
+    match s.entries.get_view(key) {
+        .Some(text) => try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None },
+        .None => .None,
+    }
+}
+
+/// Keeps a value of any JSON type, as its JSON text.
+pub fn Storage.set_as<T: std.Json>(mut s: Storage, key: str, value: T, by: Watcher = Watcher {}) fails { StorageFull } {
+    s.set(key, std.json.encode(value), by)?
+}
+
+/// Whether something changed that was not taken to be kept.
+pub fn Storage.has_unsaved(s: Storage) -> bool { s.cleared || !s.dirty.is_empty() }
+
+/// The changes since they were last taken, for a host that keeps them itself: a key changed twice
+/// is in them once, as it is now.
+pub fn Storage.take_unsaved(mut s: Storage) -> Vec<StorageChange> {
+    let changes: Vec<StorageChange> = []
+    if s.cleared { changes.push(.Clear) }
+    let cleared = s.cleared
+    for key in s.dirty.to_vec_cloned() {
+        match s.entries.get_view(key) {
+            .Some(value) => changes.push(.Set { key: key.clone(), value: value.to_owned() }),
+            // A clear removed it already.
+            .None => if !cleared { changes.push(.Remove { key: key.clone() }) },
+        }
+    }
+    s.cleared = false
+    s.dirty.clear()
+    changes
+}
+
+/// Starts to hear the changes others make from here on.
+pub fn Storage.watch(mut s: Storage) -> Watcher {
+    s.last_watcher += 1
+    let watcher = Watcher { id: s.last_watcher }
+    s.watchers.push(Hearing { watcher, changes: [] })
+    watcher
+}
+
+pub fn Storage.unwatch(mut s: Storage, watcher: Watcher) {
+    s.watchers.retain { h => h.watcher != watcher }
+}
+
+/// What others changed since `watcher` last asked, in order. A watcher asks as often as it draws:
+/// what it does not read is held for it.
+pub fn Storage.heard(mut s: Storage, watcher: Watcher) -> Vec<StorageChange> {
+    let out: Vec<StorageChange> = []
+    for h in mut s.watchers {
+        if h.watcher == watcher { std.mem.swap(mut h.changes, mut out) }
+    }
+    out
+}
+
+/// Another program changed what is kept, as another tab of a browser does. The change is made here
+/// without being kept again, and every watcher hears it. One that changes nothing is not told.
+///
+/// The later change counts: it takes the place of one to the same key that this app did not save yet.
+pub fn Storage.changed_elsewhere(mut s: Storage, change: StorageChange) {
+    let changed = match change {
+        .Set { key, value } => {
+            if s.entries.get_view(key) == .Some(value) { false } else {
+                put(mut s, key, value)
+                kept_elsewhere(mut s, key)
+                true
+            }
+        },
+        .Remove { key } => drop_entry(mut s, key),
+        .Clear => {
+            let had = !s.is_empty()
+            s.entries.clear()
+            s.bytes = 0
+            had
+        },
+    }
+    if changed { tell(mut s, Watcher {}, change) }
+}
+
+/// Another program changed what is kept in a way it did not say: `entries` is what is kept now.
+/// Every watcher hears what differs, in key order. What this app changed and did not save yet stays
+/// as it made it, for its next save writes that over `entries`.
+pub fn Storage.reloaded(mut s: Storage, entries: Vec<(str, str)>) {
+    let now = Storage.of(if s.cleared { [] } else { entries.clone() }, s.quota)
+    for key in s.dirty.to_vec_cloned() {
+        match s.entries.get_view(key) {
+            .Some(mine) => put(mut now, key, mine.to_owned()),
+            .None => { let _ = drop_entry(mut now, key) },
+        }
+    }
+    for change in differences(s, now) { s.changed_elsewhere(change) }
+}
+
+/// Whether the entries would change, and may.
+priv fn admit(s: Storage, key: str, value: str) -> bool fails { StorageFull } {
+    let old: u64 = 0
+    if s.entries.get_view(key) is .Some(was) {
+        if was == value { return false }
+        old = key.len() + was.len()
+    }
+    let bytes = s.bytes - old + key.len() + value.len()
+    if bytes > s.quota && bytes > s.bytes { fail .OverQuota { bytes, quota: s.quota } }
+    true
+}
+
+/// The device has the entry of `key` already. A clear it has yet to do would take it away again, so
+/// it is then kept once more after that.
+priv fn kept_elsewhere(mut s: Storage, key: str) {
+    let _ = if s.cleared { s.dirty.insert(key.clone()) } else { s.dirty.remove(key) }
+}
+
+priv fn put(mut s: Storage, key: str, value: str) {
+    match s.entries.replace(key.clone(), value.clone()) {
+        .Some(old) => s.bytes = s.bytes - old.len() + value.len(),
+        .None => s.bytes += key.len() + value.len(),
+    }
+}
+
+priv fn drop_entry(mut s: Storage, key: str) -> bool {
+    match s.entries.remove(key) {
+        .Some(old) => {
+            s.bytes -= key.len() + old.len()
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn tell(mut s: Storage, by: Watcher, change: StorageChange) {
+    for h in mut s.watchers {
+        if h.watcher != by { h.changes.push(change.clone()) }
+    }
+}
+
+priv fn differences(was: Storage, now: Storage) -> Vec<StorageChange> {
+    let keys = was.entries.keys_cloned()
+    now.entries.for_each { key, _ => if !was.has(key) { keys.push(key.clone()) } }
+    keys.sort()
+    let out: Vec<StorageChange> = []
+    for key in keys {
+        match now.entries.get_view(key) {
+            .Some(value) => if was.entries.get_view(key) != .Some(value) {
+                out.push(.Set { key: key.clone(), value: value.to_owned() })
+            },
+            .None => out.push(.Remove { key: key.clone() }),
+        }
+    }
+    out
+}

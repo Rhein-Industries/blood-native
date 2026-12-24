@@ -1,0 +1,114 @@
+// Ported from nsh crates/nsh-updater/src/lib.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+test "plain http is for this machine, not for its user info" {
+    // The host of the first four is evil.dev: "localhost:80" is a user name and password.
+    let refused: Vec<str> = [
+        "http://localhost:80@evil.dev/latest.json",
+        "http://127.0.0.1:x@evil.dev/a.tar.gz",
+        "http://[::1]:80@evil.dev/",
+        "HTTP://LOCALHOST:80@evil.dev/latest.json",
+        "http://user@localhost/a",
+        "https://user@host/a.tar.gz",
+        "HTTPS://user:pass@cdn.example.com/a",
+        "https:///a",
+        "http://[::1]evil.dev/a",
+        "http://localhost:bad/a",
+        "http://localhost:+80/a",
+        "http://localhost.evil.dev/a",
+        "http://localhost:65536/a",
+        "https://[::1/a",
+        "https://[]/a",
+        "https://a]b/a",
+        "https://evil.dev\\@good.dev/a",
+        "ftp://example.com/a",
+        "example.com/a",
+        "",
+    ]
+    for url in refused { assert check_url(url) is .Err(_) }
+    let taken: Vec<str> = [
+        "http://localhost",
+        "http://localhost:8080/latest.json",
+        "http://127.0.0.1/a",
+        "http://[::1]:3000/a",
+        "HTTPS://cdn.example.com/a",
+        "Https://CDN.Example.COM:8443/a?b=1#c",
+        "https://cdn.example.com/pkg@1.2.3/app.tar.gz",
+        "http://LOCALHOST:8080/a",
+        "HTTP://LocalHost/latest.json",
+        "HTTP://127.0.0.1:8080/a",
+        "HTTP://[::1]:3000/a",
+        "http://localhost?feed=1",
+        "http://localhost#top",
+        "http://127.0.0.1?feed=1",
+        "http://[::1]?feed=1",
+        "http://[::1]#frag",
+        "http://localhost:8080?feed=1",
+        "http://localhost:/a",
+    ]
+    for url in taken { assert check_url(url) is .Ok(_) }
+}
+
+test "a url with a space or a control character can't split a request" {
+    for url in ["https://a.dev/x\r\nHost: evil.dev", "https://a.dev/a b", "https://a.dev/\0", "https://a.dev/\t"] {
+        assert check_url(url) is .Err(_)
+        assert http_origin(url) is .None
+    }
+}
+
+test "plain http origins leave out the default port" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("http://10.0.0.2/a", .Some("http://10.0.0.2")),
+        ("http://10.0.0.2:80/a", .Some("http://10.0.0.2")),
+        ("http://10.0.0.2:080/a", .Some("http://10.0.0.2")),
+        ("http://10.0.0.2:/a", .Some("http://10.0.0.2")),
+        ("HTTP://Example.COM:8080", .Some("http://example.com:8080")),
+        ("http://[::1]:80/a", .Some("http://[::1]")),
+        ("http://[::1]:/a", .Some("http://[::1]")),
+        ("https://10.0.0.2/a", .None),
+        ("http://user@10.0.0.2/a", .None),
+        ("http://10.0.0.2:+80/a", .None),
+    ]
+    for (url, want) in cases { assert http_origin(url) == want }
+}
+
+test "relative urls resolve against the manifest" {
+    let base = "https://example.com/app/latest.json?x=1"
+    let cases: Vec<(str, str, str)> = [
+        (base.clone(), "app.tar", "https://example.com/app/app.tar"),
+        (base.clone(), "https://cdn.example.com/a.tar", "https://cdn.example.com/a.tar"),
+        // An absolute path keeps the manifest's origin only.
+        (base.clone(), "/dl/app.tar", "https://example.com/dl/app.tar"),
+        ("https://example.com", "/dl/app.tar", "https://example.com/dl/app.tar"),
+        ("https://example.com", "app.tar", "https://example.com/app.tar"),
+        // `://` in the query doesn't make a relative URL absolute.
+        (base.clone(), "app.tar?from=https://mirror.example.com/a", "https://example.com/app/app.tar?from=https://mirror.example.com/a"),
+        // `//host` takes the manifest's scheme, whether or not that has a path.
+        (base.clone(), "//cdn.example.com/app.tar", "https://cdn.example.com/app.tar"),
+        ("https://example.com", "//cdn.example.com/app.tar", "https://cdn.example.com/app.tar"),
+        ("https://example.com?feed=1", "//cdn.example.com/app.tar", "https://cdn.example.com/app.tar"),
+        ("http://10.0.0.2/app/latest.json", "//evil.dev/a.tar", "http://evil.dev/a.tar"),
+        ("http://10.0.0.2", "//evil.dev/a.tar", "http://evil.dev/a.tar"),
+        (base.clone(), "//cdn.example.com/a.tar?from=https://mirror.example.com/a", "https://cdn.example.com/a.tar?from=https://mirror.example.com/a"),
+    ]
+    for (from, url, want) in cases { assert resolve_url(from, url) == want }
+    // What it makes is still checked: user info, no host.
+    assert check_url(resolve_url(base, "//user@host/a.tar.gz")) is .Err(_)
+    assert check_url(resolve_url(base, "///evil.dev/a.tar.gz")) is .Err(_)
+}
+
+test "a redirect goes to https, or stays on a plain-http origin" {
+    let cases: Vec<(str, str, bool)> = [
+        ("https://a.dev/x", "https://cdn.dev/x", true),
+        ("https://a.dev/x", "http://a.dev/x", false),
+        ("http://10.0.0.2/x", "https://a.dev/x", true),
+        ("http://10.0.0.2/x", "http://10.0.0.2:80/y", true),
+        ("http://10.0.0.2/x", "http://10.0.0.2:81/y", false),
+        ("http://10.0.0.2/x", "http://10.0.0.3/y", false),
+        ("https://a.dev/x", "http://localhost:9/y", true),
+        ("https://a.dev/x", "https://user@a.dev/y", false),
+        ("https://a.dev/x", "/y", false),
+        ("http://10.0.0.2/x", "file:///etc/passwd", false),
+    ]
+    for (from, to, want) in cases { assert may_redirect(from, to) == want }
+}

@@ -1,0 +1,151 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/state/editor_state.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace richtext
+
+test "a state starts with the least there can be" {
+    let s = test_schema()?
+    let state = EditorState.new(s.clone())?
+    assert state.doc().debug(s) == "doc(paragraph)"
+    assert state.selection() == Selection.cursor_at(1)
+    assert state.revision() == 0
+    assert (try EditorState.new(s.clone(), StateOptions { doc: .Some(tn(s, "doc", [tt(s, "x")])?) })) is .Err(_)
+    assert (try EditorState.new(s.clone(), StateOptions { selection: .Some(Selection.cursor_at(8)) })) is .Err(_)
+}
+
+test "a transaction changes the state" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    let tr = state.tr()
+    tr.insert_text(s, "hi")?
+    tr.is_scrolling = true
+    state.apply(tr)?
+    assert state.doc().text_content(s) == "hi"
+    assert state.selection() == Selection.cursor_at(3)
+    assert state.revision() == 1
+    assert state.scroll_count() == 1
+}
+
+test "a transaction for another state is refused" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    let late = state.tr()
+    late.insert_text(s, "late")?
+    let still = state.tr()
+    state.apply(state.tr())?
+    // Nothing of the document changed, so this one still fits.
+    state.apply(still)?
+    let tr = state.tr()
+    tr.insert_text(s, "x")?
+    state.apply(tr)?
+    assert (try state.apply(late)) is .Err(_)
+    assert state.doc().text_content(s) == "x"
+    assert state.revision() == 3
+}
+
+test "a document that breaks the schema is refused whole" {
+    let s = test_schema()?
+    let state = state_of(s, [tn(s, "heading", [])?, tp(s, "")?])?
+    let tr = state.tr()
+    tr.insert_text_at(s, "ok", 3, 3)?
+    tr.transform.set_node_attr(s, 0, "level", .Str("not a number"))?
+    assert try { state.apply(tr)?; "" } catch { e => error_kind(e) } == "attr"
+    assert state.doc().text_content(s) == ""
+    assert state.revision() == 0
+    assert state.history().undo_depth() == 0
+}
+
+test "what breaks the schema is found wherever it moved to" {
+    let s = test_schema()?
+    let heading = tn(s, "blockquote", [tn(s, "heading", [tt(s, "b")])?])?
+    let state = state_of(s, [tp(s, "a")?, heading, tp(s, "c")?])?
+    // A quote without anything in it, two levels down in what is put in.
+    let empty = tn(s, "blockquote", [tp(s, "x")?, tn(s, "blockquote", [])?])?
+    for what in 0..6 {
+        let tr = state.tr()
+        let bad = what % 2 == 0
+        if bad { tr.transform.insert(s, 3, [empty.clone()])? } else { tr.transform.set_node_attr(s, 4, "level", .Str("no number"))? }
+        assert (try tr.doc().check(s)) is .Err(_)
+        match what / 2 {
+            0 => {},
+            1 => tr.insert_text_at(s, "more", 1, 2)?,
+            _ => tr.transform.delete(s, 0, 3)?,
+        }
+        assert (try tr.doc().check(s)) is .Err(_)
+        assert (try state.apply(tr)) is .Err(_)
+        assert state.revision() == 0
+    }
+}
+
+test "transactions answer each other until none does" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    let tr = state.tr()
+    tr.insert_text_at(s, "x", 1, 1)?
+    // One answer to what was typed, and one to that.
+    let applied = state.apply_all(tr) { now, news =>
+        let text = now.doc().text_content(now.schema())
+        if text.len >= 3 { return .None }
+        let more = now.tr()
+        more.insert_text_at(now.schema(), if news[0].is_appended { "b" } else { "a" }, 1, 1) ?? return .None
+        .Some(more)
+    }?
+    assert state.doc().text_content(s) == "bax"
+    assert applied.len() == 3
+    assert !applied[0].is_appended
+    assert applied[1].is_appended && applied[2].is_appended
+    assert state.revision() == 3
+    // They are undone together.
+    assert state.history().undo_depth() == 1
+    let .Some(undo) = state.undo() else { assert false }
+    state.apply(undo.clone())?
+    assert state.doc().text_content(s) == ""
+}
+
+test "answers without an end leave the state as it was" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "")?])?
+    let result = try state.apply_all(state.tr()) { now, _ =>
+        let more = now.tr()
+        more.insert_text_at(now.schema(), "x", 1, 1) ?? return .None
+        .Some(more)
+    }
+    assert result is .Err(_)
+    assert state.revision() == 0
+    assert state.doc().text_content(s) == ""
+}
+
+test "a state reads and writes JSON" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "hello")?])?
+    let tr = state.tr()
+    tr.set_selection(Selection.text(2, 4))?
+    state.apply(tr)?
+    let written = state.to_json()
+    let back = EditorState.from_json(s.clone(), written)?
+    assert back.doc() == state.doc()
+    assert back.selection() == state.selection()
+    assert back.to_json() == written
+    let marked = state.tr()
+    marked.set_selection(Selection.cursor_at(2))?
+    marked.set_stored_marks(.Some([s.mark("em", Attrs.new())?]))
+    state.apply(marked)?
+    assert EditorState.from_json(s.clone(), state.to_json())?.stored_marks() == .Some([s.mark("em", Attrs.new())?])
+    for bad in ["{}", r#"{"doc": {"type": "doc"}}"#, r#"{"doc": {"type": "doc", "content": [{"type": "paragraph"}]}, "selection": {"type": "x"}}"#] {
+        let value = json(bad)?
+        assert (try EditorState.from_json(s.clone(), value)) is .Err(_)
+    }
+}
+
+test "only a cursor keeps stored marks" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "ab")?])?
+    let tr = state.tr()
+    tr.set_selection(Selection.cursor_at(2))?
+    tr.set_stored_marks(.Some([s.mark("em", Attrs.new())?]))
+    state.apply(tr)?
+    assert state.stored_marks() is .Some(_)
+    let wider = state.tr()
+    wider.set_selection(Selection.text(1, 3))?
+    wider.set_stored_marks(.Some([s.mark("em", Attrs.new())?]))
+    state.apply(wider)?
+    assert state.stored_marks() is .None
+}

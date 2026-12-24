@@ -1,0 +1,442 @@
+// Ported from nsh crates/nsh-base/src/sheet.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A sheet: a modal panel at an edge of the window over a backdrop. At the bottom it can rest at
+/// several heights and be dragged between them or away.
+namespace surfaces
+
+pub struct SheetOptions {
+    /// Whether it is open, when the app holds that. Without it the sheet keeps its own state, which
+    /// starts at `default_open`.
+    pub open: Option<bool> = .None
+    pub default_open: bool = false
+    pub side: Side = .Bottom
+    /// Escape and Android's back button close it.
+    pub close_on_escape: bool = true
+    pub close_on_backdrop_press: bool = true
+    /// A bottom sheet can be swiped down and away.
+    pub close_on_swipe: bool = false
+    /// Its first control gets the keyboard focus as it opens. See `focus_trap`.
+    pub auto_focus: bool = true
+    /// The heights a bottom sheet rests at. None: as tall as its content. It is laid out at the
+    /// tallest and stands lower for the others.
+    pub detents: Vec<Detent> = []
+    /// The height it rests at, when the app holds that. One that is not in `detents` counts as the
+    /// lowest.
+    pub detent: Option<Detent> = .None
+    /// The height it rests at first when the app does not. The lowest without one.
+    pub default_detent: Option<Detent> = .None
+}
+
+pub struct Sheet {
+    priv options: SheetOptions
+    priv room: Room
+    priv open: OpenState
+    priv slide: Slide = Slide {}
+    priv life: Lifecycle = Lifecycle {}
+    /// The height the user chose, for a sheet that keeps its own.
+    priv own: Option<Detent>
+    /// The panel's height as last measured.
+    priv laid: f64 = 0.0
+    /// Where it was sent last. None once a finger had it.
+    priv aimed: Option<f64> = .None
+    /// Where it was when the finger that has it came down.
+    priv held: Option<f64> = .None
+    priv events: Vec<Event> = []
+}
+
+/// How long the spring between two heights takes to respond, and how much it is damped.
+priv const DETENT_SPRING_MS: f64 = 320.0
+priv const DETENT_DAMPING: f64 = 0.9
+
+pub fn sheet(move options: SheetOptions, room: Room, now: f64) -> Sheet {
+    let open = open_state(options.open, options.default_open)
+    let own = options.default_detent
+    let s = Sheet { options: move options, room, open, own }
+    s.slide.reduce_motion = room.reduce_motion
+    s.follow(now)
+    s
+}
+
+// What the app and the layout say.
+
+/// The app drew the sheet again. This also answers what the user last asked for: a sheet the app
+/// keeps open goes back to its place.
+pub fn Sheet.update(mut s: Sheet, move options: SheetOptions, now: f64) {
+    let swiped = s.swipes()
+    s.open.answer(options.open)
+    s.options = move options
+    if s.held.is_some() && !s.draggable() { s.held = .None }
+    let there = s.slide.phase == .Entering || s.slide.phase == .There
+    if swiped && !s.swipes() && s.held.is_none() && s.open.is_open() && there { s.slide.come_in(now) }
+    s.follow(now)
+}
+
+/// The window, its safe areas, the keyboard or the setting for less motion changed. While the
+/// keyboard is up a sheet with several heights stands at its tallest, which the app does not hear of.
+pub fn Sheet.resize(mut s: Sheet, room: Room, now: f64) {
+    s.room = room
+    s.slide.reduce_motion = room.reduce_motion
+    s.follow(now)
+}
+
+/// The panel was measured. The first time after it opens starts its entrance.
+pub fn Sheet.laid_out(mut s: Sheet, size: layout.Size, now: f64) {
+    s.laid = extent(size.h)
+    s.aim()
+    s.slide.laid_out(size, now)
+    s.follow(now)
+}
+
+/// Moves it on to `now`. Answers whether it wants another frame.
+pub fn Sheet.frame(mut s: Sheet, now: f64) -> bool {
+    let there = s.slide.is_settled()
+    let moving = s.slide.frame(now)
+    if s.slide.is_settled() != there { s.place(now) }
+    s.note()
+    moving || s.slide.is_moving() || s.life.is_waiting()
+}
+
+/// What happened since the last call, for the app.
+pub fn Sheet.take_events(mut s: Sheet) -> Vec<Event> { std.mem.take(mut s.events) }
+
+// What the user does.
+
+/// A trigger opens or closes it.
+pub fn Sheet.request(mut s: Sheet, open: bool, reason: Reason, now: f64) {
+    if s.open.request(open, reason) { s.events.push(.OpenChange { open, reason }) }
+    s.follow(now)
+}
+
+/// Escape or Android's back button. It does nothing to a sheet that is on its way out.
+pub fn Sheet.escape(mut s: Sheet, now: f64) {
+    let may = s.options.close_on_escape
+    s.attempt(may, .Cancel, now)
+}
+
+pub fn Sheet.press_backdrop(mut s: Sheet, now: f64) {
+    let may = s.options.close_on_backdrop_press
+    s.attempt(may, .BackdropPress, now)
+}
+
+priv fn Sheet.attempt(mut s: Sheet, may: bool, reason: Reason, now: f64) {
+    if !s.is_open() { return }
+    s.events.push(.Cancel)
+    if may { s.request(false, reason, now) }
+}
+
+/// Whether a finger can take the panel now.
+pub fn Sheet.can_drag(s: Sheet) -> bool { s.draggable() && s.is_open() && s.slide.is_settled() }
+
+/// A scroll view in the panel that a finger went down in.
+@derive(Copy) pub struct Scroller {
+    /// It shows its beginning.
+    pub at_top: bool
+    /// A drag up makes the sheet grow before it scrolls, as on Android.
+    pub expands_first: bool = false
+}
+
+/// Whether a drag that starts in a scroll view moves the panel instead. `by` is how far the finger
+/// went down so far. At its top a scroll view hands over a drag down, and one that expands first also
+/// a drag up while the sheet can still grow.
+pub fn Sheet.takes_scroll(s: Sheet, view: Scroller, by: f64) -> bool {
+    if !s.can_drag() { return false }
+    if by > 0.0 { return view.at_top }
+    let heights = s.heights()
+    by < 0.0 && view.expands_first && has_movable_detents(heights) && s.slide.drag.at > 0.5
+}
+
+/// A finger takes the panel. Answers whether it does; the keyboard should then go, as it would
+/// cover what the finger moves.
+pub fn Sheet.drag_begin(mut s: Sheet) -> bool {
+    if !s.can_drag() { return false }
+    let at = s.slide.drag.at
+    s.slide.drag.set(at)
+    s.held = .Some(at)
+    s.aimed = .None
+    true
+}
+
+/// The finger is `by` below where it took the panel.
+pub fn Sheet.drag_to(mut s: Sheet, by: f64) { if s.held is .Some(from) { s.slide.drag.set(from + by) } }
+
+/// The finger let go, moving down at `speed`: the panel goes to rest or closes.
+pub fn Sheet.drag_end(mut s: Sheet, speed: f64, now: f64) { s.release(.Some(speed), now) }
+
+/// Something else took the finger: the panel goes back.
+pub fn Sheet.drag_cancel(mut s: Sheet, now: f64) { s.release(.None, now) }
+
+priv fn Sheet.release(mut s: Sheet, move speed: Option<f64>, now: f64) {
+    if s.held.is_none() { return }
+    s.held = .None
+    let at = s.slide.drag.at
+    let offsets = s.offsets()
+    // A speed that is no number is none.
+    if speed is .Some(v) { speed = .Some(real(v, 0.0)) }
+    if s.current() is .Some(current) {
+        let rest = offsets[current]
+        // One that did not move has no flick either.
+        if speed is .Some(v) && std.f64.abs(at - rest) >= 0.5 {
+            let order = ranks(offsets)
+            let sorted: Vec<f64> = [offsets[i] for i in order]
+            match settle(sorted, s.height(), at, v, s.options.close_on_swipe) {
+                .Some(.Close) => s.attempt(true, .Swipe, now)
+                .Some(.At(k)) => {
+                    s.go_to(offsets[order[k]], .Some(v), now)
+                    if order[k] != current { s.choose(order[k]) }
+                }
+                .None => ()
+            }
+            return
+        }
+        return s.place(now)
+    }
+    if speed is .Some(v) && s.swipes() && swipe_closes(at, s.height(), v) { s.attempt(true, .Swipe, now) }
+    if s.is_open() { s.slide.come_in(now) }
+}
+
+/// The user moved it to rest at the `i`th height.
+priv fn Sheet.choose(mut s: Sheet, i: u64) {
+    let detent = s.options.detents[i]
+    s.events.push(.DetentChange(detent))
+    if s.options.detent.is_none() { s.own = .Some(detent) }
+}
+
+/// Moves it `by` heights up, or down when negative: the grabber's increment and decrement.
+pub fn Sheet.step(mut s: Sheet, by: i64, now: f64) {
+    let .Some(r) = s.grabber() else { return }
+    let last = r.last.to_i64()
+    let to = std.num.clamp(r.at.to_i64() + std.num.clamp(by, -last, last), 0, last).to_u64()
+    if to != r.at { s.climb(to, now) }
+}
+
+/// A press on the grabber: the next larger height, and after the largest the smallest.
+pub fn Sheet.cycle(mut s: Sheet, now: f64) {
+    if s.grabber() is .Some(r) { s.climb(if r.at == r.last { 0 } else { r.at + 1 }, now) }
+}
+
+priv fn Sheet.climb(mut s: Sheet, to: u64, now: f64) {
+    let heights = s.heights()
+    let order = ranks(heights)
+    s.choose(order[to])
+    s.place(now)
+}
+
+/// Where the sheet is on its ladder of heights, 0 the lowest: the value of the grabber.
+@derive(Copy, Eq, Show) pub struct Rung { pub at: u64, pub last: u64 }
+
+/// None when there are not two heights to choose from.
+pub fn Sheet.grabber(s: Sheet) -> Option<Rung> {
+    let .Some(current) = s.current() else { return .None }
+    let heights = s.heights()
+    let order = ranks(heights)
+    if order.len() < 2 { return .None }
+    for at in 0..order.len() { if order[at] == current { return .Some(Rung { at, last: order.len() - 1 }) } }
+    .None
+}
+
+// What it is now.
+
+pub fn Sheet.is_open(s: Sheet) -> bool { s.open.is_open() }
+
+/// Whether its views are there: open, or on its way out.
+pub fn Sheet.is_shown(s: Sheet) -> bool { s.slide.is_shown() }
+
+/// Whether it came in and does not go.
+pub fn Sheet.is_settled(s: Sheet) -> bool { s.slide.is_settled() }
+
+/// Whether it is on its way out. It then takes no presses, and gives the focus back.
+pub fn Sheet.is_closing(s: Sheet) -> bool { s.slide.phase == .Leaving }
+
+pub fn Sheet.is_dragging(s: Sheet) -> bool { s.held.is_some() }
+
+/// The height it rests at. None for a sheet without detents.
+pub fn Sheet.detent(s: Sheet) -> Option<Detent> {
+    if s.current() is .Some(i) { return .Some(s.options.detents[i]) }
+    .None
+}
+
+/// How far the panel is from where its layout puts it.
+pub fn Sheet.offset(s: Sheet) -> layout.Point {
+    let drag = s.slide.drag.at
+    let height = s.height()
+    // Until it is measured only the window says how far away it has to be.
+    if s.has_detents() && s.slide.phase != .Waiting {
+        // Between the top and the lowest height it follows the finger, above the top with resistance.
+        let limit = if s.swipes() { height } else { s.lowest() }
+        let held = clamp(drag, 0.0, limit) + rubber_band(drag)
+        let fade = s.slide.fade.at
+        return layout.Point { y: height * (1.0 - fade) + held * fade }
+    }
+    let away = s.slide.away()
+    layout.Point { y: away.y + if s.swipes() { clamp(drag, 0.0, height) } else { drag }, ..away }
+}
+
+/// The backdrop's opacity. It clears as a swipe takes the panel away: over its whole height, or
+/// below the lowest height it rests at.
+pub fn Sheet.backdrop(s: Sheet) -> f64 {
+    let fade = s.slide.fade.at
+    if !s.swipes() { return clamp(fade, 0.0, 1.0) }
+    let from = if s.has_detents() { s.lowest() } else { 0.0 }
+    let span = std.f64.max(s.height() - from, 1.0)
+    clamp(fade - clamp((s.slide.drag.at - from) / span, 0.0, 1.0), 0.0, 1.0)
+}
+
+/// How far a footer moves from the bottom of the panel (up is negative) to stay at the bottom of
+/// what shows of it. Below the lowest height it goes with the panel. Over a keyboard it follows all
+/// the way, so that it stays above the keys while the panel rises.
+pub fn Sheet.footer_offset(s: Sheet) -> f64 {
+    if !s.has_detents() { return 0.0 }
+    let stop = if s.room.lift() > 0.0 { s.height() } else { s.lowest() }
+    -clamp(s.slide.drag.at, 0.0, stop) * s.slide.fade.at
+}
+
+/// Where the panel is in the window, by its last measure.
+pub fn Sheet.panel(s: Sheet) -> layout.Rect {
+    let size = s.slide.size ?? layout.Size {}
+    let off = s.offset()
+    let x = if s.options.side == .Right { s.room.window.w - size.w } else { 0.0 }
+    let y = if s.options.side == .Bottom { s.room.window.h - s.room.lift() - size.h } else { 0.0 }
+    layout.Rect { x: x + off.x, y: y + off.y, w: size.w, h: size.h }
+}
+
+/// Puts the panel on its edge in the app's `style` for it. Over a keyboard the panel ends above the
+/// keys, and one at the bottom also stays below the status bar whatever `max_height` says; without a
+/// keyboard its height is the app's. With detents it is as tall as the largest, unless the app sets
+/// a height.
+pub fn Sheet.dock(s: Sheet, mut style: layout.Style) {
+    let side = s.options.side
+    let lift = s.room.lift()
+    style.position = .Absolute
+    style.inset = layout.Edges {
+        top: if side == .Bottom { .Auto } else { .Px(0.0) }
+        bottom: if side == .Top { .Auto } else { .Px(lift) }
+        left: if side == .Right { .Auto } else { .Px(0.0) }
+        right: if side == .Left { .Auto } else { .Px(0.0) }
+    }
+    if side != .Bottom { return }
+    if style.height is .Auto && s.has_detents() {
+        let tallest = 0.0
+        for h in s.heights() { tallest = std.f64.max(tallest, h) }
+        style.height = .Px(tallest)
+    }
+    if lift > 0.0 {
+        let most = s.room.bottom_height()
+        style.max_height = .Px(match style.max_height {
+            .Auto => most
+            .Px(x) => std.f64.min(x, most)
+            .Percent(part) => std.f64.min(s.room.window.h * part, most)
+        })
+    }
+}
+
+// Inside.
+
+priv fn Sheet.swipes(s: Sheet) -> bool { s.options.close_on_swipe && s.options.side == .Bottom }
+priv fn Sheet.has_detents(s: Sheet) -> bool { s.options.side == .Bottom && s.options.detents.len() > 0 }
+priv fn Sheet.draggable(s: Sheet) -> bool { s.swipes() || s.has_detents() && s.options.detents.len() > 1 }
+priv fn Sheet.height(s: Sheet) -> f64 { std.f64.max(s.laid, 1.0) }
+
+/// How tall each detent is, in the app's order.
+priv fn Sheet.heights(s: Sheet) -> Vec<f64> {
+    if !s.has_detents() { return [] }
+    let screen = s.room.window.h
+    let room = screen - s.room.safe_top
+    [d.height(room, screen) for d in s.options.detents]
+}
+
+/// How far below its top the panel stands at each detent.
+priv fn Sheet.offsets(s: Sheet) -> Vec<f64> {
+    let laid = s.laid
+    [std.f64.max(laid - h, 0.0) for h in s.heights()]
+}
+
+priv fn Sheet.lowest(s: Sheet) -> f64 {
+    let low = 0.0
+    for y in s.offsets() { low = std.f64.max(low, y) }
+    low
+}
+
+/// The places of `xs` from the least up. Equal ones keep their order.
+priv fn ranks(xs: Vec<f64>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..xs.len() {
+        order.push(i)
+        let j = i
+        while j > 0 && xs[order[j - 1]] > xs[order[j]] {
+            order.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    order
+}
+
+/// Which detent it rests at, not counting the keyboard.
+priv fn Sheet.current(s: Sheet) -> Option<u64> {
+    if !s.has_detents() { return .None }
+    let wanted = if s.options.detent.is_some() { s.options.detent } else { s.own }
+    if wanted is .Some(d) {
+        for i in 0..s.options.detents.len() { if s.options.detents[i] == d { return .Some(i) } }
+    }
+    let heights = s.heights()
+    let order = ranks(heights)
+    .Some(order[0])
+}
+
+/// How far below its top the panel should stand.
+priv fn Sheet.target(s: Sheet) -> Option<f64> {
+    let .Some(current) = s.current() else { return .None }
+    let offsets = s.offsets()
+    if !(s.room.lift() > 0.0) { return .Some(offsets[current]) }
+    let top = offsets[current]
+    for y in offsets { top = std.f64.min(top, y) }
+    .Some(top)
+}
+
+priv fn Sheet.aim(mut s: Sheet) {
+    let target = s.target()
+    s.slide.holds_drag = target.is_some()
+    s.slide.rest = target ?? 0.0
+}
+
+/// Sends the panel to where it should stand, unless a finger has it or it is on its way there.
+priv fn Sheet.place(mut s: Sheet, now: f64) {
+    s.aim()
+    if !s.slide.is_settled() || !s.is_open() || s.held.is_some() { return }
+    // Swiped away, it stays where the finger left it until the app answers: going back first would
+    // lift one that then closes.
+    if s.aimed.is_none() && s.open.is_asked_to_close() { return }
+    if s.target() is .Some(y) {
+        if s.aimed != .Some(y) { s.go_to(y, .None, now) }
+    } else {
+        // The detents went while it stood lower.
+        let was = s.aimed ?? 0.0
+        s.aimed = .None
+        if was != 0.0 { s.slide.come_in(now) }
+    }
+}
+
+priv fn Sheet.go_to(mut s: Sheet, y: f64, speed: Option<f64>, now: f64) {
+    s.aimed = .Some(y)
+    if s.room.reduce_motion {
+        s.slide.drag.set(y)
+    } else {
+        s.slide.drag.spring(y, DETENT_SPRING_MS, DETENT_DAMPING, speed, now)
+    }
+}
+
+/// Brings the motion in line with whether it is open and where it should stand.
+priv fn Sheet.follow(mut s: Sheet, now: f64) {
+    s.aim()
+    let open = s.is_open()
+    if !open { s.held = .None }
+    s.slide.follow(open, s.options.side, s.room.window, now)
+    s.place(now)
+    s.note()
+}
+
+priv fn Sheet.note(mut s: Sheet) {
+    match s.life.see(s.slide.counts()) {
+        .Some(.Opened) => s.events.push(.Opened)
+        .Some(.Closed) => s.events.push(.Closed)
+        .None => {}
+    }
+}

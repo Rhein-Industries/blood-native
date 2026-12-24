@@ -1,0 +1,457 @@
+// Ported from nsh crates/nsh-base/src/toast/{root,stack}.rs and examples/gallery/toast.tsx (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The toasts of a window: what each shows, how it is announced, what closes it, and where it is.
+///
+/// Beyond nsh, a toaster also stops the time while its window is inactive, and turns the toast of a
+/// running task into its result.
+namespace surfaces
+
+/// What a toast is about.
+@derive(Copy, Eq, Show) pub enum ToastKind { Success, Error, Warning, Info, Loading }
+
+/// A button in a toast. Pressing it closes the toast.
+@derive(Eq, Show) pub struct ToastAction { pub id: str, pub label: str }
+
+@derive(Eq, Show) pub struct ToastContent {
+    pub title: str = ""
+    pub description: Option<str> = .None
+    pub kind: Option<ToastKind> = .None
+    /// How far the work it reports is, 0 to 1.
+    pub progress: Option<f64> = .None
+    pub action: Option<ToastAction> = .None
+    /// What a screen reader calls its close button. None: it has no such button.
+    pub close_label: Option<str> = .None
+    /// A screen reader interrupts for it. Off for what can wait.
+    pub urgent: bool = true
+    /// How long it stays, in ms; infinity until it is dismissed. Without one a new toast takes the
+    /// toaster's, and a change in place leaves the time as it is.
+    pub duration: Option<f64> = .None
+}
+
+/// What a screen reader says of it.
+pub fn ToastContent.spoken(c: ToastContent) -> str {
+    let more = c.description ?? ""
+    if more.len() == 0 { return c.title.clone() }
+    if c.title.len() == 0 { return more.clone() }
+    "${c.title}. $more"
+}
+
+/// What the toast of a task shows while it runs, and what becomes of it. Without a kind of their own
+/// these are `Loading`, `Success` and `Error`.
+pub struct TaskContent {
+    pub loading: ToastContent
+    pub success: ToastContent
+    pub error: ToastContent
+}
+
+pub struct ToasterOptions {
+    pub motion: ToastMotion = ToastMotion {}
+    pub anchor: Anchor = .TopRight
+    /// Which way a toast is swiped off. None: it is not.
+    pub toward: Option<Toward> = .Some(.Right)
+    /// How far it has to be swiped.
+    pub threshold: f64 = 50.0
+    /// How many show at once. Older ones wait out of sight, and their time runs on.
+    pub limit: u64 = 3
+    /// How long a toast stays, in ms.
+    pub duration: f64 = 5000.0
+    /// Escape dismisses the newest toast.
+    pub close_on_escape: bool = true
+    /// How wide the stack is where there is room.
+    pub width: f64 = 340.0
+    /// The space it keeps from the sides of the safe area, and from the top and bottom.
+    pub margin: layout.Size = layout.Size { w: 16.0, h: 16.0 }
+}
+
+/// For a pointer: cards in the bottom right corner that are swiped to the right.
+pub fn ToasterOptions.for_pointer() -> ToasterOptions { ToasterOptions { anchor: .BottomRight } }
+
+/// For a finger: capsules across the bottom, above the toolbar most screens have there, that are
+/// swiped down.
+pub fn ToasterOptions.for_touch() -> ToasterOptions {
+    ToasterOptions { anchor: .BottomCenter, toward: .Some(.Down), width: 480.0, margin: layout.Size { w: 12.0, h: 64.0 } }
+}
+
+@derive(Eq, Show) pub enum ToastEvent {
+    /// A toast is gone, or another took its id. `action` is the button that closed it.
+    Closed { id: str, action: Option<str> }
+    /// Something for a screen reader to say. It is said once per toast.
+    Announce { text: str, urgent: bool }
+    /// The stack spread out or closed up.
+    ExpandedChange(bool)
+}
+
+priv struct Entry {
+    content: ToastContent
+    swipe: Swipe
+    size: layout.Size = layout.Size {}
+    announced: bool = false
+    chosen: Option<str> = .None
+}
+
+/// A task that still runs.
+priv struct Task { id: str, success: ToastContent, error: ToastContent }
+
+pub struct Toaster {
+    priv options: ToasterOptions
+    priv room: Room
+    priv all: Toasts<Entry>
+    priv stack: ToastStack
+    priv tasks: Vec<Task> = []
+    priv inactive: bool = false
+    priv expanded: bool = false
+    priv made: u64 = 0
+    priv events: Vec<ToastEvent> = []
+}
+
+pub fn toaster(move options: ToasterOptions, room: Room) -> Toaster {
+    let stack = ToastStack { motion: options.motion, anchor: options.anchor, reduce_motion: room.reduce_motion }
+    let all = toasts<Entry>(options.motion)
+    Toaster { options: move options, room, all: move all, stack: move stack }
+}
+
+/// Takes other options, for the toasts on screen too. How long each of them stays is as before.
+pub fn Toaster.set_options(mut t: Toaster, move options: ToasterOptions, now: f64) {
+    t.tick(now)
+    set_motion(mut t.all, options.motion)
+    t.stack.motion = options.motion
+    t.stack.anchor = options.anchor
+    for k in mut t.all.list {
+        // One that is pulled off another way than it now goes is back in its place.
+        if k.value.swipe.toward != options.toward { k.value.swipe = Swipe { toward: options.toward } }
+        k.value.swipe.threshold = options.threshold
+    }
+    t.options = move options
+    t.arrange(now)
+}
+
+// Showing and changing toasts.
+
+/// Shows a toast and answers its id.
+pub fn Toaster.show(mut t: Toaster, move content: ToastContent, now: f64) -> str {
+    let id = t.next_id()
+    t.show_as(id, move content, now)
+    id
+}
+
+priv fn Toaster.next_id(mut t: Toaster) -> str {
+    let id = ""
+    // The app may have taken one of these for itself.
+    while id.len() == 0 || t.all.status(id).is_some() {
+        t.made += 1
+        id = "toast-${t.made}"
+    }
+    id
+}
+
+/// Shows a toast under an id of the app's. It replaces one that has it, which then counts as closed.
+pub fn Toaster.show_as(mut t: Toaster, id: str, move content: ToastContent, now: f64) {
+    t.tasks.retain { task => task.id != id }
+    t.put(id, move content, now)
+}
+
+priv fn Toaster.put(mut t: Toaster, id: str, move content: ToastContent, now: f64) {
+    t.tick(now)
+    let time = content.duration ?? t.options.duration
+    let swipe = Swipe { toward: t.options.toward, threshold: t.options.threshold }
+    // One that says the same as the one it replaces is not read again. Until it is measured it takes
+    // up as much room.
+    let again = false
+    let size = layout.Size {}
+    if index_of(t.all, id) is .Some(i) {
+        again = t.all.list[i].value.announced && t.all.list[i].value.content.spoken() == content.spoken()
+        size = t.all.list[i].value.size
+    }
+    let fresh = Entry { content: tidy(move content), swipe, size, announced: again }
+    if t.all.push(id.clone(), move fresh, .Some(time), now) is .Some(old) {
+        t.events.push(.Closed { id: id.clone(), action: old.chosen.clone() })
+    }
+    t.arrange(now)
+}
+
+/// The bar of a toast stays inside its track.
+priv fn tidy(move c: ToastContent) -> ToastContent {
+    if c.progress is .Some(at) { c.progress = .Some(share(at)) }
+    c
+}
+
+/// `x` as a part of a whole. What is no number, as when a whole is still unknown, is nothing yet.
+priv fn share(x: f64) -> f64 { if x.is_nan() { 0.0 } else { clamp(x, 0.0, 1.0) } }
+
+/// Changes what a toast shows where it is, without announcing it. A `duration` starts its time over.
+/// Answers whether there is such a toast.
+pub fn Toaster.update(mut t: Toaster, id: str, move content: ToastContent, now: f64) -> bool {
+    t.tick(now)
+    let .Some(i) = index_of(t.all, id) else { return false }
+    if content.duration is .Some(time) { let _ = t.all.restart(id, .Some(time)) }
+    t.all.list[i].value.content = tidy(move content)
+    true
+}
+
+/// Moves the bar of a toast.
+pub fn Toaster.set_progress(mut t: Toaster, id: str, progress: f64) -> bool {
+    let .Some(i) = index_of(t.all, id) else { return false }
+    t.all.list[i].value.content.progress = .Some(share(progress))
+    true
+}
+
+/// Shows a toast for a task that starts now. It stays until `settle` says how the task went.
+pub fn Toaster.run_task(mut t: Toaster, move content: TaskContent, now: f64) -> str {
+    let TaskContent { loading, success, error } = move content
+    if loading.kind.is_none() { loading.kind = .Some(.Loading) }
+    if success.kind.is_none() { success.kind = .Some(.Success) }
+    if error.kind.is_none() { error.kind = .Some(.Error) }
+    if loading.duration.is_none() { loading.duration = .Some(std.f64.INFINITY) }
+    let id = t.next_id()
+    t.put(id, move loading, now)
+    t.tasks.push(Task { id: id.clone(), success: move success, error: move error })
+    id
+}
+
+/// The task is over: its toast shows the result where it is, says it and stays the usual time. One
+/// that was dismissed meanwhile shows again. Answers whether there is such a task.
+pub fn Toaster.settle(mut t: Toaster, id: str, succeeded: bool, now: f64) -> bool {
+    let content: Option<ToastContent> = .None
+    for i in 0..t.tasks.len() {
+        if t.tasks[i].id == id && t.tasks.try_remove(i) is .Some(task) {
+            let Task { success, error, .. } = move task
+            content = .Some(if succeeded { success } else { error })
+            break
+        }
+    }
+    let .Some(result) = move content else { return false }
+    t.settle_with(id, move result, now)
+    true
+}
+
+/// `settle` with a result that was not known before.
+pub fn Toaster.settle_with(mut t: Toaster, id: str, move result: ToastContent, now: f64) {
+    t.tasks.retain { task => task.id != id }
+    t.tick(now)
+    let stays = t.all.status(id) is .Some(.Starting) | .Some(.Open)
+    if !stays { return t.put(id, move result, now) }
+    if result.duration.is_none() { result.duration = .Some(t.options.duration) }
+    let _ = t.update(id, move result, now)
+    // One behind the limit says it when it shows.
+    if index_of(t.all, id) is .Some(i) && t.all.list[i].value.announced { t.say(i) }
+}
+
+/// Makes a toast go. Answers whether that changes anything.
+pub fn Toaster.dismiss(mut t: Toaster, id: str, now: f64) -> bool {
+    t.tick(now)
+    let went = t.all.dismiss(id, now)
+    t.arrange(now)
+    went
+}
+
+pub fn Toaster.dismiss_all(mut t: Toaster, now: f64) {
+    t.tick(now)
+    let _ = t.all.dismiss_all(now)
+    t.arrange(now)
+}
+
+// What the user does.
+
+/// The button of a toast was pressed: it goes, and says so once it is gone.
+pub fn Toaster.press_action(mut t: Toaster, id: str, now: f64) -> bool {
+    t.tick(now)
+    let .Some(i) = index_of(t.all, id) else { return false }
+    let .Some(action) = t.all.list[i].value.content.action.clone() else { return false }
+    if t.all.list[i].status == .Ending { return false }
+    t.all.list[i].value.chosen = .Some(action.id.clone())
+    t.dismiss(id, now)
+}
+
+/// Escape: the newest toast goes. Answers whether the key was for the toasts, which take it for as
+/// long as any is on screen. The back button never is.
+pub fn Toaster.escape(mut t: Toaster, now: f64) -> bool {
+    if !t.takes_escape() { return false }
+    if t.all.newest() is .Some(id) { let _ = t.dismiss(id, now) }
+    true
+}
+
+pub fn Toaster.takes_escape(t: Toaster) -> bool { t.options.close_on_escape && !t.all.is_empty() }
+
+/// The pointer came onto the stack or left it. While it is there no time runs out.
+pub fn Toaster.hover(mut t: Toaster, on: bool, now: f64) {
+    t.tick(now)
+    t.stack.hover(on, now)
+    t.note()
+}
+
+/// The window became the active one, or no longer is. While it is not no time runs out, so that the
+/// user finds the toasts on coming back.
+pub fn Toaster.set_active(mut t: Toaster, active: bool, now: f64) {
+    t.tick(now)
+    t.inactive = !active
+}
+
+/// A pointer went down on a toast. `finger` spreads the stack out until it is let go.
+pub fn Toaster.press(mut t: Toaster, id: str, at: layout.Point, finger: bool, now: f64) {
+    t.tick(now)
+    if finger { t.stack.touch(true, now) }
+    t.note()
+    if index_of(t.all, id) is .Some(i) && t.all.list[i].status != .Ending { t.all.list[i].value.swipe.press(at) }
+}
+
+/// The pointer moved. Answers whether it swipes the toast; then it presses nothing in it.
+pub fn Toaster.drag(mut t: Toaster, id: str, to: layout.Point) -> bool {
+    let .Some(i) = index_of(t.all, id) else { return false }
+    if t.all.list[i].status == .Ending && !t.all.list[i].value.swipe.is_held() { return false }
+    t.all.list[i].value.swipe.drag(to)
+}
+
+/// The pointer let go at `velocity`. One that was swiped away goes on its way out.
+pub fn Toaster.release(mut t: Toaster, id: str, velocity: layout.Point, now: f64) -> Swiped {
+    t.tick(now)
+    t.stack.touch(false, now)
+    t.note()
+    let .Some(i) = index_of(t.all, id) else { return .No }
+    let size = t.all.list[i].value.size
+    let end = t.all.list[i].value.swipe.release(velocity, size, now)
+    if end == .Away { let _ = t.dismiss(id, now) }
+    end
+}
+
+/// Something else took the pointer.
+pub fn Toaster.cancel(mut t: Toaster, id: str, now: f64) {
+    t.tick(now)
+    t.stack.touch(false, now)
+    t.note()
+    if index_of(t.all, id) is .Some(i) { t.all.list[i].value.swipe.cancel(now) }
+}
+
+// Time and layout.
+
+/// The window, its safe areas, the keyboard or the setting for less motion changed.
+pub fn Toaster.resize(mut t: Toaster, room: Room) {
+    t.room = room
+    t.stack.reduce_motion = room.reduce_motion
+}
+
+/// A toast was measured, laid out as wide as `area` is.
+pub fn Toaster.measured(mut t: Toaster, id: str, size: layout.Size, now: f64) {
+    if index_of(t.all, id) is .Some(i) {
+        t.all.list[i].value.size = layout.Size { w: extent(size.w), h: extent(size.h) }
+        t.stack.measured(id, size.h, now)
+    }
+}
+
+/// Moves everything on to `now`. Answers whether something moves and wants another frame. When
+/// nothing does, call it again at `deadline`.
+pub fn Toaster.frame(mut t: Toaster, now: f64) -> bool {
+    t.tick(now)
+    let moving = t.stack.frame(now)
+    for k in mut t.all.list { if k.value.swipe.frame(now) { moving = true } }
+    moving
+}
+
+/// When a toast will next come to rest, run out or be gone, if nothing else happens.
+pub fn Toaster.deadline(t: Toaster) -> Option<f64> { t.all.deadline(t.is_paused()) }
+
+/// Whether the time of the toasts stands still.
+pub fn Toaster.is_paused(t: Toaster) -> bool { t.inactive || t.stack.is_expanded() }
+
+pub fn Toaster.is_expanded(t: Toaster) -> bool { t.stack.is_expanded() }
+
+/// What happened since the last call.
+pub fn Toaster.take_events(mut t: Toaster) -> Vec<ToastEvent> { std.mem.take(mut t.events) }
+
+/// The ids of the toasts on screen, oldest first.
+pub fn Toaster.shown(t: Toaster) -> Vec<str> { t.stack.ids() }
+
+pub fn Toaster.is_empty(t: Toaster) -> bool { t.all.is_empty() }
+
+pub fn Toaster.content(t: Toaster, id: str) -> Option<ToastContent> { if t.all.get(id) is .Some(e) { .Some(e.content.clone()) } else { .None } }
+
+/// Where the stack is in the window: inside the safe area and above the keyboard, as wide as it may
+/// be and as tall as its toasts.
+pub fn Toaster.area(t: Toaster) -> layout.Rect {
+    let m = t.options.margin
+    let free = t.room.inside(0.0)
+    let w = std.f64.max(free.w - 2.0 * m.w, 0.0)
+    let room = layout.Rect { x: free.x + m.w, y: free.y + m.h, w, h: std.f64.max(free.h - 2.0 * m.h, 0.0) }
+    t.options.anchor.within(room, layout.Size { w: std.f64.min(t.options.width, w), h: t.stack.height() })
+}
+
+/// A toast as it is drawn.
+@derive(Copy) pub struct ToastPlace {
+    /// Its box in the window. It is drawn narrower by `scale`, about its middle.
+    pub rect: layout.Rect
+    pub scale: f64
+    pub opacity: f64
+    /// Coming, there or going: the app's own looks for the first and the last go by this.
+    pub status: Status
+    /// It takes presses.
+    pub shows: bool
+    /// A pointer moves it: it follows at once, without a transition of the app's.
+    pub is_swiping: bool
+}
+
+/// None when there is no such toast on screen.
+pub fn Toaster.place(t: Toaster, id: str) -> Option<ToastPlace> {
+    let .Some(at) = t.stack.place(id) else { return .None }
+    let .Some(status) = t.all.status(id) else { return .None }
+    let .Some(e) = t.all.get(id) else { return .None }
+    let area = t.area()
+    let edge = if t.options.anchor.is_bottom() { area.y + area.h - e.size.h } else { area.y }
+    let off = e.swipe.offset()
+    let rect = layout.Rect { x: area.x + off.x, y: edge + at.y + off.y, w: area.w, h: e.size.h }
+    .Some(ToastPlace { rect, scale: at.scale, opacity: at.opacity, status, shows: at.shows, is_swiping: e.swipe.is_held() })
+}
+
+// Inside.
+
+priv fn Toaster.tick(mut t: Toaster, now: f64) {
+    let ToastAdvance { changed, removed, .. } = t.all.advance(now, t.is_paused())
+    for gone in move removed { t.events.push(.Closed { id: gone.0.clone(), action: gone.1.chosen.clone() }) }
+    if changed { t.arrange(now) }
+}
+
+/// The toasts that should be on screen, oldest first: the newest up to the limit, and those that go.
+/// nsh also shows one whose time ran out behind the others; here it goes unseen.
+priv fn Toaster.due(t: Toaster) -> Vec<str> {
+    let places: Vec<u64> = []
+    let room = std.num.min(t.options.limit, t.all.list.len() - t.all.going)
+    let i = t.all.list.len()
+    while room > 0 {
+        i -= 1
+        if t.all.list[i].status != .Ending {
+            places.push(i)
+            room -= 1
+        }
+    }
+    for id in t.stack.ids() { if index_of(t.all, id) is .Some(k) && t.all.list[k].status == .Ending { places.push(k) } }
+    places.sort()
+    [t.all.list[k].id.clone() for k in places]
+}
+
+/// Lays the toasts on screen out again and says the ones that are new there.
+priv fn Toaster.arrange(mut t: Toaster, now: f64) {
+    let ids = t.due()
+    take_in(mut t.stack, ids)
+    // One that came back from behind the limit has its height still.
+    for id in ids { if index_of(t.all, id) is .Some(i) { let _ = set_height(mut t.stack, id, t.all.list[i].value.size.h) } }
+    aim(mut t.stack, now)
+    for id in ids {
+        let .Some(i) = index_of(t.all, id) else { continue }
+        if t.all.list[i].value.announced { continue }
+        t.all.list[i].value.announced = true
+        t.say(i)
+    }
+    t.note()
+}
+
+/// Has a screen reader say the `i`th toast.
+priv fn Toaster.say(mut t: Toaster, i: u64) {
+    let c = t.all.list[i].value.content.clone()
+    let text = c.spoken()
+    if text.len() > 0 { t.events.push(.Announce { text: move text, urgent: c.urgent }) }
+}
+
+priv fn Toaster.note(mut t: Toaster) {
+    let expanded = t.stack.is_expanded()
+    if expanded != t.expanded {
+        t.expanded = expanded
+        t.events.push(.ExpandedChange(expanded))
+    }
+}

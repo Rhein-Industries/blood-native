@@ -1,0 +1,279 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/tables/commands.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Tests of changing tables.
+namespace richtext
+
+/// A document with one table and the cursor at the start of the cell with a text.
+priv fn in_cell(s: Schema, table: str, text: str) -> EditorState fails { Error } { cursor_in_cell(s, table_doc(s, table)?, text)? }
+
+priv fn cursor_in_cell(s: Schema, doc: Node, text: str) -> EditorState fails { Error } {
+    let at = cell_pos(s, doc, text) + 2
+    EditorState.new(s.clone(), StateOptions { doc: .Some(doc.clone()), selection: .Some(Selection.cursor_at(at)) })?
+}
+
+/// A document with one table and the cells between two selected.
+priv fn cells_state(s: Schema, table: str, anchor: str, head: str) -> EditorState fails { Error } {
+    let doc = table_doc(s, table)?
+    let selection = found(select(s, doc, anchor, head))?
+    EditorState.new(s.clone(), StateOptions { doc: .Some(doc), selection: .Some(selection) })?
+}
+
+/// Runs a command. Fails when asking whether it applies says something else.
+priv fn does(mut state: EditorState, command: Command) -> bool fails { Error } {
+    let can = state.can(command)
+    let did = state.run(command)
+    if can != did { fail state_error("can says $can and run says $did") }
+    state.doc.check(state.schema)?
+    did
+}
+
+/// The table after a command, or `no` when it does not apply.
+priv fn table_after(state: EditorState, command: Command) -> str fails { Error } {
+    let now = state.clone()
+    if !does(mut now, command)? { return "no" }
+    shape(now.schema, first_table(now.doc))
+}
+
+/// The text of the cell that the head of the selection is in.
+priv fn cell_text(state: EditorState) -> str {
+    let .Some(pos) = cell_around(state.doc, state.selection.head()) else { return "none" }
+    let .Some(cell) = state.doc.node_at(pos) else { return "none" }
+    cell.text_content(state.schema)
+}
+
+test "a new table has a header row, and the cursor in its first cell" {
+    let s = kit_schema()?
+    let state = written_state(s, "doc(p('x<a>'))")?
+    let made = state.clone()
+    assert does(mut made, .InsertTable { rows: 2, columns: 3 })?
+    assert shape(s, first_table(made.doc)) == "*|*|*/||"
+    assert made.current_cell() == .Some(cell_pos(s, made.doc, ""))
+    assert table_after(state, .InsertTable { header_row: false })? == "||/||/||"
+    assert table_after(state, .InsertTable { rows: 0 })? == "no"
+    assert table_after(state, .InsertTable { rows: 100000, columns: 100000 })? == "no"
+}
+
+test "columns are added before and after" {
+    let s = kit_schema()?
+    assert table_after(in_cell(s, "a|b/c|d", "a")?, .AddColumnAfter)? == "a||b/c||d"
+    assert table_after(in_cell(s, "a|b/c|d", "b")?, .AddColumnBefore)? == "a||b/c||d"
+    assert table_after(in_cell(s, "a|b/c|d", "b")?, .AddColumnAfter)? == "a|b|/c|d|"
+    assert table_after(in_cell(s, "a|b/c|d", "a")?, .AddColumnBefore)? == "|a|b/|c|d"
+    // A cell that spans over the place gets wider.
+    assert table_after(in_cell(s, "a(2,1)/c|d", "c")?, .AddColumnAfter)? == "a(3,1)/c||d"
+    // Next to a header column the new one is plain; in a header row it is a header.
+    assert table_after(in_cell(s, "*a|b/*c|d", "a")?, .AddColumnAfter)? == "*a||b/*c||d"
+    assert table_after(in_cell(s, "*a|*b/c|d", "a")?, .AddColumnAfter)? == "*a|*|*b/c||d"
+    assert table_after(written_state(s, "doc(p('x<a>'))")?, .AddColumnAfter)? == "no"
+}
+
+test "columns are deleted but not all" {
+    let s = kit_schema()?
+    assert table_after(in_cell(s, "a|b/c|d", "a")?, .DeleteColumn)? == "b/d"
+    assert table_after(cells_state(s, "a|b/c|d", "a", "d")?, .DeleteColumn)? == "no"
+    assert table_after(cells_state(s, "a|b|c/d|e|f", "b", "c")?, .DeleteColumn)? == "a/d"
+    assert table_after(in_cell(s, "a(2,1)/c|d", "d")?, .DeleteColumn)? == "a/c"
+}
+
+test "rows are added and deleted" {
+    let s = kit_schema()?
+    assert table_after(in_cell(s, "a|b/c|d", "a")?, .AddRowAfter)? == "a|b/|/c|d"
+    assert table_after(in_cell(s, "a|b/c|d", "c")?, .AddRowBefore)? == "a|b/|/c|d"
+    assert table_after(in_cell(s, "*a|*b/c|d", "a")?, .AddRowAfter)? == "*a|*b/|/c|d"
+    assert table_after(in_cell(s, "a|b/c|d", "c")?, .DeleteRow)? == "a|b"
+    assert table_after(cells_state(s, "a|b/c|d", "a", "d")?, .DeleteRow)? == "no"
+    // A cell that spans into the row gets lower; one that starts in it moves down.
+    assert table_after(in_cell(s, "a(1,2)|b/d", "d")?, .DeleteRow)? == "a|b"
+    assert table_after(in_cell(s, "a(1,2)|b/d", "b")?, .DeleteRow)? == "a|d"
+}
+
+test "a row put in under a cell that spans over it has the other cells" {
+    let s = kit_schema()?
+    let state = in_cell(s, "a(1,2)|b/d", "b")?
+    assert state.run(.AddRowAfter)
+    let table = first_table(state.doc)
+    assert table.len() == 3
+    assert table.child(1).len() == 1
+    assert rowspan(table.child(0).child(0)) == 3
+    assert TableMap.of(table).problems.len() == 0
+}
+
+test "cells are merged and split" {
+    let s = kit_schema()?
+    assert table_after(cells_state(s, "a|b/c|d", "a", "b")?, .MergeCells)? == "ab(2,1)/c|d"
+    assert table_after(cells_state(s, "a|b/c|d", "a", "a")?, .MergeCells)? == "no"
+    assert table_after(in_cell(s, "a|b/c|d", "a")?, .MergeCells)? == "no"
+    let state = cells_state(s, "a|b/c|d", "a", "d")?
+    assert does(mut state, .MergeCells)?
+    let table = first_table(state.doc)
+    assert table.child(0).child(0).text_content(s) == "abcd"
+    // The content of each is kept as blocks, in order.
+    assert table.child(0).child(0).len() == 4
+    assert colspan(table.child(0).child(0)) == 2 && rowspan(table.child(0).child(0)) == 2
+    assert state.selection.cell_positions(state.doc) == [2]
+    assert does(mut state, .SplitCell)?
+    assert shape(s, first_table(state.doc)) == "abcd|/|"
+    assert state.selection.cell_positions(state.doc).len() == 4
+    assert table_after(in_cell(s, "a|b/c|d", "a")?, .SplitCell)? == "no"
+    assert table_after(in_cell(s, "ab(2,1)/c|d", "ab")?, .SplitCell)? == "ab|/c|d"
+}
+
+test "cells that reach out of the selection are not merged" {
+    let s = kit_schema()?
+    assert table_after(cells_state(s, "a|b/c(2,1)/d|e", "a", "c")?, .MergeCells)? == "abc(2,2)//d|e"
+    let state = cells_state(s, "a|b(2,1)/c|d|e", "a", "d")?
+    assert !state.can(.MergeCells)
+}
+
+test "empty cells add nothing to a merged one" {
+    let s = kit_schema()?
+    let state = cells_state(s, "a|/c|d", "a", "")?
+    assert does(mut state, .MergeCells)?
+    assert first_table(state.doc).child(0).child(0).len() == 1
+    let first = cells_state(s, "|b/c|d", "", "b")?
+    assert does(mut first, .MergeCells)?
+    let cell = first_table(first.doc).child(0).child(0).to_owned()
+    assert cell.len() == 1 && cell.text_content(s) == "b"
+}
+
+test "merging or splitting does what applies" {
+    let s = kit_schema()?
+    assert table_after(cells_state(s, "a|b/c|d", "a", "c")?, .MergeOrSplitCells)? == "ac(1,2)|b/d"
+    assert table_after(in_cell(s, "ac(1,2)|b/d", "ac")?, .MergeOrSplitCells)? == "ac|b/|d"
+}
+
+test "a merged cell keeps the widths of its columns when it is split" {
+    let s = kit_schema()?
+    let state = cells_state(s, "a|b/c|d", "a", "b")?
+    assert does(mut state, .SetColumnWidth { column: 0, width: .Some(80.0) })?
+    assert does(mut state, .SetColumnWidth { column: 1, width: .Some(60.5) })?
+    assert does(mut state, .MergeCells)?
+    assert does(mut state, .SplitCell)?
+    // Merging takes only the width of the first cell.
+    assert first_table(state.doc).child(0).child(0).attr("colwidth") == .Some(widths_json([80.0]))
+    assert TableMap.of(first_table(state.doc)).column_widths == [.Some(80.0), .Some(60.5)]
+}
+
+test "header cells are toggled" {
+    let s = kit_schema()?
+    assert table_after(in_cell(s, "a|b/c|d", "a")?, .ToggleHeaderRow)? == "*a|*b/c|d"
+    assert table_after(in_cell(s, "*a|*b/c|d", "a")?, .ToggleHeaderRow)? == "a|b/c|d"
+    assert table_after(in_cell(s, "a|b/c|d", "a")?, .ToggleHeaderColumn)? == "*a|b/*c|d"
+    // The corner stays while the other has it.
+    assert table_after(in_cell(s, "*a|*b/*c|d", "a")?, .ToggleHeaderRow)? == "*a|b/*c|d"
+    assert table_after(in_cell(s, "a|b/c|d", "a")?, .ToggleHeaderCell)? == "*a|b/c|d"
+    assert table_after(in_cell(s, "*a|b", "a")?, .ToggleHeaderCell)? == "a|b"
+    // Mixed cells become plain ones.
+    assert table_after(cells_state(s, "*a|b/c|d", "a", "d")?, .ToggleHeaderCell)? == "a|b/c|d"
+}
+
+test "attributes are set on all selected cells that do not have them" {
+    let s = kit_schema()?
+    let set: Command = .SetCellAttr { name: "colwidth", value: widths_json([50.0]) }
+    let state = cells_state(s, "a|b/c|d", "a", "c")?
+    assert does(mut state, set)?
+    let table = first_table(state.doc)
+    assert table.child(0).child(0).attr("colwidth") == .Some(widths_json([50.0]))
+    assert table.child(1).child(0).attr("colwidth") == .Some(widths_json([50.0]))
+    assert table.child(0).child(1).attr("colwidth") == .Some(std.json.Value.Null)
+    assert !does(mut state, set)?
+    // From a selection where some have it, both ways round.
+    for ends in [("a", "d"), ("d", "a")] {
+        let all = state.clone()
+        assert does(mut all, .SelectCells { anchor: cell_pos(s, all.doc, ends.0), head: .Some(cell_pos(s, all.doc, ends.1)) })?
+        assert does(mut all, set)?
+        for row in first_table(all.doc).content.nodes { for cell in row.content.nodes { assert cell.attr("colwidth") == .Some(widths_json([50.0])) } }
+        assert !does(mut all, set)?
+    }
+    assert !state.can(.SetCellAttr { name: "nothing", value: .Null })
+}
+
+test "the cursor goes to the next cell and the one before" {
+    let s = kit_schema()?
+    let state = in_cell(s, "a|b/c|d", "b")?
+    assert does(mut state, .NextCell)?
+    assert cell_text(state) == "c"
+    assert does(mut state, .PreviousCell)?
+    assert cell_text(state) == "b"
+    assert !in_cell(s, "a|b/c|d", "a")?.can(.PreviousCell)
+    assert !in_cell(s, "a|b/c|d", "d")?.can(.NextCell)
+    let last = in_cell(s, "a|b/c|d", "d")?
+    assert does(mut last, .NextCellOrAddRow)?
+    assert shape(s, first_table(last.doc)) == "a|b/c|d/|"
+    assert last.current_cell() == .Some(cell_pos(s, last.doc, ""))
+    assert !written_state(s, "doc(p('<a>x'))")?.can(.NextCellOrAddRow)
+}
+
+test "tables are deleted" {
+    let s = kit_schema()?
+    let doc = tdoc(s, [kp(s, "x")?, grid(s, "a|b")?])?
+    let state = cursor_in_cell(s, doc, "a")?
+    assert does(mut state, .DeleteTable)?
+    assert state.doc == tdoc(s, [kp(s, "x")?])?
+    assert !cells_state(s, "a|b/c|d", "a", "b")?.can(.DeleteSelectedTable)
+    let all = cells_state(s, "a|b/c|d", "a", "d")?
+    assert does(mut all, .DeleteSelectedTable)?
+    assert all.doc == tdoc(s, [kp(s, "")?])?
+}
+
+test "cells are selected by where they start" {
+    let s = kit_schema()?
+    let state = in_cell(s, "a|b/c|d", "a")?
+    let doc = state.doc.clone()
+    assert does(mut state, .SelectCells { anchor: cell_pos(s, doc, "a"), head: .Some(cell_pos(s, doc, "d")) })?
+    assert state.selection.cell_positions(state.doc).len() == 4
+    assert !state.can(.SelectCells { anchor: 1 })
+}
+
+test "rows and columns move with those that cells span over with them" {
+    let s = kit_schema()?
+    let state = in_cell(s, "a|b/c|d", "a")?
+    let rows = state.clone()
+    assert does(mut rows, .MoveRow { from: 0, to: 1 })?
+    assert shape(s, first_table(rows.doc)) == "c|d/a|b"
+    assert rows.selection.is_rows()
+    assert rows.selection.cell_positions(rows.doc) == [cell_pos(s, rows.doc, "a"), cell_pos(s, rows.doc, "b")]
+    let columns = state.clone()
+    assert does(mut columns, .MoveColumn { from: 1, to: 0, select: false })?
+    assert shape(s, first_table(columns.doc)) == "b|a/d|c"
+    assert !(columns.selection is .Cells { .. })
+    assert table_after(in_cell(s, "a(1,2)|b/c/d|e", "b")?, .MoveRow { from: 1, to: 2 })? == "d|e/a(1,2)|b/c"
+    assert table_after(in_cell(s, "a(1,2)|b/c/d|e", "b")?, .MoveRow { from: 1, to: 0 })? == "no"
+    assert table_after(in_cell(s, "a(1,2)|b/c/d|e", "b")?, .MoveColumn { from: 0, to: 1 })? == "b|a(1,2)/c/e|d"
+    assert table_after(in_cell(s, "a|b|c|d", "a")?, .MoveColumn { from: 3, to: 1 })? == "a|d|b|c"
+    assert table_after(in_cell(s, "a|b|c|d", "a")?, .MoveColumn { from: 0, to: 2 })? == "b|c|a|d"
+    // The table can be named.
+    assert state.can(.MoveColumn { from: 0, to: 1, table: .Some(0) })
+    assert !state.can(.MoveColumn { from: 0, to: 1, table: .Some(1) })
+    assert !state.can(.MoveColumn { from: 0, to: 7 })
+}
+
+test "columns get widths and rows heights" {
+    let s = kit_schema()?
+    let state = in_cell(s, "a|b/c|d", "b")?
+    let set: Command = .SetColumnWidth { column: 0, width: .Some(120.0) }
+    assert does(mut state, set)?
+    for row in first_table(state.doc).content.nodes { assert row.child(0).attr("colwidth") == .Some(widths_json([120.0])) }
+    assert TableMap.of(first_table(state.doc)).column_widths == [.Some(120.0), .None]
+    assert !does(mut state, set)?
+    assert does(mut state, .SetColumnWidth { column: 0, width: .None })?
+    assert first_table(state.doc).child(0).child(0).attr("colwidth") == .Some(std.json.Value.Null)
+    assert !state.can(.SetColumnWidth { column: 5, width: .Some(1.0) })
+    assert does(mut state, .SetRowHeight { row: 1, height: .Some(40.0) })?
+    assert first_table(state.doc).child(1).attr("height") == .Some(std.json.Value.from_u64(40))
+    assert does(mut state, .SetRowHeight { row: 1, height: .None })?
+    assert first_table(state.doc).child(1).attr("height") == .Some(std.json.Value.Null)
+    assert !state.can(.SetRowHeight { row: 2, height: .Some(3.0) })
+}
+
+test "deleting the last row or column leaves the cursor in its table" {
+    let s = kit_schema()?
+    let doc = tdoc(s, [grid(s, "a|b/c|d")?, grid(s, "x|y")?, kp(s, "after")?])?
+    let row = cursor_in_cell(s, doc, "d")?
+    assert does(mut row, .DeleteRow)?
+    assert table_at(row.doc, row.selection.from()) == .Some(0)
+    assert cell_text(row) == "b"
+    let column = cursor_in_cell(s, doc, "d")?
+    assert does(mut column, .DeleteColumn)?
+    assert table_at(column.doc, column.selection.from()) == .Some(0)
+    assert cell_text(column) == "c"
+}

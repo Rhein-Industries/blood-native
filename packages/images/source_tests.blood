@@ -1,0 +1,286 @@
+// Ported from nsh crates/nsh-core/src/image.rs, core/tests/images.rs and image/loader/tests.rs
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace images
+
+test "a file name's density is digits with at most one point" {
+    for (s, want) in [("0.5", 0.5f64), ("1.5", 1.5), ("2", 2.0), ("2.5", 2.5), ("3", 3.0)] {
+        assert density("asset:/logo@${s}x.png") == want
+    }
+    let none = [
+        "", ".", ".5", "2.", "0", "-2", "+2", "nan", "inf", "infinity", "1e40", "1e-45", "1e-308", "0x10",
+        " 2 ", "1..2", "999999999999999999999999999999999999999999", "0.000000000000000000000000000001",
+    ]
+    for s in none { assert density("asset:/logo@${s}x.png") == 1.0 }
+}
+
+test "a density belongs to the file's name alone" {
+    assert density("logo.png") == 1.0
+    assert density("/a@3x/b.png") == 1.0
+    assert density("C:\\art\\b@2x.png") == 2.0
+    assert density("https://x.org/a@2x.png?size=1@3x.png") == 2.0
+    assert density("https://x.org/a@2x.png#v") == 2.0
+    // On disk a `?` is part of the name.
+    assert density("/a@2x.d?/b.png") == 1.0
+    assert density("name@2x") == 2.0
+    assert density("") == 1.0
+}
+
+test "a screen gets the smallest scale that is enough, else the largest" {
+    let set = scales([1.0, 2.0, 3.0])
+    for (ratio, want) in [(1.0f64, 1.0f64), (1.5, 2.0), (2.0, 2.0), (2.625, 3.0), (3.0, 3.0), (3.5, 3.0)] {
+        assert set.pick(ratio) == Option.Some(want)
+    }
+    assert scales([1.0, 1.5]).pick(1.2) == Option.Some(1.5)
+    assert scales([2.0, 4.0]).pick(1.0) == Option.Some(2.0)
+    assert scales([]).pick(2.0).is_none()
+    assert scales(SCALES).list().len() == 5
+}
+
+test "a scale that no file ships in is left out" {
+    let set = scales([std.f64.NAN, -2.0, 0.0, 2.5, 5.0, std.f64.INFINITY, 2.0])
+    assert set.list() == [2.0]
+    assert scales([std.f64.NAN, -1.0]).is_empty()
+}
+
+priv fn asset(uri: str, of: [f64]) -> Source { Source { uri: uri.clone(), scales: scales(of) } }
+
+test "variants are named after the 1x file" {
+    let a = asset("asset:/img/a.png", SCALES)
+    assert a.uri_for(1.0) == "asset:/img/a.png"
+    assert a.uri_for(1.5) == "asset:/img/a@1.5x.png"
+    assert a.uri_for(2.0) == "asset:/img/a@2x.png"
+    assert a.uri_for(3.0) == "asset:/img/a@3x.png"
+    assert a.uri_for(4.0) == "asset:/img/a@4x.png"
+    assert asset("asset:/x.y/b", [1.0, 2.0]).uri_for(2.0) == "asset:/x.y/b@2x"
+    assert asset("asset:/.hidden", [1.0, 2.0]).uri_for(2.0) == "asset:/.hidden@2x"
+    assert asset("asset:/c.d.webp", [3.0]).uri_for(1.0) == "asset:/c.d@3x.webp"
+}
+
+test "only plain asset paths have variants" {
+    let others = [
+        "https://x.org/a.png", "http://x.org/a.png", "/tmp/a.png", "file:///a.png",
+        "asset:/a.png?v=2", "asset:/a.png#frame", "asset:/dir?x=1/a.png", "asset:/a#b.png",
+    ]
+    for uri in others {
+        for ratio in [1.0f64, 2.0, 3.0] { assert asset(uri, [1.0, 2.0, 3.0]).uri_for(ratio) == uri }
+    }
+    assert source("asset:/a.png").uri_for(3.0) == "asset:/a.png"
+}
+
+test "sources are the same when they show and measure the same" {
+    let a = Source { uri: "a", size: .Some(layout.Size { w: 1.0, h: 2.0 }) }
+    assert a.same(a)
+    assert !a.same(source("a"))
+    assert !source("a").same(a)
+    assert !a.same(Source { uri: "a", size: .Some(layout.Size { w: 1.0, h: 3.0 }) })
+    assert !source("a").same(source("b"))
+    assert source("a").same(source("a"))
+}
+
+test "data URIs hold base64 of both kinds, or escaped bytes" {
+    let (mime, bytes) = decode_data_uri("data:image/png;base64,aGk=")?
+    assert mime == "image/png"
+    assert bytes == std.bytes.of_str("hi")
+    let (_, url_safe) = decode_data_uri("data:;base64,_-8 \n")?
+    assert url_safe == [0xff, 0xef]
+    let (svg, text) = decode_data_uri("data:image/svg+xml,%3Csvg%3E%zz")?
+    assert svg == "image/svg+xml"
+    assert text == std.bytes.of_str("<svg>%zz")
+    let (_, cut) = decode_data_uri("data:,a%4")?
+    assert cut == std.bytes.of_str("a%4")
+    assert (try decode_data_uri("data:nocomma")).err() == Option.Some(DataError.Malformed)
+    assert (try decode_data_uri("data:;base64,a*b")).err() == Option.Some(DataError.BadBase64)
+    assert (try decode_data_uri("https://example.com/a.png")).err() == Option.Some(DataError.NotData)
+}
+
+test "a data URI is decoded once and goes by a short key" {
+    let m = Memory {}
+    let text = ""
+    for _ in 0..1000 { text.push("QUJD") }
+    let uri = "data:image/png;charset=x;base64,$text"
+    let key = m.add_uri(uri)
+    assert key.starts_with("data:image/png;key=")
+    assert key.len() == 19 + 32
+    let .Some(held) = m.get_view(key) else { assert false }
+    let .Encoded(bytes) = held else { assert false }
+    assert bytes.len() == 3000
+    // Equal bytes are one image, others another.
+    assert m.add_uri(uri) == key
+    assert m.len() == 1
+    assert m.add_uri("data:image/png;base64,QUJE") != key
+    assert m.len() == 2
+}
+
+test "text cannot spell the key of an image in memory" {
+    let m = Memory {}
+    let key = m.add("image/png", std.bytes.of_str("secret"))
+    assert m.add_uri(key) == "data:,"
+    assert m.add_uri("data:nocomma") == "data:,"
+    assert m.add_uri("https://x.org/a.png") == "https://x.org/a.png"
+    assert m.get_view("data:,").is_none()
+}
+
+test "pixel buffers are images of their own" {
+    let m = Memory {}
+    let pixels: Vec<u8> = []
+    for i in 0..24 { pixels.push(i.to_u8()) }
+    let a = m.add_rgba(Pixels { w: 3, h: 2 }, pixels.clone())?
+    let b = m.add_rgba(Pixels { w: 3, h: 2 }, pixels.clone())?
+    assert a != b
+    assert m.add_uri(a) == "data:,"
+    let .Some(size) = source(a).natural_size(m) else { assert false }
+    assert size.w == 3.0 && size.h == 2.0
+    let short = m.add_rgba(Pixels { w: 3, h: 2 }, pixels.slice(0, 23)) catch { WrongLength { want, got } => "$want $got" }
+    assert short == "24 23"
+    let none = m.add_rgba(Pixels {}, []) catch { WrongLength { .. } => "none" }
+    assert none == "none"
+}
+
+test "images in memory stay as long as something uses them" {
+    let m = Memory {}
+    let a = m.add("image/png", std.bytes.of_str("a"))
+    let b = m.add("image/png", std.bytes.of_str("b"))
+    let used: Set<str> = Set.new()
+    let _ = used.insert(b.clone())
+    assert m.keep(used) == [a.clone()]
+    assert m.get_view(a).is_none()
+    assert m.get_view(b).is_some()
+}
+
+test "a declared size counts before the header's" {
+    let m = Memory {}
+    let gif = m.add("image/gif", std.bytes.Bytes.into_vec(bytes_of(b"GIF89a\x20\x01\x10\x00")))
+    let .Some(own) = source(gif).natural_size(m) else { assert false }
+    assert own.w == 288.0 && own.h == 16.0
+    let s = Source { uri: gif.clone(), size: .Some(layout.Size { w: 144.0, h: 8.0 }) }
+    let .Some(declared) = s.natural_size(m) else { assert false }
+    assert declared.w == 144.0
+    assert source("https://x.org/a.gif").natural_size(m).is_none()
+}
+
+priv fn bytes_of(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b)
+    out
+}
+
+priv fn key_of(uri: str, base: Option<AssetBase>) -> str {
+    let .Some(l) = resolve(uri, base) else { return "-" }
+    l.key()
+}
+
+test "a URI resolves to a place" {
+    let http = AssetBase.Http("http://10.0.0.2:8080/assets/")
+    let dir = AssetBase.Directory("/app/assets")
+    assert key_of("asset:/a.png", .Some(http)) == "http://10.0.0.2:8080/assets/a.png"
+    assert key_of("asset:/a.png", .Some(.Http("http://h/assets"))) == "http://h/assets/a.png"
+    assert key_of("asset:/a.png", .None) == "-"
+    assert key_of("asset:/img/a.png", .Some(dir)) == "file:///app/assets/img/a.png"
+    assert key_of("https://x.org/a.jpg", .None) == "https://x.org/a.jpg"
+    assert key_of("file:///home/a%20b.png", .None) == "file:///home/a b.png"
+    assert key_of("file://localhost/a.png", .None) == "file:///a.png"
+    assert key_of("file://server/a.png", .None) == "-"
+    assert key_of("file:///C:/a.png", .None) == "file://C:/a.png"
+    assert key_of("/home/a.png", .None) == "file:///home/a.png"
+    assert key_of("C:\\a.png", .None) == "file://C:\\a.png"
+    assert key_of("relative.png", .None) == "-"
+    assert key_of("", .None) == "-"
+    assert resolve("data:image/png;base64,AA==", .None) is .Some(.Memory(_))
+}
+
+test "a bundled file's query and fragment name the same file" {
+    let http = AssetBase.Http("http://10.0.0.2:8080/assets/")
+    let dir = AssetBase.Directory("/app/assets")
+    assert key_of("asset:/img/a.png?v=1", .Some(http)) == "http://10.0.0.2:8080/assets/img/a.png?v=1"
+    assert key_of("asset:/img/a.png?v=1", .Some(dir.clone())) == "file:///app/assets/img/a.png"
+    assert key_of("asset:/img/a.png#x", .Some(dir)) == "file:///app/assets/img/a.png"
+}
+
+test "a location knows its density and its host" {
+    let .Some(l) = resolve("https://me@Cdn.X.org:8080/logo@2x.png?a=/b", .None) else { assert false }
+    assert l.density() == 2.0
+    assert l.host() == "cdn.x.org"
+    assert Location.Url("http://[::1]:80/a").host() == "[::1]"
+    assert Location.Url("http://[::1]/a").host() == "[::1]"
+    assert Location.Url("http://a.org").host() == "a.org"
+    assert Location.File("/a@3x.png").host() == ""
+    assert Location.File("/a@3x.png").density() == 3.0
+    assert Location.Memory("data:image/png;key=a@2x.png").density() == 1.0
+}
+
+test "redirects never go from https to http" {
+    assert redirect("https://a.org/x", "/y")? == "https://a.org/y"
+    assert redirect("https://a.org/d/x?q", "y")? == "https://a.org/d/y"
+    assert redirect("https://a.org", "y")? == "https://a.org/y"
+    assert redirect("https://a.org/x", "//b.org/y")? == "https://b.org/y"
+    assert redirect("http://a.org/x", "https://b.org/y")? == "https://b.org/y"
+    assert redirect("http://a.org/x", "y?u=http://z")? == "http://a.org/y?u=http://z"
+    let down = redirect("https://a.org/x", "http://a.org/y") catch { RedirectRefused { to, .. } => "refused $to" }
+    assert down == "refused http://a.org/y"
+    let file = redirect("http://a.org/x", "file:///etc/passwd") catch { RedirectRefused { .. } => "refused" }
+    assert file == "refused"
+}
+
+test "a redirect goes where a browser takes it" {
+    assert redirect("https://a.com/x/y.png", "/z.png")? == "https://a.com/z.png"
+    assert redirect("https://a.com/x/y.png", "z.png")? == "https://a.com/x/z.png"
+    assert redirect("https://a.com/x/y.png", "../../z.png")? == "https://a.com/z.png"
+    assert redirect("http://a.org/x", "HTTPS://B.org/y")? == "https://b.org/y"
+    for bad in ["ftp://b.com/z.png", "http://b.com/z.png", "HTTP://b.com/z.png", " http://b.com/z.png", "file:///etc/passwd", "https://"] {
+        let to = redirect("https://a.com/x/y.png", bad) catch { RedirectRefused { .. } => "refused" }
+        assert to == "refused"
+        // The scheme of the page counts in any case, too.
+        let again = redirect("HTTPS://a.com/x/y.png", bad) catch { RedirectRefused { .. } => "refused" }
+        assert again == "refused"
+    }
+}
+
+test "a bundled file stays below its base" {
+    let dir = AssetBase.Directory("/app/assets")
+    let http = AssetBase.Http("http://h/assets")
+    for bad in ["asset:/../secret", "asset:/a/../../secret", "asset:/..", "asset:///..//x", "asset:/a/..\\..\\secret", "asset:/%2e%2e/secret"] {
+        assert key_of(bad, .Some(dir.clone())) == "-"
+        assert key_of(bad, .Some(http.clone())) == "-"
+    }
+    assert key_of("asset:/a/../b.png", .Some(dir.clone())) == "file:///app/assets/b.png"
+    assert key_of("asset:/./b.png?v=1", .Some(http)) == "http://h/assets/b.png?v=1"
+    assert key_of("asset:/..a/b..png", .Some(dir)) == "file:///app/assets/..a/b..png"
+}
+
+test "a bundled file may be in one of several directories" {
+    let dirs = AssetBase.Directories(["/app/assets", "/host/assets/"])
+    assert key_of("asset:/a.png", .Some(dirs.clone())) == "file:///app/assets/a.png"
+    assert asset_files("asset:/i/a.png?v=1", dirs) == ["/app/assets/i/a.png", "/host/assets/i/a.png"]
+    assert asset_files("asset:/../a.png", dirs).is_empty()
+    assert asset_files("/a.png", dirs).is_empty()
+    assert asset_files("asset:/a.png", .Directory("/d")) == ["/d/a.png"]
+    assert asset_files("asset:/a.png", .Http("http://h")).is_empty()
+    assert key_of("asset:/a.png", .Some(.Directories([]))) == "-"
+}
+
+test "an address that is none has no host" {
+    for bad in ["", "x", "/", "http:", "http:/", "//", "http://", "https://?", "a//"] { assert url(bad).host() == "" }
+    assert Location.Url("//h").host() == "h"
+    assert Location.Url("http://a?b//c").host() == "a"
+}
+
+test "file names in any script keep their density" {
+    assert density("asset:/\u{56fe}\u{7247}@2x.png") == 2.0
+    assert density("asset:/@@2x.png") == 2.0
+    assert density("asset:/@x.png") == 1.0
+    assert density("asset:/a@2\u{ff12}x.png") == 1.0
+    assert asset("asset:/\u{56fe}.png", [2.0]).uri_for(2.0) == "asset:/\u{56fe}@2x.png"
+}
+
+test "ten thousand images in memory come and go quickly" {
+    let m = Memory {}
+    let used: Set<str> = Set.new()
+    for i in 0..10000 {
+        let key = m.add("image/png", std.bytes.of_str("image $i"))
+        if i % 100 == 0 { let _ = used.insert(key) }
+    }
+    assert m.len() == 10000
+    assert m.keep(used).len() == 9900
+    assert m.len() == 100
+    assert m.keep(used).is_empty()
+}

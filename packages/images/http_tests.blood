@@ -1,0 +1,147 @@
+// Ported from nsh crates/nsh-core/src/image/cache/tests.rs (Apache-2.0, Copyright 2026 Longbridge),
+// changed.
+namespace images
+
+priv const T0: i64 = 1800000000
+
+priv fn heads(pairs: [(str, str)]) -> CacheHeaders {
+    let h = CacheHeaders {}
+    for (name, value) in pairs { h.add(name, value) }
+    h
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// 1800000000 plus `s`, as a header says it. `s` is within an hour or a whole number of days.
+priv fn date_at(s: i64) -> str {
+    // 2027-01-15 08:00:00 is a Friday.
+    let day = if s < 0 { 0 } else { s / 86400 }
+    let rest = s - day * 86400 + 8 * 3600
+    "Fri, ${15 + day} Jan 2027 ${two(rest / 3600)}:${two(rest / 60 % 60)}:${two(rest % 60)} GMT"
+}
+
+test "dates read in HTTP's three forms" {
+    assert http_date("Sun, 06 Nov 1994 08:49:37 GMT") == Option.Some(784111777)
+    assert http_date("Sunday, 06-Nov-94 08:49:37 GMT") == Option.Some(784111777)
+    assert http_date("Sun Nov  6 08:49:37 1994") == Option.Some(784111777)
+    assert http_date("Thu, 29 Feb 2024 23:59:59 GMT") == Option.Some(1709251199)
+    assert http_date("Fri, 15 Jan 2027 08:00:00 GMT") == Option.Some(T0)
+    for bad in ["", "0", "Thu, 29 Feb 2023 00:00:00 GMT", "Sun, 06 Foo 1994 08:49:37 GMT", "Sun, 06 Nov 1994 24:00:00 GMT", "Sun, 06 Nov 1994 08:49:37 CET"] {
+        assert http_date(bad).is_none()
+    }
+}
+
+test "freshness follows the headers" {
+    assert heads([("Cache-Control", "max-age=60")]).policy(T0).fresh_until == T0 + 60
+    // Its age counts against it.
+    assert heads([("Cache-Control", "max-age=60"), ("Age", "20")]).policy(T0).fresh_until == T0 + 40
+    assert heads([("Cache-Control", "max-age=60"), ("Date", date_at(-30))]).policy(T0).fresh_until == T0 + 30
+    // `max-age` wins over `Expires`.
+    let both = heads([("Cache-Control", "max-age=60"), ("Expires", date_at(3000))])
+    assert both.policy(T0).fresh_until == T0 + 60
+    assert heads([("Expires", date_at(300)), ("Date", date_at(0))]).policy(T0).fresh_until == T0 + 300
+    assert heads([("Expires", "0")]).policy(T0).fresh_until == T0
+}
+
+test "without a word on freshness, what changed long ago stays fresh longer" {
+    let recent = heads([("Last-Modified", date_at(-1000)), ("Date", date_at(0))])
+    assert recent.policy(T0).fresh_until == T0 + 100
+    assert heads([("Last-Modified", "Thu, 01 Jan 2015 00:00:00 GMT")]).policy(T0).fresh_until == T0 + MAX_GUESSED
+    // Nothing at all: kept, but asked about each time.
+    assert CacheHeaders {}.policy(T0) == Policy { store: true, fresh_until: T0, strict: false }
+}
+
+test "a server can forbid old copies, or any" {
+    let no_cache = heads([("Cache-Control", "no-cache, max-age=600")]).policy(T0)
+    assert no_cache == Policy { store: true, fresh_until: T0, strict: true }
+    assert heads([("Pragma", "no-cache")]).policy(T0).fresh_until == T0
+    assert heads([("Pragma", "no-cache")]).policy(T0).strict
+    // For one field only.
+    assert heads([("Cache-Control", "no-cache=\"Set-Cookie\", max-age=5")]).policy(T0).fresh_until == T0 + 5
+    assert heads([("Cache-Control", "must-revalidate, max-age=\"5\"")]).policy(T0).strict
+    assert !heads([("Cache-Control", "private, No-Store")]).policy(T0).store
+    assert !heads([("Vary", "Accept, *")]).policy(T0).store
+    assert heads([("Vary", "Accept-Encoding")]).policy(T0).store
+}
+
+test "a header that comes twice is one list" {
+    let h = heads([("Cache-Control", "public"), ("cache-control", " max-age=60 "), ("X-Other", "1")])
+    assert h.cache_control == "public, max-age=60"
+    assert h.policy(T0).fresh_until == T0 + 60
+}
+
+priv fn answer(status: u32, pairs: [(str, str)]) -> Response { .Answer { status, headers: heads(pairs) } }
+
+priv fn kept(pairs: [(str, str)], now: i64) -> Option<Stored> {
+    let .Store(s) = verdict(.None, answer(200, pairs), now) else { return .None }
+    .Some(s.clone())
+}
+
+test "a kept copy is asked about by what the server said of it" {
+    let .Some(s) = kept([("Cache-Control", "max-age=60"), ("ETag", "\"v1\""), ("Last-Modified", date_at(-3600))], T0) else { assert false }
+    assert s.is_fresh(T0 + 59)
+    assert !s.is_fresh(T0 + 60)
+    assert s.request_headers() == [("If-None-Match", "\"v1\""), ("If-Modified-Since", date_at(-3600))]
+    let .Some(plain) = kept([], T0) else { assert false }
+    assert plain.request_headers().is_empty()
+}
+
+test "an answer that nothing changed renews the copy" {
+    let old = kept([("Cache-Control", "max-age=60"), ("ETag", "\"v1\"")], T0)
+    // It says nothing new: fresh again for the time first given.
+    let .Renew(same) = verdict(old, answer(304, []), T0 + 61) else { assert false }
+    assert same.policy.fresh_until == T0 + 121
+    assert same.headers.etag == "\"v1\""
+    let .Renew(new) = verdict(old, answer(304, [("Cache-Control", "max-age=3600"), ("ETag", "\"v2\"")]), T0 + 200) else { assert false }
+    assert new.policy.fresh_until == T0 + 3800
+    assert new.headers.etag == "\"v2\""
+    assert verdict(old, answer(304, [("Cache-Control", "no-store")]), T0 + 61) is .Last
+    // Without a copy there is nothing to show.
+    assert verdict(.None, answer(304, []), T0) is .Fail { .. }
+}
+
+test "what may not be kept is still shown" {
+    let old = kept([], T0)
+    assert verdict(old, answer(200, [("Cache-Control", "no-store")]), T0) is .Show { drop: true }
+    assert verdict(.None, answer(206, [("Cache-Control", "max-age=60")]), T0) is .Show { drop: false }
+    assert verdict(old, answer(204, []), T0) is .Show { drop: false }
+}
+
+priv fn failure_of(v: Verdict) -> (str, bool) {
+    let .Fail { message, drop } = v else { return ("shown", false) }
+    (message.clone(), drop)
+}
+
+test "an old copy stands in when the server does not answer" {
+    let old = kept([], T0)
+    assert verdict(old, .Failed("offline"), T0 + 1) is .Stale
+    assert verdict(old, answer(503, []), T0 + 1) is .Stale
+    assert failure_of(verdict(.None, .Failed("offline"), T0)) == ("offline", false)
+    let strict = kept([("Cache-Control", "max-age=1, must-revalidate")], T0)
+    assert failure_of(verdict(strict, .Failed("offline"), T0 + 5)) == ("offline", false)
+    assert failure_of(verdict(strict, answer(502, []), T0 + 5)) == ("HTTP 502", false)
+}
+
+test "a copy goes when its image is gone or came a way that is refused" {
+    let old = kept([], T0)
+    assert failure_of(verdict(old, answer(404, []), T0)) == ("HTTP 404", true)
+    assert failure_of(verdict(old, answer(302, []), T0)) == ("redirect refused (HTTP 302)", true)
+    assert failure_of(verdict(old, .Refused("not allowed"), T0)) == ("not allowed", true)
+}
+
+test "a response that would push out too much is not kept" {
+    assert keeps_response(DISK_CACHE / 8, DISK_CACHE)
+    assert !keeps_response(DISK_CACHE / 8 + 1, DISK_CACHE)
+    assert !keeps_response(1, 0) && keeps_response(0, 0)
+    assert trimmed_size(400) == 300
+    assert trimmed_size(std.u64.MAX) < std.u64.MAX
+}
+
+test "headers with absurd numbers stay within time" {
+    let far = heads([("Cache-Control", "max-age=99999999999999999999999999"), ("Age", "99999999999999999999")])
+    assert far.policy(T0).fresh_until == T0
+    assert heads([("Cache-Control", "max-age=99999999999999999999999999")]).policy(std.i64.MAX).fresh_until == std.i64.MAX
+    for text in ["max-age=", "max-age", "max-age=-1", "max-age=1.5", "=", ",,,", "max-age=\"", "\u{e9}=1"] {
+        assert heads([("Cache-Control", text.clone())]).policy(T0).fresh_until == T0
+    }
+}

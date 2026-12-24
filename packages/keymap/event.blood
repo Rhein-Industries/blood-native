@@ -1,0 +1,195 @@
+// Ported from nsh crates/nsh-core/src/keyboard.rs, crates/nsh-base/src/shortcut_input.rs, crates/nsh-platform-windows/src/keymap.rs and crates/nsh-platform-tui/src/key_scheme.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace keymap
+
+/// A key that went down or came up, as the host reports it.
+///
+/// Not every press gets its release: one that happens while another window has the focus never
+/// comes. When the focus leaves, treat the keys held as released.
+@derive(Default)
+pub struct KeyEvent {
+    /// What the key does on the layout in use, in a browser's spelling: the characters it types, in
+    /// their case, or a name (`Enter`, `ArrowLeft`, `Shift`).
+    pub key: str = "Unidentified"
+    /// The key's place, whatever the layout types there: `KeyA`, `NumpadEnter`. Empty when the host
+    /// has none. The `dom_code_from_` functions turn each platform's code into it.
+    pub code: str = ""
+    /// What the key types with no modifier held, when the host can tell: on a German keyboard `7`
+    /// for the key that types `/` with Shift. Empty when it cannot.
+    pub base: str = ""
+    /// The modifiers held after this. Releasing one Shift keeps `shift` while the other is held.
+    pub modifiers: Modifiers = Modifiers {}
+    /// The key is held down, and this is not the press itself.
+    pub repeat: bool = false
+    /// The view with the focus took the key before the system did ([[KeyCapture]]).
+    pub default_prevented: bool = false
+    /// When it happened, in milliseconds since a moment the host chose.
+    pub timestamp: f64 = 0.0
+    /// The system took the key over while it was down, so this release does not end a press.
+    pub cancelled: bool = false
+    /// An input method was composing (pinyin, kana, a dead key). Such a key is the input method's: do
+    /// not ask a [[Keymap]] or [[Bindings]] about it.
+    pub is_composing: bool = false
+}
+
+/// Timestamps are compared by their bits, so that an event always equals itself, NaN or not.
+impl std.Eq for KeyEvent {
+    fn eq(a: Self, b: Self) -> bool {
+        a.key == b.key && a.code == b.code && a.base == b.base && a.modifiers == b.modifiers && a.repeat == b.repeat
+            && a.default_prevented == b.default_prevented && a.timestamp.to_bits() == b.timestamp.to_bits()
+            && a.cancelled == b.cancelled && a.is_composing == b.is_composing
+    }
+}
+
+/// The event of the key at `code` that types `typed`, for a host that knows where the key is and
+/// what it types. A key that types nothing is named by its place.
+pub fn KeyEvent.typed(code: str, typed: str, modifiers: Modifiers = Modifiers {}) -> KeyEvent {
+    let key = if types_text(typed) { typed.clone() } else { dom_key_from_code(code) }
+    KeyEvent { key, code: code.clone(), modifiers, ..KeyEvent {} }
+}
+
+/// The characters the key typed, in their case, or none for a key with a name (`Enter`, `Dead`).
+pub fn KeyEvent.text(event: KeyEvent) -> Option<str> {
+    // A browser's names are two or more ASCII letters and digits; no key types that.
+    let named = event.key.len > 1 && event.key.skip_bytes(0, |b| std.text.is_ascii_alnum(b)) == event.key.len
+    if named || !types_text(event.key) { .None } else { .Some(event.key.clone()) }
+}
+
+/// Whether `text` is something a key typed: not empty, and with no control character in it. AppKit
+/// gives arrows and function keys characters of its own (U+F700 on), which are not text either.
+priv fn types_text(text: str) -> bool {
+    for c in text.chars() {
+        if c < 32 || c >= 0x7F && c < 0xA0 || c >= 0xE000 && c <= 0xF8FF { return false }
+    }
+    !text.is_empty()
+}
+
+/// The keystroke a shortcut names for this key, or none for a modifier alone and for a key that no
+/// shortcut can name. What it is does not depend on the layout more than people expect:
+///
+/// * a letter is the one the layout types, so on AZERTY the key that types `a` is `a`;
+/// * the digits' row is the digits, though AZERTY and Czech type them with Shift;
+/// * punctuation is what the key types without Shift (`base`), or the US key at its place when the
+///   layout types something no shortcut names. The key that types `+` is `plus`, the `=` key;
+/// * the keypad's keys are the main keyboard's, whatever they type: its `+` is `shift+=` and its `*`
+///   is `shift+8`, as [[Keystroke.of_key]] has them;
+/// * where the layout has no Latin letters, letters are the US layout's, by place;
+/// * without a place and a base, as in a terminal, it is the US key that types the character, with
+///   Shift when it takes Shift: `?` is `shift+/`.
+///
+/// A key that AltGr made type keeps `alt_graph`, so it equals no keystroke of a table: `@` typed with
+/// Control and Alt does not run what `ctrl+alt+q` is bound to.
+pub fn KeyEvent.keystroke(event: KeyEvent) -> Option<Keystroke> {
+    let held = event.modifiers
+    if Key.from_dom_key(event.key) is .Some(named) { return .Some(Keystroke { modifiers: held, key: named }) }
+    if event.code.is_empty() && event.base.is_empty() {
+        let types = event.key.len == 1 && event.key.byte(0) > ' ' && event.key.byte(0) <= '~'
+        return if types { .Some(Keystroke.of_key(.Char { c: event.key.byte(0) }, held)) } else { .None }
+    }
+    // A key that has a name now, as the 5 with Num Lock off, types nothing.
+    if keypad_place(event.code) is .Some(key) && (event.key == "Unidentified" || event.text() is .Some(_)) {
+        return .Some(Keystroke.of_key(key, held))
+    }
+    let .Some(key) = event.main_key() else { return .None }
+    .Some(Keystroke { modifiers: held, key })
+}
+
+/// The key of the main keyboard, of an event with a place or a base.
+priv fn KeyEvent.main_key(event: KeyEvent) -> Option<Key> {
+    if event.key.len == 1 && std.text.is_ascii_alpha(event.key.byte(0)) {
+        return char_key(std.text.ascii_lower(event.key.byte(0)))
+    }
+    if event.base.len == 1 && std.text.is_ascii_alpha(event.base.byte(0)) {
+        return char_key(std.text.ascii_lower(event.base.byte(0)))
+    }
+    let place = typing_place(event.code)
+    if event.code.starts_with("Digit") && place is .Some(_) { return place }
+    // Without Shift and Alt, what the key typed is its base.
+    let bare = !event.modifiers.shift && !event.modifiers.alt
+    let base: view str = if event.base.is_empty() && bare { event.key } else { event.base }
+    if base.len == 1 {
+        let c = base.byte(0)
+        if c == '+' { return char_key('=') }
+        if c > ' ' && c <= '~' && unshifted(c) == c { return char_key(c) }
+    }
+    place
+}
+
+/// The keys a view takes for itself before the system acts on them. The host reads the rule of the
+/// view with the focus and of the views around it.
+@derive(Eq)
+pub enum KeyCapture {
+    None
+    /// Every key, modifiers alone too.
+    All
+    /// These keystrokes, with exactly their modifiers.
+    Keys { strokes: Vec<Keystroke> }
+    /// Typing goes to the view's first text field: a key that would type, pressed while something
+    /// in the view that is not a field has the focus, moves the focus there and types there. A
+    /// chat's message list uses it. [[KeyEvent.moves_into_field]] tells such a key.
+    Text
+}
+
+/// Whether the rule takes no key, so that a host need not look.
+pub fn KeyCapture.is_none(capture: KeyCapture) -> bool {
+    match capture {
+        .None => true,
+        .All | .Text => false,
+        .Keys { strokes } => strokes.is_empty(),
+    }
+}
+
+/// Whether the rule takes the key of this keystroke. A key no shortcut can name (`.None`) is taken
+/// only by `.All`.
+pub fn KeyCapture.captures(capture: KeyCapture, stroke: Option<Keystroke>) -> bool {
+    match capture {
+        .None | .Text => false,
+        .All => true,
+        .Keys { strokes } => if stroke is .Some(pressed) { strokes.contains(pressed) } else { false },
+    }
+}
+
+/// Whether the key moves typing into the text field of a view that captures `.Text`: it types text, is
+/// a dead key (`Dead`) or one that an input method composes, and is not Space, which presses the
+/// focused control. `apple`: Option types characters.
+pub fn KeyEvent.moves_into_field(event: KeyEvent, apple: bool) -> bool {
+    if !leaves_text(event.modifiers, apple) { return false }
+    event.is_composing || event.key == "Dead" || (event.text() is .Some(text) && text != " ")
+}
+
+/// Whether a key with these modifiers held may still type. Command, Control and Alt make it none,
+/// unless they are AltGr, or Option on an Apple platform.
+priv fn leaves_text(m: Modifiers, apple: bool) -> bool {
+    !m.cmd && (m.alt_graph || !m.ctrl && (apple || !m.alt))
+}
+
+/// Whether the key types into a password field that has the focus, and so is the field's alone: give it
+/// to no [[Keymap]], [[Bindings]] or [[KeyCapture]], whatever they ask for, so that what the user types
+/// there never reaches the app's shortcuts.
+///
+/// Those are the keys that type a character, Space and the keypad's too, and Backspace and Delete.
+/// With Control, Command or Alt held a key is a shortcut and goes on as anywhere, unless AltGr made it
+/// type, or it is Option on an Apple platform (`apple`). Return, Escape, Tab, arrows and function keys
+/// go on too.
+pub fn secure_field_keeps(event: KeyEvent, apple: bool) -> bool {
+    let m = event.modifiers
+    let key: Option<Key> = if event.keystroke() is .Some(stroke) { .Some(stroke.key) } else { .None }
+    // A key that no shortcut can name types.
+    let types = key is .None || key is .Some(.Char { .. })
+    if m.alt_graph && types { return true }
+    if m.ctrl || m.cmd || m.alt && !apple { return false }
+    types || key == Option.Some(Key.Backspace) || key == Option.Some(Key.Delete)
+}
+
+/// Whether a text field with the focus lets a key go on to the views around it: function keys
+/// always, and Tab and Shift+Tab from a field of one line, which only move the focus. Every other
+/// key edits the text, and so does a key while an input method is composing.
+pub fn field_passes_key(event: KeyEvent, multiline: bool) -> bool {
+    if event.is_composing { return false }
+    let .Some(stroke) = event.keystroke() else { return false }
+    let m = stroke.modifiers
+    match stroke.key {
+        .F { .. } => true,
+        .Tab => !multiline && !m.ctrl && !m.alt && !m.cmd,
+        _ => false,
+    }
+}

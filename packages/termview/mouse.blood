@@ -1,0 +1,228 @@
+/// The pointer and the wheel: for the program when it asked for them, else for selecting, opening
+/// links and scrolling. nsh reports no pointer to programs and leaves the rest to the platform.
+namespace termview
+
+/// Between two steps of scrolling while a selection is dragged past an edge.
+priv const DRAG_SCROLL: f64 = 50.0
+
+/// A press, a move or a release of the pointer.
+@derive(Copy) pub struct Pointer {
+    pub at: layout.Point
+    /// The button that went down or up. Moves need none.
+    pub button: vt.MouseButton = .Left
+    pub mods: Mods = Mods {}
+    /// 2 for a double click, 3 for a triple one.
+    pub clicks: u64 = 1
+}
+
+priv struct Mouse {
+    /// The program was told of this button going down.
+    reported: Option<vt.MouseButton> = .None
+    /// The cell last told to the program.
+    told: Option<Spot> = .None
+    /// The selection made last. A press with Shift goes on with it.
+    selecting: Option<Selecting> = .None
+    /// The left button is down and selects.
+    drags: bool = false
+    /// Where the pointer is while it drags, and when to scroll next.
+    at: layout.Point = layout.Point {}
+    scroll_at: Option<f64> = .None
+    /// The link that went down with the press, to open unless the pointer leaves it.
+    link: Option<str> = .None
+    /// Where the pointer is over the view, when the program does not have it.
+    over: Option<layout.Point> = .None
+    /// Parts of a row the wheel turned and the view did not move.
+    rest: f64 = 0.0
+}
+
+priv fn drop_selecting(mut m: Mouse) {
+    m.selecting = .None
+    m.drags = false
+    m.scroll_at = .None
+}
+
+/// Whether the program gets the pointer. Shift keeps it for the view.
+priv fn View.reports(v: View, mods: Mods) -> bool {
+    !v.options.read_only && !mods.shift && v.term.modes().mouse_tracking != .None
+}
+
+/// The modifier that opens links: Command on Apple's systems, Ctrl elsewhere.
+priv fn View.opens(v: View, mods: Mods) -> bool { if v.options.platform == .Apple { mods.cmd } else { mods.ctrl } }
+
+/// A button went down on the view. For a view with a program that asked for the pointer that is the
+/// program's, unless Shift is held.
+///
+/// The left button selects: characters, with a double click words and with a triple click lines.
+/// With Alt it selects a block, with Shift it goes on with the last selection, and with Ctrl, or
+/// Command on Apple's systems, it opens the link there.
+pub fn View.mouse_down(mut v: View, p: Pointer, now: f64) -> Reply {
+    if v.reports(p.mods) {
+        v.mouse.reported = .Some(p.button)
+        v.mouse.told = .Some(v.grid.spot(p.at))
+        v.clear_selection()
+        return Reply { used: true, events: v.report(p.button, .Press, p) }
+    }
+    if p.button != .Left { return Reply {} }
+    v.mouse.link = .None
+    if v.opens(p.mods) {
+        if v.link_at(p.at) is .Some(l) {
+            v.mouse.link = .Some(l.uri.clone())
+            return Reply { used: true }
+        }
+    }
+    v.mouse.at = p.at
+    v.mouse.drags = true
+    if p.mods.shift && p.clicks < 2 && v.mouse.selecting.is_some() {
+        extend_selecting(mut v, p.at)
+    } else {
+        let unit: Unit = if p.clicks >= 3 { .Line } else if p.clicks == 2 { .Word } else { .Character }
+        start_selecting(mut v, p.at, unit, p.mods.alt && unit == .Character)
+    }
+    v.plan_scroll(now)
+    Reply { used: true }
+}
+
+/// The pointer moved, with a button down or without.
+pub fn View.mouse_move(mut v: View, p: Pointer, now: f64) -> Reply {
+    if v.mouse.drags {
+        v.mouse.at = p.at
+        extend_selecting(mut v, p.at)
+        v.plan_scroll(now)
+        return Reply { used: true }
+    }
+    if v.mouse.reported is .Some(b) { return Reply { used: true, events: v.report_move(b, p) } }
+    if v.reports(p.mods) {
+        v.mouse.over = .None
+        return Reply { used: true, events: v.report_move(.None, p) }
+    }
+    v.mouse.over = .Some(p.at)
+    if v.mouse.link is .Some(uri) && !(v.hovered_link() is .Some(l) && l.uri == uri) { v.mouse.link = .None }
+    Reply {}
+}
+
+/// The button went up.
+pub fn View.mouse_up(mut v: View, p: Pointer) -> Reply {
+    if v.mouse.reported is .Some(b) {
+        if p.button != b { return Reply { used: true, events: v.report(p.button, .Release, p) } }
+        v.mouse.reported = .None
+        return Reply { used: true, events: v.report(b, .Release, p) }
+    }
+    if p.button != .Left { return Reply {} }
+    let link = std.mem.replace(mut v.mouse.link, .None)
+    if link is .Some(uri) { return Reply { used: true, events: [.Open(uri.clone())] } }
+    let used = v.mouse.drags
+    v.mouse.drags = false
+    v.mouse.scroll_at = .None
+    Reply { used }
+}
+
+/// The pointer left the view.
+pub fn View.mouse_leave(mut v: View) { v.mouse.over = .None }
+
+/// The link under the pointer.
+pub fn View.hovered_link(v: View) -> Option<Link> { if v.mouse.over is .Some(at) { v.link_at(at) } else { .None } }
+
+/// What the pointer looks like over the view with these modifiers held.
+pub fn View.pointer_shape(v: View, mods: Mods) -> style.Cursor {
+    if v.reports(mods) { return .Default }
+    if v.opens(mods) && v.hovered_link().is_some() { .Pointer } else { .Text }
+}
+
+priv fn View.report_move(mut v: View, button: vt.MouseButton, p: Pointer) -> Vec<Event> {
+    let spot = v.grid.spot(p.at)
+    // Only programs that asked for pixels hear of moves within a cell.
+    if v.mouse.told == .Some(spot) && v.term.modes().mouse_encoding != .SgrPixel { return [] }
+    v.mouse.told = .Some(spot)
+    v.report(button, .Move, p)
+}
+
+priv fn View.report(v: View, button: vt.MouseButton, action: vt.MouseAction, p: Pointer) -> Vec<Event> {
+    if v.options.read_only { return [] }
+    let spot = v.grid.spot(p.at)
+    data_event(v.term.encode_mouse(vt.MouseEvent {
+        button
+        action
+        mods: vt.KeyMods { shift: p.mods.shift, alt: p.mods.alt, ctrl: p.mods.ctrl }
+        col: spot.col
+        row: spot.row
+        px_x: inside(p.at.x - v.grid.frame.x, v.grid.cell.w * v.grid.size.cols.to_f64())
+        px_y: inside(p.at.y - v.grid.top(), v.grid.cell.h * v.grid.size.rows.to_f64())
+    }))
+}
+
+/// A distance in whole points, from 0 up to but not `length`.
+priv fn inside(at: f64, length: f64) -> u32 { std.num.clamp(at, 0.0, std.num.max(length - 1.0, 0.0)).to_u32() }
+
+/// A turn of the wheel or a scroll gesture.
+@derive(Copy) pub struct Wheel {
+    pub at: layout.Point
+    /// Points, as browsers count them: down is positive and shows newer lines.
+    pub dy: f64
+    /// A wheel that turns in steps. A program that asked for the pointer hears of one turn for each,
+    /// and otherwise of one for each row.
+    pub stepped: bool = false
+    pub mods: Mods = Mods {}
+}
+
+/// Scrolls the view. A program that asked for the pointer gets the wheel instead, and one that has
+/// the whole screen gets arrow keys, unless it turned that off (mode 1007). `used` is false when the
+/// view is at that end already, so that what is around it can scroll.
+pub fn View.wheel(mut v: View, w: Wheel) -> Reply {
+    if !(v.grid.cell.h > 0.0) || w.dy == 0.0 || !(w.dy / v.grid.cell.h).is_finite() { return Reply {} }
+    let reports = v.reports(w.mods)
+    if reports && w.stepped { return Reply { used: true, events: v.report(turn(w.dy), .Press, Pointer { at: w.at, mods: w.mods }) } }
+    // A turn back starts over.
+    if v.mouse.rest * w.dy < 0.0 { v.mouse.rest = 0.0 }
+    let total = v.mouse.rest + w.dy / v.grid.cell.h
+    let rows = total.trunc()
+    v.mouse.rest = total - rows
+    // No program needs to hear of more than a screenful at once.
+    let turns = std.num.min(rows.abs(), v.term.rows().to_f64()).to_u64()
+    if reports {
+        let out: Vec<Event> = []
+        for _ in 0..turns {
+            for e in move v.report(turn(w.dy), .Press, Pointer { at: w.at, mods: w.mods }) { out.push(e) }
+        }
+        return Reply { used: true, events: out }
+    }
+    if v.term.is_alt_screen() {
+        if v.options.read_only || !v.term.modes().alt_scroll { return Reply {} }
+        let arrow = encode_key(Press { key: if w.dy < 0.0 { .Up } else { .Down } }, v.keyboard())
+        let all = std.bytes.Bytes.new()
+        if arrow is .Some(one) { for _ in 0..turns { all.push_bytes(one.view_of()) } }
+        return Reply { used: true, events: data_event(all) }
+    }
+    let at_end = if w.dy < 0.0 { v.scrolled().first == 0 } else { v.term.viewport_offset() == 0 }
+    if at_end {
+        v.mouse.rest = 0.0
+        return Reply {}
+    }
+    let _ = v.scroll_by(rows.to_i64())
+    Reply { used: true }
+}
+
+priv fn turn(dy: f64) -> vt.MouseButton { if dy < 0.0 { .WheelUp } else { .WheelDown } }
+
+/// Rows to scroll in one step for a pointer that drags outside the rows: more the farther it is.
+priv fn View.past_edge(v: View) -> i64 {
+    if !v.mouse.drags || !(v.grid.cell.h > 0.0) { return 0 }
+    let top = std.num.max(v.grid.top(), v.grid.frame.y)
+    let bottom = v.grid.frame.y + v.grid.frame.h
+    let past = if v.mouse.at.y < top { v.mouse.at.y - top } else if v.mouse.at.y >= bottom { v.mouse.at.y - bottom } else { return 0 }
+    let rows = std.num.min((past.abs() / v.grid.cell.h).floor() + 1.0, 8.0).to_i64()
+    if past < 0.0 { 0 - rows } else { rows }
+}
+
+priv fn View.plan_scroll(mut v: View, now: f64) {
+    if v.past_edge() == 0 { v.mouse.scroll_at = .None }
+    else if v.mouse.scroll_at.is_none() { v.mouse.scroll_at = .Some(now + DRAG_SCROLL) }
+}
+
+/// Scrolls while a selection is dragged past the first or the last row, and takes in what shows.
+priv fn drag_scroll(mut v: View, now: f64) {
+    let .Some(at) = v.mouse.scroll_at else { return }
+    if now < at { return }
+    let moved = v.scroll_by(v.past_edge())
+    v.mouse.scroll_at = if moved { .Some(now + DRAG_SCROLL) } else { .None }
+    if moved { extend_selecting(mut v, v.mouse.at) }
+}

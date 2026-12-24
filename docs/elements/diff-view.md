@@ -44,6 +44,7 @@ The further arguments are `diffview.ViewerOptions`:
 | `file_headers` | `false` | A header also for the only file of a patch |
 | `select_on_press` | `false` | A press on code selects its line |
 | `action_rows` | `false` | A line below each change for the app's buttons |
+| `inset` | none | A `diffview.Inset`: space around the content, `top`, `right`, `bottom`, `left` in points |
 
 ## Options of the view
 

@@ -27,6 +27,7 @@ Give it the whole text every time. What did not change is not read again.
 | `extensions` | `[]` | Syntax of the app's own. |
 | `selectable` | `true` | |
 | `copies` | `.Plain` | What a copy holds: text, Markdown or HTML. |
+| `orders` | none | A `base.SelectionOrders`: another number in `select_all` or `clear` than before does that once. |
 | `streaming`, `caret` | `false` | The text is still arriving; a bar stands at its end. |
 | `open_links` | `false` | Opens links that have a scheme, such as `https:`. |
 | `follow_anchors` | `true` | A link to `#name` scrolls to that heading or footnote. |

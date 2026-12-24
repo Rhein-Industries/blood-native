@@ -1,0 +1,142 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/{search,character_count}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Finding and replacing text in a document, and counting it.
+namespace prose
+
+/// What to look for. Without text nothing is found.
+@derive(Eq) pub struct Search {
+    pub text: str
+    pub match_case: bool = false
+    /// Leaves out what is a part of a longer word.
+    pub whole_word: bool = false
+}
+
+/// A place where the text of a search stands.
+@derive(Copy, Eq, Show) pub struct Match { pub from: u64, pub to: u64 }
+
+/// Every place where the text stands, from the first to the last. A match stays in one block, and goes
+/// across styles and links, but not across an image or a line break.
+pub fn Editor.find(e: Editor, search: Search) -> Vec<Match> { e.find_between(search, 0, e.state.doc().content().size()) }
+
+/// The same, only in blocks that are at least partly between two positions.
+pub fn Editor.find_between(e: Editor, search: Search, from: u64, to: u64) -> Vec<Match> {
+    let out: Vec<Match> = []
+    if search.text.is_empty() { return out }
+    let wanted = if search.match_case { search.text.clone() } else { std.text.lower(search.text) }
+    let walk = e.state.doc().walk(from, to)
+    while walk.next() {
+        let n = walk.node()
+        if !n.is_textblock() { continue }
+        find_in(mut out, n.text_between(e.state.schema(), 0, n.content().size(), "", .Some(LEAF)), wanted, search, walk.pos() + 1)
+        walk.skip()
+    }
+    out
+}
+
+/// Finds in the text of a block whose content starts at `base`.
+priv fn find_in(mut out: Vec<Match>, text: str, wanted: str, search: Search, base: u64) {
+    // A small letter can be longer than its capital, so each byte remembers where it came from.
+    let folded = ""
+    let places: Vec<u64> = []
+    if !search.match_case {
+        let at: u64 = 0
+        while at < text.len() {
+            let d = std.text.decode_char(text, at)
+            let small = std.text.lower(text[at..at + d.len])
+            folded.push(small)
+            for _ in 0..small.len() { places.push(at) }
+            at += d.len
+        }
+        places.push(text.len())
+    }
+    let all: view str = if search.match_case { text } else { folded }
+    let at: u64 = 0
+    while (try std.text.find_from(all, wanted, at)) is .Ok(found) {
+        let (first, last) = if search.match_case { (found, found + wanted.len()) } else { (places[found], places[found + wanted.len()]) }
+        at = found + wanted.len()
+        if search.whole_word && (is_in_word(text, first) || is_in_word(text, last)) { continue }
+        let from = base + richtext.utf16_len(text[0..first])
+        out.push(Match { from, to: from + richtext.utf16_len(text[first..last]) })
+    }
+}
+
+/// Whether both characters around a place belong to a word.
+priv fn is_in_word(text: str, at: u64) -> bool {
+    if at == 0 || at >= text.len() { return false }
+    class_of(std.text.decode_char(text, std.text.char_start_before(text, at)).c) == .Word && class_of(std.text.decode_char(text, at).c) == .Word
+}
+
+/// Selects the next match after the cursor, or the one before, and goes on at the other end.
+pub fn Editor.select_match(mut e: Editor, search: Search, forward: bool) -> bool {
+    let all = e.find(search)
+    if all.is_empty() { return false }
+    let now = e.state.selection()
+    let next: Option<Match> = .None
+    if forward {
+        for m in all { if next is .None && m.from >= now.to() && !(now.is_empty() && m.to <= now.to()) { next = .Some(m) } }
+    } else {
+        for m in all { if m.to <= now.from() { next = .Some(m) } }
+    }
+    let m = next ?? (if forward { all[0] } else { all[all.len() - 1] })
+    let tr = e.state.tr()
+    tr.is_scrolling = true
+    if (try tr.set_selection(richtext.Selection.text(m.from, m.to))) is .Err(_) { return false }
+    e.put(tr)
+}
+
+/// Puts `with` in the place of the match that is selected, and selects the next one. When none is
+/// selected it only selects the next one.
+pub fn Editor.replace_match(mut e: Editor, search: Search, with: str) -> bool {
+    let now = e.state.selection()
+    let is_match = e.find(search).any { m => m.from == now.from() && m.to == now.to() }
+    if is_match {
+        let tr = e.state.tr()
+        tr.closes_history = true
+        if (try tr.insert_text(e.state.schema(), with)) is .Err(_) || !e.put(tr) { return false }
+    }
+    let has_next = e.select_match(search, true)
+    is_match || has_next
+}
+
+/// Replaces every match in one step. Tells how many there were.
+pub fn Editor.replace_all(mut e: Editor, search: Search, with: str) -> u64 {
+    let all = e.find(search)
+    if all.is_empty() { return 0 }
+    let tr = e.state.tr()
+    tr.closes_history = true
+    // From the last to the first, so that the places before stay right.
+    for i in 0..all.len() {
+        let m = all[all.len() - 1 - i]
+        if (try tr.insert_text_at(e.state.schema(), with, m.from, m.to)) is .Err(_) { return 0 }
+    }
+    if e.put(tr) { all.len() } else { 0 }
+}
+
+@derive(Copy, Eq, Show) pub struct Counts {
+    /// What reads as one character counts as one, whatever it is made of. Ends of blocks do not count.
+    pub characters: u64
+    pub words: u64
+}
+
+/// How much is written.
+pub fn Editor.counts(e: Editor) -> Counts {
+    let out = Counts { characters: 0, words: 0 }
+    let walk = e.state.doc().walk_all()
+    while walk.next() {
+        let n = walk.node()
+        if !n.is_textblock() { continue }
+        let text = n.text_between(e.state.schema(), 0, n.content().size(), "", .Some(" "))
+        walk.skip()
+        let at: u64 = 0
+        let was_word = false
+        while at < text.len() {
+            let c = std.text.decode_char(text, at).c
+            let is_word = class_of(c) == .Word
+            // In Chinese and Japanese every character counts, as in other word processors.
+            if is_word && (!was_word || is_ideograph(c)) { out.words += 1 }
+            was_word = is_word || (was_word && (c == 0x27 || c == 0x2019))
+            out.characters += 1
+            at = std.text.next_grapheme(text, at)
+        }
+    }
+    out
+}

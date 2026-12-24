@@ -29,6 +29,8 @@ pub struct RichEditorOptions {
     /// Files with the images that the document names by an address: the address, then the path. An
     /// image without one shows its description.
     pub images: Vec<(str, str)> = []
+    /// Marks every place where this stands. `doc.select_match` goes from one to the next.
+    pub search: Option<prose.Search> = .None
     pub style: style.Style = style.Style {}
 }
 
@@ -118,10 +120,14 @@ priv fn rich_page<Msg>(mut v: native.View<Msg>, shown: prose.Editor, o: RichEdit
     let offset = v.scroll_of(scroll)
     let focused = v.mem.state(area).focused && o.enabled
     let has_moved = m.revision is .Some(before) && before != shown.revision()
+    // As when the app goes to what it found, while the focus is somewhere else.
+    let is_asked = m.shows is .Some(before) && before != shown.state().scroll_count()
+    m.shows = .Some(shown.state().scroll_count())
     let caret = caret_of(mut v, m.page, shown)
-    if has_moved || m.composing is .Some(_) {
+    if has_moved || m.reveals || m.composing is .Some(_) {
+        m.reveals = false
         if has_moved { m.moved_at = env.now }
-        if focused && caret is .Some(r) && reveal(r, offset.y, room.h, o.pad) is .Some(y) { v.ask(.ScrollTo { id: scroll, to: layout.Point { y }, smooth: false }) }
+        if (focused || is_asked) && caret is .Some(r) && reveal(r, offset.y, room.h, o.pad) is .Some(y) { v.ask(.ScrollTo { id: scroll, to: layout.Point { y }, smooth: false }) }
         // Buttons of the toolbar hand the focus back to what they changed.
         if !focused && edits && v.holds_focus(native.child_id(own, "tools", 0)) { v.ask(.Focus(area)) }
     }
@@ -140,24 +146,39 @@ priv fn rich_page<Msg>(mut v: native.View<Msg>, shown: prose.Editor, o: RichEdit
     box.box.overflow_y = .Scroll
     let _ = v.open("scroll", move box, native.WANTS_SCROLL, native.Access {}, .Scroll(native.ScrollAxes {}))
     let high = std.num.max<f64>(m.page.height + 2.0 * o.pad, if grows { o.min_h } else { room.h })
-    let _ = v.open("page", style.new().shrink(0.0).h(high).cursor(.Text), native.WANTS_POINTER)
-    // A press while an input method works ends that first.
-    if v.take(page_id) is .Some(.Pointer(p)) && o.enabled && m.composing is .None { rich_pointer(mut v, shown, mut m, p, sheet, offset.y, room.h, area, mut deeds) }
+    let _ = v.open("page", style.new().shrink(0.0).h(high).cursor(.Text), native.WANTS_POINTER | native.WANTS_CONTEXT)
+    match v.take(page_id) {
+        // A press while an input method works ends that first.
+        .Some(.Pointer(p)) => if o.enabled && m.composing is .None { rich_pointer(mut v, shown, mut m, p, sheet, offset.y, room.h, area, mut deeds) }
+        .Some(.Context(at)) => if o.enabled { open_context(mut v, shown, mut m, at, sheet, page_id, area, mut deeds) }
+        _ => ()
+    }
     if m.drag is .Some(d) && d.beyond != 0.0 { drag_on(mut v, shown, mut m, d, offset.y, room.h, high, scroll, o.pad, mut deeds) }
-    draw_page(mut v, shown, m.page, sheet, mut deeds)
+    if o.search is .Some(search) { draw_matches(mut v, shown, m.page, sheet, search) }
+    let sizes: Vec<(str, layout.Size)> = []
+    draw_page(mut v, shown, m.page, sheet, mut sizes, mut deeds)
+    for (src, size) in sizes { if m.page.set_image_size(src, size) { v.animate() } }
     if shown.is_empty() && !o.placeholder.is_empty() {
         let hint = style.new().absolute().top(o.pad).left(o.pad).right(o.pad).truncate().color(c.muted_foreground).font_size(sheet.theme.size).line_height(std.f64.round(sheet.theme.size * sheet.theme.line_height))
         v.text("placeholder", o.placeholder, move hint)
     }
     if focused { draw_cursor(mut v, shown, m, sheet, caret) }
+    let tools = native.child_id(own, "tools", 0)
+    if v.model(tools) is .Some(.ProseTools(t)) {
+        if t.open is .Some(_) && t.near != 0 && caret is .Some(r) { let _ = v.add("spot", .View, over(sheet, r), .None, native.NO_POINTER) }
+        v.keep(tools, .Model(.ProseTools(move t)))
+    }
     v.close()
     v.close()
+    if m.menu is .Some(point) { context_menu(mut v, shown, mut m, point, edits, area, mut deeds) }
     if v.key_at(area) is .Some(k) && o.enabled {
         if (k.key == "k" || k.key == "K") && k.mods == (if env.apple { native.SUPER } else { native.CTRL }) && o.toolbar && edits {
-            // The panel for a link opens at its button.
-            let tools = native.child_id(own, "tools", 0)
+            // The panel for a link opens at the cursor.
             let t = match v.model(tools) { .Some(.ProseTools(t)) => move t, _ => prose.Tools {} }
-            if shown.status().block != .Code { t.toggle(.Link, shown.status()) }
+            if shown.status().block != .Code {
+                t.toggle(.Link, shown.status())
+                t.near = native.child_id(page_id, "spot", 0)
+            }
             v.keep(tools, .Model(.ProseTools(move t)))
             v.stop()
         } else if rich_key(mut v, shown, mut m, k, edits, room.h, area, mut deeds) { v.stop() }
@@ -200,14 +221,14 @@ priv fn reveal(r: layout.Rect, scrolled: f64, high: f64, pad: f64) -> Option<f64
 
 // ---- drawing ----
 
-priv fn draw_page<Msg>(mut v: native.View<Msg>, doc: prose.Editor, page: prose.Page, p: Sheet, mut deeds: Vec<prose.Deed>) {
+priv fn draw_page<Msg>(mut v: native.View<Msg>, doc: prose.Editor, page: prose.Page, p: Sheet, mut sizes: Vec<(str, layout.Size)>, mut deeds: Vec<prose.Deed>) {
     let (first, end) = page.between(p.top, p.bottom)
     for i in first..end {
         for k in 0..page.sections[i].parts.len() {
             let part: view prose.Part = page.sections[i].parts[k]
             let y = page.sections[i].y + part.y
             if y > p.bottom || y + part.h < p.top { continue }
-            draw_part(mut v, doc, page, p, "$i-$k", part, page.sections[i].pos, y, mut deeds)
+            draw_part(mut v, doc, page, p, "$i-$k", part, page.sections[i].pos, y, mut sizes, mut deeds)
         }
     }
     let selection = doc.selection()
@@ -223,10 +244,27 @@ priv fn draw_page<Msg>(mut v: native.View<Msg>, doc: prose.Editor, page: prose.P
     for i in 0..boxes.len() { let _ = v.add("selected$i", .View, over(p, boxes[i]).bg(tint), .None, native.NO_POINTER) }
 }
 
+/// Marks what a search found, stronger where it is selected.
+priv fn draw_matches<Msg>(mut v: native.View<Msg>, doc: prose.Editor, page: prose.Page, p: Sheet, search: prose.Search) {
+    let (first, end) = page.between(p.top, p.bottom)
+    if first >= end { return }
+    let last: view prose.Section = page.sections[end - 1]
+    let selection = doc.selection()
+    let n: u64 = 0
+    for m in doc.find_between(search, page.sections[first].pos, last.pos + last.size()) {
+        let is_now = m.from == selection.from() && m.to == selection.to()
+        let boxes = page.selected(m.from, m.to, p.top, p.bottom) { text, look => v.width_of(text, look) ?? page.widths.about(text, look) }
+        for r in boxes {
+            let _ = v.add("match$n", .View, over(p, r).bg(p.theme.found.opacity(if is_now { 0.7 } else { 0.3 })).rounded(2.0), .None, native.NO_POINTER)
+            n += 1
+        }
+    }
+}
+
 /// The place of something on the page.
 priv fn over(p: Sheet, r: layout.Rect) -> style.Style { style.new().absolute().left(p.pad + r.x).top(p.pad + r.y).size(r.w, r.h) }
 
-priv fn draw_part<Msg>(mut v: native.View<Msg>, doc: prose.Editor, page: prose.Page, p: Sheet, key: str, part: prose.Part, base: u64, y: f64, mut deeds: Vec<prose.Deed>) {
+priv fn draw_part<Msg>(mut v: native.View<Msg>, doc: prose.Editor, page: prose.Page, p: Sheet, key: str, part: prose.Part, base: u64, y: f64, mut sizes: Vec<(str, layout.Size)>, mut deeds: Vec<prose.Deed>) {
     let c = p.c
     let at = over(p, layout.Rect { x: part.x, y, w: part.w, h: part.h })
     match part.kind {
@@ -260,19 +298,27 @@ priv fn draw_part<Msg>(mut v: native.View<Msg>, doc: prose.Editor, page: prose.P
             let look = at.size(part.w + 1.0, part.h + 1.0).border(1.0, p.theme.border)
             let _ = v.add(key, .View, if is_header { look.bg(p.theme.surface) } else { look })
         }
-        .Image { src, alt } => draw_picture(mut v, p, key, part, at, src, alt)
+        .Image { src, alt, is_sized } => draw_picture(mut v, p, key, part, at, src, alt, is_sized, mut sizes)
         .Other { name } => v.text(key, "[$name]", at.color(p.theme.muted).font_size(p.theme.size).truncate())
         .Text { block } => draw_block(mut v, page, p, key, part, at, block, y)
     }
 }
 
-/// An image from its file, or what it shows in words.
-priv fn draw_picture<Msg>(mut v: native.View<Msg>, p: Sheet, key: str, part: prose.Part, move at: style.Style, src: str, alt: str) {
+/// An image from its file, or what it shows in words. Until the platform has said how large it is, it
+/// lies in its place as large as it wants, and `sizes` gets that.
+priv fn draw_picture<Msg>(mut v: native.View<Msg>, p: Sheet, key: str, part: prose.Part, move at: style.Style, src: str, alt: str, is_sized: bool, mut sizes: Vec<(str, layout.Size)>) {
     let file = src.clone()
     for (address, path) in p.images { if address == src { file = path.clone() } }
     if !std.text.contains(file, "://") || file.starts_with("data:") || file.starts_with("file://") {
         let uri = if file.starts_with("file://") { file[7..file.len()].clone() } else { file }
-        v.image(key, native.Image { uri }, at.rounded(small_radius(p.c)).clip(), if alt.is_empty() { "Image" } else { alt })
+        let _ = v.open(key, at.rounded(small_radius(p.c)).clip())
+        let place = style.new().absolute().left(0.0).top(0.0)
+        if is_sized { place = place.size(part.w, part.h) } else {
+            if v.size_of(v.id_of("picture")) is .Some(size) { sizes.push((src.clone(), size)) }
+            v.text("words", if alt.is_empty() { src } else { alt }, style.new().truncate().font_size(13.0).color(p.theme.muted))
+        }
+        v.image("picture", native.Image { uri }, move place, if alt.is_empty() { "Image" } else { alt })
+        v.close()
         return
     }
     let _ = v.open(key, at.center().gap(8.0).pad(8.0).col().bg(p.theme.surface).rounded(control_radius(p.c)), 0, native.Access { role: .Image, label: if alt.is_empty() { src.clone() } else { alt.clone() } })
@@ -400,6 +446,53 @@ priv fn drag_on<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: prose.Re
     select_to(mut v, doc, m.page, drag, drag.x, (if drag.beyond < 0.0 { next } else { next + high }) - pad, mut deeds)
 }
 
+// ---- cutting and pasting with the pointer ----
+
+/// Puts what is selected on the clipboard: its text, or Markdown for what has none, such as an image.
+priv fn copy_selected<Msg>(mut v: native.View<Msg>, doc: prose.Editor) {
+    let text = doc.selected_text()
+    v.ask(.Copy(if text.is_empty() { doc.selected_markdown() } else { text }))
+}
+
+/// Opens the menu where the pointer is. What is selected there stays, otherwise the cursor comes along.
+priv fn open_context<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: prose.Reader, at: layout.Point, p: Sheet, page: u64, area: u64, mut deeds: Vec<prose.Deed>) {
+    let around = v.bounds_of(page) ?? layout.Rect {}
+    m.drag = .None
+    m.menu = .Some(layout.Point { x: around.x + at.x, y: around.y + at.y })
+    v.ask(.Focus(area))
+    let hit = m.page.hit(at.x - p.pad, at.y - p.pad) { text, look => v.width_of(text, look) ?? m.page.widths.about(text, look) }
+    let selection = doc.selection()
+    if hit is .Some(.Text { pos, side }) && (selection.is_empty() || pos < selection.from() || pos > selection.to()) {
+        deeds.push(.Select { selection: richtext.Selection.cursor_at(pos).with_affinity(side) })
+    }
+}
+
+priv fn context_menu<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: prose.Reader, at: layout.Point, edits: bool, area: u64, mut deeds: Vec<prose.Deed>) {
+    let c = v.colors()
+    let has_some = !doc.selection().is_empty()
+    let main = if v.env().apple { "\u{2318}" } else { "Ctrl+" }
+    let menu = v.open_overlay("menu", native.Anchor { point: at, at_point: true }, panel(c).pad(4.0).min_w(180.0), native.TAKES_FOCUS, native.Access { role: .Menu, label: "Edit" })
+    if v.take(menu) is .Some(.Dismiss { .. }) { m.menu = .None }
+    let rows: Vec<ActionRow> = [
+        ActionRow { key: "cut", picture: icons.SCISSORS, label: "Cut", hint: "${main}X", enabled: edits && has_some },
+        ActionRow { key: "copy", picture: icons.COPY, label: "Copy", hint: "${main}C", enabled: has_some },
+        ActionRow { key: "paste", picture: icons.CLIPBOARD_PASTE, label: "Paste", hint: "${main}V", enabled: edits },
+        ActionRow { key: "all", picture: icons.TEXT_CURSOR, label: "Select all", hint: "${main}A" },
+    ]
+    let chosen = action_rows(mut v, rows)
+    v.close_overlay()
+    let .Some(i) = chosen else { return }
+    m.menu = .None
+    if i < 2 { copy_selected(mut v, doc) }
+    match i {
+        0 => deeds.push(.Run { command: .DeleteSelection }),
+        2 => v.ask(.Paste(area)),
+        3 => deeds.push(.Run { command: .SelectAll }),
+        _ => (),
+    }
+    v.ask(.Focus(area))
+}
+
 // ---- the keyboard ----
 
 /// Whether the key did something here.
@@ -412,15 +505,17 @@ priv fn rich_key<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: prose.R
     // While an input method composes, its keys are its own.
     if m.composing is .Some(_) { return false }
     if rich_move(mut v, doc, mut m, k, high) is .Some(selection) {
-        if selection != doc.selection() { deeds.push(.Select { selection }) } else { m.moved_at = env.now }
+        if selection != doc.selection() { deeds.push(.Select { selection }) } else {
+            m.moved_at = env.now
+            m.reveals = true
+        }
         return true
     }
     let key = std.text.lower(k.key)
     let is_copy = (main && !alt && (key == "c" || key == "insert")) || (main && key == "x") || (shift && key == "delete" && !env.apple)
     if is_copy {
         if doc.selection().is_empty() { return true }
-        let text = doc.selected_text()
-        v.ask(.Copy(if text.is_empty() { doc.selected_markdown() } else { text }))
+        copy_selected(mut v, doc)
         if edits && key != "c" && key != "insert" { deeds.push(.Run { command: .DeleteSelection }) }
         return true
     }

@@ -16,6 +16,9 @@ const Frame *frame_at(const char *path);
 BnView *view_at(const char *path);
 const char *path_of(uint64_t id);
 
+typedef struct { uint8_t kind; uint64_t id; double time, a, b, c, d; uint32_t mods, code, len; char text[1024]; } Event;
+BOOL take_event(double ms, Event *e);
+
 /* Counts and prints. What comes after `ok` is only shown when it is not. */
 void check(const char *name, BOOL ok, const char *more, ...);
 void same(const char *name, const char *got, const char *want);
@@ -26,6 +29,7 @@ void focus(const char *path);
 
 /* What the page says until it is quiet, some words for each event of the kinds that are asked for. */
 const char *said(uint32_t kinds);
+extern BOOL whole_keys;        /* says also where a key is and what it types alone */
 extern char said_text[8192]; /* its last answer */
 /* Everything it says in a stretch of time. */
 const char *said_for(double ms, uint32_t kinds);
@@ -52,6 +56,43 @@ const char *field_text(const char *path);
 const char *clipboard(void);
 BnPixmap shot(double x, double y, double w, double h);
 
+/* replay_wire.c: a change buffer made here. begin(), what is to change, end(). */
+void begin(void);
+uint32_t end(void);         /* whether it was read to its end */
+uint32_t apply_part(size_t len); /* only its first bytes, right before memory that cannot be read */
+size_t made(void);          /* how many bytes there are so far */
+uint8_t *made_bytes(void);
+void restart_at(size_t len); /* forgets the bytes after these; also 0, for what is no buffer */
+void put8(uint32_t x);
+void put16(uint32_t x);
+void put32(uint32_t x);
+void put64(uint64_t x);
+void putf(double x);        /* as 32 bits */
+void putd(double x);
+void puts_(const char *s);
+size_t open_part(void);     /* a length, followed by that many bytes */
+void close_part(size_t at);
+void create(uint64_t id, uint64_t parent, uint64_t after, uint32_t kind, uint32_t layer);
+void frame(uint64_t id, double x, double y, double w, double h);
+void ground(uint64_t id, uint32_t color);
+void wants(uint64_t id, uint32_t w);
+void op(uint32_t code, uint64_t id); /* one with nothing else */
+void style(uint32_t color, double size);
+void label(uint64_t id, const char *text, const char *link); /* with a link, "Read " comes before it */
+void field(uint64_t id, BOOL many, const char *text);
+void control(uint64_t id, uint32_t kind, double value, const char *text);
+void name(uint64_t id, const char *text);
+#if BN_WIRE_VERSION >= 3
+void access_of(uint64_t id, const BnAccess *a);
+#endif
+void remove_all(void);
+
+/* replay_rules.c, replay_attack.c */
+void page_rules(void);
+void page_attack(void);
+void page_leaks(void);
+extern uint32_t rounds; /* how much of it */
+
 /* replay_pages.c */
 void page_controls(void);
 void page_open(void);
@@ -64,5 +105,8 @@ void page_canvas(void);
 /* replay_access.c */
 void page_roles(void);
 void read_controls(void);
+void said_more(void);         /* what an app may say of a view beyond its name */
+const char *read_names(void); /* every element with its name and states, a line for each */
+void drop_element(void);      /* before the window closes */
 
 #endif

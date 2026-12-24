@@ -45,6 +45,7 @@ typedef struct {
 
     BOOL exact, restart;
     BOOL waiting;       /* the target has steps that are not in `out` yet */
+    BnBox drawn;        /* where those are, in points */
     BnPixmap out;
 } Canvas;
 
@@ -77,6 +78,19 @@ static void *own(Canvas *c, void *p) {
 static uint32_t premultiplied(uint32_t color) {
     BnRgba k = bn_rgba(color);
     return (uint32_t)(k.a * 255 + 0.5f) << 24 | (uint32_t)(k.r * k.a * 255 + 0.5f) << 16 | (uint32_t)(k.g * k.a * 255 + 0.5f) << 8 | (uint32_t)(k.b * k.a * 255 + 0.5f);
+}
+
+/* A division by nothing in the app leaves numbers that Direct2D stumbles over, or never comes to an
+ * end with. */
+static float within(float x, float most) { return x > -most && x < most ? x : x >= most ? most : x <= -most ? -most : 0; }
+static float number(BnIn *in) { return within(bn_f32(in), 1e9f); }
+
+/* A point of the path, with the matrix applied, in points. */
+static BnPoint point(BnMatrix m, float x, float y) {
+    BnPoint p = bn_apply_to(m, x, y);
+    p.x = bn_snap(within(p.x, 1e7f));
+    p.y = bn_snap(within(p.y, 1e7f));
+    return p;
 }
 
 /* ---- the path ---- */
@@ -113,9 +127,9 @@ static void open_figure(Canvas *c, BnPoint first) {
     add(c, 'm')->p[0] = at;
 }
 
-static void move_to(Canvas *c, float x, float y) { add(c, 'm')->p[0] = bn_apply_to(c->now.m, x, y); }
+static void move_to(Canvas *c, float x, float y) { add(c, 'm')->p[0] = point(c->now.m, x, y); }
 static void line_to(Canvas *c, float x, float y) {
-    BnPoint p = bn_apply_to(c->now.m, x, y);
+    BnPoint p = point(c->now.m, x, y);
     BOOL some = c->n_path > 0;
     open_figure(c, p);
     if (some) add(c, 'l')->p[0] = p;
@@ -130,7 +144,7 @@ static void curve_to(Canvas *c, BnPoint a, BnPoint b, BnPoint to) {
 static void close_path(Canvas *c) { if (c->n_path && c->path[c->n_path - 1].what != 'z') add(c, 'z'); }
 
 static void quad_to(Canvas *c, float cx, float cy, float x, float y) {
-    BnPoint k = bn_apply_to(c->now.m, cx, cy), to = bn_apply_to(c->now.m, x, y), from = k;
+    BnPoint k = point(c->now.m, cx, cy), to = point(c->now.m, x, y), from = k;
     current(c, &from);
     BnPoint a = {from.x + (k.x - from.x) * 2 / 3, from.y + (k.y - from.y) * 2 / 3}, b = {to.x + (k.x - to.x) * 2 / 3, to.y + (k.y - to.y) * 2 / 3};
     open_figure(c, from);
@@ -148,7 +162,7 @@ static void arc(Canvas *c, float x, float y, float rx, float ry, float turn, dou
     float co = cosf(turn), si = sinf(turn);
     BnMatrix e = {rx * co, rx * si, -ry * si, ry * co, x, y};
     m = bn_mul(e, m);
-    BnPoint from = bn_apply_to(m, (float)cos(a), (float)sin(a));
+    BnPoint from = point(m, (float)cos(a), (float)sin(a));
     BOOL some = c->n_path > 0;
     open_figure(c, from);
     if (some) add(c, 'l')->p[0] = from;
@@ -156,7 +170,7 @@ static void arc(Canvas *c, float x, float y, float rx, float ry, float turn, dou
     double step = parts ? by / parts : 0, k = 4.0 / 3 * tan(step / 4);
     for (int i = 0; i < parts; i++) {
         double p = a + step * i, q = p + step;
-        curve_to(c, bn_apply_to(m, (float)(cos(p) - k * sin(p)), (float)(sin(p) + k * cos(p))), bn_apply_to(m, (float)(cos(q) + k * sin(q)), (float)(sin(q) - k * cos(q))), bn_apply_to(m, (float)cos(q), (float)sin(q)));
+        curve_to(c, point(m, (float)(cos(p) - k * sin(p)), (float)(sin(p) + k * cos(p))), point(m, (float)(cos(q) + k * sin(q)), (float)(sin(q) - k * cos(q))), point(m, (float)cos(q), (float)sin(q)));
     }
 }
 
@@ -192,14 +206,19 @@ static void round_rectangle(Canvas *c, BnRect r, const float q[4]) {
         float n = min(max(q[corners[i].i], 0), most), x = corners[i].x, y = corners[i].y, f = n * (1 - k);
         float x0 = x + corners[i].ax * n, y0 = y + corners[i].ay * n, x1 = x + corners[i].bx * n, y1 = y + corners[i].by * n;
         if (i) line_to(c, x0, y0); else move_to(c, x0, y0);
-        if (n > 0) curve_to(c, bn_apply_to(c->now.m, x + corners[i].ax * f, y + corners[i].ay * f), bn_apply_to(c->now.m, x + corners[i].bx * f, y + corners[i].by * f), bn_apply_to(c->now.m, x1, y1));
+        if (n > 0) curve_to(c, point(c->now.m, x + corners[i].ax * f, y + corners[i].ay * f), point(c->now.m, x + corners[i].bx * f, y + corners[i].by * f), point(c->now.m, x1, y1));
     }
     close_path(c);
 }
 
 /* ---- shapes ---- */
 
-static BnPoint through(BnMatrix m, BnPoint p) { return bn_apply_to(m, p.x, p.y); }
+static BnPoint through(BnMatrix m, BnPoint p) {
+    p = bn_apply_to(m, p.x, p.y);
+    p.x = within(p.x, 1e9f);
+    p.y = within(p.y, 1e9f);
+    return p;
+}
 
 static BnGeometry *finish(BnGeometry *g, BnSink *s) {
     HRESULT hr = s->v->Close(s);
@@ -208,8 +227,12 @@ static BnGeometry *finish(BnGeometry *g, BnSink *s) {
     return g;
 }
 
+/* A figure that is only drawn along its line. Nothing has to be worked out for its inside then, which
+ * may take long where a path crosses itself often. */
+enum { HOLLOW = 1 };
+
 /* The path as a shape in user space. */
-static BnGeometry *shape_of(const Canvas *c, BnMatrix back, BOOL even_odd) {
+static BnGeometry *shape_of(const Canvas *c, BnMatrix back, BOOL even_odd, BOOL line) {
     BnSink *s;
     BnGeometry *g = bn_path(&s);
     if (!g) return NULL;
@@ -221,7 +244,7 @@ static BnGeometry *shape_of(const Canvas *c, BnMatrix back, BOOL even_odd) {
             if (open) s->v->EndFigure(s, 0);
             /* Nothing follows, or another start does. */
             open = i + 1 < c->n_path && c->path[i + 1].what != 'm';
-            if (open) s->v->BeginFigure(s, through(back, p->p[0]), 0);
+            if (open) s->v->BeginFigure(s, through(back, p->p[0]), line ? HOLLOW : 0);
         } else if (p->what == 'l') {
             s->v->AddLine(s, through(back, p->p[0]));
         } else if (p->what == 'c') {
@@ -236,41 +259,80 @@ static BnGeometry *shape_of(const Canvas *c, BnMatrix back, BOOL even_odd) {
     return finish(g, s);
 }
 
-/* Walks along the path and starts a new figure for each dash. */
-typedef struct { BnSink *to; const float *dash; int n, at; float left; BOOL on, open; BnPoint last; } Dasher;
+/* Walks along the path and starts a new figure for each dash. A drawing may have a line that goes far
+ * beyond the canvas, so only the dashes that can be seen are made, and not more than `room`. */
+typedef struct { BnSink *to; const float *dash; int n, at, room; double left, all; BOOL on, open; BnPoint last; BnBox seen; } Dasher;
+
+static void dash_end(Dasher *d) {
+    if (d->open) d->to->v->EndFigure(d->to, 0);
+    d->open = FALSE;
+}
+static void dash_next(Dasher *d) {
+    d->at = (d->at + 1) % d->n;
+    d->on = !d->on;
+    d->left = d->dash[d->at];
+}
+/* Goes on by `len` without drawing. */
+static void dash_skip(Dasher *d, double len, BnPoint to) {
+    if (len <= 0) return;
+    dash_end(d);
+    d->last = to;
+    if (d->room <= 0) return;
+    for (len = fmod(len, d->all); len >= d->left; dash_next(d)) len -= d->left;
+    d->left -= len;
+}
+
+/* The part of a line that lies in the box, as shares of its length. */
+static BOOL seen_part(BnBox b, BnPoint from, double dx, double dy, double *t0, double *t1) {
+    const double way[4] = {-dx, dx, -dy, dy}, room[4] = {(double)from.x - b.left, (double)b.right - from.x, (double)from.y - b.top, (double)b.bottom - from.y};
+    *t0 = 0;
+    *t1 = 1;
+    for (int i = 0; i < 4; i++) {
+        if (way[i] == 0) { if (room[i] < 0) return FALSE; continue; }
+        double t = room[i] / way[i];
+        if (way[i] < 0) *t0 = max(*t0, t); else *t1 = min(*t1, t);
+    }
+    return *t0 < *t1;
+}
 
 static void dash_line(Dasher *d, BnPoint to) {
-    float dx = to.x - d->last.x, dy = to.y - d->last.y, len = hypotf(dx, dy), done = 0;
-    if (len <= 0) return;
     BnPoint from = d->last;
-    while (done < len) {
-        float by = min(d->left, len - done);
+    double dx = (double)to.x - from.x, dy = (double)to.y - from.y, len = hypot(dx, dy), t0, t1;
+    if (!(len > 0)) return;
+    if (!seen_part(d->seen, from, dx, dy, &t0, &t1)) { dash_skip(d, len, to); return; }
+    double done = t0 * len, end = t1 * len;
+    BnPoint at = {(float)(from.x + dx * t0), (float)(from.y + dy * t0)};
+    dash_skip(d, done, at);
+    while (done < end) {
+        double by = min(d->left, end - done);
         done += by;
         d->left -= by;
-        BnPoint p = {from.x + dx * done / len, from.y + dy * done / len};
+        BnPoint p = {(float)(from.x + dx * done / len), (float)(from.y + dy * done / len)};
         if (d->on) {
-            if (!d->open) d->to->v->BeginFigure(d->to, d->last, 1);
+            if (!d->open) d->to->v->BeginFigure(d->to, d->last, HOLLOW);
             d->open = TRUE;
             d->to->v->AddLine(d->to, p);
         }
         d->last = p;
         while (d->left <= 0) {
-            if (d->on && d->open) { d->to->v->EndFigure(d->to, 0); d->open = FALSE; }
-            d->at = (d->at + 1) % d->n;
-            d->on = !d->on;
-            d->left = d->dash[d->at];
+            dash_end(d);
+            dash_next(d);
+            /* From here on it is one line. */
+            if (--d->room <= 0) { d->on = TRUE; d->left = INFINITY; }
         }
     }
+    if (t1 < 1) dash_skip(d, len - end, to);
+    d->last = to;
 }
 
-static void dash_start(Dasher *d, const State *s, float all, BnPoint at) {
-    if (d->open) d->to->v->EndFigure(d->to, 0);
-    d->open = FALSE;
+static void dash_start(Dasher *d, const State *s, BnPoint at) {
+    dash_end(d);
+    d->last = at;
+    if (d->room <= 0) return;
     d->at = 0;
     d->on = TRUE;
-    d->last = at;
-    float skip = fmodf(s->dash_at, all);
-    if (skip < 0) skip += all;
+    double skip = fmod(s->dash_at, d->all);
+    if (skip < 0) skip += d->all;
     while (skip >= d->dash[d->at] && (skip > 0 || d->dash[d->at] <= 0)) {
         skip -= d->dash[d->at];
         d->at = (d->at + 1) % d->n;
@@ -279,10 +341,14 @@ static void dash_start(Dasher *d, const State *s, float all, BnPoint at) {
     d->left = d->dash[d->at] - skip;
 }
 
-static BnGeometry *dashed(const Canvas *c, BnMatrix back, float size) {
+/* `reach` is how far the line and its shadow go beyond the path, in points of the drawing. */
+static BnGeometry *dashed(const Canvas *c, BnMatrix back, float size, float reach) {
     const State *now = &c->now;
-    float all = 0;
+    double all = 0;
     for (int i = 0; i < now->n_dash; i++) all += now->dash[i];
+    /* So short that nobody can tell it from a line. */
+    if (all * size < 0.05) return shape_of(c, back, FALSE, TRUE);
+    BnBox seen = {-reach, -reach, c->w + reach, c->h + reach};
     BnSink *s;
     BnGeometry *g = bn_path(&s);
     if (!g) return NULL;
@@ -291,12 +357,15 @@ static BnGeometry *dashed(const Canvas *c, BnMatrix back, float size) {
     d.to = s;
     d.dash = now->dash;
     d.n = now->n_dash;
+    d.all = all;
+    d.room = 20000; /* more than fit into a window, and time grows with their square in some versions of Direct2D */
+    d.seen = bn_box_of(back, seen);
     BnPoint start = {0, 0};
     for (int i = 0; i < c->n_path; i++) {
         const Step *p = &c->path[i];
         if (p->what == 'm') {
             start = through(back, p->p[0]);
-            dash_start(&d, now, all, start);
+            dash_start(&d, now, start);
         } else if (p->what == 'l') {
             dash_line(&d, through(back, p->p[0]));
         } else if (p->what == 'c') {
@@ -312,7 +381,7 @@ static BnGeometry *dashed(const Canvas *c, BnMatrix back, float size) {
             dash_line(&d, start);
         }
     }
-    if (d.open) s->v->EndFigure(s, 0);
+    dash_end(&d);
     return finish(g, s);
 }
 
@@ -419,6 +488,13 @@ static BnBrush *brush_of(const Canvas *c, const Paint *p, BnMatrix m, BnBox reac
 
 /* ---- marks ---- */
 
+/* Notes that something was drawn there. */
+static void note(Canvas *c, BnBox b) {
+    if (!c->waiting) { c->drawn = b; c->waiting = TRUE; return; }
+    BnBox all = {min(c->drawn.left, b.left), min(c->drawn.top, b.top), max(c->drawn.right, b.right), max(c->drawn.bottom, b.bottom)};
+    c->drawn = all;
+}
+
 static void draw_mark(const Canvas *c, const Mark *k, float alpha) {
     BnDc *dc = bn_gfx.dc;
     bn_gfx.opacity = alpha;
@@ -438,7 +514,7 @@ static void draw_mark(const Canvas *c, const Mark *k, float alpha) {
 }
 
 /* The mark in one color and blurred. The offset does not follow the matrix. */
-static void draw_shadow(const Canvas *c, const Mark *k) {
+static void draw_shadow(Canvas *c, const Mark *k) {
     const State *now = &c->now;
     float s = bn_gfx.scale, deviation = max(now->shadow_blur, 0) / 2, edge = 3 * deviation + 1;
     if (!(now->shadow & 0xff) || now->alpha <= 0 || (now->shadow_blur <= 0 && now->shadow_x == 0 && now->shadow_y == 0)) return;
@@ -472,6 +548,7 @@ static void draw_shadow(const Canvas *c, const Mark *k) {
     BnBox at = {(float)x0 / s + now->shadow_x, (float)y0 / s + now->shadow_y, (float)(x0 + w) / s + now->shadow_x, (float)(y0 + h) / s + now->shadow_y};
     bn_set_world(c->base);
     if (made) bn_gfx.dc->v->DrawBitmap(bn_gfx.dc, made, &at, now->alpha, BN_INTERPOLATE_LINEAR, NULL);
+    if (c->exact) note(c, at);
     BN_FREE(made);
 }
 
@@ -559,16 +636,24 @@ static void clear_target(void) {
     bn_gfx.dc->v->Clear(bn_gfx.dc, &none);
 }
 
+/* The whole pixels that a part of the drawing touches. */
+static RECT pixels(const Canvas *c, BnBox b) {
+    float s = bn_gfx.scale, w = (float)c->pw, h = (float)c->ph;
+    RECT r = {(LONG)min(max(floorf(b.left * s) - 1, 0), w), (LONG)min(max(floorf(b.top * s) - 1, 0), h), (LONG)min(max(ceilf(b.right * s) + 1, 0), w), (LONG)min(max(ceilf(b.bottom * s) + 1, 0), h)};
+    return r;
+}
+
 /* Takes what is on the target and mixes it into the result. */
 static void take(Canvas *c, int mode) {
     BnPixmap p;
-    RECT all = {0, 0, c->pw, c->ph};
+    RECT all = {0, 0, c->pw, c->ph}, part = everywhere(mode) ? all : pixels(c, c->drawn);
     c->waiting = FALSE;
-    if (!bn_read_target(all, &p)) return;
+    if (part.left >= part.right || part.top >= part.bottom || !bn_read_target(part, &p)) { clear_target(); return; }
     const uint8_t *mask = c->now.mask;
     BOOL rest = everywhere(mode);
-    for (size_t i = 0; i < (size_t)c->pw * (size_t)c->ph; i++) {
-        uint32_t from = p.bits[i], was = c->out.bits[i];
+    for (int y = 0; y < p.h; y++) for (int x = 0; x < p.w; x++) {
+        size_t i = (size_t)(part.top + y) * (size_t)c->pw + (size_t)(part.left + x);
+        uint32_t from = p.bits[(size_t)y * (size_t)p.w + (size_t)x], was = c->out.bits[i];
         if ((!from && !rest) || (mask && !mask[i])) continue;
         if (mode == 0 && from >> 24 == 255 && (!mask || mask[i] == 255)) { c->out.bits[i] = from; continue; }
         float s[4], d[4], d0[4];
@@ -598,10 +683,10 @@ static void emit(Canvas *c, Mark *k) {
     if (mode && !c->exact) c->restart = TRUE;
     if (!c->restart && !(c->hidden && !c->exact)) {
         if (mode) settle(c);
+        if (c->exact) note(c, k->reach);
         draw_shadow(c, k);
         if (c->now.alpha > 0) draw_mark(c, k, c->now.alpha);
         if (mode) take(c, mode);
-        else c->waiting = c->exact;
     }
     BN_FREE(k->shape);
     BN_FREE(k->text);
@@ -614,6 +699,19 @@ static BnBox grown(BnBox b, float by) {
 
 static float zoom(BnMatrix m) { return sqrtf(max(m.a * m.a + m.b * m.b, m.c * m.c + m.d * m.d)); }
 
+/* What all points of the path lie in, those that only bend it too. */
+static BnBox path_box(const Canvas *c) {
+    BnBox b = {1e9f, 1e9f, -1e9f, -1e9f};
+    for (int i = 0; i < c->n_path; i++) {
+        const Step *p = &c->path[i];
+        for (int k = p->what == 'c' ? 3 : p->what == 'm' || p->what == 'l' ? 1 : 0; k--;) {
+            BnBox at = {min(b.left, p->p[k].x), min(b.top, p->p[k].y), max(b.right, p->p[k].x), max(b.bottom, p->p[k].y)};
+            b = at;
+        }
+    }
+    return b;
+}
+
 /* The path filled or as a line. It stays as it is. */
 static void draw_path(Canvas *c, BOOL line, BOOL even_odd) {
     Mark k;
@@ -624,18 +722,23 @@ static void draw_path(Canvas *c, BOOL line, BOOL even_odd) {
     k.what = line ? STROKE : FILL;
     k.paint = line ? c->now.stroke : c->now.fill;
     if (line && c->now.width <= 0) return;
-    k.shape = line && c->now.n_dash ? dashed(c, back, zoom(k.m) * bn_gfx.scale) : shape_of(c, back, even_odd);
-    if (!k.shape || FAILED(k.shape->v->GetBounds(k.shape, &k.m, &k.reach))) { BN_FREE(k.shape); return; }
+    float wide = line ? c->now.width / 2 * zoom(k.m) * (c->now.join == 0 ? max(c->now.miter, 1.5f) : 1.5f) : 0;
+    float shade = c->now.shadow & 0xff ? max(fabsf(c->now.shadow_x), fabsf(c->now.shadow_y)) + 1.5f * max(c->now.shadow_blur, 0) : 0;
+    k.shape = line && c->now.n_dash ? dashed(c, back, zoom(k.m) * bn_gfx.scale, wide + shade + 2) : shape_of(c, back, even_odd, line);
+    if (!k.shape) return;
     if (line) {
         k.style = line_style(&c->now);
-        k.reach = grown(k.reach, c->now.width / 2 * zoom(k.m) * (c->now.join == 0 ? max(c->now.miter, 1.5f) : 1.5f));
+        k.reach = grown(path_box(c), wide);
+    } else if (FAILED(k.shape->v->GetBounds(k.shape, &k.m, &k.reach))) {
+        BN_FREE(k.shape);
+        return;
     }
     k.reach = grown(k.reach, 1);
     emit(c, &k);
 }
 
 static void draw_text(Canvas *c, BnIn *in) {
-    float x = bn_f32(in), y = bn_f32(in), most = bn_f32(in);
+    float x = number(in), y = number(in), most = number(in);
     uint8_t line = bn_u8(in);
     BnStr t = bn_str(in);
     BnExtent size;
@@ -670,7 +773,7 @@ static void draw_text(Canvas *c, BnIn *in) {
 
 static BnRect rect(BnIn *in) {
     BnRect r;
-    r.x = bn_f32(in); r.y = bn_f32(in); r.w = bn_f32(in); r.h = bn_f32(in);
+    r.x = number(in); r.y = number(in); r.w = number(in); r.h = number(in);
     return r;
 }
 
@@ -698,8 +801,14 @@ static void draw_picture(Canvas *c, BnIn *in) {
 
 /* ---- clips and the rest of the state ---- */
 
+/* The mask is the state's own, unless it still has that of the state saved before it. */
+static void drop_mask(Canvas *c) {
+    if (c->now.mask && !(c->n_saved && c->saved[c->n_saved - 1].mask == c->now.mask)) free(c->now.mask);
+    c->now.mask = NULL;
+}
+
 static void clip(Canvas *c, BOOL even_odd) {
-    BnGeometry *g = shape_of(c, unit, even_odd);
+    BnGeometry *g = shape_of(c, unit, even_odd, FALSE);
     if (!c->exact) {
         if (c->n_clips == c->room_clips) {
             c->room_clips = c->room_clips ? 2 * c->room_clips : 8;
@@ -717,18 +826,25 @@ static void clip(Canvas *c, BOOL even_odd) {
         return;
     }
     settle(c);
-    size_t n = (size_t)c->pw * (size_t)c->ph;
-    uint8_t *mask = own(c, bn_alloc(n));
+    uint8_t *mask = bn_alloc((size_t)c->pw * (size_t)c->ph), *was = c->now.mask;
     BnPixmap p;
-    RECT all = {0, 0, c->pw, c->ph};
+    BnBox b;
     bn_set_world(c->base);
-    if (g) bn_fill_shape(g, bn_solid(0xffffffff));
-    if (bn_read_target(all, &p)) {
-        for (size_t i = 0; i < n; i++) mask[i] = (uint8_t)(c->now.mask ? ((p.bits[i] >> 24) * c->now.mask[i] + 127) / 255 : p.bits[i] >> 24);
-        free(p.bits);
+    if (g && SUCCEEDED(g->v->GetBounds(g, NULL, &b)) && !bn_empty(b)) {
+        RECT part = pixels(c, b);
+        bn_fill_shape(g, bn_solid(0xffffffff));
+        if (part.left < part.right && part.top < part.bottom && bn_read_target(part, &p)) {
+            for (int y = 0; y < p.h; y++) for (int x = 0; x < p.w; x++) {
+                size_t i = (size_t)(part.top + y) * (size_t)c->pw + (size_t)(part.left + x);
+                uint32_t a = p.bits[(size_t)y * (size_t)p.w + (size_t)x] >> 24;
+                mask[i] = (uint8_t)(was ? (a * was[i] + 127) / 255 : a);
+            }
+            free(p.bits);
+        }
     }
     clear_target();
     BN_FREE(g);
+    drop_mask(c);
     c->now.mask = mask;
 }
 
@@ -755,6 +871,7 @@ static void restore(Canvas *c) {
     if (!c->n_saved) return;
     if (c->now.mask != c->saved[c->n_saved - 1].mask) settle(c);
     end_clips(c, c->now.clips);
+    drop_mask(c);
     c->now = c->saved[--c->n_saved];
 }
 
@@ -773,6 +890,7 @@ static void clear_rectangle(Canvas *c, BnRect r) {
     bn_set_world(bn_mul(c->now.m, c->base));
     bn_fill_box(b, 0xffffffff);
     bn_set_world(c->base);
+    note(c, bn_box_of(c->now.m, b));
     take(c, 6);
 }
 
@@ -782,7 +900,7 @@ static const Paint *paint(Canvas *c, BnIn *in) {
     static const int numbers[] = {0, 4, 6, 3};
     if (p->kind > 3) p->kind = 0;
     if (!p->kind) { p->color = bn_u32(in); return p; }
-    for (int i = 0; i < numbers[p->kind]; i++) p->v[i] = bn_f32(in);
+    for (int i = 0; i < numbers[p->kind]; i++) p->v[i] = number(in);
     uint16_t n;
     p->stops = own(c, bn_stops(in, &n));
     p->n = n;
@@ -804,12 +922,12 @@ static void replay(Canvas *c, BnIn *in) {
         switch (op) {
         case 1: save(c); break;
         case 2: restore(c); break;
-        case 3: { float x = bn_f32(in), y = bn_f32(in); BnMatrix m = {1, 0, 0, 1, x, y}; s->m = bn_mul(m, s->m); break; }
-        case 4: { float x = bn_f32(in), y = bn_f32(in); BnMatrix m = {x, 0, 0, y, 0, 0}; if (x != 0 && y != 0) s->m = bn_mul(m, s->m); break; }
-        case 5: { float a = bn_f32(in); BnMatrix m = {cosf(a), sinf(a), -sinf(a), cosf(a), 0, 0}; s->m = bn_mul(m, s->m); break; }
+        case 3: { float x = number(in), y = number(in); BnMatrix m = {1, 0, 0, 1, x, y}; s->m = bn_mul(m, s->m); break; }
+        case 4: { float x = number(in), y = number(in); BnMatrix m = {x, 0, 0, y, 0, 0}; if (x != 0 && y != 0) s->m = bn_mul(m, s->m); break; }
+        case 5: { float a = number(in); BnMatrix m = {cosf(a), sinf(a), -sinf(a), cosf(a), 0, 0}; s->m = bn_mul(m, s->m); break; }
         case 6: {
             BnMatrix m;
-            m.a = bn_f32(in); m.b = bn_f32(in); m.c = bn_f32(in); m.d = bn_f32(in); m.e = bn_f32(in); m.f = bn_f32(in);
+            m.a = number(in); m.b = number(in); m.c = number(in); m.d = number(in); m.e = number(in); m.f = number(in);
             if (m.a * m.d - m.b * m.c != 0) s->m = bn_mul(m, s->m);
             break;
         }
@@ -835,42 +953,49 @@ static void replay(Canvas *c, BnIn *in) {
         case 13: clear_rectangle(c, rect(in)); break;
         case 14: s->fill = paint(c, in); break;
         case 15: s->stroke = paint(c, in); break;
-        case 16: s->width = bn_f32(in); break;
+        case 16: s->width = number(in); break;
         case 17: s->cap = bn_u8(in); break;
         case 18: s->join = bn_u8(in); break;
-        case 19: s->miter = bn_f32(in); break;
+        case 19: s->miter = number(in); break;
         case 20: {
-            s->dash_at = bn_f32(in);
+            s->dash_at = number(in);
             int count = bn_u16(in), twice = count % 2 ? 2 * count : count;
             float *d = own(c, bn_alloc(((size_t)twice + 1) * sizeof *d)), sum = 0;
-            for (int k = 0; k < count; k++) { float x = bn_f32(in); d[k] = max(x, 0); sum += d[k]; }
+            for (int k = 0; k < count; k++) { float x = number(in); d[k] = max(x, 0); sum += d[k]; }
             /* An odd list goes on and off in turn the second time through. */
             for (int k = count; k < twice; k++) d[k] = d[k - count];
             s->dash = d;
             s->n_dash = sum > 0 ? twice : 0;
             break;
         }
-        case 21: { float x = bn_f32(in); s->alpha = min(max(x, 0), 1); break; }
+        case 21: { float x = number(in); s->alpha = min(max(x, 0), 1); break; }
         case 22: { uint8_t b = bn_u8(in); if (b <= 25) s->blend = b; break; }
-        case 23: s->shadow_x = bn_f32(in); s->shadow_y = bn_f32(in); s->shadow_blur = bn_f32(in); s->shadow = bn_u32(in); break;
+        case 23: {
+            float x = number(in), y = number(in), wide = number(in);
+            s->shadow_x = x;
+            s->shadow_y = y;
+            s->shadow_blur = min(wide, 4000);
+            s->shadow = bn_u32(in);
+            break;
+        }
         case 24: s->font = bn_text_style(in); break;
         case 25: s->align_x = bn_u8(in); s->base_y = bn_u8(in); break;
         case 26: draw_text(c, in); break;
         case 27: draw_picture(c, in); break;
-        case 40: { float x = bn_f32(in), y = bn_f32(in); move_to(c, x, y); break; }
-        case 41: { float x = bn_f32(in), y = bn_f32(in); line_to(c, x, y); break; }
-        case 42: { float cx = bn_f32(in), cy = bn_f32(in), x = bn_f32(in), y = bn_f32(in); quad_to(c, cx, cy, x, y); break; }
+        case 40: { float x = number(in), y = number(in); move_to(c, x, y); break; }
+        case 41: { float x = number(in), y = number(in); line_to(c, x, y); break; }
+        case 42: { float cx = number(in), cy = number(in), x = number(in), y = number(in); quad_to(c, cx, cy, x, y); break; }
         case 43: {
             BnPoint p[3];
-            for (int k = 0; k < 3; k++) { float x = bn_f32(in), y = bn_f32(in); p[k] = bn_apply_to(s->m, x, y); }
+            for (int k = 0; k < 3; k++) { float x = number(in), y = number(in); p[k] = point(s->m, x, y); }
             curve_to(c, p[0], p[1], p[2]);
             break;
         }
-        case 44: { float x = bn_f32(in), y = bn_f32(in), r = bn_f32(in), a = bn_f32(in), b = bn_f32(in); arc(c, x, y, r, r, 0, a, b, bn_u8(in)); break; }
-        case 45: { float v[5]; for (int k = 0; k < 5; k++) v[k] = bn_f32(in); arc_to(c, v[0], v[1], v[2], v[3], v[4]); break; }
-        case 46: { float v[7]; for (int k = 0; k < 7; k++) v[k] = bn_f32(in); arc(c, v[0], v[1], v[2], v[3], v[4], v[5], v[6], bn_u8(in)); break; }
+        case 44: { float x = number(in), y = number(in), r = number(in), a = number(in), b = number(in); arc(c, x, y, r, r, 0, a, b, bn_u8(in)); break; }
+        case 45: { float v[5]; for (int k = 0; k < 5; k++) v[k] = number(in); arc_to(c, v[0], v[1], v[2], v[3], v[4]); break; }
+        case 46: { float v[7]; for (int k = 0; k < 7; k++) v[k] = number(in); arc(c, v[0], v[1], v[2], v[3], v[4], v[5], v[6], bn_u8(in)); break; }
         case 47: rectangle(c, rect(in)); break;
-        case 48: { BnRect r = rect(in); float q[4]; for (int k = 0; k < 4; k++) q[k] = bn_f32(in); round_rectangle(c, r, q); break; }
+        case 48: { BnRect r = rect(in); float q[4]; for (int k = 0; k < 4; k++) q[k] = number(in); round_rectangle(c, r, q); break; }
         case 49: close_path(c); break;
         default: in->bad = 1;
         }
@@ -878,6 +1003,7 @@ static void replay(Canvas *c, BnIn *in) {
     while (c->n_saved) restore(c);
     end_clips(c, c->now.clips);
     if (c->exact) settle(c);
+    drop_mask(c);
 }
 
 static BnBitmap *render(const BnView *v, float w, float h, int pw, int ph, BOOL exact, BOOL *restart) {
@@ -919,6 +1045,8 @@ void bn_canvas_draw(BnView *v, BnBox in) {
     UINT32 most = bn_gfx.dc->v->GetMaximumBitmapSize(bn_gfx.dc);
     BnSizeU size = {min((UINT32)ceilf(w * s - 0.01f), most), min((UINT32)ceilf(h * s - 0.01f), most)};
     if (!size.w || !size.h) return;
+    /* 256 MB are enough for one of them; what lies further down is cut off. */
+    size.h = min(size.h, max((1u << 26) / size.w, 1));
     if (!v->drawing || v->drawing_age != bn_gfx_age() || v->drawing_size.w != size.w || v->drawing_size.h != size.h || v->drawing_scale != s || v->drawing_ink != bn_ink()) {
         BN_FREE(v->drawing);
         BOOL restart = FALSE;

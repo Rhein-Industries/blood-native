@@ -210,6 +210,57 @@ BOOL bn_gfx_begin(HWND window, int width, int height, float scale, uint32_t grou
 
 UINT32 bn_gfx_age(void) { return age; }
 
+/* ---- bitmaps made here, kept while they are in use ---- */
+
+enum { MOST_MADE = 96 << 20 }; /* bytes */
+typedef struct { uint8_t *key; size_t len; BnBitmap *bitmap; int w, h; UINT32 used; } Made;
+static Made made_list[512];
+static int64_t made_bytes;
+
+static void drop_made(Made *m) {
+    if (m->bitmap) made_bytes -= (int64_t)m->w * m->h * 4;
+    BN_FREE(m->bitmap);
+    free(m->key);
+    m->key = NULL;
+}
+
+static Made *find_made(const void *key, size_t len) {
+    for (int i = 0; i < (int)ARRAYSIZE(made_list); i++) {
+        Made *m = &made_list[i];
+        if (m->bitmap && m->len == len && memcmp(m->key, key, len) == 0) {
+            m->used = frame;
+            return m;
+        }
+    }
+    return NULL;
+}
+
+static Made *keep_made(const void *key, size_t len, const BnPixmap *p) {
+    Made *m;
+    int64_t bytes = (int64_t)p->w * p->h * 4;
+    for (;;) {
+        m = &made_list[0];
+        for (int i = 1; i < (int)ARRAYSIZE(made_list) && m->bitmap; i++) if (!made_list[i].bitmap || made_list[i].used < m->used) m = &made_list[i];
+        /* Then there is room for it; or else the oldest goes, and if need be the next. */
+        if (!m->bitmap && made_bytes + bytes <= MOST_MADE) break;
+        Made *old = NULL;
+        for (int i = 0; i < (int)ARRAYSIZE(made_list); i++) if (made_list[i].bitmap && (!old || made_list[i].used < old->used)) old = &made_list[i];
+        if (!old) break;
+        drop_made(old);
+        m = old;
+    }
+    m->key = bn_alloc(len);
+    memcpy(m->key, key, len);
+    m->len = len;
+    m->bitmap = bn_bitmap(p, p->w, p->h, 0);
+    m->w = p->w;
+    m->h = p->h;
+    m->used = frame;
+    if (!m->bitmap) { drop_made(m); return NULL; }
+    made_bytes += bytes;
+    return m;
+}
+
 /* ---- groups ---- */
 
 struct BnGroup {
@@ -224,6 +275,9 @@ struct BnGroup {
 /* Bitmaps to draw apart into, kept from one picture to the next. */
 typedef struct { BnBitmap *bitmap; int w, h; UINT32 used; BOOL busy; } Spare;
 static Spare spares[32];
+/* Groups inside of groups can need more of them at once, but not without end. */
+enum { MOST_ONCE = 32 };
+static int n_once;
 
 static BnBitmap *borrow(int w, int h) {
     Spare *best = NULL, *old = &spares[0];
@@ -234,7 +288,11 @@ static BnBitmap *borrow(int w, int h) {
         if (old->busy || !s->bitmap || (old->bitmap && s->used < old->used)) old = s;
     }
     if (!best) {
-        if (old->busy) return NULL;
+        if (old->busy) {
+            BnBitmap *once = n_once < MOST_ONCE ? bn_bitmap(NULL, w, h, BN_BITMAP_TARGET) : NULL;
+            if (once) n_once++;
+            return once;
+        }
         BN_FREE(old->bitmap);
         old->w = (w + 63) & ~63;
         old->h = (h + 63) & ~63;
@@ -248,8 +306,12 @@ static BnBitmap *borrow(int w, int h) {
 }
 
 static void give_back(BnBitmap *b) {
-    for (int i = 0; i < (int)ARRAYSIZE(spares); i++) if (spares[i].bitmap == b) spares[i].busy = FALSE;
+    for (int i = 0; i < (int)ARRAYSIZE(spares); i++) if (spares[i].bitmap == b) { spares[i].busy = FALSE; return; }
+    b->v->Release(b);
+    n_once--;
 }
+
+BOOL bn_shows(BnBox bounds) { return !bn_empty(bn_overlap(bn_box_of(bn_gfx.world, bounds), bn_gfx.clip)); }
 
 BnGroup *bn_group_begin(BnBox bounds) {
     float s = bn_gfx.scale;
@@ -405,18 +467,19 @@ void bn_group_end(BnGroup *g, float opacity, BnGeometry *shape, float blur) {
     free(g);
 }
 
-void bn_gfx_end(BOOL show) {
+BOOL bn_gfx_end(BOOL show) {
     clip_off();
     HRESULT hr = bn_gfx.dc->v->EndDraw(bn_gfx.dc, NULL, NULL);
     if (SUCCEEDED(hr) && show) hr = IDXGISwapChain1_Present(swap, 1, 0);
     if (FAILED(hr)) {
         bn_gfx_lost();
-        bn_dirty();
-        return;
+        return FALSE;
     }
     for (int i = 0; i < (int)ARRAYSIZE(spares); i++) {
         if (spares[i].bitmap && frame - spares[i].used > 240) BN_FREE(spares[i].bitmap);
     }
+    for (int i = 0; i < (int)ARRAYSIZE(made_list); i++) if (made_list[i].bitmap && frame - made_list[i].used > 600) drop_made(&made_list[i]);
+    return TRUE;
 }
 
 /* ---- pixels ---- */
@@ -595,13 +658,74 @@ void bn_add_round(BnSink *s, const BnRound *r) {
     s->v->EndFigure(s, 1);
 }
 
+/* On a grid so fine that nobody sees it. Two edges that nearly meet have made a version of Direct2D
+ * look for the place where they do until its stack was full. */
+float bn_snap(float x) { return x > -8192 && x < 8192 ? roundf(x * 1024) / 1024 : x; }
+static BnRound snapped(BnRound r) {
+    r.box.left = bn_snap(r.box.left);
+    r.box.top = bn_snap(r.box.top);
+    r.box.right = bn_snap(r.box.right);
+    r.box.bottom = bn_snap(r.box.bottom);
+    for (int i = 0; i < 4; i++) {
+        r.r[i] = bn_snap(r.r[i]);
+        r.ry[i] = bn_snap(r.ry[i]);
+        if (r.r[i] <= 0 || r.ry[i] <= 0) r.r[i] = r.ry[i] = 0;
+    }
+    return r;
+}
+
+/* The same box as far as it can be seen, without the edges and corners that are far away: curves of
+ * enormous size take long to work out, or are off by more than a pixel. */
+static BnRound near_part(BnRound r, BnBox seen) {
+    if (bn_empty(bn_overlap(r.box, seen))) {
+        memset(&r, 0, sizeof r);
+        r.box.left = r.box.right = seen.left;
+        r.box.top = r.box.bottom = seen.top;
+        return r;
+    }
+    BnPoint corners[4] = {{seen.left, seen.top}, {seen.right, seen.top}, {seen.right, seen.bottom}, {seen.left, seen.bottom}};
+    BOOL full = TRUE;
+    for (int i = 0; i < 4 && full; i++) {
+        BnPoint p = corners[i];
+        full = p.x > r.box.left && p.x < r.box.right && p.y > r.box.top && p.y < r.box.bottom;
+        for (int k = 0; k < 4 && full; k++) {
+            /* How far it is beyond the middle of the corner's curve. */
+            float dx = k == 0 || k == 3 ? r.box.left + r.r[k] - p.x : p.x - r.box.right + r.r[k], dy = k < 2 ? r.box.top + r.ry[k] - p.y : p.y - r.box.bottom + r.ry[k];
+            if (dx > 0 && dy > 0 && hypotf(dx / r.r[k], dy / r.ry[k]) > 0.99f) full = FALSE;
+        }
+    }
+    BOOL left = r.box.left + max(r.r[0], r.r[3]) < seen.left, right = r.box.right - max(r.r[1], r.r[2]) > seen.right;
+    BOOL top = r.box.top + max(r.ry[0], r.ry[1]) < seen.top, bottom = r.box.bottom - max(r.ry[2], r.ry[3]) > seen.bottom;
+    if (full || left) { r.box.left = seen.left; r.r[0] = r.ry[0] = r.r[3] = r.ry[3] = 0; }
+    if (full || right) { r.box.right = seen.right; r.r[1] = r.ry[1] = r.r[2] = r.ry[2] = 0; }
+    if (full || top) { r.box.top = seen.top; r.r[0] = r.ry[0] = r.r[1] = r.ry[1] = 0; }
+    if (full || bottom) { r.box.bottom = seen.bottom; r.r[2] = r.ry[2] = r.r[3] = r.ry[3] = 0; }
+    return r;
+}
+
 BnGeometry *bn_round_shape(const BnRound *outer, const BnRound *hole) {
+    BnMatrix back;
+    BnRound cut_outer, cut_hole;
+    if (bn_invert(bn_gfx.world, &back)) {
+        BnBox seen = bn_gfx.clip;
+        seen.left -= 2; seen.top -= 2; seen.right += 2; seen.bottom += 2;
+        cut_outer = near_part(*outer, bn_box_of(back, seen));
+        outer = &cut_outer;
+        if (hole) {
+            /* Between the edges of the two there is always something, or none of it is seen. */
+            seen.left++; seen.top++; seen.right--; seen.bottom--;
+            cut_hole = near_part(*hole, bn_box_of(back, seen));
+            hole = &cut_hole;
+        }
+    }
     BnSink *s;
     BnGeometry *g = bn_path(&s);
     if (!g) return NULL;
     s->v->SetFillMode(s, BN_FILL_EVEN_ODD);
-    bn_add_round(s, outer);
-    if (hole && !bn_empty(hole->box)) bn_add_round(s, hole);
+    BnRound edge = snapped(*outer);
+    bn_add_round(s, &edge);
+    if (hole) edge = snapped(*hole);
+    if (hole && !bn_empty(edge.box)) bn_add_round(s, &edge);
     s->v->Close(s);
     s->v->Release(s);
     return g;
@@ -609,37 +733,6 @@ BnGeometry *bn_round_shape(const BnRound *outer, const BnRound *hole) {
 
 void bn_fill_shape(BnGeometry *g, BnBrush *b) {
     if (g && b) bn_gfx.dc->v->FillGeometry(bn_gfx.dc, g, b, NULL);
-}
-
-/* ---- bitmaps made here, kept while they are in use ---- */
-
-typedef struct { uint8_t *key; size_t len; BnBitmap *bitmap; int w, h; UINT32 used; } Made;
-static Made made_list[96];
-
-static Made *find_made(const void *key, size_t len) {
-    for (int i = 0; i < (int)ARRAYSIZE(made_list); i++) {
-        Made *m = &made_list[i];
-        if (m->bitmap && m->len == len && memcmp(m->key, key, len) == 0) {
-            m->used = frame;
-            return m;
-        }
-    }
-    return NULL;
-}
-
-static Made *keep_made(const void *key, size_t len, const BnPixmap *p) {
-    Made *m = &made_list[0];
-    for (int i = 1; i < (int)ARRAYSIZE(made_list) && m->bitmap; i++) if (!made_list[i].bitmap || made_list[i].used < m->used) m = &made_list[i];
-    BN_FREE(m->bitmap);
-    free(m->key);
-    m->key = bn_alloc(len);
-    memcpy(m->key, key, len);
-    m->len = len;
-    m->bitmap = bn_bitmap(p, p->w, p->h, 0);
-    m->w = p->w;
-    m->h = p->h;
-    m->used = frame;
-    return m->bitmap ? m : NULL;
 }
 
 /* ---- shadows ---- */
@@ -680,29 +773,33 @@ static Made *shadow_of(ShadowKey k, int reach) {
     return m;
 }
 
-/* Cuts one side into its ends and a middle of one pixel, or leaves it whole. */
-static int cut(float from[4], float to[4], float at, float len, int size, BOOL stretch, float s) {
+/* Cuts one side into its ends and a middle of one pixel, or leaves it whole. `s` is the size of a
+ * pixel of the window, `z` how many of them one of the picture stands for. */
+static int cut(float from[4], float to[4], float at, float len, int size, BOOL stretch, float s, float z) {
     from[0] = 0;
     to[0] = at;
     if (!stretch) {
         from[1] = (float)size / s;
-        to[1] = at + (float)size / s;
+        to[1] = z > 1 ? at + len : at + (float)size / s;
         return 1;
     }
     float end = (float)(size / 2) / s;
     from[1] = end;
     from[2] = end + 1 / s;
     from[3] = (float)size / s;
-    to[1] = at + end;
-    to[2] = at + len - (from[3] - from[2]);
+    to[1] = at + end * z;
+    to[2] = at + len - (from[3] - from[2]) * z;
     to[3] = at + len;
     return 3;
 }
 
 /* Draws the blurred box and returns the area it was drawn to. */
 static BnBox draw_shadow(const BnRound *shape, float blur, uint32_t color, BOOL inverse) {
-    float s = bn_gfx.scale;
+    enum { SOFT = 16, LARGE = 1024 };
     BnBox b = shape->box;
+    float bend = max(max(shape->r[0], shape->r[1]), max(shape->r[2], shape->r[3])) * bn_gfx.scale;
+    /* A very soft or very large one is worked out smaller than it is, which nobody can tell. */
+    float z = max(max(blur / 2 * bn_gfx.scale / SOFT, (bend * 2 + blur * 6 * bn_gfx.scale) / LARGE), 1), s = bn_gfx.scale / z;
     float w = (b.right - b.left) * s, h = (b.bottom - b.top) * s, deviation = blur / 2 * s, widest = 0;
     int reach = (int)ceilf(deviation * 3) + 1;
     ShadowKey k;
@@ -710,8 +807,8 @@ static BnBox draw_shadow(const BnRound *shape, float blur, uint32_t color, BOOL 
     for (int i = 0; i < 4; i++) { k.radius[i] = shape->r[i] * s; widest = max(widest, k.radius[i]); }
     float least = 2 * (ceilf(widest) + (float)reach) + 1;
     BOOL across = w > least, down = h > least;
-    k.w = across ? least : roundf(w);
-    k.h = down ? least : roundf(h);
+    k.w = across ? least : max(roundf(w), z > 1 ? 1.0f : 0.0f);
+    k.h = down ? least : max(roundf(h), z > 1 ? 1.0f : 0.0f);
     k.deviation = deviation;
     k.color = color;
     k.inverse = inverse;
@@ -721,7 +818,7 @@ static BnBox draw_shadow(const BnRound *shape, float blur, uint32_t color, BOOL 
     Made *m = shadow_of(k, reach);
     if (!m) return area;
     float fx[4], tx[4], fy[4], ty[4];
-    int nx = cut(fx, tx, area.left, area.right - area.left, m->w, across, s), ny = cut(fy, ty, area.top, area.bottom - area.top, m->h, down, s);
+    int nx = cut(fx, tx, area.left, area.right - area.left, m->w, across, bn_gfx.scale, z), ny = cut(fy, ty, area.top, area.bottom - area.top, m->h, down, bn_gfx.scale, z);
     BnDc *dc = bn_gfx.dc;
     /* Smooth edges would show between the parts. */
     dc->v->SetAntialiasMode(dc, BN_AA_ALIASED);
@@ -730,6 +827,13 @@ static BnBox draw_shadow(const BnRound *shape, float blur, uint32_t color, BOOL 
             BnBox from = {fx[i], fy[j], fx[i + 1], fy[j + 1]}, to = {tx[i], ty[j], tx[i + 1], ty[j + 1]};
             /* The middle is one pixel: sampling it with its neighbors would fade it. */
             BOOL plain = (nx > 1 && i == 1) || (ny > 1 && j == 1);
+            if (plain && z > 1) {
+                /* Not so where a pixel is many wide. There only the middle of that pixel is taken. */
+                float half = 0.49f / bn_gfx.scale;
+                if (nx > 1 && i == 1) { from.left += half; from.right -= half; }
+                if (ny > 1 && j == 1) { from.top += half; from.bottom -= half; }
+                plain = FALSE;
+            }
             if (!bn_empty(to)) dc->v->DrawBitmap(dc, m->bitmap, &to, bn_gfx.opacity, plain ? BN_INTERPOLATE_NEAREST : BN_INTERPOLATE_LINEAR, &from);
         }
     }
@@ -866,18 +970,21 @@ static BnStop *even_stops(const BnGradient *g, int *n) {
 
 /* Direct2D has no gradient around a point, so its pixels are worked out here. */
 static BnBrush *conic(const BnGradient *g, const BnStop *stops, int n, float w, float h) {
+    enum { MOST = 1536 };
+    typedef struct { float kind, angle, x, y; int w, h; } Head;
     float s = bn_gfx.scale;
     BnPixmap p;
-    p.w = max((int)ceilf(w * s), 1);
-    p.h = max((int)ceilf(h * s), 1);
-    size_t len = sizeof(float) * 5 + (size_t)n * sizeof *stops;
-    float *key = bn_alloc(len);
-    key[0] = -1;
-    key[1] = g->angle;
-    key[2] = g->x;
-    key[3] = g->y;
-    key[4] = (float)p.w * 65536 + (float)p.h;
-    memcpy(key + 5, stops, (size_t)n * sizeof *stops);
+    BnMatrix grow = unit;
+    p.w = (int)max(ceilf(min(w * s, MOST)), 1);
+    p.h = (int)max(ceilf(min(h * s, MOST)), 1);
+    /* A larger one is stretched. */
+    if (w * s > MOST) grow.a = w * s / MOST;
+    if (h * s > MOST) grow.d = h * s / MOST;
+    size_t len = sizeof(Head) + (size_t)n * sizeof *stops;
+    uint8_t *key = bn_alloc(len);
+    Head head = {-1, g->angle, g->x, g->y, p.w, p.h};
+    memcpy(key, &head, sizeof head);
+    memcpy(key + sizeof head, stops, (size_t)n * sizeof *stops);
     Made *m = find_made(key, len);
     if (!m) {
         p.bits = bn_alloc((size_t)p.w * (size_t)p.h * 4);
@@ -889,7 +996,7 @@ static BnBrush *conic(const BnGradient *g, const BnStop *stops, int n, float w, 
         float cx = g->x * (float)p.w, cy = g->y * (float)p.h;
         for (int y = 0; y < p.h; y++) {
             for (int x = 0; x < p.w; x++) {
-                float turn = atan2f((float)x + 0.5f - cx, cy - (float)y - 0.5f) / (2 * PI) - g->angle / 360;
+                float turn = atan2f(((float)x + 0.5f - cx) * grow.a, (cy - (float)y - 0.5f) * grow.d) / (2 * PI) - g->angle / 360;
                 turn -= floorf(turn);
                 p.bits[(size_t)y * (size_t)p.w + (size_t)x] = ring[min((int)(turn * 1024), 1023)];
             }
@@ -900,7 +1007,7 @@ static BnBrush *conic(const BnGradient *g, const BnStop *stops, int n, float w, 
     free(key);
     if (!m) return NULL;
     BnBitmapBrushProps bp = {0, 0, BN_INTERPOLATE_LINEAR};
-    BnBrushProps b = {bn_gfx.opacity, unit};
+    BnBrushProps b = {bn_gfx.opacity, grow};
     BnBrush *brush = NULL;
     bn_gfx.dc->v->CreateBitmapBrush1(bn_gfx.dc, m->bitmap, &bp, &b, &brush);
     return brush;
@@ -984,7 +1091,8 @@ static BOOL decode(const WCHAR *path, UINT most, BnPixmap *out) {
 BnPicture *bn_picture(BnStr uri) {
     WCHAR *path = bn_wide(uri.p, uri.len);
     for (BnPicture *p = pictures; p; p = p->next) {
-        if (wcscmp(p->path, path) == 0) {
+        /* One that could not be read may be there by now. */
+        if (wcscmp(p->path, path) == 0 && (!p->bad || p->users > 0)) {
             free(path);
             p->users++;
             return p;
@@ -1038,6 +1146,20 @@ BOOL bn_picture_size(BnStr path, int *w, int *h) {
     return ok;
 }
 
+BOOL bn_picture_good(BnPicture *p) {
+    BnPixmap m;
+    if (p->bad || (p->bitmap && p->age == age)) return !p->bad;
+    /* Whether the file is whole only shows when it is read. */
+    if (!decode(p->path, bn_gfx.dc ? bn_gfx.dc->v->GetMaximumBitmapSize(bn_gfx.dc) : 4096, &m)) { p->bad = TRUE; return FALSE; }
+    if (bn_gfx.dc) {
+        BN_FREE(p->bitmap);
+        p->bitmap = bn_bitmap(&m, m.w, m.h, 0);
+        p->age = age;
+    }
+    free(m.bits);
+    return TRUE;
+}
+
 static BOOL load(BnPicture *p, BnPixmap *m) { return !p->bad && bn_gfx.dc && decode(p->path, bn_gfx.dc->v->GetMaximumBitmapSize(bn_gfx.dc), m); }
 
 BnBitmap *bn_picture_bitmap(BnPicture *p, uint32_t tint, int *w, int *h) {
@@ -1075,7 +1197,7 @@ void bn_gfx_lost(void) {
     age++;
     clipped = FALSE;
     for (int i = 0; i < (int)ARRAYSIZE(spares); i++) { BN_FREE(spares[i].bitmap); spares[i].busy = FALSE; }
-    for (int i = 0; i < (int)ARRAYSIZE(made_list); i++) { BN_FREE(made_list[i].bitmap); free(made_list[i].key); made_list[i].key = NULL; }
+    for (int i = 0; i < (int)ARRAYSIZE(made_list); i++) drop_made(&made_list[i]);
     for (BnPicture *p = pictures; p; p = p->next) BN_FREE(p->bitmap);
     BN_FREE(blur_effect);
     BN_FREE(bn_gfx.brush);

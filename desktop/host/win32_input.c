@@ -8,7 +8,8 @@
 
 /* What a button of the mouse, once down, does until it comes up. */
 static struct {
-    BnView *press, *drag, *edit, *control, *text, *bar;
+    BnView *press, *drag, *edit, *control, *text, *bar, *linked;
+    char *link;       /* the address that was pressed in `linked` */
     BnView *from;     /* what was pressed; nothing beside it is hovered meanwhile */
     BOOL across;      /* of the scroll bar */
     float grip;       /* where on the thumb it was taken */
@@ -17,9 +18,15 @@ static struct {
 } held;
 
 static BnView *over;     /* the innermost view under the pointer */
+static BnView *bar_view; /* the one whose scroll bar is under it, and which bar */
+static int bar_across = -1;
 static BnView *selected; /* the text with a selection */
 static float last_x, last_y;
 static BOOL inside, tracking;
+static BnView *told;     /* the view that the app was last told has the focus */
+static BnView *space;    /* the view that the space bar holds down */
+/* Whether the last thing the user did was on the keyboard, and whether it was Tab. */
+static BOOL by_key, by_tab;
 
 static void push(uint8_t kind, const BnView *v, double a, double b, double c, uint32_t mods) {
     BnEvent e = {.kind = kind, .id = v->id, .a = a, .b = b, .c = c, .mods = mods};
@@ -46,13 +53,40 @@ BOOL bn_can_focus(const BnView *v) {
     return v && (v->wants & BN_FOCUSABLE || v->edit || bn_control_takes_keys(v)) && bn_enabled(v) && visible(v);
 }
 
-static void set_focused(BnView *v, BOOL on) {
-    if (!v || v->focused == on) return;
-    v->focused = on;
+static void set_active(BnView *v, BOOL on) {
+    if (v->active == on) return;
+    v->active = on;
+    if (v->wants & BN_WANTS_ACTIVE) push(BN_EV_ACTIVE, v, on, 0, 0, 0);
+}
+
+static void drop_space(void) {
+    BnView *v = space;
+    space = NULL;
+    if (v) set_active(v, FALSE);
+}
+
+/* A field always shows where one types. */
+static BOOL shows_focus(const BnView *v) { return bn_host.focus_visible || v->edit; }
+
+/* Tells the app where the focus is by now. While its own changes are carried out it only hears of the
+ * end of them. */
+void bn_focus_moved(void) {
+    if (bn_host.applying) return;
+    BnView *v = bn_host.focus, *old = told;
+    if (v == old) return;
+    told = v;
+    drop_space();
+    if (old && old->wants & BN_WANTS_FOCUS) push(BN_EV_FOCUS, old, 0, 0, 0, 0);
+    if (v && v->wants & BN_WANTS_FOCUS) push(BN_EV_FOCUS, v, 1, shows_focus(v), 0, 0);
+}
+
+/* The keyboard itself comes and goes with the window, while the app's focus stays where it is. */
+static void give_keys(BnView *v, BOOL on) {
+    if (!v) return;
     if (v->edit) bn_edit_focus(v, on);
     if (v->control) bn_control_focus(v, on);
-    if (v->wants & BN_WANTS_FOCUS) push(BN_EV_FOCUS, v, on, bn_host.focus_visible, 0, 0);
-    if (on) bn_access_focus(v);
+    bn_type_into(on ? v : NULL);
+    if (on) bn_access_focus();
     bn_dirty();
 }
 
@@ -62,23 +96,35 @@ static void show_focus(BOOL on) {
     if (bn_host.focus_visible == on) return;
     bn_host.focus_visible = on;
     BnView *v = bn_host.focus;
-    if (!v || !v->focused) return;
-    if (v->control) bn_control_focus(v, TRUE);
-    if (v->wants & BN_WANTS_FOCUS) push(BN_EV_FOCUS, v, 1, on, 0, 0);
+    if (!v) return;
+    if (v->control && bn_host.has_keys) bn_control_focus(v, TRUE);
+    if (v == told && v->wants & BN_WANTS_FOCUS && !v->edit) push(BN_EV_FOCUS, v, 1, on, 0, 0);
     bn_dirty();
 }
 
 void bn_focus(BnView *v, int by) {
     if (v && !bn_can_focus(v)) return;
     BnView *old = bn_host.focus;
-    if (old == v) { if (by != BN_BY_APP) show_focus(by == BN_BY_KEY); return; }
-    if (by != BN_BY_APP) bn_host.focus_visible = by == BN_BY_KEY;
+    if (by != BN_BY_APP) by_key = by == BN_BY_KEY;
+    if (old == v) { if (by != BN_BY_APP) show_focus(by_key); return; }
+    bn_host.focus_visible = by_key;
     bn_host.focus = NULL;
-    set_focused(old, FALSE);
+    if (old) {
+        old->focused = FALSE;
+        if (bn_host.has_keys) give_keys(old, FALSE);
+    }
     bn_host.focus = v;
-    if (bn_host.has_keys) set_focused(v, TRUE);
-    /* Typing replaces the text of a field that was not pointed at. */
-    if (v && v->edit && by != BN_BY_POINTER) bn_edit_select_all(v);
+    if (v) {
+        v->focused = TRUE;
+        if (bn_host.has_keys) give_keys(v, TRUE);
+        /* Tab into a field selects what is in it, as everywhere on Windows. */
+        if (v->edit && (by == BN_BY_KEY || (by == BN_BY_APP && by_tab))) bn_edit_select_all(v);
+    }
+    bn_focus_moved();
+}
+
+void bn_check_focus(void) {
+    if (bn_host.focus && !bn_can_focus(bn_host.focus)) bn_focus(NULL, BN_BY_APP);
 }
 
 void bn_window_focus(BOOL on) {
@@ -86,26 +132,45 @@ void bn_window_focus(BOOL on) {
         SetFocus(bn_host.window); /* comes back here */
         return;
     }
+    if (bn_host.has_keys == on) return;
     bn_host.has_keys = on;
-    set_focused(bn_host.focus, on);
+    if (!on) drop_space(); /* the key comes up in another window */
+    give_keys(bn_host.focus, on);
 }
 
+/* ---- overlays ---- */
+
+/* The topmost one, past notices that are nobody's to close. */
 static BnView *top_overlay(void) {
     BnView *v = bn_host.stage ? bn_host.stage->last : NULL;
+    while (v && v->layer > 0 && v->wants & BN_PASSIVE) v = v->prev;
     return v && v->layer > 0 ? v : NULL;
 }
 
+BnView *bn_modal(void) {
+    for (BnView *v = bn_host.stage ? bn_host.stage->last : NULL; v && v->layer > 0; v = v->prev) if (v->wants & BN_MODAL) return v;
+    return NULL;
+}
+
 /* The child of the stage that holds a view. */
-static BnView *root_of(BnView *v) {
+static const BnView *root_of(const BnView *v) {
     while (v && v->parent && v->parent != bn_host.stage) v = v->parent;
     return v;
+}
+
+BOOL bn_is_reached(const BnView *v) {
+    const BnView *at = bn_modal(), *in = root_of(v);
+    if (!at) return TRUE;
+    while (at && at != in) at = at->next;
+    return at != NULL;
 }
 
 static BOOL tab_stop(const BnView *v) { return (v->wants & BN_TAB_STOP || v->edit || v->control) && bn_can_focus(v); }
 
 /* In the order of the tree. An open overlay keeps the focus inside: past its end it starts again. */
 static void move_focus(BOOL back) {
-    BnView *at = bn_host.focus, *in = at ? root_of(at) : top_overlay(), *best = NULL;
+    BnView *at = bn_host.focus, *in = top_overlay(), *best = NULL;
+    for (BnView *v = at; v && v != bn_host.stage; v = v->parent) in = v;
     if (!in || in->layer == 0) in = bn_host.stage;
     BOOL passed = FALSE;
     for (BnView *v = in; v; v = bn_next_in_tree(v, in)) {
@@ -126,12 +191,30 @@ static void move_focus(BOOL back) {
     bn_reveal(best);
 }
 
+/* Lets go of the mouse without a word. */
+static void drop_held(void) {
+    int clicks = held.clicks;
+    free(held.link);
+    memset(&held, 0, sizeof held);
+    held.clicks = clicks;
+    if (GetCapture() == bn_host.window) ReleaseCapture();
+}
+
 void bn_set_wants(BnView *v, uint32_t wants) {
     BOOL was = (v->wants & BN_DISABLED) != 0, off = (wants & BN_DISABLED) != 0;
+    uint32_t hears = off ? 0 : wants;
+    if ((v->wants ^ wants) & BN_MODAL) bn_access_changed();
+    BOOL loads = v->picture && wants & ~v->wants & BN_WANTS_LOAD;
     v->wants = wants;
+    if (loads) bn_tell_loaded(v);
+    if (v == bn_host.focus && bn_host.has_keys && !v->edit && !v->control) bn_type_into(v);
+    /* The core forgets these as well, so nobody waits for their end. */
+    if (!(hears & BN_WANTS_HOVER)) v->hover_told = FALSE;
+    if (!(hears & BN_WANTS_ACTIVE)) v->active = FALSE;
     if (was == off) return;
     for (BnView *c = v; c; c = bn_next_in_tree(c, v)) if (c->control) bn_control_enable(c);
-    if (off && bn_host.focus && bn_within(bn_host.focus, v)) bn_focus(NULL, BN_BY_APP);
+    if (off && held.from && bn_within(held.from, v)) bn_mouse_lost();
+    if (off && space && bn_within(space, v)) drop_space();
     bn_access_changed();
     bn_dirty();
 }
@@ -139,16 +222,15 @@ void bn_set_wants(BnView *v, uint32_t wants) {
 void bn_forget(BnView *v) {
     if (bn_host.focus == v) {
         bn_host.focus = NULL;
-        if (v->focused) {
-            v->focused = FALSE;
-            if (v->edit) bn_edit_focus(v, FALSE);
-            if (v->control) bn_control_focus(v, FALSE);
-        }
+        v->focused = FALSE;
+        if (bn_host.has_keys) give_keys(v, FALSE);
     }
+    if (told == v) told = NULL;
+    if (space == v) space = NULL;
     if (over == v) over = v->parent == bn_host.stage ? NULL : v->parent;
     if (selected == v) selected = NULL;
-    BnView **const all[] = {&held.press, &held.drag, &held.edit, &held.control, &held.text, &held.bar, &held.from};
-    for (size_t i = 0; i < ARRAYSIZE(all); i++) if (*all[i] == v) *all[i] = NULL;
+    if (bar_view == v) { bar_view = NULL; bar_across = -1; }
+    if (held.from == v) drop_held(); /* all that is held belongs to this one view */
 }
 
 /* ---- text that is not in a field ---- */
@@ -214,15 +296,10 @@ static BOOL is_inside(const BnView *v, BnPoint p) {
 }
 
 void bn_set_hovered(BnView *v, BOOL on) {
-    if (v->hovered == on) return;
     v->hovered = on;
-    if (v->wants & BN_WANTS_HOVER) push(BN_EV_HOVER, v, on, 0, 0, 0);
-}
-
-static void set_active(BnView *v, BOOL on) {
-    if (v->active == on) return;
-    v->active = on;
-    if (v->wants & BN_WANTS_ACTIVE) push(BN_EV_ACTIVE, v, on, 0, 0, 0);
+    if (v->hover_told == on || !(v->wants & BN_WANTS_HOVER)) return;
+    v->hover_told = on;
+    push(BN_EV_HOVER, v, on, 0, 0, 0);
 }
 
 /* code: the phase in the low byte (0 down, 1 move, 2 up, 3 cancel, 4 hover), then the button. */
@@ -232,21 +309,22 @@ static void push_pointer(BnView *v, uint32_t phase, float x, float y, int clicks
     bn_push(e);
 }
 
+/* From the outside in, as the pointer came. */
+static void enter(BnView *v) {
+    if (!v || v == bn_host.stage) return;
+    enter(v->parent);
+    bn_set_hovered(v, TRUE);
+}
+
 /* Everything around what is under the pointer is hovered as well. */
 static void set_over(BnView *now) {
     if (now == over) return;
-    for (BnView *v = over; v && v != bn_host.stage; v = v->parent) if (!now || !bn_within(now, v)) bn_set_hovered(v, FALSE);
-    BnView *old = over;
+    BnView *a = over, *b = now;
+    while (a && b && a != b) { if (a->depth >= b->depth) a = a->parent; else b = b->parent; }
+    for (BnView *v = over; v && v != bn_host.stage && !(b && v == a); v = v->parent) bn_set_hovered(v, FALSE);
     over = now;
-    /* From the outside in, as the pointer came. */
-    BnView *chain[64];
-    int n = 0;
-    for (BnView *v = now; v && v != bn_host.stage && n < 64; v = v->parent) if (!old || !v->hovered) chain[n++] = v;
-    while (n) bn_set_hovered(chain[--n], TRUE);
+    enter(now);
 }
-
-static BnView *bar_view;
-static int bar_across = -1;
 
 /* The scroll bar at a point, among the views around `v`. */
 static BnView *find_bar(BnView *v, float x, float y, BOOL *across) {
@@ -299,7 +377,7 @@ static void select_to(float x, float y) {
 }
 
 static BnView *hover_target(void) {
-    BnView *hit = inside ? bn_pick(last_x, last_y) : NULL;
+    BnView *hit = inside ? bn_pick(last_x, last_y, FALSE) : NULL;
     if (held.from && !(hit && bn_within(hit, held.from))) {
         /* A view that holds both stays hovered. */
         hit = NULL;
@@ -318,6 +396,8 @@ void bn_mouse_move(float x, float y) {
     last_y = y;
     inside = TRUE;
     set_over(hover_target());
+    /* One that came to want this below the pointer has yet to hear of it. */
+    for (BnView *v = over; v && v != bn_host.stage; v = v->parent) if (v->wants & BN_WANTS_HOVER && !v->hover_told) { enter(over); break; }
     note_bar();
     if (held.bar) drag_bar(x, y);
     else if (held.text) select_to(x, y);
@@ -364,17 +444,27 @@ static int count_clicks(float x, float y, int button) {
     return n;
 }
 
-/* A press beside the open overlays closes those above what was pressed and does nothing else. */
+/* A press closes the overlays in front of what it lands on, and does nothing else then. Those are told
+ * what was pressed: the core knows which overlays belong together. */
 BOOL bn_dismiss(BnView *hit) {
-    BnView *in = root_of(hit);
-    uint32_t layer = in ? in->layer : 0;
+    const BnView *in = hit ? root_of(hit) : NULL;
+    /* A press on a notice is not one beside what is open. */
+    if (in && in->layer > 0 && in->wants & BN_PASSIVE) return FALSE;
     BOOL any = FALSE;
-    for (BnView *v = bn_host.stage->last; v; v = v->prev) {
-        if (v == in || v->layer <= layer) continue;
-        push(BN_EV_DISMISS, v, 0, 0, 0, 0);
-        any = TRUE;
+    char on[24];
+    snprintf(on, sizeof on, "%llu", hit ? (unsigned long long)hit->id : 0ull);
+    for (BnView *v = bn_host.stage->last; v && v != in && v->layer > 0; v = v->prev) {
+        if (v->wants & BN_PASSIVE) continue;
+        BnEvent e = {.kind = BN_EV_DISMISS, .id = v->id, .a = 1, .text = on};
+        bn_push(e);
+        any |= !(v->wants & BN_PRESS_THROUGH);
     }
     return any;
+}
+
+void bn_by_pointer(void) {
+    by_key = by_tab = FALSE;
+    show_focus(FALSE);
 }
 
 static void start_bar(BnView *v, BOOL across, float x, float y) {
@@ -393,6 +483,28 @@ static void start_bar(BnView *v, BOOL across, float x, float y) {
     held.grip = at - from;
 }
 
+static const char *link_at(const BnView *v, BnPoint p) {
+    if (!v->para) return NULL;
+    BnBox in = bn_view_inside(v);
+    return bn_para_link(v->para, p.x - in.left, p.y - in.top);
+}
+
+/* A text with links in it is pressed at those only. */
+static BOOL can_press(const BnView *v) { return v->wants & BN_WANTS_PRESS && !v->edit && !v->control && !(v->para && bn_para_has_link(v->para, NULL)); }
+
+BOOL bn_press(BnView *v) {
+    if (!can_press(v) || !bn_enabled(v) || !bn_is_reached(v)) return FALSE;
+    push(BN_EV_PRESS, v, 1, 0, 0, 0);
+    return TRUE;
+}
+
+BOOL bn_press_link(BnView *v, const char *address) {
+    if (!v->para || !bn_enabled(v) || !bn_is_reached(v) || !bn_para_has_link(v->para, address)) return FALSE;
+    BnEvent e = {.kind = BN_EV_LINK, .id = v->id, .text = address};
+    bn_push(e);
+    return TRUE;
+}
+
 /* Lets the user move the window by this view, as by its title. */
 static void move_window(float x, float y, int clicks) {
     HWND w = bn_host.window;
@@ -409,10 +521,12 @@ void bn_mouse_down(int button, float x, float y) {
     last_x = x;
     last_y = y;
     inside = TRUE;
-    BnView *hit = bn_pick(x, y);
-    set_over(hit);
+    bn_by_pointer();
+    BnView *hit = bn_pick(x, y, TRUE);
+    set_over(bn_pick(x, y, FALSE));
     int clicks = count_clicks(x, y, button);
     if (bn_dismiss(hit)) return;
+    if (hit && !bn_enabled(hit)) return; /* and it is not meant for what is around it */
     if (button == 2) {
         for (BnView *v = hit; v && v != bn_host.stage; v = v->parent) {
             if (v->wants & BN_WANTS_CONTEXT) {
@@ -433,6 +547,7 @@ void bn_mouse_down(int button, float x, float y) {
     BOOL across = FALSE, focused = FALSE;
     BnView *bar = find_bar(hit, x, y, &across);
     if (bar) {
+        select_none();
         start_bar(bar, across, x, y);
         if (held.bar) { held.from = bar; SetCapture(w); bn_dirty(); }
         return;
@@ -445,7 +560,13 @@ void bn_mouse_down(int button, float x, float y) {
             bn_focus(v, BN_BY_POINTER);
         }
         BnPoint p = local(v, x, y);
-        if (v->edit) {
+        const char *link = link_at(v, p);
+        if (link) {
+            /* It opens where the pointer is let go, if that is still on it. */
+            held.from = held.linked = v;
+            held.link = bn_alloc(strlen(link) + 1);
+            strcpy(held.link, link);
+        } else if (v->edit) {
             held.from = held.edit = v;
             SetCapture(w);
             bn_edit_mouse(v, 0, p.x, p.y, clicks);
@@ -466,13 +587,13 @@ void bn_mouse_down(int button, float x, float y) {
         } else if (v->wants & BN_WINDOW_DRAG && !(v->wants & (BN_WANTS_PRESS | BN_WANTS_POINTER))) {
             move_window(x, y, clicks);
             return;
-        } else if (v->wants & (BN_WANTS_PRESS | BN_WANTS_POINTER)) {
+        } else if (v->wants & BN_WANTS_POINTER || can_press(v)) {
             held.from = v;
             if (v->wants & BN_WANTS_POINTER) {
                 held.drag = v;
                 push_pointer(v, 0, x, y, clicks);
             }
-            if (v->wants & BN_WANTS_PRESS) {
+            if (can_press(v)) {
                 held.press = v;
                 set_active(v, TRUE);
             }
@@ -483,10 +604,7 @@ void bn_mouse_down(int button, float x, float y) {
 
 /* Lets go of everything, so that losing the capture afterwards changes nothing. */
 static void let_go(void) {
-    int clicks = held.clicks;
-    memset(&held, 0, sizeof held);
-    held.clicks = clicks;
-    if (GetCapture() == bn_host.window) ReleaseCapture();
+    drop_held();
     set_over(hover_target());
     note_bar();
     bn_dirty();
@@ -498,13 +616,18 @@ void bn_mouse_up(int button, float x, float y) {
     last_y = y;
     BnView *press = held.press, *drag = held.drag;
     int clicks = held.clicks;
+    if (held.linked) {
+        BnPoint p = local(held.linked, x, y);
+        const char *link = is_inside(held.linked, p) ? link_at(held.linked, p) : NULL;
+        if (link && strcmp(link, held.link) == 0) bn_press_link(held.linked, link);
+    }
     if (held.edit) { BnPoint p = local(held.edit, x, y); bn_edit_mouse(held.edit, 2, p.x, p.y, clicks); }
     if (held.control) { BnPoint p = local(held.control, x, y); bn_control_mouse(held.control, 2, p.x, p.y); }
     let_go();
     if (drag) push_pointer(drag, 2, x, y, 1);
     if (press) {
         set_active(press, FALSE);
-        if (bn_enabled(press) && is_inside(press, local(press, x, y))) push(BN_EV_PRESS, press, clicks, 0, 0, bn_mods());
+        if (can_press(press) && bn_enabled(press) && is_inside(press, local(press, x, y))) push(BN_EV_PRESS, press, clicks, 0, 0, bn_mods());
     }
 }
 
@@ -529,6 +652,7 @@ BOOL bn_set_cursor(void) {
     if (!held.bar && !bar_view) {
         for (const BnView *v = held.from ? held.from : over; v && v != bn_host.stage && !c; v = v->parent) {
             c = v->look.cursor;
+            if (!c && link_at(v, local(v, last_x, last_y))) c = BN_CURSOR_POINTER;
             if (!c && (v->edit || (v->para && bn_para_selectable(v->para)))) c = BN_CURSOR_TEXT;
             if (!c && v->control) c = BN_CURSOR_DEFAULT;
         }
@@ -549,7 +673,7 @@ static BOOL can_scroll(const BnView *v, double dx, double dy) {
 void bn_wheel(float x, float y, double dx, double dy, BOOL precise) {
     static uint64_t latch;
     static LONG latched;
-    BnView *hit = bn_pick(x, y), *to = NULL;
+    BnView *hit = bn_pick(x, y, FALSE), *to = NULL;
     uint32_t mods = bn_mods();
     UINT lines = 3;
     SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
@@ -603,7 +727,7 @@ static BOOL wants_finger(BnView *v) {
 void bn_touch(int phase, float x, float y) {
     double now = bn_now();
     if (phase == 0) {
-        BnView *hit = bn_pick(x, y);
+        BnView *hit = bn_pick(x, y, FALSE);
         memset(&finger, 0, sizeof finger);
         finger.x = finger.from_x = x;
         finger.y = finger.from_y = y;
@@ -621,7 +745,7 @@ void bn_touch(int phase, float x, float y) {
     if (phase == 1) {
         if (finger.state == AS_MOUSE) { bn_mouse_move(x, y); return; }
         if (finger.state == WAITING && hypotf(x - finger.from_x, y - finger.from_y) >= SLOP) {
-            BnView *hit = bn_pick(finger.from_x, finger.from_y), *pan = pannable(hit, finger.from_x - x, finger.from_y - y);
+            BnView *hit = bn_pick(finger.from_x, finger.from_y, FALSE), *pan = pannable(hit, finger.from_x - x, finger.from_y - y);
             if (pan) {
                 finger.state = PANNING;
                 finger.pan = pan->id;
@@ -713,10 +837,51 @@ static const char *key_name(UINT vk, LPARAM info, uint32_t *mods, char buf[8]) {
     }
     /* A letter that waits in a dead key comes first; the key itself is the last one. */
     int from = n > 1 && !IS_SURROGATE_PAIR(w[n - 2], w[n - 1]) ? n - 1 : max(n - 2, 0);
+    if (w[from] >= 0x370 && *mods & (BN_CTRL | BN_ALT | BN_SUPER)) {
+        /* On a Greek or Russian keyboard, Ctrl and the key with C on it is still Ctrl+C. */
+        static const struct { uint8_t vk; char is; } marks[] = {{VK_OEM_1, ';'}, {VK_OEM_PLUS, '='}, {VK_OEM_COMMA, ','}, {VK_OEM_MINUS, '-'},
+            {VK_OEM_PERIOD, '.'}, {VK_OEM_2, '/'}, {VK_OEM_3, '`'}, {VK_OEM_4, '['}, {VK_OEM_5, '\\'}, {VK_OEM_6, ']'}, {VK_OEM_7, '\''}};
+        char is = (char)(vk >= '0' && vk <= '9' ? vk : vk >= 'A' && vk <= 'Z' ? vk - 'A' + 'a' : 0);
+        for (size_t i = 0; i < ARRAYSIZE(marks); i++) if (marks[i].vk == vk) is = marks[i].is;
+        if (is) { buf[0] = is; buf[1] = 0; return buf; }
+    }
     n = WideCharToMultiByte(CP_UTF8, 0, w + from, n - from, buf, 7, NULL, NULL);
     buf[max(n, 0)] = 0;
     return n > 0 ? buf : NULL;
 }
+
+#if BN_WIRE_VERSION >= 3
+/* The place of a key on the keyboard, as the web names it, by the number the keyboard sends for it. */
+static const char *place_name(UINT vk, LPARAM info) {
+    static const char *const names[] = {
+        [0x01] = "Escape", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9", "Digit0", "Minus", "Equal", "Backspace",
+        "Tab", "KeyQ", "KeyW", "KeyE", "KeyR", "KeyT", "KeyY", "KeyU", "KeyI", "KeyO", "KeyP", "BracketLeft", "BracketRight", "Enter",
+        "ControlLeft", "KeyA", "KeyS", "KeyD", "KeyF", "KeyG", "KeyH", "KeyJ", "KeyK", "KeyL", "Semicolon", "Quote", "Backquote",
+        "ShiftLeft", "Backslash", "KeyZ", "KeyX", "KeyC", "KeyV", "KeyB", "KeyN", "KeyM", "Comma", "Period", "Slash", "ShiftRight",
+        "NumpadMultiply", "AltLeft", "Space", "CapsLock", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "Pause", "ScrollLock",
+        "Numpad7", "Numpad8", "Numpad9", "NumpadSubtract", "Numpad4", "Numpad5", "Numpad6", "NumpadAdd", "Numpad1", "Numpad2", "Numpad3", "Numpad0", "NumpadDecimal",
+        "PrintScreen", [0x56] = "IntlBackslash", "F11", "F12", [0x64] = "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23",
+        [0x70] = "KanaMode", [0x73] = "IntlRo", [0x76] = "F24", [0x79] = "Convert", [0x7b] = "NonConvert", [0x7d] = "IntlYen"};
+    /* The keys that later keyboards added beside the old ones. */
+    static const char *const added[] = {
+        [0x1c] = "NumpadEnter", "ControlRight", [0x35] = "NumpadDivide", [0x37] = "PrintScreen", "AltRight", [0x45] = "NumLock", "Pause", "Home", "ArrowUp", "PageUp",
+        [0x4b] = "ArrowLeft", [0x4d] = "ArrowRight", [0x4f] = "End", "ArrowDown", "PageDown", "Insert", "Delete", [0x5b] = "MetaLeft", "MetaRight", "ContextMenu"};
+    UINT scan = (UINT)(info >> 16) & 0xff;
+    /* Programs that press keys often leave it out. */
+    if (!scan && vk) scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    const char *name = info & 0x1000000 ? (scan < ARRAYSIZE(added) ? added[scan] : NULL) : scan < ARRAYSIZE(names) ? names[scan] : NULL;
+    return name ? name : "";
+}
+
+/* What a key types without modifiers, or nothing. */
+static void base_text(UINT vk, LPARAM info, char buf[8]) {
+    static const BYTE state[256] = {[VK_NUMLOCK] = 1};
+    WCHAR w[8];
+    int n = vk ? ToUnicodeEx(vk, (UINT)(info >> 16) & 0xff, state, w, 8, 4, GetKeyboardLayout(0)) : 0;
+    n = n > 0 && w[0] >= 0x20 && w[0] != 0x7f ? WideCharToMultiByte(CP_UTF8, 0, w, min(n, 2), buf, 7, NULL, NULL) : 0;
+    buf[max(n, 0)] = 0;
+}
+#endif
 
 static size_t letters(const char *s) {
     size_t n = 0;
@@ -724,26 +889,98 @@ static size_t letters(const char *s) {
     return n;
 }
 
-BOOL bn_send_key(const char *name, uint32_t mods, BOOL down, BOOL repeat) {
+static BOOL is_modifier(const char *name) {
+    return strcmp(name, "Shift") == 0 || strcmp(name, "Control") == 0 || strcmp(name, "Alt") == 0 || strcmp(name, "Meta") == 0 || strcmp(name, "CapsLock") == 0;
+}
+
+static BOOL is_plain_tab(const char *name, uint32_t mods) { return strcmp(name, "Tab") == 0 && !(mods & ~(uint32_t)BN_SHIFT); }
+
+static void note_key(const char *name, uint32_t mods) {
+    if (is_modifier(name)) return;
+    by_key = TRUE;
+    by_tab = is_plain_tab(name, mods);
+}
+
+/* The menu key opens the menu of the nearest view that has one, at its lower corner. */
+static BOOL open_context(void) {
     BnView *v = bn_host.focus;
+    while (v && v != bn_host.stage && !(v->wants & BN_WANTS_CONTEXT)) v = v->parent;
+    if (!v || v == bn_host.stage) return FALSE;
+    push(BN_EV_CONTEXT, v, bn_host.rtl ? v->frame.w : 0, v->frame.h, 0, 0);
+    return TRUE;
+}
+
+/* Sends a key to the app, or what it stands for. `vk` and `info` are as Windows has them, or 0. Returns
+ * whether it stood for something. */
+static BOOL send_key(UINT vk, LPARAM info, const char *name, uint32_t mods, BOOL down, BOOL repeat) {
+    BnView *v = bn_host.focus;
+    BOOL enter_key = strcmp(name, "Enter") == 0, space_key = strcmp(name, " ") == 0;
+    if (!down && space_key && space) {
+        BnView *was = space;
+        space = NULL;
+        set_active(was, FALSE);
+        bn_press(was);
+        return TRUE;
+    }
     if (down && !mods && strcmp(name, "Escape") == 0 && top_overlay()) {
         push(BN_EV_DISMISS, top_overlay(), 0, 0, 0, 0);
         return TRUE;
     }
-    BOOL press = strcmp(name, "Enter") == 0 || strcmp(name, " ") == 0;
-    if (v && !v->edit && !v->control && v->wants & BN_WANTS_PRESS && bn_enabled(v) && !mods && press) {
-        if (down && !repeat) push(BN_EV_PRESS, v, 1, 0, 0, 0);
+    if ((enter_key || space_key) && !(mods & ~(uint32_t)BN_SHIFT) && v && !v->edit && !v->control && v->wants & BN_WANTS_PRESS && !(v->wants & BN_WANTS_KEYS)) {
+        if (!down || repeat) return TRUE;
+        if (enter_key) { bn_press(v); return TRUE; }
+        /* The space bar holds it down, like the pointer. */
+        space = v;
+        set_active(v, TRUE);
         return TRUE;
     }
-    if (down && v && v->wants & BN_WANTS_CONTEXT && (strcmp(name, "ContextMenu") == 0 || (strcmp(name, "F10") == 0 && mods == BN_SHIFT))) {
-        push(BN_EV_CONTEXT, v, v->frame.w / 2, v->frame.h / 2, 0, 0);
-        return TRUE;
-    }
+    if (down && (strcmp(name, "ContextMenu") == 0 || (strcmp(name, "F10") == 0 && mods == BN_SHIFT)) && open_context()) return TRUE;
     BOOL types = !(mods & ~(uint32_t)BN_SHIFT) && letters(name) == 1;
-    char text[32];
-    snprintf(text, sizeof text, "%s\x1f%s", name, types ? name : "");
+    char text[64];
+#if BN_WIRE_VERSION >= 3
+    char base[8];
+    base_text(vk, info, base);
+    snprintf(text, sizeof text, "%.12s\x1f%.12s\x1f%s\x1f%s", name, types ? name : "", place_name(vk, info), base);
+#else
+    (void)vk; (void)info;
+    snprintf(text, sizeof text, "%.12s\x1f%.12s", name, types ? name : "");
+#endif
     BnEvent e = {.kind = BN_EV_KEY, .id = v ? v->id : 1, .a = down, .b = repeat, .mods = mods, .text = text};
     bn_push(e);
+    return FALSE;
+}
+
+void bn_type_key(const char *name, uint32_t mods) {
+    note_key(name, mods);
+    send_key(0, 0, name, mods, TRUE, FALSE);
+    send_key(0, 0, name, mods, FALSE, FALSE);
+}
+
+void bn_step(BnView *v, BOOL up) {
+    BnEvent e = {.kind = BN_EV_KEY, .id = v->id, .a = 1, .text = up ? "ArrowUp\x1f" : "ArrowDown\x1f"};
+    bn_push(e);
+}
+
+/* Scrolls by a key that nobody else had a use for: what is under the pointer, or in the middle of the
+ * window. */
+static BOOL scroll_by_key(UINT vk, uint32_t mods) {
+    BOOL edge = vk == VK_HOME || vk == VK_END;
+    /* Whether a view that asked for keys had a use for it is not known here. */
+    for (const BnView *v = bn_host.focus; v; v = v->parent) if (v->wants & BN_WANTS_KEYS) return FALSE;
+    if (mods & (BN_ALT | BN_SUPER) || (mods & BN_CTRL && !edge) || (mods & BN_SHIFT && vk != VK_SPACE) || (bn_host.focus && bn_host.focus->edit)) return FALSE;
+    double dx = vk == VK_LEFT ? -1 : vk == VK_RIGHT ? 1 : 0, dy = 0;
+    if (vk == VK_UP || vk == VK_PRIOR || vk == VK_HOME) dy = -1;
+    if (vk == VK_DOWN || vk == VK_NEXT || vk == VK_END) dy = 1;
+    if (vk == VK_SPACE) dy = mods & BN_SHIFT ? -1 : 1;
+    if (dx == 0 && dy == 0) return FALSE;
+    for (BnView *v = bn_pick(inside ? last_x : bn_host.width / 2, inside ? last_y : bn_host.height / 2, FALSE); v && v != bn_host.stage; v = v->parent) {
+        if (v->kind != BN_KIND_SCROLL || !can_scroll(v, dx, dy)) continue;
+        BnRect f = bn_view_frame(v);
+        BOOL arrow = vk >= VK_LEFT && vk <= VK_DOWN;
+        double x = v->gliding ? v->glide.x : v->at_x, y = v->gliding ? v->glide.y : v->at_y, by = edge ? 1e9 : arrow ? 48 : f.h * 0.9;
+        bn_scroll_to(v, x + dx * by, y + dy * by, 120);
+        return TRUE;
+    }
     return FALSE;
 }
 
@@ -758,28 +995,35 @@ BOOL bn_key(UINT msg, WPARAM key, LPARAM info) {
     UINT vk = (UINT)key;
     BOOL down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN, repeat = down && info & 0x40000000;
     if (vk == VK_PROCESSKEY || vk == VK_PACKET) return FALSE; /* an input method has it */
+    static BYTE typed[256]; /* the keys that are down and came as text */
+    if (!down && typed[vk & 255]) { typed[vk & 255] = FALSE; return TRUE; }
     uint32_t mods = bn_mods();
     char buf[8];
     const char *name = key_name(vk, info, &mods, buf);
     BnView *v = bn_host.focus;
+    if (name && down) {
+        note_key(name, mods);
+        /* A shortcut such as Ctrl+C says nothing about how the user gets around. */
+        if (!is_modifier(name) && !(mods & ~(uint32_t)BN_SHIFT)) show_focus(TRUE);
+    }
     if (v && v->edit && down) {
         if (bn_edit_key(v, vk, mods)) { drop_chars(); return TRUE; }
         /* What the field gets to write comes as WM_CHAR. */
         if (name && letters(name) == 1 && !(mods & ~(uint32_t)BN_SHIFT) && !bn_edit_readonly(v)) return TRUE;
     }
     if (!name) return FALSE;
-    /* Such a key often makes the app move the focus, which then has to be seen. */
-    BOOL moves = vk >= VK_PRIOR && vk <= VK_DOWN; /* the pages, End, Home and the arrows */
-    if (down && moves && !(mods & ~(uint32_t)BN_SHIFT) && !(v && v->edit)) show_focus(TRUE);
+    /* So does what is typed into a view that takes text. */
+    if (down && bn_is_typing() && letters(name) == 1 && !(mods & ~(uint32_t)BN_SHIFT)) { typed[vk & 255] = TRUE; return TRUE; }
     if (v && v->control && bn_control_key(v, vk, mods, down, repeat)) {
         if (down) drop_chars();
         return FALSE;
     }
     if (down && !(v && v->edit) && text_key(vk, mods)) { drop_chars(); return TRUE; }
-    BOOL used = bn_send_key(name, mods, down, repeat);
-    if (down && !used && vk == VK_TAB && !(mods & (BN_CTRL | BN_ALT))) {
-        move_focus(mods & BN_SHIFT);
-        used = TRUE;
+    BOOL used = send_key(vk, info, name, mods, down, repeat);
+    if (down && !used && !BN_CORE_HAS_KEYS) {
+        /* An older core leaves these to the host, except for Tab in what is modal. */
+        if (is_plain_tab(name, mods) && !bn_modal()) { move_focus(mods & BN_SHIFT); used = TRUE; }
+        else if (scroll_by_key(vk, mods)) used = TRUE;
     }
     if (down) drop_chars();
     /* Windows still needs the keys that it uses itself, such as Alt+F4. */

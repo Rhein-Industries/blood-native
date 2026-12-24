@@ -131,6 +131,11 @@ void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad) {
 
 /* ---- content ---- */
 
+void bn_tell_loaded(const BnView *v) {
+    BnEvent e = {.kind = BN_EV_LOADED, .id = v->id, .a = bn_picture_good(v->picture)};
+    bn_push(e);
+}
+
 void bn_view_set_content(BnView *v, const uint8_t *bytes, size_t len) {
     uint8_t *copy = bn_alloc(len + 1);
     if (len) memcpy(copy, bytes, len);
@@ -148,6 +153,7 @@ void bn_view_set_content(BnView *v, const uint8_t *bytes, size_t len) {
     } else if (v->kind == BN_KIND_IMAGE) {
         BnPicture *old = v->picture;
         v->picture = bn_picture(bn_image(&in).uri);
+        if (v->picture != old && v->wants & BN_WANTS_LOAD) bn_tell_loaded(v);
         bn_picture_free(old);
     } else if (v->kind == BN_KIND_INPUT) {
         bn_edit_set(v, &in);
@@ -213,7 +219,7 @@ BOOL bn_to_view(const BnView *v, float x, float y, BnPoint *out) {
 
 static BOOL clips(const BnView *v) { return v->look.clip || v->kind == BN_KIND_SCROLL; }
 
-static BnRound outline_of(const BnLook *l, BnRect f, float grow) { return bn_round(l->radius, f.w, f.h, grow); }
+static BnRound outline_of(const BnLook *l, BnRect f, float grow) { return bn_round(l->radius, bn_snap(f.w), bn_snap(f.h), grow); }
 
 static BOOL in_round(const BnRound *r, float x, float y) {
     if (x < r->box.left || y < r->box.top || x >= r->box.right || y >= r->box.bottom) return FALSE;
@@ -228,28 +234,29 @@ static BOOL in_round(const BnRound *r, float x, float y) {
 }
 
 /* What is under a point given in the space of the view's parent. */
-static BnView *pick(BnView *v, BnPoint at) {
+static BnView *pick(BnView *v, BnPoint at, BOOL disabled) {
     BnMatrix back;
-    if (v->look.hidden || v->look.inert || v->wants & BN_DISABLED || !bn_invert(to_parent(v), &back)) return NULL;
+    if (v->look.hidden || v->look.inert || v->wants & BN_NO_POINTER || (v->wants & BN_DISABLED && !disabled) || !bn_invert(to_parent(v), &back)) return NULL;
     BnPoint p = bn_apply_to(back, at.x, at.y);
     BnRect f = bn_view_frame(v);
     BnRound shape = outline_of(&v->look, f, 0);
     BnRound inner = bn_round_in(shape, v->look.border);
     if (!clips(v) || in_round(&inner, p.x, p.y)) {
         for (BnView *c = v->last; c; c = c->prev) {
-            BnView *hit = pick(c, p);
+            BnView *hit = pick(c, p, disabled);
             if (hit) return hit;
         }
     }
     return p.x >= 0 && p.y >= 0 && p.x < f.w && p.y < f.h ? v : NULL;
 }
 
-BnView *bn_pick(float x, float y) {
+BnView *bn_pick(float x, float y, BOOL disabled) {
     BnPoint p = {x, y};
     if (!bn_host.stage) return NULL;
     for (BnView *c = bn_host.stage->last; c; c = c->prev) {
-        BnView *hit = pick(c, p);
+        BnView *hit = pick(c, p, disabled);
         if (hit) return hit;
+        if (c->layer > 0 && c->wants & BN_MODAL) return NULL; /* nothing behind it is in reach */
     }
     return NULL;
 }
@@ -394,13 +401,18 @@ static void broken_side(const BnRound *mid, int side, float width, uint32_t colo
     for (int i = 0; i <= STEPS; i++) way[n++] = on_curve(p, &z, (float)i / STEPS);
     float len = 0;
     for (int i = 1; i < n; i++) len += hypotf(way[i].x - way[i - 1].x, way[i].y - way[i - 1].y);
-    if (len <= 0) return;
+    if (!(len > 0)) return;
     /* The pattern is stretched a little so that it comes out even at the corners. */
-    float unit = dots ? 2 * width : 6 * width, count = max(roundf(len / unit), 1), step = len / count, on = dots ? 0 : step / 2, first = dots ? step / 2 : step / 4;
+    float unit = max(dots ? 2 * width : 6 * width, 0.25f), count = min(max(roundf(len / unit), 1), 1e6f), step = len / count, on = dots ? 0 : step / 2, first = dots ? step / 2 : step / 4;
     BnSink *s;
     BnGeometry *g = bn_path(&s);
     if (!g) return;
     if (dots) s->v->SetFillMode(s, BN_FILL_WINDING);
+    /* Only what shows, or a very long side would take a very long time. */
+    BnMatrix back;
+    BnBox seen = {-1e9f, -1e9f, 1e9f, 1e9f};
+    if (bn_invert(bn_gfx.world, &back)) seen = bn_box_of(back, bn_gfx.clip);
+    float past = width + step;
     int k = 1;
     float gone = 0; /* the length of the way before way[k - 1] */
     for (int i = 0; i < (int)count && k < n; i++) {
@@ -411,6 +423,7 @@ static void broken_side(const BnRound *mid, int side, float width, uint32_t colo
             if (!open && from <= gone + piece && piece > 0) {
                 float t = (from - gone) / piece;
                 BnPoint q = {way[k - 1].x + (way[k].x - way[k - 1].x) * t, way[k - 1].y + (way[k].y - way[k - 1].y) * t};
+                if (q.x < seen.left - past || q.y < seen.top - past || q.x > seen.right + past || q.y > seen.bottom + past) break;
                 if (dots) {
                     float r = width / 2;
                     BnRound dot = {{q.x - r, q.y - r, q.x + r, q.y + r}, {r, r, r, r}, {r, r, r, r}};
@@ -443,6 +456,13 @@ static void broken_side(const BnRound *mid, int side, float width, uint32_t colo
 }
 
 static void draw_border(BnRound outer, uint8_t style, BnSides by, const uint32_t color[4]) {
+    /* What is far thinner than a pixel does not show, and two edges that nearly are the same take
+     * Direct2D very long to tell apart. */
+    float most = 64 * max(hypotf(bn_gfx.world.a, bn_gfx.world.b), hypotf(bn_gfx.world.c, bn_gfx.world.d));
+    if (by.top * most < 1) by.top = 0;
+    if (by.right * most < 1) by.right = 0;
+    if (by.bottom * most < 1) by.bottom = 0;
+    if (by.left * most < 1) by.left = 0;
     float w[4] = {by.top, by.right, by.bottom, by.left};
     if (style == BN_LINE_NONE || (w[0] <= 0 && w[1] <= 0 && w[2] <= 0 && w[3] <= 0)) return;
     BnRound inner = bn_round_in(outer, by);
@@ -579,10 +599,13 @@ static void paint(BnView *v, BnMatrix around) {
 
     BnGroup *whole = NULL;
     BnBox all = {0, 0, 0, 0};
+    float opacity = bn_gfx.opacity;
     if (l.opacity < 1 || l.blur > 0) {
         all = reach(v);
+        if (!bn_shows(all)) { bn_set_world(was); return; }
         whole = bn_group_begin(all);
-        if (!whole) { bn_set_world(was); return; }
+        /* With too many inside of each other, each part of it is faded by itself. */
+        if (!whole) bn_gfx.opacity *= l.opacity;
         m = bn_gfx.world;
         bn_control_apart(1);
     }
@@ -622,9 +645,10 @@ static void paint(BnView *v, BnMatrix around) {
             if (inside_shown) bn_set_clip(c);
         } else {
             mask = bn_round_shape(&inner, NULL);
-            cut = mask ? bn_group_begin(inner.box) : NULL;
-            inside_shown = cut != NULL;
+            inside_shown = bn_shows(inner.box);
+            cut = mask && inside_shown ? bn_group_begin(inner.box) : NULL;
             if (!cut) BN_FREE(mask);
+            if (!cut && inside_shown) bn_set_clip(bn_overlap(own_clip, bn_box_of(m, inner.box)));
         }
     }
     if (inside_shown) {
@@ -664,28 +688,28 @@ static void paint(BnView *v, BnMatrix around) {
         uint32_t c[4] = {l.outline_color, l.outline_color, l.outline_color, l.outline_color};
         draw_border(r, l.outline_style, by, c);
     }
-    if (whole) {
-        bn_group_end(whole, l.opacity, NULL, l.blur);
-        bn_control_apart(-1);
-    }
+    if (whole) bn_group_end(whole, l.opacity, NULL, l.blur);
+    if (l.opacity < 1 || l.blur > 0) bn_control_apart(-1);
+    bn_gfx.opacity = opacity;
     bn_set_world(was);
 }
 
-void bn_paint(void) {
+BOOL bn_paint(void) {
     BnMatrix unit = {1, 0, 0, 1, 0, 0};
-    if (!bn_host.stage) return;
+    if (!bn_host.stage) return TRUE;
     /* What covers a control is known only after everything is drawn, so a change of that is drawn
      * again. */
     for (int turn = 0; turn < 3; turn++) {
-        if (!bn_gfx_begin(bn_host.window, bn_host.width, bn_host.height, bn_host.scale, bn_ground())) return;
+        if (!bn_gfx_begin(bn_host.window, bn_host.width, bn_host.height, bn_host.scale, bn_ground())) return FALSE;
         picture_no++;
         bn_controls_begin();
         for (BnView *c = bn_host.stage->first; c; c = c->next) paint(c, unit);
         BOOL again = bn_controls_settle() && turn < 2;
-        bn_gfx_end(!again);
+        if (!bn_gfx_end(!again)) return FALSE;
         if (!again) break;
     }
     bn_controls_place();
+    return TRUE;
 }
 
 UINT32 bn_picture_no(void) { return picture_no; }

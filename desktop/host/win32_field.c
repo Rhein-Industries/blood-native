@@ -37,6 +37,7 @@ struct BnEdit {
     BnFontInfo font;
     uint32_t ink;
     int tail;        /* characters after the text that are the services' own */
+    int sel_from, sel_to; /* what is selected, as last told or set */
 
     int caret_x, caret_y, caret_w, caret_h;
     BOOL caret_on, lit;
@@ -258,8 +259,12 @@ static WCHAR *text_of(BnEdit *e, int *len) {
     return t;
 }
 
+/* Whether the lines stand at the right side: where text ends, or where it starts if the system's
+ * language runs from right to left. */
+static BOOL ends_right(const BnEdit *e) { return e->field.align != BN_ALIGN_CENTER && (e->field.align == BN_ALIGN_END) != bn_host.rtl; }
+
 /* Lines that end with `end`, or without lines, a space for each break. Changes the text in place. */
-static void set_breaks(WCHAR *t, WCHAR end) {
+void bn_set_breaks(WCHAR *t, WCHAR end) {
     WCHAR *to = t;
     for (const WCHAR *p = t; *p; p++) {
         if (*p == L'\r' && p[1] == L'\n') p++;
@@ -326,6 +331,8 @@ static BnEdit *make_edit(BnView *view, const BnField *f) {
     e->hint = bn_wide("", 0);
     e->letters.cbSize = sizeof e->letters;
     e->lines.cbSize = sizeof e->lines;
+    /* Wide until it has a place, or each letter that is put in would get a line of its own. */
+    SetRect(&e->client, 0, 0, 4096, 256);
     if (!load(e)) return e;
     if (e->direct) e->bits |= BN_TX_D2D;
     e->services->v->OnTxInPlaceActivate(e->services, &e->client);
@@ -414,7 +421,7 @@ static void dress(BnEdit *e, float scale) {
     memset(p, 0, sizeof *p);
     p->cbSize = sizeof *p;
     p->dwMask = PFM_ALIGNMENT | PFM_LINESPACING;
-    p->wAlignment = e->field.align == BN_ALIGN_CENTER ? PFA_CENTER : e->field.align == BN_ALIGN_END ? PFA_RIGHT : PFA_LEFT;
+    p->wAlignment = e->field.align == BN_ALIGN_CENTER ? PFA_CENTER : ends_right(e) ? PFA_RIGHT : PFA_LEFT;
     p->bLineSpacingRule = 4; /* exactly this high, whatever fonts a line has */
     p->dyLineSpacing = (LONG)lround(pitch(&f, scale) * twips);
 
@@ -550,7 +557,8 @@ static void fit(BnEdit *e, BnBox inside) {
     int w = max((int)lroundf((inside.right - inside.left) * s), 1), h = max((int)lroundf((inside.bottom - inside.top) * s), 1);
     int line = pitch(&e->font, s), top = baseline_of(e) - first_baseline(e);
     RECT r;
-    if (e->field.multiline) SetRect(&r, 0, top, w, max(h, top + line));
+    /* Not narrower than a letter: a line for each of them takes long to lay out, and nobody sees it. */
+    if (e->field.multiline) SetRect(&r, 0, top, max(w, line), max(h, top + line));
     else SetRect(&r, 0, top + (h - line) / 2, w, top + (h - line) / 2 + line + max(line / 2, 2)); /* room for what hangs below the line */
     set_client(e, r);
 }
@@ -564,8 +572,10 @@ static void draw_hint(BnEdit *e, float w, float h) {
     BnLayout *l = bn_line_layout(&t, e->hint, len, many ? w : 0, &size);
     if (!l) return;
     float x = 0;
-    if (many) l->v->SetTextAlignment(l, e->field.align == BN_ALIGN_CENTER ? 2u : e->field.align == BN_ALIGN_END ? 1u : 0u);
-    else if (e->field.align != BN_ALIGN_START) x = max((w - size.w) / (e->field.align == BN_ALIGN_CENTER ? 2 : 1), 0);
+    BOOL center = e->field.align == BN_ALIGN_CENTER;
+    /* To the side where the text will be, whichever way the hint itself runs. */
+    if (many) l->v->SetTextAlignment(l, center ? BN_TEXT_CENTER : ends_right(e) != bn_runs_left(e->hint, len) ? BN_TEXT_TRAILING : BN_TEXT_LEADING);
+    else if (center || ends_right(e)) x = max((w - size.w) / (center ? 2 : 1), 0);
     uint32_t color = e->field.hint_color ? e->field.hint_color : (e->ink & 0xffffff00) | (e->ink & 0xff) / 2;
     /* Where the text will stand, on the same pixels. */
     int above = many ? 0 : ((int)lroundf(h * e->scale) - pitch(&e->font, e->scale)) / 2;
@@ -643,7 +653,7 @@ void bn_edit_draw(BnView *v, BnBox in) {
             if (g || fade >= 1) draw_text(e, part);
             if (g) bn_group_end(g, fade, NULL, 0);
         }
-        if (e->services && v->focused && e->lit && e->caret_on && !e->field.read_only) {
+        if (e->services && e->focused && e->lit && e->caret_on && !e->field.read_only) {
             BnMatrix m = bn_gfx.world;
             float wide = (float)max(e->caret_w, (int)lroundf(s)), x = min(max((float)e->caret_x, 0), max(w * s - wide, 0)), y = (float)e->caret_y;
             /* On whole pixels, so that it stays sharp. */
@@ -682,12 +692,33 @@ static int characters(const WCHAR *t, int n) {
     return c;
 }
 
+static double bytes_before(const WCHAR *t, int at) {
+    size_t bytes = 0;
+    /* Both halves of a pair have two of its four bytes. */
+    for (int i = 0; i < at && t[i]; i++) bytes += t[i] < 0x80 ? 1 : t[i] < 0x800 || (t[i] & 0xf800) == 0xd800 ? 2 : 3;
+    return (double)bytes;
+}
+
+/* Notes what is selected in the text by now, and tells the app of it if the user has selected it. */
+static void note_selection(BnEdit *e, BOOL users) {
+    int from, to, len = (int)wcslen(e->text);
+    selection(e, &from, &to);
+    from = min(max(from, 0), len);
+    to = min(max(to, from), len);
+    if (from == e->sel_from && to == e->sel_to) return;
+    e->sel_from = from;
+    e->sel_to = to;
+    if (!users || !e->view || !(e->view->wants & BN_WANTS_SELECT)) return;
+    BnEvent ev = {.kind = BN_EV_SELECT, .id = e->view->id, .a = bytes_before(e->text, from), .b = bytes_before(e->text, to)};
+    bn_push(ev);
+}
+
 /* Puts the app's text in. The cursor stays where it was as far as the text goes. */
 static void put(BnEdit *e, const WCHAR *text) {
     WCHAR *t = _wcsdup(text), *own = _wcsdup(text);
     int from, to;
     if (!t || !own) abort();
-    set_breaks(t, L'\r');
+    bn_set_breaks(t, L'\r');
     int len = (int)wcslen(t);
     BOOL was = e->busy;
     e->busy = TRUE;
@@ -700,6 +731,7 @@ static void put(BnEdit *e, const WCHAR *text) {
     free(t);
     free(e->text);
     e->text = own;
+    note_selection(e, FALSE);
     bn_dirty();
 }
 
@@ -725,6 +757,12 @@ static WCHAR *shorten(BnEdit *e, WCHAR *t, int *len) {
 static void settle(BnEdit *e) {
     bn_access_changed();
     if (!e->noted || !e->view) return;
+    if (bn_host.applying) {
+        /* Done by a change of the app's, such as a focus that moved on while something was composed. The
+         * app hears of it afterwards. */
+        if (!e->later) e->later = start_timer(e, SETTLE, 0);
+        return;
+    }
     e->noted = FALSE;
     int len;
     WCHAR *t = text_of(e, &len);
@@ -748,9 +786,11 @@ static void settle(BnEdit *e) {
         BnEvent ev = {.kind = BN_EV_TEXT, .id = e->view->id, .text = utf8};
         bn_push(ev);
         free(utf8);
+        note_selection(e, TRUE);
         return;
     }
     free(t);
+    note_selection(e, TRUE);
     if (e->waiting) {
         WCHAR *w = e->waiting;
         e->waiting = NULL;
@@ -759,11 +799,22 @@ static void settle(BnEdit *e) {
     }
 }
 
+/* Whether the user has written something that the app has not answered yet. */
+static BOOL is_ahead(BnEdit *e) {
+    if (bn_is_waiting(e->view, BN_EV_TEXT)) return TRUE;
+    if (!e->noted || composing(e)) return FALSE;
+    int len;
+    WCHAR *t = text_of(e, &len);
+    BOOL ahead = wcscmp(t, e->text) != 0;
+    free(t);
+    return ahead;
+}
+
 /* Puts text in for the selection, as much of it as there is room for. The user can undo it. */
 static void insert(BnEdit *e, const WCHAR *text) {
     WCHAR *t = _wcsdup(text);
     if (!t) abort();
-    set_breaks(t, e->field.multiline ? L'\r' : L' ');
+    bn_set_breaks(t, e->field.multiline ? L'\r' : L' ');
     int len, from, to;
     if (e->field.max_len) {
         WCHAR *now = raw_text(e, &len);
@@ -784,6 +835,7 @@ static void insert(BnEdit *e, const WCHAR *text) {
 
 void bn_edit_set(BnView *v, BnIn *in) {
     BnField f = bn_field(in);
+    if (in->bad) return;
     BnEdit *e = v->edit;
     BOOL again = e && e->field.multiline != f.multiline, had_focus = again && e->focused;
     if (again) {
@@ -818,10 +870,15 @@ void bn_edit_set(BnView *v, BnIn *in) {
     }
     if (!aligned) e->scale = 0;
     dress(e, bn_host.scale);
+    if (v->frame.w > 0 && v->frame.h > 0) fit(e, bn_view_inside(v));
     WCHAR *text = bn_wide(f.text.p, f.text.len);
-    set_breaks(text, L'\n');
-    if (wcscmp(text, e->text) == 0) {
+    bn_set_breaks(text, L'\n');
+    if (is_ahead(e)) {
         free(text);
+    } else if (wcscmp(text, e->text) == 0) {
+        free(text);
+        free(e->waiting);
+        e->waiting = NULL;
     } else if (composing(e)) {
         /* Changing the text now would take away what is being written. */
         free(e->waiting);
@@ -855,7 +912,7 @@ void bn_edit_measure(BnIn *in, double width, double *w, double *h, double *basel
         RECT r = {0, 0, (LONG)min(max(lround((width >= 0 ? min(width, 1e5) : 160) * s), 1), 0x7fff), 10 * line};
         set_client(ruler, r);
         WCHAR *t = bn_wide(f.text.p, f.text.len);
-        set_breaks(t, L'\r');
+        bn_set_breaks(t, L'\r');
         if (ruler->services) {
             ruler->services->v->TxSetText(ruler->services, t);
             lines = max((int)send(ruler, EM_GETLINECOUNT, 0, 0), 1);
@@ -919,17 +976,7 @@ static BOOL copy(BnEdit *e) {
 }
 
 static void paste(BnEdit *e) {
-    if (!OpenClipboard(bn_host.window)) return;
-    HANDLE data = GetClipboardData(CF_UNICODETEXT);
-    const WCHAR *t = data ? GlobalLock(data) : NULL;
-    WCHAR *own = NULL;
-    if (t) {
-        size_t n = wcsnlen(t, GlobalSize(data) / sizeof *t);
-        own = bn_alloc((n + 1) * sizeof *own);
-        memcpy(own, t, n * sizeof *own);
-        GlobalUnlock(data);
-    }
-    CloseClipboard();
+    WCHAR *own = bn_clipboard();
     if (own && *own) insert(e, own);
     free(own);
 }
@@ -1174,8 +1221,16 @@ void bn_edit_select(BnView *v, size_t from, size_t to) {
     set_selection(e, ends[0] < 0 ? len : ends[0], ends[1] < 0 ? len : ends[1]);
     send(e, EM_SCROLLCARET, 0, 0);
     e->busy = was;
+    if (!e->noted) note_selection(e, FALSE);
     wake(e);
     redraw(e);
+}
+
+void bn_edit_compose(BnView *v, BOOL on) {
+    v->edit->composing = on;
+    if (on) return;
+    v->edit->noted = TRUE;
+    settle(v->edit);
 }
 
 char *bn_edit_text(BnView *v, size_t *cursor) {

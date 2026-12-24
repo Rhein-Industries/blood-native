@@ -28,8 +28,16 @@ static BOOL has_family(const WCHAR *name) {
     return fonts && SUCCEEDED(fonts->v->FindFamilyName(fonts, name, &at, &there)) && there;
 }
 
-void bn_text_settings(void) {
+BOOL bn_text_settings(BOOL installed) {
     NONCLIENTMETRICSW m;
+    WCHAR family[LF_FACESIZE], old_locale[LOCALE_NAME_MAX_LENGTH];
+    float size = ui_size;
+    wcscpy(family, ui_family);
+    wcscpy(old_locale, locale);
+    if (installed && dwrite) {
+        BN_FREE(fonts);
+        if (FAILED(dwrite->v->GetSystemFontCollection(dwrite, &fonts, TRUE))) fonts = NULL;
+    }
     memset(&m, 0, sizeof m);
     m.cbSize = sizeof m;
     ui_size = 12;
@@ -42,14 +50,16 @@ void bn_text_settings(void) {
     static const WCHAR *const others[] = {L"Segoe UI", L"Tahoma", L"Arial"};
     for (int i = 0; i < 3 && !has_family(ui_family); i++) wcscpy(ui_family, others[i]);
     if (!GetUserDefaultLocaleName(locale, ARRAYSIZE(locale))) wcscpy(locale, L"en-us");
-    epoch++;
+    BOOL other = installed || size != ui_size || wcscmp(family, ui_family) != 0 || wcscmp(old_locale, locale) != 0;
+    if (other) epoch++;
+    return other;
 }
 
 BOOL bn_text_start(void) {
     if (dwrite) return TRUE;
     if (FAILED(DWriteCreateFactory(0, &IID_DwriteFactory2, (IUnknown **)&dwrite))) return FALSE;
     if (FAILED(dwrite->v->GetSystemFontCollection(dwrite, &fonts, FALSE))) fonts = NULL;
-    bn_text_settings();
+    bn_text_settings(FALSE);
     return TRUE;
 }
 
@@ -150,12 +160,13 @@ typedef struct {
     float spacing;
     uint32_t color, bg;
     uint8_t decoration;
+    char *link; /* or NULL */
 } Span;
 
 /* Splits a layout into runs of one style each, and says which style that is. */
 typedef struct { const IUnknownVtbl *v; int span; } Mark;
 
-typedef struct { UINT32 from, len; float top, baseline, height, width; } Line;
+typedef struct { UINT32 from, len; float top, baseline, height, width; UINT32 cell; /* its first one */ } Line;
 
 /* One or more shown characters that are drawn as one, and the space they take on their line. */
 typedef struct { UINT32 at, len, line; float left, width; BOOL back; /* read from right to left */ } Cell;
@@ -169,6 +180,7 @@ struct BnPara {
     uint8_t align;
     UINT32 max_lines;
     BOOL selectable, wrap;
+    BOOL linked, colored; /* some span has a link, or a color behind it */
     UINT32 sel_from, sel_to;
 
     /* Laid out for one width. What is shown can be shorter than the text; `source` says where in
@@ -239,6 +251,12 @@ BnPara *bn_para(BnIn *in) {
         to->color = s.style.color;
         to->bg = s.style.bg;
         to->decoration = s.style.decoration;
+        if (s.link.len) {
+            to->link = bn_alloc((size_t)s.link.len + 1);
+            memcpy(to->link, s.link.p, s.link.len);
+            p->linked = TRUE;
+        }
+        p->colored |= (s.style.bg & 0xff) != 0;
         p->n_spans++;
     }
     if (!p->n_spans) {
@@ -268,26 +286,55 @@ static void drop_layout(BnPara *p) {
 void bn_para_free(BnPara *p) {
     if (!p) return;
     drop_layout(p);
+    for (int i = 0; i < p->n_spans; i++) free(p->spans[i].link);
     free(p->text);
     free(p->spans);
     free(p->marks);
     free(p);
 }
 
+/* The first span that goes on after `at`, or the last one. */
 static int span_at(const BnPara *p, UINT32 at) {
-    for (int i = 0; i < p->n_spans; i++) if (at < p->spans[i].to) return i;
-    return p->n_spans - 1;
+    int from = 0, to = p->n_spans - 1;
+    while (from < to) {
+        int mid = (from + to) / 2;
+        if (at < p->spans[mid].to) to = mid; else from = mid + 1;
+    }
+    return from;
 }
 
-/* Whether the first letter with a direction runs from right to left. */
-static BOOL right_to_left(const WCHAR *s, UINT32 n) {
-    for (UINT32 i = 0; i < n; i++) {
+/* Whether the first letter with a direction runs from right to left. Without one it goes as the
+ * system's language does. */
+BOOL bn_runs_left(const WCHAR *s, int n) {
+    for (int i = 0; i < n; i++) {
         WORD type = 0;
         if (!GetStringTypeW(CT_CTYPE2, s + i, 1, &type)) continue;
         if (type == C2_LEFTTORIGHT) return FALSE;
         if (type == C2_RIGHTTOLEFT) return TRUE;
     }
-    return FALSE;
+    return bn_host.rtl;
+}
+
+/* Where part number `n` of a very long text begins: behind a space, if there is one close by. */
+enum { PART = 16384 };
+static UINT32 part_from(const WCHAR *text, UINT32 len, UINT32 n) {
+    UINT32 at = n * PART;
+    if (!n || at >= len) return min(at, len);
+    for (UINT32 i = at; i > at - 100; i--) if (text[i - 1] == L' ' || text[i - 1] == L'\n') return i;
+    return IS_LOW_SURROGATE(text[at]) ? at - 1 : at;
+}
+
+/* The places of letters in a run are counted in 16 bits, and Wine never comes to an end with a longer
+ * one. A size that is off by the smallest step there is begins another run. */
+static void split(BnLayout *l, const WCHAR *text, UINT32 len, float size, UINT32 from, UINT32 to) {
+    if (len <= PART) return;
+    for (UINT32 n = from / PART; n * PART < to + 100; n++) {
+        BnRange r = {max(part_from(text, len, n), from), 0};
+        UINT32 end = min(part_from(text, len, n + 1), to);
+        if (n % 2 == 0 || end <= r.from) continue;
+        r.len = end - r.from;
+        l->v->SetFontSize(l, nextafterf(size, 0), r);
+    }
 }
 
 static BnLayout *new_layout(const WCHAR *text, UINT32 len, const BnFontInfo *f, float width) {
@@ -298,6 +345,7 @@ static BnLayout *new_layout(const WCHAR *text, UINT32 len, const BnFontInfo *f, 
         if (FAILED(base->v->QueryInterface(base, &IID_DwriteLayout1, (void **)&l))) l = NULL;
         base->v->Release(base);
     }
+    if (l) split(l, text, len, f->size, 0, len);
     format->v->Release(format);
     return l;
 }
@@ -309,7 +357,7 @@ static BnLayout *lay(BnPara *p, float width) {
     if (!l) return NULL;
     static const UINT32 aligns[] = {BN_TEXT_LEADING, BN_TEXT_CENTER, BN_TEXT_TRAILING, BN_TEXT_JUSTIFIED};
     l->v->SetWordWrapping(l, p->wrap ? BN_WRAP_EMERGENCY : BN_WRAP_NO);
-    l->v->SetReadingDirection(l, right_to_left(p->text, p->len) ? BN_READ_RTL : BN_READ_LTR);
+    l->v->SetReadingDirection(l, bn_runs_left(p->text, (int)p->len) ? BN_READ_RTL : BN_READ_LTR);
     l->v->SetTextAlignment(l, aligns[p->align & 3]);
     l->v->SetLineSpacing(l, BN_SPACING_UNIFORM, PITCH, PITCH / 2);
     for (UINT32 from = 0, to; from < p->shown_len; from = to) {
@@ -320,6 +368,7 @@ static BnLayout *lay(BnPara *p, float width) {
         if (s != first) {
             l->v->SetFontFamilyName(l, s->font.family, r);
             l->v->SetFontSize(l, s->font.size, r);
+            split(l, p->shown, p->shown_len, s->font.size, from, to);
             l->v->SetFontWeight(l, s->font.weight, r);
             l->v->SetFontStyle(l, s->font.italic ? 2 : 0, r);
         }
@@ -372,25 +421,31 @@ static float dots_width(const Span *s) {
     return w;
 }
 
-/* How many of the characters from `from` to `to` fit into `width` with "..." after them. */
-static UINT32 fitting(BnPara *p, UINT32 from, UINT32 to, float width) {
-    UINT32 c = 0;
-    p->layout->v->GetClusterMetrics(p->layout, NULL, 0, &c);
-    BnCluster *k = bn_alloc((size_t)(c + 1) * sizeof *k);
-    if (FAILED(p->layout->v->GetClusterMetrics(p->layout, k, c, &c))) c = 0;
-    float sum = 0, dots = 0;
-    UINT32 at = 0, best = from;
-    int span = -1;
-    for (UINT32 i = 0; i < c && at < to; at += k[i++].len) {
-        if (at < from || k[i].flags & BN_CLUSTER_NEWLINE) continue;
-        int s = span_at(p, p->source[at]);
-        if (s != span) { span = s; dots = dots_width(&p->spans[s]); }
-        sum += k[i].width;
-        if (sum + dots > width + 0.01f) break;
-        if (!(k[i].flags & BN_CLUSTER_SPACE)) best = at + k[i].len;
+/* Goes through the characters of a layout once, however many lines have to be cut. */
+typedef struct { BnCluster *k; UINT32 n, i, at; int span; float dots; } Cutter;
+
+static Cutter cutter_of(const BnPara *p) {
+    Cutter c = {NULL, 0, 0, 0, -1, 0};
+    p->layout->v->GetClusterMetrics(p->layout, NULL, 0, &c.n);
+    c.k = bn_alloc((size_t)(c.n + 1) * sizeof *c.k);
+    if (FAILED(p->layout->v->GetClusterMetrics(p->layout, c.k, c.n, &c.n))) c.n = 0;
+    return c;
+}
+
+/* How many of the characters of a line fit into `width` with "..." after them. */
+static UINT32 fitting(const BnPara *p, Cutter *c, const Line *l, float width) {
+    UINT32 to = l->from + l->len, best = l->from;
+    float sum = 0;
+    for (; c->i < c->n && c->at < to; c->at += c->k[c->i++].len) {
+        const BnCluster *k = &c->k[c->i];
+        if (c->at < l->from || k->flags & BN_CLUSTER_NEWLINE) continue;
+        int s = span_at(p, p->source[c->at]);
+        if (s != c->span) { c->span = s; c->dots = dots_width(&p->spans[s]); }
+        sum += k->width;
+        if (sum + c->dots > width + 0.01f) break;
+        if (!(k->flags & BN_CLUSTER_SPACE)) best = c->at + k->len;
     }
-    free(k);
-    return best - from;
+    return best - l->from;
 }
 
 /* Shows the text as whole. */
@@ -411,34 +466,36 @@ static void show_more(BnPara *p, WCHAR c, UINT32 source) {
 
 /* Cuts lines that are too long, or the text after its last line, and puts "..." there. */
 static void shorten(BnPara *p, float width) {
-    BOOL cut = FALSE;
-    if (p->wrap) {
-        cut = p->max_lines && p->n_lines > p->max_lines;
-    } else {
-        for (UINT32 i = 0; i < p->n_lines; i++) cut |= p->lines[i].width > width + 0.01f;
+    const Line *l = p->lines;
+    UINT32 n = p->shown_len, lines = p->max_lines ? min(p->n_lines, p->max_lines) : p->n_lines, cuts = 0;
+    if (width <= 0) return;
+    /* What is cut, and how much of it stays. */
+    BOOL *here = bn_alloc((size_t)(lines + 1) * sizeof *here);
+    UINT32 *kept = bn_alloc((size_t)(lines + 1) * sizeof *kept);
+    for (UINT32 i = 0; i < lines; i++) {
+        here[i] = (i + 1 == lines && lines < p->n_lines) || (!p->wrap && l[i].width > width + 0.01f);
+        cuts += here[i] != 0;
     }
-    if (!cut || width <= 0) return;
-    UINT32 n = p->shown_len, lines = p->n_lines;
-    UINT32 *kept = bn_alloc((size_t)lines * sizeof *kept);
-    Line *l = p->lines;
-    if (p->wrap) kept[p->max_lines - 1] = fitting(p, l[p->max_lines - 1].from, l[p->max_lines - 1].from + l[p->max_lines - 1].len, width);
-    else for (UINT32 i = 0; i < lines; i++) if (l[i].width > width + 0.01f) kept[i] = fitting(p, l[i].from, l[i].from + l[i].len, width);
+    if (cuts) {
+        Cutter c = cutter_of(p);
+        for (UINT32 i = 0; i < lines; i++) if (here[i]) kept[i] = fitting(p, &c, &l[i], width);
+        free(c.k);
+    }
     /* If the shortened last line fits onto the one before, it has to be kept from moving there. */
-    for (int hold = 0; hold < (p->wrap ? 2 : 1); hold++) {
+    for (int hold = 0; cuts && hold < (p->wrap ? 2 : 1); hold++) {
         WCHAR *old = p->shown;
         UINT32 *source = p->source;
-        p->shown = bn_alloc((size_t)(n + lines + 2) * sizeof *p->shown);
-        p->source = bn_alloc((size_t)(n + lines + 2) * sizeof *p->source);
+        p->shown = bn_alloc(((size_t)n + 2 * (size_t)lines + 2) * sizeof *p->shown);
+        p->source = bn_alloc(((size_t)n + 2 * (size_t)lines + 2) * sizeof *p->source);
         p->shown_len = 0;
-        if (hold) { memcpy(old, p->text, (size_t)n * sizeof *old); for (UINT32 i = 0; i < n; i++) source[i] = i; }
-        for (UINT32 i = 0; i < (p->wrap ? p->max_lines : lines); i++) {
-            BOOL here = p->wrap ? i + 1 == p->max_lines : l[i].width > width + 0.01f;
-            if (hold && here && i && old[l[i].from - 1] != L'\n') show_more(p, L'\n', source[l[i].from - 1]);
-            UINT32 end = l[i].from + (here ? kept[i] : l[i].len);
-            for (UINT32 k = l[i].from; k < end; k++) show_more(p, old[k], source[k]);
-            if (!here) continue;
-            show_more(p, 0x2026, source[end > l[i].from ? end - 1 : l[i].from]);
-            if (!p->wrap && i + 1 < lines) show_more(p, L'\n', source[l[i].from + l[i].len - 1]);
+        const WCHAR *from = hold ? p->text : old;
+        for (UINT32 i = 0; i < lines; i++) {
+            if (hold && here[i] && i && from[l[i].from - 1] != L'\n') show_more(p, L'\n', l[i].from - 1);
+            UINT32 end = l[i].from + (here[i] ? kept[i] : l[i].len);
+            for (UINT32 k = l[i].from; k < end; k++) show_more(p, from[k], k);
+            if (!here[i]) continue;
+            show_more(p, 0x2026, end > l[i].from ? end - 1 : l[i].from);
+            if (!p->wrap && i + 1 < lines) show_more(p, L'\n', l[i].from + l[i].len - 1);
         }
         free(old);
         free(source);
@@ -446,10 +503,11 @@ static void shorten(BnPara *p, float width) {
         p->layout = lay(p, width);
         UINT32 now = 0;
         if (p->layout) p->layout->v->GetLineMetrics(p->layout, NULL, 0, &now);
-        if (!p->layout || !p->wrap || now >= p->max_lines) break;
+        if (!p->layout || !p->wrap || now >= lines) break;
     }
+    free(here);
     free(kept);
-    if (p->layout) find_lines(p);
+    if (cuts && p->layout) find_lines(p);
 }
 
 /* Puts the lines below each other. The box of a line holds the boxes of all its runs. */
@@ -583,22 +641,38 @@ static void BN_CALL mover_beziers(BnSink *me, const BnBezier *b, UINT32 n) {
 static void BN_CALL mover_end(BnSink *me, UINT32 closed) { Mover *m = (Mover *)me; m->to->v->EndFigure(m->to, closed); }
 static HRESULT BN_CALL mover_close(BnSink *me) { (void)me; return S_OK; }
 
+static HRESULT outline_of(const BnGlyphs *run, BnSink *to, float x, float y) {
+    static const BnSinkVtbl v = {.QueryInterface = mover_query, .AddRef = mover_count, .Release = mover_count, .SetFillMode = mover_mode, .SetSegmentFlags = mover_mode,
+        .BeginFigure = mover_begin, .AddLines = mover_lines, .AddBeziers = mover_beziers, .EndFigure = mover_end, .Close = mover_close};
+    Mover m = {{&v}, to, x, y};
+    return run->face->v->GetGlyphRunOutline(run->face, run->size, run->glyphs, run->advances, run->offsets, run->n, run->sideways, run->level & 1, &m.base);
+}
+
+static void draw_run(BnPoint at, const BnGlyphs *run, BnBrush *ink, UINT32 measuring) {
+    BnMatrix m = bn_gfx.world;
+    BnSink *s;
+    BnGeometry *g = NULL;
+    /* Huge letters are shapes. As pictures they would take memory for all of the text at that size,
+     * also for what is far outside of the window. */
+    if (run->size * bn_gfx.scale * max(hypotf(m.a, m.b), hypotf(m.c, m.d)) > 300) g = bn_path(&s);
+    if (!g) { bn_gfx.dc->v->DrawGlyphRun(bn_gfx.dc, at, run, ink, measuring); return; }
+    s->v->SetFillMode(s, BN_FILL_WINDING);
+    HRESULT hr = outline_of(run, s, at.x, at.y);
+    if (SUCCEEDED(s->v->Close(s)) && SUCCEEDED(hr)) bn_gfx.dc->v->FillGeometry(bn_gfx.dc, g, ink, NULL);
+    s->v->Release(s);
+    BN_FREE(g);
+}
+
 static HRESULT BN_CALL drawer_glyphs(BnDrawer *me, void *cx, float x, float y, UINT32 measuring, const BnGlyphs *run, const BnGlyphText *text, IUnknown *mark) {
     Drawer *d = (Drawer *)me;
     (void)cx;
     if (!real_line(d, &y)) return S_OK;
     x += d->x;
-    if (d->outline) {
-        static const BnSinkVtbl v = {.QueryInterface = mover_query, .AddRef = mover_count, .Release = mover_count, .SetFillMode = mover_mode, .SetSegmentFlags = mover_mode,
-            .BeginFigure = mover_begin, .AddLines = mover_lines, .AddBeziers = mover_beziers, .EndFigure = mover_end, .Close = mover_close};
-        Mover m = {{&v}, d->outline, x, y};
-        return run->face->v->GetGlyphRunOutline(run->face, run->size, run->glyphs, run->advances, run->offsets, run->n, run->sideways, run->level & 1, &m.base);
-    }
+    if (d->outline) return outline_of(run, d->outline, x, y);
     BnPoint at = {x, snap_y(y)};
-    BnDc *dc = bn_gfx.dc;
     BnColorRuns *runs = NULL;
     if (FAILED(dwrite->v->TranslateColorGlyphRun(dwrite, at.x, at.y, run, text, measuring, NULL, 0, &runs)) || !runs) {
-        dc->v->DrawGlyphRun(dc, at, run, ink_of(d, mark), measuring);
+        draw_run(at, run, ink_of(d, mark), measuring);
         return S_OK;
     }
     /* Emoji and the like: several runs on top of each other, each in its own color. */
@@ -613,7 +687,7 @@ static HRESULT BN_CALL drawer_glyphs(BnDrawer *me, void *cx, float x, float y, U
             brush = bn_solid(0xff);
             brush->v->SetColor(brush, &color);
         }
-        dc->v->DrawGlyphRun(dc, p, &c->run, brush, measuring);
+        draw_run(p, &c->run, brush, measuring);
     }
     runs->v->Release(runs);
     return S_OK;
@@ -680,10 +754,43 @@ static HRESULT BN_CALL finder_strike(BnDrawer *me, void *cx, float x, float y, c
 }
 static const BnDrawerVtbl finder_vtbl = {drawer_query, drawer_count, drawer_count, no_snapping, drawer_transform, drawer_scale, finder_glyphs, finder_underline, finder_strike, drawer_object};
 
+static int by_line(const void *a, const void *b) {
+    const Cell *x = a, *y = b;
+    return x->line != y->line ? (x->line > y->line) - (x->line < y->line) : (x->at > y->at) - (x->at < y->at);
+}
+
 /* Has the layout draw to nowhere, which tells the place of every character. */
 static void find_cells(BnPara *p) {
     BnDrawer finder = {&finder_vtbl};
-    if (!p->cells && p->layout) p->layout->v->Draw(p->layout, p, &finder, 0, 0);
+    if (p->cells || !p->layout) return;
+    p->layout->v->Draw(p->layout, p, &finder, 0, 0);
+    if (!p->cells) p->cells = bn_alloc(sizeof *p->cells);
+    BOOL sorted = TRUE;
+    for (UINT32 i = 1; i < p->n_cells; i++) sorted &= p->cells[i].line >= p->cells[i - 1].line;
+    if (!sorted) qsort(p->cells, p->n_cells, sizeof *p->cells, by_line);
+    for (UINT32 i = 0, at = 0; i < p->n_lines; i++) {
+        while (at < p->n_cells && p->cells[at].line < i) at++;
+        p->lines[i].cell = at;
+    }
+}
+
+/* The line that a shown character is on. */
+static UINT32 line_of(const BnPara *p, UINT32 at) {
+    UINT32 from = 0, to = p->n_lines ? p->n_lines - 1 : 0;
+    while (from < to) {
+        UINT32 mid = (from + to + 1) / 2;
+        if (p->lines[mid].from <= at) from = mid; else to = mid - 1;
+    }
+    return from;
+}
+
+static UINT32 line_at(const BnPara *p, float y) {
+    UINT32 from = 0, to = p->n_lines ? p->n_lines - 1 : 0;
+    while (from < to) {
+        UINT32 mid = (from + to + 1) / 2;
+        if (p->lines[mid].top <= y) from = mid; else to = mid - 1;
+    }
+    return from;
 }
 
 /* Into how many equal parts a cell is divided: a ligature into its letters, anything else into one. */
@@ -696,10 +803,12 @@ static UINT32 parts_of(const BnPara *p, const Cell *c) {
 static void fill_behind(BnPara *p, UINT32 from, UINT32 to, float x, float y, const BnFontInfo *f, uint32_t color) {
     BnBox b = {0, 0, 0, 0};
     UINT32 line = UINT32_MAX;
+    if (from >= to || !p->n_lines) return;
     find_cells(p);
-    for (UINT32 i = 0; i < p->n_cells; i++) {
+    UINT32 last_line = line_of(p, to - 1);
+    for (UINT32 i = p->lines[line_of(p, from)].cell; i < p->n_cells && p->cells[i].line <= last_line; i++) {
         const Cell *c = &p->cells[i];
-        if (c->at + c->len <= from || c->at >= to || c->line >= p->n_lines) continue;
+        if (c->at + c->len <= from || c->at >= to) continue;
         UINT32 parts = parts_of(p, c);
         float part = c->width / (float)parts, first = 0, last = c->width;
         if (parts > 1 && from > c->at) first = part * (float)(from - c->at);
@@ -724,17 +833,19 @@ static void fill_behind(BnPara *p, UINT32 from, UINT32 to, float x, float y, con
 
 /* The first shown character that is from `at` or later in the text. */
 static UINT32 shown_from(const BnPara *p, UINT32 at) {
-    UINT32 i = 0;
-    while (i < p->shown_len && p->source[i] < at) i++;
-    return i;
+    UINT32 from = 0, to = p->shown_len;
+    while (from < to) {
+        UINT32 mid = (from + to) / 2;
+        if (p->source[mid] < at) from = mid + 1; else to = mid;
+    }
+    return from;
 }
 
 void bn_para_draw(BnPara *p, float x, float y, float width, uint32_t ink) {
     if (!lay_out(p, width)) return;
-    for (UINT32 from = 0, to; from < p->shown_len; from = to) {
-        int s = span_at(p, p->source[from]);
-        for (to = from + 1; to < p->shown_len && span_at(p, p->source[to]) == s;) to++;
-        if (p->spans[s].bg) fill_behind(p, from, to, x, y, &p->spans[s].font, p->spans[s].bg);
+    for (int i = 0; i < p->n_spans && p->colored; i++) {
+        const Span *s = &p->spans[i];
+        if (s->bg & 0xff) fill_behind(p, shown_from(p, s->from), shown_from(p, s->to), x, y, &s->font, s->bg);
     }
     if (p->sel_to > p->sel_from) {
         COLORREF c = GetSysColor(COLOR_HIGHLIGHT);
@@ -754,16 +865,15 @@ void bn_para_draw(BnPara *p, float x, float y, float width, uint32_t ink) {
 
 UINT32 bn_para_at(BnPara *p, float x, float y) {
     if (!p->layout || !p->n_lines) return 0;
-    UINT32 i = 0;
-    while (i + 1 < p->n_lines && y >= p->lines[i + 1].top) i++;
     if (y < 0) return 0;
     if (y >= p->h) return p->len;
     find_cells(p);
     const Cell *best = NULL;
     float least = 1e9f;
-    for (UINT32 k = 0; k < p->n_cells; k++) {
+    UINT32 i = line_at(p, y);
+    for (UINT32 k = p->lines[i].cell; k < p->n_cells && p->cells[k].line == i; k++) {
         const Cell *c = &p->cells[k];
-        float off = c->line != i ? 1e9f : x < c->left ? c->left - x : x > c->left + c->width ? x - c->left - c->width : 0;
+        float off = x < c->left ? c->left - x : x > c->left + c->width ? x - c->left - c->width : 0;
         if (off < least) { least = off; best = c; }
     }
     if (!best) return p->lines[i].from < p->shown_len ? p->source[p->lines[i].from] : p->len; /* an empty line */
@@ -771,6 +881,23 @@ UINT32 bn_para_at(BnPara *p, float x, float y) {
     UINT32 parts = parts_of(p, best);
     UINT32 at = best->at + (UINT32)roundf((best->back ? 1 - in : in) * (float)parts) * (best->len / parts);
     return at < p->shown_len ? p->source[at] : p->len;
+}
+
+const char *bn_para_link(BnPara *p, float x, float y) {
+    if (!p->linked || !p->layout || !p->n_lines || !(y >= 0 && y < p->h)) return NULL;
+    find_cells(p);
+    UINT32 i = line_at(p, y);
+    for (UINT32 k = p->lines[i].cell; k < p->n_cells && p->cells[k].line == i; k++) {
+        const Cell *c = &p->cells[k];
+        if (x >= c->left && x < c->left + c->width && c->at < p->shown_len) return p->spans[span_at(p, p->source[c->at])].link;
+    }
+    return NULL;
+}
+
+BOOL bn_para_has_link(const BnPara *p, const char *address) {
+    if (!p->linked || !address) return p->linked;
+    for (int i = 0; i < p->n_spans; i++) if (p->spans[i].link && strcmp(p->spans[i].link, address) == 0) return TRUE;
+    return FALSE;
 }
 
 void bn_para_select(BnPara *p, UINT32 from, UINT32 to) {
@@ -807,7 +934,7 @@ BnLayout *bn_line_layout(const BnTextStyle *t, const WCHAR *text, int len, float
     BnRange all = {0, (UINT32)len};
     size->baseline = f.ascent + (f.line - f.ascent - f.descent) / 2;
     l->v->SetWordWrapping(l, width > 0 ? BN_WRAP_EMERGENCY : BN_WRAP_NO);
-    if (width > 0) l->v->SetReadingDirection(l, right_to_left(text, (UINT32)len) ? BN_READ_RTL : BN_READ_LTR);
+    if (width > 0) l->v->SetReadingDirection(l, bn_runs_left(text, len) ? BN_READ_RTL : BN_READ_LTR);
     l->v->SetLineSpacing(l, BN_SPACING_UNIFORM, f.line, size->baseline);
     if (t->spacing != 0) l->v->SetCharacterSpacing(l, 0, t->spacing, 0, all);
     if (t->decoration & 1) l->v->SetUnderline(l, TRUE, all);

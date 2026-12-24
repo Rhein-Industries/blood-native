@@ -1,4 +1,4 @@
-/* Each page of the gallery, used as a person would. */
+/* Each page of `pages`, used as a person would. */
 #include "replay.h"
 #include <ole2.h>
 #include <shellapi.h>
@@ -193,7 +193,7 @@ void page_controls(void) {
 void page_open(void) {
     said(ANY);
     click("buttons/press");
-    same("a press beside an overlay only closes it", said(MAIN), "dismiss menu");
+    same("a press beside an overlay only closes it", said(MAIN), "dismiss menu=buttons/press");
     click("menu/m");
     same("a press on it does not", said(MAIN), "");
     type(VK_ESCAPE);
@@ -255,7 +255,7 @@ void page_input(void) {
     with(VK_MENU, VK_LEFT);
     same("with Alt", said(MAIN), "key button=Alt| +4; key button=ArrowLeft| +4; key button=ArrowLeft| up +4; key button=Alt| up");
     type(VK_SPACE);
-    same("the space bar", said(MAIN), "press button=1");
+    same("the space bar, for a view that asked for keys", said(MAIN), "key button= | ; key button= |  up");
     type(VK_APPS);
     check("the menu key", strncmp(said(ONLY(BN_EV_CONTEXT)), "context button=", 15) == 0, "%s", said_text);
     if (xdotool(L"keydown 108 key q")) {
@@ -267,7 +267,8 @@ void page_input(void) {
         check("a letter after a dead key comes with it or by itself", strstr(s, "key button=\xc3\xa2|\xc3\xa2") != NULL || strstr(s, "key button=a|a") != NULL, "%s", s);
     }
     click("off");
-    same("a disabled view", said(ANY & ~ONLY(BN_EV_HOVER)), "");
+    same("a disabled view", said(ANY & ~(ONLY(BN_EV_HOVER) | ONLY(BN_EV_FOCUS))), "");
+    check("which does not take the focus", bn_host.focus == view_at("button"), "it does");
 
     middle_of("pad", &x, &y);
     const Frame *pad = frame_at("pad");

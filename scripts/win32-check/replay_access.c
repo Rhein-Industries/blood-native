@@ -5,8 +5,8 @@
 
 /* ---- what a screen reader finds, through a client of UI Automation in a thread of its own ---- */
 
-static const struct { int id; const char *name; } kinds[] = {{50000, "button"}, {50002, "checkbox"}, {50004, "edit"}, {50005, "link"}, {50006, "image"}, {50007, "item"}, {50008, "list"}, {50011, "menuitem"}, {50012, "progress"},
-    {50013, "radio"}, {50015, "slider"}, {50017, "status"}, {50018, "tabs"}, {50019, "tab"}, {50020, "text"}, {50026, "group"}, {50029, "data"}, {50032, "window"}, {50033, "pane"}, {50035, "header"}, {50036, "table"}};
+static const struct { int id; const char *name; } kinds[] = {{50000, "button"}, {50002, "checkbox"}, {50003, "combo"}, {50004, "edit"}, {50005, "link"}, {50006, "image"}, {50007, "item"}, {50008, "list"}, {50011, "menuitem"}, {50012, "progress"},
+    {50013, "radio"}, {50015, "slider"}, {50016, "spinner"}, {50017, "status"}, {50018, "tabs"}, {50019, "tab"}, {50020, "text"}, {50026, "group"}, {50029, "data"}, {50032, "window"}, {50033, "pane"}, {50035, "header"}, {50036, "table"}};
 static const char *kind_name(int type) {
     for (size_t i = 0; i < ARRAYSIZE(kinds); i++) if (kinds[i].id == type) return kinds[i].name;
     return "?";
@@ -235,6 +235,11 @@ static const char *ask_window(void) {
     if (window_element) ask_element(window_element, 0);
     return lines;
 }
+const char *read_names(void) { return ask_window(); }
+void drop_element(void) {
+    if (window_element) DROP(window_element);
+    window_element = NULL;
+}
 static const char *was_told(void) {
     static char out[1000];
     bn_access_changed();
@@ -393,3 +398,115 @@ void page_roles(void) {
     ((IExpandCollapseProvider *)p)->lpVtbl->Collapse(p);
     same("closing it when it is closed", said(MAIN), "");
 }
+
+#if BN_WIRE_VERSION >= 3
+static BOOL is_true(IRawElementProviderFragment *f, int id) { VARIANT v = asked(f, id); return V_VT(&v) == VT_BOOL && V_BOOL(&v); }
+static int whole(IRawElementProviderFragment *f, int id) { VARIANT v = asked(f, id); return V_VT(&v) == VT_I4 ? (int)V_I4(&v) : -1; }
+/* The first element of an array, by its name. */
+static const char *first_of(IRawElementProviderFragment *f, int id) {
+    static char out[100];
+    VARIANT v = asked(f, id), name;
+    IUnknown *u = NULL;
+    IRawElementProviderSimple *s = NULL;
+    LONG at = 0;
+    snprintf(out, sizeof out, "nothing");
+    if (V_VT(&v) != (VT_ARRAY | VT_UNKNOWN) || SafeArrayGetElement(V_ARRAY(&v), &at, &u) != S_OK) return out;
+    IUnknown_QueryInterface(u, &IID_IRawElementProviderSimple, (void **)&s);
+    s->lpVtbl->GetPropertyValue(s, UIA_NamePropertyId, &name);
+    char *t = V_VT(&name) == VT_BSTR ? bn_narrow(V_BSTR(&name), -1) : NULL;
+    snprintf(out, sizeof out, "%s", t ? t : "");
+    free(t);
+    VariantClear(&name);
+    VariantClear(&v);
+    DROP(s);
+    DROP(u);
+    return out;
+}
+static IRawElementProviderFragment *numbered(uint64_t id) {
+    IRawElementProviderFragment *f = NULL;
+    IRawElementProviderSimple *s = bn_element_simple(bn_find(id)->provider);
+    IUnknown_QueryInterface((IUnknown *)s, &IID_IRawElementProviderFragment, (void **)&f);
+    s->lpVtbl->Release(s);
+    return f;
+}
+static BnAccess of(uint8_t role, const char *label) {
+    BnAccess a;
+    memset(&a, 0, sizeof a);
+    a.role = role;
+    a.label.p = label;
+    a.label.len = (uint32_t)strlen(label);
+    return a;
+}
+
+/* A slider that draws itself, a combobox whose list is somewhere else, a button that stays down. */
+void said_more(void) {
+    begin();
+    for (uint64_t id = 11; id < 19; id++) { create(id, 0, id == 11 ? 0 : id - 1, BN_KIND_VIEW, 0); frame(id, 10, 10 + 40.0 * (double)(id - 11), 100, 30); }
+    create(21, 17, 0, BN_KIND_VIEW, 0); create(22, 17, 21, BN_KIND_VIEW, 0); create(23, 17, 22, BN_KIND_VIEW, 0);
+    frame(21, 0, 0, 50, 8); frame(22, 0, 10, 50, 8); frame(23, 0, 20, 50, 8);
+    wants(11, BN_FOCUSABLE | BN_WANTS_KEYS);
+    wants(16, BN_FOCUSABLE | BN_WANTS_KEYS);
+    BnAccess a = of(BN_ROLE_SLIDER, "Volume");
+    a.ranged = 1; a.now = 3; a.min = 1; a.max = 11; a.orientation = 2; a.described_by = 14;
+    access_of(11, &a);
+    a = of(BN_ROLE_BUTTON, "Bold"); a.pressed = 2;
+    access_of(12, &a);
+    a = of(BN_ROLE_METER, "Disk"); a.ranged = 1; a.now = 40; a.max = 100;
+    access_of(13, &a);
+    a = of(BN_ROLE_GROUP, "How loud it is");
+    access_of(14, &a);
+    a = of(BN_ROLE_TEXT_FIELD, "Mail"); a.required = 1; a.invalid = 1; a.read_only = 1; a.busy = 1; a.value.p = "x@"; a.value.len = 2;
+    access_of(15, &a);
+    a = of(BN_ROLE_COMBOBOX, "Fruit"); a.controls = 17; a.active = 22; a.expanded = 2;
+    access_of(16, &a);
+    a = of(BN_ROLE_LISTBOX, "Fruits");
+    access_of(17, &a);
+    a = of(BN_ROLE_SPIN_BUTTON, "Copies"); a.ranged = 1; a.now = 2; a.max = 9; a.position = 4; a.count = 9;
+    access_of(18, &a);
+    a = of(BN_ROLE_OPTION, "Apple"); access_of(21, &a);
+    a = of(BN_ROLE_OPTION, "Pear"); access_of(22, &a);
+    a = of(BN_ROLE_OPTION, "Plum"); access_of(23, &a);
+    end();
+    said(0);
+    show_lines("what is said of views that draw themselves", ask_window(),
+        " slider Volume: at 3 of 1 to 11\n"
+        " button Bold: checked 1\n"
+        " progress Disk: is a meter at 40 of 0 to 100\n"
+        " group How loud it is:\n"
+        " edit Mail: says x@ fixed\n"
+        " combo Fruit: open 1\n"
+        " list Fruits:\n"
+        "  item Apple: selected 0\n"
+        "  item Pear: selected 0\n"
+        "  item Plum: selected 0\n"
+        " spinner Copies: at 2 of 0 to 9\n");
+    check("a slider that stands upright", whole(numbered(11), UIA_OrientationPropertyId) == 2, "it lies");
+    same("what describes it", first_of(numbered(11), UIA_DescribedByPropertyId), "How loud it is");
+    same("what a combobox opens", first_of(numbered(16), UIA_ControllerForPropertyId), "Fruits");
+    check("a field that must be filled in and is not", is_true(numbered(15), UIA_IsRequiredForFormPropertyId) && !is_true(numbered(15), UIA_IsDataValidForFormPropertyId) && is_true(numbered(12), UIA_IsDataValidForFormPropertyId), "it says otherwise");
+    check("the third of three", whole(numbered(23), UIA_PositionInSetPropertyId) == 3 && whole(numbered(23), UIA_SizeOfSetPropertyId) == 3, "it says %d of %d", whole(numbered(23), UIA_PositionInSetPropertyId), whole(numbered(23), UIA_SizeOfSetPropertyId));
+    check("what the app says of that comes first", whole(numbered(18), UIA_PositionInSetPropertyId) == 4 && whole(numbered(18), UIA_SizeOfSetPropertyId) == 9, "it does not");
+
+    IRangeValueProvider *r = pattern(numbered(11), UIA_RangeValuePatternId);
+    r->lpVtbl->SetValue(r, 4);
+    same("asked for more it gets a key", said(MAIN), "key #11=ArrowUp|");
+    r->lpVtbl->SetValue(r, 1);
+    same("and for less", said(MAIN), "key #11=ArrowDown|");
+    r = pattern(numbered(13), UIA_RangeValuePatternId);
+    BOOL fixed = FALSE;
+    r->lpVtbl->get_IsReadOnly(r, &fixed);
+    check("a meter cannot be set", fixed && r->lpVtbl->SetValue(r, 50) == BN_E_NOT_SUPPORTED && !*said(MAIN), "%s", said_text);
+
+    was_told();
+    begin(); op(BN_OP_FOCUS, 16); end();
+    check("the option that a combobox is at has the focus", strstr(was_told(), "Pear focus") != NULL && is_true(numbered(22), UIA_HasKeyboardFocusPropertyId) && !is_true(numbered(16), UIA_HasKeyboardFocusPropertyId), "it has not");
+    a = of(BN_ROLE_COMBOBOX, "Fruit"); a.controls = 17; a.active = 23; a.expanded = 2;
+    begin(); access_of(16, &a); end();
+    same("and the next one", was_told(), "Plum focus");
+    begin(); op(BN_OP_REMOVE, 17); end();
+    said(0);
+    check("without its list it has it itself", is_true(numbered(16), UIA_HasKeyboardFocusPropertyId), "it has not");
+    same("nor does it name what is gone", first_of(numbered(16), UIA_ControllerForPropertyId), "nothing");
+    remove_all();
+}
+#endif

@@ -5,7 +5,7 @@
 #
 # FOLDER (/tmp/win32-check unless given) gets everything that is made, the pictures too. It has to
 # lie outside of the repository. BLOOD names the toolchain if it is not `blood`; TREES how many
-# random trees to try (400).
+# random trees to try (400), ROUNDS how long to go on with random and broken changes (60).
 #
 # Needs, on Ubuntu: gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine64 wine xvfb xauth x11-xkb-utils
 # xdotool imagemagick, and clang for a second opinion on the sources.
@@ -30,7 +30,7 @@ result() {
 
 defines=(-DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE -DCOBJMACROS -D_CRT_SECURE_NO_WARNINGS)
 strict=(-std=c17 -O1 -g -Wall -Wextra -Wpedantic -Werror "${defines[@]}" -I"$repo/desktop/host")
-libs=(-ld3d11 -ld2d1 -ldwrite -ldwmapi -limm32 -lole32 -loleaut32 -luuid -ldxguid -luser32 -lgdi32 -lshell32 -lshlwapi -luxtheme -lwindowscodecs -ladvapi32)
+libs=(-ld3d11 -ld2d1 -ldwrite -ldwmapi -limm32 -lole32 -loleaut32 -luuid -ldxguid -luser32 -lgdi32 -lshell32 -lshlwapi -luxtheme -lwindowscodecs -ladvapi32 -lpsapi)
 gcc=x86_64-w64-mingw32-gcc
 
 say "The sources, without a warning"
@@ -53,17 +53,18 @@ x86_64-w64-mingw32-g++ -std=c++17 -w "${defines[@]}" -I"$repo/desktop/host" -o "
 say "The programs that drive it"
 rm -rf "$out/copy"
 mkdir "$out/copy"
-cp -r "$repo"/{native,packages,desktop,examples,checks,workspace.blood} "$here/gallery" "$out/copy"
+cp -r "$repo"/{base,native,packages,desktop,examples,checks,workspace.blood} "$here/pages" "$out/copy"
+[ ! -e "$repo/package.lock" ] || cp "$repo/package.lock" "$out/copy"
 cp "$here"/{bridge.c,link.h} "$out/copy/desktop/host/"
-sed -i 's/"checks"\]/"checks", "gallery"]/' "$out/copy/workspace.blood"
+sed -i 's/"checks"\]/"checks", "pages"]/' "$out/copy/workspace.blood"
 sed -i '/^ *linux: Link {/,/^        }/c\        linux: Link { c_sources: ["host/bridge.c"], c_flags: ["-std=gnu17"] }' "$out/copy/desktop/package.blood"
-for n in checks gallery; do (cd "$out/copy" && ${BLOOD:-blood} build $n.main -o "$out/bin/$n"); done
+for n in checks pages; do (cd "$out/copy" && ${BLOOD:-blood} build $n.main -o "$out/bin/$n"); done
 
 export WINEPREFIX=$out/wine WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml="
 export BN_HOST_EXE="exec wine $out/host.exe 2>/dev/null"
 # A picture with transparent corners, for the page with pictures.
 convert -size 40x30 gradient:red-blue \( -size 40x30 xc:black -fill white -draw 'roundrectangle 0,0,39,29,8,8' \) -alpha off -compose CopyOpacity -composite "$out/picture.png"
-export GALLERY_PICTURE="Z:${out//\//\\}\\picture.png"
+export PAGES_PICTURE="Z:${out//\//\\}\\picture.png"
 # A German keyboard, for dead keys and AltGr.
 screen() { timeout "$1" xvfb-run -a -s "-screen 0 1400x1200x24 -noreset" bash -c 'setxkbmap de; "$@" 2>/dev/null' _ "${@:2}"; }
 # Wine takes one program after another here; two X servers at once confuse it.
@@ -87,7 +88,7 @@ pages="looks text controls controls-open canvas images roles input"
 say "Pages of the core, recorded"
 for p in $pages; do
     rm -f "$out/record/$p.wire"
-    BN_RECORD=$out/record/$p.wire screen 120 "$out/bin/gallery" $p record >"$out/record/$p.frames"
+    BN_RECORD=$out/record/$p.wire screen 120 "$out/bin/pages" $p record >"$out/record/$p.frames"
 done
 wc -l "$out"/record/*.frames | tail -1
 for dpi in 96 144; do
@@ -96,10 +97,19 @@ for dpi in 96 144; do
         say "$p at $dpi dots an inch"
         code=0; screen 180 wine "$out/replay.exe" "$out/record" $p >"$out/$p-$dpi.log" || code=$?
         result "$out/$p-$dpi.log" $code
-        PICTURE=$out/pictures/$p-$dpi.png screen 60 bash -c '"$@" & sleep 6; import -window root -trim "$PICTURE"; kill $!; wait' _ "$out/bin/gallery" $p || true
+        PICTURE=$out/pictures/$p-$dpi.png screen 60 bash -c '"$@" & sleep 6; import -window root -trim "$PICTURE"; kill $!; wait' _ "$out/bin/pages" $p || true
     done
+    say "What holds on every page, at $dpi dots an inch"
+    code=0; screen 180 wine "$out/replay.exe" "$out/record" rules >"$out/rules-$dpi.log" || code=$?
+    result "$out/rules-$dpi.log" $code
 done
 scale 96
+
+for p in attack leaks; do
+    say "$([ $p = attack ] && echo "Random, broken and huge changes" || echo "Thousands of changes")"
+    code=0; screen 1800 wine "$out/replay.exe" "$out/record" $p "${ROUNDS:-60}" >"$out/$p.log" || code=$?
+    result "$out/$p.log" $code
+done
 
 say "$([ $bad = 0 ] && echo "Everything is right" || echo "Something is wrong"); look at the pictures in $out/pictures"
 exit $bad

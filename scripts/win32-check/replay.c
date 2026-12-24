@@ -1,13 +1,17 @@
 /* Checks the host for Windows by itself: `replay.exe FOLDER PAGE` carries out the changes that the
- * core made for a page of the gallery (FOLDER/PAGE.wire), compares where the views and the native
+ * core made for a page of `pages` (FOLDER/PAGE.wire), compares where the views and the native
  * controls stand with the core's own numbers (FOLDER/PAGE.frames), and then uses the page as a
  * person would, with the mouse, the wheel and the keyboard, and looks at the events that come out.
+ * `replay.exe FOLDER rules`, `attack` and `leaks` need no files: they make their own changes, as the
+ * core would and as it never would.
  * Runs on Windows as well as under Wine. With xdotool in reach the keys go through a German layout. */
 #include "replay.h"
+#include <signal.h>
 
 Frame frames[256];
 int n_frames;
 static int passed, failed;
+BOOL whole_keys;
 char said_text[8192];
 
 void check(const char *name, BOOL ok, const char *more, ...) {
@@ -22,6 +26,63 @@ void check(const char *name, BOOL ok, const char *more, ...) {
     fflush(stdout);
 }
 void same(const char *name, const char *got, const char *want) { check(name, strcmp(got, want) == 0, "got  %s\n        want %s", got, want); }
+
+/* ---- the end that nobody wants ---- */
+
+static HANDLE user; /* the thread that everything runs on */
+static volatile LONG busy_since;
+
+/* What may be a return address, for addr2line: whatever on the stack points into this program. */
+static void show_way(const CONTEXT *c) {
+    const BYTE *base = (const BYTE *)GetModuleHandleW(NULL);
+    const IMAGE_NT_HEADERS *head = (const IMAGE_NT_HEADERS *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
+    DWORD64 from = (DWORD64)base, to = from + head->OptionalHeader.SizeOfCode, prefer = head->OptionalHeader.ImageBase, at = 0;
+    SIZE_T got = 0;
+    printf("        at");
+    if (c->Rip >= from && c->Rip < to) printf(" %llx", c->Rip - from + prefer);
+    for (int i = 0, n = 0; i < 4000 && n < 24; i++) {
+        if (!ReadProcessMemory(GetCurrentProcess(), (const void *)(c->Rsp + (DWORD64)i * 8), &at, sizeof at, &got)) break;
+        if (at >= from + 0x1000 && at < to) { printf(" %llx", at - from + prefer); n++; }
+    }
+    printf("\n");
+    fflush(stdout);
+}
+static LONG WINAPI fell(EXCEPTION_POINTERS *e) {
+    printf("FAIL  the program fell over: %lx\n", e->ExceptionRecord->ExceptionCode);
+    show_way(e->ContextRecord);
+    ExitProcess(3);
+}
+/* The host stops this way when there is no memory left. */
+static void gave_up(int what) {
+    (void)what;
+    CONTEXT c;
+    RtlCaptureContext(&c);
+    printf("FAIL  the program gave up\n");
+    show_way(&c);
+    TerminateProcess(GetCurrentProcess(), 5);
+}
+static DWORD WINAPI watch(void *arg) {
+    (void)arg;
+    for (;;) {
+        Sleep(1000);
+        if (GetTickCount() - (DWORD)busy_since < 90000) continue;
+        CONTEXT c;
+        memset(&c, 0, sizeof c);
+        c.ContextFlags = CONTEXT_CONTROL;
+        SuspendThread(user);
+        GetThreadContext(user, &c);
+        printf("FAIL  nothing has happened for 90 seconds\n");
+        show_way(&c);
+        ExitProcess(4);
+    }
+}
+static void begin_watch(void) {
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &user, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    busy_since = (LONG)GetTickCount();
+    SetUnhandledExceptionFilter(fell);
+    signal(SIGABRT, gave_up);
+    CloseHandle(CreateThread(NULL, 0, watch, NULL, 0, NULL));
+}
 
 /* ---- the page ---- */
 
@@ -99,9 +160,8 @@ void focus(const char *path) { change(BN_OP_FOCUS, frame_at(path)->id, NULL, 0);
 
 /* ---- events ---- */
 
-typedef struct { uint8_t kind; uint64_t id; double time, a, b, c, d; uint32_t mods, code, len; char text[1024]; } Event;
-
-static BOOL take_event(double ms, Event *e) {
+BOOL take_event(double ms, Event *e) {
+    busy_since = (LONG)GetTickCount();
     size_t n = bn_next(ms);
     if (!n) return FALSE;
     uint8_t *b = malloc(n);
@@ -122,7 +182,7 @@ static BOOL take_event(double ms, Event *e) {
 /* A place is rounded to points. */
 const char *said(uint32_t kinds) {
     static const char *const names[] = {"none", "press", "context", "hover", "active", "focus", "key", "pointer", "wheel", "text", "select", "submit", "number", "toggle",
-        "scroll", "drag", "files", "drop", "dismiss", "env", "frame", "close"};
+        "scroll", "drag", "files", "drop", "dismiss", "env", "frame", "close", "typed", "link", "locale", "compose", "paste", "loaded"};
     size_t n = 0;
     double end = bn_now() + 3000;
     Event e;
@@ -130,15 +190,22 @@ const char *said(uint32_t kinds) {
     while (bn_now() < end && take_event(120, &e)) {
         if (!(kinds >> e.kind & 1) || e.kind >= ARRAYSIZE(names)) continue;
         for (char *c = e.text; *c; c++) if (*c == '\x1f') *c = '|'; else if (*c == '\n') *c = '/';
+        if (e.kind == BN_EV_KEY && !whole_keys) {
+            char *end_of = strchr(e.text, '|');
+            if (end_of) end_of = strchr(end_of + 1, '|');
+            if (end_of) *end_of = 0;
+        }
         char detail[1100] = "";
         switch (e.kind) {
-        case BN_EV_PRESS: case BN_EV_HOVER: case BN_EV_ACTIVE: case BN_EV_TOGGLE: case BN_EV_DRAG_OVER: snprintf(detail, sizeof detail, "=%g", e.a); break;
+        case BN_EV_LOADED: case BN_EV_PRESS: case BN_EV_HOVER: case BN_EV_ACTIVE: case BN_EV_TOGGLE: case BN_EV_DRAG_OVER: snprintf(detail, sizeof detail, "=%g", e.a); break;
         case BN_EV_NUMBER: case BN_EV_FOCUS: snprintf(detail, sizeof detail, "=%g%s", round(e.a * 10) / 10, e.kind == BN_EV_FOCUS && e.b != 0 ? "!" : ""); break;
         case BN_EV_KEY: snprintf(detail, sizeof detail, "=%s%s%s", e.text, e.a != 0 ? "" : " up", e.b != 0 ? " again" : ""); break;
         case BN_EV_POINTER: snprintf(detail, sizeof detail, "=%u:%g,%g*%g", e.code & 0xff, round(e.a), round(e.b), e.c); break;
         case BN_EV_WHEEL: snprintf(detail, sizeof detail, "=%g,%g%s", e.a, e.b, e.c != 0 ? "~" : ""); break;
+        case BN_EV_COMPOSE: snprintf(detail, sizeof detail, "=%s[%g,%g]", e.text, e.a, e.b); break;
         case BN_EV_CONTEXT: case BN_EV_SCROLL: case BN_EV_SELECT: snprintf(detail, sizeof detail, "=%g,%g", round(e.a), round(e.b)); break;
-        case BN_EV_TEXT: case BN_EV_DROP_FILES: case BN_EV_DROP_TEXT: snprintf(detail, sizeof detail, "=%s", e.text); break;
+        case BN_EV_DISMISS: if (e.a != 0) snprintf(detail, sizeof detail, "=%s", path_of(strtoull(e.text, NULL, 10))); break;
+        case BN_EV_TEXT: case BN_EV_DROP_FILES: case BN_EV_DROP_TEXT: case BN_EV_LINK: case BN_EV_LOCALE: case BN_EV_KEY_TEXT: case BN_EV_PASTE: snprintf(detail, sizeof detail, "=%s", e.text); break;
         case BN_EV_ENV: snprintf(detail, sizeof detail, "=%g,%g,%g:%u", e.a, e.b, e.c, e.mods); break;
         default: break;
         }
@@ -193,7 +260,8 @@ void key(WORD vk, BOOL up) {
     memset(&i, 0, sizeof i);
     i.type = INPUT_KEYBOARD;
     i.ki.wVk = vk;
-    i.ki.wScan = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    static const WORD pad[] = {0x52, 0x4f, 0x50, 0x51, 0x4b, 0x4c, 0x4d, 0x47, 0x48, 0x49};
+    i.ki.wScan = vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9 ? pad[vk - VK_NUMPAD0] : (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
     BOOL extended = (vk >= VK_PRIOR && vk <= VK_DOWN) || vk == VK_INSERT || vk == VK_DELETE || vk == VK_APPS;
     i.ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (extended ? KEYEVENTF_EXTENDEDKEY : 0);
     SendInput(1, &i, sizeof i);
@@ -328,8 +396,19 @@ BnPixmap shot(double x, double y, double w, double h) {
 int main(int argc, char **argv) {
     static const struct { const char *page; void (*check)(void); } pages[] = {
         {"controls", page_controls}, {"controls-open", page_open}, {"input", page_input}, {"roles", page_roles}, {"looks", page_looks}, {"images", page_images}, {"text", page_text}, {"canvas", page_canvas}};
+    static const struct { const char *page; void (*check)(void); } alone[] = {{"rules", page_rules}, {"attack", page_attack}, {"leaks", page_leaks}};
     if (argc < 3) return 2;
     const char *page = argv[2];
+    begin_watch();
+    if (argc > 3) rounds = (uint32_t)atoi(argv[3]);
+    for (size_t i = 0; i < ARRAYSIZE(alone); i++) {
+        if (strcmp(alone[i].page, page) != 0) continue;
+        if (!bn_open((const uint8_t *)"Replay", 6, 540, 640)) { printf("FAIL  no window\n"); return 2; }
+        alone[i].check();
+        bn_close();
+        printf("%d passed, %d failed\n", passed, failed);
+        return failed != 0;
+    }
     DWORD wire_len, frames_len;
     BYTE *wire = load(argv[1], page, "wire", &wire_len);
     char *text = (char *)load(argv[1], page, "frames", &frames_len);
@@ -340,8 +419,12 @@ int main(int argc, char **argv) {
     for (BnView *v = bn_host.stage; v; v = bn_next_in_tree(v, bn_host.stage)) views += v != bn_host.stage;
     check("every view of the core exists once", views == n_frames, "%d views, the core has %d", views, n_frames);
     Event e;
-    BOOL env = take_event(3000, &e) && e.kind == BN_EV_ENV;
-    check("the first event tells the size", env && e.a == 540 && e.b == 640 && e.c > 0, "kind %u: %g x %g at %g", e.kind, e.a, e.b, e.c);
+    BOOL env = take_event(3000, &e) && e.kind == BN_EV_LOCALE;
+    WCHAR *tag = bn_wide(e.text, strlen(e.text));
+    check("the first event tells the language", env && IsValidLocaleName(tag), "kind %u: %s", e.kind, e.text);
+    free(tag);
+    env = take_event(3000, &e) && e.kind == BN_EV_ENV;
+    check("the next one the size", env && e.a == 540 && e.b == 640 && e.c > 0, "kind %u: %g x %g at %g", e.kind, e.a, e.b, e.c);
     SetForegroundWindow(bn_host.window);
     hand_to(538, 638);
     said(ANY);

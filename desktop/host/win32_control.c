@@ -73,6 +73,8 @@ static void changed(BnView *v) {
     if (c->own || !c->window) bn_dirty();
 }
 
+static BOOL relayed; /* the press comes from the main window, which has looked at it already */
+
 /* What the user does to a control's window concerns the views around it as well. */
 static LRESULT CALLBACK control_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     BnView *v = (BnView *)GetWindowLongPtrW(w, GWLP_USERDATA);
@@ -89,7 +91,10 @@ static LRESULT CALLBACK control_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             bn_mouse_move(x, y);
         }
         if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
-            if (bn_dismiss(v)) return 0;
+            if (!relayed) {
+                bn_by_pointer();
+                if (bn_dismiss(v) || !bn_is_reached(v)) return 0;
+            }
             bn_focus(v, BN_BY_POINTER);
         }
         if (msg == WM_RBUTTONDOWN) { bn_mouse_down(2, x, y); return 0; }
@@ -167,6 +172,7 @@ static int units_of(const BnControlBox *c) { return c->hi > c->lo ? (int)lround(
 
 void bn_control_set(BnView *v, BnIn *in) {
     BnControl to = bn_control(in);
+    if (in->bad) return;
     BnControlBox *c = v->control;
     if (c && c->kind != to.kind) {
         bn_control_free(c);
@@ -199,7 +205,9 @@ void bn_control_set(BnView *v, BnIn *in) {
     BOOL was_endless = c->kind == BN_PROGRESS && !made && c->value < 0;
     c->lo = to.lo;
     c->hi = max(to.hi, to.lo);
-    c->value = c->kind == BN_SLIDER ? min(max(to.value, c->lo), c->hi) : to.value;
+    /* If the user moved on, the app answers that next. */
+    if (!bn_is_waiting(v, c->kind == BN_SLIDER ? BN_EV_NUMBER : BN_EV_TOGGLE)) c->value = to.value;
+    if (c->kind == BN_SLIDER) c->value = min(max(c->value, c->lo), c->hi);
     if (c->kind == BN_CHECKBOX) SendMessageW(c->window, BM_SETCHECK, c->value != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
     if (c->kind == BN_SLIDER) SendMessageW(c->window, TBM_SETPOS, TRUE, units_of(c));
     if (c->kind == BN_PROGRESS) {
@@ -257,6 +265,7 @@ void bn_control_measure(BnControl c, double *w, double *h, double *baseline) {
 
 static BnView **drawn;
 static int n_drawn, room_drawn, apart;
+static RECT drawn_in; /* around all of them */
 
 void bn_controls_begin(void) { n_drawn = apart = 0; }
 void bn_control_apart(int by) { apart += by; }
@@ -270,6 +279,7 @@ static RECT pixels(BnBox b) {
 void bn_control_cover(BnBox area) {
     if (!n_drawn) return;
     RECT r = pixels(bn_overlap(area, bn_gfx.clip)), both;
+    if (!IntersectRect(&both, &r, &drawn_in)) return;
     for (int i = 0; i < n_drawn; i++) if (IntersectRect(&both, &r, &drawn[i]->control->at)) drawn[i]->control->covered = TRUE;
 }
 
@@ -281,17 +291,15 @@ static uint32_t over_color(uint32_t top, uint32_t below) {
 
 /* The one color behind a view, or FALSE if there is more than one. */
 static BOOL ground_of(const BnView *v, uint32_t *color) {
-    const BnView *chain[128];
-    int n = 0;
-    for (const BnView *p = v->parent; p && p != bn_host.stage && n < 128; p = p->parent) chain[n++] = p;
-    BOOL plain = TRUE;
-    *color = bn_ground();
-    while (n) {
-        const BnLook *l = &chain[--n]->look;
-        if ((l->bg & 0xff) == 0xff) plain = TRUE;
-        if (l->bg & 0xff) *color = over_color(l->bg, *color);
-        if (l->n_gradients || (chain[n]->easing && l->animate & BN_ANIMATE_COLORS)) plain = FALSE;
+    const BnView *p = v->parent;
+    if (!p || p == bn_host.stage) {
+        *color = bn_ground();
+        return TRUE;
     }
+    BOOL plain = ground_of(p, color);
+    if ((p->look.bg & 0xff) == 0xff) plain = TRUE;
+    if (p->look.bg & 0xff) *color = over_color(p->look.bg, *color);
+    if (p->look.n_gradients || (p->easing && p->look.animate & BN_ANIMATE_COLORS)) plain = FALSE;
     return plain;
 }
 
@@ -447,6 +455,9 @@ void bn_control_draw(BnView *v, BnBox in) {
         if (!drawn) abort();
     }
     drawn[n_drawn++] = v;
+    c->drawn_no = bn_picture_no();
+    if (n_drawn == 1) drawn_in = c->at;
+    else UnionRect(&drawn_in, &drawn_in, &c->at);
     if (!c->own) return;
     int w = (int)lroundf((in.right - in.left) * bn_host.scale), h = (int)lroundf((in.bottom - in.top) * bn_host.scale);
     if (w <= 0 || h <= 0) return;
@@ -480,8 +491,7 @@ void bn_controls_place(void) {
     for (BnView *v = bn_host.stage; v; v = bn_next_in_tree(v, bn_host.stage)) {
         BnControlBox *c = v->control;
         if (!c || !c->window) continue;
-        BOOL here = FALSE;
-        for (int i = 0; i < n_drawn && v->seen == now && !here; i++) here = drawn[i] == v;
+        BOOL here = c->drawn_no == now;
         RECT at = c->at, clip = c->clip, both;
         if (!here || c->own || !IntersectRect(&both, &at, &clip)) SetRectEmpty(&clip);
         if (!here && !v->focused) {
@@ -595,7 +605,9 @@ void bn_control_mouse(BnView *v, int phase, float x, float y) {
         /* Its picture was pressed. The window takes the mouse and goes on by itself. */
         if (phase != 0) return;
         BnPoint p = bn_apply_to(bn_view_world(v), x, y);
+        relayed = TRUE;
         SendMessageW(c->window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM((int)(p.x * bn_host.scale) - c->at.left, (int)(p.y * bn_host.scale) - c->at.top));
+        relayed = FALSE;
         return;
     }
     if (phase == 0) c->held = TRUE;

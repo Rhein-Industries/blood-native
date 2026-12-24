@@ -851,6 +851,85 @@ static void speed(void) {
     check(*views() == 0, "a long list comes and goes");
 }
 
+/* ---- other threads ---- */
+
+enum { THREADS = 4, POSTS = 20000 };
+
+static gpointer post_many(gpointer number) {
+    uint8_t who = (uint8_t)GPOINTER_TO_UINT(number);
+    for (uint32_t i = 0; i < POSTS; i++) bn_post(&who, 1, (const uint8_t *)&i, sizeof i);
+    return NULL;
+}
+static uint32_t no_step(void *app) { (void)app; return 0; }
+
+static void posts_of_threads(void) {
+    GThread *threads[THREADS];
+    uint32_t next_of_thread[THREADS] = {0}, wrong = 0, got = 0;
+    for (guint i = 0; i < THREADS; i++) threads[i] = g_thread_new("posts", post_many, GUINT_TO_POINTER(i));
+    gint64 until = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+    while (got < THREADS * POSTS && g_get_monotonic_time() < until) {
+        /* Each post wakes: no time limit is needed. One stands here in case that is wrong. */
+        bn_wait(5000, no_step, NULL);
+        while (bn_posted()) {
+            struct { uint8_t len[4], who, i[4]; } p;
+            uint32_t i;
+            bn_read_post((uint8_t *)&p, sizeof p);
+            memcpy(&i, p.i, sizeof i);
+            wrong += p.who >= THREADS || next_of_thread[p.who]++ != i;
+            got++;
+        }
+    }
+    for (guint i = 0; i < THREADS; i++) g_thread_join(threads[i]);
+    check(got == THREADS * POSTS, "what other threads post arrives");
+    check(!wrong, "and in the order of each thread");
+}
+
+/* ---- loops of the system ---- */
+
+typedef struct { GMainLoop *loop; int steps, inner, events; gboolean end; } Inner;
+
+static uint32_t one_step(void *app) {
+    Inner *in = app;
+    in->steps++;
+    /* What one step does may lead to another. */
+    int before = in->steps;
+    bn_step();
+    in->inner += in->steps - before;
+    while (bn_next(0)) in->events++;
+    if (in->steps < 3) return 0;
+    g_main_loop_quit(in->loop);
+    return in->end;
+}
+static gboolean tick(gpointer data) {
+    (void)data;
+    probe(BN_EV_KEY, 0, 0, "a");
+    bn_step();
+    return G_SOURCE_CONTINUE;
+}
+/* As when the user sizes the window: a source of GTK's loop that has a loop of its own. */
+static gboolean hold_up(gpointer data) {
+    Inner *in = data;
+    guint ticks = g_timeout_add(5, tick, NULL);
+    g_main_loop_run(in->loop);
+    g_source_remove(ticks);
+    return G_SOURCE_REMOVE;
+}
+
+static void steps_inside(gboolean end) {
+    Inner in = {.loop = g_main_loop_new(NULL, FALSE), .end = end};
+    drain(0);
+    g_idle_add(hold_up, &in);
+    gint64 from = g_get_monotonic_time();
+    bn_wait(end ? 10000 : 200, one_step, &in);
+    gint64 took = g_get_monotonic_time() - from;
+    check(in.steps == 3 && in.inner == 0, "the app goes on inside a loop of the system");
+    check(in.events >= 3, "and hears what is queued meanwhile");
+    if (end) check(took < 5 * G_USEC_PER_SEC, "an app that ends there need not wait");
+    bn_step();
+    check(in.steps == 3, "but only while it waits");
+    g_main_loop_unref(in.loop);
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "all";
     uint32_t seeds = argc > 2 ? (uint32_t)atoi(argv[2]) : 60;
@@ -872,12 +951,19 @@ int main(int argc, char **argv) {
         ends();
         drawings(50 * seeds);
         sides();
+        steps_inside(FALSE);
+        steps_inside(TRUE);
+        posts_of_threads();
         extremes();
         cut_short();
         broken_bytes(100 * seeds);
         random_updates(seeds, 60);
     } else if (!strcmp(mode, "drawings")) {
         drawings(50 * seeds);
+    } else if (!strcmp(mode, "threads")) {
+        steps_inside(FALSE);
+        steps_inside(TRUE);
+        posts_of_threads();
     } else if (!strcmp(mode, "sides")) {
         sides();
     } else if (!strcmp(mode, "speed")) {

@@ -232,6 +232,27 @@ static void rare_texts(void) {
     drain(0);
 }
 
+/* GTK's label, which lets a text be selected, and the text that is drawn elsewhere have to agree on where a letter is. */
+static void rare_labels(void) {
+    int left[2][2], right[2][2];
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); place(1, 0, 0, 400, 400); box(1, 0xffffffff, 0, 0, FALSE);
+    for (uint64_t i = 0; i < 4; i++) {
+        create(2 + i, 1, i ? 1 + i : 0, BN_KIND_TEXT, 0); place(2 + i, i % 2 ? 200 : 0, i < 2 ? 0 : 200, 120, 150);
+        letters(2 + i, i < 2 ? BN_ALIGN_JUSTIFY : 0, i % 2, "one two three fourteen five six seven eight nine ten");
+        out->data[started + 4 + 8 + 4 + 6] = 1; /* it breaks lines */
+        if (i > 1) { u8(0); f32(0); u16(1); u32(0); u32(8); f32(30); seal(); }
+    }
+    end();
+    shoot();
+    for (int row = 0; row < 2; row++) for (int k = 0; k < 2; k++) ink(k * 200, k * 200 + 130, row * 200, 18, &left[row][k], &right[row][k]);
+    if (g_getenv("BN_SHOW")) fprintf(stderr, "      %d-%d %d-%d, %d-%d %d-%d\n", left[0][0], right[0][0], left[0][1], right[0][1], left[1][0], right[1][0], left[1][1], right[1][1]);
+    check(right[0][0] > 116 && abs(right[0][1] - 200 - right[0][0]) < 3, "a text that can be selected has both edges straight, too");
+    check(left[1][0] >= 30 && abs(left[1][1] - 200 - left[1][0]) < 3 && abs(right[1][1] - 200 - right[1][0]) < 3, "and starts as far in");
+    begin(); remove_it(1); end();
+    drain(0);
+}
+
 /* Which view the pointer finds. */
 static uint64_t found_at(float x, float y) {
     BnView *v = bn_owner(gtk_widget_pick(GTK_WIDGET(bn_stage), (double)x, (double)y, GTK_PICK_DEFAULT));
@@ -315,6 +336,7 @@ static void rare_all(void) {
     rare_pictures();
     rare_edges();
     rare_texts();
+    rare_labels();
     rare_aim();
     rare_motion();
 }

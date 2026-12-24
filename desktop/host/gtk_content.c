@@ -444,7 +444,7 @@ static void set_text(BnView *v, BnIn *in) {
         gtk_label_set_yalign(l, bn_text_at(v->layout));
         uint32_t selected = bn_selection_of(v->layout);
         set_rule(v, selected ? bn_selection_rule(selected) : NULL);
-        gtk_label_set_justify(l, t.align == BN_ALIGN_CENTER ? GTK_JUSTIFY_CENTER : (t.align == BN_ALIGN_END) != rtl ? GTK_JUSTIFY_RIGHT : GTK_JUSTIFY_LEFT);
+        gtk_label_set_justify(l, t.align == BN_ALIGN_CENTER ? GTK_JUSTIFY_CENTER : t.align == BN_ALIGN_JUSTIFY ? GTK_JUSTIFY_FILL : (t.align == BN_ALIGN_END) != rtl ? GTK_JUSTIFY_RIGHT : GTK_JUSTIFY_LEFT);
     } else {
         v->drawn_over = FALSE;
         if (v->inner) bn_view_set_inner(v, NULL);

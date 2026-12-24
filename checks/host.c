@@ -1034,6 +1034,18 @@ static void states(void) {
     op(26); f32(0); f32(30); f32(0); u8(0); str("i");
     fill_with(BLUE); fill(0);
     check(draw_it() && at(5, 5) == BLUE && at(32, 2) == RED && at(20, 20) != 0 && at(20, 20) != BLUE && at(12, 12) == 0, "a picture in the middle of a path");
+    GBytes *dots = g_bytes_new_take(g_malloc0(40000 * 4), 40000 * 4);
+    GdkTexture *wide = gdk_memory_texture_new(40000, 1, GDK_MEMORY_DEFAULT, dots, 40000 * 4);
+    char *path = g_build_filename(g_get_tmp_dir(), "bn-wide.png", NULL);
+    gdk_texture_save_to_png(wide, path);
+    begin_drawing();
+    P(27, 0, 0, 1, 1, 0, 0, 20, 20); str(path);
+    fill_with(BLUE); P(11, 20, 0, 20, 20);
+    check(draw_it() && at(30, 5) == BLUE, "a picture too large for Cairo does not stop what comes after it");
+    g_remove(path);
+    g_free(path);
+    g_object_unref(wide);
+    g_bytes_unref(dots);
 }
 
 static void writing(void) {

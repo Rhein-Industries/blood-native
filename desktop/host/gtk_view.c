@@ -454,6 +454,8 @@ static void snapshot(GtkWidget *w, GtkSnapshot *snap) {
     gboolean clip = l.clip || v->kind == BN_KIND_SCROLL;
     GskRoundedRect hole = bn_inner_outline(&l, shape, (BnSides){0});
     if (clip) bn_push_outline(snap, &l, &hole);
+    /* GTK's label knows nothing of an indent, and makes its layout anew at any time. */
+    if (GTK_IS_LABEL(v->inner) && pango_layout_get_indent(v->layout)) pango_layout_set_indent(gtk_label_get_layout(GTK_LABEL(v->inner)), pango_layout_get_indent(v->layout));
     /* What is selected is behind the letters. */
     if (v->drawn_over) { add_children(v, &p); bn_rough = rough; }
     add_content(v, &l, part(&p), shape, width, height);

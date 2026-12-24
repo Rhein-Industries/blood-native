@@ -3,6 +3,7 @@
 ///
 /// `checks FROM TO` tries only the random trees with these numbers, so that several can run at once.
 /// `checks work` runs an app that works in the background.
+/// `checks speed` and `checks soak [UPDATES]` need no window: see `speed.blood` and `soak.blood`.
 namespace checks
 
 priv fn dump() -> str needs { desktop.Probe } {
@@ -53,7 +54,14 @@ priv fn grow(mut v: native.View<None>, mut seed: u64, depth: u64) {
             3 => v.checkbox(key, WORDS[next(mut seed) % 6], next(mut seed) % 2 == 0) { _on => None.Nothing }
             4 => v.slider(key, 1.0, 0.0, 9.0) { _x => None.Nothing }
             5 if depth > 0 => {
-                let _ = v.open(key, (move s).h(80.0), native.WANTS_SCROLL, native.Access {}, .Scroll(native.ScrollAxes {}))
+                // Some begin at the bottom or at the right.
+                let across = next(mut seed) % 3 == 0
+                let t = (move s).h(80.0).w(120.0)
+                t.box.dir = if across { .Row } else if next(mut seed) % 2 == 0 { .ColumnReverse } else { .Column }
+                if across { t.reading = .Rtl }
+                t.box.overflow_x = if across { .Scroll } else { .Hidden }
+                t.box.overflow_y = if across { .Hidden } else { .Scroll }
+                let _ = v.open(key, move t, native.WANTS_SCROLL, native.Access {}, .Scroll(native.ScrollAxes { x: across, y: !across }))
                 grow(mut v, mut seed, depth - 1)
                 v.close()
             }
@@ -100,7 +108,8 @@ priv fn differences(scene: native.Scene, text: str) -> str {
     move out
 }
 
-/// Lets GTK lay out, and returns the events that came in, leaving out sizes and frames.
+/// Lets GTK lay out, and returns the events that came in, leaving out sizes and frames, and how far a view
+/// is scrolled, which GTK also says when the app did it.
 priv fn settle() -> u64 needs { desktop.Host } {
     let n: u64 = 0
     for _ in 0..4u64 {
@@ -109,6 +118,7 @@ priv fn settle() -> u64 needs { desktop.Host } {
             match desktop.next_signal(200.0) {
                 .Frame | .Idle => break
                 .Env(_) => {}
+                .Input(e) if e.input is .Scroll(_) => {}
                 _ => n += 1
             }
         }
@@ -123,7 +133,7 @@ priv fn check_random(mut r: Report, env: native.Env, from: u64, to: u64) needs {
     for seed in from..to {
         let ops = scene.render<Tree, None>(Tree { seed: seed * 977 }, draw_tree)
         let some = ops.len() > 0
-        desktop.show(scene.nodes, native.Update { ops: move ops, commands: [] })
+        desktop.show(scene.nodes, native.Update { ops: move ops, commands: scene.asked() })
         if some { events += settle() }
         let wrong = differences(scene, dump())
         if !wrong.is_empty() {
@@ -137,6 +147,61 @@ priv fn check_random(mut r: Report, env: native.Env, from: u64, to: u64) needs {
     let ops = native.diff(scene.nodes, [])
     desktop.show([], native.Update { ops: move ops, commands: [] })
     r.check("nothing is left", dump(), "")
+}
+
+@derive(Copy) priv struct Backwards { count: u64 }
+
+/// A row that is read from the right, and a list that begins at the bottom as a chat does.
+priv fn draw_backwards(b: Backwards, mut v: native.View<None>) {
+    let row = style.new().row().w(200.0).h(40.0).border(3.0, style.rgb(0x333333))
+    row.reading = .Rtl
+    v.scroll("row", move row, native.ScrollAxes { x: true, y: false }) { mut v => for i in 0..b.count { v.text("$i", "Number $i", style.new().w(60.0)) } }
+    let list = style.new().w(200.0).h(100.0)
+    list.box.dir = .ColumnReverse
+    v.scroll("list", move list) { mut v => for i in 0..b.count { v.text("$i", "Number $i", style.new().h(24.0)) } }
+}
+
+/// Shows `b` and returns where GTK has the first of the row and of the list and whether all stand where the
+/// core put them.
+priv fn show_backwards(mut scene: native.Scene, b: Backwards) -> str needs { desktop.Host, desktop.Probe, native.Gauge } {
+    let ops = scene.render(b, draw_backwards)
+    desktop.show(scene.nodes, native.Update { ops: move ops, commands: scene.asked() })
+    let _ = settle()
+    let out = ""
+    for path in [["row", "0"], ["list", "0"]] {
+        let id = "${native.id(path)}"
+        for line in dump().split("\n") {
+            let f = line.split(" ")
+            if f.len() > 6 && f[1] == id { out.push("${f[3]} ${f[4]} ") }
+        }
+    }
+    out.push(differences(scene, dump()))
+    move out
+}
+
+priv fn check_backwards(mut r: Report, env: native.Env) needs { desktop.Host, desktop.Probe, native.Gauge, std.sys.Stdio } {
+    // Where things stand is counted from the left, whichever way this desktop reads.
+    let here = env
+    here.rtl = false
+    let scene = native.Scene.new(here)
+    let start = "137 3 0 116 "
+    r.check("what begins at the right or at the bottom starts there", show_backwards(mut scene, Backwards { count: 12 }), start)
+    r.check("and stays there with more of it", show_backwards(mut scene, Backwards { count: 20 }), start)
+    let row = native.id(["row"])
+    let _ = desktop.Probe.act(SCROLL, row, 500.0, 0.0, "")
+    while true {
+        match desktop.next_signal(100.0) {
+            .Input(e) => scene.mem.note(e)
+            .Env(_) | .Frame => {}
+            _ => break
+        }
+    }
+    // It began at 20 * 60 - 194 = 1006.
+    r.check("how far the user scrolled it counts from there", "${scene.mem.scroll(row).x.to_u64()} ${show_backwards(mut scene, Backwards { count: 30 })}", "500 643 3 0 116 ")
+    r.check("which the app hears", "${scene.mem.scroll(row).x.to_u64()}", "1100")
+    r.check("with little in it nothing is scrolled", show_backwards(mut scene, Backwards { count: 2 }), start)
+    let ops = native.diff(scene.nodes, [])
+    desktop.show([], native.Update { ops: move ops, commands: [] })
 }
 
 priv enum Msg { Press, Tick(bool), Name(str), Level(f64), Card, Close, Open, Escape }
@@ -523,7 +588,7 @@ priv fn window() -> native.Env needs { desktop.Host } {
     native.Env {}
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let r = Report {}
     let args = std.os.args()
     if (args.get(0) ?? "") == "speed" {
@@ -534,6 +599,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         provide { desktop.Host, desktop.Bell, Loops, std.sys.Clock.Live, std.tasks.PoolTasks } { check_work(mut r) }
         return if r.failed == 0 { 0 } else { 1 }
     }
+    if (args.get(0) ?? "") == "soak" { return if soak(std.num.max(std.num.parse_u64(args.get(1) ?? "20000") ?? 20000, 4)) { 0 } else { 1 } }
     let from = std.num.parse_u64(args.get(0) ?? "1") ?? 1
     let to = std.num.parse_u64(args.get(1) ?? "401") ?? 401
     provide { desktop.Host, desktop.Bell, desktop.Probe, desktop.Sizes } {
@@ -543,6 +609,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         }
         let env = window()
         check_random(mut r, env, from, to)
+        check_backwards(mut r, env)
         check_input(mut r, env)
         check_keys(mut r, env)
         check_typing(mut r, env)

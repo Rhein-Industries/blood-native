@@ -418,7 +418,7 @@ app.answer("all", "withdraw-all", "all")
 check("and then the rest", until(lambda: notices.last("CloseNotification") == (3,)), notices.last("CloseNotification"))
 app.answer("mail", "picture-note", "mail", "/tmp/a.png")
 check("a picture goes with it", notices.last("Notify")[6].get("image-path") == "/tmp/a.png", notices.last("Notify"))
-for what in ("name", "about", "pictures"):
+for what in ("name", "about"):
     check(f"Linux has no `{what}` and says so", "Refusal.Unavailable" in app.answer("no", what, "no"), app.lines[-1:])
 badges = []
 bus.signal_subscribe(None, "com.canonical.Unity.LauncherEntry", "Update", None, None, 0, lambda *a: badges.append(a[5].unpack()))
@@ -922,6 +922,49 @@ if box:
     subprocess.run(["xdotool", "windowfocus", "--sync", box])
     key("Escape")
 check("a file dialog that is cancelled gives no files", app.hears(r'^Files \{ tag: f, paths: \[\] \}'), app.lines[-1:])
+# Pictures: what is small enough and every program reads stays as it is, the rest is made anew.
+subprocess.run([sys.executable, "-c", f"""
+import gi
+gi.require_version('GdkPixbuf', '2.0')
+from gi.repository import GdkPixbuf
+p = GdkPixbuf.Pixbuf.new(0, False, 8, 64, 32); p.fill(0x2060ffff)
+p.savev({HOME + '/wide.png'!r}, 'png', [], []); p.savev({HOME + '/camera.bmp'!r}, 'bmp', [], [])
+"""], check=True)
+
+
+def picks(path, *how):
+    app.ask("pictures", "pp", *how)
+    box = dialog()
+    settle(800)
+    if box:
+        subprocess.run(["xdotool", "windowfocus", "--sync", box])
+        if path:
+            # Pasted at once: typed letter by letter, the dialog completes names in between.
+            offer = subprocess.Popen(["xclip", "-selection", "clipboard"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+            offer.stdin.write(path)
+            offer.stdin.close()
+            settle(300)
+            key("ctrl+l")
+            settle(500)
+            key("ctrl+a", "ctrl+v")
+            settle(800)
+            key("Return")
+        else:
+            key("Escape")
+    return app.hears(r"^(Pictures|Failed) \{ tag: pp\b") or "nothing"
+
+
+line = picks(f"{HOME}/wide.png", "1")
+check("a picture that will do is the person's own file", f"path: {HOME}/wide.png, name: wide.png, mime_type: image/png, width: 64, height: 32" in line, line)
+line = picks(f"{HOME}/wide.png", "1", "16")
+check("a larger one is made smaller", "name: wide.png, mime_type: image/png, width: 16, height: 8" in line and f"path: {HOME}" not in line, line)
+line = picks(f"{HOME}/camera.bmp", "1")
+check("one that few programs read becomes a JPEG", "name: camera.jpg, mime_type: image/jpeg, width: 64, height: 32" in line, line)
+line = picks(f"{HOME}/plain.txt", "1")
+check("what is no picture is told", "Refusal.Invalid" in line, line)
+line = picks("", "3")
+check("no pictures where the person changes their mind", "Pictures { tag: pp, pictures: [] }" in line, line)
+
 app.ask("pick", "s", "save", HOME)
 box = dialog()
 settle(800)

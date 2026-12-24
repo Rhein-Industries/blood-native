@@ -432,7 +432,7 @@ void bn_sys_ask(const uint8_t *bytes, size_t len) {
     case BN_ASK_COLOR: color_ask(tag); break;
     case BN_ASK_SHARE: failed(tag, BN_NO_UNAVAILABLE, "Linux has no way to share with other apps"); break;
     case BN_ASK_HANDOFF: failed(tag, BN_NO_UNAVAILABLE, "Linux cannot hand an address to another device"); break;
-    case BN_ASK_PICTURES: failed(tag, BN_NO_UNAVAILABLE, "Linux has no dialog for pictures: open files instead"); break;
+    case BN_ASK_PICTURES: pictures_ask(tag, &in); break;
     case BN_ASK_PERFORM: {
         g_autofree char *role = in_text(&in);
         if (carry_out_role(role)) done(tag);

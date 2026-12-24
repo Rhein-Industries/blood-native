@@ -1,0 +1,127 @@
+// Ported from nsh crates/nsh-core/src/runtime/updater.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// What the scripted server does with one request.
+priv enum Step {
+    /// Everything from the offset on: 206 after the start, else 200.
+    Serve,
+    /// `bytes` from the offset on, then the connection breaks.
+    Drop { bytes: u64 },
+    /// At most `bytes` from the offset on, as a complete 206.
+    Slice { bytes: u64 },
+    /// `bytes` from the offset on, then the body ends as if that were all.
+    Short { bytes: u64 },
+    /// All of it as 200, whatever the offset.
+    IgnoreRange,
+    /// Only a status.
+    Status { code: u16 },
+    /// No reply. `again` as in [[Unreachable]].
+    Refuse { why: str, again: bool },
+    /// A 206 that starts at the wrong byte.
+    Misaligned,
+}
+
+/// A server in memory: its files by URL, what it does with each request, and what it was asked.
+priv struct Server {
+    files: std.Map<str, Vec<u8>>
+    /// Taken in order. `Serve` when it runs out.
+    script: Vec<Step>
+    asked: Vec<(str, u64)> = []
+    /// The rest of each open body, and whether it breaks off.
+    bodies: Vec<(Vec<u8>, bool)> = []
+    /// What a read returns at most.
+    piece: u64
+    closed: u64 = 0
+}
+
+priv fn server(files: std.Map<str, Vec<u8>>, script: Vec<Step>, piece: u64) -> std.sync.Shared<std.sync.Mutex<Server>> {
+    std.sync.Shared.new_mutex<Server>(Server { files: files.clone(), script: script.clone(), piece })
+}
+
+priv fn one_file(url: str, bytes: [u8], script: Vec<Step>) -> std.sync.Shared<std.sync.Mutex<Server>> {
+    let files: std.Map<str, Vec<u8>> = std.Map.new()
+    files.insert(url.clone(), bytes.to_vec())
+    server(files, script, 7)
+}
+
+/// The byte offsets asked for, in order. The server is done.
+priv fn offsets(move shelf: std.sync.Shared<std.sync.Mutex<Server>>) -> Vec<u64> {
+    let (out, all_closed) = std.sync.Shared.with_mutex<Server, (Vec<u64>, bool)>(shelf, |mut s: Server| -> (Vec<u64>, bool) {
+        let out: Vec<u64> = []
+        for (_, at) in s.asked { out.push(at) }
+        (move out, s.closed == s.bodies.len())
+    })
+    release_server(move shelf)
+    assert all_closed
+    out
+}
+
+priv fn answer(mut s: Server, url: str, offset: u64) -> Reply fails { Unreachable } {
+    s.asked.push((url.clone(), offset))
+    let step = s.script.remove(0) ?? Step.Serve
+    let .Some(file) = s.files.get_cloned(url) else { return keep(mut s, [], false, Reply { body: 0, status: 404 }) }
+    let from = std.num.min<u64>(offset, file.len())
+    let total: Option<u64> = .Some(file.len())
+    let status: u16 = if offset == 0 { 200 } else { 206 }
+    let left = file.len() - from
+    match step {
+        .Serve => keep(mut s, file[from..], false, Reply { body: 0, status, start: from, total }),
+        .Drop { bytes } => keep(mut s, file[from..from + std.num.min<u64>(bytes, left)], true, Reply { body: 0, status, start: from, total }),
+        .Slice { bytes } => keep(mut s, file[from..from + std.num.min<u64>(bytes, left)], false, Reply { body: 0, status: 206, start: from, total }),
+        .Short { bytes } => keep(mut s, file[from..from + std.num.min<u64>(bytes, left)], false, Reply { body: 0, status, start: from, total }),
+        .IgnoreRange => keep(mut s, file, false, Reply { body: 0, status: 200, total }),
+        .Status { code } => keep(mut s, b"<html>", false, Reply { body: 0, status: code }),
+        .Refuse { why, again } => fail Unreachable { why, again },
+        .Misaligned => keep(mut s, file, false, Reply { body: 0, status: 206, start: from + 1, total }),
+    }
+}
+
+priv fn keep(mut s: Server, body: [u8], breaks: bool, reply: Reply) -> Reply {
+    s.bodies.push((body.to_vec(), breaks))
+    Reply { body: s.bodies.len() - 1, ..reply }
+}
+
+priv fn release_server(move s: std.sync.Shared<std.sync.Mutex<Server>>) { std.sync.Shared.release_mutex<Server>(move s) }
+
+priv layer Scripted(move shelf: std.sync.Shared<std.sync.Mutex<Server>>): Transport {
+    let shared: std.sync.Shared<std.sync.Mutex<Server>> = move shelf
+    defer release_server(move shared)
+    fn open(url: str, offset: u64) -> Reply fails { Unreachable } {
+        std.sync.Shared.with_mutex<Server, Result<Reply, Unreachable>>(shared, |mut s: Server| -> Result<Reply, Unreachable> { try answer(mut s, url, offset) })?
+    }
+    fn read(body: u64, mut into: std.bytes.Bytes) -> u64 fails { Unreachable } {
+        let chunk = std.sync.Shared.with_mutex<Server, Option<Vec<u8>>>(shared, |mut s: Server| -> Option<Vec<u8>> {
+            let (rest, breaks) = s.bodies[body].clone()
+            let n = std.num.min<u64>(s.piece, rest.len())
+            if n == 0 && breaks { return .None }
+            s.bodies[body] = (rest[n..].to_vec(), breaks)
+            .Some(rest[..n].to_vec())
+        })
+        let .Some(chunk) = move chunk else { fail Unreachable { why: "connection reset" } }
+        into.push_bytes(chunk)
+        chunk.len()
+    }
+    fn close(body: u64) {
+        std.sync.Shared.with_mutex<Server, ()>(shared, |mut s: Server| -> () { s.closed += 1 })
+    }
+}
+
+test "a scripted server answers as told" {
+    let s = one_file("https://x.dev/a", b"0123456789", [.Slice { bytes: 3 }, .Status { code: 503 }])
+    defer release_server(move s)
+    provide { Scripted(s.share()) } {
+        let first = Transport.open("https://x.dev/a", 4)?
+        assert first.status == 206 && first.start == 4 && first.total == .Some(10)
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert Transport.read(first.body, mut got)? == 3 && got.view_of() == b"456"
+        assert Transport.read(first.body, mut got)? == 0
+        Transport.close(first.body)
+        let second = Transport.open("https://x.dev/a", 0)?
+        assert second.status == 503
+        Transport.close(second.body)
+        let missing = Transport.open("https://x.dev/b", 0)?
+        assert missing.status == 404
+        Transport.close(missing.body)
+    }
+    assert offsets(s.share()) == [4, 0, 0]
+}

@@ -1,0 +1,216 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/state/transaction.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Transactions: a change to an editor's state, before it is made.
+namespace richtext
+
+/// Where a change came from, for what treats changes differently by that.
+@derive(Eq, Show) pub enum Origin {
+    /// A key binding or a menu.
+    User
+    /// Typing and input methods.
+    Input
+    Paste
+    Drop
+    /// Someone else's change, by who they are.
+    Remote { name: str }
+    /// Undo or redo.
+    History
+    /// A part that extends the editor, by its name.
+    Plugin { name: str }
+    /// The app's own code.
+    Api
+}
+
+/// A change to an `EditorState`: steps, and the selection and marks after them. `EditorState.tr`
+/// makes one and `EditorState.apply` puts it in effect.
+///
+/// The steps are made on `transform`; the selection moves along with them.
+pub struct Transaction {
+    pub transform: Transform
+    /// When it was made, in milliseconds. Changes with no time are never undone together.
+    pub time: Option<u64> = .None
+    pub origin: Option<Origin> = .None
+    /// Whether undo takes it back. A change that it does not is worked around, as someone else's is.
+    pub is_undoable: bool = true
+    /// Made in answer to another transaction, and undone with it.
+    pub is_appended: bool = false
+    /// Changes of the same composition of an input method are undone together.
+    pub composition: Option<i64> = .None
+    /// It and what comes after it are not undone together with what was done before.
+    pub closes_history: bool = false
+    /// How many of the state's last steps it takes back and makes again after others, for editing
+    /// together. Its mapping must say which mirror each other.
+    pub rebased: Option<u64> = .None
+    /// Asks that the selection be scrolled into view.
+    pub is_scrolling: bool = false
+    /// Anything else for who reads it.
+    pub meta: Attrs = Attrs {}
+    priv base_revision: u64
+    /// The selection after `selection_steps` steps.
+    priv selection: Selection
+    priv selection_steps: u64 = 0
+    priv is_selection_set: bool = false
+    /// The marks after `marks_steps` steps. A step after those clears them.
+    priv stored_marks: Option<Vec<Mark>> = .None
+    priv marks_steps: u64 = 0
+    priv is_marks_set: bool = false
+    /// What it does to the history, when it is an undo or redo.
+    priv travel: Option<Travel> = .None
+}
+
+/// The document after the steps.
+pub fn Transaction.doc(tr: Transaction) -> view Node { tr.transform.doc }
+
+/// The selection after the steps: the one that was set, moved by the steps made since.
+pub fn Transaction.selection(tr: Transaction, schema: Schema) -> Selection {
+    let steps = tr.transform.steps.len()
+    if tr.selection_steps == steps { return tr.selection }
+    tr.selection.map(tr.transform.doc, schema, tr.transform.mapping.part(tr.selection_steps, steps))
+}
+
+/// Selects something in the document as it is now, and clears the stored marks.
+pub fn Transaction.set_selection(mut tr: Transaction, selection: Selection) fails { Error } {
+    selection.check(tr.transform.doc)?
+    tr.selection = selection
+    tr.selection_steps = tr.transform.steps.len()
+    tr.is_selection_set = true
+    tr.stored_marks = .None
+    tr.marks_steps = tr.selection_steps
+    tr.is_marks_set = false
+}
+
+/// Whether a selection was set.
+pub fn Transaction.is_selection_set(tr: Transaction) -> bool { tr.is_selection_set }
+
+/// The marks that text typed next gets, where they are set. A step since clears them.
+pub fn Transaction.stored_marks(tr: Transaction) -> Option<Vec<Mark>> {
+    if tr.marks_steps < tr.transform.steps.len() { .None } else { tr.stored_marks.clone() }
+}
+
+/// Sets the marks that text typed next gets. None leaves it to the text around it.
+pub fn Transaction.set_stored_marks(mut tr: Transaction, move marks: Option<Vec<Mark>>) {
+    tr.stored_marks = move marks
+    tr.marks_steps = tr.transform.steps.len()
+    tr.is_marks_set = true
+}
+
+/// Whether the stored marks were set, and not cleared since.
+pub fn Transaction.is_marks_set(tr: Transaction) -> bool { tr.is_marks_set && tr.marks_steps == tr.transform.steps.len() }
+
+/// Sets the stored marks, unless text typed next gets these marks as it is.
+pub fn Transaction.ensure_marks(mut tr: Transaction, schema: Schema, marks: Vec<Mark>) {
+    let has = tr.marks_at(tr.selection(schema).from())
+    if has != marks { tr.set_stored_marks(.Some(marks.clone())) }
+}
+
+/// Text typed next also gets this mark.
+pub fn Transaction.add_stored_mark(mut tr: Transaction, schema: Schema, mark: Mark) {
+    let marks = mark.add_to_set(schema, tr.marks_at(tr.selection(schema).head()))
+    tr.ensure_marks(schema, marks)
+}
+
+/// Text typed next does not get these marks.
+pub fn Transaction.remove_stored_mark(mut tr: Transaction, schema: Schema, which: MarkMatch) {
+    let marks = tr.marks_at(tr.selection(schema).head())
+    let gone = pick_marks(which, marks)
+    tr.ensure_marks(schema, marks.filter({ m => !gone.contains(m) }))
+}
+
+/// The stored marks, or else those of text put in at `pos`.
+priv fn Transaction.marks_at(tr: Transaction, pos: u64) -> Vec<Mark> {
+    if tr.stored_marks() is .Some(marks) { return marks.clone() }
+    resolve_in(tr.transform.doc, pos).marks()
+}
+
+/// The stored marks, or else those that text gets in the place of what is between two positions.
+priv fn Transaction.marks_for(tr: Transaction, from: u64, to: u64) -> Vec<Mark> {
+    if from == to || tr.stored_marks() is .Some(_) { return tr.marks_at(from) }
+    resolve_in(tr.transform.doc, from).marks_across(resolve_in(tr.transform.doc, to)) ?? []
+}
+
+/// Replaces what is selected with a slice and puts the selection after it. Of cells, the head gets it
+/// and the others become empty.
+pub fn Transaction.replace_selection(mut tr: Transaction, schema: Schema, slice: Slice) fails { Error } {
+    let s = tr.selection(schema)
+    let start = tr.transform.steps.len()
+    if s is .Cells { .. } {
+        let is_first = true
+        for range in s.ranges(tr.transform.doc) {
+            let steps = tr.transform.steps.len()
+            let map = tr.transform.mapping.part(start, steps)
+            let from = map.map_result(range.from, .After).pos
+            let to = map.map_result(range.to, .After).pos
+            tr.transform.replace(schema, from, to, if is_first { slice } else { Slice.empty() })?
+            is_first = false
+        }
+        let end = tr.transform.mapping.map_from(start, s.to(), .After)
+        if Selection.find_from(tr.transform.doc, end, .Backward) is .Some(found) { tr.set_selection(found)? }
+        return
+    }
+    tr.transform.replace_range(schema, s.from(), s.to(), slice)?
+    select_changed(mut tr, start, if ends_in_text(slice) { .Backward } else { .Forward })?
+}
+
+/// Whether what comes after a slice goes in the text it ends in.
+priv fn ends_in_text(slice: Slice) -> bool {
+    let level: view Fragment = slice.content
+    let is_in_textblock = false
+    for _ in 0..slice.open_end {
+        let .Some(n) = level.last() else { return is_in_textblock }
+        is_in_textblock = n.is_textblock()
+        level = n.content
+    }
+    match level.last() { .Some(n) => n.is_inline(), .None => is_in_textblock }
+}
+
+/// Selects the end of what the steps from `start` on put in, or the nearest place after or before it.
+priv fn select_changed(mut tr: Transaction, start: u64, first: Direction) fails { Error } {
+    let last = tr.transform.steps.len()
+    if last <= start { return }
+    let changes = tr.transform.mapping.maps[last - 1].changes()
+    if changes.len() == 0 { return }
+    tr.set_selection(Selection.near(tr.transform.doc, changes[0].new_end, first))?
+}
+
+/// Replaces what is selected with a node and puts the selection after it. The node gets the marks
+/// that text there would, unless `inherit_marks` is false.
+pub fn Transaction.replace_selection_with(mut tr: Transaction, schema: Schema, move node: Node, inherit_marks: bool = true) fails { Error } {
+    let s = tr.selection(schema)
+    let start = tr.transform.steps.len()
+    let is_inline = node.is_inline()
+    let marked = if inherit_marks { (move node).with_marks(tr.marks_for(s.from(), s.to())) } else { move node }
+    let others: Vec<Range> = if s is .Cells { .. } { s.ranges(tr.transform.doc) } else { [] }
+    tr.transform.replace_range_with(schema, s.from(), s.to(), marked)?
+    select_changed(mut tr, start, if is_inline { .Backward } else { .Forward })?
+    for i in 1..others.len() {
+        let from = tr.transform.mapping.map_from(start, others[i].from, .After)
+        let to = tr.transform.mapping.map_from(start, others[i].to, .After)
+        tr.transform.delete_range(schema, from, to)?
+    }
+}
+
+/// Deletes what is selected.
+pub fn Transaction.delete_selection(mut tr: Transaction, schema: Schema) fails { Error } {
+    tr.replace_selection(schema, Slice.empty())?
+}
+
+/// Replaces what is selected with text, as typing does: it gets the stored marks or those of what is
+/// around it. No text deletes what is selected.
+pub fn Transaction.insert_text(mut tr: Transaction, schema: Schema, text: str) fails { Error } {
+    if text == "" {
+        tr.delete_selection(schema)?
+    } else {
+        tr.replace_selection_with(schema, schema.text(text, []))?
+    }
+}
+
+/// As `insert_text`, between two positions. A selection that is not a cursor becomes one at its end.
+pub fn Transaction.insert_text_at(mut tr: Transaction, schema: Schema, text: str, from: u64, to: u64) fails { Error } {
+    if text == "" {
+        tr.transform.delete_range(schema, from, to)?
+        return
+    }
+    check_range(tr.transform.doc, from, to)?
+    tr.transform.replace_range_with(schema, from, to, schema.text(text, tr.marks_for(from, to)))?
+    let s = tr.selection(schema)
+    if !s.is_empty() { tr.set_selection(Selection.near(tr.transform.doc, s.to()))? }
+}

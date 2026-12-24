@@ -1,0 +1,251 @@
+// Ported from nsh crates/nsh-base/src/diff/files.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace diffview
+
+/// Two hunks of a file, one of a renamed file without a last line break, and a binary file.
+priv const THREE_FILES: str = """
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -10,3 +10,3 @@ fn a
+ one
+-two
++TWO
+ three
+@@ -20,2 +20,3 @@ fn b
+ x
++y
+ z
+diff --git a/b.txt b/c.txt
+similarity index 90%
+rename from b.txt
+rename to c.txt
+--- a/b.txt
++++ b/c.txt
+@@ -1,2 +1,1 @@
+-gone
+ kept
+\\ No newline at end of file
+diff --git a/logo.png b/logo.png
+Binary files a/logo.png and b/logo.png differ
+"""
+
+priv fn joined(patch: str) -> Joined { join_files((try parse_patch(patch)).ok() ?? [], "", false) }
+
+/// Reads the colors of `lines`, at most `most` lines.
+priv fn reads(mut segments: Vec<Segment>, text: str, lines: Span, most: u64) -> bool {
+    let left = most
+    read_on(mut segments, text, lines_of(text), lines, mut left)
+}
+
+/// The rows of a tree in short.
+priv fn shown(rows: Vec<TreeRow>) -> Vec<str> { ["${r.depth} ${r.name} ${r.files} +${r.added} -${r.deleted}" for r in rows] }
+
+priv fn info(path: str, added: u64, deleted: u64) -> FileInfo { FileInfo { path: path.clone(), added, deleted } }
+
+priv fn files_from(patch: str) -> Files {
+    let f = Files {}
+    let j = joined(patch)
+    f.set(std.mem.take(mut j.sections))
+    move f
+}
+
+test "files join with their lines and hunks in order" {
+    let j = joined(THREE_FILES)
+    assert j.old == "one\ntwo\nthree\nx\nz\ngone\nkept\n"
+    // The last line of c.txt got a line break.
+    assert j.new == "one\nTWO\nthree\nx\ny\nz\nkept\n"
+    assert j.sections.len() == 3
+    let a = j.sections[0].info.clone()
+    let c = j.sections[1].info.clone()
+    let png = j.sections[2].info.clone()
+    assert j.sections[0].at == at(0, 0) && j.sections[0].first_header == 0
+    assert j.sections[1].at == at(5, 6) && j.sections[1].first_header == 2
+    assert j.sections[2].at == at(7, 7) && j.sections[2].first_header == 3
+    assert a == FileInfo { path: "a.rs", hunks: 2, added: 2, deleted: 1 }
+    assert c == FileInfo { index: 1, path: "c.txt", old_path: .Some("b.txt"), status: .Renamed, hunks: 1, first_hunk: 2, deleted: 1 }
+    assert png == FileInfo { index: 2, path: "logo.png", binary: true, first_hunk: 3 }
+    assert j.diff.hunks == [hunk(1, 2, 1, 2), hunk(4, 4, 4, 5), hunk(5, 6, 6, 6)]
+    assert j.diff.stats() == Stats { added: 2, deleted: 2 }
+    // Numbers start again at each hunk.
+    assert j.old_numbers == [Numbering { line: 0, number: 10 }, Numbering { line: 3, number: 20 }, Numbering { line: 5, number: 1 }]
+    assert j.new_numbers == [Numbering { line: 0, number: 10 }, Numbering { line: 3, number: 20 }, Numbering { line: 6, number: 1 }]
+}
+
+test "a line belongs to the file it starts in" {
+    assert Files {}.file_of(.Old, 0) == .None
+    let f = files_from(THREE_FILES)
+    assert f.file_of(.Old, 4) == .Some(0)
+    assert f.file_of(.Old, 5) == .Some(1)
+    assert f.file_of(.New, 5) == .Some(0)
+    assert f.file_of(.New, 6) == .Some(1)
+    assert f.lines(0, .New, 7) == span(0, 6)
+    assert f.lines(1, .New, 7) == span(6, 7)
+    assert f.lines(2, .New, 7) == span(7, 7)
+}
+
+test "files show under their headers and collapse" {
+    let j = joined(THREE_FILES)
+    let f = files_from(THREE_FILES)
+    let r = f.rows(j.old, j.new, .Unified)
+    assert r[0] == Row.File(0)
+    assert file_row(r, 1) == .Some(10)
+    assert file_row(r, 2) == .Some(14)
+    assert r.len() == 15
+    // The third header of all, then line 5 of the joined text in hunk 2.
+    assert r[11] == Row.Header(2)
+    assert r[12] == del(5, 2)
+    assert f.header(1) == "fn b"
+    assert f.header(2) == ""
+    assert f.toggle("a.rs")
+    assert f.is_collapsed(0) && (f.file(0) ?? FileInfo {}).collapsed
+    assert !f.collapse("a.rs", true)
+    r = f.rows(j.old, j.new, .Unified)
+    assert r[0] == Row.File(0) && r[1] == Row.File(1)
+    assert r.len() == 6
+    assert f.toggle("a.rs")
+    assert file_row(f.rows(j.old, j.new, .Split, false), 0) == .None
+    assert !f.toggle("missing")
+}
+
+test "a file stays collapsed while the patch has it" {
+    let f = files_from(THREE_FILES)
+    f.collapse("c.txt", true)
+    let again = joined(THREE_FILES)
+    f.set(std.mem.take(mut again.sections))
+    assert f.list()[1].collapsed
+    let other = joined("--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\n")
+    f.set(std.mem.take(mut other.sections))
+    let last = joined(THREE_FILES)
+    f.set(std.mem.take(mut last.sections))
+    assert !f.list()[1].collapsed
+}
+
+test "files without hunks have none" {
+    let patch = """
+diff --git a/empty0.txt b/empty0.txt
+new file mode 100644
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,2 +1,2 @@
+-old_a
++new_a
+ keep
+diff --git a/empty1.txt b/empty1.txt
+rename from old_empty.txt
+rename to empty1.txt
+diff --git a/b.rs b/b.rs
+--- a/b.rs
++++ b/b.rs
+@@ -1,1 +1,1 @@
+-old_b
++new_b
+diff --git a/empty2.txt b/empty2.txt
+deleted file mode 100644
+"""
+    let f = files_from(patch)
+    let statuses = [i.status for i in f.list()]
+    assert statuses == [FileStatus.Added, FileStatus.Modified, FileStatus.Renamed, FileStatus.Modified, FileStatus.Deleted]
+    assert f.file_of_hunk(0) == .Some(1)
+    assert f.file_of_hunk(1) == .Some(3)
+    assert f.file_of_hunk(2) == .None
+    assert f.index("b.rs") == .Some(3)
+}
+
+test "ignoring whitespace drops changes of a patch" {
+    let patch = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-a  b\n+a b\n-c\n+d\n"
+    let all = joined(patch)
+    assert all.diff.stats() == Stats { added: 2, deleted: 2 }
+    let some = join_files((try parse_patch(patch)).ok() ?? [], "", true)
+    assert some.diff.stats() == Stats { added: 1, deleted: 1 }
+}
+
+test "each hunk is colored from the start" {
+    // The first hunk ends in a comment that the skipped lines close.
+    let patch = """
+--- a/shapes.ts
++++ b/shapes.ts
+@@ -1,6 +1,7 @@
+ export interface Shape {
+   width: number;
+   height: number;
++  depth?: number;
+ }
+
+ /**
+@@ -12,5 +13,6 @@ export interface Shape {
+ export function area(shape: Shape): number {
+   const w = shape.width;
+   const h = shape.height;
+-  return w * h;
++  const d = shape.depth ?? 1;
++  return w * h * d;
+ }
+"""
+    let j = joined(patch)
+    let lines = j.diff.new
+    assert reads(mut j.new_segments, j.new, span(0, lines.count()), 1000)
+    let comments: Vec<u64> = []
+    for i in 0..lines.count() { for s in line_tones(j.new_segments, j.new, lines, i) { if s.tone == .Comment { comments.push(i) } } }
+    assert comments == [6]
+    let first = line_tones(j.new_segments, j.new, lines, 7)[0]
+    assert first == syntax.Span { start: 0, end: 6, tone: .Keyword }
+}
+
+test "colors are read as far as asked and kept for equal lines" {
+    let old = "let a = 1\n/* open\nstill\nclosed */ let b = 2\nlet c = 3\n"
+    let new = "let a = 1\n/* open\nstill\nclosed */ let b = 5\nlet c = 3\n"
+    let was: Vec<Segment> = [segment(span(0, 5), "rs")]
+    let at = lines_of(old)
+    // Three lines at most: the fourth is not reached.
+    assert !reads(mut was, old, span(3, 4), 3)
+    assert line_tones(was, old, at, 3).len() == 0
+    assert reads(mut was, old, span(3, 4), 1)
+    assert line_tones(was, old, at, 2) == [syntax.Span { start: 0, end: 5, tone: .Comment }]
+    assert line_tones(was, old, at, 3)[0] == syntax.Span { start: 0, end: 9, tone: .Comment }
+    assert reads(mut was, old, span(4, 5), 1)
+    let now: Vec<Segment> = [segment(span(0, 5), "rs")]
+    let new_at = lines_of(new)
+    keep_read(mut was, old, at, mut now, new, new_at)
+    // Lines 0 to 2 are the same: the state after them is known.
+    assert line_tones(now, new, new_at, 2) == [syntax.Span { start: 0, end: 5, tone: .Comment }]
+    assert line_tones(now, new, new_at, 3).len() == 0
+    assert reads(mut now, new, span(3, 4), 1)
+    // Another language has other colors.
+    let other: Vec<Segment> = [segment(span(0, 5), "py")]
+    keep_read(mut now, new, new_at, mut other, new, new_at)
+    assert line_tones(other, new, new_at, 0).len() == 0
+}
+
+test "languages by file name" {
+    assert language_of("src/main.rs") == "rs"
+    assert language_of("web.app/index.tsx") == "tsx"
+    assert language_of("home/.bashrc") == "sh"
+    assert language_of("notes.txt") == ""
+    assert language_of("dir.rs/README") == ""
+    assert known_language("Rust") == "Rust"
+    assert known_language("a/b.py") == "py"
+    assert known_language("klingon") == ""
+    assert !colored([segment(span(0, 1), "")])
+}
+
+test "a tree of folders sums its files" {
+    let files: Vec<FileInfo> = [info("src/view/deep/b.rs", 1, 0), info("README", 2, 1), info("src/view/deep/a.rs", 3, 4), info("src/view/z.rs", 5, 0), info("docs/x.md", 0, 9), info("src/view-old.rs", 1, 1)]
+    let rows = file_tree(files, [])
+    assert shown(rows) == [
+        "0 docs 1 +0 -9", "1 x.md 1 +0 -9"
+        "0 src 4 +10 -5"
+        "1 view 3 +9 -4", "2 deep 2 +4 -4", "3 a.rs 1 +3 -4", "3 b.rs 1 +1 -0", "2 z.rs 1 +5 -0"
+        "1 view-old.rs 1 +1 -1"
+        "0 README 1 +2 -1"
+    ]
+    assert rows[1].path == "docs/x.md" && rows[1].file == .Some(4)
+    assert rows[3].path == "src/view" && rows[3].file.is_none() && rows[3].open
+    // A closed folder keeps its counts.
+    let closed = file_tree(files, ["src", "docs"])
+    assert shown(closed) == ["0 docs 1 +0 -9", "0 src 4 +10 -5", "0 README 1 +2 -1"]
+    assert !closed[1].open
+    // A folder with nothing but one folder joins it.
+    let joined = file_tree([info("a/b/c/x", 1, 0), info("a/b/c/y", 1, 0), info("a/b/d", 1, 0)], [])
+    assert shown(joined) == ["0 a/b 3 +3 -0", "1 c 2 +2 -0", "2 x 1 +1 -0", "2 y 1 +1 -0", "1 d 1 +1 -0"]
+}

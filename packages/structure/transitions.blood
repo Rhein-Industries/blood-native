@@ -1,0 +1,224 @@
+// Ported from nsh crates/nsh-core/src/navigation.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// How pages and dialogs come and go: how long, along which way, and what going back acts on.
+namespace structure
+
+/// How long a page takes to slide in or out, in milliseconds.
+pub const SLIDE_MS: f64 = 300.0
+/// How long a page or a dialog takes to fade.
+pub const FADE_MS: f64 = 200.0
+/// How long a dialog takes to slide up or down.
+pub const MODAL_MS: f64 = 300.0
+/// How far the page under a sliding one goes along, as a part of the width.
+priv const PARALLAX: f64 = 0.3
+/// The opacity of the black over a page that is covered.
+priv const DIM: f64 = 0.12
+
+/// Progress as the eye sees it, from a time between 0 and 1: fast at first, then slower.
+pub fn ease(t: f64) -> f64 {
+    let left = 1.0 - std.f64.clamp(t, 0.0, 1.0)
+    1.0 - left * left * left
+}
+
+/// How a page comes and goes.
+@derive(Copy, Eq, Show) pub enum PageAnimation {
+    /// The system's own where it has one, and none elsewhere: none here.
+    Default
+    /// From the side, over the page below, which goes along a little.
+    Slide
+    Fade
+    /// As `Fade`, with the elements that both pages share growing out of one into the other. The
+    /// UI layer moves those.
+    Shared
+    None
+}
+
+/// How a dialog comes and goes.
+@derive(Copy, Eq, Show) pub enum ModalAnimation {
+    /// Up from the lower edge of the window.
+    Slide
+    Fade
+    None
+}
+
+/// The time an animation takes and whether it fades rather than slides.
+@derive(Copy, Eq, Show) pub struct Passage {
+    pub ms: f64
+    pub fades: bool
+}
+
+/// How a page passes. None when it is there at once. With reduced motion a slide is a fade.
+pub fn PageAnimation.passage(a: PageAnimation, reduced: bool) -> Option<Passage> {
+    match a {
+        .Default | .None => .None
+        .Fade | .Shared => .Some(Passage { ms: FADE_MS, fades: true })
+        .Slide => .Some(if reduced { Passage { ms: FADE_MS, fades: true } } else { Passage { ms: SLIDE_MS, fades: false } })
+    }
+}
+
+/// How a dialog passes, as `PageAnimation.passage`.
+pub fn ModalAnimation.passage(a: ModalAnimation, reduced: bool) -> Option<Passage> {
+    match a {
+        .None => .None
+        .Fade => .Some(Passage { ms: FADE_MS, fades: true })
+        .Slide => .Some(if reduced { Passage { ms: FADE_MS, fades: true } } else { Passage { ms: MODAL_MS, fades: false } })
+    }
+}
+
+/// How far to the right a page that slides in is at eased progress `e` in a stack of this width,
+/// and the page below it.
+pub fn push_offsets(width: f64, e: f64) -> (f64, f64) { (width * (1.0 - e), -PARALLAX * width * e) }
+
+/// The same for a page that slides out and the page it uncovers.
+pub fn pop_offsets(width: f64, e: f64) -> (f64, f64) { (width * e, -PARALLAX * width * (1.0 - e)) }
+
+/// The opacity of the black over a page of which this part, from 0 to 1, is covered.
+pub fn dim(covered: f64) -> f64 { DIM * covered }
+
+/// How far down a dialog that slides in is at eased progress `e`. `distance` is from its upper
+/// edge at rest to the lower edge of the window.
+pub fn modal_in_offset(distance: f64, e: f64) -> f64 { distance * (1.0 - e) }
+
+/// The same for one that slides out.
+pub fn modal_out_offset(distance: f64, e: f64) -> f64 { distance * e }
+
+// Running transitions.
+
+/// The transitions that run, each with what it moves as an `M` of the caller's. Times are
+/// milliseconds on any clock that only runs forward. One starts with the first `tick` after it was
+/// added, so that a slow first frame does not eat its beginning.
+pub struct Transitions<M> {
+    priv running: Vec<Transition<M>> = []
+}
+
+@derive(Copy) priv struct Transition<M> {
+    start: Option<f64>
+    ms: f64
+    motion: M
+}
+
+/// What a frame does to one transition.
+@derive(Copy, Eq, Show) pub enum Tick<M> {
+    /// It is over: what it moves goes where it rests.
+    Ended(M)
+    /// The one at `index` of those that still run is at eased `progress`.
+    At { index: u64, progress: f64 }
+}
+
+pub fn Transitions.new<M>() -> Transitions<M> { Transitions<M> {} }
+
+/// Starts a transition of `ms` milliseconds with the next `tick`.
+pub fn Transitions.push<M>(mut t: Transitions<M>, ms: f64, move motion: M) { t.running.push(Transition { start: .None, ms: std.f64.max(ms, 1.0), motion }) }
+
+pub fn Transitions.is_empty<M>(t: Transitions<M>) -> bool { t.running.is_empty() }
+
+pub fn Transitions.len<M>(t: Transitions<M>) -> u64 { t.running.len() }
+
+/// What the one at `index` moves, the oldest first.
+pub fn Transitions.motion<M: std.Clone>(t: Transitions<M>, index: u64) -> M { t.running[index].motion.clone() }
+
+/// How far the one at `index` is at `now`, eased: at 0 until its first `tick`.
+pub fn Transitions.progress<M>(t: Transitions<M>, index: u64, now: f64) -> f64 { if t.running[index].start is .Some(start) { ease((now - start) / t.running[index].ms) } else { 0.0 } }
+
+/// Takes out those that `which` picks, the oldest first, for the caller to end at once.
+pub fn Transitions.take<M: std.Clone>(mut t: Transitions<M>, which: (M) -> bool) -> Vec<M> {
+    let taken: Vec<M> = []
+    let rest: Vec<Transition<M>> = []
+    for run in t.running { if which(run.motion) { taken.push(run.motion.clone()) } else { rest.push(run.clone()) } }
+    t.running = rest
+    taken
+}
+
+/// When the next one ends, or `now` when one has not started: what to `tick` at where no frames
+/// are drawn, as in a hidden window. It is a millisecond late, so that rounding never finds one
+/// still running. None when none runs.
+pub fn Transitions.deadline<M>(t: Transitions<M>, now: f64) -> Option<f64> {
+    let soonest: Option<f64> = .None
+    for run in t.running {
+        let end = if run.start is .Some(start) { start + run.ms } else { now }
+        soonest = .Some(std.f64.min(end, soonest ?? end))
+    }
+    if soonest is .Some(end) { .Some(end + 1.0) } else { .None }
+}
+
+/// A frame at `now`: starts those that are new, takes out those that are over, and tells of each,
+/// the oldest first.
+pub fn Transitions.tick<M: std.Clone>(mut t: Transitions<M>, now: f64) -> Vec<Tick<M>> {
+    let ticks: Vec<Tick<M>> = []
+    let rest: Vec<Transition<M>> = []
+    for run in t.running {
+        let started = run.clone()
+        let start = started.start ?? now
+        started.start = .Some(start)
+        let progress = (now - start) / started.ms
+        if progress >= 1.0 {
+            ticks.push(.Ended(started.motion))
+        } else {
+            ticks.push(.At { index: rest.len(), progress: ease(progress) })
+            rest.push(started)
+        }
+    }
+    t.running = rest
+    ticks
+}
+
+// Going back.
+
+/// What going back acts on.
+@derive(Copy, Eq, Show) pub enum Back {
+    /// This stack goes back, as `NavStack.back` does it.
+    Stack(u64)
+    /// The newest dialog is asked to close.
+    Modal(u64)
+    /// The app hears it first.
+    App
+}
+
+/// What a Back key acts on: a stack inside the newest dialog, else that dialog; without one the
+/// app when it listens for it, else a stack. `stack` is the innermost one that takes it (see
+/// `innermost`), inside the newest dialog when there is one. None leaves it to the system.
+pub fn back_target(newest_modal: Option<u64>, app_listens: bool, stack: Option<u64>) -> Option<Back> {
+    if newest_modal is .Some(modal) { return .Some(if stack is .Some(s) { .Stack(s) } else { .Modal(modal) }) }
+    if app_listens { return .Some(.App) }
+    if stack is .Some(s) { .Some(.Stack(s)) } else { .None }
+}
+
+/// The place of the first of `candidates` that has none of the others inside it. `contains(a, b)`
+/// says whether `b` is inside `a`.
+pub fn innermost<T>(candidates: Vec<T>, contains: (T, T) -> bool) -> Option<u64> {
+    for i in 0..candidates.len() {
+        let is_outer = false
+        for j in 0..candidates.len() { if i != j && contains(candidates[i], candidates[j]) { is_outer = true } }
+        if !is_outer { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether a stack shows, by its frame and those of everything around it: one in a tab that is not
+/// selected is laid out at no size, and keeps its pages when a person goes back elsewhere.
+pub fn is_laid_out(frames: Vec<layout.Rect>) -> bool { frames.all { f => f.w > 0.0 && f.h > 0.0 } }
+
+/// The space at the edges of a page that the system or a header covers.
+@derive(Copy, Eq, Show) pub struct Insets {
+    pub top: f64 = 0.0
+    pub right: f64 = 0.0
+    pub bottom: f64 = 0.0
+    pub left: f64 = 0.0
+}
+
+/// The size and insets that a page or dialog was last told, so that it hears only changes.
+@derive(Copy) pub struct ReportedSize {
+    priv last: Option<(f64, f64, Insets)> = .None
+}
+
+/// Takes the size and insets as they are now. None when there is nothing to tell, because they
+/// are the same or it is not laid out yet; else whether the insets changed too.
+pub fn ReportedSize.update(mut r: ReportedSize, size: layout.Size, insets: Insets) -> Option<bool> {
+    if size.w <= 0.0 { return .None }
+    let insets_changed = true
+    if r.last is .Some(last) {
+        if last.0 == size.w && last.1 == size.h && last.2 == insets { return .None }
+        insets_changed = last.2 != insets
+    }
+    r.last = .Some((size.w, size.h, insets))
+    .Some(insets_changed)
+}

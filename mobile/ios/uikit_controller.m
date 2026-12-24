@@ -13,7 +13,8 @@ static struct {
     UIStatusBarStyle bar;
     UIUserInterfaceStyle style;
     UIInterfaceOrientationMask turns;    /* 0: all that the app allows */
-} asked;
+    BOOL back;                           /* only in `noted`: uikit_touch.m keeps this one */
+} asked, noted;
 
 @implementation BNController {
     NSData *_saved;
@@ -96,8 +97,7 @@ static struct {
 - (void)surroundingsChanged:(NSNotification *)n { (void)n; bn_push_env(); }
 - (void)languageChanged:(NSNotification *)n {
     (void)n;
-    NSString *language = NSLocale.preferredLanguages.firstObject;
-    if (language) bn_push((BnEvent){.kind = BN_EV_LOCALE, .text = language.UTF8String});
+    bn_push_language();
     bn_push_facts();
 }
 
@@ -206,6 +206,19 @@ void bn_nothing_asked(void) {
     bn_set_status_bar(0, NO, NO);
     bn_set_appearance(0);
     bn_set_orientations(0);
+}
+
+void bn_note_asked(void) {
+    noted = asked;
+    noted.back = bn_wants_back();
+}
+
+void bn_asked_as_noted(void) {
+    [shown fill:noted.full];
+    if (asked.bar != noted.bar || asked.hides != noted.hides) [shown bar:noted.bar hidden:noted.hides animated:NO];
+    if (asked.style != noted.style) [shown dress:noted.style];
+    [shown turn:noted.turns];
+    if (bn_wants_back() != noted.back) bn_want_back(noted.back);
 }
 
 void bn_set_title(NSString *s) { bn_stage.window.windowScene.title = s; }

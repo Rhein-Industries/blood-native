@@ -213,14 +213,15 @@ void alert_job(uint8_t kind, const char *tag, In *in, HWND owner) {
     (void)kind;
     WCHAR *title = in_wide(in), *text = in_wide(in), **labels = in_wides(in);
     uint32_t cancel = in_u32(in), preferred = in_u32(in);
-    UINT count = 0;
-    while (labels[count]) count++;
     if (in_u8(in)) {
-        failed(tag, BN_NO_UNAVAILABLE, "a message box on Windows has no field to type in");
+        /* Without its field the answer would be none. */
+        failed(tag, BN_NO_UNAVAILABLE, "a message box of Windows has no field for text");
         free(title), free(text);
         free_wides(labels);
         return;
     }
+    UINT count = 0;
+    while (labels[count]) count++;
     TASKDIALOG_BUTTON *buttons = alloc((count + 1) * sizeof *buttons);
     for (UINT i = 0; i < count; i++) {
         /* One `&` would mark the letter that chooses the button. */
@@ -259,6 +260,7 @@ void alert_job(uint8_t kind, const char *tag, In *in, HWND owner) {
     if (SUCCEEDED(hr)) {
         Out o = event(BN_TELL_CHOSEN, tag);
         out_u32(&o, pressed >= FIRST ? (uint32_t)(pressed - FIRST) : cancel < count ? cancel : BN_SYS_NONE);
+        out_text(&o, "");
         tell(&o);
     } else failed_with(tag, hr);
     free(buttons);

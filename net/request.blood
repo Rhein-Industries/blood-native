@@ -1,0 +1,223 @@
+// Ported from nsh crates/nsh-core/src/fetch.rs and website/docs/networking.md (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What to ask a server for. A request is a plain value: it can be made in one place, kept, changed and
+/// sent as often as needed.
+///
+///     net.get("https://example.com/notes")
+///     net.post("https://example.com/notes").with_bearer(token).with_json(note)
+///     net.post("https://example.com/login").with_form([("user", "ada"), ("password", "…")])
+///     net.request("DELETE", "https://example.com/notes/1")
+namespace net
+
+/// A request. `get`, `post` and `request` make one, and the `with_…` functions complete it.
+@derive(Eq) pub struct Request {
+    /// `http://…` or `https://…`. A `data:` address is answered here and now.
+    pub url: str
+    pub method: str = "GET"
+    /// In the order they are sent. The same name may come more than once.
+    pub headers: Vec<(str, str)> = []
+    pub body: Body = .None
+    /// How much of the answer is kept in memory. It fails with `.TooLarge` if there is more. What goes
+    /// to `stream` and its like piece by piece does not count.
+    pub most: work.ByteSize = work.MOST_BYTES
+    pub redirects: Redirects = .Follow
+    pub cache: Cache = .Default
+    /// Whether cookies are sent along, and those of the answer kept.
+    pub cookies: bool = true
+    /// How long finding the host and connecting may take, in milliseconds.
+    pub connect_limit: f64 = 30000.0
+    /// How long the server may take to begin its answer, once it has all of the request.
+    pub answer_limit: f64 = 60000.0
+    /// How long all of it may take. `0`: as long as it wants.
+    pub limit: f64 = 0.0
+    pub proxy: Proxy = .System
+}
+
+/// What a request sends.
+@derive(Eq, Show) pub enum Body {
+    None
+    Text(str)
+    Bytes(Vec<u8>)
+    /// The file at this path. It is read while it is sent, so it may be large.
+    File(str)
+    /// Fields of a form, as a page sends them.
+    Form(Vec<(str, str)>)
+    /// Fields and files of a form, as `multipart/form-data`.
+    Multipart(Vec<Field>)
+}
+
+/// A field of a form with files. `field`, `file_field` and `bytes_field` make one.
+@derive(Eq, Show) pub struct Field {
+    pub name: str
+    pub value: Part
+    /// The name that the server sees for a file. Without one it is a plain value.
+    pub file_name: str = ""
+    /// Such as `image/jpeg`.
+    pub mime: str = ""
+}
+
+/// What happens when the server sends the request on to another address.
+@derive(Copy, Eq, Show) pub enum Redirects {
+    /// Goes there, up to 20 times. For another origin it leaves out `Authorization`, `Cookie` and
+    /// `Proxy-Authorization`.
+    Follow
+    /// Takes the redirect itself as the answer, with its `Location`.
+    ByHand
+    /// Fails with `.Redirected`.
+    Refuse
+}
+
+/// What may answer in place of the server. The desktop has no cache of its own, so there each request
+/// goes to the server; `Reload` still reaches the caches on the way.
+@derive(Copy, Eq, Show) pub enum Cache {
+    /// A copy that is fresh.
+    Default
+    /// Nothing: a new answer from the server itself.
+    Reload
+    /// Only a copy. Fails with `.NotCached` if there is none.
+    OnlyCached
+}
+
+/// Asks for what is at `url`.
+pub fn get(url: str) -> Request { Request { url: url.clone() } }
+
+/// Sends something to `url`. Give it a body with one of the `with_…`.
+pub fn post(url: str) -> Request { Request { url: url.clone(), method: "POST" } }
+
+/// Any other method: `PUT`, `PATCH`, `DELETE`, `HEAD`.
+pub fn request(method: str, url: str) -> Request { Request { url: url.clone(), method: std.text.upper(method) } }
+
+/// A field with a text.
+pub fn field(name: str, value: str) -> Field { Field { name: name.clone(), value: .Bytes(std.bytes.of_str(value)) } }
+
+/// The file at `path`, under its own name.
+pub fn file_field(name: str, path: str, mime: str = "application/octet-stream") -> Field {
+    let from = (path.rfind("/") catch { NotFound {} => path.rfind("\\") ?? std.u64.MAX }).wrapping_add(1)
+    Field { name: name.clone(), value: .File(path.clone()), file_name: path[from..path.len()].clone(), mime: mime.clone() }
+}
+
+/// Bytes that the server gets as a file called `file_name`.
+pub fn bytes_field(name: str, move bytes: Vec<u8>, file_name: str, mime: str = "application/octet-stream") -> Field {
+    Field { name: name.clone(), value: .Bytes(move bytes), file_name: file_name.clone(), mime: mime.clone() }
+}
+
+/// With one more header.
+pub fn Request.with_header(move r: Request, name: str, value: str) -> Request {
+    r.headers.push((name.clone(), value.clone()))
+    r
+}
+
+/// Signed in with a token: `Authorization: Bearer …`.
+pub fn Request.with_bearer(move r: Request, token: str) -> Request { r.with_header("Authorization", "Bearer $token") }
+
+/// Signed in with a name and a password.
+pub fn Request.with_password(move r: Request, user: str, password: str) -> Request {
+    r.with_header("Authorization", "Basic ${std.enc.base64_str("$user:$password", .Standard)}")
+}
+
+/// With one more `name=value` in the address.
+pub fn Request.with_query(move r: Request, name: str, value: str) -> Request {
+    r.url = add_query(r.url, name, value)
+    r
+}
+
+/// Sends a text. Its type is `text/plain` unless a header says otherwise.
+pub fn Request.with_text(move r: Request, text: str) -> Request {
+    r.body = .Text(text.clone())
+    r
+}
+
+/// Sends `value` as JSON.
+pub fn Request.with_json<T: std.Json>(move r: Request, value: T) -> Request {
+    if find_header(r.headers, "content-type").is_none() { r.headers.push(("Content-Type", "application/json")) }
+    r.body = .Text(std.json.encode(value))
+    r
+}
+
+/// Sends bytes.
+pub fn Request.with_bytes(move r: Request, move bytes: Vec<u8>) -> Request {
+    r.body = .Bytes(move bytes)
+    r
+}
+
+/// Sends the file at `path`.
+pub fn Request.with_file(move r: Request, path: str) -> Request {
+    r.body = .File(path.clone())
+    r
+}
+
+/// Sends the fields of a form, as a page does.
+pub fn Request.with_form(move r: Request, fields: [(str, str)]) -> Request {
+    r.body = .Form(std.slice.to_vec(fields))
+    r
+}
+
+/// Sends a form with files: `with_parts([net.field("title", "Sunset"), net.file_field("photo", path)])`.
+pub fn Request.with_parts(move r: Request, fields: [Field]) -> Request {
+    r.body = .Multipart(std.slice.to_vec(fields))
+    r
+}
+
+/// The first header of this name, whatever its case.
+fn find_header(headers: [(str, str)], name: str) -> Option<str> {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) } }
+    .None
+}
+
+/// Whether `s` can be the name of a header or a method.
+fn is_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alnum(c) || "!#$%&'*+-.^_`|~".contains(std.text.from_scalar(c.to_u32()))) { return false }
+    }
+    true
+}
+
+/// Whether `s` can be the value of a header. A line break in it would begin another header.
+fn is_header_value(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c < 32 && c != '\t') || c == 127 { return false }
+    }
+    true
+}
+
+/// The body as parts, and its type: `.None` if it says none. `mark` stands between the fields of a form
+/// with files.
+fn Body.parts(b: Body, mark: str) -> (Vec<Part>, Option<str>) {
+    match b {
+        .None => ([], .None)
+        .Text(text) => ([.Bytes(std.bytes.of_str(text))], .Some("text/plain;charset=UTF-8"))
+        .Bytes(bytes) => ([.Bytes(bytes.clone())], .None)
+        .File(path) => ([.File(path.clone())], .None)
+        .Form(fields) => {
+            let text = ""
+            for f in fields {
+                if !text.is_empty() { text.push("&") }
+                std.url.encode_form(mut text, f.0)
+                text.push("=")
+                std.url.encode_form(mut text, f.1)
+            }
+            ([.Bytes(std.bytes.of_str(text))], .Some("application/x-www-form-urlencoded;charset=UTF-8"))
+        }
+        .Multipart(fields) => {
+            let out: Vec<Part> = []
+            let text = ""
+            for f in fields {
+                text.push("--$mark\r\nContent-Disposition: form-data; name=\"${quoted(f.name)}\"")
+                if f.file_name != "" { text.push("; filename=\"${quoted(f.file_name)}\"") }
+                if f.mime != "" && is_header_value(f.mime) { text.push("\r\nContent-Type: ${f.mime}") }
+                text.push("\r\n\r\n")
+                out.push(.Bytes(std.bytes.of_str(text)))
+                out.push(f.value.clone())
+                text = "\r\n"
+            }
+            text.push("--$mark--\r\n")
+            out.push(.Bytes(std.bytes.of_str(text)))
+            (move out, .Some("multipart/form-data; boundary=$mark"))
+        }
+    }
+}
+
+/// A name within quotes, as browsers write it.
+priv fn quoted(s: str) -> str { s.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "%0D%0A").replace("\"", "%22") }

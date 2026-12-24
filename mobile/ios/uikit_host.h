@@ -67,7 +67,8 @@
     BNHolder *wrap;     /* clips what is inside it */
     BNHolder *holder;   /* what a scrolling view scrolls */
     float extent_w, extent_h;
-    BOOL scroll_x, scroll_y, bars;
+    BOOL scroll_x, scroll_y, bars, by_user;
+    UIEdgeInsets bar_inset;
     double glide_since;
     CGPoint glide_from, glide_to, reported, looked;
 
@@ -111,6 +112,7 @@ void bn_set_active(BOOL on); /* the app is in front */
 void bn_set_keyboard(double height); /* how much of the stage it covers */
 void bn_surroundings_changed(void);
 void bn_fonts_changed(void);
+void bn_push_language(void);
 void bn_move(BNView *v);    /* steps its easing and gliding with every frame until both are over */
 void bn_rest(BOOL on);      /* nobody looks: the clock stands still */
 NSString *bn_string(BnStr s);
@@ -123,6 +125,8 @@ void bn_leave_asked(uint32_t code); /* the system ends the app: tells it so at o
 
 /* uikit_controller.m */
 void bn_nothing_asked(void); /* the app is another one: all is as if it had asked for nothing */
+void bn_note_asked(void);    /* remembers what it has asked for so far, back among it ... */
+void bn_asked_as_noted(void); /* ... and goes back to that */
 void bn_set_title(NSString *s);
 void bn_set_fullscreen(BOOL on);
 void bn_set_appearance(uint8_t look);        /* 0 the system's, 1 light, 2 dark */
@@ -196,6 +200,7 @@ BOOL bn_glide_step(BNView *v, double now);
 CGPoint bn_scrolled(BNView *v);
 void bn_reveal(BNView *v);
 void bn_keyboard_covers(double height); /* scrolls and shifts until the caret shows */
+void bn_keyboard_follows(void);       /* the same after the focus, the caret or the page has moved */
 
 /* uikit_touch.m */
 /* Holds the page and the overlays, and hands on what fingers and pointers do. */
@@ -211,6 +216,7 @@ void bn_hover_again(void);            /* views moved under a resting pointer */
 void bn_settle(void);                 /* does what bn_hover_again asked for */
 void bn_let_go(void);                 /* of everything that is held down */
 void bn_want_back(BOOL on);           /* the app has something to go back to */
+BOOL bn_wants_back(void);
 BOOL bn_go_back(void);                /* without a gesture; NO if nobody wants it */
 void bn_show_menu(CGPoint on_stage);  /* what can be done with the selected text */
 void bn_set_pressed(BNView *v, BOOL on);

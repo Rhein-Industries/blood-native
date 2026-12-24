@@ -11,7 +11,7 @@ hundredth of a second is fine, a second is not. This page shows what to do with 
 | do long work without threads | [slices](#long-work-in-slices) |
 | move something on screen | `style.Transition`, or [`v.animate`](#motion) in a component |
 
-Requests over the network have no function of their own yet. Use the package `http` of Blood in a job.
+For requests and WebSockets, which run in jobs as well, see [Networking](networking.md).
 
 ## Later and again
 

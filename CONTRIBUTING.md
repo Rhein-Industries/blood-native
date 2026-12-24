@@ -81,7 +81,7 @@ change does, for example `Keep the focus in a dialog when its last button goes a
 
 If a tool wrote part of the change, read and test every line of it first. You answer for it.
 
-The workflows in `.github/workflows` run the checks on Linux, the ones without a window on macOS, and compile for Windows.
+The workflows in `.github/workflows` run the checks on Linux and macOS, and those of the Win32 host under Wine.
 
 ## License
 

@@ -7,6 +7,9 @@
 /// goes to the other side. N and P, or F7 with and without Shift, go to the next and the previous change.
 /// A copy has the code alone.
 ///
+/// Code runs from left to right whatever the user's language, and so does the view; notes under lines go the
+/// way of what is around it.
+///
 /// Keys, the comment buttons, buttons on changes and the marks beside the view are not in nsh.
 namespace base
 
@@ -25,7 +28,8 @@ pub struct DiffOptions {
     pub comments: bool = false
     /// Two buttons on each change of two texts, which put the old lines back or make the new ones the old.
     pub changes: bool = false
-    /// Sends `DiffEvent.Menu` for a secondary click, a long press or the menu key.
+    /// Sends `DiffEvent.Menu` for a secondary click, a long press or the menu key, and then opens the menu of
+    /// a `context_menu_events` around the view.
     pub menu: bool = false
     /// Marks beside the view that show where the changes are. A press on them goes there.
     pub ruler: bool = false
@@ -34,12 +38,45 @@ pub struct DiffOptions {
     /// The app draws what is in the headers of files, and in the rows of hidden lines, with `diff_view_with`.
     pub own_headers: bool = false
     pub own_gaps: bool = false
+    /// The app draws the button of `comments`.
+    pub own_add: bool = false
     /// Other colors than the theme's.
     pub look: Option<diffview.Look> = .None
+    /// How single parts look, over `look`.
+    pub parts: DiffParts = DiffParts {}
     pub words: DiffWords = DiffWords {}
     /// Give the view a height or a greatest one, or `grow` where its parent has one: the rows scroll inside
     /// it. Without, it is as tall as its rows.
     pub style: style.Style = style.Style {}
+}
+
+/// How the parts of a diff view look. A color that is not set, and a style that sets nothing, stay as they are.
+pub struct DiffParts {
+    /// Behind the numbers and marks, and behind the code.
+    pub gutter: style.Color = style.Color {}
+    pub content: style.Color = style.Color {}
+    /// The numbers, and those of changed lines.
+    pub number: style.Color = style.Color {}
+    pub number_added: style.Color = style.Color {}
+    pub number_deleted: style.Color = style.Color {}
+    /// Behind changed lines, also without `tint_lines`, and where the other side has a line.
+    pub line_added: style.Color = style.Color {}
+    pub line_deleted: style.Color = style.Color {}
+    pub filler: style.Color = style.Color {}
+    pub line_selected: style.Color = style.Color {}
+    /// Behind the words that changed.
+    pub word_added: style.Color = style.Color {}
+    pub word_deleted: style.Color = style.Color {}
+    /// The bars or signs of changed lines.
+    pub mark_added: style.Color = style.Color {}
+    pub mark_deleted: style.Color = style.Color {}
+    /// The rows of hidden lines and the headers of a patch's changes, and the headers of its files.
+    pub gap: style.Style = style.Style {}
+    pub file: style.Style = style.Style {}
+    /// The boxes of what the app draws under lines, and of the buttons on changes and beside lines.
+    pub note: style.Style = style.Style {}
+    pub change: style.Style = style.Style {}
+    pub add: style.Style = style.Style {}
 }
 
 /// What the view says, for apps in other languages. `#` stands for a number.
@@ -70,6 +107,9 @@ pub enum DiffPart {
     File(diffview.FileInfo)
     /// In a row of hidden lines with `own_gaps`. A press beside its controls shows them all.
     Gap(diffview.Gap)
+    /// At the right end of a line's numbers with `comments` and `own_add`, one line tall: a button for a comment
+    /// on these lines.
+    Add(diffview.LineRange)
 }
 
 /// Longer lines are cut to what is in view, as platforms take long to lay out such text.
@@ -78,11 +118,15 @@ priv const DIFF_LONG: u64 = 1000
 priv const DIFF_BAR: f64 = 12.0
 /// Characters kept on both sides of what is in view of them.
 priv const DIFF_SPARE: u64 = 200
+/// A line that wraps into more than this has only those around the view.
+priv const DIFF_FOLDS: u64 = 200
+/// What a screen reader hears of a line at most, in bytes.
+priv const DIFF_SAID: u64 = 1000
 /// A gap with more lines than this opens from its ends, too.
 priv const DIFF_STEP: u64 = 20
 
 /// `state` is the app's, and `send` turns what the view notices into a message, which `on` hands back to it.
-/// See `DiffState`.
+/// See `DiffState`: each view has one of its own.
 pub fn diff_view<Msg>(mut v: native.View<Msg>, key: str, state: DiffState, move o: DiffOptions = DiffOptions {}, send: (DiffStep) -> Msg) {
     diff_view_with(mut v, key, state, { mut _v, move _part => () }, move o, send)
 }
@@ -100,28 +144,34 @@ pub fn diff_view_with<Msg>(
     let steps: Vec<DiffStep> = []
 
     // ---- the frame, and how large everything is ----
-    let look = style.new().row().clip().bg(c.background).color(c.foreground)
+    let around = v.context_area() ?? 0
+    let outer = v.scroller()
+    let rtl = v.is_rtl()
+    let look = style.new().row().ltr().clip().bg(c.background).color(c.foreground)
     if o.framed { look = (move look).border(1.0, c.border).rounded(control_radius(c)) }
     // The focus is on a node behind the rows, not around them: platforms take it from a field in a note when
     // something around the field can have it, too.
-    let keys = native.child_id(v.id_of(key), "keys", 0)
+    let keys = native.child_id(v.next_id(key), "keys", 0)
     let root = v.open(key, ring((move look).with(o.style.clone()), v.mem.state(keys), c), 0, native.Access { role: .Region, label: o.label.clone(), disabled: !o.enabled })
     if o.enabled {
         let behind = style.new().absolute().fill()
         behind.look.inert = true
-        let _ = v.open("keys", move behind, native.WANTS_FOCUS | native.WANTS_KEYS | native.FOCUSABLE | native.TAB_STOP, native.Access { role: .Document, label: o.label.clone(), value: diff_said(m, o.words) })
+        let _ = v.open("keys", move behind, native.WANTS_FOCUS | native.WANTS_KEYS | native.FOCUSABLE | native.TAB_STOP | (if o.menu { native.WANTS_CONTEXT } else { 0 }), native.Access { role: .Document, label: o.label.clone(), value: diff_said(m, o.words) })
         v.close()
     }
     let port = v.id_of("rows")
-    let p = DiffPen { look: diff_look(o, env, c), c, o, keys, live: o.enabled, touch: env.touch, now: env.now }
+    let p = DiffPen { look: diff_look(o, env, c), parts: o.parts, c, o, rtl, keys, live: o.enabled, touch: env.touch, now: env.now }
     let font = p.font()
     // How wide a character is, from a text with room enough that is not seen.
-    let probe = native.child_id(v.open("probe", style.new().absolute().top(0.0).left(0.0).w(10000.0).h(0.0).clip().row().items(.Start), 0, native.Access { hidden: true }), "text", 0)
-    v.text("text", "0".repeat(100), style.new().shrink(0.0).with(style.Style { text: font.clone(), nowrap: true }))
+    let probe = v.open("probe", style.new().absolute().top(0.0).left(0.0).w(10000.0).h(0.0).clip().row().items(.Start), 0, native.Access { hidden: true })
+    let plain = style.new().shrink(0.0).with(style.Style { text: font.clone(), nowrap: true })
+    v.text("text", "0".repeat(100), plain.clone())
+    v.text("wide", "\u{4e2d}".repeat(20), move plain)
     v.close()
-    if v.size_of(probe) is .Some(cell) && v.size_of(port) is .Some(room) && cell.w > 0.0 {
+    if v.size_of(native.child_id(probe, "text", 0)) is .Some(cell) && v.size_of(native.child_id(probe, "wide", 0)) is .Some(broad) && v.size_of(port) is .Some(room) && cell.w > 0.0 {
         let column = cell.w / 100.0
-        if room != m.size || column != m.column_width || o.line_height != m.line_height { steps.push(.Laid { size: room, column, line: o.line_height }) }
+        let wide = broad.w / 20.0
+        if room != m.size || column != m.column_width || wide != m.wide_width || o.line_height != m.line_height { steps.push(.Laid { size: room, column, wide, line: o.line_height }) }
     }
     // Who asks for it hears of it.
     let _ = v.scroll_of(port)
@@ -152,17 +202,18 @@ pub fn diff_view_with<Msg>(
     let _ = v.open("body", style.new().shrink(0.0).h(m.content_height()))
     // The notes stand beside it, not in it: a press in a field there is none of ours.
     let sheet = v.open("sheet", style.new().absolute().fill(), hears)
-    if v.take(sheet) is .Some(input) { diff_hears(mut v, state, o, sheet, keys, input, env, mut steps) }
+    if v.take(sheet) is .Some(input) { diff_hears(mut v, state, o, sheet, keys, around, outer, input, env, mut steps) }
+    if o.enabled && o.menu && v.take(keys) is .Some(.Context(_)) { diff_menu_by_key(mut v, state, sheet, port, around, mut steps) }
     let rows = state.rows
     let ready = m.size.w > 0.0 && !rows.is_empty()
     if ready {
         diff_back(mut v, state, p)
         for i in 0..m.columns().len() { diff_code(mut v, state, p, i, mut steps) }
         for row in rows.start..rows.end { diff_row(mut v, state, p, row, mut steps, draw) }
-        if p.live && o.comments { for b in m.add_buttons() { if rows.has(b.row) { diff_add(mut v, m, p, b, mut steps) } } }
+        if p.live && o.comments { for b in m.add_buttons() { if rows.has(b.row) { diff_add(mut v, m, p, b, mut steps, draw) } } }
     }
     v.close()
-    if ready { for card in state.cards { diff_note(mut v, state, card, mut steps, draw) } }
+    if ready { for card in state.cards { diff_note(mut v, state, p, card, mut steps, draw) } }
     v.close()
     v.close()
 
@@ -193,8 +244,11 @@ pub fn diff_view_with<Msg>(
 /// What all parts of the view are drawn with.
 priv struct DiffPen {
     look: diffview.Look
+    parts: view DiffParts
     c: style.Palette
     o: view DiffOptions
+    /// What is around the view reads from right to left.
+    rtl: bool
     /// The node that has the focus.
     keys: u64
     live: bool
@@ -203,6 +257,24 @@ priv struct DiffPen {
 }
 
 priv fn DiffPen.font(p: DiffPen) -> style.TextStyle { style.TextStyle { size: p.o.font_size, family: p.o.font.clone(), line_height: p.o.line_height } }
+
+/// `own`, or what stands there without it.
+priv fn diff_or(own: style.Color, other: style.Color) -> style.Color { if own.is_clear() { other } else { own } }
+
+priv fn DiffPen.line(p: DiffPen, tint: diffview.Tint, tinted: bool) -> style.Color {
+    let own = match tint { .Added => p.parts.line_added, .Deleted => p.parts.line_deleted, .Filler => p.parts.filler, .Context => style.Color {} }
+    diff_or(own, p.look.line(tint, tinted))
+}
+
+priv fn DiffPen.mark(p: DiffPen, tint: diffview.Tint) -> style.Color {
+    let own = match tint { .Added => p.parts.mark_added, .Deleted => p.parts.mark_deleted, _ => style.Color {} }
+    diff_or(own, p.look.mark(tint))
+}
+
+priv fn DiffPen.number(p: DiffPen, tint: diffview.Tint) -> style.Color {
+    let own = match tint { .Added => p.parts.number_added, .Deleted => p.parts.number_deleted, _ => style.Color {} }
+    diff_or(own, diff_or(p.parts.number, p.look.muted_text))
+}
 
 priv fn diff_look(o: DiffOptions, env: native.Env, c: style.Palette) -> diffview.Look {
     if o.look is .Some(own) { return own }
@@ -228,7 +300,7 @@ priv fn diff_said(m: diffview.Viewer, w: DiffWords) -> str {
 }
 
 /// The pointer on the rows. Files, hidden lines, buttons and notes take their own presses.
-priv fn diff_hears<Msg>(mut v: native.View<Msg>, state: DiffState, o: DiffOptions, sheet: u64, keys: u64, input: native.Input, env: native.Env, mut steps: Vec<DiffStep>) {
+priv fn diff_hears<Msg>(mut v: native.View<Msg>, state: DiffState, o: DiffOptions, sheet: u64, keys: u64, around: u64, outer: Option<u64>, input: native.Input, env: native.Env, mut steps: Vec<DiffStep>) {
     match input {
         .Pointer(p) => match p.phase {
             .Down => {
@@ -246,14 +318,38 @@ priv fn diff_hears<Msg>(mut v: native.View<Msg>, state: DiffState, o: DiffOption
             let step = if w.precise { 1.0 } else { state.viewer.line_height * 3.0 }
             let by = layout.Point { x: w.dx * step, y: w.dy * step }
             if w.mods & native.SHIFT != 0 && by.x == 0.0 { by = layout.Point { x: by.y } }
-            steps.push(.Wheel { by, now: env.now })
+            if !diff_wheel_past(mut v, state, outer, by, env.now) { steps.push(.Wheel { by, now: env.now }) }
         }
         .Context(at) => {
             let from = v.bounds_of(sheet) ?? layout.Rect {}
-            steps.push(.Menu { at, window: layout.Point { x: from.x + at.x, y: from.y + at.y } })
+            let window = layout.Point { x: from.x + at.x, y: from.y + at.y }
+            steps.push(.Menu { at, window })
+            if o.enabled { v.ask(.Focus(keys)) }
+            if v.bounds_now(around) is .Some(b) { v.pass(around, .Context(layout.Point { x: window.x - b.x, y: window.y - b.y })) }
         }
         _ => {}
     }
+}
+
+/// The menu key asks for the menu of the selected line, else of the view.
+priv fn diff_menu_by_key<Msg>(mut v: native.View<Msg>, state: DiffState, sheet: u64, port: u64, around: u64, mut steps: Vec<DiffStep>) {
+    let r = v.bounds_of(port) ?? layout.Rect {}
+    let at = layout.Point { x: -1.0, y: -1.0 }
+    if state.head_rect() is .Some(line) && v.bounds_of(sheet) is .Some(from) {
+        at = layout.Point { x: line.x + 1.0, y: line.y + 1.0 }
+        r = layout.Rect { x: from.x + line.x, y: from.y + line.y, w: line.w, h: line.h }
+    }
+    steps.push(.Menu { at, window: layout.Point { x: r.x, y: r.y + r.h } })
+    context_by_key(mut v, around, r)
+}
+
+/// Lets a wheel that finds the rows at their end scroll what is around the view, as nested scroll views do. Not
+/// one that has just brought them there. Says whether it did.
+priv fn diff_wheel_past<Msg>(mut v: native.View<Msg>, state: DiffState, outer: Option<u64>, by: layout.Point, now: f64) -> bool {
+    let m: view diffview.Viewer = state.viewer
+    let stuck = if by.y > 0.0 { m.scroll_y >= m.scroll_end() - 0.5 } else { m.scroll_y <= 0.5 }
+    if by.x.abs() >= by.y.abs() || !stuck || now - state.wheeled < DIFF_REST { return false }
+    if outer is .Some(id) { scroll_outer(mut v, id, by.y) } else { false }
 }
 
 // ---- keys ----
@@ -351,19 +447,21 @@ priv fn diff_back<Msg>(mut v: native.View<Msg>, state: DiffState, p: DiffPen) {
             let area = m.column_rect(column)
             let line = layout.Rect { x: area.x, y: r.y, w: area.w, h: r.h }
             let .Some(cell) = state.cells[state.cell_at(row, i)] else { continue }
-            d.rect(line, p.look.line(cell.tint, m.options.tint_lines))
+            d.rect(layout.Rect { x: line.x, y: line.y, w: m.gutter_width(), h: line.h }, p.parts.gutter)
+            d.rect(layout.Rect { x: line.x + m.gutter_width(), y: line.y, w: (line.w - m.gutter_width()).max(0.0), h: line.h }, p.parts.content)
+            d.rect(line, p.line(cell.tint, m.options.tint_lines))
             d.rect(line, cell.row.bg)
             let selected = m.is_selected(row, column)
-            if selected { d.rect(line, p.look.selection) }
+            if selected { d.rect(line, diff_or(p.parts.line_selected, p.look.selection)) }
             let mark = m.mark_rect(row, column)
             mark.y -= top
             if m.options.indicators == .Bars {
-                d.rect(mark, p.look.mark(cell.tint))
+                d.rect(mark, p.mark(cell.tint))
             } else if !cell.tint.sign().is_empty() && mark.w > 0.0 {
-                d.text(cell.tint.sign(), mark.x + m.column_width * 1.5, mark.y + mark.h / 2.0, p.look.mark(cell.tint))
+                d.text(cell.tint.sign(), mark.x + m.column_width * 1.5, mark.y + mark.h / 2.0, p.mark(cell.tint))
             }
             if !m.options.line_numbers { continue }
-            let ink = if selected { p.look.text } else { p.look.muted_text }
+            let ink = if selected { p.look.text } else { p.number(cell.tint) }
             if g.old is .Some(n) && column != .New { d.number(m, row, column, .Old, n, top, ink) }
             if g.new is .Some(n) && column != .Old { d.number(m, row, column, .New, n, top, ink) }
         }
@@ -419,6 +517,8 @@ priv fn diff_code<Msg>(mut v: native.View<Msg>, state: DiffState, p: DiffPen, i:
     let any = false
     if m.code_selection is .Some(r) && r.column == column {
         for r in m.code_rects(rows) {
+            // A line that wraps very often has as many boxes.
+            if r.y + r.h < m.scroll_y - m.size.h || r.y > m.scroll_y + m.size.h * 2.0 { continue }
             marked.rect(layout.Rect { x: r.x - left, y: r.y - top, w: r.w, h: r.h }, p.look.selection)
             any = true
         }
@@ -432,10 +532,10 @@ priv fn diff_code<Msg>(mut v: native.View<Msg>, state: DiffState, p: DiffPen, i:
         let .Some(cell) = state.cells[state.cell_at(row, i)] else { continue }
         if cell.tint == .Filler { continue }
         let r = m.row_rect(row)
-        let cut = diff_text(cell, m, p)
+        let cut = diff_text(cell, m, p, r.y)
         // Lines of both texts are said once.
         let access = if column == .Old && cell.tint == .Context { native.Access { hidden: true } } else { native.Access { label: diff_label(m, row, column, cell, p.o.words) } }
-        let place = style.new().absolute().top(r.y - top).left(diffview.PAD + cut.skipped).h(r.h)
+        let place = style.new().absolute().top(r.y - top + cut.above).left(diffview.PAD + cut.skipped).h(r.h - cut.above)
         place.text = p.font()
         place.text.color = p.look.text
         let _ = v.add("line$row", .Text, move place, .Text(cut.text), 0, move access)
@@ -444,19 +544,26 @@ priv fn diff_code<Msg>(mut v: native.View<Msg>, state: DiffState, p: DiffPen, i:
     v.close()
 }
 
-priv struct DiffText { text: native.Text, skipped: f64 }
+/// The text of a row, and how much of it was left out before and above it, in points.
+priv struct DiffText { text: native.Text, skipped: f64, above: f64 }
 
 /// The code of a row in its colors, with a line break where it wraps.
-priv fn diff_text(cell: diffview.Cell, m: diffview.Viewer, p: DiffPen) -> DiffText {
+priv fn diff_text(cell: diffview.Cell, m: diffview.Viewer, p: DiffPen, y: f64) -> DiffText {
     let spans: Vec<native.Span> = []
     let long = m.old.columns > DIFF_LONG || m.new.columns > DIFF_LONG
     // In steps, so that a little scrolling keeps the text.
     let first = (m.scroll_x / m.column_width).max(0.0).to_u64() / DIFF_SPARE * DIFF_SPARE
     let from = first.saturating_sub(DIFF_SPARE)
     let to = first + (m.size.w / m.column_width).max(0.0).to_u64() + DIFF_SPARE * 2
-    let skipped: u64 = 0
-    for i in 0..cell.lines.len() {
-        if i > 0 { spans.push(native.Span { text: "\n", style: p.font() }) }
+    let skipped = 0.0
+    let folds = diffview.Span { start: 0, end: cell.lines.len() }
+    if folds.end > DIFF_FOLDS {
+        let above = ((m.scroll_y - y) / m.line_height).max(0.0).to_u64() / 50 * 50
+        folds.start = std.num.min(above.saturating_sub(50), folds.end - 1)
+        folds.end = std.num.min(above + (m.size.h / m.line_height).to_u64() + 150, folds.end)
+    }
+    for i in folds.start..folds.end {
+        if i > folds.start { spans.push(native.Span { text: "\n", style: p.font() }) }
         let at: u64 = 0
         for run in cell.lines[i] {
             if !long || m.options.wrap {
@@ -465,45 +572,41 @@ priv fn diff_text(cell: diffview.Cell, m: diffview.Viewer, p: DiffPen) -> DiffTe
             }
             let width = diffview.columns_of(run.text)
             if at + width <= from {
-                skipped = at + width
+                skipped += m.text_width(run.text)
             } else if at < to {
                 let part = diff_cut(run.text, from.saturating_sub(at), to - at)
-                if spans.is_empty() { skipped = at + part.skipped }
+                if spans.is_empty() { skipped += m.text_width(run.text[0..part.start]) }
                 if !part.text.is_empty() { spans.push(diff_span(run, part.text, cell.tint, p)) }
             }
             at += width
         }
     }
-    DiffText { text: native.Text { spans: move spans, wrap: false }, skipped: skipped.to_f64() * m.column_width }
+    DiffText { text: native.Text { spans: move spans, wrap: false }, skipped, above: folds.start.to_f64() * m.line_height }
 }
 
-priv struct DiffCut { text: str, skipped: u64 }
+priv struct DiffCut { text: str, start: u64 }
 
-/// The columns `from` to `to` of a text, and how many went before them.
+/// The columns `from` to `to` of a text, and the byte where they start.
 priv fn diff_cut(text: str, from: u64, to: u64) -> DiffCut {
     let column: u64 = 0
-    let skipped: u64 = 0
     let start: u64 = 0
     let end: u64 = 0
     let i: u64 = 0
     while i < text.len() && column < to {
         let next = std.text.next_grapheme(text, i)
         column += diffview.columns_of(text[i..next])
-        if column <= from {
-            start = next
-            skipped = column
-        }
+        if column <= from { start = next }
         end = next
         i = next
     }
-    DiffCut { text: text[start..end].clone(), skipped }
+    DiffCut { text: text[start..std.num.max(start, end)].clone(), start }
 }
 
 priv fn diff_span(run: diffview.Run, text: str, tint: diffview.Tint, p: DiffPen) -> native.Span {
     let paint = p.look.run(run, tint)
     let s = p.font()
     s.color = if paint.color.is_clear() { p.look.text } else { paint.color }
-    s.bg = paint.bg
+    s.bg = if run.changed && run.paint.bg.is_clear() { diff_or(if tint == .Deleted { p.parts.word_deleted } else { p.parts.word_added }, paint.bg) } else { paint.bg }
     s.weight = paint.weight
     s.italic = paint.italic
     s.decoration = if paint.underline && paint.strike { .Both } else if paint.underline { .Underline } else if paint.strike { .Strike } else { .None }
@@ -514,7 +617,13 @@ priv fn diff_label(m: diffview.Viewer, row: u64, column: diffview.Column, cell: 
     let g = m.gutter(row) ?? diffview.Gutter {}
     let number = if column == .Old || g.new.is_none() { g.old } else { g.new }
     let what = match cell.tint { .Added => ", ${w.added}", .Deleted => ", ${w.deleted}", _ => "" }
-    "${diff_count(w.line, number ?? 0)}$what: ${(m.code(row, column) ?? "").trim()}"
+    let code = m.code(row, column) ?? ""
+    let end = code.len()
+    if end > DIFF_SAID {
+        end = DIFF_SAID
+        while end > 0 && code.byte(end) & 0xc0 == 0x80 { end -= 1 }
+    }
+    "${diff_count(w.line, number ?? 0)}$what: ${code[0..end].trim()}"
 }
 
 // ---- rows that are no code, and what stands on rows ----
@@ -540,7 +649,7 @@ priv fn diff_row<Msg>(mut v: native.View<Msg>, state: DiffState, p: DiffPen, row
     let small = style.new().font_size(p.o.font_size - 1.0).color(p.look.muted_text).truncate()
     match m.rows[row] {
         .Gap(gap) => {
-            let look = style.new().bg(p.look.muted)
+            let look = style.new().bg(p.look.muted).with(p.parts.gap.clone())
             if diff_press(mut v, "gap${gap.gap}", m.row_rect(row), p, native.Access { role: .Button, label: diff_count(p.o.words.show_all, gap.lines) }, move look) {
                 steps.push(.Gap { gap: gap.gap, way: .All })
                 v.ask(.Focus(p.keys))
@@ -550,16 +659,17 @@ priv fn diff_row<Msg>(mut v: native.View<Msg>, state: DiffState, p: DiffPen, row
             v.close()
         }
         .Header(_) => {
-            let _ = v.open("part$row", diff_at(m.row_rect(row)).row().items(.Center).pad_x(diffview.PAD).bg(p.look.muted))
+            let _ = v.open("part$row", diff_at(m.row_rect(row)).row().items(.Center).pad_x(diffview.PAD).bg(p.look.muted).with(p.parts.gap.clone()))
             let s = move small
             s.text.family = p.o.font.clone()
-            v.text("text", m.label(row), move s)
+            let said = m.label(row)
+            v.text("text", if said.is_empty() { "⋯" } else { said }, move s)
             v.close()
         }
         .File(index) => {
             let .Some(f) = m.files.file(index) else { return }
             let r = m.row_rect(row)
-            let look = style.new().gap(6.0).pad_x(diffview.PAD).bg(p.c.secondary).color(p.c.secondary_foreground).underline(1.0, p.c.border)
+            let look = style.new().gap(6.0).pad_x(diffview.PAD).bg(p.c.secondary).color(p.c.secondary_foreground).underline(1.0, p.c.border).with(p.parts.file.clone())
             let access = native.Access { role: .Button, label: "${m.label(row)}, +${f.added} −${f.deleted}", expanded: if f.collapsed { .No } else { .Yes } }
             if diff_press(mut v, "file$index", r, p, move access, move look) { steps.push(.File(index)) }
             if p.o.own_headers { draw(mut v, .File(f)) } else { diff_file(mut v, m, p, row, f, draw) }
@@ -584,7 +694,7 @@ priv fn diff_row<Msg>(mut v: native.View<Msg>, state: DiffState, p: DiffPen, row
             if diffview.hunk_row(m.rows, hunk) != .Some(row) { return }
             let .Some(r) = m.hunk_buttons_rect(hunk) else { return }
             let .Some(info) = m.hunk(hunk) else { return }
-            let id = v.open("change$hunk", style.new().absolute().top(r.y).right(m.size.w - r.x - r.w).h(r.h).row().items(.Center).gap(4.0))
+            let id = v.open("change$hunk", style.new().absolute().top(r.y).right(m.size.w - r.x - r.w).h(r.h).row().items(.Center).gap(4.0).with(p.parts.change.clone()))
             draw(mut v, .Change(info))
             if p.live && p.o.changes && !m.is_patch() {
                 // They cover code, so they only show where they are wanted. Keys and screen readers reach all.
@@ -647,28 +757,35 @@ priv fn diff_button<Msg>(mut v: native.View<Msg>, key: str, text: str, p: DiffPe
 }
 
 /// The button that starts a comment, at the end of a line's numbers.
-priv fn diff_add<Msg>(mut v: native.View<Msg>, m: diffview.Viewer, p: DiffPen, b: diffview.AddButton, mut steps: Vec<DiffStep>) {
+priv fn diff_add<Msg>(mut v: native.View<Msg>, m: diffview.Viewer, p: DiffPen, b: diffview.AddButton, mut steps: Vec<DiffStep>, draw: (mut native.View<Msg>, move DiffPart) -> ()) {
     let r = m.add_button_rect(b)
+    let name = if b.selected { "comment-selected" } else { "comment-here" }
+    if p.o.own_add {
+        let _ = v.open(name, diff_at(r).row().items(.Center).justify(.End).with(p.parts.add.clone()))
+        draw(mut v, .Add(b.range))
+        v.close()
+        return
+    }
     let size = r.h.min(18.0)
     let n = b.range.lines.len()
     let number = if m.line_info(b.range.side, b.range.lines.start) is .Some(l) { l.number } else { 0 }
     let label = if n == 1 { diff_count(p.o.words.comment, number) } else { diff_count(p.o.words.comment_all, n) }
     let more = if p.touch { (44.0 - size) / 2.0 } else { 0.0 }
     let place = layout.Rect { x: r.x + r.w - size - more, y: r.y + (r.h - size) / 2.0 - more, w: size + more * 2.0, h: size + more * 2.0 }
-    let key = if b.selected { "comment-selected" } else { "comment-here" }
-    let at = v.state(key)
-    if v.open_press(key, diff_at(place).center().cursor(.Pointer), label: move label) { steps.push(.Comment(b.range)) }
+    let at = v.state(name)
+    if v.open_press(name, diff_at(place).center().cursor(.Pointer), label: move label) { steps.push(.Comment(b.range)) }
     v.keep(v.here(), .Flag(true))
-    let _ = v.open("face", ring(style.new().center().size(size, size).rounded(4.0).bg(if at.hovered { p.c.primary } else { p.c.primary.opacity(0.85) }).color(p.c.primary_foreground), at, p.c))
+    let _ = v.open("face", ring(style.new().center().size(size, size).rounded(4.0).bg(if at.hovered { p.c.primary } else { p.c.primary.opacity(0.85) }).color(p.c.primary_foreground).with(p.parts.add.clone()), at, p.c))
     icon(mut v, "icon", icons.PLUS, size: size - 4.0)
     v.close()
     v.close()
 }
 
 /// What the app draws under a line. Its height moves the rows below.
-priv fn diff_note<Msg>(mut v: native.View<Msg>, state: DiffState, card: diffview.Card, mut steps: Vec<DiffStep>, draw: (mut native.View<Msg>, move DiffPart) -> ()) {
+priv fn diff_note<Msg>(mut v: native.View<Msg>, state: DiffState, p: DiffPen, card: diffview.Card, mut steps: Vec<DiffStep>, draw: (mut native.View<Msg>, move DiffPart) -> ()) {
     let id = state.viewer.annotations()[card.index].id.clone()
-    let box = style.new().absolute().left(card.rect.x).top(card.rect.y).w(card.rect.w)
+    let box = style.new().absolute().left(card.rect.x).top(card.rect.y).w(card.rect.w).with(p.parts.note.clone())
+    if p.rtl { box = (move box).rtl() }
     let at = v.open("note-$id", move box)
     if v.size_of(at) is .Some(size) && state.sizes.lookup(id) != .Some(size) { steps.push(.Note { id: id.clone(), size }) }
     draw(mut v, .Note(id))

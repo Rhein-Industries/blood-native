@@ -6,7 +6,7 @@
 | `desktop/` | Runs an app in a window. The hosts in C are in `desktop/host/`. |
 | `base/` | Components |
 | `console/` | Runs an app in a terminal |
-| `mobile/` | Runs an app where the system owns the loop. The host for iOS is in `mobile/ios/`. |
+| `mobile/` | Runs an app where the system owns the loop. The host for iOS is in `mobile/ios/`; `mobile/android/` is a package of its own. |
 | `web/` | Runs an app in a browser, as a page of HTML elements |
 | `system/` | What an app asks of the desktop around its window: dialogs, notifications, a tray icon |
 | `work/` | Jobs on other threads, files, programs, values that load |
@@ -41,7 +41,7 @@
 
 | Script | What it does |
 |---|---|
-| `scripts/check.sh` | Everything, or the parts you name: docs, types, lint, tests, real widgets, screen readers, the hosts, phones and browsers |
+| `scripts/check.sh` | Everything, or the parts you name: docs, types, lint, tests, real widgets, screen readers, the network, the hosts, phones and browsers |
 | `scripts/check-gnustep.sh` | The checks of the AppKit host on Linux, with GNUstep in place of AppKit |
 | `scripts/first-mac.sh` | The first run of the AppKit host on a Mac, with a list of what to look at |
 | `scripts/test.py` | All tests, in parts that need less memory |

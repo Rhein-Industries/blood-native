@@ -59,7 +59,8 @@ scripts/check.sh types tests    # only these parts; the head of the script lists
 | All tests, in parts, for 8 GB of memory | `scripts/test.py` |
 | Real widgets of this platform, on Linux without a display through Xvfb | `scripts/check.sh widgets` |
 | What a screen reader is told of the task list and of every page of the gallery, on Linux | `scripts/check.sh access` |
-| The hosts, a phone's loop, WebAssembly and browsers, each with its own tools | `scripts/check.sh host mobile wasm web gnustep win32` |
+| The network, against servers on your machine | `scripts/check.sh network` |
+| The hosts, a phone's loop, WebAssembly and browsers, each with its own tools | `scripts/check.sh host mobile android wasm web gnustep win32` |
 
 The checks of the GTK host need Clang's sanitizers: `libclang-rt-18-dev` on Ubuntu 24.04. Those with a screen reader need
 `python3-gi`, `gir1.2-atspi-2.0`, `at-spi2-core`, `dbus` and `xdotool`.

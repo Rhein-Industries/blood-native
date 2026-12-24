@@ -411,8 +411,8 @@ pub fn View.on_key<Msg>(mut v: View<Msg>, key: str, move msg: Msg, mods: u32 = 0
 pub fn View.text_style<Msg>(v: View<Msg>) -> view style.TextStyle { v.inherited[v.inherited.len() - 1] }
 
 /// The side a text starts on, as the host reads it: hosts go by the system's language, and know only the start and
-/// the end. `spans` are for a text that goes by its own first letters.
-priv fn View.side_of<Msg>(v: View<Msg>, a: style.TextAlign, reading: style.Reading, spans: Vec<Span> = []) -> style.TextAlign {
+/// the end. `runs` is for a text that goes by its own first letters: whether it runs to the left, if it has any.
+priv fn View.side_of<Msg>(v: View<Msg>, a: style.TextAlign, reading: style.Reading, runs: Option<bool> = .None) -> style.TextAlign {
     let rtl = match reading { .Auto => v.is_rtl(), .Ltr => false, .Rtl => true }
     let right = match a {
         .Center | .Justify => { return a }
@@ -420,19 +420,25 @@ priv fn View.side_of<Msg>(v: View<Msg>, a: style.TextAlign, reading: style.Readi
         .End => !rtl
         .Left => false
         .Right => true
-        .Natural => {
-            let all = ""
-            for s in spans { all.push(s.text) }
-            runs_left(all)
-        }
+        .Natural => runs ?? rtl
     }
     if right == v.mem.env.rtl { .Start } else { .End }
 }
 
 /// The color that the text in a box has which says `own`: what its borders and shadows take that name none.
 priv fn View.ink<Msg>(v: View<Msg>, own: style.TextStyle) -> style.Color {
-    let c = if own.color.is_clear() { v.text_style().color } else { own.color }
+    let c = own.color_in(v.text_style().color).or_text(v.palette.foreground)
     if c.is_clear() { v.palette.foreground } else { c }
+}
+
+/// Whether a text that goes by its own first letters runs to the left: what it says itself, or the first letter that
+/// has a direction. `None` if there is none, and for a text that does not ask.
+priv fn way_of(a: style.TextAlign, t: style.TextStyle, spans: Vec<Span>) -> Option<bool> {
+    if a != .Natural { return .None }
+    let runs: style.Reading = if t.letters is .Some(l) { l.view().runs } else { .Auto }
+    match runs { .Ltr => { return .Some(false) }, .Rtl => { return .Some(true) }, .Auto => {} }
+    for s in spans { if way(s.text) is .Some(left) { return .Some(left) } }
+    .None
 }
 
 /// Declares a node in the container being filled and returns its id. The other functions are built
@@ -460,8 +466,13 @@ pub fn View.add<Msg>(
     let filled: Content = match move content {
         .Field(f) => {
             let turned = move f
-            turned.style = (std.mem.replace(mut turned.style, style.TextStyle {})).settle(ink)
-            turned.style.align = v.side_of(turned.style.align, reading)
+            turned.style = (std.mem.replace(mut turned.style, style.TextStyle {})).settle(if turned.style.color.is_clear() { ink } else { turned.style.color })
+            if turned.style.align == .Natural {
+                let words: Vec<Span> = [Span { text: if turned.text.is_empty() { turned.hint.clone() } else { turned.text.clone() } }]
+                turned.style.align = v.side_of(.Natural, reading, way_of(.Natural, turned.style, words))
+            } else {
+                turned.style.align = v.side_of(turned.style.align, reading)
+            }
             Content.Field(move turned)
         }
         other => move other
@@ -546,6 +557,7 @@ pub fn View.open<Msg>(
     move content: Content = .None,
 ) -> u64 {
     let text = s.text.inherit(v.text_style())
+    if text.color.is_current() { text.color = v.ink(s.text) }
     let kind: Kind = if content is .Scroll(_) { .Scroll } else { .View }
     let id = v.add(key, kind, move s, move content, wants, move access)
     v.open.push(v.nodes.len() - 1)
@@ -593,11 +605,12 @@ pub fn View.scroll<Msg>(mut v: View<Msg>, key: str, move s: style.Style, axes: S
 
 /// A text in one style, which breaks lines at the width it gets.
 pub fn View.text<Msg>(mut v: View<Msg>, key: str, text: str, move s: style.Style = style.Style {}) {
-    let own = s.text.inherit(v.text_style()).settle(v.ink(s.text))
-    let spans: Vec<Span> = [Span { text: text.clone(), style: move own }]
-    let align = v.side_of(spans[0].style.align, s.reading, spans)
+    let own = s.text.inherit(v.text_style())
+    let wrap = !s.nowrap && own.wraps != .Some(false)
+    let spans: Vec<Span> = [Span { text: text.clone(), style: (move own).settle(v.ink(s.text)) }]
+    let a = spans[0].style.align
+    let align = v.side_of(a, s.reading, way_of(a, spans[0].style, spans))
     let lines = s.lines
-    let wrap = !s.nowrap
     let selectable = s.selectable || can_select(spans[0].style)
     let _ = v.add(key, .Text, move s, .Text(Text { spans: move spans, align, lines, wrap, selectable }))
 }
@@ -607,18 +620,20 @@ pub fn View.text<Msg>(mut v: View<Msg>, key: str, text: str, move s: style.Style
 pub fn View.rich<Msg>(mut v: View<Msg>, key: str, move text: Text, move s: style.Style = style.Style {}) {
     let base = s.text.inherit(v.text_style())
     let ink = v.ink(s.text)
+    if base.color.is_current() { base.color = ink }
     let t = move text
     let links = false
     for span in mut t.spans {
         let own = span.style.inherit(base)
-        span.style = own.clone().settle(if own.color.is_clear() { ink } else { own.color })
+        let mine = own.color.or_text(ink)
+        span.style = (move own).settle(if mine.is_clear() { ink } else { mine })
         if span.style.bg.is_clear() { span.style.bg = base.bg }
         if !span.link.is_empty() { links = true }
     }
     if t.align == .Start { t.align = base.align }
-    t.align = v.side_of(t.align, s.reading, t.spans)
+    t.align = v.side_of(t.align, s.reading, way_of(t.align, base, t.spans))
     if t.lines == 0 { t.lines = s.lines }
-    if s.nowrap { t.wrap = false }
+    if s.nowrap || base.wraps == .Some(false) { t.wrap = false }
     if s.selectable || can_select(base) { t.selectable = true }
     let id = v.add(key, .Text, move s, .Text(move t), if links { WANTS_PRESS } else { 0 })
     if v.take(id) is .Some(.Link(url)) { v.ask(.OpenUrl(url.clone())) }
@@ -779,8 +794,8 @@ pub fn View.field<Msg>(mut v: View<Msg>, key: str, move field: Field, move s: st
 pub fn View.text_input<Msg>(mut v: View<Msg>, key: str, move field: Field, move s: style.Style) -> Option<str> {
     let i = move field
     i.style = s.text.inherit(i.style.inherit(v.text_style()))
-    let hint = i.style.letters_of().hint
-    if i.hint_color.is_clear() && !hint.is_clear() { i.hint_color = hint }
+    if i.hint_color.is_clear() && i.style.letters is .Some(l) { i.hint_color = l.view().hint }
+    i.hint_color = i.hint_color.or_text(v.ink(i.style))
     if i.hint_color.is_clear() { i.hint_color = (if i.style.color.is_clear() { style.rgb(0x808080) } else { i.style.color }).opacity(0.55) }
     let access = Access { role: .TextField, label: if i.label.is_empty() { i.hint.clone() } else { i.label.clone() }, read_only: i.read_only }
     let id = v.add(key, .Input, move s, .Field(move i), WANTS_FOCUS | WANTS_KEYS | FOCUSABLE | TAB_STOP, move access)

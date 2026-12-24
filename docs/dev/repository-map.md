@@ -7,6 +7,7 @@
 | `base/` | Components |
 | `console/` | Runs an app in a terminal |
 | `mobile/` | Runs an app where the system owns the loop. The host for iOS is in `mobile/ios/`. |
+| `system/` | What an app asks of the desktop around its window: dialogs, notifications, a tray icon |
 | `work/` | Jobs on other threads, files, programs, values that load |
 | `packages/` | Models and other packages without platform code, listed below |
 | `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, and `examples/gallery` with a page for each component |

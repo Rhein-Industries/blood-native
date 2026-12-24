@@ -215,6 +215,8 @@ def write_packages(known, check):
         rows.append(f"| `{folder}` | {about[:1].upper()}{about[1:]} |")
     old = page.read_text()
     new = re.sub(r"(<!-- packages -->\n).*?(<!-- end of packages -->)", lambda m: m[1] + "\n" + "\n".join(rows) + "\n\n" + m[2], old, flags=re.S)
+    for top in sorted({f.split("/")[0] for f in tracked() if "/" in f}):
+        if not top.startswith(".") and f"`{top}/`" not in old: problem(page, 1, f"the folder {top}/ is not in the first table")
     if new == old: return
     if check: problem(page, 1, "the table of packages is out of date: run scripts/docs.py")
     else: page.write_text(new)

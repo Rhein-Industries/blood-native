@@ -25,8 +25,11 @@ pub struct View<Msg> {
     priv texts: TextScale = .Auto
     /// How many containers are open up to the outermost disabled one, `0` if none is.
     priv shut: u64 = 0
+    priv wraps: Vec<Wrap> = []
     priv event: Option<Event>
     priv had_event: bool
+    /// Neither an event nor an action is on its way: this pass is for the picture.
+    priv is_picture: bool
     /// The event is a press, or the start of one, and the node that was pressed (`0` for none).
     priv pressing: bool
     priv pressed: u64
@@ -45,6 +48,10 @@ pub struct View<Msg> {
     /// A component looked at the pending key, so it may have changed what it remembers.
     priv looked: bool = false
     priv sent: Vec<Msg>
+    /// The finger that the event is about, until something stops it, and what just happened to a node, whoever
+    /// takes the event.
+    priv finger: Option<Pointer> = .None
+    priv happened: Option<Happened> = .None
     /// What to send once a node is gone.
     priv gone: Vec<Later<Msg>> = []
 }
@@ -58,9 +65,11 @@ pub fn View.new<Msg>(move mem: Memory, move event: Option<Event>, move path: Vec
     let had_event = event.is_some()
     let pressing = event is .Some(e) && e.input is .Press { .. } | .Active(true) | .Context(_)
     let pressed = match event { .Some(e) => if e.input is .Press { .. } { e.id } else { 0 }, .None => 0 }
+    let finger: Option<Pointer> = match event { .Some(e) => match e.input { .Pointer(p) => .Some(p), _ => .None }, .None => .None }
+    let happened: Option<Happened> = match event { .Some(e) => happened_in(e), .None => .None }
     let v = View<Msg> {
-        mem: move mem, nodes: Vec.with_capacity(many), index: Map.with_capacity(many), copies: Map.new(), open: [], inherited: [],
-        layers: 0, palette, event: move event, had_event, pressing, pressed, path: move path, sent: [],
+        finger, happened, mem: move mem, nodes: Vec.with_capacity(many), index: Map.with_capacity(many), copies: Map.new(), open: [], inherited: [],
+        layers: 0, palette, event: move event, had_event, is_picture: !had_event, pressing, pressed, path: move path, sent: [],
     }
     v.mem.begin()
     v.mem.keys.last = std.mem.replace(mut v.mem.keys.now, Bound {})
@@ -232,7 +241,8 @@ pub fn View.keep<Msg>(mut v: View<Msg>, id: u64, move value: Local) { v.mem.loca
 /// `flag` and the like.
 pub fn View.beside<Msg>(mut v: View<Msg>, id: u64, name: str) -> u64 {
     let at = child_id(id, name, BESIDE)
-    v.mem.beside.insert(at, id)
+    // It may be a second place itself.
+    v.mem.beside.insert(at, v.mem.beside.lookup(id) ?? id)
     at
 }
 
@@ -331,9 +341,10 @@ pub fn View.ask<Msg>(mut v: View<Msg>, move c: Command) { v.mem.asked.push(move 
 
 /// Takes the pending event if it is addressed to the node `id` itself. Keys are left alone, as they
 /// go on to the containers around it: see `key_at`. So is Enter in a field: see `on_submit`. And so is what
-/// has a function of its own: `on_transition_end`, `access_action_at`, `back_at`, `called`.
+/// has a function of its own: `on_transition_end`, `access_action_at`, `back_at`, `called`, gestures such as
+/// `on_pan`, and what fields and scrolling nodes tell besides.
 pub fn View.take<Msg>(mut v: View<Msg>, id: u64) -> Option<Input> {
-    let mine = match v.event { .Some(e) => e.id == id && !(e.input is .Key(_) | .Submit | .Ended | .Action(_) | .Back(_) | .Call { .. } | .Life(_)), .None => false }
+    let mine = match v.event { .Some(e) => e.id == id && !has_own_way(e.input), .None => false }
     if !mine { return .None }
     let .Some(e) = std.mem.replace(mut v.event, .None) else { return .None }
     .Some(e.input)
@@ -375,6 +386,7 @@ pub fn View.key_here<Msg>(mut v: View<Msg>) -> Option<Key> { v.key_at(v.here()) 
 /// Ends the pending event's way: containers further out no longer see it.
 pub fn View.stop<Msg>(mut v: View<Msg>) {
     v.event = .None
+    v.finger = .None
     v.keyed = .None
     v.key_place = .None
 }
@@ -485,12 +497,33 @@ pub fn View.add<Msg>(
         // What was on its way to it when it was disabled comes too late.
         if v.event is .Some(e) && e.id == id && !is_told(e.input) { v.stop() }
     }
+    let typing = match filled { .Field(f) => typing_of(f), _ => Typing {} }
     v.index.insert(id, v.nodes.len())
     v.nodes.push(Node {
         id, parent: holder, owner: holder, up, kind, key: key.clone(), box: move shape, look: move look,
-        content: move filled, wants: all, access: move spoken, layer: v.layers,
+        content: move filled, wants: all, access: move spoken, layer: v.layers, typing,
     })
+    if is_pinned(v.nodes[v.nodes.len() - 1].box) { v.pin() }
     id
+}
+
+/// Puts the node that was just declared over the page, so that nothing around it scrolls or cuts it.
+priv fn View.pin<Msg>(mut v: View<Msg>) {
+    let at = v.nodes.len() - 1
+    v.nodes[at].look.z = std.num.max(v.nodes[at].look.z, v.depth())
+    v.nodes[at].rank = 1
+    for around in v.open { if v.nodes[around].rank == 2 { v.nodes[at].rank = 2 } }
+    v.nodes[at].parent = 0
+    v.nodes[at].anchor = .Some(Anchor { side: .Center })
+    v.nodes[at].wants |= PASSIVE
+    v.nodes[at].layer = v.layers + 1
+}
+
+/// The `z` of the overlay in front that is being filled, `0` without one.
+priv fn View.depth<Msg>(v: View<Msg>) -> i32 {
+    let floor: i32 = 0
+    for at in v.open { if v.nodes[at].anchor.is_some() && v.nodes[at].look.z > floor { floor = v.nodes[at].look.z } }
+    floor
 }
 
 /// Whether a container scrolls in the direction in which it lines up its children.
@@ -512,11 +545,12 @@ pub fn View.amend<Msg>(mut v: View<Msg>, id: u64, change: (mut Node) -> ()) -> b
 pub fn View.is_inside<Msg>(v: View<Msg>, id: u64, around: u64, same_layer: bool = false) -> bool {
     let .Some(at) = v.index.lookup(id) else { return false }
     let .Some(to) = v.index.lookup(around) else { return false }
-    while at > to {
-        if same_layer && v.nodes[at].parent == 0 { return false }
+    // A container comes before what is in it, but for those of `wrap`.
+    while at != to {
+        if at == 0 || (at < to && v.wraps.is_empty()) || (same_layer && v.nodes[at].parent == 0) { return false }
         at = v.nodes[at].up
     }
-    at == to
+    true
 }
 
 /// Whether the pointer is on the node `id` or on something in it, overlays that were declared there
@@ -534,7 +568,7 @@ pub fn View.has_pointer<Msg>(v: View<Msg>, id: u64) -> bool {
 /// overlay is no part of it.
 pub fn View.tab_stops<Msg>(v: View<Msg>) -> Vec<TabStop> {
     let out: Vec<TabStop> = []
-    for i in v.open[v.open.len() - 1] + 1..v.nodes.len() {
+    for i in v.in_order(v.open[v.open.len() - 1] + 1) {
         let n = v.nodes[i]
         if n.layer == v.layers && n.wants & (FOCUSABLE | TAB_STOP) == FOCUSABLE | TAB_STOP {
             out.push(TabStop { id: n.id, role: n.access.role, enabled: n.wants & DISABLED == 0 })
@@ -563,18 +597,20 @@ pub fn View.open<Msg>(
     let id = v.add(key, kind, move s, move content, wants, move access)
     v.open.push(v.nodes.len() - 1)
     v.inherited.push(move text)
-    v.scopes.push(Scope { palette: v.palette, texts: v.texts, handed: v.handed.len() })
+    v.scopes.push(Scope { palette: v.palette, texts: v.texts, handed: v.handed.len(), layers: v.layers })
+    if v.nodes[v.nodes.len() - 1].parent == 0 { v.layers += 1 }
     if v.shut == 0 && wants & DISABLED != 0 { v.shut = v.open.len() }
     id
 }
 
 /// Ends the container that `open` began.
 pub fn View.close<Msg>(mut v: View<Msg>) requires v.open.len() > 1 {
-    let _ = v.open.pop() ?? 0
+    v.place_wraps(v.open.pop() ?? 0)
     let _ = v.inherited.pop() ?? style.TextStyle {}
     if v.scopes.try_pop() is .Some(s) {
         v.palette = s.palette
         v.handed.truncate(s.handed)
+        v.layers = s.layers
         if v.texts != s.texts { v.use_text_scale(s.texts) }
     }
     if v.open.len() < v.shut { v.shut = 0 }
@@ -604,8 +640,9 @@ pub fn View.scroll<Msg>(mut v: View<Msg>, key: str, move s: style.Style, axes: S
     v.close()
 }
 
-/// A text in one style, which breaks lines at the width it gets.
-pub fn View.text<Msg>(mut v: View<Msg>, key: str, text: str, move s: style.Style = style.Style {}) {
+/// A text in one style, which breaks lines at the width it gets. `scale` is for one that does not grow, or not
+/// all the way, with the text size that the user set.
+pub fn View.text<Msg>(mut v: View<Msg>, key: str, text: str, move s: style.Style = style.Style {}, scale: TextScale = .Auto) {
     let own = s.text.inherit(v.text_style())
     let wrap = !s.nowrap && own.wraps != .Some(false)
     let spans: Vec<Span> = [Span { text: text.clone(), style: (move own).settle(v.ink(s.text)) }]
@@ -613,7 +650,7 @@ pub fn View.text<Msg>(mut v: View<Msg>, key: str, text: str, move s: style.Style
     let align = v.side_of(a, s.reading, way_of(a, spans[0].style, spans))
     let lines = s.lines
     let selectable = s.selectable || can_select(spans[0].style)
-    let _ = v.add(key, .Text, move s, .Text(Text { spans: move spans, align, lines, wrap, selectable }))
+    let _ = v.add(key, .Text, move s, .Text(Text { spans: move spans, align, lines, wrap, selectable, scale }))
 }
 
 /// Text in several styles. What a span leaves open comes from `s`, then from the container. A press
@@ -805,7 +842,7 @@ pub fn View.text_input<Msg>(mut v: View<Msg>, key: str, move field: Field, move 
 
 /// Sends `msg` when the user presses Enter in the one-line field `key`, declared just before.
 pub fn View.on_submit<Msg>(mut v: View<Msg>, key: str, move msg: Msg) {
-    let id = v.id_of(key)
+    let .Some(id) = v.latest(key) else { return }
     if v.event is .Some(e) && e.id == id && e.input is .Submit && hears(v, 0) {
         v.stop()
         v.send(move msg)
@@ -818,13 +855,13 @@ pub fn View.on_submit<Msg>(mut v: View<Msg>, key: str, move msg: Msg) {
 /// themselves the ones with a higher `z`, then the later ones, are in front.
 pub fn View.open_overlay<Msg>(mut v: View<Msg>, key: str, anchor: Anchor, move s: style.Style, wants: u32 = 0, move access: Access = Access {}) -> u64 {
     v.layers += 1
-    let floor: i32 = 0
-    for at in v.open { if v.nodes[at].anchor.is_some() && v.nodes[at].look.z > floor { floor = v.nodes[at].look.z } }
+    let floor = v.depth()
     // One without anything to focus takes the focus itself.
     let more = if wants & (MODAL | TAKES_FOCUS) != 0 { FOCUSABLE | WANTS_FOCUS } else { 0 }
     let id = v.open(key, move s, wants | more, move access)
     let at = v.nodes.len() - 1
     if v.nodes[at].look.z < floor { v.nodes[at].look.z = floor }
+    v.nodes[at].rank = 2
     v.nodes[at].parent = 0
     v.nodes[at].anchor = .Some(anchor)
     v.nodes[at].layer = v.layers
@@ -838,7 +875,8 @@ pub fn View.close_overlay<Msg>(mut v: View<Msg>) requires v.open.len() > 1 {
 }
 
 /// Holds what `body` declares above the rest of the window, placed by `anchor`. A press outside or
-/// Escape sends `dismiss`. `wants` may be `MODAL` or `TAKES_FOCUS`.
+/// Escape sends `dismiss`. `wants` may be `MODAL` or `TAKES_FOCUS`. While the view that it is declared in is
+/// hidden, so is the overlay.
 pub fn View.overlay<Msg>(
     mut v: View<Msg>, key: str, anchor: Anchor, move s: style.Style, move dismiss: Msg, wants: u32 = 0, move access: Access = Access {},
     body: (mut View<Msg>) -> (),
@@ -856,6 +894,7 @@ priv struct Drawn<Msg> { nodes: Vec<Node>, index: Map<u64, u64>, sent: Vec<Msg>,
 /// `close` by then.
 pub fn View.finish<Msg: Storable>(move v: View<Msg>) -> (Vec<Node>, Memory, Vec<Msg>) requires v.open.len() == 1 {
     let w = move v
+    w.place_wraps(0)
     end_keys(mut w)
     let _ = decide(mut w)
     let View { nodes, mem, sent, .. } = move w

@@ -6,8 +6,9 @@ and the Objective-C in this folder is the app around it.
 > **This has never run on iOS.** It was written without a Mac. The Objective-C has been compiled
 > against declarations made from Apple's documentation, and has run on Linux against a small imitation
 > of UIKit written for that purpose. Nothing here has met the real UIKit, and the project and the
-> scripts have never been used. The library side runs in tests on Linux (see [Tests](#tests)). Expect
-> to fix something on the first day, and please report what you find.
+> scripts have never been used. The library side runs in tests on Linux (see [Tests](#tests)), and
+> Blood compiles the example for `ios-arm64` there, but nobody has linked the two. Expect to fix
+> something on the first day, and please report what you find.
 
 You need a Mac with Apple's chip, Xcode with the iOS 17 SDK or newer, and Blood 0.0.20.
 

@@ -29,12 +29,12 @@ static const char manifest[] =
     "<assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>"
     "</dependentAssembly></dependency></assembly>";
 
-static ULONG_PTR styles_on(void) {
+ULONG_PTR bn_styles_on(void) {
     ULONG_PTR cookie = 0;
     if (styles != INVALID_HANDLE_VALUE) ActivateActCtx(styles, &cookie);
     return cookie;
 }
-static void styles_off(ULONG_PTR cookie) { if (cookie) DeactivateActCtx(0, cookie); }
+void bn_styles_off(ULONG_PTR cookie) { if (cookie) DeactivateActCtx(0, cookie); }
 
 BOOL bn_control_start(void) {
     static BOOL done;
@@ -53,7 +53,7 @@ BOOL bn_control_start(void) {
         if (ok) styles = CreateActCtxW(&c);
         DeleteFileW(path);
     }
-    ULONG_PTR cookie = styles_on();
+    ULONG_PTR cookie = bn_styles_on();
     /* Loaded by name, as the version comes from what is active now. */
     HMODULE m = LoadLibraryW(L"comctl32.dll");
     BOOL(WINAPI *init)(const INITCOMMONCONTROLSEX *) = NULL;
@@ -61,7 +61,7 @@ BOOL bn_control_start(void) {
     memcpy(&init, &p, sizeof init);
     INITCOMMONCONTROLSEX c = {sizeof c, ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS};
     if (init) init(&c);
-    styles_off(cookie);
+    bn_styles_off(cookie);
     return TRUE;
 }
 
@@ -147,9 +147,9 @@ static void make_window(BnView *v) {
     BnControlBox *c = v->control;
     if (c->kind >= ARRAYSIZE(kinds) || !kinds[c->kind].name) return;
     if (!font) bn_controls_settings();
-    ULONG_PTR cookie = styles_on();
+    ULONG_PTR cookie = bn_styles_on();
     c->window = CreateWindowExW(0, kinds[c->kind].name, L"", WS_CHILD | WS_CLIPSIBLINGS | kinds[c->kind].style, 0, 0, 10, 10, bn_host.window, NULL, GetModuleHandleW(NULL), NULL);
-    styles_off(cookie);
+    bn_styles_off(cookie);
     if (!c->window) return;
     SetWindowLongPtrW(c->window, GWLP_USERDATA, (LONG_PTR)v);
     c->base = (WNDPROC)SetWindowLongPtrW(c->window, GWLP_WNDPROC, (LONG_PTR)control_proc);

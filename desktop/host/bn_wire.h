@@ -24,6 +24,8 @@ enum {
     BN_OP_TOUCH,        /* u64 node, then bn_touch */
     BN_OP_TYPING,       /* u64 node, then bn_typing */
     BN_OP_MENU,         /* u64 node, u16 count, then bn_action for each: own items in the menu of its selected text */
+    BN_OP_CARRY,        /* u64 node, u16 how many files, their paths, a text: what goes along when it is dragged. Nothing
+                         * at all takes that back */
     BN_OP_FOCUS = 20, BN_OP_BLUR, BN_OP_REVEAL, BN_OP_SCROLL_TO, BN_OP_SELECT, BN_OP_TITLE,
     BN_OP_COPY,         /* the text, and if there is more in the operation, the same as HTML */
     BN_OP_OPEN_URL, BN_OP_RESIZE, BN_OP_MINIMIZE, BN_OP_MAXIMIZE, BN_OP_FULLSCREEN,
@@ -50,8 +52,11 @@ enum {
     BN_OP_TAKE_KEYS,    /* u16 count, then for each u32 modifiers, text: keys that the app gets first; "*" is all */
     BN_OP_TYPE_INTO,    /* u64: the field that gets what is typed while none has the focus, or 0 */
     BN_OP_ZOOM_TO,      /* u64 node, f32 zoom, f32 x, f32 y: where it is scrolled to then, u8 smooth */
-    BN_OP_PASS_KEY      /* u8: the first key that still waits (c: 4 in BN_EV_KEY) goes on to its field, or the app used it */
+    BN_OP_PASS_KEY,     /* u8: the first key that still waits (c: 4 in BN_EV_KEY) goes on to its field, or the app used it */
+    BN_OP_WINDOW,         /* u8 BN_WINDOW_*, f32 the least width and height, 0 for none */
+    BN_OP_FONT            /* the path of a file with a font that texts may have from now on */
 };
+enum { BN_WINDOW_FRAMED = 1, BN_WINDOW_TRANSPARENT = 2, BN_WINDOW_RESIZABLE = 4 };
 enum { BN_WAIT, BN_STAY };
 enum { BN_EDIT_UNDO, BN_EDIT_REDO, BN_EDIT_CUT, BN_EDIT_COPY, BN_EDIT_PASTE, BN_EDIT_SELECT_ALL };
 enum {
@@ -106,12 +111,14 @@ enum {
     BN_BLEND_DESTINATION_ATOP, BN_BLEND_LIGHTER, BN_BLEND_COPY, BN_BLEND_XOR, BN_BLEND_MULTIPLY,
     BN_BLEND_SCREEN, BN_BLEND_OVERLAY, BN_BLEND_DARKEN, BN_BLEND_LIGHTEN, BN_BLEND_COLOR_DODGE,
     BN_BLEND_COLOR_BURN, BN_BLEND_HARD_LIGHT, BN_BLEND_SOFT_LIGHT, BN_BLEND_DIFFERENCE,
-    BN_BLEND_EXCLUSION, BN_BLEND_HUE, BN_BLEND_SATURATION, BN_BLEND_COLOR, BN_BLEND_LUMINOSITY
+    BN_BLEND_EXCLUSION, BN_BLEND_HUE, BN_BLEND_SATURATION, BN_BLEND_COLOR, BN_BLEND_LUMINOSITY,
+    BN_BLEND_PLUS_DARKER /* for boxes alone, as BN_BLEND_LIGHTER is lighter for them */
 };
 enum { BN_ALIGN_START, BN_ALIGN_CENTER, BN_ALIGN_END, BN_ALIGN_JUSTIFY };
 enum { BN_LINE_SOLID, BN_LINE_DASHED, BN_LINE_DOTTED, BN_LINE_NONE };
 enum { BN_FIT_CONTAIN, BN_FIT_COVER, BN_FIT_FILL, BN_FIT_NONE, BN_FIT_SCALE_DOWN };
-enum { BN_ANIMATE_COLORS = 1, BN_ANIMATE_OPACITY = 2, BN_ANIMATE_TRANSFORM = 4, BN_ANIMATE_FRAME = 8, BN_ANIMATE_SHADOW = 16 };
+enum { BN_ANIMATE_COLORS = 1, BN_ANIMATE_OPACITY = 2, BN_ANIMATE_TRANSFORM = 4, BN_ANIMATE_FRAME = 8, BN_ANIMATE_SHADOW = 16,
+    BN_ANIMATE_FILTER = 64, BN_ANIMATE_SHAPE = 128, BN_ANIMATE_MASK = 512 };
 
 static inline const uint8_t *bn_take(BnIn *in, size_t n) {
     static const uint8_t zeros[8] = {0};
@@ -175,6 +182,44 @@ typedef struct { uint8_t kind; /* 0 linear, 1 radial, 2 conic */ float angle, x,
 typedef struct { float x, y, blur, spread; uint32_t color; uint8_t inset; } BnShadow;
 typedef struct { float x, y, scale_x, scale_y, rotate, skew_x, skew_y, origin_x, origin_y; } BnTransform;
 
+/* A filter over all that a box draws, or over what is behind it: a blur with the radius in v[0], a matrix of
+ * four rows for red, green, blue and alpha with an offset behind each, for channels from 0 to 1, or a shadow of
+ * what is drawn with x, y and blur in v. */
+enum { BN_FILTER_BLUR, BN_FILTER_COLORS, BN_FILTER_SHADOW };
+typedef struct { uint8_t kind; float v[20]; uint32_t color; } BnFilter;
+/* A length and a share of the box. */
+typedef struct { float px, share; } BnOffset;
+/* What a box is cut to, with all that is in it: how far each edge (top, right, bottom, left) moves in and the
+ * corners, or points joined by lines, x and y in turn. */
+enum { BN_SHAPE_INSET, BN_SHAPE_POLYGON, BN_SHAPE_POLYGON_EVEN_ODD };
+typedef struct { uint8_t kind; BnOffset inset[4]; float radius[4]; uint16_t n; BnOffset *points; } BnShape;
+/* The last step applies first. Angles are degrees, moves are points. */
+enum { BN_STEP_MOVE_X, BN_STEP_MOVE_Y, BN_STEP_SCALE, BN_STEP_SCALE_X, BN_STEP_SCALE_Y, BN_STEP_ROTATE, BN_STEP_ROTATE_X,
+    BN_STEP_ROTATE_Y, BN_STEP_SKEW_X, BN_STEP_SKEW_Y, BN_STEP_PERSPECTIVE };
+typedef struct { uint8_t kind; float by; } BnTransformStep;
+/* How some of what changes does so, in place of the times of the look: the last one that has a group in `props`
+ * counts. With a stiffness it moves on a spring and `ms` and `easing` say nothing. */
+typedef struct { float ms, delay; uint32_t props; float easing[4]; float stiffness, damping, mass; } BnTiming;
+enum { BN_KEYFRAMES_SPIN, BN_KEYFRAMES_PING, BN_KEYFRAMES_PULSE, BN_KEYFRAMES_BOUNCE };
+/* What few boxes have. A host leaves out what it cannot do. */
+typedef struct {
+    uint16_t n_filters, n_backdrop, n_steps, n_timings;
+    BnFilter *filters;     /* take the place of `blur` */
+    BnFilter *backdrop;
+    uint8_t blend;         /* BN_BLEND_* with what is behind the box; BN_BLEND_PLUS_DARKER is one more */
+    uint8_t shaped, masked, animation, bg_in_text, smooth, back_hidden;
+    uint8_t presses;       /* 1: they go through the box but not through what is in it, 2: nothing in it gets them */
+    BnShape shape;
+    BnGradient mask;       /* the box shows as far as this is opaque */
+    BnTransformStep *steps;         /* the whole transform, in place of `transform`, around the same origin */
+    float perspective;     /* how far the eye is from what is in the box, 0 for no depth */
+    uint8_t keyframes;
+    float ms, delay, easing[4], fps;
+    uint32_t times;        /* 0 for ever */
+    BnTiming *timings;
+    uint32_t accent;       /* of the platform's own controls */
+} BnRare;
+
 typedef struct {
     uint32_t bg;
     uint16_t n_gradients, n_shadows;
@@ -194,9 +239,23 @@ typedef struct {
     float ms, delay;
     uint32_t animate; /* BN_ANIMATE_* */
     float easing[4];
+    BnRare *rare;     /* NULL for most, and for all where BN_KNOWS_RARE is not defined before this file */
 } BnLook;
 
+static inline void bn_rare_free(BnRare *r) {
+    if (!r) return;
+    free(r->filters);
+    free(r->backdrop);
+    free(r->shape.points);
+    free(r->mask.stops);
+    free(r->steps);
+    free(r->timings);
+    free(r);
+}
+
 static inline void bn_look_free(BnLook *l) {
+    bn_rare_free(l->rare);
+    l->rare = NULL;
     for (int i = 0; i < l->n_gradients; i++) free(l->gradients[i].stops);
     free(l->gradients);
     free(l->shadows);
@@ -221,6 +280,79 @@ static inline BnStop *bn_stops(BnIn *in, uint16_t *n) {
     return s;
 }
 
+static inline BnGradient bn_read_gradient(BnIn *in) {
+    BnGradient g;
+    g.kind = bn_u8(in); g.angle = bn_f32(in); g.x = bn_f32(in); g.y = bn_f32(in);
+    g.repeating = bn_u8(in);
+    g.stops = bn_stops(in, &g.n);
+    return g;
+}
+
+static inline void bn_easing(BnIn *in, float e[4]) { for (int i = 0; i < 4; i++) e[i] = bn_f32(in); }
+static inline BnOffset bn_offset(BnIn *in) { BnOffset o; o.px = bn_f32(in); o.share = bn_f32(in); return o; }
+
+/* Room for as many things of `size` bytes as a count says, each of which takes at least `least` bytes. */
+static inline void *bn_list(BnIn *in, uint16_t *n, size_t size, size_t least) {
+    *n = bn_u16(in);
+    if ((size_t)(in->end - in->p) < (size_t)*n * least) in->bad = 1;
+    if (in->bad) *n = 0;
+    return calloc(*n ? *n : 1, size);
+}
+
+static inline BnFilter *bn_filters(BnIn *in, uint16_t *n) {
+    BnFilter *f = (BnFilter *)bn_list(in, n, sizeof *f, 5);
+    for (int i = 0; i < *n; i++) {
+        f[i].kind = bn_u8(in);
+        int count = f[i].kind == BN_FILTER_COLORS ? 20 : f[i].kind == BN_FILTER_SHADOW ? 3 : 1;
+        for (int k = 0; k < count; k++) f[i].v[k] = bn_f32(in);
+        if (f[i].kind == BN_FILTER_SHADOW) f[i].color = bn_u32(in);
+    }
+    return f;
+}
+
+static inline BnRare *bn_rare(BnIn *in, uint32_t f) {
+    BnRare *r = (BnRare *)calloc(1, sizeof *r);
+    if (f & 0x4000) r->filters = bn_filters(in, &r->n_filters);
+    if (f & 0x8000) r->backdrop = bn_filters(in, &r->n_backdrop);
+    if (f & 0x10000) r->blend = bn_u8(in);
+    if (f & 0x20000) {
+        r->shaped = 1;
+        r->shape.kind = bn_u8(in);
+        if (r->shape.kind == BN_SHAPE_INSET) {
+            for (int i = 0; i < 4; i++) r->shape.inset[i] = bn_offset(in);
+            for (int i = 0; i < 4; i++) r->shape.radius[i] = bn_f32(in);
+        } else {
+            r->shape.points = (BnOffset *)bn_list(in, &r->shape.n, 2 * sizeof(BnOffset), 16);
+            for (int i = 0; i < 2 * r->shape.n; i++) r->shape.points[i] = bn_offset(in);
+        }
+    }
+    if (f & 0x40000) { r->masked = 1; r->mask = bn_read_gradient(in); }
+    if (f & 0x80000) {
+        r->steps = (BnTransformStep *)bn_list(in, &r->n_steps, sizeof *r->steps, 5);
+        for (int i = 0; i < r->n_steps; i++) { r->steps[i].kind = bn_u8(in); r->steps[i].by = bn_f32(in); }
+    }
+    if (f & 0x100000) r->perspective = bn_f32(in);
+    if (f & 0x200000) {
+        r->animation = 1;
+        r->keyframes = bn_u8(in); r->ms = bn_f32(in); r->delay = bn_f32(in); bn_easing(in, r->easing);
+        r->times = bn_u32(in); r->fps = bn_f32(in);
+    }
+    if (f & 0x400000) {
+        r->timings = (BnTiming *)bn_list(in, &r->n_timings, sizeof *r->timings, 40);
+        for (int i = 0; i < r->n_timings; i++) {
+            BnTiming *t = &r->timings[i];
+            t->ms = bn_f32(in); t->delay = bn_f32(in); t->props = bn_u32(in); bn_easing(in, t->easing);
+            t->stiffness = bn_f32(in); t->damping = bn_f32(in); t->mass = bn_f32(in);
+        }
+    }
+    if (f & 0x800000) r->accent = bn_u32(in);
+    r->bg_in_text = (f & 0x1000000) != 0;
+    r->smooth = (f & 0x2000000) != 0;
+    r->back_hidden = (f & 0x4000000) != 0;
+    r->presses = f & 0x8000000 ? 1 : f & 0x10000000 ? 2 : 0;
+    return r;
+}
+
 /* The result belongs to the caller: end it with bn_look_free. */
 static inline BnLook bn_look(BnIn *in) {
     BnLook l;
@@ -231,10 +363,7 @@ static inline BnLook bn_look(BnIn *in) {
         uint16_t n = bn_u16(in);
         l.gradients = (BnGradient *)calloc(n ? n : 1, sizeof *l.gradients);
         for (; l.n_gradients < n && !in->bad; l.n_gradients++) {
-            BnGradient *g = &l.gradients[l.n_gradients];
-            g->kind = bn_u8(in); g->angle = bn_f32(in); g->x = bn_f32(in); g->y = bn_f32(in);
-            g->repeating = bn_u8(in);
-            g->stops = bn_stops(in, &g->n);
+            l.gradients[l.n_gradients] = bn_read_gradient(in);
         }
     }
     if (f & 4) for (int i = 0; i < 4; i++) l.radius[i] = bn_f32(in);
@@ -268,8 +397,14 @@ static inline BnLook bn_look(BnIn *in) {
     if (f & 8192) {
         l.animated = 1;
         l.ms = bn_f32(in); l.delay = bn_f32(in); l.animate = bn_u32(in);
-        for (int i = 0; i < 4; i++) l.easing[i] = bn_f32(in);
+        bn_easing(in, l.easing);
     }
+    if (f & ~0x3fffu) l.rare = bn_rare(in, f);
+#ifndef BN_KNOWS_RARE
+    /* A host that knows nothing of it may copy a look and free both. */
+    bn_rare_free(l.rare);
+    l.rare = NULL;
+#endif
     return l;
 }
 
@@ -293,7 +428,63 @@ static inline BnTextStyle bn_text_style(BnIn *in) {
     return t;
 }
 
-/* Followed by `spans` times bn_span. */
+/* What the letters of few texts have besides. `n_*` say how often to read: a shadow with bn_letter_shadow, a
+ * feature with bn_feature, an axis with bn_axis, each from a copy of its list. */
+typedef struct {
+    uint8_t clear;                 /* not drawn, but they take their room */
+    uint8_t pretty;                /* no single word on the last line */
+    uint8_t antialiased;           /* for macOS: lighter */
+    uint8_t runs;                  /* 0 by the first letter with a direction, 1 to the right, 2 to the left */
+    uint8_t lined;                 /* something is said of the lines under and through it: */
+    uint32_t line_color;           /* 0: the text's */
+    uint8_t line_form;             /* BN_FORM_* */
+    float line_width;              /* 0: the font's */
+    uint8_t offset; float line_offset; /* if `offset`: how far below the baseline the line under it is */
+    uint8_t raise;                 /* BN_RAISE_* */
+    float raise_by, indent;
+    uint32_t selection, caret;     /* 0: the system's */
+    uint16_t n_shadows, n_features, n_axes;
+    BnIn shadows, features, axes;
+} BnLetters;
+enum { BN_FORM_SOLID, BN_FORM_DOUBLE, BN_FORM_DOTTED, BN_FORM_DASHED, BN_FORM_WAVY };
+/* The last two by so many points, and by a share of the height of the line. */
+enum { BN_RAISE_NONE, BN_RAISE_SUB, BN_RAISE_SUPER, BN_RAISE_TOP, BN_RAISE_BOTTOM, BN_RAISE_MIDDLE, BN_RAISE_POINTS, BN_RAISE_SHARE };
+typedef struct { BnStr tag; uint32_t value; } BnFeature;
+typedef struct { BnStr tag; float value; } BnAxis;
+static inline BnFeature bn_feature(BnIn *in) { BnFeature f; f.tag = bn_str(in); f.value = bn_u32(in); return f; }
+static inline BnAxis bn_axis(BnIn *in) { BnAxis a; a.tag = bn_str(in); a.value = bn_f32(in); return a; }
+static inline BnShadow bn_letter_shadow(BnIn *in) {
+    BnShadow s;
+    s.x = bn_f32(in); s.y = bn_f32(in); s.blur = bn_f32(in); s.color = bn_u32(in);
+    s.spread = 0; s.inset = 0;
+    return s;
+}
+static inline BnLetters bn_letters(BnIn *in) {
+    BnLetters l;
+    memset(&l, 0, sizeof l);
+    uint32_t f = bn_u32(in);
+    if (f & 1) {
+        l.lined = 1;
+        l.line_color = bn_u32(in); l.line_form = bn_u8(in); l.line_width = bn_f32(in);
+        l.offset = bn_u8(in); l.line_offset = bn_f32(in);
+    }
+    if (f & 2) { l.n_shadows = bn_u16(in); l.shadows = *in; for (int i = 0; i < l.n_shadows && !in->bad; i++) bn_letter_shadow(in); }
+    if (f & 4) { l.raise = bn_u8(in); l.raise_by = bn_f32(in); }
+    if (f & 8) l.indent = bn_f32(in);
+    if (f & 16) { l.n_features = bn_u16(in); l.features = *in; for (int i = 0; i < l.n_features && !in->bad; i++) bn_feature(in); }
+    if (f & 32) { l.n_axes = bn_u16(in); l.axes = *in; for (int i = 0; i < l.n_axes && !in->bad; i++) bn_axis(in); }
+    if (f & 64) l.selection = bn_u32(in);
+    if (f & 128) l.caret = bn_u32(in);
+    l.clear = (f & 256) != 0; l.pretty = (f & 512) != 0; l.antialiased = (f & 1024) != 0;
+    l.runs = f & 2048 ? 1 : f & 4096 ? 2 : 0;
+    if (in->bad) memset(&l, 0, sizeof l);
+    return l;
+}
+
+/* Whether there is more to read. */
+static inline int bn_more(const BnIn *in) { return !in->bad && in->p < in->end; }
+
+/* Followed by `spans` times bn_span, and then by bn_text_more. */
 typedef struct { uint8_t align; uint32_t lines; uint8_t selectable, wrap; uint32_t spans; } BnText;
 typedef struct { BnStr text, link; BnTextStyle style; } BnSpan;
 static inline BnText bn_text(BnIn *in) {
@@ -307,19 +498,44 @@ static inline BnSpan bn_span(BnIn *in) {
     return s;
 }
 
-typedef struct { uint8_t fit; uint32_t tint; float density; BnStr uri; } BnImage;
+/* How a text ends that has more lines than it may, or that does not fit into its line. */
+enum { BN_CUT_END, BN_CUT_START, BN_CUT_MIDDLE, BN_CUT_CLIP };
+/* `at` is where the lines are in a box that is higher: 0 at the top, 1 at the bottom. Behind it come `n` times the
+ * number of a span and its bn_letters, and then, if there are any, how many spans (u16) are holes, which other
+ * views lie in, each with bn_hole. Its text is U+FFFC. The middle of a hole is in the middle of the letters of its
+ * line, and nothing is drawn there. */
+typedef struct { uint8_t cut; float at; uint16_t n; } BnTextMore;
+static inline BnTextMore bn_text_more(BnIn *in) {
+    BnTextMore m = {0, 0, 0};
+    if (!bn_more(in)) return m;
+    m.cut = bn_u8(in); m.at = bn_f32(in); m.n = bn_u16(in);
+    return m;
+}
+
+typedef struct { uint32_t span; float w, h; } BnHole;
+static inline BnHole bn_hole(BnIn *in) { BnHole h; h.span = bn_u32(in); h.w = bn_f32(in); h.h = bn_f32(in); return h; }
+
+/* `x` and `y` are where the picture is in its box: a length, and a share of the room that is left, which is below
+ * 0 for a picture that is larger. `hard` shows its pixels as squares. */
+typedef struct { uint8_t fit; uint32_t tint; float density; BnStr uri; BnOffset x, y; uint8_t hard; } BnImage;
 static inline BnImage bn_image(BnIn *in) {
     BnImage i;
     i.fit = bn_u8(in); i.tint = bn_u32(in); i.density = bn_f32(in); i.uri = bn_str(in);
+    i.x.px = i.y.px = 0;
+    i.x.share = i.y.share = 0.5f;
+    i.hard = 0;
+    if (bn_more(in)) { i.x = bn_offset(in); i.y = bn_offset(in); i.hard = bn_u8(in); }
     return i;
 }
 
 /* purpose: 0 text, 1 password, 2 email, 3 number, 4 phone, 5 url, 6 search */
-typedef struct { uint8_t purpose, align, multiline, read_only; uint32_t max_len, hint_color; BnTextStyle style; BnStr hint, text; } BnField;
+typedef struct { uint8_t purpose, align, multiline, read_only; uint32_t max_len, hint_color; BnTextStyle style; BnStr hint, text; BnLetters letters; } BnField;
 static inline BnField bn_field(BnIn *in) {
     BnField f;
     f.purpose = bn_u8(in); f.align = bn_u8(in); f.multiline = bn_u8(in); f.read_only = bn_u8(in);
     f.max_len = bn_u32(in); f.hint_color = bn_u32(in); f.style = bn_text_style(in); f.hint = bn_str(in); f.text = bn_str(in);
+    if (bn_more(in)) f.letters = bn_letters(in);
+    else memset(&f.letters, 0, sizeof f.letters);
     return f;
 }
 
@@ -360,13 +576,15 @@ typedef struct {
     BnSides slop;    /* it takes presses and fingers so far beyond its edges */
     uint8_t ways;    /* BN_WAY_*: a finger that goes there may be a drag of the app's */
     uint8_t for_good; /* every finger that goes down on it is the node's alone */
+    uint8_t leaves;  /* BN_WAY_*: with `for_good`, a finger that goes there scrolls what is around the node after all */
     float long_ms;   /* holding it so long is a long press, 0 if it is none */
     uint8_t finds;   /* BN_FINDS_* */
 } BnTouch;
 static inline BnTouch bn_touch(BnIn *in) {
     BnTouch t;
     t.slop.top = bn_f32(in); t.slop.right = bn_f32(in); t.slop.bottom = bn_f32(in); t.slop.left = bn_f32(in);
-    t.ways = bn_u8(in); t.for_good = bn_u8(in); t.long_ms = bn_f32(in); t.finds = bn_u8(in);
+    uint8_t w = bn_u8(in);
+    t.ways = w & 15; t.leaves = w >> 4; t.for_good = bn_u8(in); t.long_ms = bn_f32(in); t.finds = bn_u8(in);
     return t;
 }
 
@@ -489,6 +707,20 @@ static inline BnAccess bn_access(BnIn *in) {
     return a;
 }
 
+/* What may stand behind the frame and the padding in BN_OP_FRAME: a view that is held in sight while the scrolling
+ * view around it scrolls. A bit of `sides` for each side that says how far from that edge of the scrolling view it
+ * stays: top, right, bottom, left. It goes no further than the content of its parent reaches, and only along what
+ * scrolls. The top wins over the bottom, the left over the right. For hosts that say `can stick`: the core counts
+ * on it there. */
+typedef struct { uint8_t sides; float at[4]; } BnStick;
+static inline BnStick bn_stick(BnIn *in) {
+    BnStick s = {0, {0, 0, 0, 0}};
+    if (!bn_more(in)) return s;
+    s.sides = bn_u8(in);
+    for (int i = 0; i < 4; i++) s.at[i] = bn_f32(in);
+    return s;
+}
+
 /* Progress of a CSS cubic-bezier at time `t`, both from 0 to 1. The first can go past that on the way. */
 static inline float bn_ease(const float e[4], float t) {
     if (t <= 0) return 0;
@@ -544,7 +776,8 @@ enum {
     BN_EV_COMPOSING, /* what an input method composes in a field, or nothing at its end */
     BN_EV_TYPING,   /* a key goes to a field, also of a keyboard on the screen: what it types, or its name, such as Backspace */
     BN_EV_MENU_ITEM, /* an own item of the menu of a text: its name, \x1f and the text that is selected */
-    BN_EV_ZOOMED    /* a: how many times its size a scrolling node shows its content */
+    BN_EV_ZOOMED, /* a: how many times its size a scrolling node shows its content */
+    BN_EV_CARRIED   /* the drag of a node with BN_OP_CARRY is over; a: something took what it carried */
 };
 enum { BN_PINCH_START, BN_PINCH_MOVE, BN_PINCH_END, BN_PINCH_CANCEL };
 enum { BN_SCROLL_REST, BN_SCROLL_DRAG, BN_SCROLL_GLIDE };
@@ -584,7 +817,7 @@ enum { BN_CLOSE_WINDOW, BN_CLOSE_QUIT, BN_CLOSE_LOGOUT, BN_CLOSE_TERMINATE };
  *   version        of the system: 15.2.1
  *   width_class    compact, regular or nothing, where the system says so itself; the same for height_class
  *   can            what the platform can do, with spaces: hide restart haptics app-settings announce
- *                  windows tray back
+ *                  windows tray back stick
  *   clock          milliseconds since 1970 in UTC, a space, and how many minutes the user is ahead of UTC.
  *                  At the start, after sleep, and when the user changes the clock or travels
  *   languages      what the user reads, the best first: de-AT,en
@@ -634,6 +867,8 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   BN_OP_FINGER follows as soon as it is clear whose it is. With 0 it may scroll, from where it is by then.
  *   With a node all else that the finger did is over: no press, no scrolling, no menu; send BN_EV_ACTIVE and
  *   BN_EV_SCROLLING for what ended, and go on with BN_EV_POINTER. Both can come more than once for a finger.
+ * - `leaves`: such a finger is the node's, too, until it has gone one of these ways and something around the node can
+ *   scroll with it. Then the node hears BN_POINTER_CANCEL. A mouse stays with the node.
  * - `slop`: the node takes fingers and presses there, too, unless something in front does. What clips it clips that.
  * - `finds` when looking for what is under the pointer.
  * - BN_WANTS_PINCH: BN_EV_PINCH for the gesture of a touchpad, and the wheel with Ctrl held as BN_EV_WHEEL.
@@ -673,6 +908,18 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   answers the system's own gesture for that. Send BN_EV_ACTION.
  * - Lengths are in points of the window, in both directions. An app that zooms its interface has all of
  *   them multiplied by the core before they get here.
+ *
+ * What came later without another version, since a host goes past what it does not know. All of it is there in
+ * the GTK host; a host that lacks some of it shows the rest as before:
+ *
+ * - BnRare, for hosts that define BN_KNOWS_RARE before they include this file: filters, what is behind a box, cuts,
+ *   masks, turns in space, motion that goes on by itself and times of their own for some of what changes. BN_ANIMATE_FILTER and its like tell what eases of it.
+ * - bn_text_more and BnLetters behind a text and a field: where lines are cut and stand, lines under letters,
+ *   shadows, raised letters, features and axes of fonts, colors of the caret and of what is selected, and holes that
+ *   other views lie in. A picture has its place and hard pixels.
+ * - bn_stick behind a frame, for hosts that say `can stick`.
+ * - BN_OP_CARRY and BN_EV_CARRIED, BN_OP_WINDOW with BN_ENV_BARE, and BN_OP_FONT, after which `d` of BN_EV_ENV
+ *   goes up.
  *
  * And what came with version 3:
  *

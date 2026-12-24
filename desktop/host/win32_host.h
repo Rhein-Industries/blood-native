@@ -92,6 +92,7 @@ struct BnView {
     uint32_t level, position, count;
     double now, min, max;
     uint64_t described_by, controls, active_part;
+    uint8_t acts; /* the actions that the app offers, of those that UI Automation has a word for */
     WCHAR *label, *hint, *value, *description, *test_id;
     BnProvider *provider, **links; /* of the view, and of the links in its text */
     int n_links;
@@ -114,6 +115,8 @@ typedef struct {
     float scale;           /* pixels per point */
     int width, height;     /* pixels */
     BOOL dark, contrast, still, rtl, active;
+    BOOL system_dark;      /* what the user set, where the app may want `dark` otherwise */
+    uint8_t appearance;    /* what the app wants: 0 the system's, 1 light, 2 dark */
     BOOL dirty;            /* the picture is out of date */
     BnView *focus;         /* gets the keys while the window has them */
     BOOL has_keys;      /* the keyboard is with this window; `focus` stays where it is without it */
@@ -142,7 +145,28 @@ void *bn_alloc(size_t n);
 void bn_blink_after(double ms); /* below 0: no more */
 void bn_fullscreen(BOOL on);
 BOOL bn_is_fullscreen(void);
+/* The window itself, for the package `system` too, which declares these again. A mode is 0 as usual, 1 as large as
+ * the screen, 2 filling it. */
+HWND bn_window(void);          /* NULL while there is none */
+void bn_show_window(BOOL on);  /* to the front, as it lay, or away while the app runs on */
+void bn_reopened(void);        /* the user started the app again */
+int bn_lies(RECT *usual);      /* its mode, and where it is, or goes back to, as usual, in pixels of the screen */
+void bn_lay(int mode, const RECT *usual); /* with NULL it keeps its place */
+
 extern BOOL bn_focus_given; /* these changes give the focus to a view */
+
+/* ---- win32_facts.c: what surrounds the window ---- */
+
+enum { BN_MSG_NETWORK = WM_APP + 0x62 };
+void bn_facts_start(HWND w);
+void bn_facts_stop(void);
+void bn_facts_settings(BOOL always); /* reads what the user set again; `always`: tells the language even so */
+BOOL bn_facts_message(UINT msg, WPARAM w, LPARAM l); /* whether the message was one of these */
+void bn_life_changed(void);          /* the window came or went */
+void bn_session_ends(BOOL on);
+const WCHAR *bn_settings_page(void); /* the address of what the system's settings say of apps */
+/* What the core calls a connection. `cost` is 0 if unknown, 1 for none, 2 and 3 for some. */
+void bn_network_words(BOOL wifi, BOOL cellular, UINT32 type, int cost, BOOL roams, BOOL constrained, char out[80]);
 
 /* ---- win32_gfx.c: Direct2D and pictures ---- */
 
@@ -393,6 +417,9 @@ void bn_edit_menu(BnView *v, float x, float y);
 /* ---- win32_control.c ---- */
 
 BOOL bn_control_start(void);
+/* What is made between the two has the looks of today's Windows, on any thread. */
+ULONG_PTR bn_styles_on(void);
+void bn_styles_off(ULONG_PTR cookie);
 void bn_control_set(BnView *v, BnIn *in);
 void bn_control_free(BnControlBox *c);
 void bn_control_measure(BnControl c, double *w, double *h, double *baseline);
@@ -433,5 +460,8 @@ void bn_access_tell(void);    /* tells whoever listens what does */
 void bn_access_focus(void); /* the keys go elsewhere */
 void bn_access_gone(BnView *v);
 void bn_access_stop(void);
+BOOL bn_access_can_announce(void);
+void bn_access_announce(BnStr text, BOOL at_once);
+void bn_access_go_on_from(BnView *v); /* a screen reader reads on from there; the keys stay where they are */
 
 #endif

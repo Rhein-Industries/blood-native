@@ -1,0 +1,189 @@
+// Ported from nsh crates/nsh-core/src/{url_scheme,core/tests/components}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace appdata
+
+priv fn inbox(schemes: Vec<str>) -> LinkInbox fails { Refused } { LinkInbox.new(AppLinks.new(schemes)?, false, .Linux) }
+
+priv fn is_dropped(mut i: LinkInbox, url: str) -> bool { try { i.receive(url)?; false } catch { Refused { .. } => true } }
+
+priv fn sets(mut i: LinkInbox, url: str) -> Option<str> { try { .Some(i.set_address(url)?) } catch { Refused { .. } => .None } }
+
+priv fn is_page(url: str) -> bool {
+    try {
+        let i = inbox([])?
+        i.on_page(url, "https://a.test/")?
+        true
+    } catch { Refused { .. } => false }
+}
+
+test "links wait for the app and come in order" {
+    let i = inbox(["myapp"])?
+    i.receive("myapp://1")?
+    i.receive("myapp://2")?
+    assert is_dropped(mut i, "other://3")
+    assert i.address() == .Some("myapp://2")
+    assert i.next() == .Some("myapp://1")
+    assert i.next() == .Some("myapp://2")
+    assert i.next() == .None
+    // Read, but still where the app is.
+    assert i.address() == .Some("myapp://2")
+}
+
+test "the oldest link goes when too many wait" {
+    let i = inbox(["myapp"])?
+    for n in 0..LINKS_WAITING + 2 { i.receive("myapp://${n}")? }
+    assert i.next() == .Some("myapp://2")
+    let left: u64 = 1
+    while i.next().is_some() { left += 1 }
+    assert left == LINKS_WAITING
+}
+
+test "a wait for a scheme takes its link alone" {
+    let i = inbox(["myapp", "auth"])?
+    // This one came before the wait: it is the app's.
+    i.receive("auth://early")?
+    let session = i.wait_for("Auth")?
+    assert i.arrived(session) == .None
+    i.receive("myapp://orders/1")?
+    i.receive("AUTH://cb?code=1")?
+    i.receive("myapp://orders/2")?
+    // The next of the scheme is the app's again, also before the session reads its own.
+    i.receive("auth://after")?
+    assert i.arrived(session) == .Some("AUTH://cb?code=1")
+    assert i.arrived(session) == .None
+    let heard: Vec<str> = []
+    while i.next() is .Some(url) { heard.push(url.clone()) }
+    assert heard == ["auth://early", "myapp://orders/1", "myapp://orders/2", "auth://after"]
+    assert i.address() == .Some("auth://after")
+}
+
+test "a link that was waited for is not the address" {
+    let i = inbox(["auth"])?
+    let session = i.wait_for("auth")?
+    i.receive("auth://cb?code=secret")?
+    assert i.address() == .None
+    assert i.next() == .None
+    assert i.arrived(session).is_some()
+}
+
+test "a wait that ended takes nothing, and several are served in turn" {
+    let i = inbox(["auth"])?
+    let gave_up = i.wait_for("auth")?
+    i.stop_waiting(gave_up)
+    i.receive("auth://late")?
+    assert i.next() == .Some("auth://late")
+    let first = i.wait_for("auth")?
+    let second = i.wait_for("auth")?
+    i.receive("auth://1")?
+    i.receive("auth://2")?
+    assert i.arrived(second) == .Some("auth://2")
+    assert i.arrived(first) == .Some("auth://1")
+}
+
+test "files come in only for an app that opens them" {
+    let links = AppLinks.new(["myapp"])?
+    let closed = LinkInbox.new(links, false, .Linux)
+    assert is_dropped(mut closed, "file:///tmp/a.txt")
+    let i = LinkInbox.new(links, true, .Linux)
+    i.receive("file:///tmp/a%20b.txt")?
+    i.receive("FILE:///tmp/c.txt")?
+    assert is_dropped(mut i, "file://server/x")
+    // A file is no link and no address.
+    assert i.next() == .None && i.address() == .None
+    assert i.next_file() == .Some("/tmp/a b.txt")
+    assert i.next_file() == .Some("/tmp/c.txt")
+    assert i.next_file() == .None
+    for n in 0..FILES_WAITING + 1 { i.receive("file:///${n}")? }
+    assert i.next_file() == .Some("/1")
+}
+
+test "a page's address is no link" {
+    let i = inbox([])?
+    i.on_page("https://a.test/app/?m=1", "https://a.test/app/")?
+    assert i.address() == .Some("https://a.test/app/?m=1")
+    assert i.next() == .None
+}
+
+test "a page's address is of http" {
+    assert is_page("https://example.com/debugger/logs/3?tab=a#x")
+    assert is_page("http://127.0.0.1:8790/")
+    let bad: Vec<str> = ["myapp://orders/42", "javascript:alert(1)", "/debugger", "about:blank", "https://a b/"]
+    for url in bad { assert !is_page(url) }
+    let long = std.text.repeat("x", URL_MAX)
+    assert !is_page("https://a.test/${long}")
+}
+
+test "an address on the web is relative to the page and keeps its origin" {
+    let i = inbox([])?
+    i.on_page("https://a.test/app/?m=1", "https://a.test/app/?m=1")?
+    assert sets(mut i, "?message=42") == .Some("https://a.test/app/?message=42")
+    assert sets(mut i, "/inbox") == .Some("https://a.test/inbox")
+    assert i.address() == .Some("https://a.test/inbox")
+    assert sets(mut i, "https://b.test/x") == .None
+    assert i.address() == .Some("https://a.test/inbox")
+}
+
+test "an address elsewhere is as the app writes it" {
+    let i = inbox([])?
+    assert sets(mut i, "myapp://inbox/7") == .Some("myapp://inbox/7")
+    assert sets(mut i, "?message=a") == .Some("?message=a")
+    assert sets(mut i, "a b") == .None
+    assert sets(mut i, "a\nb") == .None
+    assert sets(mut i, std.text.repeat("a", URL_MAX + 1)) == .None
+    assert i.address() == .Some("?message=a")
+}
+
+test "moves of the address are told from the first time the app asks" {
+    let i = inbox([])?
+    i.on_page("https://a.test/1", "https://a.test/")?
+    i.on_page_moved("https://a.test/0", .Back)?
+    // It came before the app listened: the address has it.
+    assert i.next_move() == .None
+    assert i.address() == .Some("https://a.test/0")
+    i.on_page_moved("https://a.test/1", .Forward)?
+    i.on_page_moved("https://a.test/#x", .Address)?
+    assert i.next_move() == .Some(AddressMove { url: "https://a.test/1", reason: .Forward })
+    assert i.next_move() == .Some(AddressMove { url: "https://a.test/#x", reason: .Address })
+    assert i.next_move() == .None
+    assert i.next() == .None
+}
+
+test "a move names its reason" {
+    assert AddressReason.of("back") == .Some(.Back)
+    assert AddressReason.of("forward") == .Some(.Forward)
+    assert AddressReason.of("address") == .Some(.Address)
+    assert AddressReason.of("open") == .None
+    assert AddressReason.of("Back") == .None
+}
+
+test "no one waits for a link that cannot come" {
+    let i = inbox(["myapp"])?
+    let schemes: Vec<str> = ["other", "https", "", "myapp:"]
+    for scheme in schemes {
+        let why = try { i.wait_for(scheme)?; "" } catch { Refused { why } => why }
+        assert why == "the app does not claim `${scheme}:`, so no link of it comes"
+    }
+    let web = LinkInbox.new(AppLinks.new([], [WebLink.new("example.com")?])?, false, .Linux)
+    let session = web.wait_for("HTTPS")?
+    web.receive("https://example.com/cb?code=1")?
+    assert web.next() == .None
+    assert web.arrived(session) == .Some("https://example.com/cb?code=1")
+}
+
+test "texts of other apps wait like links" {
+    let i = inbox([])?
+    assert !i.receive_text(" \n", "nothing")
+    assert i.next_text() == .None
+    assert i.receive_text(" https://a.test/ ", "A page")
+    assert i.next_text() == .Some(SharedText { text: "https://a.test/", subject: "A page" })
+    for n in 0..TEXTS_WAITING + 1 { assert i.receive_text("${n}", "") }
+    assert i.next_text() == .Some(SharedText { text: "1", subject: "" })
+    // Text is no link, even when it is one.
+    assert i.next() == .None && i.address() == .None
+}
+
+test "a second start of the app is told with its command line" {
+    let i = inbox([])?
+    assert i.next_launch() == .None
+    for n in 0..LAUNCHES_WAITING + 1 { i.receive_launch(Launch { args: ["${n}"], folder: .Some("/home/a") }) }
+    assert i.next_launch() == .Some(Launch { args: ["1"], folder: .Some("/home/a") })
+}

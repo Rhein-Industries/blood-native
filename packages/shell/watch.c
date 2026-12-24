@@ -36,10 +36,11 @@ uint32_t bn_watch_wait(double ms) { (void)ms; return 0; }
 #include <time.h>
 #include <unistd.h>
 
-/* Makes the platform host's loop go round. The host has its own, see desktop/host/native_host.h, and
- * that one is linked in place of this. An app without a host waits with bn_watch_wait. */
-void bn_wake(void) __attribute__((weak));
-void bn_wake(void) {}
+/* Leaves the app word that something happened, which wakes its loop. The platform host has its own, see
+ * desktop/host/native_host.h, and that one is linked in place of this. An app without a host waits with
+ * bn_watch_wait. */
+void bn_post(const uint8_t *of, size_t of_len, const uint8_t *bytes, size_t len) __attribute__((weak));
+void bn_post(const uint8_t *of, size_t of_len, const uint8_t *bytes, size_t len) { (void)of, (void)of_len, (void)bytes, (void)len; }
 
 typedef struct { int fd; short events; /* 0 while it is left alone */ } Watched;
 
@@ -55,7 +56,7 @@ static void tell(void) {
     news = 1;
     pthread_cond_broadcast(&told);
     pthread_mutex_unlock(&lock);
-    bn_wake();
+    bn_post((const uint8_t *)"shell", 5, NULL, 0); /* `POST` in shell.blood */
 }
 
 static void ring(void) {

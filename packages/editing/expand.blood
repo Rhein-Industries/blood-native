@@ -1,0 +1,182 @@
+// Ported from nsh crates/nsh-base/src/editor/select.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Selecting beyond single commands: going back to earlier selections,
+// growing a selection by what is around it, and selecting a block of
+// columns.
+namespace editing
+
+/// How many earlier selections a history keeps.
+const SELECTION_HISTORY: u64 = 100
+
+/// The selections an editor had, to go back and forth between. Tell it each
+/// move with `record`, and each edit with `reset`, as offsets from before an
+/// edit no longer mean the same text.
+struct SelectionHistory {
+    current: Selections,
+    priv back: Vec<Selections> = [],
+    priv forth: Vec<Selections> = [],
+}
+
+/// The selections are now `next`; what there was to go forward to is gone.
+fn SelectionHistory.record(mut h: SelectionHistory, next: Selections) {
+    if h.current == next {
+        return
+    }
+    h.back.push(std.mem.replace(mut h.current, next.clone()))
+    if h.back.len() > SELECTION_HISTORY {
+        let _oldest = h.back.try_remove(0)
+    }
+    h.forth.clear()
+}
+
+/// The text changed: only `now` is left.
+fn SelectionHistory.reset(mut h: SelectionHistory, now: Selections) {
+    h.back.clear()
+    h.forth.clear()
+    h.current = now.clone()
+}
+
+/// The selections before the current ones; None at the oldest.
+fn SelectionHistory.undo(mut h: SelectionHistory) -> Option<Selections> {
+    let .Some(earlier) = h.back.try_pop() else { return .None }
+    h.forth.push(std.mem.replace(mut h.current, earlier.clone()))
+    .Some(move earlier)
+}
+
+/// The selections `undo` left; None at the newest.
+fn SelectionHistory.redo(mut h: SelectionHistory) -> Option<Selections> {
+    let .Some(later) = h.forth.try_pop() else { return .None }
+    h.back.push(std.mem.replace(mut h.current, later.clone()))
+    .Some(move later)
+}
+
+/// What selections grew from, so shrinking goes back the same way. Another
+/// change of the selections ends it by itself.
+struct Expansions {
+    priv from: Vec<Selections> = [],
+    /// The selections the last growing made.
+    priv top: Option<Selections> = .None,
+}
+
+/// Grows each selection to the smallest thing around it that is larger: its
+/// word, what is in the quotes or brackets around it, those with their
+/// quotes or brackets, the line's text, the whole lines, the whole text.
+fn Expansions.grow(mut x: Expansions, mut e: Editor) -> Outcome {
+    let .Some(next) = expand_all(e.buffer.text, e.rules, e.selections) else { return .Nothing }
+    if x.top != .Some(e.selections.clone()) {
+        x.from.clear()
+    }
+    x.from.push(e.selections.clone())
+    x.top = .Some(next.clone())
+    place_selections(mut e, move next)
+}
+
+/// Takes the last growing back; nothing when the selections are not what it
+/// made.
+fn Expansions.shrink(mut x: Expansions, mut e: Editor) -> Outcome {
+    if x.top != .Some(e.selections.clone()) {
+        x.from.clear()
+        x.top = .None
+        return .Nothing
+    }
+    let .Some(previous) = x.from.try_pop() else { return .Nothing }
+    x.top = .Some(previous.clone())
+    place_selections(mut e, move previous)
+}
+
+/// The smallest thing around `range` that is larger than it (see
+/// `Expansions.grow`); None for the whole text.
+fn expand(text: Rope, rules: CodeRules, range: Span) -> Option<Span> {
+    let first = text.line_of(range.start)
+    let last = text.line_of(range.end)
+    let around: Vec<Span> = []
+    if first == last {
+        around.push(word_range(text, range.start, rules.word_chars))
+        if enclosing_quotes(text, rules, range) is .Some(quotes) {
+            add_pair(mut around, text, quotes)
+        }
+    }
+    if enclosing_brackets(text, range, rules.brackets) is .Some(brackets) {
+        add_pair(mut around, text, brackets)
+    }
+    around.push(Span { start: first_non_blank(text, first), end: text.line_end(last) })
+    around.push(Span { start: text.line_start(first), end: line_after(text, last) })
+    around.push(Span { start: 0, end: text.len() })
+    let best: Option<Span> = .None
+    for one in around {
+        let larger = one.start <= range.start && range.end <= one.end && one.len() > range.len()
+        if larger && (if best is .Some(b) { one.len() < b.len() } else { true }) {
+            best = .Some(one)
+        }
+    }
+    best
+}
+
+/// What is inside a pair, and that with the pair.
+priv fn add_pair(mut around: Vec<Span>, text: Rope, pair: BracketMatch) {
+    let inside = if text.char_at(pair.open) is .Some(c) { after_scalar(pair.open, c) } else { pair.open }
+    let end = if text.char_at(pair.close) is .Some(c) { after_scalar(pair.close, c) } else { pair.close }
+    around.push(Span { start: inside, end: pair.close })
+    around.push(Span { start: pair.open, end })
+}
+
+/// The quotes around `range` on its line, the innermost of several kinds.
+/// Quotes pair from the line's start; a backslash escapes the char after it.
+fn enclosing_quotes(text: Rope, rules: CodeRules, range: Span) -> Option<BracketMatch> {
+    let start = text.line_start(text.line_of(range.start))
+    let line = text.line_text(text.line_of(range.start))
+    let best: Option<BracketMatch> = .None
+    for quote in rules.string_quotes.chars() {
+        let opened: Option<u64> = .None
+        let at: u64 = 0
+        while at < line.len() {
+            let c = std.text.scalar_at(line, at)
+            let next = after_char(line, at)
+            if c == '\\' && next < line.len() {
+                at = after_char(line, next)
+                continue
+            }
+            if c == quote {
+                if opened is .Some(open) {
+                    opened = .None
+                    let shorter = if best is .Some(b) { at - open < b.close - b.open } else { true }
+                    if start + open <= range.start && range.end <= start + next && shorter {
+                        best = .Some(BracketMatch { open: start + open, close: start + at })
+                    }
+                } else {
+                    opened = .Some(at)
+                }
+            }
+            at = next
+        }
+    }
+    best
+}
+
+/// Each selection expanded; None when none grows.
+fn expand_all(text: Rope, rules: CodeRules, selections: Selections) -> Option<Selections> {
+    let grew = false
+    let next = selections.map { s =>
+        if expand(text, rules, s.range()) is .Some(around) {
+            grew = true
+            Selection.of(around)
+        } else {
+            s
+        }
+    }
+    if grew { .Some(move next) } else { .None }
+}
+
+/// The block of columns between two corners: on each row from `anchor`'s to
+/// `head`'s, a selection from the x of `anchor` to that of `head`. A short
+/// row selects what it has. The one on `head`'s row is primary.
+fn select_block<L: RowLayout>(rows: L, anchor: RowPlace, head: RowPlace) -> Selections {
+    let last = rows.row_count() - 1
+    let top = std.num.min(std.num.min(anchor.row, head.row), last)
+    let bottom = std.num.min(std.num.max(anchor.row, head.row), last)
+    let list: Vec<Selection> = []
+    for row in top..bottom + 1 {
+        list.push(Selection { anchor: rows.offset_at(row, anchor.x), head: rows.offset_at(row, head.x) })
+    }
+    let primary = if head.row >= anchor.row { list.len() - 1 } else { 0 }
+    Selections.new(move list, primary)
+}

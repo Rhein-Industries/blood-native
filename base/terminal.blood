@@ -40,7 +40,8 @@ pub struct TerminalOptions {
     pub send_composing: bool = false
     /// The punctuation that a double click selects as part of a word.
     pub word_characters: str = "@-./_~?&=%+#"
-    /// The terminal itself: its size, padding and border, and the default colors.
+    /// The terminal itself: its size, padding and border, and the default colors. Without a height it takes
+    /// what room there is.
     pub style: style.Style = style.Style {}
 }
 
@@ -52,6 +53,9 @@ pub struct TerminalOptions {
 ///
 ///     .Terminal(m) => for e in move s.terminal.update(move m, mut cx) { .. }
 ///
+/// Hand on every message, also to a terminal that is of no use for now: it sends the same ones again until
+/// the state knows of them.
+///
 /// It runs no program: `TerminalState.write` shows what one wrote, and the events carry what it is to get.
 /// The package `shell` runs programs on this computer.
 pub fn terminal<Msg>(
@@ -60,24 +64,39 @@ pub fn terminal<Msg>(
     let c = v.colors()
     let env = v.env()
     let own = std.mem.replace(mut o.style, style.Style {})
-    let look = dimmed(style.new().col().grow(1.0).min_w(0.0).min_h(0.0).pad(8.0).clip().bg(c.background).color(c.foreground).with(move own), o.enabled)
+    let fills = own.box.height == .Auto
+    let look = dimmed(style.new().col().grow(if fills { 1.0 } else { 0.0 }).min_w(0.0).min_h(0.0).pad(8.0).clip().bg(c.background).color(c.foreground).with(move own), o.enabled)
     let told = terminal_look(o, look, env)
-    let knows = if s.look is .Some(l) { l == told } else { false }
-    if !knows { v.send(send(.Look(move told))) }
     // Without a cursor that shows it, a ring says that the keys go here.
-    let _ = v.open(key, if o.read_only { ring(move look, v.state(key), c) } else { move look })
+    let at = v.mem.state(native.child_id(v.next_id(key), "text", 0))
+    let _ = v.open(key, if o.read_only { ring(move look, at, c) } else { move look })
     let text = v.id_of("text")
     let query = native.child_id(v.id_of("search"), "query", 0)
-    terminal_text(mut v, s, o, send)
+    // One state has one size and one look. Where an app draws it twice, the first one that is on screen has
+    // the say, or each would undo what the other told without end.
+    let owns = s.id == 0 || s.id == text || !terminal_is_at(mut v, s, s.id)
+    let here = v.beside(text, "state")
+    v.keep(here, .Number(s.tag))
+    let knows = if s.look is .Some(l) { l == told } else { false }
+    if owns && !knows { v.send(send(.Look(move told))) }
+    terminal_text(mut v, s, o, owns, send)
     terminal_bar(mut v, s, send)
     if s.flash.is_some() { let _ = v.add("flash", .View, inert(style.new().fill().bg(s.frame.theme.foreground.opacity(0.15)))) }
-    if s.find is .Some(f) { terminal_search(mut v, s, f, send) }
+    terminal_address(mut v, s)
+    if s.find is .Some(f) && o.enabled { terminal_search(mut v, s, f, send) }
     if s.wants is .Some(place) && s.id == text {
         if o.enabled { v.ask(.Focus(if place == .Query { query } else { text })) }
         v.send(send(.Asked))
     }
     v.close()
-    if s.due is .Some(t) { if env.now >= t { v.send(send(.Tick)) } else { v.wake(t) } }
+    if s.due is .Some(t) && owns { if env.now >= t { v.send(send(.Tick)) } else { v.wake(t) } }
+}
+
+/// Whether the node `id` with a terminal's text is on screen and still shows this state.
+priv fn terminal_is_at<Msg>(mut v: native.View<Msg>, s: TerminalState, id: u64) -> bool {
+    if v.mem.bounds_of(id).is_none() { return false }
+    let at = v.beside(id, "state")
+    v.number(at) == s.tag
 }
 
 priv fn inert(move s: style.Style) -> style.Style { s.look.inert = true; move s }
@@ -106,7 +125,7 @@ priv fn terminal_look(o: TerminalOptions, look: style.Style, env: native.Env) ->
 }
 
 /// The node with the text, which hears everything.
-priv fn terminal_text<Msg>(mut v: native.View<Msg>, s: TerminalState, o: TerminalOptions, send: (move TerminalMsg) -> Msg) {
+priv fn terminal_text<Msg>(mut v: native.View<Msg>, s: TerminalState, o: TerminalOptions, owns: bool, send: (move TerminalMsg) -> Msg) {
     let env = v.env()
     let takes = o.enabled && !o.read_only
     let wants = native.WANTS_POINTER | native.WANTS_WHEEL | native.WANTS_HOVER | native.WANTS_KEYS | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP
@@ -114,19 +133,19 @@ priv fn terminal_text<Msg>(mut v: native.View<Msg>, s: TerminalState, o: Termina
     // Everywhere else that button is for a menu around the terminal.
     if terminal_reports(s) { wants |= native.WANTS_CONTEXT }
     if !o.enabled { wants = native.DISABLED }
-    let access = native.Access { role: if takes { .TextField } else { .Document }, label: o.label.clone(), value: terminal_shown(s), disabled: !o.enabled }
+    let access = native.Access { role: if takes { .TextField } else { .Document }, label: o.label.clone(), value: terminal_shown(s), disabled: !o.enabled, read_only: !takes }
     let look = style.new().grow(1.0).min_w(0.0).min_h(0.0).cursor(if o.enabled { s.view.pointer_shape(terminal_mods(s.mods)) } else { .Default })
     let id = v.open("text", move look, wants, move access)
 
     let font = style.TextStyle { family: o.font.clone(), size: o.font_size }
     // Over many digits, so that a platform that rounds does not add up its rounding over a row.
-    if v.width_of("0".repeat(80), font) is .Some(all) && all > 0.0 && v.size_of(id) is .Some(room) {
+    if v.width_of("0".repeat(80), font) is .Some(all) && all > 0.0 && v.size_of(id) is .Some(room) && owns {
         // On whole pixels, or backgrounds that touch would show a seam. The text is spaced to match.
         let cell = layout.Size { w: ((all / 80.0 * env.scale).round() / env.scale).max(1.0), h: o.line_height }
-        if s.id != id || s.room != room || s.cell != cell { v.send(send(.Laid { id, room, cell })) }
+        if s.id != id || s.room != room || s.cell != cell { v.send(send(.Laid { id, was: s.id, room, cell })) }
     }
     let focused = v.mem.state(id).focused && env.active && takes
-    if focused != s.view.is_focused() { v.send(send(.Focus(focused))) }
+    if owns && focused != s.view.is_focused() { v.send(send(.Focus(focused))) }
     if focused {
         // Input methods open their windows at the cursor. Told once for each place.
         let at = s.view.input_rect()
@@ -187,15 +206,29 @@ priv fn terminal_heard<Msg>(mut v: native.View<Msg>, s: TerminalState, id: u64) 
         .Typed(text) => .Some(.Typed(move text))
         .Compose { text, .. } => .Some(.Composed(move text))
         .Paste(text) => .Some(.Pasted(move text))
-        .Drop(what) => .Some(.Dropped(move what))
+        .Drop { what, .. } => .Some(.Dropped(move what))
         .Wheel(w) => .Some(.Wheel(w))
         .Context(at) => .Some(.Secondary(at))
         .Hover(on) => if on { .None } else { .Some(.Leave) }
         .Pointer(p) => {
-            if p.phase == .Down { v.ask(.Focus(id)) }
+            // A finger that only scrolls would bring up the keyboard.
+            if (if v.env().touch { p.phase == .Up && s.taps && !terminal_opens(s, p) } else { p.phase == .Down }) { v.ask(.Focus(id)) }
             if p.phase == .Hover && !terminal_minds(s, p) { .None } else { .Some(.Pointer(p)) }
         }
         _ => .None
+    }
+}
+
+/// Where the link under the pointer leads, if the program made it: its text can say anything.
+priv fn terminal_address<Msg>(mut v: native.View<Msg>, s: TerminalState) {
+    if s.view.hovered_link() is .Some(link) && link.made && !s.frame.link.is_empty() {
+        let c = v.colors()
+        let look = inert(panel(c).absolute().left(4.0).max_w((s.room.w - 8.0).max(40.0)).pad_x(8.0).pad_y(3.0))
+        // Away from the link itself.
+        let low = s.frame.link[s.frame.link.len() - 1].row + 2 >= s.frame.grid.size.rows
+        let _ = v.open("address", if low { (move look).top(4.0) } else { (move look).bottom(4.0) }, 0, native.Access { role: .Tooltip })
+        v.text("uri", link.uri, style.new().font_size(12.0).truncate())
+        v.close()
     }
 }
 
@@ -227,13 +260,20 @@ priv fn terminal_bar<Msg>(mut v: native.View<Msg>, s: TerminalState, send: (move
 /// The panel to search with, in the upper corner.
 priv fn terminal_search<Msg>(mut v: native.View<Msg>, s: TerminalState, f: TerminalFind, send: (move TerminalMsg) -> Msg) {
     let c = v.colors()
-    let _ = v.open("search", panel(c).absolute().top(6.0).right(16.0).row().items(.Center).gap(2.0).pad(4.0).max_w((s.room.w - 8.0).max(120.0)), 0, native.Access { role: .Search, label: "Search" })
-    let text = v.text_input("query", native.Field { text: f.query.clone(), hint: "Search", purpose: .Search }, style.new().w(160.0).shrink(1.0).min_w(40.0).margin(4.0).font_size(13.0))
+    // Too narrow for one row, the buttons go below.
+    let small = s.room.w < 380.0
+    let look = panel(c).absolute().top(6.0).right(16.0).row().items(.Center).gap(2.0).pad(4.0)
+    let wide = if small { (s.room.w - 100.0).max(40.0) } else { 160.0 }
+    let _ = v.open("search", if small { (move look).left(6.0).wrap() } else { move look }, 0, native.Access { role: .Search, label: "Search" })
+    let text = v.text_input("query", native.Field { text: f.query.clone(), hint: "Search", purpose: .Search }, style.new().w(wide).grow(if small { 1.0 } else { 0.0 }).min_w(40.0).margin(4.0).font_size(13.0))
     if text is .Some(t) { v.send(send(.Search(.Query(t.clone())))) }
     // The search starts at the newest match, so it goes up.
     v.on_submit("query", send(.Search(.Previous)))
     if !f.query.is_empty() {
         v.text("count", if s.found.count == 0 { "No results" } else { "${s.found.current} of ${s.found.count}" }, style.new().shrink(0.0).font_size(12.0).color(c.muted_foreground).pad_x(4.0))
+        // Screen readers say it as it changes.
+        let count = v.id_of("count")
+        let _ = v.amend(count) { mut n => n.access.role = .Status }
     }
     let some = s.found.count > 0
     search_button(mut v, "case", icons.CASE_SENSITIVE, "Match case", send(.Search(.Case)), true, .Some(f.match_case))
@@ -241,6 +281,8 @@ priv fn terminal_search<Msg>(mut v: native.View<Msg>, s: TerminalState, f: Termi
     search_button(mut v, "down", icons.CHEVRON_DOWN, "Next match", send(.Search(.Next)), some)
     search_button(mut v, "close", icons.X, "Close", send(.Search(.Close)))
     v.on_key("Escape", send(.Search(.Close)))
+    v.on_key("ArrowUp", send(.Search(.Previous)))
+    v.on_key("ArrowDown", send(.Search(.Next)))
     v.close()
 }
 
@@ -248,13 +290,12 @@ priv fn terminal_search<Msg>(mut v: native.View<Msg>, s: TerminalState, f: Termi
 priv fn search_button<Msg>(mut v: native.View<Msg>, key: str, image: icons.Icon, label: str, move msg: Msg, enabled: bool = true, on: Option<bool> = .None) {
     let c = v.colors()
     let at = v.state(key)
-    let side = if v.env().touch { 40.0 } else { 26.0 }
+    let side = if v.env().touch { 44.0 } else { 26.0 }
     let look = style.new().center().size(side, side).shrink(0.0).rounded(small_radius(c)).cursor(.Pointer).color(c.muted_foreground)
     if on == .Some(true) { look = (move look).bg(c.accent).color(c.accent_foreground) } else if at.hovered && enabled { look = (move look).bg(c.accent.opacity(0.7)) }
-    let role: native.Role = if on.is_some() { .Checkbox } else { .Button }
-    let checked: native.Tri = match on { .Some(true) => .Yes, .Some(false) => .No, .None => .Unset }
+    let pressed: native.Tri = match on { .Some(true) => .Yes, .Some(false) => .No, .None => .Unset }
     let wants = if enabled { native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_ACTIVE | native.FOCUSABLE | native.TAB_STOP } else { native.DISABLED }
-    let id = v.open(key, dimmed(ring(move look, at, c), enabled), wants, native.Access { role, label: label.clone(), checked, disabled: !enabled })
+    let id = v.open(key, dimmed(ring(move look, at, c), enabled), wants, native.Access { role: .Button, label: label.clone(), pressed, disabled: !enabled })
     if v.take(id) is .Some(.Press { .. }) { v.send(move msg) }
     icon(mut v, "icon", image, IconOptions { size: 15.0 })
     v.close()

@@ -33,8 +33,9 @@ namespace base
 /// What a drawn terminal tells its state. An app only hands it on.
 pub enum TerminalMsg {
     Look(TerminalLook)
-    /// How much room there is and how large a cell. `id` is the node with the text.
-    Laid { id: u64, room: layout.Size, cell: layout.Size }
+    /// How much room there is and how large a cell. `id` is the node with the text, and `was` the one that
+    /// the state knew of when it was drawn.
+    Laid { id: u64, was: u64, room: layout.Size, cell: layout.Size }
     /// What was asked for in `wants` is on its way.
     Asked
     Focus(bool)
@@ -91,6 +92,10 @@ priv const FLASH: f64 = 120.0
 priv const WHEEL_ROWS: f64 = 3.0
 /// Around the match that the search is at, and faintly under it.
 priv const FOUND: style.Color = style.Color { rgba: 0xf97316ff }
+/// Between two pictures of text that glides, in milliseconds.
+priv const FRAME: f64 = 16.0
+/// How long it takes until the text glides about a third as fast.
+priv const FRICTION: f64 = 325.0
 /// How much typed text is kept for an input method that changes it, in bytes.
 priv const TYPED: u64 = 4096
 
@@ -101,6 +106,8 @@ pub struct TerminalState {
     priv frame: termview.Frame
     /// Another number for each frame, and for each terminal.
     priv rev: u64
+    /// Tells it from others.
+    priv tag: f64
     /// The node with the text, once it is on screen.
     priv id: u64 = 0
     priv room: layout.Size = layout.Size {}
@@ -117,6 +124,14 @@ pub struct TerminalState {
     priv mods: u32 = 0
     /// The pointer goes over the text and scrolls it, as a finger does.
     priv finger: Option<layout.Point> = .None
+    /// Where the pointer went down, and whether it stayed there since.
+    priv down: layout.Point = layout.Point {}
+    priv taps: bool = false
+    /// How fast the finger moves the text, in points a millisecond, and when it was last seen to.
+    priv speed: f64 = 0.0
+    priv moved: f64 = 0.0
+    /// The text goes on by itself after the finger let go of it. When it last did.
+    priv glides: Option<f64> = .None
     priv flash: Option<f64> = .None
     /// When something changes by itself.
     priv due: Option<f64> = .None
@@ -128,7 +143,8 @@ pub struct TerminalState {
 pub fn TerminalState.new() -> TerminalState {
     let view = termview.View.new(termview.Options { theme: termview.Theme.light() })
     let frame = view.frame(0.0)
-    TerminalState { view, frame, rev: terminal_mix(std.perf.now_ns(), 1) }
+    let rev = terminal_mix(std.perf.now_ns(), 1)
+    TerminalState { view, frame, rev, tag: (rev >> 16).to_f64() }
 }
 
 /// A number that differs from that of other pairs, for the canvas.
@@ -222,7 +238,7 @@ pub fn TerminalState.close_search(mut s: TerminalState) {
     s.refresh()
 }
 
-/// Marks every place with `query`, goes to the last one and answers how many there are. `search_next` goes on
+/// Marks every place with `query`, goes to the last one and answers how many there are. `find_next` goes on
 /// from there. An empty query ends the search.
 pub fn TerminalState.find(mut s: TerminalState, query: str, match_case: bool = false) -> u64 {
     s.found = s.view.find(query, match_case)
@@ -246,7 +262,9 @@ pub fn TerminalState.update<Msg>(mut s: TerminalState, move msg: TerminalMsg, mu
     let now = cx.env.now
     let events: Vec<termview.Event> = match move msg {
         .Look(look) => s.take_look(move look)
-        .Laid { id, room, cell } => {
+        .Laid { id, was, room, cell } => {
+            // Of two places that show the state for the first time, the one that was first has it.
+            if was != s.id { return [] }
             s.id = id
             s.room = room
             s.cell = cell
@@ -264,16 +282,11 @@ pub fn TerminalState.update<Msg>(mut s: TerminalState, move msg: TerminalMsg, mu
         .Key(k) => s.take_key(k, now)
         .Typed(text) => s.take_typed(text, now)
         .Composed(text) => s.take_composed(text, now)
-        .Pasted(text) => {
-            let risk = termview.check_paste(text)
-            if s.guards() && !s.view.modes().bracketed_paste && (risk.lines || risk.controls) {
-                return [.Risky { text, lines: risk.lines, controls: risk.controls }]
-            }
-            s.view.paste(text, now)
-        }
+        .Pasted(text) => if s.risk(text) is .Some(risky) { return [move risky] } else { s.view.paste(text, now) }
         .Dropped(what) => {
+            let text = match move what { .Files(paths) => quoted(paths), .Text(text) => move text, .Item { .. } => return [] }
             s.wants = .Some(.Text)
-            s.view.paste(match move what { .Files(paths) => quoted(paths), .Text(text) => move text }, now)
+            if s.risk(text) is .Some(risky) { return [move risky] } else { s.view.paste(text, now) }
         }
         .Pointer(p) => s.take_pointer(p, now, cx.env.touch)
         .Leave => { s.view.mouse_leave(); [] }
@@ -287,14 +300,20 @@ pub fn TerminalState.update<Msg>(mut s: TerminalState, move msg: TerminalMsg, mu
             let dy = if w.precise { w.dy } else { w.dy * WHEEL_ROWS * s.cell.h }
             s.view.wheel(termview.Wheel { at: s.at, dy, stepped: !w.precise, mods: terminal_mods(w.mods) }).events.clone()
         }
-        .Tick => s.view.tick(now)
+        .Tick => { s.glide(now); s.view.tick(now) }
         .First(line) => { let _ = s.view.scroll_to(line); [] }
         .Search(what) => { s.take_search(move what); [] }
     }
     s.settle(move events, mut cx)
 }
 
-priv fn TerminalState.guards(s: TerminalState) -> bool { if s.look is .Some(l) { l.guards_paste } else { false } }
+/// What to ask the app before it pastes `text`, if anything.
+priv fn TerminalState.risk(s: TerminalState, text: str) -> Option<TerminalEvent> {
+    let .Some(l) = s.look else { return .None }
+    let risk = termview.check_paste(text)
+    if !l.guards_paste || s.view.modes().bracketed_paste || !(risk.lines || risk.controls) { return .None }
+    .Some(.Risky { text: text.clone(), lines: risk.lines, controls: risk.controls })
+}
 
 priv fn TerminalState.take_look(mut s: TerminalState, move l: TerminalLook) -> Vec<termview.Event> {
     let theme = termview.Theme.new(l.foreground, l.background)
@@ -351,12 +370,16 @@ priv fn TerminalState.refresh(mut s: TerminalState) {
         s.frame = s.view.frame(s.now)
         if s.look is .Some(l) && s.frame.cursor is .Some(at) {
             match l.cursor { .Program => (), .Block => at.shape = .Block, .Bar => at.shape = .Bar, .Underline => at.shape = .Underline }
+            // It lies over the character, which has to stay readable.
+            let ink = s.frame.theme.cursor
+            if at.shape == .Block && at.filled && ink.rgba & 0xff == 0xff { s.frame.theme.cursor = ink.opacity(0.6) }
             s.frame.cursor = .Some(at)
         }
         s.rev = terminal_mix(s.rev, 1)
     }
     s.due = s.view.next_tick(s.now)
     if s.flash is .Some(t) { s.due = .Some((s.due ?? t).min(t)) }
+    if s.glides is .Some(t) { s.due = .Some((s.due ?? t + FRAME).min(t + FRAME)) }
 }
 
 priv fn TerminalState.take_typed(mut s: TerminalState, text: str, now: f64) -> Vec<termview.Event> {
@@ -398,17 +421,18 @@ priv fn TerminalState.take_key(mut s: TerminalState, k: native.Key, now: f64) ->
 /// The keys other terminals of the platform keep for themselves, too.
 priv fn terminal_does(view: termview.View, k: native.Key, apple: bool) -> Option<TerminalAction> {
     if !k.down { return .None }
+    let name = terminal_name(k)
     let scrolls = view.modes().screen == .Primary
     // Nothing else hears these keys then.
     if view.options().read_only && k.mods == 0 && scrolls {
-        return match k.key {
+        return match name {
             "ArrowUp" => .Some(.Rows(-1)), "ArrowDown" => .Some(.Rows(1)), "PageUp" => .Some(.Pages(-1)), "PageDown" => .Some(.Pages(1))
             "Home" => .Some(.Top), "End" => .Some(.End), _ => .None
         }
     }
     if apple {
         if k.mods != native.SUPER { return .None }
-        return match k.key {
+        return match name {
             "f" | "F" => .Some(.Search), "a" | "A" => .Some(.All)
             "PageUp" => if scrolls { .Some(.Pages(-1)) } else { .None }
             "PageDown" => if scrolls { .Some(.Pages(1)) } else { .None }
@@ -420,10 +444,10 @@ priv fn terminal_does(view: termview.View, k: native.Key, apple: bool) -> Option
         }
     }
     if k.mods == native.SHIFT && scrolls {
-        return match k.key { "PageUp" => .Some(.Pages(-1)), "PageDown" => .Some(.Pages(1)), "Home" => .Some(.Top), "End" => .Some(.End), _ => .None }
+        return match name { "PageUp" => .Some(.Pages(-1)), "PageDown" => .Some(.Pages(1)), "Home" => .Some(.Top), "End" => .Some(.End), _ => .None }
     }
     if k.mods == native.CTRL | native.SHIFT {
-        return match k.key {
+        return match name {
             "f" | "F" => .Some(.Search), "a" | "A" => .Some(.All)
             "ArrowUp" => if scrolls { .Some(.Rows(-1)) } else { .None }
             "ArrowDown" => if scrolls { .Some(.Rows(1)) } else { .None }
@@ -449,12 +473,59 @@ priv fn terminal_mods(mods: u32) -> termview.Mods {
 priv fn terminal_press(k: native.Key) -> Option<termview.Press> {
     let .Some(p) = termview.Press.named(k.key, terminal_mods(k.mods)) else { return .None }
     p.action = if !k.down { .Release } else if k.repeat { .Repeat } else { .Press }
+    p.base = terminal_place(k.code)
+    // The model wants `@` as the key of the 2 with Shift.
+    if k.mods & native.SHIFT != 0 && !k.base.is_empty() && p.key is .Char(c) {
+        let plain: u32 = std.text.decode_char(k.base, 0).c
+        if plain != c {
+            p.key = .Char(plain)
+            p.shifted = .Some(c)
+        }
+    }
     .Some(p)
 }
 
+/// What the key in this place types on a US keyboard. Keyboards with other letters have Ctrl+C and the like there.
+priv fn terminal_place(code: str) -> Option<u32> {
+    match code {
+        "BracketLeft" => .Some('[')
+        "BracketRight" => .Some(']')
+        "Backslash" => .Some('\\')
+        _ => if code.len() == 4 && code.starts_with("Key") { .Some(code.byte(3).to_u32() + 32) } else { .None }
+    }
+}
+
+/// The name of a key, by its place if it types a letter of another script.
+priv fn terminal_name(k: native.Key) -> str {
+    if k.key.is_empty() || k.key.byte(0) < 128 { return k.key.clone() }
+    let .Some(c) = terminal_place(k.code) else { return k.key.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(c.to_u8())
+    out.to_str() ?? ""
+}
+
+/// How far a finger that taps may move.
+priv const TAP: f64 = 8.0
+
+/// Whether a finger that comes up here has tapped a link, which opens it: there is no key to hold with it.
+priv fn terminal_opens(s: TerminalState, p: native.Pointer) -> bool { s.taps && s.finger.is_some() && s.view.link_at(p.at).is_some() }
+
 priv fn TerminalState.take_pointer(mut s: TerminalState, p: native.Pointer, now: f64, touch: bool) -> Vec<termview.Event> {
+    let opens = touch && p.phase == .Up && terminal_opens(s, p)
     s.at = p.at
     s.mods = p.mods
+    match p.phase {
+        .Down => {
+            s.down = p.at
+            // A finger that stops the text does no more than that.
+            s.taps = s.glides.is_none()
+            s.glides = .None
+            s.speed = 0.0
+        }
+        .Up | .Cancel => s.taps = false
+        .Move => if (p.at.x - s.down.x).abs().max((p.at.y - s.down.y).abs()) > TAP { s.taps = false }
+        .Hover => ()
+    }
     let q = termview.Pointer {
         at: p.at, mods: terminal_mods(p.mods), clicks: p.clicks.to_u64()
         button: match p.button { 1 => .Middle, 2 => .Right, _ => .Left }
@@ -463,20 +534,43 @@ priv fn TerminalState.take_pointer(mut s: TerminalState, p: native.Pointer, now:
     if touch && !terminal_reports(s) {
         if p.phase == .Down && p.clicks < 2 {
             s.finger = .Some(p.at)
+            s.moved = now
             s.view.clear_selection()
             return []
         }
         if s.finger is .Some(from) {
             s.finger = if p.phase == .Move { .Some(p.at) } else { .None }
-            if p.phase != .Move { return [] }
-            return s.view.wheel(termview.Wheel { at: p.at, dy: from.y - p.at.y }).events.clone()
+            if opens && s.view.link_at(p.at) is .Some(link) { return [.Open(link.uri.clone())] }
+            if p.phase != .Move {
+                if p.phase == .Up && now - s.moved < 50.0 && s.speed.abs() > 0.1 && s.view.modes().screen == .Primary && !s.view.options().reduced_motion { s.glides = .Some(now) }
+                return []
+            }
+            let dy = from.y - p.at.y
+            s.speed = s.speed * 0.4 + dy / (now - s.moved).max(1.0) * 0.6
+            s.moved = now
+            return s.view.wheel(termview.Wheel { at: p.at, dy }).events.clone()
         }
     }
     match p.phase {
         .Down => s.view.mouse_down(q, now).events.clone()
-        .Up | .Cancel => s.view.mouse_up(q).events.clone()
+        .Up => s.view.mouse_up(q).events.clone()
+        .Cancel => {
+            // It was no click, so it opens no link.
+            let out: Vec<termview.Event> = []
+            for e in s.view.mouse_up(q).events { if !(e is .Open(_)) { out.push(e.clone()) } }
+            out
+        }
         .Move | .Hover => s.view.mouse_move(q, now).events.clone()
     }
+}
+
+/// Moves the text on, slower and slower, until it stops or is at its end.
+priv fn TerminalState.glide(mut s: TerminalState, now: f64) {
+    let .Some(since) = s.glides else { return }
+    let time = now - since
+    if time < FRAME { return }
+    s.glides = if s.speed.abs() > 0.02 && s.view.wheel(termview.Wheel { at: s.at, dy: s.speed * time }).used { .Some(now) } else { .None }
+    s.speed *= (0.0 - time / FRICTION).exp()
 }
 
 /// The text that shows, for screen readers.

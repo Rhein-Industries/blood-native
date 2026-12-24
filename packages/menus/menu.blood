@@ -27,7 +27,8 @@ namespace menus
     ContextMenu
 }
 
-/// Where the keyboard focus goes from a menu that closed.
+/// Where the keyboard focus goes from a menu that closed. A press outside gives the focus to what it
+/// pressed, so nothing is said after one.
 @derive(Copy, Eq, Show) pub enum FocusTo {
     /// Back to what opened the menu.
     Trigger
@@ -65,6 +66,9 @@ namespace menus
     /// How long the pointer is on another row before the open submenu closes, which leaves the time
     /// to reach the submenu across the rows between.
     pub close_delay: u64 = 300
+    /// The app reads from right to left: Left opens a submenu, or goes on in a menu bar, and Right
+    /// leads back. `Placement.rtl` puts the menus where that points.
+    pub rtl: bool = false
 }
 
 /// Which row an opening highlights.
@@ -119,6 +123,9 @@ pub struct Menu {
     priv armed: bool = false
 }
 
+/// A closed menu, to keep for as long as what opens it is there.
+pub fn Menu.new(options: Options = Options {}) -> Menu { Menu { options } }
+
 pub fn Menu.is_open(m: Menu) -> bool { !m.levels.is_empty() }
 
 /// The highlighted row, or none.
@@ -150,6 +157,7 @@ pub fn Menu.open(mut m: Menu, items: Vec<Item>, how: Opening) -> Vec<Event> {
     if items.is_empty() { return out }
     if m.is_open() {
         close_past(mut m, 1, how.reason, mut out)
+        m.levels[0].scroll = 0.0
     } else {
         m.levels.push(Level {})
         out.push(.Opened { level: 0, id: "", reason: how.reason })
@@ -181,14 +189,17 @@ pub fn Menu.trigger_press(mut m: Menu, items: Vec<Item>, from_focus: bool) -> Ve
 }
 
 /// A key while what opens the menu has the focus and the menu is closed: Enter, Space and Down open it
-/// at its first row, Up at its last.
-pub fn Menu.trigger_key(mut m: Menu, items: Vec<Item>, pressed: Shortcut) -> Reply {
-    if m.is_open() || is_modified(pressed) || pressed.shift { return Reply {} }
+/// at its first row, Up at its last. `repeat` says that the key is held and repeats, which opens
+/// nothing: the Enter that chose an item would open the menu again. In a toolbar that is a column Up
+/// and Down go along it, so pass only the others.
+pub fn Menu.trigger_key(mut m: Menu, items: Vec<Item>, pressed: Shortcut, repeat: bool = false) -> Reply {
+    if m.is_open() || items.is_empty() || is_modified(pressed) || pressed.shift { return Reply {} }
     let start: Start = match pressed.key {
         .Enter | .Space | .Down => .First
         .Up => .Last
         _ => return Reply {}
     }
+    if repeat { return Reply { used: true } }
     Reply { used: true, events: m.open(items, Opening { start, from_focus: true }) }
 }
 
@@ -211,24 +222,29 @@ pub fn Menu.open_path(mut m: Menu, items: Vec<Item>, path: [u64]) {
 /// A key while the menu is open. Up, Down, Home, End, Page Up and Page Down move the highlight past
 /// what is disabled; Right, Enter and Space open a submenu; Left and Escape leave it; Enter and Space
 /// choose; Tab closes the menu; other characters find an item by its label. Escape closes the menu
-/// itself. While a text field in the menu has the focus, give it the keys first.
-pub fn Menu.key(mut m: Menu, items: Vec<Item>, pressed: Shortcut, now: u64) -> Reply {
+/// itself. While a text field in the menu has the focus, give it the keys first. `repeat` says that the
+/// key is held and repeats: only Up, Down, Page Up and Page Down go on then, and the others do nothing.
+pub fn Menu.key(mut m: Menu, items: Vec<Item>, pressed: Shortcut, now: u64, repeat: bool = false) -> Reply {
     follow(mut m, items)
     if !m.is_open() || is_modified(pressed) { return Reply {} }
     let out: Vec<Event> = []
     let level = key_level(m)
-    if pressed.key is .Tab {
+    let key = mirrored(pressed.key, m.options.rtl)
+    let held = repeat && !(key is .Up | .Down | .PageUp | .PageDown)
+    if key is .Tab {
         if m.options.sheet { return Reply {} }
+        if held { return Reply { used: true } }
         m.returns_focus = true
         finish(mut m, .Focus, if pressed.shift { .Previous } else { .Next }, mut out)
         return Reply { used: true, events: out }
     }
-    let typed: u32 = match pressed.key {
-        .Char(c) => c
+    let typed: u32 = match key {
+        .Char(c) if c >= ' ' && c != 0x7f => c
         .Space if goes_on(m.typing, level, now) => ' '
         _ => 0
     }
     if typed != 0 {
+        if held { return Reply { used: true } }
         type_char(mut m.typing, typed, level, now)
         let there = m.items(items, level)
         if find_typed(there, focused_in(m, level), m.typing.text) is .Some(row) {
@@ -239,7 +255,7 @@ pub fn Menu.key(mut m: Menu, items: Vec<Item>, pressed: Shortcut, now: u64) -> R
     if pressed.shift { return Reply {} }
     let there = m.items(items, level)
     let at = focused_in(m, level)
-    let found: Option<u64> = match pressed.key {
+    let found: Option<u64> = match key {
         .Up => step(there, at, true)
         .Down => step(there, at, false)
         .Home => step(there, .None, false)
@@ -247,33 +263,34 @@ pub fn Menu.key(mut m: Menu, items: Vec<Item>, pressed: Shortcut, now: u64) -> R
         .PageUp => page(there, m.levels[level].panel, m.levels[level].scroll, at, true)
         .PageDown => page(there, m.levels[level].panel, m.levels[level].scroll, at, false)
         .Escape => {
-            step_back(mut m, items, mut out)
+            if !held { step_back(mut m, items, mut out) }
             return Reply { used: true, events: out }
         }
         .Left => {
             if at is .None || level == 0 { return Reply {} }
-            leave_level(mut m, items, level, mut out)
+            if !held { leave_level(mut m, items, level, mut out) }
             return Reply { used: true, events: out }
         }
         .Right => {
             if at is .Some(row) && there[row].kind is .Submenu {
-                activate(mut m, items, Spot { level, row }, true, mut out)
+                if !held { activate(mut m, items, Spot { level, row }, true, mut out) }
                 return Reply { used: true, events: out }
             }
             return Reply {}
         }
         .Enter | .Space => {
-            if at is .Some(row) { activate(mut m, items, Spot { level, row }, true, mut out) }
+            if at is .Some(row) && !held { activate(mut m, items, Spot { level, row }, true, mut out) }
             return Reply { used: true, events: out }
         }
         _ => return Reply {}
     }
-    if found is .Some(row) { focus_row(mut m, items, Spot { level, row }, mut out) }
+    if found is .Some(row) && !held { focus_row(mut m, items, Spot { level, row }, mut out) }
     Reply { used: true, events: out }
 }
 
 /// The pointer is over a row, or moved over it. The row is highlighted without scrolling. Resting on a
-/// submenu's row opens the submenu, and on another row closes the one that is open.
+/// submenu's row opens the submenu, and on another row closes the one that is open beside it. Reaching
+/// the open submenu in time keeps it, also from two levels away.
 pub fn Menu.hover(mut m: Menu, items: Vec<Item>, at: Spot, now: u64) {
     follow(mut m, items)
     if m.options.sheet || at.level >= m.levels.len() { return }
@@ -297,12 +314,12 @@ pub fn Menu.hover(mut m: Menu, items: Vec<Item>, at: Spot, now: u64) {
         if m.is_expanded(at.level, at.row) {
             m.intent = .None
         } else if item.is_enabled() {
-            m.intent = .Some(.Open { at, due: now + m.options.open_delay })
+            m.intent = .Some(.Open { at, due: now.saturating_add(m.options.open_delay) })
         }
     } else if at.level + 1 >= m.levels.len() {
         m.intent = .None
-    } else if !(m.intent is .Some(.Close { .. })) {
-        m.intent = .Some(.Close { level: at.level, due: now + m.options.close_delay })
+    } else if !(m.intent is .Some(.Close { level, .. }) && level == at.level) {
+        m.intent = .Some(.Close { level: at.level, due: now.saturating_add(m.options.close_delay) })
     }
 }
 
@@ -380,7 +397,7 @@ pub fn Menu.set_panel(mut m: Menu, level: u64, move panel: Panel) {
 
 /// Scrolls a level to `y` from its top. A submenu whose row goes out of view closes, unreported.
 pub fn Menu.scroll_to(mut m: Menu, level: u64, y: f64) {
-    if level >= m.levels.len() { return }
+    if level >= m.levels.len() || y.is_nan() { return }
     let to = std.num.clamp(y, 0.0, m.levels[level].panel.max_scroll())
     m.levels[level].scroll = to
     if level + 1 < m.levels.len() && m.levels[level].panel.hides(m.levels[level + 1].row, to) {
@@ -403,11 +420,9 @@ pub fn Menu.hit(m: Menu, items: Vec<Item>, p: layout.Point) -> Hit {
         let top = l.panel.frame.y + l.panel.inset
         if p.y < top || p.y >= top + l.panel.viewport() { return .Panel }
         let there = m.items(items, level)
-        for row in 0..std.num.min(l.panel.rows.len(), there.len()) {
-            if holds(l.panel.row(row, l.scroll), p) {
-                if there[row].kind is .Separator | .Heading { return .Panel }
-                return .Row { level, row }
-            }
+        let found = l.panel.row_at(p.y - l.panel.frame.y, l.scroll)
+        if found is .Some(row) && row < there.len() && holds(l.panel.row(row, l.scroll), p) {
+            if !(there[row].kind is .Separator | .Heading) { return .Row { level, row } }
         }
         return .Panel
     }
@@ -466,7 +481,8 @@ priv fn row_of(items: Vec<Item>, row: u64, key: str) -> Option<u64> {
 }
 
 /// Brings the levels and the highlighted row in line with `items`, which the app may have made again.
-/// A submenu that is gone or disabled closes.
+/// A submenu that is gone or disabled closes. When only the row that the keyboard reached in a submenu
+/// is gone, the next one in its place is highlighted, so that the keys stay in the submenu.
 priv fn follow(mut m: Menu, items: Vec<Item>) {
     if items.is_empty() && m.is_open() { m.close() }
     let silent: Vec<Event> = []
@@ -486,11 +502,23 @@ priv fn follow(mut m: Menu, items: Vec<Item>) {
     let found = row_of(there, at.row, m.focus_key)
     if found is .Some(row) && there[row].is_enabled() {
         m.focus = .Some(Spot { level: at.level, row })
-    } else {
-        m.focus = .None
-        m.by_pointer = false
-        m.pointed = .None
+        return
     }
+    let next: Option<u64> = if at.level > 0 && !m.by_pointer { enabled_from(there, at.row) } else { .None }
+    if next is .Some(row) {
+        m.focus = .Some(Spot { level: at.level, row })
+        m.focus_key = key_of(there[row])
+        return
+    }
+    m.focus = .None
+    m.by_pointer = false
+    m.pointed = .None
+}
+
+/// The first enabled row from `row` on, around the end.
+priv fn enabled_from(items: Vec<Item>, row: u64) -> Option<u64> {
+    if row < items.len() && items[row].is_enabled() { return .Some(row) }
+    step(items, if row < items.len() { .Some(row) } else { .None }, false)
 }
 
 /// A modifier that makes a shortcut of a key.
@@ -541,10 +569,10 @@ priv fn close_past(mut m: Menu, keep: u64, reason: Reason, mut out: Vec<Event>) 
     m.intent = .None
 }
 
-/// Closes the whole menu and passes the focus on.
+/// Closes the whole menu and passes the focus on, unless a press outside gave it to something else.
 priv fn finish(mut m: Menu, reason: Reason, to: FocusTo, mut out: Vec<Event>) {
     close_past(mut m, 0, reason, mut out)
-    if m.returns_focus { out.push(.Focus(to)) }
+    if m.returns_focus && !(reason is .PressOutside) { out.push(.Focus(to)) }
     m.close()
 }
 

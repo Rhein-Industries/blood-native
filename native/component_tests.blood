@@ -1,0 +1,742 @@
+/// What components ask of a view, and how overlays stand and the focus moves, without a platform.
+namespace native
+
+priv fn on_nothing(mut _s: u64, move _msg: u64, mut _cx: Cx<u64>) {}
+
+// ---- time and messages of components ----
+
+test "what a component sends when its time has come reaches the app" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<u64, u64>(0, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_drip, on_drip)
+        assert a.state == 0 && a.patience(0.0) == 100.0
+        let _ = a.handle(.Idle, 50.0, draw_drip, on_drip)
+        assert a.state == 0
+        let _ = a.handle(.Idle, 100.0, draw_drip, on_drip)
+        assert a.state == 1 && a.patience(100.0) == 100.0
+        // A frame that nothing is due in only draws.
+        let _ = a.handle(.Frame, 150.0, draw_drip, on_drip)
+        assert a.state == 1 && a.patience(150.0) == 50.0
+    }
+}
+
+/// A component that sends the next number every 100 milliseconds.
+priv fn draw_drip(s: u64, mut v: View<u64>) {
+    let id = v.add("drip", .View, style.new())
+    let at = v.number(id, 100.0)
+    if v.env().now >= at {
+        at += 100.0
+        v.send(s + 1)
+    }
+    v.keep(id, .Number(at))
+    v.wake(at)
+}
+priv fn on_drip(mut s: u64, move n: u64, mut _cx: Cx<u64>) { s = n }
+
+/// A component that says once how wide it is.
+priv fn draw_told(_s: u64, mut v: View<u64>) {
+    let id = v.add("told", .View, style.new().w_full().h(10.0))
+    if v.size_of(id) is .Some(size) && !v.flag(id) {
+        v.keep(id, .Flag(true))
+        v.send(size.w.to_u64())
+    }
+}
+priv fn on_told(mut s: u64, move n: u64, mut _cx: Cx<u64>) { s += n }
+
+test "what a component sends while it is drawn reaches the app right after, once" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<u64, u64>(0, Env {})
+        let _ = a.handle(.Env(Env { width: 300.0 }), 5.0, draw_told, on_told)
+        // Found out while it was laid out, it is heard right after.
+        if a.state == 0 { assert a.patience(5.0) == 0.0; let _ = a.catch_up(5.0, draw_told, on_told) }
+        assert a.state == 300 && a.patience(5.0) < 0.0
+    }
+}
+
+/// A component that waits by itself: `Flag` on its node says that it already told the app.
+@derive(Copy) priv struct Wait { told: u64 = 0 }
+
+priv fn draw_wait(_s: Wait, mut v: View<Tick>) {
+    let id = v.add("bell", .View, style.new())
+    let rang = v.flag(id)
+    if !rang && v.env().now >= 100.0 {
+        rang = true
+        v.send(.Beat)
+        v.ask(.Quit)
+    }
+    if !rang { v.wake(100.0) }
+    v.keep(id, .Flag(rang))
+}
+priv fn on_wait(mut s: Wait, move _msg: Tick, mut _cx: Cx<Tick>) { s.told += 1 }
+
+test "a component that asked for a time can send a message then, once" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<Wait, Tick>(Wait {}, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_wait, on_wait)
+        assert a.patience(40.0) == 60.0
+        let _ = a.handle(.Idle, 50.0, draw_wait, on_wait)
+        assert a.state.told == 0
+        // Whatever comes first after that time will do.
+        let u = a.handle(.Frame, 120.0, draw_wait, on_wait)
+        assert a.state.told == 1
+        assert u.quit
+        assert a.patience(120.0) < 0.0
+        let _ = a.handle(.Frame, 130.0, draw_wait, on_wait)
+        assert a.state.told == 1
+    }
+}
+
+/// A light that a component turns off when its time is up, and tells the app.
+priv struct Lamp { on_until: f64 = 0.0, said: str = "" }
+
+priv fn draw_lamp(s: Lamp, mut v: View<str>) {
+    v.button("on", "On", "on")
+    if s.on_until > 0.0 {
+        if v.env().now >= s.on_until { v.send("off") } else { v.wake(s.on_until) }
+    }
+    if s.said == "on off " { v.send("dark") }
+}
+
+priv fn on_lamp(mut s: Lamp, move msg: str, mut cx: Cx<str>) {
+    s.on_until = if msg == "on" { cx.env.now + 100.0 } else { 0.0 }
+    s.said.push("$msg ")
+}
+
+test "what components send when their time is up reaches the app, and so does what follows from it" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<Lamp, str>(Lamp {}, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_lamp, on_lamp)
+        let _ = a.handle(.Input(Event { id: id(["on"]), input: .Press {} }), 10.0, draw_lamp, on_lamp)
+        assert a.patience(10.0) == 100.0
+        // The time also goes on when the window changes.
+        let _ = a.handle(.Env(Env { width: 300.0 }), 50.0, draw_lamp, on_lamp)
+        assert a.scene.mem.env.now == 50.0 && a.state.said == "on "
+        let _ = a.handle(.Idle, 110.0, draw_lamp, on_lamp)
+        assert a.state.said == "on off dark "
+        assert a.patience(110.0) < 0.0
+    }
+}
+
+// ---- the last layout ----
+
+priv fn draw_half(asks: u64, mut v: View<u64>) {
+    let _ = v.open("box", style.new().w_full().h(40.0))
+    let w = (v.size_of(id(["box"])) ?? layout.Size {}).w
+    let _ = v.add("half", .View, style.new().size(w / 2.0, 10.0))
+    // Nothing fits the size of a box that grows with it. That ends, too.
+    if asks > 0 {
+        let h = (v.size_of(id(["box", "more"])) ?? layout.Size {}).h
+        let _ = v.add("more", .View, style.new().h(h + 1.0))
+    }
+    v.close()
+}
+
+test "what fits the size of a node is right in the first picture and after a resize" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<u64, u64>(0, Env {})
+        let _ = a.handle(.Env(Env { width: 300.0 }), 0.0, draw_half, on_nothing)
+        assert (a.scene.mem.bounds_of(id(["box", "half"])) ?? layout.Rect {}).w == 150.0
+        let _ = a.handle(.Env(Env { width: 500.0 }), 1.0, draw_half, on_nothing)
+        assert (a.scene.mem.bounds_of(id(["box", "half"])) ?? layout.Rect {}).w == 250.0
+        a.state = 1
+        let _ = a.handle(.Frame, 2.0, draw_half, on_nothing)
+        assert (a.scene.mem.bounds_of(id(["box", "more"])) ?? layout.Rect {}).h >= 3.0
+    }
+}
+
+@derive(Copy) priv struct WideBox { wide: f64 = 40.0 }
+
+priv fn draw_wide_box(s: WideBox, mut v: View<f64>) {
+    let _ = v.add("box", .View, style.new().w(s.wide).h(10.0))
+    let at = v.bounds_of(id(["box"])) ?? layout.Rect {}
+    v.text("size", "${at.w}")
+}
+
+priv fn on_wide_box(mut s: WideBox, move wide: f64, mut _cx: Cx<f64>) { s.wide = wide }
+
+test "what is drawn from the place of a node is drawn again when that changes" {
+    provide { Gauge.Estimate } {
+        let a: Session<WideBox, f64> = Session.new(WideBox {}, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_wide_box, on_wide_box)
+        a.state.wide = 60.0
+        let _ = a.handle(.Env(Env {}), 2.0, draw_wide_box, on_wide_box)
+        assert !a.needs_frame()
+        assert a.scene.nodes[2].content is .Text(t) && t.spans[0].text == "${60.0f64}"
+    }
+}
+
+priv fn draw_measured(_s: u64, mut v: View<u64>) {
+    let t = v.text_size("ten chars!", style.TextStyle { size: 20.0 })
+    let _ = v.add("under", .View, style.new().size(t.w, t.h))
+}
+
+test "a text that a component places by itself has its real size in the first picture" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<u64, u64>(0, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_measured, on_nothing)
+        let r = a.scene.mem.bounds_of(id(["under"])) ?? layout.Rect {}
+        assert r.w == 100.0
+        assert r.h == 25.0
+        // Again after the text got other pixels.
+        let _ = a.handle(.Env(Env { scale: 2.0 }), 1.0, draw_measured, on_nothing)
+        assert (a.scene.mem.bounds_of(id(["under"])) ?? layout.Rect {}).w == 100.0
+    }
+}
+
+priv fn draw_reach(n: u64, mut v: View<u64>) {
+    let list = v.id_of("list")
+    let reach = v.extent_of(list) ?? layout.Size {}
+    v.text("reach", "${reach.h.to_u64()}")
+    v.scroll("list", style.new().h(50.0).pad(5.0).border(1.0, style.rgb(0))) { mut v =>
+        for i in 0..n { let _ = v.add("row-$i", .View, style.new().h(20.0).shrink(0.0)) }
+        v.pressable("go", style.new().h(20.0).shrink(0.0), 1) { mut _v => {} }
+        let _ = v.text_input("query", Field {}, style.new().h(20.0).shrink(0.0))
+        if v.key_here() is .Some(k) && k.key == "f" && !v.is_in_field() { v.send(1) }
+    }
+    v.text("within", if v.holds_focus(list) { "in" } else { "out" })
+}
+priv fn on_reach(mut n: u64, move more: u64, mut _cx: Cx<u64>) { n += more }
+
+priv fn text_at(a: Session<u64, u64>, key: str) -> str {
+    match a.scene.find(id([key.clone()])) { .Some(i) => match a.scene.nodes[i].content { .Text(t) => t.spans[0].text.clone(), _ => "" }, .None => "" }
+}
+
+test "the content of a scrolling node, the focus inside it and keys for a field in it are known" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<u64, u64>(3, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_reach, on_reach)
+        assert text_at(a, "reach") == "112"
+        a.state = 5
+        let _ = a.handle(.Frame, 1.0, draw_reach, on_reach)
+        assert text_at(a, "reach") == "152" && text_at(a, "within") == "out"
+        let go = id(["list", "go"])
+        let _ = a.handle(.Input(Event { id: go, input: .Focus { on: true, visible: true } }), 2.0, draw_reach, on_reach)
+        assert text_at(a, "within") == "in"
+        let _ = a.handle(.Input(Event { id: go, input: .Key(Key { key: "f" }) }), 3.0, draw_reach, on_reach)
+        assert a.state == 6
+        let _ = a.handle(.Input(Event { id: id(["list", "query"]), input: .Key(Key { key: "f" }) }), 4.0, draw_reach, on_reach)
+        assert a.state == 6
+        let _ = a.handle(.Input(Event { id: go, input: .Focus { on: false, visible: false } }), 5.0, draw_reach, on_reach)
+        assert text_at(a, "within") == "out"
+    }
+}
+
+test "an estimated field of several lines is as high as its text" {
+    provide { Gauge.Estimate } {
+        assert field_height("a\nb\nc", true) == 3.0 * field_height("a", true)
+        assert field_height("a\nb\nc", false) == field_height("a", false)
+        assert field_height("one two three four five six", true) > field_height("one", true)
+    }
+}
+
+priv fn field_height(text: str, multiline: bool) -> f64 needs { Gauge } {
+    Gauge.size(.Field(Field { text: text.clone(), multiline }), [], UNKNOWN, UNKNOWN, 160.0).h
+}
+
+// ---- the keyboard ----
+
+test "a component knows that the focus is inside it" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<str, str>("", Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_around, on_around)
+        assert a.state == ""
+        let _ = a.handle(.Input(Event { id: id(["box", "inside"]), input: .Focus { on: true, visible: true } }), 1.0, draw_around, on_around)
+        assert a.state == "in"
+        let _ = a.handle(.Input(Event { id: id(["box", "inside"]), input: .Focus { on: false, visible: false } }), 2.0, draw_around, on_around)
+        let _ = a.handle(.Input(Event { id: id(["next"]), input: .Focus { on: true, visible: true } }), 3.0, draw_around, on_around)
+        assert a.state == "out"
+    }
+}
+
+priv fn draw_around(s: str, mut v: View<str>) {
+    let box = v.open("box", style.new())
+    let _ = v.add("inside", .View, style.new(), .None, FOCUSABLE | WANTS_FOCUS)
+    v.close()
+    let _ = v.add("next", .View, style.new(), .None, FOCUSABLE | WANTS_FOCUS)
+    let now = if v.holds_focus(box) { "in" } else if s == "" { "" } else { "out" }
+    if now != s { v.send(now) }
+}
+priv fn on_around(mut s: str, move msg: str, mut _cx: Cx<str>) { s = move msg }
+
+@derive(Copy, Eq) priv enum Leave { Forward, Back }
+
+priv fn draw_stops(s: Option<Leave>, mut v: View<Leave>) {
+    v.pressable("a", style.new().h(20.0), .Forward) { mut _v => {} }
+    v.pressable("b", style.new().h(20.0), .Forward) { mut v =>
+        v.pressable("inner", style.new().h(10.0), .Forward) { mut _v => {} }
+    }
+    v.pressable("c", style.new().h(20.0), .Forward) { mut _v => {} }
+    if v.key_here() is .Some(k) && k.key == "x" { v.send(if k.mods & SHIFT != 0 { .Back } else { .Forward }) }
+    let _ = v.text_input("text", Field { text: "" }, style.new().h(20.0))
+    if v.key_here() is .Some(k) && k.key == "f" && !v.is_in_field() { v.send(.Forward) }
+    if v.key_up_at(ROOT) is .Some(k) && k.key == "Alt" { v.focus_past(id(["a"]), false) }
+    if s is .Some(way) { v.focus_past(id(["b"]), way == .Back) }
+}
+priv fn on_stops(mut s: Option<Leave>, move msg: Leave, mut _cx: Cx<Leave>) { s = .Some(msg) }
+
+test "a component can send the focus on past itself, and hears keys let go" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<Option<Leave>, Leave>(.None, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_stops, on_stops)
+        let u = a.handle(.Input(Event { id: ROOT, input: .Key(Key { key: "x" }) }), 1.0, draw_stops, on_stops)
+        assert focus_of(u) == .Some(id(["c"]))
+        u = a.handle(.Input(Event { id: ROOT, input: .Key(Key { key: "x", mods: SHIFT }) }), 2.0, draw_stops, on_stops)
+        assert focus_of(u) == .Some(id(["a"]))
+        a.state = .None
+        u = a.handle(.Input(Event { id: id(["c"]), input: .Key(Key { key: "Alt", down: false }) }), 3.0, draw_stops, on_stops)
+        assert focus_of(u) == .Some(id(["b"]))
+        // A letter is the field's own while that has the focus.
+        let _ = a.handle(.Input(Event { id: id(["text"]), input: .Key(Key { key: "f" }) }), 4.0, draw_stops, on_stops)
+        assert a.state.is_none()
+        let _ = a.handle(.Input(Event { id: id(["c"]), input: .Key(Key { key: "f" }) }), 5.0, draw_stops, on_stops)
+        assert a.state == .Some(.Forward)
+    }
+}
+
+priv fn draw_pages(open: u64, mut v: View<u64>) {
+    let _ = v.open_overlay("dialog", Anchor { side: .Center }, style.new(), MODAL)
+    for i in 0..3u64 {
+        let _ = v.open("page-$i", if i == open { style.new() } else { style.Style { box: layout.Style { display: .None } } })
+        v.pressable("go", style.new().h(20.0), i) { mut v => v.text("t", "Go") }
+        v.close()
+    }
+    v.close_overlay()
+}
+
+test "Tab passes over what is hidden" {
+    provide { Gauge.Estimate } {
+        let s = Scene.new()
+        let _ = s.render<u64, u64>(1, draw_pages)
+        assert s.stops(id(["dialog"])) == [id(["dialog", "page-1", "go"])]
+    }
+}
+
+@derive(Copy) priv struct Bar { off: bool = false, only: u64 = 9 }
+
+priv fn draw_bar(s: Bar, mut v: View<u64>) {
+    let _ = v.open("bar", style.new().row(), if s.off { DISABLED } else { 0 })
+    v.pressable("a", style.new().size(20.0, 20.0), 1) { mut _v => {} }
+    v.view("part", style.new()) { mut v =>
+        v.pressable("b", style.new().size(20.0, 20.0), 2, enabled: false) { mut _v => {} }
+        v.pressable("c", style.new().size(20.0, 20.0), 3) { mut v => v.text("t", "C") }
+    }
+    let _ = v.open_overlay("over", Anchor {}, style.new())
+    v.pressable("d", style.new().size(20.0, 20.0), 4) { mut _v => {} }
+    v.close_overlay()
+    let stops = v.tab_stops()
+    if stops.len() == 3 && s.only < 3 { v.tab_only(stops, .Some(stops[s.only].id)) }
+    v.close()
+    v.pressable("after", style.new().size(20.0, 20.0), 5) { mut _v => {} }
+}
+priv fn on_bar(mut s: Bar, move n: u64, mut _cx: Cx<u64>) { s.only = n }
+
+test "a group can be one stop of Tab, and a disabled container disables what is in it" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<Bar, u64>(Bar {}, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_bar, on_bar)
+        let all = [id(["bar", "a"]), id(["bar", "part", "c"]), id(["bar", "over", "d"]), id(["after"])]
+        assert a.scene.stops(ROOT) == all
+        a.state.only = 2
+        let _ = a.handle(.Env(Env {}), 1.0, draw_bar, on_bar)
+        assert a.scene.stops(ROOT) == [all[1], all[2], all[3]]
+        a.state = Bar { off: true }
+        let _ = a.handle(.Env(Env {}), 2.0, draw_bar, on_bar)
+        assert a.scene.stops(ROOT) == [all[3]]
+        for n in a.scene.nodes { if n.key == "c" { assert n.access.disabled } else if n.key == "t" { assert n.wants == 0 } }
+        let _ = a.handle(.Input(Event { id: all[1], input: .Press {} }), 3.0, draw_bar, on_bar)
+        assert a.state.only == 9
+        let _ = a.handle(.Input(Event { id: all[3], input: .Press {} }), 4.0, draw_bar, on_bar)
+        assert a.state.only == 5
+    }
+}
+
+/// Draws a bar as wide as a text, and asks for the clipboard and the caret's place when told to.
+priv fn draw_typed(s: str, mut v: View<str>) {
+    let id = v.add("page", .View, style.new(), .None, WANTS_TEXT | FOCUSABLE)
+    let _ = v.add("bar", .View, style.new().h(1.0).w(v.width_of(s, style.TextStyle { size: 10.0 }) ?? 1.0))
+    while v.take(id) is .Some(input) {
+        match input {
+            .Typed(text) => v.send("+$text")
+            .Compose { text, from, to } => v.send("?$text $from $to")
+            .Paste(text) => v.send("=$text")
+            _ => ()
+        }
+    }
+}
+priv fn on_typed(mut s: str, move msg: str, mut cx: Cx<str>) {
+    s.push(msg)
+    if msg.starts_with("+") { cx.commands.push(.Paste(id(["page"]))); cx.commands.push(.TypeAt { id: id(["page"]), at: layout.Rect { x: 1.0, y: 2.0, w: 3.0, h: 4.0 } }) }
+}
+
+test "text typed into a node that draws itself comes with what is being composed" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<str, str>("", Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_typed, on_typed)
+        let send: Vec<(u8, f64, f64, str)> = [
+            (22u8, 0.0, 0.0, "é"), (25u8, 3.0, 99.0, "かな"), (25u8, 0.0, 0.0, ""), (26u8, 0.0, 0.0, "a\nb"),
+        ]
+        for (kind, from, to, text) in send {
+            let raw = std.bytes.Bytes.new()
+            raw.push_byte(kind)
+            for x in [id(["page"]), 0, from.to_bits(), to.to_bits(), 0, 0] { raw.push_u64_le(x) }
+            for _ in 0..3 { raw.push_u32_le(0) }
+            raw.push_str(text)
+            let _ = a.handle(read_signal(raw.view_of()), 1.0, draw_typed, on_typed)
+        }
+        assert a.state == "+é?かな 3 6? 0 0=a\nb"
+        assert (a.scene.mem.bounds_of(id(["bar"])) ?? layout.Rect {}).w == 5.0 * 16.0
+    }
+}
+
+/// An editor that uses Tab until it is told not to, between two buttons.
+priv fn draw_text_stop(s: u64, mut v: View<u64>) {
+    for name in ["before", "text", "after"] {
+        let id = v.add(name, .View, style.new().w(20.0).h(20.0), .None, FOCUSABLE | TAB_STOP | WANTS_FOCUS | WANTS_KEYS | (if name == "text" { WANTS_TEXT } else { 0 }))
+        if name == "text" && s == 0 && v.key_at(id) is .Some(k) && k.mods & CTRL == 0 { v.stop() }
+    }
+}
+
+test "Tab stays in a node that text is typed into, and leaves it when nothing uses the key" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<u64, u64>(0, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_text_stop, on_nothing)
+        let _ = a.handle(.Input(Event { id: id(["text"]), input: .Focus { on: true, visible: true } }), 1.0, draw_text_stop, on_nothing)
+        assert a.handle(.Input(Event { id: id(["text"]), input: .Key(Key { key: "Tab" }) }), 2.0, draw_text_stop, on_nothing).commands.is_empty()
+        // Then Ctrl gets out all the same, but only from there.
+        for (mods, to) in [(CTRL, id(["after"])), (CTRL | SHIFT, id(["before"]))] {
+            let u = a.handle(.Input(Event { id: id(["text"]), input: .Key(Key { key: "Tab", mods }) }), 3.0, draw_text_stop, on_nothing)
+            assert focus_of(u) == .Some(to)
+            assert u.used
+        }
+        a.state = 1
+        for (mods, to) in [(0u32, id(["after"])), (SHIFT, id(["before"]))] {
+            let u = a.handle(.Input(Event { id: id(["text"]), input: .Key(Key { key: "Tab", mods }) }), 3.0, draw_text_stop, on_nothing)
+            assert focus_of(u) == .Some(to)
+        }
+    }
+}
+
+// ---- names ----
+
+test "a component can keep words" {
+    let v = View.new<u64>(Memory.new(), .None, [])
+    v.keep(5, .Text("Inbox"))
+    assert v.kept_text(5) == "Inbox" && v.kept_text(6) == "" && !v.flag(5)
+}
+
+test "siblings with one key have ids of their own, which are known before they are declared" {
+    let v = View.new<u64>(Memory.new(), .None, [])
+    let first = v.next_id("a")
+    assert first == v.id_of("a")
+    assert v.add("a", .View, style.new()) == first
+    let second = v.next_id("a")
+    assert second != first && v.add("a", .View, style.new()) == second
+    assert v.id_of("a") == first
+}
+
+/// Two boxes with one key, a button and an overlay with another one in the second.
+priv fn draw_boxes(_s: u64, mut v: View<u64>) {
+    assert v.latest("box").is_none() && v.next_id("box") == v.id_of("box")
+    let first = v.open("box", style.new())
+    v.close()
+    assert first == v.id_of("box") && v.latest("box") == .Some(first)
+    let next = v.next_id("box")
+    let second = v.open("box", style.new())
+    v.button("in", "In", 1)
+    let _ = v.open_overlay("over", Anchor {}, style.new())
+    v.button("out", "Out", 1)
+    v.close_overlay()
+    v.close()
+    assert second == next && second != first && v.latest("box") == .Some(second)
+    if v.has_pointer(first) { v.text("on first", "") }
+    if v.has_pointer(second) { v.text("on second", "") }
+}
+
+test "two nodes with one key can be told apart, and which the pointer is on" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<u64, u64>(0, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_boxes, { mut _s, move _m, mut _cx => () })
+        let first = id(["box"])
+        let second = child_id(ROOT, "box", 1)
+        let over = child_id(second, "over", 0)
+        let on = [first, second, child_id(second, "in", 0), child_id(over, "out", 0)]
+        for i in 0..on.len() {
+            let _ = a.handle(.Input(Event { id: on[i], input: .Hover(true) }), 1.0, draw_boxes, { mut _s, move _m, mut _cx => () })
+            assert a.scene.find(id(["on first"])).is_some() == (i == 0)
+            assert a.scene.find(id(["on second"])).is_some() == (i > 0)
+            let _ = a.handle(.Input(Event { id: on[i], input: .Hover(false) }), 2.0, draw_boxes, { mut _s, move _m, mut _cx => () })
+        }
+    }
+}
+
+/// Two counters with the same key, each a component that keeps its number under the id of its node.
+priv fn draw_counters(_n: u64, mut v: View<u64>) {
+    for name in ["a", "b"] {
+        let next = v.next_id("twin")
+        let count = v.number(next)
+        let id = v.open("twin", style.new().h(20.0), WANTS_PRESS)
+        if v.take(id) is .Some(.Press { .. }) { count += 1.0 }
+        v.keep(next, .Number(count))
+        v.text("text", "$name ${count.to_u64()}")
+        v.close()
+    }
+}
+
+priv fn on_counters(mut _n: u64, move _msg: u64, mut _cx: Cx<u64>) {}
+
+test "components with the same key remember each its own" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<u64, u64>(0, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_counters, on_counters)
+        let _ = a.handle(.Input(Event { id: child_id(ROOT, "twin", 1), input: .Press {} }), 1.0, draw_counters, on_counters)
+        let texts: Vec<str> = []
+        for n in a.scene.nodes { if n.content is .Text(t) { texts.push(t.spans[0].text.clone()) } }
+        assert texts == ["a 0", "b 1"]
+    }
+}
+
+/// Counts the presses on a box from outside, and what it says is a list of what it knows.
+priv fn draw_count(s: str, mut v: View<str>) {
+    if s != "gone" {
+        v.pressable("box", style.new(), "pressed") { mut v => v.button("in", "In", "in") }
+        let _ = v.open_overlay("over", Anchor {}, style.new())
+        v.button("out", "Out", "out")
+        v.close_overlay()
+        let on = v.id_of("box")
+        let count = v.beside(on, "count")
+        if v.is_pressing(on) { v.keep(count, .Number(v.number(count) + if v.was_pressed(on) { 10.0 } else { 1.0 })) }
+        let known = "${v.number(count)}"
+        assert v.amend(on) { mut n => n.access.label = known.clone() }
+        assert v.is_inside(id(["box", "in"]), on) && !v.is_inside(id(["over", "out"]), on)
+    }
+    assert !v.amend(7) { mut n => n.wants = 0 }
+}
+
+priv fn on_count(mut s: str, move msg: str, mut _cx: Cx<str>) { s = move msg }
+
+test "something can be attached to a node from outside, and goes with it" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<str, str>("", Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_count, on_count)
+        // A press is known also when the box, or something in it, took it.
+        let _ = a.handle(.Input(Event { id: id(["box"]), input: .Press {} }), 1.0, draw_count, on_count)
+        assert a.state == "pressed"
+        let _ = a.handle(.Input(Event { id: id(["box", "in"]), input: .Press {} }), 2.0, draw_count, on_count)
+        assert a.state == "in"
+        let _ = a.handle(.Input(Event { id: id(["over", "out"]), input: .Press {} }), 3.0, draw_count, on_count)
+        let label = match a.scene.find(id(["box"])) { .Some(i) => a.scene.nodes[i].access.label.clone(), .None => "" }
+        assert label == "${11.0f64}"
+        a.state = "gone"
+        let _ = a.handle(.Frame, 4.0, draw_count, on_count)
+        assert a.scene.mem.locals.is_empty() && a.scene.mem.beside.is_empty()
+    }
+}
+
+priv fn draw_nested(open: bool, mut v: View<bool>) {
+    let _ = v.open("box", style.new())
+    if open {
+        let _ = v.open_overlay("over", Anchor {}, style.new())
+        v.button("in", "In", false)
+        v.close_overlay()
+    }
+    v.close()
+    let on = v.id_of("box")
+    let inner = id(["box", "over", "in"])
+    // An overlay belongs to what it was declared in, but is not on it.
+    assert v.is_inside(inner, on) == open && !v.is_inside(inner, on, true)
+}
+
+test "what is in an overlay is inside its owner, but on another layer" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<bool, bool>(true, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_nested, { mut s, move m, mut _cx => s = m })
+        assert a.scene.find(id(["box", "over", "in"])).is_some()
+        a.state = false
+        let _ = a.handle(.Frame, 1.0, draw_nested, { mut s, move m, mut _cx => s = m })
+        assert a.scene.find(id(["box", "over", "in"])).is_none()
+    }
+}
+
+// ---- overlays ----
+
+priv struct Spotted { on: layout.Rect, h: f64, anchor: Anchor }
+
+/// A trigger in a scrolling page and a popup on it, which writes the side it is on.
+priv fn draw_spot(s: Spotted, mut v: View<u64>) {
+    v.scroll("page", style.new().fill()) { mut v =>
+        let _ = v.add("on", .View, style.new().absolute().top(s.on.y).left(s.on.x).size(s.on.w, s.on.h))
+        let a = s.anchor
+        a.to = v.id_of("on")
+        let popup = v.open_overlay("popup", a, style.new().w(100.0))
+        let side = match v.spot_of(popup) { .Some(p) => if p.placed.side == .Top { "above" } else { "below" }, .None => "" }
+        let _ = v.add(side, .View, style.new().h(s.h).shrink(0.0))
+        v.close_overlay()
+    }
+}
+
+test "an overlay says which side it is on before it is seen" {
+    provide { Gauge.Estimate } {
+        let at = Spotted { on: layout.Rect { x: 50.0, y: 100.0, w: 40.0, h: 20.0 }, h: 60.0, anchor: Anchor { side: .Top, align: .Center, gap: 4.0 } }
+        let a = Session.new<Spotted, u64>(move at, Env {})
+        let first = a.handle(.Env(Env { width: 400.0, height: 300.0 }), 0.0, draw_spot, on_spot)
+        let popup = id(["page", "popup"])
+        assert (a.scene.mem.bounds_of(popup) ?? layout.Rect {}) == layout.Rect { x: 20.0, y: 36.0, w: 100.0, h: 60.0 }
+        assert a.scene.find(id(["page", "popup", "above"])).is_some()
+        // Drawn twice, shown once.
+        let made: u64 = 0
+        for op in first.ops { if op is .Create { .. } { made += 1 } }
+        assert made == a.scene.nodes.len()
+        // Without room above it goes below, and stays above if it must.
+        a.state.h = 120.0
+        let _ = a.handle(.Frame, 1.0, draw_spot, on_spot)
+        assert a.scene.find(id(["page", "popup", "below"])).is_some()
+        assert (a.scene.mem.bounds_of(popup) ?? layout.Rect {}).y == 124.0
+        a.state.anchor.flip = false
+        let _ = a.handle(.Frame, 2.0, draw_spot, on_spot)
+        assert a.scene.find(id(["page", "popup", "above"])).is_some()
+    }
+}
+
+test "an overlay follows what it is tied to as that scrolls" {
+    provide { Gauge.Estimate } {
+        let at = Spotted { on: layout.Rect { x: 50.0, y: 100.0, w: 40.0, h: 20.0 }, h: 60.0, anchor: Anchor { gap: 4.0 } }
+        let a = Session.new<Spotted, u64>(move at, Env {})
+        let _ = a.handle(.Env(Env { width: 400.0, height: 300.0 }), 0.0, draw_spot, on_spot)
+        let popup = id(["page", "popup"])
+        assert (a.scene.mem.bounds_of(popup) ?? layout.Rect {}).y == 124.0
+        let u = a.handle(.Input(Event { id: id(["page"]), input: .Scroll(layout.Point { y: 30.0 }) }), 1.0, draw_spot, on_spot)
+        assert u.ops.len() == 1 && u.ops[0] is .Frame { .. }
+        assert (a.scene.mem.bounds_of(popup) ?? layout.Rect {}).y == 94.0
+    }
+}
+
+test "an overlay that is to fit is cut to the room on its side" {
+    provide { Gauge.Estimate } {
+        let at = Spotted { on: layout.Rect { x: 50.0, y: 100.0, w: 40.0, h: 20.0 }, h: 900.0, anchor: Anchor { gap: 4.0, fit: true } }
+        let a = Session.new<Spotted, u64>(move at, Env {})
+        let _ = a.handle(.Env(Env { width: 400.0, height: 300.0, insets: Insets { bottom: 20.0 } }), 0.0, draw_spot, on_spot)
+        let b = a.scene.mem.bounds_of(id(["page", "popup"])) ?? layout.Rect {}
+        assert b.y == 124.0 && b.y + b.h == 272.0
+        // From right to left "start" is the right edge.
+        a.state.h = 50.0
+        a.state.on.x = 150.0
+        let _ = a.handle(.Env(Env { width: 400.0, height: 300.0, rtl: true }), 1.0, draw_spot, on_spot)
+        b = a.scene.mem.bounds_of(id(["page", "popup"])) ?? layout.Rect {}
+        assert b.x + b.w == 190.0 && b.h == 50.0
+    }
+}
+
+test "an overlay beside something gets no wider than the window has room for" {
+    provide { Gauge.Estimate } {
+        let at = Spotted { on: layout.Rect { x: 10.0, y: 10.0, w: 40.0, h: 20.0 }, h: 20.0, anchor: Anchor { gap: 4.0, margin: 8.0 } }
+        let a = Session.new<Spotted, u64>(move at, Env {})
+        // Its content wants to be 100 wide.
+        for w in [400.0f64, 90.0, 20.0, 10.0] {
+            let _ = a.handle(.Env(Env { width: w, height: 300.0 }), 0.0, draw_spot, on_spot)
+            let b = a.scene.mem.bounds_of(id(["page", "popup"])) ?? layout.Rect {}
+            assert b.w == (w - 16.0).max(0.0).min(100.0) && b.x >= 8.0 && b.y == 34.0
+        }
+    }
+}
+
+priv fn on_spot(mut _s: Spotted, move _msg: u64, mut _cx: Cx<u64>) {}
+
+test "distances that are no numbers count as none" {
+    let on = layout.Rect { x: 50.0, y: 100.0, w: 40.0, h: 20.0 }
+    for x in [std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.INFINITY - std.f64.INFINITY] {
+        let t = Tie { a: Anchor { gap: x, along: x, margin: x }, on, inside: false, area: layout.Rect { w: 400.0, h: 300.0 }, rtl: false }
+        assert t.place(layout.Rect { w: 100.0, h: 60.0 }).frame == layout.Rect { x: 50.0, y: 120.0, w: 100.0, h: 60.0 }
+    }
+}
+
+/// Fields beside a small panel with one in it, and another panel in that while `s.inner`.
+@derive(Copy) priv struct Beside { open: bool = true, inner: bool = false, through: bool = true, off: bool = false }
+
+priv fn draw_beside(s: Beside, mut v: View<u64>) {
+    v.pressable("button", style.new(), 1) { mut v => v.text("t", "Open") }
+    let _ = v.add("field", .Input, style.new(), .Field(Field {}), FOCUSABLE | TAB_STOP | WANTS_FOCUS | (if s.off { DISABLED } else { 0 }))
+    v.text("plain", "Plain")
+    if s.open {
+        let _ = v.open_overlay("panel", Anchor {}, style.new(), TAKES_FOCUS | PRESS_THROUGH)
+        let _ = v.add("in", .Input, style.new(), .Field(Field {}), FOCUSABLE | TAB_STOP | WANTS_FOCUS)
+        if s.inner {
+            let _ = v.open_overlay("inner", Anchor {}, style.new(), if s.through { PRESS_THROUGH } else { 0 })
+            v.close_overlay()
+        }
+        v.close_overlay()
+    }
+}
+
+/// Where the focus is told to go when the overlays in it are dismissed one after the other by a press on `on`.
+priv fn after_press(s: Beside, name: str, env: Env = Env {}) -> Option<u64> needs { Gauge } {
+    let two = s.inner
+    let on = id([name.clone()])
+    let a = Session.new<Beside, u64>(Beside { open: false }, env)
+    let _ = a.handle(.Env(env), 0.0, draw_beside, { mut _s, move _m, mut _cx => () })
+    let _ = a.handle(.Input(Event { id: id(["button"]), input: .Focus { on: true, visible: false } }), 1.0, draw_beside, { mut _s, move _m, mut _cx => () })
+    a.state = s
+    assert focus_of(a.handle(.Frame, 2.0, draw_beside, { mut _s, move _m, mut _cx => () })) == .Some(id(["panel", "in"]))
+    let _ = a.handle(.Input(Event { id: id(["button"]), input: .Focus { on: false, visible: false } }), 3.0, draw_beside, { mut _s, move _m, mut _cx => () })
+    let _ = a.handle(.Input(Event { id: id(["panel", "in"]), input: .Focus { on: true, visible: false } }), 3.0, draw_beside, { mut _s, move _m, mut _cx => () })
+    if two {
+        a.state.inner = false
+        let first = a.handle(.Input(Event { id: id(["panel", "inner"]), input: .Dismiss { outside: true, on } }), 4.0, draw_beside, { mut _s, move _m, mut _cx => () })
+        assert focus_of(first).is_none()
+    }
+    a.state.open = false
+    focus_of(a.handle(.Input(Event { id: id(["panel"]), input: .Dismiss { outside: true, on } }), 4.0, draw_beside, { mut _s, move _m, mut _cx => () }))
+}
+
+test "a press outside that goes on to a field leaves the focus to it" {
+    provide { Gauge.Estimate } {
+        let back = Option.Some(id(["button"]))
+        assert after_press(Beside {}, "field").is_none()
+        assert after_press(Beside {}, "button").is_none()
+        // Where nothing takes it, it goes back.
+        assert after_press(Beside {}, "plain") == back
+        assert after_press(Beside { off: true }, "field") == back
+        // On a Mac a button does not take it.
+        assert after_press(Beside {}, "button", Env { apple: true, os: .MacOs }) == back
+        assert after_press(Beside {}, "field", Env { apple: true, os: .MacOs }).is_none()
+        // Nor does it get to the field through an overlay in front that keeps it.
+        assert after_press(Beside { inner: true }, "field").is_none()
+        assert after_press(Beside { inner: true, through: false }, "field") == back
+    }
+}
+
+/// A side panel that is a part of the page or, in a small window, an overlay over it.
+priv fn draw_side(_s: u64, mut v: View<u64>) {
+    let over = v.env().width < 500.0
+    let _ = if over { v.open_overlay("side", Anchor {}, style.new(), MODAL) } else { v.open("side", style.new()) }
+    v.pressable("one", style.new().h(20.0), 0) { mut v => v.text("t", "One") }
+    v.pressable("two", style.new().h(20.0), 0) { mut v => v.text("t", "Two") }
+    if over { v.close_overlay() } else { v.close() }
+}
+
+test "a view that is made anew keeps the focus, and only one node has it" {
+    provide { Gauge.Estimate } {
+        let a = Session.new<u64, u64>(0, Env {})
+        let two = id(["side", "two"])
+        let wide = Env { width: 800.0, height: 600.0 }
+        let _ = a.handle(.Env(Env { width: 400.0, height: 600.0 }), 0.0, draw_side, on_nothing)
+        let _ = a.handle(.Input(Event { id: two, input: .Focus { on: true, visible: true } }), 1.0, draw_side, on_nothing)
+        // The overlay is a part of the page now: its views had to be made again.
+        let u = a.handle(.Env(wide), 2.0, draw_side, on_nothing)
+        assert focus_of(u) == .Some(two)
+        let _ = a.handle(.Input(Event { id: id(["side", "one"]), input: .Focus { on: true, visible: false } }), 3.0, draw_side, on_nothing)
+        assert !a.scene.mem.state(two).focused && a.scene.mem.focused() == .Some(id(["side", "one"]))
+        u = a.handle(.Env(wide), 4.0, draw_side, on_nothing)
+        assert focus_of(u).is_none()
+    }
+}
+
+test "what scrolls keeps its size, and shrinks only across the way it scrolls" {
+    provide { Gauge.Estimate } {
+        let v = View.new<u64>(Memory.new(), .None, [])
+        v.scroll("tall", style.new().h(60.0)) { mut v => for _ in 0..5u64 { v.view("row", style.new().h(20.0)) { mut _v => } } }
+        v.scroll("wide", style.new().row().w(60.0)) { mut v => for _ in 0..5u64 { v.view("item", style.new().w(20.0)) { mut _v => } } }
+        let (nodes, _, _) = View.finish(move v)
+        let shrinks = [n.box.shrink for n in nodes if n.key == "row" || n.key == "item"]
+        assert shrinks == [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    }
+}

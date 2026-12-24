@@ -1,0 +1,254 @@
+// Ported from nsh crates/nsh-cli/src/provisioning.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Apple provisioning profiles: a property list inside a CMS signature. The signature is not checked here;
+/// `codesign` and the App Store do.
+namespace bundler
+
+/// What a provisioning profile allows.
+pub struct Profile {
+    /// `TEAMID.com.acme.orders`, or a pattern such as `TEAMID.*`.
+    pub app_id: str
+    pub entitlements: Dict
+    /// Made for a store: it lists no devices and is not for all of them.
+    pub store: bool
+    /// `OSX`, `iOS` and so on.
+    pub platforms: Vec<str>
+}
+
+pub fn Profile.is_macos(p: Profile) -> bool { p.platforms.contains("OSX") }
+
+/// Whether the profile is for the app with this id.
+pub fn Profile.allows(p: Profile, id: str) -> bool { covers(text_value(profile_pattern(p.app_id)), text_value(id)) }
+
+/// The part of an app id after its team.
+priv fn profile_pattern(app_id: str) -> str {
+    let dot = app_id.find(".") ?? return ""
+    app_id[dot + 1..app_id.len].clone()
+}
+
+/// Reads a `.provisionprofile` file.
+pub fn read_profile(file: [u8]) -> Profile fails { Problem } {
+    let .Some(content) = signed_content(file) else {
+        fail Problem { message: "the file is not a provisioning profile" }
+    }
+    let text = content.into_str() ?? ""
+    let .Some(d) = parse_plist(text) else {
+        fail Problem { message: "the provisioning profile holds no property list" }
+    }
+    let .Some(granted) = d.get("Entitlements") else {
+        fail Problem { message: "the provisioning profile has no entitlements" }
+    }
+    let entitlements = Dict.new()
+    if granted is .Table { dict } { entitlements = dict.clone() }
+    let app_id = entitlements.text("application-identifier")
+    if app_id is .None { app_id = entitlements.text("com.apple.application-identifier") }
+    let everywhere = false
+    if d.get("ProvisionsAllDevices") is .Some(v) { everywhere = v == Plist.Bool { v: true } }
+    let platforms: Vec<str> = []
+    if d.get("Platform") is .Some(v) {
+        if v is .List { items } {
+            for i in items {
+                if i is .Text { v: s } { platforms.push(s.clone()) }
+            }
+        }
+    }
+    Profile {
+        app_id: app_id ?? "",
+        entitlements: move entitlements,
+        store: !everywhere && !d.has("ProvisionedDevices"),
+        platforms: move platforms,
+    }
+}
+
+/// The entitlements a macOS app is signed with under the profile: the app's own as they are, those only a
+/// profile can grant once it does, and the identity the profile gives the app.
+pub fn Profile.sign_entitlements(p: Profile, id: str, asked: Dict) -> Dict fails { Problem } {
+    if !p.allows(id) { fail Problem { message: "the provisioning profile is for ${p.app_id}, not $id" } }
+    let checked = Dict.new()
+    let out = Dict.new()
+    for e in asked.entries {
+        if needs_profile(e.key) { checked.set(e.key, e.value.clone()) } else { out.set(e.key, e.value.clone()) }
+    }
+    let _ = grant(p.entitlements, checked)?
+    for e in checked.entries { out.set(e.key, e.value.clone()) }
+    let signed = p.app_id.clone()
+    if signed.ends_with("*") { signed = "${signed.split(".")[0]}.$id" }
+    out.set_text("com.apple.application-identifier", signed)
+    if p.entitlements.get("com.apple.developer.team-identifier") is .Some(team) {
+        out.set("com.apple.developer.team-identifier", team.to_owned())
+    }
+    out
+}
+
+/// Deepest nesting of elements; real profiles need fewer than ten levels.
+const BER_DEPTH: u64 = 32
+
+/// One BER element: its tag and where its content starts and ends, and where the next element starts.
+@derive(Copy)
+priv struct Ber { tag: u8, from: u64, to: u64, next: u64 }
+
+/// The element at `at` of `b`, which ends at `end`. Tags are one byte, as all in a CMS signature are.
+priv fn ber(b: [u8], at: u64, end: u64, depth: u64) -> Option<Ber> {
+    if depth > BER_DEPTH || at + 2 > end { return .None }
+    let tag = b[at]
+    if (tag & 0x1f) == 0x1f { return .None }
+    let first = b[at + 1]
+    let from = at + 2
+    if first == 0x80 {
+        // Content of unknown length ends with two zero bytes.
+        if (tag & 0x20) == 0 { return .None }
+        let next = from
+        while next + 2 <= end && !(b[next] == 0 && b[next + 1] == 0) {
+            let .Some(inner) = ber(b, next, end, depth + 1) else { return .None }
+            next = inner.next
+        }
+        if next + 2 > end { return .None }
+        return .Some(Ber { tag, from, to: next, next: next + 2 })
+    }
+    let size = first.to_u64()
+    if first > 0x80 {
+        let count = (first & 0x7f).to_u64()
+        if count > 8 || from + count > end { return .None }
+        size = 0
+        for i in 0..count {
+            if size > 0xffffffff { return .None }
+            size = (size << 8) | b[from + i].to_u64()
+        }
+        from += count
+    }
+    if size > end - from { return .None }
+    .Some(Ber { tag, from, to: from + size, next: from + size })
+}
+
+/// The element at `at`, if it has the tag `tag`.
+priv fn ber_of(b: [u8], at: u64, end: u64, tag: u8) -> Option<Ber> {
+    let .Some(e) = ber(b, at, end, 0) else { return .None }
+    if e.tag == tag { .Some(e) } else { .None }
+}
+
+/// The content that a CMS `SignedData` file signs.
+priv fn signed_content(b: [u8]) -> Option<Vec<u8>> {
+    let .Some(info) = ber_of(b, 0, b.len, 0x30) else { return .None }
+    let .Some(kind) = ber_of(b, info.from, info.to, 0x06) else { return .None }
+    if b[kind.from..kind.to] != b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02" { return .None }
+    let .Some(outer) = ber_of(b, kind.next, info.to, 0xa0) else { return .None }
+    let .Some(signed) = ber_of(b, outer.from, outer.to, 0x30) else { return .None }
+    let .Some(version) = ber(b, signed.from, signed.to, 0) else { return .None }
+    let .Some(digests) = ber(b, version.next, signed.to, 0) else { return .None }
+    let .Some(inner) = ber_of(b, digests.next, signed.to, 0x30) else { return .None }
+    let .Some(inner_kind) = ber_of(b, inner.from, inner.to, 0x06) else { return .None }
+    let .Some(content) = ber_of(b, inner_kind.next, inner.to, 0xa0) else { return .None }
+    let out: Vec<u8> = []
+    if push_octets(mut out, b, content.from, content.to, 0) { .Some(move out) } else { .None }
+}
+
+/// Appends an OCTET STRING, whole or in parts.
+priv fn push_octets(mut out: Vec<u8>, b: [u8], at: u64, end: u64, depth: u64) -> bool {
+    let .Some(e) = ber(b, at, end, depth) else { return false }
+    if e.tag == 0x04 {
+        out.push_bytes(b[e.from..e.to])
+        return true
+    }
+    if e.tag != 0x24 { return false }
+    let next = e.from
+    while next < e.to {
+        if !push_octets(mut out, b, next, e.to, depth + 1) { return false }
+        let .Some(part) = ber(b, next, e.to, depth + 1) else { return false }
+        next = part.next
+    }
+    true
+}
+
+/// The top dictionary of an XML property list. Dates and data are read as their text. Nothing for a file
+/// that is not one.
+pub fn parse_plist(text: str) -> Option<Dict> {
+    let s = xml.Scanner.new()
+    s.push(text)
+    s.finish()
+    loop {
+        let step = try s.next()
+        let .Ok(got) = step else { return .None }
+        let .Token { token } = got else { return .None }
+        if !(token.kind is .StartTag) { continue }
+        if token.named(s.buffer(), "plist") { continue }
+        if !token.named(s.buffer(), "dict") { return .None }
+        return parse_dict(mut s, 0)
+    }
+}
+
+/// The next tag of the document, with its name and the text before it; no name at the end.
+priv fn next_tag(mut s: xml.Scanner) -> (str, bool, bool, str) {
+    let before = ""
+    loop {
+        let .Ok(got) = try s.next() else { return ("", false, false, before) }
+        let .Token { token } = got else { return ("", false, false, before) }
+        let b = s.buffer()
+        match token.kind {
+            .StartTag => return (std.text.from_utf8_lossy(token.local(b)), true, false, before),
+            .EndTag => return (std.text.from_utf8_lossy(token.local(b)), false, true, before),
+            .EmptyTag => return (std.text.from_utf8_lossy(token.local(b)), true, true, before),
+            .Text => before.push(xml.decode(token.content(b))),
+            .Cdata => before.push(std.text.from_utf8_lossy(token.content(b))),
+            _ => {},
+        }
+    }
+}
+
+priv fn parse_dict(mut s: xml.Scanner, depth: u64) -> Option<Dict> {
+    if depth > BER_DEPTH { return .None }
+    let d = Dict.new()
+    loop {
+        let (name, opens, closes, _) = next_tag(mut s)
+        if name == "dict" && closes && !opens { return .Some(move d) }
+        if name != "key" || !opens || closes { return .None }
+        let (end, _, _, key) = next_tag(mut s)
+        if end != "key" { return .None }
+        let (kind, opened, closed, _) = next_tag(mut s)
+        if !opened { return .None }
+        let .Some(v) = parse_value(mut s, kind, closed, depth) else { return .None }
+        d.set(key, move v)
+    }
+}
+
+/// The value whose start tag was just read.
+priv fn parse_value(mut s: xml.Scanner, kind: str, empty: bool, depth: u64) -> Option<Plist> {
+    match kind {
+        "dict" => {
+            if empty { return .Some(.Table { dict: Dict.new() }) }
+            let .Some(dict) = parse_dict(mut s, depth + 1) else { return .None }
+            return .Some(.Table { dict: move dict })
+        },
+        "array" => {
+            let items: Vec<Plist> = []
+            if empty { return .Some(.List { items: move items }) }
+            if depth >= BER_DEPTH { return .None }
+            loop {
+                let (name, opens, closes, _) = next_tag(mut s)
+                if name == "array" && closes && !opens { return .Some(.List { items: move items }) }
+                if !opens { return .None }
+                let .Some(v) = parse_value(mut s, name, closes, depth + 1) else { return .None }
+                items.push(move v)
+            }
+        },
+        _ => {},
+    }
+    let text = ""
+    if !empty {
+        let (end, _, closes, inside) = next_tag(mut s)
+        if end != kind || !closes { return .None }
+        text = inside
+    }
+    match kind {
+        "true" => .Some(.Bool { v: true }),
+        "false" => .Some(.Bool { v: false }),
+        "string" | "date" | "data" => .Some(.Text { v: text }),
+        "integer" => {
+            let n = text.trim().parse_i64() ?? return .None
+            .Some(.Int { v: n })
+        },
+        "real" => {
+            let x = std.num.parse_f64(text.trim()) ?? return .None
+            .Some(.Real { v: x })
+        },
+        _ => .None,
+    }
+}

@@ -10,16 +10,18 @@ priv struct Desk {
     own_links: bool = false
     composes: bool = false
     flashes: bool = false
+    width: f64 = 400.0
     height: f64 = 196.0
+    cursor_color: style.Color = style.Color {}
 }
 priv enum DeskMsg { Terminal(TerminalMsg), Write(str), Do(DeskAct), Outer }
 @derive(Copy) priv enum DeskAct { Focus, Paste, Copy, Search, All, Clear, Shut }
 
 impl rig.App<DeskMsg> for Desk {
     fn draw(s: Self, mut v: native.View<DeskMsg>) {
-        let _ = v.open("page", style.new().w(400.0), native.WANTS_KEYS)
+        let _ = v.open("page", style.new().w(s.width), native.WANTS_KEYS)
         terminal(mut v, "t", s.terminal, label: "Shell", read_only: s.read_only, enabled: s.enabled, guards_paste: s.guards, own_links: s.own_links,
-            send_composing: s.composes, flashes: s.flashes, style: style.new().h(s.height).grow(0.0)) { move m => .Terminal(move m) }
+            send_composing: s.composes, flashes: s.flashes, cursor_color: s.cursor_color, style: style.new().h(s.height).grow(0.0)) { move m => .Terminal(move m) }
         if v.key_here().is_some() { v.send(.Outer) }
         v.close()
     }
@@ -66,6 +68,18 @@ priv fn copied(r: rig.Rig<Desk, DeskMsg>) -> Vec<str> {
     let out: Vec<str> = []
     for c in r.asked { if c is .Copy(text) { out.push(text.clone()) } }
     out
+}
+
+/// The addresses the app opened.
+priv fn opened_links(r: rig.Rig<Desk, DeskMsg>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in r.asked { if c is .OpenUrl(u) { out.push(u.clone()) } }
+    out
+}
+
+/// Whether a ring is around the terminal.
+priv fn ringed(r: rig.Rig<Desk, DeskMsg>) -> bool {
+    match r.app.scene.find(native.id(["page", "t"])) { .Some(i) => r.app.scene.nodes[i].look.outline.width > 0.0, .None => false }
 }
 
 /// All that went to the program since the last call.
@@ -157,6 +171,21 @@ test "typed text and keys go to the program, the others to what is around" {
     }
 }
 
+test "keys count by their place where the keyboard has another script, and by what they type without Shift" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        r.move_focus(text_node())
+        r.app.state.events.clear()
+        r.send(text_node(), .Key(native.Key { key: "с", code: "KeyC", base: "с", mods: native.CTRL }))
+        r.send(text_node(), .Key(native.Key { key: "х", code: "BracketLeft", base: "х", mods: native.CTRL }))
+        r.send(text_node(), .Key(native.Key { key: "_", code: "Minus", base: "-", mods: native.CTRL | native.SHIFT }))
+        r.send(text_node(), .Key(native.Key { key: "@", code: "Digit2", base: "2", mods: native.ALT | native.SHIFT }))
+        assert sent(mut r) == "\x03\x1b\x1f\x1b@"
+        r.send(text_node(), .Key(native.Key { key: "А", code: "KeyF", base: "а", mods: native.CTRL | native.SHIFT }))
+        assert r.shows(["page", "t", "search"])
+    }
+}
+
 test "an input method's text shows at the cursor and is sent when it is done" {
     provide { native.Gauge.Estimate } {
         let r = desk()
@@ -240,8 +269,19 @@ test "a paste asks for the clipboard and is wrapped when the program can tell" {
         r.app.state.events.clear()
         r.send(text_node(), .Paste("a\nb"))
         assert sent(mut r) == "\x1b[200~a\rb\x1b[201~"
-        r.send(text_node(), .Drop(.Files(["/a/b.txt", "/my files/it's"])))
+        r.send(text_node(), .Drop { what: .Files(["/a/b.txt", "/my files/it's"]) })
         assert sent(mut r) == "\x1b[200~/a/b.txt '/my files/it'\\''s' \x1b[201~"
+        // What is dropped runs as much as what is pasted.
+        tell(mut r, .Write("\x1b[?2004l"))
+        r.app.state.events.clear()
+        r.send(text_node(), .Drop { what: .Text("rm x\n") })
+        assert r.app.state.events.contains(.Risky { text: "rm x\n", lines: true, controls: false })
+        assert sent(mut r) == ""
+        r.send(text_node(), .Drop { what: .Text("word") })
+        assert sent(mut r) == "word"
+        // Something of the app's own is not for the program.
+        r.send(text_node(), .Drop { what: .Item { kind: "row", value: "7" } })
+        assert sent(mut r) == ""
     }
 }
 
@@ -304,13 +344,33 @@ test "a link is underlined under the pointer and opens with Ctrl" {
             r.asked.clear()
             click(mut r, at.x, at.y)
             click(mut r, at.x, at.y, native.CTRL)
-            let opened: Vec<str> = []
-            for c in r.asked { if c is .OpenUrl(u) { opened.push(u.clone()) } }
-            assert opened.len() == if own { 0 } else { 1 }
+            assert opened_links(r).len() == if own { 0 } else { 1 }
             assert r.app.state.events.contains(.Open("https://example.com/a")) == own
             r.send(text_node(), .Hover(false))
             assert r.app.state.terminal.frame.link.is_empty()
+            // The system took the pointer away, so it was no click.
+            r.asked.clear()
+            r.app.state.events.clear()
+            r.send(text_node(), .Pointer(native.Pointer { phase: .Down, at, mods: native.CTRL }))
+            r.send(text_node(), .Pointer(native.Pointer { phase: .Cancel, at, mods: native.CTRL }))
+            assert opened_links(r).is_empty()
+            assert !r.app.state.events.contains(.Open("https://example.com/a"))
         }
+    }
+}
+
+test "where a link of the program leads is shown before it opens" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        tell(mut r, .Write("\x1b]8;;https://evil.example/x\x07https://bank.example\x1b]8;;\x07 https://plain.example\r\n"))
+        r.send(text_node(), .Pointer(native.Pointer { phase: .Hover, at: cell(r, 2, 0) }))
+        assert r.has_text("https://evil.example/x")
+        r.send(text_node(), .Pointer(native.Pointer { phase: .Hover, at: cell(r, 25, 0) }))
+        assert r.app.state.terminal.frame.link.len() == 1
+        assert !r.shows(["page", "t", "address"])
+        r.send(text_node(), .Pointer(native.Pointer { phase: .Hover, at: cell(r, 2, 0) }))
+        r.send(text_node(), .Hover(false))
+        assert !r.shows(["page", "t", "address"])
     }
 }
 
@@ -324,7 +384,12 @@ test "the search panel finds, steps and gives the focus back" {
         assert r.focus == .Some(query)
         r.send(query, .Text("item 1"))
         assert r.has_text("11 of 11")
+        assert r.access(["page", "t", "search", "count"]).role == .Status
         r.send(query, .Submit)
+        assert r.has_text("10 of 11")
+        r.send(query, .Key(native.Key { key: "ArrowUp" }))
+        assert r.has_text("9 of 11")
+        r.send(query, .Key(native.Key { key: "ArrowDown" }))
         assert r.has_text("10 of 11")
         r.press(["page", "t", "search", "down"])
         r.press(["page", "t", "search", "down"])
@@ -336,7 +401,7 @@ test "the search panel finds, steps and gives the focus back" {
         r.send(query, .Text("ITEM"))
         assert r.app.state.terminal.found.count == 31
         r.press(["page", "t", "search", "case"])
-        assert r.access(["page", "t", "search", "case"]).checked == .Yes
+        assert r.access(["page", "t", "search", "case"]).pressed == .Yes
         assert r.has_text("No results")
         r.send(query, .Key(native.Key { key: "Escape" }))
         assert !r.shows(["page", "t", "search"])
@@ -349,12 +414,32 @@ test "the search panel finds, steps and gives the focus back" {
     }
 }
 
+test "the search panel stays inside of a narrow terminal" {
+    provide { native.Gauge.Estimate } {
+        for width in [150.0f64, 240.0f64, 395.0f64, 600.0f64] {
+            let r = desk(Desk { width })
+            tell(mut r, .Write("a line\r\n"))
+            tell(mut r, .Do(.Search))
+            r.send(native.id(["page", "t", "search", "query"]), .Text("line"))
+            r.wait(200.0)
+            let all = r.frame(["page", "t"])
+            for part in ["query", "count", "case", "up", "down", "close"] {
+                let f = r.frame(["page", "t", "search", part.clone()])
+                assert f.w > 0.0 && f.x >= all.x && f.x + f.w <= all.x + all.w
+                assert f.y >= all.y && f.y + f.h <= all.y + all.h
+            }
+        }
+    }
+}
+
 test "read-only it scrolls, selects and copies, takes no input and answers the program" {
     provide { native.Gauge.Estimate } {
         let r = desk(Desk { read_only: true })
         for i in 0..20u64 { tell(mut r, .Write("line $i\r\n")) }
         r.move_focus(text_node())
         assert !r.app.state.terminal.is_focused()
+        // No cursor shows that the keys go here.
+        assert ringed(r)
         r.app.state.events.clear()
         typed(mut r, "x")
         r.send(text_node(), .Paste("x"))
@@ -373,6 +458,9 @@ test "read-only it scrolls, selects and copies, takes no input and answers the p
         let off = desk(Desk { enabled: false })
         assert off.access(["page", "t", "text"]).disabled
         tell(mut off, .Do(.Focus))
+        assert off.focus.is_none()
+        tell(mut off, .Do(.Search))
+        assert !off.shows(["page", "t", "search"])
         assert off.focus.is_none()
     }
 }
@@ -407,16 +495,168 @@ test "the bell flashes for a moment where that is wanted" {
     }
 }
 
-test "a finger scrolls the text and a double tap selects" {
+test "a finger scrolls the text, a tap takes the focus and a double tap selects" {
     provide { native.Gauge.Estimate } {
         let r = rig.start<Desk, DeskMsg>(Desk {}, native.Env { touch: true })
         for i in 0..30u64 { tell(mut r, .Write("line $i\r\n")) }
-        drag(mut r, cell(r, 3, 2), cell(r, 3, 6))
+        r.send(text_node(), .Pointer(native.Pointer { phase: .Down, at: cell(r, 3, 2) }))
+        r.send(text_node(), .Pointer(native.Pointer { phase: .Move, at: cell(r, 3, 6) }))
+        assert r.access(["page", "t", "text"]).value.starts_with("line 17")
+        // It rests, so nothing goes on by itself when it leaves.
+        r.wait(100.0)
+        r.send(text_node(), .Pointer(native.Pointer { phase: .Up, at: cell(r, 3, 6) }))
+        r.wait(500.0)
         assert r.access(["page", "t", "text"]).value.starts_with("line 17")
         assert r.app.state.terminal.selected_text() == ""
+        // A keyboard on the screen would only be in the way.
+        assert r.focus.is_none()
+        click(mut r, cell(r, 1, 0).x, 5.0)
         assert r.focus == .Some(text_node())
         click(mut r, cell(r, 1, 0).x, 5.0, 0, 2)
         assert r.app.state.terminal.selected_text() == "line"
+    }
+}
+
+test "text that a finger throws goes on, slower and slower, until it is touched" {
+    provide { native.Gauge.Estimate } {
+        for still in [false, true] {
+            let env = native.Env { touch: true, reduced_motion: still }
+            let r = rig.start<Desk, DeskMsg>(Desk {}, env)
+            for i in 0..900u64 { tell(mut r, .Write("line $i\r\n")) }
+            r.send(text_node(), .Pointer(native.Pointer { phase: .Down, at: cell(r, 3, 1) }))
+            for i in 2..8u64 {
+                r.wait(16.0)
+                r.send(text_node(), .Pointer(native.Pointer { phase: .Move, at: cell(r, 3, i) }))
+            }
+            let first = r.app.state.terminal.view.scrolled().first
+            r.send(text_node(), .Pointer(native.Pointer { phase: .Up, at: cell(r, 3, 7) }))
+            r.wait(100.0)
+            let soon = r.app.state.terminal.view.scrolled().first
+            if still { assert soon == first; continue }
+            assert soon + 2 < first
+            r.wait(3000.0)
+            let end = r.app.state.terminal.view.scrolled().first
+            assert end + 5 < soon
+            assert r.app.state.terminal.glides.is_none()
+            assert r.app.state.terminal.due.is_none()
+            // A touch stops it and does nothing else.
+            r.send(text_node(), .Pointer(native.Pointer { phase: .Down, at: cell(r, 3, 1) }))
+            r.wait(16.0)
+            r.send(text_node(), .Pointer(native.Pointer { phase: .Move, at: cell(r, 3, 6) }))
+            r.send(text_node(), .Pointer(native.Pointer { phase: .Up, at: cell(r, 3, 6) }))
+            r.wait(40.0)
+            assert r.app.state.terminal.glides.is_some()
+            click(mut r, 20.0, 5.0)
+            assert r.app.state.terminal.glides.is_none()
+            assert r.focus.is_none()
+        }
+    }
+}
+
+test "a tap opens a link, and a scroll that begins on one does not" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Desk, DeskMsg>(Desk {}, native.Env { touch: true })
+        tell(mut r, .Write("see https://example.com/a now"))
+        let at = cell(r, 6, 0)
+        drag(mut r, at, layout.Point { x: at.x, y: at.y + 60.0 })
+        drag(mut r, layout.Point { x: at.x, y: at.y + 60.0 }, at)
+        assert opened_links(r).is_empty()
+        r.wait(100.0)
+        click(mut r, at.x, at.y)
+        assert opened_links(r) == ["https://example.com/a"]
+        assert r.focus.is_none()
+    }
+}
+
+test "a cursor of the app's color leaves the character readable" {
+    provide { native.Gauge.Estimate } {
+        let r = desk(Desk { cursor_color: style.rgb(0xcb4b16) })
+        r.move_focus(text_node())
+        assert r.app.state.terminal.frame.theme.cursor == style.rgb(0xcb4b16).opacity(0.6)
+        // A line stands beside it.
+        tell(mut r, .Write("\x1b[6 q"))
+        assert r.app.state.terminal.frame.theme.cursor == style.rgb(0xcb4b16)
+    }
+}
+
+/// Two terminals, of one key.
+priv struct Pair { a: TerminalState = TerminalState.new(), b: TerminalState = TerminalState.new(), shared: bool = false, first: bool = true, told: u64 = 0 }
+priv enum PairMsg { A(TerminalMsg), B(TerminalMsg) }
+
+impl rig.App<PairMsg> for Pair {
+    fn draw(s: Self, mut v: native.View<PairMsg>) {
+        if s.first { terminal(mut v, "t", s.a, style: style.new().size(300.0, 88.0).grow(0.0)) { move m => .A(move m) } }
+        if s.shared { terminal(mut v, "t", s.a, read_only: true, style: style.new().size(200.0, 160.0).grow(0.0)) { move m => .A(move m) } }
+        else { terminal(mut v, "t", s.b, style: style.new().size(200.0, 160.0).grow(0.0)) { move m => .B(move m) } }
+    }
+    fn on(mut s: Self, move msg: PairMsg, mut cx: native.Cx<PairMsg>) {
+        s.told += 1
+        match move msg {
+            .A(m) => { let _ = s.a.update(move m, mut cx) }
+            .B(m) => { let _ = s.b.update(move m, mut cx) }
+        }
+    }
+}
+
+test "two terminals with one key are two, and one state in two places settles" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Pair, PairMsg>(Pair {})
+        r.wait(200.0)
+        assert r.app.state.a.size().1 == 4
+        assert r.app.state.b.size().1 == 8
+        // Tab is the program's, so another key has to lead out.
+        r.move_focus(native.id(["t", "text"]))
+        r.key("Tab")
+        assert r.app.state.a.is_focused()
+        r.key("Tab", native.CTRL)
+        assert !r.app.state.a.is_focused()
+        assert r.app.state.b.is_focused()
+        r.key("Tab", native.CTRL | native.SHIFT)
+        assert r.app.state.a.is_focused()
+        let q = rig.start<Pair, PairMsg>(Pair { shared: true })
+        q.wait(200.0)
+        q.move_focus(native.id(["t", "text"]))
+        assert q.app.state.a.is_focused()
+        let told = q.app.state.told
+        q.wait(200.0)
+        assert q.app.state.told == told
+        assert q.app.state.a.size().1 == 4
+        // The other one is all that is left.
+        q.app.state.first = false
+        q.signal(.Env(native.Env {}))
+        q.wait(200.0)
+        assert q.app.state.a.size().1 == 8
+    }
+}
+
+test "a terminal goes and comes back as it was, also in the place of another" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Pair, PairMsg>(Pair {})
+        r.wait(200.0)
+        let first = native.id(["t", "text"])
+        let second = native.child_id(native.child_id(native.ROOT, "t", 1), "text", 0)
+        let cx = native.Cx.new<PairMsg>(native.Env {})
+        let _ = r.app.state.a.write_str("kept", mut cx)
+        r.app.state.a.open_search()
+        r.move_focus(first)
+        r.app.state.first = false
+        r.signal(.Env(native.Env {}))
+        r.wait(200.0)
+        // What the second one shows is where the first one was.
+        r.move_focus(first)
+        assert r.app.state.b.is_focused()
+        r.app.state.first = true
+        r.signal(.Env(native.Env {}))
+        r.wait(200.0)
+        assert r.app.state.a.text().trim() == "kept"
+        assert r.shows(["t", "search"])
+        r.move_focus(second)
+        assert r.app.state.b.is_focused()
+        assert !r.app.state.a.is_focused()
+        r.move_focus(first)
+        assert !r.app.state.b.is_focused()
+        assert r.app.state.a.is_focused()
+        assert (r.app.state.a.size().1, r.app.state.b.size().1) == (4, 8)
     }
 }
 

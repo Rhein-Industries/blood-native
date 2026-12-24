@@ -1,0 +1,419 @@
+// Ported from nsh crates/nsh-base/src/dock/{area.rs,value/tests.rs,layout/edit.rs,layout/builder.rs} (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace panes
+
+/// A layout in shape, of trees as `sketch` writes them.
+priv fn desk(center: str, left: str = "", right: str = "", bottom: str = "") -> DockLayout {
+    let l = DockLayout { center: drawn(center) }
+    if !left.is_empty() { l.docks.push(Dock { side: .Left, root: drawn(left) }) }
+    if !right.is_empty() { l.docks.push(Dock { side: .Right, root: drawn(right) }) }
+    if !bottom.is_empty() { l.docks.push(Dock { side: .Bottom, root: drawn(bottom) }) }
+    l.normalized()
+}
+
+priv fn side_name(s: Side) -> str { match s { .Left => "left", .Right => "right", .Bottom => "bottom" } }
+
+/// The trees of a layout in short: the center's, then `left`, `right` and `bottom` with theirs.
+priv fn plan(l: DockLayout) -> str {
+    let out = sketch(l.center)
+    for d in l.docks { out = "$out ${side_name(d.side)} ${sketch(d.root)}" }
+    out
+}
+
+/// The id of the group that has `panel`, and 0 if none has.
+priv fn at(l: DockLayout, panel: str) -> u64 { if l.group_of(panel) is .Some(g) { g.id } else { 0 } }
+
+/// The area most tests start from.
+priv fn usual() -> DockLayout { desk("h([*a b] [*c])", "[*files]") }
+
+priv fn is_in_shape(l: DockLayout) -> bool {
+    let again = l.clone().normalized()
+    again == l
+}
+
+// --- Shape ------------------------------------------------------------------
+
+test "ids are given once, and a layout in shape stays as it is" {
+    let l = DockLayout { center: DockNode.tabs(["a", "b"]).showing(1), docks: [Dock { side: .Left, root: DockNode.tabs(["files"]) }] }
+    l.normalize()
+    // A lone group in the center gets a split around it.
+    assert plan(l) == "h([a *b]) left [*files]"
+    assert !l.ids().contains(0)
+    let distinct: Set<u64> = Set.new()
+    for id in l.ids() { assert distinct.insert(id) }
+    assert is_in_shape(l)
+}
+
+test "an empty layout has a split to put something beside" {
+    let l = DockLayout {}
+    l.normalize()
+    assert plan(l) == "h()" && l.center.id != 0
+    assert l.add("a", .Center)
+    assert plan(l) == "h([*a])"
+    assert l.remove("a") && plan(l) == "h()"
+}
+
+test "an id the app wrote is kept, and never given to another node" {
+    let far: u64 = 1099511627776
+    let l = DockLayout { center: DockNode.row([DockNode.tabs(["a"]), DockNode { id: far, ..DockNode.tabs(["b"]) }]) }
+    l.normalize()
+    assert at(l, "b") == far
+    assert l.move_to("c", .Beside { node: far, edge: .Bottom })
+    for id in l.ids() { assert id == far || id != at(l, "b") }
+    assert at(l, "c") > far
+    // Nor once its node is gone.
+    assert l.remove("b") && l.add("d", .Dock(.Right))
+    assert at(l, "d") > far
+}
+
+test "ids given further on are not given out before" {
+    let l = DockLayout {
+        center: DockNode.row([DockNode.tabs(["a"]), DockNode { id: 1, ..DockNode.tabs(["b"]) }])
+        docks: [Dock { side: .Left, root: DockNode { id: 2, ..DockNode.tabs(["c"]) } }]
+    }
+    l.normalize()
+    assert at(l, "b") == 1 && at(l, "c") == 2
+    assert l.center.id > 2 && at(l, "a") > 2
+}
+
+test "ids that floats cannot hold are replaced, and the last one leaves room for more" {
+    let l = DockLayout { center: DockNode.row([DockNode { id: std.u64.MAX, ..DockNode.tabs(["a"]) }, DockNode { id: MAX_ID, ..DockNode.tabs(["b"]) }]) }
+    l.normalize()
+    assert at(l, "b") == MAX_ID && at(l, "a") != std.u64.MAX && at(l, "a") != 0
+    assert l.add("c", .Dock(.Left)) && is_in_shape(l)
+    // Those given out after it are the layout's own, and stay.
+    assert at(l, "c") > MAX_ID && at(l, "a") > MAX_ID
+}
+
+test "a repeated id and a repeated panel are repaired" {
+    let l = DockLayout { center: DockNode.row([DockNode { id: 7, ..DockNode.tabs(["a", "b"]) }, DockNode { id: 7, ..DockNode.tabs(["b", "c"]).showing(1) }]) }
+    l.normalize()
+    assert plan(l) == "h([*a b] [*c])"
+    assert at(l, "a") == 7 && at(l, "c") != 7
+}
+
+test "a panel stays in the first region that has it" {
+    assert plan(desk("h([*a])", "[*a *b]", "[*b c]", "[*c]")) == "h([*a]) left [*b] right [*c] bottom []"
+}
+
+test "docks are in order, and one for each side" {
+    let l = DockLayout {
+        docks: [
+            Dock { side: .Bottom, root: drawn("[*log]") }
+            Dock { side: .Left, root: drawn("[*files]"), size: 300.0 }
+            Dock { side: .Left, root: drawn("[*git]") }
+        ]
+    }
+    l.normalize()
+    assert plan(l) == "h() left [*files] bottom [*log]"
+    assert l.dock(.Left) is .Some(d) && d.size == 300.0
+}
+
+test "a dock is 200 large and open unless told, and never below 100" {
+    let l = desk("h([*a])", "[*b]")
+    assert l.dock(.Left) is .Some(d) && d.size == DOCK_SIZE && d.open && d.collapsible
+    let cases: Vec<(f64, f64)> = [(20.0, 100.0), (150.0, 150.0), (-1.0, 100.0), (std.f64.NAN, 200.0)]
+    for (size, want) in cases {
+        l.docks[0].size = size
+        l.normalize()
+        assert l.docks[0].size == want
+    }
+}
+
+// --- What there is ----------------------------------------------------------
+
+test "a layout tells where its groups and panels are" {
+    let l = usual()
+    assert l.panels() == ["a", "b", "c", "files"]
+    assert l.place_of(at(l, "b")) == .Some(.Center) && l.place_of(at(l, "files")) == .Some(.Dock(.Left))
+    assert l.place_of(999).is_none() && l.node(999).is_none() && l.group(999).is_none()
+    assert l.has("c") && !l.has("x")
+    assert l.root(.Dock(.Left)) is .Some(r) && r.panels == ["files"]
+    assert l.root(.Dock(.Right)).is_none() && l.dock(.Bottom).is_none()
+    let groups = l.groups()
+    assert groups.len() == 3
+    assert groups[0].panels == ["a", "b"] && !groups[0].alone && groups[0].place == .Center
+    assert groups[2].panels == ["files"] && groups[2].alone && groups[2].place == .Dock(.Left)
+    assert l.displayed() == ["a", "c", "files"]
+}
+
+test "the last panel of a region cannot be closed, and that of the center not dragged out" {
+    let l = usual()
+    let files = at(l, "files")
+    assert l.rules(files, false, { _ => true }) == GroupRules { draggable: true, closable: false, droppable: true }
+    assert l.rules(files, true, { _ => true }) == GroupRules {}
+    assert l.rules(at(l, "a"), false, { _ => true }) == GroupRules { draggable: true, closable: true, droppable: true }
+    assert l.remove("c") && l.remove("a")
+    assert l.rules(at(l, "b"), false, { _ => true }) == GroupRules { draggable: false, closable: false, droppable: true }
+    assert l.rules(999, false, { _ => true }) == GroupRules {}
+}
+
+test "hidden panels do not count for what may leave a group" {
+    let l = desk("h([*a b])")
+    assert l.rules(at(l, "a"), false, { _ => true }).closable
+    assert !l.rules(at(l, "a"), false, { p => p != "b" }).closable
+}
+
+// --- Changes ----------------------------------------------------------------
+
+test "a panel added to a group goes last, and shows if it is to" {
+    let l = desk("h([*a])")
+    let g = at(l, "a")
+    assert l.move_to("b", .Tabs { group: g })
+    assert plan(l) == "h([a *b])"
+    assert l.move_to("c", .Tabs { group: g, show: false })
+    assert plan(l) == "h([a *b c])"
+    // One that goes before the displayed one leaves that displayed.
+    assert l.move_to("d", .Tabs { group: g, at: .Some(0), show: false })
+    assert plan(l) == "h([d a *b c])"
+    assert l.move_to("e", .Tabs { group: g, at: .Some(99) })
+    assert plan(l) == "h([d a b c *e])"
+}
+
+test "a tab moves within its group to a place counted without it" {
+    let l = desk("h([*a b c])")
+    let g = at(l, "a")
+    assert l.move_to("a", .Tabs { group: g, at: .Some(1) }) && plan(l) == "h([b *a c])"
+    assert l.move_to("c", .Tabs { group: g, at: .Some(0), show: false }) && plan(l) == "h([c b *a])"
+    // Its own place is no move.
+    assert !l.move_to("a", .Tabs { group: g, at: .Some(2) })
+    // And moving the displayed one without showing it displays the one that comes to its place.
+    assert l.move_to("a", .Tabs { group: g, at: .Some(0), show: false }) && plan(l) == "h([a c *b])"
+}
+
+test "removing a panel displays the one that takes its place" {
+    let l = desk("h([a *b c])")
+    assert l.remove("b") && plan(l) == "h([a *c])"
+    assert l.remove("c") && plan(l) == "h([*a])"
+    assert !l.remove("c")
+    let m = desk("h([a b *c])")
+    assert m.remove("a") && plan(m) == "h([b *c])"
+}
+
+test "a group goes with its last panel" {
+    let l = usual()
+    let c = at(l, "c")
+    assert l.remove("c") && plan(l) == "h([*a b]) left [*files]"
+    assert l.node(c).is_none()
+}
+
+test "a panel put beside a group makes one along that edge" {
+    for (edge, want) in [(Edge.Left, "h([*b] [*a])"), (Edge.Right, "h([*a] [*b])"), (Edge.Top, "h(v([*b] [*a]))"), (Edge.Bottom, "h(v([*a] [*b]))")] {
+        let l = desk("h([*a])")
+        let a = at(l, "a")
+        assert l.move_to("b", .Beside { node: a, edge })
+        assert plan(l) == want
+        // The group it is beside is still the same one.
+        assert at(l, "a") == a && at(l, "b") != a
+        assert is_in_shape(l)
+    }
+}
+
+test "a group along the split takes half of its neighbor's room, or the size it is given" {
+    let l = desk("h([*a]:400 [*b]:300)")
+    assert l.move_to("c", .Beside { node: at(l, "a"), edge: .Right })
+    assert plan(l) == "h([*a]:200 [*c]:200 [*b]:300)"
+    assert l.move_to("d", .Beside { node: at(l, "b"), edge: .Left, size: .Some(120.0) })
+    assert plan(l) == "h([*a]:200 [*c]:200 [*d]:120 [*b]:300)"
+    // What shares the rest goes on sharing it.
+    let m = desk("h([*a] [*b]:300)")
+    assert m.move_to("c", .Beside { node: at(m, "a"), edge: .Left }) && plan(m) == "h([*c] [*a] [*b]:300)"
+}
+
+test "a group across the split shares the room of the one it is beside" {
+    let l = desk("h([*a]:400 [*b])")
+    assert l.move_to("c", .Beside { node: at(l, "a"), edge: .Bottom, size: .Some(150.0) })
+    assert plan(l) == "h(v([*a] [*c]:150):400 [*b])"
+    // Another one down the same column joins it.
+    assert l.move_to("d", .Beside { node: at(l, "c"), edge: .Bottom })
+    assert plan(l) == "h(v([*a] [*c]:75 [*d]:75):400 [*b])"
+}
+
+test "a panel goes beside a whole split" {
+    let l = desk("h([*a] [*b])")
+    assert l.move_to("c", .Beside { node: l.center.id, edge: .Bottom, size: .Some(150.0) })
+    assert plan(l) == "v(h([*a] [*b]) [*c]:150)"
+    assert l.move_to("d", .Beside { node: l.center.id, edge: .Left })
+    assert plan(l) == "h([*d] v(h([*a] [*b]) [*c]:150))"
+}
+
+test "a panel moves between groups, and its empty group goes" {
+    let l = usual()
+    assert l.move_to("c", .Tabs { group: at(l, "a") }) && plan(l) == "h([a b *c]) left [*files]"
+    assert l.move_to("a", .Beside { node: at(l, "c"), edge: .Bottom }) && plan(l) == "h(v([b *c] [*a])) left [*files]"
+}
+
+test "a panel moves between the center and a dock" {
+    let l = usual()
+    let files = at(l, "files")
+    assert l.move_to("c", .Tabs { group: files })
+    assert plan(l) == "h([*a b]) left [files *c]" && at(l, "c") == files
+    assert l.move_to("files", .Beside { node: at(l, "a"), edge: .Right })
+    assert plan(l) == "h([*a b] [*files]) left [*c]"
+}
+
+test "a move that has nowhere to go changes nothing" {
+    let l = usual()
+    let before = l.clone()
+    let split = l.center.id
+    assert !l.move_to("c", .Tabs { group: 999 })
+    assert !l.move_to("c", .Tabs { group: split })
+    assert !l.move_to("c", .Beside { node: 999, edge: .Bottom })
+    assert !l.move_to("new", .Tabs { group: split })
+    assert !l.remove("x") && !l.select("x")
+    assert !l.show_tab(999, 0) && !l.set_sizes(999, []) && !l.set_open(.Right, true) && !l.set_dock_size(.Right, 300.0)
+    assert l == before
+}
+
+test "a dock whose last panel leaves is empty, and stays for the next one" {
+    let l = usual()
+    l.docks[0].size = 260.0
+    assert !l.is_empty(.Dock(.Left), { _ => true })
+    assert l.move_to("files", .Tabs { group: at(l, "c") })
+    assert plan(l) == "h([*a b] [c *files]) left []"
+    assert l.is_empty(.Dock(.Left), { _ => true }) && l.is_open(.Left)
+    assert l.add("outline", .Dock(.Left)) && plan(l) == "h([*a b] [c *files]) left [*outline]"
+    assert l.dock(.Left) is .Some(d) && d.size == 260.0
+    // One whose panels are all hidden shows nothing either, and nor does one that is not there.
+    assert l.is_empty(.Dock(.Left), { p => p != "outline" })
+    assert l.is_empty(.Dock(.Right), { _ => true }) && !l.is_empty(.Center, { _ => true })
+}
+
+test "adding to a region without a dock makes one" {
+    let l = usual()
+    assert l.add("terminal", .Dock(.Bottom), .Some(150.0))
+    assert l.add("outline", .Dock(.Right))
+    assert plan(l) == "h([*a b] [*c]) left [*files] right [*outline] bottom [*terminal]"
+    assert l.dock(.Bottom) is .Some(d) && d.size == 150.0
+    assert l.dock(.Right) is .Some(d) && d.size == DOCK_SIZE
+}
+
+test "adding goes to the first group of the region, also for a panel that is elsewhere" {
+    let l = usual()
+    assert l.add("new", .Center) && plan(l) == "h([a b *new] [*c]) left [*files]"
+    assert l.add("c", .Dock(.Left)) && plan(l) == "h([a b *new]) left [files *c]"
+    // One made for a panel from a region that it leaves empty is still one move.
+    assert l.add("c", .Dock(.Left)) == false
+}
+
+test "a selected panel is displayed, and the tab shown is one there is" {
+    let l = usual()
+    assert l.select("b") && plan(l) == "h([a *b] [*c]) left [*files]"
+    assert !l.select("b")
+    assert l.show_tab(at(l, "a"), 0) && l.displayed() == ["a", "c", "files"]
+    assert l.show_tab(at(l, "a"), 9) && l.displayed() == ["b", "c", "files"]
+    assert !l.show_tab(l.center.id, 1)
+}
+
+test "a split takes one size for each of its nodes" {
+    let l = usual()
+    let split = l.center.id
+    assert l.set_sizes(split, [.Some(100.0), .Some(200.0)]) && plan(l) == "h([*a b]:100 [*c]:200) left [*files]"
+    assert !l.set_sizes(split, [.Some(100.0), .Some(200.0)])
+    assert !l.set_sizes(split, [.Some(10.0), .Some(20.0), .Some(30.0)])
+    assert !l.set_sizes(at(l, "a"), [.Some(10.0)])
+    assert l.set_sizes(split, [.None, .Some(200.0)]) && plan(l) == "h([*a b] [*c]:200) left [*files]"
+}
+
+test "a dock that is not collapsible stays open" {
+    let l = usual()
+    assert l.set_open(.Left, false) && !l.is_open(.Left) && !l.set_open(.Left, false)
+    // What it displays does not show.
+    assert l.displayed() == ["a", "c"]
+    assert l.set_open(.Left, true) && l.is_open(.Left)
+    l.docks[0].collapsible = false
+    assert !l.set_open(.Left, false) && l.is_open(.Left)
+}
+
+test "a dock keeps a size of 100 at least" {
+    let l = usual()
+    assert l.set_dock_size(.Left, 320.0) && l.docks[0].size == 320.0
+    assert !l.set_dock_size(.Left, 320.0) && !l.set_dock_size(.Left, std.f64.INFINITY)
+    assert l.set_dock_size(.Left, 5.0) && l.docks[0].size == 100.0
+}
+
+test "the panels that left are those in no other place" {
+    let before = usual()
+    let l = before.clone()
+    assert l.remove("b") && before.removed_in(l) == ["b"]
+    let moved = before.clone()
+    assert moved.move_to("a", .Tabs { group: at(moved, "c"), at: .Some(0), show: false })
+    assert before.removed_in(moved).is_empty()
+}
+
+test "whatever is done to a layout, it stays in shape and loses no panel" {
+    let l = desk("h([*a b]:300 v([*c] [*d e]:120))", "[*f]", "", "h([*g] [*h])")
+    let names = l.panels()
+    let seed: u64 = 7
+    let edges = [Edge.Left, Edge.Right, Edge.Top, Edge.Bottom]
+    for _ in 0..400 {
+        seed = (seed * 48271) % 2147483647
+        let panel = names[seed % names.len()]
+        let ids = l.ids()
+        let node = ids[(seed / 11) % ids.len()]
+        let _ = match (seed / 7) % 4 {
+            0 => l.move_to(panel, .Tabs { group: node, at: .Some(seed % 3), show: seed % 2 == 0 })
+            1 => l.move_to(panel, .Beside { node, edge: edges[seed % 4], size: if seed % 5 == 0 { .Some(150.0) } else { .None } })
+            2 => l.add(panel, .Dock(.Right))
+            _ => l.select(panel)
+        }
+        assert is_in_shape(l)
+        assert l.panels().len() == names.len()
+        for p in names { assert l.has(p) }
+    }
+}
+
+// --- Identity ---------------------------------------------------------------
+
+test "a layout written anew keeps its groups and splits" {
+    let was = usual()
+    let l = DockLayout { center: drawn("h([*a b] [*c])"), docks: [Dock { side: .Left, root: drawn("[*files]") }] }
+    l.adopt(was)
+    l.normalize()
+    assert l == was
+}
+
+test "a group is the one it shares a panel with" {
+    let was = desk("h([*a b] [*c d])")
+    let l = DockLayout { center: drawn("h([*c] [*b x] [*d])") }
+    l.adopt(was)
+    l.normalize()
+    // The root does not start with the panel it did, but it has some of its panels.
+    assert l.center.id == was.center.id
+    assert at(l, "c") == at(was, "c") && at(l, "b") == at(was, "b")
+    // The group that the other half of `c` and `d` went to is a new one.
+    assert !was.ids().contains(at(l, "d"))
+}
+
+test "a lone group in the center stays under the same root" {
+    let was = desk("h([*a] [*b])")
+    let l = DockLayout { center: DockNode.tabs(["b"]) }
+    l.adopt(was)
+    l.normalize()
+    assert plan(l) == "h([*b])" && l.center.id == was.center.id && at(l, "b") == at(was, "b")
+    // Nothing of the one before: another layout.
+    let other = DockLayout { center: DockNode.tabs(["z"]) }
+    other.adopt(was)
+    other.normalize()
+    assert other.center.id != was.center.id && !was.ids().contains(at(other, "z"))
+}
+
+test "a split along another axis is another one" {
+    let was = desk("h([*a] v([*b] [*c]))")
+    let l = DockLayout { center: drawn("v([*a] h([*b] [*c]))") }
+    l.adopt(was)
+    l.normalize()
+    assert l.center.id != was.center.id && at(l, "a") == at(was, "a")
+    assert !was.ids().contains(l.center.children[1].id)
+}
+
+test "ids that are written are not taken over, and each region has its own" {
+    let was = desk("h([*a] [*b])", "[*c]")
+    let l = DockLayout {
+        center: DockNode.row([DockNode { id: at(was, "b"), ..DockNode.tabs(["x"]) }, DockNode.tabs(["b"])])
+        docks: [Dock { side: .Right, root: DockNode.tabs(["c"]) }]
+    }
+    l.adopt(was)
+    l.normalize()
+    assert at(l, "x") == at(was, "b") && !was.ids().contains(at(l, "b"))
+    assert !was.ids().contains(at(l, "c"))
+}

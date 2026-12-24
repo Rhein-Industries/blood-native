@@ -1,0 +1,296 @@
+// Ported from nsh crates/nsh-core/src/animation/driver.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What moves one number. Each driver is a closed form of the time that has passed, so dropped
+/// frames change nothing but how often the value is seen.
+namespace animate
+
+/// Velocities are per second, times are milliseconds. `frame_rate` is the highest rate in Hz that
+/// the motion needs; without one it wants every frame of the screen.
+///
+/// Numbers that cannot move a value do not break it: see `Driver.is_valid`.
+pub enum Driver {
+    /// Takes `ms` to get to `to`. A negative delay starts part of the way in.
+    Timing { to: f64, ms: f64 = 300.0, easing: Easing = .EaseInOut, delay: f64 = 0.0, frame_rate: Option<f64> = .None }
+    /// Without a velocity it keeps the one that the value has.
+    Spring { to: f64, spring: Spring = Spring {}, velocity: Option<f64> = .None, frame_rate: Option<f64> = .None }
+    /// Slows down by itself, as a list let go. `deceleration` is what is left of the velocity
+    /// after each millisecond. Within `bounds` it stops at either, or goes back with `bounce` of
+    /// its speed.
+    Decay {
+        velocity: Option<f64> = .None
+        deceleration: f64 = 0.998
+        bounds: Option<(f64, f64)> = .None
+        bounce: f64 = 0.0
+        frame_rate: Option<f64> = .None
+    }
+}
+
+/// A spring rests this close to its target, below this many units per second.
+priv const REST: f64 = 0.001
+/// A decay stops when it moves less than this per millisecond.
+priv const REST_SPEED: f64 = 0.0005
+/// How often a motion whose end cannot be foretold is looked at while nothing is drawn.
+priv const CHECK_MS: f64 = 100.0
+/// The first frame after the one that started an animation is late from here on.
+priv const STALL_MS: f64 = 50.0
+priv const FRAME_MS: f64 = 1000.0 / 60.0
+
+/// Most samples worth taking of a curve: a minute at 60 Hz. A spring without damping never ends.
+pub const MAX_SAMPLES: u64 = 3600
+
+/// Where a value is at one time. `velocity` is per second.
+@derive(Copy) pub struct Moment { pub value: f64, pub velocity: f64 = 0.0, pub done: bool = false }
+
+/// A driver at work on one value, for a value that needs no `Animator`: `running(..)`, then
+/// `step(now)` on each frame until it is done.
+pub struct Running {
+    priv driver: Driver
+    priv from: f64
+    priv velocity: f64
+    /// When it started; set by the first step.
+    priv start: Option<f64> = .None
+    priv last: Option<f64> = .None
+    /// Its start came from its own first step, and no frame has followed yet.
+    priv first_frame: bool = false
+}
+
+/// `driver` taking a value over at `from`, which moves at `velocity` per second.
+pub fn running(driver: Driver, from: f64, velocity: f64) -> Running {
+    let safe = sanitized(driver, from)
+    let own: Option<f64> = match safe { .Spring { velocity: v, .. } => v, .Decay { velocity: v, .. } => v, .Timing { .. } => .None }
+    Running { driver: move safe, from, velocity: own ?? finite_or(velocity, 0.0) }
+}
+
+/// Starts at `at` ms instead of at the first step.
+pub fn Running.starting_at(move r: Running, at: f64) -> Running {
+    r.start = .Some(at)
+    move r
+}
+
+/// The time of the last step. What replaces the animation starts there, since it takes over the
+/// value and the velocity of that time.
+pub fn Running.last_step(r: Running) -> Option<f64> { r.last }
+
+pub fn Running.frame_rate(r: Running) -> Option<f64> { r.driver.frame_rate() }
+
+/// Moves the start `by` ms later.
+priv fn shift(mut r: Running, by: f64) {
+    if r.start is .Some(t) { r.start = .Some(t + by) }
+    if r.last is .Some(t) { r.last = .Some(t + by) }
+}
+
+/// How much later an animation has to start when its first step was at `first` and the next
+/// frame came only at `now`. What an animation shows is often laid out right after it started,
+/// and counted from then its beginning would be over before anyone saw it.
+priv fn stall(first: f64, now: f64, frame_rate: Option<f64>) -> Option<f64> {
+    let limit = STALL_MS
+    if frame_rate is .Some(hz) { limit = std.f64.max(limit, 2000.0 / hz) }
+    let gap = now - first
+    if gap > limit { .Some(gap - FRAME_MS) } else { .None }
+}
+
+/// Tells an animation that a frame is about to be drawn at `now`, before the `step`. If its first
+/// step was long ago it counts from about this frame. Leave it out while nothing is drawn.
+pub fn Running.frame(mut r: Running, now: f64) {
+    if !r.first_frame { return }
+    r.first_frame = false
+    let .Some(start) = r.start else { return }
+    if r.last != r.start { return }
+    if stall(start, now, r.frame_rate()) is .Some(by) {
+        r.start = .Some(start + by)
+        r.last = r.start
+    }
+}
+
+/// When an animation that ended in the step at `now` really ended.
+priv fn end_time(r: Running, now: f64) -> f64 {
+    let .Some(start) = r.start else { return now }
+    match r.driver {
+        .Timing { ms, delay, .. } => std.f64.min(start + std.f64.max(delay, 0.0) + std.f64.max(ms, 0.0), now)
+        _ => now
+    }
+}
+
+/// When it ends, as far as it can tell: exact for a timing and a free decay, and a check a tenth
+/// of a second on for what swings. `now` if it has not started.
+pub fn Running.deadline(r: Running, now: f64) -> f64 {
+    let .Some(start) = r.start else { return now }
+    match r.driver {
+        .Timing { ms, delay, .. } => start + std.f64.max(delay, 0.0) + std.f64.max(ms, 0.0)
+        .Decay { deceleration, bounds: .None, .. } => {
+            let speed = std.f64.abs(r.velocity / 1000.0)
+            if speed < REST_SPEED { start } else { start + std.f64.ln(speed / REST_SPEED) / decay_rate(deceleration) }
+        }
+        _ => now + CHECK_MS
+    }
+}
+
+/// Where the value is at `now` ms. The first step starts the animation.
+pub fn Running.step(mut r: Running, now: f64) -> Moment {
+    let m = r.advance(now)
+    if finite(m.value) && finite(m.velocity) { return m }
+    // Numbers that overflow on the way end it.
+    let rest = match r.driver { .Timing { to, .. } => to, .Spring { to, .. } => to, .Decay { .. } => r.from }
+    Moment { value: rest, done: true }
+}
+
+priv fn Running.advance(mut r: Running, now: f64) -> Moment {
+    // Any later step is past the first frame.
+    r.first_frame = r.start.is_none()
+    let start = r.start ?? now
+    r.start = .Some(start)
+    r.last = .Some(now)
+    if r.driver is .Decay { deceleration, bounds: .Some(bounds), bounce, .. } {
+        let k = decay_rate(deceleration)
+        let lo = std.f64.min(bounds.0, bounds.1)
+        let hi = std.f64.max(bounds.0, bounds.1)
+        let keep = hold(bounce, 0.0, 1.0)
+        return r.bounded(now, k, lo, hi, keep)
+    }
+    let t = std.f64.max(now - start, 0.0)
+    match r.driver {
+        .Timing { to, ms, easing, delay, .. } => {
+            let at = t - delay
+            if at < 0.0 { return Moment { value: r.from } }
+            // One of no duration ends on the frame it starts, so that the next can start with it.
+            if at >= ms { return Moment { value: to, done: true } }
+            let eased = ease(easing, at / ms)
+            // A curve that overflows is a straight line there.
+            let p = if finite(eased) { eased } else { at / ms }
+            Moment { value: r.from + (to - r.from) * p }
+        }
+        .Spring { to, spring, .. } => {
+            let s = spring.swing(r.from - to, r.velocity, t / 1000.0)
+            if std.f64.abs(s.0) < REST && std.f64.abs(s.1) < REST { return Moment { value: to, done: true } }
+            Moment { value: to + s.0, velocity: s.1 }
+        }
+        .Decay { deceleration, .. } => decayed(r.from, r.velocity, decay_rate(deceleration), t)
+    }
+}
+
+/// A decay between two bounds. Each time it gets to one it goes on from there, at the exact time
+/// that it got there.
+priv fn Running.bounded(mut r: Running, now: f64, k: f64, lo: f64, hi: f64, bounce: f64) -> Moment {
+    // A few bounces may fall within one frame.
+    for _ in 0..16 {
+        let start = r.start ?? now
+        let t = std.f64.max(now - start, 0.0)
+        if r.from < lo || r.from > hi {
+            r.from = hold(r.from, lo, hi)
+            r.velocity = 0.0
+            return Moment { value: r.from, done: true }
+        }
+        let v0 = r.velocity / 1000.0
+        let bound = if v0 > 0.0 { hi } else { lo }
+        // How much of the whole way, `v0 / k`, it takes to get to the bound.
+        let reach = if v0 == 0.0 { 1.0 } else { (bound - r.from) * k / v0 }
+        let hit = if reach < 1.0 { -std.f64.ln(1.0 - std.f64.max(reach, 0.0)) / k } else { std.f64.INFINITY }
+        if hit > t {
+            let m = decayed(r.from, r.velocity, k, t)
+            return Moment { value: hold(m.value, lo, hi), ..m }
+        }
+        let speed = -v0 * std.f64.exp(-k * hit) * bounce
+        r.from = bound
+        if std.f64.abs(speed) < REST_SPEED {
+            r.velocity = 0.0
+            return Moment { value: bound, done: true }
+        }
+        r.velocity = speed * 1000.0
+        r.start = .Some(start + hit)
+    }
+    Moment { value: r.from, done: true }
+}
+
+/// What is lost of the velocity each millisecond.
+priv fn decay_rate(deceleration: f64) -> f64 { 1.0 - hold(deceleration, 0.0, 0.999999) }
+
+priv fn decayed(from: f64, velocity: f64, k: f64, t: f64) -> Moment {
+    let v0 = velocity / 1000.0
+    let left = std.f64.exp(-k * t)
+    let speed = v0 * left
+    Moment { value: from + v0 / k * (1.0 - left), velocity: speed * 1000.0, done: std.f64.abs(speed) < REST_SPEED }
+}
+
+/// The highest frame rate it needs in Hz. `.None` is the highest that the screen has.
+pub fn Driver.frame_rate(d: Driver) -> Option<f64> {
+    match d {
+        .Timing { frame_rate, .. } => rate(frame_rate)
+        .Spring { frame_rate, .. } => rate(frame_rate)
+        .Decay { frame_rate, .. } => rate(frame_rate)
+    }
+}
+
+/// The same without moving: at its target at once. A decay stays as it is.
+pub fn Driver.reduced(d: Driver) -> Driver {
+    match d {
+        .Timing { to, frame_rate, .. } => .Timing { to, ms: 0.0, easing: .Linear, frame_rate }
+        .Spring { to, frame_rate, .. } => .Timing { to, ms: 0.0, easing: .Linear, frame_rate }
+        .Decay { .. } => d.clone()
+    }
+}
+
+priv fn rate(hz: Option<f64>) -> Option<f64> { if hz is .Some(x) && finite(x) && x > 0.0 { hz } else { .None } }
+
+/// The higher of two rates, `.None` being the highest of all.
+pub fn highest_frame_rate(a: Option<f64>, b: Option<f64>) -> Option<f64> { .Some(std.f64.max(a?, b?)) }
+
+/// Whether a value follows the driver to the letter. Otherwise what cannot be is replaced when it
+/// starts: a target that is not a finite number is where the value is, a duration without end and
+/// a spring that cannot move are over at once, negative damping is none, an easing that is not
+/// finite is linear, and velocities, delays, decelerations and bounces that are not are 0.
+pub fn Driver.is_valid(d: Driver) -> bool {
+    match d {
+        .Timing { to, ms, easing, delay, .. } => finite(to) && !endless(ms) && easing.is_finite() && !std.f64.is_nan(delay)
+        .Spring { to, spring, velocity, .. } => finite(to) && moves(spring) && spring.damping >= 0.0 && finite(velocity ?? 0.0)
+        .Decay { velocity, deceleration, bounds, bounce, .. } => {
+            finite(velocity ?? 0.0) && !std.f64.is_nan(deceleration) && !std.f64.is_nan(bounce) && holds(bounds ?? (0.0, 0.0))
+        }
+    }
+}
+
+priv fn endless(ms: f64) -> bool { std.f64.is_nan(ms) || ms == std.f64.INFINITY }
+priv fn finite_or(x: f64, other: f64) -> f64 { if finite(x) { x } else { other } }
+priv fn number_or(x: f64, other: f64) -> f64 { if std.f64.is_nan(x) { other } else { x } }
+priv fn moves(s: Spring) -> bool { finite(s.stiffness) && s.stiffness > 0.0 && finite(s.mass) && s.mass > 0.0 && finite(s.damping) }
+
+/// Whether bounds leave a finite place. One that is not a number is the same as the other.
+priv fn holds(b: (f64, f64)) -> bool {
+    let lo = std.f64.min(b.0, b.1)
+    !std.f64.is_nan(lo) && !(std.f64.is_infinite(lo) && lo == std.f64.max(b.0, b.1))
+}
+
+priv fn sanitized(d: Driver, from: f64) -> Driver {
+    match d {
+        .Timing { to, ms, easing, delay, frame_rate } => .Timing {
+            to: finite_or(to, from)
+            ms: if endless(ms) { 0.0 } else { ms }
+            easing: if easing.is_finite() { easing.clone() } else { .Linear }
+            // One of positive infinity waits.
+            delay: number_or(delay, 0.0)
+            frame_rate
+        }
+        .Spring { to, spring, velocity, frame_rate } => {
+            if !moves(spring) { return .Timing { to: finite_or(to, from), ms: 0.0, easing: .Linear, frame_rate } }
+            let v: Option<f64> = if velocity is .Some(x) { .Some(finite_or(x, 0.0)) } else { .None }
+            .Spring { to: finite_or(to, from), spring: Spring { damping: std.f64.max(spring.damping, 0.0), ..spring }, velocity: v, frame_rate }
+        }
+        .Decay { velocity, deceleration, bounds, bounce, frame_rate } => {
+            let v: Option<f64> = if velocity is .Some(x) { .Some(finite_or(x, 0.0)) } else { .None }
+            let kept: Option<(f64, f64)> = if bounds is .Some(b) && holds(b) { bounds } else { .None }
+            .Decay { velocity: v, deceleration: number_or(deceleration, 0.0), bounds: kept, bounce: number_or(bounce, 0.0), frame_rate }
+        }
+    }
+}
+
+/// Where `driver` takes a value from `from`, every `every` ms from its start until it ends, at
+/// most `most` times: the very values that an animation shows. For a graph of the motion.
+pub fn sample_driver(driver: Driver, from: f64, every: f64, most: u64) -> Vec<f64> {
+    let r = running(driver, from, 0.0).starting_at(0.0)
+    let gap = std.f64.max(every, 0.1)
+    let out: Vec<f64> = []
+    for i in 0..most {
+        let m = r.step(i.to_f64() * gap)
+        out.push(m.value)
+        if m.done { break }
+    }
+    move out
+}

@@ -21,7 +21,10 @@ enum {
     BN_OP_WANTS, BN_OP_ACCESS, BN_OP_EXTENT,
     BN_OP_FOCUS = 20, BN_OP_BLUR, BN_OP_REVEAL, BN_OP_SCROLL_TO, BN_OP_SELECT, BN_OP_TITLE,
     BN_OP_COPY, BN_OP_OPEN_URL, BN_OP_RESIZE, BN_OP_MINIMIZE, BN_OP_MAXIMIZE, BN_OP_FULLSCREEN,
-    BN_OP_PASTE, BN_OP_TYPE_AT
+    BN_OP_PASTE, BN_OP_TYPE_AT,
+    /* The last selection, which X11 and Wayland keep beside the clipboard: only sent to BN_OS_LINUX. */
+    BN_OP_COPY_SELECTED, BN_OP_PASTE_SELECTED,
+    BN_OP_RESTORE /* neither minimized nor maximized nor full screen */
 };
 enum {
     BN_WANTS_PRESS = 1, BN_WANTS_HOVER = 2, BN_WANTS_ACTIVE = 4, BN_WANTS_FOCUS = 8, BN_WANTS_KEYS = 16,
@@ -33,6 +36,12 @@ enum {
     BN_WANTS_SELECT = 0x80000, BN_WANTS_LOAD = 0x100000, BN_WANTS_TEXT = 0x200000,
     BN_WANTS_ESCAPE = 0x400000 /* for the core alone */
 };
+/* A press on such a node sizes the window by this edge, or by the corner between two of them. */
+#define BN_RESIZE_TOP 0x10000000u
+#define BN_RESIZE_RIGHT 0x20000000u
+#define BN_RESIZE_BOTTOM 0x40000000u
+#define BN_RESIZE_LEFT 0x80000000u
+#define BN_RESIZE_ANY 0xf0000000u
 enum { BN_SHIFT = 1, BN_CTRL = 2, BN_ALT = 4, BN_SUPER = 8 };
 enum {
     BN_ROLE_NONE, BN_ROLE_BUTTON, BN_ROLE_LINK, BN_ROLE_CHECKBOX, BN_ROLE_SWITCH, BN_ROLE_RADIO,
@@ -350,7 +359,7 @@ enum { BN_PROBE_COMPOSE = 100 };
  * system draws no title bar. With BN_ENV_CORE_KEYS the host sends every Tab as a key and moves neither
  * the focus nor what scrolls by itself: the core does. */
 enum { BN_ENV_DARK = 1, BN_ENV_LESS_MOTION = 2, BN_ENV_CONTRAST = 4, BN_ENV_RTL = 8, BN_ENV_ACTIVE = 16, BN_ENV_TOUCH = 32, BN_ENV_APPLE = 64, BN_ENV_CORE_KEYS = 128,
-    BN_ENV_MAXIMIZED = 256, BN_ENV_FULLSCREEN = 512, BN_ENV_BARE = 1024 };
+    BN_ENV_MAXIMIZED = 256, BN_ENV_FULLSCREEN = 512, BN_ENV_BARE = 1024, BN_ENV_MINIMIZED = 2048 };
 enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_WEB, BN_OS_TERMINAL };
 #define BN_EVENT_HEAD (1 + 8 + 8 * 5 + 4 * 3)
 

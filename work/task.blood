@@ -3,14 +3,14 @@ namespace work
 
 /// What a piece of work says to the app while it goes on, and what it hears.
 pub struct Task<Msg> {
-    priv mail: std.sync.Shared<std.sync.Mutex<Vec<Mail<Msg>>>>
+    priv box: std.sync.Shared<Mailbox>
     priv who: Who
     priv line: std.sync.Shared<Line>
-    priv ring: fn() -> ()
-    /// Whether another thread takes the messages meanwhile.
-    priv waits: bool
-    /// How many programs the work of this app runs.
-    priv running: std.sync.Shared<std.sync.Atomic<u32>>
+    /// Whether another thread takes the messages meanwhile. Otherwise they are kept here till the end.
+    priv apart: bool
+    priv kept: Vec<Msg> = []
+    /// Whether the last of these came from `latest`.
+    priv kept_latest: bool = false
 }
 
 /// What `Task.heard` got.
@@ -28,57 +28,75 @@ pub enum Heard {
 ///
 /// `false` once the work is over: it was cancelled, replaced, or its time is up. Nobody hears it then,
 /// so it had better return.
-pub fn Task.tell<Msg: Portable>(mut t: Task<Msg>, move msg: Msg) -> bool {
-    if t.waits {
+pub fn Task.tell<Msg: Portable + Storable>(mut t: Task<Msg>, move msg: Msg) -> bool {
+    if t.apart {
         let free = t.line.with { l => try { let _ = l.room.recv()?; true } catch { std.sync.ChannelClosed {} => false } }
-        if !free { return false }
+        if !free { return !t.is_over() }
     }
-    let rings = put(t, .Said, move msg)
-    if rings { (t.ring)() }
+    t.say(.Said, move msg)
     !t.is_over()
 }
 
 /// Tells the app how far the work is. Of these messages it gets only the newest, so it can be sent as
 /// often as you like. `false` once the work is over.
-pub fn Task.latest<Msg: Portable>(mut t: Task<Msg>, move msg: Msg) -> bool {
-    let rings = put(t, .Latest, move msg)
-    if rings { (t.ring)() }
+pub fn Task.latest<Msg: Portable + Storable>(mut t: Task<Msg>, move msg: Msg) -> bool {
+    t.say(.Latest, move msg)
     !t.is_over()
 }
 
 /// Whether the work was cancelled, replaced, or its time is up. Long loops look at it now and then.
-pub fn Task.is_over<Msg: Portable>(t: Task<Msg>) -> bool { t.line.with { l => l.stop.is_cancelled() } }
+pub fn Task.is_over<Msg>(t: Task<Msg>) -> bool { has_ended(t.line) }
 
-/// Waits so many milliseconds. `false` as soon as the work is over.
-pub fn Task.wait<Msg: Portable>(t: Task<Msg>, ms: f64) -> bool {
-    let never = std.sync.WaitFlag.new()
-    let _ = never.wait_cancel(.Some(nanos(ms)))
-    never.close()
+/// Waits so many milliseconds. `false` as soon as the work is over. In a browser it does not wait.
+pub fn Task.wait<Msg>(t: Task<Msg>, ms: f64) -> bool {
+    if t.apart { t.line.with { l => let _ = l.stop.recv_timeout(nanos(ms)) } }
     !t.is_over()
 }
 
 /// The next that the app hands to this work with `send`. Waits up to `ms` milliseconds for it, or
-/// without end if that is negative.
-pub fn Task.heard<Msg: Portable>(t: Task<Msg>, ms: f64 = -1.0) -> Heard {
+/// without end if that is negative. In a browser it does not wait.
+pub fn Task.heard<Msg>(t: Task<Msg>, ms: f64 = -1.0) -> Heard {
     t.line.with { l =>
+        if !t.apart || ms == 0.0 {
+            return match l.input.try_recv() { .Ok(bytes) => .Bytes(bytes.clone()), .Err(.Empty) => .Nothing, .Err(.Closed) => .End }
+        }
         if ms < 0.0 {
             return try { Heard.Bytes(l.input.recv()?) } catch { std.sync.ChannelClosed {} => .End }
         }
-        match l.input.recv_timeout(nanos(ms)) { .Ok(bytes) => .Bytes(bytes), .Err(.Timeout) => .Nothing, .Err(.Closed) => .End }
+        match l.input.recv_timeout(nanos(ms)) { .Ok(bytes) => .Bytes(bytes.clone()), .Err(.Timeout) => .Nothing, .Err(.Closed) => .End }
     }
 }
 
 priv fn nanos(ms: f64) -> u64 { if ms > 0.0 { (std.f64.min(ms, 1.0e12) * 1.0e6).to_u64() } else { 0 } }
 
-/// Puts a message under way. Whether the app has to be woken: it takes all that waits once it is awake.
-priv fn put<Msg: Portable>(t: Task<Msg>, kind: Kind, move msg: Msg) -> bool {
-    let over = t.is_over()
-    t.mail.with_mutex { mut mail =>
-        // Asked again under the lock: whoever ends the work clears its mail after that.
-        if over || t.is_over() { return false }
-        let first = mail.is_empty()
-        if kind != .Said { mail.retain { m => m.kind != .Latest || m.who.ticket != t.who.ticket } }
-        mail.push(Mail { who: t.who.clone(), kind, msg: move msg })
-        first
-    }
+priv fn Task.say<Msg: Portable + Storable>(mut t: Task<Msg>, kind: Kind, move msg: Msg) {
+    if t.seal(kind, move msg) is .Some(post) { for p in t.put(kind, post) { let _ = p.open<Msg>() } }
 }
+
+/// The message in a letter, along with all that was kept for the end. `.None` if it is kept as well.
+fn Task.seal<Msg: Portable + Storable>(mut t: Task<Msg>, kind: Kind, move msg: Msg) -> Option<native.Post> {
+    let all: Vec<Msg> = []
+    if !t.apart {
+        if t.kept_latest && kind != .Said { t.kept.truncate(t.kept.len() - 1) }
+        t.kept.push(move msg)
+        t.kept_latest = kind == .Latest
+        if kind != .Last { return .None }
+        all = std.mem.replace(mut t.kept, [])
+    } else {
+        all.push(move msg)
+    }
+    while true {
+        match native.letters(move all) {
+            .Ok(p) => return .Some(p)
+            .Err(back) => {
+                // So many letters wait in the whole program that there is no room for another.
+                if !t.wait(1.0) { return .None }
+                all = move back
+            }
+        }
+    }
+    .None
+}
+
+/// Puts a letter under way and wakes the app. Returns the letters that nobody gets now.
+fn Task.put<Msg>(t: Task<Msg>, kind: Kind, post: native.Post) -> Vec<native.Post> { t.box.with { b => b.add(t.who, kind, post, t.line) } }

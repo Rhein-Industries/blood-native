@@ -1,0 +1,228 @@
+/// Runs real programs: `sh` and what comes with it.
+namespace work
+
+/// What the tests have done: a script for `run`, or one for `talk`.
+priv enum P {
+    Run { script: str, input: str, limit: f64, most: ByteSize }
+    Talk { script: str, limit: f64 }
+    Start(Program)
+}
+
+priv enum Q {
+    Ran(Result<Ran, Failure>)
+    Pid(u32)
+    Out(str)
+    Err(str)
+    Ended(Result<End, Failure>)
+}
+
+priv fn sh(script: str) -> Program { Program { name: "sh", args: ["-c", script.clone()] } }
+
+priv fn do_p(move p: P, mut t: Task<Q>) -> Q needs { std.sys.Process } {
+    match move p {
+        .Run { script, input, limit, most } => .Ran(try run(Program { input: std.slice.to_vec(input), ..sh(script) }, t, limit, most))
+        .Start(program) => .Ran(try run(program, t))
+        .Talk { script, limit } => .Ended(try talk(sh(script), mut t, limit) { mut t, move said =>
+            let _ = t.tell(match move said { .Started(pid) => Q.Pid(pid), .Out(line) => Q.Out(line), .Err(line) => Q.Err(line) })
+        })
+    }
+}
+
+priv struct Bench { desk: Desk }
+
+priv fn Bench.on(b: Bench, f: (mut native.Cx<Q>) -> ()) {
+    let cx: native.Cx<Q> = native.Cx.new(native.Env {})
+    f(mut cx)
+    for c in cx.commands { if c is .Post(p) { b.desk.heed(p.bytes, clock_ms()) } }
+}
+
+priv fn Bench.hear(b: Bench, ms: f64 = 10000.0) -> Option<Q> needs { std.sys.Clock } {
+    let until = clock_ms() + ms
+    while clock_ms() < until {
+        if b.desk.next(clock_ms()) is .Some(p) {
+            let all = p.open<Q>()
+            return try { Option.Some(all.pop()?) } catch { std.NotFound {} => .None }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+/// What `run` does with a script, written down.
+priv fn Bench.ran(b: Bench, script: str, input: str = "", limit: f64 = 10000.0, most: ByteSize = MOST_OUTPUT) -> str needs { std.sys.Clock } {
+    b.on { mut cx => start(mut cx, "p", P.Run { script: script.clone(), input: input.clone(), limit, most }) }
+    match b.hear() {
+        .Some(.Ran(.Ok(r))) => "${r.end}|${r.text()}|${r.errors()}"
+        .Some(.Ran(.Err(e))) => "$e"
+        _ => "nothing"
+    }
+}
+
+/// All that `talk` says until its end.
+priv fn Bench.told(b: Bench) -> Vec<str> needs { std.sys.Clock } {
+    let all: Vec<str> = []
+    while b.hear() is .Some(q) {
+        match move q {
+            .Pid(n) => if n > 0 { all.push("pid") }
+            .Out(line) => all.push("out $line")
+            .Err(line) => all.push("err $line")
+            .Ended(.Ok(end)) => {
+                all.push("$end")
+                break
+            }
+            .Ended(.Err(e)) => {
+                all.push("$e")
+                break
+            }
+            .Ran(_) => break
+        }
+    }
+    all
+}
+
+/// What the loop of a platform does beside the app.
+priv fn engage(b: Bench) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
+    scope {
+        let bells = fork { b.desk.toll(|| -> () {}) }
+        let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        while !b.desk.orders.is_closed() {
+            let hand = fork { b.desk.serve<P, Q>(do_p) }
+            hands.push_linear(move hand)
+            b.desk.begin()
+            while !b.desk.orders.is_closed() && !b.desk.wants_hand() {
+                b.desk.sweep<P, Q>()
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        for h in move hands { std.tasks.Task.join_ok(move h) }
+        std.tasks.Task.join_ok(move bells)
+    }
+}
+
+priv fn with_bench(body: (Bench) -> ()) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let b = Bench { desk: Desk.new(variables()) }
+    scope {
+        let hands = fork { engage(b) }
+        body(b)
+        b.desk.end()
+        std.tasks.Task.join_ok(move hands)
+    }
+    let Bench { desk } = move b
+    desk.close<P, Q>()
+}
+
+test "a program brings back its output and how it ended" {
+    let got: Vec<str> = []
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_bench { b =>
+            got.push(b.ran("echo out; echo err >&2; exit 3"))
+            got.push(b.ran("cat; printf x >&2", "a b\n"))
+            got.push(b.ran("kill -9 $$$$"))
+            got.push(b.ran("sleep 30", "", 60.0))
+            got.push(b.ran("yes", "", 10000.0, kib(64)))
+            b.on { mut cx => start(mut cx, "p", P.Start(Program { name: "no-such-program" })) }
+            got.push(match b.hear() { .Some(.Ran(.Err(e))) => "$e", _ => "?" })
+        }
+    }
+    assert got == [
+        "exit code 3|out\n|err\n", "exit code 0|a b\n|x", "SIGKILL||", "sh: Took too long", "sh: Larger than 64 KiB",
+        "no-such-program: No such file or directory",
+    ]
+}
+
+test "arguments, folder and variables arrive as they are" {
+    let got: Vec<str> = []
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_bench { b =>
+            let p = Program {
+                name: "sh", args: ["-c", "printf '%s|' \"$$1\" \"$$COLOR\" \"$$(pwd)\" \"$${PATH:+path}\"", "x", "a 'b' $$c"],
+                folder: "/usr", env: [("COLOR", "light red")],
+            }
+            b.on { mut cx => start(mut cx, "p", P.Start(p.clone())) }
+            got.push(match b.hear() { .Some(.Ran(.Ok(r))) => r.text(), _ => "?" })
+        }
+    }
+    assert got == ["a 'b' $$c|light red|/usr|path|"]
+}
+
+test "a lot of input and output at once does not get stuck" {
+    let got: u64 = 0
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_bench { b =>
+            let input = "0123456789".repeat(300000)
+            b.on { mut cx => start(mut cx, "p", P.Run { script: "tee /dev/stderr", input: input.clone(), limit: 20000.0, most: mib(8) }) }
+            if b.hear(20000.0) is .Some(.Ran(.Ok(r))) { got = r.out.len() + r.err.len() }
+        }
+    }
+    assert got == 6000000
+}
+
+test "lines come as they are written, those of the error output apart" {
+    let all: Vec<str> = []
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_bench { b =>
+            let script = "echo one; printf 'half '; sleep 0.05; echo line; echo bad >&2; while read x; do echo \"got $$x\"; done; printf rest"
+            b.on { mut cx =>
+                start(mut cx, "p", P.Talk { script: script.clone(), limit: 0.0 })
+                send_text(mut cx, "p", "a\nb\r\n")
+                send_text(mut cx, "p", "c\n")
+                end_input(mut cx, "p")
+            }
+            all = b.told()
+        }
+    }
+    assert all.contains("err bad")
+    assert all.filter({ x => x != "err bad" }) == ["pid", "out one", "out half line", "out got a", "out got b", "out got c", "out rest", "exit code 0"]
+}
+
+test "a program ends with its work, and so do those it started" {
+    let left = "?"
+    let end = "?"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_bench { b =>
+            // The inner one does not care about being asked.
+            b.on { mut cx => start(mut cx, "p", P.Talk { script: "sh -c 'trap \"\" TERM; echo $$$$; while :; do sleep 0.05; done' & wait", limit: 0.0 }) }
+            let inner = ""
+            while b.hear() is .Some(q) { if q is .Out(line) { inner = line.clone(); break } }
+            b.on { mut cx => cancel(mut cx, "p") }
+            let until = clock_ms() + 5000.0
+            while b.desk.busy() > 0 && clock_ms() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+            left = b.ran("kill -0 $inner 2>/dev/null && ps -o stat= -p $inner | grep -v Z || echo gone")
+            b.on { mut cx => start(mut cx, "p", P.Talk { script: "sleep 30", limit: 50.0 }) }
+            let _ = b.hear()
+            if b.hear() is .Some(.Ended(.Err(e))) { end = "$e" }
+        }
+    }
+    assert left == "exit code 0|gone\n|"
+    assert end == "sh: Took too long"
+}
+
+test "only so many programs run at once" {
+    let ran: u64 = 0
+    let refused: u64 = 0
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_bench { b =>
+            b.on { mut cx => for _ in 0..40 { start(mut cx, "", P.Run { script: "sleep 0.5", input: "", limit: 0.0, most: kib(1) }) } }
+            for _ in 0..40 {
+                match b.hear() {
+                    .Some(.Ran(.Ok(_))) => ran += 1
+                    .Some(.Ran(.Err(e))) => if e.why == .TooMany(32) { refused += 1 }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert ran == 32 && refused == 8
+}
+
+test "a signal has a name and lines may be long" {
+    assert signal_name(15) == "SIGTERM" && signal_name(64) == "signal 64"
+    let l = Lines { b: std.bytes.Bytes.new() }
+    l.b.push_str("a\n\nb\rc\r\n")
+    let got = [l.line(false), l.line(false), l.line(false), l.line(false)]
+    assert got == [.Some("a"), .Some(""), .Some("b\rc"), .None]
+    l.b.push_str("x".repeat(LONGEST_LINE + 3))
+    let long = l.line(false) ?? ""
+    let rest = [l.line(false), l.line(true), l.line(true)]
+    assert long.len() == LONGEST_LINE && rest == [.None, .Some("xxx"), .None]
+}

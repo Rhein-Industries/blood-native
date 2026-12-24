@@ -680,6 +680,11 @@ static void links_by_key(void) {
     click_at(20, 95);
     said(ANY);
     same("so is one when the user clicks elsewhere", link_at(), "none");
+    begin(); op(BN_OP_FOCUS, 2); end();
+    tab_to(FALSE, 5);
+    click_at(200, 160);
+    said(ANY);
+    same("also where there is nothing", link_at(), "none");
     /* The app has a use for Tab: it answers, but moves the focus nowhere. */
     begin(); op(BN_OP_FOCUS, 2); end();
     said(ANY);

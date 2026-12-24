@@ -565,6 +565,7 @@ BOOL bn_dismiss(BnView *hit) {
 
 void bn_by_pointer(void) {
     by_key = by_tab = FALSE;
+    leave_link();
     show_focus(FALSE);
 }
 

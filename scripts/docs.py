@@ -147,9 +147,9 @@ def sample_package(page, known):
             todo = sorted(used)
             seen = set(todo)
             while todo:
-                home = known[todo.pop()]
-                if not any(re.fullmatch(m.replace("*", "[^/]+"), home) for m in given): problem(page, line, f"{home} is needed, and no member")
-                for d in re.findall(r'Dep \{ name: "([^"]+)"[^}]*\}', (ROOT / home / "package.blood").read_text()):
+                folder = known[todo.pop()]
+                if not any(re.fullmatch(m.replace("*", "[^/]+"), folder) for m in given): problem(page, line, f"{folder} is needed, and no member")
+                for d in re.findall(r'Dep \{ name: "([^"]+)"[^}]*\}', (ROOT / folder / "package.blood").read_text()):
                     if d in known and d not in seen:
                         seen.add(d)
                         todo.append(d)

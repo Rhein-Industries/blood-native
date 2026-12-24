@@ -3,7 +3,7 @@
 You need the Blood compiler and a C compiler, and on Linux the headers of GTK 4. The library itself comes with each
 app as a Git submodule ([Your first app](first-app.md)), so there is nothing to install for it.
 
-Apps open a window on Linux today. The other systems are in the works: see
+Apps are known to work on Linux. The host for macOS is new and untried, and other systems are in the works: see
 [what works where](../README.md#what-works-where).
 
 ## Linux
@@ -46,9 +46,10 @@ macOS 15 or newer on Apple Silicon, with the Command Line Tools:
 xcode-select --install
 ```
 
-Install Blood with the same script as on Linux. You can then check and test everything that needs no window. An app
-does not link yet: `desktop/host/appkit.m` in the repository still speaks an older protocol, and a new host is on
-its way.
+Install Blood with the same script as on Linux. Then run `scripts/first-mac.sh` in a checkout of the library. It builds the
+host for AppKit, runs all checks and lists what to look at by hand. Nobody has done this on a real Mac yet: so far
+the host has only run on Linux, against a stand-in for AppKit. Please
+[tell us](https://github.com/Rhein-Industries/blood-native/issues/new/choose) what you find.
 
 ## Windows
 

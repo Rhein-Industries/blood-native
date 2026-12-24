@@ -6,7 +6,7 @@ input. You describe the window for a state; the library changes only the native 
 It is a port of [Native Shell](https://github.com/longbridge/nsh), a UI framework for Rust and TypeScript.
 
 > [!WARNING]
-> **This is a beta, and it runs on Linux only.** Names and behavior still change without notice. Blood itself is an early
+> **This is a beta, and only Linux is known to work.** Names and behavior still change without notice. Blood itself is an early
 > pre-release. Do not ship anything with it that people rely on.
 
 ![The gallery's page for data tables, in the dark appearance](docs/gallery-linux.png)
@@ -84,7 +84,7 @@ to a tested app.
 | Platform | State on this branch |
 |---|---|
 | **Linux**, GTK 4 | Works. All tests, the checks on real widgets, and use with mouse, keyboard and a screen reader's interface run on Ubuntu 24.04 with GTK 4.14 under X11. Nobody has tried it on real hardware or on Wayland yet. |
-| **macOS**, AppKit | Does not run. The host in `desktop/host/appkit.m` speaks an older protocol. The Blood half compiles for it. |
+| **macOS**, AppKit | Written, but never run on a Mac. Its checks pass on Linux against GNUstep, an open-source stand-in for AppKit. If you have a Mac, `scripts/first-mac.sh` tries everything and says what to look at. |
 | **Windows** | No host yet. The Blood half compiles for it. |
 | **Web, terminal, Android, iOS** | Nothing in this branch. |
 

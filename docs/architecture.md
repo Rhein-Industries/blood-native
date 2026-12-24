@@ -11,7 +11,7 @@ base            components, made of nodes
 work            jobs on other threads, files, programs
 native          the tree, events, keys, layout, the comparison    pure Blood, no platform code
 desktop         runs an app in a window
-host            real views: GTK 4 on Linux                        C, behind one small interface
+host            real views: GTK 4, AppKit                         C, behind one small interface
 ```
 
 Around them, `packages/` holds about forty packages. Most are models: plain structs with functions, such as a list

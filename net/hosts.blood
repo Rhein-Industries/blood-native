@@ -6,8 +6,9 @@ namespace net
 ///
 ///     provide { …, net.Live, net.Only(net.Hosts { hosts: ["api.example.com", "*.cdn.example.com"] }) } { … }
 ///
-/// Each redirect is checked again, so a host on the list cannot send the app to one that is not. An app
-/// inside another one may get a second `net.Only` around the first: then both have to allow it.
+/// Each redirect is checked again, so a host on the list cannot send the app to one that is not. Nor does a
+/// proxy that the app names itself (`Proxy.At`) help: it has to be listed as well. An app inside another
+/// one may get a second `net.Only` around the first: then both have to allow it.
 pub struct Hosts {
     /// These with any method and path. `api.example.com` is one host, `*.example.com` stands for all below
     /// `example.com` but not for itself, and `*` for every host.
@@ -36,7 +37,7 @@ pub struct Rule {
 /// Whether the app may send a request with this method to `url`. For a WebSocket the method is `GET`. An
 /// address that no request could go to is not allowed; one that starts with `data:` reaches nobody and is.
 pub fn Hosts.allows(h: Hosts, method: str, url: str) -> bool {
-    if url.len() > 5 && std.text.eq_ignore_ascii_case(url[0..5], "data:") { return true }
+    if is_data_url(url) { return true }
     let u = web_address(url) catch { Failure { .. } => return false }
     for host in h.hosts { if is_host(host, u.host) { return true } }
     for r in h.rules { if r.allows(method, u) { return true } }
@@ -64,15 +65,19 @@ priv fn tidy_socket(entry: str) -> str {
 
 /// Whether `pattern` of a list means `host`, which is in small letters.
 priv fn is_host(pattern: str, host: str) -> bool {
-    let p = std.text.lower(pattern.trim())
+    let p = without_dot(std.text.lower(pattern.trim()))
     if p == "*" { return true }
+    // `a.org.` is the full name of `a.org`.
+    let name = without_dot(host)
     if !is_ascii(p) { p = plain_host(p) }
     if p.starts_with("*.") {
         let end = p[1..p.len()].clone()
-        return host.len() > end.len() && end.len() > 1 && host.ends_with(end)
+        return name.len() > end.len() && end.len() > 1 && name.ends_with(end)
     }
-    p != "" && p == host
+    p != "" && p == name
 }
+
+priv fn without_dot(s: str) -> str { if s.ends_with(".") { s[0..s.len() - 1].clone() } else { s.clone() } }
 
 /// The form that a host with other letters is sent in: `xn--…`. As it was if it can have none.
 priv fn plain_host(p: str) -> str {
@@ -137,19 +142,36 @@ fn port_of(u: std.url.Url) -> u16 {
 /// Lets only those calls through that `hosts` allows. The others fail with `.NotAllowed`.
 pub layer Only(move hosts: Hosts): Net needs { Net } {
     fn begin(call: Call) -> u64 fails { Failure } {
-        check_call(hosts, call)?
-        Net.begin(call)?
+        let url = check_call(hosts, call)?
+        // Not every parser reads an odd address the same way. The network gets the one that was checked.
+        if url == call.url { Net.begin(call)? } else { Net.begin(Call { url, ..call.clone() })? }
     }
     ..
 }
 
-priv fn check_call(hosts: Hosts, call: Call) fails { Failure } {
+/// Whether the app may go through this proxy. It gets all that is sent, so it has to be on the list itself,
+/// as a host or a socket. One of the system is the user's affair.
+priv fn Hosts.allows_proxy(h: Hosts, proxy: str) -> bool {
+    if proxy.is_empty() { return true }
+    // Windows takes several in one text, and not every parser agrees about a backslash.
+    if std.text.find_byte_from(proxy, 0, { c => c <= ' ' || c == ';' || c == '\\' }).is_some() { return false }
+    let from = if proxy.contains("://") { (proxy.find("://") ?? 0) + 3 } else { 0 }
+    let rest = proxy[from..proxy.find_from("/", from) ?? proxy.len()].clone()
+    let u = web_address("http://$rest/") catch { Failure { .. } => return false }
+    for host in h.hosts { if is_host(host, u.host) { return true } }
+    h.allows_socket(u.host, if u.port is .Some(p) { p } else if rest.ends_with(":80") { 80 } else { 1080 })
+}
+
+/// Fails if the app may not make this call. Returns the address that was checked, in its normal form.
+priv fn check_call(hosts: Hosts, call: Call) -> str fails { Failure } {
+    if call.proxy is .At(p) && !hosts.allows_proxy(p) { fail Failure { of: host_of(call.url), why: hosts.refusal("the proxy ${p[(p.rfind("@") ?? std.u64.MAX).wrapping_add(1)..p.len()]}") } }
+    let u = web_address(call.url)?
     if call.kind != .Connection {
         if !hosts.allows(call.method, call.url) { fail Failure { of: host_of(call.url), why: hosts.refusal(call.url) } }
-        return
+        return bare(u)
     }
-    let u = web_address(call.url)?
     if !hosts.allows_socket(u.host, port_of(u)) { fail Failure { of: u.host.clone(), why: hosts.refusal("${u.host}:${port_of(u)}") } }
+    "${u.scheme}://${u.host}:${port_of(u)}/"
 }
 
 priv fn Hosts.refusal(h: Hosts, what: str) -> Why { if h.mistake() is .Some(words) { .Wrong(words.clone()) } else { .NotAllowed(what.clone()) } }

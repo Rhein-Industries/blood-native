@@ -79,7 +79,7 @@ pub fn ask(question: str, mut t: work.Task<Msg>) -> Msg needs { net.Net } {
 ```
 
 If the app is slow, `tell` waits, and then the server waits as well: at most 1 MiB is kept. With HTTP/2 libcurl may
-hold about 15 MiB more. `false` from the function ends the request. If the status is an error, the function is not
+hold about 15 MiB more, and an answer that was packed very tightly can take more once unpacked. `false` from the function ends the request. If the status is an error, the function is not
 called, and the answer has the body.
 
 `save` writes an answer into a file, which appears when all of it is there.
@@ -101,8 +101,8 @@ The same way you set `redirects`, `cookies`, `proxy` and `most`, the size that a
 
 ## WebSocket
 
-`net.talk` holds a connection until one side closes it, or fails if it breaks off. The app speaks with `net.say` and `net.hang_up`, by the name of the
-work:
+`net.talk` holds a connection until one side closes it, or fails if it breaks off. The app speaks with `net.say` and
+`net.hang_up`, by the name of the work. After `hang_up` it hears no more messages, only the end:
 
 <!-- blood: new room -->
 ```blood
@@ -148,7 +148,8 @@ provide { std.sys.Host, net.Live, net.Only(move mine) } { run_app() }
 ```
 
 `Hosts.rules` allows only some methods or paths of a host. An entry that cannot be a host, such as `https://a.example`, is
-named in the failure. TCP connections have a list of their own, `Hosts.sockets`.
+named in the failure. A proxy that the app names with `net.Proxy.At` has to be listed, too; one of the system does not.
+TCP connections have a list of their own, `Hosts.sockets`.
 
 ## Tests
 
@@ -170,7 +171,7 @@ With `work.answers` it also stands behind the jobs of an app that `rig` drives: 
 
 | Platform | State |
 |---|---|
-| Linux | Works and is tested. It opens `libcurl.so.4` (7.68 or newer) when the first request begins. IPv6 was not tried yet, as the machines that test have none. |
+| Linux | Works and is tested. It opens `libcurl.so.4` (7.68 or newer) when the first request begins. Before 7.80 the limits for connecting and for the first answer count together, and before 7.87 stopping can wait for a name that is being looked up. IPv6 was not tried yet, as the machines that test have none. |
 | Windows | The host in C passes its checks under Wine. It has not run on Windows. TCP goes without TLS and without a proxy. |
 | macOS | Uses libcurl as on Linux. It has never run there. |
 | Others | Not yet |

@@ -136,7 +136,7 @@ priv fn greet(id: u64, call: Call, u: std.url.Url, mut r: FrameReader, limit: f6
             .Head { status, headers } => {
                 if raw { fail Why.Protocol("a head within a connection") }
                 if status != 101 { fail Why.Status(status) }
-                return ((find_header(headers, "sec-websocket-protocol") ?? "").trim(), false)
+                return (chosen_protocol(headers, call.protocols)?, false)
             }
             .Data(more) => {
                 bytes.append_move(more.clone())
@@ -159,9 +159,13 @@ priv fn greet(id: u64, call: Call, u: std.url.Url, mut r: FrameReader, limit: f6
 /// server are answered meanwhile. Fails with `.Dropped` if the connection ends without a close. After
 /// that, or after the close, there is `.Nothing` more.
 pub fn Socket.next(mut s: Socket, ms: f64 = -1.0) -> Got needs { Net } fails { Failure } {
-    let until = now_ms() + ms
+    let until = if ms < 0.0 { std.f64.INFINITY } else { now_ms() + ms }
+    // Whether it has looked once. Then a server that never stops, with pings or with parts of a message,
+    // cannot hold it beyond its time.
+    let looked = false
     while true {
         if s.over { return .Nothing }
+        if std.tasks.scope_cancelled() { fail s.failed(.Cancelled) }
         if s.raw {
             let f = try s.reader.next()
             match f {
@@ -170,6 +174,7 @@ pub fn Socket.next(mut s: Socket, ms: f64 = -1.0) -> Got needs { Net } fails { F
                 .Ok(.Some(.Ping(bytes))) => {
                     // A server that asks and asks but reads nothing does not fill the memory.
                     if Net.write(s.id, [], .Bytes) < MOST_WAITING { let _ = Net.write(s.id, frame(PONG, bytes, Net.random(4)), .Bytes) }
+                    if now_ms() >= until { return .Nothing }
                     continue
                 }
                 .Ok(.Some(.Close(c))) => {
@@ -185,12 +190,10 @@ pub fn Socket.next(mut s: Socket, ms: f64 = -1.0) -> Got needs { Net } fails { F
                 }
             }
         }
-        let left = if ms < 0.0 { -1.0 } else { std.f64.max(until - now_ms(), 0.0) }
-        match (move Net.next(s.id, left)) {
-            .Nothing => {
-                if std.tasks.scope_cancelled() { fail s.failed(.Cancelled) }
-                if ms >= 0.0 && now_ms() >= until { return .Nothing }
-            }
+        if looked && now_ms() >= until { return .Nothing }
+        looked = true
+        match (move Net.next(s.id, if ms < 0.0 { -1.0 } else { std.f64.max(until - now_ms(), 0.0) })) {
+            .Nothing => ()
             .Data(bytes) => s.reader.push(bytes)
             .Text(text) => return if text.len() > s.most { s.too_large()? } else { .Text(text.clone()) }
             .Binary(bytes) => return if bytes.len() > s.most { s.too_large()? } else { .Binary(bytes.clone()) }
@@ -317,8 +320,8 @@ pub fn say<Msg>(mut cx: native.Cx<Msg>, name: str, text: str) { tell_talk(mut cx
 pub fn say_bytes<Msg>(mut cx: native.Cx<Msg>, name: str, bytes: [u8]) { tell_talk(mut cx, name, SAY_BINARY, bytes) }
 
 /// From `on`: closes the WebSocket of the work called `name`, after all that was said. `talk` returns once
-/// the server has agreed. `work.cancel` ends it at once and without a word. A code or a reason that is not
-/// allowed (see `Socket.close`) is left out.
+/// the server has agreed. What the server says from here on is not heard. `work.cancel` ends it at once and
+/// without a word. A code or a reason that is not allowed (see `Socket.close`) is left out.
 pub fn hang_up<Msg>(mut cx: native.Cx<Msg>, name: str, code: u16 = 1000, reason: str = "") {
     let b = std.bytes.Bytes.new()
     b.push_u16_le(code)
@@ -353,13 +356,15 @@ pub fn talk<Msg>(w: WebSocket, mut t: work.Task<Msg>, hear: (mut work.Task<Msg>,
         scope {
             let scoped = std.tasks.scope_token()
             let mouth = fork { pass_on(ears, id, raw, most, closing, refused) }
-            end = try listen(mut s, mut t, closing, hear)
+            end = try listen(mut s, mut t, closing, true, hear)
             scoped.cancel()
             std.tasks.Task.join_ok(move mouth)
         }
     } else if on {
         pass_on(ears, s.id, s.raw, s.most, closing, refused)
-        end = try listen(mut s, mut t, closing, hear)
+        end = try listen(mut s, mut t, closing, false, hear)
+    } else {
+        end = .Ok(s.leave())
     }
     ears.close()
     if refused.load(.Acquire) { end = .Err(s.failed(.TooLarge(w.most))) }
@@ -367,14 +372,17 @@ pub fn talk<Msg>(w: WebSocket, mut t: work.Task<Msg>, hear: (mut work.Task<Msg>,
     end?
 }
 
-/// Hears the server until its end.
-priv fn listen<Msg>(mut s: Socket, mut t: work.Task<Msg>, closing: std.sync.Atomic<u64>, hear: (mut work.Task<Msg>, move Said) -> bool) -> Closed needs { Net } fails { Failure } {
+/// Hears the server until its end. `apart`: the app speaks at the same time. Otherwise it has said all
+/// before, also that it hangs up, and nobody knows what of this came later.
+priv fn listen<Msg>(mut s: Socket, mut t: work.Task<Msg>, closing: std.sync.Atomic<u64>, apart: bool, hear: (mut work.Task<Msg>, move Said) -> bool) -> Closed needs { Net } fails { Failure } {
     while true {
         let since = closing.load(.Acquire)
         // A server may go on talking and never answer the close.
         let left = if since > 0 { since.to_f64() + s.close_limit - now_ms() } else { std.num.clamp<f64>(s.close_limit, 50.0, 5000.0) }
         if left <= 0.0 { fail s.failed(.TimedOut(.Close)) }
-        match (try s.next(left)) {
+        let got = try s.next(left)
+        if apart && closing.load(.Acquire) > 0 && got is .Ok(.Text(_)) | .Ok(.Binary(_)) { continue }
+        match got {
             .Ok(.Text(text)) => {
                 let on = hear(mut t, .Text(text.clone()))
                 if !on { return s.leave() }

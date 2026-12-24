@@ -53,6 +53,8 @@ test "a body brings its type along unless the app says another" {
 test "a request that makes no sense does not go out" {
     provide { Scripted([answers("*", "")]) } {
         assert words(try get("a.org").fetch()) == "\"a.org\" is not an address"
+        // Letters where another scheme would end.
+        assert words(try get("abc€€").fetch()) == "\"abc€€\" is not an address" && !Hosts { hosts: ["*"] }.allows("GET", "abc€€")
         assert words(try get("ftp://a.org/").fetch()) == "\"ftp://a.org/\" is not an address of the web"
         assert words(try get("https://a.org/").with_header("A", "x\r\nB: y").fetch()).contains("line break")
         assert words(try get("https://a.org/").with_header("A b", "x").fetch()).contains("not the name of a header")
@@ -70,15 +72,36 @@ test "a redirect is followed, and what is secret stays behind on another origin"
         sends_on("https://a.org/1", 302, "/2"), sends_on("https://a.org/2", 302, "https://b.org/3"),
         sends_on("https://b.org/3", 302, "https://a.org/4"), answers("https://a.org/4", "there"),
     ]) } {
-        let a = get("https://a.org/1#part").with_bearer("s3cret").with_header("Cookie", "a=1").with_header("X-Own", "y").fetch()?
+        let a = get("https://a.org/1#part").with_bearer("s3cret").with_header("Cookie", "a=1").with_header("X-Own", "y").with_header("Host", "inner.a.org").fetch()?
         assert a.text() == "there" && a.redirected && a.url == "https://a.org/4#part"
         let c = Script.asked()
         assert c.len() == 4 && find_header(c[1].headers, "authorization").is_some()
         // Also when it comes back.
         for i in 2..4 {
-            assert find_header(c[i].headers, "authorization").is_none() && find_header(c[i].headers, "cookie").is_none()
+            assert find_header(c[i].headers, "authorization").is_none() && find_header(c[i].headers, "cookie").is_none() && find_header(c[i].headers, "host").is_none()
             assert find_header(c[i].headers, "x-own") == .Some("y")
         }
+    }
+}
+
+test "a password in the address becomes a header, also in that of a redirect" {
+    provide { Scripted([sends_on("https://a.org/", 302, "https://me:p%40ss@Ü.org/x"), answers("https://xn--tda.org/x", "in")]) } {
+        let a = get("https://you:1@a.org/").fetch()?
+        assert a.text() == "in" && a.url == "https://xn--tda.org/x"
+        let c = Script.asked()
+        assert find_header(c[0].headers, "authorization") == .Some("Basic eW91OjE=")
+        assert find_header(c[1].headers, "authorization") == .Some("Basic bWU6cEBzcw==")
+    }
+}
+
+test "a proxy that the app names has to be on the list" {
+    let list = Hosts { hosts: ["a.org", "*.b.org"], sockets: ["p.org:3128"] }
+    provide { Scripted([answers("*", "ok")]), Only(move list) } {
+        for good in ["http://a.org:3128", "p.org:3128", "socks5h://u:p@x.b.org", ""] { assert Request { proxy: .At(good.clone()), ..get("https://a.org/") }.fetch_text()? == "ok" }
+        for bad in ["http://evil.io:80", "p.org:80", "evil.io;x.b.org:80", "http://a.org@evil.io", "http://evil.io\\@a.org", "?"] {
+            assert words(try Request { proxy: .At(bad.clone()), ..get("https://a.org/") }.fetch()).starts_with("a.org: The app may not reach the proxy ")
+        }
+        assert get("https://a.org/").fetch_text()? == "ok"
     }
 }
 
@@ -112,11 +135,29 @@ test "redirects can be refused or taken by hand, and end after twenty" {
 
 test "only hosts on the list are asked, also after a redirect" {
     provide { Scripted([sends_on("https://a.org/out", 302, "https://evil.io/x"), answers("*", "ok")]), Only(Hosts { hosts: ["a.org"] }) } {
-        assert get("https://a.org/").fetch_text()? == "ok"
+        assert get("https://a.org/").fetch_text()? == "ok" && get("https://a.org./").fetch_text()? == "ok"
         assert words(try get("https://evil.io/").fetch()) == "evil.io: The app may not reach https://evil.io/"
         assert words(try get("https://a.org/out").fetch()) == "evil.io: The app may not reach https://evil.io/x"
         assert refusal(WebSocket { url: "wss://evil.io/" }) == "evil.io: The app may not reach wss://evil.io/"
-        assert Script.asked().len() == 2
+        assert Script.asked().len() == 3
+    }
+}
+
+test "the network gets the address that the list was asked about" {
+    provide { Scripted([answers("*", "ok")]), Only(Hosts { hosts: ["a.org"], sockets: ["b.org:9"] }) } {
+        // Some parsers find the host behind the `@` here.
+        Net.end(Net.begin(Call { url: "http://a.org\\@127.0.0.1:1/x" })?)
+        Net.end(Net.begin(Call { kind: .Connection, url: "http://B.org:9" })?)
+        assert Script.asked()[0].url == "http://a.org/@127.0.0.1:1/x" && Script.asked()[1].url == "http://b.org:9/"
+    }
+}
+
+test "what went out does not look like the end of what comes in" {
+    provide { Scripted([Given { url: "http://a.org:9/", events: [.Reached, .Sent { bytes: 1, of: .None }, .Data([7]), .Sent { bytes: 2, of: .None }, .End] }]) } {
+        let s = Tcp { host: "a.org", port: 9 }.open()?
+        let got = [s.read() ?? .Some([]), s.read() ?? .Some([])]
+        s.close()
+        assert got == [.Some([7]), .None]
     }
 }
 

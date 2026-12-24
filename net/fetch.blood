@@ -190,15 +190,7 @@ priv fn prepare(r: Request, more: bool) -> Trip needs { Net } fails { Failure } 
         t.headers.push((h.0.clone(), h.1.trim()))
     }
     if kind is .Some(kind) && find_header(t.headers, "content-type").is_none() { t.headers.push(("Content-Type", kind.clone())) }
-    if t.url.userinfo != "" && find_header(t.headers, "authorization").is_none() {
-        let who = ""
-        std.url.decode_component(t.url.username(), mut who) ?? ()
-        let secret = ""
-        std.url.decode_component(t.url.password(), mut secret) ?? ()
-        t.headers.push(("Authorization", "Basic ${std.enc.base64_str("$who:$secret", .Standard)}"))
-    }
-    // The address of the answer may be shown or written down, so they do not stay in it.
-    if t.url.userinfo != "" { t.url = web_address("${bare(t.url)}${if t.url.fragment is .Some(f) { "#$f" } else { "" }}")? }
+    t.sign_in()?
     if r.cache == .Reload && find_header(t.headers, "cache-control").is_none() {
         t.headers.push(("Cache-Control", "no-cache"))
         t.headers.push(("Pragma", "no-cache"))
@@ -207,13 +199,27 @@ priv fn prepare(r: Request, more: bool) -> Trip needs { Net } fails { Failure } 
     t
 }
 
+/// Makes a header of the user and the password in the address, unless there is one. The address of the
+/// answer may be shown or written down, so they do not stay in it.
+priv fn Trip.sign_in(mut t: Trip) fails { Failure } {
+    if t.url.userinfo == "" { return }
+    if find_header(t.headers, "authorization").is_none() {
+        let who = ""
+        std.url.decode_component(t.url.username(), mut who) ?? ()
+        let secret = ""
+        std.url.decode_component(t.url.password(), mut secret) ?? ()
+        t.headers.push(("Authorization", "Basic ${std.enc.base64_str("$who:$secret", .Standard)}"))
+    }
+    t.url = web_address("${bare(t.url)}${if t.url.fragment is .Some(f) { "#$f" } else { "" }}")?
+}
+
 /// Sends a request, follows its redirects, and takes the answer. `pieces`: whether `take` gets the bytes
 /// of a good answer. Otherwise they are kept.
 priv fn drive(
     r: Request, more: bool, produce: () -> Option<Vec<u8>>, tell: (Progress) -> (),
     pieces: bool, take: (Answer, Vec<u8>) -> bool,
 ) -> Answer needs { Net } fails { Failure } {
-    if r.url.len() > 5 && std.text.eq_ignore_ascii_case(r.url[0..5], "data:") {
+    if is_data_url(r.url) {
         let a = read_data_url(r.url)?
         if pieces { 
             let body = std.mem.replace(mut a.body, [])
@@ -251,6 +257,8 @@ priv fn one_hop(
     let quiet = now_ms() + r.connect_limit + r.answer_limit
     while true {
         if std.tasks.scope_cancelled() { fail t.failed(.Cancelled) }
+        // Also while there is always something to take.
+        if t.until is .Some(u) && now_ms() >= u { fail t.failed(.TimedOut(.Whole)) }
         if producing && waiting < MOST_WAITING {
             match produce() {
                 .Some(bytes) => {
@@ -270,7 +278,6 @@ priv fn one_hop(
         let ms = if producing && waiting < MOST_WAITING { 0.0 } else if end == std.f64.INFINITY { -1.0 } else { std.f64.max(end - now, 0.0) }
         match (move Net.next(id, ms)) {
             .Nothing => {
-                if t.until is .Some(u) && now_ms() >= u { fail t.failed(.TimedOut(.Whole)) }
                 if head.is_none() && now_ms() >= quiet { fail t.failed(.TimedOut(.Answer)) }
             }
             .Reached => quiet = now_ms() + r.answer_limit
@@ -284,7 +291,7 @@ priv fn one_hop(
             .Head { status, headers } => {
                 let a = Answer { status, url: t.url.text.clone(), redirected: t.hops > 0, headers: headers.clone() }
                 if goes_on(status) && r.redirects != .ByHand && a.header("location") is .Some(to) {
-                    let next = t.url.resolve(to) catch { std.Malformed { .. } => fail t.failed(.Protocol("a redirect to nowhere")) }
+                    let next = t.url.resolve(small_host(to)) catch { std.Malformed { .. } => fail t.failed(.Protocol("a redirect to nowhere")) }
                     if r.redirects == .Refuse { fail t.failed(.Redirected(next.text)) }
                     t.turn(status, move next)?
                     return .None
@@ -344,7 +351,8 @@ priv fn Trip.turn(mut t: Trip, status: u16, move next: std.url.Url) fails { Fail
     let old = std.mem.replace(mut t.headers, [])
     for h in old {
         let name = std.text.lower(h.0)
-        if away && (name == "authorization" || name == "cookie" || name == "proxy-authorization") { continue }
+        // `Host` named the old one.
+        if away && (name == "host" || name == "authorization" || name == "cookie" || name == "proxy-authorization") { continue }
         if to_get && (name.starts_with("content-") || name == "transfer-encoding") { continue }
         t.headers.push(h.clone())
     }
@@ -354,4 +362,5 @@ priv fn Trip.turn(mut t: Trip, status: u16, move next: std.url.Url) fails { Fail
         next.fragment = .Some(f.clone())
     }
     t.url = move next
+    t.sign_in()?
 }

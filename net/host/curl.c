@@ -69,6 +69,7 @@ static bool forget_cookies;
 static const char *missing;  // why there is no library
 static bool leaving;         // the program ends
 static bool left;            // the thread is done
+static pthread_t thread;
 static pthread_cond_t gone_quiet = PTHREAD_COND_INITIALIZER;
 
 static void load(void) {
@@ -333,6 +334,9 @@ static void say_failure(struct call *c, int code) {
     uint8_t why = why_of(code, os);
     // The answer of a proxy to CONNECT.
     if (strstr(h->words, "CONNECT")) why = why == BN_NET_WHY_TIME ? why : BN_NET_WHY_PROXY;
+    // This is what libcurl says of more than 1 MiB before the body, or of a header beyond its limit. From 8.6
+    // on it is 100, CURLE_TOO_LARGE. Memory that really is missing ends the program elsewhere.
+    if (code == CURLE_OUT_OF_MEMORY || code == 100) return fail(c, BN_NET_WHY_ASKED, "The address or a header is too long");
     fail(c, why, h->words[0] ? h->words : curl.easy_strerror(code));
 }
 
@@ -496,7 +500,10 @@ static void leave(void) {
     leaving = true;
     curl.multi_wakeup(multi);
     while (!left && !pthread_cond_timedwait(&gone_quiet, &lock, &until)) {}
+    bool done = left;
     UNLOCK();
+    // The TLS library clears up behind a thread while that ends, so this has to be over as well.
+    if (done) pthread_join(thread, NULL);
 }
 
 // Starts the thread at the first call. It stays until the program ends. The lock is held.
@@ -510,12 +517,8 @@ static void start_thread(void) {
     sigset_t all, before;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &before);
-    pthread_t thread;
     if (pthread_create(&thread, NULL, work, NULL)) missing = "The system has no thread left";
-    else {
-        pthread_detach(thread);
-        atexit(leave);
-    }
+    else atexit(leave);
     pthread_sigmask(SIG_SETMASK, &before, NULL);
 }
 

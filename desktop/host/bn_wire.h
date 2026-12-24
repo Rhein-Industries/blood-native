@@ -430,6 +430,7 @@ enum { BN_CLOSE_WINDOW, BN_CLOSE_QUIT, BN_CLOSE_LOGOUT, BN_CLOSE_TERMINATE };
  *   first_weekday  mon, tue ... in the same way
  *   units          metric, us, uk
  *   temperature    celsius, fahrenheit
+ *   short_date     how the user writes one, where the system has a setting for it: dd.MM.yy
  *   reserved       areas inside the window that the device keeps, with ; between them: "fold 0 400 800 20"
  *                  or "covered" with x, y, width and height in points */
 /* BN_EV_KEY: `text` is the key as the web names it, what it types, its place on the keyboard

@@ -116,14 +116,18 @@ static void content(uint32_t kind) {
 }
 
 static void access_of(void) {
-    uint32_t f = one_in(3) ? g_rand_int(dice) & 0xfff : 0;
-    u8((uint8_t)roll(52)); u32(f);
+    uint32_t f = one_in(3) ? g_rand_int(dice) & 0xfffff : 0;
+    u8((uint8_t)roll(60)); u32(f);
     for (int i = 0; i < 4; i++) u8((uint8_t)roll(4));
     str(words()); str(words()); str(words());
     if (f & 256) u32(roll(7));
     if (f & 512) { u32(roll(20)); u32(roll(20)); }
     if (f & 1024) for (int i = 0; i < 3; i++) f64(number());
     if (f & 2048) for (int i = 0; i < 3; i++) u64(roll(60));
+    for (uint32_t bit = 0x4000; bit <= 0x10000; bit *= 2) if (f & bit) u8((uint8_t)roll(8));
+    if (f & 0x20000) str(words());
+    if (f & 0x40000) { uint32_t n = roll(4); u16((uint16_t)n); while (n--) { str("delete"); str(words()); } }
+    if (f & 0x80000) str(words());
 }
 
 enum { NODES = 60 };
@@ -135,32 +139,35 @@ static void change(void) {
     case 0: case 1: case 2: case 3: {
         uint32_t kind = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 7);
         kinds[id] = kind;
-        u8(BN_OP_CREATE); u64(id); u64(one_in(3) ? 0 : roll(NODES)); u64(one_in(2) ? 0 : roll(NODES)); u8((uint8_t)kind); u32(one_in(6) ? roll(3) : 0); u8((uint8_t)roll(50));
+        tell(BN_OP_CREATE); u64(id); u64(one_in(3) ? 0 : roll(NODES)); u64(one_in(2) ? 0 : roll(NODES)); u8((uint8_t)kind); u32(one_in(6) ? roll(3) : 0); u8((uint8_t)roll(50));
         break;
     }
-    case 4: u8(BN_OP_REMOVE); u64(id); break;
-    case 5: u8(BN_OP_MOVE); u64(id); u64(roll(NODES)); break;
-    case 6: case 7: case 8: u8(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32((float)roll(9)); break;
-    case 9: case 10: u8(BN_OP_LOOK); u64(id); look(); break;
-    case 11: case 12: case 13: u8(BN_OP_CONTENT); u64(id); content(one_in(30) ? roll(8) : kinds[id]); break;
-    case 14: case 15: u8(BN_OP_WANTS); u64(id); u32(g_rand_int(dice) & (one_in(5) ? 0x7fffff : 0xfff)); break;
-    case 16: u8(BN_OP_ACCESS); u64(id); access_of(); break;
-    case 17: u8(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
+    case 4: tell(BN_OP_REMOVE); u64(id); break;
+    case 5: tell(BN_OP_MOVE); u64(id); u64(roll(NODES)); break;
+    case 6: case 7: case 8: tell(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32((float)roll(9)); break;
+    case 9: case 10: tell(BN_OP_LOOK); u64(id); look(); break;
+    case 11: case 12: case 13: tell(BN_OP_CONTENT); u64(id); content(one_in(30) ? roll(8) : kinds[id]); break;
+    case 14: case 15: tell(BN_OP_WANTS); u64(id); u32(g_rand_int(dice) & (one_in(5) ? 0xffffff : 0xfff)); break;
+    case 16: tell(BN_OP_ACCESS); u64(id); access_of(); break;
+    case 17: tell(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
         switch (roll(7)) {
-        case 0: u8(BN_OP_FOCUS); u64(id); break;
-        case 1: u8(BN_OP_BLUR); break;
-        case 2: u8(BN_OP_REVEAL); u64(id); break;
-        case 3: u8(BN_OP_SCROLL_TO); u64(id); f32(number()); f32(number()); u8((uint8_t)roll(2)); break;
-        case 4: u8(BN_OP_SELECT); u64(id); u64(roll(9)); u64(one_in(4) ? G_MAXUINT64 : roll(9)); break;
-        case 5: u8(BN_OP_PASTE); u64(id); break;
-        case 6: u8(BN_OP_TYPE_AT); u64(id); for (int i = 0; i < 4; i++) f32(number()); break;
+        case 0: tell(BN_OP_FOCUS); u64(id); break;
+        case 1: tell(BN_OP_BLUR); break;
+        case 2: tell(BN_OP_REVEAL); u64(id); break;
+        case 3: tell(BN_OP_SCROLL_TO); u64(id); f32(number()); f32(number()); u8((uint8_t)roll(2)); break;
+        case 4: tell(BN_OP_SELECT); u64(id); u64(roll(9)); u64(one_in(4) ? G_MAXUINT64 : roll(9)); break;
+        case 5: tell(BN_OP_PASTE); u64(id); break;
+        case 6: tell(BN_OP_TYPE_AT); u64(id); for (int i = 0; i < 4; i++) f32(number()); break;
         }
         break;
     default:
-        if (one_in(4)) { u8(BN_OP_TITLE); str(words()); }
-        else if (one_in(20)) { u8(BN_OP_RESIZE); f32(100 + (float)roll(400)); f32(100 + (float)roll(400)); }
-        else if (one_in(10)) { u8(BN_OP_COPY); str(words()); }
+        if (one_in(4)) { tell(BN_OP_TITLE); str(words()); }
+        else if (one_in(20)) { tell(BN_OP_RESIZE); f32(100 + (float)roll(400)); f32(100 + (float)roll(400)); }
+        else if (one_in(10)) { tell(BN_OP_COPY); str(words()); }
+        /* One of a later version, and a known one with more in it. */
+        else if (one_in(2)) { tell((uint8_t)(100 + roll(100))); str(words()); }
+        else { tell(BN_OP_FRAME); u64(id); for (int i = 0; i < 8; i++) f32((float)roll(90)); str(words()); }
     }
 }
 
@@ -186,7 +193,7 @@ static void random_updates(uint32_t seeds, uint32_t updates) {
             if (one_in(30)) drain(one_in(4) ? 15 : 0);
         }
         begin();
-        for (uint64_t id = 0; id < NODES; id++) { u8(BN_OP_REMOVE); u64(id); }
+        for (uint64_t id = 0; id < NODES; id++) { tell(BN_OP_REMOVE); u64(id); }
         end();
         drain(0);
     }
@@ -200,6 +207,7 @@ static void cut_short(void) {
         g_rand_set_seed(dice, 1000 + s);
         begin();
         for (int n = 0; n < 40; n++) change();
+        ended();
         u8(BN_OP_END);
         guint len = out->len;
         /* A shorter one may only pass if it happens to end with an operation that is the end. */
@@ -270,7 +278,7 @@ static void focus_on_the_way_out(void) {
     create(1, 0, 0, BN_KIND_VIEW, 0);
     create(2, 1, 0, BN_KIND_INPUT, 0); field(2, FALSE, "first"); wants(2, BN_WANTS_FOCUS | BN_FOCUSABLE);
     create(3, 1, 2, BN_KIND_INPUT, 0); field(3, TRUE, "second"); wants(3, BN_WANTS_FOCUS | BN_FOCUSABLE);
-    u8(BN_OP_FOCUS); u64(2);
+    tell(BN_OP_FOCUS); u64(2);
     end();
     Got g = next_of(2);
     check(g.kind == BN_EV_FOCUS && g.a == 1, "a field that is given the focus says so");
@@ -278,7 +286,7 @@ static void focus_on_the_way_out(void) {
     begin(); remove_it(2); end();
     check(next_of(2).kind == 0 && next_of(3).kind == 0, "a field that goes away with the focus says nothing and passes it to nobody");
     check(!strstr(views(), "[focus]"), "so that nothing has the focus");
-    begin(); u8(BN_OP_FOCUS); u64(3); end();
+    begin(); tell(BN_OP_FOCUS); u64(3); end();
     check(next_of(3).kind == BN_EV_FOCUS, "the text area takes it");
     begin(); wants(3, BN_WANTS_FOCUS | BN_DISABLED); end();
     check(!strstr(views(), "[focus]"), "a disabled field does not keep it");
@@ -287,7 +295,7 @@ static void focus_on_the_way_out(void) {
 }
 
 static void composing(gboolean many) {
-    begin(); create(1, 0, 0, BN_KIND_INPUT, 0); field(1, many, "ni"); wants(1, BN_WANTS_FOCUS | BN_FOCUSABLE); u8(BN_OP_FOCUS); u64(1); end();
+    begin(); create(1, 0, 0, BN_KIND_INPUT, 0); field(1, many, "ni"); wants(1, BN_WANTS_FOCUS | BN_FOCUSABLE); tell(BN_OP_FOCUS); u64(1); end();
     drain(20);
     probe(BN_PROBE_COMPOSE, 1, 0, "hao");
     begin(); field(1, many, "other"); end();
@@ -351,9 +359,9 @@ static void ends(void) {
         create(1, 0, 0, BN_KIND_SCROLL, 0);
         create(2, 1, 0, BN_KIND_INPUT, 0); field(2, i % 2, "text"); wants(2, BN_WANTS_FOCUS | BN_FOCUSABLE | BN_WANTS_SELECT);
         create(3, 1, 2, BN_KIND_VIEW, 0); wants(3, 0xfff);
-        u8(BN_OP_EXTENT); u64(1); f32(100); f32(5000);
-        u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32(900); u8(1);
-        u8(BN_OP_FOCUS); u64(2);
+        tell(BN_OP_EXTENT); u64(1); f32(100); f32(5000);
+        tell(BN_OP_SCROLL_TO); u64(1); f32(0); f32(900); u8(1);
+        tell(BN_OP_FOCUS); u64(2);
         end();
         bn_want_frame();
         drain(i * 4);
@@ -494,7 +502,7 @@ static void keyboard(void) {
     create(2, 0, 1, BN_KIND_SCROLL, 0); place(2, 10, 150, 200, 120); scroller(2, 0, 1, 1, 200, 900);
     create(3, 2, 0, BN_KIND_INPUT, 0); place(3, 0, 0, 200, 30); field(3, FALSE, "ab");
     create(4, 2, 3, BN_KIND_CONTROL, 0); place(4, 0, 40, 200, 40);
-    u8(BN_OP_CONTENT); u64(4); u32(1 + 24 + 4 + 2); u8(BN_BUTTON); f64(0); f64(0); f64(1); str("ok");
+    tell(BN_OP_CONTENT); u64(4); u32(1 + 24 + 4 + 2); u8(BN_BUTTON); f64(0); f64(0); f64(1); str("ok");
     end();
     drain(100);
     point_at(1, 20, 20); click(1);
@@ -507,7 +515,7 @@ static void keyboard(void) {
     expect("1 focus", "and the next click takes it away");
     type(GDK_KEY_Tab, 0);
     expect("1 key Tab, 1 ring", "Tab brings it where it has nowhere to go");
-    begin(); u8(BN_OP_FOCUS); u64(3); end();
+    begin(); tell(BN_OP_FOCUS); u64(3); end();
     drain(20);
     type(GDK_KEY_Page_Down, 0); type(GDK_KEY_Down, 0);
     expect("3 key PageDown, 3 key ArrowDown", "keys that a field in a scrolling view has no use for reach the app");
@@ -517,12 +525,12 @@ static void keyboard(void) {
     expect("3 text ", "to the last letter");
     type(GDK_KEY_BackSpace, 0);
     expect("3 key Backspace", "after which it reaches the app as well");
-    begin(); u8(BN_OP_FOCUS); u64(4); end();
+    begin(); tell(BN_OP_FOCUS); u64(4); end();
     drain(20);
     type(GDK_KEY_End, 0); type(GDK_KEY_Page_Down, 0); type(GDK_KEY_Home, 0);
     expect("4 key End, 4 key PageDown, 4 key Home", "so do those that a button has no use for");
     check(scrolled(2, TRUE) == 0, "and GTK does not scroll by itself");
-    begin(); wants(1, BN_WANTS_FOCUS | BN_FOCUSABLE | BN_WANTS_TEXT); u8(BN_OP_FOCUS); u64(1); end();
+    begin(); wants(1, BN_WANTS_FOCUS | BN_FOCUSABLE | BN_WANTS_TEXT); tell(BN_OP_FOCUS); u64(1); end();
     drain(20);
     type(GDK_KEY_h, 0); type(GDK_KEY_Left, 0); type(GDK_KEY_H, GDK_KEY_Shift_L);
     expect("1 typed h, 1 key ArrowLeft, 1 key shift-Shift, 1 typed H", "a view that text is typed into gets text, and as keys only what is none");
@@ -546,7 +554,7 @@ static void wheel(void) {
     double at = scrolled(1, TRUE);
     check(at > 0 && scrolled(2, FALSE) == 0, "over a row that goes sideways the wheel scrolls the page");
     rest();
-    begin(); u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32(0); u8(0); end();
+    begin(); tell(BN_OP_SCROLL_TO); u64(1); f32(0); f32(0); u8(0); end();
     x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Shift_L), 1, 0); turn(1); x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Shift_L), 0, 0); XSync(screen, False);
     heard(NULL);
     check(scrolled(1, TRUE) == 0 && scrolled(2, FALSE) > 0, "and with Shift the row");
@@ -559,13 +567,13 @@ static void wheel(void) {
     heard(NULL);
     check(scrolled(1, TRUE) > 0 && fabs(scrolled(3, TRUE) - 30) < 1, "the next one goes on with the page");
     rest();
-    begin(); u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32(0); u8(0); end();
+    begin(); tell(BN_OP_SCROLL_TO); u64(1); f32(0); f32(0); u8(0); end();
     drain(50);
     point_at(4, 50, 20); turn(1);
     heard(NULL);
     check(scrolled(1, TRUE) > 0, "a small text area does not hold it up");
     rest();
-    begin(); u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32(0); u8(0); wants(2, BN_WANTS_WHEEL); wants(3, BN_WANTS_WHEEL); end();
+    begin(); tell(BN_OP_SCROLL_TO); u64(1); f32(0); f32(0); u8(0); wants(2, BN_WANTS_WHEEL); wants(3, BN_WANTS_WHEEL); end();
     drain(50);
     point_at(2, 50, 40); turn(1);
     expect("2 wheel 1", "a view that scrolls and wants the wheel gets it");
@@ -585,7 +593,7 @@ static void crowd(void) {
         kinds[id] = kind;
         create(id, in, 0, kind, 0);
         place(id, (float)roll(in ? 60 : 400), (float)roll(in ? 60 : 300), 40 + (float)roll(200), 30 + (float)roll(150));
-        u8(BN_OP_CONTENT); u64(id); content(kind);
+        tell(BN_OP_CONTENT); u64(id); content(kind);
         wants(id, g_rand_int(dice) & 0xfff);
     }
 }
@@ -598,7 +606,7 @@ static void rough_hands(uint32_t seeds) {
     int stray = 0, events = 0, drags = 0;
     for (uint32_t s = 0; s < seeds; s++) {
         g_rand_set_seed(dice, 20000 + s);
-        begin(); u8(BN_OP_RESIZE); f32(500); f32(400); end();
+        begin(); tell(BN_OP_RESIZE); f32(500); f32(400); end();
         for (int i = 0; i < 40; i++) {
             begin();
             if (i % 20 == 0) { for (uint64_t id = 0; id < NODES; id++) remove_it(id); crowd(); }
@@ -623,10 +631,10 @@ static void rough_hands(uint32_t seeds) {
             }
         }
         for (unsigned n = 1; n < 8; n++) button(n, FALSE);
-        begin(); for (uint64_t id = 0; id < NODES; id++) { u8(BN_OP_REMOVE); u64(id); } end();
+        begin(); for (uint64_t id = 0; id < NODES; id++) { tell(BN_OP_REMOVE); u64(id); } end();
         drain(5);
     }
-    begin(); u8(BN_OP_RESIZE); f32(500); f32(400); end();
+    begin(); tell(BN_OP_RESIZE); f32(500); f32(400); end();
     drain(100);
     if (stray || drags < (int)seeds) fprintf(stderr, "      %d events, %d drags, %d without a start\n", events, drags, stray);
     check(!stray && drags >= (int)seeds && bn_probe_dump(NULL, 0) == 0, "a user at work while views come and go hears of no drag without its start");
@@ -659,7 +667,7 @@ static void breaks_alike(void) {
             for (uint8_t k = 0; k < 2; k++) {
                 uint64_t id = 1 + i * 2 + k;
                 create(id, 0, id - 1, BN_KIND_TEXT, 0);
-                u8(BN_OP_CONTENT); u64(id); u32(11 + 8 + (uint32_t)t->len + 29);
+                tell(BN_OP_CONTENT); u64(id); u32(11 + 8 + (uint32_t)t->len + 29);
                 guint at = out->len;
                 u8(0); u32(0); u8(k); u8(1); u32(1); str(t->str); str(""); u32(0xff); f32(size); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
                 if (!k) bn_measure(BN_KIND_TEXT, out->data + at, out->len - at, -1, -1, 40 + roll(300), own, 3);
@@ -693,7 +701,7 @@ static void pictures(void) {
     create(4, 1, 2, BN_KIND_SCROLL, 0); place(4, 110, 0, 100, 100); box(4, 0xffffffff, 0, 10, FALSE); scroller(4, 0, 1, 0, 100, 400);
     create(5, 4, 0, BN_KIND_VIEW, 0); place(5, 0, 0, 100, 400); box(5, 0x0000ffff, 0, 0, FALSE);
     create(6, 1, 4, BN_KIND_IMAGE, 0); place(6, 220, 0, 100, 100); box(6, 0xffffffff, 50, 0, FALSE);
-    u8(BN_OP_CONTENT); u64(6); u32(1 + 4 + 4 + 4 + (uint32_t)strlen(DOT)); u8(BN_FIT_FILL); u32(0); f32(1); str(DOT);
+    tell(BN_OP_CONTENT); u64(6); u32(1 + 4 + 4 + 4 + (uint32_t)strlen(DOT)); u8(BN_FIT_FILL); u32(0); f32(1); str(DOT);
     for (uint8_t i = 0; i < 6; i++) { create(10 + i, 1, i ? 9 + i : 6, BN_KIND_TEXT, 0); place(10 + i, i < 3 ? 0 : 200, 110 + (float)(i % 3) * 30, 200, 20); letters(10 + i, i % 3, i > 2, "Hello"); }
     create(20, 1, 15, BN_KIND_INPUT, 0); place(20, 0, 220, 200, 30); field(20, FALSE, "Hello");
     create(21, 1, 20, BN_KIND_INPUT, 0); place(21, 200, 220, 200, 30); field(21, TRUE, "Hello");
@@ -713,7 +721,7 @@ static void pictures(void) {
     for (uint64_t id = 20; id < 22; id++) {
         int before = 0, after = 0, x = id == 20 ? 0 : 200;
         for (int i = x; i < x + 40; i++) for (int k = 220; k < 250; k++) before += dot_at(i, k) == 0xffffff;
-        begin(); u8(BN_OP_FOCUS); u64(id); u8(BN_OP_SELECT); u64(id); u64(0); u64(5); end();
+        begin(); tell(BN_OP_FOCUS); u64(id); tell(BN_OP_SELECT); u64(id); u64(0); u64(5); end();
         shoot();
         for (int i = x; i < x + 40; i++) for (int k = 220; k < 250; k++) after += dot_at(i, k) == 0xffffff;
         check(before - after > 200, id == 20 ? "what is selected in a field is seen" : "and in a text area");
@@ -734,8 +742,8 @@ static void extremes(void) {
         if (part != 1 && part != 3 && part != 8 && kind > 1) continue;
         begin();
         create(1, 0, 0, part == 8 ? BN_KIND_CANVAS : BN_KIND_VIEW, 0);
-        u8(BN_OP_FRAME); u64(1); f32(5); f32(5); f32(w); f32(i % 2 ? w : 100); for (int n = 0; n < 4; n++) f32(0);
-        u8(BN_OP_LOOK); u64(1);
+        tell(BN_OP_FRAME); u64(1); f32(5); f32(5); f32(w); f32(i % 2 ? w : 100); for (int n = 0; n < 4; n++) f32(0);
+        tell(BN_OP_LOOK); u64(1);
         u32(1u | (part == 1 ? 2u : part == 2 ? 4u : part == 3 ? 12u : part == 4 ? 20u : part == 5 ? 36u : part == 6 ? 512u : part == 7 ? 256u : 0u));
         u32(0x3060c0ff);
         if (part == 1) { u16(1); u8(kind % 3); f32(x); f32(0.5f); f32(x); u8(kind > 2); u16(3); u32(0xff0000ff); f32(0); u32(0xff00ff); f32(k == 0 ? x : 0.5f); u32(0xffff); f32(1); }
@@ -746,7 +754,7 @@ static void extremes(void) {
         if (part == 7) { f32(kind ? x : 0); f32(0); f32(kind ? 1 : x); f32(1); f32(kind ? x : 0); f32(0); f32(0); f32(0.5f); f32(0.5f); }
         if (part == 6) f32(x);
         if (part == 8) {
-            u8(BN_OP_CONTENT); u64(1);
+            tell(BN_OP_CONTENT); u64(1);
             guint at = out->len;
             u32(0);
             u32(6); u8(20); f32(0); u16(2); f32(kind > 2 ? x : 2); f32(kind > 2 ? x : 2); u8(16); f32(kind == 1 ? x : 2);
@@ -797,12 +805,12 @@ static void many_updates(uint32_t updates, gboolean drawn) {
         for (uint64_t id = 1; id < 25; id++) {
             uint32_t kind = roll(7);
             create(id, id > 4 && one_in(3) ? 1 : 0, 0, id == 1 ? BN_KIND_VIEW : kind, 0);
-            u8(BN_OP_LOOK); u64(id); look();
-            u8(BN_OP_CONTENT); u64(id); content(id == 1 ? BN_KIND_VIEW : kind);
+            tell(BN_OP_LOOK); u64(id); look();
+            tell(BN_OP_CONTENT); u64(id); content(id == 1 ? BN_KIND_VIEW : kind);
             wants(id, g_rand_int(dice) & 0xfff);
-            u8(BN_OP_ACCESS); u64(id); access_of();
+            tell(BN_OP_ACCESS); u64(id); access_of();
         }
-        u8(BN_OP_FOCUS); u64(1 + roll(24));
+        tell(BN_OP_FOCUS); u64(1 + roll(24));
         end();
         poke();
         if (drawn) drain(i % 10 ? 0 : 15);
@@ -1010,7 +1018,7 @@ static void drawings(uint32_t random) {
 /* ---- speed ---- */
 
 static void label(uint64_t id, const char *text) {
-    u8(BN_OP_CONTENT); u64(id);
+    tell(BN_OP_CONTENT); u64(id);
     u32(1 + 4 + 1 + 1 + 4 + 4 + (uint32_t)strlen(text) + 4 + 4 + 4 + 2 + 1 + 4 + 4 + 1 + 1 + 4 + 4);
     u8(0); u32(0); u8(0); u8(1); u32(1); str(text); str("");
     u32(0x202020ff); f32(14); u16(400); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
@@ -1069,14 +1077,14 @@ static void speed(void) {
     enum { ROWS = 10000 };
     begin();
     create(1, 0, 0, BN_KIND_SCROLL, 0);
-    u8(BN_OP_CONTENT); u64(1); u32(3); u8(0); u8(1); u8(1);
-    u8(BN_OP_EXTENT); u64(1); f32(200); f32(ROWS * 20);
+    tell(BN_OP_CONTENT); u64(1); u32(3); u8(0); u8(1); u8(1);
+    tell(BN_OP_EXTENT); u64(1); f32(200); f32(ROWS * 20);
     for (uint32_t i = 0; i < ROWS; i++) {
         uint64_t row = 10 + i * 2;
         create(row, 1, i ? row - 2 : 0, BN_KIND_VIEW, 0);
         create(row + 1, row, 0, BN_KIND_TEXT, 0);
-        u8(BN_OP_FRAME); u64(row); f32(0); f32((float)i * 20); f32(200); f32(20); for (int n = 0; n < 4; n++) f32(0);
-        u8(BN_OP_FRAME); u64(row + 1); f32(4); f32(0); f32(190); f32(20); for (int n = 0; n < 4; n++) f32(0);
+        tell(BN_OP_FRAME); u64(row); f32(0); f32((float)i * 20); f32(200); f32(20); for (int n = 0; n < 4; n++) f32(0);
+        tell(BN_OP_FRAME); u64(row + 1); f32(4); f32(0); f32(190); f32(20); for (int n = 0; n < 4; n++) f32(0);
         char t[32];
         g_snprintf(t, sizeof t, "Row %u", i);
         label(row + 1, t);
@@ -1085,7 +1093,7 @@ static void speed(void) {
     double change = 0, scroll = 0;
     for (uint32_t i = 0; i < 20; i++) {
         begin(); label(11, i % 2 ? "Changed" : "Again"); change += shown_after() / 20;
-        begin(); u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32((float)(i + 1) * 37); u8(0); scroll += shown_after() / 20;
+        begin(); tell(BN_OP_SCROLL_TO); u64(1); f32(0); f32((float)(i + 1) * 37); u8(0); scroll += shown_after() / 20;
     }
     fprintf(stderr, "      a change %.1f ms, a step of scrolling %.1f ms, each with two frames\n", change, scroll);
     double from = bn_now();
@@ -1173,7 +1181,7 @@ static void steps_inside(gboolean end) {
     g_main_loop_unref(in.loop);
 }
 
-static void frame(uint64_t id, float x, float y, float w, float h) { u8(BN_OP_FRAME); u64(id); f32(x); f32(y); f32(w); f32(h); for (int n = 0; n < 4; n++) f32(0); }
+static void frame(uint64_t id, float x, float y, float w, float h) { tell(BN_OP_FRAME); u64(id); f32(x); f32(y); f32(w); f32(h); for (int n = 0; n < 4; n++) f32(0); }
 
 /* The color the window shows there, near its corner. */
 static uint32_t seen(int x, int y) {
@@ -1197,13 +1205,13 @@ static uint32_t seen(int x, int y) {
 static void more_room(void) {
     begin();
     create(1, 0, 0, BN_KIND_SCROLL, 0);
-    u8(BN_OP_CONTENT); u64(1); u32(3); u8(0); u8(1); u8(1);
-    u8(BN_OP_EXTENT); u64(1); f32(60); f32(400);
+    tell(BN_OP_CONTENT); u64(1); u32(3); u8(0); u8(1); u8(1);
+    tell(BN_OP_EXTENT); u64(1); f32(60); f32(400);
     frame(1, 0, 0, 60, 15);
     for (uint64_t row = 2; row < 22; row++) {
         create(row, 1, row > 2 ? row - 1 : 0, BN_KIND_VIEW, 0);
         frame(row, 0, (float)(row - 2) * 20, 60, 20);
-        u8(BN_OP_LOOK); u64(row); u32(1); u32(BLUE);
+        tell(BN_OP_LOOK); u64(row); u32(1); u32(BLUE);
     }
     shown_after();
     gboolean before = about(seen(10, 10), BLUE) && !about(seen(10, 30), BLUE);
@@ -1216,21 +1224,21 @@ static void more_room(void) {
 static void far_down(void) {
     begin();
     create(1, 0, 0, BN_KIND_SCROLL, 0);
-    u8(BN_OP_CONTENT); u64(1); u32(3); u8(0); u8(1); u8(1);
-    u8(BN_OP_EXTENT); u64(1); f32(60); f32(6e6f);
+    tell(BN_OP_CONTENT); u64(1); u32(3); u8(0); u8(1); u8(1);
+    tell(BN_OP_EXTENT); u64(1); f32(60); f32(6e6f);
     frame(1, 0, 0, 60, 40);
     create(2, 1, 0, BN_KIND_VIEW, 0);
     frame(2, 0, 0, 60, 6e6f);
     for (uint64_t row = 3; row < 6; row++) {
         create(row, 2, row > 3 ? row - 1 : 0, BN_KIND_VIEW, 0);
         frame(row, 0, row == 3 ? 0 : row == 4 ? 2.8e6f : 5.5e6f, 60, 20);
-        u8(BN_OP_LOOK); u64(row); u32(1); u32(BLUE);
+        tell(BN_OP_LOOK); u64(row); u32(1); u32(BLUE);
     }
     shown_after();
     gboolean first = about(seen(10, 10), BLUE) && !about(seen(10, 30), BLUE);
-    begin(); u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32(2.8e6f); u8(0); shown_after();
+    begin(); tell(BN_OP_SCROLL_TO); u64(1); f32(0); f32(2.8e6f); u8(0); shown_after();
     gboolean second = about(seen(10, 10), BLUE) && !about(seen(10, 30), BLUE);
-    begin(); u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32(5.5e6f - 20); u8(0); shown_after();
+    begin(); tell(BN_OP_SCROLL_TO); u64(1); f32(0); f32(5.5e6f - 20); u8(0); shown_after();
     gboolean third = !about(seen(10, 10), BLUE) && about(seen(10, 30), BLUE);
     check(first && second && third, "a list shows its rows however far down they are");
     begin(); remove_it(1); end();

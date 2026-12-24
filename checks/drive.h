@@ -51,7 +51,17 @@ static void f32(float x) { raw(&x, 4); }
 static void f64(double x) { raw(&x, 8); }
 static void str(const char *s) { u32((uint32_t)strlen(s)); raw(s, (guint)strlen(s)); }
 
-static void begin(void) { g_byte_array_set_size(out, 0); u32(BN_WIRE_VERSION); }
+static guint started; /* where the length of the last operation stands, 0 if it is filled in */
+
+/* Fills in how long the last operation is. */
+static void ended(void) {
+    if (!started) return;
+    uint32_t n = out->len - started - 4;
+    memcpy(out->data + started, &n, 4);
+    started = 0;
+}
+static void tell(uint8_t code) { ended(); u8(code); started = out->len; u32(0); }
+static void begin(void) { g_byte_array_set_size(out, 0); started = 0; u32(BN_WIRE_VERSION); }
 /* Applies a copy of exactly `len` bytes, so that the sanitizer sees any read past them. */
 static uint32_t send(guint len) {
     uint8_t *p = malloc(len ? len : 1);
@@ -60,7 +70,7 @@ static uint32_t send(guint len) {
     free(p);
     return r;
 }
-static uint32_t end(void) { u8(BN_OP_END); return send(out->len); }
+static uint32_t end(void) { ended(); u8(BN_OP_END); return send(out->len); }
 
 static int drain(double ms) {
     int n = 0;
@@ -70,13 +80,13 @@ static int drain(double ms) {
 }
 
 static void create(uint64_t id, uint64_t parent, uint64_t after, uint32_t kind, uint32_t layer) {
-    u8(BN_OP_CREATE); u64(id); u64(parent); u64(after); u8((uint8_t)kind); u32(layer); u8(0);
-    u8(BN_OP_FRAME); u64(id); f32(10); f32(10); f32(200); f32(120); f32(0); f32(0); f32(0); f32(0);
+    tell(BN_OP_CREATE); u64(id); u64(parent); u64(after); u8((uint8_t)kind); u32(layer); u8(0);
+    tell(BN_OP_FRAME); u64(id); f32(10); f32(10); f32(200); f32(120); f32(0); f32(0); f32(0); f32(0);
 }
-static void wants(uint64_t id, uint32_t w) { u8(BN_OP_WANTS); u64(id); u32(w); }
-static void remove_it(uint64_t id) { u8(BN_OP_REMOVE); u64(id); }
+static void wants(uint64_t id, uint32_t w) { tell(BN_OP_WANTS); u64(id); u32(w); }
+static void remove_it(uint64_t id) { tell(BN_OP_REMOVE); u64(id); }
 static void field(uint64_t id, gboolean many, const char *text) {
-    u8(BN_OP_CONTENT); u64(id);
+    tell(BN_OP_CONTENT); u64(id);
     GByteArray *whole = out;
     out = g_byte_array_new();
     u8(0); u8(0); u8((uint8_t)many); u8(0); u32(0); u32(0x888888ff);
@@ -223,12 +233,12 @@ static void type(guint key, guint with) {
     XSync(screen, False);
 }
 static void place(uint64_t id, float x, float y, float w, float h) {
-    u8(BN_OP_FRAME); u64(id); f32(x); f32(y); f32(w); f32(h); for (int i = 0; i < 4; i++) f32(0);
+    tell(BN_OP_FRAME); u64(id); f32(x); f32(y); f32(w); f32(h); for (int i = 0; i < 4; i++) f32(0);
 }
 
 static void scroller(uint64_t id, uint8_t x, uint8_t y, uint8_t bars, float w, float h) {
-    u8(BN_OP_CONTENT); u64(id); u32(3); u8(x); u8(y); u8(bars);
-    u8(BN_OP_EXTENT); u64(id); f32(w); f32(h);
+    tell(BN_OP_CONTENT); u64(id); u32(3); u8(x); u8(y); u8(bars);
+    tell(BN_OP_EXTENT); u64(id); f32(w); f32(h);
 }
 static double scrolled(uint64_t id, gboolean down) {
     GtkScrolledWindow *s = GTK_SCROLLED_WINDOW(bn_find(id)->inner);
@@ -262,14 +272,14 @@ static void ink(int from, int to, int y, int h, int *left, int *right) {
     for (int x = from; x < to; x++) for (int k = y; k < y + h; k++) if (dot_at(x, k) != 0xffffff) { *left = MIN(*left, x); *right = MAX(*right, x + 1); }
 }
 static void box(uint64_t id, uint32_t color, float radius, float border, gboolean clip) {
-    u8(BN_OP_LOOK); u64(id);
+    tell(BN_OP_LOOK); u64(id);
     u32(1u | 4u | 8u | (clip ? 128u : 0u));
     u32(color);
     for (int i = 0; i < 4; i++) f32(radius);
     u8(0); for (int i = 0; i < 4; i++) f32(border); for (int i = 0; i < 4; i++) u32(0xff0000ff);
 }
 static void letters(uint64_t id, uint8_t align, gboolean selectable, const char *t) {
-    u8(BN_OP_CONTENT); u64(id);
+    tell(BN_OP_CONTENT); u64(id);
     u32(11 + 8 + (uint32_t)strlen(t) + 29);
     u8(align); u32(0); u8((uint8_t)selectable); u8(0); u32(1);
     str(t); str(""); u32(0xff); f32(14); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");

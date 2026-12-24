@@ -1,0 +1,480 @@
+// Ported from nsh crates/nsh-base/src/editor/highlight.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// The tokens of a text as it changes. The lexer's state at every 16th line is
+// kept, so that an edit costs only the lines around it: reading starts again
+// at the last state before it, and stops as soon as a line starts as it did
+// before. nsh does that on another thread for so many milliseconds; here each
+// call reads a number of lines, and the caller calls again on the next frame.
+namespace codeedit
+
+/// Lines in view are guessed when they are this far past those read from the
+/// start of the text.
+const GUESS_DISTANCE: u64 = 500
+/// How many lines before the first one in view a guess starts at, so that most
+/// of what goes over lines opens again before it shows.
+const GUESS_CONTEXT: u64 = 40
+/// How far past the last line in view to read on, for those who scroll down.
+const LOOKAHEAD: u64 = 1000
+/// How far the lines are apart whose state is kept.
+priv const CHECKPOINT: u64 = 16
+
+/// The tokens of a line as they show.
+priv struct KnownLine {
+    tokens: Vec<TokenSpan>,
+    /// Read from a fresh state near the view, or kept through an edit: until
+    /// the reading from the start comes here.
+    guessed: bool = false,
+    /// Kept through an edit; a guess replaces it.
+    kept: bool = false,
+}
+
+/// What reading knows of a line.
+priv struct ReadLine {
+    /// How it starts, kept for every 16th.
+    start: Option<LineLexer> = .None,
+    /// Read since it last changed.
+    done: bool = false,
+    /// Its bytes with the line break.
+    len: u64 = 0,
+}
+
+/// Lines whose tokens are other ones now: from `first` to before `end`.
+@derive(Copy, Eq, Show)
+struct Highlighted {
+    first: u64 = 0,
+    end: u64 = 0,
+    /// Whether all lines that were asked for are read.
+    current: bool = false,
+}
+
+fn Highlighted.is_empty(h: Highlighted) -> bool { h.first >= h.end }
+
+priv fn Highlighted.add(mut h: Highlighted, line: u64) {
+    if h.is_empty() {
+        h.first = line
+        h.end = line + 1
+    } else {
+        h.first = std.num.min(h.first, line)
+        h.end = std.num.max(h.end, line + 1)
+    }
+}
+
+/// Knows the tokens of a text, line by line. Tell it each edit (`follow`), and
+/// call `advance` until it is current.
+struct Highlighter {
+    /// How the text starts; None when the host gives the tokens.
+    priv begin: Option<LineLexer> = .None,
+    priv shown: Vec<Option<KnownLine>> = [],
+    /// The lines as far as they were ever read, and one more.
+    priv lines: Vec<ReadLine> = [],
+    /// The lines before this one are current.
+    priv read: u64 = 0,
+    /// Where that line starts.
+    priv offset: u64 = 0,
+    /// How many of `lines` are not done. With none left, the lines after one
+    /// that starts as before need no look.
+    priv undone: u64 = 0,
+    /// How line `read` starts, if that is not kept in `lines`.
+    priv state: Option<LineLexer> = .None,
+    /// How many lines were read, for tests of what an edit costs.
+    priv reads: u64 = 0,
+}
+
+/// The highlighter for the language that `hint` names (`Language.syntax`, a
+/// file extension or a name); None for plain text and languages that nothing
+/// here reads.
+fn Highlighter.new(hint: str) -> Option<Highlighter> {
+    let .Some(begin) = lexer_of(hint) else { return .None }
+    let h = Highlighter { begin: .Some(begin) }
+    h.reset()
+    .Some(h)
+}
+
+/// One whose tokens come from the host's own parser, by `put`.
+fn Highlighter.of_host() -> Highlighter { Highlighter {} }
+
+/// Another text: all tokens are gone.
+fn Highlighter.reset(mut h: Highlighter) {
+    h.shown.clear()
+    h.lines.clear()
+    h.lines.push(ReadLine { start: h.begin })
+    h.read = 0
+    h.offset = 0
+    h.undone = 1
+    h.state = .None
+}
+
+/// The tokens of `line`, counted from its start, in order and apart. None while
+/// it was not read. A line an edit changed has those of the text it still has
+/// until it is read again, so that colors do not flicker.
+fn Highlighter.tokens(h: Highlighter, line: u64) -> Option<[TokenSpan]> from { h } {
+    if line >= h.shown.len() {
+        return .None
+    }
+    if h.shown[line] is .Some(known) { .Some(known.tokens) } else { .None }
+}
+
+/// The lines before this one are current.
+fn Highlighter.read_to(h: Highlighter) -> u64 { h.read }
+
+/// Whether the lines up to `last_line` are current.
+fn Highlighter.is_current(h: Highlighter, last_line: u64) -> bool {
+    h.begin is .None || h.read > last_line || h.read >= h.lines.len()
+}
+
+/// Brings it up to date with `news` of `text`, as `DisplayMap.follow` does. The
+/// tokens after the edit move along at once.
+fn Highlighter.follow(mut h: Highlighter, text: editing.Rope, news: TextNews) {
+    match news {
+        .Same => {},
+        .Reload => { h.reset() },
+        .Changed { changes, lines } => { h.edited(text, changes, lines) },
+    }
+}
+
+/// `text` is what `changes` made of it, in the lines of `span`.
+fn Highlighter.edited(mut h: Highlighter, text: editing.Rope, changes: [editing.Change], span: editing.LineSpan) {
+    if span.old_count == 0 || span.new_count == 0 {
+        h.reset()
+        return
+    }
+    let edit: Option<LineEdit> = if changes.len() == 1 { .Some(line_edit(text, changes[0], span)) } else { .None }
+    h.edited_lines(span, edit)
+}
+
+/// What `change` was, seen from the lines of `span`.
+priv fn line_edit(text: editing.Rope, change: editing.Change, span: editing.LineSpan) -> LineEdit {
+    let last = span.first + span.new_count - 1
+    let start = change.range.start - text.line_start(span.first)
+    let end = change.range.start + change.new_len
+    let rest = text.line_end(last) - end
+    LineEdit {
+        start,
+        tail: end - text.line_start(last),
+        rest,
+        old_len: if span.old_count == 1 { .Some(start + change.range.len() + rest) } else { .None },
+    }
+}
+
+/// The lines of `span` changed. Without an `edit` nothing is known of what is
+/// left of their text.
+priv fn Highlighter.edited_lines(mut h: Highlighter, span: editing.LineSpan, edit: Option<LineEdit>) {
+    let first = span.first
+    let last = first + span.old_count - 1
+    let one_line = span.new_count == 1
+    let head: Vec<TokenSpan> = if h.tokens(first) is .Some(tokens) { tokens.to_vec() } else { [] }
+    let tail: Vec<TokenSpan> = if h.tokens(last) is .Some(tokens) { tokens.to_vec() } else { [] }
+    let has_head = edit is .Some(_) && (h.tokens(first) is .Some(_) || one_line && h.tokens(last) is .Some(_))
+    let has_tail = edit is .Some(_) && !one_line && h.tokens(last) is .Some(_)
+    if first < h.shown.len() && span.new_count != span.old_count {
+        if last < h.shown.len() {
+            let new: Vec<Option<KnownLine>> = []
+            for _ in 0..span.new_count {
+                new.push(.None)
+            }
+            let after = split_tail(mut h.shown, last + 1)
+            h.shown.truncate(first)
+            h.shown.append_move(move new)
+            h.shown.append_move(move after)
+        } else {
+            h.shown.truncate(first)
+        }
+    } else {
+        for line in first..std.num.min(last + 1, h.shown.len()) {
+            h.shown[line] = .None
+        }
+    }
+    if edit is .Some(one) {
+        let (left, right) = keep_tokens(head, tail, one, one_line)
+        if has_head && first < h.shown.len() {
+            h.shown[first] = .Some(KnownLine { tokens: move left, guessed: true, kept: true })
+        }
+        if has_tail && first + span.new_count <= h.shown.len() {
+            h.shown[first + span.new_count - 1] = .Some(KnownLine { tokens: move right, guessed: true, kept: true })
+        }
+    }
+    h.unread(first, span.old_count, span.new_count)
+}
+
+/// Lines from `first` on, `old_count` of them, became `new_count`.
+priv fn Highlighter.unread(mut h: Highlighter, first: u64, old_count: u64, new_count: u64) {
+    if h.begin is .None || first >= h.lines.len() {
+        return
+    }
+    // Reading starts again at the last state kept before the edit: what comes
+    // before the lines is as it was, and so is how the first of them starts.
+    if h.read > first {
+        if h.state is .Some(_) && h.read < h.lines.len() && h.lines[h.read].done {
+            // Reading had not come to its end here: the lines from this one on
+            // have the tokens of how it was before that.
+            h.lines[h.read].done = false
+            h.undone += 1
+        }
+        let at = first
+        while at > 0 && h.lines[at].start is .None {
+            at -= 1
+        }
+        // The shorter of two sums.
+        if h.read - at < at {
+            for i in at..h.read {
+                h.offset -= h.lines[i].len
+            }
+        } else {
+            h.offset = 0
+            for i in 0..at {
+                h.offset += h.lines[i].len
+            }
+        }
+        h.read = at
+        h.state = .None
+    }
+    let start = h.lines[first].start
+    let end = std.num.min(first + old_count, h.lines.len())
+    let after = split_tail(mut h.lines, end)
+    for i in first..end {
+        if !h.lines[i].done {
+            h.undone -= 1
+        }
+    }
+    h.lines.truncate(first)
+    // With no line after the edit that was read, one is left to go on from.
+    let count = if after.is_empty() { 1 } else { new_count }
+    for i in 0..count {
+        h.lines.push(ReadLine { start: if i == 0 { start } else { .None } })
+    }
+    h.undone += count
+    h.lines.append_move(move after)
+}
+
+/// Takes the items from `from` on out of `list`, without a copy of any.
+priv fn split_tail<T>(mut list: Vec<T>, from: u64) -> Vec<T> {
+    let tail: Vec<T> = []
+    while list.len() > from {
+        let .Some(item) = list.try_pop() else { break }
+        tail.push(move item)
+    }
+    tail.reverse()
+    tail
+}
+
+/// Keeps the first `count` lines.
+priv fn Highlighter.cut_lines(mut h: Highlighter, count: u64) {
+    for i in count..h.lines.len() {
+        if !h.lines[i].done {
+            h.undone -= 1
+        }
+    }
+    h.lines.truncate(std.num.min(count, h.lines.len()))
+}
+
+/// Reads on up to `last_line`, but no more than `budget` lines (at least one),
+/// and gives the lines whose tokens changed. Not current: call it again.
+fn Highlighter.advance(mut h: Highlighter, text: editing.Rope, last_line: u64, budget: u64) -> Highlighted {
+    let out = Highlighted {}
+    let left = std.num.max(budget, 1)
+    let line: str = ""
+    while !h.is_current(last_line) && left > 0 {
+        left -= 1
+        let index = h.read
+        if h.offset > text.len() {
+            // An edit it was not told of: the text ends before the lines known.
+            h.reset()
+            return out
+        }
+        let breaks = read_line(text, h.offset, mut line)
+        // Where reading starts there is always a state.
+        let .Some(state) = (if h.state is .Some(_) { h.state } else { h.lines[index].start }) else { return out }
+        h.state = .None
+        h.show(index, read_colors(mut state, line), mut out)
+        h.reads += 1
+        if !h.lines[index].done {
+            h.undone -= 1
+        }
+        h.lines[index].done = true
+        h.lines[index].len = line.len() + (if breaks { 1 } else { 0 })
+        h.offset += h.lines[index].len
+        h.read = index + 1
+        if !breaks {
+            // The text's last line.
+            h.cut_lines(index + 1)
+            break
+        }
+        let next = index + 1
+        if next == h.lines.len() {
+            h.lines.push(ReadLine {})
+            h.undone += 1
+        }
+        if h.lines[next].done && h.lines[next].start == Option.Some(state) {
+            h.skip_read(text)
+        } else {
+            if h.lines[next].start is .Some(_) || next % CHECKPOINT == 0 {
+                h.lines[next].start = .Some(state)
+            }
+            h.state = .Some(state)
+        }
+    }
+    out.current = h.is_current(last_line)
+    out
+}
+
+/// Line `read` starts as it did before: goes on to the next one an edit left
+/// to read, or rather to the state kept before it.
+priv fn Highlighter.skip_read(mut h: Highlighter, text: editing.Rope) {
+    if h.undone == 0 {
+        h.read = h.lines.len()
+        h.offset = text.len()
+        return
+    }
+    while h.read < h.lines.len() && h.lines[h.read].done {
+        h.offset += h.lines[h.read].len
+        h.read += 1
+    }
+    while h.read < h.lines.len() && h.lines[h.read].start is .None {
+        h.read -= 1
+        h.offset -= h.lines[h.read].len
+    }
+}
+
+/// Shows the tokens that reading gave `line`.
+priv fn Highlighter.show(mut h: Highlighter, line: u64, move tokens: Vec<TokenSpan>, mut out: Highlighted) {
+    for _ in h.shown.len()..line + 1 {
+        h.shown.push(.None)
+    }
+    let same = h.shown[line] is .Some(known) && !known.guessed && known.tokens == tokens
+    if !same {
+        h.shown[line] = .Some(KnownLine { tokens: move tokens })
+        out.add(line)
+    }
+}
+
+/// Gives the lines from `first` to `last` tokens at once, though the lines
+/// before them were not read: as if the text started `GUESS_CONTEXT` lines
+/// further up. Reading replaces them when it comes there. Gives the lines whose
+/// tokens changed; nothing when all of them have some.
+fn Highlighter.guess(mut h: Highlighter, text: editing.Rope, first: u64, last: u64) -> Highlighted {
+    let out = Highlighted {}
+    let end = std.num.min(last + 1, text.line_count())
+    let .Some(state) = h.begin else { return out }
+    let missing = false
+    for line in std.num.max(first, h.read)..end {
+        let known = line < h.shown.len() && h.shown[line] is .Some(one) && !one.kept
+        missing = missing || !known
+    }
+    if !missing {
+        return out
+    }
+    let from = std.num.max(if first > GUESS_CONTEXT { first - GUESS_CONTEXT } else { 0 }, h.read)
+    let offset = text.line_start(from)
+    let content: str = ""
+    for line in from..end {
+        let breaks = read_line(text, offset, mut content)
+        let tokens = read_colors(mut state, content)
+        for _ in h.shown.len()..line + 1 {
+            h.shown.push(.None)
+        }
+        let known = h.shown[line] is .Some(one) && !one.guessed
+        if !known {
+            h.shown[line] = .Some(KnownLine { tokens: move tokens, guessed: true })
+            out.add(line)
+        }
+        offset += content.len() + (if breaks { 1 } else { 0 })
+    }
+    out
+}
+
+/// What to do for the lines from `first` to `last` in view: guesses them when
+/// they are far past what was read, and reads on, `budget` lines at most, to
+/// some way past them. Gives the lines whose tokens changed; when it is not
+/// current, call it again on the next frame.
+fn Highlighter.keep_up(mut h: Highlighter, text: editing.Rope, first: u64, last: u64, budget: u64) -> Highlighted {
+    let guessed = if h.begin is .Some(_) && first > h.read + GUESS_DISTANCE {
+        h.guess(text, first, last)
+    } else {
+        Highlighted {}
+    }
+    let out = h.advance(text, last + LOOKAHEAD, budget)
+    if !guessed.is_empty() {
+        let current = out.current
+        for line in [guessed.first, guessed.end - 1] {
+            out.add(line)
+        }
+        out.current = current
+    }
+    out
+}
+
+/// Gives `line` the tokens of a host's own parser. They are in order; what
+/// overlaps is cut. Whether that changed the line.
+fn Highlighter.put(mut h: Highlighter, line: u64, tokens: [TokenSpan]) -> bool {
+    let out = Highlighted {}
+    h.show(line, tidy_tokens(tokens), mut out)
+    !out.is_empty()
+}
+
+/// Reads the line that starts at `offset` into `line`, without its break, and
+/// gives whether it has one: the text's last has none.
+priv fn read_line(text: editing.Rope, offset: u64, mut line: str) -> bool {
+    line.clear()
+    let at = offset
+    while at < text.len() {
+        let chunk = text.chunk_at(at)
+        let from = at - chunk.start
+        let end = std.text.find_byte_in(chunk.text, from, chunk.text.len(), '\n')
+        line.push(chunk.text[from..end])
+        if end < chunk.text.len() {
+            return true
+        }
+        at = chunk.start + end
+    }
+    false
+}
+
+// ---- For a host's own parser ----
+
+/// A place in a text as parsers have it: a line, and bytes from its start.
+@derive(Copy, Eq, Show)
+struct TextPoint {
+    line: u64,
+    column: u64,
+}
+
+/// An edit as an incremental parser (tree-sitter's `edit`) wants to be told
+/// of it, in bytes and in points.
+@derive(Eq, Show)
+struct TextEdit {
+    start_byte: u64,
+    old_end_byte: u64,
+    new_end_byte: u64,
+    start: TextPoint,
+    old_end: TextPoint,
+    new_end: TextPoint,
+}
+
+/// What `changes` of the lines of `span` made of `old`, which is `new` now.
+/// Several are told as one, over the lines they touched. `DisplayMap.text` is
+/// the old text until the map follows the editor.
+fn text_edit(
+    old: editing.Rope, new: editing.Rope, changes: [editing.Change], span: editing.LineSpan,
+) -> TextEdit {
+    let start_byte = new.line_start(span.first)
+    let new_end_byte = new.line_end(span.first + std.num.max(span.new_count, 1) - 1)
+    // What comes after the lines is the same in both.
+    let old_end_byte = old.len() - (new.len() - new_end_byte)
+    if changes.len() == 1 {
+        start_byte = changes[0].range.start
+        old_end_byte = changes[0].range.end
+        new_end_byte = start_byte + changes[0].new_len
+    }
+    TextEdit {
+        start_byte,
+        old_end_byte,
+        new_end_byte,
+        start: point_at(new, start_byte),
+        old_end: point_at(old, old_end_byte),
+        new_end: point_at(new, new_end_byte),
+    }
+}
+
+priv fn point_at(text: editing.Rope, offset: u64) -> TextPoint {
+    let line = text.line_of(offset)
+    TextPoint { line, column: offset - text.line_start(line) }
+}

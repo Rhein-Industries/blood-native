@@ -1,0 +1,440 @@
+// Ported from nsh crates/nsh-base/src/editor/completion.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace codeedit
+
+/// An editor for TypeScript, and what follows it.
+priv struct CompletionRig {
+    editor: CodeEditor,
+    completion: Completion,
+    /// The last request.
+    asked: Option<CompletionRequest> = .None,
+}
+
+priv fn completion_rig(text: str, caret: u64) -> CompletionRig {
+    let language = editing.language("typescript")
+    let editor = CodeEditor.new(text, language.options(), language.rules.clone())
+    editor.set_selections([editing.Selection.caret(caret)])
+    let completion = Completion.new(editor, [".", "::", "@"])
+    CompletionRig { editor: move editor, completion: move completion }
+}
+
+/// Types `text` in one go.
+priv fn CompletionRig.type_text(mut r: CompletionRig, text: str) {
+    r.editor.type_text(text)
+    r.asked = r.completion.follow(r.editor, text)
+}
+
+/// Lets it follow anything else.
+priv fn CompletionRig.follow(mut r: CompletionRig) { r.asked = r.completion.follow(r.editor, "") }
+
+priv fn CompletionRig.run(mut r: CompletionRig, command: editing.Command) {
+    r.editor.run_unwrapped(.Edit(command))
+    r.follow()
+}
+
+/// Answers the last request.
+priv fn CompletionRig.answer(mut r: CompletionRig, labels: [str], incomplete: bool) {
+    let .Some(request) = std.mem.take(mut r.asked) else { return }
+    r.asked = r.completion.present(r.editor, request.id, [labeled(label) for label in labels], incomplete)
+}
+
+/// The labels of the list.
+priv fn CompletionRig.list(r: CompletionRig) -> str {
+    let labels: Vec<str> = []
+    for row in 0..r.completion.candidates().len() {
+        if r.completion.item(row) is .Some(item) {
+            labels.push(item.label.clone())
+        }
+    }
+    std.text.join(labels, " ")
+}
+
+/// The last request: "Typing 0 let", or "none".
+priv fn CompletionRig.request(r: CompletionRig) -> str {
+    let .Some(one) = r.asked else { return "none" }
+    let character = if one.character is .Some(typed) { " $typed" } else { "" }
+    let trigger = "${one.trigger}".replace("CompletionTrigger.", "")
+    "$trigger ${one.query_start} ${one.query}$character"
+}
+
+test "typing a word asks, and narrows the answer down" {
+    let r = completion_rig("", 0)
+    r.type_text("s")
+    assert r.request() == "Typing 0 s"
+    assert !r.completion.is_open()
+    r.answer(["toString", "string", "st", "map"], false)
+    assert r.list() == "st string toString"
+    assert r.completion.anchor() == Option.Some(0)
+    r.type_text("tr")
+    assert r.request() == "none"
+    assert r.list() == "string toString"
+    assert r.completion.candidates()[1].highlights == [sp(2, 5)]
+    // Back a char, more match again.
+    r.run(.Backspace)
+    assert r.list() == "st string toString"
+    // What is no word ends it, and so does nothing that matches.
+    r.type_text("x")
+    assert !r.completion.is_open()
+    r.run(.Backspace)
+    assert r.list() == "st string toString"
+    r.type_text(" ")
+    assert !r.completion.is_open()
+    assert r.request() == "none"
+    r.run(.Backspace)
+    assert !r.completion.is_open()
+}
+
+test "a trigger asks for what comes after it" {
+    let r = completion_rig("a", 1)
+    r.type_text(".")
+    assert r.request() == "Character 2  ."
+    r.answer(["len", "map"], false)
+    assert r.list() == "len map"
+    r.type_text("m")
+    assert r.list() == "map"
+    // With the start of the word in one go; and one of several chars.
+    r.type_text(" b.pr")
+    assert r.request() == "Character 6 pr ."
+    r.type_text(" c")
+    r.type_text(":")
+    assert r.request() == "none"
+    r.type_text(":")
+    assert r.request() == "Character 12  ::"
+    // Deleting the word that follows a trigger leaves it open.
+    r.answer(["x"], false)
+    r.type_text("x")
+    r.run(.Backspace)
+    assert r.list() == "x"
+    r.run(.Backspace)
+    assert !r.completion.is_open()
+}
+
+test "in the middle of a word typing asks for nothing" {
+    let r = completion_rig("abcd", 2)
+    r.type_text("x")
+    assert r.request() == "none"
+    // In a selection there is no place for a list.
+    r.editor.set_selections([editing.Selection { anchor: 0, head: 2 }])
+    r.follow()
+    assert r.completion.invoke(r.editor) is .None
+}
+
+test "it holds while the caret is in its word" {
+    let r = completion_rig("let $$foo = a.bar\nx", 8)
+    // `$$` is part of a word in TypeScript.
+    r.asked = r.completion.invoke(r.editor)
+    assert r.request() == "Invoked 4 $$foo"
+    r.answer(["$$food", "$$foobar", "$$fa"], false)
+    assert r.list() == "$$foobar $$food"
+    r.run(.Left { select: false })
+    assert r.list() == "$$foobar $$food"
+    r.run(.Left { select: false })
+    assert r.list() == "$$fa $$foobar $$food"
+    // Left of its start, after another char, on another line.
+    for place in [3u64, 12, 18] {
+        let other = completion_rig("let $$foo = a.bar\nx", 8)
+        other.asked = other.completion.invoke(other.editor)
+        other.answer(["$$food"], false)
+        assert other.completion.is_open()
+        other.editor.set_selections([editing.Selection.caret(place)])
+        other.follow()
+        assert !other.completion.is_open()
+    }
+    // A word after a trigger starts after that.
+    let member = completion_rig("let $$foo = a.bar\nx", 16)
+    member.asked = member.completion.invoke(member.editor)
+    assert member.request() == "Invoked 13 bar"
+}
+
+test "an answer that comes too late is none" {
+    let r = completion_rig("", 0)
+    r.type_text("a")
+    let first = r.asked.clone()
+    r.type_text(" ")
+    r.type_text("b")
+    let second = r.asked.clone()
+    r.asked = move first
+    r.answer(["ab"], false)
+    assert !r.completion.is_open()
+    r.asked = move second
+    r.answer(["b"], false)
+    assert r.list() == "b"
+    // None at all: it is over.
+    let empty = completion_rig("", 0)
+    empty.type_text("a")
+    empty.answer([], false)
+    empty.type_text("b")
+    assert empty.request() == "Typing 0 ab"
+}
+
+test "a list that was not complete is asked for again" {
+    let r = completion_rig("", 0)
+    r.type_text("a")
+    r.answer(["ab", "ac"], true)
+    assert r.request() == "none"
+    r.type_text("b")
+    // The old one shows until the new one comes.
+    assert r.request() == "Typing 0 ab"
+    assert r.list() == "ab"
+    r.answer(["ab", "abc"], true)
+    assert r.list() == "ab abc"
+    // Typed on while the answer was on its way.
+    r.type_text("c")
+    let request = r.asked.clone()
+    r.type_text("d")
+    r.asked = move request
+    r.answer(["abcd"], true)
+    assert !r.completion.is_open()
+    let slow = completion_rig("", 0)
+    slow.type_text("a")
+    let early = slow.asked.clone()
+    slow.type_text("b")
+    slow.asked = move early
+    slow.answer(["ab", "ba"], true)
+    assert slow.list() == "ab"
+    assert slow.request() == "Typing 0 ab"
+}
+
+test "the keys of the list" {
+    let r = completion_rig("", 0)
+    assert r.completion.key(press_of(.Down)) == .Other
+    r.type_text("a")
+    let labels: Vec<str> = ["a${i / 10}${i % 10}" for i in 0..12]
+    r.answer(labels, false)
+    assert r.completion.rows() == RowSpan { first: 0, end: 10 }
+    // The first comes after the last.
+    assert r.completion.key(press_of(.Up)) == .Moved
+    assert r.completion.selected() == 11
+    assert r.completion.rows() == RowSpan { first: 2, end: 12 }
+    assert r.completion.key(press_of(.Down)) == .Moved
+    assert r.completion.selected() == 0
+    // A page stops at the ends.
+    r.completion.key(press_of(.PageDown))
+    assert r.completion.selected() == 9
+    r.completion.key(press_of(.PageDown))
+    assert r.completion.selected() == 11
+    r.completion.key(press_of(.PageUp))
+    assert r.completion.selected() == 2
+    let next = editing.KeyPress { stroke: editing.Stroke { key: .Char('n'), mods: editing.Mods { ctrl: true } } }
+    assert r.completion.key(next) == .Moved
+    assert r.completion.selected() == 3
+    assert r.completion.select(5)
+    assert !r.completion.select(5) && !r.completion.select(99)
+    r.completion.scroll(99)
+    assert r.completion.rows() == RowSpan { first: 2, end: 12 }
+    assert r.completion.key(press_of(.Tab)) == .Accept
+    assert r.completion.key(press_of(.Enter)) == .Accept
+    assert r.completion.key(press_of(.Home)) == .Other
+    let shifted = editing.KeyPress { stroke: editing.Stroke { key: .Enter, mods: editing.Mods { shift: true } } }
+    assert r.completion.key(shifted) == .Other
+    assert r.completion.key(press_of(.Escape)) == .Closed
+    assert !r.completion.is_open()
+}
+
+priv fn press_of(key: editing.Key) -> editing.KeyPress { editing.KeyPress { stroke: editing.Stroke { key } } }
+
+test "how large the list is" {
+    let r = completion_rig("", 0)
+    r.type_text("a")
+    let request = r.asked.clone()
+    let items: Vec<CompletionItem> = [
+        CompletionItem { label: "abcdefghijklmnopqrst", kind: .Some(.Function), detail: .Some("0123456789") },
+        labeled("ab"),
+    ]
+    if request is .Some(one) {
+        let _again = r.completion.present(r.editor, one.id, move items, false)
+    }
+    // 30 chars, the kinds, two gaps, the room at the sides and the border.
+    assert r.completion.size(8.0) == CompletionSize { width: 240.0 + 40.0 + 12.0 + 18.0, kind_width: 40.0, rows: 2 }
+    // It has a least and a most.
+    assert r.completion.size(1.0).width == 160.0
+    assert r.completion.size(20.0).width == 480.0
+}
+
+// ---- Accepting ----
+
+/// Lists `items` for the word at the caret, which the user asked for.
+priv fn CompletionRig.offer(mut r: CompletionRig, move items: Vec<CompletionItem>) {
+    if r.completion.invoke(r.editor) is .Some(request) {
+        let _again = r.completion.present(r.editor, request.id, move items, false)
+    }
+}
+
+test "accepting replaces what was typed, in one step" {
+    let r = completion_rig("fo bar", 2)
+    r.offer([labeled("fob"), CompletionItem { label: "foo()", insert_text: .Some("foo\r\n") }])
+    let accepted = r.completion.accept(mut r.editor, .Some(1))
+    assert accepted is .Some(one) && one.item.label == "foo()" && one.walk is .None
+    assert r.editor.text().to_str() == "foo\n bar"
+    assert r.editor.selections().primary().head == 4
+    assert !r.completion.is_open()
+    assert r.completion.follow(r.editor, "") is .None
+    r.run(.Undo)
+    assert r.editor.text().to_str() == "fo bar"
+    // Without a list there is nothing to accept.
+    assert r.completion.accept(mut r.editor, .None) is .None
+}
+
+test "accepting at several carets" {
+    let r = completion_rig("fo\nfo\nba\n", 2)
+    r.editor.set_selections([editing.Selection.caret(8), editing.Selection.caret(5), editing.Selection.caret(2)])
+    r.offer([labeled("foo")])
+    r.completion.accept(mut r.editor, .None)
+    // Where the same is before the caret.
+    assert r.editor.text().to_str() == "foo\nfoo\nba\n"
+}
+
+test "an item with a range of its own" {
+    // It takes the dot, too, and what was typed since it was asked for.
+    let r = completion_rig("a.", 2)
+    r.offer([CompletionItem { label: "bar", insert_text: .Some("?.bar"), range: .Some(sp(1, 2)) }])
+    r.type_text("b")
+    assert r.list() == "bar"
+    r.completion.accept(mut r.editor, .None)
+    assert r.editor.text().to_str() == "a?.bar"
+}
+
+test "edits elsewhere go with an item" {
+    let import = editing.Replacement { range: sp(0, 0), text: "use a;\n" }
+    let r = completion_rig("x\nfo", 4)
+    r.offer([CompletionItem { label: "foo", edits: [import.clone()] }])
+    r.type_text("o")
+    r.completion.accept(mut r.editor, .None)
+    assert r.editor.text().to_str() == "use a;\nx\nfoo"
+    assert r.editor.selections().primary().head == 12
+    r.run(.Undo)
+    assert r.editor.text().to_str() == "x\nfoo"
+    // One where it is typed, or over another, is refused with all of them.
+    let bad = completion_rig("x\nfo", 4)
+    bad.offer([CompletionItem { label: "foo", edits: [editing.Replacement { range: sp(3, 4), text: "" }] }])
+    assert bad.completion.accept(mut bad.editor, .None) is .None
+    assert bad.editor.text().to_str() == "x\nfo"
+    let twice = completion_rig("x\nfo", 4)
+    twice.offer([CompletionItem {
+        label: "foo",
+        edits: [editing.Replacement { range: sp(0, 1), text: "" }, editing.Replacement { range: sp(0, 2), text: "" }],
+    }])
+    assert twice.completion.accept(mut twice.editor, .None) is .None
+}
+
+test "accepting a snippet starts a walk through it" {
+    let r = completion_rig("x\nfo", 4)
+    r.offer([CompletionItem {
+        label: "for",
+        kind: .Some(.Snippet),
+        insert_text: .Some("for ($${1:i}) {$$0}"),
+        edits: [editing.Replacement { range: sp(0, 0), text: "ab" }],
+    }])
+    let accepted = r.completion.accept(mut r.editor, .None)
+    assert r.editor.text().to_str() == "abx\nfor (i) {}"
+    assert r.editor.selections().primary().range() == sp(9, 10)
+    let .Some(one) = accepted else {
+        assert false
+        return
+    }
+    let .Some(walk) = one.walk else {
+        assert false
+        return
+    }
+    assert walk.tab(mut r.editor, false)
+    assert r.editor.selections().primary().range() == sp(13, 13)
+}
+
+test "off, or in a read-only editor, it asks for nothing" {
+    let r = completion_rig("", 0)
+    r.completion.enabled = false
+    r.type_text("a")
+    assert r.request() == "none"
+    assert r.completion.invoke(r.editor) is .None
+    r.completion.enabled = true
+    let options = r.editor.options()
+    options.read_only = true
+    r.editor.set_options(options)
+    assert r.completion.invoke(r.editor) is .None
+}
+
+test "kinds by their numbers" {
+    assert completion_kind(3) == Option.Some(CompletionKind.Function)
+    assert completion_kind(25) == Option.Some(CompletionKind.TypeParameter)
+    assert completion_kind(0) is .None
+    assert completion_kind(26) is .None
+    assert CompletionKind.Method.short() == "fn"
+}
+
+// ---- Inline completion ----
+
+test "an inline completion shows once typing pauses" {
+    let e = CodeEditor.new("ab", editing.EditOptions {}, editing.CodeRules {})
+    e.set_selections([editing.Selection.caret(2)])
+    let c = InlineCompletion.new(e)
+    assert c.due_ms() is .None
+    e.type_text("c")
+    assert !c.follow(e, true, 1000.0)
+    assert c.due_ms() == Option.Some(1300.0)
+    assert c.tick(e, 1299.0, true) is .None
+    // Another char: the pause starts again.
+    e.type_text("d")
+    c.follow(e, true, 1200.0)
+    assert c.due_ms() == Option.Some(1500.0)
+    let request = c.tick(e, 1500.0, true)
+    assert request == Option.Some(InlineRequest { id: 1, offset: 4 })
+    assert c.due_ms() is .None
+    assert !c.present(e, 9, "x", true)
+    assert c.present(e, 1, "ef\r\ngh", true)
+    assert c.is_shown()
+    assert c.ghost(e) == Option.Some(GhostText { first: "ef", rest: .Some("gh"), covers: true })
+    // Tab takes it, in one step.
+    assert c.accept(mut e)
+    assert e.text().to_str() == "abcdef\ngh"
+    assert e.selections().primary().head == 9
+    assert !c.is_shown() && !c.accept(mut e)
+    assert !c.follow(e, false, 1600.0)
+}
+
+test "an inline completion goes when something happens" {
+    let e = CodeEditor.new("ab", editing.EditOptions {}, editing.CodeRules {})
+    let c = InlineCompletion.new(e)
+    let show: u64 = 0
+    for _ in 0..2 {
+        e.type_text("x")
+        c.follow(e, true, 0.0)
+        if c.tick(e, 300.0, true) is .Some(request) {
+            assert c.present(e, request.id, "yz", true)
+            show += 1
+        }
+        // Over the text after it.
+        assert c.ghost(e) == Option.Some(GhostText { first: "yz", covers: true })
+        e.set_selections([editing.Selection.caret(0)])
+        assert c.follow(e, false, 0.0)
+        assert !c.is_shown()
+    }
+    assert show == 2
+    // Not over a list, nor without the focus.
+    e.type_text("x")
+    c.follow(e, true, 0.0)
+    assert c.tick(e, 300.0, false) is .None
+    // An answer to an editor that has changed since.
+    e.type_text("x")
+    c.follow(e, true, 0.0)
+    let late = c.tick(e, 300.0, true)
+    e.type_text("y")
+    assert late is .Some(request) && !c.present(e, request.id, "z", true)
+}
+
+test "the pause before an inline completion" {
+    let e = CodeEditor.new("", editing.EditOptions {}, editing.CodeRules {})
+    let c = InlineCompletion.new(e)
+    let cases: Vec<(f64, Option<f64>)> = [
+        (std.f64.NAN, .Some(50.0)),
+        (0.0, .Some(50.0)),
+        (-50.0, .Some(50.0)),
+        (std.f64.NEG_INFINITY, .Some(50.0)),
+        (250.0, .Some(300.0)),
+        (std.f64.INFINITY, .None),
+    ]
+    for (delay, due) in cases {
+        c.delay_ms = delay
+        e.type_text("x")
+        c.follow(e, true, 50.0)
+        assert c.due_ms() == due
+    }
+}

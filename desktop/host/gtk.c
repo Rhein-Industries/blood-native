@@ -553,7 +553,7 @@ static void apply(BnIn *in, uint8_t op) {
         if (v && !in->bad) bn_type_at(v, r);
         break;
     }
-    default: in->bad = 1;
+    default: break; /* from a later version of the core */
     }
 }
 
@@ -566,9 +566,11 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     if (version != BN_WIRE_VERSION) in.bad = 1;
     bn_applying++;
     while (!in.bad) {
-        uint8_t op = bn_u8(&in);
+        BnIn part;
+        uint8_t op = bn_next_op(&in, &part);
         if (op == BN_OP_END) { whole = !in.bad; break; }
-        apply(&in, op);
+        apply(&part, op);
+        in.bad |= part.bad;
     }
     bn_update_reach();
     bn_link_views();

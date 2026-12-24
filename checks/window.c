@@ -141,7 +141,7 @@ static void edges(void) {
         button(1, FALSE); rest(); asked();
     }
     check(fine, "each edge and corner sizes the window its way and shows its cursor");
-    begin(); wants(1, 0); u8(BN_OP_LOOK); u64(2); u32(1024); u8(BN_CURSOR_GRAB); end();
+    begin(); wants(1, 0); tell(BN_OP_LOOK); u64(2); u32(1024); u8(BN_CURSOR_GRAB); end();
     check(!gtk_widget_get_cursor(GTK_WIDGET(view(1))) && !strcmp(gdk_cursor_get_name(gtk_widget_get_cursor(GTK_WIDGET(view(2)))), "grab"), "one that is none any more has no cursor, and the app's own comes first");
     point_at(1, 10, 10); button(1, TRUE);
     asks("", "nor does it size anything");
@@ -207,7 +207,7 @@ static void place_of_window(int *x, int *y) {
     XTranslateCoordinates(screen, x_window, DefaultRootWindow(screen), 0, 0, x, y, &child);
 }
 
-static void command(uint8_t op) { begin(); u8(op); end(); live(500); }
+static void command(uint8_t op) { begin(); tell(op); end(); live(500); }
 static void state_is(gboolean ok, const char *name) {
     if (!ok) fprintf(stderr, "      told %g by %g, state %x\n", told.w, told.h, told.state);
     check(ok, name);
@@ -215,7 +215,7 @@ static void state_is(gboolean ok, const char *name) {
 
 static void states(void) {
     state_is(told.w == 500 && told.h == 400 && !told.state, "a window opens at the size it was given");
-    begin(); u8(BN_OP_RESIZE); f32(620); f32(440); end(); live(500);
+    begin(); tell(BN_OP_RESIZE); f32(620); f32(440); end(); live(500);
     state_is(told.w == 620 && told.h == 440, "the app asks for another one and is told that it has it");
     command(BN_OP_MAXIMIZE);
     double large = told.w;
@@ -224,21 +224,21 @@ static void states(void) {
     state_is(!told.state && told.w == 620 && told.h == 440, "and gets back the size it had");
     command(BN_OP_MAXIMIZE); command(BN_OP_MAXIMIZE);
     state_is(!told.state && told.w == 620, "asked twice it is as before");
-    begin(); u8(BN_OP_FULLSCREEN); u8(1); end(); live(500);
+    begin(); tell(BN_OP_FULLSCREEN); u8(1); end(); live(500);
     state_is(told.state == BN_ENV_FULLSCREEN && told.w >= large && told.h > 700, "it fills the screen");
-    begin(); u8(BN_OP_FULLSCREEN); u8(0); end(); live(500);
+    begin(); tell(BN_OP_FULLSCREEN); u8(0); end(); live(500);
     state_is(!told.state && told.w == 620 && told.h == 440, "until it is told not to");
     command(BN_OP_MAXIMIZE);
-    begin(); u8(BN_OP_FULLSCREEN); u8(1); end(); live(500);
+    begin(); tell(BN_OP_FULLSCREEN); u8(1); end(); live(500);
     command(BN_OP_RESTORE);
     state_is(!told.state && told.w == 620 && told.h == 440, "one step takes it back from both");
     command(BN_OP_MINIMIZE);
     state_is(told.state == BN_ENV_MINIMIZED, "it is put away and says so");
     command(BN_OP_RESTORE);
     state_is(!told.state && told.w == 620, "and comes back");
-    begin(); u8(BN_OP_RESIZE); f32(1); f32(1); end(); live(500);
+    begin(); tell(BN_OP_RESIZE); f32(1); f32(1); end(); live(500);
     state_is(told.w >= 1 && told.h >= 1 && told.w < 200, "too small a size gives the smallest there is");
-    begin(); u8(BN_OP_RESIZE); f32(500); f32(400); end(); live(500);
+    begin(); tell(BN_OP_RESIZE); f32(500); f32(400); end(); live(500);
 }
 
 static void by_hand(void) {
@@ -289,7 +289,7 @@ static int managed(void) {
     states();
     by_hand();
     /* A window that closes while it is being laid out. */
-    begin(); u8(BN_OP_RESIZE); f32(700); f32(500); end();
+    begin(); tell(BN_OP_RESIZE); f32(700); f32(500); end();
     double from = bn_now();
     while (told.w != 700 && bn_now() - from < 3000) bn_wait(1000, answer_and_end, NULL);
     bn_close();
@@ -346,13 +346,13 @@ static void selections(void) {
     begin();
     create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_POINTER | BN_WANTS_TEXT | BN_FOCUSABLE);
     create(2, 0, 1, BN_KIND_INPUT, 0); place(2, 10, 200, 200, 30); field(2, FALSE, "field"); wants(2, BN_FOCUSABLE);
-    u8(BN_OP_COPY); str("copied"); u8(BN_OP_COPY_SELECTED); str("Gr\xc3\xbc\xc3\x9f\x65");
-    u8(BN_OP_PASTE_SELECTED); u64(1);
+    tell(BN_OP_COPY); str("copied"); tell(BN_OP_COPY_SELECTED); str("Gr\xc3\xbc\xc3\x9f\x65");
+    tell(BN_OP_PASTE_SELECTED); u64(1);
     end();
     expect("1 pasted Gr\xc3\xbc\xc3\x9f\x65", "what is selected in a drawn text can be pasted in another");
-    begin(); u8(BN_OP_PASTE); u64(1); end();
+    begin(); tell(BN_OP_PASTE); u64(1); end();
     expect("1 pasted copied", "and the clipboard is what it was");
-    begin(); u8(BN_OP_FOCUS); u64(2); end();
+    begin(); tell(BN_OP_FOCUS); u64(2); end();
     rest();
     point_at(2, 190, 15); click(2);
     expect("2 text fieldGr\xc3\xbc\xc3\x9f\x65", "the middle button pastes it in a field of GTK's");
@@ -362,17 +362,17 @@ static void selections(void) {
     drain(100);
     point_at(1, 20, 20); click(2);
     expect("1 down 1 1, 1 up", "a drawn text hears of the middle button");
-    begin(); u8(BN_OP_PASTE_SELECTED); u64(1); end();
+    begin(); tell(BN_OP_PASTE_SELECTED); u64(1); end();
     expect("1 pasted elsewhere", "and gets what was selected in a field");
     gdk_clipboard_set_content(gtk_widget_get_primary_clipboard(bn_window), NULL);
-    begin(); u8(BN_OP_PASTE_SELECTED); u64(1); end();
+    begin(); tell(BN_OP_PASTE_SELECTED); u64(1); end();
     expect("1 pasted ", "or nothing, but always an answer");
     begin(); remove_it(1); remove_it(2); end();
     drain(0);
 }
 
 static void plain_text(uint64_t id, const char *t) {
-    u8(BN_OP_CONTENT); u64(id); u32(11 + 8 + (uint32_t)strlen(t) + 29);
+    tell(BN_OP_CONTENT); u64(id); u32(11 + 8 + (uint32_t)strlen(t) + 29);
     u8(0); u32(0); u8(0); u8(0); u32(1);
     str(t); str(""); u32(0xff); f32(0); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
 }
@@ -441,7 +441,7 @@ static void fonts(void) {
 }
 
 static void moving(uint64_t id, uint32_t color, int shadow) {
-    u8(BN_OP_LOOK); u64(id);
+    tell(BN_OP_LOOK); u64(id);
     u32(1u | (shadow ? 16u : 0u) | 64u | 8192u);
     u32(color);
     if (shadow) { u16((uint16_t)shadow); for (int i = 0; i < shadow; i++) { f32(0); f32(0); f32(0); f32(20); u32(0x000000ff); u8(0); } }
@@ -481,7 +481,7 @@ static void looks(void) {
     drain(1100);
     check(soon(90, 150) == 0xffffff, "until there is none");
     /* One that was hidden has no look on the screen to start from either. */
-    begin(); create(3, 1, 2, BN_KIND_VIEW, 0); place(3, 300, 100, 100, 100); u8(BN_OP_LOOK); u64(3); u32(1 | 2048); u32(0x00ff00ff); end();
+    begin(); create(3, 1, 2, BN_KIND_VIEW, 0); place(3, 300, 100, 100, 100); tell(BN_OP_LOOK); u64(3); u32(1 | 2048); u32(0x00ff00ff); end();
     drain(100);
     begin(); moving(3, 0xff0000ff, 1); end();
     check(soon(350, 150) == 0xff0000 && dot_at(290, 150) == 0, "one that was hidden shows as it is meant to be, with its shadow");

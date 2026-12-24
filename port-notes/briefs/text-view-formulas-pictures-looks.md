@@ -286,3 +286,13 @@ Not possible or not verifiable on this machine:
 - Kitty graphics or half blocks in a terminal: whether our console host draws pictures is unverified
   (`console/image.blood` exists).
 - Screen reader reading of a formula in a line.
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **Formulas, pictures and own nodes within a line are text only** (useful, missing). `the $\frac{a}{b}$ rate` shows as Unicode text ("a/b") where nsh typesets it in the line, and a copy gives that text where nsh gives `$\frac{a}{b}$`. `<img src=x.png height=20>` (a badge) shows only its alt text where nsh shows the picture. An app cannot draw an inline formula or node (TextPart.Formula and .Node are block only).
+  nsh: crates/nsh-base/src/text_view/view.rs:2825-2860, 2937, 3298-3319. Ours: base/text_pieces.blood:274; packages/textview/flow.blood:143-147.
+
+- **Display formulas are set larger than in nsh** (marginal, behaves differently). With text of 15, `$$x^2$$` is typeset at 18 points; nsh uses 16.5 (1.1 times the body size).
+  nsh: crates/nsh-base/src/text_view/view.rs:1281. Ours: base/text_blocks.blood:145.

@@ -176,3 +176,6 @@ Still open there:
 - (hosts other than GTK) In a field of several lines, Enter with Ctrl, Alt or Command goes to the app as a key. A Font operation of a canvas carries no color any more.
 - (macOS host) Check texts with center and end alignment while wrapping is off.
 - (review of components on other hosts) Charts, diff and the style samples were really run in a GTK window under Xvfb only; touch, screen readers and right-to-left were covered by the rig only. No second agent has reviewed the diff view.
+
+## From machine A, 24 December 22:25 UTC
+- (every host) A change of fonts, scale or system settings must not put the stored content of a field back: the core sends a field only when the app's text differs from what the user typed, so the stored copy is older than what stands there. GTK and Win32 have this fault now (B repairs it), the web host does not; check AppKit, iOS and Android.

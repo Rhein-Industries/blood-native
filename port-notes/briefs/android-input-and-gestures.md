@@ -300,3 +300,13 @@ feel. Say so in the handover. Robolectric can check EditorInfo, events, geometry
 4. "Selection across texts ... system menu": base.selectable shows its own menu. Is a floating system toolbar for
    it wanted? That needs a new core op.
 5. Should apps avoid the keyboard by default (current) or be told insets and animate (nsh)?
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **Pasted-file size limit is left to hosts, and no host applies it** (useful, missing). on_paste with PasteOptions { most_bytes: 1e6 }: a 50 MB pasted file should come as too_large. Nothing enforces that in the core, and I found no host that reads the field.
+  nsh: crates/nsh-core/src/core/input.rs:10-24 (the core applies pasteMaxSize for every platform). Ours: native/goods.blood:220 sends paste_most; desktop/host/bn_wire.h:683 decodes it; no use found under desktop, mobile or web.
+
+- **Android: a tap on empty space leaves the keyboard up and the field focused** (useful, behaves differently). A scroll view holds a text field and some plain space. Focus the field so the keyboard is up, then tap the plain space. nsh (default keyboardShouldPersistTaps "never"): the keyboard goes away, and even a tap on a button only dismisses it. Our iOS host blurs on a tap on nothing. Our Android host only ever moves focus to a focusable node, so the keyboard stays; on both of ours a tap on a button presses it with the keyboard still up, and there is no setting for it. The open input packages name putting the keyboard away by drag (and by tap on iOS only).
+  nsh: crates/nsh-platform-android/java/com/longbridge/nsh/ScrollBox.java:2374-2391; website/elements/scroll.md:69. Ours: mobile/android/java/blood/host/Touch.java:166-177 (compare mobile/ios/uikit_touch.m:351-352).

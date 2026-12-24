@@ -353,3 +353,49 @@ status bar and orientation on devices; iOS-only system sheet behavior.
 4. "Events for form" of the dock: is `dock_compact` plus `Area.changes` enough, or does the app need a message?
 5. Disabled tooltip: wrapper (app's job or inside `tooltip`) or core change?
 6. Covered pages still declare status bar and orientation. Leave as is (close to nsh) or let only the top page count?
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **The toaster drops the model's Announce events** (useful, missing). Only .Closed is read; a toast that appears or a task that settles is not spoken through announce.
+  nsh: crates/nsh-base/src/toast/root.rs:141. Ours: base/toast.blood:214.
+
+- **A side sheet or dialog does not tell of a refused attempt to close** (useful, missing). With close_on_escape false, base.sheet and base.dialog send nothing on Escape.
+  nsh: crates/nsh-base/src/sheet.rs:142. Ours: base/sheet.blood:61.
+
+- **A popover or hover card never tells the app where it was placed (onPosition: side, frame, room)** (useful, missing). PopupEvent has Change, Tried, Shown and Gone only.
+  nsh: crates/nsh-base/src/popover.rs (PopoverEvent::Position); hover_card.rs (HoverCardEvent::Position). Ours: base/float.blood PopupEvent.
+
+- **Closed accordion or collapsible content drops component-kept state unless keep is set** (useful, behaves differently). Scroll positions and component models inside are lost on close by default. nsh keeps them.
+  nsh: crates/nsh-base/src/collapsible.rs:74. Ours: base/collapsible.blood:14.
+
+- **Accordion header cannot hold the app's own trigger content or actions, and has no styles per part** (useful, missing). Only title, icon and note; no switch or button beside the trigger, and only the outer box can be styled.
+  nsh: crates/nsh-base/src/accordion.rs:199. Ours: base/accordion.blood:8.
+
+- **Carousel reports no drag start or end and no focus or blur** (marginal, missing). Only the chosen index is sent.
+  nsh: crates/nsh-base/src/carousel.rs:789. Ours: base/carousel.blood:63.
+
+- **Carousel slides all have one length, and its parts are not the app's** (useful, missing). Slides of different widths (200 pt beside 400 pt) cannot be made, and arrows or dots cannot be drawn by the app.
+  nsh: crates/nsh-base/src/carousel.rs:1078. Ours: packages/scrolling/carousel.blood:39.
+
+- **Dock drawer lets Tab leave and ignores keyboard and safe areas; no styles for drawer, sheet, backdrop** (useful, missing). Known audited gap.
+  nsh: crates/nsh-base/src/dock/compact.rs:230. Ours: base/dock.blood:517.
+
+- **Dock has no styles or parts for groups, tab bars, tabs, content, handles, drop indicator and drag preview** (useful, missing). Known audited gap.
+  nsh: crates/nsh-base/src/dock/dock_area.rs:1682. Ours: base/dock.blood:724.
+
+- **No dock messages for zoom, dock opened or closed, or change of form** (marginal, missing). Known audited gap.
+  nsh: crates/nsh-base/src/dock/dock_area.rs:1154. Ours: packages/docks/live.blood.
+
+- **A finger cannot drag a tab in a bar that has more tabs than fit** (useful, behaves differently). Known audited gap.
+  nsh: crates/nsh-base/src/dock/tab_group.rs:434. Ours: base/dock.blood:566.
+
+- **Resize handle is not offered on its own, and has no looks by state or content of the app's** (useful, missing). Known audited gap.
+  nsh: crates/nsh-base/src/resizable/resize_handle.rs:459. Ours: base/divider.blood.
+
+- **Tabs have no app-drawn content or styles for the mark and the selected tab** (useful, missing). Only title, icon and badge, with three built-in looks.
+  nsh: crates/nsh-base/src/tabs.rs:40-130. Ours: base/tabs.blood (Tab, TabsOptions).
+
+- **Tabs have no own description per tab and no orientation-free mode where all four arrows move** (marginal, missing). In a default row, Down and Up do nothing, while nsh without an orientation moves with them.
+  nsh: crates/nsh-base/src/tabs.rs:92,113. Ours: base/tabs.blood (axis defaults to Horizontal).

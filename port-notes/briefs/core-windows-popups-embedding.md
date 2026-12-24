@@ -273,3 +273,13 @@ level, ratio); real popups and Tab between real widgets need a display and the G
 1. Window content where the host has no windows: inside the one window (nsh off desktops) or nothing. 2. `draw` branching on `v.window()` versus a second draw function.
 3. Node ids per window: hash collision handling. 4. How host failure "kind and stack" is met when a trap gives no stack. 5. desktop/host/gtk*.c is not in `touches`:
 embed stays op-stream only until wave 6. 6. Capability grants for windows: ours or the security package's. 7. `wants` has at most one free bit.
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **A secondary click outside a popover or hover card closes it and also opens the context menu under the pointer** (useful, behaves differently). A popover is open beside a row that has a context menu, and the user right-clicks the row. nsh only closes the popover (with close_on_press_outside = false the menu opens and the popover stays). Ours sends PRESS_THROUGH for every button, so GTK closes the popover and the row's on_pressed also sends the context event, and the menu opens. A hover card behaves the same way.
+  nsh: crates/nsh-base/src/popover.rs:254 (core/overlay.rs:2621-2660); hover_card.rs:311. Ours: base/popover.blood:73 and base/hover_card.blood:107 (PRESS_THROUGH); desktop/host/gtk_input.c:732-750.
+
+- **Several windows, window kinds, popups past the window, anchoring to a rectangle, list laid over its trigger, size to content, kept placement** (useful, missing). All of core/windows.rs and the platform-placed and cover branches of overlay placement have no counterpart.
+  nsh: crates/nsh-core/src/core/windows.rs:9-464; core/overlay.rs:2861-2896. Ours: native/node.blood Anchor; desktop/run.blood.

@@ -177,3 +177,10 @@ Not verifiable on Linux: trackpad phases, momentum, elasticity, magnify/rotate, 
 4. "The system edit menu in an app's editor" (M/edit_menu.rs) has no command on the wire; drawn editors show their own menu from BN_EV_CONTEXT. Leave it, or a core change (not in this package's folders).
 5. Temp files of dropped/pasted pictures and promises: when to delete (proposed: at quit, and at start old ones).
 6. Services and Speech are "marginal" in the audit; cut them first if time is short.
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **Text selection context menu is always in English** (marginal, defect). Right click on selectable text on a Japanese system shows 'Copy' and 'Select All'; nsh titles them in AppKit's words.
+  nsh: crates/nsh-platform-macos/src/edit_menu.rs:153. Ours: desktop/host/appkit_input.m:712.

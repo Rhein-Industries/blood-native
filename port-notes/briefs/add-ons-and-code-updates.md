@@ -360,3 +360,13 @@ components, and calling the app's native modules directly; bytecode/source maps 
 3. Folder `addons/` (package.py) or `packages/addons` (PORTING).
 4. Signed format: Seal over a tar.gz (recommended) or a port of the nshpkg container. No zstd needed with the former.
 5. Add-on roots separate from update roots (nsh: separate key list).
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **Signed code packages with trials and rollback** (useful, missing). No .nshpkg-like code update or add-on can be installed, tried and rolled back.
+  nsh: crates/nsh-engine/src/updates.rs:1. Ours: would belong in addons/.
+
+- **The grant of URL schemes an app may open exists as a type, but nothing applies it** (marginal, missing). nsh with `openUrl: {schemes: ["https"]}` refuses `openUrl("mailto:a@b.c")`. Ours has no way for an app to set this: `cx.open_url("mailto:a@b.c")` opens the mail program.
+  nsh: crates/nsh-core/src/access.rs:3005 (allows_open_url: scheme must be granted by the app and by its embedder). Ours: packages/appdata/open_url.blood:23-39 (OpenUrlGrant.admit has no caller outside tests); native/event.blood:412-421 (Cx.open_url checks admit_open_url only).

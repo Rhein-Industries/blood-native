@@ -151,3 +151,31 @@ Each step must keep the gallery building; wave 3 "components: choosing / surface
 - Terminal: no tabs indicator, gap 2 cells; check only with console tests.
 - A look-and-state for platform controls (`v.button` etc.) is the host's; theme reaches them only as far as the host takes color and font (unverified which).
 - Theme from an embedding program: no embedder exists.
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **A focus ring is cut off by a clipping ancestor** (useful, missing). Field as wide as a scroll view: ring shows on two sides only.
+  nsh: crates/nsh-core/src/core/focus_ring.rs:1-17. Ours: base/look.blood:13-14 (outline always outside).
+
+- **The default font ignores the theme's mono font** (marginal, missing). nsh uses theme().font_mono when the app gives no family; ours is always "monospace".
+  nsh: crates/nsh-base/src/term/mod.rs:563. Ours: base/terminal.blood:19.
+
+- **No view can be given a class string** (essential, missing). An app cannot write class="p-4 hover:bg-primary group-hover:underline first:border-t" on a node; states, groups, containers, positions, data marks and space-x/y therefore never take effect.
+  nsh: nsh-core/src/core/classes.rs:1455. Ours: packages/tailwind/list.blood:105 (only produces a Styled; nothing outside packages/tailwind and a theme test calls it).
+
+- **Theme beyond colors does not reach components** (useful, missing). A theme with radius, font-sans or number tokens, set or switched at run time or laid over by an embedding program, leaves component heights and fonts as they were.
+  nsh: nsh-base/src/theme.rs:68. Ours: base/look.blood:7.
+
+- **No style per part of a component** (useful, missing). An app cannot style one part, such as a select's item, the way it can in nsh.
+  nsh: nsh-base/src/select.rs:377. Ours: base/select.blood.
+
+- **No scroll bar look for the whole app** (useful, missing). set_scrollbar_theme has no counterpart; each scroll area takes its own options.
+  nsh: nsh-base/src/scrollbar.rs:815. Ours: base/scrollbar.blood:19.
+
+- **Focus ring is cut off by a clipping parent** (useful, missing). A focused control flush against a scroll view's edge loses part of its ring; nsh moves the ring inside.
+  nsh: nsh-core/src/core/focus_ring.rs:79. Ours: base/look.blood:13.
+
+- **Unknown classes are reported more than once and pile up without limit** (marginal, untrue claim). The doc at cache.blood:51 says each unknown class is reported once. read("foo p-1") then read("foo p-2") then take_unknown() gives ["foo", "foo"] (once per new string, and again after the 4096 lists are dropped). The list `news` is not bounded like the caches beside it, so an app that makes up strings containing an unknown class and never calls take_unknown (nothing outside the package calls it) grows it for ever.
+  nsh: nsh-core/src/tailwind/tests.rs:3774. Ours: packages/tailwind/cache.blood:30.

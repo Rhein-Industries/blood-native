@@ -287,3 +287,10 @@ touch on real devices.
   write descriptions in the pages (they drift). Suggested: add them, comment-only commits, after the component packages.
 - "About 65" matches nsh's set; ours comes to about 70 pages with this split.
 - Languages: nsh has a Chinese mirror; the package asks for none.
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **docs say every public name has a comment; many have none** (marginal, untrue claim). docs/README.md says guides are not written and 'the comments in the code are: every public name has one', and points to `blood show NAME`. base.alert and base.description_list, both main components, have no /// line, and a scan of base/ found 61 top-level `pub fn` without one (and many option structs). `blood show base.alert` therefore explains nothing. nsh has a reference page per element instead.
+  nsh: website/elements/button.md:61. Ours: docs/README.md:61; base/alert.blood:22; base/description_list.blood:32.

@@ -348,3 +348,10 @@ If time runs short, 1-6 cover the essential gaps; write steps 7 and 9 into `for-
 3. "Core sends curves, host only interpolates" versus no host able to yet: CAN_MOTION fallback (3.3).
 4. Exits are declarative here and imperative in nsh; keep both (`cx.play` + ended msg covers nsh's way).
 5. Which crate owns Spring (3.1 suggests `style`).
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **on_transition_end is never sent for filter, clip-path or mask transitions** (useful, defect). A node with .transition(Transition { ms: 200, props: TRANSITION_FILTER }) (or TRANSITION_CLIP / TRANSITION_MASK, or the default TRANSITION_ALL) whose blur or clip changes: the host animates it (GTK animates the filter), but `moves` compares only colors, opacity, transform, shadows and frame, so no end is scheduled and the message of v.on_transition_end never comes, not even with reduced motion. An app that removes a panel on that message keeps it for ever.
+  nsh: crates/nsh-core/src/effects.rs:1653-1658 (CLIP_PATH, MASK, FILTER are transition groups). Ours: native/moments.blood:201-208 (moves) and :217.

@@ -149,3 +149,19 @@ Ours to add:
 Related open note (`for-others.md`: charts lack label backgrounds, app elements at data points, easing, stepping by reader): that belongs to components: data and controls, not here. Named parts do not give stepping.
 
 Not possible or not verifiable on this Linux machine: running win32, Android, iOS, real macOS (GNUstep only for appkit) and a browser's assistive tree; a real screen reader session on the parts (at most inspect the AT-SPI tree); PNG export on any host but GTK; touch.
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **Methods per operation, setTransform and reset are missing** (useful, missing). No SetTransform or reset operation, and most operations have no method.
+  nsh: crates/nsh-core/src/canvas.rs:636. Ours: packages/draw/draw.blood:73.
+
+- **No isPointInPath or isPointInStroke** (useful, missing). An app cannot ask whether a point is inside a path or on its line.
+  nsh: crates/nsh-core/src/canvas/hit.rs:1. Ours: packages/draw/draw.blood.
+
+- **Marks of a drawing reach no screen reader on most hosts** (useful, missing). Out.drawing sends the operations only, not Drawing.marks, so a chart is one element.
+  nsh: crates/nsh-core/src/canvas.rs:1063. Ours: native/wire.blood:484.
+
+- **No rendering of a drawing to PNG, and no animated numbers inside a drawing** (useful, missing). A chart cannot be exported; motion means sending the whole drawing again.
+  nsh: crates/nsh-core/src/canvas/render.rs:1. Ours: packages/draw/draw.blood.

@@ -249,3 +249,43 @@ browser cache and decode behaviour (the browser owns it).
 - Default fit for `base.picture`: Cover (nsh) although `native.Image` defaults to Contain. Recommend Cover, state it.
 - Should http URLs given to plain `v.image` load too (the layer could rewrite nothing, it only sees posts)? Recommend: no, only through `base.picture`.
 - Remote pictures in text views from strangers: off by default?
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **SVG text, images, masks, filters and patterns are not drawn** (useful, missing). An image node cannot show an SVG, and these parts of one are left out.
+  nsh: crates/nsh-core/src/svg/mod.rs:1. Ours: packages/images/svg.blood:5.
+
+- **Android does not load pictures from http or https addresses** (essential, missing). An image with source https://.../a.png shows in nsh; ours reads only file paths, data: and asset: addresses.
+  nsh: crates/nsh-platform-android/java/com/longbridge/nsh (Images loads network sources; not opened line by line). Ours: mobile/android/java/blood/host/Pictures.java:96-97.
+
+- **A picture whose box is 0 by 0 never loads, so it never gets its natural size** (useful, behaves differently). View.set with a web or file source that declares no size, in a row with items(.Start) and no width or height, so its box is 0 by 0. nsh starts the load after layout, decodes at natural size and the view takes the picture's size. Ours: View.requests returns [] when both sides are 0, Source.natural_size knows nothing for a URL or file, so nothing is ever loaded, no LoadStart or Error is sent and the picture stays invisible. Want.longest already treats an empty box as 'natural size', so only the early return stops it. Shows once the pictures package drives View.
+  nsh: crates/nsh-platform-linux/src/image.rs:841-868 (the deferred start runs whatever the frame is; an empty box then decodes at the natural size). Ours: packages/images/view.blood:117.
+
+- **A 304 keeps the old Age and Date of the stored response, so a revalidated copy is stale again far too soon** (useful, defect). 200 from a CDN with Cache-Control: max-age=86400 and Age: 86000, so fresh for 400 s. At +500 s the server answers 304 with a current Date and no Age. nsh: the stored entry has no Age, the copy is fresh for 86400 s. Ours: the old Age 86000 is carried over, fresh for only 400 s, and this repeats after every revalidation. A 304 without Date likewise inherits the old Date and counts its whole age.
+  nsh: crates/nsh-core/src/image/cache.rs:882-887 (only cache-control, expires, etag, last-modified, vary, pragma are stored) and :486. Ours: packages/images/http.blood:42-52 (updated keeps age and date), :232 (Stored keeps all headers), :109.
+
+- **data: URLs with URL-safe base64 decode to garbage on GTK, Apple and Android** (marginal, behaves differently). v.image with data:image/png;base64,... whose payload uses '-' and '_' instead of '+' and '/'. nsh shows it. Ours: g_base64_decode, IgnoreUnknownCharacters and Base64.DEFAULT skip those two characters, the bytes are wrong and the picture is missing or damaged (Loaded(false)). Windows (win32_gfx.c:1068) and the terminal (images.decode_data_uri) show it.
+  nsh: crates/nsh-core/src/image.rs:390 ('-' and '_' are 62 and 63; the core decodes before any backend sees it). Ours: desktop/host/gtk_text.c:823; desktop/host/appkit_canvas.m:26; mobile/android/java/blood/host/Pictures.java:106.
+
+- **macOS does not load a file: URL** (marginal, behaves differently). Image{uri: "file:///Users/a/p.png"}: nsh, GTK and Windows show the file. The AppKit host passes the whole string to attributesOfItemAtPath, gets no date and returns NULL: no picture, Loaded(false). The terminal (console/image.blood:103) also reads it as a path and shows only the label.
+  nsh: crates/nsh-core/src/image/loader.rs:799 area, resolve(): uri.starts_with("file:") becomes a file. Ours: desktop/host/appkit_canvas.m:37 and :43.
+
+- **An animation that streams freezes for good once decoding one frame takes longer than the frame shows** (marginal, defect). A large GIF over 48 MiB at 20 ms a frame, with 30 ms to decode a frame. When the ready frames run out, next() is the wanted frame; by the time it is decoded want() has moved on, so decoded() hands it back unused and next() names the newer frame, again and again. Result in both: the picture stays on one frame while the decoder runs without pause. A decoded frame that is newer than the one shown should be shown.
+  nsh: crates/nsh-core/src/image/animation.rs:366 and :495 (same rule). Ours: packages/images/animation.blood:244-255.
+
+- **Pixel buffers of two Memory values get the same keys** (marginal, behaves differently). Two windows, each with its own Memory, sharing one Images cache: the first add_rgba of each returns data:image/png;key=rgba-1. While window A's picture is leased, window B's load of its own buffer hits the cache and shows A's pixels. In nsh every buffer has a key of its own.
+  nsh: crates/nsh-core/src/image.rs:297-308 (process-wide counter and random seed). Ours: packages/images/source.blood:262-263.
+
+- **The terminal ignores Image.at** (marginal, defect). A wide picture with fit .Cover and at: share 0.0 (show its left end) in a small box: GTK shows the left end, the terminal shows the middle. After the app changes only at, the terminal also keeps the old pixels.
+  nsh: crates/nsh-core/src/image/memory.rs wanted()/ResizeMode::fit is position-free; place is an image option in nsh, honoured by its hosts (no terminal counterpart checked). Ours: console/image.blood:210-211 (always centered), :134 (at is not compared either).
+
+- **The terminal never tries a picture again that once failed to read** (marginal, behaves differently). v.image of a file the app is still writing: the failed read is stored as an art without pixels, and knows() skips the path from then on, so the label stays after the file is complete. A file that changes under the same path is never re-read either. nsh forgets a failure after 30 s.
+  nsh: crates/nsh-core/src/image/loader.rs FAILURE_TTL (30 s), failed(). Ours: console/image.blood:39 and :99-104.
+
+- **No host fetches web pictures, uses the loader, disk cache or memory budget, or plays animations; packages/images is used by no host or component** (essential, missing). An http address in v.image shows nothing on GTK.
+  nsh: crates/nsh-core/src/image/loader.rs, decoded.rs, cache.rs. Ours: packages/images (only console uses decode_data_uri).
+
+- **Pictures from web addresses do not load** (essential, missing). `![a](https://a.b/c.png)` shows its alt text unless the app maps it to a file.
+  nsh: crates/nsh-base/src/text_view/view.rs:3034. Ours: base/text_blocks.blood:260-270.

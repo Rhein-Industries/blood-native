@@ -313,3 +313,10 @@ screen reader speech; an MCP client other than your own test; performance number
   Ours wins.
 - Reference of about 8,000 items: check the generated Markdown in (GitHub readers, link check, repository grows from
   384 KB of docs) or build it only into the site? Suggest: check in styles and Tailwind, build the rest into the site.
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **README says there is nothing for Android while mobile/android holds a host and an example app** (useful, untrue claim). The table row reads 'Android: Nothing in this branch' and the next line says other hosts are written on branches of their own. The branch has mobile/android with a Java host, the JNI half, host.blood and example/, and its README says a native app runs on Android (arm64, API 28, never run on a device).
+  nsh: README.md:49. Ours: README.md:97 (and :99); mobile/android/README.md:1.

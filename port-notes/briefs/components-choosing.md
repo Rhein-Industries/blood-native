@@ -319,3 +319,58 @@ Gallery: add to each component's page in examples/gallery (land.sh writes main.b
 - Windows F11 and host code for win32/AppKit/web press-through flags: can be written, not run.
 - macOS default of cover, phone/tablet sheets, iOS/Android system menus: only through `env` set in the rig.
 - Swipe velocity feel and scroll-to-drag hand-off: rig pointers only.
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **Command search field is named by its placeholder, not by the palette's label** (useful, behaves differently). commands(label: "Themes", placeholder: "Type a command or search"). nsh: the field is named 'Themes' (or the separate search label) and the placeholder stays a hint. Ours: the field is named 'Type a command or search', and with placeholder "" it has no name. A separate search label is listed in the open package, but the fallback to label is the fault.
+  nsh: crates/nsh-base/src/command.rs:1076-1080. Ours: base/command.blood:205.
+
+- **Select open state, search text, open/close/cancel messages, placement, own rows and parts are not offered to the app** (useful, missing). SelectOptions has no open, query, side, align or slots, and only Change is sent.
+  nsh: crates/nsh-base/src/select.rs:247-458. Ours: base/select.blood:5-27.
+
+- **Combobox open state and command highlight/match count are not passed through the components** (marginal, missing). The app cannot open the combobox, move the command highlight while it is shown or ask for the number of matches, though the models can.
+  nsh: crates/nsh-base/src/command.rs:556-575. Ours: base/command.blood:8-48, base/combobox.blood:5-55.
+
+- **No eyedropper part; the model is unused and no host answers** (useful, missing). nsh has a ColorEyeDropper button that picks a screen color on macOS and the web; ours has only pickers.EyeDropper with no view.
+  nsh: crates/nsh-base/src/color_picker/mod.rs:1305. Ours: base/color_parts.blood:7.
+
+- **Emoji picker component does not set or report query, highlight, group or Cancel** (useful, missing). The app gets only the pick; query is an initial value only, and Escape on an empty search tells an inline picker's app nothing.
+  nsh: crates/nsh-base/src/emoji_picker/mod.rs:1000. Ours: base/emoji_picker.blood:267.
+
+- **No app-drawn cells, headings, header, footer, empty view or part styles in the emoji picker** (useful, missing). EmojiPickerOptions has one style and on/off switches; nsh's renderItem, renderGroup, slots and per-part styles have no counterpart.
+  nsh: crates/nsh-base/src/emoji_picker/mod.rs:290. Ours: base/emoji_picker.blood:44.
+
+- **Color parts have no per-part styles, thumb fill, checkerboard settings or swatch content** (marginal, missing). Thumb ring, track, checker color and size are fixed, and a swatch takes no content of the app's.
+  nsh: crates/nsh-base/src/color_picker/mod.rs:580. Ours: base/color_parts.blood:89.
+
+- **Date picker cannot be opened or closed by the app, and open/close/cancel are not reported** (useful, missing). No open option and no messages, although the model has them.
+  nsh: crates/nsh-base/src/date_picker.rs:809-830. Ours: base/date_picker.blood:6.
+
+- **No own trigger, header, footer or days, no part styles; no offset, margin or popover/sheet choice** (useful, missing). The app can style only the outer box and cannot draw calendar items.
+  nsh: crates/nsh-base/src/date_picker.rs:577. Ours: base/date_picker.blood:6; base/calendar.blood:7.
+
+- **Time field parts cannot be styled or drawn by the app** (marginal, missing). Only the outer style.
+  nsh: crates/nsh-base/src/time_field.rs:720. Ours: base/time_field.blood:5-24.
+
+- **Days cannot be disabled by a function of the app's** (marginal, missing). The app has to list the days.
+  nsh: crates/nsh-base/src/calendar.rs:420-440. Ours: packages/dates/matcher.blood.
+
+- **color_parts says no host offers an eyedropper, but package system picks a color from the screen** (marginal, untrue claim). The doc gives this as the reason why there is no eyedropper part. system.Ask.PickColor asks the desktop for a color anywhere on the screen (checked against the portal in system/checks/desktop.py), and README advertises it. nsh has ColorEyeDropper and ours has no counterpart.
+  nsh: website/elements/color-picker.md:249. Ours: base/color_parts.blood:7; system/ask.blood:109.
+
+- **A select or combobox changes between popup and sheet while it is open** (marginal, behaves differently). On Windows env.touch changes at run time (desktop/host/win32.c:446, tablet mode). Open a searchable select, then fold the laptop. nsh keeps the popup until it closes and uses the sheet from the next opening. Ours switches at once to a sheet with other node ids (panel_of), so the typed field and the scroll state are remade. Menus latch this (menu_panel passes sheet); Presentation.is_sheet(shown) exists and popup.blood does not use it.
+  nsh: crates/nsh-base/src/popup.rs:980 (the presentation is latched until the dropdown is gone). Ours: base/popup.blood:52 (slides = sheet ?? env.touch, read every pass); base/select.blood:66.
+
+- **Right or Enter on a submenu whose items load late leaves the focus on its row** (useful, behaves differently). 'Open Recent' has no items until Opened. The user presses Right. nsh focuses the first item as soon as it arrives. Ours keeps the focus on 'Open Recent'; Down then goes to the next row of the parent menu and closes the submenu.
+  nsh: crates/nsh-base/src/menu.rs:4085 and 1215 (focus_first waits until the items are there). Ours: packages/menus/menu.blood:645 (focus moves only if a row exists at that moment).
+
+- **A press outside a popup menu on desktops does not reach what is under the pointer** (useful, behaves differently). With a menu open, clicking a button elsewhere only closes the menu; in nsh the same click also presses the button.
+  nsh: crates/nsh-base/src/menu.rs:2303-2320. Ours: base/menu_panel.blood:145.
+
+- **No item content of the app's own, no header view, margin or placed event, sheet grabber and swipe, or app-controlled submenu** (useful, missing). Listed features of nsh's Menu that are not here yet.
+  nsh: crates/nsh-base/src/menu.rs:2339-2450, 3769-3792. Ours: base/menu.blood:62-85; base/menu_panel.blood:163.
+
+- **Pagination items cannot be drawn by the app** (marginal, missing). There is no renderItem, so for instance no menu at the gap.
+  nsh: crates/nsh-base/src/pagination.rs:189. Ours: base/pagination.blood (PaginationOptions).

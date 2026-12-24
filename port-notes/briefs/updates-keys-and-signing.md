@@ -325,3 +325,10 @@ self-signed certificate if installed (unverified that it is), updates against 12
 - updater depending on net (links libcurl loader) vs a separate `updater-net` package.
 - OTA code packages (`--package`, `--previous-package`, `publish`/resign) are not part of a compiled app; leave out.
 - App extension feeds in nsh's config (`extensions`): out of scope.
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **The updater has no real Transport over package net** (essential, missing). An installed app cannot fetch a manifest or download an update: only the service declaration and test doubles exist.
+  nsh: crates/nsh-core/src/runtime/updater.rs:1242. Ours: packages/updater/transport.blood:12.

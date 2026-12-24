@@ -179,3 +179,19 @@ Gallery: add pages or states in examples/gallery per component touched (PORTING.
 5. Toast bottom row safe area: who reserves it.
 6. "Menus of the system when they do not fit": nsh has no such switch; does the builder mean popup windows past the edge (recommended reading) or system context menus?
 7. Emulator: full-feature trait, or nsh's small surface with the extras off.
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **No terminal form of the calendar and date picker in the base components** (useful, missing). nsh draws a cal-like month in terminals; the base calendar uses point sizes only.
+  nsh: crates/nsh-base/src/calendar.rs:1750-1780. Ours: base/calendar.blood:139.
+
+- **Terminal forms of the slider and code entry are not drawn** (useful, missing). The models offer Slider.cells/thumb_cell and Code.Cell.terminal_text; the views never use them.
+  nsh: crates/nsh-base/src/slider.rs:1040. Ours: base/slider.blood:146-210; base/otp_input.blood:135-166.
+
+- **The terminal view takes no other emulator** (marginal, missing). nsh's TerminalEmulatorFactory replaces the emulator; ours is fixed to vt.
+  nsh: crates/nsh-base/src/term/emulator.rs:178. Ours: packages/termview/view.blood.
+
+- **Terminal forms of the other controls are only partly there** (useful, missing). Trigger marks, disclosure triangles, menu marks, quote bars, one-row code entry and the like are listed in that package's features.
+  nsh: crates/nsh-base/src/terminal.rs:184. Ours: base/.

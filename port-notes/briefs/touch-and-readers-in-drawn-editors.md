@@ -179,3 +179,16 @@ Not possible or not verifiable on Linux
 - UI Automation under Wine: client support is partial (unverified); Narrator-like reading by unit cannot be confirmed.
 - CJK input methods in GTK/Chromium need an installed engine (unverified whether present); otherwise drive preedit through the test driver.
 - A system magnifier: needs host support (Android only in nsh).
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **Screen reader hears only the caret line's surroundings; no touch selection handles or edit menu** (essential, missing). Value given to readers is up to 1000 bytes each side of the caret on one line without selection (nsh gives the text with its selection); long press, handles and menu are in nsh touch.rs:284 and 432.
+  nsh: crates/nsh-base/src/editor/view.rs:1804. Ours: /tmp/claude-0/s/582132403189/scratchpad/read/base/editor.blood:209.
+
+- **No selection handles or edit menu on touch, and readers get only the visible rows as one value** (useful, behaves differently). nsh draws selectable native text rows; ours is a canvas, so a phone user can select a word but has no menu to copy it.
+  nsh: crates/nsh-base/src/term/mod.rs:680. Ours: base/terminal.blood:141.
+
+- **A drag near the edge of a scroll view does not scroll until the pointer is past a line of hidden text** (marginal, behaves differently). Window maximized with the scroll view reaching the screen's bottom edge: nsh scrolls when the drag is within 16 points of it; ours only reveals the end's line, so it may not move and is much slower.
+  nsh: crates/nsh-core/src/selection.rs:1439 (autoscroll_step: from 16 points inside the edge, 12-64 points per 16 ms). Ours: base/selectable.blood (DRAG_MS 50 and Reveal of the moving end).

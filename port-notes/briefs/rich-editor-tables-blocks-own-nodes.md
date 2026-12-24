@@ -182,3 +182,10 @@ Not possible or not verifiable on Linux: touch behaviour (only through `Env.touc
 4. Fold state: view only (as nsh) means two views fold separately and saved HTML keeps the old `open`.
 5. nsh's docs say pasting cells is not ported in one place (`docs/dev/rich-editor.md`, Tables model) and describe it in another; ours has the model, so wire it when HTML paste lands.
 6. Parts list of nsh says the caret is 2 wide, `render.rs:49` draws 1.5; take 1.5 unless the gallery shows otherwise.
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **Block images that do not fit where the split puts them are not moved on** (marginal, missing). With a node type that holds exactly fixed textblocks (nsh's details summary, or an app's own), JSON with an image in that textblock: ours gets .None from create_and_fill and leaves the node unsplit, so the image stays inside the text and the document fails the check. nsh's moved_on puts the image in the next place that takes it. The built-in kit has no such node yet.
+  nsh: crates/nsh-base/src/rich_editor/formats/block_image.rs:99. Ours: packages/richtext/block_image.blood:47.

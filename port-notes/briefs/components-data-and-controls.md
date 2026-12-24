@@ -161,3 +161,40 @@ Not possible or not verifiable on Linux: platform bounce and momentum of a real 
 - Carousel slides of different sizes (carousel.md:155) appears among the gaps but is not in the feature list; assumed out.
 - Content fades use one color over the content (scroll.md:64 wants a mask); needs core/host work, assumed out.
 - New `ListEvent` variants vs a separate `list_events` function, so existing matches do not break.
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **Remaining option gaps: button selected, hint, role, touch area, own content, press down and up, styles per state, busy told; toggle press events; own mark and looks per state for checkbox and radio** (useful, missing). Already in the open package's feature and gap list.
+  nsh: crates/nsh-base/src/button.rs:14-66. Ours: base/button.blood:8-23.
+
+- **Avatar fallback takes no content closure and the picture does not fade in** (marginal, missing). Only a text or an icon can stand in for the picture.
+  nsh: crates/nsh-base/src/avatar.rs:68. Ours: base/avatar.blood:13.
+
+- **Lists offer no keyboard dismissal, bounce or wheel settings** (useful, missing). A chat on a phone cannot make dragging the list put the keyboard away (nsh keyboardDismissMode on-drag/interactive; also tap keyboard, bounces, smooth wheel, wheel step, deceleration, which lists share with Scroll). base.list passes only x, y and bars to ScrollAxes and ListOptions has no field for the rest, although native ScrollAxes has them.
+  nsh: website/elements/list.md:135. Ours: base/list.blood:198.
+
+- **A list does not tell the size of its content** (marginal, missing). nsh sends onContentSizeChange once rows are measured (to size a popup to its list, say); ListEvent has no such case.
+  nsh: crates/nsh-core/src/core/lists.rs:88. Ours: base/list.blood:83.
+
+- **Code field lacks one-time-code autofill and turns correction on for letter codes** (useful, missing). No autofill .OneTimeCode, so iOS and Android do not offer the code from a message; an .Alphanumeric code is purpose .Text, so it is autocorrected with sentence capitals.
+  nsh: crates/nsh-base/src/otp_input.rs:513-519. Ours: base/otp_input.blood:76.
+
+- **A shown password is corrected and learned by the keyboard** (useful, defect). Reveal turns purpose into .Text, so the field is no longer secret and autocorrect applies (the package's plan already names this).
+  nsh: crates/nsh-base/src/number_input.rs:478. Ours: base/text_input.blood:80; native/fields.blood:112.
+
+- **No own content for number buttons and affixes or slider thumbs; no cell looks by state or caret look for codes** (useful, missing). nsh takes app slots and per-state styles; ours takes text, icons and one cell style.
+  nsh: crates/nsh-base/src/number_input.rs:68-96. Ours: base/number_input.blood:37-39; base/otp_input.blood:39-40; base/slider.blood:201-207.
+
+- **A screen reader cannot step through a chart's rows** (useful, missing). nsh offers increment and decrement actions on the plot; ours has role Image with a value and no actions.
+  nsh: crates/nsh-base/src/plot/mod.rs:1420. Ours: base/chart.blood:143.
+
+- **Tick texts cannot come from a function of the app** (useful, missing). nsh takes a tickFormat function of value and index; ours offers fixed wordings and a list of texts.
+  nsh: crates/nsh-base/src/plot/axis.rs:65. Ours: packages/plot/ticks.blood:248.
+
+- **No app content at places of the data or own motion curves** (useful, missing). nsh takes easing, delay and springs per motion and lets the app put elements and styled texts at data points; our Timing is four durations and a Note is bare text.
+  nsh: crates/nsh-base/src/plot/mod.rs:138. Ours: packages/charts/chart.blood:6.
+
+- **Table header, body and footer are said as plain groups, not row groups** (marginal, behaves differently). A screen reader on a base.table with header and body hears generic groups; nsh gives all three the RowGroup role (table.rs:45, 53, 61). native.Role.RowGroup exists (for-others.md:10 asks for the change).
+  nsh: crates/nsh-base/src/table.rs:45. Ours: base/table.blood:56.

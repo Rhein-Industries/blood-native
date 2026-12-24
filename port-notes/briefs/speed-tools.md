@@ -278,3 +278,10 @@ publish ours and cite nsh's with their machine, clearly not comparable.
 3. Where the tools live: `devtools/` is created by another package and, per the plan for real windows, depends on
    `desktop`; the pure model must not live there. If you add a top-level folder, list it in `r:workspace.blood`.
 4. Timing fields on `Update`, or a `Scene` field read by the host. The second touches fewer callers.
+
+## Checked findings that belong to this package
+
+Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobody ran them. Repair them with this package, or say why not.
+
+- **No frame-time monitor in the terminal (--fps, Ctrl+H P)** (marginal, missing). nsh can show frame timings in the terminal; ours offers only --trace into the log.
+  nsh: crates/nsh-tui-host/src/lib.rs:64-66. Ours: console/switches.blood:20-30.

@@ -8,7 +8,7 @@
 
 typedef struct {
     uint8_t kind;
-    char *tag, *title, *body, *sound;
+    char *tag, *title, *body, *sound, *picture;
     gboolean silent;
     char **buttons; /* id, label, id, label, ... */
 } Request;
@@ -27,6 +27,7 @@ static void free_request(Request *r) {
     g_free(r->title);
     g_free(r->body);
     g_free(r->sound);
+    g_free(r->picture);
     g_strfreev(r->buttons);
     g_free(r);
 }
@@ -138,6 +139,7 @@ static void show(GDBusConnection *bus) {
     else if (*current->sound)
         g_variant_builder_add(&hints, "{sv}", g_path_is_absolute(current->sound) ? "sound-file" : "sound-name",
                               g_variant_new_string(current->sound));
+    if (*current->picture) g_variant_builder_add(&hints, "{sv}", "image-path", g_variant_new_string(current->picture));
     g_autofree char *body = takes_markup ? g_markup_escape_text(current->body, -1) : g_strdup(current->body);
     guint32 old = GPOINTER_TO_UINT(g_hash_table_lookup(numbers, current->tag));
     GVariant *args = g_variant_new("(susssasa{sv}i)", app_name, old, "", current->title, body, &actions, &hints, -1);
@@ -246,6 +248,7 @@ void notices_ask(uint8_t kind, const char *tag, In *in) {
         }
         g_ptr_array_add(buttons, NULL);
         r->buttons = (char **)g_ptr_array_free(buttons, FALSE);
+        r->picture = in_text(in);
     }
     g_queue_push_tail(&waiting, r);
     go_on();

@@ -1,0 +1,172 @@
+// Ported from nsh crates/nsh-core/src/runtime/net.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// TCP: a connection that carries bytes both ways, for servers that speak neither HTTP nor WebSocket.
+namespace net
+
+/// Where to connect to.
+pub struct Tcp {
+    /// A name or an address: `example.com`, `192.0.2.7`, `::1`.
+    pub host: str
+    pub port: u16
+    /// Whether it is within TLS from the first byte on. Not on Windows.
+    pub tls: bool = false
+    pub connect_limit: f64 = 30000.0
+    /// Through a proxy only if one is named, or `.System`.
+    pub proxy: Proxy = .None
+}
+
+/// An open connection. `close` ends it.
+pub linear struct Stream {
+    priv id: u64
+    priv host: str
+    /// What came while it waited for something else.
+    priv early: Vec<Vec<u8>> = []
+    priv over: bool = false
+    priv broken: Option<Why> = .None
+}
+
+priv fn Stream.failed(s: Stream, move why: Why) -> Failure { Failure { of: s.host.clone(), why: move why } }
+
+/// Connects. It looks for the host by IPv6 and IPv4 and takes the way that works first.
+pub fn Tcp.open(c: Tcp) -> Stream needs { Net } fails { Failure } {
+    let host = if c.host.contains(":") && !c.host.starts_with("[") { "[${c.host}]" } else { c.host.clone() }
+    let url = "${if c.tls { "https" } else { "http" }}://$host:${c.port}"
+    let u = web_address(url)?
+    // `example.com/x` or `me@example.com` would end up somewhere else.
+    if c.port == 0 || c.host.is_empty() || u.path != "/" || u.userinfo != "" || u.query.is_some() || u.fragment.is_some() || port_of(u) != c.port {
+        fail Failure { of: c.host.clone(), why: .Wrong("${std.text.fmt_quoted("${c.host}:${c.port}")} is not a host and a port") }
+    }
+    let id = Net.begin(Call { kind: .Connection, url: "${u.scheme}://${u.host}:${c.port}/", connect_limit: c.connect_limit, proxy: c.proxy.clone() })?
+    let s = Stream { id, host: u.host.clone() }
+    let until = now_ms() + c.connect_limit + 1000.0
+    while true {
+        let why: Why = match (move Net.next(id, std.f64.max(until - now_ms(), 0.0))) {
+            .Reached => return s
+            .Failed(why) => why.clone()
+            .Nothing => if std.tasks.scope_cancelled() { .Cancelled } else if now_ms() >= until { .TimedOut(.Connect) } else { continue }
+            _ => .Dropped("")
+        }
+        s.close()
+        fail Failure { of: u.host.clone(), why }
+    }
+    s.close()
+    fail Failure { of: u.host.clone(), why: .Cancelled }
+}
+
+/// The next bytes, as many as there are. Waits up to `ms` milliseconds for them, or without end if that is
+/// negative, and fails with `.TimedOut` after that. `.None`: the other side has said all.
+pub fn Stream.read(mut s: Stream, ms: f64 = -1.0) -> Option<Vec<u8>> needs { Net } fails { Failure } {
+    if !s.early.is_empty() { return .Some(s.early.remove(0) ?? []) }
+    if !s.over && !s.wait(ms)? { fail s.failed(.TimedOut(.Answer)) }
+    if !s.early.is_empty() { return .Some(s.early.remove(0) ?? []) }
+    if s.broken is .Some(why) { fail s.failed(why.clone()) }
+    .None
+}
+
+/// Sends bytes. Returns once the system has them all, so nothing piles up behind a slow server.
+pub fn Stream.write(mut s: Stream, bytes: [u8]) needs { Net } fails { Failure } {
+    let until = now_ms() + 30000.0
+    let waiting = if s.over { 1 } else { Net.write(s.id, bytes, .Bytes) }
+    while waiting > 0 {
+        if s.over { fail s.failed(if s.broken is .Some(why) { why.clone() } else { .Dropped("") }) }
+        if now_ms() >= until { fail s.failed(.TimedOut(.Whole)) }
+        // What comes is kept. If that is a lot, only a look now and then is left.
+        if s.early.len() < 64 { let _ = s.wait(1000.0)? } else { let _ = std.sync.WaitFlag.new().wait_timeout(5_000_000) }
+        if std.tasks.scope_cancelled() { fail s.failed(.Cancelled) }
+        waiting = Net.write(s.id, [], .Bytes)
+    }
+}
+
+/// Says that nothing more is sent. The other side can still answer. Within TLS it does nothing.
+pub fn Stream.finish(mut s: Stream) needs { Net } { Net.finish(s.id, 0, "") }
+
+/// Ends the connection.
+pub fn Stream.close(move s: Stream) needs { Net } {
+    let Stream { id, .. } = move s
+    Net.end(id)
+}
+
+/// Waits for the next that happens. `false` if nothing did.
+priv fn Stream.wait(mut s: Stream, ms: f64) -> bool needs { Net } fails { Failure } {
+    let until = now_ms() + ms
+    while true {
+        match (move Net.next(s.id, if ms < 0.0 { -1.0 } else { std.f64.max(until - now_ms(), 0.0) })) {
+            .Data(bytes) => s.early.push(bytes.clone())
+            .End => s.over = true
+            .Failed(why) => {
+                s.over = true
+                s.broken = .Some(why.clone())
+            }
+            .Nothing => {
+                if std.tasks.scope_cancelled() { fail s.failed(.Cancelled) }
+                if ms >= 0.0 && now_ms() >= until { return false }
+                continue
+            }
+            // It went out.
+            .Sent { .. } => return true
+            _ => continue
+        }
+        return true
+    }
+    false
+}
+
+/// Connects, gives `hear` the bytes that come, and sends what the app hands to the work with `work.send`,
+/// until the other side ends the connection. `work.end_input` says that nothing more is sent. `false` from
+/// `hear` ends it.
+///
+///     .Watch => .Ended(try net.exchange(net.Tcp { host: "example.com", port: 9000 }, mut t) { mut t, move bytes => t.tell(.Got(bytes)) })
+pub fn exchange<Msg>(c: Tcp, mut t: work.Task<Msg>, hear: (mut work.Task<Msg>, move Vec<u8>) -> bool) needs { Net, std.tasks.Tasks } fails { Failure } {
+    let s = c.open()?
+    let ears = t.ears()
+    let end: Result<(), Failure> = .Ok(())
+    if ears.apart {
+        let id = s.id
+        scope {
+            let scoped = std.tasks.scope_token()
+            let mouth = fork { pour(ears, id) }
+            end = try take_all(mut s, mut t, hear)
+            scoped.cancel()
+            std.tasks.Task.join_ok(move mouth)
+        }
+    } else {
+        pour(ears, s.id)
+        end = try take_all(mut s, mut t, hear)
+    }
+    ears.close()
+    s.close()
+    end?
+}
+
+priv fn take_all<Msg>(mut s: Stream, mut t: work.Task<Msg>, hear: (mut work.Task<Msg>, move Vec<u8>) -> bool) needs { Net } fails { Failure } {
+    while true {
+        // `.Sent` means that something moved, not that there is something to hear.
+        if s.early.is_empty() && !s.over {
+            let _ = s.wait(-1.0)?
+            continue
+        }
+        let got = s.read()?
+        let .Some(bytes) = move got else { return }
+        if !hear(mut t, move bytes) { return }
+    }
+}
+
+/// Sends what comes from the app.
+priv fn pour(ears: work.Ears, id: u64) needs { Net } {
+    while true {
+        match ears.heard() {
+            .Bytes(bytes) => {
+                let waiting = Net.write(id, bytes, .Bytes)
+                while waiting > MOST_WAITING {
+                    let _ = std.sync.WaitFlag.new().wait_timeout(5_000_000)
+                    if std.tasks.scope_cancelled() { return }
+                    waiting = Net.write(id, [], .Bytes)
+                }
+            }
+            .Nothing => return
+            .End => {
+                if !std.tasks.scope_cancelled() { Net.finish(id, 0, "") }
+                return
+            }
+        }
+    }
+}

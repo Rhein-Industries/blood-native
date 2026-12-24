@@ -15,6 +15,7 @@ void bn_gnustep_begin(void);
  * and notifications say so as on a Mac. */
 typedef struct { BOOL dark, contrast, still, rtl; } BnSettings;
 void bn_gnustep_settings(BnSettings s);
+extern BOOL bn_gnustep_logs_out; /* the next request to quit comes from a logout */
 
 /* ---- Core Graphics ---- */
 

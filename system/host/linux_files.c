@@ -172,6 +172,7 @@ static void on_chosen(GObject *dialog, GAsyncResult *result, gpointer data) {
     const char *const *buttons = gtk_alert_dialog_get_buttons(GTK_ALERT_DIALOG(dialog));
     Out *o = event(BN_TELL_CHOSEN, tag);
     out_u32(o, error || button < 0 || !buttons || !buttons[0] ? BN_SYS_NONE : (uint32_t)button);
+    out_text(o, "");
     tell(o);
 }
 
@@ -179,6 +180,10 @@ void alert_ask(const char *tag, In *in) {
     g_autofree char *title = in_text(in), *text = in_text(in);
     g_auto(GStrv) buttons = in_texts(in);
     uint32_t cancel = in_u32(in), preferred = in_u32(in);
+    if (in_u8(in)) {
+        failed(tag, BN_NO_UNAVAILABLE, "a message box on Linux has no field to type in");
+        return;
+    }
     for (int i = 0; buttons[i]; i++) {
         char *written = buttons[i];
         buttons[i] = plain_label(written);

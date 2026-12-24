@@ -107,6 +107,7 @@ void states_of_window(void);
 void beside_a_field(void);
 void key_that_never_came_up(void);
 void places_of_a_press(void);
+void shared_finger(void);
 void first_orders(void);
 void by_a_view(void); /* without a window manager */
 

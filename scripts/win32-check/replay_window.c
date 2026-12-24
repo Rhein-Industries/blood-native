@@ -743,6 +743,7 @@ void page_window(void) {
     beside_a_field();
     key_that_never_came_up();
     places_of_a_press();
+    shared_finger();
     put_away();
     lose_the_card();
     on_the_title();

@@ -913,7 +913,7 @@ static void restore(void) {
 /* Carries out one operation, of which `in` has the bytes. */
 static void carry_out(uint8_t op, BnIn *in) {
     BnView *v = NULL;
-    if ((op >= BN_OP_REMOVE && op <= BN_OP_EXTENT) || op == BN_OP_FOCUS || (op >= BN_OP_REVEAL && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT) v = bn_find(bn_u64(in));
+    if ((op >= BN_OP_REMOVE && op <= BN_OP_TOUCH) || op == BN_OP_FOCUS || (op >= BN_OP_REVEAL && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT) v = bn_find(bn_u64(in));
     switch (op) {
     case BN_OP_CREATE: create(in); break;
     case BN_OP_REMOVE: remove_view(v); bn_ask_paint(); break;
@@ -939,6 +939,7 @@ static void carry_out(uint8_t op, BnIn *in) {
     case BN_OP_WANTS: { uint32_t w = bn_u32(in); if (v && !in->bad) bn_set_wants(v, w); break; }
     case BN_OP_ACCESS: { BnAccess a = bn_access(in); if (v && !in->bad) bn_access_set(v, a); break; }
     case BN_OP_EXTENT: { float w = bn_f32(in), h = bn_f32(in); if (v && !in->bad) { v->extent_w = w; v->extent_h = h; bn_redraw(v); } break; }
+    case BN_OP_TOUCH: { BnTouch t = bn_touch(in); if (v && !in->bad) { v->shares = !t.for_good; v->ways = t.ways; } break; }
     case BN_OP_FOCUS: if (v && bn_can_focus(v)) { bn_reveal(v); bn_focus(v, BN_BY_APP); bn_focus_given = TRUE; } break;
     case BN_OP_BLUR: bn_focus(NULL, BN_BY_APP); break;
     case BN_OP_REVEAL: if (v) bn_reveal(v); break;

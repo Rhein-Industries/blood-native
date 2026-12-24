@@ -186,6 +186,36 @@ void places_of_a_press(void) {
     remove_all();
 }
 
+/* A row that can be swiped lies in a list that scrolls, and can be pressed. */
+void shared_finger(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_SCROLL, 0); frame(1, 0, 0, 300, 200); wants(1, BN_WANTS_SCROLL);
+    op(BN_OP_CONTENT, 1); put32(3); put8(0); put8(1); put8(1);
+    op(BN_OP_EXTENT, 1); putf(300); putf(900);
+    create(2, 1, 0, BN_KIND_VIEW, 0); frame(2, 0, 0, 300, 150); wants(2, BN_WANTS_POINTER);
+    op(BN_OP_TOUCH, 2); for (int i = 0; i < 4; i++) putf(0); put8(BN_WAY_LEFT | BN_WAY_RIGHT); put8(0); putf(0); put8(0);
+    create(3, 2, 0, BN_KIND_VIEW, 0); frame(3, 0, 0, 300, 60); wants(3, BN_WANTS_PRESS);
+    end();
+    said(ANY);
+    bn_touched(0, 100, 30); bn_touched(2, 100, 30);
+    const char *s = said(ONLY(BN_EV_PRESS));
+    same("a tap presses what is in it", s, "press #3=1");
+    bn_touched(0, 100, 100); bn_touched(1, 100, 70); bn_touched(1, 100, 40); Sleep(100); bn_touched(2, 100, 40);
+    s = said(ONLY(BN_EV_POINTER) | ONLY(BN_EV_SCROLL));
+    check("a finger that goes up scrolls the list, and the row hears nothing", strncmp(s, "scroll #1=", 10) == 0 && !strstr(s, "pointer"), "%s", s);
+    begin(); op(BN_OP_SCROLL_TO, 1); putf(0); putf(0); put8(0); end();
+    said(ANY);
+    bn_touched(0, 100, 30); bn_touched(1, 60, 32); bn_touched(1, 40, 32); bn_touched(2, 40, 32);
+    char got[200] = "";
+    for (Event e; take_event(150, &e);) if (e.kind == BN_EV_POINTER || e.kind == BN_EV_SCROLL || e.kind == BN_EV_PRESS) snprintf(got + strlen(got), sizeof got - strlen(got), "%u/%x of %g at %.0f; ", e.kind, e.code, e.d, e.a);
+    same("one that goes aside is the row's", got, "7/10000 of 1 at 100; 7/10001 of 1 at 40; 7/10002 of 1 at 40; ");
+    begin(); op(BN_OP_TOUCH, 2); for (int i = 0; i < 4; i++) putf(0); put8(0); put8(1); putf(0); put8(0); end();
+    bn_touched(0, 100, 100); bn_touched(1, 100, 40); bn_touched(2, 100, 40);
+    s = said(ONLY(BN_EV_POINTER) | ONLY(BN_EV_SCROLL));
+    check("and every one, if the row wants it for good", strstr(s, "pointer #2=0:") && !strstr(s, "scroll"), "%s", s);
+    remove_all();
+}
+
 /* A key that goes down in one window and comes up in another one says nothing when it is pressed again. */
 void key_that_never_came_up(void) {
     begin();

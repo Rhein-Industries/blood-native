@@ -1,0 +1,182 @@
+/// The list of an app's shortcuts: what a sheet that shows them and a settings page that changes them
+/// have in common.
+namespace keymap
+
+/// An action as the user knows it. The app lists those that people should find.
+@derive(Eq)
+pub struct ListedAction {
+    /// As the tables name it: `editor::Rename`.
+    pub action: str
+    pub title: str
+    /// The heading it stands under. Actions of one group follow each other.
+    pub group: str = ""
+    /// The context its keys are for, written as in the app's table. Empty: everywhere.
+    pub context: str = ""
+    /// What the table passes the action, for one that is listed several times.
+    pub args: Option<std.json.Value> = .None
+}
+
+pub fn ListedAction.runs(item: ListedAction) -> Action { Action { name: item.action.clone(), args: item.args.clone() } }
+priv fn ListedAction.applies(item: ListedAction) -> Option<str> { if item.context.is_empty() { .None } else { .Some(item.context.clone()) } }
+
+/// The keys of each of `items`, in the context it is listed with and wherever the focus is.
+pub fn Keymap.chords_of(map: Keymap, items: [ListedAction]) -> Vec<Vec<Chord>> {
+    let known: Map<str, Vec<u64>> = Map.new()
+    let contexts: Vec<Option<Predicate>> = []
+    for i in 0..items.len {
+        let same = known.remove(items[i].action) ?? []
+        same.push(i)
+        known.insert(items[i].action.clone(), same)
+        contexts.push((try { read_context(items[i].applies())? } catch { Error { .. } => .None }))
+    }
+    let found: Vec<Vec<Chord>> = Vec.filled(items.len, [])
+    for binding in map.active_bindings() {
+        let .Some(runs) = binding.action else { continue }
+        let .Some(those) = known.get_view(runs.name) else { continue }
+        for n in 0..those.len() {
+            let i = those[n]
+            if items[i].args == runs.args && contexts[i] == binding.context { found[i].push(binding.chord.clone()) }
+        }
+    }
+    found
+}
+
+/// Whether `item` is what someone looks for who types `query`: each word of it is in the title, in the
+/// group or in the keys, whether as they are shown or as a table has them.
+pub fn ListedAction.matches(item: ListedAction, chords: [Chord], query: str, os: Os, apple_keyboard: bool = false) -> bool {
+    let words = [w.clone() for w in std.text.lower(query).split(" ") if !w.is_empty()]
+    if words.is_empty() { return true }
+    let text = "${item.title} ${item.group}"
+    for c in chords { text.push(" ${c.label(os, apple_keyboard)} $c") }
+    let where_ = std.text.lower(text)
+    for w in words { if !where_.contains(w) { return false } }
+    true
+}
+
+/// What the user wants to change and has to think about first.
+@derive(Eq)
+pub enum KeyQuestion {
+    /// The keys that the item at `item` should get run something else now. `runs` is that action's title.
+    Taken { item: u64, chord: Chord, runs: str }
+    /// All of the user's shortcuts are to go.
+    ResetAll
+}
+
+/// Keys that nothing can have, or that name nothing.
+@derive(Eq)
+pub struct KeyRefusal {
+    /// The item that should get them.
+    pub item: u64
+    /// `alt+f4`
+    pub keys: str
+    /// `it closes the window`
+    pub why: str
+}
+
+/// A page where the user changes the shortcuts.
+@derive(Eq, Default)
+pub struct KeySettings {
+    pub query: str = ""
+    pub question: Option<KeyQuestion> = .None
+    pub refused: Option<KeyRefusal> = .None
+    /// The item that the question or the refusal is about, for `follow`.
+    pub about: Option<ListedAction> = .None
+}
+
+/// Tells the page what is listed now. If that has changed, a question and a refusal stay with their item,
+/// and go when it is gone. Call it before the others.
+pub fn KeySettings.follow(mut page: KeySettings, items: [ListedAction]) {
+    let .Some(about) = page.about else { return }
+    let was: u64 = match page.question { .Some(.Taken { item, .. }) => item, _ => if page.refused is .Some(r) { r.item } else { return } }
+    if was < items.len && items[was].is_same(about) { return }
+    let now: Option<u64> = .None
+    for i in 0..items.len { if now.is_none() && items[i].is_same(about) { now = .Some(i) } }
+    if page.question is .Some(.Taken { chord, runs, .. }) {
+        page.question = if now is .Some(item) { .Some(.Taken { item, chord: chord.clone(), runs: runs.clone() }) } else { .None }
+    }
+    if page.refused is .Some(r) {
+        page.refused = if now is .Some(item) { .Some(KeyRefusal { item, keys: r.keys.clone(), why: r.why.clone() }) } else { .None }
+    }
+}
+
+/// Whether both stand for the same keys, whatever they are called.
+priv fn ListedAction.is_same(a: ListedAction, b: ListedAction) -> bool { a.action == b.action && a.context == b.context && a.args == b.args }
+
+/// The user gave the item at `at` other keys: `ctrl+shift+k`, or `""` for none. Returns whether the map
+/// changed. If not, the page has a question or a refusal to show.
+pub fn KeySettings.record(mut page: KeySettings, mut map: Keymap, items: [ListedAction], at: u64, keys: str) -> bool {
+    page.question = .None
+    page.refused = .None
+    if at >= items.len { return false }
+    page.about = .Some(items[at].clone())
+    try {
+        let chord: Option<Chord> = if keys.is_empty() { .None } else { .Some(Chord.parse(keys, map.os, map.apple)?) }
+        if chord is .Some(new) {
+            // Said at once, not after a question.
+            if new.reserved(map.os) is .Some(why) { fail Error { message: why } }
+            for c in map.conflicts(new, items[at].runs(), items[at].applies())? {
+                if c.clash != .Same || !c.same_context { continue }
+                page.question = .Some(.Taken { item: at, chord: new.clone(), runs: title_of(items, c.binding) })
+                return false
+            }
+        }
+        map.rebind(items[at].runs(), chord, items[at].applies())?
+        true
+    } catch { Error { message } => {
+        page.refused = .Some(KeyRefusal { item: at, keys: keys.clone(), why: message })
+        false
+    } }
+}
+
+/// The user answered the question. Returns whether the map changed.
+pub fn KeySettings.answer(mut page: KeySettings, mut map: Keymap, items: [ListedAction], yes: bool) -> bool {
+    let .Some(asked) = std.mem.replace(mut page.question, .None) else { return false }
+    if !yes { return false }
+    match asked {
+        .ResetAll => { map.reset_all(); true },
+        .Taken { item, chord, .. } => {
+            if item >= items.len { return false }
+            try { map.rebind(items[item].runs(), .Some(chord.clone()), items[item].applies())?; true } catch { Error { message } => {
+                page.refused = .Some(KeyRefusal { item, keys: "$chord", why: message })
+                false
+            } }
+        },
+    }
+}
+
+/// Gives the item at `at` the keys that it has without the user.
+pub fn KeySettings.reset(mut page: KeySettings, mut map: Keymap, items: [ListedAction], at: u64) -> bool {
+    page.question = .None
+    page.refused = .None
+    if at >= items.len { return false }
+    (try map.reset(items[at].runs(), items[at].applies())).is_ok()
+}
+
+/// What the action of `binding` is called in the list, or its name if it is not listed.
+priv fn title_of(items: [ListedAction], binding: ActionBinding) -> str {
+    let .Some(runs) = binding.action else { return "" }
+    let named: Option<str> = .None
+    for item in items {
+        if item.action != runs.name { continue }
+        if item.args == runs.args { return item.title.clone() }
+        if named.is_none() { named = .Some(item.title.clone()) }
+    }
+    named ?? runs.name.clone()
+}
+
+/// What a keystroke's keys are called one by one: `["Ctrl", "Shift", "K"]`, or `["⇧", "⌘", "K"]` on
+/// Apple's keyboards.
+pub fn Keystroke.caps(stroke: Keystroke, os: Os, apple_keyboard: bool = false) -> Vec<str> {
+    let caps: Vec<str> = []
+    let m = stroke.modifiers
+    let plain = Keystroke { modifiers: Modifiers {}, ..stroke }
+    let last = plain.label(os, apple_keyboard)
+    for one in [Modifiers { ctrl: m.ctrl }, Modifiers { alt: m.alt }, Modifiers { shift: m.shift }, Modifiers { cmd: m.cmd }] {
+        if !one.ctrl && !one.alt && !one.shift && !one.cmd { continue }
+        let label = Keystroke { modifiers: one, ..stroke }.label(os, apple_keyboard)
+        let name = label[0..label.len() - last.len()]
+        caps.push(if name.ends_with("+") { name[0..name.len - 1].clone() } else { name.clone() })
+    }
+    caps.push(last)
+    caps
+}

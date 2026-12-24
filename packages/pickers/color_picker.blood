@@ -1,0 +1,452 @@
+// Ported from nsh crates/nsh-base/src/color_picker/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A color picker is one `ColorPicker`, which holds the color, and any number of parts that change
+/// it: a `ColorArea`, `ColorSlider`s, `ColorField`s, swatches and an `EyeDropper`. A part takes the
+/// picker with each input and returns what the picker reports.
+///
+/// When a part or its picker is disabled, call the part's `cancel` once and take the keyboard focus
+/// off it.
+namespace pickers
+
+/// `text` is the color as the picker's `format` writes it.
+@derive(Eq) pub enum ColorEvent {
+    /// The color changed, and may go on changing with the pointer or the text.
+    Change { color: style.Color, text: str }
+    /// The user is done with a change. It also comes when the color ends as it was.
+    End { color: style.Color, text: str }
+}
+
+pub struct ColorPicker {
+    model: ColorModel
+    /// How the events write the color.
+    pub format: ColorFormat = .Hex
+    pub disabled: bool = false
+    /// The layout runs from right to left: the area and horizontal sliders start at the right.
+    pub rtl: bool = false
+    reported: Vec<Reported> = []
+    /// The color the app held last.
+    followed: Option<style.Color> = .None
+}
+
+/// A reported color, and the color its text is read as, which rounding may move off it.
+@derive(Copy) priv struct Reported { color: style.Color, read: Option<style.Color> }
+
+/// How many reports an app can be behind with setting the color back.
+priv const MAX_REPORTED: u64 = 32
+
+pub fn ColorPicker.new(color: style.Color) -> ColorPicker { ColorPicker { model: ColorModel.new(color) } }
+
+pub fn ColorPicker.model(p: ColorPicker) -> view ColorModel { p.model }
+
+pub fn ColorPicker.color(p: ColorPicker) -> style.Color { p.model.color() }
+
+/// The color as `format` writes it.
+pub fn ColorPicker.text(p: ColorPicker) -> str { p.model.format(p.format) }
+
+/// Takes the color the app holds, for an app that keeps its own. Call it at every update, or when
+/// that color changes. A color the picker reported is only the app following, maybe late, so the
+/// picker keeps what the user has set since.
+///
+/// The same color again after a report says that the app did not take the change, and the picker
+/// goes back to it. So an app that answers after the next update calls it only when its color
+/// changes.
+pub fn ColorPicker.follow(mut p: ColorPicker, color: style.Color) {
+    let at = p.reported.find_index { r => r.color == color || r.read == Option.Some(color) }
+    if at is .Some(i) {
+        p.reported.drop_front(i + 1)
+        p.followed = .Some(color)
+        return
+    }
+    // Rounding may have moved the color off the channels it was reported with, which are to stay.
+    if p.reported.is_empty() && p.followed == Option.Some(color) { return }
+    p.followed = .Some(color)
+    p.reported.clear()
+    if color != p.model.color() { p.model = p.model.follow(color) }
+}
+
+/// A press on a swatch of `color`, or any other choice of a whole color.
+pub fn ColorPicker.pick(mut p: ColorPicker, color: style.Color) -> Vec<ColorEvent> {
+    let out: Vec<ColorEvent> = []
+    if p.disabled { return out }
+    let next = p.model.follow(color)
+    p.change(move next, mut out)
+    p.end(mut out)
+    out
+}
+
+/// The user chose another way to write the color. The color stays, and its new text is reported.
+pub fn ColorPicker.write_as(mut p: ColorPicker, format: ColorFormat) -> Vec<ColorEvent> {
+    let out: Vec<ColorEvent> = []
+    if p.disabled || format == p.format { return out }
+    p.format = format
+    p.end(mut out)
+    out
+}
+
+/// Whether a swatch of `color` shows as selected.
+pub fn ColorPicker.is_picked(p: ColorPicker, color: style.Color) -> bool { color == p.model.color() }
+
+/// What to call a swatch that has no name of its own.
+pub fn swatch_label(color: style.Color) -> str { ColorModel.new(color).format(.Hex) }
+
+priv fn ColorPicker.report(mut p: ColorPicker) -> str {
+    let text = p.text()
+    if p.reported.len() == MAX_REPORTED { p.reported.drop_front(1) }
+    p.reported.push(Reported { color: p.model.color(), read: css_color(text) })
+    text
+}
+
+/// Sets the color and reports it, if it differs. Channels count, not only the color they show.
+priv fn ColorPicker.change(mut p: ColorPicker, move next: ColorModel, mut out: Vec<ColorEvent>) -> bool {
+    if next == p.model { return false }
+    p.model = move next
+    let text = p.report()
+    out.push(.Change { color: p.model.color(), text })
+    true
+}
+
+priv fn ColorPicker.end(mut p: ColorPicker, mut out: Vec<ColorEvent>) {
+    let text = p.report()
+    out.push(.End { color: p.model.color(), text })
+}
+
+// Moving along a range.
+
+@derive(Copy) priv enum Nudge { By(f64), Min, Max }
+
+/// Ten steps with Shift and by page.
+priv fn nudge_of(press: Press) -> Option<Nudge> {
+    let steps = if press.shift { 10.0 } else { 1.0 }
+    match press.key {
+        .Right => .Some(.By(steps))
+        .Up => .Some(.By(steps))
+        .Left => .Some(.By(-steps))
+        .Down => .Some(.By(-steps))
+        .PageUp if !press.shift => .Some(.By(10.0))
+        .PageDown if !press.shift => .Some(.By(-10.0))
+        .Home if !press.shift => .Some(.Min)
+        .End if !press.shift => .Some(.Max)
+        _ => .None
+    }
+}
+
+// The area.
+
+/// A square of one hue: saturation along the reading direction, brightness from the bottom up.
+@derive(Copy) pub struct ColorArea {
+    pub disabled: bool = false
+    drag: Option<Dragging> = .None
+}
+
+/// `grab` is how far from the thumb a slider's thumb was taken.
+@derive(Copy) priv struct Dragging { changed: bool = false, grab: f64 = 0.0 }
+
+pub fn ColorArea.new() -> ColorArea { ColorArea {} }
+
+pub fn ColorArea.is_dragging(a: ColorArea) -> bool { a.drag.is_some() }
+
+/// The center of the thumb in an area drawn in `frame`.
+pub fn ColorArea.thumb(a: ColorArea, p: ColorPicker, frame: layout.Rect) -> layout.Point {
+    let s = p.model.hsb[1] / 100.0
+    let x = if p.rtl { 1.0 - s } else { s }
+    layout.Point { x: frame.x + x * frame.w, y: frame.y + (1.0 - p.model.hsb[2] / 100.0) * frame.h }
+}
+
+/// The pointer went down at `at`, on the area or its thumb: the thumb goes there and follows it.
+pub fn ColorArea.press(mut a: ColorArea, mut p: ColorPicker, frame: layout.Rect, at: layout.Point) -> Vec<ColorEvent> {
+    if a.disabled || p.disabled { return [] }
+    a.drag = .Some(Dragging {})
+    a.drag_to(mut p, frame, at)
+}
+
+/// The pointer that pressed the area is at `at`, which may be outside of it.
+pub fn ColorArea.drag_to(mut a: ColorArea, mut p: ColorPicker, frame: layout.Rect, at: layout.Point) -> Vec<ColorEvent> {
+    if a.disabled || p.disabled { return a.cancel(mut p) }
+    if frame.w <= 0.0 || frame.h <= 0.0 { return [] }
+    let across = std.f64.clamp((at.x - frame.x) / frame.w, 0.0, 1.0)
+    let down = std.f64.clamp((at.y - frame.y) / frame.h, 0.0, 1.0)
+    drag_area_to(mut a, mut p, if p.rtl { 1.0 - across } else { across }, 1.0 - down)
+}
+
+/// Moves the thumb to a saturation and a brightness from 0 to 1, in whole percents.
+priv fn drag_area_to(mut a: ColorArea, mut p: ColorPicker, s: f64, b: f64) -> Vec<ColorEvent> {
+    let out: Vec<ColorEvent> = []
+    let .Some(drag) = a.drag else { return out }
+    let next = p.model.with_channels(.Hsb, [p.model.hsb[0], std.f64.round(s * 100.0), std.f64.round(b * 100.0)])
+    if p.change(move next, mut out) { a.drag = .Some(Dragging { changed: true, ..drag }) }
+    out
+}
+
+/// The pointer was let go, or the system took it away.
+pub fn ColorArea.release(mut a: ColorArea, mut p: ColorPicker) -> Vec<ColorEvent> {
+    if a.disabled || p.disabled { return a.cancel(mut p) }
+    end_drag(mut a.drag, mut p, true)
+}
+
+/// Stops a drag because the area was disabled. The end is reported only if the drag changed the
+/// color.
+pub fn ColorArea.cancel(mut a: ColorArea, mut p: ColorPicker) -> Vec<ColorEvent> {
+    end_drag(mut a.drag, mut p, false)
+}
+
+priv fn end_drag(mut drag: Option<Dragging>, mut p: ColorPicker, always: bool) -> Vec<ColorEvent> {
+    let out: Vec<ColorEvent> = []
+    if drag.take() is .Some(d) {
+        if always || d.changed { p.end(mut out) }
+    }
+    out
+}
+
+/// A key while the thumb has the focus: arrows move by one percent, with Shift by ten, Page Up and
+/// Page Down change the brightness by ten. Each key is a whole change.
+pub fn ColorArea.key(a: ColorArea, mut p: ColorPicker, press: Press) -> Reply<ColorEvent> {
+    if a.disabled || p.disabled || press.command { return Reply {} }
+    let turned = press.directed(p.rtl)
+    let .Some(.By(by)) = nudge_of(turned) else { return Reply {} }
+    let sideways = turned.key == .Left || turned.key == .Right
+    Reply { events: p.nudge_area(if sideways { by } else { 0.0 }, if sideways { 0.0 } else { by }), used: true }
+}
+
+/// A screen reader's increment or decrement, which changes the brightness.
+pub fn ColorArea.adjust(a: ColorArea, mut p: ColorPicker, up: bool) -> Vec<ColorEvent> {
+    if a.disabled || p.disabled { return [] }
+    p.nudge_area(0.0, if up { 1.0 } else { -1.0 })
+}
+
+priv fn ColorPicker.nudge_area(mut p: ColorPicker, s: f64, b: f64) -> Vec<ColorEvent> {
+    let hsb = p.model.hsb
+    if s != 0.0 { hsb[1] = std.f64.clamp(std.f64.round(hsb[1] + s), 0.0, 100.0) }
+    if b != 0.0 { hsb[2] = std.f64.clamp(std.f64.round(hsb[2] + b), 0.0, 100.0) }
+    let out: Vec<ColorEvent> = []
+    let next = p.model.with_channels(.Hsb, hsb)
+    p.change(move next, mut out)
+    p.end(mut out)
+    out
+}
+
+/// The brightness as the value, and the color as its text.
+pub fn ColorArea.spoken(a: ColorArea, p: ColorPicker) -> Spoken {
+    Spoken { min: 0.0, max: 100.0, now: p.model.hsb[2], text: p.model.format(.Hex) }
+}
+
+// Sliders.
+
+/// One channel along a track. A horizontal track runs along the reading direction, a vertical one
+/// from the bottom up.
+@derive(Copy) pub struct ColorSlider {
+    pub space: ColorSpace = .Hsb
+    pub channel: ColorChannel = .Hue
+    pub vertical: bool = false
+    pub disabled: bool = false
+    drag: Option<Dragging> = .None
+}
+
+pub fn ColorSlider.new(space: ColorSpace, channel: ColorChannel) -> ColorSlider { ColorSlider { space, channel } }
+
+pub fn ColorSlider.is_dragging(s: ColorSlider) -> bool { s.drag.is_some() }
+
+pub fn ColorSlider.spec(s: ColorSlider) -> ChannelSpec { s.space.spec(s.channel) }
+
+pub fn ColorSlider.value(s: ColorSlider, p: ColorPicker) -> f64 { p.model.channel(s.space, s.channel) }
+
+/// How far along the track the value is, 0 to 1.
+pub fn ColorSlider.fraction(s: ColorSlider, p: ColorPicker) -> f64 { s.spec().fraction(s.value(p)) }
+
+/// The center of the thumb on a track drawn in `track`.
+pub fn ColorSlider.thumb(s: ColorSlider, p: ColorPicker, track: layout.Rect) -> layout.Point {
+    let f = s.fraction(p)
+    if s.vertical { return layout.Point { x: track.x + track.w / 2.0, y: track.y + (1.0 - f) * track.h } }
+    layout.Point { x: track.x + (if p.rtl { 1.0 - f } else { f }) * track.w, y: track.y + track.h / 2.0 }
+}
+
+priv fn ColorSlider.length(s: ColorSlider, track: layout.Rect) -> f64 { if s.vertical { track.h } else { track.w } }
+
+/// How far `at` is from the start of the track.
+priv fn ColorSlider.along(s: ColorSlider, p: ColorPicker, track: layout.Rect, at: layout.Point) -> f64 {
+    if s.vertical { return track.y + track.h - at.y }
+    if p.rtl { track.x + track.w - at.x } else { at.x - track.x }
+}
+
+/// The pointer went down on the track: the thumb goes there and follows it.
+pub fn ColorSlider.press(mut s: ColorSlider, mut p: ColorPicker, track: layout.Rect, at: layout.Point) -> Vec<ColorEvent> {
+    if s.disabled || p.disabled { return [] }
+    s.drag = .Some(Dragging {})
+    s.drag_to(mut p, track, at)
+}
+
+/// The pointer went down on the thumb, which follows it from where it was taken: a press off its
+/// center does not move it.
+pub fn ColorSlider.press_thumb(mut s: ColorSlider, p: ColorPicker, track: layout.Rect, at: layout.Point) {
+    if s.disabled || p.disabled { return }
+    s.drag = .Some(Dragging { grab: s.along(p, track, at) - s.fraction(p) * s.length(track) })
+}
+
+/// The pointer that pressed the slider is at `at`, which may be outside of it.
+pub fn ColorSlider.drag_to(mut s: ColorSlider, mut p: ColorPicker, track: layout.Rect, at: layout.Point) -> Vec<ColorEvent> {
+    if s.disabled || p.disabled { return s.cancel(mut p) }
+    let out: Vec<ColorEvent> = []
+    let .Some(drag) = s.drag else { return out }
+    let length = s.length(track)
+    if length <= 0.0 { return out }
+    let to = s.spec().at((s.along(p, track, at) - drag.grab) / length)
+    if s.set(mut p, to, mut out) { s.drag = .Some(Dragging { changed: true, ..drag }) }
+    out
+}
+
+/// The pointer was let go, or the system took it away.
+pub fn ColorSlider.release(mut s: ColorSlider, mut p: ColorPicker) -> Vec<ColorEvent> {
+    if s.disabled || p.disabled { return s.cancel(mut p) }
+    end_drag(mut s.drag, mut p, true)
+}
+
+/// Stops a drag because the slider was disabled. The end is reported only if the drag changed the
+/// color.
+pub fn ColorSlider.cancel(mut s: ColorSlider, mut p: ColorPicker) -> Vec<ColorEvent> {
+    end_drag(mut s.drag, mut p, false)
+}
+
+priv fn ColorSlider.set(s: ColorSlider, mut p: ColorPicker, to: f64, mut out: Vec<ColorEvent>) -> bool {
+    let next = p.model.with_channel(s.space, s.channel, s.spec().snap(to))
+    p.change(move next, mut out)
+}
+
+/// A key while the thumb has the focus: arrows move by one step, with Shift by ten, Page Up and
+/// Page Down by ten, Home and End go to the ends. Each key is a whole change.
+pub fn ColorSlider.key(s: ColorSlider, mut p: ColorPicker, press: Press) -> Reply<ColorEvent> {
+    if s.disabled || p.disabled || press.command { return Reply {} }
+    let spec = s.spec()
+    let to = match nudge_of(press.directed(p.rtl && !s.vertical)) {
+        .Some(.By(by)) => s.value(p) + by * spec.step
+        .Some(.Min) => spec.min
+        .Some(.Max) => spec.max
+        .None => { return Reply {} }
+    }
+    // Held Home and End have nothing more to do.
+    if press.repeat && (press.key == .Home || press.key == .End) { return Reply { used: true } }
+    Reply { events: s.whole_change(mut p, to), used: true }
+}
+
+/// A screen reader's increment or decrement.
+pub fn ColorSlider.adjust(s: ColorSlider, mut p: ColorPicker, up: bool) -> Vec<ColorEvent> {
+    if s.disabled || p.disabled { return [] }
+    let step = s.spec().step
+    let to = s.value(p) + (if up { step } else { -step })
+    s.whole_change(mut p, to)
+}
+
+priv fn ColorSlider.whole_change(s: ColorSlider, mut p: ColorPicker, to: f64) -> Vec<ColorEvent> {
+    let out: Vec<ColorEvent> = []
+    s.set(mut p, to, mut out)
+    p.end(mut out)
+    out
+}
+
+pub fn ColorSlider.spoken(s: ColorSlider, p: ColorPicker) -> Spoken {
+    let spec = s.spec()
+    let now = s.value(p)
+    Spoken { min: spec.min, max: spec.max, now, text: spec.format(now) }
+}
+
+// Fields.
+
+/// A text field of the whole color, or of one channel as a number.
+pub struct ColorField {
+    pub channel: Option<ColorChannel> = .None
+    pub space: ColorSpace = .Hsb
+    /// How a field of the whole color writes it.
+    pub format: ColorFormat = .Hex
+    pub disabled: bool = false
+    draft: Option<str> = .None
+    /// The draft already changed the color.
+    live: bool = false
+}
+
+/// A field that reads any color `parse_color` does and writes `format`.
+pub fn ColorField.new(format: ColorFormat) -> ColorField { ColorField { format } }
+
+pub fn ColorField.of_channel(space: ColorSpace, channel: ColorChannel) -> ColorField {
+    ColorField { space, channel: .Some(channel) }
+}
+
+/// What the field shows: what is being typed, else the color or its channel.
+pub fn ColorField.text(f: ColorField, p: ColorPicker) -> str {
+    if f.draft is .Some(draft) { return draft.clone() }
+    match f.channel {
+        .Some(c) => f.space.spec(c).format(p.model.channel(f.space, c))
+        .None => p.model.format(f.format)
+    }
+}
+
+pub fn ColorField.is_editing(f: ColorField) -> bool { f.draft.is_some() }
+
+/// Whether a phone should show its decimal keyboard.
+pub fn ColorField.is_number(f: ColorField) -> bool { f.channel.is_some() }
+
+/// The user typed: the field now holds `text`. A channel takes each number at once, a whole color
+/// waits for `commit`.
+pub fn ColorField.edit(mut f: ColorField, mut p: ColorPicker, text: str) -> Vec<ColorEvent> {
+    let out: Vec<ColorEvent> = []
+    if f.disabled || p.disabled { return out }
+    f.draft = .Some(text.clone())
+    let .Some(channel) = f.channel else { return out }
+    if number(text) is .Some(v) {
+        let next = p.model.with_channel(f.space, channel, v)
+        if p.change(move next, mut out) { f.live = true }
+    }
+    out
+}
+
+/// The user pressed Enter or left the field. Text that is no color is dropped. Nothing is reported
+/// if nothing was typed.
+pub fn ColorField.commit(mut f: ColorField, mut p: ColorPicker) -> Vec<ColorEvent> {
+    if f.disabled || p.disabled { return f.cancel(mut p) }
+    let out: Vec<ColorEvent> = []
+    f.live = false
+    let .Some(text) = f.draft.take() else { return out }
+    if f.channel.is_none() && parse_color(text) is .Some(parsed) {
+        let next = parsed.apply(p.model)
+        p.change(move next, mut out)
+    }
+    p.end(mut out)
+    out
+}
+
+/// Drops what was typed because the field was disabled. The end is reported only if the typing
+/// changed the color.
+pub fn ColorField.cancel(mut f: ColorField, mut p: ColorPicker) -> Vec<ColorEvent> {
+    let out: Vec<ColorEvent> = []
+    let live = std.mem.replace(mut f.live, false)
+    if f.draft.take().is_some() && live { p.end(mut out) }
+    out
+}
+
+// The eyedropper.
+
+/// Picks a color on the screen, on a platform that lets apps do it.
+@derive(Copy) pub struct EyeDropper {
+    /// Whether the platform has an eyedropper.
+    pub available: bool = true
+    pub disabled: bool = false
+    picking: bool = false
+}
+
+pub fn EyeDropper.new(available: bool) -> EyeDropper { EyeDropper { available } }
+
+pub fn EyeDropper.is_enabled(e: EyeDropper, p: ColorPicker) -> bool { e.available && !e.disabled && !p.disabled }
+
+pub fn EyeDropper.is_picking(e: EyeDropper) -> bool { e.picking }
+
+/// The user pressed the button. When it returns true, ask the platform for a color and pass its
+/// answer to `answer`; false while disabled or already picking.
+pub fn EyeDropper.start(mut e: EyeDropper, p: ColorPicker) -> bool {
+    if e.picking || !e.is_enabled(p) { return false }
+    e.picking = true
+    true
+}
+
+/// The platform's answer, `None` if the user cancelled. It is ignored if the eyedropper or the
+/// picker was disabled meanwhile.
+pub fn EyeDropper.answer(mut e: EyeDropper, mut p: ColorPicker, color: Option<style.Color>) -> Vec<ColorEvent> {
+    e.picking = false
+    let .Some(c) = color else { return [] }
+    if e.is_enabled(p) { p.pick(c) } else { [] }
+}

@@ -1,0 +1,295 @@
+// Ported from nsh crates/nsh-core/src/text_edit.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Clusters come from std's UAX #29 tables instead of nsh's short list of marks.
+namespace editing
+
+/// The largest offset at or before `at` that is not inside a char of `text`.
+fn floor_offset(text: str, at: u64) -> u64 { text.floor_char_boundary(std.num.min(at, text.len())) }
+
+/// Where the user-perceived char (grapheme cluster) at `at` ends.
+fn next_cluster(text: str, at: u64) -> u64 {
+    if at < text.len() { std.text.next_grapheme(text, at) } else { text.len() }
+}
+
+/// Where the user-perceived char ending at `at` starts.
+fn prev_cluster(text: str, at: u64) -> u64 { if at > 0 { std.text.prev_grapheme(text, at) } else { 0 } }
+
+/// Where the char (one code point) ending at `at` starts.
+priv fn prev_char(text: str, at: u64) -> u64 { if at > 0 { std.text.char_start_before(text, at) } else { 0 } }
+
+/// Whether `c` joins the char before it into one cluster: marks, variation
+/// selectors, emoji modifiers and tags, zero-width joiners.
+fn extends(c: u32) -> bool {
+    // Below U+0300 and in the ideographs and Hangul syllables nothing does.
+    if c < 0x300 || c >= 0x3400 && c <= 0x9FFF || c >= 0xAC00 && c <= 0xD7A3 {
+        return false
+    }
+    !parts('a', c)
+}
+
+priv fn is_space(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) }
+
+/// Letters, digits and `_`.
+fn is_word_char(c: u32) -> bool { c == '_' || std.text.is_alphanumeric(std.text.Char(c)) }
+
+/// What a char counts as, for a field's word boundaries.
+@derive(Copy, Eq, Show)
+priv enum Class { Space, Word, Ideograph, Punct }
+
+priv fn class_of(c: u32) -> Class {
+    if is_space(c) {
+        .Space
+    } else if is_ideograph(c) {
+        .Ideograph
+    } else if is_word_char(c) || c == '\'' || extends(c) {
+        .Word
+    } else {
+        .Punct
+    }
+}
+
+/// CJK ideographs, kana and Hangul: a run of them is one word, unless the
+/// platform's dictionary says otherwise (`word_at_with`).
+priv fn is_ideograph(c: u32) -> bool {
+    c >= 0x3040 && c <= 0x30FF || c >= 0x3400 && c <= 0x4DBF || c >= 0x4E00 && c <= 0x9FFF ||
+        c >= 0xAC00 && c <= 0xD7AF || c >= 0xF900 && c <= 0xFAFF || c >= 0x20000 && c <= 0x3134F
+}
+
+/// The class of the char at `at`. A mark has the class of what it is on, so
+/// a word boundary never falls inside a cluster.
+priv fn class_at(text: str, at: u64) -> Class {
+    let i = at
+    while i > 0 && extends(std.text.scalar_at(text, i)) {
+        i = prev_char(text, i)
+    }
+    class_of(std.text.scalar_at(text, i))
+}
+
+/// Where the char before `at` starts, or the one the marks before `at` are on:
+/// what `class_at` reads for all of them.
+priv fn base_before(text: str, at: u64) -> u64 {
+    let i = prev_char(text, at)
+    while i > 0 && extends(std.text.scalar_at(text, i)) {
+        i = prev_char(text, i)
+    }
+    i
+}
+
+/// From `at`, which is of `class`, forward to the first char of another
+/// class; with `in_line`, no further than the line's end. A mark has the class
+/// of what it is on.
+priv fn class_end(text: str, at: u64, class: Class, in_line: bool) -> u64 {
+    let i = at
+    while i < text.len() {
+        let c = std.text.scalar_at(text, i)
+        if in_line && c == '\n' || i > at && !extends(c) && class_of(c) != class {
+            break
+        }
+        i = after_char(text, i)
+    }
+    i
+}
+
+priv fn after_char(text: str, at: u64) -> u64 { at + std.text.scalar_len(text.byte(at)) }
+
+/// Forward by a word from `at`: past the word there and the spaces after it,
+/// stopping at the end of a line.
+fn word_right(text: str, at: u64) -> u64 {
+    if at >= text.len() {
+        return text.len()
+    }
+    let first = class_at(text, at)
+    if first == .Space {
+        return class_end(text, at, .Space, false)
+    }
+    let end = class_end(text, at, first, false)
+    if end < text.len() && class_at(text, end) == .Space { class_end(text, end, .Space, true) } else { end }
+}
+
+/// Back by a word from `at`: over the spaces before it, then to the start of
+/// the word there.
+fn word_left(text: str, at: u64) -> u64 {
+    let i = at
+    let kind: Class = .Space
+    while i > 0 {
+        let base = base_before(text, i)
+        let class = class_of(std.text.scalar_at(text, base))
+        if kind == .Space {
+            kind = class
+        } else if class != kind {
+            break
+        }
+        i = base
+    }
+    i
+}
+
+/// The run of one class of chars around `at`: what a double click selects.
+/// Empty at the end of a line; at the text's end, the run before it.
+fn word_at(text: str, at: u64) -> Span { word_at_with(text, at) { _run, _at => .None } }
+
+/// `word_at`, asking `segment` for the word in a run of Chinese or Japanese:
+/// it gets the run and an offset in it, and gives the word's range in the
+/// run (see `spaceless_word`).
+fn word_at_with(text: str, at: u64, segment: (str, u64) -> Option<Span>) -> Span {
+    let point = floor_offset(text, at)
+    let probe = if point < text.len() { point } else { prev_char(text, point) }
+    if text.is_empty() || text.byte(probe) == '\n' {
+        return Span.at(point)
+    }
+    if spaceless_word(text, probe, segment) is .Some(word) {
+        return word
+    }
+    let kind = class_at(text, probe)
+    let start = probe
+    while start > 0 {
+        let before = base_before(text, start)
+        if text.byte(before) == '\n' || class_of(std.text.scalar_at(text, before)) != kind {
+            break
+        }
+        start = before
+    }
+    Span { start, end: class_end(text, probe, kind, true) }
+}
+
+/// The line at `at` without its line break: what a triple click selects. A
+/// line ending in `\r\n` ends before the `\r`.
+fn line_at(text: str, at: u64) -> Span {
+    let point = std.num.min(at, text.len())
+    let start = point
+    while start > 0 && text.byte(start - 1) != '\n' {
+        start -= 1
+    }
+    let end = std.text.find_byte_in(text, point, text.len(), '\n')
+    if end < text.len() && end > start && text.byte(end - 1) == '\r' {
+        end -= 1
+    }
+    Span { start, end }
+}
+
+/// The length of `text` in UTF-16 units.
+fn utf16_len(text: str) -> u64 { Measure.of(text).units }
+
+/// The length of `text` in chars (Unicode scalar values), the unit of a
+/// field's `max_length`.
+fn char_len(text: str) -> u64 { std.text.char_count(text) }
+
+/// The UTF-16 offset of byte offset `at`.
+fn byte_to_utf16(text: str, at: u64) -> u64 {
+    let before: view str = text[0..floor_offset(text, at)]
+    utf16_len(before)
+}
+
+/// The byte offset of UTF-16 offset `units`: inside a surrogate pair, past
+/// the pair; past the end, the end.
+fn utf16_to_byte(text: str, units: u64) -> u64 {
+    let at: u64 = 0
+    let passed: u64 = 0
+    while at < text.len() && passed < units {
+        let lead = text.byte(at)
+        passed += if lead >= 0xF0 { 2 } else { 1 }
+        at += std.text.scalar_len(lead)
+    }
+    at
+}
+
+/// The byte offset of char number `count`; the end past the last one.
+fn char_to_byte(text: str, count: u64) -> u64 {
+    let at: u64 = 0
+    for _i in 0..count {
+        if at >= text.len() {
+            break
+        }
+        at = after_char(text, at)
+    }
+    at
+}
+
+/// The longest start of `text` of at most `max` chars that ends between two
+/// clusters: an emoji or an accented letter that does not fit whole stays
+/// out rather than going in as another char.
+fn clip_chars(text: str, max: u64) -> view str from { text } {
+    let end: u64 = 0
+    let chars: u64 = 0
+    while end < text.len() {
+        let next = next_cluster(text, end)
+        let cluster: view str = text[end..next]
+        chars += char_len(cluster)
+        if chars > max {
+            break
+        }
+        end = next
+    }
+    text[0..end]
+}
+
+/// `text` with every `\r\n` and lone `\r` turned into `\n`.
+fn normalize_breaks(text: str) -> str {
+    if !text.contains("\r") {
+        return text.clone()
+    }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+/// Pasted text as a field takes it: `\n` line breaks, and in a single-line
+/// field spaces in their place, none for those at the end.
+fn pasted(text: str, multiline: bool) -> str {
+    let out = normalize_breaks(text)
+    if multiline {
+        return out
+    }
+    let end = std.text.rskip_bytes(out, out.len()) { b => b == '\n' }
+    let kept = out[0..end].clone()
+    kept.replace("\n", " ")
+}
+
+/// Which chars a field takes, typed or pasted; the others are left out.
+@derive(Eq, Show)
+enum Accept {
+    Any,
+    /// 0 to 9.
+    Digits,
+    /// A number being typed: digits, a sign and a decimal point.
+    Decimal,
+    Only(str),
+    Except(str),
+}
+
+fn Accept.takes(a: Accept, c: u32) -> bool {
+    match a {
+        .Any => true,
+        .Digits => c >= '0' && c <= '9',
+        .Decimal => c >= '0' && c <= '9' || c == '.' || c == '-' || c == '+',
+        .Only(chars) => holds_char(chars, c),
+        .Except(chars) => !holds_char(chars, c),
+    }
+}
+
+priv fn holds_char(chars: str, c: u32) -> bool {
+    let at: u64 = 0
+    while at < chars.len() {
+        if std.text.scalar_at(chars, at) == c {
+            return true
+        }
+        at = after_char(chars, at)
+    }
+    false
+}
+
+/// `text` as a field takes it: only what `accept` takes, and no control
+/// chars; with `breaks`, line breaks and tabs stay.
+fn filtered(text: str, accept: Accept, breaks: bool) -> str {
+    let out = std.text.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        let control = c < 0x20 || c >= 0x7F && c < 0xA0
+        if (!control || breaks && (c == '\n' || c == '\t')) && accept.takes(c) {
+            std.text.push_scalar(mut out, c)
+        }
+        at = after_char(text, at)
+    }
+    out
+}
+
+/// The name a key press of `text` reports.
+fn key_name(text: str) -> view str from { text } { if text == "\n" { "Enter" } else { text } }

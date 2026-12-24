@@ -1,0 +1,515 @@
+// Ported from nsh crates/nsh-base/src/editor/movement.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Where an editor's caret goes. Everything reads the rope in place, so a move
+// costs what it passes over. Words never cross a line break, except that a
+// move from a line's end goes on into the next line, as in VS Code.
+// `word_chars` are the chars a language counts as parts of a word besides
+// letters, digits and `_`.
+namespace editing
+
+/// How many chars a bracket search reads before giving up.
+const BRACKET_SCAN_LIMIT: u64 = 100000
+
+/// A pair of brackets.
+@derive(Copy, Eq, Show)
+struct Brackets {
+    open: u32,
+    close: u32,
+}
+
+/// The offsets of an opening bracket and of the one closing it.
+@derive(Copy, Eq, Show)
+struct BracketMatch {
+    open: u64,
+    close: u64,
+}
+
+priv fn is_wordy(class: Class) -> bool { class is .Word | .Ideograph }
+
+/// The class of the cluster at `at`, by its first char; None at the end of
+/// its line.
+priv fn cluster_class(text: Rope, at: u64, word_chars: str) -> Option<Class> {
+    let .Some(c) = text.char_at(at) else { return .None }
+    if c == '\n' { .None } else { .Some(char_class(c, word_chars)) }
+}
+
+priv fn char_class(c: u32, word_chars: str) -> Class {
+    if is_space(c) {
+        .Space
+    } else if is_ideograph(c) {
+        .Ideograph
+    } else if is_word_char(c) || holds_char(word_chars, c) {
+        .Word
+    } else {
+        .Punct
+    }
+}
+
+/// The class of the cluster before `at`; None at the start of its line.
+priv fn class_before(text: Rope, at: u64, word_chars: str) -> Option<Class> {
+    if at == 0 || text.byte(at - 1) == '\n' { .None } else { cluster_class(text, text.prev_cluster(at), word_chars) }
+}
+
+/// From `at` forward over clusters of `class`, within the line.
+priv fn run_end(text: Rope, at: u64, class: Class, word_chars: str) -> u64 {
+    let end = at
+    while cluster_class(text, end, word_chars) == .Some(class) {
+        end = text.next_cluster(end)
+    }
+    end
+}
+
+/// From `at` backward over clusters of `class`, within the line.
+priv fn run_start(text: Rope, at: u64, class: Class, word_chars: str) -> u64 {
+    let start = at
+    while class_before(text, start, word_chars) == .Some(class) {
+        start = text.prev_cluster(start)
+        // The rest char by char: going back over a flag reads the whole run of
+        // flags before it, which again for each would be slow.
+        let first = start
+        let mark: Option<u32> = .None
+        text.each_char_before(start) { i, c =>
+            if extends(c) {
+                mark = .Some(c)
+                return true
+            }
+            // A mark after a tab or the like is a cluster of its own.
+            let alone = if mark is .Some(m) { parts(c, m) } else { false }
+            if c == '\n' || alone || char_class(c, word_chars) != class {
+                return false
+            }
+            first = i
+            mark = .None
+            true
+        }
+        if first < start {
+            // Where that is inside a cluster of another class, after it.
+            let from = text.prev_cluster(first + std.text.scalar_len(text.byte(first)))
+            start = if from == first { first } else { std.num.min(text.next_cluster(from), start) }
+        }
+    }
+    start
+}
+
+/// Forward by a word: past the spaces at `offset` to the end of the word or
+/// punctuation after them. A single punctuation char before a word goes with
+/// it (`.bar` in `foo.bar`); from a line's end, on to the end of the next
+/// line's first word.
+fn next_word_end(text: Rope, offset: u64, word_chars: str) -> u64 {
+    let at = text.clip(offset)
+    let line = text.line_of(at)
+    if at >= text.line_end(line) {
+        if line + 1 >= text.line_count() {
+            return text.len()
+        }
+        line += 1
+        at = text.line_start(line)
+    }
+    let first = true
+    loop {
+        at = run_end(text, at, .Space, word_chars)
+        let .Some(class) = cluster_class(text, at, word_chars) else { return text.line_end(line) }
+        let end = run_end(text, at, class, word_chars)
+        // From the middle of a run, what is left of it is not one char.
+        let single = end == text.next_cluster(at) && class_before(text, at, word_chars) != .Some(class)
+        if first && class == .Punct && single && word_at_offset(text, end, word_chars) {
+            first = false
+            at = end
+            continue
+        }
+        break end
+    }
+}
+
+/// Back by a word: over the spaces before `offset` to the start of the word
+/// or punctuation before them. The mirror of `next_word_end`: a single
+/// punctuation char right before a word is passed too, and from a line's
+/// start it goes on from the end of the line before.
+fn prev_word_start(text: Rope, offset: u64, word_chars: str) -> u64 {
+    let at = text.clip(offset)
+    let line = text.line_of(at)
+    if at <= text.line_start(line) {
+        if line == 0 {
+            return 0
+        }
+        line -= 1
+        at = text.line_end(line)
+    }
+    let first = true
+    loop {
+        at = run_start(text, at, .Space, word_chars)
+        let .Some(class) = class_before(text, at, word_chars) else { return text.line_start(line) }
+        let start = run_start(text, at, class, word_chars)
+        let single = text.prev_cluster(at) == start
+        if first && class == .Punct && single && word_at_offset(text, at, word_chars) {
+            first = false
+            at = start
+            continue
+        }
+        break start
+    }
+}
+
+priv fn word_at_offset(text: Rope, at: u64, word_chars: str) -> bool {
+    if cluster_class(text, at, word_chars) is .Some(class) { is_wordy(class) } else { false }
+}
+
+/// What a double click at `offset` selects: the word after it or, without
+/// one, the word before it; then the run of spaces or punctuation there.
+/// Empty on an empty line.
+fn word_range(text: Rope, offset: u64, word_chars: str) -> Span {
+    let at = text.clip(offset)
+    let after = cluster_class(text, at, word_chars)
+    let before = class_before(text, at, word_chars)
+    let class: Option<Class> = if after is .Some(a) && is_wordy(a) {
+        after
+    } else if before is .Some(b) && is_wordy(b) {
+        before
+    } else if after is .Some(_) {
+        after
+    } else {
+        before
+    }
+    let .Some(found) = class else { return Span.at(at) }
+    Span { start: run_start(text, at, found, word_chars), end: run_end(text, at, found, word_chars) }
+}
+
+/// Where the text of line `line` starts after its indent; its end when it is
+/// blank.
+fn first_non_blank(text: Rope, line: u64) -> u64 { text.line_start(line) + indent_len(text.line_text(line)) }
+
+/// The bytes of whitespace `line` starts with.
+priv fn indent_len(line: str) -> u64 {
+    let at: u64 = 0
+    while at < line.len() && is_space(std.text.scalar_at(line, at)) {
+        at = after_char(line, at)
+    }
+    at
+}
+
+/// Home: between the first char after the indent and the line's start, back
+/// and forth; on a row that a wrap starts, to the row's start first.
+fn smart_home<L: RowLayout>(text: Rope, rows: L, offset: u64) -> u64 {
+    let at = text.clip(offset)
+    let row_start = rows.row_range(rows.locate(at).row).start
+    let line = text.line_of(row_start)
+    let line_start = text.line_start(line)
+    let first = first_non_blank(text, line)
+    if row_start == line_start {
+        if at == first { line_start } else { first }
+    } else if at == row_start {
+        first
+    } else {
+        row_start
+    }
+}
+
+/// End: the end of the row, and from there the end of the line. A wrapped
+/// row ends where the next one starts, and the caret shows there.
+fn smart_end<L: RowLayout>(text: Rope, rows: L, offset: u64) -> u64 {
+    let at = text.clip(offset)
+    let row_end = rows.row_range(rows.locate(at).row).end
+    if at == row_end { text.line_end(text.line_of(at)) } else { row_end }
+}
+
+/// Where a caret that moved up or down is, and the x to keep on the next
+/// such move.
+@derive(Copy, Eq, Show)
+struct Vertical {
+    offset: u64,
+    goal: f64,
+}
+
+/// `by` rows down from `offset` (negative: up), at the x `goal` or its own.
+/// Above the first row is the text's start, below the last its end, `len`.
+fn vertical<L: RowLayout>(rows: L, offset: u64, goal: Option<f64>, by: i64, len: u64) -> Vertical {
+    let place = rows.locate(offset)
+    let x = goal ?? place.x
+    if by == 0 {
+        return Vertical { offset, goal: x }
+    }
+    let row = place.row.to_i64() + by
+    let to = if row < 0 {
+        0
+    } else if row >= rows.row_count().to_i64() {
+        len
+    } else {
+        rows.offset_at(row.to_u64(), x)
+    }
+    Vertical { offset: to, goal: x }
+}
+
+/// The bracket at `offset` or, without one, just before it, and its partner.
+fn matching_bracket(text: Rope, offset: u64, pairs: [Brackets]) -> Option<BracketMatch> {
+    let at = text.clip(offset)
+    if text.char_at(at) is .Some(c) && bracket_partner(text, at, c, pairs) is .Some(found) {
+        return found
+    }
+    let .Some(c) = text.char_before(at) else { return .None }
+    bracket_partner(text, text.char_start_before(at), c, pairs) ?? .None
+}
+
+/// The pair of the bracket `c` at `at`: None when `c` is no bracket, and
+/// None inside when its partner is missing.
+priv fn bracket_partner(text: Rope, at: u64, c: u32, pairs: [Brackets]) -> Option<Option<BracketMatch>> {
+    for pair in pairs {
+        if c == pair.open {
+            let .Some(close) = find_close(text, after_scalar(at, c), pair) else { return .Some(.None) }
+            return .Some(.Some(BracketMatch { open: at, close }))
+        }
+        if c == pair.close {
+            let .Some(open) = find_open(text, at, pair) else { return .Some(.None) }
+            return .Some(.Some(BracketMatch { open, close: at }))
+        }
+    }
+    .None
+}
+
+priv fn after_scalar(at: u64, c: u32) -> u64 {
+    at + if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+/// Where the bracket closing one that ends at `from` is.
+priv fn find_close(text: Rope, from: u64, pair: Brackets) -> Option<u64> {
+    let depth: u64 = 0
+    let read: u64 = 0
+    let found: Option<u64> = .None
+    text.each_char_from(from) { at, c =>
+        if c == pair.close {
+            if depth == 0 {
+                found = .Some(at)
+                return false
+            }
+            depth -= 1
+        } else if c == pair.open {
+            depth += 1
+        }
+        read += 1
+        read < BRACKET_SCAN_LIMIT
+    }
+    found
+}
+
+/// Where the bracket opening one that starts at `from` is.
+priv fn find_open(text: Rope, from: u64, pair: Brackets) -> Option<u64> {
+    let depth: u64 = 0
+    let read: u64 = 0
+    let found: Option<u64> = .None
+    text.each_char_before(from) { at, c =>
+        if c == pair.open {
+            if depth == 0 {
+                found = .Some(at)
+                return false
+            }
+            depth -= 1
+        } else if c == pair.close {
+            depth += 1
+        }
+        read += 1
+        read < BRACKET_SCAN_LIMIT
+    }
+    found
+}
+
+/// The closing brackets of one pair after an offset that no bracket after it
+/// opens, read only as far as asked.
+priv struct Unopened {
+    /// Where reading goes on.
+    at: u64,
+    read: u64 = 0,
+    depth: u64 = 0,
+    found: Vec<u64> = [],
+}
+
+/// Number `n` of them, from 0: what closes the bracket that `n` others, all
+/// left open too, follow before the offset. None when there are fewer near by.
+priv fn Unopened.nth(mut u: Unopened, text: Rope, pair: Brackets, n: u64) -> Option<u64> {
+    if u.found.len() <= n && u.read < BRACKET_SCAN_LIMIT {
+        text.each_char_from(u.at) { at, c =>
+            u.at = after_scalar(at, c)
+            u.read += 1
+            if c == pair.close {
+                if u.depth == 0 { u.found.push(at) } else { u.depth -= 1 }
+            } else if c == pair.open {
+                u.depth += 1
+            }
+            u.found.len() <= n && u.read < BRACKET_SCAN_LIMIT
+        }
+    }
+    if n < u.found.len() { .Some(u.found[n]) } else { .None }
+}
+
+/// The innermost pair of brackets around `range`.
+fn enclosing_brackets(text: Rope, range: Span, pairs: [Brackets]) -> Option<BracketMatch> {
+    let start = text.clip(range.start)
+    let end = std.num.max(start, text.clip(range.end))
+    // Per pair, how many closing brackets going back still wait for theirs.
+    let depths: Vec<u64> = Vec.filled<u64>(pairs.len(), 0)
+    // Per pair, the brackets found open so far, and what closes such ones.
+    let opened: Vec<u64> = Vec.filled<u64>(pairs.len(), 0)
+    let closings: Vec<Unopened> = [Unopened { at: start } for _pair in pairs]
+    let read: u64 = 0
+    let found: Option<BracketMatch> = .None
+    text.each_char_before(start) { at, c =>
+        for i in 0..pairs.len() {
+            if c == pairs[i].close {
+                depths[i] += 1
+                break
+            }
+            if c != pairs[i].open {
+                continue
+            }
+            if depths[i] > 0 {
+                depths[i] -= 1
+                break
+            }
+            let n = opened[i]
+            opened[i] += 1
+            // One left open encloses nothing: the next one out may.
+            if closings[i].nth(text, pairs[i], n) is .Some(close) && close >= end {
+                found = .Some(BracketMatch { open: at, close })
+                return false
+            }
+            break
+        }
+        read += 1
+        read < BRACKET_SCAN_LIMIT
+    }
+    found
+}
+
+/// Lines `first` to `last` whole, with the last one's line break; when it
+/// has none, the break before the first: what deleting the lines removes.
+fn lines_range(text: Rope, first: u64, last: u64) -> Span {
+    let count = text.line_count()
+    let to = std.num.min(last, count - 1)
+    let from = std.num.min(first, to)
+    if to + 1 < count {
+        Span { start: text.line_start(from), end: text.line_start(to + 1) }
+    } else {
+        Span { start: if from > 0 { text.line_end(from - 1) } else { 0 }, end: text.len() }
+    }
+}
+
+priv fn is_upper(c: u32) -> bool {
+    let lower: u32 = std.text.lower_char(std.text.Char(c))
+    lower != c
+}
+
+priv fn is_lower(c: u32) -> bool {
+    let upper: u32 = std.text.upper_char(std.text.Char(c))
+    // ß has no capital of one char.
+    upper != c && !is_upper(c) || c == 0xDF
+}
+
+/// Where the parts of `word` meet: the humps of `fooBar`, the end of the
+/// capitals in `HTMLParser`, both sides of a run of underscores. With the
+/// word's start and end.
+priv fn subword_borders(word: str) -> Vec<u64> {
+    let borders: Vec<u64> = [0]
+    let prev: u32 = 0
+    let at: u64 = 0
+    while at < word.len() {
+        let c = std.text.scalar_at(word, at)
+        let next = after_char(word, at)
+        if at > 0 {
+            let hump = (is_lower(prev) || prev >= '0' && prev <= '9') && is_upper(c)
+            let before_part = next < word.len() && is_lower(std.text.scalar_at(word, next))
+            let acronym_end = is_upper(prev) && is_upper(c) && before_part
+            if hump || acronym_end || (prev == '_') != (c == '_') {
+                borders.push(at)
+            }
+        }
+        prev = c
+        at = next
+    }
+    borders.push(word.len())
+    borders
+}
+
+priv fn only_underscores(text: str) -> bool {
+    let bytes: [u8] = text
+    bytes.all { b => b == '_' }
+}
+
+/// Forward to the end of the next part of a word (`fooBar`, `foo_bar`), past
+/// the spaces before it; elsewhere as `next_word_end`.
+fn next_subword_end(text: Rope, offset: u64, word_chars: str) -> u64 {
+    let origin = text.clip(offset)
+    let at = run_end(text, origin, .Space, word_chars)
+    if cluster_class(text, at, word_chars) != .Some(.Word) {
+        return next_word_end(text, origin, word_chars)
+    }
+    let start = run_start(text, at, .Word, word_chars)
+    let word = text.slice(Span { start, end: run_end(text, at, .Word, word_chars) })
+    let from = at - start
+    for border in subword_borders(word) {
+        if border <= from {
+            continue
+        }
+        let part: view str = word[from..border]
+        // Underscores alone go with the part after them.
+        if !only_underscores(part) {
+            return start + border
+        }
+        from = border
+    }
+    start + word.len()
+}
+
+/// Back to the start of the part of a word before `offset`: the mirror of
+/// `next_subword_end`.
+fn prev_subword_start(text: Rope, offset: u64, word_chars: str) -> u64 {
+    let origin = text.clip(offset)
+    let at = run_start(text, origin, .Space, word_chars)
+    if class_before(text, at, word_chars) != .Some(.Word) {
+        return prev_word_start(text, origin, word_chars)
+    }
+    let start = run_start(text, at, .Word, word_chars)
+    let word = text.slice(Span { start, end: run_end(text, at, .Word, word_chars) })
+    let to = at - start
+    let borders = subword_borders(word)
+    borders.reverse()
+    for border in borders {
+        if border >= to {
+            continue
+        }
+        let part: view str = word[border..to]
+        if !only_underscores(part) {
+            return start + border
+        }
+        to = border
+    }
+    start
+}
+
+/// Whether `line` holds only whitespace.
+fn is_blank_line(text: Rope, line: u64) -> bool { first_non_blank(text, line) == text.line_end(line) }
+
+/// Down a paragraph: to the first blank line after the one at `offset` (from
+/// a blank line, after the next one), else the text's end.
+fn next_paragraph(text: Rope, offset: u64) -> u64 {
+    let count = text.line_count()
+    let line = text.line_of(offset)
+    let blank = is_blank_line(text, line)
+    line += 1
+    while blank && line < count && is_blank_line(text, line) {
+        line += 1
+    }
+    while line < count && !is_blank_line(text, line) {
+        line += 1
+    }
+    if line < count { text.line_start(line) } else { text.len() }
+}
+
+/// Up a paragraph: to the blank line before the one at `offset` (from a
+/// blank line, before the previous one), else the text's start.
+fn prev_paragraph(text: Rope, offset: u64) -> u64 {
+    let line = text.line_of(offset)
+    while line > 0 && is_blank_line(text, line) && is_blank_line(text, line - 1) {
+        line -= 1
+    }
+    while line > 0 && !is_blank_line(text, line - 1) {
+        line -= 1
+    }
+    if line == 0 { 0 } else { text.line_start(line - 1) }
+}

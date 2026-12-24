@@ -10,7 +10,8 @@
 /// - `css.coords`, `css.mix`, `css.contrast` and the methods of `css.Hsl` work on colors.
 ///
 /// Lengths come out in points: `px` and plain numbers are points, `1pt` is 4/3 of one and `1rem`
-/// is `css.REM` of them. Units that need a screen or a font to resolve (`vw`, `ch`) are refused.
+/// is `css.REM` of them. Units that need a screen or a font to resolve (`vw`, `ch`) are refused, except
+/// that `css.apply` and the readers of fonts know `em`.
 namespace css
 
 /// Points in one `rem`.
@@ -35,6 +36,47 @@ priv fn before_unit(s: str, unit: str) -> Option<view str> from { s } {
     let bytes: [u8] = s
     if !std.bytes.eq_ignore_ascii_case(bytes, at, s.len(), unit) { return .None }
     .Some(s[0..at])
+}
+
+/// Whether `lower`, which is in lower case, stands at `at` in any case.
+priv fn is_at(s: str, at: u64, lower: str) -> bool {
+    let bytes: [u8] = s
+    at + lower.len() <= s.len() && std.bytes.eq_ignore_ascii_case(bytes, at, at + lower.len(), lower)
+}
+
+/// Follows the quotes of a text byte by byte, for what only counts outside of them.
+@derive(Copy)
+priv struct Quotes { open: u8 = 0, escaped: bool = false }
+
+/// Whether the next byte belongs to a part in quotes, the quotes themselves included. `\` keeps the byte
+/// after it from ending the part.
+priv fn quoted(mut q: Quotes, b: u8) -> bool {
+    if q.open == 0 {
+        if b != '"' && b != '\'' { return false }
+        q.open = b
+    } else if q.escaped {
+        q.escaped = false
+    } else if b == '\\' {
+        q.escaped = true
+    } else if b == q.open {
+        q.open = 0
+    }
+    true
+}
+
+/// How deep functions may stand in each other: more than anyone writes, and little enough to follow by
+/// recursion.
+priv const DEEPEST: u64 = 32
+
+priv fn is_deep(s: str) -> bool {
+    let depth: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '(' { depth += 1 }
+        if b == ')' && depth > 0 { depth -= 1 }
+        if depth > DEEPEST { return true }
+    }
+    false
 }
 
 /// Splits at `sep` where it is outside of parentheses and brackets, and trims the parts.
@@ -88,7 +130,39 @@ priv fn call(s: str) -> Option<(str, str)> {
     .Some((s[0..open].clone(), s[open + 1..s.len() - 1].clone()))
 }
 
-/// The words of `words` from `from` on, as one string.
+/// Just past the parenthesis that closes the first one at or after `from`.
+priv fn closing(s: str, from: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if b == '(' { depth += 1 }
+        if b == ')' {
+            if depth == 0 { return .None }
+            depth -= 1
+            if depth == 0 { return .Some(i + 1) }
+        }
+    }
+    .None
+}
+
+/// A list of functions, `a(1) b(2)`, as what stands before their parentheses and what is in them. White
+/// space between them may be left out.
+priv fn calls(s: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    while true {
+        while at < s.len() && is_space(s.byte(at)) { at += 1 }
+        if at == s.len() { break }
+        let end = closing(s, at)?
+        let open = at
+        while s.byte(open) != '(' { open += 1 }
+        out.push((s[at..open].clone(), s[open + 1..end - 1].trim()))
+        at = end
+    }
+    .Some(out)
+}
+
+/// The words of `words` from `from` up to `to`, as one string.
 priv fn join(words: Vec<str>, from: u64, to: u64) -> str {
     let out = ""
     for i in from..to {
@@ -148,7 +222,7 @@ pub fn Offset.resolve(o: Offset, whole: f64) -> f64 { o.px + o.fraction * whole 
 /// A length or a percentage, also inside `calc()`.
 pub fn offset(s: str) -> Option<Offset> {
     let t = s.trim()
-    if t.starts_with("calc(") {
+    if is_at(t, 0, "calc(") {
         let calc = Calc { s: t }
         let .Some(.Length(o)) = calc.value() else { return .None }
         if calc.at != calc.s.len() || !fits(o.px) || !fits(o.fraction) { return .None }
@@ -175,8 +249,6 @@ priv struct Calc {
     at: u64 = 0
     depth: u64 = 0
 }
-
-priv const CALC_DEPTH: u64 = 32
 
 priv fn Calc.skip_space(mut c: Calc) -> bool {
     let from = c.at
@@ -240,10 +312,9 @@ priv fn Calc.product(mut c: Calc) -> Option<Term> {
 
 priv fn Calc.value(mut c: Calc) -> Option<Term> {
     c.skip_space()
-    let rest: view str = c.s[c.at..c.s.len()]
-    let open: u64 = if rest.starts_with("calc(") { 5 } else if rest.starts_with("(") { 1 } else { 0 }
+    let open: u64 = if is_at(c.s, c.at, "calc(") { 5 } else if c.peek() == '(' { 1 } else { 0 }
     if open > 0 {
-        if c.depth == CALC_DEPTH { return .None }
+        if c.depth == DEEPEST { return .None }
         c.depth += 1
         c.at += open
         let sum = c.sum()?

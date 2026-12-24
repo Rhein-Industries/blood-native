@@ -1,0 +1,212 @@
+// Many places taken through many changes. nsh takes each mark through every
+// change by itself; here a list of changes is made ready once, and each place
+// is a search in it, so replacing thousands of matches under thousands of
+// marks stays quick.
+namespace codeedit
+
+/// A change of a run, and what those before it in the run did.
+@derive(Copy)
+priv struct Passed {
+    change: editing.Change,
+    /// The bytes they put in, and took out.
+    grown: u64,
+    shrunk: u64,
+}
+
+/// Changes that go one way through the text: forwards as those of one edit
+/// do, or backwards as those of its undoing.
+priv struct Run {
+    backwards: bool = false,
+    list: Vec<Passed> = [],
+    /// The bytes all of them put in, and took out.
+    grown: u64 = 0,
+    shrunk: u64 = 0,
+}
+
+/// A list of changes, ready to say where many places are after it.
+struct Carry {
+    priv runs: Vec<Run> = [],
+    /// Every change is at or after this offset: what is before it stays.
+    priv first: u64 = std.u64.MAX,
+}
+
+/// `changes` as a buffer or the log gives them: in order, the range of each
+/// in the text as the ones before it left it.
+fn Carry.new(changes: [editing.Change]) -> Carry {
+    let c = Carry {}
+    for change in changes {
+        c.first = std.num.min(c.first, change.range.start)
+        let last = c.runs.len()
+        if last == 0 || !take_change(mut c.runs[last - 1], change) {
+            let list: Vec<Passed> = [Passed { change, grown: 0, shrunk: 0 }]
+            c.runs.push(Run { list: move list, grown: change.new_len, shrunk: change.range.len() })
+        }
+    }
+    c
+}
+
+/// Where `offset`, one of the text before the changes, is after them, as
+/// `editing.map_offset` has it.
+fn Carry.offset(c: Carry, offset: u64, bias: editing.Bias) -> u64 {
+    let at = offset
+    if at < c.first {
+        return at
+    }
+    for run in c.runs {
+        at = run.offset(at, bias)
+    }
+    at
+}
+
+/// Where `range` is after the changes. What is put in at its ends stays
+/// outside of it, what is put in inside makes it longer; when all of it was
+/// replaced it is empty, where the replacement starts.
+fn Carry.range(c: Carry, range: editing.Span) -> editing.Span {
+    let start = c.offset(range.start, .Right)
+    let end = c.offset(range.end, .Left)
+    if end < start { editing.Span.at(c.offset(range.start, .Left)) } else { editing.Span { start, end } }
+}
+
+/// Adds `change` to `r` when it goes on the same way. Typing at one place and
+/// deleting from one place become one change, so no place meets more than a
+/// few.
+priv fn take_change(mut r: Run, change: editing.Change) -> bool {
+    let i = r.list.len() - 1
+    let last = r.list[i].change
+    let forwards = change.range.start >= last.range.start + last.new_len
+    let backwards = change.range.end <= last.range.start
+    if i == 0 {
+        r.backwards = !forwards
+    }
+    if !(if r.backwards { backwards } else { forwards }) {
+        return false
+    }
+    let range = last.range
+    let deletes = last.new_len == 0 && change.new_len == 0
+    let inserts = range.is_empty() && change.range.is_empty()
+    let joins = if r.backwards {
+        deletes && change.range.end == range.start || inserts && change.range.start == range.start
+    } else {
+        change.range.start == range.start + last.new_len && (deletes || inserts)
+    }
+    if joins {
+        let start = if r.backwards { change.range.start } else { range.start }
+        r.list[i].change = editing.Change {
+            range: editing.Span { start, end: start + range.len() + change.range.len() },
+            new_len: last.new_len + change.new_len,
+        }
+    } else {
+        r.list.push(Passed { change, grown: r.grown, shrunk: r.shrunk })
+    }
+    r.grown += change.new_len
+    r.shrunk += change.range.len()
+    true
+}
+
+priv fn Run.offset(r: Run, offset: u64, bias: editing.Bias) -> u64 {
+    let at = offset
+    if r.backwards {
+        // The changes after `offset` came first and leave it.
+        let from = r.list.view_of().partition_point { p => p.change.range.start > offset }
+        for i in from..r.list.len() {
+            let p = r.list[i]
+            if at > p.change.range.end {
+                // It is past the rest too.
+                return at + (r.grown - p.grown) - (r.shrunk - p.shrunk)
+            }
+            at = editing.map_offset([p.change], at, bias)
+        }
+        return at
+    }
+    let from = r.list.view_of().partition_point { p => p.change.range.end + p.shrunk < offset + p.grown }
+    if from == r.list.len() {
+        return at + r.grown - r.shrunk
+    }
+    at = at + r.list[from].grown - r.list[from].shrunk
+    for i in from..r.list.len() {
+        if r.list[i].change.range.start > at {
+            break
+        }
+        at = editing.map_offset([r.list[i].change], at, bias)
+    }
+    at
+}
+
+/// The bytes of `old` in an earlier text are those of `new` in a later one.
+@derive(Copy, Eq, Show)
+struct Splice {
+    old: editing.Span,
+    new: editing.Span,
+}
+
+/// `changes` as if made at once: sorted, apart, each saying what became of
+/// which part of the text from before all of them. Whoever holds that text
+/// brings it up to date with these and the text now.
+fn spliced(changes: [editing.Change]) -> Vec<Splice> {
+    let out: Vec<Splice> = []
+    for run in Carry.new(changes).runs {
+        out = one_after_other(out, run.splices())
+    }
+    out
+}
+
+/// The run's changes by their places in the text, as if made at once.
+priv fn Run.splices(r: Run) -> Vec<Splice> {
+    let out: Vec<Splice> = Vec.with_capacity<Splice>(r.list.len())
+    for k in 0..r.list.len() {
+        let p = r.list[if r.backwards { r.list.len() - 1 - k } else { k }]
+        let range = p.change.range
+        let len = p.change.new_len
+        out.push(if r.backwards {
+            // Those that came after it are before it in the text.
+            let start = range.start + (r.grown - p.grown - len) - (r.shrunk - p.shrunk - range.len())
+            Splice { old: range, new: editing.Span { start, end: start + len } }
+        } else {
+            let start = range.start + p.shrunk - p.grown
+            Splice {
+                old: editing.Span { start, end: start + range.len() },
+                new: editing.Span { start: range.start, end: range.start + len },
+            }
+        })
+    }
+    out
+}
+
+/// The splices `a` and then `b`, whose `old` is the text `a` made, as if made
+/// at once: those that touch become one.
+priv fn one_after_other(a: [Splice], b: [Splice]) -> Vec<Splice> {
+    let out: Vec<Splice> = Vec.with_capacity<Splice>(a.len() + b.len())
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() || k < b.len() {
+        // In the text between the two.
+        let start = if i == a.len() {
+            b[k].old.start
+        } else if k == b.len() {
+            a[i].new.start
+        } else {
+            std.num.min(a[i].new.start, b[k].old.start)
+        }
+        let end = start
+        let old_start = if i == 0 { start } else { a[i - 1].old.end + (start - a[i - 1].new.end) }
+        let new_start = if k == 0 { start } else { b[k - 1].new.end + (start - b[k - 1].old.end) }
+        loop {
+            if i < a.len() && a[i].new.start <= end {
+                end = std.num.max(end, a[i].new.end)
+                i += 1
+            } else if k < b.len() && b[k].old.start <= end {
+                end = std.num.max(end, b[k].old.end)
+                k += 1
+            } else {
+                break
+            }
+        }
+        let old_end = if i == 0 { end } else { a[i - 1].old.end + (end - a[i - 1].new.end) }
+        let new_end = if k == 0 { end } else { b[k - 1].new.end + (end - b[k - 1].old.end) }
+        out.push(Splice {
+            old: editing.Span { start: old_start, end: old_end },
+            new: editing.Span { start: new_start, end: new_end },
+        })
+    }
+    out
+}

@@ -1,0 +1,136 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/link.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Tests of links.
+namespace richtext
+
+/// The texts that are links and where they go.
+priv fn links_of(e: Editor) -> Vec<str> {
+    let out: Vec<str> = []
+    let w = e.doc().walk_all()
+    while w.next() { for m in w.node().marks { if m.kind.name(e.schema()) == "link" { out.push("${w.node().text} ${m.attrs.get_str("href") ?? ""}") } } }
+    out
+}
+
+priv fn link_editor(text: str, options: LinkOptions = LinkOptions {}) -> Editor fails { Error } {
+    editor_with(text, starter_kit(StarterOptions { without: ["trailingNode"], links: options.clone() }))?
+}
+
+test "addresses are found in text" {
+    let f = LinkFinder.new()?
+    let found = f.find("see https://nsh.dev/docs?x=1, example.com. or mail me@example.org (www.a.io)")
+    assert found.map({ l => l.text.clone() }) == ["https://nsh.dev/docs?x=1", "example.com", "me@example.org", "www.a.io"]
+    assert found.map({ l => l.href.clone() }) == ["https://nsh.dev/docs?x=1", "http://example.com", "mailto:me@example.org", "http://www.a.io"]
+    assert found[2].is_email && !found[1].is_email
+    assert f.find("example.com1 readme").len() == 0
+    assert f.find("no links here.").len() == 0
+    assert f.find("example.com", LinkOptions { default_protocol: "https" })[0].href == "https://example.com"
+}
+
+test "a word is a link when it is all of one or has it in brackets" {
+    let f = LinkFinder.new()?
+    assert f.word("example.com") is .Some(_) && f.word("(example.com)") is .Some(_)
+    assert f.word("example.com.") is .None && f.word("x(example.com)") is .None
+}
+
+test "addresses that run something are refused" {
+    for address in ["", "   \t\n\u{3000}", "https://a.com", "HTTPS://a.com", "mailto:a@b.co", "/relative/path", "#section", "?query=1", "relative/path:with-colon", "plain-word", "WEB+APP:open", "custom.proto:x", "h2:foo", "123:foo", "中文:foo"] {
+        std.test.assert_msg(is_allowed_address(address, ["web+app", "custom.proto"]), address)
+    }
+    for address in ["javascript:alert(1)", "JaVaScRiPt:alert(1)", "java\nscript:alert(1)", "java\u{0}script:alert(1)", "java\u{2003}script:alert(1)", "vbscript:msgbox(1)", "data:text/html,x", "other.proto:x", "a:"] {
+        std.test.assert_msg(!is_allowed_address(address, ["web+app", "custom.proto"]), address)
+    }
+    assert !is_allowed_address("web+app:x") && is_allowed_address("web+app:x", ["web+app"])
+}
+
+test "names with a dot link by themselves, and numbers do not" {
+    assert is_linked_by_itself("https://localhost") && is_linked_by_itself("example.com")
+    assert !is_linked_by_itself("localhost") && !is_linked_by_itself("127.0.0.1")
+}
+
+test "a space or Enter after an address links it" {
+    let e = link_editor("doc(p('visit example.com<a>'))")?
+    assert e.type_text(" ")
+    assert links_of(e) == ["example.com http://example.com"]
+    let split = link_editor("doc(p('https://nsh.dev<a>'))")?
+    assert press_key(mut split, "Enter")
+    assert links_of(split) == ["https://nsh.dev https://nsh.dev"]
+    let plain = link_editor("doc(p('hello<a>'))")?
+    assert plain.type_text(" ") && links_of(plain).len() == 0
+}
+
+test "addresses are not linked when the options or the transaction say so" {
+    let off = link_editor("doc(p('a.com<a>'))", LinkOptions { is_autolink: false })?
+    assert off.type_text(" ") && links_of(off).len() == 0
+    let e = link_editor("doc(p('a.com<a>'))")?
+    let tr = e.tr()
+    tr.insert_text(e.schema(), " ")?
+    tr.meta.set(PREVENT_AUTOLINK_META, .Bool(true))
+    assert e.apply(tr)?.len() == 1 && links_of(e).len() == 0
+}
+
+test "an address pasted over text makes a link of it" {
+    let e = link_editor("doc(p('click <a>here<b>'))")?
+    assert e.paste_text("https://a.io")
+    assert links_of(e) == ["here https://a.io"]
+    assert e.doc().text_content(e.schema()) == "click here"
+}
+
+test "addresses in pasted text become links" {
+    let e = link_editor("doc(p('<a>'))")?
+    assert e.paste_text("go to nsh.dev now")
+    assert links_of(e) == ["nsh.dev http://nsh.dev"]
+}
+
+test "a click with Mod opens a link" {
+    let e = link_editor("doc(p('x example.com<a>'))")?
+    assert e.type_text(" ")
+    assert e.click(5) is .None
+    let .Some(press) = e.click(5, true) else { assert false }
+    assert press.href == .Some("http://example.com") && press.pos == 5
+    assert e.click(1, true) is .None
+    // Any click where the text cannot be edited.
+    e.is_editable = false
+    assert e.click(5) is .Some(_)
+    // A click may select it.
+    let selects = link_editor("doc(p('x example.com<a>'))", LinkOptions { selects_on_click: true })?
+    assert selects.type_text(" ")
+    let .Some(selected) = selects.click(5) else { assert false }
+    assert selected.href is .None
+    assert selects.state().selection() == Selection.text(3, 14)
+}
+
+test "a click between two links is on one of them" {
+    let e = link_editor("doc(p('ab<a>'))")?
+    let places: Vec<(u64, u64, str)> = [(1, 2, "https://a.io"), (2, 3, "https://b.io")]
+    for (from, to, href) in places {
+        assert e.run(.SelectText { from, to })
+        assert e.run(.SetLink { href: href.clone() })
+    }
+    let o = LinkOptions {}
+    assert o.click_pos(e.state(), 2, { from, to => from == 2 && to == 3 }) == .Some(2)
+    // In the last half of the last letter of the one before.
+    assert o.click_pos(e.state(), 2, { from, to => from == 1 && to == 2 }) == .Some(1)
+    assert o.click_pos(e.state(), 3, { from, to => from == 2 && to == 3 }) == .Some(3)
+    assert o.click_pos(e.state(), 3, { _, _ => false }) is .None
+}
+
+test "links are set, toggled and taken off" {
+    let e = link_editor("doc(p('<a>text<b>'))")?
+    assert !e.can(.SetLink { href: "javascript:alert(1)" })
+    assert e.run(.SetLink { href: "https://nsh.dev" })
+    assert links_of(e) == ["text https://nsh.dev"]
+    // With the cursor in it, all of it goes.
+    assert e.run(.SelectText { from: 2, to: 2 })
+    assert e.run(.UnsetLink)
+    assert links_of(e).len() == 0
+    assert e.run(.SelectText { from: 1, to: 5 })
+    assert e.run(.ToggleLink { href: .Some("https://nsh.dev") }) && links_of(e).len() == 1
+    assert e.run(.ToggleLink { href: .Some("https://nsh.dev") }) && links_of(e).len() == 0
+}
+
+test "commands allow the protocols of the options" {
+    let toggle: Command = .ToggleLink { href: .Some("web+app:x") }
+    let e = link_editor("doc(p('<a>text<b>'))", LinkOptions { protocols: ["web+app"] })?
+    assert e.can(toggle) && e.can(.Chain { commands: [.SelectAll, toggle.clone()] })
+    let plain = link_editor("doc(p('<a>text<b>'))")?
+    assert !plain.can(toggle)
+}

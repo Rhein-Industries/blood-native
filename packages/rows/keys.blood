@@ -1,0 +1,359 @@
+// Ported from nsh crates/nsh-base/src/listbox.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Moving through the rows with the keyboard and jumping to one by typing.
+namespace rows
+
+/// What the arrow keys do besides moving the highlight.
+@derive(Copy) pub struct KeyRules {
+    /// Enter opens a row instead of choosing it. Without rows to choose, Space does too.
+    pub opens: bool = false
+    /// With `Choosing.Single`, the row an arrow key goes to is chosen.
+    pub follows: bool = false
+    /// Past the last row comes the first, and the other way round.
+    pub wraps: bool = false
+}
+
+/// What a key did.
+@derive(Copy, Eq, Show) pub struct Answer {
+    /// The key was the list's. Another one goes on to whatever is around it.
+    pub used: bool = false
+    /// The highlight went to another row.
+    pub moved: bool = false
+    /// Other rows are chosen now.
+    pub changed: bool = false
+    /// The row to open.
+    pub opened: Option<u64> = .None
+}
+
+/// A key while the list has the focus. `name` gives the text of a row, for typing: nobody reads it
+/// before a letter comes. The arrow keys, Page Up and Page Down, Home and End move the highlight and
+/// scroll to it, Space chooses, Shift with a move or Space chooses a range, and Ctrl or Cmd with A
+/// everything. With `Extended` a move chooses, too, unless Ctrl or Cmd is down.
+pub fn Rows.key(mut r: Rows, press: choices.Press, rules: KeyRules, name: (u64) -> str) -> Answer {
+    if r.choosing == .None && !rules.opens { return if r.list.options.in_page { Answer {} } else { r.scroll_key(press) } }
+    let did = r.keyed_answer(press, rules, name)
+    if did.used { r.keyed = true }
+    did
+}
+
+priv fn Rows.keyed_answer(mut r: Rows, press: choices.Press, rules: KeyRules, name: (u64) -> str) -> Answer {
+    let several = r.choosing == .Multiple || r.choosing == .Extended
+    let extended = r.choosing == .Extended
+    let was = r.highlight
+    if press.key == choices.Key.Space && press.is_plain() && !press.repeat && is_typing(r, press.at) {
+        r.typed(" ", press.at, name)
+        return Answer { used: true, moved: r.highlight != was }
+    }
+    if press.text() is .Some(text) {
+        r.typed(text, press.at, name)
+        let moved = r.highlight != was
+        return Answer { used: true, moved, changed: moved && (extended || rules.follows) && r.choose_highlighted(choices.Modifiers {}) }
+    }
+    if press.alt || press.other { return Answer {} }
+    if press.command && press.key is .Text(letter) {
+        if !several || press.shift || choices.fold(letter) != "a" { return Answer {} }
+        return Answer { used: true, changed: r.choose_all() }
+    }
+    let held = choices.Modifiers { shift: press.shift, command: press.command }
+    if press.key == choices.Key.Enter || press.key == choices.Key.Space {
+        let enter = press.key == choices.Key.Enter
+        if !press.is_plain() && (!several || enter) { return Answer {} }
+        if press.repeat { return Answer { used: true } }
+        if rules.opens && (enter || r.choosing == .None) { return Answer { used: true, opened: r.highlighted() } }
+        return Answer { used: true, changed: r.choose_highlighted(held) }
+    }
+    if press.shift && !several { return Answer {} }
+    if press.command && !extended && press.key != choices.Key.Home && press.key != choices.Key.End { return Answer {} }
+    let from = r.highlighted()
+    let .Some(way) = r.way(press) else { return Answer {} }
+    let .Some(to) = r.after(from, way, rules.wraps && !press.shift) else { return Answer { used: true } }
+    stop_typing(mut r)
+    if press.shift { start_range(mut r) }
+    set_highlight(mut r, to)
+    r.reveal(to)
+    let changed = false
+    if press.shift {
+        changed = choose(mut r, to, held)
+    } else if (extended && !press.command) || (r.choosing == .Single && rules.follows) {
+        changed = choose(mut r, to, choices.Modifiers {})
+    }
+    Answer { used: true, moved: from != .Some(to), changed }
+}
+
+priv fn Rows.choose_highlighted(mut r: Rows, held: choices.Modifiers) -> bool {
+    if r.highlighted() is .Some(i) { choose(mut r, i, held) } else { false }
+}
+
+/// Keys in a list with nothing to choose scroll it.
+priv fn Rows.scroll_key(mut r: Rows, press: choices.Press) -> Answer {
+    if !press.is_plain() { return Answer {} }
+    let l = r.list
+    let across = l.options.horizontal
+    let page = (l.viewport * 0.9).max(20.0)
+    let to = match press.key {
+        .Up if !across => l.offset - LINE
+        .Down if !across => l.offset + LINE
+        .Left if across => l.offset - LINE
+        .Right if across => l.offset + LINE
+        .PageUp => l.offset - page
+        .PageDown | .Space => l.offset + page
+        .Home => 0.0
+        .End => l.content_len()
+        _ => { return Answer {} }
+    }
+    let at = l.clamped(to)
+    // At its end, a key is for a scroll view around the list.
+    if at == l.offset { return Answer {} }
+    match press.key {
+        .Home => r.go(.Start)
+        .End => r.go(.End)
+        _ => r.list.scroll_to(at, false)
+    }
+    Answer { used: true }
+}
+
+priv const LINE: f64 = 40.0
+
+/// Where a key goes: by so many rows, a page, or to an end.
+@derive(Copy) priv enum Way { By(u64), Page, Side, End }
+@derive(Copy) priv struct Move { back: bool, way: Way }
+
+/// What a key means in a list of this shape. Left and right come mirrored already where the text runs
+/// from right to left. In an inverted list row 0 is at the bottom.
+priv fn Rows.way(r: Rows, press: choices.Press) -> Option<Move> {
+    let o = r.list.options
+    let columns = o.columns
+    let flips = o.inverted
+    if columns > 1 && !press.command {
+        // A grid has lines, and these keys stay within one.
+        let along: Option<Move> = match press.key {
+            .Left if !o.horizontal => .Some(Move { back: true, way: .By(1) })
+            .Right if !o.horizontal => .Some(Move { back: false, way: .By(1) })
+            .Up if o.horizontal => .Some(Move { back: true, way: .By(1) })
+            .Down if o.horizontal => .Some(Move { back: false, way: .By(1) })
+            .Home => .Some(Move { back: true, way: .Side })
+            .End => .Some(Move { back: false, way: .Side })
+            _ => .None
+        }
+        if along is .Some(_) { return along }
+    }
+    match press.key {
+        .Up if !o.horizontal => .Some(Move { back: !flips, way: .By(columns) })
+        .Down if !o.horizontal => .Some(Move { back: flips, way: .By(columns) })
+        .Left if o.horizontal => .Some(Move { back: !flips, way: .By(columns) })
+        .Right if o.horizontal => .Some(Move { back: flips, way: .By(columns) })
+        .PageUp => .Some(Move { back: !flips, way: .Page })
+        .PageDown => .Some(Move { back: flips, way: .Page })
+        .Home => .Some(Move { back: !flips, way: .End })
+        .End => .Some(Move { back: flips, way: .End })
+        _ => .None
+    }
+}
+
+/// The row a move leads to from `from`, past headers and disabled rows: `from` when there is none
+/// that way. From nothing, the first row or the last. `.None` without an enabled row.
+priv fn Rows.after(r: Rows, from: Option<u64>, m: Move, wraps: bool) -> Option<u64> {
+    let count = r.keys.len()
+    let columns = r.list.options.columns
+    let .Some(at) = from else { return if m.back && m.way is .End { nearest(r, 0) } else if m.way is .End { last_before(r, count) } else { nearest(r, 0) } }
+    match m.way {
+        .End => if m.back { nearest(r, 0) } else { last_before(r, count) }
+        .Side => {
+            let start = at / columns * columns
+            let end = std.num.min(start + columns, count)
+            if m.back {
+                for i in start..at { if r.is_enabled(i) { return .Some(i) } }
+            } else {
+                for n in 0..end - at { if r.is_enabled(end - 1 - n) { return .Some(end - 1 - n) } }
+            }
+            from
+        }
+        .By(step) => {
+            if r.step(at, m.back, step) is .Some(i) { return .Some(i) }
+            if !wraps { return from }
+            if m.back { last_before(r, count) } else { nearest(r, 0) }
+        }
+        .Page => {
+            let to = r.page_from(at, m.back, columns)
+            if r.is_enabled(to) { return .Some(to) }
+            // Past what cannot be chosen there, and back when nothing comes after it.
+            if r.step(to, m.back, columns) is .Some(i) { .Some(i) } else { .Some(r.step(to, !m.back, columns) ?? at) }
+        }
+    }
+}
+
+/// The next enabled row every `step` rows. Down into a last line that is shorter goes to its last row.
+priv fn Rows.step(r: Rows, from: u64, back: bool, step: u64) -> Option<u64> {
+    let count = r.keys.len()
+    let i = from
+    while true {
+        if back {
+            if i < step { return .None }
+            i -= step
+        } else if i + step < count {
+            i += step
+        } else if step > 1 && i / step < (count - 1) / step {
+            i = count - 1
+        } else {
+            return .None
+        }
+        if r.is_enabled(i) { return .Some(i) }
+    }
+    .None
+}
+
+/// The row a viewport's length away, at least one line and at most the end.
+priv fn Rows.page_from(r: Rows, from: u64, back: bool, columns: u64) -> u64 {
+    let l = r.list
+    let start = l.item_at(from)
+    let at = from
+    while true {
+        let next = if back {
+            if at < columns { return at }
+            at - columns
+        } else {
+            if at + columns >= r.keys.len() { return at }
+            at + columns
+        }
+        if (l.item_at(next) - start).abs() + l.row_len(next) > l.viewport && at != from { return at }
+        at = next
+    }
+    at
+}
+
+/// Letters jump to the row whose text starts with them. One letter, also typed again and again, goes
+/// to the next such row; more letters stay on the row they are on while it still starts with them.
+priv fn Rows.typed(mut r: Rows, text: str, at: u64, name: (u64) -> str) {
+    let count = r.keys.len()
+    if count == 0 { return }
+    for letter in text.chars() {
+        type_letter(mut r, letter, at)
+        let typed = r.typed.clone()
+        if typed.is_empty() { continue }
+        let one = same_letter(typed)
+        let prefix: view str = if one > 0 { typed[0..one] } else { typed }
+        let start: u64 = if r.highlighted() is .Some(i) { if one > 0 { i + 1 } else { i } } else { 0 }
+        for n in 0..count {
+            let i = (start + n) % count
+            if !r.is_enabled(i) || !choices.starts_folded(name(i), prefix) { continue }
+            set_highlight(mut r, i)
+            r.reveal(i)
+            break
+        }
+    }
+}
+
+/// Without a letter for this many milliseconds, the next one starts anew.
+priv const TYPING_ENDS: u64 = 1000
+
+priv fn is_typing(r: Rows, at: u64) -> bool { r.typed_at is .Some(last) && (at < last || at - last < TYPING_ENDS) }
+
+/// A Space that would come first starts nothing: it chooses then.
+priv fn type_letter(mut r: Rows, letter: u32, at: u64) {
+    if !is_typing(r, at) { r.typed = "" }
+    r.typed_at = .None
+    if letter == ' ' && r.typed.is_empty() { return }
+    r.typed_at = .Some(at)
+    choices.fold_into(mut r.typed, std.text.from_scalar(letter))
+}
+
+priv fn stop_typing(mut r: Rows) {
+    r.typed = ""
+    r.typed_at = .None
+}
+
+/// How many bytes the letter takes that `typed` repeats, or 0 when it holds different ones.
+priv fn same_letter(typed: str) -> u64 {
+    let first: Option<u32> = .None
+    for letter in typed.chars() {
+        if first is .Some(f) && f != letter { return 0 }
+        first = .Some(letter)
+    }
+    if first is .Some(f) { std.text.from_scalar(f).len() } else { 0 }
+}
+
+/// Scrolls as little as it takes for a row to be in view, clear of the header that sticks. Of a row that
+/// is longer than the view, its start shows.
+pub fn Rows.reveal(mut r: Rows, at: u64, animated: bool = false) {
+    let l = r.list
+    if at >= l.count || l.viewport <= 0.0 { return }
+    let size = l.row_len(at)
+    let start = r.start_of(at)
+    let cover = r.cover(at)
+    let before = start < l.offset + cover
+    let after = start + size > l.offset + l.viewport
+    // In view, or as much of it as fits.
+    if before == after { return }
+    let up = l.options.inverted
+    if before && start + size <= l.viewport && r.is_topmost(at) {
+        // Nothing to choose comes above it: show what does, too, as both fit.
+        r.list.scroll_to(0.0, animated)
+    } else if before || size > l.viewport - cover {
+        r.list.scroll_to_index(at, if up { 1.0 } else { 0.0 }, cover, animated)
+    } else {
+        let edge = if up { at < l.options.columns } else { at + l.options.columns >= l.count }
+        let p = l.options.content.padding
+        let below = if !edge { 0.0 } else if !l.options.horizontal { p.bottom } else if l.options.mirrored { p.left } else { p.right }
+        r.list.scroll_to_index(at, if up { 0.0 } else { 1.0 }, if up { below } else { -below }, animated)
+    }
+}
+
+/// Whether no row above this one can be chosen.
+priv fn Rows.is_topmost(r: Rows, at: u64) -> bool {
+    if !r.list.options.inverted { return last_before(r, at).is_none() }
+    for i in at + 1..r.keys.len() { if r.is_enabled(i) { return false } }
+    true
+}
+
+/// Where the app wants a row in the viewport.
+@derive(Copy, Eq, Show) pub enum At {
+    /// As near as it takes to be in view.
+    Nearest
+    Start
+    Center
+    End
+}
+
+/// Where the app wants the list.
+@derive(Copy, Eq, Show) pub enum Goal {
+    /// The row with this key. Nothing happens when there is none.
+    Row { key: u64, at: At }
+    /// The top of the content, also in an inverted list.
+    Start
+    /// The bottom.
+    End
+    /// So far from the start of the content.
+    Offset(f64)
+    /// Where the list was before.
+    Place(Place)
+}
+
+/// Scrolls to `goal`. The list stays with it while rows are measured, until the user scrolls.
+pub fn Rows.go(mut r: Rows, goal: Goal, animated: bool = false) {
+    match goal {
+        .Row { key, at } => {
+            let .Some(i) = r.place_of(key) else { return }
+            match at {
+                .Nearest => r.reveal(i, animated)
+                .Start => r.list.scroll_to_index(i, if r.list.options.inverted { 1.0 } else { 0.0 }, r.cover(i), animated)
+                .Center => r.list.scroll_to_index(i, 0.5, 0.0, animated)
+                .End => r.list.scroll_to_index(i, if r.list.options.inverted { 0.0 } else { 1.0 }, 0.0, animated)
+            }
+        }
+        .Start => if r.list.options.inverted { r.list.scroll_to_end(animated) } else { r.list.scroll_to(0.0, animated) }
+        .End => if r.list.options.inverted { r.list.scroll_to(r.list.content_len(), animated) } else { r.list.scroll_to_end(animated) }
+        .Offset(x) => r.list.scroll_to(x, animated)
+        .Place(p) => if p.key is .Some(key) && r.place_of(key) is .Some(i) { r.list.scroll_to_index(i, 0.0, -p.past, animated) } else { r.list.scroll_to(p.offset, animated) }
+    }
+}
+
+/// What the header that sticks above row `at` hides of the viewport.
+fn Rows.cover(r: Rows, at: u64) -> f64 {
+    let l = r.list
+    if l.options.sticky.is_empty() || l.options.columns > 1 || l.options.inverted { return 0.0 }
+    let head: Option<u64> = .None
+    for h in l.options.sticky {
+        if h > at { break }
+        head = .Some(h)
+    }
+    if head is .Some(h) && h != at { l.row_len(h) + l.options.sticky_offset } else { l.options.sticky_offset }
+}

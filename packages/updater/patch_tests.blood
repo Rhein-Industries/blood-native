@@ -1,0 +1,150 @@
+// Ported from nsh crates/nsh-updater/src/delta.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// An app in `dir`: a program, a script and maybe one more file.
+priv fn small_app(dir: str, main: [u8], extra: Option<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "$dir/Pal"
+    std.sys.Fs.make_dir_all("$root/assets")?
+    put("$root/pal", main)?
+    put("$root/assets/app.js", b"console.log(1)")?
+    if extra is .Some(text) { std.sys.Fs.write("$root/assets/new.txt", bytes_of(text))? }
+    root
+}
+
+/// `count` 4-byte numbers that don't compress.
+priv fn noise(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x: u64 = 88_172_645_463_325_252
+    for _i in 0..count {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        for shift in [0u64, 8, 16, 24] { out.push(((x >> shift) % 256).to_u8()) }
+    }
+    out
+}
+
+test "a base depends only on what the app holds" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let one = small_app("$at/one", b"main v1", .None)?
+        let _ = small_app("$at/two", b"main v1", .None)?
+        let two = "$at/two/Renamed"
+        std.sys.Fs.rename("$at/two/Pal", two)?
+        // What an update and macOS leave in an app does not count.
+        put("$two/.nsh-updater-old-1-pal", b"x")?
+        put("$two/assets/._app.js", b"x")?
+        std.sys.Fs.make_dir_all("$two/empty")?
+        assert base_archive(one)? != base_archive(two)?
+        std.sys.Fs.remove_tree("$two/empty")?
+        assert base_archive(one)? == base_archive(two)?
+        put("$two/pal", b"main v2")?
+        assert base_archive(one)? != base_archive(two)?
+    }
+}
+
+test "a base is the bytes nsh writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("Pal")?
+        let long = "a-directory-with-a-name-that-is-long-enough-to-need-the-extension-of-gnu-tar-for-names-over-one-hundred"
+        std.sys.Fs.make_dir_all("$root/$long")?
+        put("$root/pal", b"main v1")?
+        put("$root/$long/ü.txt", b"")?
+        put("$root/a.txt", noise(200))?
+        std.sys.Fs.make_dir_all("$root/a")?
+        std.sys.Fs.symlink("a/../a.txt", "$root/link")?
+        // Computed with another implementation of the format.
+        let base = base_archive(root)?
+        assert base.len() == 8192
+        assert sha256(base) == "88928bc2ec9e55738573fd6146ca82970f71003d6b020daa3fbfe68679bbdda2"
+        assert sha256(app_archive(root)?) != sha256(base)
+    }
+}
+
+test "a patch makes the new app, or fails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let big = noise(50_000)
+        let old = small_app("$at/old", big, .None)?
+        for i in 0..10 { big[1000 + i] = '0' + i.to_u8() }
+        let new = small_app("$at/new", big, .Some("added"))?
+        let base = base_archive(old)?
+        let result = app_archive(new)?
+        let patch = make_patch(base, result)
+        assert patch.len() * 20 < result.len()
+        assert apply_patch(base, patch, sha256(result), 1_000_000)? == result
+        // Another base, another result, or one bigger than allowed.
+        assert (try apply_patch(base_archive(new)?, patch, sha256(result), 1_000_000)) is .Err(.Download { .. })
+        assert (try apply_patch(base, patch, "00", 1_000_000)) is .Err(.Download { .. })
+        assert (try apply_patch(base, patch, sha256(result), result.len() - 1)) is .Err(.Download { .. })
+    }
+}
+
+test "a patch is small where bytes moved, changed here and there, or were added" {
+    let base = noise(40_000)
+    let result: Vec<u8> = []
+    // A block from the end first, then the start with every 40th byte one up, then something new.
+    result.push_bytes(base[100_000..])
+    for i in 0..100_000 { result.push(if i % 40 == 39 { base[i].wrapping_add(1) } else { base[i] }) }
+    result.push_str("something new")
+    let patch = make_patch(base, result)
+    assert patch.len() * 20 < result.len()
+    assert apply_patch(base, patch, sha256(result), result.len())? == result
+}
+
+test "any two files have a patch" {
+    let some = noise(100)
+    let nothing: Vec<u8> = []
+    let shifted: Vec<u8> = [1, 2, 3]
+    shifted.push_bytes(some)
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = [
+        (nothing.clone(), nothing.clone()),
+        (nothing.clone(), some.clone()),
+        (some.clone(), nothing.clone()),
+        (some.clone(), some.clone()),
+        (some.clone(), shifted.clone()),
+        (shifted, some[5..77].to_vec()),
+        (Vec.filled(5000, 7), Vec.filled(9000, 7)),
+    ]
+    for (base, result) in pairs {
+        assert apply_patch(base, make_patch(base, result), sha256(result), 10_000)? == result
+    }
+}
+
+test "a damaged patch never applies" {
+    let base = noise(500)
+    let result = base.clone()
+    for i in 0..2000 { if i % 100 < 3 { result[i] = 1 } }
+    let patch = make_patch(base, result)
+    let good = sha256(result)
+    assert apply_patch(base, patch, good, 2000)? == result
+    for cut in [0u64, 7, 8, 31, 32, patch.len() / 2, patch.len() - 1] {
+        assert (try apply_patch(base, patch[..cut], good, 2000)) is .Err(.Download { .. })
+    }
+    // Every byte turned over: refused by a check on the way or by the hash, and never a crash.
+    for i in 0..patch.len() {
+        let bad = patch.clone()
+        bad[i] = bad[i] ^ 0xff
+        let made = try apply_patch(base, bad, good, 2000)
+        if made is .Ok(out) { assert out == result } else { assert made is .Err(.Download { .. }) }
+    }
+    assert (try apply_patch(base, b"not a patch at all", good, 2000)) is .Err(.Download { why }) && why == "the patch does not apply"
+}
+
+test "a patch of nsh or zstd applies" {
+    // `zstd --patch-from` in short: a frame whose history is the base.
+    let base = noise(500)
+    let result = base.clone()
+    result.push_str("and more")
+    let frame = std.compress.zstd.compress_with_dict(result, std.compress.zstd.Dict.raw_content(base))
+    assert frame.len() < 200
+    assert apply_patch(base, frame, sha256(result), 4000)? == result
+    assert (try apply_patch(base, frame, sha256(result), 2000)) is .Err(_)
+    assert (try apply_patch(result, frame, sha256(result), 4000)) is .Err(_)
+}

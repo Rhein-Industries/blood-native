@@ -1,0 +1,200 @@
+// Ported from nsh crates/nsh-cli/src/package.rs and linux_store.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What Linux desktops and software centers read about an app: the `.desktop` entry and the AppStream
+/// metainfo.
+namespace bundler
+
+/// Text with every run of white space made one space.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c: u32 in text.chars() {
+        if std.text.is_whitespace(std.text.Char(c)) {
+            gap = !out.is_empty()
+            continue
+        }
+        if gap { out.push(" ") }
+        gap = false
+        out.push_scalar(c)
+    }
+    out
+}
+
+/// `value` as a string of a desktop entry: a backslash, a tab, a line break and the spaces at its ends are
+/// escaped, which a reader would take for an escape or drop.
+pub fn desktop_text(value: str) -> str {
+    let start: u64 = 0
+    while start < value.len && value.byte(start) == ' ' { start += 1 }
+    let end = value.len
+    while end > start && value.byte(end - 1) == ' ' { end -= 1 }
+    let out = "\\s".repeat(start)
+    for c: u32 in value[start..end].chars() {
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push("\\s".repeat(value.len - end))
+    out
+}
+
+/// Refuses an item that would end a list in a desktop entry early.
+priv fn check_item(what: str, item: str) fails { Problem } {
+    let ok = all_bytes(item, |b| std.text.is_ascii_alnum(b) || "-+._/".contains(std.text.from_scalar(b.to_u32())))
+    if item.is_empty() || !ok { fail Problem { message: "$what: \"$item\" cannot stand in a desktop entry" } }
+}
+
+/// The app's desktop entry, `<id>.desktop`. A desktop matches windows to it by its file name and by
+/// `StartupWMClass`, so the app's windows need the id as their application id. The app gets a URL it opens
+/// as its argument, or several when it opens files.
+pub fn desktop_entry(app: App) -> str fails { Problem } {
+    let exe = app.program_name()
+    let types = ""
+    for s in app.schemes {
+        check_item("schemes", s)?
+        types.push("x-scheme-handler/$s;")
+    }
+    let mimes = app.mime_types()
+    for m in mimes {
+        check_item("file_types", m)?
+        types.push("$m;")
+    }
+    let categories = ""
+    for c in app.listing.categories {
+        check_item("listing.categories", c)?
+        categories.push("$c;")
+    }
+    if categories.is_empty() { categories = "Utility;" }
+    let argument = if types.is_empty() { "" } else if mimes.is_empty() { " %u" } else { " %U" }
+    let out = "[Desktop Entry]\nType=Application\nName=${desktop_text(app.name)}\n"
+    for n in desktop_names(app.names) { out.push("Name[${n.locale}]=${desktop_text(n.text)}\n") }
+    out.push("Exec=$exe$argument\n")
+    if !app.icon.path(.Linux).is_empty() { out.push("Icon=${app.id}\n") }
+    out.push("StartupWMClass=${app.id}\nTerminal=false\nCategories=$categories\n")
+    if !types.is_empty() { out.push("MimeType=$types\n") }
+    out
+}
+
+/// The date `days` days after 1970-01-01, as `YYYY-MM-DD`.
+priv fn civil_date(days: i64) -> str {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    "${digits(year, 4)}-${digits(month, 2)}-${digits(day, 2)}"
+}
+
+/// `a / b` rounded down, for a positive `b`.
+priv fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { (a + 1) / b - 1 } }
+
+/// `n` with zeros in front up to `width` digits.
+priv fn digits(n: i64, width: u64) -> str {
+    let text = "$n"
+    if text.len >= width { return text }
+    "${"0".repeat(width - text.len)}$text"
+}
+
+/// The app's AppStream metainfo, `<id>.metainfo.xml`: what software centers list. `time` is when this
+/// version was released, in seconds since 1970.
+pub fn metainfo(app: App, time: i64) -> str {
+    let l = app.listing.clone()
+    let id = xml_text(app.id)
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<component type=\"desktop-application\">\n  <id>$id</id>\n"
+    out.push("  <metadata_license>CC0-1.0</metadata_license>\n")
+    if !l.license.is_empty() { out.push("  <project_license>${xml_text(l.license)}</project_license>\n") }
+    out.push("  <name>${xml_text(app.name)}</name>\n")
+    for n in desktop_names(app.names) {
+        out.push("  <name xml:lang=\"${n.locale}\">${xml_text(n.text)}</name>\n")
+    }
+    let summary = if l.summary.is_empty() { app.name.clone() } else { l.summary.clone() }
+    out.push("  <summary>${xml_text(summary)}</summary>\n")
+    if !l.developer.is_empty() {
+        let end = app.id.rfind(".") ?? app.id.len
+        let owner = xml_text(app.id[0..end].clone())
+        out.push("  <developer id=\"$owner\">\n    <name>${xml_text(l.developer)}</name>\n  </developer>\n")
+    }
+    out.push("  <description>\n")
+    let description = if l.description.trim().is_empty() { summary } else { l.description.replace("\r\n", "\n") }
+    for paragraph in description.split("\n\n") {
+        let line = one_line(paragraph)
+        if !line.is_empty() { out.push("    <p>${xml_text(line)}</p>\n") }
+    }
+    out.push("  </description>\n  <launchable type=\"desktop-id\">$id.desktop</launchable>\n")
+    if !l.homepage.is_empty() { out.push("  <url type=\"homepage\">${xml_text(l.homepage)}</url>\n") }
+    out.push(xml_list("categories", "category", l.categories))
+    out.push(xml_list("keywords", "keyword", l.keywords))
+    if !l.screenshots.is_empty() {
+        out.push("  <screenshots>\n")
+        for i in 0..l.screenshots.len() {
+            let kind = if i == 0 { " type=\"default\"" } else { "" }
+            let url = xml_text(l.screenshots[i])
+            out.push("    <screenshot$kind>\n      <image>$url</image>\n    </screenshot>\n")
+        }
+        out.push("  </screenshots>\n")
+    }
+    out.push("  <content_rating type=\"oars-1.1\"/>\n")
+    let day = civil_date(floor_div(time, 86400))
+    out.push("  <releases>\n    <release version=\"${xml_text(app.version)}\" date=\"$day\"/>\n  </releases>\n")
+    out.push("</component>\n")
+    out
+}
+
+priv fn xml_list(outer: str, inner: str, items: Vec<str>) -> str {
+    if items.is_empty() { return "" }
+    let out = "  <$outer>\n"
+    for i in items { out.push("    <$inner>${xml_text(i)}</$inner>\n") }
+    out.push("  </$outer>\n")
+    out
+}
+
+/// What Flathub refuses in an app's id, or nothing.
+pub fn flathub_id_problem(id: str) -> Option<str> {
+    let parts = id.split(".")
+    if parts.len() < 3 { return .Some("needs at least three parts, as in com.example.App") }
+    if id.len > 255 { return .Some("is longer than 255 characters") }
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part.is_empty() || std.text.is_ascii_digit(part.byte(0)) {
+            return .Some("has an empty part or one that starts with a digit")
+        }
+        let last = i + 1 == parts.len()
+        if !all_bytes(part, |b| std.text.is_ascii_alnum(b) || b == '_' || (last && b == '-')) {
+            return .Some("may only have letters, digits and `_`, and `-` in the last part")
+        }
+    }
+    .None
+}
+
+/// What Flathub misses in the app: each item is something it refuses, or asks for when `needed` is false.
+@derive(Eq)
+pub struct ListingGap { pub needed: bool, pub what: str }
+
+pub fn flathub_gaps(app: App) -> Vec<ListingGap> {
+    let out: Vec<ListingGap> = []
+    let l = app.listing.clone()
+    if flathub_id_problem(app.id) is .Some(p) { out.push(ListingGap { needed: true, what: "the id ${app.id} $p" }) }
+    let length: u64 = 0
+    for _ in l.summary.chars() { length += 1 }
+    if length == 0 { out.push(ListingGap { needed: true, what: "`listing.summary` is missing" }) }
+    if length > 35 {
+        out.push(ListingGap { needed: false, what: "`listing.summary` has $length characters: Flathub wants at most 35" })
+    }
+    if l.description.is_empty() { out.push(ListingGap { needed: true, what: "`listing.description` is missing" }) }
+    if l.license.is_empty() { out.push(ListingGap { needed: true, what: "`listing.license` is missing" }) }
+    if app.icon.path(.Linux).is_empty() { out.push(ListingGap { needed: true, what: "`icon` is missing" }) }
+    if l.developer.is_empty() { out.push(ListingGap { needed: false, what: "`listing.developer` is missing" }) }
+    if l.homepage.is_empty() { out.push(ListingGap { needed: false, what: "`listing.homepage` is missing" }) }
+    if l.screenshots.is_empty() { out.push(ListingGap { needed: false, what: "`listing.screenshots` is missing" }) }
+    out
+}

@@ -1,0 +1,197 @@
+// Ported from nsh crates/nsh-base/src/term/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Drawing a frame of a terminal view.
+namespace termview
+
+/// How thick a cursor is that is a line.
+priv const CURSOR_LINE: f64 = 2.0
+
+/// The state of the drawing, so that texts of one look are not set up again.
+priv struct Pen { font: Font, face: Option<Face> = .None, ink: Option<style.Color> = .None }
+
+@derive(Copy, Eq) priv struct Face { bold: bool, italic: bool, spacing: f64 }
+
+/// Draws `f` into `d`: the cells' backgrounds first, then what is selected or found, the text, its
+/// lines and the cursor. `advance` measures how wide the view's font draws a text. Every row with
+/// text gets a mark, so that tests and assistive technologies can read it.
+pub fn Frame.paint(f: Frame, mut d: draw.Drawing, advance: str -> f64) {
+    d.push(.Save)
+    d.begin()
+    d.push(.Path(.Rect { x: f.grid.frame.x, y: f.grid.frame.y, w: f.grid.frame.w, h: f.grid.frame.h }))
+    d.push(.Clip(.NonZero))
+    if f.theme.paints_background {
+        d.fill_color(f.theme.background)
+        d.fill_rect(f.grid.frame)
+    }
+    for i in 0..f.lines.len() {
+        for b in backgrounds(f.lines[i], f.theme) {
+            d.fill_color(b.color)
+            d.fill_rect(f.grid.rect(i, b.start, b.end))
+        }
+    }
+    fill_bands(mut d, f.grid, f.selected, f.theme.selection)
+    fill_bands(mut d, f.grid, f.found, f.theme.found)
+    fill_bands(mut d, f.grid, f.found_current, f.theme.found_current)
+    d.push(.Align { x: .Start, y: .Middle })
+    let pen = Pen { font: f.font.clone() }
+    for i in 0..f.lines.len() { paint_line(mut d, mut pen, f, f.lines[i], i, 0, advance) }
+    for b in f.link { paint_under(mut d, f.font, f.grid.rect(b.row, b.start, b.end), f.grid.cell.w, .Single, f.theme.foreground) }
+    if f.composed is .Some(c) { paint_composed(mut d, mut pen, f, c, advance) }
+    if f.cursor is .Some(c) && c.shown { paint_cursor(mut d, f.grid.rect(c.spot.row, c.spot.col, c.spot.col + c.cols), c, f.theme.cursor) }
+    d.push(.Restore)
+    add_marks(mut d, f)
+}
+
+priv fn fill_bands(mut d: draw.Drawing, g: Grid, bands: [Band], color: style.Color) {
+    if bands.len == 0 || color.is_clear() { return }
+    d.fill_color(color)
+    for b in bands { d.fill_rect(g.rect(b.row, b.start, b.end)) }
+}
+
+/// Draws the text of a line from column `col` of `row` on, and its lines.
+priv fn paint_line(mut d: draw.Drawing, mut pen: Pen, f: Frame, line: Line, row: u64, col: u64, advance: str -> f64) {
+    let start = f.grid.rect(row, col, col)
+    let middle = start.y + start.h / 2.0
+    for s in segments(line, f.grid.cell.w, advance) {
+        let x = start.x + s.x
+        for r in s.runs {
+            let ink = f.theme.inks(r.style).text
+            if !ink.is_clear() && !is_blank(r.text) {
+                set_pen(mut d, mut pen, Face { bold: r.style.bold, italic: r.style.italic, spacing: s.spacing }, ink)
+                d.text(r.text, x, middle)
+            }
+            x += f.grid.cell.w * r.cols().to_f64()
+        }
+    }
+    let at = col
+    for r in line.runs {
+        let cols = r.cols()
+        if has_lines(r.style) { paint_lines(mut d, f, f.grid.rect(row, at, at + cols), r.style) }
+        at += cols
+    }
+    // The lines took the color.
+    pen.ink = .None
+}
+
+priv fn is_blank(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) != ' ' { return false } }
+    true
+}
+
+priv fn set_pen(mut d: draw.Drawing, mut pen: Pen, face: Face, ink: style.Color) {
+    if pen.face != .Some(face) {
+        pen.face = .Some(face)
+        d.push(.Font(style.TextStyle {
+            size: pen.font.size
+            weight: if face.bold { 700 } else { 400 }
+            italic: face.italic
+            family: pen.font.family.clone()
+            spacing: face.spacing
+        }))
+    }
+    if pen.ink != .Some(ink) {
+        pen.ink = .Some(ink)
+        d.fill_color(ink)
+    }
+}
+
+priv fn has_lines(s: CellStyle) -> bool { s.underline != .None || s.overline || s.strikethrough }
+
+/// Draws the lines of a run whose cells are `r`. They keep to the font's size, not the row's
+/// height, and go under blanks too.
+priv fn paint_lines(mut d: draw.Drawing, f: Frame, r: layout.Rect, s: CellStyle) {
+    let inks = f.theme.inks(s)
+    paint_under(mut d, f.font, r, f.grid.cell.w, s.underline, inks.underline)
+    if inks.text.is_clear() { return }
+    let middle = r.y + r.h / 2.0
+    let thick = line_width(f.font)
+    if s.strikethrough || s.overline { d.fill_color(inks.text) }
+    if s.strikethrough { d.fill_rect(layout.Rect { x: r.x, y: middle + f.font.size * 0.05 - thick / 2.0, w: r.w, h: thick }) }
+    if s.overline { d.fill_rect(layout.Rect { x: r.x, y: std.num.max(middle - f.font.size * 0.55, r.y), w: r.w, h: thick }) }
+}
+
+priv fn line_width(font: Font) -> f64 { std.num.max((font.size / 13.0).round(), 1.0) }
+
+/// Draws an underline for the cells `r`, each `cell` wide.
+priv fn paint_under(mut d: draw.Drawing, font: Font, r: layout.Rect, cell: f64, kind: vt.Underline, ink: style.Color) {
+    if kind == .None || ink.is_clear() { return }
+    let thick = line_width(font)
+    let room = if kind == .Double { thick * 3.0 } else if kind == .Curly { thick * 3.0 } else { thick }
+    let y = std.num.min(r.y + r.h / 2.0 + font.size * 0.47, r.y + r.h - room)
+    match kind {
+        .None => {}
+        .Single => {
+            d.fill_color(ink)
+            d.fill_rect(layout.Rect { x: r.x, y, w: r.w, h: thick })
+        }
+        .Double => {
+            d.fill_color(ink)
+            d.fill_rect(layout.Rect { x: r.x, y, w: r.w, h: thick })
+            d.fill_rect(layout.Rect { x: r.x, y: y + thick * 2.0, w: r.w, h: thick })
+        }
+        .Curly => {
+            // A wave a cell long, so that runs next to each other join.
+            d.push(.Save)
+            d.stroke_color(ink)
+            d.push(.LineWidth(thick))
+            let mid = y + room / 2.0
+            d.begin()
+            d.move_to(r.x, mid)
+            for i in 0..(r.w / cell).round().to_u64() {
+                let x = r.x + cell * i.to_f64()
+                d.push(.Path(.Quad { cx: x + cell / 4.0, cy: mid - thick * 2.0, x: x + cell / 2.0, y: mid }))
+                d.push(.Path(.Quad { cx: x + cell * 0.75, cy: mid + thick * 2.0, x: x + cell, y: mid }))
+            }
+            d.stroke()
+            d.push(.Restore)
+        }
+        .Dotted => paint_dashes(mut d, r, y + thick / 2.0, thick, [thick, thick], ink)
+        .Dashed => paint_dashes(mut d, r, y + thick / 2.0, thick, [cell / 2.0, cell / 2.0], ink)
+    }
+}
+
+priv fn paint_dashes(mut d: draw.Drawing, r: layout.Rect, y: f64, thick: f64, move dashes: Vec<f64>, ink: style.Color) {
+    d.push(.Save)
+    d.stroke_color(ink)
+    d.push(.LineWidth(thick))
+    d.push(.Dash { segments: dashes, offset: 0.0 })
+    d.begin()
+    d.move_to(r.x, y)
+    d.line_to(r.x + r.w, y)
+    d.stroke()
+    d.push(.Restore)
+}
+
+/// Draws composed text underlined, as platforms mark it, over the cells it is on.
+priv fn paint_composed(mut d: draw.Drawing, mut pen: Pen, f: Frame, c: Composed, advance: str -> f64) {
+    let line = Line { runs: [Run.new(c.text.clone(), CellStyle { underline: .Single })] }
+    d.fill_color(f.theme.background)
+    d.fill_rect(f.grid.rect(c.spot.row, c.spot.col, c.spot.col + line.cols()))
+    pen.ink = .None
+    paint_line(mut d, mut pen, f, line, c.spot.row, c.spot.col, advance)
+}
+
+priv fn paint_cursor(mut d: draw.Drawing, r: layout.Rect, c: Caret, color: style.Color) {
+    if !c.filled {
+        d.stroke_color(color)
+        d.push(.LineWidth(1.0))
+        d.push(.StrokeRect(layout.Rect { x: r.x + 0.5, y: r.y + 0.5, w: r.w - 1.0, h: r.h - 1.0 }))
+        return
+    }
+    d.fill_color(color)
+    d.fill_rect(match c.shape {
+        .Block => r
+        .Underline => layout.Rect { x: r.x, y: r.y + r.h - CURSOR_LINE, w: r.w, h: CURSOR_LINE }
+        .Bar => layout.Rect { x: r.x, y: r.y, w: CURSOR_LINE, h: r.h }
+    })
+}
+
+priv fn add_marks(mut d: draw.Drawing, f: Frame) {
+    if !f.label.is_empty() { d.marks.push(draw.Mark { label: f.label.clone(), role: "group", frame: f.grid.frame }) }
+    for i in 0..f.lines.len() {
+        let text = f.lines[i].text()
+        let shown = text.trim_end()
+        if shown.is_empty() { continue }
+        let cols = f.lines[i].cols()
+        d.marks.push(draw.Mark { label: shown.clone(), role: "text", frame: f.grid.rect(i, 0, cols) })
+    }
+}

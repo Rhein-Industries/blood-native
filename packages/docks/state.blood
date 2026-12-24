@@ -1,0 +1,148 @@
+// Ported from nsh crates/nsh-base/src/dock/{state,state_convert}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Layouts in the form of nsh and gpui-component, in which files of their apps are: `AreaState` is
+/// their `DockAreaState`. Each panel is stored with the app's own data for it. For an app without
+/// such files `Area.to_json` is all it needs.
+///
+/// ```
+/// let text = std.json.encode(area.to_state(.Some(1)) { panel => docks.PanelState.of(panel, "Editor") })
+/// let area = docks.Area.from_state(std.json.decode<docks.AreaState>(text)?) { leaf => leaf.key() }
+/// ```
+namespace docks
+
+priv const STACK: str = "StackPanel"
+priv const TABS: str = "TabPanel"
+
+@derive(std.Json, Eq) pub struct AreaState {
+    /// Which form the panels' own data has, for the app.
+    pub version: Option<u64> = .None
+    pub center: PanelState
+    @std.Json(omit_empty) pub left_dock: Option<DockState> = .None
+    @std.Json(omit_empty) pub right_dock: Option<DockState> = .None
+    @std.Json(omit_empty) pub bottom_dock: Option<DockState> = .None
+}
+
+@derive(std.Json, Eq) pub struct DockState { pub panel: PanelState, pub placement: str, pub size: f64, pub open: bool }
+
+/// A split, a group or a panel.
+@derive(std.Json, Eq) pub struct PanelState {
+    /// `StackPanel` for a split, `TabPanel` for a group, else what kind of panel it is.
+    pub panel_name: str
+    pub children: Vec<PanelState> = []
+    pub info: PanelInfo
+}
+
+/// One of the three is there.
+@derive(std.Json, Eq) pub struct PanelInfo {
+    @std.Json(omit_empty) pub stack: Option<StackInfo> = .None
+    @std.Json(omit_empty) pub tabs: Option<TabsInfo> = .None
+    /// The app's data for a panel.
+    @std.Json(omit_empty) pub panel: Option<std.json.Value> = .None
+}
+
+/// A size of 0 is none. `axis` is 0 for a row and 1 for a column.
+@derive(std.Json, Eq) pub struct StackInfo { pub sizes: Vec<f64>, pub axis: u64 }
+
+@derive(std.Json, Copy, Eq) pub struct TabsInfo { pub active_index: u64 }
+
+/// The state of a panel of the kind `name`, with its key as `id` in its data.
+pub fn PanelState.of(panel: str, name: str) -> PanelState {
+    let data = std.json.object()
+    data.push("id", .Str { value: panel.clone() })
+    PanelState { panel_name: name.clone(), info: PanelInfo { panel: .Some(data.finish()) } }
+}
+
+/// The key of a panel: the `id` in its data, else its name.
+pub fn PanelState.key(s: PanelState) -> str {
+    if s.info.panel is .Some(data) && data.get_view("id") is .Some(id) && id.as_str() is .Some(key) { return key }
+    s.panel_name.clone()
+}
+
+/// The layout, with what `leaf` says of each panel. Whether docks are collapsible has no place in it.
+pub fn Area.to_state(a: Area, version: Option<u64>, leaf: str -> PanelState) -> AreaState {
+    let leaves: Map<str, PanelState> = Map.new()
+    for p in a.panels() { leaves.insert(p.clone(), leaf(p)) }
+    let out = AreaState { version, center: node_state(a.center, leaves) }
+    for d in a.docks {
+        let dock = DockState { panel: node_state(d.root, leaves), placement: side_name(d.side), size: d.size, open: d.open }
+        match d.side {
+            .Left => { out.left_dock = .Some(move dock) }
+            .Right => { out.right_dock = .Some(move dock) }
+            .Bottom => { out.bottom_dock = .Some(move dock) }
+        }
+    }
+    move out
+}
+
+priv fn node_state(n: Node, leaves: Map<str, PanelState>) -> PanelState {
+    if n.is_split() {
+        let sizes: Vec<f64> = [c.size ?? 0.0 for c in n.children]
+        let axis = if n.shape == .Row { 0u64 } else { 1u64 }
+        return PanelState {
+            panel_name: STACK, children: [node_state(c, leaves) for c in n.children], info: PanelInfo { stack: .Some(StackInfo { sizes: move sizes, axis }) },
+        }
+    }
+    let children: Vec<PanelState> = []
+    for p in n.panels {
+        let s = leaves.lookup(p) ?? PanelState.of(p, "Panel")
+        // A panel without data says so, or it could not be told from a group.
+        if s.info.panel.is_none() { s.info.panel = .Some(.Null) }
+        children.push(move s)
+    }
+    PanelState { panel_name: TABS, children: move children, info: PanelInfo { tabs: .Some(TabsInfo { active_index: n.active }) } }
+}
+
+/// The area that `state` tells of, in which each panel has the key that `key` gives. It takes what
+/// older versions wrote: groups in groups become one, a panel where a split or a group should be gets
+/// a group, and a group that says it is a panel is empty.
+pub fn Area.from_state(state: AreaState, key: PanelState -> str) -> Area {
+    let a = Area { center: state_node(state.center) }
+    let docks = [(panes.Side.Left, state.left_dock.clone()), (.Right, state.right_dock.clone()), (.Bottom, state.bottom_dock.clone())]
+    let leaves: Vec<PanelState> = []
+    leaves_into(state.center, mut leaves)
+    for d in docks {
+        if d.1 is .Some(dock) {
+            a.docks.push(Dock { side: d.0, root: state_node(dock.panel), size: dock.size, open: dock.open })
+            leaves_into(dock.panel, mut leaves)
+        }
+    }
+    // The panels are numbered so far, in this order.
+    let keys: Vec<str> = [key(s) for s in leaves]
+    let next: u64 = 0
+    name_panels(mut a.center, keys, mut next)
+    for d in mut a.docks { name_panels(mut d.root, keys, mut next) }
+    settle(mut a)
+    move a
+}
+
+/// The node of `s`, with an empty key for each panel.
+priv fn state_node(s: PanelState) -> Node {
+    if s.info.stack is .Some(stack) {
+        let n = Node { shape: if stack.axis == 0 { .Row } else { .Column } }
+        for i in 0..s.children.len() {
+            let c = state_node(s.children[i])
+            if i < stack.sizes.len() { c.size = positive(.Some(stack.sizes[i])) }
+            n.children.push(move c)
+        }
+        return n
+    }
+    let leaves: Vec<PanelState> = []
+    leaves_into(s, mut leaves)
+    Node { panels: ["" for _ in leaves], active: if s.info.tabs is .Some(t) { t.active_index } else { 0 } }
+}
+
+/// Adds the panels in and under `s` to `out`, in order.
+priv fn leaves_into(s: PanelState, mut out: Vec<PanelState>) {
+    if s.info.stack.is_none() && s.info.tabs.is_none() {
+        if s.panel_name != TABS { out.push(s.clone()) }
+        return
+    }
+    for c in s.children { leaves_into(c, mut out) }
+}
+
+priv fn name_panels(mut n: Node, keys: Vec<str>, mut next: u64) {
+    for p in mut n.panels {
+        p = keys[next].clone()
+        next += 1
+    }
+    for c in mut n.children { name_panels(mut c, keys, mut next) }
+}

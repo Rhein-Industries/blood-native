@@ -1,0 +1,225 @@
+// Ported from nsh crates/nsh-base/src/plot/line.rs and series.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The geometry of lines and areas: curves through points, only as fine as the screen shows them,
+/// and the point nearest to a place along x.
+namespace plot
+
+/// How a line connects its points.
+@derive(Copy, Eq, Show) pub enum Curve {
+    /// A smooth curve through all of them.
+    Natural
+    Linear
+    /// Holds each value until the next one.
+    Step
+}
+
+/// Places in order, to find the one nearest to a pointer. Of places at the same distance, the one
+/// that came first wins.
+pub struct Nearest { at: Vec<f64> = [], index: Vec<u64> = [] }
+
+@derive(Copy) priv struct Spot { at: f64, index: u64 }
+
+/// Places that are not finite numbers are left out.
+pub fn Nearest.new(places: Vec<f64>) -> Nearest {
+    let spots: Vec<Spot> = []
+    let sorted = true
+    for i in 0..places.len() {
+        let at = places[i]
+        if !std.f64.is_finite(at) { continue }
+        if spots.len() > 0 && spots[spots.len() - 1].at > at { sorted = false }
+        spots.push(Spot { at, index: i })
+    }
+    if !sorted {
+        spots.sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else if a.index < b.index { Ordering.Less } else { Ordering.Greater } }
+    }
+    Nearest { at: [s.at for s in spots], index: [s.index for s in spots] }
+}
+
+/// How many of the sorted places lie before `x`.
+priv fn places_before(at: Vec<f64>, x: f64) -> u64 {
+    let lo = 0u64
+    let hi = at.len()
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if at[middle] < x { lo = middle + 1 } else { hi = middle }
+    }
+    lo
+}
+
+/// The index of the place nearest to `x`.
+pub fn Nearest.find(n: Nearest, x: f64) -> Option<u64> {
+    if n.at.is_empty() || !std.f64.is_finite(x) { return .None }
+    let right = places_before(n.at, x)
+    if right == 0 { return .Some(n.index[0]) }
+    // The first of the places as far on the left.
+    let left = places_before(n.at, n.at[right - 1])
+    if right == n.at.len() { return .Some(n.index[left]) }
+    let a = x - n.at[left]
+    let b = n.at[right] - x
+    if a < b || (a == b && n.index[left] < n.index[right]) { return .Some(n.index[left]) }
+    .Some(n.index[right])
+}
+
+/// A point that is drawn, and whether it shares a device column with the one before it.
+@derive(Copy) priv struct Kept { at: u64, joined: bool }
+
+priv fn every_point(count: u64) -> Vec<Kept> { [Kept { at: i, joined: false } for i in 0..count] }
+
+/// The points that draw the same pixels as all of them do: of those in each device column the
+/// first, the last, and the highest and the lowest of either edge. All of them for a series that is
+/// no denser than its columns, that would keep most of them, or whose x goes back and forth.
+/// `lows` is the bottom edge of a band, or empty. `ratio` is device pixels per point.
+priv fn thin_out(points: Vec<layout.Point>, lows: Vec<layout.Point>, ratio: f64) -> Vec<Kept> {
+    let n = points.len()
+    if n < 3 || !std.f64.is_finite(ratio) || ratio <= 0.0 { return every_point(n) }
+    let span = std.f64.abs(std.f64.floor(points[n - 1].x * ratio) - std.f64.floor(points[0].x * ratio)) + 1.0
+    let most = if lows.is_empty() { 4u64 } else { 6 }
+    if n.to_f64() <= span * most.to_f64() { return every_point(n) }
+    let rising = points[n - 1].x >= points[0].x
+    for i in 1..n {
+        if rising != (points[i].x >= points[i - 1].x) && points[i].x != points[i - 1].x { return every_point(n) }
+    }
+    let kept: Vec<Kept> = []
+    let start = 0u64
+    while start < n {
+        let column = std.f64.floor(points[start].x * ratio)
+        let end = start
+        while end + 1 < n && std.f64.floor(points[end + 1].x * ratio) == column { end += 1 }
+        if end - start < most {
+            for i in start..end + 1 { kept.push(Kept { at: i, joined: i > start }) }
+            start = end + 1
+            continue
+        }
+        let picks: Vec<u64> = [start, end]
+        push_ends(mut picks, points, start, end)
+        if !lows.is_empty() { push_ends(mut picks, lows, start, end) }
+        picks.sort()
+        picks.dedup()
+        for i in picks { kept.push(Kept { at: i, joined: i > start }) }
+        start = end + 1
+    }
+    if kept.len() * 4 >= n * 3 { return every_point(n) }
+    move kept
+}
+
+/// The highest and the lowest point from `start` to `end`.
+priv fn push_ends(mut picks: Vec<u64>, points: Vec<layout.Point>, start: u64, end: u64) {
+    let (low, high) = (start, start)
+    for i in start..end + 1 {
+        if points[i].y < points[low].y { low = i }
+        if points[i].y > points[high].y { high = i }
+    }
+    picks.push(low)
+    picks.push(high)
+}
+
+/// The path from the first kept point to the last, without the move to the first.
+priv fn curve_through(points: Vec<layout.Point>, kept: Vec<Kept>, curve: Curve) -> Vec<draw.PathOp> {
+    let out: Vec<draw.PathOp> = []
+    for k in 1..kept.len() {
+        let (a, b) = (kept[k - 1].at, kept[k].at)
+        let (p, q) = (points[a], points[b])
+        match curve {
+            .Linear => out.push(.Line { x: q.x, y: q.y })
+            .Step => {
+                out.push(.Line { x: q.x, y: p.y })
+                out.push(.Line { x: q.x, y: q.y })
+            }
+            .Natural => if kept[k].joined {
+                // Inside one column a curve cannot be told from a straight line.
+                out.push(.Line { x: q.x, y: q.y })
+            } else {
+                // The tangent at a point follows its neighbors. An end is its own neighbor.
+                let before = points[if a == 0 { 0 } else { a - 1 }]
+                let after = points[std.num.min(b + 1, points.len() - 1)]
+                out.push(.Cubic {
+                    c1x: p.x + (q.x - before.x) / 6.0
+                    c1y: p.y + (q.y - before.y) / 6.0
+                    c2x: q.x - (after.x - p.x) / 6.0
+                    c2y: q.y - (after.y - p.y) / 6.0
+                    x: q.x
+                    y: q.y
+                })
+            }
+        }
+    }
+    move out
+}
+
+/// The path through `points` in order, without the move to the first one.
+pub fn curve_path(points: Vec<layout.Point>, curve: Curve) -> Vec<draw.PathOp> { curve_through(points, every_point(points.len()), curve) }
+
+/// The same pieces from the last point back to `first`, for the bottom edge of a band.
+priv fn path_back(first: layout.Point, path: Vec<draw.PathOp>) -> Vec<draw.PathOp> {
+    let out: Vec<draw.PathOp> = []
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let to = if i == 0 { first } else { path_end(path[i - 1]) }
+        out.push(match path[i] {
+            .Cubic { c1x, c1y, c2x, c2y, .. } => draw.PathOp.Cubic { c1x: c2x, c1y: c2y, c2x: c1x, c2y: c1y, x: to.x, y: to.y }
+            _ => draw.PathOp.Line { x: to.x, y: to.y }
+        })
+    }
+    move out
+}
+
+priv fn path_end(op: draw.PathOp) -> layout.Point {
+    match op {
+        .Line { x, y } => layout.Point { x, y }
+        .Cubic { x, y, .. } => layout.Point { x, y }
+        _ => layout.Point {}
+    }
+}
+
+/// How far a path reaches past the top and the bottom of a plot of `height`. A smooth curve swings
+/// past its highest and lowest points, but never past its controls.
+pub fn overshoot(points: Vec<layout.Point>, path: Vec<draw.PathOp>, height: f64) -> f64 {
+    let over = 0.0
+    for p in points { over = std.f64.max(over, std.f64.max(-p.y, p.y - height)) }
+    for op in path {
+        if op is .Cubic { c1y, c2y, .. } {
+            over = std.f64.max(over, std.f64.max(-std.f64.min(c1y, c2y), std.f64.max(c1y, c2y) - height))
+        }
+    }
+    over
+}
+
+/// A line or an area laid out: the points of its rows that have a value, and the paths of its
+/// edges, which start at the first point.
+pub struct Series {
+    pub points: Vec<layout.Point> = []
+    /// The row of each point.
+    pub rows: Vec<u64> = []
+    /// The bottom edge of a band, one point under each of `points`.
+    pub lows: Vec<layout.Point> = []
+    pub top: Vec<draw.PathOp> = []
+    /// From the last of `lows` back to the first.
+    pub bottom: Vec<draw.PathOp> = []
+    /// Where an area without `lows` ends.
+    pub base: f64 = 0.0
+    near: Nearest = Nearest {}
+}
+
+/// Lays out rows at `xs` and `ys`, and `lows` for a band. Rows without a place are left out, and
+/// the line goes on through them. `ratio` is device pixels per point.
+pub fn Series.new(xs: Vec<f64>, ys: Vec<f64>, lows: Option<Vec<f64>>, curve: Curve, ratio: f64) -> Series {
+    let s = Series {}
+    for i in 0..std.num.min(xs.len(), ys.len()) {
+        if !std.f64.is_finite(xs[i]) || !std.f64.is_finite(ys[i]) { continue }
+        if lows is .Some(all) {
+            let low = all.get_cloned(i) ?? std.f64.NAN
+            if !std.f64.is_finite(low) { continue }
+            s.lows.push(layout.Point { x: xs[i], y: low })
+        }
+        s.points.push(layout.Point { x: xs[i], y: ys[i] })
+        s.rows.push(i)
+    }
+    let kept = thin_out(s.points, s.lows, ratio)
+    s.top = curve_through(s.points, kept, curve)
+    if s.lows.len() > 0 { s.bottom = path_back(s.lows[0], curve_through(s.lows, kept, curve)) }
+    s.near = Nearest.new([p.x for p in s.points])
+    move s
+}
+
+/// The index in `points` of the point nearest to `x`.
+pub fn Series.point_near(s: Series, x: f64) -> Option<u64> { s.near.find(x) }

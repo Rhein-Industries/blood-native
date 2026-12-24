@@ -325,7 +325,7 @@ BNView *bn_focused(void);
 BOOL bn_types(BNView *v);             /* an editor that the app draws */
 void bn_take_finger(uint32_t finger, BNView *node); /* what else the pointer did is over */
 void bn_let_go(NSPoint in_window);    /* the release went elsewhere */
-NSString *bn_place(BNView *v, NSPoint in_window); /* there, for the text of an event */
+NSString *bn_place(NSPoint in_window); /* there, for the text of an event */
 BNView *bn_usable(BNView *v);         /* the nearest outwards that is not disabled */
 void bn_edit_by_key(BNView *v, NSString *name, uint32_t mods); /* what a menu asks of an editor that the app draws */
 NSString *bn_place_name(unsigned short code); /* of a key, as KeyboardEvent.code has it, or @"" */

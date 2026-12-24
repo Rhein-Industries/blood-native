@@ -145,7 +145,11 @@ static BOOL inserting; /* a text is on its way in that was told, or that the app
     BNView *v = bn_owner(self);
     NSEvent *e = bn_event();
     if (v && e.type == NSEventTypeKeyDown && !(e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) bn_say_typing(v, bn_key_name(e));
+    /* What it types is told with that. */
+    BOOL was = inserting;
+    inserting = YES;
     [super doCommandBySelector:s];
+    inserting = was;
 }
 /* More than text may be pasted, for who wants to hear of it. */
 - (BOOL)hears:(NSPasteboard *)board {

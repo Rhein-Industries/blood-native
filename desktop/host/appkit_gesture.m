@@ -45,7 +45,7 @@ static BNView *turned(BNView *from, double dx, double dy) {
 static void say_wheel(BNView *v, BnTurn t) {
     if (t.dx == 0 && t.dy == 0) return;
     NSPoint p = bn_local(v, t.at);
-    NSString *text = [NSString stringWithFormat:@"%.10g\x1f%.10g\x1f%@", p.x, p.y, bn_place(v, t.at)];
+    NSString *text = [NSString stringWithFormat:@"%.10g\x1f%.10g\x1f%@", p.x, p.y, bn_place(t.at)];
     bn_say(v, (BnEvent){.kind = BN_EV_WHEEL, .a = 0 - t.dx, .b = 0 - t.dy, .c = t.precise, .mods = bn_mods(t.mods), .text = text});
 }
 
@@ -117,7 +117,7 @@ static struct {
 
 static void say_pinch(BNView *v, uint32_t phase, NSPoint at) {
     NSPoint p = bn_local(v, at);
-    bn_say(v, (BnEvent){.kind = BN_EV_PINCH, .code = phase, .a = pinch.scale, .b = pinch.angle, .c = p.x, .d = p.y, .text = bn_place(v, at)});
+    bn_say(v, (BnEvent){.kind = BN_EV_PINCH, .code = phase, .a = pinch.scale, .b = pinch.angle, .c = p.x, .d = p.y, .text = bn_place(at)});
 }
 
 void bn_pinch(NSPoint at, double grows, double turns, NSEventPhase phase, BOOL turning) {

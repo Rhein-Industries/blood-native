@@ -574,6 +574,7 @@ static BOOL is_about_text(SEL s) {
 }
 - (NSRect)accessibilityFrameForRange:(NSRange)r {
     NSRect all = NSZeroRect;
+    if (told_text && !r.length && r.location == NSMaxRange(told_selected) && access.text_caret.h > 0) return bn_on_screen(self, NSMakeRect(access.text_caret.x, access.text_caret.y, MAX(access.text_caret.w, 1), access.text_caret.h));
     if (!told_text) {
         if (!text) return NSZeroRect;
         NSRect in = bn_inside(self);

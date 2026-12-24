@@ -165,7 +165,9 @@ static void enter_sends(void) {
     focus_on(2); apply(); run(10);
     key('a', 0); key(13, 0); run(1);
     CHECK(got(BN_EV_SUBMIT, 2)); CHECK([text_in(2) isEqual:@"a"]);
+    begin(); typing(2, BN_DOES_SEND, BN_TELLS_TYPING, 0, 0, 0); apply();
     key(13, NSEventModifierFlagShift); key('b', 0); run(1);
+    CHECK(number_of(BN_EV_TYPING) == 2); CHECK(said(BN_EV_TYPING, 2, "Enter"));
     CHECK([text_in(2) isEqual:@"a\nb"]); CHECK(number_of(BN_EV_SUBMIT) == 0); CHECK(said(BN_EV_TEXT, 2, "a\n"));
     begin(); typing(2, BN_DOES_BREAK, 0, 0, 0, 0); apply();
     key(13, 0); run(1);

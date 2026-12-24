@@ -645,8 +645,7 @@ void bn_set_hovered(BNView *v, BOOL on) {
     bn_say(v, (BnEvent){.kind = BN_EV_HOVER, .a = on});
 }
 
-NSString *bn_place(BNView *v, NSPoint in_window) {
-    (void)v;
+NSString *bn_place(NSPoint in_window) {
     NSPoint p = on_stage(in_window);
     return [NSString stringWithFormat:@"%.10g\x1f%.10g", p.x, p.y];
 }
@@ -661,7 +660,7 @@ static uint32_t button_of(NSEvent *e) {
 static void push_pointer(BNView *v, uint32_t phase, uint32_t button, NSPoint in_window, NSEventModifierFlags f, NSInteger clicks, NSEvent *e) {
     NSPoint p = bn_local(v, in_window);
     BnPen pen = bn_pen(e);
-    NSString *text = bn_place(v, in_window);
+    NSString *text = bn_place(in_window);
     if (pen.what != BN_POINTS_MOUSE) text = [text stringByAppendingFormat:@"\x1f%.6g\x1f%.6g\x1f%.6g", pen.pressure, pen.tilt_x, pen.tilt_y];
     bn_say(v, (BnEvent){.kind = BN_EV_POINTER, .a = p.x, .b = p.y, .c = (double)clicks, .mods = bn_mods(f), .code = phase | button << 8 | (uint32_t)pen.what << 16 | pointer.down << 24, .text = text});
 }
@@ -973,7 +972,7 @@ static void mouse_up(NSEvent *e) {
         NSPoint at = bn_local(p, e.locationInWindow);
         set_active(p, NO);
         /* The mouse counts as finger 0. */
-        if (reaches(p, at) && pressable(p) && bn_enabled(p)) bn_say(p, (BnEvent){.kind = BN_EV_PRESS, .a = (double)MAX(e.clickCount, 1), .b = at.x, .c = at.y, .d = 1, .mods = bn_mods(e.modifierFlags), .text = bn_place(p, e.locationInWindow)});
+        if (reaches(p, at) && pressable(p) && bn_enabled(p)) bn_say(p, (BnEvent){.kind = BN_EV_PRESS, .a = (double)MAX(e.clickCount, 1), .b = at.x, .c = at.y, .d = 1, .mods = bn_mods(e.modifierFlags), .text = bn_place(e.locationInWindow)});
     }
     /* A link opens where the button is let go, if that is still on it. */
     if (l && bn_enabled(l) && [link_down isEqual:link_at(l, e.locationInWindow)]) bn_press_link(l, link_down);

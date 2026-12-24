@@ -1017,3 +1017,252 @@ test "two tables with the same key keep their keys, fields and focus apart" {
         assert r.focus == Option.Some(second)
     }
 }
+
+test "a way that is animated ends where it should, and whatever the user does ends it" {
+    provide { native.Gauge.Estimate } {
+        let r = grid_rig(Grid { t: DataTable.new(grid_columns(), grid_rows(1000)) })
+        let _ = r.app.state.t.scroll_to_row(500, true)
+        r.signal(.Frame)
+        assert r.app.state.t.scroll_offset().y == 0.0
+        let last: f64 = 0.0
+        for _ in 0..12u64 {
+            r.wait(16.0)
+            let y = r.app.state.t.scroll_offset().y
+            assert y >= last && y < 16000.0
+            last = y
+        }
+        assert last > 8000.0
+        r.wait(400.0)
+        assert r.app.state.t.scroll_offset().y == 16000.0 && !r.app.state.t.is_moving()
+        // Both ways at once.
+        r.app.state.size = layout.Size { w: 202.0, h: 226.0 }
+        r.signal(.Frame)
+        let _ = r.app.state.t.scroll_to_row(10, true)
+        let _ = r.app.state.t.scroll_to_column("team", true)
+        r.signal(.Frame)
+        r.wait(400.0)
+        assert r.app.state.t.scroll_offset() == layout.Point { x: 100.0, y: 320.0 }
+        // A wheel, a key and a press take over.
+        for i in 0..3u64 {
+            let _ = r.app.state.t.scroll_to(layout.Point { y: 9000.0 }, true)
+            r.signal(.Frame)
+            r.wait(64.0)
+            assert r.app.state.t.is_moving()
+            if i == 0 { r.send(native.id(GRID_VIEW), .Wheel(native.Wheel { dx: 0.0, dy: 1.0 })) }
+            if i == 1 { r.move_focus(native.id(["grid"])); r.key("ArrowDown") }
+            if i == 2 { grid_press(mut r, 50.0, 50.0) }
+            assert !r.app.state.t.is_moving()
+        }
+        let y = r.app.state.t.scroll_offset().y
+        let _ = r.app.state.t.scroll_to(layout.Point { y: std.f64.NAN }, false)
+        assert r.app.state.t.scroll_offset().y == y
+        let _ = r.app.state.t.scroll_to(layout.Point { x: -5.0, y: 1.0e12 })
+        assert r.app.state.t.scroll_offset() == layout.Point { x: 0.0, y: 32000.0 - 192.0 }
+    }
+}
+
+test "nothing glides where the system asks for less motion" {
+    provide { native.Gauge.Estimate } {
+        let r = grid_rig(Grid { t: DataTable.new(grid_columns(), grid_rows(1000)) }, native.Env { reduced_motion: true })
+        let _ = r.app.state.t.scroll_to_row(500, true)
+        for _ in 0..2u64 { r.signal(.Frame) }
+        assert r.app.state.t.scroll_offset().y == 16000.0 && !r.app.state.t.is_moving()
+    }
+}
+
+test "values that change all the time change their cells and leave the rows where they are" {
+    provide { native.Gauge.Estimate } {
+        let r = grid_rig(Grid { t: DataTable.new(grid_columns(), grid_rows(6)) })
+        r.app.state.t.set_value(2, "age", .Number(99.0))
+        r.signal(.Frame)
+        assert r.has_text("99") && r.app.state.t.value(2, "age").text() == "99"
+        // Sorted, with an open field and in groups, one of them closed.
+        let _ = r.app.state.t.set_sorts([tables.Sort { key: "age", direction: .Descending }])
+        assert r.app.state.t.row_of(0) == Option.Some(2u64)
+        r.app.state.t.set_value(2, "age", .Number(-1.0))
+        assert r.app.state.t.row_of(0) == Option.Some(2u64) && r.app.state.t.table().cell_text(tables.Cell.new(0, 1)) == "-1"
+        let _ = r.app.state.t.set_group_by("team")
+        let _ = r.app.state.t.open_group("Red", false)
+        r.app.state.t.set_value(2, "age", .Number(5.0))
+        r.app.state.t.set_value(77, "age", .Number(5.0))
+        r.app.state.t.set_value(2, "nothing", .Number(5.0))
+        assert r.app.state.t.value(2, "age").text() == "5" && r.app.state.t.len() == 6
+        let _ = r.app.state.t.set_group_by("")
+        let _ = r.app.state.t.set_sorts([])
+        assert r.app.state.t.table().cell_text(tables.Cell.new(2, 1)) == "5"
+    }
+}
+
+/// A page that scrolls, with a table in it under something, and a menu for the table's rows.
+priv struct GridPage { t: DataTable, asked: Option<layout.Point> = .None, spaces: u64 = 0, ticked: bool = false, chosen: str = "" }
+priv enum GridPageMsg { Table(DataTableEvent), Space, Tick(bool), Menu(menus.Event) }
+
+impl rig.App<GridPageMsg> for GridPage {
+    fn draw(s: Self, mut v: native.View<GridPageMsg>) {
+        v.scroll("page", style.new().w(500.0).h(300.0)) { mut v =>
+            v.view("over", style.new().h(100.0).shrink(0.0)) { mut _v => {} }
+            let row: Option<u64> = if s.t.table().menu_target() is .Some(x) { x.row } else { .None }
+            let items = [menus.action("do", if row is .Some(line) { "About $line" } else { "About nothing" })]
+            context_menu_events(mut v, "menu", items, { e => Option.Some(GridPageMsg.Menu(e.clone())) }) { mut v =>
+                data_table_with(mut v, "grid", s.t, { _part => style.Style {} }, { move part, mut v => grid_box(s.ticked, part, mut v) }, style: style.new().w(402.0).h(226.0)) { move e => .Table(move e) }
+            }
+            if v.key_here() is .Some(k) && k.key == " " { v.stop(); v.send(.Space) }
+            v.view("under", style.new().h(400.0).shrink(0.0)) { mut _v => {} }
+        }
+    }
+    fn on(mut s: Self, move msg: GridPageMsg, mut _cx: native.Cx<GridPageMsg>) {
+        match move msg {
+            .Table(e) => for c in s.t.update(move e) { if c is .Table(.MenuAsked { x, y, .. }) { s.asked = .Some(layout.Point { x, y }) } }
+            .Space => s.spaces += 1
+            .Tick(on) => s.ticked = on
+            .Menu(.Chosen { id, .. }) => s.chosen = id.clone()
+            .Menu(.Closed { level: 0, .. }) => s.t.close_menu()
+            .Menu(_) => ()
+        }
+    }
+}
+
+priv fn grid_box(ticked: bool, part: DataTablePart, mut v: native.View<GridPageMsg>) -> bool {
+    if !(part is .Cell { column: 2, .. }) { return false }
+    checkbox(mut v, "box", "", ticked, label: "Tick", tab_stop: false) { on => .Tick(on) }
+    true
+}
+
+priv fn grid_page(env: native.Env = native.Env {}) -> rig.Rig<GridPage, GridPageMsg> needs { native.Gauge } {
+    let r = rig.start<GridPage, GridPageMsg>(GridPage { t: DataTable.new(grid_columns(), grid_rows(20)) }, env)
+    r.signal(.Frame)
+    move r
+}
+
+const GRID_IN_PAGE: [str; 4] = ["page", "menu", "grid", "view"]
+
+/// Where the page around the table was asked to scroll to.
+priv fn page_ways(r: rig.Rig<GridPage, GridPageMsg>) -> Vec<f64> { [to.y for c in r.asked if c is .ScrollTo { to, .. }] }
+
+test "a wheel at the end of the rows goes on to the page around the table" {
+    provide { native.Gauge.Estimate } {
+        let r = grid_page()
+        let view = native.id(GRID_IN_PAGE)
+        // Up, where the rows and the page both start.
+        r.send(view, .Wheel(native.Wheel { dx: 0.0, dy: -1.0 }))
+        assert page_ways(r).is_empty()
+        for _ in 0..10u64 { r.send(view, .Wheel(native.Wheel { dx: 0.0, dy: 1.0 })) }
+        assert r.app.state.t.scroll_offset().y == 640.0 - 192.0
+        // The turn that brought them to the end stops there.
+        assert page_ways(r).is_empty()
+        r.wait(300.0)
+        r.send(view, .Wheel(native.Wheel { dx: 0.0, dy: 1.0 }))
+        r.send(view, .Wheel(native.Wheel { dx: 0.0, dy: 10.0, precise: true }))
+        assert page_ways(r) == [48.0, 58.0]
+        // Sideways and back up is the table's.
+        r.send(view, .Wheel(native.Wheel { dx: 0.0, dy: 1.0, mods: native.SHIFT }))
+        r.send(view, .Wheel(native.Wheel { dx: 0.0, dy: -1.0 }))
+        assert page_ways(r).len() == 2 && r.app.state.t.scroll_offset().y == 640.0 - 192.0 - 96.0
+    }
+}
+
+test "a menu around the table opens for the row it was asked for on" {
+    provide { native.Gauge.Estimate } {
+        for rtl in [false, true] {
+            let r = grid_page(native.Env { rtl })
+            let view = native.id(GRID_IN_PAGE)
+            r.send(view, .Context(layout.Point { x: 50.0, y: 32.0 + 40.0 }))
+            let at = r.frame(GRID_IN_PAGE)
+            assert r.app.state.asked == Option.Some(layout.Point { x: at.x + 50.0, y: at.y + 72.0 })
+            assert r.has_text("About 1")
+            // It marks its row until the menu closes.
+            assert r.app.state.t.table().row_look(1).marked
+            r.key("Escape")
+            r.wait(300.0)
+            assert !r.has_text("About 1") && !r.app.state.t.table().row_look(1).marked
+            // The menu key asks at the row that is selected.
+            r.move_focus(native.id(["page", "menu", "grid"]))
+            r.key("ArrowDown")
+            r.key("ArrowDown")
+            r.key("ArrowDown")
+            r.key("ContextMenu")
+            assert r.has_text("About 2")
+        }
+    }
+}
+
+test "the space bar on a row goes to whoever is around the table, and a box in a cell is no tab stop" {
+    provide { native.Gauge.Estimate } {
+        let r = grid_page()
+        r.move_focus(native.id(["page", "menu", "grid"]))
+        r.key("ArrowDown")
+        r.key(" ")
+        assert r.app.state.spaces == 1
+        let path = ["page", "menu", "grid", "view", "body", "sheet", "row-0", "middle", "cell-team", "box"]
+        let i = r.app.scene.find(native.id(path)) ?? 0
+        assert i != 0 && r.app.scene.nodes[i].wants & native.TAB_STOP == 0
+        r.press(path)
+        assert r.app.state.ticked && r.access(path).checked == .Yes
+    }
+}
+
+priv fn shade_of(part: DataTablePart) -> u32 {
+    match part {
+        .Row { active: true, .. } | .Cell { active: true, .. } => 1
+        .Row { selected: true, .. } | .Cell { selected: true, .. } | .Title { selected: true, .. } => 2
+        .Row { hovered: true, .. } | .Cell { column_selected: true, .. } | .Title { sorted: true, .. } => 3
+        .Row { odd: true, .. } | .Title { dragged: true, .. } => 4
+        _ => 5
+    }
+}
+
+priv struct Shades { t: DataTable }
+
+priv fn shade(r: rig.Rig<Shades, DataTableEvent>, path: [str]) -> u32 {
+    let at: Vec<str> = ["grid", "view"]
+    for k in path { at.push(k.clone()) }
+    let c = r.app.scene.nodes[r.app.scene.find(native.id(at)) ?? 0].look.bg
+    for k in 1..6u32 { if c == style.rgb(k) { return k } }
+    0
+}
+
+impl rig.App<DataTableEvent> for Shades {
+    fn draw(s: Self, mut v: native.View<DataTableEvent>) {
+        data_table_with(mut v, "grid", s.t, { part => style.new().bg(style.rgb(shade_of(part))) }, { move _part, mut _v => false }, style: style.new().w(402.0).h(226.0)) { move e => move e }
+    }
+    fn on(mut s: Self, move msg: DataTableEvent, mut _cx: native.Cx<DataTableEvent>) { let _ = s.t.update(move msg) }
+}
+
+test "an app styles rows, cells and titles by what is up with them" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Shades, DataTableEvent>(Shades { t: DataTable.new(grid_columns(), grid_rows(10), stripe: true) })
+        r.signal(.Frame)
+        let view = native.id(GRID_VIEW)
+        r.send(view, .Pointer(native.Pointer { phase: .Hover, at: layout.Point { x: 20.0, y: 32.0 * 3.0 + 5.0 } }))
+        assert shade(r, ["body", "sheet", "row-0"]) == 5 && shade(r, ["body", "sheet", "row-1"]) == 4
+        assert shade(r, ["body", "sheet", "row-2"]) == 3
+        let _ = r.app.state.t.select(.Row(3))
+        r.send(view, .Context(layout.Point { x: 20.0, y: 32.0 * 5.0 + 5.0 }))
+        assert shade(r, ["body", "sheet", "row-3"]) == 2 && shade(r, ["body", "sheet", "row-3", "middle", "cell-age"]) == 2
+        assert shade(r, ["body", "sheet", "row-4"]) == 1
+        r.press(["grid", "view", "head", "middle", "title-age", "sort"])
+        assert shade(r, ["head", "middle", "title-age"]) == 3
+        let _ = r.app.state.t.select(.Column(2))
+        r.signal(.Frame)
+        assert shade(r, ["head", "middle", "title-team"]) == 2 && shade(r, ["body", "sheet", "row-0", "middle", "cell-team"]) == 3
+    }
+}
+
+test "more rows than a screen reader can count, long texts and texts of every direction are drawn" {
+    provide { native.Gauge.Estimate } {
+        let r = grid_rig(Grid { t: DataTable.new(grid_columns(), tables.Rows.new(0), cells_selectable: true) })
+        let long = "a very long word "
+        while long.len() < 200_000 { long.push(long.clone()) }
+        let rows = tables.Rows.new(4).texts("name", [long.clone(), "שלום עולם", "\u{202e}drawkcab", "line\none\u{2028}two"]).texts("team", ["", "مرحبا", "👩‍👩‍👧‍👦", "\t"])
+        let _ = r.app.state.t.set_page(move rows, 9_999_999_990, 10_000_000_000)
+        r.signal(.Frame)
+        let _ = r.app.state.t.select(.Cell(tables.Cell.new(9_999_999_991, 0)))
+        r.signal(.Frame)
+        assert r.has_text("שלום עולם")
+        assert r.access(["grid"]).active == native.id(["grid", "view", "body", "sheet", "row-9999999991", "middle", "cell-name"])
+        r.key("End")
+        let _ = r.app.state.t.scroll_to_row(0)
+        r.signal(.Frame)
+        assert r.app.state.t.table().visible_rows().from == 0
+    }
+}

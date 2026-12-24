@@ -44,6 +44,9 @@ pub struct DataTable {
     /// Points a millisecond that the rows still move by themselves after a finger let go.
     priv fling: layout.Point = layout.Point {}
     priv ticked: f64 = 0.0
+    priv glide: Option<GridGlide> = .None
+    /// When a wheel scrolled it last.
+    priv wheeled: f64 = -1000.0
     /// Texts whose widths are wanted, to fit columns to them.
     priv probe: Vec<GridProbe> = []
     priv probes: u64 = 0
@@ -63,6 +66,9 @@ pub struct DataTable {
 /// Rows with the same text in the column that the table is grouped by.
 @derive(Eq, Show) pub struct DataTableGroup { pub name: str, pub rows: u64, pub open: bool }
 
+/// A way that the rows go by themselves: from where, to where and since when, `0` before the first step.
+@derive(Copy) priv struct GridGlide { from: layout.Point, to: layout.Point, since: f64 = 0.0 }
+
 @derive(Copy) priv struct GridPan { from: layout.Point, last: layout.Point, at: f64, speed: layout.Point = layout.Point {}, moving: bool = false }
 
 /// A text to measure of the column `key`, and what stands beside it in its cell. Titles are bold.
@@ -75,11 +81,13 @@ pub enum DataTableEvent {
     Move { at: layout.Point, now: f64 }
     Up { at: layout.Point, mods: tables.Mods, now: f64 }
     Cancel
-    Wheel { dx: f64, dy: f64, precise: bool, shift: bool }
+    Wheel { dx: f64, dy: f64, precise: bool, shift: bool, now: f64 }
     ScrollTo(layout.Point)
-    Tick(f64)
+    /// The time, and whether nothing should move by itself.
+    Tick { now: f64, still: bool }
     Key { key: tables.Key, mods: tables.Mods, repeat: bool }
-    Menu(layout.Point)
+    /// A place in the table, and the same in the window.
+    Menu { at: layout.Point, there: layout.Point }
     Sort { column: u64, add: bool }
     Toggle(u64)
     Text(str)
@@ -91,6 +99,7 @@ pub enum DataTableEvent {
 pub enum DataTableChange {
     /// The table itself changed. It has sorted its rows and copied to the clipboard by itself by the
     /// time the app hears of that. Never `tables.Change.Edited`, which names a line: see `Edited`.
+    /// The point of a `MenuAsked` is one of the window, where the menu opens.
     Table(tables.Change)
     /// The user changed what the app's row holds in the column `key`. The table's rows have it.
     Edited { row: u64, key: str, before: tables.Value, after: tables.Value }
@@ -447,17 +456,65 @@ pub fn DataTable.select_row(mut t: DataTable, row: u64) -> Vec<DataTableChange> 
     t.select(.Row(line))
 }
 
-/// Scrolls the app's row to the top, as far as there are rows under it.
-pub fn DataTable.scroll_to_row(mut t: DataTable, row: u64) -> Vec<DataTableChange> {
-    let .Some(line) = t.line_of(row) else { return [] }
-    let changes = t.table.scroll_to_row(line)
+/// How far its rows and columns are scrolled, in points.
+pub fn DataTable.scroll_offset(t: DataTable) -> layout.Point {
+    let g = t.table.geometry()
+    layout.Point { x: g.x, y: g.y }
+}
+
+/// Scrolls there, as far as there is something to show. `animated` lets the user see the way, unless
+/// the system asks for less motion; whatever the user does ends it.
+pub fn DataTable.scroll_to(mut t: DataTable, to: layout.Point, animated: bool = false) -> Vec<DataTableChange> {
+    if !to.x.is_finite() || !to.y.is_finite() { return [] }
+    let g = t.table.geometry()
+    let end = layout.Point { x: g.columns.clamp(to.x), y: g.rows.clamp(to.y) }
+    t.halt()
+    if animated && t.room.h > 0.0 {
+        if end != t.scroll_offset() { t.glide = .Some(GridGlide { from: t.scroll_offset(), to: end }) }
+        return []
+    }
+    let changes = t.table.scroll_to(end.x, end.y)
     t.told(move changes)
 }
 
-pub fn DataTable.scroll_to_column(mut t: DataTable, key: str) -> Vec<DataTableChange> {
+/// Scrolls the app's row to the top, as far as there are rows under it.
+pub fn DataTable.scroll_to_row(mut t: DataTable, row: u64, animated: bool = false) -> Vec<DataTableChange> {
+    let .Some(line) = t.line_of(row) else { return [] }
+    let .Some(y) = t.table.row_offset(line) else { return [] }
+    t.scroll_to(layout.Point { y, ..t.bound_for() }, animated)
+}
+
+/// Scrolls a column to the start. One that is pinned or hidden does nothing.
+pub fn DataTable.scroll_to_column(mut t: DataTable, key: str, animated: bool = false) -> Vec<DataTableChange> {
     let .Some(at) = t.table.column_index(key) else { return [] }
-    let changes = t.table.scroll_to_column(at)
-    t.told(move changes)
+    let .Some(x) = t.table.column_offset(at) else { return [] }
+    t.scroll_to(layout.Point { x, ..t.bound_for() }, animated)
+}
+
+/// Where it will come to rest.
+priv fn DataTable.bound_for(t: DataTable) -> layout.Point { if t.glide is .Some(w) { w.to } else { t.scroll_offset() } }
+
+/// Ends whatever moves by itself.
+priv fn DataTable.halt(mut t: DataTable) {
+    t.fling = layout.Point {}
+    t.glide = .None
+}
+
+/// Puts another value in the app's row, for data that changes all the time. The rows stay where they
+/// are, also where they are sorted or grouped by it, until they are sorted again.
+pub fn DataTable.set_value(mut t: DataTable, row: u64, key: str, move value: tables.Value) {
+    let .Some(column) = t.table.column_index(key) else { return }
+    let filled = t.table.needs_fit()
+    if t.line_of(row) is .Some(line) { t.table.set_value(tables.Cell.new(line, column), value.clone()) }
+    if t.is_arranged() && row < t.len() { t.put_in_source(row, column, move value) }
+    if !filled && t.table.needs_fit() { t.probe_columns() }
+}
+
+priv fn DataTable.put_in_source(mut t: DataTable, row: u64, column: u64, move value: tables.Value) {
+    let key = t.defs[column].key.clone()
+    t.source.put(row, key, value.clone())
+    // A row that was given as a list keeps its cells by position.
+    if t.source.value(row, key, column) != value { t.source.put_at(row, column, move value) }
 }
 
 /// Opens the field of a cell whose column is `editable`.
@@ -665,11 +722,7 @@ priv fn DataTable.told(mut t: DataTable, move changes: Vec<tables.Change>) -> Ve
 priv fn DataTable.tell(mut t: DataTable, move change: tables.Change, mut out: Vec<DataTableChange>) {
     match move change {
         .Edited { cell, key, before, after } => if t.row_of(cell.row) is .Some(row) {
-            if t.is_arranged() {
-                t.source.put(row, key, after.clone())
-                // A row that was given as a list keeps its cells by position.
-                if t.source.value(row, key, cell.column) != after { t.source.put_at(row, cell.column, after.clone()) }
-            }
+            if t.is_arranged() { t.put_in_source(row, cell.column, after.clone()) }
             out.push(.Edited { row, key: move key, before: move before, after: move after })
         }
         other => out.push(.Table(move other))
@@ -694,8 +747,8 @@ pub fn DataTable.update(mut t: DataTable, move event: DataTableEvent) -> Vec<Dat
         }
         .Down { at, clicks, mods, now } => {
             t.clicks = clicks
-            let flies = t.fling != (layout.Point {})
-            t.fling = layout.Point {}
+            let flies = t.fling != (layout.Point {}) || t.touch && t.glide.is_some()
+            t.halt()
             t.pan = .None
             let hit = t.table.hit(at, t.touch)
             if hit.row is .Some(line) && t.line(line) is .Detail { .. } {
@@ -730,23 +783,25 @@ pub fn DataTable.update(mut t: DataTable, move event: DataTableEvent) -> Vec<Dat
             t.table.pointer_cancel()
             []
         }
-        .Wheel { dx, dy, precise, shift } => {
+        .Wheel { dx, dy, precise, shift, now } => {
+            t.halt()
+            let was = t.scroll_offset()
             // A notch of a wheel is three lines on every platform.
             let by = if precise { 1.0 } else { 3.0 }
             let changes = t.table.wheel(dx * by, dy * by, if precise { .Points } else { .Lines }, shift)
+            if t.scroll_offset() != was { t.wheeled = now }
             t.told(move changes)
         }
-        .ScrollTo(to) => {
-            let changes = t.table.scroll_to(to.x, to.y)
-            t.told(move changes)
-        }
-        .Tick(now) => t.move_on(now)
+        .ScrollTo(to) => t.scroll_to(to)
+        .Tick { now, still } => t.move_on(now, still)
         .Key { key, mods, repeat } => t.press_key(key, mods, repeat)
-        .Menu(at) => {
+        .Menu { at, there } => {
             // The finger that asked for it by a long press presses nothing when it goes up.
             t.pan = .None
+            t.halt()
             t.table.pointer_cancel()
             let changes = t.table.open_menu(at)
+            for c in mut changes { if c is .MenuAsked { target, .. } { c = .MenuAsked { target, x: there.x, y: there.y } } }
             t.finish(move changes)
         }
         .Sort { column, add } => {
@@ -908,6 +963,7 @@ priv fn DataTable.next_row(t: DataTable, line: u64, down: bool) -> Option<u64> {
 
 priv fn DataTable.press_key(mut t: DataTable, key: tables.Key, mods: tables.Mods, repeat: bool) -> Vec<DataTableChange> {
     if !t.takes(key, mods) { return [] }
+    t.halt()
     let editing = t.table.edit().is_some()
     if !editing {
         // A key that is held down opens, copies and leaves once. The arrows and letters go on.
@@ -963,15 +1019,37 @@ priv fn DataTable.follow_finger(mut t: DataTable, was: GridPan, at: layout.Point
     t.told(move changes)
 }
 
-/// Whether it moves by itself: a throw, or a range dragged past an edge.
-fn DataTable.is_moving(t: DataTable) -> bool { t.fling != (layout.Point {}) || t.table.needs_tick() }
+/// How long the wheel has to rest at an end of the rows before it scrolls what is around the table.
+priv const GRID_REST: f64 = 250.0
 
-priv fn DataTable.move_on(mut t: DataTable, now: f64) -> Vec<DataTableChange> {
+/// Whether a turn of the wheel by `dy` finds the rows at the end that it goes to, and did not bring them there.
+fn DataTable.is_past(t: DataTable, dy: f64, now: f64) -> bool {
+    let g = t.table.geometry()
+    let at_end = if dy < 0.0 { g.y <= 0.5 } else { g.y >= g.rows.total - g.rows.viewport - 0.5 }
+    dy != 0.0 && at_end && now - t.wheeled >= GRID_REST
+}
+
+/// How long a way takes that is animated.
+priv const GRID_GLIDE: f64 = 320.0
+
+/// Whether it moves by itself: a throw, a way that is animated, or a range dragged past an edge.
+fn DataTable.is_moving(t: DataTable) -> bool { t.fling != (layout.Point {}) || t.glide.is_some() || t.table.needs_tick() }
+
+priv fn DataTable.move_on(mut t: DataTable, now: f64, still: bool) -> Vec<DataTableChange> {
     let ms = (now - t.ticked).max(0.0).min(64.0)
     t.ticked = now
     if t.table.needs_tick() {
         let changes = t.table.tick()
         return t.finish(move changes)
+    }
+    if t.glide is .Some(w) {
+        let way = w
+        if way.since == 0.0 { way.since = now }
+        let rest = if still { 0.0 } else { (1.0 - (now - way.since) / GRID_GLIDE).max(0.0) }
+        t.glide = if rest > 0.0 { .Some(way) } else { .None }
+        let part = 1.0 - rest * rest * rest
+        let changes = t.table.scroll_to(way.from.x + (way.to.x - way.from.x) * part, way.from.y + (way.to.y - way.from.y) * part)
+        return t.told(move changes)
     }
     let v = t.fling
     let left = std.f64.pow(0.998, ms)

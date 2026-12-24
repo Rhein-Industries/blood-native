@@ -1,0 +1,240 @@
+// Ported from nsh crates/nsh-base/src/syntax.rs and editor/highlighter.rs, highlight.rs beside it
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+// What a span of code is, how it looks, and where it goes when its line is
+// edited.
+namespace codeedit
+
+/// What a span of code is. Each has one look, so that one reading of a text
+/// serves light and dark.
+@derive(Copy, Eq, Show)
+enum Token {
+    Comment,
+    /// Keywords, and headings.
+    Keyword,
+    /// Strings, their escapes, and the lines a diff adds.
+    String,
+    /// Numbers and constants: `true`, `null`.
+    Number,
+    /// The names of functions and classes.
+    Title,
+    /// Attributes, parameters, keys, shell variables.
+    Attr,
+    /// Types and functions that a language has built in; tags.
+    Built,
+    /// The lines a diff removes.
+    Deletion,
+    Bold,
+    Italic,
+    /// An operator that is a word, as `typeof`. Signs have no token.
+    Operator,
+}
+
+/// The bytes from `start` to before `end` of a line are a `token`.
+@derive(Copy, Eq, Show)
+struct TokenSpan {
+    start: u64,
+    end: u64,
+    token: Token,
+}
+
+/// How a token is drawn, over the look of the code around it.
+@derive(Copy, Eq, Show)
+struct TokenStyle {
+    /// As 0xRRGGBB; None: the code's own.
+    color: Option<u32> = .None,
+    italic: bool = false,
+    weight: Option<u32> = .None,
+}
+
+/// The look a token has when a theme says nothing about it.
+fn Token.style(token: Token, dark: bool) -> TokenStyle {
+    let (light_color, dark_color): (u32, u32) = match token {
+        .Comment => (0x6e7781, 0x7d7a72),
+        .Keyword | .Operator => (0x8250df, 0xc4a7ff),
+        .String => (0x116329, 0x9fd68a),
+        .Number => (0x953800, 0xf5b27a),
+        .Title => (0x0550ae, 0x82b8ff),
+        .Attr => (0x7d4e00, 0xf0c674),
+        .Built => (0x0a7285, 0x6fd3d8),
+        .Deletion => (0xcf222e, 0xf87171),
+        .Bold => { return TokenStyle { weight: .Some(700) } },
+        .Italic => { return TokenStyle { italic: true } },
+    }
+    TokenStyle { color: .Some(if dark { dark_color } else { light_color }), italic: token == .Comment }
+}
+
+/// What a theme calls the token; None for those it cannot change.
+fn Token.key(token: Token) -> Option<str> {
+    match token {
+        .Comment => .Some("comment"),
+        .Keyword => .Some("keyword"),
+        .String => .Some("string"),
+        .Number => .Some("number"),
+        .Title => .Some("title"),
+        .Attr => .Some("attribute"),
+        .Built => .Some("type"),
+        .Operator => .Some("operator"),
+        .Deletion | .Bold | .Italic => .None,
+    }
+}
+
+/// What a theme says about one kind of token. What it leaves out stays as it
+/// is without a theme.
+@derive(Eq, Show)
+struct SyntaxRule {
+    /// "comment", "keyword", "string", "number", "title", "attribute", "type"
+    /// or "operator".
+    key: str,
+    light: Option<u32> = .None,
+    dark: Option<u32> = .None,
+    italic: Option<bool> = .None,
+    weight: Option<u32> = .None,
+}
+
+/// The look of `token` in a theme with `rules`. An operator goes by the rule
+/// for keywords where there is none for it.
+fn Token.themed(token: Token, rules: [SyntaxRule], dark: bool) -> TokenStyle {
+    let style = token.style(dark)
+    let .Some(key) = token.key() else { return style }
+    // The one for keywords first, so that the token's own goes over it.
+    for name in ["keyword", key] {
+        if name == "keyword" && token != .Operator && token != .Keyword {
+            continue
+        }
+        for rule in rules {
+            if rule.key != name {
+                continue
+            }
+            let color = if dark { rule.dark } else { rule.light }
+            if color is .Some(_) {
+                style.color = color
+            }
+            style.italic = rule.italic ?? style.italic
+            if rule.weight is .Some(weight) {
+                style.weight = .Some(std.num.clamp(weight, 1, 1000))
+            }
+        }
+    }
+    style
+}
+
+/// The token for what a parser calls a node: the captures of tree-sitter
+/// queries ("@function.method") and the scopes of TextMate grammars
+/// ("entity.name.function"). A name covers those that go on after it with a
+/// dot. None for what has no color.
+fn Token.of_scope(scope: str) -> Option<Token> {
+    let name: view str = if scope.starts_with("@") { scope[1..scope.len()] } else { scope }
+    for (token, names) in SCOPES {
+        let at: u64 = 0
+        while at < names.len() {
+            let end = std.text.find_byte_in(names, at, names.len(), ' ')
+            let prefix: view str = names[at..end]
+            if name.starts_with(prefix) && (name.len() == prefix.len() || name.byte(prefix.len()) == '.') {
+                return .Some(token)
+            }
+            at = end + 1
+        }
+    }
+    .None
+}
+
+/// Those further up come first: "variable.parameter" is not a "constant".
+priv const SCOPES: [(Token, str); 12] = [
+    (.Comment, "comment"),
+    (.String, "string character escape regexp constant.character.escape markup.inserted diff.plus"),
+    (.Deletion, "markup.deleted diff.minus"),
+    (.Attr, "variable.builtin variable.parameter variable.member variable.other.member variable.other.property"),
+    (.Attr, "variable.language parameter property field attribute label key entity.other.attribute-name"),
+    (.Attr, "support.type.property-name tag.attribute"),
+    (.Number, "number float boolean constant"),
+    (.Built, "function.builtin function.macro type tag support.function.builtin support.macro support.type"),
+    (.Built, "entity.name.tag"),
+    (.Title, "function method constructor module namespace title support.function support.class entity.name"),
+    (.Title, "entity.other.inherited-class"),
+    (.Keyword, "keyword storage conditional repeat include exception markup.heading"),
+]
+
+/// Adds a token to those of a line, which are in order and apart: what goes
+/// over the end of the last is cut off, and one like the last that touches it
+/// joins it.
+fn add_token(mut line: Vec<TokenSpan>, start: u64, end: u64, token: Token) {
+    let count = line.len()
+    if count == 0 {
+        if start < end {
+            line.push(TokenSpan { start, end, token })
+        }
+        return
+    }
+    let last = line[count - 1]
+    let from = std.num.max(start, last.end)
+    if from >= end {
+        return
+    }
+    if last.end == from && last.token == token {
+        line[count - 1].end = end
+    } else {
+        line.push(TokenSpan { start: from, end, token })
+    }
+}
+
+/// `tokens`, which are in order, without overlaps, and with those that touch
+/// and are alike as one.
+fn tidy_tokens(tokens: [TokenSpan]) -> Vec<TokenSpan> {
+    let out: Vec<TokenSpan> = []
+    for one in tokens {
+        add_token(mut out, one.start, one.end, one.token)
+    }
+    out
+}
+
+/// An edit of some lines, as far as their tokens go: from byte `start` of the
+/// first line to the last `rest` bytes of the last one there is new text, which
+/// ends at byte `tail` of the last line there is now.
+@derive(Copy, Eq, Show)
+priv struct LineEdit {
+    start: u64,
+    tail: u64,
+    rest: u64,
+    /// How long the last of the old lines was; None: as far as its tokens go.
+    old_len: Option<u64> = .None,
+}
+
+/// What an edit leaves of the tokens of the first and of the last old line: the
+/// tokens of the first line now, and of the last if that is another one. New
+/// text is taken to go on with the token before it, or else the one after.
+priv fn keep_tokens(
+    old_first: [TokenSpan], old_last: [TokenSpan], edit: LineEdit, one_line: bool,
+) -> (Vec<TokenSpan>, Vec<TokenSpan>) {
+    let head: Vec<TokenSpan> = []
+    for one in old_first {
+        if one.start < edit.start {
+            head.push(TokenSpan { start: one.start, end: std.num.min(one.end, edit.start), token: one.token })
+        }
+    }
+    let last_end = if old_last.is_empty() { 0 } else { old_last[old_last.len() - 1].end }
+    let old_len = edit.old_len ?? last_end
+    let cut = if old_len > edit.rest { old_len - edit.rest } else { 0 }
+    let after: Vec<TokenSpan> = []
+    for one in old_last {
+        if one.end > cut {
+            let start = std.num.max(one.start, cut) - cut + edit.tail
+            after.push(TokenSpan { start, end: one.end - cut + edit.tail, token: one.token })
+        }
+    }
+    if !one_line {
+        return (head, after)
+    }
+    if head.len() > 0 && head[head.len() - 1].end == edit.start {
+        head[head.len() - 1].end = edit.tail
+    } else if after.len() > 0 && after[0].start == edit.tail {
+        after[0].start = edit.start
+    }
+    let end = if head.is_empty() { 0 } else { head[head.len() - 1].end }
+    for one in after {
+        let start = std.num.max(one.start, end)
+        if start < one.end {
+            head.push(TokenSpan { start, end: one.end, token: one.token })
+        }
+    }
+    (head, [])
+}

@@ -1,0 +1,283 @@
+// Ported from nsh crates/nsh-base/src/editor/snippet.rs and completion.rs beside it
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace codeedit
+
+/// The stops of a snippet: "1..2,3..4 0..0", or "" for none.
+priv fn stop_list(stops: [Vec<editing.Span>]) -> str {
+    std.text.join([std.text.join(["${one.start}..${one.end}" for one in stop], ",") for stop in stops], " ")
+}
+
+test "placeholders, choices and variables" {
+    let s = Snippet.parse("a $$1 b $${2:two} c $${3} d \\$$ e \\\\ f \\} g")
+    assert s.text == "a  b two c  d $$ e \\ f } g"
+    assert [one.number for one in s.placeholders] == [1, 2, 3]
+    assert s.placeholders[1].range == sp(5, 8)
+    // Counted as they are in the text, in the order they were written.
+    let two = Snippet.parse("a $${2:two} $$1")
+    assert two.placeholders == [Placeholder { number: 2, range: sp(2, 5) }, Placeholder { number: 1, range: sp(6, 6) }]
+    // A choice puts in its first text, a variable its default or nothing.
+    let more = Snippet.parse("$${1|one,two|} $${VAR:seen} $$VAR $${2:outer $${3:inner}}")
+    assert more.text == "one seen  outer inner"
+    assert more.placeholders == [
+        Placeholder { number: 1, range: sp(0, 3) },
+        Placeholder { number: 3, range: sp(16, 21) },
+        Placeholder { number: 2, range: sp(10, 21) },
+    ]
+    assert Snippet.parse("a\r\nb\rc").text == "a\nb\nc"
+}
+
+test "what is no placeholder stays as it is" {
+    assert Snippet.parse("$$ 5 $$-x $${ $${} $${1").text == "$$ 5 $$-x $${ $${} $${1"
+    assert Snippet.parse("$${1!a} b").text == "$${1!a} b"
+    assert Snippet.parse("\\n {}").text == "\\n {}"
+    // Escapes in a choice, and one that has no end.
+    assert Snippet.parse("$${1|a\\,b,c|}x").text == "a,bx"
+    assert Snippet.parse("$${1|a,b").text == "a"
+    assert Snippet.parse("$${1:abc").text == "abc"
+    assert Snippet.parse("$$99999999999").placeholders[0].number == 0xffffffff
+}
+
+test "stops go by their number, the end last" {
+    assert stop_list(Snippet.parse("$$2 $${1:a} $${1:b}").stops()) == "1..2,3..4 0..0 4..4"
+    assert stop_list(Snippet.parse("$$1 x $$0").stops()) == "0..0 3..3"
+    assert Snippet.parse("plain").stops().is_empty()
+}
+
+// ---- Walks ----
+
+/// A snippet that was put in after some text, and the walk through it.
+priv struct WalkRig {
+    editor: CodeEditor,
+    walk: Option<SnippetWalk>,
+}
+
+priv fn walk_rig(before: str, source: str) -> WalkRig {
+    let editor = CodeEditor.new(before, editing.EditOptions {}, editing.CodeRules {})
+    let walk = editor.insert_snippet(editing.Span.at(before.len()), source)
+    WalkRig { editor: move editor, walk: move walk }
+}
+
+/// Lets the walk follow what happened.
+priv fn WalkRig.follow(mut r: WalkRig) {
+    let .Some(walk) = std.mem.take(mut r.walk) else { return }
+    if walk.follow(r.editor) {
+        r.walk = .Some(move walk)
+    }
+}
+
+priv fn WalkRig.type_chars(mut r: WalkRig, text: str) {
+    for c in text.chars() {
+        let one = ""
+        let _whole = one.push_scalar(std.text.Char(c))
+        r.editor.type_text(one)
+        r.follow()
+    }
+}
+
+priv fn WalkRig.run(mut r: WalkRig, command: editing.Command) {
+    r.editor.run_unwrapped(.Edit(command))
+    r.follow()
+}
+
+priv fn WalkRig.tab(mut r: WalkRig, back: bool) {
+    let .Some(walk) = std.mem.take(mut r.walk) else { return }
+    if walk.tab(mut r.editor, back) {
+        r.walk = .Some(move walk)
+    }
+}
+
+priv fn WalkRig.text(r: WalkRig) -> str { r.editor.text().to_str() }
+
+/// What is selected: "3..7,9..9".
+priv fn WalkRig.selected(r: WalkRig) -> str {
+    let ranges: Vec<editing.Span> = [one.range() for one in r.editor.selections().all().view_of()]
+    stop_list([ranges])
+}
+
+/// The stops, or "over".
+priv fn WalkRig.stops(r: WalkRig) -> str { if r.walk is .Some(walk) { stop_list(walk.stops) } else { "over" } }
+
+test "Tab goes through the places of a snippet" {
+    let r = walk_rig("", "fn $${1:name}($${2:arg}) {}")
+    assert r.text() == "fn name(arg) {}"
+    assert r.selected() == "3..7"
+    r.type_chars("compute")
+    assert r.text() == "fn compute(arg) {}"
+    r.tab(false)
+    assert r.selected() == "11..14"
+    r.tab(true)
+    assert r.selected() == "3..10"
+    // Before the first there is none.
+    r.tab(true)
+    assert r.selected() == "3..10"
+    // Text at either edge of a place is of it.
+    r.run(.Left { select: false })
+    r.type_chars("re_")
+    r.tab(false)
+    assert r.selected() == "14..17"
+    r.tab(true)
+    assert r.selected() == "3..13"
+    r.run(.Right { select: false })
+    r.type_chars("_v2")
+    r.tab(false)
+    assert r.selected() == "17..20"
+    r.tab(true)
+    assert r.selected() == "3..16"
+    // Past the last it is over.
+    r.tab(false)
+    r.tab(false)
+    assert r.selected() == "24..24"
+    r.tab(false)
+    assert r.walk is .None
+}
+
+test "empty places at one spot keep their order" {
+    let r = walk_rig("fn ", "$$1$$2")
+    r.type_chars("foo")
+    assert r.stops() == "3..6 6..6 6..6"
+    r.tab(false)
+    r.type_chars("bar")
+    assert r.text() == "fn foobar"
+    assert r.stops() == "3..6 6..9 9..9"
+    // The first one left out, and filled in later.
+    let skipped = walk_rig("fn ", "$$1$$2")
+    skipped.tab(false)
+    skipped.type_chars("bar")
+    assert skipped.stops() == "3..3 3..6 6..6"
+    skipped.tab(true)
+    skipped.type_chars("foo")
+    assert skipped.text() == "fn foobar"
+    assert skipped.stops() == "3..6 6..9 9..9"
+    // An empty one before text.
+    let before = walk_rig("", "$$2$${1:a}")
+    before.run(.Left { select: false })
+    before.type_chars("xy")
+    assert before.text() == "xya"
+    assert before.stops() == "0..3 0..0 3..3"
+}
+
+test "places of one number are filled in together" {
+    let r = walk_rig("", "$${1:name} = $${1:name}; $$2")
+    assert r.selected() == "0..4,7..11"
+    r.type_chars("item_1")
+    assert r.text() == "item_1 = item_1; "
+    r.tab(false)
+    assert r.selected() == "17..17"
+    r.type_chars("ok")
+    r.tab(true)
+    assert r.selected() == "0..6,9..15"
+}
+
+test "places of one number that touch stay apart" {
+    let r = walk_rig("", "$${1:a}$${1:a}")
+    r.type_chars("xyz")
+    assert r.text() == "xyzxyz"
+    assert r.stops() == "0..3,3..6 6..6"
+    let front = walk_rig("", "$${1:a}$${1:a}")
+    front.run(.Left { select: false })
+    assert front.selected() == "0..0,1..1"
+    front.type_chars("bc")
+    assert front.text() == "bcabca"
+    assert front.stops() == "0..3,3..6 6..6"
+}
+
+test "undoing gives places their text back" {
+    // An undo goes from right to left.
+    let r = walk_rig("", "$${1:ab}$${1:ab}")
+    r.run(.Left { select: false })
+    r.run(.Delete)
+    assert r.text() == "bb"
+    r.run(.Undo)
+    assert r.text() == "abab"
+    assert r.stops() == "0..2,2..4 4..4"
+    let empty = walk_rig("", "$${1:a}$${1:a}")
+    empty.run(.Backspace)
+    assert empty.text() == ""
+    assert empty.stops() == "0..0,0..0 0..0"
+    empty.run(.Undo)
+    assert empty.text() == "aa"
+    assert empty.stops() == "0..1,1..2 2..2"
+    // Two deletions that are one step: which text was whose is not known, but
+    // both places have some.
+    let step = walk_rig("", "$${1:ab}$${1:ab}")
+    step.run(.Left { select: false })
+    step.run(.Delete)
+    step.run(.Delete)
+    assert step.text() == ""
+    step.run(.Undo)
+    assert step.text() == "abab"
+    assert step.stops() == "0..1,1..4 4..4"
+}
+
+test "a place that was cleared fills again" {
+    let r = walk_rig("", "fn $${1:name}($${2:arg})")
+    r.run(.Backspace)
+    assert r.stops() == "3..3 4..7 8..8"
+    r.type_chars("bar")
+    assert r.text() == "fn bar(arg)"
+    r.tab(false)
+    assert r.selected() == "7..10"
+    r.tab(true)
+    assert r.selected() == "3..6"
+    // Deleting past its start is outside.
+    r.run(.Right { select: false })
+    for _ in 0..3 {
+        r.run(.Backspace)
+    }
+    assert r.stops() == "3..3 4..7 8..8"
+    r.run(.Backspace)
+    assert r.stops() == "over"
+}
+
+test "the end of a snippet does not take text" {
+    let r = walk_rig("", "fn $${1:name}")
+    r.type_chars("hello")
+    assert r.stops() == "3..8 8..8"
+    r.tab(false)
+    assert r.selected() == "8..8"
+    r.tab(true)
+    assert r.selected() == "3..8"
+    r.tab(false)
+    r.type_chars("!")
+    assert r.stops() == "over"
+    // One that is written is a place like others.
+    let written = walk_rig("", "fn $${1:name}() { $$0 }")
+    written.type_chars("go")
+    written.tab(false)
+    written.type_chars("ret")
+    assert written.text() == "fn go() { ret }"
+    assert written.stops() == "3..5 10..13"
+    written.tab(true)
+    assert written.selected() == "3..5"
+}
+
+test "typing in a place that is not selected fills that" {
+    let r = walk_rig("", "fn $${1:name}($${2:arg}) {}")
+    r.editor.set_selections([editing.Selection { anchor: 8, head: 11 }])
+    r.type_chars("value")
+    assert r.text() == "fn name(value) {}"
+    assert r.stops() == "3..7 8..13 17..17"
+    r.tab(false)
+    assert r.selected() == "8..13"
+    // An empty one, before another there.
+    let empty = walk_rig("", "$${1:name} $$2$$3")
+    empty.editor.set_selections([editing.Selection.caret(5)])
+    empty.type_chars("foo")
+    assert empty.text() == "name foo"
+    assert empty.stops() == "0..4 5..8 8..8 8..8"
+    empty.tab(false)
+    assert empty.selected() == "5..8"
+    empty.tab(false)
+    assert empty.selected() == "8..8"
+}
+
+test "an edit elsewhere ends the walk" {
+    let r = walk_rig("ab ", "$${1:x} y")
+    r.editor.set_selections([editing.Selection.caret(1)])
+    // To move is not to edit.
+    r.follow()
+    assert r.walk is .Some(_)
+    r.type_chars("c")
+    assert r.walk is .None
+    assert walk_rig("", "plain").walk is .None
+}

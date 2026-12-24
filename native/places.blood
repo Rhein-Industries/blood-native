@@ -14,15 +14,16 @@ namespace native
 /// One question that drawing asked: the caret before a byte of a text, or what a point in it means.
 @derive(Copy, Eq) priv enum Ask { Caret(u64), Point(layout.Point) }
 @derive(Copy, Eq) priv enum Found { Caret(layout.Rect), Point(TextPoint) }
-@derive(Copy) priv struct Question { id: u64, ask: Ask, found: Option<Found> = .None }
+/// `text` stands for the text and the width of its box that `found` is about.
+@derive(Copy) priv struct Question { id: u64, ask: Ask, found: Option<Found> = .None, text: u64 = 0 }
 
 /// Asked from drawing: what the last update found, and the question again for the next one.
 priv fn Memory.look_up(mut m: Memory, id: u64, ask: Ask) -> Option<Found> {
     for q in m.questions { if q.id == id && q.ask == ask { return q.found } }
-    let found: Option<Found> = .None
-    for q in m.answers { if q.id == id && q.ask == ask { found = q.found } }
-    m.questions.push(Question { id, ask, found })
-    found
+    let known = Question { id, ask }
+    for q in m.answers { if q.id == id && q.ask == ask { known = q } }
+    m.questions.push(known)
+    known.found
 }
 
 /// `View.point_in` for a host.
@@ -36,8 +37,8 @@ pub fn Memory.caret_at(mut m: Memory, id: u64, byte: u64) -> Option<layout.Rect>
 }
 
 /// Finds what drawing asked about texts, in the tree `nodes` that was laid out. Tells whether anything is another
-/// answer than drawing got.
-fn Memory.answer(mut m: Memory, nodes: Vec<Node>) -> bool needs { Gauge } {
+/// answer than drawing got. What was found stays true while the text and the width of its box do.
+fn Memory.answer(mut m: Memory, nodes: Vec<Node>, sizes: Sizes) -> bool needs { Gauge } {
     if m.questions.is_empty() {
         m.answers.clear()
         return false
@@ -57,7 +58,11 @@ fn Memory.answer(mut m: Memory, nodes: Vec<Node>) -> bool needs { Gauge } {
                 let n = nodes[i]
                 let x = n.border.left + n.pad.left
                 let y = n.border.top + n.pad.top
-                let ruler = Ruler.new(t, n.frame.w - x - n.border.right - n.pad.right)
+                let width = n.frame.w - x - n.border.right - n.pad.right
+                let key = mix(mix(mix(mix(mix(n.stamp, sizes.seed), m.env.zoom.to_bits()), width.to_bits()), x.to_bits()), y.to_bits())
+                if n.stamp != 0 && q.text == key && q.found.is_some() { continue }
+                q.text = key
+                let ruler = Ruler.new(t, width, n.stamp, m.env.zoom, sizes)
                 Option<Found>.Some(match q.ask {
                     .Point(at) => .Point(ruler.point(layout.Point { x: at.x - x, y: at.y - y }))
                     .Caret(byte) => {
@@ -75,17 +80,18 @@ fn Memory.answer(mut m: Memory, nodes: Vec<Node>) -> bool needs { Gauge } {
     news
 }
 
-/// A text in a box of a width, to be measured in parts.
-priv struct Ruler { text: view Text, all: str, width: f64, rtl: bool }
+/// A text in a box of a width, to be measured in parts. `stamp` stands for the text, `0` for one that
+/// was not stamped.
+priv struct Ruler { text: view Text, all: str, width: f64, rtl: bool, stamp: u64, zoom: f64, sizes: view Sizes }
 
 /// A line of it: the bytes, and from where to where it reaches down the box.
 @derive(Copy) priv struct Line { from: u64, to: u64, top: f64, bottom: f64 }
 
-priv fn Ruler.new(text: view Text, width: f64) -> Ruler {
+priv fn Ruler.new(text: view Text, width: f64, stamp: u64, zoom: f64, sizes: view Sizes) -> Ruler {
     let all = ""
     for span in text.spans { all.push(span.text) }
     let rtl = runs_left(all)
-    Ruler { text, all: move all, width, rtl }
+    Ruler { text, all: move all, width, rtl, stamp, zoom, sizes }
 }
 
 /// Whether the first letter with a direction is one of a script written from right to left.
@@ -98,16 +104,42 @@ priv fn runs_left(text: str) -> bool {
     false
 }
 
-/// The size of the bytes `from..to`, broken into lines at the width of the box or kept on one.
-priv fn Ruler.size(r: Ruler, from: u64, to: u64, broken: bool, more: str = "") -> layout.LeafSize needs { Gauge } {
-    let part = Text { align: r.text.align, wrap: broken }
+/// How a part of a text is measured: broken into lines at the width `room` or kept on one line, with `more`
+/// behind it, and with a line break before the byte `cut`.
+priv struct Measuring { room: Option<f64> = .None, more: str = "", cut: u64 = 0 }
+
+/// What a host draws with is a little wider than the box, in points of the window: its size was rounded after
+/// measuring.
+priv const ROUNDED: f64 = 0.6
+
+/// The size of the bytes `from..to`. Remembered with the sizes of whole texts: a pointer that moves over a
+/// text and the ends of a selection come back to the same parts.
+priv fn Ruler.size(r: Ruler, from: u64, to: u64, way: Measuring = Measuring {}) -> layout.LeafSize needs { Gauge } {
+    if r.stamp == 0 { return r.measure(from, to, way) }
+    let room = match way.room { .Some(w) => w.max(1.0).to_bits(), .None => 0 }
+    let key = mix(mix(mix(mix(mix(mix(mix(r.stamp, r.sizes.seed), r.zoom.to_bits()), from), to), room), way.cut), std.hash.wyhash(way.more, 1))
+    if key == 0 { key = 1 }
+    if r.sizes.get(key) is .Some(size) { return size }
+    let size = r.measure(from, to, way)
+    r.sizes.put(key, size)
+    size
+}
+
+priv fn Ruler.measure(r: Ruler, from: u64, to: u64, way: Measuring) -> layout.LeafSize needs { Gauge } {
+    let part = Text { align: r.text.align, wrap: way.room.is_some() }
+    // The line break stands for the spaces before it: at the end of a line they can push its last word on.
+    let gap = way.cut
+    while gap > 0 && r.all.byte(gap - 1) == ' ' { gap -= 1 }
     let at: u64 = 0
     for span in r.text.spans {
         let a = std.num.max<u64>(from, at)
         let b = std.num.min<u64>(to, at + span.text.len())
         if a < b {
-            let piece: view str = span.text[a - at..b - at]
-            part.spans.push(Span { text: piece.to_owned(), style: span.style.clone() })
+            let text = ""
+            if gap > a { text.push(span.text[a - at..std.num.min<u64>(gap, b) - at]) }
+            if way.cut > a && way.cut <= b { text.push("\n") }
+            if way.cut < b { text.push(span.text[std.num.max<u64>(way.cut, a) - at..b - at]) }
+            part.spans.push(Span { text: move text, style: span.style.clone() })
         }
         at += span.text.len()
     }
@@ -115,9 +147,8 @@ priv fn Ruler.size(r: Ruler, from: u64, to: u64, broken: bool, more: str = "") -
         if r.text.spans.is_empty() { return layout.LeafSize {} }
         part.spans.push(Span { text: "", style: r.text.spans[0].style.clone() })
     }
-    if !more.is_empty() { part.spans[part.spans.len() - 1].text.push(more) }
-    let content: Content = .Text(move part)
-    Gauge.size(content, encode_content(content).view_of(), UNKNOWN, UNKNOWN, if broken { r.width.max(1.0) } else { 1.0e9 })
+    if !way.more.is_empty() { part.spans[part.spans.len() - 1].text.push(way.more) }
+    gauged(.Text(move part), r.zoom, UNKNOWN, UNKNOWN, match way.room { .Some(w) => w.max(1.0), .None => 1.0e9 })
 }
 
 /// How wide the bytes `from..to` of one line are. Platforms differ in whether a space at the end
@@ -125,32 +156,70 @@ priv fn Ruler.size(r: Ruler, from: u64, to: u64, broken: bool, more: str = "") -
 priv fn Ruler.width_of(r: Ruler, from: u64, to: u64) -> f64 needs { Gauge } {
     if to <= from { return 0.0 }
     let last = r.all.byte(to - 1)
-    if last != ' ' && last != '\t' { return r.size(from, to, false).w }
-    (r.size(from, to, false, ".").w - r.size(to, to, false, ".").w).max(0.0)
+    if last != ' ' && last != '\t' { return r.size(from, to).w }
+    (r.size(from, to, Measuring { more: "." }).w - r.size(to, to, Measuring { more: "." }).w).max(0.0)
 }
 
-/// How far the first `to` bytes reach down.
-priv fn Ruler.height_of(r: Ruler, to: u64) -> f64 needs { Gauge } { if to == 0 { 0.0 } else { r.size(0, to, r.text.wrap).h } }
+/// How far the first `to` bytes reach down, with a line break before the byte `cut`.
+priv fn Ruler.height_of(r: Ruler, to: u64, cut: u64 = 0) -> f64 needs { Gauge } {
+    if to == 0 { return 0.0 }
+    // A space at the end of a text can push its last word to the next line. Within a line it never does.
+    let end = to
+    while end > 1 && r.all.byte(end - 1) == ' ' { end -= 1 }
+    r.size(0, end, Measuring { room: if r.text.wrap { .Some(r.width + ROUNDED / r.zoom) } else { .None }, cut }).h
+}
 
-/// Whether a line may end before `byte`.
-priv fn Ruler.may_break(r: Ruler, byte: u64) -> bool {
+/// Whether every platform may end a line before `byte`.
+priv fn Ruler.parts(r: Ruler, byte: u64) -> bool {
     if byte == 0 || byte >= r.all.len() { return true }
     let before = r.all.byte(byte - 1)
     let at = r.all.byte(byte)
     if at == ' ' { return false }
     if before == ' ' || before == '\n' || before == '\t' { return true }
-    if before == '-' { return !(at >= '0' && at <= '9') }
     // Han, kana and the like break anywhere.
     at >= 0xe3 && at <= 0xed
 }
 
-/// Where the line starts that has grown beyond the height `y` with the byte before `byte`.
-priv fn Ruler.line_start(r: Ruler, byte: u64) -> u64 {
-    if byte == 0 || r.all.byte(byte - 1) == '\n' { return byte }
-    let at = r.before(byte)
-    while at > 0 && !r.may_break(at) { at = r.before(at) }
+/// Whether some platforms end a line before `byte`, which is within a word: in an address or behind a dash.
+priv fn Ruler.may_part(r: Ruler, byte: u64) -> bool {
+    let before = r.all.byte(byte - 1)
+    let at = r.all.byte(byte)
+    if !(before == '-' || before == '/' || before == '?' || before == '!' || before == '|' || r.all[..byte].ends_with("\u{2014}")) { return false }
+    at >= 0x80 || std.text.is_alphanumeric(std.text.Char(at.to_u32())) && !(at >= '0' && at <= '9')
+}
+
+/// Where the platform ends the line when the word with the byte before `byte` is one letter too long.
+priv fn Ruler.break_before(r: Ruler, byte: u64) -> u64 needs { Gauge } {
+    let last = r.before(byte)
+    let word = last
+    while word > 0 && !r.parts(word) { word = r.before(word) }
+    let at = last
+    while at > word {
+        if r.may_part(at) {
+            // Asked with room for all but the last letter, it answers with the wider one of the two lines.
+            let w = r.size(word, byte, Measuring { room: .Some(r.width_of(word, last) + 0.01) }).w
+            if (w - r.width_of(word, at).max(r.width_of(at, byte))).abs() < 0.1 { return at }
+        }
+        at = r.before(at)
+    }
+    word
+}
+
+/// Where the line starts that the byte before `byte` is on, after that byte made the text higher. `.None` if it
+/// only made its line higher, as a letter of another font does, and the line starts further up.
+priv fn Ruler.line_start(r: Ruler, byte: u64) -> Option<u64> needs { Gauge } {
+    if byte == 0 || r.all.byte(byte - 1) == '\n' { return .Some(byte) }
+    if !r.text.wrap {
+        let at = byte
+        while at > 0 && r.all.byte(at - 1) != '\n' { at -= 1 }
+        return .Some(at)
+    }
+    let at = r.break_before(byte)
     // A word that is wider than the box is broken inside.
-    if at == 0 { r.before(byte) } else { at }
+    if r.size(at, byte).w > r.width + ROUNDED / r.zoom { at = r.before(byte) }
+    if at == 0 || r.all.byte(at - 1) == '\n' { return .Some(at) }
+    // A line break where the line begins anyway adds nothing.
+    if r.height_of(byte, at) <= r.height_of(byte) + 0.5 { .Some(at) } else { .None }
 }
 
 priv fn Ruler.before(r: Ruler, byte: u64) -> u64 { if byte == 0 { 0 } else { r.all.floor_char_boundary(byte - 1) } }
@@ -178,18 +247,36 @@ priv fn Ruler.line_at(r: Ruler, y: f64) -> Line needs { Gauge } {
     let level = y.max(0.0).min((whole - 0.5).max(0.0))
     let .Some(first) = r.first_below(0, level) else { return Line { from: 0, to: 0, top: 0.0, bottom: whole } }
     let from = r.line_start(first)
-    let ends_line = from > 0 && r.all.byte(from - 1) == '\n'
-    let top = if from == 0 { 0.0 } else { r.height_of(if ends_line { from - 1 } else { from }) }
-    // The first word of the line has to be whole, or it may still fit on the line above.
-    let bottom = r.height_of(first)
-    let to = match r.first_below(first, bottom + 0.5) { .Some(next) => r.line_start(next), .None => r.all.len() }
-    if to < from { to = from }
-    Line { from, to, top, bottom }
+    while from is .None {
+        // What made the text higher before that.
+        let last = r.before(first)
+        first = std.num.min<u64>(r.first_below(0, r.height_of(last) - 0.5) ?? 0, last)
+        from = r.line_start(first)
+    }
+    let line = r.line_from(from ?? 0)
+    // A word that went to the next line took its height along.
+    while level >= line.bottom && line.to > line.from { line = r.line_from(line.to) }
+    line
 }
+
+/// The line that starts at `from`.
+priv fn Ruler.line_from(r: Ruler, from: u64) -> Line needs { Gauge } {
+    let top = r.height_to(from)
+    // The first word of the line has to be whole, or it may still fit on the line above.
+    let at = r.first_below(from, top + 0.5) ?? r.all.len()
+    loop {
+        let .Some(next) = r.first_below(at, r.height_of(at) + 0.5) else { return Line { from, to: r.all.len(), top, bottom: r.height_of(r.all.len()) } }
+        if r.line_start(next) is .Some(to) && to > from { return Line { from, to, top, bottom: r.height_to(to) } }
+        at = next
+    }
+}
+
+/// How far the lines above the one that starts at `from` reach down.
+priv fn Ruler.height_to(r: Ruler, from: u64) -> f64 needs { Gauge } { r.height_of(if from > 0 && r.all.byte(from - 1) == '\n' { from - 1 } else { from }) }
 
 /// How far the line starts from the left (from the right for a script written that way).
 priv fn Ruler.lead(r: Ruler, line: Line) -> f64 needs { Gauge } {
-    let free = (r.width - r.size(line.from, r.end_of(line), false).w).max(0.0)
+    let free = (r.width - r.size(line.from, r.end_of(line)).w).max(0.0)
     match r.text.align {
         .Center => free / 2.0
         .End => if r.rtl { 0.0 } else { free }
@@ -228,12 +315,17 @@ priv fn Ruler.point(r: Ruler, at: layout.Point) -> TextPoint needs { Gauge } {
 
 priv fn Ruler.caret(r: Ruler, byte: u64) -> layout.Rect needs { Gauge } {
     let at = r.all.floor_char_boundary(std.num.min<u64>(byte, r.all.len()))
-    if r.all.is_empty() { return layout.Rect { h: r.size(0, 0, false, "x").h } }
+    if r.all.is_empty() { return layout.Rect { h: r.size(0, 0, Measuring { more: "x" }).h } }
     // The whole word decides which line it is on.
     let end = r.after(at)
-    while end < r.all.len() && !r.may_break(end) { end = r.after(end) }
+    while end < r.all.len() && !r.parts(end) { end = r.after(end) }
     let line = r.line_at(r.height_of(end) - 0.5)
-    if at < line.from { line = r.line_at(line.top - 0.5) }
+    // A word that is broken inside goes over several.
+    while at < line.from {
+        let above = r.line_at(line.top - 0.5)
+        if above.from >= line.from { break }
+        line = above
+    }
     let x = r.lead(line) + r.width_of(line.from, std.num.clamp<u64>(at, line.from, line.to))
     layout.Rect { x: if r.rtl { r.width - x } else { x }, y: line.top, w: 0.0, h: line.bottom - line.top }
 }

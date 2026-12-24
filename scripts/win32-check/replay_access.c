@@ -78,7 +78,7 @@ static const char *read_aloud(void) {
     lines_len = 0;
     InterlockedExchange(&reader_done, 0);
     HANDLE t = CreateThread(NULL, 0, read_window, NULL, 0, NULL);
-    for (double end = bn_now() + 20000; !InterlockedCompareExchange(&reader_done, 0, 0) && bn_now() < end;) said(0);
+    for (double end = bn_now() + 60000; !InterlockedCompareExchange(&reader_done, 0, 0) && bn_now() < end;) said(0);
     if (t) CloseHandle(t);
     return lines;
 }

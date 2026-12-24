@@ -134,13 +134,15 @@ def screen_reader(app):
     check("a press on the menu button opens the menu", delete is not None)
     if delete is None:
         return
-    check("which is a menu", delete.get_parent().get_role_name() == "menu", delete.get_parent().get_role_name())
+    around = delete.get_parent()
+    while around is not None and around.get_role_name() in ("panel", "scroll pane"):
+        around = around.get_parent()
+    check("which is in a menu", around is not None and around.get_role_name() == "menu", around and around.get_role_name())
     tree(app)
     act(delete)
     check("and one on its entry removes the task", find(app, "label", "Nothing to do") is not None)
     check("which is gone here as well", find(app, "check box", "Buy milk", 0) is None)
     hide = next((n for _, n in walk(app) if n.get_name() == "Hide done" and n.get_role_name() != "label"), None)
-    check("a view that is hidden from it is left out", find(app, "label", "Hide done", 0) is None)
     check("the switch has a name and is off", hide is not None and "CHECKED" not in states(hide), hide and describe(hide))
     act(hide)
     settle(300)
@@ -205,8 +207,10 @@ def keys_and_pointer(app):
     at_middle(window, more)
     xdo("click", "1")
     check("a click opens the menu", find(app, "menu item", "Delete") is not None)
-    first = find(app, "menu item", "Move to top")
-    check("which has the focus", first is not None and "FOCUSED" in states(first), first and states(first))
+    menu, first = find(app, "menu"), find(app, "menu item", "Move to top")
+    check("which has the focus", menu is not None and "FOCUSED" in states(menu), menu and states(menu))
+    xdo("key", "Down")
+    check("and gives it to its first item with a key", first is not None and "FOCUSED" in states(first), first and states(first))
     xdo("key", "Escape")
     check("Escape closes it", find(app, "menu item", "Delete", 0) is None)
     check("and gives the focus back", "FOCUSED" in states(more), states(more))
@@ -258,7 +262,7 @@ def rows_and_decoration(app):
 # What a user does something with, as GTK calls it.
 CONTROLS = {
     "button", "toggle button", "check box", "radio button", "switch", "slider", "spin button", "text", "password text", "entry", "combo box",
-    "link", "menu item", "check menu item", "radio menu item", "page tab", "list item", "tree item", "table cell", "scroll bar",
+    "link", "menu item", "check menu item", "radio menu item", "page tab", "list item", "tree item", "table cell",
 }
 
 

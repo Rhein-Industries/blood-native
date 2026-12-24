@@ -145,6 +145,31 @@ static void say_image(Out *o, BnIn *in) {
     say_f(o, "blur", i.blur);
 }
 
+static void say_picture(Out *o, BnPicture p) {
+    if (p.pixels) say(o, " %u by %u", p.w, p.h);
+    say(o, " bytes=%u:", p.len);
+    for (uint32_t i = 0; i < p.len && i < 8; i++) say(o, " %d", p.bytes[i]);
+}
+
+static void say_font(Out *o, BnFont f) {
+    say_str(o, "family", f.family);
+    say_u(o, "weight", f.weight);
+    say_u(o, "slant", f.slant);
+    if (f.bytes) say(o, " bytes=%u", f.len); else say_str(o, "path", f.path);
+}
+
+static void say_access(Out *o, BnAccess a) {
+    say_u(o, "role", a.role);
+    if (a.label.len) say_str(o, "label", a.label);
+    if (a.description.len) say_str(o, "description", a.description);
+    for (int i = 0; i < a.n_actions; i++) say_str(o, "can", bn_action(&a.actions).label);
+    if (a.test_id.len) say_str(o, "test", a.test_id);
+    if (a.has_text) say_str(o, "text", a.text);
+    for (uint32_t i = 0; i < a.n_lines; i++) { BnLine l = bn_line(&a.lines); say(o, " %d..%d", (int)l.from, (int)l.to); }
+    if (a.href.len) say_str(o, "href", a.href);
+    if (a.html.len) say_str(o, "html", a.html);
+}
+
 /* ---- elements ---- */
 
 static void say_value(Out *o, BnValue v) {
@@ -183,6 +208,14 @@ size_t bn_say_changes(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap
     int n = 0;
     if (bn_u32(&in) != BN_WIRE_VERSION) in.bad = 1;
     for (uint8_t code; (code = bn_next_op(&in, &op)) != BN_OP_END;) {
+        /* These are about no node. */
+        if (code == BN_OP_KEEP_PICTURE || code == BN_OP_DROP_PICTURE || code == BN_OP_KEEP_FONT) {
+            say(&o, code == BN_OP_KEEP_PICTURE ? "keep" : code == BN_OP_DROP_PICTURE ? "drop" : "font");
+            if (code == BN_OP_KEEP_FONT) say_font(&o, bn_font(&op)); else say_str(&o, "name", bn_str(&op));
+            if (code == BN_OP_KEEP_PICTURE) say_picture(&o, bn_picture(&op));
+            say(&o, op.bad ? " BAD\n" : bn_more(&op) ? " MORE\n" : "\n");
+            continue;
+        }
         /* Its first number is the node's, for all that is said here. */
         uint64_t id = bn_u64(&op);
         Seen *of = find(nodes, n, id);
@@ -196,11 +229,13 @@ size_t bn_say_changes(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap
         else if (code == BN_OP_CONTENT && of && of->kind == BN_KIND_TEXT) { say(&o, "text"); say_text(&o, &op); }
         else if (code == BN_OP_CONTENT && of && of->kind == BN_KIND_IMAGE) { say(&o, "image"); say_image(&o, &op); }
         else if (code == BN_OP_CONTENT && of && of->kind == BN_KIND_NATIVE) { say(&o, "element"); say_str(&o, "name", bn_str(&op)); }
+        else if (code == BN_OP_ACCESS) { say(&o, "access"); say_access(&o, bn_access(&op)); }
         else if (code == BN_OP_ATTRS) {
             say(&o, "attrs");
             for (int i = bn_u16(&op); i > 0 && !op.bad; i--) { BnStr k = bn_str(&op); say(&o, " %.*s=", (int)k.len, k.p); say_value(&o, bn_value(&op)); }
         }
         else if (code == BN_OP_TELL) { BnStr k = bn_str(&op); say(&o, "tell %.*s ", (int)k.len, k.p); say_value(&o, bn_fields(&op)); }
+        else if (code == BN_OP_SNAPSHOT) say(&o, "snapshot of=%s scale=%g", of ? "a node" : "nothing", bn_f32(&op));
         else if (code == BN_OP_FOCUS_INTO) say(&o, "focus-into%s", bn_u8(&op) ? " back" : "");
         else continue;
         say(&o, op.bad ? " BAD\n" : bn_more(&op) ? " MORE\n" : "\n");

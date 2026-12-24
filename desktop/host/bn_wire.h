@@ -57,8 +57,12 @@ enum {
     BN_OP_PASS_KEY,     /* u8: the first key that still waits (c: 4 in BN_EV_KEY) goes on to its field, or the app used it */
     BN_OP_WINDOW,         /* u8 BN_WINDOW_*, f32 the least width and height, 0 for none */
     BN_OP_FONT,           /* the path of a file with a font that texts may have from now on */
-    BN_OP_TELL,           /* u64 node of BN_KIND_NATIVE, the name of a command, then bn_fields: it does that now */
-    BN_OP_FOCUS_INTO      /* u64 node of BN_KIND_NATIVE, u8: Tab came, or came back, right after BN_OP_FOCUS for the same node */
+    BN_OP_TELL = 59,      /* u64 node of BN_KIND_NATIVE, the name of a command, then bn_fields: it does that now */
+    BN_OP_FOCUS_INTO,     /* u64 node of BN_KIND_NATIVE, u8: Tab came, or came back, right after BN_OP_FOCUS for the same node */
+    BN_OP_KEEP_PICTURE,   /* a name, then bn_picture: a picture to have for nodes and drawings with the address kept:NAME */
+    BN_OP_DROP_PICTURE,   /* its name: nothing shows it any more */
+    BN_OP_KEEP_FONT,      /* bn_font: one more font that texts may have, answered by BN_EV_FONT */
+    BN_OP_SNAPSHOT        /* u64 node, f32 pixels to a point or 0 for the screen's: answered by BN_EV_SNAPSHOT */
 };
 enum { BN_WINDOW_FRAMED = 1, BN_WINDOW_TRANSPARENT = 2, BN_WINDOW_RESIZABLE = 4 };
 enum { BN_WAIT, BN_STAY };
@@ -575,6 +579,35 @@ static inline BnTextMore bn_text_more(BnIn *in) {
 typedef struct { uint32_t span; float w, h; } BnHole;
 static inline BnHole bn_hole(BnIn *in) { BnHole h; h.span = bn_u32(in); h.w = bn_f32(in); h.h = bn_f32(in); return h; }
 
+/* A picture that the app hands over: the content of a file, or `pixels`, then w * h * 4 bytes in rows from the top without
+ * gaps, red, green, blue and alpha, which the others are not multiplied by. */
+typedef struct { uint8_t pixels; uint32_t w, h, len; const uint8_t *bytes; } BnPicture;
+static inline BnPicture bn_picture(BnIn *in) {
+    BnPicture p;
+    p.pixels = bn_u8(in); p.w = bn_u32(in); p.h = bn_u32(in); p.len = bn_u32(in);
+    p.bytes = p.len ? bn_take(in, p.len) : in->p;
+    if (in->bad || (p.pixels && (uint64_t)p.w * p.h * 4 != p.len)) p.w = p.h = p.len = 0;
+    return p;
+}
+
+/* A font that the app hands over, by the path of its file or as the content of one, then with `bytes`. `family` is what
+ * texts call it, or nothing for the name in it. */
+typedef struct {
+    BnStr family;
+    uint16_t weight;        /* 0: what the font says, or all that a variable one can be */
+    uint8_t slant;          /* 0: what the font says, 1 upright, 2 italic */
+    BnStr path;
+    uint32_t len; const uint8_t *bytes;
+} BnFont;
+static inline BnFont bn_font(BnIn *in) {
+    BnFont f = {{"", 0}, 0, 0, {"", 0}, 0, NULL};
+    f.family = bn_str(in); f.weight = bn_u16(in); f.slant = bn_u8(in);
+    if (!bn_u8(in)) { f.path = bn_str(in); return f; }
+    f.len = bn_u32(in);
+    f.bytes = bn_take(in, f.len);
+    return f;
+}
+
 /* `x` and `y` are where the picture is in its box: a length, and a share of the room that is left, which is below
  * 0 for a picture that is larger. `hard` shows its pixels as squares. `blur` is a radius: the picture itself is blurred,
  * and the edge of its box stays sharp. */
@@ -833,6 +866,10 @@ typedef struct {
     BnRect text_caret;                      /* in the node */
     uint32_t n_lines;                       /* read each with bn_line from a copy of `lines` */
     BnIn lines;
+    BnStr href;                             /* where it leads, for what shows that. On a page of the web such a node is a
+                                             * real link; a press on it without a modifier is only told, as ever */
+    BnStr html;                             /* the element it is on a page of the web, such as "article", or nothing. It
+                                             * comes in the buffer that makes the node */
 } BnAccess;
 typedef struct { uint64_t from, to; BnRect box; } BnLine; /* bytes of the part, and where they are in the node */
 static inline BnLine bn_line(BnIn *in) {
@@ -884,6 +921,8 @@ static inline BnAccess bn_access(BnIn *in) {
         else bn_take(in, (size_t)a.n_lines * 32);
         if (in->bad) a.n_lines = 0;
     }
+    if (f & 0x200000) a.href = bn_str(in);
+    if (f & 0x400000) a.html = bn_str(in);
     return a;
 }
 
@@ -960,7 +999,11 @@ enum {
     BN_EV_CARRIED,  /* the drag of a node with BN_OP_CARRY is over; a: something took what it carried */
     BN_EV_TOLD,     /* a node of BN_KIND_NATIVE tells something: `text` is what BnTell wrote */
     BN_EV_OWN_SIZE, /* a b: how large such a node is by itself */
-    BN_EV_LEAVES    /* Tab goes on from such a node, or back from it if a is not 0 */
+    BN_EV_LEAVES,   /* Tab goes on from such a node, or back from it if a is not 0 */
+    BN_EV_PICTURE,  /* how the picture of a node with BN_WANTS_LOAD stands. a 0: b bytes of c are there, c 0 if nobody knows how
+                     * many there are; a 1: it shows, b by c pixels large; a 2: it cannot be read, `text` says why */
+    BN_EV_FONT,     /* a font of BN_OP_KEEP_FONT: its name, \x1f and why it cannot be used. a: it can */
+    BN_EV_SNAPSHOT  /* a 1: `text` is a data: URL of the PNG that BN_OP_SNAPSHOT asked for; a 0: why there is none */
 };
 enum { BN_PINCH_START, BN_PINCH_MOVE, BN_PINCH_END, BN_PINCH_CANCEL };
 enum { BN_SCROLL_REST, BN_SCROLL_DRAG, BN_SCROLL_GLIDE };
@@ -1170,6 +1213,19 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   bn_element.h says what to do and does most of it.
  * - BN_OP_CARRY and BN_EV_CARRIED, BN_OP_WINDOW with BN_ENV_BARE, and BN_OP_FONT, after which `d` of BN_EV_ENV
  *   goes up.
+ * - `href` and `html` of BnAccess: see there. The first is for every host that can show or copy an address, the other
+ *   for pages of the web.
+ * - BN_OP_KEEP_PICTURE and BN_OP_DROP_PICTURE. They come before the nodes that show the picture. The address that
+ *   nodes and drawings have for it is kept:NAME#NUMBER: another number is another picture, so a host looks for the name
+ *   and leaves the number alone. The core knows how large it is. It may come new for every frame. It stays while the
+ *   host's process does, also if the window or the activity is made anew.
+ * - BN_EV_PICTURE for a node with BN_WANTS_LOAD, before BN_EV_LOADED where that is due too, and as it loads for what
+ *   comes over the net. The size is the picture's own, turned upright.
+ * - BN_OP_KEEP_FONT: also comes before the nodes. Several fonts with one name are the weights and slants of a family: take the
+ *   nearest as CSS does. Measure texts anew then, and have `d` of BN_EV_ENV go up. Always answer, also for one that is
+ *   there already.
+ * - BN_OP_SNAPSHOT: a PNG of the node and what is in it, with nothing behind it, as it looks when the whole buffer has been
+ *   applied and laid out. Always answer.
  *
  * And what came with version 3:
  *

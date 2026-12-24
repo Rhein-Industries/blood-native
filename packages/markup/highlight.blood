@@ -1,15 +1,17 @@
 // Ported from nsh crates/nsh-base/src/text_view/highlight.rs and crates/nsh-base/src/syntax.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 
-/// The colors of the code in code blocks, read with Blood's `syntax` package. [[highlight_code]] reads
-/// a whole block; a [[CodeHighlighter]] follows one that is still being written, reading again only
-/// the lines that may have changed.
+/// The colors of the code in code blocks. [[highlight_code]] reads a whole block; a [[CodeHighlighter]]
+/// follows one that is still being written, reading again only the lines that may have changed.
+///
+/// Blood's `syntax` package reads Rust, TypeScript, Python, C, SQL, shells, JSON and diffs. More than
+/// forty other languages are read more roughly, by their words and strings; the rest has no colors.
 namespace markup
 
 /// What a run of code is. Names, symbols and white space of no special kind are in no run.
 @derive(Copy, Eq, Show)
 pub enum CodeToken {
     Comment
-    /// Keywords, the words of operators (`as`, `typeof`) among them.
+    /// Keywords, the words of operators (`as`, `typeof`) and the headings of Markdown among them.
     Keyword
     /// Strings and the added lines of a diff.
     String
@@ -17,12 +19,15 @@ pub enum CodeToken {
     Number
     /// Names of functions and macros.
     Title
-    /// Parameters, properties, keys and the variables of a shell.
+    /// Parameters, properties, attributes, keys and the variables of a shell.
     Attribute
-    /// Types.
+    /// Types, tags and what else a language has built in.
     Type
     /// The removed lines of a diff.
     Deletion
+    /// Bold and italic text of Markdown.
+    Bold
+    Italic
 }
 
 /// A run of code in bytes: `start` included, `end` not.
@@ -32,7 +37,8 @@ pub struct CodeRun { pub start: u64, pub end: u64, pub token: CodeToken }
 /// How the runs of a kind are drawn.
 @derive(Copy, Eq)
 pub struct CodeStyle {
-    pub color: style.Color
+    /// `None` for the color of the code around it.
+    pub color: Option<style.Color> = .None
     pub italic: bool = false
     /// The weight of the font, `None` for that of the code around it.
     pub weight: Option<u16> = .None
@@ -59,14 +65,14 @@ pub fn CodeTheme.dark() -> CodeTheme { code_theme(0x7d7a72, 0xc4a7ff, 0x9fd68a, 
 
 priv fn code_theme(comment: u32, keyword: u32, string: u32, number: u32, title: u32, attribute: u32, kind: u32, deletion: u32) -> CodeTheme {
     CodeTheme {
-        comment: CodeStyle { color: style.rgb(comment), italic: true }
-        keyword: CodeStyle { color: style.rgb(keyword) }
-        string: CodeStyle { color: style.rgb(string) }
-        number: CodeStyle { color: style.rgb(number) }
-        title: CodeStyle { color: style.rgb(title) }
-        attribute: CodeStyle { color: style.rgb(attribute) }
-        kind: CodeStyle { color: style.rgb(kind) }
-        deletion: CodeStyle { color: style.rgb(deletion) }
+        comment: CodeStyle { color: .Some(style.rgb(comment)), italic: true }
+        keyword: CodeStyle { color: .Some(style.rgb(keyword)) }
+        string: CodeStyle { color: .Some(style.rgb(string)) }
+        number: CodeStyle { color: .Some(style.rgb(number)) }
+        title: CodeStyle { color: .Some(style.rgb(title)) }
+        attribute: CodeStyle { color: .Some(style.rgb(attribute)) }
+        kind: CodeStyle { color: .Some(style.rgb(kind)) }
+        deletion: CodeStyle { color: .Some(style.rgb(deletion)) }
     }
 }
 
@@ -81,12 +87,14 @@ pub fn CodeTheme.style(theme: CodeTheme, token: CodeToken) -> CodeStyle {
         .Attribute => theme.attribute
         .Type => theme.kind
         .Deletion => theme.deletion
+        .Bold => CodeStyle { weight: .Some(700) }
+        .Italic => CodeStyle { italic: true }
     }
 }
 
-/// The language that a fence's info string names, as `syntax` knows it: by the whole of it, else by
-/// its first word (`rust,ignore`, `ts title="a.ts"`), in any case. `None` for plain text and for a
-/// language that has no colors.
+/// The language that a fence's info string names: by the whole of it, else by its first word
+/// (`rust,ignore`, `ts title="a.ts"`), in any case. `None` for plain text and for a language that has no
+/// colors.
 pub fn code_language(info: str) -> Option<str> {
     let text = trim_text(info)
     if named_language(text) is .Some(name) { return .Some(owned(name)) }
@@ -99,20 +107,9 @@ pub fn code_language(info: str) -> Option<str> {
     if end < text.len() { named_language(text[0..end]) } else { .None }
 }
 
-/// The names that fences use besides those that `syntax` knows.
 priv fn named_language(name: str) -> Option<str> {
-    let known = match ascii_lowered(name) {
-        "shellscript" | "shellsession" | "sh-session" | "bats" => "sh"
-        "obj-c++" | "objective-c++" | "objectivec++" => "mm"
-        "ipython" | "pycon" | "pyi" => "py"
-        "javascriptreact" => "jsx"
-        "typescriptreact" => "tsx"
-        "geojson" | "webmanifest" => "json"
-        "hh" | "h++" => "cpp"
-        "psql" | "pgsql" => "sql"
-        other => other
-    }
-    if syntax.lang_from_name(known) == .Plain { .None } else { .Some(owned(known)) }
+    let known = known_name(name)
+    if LineReader.named(known) == .Code(.Plain) { .None } else { .Some(known) }
 }
 
 /// The colored runs of `code`, in order, none across a line break; none at all when `language` (see
@@ -133,7 +130,7 @@ pub struct CodeHighlighter {
     /// Where the last line of `code` starts, the runs before it, and the reader's state there.
     priv line: u64 = 0
     priv settled: u64 = 0
-    priv state: syntax.Lexer
+    priv state: LineReader
     priv parts: Vec<CodePart> = []
 }
 
@@ -148,7 +145,7 @@ priv const PART_LINES: [u64; 2] = [256, 16]
 
 pub fn CodeHighlighter.new(language: str) -> CodeHighlighter {
     let name = code_language(language)
-    let state = syntax.start(name ?? "")
+    let state = LineReader.named(name ?? "")
     CodeHighlighter { language: move name, state, parts: [CodePart {} for _ in 0..3] }
 }
 
@@ -159,13 +156,13 @@ pub fn CodeHighlighter.update(mut h: CodeHighlighter, code: str) {
     if same < h.line {
         h.line = 0
         h.settled = 0
-        h.state = syntax.start(h.language ?? "")
+        h.state = LineReader.named(h.language ?? "")
     }
     h.code = owned(code)
     h.update_parts(same)
     if h.language is .None { return }
     h.runs.truncate(h.settled)
-    let spans: Vec<syntax.Span> = []
+    let found: Vec<CodeRun> = []
     let state = h.state
     let at = h.line
     loop {
@@ -173,11 +170,11 @@ pub fn CodeHighlighter.update(mut h: CodeHighlighter, code: str) {
         h.line = at
         h.settled = h.runs.len()
         h.state = state
-        syntax.lex_line(mut state, code[at..end], mut spans)
-        for span in spans {
-            let .Some(token) = code_token(span.tone, h.state.language) else { continue }
-            push_run(mut h.runs, CodeRun { start: at + span.start, end: at + span.end, token }, h.settled)
-        }
+        found.clear()
+        // A line ends before the `\r` of a Windows line break.
+        let to = if end > at && code.byte(end - 1) == '\r' { end - 1 } else { end }
+        state.read(code[at..to], mut found)
+        for run in found { h.runs.push(CodeRun { start: at + run.start, end: at + run.end, token: run.token }) }
         if end == code.len() { break }
         at = end + 1
     }
@@ -239,31 +236,4 @@ priv fn common_start(a: str, b: str) -> u64 {
     let at: u64 = 0
     while at < most && a.byte(at) == b.byte(at) { at += 1 }
     at
-}
-
-/// Adds `run`, as part of the one before it when they touch and are the same.
-priv fn push_run(mut runs: Vec<CodeRun>, run: CodeRun, from: u64) {
-    if run.start == run.end { return }
-    let last = runs.len()
-    if last > from && runs[last - 1].end == run.start && runs[last - 1].token == run.token {
-        runs[last - 1].end = run.end
-    } else {
-        runs.push(run)
-    }
-}
-
-priv fn code_token(tone: syntax.Tone, language: syntax.Lang) -> Option<CodeToken> {
-    match tone {
-        .Comment => .Some(.Comment)
-        .Keyword => .Some(.Keyword)
-        .StringLit | .Addition => .Some(.String)
-        .Number | .Constant => .Some(.Number)
-        .Function => .Some(.Title)
-        .Property | .Parameter => .Some(.Attribute)
-        // Elsewhere a variable is any name.
-        .Variable => if language == .Shell { .Some(.Attribute) } else { .None }
-        .Type => .Some(.Type)
-        .Deletion => .Some(.Deletion)
-        .Operator | .Punctuation | .Info | .Plain | .Space => .None
-    }
 }

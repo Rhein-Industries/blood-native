@@ -1,10 +1,15 @@
-"""Uses examples/tasks from outside: first the way a screen reader does, through AT-SPI, and then
-with real keys and a real pointer, looking at the result through AT-SPI again.
+"""Uses apps from outside: the way a screen reader does, through AT-SPI, and with real keys and a real pointer,
+looking at the result through AT-SPI again.
 
-Needs python3-gi, gir1.2-atspi-2.0, at-spi2-core and xdotool. Run it as
-    dbus-run-session -- xvfb-run -a python3 checks/access.py PATH-TO-TASKS [--tree]
+    dbus-run-session -- xvfb-run -a python3 checks/access.py [--tree] TASKS CHECKS [GALLERY [PAGE...]]
+
+TASKS is the program of examples/tasks, CHECKS the one of `checks`, whose app `checks access` has buttons in a button and
+views that are only decoration. Of every page of GALLERY, the program of examples/gallery, it looks at what a screen
+reader is told: whatever can be used needs a name. Needs python3-gi, gir1.2-atspi-2.0, at-spi2-core and xdotool.
 """
 
+import contextlib
+import pathlib
 import re
 import subprocess
 import sys
@@ -15,12 +20,13 @@ import gi
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 
-failed = 0
+passed = failed = 0
 
 
 def check(name, ok, got=""):
-    global failed
+    global passed, failed
     print(("ok    " if ok else "FAIL  ") + name + ("" if ok else f"\n  got  {got}"))
+    passed += bool(ok)
     failed += not ok
 
 
@@ -159,8 +165,12 @@ def text_of(field):
     return Atspi.Text.get_text(field, 0, Atspi.Text.get_character_count(field))
 
 
+def window_called(title):
+    return subprocess.run(["xdotool", "search", "--name", f"^{title}$"], capture_output=True, text=True).stdout.split()[-1]
+
+
 def keys_and_pointer(app):
-    window = subprocess.run(["xdotool", "search", "--name", "^Tasks$"], capture_output=True, text=True).stdout.split()[-1]
+    window = window_called("Tasks")
     xdo("windowfocus", window)
     field = find(app, "text", "What needs doing?")
     at_middle(window, field)
@@ -218,28 +228,107 @@ def keys_and_pointer(app):
     check("nor one on a box", "CHECKED" in states(box), states(box))
 
 
-def main():
-    Atspi.init()
-    process = subprocess.Popen([sys.argv[1]], stderr=subprocess.PIPE, text=True)
+def rows_and_decoration(app):
+    row, remove = find(app, "button", "Open Autumn"), find(app, "button", "Remove Autumn")
+    check("a row that can be pressed is a button", row is not None)
+    check("and so is the one in it", remove is not None)
+    if row is None or remove is None:
+        return
+    check("which is told as a part of the row", remove.get_parent() == row, describe(remove.get_parent()))
+    act(remove)
+    check("a press on the inner one is only for that one", find(app, "frame", "Removed Autumn") is not None)
+    act(row)
+    check("and the row still takes its own", find(app, "frame", "Opened Autumn") is not None)
+    window = window_called("Opened Autumn")
+    at_middle(window, find(app, "button", "Remove Spring"))
+    xdo("click", "1")
+    check("the pointer reaches the inner one", find(app, "frame", "Removed Spring") is not None)
+    for _ in range(3):
+        if remove.get_state_set().contains(Atspi.StateType.FOCUSED):
+            break
+        xdo("key", "--window", window_called("Removed Spring"), "Tab")
+    check("and so does Tab", "FOCUSED" in states(remove), states(remove))
+    xdo("key", "space")
+    check("where the space bar presses only it", find(app, "frame", "Removed Autumn") is not None)
+    tree(app)
+    told = [describe(n) for _, n in walk(app) if n.get_name() in ("* * *", "Nobody is told of this", "Ghost")]
+    check("nothing within a hidden view is told", not told, told)
+
+
+# What a user does something with, as GTK calls it.
+CONTROLS = {
+    "button", "toggle button", "check box", "radio button", "switch", "slider", "spin button", "text", "password text", "entry", "combo box",
+    "link", "menu item", "check menu item", "radio menu item", "page tab", "list item", "tree item", "table cell", "scroll bar",
+}
+
+
+def told_of_page(app):
+    """What a screen reader could not say anything useful about."""
+    settle(700)
+    nameless, seen = [], 0
+    for _, node in walk(app):
+        if role(node) not in CONTROLS or not node.get_state_set().contains(Atspi.StateType.SHOWING):
+            continue
+        seen += 1
+        # A cell and an item are read with the texts inside.
+        inside = any(n.get_name() for depth, n in walk(node) if depth)
+        if not node.get_name() and not (inside and role(node) in ("table cell", "list item", "tree item")):
+            nameless.append(describe(node))
+    tree(app)
+    return nameless, seen
+
+
+def pages(gallery, wanted):
+    """Opens each page of the gallery in turn."""
+    here = pathlib.Path(__file__).resolve().parent.parent / "examples/gallery"
+    names = wanted or [f.stem for f in sorted(here.glob("*.blood")) if f.stem not in ("package", "main", "parts") and not f.stem.endswith("_tests")]
+    for name in names:
+        with running([gallery, name], f"the page {name}") as app:
+            if app is not None:
+                nameless, seen = told_of_page(app)
+                check(f"{name}: all of {seen} controls have a name", seen > 0 and not nameless, "\n       ".join(nameless[:8]))
+
+
+@contextlib.contextmanager
+def running(command, name):
+    """Runs a program, waits until it is on the accessibility bus, and looks at what it complained about."""
+    process = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
     try:
         app, end = None, time.monotonic() + 20
-        while app is None and time.monotonic() < end:
+        while app is None and time.monotonic() < end and process.poll() is None:
             settle(100)
             app = next((a for a in children(Atspi.get_desktop(0)) if a.get_process_id() == process.pid), None)
         if app is None:
-            print("FAIL  the app is not on the accessibility bus")
-            return 1
+            check(f"{name} is on the accessibility bus", False)
         settle(500)
-        tree(app)
-        screen_reader(app)
-        if find(app, "text", "What needs doing?", 0) is not None:
-            keys_and_pointer(app)
-        check("the app is still there", process.poll() is None)
+        yield app
+        check(f"{name} is still there", process.poll() is None)
     finally:
         process.terminate()
         said = process.communicate()[1]
     complaints = re.findall(r".*(?:Gtk|GLib|GObject|Gdk|Pango)[\w-]*-(?:WARNING|CRITICAL).*", said)
-    check("GTK had nothing to complain about", not complaints, "\n       ".join(complaints[:5]))
+    if complaints:
+        check(f"GTK had nothing to complain about in {name}", False, "\n       ".join(complaints[:5]))
+
+
+def main():
+    programs = [a for a in sys.argv[1:] if a != "--tree"]
+    if len(programs) < 2:
+        print(__doc__)
+        return 2
+    Atspi.init()
+    with running([programs[0]], "the task list") as app:
+        if app is not None:
+            tree(app)
+            screen_reader(app)
+            if find(app, "text", "What needs doing?", 0) is not None:
+                keys_and_pointer(app)
+    with running([programs[1], "access"], "the list of reports") as app:
+        if app is not None:
+            rows_and_decoration(app)
+    if len(programs) > 2:
+        pages(programs[2], programs[3:])
+    print(f"{passed} ok, {failed} failed")
     return 1 if failed else 0
 
 

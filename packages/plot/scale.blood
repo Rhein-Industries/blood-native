@@ -1,0 +1,367 @@
+// Ported from nsh crates/nsh-base/src/plot/scale.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Scales: what an app says about an axis (`Scale`), and where that puts a row or a value on a plot
+/// of a known size (`Ruler`). Log, square root and time scales follow d3; nsh has the linear ones.
+namespace plot
+
+/// How a scale of numbers spreads them. Time values are milliseconds since 1970.
+@derive(Copy, Eq, Show) pub enum Spread { Linear, Log, Sqrt, Time }
+
+/// The lowest and the highest value of a scale.
+@derive(Copy, Eq, Show) pub struct Domain { pub lo: f64, pub hi: f64 }
+
+/// A scale of numbers. Without a `domain` it covers the values drawn on it, and `nice` then widens
+/// it to round ticks.
+@derive(Copy) pub struct ValueScale {
+    pub spread: Spread = .Linear
+    pub domain: Option<Domain> = .None
+    pub nice: bool = false
+    pub reverse: bool = false
+    /// For time: minutes to add to UTC, so that ticks fall on local hours and days.
+    pub zone: f64 = 0.0
+}
+
+/// A scale of bands, one per row, or one per category of `names`. Paddings are shares of the step
+/// from one band to the next.
+pub struct BandScale {
+    pub names: Vec<str> = []
+    /// The gap between two bands (0 to 1).
+    pub inner: f64 = 0.0
+    /// The gap before the first band and after the last.
+    pub outer: f64 = 0.0
+    /// A band never gets wider than this and stays in the middle of its place.
+    pub max_width: Option<f64> = .None
+    /// Lays out at least this many bands, so that rows keep their place while more come.
+    pub count: u64 = 0
+    /// The gap between bars side by side in one band, as a share of a bar's place.
+    pub group: f64 = 0.0
+    pub reverse: bool = false
+}
+
+pub enum Scale {
+    /// Rows in order, evenly from one edge to the other. A single row is in the middle.
+    Rows { reverse: bool }
+    Values(ValueScale)
+    Bands(BandScale)
+}
+
+pub fn Scale.rows() -> Scale { .Rows { reverse: false } }
+pub fn Scale.linear() -> Scale { .Values(ValueScale {}) }
+/// For values above zero that span many powers of ten. Values of zero or less have no place on it.
+pub fn Scale.log() -> Scale { .Values(ValueScale { spread: .Log }) }
+/// Square roots, with their sign.
+pub fn Scale.sqrt() -> Scale { .Values(ValueScale { spread: .Sqrt }) }
+/// Milliseconds since 1970, ticked at round clock times and dates.
+pub fn Scale.time() -> Scale { .Values(ValueScale { spread: .Time }) }
+pub fn Scale.bands() -> Scale { .Bands(BandScale {}) }
+
+/// Fixes the domain of a scale of numbers. The ends may come in either order.
+pub fn Scale.over(move s: Scale, lo: f64, hi: f64) -> Scale {
+    if s is .Values(v) {
+        return .Values(ValueScale { domain: .Some(Domain { lo: std.f64.min(lo, hi), hi: std.f64.max(lo, hi) }), ..v })
+    }
+    move s
+}
+
+/// Widens a domain taken from the values to round ticks.
+pub fn Scale.nice(move s: Scale) -> Scale {
+    if s is .Values(v) { return .Values(ValueScale { nice: true, ..v }) }
+    move s
+}
+
+/// Runs the scale from its other edge.
+pub fn Scale.reversed(move s: Scale) -> Scale {
+    match move s {
+        .Rows { .. } => .Rows { reverse: true }
+        .Values(v) => .Values(ValueScale { reverse: true, ..v })
+        .Bands(b) => .Bands(BandScale { reverse: true, ..b })
+    }
+}
+
+/// Names the bands, in order. Rows with a category go in the band of that name.
+pub fn Scale.named(move s: Scale, move names: Vec<str>) -> Scale {
+    match move s {
+        .Bands(b) => .Bands(BandScale { names: move names, ..b })
+        other => move other
+    }
+}
+
+/// The gaps between bands and at the ends, as shares of a step.
+pub fn Scale.gaps(move s: Scale, inner: f64, outer: f64) -> Scale {
+    match move s {
+        .Bands(b) => .Bands(BandScale { inner, outer, ..b })
+        other => move other
+    }
+}
+
+pub fn Scale.is_reversed(s: Scale) -> bool {
+    match s { .Rows { reverse } => reverse, .Values(v) => v.reverse, .Bands(b) => b.reverse }
+}
+
+pub fn Scale.has_bands(s: Scale) -> bool { s is .Bands(_) }
+
+/// The lowest and the highest finite number, if there is one.
+pub fn extent(values: Vec<f64>) -> Option<Domain> {
+    let out: Option<Domain> = .None
+    for v in values { out = Domain.with(out, v) }
+    out
+}
+
+/// `d` widened to hold `value`. A value that is not a finite number changes nothing.
+pub fn Domain.with(d: Option<Domain>, value: f64) -> Option<Domain> {
+    if !std.f64.is_finite(value) { return d }
+    if d is .Some(x) { return .Some(Domain { lo: std.f64.min(x.lo, value), hi: std.f64.max(x.hi, value) }) }
+    .Some(Domain { lo: value, hi: value })
+}
+
+/// The domain `t` of the way (0 to 1) from one to the other, for a change that plays over time.
+pub fn Domain.mix(from: Domain, to: Domain, t: f64) -> Domain {
+    Domain { lo: from.lo + (to.lo - from.lo) * t, hi: from.hi + (to.hi - from.hi) * t }
+}
+
+/// Numbers on a stretch of the plot: `lo` at `from`, `hi` at `to`.
+@derive(Copy) pub struct ValueRuler {
+    pub spread: Spread = .Linear
+    pub lo: f64
+    pub hi: f64
+    pub from: f64
+    pub to: f64
+    /// The distance between its ticks, where another scale shares them.
+    pub step: Option<f64> = .None
+    pub zone: f64 = 0.0
+}
+
+/// Spreads `lo` to `hi`, in either order, from `from` to `to`.
+pub fn ValueRuler.linear(lo: f64, hi: f64, from: f64, to: f64) -> ValueRuler {
+    ValueRuler { lo: std.f64.min(lo, hi), hi: std.f64.max(lo, hi), from, to }
+}
+
+/// `v` on the straight line that `spread` makes of the values. `below` is for a log scale of
+/// negative numbers.
+priv fn unfold(spread: Spread, below: bool, v: f64) -> Option<f64> {
+    if !std.f64.is_finite(v) { return .None }
+    match spread {
+        .Linear => .Some(v)
+        .Time => .Some(v)
+        .Sqrt => .Some(if v < 0.0 { -std.f64.sqrt(-v) } else { std.f64.sqrt(v) })
+        .Log => if below {
+            if v < 0.0 { .Some(-std.f64.ln(-v)) } else { .None }
+        } else {
+            if v > 0.0 { .Some(std.f64.ln(v)) } else { .None }
+        }
+    }
+}
+
+priv fn fold(spread: Spread, below: bool, u: f64) -> f64 {
+    match spread {
+        .Linear => u
+        .Time => u
+        .Sqrt => if u < 0.0 { -u * u } else { u * u }
+        .Log => if below { -std.f64.exp(-u) } else { std.f64.exp(u) }
+    }
+}
+
+/// Where `value` is along the axis. A domain of one value puts it in the middle.
+pub fn ValueRuler.at(r: ValueRuler, value: f64) -> Option<f64> {
+    let below = r.hi < 0.0
+    let v = unfold(r.spread, below, value)?
+    let lo = unfold(r.spread, below, r.lo)?
+    let hi = unfold(r.spread, below, r.hi)?
+    let share = if hi == lo { 0.5 } else if std.f64.is_finite(hi - lo) { (v - lo) / (hi - lo) } else { (v / 2.0 - lo / 2.0) / (hi / 2.0 - lo / 2.0) }
+    .Some(r.from + share * (r.to - r.from))
+}
+
+/// The value at a place along the axis.
+pub fn ValueRuler.value(r: ValueRuler, at: f64) -> f64 {
+    let below = r.hi < 0.0
+    let lo = unfold(r.spread, below, r.lo) ?? 0.0
+    let hi = unfold(r.spread, below, r.hi) ?? 0.0
+    if r.to == r.from { return r.lo }
+    fold(r.spread, below, lo + (at - r.from) / (r.to - r.from) * (hi - lo))
+}
+
+/// Bands along a stretch of the plot. `min(from, to)` leads, whatever the order.
+@derive(Copy) pub struct BandRuler {
+    pub count: u64
+    pub start: f64
+    pub length: f64
+    pub inner: f64 = 0.0
+    pub outer: f64 = 0.0
+    pub widest: f64 = std.f64.INFINITY
+    pub group: f64 = 0.0
+    pub reverse: bool = false
+}
+
+/// Lays out `count` bands, or as many as the scale asks for at least.
+pub fn BandRuler.new(count: u64, from: f64, to: f64, s: BandScale) -> BandRuler {
+    BandRuler {
+        count: std.num.max(count, s.count)
+        start: std.f64.min(from, to)
+        length: std.f64.abs(to - from)
+        inner: std.f64.clamp(s.inner, 0.0, 1.0)
+        outer: std.f64.max(s.outer, 0.0)
+        widest: s.max_width ?? std.f64.INFINITY
+        group: std.f64.clamp(s.group, 0.0, 1.0)
+        reverse: s.reverse
+    }
+}
+
+/// `count` bars side by side in a band of `width`, with gaps between them only.
+pub fn BandRuler.side_by_side(count: u64, width: f64, gap: f64) -> BandRuler {
+    BandRuler { count, start: 0.0, length: width, inner: if count > 1 { gap } else { 0.0 } }
+}
+
+/// From the start of one band to the start of the next.
+pub fn BandRuler.step(b: BandRuler) -> f64 {
+    if b.count == 0 { return 0.0 }
+    b.length / std.f64.max(b.count.to_f64() - b.inner + 2.0 * b.outer, 1.0)
+}
+
+priv fn full_width(b: BandRuler) -> f64 { b.step() * (1.0 - b.inner) }
+
+pub fn BandRuler.width(b: BandRuler) -> f64 { std.f64.min(full_width(b), b.widest) }
+
+pub fn BandRuler.at(b: BandRuler, index: u64) -> Option<f64> {
+    if index >= b.count { return .None }
+    let place = if b.reverse { b.count - 1 - index } else { index }
+    let step = b.step()
+    let first = b.start + (b.length - step * (b.count.to_f64() - b.inner)) / 2.0
+    .Some(first + place.to_f64() * step + (full_width(b) - b.width()) / 2.0)
+}
+
+pub fn BandRuler.middle(b: BandRuler, index: u64) -> Option<f64> { .Some(b.at(index)? + b.width() / 2.0) }
+
+/// Where a fraction between two middles is: `0.5` lies between the first two bands.
+pub fn BandRuler.between(b: BandRuler, value: f64) -> Option<f64> {
+    if !std.f64.is_finite(value) { return .None }
+    .Some(b.middle(0)? + value * (if b.reverse { -b.step() } else { b.step() }))
+}
+
+/// A scale laid out along a stretch of the plot.
+@derive(Copy) pub enum Ruler {
+    Rows { count: u64, from: f64, to: f64 }
+    Values(ValueRuler)
+    Bands(BandRuler)
+}
+
+/// Where row `index` of `count` is, from `from` to `to`.
+pub fn row_at(index: u64, count: u64, from: f64, to: f64) -> Option<f64> {
+    if index >= count { return .None }
+    if count == 1 { return .Some((from + to) / 2.0) }
+    .Some(from + index.to_f64() * (to - from) / (count - 1).to_f64())
+}
+
+/// Where a value is: a number of the scale, or for rows and bands an index, whose fractions lie
+/// between two of them.
+pub fn Ruler.at(r: Ruler, value: f64) -> Option<f64> {
+    match r {
+        .Rows { count, from, to } => {
+            if count == 0 || !std.f64.is_finite(value) { return .None }
+            if count == 1 { return row_at(0, 1, from, to) }
+            .Some(from + value * (to - from) / (count - 1).to_f64())
+        }
+        .Values(v) => v.at(value)
+        .Bands(b) => b.between(value)
+    }
+}
+
+/// Whether the scale runs toward smaller places, as every plain y scale does.
+pub fn Ruler.is_backward(r: Ruler) -> bool {
+    match r { .Rows { from, to, .. } => to < from, .Values(v) => v.to < v.from, .Bands(b) => b.reverse }
+}
+
+pub fn Ruler.bands(r: Ruler) -> Option<BandRuler> {
+    if r is .Bands(b) { .Some(b) } else { .None }
+}
+
+/// The names of the bands without repeats, each in its first place.
+pub fn unique(names: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for n in names {
+        if seen.contains(n) { continue }
+        seen.insert(n.clone())
+        out.push(n.clone())
+    }
+    move out
+}
+
+/// Two domains widened to whole steps of the same number.
+@derive(Copy, Eq, Show) pub struct Stepped { pub domain: Domain, pub step: f64 }
+
+/// Fewer lines than this tell little, so choices with at least as many divisions come first.
+priv const MIN_DIVISIONS: i64 = 3
+
+@derive(Copy) priv struct Steps { step: f64, lo: i64, hi: i64 }
+
+/// The round steps that divide `d` into at most `most`, with the whole steps its ends round out to.
+priv fn round_steps(d: Domain, most: i64) -> Vec<Steps> {
+    // Division leaves 0.3 / 0.1 just below 3, which must not add a step.
+    let slack = 0.000000001
+    let out: Vec<Steps> = []
+    let least = (d.hi - d.lo) / most.to_f64()
+    if !(least > 1e-290) { return move out }
+    let base = power10(floor_log10(least))
+    let factors: Vec<f64> = [1.0, 2.0, 5.0]
+    for k in 0i64..4 {
+        for f in factors {
+            let step = base * power10(k) * f
+            let lo = std.f64.floor(d.lo / step + slack).to_i64()
+            let hi = std.f64.ceil(d.hi / step - slack).to_i64()
+            if hi - lo >= 1 && hi - lo <= most { out.push(Steps { step, lo, hi }) }
+        }
+    }
+    move out
+}
+
+/// Whole steps widened to `divisions`: up when they start at zero, down when they end there, else
+/// on both sides.
+priv fn widen(lo: i64, hi: i64, divisions: i64) -> (i64, i64) {
+    let extra = divisions - (hi - lo)
+    if lo == 0 { return (lo, hi + extra) }
+    if hi == 0 { return (lo - extra, hi) }
+    (lo - extra / 2, hi + (extra - extra / 2))
+}
+
+@derive(Copy) priv struct Choice { fill: f64, divisions: i64, a: Stepped, b: Stepped }
+
+/// Lays two domains out in the same number of round steps, at most `most`, so that their ticks fall
+/// on the same lines, and zero with them when both hold it. Prefers three divisions or more, then
+/// the choice that the values fill best, then more divisions. A domain of one value has no steps.
+pub fn align(a: Domain, b: Domain, most: u64) -> Option<(Stepped, Stepped)> {
+    let max = std.num.max(most, 1).to_i64()
+    if !(a.hi > a.lo && b.hi > b.lo) { return .None }
+    if !std.f64.is_finite(a.hi - a.lo) || !std.f64.is_finite(b.hi - b.lo) { return .None }
+    let zero = a.lo <= 0.0 && a.hi >= 0.0 && b.lo <= 0.0 && b.hi >= 0.0
+    let enough = std.num.min(MIN_DIVISIONS, max)
+    let best: Option<Choice> = .None
+    for x in round_steps(a, max) {
+        for y in round_steps(b, max) {
+            let (ka, kb, divisions) = if zero {
+                let below = std.num.max(-x.lo, -y.lo)
+                let above = std.num.max(x.hi, y.hi)
+                ((-below, above), (-below, above), below + above)
+            } else {
+                let n = std.num.max(x.hi - x.lo, y.hi - y.lo)
+                (widen(x.lo, x.hi, n), widen(y.lo, y.hi, n), n)
+            }
+            if divisions <= 0 || divisions > max { continue }
+            let n = divisions.to_f64()
+            let fill = (a.hi - a.lo) / (n * x.step) + (b.hi - b.lo) / (n * y.step)
+            let dense = divisions >= enough
+            let better = if best is .Some(c) {
+                let even = std.f64.abs(fill - c.fill) <= 0.000000001
+                (dense && c.divisions < enough) || (dense == (c.divisions >= enough) && ((fill > c.fill && !even) || (even && divisions > c.divisions)))
+            } else { true }
+            if better {
+                best = .Some(Choice {
+                    fill
+                    divisions
+                    a: Stepped { domain: Domain { lo: ka.0.to_f64() * x.step, hi: ka.1.to_f64() * x.step }, step: x.step }
+                    b: Stepped { domain: Domain { lo: kb.0.to_f64() * y.step, hi: kb.1.to_f64() * y.step }, step: y.step }
+                })
+            }
+        }
+    }
+    let c = best?
+    .Some((c.a, c.b))
+}

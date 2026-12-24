@@ -1,0 +1,316 @@
+/// The text of a paragraph, heading or cell as one string with marks over stretches of it, instead of
+/// the tree a document has: what is drawn, pointed at, selected and searched.
+namespace textview
+
+/// How a stretch of text is marked, as a bit set.
+pub const STRONG: u32 = 1
+pub const EMPHASIS: u32 = 2
+pub const STRUCK: u32 = 4
+pub const UNDERLINED: u32 = 8
+/// `<mark>`; the color is the run's `paper`, or the view's own.
+pub const HIGHLIGHTED: u32 = 16
+pub const RAISED: u32 = 32
+pub const LOWERED: u32 = 64
+pub const SMALL: u32 = 128
+pub const CODE: u32 = 256
+pub const KEY: u32 = 512
+pub const FORMULA: u32 = 1024
+/// What stands for a picture that is not shown.
+pub const PICTURE: u32 = 2048
+/// A reference to a footnote.
+pub const NOTE: u32 = 4096
+/// A node of an extension.
+pub const NODE: u32 = 8192
+
+/// A stretch of a [[Flow]] in one look, from the end of the run before it to `to`.
+@derive(Copy, Eq)
+pub struct Run {
+    pub to: u64 = 0
+    pub marks: u32 = 0
+    /// Its place among the flow's `links` from 1, `0` for none.
+    pub link: u32 = 0
+    /// The document's own color for the text and behind it, clear for none.
+    pub ink: style.Color = style.Color {}
+    pub paper: style.Color = style.Color {}
+    /// Where it starts in the plain text of the block it belongs to, and how much of that it stands for.
+    pub plain: u64 = 0
+    pub plain_len: u64 = 0
+    /// Whether it says the same as the plain text there. A formula does not.
+    pub exact: bool = true
+}
+
+/// Something in a text that can be pressed.
+@derive(Eq)
+pub struct Link {
+    /// Where it goes: a URL, `#anchor` or `#footnote-label`. Empty for a node of an extension.
+    pub url: str = ""
+    pub title: str = ""
+    /// What it says.
+    pub text: str = ""
+    /// The extension's name for a node.
+    pub name: str = ""
+    /// The bytes of the flow it covers.
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+@derive(Eq, Default)
+pub struct Flow {
+    pub text: str = ""
+    pub runs: Vec<Run> = []
+    pub links: Vec<Link> = []
+    /// Its part of the plain text of its block.
+    pub plain: u64 = 0
+    pub plain_to: u64 = 0
+}
+
+/// A picture on lines of its own, with the link around it.
+@derive(Eq)
+pub struct Picture { pub image: markup.Image, pub url: str = "", pub title: str = "" }
+
+/// A paragraph with pictures in it is several of these below each other.
+@derive(Eq)
+pub enum Bit { Text(Flow), Pictures(Vec<Picture>) }
+
+/// The run that holds `byte`, or the last one.
+pub fn Flow.run_at(f: Flow, byte: u64) -> Option<Run> {
+    for r in f.runs { if byte < r.to { return .Some(r) } }
+    if f.runs.is_empty() { .None } else { .Some(f.runs[f.runs.len() - 1]) }
+}
+
+/// The link under `byte`, as its place in `links`.
+pub fn Flow.link_at(f: Flow, byte: u64) -> Option<u64> {
+    if byte >= f.text.len() { return .None }
+    let r = f.run_at(byte)?
+    if r.link == 0 { .None } else { .Some(r.link.to_u64() - 1) }
+}
+
+/// Where `byte` is in the plain text of the block. Inside something that reads otherwise there it is
+/// the start of that, at the end its end.
+pub fn Flow.to_plain(f: Flow, byte: u64) -> u64 {
+    let from: u64 = 0
+    for r in f.runs {
+        if byte < r.to || (byte == r.to && !r.exact && byte > from) {
+            if byte <= from { return r.plain }
+            return if r.exact { r.plain + (byte - from) } else if byte == r.to { r.plain + r.plain_len } else { r.plain }
+        }
+        from = r.to
+    }
+    f.plain_to
+}
+
+/// The bytes that `from..to` of the plain text cover here. What reads otherwise is covered whole.
+pub fn Flow.of_plain(f: Flow, from: u64, to: u64) -> Option<(u64, u64)> {
+    let out: Option<(u64, u64)> = .None
+    let start: u64 = 0
+    for r in f.runs {
+        let a = std.num.max<u64>(from, r.plain)
+        let b = std.num.min<u64>(to, r.plain + r.plain_len)
+        if a < b {
+            let (x, y) = if r.exact { (start + a - r.plain, start + b - r.plain) } else { (start, r.to) }
+            out = if out is .Some(o) { .Some((o.0, y)) } else { .Some((x, y)) }
+        }
+        start = r.to
+    }
+    out
+}
+
+/// Weaves inline content into flows and pictures. `plain` counts along in the plain text.
+fn weave(content: Vec<markup.Inline>, mut plain: u64) -> Vec<Bit> {
+    let w = Weaver { plain, flow: Flow { plain } }
+    w.content(content, Look {})
+    w.finish()
+    plain = w.plain
+    w.bits
+}
+
+/// `weave` for a text that has no room for pictures: they show as what they are called.
+fn weave_flat(content: Vec<markup.Inline>, mut plain: u64) -> Flow {
+    let w = Weaver { plain, flow: Flow { plain }, flat: true }
+    w.content(content, Look {})
+    w.flow.plain_to = w.plain
+    plain = w.plain
+    w.flow
+}
+
+@derive(Copy) priv struct Look { marks: u32 = 0, link: u32 = 0, ink: style.Color = style.Color {}, paper: style.Color = style.Color {} }
+
+priv struct Weaver { bits: Vec<Bit> = [], flow: Flow = Flow {}, plain: u64, flat: bool = false }
+
+priv fn Look.with(l: Look, marks: u32) -> Look { Look { marks: l.marks | marks, ..l } }
+
+/// A picture no higher than a line of text belongs to the text.
+priv fn is_small(image: markup.Image) -> bool {
+    if image.height is .Some(.Points(h)) { return h <= 24.0 }
+    if image.width is .Some(.Points(w)) { return w <= 24.0 }
+    false
+}
+
+priv fn Weaver.content(mut w: Weaver, content: Vec<markup.Inline>, l: Look) {
+    for one in content { w.inline(one, l) }
+}
+
+/// Adds `text`, which stands for `plain_len` bytes of the plain text.
+priv fn Weaver.put(mut w: Weaver, text: str, l: Look, plain_len: u64, exact: bool = true) {
+    let from = w.flow.text.len()
+    w.flow.text.push(text)
+    let run = Run { to: w.flow.text.len(), marks: l.marks, link: l.link, ink: l.ink, paper: l.paper, plain: w.plain, plain_len, exact }
+    w.plain += plain_len
+    if w.flow.text.len() == from { return }
+    let n = w.flow.runs.len()
+    if n > 0 {
+        let last = w.flow.runs[n - 1]
+        let same = last.marks == run.marks && last.link == run.link && last.ink == run.ink && last.paper == run.paper
+        if same && last.exact && exact && last.plain + last.plain_len == run.plain {
+            w.flow.runs[n - 1].to = run.to
+            w.flow.runs[n - 1].plain_len += plain_len
+            return
+        }
+    }
+    w.flow.runs.push(run)
+}
+
+priv fn Weaver.inline(mut w: Weaver, one: markup.Inline, l: Look) {
+    match one {
+        .Text { text } => w.put(text, l, text.len())
+        .Strong { content } => w.content(content, l.with(STRONG))
+        .Emphasis { content } => w.content(content, l.with(EMPHASIS))
+        .Strikethrough { content } => w.content(content, l.with(STRUCK))
+        .Underline { content } => w.content(content, l.with(UNDERLINED))
+        .Highlight { content, color } => {
+            let m = l.with(HIGHLIGHTED)
+            if color is .Some(c) && css.color(c) is .Some(paper) { m.paper = paper }
+            w.content(content, m)
+        }
+        .SearchMatch { content, .. } => w.content(content, l)
+        .TextStyle { content, color } => {
+            let m = l
+            if color is .Some(c) && css.color(c) is .Some(ink) { m.ink = ink }
+            w.content(content, m)
+        }
+        .Superscript { content } => w.script(content, l, true)
+        .Subscript { content } => w.script(content, l, false)
+        .Small { content } => w.content(content, l.with(SMALL))
+        .Code { code } => w.put(code, l.with(CODE), code.len())
+        .Keyboard { text } => w.put(text, l.with(KEY), text.len())
+        .Link { url, title, content } => {
+            let m = w.link(l, Link { url: url.clone(), title: if title is .Some(t) { t.clone() } else { "" }, text: markup.inline_text(content) })
+            w.content(content, m)
+            w.close_link(m)
+        }
+        .Image { image } => w.picture(image, l)
+        .Math { tex } => w.put(tex_text(tex), l.with(FORMULA), tex.len(), false)
+        .Break => w.put("\n", l, 1)
+        .FootnoteReference { label, index } => {
+            let shown = small_text("$index", true) ?? "[$index]"
+            let m = w.link(l.with(NOTE), Link { url: "#footnote-$label", text: "[$index]" })
+            w.put(shown, m, "[$index]".len(), false)
+            w.close_link(m)
+        }
+        .Custom { node } => {
+            let m = w.link(l.with(NODE), Link { name: node.name.clone(), text: one.plain_text() })
+            if node.content.len() > 0 { w.content(node.content, m) }
+            else {
+                let text = one.plain_text()
+                w.put(text, m, text.len())
+            }
+            w.close_link(m)
+        }
+    }
+}
+
+/// Unicode's own small characters stand higher or lower on every platform, so they come first.
+priv fn Weaver.script(mut w: Weaver, content: Vec<markup.Inline>, l: Look, raised: bool) {
+    let text = markup.inline_text(content)
+    if small_text(text, raised) is .Some(small) { w.put(small, l, text.len(), false) }
+    else { w.content(content, l.with(if raised { RAISED } else { LOWERED })) }
+}
+
+/// Opens a link. One inside another belongs to the one around it.
+priv fn Weaver.link(mut w: Weaver, l: Look, move link: Link) -> Look {
+    if l.link != 0 { return l }
+    link.from = w.flow.text.len()
+    link.to = link.from
+    w.flow.links.push(move link)
+    Look { link: w.flow.links.len().to_u32(), ..l }
+}
+
+priv fn Weaver.close_link(mut w: Weaver, l: Look) {
+    let i = l.link.to_u64()
+    if i > 0 && i <= w.flow.links.len() { w.flow.links[i - 1].to = w.flow.text.len() }
+}
+
+priv fn Weaver.picture(mut w: Weaver, image: markup.Image, l: Look) {
+    if w.flat || is_small(image) {
+        w.put(image.alt, l.with(PICTURE), image.alt.len())
+        return
+    }
+    let picture = Picture { image: image.clone() }
+    let around: Vec<Link> = []
+    if l.link != 0 {
+        let link = w.flow.links[l.link.to_u64() - 1].clone()
+        picture.url = link.url.clone()
+        picture.title = link.title.clone()
+        around.push(move link)
+    }
+    let blank = w.flow.text.trim().is_empty()
+    w.close_flow()
+    w.plain += image.alt.len()
+    w.flow = Flow { plain: w.plain }
+    // The link goes on after its picture, with the same number.
+    if around.len() > 0 {
+        for i in 1..l.link.to_u64() { w.flow.links.push(Link {}) }
+        around[0].from = 0
+        around[0].to = 0
+        w.flow.links.append_move(move around)
+    }
+    let n = w.bits.len()
+    if blank && n > 0 {
+        let last = std.mem.replace(mut w.bits[n - 1], .Pictures([]))
+        match move last {
+            .Pictures(p) => { let more = move p; more.push(move picture); w.bits[n - 1] = .Pictures(move more); return }
+            other => w.bits[n - 1] = move other
+        }
+    }
+    w.bits.push(.Pictures([move picture]))
+}
+
+/// Ends the text so far, without the spaces beside a picture.
+priv fn Weaver.close_flow(mut w: Weaver) {
+    let f = std.mem.replace(mut w.flow, Flow { plain: w.plain })
+    if f.text.trim().is_empty() { return }
+    f.plain_to = w.plain
+    w.bits.push(.Text(cut_ends(move f)))
+}
+
+priv fn Weaver.finish(mut w: Weaver) {
+    if w.bits.is_empty() {
+        let f = std.mem.replace(mut w.flow, Flow {})
+        f.plain_to = w.plain
+        w.bits.push(.Text(move f))
+    } else { w.close_flow() }
+}
+
+/// Drops the spaces at both ends of a text.
+priv fn cut_ends(move f: Flow) -> Flow {
+    let lead = f.text.len() - f.text.trim_start().len()
+    let end = f.text.trim_end().len()
+    if lead == 0 && end == f.text.len() { return move f }
+    let runs: Vec<Run> = []
+    let from: u64 = 0
+    for r in f.runs {
+        let a = std.num.max<u64>(from, lead)
+        let b = std.num.min<u64>(r.to, end)
+        if a < b {
+            let kept = r
+            if r.exact { kept.plain += a - from; kept.plain_len = b - a }
+            kept.to = b - lead
+            runs.push(kept)
+        }
+        from = r.to
+    }
+    let links: Vec<Link> = []
+    for l in f.links { links.push(Link { from: std.num.clamp<u64>(l.from, lead, end) - lead, to: std.num.clamp<u64>(l.to, lead, end) - lead, ..l.clone() }) }
+    let text: view str = f.text[lead..end]
+    Flow { text: text.to_owned(), runs: move runs, links: move links, plain: f.plain, plain_to: f.plain_to }
+}

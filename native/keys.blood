@@ -107,6 +107,8 @@ priv fn key_time(m: Memory) -> u64 { m.env.now.max(0.0).to_u64() }
 pub fn Env.key_os(e: Env) -> keymap.Os {
     match e.os { .Linux | .Terminal => .Linux, .MacOs => .MacOs, .Windows => .Windows, .Ios => .Ios, .Android => .Android, .Web => .Web }
 }
+
+/// Whether shortcuts go by a Mac's keys: `cmd` where others have `ctrl`.
 pub fn Env.apple_keys(e: Env) -> bool { e.key_os().apple_keys(e.apple) }
 
 /// The key as the `keymap` package reads it.
@@ -189,7 +191,7 @@ priv fn note_mistake<Msg>(mut v: View<Msg>, move mistake: str) {
 }
 
 /// Ends a draw: without `use_keys` in it there are no tables any more.
-priv fn end_keys<Msg>(mut v: View<Msg>) {
+fn end_keys<Msg>(mut v: View<Msg>) {
     if !v.mem.keys.now.used && v.mem.keys.map.is_some() {
         v.mem.keys.map = .None
         forget_chord(mut v.mem.keys)
@@ -298,7 +300,7 @@ pub fn View.on_shortcut<Msg>(mut v: View<Msg>, keys: str, move msg: Msg, options
     note_mistake(mut v, move mistake)
     let .Some(stroke) = read else { return }
     let id = v.here()
-    let .Some(k) = v.key_at(id) else { return }
+    let .Some(k) = v.key_for(id) else { return }
     if k.as_event(env).keystroke() != .Some(stroke) { return }
     if v.plan.typing && !(when == .Always || when == .Auto && !stroke.edits_text()) { return }
     if k.repeat && !repeat {
@@ -370,7 +372,7 @@ priv fn hears<Msg>(v: View<Msg>, place: u64) -> bool {
 @derive(Copy, Eq) priv enum Taker { Nobody, Node, Shortcut }
 
 /// Sends what answers the key or the action. Call it when everything is declared.
-priv fn settle<Msg: Storable>(mut v: View<Msg>) -> Taker {
+fn decide<Msg: Storable>(mut v: View<Msg>) -> Taker {
     let keyed = std.mem.replace(mut v.keyed, .None)
     let acted = std.mem.replace(mut v.acted, .None)
     if v.ran { return .Shortcut }
@@ -390,63 +392,50 @@ priv fn settle<Msg: Storable>(mut v: View<Msg>) -> Taker {
 
 @derive(Copy) priv struct Reply<Msg> { place: u64, msg: Msg }
 
-/// The nodes that what happens to the node `id` passes, innermost first. What happens while nothing has
-/// the focus belongs to the page as a whole.
-priv fn way_from(s: Scene, id: u64) -> Vec<u64> {
-    let path: Vec<u64> = []
-    if id == ROOT {
-        for n in s.nodes { if n.owner == ROOT { path.push(n.id) } }
-        path.push(ROOT)
-        return move path
-    }
-    let at = s.find(id)
-    while at is .Some(i) {
-        path.push(s.nodes[i].id)
-        at = if s.nodes[i].owner == 0 { .None } else { s.find(s.nodes[i].owner) }
-    }
-    move path
-}
-
-/// Adds the other nodes that do actions, those further out first.
-priv fn add_others(s: Scene, mut path: Vec<u64>) {
+/// Adds the other nodes inside `nodes[within]` that do actions, those further out first.
+fn Scene.add_others(s: Scene, mut path: Vec<u64>, within: u64) {
     if s.mem.keys.now.handlers.is_empty() { return }
     let doers: Set<u64> = Set.new()
     for h in s.mem.keys.now.handlers { let _ = doers.insert(h.id) }
     for id in path { let _ = doers.remove(id) }
     if doers.is_empty() { return }
-    for n in s.nodes { if doers.contains(n.id) { path.push(n.id) } }
+    for i in within..s.nodes.len() {
+        let id = s.nodes[i].id
+        if doers.contains(id) && (within == 0 || s.is_inside(id, s.nodes[within].id)) { path.push(id) }
+    }
 }
 
 /// The nodes that a key passes which goes to the node `id`, and how many of them hear it. While nothing
-/// has the focus, no container is nearer than another, so all of them may do its action.
-priv fn key_way(s: Scene, id: u64) -> (Vec<u64>, u64) {
-    let path = way_from(s, id)
+/// has the focus, no container is nearer than another, so all of them may do its action, but nothing
+/// behind a modal overlay.
+fn Scene.key_way(s: Scene, id: u64) -> (Vec<u64>, u64) {
+    let path = s.way_from(id)
     let near = path.len()
-    if id == ROOT { add_others(s, mut path) }
+    if id == ROOT { s.add_others(mut path, s.scope()) }
     (move path, near)
 }
 
 /// The nodes that an action passes which no key began, and how many of them are around the focus: from
 /// that outwards, and while it is in a popup from where it was before, too. Then all others, since who
 /// presses a button of a toolbar means what the button is for.
-priv fn action_way(s: Scene) -> (Vec<u64>, u64) {
-    let path = way_from(s, s.mem.focused() ?? ROOT)
+fn Scene.action_way(s: Scene) -> (Vec<u64>, u64) {
+    let path = s.way_from(s.mem.focused() ?? ROOT)
     let i = s.holders.len()
     while i > 0 {
         i -= 1
         let h = s.holders[i]
         if h.before == 0 || !path.contains(h.overlay) { continue }
-        for id in way_from(s, h.before) { if !path.contains(id) { path.push(id) } }
+        for id in s.way_from(h.before) { if !path.contains(id) { path.push(id) } }
     }
     let near = path.len()
-    add_others(s, mut path)
+    s.add_others(mut path, 0)
     (move path, near)
 }
 
 /// Tells the next draw where the focus is.
-priv fn note_way(mut s: Scene) {
+fn Scene.note_way(mut s: Scene) {
     if s.mem.keys.now.handlers.is_empty() && s.mem.keys.map.is_none() { return }
-    let (path, near) = action_way(s)
+    let (path, near) = s.action_way()
     s.mem.keys.path = move path
     s.mem.keys.near = near
 }
@@ -461,7 +450,8 @@ priv struct Ahead {
     key: Key = Key { key: "" }
 }
 
-priv fn look_ahead(s: Scene, event: Event, path: Vec<u64>, near: u64) -> Ahead {
+/// What the keys that are bound make of `event` on its `path`, before anything hears it.
+fn Scene.look_ahead(s: Scene, event: Event, path: Vec<u64>, near: u64) -> Ahead {
     let nothing = Ahead {}
     let .Some(map) = s.mem.keys.map else { return move nothing }
     let k = match event.input {
@@ -470,7 +460,7 @@ priv fn look_ahead(s: Scene, event: Event, path: Vec<u64>, near: u64) -> Ahead {
         _ => return move nothing
     }
     let e = k.as_event(s.mem.env)
-    let (focus, secret) = key_focus(s, event.id)
+    let (focus, secret) = s.key_focus(event.id)
     if secret && keymap.secure_field_keeps(e, map.apple) { return move nothing }
     let .Some(stroke) = e.keystroke() else { return move nothing }
     let (chain, places) = chain_on(s.mem.keys.now, path, near)
@@ -508,7 +498,7 @@ priv fn reach_of(map: keymap.Keymap, strokes: Vec<keymap.Keystroke>, longer: boo
 }
 
 /// What has the focus, as far as keys go, and whether it is a password.
-priv fn key_focus(s: Scene, id: u64) -> (keymap.KeyFocus, bool) {
+fn Scene.key_focus(s: Scene, id: u64) -> (keymap.KeyFocus, bool) {
     let focus = keymap.KeyFocus { by_pointer: !s.mem.state(id).focus_visible }
     let .Some(i) = s.find(id) else { return (focus, false) }
     if s.nodes[i].content is .Field(f) {
@@ -516,12 +506,17 @@ priv fn key_focus(s: Scene, id: u64) -> (keymap.KeyFocus, bool) {
         focus.multiline = f.multiline
         return (focus, f.purpose == .Password)
     }
+    if s.nodes[i].wants & WANTS_TEXT != 0 {
+        focus.editing = true
+        focus.multiline = true
+        return (focus, false)
+    }
     focus.control = s.nodes[i].content is .Control(_) || s.nodes[i].wants & WANTS_PRESS != 0
     (focus, false)
 }
 
 /// Takes over what `look_ahead` found, when the key has gone its way.
-priv fn after_key(mut s: Scene, move ahead: Ahead, taker: Taker, id: u64) {
+fn Scene.after_key(mut s: Scene, move ahead: Ahead, taker: Taker, id: u64) {
     let Ahead { plan, pending, key, .. } = move ahead
     let .Some(p) = move pending else { return }
     if taker == .Node {
@@ -537,61 +532,53 @@ priv fn after_key(mut s: Scene, move ahead: Ahead, taker: Taker, id: u64) {
 }
 
 /// One draw for an event or an action. The app hears what comes of it, but nothing is shown yet.
-priv fn pass_through<S, Msg: Storable>(
-    mut s: Scene, move event: Option<Event>, path: Vec<u64>, move plan: Plan, mut state: S,
+fn Scene.pass_through<S, Msg: Storable>(
+    mut s: Scene, move event: Option<Event>, move path: Vec<u64>, move plan: Plan, mut state: S,
     draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (), mut cx: Cx<Msg>,
 ) -> Taker {
-    let v = View.new<Msg>(std.mem.replace(mut s.mem, Memory.new()), move event, path.clone())
-    v.plan = move plan
-    draw(state, mut v)
-    let taker = settle(mut v)
-    let (_, mem, sent) = View.finish(move v)
-    s.mem = move mem
+    let Drawn { sent, taker, .. } = s.hear(move event, move path, move plan, state, draw)
     for msg in move sent { on(mut state, move msg, mut cx) }
     taker
 }
 
 /// Works off keys that were held back, now that it is clear what they are.
-priv fn let_go<S, Msg: Storable>(
+fn Scene.let_go<S, Msg: Storable>(
     mut s: Scene, steps: Vec<keymap.KeyStep>, id: u64, mut state: S,
     draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (), mut cx: Cx<Msg>,
 ) {
     if steps.is_empty() { return }
-    let (path, near) = key_way(s, id)
-    let typing = key_focus(s, id).0.editing
+    let (path, near) = s.key_way(id)
+    let typing = s.key_focus(id).0.editing
     let held = std.mem.take(mut s.mem.keys.held)
     let at: u64 = 0
     for step in steps {
         let from = at
         at = std.num.min(at + (match step { .Run { chord, .. } => chord.strokes.len(), .Pass { .. } => 1, .Hold => 0 }), held.len())
         if step is .Run { action, .. } && does(s.mem.keys.now, path, action.name) {
-            let _ = pass_through(mut s, .None, path, Plan { run: .Some(action.clone()) }, mut state, draw, on, mut cx)
+            let _ = s.pass_through(.None, path.clone(), Plan { run: .Some(action.clone()) }, mut state, draw, on, mut cx)
             continue
         }
         for i in from..at {
             // What is further in heard it when it was pressed.
             let h = held[i].clone()
-            if h.from < near { let _ = pass_through(mut s, .Some(Event { id, input: .Key(h.key.clone()) }), path, Plan { from: h.from, near, typing }, mut state, draw, on, mut cx) }
+            if h.from < near { let _ = s.pass_through(.Some(Event { id, input: .Key(h.key.clone()) }), path.clone(), Plan { from: h.from, near, typing }, mut state, draw, on, mut cx) }
         }
     }
     // The rest still waits.
     s.mem.keys.held = [held[i].clone() for i in at..held.len()]
 }
 
-/// Actions that lead to more actions without end are cut off after this many rounds.
-priv const ROUNDS: u64 = 8
-
 /// Runs the actions that components and the app asked for.
-priv fn run_queued<S, Msg: Storable>(
+fn Scene.run_queued<S, Msg: Storable>(
     mut s: Scene, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (), mut cx: Cx<Msg>,
 ) {
     for _round in 0..ROUNDS {
         let next = std.mem.take(mut s.mem.keys.queue)
         next.append_move(std.mem.take(mut cx.actions))
         if next.is_empty() { return }
-        let (path, _) = action_way(s)
+        let (path, _) = s.action_way()
         for action in move next {
-            if does(s.mem.keys.now, path, action.name) { let _ = pass_through(mut s, .None, path, Plan { run: .Some(move action) }, mut state, draw, on, mut cx) }
+            if does(s.mem.keys.now, path, action.name) { let _ = s.pass_through(.None, path.clone(), Plan { run: .Some(move action) }, mut state, draw, on, mut cx) }
         }
     }
     s.mem.keys.queue.clear()
@@ -599,7 +586,7 @@ priv fn run_queued<S, Msg: Storable>(
 }
 
 /// When keys that began a chord have waited long enough, or `.None` if none do.
-priv fn keys_wait(s: Scene) -> Option<f64> {
+pub fn Scene.keys_wait(s: Scene) -> Option<f64> {
     if s.mem.keys.pending.waiting() { .Some(s.mem.keys.pending.deadline_ms.to_f64()) } else { .None }
 }
 
@@ -609,22 +596,22 @@ pub fn Scene.expire_keys<S, Msg: Storable>(
 ) -> Update needs { Gauge } {
     let cx = Cx.new<Msg>(s.mem.env)
     let id = s.mem.keys.held_at
-    let path = way_from(s, id)
+    let path = s.way_from(id)
     let (chain, _) = chain_on(s.mem.keys.now, path, path.len())
-    let (focus, _) = key_focus(s, id)
+    let (focus, _) = s.key_focus(id)
     let steps: Vec<keymap.KeyStep> = []
     let now = key_time(s.mem)
     if s.mem.keys.map is .Some(map) { steps = map.expire(mut s.mem.keys.pending, chain, focus, now) }
-    let_go(mut s, steps, id, mut state, draw, on, mut cx)
+    s.let_go(steps, id, mut state, draw, on, mut cx)
     if !s.mem.keys.pending.waiting() { s.mem.keys.held.clear() }
-    deliver_with(mut s, move cx, [], mut state, draw, on, mut later)
+    s.deliver_with(move cx, [], mut state, draw, on, mut later)
 }
 
 /// The node with the focus, if it is in the overlay `id` and wants Escape before that closes.
-priv fn escape_taker(s: Scene, id: u64) -> Option<u64> {
+fn Scene.escape_taker(s: Scene, id: u64) -> Option<u64> {
     let .Some(at) = s.mem.focused() else { return .None }
     let wanted = false
-    for on in way_from(s, at) {
+    for on in s.way_from(at) {
         if on == id { return if wanted { .Some(at) } else { .None } }
         if s.find(on) is .Some(i) && s.nodes[i].wants & WANTS_ESCAPE != 0 { wanted = true }
     }

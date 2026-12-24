@@ -1,5 +1,5 @@
 // Ported from nsh crates/nsh-base/src/rich_editor/state/selection.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
-/// Selections: a range of text, a node, the whole document, or a gap between blocks.
+/// Selections: a range of text, a node, the whole document, a gap between blocks, or cells of a table.
 namespace richtext
 
 /// Which side of its position a caret is drawn at where the two sides are apart, as where a line
@@ -32,6 +32,10 @@ pub fn Direction.opposite(d: Direction) -> Direction { if d == .Forward { .Backw
     All { size: u64 }
     /// A cursor between two blocks, where no text can be typed without a new textblock.
     Gap { pos: u64 }
+    /// The cells of a table in the rectangle between two of them, which start at `anchor` and `head`.
+    /// `Selection.cells` makes one. `from` and `to` are the ends of what is in the second cell, which
+    /// count as the ends of the selection.
+    Cells { anchor: u64, head: u64, from: u64, to: u64, reach: CellReach }
 }
 
 /// Text from `anchor` to `head`.
@@ -52,12 +56,12 @@ pub fn Selection.all(doc: Node) -> Selection { .All { size: doc.content.size } }
 
 /// The end that stays when it is extended.
 pub fn Selection.anchor(s: Selection) -> u64 {
-    match s { .Text { anchor, .. } => anchor, .Node { from, .. } => from, .All { .. } => 0, .Gap { pos } => pos }
+    match s { .Text { anchor, .. } => anchor, .Node { from, .. } | .Cells { from, .. } => from, .All { .. } => 0, .Gap { pos } => pos }
 }
 
 /// The end that moves when it is extended.
 pub fn Selection.head(s: Selection) -> u64 {
-    match s { .Text { head, .. } => head, .Node { to, .. } => to, .All { size } => size, .Gap { pos } => pos }
+    match s { .Text { head, .. } => head, .Node { to, .. } | .Cells { to, .. } => to, .All { size } => size, .Gap { pos } => pos }
 }
 
 pub fn Selection.from(s: Selection) -> u64 { std.num.min<u64>(s.anchor(), s.head()) }
@@ -76,16 +80,27 @@ pub fn Selection.with_affinity(s: Selection, side: Affinity) -> Selection {
     if s is .Text { anchor, head, .. } { .Text { anchor, head, affinity: side } } else { s }
 }
 
-/// Whether it is drawn as a selection. A gap is drawn as a caret of its own.
-pub fn Selection.is_visible(s: Selection) -> bool { !(s is .Gap { .. }) }
+/// The parts of the document that are selected: one, or the content of each selected cell, that of
+/// the head first.
+pub fn Selection.ranges(s: Selection, doc: Node) -> Vec<Range> {
+    let first = Range { from: s.from(), to: s.to() }
+    if s is .Cells { .. } { return cell_ranges(doc, s, first) }
+    [first]
+}
+
+/// Whether it is drawn as a selection of text. A gap is drawn as a caret of its own, and cells as
+/// marked cells.
+pub fn Selection.is_visible(s: Selection) -> bool { !(s is .Gap { .. } || s is .Cells { .. }) }
 
 /// The selected node, when it is one.
 pub fn Selection.selected_node(s: Selection, doc: Node) -> Option<view Node> from { doc } {
     if s is .Node { from, .. } { doc.node_at(from) } else { .None }
 }
 
-/// What is selected as a slice, with the nodes around it.
+/// What is selected as a slice, with the nodes around it. Cells come as rows, or as the table when all
+/// of it is selected; see [[richtext.cells_content]].
 pub fn Selection.content(s: Selection, doc: Node) -> Slice {
+    if s is .Cells { .. } { return cells_content(doc, s) }
     if s is .Gap { .. } { return Slice.empty() }
     doc.slice(s.from(), s.to(), true) ?? Slice.empty()
 }
@@ -100,6 +115,9 @@ pub fn Selection.check(s: Selection, doc: Node) fails { Error } {
         }
         .All { size: said } => {
             if said != size { fail state_error("The selection of all is of another document") }
+        }
+        .Cells { anchor, head, .. } => {
+            if Selection.cells(doc, anchor, head) != .Some(s) { fail state_error("There are no cells to select from $anchor to $head") }
         }
         _ => {}
     }
@@ -127,6 +145,7 @@ pub fn Selection.map<M: Mappable>(s: Selection, doc: Node, schema: Schema, over:
         }
         .All { .. } => Selection.all(doc),
         .Gap { pos } => gap_or_near(doc, schema, over.map_result(pos, .After).pos),
+        .Cells { anchor, head, reach, .. } => map_cells(doc, over.map_result(anchor, .After).pos, over.map_result(head, .After).pos, reach),
     }
 }
 
@@ -302,6 +321,7 @@ pub fn find_gap(doc: Node, schema: Schema, pos: u64, direction: Direction, must_
     Node { pos: u64 }
     All
     Gap { pos: u64 }
+    Cells { anchor: u64, head: u64 }
 }
 
 pub fn Selection.bookmark(s: Selection) -> Bookmark {
@@ -310,6 +330,7 @@ pub fn Selection.bookmark(s: Selection) -> Bookmark {
         .Node { from, .. } => .Node { pos: from },
         .All { .. } => .All,
         .Gap { pos } => .Gap { pos },
+        .Cells { anchor, head, .. } => .Cells { anchor, head },
     }
 }
 
@@ -323,6 +344,7 @@ pub fn Bookmark.map<M: Mappable>(b: Bookmark, over: M) -> Bookmark {
         }
         .All => .All,
         .Gap { pos } => .Gap { pos: over.map_result(pos, .After).pos },
+        .Cells { anchor, head } => .Cells { anchor: over.map_result(anchor, .After).pos, head: over.map_result(head, .After).pos },
     }
 }
 
@@ -333,6 +355,7 @@ pub fn Bookmark.resolve(b: Bookmark, doc: Node, schema: Schema) -> Selection {
         .Node { pos } => node_or_near(doc, pos),
         .All => Selection.all(doc),
         .Gap { pos } => gap_or_near(doc, schema, pos),
+        .Cells { anchor, head } => Selection.cells(doc, anchor, head) ?? Selection.near(doc, head),
     }
 }
 
@@ -356,6 +379,11 @@ pub fn Selection.to_json(s: Selection) -> std.json.Value {
             put_member(mut o, "type", .Str("gapcursor"))
             put_pos(mut o, "pos", pos)
         }
+        .Cells { anchor, head, .. } => {
+            put_member(mut o, "type", .Str("cell"))
+            put_pos(mut o, "anchor", anchor)
+            put_pos(mut o, "head", head)
+        }
     }
     o.finish()
 }
@@ -374,6 +402,11 @@ pub fn Selection.from_json(doc: Node, json: std.json.Value) -> Selection fails {
         }
         "all" => Selection.all(doc),
         "gapcursor" => .Gap { pos: pos_member(json, "pos")? },
+        "cell" => {
+            let anchor = pos_member(json, "anchor")?
+            let head = pos_member(json, "head")?
+            Selection.cells(doc, anchor, head) ?? fail json_error("There are no cells to select from $anchor to $head")
+        }
         other => fail json_error("There is no selection type $other"),
     }
     s.check(doc)?

@@ -198,12 +198,14 @@ static void change(void) {
     case 16: u8(BN_OP_ACCESS); u64(id); access_of(); break;
     case 17: u8(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
-        switch (roll(5)) {
+        switch (roll(7)) {
         case 0: u8(BN_OP_FOCUS); u64(id); break;
         case 1: u8(BN_OP_BLUR); break;
         case 2: u8(BN_OP_REVEAL); u64(id); break;
         case 3: u8(BN_OP_SCROLL_TO); u64(id); f32(number()); f32(number()); u8((uint8_t)roll(2)); break;
         case 4: u8(BN_OP_SELECT); u64(id); u64(roll(9)); u64(one_in(4) ? G_MAXUINT64 : roll(9)); break;
+        case 5: u8(BN_OP_PASTE); u64(id); break;
+        case 6: u8(BN_OP_TYPE_AT); u64(id); for (int i = 0; i < 4; i++) f32(number()); break;
         }
         break;
     default:
@@ -587,6 +589,7 @@ static const char *heard(const char *last) {
         else if (g.kind == BN_EV_FOCUS) w = g_strdup(!g.a ? "blur" : g.b ? "ring" : "focus");
         else if (g.kind == BN_EV_KEY && g.a) w = g_strdup_printf("key %s%s", g.mods & BN_CTRL ? "ctrl-" : g.mods & BN_SHIFT ? "shift-" : "", g.text);
         else if (g.kind == BN_EV_TEXT) w = g_strdup_printf("text %s", g.text);
+        else if (g.kind == BN_EV_KEY_TEXT) w = g_strdup_printf("typed %s", g.text);
         else if (g.kind == BN_EV_WHEEL) w = g_strdup_printf("wheel %g", g.b);
         else if (g.kind == BN_EV_CONTEXT) w = g_strdup_printf("context %g %g", g.a, g.b);
         else if (g.kind == BN_EV_SCROLL && last && strstr(last, "scroll")) w = g_strdup("scroll");
@@ -738,6 +741,14 @@ static void keyboard(void) {
     type(GDK_KEY_End, 0); type(GDK_KEY_Page_Down, 0); type(GDK_KEY_Home, 0);
     expect("4 key End, 4 key PageDown, 4 key Home", "so do those that a button has no use for");
     check(scrolled(2, TRUE) == 0, "and GTK does not scroll by itself");
+    begin(); wants(1, BN_WANTS_FOCUS | BN_FOCUSABLE | BN_WANTS_TEXT); u8(BN_OP_FOCUS); u64(1); end();
+    drain(20);
+    type(GDK_KEY_h, 0); type(GDK_KEY_Left, 0); type(GDK_KEY_H, GDK_KEY_Shift_L);
+    expect("1 typed h, 1 key ArrowLeft, 1 key shift-Shift, 1 typed H", "a view that text is typed into gets text, and as keys only what is none");
+    begin(); wants(1, BN_WANTS_FOCUS | BN_FOCUSABLE); end();
+    drain(20);
+    type(GDK_KEY_h, 0);
+    expect("1 key h", "until it wants none any more");
     begin(); remove_it(1); remove_it(2); end();
 }
 
@@ -784,12 +795,52 @@ static void wheel(void) {
     drain(0);
 }
 
+/* A user who presses, turns and types while the views under the pointer come and go. */
+static void rough_hands(uint32_t seeds) {
+    static const guint keys[] = {GDK_KEY_Tab, GDK_KEY_Return, GDK_KEY_space, GDK_KEY_a, GDK_KEY_Escape, GDK_KEY_Down, GDK_KEY_End, GDK_KEY_Page_Up, GDK_KEY_BackSpace, GDK_KEY_F10, GDK_KEY_Menu, GDK_KEY_v};
+    static const guint with[] = {0, 0, 0, GDK_KEY_Shift_L, GDK_KEY_Control_L};
+    static struct { guint64 born; gboolean down; } hands[NODES];
+    int stray = 0, events = 0, drags = 0;
+    for (uint32_t s = 0; s < seeds; s++) {
+        g_rand_set_seed(dice, 20000 + s);
+        begin(); u8(BN_OP_RESIZE); f32(500); f32(400); end();
+        for (int i = 0; i < 40; i++) {
+            begin();
+            for (uint32_t n = roll(i ? 12 : 60); n; n--) change();
+            end();
+            for (uint32_t n = roll(5); n; n--) {
+                uint32_t what = roll(10);
+                if (what < 4) { x_move(screen, -1, (int)roll(500), (int)roll(400), 0); XSync(screen, False); }
+                else if (what < 8) button(1 + roll(what < 6 ? 1 : 7), what % 2 == 0);
+                else type(keys[roll(G_N_ELEMENTS(keys))], with[roll(G_N_ELEMENTS(with))]);
+            }
+            for (Got g = next(one_in(3) ? 10 : 0); g.kind; g = next(0)) {
+                events++;
+                BnView *v = g.kind == BN_EV_POINTER && g.id < NODES ? bn_find(g.id) : NULL;
+                if (!v) continue;
+                uint32_t phase = g.code & 0xff;
+                if (hands[g.id].born != v->born) hands[g.id].down = FALSE;
+                hands[g.id].born = v->born;
+                if (phase > 0 && phase < 4 && !hands[g.id].down) stray++;
+                hands[g.id].down = phase < 2;
+                drags += phase == 0;
+            }
+        }
+        for (unsigned n = 1; n < 8; n++) button(n, FALSE);
+        begin(); for (uint64_t id = 0; id < NODES; id++) { u8(BN_OP_REMOVE); u64(id); } end();
+        drain(5);
+    }
+    if (stray || drags < (int)seeds) fprintf(stderr, "      %d events, %d drags, %d without a start\n", events, drags, stray);
+    check(!stray && drags >= (int)seeds && bn_probe_dump(NULL, 0) == 0, "a user at work while views come and go hears of no drag without its start");
+}
+
 static void input(void) {
     if (!has_input()) { check(FALSE, "libXtst.so.6 and an X server are needed for a real mouse and keyboard"); return; }
     pointer();
     finger();
     keyboard();
     wheel();
+    rough_hands(30);
 }
 
 /* ---- what is on the screen ---- */

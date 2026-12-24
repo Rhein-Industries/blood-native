@@ -1,0 +1,129 @@
+// Ported from nsh crates/nsh-base/src/editor/highlight.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// nsh keeps every line's tokens and works on another thread. Here only the state at the start of each line
+// is kept, and the lines that show are read again from it, which takes a few microseconds a line.
+/// The colors of code as it is edited. An edit reads on only until a line ends as it did before.
+namespace code
+
+/// How far above the lines that show reading starts, when it did not get there from the start yet.
+priv const GUESS_FROM: u64 = 60
+
+/// What a language is read with, as it is at the start of a line.
+@derive(Copy, Eq) priv enum Reader {
+    /// One of the languages that `syntax` knows.
+    Known(syntax.Lexer)
+    /// Any other: comments, strings, numbers and the language's words.
+    Words(Inside)
+}
+
+/// The states at the starts of a text's lines.
+pub struct Colors {
+    priv language: editing.Language
+    priv words: str = ""
+    priv start: Reader
+    /// The state each line starts in, for the lines read so far.
+    priv states: Vec<Reader> = []
+    /// So many of them are right.
+    priv ready: u64 = 0
+    /// Those from here to `old_end` are right as soon as reading comes to one of them in the same state:
+    /// an edit left them.
+    priv old_from: u64 = 0
+    priv old_end: u64 = 0
+}
+
+/// Reads code of `language`, as `editing.language` gives it.
+pub fn Colors.new(move language: editing.Language) -> Colors {
+    let known = syntax.lang_from_name(language.syntax) != .Plain
+    let start: Reader = if known { .Known(syntax.start(language.syntax)) } else { .Words(.Code) }
+    let words = words_of(language.syntax)
+    Colors { language: move language, words, start, states: [start], ready: 1 }
+}
+
+pub fn Colors.is_plain(c: Colors) -> bool { c.language.syntax.is_empty() }
+
+/// Whether the whole of `text` is read.
+pub fn Colors.is_done(c: Colors, text: editing.Rope) -> bool { c.is_plain() || c.ready >= text.line_count() }
+
+/// Reads on for up to `lines` lines. Tells whether the whole text is read.
+pub fn Colors.read(mut c: Colors, text: editing.Rope, lines: u64) -> bool {
+    let count = text.line_count()
+    if c.is_done(text) { return true }
+    let state = c.states[c.ready - 1]
+    let from = c.ready - 1
+    let to = std.num.min(from + lines, count - 1)
+    // One copy of all these lines rather than one of each.
+    let all = text.slice(editing.Span { start: text.line_start(from), end: text.line_end(std.num.max(to, 1) - 1) })
+    let none: Vec<syntax.Span> = []
+    for line in all.split("\n") {
+        if c.ready > to { break }
+        none.clear()
+        c.read_line(mut state, line, mut none)
+        let at = c.ready
+        if at < c.states.len() {
+            if at >= c.old_from && at < c.old_end && c.states[at] == state { c.ready = c.old_end; c.old_end = 0; return c.read(text, lines) }
+            c.states[at] = state
+        } else { c.states.push(state) }
+        c.ready = at + 1
+    }
+    c.ready >= count
+}
+
+/// The lines of `span` changed.
+pub fn Colors.edited(mut c: Colors, span: editing.LineSpan) {
+    if c.is_plain() { return }
+    let past = span.first + span.old_count
+    // The first line keeps its state, for what is before it did not change.
+    if c.ready <= span.first + 1 && c.states.len() <= span.first + 1 { return }
+    let tail: Vec<Reader> = if c.states.len() > past { c.states.slice(past, c.states.len()) } else { [] }
+    let ready = c.ready
+    let old_end = std.num.max(c.old_end, ready)
+    c.states.truncate(std.num.min(span.first + 1, c.states.len()))
+    // Placeholders, never looked at before they are read.
+    while c.states.len() < span.first + span.new_count { c.states.push(c.start) }
+    c.states.append_move(move tail)
+    c.ready = std.num.min(ready, span.first + 1)
+    let new_end = std.num.min(if old_end > past { moved(old_end, span) } else { 0 }, c.states.len())
+    // After several edits only what is past the last of them is known to be left as it was.
+    let from = std.num.max(if c.old_end > 0 && c.old_from > past { moved(c.old_from, span) } else { 0 }, span.first + span.new_count)
+    c.old_from = from
+    c.old_end = if new_end > from { new_end } else { 0 }
+}
+
+/// The colors of `line` of `text`. A line that reading did not come to yet is guessed from the ones
+/// before it.
+pub fn Colors.line(c: Colors, text: editing.Rope, line: u64) -> Vec<syntax.Span> {
+    let all = c.lines(text, line, line + 1)
+    all.try_pop() ?? []
+}
+
+/// The colors of the lines from `first` to before `end`.
+pub fn Colors.lines(c: Colors, text: editing.Rope, first: u64, end: u64) -> Vec<Vec<syntax.Span>> {
+    let out: Vec<Vec<syntax.Span>> = []
+    if c.is_plain() || first >= end { return [[] for _ in first..std.num.max(end, first)] }
+    let from = if first < c.ready { first } else { std.num.max(c.ready - 1, std.num.max(first, GUESS_FROM) - GUESS_FROM) }
+    let state = if from < c.ready { c.states[from] } else { c.start }
+    for line in from..end {
+        let spans: Vec<syntax.Span> = []
+        if line < text.line_count() { c.read_line(mut state, text.line_text(line), mut spans) }
+        if line >= first { out.push(move spans) }
+    }
+    out
+}
+
+/// Lines longer than this are not colored: they are data.
+priv const LONGEST: u64 = 20000
+
+priv fn Colors.read_line(c: Colors, mut state: Reader, line: str, mut out: Vec<syntax.Span>) {
+    if line.len() > LONGEST { return }
+    match state {
+        .Known(lexer) => {
+            let l = lexer
+            syntax.lex_line(mut l, line, mut out)
+            state = .Known(l)
+        }
+        .Words(inside) => {
+            let i = inside
+            read_words(mut i, line, c.language, c.words, mut out)
+            state = .Words(i)
+        }
+    }
+}

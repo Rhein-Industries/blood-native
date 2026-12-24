@@ -1,0 +1,369 @@
+// Ported from nsh crates/nsh-base/src/editor/{display,line_break}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A text as the rows an editor shows: a line that is too long goes on in more rows, the lines of a fold
+/// have none. An edit lays out only the lines it touched.
+namespace code
+
+/// How wide a font draws the clusters of a text. A row is as wide as its clusters one after the other, as
+/// in the fixed-width fonts that code is written in.
+pub struct Widths {
+    /// A digit, and in a fixed-width font every ASCII character.
+    pub cell: f64 = 8.0
+    /// The characters from space to `~`, for a font whose letters differ in width. Empty when none do.
+    pub ascii: Vec<f64> = []
+    /// Other clusters, once they are known. Until then one takes as many cells as a terminal gives it.
+    pub others: Map<str, f64>
+    /// The cells between two tab stops.
+    pub tab: u64 = 4
+}
+
+pub fn Widths.new(cell: f64, tab: u64) -> Widths { Widths { cell, tab, others: Map.new() } }
+
+/// What is drawn for a cluster: a control character has a picture.
+pub fn drawn(cluster: str) -> str {
+    if cluster.len() != 1 { return cluster.clone() }
+    let b = cluster.byte(0)
+    if b == '\t' || b >= 0x20 && b != 0x7f { return cluster.clone() }
+    std.text.from_scalar(if b == 0x7f { 0x2421 } else { 0x2400 + b.to_u32() })
+}
+
+/// Whether the cluster at `at` is a single ASCII character.
+priv fn is_plain(line: str, at: u64) -> bool { line.byte(at) < 0x80 && (at + 1 >= line.len() || line.byte(at + 1) < 0x80) }
+
+priv fn Widths.cell_of(w: Widths, b: u8) -> f64 { if w.ascii.is_empty() { w.cell } else { w.ascii[(b - 0x20).to_u64()] } }
+
+/// The end of the cluster of `line` at `at`, and how wide it is `x` from where the line starts.
+pub fn Widths.step(w: Widths, line: str, at: u64, x: f64) -> (u64, f64) {
+    let b = line.byte(at)
+    if b == '\t' && is_plain(line, at) {
+        let stop = std.num.max(w.tab, 1).to_f64() * w.cell
+        let into = x - (x / stop).floor() * stop
+        // A stop that is reached but for a rounding is the one behind.
+        return (at + 1, if stop - into < 0.01 { stop } else { stop - into })
+    }
+    if is_plain(line, at) && b >= 0x20 && b != 0x7f {
+        return (at + 1, w.cell_of(b))
+    }
+    let next = editing.next_cluster(line, at)
+    if next == at + 1 && b >= 0x20 && b < 0x7f { return (next, w.cell_of(b)) }
+    let cluster = line[at..next].clone()
+    let known = w.others.lookup(cluster) ?? 0.0
+    if known > 0.0 { return (next, known) }
+    let shown = drawn(cluster)
+    (next, w.cell * std.num.max(std.text.grapheme_width(shown), 1).to_f64())
+}
+
+/// How wide `line` is from `from` to `to`, starting at `x`.
+pub fn Widths.between(w: Widths, line: str, from: u64, to: u64, x: f64) -> f64 {
+    let at = from
+    let end = x
+    while at < to {
+        let (next, wide) = w.step(line, at, end)
+        end += wide
+        at = next
+    }
+    end - x
+}
+
+/// The clusters of `line` whose width is only guessed.
+pub fn Widths.unknown(w: Widths, line: str, mut out: Vec<str>) {
+    let at: u64 = 0
+    while at < line.len() {
+        if is_plain(line, at) && (line.byte(at) >= 0x20 && line.byte(at) != 0x7f || line.byte(at) == '\t') { at += 1; continue }
+        let next = editing.next_cluster(line, at)
+        // A letter before one that is not ASCII.
+        if next == at + 1 && line.byte(at) >= 0x20 && line.byte(at) < 0x7f { at = next; continue }
+        let cluster: view str = line[at..next]
+        if !w.others.contains_str(cluster) && !(out.any { one => one == cluster }) { out.push(cluster.to_owned()) }
+        at = next
+    }
+}
+
+/// Characters no row starts with, and none ends with, where a line breaks between two that are not ASCII.
+priv const NOT_FIRST: str = "、。，．：；！？）］｝〉》」』】〕〗〙〛’”…‥ー々ゝゞヽヾぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ・％℃"
+priv const NOT_LAST: str = "（［｛〈《「『【〔〖〘〚‘“￥＄"
+
+/// Whether a line may break between the clusters `a` and `b`: in code only after spaces, so that `->` and
+/// paths stay whole, and beside the wide characters of East Asian text anywhere but at punctuation.
+priv fn may_break(a: str, b: str) -> bool {
+    if b == " " || b == "\t" { return false }
+    if a == " " || a == "\t" || a == "\u{200b}" || a == "\u{3000}" { return true }
+    if a.len() == 1 && b.len() == 1 { return false }
+    (std.text.grapheme_width(a) == 2 || std.text.grapheme_width(b) == 2) && !NOT_FIRST.contains(b) && !NOT_LAST.contains(a)
+}
+
+/// Where the rows after the first of `line` start when a row may be `room` wide, and how far they are
+/// indented: as the line itself, but at most by half of the room.
+pub fn wrapped(line: str, room: f64, w: Widths) -> (Vec<u32>, f64) {
+    let out: Vec<u32> = []
+    // Nothing to do for almost every line.
+    if line.len().to_f64() * w.cell <= room && w.ascii.is_empty() && !line.contains("\t") && line.is_ascii() { return (out, 0.0) }
+    let blank = line.len() - line.trim_start().len()
+    let hang = std.num.min(w.between(line, 0, blank, 0.0), room / 2.0)
+    let at: u64 = 0
+    let x: f64 = 0.0
+    let start: u64 = 0
+    // Where the row would break, and the x there.
+    let chance: Option<(u64, f64)> = .None
+    let before: view str = ""
+    while at < line.len() {
+        let (next, wide) = w.step(line, at, x)
+        let cluster: view str = line[at..next]
+        if at > start && may_break(before, cluster) { chance = .Some((at, x)) }
+        // Spaces at the end of a row hang over it.
+        if x + wide > room + 0.01 && at > start && cluster != " " && cluster != "\t" {
+            let (cut, cut_x) = chance ?? (at, x)
+            out.push(cut.to_u32())
+            start = cut
+            x = hang + x - cut_x
+            chance = .None
+            // A cluster wider than the rest of the new row breaks it again, unless it is alone there.
+            if at > cut && x + wide > room + 0.01 { out.push(at.to_u32()); start = at; x = hang }
+        }
+        x += wide
+        before = cluster
+        at = next
+    }
+    (out, if out.is_empty() { 0.0 } else { hang })
+}
+
+/// The line that takes the most room.
+@derive(Copy) priv struct Widest { line: u64 = 0, wide: f64 = 0.0 }
+
+/// How a text is cut into rows.
+pub struct Rows {
+    pub widths: Widths
+    /// How wide a row may get, or 0 when lines do not wrap.
+    pub room: f64 = 0.0
+    /// The folds that are closed, those in others included. Sorted as `all_folds` does.
+    pub folded: Vec<Fold> = []
+    /// `folded` without those in others.
+    priv hidden: Vec<Fold> = []
+    priv lines: u64 = 1
+    /// How the wrapped lines are cut, by line, when lines wrap.
+    priv cuts: Vec<(Vec<u32>, f64)> = []
+    /// The first row of each line and then the number of rows, when that is not simply the line.
+    priv first: Vec<u64> = []
+    /// The widest line, when lines do not wrap.
+    priv widest: Widest = Widest {}
+}
+
+/// One row: the part of `line` it shows, as offsets in the text, and where that starts.
+@derive(Copy, Eq, Show) pub struct Row {
+    pub line: u64
+    /// `0` for the row that starts the line.
+    pub part: u64
+    pub text: editing.Span
+    pub x: f64
+    /// The line ends with it.
+    pub last: bool
+}
+
+pub fn Rows.new(move widths: Widths) -> Rows { Rows { widths: move widths } }
+
+/// Lays the whole text out, after `widths` or `room` changed or for another text.
+pub fn Rows.lay_out(mut r: Rows, text: editing.Rope) {
+    r.lines = text.line_count()
+    r.cuts = []
+    if r.room > 0.0 {
+        let all = text.to_str()
+        for line in all.split("\n") { r.cuts.push(wrapped(line, r.room, r.widths)) }
+    }
+    r.hidden = outermost(r.folded)
+    r.count_from(0)
+    r.widest = if r.room > 0.0 { Widest {} } else { find_widest(text, r.widths) }
+}
+
+/// Lays out the lines that an edit changed. `folded` is what the edit left folded.
+pub fn Rows.edited(mut r: Rows, text: editing.Rope, span: editing.LineSpan, move folded: Vec<Fold>) {
+    r.folded = move folded
+    r.hidden = outermost(r.folded)
+    r.lines = text.line_count()
+    let new: Vec<(Vec<u32>, f64)> = []
+    let wide = Widest { line: span.first }
+    for line in span.first..span.first + span.new_count {
+        let own = text.line_text(line)
+        if r.room > 0.0 { new.push(wrapped(own, r.room, r.widths)); continue }
+        let w = r.widths.between(own, 0, own.len(), 0.0)
+        if w > wide.wide { wide = Widest { line, wide: w } }
+    }
+    if r.room > 0.0 {
+        let old = std.mem.take(mut r.cuts)
+        let rest = std.Vec.with_capacity<(Vec<u32>, f64)>(r.lines)
+        let tail: Vec<(Vec<u32>, f64)> = []
+        let at: u64 = 0
+        for one in move old {
+            if at < span.first { rest.push(move one) } else if at >= span.first + span.old_count { tail.push(move one) }
+            at += 1
+        }
+        rest.append_move(move new)
+        rest.append_move(move tail)
+        r.cuts = move rest
+    } else if wide.wide >= r.widest.wide {
+        r.widest = wide
+    } else if r.widest.line >= span.first + span.old_count {
+        r.widest.line = moved(r.widest.line, span)
+    } else if r.widest.line >= span.first {
+        // The widest line got shorter: another one may be the widest now.
+        r.widest = find_widest(text, r.widths)
+    }
+    r.count_from(span.first)
+}
+
+/// Folds `folded` instead of what was folded.
+pub fn Rows.fold(mut r: Rows, move folded: Vec<Fold>) {
+    r.folded = move folded
+    r.hidden = outermost(r.folded)
+    r.count_from(0)
+}
+
+/// Counts the rows again from `line` on.
+priv fn Rows.count_from(mut r: Rows, line: u64) {
+    if r.room <= 0.0 && r.hidden.is_empty() { r.first = []; return }
+    let from = if r.first.len() > line { line } else { 0 }
+    let at = if from > 0 { r.first[from] } else { 0 }
+    r.first.truncate(from)
+    r.first.reserve(r.lines + 1 - from)
+    let next = r.hidden.view_of().partition_point { f => f.end < from }
+    for i in from..r.lines {
+        r.first.push(at)
+        while next < r.hidden.len() && r.hidden[next].end < i { next += 1 }
+        if next < r.hidden.len() && r.hidden[next].start < i { continue }
+        at += if r.room > 0.0 { r.cuts[i].0.len() + 1 } else { 1 }
+    }
+    r.first.push(at)
+}
+
+/// The line that takes the most room, about: the one with the most characters, wide ones counted twice.
+priv fn find_widest(text: editing.Rope, w: Widths) -> Widest {
+    let best: u64 = 0
+    let most: u64 = 0
+    let line: u64 = 0
+    let size: u64 = 0
+    let at: u64 = 0
+    let end = text.len()
+    while at < end {
+        let chunk = text.chunk_at(at)
+        for i in 0..chunk.text.len() {
+            let b = chunk.text.byte(i)
+            if b == '\n' {
+                if size > most { most = size; best = line }
+                line += 1
+                size = 0
+            } else if b == '\t' { size += w.tab } else if b < 0x80 || b >= 0xc0 { size += if b >= 0xe3 { 2 } else { 1 } }
+        }
+        at = chunk.start + chunk.text.len()
+    }
+    if size > most { best = line }
+    let own = text.line_text(best)
+    Widest { line: best, wide: w.between(own, 0, own.len(), 0.0) }
+}
+
+pub fn Rows.count(r: Rows) -> u64 { if r.first.is_empty() { r.lines } else { r.first[r.first.len() - 1] } }
+
+/// How wide the widest row is. `room` when lines wrap.
+pub fn Rows.width(r: Rows) -> f64 { if r.room > 0.0 { r.room } else { r.widest.wide } }
+
+/// The fold that hides `line`, or `.None` when the line shows.
+pub fn Rows.hidden_by(r: Rows, line: u64) -> Option<Fold> {
+    let next = r.hidden.view_of().partition_point { f => f.end < line }
+    if next < r.hidden.len() && r.hidden[next].start < line { .Some(r.hidden[next]) } else { .None }
+}
+
+/// The closed fold that `line` shows.
+pub fn Rows.fold_on(r: Rows, line: u64) -> Option<Fold> {
+    let next = r.hidden.view_of().partition_point { f => f.start < line }
+    if next < r.hidden.len() && r.hidden[next].start == line { .Some(r.hidden[next]) } else { .None }
+}
+
+/// The row that `line` starts on, or that shows the fold it is in.
+pub fn Rows.row_of_line(r: Rows, line: u64) -> u64 {
+    let at = std.num.min(line, r.lines - 1)
+    if r.first.is_empty() { return at }
+    if r.hidden_by(at) is .Some(f) { return r.first[f.start + 1] - 1 }
+    r.first[at]
+}
+
+/// The line that row `row` shows a part of, and which.
+pub fn Rows.line_of_row(r: Rows, row: u64) -> (u64, u64) {
+    if r.first.is_empty() { return (std.num.min(row, r.lines - 1), 0) }
+    let at = std.num.min(row, r.count() - 1)
+    // The lines a fold hides have the row of the line after them, which comes last.
+    let line = (r.first.view_of().partition_point { first => first <= at }) - 1
+    (line, at - r.first[line])
+}
+
+/// Row `row` of `text`, the text that was laid out.
+pub fn Rows.row(r: Rows, text: editing.Rope, row: u64) -> Row {
+    let (line, part) = r.line_of_row(row)
+    r.part(line, part, text.line_range(line))
+}
+
+priv fn Rows.part(r: Rows, line: u64, part: u64, whole: editing.Span) -> Row {
+    if r.room <= 0.0 { return Row { line, part: 0, text: whole, x: 0.0, last: true } }
+    let cuts = r.cuts[line].0
+    let start = if part > 0 { whole.start + cuts[part - 1].to_u64() } else { whole.start }
+    let end = if part < cuts.len() { whole.start + cuts[part].to_u64() } else { whole.end }
+    Row { line, part, text: editing.Span { start, end }, x: if part > 0 { r.cuts[line].1 } else { 0.0 }, last: part == cuts.len() }
+}
+
+/// The row that `offset` shows on, and the x there. A line that `offset` is hidden in shows at the end of
+/// the line that has the fold.
+pub fn Rows.place(r: Rows, text: editing.Rope, offset: u64) -> editing.RowPlace {
+    let at = text.clip(offset)
+    let line = text.line_of(at)
+    if r.hidden_by(line) is .Some(f) { return r.place(text, text.line_end(f.start)) }
+    let whole = text.line_range(line)
+    let own = text.slice(whole)
+    let part: u64 = 0
+    if r.room > 0.0 { part = r.cuts[line].0.view_of().partition_point { cut => cut.to_u64() <= at - whole.start } }
+    let row = r.part(line, part, whole)
+    let x = row.x + r.widths.between(own, row.text.start - whole.start, at - whole.start, row.x)
+    editing.RowPlace { row: r.row_of_line(line) + part, x }
+}
+
+/// The offset nearest to `x` in row `row`, between two clusters. A row that goes on in the next one ends
+/// before its last cluster, for what is after that shows there.
+pub fn Rows.offset_at(r: Rows, text: editing.Rope, row: u64, x: f64) -> u64 {
+    let shown = r.row(text, row)
+    let own = text.slice(shown.text)
+    let at: u64 = 0
+    let left = shown.x
+    let last: u64 = 0
+    while at < own.len() {
+        let (next, wide) = r.widths.step(own, at, left)
+        last = at
+        if x < left + wide / 2.0 { return shown.text.start + at }
+        left += wide
+        at = next
+    }
+    if shown.last { shown.text.end } else { shown.text.start + last }
+}
+
+/// The cluster of row `row` that is at `x`, or `.None` beside the text.
+pub fn Rows.cluster_at(r: Rows, text: editing.Rope, row: u64, x: f64) -> Option<editing.Span> {
+    let shown = r.row(text, row)
+    let own = text.slice(shown.text)
+    let at: u64 = 0
+    let left = shown.x
+    if x < left { return .None }
+    while at < own.len() {
+        let (next, wide) = r.widths.step(own, at, left)
+        if x < left + wide { return .Some(editing.Span { start: shown.text.start + at, end: shown.text.start + next }) }
+        left += wide
+        at = next
+    }
+    .None
+}
+
+/// The rows of a text, for the commands of `editing`.
+@derive(Copy) pub struct Shown {
+    pub rows: view Rows
+    pub text: view editing.Rope
+}
+
+impl editing.RowLayout for Shown {
+    fn row_count(l: Self) -> u64 { l.rows.count() }
+    fn locate(l: Self, offset: u64) -> editing.RowPlace { l.rows.place(l.text, offset) }
+    fn offset_at(l: Self, row: u64, x: f64) -> u64 { l.rows.offset_at(l.text, row, x) }
+    fn row_range(l: Self, row: u64) -> editing.Span { l.rows.row(l.text, row).text }
+}

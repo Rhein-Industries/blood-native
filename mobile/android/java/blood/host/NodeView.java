@@ -28,6 +28,14 @@ final class NodeView extends ViewGroup {
     final long id;
     final int kind, layer;
     int wants;
+    /** The ways that the app may drag it, and those that it leaves a finger to what scrolls around it. */
+    int ways, leaves;
+    /** It hears of fingers without having them for itself, and holding it down is a long press of the app's. */
+    boolean shares, longPress;
+    /** How far beyond its edges it takes fingers, in pixels: top, right, bottom, left. */
+    private float[] slop = new float[4];
+    /** What of it can be pointed at: 0 as usual, or one of {@code Wire.FINDS_*}. */
+    private int finds;
     /** x and y in the node around it, width and height, in points; the outer edge of the border. */
     final float[] frame = new float[4];
     /** Top, right, bottom, left, in points. */
@@ -106,7 +114,11 @@ final class NodeView extends ViewGroup {
     // ---- telling the app ----
 
     void send(int kind, double a, double b, double c, int mods, int code, String text) {
-        if (!dead) app.push(kind, id, a, b, c, 0, mods, code, text);
+        send(kind, a, b, c, 0, mods, code, text);
+    }
+
+    void send(int kind, double a, double b, double c, double d, int mods, int code, String text) {
+        if (!dead) app.push(kind, id, a, b, c, d, mods, code, text);
     }
 
     void send(int kind) {
@@ -236,6 +248,23 @@ final class NodeView extends ViewGroup {
         if (off && isFocused()) clearFocus();
         for (int i = 0; i < getChildCount(); i++) if (getChildAt(i) instanceof NodeView) ((NodeView) getChildAt(i)).tellOff();
     }
+
+    void setFingers(Wire in) {
+        float[] far = in.floats(4);
+        for (int i = 0; i < 4; i++) far[i] = Math.max(0, far[i] * app.units.density);
+        int all = in.u8();
+        boolean own = in.flag(), held = in.f32() > 0;
+        finds = in.u8();
+        slop = far;
+        ways = all & 15;
+        leaves = all >> 4;
+        shares = !own;
+        longPress = held;
+    }
+
+    /** Whether it wants fingers for itself, or only hears of them. */
+    boolean takesPointer() { return (wants & Wire.WANTS_POINTER) != 0 && !shares; }
+    boolean hearsPointer() { return (wants & Wire.WANTS_POINTER) != 0 && shares; }
 
     void setFrame(float[] to, float[] pad) {
         boolean moved = !java.util.Arrays.equals(to, frame);
@@ -582,19 +611,26 @@ final class NodeView extends ViewGroup {
 
     /** The topmost node at a place given in the coordinates of the node around it, or null. */
     NodeView at(float x, float y) {
-        if (look.hidden || look.inert || (wants & Wire.NO_POINTER) != 0) return null;
+        return at(x, y, true);
+    }
+
+    /** With {@code open} not set, only nodes are found that say so themselves. */
+    private NodeView at(float x, float y, boolean open) {
+        if (look.hidden) return null;
+        open = finds == Wire.FINDS_ALL || open && !look.inert && (wants & Wire.NO_POINTER) == 0;
         Matrix back = new Matrix();
         if (!toOuter().invert(back)) return null;
         float[] p = {x, y};
         back.mapPoints(p);
         boolean inside = p[0] >= 0 && p[1] >= 0 && p[0] < getWidth() && p[1] < getHeight();
         // Children may stand out of a node that does not cut them off.
-        if (!inside && clips()) return null;
+        boolean near = inside || p[0] >= -slop[3] && p[1] >= -slop[0] && p[0] < getWidth() + slop[1] && p[1] < getHeight() + slop[2];
+        if (!inside && clips()) return open && near && finds != Wire.FINDS_INSIDE ? this : null;
         for (int i = getChildCount() - 1; i >= firstChild(); i--) {
-            NodeView hit = ((NodeView) getChildAt(i)).at(p[0] + getScrollX(), p[1] + getScrollY());
+            NodeView hit = ((NodeView) getChildAt(i)).at(p[0] + getScrollX(), p[1] + getScrollY(), open && finds != Wire.FINDS_ITSELF);
             if (hit != null) return hit;
         }
-        return inside ? this : null;
+        return open && near && finds != Wire.FINDS_INSIDE ? this : null;
     }
 
     /** Turns a place in the app's view into one from this node's corner on. */

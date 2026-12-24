@@ -77,11 +77,14 @@ its page. To draw on all of it from the first picture on:
 
 A finger that has gone some way (Android's own distance for that) goes to the first node, from the inside
 out, that can do something with that way: scroll, or take the pointer. A list on a sheet scrolls until it is
-at its top, and then the finger moves the sheet; when the finger comes back, so does the list. A node with
-`native.WANTS_POINTER` says with `native.PAN_X` and `native.PAN_Y` which ways it leaves to what scrolls
-around it: a row to be swiped in a list says `PAN_Y`. One that says nothing, and has nothing in it that
-scrolls, gets the finger at once: a slider, or a page to draw on. A thing that is picked up after a rest, as
-`base.sortable` has them, says both until then.
+at its top, and then the finger moves the sheet; when the finger comes back, so does the list. What asks
+for a gesture with `v.on_pan`, `v.on_pinch` or `v.on_long_press` leaves the finger to the others until the core
+has seen that it is one: a row with `way: .Left` lets the list around it scroll up and down.
+
+A node with `native.WANTS_POINTER` has fingers for itself. One that has nothing in it that scrolls gets them at
+once: a slider, or a page to draw on. With `v.leave_ways(id, .Vertical)` it leaves those that go up or down to
+what scrolls around it. A thing that is picked up after a rest, as `base.sortable` has them, leaves all ways until
+then.
 
 ## Languages and the time
 

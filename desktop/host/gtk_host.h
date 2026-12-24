@@ -20,6 +20,7 @@ struct _BnView {
     guint64 born;       /* tells it from an earlier view with the same id */
     uint32_t kind, layer, wants, depth;
     uint8_t role;
+    GtkWidget *awaits;  /* what it goes into, while it is not in there yet */
     BnRect frame;
     BnSides pad;
     BnLook look;
@@ -76,6 +77,7 @@ typedef struct {
 extern GtkWidget *bn_window;
 extern BnView *bn_stage;    /* holds the page and the overlays; its id is 0 */
 extern int bn_applying;     /* above 0 while the app changes the views, which is not an event */
+extern guint bn_changes;    /* how many views came, went or moved so far in the update being applied */
 void bn_push(BnEvent ev);
 /* Whether the app has yet to hear of a newer change that the user made to `v`. */
 gboolean bn_is_waiting(BnView *v, uint8_t kind);

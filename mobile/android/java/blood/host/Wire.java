@@ -15,11 +15,11 @@ final class Wire {
     static final int VERSION = 4;
 
     /** Operations of an update. */
-    static final int END = 0, CREATE = 1, REMOVE = 2, MOVE = 3, FRAME = 4, LOOK = 5, CONTENT = 6, WANTS = 7, ACCESS = 8, EXTENT = 9,
+    static final int END = 0, CREATE = 1, REMOVE = 2, MOVE = 3, FRAME = 4, LOOK = 5, CONTENT = 6, WANTS = 7, ACCESS = 8, EXTENT = 9, FINGERS = 10,
             FOCUS = 20, BLUR = 21, REVEAL = 22, SCROLL_TO = 23, SELECT = 24, TITLE = 25, COPY = 26, OPEN_URL = 27, RESIZE = 28,
             MINIMIZE = 29, MAXIMIZE = 30, FULLSCREEN = 31, PASTE = 32, TYPE_AT = 33,
             SHOW = 34, ANSWER = 35, BACK = 36, APPEARANCE = 37, ANNOUNCE = 38, READER_FOCUS = 39, HAPTIC = 40, STATUS_BAR = 41, ORIENTATIONS = 42,
-            APP_SETTINGS = 43;
+            APP_SETTINGS = 43, FINGER = 47;
 
     /** Kinds of nodes. */
     static final int VIEW = 0, TEXT = 1, IMAGE = 2, SCROLL = 3, INPUT = 4, CANVAS = 5, CONTROL = 6;
@@ -34,12 +34,13 @@ final class Wire {
      * {@code PASSIVE} ones are notices that a press or Escape does not close, {@code PRESS_THROUGH}
      * lets the press that closes one do something else besides, and with {@code NO_POINTER} the
      * pointer goes through a node. {@code WANTS_SELECT} asks for what is selected in a field,
-     * {@code WANTS_LOAD} for what came of its picture, and {@code WANTS_TEXT} for what is typed. A
-     * finger that goes sideways ({@code PAN_X}) or up and down ({@code PAN_Y}) on a node that wants the
-     * pointer scrolls what is around it: see {@link Touch}.
+     * {@code WANTS_LOAD} for what came of its picture, and {@code WANTS_TEXT} for what is typed.
      */
     static final int MODAL = 0x4000, PASSIVE = 0x10000, PRESS_THROUGH = 0x20000, NO_POINTER = 0x40000, WANTS_SELECT = 0x80000,
-            WANTS_LOAD = 0x100000, WANTS_TEXT = 0x200000, PAN_X = 0x1000000, PAN_Y = 0x2000000;
+            WANTS_LOAD = 0x100000, WANTS_TEXT = 0x200000;
+
+    /** Ways that a finger goes, and what of a node can be pointed at. */
+    static final int LEFT = 1, RIGHT = 2, UP = 4, DOWN = 8, FINDS_INSIDE = 1, FINDS_ITSELF = 2, FINDS_ALL = 3;
 
     /** Held modifier keys. */
     static final int SHIFT = 1, CTRL = 2, ALT = 4, SUPER = 8;

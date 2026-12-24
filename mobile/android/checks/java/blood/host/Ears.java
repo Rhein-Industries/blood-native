@@ -68,6 +68,11 @@ final class Ears implements Program {
             assertFalse(in.hasRemaining());
             // Where a key is on the keyboard is for tests of its own.
             if (kind == Events.KEY) text = keep(text, 2);
+            // So is where something was pressed, and by which finger.
+            if (kind == Events.PRESS) {
+                n[1] = n[2] = n[3] = 0;
+                text = new byte[0];
+            }
             // So is what surrounds the app.
             if (kind == Events.FACTS) {
                 facts(text);

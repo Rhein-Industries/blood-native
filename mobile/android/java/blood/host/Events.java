@@ -36,9 +36,12 @@ final class Events {
     private static final class Event {
         final int kind, code;
         final long id;
+        /** The number of a finger. */
+        final double finger;
         final byte[] bytes;
 
-        Event(int kind, long id, int code, byte[] bytes) {
+        Event(int kind, long id, int code, double finger, byte[] bytes) {
+            this.finger = finger;
             this.kind = kind;
             this.id = id;
             this.code = code;
@@ -49,7 +52,7 @@ final class Events {
         boolean replaces(Event last) {
             if (last == null || kind != last.kind || id != last.id) return false;
             switch (kind) {
-                case POINTER: return code == last.code && ((code & 0xff) == MOVE || (code & 0xff) == OVER);
+                case POINTER: return code == last.code && finger == last.finger && ((code & 0xff) == MOVE || (code & 0xff) == OVER);
                 case SCROLL: case ENV: case FRAME: case TEXT: case NUMBER: case SELECT: case COMPOSE: return true;
                 default: return false;
             }
@@ -66,7 +69,7 @@ final class Events {
         ByteBuffer out = ByteBuffer.allocate(HEAD + t.length).order(ByteOrder.LITTLE_ENDIAN);
         out.put((byte) kind).putLong(id).putDouble(now).putDouble(a).putDouble(b).putDouble(c).putDouble(d);
         out.putInt(mods).putInt(code).putInt(t.length).put(t);
-        Event e = new Event(kind, id, code, out.array());
+        Event e = new Event(kind, id, code, d, out.array());
         if (e.replaces(queue.peekLast())) queue.removeLast();
         queue.addLast(e);
     }

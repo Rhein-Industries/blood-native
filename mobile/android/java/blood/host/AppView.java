@@ -658,6 +658,9 @@ public final class AppView extends ViewGroup implements Screen {
                 if (v != null) v.setExtent(w, h);
                 break;
             }
+            case Wire.FINGERS:
+                if (v != null) v.setFingers(in);
+                break;
             // From a newer core, which does not count on it.
             default: break;
         }
@@ -804,6 +807,7 @@ public final class AppView extends ViewGroup implements Screen {
                 Actions.barsOver(getContext(), barsOver, barText);
                 break;
             case Wire.ORIENTATIONS: Actions.orientations(getContext(), in.u32()); break;
+            case Wire.FINGER: touch.belongs(in.u32(), in.u64()); break;
             case Wire.APP_SETTINGS: Actions.appSettings(getContext()); break;
             default: break;
         }

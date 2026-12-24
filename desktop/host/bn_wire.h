@@ -21,6 +21,9 @@ enum { BN_BUTTON, BN_CHECKBOX, BN_SWITCH, BN_SLIDER, BN_PROGRESS, BN_SPINNER };
 enum {
     BN_OP_END, BN_OP_CREATE, BN_OP_REMOVE, BN_OP_MOVE, BN_OP_FRAME, BN_OP_LOOK, BN_OP_CONTENT,
     BN_OP_WANTS, BN_OP_ACCESS, BN_OP_EXTENT,
+    BN_OP_TOUCH,        /* u64 node, then bn_touch */
+    BN_OP_TYPING,       /* u64 node, then bn_typing */
+    BN_OP_MENU,         /* u64 node, u16 count, then bn_action for each: own items in the menu of its selected text */
     BN_OP_FOCUS = 20, BN_OP_BLUR, BN_OP_REVEAL, BN_OP_SCROLL_TO, BN_OP_SELECT, BN_OP_TITLE,
     BN_OP_COPY, BN_OP_OPEN_URL, BN_OP_RESIZE, BN_OP_MINIMIZE, BN_OP_MAXIMIZE, BN_OP_FULLSCREEN,
     BN_OP_PASTE, BN_OP_TYPE_AT,
@@ -37,10 +40,23 @@ enum {
     /* The last selection, which X11 and Wayland keep beside the clipboard: only sent to BN_OS_LINUX. */
     BN_OP_COPY_SELECTED,  /* the text */
     BN_OP_PASTE_SELECTED, /* u64 the node that gets it as BN_EV_PASTE */
-    BN_OP_RESTORE         /* neither minimized nor maximized nor full screen */
+    BN_OP_RESTORE,        /* neither minimized nor maximized nor full screen */
+    BN_OP_FINGER,       /* u32 finger, u64 node: it belongs to the node, or with 0 the host may scroll with it */
+    BN_OP_TAKE_DROP,    /* u8: what is dragged over the window may be let go where it is */
+    BN_OP_INSERT,       /* u64 node, text: typed where its caret stands, over what is selected, one step to undo */
+    BN_OP_END_COMPOSING, /* u64 node: its input method finishes what it composes */
+    BN_OP_EDIT,         /* u8 BN_EDIT_*, u64 node, or 0 for the text that is selected */
+    BN_OP_TAKE_KEYS,    /* u16 count, then for each u32 modifiers, text: keys that the app gets first; "*" is all */
+    BN_OP_TYPE_INTO,    /* u64: the field that gets what is typed while none has the focus, or 0 */
+    BN_OP_ZOOM_TO,      /* u64 node, f32 zoom, f32 x, f32 y: where it is scrolled to then, u8 smooth */
+    BN_OP_PASS_KEY      /* u8: the first key that still waits (c: 4 in BN_EV_KEY) goes on to its field, or the app used it */
 };
 enum { BN_WAIT, BN_STAY };
-enum { BN_TAP_SELECTION, BN_TAP_LIGHT, BN_TAP_MEDIUM, BN_TAP_HEAVY, BN_TAP_SOFT, BN_TAP_RIGID, BN_TAP_SUCCESS, BN_TAP_WARNING, BN_TAP_ERROR };
+enum { BN_EDIT_UNDO, BN_EDIT_REDO, BN_EDIT_CUT, BN_EDIT_COPY, BN_EDIT_PASTE, BN_EDIT_SELECT_ALL };
+enum {
+    BN_TAP_SELECTION, BN_TAP_LIGHT, BN_TAP_MEDIUM, BN_TAP_HEAVY, BN_TAP_SOFT, BN_TAP_RIGID,
+    BN_TAP_SUCCESS, BN_TAP_WARNING, BN_TAP_ERROR
+};
 /* The device's top is up, down, on the left, on the right. */
 enum { BN_PORTRAIT = 1, BN_PORTRAIT_UPSIDE_DOWN = 2, BN_LANDSCAPE_LEFT = 4, BN_LANDSCAPE_RIGHT = 8 };
 enum {
@@ -51,9 +67,9 @@ enum {
     /* Overlays: see native/node.blood. */
     BN_MODAL = 0x4000, BN_TAKES_FOCUS = 0x8000, BN_PASSIVE = 0x10000, BN_PRESS_THROUGH = 0x20000, BN_NO_POINTER = 0x40000,
     BN_WANTS_SELECT = 0x80000, BN_WANTS_LOAD = 0x100000, BN_WANTS_TEXT = 0x200000,
-    BN_WANTS_ESCAPE = 0x400000, BN_WANTS_END = 0x800000, /* these two for the core alone */
-    /* What a finger does on a node with BN_WANTS_POINTER: see native/node.blood. */
-    BN_PAN_X = 0x1000000, BN_PAN_Y = 0x2000000
+    BN_WANTS_ESCAPE = 0x400000, BN_WANTS_END = 0x800000, BN_WANTS_TOUCH = 0x1000000, /* these three for the core alone */
+    BN_WANTS_PINCH = 0x2000000,        /* pinches on a touchpad, and the wheel while Ctrl is held */
+    BN_WANTS_SCROLL_STATE = 0x4000000  /* BN_EV_SCROLLING */
 };
 /* A press on such a node sizes the window by this edge, or by the corner between two of them. */
 #define BN_RESIZE_TOP 0x10000000u
@@ -99,7 +115,7 @@ enum { BN_FIT_CONTAIN, BN_FIT_COVER, BN_FIT_FILL, BN_FIT_NONE, BN_FIT_SCALE_DOWN
 enum { BN_ANIMATE_COLORS = 1, BN_ANIMATE_OPACITY = 2, BN_ANIMATE_TRANSFORM = 4, BN_ANIMATE_FRAME = 8, BN_ANIMATE_SHADOW = 16 };
 
 static inline const uint8_t *bn_take(BnIn *in, size_t n) {
-    static const uint8_t zeros[8];
+    static const uint8_t zeros[8] = {0};
     if (in->bad || (size_t)(in->end - in->p) < n) {
         in->bad = 1;
         return n <= sizeof zeros ? zeros : NULL;
@@ -316,6 +332,86 @@ static inline BnControl bn_control(BnIn *in) {
     return c;
 }
 
+/* The content of a node that scrolls. */
+typedef struct {
+    uint8_t x, y, bars;
+    uint8_t by_user;       /* 0: only the app scrolls it */
+    uint8_t bounce;        /* past its edges: 0 as the platform does, 1 always, 2 never */
+    uint8_t smooth_wheel;  /* steps of the wheel glide */
+    float wheel;           /* points for a step of the wheel, 0 for the system's */
+    float fling;           /* the part of its speed that a fling keeps in a millisecond, 0 for the platform's */
+    BnSides bar_inset;     /* keeps the bars so far from the edges */
+    float zoom_min, zoom_max; /* the user may zoom between these, both 1 if not */
+    uint8_t drag_keyboard; /* a drag: 0 leaves the keyboard on the screen, 1 puts it away, 2 takes it along */
+    uint8_t tap_keyboard;  /* a tap: 0 as the platform does, 1 puts it away, 2 only if nothing is pressed, 3 leaves it */
+} BnScroll;
+static inline BnScroll bn_scroll(BnIn *in) {
+    BnScroll s;
+    s.x = bn_u8(in); s.y = bn_u8(in); s.bars = bn_u8(in); s.by_user = bn_u8(in); s.bounce = bn_u8(in); s.smooth_wheel = bn_u8(in);
+    s.wheel = bn_f32(in); s.fling = bn_f32(in);
+    s.bar_inset.top = bn_f32(in); s.bar_inset.right = bn_f32(in); s.bar_inset.bottom = bn_f32(in); s.bar_inset.left = bn_f32(in);
+    s.zoom_min = bn_f32(in); s.zoom_max = bn_f32(in); s.drag_keyboard = bn_u8(in); s.tap_keyboard = bn_u8(in);
+    return s;
+}
+
+/* What fingers do on a node. */
+enum { BN_WAY_LEFT = 1, BN_WAY_RIGHT = 2, BN_WAY_UP = 4, BN_WAY_DOWN = 8 };
+/* What of it can be pointed at: as usual; all but itself; nothing in it; all of it, whatever is around it. */
+enum { BN_FINDS_AUTO, BN_FINDS_INSIDE, BN_FINDS_ITSELF, BN_FINDS_ALL };
+typedef struct {
+    BnSides slop;    /* it takes presses and fingers so far beyond its edges */
+    uint8_t ways;    /* BN_WAY_*: a finger that goes there may be a drag of the app's */
+    uint8_t for_good; /* every finger that goes down on it is the node's alone */
+    uint8_t leaves;  /* BN_WAY_*: with `for_good`, a finger that goes there scrolls what is around the node after all */
+    float long_ms;   /* holding it so long is a long press, 0 if it is none */
+    uint8_t finds;   /* BN_FINDS_* */
+} BnTouch;
+static inline BnTouch bn_touch(BnIn *in) {
+    BnTouch t;
+    t.slop.top = bn_f32(in); t.slop.right = bn_f32(in); t.slop.bottom = bn_f32(in); t.slop.left = bn_f32(in);
+    uint8_t w = bn_u8(in);
+    t.ways = w & 15; t.leaves = w >> 4; t.for_good = bn_u8(in); t.long_ms = bn_f32(in); t.finds = bn_u8(in);
+    return t;
+}
+
+/* What typing into a node is like. BN_KEYS_NONE brings no keyboard to the screen. */
+enum {
+    BN_KEYS_AUTO, BN_KEYS_TEXT, BN_KEYS_EMAIL, BN_KEYS_URL, BN_KEYS_PHONE, BN_KEYS_DIGITS,
+    BN_KEYS_DECIMAL, BN_KEYS_SIGNED, BN_KEYS_SEARCH, BN_KEYS_NONE
+};
+enum { BN_CAPS_AUTO, BN_CAPS_NONE, BN_CAPS_SENTENCES, BN_CAPS_WORDS, BN_CAPS_ALL };
+enum { BN_RETURN_AUTO, BN_RETURN_RETURN, BN_RETURN_DONE, BN_RETURN_GO, BN_RETURN_NEXT, BN_RETURN_SEARCH, BN_RETURN_SEND };
+enum {
+    BN_FILL_AUTO, BN_FILL_OFF, BN_FILL_NAME, BN_FILL_GIVEN_NAME, BN_FILL_FAMILY_NAME, BN_FILL_NICKNAME, BN_FILL_USERNAME,
+    BN_FILL_PASSWORD, BN_FILL_NEW_PASSWORD, BN_FILL_ONE_TIME_CODE, BN_FILL_EMAIL, BN_FILL_PHONE, BN_FILL_ORGANIZATION,
+    BN_FILL_JOB_TITLE, BN_FILL_STREET_ADDRESS, BN_FILL_CITY, BN_FILL_REGION, BN_FILL_POSTAL_CODE, BN_FILL_COUNTRY,
+    BN_FILL_CARD_NAME, BN_FILL_CARD_NUMBER, BN_FILL_CARD_EXPIRY, BN_FILL_CARD_CODE, BN_FILL_BIRTHDAY, BN_FILL_URL
+};
+enum { BN_DOES_AUTO, BN_DOES_SEND, BN_DOES_SEND_AND_LEAVE, BN_DOES_BREAK };
+/* What a host tells of a field: BN_EV_CARET, BN_EV_COMPOSING, BN_EV_TYPING, BN_EV_PASTED, and the last keeps it from
+ * putting in what is pasted. */
+enum { BN_TELLS_CARET = 1, BN_TELLS_COMPOSING = 2, BN_TELLS_TYPING = 4, BN_TELLS_PASTE = 8, BN_HOLDS_PASTE = 16 };
+typedef struct {
+    uint8_t keyboard, capitals;
+    uint8_t correct, spelling; /* 0 as the system does, 1 no, 2 yes */
+    uint8_t label;             /* of the return key */
+    uint8_t look;              /* of the keyboard: 0 the system's, 1 light, 2 dark */
+    uint8_t autofill, on_return;
+    uint32_t caret, selection; /* colors, 0 for the system's */
+    uint8_t hide_caret, select_on_focus, secret;
+    uint32_t tells;            /* BN_TELLS_* */
+    double paste_most;         /* do not read pasted files with more bytes, 0 for no limit */
+} BnTyping;
+static inline BnTyping bn_typing(BnIn *in) {
+    BnTyping t;
+    t.keyboard = bn_u8(in); t.capitals = bn_u8(in); t.correct = bn_u8(in); t.spelling = bn_u8(in); t.label = bn_u8(in); t.look = bn_u8(in);
+    t.autofill = bn_u8(in); t.on_return = bn_u8(in); t.caret = bn_u32(in); t.selection = bn_u32(in);
+    uint8_t f = bn_u8(in);
+    t.hide_caret = (f & 1) != 0; t.select_on_focus = (f & 2) != 0; t.secret = (f & 4) != 0;
+    t.tells = bn_u32(in); t.paste_most = bn_f64(in);
+    return t;
+}
+
 /* What assistive technologies are told: see `Access` in native/node.blood. */
 typedef struct {
     uint8_t role;
@@ -336,7 +432,21 @@ typedef struct {
     BnStr description, test_id;
     uint16_t n_actions;                     /* read each with bn_action from a copy of `actions` */
     BnIn actions;
+    uint8_t has_text;                       /* it draws a text itself, which can be read letter by letter */
+    BnStr text;                             /* the part of it that is told */
+    uint64_t text_skipped;                  /* the characters before that part */
+    uint64_t text_from, text_to;            /* the selection in bytes of the part, alike for a caret alone */
+    BnRect text_caret;                      /* in the node */
+    uint32_t n_lines;                       /* read each with bn_line from a copy of `lines` */
+    BnIn lines;
 } BnAccess;
+typedef struct { uint64_t from, to; BnRect box; } BnLine; /* bytes of the part, and where they are in the node */
+static inline BnLine bn_line(BnIn *in) {
+    BnLine l;
+    l.from = bn_u64(in); l.to = bn_u64(in);
+    l.box.x = bn_f32(in); l.box.y = bn_f32(in); l.box.w = bn_f32(in); l.box.h = bn_f32(in);
+    return l;
+}
 typedef struct { BnStr name, label; } BnAction;
 static inline BnAction bn_action(BnIn *in) {
     BnAction a;
@@ -370,6 +480,16 @@ static inline BnAccess bn_access(BnIn *in) {
         if (in->bad) a.n_actions = 0;
     }
     if (f & 0x80000) a.test_id = bn_str(in);
+    if (f & 0x100000) {
+        a.has_text = 1;
+        a.text = bn_str(in); a.text_skipped = bn_u64(in); a.text_from = bn_u64(in); a.text_to = bn_u64(in);
+        a.text_caret.x = bn_f32(in); a.text_caret.y = bn_f32(in); a.text_caret.w = bn_f32(in); a.text_caret.h = bn_f32(in);
+        a.n_lines = bn_u32(in);
+        a.lines = *in;
+        if ((size_t)(in->end - in->p) / 32 < a.n_lines) in->bad = 1;
+        else bn_take(in, (size_t)a.n_lines * 32);
+        if (in->bad) a.n_lines = 0;
+    }
     return a;
 }
 
@@ -417,8 +537,35 @@ enum {
     BN_EV_FACTS,    /* `text` is a name, its value, a name and so on, with \x1f between them: see below */
     BN_EV_BACK,     /* the system's back. code: BN_BACK_*, a: how far it is, 0 to 1, b: from the 1 left or 2 right edge */
     BN_EV_REOPEN,   /* the user opened the app again while it runs */
-    BN_EV_ACTION    /* the action called `text` of a node, chosen by the user of a screen reader */
+    BN_EV_ACTION,   /* the action called `text` of a node, chosen by the user of a screen reader */
+    BN_EV_OFFER,    /* what is dragged over a node with BN_WANTS_DROP, at a b in it. `text`: see BN_GOODS_* */
+    BN_EV_DROP,     /* that was let go there, in the same form. It stands for both events above that drop something */
+    BN_EV_PINCH,    /* code BN_PINCH_*, a: how many times larger than at the start, b: degrees turned since, with the clock,
+                     * c d: the place in the node, `text` that in the window. For a node with BN_WANTS_PINCH */
+    BN_EV_SCROLLING, /* code BN_SCROLL_*, a b: how far past its edge, below 0 past the left and the top, c d: points a second */
+    BN_EV_PASTED,   /* all that was pasted, in the form of BN_EV_DROP */
+    BN_EV_CARET,    /* a b c d: where the caret of a field stands in it */
+    BN_EV_COMPOSING, /* what an input method composes in a field, or nothing at its end */
+    BN_EV_TYPING,   /* a key goes to a field, also of a keyboard on the screen: what it types, or its name, such as Backspace */
+    BN_EV_MENU_ITEM, /* an own item of the menu of a text: its name, \x1f and the text that is selected */
+    BN_EV_ZOOMED    /* a: how many times its size a scrolling node shows its content */
 };
+enum { BN_PINCH_START, BN_PINCH_MOVE, BN_PINCH_END, BN_PINCH_CANCEL };
+enum { BN_SCROLL_REST, BN_SCROLL_DRAG, BN_SCROLL_GLIDE };
+/* What is dropped or pasted comes as a text of parts with \x1e between them. The first letter of each says what it is: */
+enum {
+    BN_GOODS_TEXT = 't', BN_GOODS_HTML = 'h', BN_GOODS_LINK = 'l',
+    BN_GOODS_KIND = 'k', /* a kind that is there, as a MIME type: often all that is known during a drag */
+    /* A file: its name, path, MIME type, bytes, an address if it has no path, and as letters what else there is to say: t if the
+     * host made it for this, b if it is larger than the node wants and was not read. \x1f between them; what
+     * is not known is empty, and the end may be left out. */
+    BN_GOODS_FILE = 'f'
+};
+/* The code of BN_EV_POINTER is a phase, the button << 8, what points << 16, and the buttons that are down << 24, as bits.
+ * a b: the place in the node, c: clicks, d: a number that tells the fingers apart, 0 for the mouse. `text`: the place in the window, how
+ * hard it is pressed from 0 to 1, and how far a pen leans to the right and towards the user, in degrees. */
+enum { BN_POINTER_DOWN, BN_POINTER_MOVE, BN_POINTER_UP, BN_POINTER_CANCEL, BN_POINTER_HOVER };
+enum { BN_POINTS_MOUSE, BN_POINTS_TOUCH, BN_POINTS_PEN, BN_POINTS_ERASER };
 /* A gesture starts, moves, and is cancelled or committed. A button only commits. */
 enum { BN_BACK_START, BN_BACK_MOVE, BN_BACK_CANCEL, BN_BACK_COMMIT };
 /* The code of BN_EV_CLOSE: the user closed the window, quits the app, logs out or shuts down, or
@@ -446,11 +593,16 @@ enum { BN_CLOSE_WINDOW, BN_CLOSE_QUIT, BN_CLOSE_LOGOUT, BN_CLOSE_TERMINATE };
  *   first_weekday  mon, tue ... in the same way
  *   units          metric, us, uk
  *   temperature    celsius, fahrenheit
+ *   short_date     how the user writes one, where the system has a setting for it: dd.MM.yy
  *   reserved       areas inside the window that the device keeps, with ; between them: "fold 0 400 800 20"
  *                  or "covered" with x, y, width and height in points */
 /* BN_EV_KEY: `text` is the key as the web names it, what it types, its place on the keyboard
  * ("KeyA", as KeyboardEvent.code) and what it types without modifiers, with \x1f between them. The
- * last two may be left out. a: it went down, b: again, because it is held.
+ * last two may be left out. a: it went down, b: again, because it is held, c: 1 while an input method composes with it, plus 2
+ * if it came up because the window lost the keyboard, plus 4 if it waits for BN_OP_PASS_KEY. The time is that of the key.
+ * BN_EV_PRESS: a: clicks, b c: the place in the node, d: 1 + the number of the finger that pressed, or 0. `text`: the place in the
+ * window. Nothing but `a` for a press by a key.
+ * BN_EV_WHEEL: a b: the steps or points, c: they are points. `text`: the place in the node and in the window.
  * BN_EV_DROP_FILES and BN_EV_DROP_TEXT: a b are the place in the node. */
 /* For tests, besides these: an input method shows this text, which is not part of the field yet. */
 enum { BN_PROBE_COMPOSE = 100 };
@@ -458,7 +610,8 @@ enum { BN_PROBE_COMPOSE = 100 };
  * changed and all text has to be measured anew, `mods` holds these bits, `code` the system, and
  * `text` numbers with \x1f between them, or nothing: the safe area (top, right, bottom, left,
  * keyboard on screen), and then, if the system's own buttons lie over the content, the height of
- * their bar and how far they reach in from the left and from the right. BN_ENV_BARE says that the
+ * their bar and how far they reach in from the left and from the right, and then how many milliseconds the keyboard
+ * on the screen takes to come or go, and the four numbers of its curve. BN_ENV_BARE says that the
  * system draws no title bar. With BN_ENV_CORE_KEYS the host sends every Tab as a key and moves neither
  * the focus nor what scrolls by itself: the core does. */
 enum { BN_ENV_DARK = 1, BN_ENV_LESS_MOTION = 2, BN_ENV_CONTRAST = 4, BN_ENV_RTL = 8, BN_ENV_ACTIVE = 16, BN_ENV_TOUCH = 32, BN_ENV_APPLE = 64, BN_ENV_CORE_KEYS = 128,
@@ -466,7 +619,45 @@ enum { BN_ENV_DARK = 1, BN_ENV_LESS_MOTION = 2, BN_ENV_CONTRAST = 4, BN_ENV_RTL 
 enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_WEB };
 #define BN_EVENT_HEAD (1 + 8 + 8 * 5 + 4 * 3)
 
-/* What a host has to do for version 4, besides reading operations with bn_next_op:
+/* What a host has to do about fingers, fields and drops. Everything here is new in version 4 and can be left out: what is missing
+ * then does nothing, and says nothing wrong.
+ *
+ * - Fingers. The innermost node with BN_WANTS_POINTER hears of each finger that goes down in it, with its
+ *   number, until that is lifted, wherever it goes: down, every move, up, or cancelled if the system takes it.
+ *   So it does of a mouse, also without a button (BN_POINTER_HOVER), and of its buttons at the side, 3 and 4,
+ *   which go to the window's own node (1) if nothing else wants them. The core makes drags, pinches and long
+ *   presses of it.
+ * - Such a node with BN_OP_TOUCH and without `for_good` shares its fingers: presses, scroll views and the menu
+ *   work as if it were not there, but a finger that goes one of its `ways` must not scroll anything yet.
+ *   BN_OP_FINGER follows as soon as it is clear whose it is. With 0 it may scroll, from where it is by then.
+ *   With a node all else that the finger did is over: no press, no scrolling, no menu; send BN_EV_ACTIVE and
+ *   BN_EV_SCROLLING for what ended, and go on with BN_EV_POINTER. Both can come more than once for a finger.
+ * - `leaves`: such a finger is the node's, too, until it has gone one of these ways and something around the node can
+ *   scroll with it. Then the node hears BN_POINTER_CANCEL. A mouse stays with the node.
+ * - `slop`: the node takes fingers and presses there, too, unless something in front does.
+ * - `finds` when looking for what is under the pointer.
+ * - BN_WANTS_PINCH: BN_EV_PINCH for the gesture of a touchpad, and the wheel with Ctrl held as BN_EV_WHEEL.
+ * - The menu of a node (BN_EV_CONTEXT) by holding a finger down: not where a node inside of it has `long_ms`.
+ * - BN_WANTS_SCROLL_STATE: BN_EV_SCROLLING when that changes, while something is pulled past its edge with each
+ *   step.
+ * - Scrolling as `BnScroll` says. A node with a `zoom_max` that is not 1 zooms by itself, with two fingers, a
+ *   touchpad, Ctrl and the wheel, and tells it with BN_EV_ZOOMED, then BN_EV_SCROLL: its offset counts in
+ *   points as they are shown.
+ * - BN_EV_OFFER whenever something is dragged over another node or place, with what the system tells before it
+ *   is let go. It may be let go if BN_OP_TAKE_DROP says so, and until that comes if the node has BN_WANTS_DROP.
+ *   Then BN_EV_DROP. A picture that is in no file goes into one of the host's own, with BN_GOODS_FILE and `t`.
+ * - BN_OP_TYPING for the keyboard, what the system fills in and how return works: with BN_DOES_SEND it sends
+ *   BN_EV_SUBMIT also in a field of several lines, where Shift or Alt with it break the line.
+ *   BN_DOES_SEND_AND_LEAVE is BN_DOES_SEND: the core takes the focus away.
+ * - BN_OP_TAKE_KEYS: hold these back from the field that has the focus, or its input method, and send them as
+ *   BN_EV_KEY with c: 4. BN_OP_PASS_KEY answers each: with 1 the field gets it after all. Never hold back what
+ *   is typed into a field with `secret`.
+ * - BN_OP_TYPE_INTO: while no field has the focus, and input methods are off for that, give the focus to this
+ *   one as soon as an input method begins to compose. Letters come by BN_OP_INSERT without that.
+ * - BN_EV_KEY also when a key comes up, and for all that are down with c: 2 when the window loses the keyboard.
+ * - `text` and `lines` of BN_OP_ACCESS, for a screen reader that goes through a text by letter, word and line.
+ *
+ * What a host has to do for version 4, besides reading operations with bn_next_op:
  *
  * - Send BN_EV_FACTS: whatever of it the platform knows.
  * - A user who quits the app, a logout and SIGTERM come as BN_EV_CLOSE with their code. The loop then

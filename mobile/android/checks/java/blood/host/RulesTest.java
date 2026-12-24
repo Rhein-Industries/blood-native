@@ -185,11 +185,11 @@ public class RulesTest {
         s.mouse(MotionEvent.ACTION_DOWN, s.spot(board, 30, 15), MotionEvent.BUTTON_SECONDARY, 0);
         s.mouse(MotionEvent.ACTION_MOVE, s.spot(board, 60, 15), MotionEvent.BUTTON_SECONDARY, 0);
         s.mouse(MotionEvent.ACTION_UP, s.spot(board, 60, 15), 0, 0);
-        assertEquals("POINTER board 10 5 1 code=512\nPOINTER board 20 5 1 code=513\nPOINTER board 20 5 1 code=514\n", heard());
+        assertEquals("POINTER board 10 5 1 code=" + (4 << 24 | 512) + " \"10.0|125.0\"\nPOINTER board 20 5 1 code=" + (4 << 24 | 513) + " \"20.0|125.0\"\nPOINTER board 20 5 1 code=514 \"20.0|125.0\"\n", heard());
         Stage.pass(1000);
         s.mouse(MotionEvent.ACTION_DOWN, s.spot(board, 30, 15), MotionEvent.BUTTON_TERTIARY, 0);
         s.mouse(MotionEvent.ACTION_UP, s.spot(board, 30, 15), 0, 0);
-        assertEquals("POINTER board 10 5 1 code=256\nPOINTER board 10 5 1 code=258\n", heard());
+        assertEquals("POINTER board 10 5 1 code=" + (2 << 24 | 256) + " \"10.0|125.0\"\nPOINTER board 10 5 1 code=258 \"10.0|125.0\"\n", heard());
         // Neither presses a button, and the second one asks for the menu around it.
         s.mouse(MotionEvent.ACTION_DOWN, s.middle(s.find("in row")), MotionEvent.BUTTON_SECONDARY, 0);
         s.mouse(MotionEvent.ACTION_UP, s.middle(s.find("in row")), 0, 0);

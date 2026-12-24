@@ -133,25 +133,28 @@ public class EventsTest {
         assertEquals("HOVER press 0\n", heard());
     }
 
+    /** In the code of a pointer: a finger points, and the first button is down. */
+    private static final int TOUCH = 1 << 16, HELD = 1 << 24;
+
     @Test public void placesAreThoseInsideOfATurnedNode() {
         heard();
         // The quarter turn has taken its upper left corner to the upper right.
         NodeView press = s.find("press");
         s.finger(MotionEvent.ACTION_DOWN, s.spot(press, (50 + 30 + 10 + 10 - 5) * 3, (10 - 30 + 15) * 3));
         s.finger(MotionEvent.ACTION_UP, s.spot(press, (50 + 30 + 10 + 10 - 5) * 3, (10 - 30 + 15) * 3));
-        assertEquals("ACTIVE turned 1\nPOINTER turned 15 5 1\nPOINTER turned 15 5 1 code=2\nACTIVE turned 0\nPRESS turned 1\n", sorted(heard()));
+        assertEquals("ACTIVE turned 1\nPOINTER turned 15 5 1 1 code=" + (TOUCH | HELD) + " \"105.0|215.0\"\nPOINTER turned 15 5 1 1 code=" + (TOUCH | Events.UP) + " \"105.0|215.0\"\nACTIVE turned 0\nPRESS turned 1\n", sorted(heard()));
         s.finger(MotionEvent.ACTION_DOWN, s.spot(press, (120 + 30) * 3, 20 * 3));
-        assertTrue(heard().contains("POINTER large 15 10 1\n"));
+        assertTrue(heard().contains("POINTER large 15 10 1 1 code=" + (TOUCH | HELD) + " "));
         s.finger(MotionEvent.ACTION_UP, s.spot(press, (120 + 30) * 3, 20 * 3));
         heard();
         s.finger(MotionEvent.ACTION_DOWN, s.spot(press, (170 + 20) * 3, 15 * 3));
-        assertTrue(heard().contains("POINTER slanted 5 15 1\n"));
+        assertTrue(heard().contains("POINTER slanted 5 15 1 1 code=" + (TOUCH | HELD) + " "));
         s.finger(MotionEvent.ACTION_UP, s.spot(press, (170 + 20) * 3, 15 * 3));
     }
 
     /** The order of an active node and a pointer in it is free. */
     private static String sorted(String heard) {
-        return heard.replace("POINTER turned 15 5 1\nACTIVE turned 1\n", "ACTIVE turned 1\nPOINTER turned 15 5 1\n");
+        return heard.replaceFirst("(POINTER turned [^\n]*\n)(ACTIVE turned 1\n)", "$2$1");
     }
 
     @Test public void twoFingersDoTwoThings() {

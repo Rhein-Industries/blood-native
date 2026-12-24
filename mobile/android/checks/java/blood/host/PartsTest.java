@@ -235,6 +235,92 @@ public class PartsTest {
         assertEquals("board:Down:100,50 board:Move:100,55 board:Up:100,55 ", log());
     }
 
+    // ---- gestures of the core ----
+
+    @Test public void aRowOfTheCoresIsSwipedPressedHeldAndScrolledWith() {
+        open("gestures");
+        NodeView list = scroller("Row 1");
+        // The way of the drag is the row's.
+        float[] at = on("Row 2");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, -80, 4);
+        s.finger(MotionEvent.ACTION_UP, at);
+        Stage.idle();
+        assertTrue(log(), log().matches("pan-2:Start:-\\d+ (pan-2:Move:-\\d+ )*pan-2:End:-\\d+ "));
+        assertEquals("nothing scrolls meanwhile", 0, list.getScrollY());
+        // Any other way scrolls, and says nothing.
+        int before = log().length();
+        at = on("Row 4");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 2, -100);
+        still(at);
+        assertTrue("" + list.getScrollY(), list.getScrollY() > px(70));
+        assertEquals("", log().substring(before));
+        list.scrolling.stop();
+        list.scrolling.to(0, 0);
+        Stage.pass(400);
+        s.tap(s.find("Row 3"));
+        Stage.pass(400);
+        assertEquals("press-3 ", log().substring(before));
+        before = log().length();
+        at = on("Row 1");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        s.watch(900);
+        assertEquals("long-1 ", log().substring(before));
+        s.finger(MotionEvent.ACTION_UP, at);
+        Stage.pass(400);
+        assertEquals("a long press is no press", "long-1 ", log().substring(before));
+    }
+
+    @Test public void aSheetOfTheCoresTakesTheFingerOnceItsListIsAtItsTop() {
+        open("gestures");
+        NodeView list = scroller("Line 1");
+        float[] at = on("Line 2");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 0, -60);
+        assertTrue("" + list.getScrollY(), list.getScrollY() > px(30));
+        assertEquals("", log());
+        at = drag(at, 0, 140);
+        assertEquals(0, list.getScrollY());
+        assertTrue(log(), log().startsWith("sheet:Start:"));
+        // On the way back the list goes on.
+        at = drag(at, 0, -200);
+        assertTrue("" + list.getScrollY(), list.getScrollY() > px(40));
+        still(at);
+        assertTrue(log(), log().contains("sheet:Move:") && !log().contains("sheet:Start: sheet:Start"));
+    }
+
+    @Test public void twoFingersPinch() {
+        open("gestures");
+        float[] at = on("Picture"), a = by(at, -20, 0), b = by(at, 20, 0);
+        s.finger(MotionEvent.ACTION_DOWN, a);
+        s.fingers(MotionEvent.ACTION_POINTER_DOWN | 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT, a, b);
+        for (int i = 1; i <= 4; i++) {
+            Stage.pass(16);
+            s.fingers(MotionEvent.ACTION_MOVE, by(a, -5 * i, 0), by(b, 5 * i, 0));
+        }
+        Stage.idle();
+        assertTrue(log(), log().startsWith("pinch:Start:100 ") && log().contains("pinch:Move:200 "));
+        s.fingers(MotionEvent.ACTION_POINTER_UP | 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT, by(a, -20, 0), by(b, 20, 0));
+        s.finger(MotionEvent.ACTION_UP, by(a, -20, 0));
+        Stage.idle();
+        assertTrue(log(), log().trim().endsWith("pinch:End:200"));
+    }
+
+    @Test public void aSmallButtonIsHitBesideItAndALayerLetsTheRestThrough() {
+        open("gestures");
+        float[] at = on("x");
+        s.finger(MotionEvent.ACTION_DOWN, by(at, 0, 18));
+        s.finger(MotionEvent.ACTION_UP, by(at, 0, 18));
+        Stage.pass(500);
+        assertEquals("tiny ", log());
+        at = by(on("x"), 80, 0);
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        s.finger(MotionEvent.ACTION_UP, at);
+        Stage.pass(500);
+        assertEquals("tiny ground at:190,48:true ", log());
+    }
+
     // ---- what scrolls in what scrolls ----
 
     @Test public void theInnerListHandsTheFingerOn() {

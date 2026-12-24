@@ -225,6 +225,21 @@ final class Stage {
         e.recycle();
     }
 
+    /** Two fingers at once. */
+    void fingers(int action, float[] a, float[] b) {
+        MotionEvent.PointerProperties[] who = {new MotionEvent.PointerProperties(), new MotionEvent.PointerProperties()};
+        MotionEvent.PointerCoords[] where = {new MotionEvent.PointerCoords(), new MotionEvent.PointerCoords()};
+        for (int i = 0; i < 2; i++) {
+            who[i].id = i;
+            who[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            where[i].x = (i == 0 ? a : b)[0];
+            where[i].y = (i == 0 ? a : b)[1];
+        }
+        MotionEvent e = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 2, who, where, 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        view.dispatchTouchEvent(e);
+        e.recycle();
+    }
+
     void mouse(int action, float[] at, int buttons, int meta) {
         long now = SystemClock.uptimeMillis();
         if (action == MotionEvent.ACTION_DOWN) down = now;

@@ -1,0 +1,241 @@
+// Ported in part from nsh crates/nsh-core/src/element/builder.rs and element/responder.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What a node does with fingers, for whoever declares it: presses with their place, long presses, drags,
+/// pinches, and fingers as they are. See `touch.blood` for how the core tells them apart.
+namespace native
+
+// ---- presses ----
+
+/// Sends `msg` when a finger, the pointer or the space bar goes down on the node called `key`, declared just
+/// before. A press may still come of it, or not.
+pub fn View.on_press_down<Msg>(mut v: View<Msg>, key: str, move msg: Msg) {
+    let .Some(id) = v.latest(key) else { return }
+    let _ = v.amend(id) { mut n => n.wants |= WANTS_ACTIVE }
+    if v.happened is .Some(e) && e.id == id && e.what is .Down { v.send(move msg) }
+}
+
+/// Sends `msg` when what went down on the node called `key` is up again, or no longer about to press it.
+pub fn View.on_press_up<Msg>(mut v: View<Msg>, key: str, move msg: Msg) {
+    let .Some(id) = v.latest(key) else { return }
+    let _ = v.amend(id) { mut n => n.wants |= WANTS_ACTIVE }
+    if v.happened is .Some(e) && e.id == id && e.what is .Up { v.send(move msg) }
+}
+
+/// Makes a message of where the node called `key`, declared just before, was pressed: `v.on_press_at("map") { p
+/// => .Pin(p.at) }`. It comes besides the message of a `pressable`.
+pub fn View.on_press_at<Msg>(mut v: View<Msg>, key: str, send: (Pressed) -> Msg) {
+    let .Some(id) = v.latest(key) else { return }
+    if v.press_at(id) is .Some(p) { v.send(send(p)) }
+}
+
+/// Where the node `id` was pressed, if that is the event on its way, for components. Also after the node took
+/// the press.
+pub fn View.press_at<Msg>(mut v: View<Msg>, id: u64) -> Option<Pressed> {
+    let _ = v.amend(id) { mut n => n.wants |= WANTS_PRESS }
+    match v.happened { .Some(e) if e.id == id => match e.what { .Press(p) => .Some(p), _ => .None }, _ => .None }
+}
+
+/// How long a press has to last.
+pub struct LongPressOptions {
+    /// In milliseconds.
+    pub after: f64 = 500.0
+    /// What a screen reader calls it, whose users cannot hold a finger down: `Show the menu`. Without one they
+    /// are not offered it.
+    pub label: str = ""
+    pub enabled: bool = true
+}
+
+/// Sends `msg` when a finger or the main button of the mouse is held down on the node called `key`, declared just
+/// before, without moving. No press comes of that finger then. A node that wants nothing else leaves
+/// short presses to what is around it. A menu that the user asks for otherwise as well, with the secondary button,
+/// belongs to `WANTS_CONTEXT`.
+pub fn View.on_long_press<Msg>(mut v: View<Msg>, key: str, move msg: Msg, move options: LongPressOptions = LongPressOptions {}) {
+    let .Some(id) = v.latest(key) else { return }
+    if v.long_press_at(id, move options).is_some() { v.send(move msg) }
+}
+
+/// `on_long_press` for components: where it was, if that is the event on its way.
+pub fn View.long_press_at<Msg>(mut v: View<Msg>, id: u64, move options: LongPressOptions = LongPressOptions {}) -> Option<Pressed> {
+    if !options.enabled { return .None }
+    let after = options.after.max(0.0)
+    v.mem.touches.wishes.push(Wished { id, wish: .Long(after) })
+    let _ = v.amend(id) { mut n =>
+        n.wants |= WANTS_TOUCH
+        n.touch.long = after
+        if !options.label.is_empty() { n.access.actions.push(AccessAction { name: "longpress", label: options.label.clone() }) }
+    }
+    let p: Option<Pressed> = match v.event {
+        .Some(e) if e.id == id => match e.input {
+            .LongPress(p) => .Some(p)
+            .Action("longpress") => {
+                let b = v.mem.bounds_of(id) ?? layout.Rect {}
+                let at = layout.Point { x: b.w / 2.0, y: b.h / 2.0 }
+                .Some(Pressed { at, window: layout.Point { x: b.x + at.x, y: b.y + at.y } })
+            }
+            _ => .None
+        }
+        _ => .None
+    }
+    if p.is_some() { v.stop() }
+    p
+}
+
+/// Lets the node called `key`, declared just before, take fingers so far beyond its edges, for each side: a small
+/// button is easier to hit then. It is not drawn, and moves nothing. What is declared later goes first where both
+/// reach.
+pub fn View.press_area<Msg>(mut v: View<Msg>, key: str, more: Sides) {
+    if v.latest(key) is .Some(id) { let _ = v.amend(id) { mut n => n.touch.slop = more } }
+}
+
+/// Sets what of the node called `key`, declared just before, can be pointed at.
+pub fn View.pointing<Msg>(mut v: View<Msg>, key: str, what: Pointing) {
+    let .Some(id) = v.latest(key) else { return }
+    let _ = v.amend(id) { mut n =>
+        n.look.inert = what == .None
+        n.touch.finds = if what == .None { Option<Pointing>.None } else { .Some(what) }
+    }
+}
+
+/// Lets the node `id`, which wants the pointer for itself, leave fingers that go `way` to what scrolls around it. It
+/// has each finger until that has gone so far, and then hears `.Cancel`. A row to be swiped in a list leaves
+/// `.Vertical`, and a page that takes only taps from a finger leaves `.Any`. It may stop to while the finger
+/// rests on it, to be dragged from then on. A mouse always drags the node. What asks for a drag with `on_pan`
+/// says its way there, and needs none of this.
+pub fn View.leave_ways<Msg>(mut v: View<Msg>, id: u64, way: PanWay) { let _ = v.amend(id) { mut n => n.touch.leaves = way.bits() } }
+
+// ---- drags ----
+
+/// Makes a message of each step of a drag on the node called `key`, declared just before:
+///
+///     v.on_pan("sheet", PanOptions { way: .Down }) { p => .Pulled(p) }
+///     …
+///     .Pulled(p) => match p.phase {
+///         .Start | .Move => s.pulled = p.by.y
+///         .End => { s.open = p.by.y < 100.0 && p.speed.y < 500.0; s.pulled = 0.0 }
+///         .Cancel => s.pulled = 0.0
+///     }
+pub fn View.on_pan<Msg>(mut v: View<Msg>, key: str, options: PanOptions = PanOptions {}, send: (Pan) -> Msg) {
+    let .Some(id) = v.latest(key) else { return }
+    if v.pan_at(id, options) is .Some(p) { v.send(send(p)) }
+}
+
+/// `on_pan` for components: the step of a drag that is on its way to the node `id`.
+pub fn View.pan_at<Msg>(mut v: View<Msg>, id: u64, options: PanOptions = PanOptions {}) -> Option<Pan> {
+    if !options.enabled { return .None }
+    v.mem.touches.wishes.push(Wished { id, wish: .Pan(options) })
+    let _ = v.amend(id) { mut n =>
+        n.wants |= WANTS_TOUCH
+        n.touch.ways |= options.way.bits()
+    }
+    let p: Option<Pan> = match v.event { .Some(e) if e.id == id => match e.input { .Pan(p) => .Some(p), _ => .None }, _ => .None }
+    if p.is_some() { v.stop() }
+    p
+}
+
+/// The drag of the node called `key` in this container that is on its way, to draw it where the finger is.
+pub fn View.pan_of<Msg>(v: View<Msg>, key: str) -> Option<Pan> { v.mem.pan_of(v.id_of(key)) }
+
+/// `View.pan_of` for the node `id`.
+pub fn Memory.pan_of(m: Memory, id: u64) -> Option<Pan> {
+    for i in 0..m.touches.tracks.len() {
+        if m.touches.tracks[i].id != id || m.touches.tracks[i].pinch || m.touches.tracks[i].stage != .Goes { continue }
+        if m.track_event(i, .Move, layout.Point {}).input is .Pan(p) { return .Some(p) }
+    }
+    .None
+}
+
+// ---- pinches ----
+
+/// Makes a message of each step of a pinch on the node called `key`, declared just before: with two fingers, on
+/// a touchpad, or by turning the wheel while Ctrl is held. A drag may go on at the same time.
+pub fn View.on_pinch<Msg>(mut v: View<Msg>, key: str, send: (Pinch) -> Msg) {
+    let .Some(id) = v.latest(key) else { return }
+    if v.pinch_at(id) is .Some(p) { v.send(send(p)) }
+}
+
+/// `on_pinch` for components.
+pub fn View.pinch_at<Msg>(mut v: View<Msg>, id: u64) -> Option<Pinch> {
+    v.mem.touches.wishes.push(Wished { id, wish: .Pinch })
+    let _ = v.amend(id) { mut n => n.wants |= WANTS_TOUCH | WANTS_PINCH }
+    let p: Option<Pinch> = match v.event { .Some(e) if e.id == id => match e.input { .Pinch(p) => .Some(p), _ => .None }, _ => .None }
+    if p.is_some() { v.stop() }
+    p
+}
+
+/// The pinch of the node called `key` in this container that is on its way.
+pub fn View.pinch_of<Msg>(v: View<Msg>, key: str) -> Option<Pinch> { v.mem.pinch_of(v.id_of(key)) }
+
+/// `View.pinch_of` for the node `id`.
+pub fn Memory.pinch_of(m: Memory, id: u64) -> Option<Pinch> {
+    for i in 0..m.touches.tracks.len() {
+        if m.touches.tracks[i].id != id || !m.touches.tracks[i].pinch || m.touches.tracks[i].stage != .Goes { continue }
+        if m.track_event(i, .Move, layout.Point { x: 1.0 }).input is .Pinch(p) { return .Some(p) }
+    }
+    .None
+}
+
+// ---- fingers as they are ----
+
+/// The step of a finger or a mouse button that is on its way to the node `id` or something inside it, with its
+/// place inside of `id`: for a component that makes something of fingers that is none of the gestures.
+///
+/// Called before the children are declared it hears of a finger first, and may `stop` it for them; called after
+/// them it hears what they left. All go on to hear of it, presses and scrolling included, until one takes the
+/// finger with `take_finger`. The end of it for this node comes as `.Cancel` then. With `hover` it hears of
+/// the mouse without a button, too, and is drawn for each of its steps.
+pub fn View.pointer_at<Msg>(mut v: View<Msg>, id: u64, hover: bool = false) -> Option<Pointer> {
+    v.mem.touches.listeners.push(Listener { id, hover })
+    let _ = v.amend(id) { mut n => n.wants |= WANTS_TOUCH }
+    let .Some(p) = v.finger else { return .None }
+    if p.phase == .Hover && !hover || p.reach.only != 0 && p.reach.only != id { return .None }
+    let .Some(place) = place_in(v.path, id) else { return .None }
+    let end: Option<u64> = if p.reach.until == 0 { .None } else { place_in(v.path, p.reach.until) }
+    if place >= (end ?? v.path.len()) { return .None }
+    v.looked = true
+    .Some(Pointer { at: v.mem.inside(id, p.window), ..p })
+}
+
+/// The fingers that are down on the node `id` or something inside it, the first one first, to draw something where
+/// they are. Whoever asks is drawn again with each of their steps.
+pub fn View.fingers<Msg>(mut v: View<Msg>, id: u64) -> Vec<Pointer> {
+    v.mem.touches.shows.push(id)
+    let _ = v.amend(id) { mut n => n.wants |= WANTS_TOUCH }
+    [Pointer { at: v.mem.inside(id, f.now.window), ..f.now } for f in v.mem.touches.fingers if f.path.contains(id)]
+}
+
+/// Takes the finger that `pointer_at` told of for the node `id` alone: what was scrolled or pressed with it ends.
+/// Returns whether it was granted. Of several that ask, one around the others gets it, and the one that had it
+/// hears `.Cancel`. With `keep` nobody else can take it any more, and who asks is refused.
+pub fn View.take_finger<Msg>(mut v: View<Msg>, id: u64, finger: u32, keep: bool = false) -> bool {
+    let .Some(at) = v.mem.finger(finger) else { return false }
+    let f: view Finger = v.mem.touches.fingers[at]
+    let .Some(place) = place_in(f.path, id) else { return false }
+    if f.holder != 0 && f.holder != id {
+        let nearer = match place_in(f.path, f.holder) { .Some(p) => p > place, .None => false }
+        if f.keeps || nearer { return false }
+    }
+    v.mem.hold(at, id, keep)
+    true
+}
+
+/// Gives a finger back that `take_finger` took, so that it scrolls again and others hear of it.
+pub fn View.leave_finger<Msg>(mut v: View<Msg>, id: u64, finger: u32) {
+    let .Some(at) = v.mem.finger(finger) else { return }
+    if v.mem.touches.fingers[at].holder != id { return }
+    v.mem.touches.fingers[at].holder = 0
+    v.mem.touches.fingers[at].keeps = false
+    v.mem.touches.fingers[at].free = false
+    v.mem.free(at)
+}
+
+/// What just happened to one node, for what is attached to it from outside, whoever takes the event.
+@derive(Copy) priv struct Happened { id: u64, what: What }
+@derive(Copy) priv enum What { Down, Up, Press(Pressed) }
+
+priv fn happened_in(e: Event) -> Option<Happened> {
+    let what: What = match e.input {
+        .Active(on) => if on { .Down } else { .Up }
+        .Press { mods, clicks, at, window, by } => .Press(Pressed { at, window, mods, clicks, by })
+        _ => return .None
+    }
+    .Some(Happened { id: e.id, what })
+}

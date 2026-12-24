@@ -78,8 +78,8 @@ export class Disk {
   async write(names, _, bytes) {
     if (!names.length) throw failed(409, 'this is a folder')
     const inside = await this.into(names.slice(0, -1), true)
+    if (!FileSystemFileHandle.prototype.createWritable) return this.writeAside(names, bytes)
     const handle = await inside.getFileHandle(names.at(-1), { create: true })
-    if (!handle.createWritable) return this.writeAside(names, bytes)
     const out = await handle.createWritable()
     try {
       await out.write(bytes)
@@ -105,7 +105,7 @@ export class Disk {
     })
     if (answer) throw Object.assign(new Error(answer.message), { name: answer.name })
     const inside = await this.into(names.slice(0, -1))
-    await (await inside.getFileHandle(part)).move(names.at(-1))
+    await (await inside.getFileHandle(part)).move(inside, names.at(-1))
     return {}
   }
 

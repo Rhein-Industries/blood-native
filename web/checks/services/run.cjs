@@ -101,10 +101,13 @@ function check(what, got, want) {
 const home = () => `http://localhost:${server.address().port}/app/`
 
 async function open(browser, at = '', options = {}) {
-  const { permissions, ...rest } = options
-  const context = await browser.newContext({ viewport: { width: 600, height: 500 }, ...rest, ...(isChromium && permissions ? { permissions } : {}) })
+  const { permissions, keeps, ...rest } = options
+  const all = { viewport: { width: 600, height: 500 }, ...rest, ...(isChromium && permissions ? { permissions } : {}) }
+  // WebKit has private files only outside of private windows, which all others here are.
+  const context = keeps ? await engine.launchPersistentContext(keeps, all) : await browser.newContext(all)
   const page = await context.newPage()
-  page.on('pageerror', (e) => { failed++; console.log(`FAIL  error on the page: ${e.stack}`) })
+  // WebKit calls a request that fails an error of the page as well, though the app hears of it.
+  page.on('pageerror', (e) => { if (name === 'webkit' && e.message.includes('due to access control checks')) return; failed++; console.log(`FAIL  error on the page: ${e.message} ${e.stack}`) })
   if (process.env.LOUD) page.on('console', (m) => console.log('   ', m.text()))
   await page.goto(home() + at)
   await ready(page)
@@ -374,7 +377,8 @@ async function checkSockets(browser) {
 }
 
 async function checkFiles(browser) {
-  const page = await open(browser, '', { acceptDownloads: true })
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'services-'))
+  const page = await open(browser, '', { acceptDownloads: true, keeps: profile })
   const chosen = async (what, files) => {
     const [chooser] = await Promise.all([page.waitForEvent('filechooser'), press(page, what)])
     await chooser.setFiles(files)
@@ -411,15 +415,18 @@ async function checkFiles(browser) {
   check('  a browser that lets only workers write does it so', [await ask('write', 'a/b.txt', 'long before'), await ask('write', 'a/b.txt', 'by hand'), await ask('read file', 'a/b.txt'), await ask('list', 'a')], ['write 200 ', 'write 200 ', 'read 200 by hand', 'list b.txt:false:7:true'])
   check('  nothing failed', await page.evaluate(() => failures), [])
   await page.context().close()
+  fs.rmSync(profile, { recursive: true, force: true })
 }
 
 async function checkClipboard(browser) {
   const page = await open(browser, '', { permissions: ['clipboard-read', 'clipboard-write'] })
   await press(page, 'copy', 'plain', '<b>bold</b>')
   check('text goes to the clipboard with its HTML', await lines(page, 1), ['copied 200 '])
-  await act(page, 'paste')
+  await press(page, 'paste')
   const [clip] = await lines(page, 1)
-  check('  and comes back', [clip.startsWith('clip clip plain|'), clip.includes('<b>bold</b>')], [true, true])
+  // This WebKit lets no page read the clipboard, and this Firefox gives no pictures back: a bare page gets the same.
+  if (name === 'webkit') check('  the app hears that it may not read it', clip.startsWith('clip 0 '), true)
+  else check('  and comes back', [clip.startsWith('clip clip plain|'), clip.includes('<b>bold</b>')], [true, true])
   await page.locator('.bn-field').focus()
   await act(page, 'pastes', 'told')
   await page.keyboard.press('Control+v')
@@ -431,14 +438,14 @@ async function checkClipboard(browser) {
   check('  or left to the app', await page.locator('.bn-field').inputValue(), 'plain')
   await press(page, 'copy image')
   check('a picture goes to the clipboard', await lines(page, 1), ['copied 200 '])
-  await act(page, 'paste')
+  await press(page, 'paste')
   const [image] = await lines(page, 1)
-  check('  and comes back', /^clip clip \|.*\|false\|1 files; image.png image\/png (\d+) \1 true 0x0$/.test(image), true)
+  if (isChromium) check('  and comes back', /^clip clip \|.*\|false\|1 files; image.png image\/png (\d+) \1 true 0x0$/.test(image), true)
   await page.locator('.bn-field').focus()
   await page.keyboard.press('Control+v')
   const [pasted] = await lines(page, 1)
   // More than the 100 bytes that the app wants, if the browser has written it anew.
-  check('  and into a field', /^web.pasted clip \|.*\|true\|1 files; image.png image\/png \d+ \d+ (true|false) 0x0$/.test(pasted), true)
+  if (isChromium) check('  and into a field', /^web.pasted clip \|.*\|true\|1 files; image.png image\/png \d+ \d+ (true|false) 0x0$/.test(pasted), true)
   await act(page, 'pastes')
   await page.keyboard.press('Control+v')
   await rest(page)

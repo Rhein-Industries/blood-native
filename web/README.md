@@ -132,10 +132,11 @@ were run, once and with an older Playwright: they passed in Firefox 113, and sto
 and WebKit 16.4, where the checks themselves use what those lack. Never run so far: Safari itself, keyboards on the
 screens of phones, and screen readers.
 
-`web/checks/services` checks what the browser does for an app: its history, a server, files, the clipboard. That was run in
-Chromium only. The color of the screen, notifications, the number on an icon and the keys for music are checked against
-stand-ins, as nobody but a user can work them, and how older Safaris write files is checked in Chromium by taking the
-newer way from it.
+`web/checks/services` checks what the browser does for an app: its history, a server, files, the clipboard. It was
+run in Chromium 159, Firefox 155 and WebKit 26.6. That WebKit lets no page read the clipboard, and that Firefox gives no
+pictures back, so both are left out there. The color of the screen, notifications, the number on an icon and the keys
+for music are checked against stand-ins, as only a user can work them. How older Safaris write files is checked by
+taking the newer way from the browser.
 
 ## Content policy
 

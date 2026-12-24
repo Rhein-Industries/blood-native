@@ -1,0 +1,149 @@
+// Ported from nsh crates/nsh-base/src/editor/hooks.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// What is under the pointer, and when it has rested there long enough to
+// say something about it. nsh waits with a timer of its own; here the host
+// has the clock, and asks again when `due_ms` says so.
+namespace codeedit
+
+/// How long the pointer rests before what is under it is worth a popup.
+const HOVER_MS: f64 = 150.0
+
+/// What is under a point of the text.
+@derive(Copy, Eq, Show)
+struct Hit {
+    /// The char under it; without one (`over` false), the nearest place for a
+    /// caret.
+    offset: u64,
+    /// Whether there is a char: not past a line's end, left of the text or
+    /// below it.
+    over: bool,
+}
+
+/// What is under `at`; a row past the last is below the text.
+fn hit<L: editing.RowLayout>(text: editing.Rope, rows: L, at: editing.RowPlace) -> Hit {
+    let last = rows.row_count() - 1
+    let near = text.clip(rows.offset_at(std.num.min(at.row, last), at.x))
+    if at.x < 0.0 || at.row > last {
+        return Hit { offset: near, over: false }
+    }
+    let row = rows.row_range(at.row)
+    if rows.locate(near).x > at.x {
+        // The nearest border is right of the point, which is over the cluster
+        // before it.
+        let before = near > row.start
+        return Hit { offset: if before { text.prev_cluster(near) } else { near }, over: before }
+    }
+    Hit { offset: near, over: near < row.end }
+}
+
+/// The word, or the run of blanks or punctuation, that the char at `offset`
+/// is in.
+fn word_under(text: editing.Rope, offset: u64, word_chars: str) -> editing.Span {
+    let word = editing.word_range(text, offset, word_chars)
+    // At a word's end `word_range` gives that word, as a double click there
+    // selects it.
+    if word.contains(offset) { word } else { editing.Span { start: offset, end: text.next_cluster(offset) } }
+}
+
+@derive(Copy)
+priv struct Resting {
+    at: editing.RowPlace,
+    mods: editing.Mods,
+    since_ms: f64,
+}
+
+/// The pointer over an editor's text.
+struct Hover {
+    priv pointer: Option<Resting> = .None,
+    /// Something waits for it to rest.
+    priv waiting: bool = false,
+    /// The word last told of, until its hover ends.
+    priv word: Option<editing.Span> = .None,
+}
+
+fn Hover.new() -> Hover { Hover {} }
+
+/// What a move of the pointer, or its rest, means for what the host shows.
+@derive(Copy, Eq, Show)
+enum HoverNews {
+    Nothing,
+    /// The pointer is over the char at `offset`: show what there is to say of
+    /// `word`, the word it is in. With other `mods` it is told again, as they
+    /// may ask for something else.
+    Over { offset: u64, word: editing.Span, mods: editing.Mods },
+    /// It is not over that word any more.
+    Ended,
+}
+
+/// The pointer moved to `at`, or the modifiers changed with it there. A move
+/// with a button held is a drag, which is no hover. While one is shown, the
+/// next word shows at once.
+fn Hover.moved<L: editing.RowLayout>(
+    mut h: Hover, text: editing.Rope, word_chars: str, rows: L, at: editing.RowPlace, mods: editing.Mods, held: bool,
+    now_ms: f64,
+) -> HoverNews {
+    if held {
+        return .Nothing
+    }
+    let other_mods = false
+    let since_ms = now_ms
+    if h.pointer is .Some(p) {
+        other_mods = p.mods != mods
+        // Only the modifiers changed: it rests since it came.
+        if p.at == at {
+            since_ms = p.since_ms
+        }
+    }
+    let pointer = Resting { at, mods, since_ms }
+    h.pointer = .Some(pointer)
+    let .Some(word) = h.word else {
+        h.waiting = true
+        return .Nothing
+    }
+    let under = hit(text, rows, at)
+    if under.over && word.start <= under.offset && under.offset < std.num.max(word.end, word.start + 1) {
+        return if other_mods { h.show(text, word_chars, rows, pointer) } else { .Nothing }
+    }
+    let next = h.show(text, word_chars, rows, pointer)
+    if next == .Nothing { h.end() } else { next }
+}
+
+/// When to call `rested`: None while nothing waits for the pointer to rest.
+fn Hover.due_ms(h: Hover) -> Option<f64> {
+    if h.waiting && h.pointer is .Some(p) { .Some(p.since_ms + HOVER_MS) } else { .None }
+}
+
+/// The time is `now_ms`: what the pointer is over, once it has rested.
+fn Hover.rested<L: editing.RowLayout>(mut h: Hover, text: editing.Rope, word_chars: str, rows: L, now_ms: f64) -> HoverNews {
+    let .Some(due) = h.due_ms() else { return .Nothing }
+    let .Some(pointer) = h.pointer else { return .Nothing }
+    if now_ms < due {
+        return .Nothing
+    }
+    h.waiting = false
+    h.show(text, word_chars, rows, pointer)
+}
+
+/// The pointer left the text.
+fn Hover.left(mut h: Hover) -> HoverNews {
+    h.pointer = .None
+    h.waiting = false
+    h.end()
+}
+
+/// The text changed or scrolled from under the pointer.
+fn Hover.end(mut h: Hover) -> HoverNews {
+    let ended = std.mem.replace(mut h.word, .None)
+    if ended is .Some(_) { .Ended } else { .Nothing }
+}
+
+priv fn Hover.show<L: editing.RowLayout>(
+    mut h: Hover, text: editing.Rope, word_chars: str, rows: L, p: Resting,
+) -> HoverNews {
+    let under = hit(text, rows, p.at)
+    if !under.over {
+        return .Nothing
+    }
+    let word = word_under(text, under.offset, word_chars)
+    h.word = .Some(word)
+    .Over { offset: under.offset, word, mods: p.mods }
+}

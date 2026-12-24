@@ -1,12 +1,13 @@
 /* Checks of the AppKit host that need no app: what the user does comes in as AppKit's own events,
  * and what the host makes of it is read through native_host.h and from the views. It goes beyond
  * `checks`: order and focus, transforms, transitions, VoiceOver, keys, selection, drops, overlays.
- * appkit_input_checks.m has more of what the user does, appkit_look_checks.m looks at pictures,
- * appkit_canvas_checks.m looks at drawings, appkit_rough_checks.m is less kind to the host.
+ * appkit_app_checks.m has what is about the app as a whole, appkit_input_checks.m more of what the user
+ * does, appkit_look_checks.m looks at pictures, appkit_canvas_checks.m looks at drawings, and
+ * appkit_rough_checks.m is less kind to the host.
  *
  * scripts/check-gnustep.sh runs them on Linux. On a Mac, in desktop/host:
  *   clang -fobjc-arc -framework AppKit -framework QuartzCore -framework CoreImage -framework CoreText \
- *       -framework CoreGraphics $(ls appkit*.m | grep -v gnustep) -x c post.c -o /tmp/appkit-checks && /tmp/appkit-checks */
+ *       -framework CoreGraphics -framework Network $(ls appkit*.m | grep -v gnustep) -x c post.c -o /tmp/appkit-checks && /tmp/appkit-checks */
 #import "appkit_checks.h"
 #include <math.h>
 #include <stdio.h>
@@ -794,6 +795,7 @@ int main(int argc, char **argv) {
     const Seen *env = event(BN_EV_ENV, 0);
     CHECK(env->a == 400); CHECK(env->b == 300);
     run_checks(own_checks, only);
+    run_checks(app_checks, only);
     run_checks(input_checks, only);
     run_checks(look_checks, only);
     run_checks(canvas_checks, only);

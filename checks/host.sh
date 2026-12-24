@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the GTK host with the address and undefined-behavior sanitizers, drives it with
-# checks/host.c and its window with checks/window.c, looks at its threads with the thread sanitizer, and
-# then at its memory without them. Needs clang, GTK 4, D-Bus, Openbox and Xvfb. Where labwc and wl-clipboard are
+# checks/host.c, its window with checks/window.c and its surroundings with checks/around.c, looks at its threads with the thread sanitizer, and
+# then at its memory without them. Needs clang, GTK 4, D-Bus, Openbox and Xvfb, and python3-gi with AT-SPI for what
+# screen readers get. Where labwc and wl-clipboard are
 # installed the window is checked on Wayland too.
 # Usage: checks/host.sh [SEEDS [UPDATES]]
 set -euo pipefail
@@ -19,6 +20,7 @@ flags=(-std=c17 -g -Wall -Wextra -Werror $(pkg-config --cflags gtk4 pangoft2))
 libs=($(pkg-config --libs gtk4 pangoft2 fontconfig x11) -lm)
 "$cc" "${flags[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined "${host[@]}" checks/host.c -o "$dir/host-asan" "${libs[@]}"
 "$cc" "${flags[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined "${host[@]}" checks/window.c -rdynamic -o "$dir/window-asan" "${libs[@]}"
+"$cc" "${flags[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined "${host[@]}" checks/around.c -o "$dir/around-asan" "${libs[@]}"
 "$cc" "${flags[@]}" -O1 -fsanitize=thread "${host[@]}" checks/host.c -o "$dir/host-tsan" "${libs[@]}"
 "$cc" "${flags[@]}" -O2 "${host[@]}" checks/host.c -o "$dir/host" "${libs[@]}"
 export GSK_RENDERER=${GSK_RENDERER:-cairo}
@@ -28,6 +30,12 @@ run() { if [ -n "${DISPLAY:-}" ]; then "$@"; else xvfb-run -a -s "-screen 0 1000
 run "$dir/host-asan" all "${1:-60}"
 GTK_A11Y=none run "$dir/host-asan" desktop
 for part in asked managed own drop start; do run "$dir/window-asan" $part; done
+for part in settings gnome portal term; do run "$dir/around-asan" $part; done
+python=
+for one in python3 python3.12 /usr/bin/python3; do
+    if "$one" -c "import gi; gi.require_version('Atspi', '2.0')" 2>/dev/null; then python=$one && break; fi
+done
+if [ -n "$python" ]; then run dbus-run-session -- "$python" checks/reader.py "$dir/around-asan"; else echo "screen readers: left out, it needs python3-gi and gir1.2-atspi-2.0"; fi
 if command -v labwc >/dev/null && command -v wl-paste >/dev/null; then CC=$cc checks/wayland.sh; else echo "Wayland: left out, it needs labwc and wl-clipboard"; fi
 code=0
 env -u DISPLAY -u WAYLAND_DISPLAY "$dir/host-asan" 2>"$dir/said" || code=$?

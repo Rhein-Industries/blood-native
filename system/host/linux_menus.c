@@ -106,6 +106,8 @@ static GPtrArray *read_entries(In *in) {
         e->check = in_u8(in);
         e->radio = in_u8(in);
         e->icon = in_text(in);
+        /* A symbol of Apple's and a second line, which panels here do not show. */
+        for (int i = 0; i < 2; i++) g_free(in_text(in));
         e->mods = in_u8(in);
         e->key = in_text(in);
         g_ptr_array_add(all, e);

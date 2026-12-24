@@ -66,12 +66,12 @@ static gboolean has_file(FcPattern *p, const char *path) {
 static void add_face(FcPattern *p, BnFont f, char *name) {
     FcChar8 *family;
     int slant = FC_SLANT_ROMAN;
-    double weight = 0;
-    FcRange *range;
+    double weight = FC_WEIGHT_REGULAR;
     if (FcPatternGetString(p, FC_FAMILY, 0, &family) != FcResultMatch) return;
     FcPatternGetInteger(p, FC_SLANT, 0, &slant);
     Face *n = g_new0(Face, 1);
-    n->any_weight = FcPatternGetRange(p, FC_WEIGHT, 0, &range) == FcResultMatch && FcPatternGetDouble(p, FC_WEIGHT, 0, &weight) != FcResultMatch;
+    /* A font with an axis for it has a range instead of one weight. */
+    n->any_weight = FcPatternGetDouble(p, FC_WEIGHT, 0, &weight) == FcResultTypeMismatch;
     n->name = g_strdup(name);
     n->family = g_strdup((const char *)family);
     n->own_weight = n->any_weight ? 400 : (int)FcWeightToOpenTypeDouble(weight);

@@ -21,6 +21,7 @@ pub struct Sizes {
     /// Stands for what all sizes depend on: the fonts and the pixels.
     priv seed: u64 = 0
     priv scale: f64 = 1.0
+    priv zoom: f64 = 1.0
 }
 
 priv const FEWEST_SLOTS: u64 = 4096
@@ -31,7 +32,8 @@ priv fn Sizes.new() -> Sizes { Sizes { slots: [std.cell.Cell.new(Slot {}) for _ 
 /// Makes room for a tree with this many leaves. Each is asked about up to four rooms.
 priv fn Sizes.fit(mut c: Sizes, leaves: u64, env: Env) {
     c.scale = if env.scale > 0.0 { env.scale } else { 1.0 }
-    c.seed = mix(env.fonts.to_u64(), c.scale.to_bits())
+    c.zoom = env.zoom
+    c.seed = mix(mix(env.fonts.to_u64(), c.scale.to_bits()), c.zoom.to_bits())
     let want = FEWEST_SLOTS
     while want < leaves * 8 { want *= 2 }
     if want <= c.slots.len() && want * 8 > c.slots.len() { return }
@@ -44,7 +46,7 @@ priv fn Sizes.fit(mut c: Sizes, leaves: u64, env: Env) {
 
 priv fn Sizes.set_of(c: Sizes, key: u64) -> u64 { (key >> 16) % (c.slots.len() / WAYS) * WAYS }
 
-priv fn Sizes.get(c: Sizes, key: u64) -> Option<layout.LeafSize> {
+fn Sizes.get(c: Sizes, key: u64) -> Option<layout.LeafSize> {
     let at = c.set_of(key)
     for i in at..at + WAYS {
         let slot = c.slots[i].get()
@@ -54,7 +56,7 @@ priv fn Sizes.get(c: Sizes, key: u64) -> Option<layout.LeafSize> {
     .None
 }
 
-priv fn Sizes.put(c: Sizes, key: u64, size: layout.LeafSize) {
+fn Sizes.put(c: Sizes, key: u64, size: layout.LeafSize) {
     let at = c.set_of(key)
     for i in at..at + WAYS {
         if c.slots[i].get().key == 0 {
@@ -85,8 +87,7 @@ priv layer Measured(nodes: view Vec<Node>, part: view Vec<u64>, skip: u64, sizes
         let key = mix(mix(mix(mix(n.stamp, sizes.seed), w.to_bits()), h.to_bits()), room.to_bits())
         if key == 0 { key = 1 }
         let size = sizes.get(key) ?? {
-            let blob = encode_content(n.content)
-            let own = Gauge.size(n.content, blob.view_of(), w, h, room)
+            let own = gauged(n.content, sizes.zoom, w, h, room)
             let whole = layout.LeafSize { w: pixels_up(own.w, scale), h: pixels_up(own.h, scale), baseline: own.baseline }
             sizes.put(key, whole)
             whole
@@ -167,6 +168,13 @@ pub struct Scene {
     /// The node that last had the focus, or the one before it once that is gone: Tab goes on from
     /// there. `0` if nothing had it yet.
     priv spot: u64 = 0
+    /// What the platform keeps of what the last pass declared, whether it knows of somebody who wants the
+    /// system's back, and where a gesture for that goes.
+    priv shown: Wanted = Wanted {}
+    priv has_back: bool = false
+    priv way_back: Option<WayBack> = .None
+    /// The zoom that the native views were made for.
+    priv zoom: f64 = 1.0
     /// How many updates in a row did not come to rest, although nothing happened. See `UNSETTLED`.
     priv unsettled: u64 = 0
 }
@@ -178,6 +186,12 @@ pub struct Update {
     pub ops: Vec<Op> = []
     pub commands: Vec<Command> = []
     pub quit: bool = false
+    /// What the program ends with, once `quit` is set, and whether it is to start again: `Cx.restart`.
+    pub code: i32 = 0
+    pub restart: bool = false
+    /// How many times its size a host draws all of this. `encode` takes it; a host that reads `ops` itself has to
+    /// multiply every length.
+    pub zoom: f64 = 1.0
     /// The app or the core did something with the event. A host that shares the keyboard or the wheel with
     /// others, such as a page in a browser, leaves them what is not used.
     pub used: bool = false
@@ -186,7 +200,7 @@ pub struct Update {
 /// An empty window.
 pub fn Scene.new(env: Env = Env {}) -> Scene {
     let mem = Memory.new()
-    mem.env = env
+    mem.tell_window(env, env.now)
     Scene { nodes: [], mem: move mem, sizes: Sizes.new() }
 }
 
@@ -447,8 +461,8 @@ priv const UNSETTLED: u64 = 20
 /// Declares the nodes for `state` and returns what has to change natively. Nobody hears what components
 /// send by themselves then: see `tick`.
 pub fn Scene.render<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View<Msg>) -> ()) -> Vec<Op> needs { Gauge } {
-    let drawn = s.declare(state, draw)
     let unheard: Vec<Later<Msg>> = []
+    let drawn = s.declare(state, draw, mut unheard)
     s.show(move drawn, state, draw, mut unheard)
 }
 
@@ -465,12 +479,14 @@ fn Scene.hear<S, Msg: Storable>(mut s: Scene, move event: Option<Event>, move pa
     let nodes = std.mem.take(mut v.nodes)
     let index = std.mem.replace(mut v.index, Map.new())
     let sent = std.mem.take(mut v.sent)
-    Drawn<Msg> { nodes: move nodes, index: move index, sent: move sent, looked: v.looked, taker }
+    let gone = std.mem.take(mut v.gone)
+    Drawn<Msg> { nodes: move nodes, index: move index, sent: move sent, gone: move gone, looked: v.looked, taker }
 }
 
 /// Declares the nodes for `state`, not laid out yet, along with what components send by themselves:
-/// because their time is up, or because of what `state` tells them.
-priv fn Scene.declare<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View<Msg>) -> ()) -> Drawn<Msg> {
+/// because their time is up, or because of what `state` tells them. What was to be sent once a node is gone
+/// moves out of `later` if it is.
+priv fn Scene.declare<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View<Msg>) -> (), mut later: Vec<Later<Msg>>) -> Drawn<Msg> {
     s.mem.wants_frame = false
     s.mem.wake_at = .None
     s.mem.followed.clear()
@@ -479,15 +495,57 @@ priv fn Scene.declare<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut Vi
     s.mem.keys.changed = false
     s.mem.questions.clear()
     s.mem.texts.settle(s.mem.env)
-    s.hear(.None, [], Plan {}, state, draw)
+    let d = s.hear(.None, [], Plan {}, state, draw)
+    s.mem.started = true
+    join_texts(mut d.nodes)
+    let gone = std.mem.take(mut d.gone)
+    part_from(mut later, move gone, d.index, mut d.sent)
+    move d
+}
+
+/// Has everything that is read as one say the texts inside it: see `Access.one`.
+priv fn join_texts(mut nodes: Vec<Node>) {
+    for i in 0..nodes.len() {
+        if !nodes[i].access.one { continue }
+        let said = ""
+        // What is inside a node follows it. `past` is the end of a part that is left out.
+        let past: u64 = 0
+        for j in i + 1..nodes.len() {
+            if nodes[j].up < i { break }
+            if nodes[j].parent == 0 || nodes[j].look.hidden || nodes[j].access.hidden { past = std.num.max(past, end_of(nodes, j)) }
+            if nodes[j].up == i && nodes[j].parent != 0 { nodes[j].access.hidden = true }
+            if j < past { continue }
+            let own = nodes[j].access.label.clone()
+            if own.is_empty() {
+                match nodes[j].content {
+                    .Text(t) => { for s in t.spans { own.push(s.text) } }
+                    .Field(f) => own = f.text.clone()
+                    .Control(c) => own = c.label.clone()
+                    _ => {}
+                }
+            } else { past = std.num.max(past, end_of(nodes, j)) }
+            if own.is_empty() { continue }
+            if !said.is_empty() { said.push(", ") }
+            said.push(own)
+        }
+        if nodes[i].access.label.is_empty() { nodes[i].access.label = move said }
+        if nodes[i].access.role == .None { nodes[i].access.role = .StaticText }
+    }
+}
+
+/// The place behind the node at `at` and everything declared inside it.
+priv fn end_of(nodes: Vec<Node>, at: u64) -> u64 {
+    let end = at + 1
+    while end < nodes.len() && nodes[end].up >= at { end += 1 }
+    end
 }
 
 /// `declare` again, after something was found out that drawing had asked. What components send is
 /// heard right after this update.
 priv fn Scene.redeclare<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View<Msg>) -> (), mut later: Vec<Later<Msg>>) -> Drawn<Msg> {
-    let Drawn { nodes, index, sent, looked, taker } = s.declare(state, draw)
+    let Drawn { nodes, index, sent, looked, taker, .. } = s.declare(state, draw, mut later)
     for msg in move sent { later.push(Later<Msg> { at: s.mem.env.now, msg: move msg }) }
-    Drawn<Msg> { nodes: move nodes, index: move index, sent: [], looked, taker }
+    Drawn<Msg> { nodes: move nodes, index: move index, sent: [], gone: [], looked, taker }
 }
 
 /// Lays out what `declare` gave for `state` in place of the last tree and returns what has to change
@@ -503,7 +561,7 @@ priv fn Scene.show<S, Msg: Storable>(
     let pairs = Pairs { kept: [], from: [] }
     while true {
         // Before any layout, as that would be thrown away.
-        if pass < PASSES && s.mem.texts.measure() {
+        if pass < PASSES && s.mem.texts.measure(s.mem.env.zoom) {
             drawn = s.redeclare(state, draw, mut later)
             pass += 1
             continue
@@ -517,7 +575,7 @@ priv fn Scene.show<S, Msg: Storable>(
         stamp_contents(mut drawn.nodes, s.nodes, pairs.from)
         let index = std.mem.replace(mut drawn.index, Map.new())
         s.place(mut drawn.nodes, move index)
-        let news = s.mem.answer(drawn.nodes)
+        let news = s.mem.answer(drawn.nodes, s.sizes)
         if s.is_way_outdated(mut drawn.nodes) { news = true }
         // The last pass may have come to texts that nobody measured yet.
         if !news && !s.mem.is_outdated() && (pass < PASSES || s.mem.texts.asked.is_empty()) {
@@ -535,6 +593,12 @@ priv fn Scene.show<S, Msg: Storable>(
     s.mem.texts.fresh = false
     let Drawn { nodes, .. } = move drawn
     let ops = changes(s.nodes, nodes, s.mem.index, pairs)
+    if s.zoom != s.mem.env.zoom {
+        s.zoom = s.mem.env.zoom
+        resend(mut ops, nodes)
+        for n in nodes { if n.kind == .Scroll && s.mem.scrolls.lookup(n.id) is .Some(to) { s.mem.asked.push(.ScrollTo { id: n.id, to, smooth: false }) } }
+    }
+    s.mem.note_transitions(s.nodes, nodes, pairs.from)
     // A view that was made anew, as when an overlay becomes a part of the page, came without the focus.
     let anew = focused is .Some(id) && s.find(id) is .Some(i) && pairs.from[i] == NONE
     s.nodes = move nodes
@@ -796,6 +860,8 @@ pub fn Scene.asked(mut s: Scene) -> Vec<Command> {
 pub fn Scene.add_asked(mut s: Scene, mut u: Update) {
     let settled = moves_focus(u.commands)
     if settled { s.focus_on = .None }
+    // Asked for in the last pass, and seen in the next.
+    if s.mem.take_asked() { s.mem.wants_frame = true }
     if !s.mem.kept_starts.is_empty() {
         let first = std.mem.take(mut s.mem.kept_starts)
         first.append_move(std.mem.take(mut u.commands))
@@ -805,6 +871,8 @@ pub fn Scene.add_asked(mut s: Scene, mut u: Update) {
         if c is .Quit { u.quit = true }
         if !(settled && c is .Focus(_)) { u.commands.push(move c) }
     }
+    s.tell_platform(mut u.commands)
+    u.zoom = s.mem.env.zoom
 }
 
 priv fn moves_focus(commands: Vec<Command>) -> bool {
@@ -875,7 +943,10 @@ pub fn Scene.send<S, Msg: Storable>(
     mut later: Vec<Later<Msg>>,
 ) -> Update needs { Gauge } {
     let event = s.steer(move given)
-    let .Some(at) = s.find(event.id) else { return Update {} }
+    // An app that was brought back hears of that before it is drawn.
+    let anew = s.nodes.is_empty() && event.input is .Life(_)
+    let place: Option<u64> = if anew { .Some(0) } else { s.find(event.id) }
+    let .Some(at) = place else { return Update {} }
     // Late news of a scroll view that became something else. A field scrolls by itself.
     if event.input is .Scroll(_) && !(s.nodes[at].kind is .Scroll | .Input) { return Update {} }
     // A host tells of the text the user sees, which the app may have turned down since.
@@ -890,6 +961,12 @@ pub fn Scene.send<S, Msg: Storable>(
     s.mem.note(event)
     s.mirror(at, event.input)
     if event.input is .Focus { .. } { s.trace_focus() }
+    let hand = touched(event.input, s.mem.env)
+    let other_hand = hand != .None && hand != s.mem.env.last_input
+    if other_hand {
+        s.mem.around.last_input = hand
+        s.mem.look_around(s.mem.env.now)
+    }
     // Most scrolling is the platform's business alone.
     if event.input is .Scroll(_) && !s.mem.follows_scroll(event.id) { return Update {} }
     let told = is_told(event.input)
@@ -897,7 +974,7 @@ pub fn Scene.send<S, Msg: Storable>(
     if !told && s.is_shut(at) { return s.deliver([], mut state, draw, on, mut later) }
 
     s.note_way()
-    let cx = Cx.new<Msg>(s.mem.env)
+    let cx = Cx.new<Msg>(s.mem.env, s.mem.regional())
     if event.input is .Dismiss { outside: false, .. } && s.escape_taker(event.id) is .Some(id) {
         let path = s.way_from(id)
         let plan = Plan { typing: s.key_focus(id).0.editing }
@@ -920,20 +997,22 @@ pub fn Scene.send<S, Msg: Storable>(
     let plan = ahead.plan.clone()
     plan.typing = s.key_focus(id).0.editing
     plan.near = near
+    let back: Option<Key> = if key is .Some(k) && k.goes_back(s.mem.env, plan.typing) { key.clone() } else { .None }
     let asked = s.mem.told.len()
     let Drawn { sent, looked, taker, .. } = s.hear(.Some(move event), move path, move plan, state, draw)
     s.after_key(move ahead, taker, id)
+    let turned = taker == .Nobody && back is .Some(k) && s.turn_back(k, id)
     // Where an event points is a place in what the user saw.
     let asks = !s.mem.questions.is_empty()
-    if asks { let _ = s.mem.answer(s.nodes) }
+    if asks { let _ = s.mem.answer(s.nodes, s.sizes) }
     // What drawing asked now is not what the picture on the screen was drawn from.
     s.mem.told.truncate(asked)
     s.mem.texts.asked.clear()
     // Neither the app nor what is remembered of the user's hands changed, nor what a view shows.
-    let idle = taker == .Nobody && !told && !mirrored && !looked && !chord && !asks && sent.is_empty() && !s.has_more(cx)
+    let idle = taker == .Nobody && !told && !mirrored && !looked && !chord && !asks && !other_hand && sent.is_empty() && !s.has_more(cx)
     let u = if idle { Update {} } else { s.deliver_with(move cx, move sent, mut state, draw, on, mut later) }
-    u.used = taker != .Nobody
-    if taker == .Nobody && key is .Some(k) {
+    u.used = turned || taker != .Nobody
+    if taker == .Nobody && !turned && key is .Some(k) {
         if k.key == "Tab" && (k.mods == 0 || k.mods == SHIFT) && s.tab(k.mods == SHIFT) { u.used = true }
         if s.scroll_with(k, id) is .Some(command) {
             u.commands.push(command)
@@ -964,7 +1043,7 @@ priv const NEXT_ROUND: f64 = 16.0
 pub fn Scene.deliver<S, Msg: Storable>(
     mut s: Scene, move sent: Vec<Msg>, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
     mut later: Vec<Later<Msg>>,
-) -> Update needs { Gauge } { s.deliver_with(Cx.new<Msg>(s.mem.env), move sent, mut state, draw, on, mut later) }
+) -> Update needs { Gauge } { s.deliver_with(Cx.new<Msg>(s.mem.env, s.mem.regional()), move sent, mut state, draw, on, mut later) }
 
 /// Whether an action or an event between nodes still waits.
 priv fn Scene.has_more<Msg>(s: Scene, cx: Cx<Msg>) -> bool { !s.mem.passed.is_empty() || !s.mem.keys.queue.is_empty() || !cx.actions.is_empty() }
@@ -982,17 +1061,25 @@ fn Scene.deliver_with<S, Msg: Storable>(
         let now = std.mem.take(mut next)
         for msg in move now { on(mut state, move msg, mut cx) }
         s.run_queued(mut state, draw, on, mut cx)
+        // Surroundings that the app sets itself hold for what is drawn next.
+        let _ = s.mem.take_own(mut cx.commands)
+        let _ = s.mem.take_asked()
+        cx.env = s.mem.env
+        s.mem.passed.append_move(std.mem.take(mut cx.calls))
         round += 1
         if round < ROUNDS && s.pass_on(state, draw, mut next) { continue }
-        let one = s.declare(state, draw)
+        // A timer that a message stops may still wait from before.
+        let started = std.mem.take(mut cx.later)
+        let stopped = std.mem.take(mut cx.stopped)
+        start_timers(mut later, stopped, move started)
+        let one = s.declare(state, draw, mut later)
         next = std.mem.take(mut one.sent)
         if round >= ROUNDS || (next.is_empty() && !s.has_more(cx)) { drawn = .Some(move one) }
     }
     for msg in move next { later.push(Later<Msg> { at: s.mem.env.now + NEXT_ROUND, msg: move msg }) }
     let ops: Vec<Op> = []
     if move drawn is .Some(one) { ops = s.show(move one, state, draw, mut later) }
-    let Cx { commands, later: more, .. } = move cx
-    for l in move more { later.push(move l) }
+    let Cx { commands, .. } = move cx
     let quit = false
     for c in commands { if c is .Quit { quit = true } }
     Update { ops: move ops, commands: move commands, quit }

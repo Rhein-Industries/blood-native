@@ -1,0 +1,145 @@
+namespace codeedit
+
+/// The call around the `|` of `text`: "3 1" is a `(` at byte 3 with a comma.
+priv fn call_at(text: str) -> str {
+    let at = text.find("|") ?? text.len()
+    let plain = text.replace("|", "")
+    if call_around(editing.Rope.new(plain), at) is .Some(call) { "${call.open} ${call.argument}" } else { "none" }
+}
+
+test "the call around a place" {
+    assert call_at("foo(|)") == "3 0"
+    assert call_at("foo(a, b|)") == "3 1"
+    assert call_at("foo(a, b)|") == "none"
+    assert call_at("f(g(1, 2), |") == "1 1"
+    assert call_at("f(g(1, |") == "3 1"
+    // The commas of a list or an object are its own.
+    assert call_at("f(a, [1, 2, |") == "1 1"
+    assert call_at("f({ a: 1, b: 2 }, |") == "1 1"
+    assert call_at("f(\n  a,\n  |") == "1 1"
+    assert call_at("fn a() { b; |") == "none"
+    // What is in strings does not count, one that is open neither.
+    assert call_at("f(\"a, (b\", '(,', |") == "1 2"
+    assert call_at("f(\"\\\", \", |") == "1 1"
+    assert call_at("f(\"a, b|") == "1 0"
+    assert call_at("f(x as &'a str, y as &'b str, |") == "1 2"
+}
+
+test "parameters given by their names" {
+    let s = Signature.of_names("fn max(a: int, max: int, x)", ["a: int", "max: int", "x", "y"])
+    assert [one.range for one in s.parameters] == [sp(7, 13), sp(15, 23), sp(25, 26), sp(26, 26)]
+    // Not in another word, and without a `(` from the start.
+    let plain = Signature.of_names("map fa a", ["a"])
+    assert plain.parameters[0].range == sp(7, 8)
+}
+
+test "signatures show while the caret is in the call" {
+    let e = CodeEditor.new("", editing.EditOptions {}, editing.CodeRules {})
+    let help = SignatureHelp.new(e)
+    e.type_text("max")
+    assert help.follow(e, "max") is .None
+    e.type_text("(")
+    let request = help.follow(e, "(")
+    assert request == Option.Some(SignatureRequest { id: 1, offset: 4, character: .Some("(") })
+    assert !help.is_shown()
+    let list: Vec<Signature> = [
+        Signature.of_names("max(a, b)", ["a", "b"]), Signature.of_names("max(...all)", ["...all"]),
+    ]
+    let same = list.clone()
+    assert help.present(1, move list, 0, .None)
+    assert help.anchor() == Option.Some(3)
+    assert help.parameter(e) == Option.Some(0)
+    assert help.signatures()[0].parameters[1].range == sp(7, 8)
+    // Typing on, the answer's parameter goes by the commas; it is asked again.
+    e.type_text("1, ")
+    let again = help.follow(e, "1, ")
+    assert again == Option.Some(SignatureRequest { id: 2, offset: 7, again: true })
+    assert help.is_shown()
+    assert help.parameter(e) == Option.Some(1)
+    // Another overload; its last parameter is for all that come.
+    assert help.move_by(1)
+    assert help.active() == 1
+    assert help.parameter(e) == Option.Some(0)
+    assert help.present(2, move same, 0, .Some(0))
+    assert help.active() == 1
+    assert help.move_by(1)
+    assert help.active() == 0
+    // Past the call it is over.
+    e.run_unwrapped(.Edit(.LineEnd { select: false }))
+    assert e.text().to_str() == "max(1, )"
+    assert help.follow(e, "") is .None
+    assert !help.is_shown()
+}
+
+test "a call in a call has its own signatures" {
+    let e = CodeEditor.new("f(1, g())", editing.EditOptions {}, editing.CodeRules {})
+    e.set_selections([editing.Selection.caret(3)])
+    let help = SignatureHelp.new(e)
+    let first = help.invoke(e)
+    assert first is .Some(request) && request.character is .None
+    help.present(1, [Signature.of_names("f(a, b)", ["a", "b"])], 0, .None)
+    assert help.is_shown()
+    e.set_selections([editing.Selection.caret(7)])
+    let inner = help.follow(e, "")
+    assert inner is .Some(request) && request.id == 2 && !request.again
+    assert !help.is_shown()
+    // An answer to the first is too late.
+    assert !help.present(1, [Signature.of_names("f(a, b)", ["a", "b"])], 0, .None)
+    assert help.present(2, [Signature.of_names("g()", [])], 0, .None)
+    assert help.parameter(e) is .None
+    assert help.close()
+    assert !help.close()
+    // Closed, only a trigger opens it again.
+    e.set_selections([editing.Selection.caret(3)])
+    assert help.follow(e, "") is .None
+    e.type_text(",")
+    assert help.follow(e, ",") is .Some(_)
+}
+
+test "what the pointer rests on" {
+    // On `let abc = 1`.
+    let p = HoverPopup.new()
+    assert p.follow(.Nothing) is .None
+    let request = p.follow(.Over { offset: 5, word: sp(4, 7), mods: editing.Mods {} })
+    assert request == Option.Some(HoverRequest { id: 1, offset: 5, word: sp(4, 7) })
+    assert p.card() is .None
+    assert !p.present(7, .None, [HoverPart { text: "no" }])
+    assert p.present(1, .None, hover_parts("```ts\nlet abc: number\n```\nIt *is*."))
+    assert p.card() is .Some(card) && card.range == sp(4, 7) && card.parts.len() == 2
+    // Each answer counts once, and none once the pointer is elsewhere.
+    assert !p.present(1, .None, [HoverPart { text: "no" }])
+    p.follow(.Over { offset: 0, word: sp(0, 3), mods: editing.Mods {} })
+    assert p.card() is .None
+    p.follow(.Ended)
+    assert !p.present(2, .None, [HoverPart { text: "no" }])
+    assert !p.hide()
+    p.follow(.Over { offset: 0, word: sp(0, 3), mods: editing.Mods {} })
+    assert p.present(3, .Some(sp(0, 7)), [HoverPart { text: "all" }])
+    assert p.card() is .Some(card) && card.range == sp(0, 7)
+    assert p.hide()
+}
+
+test "Markdown in parts" {
+    assert hover_parts("```rust\nfn a()\n    x\n```\n\nText\nmore\n\n~~~") == [
+        HoverPart { text: "fn a()\n    x", code: .Some("rust") },
+        HoverPart { text: "Text\nmore\n\n~~~" },
+    ]
+    assert hover_parts("\n  \n").is_empty()
+    assert hover_parts("```\n\n  a\n```") == [HoverPart { text: "  a", code: .Some("") }]
+    // One that nothing ends goes to the end.
+    assert hover_parts("a\n```c\nb") == [HoverPart { text: "a" }, HoverPart { text: "b", code: .Some("c") }]
+}
+
+test "popups go where there is room" {
+    let room = layout.Size { w: 200.0, h: 200.0 }
+    let size = layout.Size { w: 80.0, h: 50.0 }
+    assert same_rect(place_popup(rect(10.0, 20.0, 8.0, 20.0), size, room, .Below, 2.0), rect(10.0, 42.0, 80.0, 50.0))
+    assert same_rect(place_popup(rect(10.0, 160.0, 8.0, 20.0), size, room, .Below, 2.0), rect(10.0, 108.0, 80.0, 50.0))
+    assert same_rect(place_popup(rect(10.0, 160.0, 8.0, 20.0), size, room, .Above, 2.0), rect(10.0, 108.0, 80.0, 50.0))
+    assert same_rect(place_popup(rect(10.0, 20.0, 8.0, 20.0), size, room, .Above, 2.0), rect(10.0, 42.0, 80.0, 50.0))
+    // In the view, and cut to the larger room when neither has all of it.
+    assert place_popup(rect(190.0, 20.0, 8.0, 20.0), size, room, .Below, 0.0).x == 120.0
+    let tall = layout.Size { w: 300.0, h: 500.0 }
+    assert same_rect(place_popup(rect(10.0, 80.0, 8.0, 20.0), tall, room, .Above, 0.0), rect(0.0, 100.0, 200.0, 100.0))
+    assert same_rect(place_popup(rect(10.0, 120.0, 8.0, 20.0), tall, room, .Below, 0.0), rect(0.0, 0.0, 200.0, 120.0))
+}

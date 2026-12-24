@@ -1,0 +1,847 @@
+// Ported from nsh crates/nsh-base/src/editor/{controller,state,completion,hooks}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What a code editor holds between two pictures: the text with its undo history, the selections, how the
+/// text is cut into rows, folds, a search, colors and marks. An app keeps one in its state, hands it what
+/// `editor` sends (`update`) and changes it with the functions here.
+namespace base
+
+/// How an editor edits.
+pub struct EditorSetup {
+    /// The language by its name, an extension or a file's name: `rust`, `py`, `main.go`. Anything else is
+    /// plain text.
+    pub language: str = ""
+    /// Lines longer than the editor is wide go on in the next row.
+    pub wrap: bool = false
+    /// The text can be selected, searched and copied but not changed.
+    pub read_only: bool = false
+    /// The columns of a level of indentation and between two tab stops. `0` for the language's own.
+    pub tab_size: u64 = 0
+    /// Indents with tabs, or not. Without it, as the language does.
+    pub hard_tabs: Option<bool> = .None
+    /// Typing an opening bracket or a quote closes it.
+    pub auto_close: bool = true
+    /// New lines and closing brackets follow the indentation.
+    pub auto_indent: bool = true
+    /// The app offers completions: it hears `EditorEvent.Complete` while words are typed.
+    pub completes: bool = false
+    /// What else it hears that after: `.`, `::`.
+    pub triggers: Vec<str> = []
+    /// The app can propose how the text goes on: it hears `EditorEvent.Propose` when typing pauses for
+    /// `pause` milliseconds.
+    pub proposes: bool = false
+    pub pause: f64 = codeedit.INLINE_DELAY_MS
+    /// The app can tell where a name is defined: it hears `EditorEvent.Link` while Ctrl or Command is held
+    /// over one, and `EditorEvent.Define`.
+    pub defines: bool = false
+    /// How far a text that does not show as a whole scrolls past its last line. An editor as high as its
+    /// text has no room there.
+    pub past_end: codeedit.ScrollBeyond = .Screen
+    /// The rows that stay in view around the caret as it moves. Without it one, or less in a low editor.
+    pub around: Option<u64> = .None
+}
+
+/// How the marks of an app look (`EditorState.decorate`). Unset parts stay as they are.
+@derive(Eq) pub struct EditorLook {
+    /// How the text is drawn.
+    pub text: style.TextStyle = style.TextStyle {}
+    /// Colored as this kind of word is, in light and dark: what a language server or a parser of the app's says.
+    pub tone: Option<syntax.Tone> = .None
+    /// Behind the text, or behind its lines from edge to edge.
+    pub tint: style.Color = style.Color {}
+    /// Beside the numbers of its lines and beside the scroll bar.
+    pub mark: style.Color = style.Color {}
+}
+
+/// One completion that an app offers.
+@derive(Eq) pub struct EditorItem {
+    pub label: str
+    /// Behind the label, such as a type.
+    pub detail: str = ""
+    /// Shown next to the list while it is highlighted.
+    pub text: str = ""
+    /// What it is, as a short word before the label. An `icon` takes its place.
+    pub kind: Option<codeedit.CompletionKind> = .None
+    pub icon: Option<icons.Icon> = .None
+    /// What goes in, when that is not the label.
+    pub insert: str = ""
+    /// `insert` is a snippet: `for ${1:item} in $2 { $0 }`. Its lines are indented as the one it goes in.
+    pub snippet: bool = false
+    /// What typed letters are looked for in, and what it is sorted by among others that are as good, when
+    /// that is not the label.
+    pub filter: str = ""
+    pub sort: str = ""
+    /// What it replaces of the text as it was at `EditorEvent.Complete`, when that is not the word.
+    pub range: Option<editing.Span> = .None
+    /// Changes elsewhere that go with it, such as an import, in that same text.
+    pub edits: Vec<editing.Replacement> = []
+}
+
+priv fn editor_some_text(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+/// The item as the list takes it. `indent` is that of the line it goes in, `tab` what a tab is there.
+priv fn EditorItem.as_completion(i: EditorItem, indent: str, tab: str) -> codeedit.CompletionItem {
+    let insert = if i.snippet { i.insert.replace("\r\n", "\n").replace("\n", "\n$indent").replace("\t", tab) } else { i.insert.clone() }
+    codeedit.CompletionItem {
+        label: i.label.clone(), kind: i.kind, detail: editor_some_text(i.detail), documentation: editor_some_text(i.text), insert_text: editor_some_text(insert), snippet: i.snippet
+        filter_text: editor_some_text(i.filter), sort_text: editor_some_text(i.sort), range: i.range, edits: i.edits.clone()
+    }
+}
+
+/// What an app shows about a word: code in the editor's colors, and a text below it.
+@derive(Eq) pub struct EditorCard { pub code: str = "", pub text: str = "" }
+
+/// What happened in an editor.
+@derive(Eq) pub enum EditorEvent {
+    /// The text is another one: `EditorState.text`.
+    Changed
+    /// The selections are, or the text is.
+    Moved
+    Focus(bool)
+    /// The number of a line, from `0`, was pressed: for breakpoints.
+    LineNumber(u64)
+    /// Lines were folded or unfolded: `EditorState.folded`.
+    Folded
+    /// Another part of the text shows: `EditorState.scroll`.
+    Scrolled
+    /// Completions are wanted for the word from `from` to `to`, which is `typed` so far, because
+    /// `trigger` was typed, or asked for when that is empty. The app answers with `EditorState.offer` and
+    /// `id`, now or later. While the list is open the editor narrows it by itself.
+    Complete { id: u64, from: u64, to: u64, typed: str, trigger: str }
+    /// Typing paused at `offset`. The app answers with `EditorState.propose` and `id` how the text could go on.
+    Propose { id: u64, offset: u64 }
+    /// This one of the completions went in.
+    Accepted(EditorItem)
+    /// The pointer rests on a word. The app answers with `EditorState.explain`.
+    Hover(editing.Span)
+    /// The pointer is over this name, with the key for links held. The app answers with `EditorState.link`
+    /// when it leads somewhere.
+    Link(editing.Span)
+    /// Where is this defined?
+    Define(editing.Span)
+    /// What can be done about the code at this selection? `editor_boxes` says where that is.
+    Act(editing.Span)
+    /// A character was pressed, and the caret is there now.
+    Pressed { offset: u64, clicks: u32, mods: u32 }
+    /// A menu is wanted at a point in the window, about what is at `offset` in the text. The caret is there,
+    /// or it is in what is selected.
+    Menu { at: layout.Point, offset: u64 }
+}
+
+/// What a drawn editor tells its state. An app only hands it on.
+pub enum EditorMsg {
+    /// How large the text is drawn and how much room there is. `id` is the editor's node, `fresh` when it
+    /// was not on screen before with this state, and `fonts` counts the changes of the system's fonts.
+    Laid { id: u64, room: layout.Size, gutter: f64, line: f64, cell: f64, ascii: Vec<f64>, fonts: u32, grown: bool, fresh: bool, focused: bool }
+    /// Widths of characters that are not ASCII.
+    Measured(Vec<(str, f64)>)
+    Key(native.Key)
+    /// The key for links went down or up.
+    Links(bool)
+    Typed(str)
+    Composed { text: str, from: u64, to: u64 }
+    Pasted(str)
+    /// In the text, from where it starts.
+    Pointer(native.Pointer)
+    Wheel(layout.Point)
+    /// The pointer left the text.
+    Left
+    /// On a scroll bar, the vertical one or the other: where its thumb starts, how long it is, and how far
+    /// the text goes for a point of it.
+    Bar { upright: bool, pointer: native.Pointer, start: f64, size: f64, scale: f64 }
+    Focus(bool)
+    /// Time went by, for what moves or is worked on bit by bit.
+    Tick
+    Number(u64)
+    Fold(u64)
+    /// A menu is wanted: where in the text and where in the window.
+    Context { at: layout.Point, window: layout.Point }
+    Query(str)
+    With(str)
+    Panel(EditorButton)
+    /// This completion was pressed, the pointer went over it, the list was scrolled, or something else pressed.
+    Choose(u64)
+    Mark { row: u64, at: layout.Point }
+    ListWheel(f64)
+    EndList
+}
+
+/// What the search panel's buttons do.
+@derive(Copy, Eq, Show) pub enum EditorButton { Next, Previous, Case, Word, Regex, Selection, Replace, ReplaceAll, Expand, Close }
+
+/// How many lines are read for their colors in one step.
+priv const EDITOR_READ_LINES: u64 = 3000
+/// What is free before the text of a line.
+priv const EDITOR_PAD: f64 = 4.0
+
+@derive(Copy) priv enum EditorWanted { Nothing, Text, Search }
+
+priv struct EditorPanel {
+    /// The row to replace with is open.
+    replaces: bool = false
+    with: str = ""
+}
+
+/// What the pointer rests on: a character and the word it is in.
+@derive(Copy) priv struct EditorAbout { offset: u64, word: editing.Span }
+
+/// A finger on the text: where it was last, how fast it went and whether it scrolled.
+@derive(Copy) priv struct EditorFinger { at: layout.Point, speed: f64 = 0.0, when: f64, scrolls: bool = false }
+
+pub struct EditorState {
+    pub setup: EditorSetup
+    priv editor: codeedit.CodeEditor
+    /// How much of what `editor` changed is known here.
+    priv seen: codeedit.Revisions = codeedit.Revisions {}
+    pub scroll: layout.Point = layout.Point {}
+    priv rows: code.Rows
+    priv colors: code.Colors
+    /// The search as the panel shows it.
+    priv search: codeedit.Search = codeedit.Search {}
+    priv panel: Option<EditorPanel> = .None
+    priv looks: Vec<EditorLook> = []
+    priv folds: codeedit.Folds
+    /// The bracket at the caret and its partner.
+    priv pair: Option<editing.BracketMatch> = .None
+    priv completion: codeedit.Completion
+    /// What the app offered last, as `completion` counts it, and the last request for it.
+    priv offered: Vec<EditorItem> = []
+    priv asked: u64 = 0
+    /// Where in the window the pointer was over the list.
+    priv pointed: Option<layout.Point> = .None
+    /// What the wheel scrolled the list by, short of a row.
+    priv list_moved: f64 = 0.0
+    /// What was typed right now, for `completion`.
+    priv typing: str = ""
+    /// The way through the places of a snippet that was put in.
+    priv walk: Option<codeedit.SnippetWalk> = .None
+    priv hover: codeedit.Hover = codeedit.Hover.new()
+    /// Where the pointer is over the text.
+    priv over: Option<layout.Point> = .None
+    /// What the pointer rests on, and what the app says about it.
+    priv about: Option<EditorAbout> = .None
+    priv card: Option<EditorCard> = .None
+    /// The word under the pointer while the key for links is held, and what of it the app says is one.
+    priv named: Option<editing.Span> = .None
+    priv link: Option<editing.Span> = .None
+    /// Where a block of columns is dragged from.
+    priv block: Option<editing.RowPlace> = .None
+    /// Where the pointer is while it drags.
+    priv dragged: layout.Point = layout.Point {}
+    /// Where in a scroll bar's thumb the pointer holds it.
+    priv grab: Option<f64> = .None
+    priv finger: Option<EditorFinger> = .None
+    /// How fast the text goes on after a finger let go, in points a second.
+    priv glide: f64 = 0.0
+    /// The editor's node, once it is on screen.
+    priv id: u64 = 0
+    priv room: layout.Size = layout.Size { w: 600.0, h: 400.0 }
+    /// How much of the width the line numbers take.
+    priv gutter: f64 = 0.0
+    priv line: f64 = 20.0
+    /// It is as high as its text.
+    priv grown: bool = false
+    priv fonts: u32 = 0
+    priv focused: bool = false
+    /// Where the app wants the focus as soon as the editor is on screen.
+    priv awaits: EditorWanted = .Nothing
+    /// The caret comes into view as soon as it is known how much of the text shows.
+    priv follows: bool = false
+    /// So does this line, or it goes to the top.
+    priv reveals: Option<(u64, bool)> = .None
+    /// The part of the text that the app was told of.
+    priv told: layout.Point = layout.Point {}
+    /// What the app proposes at the caret.
+    priv ghost: codeedit.InlineCompletion
+    /// The time of the last message.
+    priv now: f64 = 0.0
+    /// When something last moved the caret, and when the last step was.
+    priv moved_at: f64 = 0.0
+    priv stepped_at: f64 = 0.0
+    /// What happened since the last update.
+    priv events: Vec<EditorEvent> = []
+    /// Where the matches are, in thousandths of the text, for the marks beside the scroll bar.
+    priv spots: Vec<u64> = []
+}
+
+/// An editor of `text`, the caret at its start.
+pub fn EditorState.new(text: str, move setup: EditorSetup = EditorSetup {}) -> EditorState {
+    let language = editing.language(setup.language)
+    let editor = codeedit.CodeEditor.new(text, editor_options_of(setup, language), language.rules.clone())
+    let rows = code.Rows.new(code.Widths.new(8.0, editor.options().tab_size))
+    rows.lay_out(editor.text())
+    let colors = code.Colors.new(move language)
+    // Most files are read whole here, so that their first picture has all the right colors.
+    let _ = colors.read(editor.text(), EDITOR_READ_LINES)
+    let seen = editor.revisions()
+    let completion = codeedit.Completion.new(editor, setup.triggers.clone())
+    completion.enabled = setup.completes
+    let folds = codeedit.Folds.new(editor.options().tab_size)
+    let ghost = codeedit.InlineCompletion.new(editor)
+    ghost.enabled = setup.proposes
+    ghost.delay_ms = setup.pause
+    EditorState { ghost: move ghost, setup: move setup, editor: move editor, folds: move folds, rows: move rows, colors: move colors, completion: move completion, seen }
+}
+
+priv fn editor_options_of(setup: EditorSetup, language: editing.Language) -> editing.EditOptions {
+    editing.EditOptions {
+        tab_size: if setup.tab_size > 0 { setup.tab_size } else { std.num.max(language.tab_size, 1) }, hard_tabs: setup.hard_tabs ?? language.hard_tabs
+        auto_close: setup.auto_close, auto_indent: setup.auto_indent, read_only: setup.read_only
+    }
+}
+
+// ---- What an app reads ----
+
+/// The model of the text, to read: its selections, matches, diagnostics, and what changed since a version
+/// of it (`news`), as a language server wants it.
+pub fn EditorState.model(s: EditorState) -> view codeedit.CodeEditor from { s } { s.editor }
+
+pub fn EditorState.text(s: EditorState) -> str { s.editor.text().to_str() }
+pub fn EditorState.line_count(s: EditorState) -> u64 { s.editor.text().line_count() }
+
+/// The line and the column of the caret, in characters, both from `0`.
+pub fn EditorState.position(s: EditorState) -> (u64, u64) {
+    let text = s.editor.text()
+    let head = s.editor.selections().primary().head
+    let line = text.line_of(head)
+    (line, std.text.char_count(text.slice(editing.Span { start: text.line_start(line), end: head })))
+}
+
+/// The bytes between two places that a language server gives as lines and UTF-16 columns from `0`.
+pub fn EditorState.span_of(s: EditorState, from: editing.Position, to: editing.Position) -> editing.Span {
+    codeedit.bytes_of(s.editor.text(), codeedit.Utf16Range { start: from, end: to })
+}
+
+/// The folds that are closed, those in others too, to be kept with the file: `set_folded`.
+pub fn EditorState.folded(s: EditorState) -> [codeedit.FoldRange] from { s } { s.folds.folded() }
+
+// ---- What an app changes ----
+
+/// Puts another text in place of all of it, as one edit that undo takes back. What is alike at the start
+/// and at the end stays, with the carets, the marks and the folds there.
+pub fn EditorState.set_text(mut s: EditorState, text: str) {
+    let before = s.editor.selections().to_owned()
+    let outcome = s.editor.set_text(text)
+    if outcome is .Edited(changes) {
+        editor_choose(mut s, before.map { one =>
+            let start = editing.map_offset(changes, one.range().start, if one.is_empty() { .Left } else { .Right })
+            let end = std.num.max(start, editing.map_offset(changes, one.range().end, .Left))
+            if one.is_reversed() { editing.Selection { anchor: end, head: start } } else { editing.Selection { anchor: start, head: end } }
+        })
+    }
+    editor_settle(mut s)
+}
+
+/// Starts over with another file: no undo history, no folds, no marks, the caret at its start. A search goes
+/// on in it.
+pub fn EditorState.open(mut s: EditorState, text: str, language: str) {
+    s.setup.language = language.clone()
+    let next = EditorState.new(text, s.setup.clone())
+    next.rows.widths = s.rows.widths.clone()
+    next.rows.widths.tab = next.editor.options().tab_size
+    next.rows.room = s.rows.room
+    next.rows.lay_out(next.editor.text())
+    next.id = s.id
+    next.room = s.room
+    next.gutter = s.gutter
+    next.line = s.line
+    next.grown = s.grown
+    next.fonts = s.fonts
+    next.focused = s.focused
+    next.awaits = std.mem.replace(mut s.awaits, .Nothing)
+    next.told = s.told
+    // It goes on counting its requests, for an answer about the other file may still come.
+    next.completion = s.completion.clone()
+    let _ = next.completion.invoke(next.editor)
+    let _ = next.completion.close()
+    next.ghost = s.ghost.clone()
+    let _ = next.ghost.hide()
+    let _ = next.ghost.follow(next.editor, false, s.now)
+    next.now = s.now
+    editor_set_page(mut next, s.editor.options().page_rows)
+    next.panel = std.mem.take(mut s.panel)
+    let search = s.search.clone()
+    search.in_selection = false
+    if next.panel.is_some() { next.find(move search) } else { next.search = move search }
+    next.events = std.mem.take(mut s.events)
+    if !s.folds.folded().is_empty() { editor_tell(mut next, .Folded) }
+    editor_tell(mut next, .Changed)
+    editor_tell(mut next, .Moved)
+    s = move next
+}
+
+/// How many rows a page is.
+priv fn editor_set_page(mut s: EditorState, rows: u64) {
+    let options = s.editor.options()
+    options.page_rows = rows
+    s.editor.set_options(options)
+}
+
+/// Edits as `setup` says from now on. The text, the carets and what is at the top stay.
+pub fn EditorState.configure(mut s: EditorState, move setup: EditorSetup) {
+    let top = editor_top_line(s)
+    let was = s.setup.clone()
+    let language = editing.language(setup.language)
+    let options = editor_options_of(setup, language)
+    options.page_rows = s.editor.options().page_rows
+    s.editor.set_options(options)
+    s.completion.triggers = setup.triggers.clone()
+    s.completion.enabled = setup.completes
+    s.ghost.enabled = setup.proposes
+    s.ghost.delay_ms = setup.pause
+    if setup.read_only || !setup.proposes { let _ = s.ghost.hide() }
+    let relaid = setup.wrap != was.wrap || options.tab_size != s.rows.widths.tab
+    let other = setup.language != was.language
+    let closes = setup.read_only && !was.read_only || !setup.completes
+    s.setup = move setup
+    if other {
+        s.editor.set_rules(language.rules.clone())
+        s.colors = code.Colors.new(move language)
+        let _ = s.colors.read(s.editor.text(), EDITOR_READ_LINES)
+        s.pair = s.editor.bracket_pair()
+    }
+    if closes { editor_end_completion(mut s) }
+    if s.setup.read_only {
+        s.walk = .None
+        if s.panel is .Some(p) && p.replaces { s.panel = .Some(EditorPanel { replaces: false, with: p.with.clone() }) }
+    }
+    if !s.setup.defines { editor_unlink(mut s) }
+    if relaid {
+        s.rows.widths.tab = options.tab_size
+        s.folds.tab_size = options.tab_size
+        editor_lay_out(mut s)
+        editor_scroll_to(mut s, top)
+    } else { editor_clamp_scroll(mut s) }
+}
+
+pub fn EditorState.set_language(mut s: EditorState, name: str) {
+    let next = s.setup.clone()
+    next.language = name.clone()
+    s.configure(move next)
+}
+
+pub fn EditorState.set_wrap(mut s: EditorState, on: bool) {
+    let next = s.setup.clone()
+    next.wrap = on
+    s.configure(move next)
+}
+
+pub fn EditorState.set_read_only(mut s: EditorState, on: bool) {
+    let next = s.setup.clone()
+    next.read_only = on
+    s.configure(move next)
+}
+
+/// Runs a command, such as `.FindNext` or `.Edit(.SortLines { descending: false })`, and brings the caret
+/// into view.
+pub fn EditorState.run(mut s: EditorState, command: codeedit.CodeCommand) {
+    let next = s.editor.moved(command, code.Shown { rows: s.rows, text: s.editor.text() })
+    let outcome = if next is .Some(to) { s.editor.move_to(to.clone()) } else { s.editor.run_unwrapped(command) }
+    editor_settle(mut s)
+    if outcome != .Nothing { editor_follow_caret(mut s) }
+}
+
+/// Puts `text` in at every selection as it is.
+pub fn EditorState.insert(mut s: EditorState, text: str) {
+    let _ = s.editor.insert(text)
+    editor_settle(mut s)
+    editor_follow_caret(mut s)
+}
+
+/// Replaces parts of the text as one edit.
+pub fn EditorState.replace(mut s: EditorState, edits: [editing.Replacement]) {
+    let _ = s.editor.edit(edits)
+    editor_settle(mut s)
+    editor_follow_caret(mut s)
+}
+
+/// Selects these ranges, the last one as the primary one, and brings it into view.
+pub fn EditorState.select(mut s: EditorState, ranges: [editing.Span]) {
+    let list = [editing.Selection.of(r) for r in ranges]
+    let _ = s.editor.set_selections(list)
+    editor_settle(mut s)
+    editor_follow_caret(mut s)
+}
+
+/// Puts the caret at a line and a column, in characters from `0`.
+pub fn EditorState.go_to(mut s: EditorState, line: u64, column: u64 = 0) {
+    let text = s.editor.text()
+    let at = std.num.min(line, text.line_count() - 1)
+    let own = text.line_text(at)
+    let offset = text.line_start(at) + editing.char_to_byte(own, std.num.min(column, std.text.char_count(own)))
+    s.select([editing.Span.at(offset)])
+}
+
+/// The problems to mark, instead of those before. `span_of` makes a range of a language server's.
+pub fn EditorState.diagnose(mut s: EditorState, move found: Vec<codeedit.Mark<codeedit.Diagnostic>>) {
+    s.editor.set_diagnostics(codeedit.Marks.new(move found))
+}
+
+/// The app's own marks, instead of those before: a review's lines, a breakpoint. Each names one of `looks`.
+pub fn EditorState.decorate(mut s: EditorState, move marks: Vec<codeedit.Mark<codeedit.Decoration>>, move looks: Vec<EditorLook>) {
+    s.editor.set_decorations(codeedit.Marks.new(move marks))
+    s.looks = move looks
+}
+
+/// Offers completions for the word at the caret, in answer to `EditorEvent.Complete`. An empty list closes
+/// it. `id` is that event's: an answer to an earlier one is not taken, nor one that comes when the caret has
+/// left the word. Without it the last one is meant. `incomplete` when there are more: the app is asked again
+/// as the word goes on.
+pub fn EditorState.offer(mut s: EditorState, move items: Vec<EditorItem>, id: u64 = 0, incomplete: bool = false) {
+    if id != 0 && id != s.asked { return }
+    let text = s.editor.text()
+    let line = text.line_text(text.line_of(s.editor.selections().primary().head))
+    let indent = line[0..line.len() - line.trim_start().len()].clone()
+    let tab = if s.editor.options().hard_tabs { "\t" } else { " ".repeat(s.editor.options().tab_size) }
+    let list = [item.as_completion(indent, tab) for item in items]
+    let some = !items.is_empty()
+    if some { s.offered = move items; let _ = s.ghost.hide() }
+    let more = s.completion.present(s.editor, s.asked, move list, incomplete)
+    if more is .Some(request) { editor_ask(mut s, request) }
+}
+
+/// Asks for completions at the caret, as its keys do: `EditorEvent.Complete` comes next.
+pub fn EditorState.suggest(mut s: EditorState) {
+    if s.setup.completes && s.completion.invoke(s.editor) is .Some(request) { editor_ask(mut s, request) }
+}
+
+/// Shows `text` at the caret as how it could go on, in answer to `EditorEvent.Propose` with its `id`: Tab puts it
+/// in, and Escape, an edit or a move takes it away. An answer that comes after those is not taken.
+pub fn EditorState.propose(mut s: EditorState, text: str, id: u64) {
+    let ready = s.focused && !s.completion.is_open()
+    let _ = s.ghost.present(s.editor, id, text, ready)
+}
+
+/// Tells the app something it needs to hear once only, however often it was. The editor sees to it that what
+/// comes of the app's own calls is told as soon as it is drawn.
+priv fn editor_tell(mut s: EditorState, event: EditorEvent) {
+    if !(s.events.any { e => e == event }) { s.events.push(event.clone()) }
+}
+
+/// Whether something goes on that ends when the editor leaves the screen.
+priv fn editor_stirs(s: EditorState) -> bool {
+    s.asked != 0 || s.completion.is_open() || s.about.is_some() || s.named.is_some() || s.over.is_some() || s.finger.is_some() || s.grab.is_some() || s.glide != 0.0 || s.editor.is_dragging()
+}
+
+/// Whether the list of completions shows. One for a caret out of sight has no place.
+priv fn editor_lists(s: EditorState) -> bool { s.completion.is_open() && s.focused && editor_shows_caret(s) }
+
+/// Passes on what the list asks for.
+priv fn editor_ask(mut s: EditorState, request: codeedit.CompletionRequest) {
+    s.asked = request.id
+    s.events.push(.Complete { id: request.id, from: request.query_start, to: request.offset, typed: request.query.clone(), trigger: request.character.clone() ?? "" })
+}
+
+/// Closes the list of completions, and takes no answer any more.
+priv fn editor_end_completion(mut s: EditorState) {
+    let _ = s.completion.close()
+    s.offered = []
+    s.asked = 0
+    s.pointed = .None
+}
+
+/// Makes the name of an `EditorEvent.Link` a link, or `range` around it, while the pointer still is there
+/// with the key held.
+pub fn EditorState.link(mut s: EditorState, word: editing.Span, range: Option<editing.Span> = .None) {
+    if s.named == .Some(word) { s.link = .Some(range ?? word) }
+}
+
+priv fn editor_unlink(mut s: EditorState) {
+    s.named = .None
+    s.link = .None
+}
+
+/// Shows `card` at `word`, after `EditorEvent.Hover`, while the pointer still rests there.
+pub fn EditorState.explain(mut s: EditorState, word: editing.Span, move card: EditorCard) {
+    if s.about is .Some(a) && a.word == word { s.card = .Some(move card) }
+}
+
+// ---- Folds ----
+
+/// Where the text can fold, as a language server says it, or `.None` for where the indentation gets deeper.
+/// The ranges stay on their lines through edits until there are new ones.
+pub fn EditorState.set_fold_ranges(mut s: EditorState, ranges: Option<[codeedit.FoldRange]>) {
+    let lines = s.line_count()
+    s.folds.set_ranges(ranges, lines)
+}
+
+/// Closes the fold that starts on `line`, or else the innermost one around it.
+pub fn EditorState.fold(mut s: EditorState, line: u64) { let did = s.folds.fold(s.editor.text(), line); editor_refold(mut s, did) }
+
+/// Opens the fold on `line`, or those that hide it.
+pub fn EditorState.unfold(mut s: EditorState, line: u64) { let did = s.folds.unfold(line); editor_refold(mut s, did) }
+
+pub fn EditorState.toggle_fold(mut s: EditorState, line: u64) { let did = s.folds.toggle(s.editor.text(), line); editor_refold(mut s, did) }
+
+/// Closes the fold on `line` and all in it, or opens them.
+pub fn EditorState.fold_deep(mut s: EditorState, line: u64) { let did = s.folds.fold_deep(s.editor.text(), line); editor_refold(mut s, did) }
+pub fn EditorState.unfold_deep(mut s: EditorState, line: u64) { let did = s.folds.unfold_deep(s.editor.text(), line); editor_refold(mut s, did) }
+
+/// Closes every fold, or with a `level` those that are so deep in others, from 1.
+pub fn EditorState.fold_all(mut s: EditorState, level: u64 = 0) {
+    let did = if level > 0 { s.folds.fold_level(s.editor.text(), level) } else { s.folds.fold_all(s.editor.text()) }
+    editor_refold(mut s, did)
+}
+
+pub fn EditorState.unfold_all(mut s: EditorState) { let did = s.folds.unfold_all(); editor_refold(mut s, did) }
+
+/// Closes the lines after `start` to `end` below it, whether they can fold or not.
+pub fn EditorState.fold_lines(mut s: EditorState, start: u64, end: u64) { let did = s.folds.fold_lines(s.editor.text(), start, end); editor_refold(mut s, did) }
+
+/// Closes the lines of each selection that goes over several.
+pub fn EditorState.fold_selected(mut s: EditorState) { let did = s.folds.fold_selections(s.editor.text(), s.editor.selections()); editor_refold(mut s, did) }
+
+/// Closes exactly these, as `folded` gave them for the same text.
+pub fn EditorState.set_folded(mut s: EditorState, folded: [codeedit.FoldRange]) {
+    let lines = s.line_count()
+    let did = s.folds.set_folded(folded, lines)
+    editor_refold(mut s, did)
+}
+
+/// Shows what `folds` says now, when something `did` change in it.
+priv fn editor_refold(mut s: EditorState, did: bool) {
+    if !did { return }
+    s.rows.fold(s.folds.outer())
+    editor_tell(mut s, .Folded)
+    // A caret in a fold that closed goes to its end, so that it shows and does not open it again.
+    let shown = codeedit.out_of_folds(s.editor.selections(), s.editor.text(), s.rows.hidden)
+    if !shown.same_places(s.editor.selections()) { editor_choose(mut s, shown); editor_settle(mut s) }
+    editor_clamp_scroll(mut s)
+}
+
+/// Opens what hides one of `lines`.
+priv fn editor_open_folds(mut s: EditorState, lines: Vec<u64>) {
+    let count = s.line_count()
+    let left = [f for f in s.folds.folded() if !(lines.any { line => f.start < line && line <= f.end })]
+    let did = s.folds.set_folded(left, count)
+    editor_refold(mut s, did)
+}
+
+// ---- Search ----
+
+/// Finds `search` from now on, also as the text changes: `model().matches()`. An empty query ends it.
+pub fn EditorState.find(mut s: EditorState, move search: codeedit.Search) {
+    s.search = move search
+    s.editor.set_search(if s.search.query.is_empty() { .None } else { .Some(s.search.clone()) })
+    editor_settle(mut s)
+}
+
+/// Replaces the selected match and selects the next one. When none is selected, only selects. In what a
+/// regular expression found, `$1` and `$name` in `with` are its groups.
+pub fn EditorState.replace_match(mut s: EditorState, with: str) {
+    let _ = s.editor.replace_match(with)
+    editor_settle(mut s)
+    editor_follow_caret(mut s)
+}
+
+/// Replaces every match as one edit. Gives how many texts that changed.
+pub fn EditorState.replace_all(mut s: EditorState, with: str) -> u64 {
+    let many = s.editor.replace_all(with)
+    editor_settle(mut s)
+    editor_follow_caret(mut s)
+    many
+}
+
+/// Opens the panel to find in, with the selection as what to look for, and to `replace` as well. The focus
+/// moves there.
+pub fn EditorState.open_search<Msg>(mut s: EditorState, mut cx: native.Cx<Msg>, replace: bool = false) {
+    let old = std.mem.take(mut s.panel) ?? EditorPanel {}
+    if replace && !s.setup.read_only { old.replaces = true }
+    s.panel = .Some(move old)
+    let text = s.editor.selected_text()
+    // A regular expression stays, and so does a query that the selection has nothing to say about.
+    let last = s.search.clone()
+    if !text.is_empty() && !text.contains("\n") && !last.regex { last.query = move text }
+    s.find(move last)
+    editor_enter_search(mut s, mut cx)
+}
+
+/// Moves the focus into the field to find in, with all in it selected.
+priv fn editor_enter_search<Msg>(mut s: EditorState, mut cx: native.Cx<Msg>) {
+    if s.id == 0 { s.awaits = .Search; return }
+    let query = native.child_id(native.child_id(editor_part_id(s, "search"), "find", 0), "query", 0)
+    cx.commands.push(.Focus(query))
+    cx.commands.push(.Select { id: query, from: 0, to: s.search.query.len() })
+}
+
+/// Moves the focus into the text, or as soon as that is on screen.
+pub fn EditorState.focus<Msg>(mut s: EditorState, mut cx: native.Cx<Msg>) {
+    if s.id == 0 { s.awaits = .Text } else { cx.commands.push(.Focus(editor_part_id(s, "text"))) }
+}
+
+pub fn EditorState.is_searching(s: EditorState) -> bool { s.panel.is_some() }
+
+/// Closes the panel and ends the search. EditorAsked for again, it starts with what was looked for last.
+pub fn EditorState.close_search(mut s: EditorState) {
+    s.panel = .None
+    s.editor.set_search(.None)
+    s.search.in_selection = false
+    editor_settle(mut s)
+}
+
+/// Changes the search a bit.
+priv fn editor_look_for(mut s: EditorState, change: (mut codeedit.Search) -> ()) {
+    let next = s.search.clone()
+    change(mut next)
+    s.find(move next)
+}
+
+priv fn EditorState.spot_matches(mut s: EditorState) {
+    s.spots = []
+    let text = s.editor.text()
+    let lines = text.line_count()
+    let found = s.editor.matches()
+    // Asking for the line of each of many matches takes a while; bytes do as well for a mark.
+    for m in found.view_of() {
+        let spot = if found.len() > 1000 { m.start * 1000 / std.num.max(text.len(), 1) } else { text.line_of(m.start) * 1000 / lines }
+        let last = s.spots.len()
+        let known = last > 0 && s.spots[last - 1] == spot
+        if !known { s.spots.push(spot) }
+    }
+}
+
+// ---- After every change ----
+
+/// Selects `next`.
+priv fn editor_choose(mut s: EditorState, next: editing.Selections) {
+    let list = [next.all()[i] for i in 0..next.len() if i != next.primary_index()]
+    list.push(next.primary())
+    let _ = s.editor.set_selections(list)
+}
+
+/// Brings what is made from the text and the selections up to date. Every function here ends with it.
+priv fn editor_settle(mut s: EditorState) {
+    let was = s.seen
+    let now = s.editor.revisions()
+    if now == was { return }
+    s.seen = now
+    if now.text != was.text {
+        match s.editor.news(was.text) {
+            .Same => ()
+            .Changed { lines, .. } => s.follow(lines)
+            // Too much changed to go through it.
+            .Reload => {
+                s.colors = code.Colors.new(editing.language(s.setup.language))
+                let _ = s.colors.read(s.editor.text(), EDITOR_READ_LINES)
+                let lines = s.line_count()
+                s.folds.set_ranges(.None, lines)
+                let left = s.folds.folded().to_vec()
+                let _ = s.folds.set_folded(left, lines)
+                s.rows.hidden = s.folds.outer()
+                editor_lay_out(mut s)
+            }
+        }
+        s.card = .None
+        s.about = .None
+        editor_unlink(mut s)
+        let _ = s.hover.end()
+        editor_tell(mut s, .Changed)
+        // What a pattern binds is a copy.
+        if std.mem.take(mut s.walk) is .Some(w) { if w.follow(s.editor) { s.walk = .Some(w.clone()) } }
+    }
+    if now.search != was.search { s.spot_matches() }
+    if now.selections != was.selections {
+        s.show_carets()
+        s.pair = s.editor.bracket_pair()
+        editor_tell(mut s, .Moved)
+    }
+    let typed = std.mem.take(mut s.typing)
+    let _ = s.ghost.follow(s.editor, !typed.is_empty(), s.now)
+    if s.completion.follow(s.editor, typed) is .Some(request) { editor_ask(mut s, request) }
+}
+
+/// A caret that went into a fold opens it.
+priv fn EditorState.show_carets(mut s: EditorState) {
+    if s.rows.hidden.is_empty() { return }
+    let lines: Vec<u64> = []
+    for one in s.editor.selections().all().view_of() {
+        let line = s.editor.text().line_of(one.head)
+        if s.rows.hidden_by(line).is_some() { lines.push(line) }
+    }
+    if !lines.is_empty() { editor_open_folds(mut s, lines) }
+}
+
+/// The text changed, on these lines.
+priv fn EditorState.follow(mut s: EditorState, lines: editing.LineSpan) {
+    let was = s.folds.folded().to_vec()
+    let count = s.line_count()
+    s.folds.follow(lines, count)
+    if s.folds.folded() != was.view_of() { editor_tell(mut s, .Folded) }
+    s.rows.edited(s.editor.text(), lines, s.folds.outer())
+    s.colors.edited(lines)
+}
+
+/// Lays out everything again.
+priv fn editor_lay_out(mut s: EditorState) {
+    s.rows.room = if s.setup.wrap { std.num.max(s.room.w - EDITOR_EDGE, s.rows.widths.cell * 8.0) } else { 0.0 }
+    s.rows.lay_out(s.editor.text())
+    editor_clamp_scroll(mut s)
+}
+
+/// What is free beside the text for the caret and the scroll bar.
+priv const EDITOR_EDGE: f64 = 16.0
+
+/// How far the text scrolls: down until its last line is at the top.
+priv fn editor_furthest(s: EditorState) -> layout.Point {
+    let rows = s.rows.count()
+    let high = rows.to_f64() * s.line
+    let past = if s.grown { 0.0 } else { match s.setup.past_end { .Nothing => 0.0, .Screen => if high <= s.room.h { 0.0 } else { s.room.h - s.line }, .Rows(n) => n.to_f64() * s.line } }
+    let beyond = (high + past - s.room.h).max(0.0)
+    let wide = if s.rows.room > 0.0 { 0.0 } else { (s.rows.width() + 4.0 * s.rows.widths.cell + EDITOR_EDGE - s.room.w).max(0.0) }
+    layout.Point { x: wide, y: beyond }
+}
+
+priv fn editor_clamp_scroll(mut s: EditorState) {
+    let far = editor_furthest(s)
+    s.scroll = layout.Point { x: s.scroll.x.min(far.x).max(0.0), y: s.scroll.y.min(far.y).max(0.0) }
+}
+
+/// The line at the top, and how far it is scrolled out.
+priv fn editor_top_line(s: EditorState) -> (u64, f64) {
+    let row = (s.scroll.y / s.line).floor().max(0.0)
+    let (line, _) = s.rows.line_of_row(row.to_u64())
+    (line, s.scroll.y - s.rows.row_of_line(line).to_f64() * s.line)
+}
+
+/// Brings back what `editor_top_line` gave, after lines wrap elsewhere or got higher.
+priv fn editor_scroll_to(mut s: EditorState, top: (u64, f64)) {
+    s.scroll.y = s.rows.row_of_line(top.0).to_f64() * s.line + top.1
+    editor_clamp_scroll(mut s)
+}
+
+/// Scrolls until the caret shows, with some rows around it.
+priv fn editor_follow_caret(mut s: EditorState) {
+    if s.id == 0 { s.follows = true; s.reveals = .None; return }
+    s.glide = 0.0
+    let at = s.rows.place(s.editor.text(), s.editor.selections().primary().head)
+    let y = at.row.to_f64() * s.line
+    let around = codeedit.surrounding_margin(s.setup.around, s.room.h, s.line)
+    if y - around < s.scroll.y { s.scroll.y = y - around }
+    if y + s.line + around > s.scroll.y + s.room.h { s.scroll.y = y + s.line + around - s.room.h }
+    if s.rows.room <= 0.0 {
+        let margin = (3.0 * s.rows.widths.cell).min(s.room.w / 4.0)
+        if at.x - margin < s.scroll.x { s.scroll.x = at.x - margin }
+        if at.x + margin + EDITOR_EDGE > s.scroll.x + s.room.w { s.scroll.x = at.x + margin + EDITOR_EDGE - s.room.w }
+    }
+    editor_clamp_scroll(mut s)
+}
+
+/// The text of the rows that show, from the start of the first to the end of the last.
+pub fn EditorState.shown(s: EditorState) -> editing.Span {
+    let text = s.editor.text()
+    let last = s.rows.count() - 1
+    let first = std.num.min((s.scroll.y / s.line).floor().max(0.0).to_u64(), last)
+    let end = std.num.clamp(((s.scroll.y + s.room.h) / s.line).ceil().max(1.0).to_u64() - 1, first, last)
+    editing.Span { start: s.rows.row(text, first).text.start, end: s.rows.row(text, end).text.end }
+}
+
+/// Brings a line into view, in the middle when it is not already there, or with `at_top` right to the top,
+/// where the text ends no earlier. What hides it is unfolded.
+pub fn EditorState.reveal(mut s: EditorState, line: u64, at_top: bool = false) {
+    let at = std.num.min(line, s.line_count() - 1)
+    if s.rows.hidden_by(at).is_some() { editor_open_folds(mut s, [at]) }
+    s.follows = false
+    s.glide = 0.0
+    if s.id == 0 { s.reveals = .Some((at, at_top)); return }
+    let y = s.rows.row_of_line(at).to_f64() * s.line
+    if at_top { s.scroll.y = y } else if y < s.scroll.y || y + s.line > s.scroll.y + s.room.h { s.scroll.y = y - (s.room.h - s.line) / 2.0 }
+    editor_clamp_scroll(mut s)
+}

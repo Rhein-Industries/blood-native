@@ -17,6 +17,15 @@ pub struct Rig<S, Msg> {
     pub clipboard: str = ""
     /// Everything asked of the platform so far.
     pub asked: Vec<native.Command> = []
+    /// The app has ended, with `code`, and hears nothing any more.
+    pub quit: bool = false
+    pub code: i32 = 0
+    /// It ended to be started again.
+    pub restarts: bool = false
+    /// Its window is on screen.
+    pub window: bool = true
+    /// What the app said when the system asked whether it may end, as `leave` does.
+    pub answer: Option<native.Answer> = .None
 }
 
 /// Starts `state` in a window of `env`'s size. Provide a `native.Gauge` to measure texts, such as
@@ -28,20 +37,38 @@ pub fn start<S: App<Msg>, Msg: Storable>(move state: S, env: native.Env = native
 }
 
 /// Hands the app one signal, moves the focus where the app wants it, as a platform does, and lets the
-/// messages come that are due right after it.
+/// messages come that are due right after it. One that has quit hears nothing.
 pub fn Rig.signal<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, move s: native.Signal) needs { native.Gauge } {
     let waiting: Vec<native.Signal> = [move s]
     while !waiting.is_empty() {
         let now = std.mem.take(mut waiting)
         for next in move now {
+            if r.quit { return }
             r.now += 1.0
             let u = r.app.handle(move next, r.now, { s, mut v => App.draw(s, mut v) }, { mut s, move m, mut cx => App.on(mut s, move m, mut cx) })
-            let more = r.app.catch_up(r.now, { s, mut v => App.draw(s, mut v) }, { mut s, move m, mut cx => App.on(mut s, move m, mut cx) })
             r.used = u.used
-            for c in u.commands { r.obey(c, mut waiting) }
-            for c in more.commands { r.obey(c, mut waiting) }
+            r.follow(u, mut waiting)
+            // As the loop of a platform goes on while something is due at once.
+            for _i in 0..ROUNDS {
+                if r.quit { return }
+                let more = r.app.catch_up(r.now, { s, mut v => App.draw(s, mut v) }, { mut s, move m, mut cx => App.on(mut s, move m, mut cx) })
+                r.follow(more, mut waiting)
+                if r.app.patience(r.now) != 0.0 { break }
+            }
         }
     }
+}
+
+/// How often the app is asked for more in a row. One that always has more goes on with the next signal.
+priv const ROUNDS: u64 = 8
+
+/// Does what an update asks for besides showing it.
+priv fn Rig.follow<S, Msg>(mut r: Rig<S, Msg>, u: native.Update, mut waiting: Vec<native.Signal>) {
+    for c in u.commands { r.obey(c, mut waiting) }
+    if !u.quit { return }
+    r.quit = true
+    r.code = u.code
+    r.restarts = u.restart
 }
 
 /// Does what the app asks of the platform, as far as there is something to do here.
@@ -51,9 +78,49 @@ priv fn Rig.obey<S, Msg>(mut r: Rig<S, Msg>, c: native.Command, mut waiting: Vec
         .Blur => { if std.mem.replace(mut r.focus, .None) is .Some(id) { waiting.push(.Input(native.Event { id, input: .Focus { on: false, visible: false } })) } }
         .Copy(text) => r.clipboard = text.clone()
         .Paste(id) => waiting.push(.Input(native.Event { id, input: .Paste(r.clipboard.clone()) }))
+        .Show(on) => r.window = on
+        .Answer(a) => r.answer = .Some(a)
         _ => ()
     }
     r.asked.push(c.clone())
+}
+
+/// Tells the app something of what surrounds it: `r.tell([.TextScale(1.5), .ScreenReader(true)])`.
+pub fn Rig.tell<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, move facts: Vec<native.Fact>) needs { native.Gauge } { r.signal(.Told(move facts)) }
+
+/// Sets the clock of the computer: milliseconds since the start of 1970 in UTC, and how many minutes the
+/// user is ahead of it. From there it goes on with `wait`.
+pub fn Rig.set_time<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, unix: f64, utc_offset: i32 = 0) needs { native.Gauge } {
+    r.tell([.Clock { unix, utc_offset }])
+}
+
+/// The user closes the window. `quit` and `window` say what came of it.
+pub fn Rig.close<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>) needs { native.Gauge } { r.signal(.Close) }
+
+/// The user quits the app or logs out, or another program ends it. `answer` has what the app said to that,
+/// if it did not end.
+pub fn Rig.leave<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, why: native.Leave = .Quit) needs { native.Gauge } {
+    r.answer = .None
+    r.signal(.Quit(why))
+}
+
+/// The user opens the app again while it runs.
+pub fn Rig.reopen<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>) needs { native.Gauge } { r.signal(.Reopen) }
+
+/// The user goes back with the system's button. For a gesture, hand `.Back(…)` to `signal`.
+pub fn Rig.go_back<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>) needs { native.Gauge } { r.signal(.Back(native.Back { phase: .Commit, progress: 1.0 })) }
+
+/// The user of a screen reader chooses the action `name` of the node with this path, which must offer it.
+pub fn Rig.act<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, path: [str], name: str) needs { native.Gauge } {
+    assert r.access(path).actions.any({ a => a.name == name })
+    r.send(native.id(path), .Action(name.clone()))
+}
+
+/// What the app had a screen reader say so far.
+pub fn Rig.announced<S, Msg>(r: Rig<S, Msg>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in r.asked { if c is .Announce { text, .. } { out.push(text.clone()) } }
+    move out
 }
 
 /// Milliseconds from one frame to the next.
@@ -67,7 +134,7 @@ pub fn Rig.wait<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, ms: f64) needs {
         let left = r.app.patience(r.now)
         let frame = r.app.scene.mem.wants_frame && (left < 0.0 || left > FRAME)
         if frame { left = FRAME }
-        if left < 0.0 || r.now + left > end { break }
+        if r.quit || left < 0.0 || r.now + left > end { break }
         r.now += left
         r.signal(if frame { .Frame } else { .Idle })
     }
@@ -129,6 +196,12 @@ pub fn Rig.access<S, Msg>(r: Rig<S, Msg>, path: [str]) -> native.Access {
 /// The first node with this role and spoken label.
 pub fn Rig.labelled<S, Msg>(r: Rig<S, Msg>, role: native.Role, label: str) -> Option<u64> {
     for n in r.app.scene.nodes { if n.access.role == role && n.access.label == label { return .Some(n.id) } }
+    .None
+}
+
+/// The node with this test id: see `native.Access`.
+pub fn Rig.by_test_id<S, Msg>(r: Rig<S, Msg>, id: str) -> Option<u64> {
+    for n in r.app.scene.nodes { if n.access.test_id == id { return .Some(n.id) } }
     .None
 }
 

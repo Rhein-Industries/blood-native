@@ -1,0 +1,332 @@
+// Ported from nsh crates/nsh-base/src/editor/state.rs, controller.rs and view.rs beside it
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+// What an editor's text looks like, all models together: rows, folds, colors
+// and scrolling. nsh updates them as each event comes; here one call after
+// each event (`follow`) finds out what is new.
+namespace codeedit
+
+/// The lines `CodeView.highlight` is meant to read on a frame: far less than a
+/// frame's time.
+const FRAME_LINES: u64 = 2000
+
+/// How a text is shown.
+@derive(Eq, Show)
+struct CodeViewSettings {
+    display: DisplaySettings = DisplaySettings {},
+    /// Whether lines can fold.
+    folding: bool = true,
+    beyond: ScrollBeyond = .Nothing,
+    /// The rows kept in sight around the caret (`surrounding_margin`).
+    surrounding: Option<u64> = .None,
+    caret_width: f64 = 2.0,
+}
+
+/// An editor's text on the screen.
+struct CodeView {
+    priv settings: CodeViewSettings,
+    priv map: DisplayMap,
+    priv folds: Folds,
+    /// None: the text has no colors.
+    priv highlighter: Option<Highlighter>,
+    priv place: Viewport = Viewport {},
+    /// What it knows of the editor.
+    priv version: u64,
+    priv moves: u64,
+}
+
+/// What `CodeView.follow` found to be new.
+@derive(Copy, Eq, Show)
+struct ViewNews {
+    text: bool = false,
+    /// The selections, whose caret may have to be shown.
+    selections: bool = false,
+    /// Lines were unfolded or folds went away.
+    folds: bool = false,
+}
+
+/// `e` as `settings` say, highlighted as `language` (a name or a file's
+/// extension); text of one that is not known stays plain.
+fn CodeView.new(e: CodeEditor, move settings: CodeViewSettings, language: str) -> CodeView {
+    let known = e.revisions()
+    CodeView {
+        map: DisplayMap.new(e.text(), settings.display.clone()),
+        folds: Folds.new(settings.display.tab_size),
+        highlighter: Highlighter.new(language),
+        settings: move settings,
+        version: known.text,
+        moves: known.selections,
+    }
+}
+
+// ---- What it is made of ----
+
+/// The rows: where things are, in the points of the box around all of them.
+fn CodeView.map(v: CodeView) -> view DisplayMap from { v } { v.map }
+
+fn CodeView.folds(v: CodeView) -> view Folds from { v } { v.folds }
+
+/// What shows of the rows.
+fn CodeView.viewport(v: CodeView) -> Viewport { v.place }
+
+fn CodeView.settings(v: CodeView) -> view CodeViewSettings from { v } { v.settings }
+
+/// Shows the text in another way; what is at the top of the view stays there.
+fn CodeView.set_settings(mut v: CodeView, move settings: CodeViewSettings) {
+    let top = v.top()
+    v.map.set_settings(settings.display.clone())
+    v.folds.tab_size = settings.display.tab_size
+    if !settings.folding {
+        v.folds.unfold_all()
+    }
+    v.settings = move settings
+    v.map.set_folds(v.folds.outer())
+    v.put_top(top)
+}
+
+/// Highlights as `language`; plain when it is not known.
+fn CodeView.set_language(mut v: CodeView, language: str) { v.highlighter = Highlighter.new(language) }
+
+/// Colors as `highlighter` gives them; None: plain.
+fn CodeView.set_highlighter(mut v: CodeView, move highlighter: Option<Highlighter>) {
+    v.highlighter = move highlighter
+}
+
+/// Gives `line` the tokens of a host's own parser (`Highlighter.put`), with
+/// `Highlighter.of_host()` as the highlighter. Whether that changed the line.
+fn CodeView.put_tokens(mut v: CodeView, line: u64, tokens: [TokenSpan]) -> bool {
+    let .Some(highlighter) = std.mem.take(mut v.highlighter) else { return false }
+    let changed = highlighter.put(line, tokens)
+    v.highlighter = .Some(move highlighter)
+    changed
+}
+
+/// Boxes of the host's in the lines (`Inlay`) and between them (`Block`); what
+/// is at the top of the view stays there.
+fn CodeView.set_boxes(mut v: CodeView, inlays: [Inlay], blocks: [Block]) {
+    let top = v.top()
+    v.map.set_inlays(inlays)
+    v.map.set_blocks(blocks)
+    v.put_top(top)
+}
+
+/// Fonts of their own for ranges of the text (`DisplayMap.set_fonts`).
+fn CodeView.set_fonts(mut v: CodeView, move faces: Vec<Face>, runs: [FontRun]) {
+    let top = v.top()
+    v.map.set_fonts(move faces, runs)
+    v.put_top(top)
+}
+
+// ---- Following the editor ----
+
+/// Something happened in `e`: call it after each event, before asking for
+/// anything else. A caret in folded lines unfolds them.
+fn CodeView.follow(mut v: CodeView, e: CodeEditor) -> ViewNews {
+    let now = e.revisions()
+    let news = e.news(v.version)
+    let out = ViewNews { text: news != .Same, selections: now.selections != v.moves }
+    v.version = now.text
+    v.moves = now.selections
+    if !out.text && !out.selections {
+        return out
+    }
+    let folded = v.folds.folded().len()
+    match news {
+        .Same => {},
+        .Changed { lines, .. } => v.folds.follow(lines, e.text().line_count()),
+        .Reload => {
+            v.folds.set_ranges(.None, 0)
+            v.folds.unfold_all()
+        },
+    }
+    v.map.follow(e.text(), news)
+    if std.mem.take(mut v.highlighter) is .Some(highlighter) {
+        highlighter.follow(e.text(), news)
+        v.highlighter = .Some(move highlighter)
+    }
+    v.unfold_at(e.selections().primary().head)
+    out.folds = v.folds.folded().len() != folded
+    v.map.set_folds(v.folds.outer())
+    v.keep_in_text()
+    out
+}
+
+/// Opens all that hides `offset`; the map does not know yet. Whether anything
+/// did.
+priv fn CodeView.unfold_at(mut v: CodeView, offset: u64) -> bool {
+    let line = v.map.text().line_of(offset)
+    let folds = v.folds.outer()
+    if hidden_at(folds, line) is .None {
+        return false
+    }
+    let kept: Vec<FoldRange> = []
+    for fold in v.folds.folded() {
+        if line <= fold.start || line > fold.end {
+            kept.push(fold)
+        }
+    }
+    v.folds.set_folded(kept, v.map.text().line_count())
+}
+
+/// Folds as `folds` say, a changed copy of `CodeView.folds`. Carets in lines
+/// they hide go to the end of the line that shows. False when that is how it
+/// was, or lines do not fold.
+fn CodeView.set_folds(mut v: CodeView, mut e: CodeEditor, move folds: Folds) -> bool {
+    if !v.settings.folding {
+        folds.unfold_all()
+    }
+    let same = folds.folded() == v.folds.folded()
+    v.folds = move folds
+    if same {
+        return false
+    }
+    let outer = v.folds.outer()
+    let moved = out_of_folds(e.selections(), e.text(), outer)
+    if moved != e.selections() {
+        let _outcome = e.set_selections(moved.all().view_of())
+        v.moves = e.revisions().selections
+    }
+    v.map.set_folds(outer)
+    v.keep_in_text()
+    true
+}
+
+/// Folds or unfolds at `line`, as a click in the gutter does.
+fn CodeView.toggle_fold(mut v: CodeView, mut e: CodeEditor, line: u64) -> bool {
+    let folds = v.folds.clone()
+    folds.toggle(e.text(), line)
+    v.set_folds(mut e, move folds)
+}
+
+// ---- Scrolling ----
+
+/// The view is `width` by `height` now. Rows that wrap at its width are laid out
+/// anew by `set_settings`.
+fn CodeView.resize(mut v: CodeView, width: f64, height: f64) {
+    v.place.width = width
+    v.place.height = height
+    v.keep_in_text()
+}
+
+/// Scrolls by so many points. Whether it could.
+fn CodeView.scroll_by(mut v: CodeView, x: f64, y: f64) -> bool {
+    let before = v.place
+    v.place.x += x
+    v.place.y += y
+    v.keep_in_text()
+    v.place != before
+}
+
+/// Scrolls as little as shows the primary caret. Whether it had to.
+fn CodeView.show_caret(mut v: CodeView, e: CodeEditor) -> bool { v.show_offset(e.selections().primary().head, false) }
+
+/// Scrolls to `offset`, unfolding what hides it: as little as shows it, or with
+/// `centered` until it is in the middle, unless it is in sight. Whether it had to.
+fn CodeView.show_offset(mut v: CodeView, offset: u64, centered: bool) -> bool {
+    if v.unfold_at(offset) {
+        v.map.set_folds(v.folds.outer())
+    }
+    let caret = v.map.caret_rect(offset, v.settings.caret_width)
+    let wraps = v.settings.display.wrap_width is .Some(_)
+    let before = v.place
+    let moved = v.place.reveal(caret, v.map.line_height(), v.settings.surrounding, wraps)
+    if moved && centered && v.place.y != before.y {
+        v.place.center(caret)
+    }
+    v.keep_in_text()
+    v.place != before
+}
+
+/// The size of what there is to scroll.
+fn CodeView.content_size(mut v: CodeView) -> layout.Size {
+    v.map.content_size(v.place.height, v.settings.beyond)
+}
+
+priv fn CodeView.keep_in_text(mut v: CodeView) {
+    let content = v.content_size()
+    let _moved = v.place.clamp(content)
+}
+
+/// What is at the top of the view, and how far that is above it.
+priv fn CodeView.top(v: CodeView) -> (u64, f64) {
+    let row = v.map.row_at_y(v.place.y)
+    (v.map.row(row).range.start, v.place.y - v.map.row_top(row))
+}
+
+priv fn CodeView.put_top(mut v: CodeView, top: (u64, f64)) {
+    let (offset, above) = top
+    v.place.y = if v.place.y > 0.0 { v.map.row_top(v.map.locate(offset).row) + above } else { 0.0 }
+    v.keep_in_text()
+}
+
+/// The rows that Page Up and Page Down move by, for `EditOptions.page_rows`.
+fn CodeView.page_rows(v: CodeView) -> u64 { codeedit.page_rows(v.place.height, v.map.line_height()) }
+
+// ---- The pointer ----
+
+/// The point of the rows that shows at `p` of the view.
+fn CodeView.point_in_rows(v: CodeView, p: layout.Point) -> layout.Point {
+    layout.Point { x: p.x + v.place.x, y: p.y + v.place.y }
+}
+
+/// Where `r` of the rows shows in the view.
+fn CodeView.rect_in_view(v: CodeView, r: layout.Rect) -> layout.Rect {
+    layout.Rect { x: r.x - v.place.x, y: r.y - v.place.y, w: r.w, h: r.h }
+}
+
+/// What a press at `p` of the view means, for `CodeEditor.press` and `drag`.
+fn CodeView.press_place(v: CodeView, p: layout.Point) -> editing.RowPlace { v.map.press_place(v.point_in_rows(p)) }
+
+// ---- Drawing ----
+
+/// A row in view, with all that is drawn in it.
+@derive(Eq, Show)
+struct ShownRow {
+    row: u64,
+    line: u64,
+    /// Where it is in the view.
+    y: f64,
+    height: f64,
+    /// Their `x` is that of the rows, not of the view.
+    pieces: Vec<RowPiece>,
+    gutter: GutterCell,
+}
+
+/// The rows in view.
+fn CodeView.rows(v: CodeView) -> RowSpan { v.map.rows_in(v.place) }
+
+/// Reads on with the colors, by at most `budget` lines (`FRAME_LINES`): first
+/// of the lines in view. It tells which lines changed, and whether there is
+/// more to read.
+fn CodeView.highlight(mut v: CodeView, budget: u64) -> Highlighted {
+    let rows = v.rows()
+    let last_row = std.num.min(rows.end, v.map.row_count()) - 1
+    let first = v.map.row(rows.first).line
+    let last = v.map.row(last_row).line
+    let .Some(highlighter) = std.mem.take(mut v.highlighter) else { return Highlighted { current: true } }
+    let read = highlighter.keep_up(v.map.text(), first, last, budget)
+    v.highlighter = .Some(move highlighter)
+    read
+}
+
+/// What to draw in the rows in view. `e` is the editor it follows.
+fn CodeView.shown_rows(v: CodeView, e: CodeEditor) -> Vec<ShownRow> {
+    let out: Vec<ShownRow> = []
+    let rows = v.rows()
+    for row in rows.first..std.num.min(rows.end, v.map.row_count()) {
+        let info = v.map.row(row)
+        let pieces = if v.highlighter is .Some(highlighter) && highlighter.tokens(info.line) is .Some(tokens) {
+            v.map.pieces(row, tokens)
+        } else {
+            v.map.pieces(row, [])
+        }
+        out.push(ShownRow {
+            row,
+            line: info.line,
+            y: v.map.row_top(row) - v.place.y,
+            height: v.map.row_height(row),
+            pieces: move pieces,
+            gutter: v.map.gutter_cell(e, v.folds, v.settings.folding, row),
+        })
+    }
+    out
+}

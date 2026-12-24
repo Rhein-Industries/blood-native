@@ -16,8 +16,13 @@ pub struct View<Msg> {
     priv open: Vec<u64>
     /// Text style handed down to the children, one for each open container.
     priv inherited: Vec<style.TextStyle>
+    /// What is put back when each open container ends.
+    priv scopes: Vec<Scope> = []
+    priv handed: Vec<Handed> = []
     priv layers: u32
     priv palette: style.Palette
+    /// How texts follow the size that the user set.
+    priv texts: TextScale = .Auto
     /// How many containers are open up to the outermost disabled one, `0` if none is.
     priv shut: u64 = 0
     priv event: Option<Event>
@@ -32,11 +37,16 @@ pub struct View<Msg> {
     /// What answers the key and the action on their way, each from the innermost container that does.
     priv keyed: Option<Reply<Msg>> = .None
     priv acted: Option<Reply<Msg>> = .None
+    /// The places of these two in the path, also while they are with the view that a part is in.
+    priv key_place: Option<u64> = .None
+    priv act_place: Option<u64> = .None
     /// A component did the action itself.
     priv ran: bool = false
     /// A component looked at the pending key, so it may have changed what it remembers.
     priv looked: bool = false
     priv sent: Vec<Msg>
+    /// What to send once a node is gone.
+    priv gone: Vec<Later<Msg>> = []
 }
 
 /// An empty view for one pass over `draw`, with what is remembered and the event that is on its way
@@ -52,6 +62,7 @@ pub fn View.new<Msg>(move mem: Memory, move event: Option<Event>, move path: Vec
         mem: move mem, nodes: Vec.with_capacity(many), index: Map.with_capacity(many), copies: Map.new(), open: [], inherited: [],
         layers: 0, palette, event: move event, had_event, pressing, pressed, path: move path, sent: [],
     }
+    v.mem.begin()
     v.mem.keys.last = std.mem.replace(mut v.mem.keys.now, Bound {})
     let window = style.new().fill().box
     window.rtl = v.mem.env.rtl
@@ -80,8 +91,11 @@ pub fn child_id(parent: u64, key: str, copy: u64) -> u64 {
 }
 
 /// The id of a node by its path of keys, such as `native.id(["list", "task-3", "done"])`.
-pub fn id(path: [str]) -> u64 {
-    let at = ROOT
+pub fn id(path: [str]) -> u64 { id_in(ROOT, path) }
+
+/// The id of the node at `path` inside the node `around`.
+pub fn id_in(around: u64, path: [str]) -> u64 {
+    let at = around
     for key in path { at = child_id(at, key, 0) }
     at
 }
@@ -170,14 +184,16 @@ pub fn View.env<Msg>(v: View<Msg>) -> Env { v.mem.env }
 /// written that way unless a style says otherwise: `style.Style.ltr`. Arrow keys and arrows go by it.
 pub fn View.is_rtl<Msg>(v: View<Msg>) -> bool { v.nodes[v.open[v.open.len() - 1]].box.rtl }
 
-/// The user's language, such as `de-AT`; `en` if the platform did not say.
-pub fn View.locale<Msg>(v: View<Msg>) -> str { if v.mem.locale.is_empty() { "en" } else { v.mem.locale.clone() } }
+/// The user's language, such as `de-AT`, with what they set apart from its customs, as `Regional.tag` writes
+/// it; `en` if the platform did not say.
+pub fn View.locale<Msg>(v: View<Msg>) -> str { v.mem.around.regional.tag(if v.mem.locale.is_empty() { "en" } else { v.mem.locale }) }
 
 /// The colors to draw with: the default theme's for the appearance of the system, or what
 /// `use_colors` set.
 pub fn View.colors<Msg>(v: View<Msg>) -> style.Palette { v.palette }
 
-/// Sets the colors for what is declared after this. An app with its own theme starts `draw` with it.
+/// Sets the colors for what is declared after this in the container being filled, and for all that is inside
+/// of it. An app with its own theme starts `draw` with it.
 pub fn View.use_colors<Msg>(mut v: View<Msg>, colors: style.Palette) { v.palette = colors }
 
 // ---- small state of components ----
@@ -314,9 +330,10 @@ pub fn View.send<Msg>(mut v: View<Msg>, move msg: Msg) { v.sent.push(move msg) }
 pub fn View.ask<Msg>(mut v: View<Msg>, move c: Command) { v.mem.asked.push(move c) }
 
 /// Takes the pending event if it is addressed to the node `id` itself. Keys are left alone, as they
-/// go on to the containers around it: see `key_at`. So is Enter in a field: see `on_submit`.
+/// go on to the containers around it: see `key_at`. So is Enter in a field: see `on_submit`. And so is what
+/// has a function of its own: `on_transition_end`, `access_action_at`, `back_at`, `called`.
 pub fn View.take<Msg>(mut v: View<Msg>, id: u64) -> Option<Input> {
-    let mine = match v.event { .Some(e) => e.id == id && !(e.input is .Key(_)) && !(e.input is .Submit), .None => false }
+    let mine = match v.event { .Some(e) => e.id == id && !(e.input is .Key(_) | .Submit | .Ended | .Action(_) | .Back(_) | .Call { .. } | .Life(_)), .None => false }
     if !mine { return .None }
     let .Some(e) = std.mem.replace(mut v.event, .None) else { return .None }
     .Some(e.input)
@@ -359,6 +376,7 @@ pub fn View.key_here<Msg>(mut v: View<Msg>) -> Option<Key> { v.key_at(v.here()) 
 pub fn View.stop<Msg>(mut v: View<Msg>) {
     v.event = .None
     v.keyed = .None
+    v.key_place = .None
 }
 
 /// Whether the event on its way is for a node that text is typed into, which has a use for most keys:
@@ -383,8 +401,7 @@ pub fn View.on_key<Msg>(mut v: View<Msg>, key: str, move msg: Msg, mods: u32 = 0
     let at = v.here()
     if v.key_for(at) is .Some(k) && k.key == key && k.mods == mods {
         let place = place_in(v.path, at) ?? 0
-        if v.keyed is .Some(r) && r.place <= place { return }
-        v.keyed = .Some(Reply<Msg> { place, msg: move msg })
+        v.answer_key(place, move msg)
     }
 }
 
@@ -449,6 +466,7 @@ pub fn View.add<Msg>(
         }
         other => move other
     }
+    v.scale_texts(mut filled)
     if v.shut > 0 && (wants != 0 || kind is .Input | .Control) {
         all |= DISABLED
         spoken.disabled = true
@@ -532,6 +550,7 @@ pub fn View.open<Msg>(
     let id = v.add(key, kind, move s, move content, wants, move access)
     v.open.push(v.nodes.len() - 1)
     v.inherited.push(move text)
+    v.scopes.push(Scope { palette: v.palette, texts: v.texts, handed: v.handed.len() })
     if v.shut == 0 && wants & DISABLED != 0 { v.shut = v.open.len() }
     id
 }
@@ -540,6 +559,11 @@ pub fn View.open<Msg>(
 pub fn View.close<Msg>(mut v: View<Msg>) requires v.open.len() > 1 {
     let _ = v.open.pop() ?? 0
     let _ = v.inherited.pop() ?? style.TextStyle {}
+    if v.scopes.try_pop() is .Some(s) {
+        v.palette = s.palette
+        v.handed.truncate(s.handed)
+        if v.texts != s.texts { v.use_text_scale(s.texts) }
+    }
     if v.open.len() < v.shut { v.shut = 0 }
 }
 
@@ -612,6 +636,36 @@ pub fn View.image<Msg>(mut v: View<Msg>, key: str, move image: Image, move s: st
 /// Draws with the operations of `drawing`. Change `rev` whenever the drawing changes.
 pub fn View.canvas<Msg>(mut v: View<Msg>, key: str, move s: style.Style, move drawing: draw.Drawing, rev: u64) {
     let _ = v.add(key, .Canvas, move s, .Canvas { drawing: move drawing, rev })
+}
+
+/// Changes what assistive technologies and tests are told of the node called `key`, declared before in this
+/// container: `v.describe("total") { mut a => a.live = .Polite }`.
+pub fn View.describe<Msg>(mut v: View<Msg>, key: str, change: (mut Access) -> ()) {
+    if v.latest(key) is .Some(at) { let _ = v.amend(at) { mut n => change(mut n.access) } }
+}
+
+/// `describe` for the container being filled.
+pub fn View.describe_here<Msg>(mut v: View<Msg>, change: (mut Access) -> ()) {
+    let at = v.here()
+    let _ = v.amend(at) { mut n => change(mut n.access) }
+}
+
+/// Offers the users of a screen reader something that others do in a way they cannot, such as a swipe or a
+/// drag, for the node called `key`, declared before in this container:
+/// `v.on_access_action("mail", "delete", "Delete", .Delete(m.id))`. See `AccessAction` for the names.
+pub fn View.on_access_action<Msg>(mut v: View<Msg>, key: str, name: str, label: str, move msg: Msg) {
+    let .Some(at) = v.latest(key) else { return }
+    let _ = v.amend(at) { mut n => n.access.actions.push(AccessAction { name: name.clone(), label: label.clone() }) }
+    if v.access_action_at(at) is .Some(chosen) && chosen == name {
+        v.stop()
+        v.send(move msg)
+    }
+}
+
+/// The name of the action that the user of a screen reader chose for the node `id`, for components. `stop` it
+/// if it was handled.
+pub fn View.access_action_at<Msg>(v: View<Msg>, id: u64) -> Option<str> {
+    match v.event { .Some(e) if e.id == id => match e.input { .Action(name) => .Some(name.clone()), _ => .None }, _ => .None }
 }
 
 /// `label` is what a screen reader says; without one it reads the text inside. `expanded` tells it
@@ -757,7 +811,7 @@ pub fn View.overlay<Msg>(
 }
 
 /// What a pass over the app's `draw` leads to. `taker` tells what became of the event.
-priv struct Drawn<Msg> { nodes: Vec<Node>, index: Map<u64, u64>, sent: Vec<Msg>, looked: bool, taker: Taker }
+priv struct Drawn<Msg> { nodes: Vec<Node>, index: Map<u64, u64>, sent: Vec<Msg>, gone: Vec<Later<Msg>>, looked: bool, taker: Taker }
 
 /// Ends the pass: the tree, the memory and the messages the event led to. Every `open` needs its
 /// `close` by then.

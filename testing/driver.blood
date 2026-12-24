@@ -2,10 +2,8 @@
 /// The app under test and the window that is not there.
 namespace testing
 
-/// The app's functions travel in the session next to its state, so nothing has to be handed over
-/// again at each step.
+/// The two functions of an app.
 @derive(Copy) priv struct Program<S, Msg> {
-    state: S
     draw: fn(S, mut native.View<Msg>) -> ()
     on: fn(mut S, move Msg, mut native.Cx<Msg>) -> ()
 }
@@ -13,7 +11,8 @@ namespace testing
 /// An app that runs without a window: `testing.open` starts it, steps such as `press` use it as a
 /// person would, and questions such as `text` say what is on screen.
 pub struct Driver<S, Msg> {
-    priv app: native.Session<Program<S, Msg>, Msg>
+    priv app: native.Session<S, Msg>
+    priv program: Program<S, Msg>
     priv platform: Platform
     priv settle: f64
     priv print: Option<fn(str) -> ()>
@@ -52,7 +51,7 @@ pub struct Options {
 
 /// Starts an app the way `desktop.run` does: `draw` declares the view for the state, `on` changes the
 /// state for each message.
-pub fn open<S, Msg: Storable>(
+pub fn open<S: Storable, Msg: Storable>(
     move state: S, draw: fn(S, mut native.View<Msg>) -> (), on: fn(mut S, move Msg, mut native.Cx<Msg>) -> (),
     options: Options = Options {},
 ) -> Driver<S, Msg> needs { std.r#test.Asserts } {
@@ -61,10 +60,10 @@ pub fn open<S, Msg: Storable>(
         high_contrast: options.high_contrast, rtl: options.rtl, active: true, os: options.os, apple: options.apple, touch: options.touch,
         insets: options.insets,
     }
-    let app = native.Session.new<Program<S, Msg>, Msg>(Program<S, Msg> { state: move state, draw, on }, env)
+    let app = native.Session.new<S, Msg>(move state, env)
     let platform = new_platform(app.scene, env)
     platform.title = options.title.clone()
-    let d = Driver<S, Msg> { app: move app, platform: move platform, settle: options.settle, print: options.print }
+    let d = Driver<S, Msg> { app: move app, program: Program<S, Msg> { draw, on }, platform: move platform, settle: options.settle, print: options.print }
     d.platform.locale = options.locale.clone()
     d.platform.pending.push_back(.Locale(options.locale.clone()))
     d.platform.pending.push_back(.Env(env))
@@ -74,7 +73,7 @@ pub fn open<S, Msg: Storable>(
 }
 
 /// The app's state, to look at.
-pub fn Driver.state<S, Msg>(d: Driver<S, Msg>) -> view S { d.app.state.state }
+pub fn Driver.state<S, Msg>(d: Driver<S, Msg>) -> view S { d.app.state }
 
 /// The app's time in milliseconds since it was opened.
 pub fn Driver.now<S, Msg>(d: Driver<S, Msg>) -> f64 { d.platform.now }
@@ -88,7 +87,7 @@ priv const RESTLESS: u64 = 5000
 priv const REPICKS: u64 = 20
 
 /// Lets the app work off everything the platform has to tell it now.
-priv fn pump<S, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
+priv fn pump<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
     let rounds: u64 = 0
     let picks: u64 = 0
     while !d.platform.quit {
@@ -107,27 +106,37 @@ priv fn pump<S, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
 }
 
 /// One turn of the loop `desktop.run` runs.
-priv fn hand_over<S, Msg: Storable>(mut d: Driver<S, Msg>, move signal: native.Signal) {
+priv fn hand_over<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, move signal: native.Signal) {
     match signal {
         .Input(e) => note(mut d.platform.log, event_line(d.platform.screen, d.app.scene, e))
         .Env(e) => note(mut d.platform.log, "window of ${shown_number(e.width)} by ${shown_number(e.height)}${if e.dark { ", dark" } else { "" }}")
         .Locale(tag) => note(mut d.platform.log, "the language is $tag")
         .Frame => note(mut d.platform.log, "frame")
         .Close => note(mut d.platform.log, "the window is asked to close")
+        .Post(p) => note(mut d.platform.log, "post from ${p.of}")
         .Idle => {}
     }
     let now = d.platform.now
     let told = match move signal { .Env(e) => native.Signal.Env(native.Env { now, ..e }), other => move other }
-    let u = provide { native.Gauge.Estimate } {
-        d.app.handle(move told, now, { p, v => { let draw = p.draw; draw(p.state, mut v) } }, { p, move msg, cx => { let on = p.on; on(mut p.state, move msg, mut cx) } })
-    }
+    let program = d.program
+    let u = run_app(mut d.app, program.draw, program.on, .Some(move told), now)
     take_update(mut d, move u)
     if d.platform.quit { return }
-    let more = provide { native.Gauge.Estimate } {
-        d.app.catch_up(now, { p, v => { let draw = p.draw; draw(p.state, mut v) } }, { p, move msg, cx => { let on = p.on; on(mut p.state, move msg, mut cx) } })
-    }
+    let more = run_app(mut d.app, program.draw, program.on, .None, now)
     take_update(mut d, move more)
     if d.app.needs_frame() && d.platform.frame_at.is_none() { d.platform.frame_at = .Some(now + FRAME) }
+}
+
+/// Lets the app work off `told`, or what is due by now without one.
+priv fn run_app<S: Storable, Msg: Storable>(
+    mut app: native.Session<S, Msg>, draw: fn(S, mut native.View<Msg>) -> (), on: fn(mut S, move Msg, mut native.Cx<Msg>) -> (), move told: Option<native.Signal>, now: f64,
+) -> native.Update {
+    provide { native.Gauge.Estimate } {
+        match move told {
+            .Some(signal) => app.handle(move signal, now, { s, v => draw(s, mut v) }, { s, move msg, cx => on(mut s, move msg, mut cx) })
+            .None => app.catch_up(now, { s, v => draw(s, mut v) }, { s, move msg, cx => on(mut s, move msg, mut cx) })
+        }
+    }
 }
 
 priv fn take_update<S, Msg>(mut d: Driver<S, Msg>, move u: native.Update) {
@@ -155,7 +164,7 @@ priv fn next_due<S, Msg>(d: Driver<S, Msg>) -> Option<f64> {
 }
 
 /// Moves on to the time `t`, for which something is due, and does it.
-priv fn step_to<S, Msg: Storable>(mut d: Driver<S, Msg>, t: f64) fails { Failure } {
+priv fn step_to<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, t: f64) fails { Failure } {
     d.platform.now = t
     glide(mut d.platform, d.app.scene)
     if d.platform.frame_at is .Some(f) && f <= t { d.platform.frame_at = .None; d.platform.pending.push_back(.Frame) }
@@ -164,7 +173,7 @@ priv fn step_to<S, Msg: Storable>(mut d: Driver<S, Msg>, t: f64) fails { Failure
 }
 
 /// Runs what is due until the time `end`, in order.
-priv fn run_until<S, Msg: Storable>(mut d: Driver<S, Msg>, end: f64) fails { Failure } {
+priv fn run_until<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, end: f64) fails { Failure } {
     pump(mut d)?
     let still: u64 = 0
     while !d.platform.quit {
@@ -178,7 +187,7 @@ priv fn run_until<S, Msg: Storable>(mut d: Driver<S, Msg>, end: f64) fails { Fai
 }
 
 /// Ends a step: works off what it caused, then runs frames while something moves.
-priv fn settle<S, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
+priv fn settle<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
     pump(mut d)?
     let end = d.platform.now + d.settle
     while !d.platform.quit && (d.platform.frame_at.is_some() || d.platform.glides.len() > 0) {

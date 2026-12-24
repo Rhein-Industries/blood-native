@@ -407,6 +407,25 @@ uint32_t bn_system_color(int which) {
 uint32_t bn_ink(void) { return bn_host.contrast ? bn_system_color(COLOR_WINDOWTEXT) : bn_host.dark ? 0xffffffff : 0x1a1a1aff; }
 uint32_t bn_ground(void) { return bn_host.contrast ? bn_system_color(COLOR_WINDOW) : bn_host.dark ? 0x202020ff : 0xffffffff; }
 
+/* Windows' own menus, that of the window's title bar among them, follow the app only if they are told. The two functions
+ * have no names, and are there from version 1903 on, which is build 18362; before that 135 took a yes or no. */
+static void theme_menus(BOOL dark) {
+    static int (WINAPI *prefer)(int);
+    static void (WINAPI *flush)(void);
+    static int now = -1;
+    enum { SETS = 135, FLUSHES = 136, DARK = 2, LIGHT = 3, SINCE = 18362 };
+    if (now == dark) return;
+    if (now < 0) {
+        HMODULE m = bn_build() >= SINCE ? LoadLibraryExW(L"uxtheme.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32) : NULL;
+        FARPROC p = m ? GetProcAddress(m, MAKEINTRESOURCEA(SETS)) : NULL, f = m ? GetProcAddress(m, MAKEINTRESOURCEA(FLUSHES)) : NULL;
+        if (p && f) { memcpy(&prefer, &p, sizeof prefer); memcpy(&flush, &f, sizeof flush); }
+    }
+    now = dark;
+    if (!prefer) return;
+    prefer(dark ? DARK : LIGHT);
+    flush();
+}
+
 static void read_settings(void) {
     HIGHCONTRASTW c;
     memset(&c, 0, sizeof c);
@@ -425,6 +444,7 @@ static void read_settings(void) {
     bn_host.rtl = GetLocaleInfoW(MAKELCID(GetUserDefaultUILanguage(), SORT_DEFAULT), LOCALE_IREADINGLAYOUT | LOCALE_RETURN_NUMBER, (WCHAR *)&layout, sizeof layout / sizeof(WCHAR)) && layout == 1;
     if (bn_host.window) {
         BOOL dark = bn_host.dark;
+        theme_menus(dark);
         if (FAILED(DwmSetWindowAttribute(bn_host.window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark))) DwmSetWindowAttribute(bn_host.window, 19, &dark, sizeof dark);
     }
 }
@@ -545,11 +565,14 @@ static BOOL laying; /* the app moves it */
  * question as BN_EV_CLOSE and answers before the message does: from here the fiber goes back to it. Windows
  * itself waits five seconds. */
 
-enum { MOST_HELD = 110000, LAST_WORDS = 4500 };
+enum { MOST_HELD = 110000, LAST_WORDS = 4500, SETTLES = 500 };
 static int answer = -1; /* what the app said: BN_WAIT, BN_STAY, or nothing yet */
+static BOOL asking;     /* Windows waits for that */
+static BOOL held;       /* it was asked, has asked for time, and has not said more yet */
 
 /* Whatever the app still did about it is over, or took too long. */
 static void let_go(HWND w) {
+    held = FALSE;
     KillTimer(w, TIMER_HELD);
     ShutdownBlockReasonDestroy(w);
 }
@@ -566,15 +589,27 @@ static void hear_app(HWND w, int than, DWORD ms) {
 static BOOL may_end(HWND w, LPARAM how) {
     /* An installer wants to replace the program, or there is no time: neither can be held up. */
     BOOL must = (how & (ENDSESSION_CLOSEAPP | ENDSESSION_CRITICAL)) != 0;
+    /* It is still busy with the same question. */
+    if (held && !must) return FALSE;
     BnEvent e = {.kind = BN_EV_CLOSE, .code = how & ENDSESSION_CLOSEAPP ? BN_CLOSE_TERMINATE : BN_CLOSE_LOGOUT};
     answer = -1;
+    asking = TRUE;
     bn_push(e);
     hear_app(w, -1, must ? 1000 : LAST_WORDS);
-    if (must || bn_host.window != w) return TRUE;
+    asking = FALSE;
+    if (bn_host.window != w) return TRUE;
+    if (must || answer == BN_MAY_END) {
+        /* What the app does before it goes, it does now, as another program may hold up the rest. */
+        ULONGLONG until = GetTickCount64() + SETTLES;
+        bn_session_ends(TRUE);
+        while (first && bn_host.window == w && GetTickCount64() < until && pump_fiber && GetCurrentFiber() == pump_fiber) SwitchToFiber(main_fiber);
+        return TRUE;
+    }
     if (answer != BN_STAY) {
         /* The user reads this beside the name of the app, and can wait or end it all the same. */
         ShutdownBlockReasonCreate(w, L"This app is still saving.");
         SetTimer(w, TIMER_HELD, MOST_HELD, NULL);
+        held = TRUE;
     }
     return FALSE;
 }
@@ -582,7 +617,7 @@ static BOOL may_end(HWND w, LPARAM how) {
 /* `now`: when this returns the program may be over. Otherwise somebody else said no. */
 static void end_session(HWND w, BOOL now) {
     if (!now) { bn_session_ends(FALSE); return; }
-    BnEvent e = {.kind = BN_EV_CLOSE, .code = BN_CLOSE_TERMINATE};
+    BnEvent e = {.kind = BN_EV_CLOSE, .code = BN_CLOSE_END};
     bn_session_ends(TRUE);
     answer = -1;
     bn_push(e);
@@ -816,6 +851,9 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
 void bn_close(void) {
     HWND w = bn_host.window;
     if (!w) return;
+    /* The program may be over before its answer is on its way. */
+    if (asking) ReplyMessage(TRUE);
+    asking = FALSE;
     while (bn_host.stage->last) remove_view(bn_host.stage->last);
     bn_access_stop();
     bn_drop_stop(w);
@@ -1048,7 +1086,8 @@ static void carry_out(uint8_t op, BnIn *in) {
         BnRect r; BnSides s;
         r.x = bn_f32(in); r.y = bn_f32(in); r.w = bn_f32(in); r.h = bn_f32(in);
         s.top = bn_f32(in); s.right = bn_f32(in); s.bottom = bn_f32(in); s.left = bn_f32(in);
-        if (v && !in->bad) bn_view_set_frame(v, r, s);
+        BnStick k = bn_stick(in);
+        if (v && !in->bad) bn_view_set_frame(v, r, s, k);
         break;
     }
     case BN_OP_LOOK: {

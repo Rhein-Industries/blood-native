@@ -1,0 +1,78 @@
+/* Shared by the files of the Linux implementation of system_host.h. */
+#ifndef BN_SYSTEM_LINUX_H
+#define BN_SYSTEM_LINUX_H
+#include "system_host.h"
+#include <gtk/gtk.h>
+
+/* Reads a request. What is missing reads as nothing. */
+typedef struct {
+    const uint8_t *at, *end;
+} In;
+uint8_t in_u8(In *in);
+uint32_t in_u32(In *in);
+double in_f64(In *in);
+/* The caller frees them. */
+char *in_text(In *in);
+char **in_texts(In *in);
+GBytes *in_bytes(In *in);
+
+/* Writes an event. `tell` sends it and frees it. */
+typedef GByteArray Out;
+Out *event(uint8_t kind, const char *tag);
+void out_u8(Out *o, uint8_t x);
+void out_u32(Out *o, uint32_t x);
+void out_f64(Out *o, double x);
+void out_bytes(Out *o, const void *bytes, size_t len);
+void out_text(Out *o, const char *text);
+void tell(Out *o);
+
+void done(const char *tag);
+G_GNUC_PRINTF(2, 3) void failed(const char *tag, const char *format, ...);
+/* Fails with the message of `error`, which it frees, without the parts for programs. */
+void failed_with(const char *tag, GError *error);
+
+/* The app's id and name. */
+extern char *app_id, *app_name;
+/* The app's window, or NULL while there is none. */
+GtkWindow *app_window(void);
+/* Brings the window to the front. */
+void present(void);
+/* Keeps the token that came with a press outside the window. On Wayland it allows the next `present`. */
+void keep_token(const char *token);
+/* Lets the desktop work until `is_busy` says no, for a second at most. For the end of the app. */
+void wait_while(gboolean (*is_busy)(void));
+
+/* The buses, connected to when first asked for and kept. NULL with why in `error`. */
+GDBusConnection *session_bus(GError **error);
+/* Whether the call failed because there is nobody to answer it, not because the answer was no. */
+gboolean is_absent(const GError *error);
+
+/* The object path of a portal's request that `token` names, on this connection. */
+char *portal_request(GDBusConnection *bus, const char *token);
+char *portal_token(void);
+#define PORTAL "org.freedesktop.portal.Desktop"
+#define PORTAL_PATH "/org/freedesktop/portal/desktop"
+
+/* Keys as people write them, `Ctrl+Shift+K`, and the name of a key as GDK and the shortcuts
+ * specification know it. The caller frees them. */
+char *keys_label(uint8_t mods, const char *key);
+/* A label for a button or a menu, where one `_` would mark the letter that chooses it. */
+char *plain_label(const char *text);
+const char *key_name(const char *key);
+
+void files_ask(uint8_t kind, const char *tag, In *in);
+void alert_ask(const char *tag, In *in);
+void recent_ask(const char *tag, In *in);
+void clipboard_ask(uint8_t kind, const char *tag, In *in);
+void clipboard_stop(void);
+void notices_ask(uint8_t kind, const char *tag, In *in);
+void notices_stop(void);
+void launcher_ask(uint8_t kind, const char *tag, In *in);
+void menus_ask(uint8_t kind, const char *tag, In *in);
+void menus_settled(void);
+void menus_stop(void);
+void shortcuts_ask(uint8_t kind, const char *tag, In *in);
+void shortcuts_stop(void);
+void awake_ask(uint8_t kind, const char *tag, In *in);
+void awake_stop(void);
+#endif

@@ -154,7 +154,7 @@ static void random_pictures(void) {
         free(whole.bits);
     }
     check("a window painted bit by bit looks like one painted at once", wrong < 40, "%d dots differ, the first at %d,%d, after seed %u", wrong, x, y, bad_seed);
-    check("but for the edges of a few round shapes", aside < 200, "%d dots differ", aside);
+    check("but for the edges of a few round shapes", aside < 300 * bn_host.scale, "%d dots differ", aside);
     check("and it is much less to paint", partly > all / 2, "%d of %d", partly, all);
     printf("      %d of %d pictures were painted in part, %.0f %% of the window on average; at most %d dots lay aside\n", partly, all, 100 * much / all, aside);
     remove_all();

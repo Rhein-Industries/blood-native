@@ -1,0 +1,192 @@
+// Ported from nsh crates/nsh-base/src/menu.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Menus about what they were asked for on: with the secondary button, with a finger that is held, or
+/// with the menu key or Shift+F10 while something in the area has the focus. One is open at a time.
+namespace base
+
+pub struct ContextMenuOptions {
+    pub enabled: bool = true
+    /// A line above the items that stays while they scroll.
+    pub title: str = ""
+    /// The icons that items name with `with_icon(icons.COPY.name)`. Any other name is an image's address.
+    pub icons: Vec<icons.Icon> = []
+    /// A press outside closes nothing, and reaches what was pressed. For the rows of a list: one secondary
+    /// click on another row then opens that row's menu in place of this one.
+    pub stays_open: bool = false
+    pub presentation: menus.Presentation = .Auto
+    /// Unset, the menu opens and closes by itself. Set to `true` it is open below the area with its first
+    /// item highlighted, for a shortcut of the app's own, until another area's menu takes its place. What
+    /// the user opened or closed stays as it was if the app does not follow.
+    pub open: Option<bool> = .None
+    /// Tab stops at the area, for one with nothing in it that takes the focus.
+    pub focusable: bool = false
+    /// What a screen reader calls the menu, and the area if that is focusable.
+    pub label: str = ""
+    /// The look of the area.
+    pub style: style.Style = style.Style {}
+    /// Changes the look of the panels.
+    pub panel: style.Style = style.Style {}
+}
+
+/// Gives what `body` declares a context menu. `send` gets the id of the item that the user chose; see
+/// `chosen_item` for items without one. In areas within areas the innermost answers.
+pub fn context_menu<Msg>(
+    mut v: native.View<Msg>, key: str, items: [menus.Item], send: (str) -> Msg, move o: ContextMenuOptions = ContextMenuOptions {},
+    body: (mut native.View<Msg>) -> (),
+) {
+    context_menu_events(mut v, key, items, { e => if chosen_item(e) is .Some(x) { Option.Some(send(x)) } else { .None } }, move o, body)
+}
+
+/// `context_menu` that hears of everything: items chosen, the menu and its submenus opened or closed, and
+/// why. Events that `send` answers with `.None` are not sent on.
+pub fn context_menu_events<Msg>(
+    mut v: native.View<Msg>, key: str, items: [menus.Item], send: (menus.Event) -> Option<Msg>,
+    move o: ContextMenuOptions = ContextMenuOptions {}, body: (mut native.View<Msg>) -> (),
+) {
+    let ContextMenuOptions { enabled, title, icons: known, stays_open, presentation, open, focusable, label, style: own, panel: panel_style } = move o
+    let env = v.env()
+    let c = v.colors()
+    let id = v.next_id(key)
+    let look = if focusable { ring(style.new(), v.mem.state(id), c).with(own) } else { move own }
+    let wants = native.WANTS_CONTEXT | native.WANTS_HOVER | (if focusable { native.FOCUSABLE | native.TAB_STOP | native.WANTS_FOCUS | native.WANTS_KEYS } else { 0 })
+    let _ = v.open(key, move look, if enabled { wants } else { 0 }, native.Access { role: if focusable { .Group } else { .None }, label: if focusable { label.clone() } else { "" } })
+    body(mut v)
+    let panels = MenuPanels { gap: 0.0, stays_open, sheet: menu_is_sheet(presentation, env), title, label, icons: known, style: panel_style }
+    let events = context_run(mut v, items, id, enabled, open, mut panels)
+    v.close()
+    for e in events { if send(e) is .Some(m) { v.send(move m) } }
+}
+
+/// Runs the menu of the area `owner`, whose node is open. The window keeps one menu for all areas.
+priv fn context_run<Msg>(mut v: native.View<Msg>, items: [menus.Item], owner: u64, enabled: bool, open: Option<bool>, mut panels: MenuPanels) -> Vec<menus.Event> {
+    let env = v.env()
+    let now = millis(env)
+    let about = "$owner"
+    let window = v.beside(native.ROOT, "context menu")
+    let front = match v.model(window) { .Some(.ContextMenu(x)) => move x, _ => menus.ContextMenu.new() }
+    let decides = enabled && open.is_some()
+    let agreed: Option<MenuBefore> = .None
+    if decides && v.model(menu_held(owner)) is .Some(.ContextMenu(x)) {
+        let on = front.menu.is_open() && front.about == about
+        if open == Option.Some(on) {
+            agreed = .Some(if x.about == about { menu_before(x.menu) } else { MenuBefore {} })
+        } else if on || !front.menu.is_open() {
+            front = move x
+            v.keep(owner, .Number(if front.menu.is_open() && front.about == about { SHOWN } else { 0.0 }))
+        }
+    }
+    let mine = front.menu.is_open() && front.about == about
+    // An area that is gone took its menu with it.
+    if !mine && front.menu.is_open() && v.number(std.num.parse_u64(front.about) ?? 0) == 0.0 { front.menu.close() }
+    if mine && (!enabled || open == Option.Some(false)) {
+        front.menu.close()
+        v.keep(owner, .Number(0.0))
+        mine = false
+    }
+    let asked: Option<Asked> = if enabled { context_asked(mut v, owner, mine) } else { .None }
+    // While another area's menu took the place of this one it does not take that back.
+    let forced = decides && !mine && open == Option.Some(true) && (v.number(owner) == 0.0 || !front.menu.is_open())
+    let events: Vec<menus.Event> = []
+    if !forced && context_gave_way(mut v, owner, mine, open == Option.Some(true)) { events.push(.Closed { level: 0, id: "", reason: .PressOutside }) }
+    if !mine && asked.is_none() && !forced {
+        if front.about == about && popup_shows(mut v, "menu", false) {
+            context_place(front, v.is_rtl(), mut panels)
+            menu_fades(mut v, front.menu, menu_shown(v, items), v.next_id("menu"), panels)
+        }
+        v.keep(window, .Model(.ContextMenu(move front)))
+        return events
+    }
+    let list = menu_shown(v, items)
+    let old: Option<menus.ContextMenu> = if decides && !forced { .Some(front.clone()) } else { .None }
+    let follows = !decides || forced || mine
+    let before = if agreed is .Some(x) { x.clone() } else if mine { menu_before(front.menu) } else { MenuBefore {} }
+    front.menu.options.sheet = panels.sheet
+    front.menu.options.rtl = v.is_rtl()
+    front.menu.options.stays_on_press_outside = panels.stays_open
+    if mine {
+        front.menu.update(list)
+        events.append_move(front.menu.tick(list, now))
+    }
+    if forced { front.show(about, list, v.bounds_of(owner) ?? layout.Rect {}) }
+    match asked {
+        .Some(.Pointer(p)) => events.append_move(told_here(if env.touch { front.long_press(about, list, p) } else { front.secondary_press(about, list, p, true) }, mine))
+        .Some(.Keyboard(r)) => events.append_move(told_here(front.from_keyboard(about, list, r), mine))
+        .None => ()
+    }
+    if front.menu.is_open() && front.about == about {
+        context_place(front, v.is_rtl(), mut panels)
+        let root = v.next_id("menu")
+        let acts = menu_panels(mut v, mut front.menu, list, root, panels)
+        events.append_move(menu_act(mut front.menu, list, acts, mut before, now))
+        if front.menu.is_open() { menu_keys(mut v, mut front.menu, list, owner, mut events) }
+        if follows { menu_follow(mut v, front.menu, before, root) }
+    }
+    let on = front.menu.is_open() && front.about == about
+    if on != mine && move old is .Some(x) { v.keep(menu_held(owner), .Model(.ContextMenu(move x))) }
+    v.keep(owner, .Number(if on { SHOWN } else { 0.0 }))
+    v.keep(window, .Model(.ContextMenu(move front)))
+    menu_settle(mut v, move events, owner)
+}
+
+/// Puts the panels at the point the menu was asked for, or below what has the focus.
+priv fn context_place(front: menus.ContextMenu, rtl: bool, mut panels: MenuPanels) {
+    match front.anchor {
+        .Point(p) => panels.at = .Some(p)
+        .Trigger(r) | .Beside(r) => {
+            panels.at = .Some(layout.Point { x: if rtl { r.x + r.w } else { r.x }, y: r.y + r.h })
+            panels.gap = 4.0
+        }
+    }
+}
+
+/// What an area keeps while its menu is open.
+const SHOWN: f64 = -1.0
+/// What it keeps instead when another area's menu took its place although the app wants it open.
+const REPLACED: f64 = -2.0
+
+/// Whether the menu of `owner` closed because another area's opened. The app may refuse that one, which
+/// turns out only once its area is drawn, so it is said in the update after.
+priv fn context_gave_way<Msg>(mut v: native.View<Msg>, owner: u64, mine: bool, wanted: bool) -> bool {
+    let since = v.number(owner)
+    if since == REPLACED && !wanted { v.keep(owner, .Number(0.0)) }
+    if mine || since == 0.0 || since == REPLACED { return false }
+    let now = v.env().now
+    if since > 0.0 && now > since {
+        v.keep(owner, .Number(if wanted { REPLACED } else { 0.0 }))
+        return true
+    }
+    if since == SHOWN { v.keep(owner, .Number(now.max(1.0))) }
+    v.wake(now)
+    false
+}
+
+/// How a context menu was asked for: at a point of the window, or for what stands there.
+@derive(Copy) priv enum Asked { Pointer(layout.Point), Keyboard(layout.Rect) }
+
+priv fn context_asked<Msg>(mut v: native.View<Msg>, owner: u64, open: bool) -> Option<Asked> {
+    let env = v.env()
+    if v.take(owner) is .Some(.Context(p)) {
+        let r = v.bounds_of(owner) ?? layout.Rect {}
+        // The menu key comes as one at the lower corner, where no pointer is.
+        let corner = (p.y - r.h).abs() < 0.01 && (p.x < 0.01 || p.x > r.w - 0.01)
+        if corner && !env.touch { return .Some(.Keyboard(r)) }
+        return .Some(.Pointer(layout.Point { x: r.x + p.x, y: r.y + p.y }))
+    }
+    if open { return .None }
+    let .Some(k) = v.key_at(owner) else { return .None }
+    let wanted = k.key == "ContextMenu" && k.mods == 0 || menu_key(k) is .Some(s) && menus.asks_for_menu(s, menu_os(env))
+    if !wanted { return .None }
+    v.stop()
+    if k.repeat { return .None }
+    let on = v.mem.focused() ?? owner
+    .Some(.Keyboard(v.bounds_of(on) ?? layout.Rect {}))
+}
+
+/// Leaves out what became of the menu before, which was another area's unless it is `mine`, or was told
+/// already.
+priv fn told_here(move events: Vec<menus.Event>, mine: bool) -> Vec<menus.Event> {
+    let from = if mine { 0 } else { events.len() }
+    for i in 0..events.len() { if events[i] is .Opened { level: 0, .. } { from = i } }
+    let out: Vec<menus.Event> = []
+    for i in from..events.len() { if !(events[i] is .Cancelled) { out.push(events[i].clone()) } }
+    out
+}

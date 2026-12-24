@@ -5,10 +5,12 @@
 # their places, text, fields, controls, scrolling, keys, focus, events, drawings, broken buffers,
 # memory and some colors on the screen. It is no substitute for scripts/check.sh and the host's own
 # checks on a Mac: what the host asks of AppKit there may behave differently, and code under
-# `#ifndef GNUSTEP` is not even compiled.
+# `#ifndef GNUSTEP` is not even compiled. For that there is --types, and scripts/first-mac.sh for a Mac.
 #
 #   scripts/check-gnustep.sh [FROM TO]    the random trees to check, as for `checks`
 #   scripts/check-gnustep.sh --app MODULE OUT  builds another program that way, to look at it
+#   scripts/check-gnustep.sh --types      type-checks what only a Mac compiles, with
+#                                         scripts/apple_declarations.h for what GNUstep lacks
 #   scripts/check-gnustep.sh --build DIR  builds a GNUstep that has ARC into DIR (some minutes)
 #
 # GNUSTEP_ROOT names the folder that --build filled. The GNUstep of Debian and Ubuntu is made for
@@ -48,6 +50,22 @@ if [ "${1:-}" = --build ]; then
 fi
 
 root=${GNUSTEP_ROOT:?build a GNUstep with "$0 --build DIR" and set GNUSTEP_ROOT to DIR}
+if [ "${1:-}" = --types ]; then
+    cd "$(dirname "$0")/../desktop/host"
+    export PATH=$root/bin:$PATH
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    mkdir "$work/CoreText" "$work/QuartzCore"
+    touch "$work/CoreText/CoreText.h"
+    echo '#import "../../scripts/apple_declarations.h"' > "$work/QuartzCore/QuartzCore.h"
+    flags=$(gnustep-config --objc-flags | sed 's/-MMD -MP//; s/-Wall//; s/-DGNUSTEP //')
+    failed=0
+    for f in appkit*.m; do
+        [ "$f" != appkit_gnustep.m ] || continue
+        "$clang" $flags -UGNUSTEP "-I$work" -I. -std=gnu17 -fobjc-arc -Wall -Wextra -Werror -fsyntax-only "$f" || failed=1
+    done
+    exit $failed
+fi
 module=checks.main out=
 if [ "${1:-}" = --app ]; then module=$2 out=$(realpath -m "$3"); fi
 cd "$(dirname "$0")/.."

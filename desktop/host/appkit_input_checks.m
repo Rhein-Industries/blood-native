@@ -316,6 +316,7 @@ static void selecting_by_keys(void) {
 
 static void line(uint64_t id, const char *s) { content(id); u8(0); u32(1); u8(0); u8(0); u32(1); str(s); str(""); style(); close_content(); }
 
+#ifdef GNUSTEP
 static NSPanel *hint(void) {
     for (NSWindow *w in NSApp.windows) if ([w isKindOfClass:[NSPanel class]] && w.isVisible && [NSStringFromClass([w.contentView class]) isEqual:@"BNHint"]) return (NSPanel *)w;
     return nil;
@@ -325,6 +326,7 @@ static NSString *hinted(void) {
     return h ? ((BNText *)object_getIvar(h, class_getInstanceVariable([h class], "text")))->plain : nil;
 }
 static void rest_at(double x, double y) { [bn_stage mouseMoved:mouse_event(NSEventTypeMouseMoved, x, y, 0)]; }
+#endif
 
 static void cut_texts(void) {
     make(2, 1, 0, BN_KIND_TEXT, 10, 10, 80, 20); line(2, "a label that is longer than its row");

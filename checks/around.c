@@ -4,6 +4,7 @@
  *   gnome     the end of the session as GNOME's session manager has it
  *   portal    the same as the desktop portal has it
  *   term      SIGTERM once, and twice
+ *   unseen    on Wayland under GNOME's compositor: a window that is put away, which is only told as suspended there
  *   reader    shows views for checks/reader.py, which looks at them through AT-SPI
  * checks/host.sh builds this with the sanitizers and runs all of them. */
 #define _GNU_SOURCE
@@ -599,13 +600,28 @@ static int term(void) {
     return 0;
 }
 
+/* ---- what nobody sees ---- */
+
+static int unseen(void) {
+    if (!open_it()) return 2;
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); end();
+    hear(1500);
+    is("background", "0", "a window that opens is not in the background");
+    begin(); tell(BN_OP_MINIMIZE); end();
+    /* It says so some seconds later. */
+    for (int i = 0; i < 100 && g_strcmp0(value("background"), "1") != 0; i++) hear(100);
+    is("background", "1", "one that is put away is");
+    bn_close();
+    return 0;
+}
+
 #include "reader.h"
 
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "settings";
     out = g_byte_array_new();
     g_log_set_writer_func(on_log, NULL, NULL);
-    int r = !strcmp(mode, "gnome") ? gnome() : !strcmp(mode, "portal") ? portal() : !strcmp(mode, "term") ? term() : !strcmp(mode, "reader") ? reader_views() : settings();
+    int r = !strcmp(mode, "gnome") ? gnome() : !strcmp(mode, "portal") ? portal() : !strcmp(mode, "term") ? term() : !strcmp(mode, "unseen") ? unseen() : !strcmp(mode, "reader") ? reader_views() : settings();
     if (r) return r;
     check(complaints == 0, "GTK had nothing to complain about");
     fprintf(stderr, "%d passed, %d failed\n", passed, failed);

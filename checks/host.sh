@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Builds the GTK host with the address and undefined-behavior sanitizers, drives it with
-# checks/host.c, its window with checks/window.c and its surroundings with checks/around.c, looks at its threads with the thread sanitizer, and
-# then at its memory without them. Needs clang, GTK 4, D-Bus, Openbox and Xvfb, and python3-gi with AT-SPI for what
-# screen readers get. Where labwc and wl-clipboard are
-# installed the window is checked on Wayland too.
+# checks/host.c, its window with checks/window.c and its surroundings with checks/around.c, looks at its threads
+# with the thread sanitizer, and then at its memory without them. Needs clang, GTK 4, D-Bus, Openbox and Xvfb, and
+# python3-gi with AT-SPI for what screen readers get. Where labwc and wl-clipboard are installed the window is
+# checked on Wayland too, and where mutter is, that a window it suspends is in the background.
 # Usage: checks/host.sh [SEEDS [UPDATES]]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -36,6 +36,17 @@ for one in python3 python3.12 /usr/bin/python3; do
     if "$one" -c "import gi; gi.require_version('Atspi', '2.0')" 2>/dev/null; then python=$one && break; fi
 done
 if [ -n "$python" ]; then run dbus-run-session -- "$python" checks/reader.py "$dir/around-asan"; else echo "screen readers: left out, it needs python3-gi and gir1.2-atspi-2.0"; fi
+if command -v mutter >/dev/null; then
+    mkdir -p "$dir/run"
+    chmod 700 "$dir/run"
+    env -u DISPLAY XDG_RUNTIME_DIR="$dir/run" GTK_A11Y=none dbus-run-session -- bash -c '
+        mutter --headless --wayland --no-x11 --virtual-monitor 800x600 --wayland-display bn-check >"$1/mutter" 2>&1 & shell=$!
+        for _ in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/bn-check" ] && break; sleep 0.1; done
+        code=0
+        WAYLAND_DISPLAY=bn-check "$1/around-asan" unseen || code=$?
+        kill $shell
+        exit $code' unseen "$dir"
+else echo "suspended windows: left out, it needs mutter"; fi
 if command -v labwc >/dev/null && command -v wl-paste >/dev/null; then CC=$cc checks/wayland.sh; else echo "Wayland: left out, it needs labwc and wl-clipboard"; fi
 code=0
 env -u DISPLAY -u WAYLAND_DISPLAY "$dir/host-asan" 2>"$dir/said" || code=$?

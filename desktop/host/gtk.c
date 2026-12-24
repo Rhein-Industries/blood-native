@@ -253,7 +253,8 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     if (bn_window) return 0;
     char *t = bn_dup((BnStr){(const char *)title, (uint32_t)title_len});
     name_program(t);
-    bn_before_start();
+    /* All of that has to be in place before GTK starts, which it does once. */
+    if (!gtk_is_initialized()) bn_before_start();
     if (!gtk_init_check()) { g_free(t); return 0; }
     bn_now();
     views = g_hash_table_new(g_int64_hash, g_int64_equal);

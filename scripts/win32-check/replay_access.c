@@ -690,3 +690,94 @@ void said_acts(void) {
     check("which then has the focus for it", is_true(numbered(32), UIA_HasKeyboardFocusPropertyId), "it has not");
     remove_all();
 }
+
+/* ---- a text that a view draws itself ---- */
+
+static const char *part_of(ITextRangeProvider *r) {
+    static char out[200];
+    BSTR b = NULL;
+    r->lpVtbl->GetText(r, -1, &b);
+    char *t = b ? bn_narrow(b, -1) : NULL;
+    snprintf(out, sizeof out, "%s", t ? t : "");
+    for (char *c = out; *c; c++) if (*c == '\n') *c = '/';
+    free(t);
+    SysFreeString(b);
+    return out;
+}
+
+static void drawn_text(uint64_t id, const char *text, uint64_t from, uint64_t to, uint64_t split) {
+    op(BN_OP_ACCESS, id);
+    put8(BN_ROLE_TEXT_FIELD); put32(0x100000);
+    for (int i = 0; i < 4; i++) put8(0);
+    puts_("Editor"); puts_(""); puts_("");
+    puts_(text); put64(0); put64(from); put64(to);
+    putf(0); putf(0); putf(1); putf(20);
+    put32(2);
+    put64(0); put64(split - 1); putf(10); putf(0); putf(100); putf(20);
+    put64(split); put64(strlen(text)); putf(10); putf(20); putf(50); putf(20);
+}
+
+void said_drawn(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 100, 100, 200, 100); wants(1, BN_WANTS_TEXT | BN_WANTS_KEYS | BN_FOCUSABLE | BN_WANTS_CONTEXT);
+    drawn_text(1, "\xc3\xa4 word\nnext", 3, 7, 8);
+    create(2, 0, 1, BN_KIND_VIEW, 0); frame(2, 100, 300, 50, 50); wants(2, BN_WANTS_PRESS); name(2, "Alone");
+    end();
+    said(0);
+    read_names();
+    IRawElementProviderFragment *f = numbered(1);
+    ITextProvider *t = pattern(f, UIA_TextPatternId);
+    check("an editor that draws itself can be read as a text", t != NULL, "it cannot");
+    if (!t) return;
+    SAFEARRAY *all = NULL;
+    ITextRangeProvider *r = NULL;
+    LONG at = 0;
+    t->lpVtbl->GetSelection(t, &all);
+    if (!all || SafeArrayGetElement(all, &at, &r) != S_OK) { check("what is selected in it", FALSE, "nothing"); return; }
+    same("what is selected in it", part_of(r), "word");
+    r->lpVtbl->ExpandToEnclosingUnit(r, TextUnit_Line);
+    same("the line around that", part_of(r), "\xc3\xa4 word/");
+    SAFEARRAY *boxes = NULL;
+    r->lpVtbl->GetBoundingRectangles(r, &boxes);
+    double box[4] = {0};
+    LONG n = -1;
+    if (boxes) SafeArrayGetUBound(boxes, 1, &n);
+    for (LONG i = 0; i < 4 && i <= n; i++) SafeArrayGetElement(boxes, &i, &box[i]);
+    POINT p = on_screen(110, 100);
+    check("where that is on the screen", n == 3 && fabs(box[0] - p.x) < 2 && fabs(box[1] - p.y) < 2 && fabs(box[3] - 20 * bn_host.scale) < 2, "%ld: %g %g %g %g", n, box[0], box[1], box[2], box[3]);
+    int moved = 0;
+    r->lpVtbl->Move(r, TextUnit_Line, 1, &moved);
+    same("and the next one", part_of(r), "next");
+    r->lpVtbl->Select(r);
+    same("a screen reader selects in it by asking the app", said(ONLY(BN_EV_SELECT)), "select #1=8,12");
+    DROP(r);
+    struct UiaPoint spot = {p.x + 2, p.y + 30 * bn_host.scale};
+    t->lpVtbl->RangeFromPoint(t, spot, &r);
+    r->lpVtbl->ExpandToEnclosingUnit(r, TextUnit_Word);
+    same("the word at a place on the screen", part_of(r), "next");
+    DROP(r);
+    DROP(t);
+    static const GUID second = {0xa0a839a9, 0x8da1, 0x4a82, {0x80, 0x6a, 0x8e, 0x0d, 0x44, 0xe7, 0x9f, 0x56}};
+    typedef HRESULT (STDMETHODCALLTYPE *Shows)(void *me);
+    struct { void **slots; } *menu = NULL;
+    IUnknown_QueryInterface((IUnknown *)f, &second, (void **)&menu);
+    check("an element can be asked for its menu", menu != NULL, "it cannot");
+    if (menu) {
+        Shows show;
+        memcpy(&show, &menu->slots[7], sizeof show);
+        show(menu);
+        same("which the app opens", said(ONLY(BN_EV_CONTEXT)), "context #1=0,100");
+        DROP(menu);
+    }
+    DROP(f);
+    f = numbered(2);
+    IUnknown_QueryInterface((IUnknown *)f, &second, (void **)&menu);
+    if (menu) {
+        Shows show;
+        memcpy(&show, &menu->slots[7], sizeof show);
+        check("one without a menu says so", show(menu) != S_OK && !*said(ONLY(BN_EV_CONTEXT)), "%s", said_text);
+        DROP(menu);
+    }
+    DROP(f);
+    remove_all();
+}

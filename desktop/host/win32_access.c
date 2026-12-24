@@ -45,6 +45,20 @@ enum { ROOT_OBJECT = -25, APPEND_ID = 3 };
 
 /* ---- the object ---- */
 
+/* IRawElementProviderSimple2, which not every toolchain has: the first one and a way to ask for a menu. */
+typedef struct BnSimple2 BnSimple2;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(BnSimple2 *me, REFIID id, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(BnSimple2 *me);
+    ULONG (STDMETHODCALLTYPE *Release)(BnSimple2 *me);
+    HRESULT (STDMETHODCALLTYPE *get_ProviderOptions)(BnSimple2 *me, enum ProviderOptions *out);
+    HRESULT (STDMETHODCALLTYPE *GetPatternProvider)(BnSimple2 *me, PATTERNID id, IUnknown **out);
+    HRESULT (STDMETHODCALLTYPE *GetPropertyValue)(BnSimple2 *me, PROPERTYID id, VARIANT *out);
+    HRESULT (STDMETHODCALLTYPE *get_HostRawElementProvider)(BnSimple2 *me, IRawElementProviderSimple **out);
+    HRESULT (STDMETHODCALLTYPE *ShowContextMenu)(BnSimple2 *me);
+} BnSimple2Vtbl;
+struct BnSimple2 { BnSimple2Vtbl *lpVtbl; };
+
 #define INTERFACES(X) \
     X(IRawElementProviderSimple, simple, 0xd6dd68d1, 0x86fd, 0x4332, 0x86, 0x66, 0x9a, 0xbe, 0xde, 0xa2, 0xd2, 0x4c) \
     X(IRawElementProviderFragment, fragment, 0xf7063da8, 0x8359, 0x439c, 0x92, 0x97, 0xbb, 0xc5, 0x29, 0x9a, 0x7d, 0x87) \
@@ -62,7 +76,8 @@ enum { ROOT_OBJECT = -25, APPEND_ID = 3 };
     X(IGridProvider, grid, 0xb17d6187, 0x0907, 0x464b, 0xa1, 0x68, 0x0e, 0xf1, 0x7a, 0x15, 0x72, 0xb1) \
     X(IGridItemProvider, cell, 0xd02541f1, 0xfb81, 0x4d64, 0xae, 0x32, 0xf5, 0x20, 0xf8, 0xa6, 0xdb, 0xd1) \
     X(ITableProvider, table, 0x9c860395, 0x97b3, 0x490a, 0xb5, 0x2a, 0x85, 0x8c, 0xc2, 0x2a, 0xf1, 0x66) \
-    X(ITableItemProvider, header, 0xb9734fa6, 0x771f, 0x4d78, 0x9c, 0x90, 0x25, 0x17, 0x99, 0x93, 0x49, 0xcd)
+    X(ITableItemProvider, header, 0xb9734fa6, 0x771f, 0x4d78, 0x9c, 0x90, 0x25, 0x17, 0x99, 0x93, 0x49, 0xcd) \
+    X(BnSimple2, simple2, 0xa0a839a9, 0x8da1, 0x4a82, 0x80, 0x6a, 0x8e, 0x0d, 0x44, 0xe7, 0x9f, 0x56)
 
 typedef struct { int type, landmark; uint8_t flags; const WCHAR *name; } Part;
 enum { CONTENT = 1 /* belongs to the name of a button around it */, FOLDS = 2 /* its name is what is in it */ };
@@ -73,6 +88,7 @@ typedef struct {
     WCHAR *name, *help, *value, *states;
     double range;
     int toggled, expanded, selected, enabled, valid, from, to, links;
+    uint32_t text; /* a number for the text that it draws, 0 without one */
 } Told;
 
 struct BnProvider {
@@ -101,8 +117,8 @@ static HRESULT query(BnProvider *p, REFIID id, void **out) {
 #undef X
     /* Only the window has the elements in it, and only the others have something to do. */
     if (*out == &p->root || *out == &p->over) { if (!p->window) *out = NULL; }
-    else if (*out && p->window && *out != &p->simple && *out != &p->fragment) *out = NULL;
-    else if (*out && p->link && *out != &p->simple && *out != &p->fragment && *out != &p->invoke && *out != &p->reveal) *out = NULL;
+    else if (*out && p->window && *out != &p->simple && *out != &p->simple2 && *out != &p->fragment) *out = NULL;
+    else if (*out && p->link && *out != &p->simple && *out != &p->simple2 && *out != &p->fragment && *out != &p->invoke && *out != &p->reveal) *out = NULL;
     if (!*out) return E_NOINTERFACE;
     InterlockedIncrement(&p->count);
     return S_OK;
@@ -602,7 +618,7 @@ static HRESULT STDMETHODCALLTYPE get_pattern(IRawElementProviderSimple *i, PATTE
     case PATTERN_TABLE: if (is_table(v)) found = &p->table; break;
     case PATTERN_GRID_ITEM: if (is_cell(v) && above(v, is_row) && above(v, is_table)) found = &p->cell; break;
     case PATTERN_TABLE_ITEM: if (is_cell(v) && above(v, is_row) && above(v, is_table)) found = &p->header; break;
-    case PATTERN_TEXT: if (v->edit) *out = (IUnknown *)bn_text_provider(p); return S_OK;
+    case PATTERN_TEXT: if (v->edit || v->drawn_text) *out = (IUnknown *)bn_text_provider(p); return S_OK;
     default: break;
     }
     if (found) { InterlockedIncrement(&p->count); *out = found; }
@@ -678,6 +694,23 @@ static HRESULT STDMETHODCALLTYPE get_host(IRawElementProviderSimple *i, IRawElem
     HWND w = window_of(SELF(simple, i));
     *out = NULL;
     return w ? bn_uia.host(w, out) : S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE get_options2(BnSimple2 *i, enum ProviderOptions *out) { return get_options(&SELF(simple2, i)->simple, out); }
+static HRESULT STDMETHODCALLTYPE get_pattern2(BnSimple2 *i, PATTERNID id, IUnknown **out) { return get_pattern(&SELF(simple2, i)->simple, id, out); }
+static HRESULT STDMETHODCALLTYPE get_property2(BnSimple2 *i, PROPERTYID id, VARIANT *out) { return get_property(&SELF(simple2, i)->simple, id, out); }
+static HRESULT STDMETHODCALLTYPE get_host2(BnSimple2 *i, IRawElementProviderSimple **out) { return get_host(&SELF(simple2, i)->simple, out); }
+
+/* Whoever asks must not wait until the user has chosen something, so the menu opens after this. */
+static HRESULT STDMETHODCALLTYPE show_menu(BnSimple2 *i) {
+    BnProvider *p = SELF(simple2, i);
+    if (gone(p)) return BN_E_NOT_AVAILABLE;
+    BnView *v = p->view;
+    if (v && !enabled(v)) return BN_E_NOT_ENABLED;
+    while (v && v != bn_host.stage && !(v->wants & BN_WANTS_CONTEXT) && !v->edit) v = v->parent;
+    if (!v || v == bn_host.stage || !bn_is_reached(v)) return BN_E_NOT_SUPPORTED;
+    PostMessageW(bn_host.window, BN_MSG_MENU, 0, (LPARAM)p->view->id);
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE navigate(IRawElementProviderFragment *i, enum NavigateDirection to, IRawElementProviderFragment **out) {
@@ -1008,6 +1041,7 @@ static BnProvider *make(BnView *v) {
     static IGridProviderVtbl grid = {START(grid), grid_at, grid_rows, grid_columns};
     static IGridItemProviderVtbl cell = {START(cell), cell_row, cell_column, cell_one, cell_one, cell_table};
     static ITableProviderVtbl table = {START(table), table_side, table_top, table_major};
+    static BnSimple2Vtbl simple2 = {START(simple2), get_options2, get_pattern2, get_property2, get_host2, show_menu};
     static ITableItemProviderVtbl header = {START(header), header_side, header_top};
     BnProvider *p = bn_alloc(sizeof *p);
     p->simple.lpVtbl = &simple;
@@ -1027,6 +1061,7 @@ static BnProvider *make(BnView *v) {
     p->cell.lpVtbl = &cell;
     p->table.lpVtbl = &table;
     p->header.lpVtbl = &header;
+    p->simple2.lpVtbl = &simple2;
     p->count = 1;
     p->view = v;
     p->window = !v;
@@ -1078,6 +1113,14 @@ static Told describe(BnView *v, const Part *part) {
     t.enabled = enabled(v);
     t.valid = !v->invalid;
     if (v->edit) bn_edit_selection(v, &t.from, &t.to);
+    if (v->drawn_text) {
+        const BnDrawnText *d = v->drawn_text;
+        t.from = d->from;
+        t.to = d->to;
+        t.text = 0x811c9dc5;
+        for (int i = 0; i < d->len; i++) t.text = (t.text ^ d->text[i]) * 0x01000193;
+        t.text |= 1;
+    }
     t.links = links_of(v);
     return t;
 }
@@ -1108,7 +1151,8 @@ static BOOL compare(BnView *v, const Part *part) {
             changed(p, IS_VALUE, words(was.value), words(now.value));
             if (v->edit) bn_uia.raise(&p->simple, DID_CHANGE_TEXT);
         }
-        if (v->edit && (was.from != now.from || was.to != now.to)) bn_uia.raise(&p->simple, DID_SELECT_TEXT);
+        if (was.text && now.text && was.text != now.text) bn_uia.raise(&p->simple, DID_CHANGE_TEXT);
+        if ((v->edit || now.text) && (was.from != now.from || was.to != now.to)) bn_uia.raise(&p->simple, DID_SELECT_TEXT);
         if (was.range != now.range) changed(p, IS_RANGE, real(was.range), real(now.range));
         if (was.toggled != now.toggled && now.toggled >= 0) changed(p, IS_TOGGLED, number(max(was.toggled, 0)), number(now.toggled));
         if (was.expanded != now.expanded && now.expanded >= 0) changed(p, IS_EXPANDED, number(max(was.expanded, 0)), number(now.expanded));
@@ -1161,6 +1205,48 @@ static void set_words(WCHAR **at, BnStr s) {
     *at = s.len ? bn_wide(s.p, s.len) : NULL;
 }
 
+static void forget_text(BnView *v) {
+    if (!v->drawn_text) return;
+    free(v->drawn_text->text);
+    free(v->drawn_text->lines);
+    free(v->drawn_text);
+    v->drawn_text = NULL;
+}
+
+/* The place in a text of UTF-16 of so many bytes of the same text in UTF-8. */
+static int unit_at(BnStr s, uint64_t byte) {
+    int n = (int)min(byte, s.len);
+    return n ? MultiByteToWideChar(CP_UTF8, 0, s.p, n, NULL, 0) : 0;
+}
+
+static void set_text(BnView *v, const BnAccess *a) {
+    forget_text(v);
+    if (!a->has_text) return;
+    BnDrawnText *d = v->drawn_text = bn_alloc(sizeof *d);
+    d->text = bn_wide(a->text.p, a->text.len);
+    d->len = (int)wcslen(d->text);
+    d->from = min(unit_at(a->text, a->text_from), d->len);
+    d->to = min(max(unit_at(a->text, a->text_to), d->from), d->len);
+    BnBox caret = {a->text_caret.x, a->text_caret.y, a->text_caret.x + a->text_caret.w, a->text_caret.y + a->text_caret.h};
+    d->caret = caret;
+    d->lines = bn_alloc((size_t)a->n_lines * sizeof *d->lines);
+    BnIn in = a->lines;
+    /* From line to line, as counting each from the start would take long for a long text. */
+    uint64_t byte = 0;
+    int unit = 0;
+    for (uint32_t i = 0; i < a->n_lines; i++) {
+        BnLine l = bn_line(&in);
+        if (in.bad || l.from < byte || l.to < l.from || l.to > a->text.len) break;
+        BnStr before = {a->text.p + byte, (uint32_t)(l.from - byte)}, own = {a->text.p + l.from, (uint32_t)(l.to - l.from)};
+        BnDrawnLine *to = &d->lines[d->n++];
+        to->from = unit + unit_at(before, before.len);
+        to->to = unit = to->from + unit_at(own, own.len);
+        byte = l.to;
+        BnBox box = {l.box.x, l.box.y, l.box.x + l.box.w, l.box.y + l.box.h};
+        to->box = box;
+    }
+}
+
 void bn_access_set(BnView *v, BnAccess a) {
     if (a.role) v->role = a.role;
     v->checked = a.checked;
@@ -1189,6 +1275,7 @@ void bn_access_set(BnView *v, BnAccess a) {
     v->live = a.live;
     v->current = a.current;
     v->popup = a.popup;
+    set_text(v, &a);
     set_words(&v->label, a.label);
     set_words(&v->hint, a.hint);
     set_words(&v->value, a.value);

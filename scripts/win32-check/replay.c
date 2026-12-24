@@ -2,7 +2,7 @@
  * core made for a page of `pages` (FOLDER/PAGE.wire), compares where the views and the native
  * controls stand with the core's own numbers (FOLDER/PAGE.frames), and then uses the page as a
  * person would, with the mouse, the wheel and the keyboard, and looks at the events that come out.
- * `replay.exe FOLDER rules`, `window`, `life`, `parts`, `start`, `attack` and `leaks` need no such files: they make their own changes, as the
+ * `replay.exe FOLDER rules`, `window`, `life`, `parts`, `hands`, `start`, `attack` and `leaks` need no such files: they make their own changes, as the
  * core would and as it never would.
  * Runs on Windows as well as under Wine. With xdotool in reach the keys go through a German layout. */
 #include "replay.h"
@@ -190,8 +190,9 @@ const char *said(uint32_t kinds) {
     Event e;
     said_text[0] = 0;
     while (bn_now() < end && take_event(120, &e)) {
-        if (!(kinds >> e.kind & 1) || e.kind >= ARRAYSIZE(names)) continue;
-        for (char *c = e.text; *c; c++) if (*c == '\x1f') *c = '|'; else if (*c == '\n') *c = '/';
+        if (e.kind == BN_EV_DROP) e.kind = BN_EV_DROP_TEXT; /* it stands for that */
+        if (e.kind >= ARRAYSIZE(names) || !(kinds >> e.kind & 1)) continue;
+        for (char *c = e.text; *c; c++) if (*c == '\x1f') *c = '|'; else if (*c == '\x1e') *c = '&'; else if (*c == '\n') *c = '/';
         if (e.kind == BN_EV_KEY && !whole_keys) {
             char *end_of = strchr(e.text, '|');
             if (end_of) end_of = strchr(end_of + 1, '|');
@@ -415,7 +416,7 @@ BnPixmap shot(double x, double y, double w, double h) {
 int main(int argc, char **argv) {
     static const struct { const char *page; void (*check)(void); } pages[] = {
         {"controls", page_controls}, {"controls-open", page_open}, {"input", page_input}, {"roles", page_roles}, {"looks", page_looks}, {"images", page_images}, {"text", page_text}, {"canvas", page_canvas}};
-    static const struct { const char *page; void (*check)(void); } alone[] = {{"rules", page_rules}, {"attack", page_attack}, {"leaks", page_leaks}, {"window", page_window}, {"life", page_life}, {"hand", page_hand}, {"hebrew", page_hebrew}, {"parts", page_parts}};
+    static const struct { const char *page; void (*check)(void); } alone[] = {{"rules", page_rules}, {"attack", page_attack}, {"leaks", page_leaks}, {"window", page_window}, {"life", page_life}, {"hand", page_hand}, {"hebrew", page_hebrew}, {"parts", page_parts}, {"hands", page_hands}};
     if (argc == 3 && strcmp(argv[1], OPENED) == 0) return was_opened(argv[2]);
     if (argc < 3) return 2;
     const char *page = argv[2];

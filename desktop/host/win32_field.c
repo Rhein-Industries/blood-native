@@ -23,6 +23,8 @@ struct BnEdit {
 
     /* As the app has set it. */
     BnField field;   /* its strings are not used */
+    uint32_t caret, chosen; /* colors of the caret and of what is selected, 0 for the system's */
+    COLORREF chosen_back;   /* the last one over what is behind the field */
     char *family;
     WCHAR *hint;
     WCHAR *text;     /* as last told or set, with \n */
@@ -43,6 +45,9 @@ struct BnEdit {
     BOOL caret_on, lit;
     BOOL busy;       /* what it announces now was not done by the user */
     BOOL noted, composing, ime, focused, empty, later;
+    BOOL fresh;      /* a click gave it the focus, and is to select what is in it */
+    BnRect told_caret;
+    WCHAR *told_composed;
     WCHAR high;      /* the first half of a character */
     double turned;   /* of the wheel, not yet scrolled */
 
@@ -182,7 +187,12 @@ static HRESULT BN_CALL host_client(BnTextHost *h, RECT *r) { *r = of(h)->client;
 static HRESULT BN_CALL host_inset(BnTextHost *h, RECT *r) { (void)h; SetRectEmpty(r); return S_OK; }
 static HRESULT BN_CALL host_letters(BnTextHost *h, const void **f) { *f = &of(h)->letters; return S_OK; }
 static HRESULT BN_CALL host_lines(BnTextHost *h, const void **f) { *f = &of(h)->lines; return S_OK; }
-static COLORREF BN_CALL host_color(BnTextHost *h, int index) { (void)h; return GetSysColor(index); }
+static COLORREF BN_CALL host_color(BnTextHost *h, int index) {
+    const BnEdit *e = of(h);
+    if (e->chosen & 0xff && index == COLOR_HIGHLIGHT) return e->chosen_back;
+    if (e->chosen & 0xff && index == COLOR_HIGHLIGHTTEXT) return RGB(e->ink >> 24, (e->ink >> 16) & 0xff, (e->ink >> 8) & 0xff);
+    return GetSysColor(index);
+}
 static HRESULT BN_CALL host_back(BnTextHost *h, UINT32 *style) { (void)h; *style = 0; return S_OK; } /* see-through */
 static HRESULT BN_CALL host_max(BnTextHost *h, DWORD *n) { (void)h; *n = 0x7fffffff; return S_OK; }
 static HRESULT BN_CALL host_bars(BnTextHost *h, DWORD *bars) { *bars = of(h)->field.multiline ? WS_VSCROLL | ES_AUTOVSCROLL : ES_AUTOHSCROLL; return S_OK; }
@@ -365,6 +375,8 @@ void bn_edit_free(BnEdit *e) {
     }
     stop_timer(e, 0, TRUE);
     BN_FREE(e->picture);
+    free(e->told_composed);
+    e->told_composed = NULL;
     free(e->family);
     free(e->hint);
     free(e->text);
@@ -627,6 +639,18 @@ static void draw_bar(BnEdit *e, float w, float h) {
     BN_FREE(g);
 }
 
+/* Where the caret stands in the field, for an app that puts something beside it. */
+static void tell_caret(BnEdit *e) {
+    BnView *v = e->view;
+    if (!v || !(v->typing.tells & BN_TELLS_CARET) || !e->focused || !e->services || e->scale <= 0 || e->caret_h <= 0) return;
+    BnBox in = bn_view_inside(v);
+    BnRect r = {in.left + (float)e->caret_x / e->scale, in.top + (float)e->caret_y / e->scale, (float)max(e->caret_w, 1) / e->scale, (float)e->caret_h / e->scale};
+    if (memcmp(&r, &e->told_caret, sizeof r) == 0) return;
+    e->told_caret = r;
+    BnEvent ev = {.kind = BN_EV_CARET, .id = v->id, .a = r.x, .b = r.y, .c = r.w, .d = r.h};
+    bn_push(ev);
+}
+
 void bn_edit_draw(BnView *v, BnBox in) {
     BnEdit *e = v->edit;
     float w = in.right - in.left, h = in.bottom - in.top, s = bn_host.scale;
@@ -653,19 +677,20 @@ void bn_edit_draw(BnView *v, BnBox in) {
             if (g || fade >= 1) draw_text(e, part);
             if (g) bn_group_end(g, fade, NULL, 0);
         }
-        if (e->services && e->focused && e->lit && e->caret_on && !e->field.read_only) {
+        if (e->services && e->focused && e->lit && e->caret_on && !e->field.read_only && !v->typing.hide_caret) {
             BnMatrix m = bn_gfx.world;
             float wide = (float)max(e->caret_w, (int)lroundf(s)), x = min(max((float)e->caret_x, 0), max(w * s - wide, 0)), y = (float)e->caret_y;
             /* On whole pixels, so that it stays sharp. */
             if (m.b == 0 && m.c == 0 && m.a == 1) x = roundf(x + m.e * s) - m.e * s;
             BnBox line = {x / s, y / s, (x + wide) / s, (y + (float)e->caret_h) / s};
-            bn_fill_box(line, e->ink | 0xff);
+            bn_fill_box(line, e->caret & 0xff ? e->caret : e->ink | 0xff);
         }
         if (e->services && e->field.multiline) draw_bar(e, w, h);
         bn_set_clip(clip);
     }
     bn_set_world(around);
     e->busy = was;
+    tell_caret(e);
 }
 
 /* ---- changes ---- */
@@ -693,6 +718,9 @@ static void end_composing(DWORD how) {
     ImmNotifyIME(c, NI_COMPOSITIONSTR, how, 0);
     ImmReleaseContext(bn_host.window, c);
 }
+
+BOOL bn_edit_composing(const BnView *v) { return composing(v->edit); }
+void bn_edit_end_composing(BnView *v) { if (composing(v->edit)) end_composing(CPS_COMPLETE); }
 
 static int characters(const WCHAR *t, int n) {
     int c = 0;
@@ -761,6 +789,30 @@ static WCHAR *shorten(BnEdit *e, WCHAR *t, int *len) {
     return text_of(e, len);
 }
 
+/* Tells what is being composed: what the field shows besides its text, `now`. */
+static void tell_composed(BnEdit *e, const WCHAR *now, int len) {
+    if (!(e->view->typing.tells & BN_TELLS_COMPOSING)) return;
+    int old = (int)wcslen(e->text), head = 0, end = 0;
+    while (head < old && head < len && now[head] == e->text[head]) head++;
+    while (end < old - head && end < len - head && now[len - 1 - end] == e->text[old - 1 - end]) end++;
+    WCHAR *part = bn_alloc(((size_t)(len - end - head) + 1) * sizeof *part);
+    if (composing(e)) memcpy(part, now + head, (size_t)(len - end - head) * sizeof *part);
+    if (wcscmp(part, e->told_composed ? e->told_composed : L"") == 0) { free(part); return; }
+    free(e->told_composed);
+    e->told_composed = part;
+    char *s = bn_narrow(part, -1);
+    BnEvent ev = {.kind = BN_EV_COMPOSING, .id = e->view->id, .text = s};
+    bn_push(ev);
+    free(s);
+}
+
+/* A key goes to the field: what it types, or its name. */
+static void tell_typing(BnEdit *e, const char *what) {
+    if (!e->view || !(e->view->typing.tells & BN_TELLS_TYPING)) return;
+    BnEvent ev = {.kind = BN_EV_TYPING, .id = e->view->id, .text = what};
+    bn_push(ev);
+}
+
 /* Tells of what the user has done to the text since it was last looked at. */
 static void settle(BnEdit *e) {
     bn_access_changed();
@@ -776,6 +828,8 @@ static void settle(BnEdit *e) {
     WCHAR *t = text_of(e, &len);
     wake(e);
     bn_redraw(e->view);
+    tell_composed(e, t, len);
+    tell_caret(e);
     /* What an input method composes is not part of the text yet. */
     if (composing(e)) {
         e->empty = len == 0;
@@ -841,6 +895,39 @@ static void insert(BnEdit *e, const WCHAR *text) {
     settle(e);
 }
 
+/* The colors of the caret and of what is selected. The services fill that with one that hides what is
+ * behind it, so it is mixed here. */
+static void color_field(BnEdit *e) {
+    BnView *v = e->view;
+    uint32_t chosen = v->typing.selection ? v->typing.selection : e->field.letters.selection, below = bn_ground() | 0xff;
+    e->caret = v->typing.caret ? v->typing.caret : e->field.letters.caret;
+    for (const BnView *p = v; p && p != bn_host.stage; p = p->parent) if ((p->look.bg & 0xff) == 0xff) { below = p->look.bg; break; }
+    uint32_t back = bn_mix_color(below, chosen | 0xff, (float)(chosen & 0xff) / 255);
+    COLORREF was = e->chosen_back;
+    e->chosen_back = RGB(back >> 24, (back >> 16) & 0xff, (back >> 8) & 0xff);
+    if (chosen == e->chosen && was == e->chosen_back) return;
+    e->chosen = chosen;
+    send(e, WM_USER + 275 /* EM_SETEDITSTYLEEX */, chosen & 0xff ? 0x100000 /* SES_EX_NOACETATESELECTION */ : 0, 0x100000);
+    e->stale = TRUE;
+}
+
+void bn_edit_typing(BnView *v) {
+    enum { SPELLING = 0x0800, GUESSES = 0x1000, CORRECTS = 0x2000 };
+    const BnTyping *t = &v->typing;
+    BnEdit *e = v->edit;
+    if (!e || !e->services) return;
+    BOOL secret = t->secret || e->field.purpose == 1;
+    LRESULT was = send(e, EM_GETLANGOPTIONS, 0, 0), now = was & ~(LRESULT)(SPELLING | GUESSES | CORRECTS);
+    /* What the system does by itself is to mark mistakes and to offer words, but not to change any. */
+    if (!secret && t->spelling != 1) now |= SPELLING;
+    if (!secret && t->correct != 1) now |= GUESSES;
+    if (!secret && t->correct == 2) now |= CORRECTS;
+    if (now != was) send(e, EM_SETLANGOPTIONS, 0, now);
+    color_field(e);
+    memset(&e->told_caret, 0, sizeof e->told_caret);
+    redraw(e);
+}
+
 void bn_edit_set(BnView *v, BnIn *in) {
     BnField f = bn_field(in);
     if (in->bad) return;
@@ -852,7 +939,8 @@ void bn_edit_set(BnView *v, BnIn *in) {
         bn_edit_free(e);
         e = NULL;
     }
-    if (!e) e = v->edit = make_edit(v, &f);
+    BOOL made = !e;
+    if (made) e = v->edit = make_edit(v, &f);
     if (composing(e) && (f.read_only || f.purpose == 1)) end_composing(f.purpose == 1 ? CPS_CANCEL : CPS_COMPLETE);
     DWORD bits = (e->bits & ~(DWORD)(BN_TX_PASSWORD | BN_TX_READONLY)) | (f.purpose == 1 ? BN_TX_PASSWORD : 0) | (f.read_only ? BN_TX_READONLY : 0), other = bits ^ e->bits;
     BOOL aligned = f.align == e->field.align;
@@ -871,6 +959,8 @@ void bn_edit_set(BnView *v, BnIn *in) {
         if (e->focused) bn_edit_focus(v, TRUE);
     }
     if (!aligned) e->scale = 0;
+    e->fresh &= e->focused;
+    color_field(e);
     dress(e, bn_host.scale);
     if (v->frame.w > 0 && v->frame.h > 0) fit(e, bn_view_inside(v));
     WCHAR *text = bn_wide(f.text.p, f.text.len);
@@ -889,6 +979,7 @@ void bn_edit_set(BnView *v, BnIn *in) {
         put(e, text);
         free(text);
     }
+    if (made) bn_edit_typing(v);
     if (had_focus) bn_edit_focus(v, TRUE);
     e->stale = TRUE;
     bn_redraw(v);
@@ -938,6 +1029,8 @@ void bn_edit_focus(BnView *v, BOOL on) {
     if (!e || !e->services) return;
     if (on != e->focused) {
         e->focused = on;
+        e->fresh = on && v->typing.select_on_focus;
+        memset(&e->told_caret, 0, sizeof e->told_caret);
         if (on) {
             e->services->v->OnTxUIActivate(e->services);
             send(e, WM_SETFOCUS, 0, 0);
@@ -978,6 +1071,14 @@ static BOOL copy(BnEdit *e) {
 }
 
 static void paste(BnEdit *e) {
+    BnView *v = e->view;
+    if (v && v->typing.tells & (BN_TELLS_PASTE | BN_HOLDS_PASTE)) {
+        char *all = bn_pasted(v->typing.paste_most);
+        BnEvent ev = {.kind = BN_EV_PASTED, .id = v->id, .text = all};
+        if (*all) bn_push(ev);
+        free(all);
+        if (v->typing.tells & BN_HOLDS_PASTE) return;
+    }
     WCHAR *own = bn_clipboard();
     if (own && *own) insert(e, own);
     free(own);
@@ -996,6 +1097,11 @@ static void act(BnEdit *e, UINT what) {
     settle(e);
 }
 
+void bn_edit_do(BnView *v, int what) {
+    static const UINT as[] = {[BN_EDIT_UNDO] = WM_UNDO, [BN_EDIT_REDO] = EM_REDO, [BN_EDIT_CUT] = WM_CUT, [BN_EDIT_COPY] = WM_COPY, [BN_EDIT_PASTE] = WM_PASTE, [BN_EDIT_SELECT_ALL] = EM_SETSEL};
+    if (v->edit->services && what >= 0 && what < (int)ARRAYSIZE(as)) act(v->edit, as[what]);
+}
+
 /* Sent as the keyboard does it, as the services look at the keys that are down themselves. */
 static void press(BnEdit *e, UINT vk, uint32_t mods) {
     static const struct { UINT vk; uint32_t mod; } held[] = {{VK_SHIFT, BN_SHIFT}, {VK_CONTROL, BN_CTRL}, {VK_MENU, BN_ALT}};
@@ -1011,11 +1117,31 @@ static void press(BnEdit *e, UINT vk, uint32_t mods) {
     settle(e);
 }
 
+/* Enter breaks the line, sends, or is left to the app. */
+static BOOL enter(BnEdit *e, uint32_t mods) {
+    BnView *v = e->view;
+    uint8_t does = v->typing.on_return;
+    BOOL many = e->field.multiline != 0, sends = !many || does == BN_DOES_SEND || does == BN_DOES_SEND_AND_LEAVE;
+    /* With Alt it breaks the line only where it would send without. */
+    if (many && !(mods & (BN_CTRL | BN_SUPER)) && (sends ? mods & (BN_SHIFT | BN_ALT) : !(mods & BN_ALT))) {
+        tell_typing(e, "Enter");
+        if (!e->field.read_only) insert(e, L"\n");
+        return TRUE;
+    }
+    if (mods || !sends) return FALSE;
+    tell_typing(e, "Enter");
+    BnEvent ev = {.kind = BN_EV_SUBMIT, .id = v->id};
+    bn_push(ev);
+    return TRUE;
+}
+
 BOOL bn_edit_key(BnView *v, UINT vk, uint32_t mods) {
     BnEdit *e = v->edit;
     BOOL ctrl = (mods & BN_CTRL) != 0, shift = (mods & BN_SHIFT) != 0, many = e->field.multiline != 0;
-    if (!e->services || mods & (BN_ALT | BN_SUPER)) return FALSE;
+    if (!e->services) return FALSE;
     if (composing(e) && (vk == VK_RETURN || vk == VK_ESCAPE)) { end_composing(vk == VK_RETURN ? CPS_COMPLETE : CPS_CANCEL); return TRUE; }
+    if (vk == VK_RETURN) return enter(e, mods);
+    if (mods & (BN_ALT | BN_SUPER)) return FALSE;
     switch (vk) {
     case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT:
         if (!many) return FALSE;
@@ -1025,21 +1151,13 @@ BOOL bn_edit_key(BnView *v, UINT vk, uint32_t mods) {
         press(e, vk, mods);
         return TRUE;
     case VK_BACK: case VK_DELETE:
+        tell_typing(e, vk == VK_BACK ? "Backspace" : "Delete");
         if (vk == VK_DELETE && shift && !ctrl) act(e, WM_CUT);
         else if (!e->field.read_only) press(e, vk, mods & ~(uint32_t)BN_SHIFT);
         return TRUE;
     case VK_INSERT:
         if (ctrl == shift) return FALSE;
         act(e, ctrl ? WM_COPY : WM_PASTE);
-        return TRUE;
-    case VK_RETURN:
-        if (many && !ctrl) {
-            if (!e->field.read_only) insert(e, L"\n");
-            return TRUE;
-        }
-        if (many || mods) return FALSE;
-        BnEvent ev = {.kind = BN_EV_SUBMIT, .id = v->id};
-        bn_push(ev);
         return TRUE;
     default: break;
     }
@@ -1066,6 +1184,9 @@ void bn_edit_char(BnView *v, WCHAR c) {
     }
     e->high = 0;
     int from, to;
+    char *typed = bn_narrow(t, -1);
+    tell_typing(e, typed);
+    free(typed);
     selection(e, &from, &to);
     /* As a message the letter joins the word before it for undoing. Others get a font that has them
      * only as inserted text. */
@@ -1075,6 +1196,11 @@ void bn_edit_char(BnView *v, WCHAR c) {
     } else {
         insert(e, t);
     }
+}
+
+/* The services look for mistakes only in words whose letters follow a key. The key itself writes nothing. */
+void bn_edit_typed(BnView *v, UINT vk, LPARAM info) {
+    if (v->edit->services && v->typing.spelling != 1 && !v->typing.secret && !bn_edit_password(v)) send(v->edit, WM_KEYDOWN, vk, info);
 }
 
 void bn_edit_type(BnView *v, const WCHAR *text) { if (v->edit->services) insert(v->edit, text); }
@@ -1109,6 +1235,7 @@ void bn_edit_mouse(BnView *v, int phase, float x, float y, int clicks) {
     BnEdit *e = v->edit;
     if (!e->services) return;
     if (phase == 0 && e->focused && composing(e)) end_composing(CPS_COMPLETE);
+    int first, last;
     BnBox in = bn_view_inside(v);
     int px = (int)floorf((x - in.left) * bn_host.scale), py = (int)floorf((y - in.top) * bn_host.scale);
     /* A press beside the text means the line next to it. */
@@ -1129,6 +1256,12 @@ void bn_edit_mouse(BnView *v, int phase, float x, float y, int clicks) {
         } else {
             bn_edit_select_all(v);
         }
+    }
+    /* The click that brought the focus selects all, unless it was a drag that selected something. */
+    if (phase == 2 && e->fresh) {
+        e->fresh = FALSE;
+        selection(e, &first, &last);
+        if (first == last) bn_edit_select_all(v);
     }
     settle(e);
 }
@@ -1175,6 +1308,17 @@ static HMENU edit_menu(void) {
     return menu;
 }
 
+static char *selected_part(BnView *v) {
+    int len, from, to;
+    WCHAR *t = text_of(v->edit, &len);
+    selection(v->edit, &from, &to);
+    from = min(max(from, 0), len);
+    to = min(max(to, from), len);
+    char *s = bn_narrow(t + from, bn_edit_password(v) ? 0 : to - from);
+    free(t);
+    return s;
+}
+
 void bn_edit_menu(BnView *v, float x, float y) {
     BnEdit *e = v->edit;
     if (!e->services) return;
@@ -1184,16 +1328,37 @@ void bn_edit_menu(BnView *v, float x, float y) {
     HMENU m = edit_menu();
     const struct { UINT id; BOOL on; } items[] = {
         {WM_UNDO, writes && send(e, EM_CANUNDO, 0, 0)}, {WM_CUT, writes && some && !secret}, {WM_COPY, some && !secret},
-        {WM_PASTE, writes && IsClipboardFormatAvailable(CF_UNICODETEXT)}, {WM_CLEAR, writes && some}, {EM_SETSEL, !e->empty}};
+        {WM_PASTE, writes && (IsClipboardFormatAvailable(CF_UNICODETEXT) || (v->typing.tells & BN_TELLS_PASTE && bn_pasteable()))}, {WM_CLEAR, writes && some}, {EM_SETSEL, !e->empty}};
     for (size_t i = 0; i < ARRAYSIZE(items); i++) EnableMenuItem(m, items[i].id, items[i].on ? MF_ENABLED : MF_GRAYED);
     BnPoint at = bn_apply_to(bn_view_world(v), x, y);
-    POINT p = {(LONG)(at.x * bn_host.scale), (LONG)(at.y * bn_host.scale)};
-    ClientToScreen(bn_host.window, &p);
     uint64_t id = v->id;
-    UINT chosen = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, bn_host.window, NULL);
-    DestroyMenu(m);
+    UINT chosen = bn_text_menu(v, m, at.x, at.y, selected_part);
     /* The app went on while the menu was open. */
     if (chosen && bn_find(id) == v && v->edit) act(v->edit, chosen);
+}
+
+UINT bn_text_menu(BnView *v, HMENU m, float x, float y, char *(*selected)(BnView *v)) {
+    enum { OWN = 0x4000 };
+    uint64_t id = v->id;
+    char *text = selected(v);
+    if (v->n_items && *text) AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    for (int i = 0; i < v->n_items && *text; i++) AppendMenuW(m, MF_STRING, (UINT_PTR)(OWN + i), v->items[i].label);
+    POINT p = {(LONG)(x * bn_host.scale), (LONG)(y * bn_host.scale)};
+    ClientToScreen(bn_host.window, &p);
+    UINT chosen = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, bn_host.window, NULL);
+    DestroyMenu(m);
+    if (chosen >= OWN && bn_find(id) == v && (int)(chosen - OWN) < v->n_items) {
+        const char *name = v->items[chosen - OWN].name;
+        char *all = bn_alloc(strlen(name) + strlen(text) + 2);
+        strcpy(all, name);
+        strcat(all, "\x1f");
+        strcat(all, text);
+        BnEvent e = {.kind = BN_EV_MENU_ITEM, .id = id, .text = all};
+        bn_push(e);
+        free(all);
+    }
+    free(text);
+    return bn_find(id) == v && chosen < OWN ? chosen : 0;
 }
 
 /* ---- for the core and for tests ---- */

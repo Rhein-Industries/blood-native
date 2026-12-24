@@ -122,8 +122,9 @@ static volatile LONG woken;
 /* Only the last of these matters while the app has not looked yet. */
 static BOOL replaces(const BnEvent *a, const BnEvent *b) {
     if (a->kind != b->kind || a->id != b->id) return FALSE;
-    if (a->kind == BN_EV_POINTER) return a->code == b->code && (a->code & 0xff) != 0 && (a->code & 0xff) != 2 && (a->code & 0xff) != 3;
-    return a->kind == BN_EV_SCROLL || a->kind == BN_EV_ENV || a->kind == BN_EV_FRAME || a->kind == BN_EV_TEXT || a->kind == BN_EV_NUMBER || a->kind == BN_EV_SELECT;
+    if (a->kind == BN_EV_POINTER) return a->code == b->code && a->d == b->d && (a->code & 0xff) != 0 && (a->code & 0xff) != 2 && (a->code & 0xff) != 3;
+    if (a->kind == BN_EV_SCROLLING) return a->code == b->code;
+    return a->kind == BN_EV_OFFER || a->kind == BN_EV_CARET || a->kind == BN_EV_COMPOSING || a->kind == BN_EV_SCROLL || a->kind == BN_EV_ENV || a->kind == BN_EV_FRAME || a->kind == BN_EV_TEXT || a->kind == BN_EV_NUMBER || a->kind == BN_EV_SELECT;
 }
 
 /* What only the user can bring about, never a change that the app makes. */
@@ -149,7 +150,17 @@ void bn_push(BnEvent ev) {
     }
     BnView *v = bn_find(ev.id);
     q->born = v ? v->born : 0;
-    q->time = bn_now();
+    q->time = ev.time > 0 ? ev.time : bn_now();
+}
+
+static int handling; /* messages, one inside of the other */
+
+double bn_message_time(void) {
+    static double last_told;
+    double now = bn_now(), age = handling ? (double)(DWORD)(GetTickCount() - (DWORD)GetMessageTime()) : 0;
+    /* One that a program sent has the time of the one before it. */
+    if (age > 1000) age = 0;
+    return last_told = max(min(now, last_told), now - age);
 }
 
 BOOL bn_is_waiting(const BnView *v, uint8_t kind) {
@@ -246,7 +257,7 @@ static void tick(void) {
     drawn_since_tick = FALSE;
     ticking = FALSE;
     for (BnView *v = bn_host.stage; v; v = bn_next_in_tree(v, bn_host.stage)) {
-        if (v->easing || v->gliding) more |= bn_view_step(v, now);
+        if (v->easing || bn_scroll_moves(v)) more |= bn_view_step(v, now);
         if (v->control && bn_control_moves(v) && bn_in_sight(v)) { more = TRUE; bn_redraw(v); }
     }
     more |= bn_touch_step(now);
@@ -300,6 +311,12 @@ static BOOL ready(void) {
     if (first) return TRUE;
     if (InterlockedCompareExchange(&woken, 0, 0)) return TRUE;
     return deadline >= 0 && bn_now() >= deadline;
+}
+
+void bn_in_loop(BOOL on) {
+    modal = on;
+    if (on) SetTimer(bn_host.window, TIMER_MODAL, 10, NULL);
+    else KillTimer(bn_host.window, TIMER_MODAL);
 }
 
 /* Lets the app handle what has come in, from within a message. */
@@ -589,7 +606,7 @@ static void end_session(HWND w, BOOL now) {
     hear_app(w, BN_WAIT, LAST_WORDS);
 }
 
-static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+static LRESULT handle(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     LRESULT out = 0;
     float s = bn_host.scale;
     if (!bn_host.window || w != bn_host.window) return DefWindowProcW(w, msg, wp, lp);
@@ -644,12 +661,10 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     }
     case WM_ENTERSIZEMOVE: case WM_ENTERMENULOOP:
-        modal = TRUE;
-        SetTimer(w, TIMER_MODAL, 10, NULL);
+        bn_in_loop(TRUE);
         break;
     case WM_EXITSIZEMOVE: case WM_EXITMENULOOP:
-        modal = FALSE;
-        KillTimer(w, TIMER_MODAL);
+        bn_in_loop(FALSE);
         break;
     case WM_TIMER:
         if (wp == TIMER_MODAL) tick();
@@ -679,15 +694,23 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MBUTTONUP: bn_mouse_up(1, (float)(short)LOWORD(lp) / s, (float)(short)HIWORD(lp) / s); break;
     case WM_RBUTTONUP: bn_mouse_up(2, (float)(short)LOWORD(lp) / s, (float)(short)HIWORD(lp) / s); break;
     case WM_CAPTURECHANGED: if ((HWND)lp != w) bn_mouse_lost(); break;
-    case WM_POINTERDOWN: case WM_POINTERUPDATE: case WM_POINTERUP: case WM_POINTERCAPTURECHANGED: {
-        POINTER_INPUT_TYPE type = PT_POINTER;
-        /* Windows turns a pen and a mouse into mouse messages; a finger scrolls as well. */
-        if (!GetPointerType(LOWORD(wp), &type) || type != PT_TOUCH) return DefWindowProcW(w, msg, wp, lp);
-        if (!(HIWORD(wp) & POINTER_MESSAGE_FLAG_PRIMARY)) break;
-        POINT p = {(short)LOWORD(lp), (short)HIWORD(lp)};
-        ScreenToClient(w, &p);
-        bn_touched(msg == WM_POINTERDOWN ? 0 : msg == WM_POINTERUPDATE ? 1 : msg == WM_POINTERUP ? 2 : 3, (float)p.x / s, (float)p.y / s);
+    case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK: case WM_XBUTTONUP: {
+        int button = HIWORD(wp) == XBUTTON2 ? 4 : 3;
+        (msg == WM_XBUTTONUP ? bn_mouse_up : bn_mouse_down)(button, (float)(short)LOWORD(lp) / s, (float)(short)HIWORD(lp) / s);
+        out = 1;
         break;
+    }
+    case WM_APPCOMMAND:
+        if (!bn_command_key(GET_APPCOMMAND_LPARAM(lp), GET_DEVICE_LPARAM(lp) == FAPPCOMMAND_KEY)) return DefWindowProcW(w, msg, wp, lp);
+        out = 1;
+        break;
+    case WM_POINTERDOWN: case WM_POINTERUPDATE: case WM_POINTERUP: case WM_POINTERCAPTURECHANGED:
+        if (!bn_pointer_message(w, msg, wp, lp)) return DefWindowProcW(w, msg, wp, lp);
+        break;
+    case WM_POINTERLEAVE: {
+        POINTER_INPUT_TYPE type = PT_POINTER;
+        if (GetPointerType(LOWORD(wp), &type) && type == PT_PEN) bn_mouse_leave();
+        return DefWindowProcW(w, msg, wp, lp);
     }
     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
         POINT p = {(short)LOWORD(lp), (short)HIWORD(lp)};
@@ -696,7 +719,7 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         double n = turn / (double)WHEEL_DELTA;
         /* A touchpad or a fine wheel sends parts of a notch. */
         BOOL across = msg == WM_MOUSEHWHEEL;
-        bn_wheel((float)p.x / s, (float)p.y / s, across ? n : 0, across ? 0 : -n, turn % WHEEL_DELTA != 0);
+        bn_wheel((float)p.x / s, (float)p.y / s, across ? n : 0, across ? 0 : -n, turn % WHEEL_DELTA != 0, (LOWORD(wp) & MK_CONTROL) != 0);
         break;
     }
     case WM_SETCURSOR:
@@ -722,12 +745,20 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         out = bn_access_object(w, wp, lp);
         if (!out) return DefWindowProcW(w, msg, wp, lp);
         break;
+    case BN_MSG_MENU: bn_context_of(bn_find((uint64_t)lp)); break;
     case MSG_WAKE: break;
     default:
         if (bn_control_message(msg, wp, lp, &out)) break;
         return DefWindowProcW(w, msg, wp, lp);
     }
     if (modal) bn_yield();
+    return out;
+}
+
+static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    handling++;
+    LRESULT out = handle(w, msg, wp, lp);
+    handling--;
     return out;
 }
 
@@ -1036,10 +1067,31 @@ void bn_lay(int mode, const RECT *usual) {
     laying = FALSE;
 }
 
+/* What the app said of the keys that wait for it. They go on once its changes are carried out, as what they do then
+ * is the user's doing. */
+static BYTE answers[64];
+static int n_answers;
+
+/* The app's own items in the menu of a text. */
+static void set_items(BnView *v, BnIn *in) {
+    int n = bn_u16(in);
+    while (v->n_items) { v->n_items--; free(v->items[v->n_items].name); free(v->items[v->n_items].label); }
+    free(v->items);
+    v->items = bn_alloc((size_t)n * sizeof *v->items);
+    for (int i = 0; i < n && !in->bad; i++) {
+        BnAction a = bn_action(in);
+        if (in->bad) break;
+        BnItem *to = &v->items[v->n_items++];
+        to->name = bn_alloc(a.name.len + 1);
+        memcpy(to->name, a.name.p, a.name.len);
+        to->label = bn_wide(a.label.p, a.label.len);
+    }
+}
+
 /* Carries out one operation, of which `in` has the bytes. */
 static void carry_out(uint8_t op, BnIn *in) {
     BnView *v = NULL;
-    if ((op >= BN_OP_REMOVE && op <= BN_OP_TOUCH) || op == BN_OP_FOCUS || (op >= BN_OP_REVEAL && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT) v = bn_find(bn_u64(in));
+    if ((op >= BN_OP_REMOVE && op <= BN_OP_CARRY) || op == BN_OP_INSERT || op == BN_OP_END_COMPOSING || op == BN_OP_ZOOM_TO || op == BN_OP_FOCUS || (op >= BN_OP_REVEAL && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT) v = bn_find(bn_u64(in));
     switch (op) {
     case BN_OP_CREATE: create(in); break;
     case BN_OP_REMOVE: remove_view(v); bn_ask_paint(); break;
@@ -1048,7 +1100,8 @@ static void carry_out(uint8_t op, BnIn *in) {
         BnRect r; BnSides s;
         r.x = bn_f32(in); r.y = bn_f32(in); r.w = bn_f32(in); r.h = bn_f32(in);
         s.top = bn_f32(in); s.right = bn_f32(in); s.bottom = bn_f32(in); s.left = bn_f32(in);
-        if (v && !in->bad) bn_view_set_frame(v, r, s);
+        BnStick stick = bn_stick(in);
+        if (v && !in->bad) bn_view_set_frame(v, r, s, stick);
         break;
     }
     case BN_OP_LOOK: {
@@ -1065,7 +1118,36 @@ static void carry_out(uint8_t op, BnIn *in) {
     case BN_OP_WANTS: { uint32_t w = bn_u32(in); if (v && !in->bad) bn_set_wants(v, w); break; }
     case BN_OP_ACCESS: { BnAccess a = bn_access(in); if (v && !in->bad) bn_access_set(v, a); break; }
     case BN_OP_EXTENT: { float w = bn_f32(in), h = bn_f32(in); if (v && !in->bad) { v->extent_w = w; v->extent_h = h; bn_redraw(v); } break; }
-    case BN_OP_TOUCH: { BnTouch t = bn_touch(in); if (v && !in->bad) { v->shares = !t.for_good; v->ways = t.ways; } break; }
+    case BN_OP_TOUCH: {
+        BnTouch t = bn_touch(in);
+        if (!v || in->bad) break;
+        v->shares = !t.for_good;
+        v->ways = t.ways;
+        v->slop = t.slop;
+        v->long_ms = t.long_ms;
+        bn_reopeners += (t.finds == BN_FINDS_ALL) - (v->finds == BN_FINDS_ALL);
+        v->finds = t.finds;
+        break;
+    }
+    case BN_OP_TYPING: { BnTyping t = bn_typing(in); if (v && !in->bad) { v->typing = t; bn_edit_typing(v); } break; }
+    case BN_OP_MENU: if (v) set_items(v, in); break;
+    case BN_OP_CARRY: if (v) bn_carry(v, in); break;
+    case BN_OP_FINGER: { uint32_t finger = bn_u32(in); uint64_t to = bn_u64(in); if (!in->bad) bn_finger_given(finger, to); break; }
+    case BN_OP_TAKE_DROP: { uint8_t yes = bn_u8(in); if (!in->bad) bn_drop_answer(yes != 0); break; }
+    case BN_OP_INSERT: { BnStr s = bn_str(in); if (!v || in->bad) break; WCHAR *t = bn_wide(s.p, s.len); bn_type_text(v, t); free(t); break; }
+    case BN_OP_END_COMPOSING: if (v && v->edit) bn_edit_end_composing(v); else if (v && v == bn_host.focus) bn_type_end(); break;
+    case BN_OP_EDIT: {
+        uint8_t what = bn_u8(in);
+        uint64_t id = bn_u64(in);
+        BnView *to = bn_find(id);
+        if (in->bad) break;
+        if (!id) bn_selected_do(what); else if (to && to->edit) bn_edit_do(to, what);
+        break;
+    }
+    case BN_OP_TAKE_KEYS: bn_take_keys(in); break;
+    case BN_OP_PASS_KEY: { uint8_t on = bn_u8(in); if (!in->bad && n_answers < (int)sizeof answers) answers[n_answers++] = on != 0; break; }
+    case BN_OP_TYPE_INTO: { uint64_t id = bn_u64(in); if (!in->bad) bn_type_goal(id); break; }
+    case BN_OP_ZOOM_TO: { float z = bn_f32(in), x = bn_f32(in), y = bn_f32(in); uint8_t smooth = bn_u8(in); if (v && !in->bad && v->kind == BN_KIND_SCROLL) bn_zoom_to(v, z, x, y, smooth ? 250 : 0); break; }
     case BN_OP_FOCUS: if (v && bn_can_focus(v)) { bn_reveal(v); bn_focus(v, BN_BY_APP); bn_focus_given = TRUE; } break;
     case BN_OP_BLUR: bn_focus(NULL, BN_BY_APP); break;
     case BN_OP_REVEAL: if (v) bn_reveal(v); break;
@@ -1131,6 +1213,8 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     bn_host.applying--;
     bn_focus_moved();
     if (removed) sweep();
+    for (int i = 0, n = n_answers; i < n; i++) bn_pass_key(answers[i]);
+    n_answers = 0;
     bn_access_changed();
     return whole;
 }
@@ -1188,7 +1272,7 @@ uint32_t bn_probe(uint32_t what, uint64_t id, double a, double b, const uint8_t 
         WCHAR *w = bn_wide(t, len);
         bn_edit_insert(v, w);
         free(w);
-    } else if (((what == BN_EV_KEY_TEXT || what == BN_EV_COMPOSE || what == BN_EV_PASTE) && v->wants & BN_WANTS_TEXT) || (what == BN_EV_DROP_TEXT && v->wants & BN_WANTS_DROP)) {
+    } else if (((what == BN_EV_KEY_TEXT || what == BN_EV_COMPOSE || what == BN_EV_PASTE) && v->wants & BN_WANTS_TEXT) || ((what == BN_EV_DROP_TEXT || what == BN_EV_DROP) && v->wants & BN_WANTS_DROP)) {
         BnEvent e = {.kind = (uint8_t)what, .id = id, .a = a, .b = b, .text = t};
         bn_push(e);
     } else if (what == BN_EV_NUMBER && v->control) {
@@ -1254,7 +1338,7 @@ static void dump(BnView *v, int depth, Text *out) {
             free(s);
         }
         if (v->kind == BN_KIND_SCROLL) {
-            snprintf(line, sizeof line, " scrolled %g of %g, page %g", v->at_y, (double)max(v->extent_h - v->look.border.top, f.h - v->look.border.top - v->look.border.bottom), (double)(f.h - v->look.border.top - v->look.border.bottom));
+            snprintf(line, sizeof line, " scrolled %g of %g, page %g", v->at_y, (double)max((v->extent_h - v->look.border.top) * v->zoom, f.h - v->look.border.top - v->look.border.bottom), (double)(f.h - v->look.border.top - v->look.border.bottom));
             add(out, line);
         }
         if (v->focused) add(out, " [focus]");

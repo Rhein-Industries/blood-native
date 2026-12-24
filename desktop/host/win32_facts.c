@@ -449,6 +449,16 @@ static void network(void) {
 
 /* ---- what the other files call ---- */
 
+void bn_hand(int kind) {
+    static int last;
+    if (kind == last) return;
+    last = kind;
+    /* Of keys the app hears itself. */
+    if (kind == BN_HAND_KEYS) return;
+    add_news("last_input", kind == BN_HAND_TOUCH ? "touch" : "pointer");
+    tell();
+}
+
 void bn_facts_settings(BOOL always) {
     BOOL reads = FALSE;
     SystemParametersInfoW(SPI_GETSCREENREADER, 0, &reads, 0);
@@ -464,7 +474,7 @@ void bn_facts_start(HWND w) {
     static BOOL asked;
     for (int i = 0; i < MOST_FACTS; i++) { free(known[i].value); known[i].name = NULL; known[i].value = NULL; }
     char can[60];
-    snprintf(can, sizeof can, "hide tray%s%s", bn_access_can_announce() ? " announce" : "", is_package() ? " app-settings" : "");
+    snprintf(can, sizeof can, "hide tray stick%s%s", bn_access_can_announce() ? " announce" : "", is_package() ? " app-settings" : "");
     fact("can", can);
     fact("device", "desktop");
     version();

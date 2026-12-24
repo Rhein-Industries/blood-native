@@ -1,0 +1,536 @@
+// Ported from nsh crates/nsh-base/src/date_picker.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Fields for a date, a date with a time, or a range of dates. Each can be typed, or picked from a
+/// calendar that opens under it, on touch screens in a sheet.
+namespace base
+
+pub struct DatePickerOptions {
+    /// The date can be typed. Otherwise the whole field is a button. On touch screens it always is.
+    pub typed: bool = true
+    /// What stands in an empty field; the order of the date's parts, or what to do, without one.
+    pub placeholder: str = ""
+    /// How the value is written and read, as `dates.DateTime.format` does it, such as `%Y-%m-%d`. As the
+    /// language writes it when empty.
+    pub pattern: str = ""
+    /// Buttons beside the calendar that set the value at once.
+    pub presets: Vec<dates.DatePreset> = []
+    /// Adds a button that empties the field, which typing may then do, too.
+    pub clearable: bool = false
+    /// Puts Apply and Cancel under the calendar: what is picked there counts only with Apply.
+    pub confirm: bool = false
+    /// Sends the start of a range, too, as a range without an end, and a typed start alone. An app that
+    /// keeps it as its value decides what becomes of it; otherwise it is dropped with the popup. Not
+    /// with `confirm`, which sends nothing before Apply.
+    pub sends_start: bool = false
+    /// How many months stand side by side; fewer where the window is too narrow for them.
+    pub months: u64 = 1
+    /// A day of the month to show at first while there is no value. Without one today's, or the nearest
+    /// one with a day between `min` and `max`.
+    pub month: Option<dates.Date> = .None
+    /// The first and the last day that can be picked.
+    pub min: Option<dates.Date> = .None
+    pub max: Option<dates.Date> = .None
+    /// Other days that cannot be picked: weekends, single dates, a span.
+    pub disabled: Option<dates.Matcher> = .None
+    /// The years to choose from. Without them: those of `min` and `max`, else 50 to each side of today's.
+    pub years: Option<dates.YearRange> = .None
+    /// The weekday weeks begin on, `0` for Sunday; the language's without one.
+    pub first_day: Option<u8> = .None
+    pub week_numbers: bool = false
+    /// A range is always whole weeks, also with days that cannot be picked themselves.
+    pub whole_weeks: bool = false
+    /// For a date with a time: down to minutes or seconds, 24 or 12 hours, and the time of a date that
+    /// is picked before a time is set.
+    pub precision: dates.Precision = .Minute
+    pub cycle: Option<dates.HourCycle> = .None
+    pub default_time: dates.Time = dates.Time.MIDNIGHT
+    /// Where the calendar opens. It goes to the other side where there is more room.
+    pub side: native.Side = .Bottom
+    pub align: native.Across = .Start
+    pub enabled: bool = true
+    pub size: Size = .Medium
+    /// The language of the names, the digits and the order of a date's parts, such as `de-AT`; the
+    /// user's when empty.
+    pub language: str = ""
+    pub words: DateWords = DateWords {}
+    /// What a screen reader calls it.
+    pub label: str = ""
+    pub style: style.Style = style.Style {}
+}
+
+/// `send` gets the new date, or `.None` when the field was emptied. An app that keeps its old value
+/// turns the pick down. `today` is the date of `dates.local_now()`.
+pub fn date_picker<Msg>(
+    mut v: native.View<Msg>, key: str, value: Option<dates.Date>, today: dates.Date, move o: DatePickerOptions = DatePickerOptions {},
+    send: (Option<dates.Date>) -> Msg,
+) {
+    let at = dates.Moment.of(.Single(value), dates.Time.MIDNIGHT, dates.Time.MIDNIGHT)
+    if picker(mut v, key, .Date, at, today, move o) is .Some(next) { v.send(send(if next.start() is .Some(dt) { .Some(dt.date) } else { .None })) }
+}
+
+/// `date_picker` with the time of day: the calendar has a time field under it and stays open on a pick.
+pub fn date_time_picker<Msg>(
+    mut v: native.View<Msg>, key: str, value: Option<dates.DateTime>, today: dates.Date, move o: DatePickerOptions = DatePickerOptions {},
+    send: (Option<dates.DateTime>) -> Msg,
+) {
+    if picker(mut v, key, .DateTime, .Single(value), today, move o) is .Some(next) { v.send(send(next.start())) }
+}
+
+/// The first and the last day of a range, `.Range(.None, .None)` while there is none. `send` gets whole
+/// ranges only, unless `sends_start` says otherwise.
+pub fn range_picker<Msg>(
+    mut v: native.View<Msg>, key: str, value: dates.Selection, today: dates.Date, move o: DatePickerOptions = DatePickerOptions {},
+    send: (dates.Selection) -> Msg,
+) {
+    let at = dates.Moment.of(value.shaped(.Range), dates.Time.MIDNIGHT, dates.Time.MIDNIGHT)
+    if picker(mut v, key, .Range, at, today, move o) is .Some(next) { v.send(send(next.dates())) }
+}
+
+@derive(Copy, Eq) priv enum PickerKind { Date, DateTime, Range }
+
+/// How a picker reads and writes its value.
+priv struct PickerText {
+    l: dates.Locale
+    pattern: str
+    precision: Option<dates.Precision>
+    cycle: Option<dates.HourCycle>
+    default_time: dates.Time
+    /// The dates it does not take.
+    rules: Option<dates.Matcher>
+    clearable: bool
+    whole_weeks: Option<u8>
+    sends_start: bool
+}
+
+/// What the user did in a typed field.
+priv enum PickerInput { Edit(str), Done { left: bool }, Reset, Open }
+
+priv fn picker<Msg>(mut v: native.View<Msg>, key: str, kind: PickerKind, value: dates.Moment, today: dates.Date, move o: DatePickerOptions) -> Option<dates.Moment> {
+    let DatePickerOptions {
+        typed, placeholder, pattern, presets, clearable, confirm, sends_start, months, month, min, max, disabled, years, first_day, week_numbers, whole_weeks, precision,
+        cycle, default_time, side, align, enabled, size, language, words, label, style: own
+    } = move o
+    let env = v.env()
+    let c = v.colors()
+    let id = v.next_id(key)
+    let l = dates_locale(v, language)
+    let is_range = kind == .Range
+    let by_week = is_range && whole_weeks
+    let shown_precision: Option<dates.Precision> = if kind == .DateTime { .Some(precision) } else { .None }
+    let text = PickerText {
+        l: l.clone(), pattern: move pattern, precision: shown_precision, cycle, default_time, rules: dates_rules(min, max, disabled), clearable,
+        whole_weeks: if by_week { .Some(first_day ?? l.first_day) } else { .None }, sends_start: sends_start && !confirm,
+    }
+    let rtl = dates_rtl(v, own)
+    let period_first = l.period_first != rtl
+    let hours = cycle ?? l.cycle()
+    let setup = CalendarSetup {
+        l: move l, words: move words, cell: calendar_cell(.Medium, env), months, month, min, max, disabled: move disabled, years, first_day, week_numbers, whole_weeks: by_week,
+        outside_days: true, enabled, rtl,
+    }
+    // The presets stand beside the calendar where the window has room for both, and else above it.
+    if !presets.is_empty() && !env.touch && env.width >= PRESETS_WIDTH + calendar_month_width(setup) + 48.0 { setup.beside = PRESETS_WIDTH }
+    let options = dates.DatePickerOptions {
+        range: is_range, calendar: calendar_options(setup, if is_range { .Range } else { .Single }, today, env), precision: shown_precision, cycle: hours, period_first, default_time,
+        presets: presets.clone(), cleanable: clearable, disabled: !enabled, sheet: env.touch, controlled: !confirm, controls_open: true,
+    }
+    let m = match v.model(id) { .Some(.DatePicker(m)) => move m, _ => dates.DatePicker.new(today, value, options.clone()) }
+    let before = picker_focus_id(id, m, env)
+    let _ = m.set_options(move options)
+    m.set_today(today)
+    if !enabled { let _ = m.set_open(false) }
+
+    // The typed texts. They give way to a value that changed.
+    let sides = if is_range { 2u64 } else { 1u64 }
+    let side_ids = [native.child_id(id, "start", 0), native.child_id(id, "end", 0)]
+    let texts: Vec<dates.TypedText> = []
+    for i in 0..sides { texts.push(match v.model(side_ids[i]) { .Some(.TypedText(t)) => move t, _ => dates.TypedText.new() }) }
+    if !(confirm && m.is_open()) && m.value() != value {
+        m.set_value(value)
+        for i in 0..sides { texts[i].reset() }
+    }
+    // A half typed text does not outlive being switched off.
+    if !enabled { for i in 0..sides { texts[i].reset() } }
+    let was_open = m.is_open()
+    let out: Option<dates.Moment> = .None
+    let events: Vec<dates.DatePickerEvent> = []
+    let from_focus = false
+
+    // The field.
+    let written = [picker_write(text, value.start(), true), picker_write(text, if is_range { value.end() } else { .None }, true)]
+    let can_type = typed && !env.touch
+    let refused = false
+    let focused = v.mem.state(id).focus_visible
+    for i in 0..sides {
+        if texts[i].is_refused() { refused = true }
+        if can_type && v.mem.state(side_ids[i]).focused { focused = true }
+    }
+    let look = dates_field_look(size, focused, refused, enabled, env, c).gap(8.0)
+        .min_w((if is_range { if can_type { 262.0 } else { 220.0 } } else if kind == .DateTime { 222.0 } else { 160.0 }) + (if clearable { 32.0 } else { 0.0 }))
+    let open: native.Tri = if was_open { .Yes } else { .No }
+    if can_type {
+        let _ = v.open(key, (move look).with(own), native.WANTS_PRESS, native.Access { role: .Group, label: label.clone(), disabled: !enabled })
+        if v.take(id) is .Some(.Press { .. }) && enabled { v.ask(.Focus(side_ids[0])) }
+        let hint = if placeholder.is_empty() { picker_hint(text, setup.words) } else { placeholder.clone() }
+        for i in 0..sides {
+            if i == 1 { icon(mut v, "to", if rtl { icons.ARROW_LEFT } else { icons.ARROW_RIGHT }, color: c.muted_foreground) }
+            let name = if !is_range { label.clone() } else if i == 0 { setup.words.start.clone() } else { setup.words.end.clone() }
+            let face = PickerFace { written: written[i].clone(), hint: hint.clone(), label: move name, refused: setup.words.refused.clone() }
+            let input = picker_input(mut v, if i == 0 { "start" } else { "end" }, texts[i], move face, enabled)
+            match move input {
+                .Some(.Edit(next)) => texts[i].edit(next)
+                .Some(.Reset) => texts[i].reset()
+                .Some(.Open) => if !was_open { events.append_move(m.press_trigger()) }
+                .Some(.Done { left }) => {
+                    out = picker_read(mut texts, i, left, value, text, written)
+                    // Enter in one end of a range goes on to the other, which is still missing.
+                    if is_range && !left && out.is_none() && texts[i].is_typed() && !texts[i].is_refused() { v.ask(.Focus(side_ids[1 - i])) }
+                }
+                .None => ()
+            }
+        }
+    } else {
+        look = (move look).cursor(.Pointer)
+        if enabled && v.mem.state(id).hovered { look = (move look).bg(c.accent) }
+        let wants = native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_ACTIVE | native.WANTS_FOCUS | native.WANTS_KEYS | native.FOCUSABLE | native.TAB_STOP
+            | (if enabled { 0 } else { native.DISABLED })
+        let shown = if value.is_some() { picker_write(text, value.start(), false) } else { "" }
+        if is_range && value.is_some() { shown.push(" \u{2013} ${picker_write(text, value.end(), false)}") }
+        let _ = v.open(key, (move look).with(own), wants, native.Access { role: .Combobox, label: label.clone(), value: shown.clone(), expanded: open, controls: if was_open { panel_of(id, "popup", env) } else { 0 }, disabled: !enabled })
+        if v.take(id) is .Some(.Press { .. }) && enabled { events.append_move(m.press_trigger()) }
+        icon(mut v, "calendar", icons.CALENDAR, color: c.muted_foreground)
+        let is_empty = shown.is_empty()
+        if is_empty { shown = if placeholder.is_empty() { setup.words.choose.clone() } else { placeholder.clone() } }
+        v.text("text", shown, style.new().truncate().grow(1.0).shrink(1.0).color(if is_empty { c.muted_foreground } else { c.foreground }))
+    }
+    if clearable && enabled && value.is_some() {
+        if picker_icon(mut v, "clear", icons.X, setup.words.clear, .Unset, true) {
+            for i in 0..sides { texts[i].reset() }
+            events.append_move(m.clear())
+        }
+    } else if clearable {
+        // The button's room stays free, so that the field is as wide with it as without.
+        let _ = v.add("clear-room", .View, style.new().size(picker_icon_side(env), 1.0).shrink(0.0))
+    }
+    if can_type && picker_icon(mut v, "open", icons.CALENDAR, setup.words.open, open, enabled) { events.append_move(m.press_trigger()) }
+
+    // The popup.
+    if popup_shows(mut v, "popup", was_open) {
+        // Tab goes round in it, as in a dialog, and it never gets wider than the window.
+        let p = open_popup(mut v, "popup", PopupOptions {
+            to: id, side, align, max_h: 640.0, pad: 0.0, takes_focus: true, wants: native.MODAL, role: .Dialog,
+            label: if label.is_empty() { setup.words.choose.clone() } else { label.clone() }, style: if env.touch { style.new() } else { style.new().max_w((env.width - 16.0).max(0.0)) },
+        })
+        if popup_away(mut v, p) is .Some(away) { events.append_move(m.dismiss(if away == .Escape { .Cancel } else { .PressOutside })) }
+        // Where the window is too low or too narrow it scrolls, and what is in it keeps its size.
+        let room = style.new().max_h(p.max_h)
+        room.box.overflow_x = .Scroll
+        room.box.overflow_y = .Scroll
+        let _ = v.open("all", move room, native.WANTS_SCROLL, native.Access {}, .Scroll(native.ScrollAxes { x: true }))
+        let beside = setup.beside > 0.0
+        let _ = v.open("parts", (if env.touch { style.new() } else if beside { style.new().row().self_align(.Start) } else { style.new().self_align(.Start) }).shrink(0.0))
+        if !presets.is_empty() { picker_presets(mut v, mut m, presets, setup, mut events, mut from_focus) }
+        let _ = v.open("main", style.new().shrink(0.0))
+        picker_calendar(mut v, mut m, setup, confirm, mut events, mut out, mut from_focus)
+        if m.edits_time() { picker_time(mut v, mut m, setup, mut events, mut from_focus) }
+        if confirm {
+            let act = picker_buttons(mut v, m, setup.words)
+            if act == .Some(true) {
+                out = .Some(m.value())
+                let _ = m.set_open(false)
+            } else if act == .Some(false) {
+                events.append_move(m.dismiss(.Cancel))
+            }
+        }
+        v.close()
+        v.close()
+        v.close()
+        if was_open && v.key_at(p.panel) is .Some(k) && dates_press(k) is .Some(press) {
+            v.stop()
+            if by_week && m.focused() == .Calendar && press.key is .Enter | .Space && !press.repeat && m.calendar().focused() is .Some(.Day(day)) {
+                picker_week(mut m, day, setup, confirm, mut out)
+            } else if m.focused() == .Time && press.key == .Enter {
+                // Done with the time, and so with the picker.
+                if confirm { if m.value().is_complete() { out = .Some(m.value()) } }
+                let _ = m.set_open(false)
+            } else {
+                let reply = m.key(press)
+                events.append_move(move reply.events)
+            }
+        }
+        close_popup(mut v, p)
+    }
+    if !was_open && !can_type && v.key_at(id) is .Some(k) && dates_press(k) is .Some(press) && !press.modified && !press.repeat {
+        // A node that hears keys gets Enter and Space as such, not as a press.
+        if press.key is .Down | .Enter | .Space && !press.shift {
+            v.stop()
+            events.append_move(m.press_trigger())
+        } else if clearable && press.key is .Delete | .Backspace {
+            v.stop()
+            events.append_move(m.clear())
+        }
+    }
+    v.close()
+
+    for e in events {
+        match e {
+            .Changed(next) => if !(confirm && was_open) { out = .Some(next) }
+            .Started(half) => if text.sends_start { out = .Some(half) }
+            // With Apply and Cancel a pick does not close the popup.
+            .OpenChanged { open: wanted, reason } => if !(confirm && was_open && reason == .Select) { let _ = m.set_open(wanted) }
+            _ => ()
+        }
+    }
+    let after = picker_focus_id(id, m, env)
+    if !from_focus && after != 0 && after != before {
+        v.ask(.Focus(after))
+        // It can lie outside of what a low window shows.
+        v.ask(.Reveal(after))
+    }
+    if out.is_some() { for i in 0..sides { texts[i].reset() } }
+    for i in 0..sides { if can_type { v.keep(side_ids[i], .Model(.TypedText(texts[i].clone()))) } }
+    v.keep(id, .Model(.DatePicker(move m)))
+    if out is .Some(next) && next != value { .Some(next) } else { .None }
+}
+
+/// The node of what has the keyboard in the popup of the picker `id`, or `0`.
+priv fn picker_focus_id(id: u64, m: dates.DatePicker, env: native.Env) -> u64 {
+    if !m.is_open() { return 0 }
+    let parts = native.child_id(native.child_id(panel_of(id, "popup", env), "all", 0), "parts", 0)
+    let main = native.child_id(parts, "main", 0)
+    match m.focused() {
+        .Calendar => calendar_focus_id(native.child_id(main, "days", 0), m.calendar())
+        .Preset(i) => native.child_id(native.child_id(parts, "presets", 0), "preset-$i", 0)
+        .Time => {
+            let field = native.child_id(native.child_id(main, "time", 0), "field", 0)
+            if env.touch { return native.child_id(field, "pad", 0) }
+            if m.time_field().selected() is .Some(s) { native.child_id(field, time_segment_key(s), 0) } else { 0 }
+        }
+        _ => 0
+    }
+}
+
+// ---- typing ----
+
+/// What one input says when nobody types in it. `refused` is read out when its text is no date.
+priv struct PickerFace { written: str, hint: str, label: str, refused: str }
+
+priv fn picker_input<Msg>(mut v: native.View<Msg>, key: str, t: dates.TypedText, move face: PickerFace, enabled: bool) -> Option<PickerInput> {
+    let PickerFace { written, hint, label, refused } = move face
+    let c = v.colors()
+    let font = style.TextStyle { size: 14.0, color: c.foreground }
+    // Wide enough for the text it shows when nobody types, and for the caret behind it.
+    let room = v.text_size(written, font).w.max(v.text_size(hint, font).w).ceil() + 4.0
+    let field = native.Field { text: t.shown(written), hint: hint.clone(), hint_color: c.muted_foreground, style: font, read_only: !enabled, max_len: 200 }
+    let wants = native.WANTS_FOCUS | native.WANTS_KEYS | (if enabled { native.FOCUSABLE | native.TAB_STOP } else { native.DISABLED })
+    let access = native.Access { role: .TextField, label: if label.is_empty() { hint.clone() } else { move label }, hint: if t.is_refused() { refused.clone() } else { "" }, invalid: t.is_refused(), disabled: !enabled }
+    let id = v.add(key, .Input, style.new().w(room).min_w(room).grow(1.0), .Field(move field), wants, move access)
+    // It loses the keyboard when it is switched off, which is not the user being done.
+    if !enabled { return .None }
+    match v.take(id) {
+        .Some(.Text(next)) => return .Some(.Edit(next.clone()))
+        .Some(.Focus { on, .. }) => return if on { .None } else { .Some(.Done { left: true }) }
+        _ => ()
+    }
+    if v.key_at(id) is .Some(k) {
+        if k.key == "Enter" && t.is_typed() { v.stop(); return .Some(.Done { left: false }) }
+        if k.key == "Escape" && t.is_typed() { v.stop(); return .Some(.Reset) }
+        if k.key == "ArrowDown" { v.stop(); return .Some(.Open) }
+    }
+    .None
+}
+
+/// Reads the typed texts once the user is done with the one at `i`.
+priv fn picker_read(mut texts: Vec<dates.TypedText>, i: u64, left: bool, value: dates.Moment, p: PickerText, written: [str; 2]) -> Option<dates.Moment> {
+    let own: Option<str> = if p.pattern.is_empty() { .None } else { .Some(p.pattern.clone()) }
+    let event = texts[i].finish(written[i], p.l, p.default_time, p.rules, own)
+    let near: Option<dates.DateTime> = match event {
+        .Same => return .None
+        .Refused => { if left { texts[i].reset() }; return .None }
+        .Cleared => { if !p.clearable { texts[i].reset(); return .None }; .None }
+        .Read(at) => .Some(at)
+    }
+    if texts.len() == 1 {
+        texts[0].reset()
+        return .Some(.Single(near))
+    }
+    if p.whole_weeks is .Some(first) && near is .Some(at) { return .Some(dates.Moment.of(dates.Selection.week(at.date, first), dates.Time.MIDNIGHT, dates.Time.MIDNIGHT)) }
+    // The other end is what is typed there, or what it was. A range needs both; until then the text waits.
+    let other = 1 - i
+    let far = if other == 0 { value.start() } else { value.end() }
+    match texts[other].finish(written[other], p.l, p.default_time, p.rules, own) { .Read(at) => far = .Some(at), .Same => (), _ => far = .None }
+    match (near, far) {
+        (.Some(at), .None) if p.sends_start && i == 0 && !texts[other].is_refused() => .Some(.Range(.Some(at), .None))
+        (.Some(a), .Some(b)) => .Some(if a <= b { .Range(.Some(a), .Some(b)) } else { .Range(.Some(b), .Some(a)) })
+        (.None, .None) => { texts[0].reset(); texts[1].reset(); .Some(.Range(.None, .None)) }
+        _ => .None
+    }
+}
+
+/// `at` as the field writes it: in numbers where it can be typed, and else with the month's name.
+priv fn picker_write(p: PickerText, at: Option<dates.DateTime>, typed: bool) -> str {
+    let .Some(dt) = at else { return "" }
+    if !p.pattern.is_empty() { if dt.format(p.pattern) is .Some(own) { return move own } }
+    let f = if typed { dates.DateFormat.date() } else { p.l.styled(.Some(.Medium), .None) }
+    if p.precision is .Some(precision) {
+        f.hour = .Some(.Numeric)
+        f.minute = .Some(.TwoDigit)
+        if precision == .Second { f.second = .Some(.TwoDigit) }
+        f.hour_cycle = p.cycle
+    }
+    p.l.format(dt, f)
+}
+
+/// The order of a date's parts: `mm/dd/yyyy`.
+priv fn picker_hint(p: PickerText, words: DateWords) -> str {
+    if !p.pattern.is_empty() { return picker_write(p, .Some(dates.DateTime { date: dates.Date { year: 2026, month: 12, day: 31 }, time: dates.Time.MIDNIGHT }), true) }
+    let out = ""
+    for part in p.l.numeric {
+        out.push(match part.field { .Year => words.year_hint, .Month => words.month_hint, .Day => words.day_hint })
+        out.push(part.after)
+    }
+    if p.precision.is_some() { out.push(" ${words.time_hint}") }
+    move out
+}
+
+// ---- the popup ----
+
+priv const PRESETS_WIDTH: f64 = 168.0
+
+/// The side of a button in the field, on touch screens as large as the field has room for.
+priv fn picker_icon_side(env: native.Env) -> f64 { if env.touch { 40.0 } else { 24.0 } }
+
+/// A square button in the field.
+priv fn picker_icon<Msg>(mut v: native.View<Msg>, key: str, mark: icons.Icon, label: str, expanded: native.Tri, enabled: bool) -> bool {
+    let c = v.colors()
+    let at = v.state(key)
+    let side = picker_icon_side(v.env())
+    let look = style.new().center().size(side, side).shrink(0.0).rounded(4.0).cursor(if enabled { .Pointer } else { .Default })
+        .bg(if at.hovered && enabled { c.accent } else { style.Color.clear() })
+    let wants = native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_ACTIVE | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP | (if enabled { 0 } else { native.DISABLED })
+    let id = v.open(key, ring(move look, at, c), wants, native.Access { role: .Button, label: label.clone(), expanded, disabled: !enabled })
+    let pressed = v.take(id) is .Some(.Press { .. }) && enabled
+    icon(mut v, "icon", mark, color: c.muted_foreground)
+    v.close()
+    pressed
+}
+
+priv fn picker_calendar<Msg>(
+    mut v: native.View<Msg>, mut m: dates.DatePicker, s: CalendarSetup, confirm: bool, mut events: Vec<dates.DatePickerEvent>, mut out: Option<dates.Moment>, mut from_focus: bool,
+) {
+    let _ = v.open("days", style.new().pad(if v.env().touch { 4.0 } else { 12.0 }).gap(12.0))
+    let act = calendar_face(mut v, m.calendar(), s, { mut _, move _ => () })
+    v.close()
+    match act {
+        .Some(.Press(item)) => {
+            // What is pressed has the keyboard from then on, as in a calendar of its own.
+            let holds = !v.env().touch && item is .Day(_) | .Month(_) | .Year(_)
+            if holds { events.append_move(m.focus_item(item)) }
+            if s.whole_weeks && item is .Day(day) { picker_week(mut m, day, s, confirm, mut out); return }
+            events.append_move(m.press(item))
+            if holds && m.is_open() { events.append_move(m.focus_item(item)) }
+        }
+        .Some(.Hover(day)) => { let _ = m.hover(day) }
+        .Some(.Focus(item)) => { from_focus = true; events.append_move(m.focus_item(item)) }
+        .Some(.Blur(item)) => { from_focus = true; if m.focused() == .Calendar && m.calendar().focused() == .Some(item) { events.append_move(m.set_focus(.Elsewhere)) } }
+        .None => ()
+    }
+}
+
+/// The week of `day` becomes the value.
+priv fn picker_week(mut m: dates.DatePicker, day: dates.Date, s: CalendarSetup, confirm: bool, mut out: Option<dates.Moment>) {
+    if m.calendar().is_disabled(day) { return }
+    let week = dates.Moment.of(dates.Selection.week(day, s.first_day ?? s.l.first_day), dates.Time.MIDNIGHT, dates.Time.MIDNIGHT)
+    if confirm { m.set_value(week); return }
+    out = .Some(week)
+    let _ = m.set_open(false)
+}
+
+/// The time of day under the calendar.
+priv fn picker_time<Msg>(mut v: native.View<Msg>, mut m: dates.DatePicker, s: CalendarSetup, mut events: Vec<dates.DatePickerEvent>, mut from_focus: bool) {
+    let env = v.env()
+    let _ = v.add("time-line", .View, style.new().h(1.0).shrink(0.0).bg(v.colors().border))
+    let _ = v.open("time", style.new().row().items(.Center).justify(.SpaceBetween).pad_x(16.0).pad_y(10.0))
+    v.text("name", s.words.time, style.new().font_size(14.0).weight(500))
+    let field = m.time_field()
+    let segments = field.segments()
+    let look = dates_field_look(.Small, field.selected().is_some(), false, true, env, v.colors()).shrink(0.0).ltr()
+    let id = v.open("field", move look, native.WANTS_PRESS, native.Access { role: .Group, label: s.words.time.clone(), value: field.text() })
+    let act = segments_face(mut v, id, time_segments(field, s.l, s.words), true)
+    v.close()
+    v.close()
+    match move act {
+        .Some(.Press(i)) => events.append_move(m.press_time(segments[i]))
+        .Some(.Focus(i)) => { from_focus = true; if field.selected() != .Some(segments[i]) { events.append_move(m.press_time(segments[i])) } }
+        .Some(.Blur(i)) => { from_focus = true; if field.selected() == .Some(segments[i]) { events.append_move(m.set_focus(.Elsewhere)) } }
+        .Some(.Enter) => events.append_move(m.set_focus(.Time))
+        .Some(.Typing(on)) => { from_focus = true; events.append_move(m.set_focus(if on { .Time } else { .Elsewhere })) }
+        .Some(.Edit(edit)) => {
+            if !edit.inserted.is_empty() {
+                events.append_move(m.type_time(edit.inserted))
+            } else if edit.deleted > 0 {
+                let reply = m.key(dates.Press.new(.Backspace))
+                events.append_move(move reply.events)
+            }
+        }
+        .Some(.Paste(text)) => events.append_move(m.paste_time(text.trim(), s.l))
+        // The popup reads the keys of all its parts.
+        .Some(.Key(_)) | .None => ()
+    }
+}
+
+priv fn picker_presets<Msg>(mut v: native.View<Msg>, mut m: dates.DatePicker, presets: [dates.DatePreset], s: CalendarSetup, mut events: Vec<dates.DatePickerEvent>, mut from_focus: bool) {
+    let env = v.env()
+    let c = v.colors()
+    let beside = s.beside > 0.0
+    let look = if env.touch { style.new().row().wrap().gap(8.0).pad(4.0) } else if beside { style.new().w(s.beside - 1.0).gap(2.0).pad(8.0) } else { style.new().max_w(calendar_month_width(s) + 24.0).gap(2.0).pad(8.0) }
+    let _ = v.open("presets", (move look).shrink(0.0), 0, native.Access { role: .Group, label: s.words.presets.clone() })
+    for i in 0..presets.len {
+        let p = presets[i]
+        let key = "preset-$i"
+        let at = v.state(key)
+        let chosen = p.value.shaped(m.options().range) == m.value() && m.value().is_some()
+        let row = style.new().justify(.Center).min_h(if env.touch { 44.0 } else { 28.0 }).pad_x(if env.touch { 14.0 } else { 8.0 }).pad_y(4.0).rounded(small_radius(c)).cursor(.Pointer).shrink(0.0)
+            .bg(if at.hovered || chosen { c.accent } else { style.Color.clear() }).font_size(if env.touch { 14.0 } else { 13.0 })
+        if env.touch { row = (move row).max_w((env.width - 32.0).max(0.0)).border(1.0, c.border).rounded(22.0) }
+        if at.pressed { row = (move row).opacity(0.7) }
+        let wants = native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_ACTIVE | native.WANTS_FOCUS | native.WANTS_KEYS | native.FOCUSABLE
+            | (if env.touch || m.preset_stop() == i { native.TAB_STOP } else { 0 })
+        let access = native.Access { role: .Button, label: p.label.clone(), hint: if p.description is .Some(more) { more.clone() } else { "" }, selected: if chosen { .Yes } else { .No } }
+        let id = v.open(key, ring(move row, at, c), wants, move access)
+        match v.take(id) {
+            .Some(.Press { .. }) => events.append_move(m.press_preset(i))
+            .Some(.Focus { on, .. }) => {
+                from_focus = true
+                if on { events.append_move(m.set_focus(.Preset(i))) } else if m.focused() == .Preset(i) { events.append_move(m.set_focus(.Elsewhere)) }
+            }
+            _ => ()
+        }
+        v.text("label", p.label, style.new().truncate())
+        if p.description is .Some(more) { v.text("more", more, style.new().truncate().font_size(12.0).color(c.muted_foreground)) }
+        v.close()
+    }
+    v.close()
+    if !env.touch { let _ = v.add("line", .View, (if beside { style.new().w(1.0) } else { style.new().h(1.0) }).shrink(0.0).bg(c.border)) }
+}
+
+/// Cancel and Apply: `true` for Apply.
+priv fn picker_buttons<Msg>(mut v: native.View<Msg>, m: dates.DatePicker, words: DateWords) -> Option<bool> {
+    let env = v.env()
+    let c = v.colors()
+    let _ = v.add("foot-line", .View, style.new().h(1.0).shrink(0.0).bg(c.border))
+    let _ = v.open("foot", style.new().row().justify(.End).gap(8.0).pad_x(12.0).pad_y(10.0))
+    let out: Option<bool> = .None
+    let size: Size = if env.touch { .Medium } else { .Small }
+    let cancel = v.open_press("cancel", button_look(.Outline, size, false, v.state("cancel"), true, env, c), label: words.cancel.clone())
+    if cancel { out = .Some(false) }
+    v.text("text", words.cancel)
+    v.close()
+    // A range whose end is still to come cannot be applied.
+    let ready = m.calendar().shown().is_complete()
+    let apply = v.open_press("apply", button_look(.Primary, size, false, v.state("apply"), ready, env, c), enabled: ready, label: words.apply.clone())
+    if apply { out = .Some(true) }
+    v.text("text", words.apply)
+    v.close()
+    v.close()
+    out
+}

@@ -1,0 +1,777 @@
+// Ported from nsh crates/nsh-base/src/data_table/view.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A table of any number of rows and columns that sorts, selects, resizes, edits and scrolls. Only
+/// what is in view is drawn, under titles that stay.
+///
+/// The app keeps a `DataTable` in its state and hands events to it:
+///
+///     base.data_table(mut v, "people", s.people, label: "People") { move e => Msg.People(move e) }
+///     // and in `on`:
+///     .People(e) => for change in s.people.update(move e) { … }
+///
+/// A `context_menu_events` around it opens where the menu was asked for, for `menu_target` of its
+/// `table()`; the app calls `close_menu` when the menu closed. The space bar on a row that does not open
+/// is left to what is around the table: `v.key_here()` after it hears of it, to check the row, say.
+namespace base
+
+/// How the cells of one column look.
+pub struct DataTableColumnLook {
+    /// The column's key.
+    pub key: str
+    /// Goes over the look of its cells and of its title.
+    pub cell: style.Style = style.Style {}
+    pub title: style.Style = style.Style {}
+    /// Colors numbers above and below zero, and texts that start with `+` or `-`. Falls take the
+    /// color of errors unless `fall` is set, and rises the text's unless `rise` is.
+    pub trend: bool = false
+    pub rise: style.Color = style.Color {}
+    pub fall: style.Color = style.Color {}
+}
+
+pub struct DataTableOptions {
+    pub enabled: bool = true
+    /// What a screen reader calls it.
+    pub label: str = ""
+    /// The key of the column whose cells name their rows.
+    pub row_header: str = ""
+    /// What it says without rows, and while they are on their way.
+    pub empty: str = "No rows"
+    pub loading: str = "Loading"
+    /// What a screen reader says of the buttons in the titles and before rows that open.
+    pub sort_label: str = "Sort"
+    pub open_label: str = "Details"
+    /// What it says of the title of a sorted column.
+    pub ascending: str = "ascending"
+    pub descending: str = "descending"
+    /// The scroll bars beside and under the rows, which show where there is more than fits.
+    pub bar_y: bool = true
+    pub bar_x: bool = true
+    /// Lines between the rows.
+    pub lines: bool = true
+    pub font_size: f64 = 14.0
+    pub looks: Vec<DataTableColumnLook> = []
+    pub style: style.Style = style.Style {}
+}
+
+/// A part of a data table that the app may style or draw itself. Rows are the app's, columns count
+/// as the app listed them, and groups as `DataTable.groups` does.
+@derive(Copy, Eq, Show) pub enum DataTablePart {
+    /// A row is only styled. `odd` is every second one if the table has stripes, `active` the one that
+    /// a menu was asked for.
+    Row { row: u64, odd: bool, hovered: bool, selected: bool, active: bool }
+    /// `selected` is it with its row, too. A range has parts of its own.
+    Cell { row: u64, column: u64, selected: bool, column_selected: bool, active: bool }
+    /// `selected` is also one over a range of cells.
+    Title { column: u64, selected: bool, sorted: bool, dragged: bool }
+    /// The heading of a group.
+    Group(u64)
+    /// What an open row shows under it.
+    Detail(u64)
+    Empty
+    Loading
+    // The parts from here on are only styled.
+    /// All that stands over the rows, and a label over some columns, by the levels and groups given
+    /// to `set_column_groups`.
+    Head
+    Band { level: u64, group: u64 }
+    /// The number of a row, and the box over the numbers.
+    Number { row: u64, in_range: bool }
+    Corner
+    /// The sort button of a column, and the line at its edge that resizes it.
+    Sort(u64)
+    Edge { column: u64, hot: bool }
+    /// What lies over a range of cells, and the line around it.
+    RangeFill
+    RangeOutline
+    /// The line beside pinned columns, and the one where a dragged column will drop.
+    PinnedEdge
+    DropLine
+}
+
+/// Draws `t`. It takes the room its `style` or the container gives it, and scrolls inside. A
+/// disabled one shows its rows and hears nothing, nor do controls in its cells.
+pub fn data_table<Msg>(mut v: native.View<Msg>, key: str, t: DataTable, move o: DataTableOptions = DataTableOptions {}, send: (move DataTableEvent) -> Msg) {
+    data_table_with(mut v, key, t, { _part => style.Style {} }, { move _part, mut _v => false }, move o, send)
+}
+
+/// `data_table` with parts of the app's own. `look` gives a style that goes over the part's.
+/// `draw` declares what is in it and says `true`, or says `false` to leave it to the table; what it
+/// declares can be pressed and typed in, and the table then does not hear of that.
+pub fn data_table_with<Msg>(
+    mut v: native.View<Msg>, key: str, t: DataTable, look: (DataTablePart) -> style.Style, draw: (move DataTablePart, mut native.View<Msg>) -> bool,
+    move o: DataTableOptions = DataTableOptions {}, send: (move DataTableEvent) -> Msg,
+) {
+    let env = v.env()
+    let c = v.colors()
+    let around = v.context_area() ?? 0
+    let table = t.table()
+    let geometry = table.geometry()
+    let edit = table.edit()
+    let id = v.next_id(key)
+    let at = v.mem.state(id)
+    let field = native.child_id(native.child_id(native.child_id(id, "edit", 0), "box", 0), "field", 0)
+
+    let own = std.mem.replace(mut o.style, style.Style {})
+    // Fills what is around it, unless the app says how high it is.
+    let fills = own.box.height is .Auto
+    let shell = style.new().grow(if fills { 1.0 } else { 0.0 }).min_h(if fills { 120.0 } else { 0.0 }).min_w(0.0).bg(c.background).color(c.foreground).font_size(o.font_size)
+        .border(1.0, c.border).rounded(control_radius(c)).clip()
+    let wants = if o.enabled { native.WANTS_FOCUS | native.WANTS_KEYS | native.WANTS_CONTEXT | native.FOCUSABLE | native.TAB_STOP } else { native.DISABLED }
+    // The selected cell or row speaks for itself while it is drawn.
+    let active = grid_active(t, id)
+    let access = native.Access {
+        role: .Grid, label: o.label.clone(), value: if active == 0 { grid_spoken(t) } else { "" }, active, busy: table.options().loading, disabled: !o.enabled,
+    }
+    let _ = v.open(key, dimmed(ring(move shell, at, c), o.enabled).with(move own), wants, move access)
+
+    let scrolls = geometry.rows.total > geometry.rows.viewport || geometry.columns.total > geometry.columns.viewport
+    let hears = native.WANTS_POINTER | native.WANTS_HOVER | native.WANTS_CONTEXT | (if scrolls { native.WANTS_WHEEL } else { 0 })
+    let inside = style.new().absolute().top(0.0).left(0.0).right(0.0).bottom(0.0).clip().cursor(grid_cursor(table.drag()))
+    let view = v.open("view", move inside, hears)
+    let room = v.size_of(view) ?? layout.Size {}
+    if (room.w != t.room.w || room.h != t.room.h || env.touch != t.touch || env.apple != table.options().apple) && room.w > 0.0 {
+        v.send(send(.Room { size: layout.Size { w: room.w, h: room.h }, touch: env.touch, apple: env.apple }))
+    }
+    let g = GridView {
+        id, w: room.w, h: room.h, rtl: v.is_rtl(), touch: env.touch, c, row_height: geometry.row_height, header: geometry.header,
+        lines: o.lines, sorts: table.sorts().len(),
+    }
+    grid_pointer(mut v, view, id, around, t, mut g, send)
+    // Hosts that know the menu key send what it asks for, and nothing else comes to the table itself but
+    // a press on its border.
+    if o.enabled && v.take(id) is .Some(.Context(_)) { grid_menu_by_key(mut v, view, around, t, g, send) }
+
+    grid_body(mut v, t, g, o, look, draw, send)
+    grid_head(mut v, t, g, o, look, draw, send)
+    grid_marks(mut v, t, g, look)
+    if o.bar_y && o.enabled { grid_bar(mut v, t, g, true, o.bar_x, send) }
+    if o.bar_x && o.enabled { grid_bar(mut v, t, g, false, o.bar_y, send) }
+    grid_states(mut v, t, g, o, look, draw)
+    grid_probe(mut v, t, o, send)
+    v.close()
+    if edit is .Some(e) { grid_field(mut v, t, g, o, e, send) }
+
+    // Keys that go to a control of the app's in a cell are none of the table's business.
+    let typing = edit.is_some() && v.mem.state(field).focused
+    if o.enabled && (at.focused || typing) && v.key_at(id) is .Some(k) {
+        let (pressed, mods) = grid_key(k, g.rtl)
+        if !typing && (k.key == "ContextMenu" || k.key == "F10" && k.mods == native.SHIFT) {
+            v.stop()
+            if !k.repeat { grid_menu_by_key(mut v, view, around, t, g, send) }
+        } else if t.takes(pressed, mods) {
+            v.stop()
+            if pressed is .Text(_) && (mods.control || mods.platform) && !k.repeat && t.selection_text() is .Some(text) { v.ask(.Copy(text)) }
+            // The platform moves the focus on Tab by itself, and a field that closes loses it.
+            if edit.is_some() || pressed is .Tab { v.ask(.Focus(id)) }
+            if pressed is .Escape && edit.is_none() && table.selection() is .None && !k.repeat { v.ask(.Blur) }
+            v.send(send(.Key { key: move pressed, mods, repeat: k.repeat }))
+        }
+    }
+    // A field takes the focus when it opens, and keeps its text when it loses it.
+    let open = if edit is .Some(e) { ((t.row_of(e.cell.row) ?? 0) * 65536 + e.cell.column + 1).to_f64() } else { 0.0 }
+    if edit is .Some(e) && v.number(id) != open {
+        v.ask(.Focus(field))
+        v.ask(.Select { id: field, from: if e.select_all { 0 } else { e.text.len() }, to: e.text.len() })
+        v.keep(view, .Flag(false))
+    } else if edit.is_some() {
+        if v.flag(view) && !typing { v.send(send(.FieldLeft)) }
+        v.keep(view, .Flag(typing))
+    } else if v.flag(view) {
+        // The app took the field away while the user was in it: the keys go on in the table.
+        v.ask(.Focus(id))
+        v.keep(view, .Flag(false))
+    }
+    v.keep(id, .Number(open))
+
+    if t.is_moving() {
+        v.animate()
+        if env.now > t.ticked { v.send(send(.Tick { now: env.now, still: env.reduced_motion })) }
+    }
+    v.close()
+}
+
+/// What the parts of a table share while it is drawn.
+priv struct GridView {
+    /// The table, which gets the focus when something in it is pressed.
+    id: u64
+    w: f64, h: f64, rtl: bool, touch: bool, c: style.Palette, row_height: f64, header: f64, lines: bool, sorts: u64
+    /// What is under the pointer.
+    over: tables.Hit = tables.Hit {}
+}
+
+/// Whether the pointer is over a line.
+priv fn GridView.is_over(g: GridView, line: u64) -> bool { g.over.area is .Body | .Number && g.over.row == Option.Some(line) }
+
+/// A box at `r` of a container `room` wide, mirrored where text runs from right to left.
+priv fn GridView.at(g: GridView, r: layout.Rect, room: f64) -> style.Style {
+    style.new().absolute().left(if g.rtl { room - r.x - r.w } else { r.x }).top(r.y).w(r.w).h(r.h)
+}
+
+priv const GRID_ZONES: [(tables.Zone, str); 4] = [(.Numbers, "numbers"), (.Left, "left"), (.Scroll, "middle"), (.Right, "right")]
+
+/// The places of the columns to draw in a zone.
+priv fn grid_places(t: DataTable, zone: tables.Zone) -> tables.Span {
+    let columns = t.table().columns()
+    match zone {
+        .Numbers => tables.Span {}
+        .Left => tables.Span.new(0, columns.left_len())
+        .Scroll => t.table().column_window()
+        .Right => tables.Span.new(columns.right_start(), columns.len())
+    }
+}
+
+priv fn grid_cursor(drag: tables.Drag) -> style.Cursor {
+    match drag { .Resize { .. } => .ColResize, .Move { moving, .. } => if moving { .Grabbing } else { .Default }, _ => .Default }
+}
+
+/// What a screen reader hears when the selection moves.
+priv fn grid_spoken(t: DataTable) -> str {
+    let table = t.table()
+    match table.selection() {
+        .None => ""
+        .Column(column) => table.title(column)
+        .Row(line) => match t.line(line) {
+            .Group(at) => t.groups[at].name.clone()
+            _ => table.selection_text() ?? ""
+        }
+        .Cell(_) | .Range(_) => {
+            let line = table.selection().row() ?? 0
+            let column = table.selection().column() ?? 0
+            "${table.title(column)}: ${table.cell_text(tables.Cell.new(line, column))}"
+        }
+    }
+}
+
+/// The node of what is selected, a cell, a row or a title, in the table `id`; `0` if it is not drawn.
+priv fn grid_active(t: DataTable, id: u64) -> u64 {
+    let table = t.table()
+    let selection = table.selection()
+    let view = native.child_id(id, "view", 0)
+    let key = if selection.column() is .Some(column) { t.def(column).key.clone() } else { "" }
+    let zone = ""
+    if !key.is_empty() {
+        let place = table.columns().place_of(selection.column() ?? 0) ?? 0xffffffff
+        for (z, name) in GRID_ZONES { if grid_places(t, z).contains(place) { zone = name.clone() } }
+        if zone.is_empty() { return 0 }
+    }
+    let .Some(line) = selection.row() else {
+        return if key.is_empty() { 0 } else { native.child_id(native.child_id(native.child_id(view, "head", 0), zone, 0), "title-$key", 0) }
+    }
+    if !table.row_window().contains(line) { return 0 }
+    let sheet = native.child_id(native.child_id(view, "body", 0), "sheet", 0)
+    let row = match t.line(line) {
+        .Row { row, .. } => native.child_id(sheet, "row-$row", 0)
+        .Group(at) => return native.child_id(sheet, "group-${t.groups[at].name}", 0)
+        .Detail { .. } => return 0
+    }
+    if key.is_empty() { row } else { native.child_id(native.child_id(row, zone, 0), "cell-$key", 0) }
+}
+
+/// Where the selected cell or row is, if it shows.
+priv fn grid_selected_at(t: DataTable) -> Option<layout.Rect> {
+    let table = t.table()
+    let s = table.selection()
+    let g = table.geometry()
+    let cell = tables.Cell.new(s.row()?, s.column() ?? table.columns().index_at(table.visible_columns().from)?)
+    let r = table.cell_frame(cell)?
+    let middle = r.y + r.h / 2.0
+    if middle < g.header || middle > g.header + g.rows.viewport { .None } else { .Some(r) }
+}
+
+/// The key as `tables` reads it.
+priv fn grid_key(k: native.Key, rtl: bool) -> (tables.Key, tables.Mods) {
+    let key: tables.Key = match k.key {
+        "ArrowUp" => .Up, "ArrowDown" => .Down
+        "ArrowLeft" => if rtl { .Right } else { .Left }
+        "ArrowRight" => if rtl { .Left } else { .Right }
+        "PageUp" => .PageUp, "PageDown" => .PageDown, "Home" => .Home, "End" => .End
+        "Tab" => .Tab, "Enter" => .Enter, " " => .Space, "Escape" => .Escape, "F2" => .F2
+        // With Ctrl a key types nothing, but its name is the letter.
+        _ => .Text(if !k.text.is_empty() { k.text.clone() } else if k.key.len() == 1 { k.key.clone() } else { "" })
+    }
+    (move key, grid_mods(k.mods))
+}
+
+priv fn grid_mods(mods: u32) -> tables.Mods {
+    tables.Mods { shift: mods & native.SHIFT != 0, control: mods & native.CTRL != 0, alt: mods & native.ALT != 0, platform: mods & native.SUPER != 0 }
+}
+
+/// Hands the pointer and the wheel on, and finds what is under the pointer.
+priv fn grid_pointer<Msg>(mut v: native.View<Msg>, view: u64, id: u64, around: u64, t: DataTable, mut g: GridView, send: (move DataTableEvent) -> Msg) {
+    // The place of the pointer is kept with two nodes that are always there.
+    let kept_x = native.child_id(view, "body", 0)
+    let kept_y = native.child_id(view, "head", 0)
+    let now = v.env().now
+    match v.take(view) {
+        .Some(.Pointer(p)) => {
+            let at = layout.Point { x: if g.rtl { g.w - p.at.x } else { p.at.x }, y: p.at.y }
+            v.keep(kept_x, .Number(at.x))
+            v.keep(kept_y, .Number(at.y))
+            match p.phase {
+                .Down => if p.button == 0 {
+                    v.ask(.Focus(id))
+                    v.send(send(.Down { at, clicks: p.clicks.to_u64(), mods: grid_mods(p.mods), now }))
+                }
+                .Move => v.send(send(.Move { at, now }))
+                .Up => if p.button == 0 { v.send(send(.Up { at, mods: grid_mods(p.mods), now })) }
+                .Cancel => v.send(send(.Cancel))
+                .Hover => ()
+            }
+        }
+        .Some(.Hover(on)) => if !on {
+            v.keep(kept_x, .Number(-1.0))
+            v.keep(kept_y, .Number(-1.0))
+        }
+        .Some(.Context(p)) => {
+            v.ask(.Focus(id))
+            grid_menu(mut v, view, around, g, layout.Point { x: if g.rtl { g.w - p.x } else { p.x }, y: p.y }, send)
+        }
+        .Some(.Wheel(w)) => if !grid_wheel_past(mut v, t, w) {
+            let dx = if g.rtl { -w.dx } else { w.dx }
+            v.send(send(.Wheel { dx, dy: w.dy, precise: w.precise, shift: w.mods & native.SHIFT != 0, now }))
+        }
+        _ => ()
+    }
+    let drag = t.table().drag()
+    if !g.touch && drag is .None | .Press(_) | .Resize { .. } {
+        g.over = t.table().hit(layout.Point { x: v.number(kept_x, -1.0), y: v.number(kept_y, -1.0) }, false)
+    }
+}
+
+/// Asks for the menu at a point of the table: the app hears of it, and then the context menu that the
+/// table stands in, whose items the app may choose by the row.
+priv fn grid_menu<Msg>(mut v: native.View<Msg>, view: u64, around: u64, g: GridView, at: layout.Point, send: (move DataTableEvent) -> Msg) {
+    let r = v.bounds_now(view) ?? layout.Rect {}
+    let there = layout.Point { x: r.x + (if g.rtl { g.w - at.x } else { at.x }), y: r.y + at.y }
+    v.send(send(.Menu { at, there }))
+    if v.bounds_now(around) is .Some(b) { v.pass(around, .Context(layout.Point { x: there.x - b.x, y: there.y - b.y })) }
+}
+
+/// Asks for the menu of what is selected, or else for the one of what is around the table.
+priv fn grid_menu_by_key<Msg>(mut v: native.View<Msg>, view: u64, around: u64, t: DataTable, g: GridView, send: (move DataTableEvent) -> Msg) {
+    let r = v.bounds_now(view) ?? layout.Rect {}
+    let .Some(f) = grid_selected_at(t) else {
+        context_by_key(mut v, around, r)
+        return
+    }
+    let at = layout.Rect { x: r.x + (if g.rtl { g.w - f.x - f.w } else { f.x }), y: r.y + f.y, w: f.w, h: f.h }
+    v.send(send(.Menu { at: layout.Point { x: f.x + f.w / 2.0, y: f.y + f.h / 2.0 }, there: layout.Point { x: at.x + at.w / 2.0, y: at.y + at.h / 2.0 } }))
+    context_by_key(mut v, around, at)
+}
+
+/// Lets a wheel that finds the rows at their end scroll what is around the table, as nested scroll
+/// views do. Says whether it did.
+priv fn grid_wheel_past<Msg>(mut v: native.View<Msg>, t: DataTable, w: native.Wheel) -> bool {
+    if w.dx.abs() > w.dy.abs() || w.mods & native.SHIFT != 0 || !t.is_past(w.dy, v.env().now) { return false }
+    let .Some(outer) = v.scroller() else { return false }
+    let from = v.mem.scroll(outer)
+    let most = (v.mem.extent_of(outer) ?? layout.Size {}).h - (v.mem.size_of(outer) ?? layout.Size {}).h
+    let y = (from.y + w.dy * (if w.precise { 1.0 } else { BAR_NOTCH })).min(most).max(0.0)
+    if y == from.y { return false }
+    let to = layout.Point { x: from.x, y }
+    v.ask(.ScrollTo { id: outer, to, smooth: false })
+    // The next turn may come before the platform tells of this one.
+    v.mem.note(native.Event { id: outer, input: .Scroll(to) })
+    true
+}
+
+// ---- rows ----
+
+priv fn grid_body<Msg>(
+    mut v: native.View<Msg>, t: DataTable, g: GridView, o: DataTableOptions, look: (DataTablePart) -> style.Style,
+    draw: (move DataTablePart, mut native.View<Msg>) -> bool, send: (move DataTableEvent) -> Msg,
+) {
+    let table = t.table()
+    let y = table.geometry().y
+    let _ = v.open("body", style.new().absolute().left(0.0).top(g.header).w(g.w).h((g.h - g.header).max(0.0)).clip())
+    let window = table.row_window()
+    // Rows stand still on a sheet that scrolls, so a scroll moves one view. The sheet starts at a
+    // round row, to keep the numbers small.
+    let first = window.from - window.from % 256
+    let base = first.to_f64() * g.row_height
+    let _ = v.open("sheet", style.new().absolute().left(0.0).top(base - y).w(g.w).h(1.0))
+    for line in window.from..window.to {
+        let top = (line - first).to_f64() * g.row_height
+        match t.line(line) {
+            .Row { row, number } => grid_row(mut v, t, g, o, line, row, number, top, look, draw, send)
+            .Group(at) => grid_heading(mut v, t, g, line, at, top, look, draw)
+            .Detail { row, part } => if part == 0 || line == window.from {
+                let h = t.detail_lines.to_f64() * g.row_height
+                let s = g.at(layout.Rect { y: top - part.to_f64() * g.row_height, w: g.w, h }, g.w).clip().bg(g.c.muted.opacity(0.35))
+                let _ = v.open("detail-$row", (if o.lines { (move s).underline(1.0, g.c.border) } else { move s }).with(look(.Detail(row))), 0, native.Access { role: .Group })
+                let _ = draw(.Detail(row), mut v)
+                v.close()
+            }
+        }
+    }
+    v.close()
+    v.close()
+}
+
+/// A number for screen readers, which take no larger ones.
+priv fn grid_count(n: u64) -> u32 { std.num.min(n, 0xffffffff).to_u32() }
+
+/// What a row's box has whatever it shows.
+priv fn grid_row_box(g: GridView, table: tables.Table, line: u64, odd: bool, top: f64) -> style.Style {
+    let c = g.c
+    let l = table.row_look(line)
+    let s = g.at(layout.Rect { y: top, w: g.w, h: g.row_height }, g.w)
+    if l.selected || l.marked {
+        s = (move s).bg(c.primary.opacity(0.1))
+    } else if g.is_over(line) {
+        s = (move s).bg(c.muted.opacity(0.7))
+    } else if odd {
+        s = (move s).bg(c.muted.opacity(0.35))
+    }
+    if g.lines { (move s).underline(1.0, c.border) } else { move s }
+}
+
+priv fn grid_row<Msg>(
+    mut v: native.View<Msg>, t: DataTable, g: GridView, o: DataTableOptions, line: u64, row: u64, number: u64, top: f64,
+    look: (DataTablePart) -> style.Style, draw: (move DataTablePart, mut native.View<Msg>) -> bool, send: (move DataTableEvent) -> Msg,
+) {
+    let table = t.table()
+    let l = table.row_look(line)
+    let open = t.openness(line)
+    let access = native.Access {
+        role: .Row, selected: if l.selected { .Yes } else { .No }, expanded: if open is .Some(on) { if on { .Yes } else { .No } } else { .Unset }
+        position: grid_count(line + 1), count: grid_count(table.row_count())
+    }
+    let odd = table.options().stripe && number % 2 == 1
+    let part: DataTablePart = .Row { row, odd, hovered: g.is_over(line), selected: l.selected, active: l.marked }
+    let _ = v.open("row-$row", grid_row_box(g, table, line, odd, top).with(look(part)), 0, move access)
+    for (zone, name) in GRID_ZONES {
+        let b = table.body(zone)
+        if b.w <= 0.0 { continue }
+        let _ = v.open(name, g.at(layout.Rect { x: b.x, w: b.w, h: g.row_height }, g.w).clip())
+        if zone == .Numbers {
+            let s = style.new().fill().center().font_size(12.0).color(g.c.muted_foreground)
+            if l.in_range { s = (move s).color(g.c.foreground).weight(500) }
+            let _ = v.open("number", (move s).with(look(.Number { row, in_range: l.in_range })), 0, native.Access { role: .RowHeader })
+            v.text("text", "${number + 1}", style.new().truncate())
+            v.close()
+        }
+        // Under the cells, so that it does not cut the outline of a selected one.
+        if zone is .Left | .Right {
+            let edge = layout.Rect { x: if zone == .Left { b.w - 1.0 } else { 0.0 }, w: 1.0, h: g.row_height }
+            let _ = v.add("edge", .View, g.at(edge, b.w).bg(g.c.border).with(look(.PinnedEdge)))
+        }
+        let places = grid_places(t, zone)
+        for place in places.from..places.to {
+            let column = table.columns().index_at(place) ?? 0
+            let cell = tables.Cell.new(line, column)
+            let from = table.cell_frame(cell) ?? layout.Rect {}
+            let here = g.at(layout.Rect { x: from.x - b.x, w: from.w, h: g.row_height - (if g.lines { 1.0 } else { 0.0 }) }, b.w)
+            grid_cell(mut v, t, g, o, cell, place, row, if place == 0 { open } else { .None }, move here, look, draw, send)
+        }
+        v.close()
+    }
+    v.close()
+}
+
+priv fn grid_cell<Msg>(
+    mut v: native.View<Msg>, t: DataTable, g: GridView, o: DataTableOptions, cell: tables.Cell, place: u64, row: u64, open: Option<bool>, move here: style.Style,
+    look: (DataTablePart) -> style.Style, draw: (move DataTablePart, mut native.View<Msg>) -> bool, send: (move DataTableEvent) -> Msg,
+) {
+    let c = g.c
+    let table = t.table()
+    let l = table.cell_look(cell)
+    let s = (move here).row().items(.Center).justify(justify_of(t.def(cell.column).align)).gap(6.0).pad_x(8.0)
+    for own in o.looks {
+        if own.key != t.def(cell.column).key { continue }
+        if own.trend {
+            match table.value(cell).trend() {
+                .Rise => s = (move s).color(own.rise)
+                .Fall => s = (move s).color(if own.fall.is_clear() { c.destructive } else { own.fall })
+                .Flat => ()
+            }
+        }
+        s = (move s).with(own.cell.clone())
+    }
+    if l.column_selected { s = (move s).bg(c.primary.opacity(0.1)) }
+    if l.marked { s = (move s).bg(c.primary.opacity(0.1)) }
+    if l.selected { s = (move s).outline(2.0, -2.0, c.primary) }
+    let with_row = table.selection() == .Row(cell.row)
+    let part: DataTablePart = .Cell { row, column: cell.column, selected: l.selected || with_row, column_selected: l.column_selected, active: l.marked }
+    let picked = l.selected || l.column_selected || t.has_in_range(cell)
+    let access = native.Access {
+        role: if o.row_header == t.def(cell.column).key { .RowHeader } else { .Cell }, selected: if picked { .Yes } else { .Unset }
+        position: grid_count(place + 1), count: grid_count(table.columns().len())
+    }
+    let _ = v.open("cell-${t.def(cell.column).key}", (move s).with(look(part)), 0, move access)
+    if open is .Some(on) {
+        let at = v.state("open")
+        let press = style.new().size(grid_button_size(g.touch), grid_button_size(g.touch)).center().shrink(0.0).rounded(small_radius(c)).cursor(.Pointer).color(c.muted_foreground)
+        if at.hovered { press = (move press).bg(c.accent) }
+        let button = v.open("open", move press, grid_button_wants(o.enabled), native.Access { role: .Button, label: o.open_label.clone(), expanded: if on { .Yes } else { .No } })
+        if v.take(button) is .Some(.Press { .. }) {
+            v.ask(.Focus(g.id))
+            v.send(send(.Toggle(cell.row)))
+        }
+        icon(mut v, "arrow", if on { icons.CHEVRON_DOWN } else if g.rtl { icons.CHEVRON_LEFT } else { icons.CHEVRON_RIGHT })
+        v.close()
+    }
+    if !draw(part, mut v) {
+        // Among text from right to left the sign of a number would go behind it.
+        let mark = if g.rtl && table.value(cell) is .Number(_) { "\u{200e}" } else { "" }
+        v.text("text", "$mark${table.cell_text(cell)}", style.new().truncate().shrink(1.0).min_w(0.0))
+    }
+    v.close()
+}
+
+/// The buttons inside take no focus: the arrows and Space do the same from the table.
+priv fn grid_button_wants(enabled: bool) -> u32 {
+    if enabled { native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_ACTIVE } else { native.DISABLED }
+}
+
+/// The heading of a group of rows.
+priv fn grid_heading<Msg>(
+    mut v: native.View<Msg>, t: DataTable, g: GridView, line: u64, at: u64, top: f64, look: (DataTablePart) -> style.Style,
+    draw: (move DataTablePart, mut native.View<Msg>) -> bool,
+) {
+    let c = g.c
+    let own = t.groups[at].clone()
+    let selected = t.table().selection().row() == Option.Some(line)
+    let s = grid_row_box(g, t.table(), line, true, top).row().items(.Center).gap(6.0).pad_x(8.0).cursor(.Pointer)
+    if selected { s = (move s).outline(2.0, -2.0, c.ring) }
+    let access = native.Access { role: .Row, label: "${own.name}, ${own.rows}", selected: if selected { .Yes } else { .No }, expanded: if own.open { .Yes } else { .No }, level: 1, position: grid_count(line + 1), count: grid_count(t.table().row_count()) }
+    let _ = v.open("group-${own.name}", (move s).with(look(.Group(at))), 0, move access)
+    icon(mut v, "arrow", if own.open { icons.CHEVRON_DOWN } else if g.rtl { icons.CHEVRON_LEFT } else { icons.CHEVRON_RIGHT }, color: c.muted_foreground)
+    if !draw(.Group(at), mut v) {
+        v.text("name", own.name, style.new().truncate().weight(500))
+        v.text("count", "${own.rows}", style.new().color(c.muted_foreground).font_size(12.0))
+    }
+    v.close()
+}
+
+// ---- titles ----
+
+priv fn grid_head<Msg>(
+    mut v: native.View<Msg>, t: DataTable, g: GridView, o: DataTableOptions, look: (DataTablePart) -> style.Style,
+    draw: (move DataTablePart, mut native.View<Msg>) -> bool, send: (move DataTableEvent) -> Msg,
+) {
+    let c = g.c
+    let table = t.table()
+    let bands = table.group_frames()
+    let bar = style.new().absolute().left(0.0).top(0.0).w(g.w).h(g.header).clip().bg(c.muted.opacity(0.5)).underline(1.0, c.border)
+    let _ = v.open("head", (move bar).with(look(.Head)), 0, native.Access { role: .Row })
+    for (zone, name) in GRID_ZONES {
+        let b = table.head(zone)
+        if b.w <= 0.0 { continue }
+        let zone_box = g.at(b, g.w).clip()
+        let _ = v.open(name, if zone == .Numbers { (move zone_box).with(look(.Corner)) } else { move zone_box })
+        for i in 0..bands.len() {
+            if bands[i].zone != zone { continue }
+            let f = bands[i].frame
+            let s = g.at(layout.Rect { x: f.x - b.x, ..f }, b.w).center().pad_x(8.0).underline(1.0, c.border).weight(500).color(c.muted_foreground)
+            let _ = v.open("band-${bands[i].level}-${bands[i].group}", (move s).with(look(.Band { level: bands[i].level, group: bands[i].group })), 0, native.Access { role: .ColumnHeader })
+            v.text("text", t.bands[bands[i].level][bands[i].group].label, style.new().truncate().shrink(1.0).min_w(0.0))
+            v.close()
+            let _ = v.add("band-line-${bands[i].level}-${bands[i].group}", .View, g.at(layout.Rect { x: f.x - b.x + f.w - 1.0, y: f.y, w: 1.0, h: f.h }, b.w).bg(c.border))
+        }
+        let places = grid_places(t, zone)
+        for place in places.from..places.to {
+            let column = table.columns().index_at(place) ?? 0
+            grid_title(mut v, t, g, o, column, b, look, draw, send)
+        }
+        v.close()
+    }
+    v.close()
+}
+
+priv fn grid_title<Msg>(
+    mut v: native.View<Msg>, t: DataTable, g: GridView, o: DataTableOptions, column: u64, b: layout.Rect, look: (DataTablePart) -> style.Style,
+    draw: (move DataTablePart, mut native.View<Msg>) -> bool, send: (move DataTableEvent) -> Msg,
+) {
+    let c = g.c
+    let table = t.table()
+    let def = t.def(column)
+    let from = table.title_frame(column) ?? layout.Rect {}
+    let l = table.title_look(column)
+    let title = table.title(column)
+    let s = g.at(layout.Rect { x: from.x - b.x, y: from.y, w: from.w, h: from.h - 1.0 }, b.w).row().items(.Center).gap(4.0).pad_x(8.0).weight(500).color(c.muted_foreground)
+        .justify(justify_of(def.align))
+    if l.selected { s = (move s).bg(c.primary.opacity(0.1)).color(c.foreground) }
+    if l.dragged { s = (move s).opacity(0.5) }
+    if l.sort.is_some() { s = (move s).color(c.foreground) }
+    for own in o.looks { if own.key == def.key { s = (move s).with(own.title.clone()) } }
+    let sorted = match l.sort { .Some(.Ascending) => o.ascending.clone(), .Some(.Descending) => o.descending.clone(), .None => "" }
+    let part: DataTablePart = .Title { column, selected: l.selected, sorted: l.sort.is_some(), dragged: l.dragged }
+    let _ = v.open("title-${def.key}", (move s).with(look(part)), 0, native.Access { role: .ColumnHeader, value: sorted.clone(), selected: if l.selected { .Yes } else { .Unset } })
+    if !draw(part, mut v) { v.text("text", title, style.new().truncate().shrink(1.0).min_w(0.0)) }
+    if def.sortable {
+        let at = v.state("sort")
+        let size = grid_button_size(g.touch)
+        let press = style.new().row().h(size).min_w(size).center().shrink(0.0).rounded(small_radius(c)).cursor(.Pointer)
+        if at.hovered { press = (move press).bg(c.accent).color(c.accent_foreground) }
+        let button = v.open("sort", (move press).with(look(.Sort(column))), grid_button_wants(o.enabled), native.Access { role: .Button, label: "${o.sort_label}: $title", value: sorted })
+        if v.take(button) is .Some(.Press { mods, .. }) {
+            v.ask(.Focus(g.id))
+            v.send(send(.Sort { column, add: mods & native.SHIFT != 0 }))
+        }
+        match l.sort {
+            .Some(.Ascending) => icon(mut v, "arrow", icons.ARROW_UP, size: 14.0)
+            .Some(.Descending) => icon(mut v, "arrow", icons.ARROW_DOWN, size: 14.0)
+            .None => icon(mut v, "arrow", icons.CHEVRONS_UP_DOWN, size: 14.0, style: style.new().opacity(if at.hovered { 1.0 } else { 0.5 }))
+        }
+        if l.sort.is_some() && g.sorts > 1 { v.text("place", "${l.sort_place + 1}", style.new().font_size(11.0)) }
+        v.close()
+    }
+    v.close()
+    if table.handle_frame(column) is .Some(h) {
+        let resizing = if table.drag() is .Resize { column: at, .. } { at == column } else { false }
+        let hot = resizing || (g.over.area == .Handle && g.over.column == Option.Some(column))
+        let _ = v.open("edge-${def.key}", g.at(layout.Rect { x: h.x - b.x, y: h.y, w: h.w, h: h.h - 1.0 }, b.w).cursor(.ColResize), 0, native.Access { hidden: true })
+        let w = if hot { 3.0 } else { 1.0 }
+        let inset = if hot { 0.0 } else { 8.0 }
+        let line = g.at(layout.Rect { x: h.w - w, y: inset, w, h: h.h - 1.0 - inset * 2.0 }, h.w).bg(if hot { c.ring } else { c.border })
+        let _ = v.add("line", .View, (move line).with(look(.Edge { column, hot })))
+        v.close()
+    }
+}
+
+// ---- over the rows ----
+
+/// The selected range, the edge of the columns pinned right among the titles, and where a dragged
+/// column will drop.
+priv fn grid_marks<Msg>(mut v: native.View<Msg>, t: DataTable, g: GridView, look: (DataTablePart) -> style.Style) {
+    let c = g.c
+    let table = t.table()
+    for (zone, name) in GRID_ZONES {
+        let boxes = table.range_boxes(zone)
+        if boxes.outline.is_none() && boxes.fills.is_empty() { continue }
+        let b = table.body(zone)
+        let _ = v.open("range-$name", grid_inert(g.at(b, g.w).clip()), 0, native.Access { hidden: true })
+        for i in 0..boxes.fills.len() {
+            let f = boxes.fills[i]
+            let _ = v.add("fill-$i", .View, g.at(layout.Rect { x: f.x - b.x, y: f.y - b.y, ..f }, b.w).bg(c.primary.opacity(0.1)).with(look(.RangeFill)))
+        }
+        if boxes.outline is .Some(f) { let _ = v.add("outline", .View, g.at(layout.Rect { x: f.x - b.x, y: f.y - b.y, ..f }, b.w).border(2.0, c.primary).with(look(.RangeOutline))) }
+        v.close()
+    }
+    // The columns pinned right begin there in the titles too, where no line resizes the one before.
+    let geometry = table.geometry()
+    if geometry.right > 0.0 && geometry.columns.total > geometry.columns.viewport {
+        let r = layout.Rect { x: table.head(.Right).x, y: geometry.header - geometry.title_height + 8.0, w: 1.0, h: (geometry.title_height - 17.0).max(0.0) }
+        let _ = v.add("pinned-title", .View, grid_inert(g.at(r, g.w).bg(c.border).with(look(.PinnedEdge))))
+    }
+    if table.drop_line() is .Some(r) { let _ = v.add("drop", .View, grid_inert(g.at(r, g.w).bg(c.primary).with(look(.DropLine)))) }
+}
+
+priv fn grid_inert(move s: style.Style) -> style.Style {
+    s.look.inert = true
+    move s
+}
+
+/// The field over the cell that is being edited. It is not in the view that takes the presses, so
+/// that a drag in it selects its text.
+priv fn grid_field<Msg>(mut v: native.View<Msg>, t: DataTable, g: GridView, o: DataTableOptions, e: tables.Edit, send: (move DataTableEvent) -> Msg) {
+    let table = t.table()
+    let .Some(from) = table.cell_frame(e.cell) else { return }
+    let .Some(place) = table.columns().place_of(e.cell.column) else { return }
+    let b = table.body(table.zone_at(place))
+    let _ = v.open("edit", g.at(b, g.w).clip())
+    let s = g.at(layout.Rect { x: from.x - b.x, y: from.y - b.y, ..from }, b.w).row().items(.Center).pad_x(6.0).bg(g.c.background).border(2.0, g.c.primary)
+    let _ = v.open("box", move s, 0, native.Access { role: .Group, label: table.title(e.cell.column) })
+    let align: style.TextAlign = match t.def(e.cell.column).align { .Start => .Start, .Center => .Center, .End => .End }
+    let typed = v.text_input("field", native.Field { text: e.text.clone() }, style.new().grow(1.0).min_w(0.0).font_size(o.font_size).text_align(align))
+    if typed is .Some(text) { v.send(send(.Text(text))) }
+    v.close()
+    v.close()
+}
+
+/// How thick a scroll bar's track is, and the shortest its thumb gets.
+priv const GRID_BAR: f64 = 12.0
+priv const GRID_THUMB: f64 = 28.0
+
+/// A scroll bar over the edge of the rows. `other` says whether there is one along the other edge
+/// as well, which it leaves the corner to.
+priv fn grid_bar<Msg>(mut v: native.View<Msg>, t: DataTable, g: GridView, upright: bool, other: bool, send: (move DataTableEvent) -> Msg) {
+    let geometry = t.table().geometry()
+    let along = if upright { geometry.rows } else { geometry.columns }
+    let across = if upright { geometry.columns } else { geometry.rows }
+    if along.total <= along.viewport || along.viewport <= 0.0 { return }
+    let corner = if other && across.total > across.viewport { GRID_BAR } else { 0.0 }
+    let track = (along.viewport - corner).max(1.0)
+    let thumb = (track * along.viewport / along.total).max(GRID_THUMB).min(track)
+    let limit = along.total - along.viewport
+    let at = if upright { geometry.y } else { geometry.x }
+    let from = (track - thumb) * (at / limit)
+    let start = geometry.numbers + geometry.left
+    let r = if upright { layout.Rect { x: g.w - GRID_BAR, y: g.header, w: GRID_BAR, h: track } } else { layout.Rect { x: start, y: g.h - GRID_BAR, w: track, h: GRID_BAR } }
+    let key = if upright { "bar-y" } else { "bar-x" }
+    let touched = v.state(key)
+    let id = v.open(key, g.at(r, g.w), native.WANTS_POINTER | native.WANTS_HOVER | native.WANTS_ACTIVE, native.Access { hidden: true })
+    // How far from the start of the thumb it is held.
+    let held = v.number(id, -1.0)
+    match v.take(id) {
+        .Some(.Pointer(p)) => {
+            let x = if upright { p.at.y } else if g.rtl { track - p.at.x } else { p.at.x }
+            if p.phase == .Down { held = if x >= from && x < from + thumb { x - from } else { thumb / 2.0 } }
+            if held >= 0.0 && p.phase is .Down | .Move {
+                let to = if track > thumb { (x - held) / (track - thumb) * limit } else { 0.0 }
+                v.send(send(.ScrollTo(if upright { layout.Point { x: geometry.x, y: to } } else { layout.Point { x: to, y: geometry.y } })))
+            }
+            if p.phase is .Up | .Cancel { held = -1.0 }
+        }
+        _ => ()
+    }
+    v.keep(id, .Number(held))
+    let wide = if touched.hovered || held >= 0.0 { 8.0 } else { 5.0 }
+    let inner = if upright { layout.Rect { x: GRID_BAR - wide - 2.0, y: from + 2.0, w: wide, h: thumb - 4.0 } } else { layout.Rect { x: from + 2.0, y: GRID_BAR - wide - 2.0, w: thumb - 4.0, h: wide } }
+    let _ = v.add("thumb", .View, g.at(inner, r.w).rounded(wide / 2.0).bg(g.c.foreground.opacity(if held >= 0.0 { 0.5 } else if touched.hovered { 0.4 } else { 0.25 })))
+    v.close()
+}
+
+/// What shows without rows, and while rows are on their way.
+priv fn grid_states<Msg>(
+    mut v: native.View<Msg>, t: DataTable, g: GridView, o: DataTableOptions, look: (DataTablePart) -> style.Style,
+    draw: (move DataTablePart, mut native.View<Msg>) -> bool,
+) {
+    let c = g.c
+    let table = t.table()
+    if table.is_empty() {
+        let s = style.new().absolute().left(0.0).top(g.header).w(g.w).h((g.h - g.header).max(0.0)).center().gap(8.0).color(c.muted_foreground)
+        let _ = v.open("empty", (move s).with(look(.Empty)))
+        if !draw(.Empty, mut v) {
+            icon(mut v, "icon", icons.INBOX, size: 24.0)
+            v.text("text", o.empty)
+        }
+        v.close()
+    }
+    if table.options().loading {
+        // Over the rows, if there are any, which stay in use.
+        let first = table.row_count() == 0
+        let s = if first {
+            style.new().absolute().left(0.0).top(g.header).w(g.w).h((g.h - g.header).max(0.0)).center().color(c.muted_foreground)
+        } else {
+            // No wider than what is in it, so that the rows beside it can be pressed.
+            let known = v.size_of(v.id_of("loading"))
+            let own = known ?? layout.Size {}
+            let box = style.new().absolute().left(((g.w - own.w) / 2.0).max(0.0)).bottom(12.0).max_w(g.w)
+            box.look.hidden = known.is_none()
+            move box
+        }
+        let _ = v.open("loading", (move s).with(look(.Loading)), 0, native.Access { role: .Status, label: o.loading.clone() })
+        if !draw(.Loading, mut v) {
+            let _ = v.open("note", if first { style.new().row().items(.Center).gap(8.0) } else { panel(c).row().items(.Center).gap(8.0).pad_x(12.0).pad_y(6.0).font_size(13.0) })
+            v.spinner("spinner", style.new().size(16.0, 16.0))
+            v.text("text", o.loading)
+            v.close()
+        }
+        v.close()
+    }
+}
+
+/// Tells how wide the texts are that the table wants to know of, once all are measured.
+priv fn grid_probe<Msg>(mut v: native.View<Msg>, t: DataTable, o: DataTableOptions, send: (move DataTableEvent) -> Msg) {
+    if t.probe.is_empty() { return }
+    let from: style.TextStyle = v.text_style().to_owned()
+    let widths: Vec<f64> = []
+    for p in t.probe {
+        let s = style.Style { text: from.clone() }
+        if p.bold { s = (move s).weight(500) }
+        for own in o.looks { if own.key == p.key { s = (move s).with(if p.bold { own.title.clone() } else { own.cell.clone() }) } }
+        if v.width_of(p.text, s.text) is .Some(w) { widths.push(w) }
+    }
+    if widths.len() == t.probe.len() { v.send(send(.Widths { of: t.probes, widths: move widths })) }
+}

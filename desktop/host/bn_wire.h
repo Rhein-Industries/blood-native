@@ -274,7 +274,7 @@ typedef struct {
     uint32_t level;                         /* 0 if it has none */
     uint32_t position, count;               /* from 1, 0 if the tree tells */
     uint8_t ranged;                         /* the three numbers mean something */
-    double now, min, max;
+    double now, min, max;                   /* an end that is open is infinite */
     uint64_t described_by, controls, active; /* nodes, 0 for none; one may be made later in the same buffer */
 } BnAccess;
 static inline BnAccess bn_access(BnIn *in) {

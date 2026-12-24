@@ -33,8 +33,8 @@ final class TextBlock {
     /** Room as wide as the text wants. */
     private static final double ANY = 1e8;
     private static final int START = 0, CENTER = 1, END = 2, JUSTIFY = 3;
-    /** Where an ellipsis is, as the wire format numbers it. */
-    private static final TextUtils.TruncateAt[] CUTS = {TextUtils.TruncateAt.END, TextUtils.TruncateAt.START, TextUtils.TruncateAt.MIDDLE};
+    /** Where an ellipsis is, as the wire format numbers it; without one the text ends where the room does. */
+    private static final TextUtils.TruncateAt[] CUTS = {TextUtils.TruncateAt.END, TextUtils.TruncateAt.START, TextUtils.TruncateAt.MIDDLE, null};
 
     /** The text of a node with the given content. */
     static TextBlock of(byte[] content, Units units, boolean rtl) {
@@ -77,7 +77,7 @@ final class TextBlock {
         selectable = in.flag();
         wrap = in.flag();
         // Text of several lines only has it at the end.
-        cutsAt = where < CUTS.length && lines == 1 ? CUTS[where] : TextUtils.TruncateAt.END;
+        cutsAt = where < CUTS.length && (lines == 1 || where == 3) ? CUTS[where] : TextUtils.TruncateAt.END;
         SpannableStringBuilder all = new SpannableStringBuilder();
         List<Run> runs = new ArrayList<>();
         boolean fixed = false;
@@ -284,7 +284,7 @@ final class TextBlock {
 
     private Layout make(int width, int room) {
         // Without wrapping, only a single line ends in an ellipsis; others run out of the box.
-        boolean cut = wrap ? lines > 0 : lines == 1;
+        boolean cut = cutsAt != null && (wrap ? lines > 0 : lines == 1);
         int across = !wrap && !cut ? Math.max(width, natural()) : width;
         Layout.Alignment a = align == CENTER ? Layout.Alignment.ALIGN_CENTER
                 : align == END ? Layout.Alignment.ALIGN_OPPOSITE : Layout.Alignment.ALIGN_NORMAL;
@@ -315,6 +315,7 @@ final class TextBlock {
         // The box can be a fraction of a pixel narrower than the layout.
         canvas.translate(x, y);
         if (lines > 0 && l.getLineCount() > lines) canvas.clipRect(-1e5f, -1e5f, 1e5f, l.getLineTop(lines));
+        if (cutsAt == null && !wrap && lines == 1) canvas.clipRect(0, -1e5f, width, 1e5f);
         l.draw(canvas);
         canvas.restore();
     }

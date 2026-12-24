@@ -82,7 +82,8 @@ enum {
     BN_BLEND_EXCLUSION, BN_BLEND_HUE, BN_BLEND_SATURATION, BN_BLEND_COLOR, BN_BLEND_LUMINOSITY
 };
 enum { BN_ALIGN_START, BN_ALIGN_CENTER, BN_ALIGN_END, BN_ALIGN_JUSTIFY };
-enum { BN_ELLIPSIS_END, BN_ELLIPSIS_START, BN_ELLIPSIS_MIDDLE };
+/* Where text ends that is too long: with an ellipsis there, or without one. */
+enum { BN_CUT_END, BN_CUT_START, BN_CUT_MIDDLE, BN_CUT_CLIP };
 enum { BN_LINE_SOLID, BN_LINE_DASHED, BN_LINE_DOTTED, BN_LINE_NONE };
 enum { BN_FIT_CONTAIN, BN_FIT_COVER, BN_FIT_FILL, BN_FIT_NONE, BN_FIT_SCALE_DOWN };
 enum { BN_ANIMATE_COLORS = 1, BN_ANIMATE_OPACITY = 2, BN_ANIMATE_TRANSFORM = 4, BN_ANIMATE_FRAME = 8, BN_ANIMATE_SHADOW = 16 };
@@ -268,12 +269,12 @@ static inline BnTextStyle bn_text_style(BnIn *in) {
 }
 
 /* Followed by `spans` times bn_span. */
-typedef struct { uint8_t align, ellipsis; uint32_t lines; uint8_t selectable, wrap; uint32_t spans; } BnText;
+typedef struct { uint8_t align, cut; uint32_t lines; uint8_t selectable, wrap; uint32_t spans; } BnText;
 typedef struct { BnStr text, link; BnTextStyle style; } BnSpan;
 static inline BnText bn_text(BnIn *in) {
     BnText t;
     uint8_t a = bn_u8(in);
-    t.align = a & 15; t.ellipsis = a >> 4; t.lines = bn_u32(in); t.selectable = bn_u8(in); t.wrap = bn_u8(in); t.spans = bn_u32(in);
+    t.align = a & 15; t.cut = a >> 4; t.lines = bn_u32(in); t.selectable = bn_u8(in); t.wrap = bn_u8(in); t.spans = bn_u32(in);
     return t;
 }
 static inline BnSpan bn_span(BnIn *in) {

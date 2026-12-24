@@ -71,7 +71,7 @@ static void drop_link(gpointer l) { g_free(((BnLink *)l)->url); }
 /* Text of several lines only has it at the end. */
 PangoEllipsizeMode bn_ellipsis(BnText t) {
     if (t.wrap && t.lines != 1) return PANGO_ELLIPSIZE_END;
-    return t.ellipsis == BN_ELLIPSIS_START ? PANGO_ELLIPSIZE_START : t.ellipsis == BN_ELLIPSIS_MIDDLE ? PANGO_ELLIPSIZE_MIDDLE : PANGO_ELLIPSIZE_END;
+    return t.cut == BN_CUT_START ? PANGO_ELLIPSIZE_START : t.cut == BN_CUT_MIDDLE ? PANGO_ELLIPSIZE_MIDDLE : PANGO_ELLIPSIZE_END;
 }
 
 PangoLayout *bn_text_layout(PangoContext *cx, BnIn *in, BnText *head, double width, GArray **links) {

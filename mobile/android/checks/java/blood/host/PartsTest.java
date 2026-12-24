@@ -535,18 +535,33 @@ public class PartsTest {
         open("told");
         Bitmap b = s.picture();
         Stage.show(b, "cut");
-        int[] at = new int[3], left = new int[3];
+        int[] at = new int[3];
         int i = 0;
         for (NodeView n : s.all()) {
             if (n.text == null || !n.text.text.toString().startsWith("/storage")) continue;
             android.text.Layout l = n.text.fit(n.inside().width());
+            if (i == 3) {
+                // Without an ellipsis the letters go on up to the edge, and not beyond it.
+                assertEquals(0, l.getEllipsisCount(0));
+                int edge = 0, beyond = 0;
+                float[] from = s.spot(n, 0, 0);
+                for (int y = 0; y < n.getHeight(); y++) {
+                    for (int x = -30; x < 90; x++) {
+                        if (android.graphics.Color.luminance(b.getPixel((int) from[0] + n.getWidth() + x, (int) from[1] + y)) < 0.5) { if (x < 0) edge++; else beyond++; }
+                    }
+                }
+                assertTrue(edge > 0);
+                assertEquals(0, beyond);
+                i++;
+                continue;
+            }
             assertEquals(1, l.getLineCount());
             assertTrue(l.getEllipsisCount(0) > 0);
             assertTrue(l.getLineMax(0) <= n.getWidth() + 2);
             at[i] = l.getEllipsisStart(0);
-            left[i++] = n.text.text.length() - at[0] - l.getEllipsisCount(0);
+            i++;
         }
-        assertEquals(3, i);
+        assertEquals(4, i);
         assertTrue("at the end", at[0] > 5);
         assertEquals("at the start", 0, at[1]);
         assertTrue("in the middle", at[2] > 3 && at[2] < at[0]);

@@ -37,7 +37,8 @@ class Prop:
     def copied(s, own):
         """Reads the property for good. What is on the heap is cloned, as `own` may be needed again."""
         x = f"{own}.{s.path}"
-        return x if s.kind in ("f64", "u32", "i32", "bool") else f"{x}.clone()"
+        owned = s.kind == "str" or any(t in s.kind for t in ("Vec<", "Clip>", "Gradient>", "Repeat>"))
+        return f"{x}.clone()" if owned else x
 
 def props(file, struct, prefix="", skip=(), rename={}):
     out = []

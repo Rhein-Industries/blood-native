@@ -1,0 +1,615 @@
+/// The blocks of CommonMark and GitHub's Markdown: one pass over the lines of a text that keeps the
+/// quotes, lists and footnotes open around the current line. The text inside paragraphs, headings
+/// and cells is read later, when all definitions are known.
+namespace markup
+
+/// What a block of the syntax tree is.
+@derive(Copy, Eq, Show)
+enum NodeKind {
+    Document
+    Quote
+    /// `start` is an ordered list's first number.
+    List { ordered: bool, start: u32 }
+    Item
+    Footnote
+    Paragraph
+    Heading(u32)
+    /// Fenced and indented code.
+    Code
+    /// A formula between lines of `$$`.
+    Math
+    Html
+    Rule
+    Table
+    Row
+    Cell
+    Definition
+    Frontmatter
+}
+
+/// A block of the syntax tree.
+@derive(Eq)
+struct Node {
+    kind: NodeKind
+    /// Its text: the inline content still to read, the code, the HTML.
+    text: str = ""
+    /// A code fence's info string, a footnote's label, a definition's normalized one, the front
+    /// matter's fence.
+    info: str = ""
+    /// A table's columns.
+    align: Vec<Align> = []
+    /// A list with a blank line between its items or between the blocks of one.
+    spread: bool = false
+    /// Where its first line starts in the source.
+    start: u64
+    /// The node after it and all it holds.
+    next: u64 = 0
+}
+
+/// The blocks of a text, each before what it holds: the first is the document.
+struct Tree { nodes: Vec<Node> }
+
+/// How many quotes, lists and footnotes may be open at once: more are text.
+priv const MAX_OPEN: u64 = 500
+
+/// Where the reading of a line is: at the byte `at`, in the column `column`. A tab `split` between
+/// two blocks has been passed in part.
+@derive(Copy)
+priv struct Cursor { at: u64, column: u64, split: bool = false }
+
+/// A quote, a list, an item or a footnote around the current line.
+@derive(Copy)
+priv struct Open {
+    node: u64
+    kind: OpenKind
+    /// A list's marker: `-`, `+`, `*`, `.` or `)`.
+    marker: u8 = 0
+    /// The columns the lines of an item are indented by.
+    size: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum OpenKind { Quote, List, Item, Footnote }
+
+/// The block the lines are added to, the last node of the tree.
+@derive(Copy)
+priv enum Leaf {
+    None
+    Paragraph
+    Table
+    /// Fenced code or a formula: its fence, the fence's indentation.
+    Fenced(Fence, u64)
+    Indented
+    Html(HtmlEnd)
+}
+
+/// What the lines read so far have opened.
+priv struct Builder {
+    nodes: Vec<Node>
+    open: Vec<Open>
+    leaf: Leaf = .None
+    /// How many lines the fenced code has.
+    lines: u64 = 0
+    /// The last line of the paragraph: where it starts in its text and in the source, and its
+    /// indentation.
+    last_line: u64 = 0
+    last_start: u64 = 0
+    last_indent: u64 = 0
+    /// The open table.
+    table: u64 = 0
+    /// The blank lines after indented code: in it once more code follows.
+    held: str = ""
+    /// Whether the line before was blank (not only inside a quote).
+    gap: bool = false
+}
+
+/// The blocks of `source`, whose line breaks are `\n`. Its definitions go into `definitions`, its
+/// footnotes as nodes counted from `base`. `first` is whether it is the start of a document, where
+/// front matter may be.
+fn parse_blocks(source: str, options: Options, first: bool, base: u64, mut definitions: Definitions) -> Tree {
+    let b = Builder { nodes: [Node { kind: .Document, start: 0 }], open: [] }
+    // A byte order mark is no text.
+    let start: u64 = if source.starts_with("\u{feff}") { 3 } else { 0 }
+    if first && options.frontmatter && start == 0 { start = b.read_frontmatter(source) }
+    while start < source.len() {
+        let end = find_byte(source, start, '\n')
+        b.read_line(source, start, end, options, mut definitions)
+        start = end + 1
+    }
+    b.close_to(0, mut definitions)
+    b.nodes[0].next = b.nodes.len()
+    for i in 0..b.nodes.len() {
+        if b.nodes[i].kind == .Footnote {
+            let label = normalize_label(b.nodes[i].info)
+            if !definitions.notes.contains(label) { definitions.notes.insert(move label, base + i) }
+        }
+    }
+    Tree { nodes: std.mem.take(mut b.nodes) }
+}
+
+/// Reads front matter at the start of `source`: lines between two of `---` or `+++`. Returns where
+/// what follows it starts.
+priv fn Builder.read_frontmatter(mut b: Builder, source: str) -> u64 {
+    let end = find_byte(source, 0, '\n')
+    let fence = if source.starts_with("---") { "---" } else { "+++" }
+    if end == source.len() || !is_frontmatter_fence(source[0..end], fence) { return 0 }
+    let start = end + 1
+    let from = start
+    while start < source.len() {
+        let line_end = find_byte(source, start, '\n')
+        if is_frontmatter_fence(source[start..line_end], fence) {
+            let text = cut(source, from, std.num.max<u64>(start, from + 1) - 1)
+            b.nodes.push(Node { kind: .Frontmatter, text: move text, info: fence, start: 0, next: 2 })
+            return std.num.min<u64>(line_end + 1, source.len())
+        }
+        start = line_end + 1
+    }
+    0
+}
+
+priv fn is_frontmatter_fence(line: str, fence: str) -> bool { line.starts_with(fence) && is_blank_line(line[3..line.len()]) }
+
+/// The cursor after the spaces and tabs from `c` on, `end` at most.
+priv fn Cursor.after_blanks(c: Cursor, source: str, end: u64) -> Cursor {
+    let out = c
+    while out.at < end {
+        match source.byte(out.at) {
+            ' ' => out.column += 1
+            '\t' => out.column += 4 - out.column % 4
+            _ => break
+        }
+        out.at += 1
+        out.split = false
+    }
+    out
+}
+
+/// The cursor `columns` columns of spaces and tabs further, less when there are fewer.
+priv fn Cursor.skip(c: Cursor, source: str, end: u64, columns: u64) -> Cursor {
+    let out = c
+    let left = columns
+    while left > 0 && out.at < end {
+        let b = source.byte(out.at)
+        if b != ' ' && b != '\t' { break }
+        let width = if b == '\t' { 4 - out.column % 4 } else { 1 }
+        let step = std.num.min<u64>(width, left)
+        out.column += step
+        left -= step
+        out.split = step < width
+        if !out.split { out.at += 1 }
+    }
+    out
+}
+
+/// The cursor `bytes` characters that are no white space further.
+priv fn Cursor.pass(c: Cursor, bytes: u64) -> Cursor { Cursor { at: c.at + bytes, column: c.column + bytes } }
+
+/// Adds the rest of the line from `c` on to `out`.
+priv fn Cursor.push_rest(c: Cursor, source: str, end: u64, mut out: str) {
+    let at = c.at
+    if c.split {
+        for _ in 0..4 - c.column % 4 { out.push(" ") }
+        at += 1
+    }
+    if at < end { out.push(source[at..end]) }
+}
+
+/// Adds the node `node` to what is open.
+priv fn Builder.add(mut b: Builder, move node: Node) {
+    let last = b.open.len()
+    // A blank line between two blocks of an item: its list is loose.
+    if b.gap && last > 1 && b.open[last - 1].kind == .Item && b.nodes.len() > b.open[last - 1].node + 1 { b.nodes[b.open[last - 2].node].spread = true }
+    b.gap = false
+    b.nodes.push(move node)
+}
+
+/// Adds the node `node`, which holds nothing.
+priv fn Builder.add_whole(mut b: Builder, move node: Node) {
+    b.add(move node)
+    let i = b.nodes.len() - 1
+    b.nodes[i].next = i + 1
+}
+
+/// Closes the leaf and the open blocks from `depth` on.
+priv fn Builder.close_to(mut b: Builder, depth: u64, mut definitions: Definitions) {
+    b.close_leaf(mut definitions)
+    while b.open.len() > depth {
+        let node = b.open[b.open.len() - 1].node
+        b.nodes[node].next = b.nodes.len()
+        let _ = b.open.try_pop()
+    }
+}
+
+priv fn Builder.close_leaf(mut b: Builder, mut definitions: Definitions) {
+    match b.leaf {
+        .None => return
+        .Paragraph => {
+            if !b.take_definitions(mut definitions) { return }
+        }
+        .Table => {
+            b.end_table()
+            return
+        }
+        .Fenced(_, _) | .Indented | .Html(_) => {}
+    }
+    b.leaf = .None
+    b.held = ""
+    let i = b.nodes.len() - 1
+    b.nodes[i].next = i + 1
+}
+
+/// Takes the definitions the open paragraph starts with out of it and the white space around the
+/// rest. `false` when nothing is left: the paragraph is gone.
+priv fn Builder.take_definitions(mut b: Builder, mut definitions: Definitions) -> bool {
+    let i = b.nodes.len() - 1
+    let start = b.nodes[i].start
+    let text = std.mem.take(mut b.nodes[i].text)
+    let at: u64 = 0
+    while definition(text, at) is .Some((end, label, target)) {
+        if !definitions.links.contains(label) { definitions.links.insert(label.clone(), move target) }
+        if at == 0 { let _ = b.nodes.try_pop() }
+        b.nodes.push(Node { kind: .Definition, info: move label, start, next: b.nodes.len() + 1 })
+        at = end
+    }
+    let rest = trim_blanks(text, at)
+    if at > 0 {
+        if rest.is_empty() {
+            b.leaf = .None
+            return false
+        }
+        b.nodes.push(Node { kind: .Paragraph, start })
+    }
+    let last = b.nodes.len() - 1
+    b.nodes[last].text = move rest
+    true
+}
+
+/// `s` from `from` on without the spaces, tabs and line breaks around it.
+priv fn trim_blanks(s: str, from: u64) -> str {
+    let start = skip_space(s, from, s.len())
+    let end = s.len()
+    while end > start && (s.byte(end - 1) == ' ' || s.byte(end - 1) == '\t' || s.byte(end - 1) == '\n') { end -= 1 }
+    cut(s, start, end)
+}
+
+/// Reads the line from `start` to `end`.
+priv fn Builder.read_line(mut b: Builder, source: str, start: u64, end: u64, options: Options, mut definitions: Definitions) {
+    let c = Cursor { at: start, column: 0 }
+    // The open blocks the line goes on in.
+    let depth: u64 = 0
+    while depth < b.open.len() {
+        let open = b.open[depth]
+        if open.kind != .List {
+            let .Some(after) = b.continues(open, c, source, end) else { break }
+            c = after
+        }
+        depth += 1
+    }
+    // An item that ends leaves its list open until what follows it is known.
+    if depth > 0 && b.open[depth - 1].kind == .List { depth -= 1 }
+    let all = depth == b.open.len() || (b.open[depth].kind == .List && depth + 1 == b.open.len())
+
+    if all && b.continue_raw(c, source, end) { return }
+
+    // The quotes, lists and footnotes it opens.
+    let opened = false
+    while b.open.len() < MAX_OPEN {
+        let interrupts = !opened && all && b.leaf is .Paragraph
+        let .Some(after) = b.open_block(c, source, end, start, depth, opened, interrupts, mut definitions) else { break }
+        c = after
+        opened = true
+    }
+
+    let text = c.after_blanks(source, end)
+    let blank = text.at == end
+    if blank {
+        if opened { return }
+        if all && b.leaf is .Indented {
+            b.held.push("\n")
+            c.skip(source, end, 4).push_rest(source, end, mut b.held)
+        } else {
+            // A list whose item ends may go on after blank lines.
+            b.close_to(if depth < b.open.len() && b.open[depth].kind == .List { depth + 1 } else { depth }, mut definitions)
+        }
+        b.gap = b.open.is_empty() || b.open[b.open.len() - 1].kind != .Quote
+        return
+    }
+
+    let indent = text.column - c.column
+    let paragraph = !opened && b.leaf is .Paragraph
+    if indent >= 4 && !paragraph {
+        let code = c.skip(source, end, 4)
+        if !opened && all && b.leaf is .Indented {
+            let i = b.nodes.len() - 1
+            b.nodes[i].text.push(std.mem.take(mut b.held))
+            b.nodes[i].text.push("\n")
+            code.push_rest(source, end, mut b.nodes[i].text)
+            b.gap = false
+            return
+        }
+        if !opened { b.close_to(depth, mut definitions) }
+        let first = ""
+        code.push_rest(source, end, mut first)
+        b.add(Node { kind: .Code, text: move first, start })
+        b.leaf = .Indented
+        return
+    }
+    if indent < 4 && b.read_block(text, c, source, end, start, depth, opened, all, options, mut definitions) { return }
+
+    // The text of a paragraph, also of one in a block the line does not go on in.
+    if !opened && b.leaf is .Paragraph {
+        let i = b.nodes.len() - 1
+        b.nodes[i].text.push("\n")
+        b.last_line = b.nodes[i].text.len()
+        b.last_start = start
+        b.last_indent = indent
+        c.push_rest(source, end, mut b.nodes[i].text)
+        return
+    }
+    if !opened { b.close_to(depth, mut definitions) }
+    b.add(Node { kind: .Paragraph, text: cut(source, text.at, end), start })
+    b.leaf = .Paragraph
+    b.last_line = 0
+    b.last_start = start
+    b.last_indent = indent
+}
+
+/// Where the line goes on in the open block `open`, `None` when it does not.
+priv fn Builder.continues(b: Builder, open: Open, c: Cursor, source: str, end: u64) -> Option<Cursor> {
+    let text = c.after_blanks(source, end)
+    let blank = text.at == end
+    match open.kind {
+        .Quote => quote_marker(c, source, end)
+        .List => .Some(c)
+        .Item | .Footnote => {
+            // An item of which only the marker has been read ends at a blank line.
+            if blank && open.kind == .Item && b.nodes.len() == open.node + 1 { return .None }
+            if blank || text.column - c.column >= open.size { .Some(c.skip(source, end, open.size)) } else { .None }
+        }
+    }
+}
+
+/// The cursor after the marker of a quote and the space it may have, when `c` is at one.
+priv fn quote_marker(c: Cursor, source: str, end: u64) -> Option<Cursor> {
+    let text = c.after_blanks(source, end)
+    if text.at == end || text.column - c.column >= 4 || source.byte(text.at) != '>' { return .None }
+    .Some(text.pass(1).skip(source, end, 1))
+}
+
+/// Adds the line to fenced code or HTML that is open. `false` when none is.
+priv fn Builder.continue_raw(mut b: Builder, c: Cursor, source: str, end: u64) -> bool {
+    let i = b.nodes.len() - 1
+    match b.leaf {
+        .Fenced(fence, indent) => {
+            let line = ""
+            c.push_rest(source, end, mut line)
+            if fence_closes(line, fence) {
+                b.leaf = .None
+                b.nodes[i].next = i + 1
+                return true
+            }
+            // Of the last line only what is around the code has arrived.
+            if line.is_empty() && end == source.len() { return true }
+            if b.lines > 0 { b.nodes[i].text.push("\n") }
+            b.lines += 1
+            c.skip(source, end, indent).push_rest(source, end, mut b.nodes[i].text)
+            true
+        }
+        .Html(ends) => {
+            let line = ""
+            c.push_rest(source, end, mut line)
+            let last = html_block_ends(line, 0, ends)
+            if ends == .Blank && last { return false }
+            b.nodes[i].text.push("\n")
+            b.nodes[i].text.push(line)
+            if last {
+                b.leaf = .None
+                b.nodes[i].next = i + 1
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Opens the quote, the item or the footnote that starts at `c`, and returns where its content
+/// does. `depth` counts the open blocks the line goes on in; the others end unless `opened`, when
+/// they have already. An item that would interrupt a paragraph (`interrupts`) is one only with
+/// content, and the first of its list.
+priv fn Builder.open_block(mut b: Builder, c: Cursor, source: str, end: u64, start: u64, depth: u64, opened: bool, interrupts: bool, mut definitions: Definitions) -> Option<Cursor> {
+    let text = c.after_blanks(source, end)
+    let indent = text.column - c.column
+    if text.at == end || indent >= 4 { return .None }
+    if quote_marker(c, source, end) is .Some(after) {
+        if !opened { b.close_to(depth, mut definitions) }
+        b.add(Node { kind: .Quote, start })
+        b.open.push(Open { node: b.nodes.len() - 1, kind: .Quote })
+        return .Some(after)
+    }
+    if footnote_label(source, text.at, end) is .Some(after) {
+        if !opened { b.close_to(depth, mut definitions) }
+        b.add(Node { kind: .Footnote, info: cut(source, text.at + 2, after - 2), start })
+        b.open.push(Open { node: b.nodes.len() - 1, kind: .Footnote, size: 4 })
+        return .Some(text.pass(after - text.at).after_blanks(source, end))
+    }
+    let marker = list_marker(source, text.at, end)?
+    let after = text.pass(marker.len)
+    let content = after.after_blanks(source, end)
+    let blank = content.at == end
+    if interrupts && (blank || (marker.ordered && marker.start != 1)) { return .None }
+    if !blank && content.column == after.column { return .None }
+    // More than four spaces after the marker start indented code after the first one.
+    let space = content.column - after.column
+    if blank || space > 4 { space = 1 }
+    let same = !opened && depth < b.open.len() && b.open[depth].kind == .List && b.open[depth].marker == marker.mark
+    if !opened { b.close_to(if same { depth + 1 } else { depth }, mut definitions) }
+    if same {
+        if b.gap { b.nodes[b.open[depth].node].spread = true }
+        b.gap = false
+    } else {
+        b.add(Node { kind: .List { ordered: marker.ordered, start: marker.start }, start })
+        b.open.push(Open { node: b.nodes.len() - 1, kind: .List, marker: marker.mark })
+    }
+    b.nodes.push(Node { kind: .Item, start })
+    b.open.push(Open { node: b.nodes.len() - 1, kind: .Item, size: indent + marker.len + space })
+    .Some(after.skip(source, end, space))
+}
+
+/// The marker of a list item.
+@derive(Copy)
+priv struct ListMarker { mark: u8, len: u64, ordered: bool, start: u32 }
+
+/// The marker of a list item at `at`.
+priv fn list_marker(source: str, at: u64, end: u64) -> Option<ListMarker> {
+    let mark = source.byte(at)
+    if mark == '-' || mark == '*' || mark == '+' {
+        if mark != '+' && is_rule(source, at, end) { return .None }
+        return .Some(ListMarker { mark, len: 1, ordered: false, start: 1 })
+    }
+    let start: u32 = 0
+    let i = at
+    while i < end && i - at < 9 && is_ascii_digit(source.byte(i)) {
+        start = start * 10 + (source.byte(i) - '0').to_u32()
+        i += 1
+    }
+    if i == at || i == end || (source.byte(i) != '.' && source.byte(i) != ')') { return .None }
+    .Some(ListMarker { mark: source.byte(i), len: i + 1 - at, ordered: true, start })
+}
+
+/// Whether the line is a rule from `at` on: three or more `*`, `-` or `_`, spaces between at most.
+priv fn is_rule(source: str, at: u64, end: u64) -> bool {
+    let mark = source.byte(at)
+    if mark != '*' && mark != '-' && mark != '_' { return false }
+    let count: u64 = 0
+    for i in at..end {
+        let b = source.byte(i)
+        if b == mark { count += 1 } else if b != ' ' && b != '\t' { return false }
+    }
+    count >= 3
+}
+
+/// The end of a footnote's label and its colon (`[^1]:`) at `at`.
+priv fn footnote_label(source: str, at: u64, end: u64) -> Option<u64> {
+    if source.byte(at) != '[' || at + 1 >= end || source.byte(at + 1) != '^' { return .None }
+    let i = at + 2
+    while i < end {
+        match source.byte(i) {
+            ']' => return if i > at + 2 && i - at <= 1000 && i + 1 < end && source.byte(i + 1) == ':' { .Some(i + 2) } else { .None }
+            '[' | ' ' | '\t' => return .None
+            '\\' => if i + 1 < end && (source.byte(i + 1) == '[' || source.byte(i + 1) == ']' || source.byte(i + 1) == '\\') { i += 1 }
+            _ => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Reads the block other than indented code and paragraphs that starts at `text`, less than four
+/// columns after `c`. `false` when none does.
+priv fn Builder.read_block(mut b: Builder, text: Cursor, c: Cursor, source: str, end: u64, start: u64, depth: u64, opened: bool, all: bool, options: Options, mut definitions: Definitions) -> bool {
+    let at = text.at
+    let mark = source.byte(at)
+    let line = source[at..end]
+    let paragraph = !opened && b.leaf is .Paragraph
+    let node: Option<Node> = .None
+    let leaf: Leaf = .None
+    if block_fence(line, options.math) is .Some(fence) {
+        node = .Some(Node { kind: if mark == '$' { .Math } else { .Code }, info: blanks_trimmed(line, fence.len, line.len()), start })
+        leaf = .Fenced(fence, text.column - c.column)
+        b.lines = 0
+    } else if mark == '<' && html_block(line, 0, paragraph) is .Some(ends) {
+        let html = ""
+        c.push_rest(source, end, mut html)
+        node = .Some(Node { kind: .Html, text: move html, start })
+        if ends == .Blank || !html_block_ends(line, 0, ends) { leaf = .Html(ends) }
+    } else if mark == '#' && heading(line) is .Some((level, content)) {
+        node = .Some(Node { kind: .Heading(level), text: move content, start })
+    } else {
+        if paragraph && all && (mark == '=' || mark == '-') && is_blank_line(line[run_of(line, 0, mark)..line.len()]) && b.take_definitions(mut definitions) {
+            let i = b.nodes.len() - 1
+            b.nodes[i].kind = .Heading(if mark == '=' { 1 } else { 2 })
+            b.nodes[i].next = i + 1
+            b.leaf = .None
+            return true
+        }
+        if is_rule(source, at, end) { node = .Some(Node { kind: .Rule, start }) }
+    }
+    if node is .Some(_) {
+        if !opened { b.close_to(depth, mut definitions) }
+        let .Some(new) = move node else { return false }
+        if leaf is .None { b.add_whole(move new) } else { b.add(move new) }
+        b.leaf = leaf
+        return true
+    }
+    if opened || !all { return false }
+    if b.leaf is .Table {
+        b.add_row(line, start)
+        return true
+    }
+    paragraph && b.start_table(line, mut definitions)
+}
+
+/// The fence `line` opens: of code (three backticks or tildes), with `math` of a formula (`$$`).
+priv fn block_fence(line: str, math: bool) -> Option<Fence> {
+    if line.byte(0) != '$' { return fence_opens(line) }
+    let len = run_of(line, 0, '$')
+    // `$$x$$` is a formula in text.
+    if !math || len < 2 || find_byte(line, len, '$') < line.len() { return .None }
+    .Some(Fence { mark: '$', len })
+}
+
+/// The level and the text of the heading `line` is (`## text ##`).
+priv fn heading(line: str) -> Option<(u32, str)> {
+    let level = run_of(line, 0, '#')
+    if level > 6 || (level < line.len() && line.byte(level) != ' ' && line.byte(level) != '\t') { return .None }
+    let content = blanks_trimmed(line, level, line.len())
+    // The closing sequence follows a space.
+    let end = content.len()
+    while end > 0 && content.byte(end - 1) == '#' { end -= 1 }
+    if end == 0 || content.byte(end - 1) == ' ' || content.byte(end - 1) == '\t' { content = blanks_trimmed(content, 0, end) }
+    .Some((level.to_u32(), move content))
+}
+
+/// Starts a table when `line` is the row of dashes under the last line of the paragraph, which is
+/// its header.
+priv fn Builder.start_table(mut b: Builder, line: str, mut definitions: Definitions) -> bool {
+    if b.last_indent >= 4 { return false }
+    let .Some(align) = delimiter_row(line) else { return false }
+    let i = b.nodes.len() - 1
+    let text = std.mem.take(mut b.nodes[i].text)
+    let header = cut(text, b.last_line, text.len())
+    if !is_table_header(header) || table_cells(header).len() != align.len() {
+        b.nodes[i].text = move text
+        return false
+    }
+    // The lines before it are a paragraph of their own.
+    if b.last_line == 0 {
+        let _ = b.nodes.try_pop()
+        b.leaf = .None
+    } else {
+        b.nodes[i].text = cut(text, 0, b.last_line - 1)
+        b.close_leaf(mut definitions)
+    }
+    b.nodes.push(Node { kind: .Table, align: move align, start: b.last_start })
+    b.leaf = .Table
+    b.table = b.nodes.len() - 1
+    b.add_row(header, b.last_start)
+    true
+}
+
+/// Adds the row `line` to the open table, with as many cells as it has columns.
+priv fn Builder.add_row(mut b: Builder, line: str, start: u64) {
+    let columns = b.nodes[b.table].align.len()
+    b.nodes.push(Node { kind: .Row, start, next: b.nodes.len() + columns + 1 })
+    let cells = table_cells(line)
+    for i in 0..columns {
+        let text = if i < cells.len() { cells[i].clone() } else { "" }
+        b.nodes.push(Node { kind: .Cell, text: move text, start, next: b.nodes.len() + 1 })
+    }
+}
+
+/// Ends the open table.
+priv fn Builder.end_table(mut b: Builder) {
+    b.nodes[b.table].next = b.nodes.len()
+    b.leaf = .None
+}

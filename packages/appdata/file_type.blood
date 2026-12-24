@@ -1,0 +1,205 @@
+// Ported from nsh crates/nsh-core/src/file_type.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace appdata
+
+/// What an app does with the files of a kind.
+@derive(Copy, Eq, Show)
+pub enum FileRole {
+    /// It shows them.
+    Viewer
+    /// It changes and saves them.
+    Editor
+}
+
+/// As an app's settings write it.
+pub fn FileRole.name(role: FileRole) -> str { match role { .Viewer => "viewer", .Editor => "editor" } }
+
+/// One kind of file an app opens when the system hands it one.
+@derive(Eq, Show)
+pub struct FileType {
+    /// What the system calls the kind ("Video").
+    pub name: str
+    /// Without their dots, in lower case. One may hold a dot itself (`tar.gz`).
+    pub extensions: Vec<str> = []
+    /// Linux and Android find the app by these.
+    pub mime_types: Vec<str> = []
+    /// Type identifiers of Apple's systems, which iOS finds the app by.
+    pub content_types: Vec<str> = []
+    pub role: FileRole = .Viewer
+}
+
+/// Whether the file at `path` is of this kind, by its extension.
+pub fn FileType.matches(kind: FileType, path: str) -> bool { has_extension(path, kind.extensions) }
+
+/// Whether this kind is folders, which Linux calls `inode/directory` and Apple `public.folder`.
+pub fn FileType.is_folder(kind: FileType) -> bool {
+    for mime in kind.mime_types { if std.text.eq_ignore_ascii_case(mime, "inode/directory") { return true } }
+    for uti in kind.content_types { if std.text.eq_ignore_ascii_case(uti, "public.folder") { return true } }
+    false
+}
+
+/// Whether an app that opens `kinds` takes what is at `path`: a file of one of them, or a folder
+/// when one of them is folders. A desktop hands an app what it was started with, and this tells the
+/// files among it.
+pub fn opens_path(kinds: Vec<FileType>, path: str) -> bool needs { std.sys.Fs } {
+    let stat = try {
+        let found = std.sys.Fs.stat(path)?
+        // What a link leads to counts, not the link.
+        if found.kind is .Symlink { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? } else { found }
+    } catch { std.sys.IoError { .. } => return false }
+    for kind in kinds {
+        let takes = match stat.kind {
+            .Dir => kind.is_folder(),
+            .File => kind.matches(path),
+            _ => false,
+        }
+        if takes { return true }
+    }
+    false
+}
+
+/// The file types of an app's settings, and what could not be read of them.
+pub struct FileTypesRead {
+    pub types: Vec<FileType>
+    /// Each a sentence for whoever wrote the settings.
+    pub left_out: Vec<str>
+}
+
+/// Reads the `"fileTypes"` of an app's settings:
+/// `[{"name": "Video", "extensions": ["mp4"], "mimeTypes": ["video/mp4"], "role": "editor"}]`.
+/// A type it cannot take is left out, so an app opens less and never more.
+pub fn FileType.list_from_json(value: std.json.Value) -> FileTypesRead {
+    let types: Vec<FileType> = []
+    let left_out: Vec<str> = []
+    match value {
+        .List { items } => for i in 0..items.len() {
+            try { types.push(FileType.from_json(items[i])?) } catch { Refused { why } => left_out.push("fileTypes: ${why}") }
+        },
+        _ => left_out.push("fileTypes: ${value.encode()} is not a list of file types (`[{ \"name\": \"Video\", \"extensions\": [\"mp4\"] }]`)"),
+    }
+    FileTypesRead { types, left_out }
+}
+
+pub fn FileType.from_json(value: std.json.Value) -> FileType fails { Refused } {
+    let name = match value.get_view("name") {
+        .Some(.Str { value: text }) => trimmed(text),
+        _ => "",
+    }
+    if name.is_empty() { fail Refused { why: "${value.encode()} has no `name`" } }
+    let extensions: Vec<str> = []
+    for extension in texts_of(value, name, "extensions", is_extension)? { extensions.push(std.text.ascii_lower_str(extension)) }
+    let mime_types = texts_of(value, name, "mimeTypes", is_mime_type)?
+    let content_types = texts_of(value, name, "contentTypes", is_content_type)?
+    if extensions.is_empty() && content_types.is_empty() {
+        fail Refused { why: "`${name}` names no files: give `extensions` or `contentTypes`" }
+    }
+    let role: FileRole = match value.get_view("role") {
+        .None => .Viewer,
+        .Some(.Str { value: "viewer" }) => .Viewer,
+        .Some(.Str { value: "editor" }) => .Editor,
+        _ => fail Refused { why: "`${name}`: `role` is `\"viewer\"` or `\"editor\"`" },
+    }
+    FileType { name, extensions, mime_types, content_types, role }
+}
+
+/// As [[FileType.from_json]] reads it, each part only when there is something in it.
+pub fn FileType.to_json(kind: FileType) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", .Str { value: kind.name.clone() })
+    if !kind.extensions.is_empty() { out.push("extensions", json_texts(kind.extensions)) }
+    if !kind.mime_types.is_empty() { out.push("mimeTypes", json_texts(kind.mime_types)) }
+    if !kind.content_types.is_empty() { out.push("contentTypes", json_texts(kind.content_types)) }
+    if kind.role != .Viewer { out.push("role", .Str { value: kind.role.name() }) }
+    out.finish()
+}
+
+/// The texts under `key`, each once. None when there is no such key.
+priv fn texts_of(value: std.json.Value, name: str, key: str, is_valid: fn(str) -> bool) -> Vec<str> fails { Refused } {
+    let out: Vec<str> = []
+    match value.get_view(key) {
+        .Some(.List { items }) => for i in 0..items.len() {
+            // No text is not valid either.
+            let text = items[i].as_str() ?? ""
+            if !is_valid(text) { fail Refused { why: "`${name}`: ${items[i].encode()} is not valid in `${key}`" } }
+            let known = false
+            for one in out { if std.text.eq_ignore_ascii_case(one, text) { known = true } }
+            if !known { out.push(text) }
+        },
+        .Some(_) => fail Refused { why: "`${name}`: `${key}` is not a list of strings" },
+        .None => {},
+    }
+    out
+}
+
+priv fn is_extension(text: str) -> bool {
+    if text.is_empty() || text.starts_with(".") { return false }
+    let bytes: [u8] = text
+    for c in bytes { if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { return false } }
+    true
+}
+
+priv fn is_mime_type(text: str) -> bool {
+    let slash = first_of(text, 0, "/")
+    slash > 0 && slash + 1 < text.len() && !text.contains(";") && !has_space_or_control(text)
+}
+
+priv fn is_content_type(text: str) -> bool {
+    if text.is_empty() { return false }
+    let bytes: [u8] = text
+    for c in bytes { if !std.text.is_ascii_alnum(c) && c != '-' && c != '.' { return false } }
+    true
+}
+
+/// Whether `url` is of a file.
+pub fn is_file_url(url: str) -> bool { url.len() >= 5 && std.text.eq_ignore_ascii_case(url[..first_of(url, 0, ":")], "file") && url.contains(":") }
+
+/// The path a `file:` URL names, as `platform` writes it. `.None` for a file on another computer,
+/// but for a share on Windows, and for a URL that names no absolute path or no text.
+pub fn file_path(url: str, platform: Platform) -> Option<str> {
+    let parsed = try { std.url.parse(url)? } catch { std.Malformed { .. } => return .None }
+    if parsed.scheme != "file" { return .None }
+    let path = try { percent_decoded(parsed.path).to_str()? } catch { std.Malformed { .. } => return .None }
+    if path.is_empty() || path.contains("\0") { return .None }
+    if !(platform is .Windows) { return if parsed.host.is_empty() && path.starts_with("/") { .Some(path) } else { .None } }
+    let written = path.replace("/", "\\")
+    if !parsed.host.is_empty() { return .Some("\\\\${parsed.host}${written}") }
+    // `/C:/docs`: the path starts at the drive.
+    let has_drive = path.len() >= 3 && std.text.is_ascii_alpha(path.byte(1)) && path.byte(2) == ':'
+    if !has_drive || (path.len() > 3 && path.byte(3) != '/') { return .None }
+    let from_drive = written[1..].clone()
+    if from_drive.len() == 2 { .Some("${from_drive}\\") } else { .Some(from_drive) }
+}
+
+/// The `file:` URL of an absolute path of `platform`, which [[file_path]] reads back, but for steps
+/// of `.` and `..`: a URL has none, so they come back resolved. `.None` for a path that is not
+/// absolute, and for one of Windows that names a device.
+pub fn file_url(path: str, platform: Platform) -> Option<str> {
+    let written = if platform is .Windows { path.replace("\\", "/") } else { path.clone() }
+    // `\\?\C:\docs` is how Windows writes a long path, and names the same file.
+    if platform is .Windows && written.starts_with("//?/") && written.len() > 5 && written.byte(5) == ':' { written = written[4..].clone() }
+    let out = "file://"
+    let from: u64 = 0
+    if platform is .Windows {
+        if written.starts_with("//") {
+            // `\\server\share`: the server is the host.
+            let end = first_of(written, 2, "/")
+            if end == 2 || end == written.len() || written.byte(2) == '?' || written.byte(2) == '.' { return .None }
+            out.push(written[2..end])
+            from = end
+        } else {
+            if written.len() < 3 || !std.text.is_ascii_alpha(written.byte(0)) || written.byte(1) != ':' || written.byte(2) != '/' { return .None }
+            out.push("/")
+            out.push(written[..2])
+            from = 2
+        }
+    } else if !written.starts_with("/") {
+        return .None
+    }
+    let rest = written[from..].clone()
+    let first = true
+    for step in rest.split("/") {
+        if !first { out.push("/") }
+        first = false
+        std.url.encode_component(mut out, step)
+    }
+    .Some(out)
+}

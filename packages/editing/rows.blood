@@ -1,0 +1,240 @@
+// Ported from nsh crates/nsh-base/src/editor/types.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// nsh has only the trait here; the measured rows below are this package's own.
+namespace editing
+
+/// Where an offset shows: a display row, and the x in it from the text's
+/// left edge.
+@derive(Copy, Eq, Show)
+struct RowPlace {
+    row: u64 = 0,
+    x: f64 = 0.0,
+}
+
+/// How a text is laid out in display rows (a wrapped line is several rows,
+/// the lines of a fold none): what vertical moves and presses need of it.
+trait RowLayout {
+    /// How many rows there are, at least 1.
+    fn row_count(l: Self) -> u64;
+    /// Where `offset` shows. Where a line wraps, that is at the start of the
+    /// next row; inside a fold, where the fold shows.
+    fn locate(l: Self, offset: u64) -> RowPlace;
+    /// The offset of row `row` nearest to `x`, between two clusters. The end
+    /// of a row that wraps is not one of them: that offset shows at the start
+    /// of the next row, so the nearest there is the one before it.
+    fn offset_at(l: Self, row: u64, x: f64) -> u64;
+    /// The text row `row` shows, without its line break.
+    fn row_range(l: Self, row: u64) -> Span;
+    /// The row a page of `rows` rows (negative: up) moves `row` to: below 0
+    /// above the first, the row count or more past the last. A layout whose
+    /// rows differ in height moves by their height.
+    fn paged(l: Self, row: u64, rows: i64) -> i64 { row.to_i64() + rows }
+}
+
+/// Every line of a text as one row, with x counted in cells of a fixed-width
+/// font: the layout of a text that does not wrap.
+@derive(Copy)
+struct LineRows {
+    text: view Rope,
+    /// The cells between two tab stops.
+    tab: u64 = 4,
+}
+
+/// The cells `cluster` takes when it starts at cell `column`.
+priv fn cells_of(cluster: str, column: u64, tab: u64) -> u64 {
+    let stops = std.num.max(tab, 1)
+    if cluster == "\t" { stops - column % stops } else { std.text.grapheme_width(cluster) }
+}
+
+impl RowLayout for LineRows {
+    fn row_count(l: Self) -> u64 { l.text.line_count() }
+
+    fn locate(l: Self, offset: u64) -> RowPlace {
+        let at = l.text.clip(offset)
+        let row = l.text.line_of(at)
+        let before = l.text.slice(Span { start: l.text.line_start(row), end: at })
+        RowPlace { row, x: columns_of(before, l.tab).to_f64() }
+    }
+
+    fn offset_at(l: Self, row: u64, x: f64) -> u64 {
+        let line = l.text.line_text(row)
+        let column: u64 = 0
+        let at: u64 = 0
+        while at < line.len() {
+            let next = next_cluster(line, at)
+            let cluster: view str = line[at..next]
+            let width = cells_of(cluster, column, l.tab)
+            if x < column.to_f64() + width.to_f64() / 2.0 {
+                break
+            }
+            column += width
+            at = next
+        }
+        l.text.line_start(row) + at
+    }
+
+    fn row_range(l: Self, row: u64) -> Span { l.text.line_range(row) }
+}
+
+/// The cells `line` takes in a fixed-width font, with tab stops every `tab`.
+fn columns_of(line: str, tab: u64) -> u64 {
+    let column: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let next = next_cluster(line, at)
+        let cluster: view str = line[at..next]
+        column += cells_of(cluster, column, tab)
+        at = next
+    }
+    column
+}
+
+/// A border between two clusters of a row, and its x: growing along the text,
+/// or falling where it runs from right to left.
+@derive(Copy, Eq, Show)
+struct Stop {
+    at: u64,
+    x: f64,
+}
+
+/// One measured row of text.
+@derive(Eq, Show)
+struct TextRow {
+    /// The text it shows, without its line break.
+    range: Span,
+    top: f64,
+    height: f64,
+    /// Every border between its clusters, from `range.start` to `range.end`.
+    stops: Vec<Stop>,
+}
+
+/// A text measured in rows, as plain data: what a text engine tells a field
+/// about the text it drew. Offsets are bytes of the text drawn.
+@derive(Eq, Show)
+struct TextRows {
+    /// From top to bottom, at least one.
+    rows: Vec<TextRow>,
+}
+
+/// `text` laid out in cells of `cell`, wrapped after `columns` cells when
+/// given: a fixed-width font without a text engine.
+fn TextRows.grid(text: str, cell: layout.Size, columns: Option<u64>) -> TextRows {
+    let rows: Vec<TextRow> = []
+    let tab: u64 = 4
+    let start: u64 = 0
+    let at: u64 = 0
+    let column: u64 = 0
+    let stops: Vec<Stop> = [Stop { at: 0, x: 0.0 }]
+    loop {
+        let ends = at >= text.len()
+        let next = next_cluster(text, at)
+        let cluster: view str = if ends { "" } else { text[at..next] }
+        let breaks = cluster == "\n" || cluster == "\r\n"
+        let width = cells_of(cluster, column, tab)
+        let wraps = if columns is .Some(most) { column > 0 && column + width > most } else { false }
+        if ends || breaks || wraps {
+            let top = rows.len().to_f64() * cell.h
+            rows.push(TextRow { range: Span { start, end: at }, top, height: cell.h, stops: std.mem.take(mut stops) })
+            if ends {
+                break
+            }
+            column = 0
+            at = if breaks { next } else { at }
+            start = at
+            stops.push(Stop { at, x: 0.0 })
+            if breaks {
+                continue
+            }
+        }
+        column += width
+        at = next
+        stops.push(Stop { at, x: column.to_f64() * cell.w })
+    }
+    TextRows { rows: move rows }
+}
+
+/// The row at `y`: the first above them all, the last below.
+fn TextRows.row_at(t: TextRows, y: f64) -> u64 {
+    let below = t.rows.view_of().partition_point { row => row.top <= y }
+    if below > 0 { below - 1 } else { 0 }
+}
+
+/// The offset a press at `p` puts the caret at.
+fn TextRows.hit(t: TextRows, p: layout.Point) -> u64 { t.offset_at(t.row_at(p.y), p.x) }
+
+/// The box of a caret `width` wide at `offset`.
+fn TextRows.caret_rect(t: TextRows, offset: u64, width: f64) -> layout.Rect {
+    let place = t.locate(offset)
+    let row = t.rows[place.row]
+    layout.Rect { x: place.x, y: row.top, w: width, h: row.height }
+}
+
+/// The boxes to fill behind the text of `range`, one per row it touches. A
+/// line break in it shows as `break_width` more after its row's text, to the
+/// left of a row that runs from right to left.
+fn TextRows.selection_rects(t: TextRows, range: Span, break_width: f64) -> Vec<layout.Rect> {
+    let out: Vec<layout.Rect> = []
+    if range.is_empty() {
+        return out
+    }
+    for i in t.locate(range.start).row..=t.locate(range.end).row {
+        let row = t.rows[i]
+        let from = row_x(row, std.num.max(range.start, row.range.start))
+        let to = row_x(row, std.num.min(range.end, row.range.end))
+        let left = std.num.min(from, to)
+        let w = std.num.max(from, to) - left
+        if range.end > row.range.end && i + 1 < t.rows.len() && !t.wraps(i) {
+            w += break_width
+            left -= if row.runs_left() { break_width } else { 0.0 }
+        }
+        if w > 0.0 {
+            out.push(layout.Rect { x: left, y: row.top, w, h: row.height })
+        }
+    }
+    out
+}
+
+/// Whether row `i` goes on in the next one without a line break: it ends
+/// where that one starts.
+priv fn TextRows.wraps(t: TextRows, i: u64) -> bool {
+    i + 1 < t.rows.len() && t.rows[i + 1].range.start == t.rows[i].range.end
+}
+
+/// Whether the row runs from right to left.
+priv fn TextRow.runs_left(row: TextRow) -> bool {
+    let count = row.stops.len()
+    count > 1 && row.stops[count - 1].x < row.stops[0].x
+}
+
+/// The x of `offset` in `row`: of the last border at or before it.
+priv fn row_x(row: TextRow, offset: u64) -> f64 {
+    let after = row.stops.view_of().partition_point { stop => stop.at <= offset }
+    if after > 0 { row.stops[after - 1].x } else { 0.0 }
+}
+
+impl RowLayout for TextRows {
+    fn row_count(l: Self) -> u64 { l.rows.len() }
+
+    fn locate(l: Self, offset: u64) -> RowPlace {
+        let after = l.rows.view_of().partition_point { row => row.range.start <= offset }
+        let row = if after > 0 { after - 1 } else { 0 }
+        RowPlace { row, x: row_x(l.rows[row], offset) }
+    }
+
+    fn offset_at(l: Self, row: u64, x: f64) -> u64 {
+        let stops = l.rows[row].stops
+        let count = if l.wraps(row) && stops.len() > 1 { stops.len() - 1 } else { stops.len() }
+        let nearest = l.rows[row].range.start
+        let least: Option<f64> = .None
+        for i in 0..count {
+            let away = if stops[i].x > x { stops[i].x - x } else { x - stops[i].x }
+            // Halfway between two, the later one.
+            if away <= (least ?? away) {
+                nearest = stops[i].at
+                least = .Some(away)
+            }
+        }
+        nearest
+    }
+
+    fn row_range(l: Self, row: u64) -> Span { l.rows[row].range }
+}

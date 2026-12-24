@@ -1,0 +1,260 @@
+// Ported from nsh crates/{nsh-core/src/core/focus,nsh-testing/src/headless/keyboard}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Where the keyboard focus goes as a dialog opens, while Tab moves in it, and as it closes.
+namespace surfaces
+
+@derive(Copy, Eq, Show) pub enum Role {
+    View
+    /// A field to type in.
+    Input
+    /// A run of text inside a text. It has no view of its own to focus.
+    Span
+    Dialog
+    /// A popup. It is a layer of its own, but its stops count where the app put it.
+    Popup
+}
+
+/// A view as the focus sees it. A tree is a list of these in reading order, each view right before
+/// what is in it.
+@derive(Copy) pub struct Node {
+    pub id: u64
+    /// How deep it is in the tree.
+    pub depth: u64 = 0
+    pub role: Role = .View
+    /// The app's word on whether it takes the focus. Without one, inputs and views that take presses
+    /// do.
+    pub focusable: Option<bool> = .None
+    pub takes_press: bool = false
+    /// Neither it nor anything in it takes the focus. This does not reach into a dialog in it.
+    pub disabled: bool = false
+    /// It is not displayed, nor is anything in it.
+    pub hidden: bool = false
+    /// An input that focuses itself as it shows.
+    pub auto_focus: bool = false
+    /// The dialog (or the root view) a popup shows in. None: it is not shown.
+    pub host: Option<u64> = .None
+}
+
+/// What there is to focus in a dialog.
+@derive(Copy, Eq, Show) pub enum First {
+    Nothing
+    /// An input takes the focus by itself.
+    Itself
+    At(u64)
+}
+
+priv fn Node.is_stop(n: Node) -> bool {
+    match n.role {
+        .Span => false
+        .Input => n.focusable ?? true
+        .View | .Dialog | .Popup => n.focusable ?? n.takes_press
+    }
+}
+
+priv fn place_of(tree: Vec<Node>, id: u64) -> Option<u64> {
+    for i in 0..tree.len() { if tree[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Where the part of the tree under the `i`th view ends.
+priv fn end_of(tree: Vec<Node>, i: u64) -> u64 {
+    let j = i + 1
+    while j < tree.len() && tree[j].depth > tree[i].depth { j += 1 }
+    j
+}
+
+/// The place of the view around the `i`th one.
+priv fn parent_of(tree: Vec<Node>, i: u64) -> Option<u64> {
+    let j = i
+    while j > 0 {
+        j -= 1
+        if tree[j].depth < tree[i].depth { return .Some(j) }
+    }
+    .None
+}
+
+/// Whether the `i`th view cannot take the focus, itself or for a view around it up to its dialog.
+priv fn is_disabled(tree: Vec<Node>, i: u64) -> bool {
+    let at = i
+    while !tree[at].disabled {
+        if tree[at].role == .Dialog { return false }
+        let .Some(up) = parent_of(tree, at) else { return false }
+        at = up
+    }
+    true
+}
+
+/// Whether view `id` is `outer` or in it.
+pub fn is_inside(tree: Vec<Node>, id: u64, outer: u64) -> bool {
+    if place_of(tree, id) is .Some(i) && place_of(tree, outer) is .Some(o) { return i >= o && i < end_of(tree, o) }
+    false
+}
+
+/// The first view in dialog `dialog` that the keyboard focus can go to. Views in another dialog, in a
+/// popup shown elsewhere or in something hidden or disabled do not count.
+pub fn first_control(tree: Vec<Node>, dialog: u64) -> First {
+    let .Some(top) = place_of(tree, dialog) else { return .Nothing }
+    if !is_displayed(tree, dialog) { return .Nothing }
+    let found: First = .Nothing
+    // Everything before this place is in a disabled view.
+    let off = if tree[top].disabled { end_of(tree, top) } else { 0 }
+    let i = top + 1
+    let end = end_of(tree, top)
+    while i < end {
+        let n = tree[i]
+        if n.hidden || n.role == .Dialog || n.role == .Popup && n.host != .Some(dialog) {
+            i = end_of(tree, i)
+            continue
+        }
+        if n.disabled && i >= off { off = end_of(tree, i) }
+        if i >= off && n.is_stop() {
+            if n.role == .Input && n.auto_focus { return .Itself }
+            if found == .Nothing { found = .At(n.id) }
+        }
+        i += 1
+    }
+    found
+}
+
+/// The stops of Tab in the scope that starts at place `top`, in order. `here` counts even if it is no
+/// stop. Nothing in `skip` does.
+priv fn stops(tree: Vec<Node>, top: u64, here: Option<u64>, skip: Option<u64>) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let off: u64 = 0
+    let i = top
+    let end = end_of(tree, top)
+    while i < end {
+        let n = tree[i]
+        let elsewhere = i != top && n.role == .Dialog || n.role == .Popup && n.host.is_none()
+        if elsewhere || n.hidden || skip == .Some(n.id) {
+            i = end_of(tree, i)
+            continue
+        }
+        if n.disabled && i >= off { off = end_of(tree, i) }
+        if here == .Some(n.id) || i >= off && n.is_stop() { found.push(n.id) }
+        i += 1
+    }
+    found
+}
+
+/// The place of the dialog around view `id`, or of the root of the tree.
+priv fn scope_of(tree: Vec<Node>, i: u64) -> u64 {
+    let at = i
+    while tree[at].role != .Dialog {
+        let .Some(up) = parent_of(tree, at) else { return at }
+        at = up
+    }
+    at
+}
+
+/// Where Tab goes from view `from`, or Shift+Tab when not `forward`. It stays in the dialog that view
+/// is in and goes round at its ends. Nothing in `skip` counts, for a popup that is closing. None
+/// when there is nowhere else to go.
+pub fn tab_neighbor(tree: Vec<Node>, from: u64, forward: bool, skip: Option<u64>) -> Option<u64> {
+    let .Some(i) = place_of(tree, from) else { return .None }
+    let all = stops(tree, scope_of(tree, i), .Some(from), skip)
+    let n = all.len()
+    if n < 2 { return .None }
+    for at in 0..n { if all[at] == from { return .Some(all[(at + if forward { 1 } else { n - 1 }) % n]) } }
+    .None
+}
+
+/// Where the focus should go.
+@derive(Copy, Eq, Show) pub enum FocusMove {
+    /// Nowhere.
+    Stay
+    To(u64)
+    /// Off the view that has it.
+    Off
+}
+
+/// Keeps the keyboard focus in a dialog or a sheet while it shows, and gives it back.
+@derive(Copy) pub struct FocusTrap {
+    pub dialog: u64
+    /// What had the focus as the dialog opened.
+    priv before: Option<u64>
+    /// What had it at the last draw.
+    priv was: Option<u64>
+    /// How many more draws it waits for something to focus. None: it is done.
+    priv waits: Option<u64>
+    /// The dialog has yet to be drawn, and the focus is still where it was.
+    priv leaves: bool
+}
+
+/// How many draws after its first a dialog may take to fill in its content.
+priv const CONTENT_DRAWS: u64 = 2
+
+/// For a dialog that opens while `focused` has the focus. With `gives_focus`, its first control gets
+/// it. Without, nothing in it has the focus until the user goes in with Tab. On a phone a dialog moves
+/// no focus as it opens, since a field would bring up the keyboard.
+pub fn focus_trap(dialog: u64, focused: Option<u64>, gives_focus: bool, device: Device = .Desktop) -> FocusTrap {
+    let moves = device == .Desktop
+    FocusTrap { dialog, before: focused, was: focused, waits: if gives_focus && moves { .Some(CONTENT_DRAWS) } else { .None }, leaves: moves }
+}
+
+/// Call this after each draw, with the focus as the app left it. Answers where the dialog moves it:
+/// once to its first control, and only if nothing in the dialog has it, takes it by itself, or got it
+/// from the app. Without such a control it takes the focus off what is under it at first, so that
+/// the Return that opened it, pressed again, does not open it twice.
+pub fn FocusTrap.drawn(mut t: FocusTrap, tree: Vec<Node>, focused: Option<u64>) -> FocusMove {
+    let leaves = t.leaves
+    let waits = t.waits
+    // The user went elsewhere while its content was still to come.
+    let strayed = !leaves && focused.is_some() && focused != t.was
+    t.leaves = false
+    t.was = focused
+    t.waits = .None
+    if strayed || focused is .Some(f) && is_inside(tree, f, t.dialog) { return .Stay }
+    if waits is .Some(left) {
+        match first_control(tree, t.dialog) {
+            .At(id) => return .To(id)
+            .Itself => return .Stay
+            .Nothing => if left > 0 { t.waits = .Some(left - 1) }
+        }
+    }
+    if leaves && focused.is_some() { .Off } else { .Stay }
+}
+
+/// Where Tab goes while the dialog shows. From outside it goes to its first stop, or its last.
+pub fn FocusTrap.tab(t: FocusTrap, tree: Vec<Node>, focused: Option<u64>, forward: bool) -> FocusMove {
+    if focused is .Some(f) && is_inside(tree, f, t.dialog) {
+        return if tab_neighbor(tree, f, forward, .None) is .Some(to) { .To(to) } else { .Stay }
+    }
+    let .Some(top) = place_of(tree, t.dialog) else { return .Stay }
+    let all = stops(tree, top, .None, .None)
+    if all.len() == 0 { return .Stay }
+    .To(all[if forward { 0 } else { all.len() - 1 }])
+}
+
+/// Where the focus goes as the dialog closes: back to what had it, if that is still there and can
+/// take it. Another control that has taken it meanwhile keeps it. `over` is the dialog now in front
+/// (see `Layers.top_modal`): nothing under that gets the focus.
+pub fn FocusTrap.closed(t: FocusTrap, tree: Vec<Node>, focused: Option<u64>, over: Option<u64> = .None) -> FocusMove {
+    let lost = false
+    if focused is .Some(f) {
+        lost = place_of(tree, f).is_none() || is_inside(tree, f, t.dialog)
+        if !lost { return .Stay }
+    }
+    if t.before is .Some(b) && place_of(tree, b) is .Some(i) && is_displayed(tree, b) && !is_inside(tree, b, t.dialog) {
+        let top = over ?? t.dialog
+        let reached = top == t.dialog || is_inside(tree, b, top)
+        if reached && !is_disabled(tree, i) && (tree[i].role == .Input || tree[i].is_stop()) { return .To(b) }
+    }
+    if lost { .Off } else { .Stay }
+}
+
+/// The dialog of `gone`, which this one opened over, closes first. What this one would give the focus
+/// back to goes with it, so that it gives it back to where `gone` would have. `tree` still has both.
+pub fn FocusTrap.outlive(mut t: FocusTrap, gone: FocusTrap, tree: Vec<Node>) {
+    if t.before is .Some(b) && is_inside(tree, b, gone.dialog) { t.before = gone.before }
+}
+
+/// Whether nothing around the view hides it.
+priv fn is_displayed(tree: Vec<Node>, id: u64) -> bool {
+    let at = place_of(tree, id)
+    if at.is_none() { return false }
+    while at is .Some(i) {
+        if tree[i].hidden || tree[i].role == .Popup && tree[i].host.is_none() { return false }
+        at = parent_of(tree, i)
+    }
+    true
+}

@@ -1,0 +1,152 @@
+// Ported from nsh crates/nsh-core/src/text_edit.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace editing
+
+priv fn span(start: u64, end: u64) -> Span { Span { start, end } }
+
+test "UTF-16 offsets" {
+    let s = "a😀b"
+    assert utf16_len(s) == 4
+    assert byte_to_utf16(s, 0) == 0
+    assert byte_to_utf16(s, 1) == 1
+    assert byte_to_utf16(s, 5) == 3
+    assert byte_to_utf16(s, 6) == 4
+    assert utf16_to_byte(s, 0) == 0
+    assert utf16_to_byte(s, 1) == 1
+    // Inside the pair: past it.
+    assert utf16_to_byte(s, 2) == 5
+    assert utf16_to_byte(s, 3) == 5
+    assert utf16_to_byte(s, 4) == 6
+    assert utf16_to_byte(s, 99) == 6
+    assert char_to_byte(s, 2) == 5
+    assert char_to_byte(s, 9) == 6
+}
+
+test "a length limit clips by chars, not UTF-16 units" {
+    assert clip_chars("hello", 3) == "hel"
+    assert clip_chars("hello", 9) == "hello"
+    assert clip_chars("hello", 0) == ""
+    assert clip_chars("中文", 1) == "中"
+    assert char_len("a😀𠀀") == 3
+    assert clip_chars("a😀", 2) == "a😀"
+    assert clip_chars("a😀b", 2) == "a😀"
+    assert clip_chars("😀😀😀", 2) == "😀😀"
+    assert clip_chars("𠀀𠀁", 1) == "𠀀"
+}
+
+test "a length limit never cuts a user-perceived char" {
+    let decomposed = "cafe\u{301}"
+    assert char_len(decomposed) == 5
+    assert clip_chars(decomposed, 5) == decomposed
+    assert clip_chars(decomposed, 4) == "caf"
+    assert clip_chars("ok👍🏽", 3) == "ok"
+    assert clip_chars("ok👍🏽", 4) == "ok👍🏽"
+    let family = "👨\u{200D}👩\u{200D}👧"
+    assert char_len(family) == 5
+    assert clip_chars("a${family}b", 5) == "a"
+    assert clip_chars("a${family}b", 6) == "a$family"
+    assert clip_chars("🇯🇵🇫🇷", 3) == "🇯🇵"
+}
+
+test "clusters" {
+    let s = "e\u{301}x"
+    assert next_cluster(s, 0) == 3
+    assert prev_cluster(s, 3) == 0
+    let kana = "ｶﾞ"
+    assert next_cluster(kana, 0) == kana.len()
+    assert prev_cluster(kana, kana.len()) == 0
+    let line = "a\nﾞ"
+    assert next_cluster(line, 1) == 2
+    assert prev_cluster(line, line.len()) == 2
+    let family = "a👨\u{200D}👩\u{200D}👧b"
+    let end = family.len() - 1
+    assert next_cluster(family, 1) == end
+    assert prev_cluster(family, end) == 1
+    let flags = "🇨🇳🇯🇵"
+    assert next_cluster(flags, 0) == 8
+    assert prev_cluster(flags, 16) == 8
+    assert next_cluster("", 0) == 0 && prev_cluster("x", 0) == 0
+}
+
+test "words" {
+    let s = "hello, world  foo"
+    assert word_right(s, 0) == 5
+    assert word_right(s, 5) == 7
+    assert word_right(s, 7) == 14
+    assert word_right(s, 14) == s.len()
+    assert word_left(s, s.len()) == 14
+    assert word_left(s, 14) == 7
+    assert word_left(s, 7) == 5
+    assert word_left(s, 5) == 0
+    assert word_at(s, 8) == span(7, 12)
+    assert word_at(s, 12) == span(12, 14)
+    assert word_at(s, s.len()) == span(14, s.len())
+    // A run of ideographs is one word; Latin next to it is another.
+    let cjk = "你好world"
+    assert word_at(cjk, 0) == span(0, 6)
+    assert word_right(cjk, 0) == 6
+    assert word_at("don't stop", 1) == span(0, 5)
+    // A word ends at its line's end; from spaces the walk goes on past it.
+    assert word_right("ab  \ncd", 0) == 4
+    assert word_right("ab  \ncd", 2) == 5
+}
+
+test "a double click after a trailing line break stays on the empty line" {
+    let s = "abc\n"
+    assert word_at(s, s.len()) == Span.at(4)
+    assert line_at(s, s.len()) == Span.at(4)
+    assert word_at(s, 3) == Span.at(3)
+    assert word_at("\n", 1) == Span.at(1)
+    assert word_at("", 0) == Span.at(0)
+}
+
+test "word boundaries stay between clusters" {
+    let skin = "a 👍🏽"
+    assert word_left(skin, skin.len()) == 2
+    assert word_right(skin, 2) == skin.len()
+    assert word_at(skin, 3) == span(2, skin.len())
+    let heart = "❤\u{FE0F} x"
+    assert word_right(heart, 0) == 7
+    assert word_left(heart, 6) == 0
+    assert word_at(heart, 0) == span(0, 6)
+    let accent = "cafe\u{301} au"
+    assert word_right(accent, 0) == 7
+    assert word_at(accent, 3) == span(0, 6)
+}
+
+test "a triple-clicked line leaves its CRLF out" {
+    let crlf = "first\r\nsecond\r\nthird"
+    assert line_at(crlf, 2) == span(0, 5)
+    // On the `\r` itself: still its line, without the line break.
+    assert line_at(crlf, 5) == span(0, 5)
+    assert line_at(crlf, 9) == span(7, 13)
+    assert line_at(crlf, 16) == span(15, 20)
+    // A lone `\r` is not a line break and stays in its line.
+    let lone = "a\rb\nc\r"
+    assert line_at(lone, 0) == span(0, 3)
+    assert line_at(lone, 5) == span(4, 6)
+    assert line_at("ab\ncd\nef", 4) == span(3, 5)
+}
+
+test "pasted text" {
+    assert pasted("a\r\nb\r\n", true) == "a\nb\n"
+    assert pasted("a\r\nb\r\n", false) == "a b"
+    assert pasted("a\rb", true) == "a\nb"
+    assert key_name("\n") == "Enter"
+    assert key_name("x") == "x"
+}
+
+test "chars a field does not take are left out" {
+    assert filtered("a\u{7}b\u{7F}\u{85}c\n\td", .Any, true) == "abc\n\td"
+    assert filtered("a\nb\tc", .Any, false) == "abc"
+    assert filtered("12 34é5", .Digits, false) == "12345"
+    assert filtered("-1.5e3", .Decimal, false) == "-1.53"
+    assert filtered("bad é cab", .Only("abcé"), false) == "baécab"
+    assert filtered("a/b\\c", .Except("/\\"), false) == "abc"
+}
+
+test "every mark stays with what it is on" {
+    assert extends(0x301) && extends(0x200D) && extends(0xFE0F) && extends(0x1F3FD) && extends(0xFF9E)
+    // Marks nsh's own list does not have: Devanagari's vowel sign and Hebrew points past U+05BD.
+    assert extends(0x93F) && extends(0x5BF)
+    assert !extends('a') && !extends(0x4E00) && !extends(0x1F600) && !extends('\n')
+}

@@ -86,7 +86,12 @@ static BOOL in_own_loop(void) {
 @end
 @implementation BNTurn
 static BOOL asked;
-+ (void)now { asked = NO; if (!bn_applying) bn_turn(); }
++ (void)now {
+    asked = NO;
+    if (bn_applying) return;
+    bn_turn();
+    if (bn_ending()) bn_leave_loops();
+}
 /* Waits for such a loop, if there is one, so that it never comes in the middle of something. */
 + (void)ask {
     if (asked) return;
@@ -99,6 +104,9 @@ static BOOL asked;
 static void interrupt(void) {
     if (!waiting) return;
     waiting = NO;
+    bn_wake_appkit();
+}
+void bn_wake_appkit(void) {
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSMakePoint(0, 0) modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
 }
 
@@ -300,6 +308,7 @@ void bn_push_env(void) {
     if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast) flags |= BN_ENV_CONTRAST;
     if (bn_is_rtl()) flags |= BN_ENV_RTL;
     if (bn_window.isKeyWindow) flags |= BN_ENV_ACTIVE;
+    if (bn_window.isMiniaturized) flags |= BN_ENV_MINIMIZED;
     if (bn_window.styleMask & NSWindowStyleMaskFullScreen) flags |= BN_ENV_FULLSCREEN;
     else if (bn_window.isZoomed) flags |= BN_ENV_MAXIMIZED;
     BnEvent now = {.kind = BN_EV_ENV, .a = s.width, .b = s.height, .c = bn_scale(), .d = fonts, .mods = flags, .code = BN_OS_MACOS};
@@ -315,97 +324,25 @@ void bn_sized(void) {
     if (bn_window.inLiveResize) [BNTurn now];
 }
 
-static void push_language(void) {
-    NSString *language = NSLocale.preferredLanguages.firstObject;
-    if (language) bn_push((BnEvent){.kind = BN_EV_LOCALE, .text = language});
-}
-
 /* The system's colors, or the size of a pixel, are not what they were. */
 void bn_surroundings_changed(void) {
     for (BNView *v in views.allValues) bn_view_change(v, YES);
     bn_push_env();
+    bn_tell_look();
 }
 
-@interface BNApp : NSObject <NSApplicationDelegate>
-@end
-@implementation BNApp
-/* The app ends when it has closed its window, not in the middle of a call. */
-- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
-    (void)a;
-    if (!bn_window) return NSTerminateNow;
-    bn_push((BnEvent){.kind = BN_EV_CLOSE, .code = BN_CLOSE_QUIT});
-    return NSTerminateCancel;
-}
-- (void)displayOptionsChanged:(NSNotification *)n { (void)n; bn_surroundings_changed(); }
-- (void)languageChanged:(NSNotification *)n { (void)n; push_language(); }
-/* AppKit's text views do not say so when they undo something. */
-- (void)undone:(NSNotification *)n {
-    (void)n;
-    BNView *v = bn_owner(bn_window.firstResponder);
-    if (v && v->edit) bn_edited(v);
-}
-- (void)fontsChanged:(NSNotification *)n {
-    (void)n;
+void bn_fonts_changed(void) {
     fonts++;
     bn_forget_fonts();
     for (BNView *v in views.allValues) if (v->text) bn_view_set_content(v, v->content);
     bn_push_env();
 }
-#ifdef GNUSTEP
-- (void)application:(NSApplication *)a openFiles:(NSArray *)files { (void)a, (void)files; /* the program's own arguments */ }
-#else
-- (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)a { (void)a; return YES; }
-#endif
-@end
+
 
 /* ---- window ---- */
 
-#ifndef GNUSTEP
-/* When the system runs short of memory, what can be made again goes. */
-static void drop_when_short(void) {
-    static dispatch_source_t shortage;
-    shortage = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_main_queue());
-    dispatch_source_set_event_handler(shortage, ^{ bn_forget_images(); bn_forget_fonts(); });
-    dispatch_resume(shortage);
-}
-#endif
-
-static NSMenu *submenu(NSMenu *bar, NSString *title) {
-    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:NULL keyEquivalent:@""];
-    NSMenu *m = [[NSMenu alloc] initWithTitle:title];
-    item.submenu = m;
-    [bar addItem:item];
-    return m;
-}
-
-/* An app needs a menu for Quit and for the editing keys in text fields. */
-static void make_menu(NSString *title) {
-    NSMenu *bar = [[NSMenu alloc] initWithTitle:@""];
-    NSMenu *m = submenu(bar, title);
-    [m addItemWithTitle:[@"Hide " stringByAppendingString:title] action:@selector(hide:) keyEquivalent:@"h"];
-    NSMenuItem *others = (NSMenuItem *)[m addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"];
-    others.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
-    [m addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
-    [m addItem:[NSMenuItem separatorItem]];
-    [m addItemWithTitle:[@"Quit " stringByAppendingString:title] action:@selector(terminate:) keyEquivalent:@"q"];
-    m = submenu(bar, @"Edit");
-    [m addItemWithTitle:@"Undo" action:NSSelectorFromString(@"undo:") keyEquivalent:@"z"];
-    [m addItemWithTitle:@"Redo" action:NSSelectorFromString(@"redo:") keyEquivalent:@"Z"];
-    [m addItem:[NSMenuItem separatorItem]];
-    [m addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
-    [m addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
-    [m addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
-    [m addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
-    m = submenu(bar, @"Window");
-    [m addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
-    [m addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
-    NSApp.mainMenu = bar;
-    NSApp.windowsMenu = m;
-}
-
 uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double height) {
     @autoreleasepool {
-        static BNApp *app;
         if (bn_window) return 0;
 #ifdef GNUSTEP
         @try { [NSApplication sharedApplication]; } @catch (NSException *e) { return 0; }
@@ -420,23 +357,7 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
         if (NSScreen.screens.count == 0) return 0;
         bn_now();
         NSString *name = bn_string((BnStr){(const char *)title, (uint32_t)title_len});
-        if (!app) {
-            app = [BNApp new];
-            /* Arguments are the program's own, not files to open. */
-            [NSUserDefaults.standardUserDefaults registerDefaults:@{@"NSTreatUnknownArgumentsAsOpen": @"NO"}];
-            NSApp.delegate = app;
-            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-            for (NSString *name in @[NSUndoManagerDidUndoChangeNotification, NSUndoManagerDidRedoChangeNotification]) [NSNotificationCenter.defaultCenter addObserver:app selector:@selector(undone:) name:name object:nil];
-            [NSWorkspace.sharedWorkspace.notificationCenter addObserver:app selector:@selector(displayOptionsChanged:) name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
-#ifndef GNUSTEP
-            [NSNotificationCenter.defaultCenter addObserver:app selector:@selector(fontsChanged:) name:NSFontSetChangedNotification object:nil];
-            drop_when_short();
-#endif
-            [NSNotificationCenter.defaultCenter addObserver:app selector:@selector(displayOptionsChanged:) name:NSSystemColorsDidChangeNotification object:nil];
-            [NSNotificationCenter.defaultCenter addObserver:app selector:@selector(languageChanged:) name:NSCurrentLocaleDidChangeNotification object:nil];
-            make_menu(name);
-            [NSApp finishLaunching];
-        }
+        bn_app_begin(name);
         views = [NSMutableDictionary dictionary];
         shown = NO;
         beat = [BNClock new];
@@ -451,9 +372,9 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
 #endif
         BNStage *stage = [[BNStage alloc] initWithFrame:r];
         bn_window = w;
-        /* Before the first size, with which the app lays out its first page. */
-        push_language();
         bn_stage = stage;
+        /* Before the first size, with which the app lays out its first page. */
+        bn_tell_surroundings();
         w.contentView = stage;
 #ifdef GNUSTEP
         [stage registerForDraggedTypes:@[NSFilenamesPboardType, NSPasteboardTypeString]];
@@ -478,6 +399,7 @@ void bn_close(void) {
         frame_wanted = NO;
         [moving removeAllObjects];
         NSWindow *w = bn_window;
+        bn_app_end();
         bn_window = nil;
         bn_stage = nil;
         views = nil;
@@ -657,18 +579,6 @@ static BOOL apply(BnIn *all) {
         case BN_OP_COPY: { BnStr t = bn_str(in); if (!in->bad) bn_copy(bn_string(t)); break; }
         case BN_OP_OPEN_URL: { BnStr t = bn_str(in); if (!in->bad) open_url(bn_string(t)); break; }
         case BN_OP_RESIZE: { float w = bn_f32(in), h = bn_f32(in); if (!in->bad && w >= 1 && h >= 1) [bn_window setContentSize:NSMakeSize(MIN(w, 30000), MIN(h, 30000))]; break; }
-        case BN_OP_MINIMIZE: [bn_window miniaturize:nil]; break;
-        case BN_OP_MAXIMIZE: [bn_window zoom:nil]; break; /* also back */
-        case BN_OP_FULLSCREEN: {
-            BOOL on = bn_u8(in) != 0;
-            if (in->bad) break;
-#ifndef GNUSTEP
-            if (on != ((bn_window.styleMask & NSWindowStyleMaskFullScreen) != 0)) [bn_window toggleFullScreen:nil];
-#else
-            (void)on;
-#endif
-            break;
-        }
         case BN_OP_PASTE: if (v && !in->bad) paste_into(v); break;
         case BN_OP_TYPE_AT: {
             NSRect r;
@@ -676,13 +586,23 @@ static BOOL apply(BnIn *all) {
             if (v && !in->bad) bn_type_at(v, r);
             break;
         }
-        default: break; /* from a later version of the core */
+        /* What this does not know is from a later version of the core. */
+        default: bn_app_command(op, in); break;
         }
         all->bad |= part.bad;
     }
     bn_view_flush();
     return NO;
 }
+
+static NSMutableArray<void (^)(void)> *after;
+
+void bn_after_changes(void (^what)(void)) {
+    if (!after) after = [NSMutableArray array];
+    [after addObject:what];
+}
+
+BOOL bn_is_shown(void) { return shown; }
 
 uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     @autoreleasepool {
@@ -695,12 +615,14 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
         if (whole && !shown) {
             shown = YES;
             NSResponder *focus = bn_window.firstResponder;
-            [NSApp activateIgnoringOtherApps:YES];
-            [bn_window makeKeyAndOrderFront:nil];
+            if (!bn_starts_hidden()) bn_show_window(YES);
             /* AppKit gives the focus to the first field by itself. */
             if (bn_window.firstResponder != focus && bn_owner(bn_window.firstResponder) != bn_owner(focus)) [bn_window makeFirstResponder:focus == bn_window ? nil : focus];
         }
         bn_applying = NO;
+        NSArray<void (^)(void)> *then = after;
+        after = nil;
+        for (void (^what)(void) in then) what();
         bn_focus_changed();
         bn_read_out(since);
         bn_hover_again();

@@ -134,6 +134,62 @@ static void on_files(GObject *from, GAsyncResult *result, gpointer data) {
     tell(o);
 }
 
+/* --- Data of any kind --- */
+
+typedef struct {
+    char *tag, *kind;
+} Wanted;
+
+static void tell_data(const char *tag, const char *kind, const void *bytes, gsize len, gboolean found) {
+    Out *o = event(BN_TELL_DATA, tag);
+    out_text(o, kind);
+    out_u8(o, found);
+    if (found) out_bytes(o, bytes, len);
+    tell(o);
+}
+
+static void free_wanted(Wanted *w) {
+    g_free(w->tag);
+    g_free(w->kind);
+    g_free(w);
+}
+
+static void on_data_read(GObject *memory, GAsyncResult *result, gpointer data) {
+    Wanted *w = data;
+    GError *error = NULL;
+    GMemoryOutputStream *stream = G_MEMORY_OUTPUT_STREAM(memory);
+    if (g_output_stream_splice_finish(G_OUTPUT_STREAM(memory), result, &error) < 0) failed_with(w->tag, error);
+    else tell_data(w->tag, w->kind, g_memory_output_stream_get_data(stream), g_memory_output_stream_get_data_size(stream), TRUE);
+    free_wanted(w);
+}
+
+static void on_data(GObject *from, GAsyncResult *result, gpointer data) {
+    Wanted *w = data;
+    GError *error = NULL;
+    g_autoptr(GInputStream) stream = gdk_clipboard_read_finish(GDK_CLIPBOARD(from), result, NULL, &error);
+    if (!stream) {
+        failed_with(w->tag, error);
+        free_wanted(w);
+        return;
+    }
+    g_autoptr(GOutputStream) memory = g_memory_output_stream_new_resizable();
+    g_output_stream_splice_async(memory, stream, G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE | G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET,
+                                 G_PRIORITY_DEFAULT, NULL, on_data_read, w);
+}
+
+static void paste_data(const char *tag, In *in) {
+    g_autofree char *kind = in_text(in);
+    if (!gdk_content_formats_contain_mime_type(gdk_clipboard_get_formats(clipboard()), kind)) {
+        tell_data(tag, kind, NULL, 0, FALSE);
+        return;
+    }
+    Wanted *w = g_new0(Wanted, 1);
+    w->tag = g_strdup(tag);
+    w->kind = g_steal_pointer(&kind);
+    const char *types[] = {w->kind, NULL};
+    gdk_clipboard_read_async(clipboard(), types, G_PRIORITY_DEFAULT, NULL, on_data, w);
+}
+
 /* --- Writing --- */
 
 static void put(const char *tag, GdkContentProvider *what) {
@@ -162,6 +218,17 @@ static void copy_image(const char *tag, In *in) {
     else failed_with(tag, error);
 }
 
+static void copy_data(const char *tag, In *in) {
+    uint32_t count = in_u32(in);
+    g_autoptr(GPtrArray) all = g_ptr_array_new();
+    for (; count > 0 && in->at < in->end; count--) {
+        g_autofree char *kind = in_text(in);
+        g_autoptr(GBytes) bytes = in_bytes(in);
+        g_ptr_array_add(all, gdk_content_provider_new_for_bytes(kind, bytes));
+    }
+    put(tag, gdk_content_provider_new_union((GdkContentProvider **)all->pdata, all->len));
+}
+
 static void copy_files(const char *tag, In *in) {
     g_auto(GStrv) paths = in_texts(in);
     if (!paths[0]) {
@@ -186,6 +253,8 @@ void clipboard_ask(uint8_t kind, const char *tag, In *in) {
     case BN_ASK_COPY: copy_text(tag, in); break;
     case BN_ASK_COPY_IMAGE: copy_image(tag, in); break;
     case BN_ASK_COPY_FILES: copy_files(tag, in); break;
+    case BN_ASK_COPY_DATA: copy_data(tag, in); break;
+    case BN_ASK_PASTE_DATA: paste_data(tag, in); break;
     case BN_ASK_PASTE: paste_text(tag); break;
     case BN_ASK_PASTE_IMAGE:
         if (has(GDK_TYPE_TEXTURE)) gdk_clipboard_read_texture_async(clipboard(), NULL, on_image, g_strdup(tag));

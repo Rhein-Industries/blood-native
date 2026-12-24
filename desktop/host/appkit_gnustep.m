@@ -845,6 +845,7 @@ static void mix(NSArray *colors, NSArray<NSNumber *> *at, double t, CGFloat out[
 @end
 
 static BnSettings settings; /* see bn_gnustep_settings */
+BOOL bn_gnustep_logs_out;
 
 /* ---- views ---- */
 

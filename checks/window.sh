@@ -46,4 +46,7 @@ xdotool key ctrl+w
 heard "a key that the app uses is the app's" "own"
 xdotool key ctrl+q
 ended "Ctrl+Q closes the window"
+start
+kill -TERM $pid
+ended "SIGTERM lets the app end by itself"
 exit $failed

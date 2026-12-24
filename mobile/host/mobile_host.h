@@ -15,8 +15,8 @@
  * functions below; 0 means that the app failed. */
 uint64_t bn_app_start(const uint8_t *saved, size_t len);
 /* Gives the app one event (see desktop/host/bn_wire.h) at the time `now`, in milliseconds, or no
- * bytes when only time has passed or bn_wake was called. Returns in how many milliseconds to call again at the latest, or a
- * number below 0 if nothing is due. The app draws nothing before BN_EV_ENV has told it a size, and
+ * bytes when only time has passed or bn_wake was called. Returns in how many milliseconds to call again
+ * at the latest, or a number below 0 if nothing is due. The app draws nothing before BN_EV_ENV has told it a size, and
  * wants to know the language (BN_EV_LOCALE) before that. BN_OVER: see BN_EV_FAILED. */
 double bn_app_step(uint64_t app, const uint8_t *event, size_t len, double now);
 /* Has the app hand its state to bn_keep, to be able to go on after the system has ended it. */
@@ -29,10 +29,11 @@ void bn_app_stop(uint64_t app);
 int32_t blood_last_trap_code(void);
 const char *blood_last_trap_msg(void);
 
-/* The app can go on as it was before the event that it failed at. For that the host removes every view,
- * forgets what the app had asked the system for, and calls bn_app_step with an event of this kind that has
- * the reason as its text; the app then draws itself anew. BN_OVER comes back from an app that does not want
- * that or fails too often: the host should end it. */
+/* The app can go on as it was before the event that it failed at. For that the host removes every view, and
+ * calls bn_app_step with an event of this kind that has the reason as its text; the app then draws itself
+ * anew. What it had asked the system for before that event, such as a dark look, still holds, and it does not
+ * ask again; what it asked for during that event does not. BN_OVER comes back from an app that does not want
+ * to go on or fails too often: the host should end it. */
 enum { BN_EV_FAILED = 201 };
 #define BN_OVER (-2.0)
 

@@ -17,7 +17,7 @@ mkdir -p "$app"
 "$here/library.sh" "$package" iphonesimulator "$work/libapp.a"
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios17.0-simulator -fobjc-arc -fmodules -std=gnu17 -Os -Wall -Wextra \
     "$here"/*.m "$work/libapp.a" -o "$app/$name" \
-    -framework UIKit -framework QuartzCore -framework CoreGraphics -framework CoreText -framework CoreImage -framework UniformTypeIdentifiers
+    -framework UIKit -framework QuartzCore -framework CoreGraphics -framework CoreText -framework CoreImage -framework Network -framework UniformTypeIdentifiers
 # What Xcode fills in.
 sed -e "s/\$(EXECUTABLE_NAME)/$name/g" -e "s/\$(PRODUCT_NAME)/$name/g" -e "s/\$(PRODUCT_BUNDLE_IDENTIFIER)/$id/g" "$plist" > "$app/Info.plist"
 plutil -insert MinimumOSVersion -string 17.0 "$app/Info.plist"

@@ -179,6 +179,7 @@ static BOOL load(void) {
     FIND(listening, "UiaClientsAreListening");
     FIND(disconnect, "UiaDisconnectProvider");
     FIND(unsupported, "UiaGetReservedNotSupportedValue");
+    FIND(notify, "UiaRaiseNotificationEvent");
     if (bn_uia.host && bn_uia.raise && bn_uia.changed && bn_uia.structure && bn_uia.listening && bn_uia.unsupported) FIND(answer, "UiaReturnRawElementProvider");
 #undef FIND
     return bn_uia.answer != NULL;
@@ -379,6 +380,21 @@ static int selected(const BnView *v) {
     if (v->role == BN_ROLE_RADIO) return v->checked == 2;
     return v->role == BN_ROLE_TAB || v->role == BN_ROLE_OPTION ? 0 : -1;
 }
+/* The actions of an app that a screen reader can ask for here. There is no word for others. */
+enum { ACTIVATE = 1, INCREMENT = 2, DECREMENT = 4, EXPAND = 8, COLLAPSE = 16 };
+static const struct { uint8_t act; const char *name; } acts[] = {
+    {ACTIVATE, "activate"}, {INCREMENT, "increment"}, {DECREMENT, "decrement"}, {EXPAND, "expand"}, {COLLAPSE, "collapse"}};
+
+/* Leaves it to the app if that offers this. */
+static BOOL act(BnView *v, uint8_t which) {
+    if (!(v->acts & which) || !bn_enabled(v) || v->disabled || !bn_is_reached(v)) return FALSE;
+    for (size_t i = 0; i < ARRAYSIZE(acts); i++) {
+        BnEvent e = {.kind = BN_EV_ACTION, .id = v->id, .text = acts[i].name};
+        if (acts[i].act == which) bn_push(e);
+    }
+    return TRUE;
+}
+
 static BOOL is_selected(const BnView *v) { return selected(v) == 1; }
 static BOOL enabled(const BnView *v) { return !v->disabled && bn_enabled(v); }
 
@@ -398,7 +414,7 @@ static BOOL range_of(const BnView *v, Range *r) {
     /* An end that is open is as far away as a number can be. */
     if (isinf(r->lo)) r->lo = r->lo < 0 ? -DBL_MAX : DBL_MAX;
     if (isinf(r->hi)) r->hi = r->hi < 0 ? -DBL_MAX : DBL_MAX;
-    r->fixed = !enabled(v) || v->read_only || !bn_is_reached(v) || (!c && (v->role == BN_ROLE_PROGRESS || v->role == BN_ROLE_METER || !(v->wants & BN_WANTS_KEYS)));
+    r->fixed = !enabled(v) || v->read_only || !bn_is_reached(v) || (!c && !(v->acts & (INCREMENT | DECREMENT)) && (v->role == BN_ROLE_PROGRESS || v->role == BN_ROLE_METER || !(v->wants & BN_WANTS_KEYS)));
     return TRUE;
 }
 static BOOL has_range(const BnView *v) { Range r; return range_of(v, &r); }
@@ -453,7 +469,10 @@ static int place_of(const BnView *v, BOOL all) {
 }
 
 /* What the keys act on: often a part of what has the focus, such as the option of a combobox. */
+static uint64_t reads_from; /* where the app sent a screen reader, until the keys go elsewhere */
 static BnView *focused_element(void) {
+    BnView *to = reads_from ? bn_find(reads_from) : NULL;
+    if (to && (to = element_of(to)) != NULL) return to;
     BnView *v = bn_host.focus, *part = v && v->active_part ? bn_find(v->active_part) : NULL, *e = part ? element_of(part) : NULL;
     return e ? e : element_of(v);
 }
@@ -548,6 +567,7 @@ static HRESULT give_all(BnView *under, BOOL (*fits)(const BnView *v), SAFEARRAY 
 /* Presses, as a click would. */
 static HRESULT press(BnView *v) {
     if (!enabled(v)) return BN_E_NOT_ENABLED;
+    if (act(v, ACTIVATE)) return S_OK;
     return (v->control ? bn_is_reached(v) && bn_control_press(v) : bn_press(v)) ? S_OK : BN_E_NOT_SUPPORTED;
 }
 
@@ -569,9 +589,9 @@ static HRESULT STDMETHODCALLTYPE get_pattern(IRawElementProviderSimple *i, PATTE
     if (p->link && id != PATTERN_INVOKE && id != PATTERN_SCROLL_ITEM) return S_OK;
     switch (id) {
     /* An item of a menu can be invoked as well as checked. */
-    case PATTERN_INVOKE: if (p->link || (v->control ? v->control->kind == BN_BUTTON : can_press(v) && (toggled(v) < 0 || part_of(v)->type == TYPE_MENU_ITEM))) found = &p->invoke; break;
+    case PATTERN_INVOKE: if (p->link || (v->control ? v->control->kind == BN_BUTTON : (can_press(v) || v->acts & ACTIVATE) && (toggled(v) < 0 || part_of(v)->type == TYPE_MENU_ITEM))) found = &p->invoke; break;
     case PATTERN_TOGGLE: if (toggled(v) >= 0) found = &p->toggle; break;
-    case PATTERN_EXPAND: if (expanded(v) >= 0) found = &p->expand; break;
+    case PATTERN_EXPAND: if (expanded(v) >= 0 || v->acts & (EXPAND | COLLAPSE)) found = &p->expand; break;
     case PATTERN_ITEM: if (selected(v) >= 0) found = &p->item; break;
     case PATTERN_SELECTION: if (has_items(v)) found = &p->selection; break;
     case PATTERN_RANGE: if (has_range(v)) found = &p->range; break;
@@ -803,8 +823,8 @@ static HRESULT STDMETHODCALLTYPE get_toggled(IToggleProvider *i, enum ToggleStat
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE expand(IExpandCollapseProvider *i) { VIEW(expand); return expanded(v) == 1 ? S_OK : press(v); }
-static HRESULT STDMETHODCALLTYPE collapse(IExpandCollapseProvider *i) { VIEW(expand); return expanded(v) == 0 ? S_OK : press(v); }
+static HRESULT STDMETHODCALLTYPE expand(IExpandCollapseProvider *i) { VIEW(expand); return expanded(v) == 1 || act(v, EXPAND) ? S_OK : press(v); }
+static HRESULT STDMETHODCALLTYPE collapse(IExpandCollapseProvider *i) { VIEW(expand); return expanded(v) == 0 || act(v, COLLAPSE) ? S_OK : press(v); }
 static HRESULT STDMETHODCALLTYPE get_expanded(IExpandCollapseProvider *i, enum ExpandCollapseState *out) {
     VIEW(expand);
     *out = (enum ExpandCollapseState)max(expanded(v), 0);
@@ -837,7 +857,7 @@ static HRESULT STDMETHODCALLTYPE range_set(IRangeValueProvider *i, double x) {
     if (r.fixed) return BN_E_NOT_SUPPORTED;
     if (!(x >= r.lo && x <= r.hi)) return E_INVALIDARG;
     if (v->control) bn_control_slide(v, x);
-    else if (x != r.now) bn_step(v, x > r.now);
+    else if (x != r.now && !act(v, x > r.now ? INCREMENT : DECREMENT)) bn_step(v, x > r.now);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE range_now(IRangeValueProvider *i, double *out) { RANGE; *out = r.now; return S_OK; }
@@ -1174,6 +1194,29 @@ void bn_access_set(BnView *v, BnAccess a) {
     set_words(&v->value, a.value);
     set_words(&v->description, a.description);
     set_words(&v->test_id, a.test_id);
+    v->acts = 0;
+    for (int i = 0; i < a.n_actions; i++) {
+        BnStr name = bn_action(&a.actions).name;
+        for (size_t k = 0; k < ARRAYSIZE(acts); k++) if (name.len == strlen(acts[k].name) && memcmp(name.p, acts[k].name, name.len) == 0) v->acts |= acts[k].act;
+    }
+}
+
+BOOL bn_access_can_announce(void) { return load() && bn_uia.notify; }
+
+void bn_access_announce(BnStr text, BOOL at_once) {
+    if (!text.len || !bn_host.window || !bn_access_can_announce() || !bn_uia.listening()) return;
+    WCHAR *t = bn_wide(text.p, text.len);
+    BSTR s = SysAllocString(t), of = SysAllocString(L"BloodNative");
+    /* What is said at once pushes aside what is being read; the rest waits its turn. */
+    bn_uia.notify(&provider_of(NULL)->simple, NotificationKind_Other, at_once ? NotificationProcessing_ImportantAll : NotificationProcessing_All, s, of);
+    SysFreeString(s);
+    SysFreeString(of);
+    free(t);
+}
+
+void bn_access_go_on_from(BnView *v) {
+    reads_from = v->id;
+    if (bn_uia.answer && bn_uia.listening()) tell_focus();
 }
 
 LRESULT bn_access_object(HWND window, WPARAM w, LPARAM l) {
@@ -1184,6 +1227,7 @@ LRESULT bn_access_object(HWND window, WPARAM w, LPARAM l) {
 }
 
 void bn_access_focus(void) {
+    reads_from = 0;
     if (!bn_uia.answer || !bn_uia.listening()) return;
     in_focus = 0;
     link_focus = 0;
@@ -1201,4 +1245,5 @@ void bn_access_gone(BnView *v) {
 void bn_access_stop(void) {
     if (bn_uia.answer) bn_uia.answer(bn_host.window, 0, 0, NULL);
     pending = primed = FALSE;
+    reads_from = 0;
 }

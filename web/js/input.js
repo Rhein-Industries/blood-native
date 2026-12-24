@@ -93,6 +93,8 @@ export class Input {
     this.listen(root, 'pointerleave', () => this.setHovered([]))
     this.listen(root, 'contextmenu', (e) => this.contextMenu(e))
     this.listen(root, 'wheel', (e) => this.wheel(e), { passive: false })
+    // Safari has events of its own for a pinch on a touchpad.
+    this.listen(root, 'gesturestart gesturechange', (e) => { if (this.host.full) e.preventDefault() }, { passive: false })
     this.listen(root, 'input', (e) => this.changed(e))
     this.listen(root, 'focusin focusout', (e) => this.focusChanged(e))
     this.listen(document, 'selectionchange', () => this.selected())
@@ -128,10 +130,11 @@ export class Input {
 
   /** Where a pointer is inside `v`, with everything around it turned and scaled. */
   local(v, e) {
+    const k = this.host.scale()
     const chain = [...this.views.up(v)].reverse()
     if (!chain.some((u) => u.lookCss.includes('transform:'))) {
       const box = v.el.getBoundingClientRect()
-      return [e.clientX - box.left, e.clientY - box.top]
+      return [(e.clientX - box.left) / k, (e.clientY - box.top) / k]
     }
     let m = new DOMMatrix()
     for (const u of chain) {
@@ -143,7 +146,7 @@ export class Input {
       m = m.translate(x, y).multiply(new DOMMatrix(cs.transform)).translate(-x, -y)
     }
     const box = this.views.stage.getBoundingClientRect()
-    const p = m.inverse().transformPoint(new DOMPoint(e.clientX - box.left, e.clientY - box.top))
+    const p = m.inverse().transformPoint(new DOMPoint((e.clientX - box.left) / k, (e.clientY - box.top) / k))
     return [p.x, p.y]
   }
 
@@ -538,12 +541,15 @@ export class Input {
     // Keys pressed in another part of the page are that part's.
     if (!inside && (latest !== this || (focused && focused !== document.body && focused !== document.documentElement))) return
     this.swallowed = false
-    if (composes(e) || !e.key || e.key === 'Dead' || e.key === 'Unidentified' || e.key === 'Process') return
+    if (composes(e) || !e.key || e.key === 'Unidentified' || e.key === 'Process') return
     // A press beside everything gives the focus to what scrolls there, which is nothing to the app.
     const v = inside && !focused.matches('.bn-scroller') ? this.views.of(focused) : null
     const mods = modsOf(e)
     const command = mods & ~Mod.SHIFT
-    const letter = Array.from(e.key).length === 1
+    // An accent that waits for its letter. With a command key it waits for nothing, and is the key it stands on.
+    const dead = e.key === 'Dead'
+    if (dead && (!command || ((v?.typing || v?.field) && command === Mod.ALT))) return
+    const letter = dead || Array.from(e.key).length === 1
     const enter = (e.key === 'Enter' || e.key === ' ') && !command
     const base = this.baseOf(e)
     if (!down && e.key === ' ' && this.space) {
@@ -610,7 +616,7 @@ export class Input {
     if (tab && !inside && !this.entered) return
     if (down) this.lastKey = e.key
     // With a command key a letter of another script stands for the one that is on the same key.
-    const key = command && letter && e.key > '\x7f' ? (base && base <= '~' ? base : latin(e.code) || e.key) : e.key
+    const key = command && letter && (dead || e.key > '\x7f') ? (base && base <= '~' ? base : latin(e.code) || e.key) : e.key
     // A paste that the app asks for now is the browser's own, for which nobody has to allow anything.
     this.pastes = down && (command === Mod.CTRL || command === Mod.SUPER) && key.toLowerCase() === 'v' ? {} : null
     this.host.post({
@@ -619,6 +625,8 @@ export class Input {
     }, (_, used) => {
       if (this.pastes?.view) return
       if (used) e.preventDefault()
+      // Escape that nobody wants ends typing in a field, or takes back what is selected.
+      else if (down && !mods && e.key === 'Escape') { if (v?.field) v.field.blur(); else deselect(this.views.stage) }
       else if (down && command && !(mods & (Mod.SHIFT | Mod.ALT)) && key.toLowerCase() === 'a') this.takeAll(e, v, inside)
     })
     this.pastes = null

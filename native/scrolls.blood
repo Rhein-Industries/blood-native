@@ -39,7 +39,7 @@ pub fn View.scroll_state_of<Msg>(mut v: View<Msg>, id: u64) -> ScrollState {
 /// Makes a message of each change of how the scrolling node called `key`, declared just before, is scrolled: a finger
 /// begins to scroll it, lets go, and it comes to rest.
 pub fn View.on_scrolling<Msg>(mut v: View<Msg>, key: str, send: (ScrollState) -> Msg) {
-    let .Some(id) = v.latest(key) else { return }
+    let .Some(id) = v.meant(key) else { return }
     let _ = v.amend(id) { mut n => n.wants |= WANTS_SCROLL_STATE }
     if v.event is .Some(e) && e.id == id && e.input is .Scrolling(now) { v.send(send(now)) }
 }
@@ -48,7 +48,7 @@ pub fn View.on_scrolling<Msg>(mut v: View<Msg>, key: str, send: (ScrollState) ->
 /// its top and lets go: for a list that loads anew. `scroll_state` says how far it is pulled in the meantime, for a
 /// sign that the app draws there.
 pub fn View.on_pull<Msg>(mut v: View<Msg>, key: str, far: f64, move msg: Msg) {
-    let .Some(id) = v.latest(key) else { return }
+    let .Some(id) = v.meant(key) else { return }
     let _ = v.amend(id) { mut n =>
         n.wants |= WANTS_SCROLL_STATE
         if n.content is .Scroll(axes) { n.content = .Scroll(ScrollAxes { bounce: .Always, ..axes }) }
@@ -109,7 +109,7 @@ fn Scene.find_places(s: Scene, mut commands: Vec<Command>) {
     let out: Vec<Command> = []
     for c in std.mem.take(mut commands) {
         match c {
-            .RevealAt { id, how } => out.append_move(s.reveal_at(id, how))
+            .RevealAt { id, how } => { let more = s.reveal_at(id, how, out); out.append_move(move more) }
             .ZoomAt { id, zoom, at, smooth } => if s.zoom_at(id, zoom, at, smooth) is .Some(done) { out.push(done) }
             _ => out.push(c.clone())
         }
@@ -117,8 +117,8 @@ fn Scene.find_places(s: Scene, mut commands: Vec<Command>) {
     commands = move out
 }
 
-/// What scrolls the nodes around `id` until it is where `how` says, the innermost first.
-priv fn Scene.reveal_at(s: Scene, id: u64, how: RevealOptions) -> Vec<Command> {
+/// What scrolls the nodes around `id` until it is where `how` says, the innermost first. `before` runs earlier.
+priv fn Scene.reveal_at(s: Scene, id: u64, how: RevealOptions, before: Vec<Command>) -> Vec<Command> {
     let out: Vec<Command> = []
     let .Some(start) = s.find(id) else { return move out }
     let i = start
@@ -135,6 +135,7 @@ priv fn Scene.reveal_at(s: Scene, id: u64, how: RevealOptions) -> Vec<Command> {
         let zoom = s.mem.zooms.lookup(n.id) ?? 1.0
         box = layout.Rect { x: box.x * zoom, y: box.y * zoom, w: box.w * zoom, h: box.h * zoom }
         let now = s.mem.scroll(n.id)
+        for c in before { if c is .ScrollTo { id: other, to, .. } && other == n.id { now = n.within_zoom(to, zoom) } }
         // What shows of the content is between the borders.
         let page_w = std.f64.max(n.frame.w - n.border.left - n.border.right, 0.0)
         let page_h = std.f64.max(n.frame.h - n.border.top - n.border.bottom, 0.0)
@@ -161,6 +162,9 @@ fn Node.within_zoom(n: Node, to: layout.Point, zoom: f64) -> layout.Point {
     }
 }
 
+/// Content that is shown smaller than this could not be told from none.
+priv const LEAST_ZOOM: f64 = 0.01
+
 /// What zooms a scrolling node.
 priv fn Scene.zoom_at(s: Scene, id: u64, zoom: f64, at: Option<layout.Point>, smooth: bool) -> Option<Command> {
     let .Some(i) = s.find(id) else { return .None }
@@ -170,7 +174,8 @@ priv fn Scene.zoom_at(s: Scene, id: u64, zoom: f64, at: Option<layout.Point>, sm
     let now = s.mem.scroll(id)
     let half = layout.Point { x: (n.frame.w - n.border.left - n.border.right) / 2.0, y: (n.frame.h - n.border.top - n.border.bottom) / 2.0 }
     let middle = at ?? layout.Point { x: (now.x + half.x) / was, y: (now.y + half.y) / was }
-    let to_zoom = std.num.clamp(if zoom.is_finite() { zoom } else { 1.0 }, axes.zoom_min, axes.zoom_max.max(axes.zoom_min))
+    let least = std.f64.max(axes.zoom_min, LEAST_ZOOM)
+    let to_zoom = std.num.clamp(if zoom.is_finite() { zoom } else { 1.0 }, least, std.f64.max(axes.zoom_max, least))
     let to = n.within_zoom(layout.Point { x: middle.x * to_zoom - half.x, y: middle.y * to_zoom - half.y }, to_zoom)
     .Some(.ZoomTo { id, zoom: to_zoom, to, smooth: smooth && !s.mem.env.reduced_motion })
 }
@@ -182,9 +187,13 @@ fn Scene.note_scrolling(mut s: Scene, event: Event) -> bool {
     let was = s.mem.scrolling.lookup(event.id) ?? ScrollState {}
     s.mem.let_go = if was.phase == .Drag && now.phase != .Drag { .Some((event.id, was.past)) } else { .None }
     if now == (ScrollState {}) { let _ = s.mem.scrolling.remove(event.id) } else { s.mem.scrolling.insert(event.id, now) }
-    if was.phase != .Drag && now.phase == .Drag && s.nodes[i].content is .Scroll(axes) && axes.drag_keyboard == .Hides && s.is_typing() { s.mem.asked.push(.Blur) }
+    if was.phase != .Drag && now.phase == .Drag && s.nodes[i].content is .Scroll(axes) && axes.drag_keyboard == .Hides && s.mem.env.has_soft_keyboard() && s.is_typing() { s.mem.asked.push(.Blur) }
     s.nodes[i].wants & WANTS_SCROLL_STATE != 0 || s.mem.state_seen.contains(event.id)
 }
+
+/// Whether what is typed comes from a keyboard on the screen: it covers a part of the window now, or it may float over it
+/// on a device that is held in the hand. On others a drag with the touchpad must not take the focus away.
+priv fn Env.has_soft_keyboard(e: Env) -> bool { e.insets.keyboard > 0.0 || e.device is .Phone | .Tablet }
 
 /// Whether the focus is where text is typed.
 priv fn Scene.is_typing(s: Scene) -> bool {

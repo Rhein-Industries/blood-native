@@ -2,7 +2,7 @@
  * core made for a page of `pages` (FOLDER/PAGE.wire), compares where the views and the native
  * controls stand with the core's own numbers (FOLDER/PAGE.frames), and then uses the page as a
  * person would, with the mouse, the wheel and the keyboard, and looks at the events that come out.
- * `replay.exe FOLDER rules`, `window`, `parts`, `start`, `attack` and `leaks` need no such files: they make their own changes, as the
+ * `replay.exe FOLDER rules`, `window`, `life`, `parts`, `start`, `attack` and `leaks` need no such files: they make their own changes, as the
  * core would and as it never would.
  * Runs on Windows as well as under Wine. With xdotool in reach the keys go through a German layout. */
 #include "replay.h"
@@ -415,7 +415,7 @@ BnPixmap shot(double x, double y, double w, double h) {
 int main(int argc, char **argv) {
     static const struct { const char *page; void (*check)(void); } pages[] = {
         {"controls", page_controls}, {"controls-open", page_open}, {"input", page_input}, {"roles", page_roles}, {"looks", page_looks}, {"images", page_images}, {"text", page_text}, {"canvas", page_canvas}};
-    static const struct { const char *page; void (*check)(void); } alone[] = {{"rules", page_rules}, {"attack", page_attack}, {"leaks", page_leaks}, {"window", page_window}, {"hand", page_hand}, {"hebrew", page_hebrew}, {"parts", page_parts}};
+    static const struct { const char *page; void (*check)(void); } alone[] = {{"rules", page_rules}, {"attack", page_attack}, {"leaks", page_leaks}, {"window", page_window}, {"life", page_life}, {"hand", page_hand}, {"hebrew", page_hebrew}, {"parts", page_parts}};
     if (argc == 3 && strcmp(argv[1], OPENED) == 0) return was_opened(argv[2]);
     if (argc < 3) return 2;
     const char *page = argv[2];
@@ -445,12 +445,14 @@ int main(int argc, char **argv) {
     for (BnView *v = bn_host.stage; v; v = bn_next_in_tree(v, bn_host.stage)) views += v != bn_host.stage;
     check("every view of the core exists once", views == n_frames, "%d views, the core has %d", views, n_frames);
     Event e;
-    BOOL env = take_event(3000, &e) && e.kind == BN_EV_LOCALE;
+    BOOL env = take_event(3000, &e) && e.kind == BN_EV_FACTS;
+    check("the first event tells what surrounds the app", env && strstr(e.text, "languages\x1f"), "kind %u: %s", e.kind, e.text);
+    env = take_event(3000, &e) && e.kind == BN_EV_LOCALE;
     WCHAR *tag = bn_wide(e.text, strlen(e.text));
-    check("the first event tells the language", env && IsValidLocaleName(tag), "kind %u: %s", e.kind, e.text);
+    check("the next one the language", env && IsValidLocaleName(tag), "kind %u: %s", e.kind, e.text);
     free(tag);
     env = take_event(3000, &e) && e.kind == BN_EV_ENV;
-    check("the next one the size", env && e.a == 540 && e.b == 640 && e.c > 0, "kind %u: %g x %g at %g", e.kind, e.a, e.b, e.c);
+    check("and the one after that the size", env && e.a == 540 && e.b == 640 && e.c > 0, "kind %u: %g x %g at %g", e.kind, e.a, e.b, e.c);
     SetForegroundWindow(bn_host.window);
     hand_to(538, 638);
     said(ANY);

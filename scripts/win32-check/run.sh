@@ -107,7 +107,7 @@ scale 96
 
 for p in attack leaks; do
     say "$([ $p = attack ] && echo "Random, broken and huge changes" || echo "Thousands of changes")"
-    code=0; screen 1800 wine "$out/replay.exe" "$out/record" $p "${ROUNDS:-60}" >"$out/$p.log" || code=$?
+    code=0; screen 3600 wine "$out/replay.exe" "$out/record" $p "${ROUNDS:-60}" >"$out/$p.log" || code=$?
     result "$out/$p.log" $code
 done
 

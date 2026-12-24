@@ -1,0 +1,288 @@
+// Ported from nsh crates/nsh-base/src/resizable/panel.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Panels side by side or on top of each other, with a handle between each two that the user drags to
+/// share the room.
+namespace base
+
+/// What the user did to the panels of a `resizable`.
+pub enum PanelsChange {
+    /// A handle was moved or reset. `sizes` holds the size of every panel that shows, from left to
+    /// right or from top to bottom, and `changed` those that are not what they were. Pass a size back
+    /// as the panel's `size` to keep it in the app.
+    Resized { sizes: Vec<f64>, changed: Vec<panes.PanelSize> }
+    /// A collapsible panel was closed. The app can bring it back by turning its `visible` off and on.
+    Closed(str)
+    /// A closed panel was opened again.
+    Opened(str)
+}
+
+pub struct ResizableOptions {
+    /// `.Horizontal` puts the panels side by side, `.Vertical` stacks them.
+    pub axis: panes.Axis = .Horizontal
+    /// Off, the handles stay where they are.
+    pub enabled: bool = true
+    pub grip: Grip = .None
+    /// What the handles resize, for screen readers.
+    pub label: str = "Resize"
+    /// The line of the handles. It is one point thick, or the `w` or `h` given here.
+    pub handle_style: style.Style = style.Style {}
+    pub style: style.Style = style.Style {}
+}
+
+/// The group fills its parent unless `style` says otherwise. `body` declares what is in the panel with
+/// the `id` it is given, which no other panel of the group has. A panel that is hidden or closed is
+/// declared all the same, so it keeps its state.
+///
+/// A panel wants the size the user gave it, else its `size`, else an even share of the rest; see
+/// `panes.Panel` for its limits. The component keeps the user's sizes itself, and the app hears of
+/// them once a handle is let go.
+///
+/// Each handle can be reached with Tab. The arrow keys move it by 10 points, and of panels side by side
+/// Up and Down make the first of the two larger and smaller. Home and End move it as far as the panel
+/// before or after it goes, and Enter closes or opens the collapsible panel beside it, or resets it as
+/// a double press does if there is none. A panel closed at the edge of the group leaves
+/// its handle there, and a press or a drag opens it again.
+///
+/// ```
+/// let panels: Vec<panes.Panel> = [panes.Panel { id: "files", size: .Some(240.0) }, panes.Panel { id: "text" }]
+/// base.resizable(mut v, "work", panels, { x => Msg.Panels(x.clone()) }, label: "Resize the files") { mut v, id =>
+///     match id { "files" => files(s, mut v), _ => editor(s, mut v) }
+/// }
+/// ```
+pub fn resizable<Msg>(
+    mut v: native.View<Msg>, key: str, panels: [panes.Panel], send: (PanelsChange) -> Msg,
+    move o: ResizableOptions = ResizableOptions {}, body: (mut native.View<Msg>, str) -> (),
+) {
+    for change in move panels_of(mut v, key, panels, move o, body) { v.send(send(change)) }
+}
+
+/// `resizable` for an app that has no use for the sizes.
+pub fn resizable_local<Msg>(
+    mut v: native.View<Msg>, key: str, panels: [panes.Panel], move o: ResizableOptions = ResizableOptions {},
+    body: (mut native.View<Msg>, str) -> (),
+) {
+    let _ = panels_of(mut v, key, panels, move o, body)
+}
+
+/// A place for a handle: after a panel of the app's list, whose `id` its key comes from.
+priv struct Spot {
+    after: u64
+    key: str
+    /// The number of the model's handle, or `.None` at the edge of the group.
+    handle: Option<u64> = .None
+    /// The closed panel that is at this place.
+    closed: Option<str> = .None
+    /// The collapsible panel beside it that shows.
+    fold: Option<str> = .None
+    /// Nothing shows after it.
+    last: bool = false
+}
+
+/// Where handles belong: between two panels that show, and at an edge where a panel is closed.
+priv fn spots(g: panes.Group, panels: [panes.Panel]) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let shown = g.shown()
+    let n = shown.len()
+    let last: Option<u64> = .None
+    let closed: Option<u64> = .None
+    let nth: u64 = 0
+    let seen: Set<str> = Set.new()
+    for i in 0..panels.len() {
+        let id = panels[i].id
+        if !seen.insert(id.clone()) || !panels[i].visible { continue }
+        if !g.is_open(id) {
+            closed = .Some(i)
+            continue
+        }
+        let at = if last.is_some() { last } else { closed }
+        if at is .Some(a) {
+            let handle: Option<u64> = if last.is_none() { .None } else { .Some(if g.rtl && g.axis() == .Horizontal { n - 2 - nth } else { nth }) }
+            if last.is_some() { nth += 1 }
+            let fold: Option<u64> = .None
+            if last is .Some(b) { fold = if panels[b].collapsible { last } else if panels[i].collapsible { .Some(i) } else { .None } }
+            out.push(Spot { after: a, key: handle_key(panels[a].id), handle, closed: id_at(panels, closed), fold: id_at(panels, fold) })
+        }
+        last = .Some(i)
+        closed = .None
+    }
+    if closed.is_some() && (if last.is_some() { last } else { closed }) is .Some(a) {
+        out.push(Spot { after: a, key: handle_key(panels[a].id), closed: id_at(panels, closed), last: last.is_some() })
+    }
+    move out
+}
+
+priv fn id_at(panels: [panes.Panel], at: Option<u64>) -> Option<str> { if at is .Some(i) { .Some(panels[i].id.clone()) } else { .None } }
+
+priv fn handle_key(id: str) -> str { "handle-$id" }
+
+/// The handle of a spot: the model's, or one at the edge where the closed panel is.
+priv fn Spot.bar(s: Spot, g: panes.Group, bars: Vec<panes.Bar>, size: layout.Size) -> Option<panes.Bar> {
+    if s.handle is .Some(i) { return if i < bars.len() { .Some(bars[i].offset(0.0, 0.0)) } else { .None } }
+    let at_end = s.last != (g.rtl && g.axis() == .Horizontal)
+    .Some(panes.Bar.hugging(g.axis(), if at_end { .Trailing } else { .Leading }, size, g.cell))
+}
+
+priv fn tell_panels(move c: Option<panes.Change>, mut out: Vec<PanelsChange>) {
+    match move c {
+        .Some(.Resized { sizes, changed }) => out.push(.Resized { sizes, changed })
+        .Some(.Closed(id)) => out.push(.Closed(id))
+        .None => ()
+    }
+}
+
+/// `resizable` without the messages: what the event on its way changed.
+priv fn panels_of<Msg>(mut v: native.View<Msg>, key: str, panels: [panes.Panel], move o: ResizableOptions, body: (mut native.View<Msg>, str) -> ()) -> Vec<PanelsChange> {
+    let ResizableOptions { axis, enabled, grip, label, handle_style, style: own } = move o
+    let id = v.open(key, style.new().w_full().h_full().clip().with(own))
+    let inner = v.id_of("panels")
+    let out: Vec<PanelsChange> = []
+    let g = match v.model(id) { .Some(.Panes(g)) => move g, _ => panes.Group.new(axis) }
+    g.rtl = v.is_rtl()
+    g.set_axis(axis)
+    g.set_panels(panels.to_vec())
+    tell_panels(g.disable(!enabled), mut out)
+
+    let area = v.size_of(inner)
+    let look = style.new().flex(1.0).min_w(0.0).min_h(0.0)
+    look.box.dir = g.style().dir
+    look.box.gap_row = g.style().gap_row
+    look.box.gap_col = g.style().gap_col
+    let _ = v.open("panels", move look)
+    // A new size of the window ends a drag, as locking the handles does.
+    if area is .Some(size) { tell_panels(g.place(size), mut out) }
+    let focused = pull_handles(mut v, mut g, spots(g, panels), area ?? layout.Size {}, mut out)
+    if area is .Some(size) { tell_panels(g.place(size), mut out) }
+    // The focus stays on a handle when the one that had it goes with a panel.
+    let places = spots(g, panels)
+    if !focused.is_empty() { keep_focus(mut v, places, focused, out) }
+
+    // Declared from the model as it is now.
+    let flexes = g.flexes()
+    let frames = g.frames()
+    let bars = g.handles()
+    let spare = spares(axis, flexes, frames)
+    let at: u64 = 0
+    for i in 0..panels.len() {
+        let p = style.new().clip()
+        p.box = flexes[i].style(std.mem.replace(mut p.box, layout.Style {}))
+        // Exactly as large as the handles beside it take it to be.
+        if area.is_some() && frames[i] is .Some(f) {
+            p.box.basis = .Px(axis.length(f))
+            p.box.grow = 0.0
+            p.box.shrink = 0.0
+        }
+        let _ = v.open(panels[i].id, move p)
+        body(mut v, panels[i].id)
+        v.close()
+        if at >= places.len() || places[at].after != i { continue }
+        if area is .Some(size) && places[at].bar(g, bars, size) is .Some(bar) {
+            let state = if places[at].handle is .Some(h) { g.handle_state(h) } else { panes.HandleState.Idle }
+            pane_handle(mut v, places[at].key, PaneHandle {
+                bar: move bar, state, enabled, grip, label: label.clone(), range: if places[at].handle.is_some() { range_at(axis, i, flexes, frames, spare) } else { .None },
+                at_edge: places[at].handle.is_none(), line: handle_style.clone(),
+            })
+        }
+        at += 1
+    }
+    v.close()
+    v.close()
+    v.keep(id, .Model(.Panes(move g)))
+    move out
+}
+
+/// Gives the event on its way to the handle it is for. Answers the key of the handle with the focus.
+priv fn pull_handles<Msg>(mut v: native.View<Msg>, mut g: panes.Group, spots: Vec<Spot>, size: layout.Size, mut out: Vec<PanelsChange>) -> str {
+    let focused = ""
+    if g.is_disabled() { return move focused }
+    let bars = g.handles()
+    for s in spots {
+        let .Some(bar) = s.bar(g, bars, size) else { continue }
+        let pull = pull_of(mut v, s.key, bar)
+        let id = v.id_of(s.key)
+        let typed = typed_at(mut v, s.key)
+        let open = false
+        if s.handle is .Some(i) {
+            match pull {
+                // The first press of the two has moved nothing.
+                .Down { clicks } => if clicks == 2 { let _ = g.reset(i) } else { let _ = g.press(i) }
+                .By(x) => g.drag(x)
+                .Up(x) => {
+                    g.drag(x)
+                    tell_panels(g.release(), mut out)
+                }
+                .Lost => tell_panels(g.release(), mut out)
+                .Over(on) => g.hover(if on { .Some(i) } else { .None })
+                .None => ()
+            }
+            let used = true
+            match typed {
+                "Home" => tell_panels(g.step(i, room_at(g, i, true)), mut out)
+                "End" => tell_panels(g.step(i, room_at(g, i, false)), mut out)
+                "Enter" => if s.closed.is_some() { open = true } else if s.fold is .Some(p) {
+                    if g.set_open(p, false) { out.push(.Closed(p.clone())) }
+                } else { let _ = g.reset(i) }
+                "ArrowUp" | "ArrowDown" if g.axis() == .Horizontal => {
+                    let by = handle_step(typed) ?? 0.0
+                    tell_panels(g.step(i, if g.rtl { -by } else { by }), mut out)
+                }
+                _ => {
+                    let k = g.key(i, typed)
+                    used = k.handled
+                    tell_panels(move k.change, mut out)
+                }
+            }
+            if used { v.stop() }
+        } else {
+            open = pulls_open(pull) || typed == "Enter"
+            if typed == "Enter" { v.stop() }
+        }
+        if open && s.closed is .Some(p) && g.set_open(p, true) { out.push(.Opened(p.clone())) }
+        if v.mem.state(id).focused { focused = s.key.clone() }
+    }
+    move focused
+}
+
+/// Moves the focus from the handle `was`, which goes with the panel that was just closed, to the one
+/// that opens it again.
+priv fn keep_focus<Msg>(mut v: native.View<Msg>, places: Vec<Spot>, was: str, out: Vec<PanelsChange>) {
+    for c in out {
+        let .Closed(id) = c else { continue }
+        for s in places {
+            if s.closed is .Some(x) && x == id && s.key != was { v.ask(.Focus(v.id_of(s.key))) }
+        }
+    }
+}
+
+/// What screen readers hear of the handle after panel `at` of the app's list: the size of that panel,
+/// or in a stack of the one below, which an arrow up makes larger. `spare` is what each panel can give up.
+priv fn range_at(axis: panes.Axis, at: u64, flexes: Vec<panes.Flex>, frames: Vec<Option<layout.Rect>>, spare: Vec<f64>) -> Option<native.ValueRange> {
+    let stacked = axis == .Vertical
+    let of = at
+    if stacked { of += 1 }
+    while of < frames.len() && frames[of].is_none() { of += 1 }
+    if of >= frames.len() { return .None }
+    let .Some(f) = frames[of] else { return .None }
+    let all = spare[spare.len() - 1]
+    .Some(range_of(panes.HandleValue { now: axis.length(f).round(), min: flexes[of].min, max: flexes[of].max }, if stacked { spare[at] } else { all - spare[at] }))
+}
+
+/// How much smaller the panels up to each one can get, all of them together.
+priv fn spares(axis: panes.Axis, flexes: Vec<panes.Flex>, frames: Vec<Option<layout.Rect>>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let sum = 0.0
+    for i in 0..frames.len() {
+        if frames[i] is .Some(f) { sum += (axis.length(f) - flexes[i].min).max(0.0) }
+        out.push(sum)
+    }
+    move out
+}
+
+/// How far handle `i` goes until the panel before it, or the one after it, is as small as it gets.
+priv fn room_at(g: panes.Group, i: u64, before: bool) -> f64 {
+    let .Some(sizes) = g.sizes() else { return 0.0 }
+    // The model counts from left to right.
+    let left = before != (g.rtl && g.axis() == .Horizontal)
+    let at = if left { i } else { i + 1 }
+    let .Some(x) = g.value(at) else { return 0.0 }
+    let room = (sizes[at] - x.min).max(0.0)
+    if left { -room } else { room }
+}

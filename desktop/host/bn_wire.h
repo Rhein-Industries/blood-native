@@ -5,6 +5,7 @@
 #define BLOOD_NATIVE_WIRE_H
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,7 +16,8 @@
 typedef struct { const uint8_t *p, *end; int bad; } BnIn;
 typedef struct { const char *p; uint32_t len; } BnStr;
 
-enum { BN_KIND_VIEW, BN_KIND_TEXT, BN_KIND_IMAGE, BN_KIND_SCROLL, BN_KIND_INPUT, BN_KIND_CANVAS, BN_KIND_CONTROL };
+enum { BN_KIND_VIEW, BN_KIND_TEXT, BN_KIND_IMAGE, BN_KIND_SCROLL, BN_KIND_INPUT, BN_KIND_CANVAS, BN_KIND_CONTROL,
+    BN_KIND_NATIVE /* a view that the app or a library makes: see bn_element.h. Its content is its name, a text */ };
 enum { BN_BUTTON, BN_CHECKBOX, BN_SWITCH, BN_SLIDER, BN_PROGRESS, BN_SPINNER };
 /* Changes to nodes, then commands. */
 enum {
@@ -26,6 +28,7 @@ enum {
     BN_OP_MENU,         /* u64 node, u16 count, then bn_action for each: own items in the menu of its selected text */
     BN_OP_CARRY,        /* u64 node, u16 how many files, their paths, a text: what goes along when it is dragged. Nothing
                          * at all takes that back */
+    BN_OP_ATTRS,        /* u64 node of BN_KIND_NATIVE, u16 count, then for each its name and bn_value: only what is another now */
     BN_OP_FOCUS = 20, BN_OP_BLUR, BN_OP_REVEAL, BN_OP_SCROLL_TO, BN_OP_SELECT, BN_OP_TITLE,
     BN_OP_COPY, BN_OP_OPEN_URL, BN_OP_RESIZE, BN_OP_MINIMIZE, BN_OP_MAXIMIZE, BN_OP_FULLSCREEN,
     BN_OP_PASTE, BN_OP_TYPE_AT,
@@ -53,7 +56,9 @@ enum {
     BN_OP_ZOOM_TO,      /* u64 node, f32 zoom, f32 x, f32 y: where it is scrolled to then, u8 smooth */
     BN_OP_PASS_KEY,     /* u8: the first key that still waits (c: 4 in BN_EV_KEY) goes on to its field, or the app used it */
     BN_OP_WINDOW,         /* u8 BN_WINDOW_*, f32 the least width and height, 0 for none */
-    BN_OP_FONT            /* the path of a file with a font that texts may have from now on */
+    BN_OP_FONT,           /* the path of a file with a font that texts may have from now on */
+    BN_OP_TELL,           /* u64 node of BN_KIND_NATIVE, the name of a command, then bn_fields: it does that now */
+    BN_OP_FOCUS_INTO      /* u64 node of BN_KIND_NATIVE, u8: Tab came, or came back, right after BN_OP_FOCUS for the same node */
 };
 enum { BN_WINDOW_FRAMED = 1, BN_WINDOW_TRANSPARENT = 2, BN_WINDOW_RESIZABLE = 4 };
 enum { BN_WAIT, BN_STAY };
@@ -604,6 +609,125 @@ static inline BnControl bn_control(BnIn *in) {
     return c;
 }
 
+/* What an attribute of a node of BN_KIND_NATIVE is set to, or something in one. `text` is for BN_VALUE_TEXT and
+ * BN_VALUE_BYTES. A list or fields have `n` in them, to be read from a copy of `in`: with bn_value for a list, and with bn_str
+ * and then bn_value for fields, or by name with bn_named. */
+enum { BN_VALUE_NONE, BN_VALUE_FLAG, BN_VALUE_NUMBER, BN_VALUE_TEXT, BN_VALUE_COLOR, BN_VALUE_BYTES, BN_VALUE_LIST, BN_VALUE_FIELDS };
+typedef struct { uint8_t kind, flag; double number; uint32_t color; BnStr text; uint32_t n; BnIn in; } BnValue;
+
+static inline BnValue bn_value_in(BnIn *in, int deep) {
+    BnValue v;
+    memset(&v, 0, sizeof v);
+    v.text.p = "";
+    v.kind = bn_u8(in);
+    /* The core never writes them deeper than this. */
+    if (deep > 40 || v.kind > BN_VALUE_FIELDS) in->bad = 1;
+    if (in->bad) { v.kind = BN_VALUE_NONE; return v; }
+    if (v.kind == BN_VALUE_FLAG) v.flag = bn_u8(in);
+    if (v.kind == BN_VALUE_NUMBER) v.number = bn_f64(in);
+    if (v.kind == BN_VALUE_COLOR) v.color = bn_u32(in);
+    if (v.kind == BN_VALUE_TEXT || v.kind == BN_VALUE_BYTES) v.text = bn_str(in);
+    if (v.kind == BN_VALUE_LIST || v.kind == BN_VALUE_FIELDS) {
+        v.n = bn_u32(in);
+        v.in = *in;
+        for (uint32_t i = 0; i < v.n && !in->bad; i++) {
+            if (v.kind == BN_VALUE_FIELDS) bn_str(in);
+            bn_value_in(in, deep + 1);
+        }
+        v.in.end = in->p;
+        if (in->bad) v.n = 0;
+    }
+    return v;
+}
+static inline BnValue bn_value(BnIn *in) { return bn_value_in(in, 0); }
+/* What comes with a command: the same as a value of BN_VALUE_FIELDS. */
+static inline BnValue bn_fields(BnIn *in) {
+    BnValue v;
+    memset(&v, 0, sizeof v);
+    v.kind = BN_VALUE_FIELDS;
+    v.text.p = "";
+    v.n = bn_u32(in);
+    v.in = *in;
+    for (uint32_t i = 0; i < v.n && !in->bad; i++) { bn_str(in); bn_value_in(in, 1); }
+    v.in.end = in->p;
+    if (in->bad) v.n = 0;
+    return v;
+}
+static inline int bn_is(BnStr s, const char *name) { return s.len == strlen(name) && memcmp(s.p, name, s.len) == 0; }
+/* What is called `name` in fields, BN_VALUE_NONE if nothing is. The last one of a name counts. */
+static inline BnValue bn_named(BnValue v, const char *name) {
+    BnValue out;
+    memset(&out, 0, sizeof out);
+    out.text.p = "";
+    if (v.kind != BN_VALUE_FIELDS) return out;
+    for (uint32_t i = 0; i < v.n; i++) {
+        BnStr k = bn_str(&v.in);
+        BnValue x = bn_value(&v.in);
+        if (bn_is(k, name)) out = x;
+    }
+    return out;
+}
+
+/* Writes the text of BN_EV_TOLD: the name of what happened, then names and values.
+ *
+ *     BnTell t = bn_tell("moved");
+ *     bn_tell_number(&t, "lat", 52.5);
+ *     bn_tell_open(&t, "marks", '['); ... bn_tell_shut(&t, ']');
+ *     push(node, BN_EV_TOLD, bn_tell_text(&t));   // "" if there was no memory for it
+ *     bn_tell_free(&t);
+ *
+ * In a list the names are "". Fields within it are opened with '{' and shut with '}'. */
+typedef struct { char *p; size_t len, room; int bad; } BnTell;
+static inline void bn_tell_put(BnTell *t, const char *s, size_t n) {
+    if (t->bad) return;
+    if (t->len + n + 1 > t->room) {
+        size_t room = (t->len + n + 1) * 2;
+        char *p = (char *)realloc(t->p, room);
+        if (!p) { t->bad = 1; return; }
+        t->p = p;
+        t->room = room;
+    }
+    /* What parts them stays out of what they say. */
+    for (size_t i = 0; i < n; i++) t->p[t->len++] = s[i] == '\x1f' || !s[i] ? ' ' : s[i];
+    t->p[t->len] = 0;
+}
+static inline void bn_tell_part(BnTell *t, const char *name, const char *kind, const char *s, size_t n) {
+    if (t->bad) return;
+    if (*name) { bn_tell_put(t, " ", 1); if (!t->bad) t->p[t->len - 1] = '\x1f'; bn_tell_put(t, name, strlen(name)); }
+    bn_tell_put(t, " ", 1);
+    if (!t->bad) t->p[t->len - 1] = '\x1f';
+    bn_tell_put(t, kind, strlen(kind));
+    bn_tell_put(t, s, n);
+}
+static inline BnTell bn_tell(const char *what) {
+    BnTell t = {NULL, 0, 0, 0};
+    bn_tell_put(&t, what, strlen(what));
+    return t;
+}
+static inline void bn_tell_flag(BnTell *t, const char *name, int on) { bn_tell_part(t, name, on ? "y" : "n", "", 0); }
+static inline void bn_tell_string(BnTell *t, const char *name, const char *s) { bn_tell_part(t, name, "t", s ? s : "", s ? strlen(s) : 0); }
+static inline void bn_tell_none(BnTell *t, const char *name) { bn_tell_part(t, name, "-", "", 0); }
+/* The point is a point, whatever the locale of the program says. */
+static inline void bn_tell_number(BnTell *t, const char *name, double x) {
+    char raw[48], s[48];
+    size_t n = 0;
+    snprintf(raw, sizeof raw, "%.17g", x - x == 0 ? x : 0.0);
+    for (const char *c = raw; *c; c++) {
+        int plain = (*c >= '0' && *c <= '9') || *c == '-' || *c == '+' || *c == 'e';
+        if (plain || !n || s[n - 1] != '.') s[n++] = plain ? *c : '.';
+    }
+    bn_tell_part(t, name, "#", s, n);
+}
+static inline void bn_tell_color(BnTell *t, const char *name, uint32_t rgba) {
+    char s[16];
+    int n = snprintf(s, sizeof s, "%lu", (unsigned long)rgba);
+    bn_tell_part(t, name, "c", s, (size_t)n);
+}
+static inline void bn_tell_open(BnTell *t, const char *name, char how) { bn_tell_part(t, name, how == '[' ? "[" : "{", "", 0); }
+static inline void bn_tell_shut(BnTell *t, char how) { bn_tell_part(t, "", how == ']' ? "]" : "}", "", 0); }
+static inline const char *bn_tell_text(const BnTell *t) { return t->bad || !t->p ? "" : t->p; }
+static inline void bn_tell_free(BnTell *t) { free(t->p); memset(t, 0, sizeof *t); }
+
 /* The content of a node that scrolls. */
 typedef struct {
     uint8_t x, y, bars;
@@ -833,7 +957,10 @@ enum {
     BN_EV_TYPING,   /* a key goes to a field, also of a keyboard on the screen: what it types, or its name, such as Backspace */
     BN_EV_MENU_ITEM, /* an own item of the menu of a text: its name, \x1f and the text that is selected */
     BN_EV_ZOOMED, /* a: how many times its size a scrolling node shows its content */
-    BN_EV_CARRIED   /* the drag of a node with BN_OP_CARRY is over; a: something took what it carried */
+    BN_EV_CARRIED,  /* the drag of a node with BN_OP_CARRY is over; a: something took what it carried */
+    BN_EV_TOLD,     /* a node of BN_KIND_NATIVE tells something: `text` is what BnTell wrote */
+    BN_EV_OWN_SIZE, /* a b: how large such a node is by itself */
+    BN_EV_LEAVES    /* Tab goes on from such a node, or back from it if a is not 0 */
 };
 enum { BN_PINCH_START, BN_PINCH_MOVE, BN_PINCH_END, BN_PINCH_CANCEL };
 enum { BN_SCROLL_REST, BN_SCROLL_DRAG, BN_SCROLL_GLIDE };
@@ -1039,6 +1166,8 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   shadows, raised letters, features and axes of fonts, colors of the caret and of what is selected, and holes that
  *   other views lie in. A picture has its place and hard pixels.
  * - bn_stick behind a frame, for hosts that say `can stick`.
+ * - Nodes of BN_KIND_NATIVE with BN_OP_ATTRS, BN_OP_TELL, BN_OP_FOCUS_INTO and BN_EV_TOLD, BN_EV_OWN_SIZE, BN_EV_LEAVES:
+ *   bn_element.h says what to do and does most of it.
  * - BN_OP_CARRY and BN_EV_CARRIED, BN_OP_WINDOW with BN_ENV_BARE, and BN_OP_FONT, after which `d` of BN_EV_ENV
  *   goes up.
  *

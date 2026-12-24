@@ -409,16 +409,16 @@ notices.signal("ActionInvoked", GLib.Variant("(us)", (999, "default")))
 notices.signal("NotificationClosed", GLib.Variant("(uu)", (1, 2)))
 check("closing it is heard", app.hears("^NoticeClosed"), app.lines[-2:])
 check("presses on others' notifications are not", not any("NoticePressed" in l for l in app.lines[app.read :]), app.lines[app.read :])
-app.answer("mail", "picture-note", "mail", "/tmp/a.png")
-check("a picture goes with it", notices.last("Notify")[6].get("image-path") == "/tmp/a.png", notices.last("Notify"))
-for what in ("name", "about", "pictures"):
-    check(f"Linux has no `{what}` and says so", "Refusal.Unavailable" in app.answer("no", what, "no"), app.lines[-1:])
 app.answer("a", "notify", "a", "A")
 app.answer("b", "notify", "b", "B")
 app.answer("a", "withdraw", "a")
 check("one is taken back", notices.last("CloseNotification") == (2,), notices.last("CloseNotification"))
 app.answer("all", "withdraw-all", "all")
 check("and then the rest", until(lambda: notices.last("CloseNotification") == (3,)), notices.last("CloseNotification"))
+app.answer("mail", "picture-note", "mail", "/tmp/a.png")
+check("a picture goes with it", notices.last("Notify")[6].get("image-path") == "/tmp/a.png", notices.last("Notify"))
+for what in ("name", "about", "pictures"):
+    check(f"Linux has no `{what}` and says so", "Refusal.Unavailable" in app.answer("no", what, "no"), app.lines[-1:])
 badges = []
 bus.signal_subscribe(None, "com.canonical.Unity.LauncherEntry", "Update", None, None, 0, lambda *a: badges.append(a[5].unpack()))
 app.answer("badge", "badge", "12")
@@ -841,28 +841,28 @@ if box:
     # No letter of a label is a key: the app wrote an underscore and means one.
     key("alt+c")
     key("Return")
-check("Enter takes the preferred button", app.hears(r'^Chosen \{ tag: q, button: Option.Some { value: 2 } \}'), app.lines[-1:])
+check("Enter takes the preferred button", app.hears(r'^Chosen \{ tag: q, button: Option.Some { value: 2 }, text:  \}'), app.lines[-1:])
 app.ask("alert", "q", "Close the note?")
 box = dialog()
 settle(300)
 if box:
     subprocess.run(["xdotool", "windowfocus", "--sync", box])
     key("Escape")
-check("Escape takes the one that cancels", app.hears(r'^Chosen \{ tag: q, button: Option.Some { value: 0 } \}'), app.lines[-1:])
+check("Escape takes the one that cancels", app.hears(r'^Chosen \{ tag: q, button: Option.Some { value: 0 }, text:  \}'), app.lines[-1:])
 app.ask("odd-alert", "q", "One")
 box = dialog()
 settle(300)
 if box:
     subprocess.run(["xdotool", "windowfocus", "--sync", box])
     key("Escape")
-check("a button that is not there is never the answer", app.hears(r'^Chosen \{ tag: q, button: Option.None \}'), app.lines[-1:])
+check("a button that is not there is never the answer", app.hears(r'^Chosen \{ tag: q, button: Option.None, text:  \}'), app.lines[-1:])
 app.ask("odd-alert", "q")
 box = dialog()
 settle(300)
 if box:
     subprocess.run(["xdotool", "windowfocus", "--sync", box])
     key("Tab", "space")
-check("a box without buttons can be closed", app.hears(r'^Chosen \{ tag: q, button: Option.None \}'), app.lines[-1:])
+check("a box without buttons can be closed", app.hears(r'^Chosen \{ tag: q, button: Option.None, text:  \}'), app.lines[-1:])
 app.read = len(app.lines)
 start = app.read
 for title in ("One", "\u05e9\u05dc\u05d5\u05dd " * 200):

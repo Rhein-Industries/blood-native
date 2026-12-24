@@ -1,5 +1,5 @@
 /* What the package `system` needs from a platform. One implementation per platform: linux*.c for GTK 4
- * and D-Bus. none.c is for the platforms that have none yet and says so to every request. provide.c is
+ * and D-Bus, windows*.c for Win32 and WinRT. none.c is for the platforms that have none yet and says so to every request. provide.c is
  * the same everywhere.
  *
  * Everything is called on the main thread, and nothing waits for the person or for another program,

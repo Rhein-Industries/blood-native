@@ -36,9 +36,16 @@ priv struct Line {
     trace: bool
     /// Somebody outside may have news at any time.
     polls: bool
+    /// The desktop is one of Wayland.
+    wayland: bool
+    watch: Watch = Watch {}
+    /// The program was told to end, and the app is still asking its user.
+    asked: bool = false
 }
 
 /// Runs an app in the terminal until it quits, the user presses Ctrl+C or the terminal is gone.
+/// `SIGTERM` and `SIGINT` ask the app whether it may end (`Leave.Terminate`), and end it if one comes again. When the
+/// terminal's window is closed nobody is left to answer: the app hears `on_quit`, with the time it asks for, and is over.
 /// Returns the code the app gave to `cx.quit`, `0` if it gave none, or `2` if there is no terminal to draw on
 /// or the log file that the user named cannot be written, which it also says on standard error.
 ///
@@ -61,7 +68,7 @@ priv struct Line {
 pub fn run<S: Storable, Msg: Storable>(
     title: str, move state: S, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
     options: Options = Options {},
-) -> u8 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ErrorPipe } {
+) -> u8 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, ErrorPipe } {
     provide { Alone } { begin(title, move state, draw, on, options, false) }
 }
 
@@ -69,7 +76,7 @@ pub fn run<S: Storable, Msg: Storable>(
 pub fn run_in<S: Storable, Msg: Storable>(
     title: str, move state: S, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
     options: Options = Options {},
-) -> u8 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ErrorPipe, native.Outside } {
+) -> u8 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, ErrorPipe, native.Outside } {
     begin(title, move state, draw, on, options, true)
 }
 
@@ -91,7 +98,7 @@ priv fn this_system() -> native.Os { match std.os.target_os() { 1 => .MacOs, 2 =
 
 priv fn begin<S: Storable, Msg: Storable>(
     title: str, move state: S, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (), options: Options, polls: bool,
-) -> u8 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ErrorPipe, native.Outside } {
+) -> u8 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, ErrorPipe, native.Outside } {
     let vars = terminal_vars()
     let (depth, fixed) = depth_of(vars)
     let caps = terminal.caps_from_env()
@@ -113,7 +120,7 @@ priv fn begin<S: Storable, Msg: Storable>(
         screen: terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, std.num.max(size.ws_col, 1), std.num.max(size.ws_row, 1))
         depth: if fixed { .Some(depth) } else { .None }
         placeholders: has_placeholders(vars)
-        mouse, polls, trace: options.trace
+        mouse, polls, trace: options.trace, wayland: vars.contains("WAYLAND_DISPLAY")
         log: match errors { .Some(e) => e.path.clone(), .None => "" }
     }
     l.screen.look.ground.follow = true
@@ -122,7 +129,12 @@ priv fn begin<S: Storable, Msg: Storable>(
     let stage = Stage.new(l.screen.cols.to_i64(), l.screen.rows.to_i64(), theme)
     stage.cell = cell_of_points(options.cell.w, options.cell.h)
     stage.os = this_system()
-    stage.speak(language_of(vars))
+    let facts = surroundings(vars)
+    let language = language_of(vars)
+    // Windows has no variables for it.
+    if languages_of(vars).is_empty() && !windows_language().is_empty() { language = windows_language(); facts.push(.Languages([language.clone()])) }
+    stage.speak(language)
+    stage.surround(move facts)
     stage.pic.method = l.screen.look.width_method
     if size.ws_xpixel > 0 && size.ws_ypixel > 0 { stage.pic.images.cell(size.ws_xpixel.to_u32() / l.screen.cols.to_u32(), size.ws_ypixel.to_u32() / l.screen.rows.to_u32()) }
     if options.trace { std.sys.Stdio.eprintln("${title}: ${stage.cols} by ${stage.rows} cells of ${stage.cell.w} by ${stage.cell.h} points, ${depth_name(depth)}") }
@@ -134,27 +146,54 @@ priv fn begin<S: Storable, Msg: Storable>(
     ask.push_str(QUESTIONS)
     let _ = host.write(ask.view_of())
     let app: native.Session<S, Msg> = native.Session.new(move state, native.Env {})
+    let signals = (try std.sys.Signals.open([.Term, .Int, .Hup])).ok()
     native.Outside.opened()
-    loop_on(mut host, mut l, mut stage, mut app, draw, on)
+    if loop_on(mut host, mut l, mut stage, mut app, signals, draw, on) == .Gone { farewell(host, mut stage, mut app, host.now(), draw, on) }
+    if move signals is .Some(w) { let _ = (try std.sys.Signals.close(move w)).ok() }
     let _ = host.write("\u{1b}[23;0t")
     let _ = terminal.Host.close(move host)
     if errors is .Some(e) { e.show() }
     (stage.code & 255).to_u8()
 }
 
+/// How the loop ended: the app has quit, or its terminal is gone.
+@derive(Copy, Eq) priv enum Ended { Over, Gone }
+
+/// Tells an app whose terminal is gone that it ends, and lets it finish what it has asked time for.
+priv fn farewell<S: Storable, Msg: Storable>(
+    host: terminal.Host, mut stage: Stage, mut app: native.Session<S, Msg>, start: u64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) needs { std.sys.Fs, std.sys.Clock, native.Outside } {
+    let cells = stage.cells()
+    // The app counts on from what it heard last.
+    let from = stage.clock
+    app.end_now(from)
+    while true {
+        let now = from + millis(host, start)
+        stage.tell(.Idle)
+        while native.Outside.next() is .Some(p) { stage.tell(.Post(p.clone())) }
+        let over = provide { Sizes(cells) } { serve(mut stage, mut app, now, draw, on) }
+        for e in std.mem.replace(mut stage.errands, []) { if e is .Post(p) { native.Outside.send(p) } }
+        native.Outside.settled()
+        if over { return }
+        let due = app.patience(now)
+        std.sys.Clock.sleep(std.time.Duration { ns: ((if due < 0.0 { POLL_MS } else { std.num.clamp(due, 1.0, POLL_MS) }) * 1.0e6).to_i64() })
+    }
+}
+
 priv fn millis(host: terminal.Host, start: u64) -> f64 { (host.now() - start).to_f64() / 1.0e6 }
 
 priv fn loop_on<S: Storable, Msg: Storable>(
     mut host: terminal.Host, mut l: Line, mut stage: Stage, mut app: native.Session<S, Msg>,
-    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
-) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Process, std.sys.Stdio, native.Outside } {
+    signals: Option<std.sys.SignalWatcher>, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) -> Ended needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, ErrorPipe, native.Outside } {
     let start = host.now()
     let bytes: [u8; 8192] = [0; 8192]
     // A first frame in the wrong colors would flash, so the terminal gets a moment to answer.
     let early: terminal.Event = .None
     while l.answers > 0 && host.now() < start + ANSWER_NS && early is .None {
         let n = host.read(l.screen.wait_deadline(start + ANSWER_NS), mut bytes)
-        if n < 0 { return }
+        if n < 0 { return .Gone }
         if n > 0 { l.screen.keys_from_host(host) }
         while true {
             let e = l.screen.read_event(bytes[0..n.to_u64()])
@@ -168,6 +207,16 @@ priv fn loop_on<S: Storable, Msg: Storable>(
     let frames: u64 = 0
     while true {
         let now = millis(host, start)
+        if signals is .Some(w) {
+            while (try std.sys.Signals.try_recv(w)).ok() is .Some(.Some(sent)) {
+                // The window of the terminal was closed, or whoever asked before does not want to wait.
+                if sent is .Hup || l.asked { return .Gone }
+                l.asked = true
+                stage.tell(.Quit(.Terminate))
+            }
+        }
+        let news = l.watch.look(now)
+        if !news.is_empty() { stage.tell(.Told(move news)) }
         let cells = stage.cells()
         let over = provide { Sizes(cells) } {
             // The first frame comes before anything the user did.
@@ -187,12 +236,15 @@ priv fn loop_on<S: Storable, Msg: Storable>(
                 quit || serve(mut stage, mut app, now, draw, on)
             }
         }
-        if !l.errands(mut host, mut stage) || over { return }
+        if std.mem.replace(mut stage.stays, false) { l.asked = false }
+        let there = l.errands(mut host, mut stage)
+        if over { return .Over }
+        if !there { return .Gone }
         native.Outside.settled()
         l.keep_log(mut stage, now)
         let drawn = millis(host, start)
         if stage.moving(app.scene.nodes) { stage.tick(app.scene.nodes, now) }
-        if !l.frame(mut host, mut stage, app.scene.nodes) { return }
+        if !l.frame(mut host, mut stage, app.scene.nodes) { return .Gone }
         if l.trace && l.frames != frames {
             frames = l.frames
             std.sys.Stdio.eprintln("picture ${frames} at ${now.round()} ms: ${tenths(drawn - now)} ms for the app and its layout, ${tenths(millis(host, start) - drawn)} ms to paint, ${app.scene.nodes.len()} nodes")
@@ -206,10 +258,34 @@ priv fn loop_on<S: Storable, Msg: Storable>(
         if stage.shows_log() { due = sooner(due, LOG_MS) }
         if stage.moving(app.scene.nodes) { due = sooner(due, stage.next_tick() - now) }
         let until: u64 = if due < 0.0 { 0 } else { start + ((now + due) * 1.0e6).ceil().to_u64() + 1 }
-        got = host.read(l.screen.wait_deadline(until), mut bytes)
-        if got < 0 { return }
+        got = wait_on(mut host, signals, l.screen.wait_deadline(until), mut bytes)
+        if got < 0 { return .Gone }
         if got > 0 { l.screen.keys_from_host(host) }
     }
+    .Over
+}
+
+/// The longest wait at once, in milliseconds. A change of the terminal's size that comes just before a wait shows after it.
+priv const NAP_MS: u64 = 1000
+/// The same where a signal wakes nobody.
+priv const LOOK_MS: u64 = 250
+
+/// What the terminal says until `deadline`, on the clock of `host.now` and `0` for none, or `0` when that is over or a signal
+/// came.
+priv fn wait_on(mut host: terminal.Host, signals: Option<std.sys.SignalWatcher>, deadline: u64, mut bytes: [u8]) -> i64 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Signals, ErrorPipe } {
+    let .Some(w) = signals else { return host.read(deadline, mut bytes) }
+    let fd = if std.os.target() is .Windows { -1 } else { match std.sys.Signals.poll_fd(w) { .Some(f) => f.raw_fd(), .None => -1 } }
+    while true {
+        let now = host.now()
+        let left = if deadline == 0 { NAP_MS } else if deadline <= now { 0 } else { std.num.min((deadline - now) / 1000000 + 1, NAP_MS) }
+        if fd < 0 { return host.read(now + std.num.min(left, LOOK_MS) * 1000000 + 1, mut bytes) }
+        let both = Watched { user: 0, signal: fd }
+        // It ends early for a change of the size, too, which the terminal's own reading then finds.
+        let _ = if left > 0 { ErrorPipe.poll(mut both, 2, left.to_i32()) } else { 0 }
+        let n = host.read(1, mut bytes)
+        if n != 0 || both.signal_has != 0 || (deadline != 0 && host.now() >= deadline) { return n }
+    }
+    0
 }
 
 priv fn tenths(ms: f64) -> f64 { (ms * 10.0).round() / 10.0 }
@@ -233,11 +309,12 @@ fn sooner(a: f64, b: f64) -> f64 { let c = std.f64.max(b, 0.0); if a < 0.0 || c 
 
 /// Takes in something the terminal said. Returns whether the app may hear of it together with what
 /// comes next.
-priv fn Line.hear(mut l: Line, mut stage: Stage, nodes: Vec<native.Node>, e: terminal.Event, now: f64) -> bool needs { std.sys.Process } {
+priv fn Line.hear(mut l: Line, mut stage: Stage, nodes: Vec<native.Node>, e: terminal.Event, now: f64) -> bool needs { std.sys.Process, ErrorPipe } {
     if e is .Key { code, mods, kind, .. } && key_of(code, mods, kind == terminal.KEY_REPEAT) is .Some(k) && stage.wants_clip(k) && kind != terminal.KEY_RELEASE {
-        if outside_text() is .Some(t) { stage.lend(t) }
+        stage.lend(desktop_text(l.wayland, .Copied))
     }
     if e is .Focus { gained: true } && !stage.active { l.back = true }
+    if e is .Focus { gained: false } && !stage.asks_outside() { stage.leave_clip(desktop_text(l.wayland, .Copied)) }
     let calm = stage.hear(nodes, e, l.screen, now)
     match e {
         .Resize { cols, rows, width, height, .. } => {
@@ -272,7 +349,7 @@ priv fn Line.again(l: Line) -> str {
 }
 
 /// Does what the app asked for besides drawing. Returns whether the terminal is still there.
-priv fn Line.errands(mut l: Line, mut host: terminal.Host, mut stage: Stage) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Process, native.Outside } {
+priv fn Line.errands(mut l: Line, mut host: terminal.Host, mut stage: Stage) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Process, ErrorPipe, native.Outside } {
     let ok = true
     if l.back { l.back = false; ok = host.write(l.again()) }
     for e in std.mem.replace(mut stage.errands, []) {
@@ -281,7 +358,9 @@ priv fn Line.errands(mut l: Line, mut host: terminal.Host, mut stage: Stage) -> 
             .Title(t) => terminal.write_title(mut out, t)
             .Copy(t) => out.push_str(terminal.clip_seq_for(t, l.screen.caps.mux))
             .Open(url) => open_url(url)
-            .Fetch(id) => stage.hand(id, outside_text() ?? "")
+            .CopySelected(t) => out.push_str(terminal.clip_seq_for(t, l.screen.caps.mux).replace("]52;c;", "]52;p;"))
+            .Fetch(id) => { if stage.asks_outside() { stage.lend(desktop_text(l.wayland, .Copied)) }; stage.hand(id, stage.desk.clip) }
+            .FetchSelected(id) => stage.hand(id, desktop_text(l.wayland, .Selected) ?? "")
             .Log => l.show_log(mut stage)
             .Post(p) => native.Outside.send(p)
         }
@@ -307,17 +386,6 @@ priv fn Line.frame(mut l: Line, mut host: terminal.Host, mut stage: Stage, nodes
         bytes = l.screen.present(l.frames)
     }
     host.show(mut l.screen, bytes)
-}
-
-/// The clipboard of the desktop that this program runs on, if there is one and it holds text.
-priv fn outside_text() -> Option<str> needs { std.sys.Process } {
-    let script = "if [ \"$(uname)\" = Darwin ]; then pbpaste; else wl-paste --no-newline || xclip -selection clipboard -out; fi 2>/dev/null </dev/null"
-    let words: Vec<str> = if this_system() == .Windows { ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"] } else { ["sh", "-c", script] }
-    let c = std.sys.argv_command(words)
-    c.stdout = .Capture
-    c.timeout_ns = 1_000_000_000
-    let got = (try std.sys.run_bytes(c, 0x1000000)).ok()
-    if got is .Some(o) && !o.timed_out && o.stdout.len() > 0 { .Some(std.text.from_utf8_lossy(o.stdout.view_of())) } else { .None }
 }
 
 /// Opens an address with the program the system has for it.

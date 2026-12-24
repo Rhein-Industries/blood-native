@@ -11,6 +11,7 @@ static void on_scrolled(GtkAdjustment *a, gpointer data) {
     /* Other children show now. */
     gtk_widget_queue_draw(GTK_WIDGET(v->holder));
     bn_view_look_again(v->holder);
+    bn_view_hold(v->holder);
     if (v->wants & BN_WANTS_SCROLL) {
         bn_push((BnEvent){.kind = BN_EV_SCROLL, .id = v->id, .a = gtk_adjustment_get_value(gtk_scrolled_window_get_hadjustment(s)), .b = gtk_adjustment_get_value(gtk_scrolled_window_get_vadjustment(s))});
     }
@@ -20,6 +21,7 @@ static void on_scrolled(GtkAdjustment *a, gpointer data) {
 static void on_room(GtkAdjustment *a, gpointer data) {
     (void)a;
     gtk_widget_queue_draw(GTK_WIDGET(((BnView *)data)->holder));
+    bn_view_hold(((BnView *)data)->holder);
 }
 
 static void release_inner(BnView *v) {
@@ -27,7 +29,7 @@ static void release_inner(BnView *v) {
     v->settling = 0;
     if (v->pulse && v->inner) gtk_widget_remove_tick_callback(v->inner, v->pulse);
     v->pulse = 0;
-    if (v->rule) bn_rule_drop(v->rule, v->edit);
+    if (v->rule) bn_rule_drop(v->rule, v->edit ? v->edit : v->inner);
     v->rule = NULL;
     if (GTK_IS_TEXT_VIEW(v->edit)) g_signal_handlers_disconnect_by_data(gtk_text_view_get_buffer(GTK_TEXT_VIEW(v->edit)), v);
     if (v->edit) g_signal_handlers_disconnect_by_data(v->edit, v);
@@ -78,6 +80,15 @@ void bn_update_bars(BnView *v) {
     } else if (GTK_IS_TEXT_VIEW(v->edit)) {
         gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(v->inner), GTK_POLICY_NEVER, large ? GTK_POLICY_AUTOMATIC : GTK_POLICY_EXTERNAL);
     }
+}
+
+/* `rule` may be NULL. */
+static void set_rule(BnView *v, BnRule *rule) {
+    if (v->rule == rule) return;
+    GtkWidget *on = v->edit ? v->edit : v->inner;
+    if (v->rule) bn_rule_drop(v->rule, on);
+    v->rule = rule;
+    if (rule) bn_rule_apply(rule, on);
 }
 
 /* ---- fields ---- */
@@ -247,12 +258,7 @@ static void set_field(BnView *v, BnIn *in) {
     BnField f = bn_field(in);
     if (in->bad) return;
     if (!v->edit || !!f.multiline != GTK_IS_TEXT_VIEW(v->edit)) make_edit(v, f.multiline);
-    BnRule *rule = bn_rule(f.style, f.hint_color);
-    if (v->rule != rule) {
-        if (v->rule) bn_rule_drop(v->rule, v->edit);
-        v->rule = rule;
-        bn_rule_apply(rule, v->edit);
-    }
+    set_rule(v, bn_rule(f.style, &f.letters, f.hint_color));
     char *text = bn_dup(f.text), *hint = bn_dup(f.hint);
     GtkInputPurpose purpose = f.purpose < G_N_ELEMENTS(purposes) ? purposes[f.purpose] : GTK_INPUT_PURPOSE_FREE_FORM;
     GtkInputHints hints = purpose == GTK_INPUT_PURPOSE_FREE_FORM ? GTK_INPUT_HINT_NONE : GTK_INPUT_HINT_NO_SPELLCHECK | GTK_INPUT_HINT_NO_EMOJI | (purpose == GTK_INPUT_PURPOSE_PASSWORD ? GTK_INPUT_HINT_PRIVATE : 0);
@@ -355,6 +361,7 @@ static void set_control(BnView *v, BnIn *in) {
         if (c.kind == BN_CHECKBOX) g_signal_connect(w, "toggled", G_CALLBACK(on_check), v);
         if (c.kind == BN_SWITCH) g_signal_connect(w, "notify::active", G_CALLBACK(on_switch), v);
         if (c.kind == BN_SLIDER) g_signal_connect(w, "value-changed", G_CALLBACK(on_slide), v);
+        bn_view_accent(v);
         bn_offer_press(v);
         bn_view_speak(v);
     }
@@ -388,6 +395,11 @@ static void set_control(BnView *v, BnIn *in) {
     }
 }
 
+void bn_view_accent(BnView *v) {
+    uint32_t color = v->look.rare ? v->look.rare->accent : 0;
+    if (v->inner) set_rule(v, color ? bn_accent_rule(color) : NULL);
+}
+
 /* ---- scrolling, text and pictures ---- */
 
 static void set_scroll(BnView *v, BnIn *in) {
@@ -402,7 +414,7 @@ static void set_text(BnView *v, BnIn *in) {
     BnText t;
     GArray *links = NULL;
     PangoLayout *was = v->layout;
-    v->layout = bn_text_layout(bn_pango(), in, &t, 0, &links);
+    v->layout = bn_text_layout(in, &t, 0, &links);
     if (!t.wrap && t.lines != 1) pango_layout_set_width(v->layout, -1);
     gboolean relink = (links != NULL) != (v->links != NULL);
     g_clear_pointer(&v->links, g_array_unref);
@@ -415,17 +427,25 @@ static void set_text(BnView *v, BnIn *in) {
         gboolean rtl = gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL;
         /* A new text would end what the user has selected. */
         if (strcmp(gtk_label_get_text(l), pango_layout_get_text(v->layout)) != 0) gtk_label_set_text(l, pango_layout_get_text(v->layout));
-        gtk_label_set_attributes(l, pango_layout_get_attributes(v->layout));
+        v->drawn_over = bn_is_drawn_over(v->layout);
+        if (v->drawn_over) {
+            PangoAttrList *clear = bn_clear_attrs(v->layout);
+            gtk_label_set_attributes(l, clear);
+            pango_attr_list_unref(clear);
+        } else gtk_label_set_attributes(l, pango_layout_get_attributes(v->layout));
         gtk_label_set_selectable(l, TRUE);
         gtk_label_set_wrap(l, t.wrap);
         gtk_label_set_wrap_mode(l, PANGO_WRAP_WORD_CHAR);
         gtk_label_set_lines(l, t.lines ? (int)MIN(t.lines, 1000000) : -1);
-        gtk_label_set_ellipsize(l, t.lines ? PANGO_ELLIPSIZE_END : PANGO_ELLIPSIZE_NONE);
+        gtk_label_set_ellipsize(l, t.lines || !t.wrap ? pango_layout_get_ellipsize(v->layout) : PANGO_ELLIPSIZE_NONE);
         gtk_label_set_xalign(l, t.align == BN_ALIGN_CENTER ? 0.5f : t.align == BN_ALIGN_END ? 1 : 0);
-        gtk_label_set_yalign(l, 0);
+        gtk_label_set_yalign(l, bn_text_at(v->layout));
+        uint32_t selected = bn_selection_of(v->layout);
+        set_rule(v, selected ? bn_selection_rule(selected) : NULL);
         gtk_label_set_justify(l, t.align == BN_ALIGN_CENTER ? GTK_JUSTIFY_CENTER : (t.align == BN_ALIGN_END) != rtl ? GTK_JUSTIFY_RIGHT : GTK_JUSTIFY_LEFT);
-    } else if (v->inner) {
-        bn_view_set_inner(v, NULL);
+    } else {
+        v->drawn_over = FALSE;
+        if (v->inner) bn_view_set_inner(v, NULL);
     }
     if (relink) bn_view_wants(v, v->wants);
     if (!was || strcmp(pango_layout_get_text(was), pango_layout_get_text(v->layout)) != 0) {
@@ -437,10 +457,9 @@ static void set_text(BnView *v, BnIn *in) {
 
 const char *bn_link_at(BnView *v, double x, double y) {
     if (!v->links || !v->layout) return NULL;
-    graphene_rect_t r = bn_inside(v, &v->look, v->frame.w, v->frame.h);
-    if (pango_layout_get_width(v->layout) >= 0) pango_layout_set_width(v->layout, bn_units(r.size.width + BN_HAIR));
+    graphene_point_t from = bn_text_fit(v->layout, bn_inside(v, &v->look, v->frame.w, v->frame.h));
     int at, trailing;
-    if (!pango_layout_xy_to_index(v->layout, bn_units(x - r.origin.x - bn_text_shift(v->layout, r.size.width)), bn_units(y - r.origin.y), &at, &trailing)) return NULL;
+    if (!pango_layout_xy_to_index(v->layout, bn_units(x - (double)from.x), bn_units(y - (double)from.y), &at, &trailing)) return NULL;
     for (guint i = 0; i < v->links->len; i++) {
         BnLink *l = &g_array_index(v->links, BnLink, i);
         if ((guint)at >= l->from && (guint)at < l->to) return l->url;

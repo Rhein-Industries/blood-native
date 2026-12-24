@@ -1,0 +1,331 @@
+// The reading of a line of code by a `Grammar`: comments, strings, numbers and
+// words that mean something.
+namespace codeedit
+
+/// What a line of code starts inside of.
+@derive(Copy, Eq)
+priv enum Inside {
+    Code,
+    /// A comment, so many deep.
+    Comment(u64),
+    /// The string of `Grammar.long` that opens with this word of it.
+    Text(u64),
+}
+
+/// Reads `line` on from where the last one ended, and adds its tokens to `out`.
+priv fn read_words(mut inside: Inside, g: Grammar, line: str, mut out: Vec<TokenSpan>) {
+    let at: u64 = 0
+    // Whether nothing but blanks came so far, and whether the word before says
+    // that a new name follows.
+    let first = true
+    let declares = false
+    while at < line.len() {
+        if inside is .Comment(depth) {
+            at = read_comment(mut inside, g, line, at, depth, mut out)
+            continue
+        }
+        if inside is .Text(opener) {
+            let close = nth_word(g.long, opener + 1)
+            let raw = has_word(g.raw, nth_word(g.long, opener))
+            let (end, closed) = text_end(line, at, close, if raw { "" } else { g.escape })
+            add_token(mut out, at, end, .String)
+            if closed {
+                inside = .Code
+            }
+            at = end
+            continue
+        }
+        let b = line.byte(at)
+        if b == ' ' || b == '\t' {
+            at += 1
+            continue
+        }
+        let was_first = first
+        first = false
+        if !g.open.is_empty() && starts_at(line, at, g.open) {
+            add_token(mut out, at, at + g.open.len(), .Comment)
+            at += g.open.len()
+            inside = .Comment(1)
+            continue
+        }
+        if starts_line_comment(g.line, line, at) {
+            add_token(mut out, at, line.len(), .Comment)
+            return
+        }
+        if !g.line_text.is_empty() && starts_at(line, at, g.line_text) {
+            add_token(mut out, at, line.len(), .String)
+            return
+        }
+        if was_first && g.sections && b == '[' {
+            let end = std.text.find_byte_in(line, at, line.len(), ']')
+            while end + 1 < line.len() && line.byte(end + 1) == ']' {
+                end += 1
+            }
+            add_token(mut out, at, std.num.min(end + 1, line.len()), .Keyword)
+            at = std.num.min(end + 1, line.len())
+            continue
+        }
+        if opener_at(g.long, line, at) is .Some(opener) {
+            let size = nth_word(g.long, opener).len()
+            let (end, closed) = text_end(line, at + size, nth_word(g.long, opener + 1),
+                if has_word(g.raw, nth_word(g.long, opener)) { "" } else { g.escape })
+            let token: Token = if closed && is_key(g, line, end) { .Attr } else { .String }
+            add_token(mut out, at, end, token)
+            if !closed {
+                inside = .Text(opener)
+            }
+            at = end
+            declares = false
+            continue
+        }
+        if has_byte(g.quotes, b) {
+            let quote: view str = line[at..at + 1]
+            let (end, _closed) = text_end(line, at + 1, quote, if has_word(g.raw, quote) { "" } else { g.escape })
+            add_token(mut out, at, end, if is_key(g, line, end) { .Attr } else { .String })
+            at = end
+            declares = false
+            continue
+        }
+        if g.chars && b == '\'' && char_end(line, at) is .Some(end) {
+            add_token(mut out, at, end, .String)
+            at = end
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            let end = number_end(line, at)
+            add_token(mut out, at, end, .Number)
+            at = end
+            declares = false
+            continue
+        }
+        if (has_byte(g.marks, b) || has_byte(g.symbols, b)) && marked_end(g, line, at) is .Some(end) {
+            add_token(mut out, at, end, if has_byte(g.marks, b) { g.mark } else { .Number })
+            at = end
+            declares = false
+            continue
+        }
+        let end = name_end(g, line, at)
+        if end == at {
+            // Two of them are no symbol: `a::b`.
+            at += if has_byte(g.symbols, b) && at + 1 < line.len() && line.byte(at + 1) == b {
+                2
+            } else {
+                std.text.scalar_len(b)
+            }
+            declares = declares && b == '.'
+            continue
+        }
+        let token = word_token(g, line, at, end, was_first, declares)
+        declares = token == Option.Some(Token.Keyword) && has_word(DECLARING, line[at..end])
+        if token is .Some(kind) {
+            add_token(mut out, at, end, kind)
+        }
+        at = end
+    }
+}
+
+/// What the name from `at` to before `end` is.
+priv fn word_token(g: Grammar, line: str, at: u64, end: u64, first: bool, declares: bool) -> Option<Token> {
+    let word: view str = line[at..end]
+    if is_key(g, line, end) {
+        return .Some(.Attr)
+    }
+    if g.targets && first && end < line.len() && line.byte(end) == ':' {
+        return .Some(.Title)
+    }
+    // A field may be called as a keyword is.
+    if at == 0 || line.byte(at - 1) != '.' {
+        if is_listed(g, g.constants, word) {
+            return .Some(.Number)
+        }
+        if is_listed(g, g.keywords, word) {
+            return .Some(.Keyword)
+        }
+        if is_listed(g, g.built, word) {
+            return .Some(.Built)
+        }
+    }
+    if declares || end < line.len() && line.byte(end) == '(' {
+        return .Some(.Title)
+    }
+    let b = word.byte(0)
+    if g.types && b >= 'A' && b <= 'Z' { .Some(.Built) } else { .None }
+}
+
+priv fn is_listed(g: Grammar, list: str, word: str) -> bool {
+    if g.any_case { has_word_in_any_case(list, word) } else { has_word(list, word) }
+}
+
+/// Whether what ends at `end` names a setting.
+priv fn is_key(g: Grammar, line: str, end: u64) -> bool {
+    if g.keys.is_empty() {
+        return false
+    }
+    let at = std.text.skip_bytes(line, end) { b => b == ' ' || b == '\t' }
+    if at >= line.len() || !has_byte(g.keys, line.byte(at)) {
+        return false
+    }
+    // Not `==`, `=~`, `=>` or `::`.
+    let next: u8 = if at + 1 < line.len() { line.byte(at + 1) } else { ' ' }
+    if line.byte(at) == ':' { at == end && next != ':' } else { next != '=' && next != '~' && next != '>' }
+}
+
+/// Reads on in a comment `depth` deep, and gives where that ended.
+priv fn read_comment(
+    mut inside: Inside, g: Grammar, line: str, from: u64, depth: u64, mut out: Vec<TokenSpan>,
+) -> u64 {
+    let left = depth
+    let at = from
+    while at < line.len() {
+        if starts_at(line, at, g.close) {
+            at += g.close.len()
+            left -= 1
+            if left == 0 {
+                inside = .Code
+                add_token(mut out, from, at, .Comment)
+                return at
+            }
+        } else if g.nested && starts_at(line, at, g.open) {
+            at += g.open.len()
+            left += 1
+        } else {
+            at += 1
+        }
+    }
+    inside = .Comment(left)
+    add_token(mut out, from, line.len(), .Comment)
+    line.len()
+}
+
+/// Whether a comment to the line's end starts at `at`. A `#` or `;` starts none
+/// in the middle of a word.
+priv fn starts_line_comment(starts: str, line: str, at: u64) -> bool {
+    let from: u64 = 0
+    while from < starts.len() {
+        let end = std.text.find_byte_in(starts, from, starts.len(), ' ')
+        let start: view str = starts[from..end]
+        if starts_at(line, at, start) {
+            let single = start == "#" || start == ";"
+            if !single || at == 0 || !is_word_byte(line.byte(at - 1)) && line.byte(at - 1) != '$' {
+                return true
+            }
+        }
+        from = end + 1
+    }
+    false
+}
+
+/// Where the string that goes on at `from` ends, after its `close`, and whether
+/// it does on this line.
+priv fn text_end(line: str, from: u64, close: str, escape: str) -> (u64, bool) {
+    let at = from
+    while at < line.len() {
+        if !escape.is_empty() && line.byte(at) == escape.byte(0) {
+            at += 2
+        } else if starts_at(line, at, close) {
+            return (at + close.len(), true)
+        } else {
+            at += 1
+        }
+    }
+    (line.len(), false)
+}
+
+/// The end of the char in `'` at `at`, if there is one.
+priv fn char_end(line: str, at: u64) -> Option<u64> {
+    let next = at + 1
+    if next >= line.len() || line.byte(next) == '\'' {
+        return .None
+    }
+    let end = if line.byte(next) == '\\' {
+        std.text.find_byte_in(line, std.num.min(next + 2, line.len()), std.num.min(next + 12, line.len()), '\'')
+    } else {
+        next + std.text.scalar_len(line.byte(next))
+    }
+    if end < line.len() && line.byte(end) == '\'' { .Some(end + 1) } else { .None }
+}
+
+/// The end of the number at `at`: with its fraction, exponent and unit.
+priv fn number_end(line: str, at: u64) -> u64 {
+    let end = at + 1
+    let hex = line.byte(at) == '0' && end < line.len() && (line.byte(end) == 'x' || line.byte(end) == 'X')
+    while end < line.len() {
+        let b = line.byte(end)
+        let next: u8 = if end + 1 < line.len() { line.byte(end + 1) } else { ' ' }
+        let digit = next >= '0' && next <= '9'
+        let last = line.byte(end - 1)
+        let exponent = !hex && (last == 'e' || last == 'E') && (b == '+' || b == '-') && digit
+        if !is_word_byte(b) && !(b == '.' && digit) && !exponent {
+            break
+        }
+        end += 1
+    }
+    end
+}
+
+/// The end of the name with a mark at `at`: `$x`, `${x`, `@x`, `:x`.
+priv fn marked_end(g: Grammar, line: str, at: u64) -> Option<u64> {
+    let from = at + 1
+    if from < line.len() && line.byte(at) == '$' && (line.byte(from) == '{' || line.byte(from) == '(') {
+        from += 1
+    }
+    // The second of two signs is no mark: `a::b`.
+    let twice = at > 0 && line.byte(at - 1) == line.byte(at) && has_byte(g.symbols, line.byte(at))
+    if from >= line.len() || twice || !is_word_byte(line.byte(from)) {
+        return .None
+    }
+    // What else can be in a name does not end one here: `$x-1`.
+    let end = name_end(g, line, from)
+    while end > from && !is_word_byte(line.byte(end - 1)) {
+        end -= 1
+    }
+    .Some(end)
+}
+
+/// The end of the name at `at`, which is `at` if there is none.
+priv fn name_end(g: Grammar, line: str, at: u64) -> u64 {
+    let end = at
+    while end < line.len() && (is_word_byte(line.byte(end)) || has_byte(g.name_chars, line.byte(end))) {
+        end += 1
+    }
+    while end > at && line.byte(end - 1) == ' ' {
+        end -= 1
+    }
+    end
+}
+
+/// Letters, digits and `_`; all chars past ASCII are taken for letters.
+priv fn is_word_byte(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b >= 0x80
+}
+
+priv fn has_byte(set: str, b: u8) -> bool { std.text.find_byte_in(set, 0, set.len(), b) < set.len() }
+
+priv fn starts_at(line: str, at: u64, what: str) -> bool {
+    let end = at + what.len()
+    !what.is_empty() && end <= line.len() && line.byte(at) == what.byte(0) && line[at..].starts_with(what)
+}
+
+/// Which word of `long`, of those that open a string, is at `at`.
+priv fn opener_at(long: str, line: str, at: u64) -> Option<u64> {
+    let index: u64 = 0
+    let from: u64 = 0
+    while from < long.len() {
+        let end = std.text.find_byte_in(long, from, long.len(), ' ')
+        if index % 2 == 0 && starts_at(line, at, long[from..end]) {
+            return .Some(index)
+        }
+        index += 1
+        from = end + 1
+    }
+    .None
+}
+
+/// Word `n` of `list`, from 0.
+priv fn nth_word(list: str, n: u64) -> view str from { list } {
+    let from: u64 = 0
+    for _ in 0..n {
+        from = std.num.min(std.text.find_byte_in(list, from, list.len(), ' ') + 1, list.len())
+    }
+    list[from..std.text.find_byte_in(list, from, list.len(), ' ')]
+}

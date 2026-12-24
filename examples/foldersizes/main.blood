@@ -1,0 +1,157 @@
+/// What takes up the room in a folder. Other threads list it, add up its files and run a program, and
+/// the window goes on all the while. `foldersizes /home` begins there.
+namespace foldersizes
+
+@derive(Eq) pub struct Entry { pub name: str, pub folder: bool = false, pub size: Option<u64> = .None }
+
+pub struct State {
+    /// The folder that is shown, and what is typed.
+    pub path: str = ""
+    pub draft: str = ""
+    pub entries: work.Load<Vec<Entry>, work.Failure> = work.Load.new()
+    /// How many files were found so far, and their bytes.
+    pub files: u64 = 0
+    pub bytes: u64 = 0
+    pub counting: bool = false
+    pub disk: work.Load<str, work.Failure> = work.Load.new()
+}
+
+pub enum Msg {
+    Draft(str)
+    Show
+    Again
+    Stop
+    Listed(Result<Vec<Entry>, work.Failure>)
+    /// The room that one entry of the folder takes.
+    Sized(str, u64)
+    /// So many files and bytes up to now, and at the end.
+    Counted(u64, u64)
+    AllCounted(u64, u64)
+    Disk(Result<str, work.Failure>)
+}
+
+/// What is done in the background.
+pub enum Job {
+    List(str)
+    /// Adds up the files of these entries of a folder.
+    Count(str, Vec<str>)
+    Disk(str)
+}
+
+pub fn do_job(move job: Job, mut t: work.Task<Msg>) -> Msg needs { std.sys.Fs, std.sys.Process } {
+    match move job {
+        .List(path) => .Listed(try {
+            work.list(path)?.map { e => Entry { name: e.name.clone(), folder: e.kind is .Dir } }
+        })
+        .Count(path, names) => {
+            let files: u64 = 0
+            let bytes: u64 = 0
+            for name in names {
+                let before = bytes
+                let open: Vec<str> = ["$path/$name"]
+                while open.len() > 0 && !t.is_over() {
+                    let at = open.pop() ?? break
+                    // What cannot be read counts as nothing.
+                    let st = work.stat_link(at) catch { work.Failure { .. } => continue }
+                    if st.kind is .Dir {
+                        for e in work.list(at) ?? [] { open.push("$at/${e.name}") }
+                        continue
+                    }
+                    files += 1
+                    bytes += st.len
+                    let _ = t.latest(.Counted(files, bytes))
+                }
+                if !t.tell(.Sized(name.clone(), bytes - before)) { break }
+            }
+            .AllCounted(files, bytes)
+        }
+        .Disk(path) => .Disk(try {
+            let r = work.run(work.Program { name: "df", args: ["-h", "--output=size", path.clone()], limit: 5000.0 }, t)?
+            // Under a heading. It says nothing of a folder that is not there.
+            let lines = r.text().trim().split("\n")
+            (lines.get(1) ?? "").trim()
+        })
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
+    match move msg {
+        .Draft(text) => s.draft = move text
+        .Show => {
+            // Work with a name takes the place of the work before it.
+            s.path = s.draft.clone()
+            s.entries = work.Load.new()
+        }
+        .Again => {
+            if s.entries.again() { work.start(mut cx, "list", Job.List(s.path.clone())) }
+            if s.disk.again() { work.start(mut cx, "disk", Job.Disk(s.path.clone())) }
+        }
+        .Stop => {
+            work.cancel(mut cx, "count")
+            s.counting = false
+        }
+        .Listed(r) => {
+            if r is .Ok(entries) {
+                s.files = 0
+                s.bytes = 0
+                s.counting = true
+                work.start(mut cx, "count", Job.Count(s.path.clone(), entries.map { e => e.name.clone() }))
+            }
+            s.entries.take(move r)
+        }
+        .Sized(name, bytes) => s.entries.change { mut all => for e in mut all { if e.name == name { e.size = .Some(bytes) } } }
+        .Counted(files, bytes) => {
+            s.files = files
+            s.bytes = bytes
+        }
+        .AllCounted(files, bytes) => {
+            s.files = files
+            s.bytes = bytes
+            s.counting = false
+        }
+        .Disk(r) => s.disk.take(move r)
+    }
+    // Also at the start, and whenever the folder is another one.
+    if s.entries.wants(s.path) { work.start(mut cx, "list", Job.List(s.path.clone())) }
+    if s.disk.wants(s.path) { work.start(mut cx, "disk", Job.Disk(s.path.clone())) }
+}
+
+pub fn draw(s: State, mut v: native.View<Msg>) {
+    let c = v.colors()
+    if s.entries.stage() == .Idle { v.send(.Draft(s.draft.clone())) }
+    v.view("page", style.new().fill().pad(20.0).gap(14.0).bg(c.background).color(c.foreground)) { mut v =>
+        v.row("ask", style.new().gap(8.0).items(.Center)) { mut v =>
+            base.input(mut v, "path", s.draft, base.InputOptions { label: "Folder", submit: .Some(.Show), style: style.new().flex(1.0) }) { t => Msg.Draft(t.clone()) }
+            base.button(mut v, "show", "Show", .Show)
+            base.button(mut v, "again", "Look again", .Again, variant: .Outline, busy: s.entries.stage() == .Refreshing)
+        }
+        v.row("sum", style.new().gap(10.0).items(.Center).h(28.0)) { mut v =>
+            if s.counting { base.spinner(mut v, "busy") }
+            v.text("text", "${s.files} files, ${work.ByteSize { bytes: s.bytes }.rounded()}", style.new().weight(600))
+            if s.counting { base.button(mut v, "stop", "Stop", .Stop, variant: .Outline, size: .Small) }
+            let disk = if s.disk.value is .Some(size) { size.clone() } else { "" }
+            if !disk.is_empty() { v.text("disk", "of a disk with $disk", style.new().color(c.muted_foreground)) }
+        }
+        if s.entries.error is .Some(e) { base.alert(mut v, "error", "This folder cannot be shown", text: "$e", destructive: true) }
+        v.scroll("list", style.new().grow(1.0).h(0.0).border(1.0, c.border).rounded(8.0)) { mut v =>
+            work.loading(mut v, [s.entries.is_pending()], { mut v => base.skeleton(mut v, "wait", lines: 6, style: style.new().pad(12.0)) }) { mut v =>
+                for e in s.entries.value ?? [] { row(mut v, e) }
+            }
+        }
+    }
+}
+
+priv fn row(mut v: native.View<Msg>, e: Entry) {
+    let c = v.colors()
+    v.row(e.name, style.new().pad_x(12.0).pad_y(6.0).gap(10.0).underline(1.0, c.border)) { mut v =>
+        v.text("name", if e.folder { "${e.name}/" } else { e.name.clone() }, style.new().flex(1.0))
+        v.text("size", if e.size is .Some(n) { work.ByteSize { bytes: n }.rounded() } else { "" }, style.new().color(c.muted_foreground))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { desktop.Host, desktop.Bell, std.sys.Host, std.tasks.PoolTasks } {
+        let path = std.os.args().get(0) ?? "/usr"
+        desktop.run_working<State, Msg, Job>("Folder sizes", 560.0, 460.0, State { path: path.clone(), draft: path.clone() }, draw, on, do_job)
+    }
+}

@@ -1,0 +1,403 @@
+/// A list that the user puts in order by dragging. The others make room where the item would go. Lists
+/// with the same `group` are a board: an item goes from one to the other. See `draggable` for what the
+/// mouse, a finger and the keyboard do.
+namespace base
+
+pub enum SortEvent {
+    /// The user moved an item to the index `to` of this list. `from` is the index it had, or `None` if
+    /// it was not in this list: then take it out of the one it was in. The index counts the others only,
+    /// so it is right once the item is out of its old place. `dnd.move_item` moves one inside a `Vec`.
+    Moved { id: str, from: Option<u64>, to: u64 }
+    /// The user clicked an item, or pressed Enter on it.
+    Pressed { id: str }
+}
+
+/// The part of an item that starts a drag.
+@derive(Copy, Eq, Show) pub enum Handle {
+    /// The whole item.
+    Whole
+    /// A grip that is drawn at the start or the end of it. A finger scrolls everywhere else.
+    Start
+    End
+}
+
+pub struct SortOptions {
+    /// `.Grid` breaks into lines. Without `cell` it is a `.Vertical` list.
+    pub axis: dnd.Axis = .Vertical
+    pub gap: f64 = 0.0
+    /// The kind of thing the items are. Lists of the same group exchange items, and take a `draggable`
+    /// of this kind as well. Empty: the items stay in the list.
+    pub group: str = ""
+    pub handle: Handle = .Whole
+    /// The size of every item, if they all have the same; of a `.Vertical` list only the height counts, and
+    /// a `.Horizontal` one does not use it. With it the list scrolls by itself and only draws the items in
+    /// view, for lists of any length. Give it a height with `style` then.
+    pub cell: layout.Size = layout.Size {}
+    /// Whether it takes the item that is dragged now, for a column that is full. Its own items can
+    /// always go back.
+    pub takes: bool = true
+    pub enabled: bool = true
+    /// What a screen reader calls the list.
+    pub label: str = ""
+    /// The look of the list. One that may become empty needs a least height or width, to drop something on.
+    pub style: style.Style = style.Style {}
+    /// The look of an item, and what is added to that of the one that follows the pointer.
+    pub item: style.Style = style.Style {}
+    pub lifted: style.Style = style.Style {}
+    /// Draws a ring around the list while an item from another one is over it, and a red one if it does not
+    /// take that.
+    pub highlight: bool = true
+    pub words: DragWords = DragWords {}
+}
+
+/// A list that is being drawn, and what is dragged as far as that matters to it.
+priv struct Sorting {
+    id: u64
+    /// The node that holds the items.
+    rows: u64
+    count: u64
+    kind: str
+    axis: dnd.Axis
+    gap: f64
+    /// The size of every item, or of none if they differ, and how many stand side by side.
+    cell: layout.Size
+    columns: u64 = 1
+    mirrored: bool
+    /// The one of its items that is dragged, or lands.
+    own: Option<u64> = .None
+    /// The item that is out of its place, as it is on its way.
+    lift: Option<u64> = .None
+    /// Where the gap is, counted without that one.
+    slot: Option<u64> = .None
+    /// The size of the gap.
+    size: layout.Size = layout.Size {}
+    /// The item that lands: it shows once the preview is there.
+    landing: Option<u64> = .None
+    /// The items move out of the way.
+    moves: bool = false
+    /// The item that Tab leads to.
+    current: u64 = 0
+}
+
+/// A list of `count` items, which the user puts in order. `id` names an item: it stays the same wherever
+/// the item is, and no two of a group have the same. `name` is what a screen reader calls it. `body`
+/// declares what is in an item, for the preview as well. The app hears of a move and makes it.
+pub fn sortable<Msg: Storable>(
+    mut v: native.View<Msg>, key: str, count: u64, id: (u64) -> str, name: (u64) -> str, send: (move SortEvent) -> Msg,
+    move o: SortOptions = SortOptions {}, body: (mut native.View<Msg>, u64) -> (),
+) {
+    let me = v.next_id(key)
+    let s = Sorting {
+        id: me, rows: sortable_rows(me), count, gap: o.gap.max(0.0), mirrored: match o.style.reading { .Ltr => false, .Rtl => true, .Auto => v.is_rtl() },
+        axis: if o.axis == .Grid && !(o.cell.w > 0.0 && o.cell.h > 0.0) { .Vertical } else { o.axis },
+        kind: if o.group.is_empty() { "list $me" } else { o.group.clone() },
+        cell: if o.axis == .Horizontal { layout.Size {} } else { o.cell },
+    }
+    if s.axis == .Grid && v.bounds_of(s.rows) is .Some(b) { s.columns = dnd.columns_in(b.w, s.cell.w, s.gap) }
+    let at = DropState {}
+    let d = take_drag(mut v)
+    if d.stage != .Idle && d.item.kind == s.kind { at = sort_drag(mut v, mut s, mut d, o, id) }
+    if v.take(me) is .Some(.Drop { what: .Item { value, .. }, .. }) {
+        let to = if d.by_keys && d.place is .Some(p) { p.slot } else { s.slot_of(v, d, id) }
+        d.list = me
+        d.index = to
+        if s.own != .Some(to) { v.send(send(.Moved { id: value.clone(), from: s.own, to })) }
+    }
+    keep_drag(mut v, move d)
+    let current = v.beside(me, "current")
+    if s.landing is .Some(i) { v.keep(current, .Number(i.to_f64())) }
+    s.current = std.num.min(v.number(current).max(0.0).to_u64(), count.saturating_sub(1))
+
+    let look = o.style.clone()
+    if o.highlight && (at.over || at.refused) { look = target_look(move look, at, v.colors()) }
+    let access = native.Access { role: .List, label: o.label.clone(), disabled: !o.enabled }
+    if s.cell.h > 0.0 {
+        look.box.overflow_x = .Hidden
+        look.box.overflow_y = .Scroll
+        let _ = v.open(key, dimmed(move look, o.enabled), native.WANTS_SCROLL, move access, .Scroll(native.ScrollAxes {}))
+        sort_cells(mut v, s, o, id, name, send, body)
+    } else {
+        let _ = v.open(key, dimmed(move look, o.enabled), 0, move access)
+        sort_all(mut v, s, o, id, name, send, body)
+    }
+    v.close()
+}
+
+/// The node with the items of a list, and the one that keeps the place free.
+priv fn sortable_rows(list: u64) -> u64 { native.child_id(list, "items", 0) }
+priv fn sortable_gap(list: u64) -> u64 { native.child_id(sortable_rows(list), SORT_GAP, 0) }
+/// Its key, which stands beside those of the items: no `id` an app gives.
+priv const SORT_GAP: str = "\u{0}gap"
+
+/// Finds out what a drag means to the list. Returns whether something from elsewhere is over it that it
+/// takes, or does not take.
+priv fn sort_drag<Msg>(mut v: native.View<Msg>, mut s: Sorting, mut d: dnd.Drag, o: SortOptions, id: (u64) -> str) -> DropState {
+    // One that is in what is dragged, or in its preview, has no part in it.
+    if v.is_inside(v.here(), d.source) { return DropState {} }
+    if d.stage == .Held {
+        s.tell(mut v, mut d, o, d.list == s.id)
+        return DropState {}
+    }
+    s.moves = !v.env().reduced_motion
+    s.size = d.size
+    let from_here = d.list == s.id
+    if from_here || d.stage == .Landing { s.own = s.find(d, id) }
+    // The app may have changed the list meanwhile.
+    if from_here && s.own is .Some(i) { d.index = i }
+    if d.stage == .Landing {
+        // A `draggable` that nothing took goes back by itself.
+        if d.list != 0 || d.dropped { s.landing = s.own }
+        return DropState {}
+    }
+    s.lift = s.own
+    s.tell(mut v, mut d, o, from_here && s.own.is_some())
+    if d.over != s.id {
+        // As long as no other list has it, its place stays free.
+        let elsewhere = d.target(d.over) is .Some(t) && t.lane.is_some()
+        if !elsewhere { s.slot = s.own }
+        return DropState { refused: o.enabled && d.refuser() == s.id }
+    }
+    let known: Option<u64> = if d.place is .Some(p) && p.list == s.id { .Some(p.slot) } else { .None }
+    s.slot = if known.is_some() { known } else { s.own }
+    let slot = if d.by_keys && known is .Some(n) { std.num.min(n, s.others()) } else { s.slot_of(v, d, id) }
+    if known != .Some(slot) {
+        d.place = .Some(dnd.Place { list: s.id, slot })
+        v.animate()
+    }
+    s.slot = .Some(slot)
+    DropState { over: s.own.is_none() }
+}
+
+/// Tells the drag what the list takes.
+priv fn Sorting.tell<Msg>(s: Sorting, mut v: native.View<Msg>, mut d: dnd.Drag, o: SortOptions, own: bool) {
+    let lane = dnd.Lane { slots: s.others() + 1, axis: s.axis, mirrored: s.mirrored, columns: s.columns }
+    if d.hear(dnd.Target { id: s.id, takes: o.enabled && (o.takes || own), label: o.label.clone(), lane: .Some(lane) }) { v.animate() }
+}
+
+/// How many items it has without the one that is dragged.
+priv fn Sorting.others(s: Sorting) -> u64 { if s.own.is_some() { s.count - 1 } else { s.count } }
+
+/// The index of the dragged item. It is where it was, or where it was dropped, in most cases.
+priv fn Sorting.find(s: Sorting, d: dnd.Drag, id: (u64) -> str) -> Option<u64> {
+    if d.list == s.id && d.index < s.count && id(d.index) == d.item.value { return .Some(d.index) }
+    for i in 0..s.count { if id(i) == d.item.value { return .Some(i) } }
+    .None
+}
+
+/// The node of the item with this index.
+priv fn Sorting.node(s: Sorting, i: u64, id: (u64) -> str) -> u64 { native.child_id(s.rows, id(i), 0) }
+
+/// The place that the dragged thing goes to from where it is.
+priv fn Sorting.slot_of<Msg>(s: Sorting, v: native.View<Msg>, d: dnd.Drag, id: (u64) -> str) -> u64 {
+    let at = v.bounds_now(s.rows) ?? layout.Rect {}
+    let corner = d.corner()
+    if s.axis == .Grid {
+        let to = d.middle()
+        let x = if s.mirrored { at.x + at.w - to.x } else { to.x - at.x }
+        return dnd.slot_in_grid(s.others(), s.cell, s.gap, s.columns, layout.Point { x, y: to.y - at.y })
+    }
+    if s.cell.h > 0.0 { return dnd.slot_in_rows(s.others(), s.cell.h, s.gap, corner.y - at.y) }
+    let sizes: Vec<f64> = []
+    for i in 0..s.count {
+        if s.own == .Some(i) { continue }
+        let b = v.mem.bounds_of(s.node(i, id)) ?? layout.Rect {}
+        sizes.push(if s.axis == .Vertical { b.h } else { b.w })
+    }
+    let lead = if s.axis == .Vertical { corner.y - at.y } else if s.mirrored { at.x + at.w - corner.x - d.size.w } else { corner.x - at.x }
+    dnd.slot_at(sizes, s.gap, lead)
+}
+
+/// Declares every item, and lets the layout find their places.
+priv fn sort_all<Msg: Storable>(
+    mut v: native.View<Msg>, s: Sorting, o: SortOptions, id: (u64) -> str, name: (u64) -> str, send: (move SortEvent) -> Msg,
+    body: (mut native.View<Msg>, u64) -> (),
+) {
+    let look = style.new().gap(s.gap).shrink(0.0)
+    if s.axis == .Horizontal { look.box.dir = .Row }
+    let _ = v.open("items", move look)
+    let seen: u64 = 0
+    for i in 0..s.count {
+        if s.lift != .Some(i) {
+            if s.slot == .Some(seen) { sort_gap(mut v, s, .None) }
+            seen += 1
+        }
+        sort_item(mut v, s, o, i, .None, id, name, send, body)
+    }
+    if s.slot is .Some(n) && n >= seen { sort_gap(mut v, s, .None) }
+    v.close()
+}
+
+/// Declares the items in view, each at its place.
+priv fn sort_cells<Msg: Storable>(
+    mut v: native.View<Msg>, s: Sorting, o: SortOptions, id: (u64) -> str, name: (u64) -> str, send: (move SortEvent) -> Msg,
+    body: (mut native.View<Msg>, u64) -> (),
+) {
+    let step = s.cell.h + s.gap
+    let places = s.count + (if s.slot.is_some() { 1 } else { 0 }) - (if s.lift.is_some() { 1 } else { 0 })
+    let lines = (places + s.columns - 1) / s.columns
+    let room = match v.bounds_of(s.id) { .Some(b) => b.h, .None => 0.0 }
+    let top = v.scroll_of(s.id).y.max(0.0)
+    let first = (top / step).to_u64().saturating_sub(2) * s.columns
+    let end = std.num.min((((top + room) / step).to_u64() + 3) * s.columns, places)
+    let _ = v.open("items", style.new().shrink(0.0).h((lines.to_f64() * step - s.gap).max(0.0)))
+    // Not only those in view: the pointer belongs to the one it drags, and the keyboard would lose its
+    // place without the one that has the focus. All come in the order of the list.
+    let kept: Vec<u64> = []
+    if s.lift is .Some(i) { kept.push(i) }
+    if s.count > 0 && s.lift != .Some(s.current) { if s.lift is .Some(i) && s.current < i { kept = [s.current, i] } else { kept.push(s.current) } }
+    let shown: Vec<u64> = []
+    let next: u64 = 0
+    for n in first..end {
+        let i = s.item_at(n)
+        if s.slot == .Some(n) || i >= s.count { continue }
+        while next < kept.len() && kept[next] <= i { if kept[next] < i { shown.push(kept[next]) }; next += 1 }
+        shown.push(i)
+    }
+    while next < kept.len() { shown.push(kept[next]); next += 1 }
+    for i in shown { sort_item(mut v, s, o, i, .Some(s.place(s.place_of(i))), id, name, send, body) }
+    // A thing that is moved with keys may go where nobody looks yet.
+    if s.slot is .Some(n) { sort_gap(mut v, s, .Some(s.place(n))) }
+    v.close()
+}
+
+/// Where the item at the place `n` stands if all have one size.
+priv fn Sorting.place(s: Sorting, n: u64) -> style.Style {
+    let look = style.new().absolute().top((n / s.columns).to_f64() * (s.cell.h + s.gap)).h(s.cell.h)
+    if s.axis == .Vertical { return (move look).left(0.0).right(0.0) }
+    let x = (n % s.columns).to_f64() * (s.cell.w + s.gap)
+    (if s.mirrored { (move look).right(x) } else { (move look).left(x) }).w(s.cell.w)
+}
+
+/// The index of the item at the place `n`, which is not the gap.
+priv fn Sorting.item_at(s: Sorting, n: u64) -> u64 {
+    let i = if s.slot is .Some(at) && n > at { n - 1 } else { n }
+    if s.lift is .Some(l) && i >= l { i + 1 } else { i }
+}
+
+/// The place of the item with this index.
+priv fn Sorting.place_of(s: Sorting, i: u64) -> u64 {
+    let n = if s.lift is .Some(l) && i > l { i - 1 } else { i }
+    if s.slot is .Some(at) && n >= at { n + 1 } else { n }
+}
+
+priv fn sort_gap<Msg>(mut v: native.View<Msg>, s: Sorting, move at: Option<style.Style>) {
+    let look = match move at { .Some(p) => move p, .None => style.new().shrink(0.0).size(s.size.w, s.size.h) }
+    // It is as wide as the list, which may be another one than the thing comes from.
+    if s.axis == .Vertical { look.box.width = .Auto }
+    let _ = v.add(SORT_GAP, .View, move look)
+}
+
+/// Declares one item, `at` its place if all have one size, and what follows the pointer if it is on its way.
+priv fn sort_item<Msg: Storable>(
+    mut v: native.View<Msg>, s: Sorting, o: SortOptions, i: u64, move at: Option<style.Style>, id: (u64) -> str, name: (u64) -> str,
+    send: (move SortEvent) -> Msg, body: (mut native.View<Msg>, u64) -> (),
+) {
+    let key = id(i)
+    let node = v.next_id(key)
+    let whole = o.handle == .Whole
+    let handle = if whole { node } else { native.child_id(node, "grip", 0) }
+    let label = name(i)
+    let c = v.colors()
+    let lift = s.lift == .Some(i)
+    let landing = s.landing == .Some(i)
+    if drag_source(mut v, node, handle, dnd.Item { kind: s.kind.clone(), value: key.clone(), label: label.clone() }, o.enabled, true) {
+        v.send(send(.Pressed { id: key.clone() }))
+    }
+    let d = take_drag(mut v)
+    if d.source == node && d.list == 0 { sort_begin(v, s, i, node, mut d) }
+    sort_focus(mut v, s, i, handle, d.by_keys && d.stage == .Moving, id)
+    if !whole && o.enabled && v.take(node) is .Some(.Press { .. }) { v.send(send(.Pressed { id: key.clone() })) }
+    if landing && d.source != node {
+        // It is in another list now, and the keyboard goes there with it.
+        d.source = node
+        d.handle = handle
+        if d.by_keys { v.ask(.Focus(handle)) }
+    }
+
+    let look = style.new().shrink(0.0)
+    if !whole { look = (move look).row().items(.Center).gap(8.0) }
+    if whole { look = (move look).cursor(drag_cursor(d, node, o.enabled)) }
+    look = (move look).with(o.item.clone())
+    let floats = look.clone()
+    if at is .Some(p) { look = (move look).with(p.clone()) }
+    if lift { look = floating(move look, d.size).absolute().left(d.home.x).top(d.home.y) }
+    if lift || landing { look = (move look).opacity(0.0) } else if s.moves { look = (move look).transition(gliding()) }
+    if whole {
+        look = ring(move look, v.mem.state(node), c)
+        // What scrolls cuts off what stands out of it.
+        if s.cell.h > 0.0 { look.look.outline.offset = -look.look.outline.width }
+    }
+    if is_armed(d, node, v.env()) { look = (move look).shadow(lift_shadow()) }
+    let says = d.by_keys && d.source == node
+    if landing && v.bounds_of(node) is .Some(b) && b.w > 0.0 { d.size = layout.Size { w: b.w, h: b.h } }
+    let cursor = drag_cursor(d, node, o.enabled)
+    // What is in it may be a target, or a list of its own.
+    keep_drag(mut v, move d)
+    let stop = if s.current == i { native.TAB_STOP } else { 0 }
+    let wants = if o.enabled { source_wants(true) & ~native.TAB_STOP | stop } else { native.DISABLED }
+    let access = native.Access { role: .ListItem, label: label.clone(), hint: if whole && o.enabled { o.words.hint.clone() } else { "" }, disabled: !o.enabled }
+    // The list does not tell if it only has the items in view.
+    if at.is_some() { access.position = (i + 1).to_u32(); access.count = s.count.to_u32() }
+    let _ = v.open(key, move look, if whole { wants } else if o.enabled { native.WANTS_PRESS } else { 0 }, move access)
+    if whole { body(mut v, i) } else {
+        let grip = native.Access { role: .Button, label: o.words.grip.replace("{item}", label), hint: if o.enabled { o.words.hint.clone() } else { "" }, disabled: !o.enabled }
+        let hold = ring(style.new().cursor(cursor), v.mem.state(handle), c)
+        sort_inside(mut v, o, i, wants, move grip, move hold, body)
+    }
+    if says { drag_says(mut v, o.words) }
+    if lift || landing {
+        open_preview(mut v, node, (move floats).with(o.lifted.clone()), .None)
+        if whole { body(mut v, i) } else { sort_inside(mut v, o, i, 0, native.Access {}, style.new(), body) }
+        v.close_overlay()
+    }
+    v.close()
+}
+
+/// An item with a grip.
+priv fn sort_inside<Msg>(
+    mut v: native.View<Msg>, o: SortOptions, i: u64, wants: u32, move access: native.Access, move hold: style.Style, body: (mut native.View<Msg>, u64) -> (),
+) {
+    let touch = v.env().touch
+    let room = if touch { 44.0 } else { 24.0 }
+    let look = (move hold).center().shrink(0.0).size(room, room).rounded(small_radius(v.colors())).color(v.colors().muted_foreground)
+    let first = o.handle == .Start
+    if !first { let _ = v.open("content", style.new().grow(1.0).min_w(0.0)); body(mut v, i); v.close() }
+    let _ = v.open("grip", move look, wants, move access)
+    icon(mut v, "icon", if o.axis == .Horizontal { icons.GRIP_HORIZONTAL } else { icons.GRIP_VERTICAL })
+    v.close()
+    if first { let _ = v.open("content", style.new().grow(1.0).min_w(0.0)); body(mut v, i); v.close() }
+}
+
+/// A drag of an item of this list has begun.
+priv fn sort_begin<Msg>(v: native.View<Msg>, s: Sorting, i: u64, node: u64, mut d: dnd.Drag) {
+    let (all, one) = (v.bounds_now(s.rows) ?? layout.Rect {}, v.bounds_now(node) ?? layout.Rect {})
+    d.list = s.id
+    d.index = i
+    d.home = layout.Rect { x: one.x - all.x, y: one.y - all.y, w: one.w, h: one.h }
+    if d.by_keys {
+        d.over = s.id
+        d.place = .Some(dnd.Place { list: s.id, slot: i })
+    }
+}
+
+/// The arrow keys lead from item to item while none is picked up. Tab leads to one of them only.
+priv fn sort_focus<Msg>(mut v: native.View<Msg>, s: Sorting, i: u64, handle: u64, moving: bool, id: (u64) -> str) {
+    if v.mem.state(handle).focused && s.current != i { v.keep(v.beside(s.id, "current"), .Number(i.to_f64())) }
+    if moving || !v.mem.state(handle).focused { return }
+    let .Some(k) = v.key_at(handle) else { return }
+    if k.mods != 0 || s.count == 0 { return }
+    let lane = dnd.Lane { slots: s.count, axis: s.axis, mirrored: s.mirrored, columns: s.columns }
+    let to: Option<u64> = match k.key {
+        "Home" => .Some(0)
+        "End" => .Some(s.count - 1)
+        other => match dnd.Way.of(other) { .Some(way) => lane.step(i, way), .None => .None }
+    }
+    let .Some(n) = to else { return }
+    v.stop()
+    if n == i { return }
+    v.keep(v.beside(s.id, "current"), .Number(n.to_f64()))
+    let next = s.node(n, id)
+    let target = if handle == s.node(i, id) { next } else { native.child_id(next, "grip", 0) }
+    v.ask(.Focus(target))
+    v.ask(.Reveal(next))
+}

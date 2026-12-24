@@ -1,0 +1,110 @@
+/// An app in the real window whose work is done by other threads: `checks work`.
+namespace checks
+
+/// `loop.c`: a loop of the system that runs while the app waits.
+priv shareable extern service Loops {
+    fn begin(ms: f64) -> u32 = "ck_loop"
+    fn inside() -> u32 = "ck_inside"
+}
+
+@derive(Copy) priv enum Deed {
+    /// Counts to so many, with a message for each and one for how far it is.
+    Count(u64)
+    /// Goes on until somebody ends it, and says so by itself.
+    Hang
+    /// Tells every 5 ms how far it is, so many times.
+    Tick(u64)
+}
+
+@derive(Copy) priv enum Note {
+    Begin
+    Line(u64)
+    At(u64)
+    Counted(u64)
+    /// The panel goes, and its work with it.
+    Drop
+    Ended
+    Ticked
+}
+
+priv struct Desk {
+    begun: bool = false
+    lines: Vec<u64> = []
+    /// The view that work belongs to.
+    panel: bool = false
+    /// How many messages came while the system's loop ran, and whether it ran.
+    inside: u64 = 0
+    loops: bool = false
+}
+
+priv fn do_deed(move d: Deed, mut t: work.Task<Note>) -> Note needs { desktop.Bell } {
+    match move d {
+        .Count(n) => {
+            for i in 0..n { if !t.tell(.Line(i)) || !t.latest(.At(i)) { break } }
+            .Counted(n)
+        }
+        .Hang => {
+            while t.wait(1000.0) {}
+            // Of what it returns nobody hears.
+            let _ = desktop.tell<Note>(.Ended)
+            .Counted(0)
+        }
+        .Tick(n) => {
+            for i in 0..n {
+                let _ = t.latest(.At(i))
+                if !t.wait(5.0) { break }
+            }
+            .Ticked
+        }
+    }
+}
+
+priv fn draw_desk(s: Desk, mut v: native.View<Note>) {
+    if !s.begun { v.send(.Begin) }
+    v.text("lines", "${s.lines.len()} lines")
+    if s.panel { v.text("panel", "It works") }
+}
+
+/// Runs the app until it has gone through everything.
+fn check_work(mut r: Report) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks, desktop.Host, desktop.Bell, Loops } {
+    let failed: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let from = std.sys.Clock.now()
+    let code = desktop.run_working<Desk, Note, Deed>("Work", 320.0, 200.0, Desk {}, draw_desk, { mut s, move m, mut cx =>
+        let told = Report {}
+        on_note(mut s, move m, mut cx, mut told)
+        let _ = failed.fetch_add(told.failed, .AcqRel)
+    }, do_deed)
+    r.failed += failed.load(.Acquire)
+    r.check("the window opened", "$code", "0")
+    r.check("and closed as soon as the app was done", "${(std.sys.Clock.now() - from) / 1000000000 < 20}", "true")
+}
+
+priv fn on_note(mut s: Desk, move m: Note, mut cx: native.Cx<Note>, mut r: Report) needs { std.sys.Stdio, Loops } {
+    match move m {
+        .Begin => if !s.begun {
+            s.begun = true
+            work.start(mut cx, "count", Deed.Count(500))
+        }
+        .Line(i) => s.lines.push(i)
+        .At(_) => if Loops.inside() != 0 { s.inside += 1 }
+        .Counted(n) => {
+            r.check("work on another thread brings its result", "$n", "500")
+            r.check("and all its messages in order", "${s.lines == [i for i in 0..500]}", "true")
+            s.panel = true
+            work.start(mut cx, "hang", Deed.Hang, within: ["panel"])
+            cx.after(100.0, .Drop)
+        }
+        .Drop => s.panel = false
+        .Ended => {
+            r.check("work ends with its view, and any thread can tell the app so", "${s.panel}", "false")
+            s.loops = Loops.begin(400.0) != 0
+            work.start(mut cx, "tick", Deed.Tick(60))
+        }
+        .Ticked => {
+            if s.loops { r.check("the app goes on inside a loop of the system", "${s.inside > 20}", "true") }
+            // The window closes all the same.
+            work.start(mut cx, "hang", Deed.Hang)
+            cx.quit()
+        }
+    }
+}

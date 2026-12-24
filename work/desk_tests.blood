@@ -1,0 +1,311 @@
+/// Works on real threads, with an app that is only a list of what it heard.
+namespace work
+
+@derive(Copy) priv enum J {
+    Double(u64)
+    /// Says `n` numbers in order.
+    Say(u64)
+    /// Tells how far it is `n` times, then waits to be told to end.
+    Tick(u64)
+    /// Waits for ever, as a scope does: `after` it says how that ended.
+    Hang
+    /// Waits, and does not care whether anybody cancelled it.
+    Stubborn(f64)
+    /// Repeats what it hears.
+    Echo
+    Two(u64)
+    Busy(u64)
+    /// Says `n` numbers, and with each how far it is.
+    Both(u64)
+}
+
+@derive(Eq, Show) priv enum M { Got(u64), Said(u64), At(u64), Heard(str), Late, Hung(bool) }
+
+priv fn do_j(move j: J, mut t: Task<M>) -> M needs { std.tasks.Tasks, std.sys.Clock } {
+    match move j {
+        .Double(n) => .Got(n * 2)
+        .Say(n) => {
+            for i in 0..n { if !t.tell(.Said(i)) { break } }
+            .Got(n)
+        }
+        .Tick(n) => {
+            for i in 0..n { let _ = t.latest(.At(i)) }
+            let _ = t.heard()
+            .Got(n)
+        }
+        .Hang => {
+            let ok = try { std.tasks.sleep(std.time.seconds(60))?; true } catch { std.tasks.Cancelled {} => false }
+            .Hung(ok)
+        }
+        .Stubborn(ms) => {
+            std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+            .Got(1)
+        }
+        .Echo => {
+            while t.heard() is .Bytes(b) { let _ = t.tell(.Heard(std.text.from_utf8_lossy(b))) }
+            .Heard("end")
+        }
+        .Both(n) => {
+            for i in 0..n { let _ = t.latest(.At(i)) && t.tell(.Said(i)) }
+            .Got(n)
+        }
+        .Two(n) => {
+            // The second step starts from what the first one gave.
+            let first = if t.wait(20.0) { n + 1 } else { 0 }
+            .Got(first * 10)
+        }
+        .Busy(ms) => {
+            let until = std.perf.now_ns() + ms * 1000000
+            while std.perf.now_ns() < until {}
+            .Got(ms)
+        }
+    }
+}
+
+/// What came in one letter waits in `heard`.
+priv struct App { desk: Desk, heard: std.sync.Mutex<Vec<M>> }
+
+/// Hands on what `on` asked for, as the loop of a platform does.
+priv fn App.on(a: App, f: (mut native.Cx<M>) -> ()) {
+    let cx: native.Cx<M> = native.Cx.new(native.Env {})
+    f(mut cx)
+    for c in cx.commands { if c is .Post(p) && p.of == NAME { a.desk.heed(p.bytes, now()) } }
+}
+
+priv fn now() -> f64 { std.perf.now_ns().to_f64() / 1.0e6 }
+
+/// The next message, or `.None` if nothing comes for so long.
+priv fn App.hear(a: App, ms: f64 = 5000.0) -> Option<M> needs { std.sys.Clock } {
+    let until = now() + ms
+    while now() < until {
+        while a.desk.next(now()) is .Some(p) { a.heard.with { mut all => all.append_move(p.open<M>()) } }
+        let first: Option<M> = a.heard.with { mut all => try { Option.Some(all.remove(0)?) } catch { std.NotFound {} => .None } }
+        if first.is_some() { return first }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+/// Everything until the message `last`.
+priv fn App.hear_until(a: App, last: M) -> Vec<M> needs { std.sys.Clock } {
+    let all: Vec<M> = []
+    while a.hear() is .Some(m) {
+        let is_last = m == last
+        all.push(move m)
+        if is_last { break }
+    }
+    all
+}
+
+/// What the loop of a platform does beside the app.
+priv fn hire(a: App) needs { std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let bells = fork { a.desk.toll(|| -> () {}) }
+        let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        while !a.desk.orders.is_closed() {
+            let hand = fork { a.desk.serve<J, M>(do_j) }
+            hands.push_linear(move hand)
+            a.desk.begin()
+            while !a.desk.orders.is_closed() && !a.desk.wants_hand() {
+                a.desk.sweep<J, M>()
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        for h in move hands { std.tasks.Task.join_ok(move h) }
+        std.tasks.Task.join_ok(move bells)
+    }
+}
+
+/// An app that runs as long as `body`.
+priv fn with_app(body: (App) -> ()) needs { std.tasks.Tasks, std.sys.Clock } {
+    let a = App { desk: Desk.new(), heard: std.sync.Mutex.new([]) }
+    scope {
+        let hands = fork { hire(a) }
+        body(a)
+        a.desk.end()
+        std.tasks.Task.join_ok(move hands)
+    }
+    a.close()
+}
+
+priv fn App.close(move a: App) {
+    let App { desk, heard } = move a
+    let _ = std.sync.Mutex.into_inner(move heard)
+    desk.close<J, M>()
+}
+
+test "work brings its result as a message" {
+    let got: Vec<M> = []
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_app { a =>
+            a.on { mut cx => start(mut cx, "a", J.Double(4)) }
+            if a.hear() is .Some(m) { got.push(move m) }
+            a.on { mut cx => start(mut cx, "a", J.Two(1)) }
+            if a.hear() is .Some(m) { got.push(move m) }
+        }
+    }
+    assert got == [.Got(8), .Got(20)]
+}
+
+test "many pieces are done at once, and more than there are threads one after the other" {
+    let n: u64 = 0
+    let from = now()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_app { a =>
+            a.on { mut cx => for _ in 0..200 { start(mut cx, "", J.Stubborn(50.0)) } }
+            for _ in 0..200 { if a.hear() is .Some(.Got(1)) { n += 1 } }
+        }
+    }
+    assert n == 200
+    // One after the other they would take ten seconds.
+    assert now() - from < 3000.0
+}
+
+test "messages come in order, and work waits while too many of them wait" {
+    let all: Vec<M> = []
+    let ahead: u64 = 0
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_app { a =>
+            a.on { mut cx => start(mut cx, "a", J.Say(100), room: 4) }
+            std.sys.Clock.sleep(std.time.millis(50))
+            ahead = a.desk.box.with { b => b.mail.with { mut mail => mail.len() } }
+            all = a.hear_until(.Got(100))
+        }
+    }
+    assert ahead == 4
+    assert all.len() == 101
+    for i in 0..100 { assert all[i] == .Said(i) }
+}
+
+test "of progress only the newest waits" {
+    let all: Vec<M> = []
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_app { a =>
+            a.on { mut cx => start(mut cx, "a", J.Tick(1000)) }
+            std.sys.Clock.sleep(std.time.millis(100))
+            all.push(a.hear() ?? .Late)
+            all.push(a.hear(50.0) ?? .Late)
+            a.on { mut cx => end_input(mut cx, "a") }
+            all.push(a.hear() ?? .Late)
+        }
+    }
+    assert all == [.At(999), .Late, .Got(1000)]
+}
+
+test "a new piece takes the place of the old one of its name" {
+    let all: Vec<M> = []
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_app { a =>
+            a.on { mut cx => start(mut cx, "a", J.Stubborn(60.0)) }
+            std.sys.Clock.sleep(std.time.millis(20))
+            a.on { mut cx => start(mut cx, "a", J.Double(5)) }
+            all.push(a.hear() ?? .Late)
+            all.push(a.hear(200.0) ?? .Late)
+        }
+    }
+    assert all == [.Got(10), .Late]
+}
+
+test "cancelling ends whatever the work waits for" {
+    let from = now()
+    let none = false
+    let left: u64 = 9
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_app { a =>
+            a.on { mut cx =>
+                start(mut cx, "a", J.Hang)
+                start(mut cx, "b", J.Hang, group: "g")
+                start(mut cx, "c", J.Echo, group: "g")
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+            a.on { mut cx =>
+                cancel(mut cx, "a")
+                cancel_group(mut cx, "g")
+            }
+            none = a.hear(100.0).is_none()
+            left = a.desk.busy()
+        }
+    }
+    assert none && left == 0
+    assert now() - from < 5000.0
+}
+
+test "work ends with its time" {
+    let all: Vec<M> = []
+    let patience: f64 = 0.0
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_app { a =>
+            a.on { mut cx => start(mut cx, "a", J.Hang, limit: 80.0, late: .Some(M.Late)) }
+            patience = a.desk.patience(now())
+            all.push(a.hear() ?? .Got(0))
+            all.push(a.hear(100.0) ?? .Got(0))
+            // In time nobody hears of the limit.
+            a.on { mut cx => start(mut cx, "a", J.Double(1), limit: 80.0, late: .Some(M.Late)) }
+            all.push(a.hear() ?? .Got(0))
+            all.push(a.hear(150.0) ?? .Got(0))
+        }
+    }
+    assert all == [.Late, .Got(0), .Got(2), .Got(0)]
+    assert patience > 40.0 && patience <= 80.0
+}
+
+test "the app talks to running work" {
+    let all: Vec<M> = []
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_app { a =>
+            a.on { mut cx =>
+                start(mut cx, "a", J.Echo)
+                send_text(mut cx, "a", "one")
+                send(mut cx, "a", [116, 119, 111])
+                send_text(mut cx, "nobody", "x")
+                end_input(mut cx, "a")
+            }
+            all = a.hear_until(.Heard("end"))
+        }
+    }
+    assert all == [.Heard("one"), .Heard("two"), .Heard("end")]
+}
+
+test "the end of the app waits only for work that lasts" {
+    let from = now()
+    provide { std.sys.Host, std.tasks.PoolTasks } { with_app { a => a.on { mut cx => start(mut cx, "a", J.Hang) } } }
+    assert now() - from < 5000.0
+    from = now()
+    provide { std.sys.Host, std.tasks.PoolTasks } { with_app { a => a.on { mut cx => start(mut cx, "a", J.Two(1), lasts: true) } } }
+    assert now() - from >= 20.0
+    // But not longer than its limit.
+    from = now()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_app { a => a.on { mut cx => start(mut cx, "a", J.Hang, lasts: true, limit: 50.0) } }
+    }
+    assert now() - from < 5000.0
+}
+
+test "without threads the work is done in steps" {
+    let a = App { desk: Desk.new(), heard: std.sync.Mutex.new([]) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        a.on { mut cx =>
+            start(mut cx, "a", J.Say(100), room: 2)
+            start(mut cx, "b", J.Double(3))
+            start(mut cx, "c", J.Double(4))
+            cancel(mut cx, "c")
+        }
+        assert a.desk.step<J, M>(do_j)
+        assert a.hear_until(.Got(100)).len() == 101
+        assert a.desk.step<J, M>(do_j) && a.hear() == .Some(.Got(6))
+        assert a.desk.step<J, M>(do_j) && a.desk.next(now()).is_none()
+        assert !a.desk.step<J, M>(do_j)
+        // Of progress the app gets the newest here as well, and none along with the result.
+        a.on { mut cx => start(mut cx, "p", J.Both(3)) }
+        assert a.desk.step<J, M>(do_j)
+        assert a.hear_until(.Got(3)) == [.Said(0), .Said(1), .Said(2), .Got(3)]
+        // It waits for nothing that cannot come.
+        a.on { mut cx =>
+            start(mut cx, "e", J.Echo)
+            send_text(mut cx, "e", "hi")
+        }
+        assert a.desk.step<J, M>(do_j)
+        assert a.hear_until(.Heard("end")) == [.Heard("hi"), .Heard("end")]
+    }
+    a.close()
+}

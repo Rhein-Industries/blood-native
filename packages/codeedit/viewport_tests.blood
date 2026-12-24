@@ -1,0 +1,329 @@
+// Ported from nsh crates/nsh-base/src/editor/state.rs, layout.rs and hooks.rs beside it
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace codeedit
+
+/// A map with letters 8 wide in rows of 20.
+priv fn letters(text: str, wrap: Option<f64>) -> DisplayMap {
+    DisplayMap.new(editing.Rope.new(text), DisplaySettings { wrap_width: wrap })
+}
+
+priv fn all_rows(d: DisplayMap) -> RowSpan { RowSpan { first: 0, end: d.row_count() } }
+
+priv fn rect(x: f64, y: f64, w: f64, h: f64) -> layout.Rect { layout.Rect { x, y, w, h } }
+
+priv fn point(x: f64, y: f64) -> layout.Point { layout.Point { x, y } }
+
+priv fn same_rect(a: layout.Rect, b: layout.Rect) -> bool { a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h }
+
+priv fn same_rects(a: [layout.Rect], b: [layout.Rect]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !same_rect(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// ---- Places in the text ----
+
+test "a wrapped row's carets and selections count its indent once" {
+    let d = letters("    aaaa bbbb cccc dddd\n", .Some(80.0))
+    let row = d.row(1)
+    assert !row.first && row.indent == 32.0
+    let start = row.range.start
+    assert same_rect(d.caret_rect(start + 1, 2.0), rect(39.0, 20.0, 2.0, 20.0))
+    assert d.offset_at_point(point(41.0, 30.0)) == start + 1
+    // The first row is covered to its end, the next from the left edge on.
+    let end = d.row(0).range.end
+    let rects = d.range_rects(sp(0, end + 2), all_rows(d), false)
+    assert same_rects(rects, [rect(0.0, 0.0, d.x_in(0, end), 20.0), rect(0.0, 20.0, 48.0, 20.0)])
+}
+
+test "a selection shows the line breaks in it" {
+    let d = letters("ab\n\ncd", .None)
+    let selections = editing.Selections.single(editing.Selection { anchor: 1, head: 5 })
+    // A space more for each, and for the empty line only that.
+    let rects = d.selection_rects(selections, all_rows(d))
+    let expected = [rect(8.0, 0.0, 16.0, 20.0), rect(0.0, 20.0, 8.0, 20.0), rect(0.0, 40.0, 8.0, 20.0)]
+    assert same_rects(rects, expected)
+    assert same_rects(d.range_rects(sp(1, 5), RowSpan { first: 2, end: 3 }, false), [rect(0.0, 40.0, 8.0, 20.0)])
+    assert d.selection_rects(editing.Selections.single(editing.Selection.caret(1)), all_rows(d)).is_empty()
+    assert same_rects(d.caret_rects(selections, all_rows(d), 2.0), [rect(7.0, 40.0, 2.0, 20.0)])
+    assert d.caret_rects(selections, RowSpan { first: 0, end: 2 }, 2.0).is_empty()
+}
+
+test "the active rows are those of a caret's line" {
+    let d = letters("aaaa bbbb\ncc\ndd", .Some(40.0))
+    assert d.row_count() == 4
+    let carets = editing.Selections.new([editing.Selection.caret(1), editing.Selection { anchor: 10, head: 12 }], 0)
+    assert d.active_rows(carets, all_rows(d)) == [0, 1]
+    assert d.active_rows(carets, RowSpan { first: 1, end: 4 }) == [1]
+    assert d.bytes_in(RowSpan { first: 1, end: 3 }) == sp(5, 12)
+}
+
+test "carets and selections pass a block by" {
+    let d = letters("ab\ncd\nef", .None)
+    d.set_blocks([Block { line: 0, height: 50.0 }])
+    assert same_rect(d.caret_rect(4, 0.0), rect(8.0, 70.0, 0.0, 20.0))
+    let rects = d.selection_rects(editing.Selections.single(editing.Selection { anchor: 0, head: 5 }), all_rows(d))
+    assert same_rects(rects, [rect(0.0, 0.0, 24.0, 20.0), rect(0.0, 70.0, 16.0, 20.0)])
+    assert d.content_size(0.0, .Nothing).h == 110.0
+    assert d.pointer_place(point(3.0, 40.0)) is .None
+    assert d.pointer_place(point(3.0, 75.0)) == Option.Some(editing.RowPlace { row: 1, x: 3.0 })
+    assert d.pointer_place(point(3.0, -1.0)) is .None
+    // Below the text there is no row.
+    assert d.pointer_place(point(3.0, 500.0)) == Option.Some(editing.RowPlace { row: 3, x: 3.0 })
+}
+
+test "a press beside a block is on the row it stands at" {
+    let d = letters("aaaa bbbb cccc\nxy", .Some(80.0))
+    d.set_blocks([Block { line: 0, above: true, height: 10.0 }, Block { line: 0, height: 30.0, item: 1 }])
+    assert [d.row_top(row) for row in 0..3] == [10.0, 30.0, 80.0]
+    assert d.is_in_block(5.0) && d.is_in_block(60.0)
+    assert d.offset_at_point(point(17.0, 5.0)) == 2
+    assert d.offset_at_point(point(17.0, 60.0)) == d.row(1).range.start + 2
+    // Past its end: that end, not the next line's.
+    assert d.offset_at_point(point(300.0, 60.0)) == 14
+}
+
+test "a page moves by the height of the view, blocks counted" {
+    let options = editing.EditOptions { page_rows: page_rows(80.0, 20.0) }
+    let e = CodeEditor.new("a\nb\nc\nd\ne\nf", options, editing.CodeRules {})
+    let d = DisplayMap.new(e.text(), DisplaySettings {})
+    d.set_blocks([Block { line: 0, height: 50.0 }])
+    assert e.options().page_rows == 3
+    // From row 0, 60 further is in the block: the row after it.
+    e.run(.Edit(.PageDown { select: false }), d)
+    assert e.selections().primary().head == 2
+    // From 70 to 130.
+    e.run(.Edit(.PageDown { select: false }), d)
+    assert e.selections().primary().head == 8
+    e.run(.Edit(.PageUp { select: true }), d)
+    assert e.selections().primary().range() == sp(2, 8)
+}
+
+test "indent guides stop at a block" {
+    let d = letters("a {\n    b\n    c\n}", .None)
+    d.set_blocks([Block { line: 1, height: 30.0 }])
+    assert d.guides_in(all_rows(d)) == [
+        GuideRows { x: 0.0, rows: RowSpan { first: 1, end: 2 } },
+        GuideRows { x: 0.0, rows: RowSpan { first: 2, end: 3 } },
+    ]
+    d.set_blocks([])
+    assert d.guides_in(all_rows(d)) == [GuideRows { x: 0.0, rows: RowSpan { first: 1, end: 3 } }]
+}
+
+// ---- Rows as text ----
+
+test "a row's text has its tabs as spaces" {
+    let d = letters("a\tb\n\tc\né\t中", .None)
+    let row = d.row_text(0)
+    assert row.text == "a   b"
+    assert row.shown(sp(0, 1)) == sp(0, 1)
+    assert row.shown(sp(1, 2)) == sp(1, 4)
+    assert row.shown(sp(2, 3)) == sp(4, 5)
+    assert row.shown(sp(0, 99)) == sp(0, 5)
+    assert row.offset_of(2) == 1
+    assert row.offset_of(4) == 2
+    assert row.offset_of(5) == 3
+    assert d.row_text(1).text == "    c"
+    assert d.row_text(1).shown(sp(5, 6)) == sp(4, 5)
+    // Counted in bytes, not in chars.
+    let start = d.text().line_start(2)
+    let wide = d.row_text(2)
+    assert wide.text == "é   中"
+    assert wide.shown(sp(start, start + 2)) == sp(0, 2)
+    assert wide.shown(sp(start + 3, start + 6)) == sp(5, 8)
+}
+
+test "a row's text without what a box is for" {
+    let d = letters("a b\tcdef g", .None)
+    d.set_inlays([Inlay { range: sp(4, 8), width: 25.0, item: 7 }])
+    let row = d.row_text(0)
+    assert row.text == "a b  g"
+    assert [one.item for one in row.inlays] == [7]
+    assert row.shown(sp(8, 10)) == sp(4, 6)
+    assert row.shown(sp(5, 7)) == sp(4, 4)
+    assert row.offset_of(4) == 4
+    assert row.offset_of(5) == 9
+}
+
+test "a row is drawn in pieces of one color" {
+    let d = letters("let\tx = 1", .None)
+    let tokens = [
+        TokenSpan { start: 0, end: 3, token: .Keyword },
+        TokenSpan { start: 8, end: 9, token: .Number },
+    ]
+    let pieces = d.pieces(0, tokens)
+    assert [one.text.clone() for one in pieces] == ["let", "x = ", "1"]
+    assert [one.x for one in pieces] == [0.0, 32.0, 64.0]
+    assert [one.width for one in pieces] == [24.0, 32.0, 8.0]
+    assert pieces[0].token == Option.Some(Token.Keyword)
+    assert pieces[1].token is .None
+    assert pieces[2].range == sp(8, 9)
+    // A box and another font are pieces of their own.
+    d.set_inlays([Inlay { range: sp(5, 5), width: 12.0, item: 3 }])
+    d.set_fonts([Face.fixed(10.0, 20.0)], [FontRun { range: sp(6, 7), face: 0 }])
+    let mixed = d.pieces(0, tokens)
+    assert [one.text.clone() for one in mixed] == ["let", "x", "", " ", "=", " ", "1"]
+    assert mixed[2].inlay == Option.Some(3)
+    assert mixed[2].x == 40.0 && mixed[2].width == 12.0
+    assert mixed[4].face == Option.Some(0)
+    assert mixed[6].x == 78.0
+}
+
+test "the pieces of a wrapped line are colored from where it starts" {
+    let d = letters("aaaa bbbb", .Some(40.0))
+    let tokens = [TokenSpan { start: 2, end: 7, token: .String }]
+    assert [one.text.clone() for one in d.pieces(0, tokens)] == ["aa", "aa "]
+    let second = d.pieces(1, tokens)
+    assert [one.text.clone() for one in second] == ["bb", "bb"]
+    assert second[0].token == Option.Some(Token.String) && second[1].token is .None
+}
+
+test "a box makes way for its text when a selection touches that" {
+    // One between chars has no text of its own, and stays.
+    let boxes = [Inlay { range: sp(4, 15), width: 64.0 }, Inlay { range: sp(16, 16), width: 8.0, item: 1 }]
+    let cases: Vec<(u64, u64, u64)> = [(15, 15, 1), (4, 4, 1), (9, 9, 1), (0, 18, 1), (16, 16, 2), (17, 17, 2)]
+    for (start, end, count) in cases {
+        let selections = editing.Selections.single(editing.Selection { anchor: start, head: end })
+        assert inlays_away_from(boxes, selections).len() == count
+    }
+}
+
+// ---- Scrolling ----
+
+test "the rows in view" {
+    let d = letters(std.text.join([std.text.show(i) for i in 0..100], "\n"), .None)
+    let cases: Vec<(f64, f64, u64, u64)> = [
+        (0.0, 100.0, 0, 5),
+        (10.0, 100.0, 0, 6),
+        (20.0, 100.0, 1, 6),
+        (5000.0, 100.0, 99, 100),
+        (0.0, 0.0, 0, 1),
+    ]
+    for (y, height, first, end) in cases {
+        assert d.rows_in(Viewport { y, width: 100.0, height }) == RowSpan { first, end }
+    }
+}
+
+test "the room past the last line" {
+    assert ScrollBeyond.Screen.room(200.0, 20.0) == 180.0
+    assert ScrollBeyond.Nothing.room(200.0, 20.0) == 0.0
+    assert ScrollBeyond.Rows(3).room(200.0, 20.0) == 60.0
+    // A view lower than a row has none.
+    assert ScrollBeyond.Screen.room(10.0, 20.0) == 0.0
+    let d = letters("abc\nd", .None)
+    let size = d.content_size(100.0, .Screen)
+    assert (size.w, size.h) == (40.0, 120.0)
+}
+
+test "the room around the caret fits the view" {
+    assert surrounding_margin(.None, 400.0, 20.0) == 20.0
+    assert surrounding_margin(.None, 40.0, 20.0) == 10.0
+    assert surrounding_margin(.Some(3), 400.0, 20.0) == 60.0
+    // Never more than half of what the caret's row leaves.
+    assert surrounding_margin(.Some(10), 100.0, 20.0) == 40.0
+    assert surrounding_margin(.Some(0), 400.0, 20.0) == 0.0
+    assert surrounding_margin(.Some(2), 10.0, 20.0) == 0.0
+}
+
+test "a view scrolls as little as shows the caret" {
+    let v = Viewport { width: 100.0, height: 100.0 }
+    assert !v.reveal(rect(0.0, 40.0, 2.0, 20.0), 20.0, .None, false)
+    // Below: with a row under it.
+    assert v.reveal(rect(0.0, 200.0, 2.0, 20.0), 20.0, .None, false)
+    assert v.y == 140.0
+    assert v.reveal(rect(0.0, 100.0, 2.0, 20.0), 20.0, .None, false)
+    assert v.y == 80.0
+    assert v.reveal(rect(0.0, 0.0, 2.0, 20.0), 20.0, .None, false)
+    assert v.y == 0.0
+    // Sideways further, so that not each char typed scrolls.
+    assert v.reveal(rect(149.0, 0.0, 2.0, 20.0), 20.0, .None, false)
+    assert v.x == 90.0
+    assert v.reveal(rect(59.0, 0.0, 2.0, 20.0), 20.0, .None, false)
+    assert v.x == 20.0
+    assert !v.reveal(rect(400.0, 0.0, 2.0, 20.0), 20.0, .None, true)
+    assert v.center(rect(0.0, 300.0, 2.0, 20.0))
+    assert v.y == 260.0
+    assert v.clamp(layout.Size { w: 110.0, h: 200.0 })
+    assert v.x == 10.0 && v.y == 100.0
+    let hidden = Viewport {}
+    assert !hidden.reveal(rect(0.0, 400.0, 2.0, 20.0), 20.0, .None, false)
+}
+
+test "an editor grows between its bounds" {
+    let cases: Vec<(u64, Option<u64>, Option<u64>, Option<f64>)> = [
+        (5, .None, .None, .None),
+        (1, .Some(3), .None, .Some(60.0)),
+        (5, .Some(3), .None, .Some(100.0)),
+        (9, .Some(2), .Some(6), .Some(120.0)),
+        // A most below the least is the least.
+        (9, .Some(4), .Some(2), .Some(80.0)),
+    ]
+    for (rows, least, most, height) in cases {
+        assert letters(std.text.repeat("\n", rows - 1), .None).grown_height(least, most) == height
+    }
+}
+
+test "the rows of a page" {
+    assert page_rows(200.0, 20.0) == 9
+    assert page_rows(80.0, 20.0) == 3
+    assert page_rows(30.0, 20.0) == 1
+    assert page_rows(0.0, 20.0) == 1
+}
+
+test "marks on the ruler" {
+    // 2000 points on a ruler of 200: a tenth.
+    assert ruler_place(1000.0, 200.0, 2000.0, 200.0) == (100.0, 20.0)
+    // At least 6 tall, and on the ruler.
+    assert ruler_place(1980.0, 20.0, 2000.0, 200.0) == (194.0, 6.0)
+    // A short text is not stretched.
+    assert ruler_place(40.0, 20.0, 100.0, 200.0) == (40.0, 20.0)
+    assert RulerLane.Right.share() == (2.0 / 3.0, 1.0 / 3.0)
+    assert RulerLane.Full.share() == (0.0, 1.0)
+}
+
+// ---- The gutter ----
+
+test "the gutter has room for the last number" {
+    assert gutter_digits(1) == 2
+    assert gutter_digits(99) == 2
+    assert gutter_digits(100) == 3
+    let d = letters(std.text.repeat("\n", 99), .None)
+    assert d.gutter_widths(GutterSettings { marks: 6.0 }) == GutterWidths { marks: 6.0, numbers: 24.0, folds: 20.0 }
+    assert d.gutter_widths(GutterSettings { numbers: false, folds: false }).total() == 0.0
+}
+
+test "what a press in the gutter is on" {
+    let d = letters("a\nb", .None)
+    d.set_blocks([Block { line: 0, height: 30.0 }])
+    let widths = GutterWidths { marks: 6.0, numbers: 16.0, folds: 20.0 }
+    assert d.gutter_hit(widths, point(2.0, 5.0)) == Option.Some((GutterPart.Marks, 0))
+    assert d.gutter_hit(widths, point(10.0, 5.0)) == Option.Some((GutterPart.Number, 0))
+    assert d.gutter_hit(widths, point(30.0, 55.0)) == Option.Some((GutterPart.Fold, 1))
+    // In the block, past the gutter, below the text.
+    assert d.gutter_hit(widths, point(10.0, 30.0)) is .None
+    assert d.gutter_hit(widths, point(42.0, 5.0)) is .None
+    assert d.gutter_hit(widths, point(10.0, 80.0)) is .None
+}
+
+test "the gutter shows what a line is" {
+    let e = CodeEditor.new("a {\n    b b\n}\nc", editing.EditOptions {}, editing.CodeRules {})
+    let d = DisplayMap.new(e.text(), DisplaySettings { wrap_width: .Some(50.0) })
+    let folds = Folds.new(4)
+    assert d.gutter_cell(e, folds, true, 0) == GutterCell { number: .Some(1), active: true, folded: .Some(false) }
+    assert d.gutter_cell(e, folds, false, 0).folded is .None
+    // Only on the first row of a line.
+    assert !d.row(2).first
+    assert d.gutter_cell(e, folds, true, 2) == GutterCell {}
+    assert d.gutter_cell(e, folds, true, 1).number == Option.Some(2)
+    folds.fold(e.text(), 0)
+    d.set_folds(folds.outer())
+    assert d.gutter_cell(e, folds, true, 0).folded == Option.Some(true)
+    assert d.gutter_row(0) == GutterRow { line: 0, lines: 2, first: true, last: true }
+    assert d.gutter_cell(e, folds, true, 1).number == Option.Some(3)
+}

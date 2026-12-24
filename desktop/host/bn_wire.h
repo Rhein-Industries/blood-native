@@ -797,7 +797,10 @@ enum { BN_POINTS_MOUSE, BN_POINTS_TOUCH, BN_POINTS_PEN, BN_POINTS_ERASER };
 /* A gesture starts, moves, and is cancelled or committed. A button only commits. */
 enum { BN_BACK_START, BN_BACK_MOVE, BN_BACK_CANCEL, BN_BACK_COMMIT };
 /* The code of BN_EV_CLOSE: the user closed the window, quits the app, logs out or shuts down, or
- * another program ends it. The app may turn it down: see BN_OP_ANSWER. */
+ * another program ends it. The app may turn it down: see BN_OP_ANSWER. a: 1 if the system only asks and nothing ends
+ * yet, as before a logout that the user has still to confirm. An app that has something against it answers then, and one
+ * that has not goes on without an answer: it has none by the time it waits for the next event. a: 2 if the app is over
+ * whatever it says. It is told that it quits, not asked. */
 enum { BN_CLOSE_WINDOW, BN_CLOSE_QUIT, BN_CLOSE_LOGOUT, BN_CLOSE_TERMINATE };
 /* BN_EV_FACTS says what surrounds the app besides the window. Send all that the host knows once,
  * before or behind the first BN_EV_ENV, and later what changed. A name that is never sent leaves the app

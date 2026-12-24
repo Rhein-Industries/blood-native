@@ -1,0 +1,329 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/{kit,input_rules,typography,link}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Shortcuts of writing: Markdown that turns into what it stands for while it is typed, addresses
+/// that become links, and typographic characters.
+///
+/// Each is found in the text before the cursor when a character has just been typed, and is a change
+/// of its own, so that Backspace or undo brings back what was typed.
+namespace prose
+
+/// What a leaf in a text counts as when it is searched.
+priv const LEAF: str = "\u{fffc}"
+
+/// The text before the cursor in its textblock, which is where all shortcuts are found.
+priv struct Typed {
+    text: str
+    /// Where the textblock's content starts, and the cursor.
+    start: u64
+    cursor: u64
+}
+
+priv fn typed_before(state: richtext.EditorState) -> Option<Typed> {
+    let cursor = state.selection().cursor() ?? return .None
+    let p = state.doc().resolve(cursor) ?? return .None
+    if !p.parent().is_textblock() || p.parent().kind().is_code() { return .None }
+    if p.marks().any({ m => m.kind.is_code() }) { return .None }
+    let text = p.parent().text_between(state.schema(), 0, p.parent_offset, "", .Some(LEAF))
+    .Some(Typed { text, start: p.start(p.depth), cursor })
+}
+
+/// The position of a byte of the text.
+priv fn Typed.pos(t: Typed, byte: u64) -> u64 { t.start + richtext.utf16_len(t.text[0..byte]) }
+
+/// Turns the shortcut that ends at the cursor into what it stands for.
+priv fn run_shortcut(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
+    let .Some(t) = typed_before(state) else { return false }
+    block_shortcut(state, mut tr, t)? || mark_shortcut(state, mut tr, t)? || image_shortcut(state, mut tr, t)? || link_shortcut(state, mut tr, t)?
+}
+
+/// `# `, `> `, `- `, `1. `, `[ ] `, a fence of code or a line of dashes at the start of a block.
+priv fn block_shortcut(state: richtext.EditorState, mut tr: richtext.Transaction, t: Typed) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let text = std.text.trim_start_view(t.text)
+    if text.len() > 24 || text.is_empty() { return false }
+    let p = state.doc().resolve(t.cursor)?
+    if text == "---" || text == "\u{2014}-" || text == "*** " || text == "___ " {
+        let rule = node_kind(s, "horizontalRule")?
+        if p.parent().content().size() > t.cursor - t.start { return false }
+        tr.transform.delete(s, t.start, t.cursor)?
+        return replace_block(state, mut tr, rule.create(s, no_attrs(), richtext.Fragment.new(), [])?)?
+    }
+    if !text.ends_with(" ") { return false }
+    let word = text[0..text.len() - 1]
+    if word.starts_with("```") || word.starts_with("~~~") { return fence_shortcut(state, mut tr, t, word)? }
+    let hashes = std.text.count(word, "#")
+    if hashes == word.len() && hashes >= 1 && hashes <= 6 {
+        let kind = node_kind(s, "heading")?
+        let attrs = no_attrs().with_u64("level", hashes)
+        if !can_become(state, kind, attrs) { return false }
+        tr.transform.delete(s, t.start, t.cursor)?
+        tr.transform.set_block_type(s, t.start, t.start, kind, attrs)?
+        return true
+    }
+    if word == ">" {
+        if !p.parent().is_textblock() { return false }
+        tr.transform.delete(s, t.start, t.cursor)?
+        return wrap_at(mut tr, s, node_kind(s, "blockquote")?)?
+    }
+    let kind: ListKind = match word {
+        "-" | "*" | "+" => .Bullets,
+        "[ ]" | "[]" | "[x]" | "[X]" => .Tasks,
+        _ => if number_before_dot(word) is .Some(_) { .Numbers } else { return false },
+    }
+    list_shortcut(state, mut tr, t, kind, word)?
+}
+
+priv fn number_before_dot(word: str) -> Option<u64> {
+    if !word.ends_with(".") || word.len() > 10 { return .None }
+    let digits: [u8] = word[0..word.len() - 1]
+    if digits.len == 0 || !digits.all({ b => std.text.is_ascii_digit(b) }) { return .None }
+    (try std.text.parse_u64(word[0..word.len() - 1])).ok()
+}
+
+priv fn list_shortcut(state: richtext.EditorState, mut tr: richtext.Transaction, t: Typed, kind: ListKind, word: str) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let p = state.doc().resolve(t.cursor)?
+    let list = node_kind(s, list_name(kind))?
+    tr.transform.delete(s, t.start, t.cursor)?
+    let is_first_in_item = p.depth >= 2 && is_item(p.node(p.depth - 1), s) && p.index(p.depth - 1) == 0
+    if is_first_in_item {
+        // `- [ ] ` is a task: the list that the dash made becomes one of tasks.
+        if kind != .Tasks || p.node(p.depth - 2).len() != 1 || is_a(p.node(p.depth - 1), s, item_name(kind)) { return false }
+        let at = p.before(p.depth - 2)
+        let old = sure(tr.doc().node_at(at)).to_owned()
+        tr.transform.replace_with(s, at, at + old.size(), [list_as(old, s, kind)?])?
+        if word.ends_with("x]") || word.ends_with("X]") { tr.transform.set_node_attr(s, at + 1, "checked", .Bool(true))? }
+        tr.set_selection(richtext.Selection.cursor_at(t.start))?
+        return true
+    }
+    if !p.parent().kind().compatible_content(s, node_kind(s, "paragraph")?) { return false }
+    if p.parent().kind() != node_kind(s, "paragraph")? { return false }
+    if !wrap_in_list(mut tr, s, list)? { return false }
+    let at = tr.doc().resolve(tr.selection(s).from())?
+    let pos = at.before(at.depth - 2)
+    let start = number_before_dot(word) ?? 1
+    let is_checked = word.ends_with("x]") || word.ends_with("X]")
+    let before = tr.doc().resolve(pos)?.node_before()
+    let goes_on = before is .Some(b) && b.kind() == list && (kind != .Numbers || number_attr(b.attrs(), "start", 1) + b.len() == start)
+    if kind == .Numbers && start != 1 { tr.transform.set_node_attr(s, pos, "start", std.json.Value.from_u64(start))? }
+    if is_checked { tr.transform.set_node_attr(s, pos + 1, "checked", .Bool(true))? }
+    if goes_on && richtext.can_join(tr.doc(), s, pos) { tr.transform.join(s, pos)? }
+    true
+}
+
+/// Wraps the block that holds the cursor.
+priv fn wrap_at(mut tr: richtext.Transaction, s: richtext.Schema, kind: richtext.NodeType) -> bool fails { richtext.Error } {
+    let selection = tr.selection(s)
+    let from = tr.doc().resolve(selection.from())?
+    let .Some(range) = from.block_range(from) else { return false }
+    let .Some(wrappers) = richtext.find_wrapping(tr.doc(), s, range, kind) else { return false }
+    tr.transform.wrap(s, range, wrappers)?
+    true
+}
+
+/// The language named by a fence, or none when the text is no fence.
+priv fn fence_language(word: str) -> Option<str> {
+    if !word.starts_with("```") && !word.starts_with("~~~") { return .None }
+    let name = word[3..word.len()]
+    let bytes: [u8] = name
+    if bytes.all({ b => std.text.is_ascii_alnum(b) || b == '+' || b == '#' || b == '-' || b == '_' }) { .Some(name.clone()) } else { .None }
+}
+
+priv fn fence_shortcut(state: richtext.EditorState, mut tr: richtext.Transaction, t: Typed, word: str) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let .Some(language) = fence_language(word) else { return false }
+    let kind = node_kind(s, "codeBlock")?
+    let attrs = if language.is_empty() { no_attrs() } else { no_attrs().with_str("language", language) }
+    if !can_become(state, kind, attrs) { return false }
+    tr.transform.delete(s, t.start, t.cursor)?
+    tr.transform.set_block_type(s, t.start, t.start, kind, attrs)?
+    true
+}
+
+/// Enter after a fence of code starts the block, as a space does.
+priv fn fence_on_enter(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
+    let .Some(t) = typed_before(state) else { return false }
+    if state.doc().resolve(t.cursor)?.parent().content().size() != t.cursor - t.start { return false }
+    fence_shortcut(state, mut tr, t, t.text)?
+}
+
+/// Puts a leaf in the place of the textblock the cursor is in, and the cursor in the text after it.
+priv fn replace_block(state: richtext.EditorState, mut tr: richtext.Transaction, node: richtext.Node) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let at = tr.doc().resolve(tr.selection(s).from())?
+    let index = at.index(at.depth - 1)
+    if !at.node(at.depth - 1).can_replace_with(s, index, index + 1, node.kind(), []) { return false }
+    let start = at.before(at.depth)
+    let end = at.after(at.depth)
+    let has_text_after = at.node(at.depth - 1).content().get_view(index + 1) is .Some(n) && n.is_textblock()
+    let nodes: Vec<richtext.Node> = [node.clone()]
+    if !has_text_after { nodes.push(node_kind(s, "paragraph")?.create(s, no_attrs(), richtext.Fragment.new(), [])?) }
+    tr.transform.replace_with(s, start, end, nodes)?
+    tr.set_selection(richtext.Selection.cursor_at(start + node.size() + 1))?
+    true
+}
+
+/// `**bold**`, `*italic*`, `~~strike~~`, `==highlight==` and `` `code` ``.
+priv fn mark_shortcut(state: richtext.EditorState, mut tr: richtext.Transaction, t: Typed) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let rules: [(str, str); 7] = [("**", "bold"), ("__", "bold"), ("*", "italic"), ("_", "italic"), ("~~", "strike"), ("==", "highlight"), ("`", "code")]
+    for (sign, name) in rules {
+        let .Some(open) = opening(t.text, sign) else { continue }
+        let kind = mark_kind(s, name)?
+        let (from, to) = (t.pos(open), t.cursor)
+        let size = sign.len()
+        if !can_mark(state, kind) || range_has_code(state, from, to) { return false }
+        tr.transform.delete(s, to - size, to)?
+        tr.transform.delete(s, from, from + size)?
+        tr.transform.add_mark(s, from, to - 2 * size, kind.create(s, no_attrs())?)?
+        tr.set_selection(richtext.Selection.cursor_at(to - 2 * size))?
+        tr.remove_stored_mark(s, .Type { kind })
+        return true
+    }
+    false
+}
+
+priv fn range_has_code(state: richtext.EditorState, from: u64, to: u64) -> bool {
+    let kind = state.schema().mark_type("code") ?? return false
+    state.doc().range_has_mark(from, to, kind)
+}
+
+/// Where the sign starts that opens what the same sign closes at the end of `text`. There has to be
+/// something between them without the sign's character in it, and a space or nothing before it.
+priv fn opening(text: str, sign: str) -> Option<u64> {
+    if !text.ends_with(sign) { return .None }
+    let end = text.len() - sign.len()
+    let bytes: [u8] = text
+    let mark = bytes[text.len() - 1]
+    let at = end
+    while at > 0 && bytes[at - 1] != mark { at -= 1 }
+    if at < sign.len() || at == end { return .None }
+    let open = at - sign.len()
+    if bytes[open] != mark { return .None }
+    if std.text.trim_view(text[at..end]).is_empty() { return .None }
+    // The signs touch the words, so that `2 * 3 * 4` stays as it is.
+    if sign != "`" && (bytes[at] == ' ' || bytes[end - 1] == ' ') { return .None }
+    if open == 0 { return .Some(0) }
+    let before = text[0..open]
+    // Code may start inside a word, everything else only after a space.
+    if sign == "`" { return if before.ends_with("`") { .None } else { .Some(open) } }
+    let last = std.text.decode_char(text, std.text.char_start_before(text, open)).c
+    if std.text.is_whitespace(last) || last == 0xfffc { .Some(open) } else { .None }
+}
+
+/// `![alt](address "title")`.
+priv fn image_shortcut(state: richtext.EditorState, mut tr: richtext.Transaction, t: Typed) -> bool fails { richtext.Error } {
+    let .Some(found) = address_in(t.text) else { return false }
+    if !found.is_image { return false }
+    let s = state.schema()
+    tr.transform.delete(s, t.pos(found.start), t.cursor)?
+    tr.set_selection(richtext.Selection.cursor_at(t.pos(found.start)))?
+    let attrs = no_attrs().with_str("src", found.address)
+    if !found.words.is_empty() { attrs.set("alt", .Str(found.words.clone())) }
+    if !found.title.is_empty() { attrs.set("title", .Str(found.title.clone())) }
+    let image = node_kind(s, "image")?.create(s, attrs, richtext.Fragment.new(), [])?
+    let at = tr.doc().resolve(tr.selection(s).from())?
+    if at.parent().content().is_empty() { return replace_block(state, mut tr, image)? }
+    insert_leaf(state, mut tr, image)?
+}
+
+/// `[words](address)`.
+priv fn link_shortcut(state: richtext.EditorState, mut tr: richtext.Transaction, t: Typed) -> bool fails { richtext.Error } {
+    let .Some(found) = address_in(t.text) else { return false }
+    let s = state.schema()
+    let kind = mark_kind(s, "link")?
+    if found.is_image || found.words.is_empty() || !is_safe_link(found.address) || !can_mark(state, kind) { return false }
+    let from = t.pos(found.start)
+    let words = richtext.utf16_len(found.words)
+    tr.transform.delete(s, from + 1 + words, t.cursor)?
+    tr.transform.delete(s, from, from + 1)?
+    tr.transform.add_mark(s, from, from + words, kind.create(s, no_attrs().with_str("href", found.address))?)?
+    tr.set_selection(richtext.Selection.cursor_at(from + words))?
+    true
+}
+
+priv struct Address { start: u64, is_image: bool, words: str, address: str, title: str }
+
+/// The Markdown link or image that `text` ends in.
+priv fn address_in(text: str) -> Option<Address> {
+    if !text.ends_with(")") { return .None }
+    let middle = std.text.rfind(text, "](") ?? return .None
+    let open = std.text.rfind(text[0..middle], "[") ?? return .None
+    let inside = text[middle + 2..text.len() - 1]
+    let words = text[open + 1..middle]
+    let address = inside
+    let title = ""
+    if (try std.text.find(inside, " ")) is .Ok(space) {
+        address = inside[0..space]
+        let rest = std.text.trim_view(inside[space..inside.len()])
+        if rest.len() < 2 || !(rest.starts_with("\"") && rest.ends_with("\"")) { return .None }
+        title = rest[1..rest.len() - 1].clone()
+    }
+    if address.is_empty() { return .None }
+    let is_image = open > 0 && text[open - 1..open] == "!"
+    .Some(Address { start: if is_image { open - 1 } else { open }, is_image, words: words.clone(), address: address.clone(), title })
+}
+
+priv fn ends_sentence(b: u8) -> bool { match b { '.' | ',' | ';' | ':' | '!' | '?' | ')' | '"' | 0x27 => true, _ => false } }
+
+/// Links the address before the space or line break that was just typed.
+priv fn link_address(state: richtext.EditorState, mut tr: richtext.Transaction, after: u64) -> bool fails { richtext.Error } {
+    let .Some(t) = typed_before(state) else { return false }
+    let s = state.schema()
+    let kind = mark_kind(s, "link")?
+    let end = t.text.len() - std.num.min<u64>(after, t.text.len())
+    let start = end
+    let bytes: [u8] = t.text
+    while start > 0 && bytes[start - 1] > ' ' && !(start >= 3 && bytes[start - 3] == 0xef && bytes[start - 2] == 0xbf && bytes[start - 1] == 0xbc) { start -= 1 }
+    // What ends a sentence is no part of the address.
+    while end > start && ends_sentence(bytes[end - 1]) { end -= 1 }
+    let word = t.text[start..end].clone()
+    let .Some(href) = address_of(word) else { return false }
+    let (from, to) = (t.pos(start), t.pos(end))
+    if !can_mark(state, kind) || state.doc().range_has_mark(from, to, kind) || range_has_code(state, from, to) { return false }
+    tr.transform.add_mark(s, from, to, kind.create(s, no_attrs().with_str("href", href))?)?
+    true
+}
+
+/// The address that a word is, when it is one.
+priv fn address_of(word: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(word)
+    for scheme in ["https://", "http://", "mailto:"] {
+        if low.starts_with(scheme) && word.len() > scheme.len() { return .Some(word.clone()) }
+    }
+    if low.starts_with("www.") && std.text.count(word, ".") >= 2 && !word.ends_with(".") { return .Some("https://$word") }
+    .None
+}
+
+/// The typographic character for what was just typed: a dash for `--`, quotation marks that lean the
+/// right way, arrows and fractions.
+priv fn typography_shortcut(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
+    let .Some(t) = typed_before(state) else { return false }
+    let .Some((size, sign)) = typographic(t.text) else { return false }
+    let from = t.pos(t.text.len() - size)
+    tr.insert_text_at(state.schema(), sign, from, t.cursor)?
+    true
+}
+
+/// How many bytes at the end of `text` to replace, and with what.
+priv fn typographic(text: str) -> Option<(u64, str)> {
+    let signs: [(str, str); 17] = [
+        ("--", "\u{2014}"), ("...", "\u{2026}"), ("<-", "\u{2190}"), ("->", "\u{2192}"), ("(c)", "\u{a9}"), ("(tm)", "\u{2122}"),
+        ("(sm)", "\u{2120}"), ("(r)", "\u{ae}"), ("+/-", "\u{b1}"), ("!=", "\u{2260}"), ("<<", "\u{ab}"), (">>", "\u{bb}"),
+        ("^2", "\u{b2}"), ("^3", "\u{b3}"), ("1/2 ", "\u{bd} "), ("1/4 ", "\u{bc} "), ("3/4 ", "\u{be} "),
+    ]
+    for (typed, sign) in signs {
+        if !text.ends_with(typed) { continue }
+        // A fraction is a word of its own, `11/2` is none.
+        let start = text.len() - typed.len()
+        let bytes: [u8] = text
+        if typed.ends_with(" ") && start > 0 && bytes[start - 1] > ' ' { continue }
+        return .Some((typed.len(), sign.clone()))
+    }
+    let is_double = text.ends_with("\"")
+    if !is_double && !text.ends_with("'") { return .None }
+    let before = text[0..text.len() - 1]
+    let bytes: [u8] = before
+    let opens = before.is_empty() || bytes[bytes.len - 1] <= ' ' || "([{<'\"".contains(before[std.text.char_start_before(before, before.len())..before.len()])
+        || before.ends_with("\u{2018}") || before.ends_with("\u{201c}")
+    .Some((1, if is_double { if opens { "\u{201c}" } else { "\u{201d}" } } else if opens { "\u{2018}" } else { "\u{2019}" }))
+}

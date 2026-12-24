@@ -1,0 +1,168 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/commands/tiptap.rs and extensions/link.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Styles and links of text.
+namespace prose
+
+/// A style that text has or has not.
+@derive(Copy, Eq, Show) pub enum Format { Bold, Italic, Underline, Strike, Code, Highlight, Subscript, Superscript }
+
+priv fn mark_name(f: Format) -> str {
+    match f {
+        .Bold => "bold", .Italic => "italic", .Underline => "underline", .Strike => "strike", .Code => "code",
+        .Highlight => "highlight", .Subscript => "subscript", .Superscript => "superscript",
+    }
+}
+
+/// Whether what is selected has a mark all through, or text typed at the cursor would get it.
+priv fn is_marked(state: richtext.EditorState, kind: richtext.MarkType) -> bool {
+    let selection = state.selection()
+    if selection.is_empty() { return typed_marks(state).any { m => m.kind == kind } }
+    let walk = state.doc().walk(selection.from(), selection.to())
+    let has_text = false
+    while walk.next() {
+        let node = walk.node()
+        if !node.is_text() || !(walk.parent() is .Some(p) && p.kind().allows_mark_type(state.schema(), kind)) { continue }
+        if kind.find_in(node.marks()) is .None { return false }
+        has_text = true
+    }
+    has_text
+}
+
+/// The marks that text typed at the start of the selection would get.
+priv fn typed_marks(state: richtext.EditorState) -> Vec<richtext.Mark> {
+    if state.stored_marks() is .Some(marks) { return marks }
+    let p = state.doc().resolve(state.selection().from()) ?? return []
+    p.marks()
+}
+
+/// Whether some of the selection may have a mark.
+priv fn can_mark(state: richtext.EditorState, kind: richtext.MarkType) -> bool {
+    let s = state.schema()
+    let selection = state.selection()
+    if selection.is_empty() {
+        let p = state.doc().resolve(selection.from()) ?? return false
+        return p.parent().is_textblock() && p.parent().kind().allows_mark_type(s, kind)
+    }
+    let walk = state.doc().walk(selection.from(), selection.to())
+    while walk.next() {
+        if walk.node().is_textblock() && walk.node().kind().allows_mark_type(s, kind) { return true }
+    }
+    false
+}
+
+priv fn toggle_format(state: richtext.EditorState, mut tr: richtext.Transaction, format: Format) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let kind = mark_kind(s, mark_name(format))?
+    if !can_mark(state, kind) { return false }
+    let selection = state.selection()
+    let is_on = is_marked(state, kind)
+    if selection.is_empty() {
+        if is_on { tr.remove_stored_mark(s, .Type { kind }) } else { tr.add_stored_mark(s, kind.create(s, no_attrs())?) }
+        return true
+    }
+    if is_on { tr.transform.remove_mark(s, selection.from(), selection.to(), .Type { kind })? }
+        else { tr.transform.add_mark(s, selection.from(), selection.to(), kind.create(s, no_attrs())?)? }
+    true
+}
+
+/// Gives the selected text a color of its own, or what is typed next. `.None` takes it back.
+priv fn set_text_style(state: richtext.EditorState, mut tr: richtext.Transaction, name: str, value: Option<str>) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let kind = mark_kind(s, "textStyle")?
+    if !can_mark(state, kind) { return false }
+    let set: std.json.Value = match value { .Some(text) => .Str(text.clone()), .None => .Null }
+    let selection = state.selection()
+    if selection.is_empty() {
+        let marks = typed_marks(state)
+        let mark = kind.create(s, (match kind.find_in(marks) { .Some(m) => m.attrs.clone(), .None => no_attrs() }).with(name, set))?
+        if is_plain(mark) { tr.remove_stored_mark(s, .Type { kind }) } else { tr.add_stored_mark(s, mark) }
+        return true
+    }
+    let walk = state.doc().walk(selection.from(), selection.to())
+    while walk.next() {
+        let node = walk.node()
+        if !node.is_text() { continue }
+        let from = std.num.max<u64>(walk.pos(), selection.from())
+        let to = std.num.min<u64>(walk.pos() + node.size(), selection.to())
+        let mark = kind.create(s, (match kind.find_in(node.marks()) { .Some(m) => m.attrs.clone(), .None => no_attrs() }).with(name, set.clone()))?
+        if is_plain(mark) { tr.transform.remove_mark(s, from, to, .Type { kind })? } else { tr.transform.add_mark(s, from, to, mark)? }
+    }
+    true
+}
+
+/// Whether none of a mark's attributes says anything.
+priv fn is_plain(mark: richtext.Mark) -> bool {
+    for a in mark.attrs.items() { if !(a.value is .Null) { return false } }
+    true
+}
+
+/// Takes all styles and links from what is selected.
+priv fn clear_marks(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
+    let selection = state.selection()
+    if selection.is_empty() {
+        if typed_marks(state).is_empty() { return false }
+        tr.set_stored_marks(.Some([]))
+        return true
+    }
+    tr.transform.remove_mark(state.schema(), selection.from(), selection.to(), .All)?
+    true
+}
+
+/// A link and the part of the document it covers.
+@derive(Eq, Show) pub struct Link { pub href: str, pub from: u64, pub to: u64 }
+
+/// The link that holds `pos`, or that ends or starts there.
+pub fn link_at(doc: richtext.Node, s: richtext.Schema, pos: u64) -> Option<Link> {
+    let kind = s.mark_type("link") ?? return .None
+    let p = doc.resolve(pos) ?? return .None
+    let parent = p.parent()
+    if !parent.is_textblock() { return .None }
+    let i = p.index(p.depth)
+    // At a border the text after it counts first.
+    let at: Option<u64> = if i < parent.len() && kind.find_in(parent.child(i).marks()) is .Some(_) { .Some(i) }
+        else if i > 0 && p.text_offset() == 0 && kind.find_in(parent.child(i - 1).marks()) is .Some(_) { .Some(i - 1) }
+        else { .None }
+    let first = at?
+    let mark = kind.find_in(parent.child(first).marks())?.to_owned()
+    let last = first
+    while first > 0 && mark.is_in_set(parent.child(first - 1).marks()) { first -= 1 }
+    while last + 1 < parent.len() && mark.is_in_set(parent.child(last + 1).marks()) { last += 1 }
+    let start = p.start(p.depth)
+    .Some(Link { href: str_attr(mark.attrs, "href"), from: start + parent.content().offset_at(first), to: start + parent.content().offset_at(last + 1) })
+}
+
+/// Links what is selected, or the link the cursor is in; elsewhere the address goes in as its own text.
+priv fn set_link(state: richtext.EditorState, mut tr: richtext.Transaction, href: str) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let kind = mark_kind(s, "link")?
+    let href = std.text.trim(href)
+    if href.is_empty() || !is_safe_link(href) || !can_mark(state, kind) { return false }
+    let mark = kind.create(s, no_attrs().with_str("href", href))?
+    let selection = state.selection()
+    if !selection.is_empty() {
+        tr.transform.add_mark(s, selection.from(), selection.to(), mark)?
+    } else if link_at(state.doc(), s, selection.from()) is .Some(old) {
+        tr.transform.remove_mark(s, old.from, old.to, .Type { kind })?
+        tr.transform.add_mark(s, old.from, old.to, mark)?
+    } else {
+        let marks = mark.add_to_set(s, typed_marks(state))
+        tr.transform.insert(s, selection.from(), [s.text(href, marks)])?
+        tr.set_selection(richtext.Selection.cursor_at(selection.from() + richtext.utf16_len(href)))?
+    }
+    tr.remove_stored_mark(s, .Type { kind })
+    true
+}
+
+priv fn unset_link(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let kind = mark_kind(s, "link")?
+    let selection = state.selection()
+    let (from, to) = (selection.from(), selection.to())
+    if selection.is_empty() {
+        let .Some(link) = link_at(state.doc(), s, from) else { return false }
+        from = link.from
+        to = link.to
+    } else if !state.doc().range_has_mark(from, to, kind) { return false }
+    tr.transform.remove_mark(s, from, to, .Type { kind })?
+    tr.remove_stored_mark(s, .Type { kind })
+    true
+}

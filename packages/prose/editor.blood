@@ -1,0 +1,538 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/{editor,extensions/{kit,core_keymap,code_block,trailing_node}}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A document that is being written: its content, the selection, and what can be undone.
+namespace prose
+
+/// What a document can be turned into, block by block.
+@derive(Copy, Eq, Show) pub enum BlockKind {
+    Paragraph
+    /// `level` is 1, the largest, to 6.
+    Heading { level: u64 }
+    Code
+    Quote
+    List { kind: ListKind }
+}
+
+@derive(Copy, Eq, Show) pub enum Align { Start, Center, End }
+
+/// What a key or a button does.
+@derive(Eq, Show) pub enum Command {
+    /// A new paragraph, list item or line of code. In an empty one it goes out of the list or quote.
+    Enter
+    /// A new line in the same paragraph.
+    LineBreak
+    Backspace
+    Delete
+    DeleteWordBackward
+    DeleteWordForward
+    /// From the cursor back to the start of its paragraph.
+    DeleteToStart
+    /// Deletes what is selected.
+    DeleteSelection
+    /// Tab: indents list items and code, and goes on to the next cell of a table.
+    Indent
+    Outdent
+    Undo
+    Redo
+    SelectAll
+    /// Turns a style on for what is selected or typed next, or off.
+    Format { format: Format }
+    /// Turns the selected blocks into a kind, or back into paragraphs when they are of it.
+    Block { kind: BlockKind }
+    Align { align: Align }
+    /// Takes away styles, links, headings, lists and quotes.
+    ClearFormatting
+    /// Links what is selected, or changes the link at the cursor.
+    Link { href: str }
+    Unlink
+    /// A color for text, as `#rrggbb`. `.None` takes it back.
+    TextColor { color: Option<str> }
+    Rule
+    /// `src` is an address or the path of a file.
+    Image { src: str, alt: str }
+    /// The language that the block of code at the cursor is in; empty for none.
+    CodeLanguage { language: str }
+    /// Ticks the task whose item starts at `pos`, or not.
+    Check { pos: u64, checked: bool }
+    Table { rows: u64, columns: u64 }
+    RowAbove
+    RowBelow
+    ColumnBefore
+    ColumnAfter
+    DeleteRow
+    DeleteColumn
+    DeleteTable
+    /// Makes the first row of a table its header, or a row like others.
+    HeaderRow
+}
+
+/// What was done in the view of a document.
+@derive(Eq) pub enum Deed {
+    /// Text that was typed or composed.
+    Type { text: str }
+    /// Text from the clipboard.
+    Paste { text: str }
+    Run { command: Command }
+    Select { selection: richtext.Selection }
+}
+
+/// Something that was done in the view of a document, for [[prose.Editor.apply]].
+@derive(Eq) pub struct Action {
+    pub deed: Deed
+    /// When, in milliseconds: what is typed without a pause is undone together.
+    pub at: u64 = 0
+}
+
+pub struct EditorOptions {
+    /// Turns Markdown into what it stands for while it is typed: `# `, `- `, `**bold**`.
+    pub shortcuts: bool = true
+    /// Links addresses when a space is typed after them.
+    pub links: bool = true
+    /// Types quotation marks, dashes and arrows as in print.
+    pub typography: bool = false
+    /// Keeps an empty paragraph below a list, table or image that ends the document, to go on in.
+    pub ends_with_paragraph: bool = true
+    pub history: richtext.HistoryOptions = richtext.HistoryOptions {}
+}
+
+/// A document that is being written. The app owns it and applies what the component sends:
+/// `s.doc.apply(action)`.
+pub struct Editor {
+    priv state: richtext.EditorState
+    priv options: EditorOptions
+    /// The state's revision right after a shortcut was turned into what it stands for.
+    priv shortcut_at: Option<u64> = .None
+}
+
+/// An empty document.
+pub fn Editor.new() -> Editor { Editor.with(EditorOptions {}) }
+
+/// An empty document that is edited in the way `options` say.
+pub fn Editor.with(move options: EditorOptions) -> Editor {
+    // Nothing is given that could be refused.
+    sure((try Editor.of(schema(), .None, move options)).ok())
+}
+
+/// A document in a schema of the app's own, such as one made from [[prose.spec]] and more nodes.
+/// Commands for nodes that the schema lacks do nothing.
+pub fn Editor.of(move schema: richtext.Schema, move doc: Option<richtext.Node>, move options: EditorOptions = EditorOptions {}) -> Editor fails { richtext.Error } {
+    let state = richtext.EditorState.new(move schema, richtext.StateOptions { doc: move doc, history: options.history })?
+    Editor { state, options: move options }
+}
+
+/// Reads JSON that Tiptap or [[prose.Editor.to_json]] wrote.
+pub fn Editor.from_json(json: std.json.Value, move options: EditorOptions = EditorOptions {}) -> Editor fails { richtext.Error } {
+    let s = schema()
+    let doc = richtext.Node.from_json(s, json)?
+    Editor.of(s, .Some(doc), move options)?
+}
+
+pub fn Editor.to_json(e: Editor) -> std.json.Value { e.state.doc().to_json(e.state.schema()) }
+pub fn Editor.doc(e: Editor) -> view richtext.Node { e.state.doc() }
+pub fn Editor.schema(e: Editor) -> view richtext.Schema { e.state.schema() }
+pub fn Editor.selection(e: Editor) -> richtext.Selection { e.state.selection() }
+/// All there is to the document, for commands of the app's own.
+pub fn Editor.state(e: Editor) -> view richtext.EditorState { e.state }
+
+/// Changes with every change of the document or the selection.
+pub fn Editor.revision(e: Editor) -> u64 { e.state.revision() }
+
+/// The text alone, a line for each block.
+pub fn Editor.text(e: Editor) -> str { e.state.doc().text_between(e.state.schema(), 0, e.state.doc().content().size(), "\n") }
+
+/// Whether nothing was written: one empty paragraph.
+pub fn Editor.is_empty(e: Editor) -> bool {
+    let doc = e.state.doc()
+    doc.len() == 1 && is_a(doc.child(0), e.state.schema(), "paragraph") && doc.child(0).content().is_empty()
+}
+
+/// Selects the whole document and puts `doc` in its place, as one change that can be undone.
+pub fn Editor.replace(mut e: Editor, doc: richtext.Node) -> bool {
+    let tr = e.state.tr()
+    if (try tr.transform.replace_with(e.state.schema(), 0, e.state.doc().content().size(), doc.content().nodes().to_vec())) is .Err(_) { return false }
+    if (try tr.set_selection(richtext.Selection.at_start(tr.doc()))) is .Err(_) { return false }
+    tr.closes_history = true
+    e.put(tr)
+}
+
+/// Puts the content of a document in the place of what is selected. Its first and last paragraphs join
+/// the text around them.
+pub fn Editor.insert(mut e: Editor, doc: richtext.Node) -> bool {
+    let tr = e.state.tr()
+    tr.origin = .Some(.Paste)
+    tr.is_scrolling = true
+    tr.closes_history = true
+    if (try tr.replace_selection(e.state.schema(), richtext.Slice.max_open(doc.content().to_owned()))) is .Err(_) { return false }
+    e.put(tr)
+}
+
+/// Does what was done in the view. Tells whether anything changed.
+pub fn Editor.apply(mut e: Editor, action: Action) -> bool {
+    match action.deed {
+        .Type { text } => e.type_text(text, action.at)
+        .Paste { text } => e.paste(text, action.at)
+        .Run { command } => e.run_at(command, .Some(action.at))
+        .Select { selection } => {
+            let tr = e.state.tr()
+            if (try tr.set_selection(selection)) is .Err(_) { return false }
+            e.put(tr)
+        }
+    }
+}
+
+/// Runs a command, for buttons and menus of the app's own. Tells whether it applied.
+pub fn Editor.run(mut e: Editor, command: Command) -> bool { e.run_at(command, .None) }
+
+/// Whether a command would do something now.
+pub fn Editor.can(e: Editor, command: Command) -> bool {
+    match command {
+        .Undo => e.state.history().undo_depth() > 0,
+        .Redo => e.state.history().redo_depth() > 0,
+        _ => e.plan(command) is .Some(_),
+    }
+}
+
+/// The transaction that a command makes now, before it is applied. None when it does not apply.
+pub fn Editor.plan(e: Editor, command: Command) -> Option<richtext.Transaction> {
+    match command {
+        .Undo => return e.state.undo(),
+        .Redo => return e.state.redo(),
+        _ => (),
+    }
+    let tr = e.state.tr()
+    tr.origin = .Some(.User)
+    tr.is_scrolling = true
+    // A command that cannot be carried through does not apply.
+    if (try run_command(e.state, mut tr, command)) is .Ok(true) { .Some(tr) } else { .None }
+}
+
+priv fn Editor.run_at(mut e: Editor, command: Command, at: Option<u64>) -> bool {
+    if command is .Backspace && e.shortcut_at == Option.Some(e.state.revision()) && e.state.undo() is .Some(back) { return e.put(back.clone()) }
+    if e.options.links && command is .Enter | .LineBreak { e.link_typed(0) }
+    let .Some(tr) = e.plan(command) else { return false }
+    let plan = tr.clone()
+    if command is .Backspace | .Delete { plan.time = at }
+    e.put(plan)
+}
+
+/// Applies a transaction, and keeps the paragraph at the end.
+pub fn Editor.put(mut e: Editor, move tr: richtext.Transaction) -> bool {
+    let wants_end = e.options.ends_with_paragraph && tr.transform.is_changed()
+    (try e.state.apply_all(move tr) { state, _ => if wants_end { add_last_paragraph(state) } else { .None } }) is .Ok(_)
+}
+
+priv fn add_last_paragraph(state: richtext.EditorState) -> Option<richtext.Transaction> {
+    let s = state.schema()
+    let doc = state.doc()
+    let kind = s.node_type("paragraph") ?? return .None
+    if doc.len() > 0 && doc.child(doc.len() - 1).is_textblock() && !doc.child(doc.len() - 1).kind().is_code() { return .None }
+    let block = kind.create_and_fill(s, no_attrs(), richtext.Fragment.new(), []) ?? return .None
+    let tr = state.tr()
+    if (try tr.transform.insert(s, doc.content().size(), [block])) is .Err(_) { return .None }
+    .Some(tr)
+}
+
+priv fn Editor.type_text(mut e: Editor, text: str, at: u64) -> bool {
+    if text.is_empty() { return false }
+    let tr = e.state.tr()
+    if (try tr.insert_text(e.state.schema(), text)) is .Err(_) { return false }
+    tr.origin = .Some(.Input)
+    tr.time = .Some(at)
+    tr.is_scrolling = true
+    if !e.put(tr) { return false }
+    if e.options.links && std.text.trim_view(text).is_empty() { e.link_typed(text.len()) }
+    if e.options.shortcuts {
+        let turned = e.state.tr()
+        if (try run_shortcut(e.state, mut turned)) is .Ok(true) { return e.put_shortcut(turned) }
+    }
+    if e.options.typography {
+        let printed = e.state.tr()
+        if (try typography_shortcut(e.state, mut printed)) is .Ok(true) { return e.put_shortcut(printed) }
+    }
+    true
+}
+
+/// Makes a change that Backspace takes back when it is the next key.
+priv fn Editor.put_shortcut(mut e: Editor, move tr: richtext.Transaction) -> bool {
+    tr.closes_history = true
+    tr.is_scrolling = true
+    if !e.put(move tr) { return false }
+    e.shortcut_at = .Some(e.state.revision())
+    true
+}
+
+priv fn Editor.link_typed(mut e: Editor, after: u64) {
+    let tr = e.state.tr()
+    if (try link_address(e.state, mut tr, after)) is .Ok(true) { let _ = e.put(tr) }
+}
+
+/// Lines become paragraphs, or lines of code where the cursor is in code. An address pasted over
+/// text links it.
+priv fn Editor.paste(mut e: Editor, text: str, at: u64) -> bool {
+    let text = std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n")
+    if text.is_empty() { return false }
+    if e.options.links && !e.state.selection().is_empty() && !std.text.contains(std.text.trim(text), " ") && address_of(std.text.trim(text)) is .Some(href) {
+        if e.run_at(.Link { href: href.clone() }, .Some(at)) { return true }
+    }
+    let s = e.state.schema()
+    let tr = e.state.tr()
+    tr.origin = .Some(.Paste)
+    tr.is_scrolling = true
+    tr.closes_history = true
+    let selection = e.state.selection()
+    let p = e.state.doc().resolve(selection.from()) ?? return false
+    let done = if p.parent().kind().is_code() || !text.contains("\n") { try tr.insert_text(s, text) }
+        else { try insert_lines(mut tr, s, text, typed_marks(e.state)) }
+    done is .Ok(_) && e.put(tr)
+}
+
+priv fn insert_lines(mut tr: richtext.Transaction, s: richtext.Schema, text: str, marks: Vec<richtext.Mark>) fails { richtext.Error } {
+    let kind = node_kind(s, "paragraph")?
+    let blocks: Vec<richtext.Node> = []
+    for line in std.text.split(text, "\n") {
+        // Blank lines only keep paragraphs apart.
+        if line.is_empty() { continue }
+        blocks.push(kind.create(s, no_attrs(), richtext.Fragment.of([s.text(line, marks.clone())]), [])?)
+    }
+    if blocks.is_empty() { return }
+    tr.replace_selection(s, richtext.Slice.new(richtext.Fragment.of(blocks), 1, 1))?
+}
+
+priv fn run_command(state: richtext.EditorState, mut tr: richtext.Transaction, command: Command) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    match command {
+        .Enter => run_enter(state, mut tr)?
+        .LineBreak => break_line(state, mut tr)?
+        .Backspace => run_backspace(state, mut tr)?
+        .Delete => run_delete(state, mut tr)?
+        .DeleteWordBackward => delete_to(state, mut tr, .Word, false)?
+        .DeleteWordForward => delete_to(state, mut tr, .Word, true)?
+        .DeleteToStart => delete_to(state, mut tr, .Block, false)?
+        .DeleteSelection => delete_selection(state, mut tr)?
+        .Indent => go_to_cell_or(state, mut tr, true)?
+        .Outdent => go_to_cell_or(state, mut tr, false)?
+        // These two have transactions of the history's own.
+        .Undo | .Redo => false
+        .SelectAll => {
+            tr.set_selection(richtext.Selection.all(state.doc()))?
+            true
+        }
+        .Format { format } => toggle_format(state, mut tr, format)?
+        .Block { kind } => turn_into(state, mut tr, kind)?
+        .Align { align } => set_align(state, mut tr, align)?
+        .ClearFormatting => {
+            let had_marks = clear_marks(state, mut tr)?
+            clear_blocks(mut tr, s)?
+            had_marks || tr.transform.is_changed()
+        }
+        .Link { href } => set_link(state, mut tr, href)?
+        .Unlink => unset_link(state, mut tr)?
+        .TextColor { color } => set_text_style(state, mut tr, "color", color)?
+        .Rule => insert_leaf(state, mut tr, s.node("horizontalRule", no_attrs(), richtext.Fragment.new(), [])?)?
+        .Image { src, alt } => {
+            if src.is_empty() { return false }
+            let attrs = no_attrs().with_str("src", src)
+            if !alt.is_empty() { attrs.set("alt", .Str(alt.clone())) }
+            insert_leaf(state, mut tr, s.node("image", attrs, richtext.Fragment.new(), [])?)?
+        }
+        .CodeLanguage { language } => {
+            let p = state.doc().resolve(state.selection().from())?
+            if !is_a(p.parent(), s, "codeBlock") { return false }
+            tr.transform.set_node_attr(s, p.before(p.depth), "language", if language.is_empty() { .Null } else { .Str(language.clone()) })?
+            true
+        }
+        .Check { pos, checked } => {
+            if !(state.doc().node_at(pos) is .Some(n) && is_a(n, s, "taskItem")) { return false }
+            tr.transform.set_node_attr(s, pos, "checked", .Bool(checked))?
+            true
+        }
+        .Table { rows, columns } => insert_table(state, mut tr, rows, columns)?
+        .RowAbove => add_row(state, mut tr, false)?
+        .RowBelow => add_row(state, mut tr, true)?
+        .ColumnBefore => add_column(state, mut tr, false)?
+        .ColumnAfter => add_column(state, mut tr, true)?
+        .DeleteRow => delete_row(state, mut tr)?
+        .DeleteColumn => delete_column(state, mut tr)?
+        .DeleteTable => delete_table(state, mut tr)?
+        .HeaderRow => toggle_header(state, mut tr)?
+    }
+}
+
+priv fn run_enter(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
+    if fence_on_enter(state, mut tr)? { return true }
+    let marks = marks_to_keep(state)?
+    let done = split_item(state, mut tr)? || leave_code(state, mut tr)? || newline_in_code(state, mut tr)? || paragraph_beside(state, mut tr)?
+        || lift_empty(state, mut tr)? || split_block(state, mut tr)?
+    if done && marks is .Some(kept) && tr.selection(state.schema()).cursor() is .Some(_) { tr.ensure_marks(state.schema(), kept) }
+    done
+}
+
+/// Enter at the end of code that ends in two empty lines goes on below it.
+priv fn leave_code(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
+    let .Some(cursor) = cursor_at_end(state)? else { return false }
+    if !cursor.parent().kind().is_code() || !cursor.parent().text_content(state.schema()).ends_with("\n\n") { return false }
+    if !exit_code(state, mut tr)? { return false }
+    tr.transform.delete(state.schema(), cursor.pos - 2, cursor.pos)?
+    true
+}
+
+/// A line break in text, a new line in code; below code that is at its end, a paragraph.
+priv fn break_line(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    if newline_in_code(state, mut tr)? { return true }
+    let kind = node_kind(s, "hardBreak")?
+    if !state.doc().resolve(state.selection().from())?.parent().is_textblock() { return false }
+    let marks = typed_marks(state)
+    tr.replace_selection_with(s, kind.create(s, no_attrs(), richtext.Fragment.new(), [])?)?
+    tr.ensure_marks(s, marks)
+    true
+}
+
+priv fn run_backspace(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
+    if delete_selection(state, mut tr)? || delete_to(state, mut tr, .Char, false)? { return true }
+    let s = state.schema()
+    if cursor_at_start(state)? is .Some(p) {
+        // A heading or a block of code that starts the document, or is empty, turns into a paragraph.
+        let is_plain = is_a(p.parent(), s, "paragraph")
+        if !is_plain && (p.pos == 1 || p.parent().content().is_empty()) {
+            clear_blocks(mut tr, s)?
+            return true
+        }
+    }
+    lift_first_text(state, mut tr)? || join_list_text(state, mut tr, false)? || join_backward(state, mut tr)? || select_beside(state, mut tr, false)?
+}
+
+priv fn run_delete(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
+    delete_selection(state, mut tr)? || delete_to(state, mut tr, .Char, true)? || join_list_text(state, mut tr, true)?
+        || join_forward(state, mut tr)? || select_beside(state, mut tr, true)?
+}
+
+/// Deletes from the cursor to where it would go, as far as that is in the same block.
+priv fn delete_to(state: richtext.EditorState, mut tr: richtext.Transaction, unit: Unit, forward: bool) -> bool fails { richtext.Error } {
+    if delete_selection(state, mut tr)? { return true }
+    let .Some(at) = state.selection().cursor() else { return false }
+    let .Some(to) = step_in_block(state.doc(), state.schema(), at, unit, forward) else {
+        // At the edge of a block it is what the short form of the key does.
+        if unit == .Char { return false }
+        return if forward { run_delete(state, mut tr)? } else { run_backspace(state, mut tr)? }
+    }
+    tr.transform.delete(state.schema(), std.num.min<u64>(at, to), std.num.max<u64>(at, to))?
+    true
+}
+
+/// Tab goes to the next cell of a table, or indents what the cursor is in.
+priv fn go_to_cell_or(state: richtext.EditorState, mut tr: richtext.Transaction, forward: bool) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let selection = state.selection()
+    if state.doc().resolve(selection.from())?.parent().kind().is_code() { return indent_code(state, mut tr, forward)? }
+    if item_range(state.doc(), s, selection.from(), selection.to())? is .Some(_) {
+        // Tab does nothing in the first item, but it does not leave the text either.
+        if forward { let _ = sink_items(state, mut tr)? } else { let _ = lift_items(mut tr, s, selection.from(), selection.to())? }
+        return true
+    }
+    go_to_cell(state, mut tr, forward)?
+}
+
+/// How far Tab goes in code.
+priv const INDENT: str = "    "
+
+/// Puts spaces at the start of the selected lines of code, or takes them away.
+priv fn indent_code(state: richtext.EditorState, mut tr: richtext.Transaction, forward: bool) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let selection = state.selection()
+    if forward && selection.is_empty() {
+        tr.insert_text(s, INDENT)?
+        return true
+    }
+    let p = state.doc().resolve(selection.from())?
+    let start = p.start(p.depth)
+    let text = p.parent().text_content(s)
+    let last = richtext.utf16_to_byte(text, std.num.min<u64>(selection.to() - start, p.parent().content().size()))
+    let at = richtext.utf16_to_byte(text, p.parent_offset)
+    // From the last line to the first, so that what is changed does not move the others.
+    let line = last
+    loop {
+        while line > 0 && !text[0..line].ends_with("\n") { line -= 1 }
+        let pos = start + richtext.utf16_len(text[0..line])
+        if forward {
+            tr.transform.insert(s, pos, [s.text(INDENT, [])])?
+        } else {
+            let spaces: u64 = 0
+            while spaces < INDENT.len() && text[line..text.len()].starts_with(INDENT[0..spaces + 1]) { spaces += 1 }
+            if spaces > 0 { tr.transform.delete(s, pos, pos + spaces)? }
+        }
+        if line == 0 || line <= at { break }
+        line -= 1
+    }
+    true
+}
+
+/// Turns the selection's blocks into a kind, or back when they are of it.
+priv fn turn_into(state: richtext.EditorState, mut tr: richtext.Transaction, kind: BlockKind) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let selection = state.selection()
+    let is_on = Status.of(state).block == kind
+    let (name, attrs) = match kind {
+        .List { kind: list } => return toggle_list(state, mut tr, list)?,
+        .Quote => return if quote_depth(state) is .Some(_) { lift_quote(state, mut tr)? } else { wrap_in(state, mut tr, node_kind(s, "blockquote")?)? },
+        .Paragraph => ("paragraph", no_attrs()),
+        .Heading { level } => ("heading", no_attrs().with_u64("level", std.num.clamp<u64>(level, 1, 6))),
+        .Code => ("codeBlock", no_attrs()),
+    }
+    if is_on {
+        if kind is .Paragraph { return false }
+        tr.transform.set_block_type(s, selection.from(), selection.to(), node_kind(s, "paragraph")?)?
+        return true
+    }
+    let target = node_kind(s, name)?
+    if !can_become(state, target, attrs) {
+        // A heading has no place where the blocks are, as in a list: take them out first.
+        clear_blocks(mut tr, s)?
+        let now = tr.selection(s)
+        tr.transform.set_block_type(s, now.from(), now.to(), target, attrs)?
+        return tr.transform.is_changed()
+    }
+    tr.transform.set_block_type_with(s, selection.from(), selection.to(), target) { node =>
+        let own = attrs.clone()
+        if target.spec(s).attrs.any({ a => a.name == "textAlign" }) && node.attr("textAlign") is .Some(align) { own.set("textAlign", align.to_owned()) }
+        own
+    }?
+    true
+}
+
+/// How deep the innermost quote around the whole selection is.
+priv fn quote_depth(state: richtext.EditorState) -> Option<u64> {
+    let selection = state.selection()
+    let p = state.doc().resolve(selection.from()) ?? return .None
+    let d = p.shared_depth(selection.to())
+    while d > 0 {
+        if is_a(p.node(d), state.schema(), "blockquote") { return .Some(d) }
+        d -= 1
+    }
+    .None
+}
+
+/// Takes the blocks of the innermost quote around the selection out of it, as far as they are selected.
+priv fn lift_quote(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let selection = state.selection()
+    let from = state.doc().resolve(selection.from())?
+    let range = from.block_range_where(state.doc().resolve(selection.to())?) { n => is_a(n, s, "blockquote") }
+    let .Some(blocks) = range else { return false }
+    let .Some(target) = richtext.lift_target(state.doc(), s, blocks) else { return false }
+    tr.transform.lift(s, blocks, target)?
+    true
+}
+
+priv fn set_align(state: richtext.EditorState, mut tr: richtext.Transaction, align: Align) -> bool fails { richtext.Error } {
+    let s = state.schema()
+    let selection = state.selection()
+    let value: std.json.Value = match align { .Start => .Null, .Center => .Str("center"), .End => .Str("right") }
+    let walk = state.doc().walk(selection.from(), selection.to())
+    while walk.next() {
+        let node = walk.node()
+        if node.is_textblock() && node.kind().spec(s).attrs.any({ a => a.name == "textAlign" }) && node.attr("textAlign") != Option.Some(value) {
+            tr.transform.set_node_attr(s, walk.pos(), "textAlign", value.clone())?
+        }
+    }
+    tr.transform.is_changed()
+}

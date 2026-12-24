@@ -1,0 +1,352 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/formats/{markdown,html}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Documents as Markdown and HTML.
+namespace prose
+
+/// The document as Markdown, which `prose_markup.from_markdown` reads back. Styles that Markdown has
+/// no signs for are written as HTML. Empty paragraphs are left out.
+pub fn Editor.markdown(e: Editor) -> str { to_markdown(e.state.doc(), e.state.schema()) }
+
+/// A document, or a part of one, as Markdown.
+pub fn to_markdown(doc: richtext.Node, s: richtext.Schema) -> str {
+    let lines = md_blocks(doc.content(), s, false)
+    if lines.is_empty() { return "" }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// What is selected as Markdown.
+pub fn Editor.selected_markdown(e: Editor) -> str {
+    let slice = e.state.selection().content(e.state.doc())
+    let doc = e.state.schema().top_node_type().create_and_fill(e.state.schema(), no_attrs(), slice.content, []) ?? return e.selected_text()
+    let text = to_markdown(doc, e.state.schema())
+    std.text.trim_end(text)
+}
+
+/// What is selected as plain text, a line for each block.
+pub fn Editor.selected_text(e: Editor) -> str {
+    let selection = e.state.selection()
+    e.state.doc().text_between(e.state.schema(), selection.from(), selection.to(), "\n")
+}
+
+/// The lines of blocks, with an empty one between them unless they are `tight`.
+priv fn md_blocks(content: richtext.Fragment, s: richtext.Schema, tight: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let last: Option<ListKind> = .None
+    for node in content.nodes() {
+        let lines = md_block(node, s)
+        if lines.is_empty() { continue }
+        let kind = list_kind(node, s)
+        if !out.is_empty() {
+            if !tight { out.push("") }
+            // Without something between them, two lists would be read as one.
+            if kind is .Some(_) && last is .Some(_) {
+                out.push("<!-- -->")
+                out.push("")
+            }
+        }
+        last = kind
+        out.append_move(lines)
+    }
+    out
+}
+
+priv fn md_block(n: richtext.Node, s: richtext.Schema) -> Vec<str> {
+    match n.name(s) {
+        "heading" => ["${std.text.repeat("#", std.num.clamp<u64>(number_attr(n.attrs(), "level", 1), 1, 6))} ${std.text.replace(md_inline(n, s), "\\\n", " ")}"]
+        "blockquote" => md_blocks(n.content(), s, false).map({ line => if line.is_empty() { ">" } else { "> $line" } })
+        "bulletList" | "orderedList" | "taskList" => md_list(n, s)
+        "codeBlock" => {
+            let text = n.text_content(s)
+            let fence = "```"
+            while text.contains(fence) { fence.push("`") }
+            let out: Vec<str> = ["$fence${str_attr(n.attrs(), "language")}"]
+            for line in std.text.split(text, "\n") { out.push(line.clone()) }
+            out.push(fence)
+            out
+        }
+        "horizontalRule" => ["---"]
+        "image" => [md_image(n)]
+        "table" => md_table(n, s)
+        _ => {
+            if n.is_textblock() {
+                let text = md_inline(n, s)
+                return if text.is_empty() { [] } else { std.text.split(escape_start(text), "\n") }
+            }
+            if n.is_leaf() { return [] }
+            md_blocks(n.content(), s, false)
+        }
+    }
+}
+
+priv fn md_image(n: richtext.Node) -> str {
+    let title = str_attr(n.attrs(), "title")
+    let after = if title.is_empty() { "" } else { " \"${std.text.replace(title, "\"", "\\\"")}\"" }
+    "![${md_escape(str_attr(n.attrs(), "alt"))}](${md_address(str_attr(n.attrs(), "src"))}$after)"
+}
+
+/// An address, in pointed brackets where it would end too early without them.
+priv fn md_address(href: str) -> str {
+    let bytes: [u8] = href
+    if bytes.any({ b => b <= ' ' || b == '(' || b == ')' || b == '<' || b == '>' }) { "<${std.text.replace(std.text.replace(href, "<", "%3C"), ">", "%3E")}>" } else { href.clone() }
+}
+
+priv fn md_list(n: richtext.Node, s: richtext.Schema) -> Vec<str> {
+    // Items of one paragraph and inner lists stand line by line.
+    let is_tight = n.content().nodes().all { item =>
+        let nodes = item.content().nodes()
+        nodes.len() <= 1 || nodes[1..nodes.len()].all({ child => list_kind(child, s) is .Some(_) })
+    }
+    let out: Vec<str> = []
+    let number = number_attr(n.attrs(), "start", 1)
+    for item in n.content().nodes() {
+        let sign = match n.name(s) { "orderedList" => "$number. ", "taskList" => if is_checked(item) { "- [x] " } else { "- [ ] " }, _ => "- " }
+        let indent = std.text.repeat(" ", if is_a(n, s, "taskList") { 2 } else { sign.len() })
+        number += 1
+        if !out.is_empty() && !is_tight { out.push("") }
+        let lines = md_blocks(item.content(), s, is_tight)
+        if lines.is_empty() || item.len() == 0 || item.child(0).content().is_empty() {
+            out.push(std.text.trim_end(sign))
+            if lines.is_empty() { continue }
+        }
+        for i in 0..lines.len() {
+            let is_first = i == 0 && item.len() > 0 && !item.child(0).content().is_empty()
+            out.push(if is_first { "$sign${lines[i]}" } else if lines[i].is_empty() { "" } else { "$indent${lines[i]}" })
+        }
+    }
+    out
+}
+
+priv fn md_table(n: richtext.Node, s: richtext.Schema) -> Vec<str> {
+    let columns = columns_of(n)
+    let has_header = n.child(0).content().nodes().all { c => is_a(c, s, "tableHeader") }
+    let out: Vec<str> = []
+    let empty = "|${std.text.repeat("  |", columns)}"
+    out.push(if has_header { md_row(n.child(0), s, columns) } else { empty })
+    let line = "|"
+    for i in 0..columns {
+        let align = if i < n.child(0).len() && n.child(0).child(i).len() > 0 { str_attr(n.child(0).child(i).child(0).attrs(), "textAlign") } else { "" }
+        line.push(match align { "center" => " :-: |", "right" => " --: |", _ => " --- |" })
+    }
+    out.push(line)
+    for i in (if has_header { 1u64 } else { 0 })..n.len() { out.push(md_row(n.child(i), s, columns)) }
+    out
+}
+
+priv fn md_row(row: richtext.Node, s: richtext.Schema, columns: u64) -> str {
+    let out = "|"
+    for i in 0..columns {
+        let text = ""
+        if i < row.len() {
+            // A cell holds one line, so what stands below each other goes side by side.
+            for block in row.child(i).content().nodes() {
+                let part = if block.is_textblock() { md_inline(block, s) } else { std.text.join(md_block(block, s), " ") }
+                if !text.is_empty() && !part.is_empty() { text.push("<br>") }
+                text.push(part)
+            }
+        }
+        out.push(" ${std.text.replace(std.text.replace(text, "\\\n", "<br>"), "|", "\\|")} |")
+    }
+    out
+}
+
+/// What goes before and after text with a mark.
+priv fn md_sign(m: richtext.Mark, s: richtext.Schema) -> (str, str) {
+    match m.kind.name(s) {
+        "bold" => ("**", "**")
+        "italic" => ("*", "*")
+        "strike" => ("~~", "~~")
+        "link" => {
+            let title = str_attr(m.attrs, "title")
+            let after = if title.is_empty() { "" } else { " \"${std.text.replace(title, "\"", "\\\"")}\"" }
+            ("[", "](${md_address(str_attr(m.attrs, "href"))}$after)")
+        }
+        "code" => ("", "")
+        _ => html_sign(m, s)
+    }
+}
+
+/// The text of a block with its styles. A line break is a backslash and a new line.
+priv fn md_inline(n: richtext.Node, s: richtext.Schema) -> str {
+    let out = ""
+    let open: Vec<richtext.Mark> = []
+    // Space at the edge of a style goes outside of it, where its signs have to touch a word.
+    let space = ""
+    for child in n.content().nodes() {
+        if !child.is_text() {
+            if is_a(child, s, "hardBreak") {
+                close_marks(mut out, mut open, 0, s)
+                space = ""
+                out.push("\\\n")
+            } else { out.push(child.kind().spec(s).leaf_text) }
+            continue
+        }
+        let text = child.text()
+        let marks = child.marks().to_owned()
+        let is_code = marks.any { m => m.kind.is_code() }
+        let core = if is_code { text.to_owned() } else { std.text.trim(text) }
+        if core.is_empty() {
+            space.push(text)
+            continue
+        }
+        let lead = if is_code { 0 } else { text.len() - std.text.trim_start_view(text).len() }
+        space.push(text[0..lead])
+        // The marks that go on stay open, the others close with what was opened after them.
+        let keep: u64 = 0
+        while keep < open.len() && child.marks().contains(open[keep]) { keep += 1 }
+        close_marks(mut out, mut open, keep, s)
+        out.push(space)
+        for m in marks {
+            if open.contains(m) { continue }
+            out.push(md_sign(m, s).0)
+            open.push(m.clone())
+        }
+        out.push(if is_code { md_code(core) } else { md_escape(core) })
+        space = text[lead + core.len()..text.len()].clone()
+    }
+    close_marks(mut out, mut open, 0, s)
+    // A line break at the end is none.
+    while out.ends_with("\\\n") { out = out[0..out.len() - 2].clone() }
+    out
+}
+
+priv fn close_marks(mut out: str, mut open: Vec<richtext.Mark>, keep: u64, s: richtext.Schema) {
+    while open.len() > keep {
+        out.push(md_sign(open[open.len() - 1], s).1)
+        open.truncate(open.len() - 1)
+    }
+}
+
+priv fn md_code(text: str) -> str {
+    let fence = "`"
+    while text.contains(fence) { fence.push("`") }
+    let pad = if text.starts_with("`") || text.ends_with("`") { " " } else { "" }
+    "$fence$pad$text$pad$fence"
+}
+
+/// Text with a backslash before what Markdown would take for its own signs.
+priv fn md_escape(text: str) -> str {
+    let out = std.text.with_capacity(text.len() + 8)
+    let bytes: [u8] = text
+    let from: u64 = 0
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        let next = if i + 1 < bytes.len { bytes[i + 1] } else { ' ' }
+        let before = if i > 0 { bytes[i - 1] } else { ' ' }
+        let is_sign = match b {
+            '\\' | '`' | '*' | '[' | ']' | '<' => true,
+            // Inside a word these are what they are.
+            '_' => !(std.text.is_ascii_alnum(before) && std.text.is_ascii_alnum(next)),
+            '~' => next == '~' || before == '~',
+            '=' => next == '=' || before == '=',
+            '&' => std.text.is_ascii_alpha(next) || next == '#',
+            _ => false,
+        }
+        if !is_sign { continue }
+        out.push(text[from..i])
+        out.push("\\")
+        from = i
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Keeps the start of a paragraph from being read as a heading, list or quote.
+priv fn escape_start(text: str) -> str {
+    let bytes: [u8] = text
+    let digits: u64 = 0
+    while digits < bytes.len && std.text.is_ascii_digit(bytes[digits]) { digits += 1 }
+    if digits > 0 && digits < bytes.len && (bytes[digits] == '.' || bytes[digits] == ')') { return "${text[0..digits]}\\${text[digits..text.len()]}" }
+    let first = bytes[0]
+    let is_sign = first == '#' || first == '>' || ((first == '-' || first == '+') && (bytes.len == 1 || bytes[1] == ' ' || bytes[1] == first))
+    if is_sign { "\\$text" } else { text.clone() }
+}
+
+/// The document as HTML, with the names of Tiptap's extensions where HTML has no element of its own.
+pub fn Editor.html(e: Editor) -> str {
+    let out = ""
+    for n in e.state.doc().content().nodes() { put_html(mut out, n, e.state.schema()) }
+    out
+}
+
+priv fn html_sign(m: richtext.Mark, s: richtext.Schema) -> (str, str) {
+    match m.kind.name(s) {
+        "bold" => ("<strong>", "</strong>")
+        "italic" => ("<em>", "</em>")
+        "strike" => ("<s>", "</s>")
+        "code" => ("<code>", "</code>")
+        "underline" => ("<u>", "</u>")
+        "subscript" => ("<sub>", "</sub>")
+        "superscript" => ("<sup>", "</sup>")
+        "highlight" => {
+            let color = str_attr(m.attrs, "color")
+            (if color.is_empty() { "<mark>" } else { "<mark style=\"background-color: ${html_escape(color)}\">" }, "</mark>")
+        }
+        "link" => {
+            let title = str_attr(m.attrs, "title")
+            ("<a href=\"${html_escape(str_attr(m.attrs, "href"))}\"${if title.is_empty() { "" } else { " title=\"${html_escape(title)}\"" }}>", "</a>")
+        }
+        "textStyle" => {
+            let css = ""
+            for (name, property) in [("color", "color"), ("backgroundColor", "background-color"), ("fontFamily", "font-family"), ("fontSize", "font-size")] {
+                let value = str_attr(m.attrs, name)
+                if !value.is_empty() { css.push("${if css.is_empty() { "" } else { "; " }}$property: ${html_escape(value)}") }
+            }
+            if css.is_empty() { ("", "") } else { ("<span style=\"$css\">", "</span>") }
+        }
+        _ => ("", "")
+    }
+}
+
+priv fn put_html(mut out: str, n: richtext.Node, s: richtext.Schema) {
+    if n.is_text() {
+        let marks = n.marks().to_owned()
+        for m in marks { out.push(html_sign(m, s).0) }
+        out.push(html_escape(n.text().to_owned()))
+        for i in 0..marks.len() { out.push(html_sign(marks[marks.len() - 1 - i], s).1) }
+        return
+    }
+    let align = str_attr(n.attrs(), "textAlign")
+    let style = if align.is_empty() { "" } else { " style=\"text-align: ${html_escape(align)}\"" }
+    let (tag, attrs) = match n.name(s) {
+        "paragraph" => ("p", style)
+        "heading" => ("h${std.num.clamp<u64>(number_attr(n.attrs(), "level", 1), 1, 6)}", style)
+        "blockquote" => ("blockquote", "")
+        "bulletList" => ("ul", "")
+        "orderedList" => ("ol", if number_attr(n.attrs(), "start", 1) == 1 { "" } else { " start=\"${number_attr(n.attrs(), "start", 1)}\"" })
+        "listItem" => ("li", "")
+        "taskList" => ("ul", " data-type=\"taskList\"")
+        "taskItem" => ("li", " data-type=\"taskItem\" data-checked=\"${is_checked(n)}\"")
+        "table" => ("table", "")
+        "tableRow" => ("tr", "")
+        "tableCell" => ("td", "")
+        "tableHeader" => ("th", "")
+        "horizontalRule" => { out.push("<hr>"); return }
+        "hardBreak" => { out.push("<br>"); return }
+        "image" => {
+            out.push("<img src=\"${html_escape(str_attr(n.attrs(), "src"))}\"")
+            for name in ["alt", "title"] {
+                let value = str_attr(n.attrs(), name)
+                if !value.is_empty() { out.push(" $name=\"${html_escape(value)}\"") }
+            }
+            out.push(">")
+            return
+        }
+        "codeBlock" => {
+            let language = str_attr(n.attrs(), "language")
+            out.push(if language.is_empty() { "<pre><code>" } else { "<pre><code class=\"language-${html_escape(language)}\">" })
+            out.push(html_escape(n.text_content(s)))
+            out.push("</code></pre>")
+            return
+        }
+        _ => ("div", "")
+    }
+    out.push("<$tag$attrs>")
+    if is_a(n, s, "taskItem") { out.push(if is_checked(n) { "<input type=\"checkbox\" checked disabled>" } else { "<input type=\"checkbox\" disabled>" }) }
+    for child in n.content().nodes() { put_html(mut out, child, s) }
+    out.push("</$tag>")
+}
+
+priv fn html_escape(text: str) -> str {
+    let out = std.text.replace(text, "&", "&amp;")
+    for (sign, name) in [("<", "&lt;"), (">", "&gt;"), ("\"", "&quot;")] { out = std.text.replace(out, sign, name) }
+    out
+}

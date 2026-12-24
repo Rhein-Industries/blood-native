@@ -1,0 +1,175 @@
+/// Lines, places and clicks, with letters that are all half as wide as they are high.
+namespace prose
+
+priv fn wide(text: str, look: style.TextStyle) -> f64 { std.text.char_count(text).to_f64() * look.size * 0.5 }
+
+/// Text of 10 points in lines of 16, so a letter is 5 wide.
+priv fn plain_theme() -> Theme {
+    let t = Theme.of(style.Palette.light())
+    t.size = 10.0
+    t.headings = [20.0]
+    t
+}
+
+/// A document laid out with everything measured.
+priv fn page_of(e: Editor, width: f64, is_rtl: bool = false) -> Page {
+    let theme = plain_theme()
+    let p = Page.new(theme)
+    p.update(e.doc(), e.schema(), theme, width, is_rtl)
+    for m in p.widths.missing.clone() { p.widths.set(m.0, m.1, wide(m.0, m.1)) }
+    p.update(e.doc(), e.schema(), theme, width, is_rtl)
+    p
+}
+
+/// The lines of all text, with `/` between them and `|` between blocks.
+priv fn lines_in(p: Page) -> str {
+    let out = ""
+    for section in p.sections {
+        for part in section.parts {
+            let .Text { block } = part.kind else { continue }
+            if !out.is_empty() { out.push("|") }
+            for i in 0..block.lines.len() {
+                if i > 0 { out.push("/") }
+                for piece in block.lines[i].pieces { out.push(piece.text) }
+            }
+        }
+    }
+    out
+}
+
+priv fn hit_at(p: Page, x: f64, y: f64) -> u64 {
+    match p.hit(x, y, { t, l => wide(t, l) }) { .Some(.Text { pos, .. } | .Node { pos } | .Check { pos, .. }) => pos, .None => 9999 }
+}
+
+test "lines break at spaces, and in words that are too long" {
+    assert lines_in(page_of(wrote("one two three"), 40.0)) == "one two /three"
+    assert lines_in(page_of(wrote("one two three"), 35.0)) == "one two /three"
+    assert lines_in(page_of(wrote("abcdefgh"), 20.0)) == "abcd/efgh"
+    assert lines_in(page_of(wrote("a-b c"), 15.0)) == "a-b /c"
+    assert lines_in(page_of(wrote(""), 15.0)) == ""
+    assert lines_in(page_of(wrote("```\na\n\nb"), 200.0)) == "a//b"
+}
+
+test "Chinese breaks between characters, but not before a comma" {
+    assert lines_in(page_of(wrote("\u{4f60}\u{597d}\u{4e16}\u{754c}\u{ff0c}\u{4f60}"), 20.0)) == "\u{4f60}\u{597d}\u{4e16}/\u{754c}\u{ff0c}\u{4f60}"
+}
+
+test "a click finds the nearest letter" {
+    let e = wrote("one two three\nx")
+    let p = page_of(e, 40.0)
+    assert hit_at(p, 0.0, 2.0) == 1
+    assert hit_at(p, 6.0, 2.0) == 2
+    assert hit_at(p, 8.0, 2.0) == 3
+    // Beyond the end of a line the cursor stands before the space that broke it.
+    assert hit_at(p, 300.0, 2.0) == 8
+    assert hit_at(p, 0.0, 18.0) == 9
+    assert hit_at(p, 0.0, 500.0) == 16
+    assert hit_at(p, -5.0, -5.0) == 1
+}
+
+test "the cursor stands where a click would put it" {
+    let e = wrote("one **two** three")
+    let p = page_of(e, 45.0)
+    for pos in 1..14u64 {
+        let r = p.caret(pos, .Downstream, { t, l => wide(t, l) }) ?? layout.Rect {}
+        assert hit_at(p, r.x + 0.1, r.y + 2.0) == pos
+    }
+}
+
+test "both sides of a break in a long word have a place" {
+    let p = page_of(wrote("abcdefgh"), 20.0)
+    let down = p.caret(5, .Downstream, { t, l => wide(t, l) }) ?? layout.Rect {}
+    let up = p.caret(5, .Upstream, { t, l => wide(t, l) }) ?? layout.Rect {}
+    assert down.x == 0.0
+    assert up.x == 20.0
+    assert down.y > up.y
+    assert p.line_range(Spot { section: 0, part: 0, line: 0 }) == (1, 5, richtext.Affinity.Upstream)
+}
+
+test "Up and Down keep to their place" {
+    let e = wrote("one two\na\nfour five")
+    let p = page_of(e, 200.0)
+    after(mut e, "one t")
+    let mid = e.moved_down(p, true, 0.0, 25.0, false, { t, l => wide(t, l) })
+    let _ = e.apply(Action { deed: .Select { selection: mid } })
+    assert mid.head() == place(e, "a") + 1
+    let low = e.moved_down(p, true, 0.0, 25.0, false, { t, l => wide(t, l) })
+    assert low.head() == place(e, "four") + 5
+    let _ = e.apply(Action { deed: .Select { selection: low } })
+    assert e.moved_down(p, true, 0.0, 25.0, false, { t, l => wide(t, l) }).head() == richtext.Selection.at_end(e.doc()).head()
+    assert e.moved_down(p, false, 1000.0, 25.0, true, { t, l => wide(t, l) }).head() == 1
+}
+
+test "Up and Down stay in the column of a table" {
+    let e = Editor.new()
+    assert e.run(.Table { rows: 2, columns: 2 })
+    press(mut e, "a\tb\tc\td")
+    let p = page_of(e, 200.0)
+    before(mut e, "b")
+    let next = e.moved_down(p, true, 0.0, 110.0, false, { t, l => wide(t, l) })
+    assert next.head() == place(e, "d")
+    let _ = e.apply(Action { deed: .Select { selection: next } })
+    assert e.moved_down(p, false, 0.0, 110.0, false, { t, l => wide(t, l) }).head() == place(e, "b")
+    // Down from the last row leaves the table.
+    assert e.moved_down(p, true, 0.0, 110.0, false, { t, l => wide(t, l) }).head() == e.doc().content().size() - 1
+}
+
+test "Home and End go to the ends of a line" {
+    let e = wrote("one two three")
+    let p = page_of(e, 40.0)
+    after(mut e, "one t")
+    assert e.moved_in_line(p, true, false).head() == 8
+    assert e.moved_in_line(p, false, false).head() == 1
+    after(mut e, "thr")
+    assert e.moved_in_line(p, false, false).head() == 9
+}
+
+test "what is selected has a box on each line" {
+    let e = wrote("one two three\nx")
+    let p = page_of(e, 40.0)
+    let boxes = p.selected(5, 11, 0.0, 100.0, { t, l => wide(t, l) })
+    assert boxes.len() == 2
+    assert boxes[0] == layout.Rect { x: 20.0, y: 0.0, w: 20.0, h: 16.0 }
+    assert boxes[1] == layout.Rect { x: 0.0, y: 16.0, w: 10.0, h: 16.0 }
+    // The end of a paragraph shows when the selection goes on after it.
+    assert p.selected(14, 16, 0.0, 100.0, { t, l => wide(t, l) }).len() == 1
+}
+
+test "Hebrew reads from the right, and Latin in it from the left" {
+    let e = wrote("\u{5d0}\u{5d1} ab \u{5d2}")
+    let p = page_of(e, 100.0)
+    let r = p.caret(1, .Downstream, { t, l => wide(t, l) }) ?? layout.Rect {}
+    assert r.x == 100.0
+    let end = p.caret(8, .Downstream, { t, l => wide(t, l) }) ?? layout.Rect {}
+    assert end.x == 65.0
+    // `ab` stands from 75 to 85, with its `a` first.
+    assert hit_at(p, 76.0, 2.0) == 4
+    assert hit_at(p, 80.0, 2.0) == 5
+}
+
+test "blocks that did not change keep their lines, and move" {
+    let e = wrote("one\ntwo\nthree")
+    let p = page_of(e, 200.0)
+    let y = p.sections[2].y
+    after(mut e, "one")
+    press(mut e, "\nnew")
+    p.update(e.doc(), e.schema(), plain_theme(), 200.0, false)
+    assert p.sections.len() == 4
+    assert p.sections[3].y == y + 28.0
+    assert p.sections[3].pos == place(e, "three") - 1
+    assert lines_in(p) == "one|new|two|three"
+    let _ = e.run(.SelectAll)
+    let _ = e.run(.DeleteSelection)
+    p.update(e.doc(), e.schema(), plain_theme(), 200.0, false)
+    assert p.sections.len() == 1
+}
+
+test "the center and the end of a line count from its text" {
+    let e = wrote("ab")
+    let _ = e.run(.Align { align: .Center })
+    let p = page_of(e, 100.0)
+    assert (p.caret(1, .Downstream, { t, l => wide(t, l) }) ?? layout.Rect {}).x == 45.0
+    let _ = e.run(.Align { align: .End })
+    p.update(e.doc(), e.schema(), plain_theme(), 100.0, false)
+    assert (p.caret(3, .Downstream, { t, l => wide(t, l) }) ?? layout.Rect {}).x == 100.0
+}

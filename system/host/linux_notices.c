@@ -38,7 +38,7 @@ static void finish(void) {
 
 static void fail_current(GError *error) {
     if (is_absent(error)) {
-        failed(current->tag, "this desktop shows no notifications");
+        failed(current->tag, BN_NO_UNAVAILABLE, "this desktop shows no notifications");
         g_error_free(error);
     } else {
         failed_with(current->tag, error);

@@ -35,6 +35,9 @@ pub struct Plot {
     pub rows: Option<u64> = .None
     /// The rows' names, for the ticks of rows and bands and for the pointer.
     pub names: Vec<str> = []
+    /// Who each row is, for moves between data sets (`Plot.layout_from`): a row goes from where the
+    /// one with its key was. Without keys rows are known by their index.
+    pub keys: Vec<str> = []
     /// Where each row is on an x scale of numbers. Without values, at its index.
     pub x: Vec<f64> = []
     /// Without a scale, rows in order: in bands for bars and cells, else on points. When only y
@@ -75,6 +78,13 @@ pub enum ShapeKind {
     Grid { columns: Vec<f64>, lines: Vec<f64> }
     Axis(AxisShape)
     Texts
+    Pie(PieShape)
+    Arc(ArcShape)
+    RadialLine(RadialLineShape)
+    RadialGrid(RadialGridShape)
+    RadialBars(RadialBarShape)
+    Sankey(SankeyShape)
+    Treemap(TreemapShape)
 }
 
 pub struct Shape {
@@ -84,6 +94,8 @@ pub struct Shape {
     /// The color of each row, or empty when all have that of the mark.
     pub colors: Vec<style.Color> = []
     pub labels: Vec<Label> = []
+    /// The colors of the rows of the layout before, for those that are leaving.
+    old_colors: Vec<style.Color> = []
 }
 
 /// The domains of the scales of numbers.
@@ -119,6 +131,7 @@ pub struct Laid {
     targets: Targets
     /// The smallest distance between two rows.
     pitch: f64
+    keys: Vec<str>
 }
 
 pub fn Laid.ruler(l: Laid, on: On) -> Ruler { if on == .Y2 { l.y2 } else { l.y } }
@@ -131,14 +144,26 @@ priv fn mark_rows(m: Mark) -> u64 {
         .Rules(r) => r.values.len()
         .Dots(d) => d.values.len()
         .Cells(c) => std.num.min(c.x.len(), c.y.len())
+        .Pie(x) => x.values.len()
+        .RadialLine(x) => x.values.len()
+        .RadialGrid(x) => x.labels.len()
+        .RadialBars(x) => x.values.len()
+        .Sankey(x) => std.num.max(std.num.max(x.labels.len(), x.values.len()), std.num.max(x.categories.len(), x.fills.len()))
+        .Treemap(x) => x.values.len()
         _ => 0
     }
 }
+
+/// The values of the plot's rows, where a mark has more of them.
+priv fn up_to(values: Vec<f64>, rows: u64) -> Vec<f64> { if values.len() <= rows { values.clone() } else { [values[i] for i in 0..rows] } }
 
 pub fn Plot.row_count(p: Plot) -> u64 {
     if p.rows is .Some(n) { return n }
     let n = std.num.max(p.names.len(), p.x.len())
     for m in p.marks { n = std.num.max(n, mark_rows(m)) }
+    if n > 0 { return n }
+    // Nodes that nothing else tells of are those that the links name.
+    for m in p.marks { if m is .Sankey(x) { n = std.num.max(n, named_nodes(x.links)) } }
     n
 }
 
@@ -215,6 +240,15 @@ priv fn reach_of(p: Plot, x_scale: Scale, rows: u64, across: bool, stacks: Vec<S
                 r.add_base(axis, u.base)
             }
             .Dots(d) => r.add_all(if across { X_WAY } else { way(d.on) }, d.values)
+            .RadialLine(x) => {
+                // The middle of a radar is at zero, unless values go below it.
+                r.add(way(x.on), 0.0)
+                r.add_all(way(x.on), x.values)
+            }
+            .RadialBars(x) => {
+                r.add(way(x.on), 0.0)
+                r.add_all(way(x.on), x.values)
+            }
             _ => {}
         }
     }
@@ -266,6 +300,12 @@ priv fn legend_entries(p: Plot, mut palette: Palette) -> Vec<LegendEntry> {
             .Rules(r) => (r.name.clone(), r.stroke.color, .Line)
             .Dots(d) => (d.name.clone(), d.fill, .Dot)
             .Cells(c) => (c.name.clone(), c.fill, .Square)
+            .Pie(x) => (x.name.clone(), x.fill, .Square)
+            .Arc(x) => (x.name.clone(), x.fill, .Square)
+            .RadialLine(x) => (x.name.clone(), radial_color(x), if x.fill.is_some() { .Square } else { .Line })
+            .RadialBars(x) => (x.name.clone(), x.fill, .Square)
+            .Sankey(x) => (x.name.clone(), x.fill, .Square)
+            .Treemap(x) => (x.name.clone(), x.fill, .Square)
             _ => ("", .None, .Square)
         }
         let categories: Vec<str> = match m {
@@ -273,6 +313,10 @@ priv fn legend_entries(p: Plot, mut palette: Palette) -> Vec<LegendEntry> {
             .Rules(r) => r.categories.clone()
             .Dots(d) => d.categories.clone()
             .Cells(c) => c.categories.clone()
+            .Pie(x) => x.categories.clone()
+            .RadialBars(x) => x.categories.clone()
+            .Sankey(x) => x.categories.clone()
+            .Treemap(x) => x.categories.clone()
             _ => []
         }
         if own.is_none() && !categories.is_empty() {
@@ -325,6 +369,22 @@ priv fn row_colors(mut palette: Palette, own: Option<style.Color>, categories: V
     [palette.color(n) ?? base for n in categories]
 }
 
+/// The colors of rows that can each have one of their own in `fills`, or none when `own` is that of
+/// all of them.
+priv fn own_colors(mut palette: Palette, own: Option<style.Color>, fills: Vec<style.Color>, categories: Vec<str>, base: style.Color) -> Vec<style.Color> {
+    if own.is_some() { return [] }
+    let named = row_colors(mut palette, .None, categories, base)
+    if fills.is_empty() { return move named }
+    [if i < fills.len() { fills[i] } else { named[i] } for i in 0..std.num.max(fills.len(), named.len())]
+}
+
+/// The color that stands for a radial line. A fill is often see-through, which that should not be.
+priv fn radial_color(m: RadialLine) -> Option<style.Color> {
+    if m.stroke.color.is_some() { return m.stroke.color }
+    let c = m.fill?
+    .Some(if c.is_clear() { c } else { style.Color { rgba: c.rgba | 255 } })
+}
+
 /// The rows' places on a scale of rows, bands or numbers.
 priv fn row_places(r: Ruler, rows: u64, values: Vec<f64>) -> Vec<f64> {
     if r is .Values(v) && !values.is_empty() { return [v.at(values.get_cloned(i) ?? std.f64.NAN) ?? std.f64.NAN for i in 0..rows] }
@@ -345,27 +405,26 @@ pub fn Plot.layout(p: Plot, size: layout.Size, ratio: f64) -> Laid needs { TextS
 
 /// Lays the plot out after an earlier layout of it, so that categories keep their colors. With a
 /// `way` below one it is that share of the way from there: scales of numbers move to their new
-/// domains, and dots and cells move, grow and shrink. A new size moves nothing, and neither does a
-/// new place of a row among the others: those show at once.
+/// domains, and dots, cells, slices, radial marks, sankeys and treemaps move, grow and shrink. A new
+/// size moves nothing, and neither does a new place of a row among the others: those show at once.
+///
+/// Where both plots have `keys`, a row goes on from where the row with its key was, whatever its
+/// place among the others, and bars, rules, lines and areas move too.
 pub fn Plot.layout_from(p: Plot, size: layout.Size, ratio: f64, before: Laid, way: f64) -> Laid needs { TextSize } {
     let t = if way < 1.0 { std.f64.max(way, 0.0) } else { 1.0 }
     let same = if p.colors is .Some(.Names(s)) { before.palette.is_of(s) } else { false }
     let out = lay_out(p, size, ratio, if same { before.palette.clone() } else { colors_of(p) }, before.domains(), t)
     if t >= 1.0 { return move out }
-    let wider = if before.frame.w > 0.0 { out.frame.w / before.frame.w } else { 1.0 }
-    let taller = if before.frame.h > 0.0 { out.frame.h / before.frame.h } else { 1.0 }
+    let m = Moving {
+        rows: rows_by_key(before.keys, out.keys)
+        wider: if before.frame.w > 0.0 { out.frame.w / before.frame.w } else { 1.0 }
+        taller: if before.frame.h > 0.0 { out.frame.h / before.frame.h } else { 1.0 }
+        t
+        size: layout.Size { w: out.frame.w, h: out.frame.h }
+    }
     for i in 0..std.num.min(out.shapes.len(), before.shapes.len()) {
-        if before.shapes[i].kind is .Dots(a) && out.shapes[i].kind is .Dots(b) {
-            // The old values on the scales as they are now, so that a move of a scale and one of
-            // the values are not counted twice.
-            let on = if p.marks[i] is .Dots(m) { m.on } else { On.Y }
-            let was = [Dot { x: carried(before.x, out.x, d.x, d.row), y: carried(if out.across { before.y } else { before.ruler(on) }, if out.across { out.y } else { out.ruler(on) }, d.y, d.row), ..d } for d in a.dots]
-            out.shapes[i].kind = .Dots(DotShape { dots: mix_dots(was, b.dots, t), hit: b.hit })
-        }
-        if before.shapes[i].kind is .Cells(a) && out.shapes[i].kind is .Cells(b) {
-            let was = [Cell { frame: layout.Rect { x: c.frame.x * wider, y: c.frame.y * taller, w: c.frame.w * wider, h: c.frame.h * taller }, ..c } for c in a]
-            out.shapes[i].kind = .Cells(mix_cells(was, b, t))
-        }
+        if !m.rows.is_empty() { out.shapes[i].old_colors = [row_color(before.shapes[i], row) for row in 0..before.rows] }
+        move_shape(p, mut out, before, i, m)
     }
     move out
 }
@@ -389,12 +448,18 @@ priv fn toward(before: Option<Domain>, to: Option<Domain>, t: f64) -> Option<Dom
     to
 }
 
+/// The look of texts that say nothing of theirs.
+priv fn base_text(p: Plot) -> style.TextStyle {
+    let text = p.text.clone()
+    if text.color.is_clear() { text.color = p.ink }
+    move text
+}
+
 priv fn lay_out(p: Plot, size: layout.Size, ratio: f64, move palette: Palette, before: Domains, t: f64) -> Laid needs { TextSize } {
     let rows = p.row_count()
     let x_scale = if p.x_scale is .Some(s) { s.clone() } else { default_x(p) }
     let across = p.y_scale.has_bands() && !x_scale.has_bands()
-    let text = p.text.clone()
-    if text.color.is_clear() { text.color = p.ink }
+    let text = base_text(p)
     let (slots, stacks) = stack(p.marks)
     let reach = reach_of(p, x_scale, rows, across, stacks)
     let x_bands = band_names(x_scale, p.marks, true)
@@ -405,7 +470,10 @@ priv fn lay_out(p: Plot, size: layout.Size, ratio: f64, move palette: Palette, b
     let y_names = y_bands ?? (if across { p.names.clone() } else { [] })
     let ramp: Option<Domain> = if p.colors is .Some(.Ramp(r)) {
         let values: Option<Domain> = .None
-        for m in p.marks { if m is .Cells(c) { for v in c.values { values = Domain.with(values, v) } } }
+        for m in p.marks {
+            if m is .Cells(c) { for v in c.values { values = Domain.with(values, v) } }
+            if m is .Treemap(x) { for v in x.color_values { values = Domain.with(values, v) } }
+        }
         r.over(values)
     } else { .None }
 
@@ -424,6 +492,7 @@ priv fn lay_out(p: Plot, size: layout.Size, ratio: f64, move palette: Palette, b
     let x_domain = domain_of(x_scale, reach.domains[X_WAY])
     let x_goal = ruler_of(x_scale, x_count, x_domain, .None, 0.0, 1.0)
     let margin = p.margin ?? Insets {}
+    let room = if p.margin.is_none() { label_room(p, rows, text) } else { Insets {} }
     if p.margin.is_none() {
         for m in p.marks {
             let .Axis(a) = m else { continue }
@@ -431,6 +500,8 @@ priv fn lay_out(p: Plot, size: layout.Size, ratio: f64, move palette: Palette, b
             let reach = axis_reach(a, axis_texts(a, x_goal, x_count, x_names, text))
             if a.edge == .Bottom { margin.bottom = std.f64.max(margin.bottom, reach) } else { margin.top = std.f64.max(margin.top, reach) }
         }
+        margin.top = std.f64.max(margin.top, room.top)
+        margin.bottom = std.f64.max(margin.bottom, room.bottom)
         if p.legend is .Some(l) && legend is .Some(shape) {
             match l.edge {
                 .Bottom => margin.bottom += shape.size.h + l.gap
@@ -452,7 +523,7 @@ priv fn lay_out(p: Plot, size: layout.Size, ratio: f64, move palette: Palette, b
         y2_goal = y_ruler(p.y2_scale, y_count, b, if shared is .Some(s) { .Some(s.1.step) } else { .None }, height, top, bottom)
         let heights: Vec<f64> = []
         let shares: Vec<f64> = []
-        let (left, right) = (0.0f64, 0.0f64)
+        let (left, right) = (room.left, room.right)
         for m in p.marks {
             let .Axis(axis) = m else { continue }
             if axis.inside || along_x(axis.edge) { continue }
@@ -520,6 +591,7 @@ priv fn lay_out(p: Plot, size: layout.Size, ratio: f64, move palette: Palette, b
         ratio
         palette: move palette
         ramp
+        keys: p.keys.clone()
     }
     let area = layout.Size { w: frame.w, h: frame.h }
     // Where lines and areas have the plot's rows along x, whichever way those run.
@@ -591,11 +663,56 @@ priv fn lay_out(p: Plot, size: layout.Size, ratio: f64, move palette: Palette, b
                 }
                 Shape { kind: .Texts, color: p.ink, labels: move labels }
             }
+            .Pie(m) => lay_pie(p, m, mut out, text)
+            .Arc(a) => Shape { kind: .Arc(ArcShape { ring: Ring.of(area, a.inner, a.outer), start: a.start, end: a.end }), color: a.fill ?? out.palette.color(a.name) ?? p.ink }
+            .RadialLine(m) => Shape { kind: .RadialLine(lay_radial_line(m, out)), color: radial_color(m) ?? out.palette.color(m.name) ?? p.ink }
+            .RadialGrid(g) => {
+                let grid = lay_radial_grid(g, out, if g.on == .Y2 { y2_goal } else { y_goal }, y_count)
+                let labels = lay_radial_labels(g, grid, text)
+                Shape { kind: .RadialGrid(move grid), color: p.ink, labels: move labels }
+            }
+            .RadialBars(m) => {
+                let color = m.fill ?? out.palette.color(m.name) ?? p.ink
+                let colors = own_colors(mut out.palette, m.fill, m.fills, m.categories, color)
+                Shape { kind: .RadialBars(lay_radial_bars(m, out)), color, colors: move colors }
+            }
+            .Sankey(m) => lay_sankey(p, m, mut out, text)
+            .Treemap(m) => lay_treemap(p, m, mut out, text)
         }
         out.shapes.push(move shape)
     }
     out.targets = targets_in(out.shapes, rows)
     move out
+}
+
+/// The room that marks need around the plot for texts outside of them. Around a circle that is
+/// smaller than the plot there is some already.
+priv fn label_room(p: Plot, rows: u64, base: style.TextStyle) -> Insets needs { TextSize } {
+    let out = Insets {}
+    for m in p.marks {
+        let r = match m {
+            .Pie(x) => if fills_plot(x.outer) { around(x.labels, inherit(x.label_style, base), x.label_gap) } else { Insets {} }
+            .RadialGrid(x) => if fills_plot(x.outer) { around(x.labels, inherit(x.label_style, base), x.label_gap) } else { Insets {} }
+            .Sankey(x) => sankey_room(x, rows, base)
+            _ => Insets {}
+        }
+        out = Insets { top: std.f64.max(out.top, r.top), right: std.f64.max(out.right, r.right), bottom: std.f64.max(out.bottom, r.bottom), left: std.f64.max(out.left, r.left) }
+    }
+    out
+}
+
+priv fn fills_plot(outer: layout.Length) -> bool { match outer { .Auto => true, .Percent(x) => x >= 1.0, .Px(_) => false } }
+
+/// Room for the largest of some texts on every side, `gap` away from the plot.
+priv fn around(texts: Vec<str>, look: style.TextStyle, gap: f64) -> Insets needs { TextSize } {
+    let most = layout.Size {}
+    for t in texts {
+        if t.is_empty() { continue }
+        let s = TextSize.measure(t, look)
+        most = layout.Size { w: std.f64.max(most.w, s.w), h: std.f64.max(most.h, s.h) }
+    }
+    if most.w <= 0.0 { return Insets {} }
+    Insets { top: most.h + gap, right: most.w + gap, bottom: most.h + gap, left: most.w + gap }
 }
 
 /// Values go up from the bottom edge, rows and bands down from the top one. The insets of the

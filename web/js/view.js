@@ -444,8 +444,9 @@ export class Views {
     el.autocomplete = ['', 'current-password', 'email', 'off', 'tel', 'url', 'off'][f.purpose] ?? ''
     el.readOnly = f.readOnly
     el.placeholder = f.hint
+    // The letters go by what is written, and the side by what is around the field.
     el.dir = 'auto'
-    el.style.cssText = `${textCss(f.style)}${f.hintColor ? `--bn-hint:${f.hintColor};` : ''}${f.style.color ? `caret-color:${f.style.color};` : ''}${f.align ? `text-align:${['', 'center', 'end', 'justify'][f.align]};` : ''}`
+    el.style.cssText = `${textCss(f.style)}${f.hintColor ? `--bn-hint:${f.hintColor};` : ''}${f.style.color ? `caret-color:${f.style.color};` : ''}text-align:${['var(--bn-start)', 'center', 'var(--bn-end)', 'justify'][f.align]};`
     this.fit(v)
     el.bnMax = f.maxLen
     this.setValue(v, f.text)

@@ -240,7 +240,7 @@ export class App {
     if (keep) { this.views.stage.inert = true; return }
     this.root.replaceChildren()
     this.root.classList.remove('bn-root', 'bn-full', 'bn-choose', 'bn-light', 'bn-dark')
-    for (const name of ['--bn-dir', '--bn-pixel']) this.root.style.removeProperty(name)
+    for (const name of ['--bn-dir', '--bn-start', '--bn-end', '--bn-pixel']) this.root.style.removeProperty(name)
   }
 
   // ---- surroundings ----
@@ -314,7 +314,7 @@ export class App {
     if (this.env.dark !== undefined && this.env.dark !== theme) this.views.redraw()
     // As on every page, with a mouse all text can be selected.
     this.root.classList.toggle('bn-choose', !touch && this.options.selection !== false)
-    this.root.style.setProperty('--bn-dir', rtl ? 'rtl' : 'ltr')
+    for (const [name, value] of [['dir', rtl ? 'rtl' : 'ltr'], ['start', rtl ? 'right' : 'left'], ['end', rtl ? 'left' : 'right']]) this.root.style.setProperty(`--bn-${name}`, value)
     this.root.style.setProperty('--bn-pixel', `${Math.max(0.6, 1 / (window.devicePixelRatio || 1))}px`)
     const active = document.hasFocus() && !document.hidden
     const apple = /Mac|iPhone|iPad|iPod/.test(navigator.userAgentData?.platform || navigator.platform)

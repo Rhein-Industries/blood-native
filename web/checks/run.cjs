@@ -413,6 +413,12 @@ async function checkMirror(browser) {
   check('  a sideways list starts at the right', await page.evaluate(() => { const s = view('page/side').scroller; return [s.scrollLeft, view('page/side/item-0').el.getBoundingClientRect().right === s.getBoundingClientRect().right] }), [968, true])
   if (pictures) await page.screenshot({ path: path.join(pictures, 'mirrored.png') })
   await page.context().close()
+  const other = await open(browser)
+  await other.evaluate(() => { document.documentElement.dir = 'rtl'; app.tellEnv() })
+  await click(other, 'page/fields/name')
+  await other.keyboard.type('abc')
+  check('  a field starts at its right, whatever is written in it', await other.evaluate(() => { const cs = getComputedStyle(view('page/fields/name').field); return [cs.textAlign, cs.direction] }), ['right', 'ltr'])
+  await other.context().close()
 }
 
 /** What surrounds the app, what it says and shows, and its own zoom. */
@@ -1136,6 +1142,7 @@ async function checkTouch(browser) {
   await page.evaluate(() => { document.body.style.height = '2000px' })
   const moved = await swipe(300, 480)
   await page.evaluate(() => { app.root.classList.add('bn-full') })
+  await wait(page)
   check('a swipe beside everything moves the page around the app, but not under one that fills it', [moved, await swipe(300, 480)], [true, false])
   await page.context().close()
 }
@@ -1264,7 +1271,8 @@ async function checkMoves(browser) {
 async function checkRoles(browser) {
   const page = await open(browser)
   await click(page, 'page/top/open')
-  check('what assistive technology sees', await page.locator('#app').ariaSnapshot(), fs.readFileSync(path.join(__dirname, 'roles.txt'), 'utf8').trim())
+  // Playwright before 1.49 cannot tell.
+  if (page.locator('#app').ariaSnapshot) check('what assistive technology sees', await page.locator('#app').ariaSnapshot(), fs.readFileSync(path.join(__dirname, 'roles.txt'), 'utf8').trim())
   // Of 0 not told, 1 no, 2 yes and 3 mixed.
   check('  and which state', await page.evaluate(async () => {
     const { setAccess } = await import('./js/access.js')

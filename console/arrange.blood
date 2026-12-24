@@ -1,0 +1,338 @@
+/// Lays a tree out in cells, places its overlays and works out what of each node is in sight.
+namespace console
+
+/// Where a node is on the screen.
+pub struct Place {
+    pub trait: Trait = Trait {}
+    /// In cells, relative to the parent's outer corner, before edges go to whole cells.
+    pub frame: layout.Rect = layout.Rect {}
+    pub pad: layout.Edges = layout.Edges {}
+    /// How far the content reaches from the outer corner.
+    pub reach: layout.Size = layout.Size {}
+    /// The columns its text was broken at.
+    pub cols: u64 = 0
+    /// On the screen, however much of it is in sight.
+    pub rect: Rect = Rect {}
+    /// Inside the border and the padding.
+    pub inner: Rect = Rect {}
+    /// The part of the screen it may be drawn on, which its ancestors leave to it.
+    pub clip: Rect = Rect {}
+    /// Neither hidden nor in something hidden.
+    pub shown: bool = true
+    /// Cells it can be scrolled by, right and down.
+    pub range_x: i64 = 0
+    pub range_y: i64 = 0
+    /// Cells it is scrolled by.
+    pub offset: Offset = Offset {}
+}
+
+/// The part of a node that can be seen and pressed.
+pub fn Place.seen(p: Place) -> Rect { p.rect.cut(p.clip) }
+
+/// Cells a scrolling node is scrolled by.
+@derive(Copy, Eq, Show) pub struct Offset { pub x: i64 = 0, pub y: i64 = 0 }
+
+/// A tree laid out in cells. `places` has one entry for each node.
+pub struct Sheet {
+    pub places: Vec<Place> = []
+    /// The index of each node's parent; the page's own is `0`, as is that of an overlay.
+    pub parents: Vec<u64> = []
+    /// The first node of the page and of each overlay, from the bottom up.
+    pub layers: Vec<u64> = []
+    pub index: Map<u64, u64>
+    /// The characters for icons, by their shapes.
+    known: Map<u64, u32>
+}
+
+pub fn Sheet.new() -> Sheet { Sheet { index: Map.new(), known: signs() } }
+pub fn Sheet.at(s: Sheet, id: u64) -> Option<u64> { s.index.lookup(id) }
+
+/// Sizes leaves in cells.
+priv layer Cells(nodes: view Vec<native.Node>, map: view Vec<u64>, method: ui.tokens.WidthMethod, images: view Gallery): layout.Measure {
+    fn leaf(at: u64, known_w: Option<f64>, known_h: Option<f64>, room_w: layout.Space, room_h: layout.Space) -> layout.LeafSize {
+        let room: f64 = match room_w { .Definite(x) => x, .MinContent => 0.0, .MaxContent => 1.0e6 }
+        let n = map[at]
+        if n == NO_NODE { return layout.LeafSize {} }
+        if nodes[n].content is .Image(i) {
+            let (w, h) = image_size(i, images.size(i.uri), scale(known_w, CELL_W), scale(known_h, CELL_H))
+            return layout.LeafSize { w: w / CELL_W, h: h / CELL_H, baseline: h / CELL_H }
+        }
+        let (w, h) = leaf_size(nodes[n].content, known_w ?? room, method)
+        layout.LeafSize { w: known_w ?? w, h: known_h ?? h, baseline: 1.0 }
+    }
+}
+
+priv fn scale(x: Option<f64>, by: f64) -> Option<f64> { match x { .Some(v) => .Some(v * by), .None => .None } }
+
+priv const NO_NODE: u64 = 0xffffffffffffffff
+
+/// The cells a leaf takes when `room` columns are there.
+pub fn leaf_size(c: native.Content, room: f64, method: ui.tokens.WidthMethod) -> (f64, f64) {
+    match c {
+        .Text(t) => { let (w, h) = measure_text(t, fitting(room), method); (w.to_f64(), h.to_f64()) }
+        .Control(k) => (control_width(k, method).to_f64(), 1.0)
+        .Field(f) => {
+            if !f.multiline { return (FIELD_COLS, 1.0) }
+            let t = Flow.plain(if f.text.is_empty() { f.hint } else { f.text }, method)
+            (FIELD_COLS, field_rows(t, fitting(room)).len().to_f64())
+        }
+        _ => (0.0, 0.0)
+    }
+}
+
+/// How wide a text field is by itself.
+priv const FIELD_COLS: f64 = 20.0
+
+/// Sizes text, controls and images for `native`, in points.
+pub layer Sizes(method: ui.tokens.WidthMethod): native.Gauge needs { std.sys.Fs } {
+    fn size(content: native.Content, blob: [u8], w: f64, h: f64, room_w: f64) -> layout.LeafSize {
+        if content is .Image(i) {
+            let (iw, ih) = image_size(i, file_size(i.uri), given(w), given(h))
+            return layout.LeafSize { w: iw, h: ih, baseline: ih }
+        }
+        let room = if w == native.UNKNOWN { room_w } else { w }
+        let (cw, ch) = leaf_size(content, room / CELL_W, method)
+        layout.LeafSize { w: if w == native.UNKNOWN { cw * CELL_W } else { w }, h: if h == native.UNKNOWN { ch * CELL_H } else { h }, baseline: CELL_H * 0.75 }
+    }
+}
+
+priv fn given(x: f64) -> Option<f64> { if x == native.UNKNOWN { .None } else { .Some(x) } }
+
+priv fn parents_of(nodes: Vec<native.Node>, mut index: Map<u64, u64>) -> Vec<u64> {
+    index.clear()
+    let out: Vec<u64> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        index.insert(nodes[i].id, i)
+        out.push(if nodes[i].parent == 0 { 0 } else { index.lookup(nodes[i].parent) ?? 0 })
+    }
+    out
+}
+
+/// Lays out `nodes` on a screen of `cols` by `rows`. Scrolling comes later, in `settle`. With `few`
+/// colors overlays need a frame to be seen.
+pub fn Sheet.arrange(mut s: Sheet, nodes: Vec<native.Node>, cols: i64, rows: i64, method: ui.tokens.WidthMethod, few: bool, images: Gallery) {
+    let index = std.mem.replace(mut s.index, Map.new())
+    s.parents = parents_of(nodes, mut index)
+    s.index = move index
+    let n = nodes.len()
+    let kinds = traits(nodes, s.parents, method, few, s.known)
+    s.places = [Place { trait: kinds[i] } for i in 0..n]
+    s.layers.clear()
+    // Overlays stand among the nodes of the page; what they hold follows them.
+    let layer_of: Vec<u32> = Vec.filled(n, 0)
+    let lists: Vec<Vec<u64>> = [[]]
+    for i in 0..n {
+        if i > 0 && nodes[i].parent == 0 {
+            layer_of[i] = lists.len().to_u32()
+            lists.push([i])
+        } else {
+            layer_of[i] = if i == 0 { 0 } else { layer_of[s.parents[i]] }
+            lists[layer_of[i].to_u64()].push(i)
+        }
+    }
+    let framed: Vec<bool> = Vec.filled(n, false)
+    let local: Vec<u64> = Vec.filled(n, 0)
+    let room = layout.Size { w: cols.to_f64(), h: rows.to_f64() }
+    for l in 0..lists.len() {
+        let list = std.mem.take(mut lists[l])
+        if list.len() == 0 { continue }
+        s.layers.push(list[0])
+        let items: Vec<layout.Item> = Vec.with_capacity(list.len() + 1)
+        let map: Vec<u64> = Vec.with_capacity(list.len() + 1)
+        // An overlay lies in a box of the size of the screen, which would stretch it otherwise.
+        if l > 0 {
+            items.push(layout.Item { style: layout.Style { align_items: .Start } })
+            map.push(NO_NODE)
+        }
+        for i in list {
+            let node = nodes[i]
+            let p = s.parents[i]
+            let top = node.parent == 0
+            let column = top || nodes[p].box.dir == .Column || nodes[p].box.dir == .ColumnReverse
+            let st = in_cells(node, kinds[i], Setting { framed: !top && framed[p], column })
+            framed[i] = kinds[i].border.left + kinds[i].border.right > 0 || (!top && framed[p])
+            if l > 0 && top && node.anchor is .Some(a) && a.match_width && st.min_width is .Auto {
+                if s.index.lookup(a.to) is .Some(to) { st.min_width = .Px(s.places[to].rect.width().to_f64()) }
+            }
+            s.places[i].pad = st.padding
+            local[i] = items.len()
+            let leaf = match node.kind { .View | .Scroll => false, _ => true }
+            items.push(layout.Item { parent: if top { 0 } else { local[p] }, style: move st, leaf })
+            map.push(i)
+        }
+        let placed = provide { Cells(nodes, map, method, images) } { layout.solve(items, room) }
+        for k in 0..map.len() {
+            if map[k] == NO_NODE { continue }
+            let i = map[k]
+            s.places[i].frame = placed[k].frame
+            s.places[i].reach = placed[k].content
+        }
+        // Later overlays may take on the width of a node of this one.
+        s.locate(nodes, list)
+    }
+}
+
+/// Puts an overlay next to what it is tied to.
+priv fn Sheet.moor(mut s: Sheet, nodes: Vec<native.Node>, top: u64, cols: i64, rows: i64, told: Map<u64, layout.Point>) {
+    let .Some(a) = nodes[top].anchor else { return }
+    let screen = Rect { right: cols, bottom: rows }
+    let f = s.places[top].frame
+    let w = std.num.min(ceiling(f.w).to_i64(), cols)
+    let h = std.num.min(ceiling(f.h).to_i64(), rows)
+    let on = if a.at_point || a.to == 0 { let m = s.find_point(nodes, a.point, told); Rect.of(m.x, m.y, 1, 1) } else {
+        match s.index.lookup(a.to) { .Some(to) => s.places[to].rect, .None => Rect {} }
+    }
+    let at = if a.side == .Center && a.to == 0 && !a.at_point && fills(nodes[top]) { Mark { x: 0, y: 0 } } else { beside(a, on, w, h, screen) }
+    s.places[top].frame = layout.Rect { x: at.x.to_f64(), y: at.y.to_f64(), w: w.to_f64(), h: h.to_f64() }
+}
+
+/// The cell for a point of the window as the app has it laid out: in the innermost node of the page
+/// that is there, the same share of the way across and down.
+priv fn Sheet.find_point(s: Sheet, nodes: Vec<native.Node>, p: layout.Point, told: Map<u64, layout.Point>) -> Mark {
+    let best = Mark { x: cell_of(p.x / CELL_W), y: cell_of(p.y / CELL_H) }
+    let corner: Vec<layout.Point> = Vec.filled(nodes.len(), layout.Point {})
+    for i in 0..s.places[0].trait.end {
+        if i > 0 && nodes[i].parent == 0 { continue }
+        let q = s.parents[i]
+        let off = if i == 0 { layout.Point {} } else { told.lookup(nodes[q].id) ?? layout.Point {} }
+        let x = corner[q].x + nodes[i].frame.x - off.x
+        let y = corner[q].y + nodes[i].frame.y - off.y
+        corner[i] = layout.Point { x, y }
+        let f = nodes[i].frame
+        if p.x < x || p.y < y || p.x >= x + f.w || p.y >= y + f.h || f.w <= 0.0 || f.h <= 0.0 { continue }
+        let r = s.places[i].rect
+        best = Mark { x: r.left + ((p.x - x) * r.width().to_f64() / f.w).floor().to_i64(), y: r.top + ((p.y - y) * r.height().to_f64() / f.h).floor().to_i64() }
+    }
+    best
+}
+
+/// The corner of an overlay of `w` by `h` next to `on`: on the wanted side, on the other one if
+/// there is more room, and moved along the edge until it fits.
+pub fn beside(a: native.Anchor, on: Rect, w: i64, h: i64, screen: Rect) -> Mark {
+    if a.side == .Center {
+        let r = if a.to == 0 && !a.at_point { screen } else { on }
+        return Mark { x: std.num.max(r.left + (r.width() - w) / 2, 0), y: std.num.max(r.top + (r.height() - h) / 2, 0) }
+    }
+    // A few points of distance are no row, but keep neighbours apart in a line.
+    let off = nearest(a.gap / CELL_H).to_i64()
+    let step = gap_x(a.gap).to_i64()
+    let above = on.top - off
+    let below = screen.bottom - on.bottom - off
+    let before = on.left - step
+    let behind = screen.right - on.right - step
+    let side = match a.side {
+        .Top => if above < h && below > above { native.Side.Bottom } else { native.Side.Top }
+        .Bottom => if below < h && above > below { native.Side.Top } else { native.Side.Bottom }
+        .Left => if before < w && behind > before { native.Side.Right } else { native.Side.Left }
+        .Right => if behind < w && before > behind { native.Side.Left } else { native.Side.Right }
+        .Center => native.Side.Center
+    }
+    let along_x = match a.align { .Start => on.left, .Center => on.left + (on.width() - w) / 2, .End => on.right - w }
+    let along_y = match a.align { .Start => on.top, .Center => on.top + (on.height() - h) / 2, .End => on.bottom - h }
+    let x = kept(along_x, w, screen.right)
+    let y = kept(along_y, h, screen.bottom)
+    match side {
+        .Top => Mark { x, y: kept(on.top - off - h, h, screen.bottom) }
+        .Bottom | .Center => Mark { x, y: kept(on.bottom + off, h, screen.bottom) }
+        .Left => Mark { x: kept(on.left - step - w, w, screen.right), y }
+        .Right => Mark { x: kept(on.right + step, w, screen.right), y }
+    }
+}
+
+priv fn kept(at: i64, size: i64, room: i64) -> i64 { std.num.max(std.num.min(at, room - size), 0) }
+
+/// Whole-cell places of the nodes in `list` before scrolling, for how wide they are.
+priv fn Sheet.locate(mut s: Sheet, nodes: Vec<native.Node>, list: Vec<u64>) {
+    let corner: Map<u64, layout.Point> = Map.new()
+    for i in list {
+        let f = s.places[i].frame
+        let from = if nodes[i].parent == 0 { layout.Point {} } else { corner.lookup(s.parents[i]) ?? layout.Point {} }
+        let x = from.x + f.x
+        let y = from.y + f.y
+        corner.insert(i, layout.Point { x, y })
+        s.places[i].rect = covered(x, y, f.w, f.h)
+    }
+}
+
+priv fn len0(l: layout.Length, of: f64) -> f64 { match l { .Px(x) => x, .Percent(p) => p * of, .Auto => 0.0 } }
+priv fn whole(l: layout.Length, of: f64) -> i64 { edge(len0(l, of)) }
+
+/// Works out where everything is on the screen, given how far each scrolling node is scrolled.
+/// Offsets that reach too far are brought back. `told` are the scroll positions the app knows.
+pub fn Sheet.settle(mut s: Sheet, nodes: Vec<native.Node>, mut offsets: Map<u64, Offset>, told: Map<u64, layout.Point>, cols: i64, rows: i64) {
+    let screen = Rect { right: cols, bottom: rows }
+    let n = nodes.len()
+    // Where each node's own corner is, in cells and fractions of one, moved by scrolling.
+    let xs: Vec<f64> = Vec.filled(n, 0.0)
+    let ys: Vec<f64> = Vec.filled(n, 0.0)
+    let inside: Vec<Rect> = Vec.filled(n, screen)
+    // Overlays come after what they are tied to.
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for l in 0..s.layers.len() {
+        let i = s.layers[l]
+        let end = s.places[i].trait.end
+        order.push(i)
+        i += 1
+        while i < end { if nodes[i].parent == 0 { i = s.places[i].trait.end } else { order.push(i); i += 1 } }
+    }
+    for i in order {
+        let node = nodes[i]
+        let p = s.parents[i]
+        let top = node.parent == 0
+        if top && i > 0 { s.moor(nodes, i, cols, rows, told) }
+        let f = s.places[i].frame
+        let x = f.x + (if top { 0.0 } else { xs[p] }) + nearest(node.look.transform.x / CELL_W)
+        let y = f.y + (if top { 0.0 } else { ys[p] }) + nearest(node.look.transform.y / CELL_H)
+        let t = s.places[i].trait
+        let grown = if t.kids == 0 { scaled(node.look.transform, layout.Rect { x, y, w: f.w, h: f.h }) } else { layout.Rect { x, y, w: f.w, h: f.h } }
+        let r = covered(grown.x, grown.y, grown.w, grown.h)
+        let clip = if top { screen } else { inside[p] }
+        let b = t.border
+        let pad = s.places[i].pad
+        let within = Rect { left: r.left + b.left, top: r.top + b.top, right: std.num.max(r.right - b.right, r.left + b.left), bottom: std.num.max(r.bottom - b.bottom, r.top + b.top) }
+        let of = if top { cols.to_f64() } else { s.places[p].frame.w }
+        let content = Rect {
+            left: within.left + whole(pad.left, of), top: within.top + whole(pad.top, of)
+            right: std.num.max(within.right - whole(pad.right, of), within.left + whole(pad.left, of))
+            bottom: std.num.max(within.bottom - whole(pad.bottom, of), within.top + whole(pad.top, of))
+        }
+        let gone = t.gone || node.box.display == .None || node.look.hidden || node.look.opacity < 0.03
+        s.places[i].shown = !gone && (top || s.places[p].shown) && !r.is_empty()
+        s.places[i].rect = r
+        s.places[i].inner = content
+        s.places[i].clip = clip
+        s.places[i].cols = fitting(grown.w - (b.left + b.right).to_f64() - len0(pad.left, of) - len0(pad.right, of))
+        xs[i] = x
+        ys[i] = y
+        inside[i] = clip
+        if node.content is .Scroll(axes) {
+            // The gutter of the bar is not a part of what is scrolled.
+            let reach = s.places[i].reach
+            s.places[i].range_x = if axes.x { beyond(reach.w + b.right.to_f64(), f.w, r.width()) } else { 0 }
+            s.places[i].range_y = if axes.y { beyond(reach.h + b.bottom.to_f64(), f.h, r.height()) } else { 0 }
+            let o = offsets.lookup(node.id) ?? Offset {}
+            let held = Offset { x: std.num.clamp(o.x, 0, s.places[i].range_x), y: std.num.clamp(o.y, 0, s.places[i].range_y) }
+            if held != o { offsets.insert(node.id, held) }
+            s.places[i].offset = held
+            xs[i] = x - held.x.to_f64()
+            ys[i] = y - held.y.to_f64()
+            inside[i] = clip.cut(within)
+        } else if node.look.clip || node.box.overflow_x != .Visible || node.box.overflow_y != .Visible || t.border != (Edges {}) {
+            inside[i] = clip.cut(within)
+        }
+    }
+}
+
+/// Cells by which a content of `reach` is longer than its box, which takes `shown` of its `room`.
+/// What fits exactly fits, however the box was rounded.
+priv fn beyond(reach: f64, room: f64, shown: i64) -> i64 {
+    if reach <= room + 0.01 { 0 } else { std.num.max(ceiling(reach).to_i64() - shown, 0) }
+}
+
+/// A leaf that is drawn larger or smaller around its middle.
+priv fn scaled(t: style.Transform, r: layout.Rect) -> layout.Rect {
+    if (t.scale_x - 1.0).abs() < 0.0001 && (t.scale_y - 1.0).abs() < 0.0001 { return r }
+    let w = r.w * std.f64.max(t.scale_x, 0.0)
+    let h = r.h * std.f64.max(t.scale_y, 0.0)
+    layout.Rect { x: r.x + (r.w - w) * t.origin_x, y: r.y + (r.h - h) * t.origin_y, w, h }
+}

@@ -1,0 +1,251 @@
+// Ported from nsh crates/nsh-platform-tui/src/canvas/path.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Paths of a drawing as polygons, in points of the box they are drawn in.
+namespace console
+
+@derive(Copy) pub struct Pt { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+pub struct Strand { pub points: Vec<Pt> = [], pub closed: bool = false }
+
+pub struct Outline { pub strands: Vec<Strand> = [] }
+
+/// How far a polygon may be off the curve it stands for. A dot is four points high.
+priv const TOLERANCE: f64 = 0.5
+
+/// `n` first, then `m`.
+fn times(m: draw.Matrix, n: draw.Matrix) -> draw.Matrix {
+    draw.Matrix {
+        a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b
+        c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d
+        e: m.a * n.e + m.c * n.f + m.e, f: m.b * n.e + m.d * n.f + m.f
+    }
+}
+fn moved_by(m: draw.Matrix, x: f64, y: f64) -> Pt { Pt { x: m.a * x + m.c * y + m.e, y: m.b * x + m.d * y + m.f } }
+fn mean_scale(m: draw.Matrix) -> f64 { (m.a * m.d - m.b * m.c).abs().sqrt() }
+
+priv fn inverse(m: draw.Matrix) -> Option<draw.Matrix> {
+    let det = m.a * m.d - m.b * m.c
+    if det == 0.0 || !det.is_finite() { return .None }
+    let a = m.d / det
+    let b = -m.b / det
+    let c = -m.c / det
+    let d = m.a / det
+    .Some(draw.Matrix { a, b, c, d, e: -(a * m.e + c * m.f), f: -(b * m.e + d * m.f) })
+}
+
+fn apart(a: Pt, b: Pt) -> f64 { let x = a.x - b.x; let y = a.y - b.y; (x * x + y * y).sqrt() }
+
+priv fn toward(from: Pt, to: Pt) -> Option<Pt> {
+    let d = apart(from, to)
+    if d > 0.000000001 { .Some(Pt { x: (to.x - from.x) / d, y: (to.y - from.y) / d }) } else { .None }
+}
+
+priv fn Outline.open_strand(o: Outline) -> Option<u64> {
+    let n = o.strands.len()
+    if n > 0 && !o.strands[n - 1].closed { .Some(n - 1) } else { .None }
+}
+
+priv fn Outline.move_to(mut o: Outline, p: Pt) {
+    if o.open_strand() is .Some(k) && o.strands[k].points.len() <= 1 { o.strands[k].points = [p]; return }
+    o.strands.push(Strand { points: [p] })
+}
+
+priv fn Outline.line_to(mut o: Outline, p: Pt) {
+    match o.open_strand() { .Some(k) => o.strands[k].points.push(p), .None => o.move_to(p) }
+}
+
+priv fn Outline.last(o: Outline) -> Option<Pt> {
+    match o.open_strand() { .Some(k) => .Some(o.strands[k].points[o.strands[k].points.len() - 1]), .None => .None }
+}
+
+priv fn Outline.close(mut o: Outline) {
+    if o.open_strand() is .Some(k) {
+        o.strands[k].closed = true
+        let start = o.strands[k].points[0]
+        o.strands.push(Strand { points: [start] })
+    }
+}
+
+priv fn Outline.arc(mut o: Outline, m: draw.Matrix, center: Pt, rx: f64, ry: f64, turn: f64, start: f64, sweep: f64) {
+    let radius = std.f64.max(rx, ry) * mean_scale(m)
+    let step = if radius > TOLERANCE { 2.0 * (1.0 - TOLERANCE / radius).acos() } else { std.f64.PI / 2.0 }
+    let n = std.num.clamp((sweep.abs() / step).ceil(), 1.0, 1024.0).to_u64()
+    for i in 0..n + 1 {
+        let t = start + sweep * i.to_f64() / n.to_f64()
+        let x = rx * t.cos()
+        let y = ry * t.sin()
+        o.line_to(moved_by(m, center.x + x * turn.cos() - y * turn.sin(), center.y + x * turn.sin() + y * turn.cos()))
+    }
+}
+
+/// From the last point to `d` with the control points `b` and `c`.
+priv fn Outline.curve(mut o: Outline, b: Pt, c: Pt, d: Pt) {
+    let .Some(a) = o.last() else { return }
+    let long = apart(a, b) + apart(b, c) + apart(c, d)
+    let n = std.num.clamp((long / (4.0 * TOLERANCE)).sqrt().ceil(), 1.0, 512.0).to_u64()
+    for i in 1..n + 1 {
+        let t = i.to_f64() / n.to_f64()
+        let u = 1.0 - t
+        let ka = u * u * u
+        let kb = 3.0 * u * u * t
+        let kc = 3.0 * u * t * t
+        let kd = t * t * t
+        o.line_to(Pt { x: ka * a.x + kb * b.x + kc * c.x + kd * d.x, y: ka * a.y + kb * b.y + kc * c.y + kd * d.y })
+    }
+}
+
+fn Outline.add_rect(mut o: Outline, r: layout.Rect, m: draw.Matrix) {
+    o.move_to(moved_by(m, r.x, r.y))
+    o.line_to(moved_by(m, r.x + r.w, r.y))
+    o.line_to(moved_by(m, r.x + r.w, r.y + r.h))
+    o.line_to(moved_by(m, r.x, r.y + r.h))
+    o.close()
+}
+
+/// How far an arc goes from `start` to `end`: at most once round, in the direction asked for.
+priv fn sweep_of(start: f64, end: f64, ccw: bool) -> f64 {
+    let whole = 2.0 * std.f64.PI
+    let d = if ccw { start - end } else { end - start }
+    if d >= whole { return if ccw { -whole } else { whole } }
+    let r = d - (d / whole).floor() * whole
+    if ccw { -r } else { r }
+}
+
+fn Outline.add(mut o: Outline, op: draw.PathOp, m: draw.Matrix) {
+    match op {
+        .Move { x, y } => o.move_to(moved_by(m, x, y))
+        .Line { x, y } => o.line_to(moved_by(m, x, y))
+        .Quad { cx, cy, x, y } => {
+            let c = moved_by(m, cx, cy)
+            let d = moved_by(m, x, y)
+            if o.last().is_none() { o.move_to(c) }
+            let a = o.last() ?? c
+            // The same curve with two control points.
+            let k = 2.0 / 3.0
+            o.curve(Pt { x: a.x + (c.x - a.x) * k, y: a.y + (c.y - a.y) * k }, Pt { x: d.x + (c.x - d.x) * k, y: d.y + (c.y - d.y) * k }, d)
+        }
+        .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+            let b = moved_by(m, c1x, c1y)
+            if o.last().is_none() { o.move_to(b) }
+            o.curve(b, moved_by(m, c2x, c2y), moved_by(m, x, y))
+        }
+        .Arc { x, y, radius, start, end, ccw } => if radius >= 0.0 { o.arc(m, Pt { x, y }, radius, radius, 0.0, start, sweep_of(start, end, ccw)) }
+        .Ellipse { x, y, rx, ry, rotation, start, end, ccw } => if rx >= 0.0 && ry >= 0.0 { o.arc(m, Pt { x, y }, rx, ry, rotation, start, sweep_of(start, end, ccw)) }
+        .ArcTo { x1, y1, x2, y2, radius } => o.arc_to(m, Pt { x: x1, y: y1 }, Pt { x: x2, y: y2 }, radius)
+        .Rect { x, y, w, h } => o.add_rect(layout.Rect { x, y, w, h }, m)
+        .RoundRect { x, y, w, h, radius } => {
+            let left = std.f64.min(x, x + w)
+            let top = std.f64.min(y, y + h)
+            let w = w.abs()
+            let h = h.abs()
+            // Radii that do not fit side by side shrink together.
+            let k = std.f64.min(1.0, std.f64.min(
+                std.f64.min(w / std.f64.max(radius.tl + radius.tr, 0.0001), w / std.f64.max(radius.bl + radius.br, 0.0001))
+                std.f64.min(h / std.f64.max(radius.tl + radius.bl, 0.0001), h / std.f64.max(radius.tr + radius.br, 0.0001))
+            ))
+            let quarter = std.f64.PI / 2.0
+            let tl = radius.tl * k
+            let tr = radius.tr * k
+            let br = radius.br * k
+            let bl = radius.bl * k
+            o.move_to(moved_by(m, left + tl, top))
+            o.arc(m, Pt { x: left + w - tr, y: top + tr }, tr, tr, 0.0, -quarter, quarter)
+            o.arc(m, Pt { x: left + w - br, y: top + h - br }, br, br, 0.0, 0.0, quarter)
+            o.arc(m, Pt { x: left + bl, y: top + h - bl }, bl, bl, 0.0, quarter, quarter)
+            o.arc(m, Pt { x: left + tl, y: top + tl }, tl, tl, 0.0, 2.0 * quarter, quarter)
+            o.close()
+        }
+        .Close => o.close()
+    }
+}
+
+priv fn Outline.arc_to(mut o: Outline, m: draw.Matrix, p1: Pt, p2: Pt, radius: f64) {
+    if radius < 0.0 { return }
+    let .Some(now) = o.last() else { o.move_to(moved_by(m, p1.x, p1.y)); return }
+    let .Some(back) = inverse(m) else { return }
+    let corner = moved_by(m, p1.x, p1.y)
+    let p0 = moved_by(back, now.x, now.y)
+    let .Some(u) = toward(p1, p0) else { o.line_to(corner); return }
+    let .Some(v) = toward(p1, p2) else { o.line_to(corner); return }
+    let cross = u.x * v.y - u.y * v.x
+    if radius == 0.0 || cross.abs() < 0.000001 { o.line_to(corner); return }
+    let theta = std.num.clamp(u.x * v.x + u.y * v.y, -1.0, 1.0).acos()
+    let along = radius / (theta / 2.0).tan()
+    let t1 = Pt { x: p1.x + u.x * along, y: p1.y + u.y * along }
+    let t2 = Pt { x: p1.x + v.x * along, y: p1.y + v.y * along }
+    let .Some(half) = toward(Pt {}, Pt { x: u.x + v.x, y: u.y + v.y }) else { return }
+    let far = radius / (theta / 2.0).sin()
+    let c = Pt { x: p1.x + half.x * far, y: p1.y + half.y * far }
+    let from = (t1.y - c.y).atan2(t1.x - c.x)
+    let to = (t2.y - c.y).atan2(t2.x - c.x)
+    let whole = 2.0 * std.f64.PI
+    let sweep = to - from - ((to - from) / whole).floor() * whole
+    if sweep > std.f64.PI { sweep -= whole }
+    o.arc(m, c, radius, radius, 0.0, from, sweep)
+}
+
+@derive(Copy) priv struct Crossing { x: f64, up: bool }
+@derive(Copy) pub struct Span { pub from: f64, pub to: f64 }
+
+/// The stretches of the line at `y` that are inside.
+fn Outline.spans(o: Outline, y: f64, rule: draw.FillRule) -> Vec<Span> {
+    let hits: Vec<Crossing> = []
+    for s in o.strands {
+        let n = s.points.len()
+        if n < 2 { continue }
+        for i in 0..n {
+            let a = s.points[i]
+            let b = s.points[if i + 1 == n { 0 } else { i + 1 }]
+            if (a.y <= y) != (b.y <= y) {
+                let x = a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x)
+                if x.is_finite() { hits.push(Crossing { x, up: b.y > a.y }) }
+            }
+        }
+    }
+    hits.sort_by_key(|h| h.x)
+    let out: Vec<Span> = []
+    let winding: i64 = 0
+    let count: u64 = 0
+    let start = 0.0
+    for h in hits {
+        let was = if rule == .NonZero { winding != 0 } else { count % 2 == 1 }
+        winding += if h.up { 1 } else { -1 }
+        count += 1
+        let now = if rule == .NonZero { winding != 0 } else { count % 2 == 1 }
+        if now && !was { start = h.x }
+        if was && !now { out.push(Span { from: start, to: h.x }) }
+    }
+    out
+}
+
+/// A dash pattern along a line, in points on the screen.
+pub struct Dash { pattern: Vec<f64> = [], period: f64 = 0.0, offset: f64 = 0.0 }
+
+/// A clear pattern draws a line without gaps. No dash or gap is shorter than `least`.
+fn Dash.new(segments: Vec<f64>, offset: f64, scale: f64, least: f64) -> Dash {
+    let pattern: Vec<f64> = []
+    let period = 0.0
+    let shortest = 1.0e9
+    let rounds: u64 = if segments.len() % 2 == 1 { 2 } else { 1 }
+    for _ in 0..rounds {
+        for s in segments {
+            if !s.is_finite() || s < 0.0 { return Dash {} }
+            pattern.push(s * scale)
+            period += s * scale
+            if s > 0.0 { shortest = std.f64.min(shortest, s * scale) }
+        }
+    }
+    if period <= 0.0 || !period.is_finite() { return Dash {} }
+    let k = if shortest < least { least / shortest } else { 1.0 }
+    Dash { pattern: [p * k for p in pattern], period: period * k, offset: offset * scale * k }
+}
+
+fn Dash.is_on(d: Dash, along: f64) -> bool {
+    if d.period <= 0.0 { return true }
+    let at = along + d.offset
+    at -= (at / d.period).floor() * d.period
+    for i in 0..d.pattern.len() {
+        if at < d.pattern[i] { return i % 2 == 0 }
+        at -= d.pattern[i]
+    }
+    false
+}

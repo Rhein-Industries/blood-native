@@ -1,0 +1,310 @@
+// Ported from nsh crates/nsh-platform-tui/src/image.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Images in cells: half blocks, two pixels to a cell, or real pixels in a terminal that takes
+/// them (kitty and Ghostty, by the graphics protocol's placeholder characters).
+namespace console
+
+priv struct Art { image: Option<image.Image> }
+
+/// An image as it is shown by one node.
+priv struct Hung {
+    uri: str
+    cols: i64
+    rows: i64
+    fit: native.Fit
+    tint: style.Color
+    density: f64
+    /// Two rows of pixels to a row of cells. Empty if the terminal has the pixels itself.
+    pixels: Vec<u8>
+    /// The number the terminal knows it by, `0` for half blocks.
+    number: u32
+}
+
+pub struct Gallery {
+    priv arts: Map<str, Art>
+    /// Bytes of all pictures in `arts`.
+    priv held: u64 = 0
+    priv hung: Map<u64, Hung>
+    /// Whether the terminal shows pixels, and how many a cell has.
+    pub graphics: bool = false
+    pub cell_w: u32 = 10
+    pub cell_h: u32 = 20
+    /// What has to be sent to the terminal before the next frame.
+    pub out: Vec<u8> = []
+    priv last: u32 = 0
+}
+
+pub fn Gallery.new() -> Gallery { Gallery { arts: Map.new(), hung: Map.new() } }
+
+/// Whether the image at `uri` was looked for already, found or not.
+pub fn Gallery.knows(g: Gallery, uri: str) -> bool { g.arts.contains(uri) }
+
+/// Takes in the content of an image file. What cannot be read is shown by its label.
+pub fn Gallery.add(mut g: Gallery, uri: str, bytes: [u8]) {
+    let art = (try image.decode(bytes, image.Caps {})).ok()
+    if art is .Some(i) { g.held += i.pixels.len() }
+    g.arts.insert(uri.clone(), Art { image: move art })
+}
+
+/// The size in pixels of an image that was loaded.
+pub fn Gallery.size(g: Gallery, uri: str) -> (u32, u32) {
+    if g.arts.get_view(uri) is .Some(a) && a.image is .Some(i) { (i.w, i.h) } else { (0, 0) }
+}
+
+/// The points an image of `pixels` takes: as large as it is, or in its proportions if one side is
+/// given.
+pub fn image_size(i: native.Image, pixels: (u32, u32), w: Option<f64>, h: Option<f64>) -> (f64, f64) {
+    let density = if i.density > 0.0 { i.density } else { 1.0 }
+    let iw = pixels.0.to_f64() / density
+    let ih = pixels.1.to_f64() / density
+    if iw <= 0.0 || ih <= 0.0 { return (w ?? 0.0, h ?? 0.0) }
+    match (w, h) {
+        (.Some(a), .Some(b)) => (a, b)
+        (.Some(a), .None) => (a, ih * a / iw)
+        (.None, .Some(b)) => (iw * b / ih, b)
+        (.None, .None) => (iw, ih)
+    }
+}
+
+priv const LARGEST: u64 = 0x4000000
+/// Enough of a file to find how large its image is.
+priv const HEAD: u64 = 0x10000
+
+/// The size in pixels of an image file, `0` by `0` for what is none.
+pub fn file_size(uri: str) -> (u32, u32) needs { std.sys.Fs } {
+    let head = std.bytes.Bytes.new()
+    let file = (try std.sys.Fs.open(uri, .ReadNonBlock)).ok()
+    let .Some(fd) = move file else { return (0, 0) }
+    let got = (try std.sys.Fs.read_at(fd, 0, HEAD, mut head)).ok() ?? 0
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    let b = head.view_of()
+    // A PNG says its size first, and `image` would want the whole of it.
+    if got >= 24 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4e && b[3] == 0x47 { return (std.bytes.load_u32_be(b, 16), std.bytes.load_u32_be(b, 20)) }
+    if image.probe(b, image.Caps {}) is .Some(h) { return (h.w, h.h) }
+    if got < HEAD { return (0, 0) }
+    let all = (try std.sys.Fs.read_regular_bounded(uri, LARGEST)).ok() ?? std.bytes.Bytes.new()
+    if image.probe(all.view_of(), image.Caps {}) is .Some(h) { (h.w, h.h) } else { (0, 0) }
+}
+
+/// Reads the images of `nodes` that are not there yet.
+pub fn Gallery.load(mut g: Gallery, nodes: Vec<native.Node>) needs { std.sys.Fs } {
+    for n in nodes {
+        let .Image(i) = n.content else { continue }
+        if i.uri.is_empty() || g.knows(i.uri) { continue }
+        let file = (try std.sys.Fs.read_regular_bounded(i.uri, LARGEST)).ok() ?? std.bytes.Bytes.new()
+        g.add(i.uri, file.view_of())
+        if g.held > MOST { g.drop_unused(nodes) }
+    }
+}
+
+/// Pictures that are not in use are kept up to this many bytes, for when they come back.
+priv const MOST: u64 = 0x4000000
+
+priv fn Gallery.drop_unused(mut g: Gallery, nodes: Vec<native.Node>) {
+    let used: Set<str> = Set.new()
+    for n in nodes { if n.content is .Image(i) { let _ = used.insert(i.uri.clone()) } }
+    let old: Vec<str> = []
+    for uri in g.arts.keys_view() { if !used.contains(uri) { old.push(uri.clone()) } }
+    for uri in old { if g.arts.remove(uri) is .Some(a) && a.image is .Some(i) { g.held -= i.pixels.len() } }
+}
+
+/// A box of more cells than this along a side is no picture any more.
+priv const WIDEST: i64 = 2048
+
+/// Brings the images in sight to the size they are shown in.
+pub fn Gallery.hang(mut g: Gallery, nodes: Vec<native.Node>, sheet: Sheet, depth: terminal.ColorDepth) {
+    let any = false
+    for i in 0..nodes.len() {
+        let .Image(x) = nodes[i].content else { continue }
+        any = true
+        let place = sheet.places[i]
+        let r = place.inner
+        if !place.shown || place.seen().is_empty() || r.is_empty() || depth == .Mono || depth == .C16 { continue }
+        if !g.knows(x.uri) || r.width() > WIDEST || r.height() > WIDEST { continue }
+        if g.hung.get_view(nodes[i].id) is .Some(h) && h.uri == x.uri && h.cols == r.width() && h.rows == r.height() && h.fit == x.fit && h.tint == x.tint && h.density == x.density { continue }
+        g.take_down(nodes[i].id)
+        let real = g.graphics && depth == .Truecolor && r.width() <= 297 && r.height() <= 297
+        let w = r.width().to_u32() * (if real { g.cell_w } else { 1 })
+        let h = r.height().to_u32() * (if real { g.cell_h } else { 2 })
+        if real && std.num.max(w, h) > 2048 {
+            let k = 2048.0 / std.num.max(w, h).to_f64()
+            w = std.num.max((w.to_f64() * k).to_u32(), 1)
+            h = std.num.max((h.to_f64() * k).to_u32(), 1)
+        }
+        let pixels: Vec<u8> = []
+        if g.arts.get_view(x.uri) is .Some(a) && a.image is .Some(art) { pixels = fitted(art, x, r.width().to_f64() * CELL_W, r.height().to_f64() * CELL_H, w, h) } else { continue }
+        let hung = Hung { uri: x.uri.clone(), cols: r.width(), rows: r.height(), fit: x.fit, tint: x.tint, density: x.density, pixels: [], number: 0 }
+        if real {
+            g.last = g.last % 0xffffff + 1
+            hung.number = g.last
+            g.send(g.last, pixels, w, h, r.width(), r.height())
+        } else {
+            hung.pixels = move pixels
+        }
+        g.hung.insert(nodes[i].id, move hung)
+    }
+    if !any && g.hung.len() == 0 { return }
+    let gone: Vec<u64> = []
+    for id in g.hung.keys_view() { if sheet.at(id).is_none() { gone.push(id) } }
+    for id in gone { g.take_down(id) }
+}
+
+/// Takes note of how many pixels a cell has.
+pub fn Gallery.cell(mut g: Gallery, w: u32, h: u32) {
+    if w == 0 || h == 0 || (w == g.cell_w && h == g.cell_h) { return }
+    g.cell_w = w
+    g.cell_h = h
+    g.forget()
+}
+
+/// Everything has to be sent again, as after another program had the screen. The terminal forgets
+/// what it was sent before.
+pub fn Gallery.forget(mut g: Gallery) { for id in g.hung.keys() { g.take_down(id) } }
+
+priv fn Gallery.take_down(mut g: Gallery, id: u64) {
+    let was = g.hung.remove(id)
+    if was is .Some(h) && h.number > 0 { g.say("\u{1b}_Ga=d,d=I,i=${h.number},q=2\u{1b}\\") }
+}
+
+priv fn Gallery.say(mut g: Gallery, s: str) { let b: [u8] = s; g.out.push_bytes(b) }
+
+priv const CHUNK: u64 = 4096
+
+/// Hands pixels to the terminal, to be shown where their placeholders are.
+priv fn Gallery.send(mut g: Gallery, number: u32, pixels: Vec<u8>, w: u32, h: u32, cols: i64, rows: i64) {
+    let data = std.enc.base64_str(pixels.view_of(), .Standard)
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + CHUNK, data.len())
+        let more: u32 = if end < data.len() { 1 } else { 0 }
+        if at == 0 { g.say("\u{1b}_Ga=T,U=1,f=32,t=d,q=2,i=${number},s=${w},v=${h},c=${cols},r=${rows},m=${more};") } else { g.say("\u{1b}_Gm=${more};") }
+        g.say(data[at..end])
+        g.say("\u{1b}\\")
+        at = end
+    }
+}
+
+/// The pixels of a box of `w` by `h` pixels, which is `bw` by `bh` points large.
+fn fitted(art: image.Image, x: native.Image, bw: f64, bh: f64, w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0)
+    if art.w == 0 || art.h == 0 { return out }
+    let density = if x.density > 0.0 { x.density } else { 1.0 }
+    let iw = art.w.to_f64() / density
+    let ih = art.h.to_f64() / density
+    let sx = bw / iw
+    let sy = bh / ih
+    let k = match x.fit { .Contain => std.f64.min(sx, sy), .Cover => std.f64.max(sx, sy), .ScaleDown => std.f64.min(1.0, std.f64.min(sx, sy)), _ => 1.0 }
+    // Where the whole picture is in the box, in the box's pixels.
+    let pw = (if x.fit == .Fill { bw } else { iw * k }) * w.to_f64() / bw
+    let ph = (if x.fit == .Fill { bh } else { ih * k }) * h.to_f64() / bh
+    let px = (w.to_f64() - pw) / 2.0
+    let py = (h.to_f64() - ph) / 2.0
+    if pw <= 0.0 || ph <= 0.0 { return out }
+    let x0 = std.f64.max(px, 0.0).round().to_u32()
+    let y0 = std.f64.max(py, 0.0).round().to_u32()
+    let x1 = std.num.min(std.f64.min(px + pw, w.to_f64()).round().to_u32(), w)
+    let y1 = std.num.min(std.f64.min(py + ph, h.to_f64()).round().to_u32(), h)
+    if x1 <= x0 { x1 = std.num.min(x0 + 1, w); if x1 <= x0 { return out } }
+    if y1 <= y0 { y1 = std.num.min(y0 + 1, h); if y1 <= y0 { return out } }
+    let aw = art.w.to_f64()
+    let ah = art.h.to_f64()
+    let cx = std.num.clamp((x0.to_f64() - px) / pw * aw, 0.0, aw - 1.0).floor().to_u32()
+    let cy = std.num.clamp((y0.to_f64() - py) / ph * ah, 0.0, ah - 1.0).floor().to_u32()
+    let cw = std.num.max(std.num.min(std.num.clamp((x1.to_f64() - px) / pw * aw, 0.0, aw).ceil().to_u32(), art.w) - cx, 1)
+    let ch = std.num.max(std.num.min(std.num.clamp((y1.to_f64() - py) / ph * ah, 0.0, ah).ceil().to_u32(), art.h) - cy, 1)
+    let piece: Vec<u8> = Vec.with_capacity(cw.to_u64() * ch.to_u64() * 4)
+    for row in cy..cy + ch {
+        let from = (row.to_u64() * art.w.to_u64() + cx.to_u64()) * 4
+        piece.push_bytes(art.pixels.view_of()[from..from + cw.to_u64() * 4])
+    }
+    let source = image.Image { w: cw, h: ch, pixels: move piece }
+    let .Some(small) = (try image.resize(source, x1 - x0, y1 - y0)).ok() else { return out }
+    let line = (x1 - x0).to_u64() * 4
+    for row in 0..(y1 - y0).to_u64() {
+        let to = ((y0.to_u64() + row) * w.to_u64() + x0.to_u64()) * 4
+        for i in 0..line { out[to + i] = small.pixels[row * line + i] }
+    }
+    if !x.tint.is_clear() {
+        let c = x.tint.rgba
+        for i in 0..out.len() / 4 {
+            out[i * 4] = (c >> 24).to_u8()
+            out[i * 4 + 1] = ((c >> 16) & 255).to_u8()
+            out[i * 4 + 2] = ((c >> 8) & 255).to_u8()
+            out[i * 4 + 3] = ((out[i * 4 + 3].to_u32() * (c & 255) + 127) / 255).to_u8()
+        }
+    }
+    out
+}
+
+priv fn pixel(px: Vec<u8>, i: u64) -> style.Color {
+    let at = i * 4
+    style.Color { rgba: (px[at].to_u32() << 24) | (px[at + 1].to_u32() << 16) | (px[at + 2].to_u32() << 8) | px[at + 3].to_u32() }
+}
+
+fn Picture.image(pic: Picture, node: native.Node, place: Place, opacity: f64, mut p: Paper) {
+    let r = place.inner
+    let seen = r.cut(place.clip)
+    if seen.is_empty() { return }
+    let known = pic.images.hung.get_view(node.id)
+    let .Some(h) = known else {
+        // Where it cannot be shown its label says what it is.
+        let label = if node.access.label.is_empty() { "image" } else { node.access.label }
+        let text = "[${label}]"
+        let width = std.num.min(width_of(text, pic.method).to_i64(), r.width())
+        let _ = p.write(r.left + (r.width() - width) / 2, r.top + (r.height() - 1) / 2, text, seen, p.bar_ink(seen.left, seen.top, 0.6 * opacity))
+        return
+    }
+    if h.number > 0 {
+        let color = style.rgb(h.number)
+        for y in seen.top..seen.bottom {
+            for x in seen.left..seen.right {
+                let word = "${std.text.from_scalar(0x10eeee)}${std.text.from_scalar(MARKS[(y - r.top).to_u64()])}${std.text.from_scalar(MARKS[(x - r.left).to_u64()])}"
+                p.put(x, y, word, 1, seen, color, 0)
+            }
+        }
+        return
+    }
+    let cols = r.width().to_u64()
+    for y in seen.top..seen.bottom {
+        for x in seen.left..seen.right {
+            let i = (y - r.top).to_u64() * 2 * cols + (x - r.left).to_u64()
+            let top = pixel(h.pixels, i).opacity(opacity)
+            let low = pixel(h.pixels, i + cols).opacity(opacity)
+            let ta = (top.rgba & 255) >= 8
+            let la = (low.rgba & 255) >= 8
+            let under = p.ground(p.spot(x, y))
+            if ta && la {
+                p.tint(x, y, over(low, under))
+                p.mark(x, y, 0x2580, seen, over(top, under))
+            } else if ta { p.mark(x, y, 0x2580, seen, top) } else if la { p.mark(x, y, 0x2584, seen, low) }
+        }
+    }
+}
+
+/// The combining marks that number rows and columns in the graphics protocol.
+priv const MARKS: [u32; 297] = [
+    0x305, 0x30d, 0x30e, 0x310, 0x312, 0x33d, 0x33e, 0x33f, 0x346, 0x34a, 0x34b, 0x34c,
+    0x350, 0x351, 0x352, 0x357, 0x35b, 0x363, 0x364, 0x365, 0x366, 0x367, 0x368, 0x369,
+    0x36a, 0x36b, 0x36c, 0x36d, 0x36e, 0x36f, 0x483, 0x484, 0x485, 0x486, 0x487, 0x592,
+    0x593, 0x594, 0x595, 0x597, 0x598, 0x599, 0x59c, 0x59d, 0x59e, 0x59f, 0x5a0, 0x5a1,
+    0x5a8, 0x5a9, 0x5ab, 0x5ac, 0x5af, 0x5c4, 0x610, 0x611, 0x612, 0x613, 0x614, 0x615,
+    0x616, 0x617, 0x657, 0x658, 0x659, 0x65a, 0x65b, 0x65d, 0x65e, 0x6d6, 0x6d7, 0x6d8,
+    0x6d9, 0x6da, 0x6db, 0x6dc, 0x6df, 0x6e0, 0x6e1, 0x6e2, 0x6e4, 0x6e7, 0x6e8, 0x6eb,
+    0x6ec, 0x730, 0x732, 0x733, 0x735, 0x736, 0x73a, 0x73d, 0x73f, 0x740, 0x741, 0x743,
+    0x745, 0x747, 0x749, 0x74a, 0x7eb, 0x7ec, 0x7ed, 0x7ee, 0x7ef, 0x7f0, 0x7f1, 0x7f3,
+    0x816, 0x817, 0x818, 0x819, 0x81b, 0x81c, 0x81d, 0x81e, 0x81f, 0x820, 0x821, 0x822,
+    0x823, 0x825, 0x826, 0x827, 0x829, 0x82a, 0x82b, 0x82c, 0x82d, 0x951, 0x953, 0x954,
+    0xf82, 0xf83, 0xf86, 0xf87, 0x135d, 0x135e, 0x135f, 0x17dd, 0x193a, 0x1a17, 0x1a75, 0x1a76,
+    0x1a77, 0x1a78, 0x1a79, 0x1a7a, 0x1a7b, 0x1a7c, 0x1b6b, 0x1b6d, 0x1b6e, 0x1b6f, 0x1b70, 0x1b71,
+    0x1b72, 0x1b73, 0x1cd0, 0x1cd1, 0x1cd2, 0x1cda, 0x1cdb, 0x1ce0, 0x1dc0, 0x1dc1, 0x1dc3, 0x1dc4,
+    0x1dc5, 0x1dc6, 0x1dc7, 0x1dc8, 0x1dc9, 0x1dcb, 0x1dcc, 0x1dd1, 0x1dd2, 0x1dd3, 0x1dd4, 0x1dd5,
+    0x1dd6, 0x1dd7, 0x1dd8, 0x1dd9, 0x1dda, 0x1ddb, 0x1ddc, 0x1ddd, 0x1dde, 0x1ddf, 0x1de0, 0x1de1,
+    0x1de2, 0x1de3, 0x1de4, 0x1de5, 0x1de6, 0x1dfe, 0x20d0, 0x20d1, 0x20d4, 0x20d5, 0x20d6, 0x20d7,
+    0x20db, 0x20dc, 0x20e1, 0x20e7, 0x20e9, 0x20f0, 0x2cef, 0x2cf0, 0x2cf1, 0x2de0, 0x2de1, 0x2de2,
+    0x2de3, 0x2de4, 0x2de5, 0x2de6, 0x2de7, 0x2de8, 0x2de9, 0x2dea, 0x2deb, 0x2dec, 0x2ded, 0x2dee,
+    0x2def, 0x2df0, 0x2df1, 0x2df2, 0x2df3, 0x2df4, 0x2df5, 0x2df6, 0x2df7, 0x2df8, 0x2df9, 0x2dfa,
+    0x2dfb, 0x2dfc, 0x2dfd, 0x2dfe, 0x2dff, 0xa66f, 0xa67c, 0xa67d, 0xa6f0, 0xa6f1, 0xa8e0, 0xa8e1,
+    0xa8e2, 0xa8e3, 0xa8e4, 0xa8e5, 0xa8e6, 0xa8e7, 0xa8e8, 0xa8e9, 0xa8ea, 0xa8eb, 0xa8ec, 0xa8ed,
+    0xa8ee, 0xa8ef, 0xa8f0, 0xa8f1, 0xaab0, 0xaab2, 0xaab3, 0xaab7, 0xaab8, 0xaabe, 0xaabf, 0xaac1,
+    0xfe20, 0xfe21, 0xfe22, 0xfe23, 0xfe24, 0xfe25, 0xfe26, 0x10a0f, 0x10a38, 0x1d185, 0x1d186, 0x1d187,
+    0x1d188, 0x1d189, 0x1d1aa, 0x1d1ab, 0x1d1ac, 0x1d1ad, 0x1d242, 0x1d243, 0x1d244,
+]

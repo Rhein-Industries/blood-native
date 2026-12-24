@@ -1,0 +1,596 @@
+/// What keys and the mouse do, by what the app hears of it and what is on the screen.
+namespace console
+
+/// Everything the app heard, as one word per event.
+struct Heard { list: Vec<str> = [], open: bool = false, scrolled: bool = false }
+enum Word { Word(str), Close, Open }
+
+fn write_down(mut s: Heard, move m: Word, mut _cx: native.Cx<Word>) {
+    match move m {
+        .Word(w) => s.list.push(move w)
+        .Close => s.open = false
+        .Open => s.open = true
+    }
+}
+
+priv fn in_line(list: Vec<str>, between: str) -> str {
+    let out = ""
+    for i in 0..list.len() { if i > 0 { out.push(between) }; out.push(list[i]) }
+    out
+}
+
+fn about(i: native.Input) -> str {
+    match i {
+        .Press { mods, clicks } => "press${if clicks > 1 { "*$clicks" } else { "" }}${if mods > 0 { "+$mods" } else { "" }}"
+        .Context(p) => "context(${p.x},${p.y})"
+        .Hover(on) => if on { "in" } else { "out" }
+        .Active(on) => if on { "down" } else { "up" }
+        .Focus { on, visible } => if !on { "blur" } else if visible { "focus!" } else { "focus" }
+        .Pointer(p) => "${p.phase}(${p.at.x},${p.at.y})"
+        .Wheel(w) => "wheel(${w.dx},${w.dy})"
+        .Text(t) => "text($t)"
+        .Number(x) => "number($x)"
+        .Toggle(on) => "toggle($on)"
+        .Scroll(p) => "scroll(${p.x},${p.y})"
+        .Drop(d) => match d { .Files(f) => "files(${in_line(f, ",")})", .Text(t) => "dropped($t)" }
+        .Dismiss { outside, on } => if outside { "outside($on)" } else { "dismiss" }
+        _ => "?"
+    }
+}
+
+/// Writes down what happens to the node `id`, except where it was scrolled to.
+fn note(mut v: native.View<Word>, name: str, id: u64) {
+    if v.take(id) is .Some(i) && !(i is .Scroll(_)) { v.send(.Word("$name ${about(i)}")) }
+}
+
+const NOWHERE: Mark = Mark { x: -1, y: -1 }
+const ALL: u32 = native.WANTS_PRESS | native.WANTS_ACTIVE | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP
+
+/// A box that writes down everything it hears.
+fn probe(mut v: native.View<Word>, name: str, wants: u32, move s: style.Style, text: str = "") {
+    let id = v.open(name, move s, wants)
+    note(mut v, name, id)
+    v.text("label", if text.is_empty() { name } else { text })
+    if (wants & native.WANTS_KEYS) != 0 && v.key_here() is .Some(k) { v.send(.Word("$name key ${k.key}")) }
+    v.close()
+}
+
+fn stage_of(cols: i64, rows: i64, draw: (Heard, mut native.View<Word>) -> ()) -> Headless<Heard, Word> needs { std.sys.Fs } {
+    let h: Headless<Heard, Word> = Headless.new(Heard {}, cols, rows, Theme {})
+    h.run(draw, write_down)
+    move h
+}
+
+/// What was heard since the last time.
+fn Headless.heard(mut h: Headless<Heard, Word>, draw: (Heard, mut native.View<Word>) -> ()) -> str needs { std.sys.Fs } {
+    h.run(draw, write_down)
+    in_line(std.mem.replace(mut h.app.state.list, []), " ")
+}
+
+fn keys_app(_s: Heard, mut v: native.View<Word>) {
+    v.view("page", style.new().fill()) { mut v =>
+        probe(mut v, "a", ALL, style.new())
+        probe(mut v, "off", ALL | native.DISABLED, style.new())
+        probe(mut v, "b", ALL | native.WANTS_KEYS, style.new())
+        probe(mut v, "plain", native.WANTS_PRESS, style.new())
+        probe(mut v, "c", ALL | native.WANTS_CONTEXT, style.new().size(80.0, 32.0))
+        if v.key_here() is .Some(k) { v.send(.Word("page key ${k.key}")) }
+    }
+}
+
+test "Tab goes round the nodes that take the focus and passes over disabled ones" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(20, 10, keys_app)
+        h.key("Tab")
+        // The app hears of the key first, and then of where the focus went.
+        assert h.heard(keys_app) == "page key Tab a focus!"
+        h.key("Tab")
+        assert h.heard(keys_app) == "page key Tab a blur b focus!"
+        h.key("Tab")
+        assert h.heard(keys_app) == "b key Tab page key Tab b blur c focus!"
+        h.key("Tab")
+        assert h.heard(keys_app) == "page key Tab c blur a focus!"
+        h.key("Tab", native.SHIFT)
+        assert h.heard(keys_app) == "page key Tab a blur c focus!"
+    }
+}
+
+test "Enter and the space bar press, but not again while they are held" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(20, 10, keys_app)
+        h.key("Tab")
+        let _ = h.heard(keys_app)
+        h.key("Enter")
+        h.stage.key(h.app.scene.nodes, native.Key { key: "Enter", repeat: true })
+        h.key(" ")
+        assert h.heard(keys_app) == "a press a press"
+        // Who wants the keys gets them, and no press.
+        h.key("Tab")
+        let _ = h.heard(keys_app)
+        h.key("Enter")
+        assert h.heard(keys_app) == "b key Enter page key Enter"
+    }
+}
+
+test "the menu key asks for a menu in the middle of the node" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(20, 10, keys_app)
+        h.key("Tab", native.SHIFT)
+        let _ = h.heard(keys_app)
+        h.key("ContextMenu")
+        h.key("F10", native.SHIFT)
+        assert h.heard(keys_app) == "c context(40.0,16.0) c context(40.0,16.0)"
+    }
+}
+
+test "a press is felt on the way down and counts if it ends on the node" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(20, 10, keys_app)
+        let at = h.stage.paper.find("a") ?? NOWHERE
+        h.mouse(.Down, at.x, at.y)
+        assert h.heard(keys_app) == "a focus a down"
+        h.mouse(.Up, at.x, at.y)
+        assert h.heard(keys_app) == "a up a press"
+        // The second one in time is a double click.
+        h.click(at.x, at.y)
+        assert h.heard(keys_app) == "a down a up a press*2"
+        h.now += 600.0
+        h.mouse(.Down, at.x, at.y)
+        h.mouse(.Move, at.x, at.y + 6)
+        h.mouse(.Up, at.x, at.y + 6)
+        assert h.heard(keys_app) == "a down a up"
+        // Nothing happens on a disabled node.
+        assert h.click_on("off")
+        assert h.heard(keys_app) == ""
+    }
+}
+
+test "the other mouse button asks for a menu" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(20, 10, keys_app)
+        let at = h.stage.paper.find("c") ?? NOWHERE
+        h.mouse(.Down, at.x, at.y, 2)
+        h.mouse(.Up, at.x, at.y, 2)
+        assert h.heard(keys_app) == "c context(4.0,16.0)"
+    }
+}
+
+/// Two rows, and below them 20 cells by 4 with a small box in their corner.
+priv fn pointer_app(s: Heard, mut v: native.View<Word>) {
+    v.view("page", style.new().fill()) { mut v =>
+        if !s.open {
+            let id = v.open("outer", style.new(), native.WANTS_HOVER)
+            note(mut v, "outer", id)
+            v.text("a", "outer")
+            v.text("b", "outer")
+            v.close()
+        }
+        let id = v.open("box", style.new().size(160.0, 64.0), native.WANTS_HOVER | native.WANTS_POINTER)
+        note(mut v, "box", id)
+        probe(mut v, "in", native.WANTS_HOVER, style.new().absolute().left(0.0).top(0.0).size(40.0, 16.0))
+        v.close()
+    }
+}
+
+test "a drag stays with the node it began on" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 12, pointer_app)
+        h.mouse(.Down, 10, 4)
+        h.mouse(.Move, 11, 4)
+        h.mouse(.Move, 25, 10)
+        h.mouse(.Up, 25, 10)
+        // The first of the two moves was overtaken by the second.
+        assert h.heard(pointer_app) == "box in box Phase.Down(84.0,40.0) box Phase.Move(204.0,136.0) box Phase.Up(204.0,136.0) box out"
+    }
+}
+
+test "hovering is told from the outside in, and changes when nodes move under the pointer" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 12, pointer_app)
+        h.mouse(.Move, 1, 2)
+        assert h.heard(pointer_app) == "box in in in box Phase.Hover(12.0,8.0)"
+        h.mouse(.Move, 1, 1)
+        assert h.heard(pointer_app) == "in out box out outer in"
+        h.app.state.open = true
+        h.stage.tell(.Frame)
+        // What was below has come up to where the pointer is.
+        assert h.heard(pointer_app) == "box in"
+        h.mouse(.Leave, 0, 0)
+        assert h.heard(pointer_app) == "box out"
+    }
+}
+
+test "losing the terminal ends a drag" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 12, pointer_app)
+        h.mouse(.Down, 10, 4)
+        h.stage.activate(h.app.scene.nodes, false)
+        assert h.heard(pointer_app) == "box in box Phase.Down(84.0,40.0) box Phase.Cancel(0.0,0.0) box out"
+        assert !h.app.scene.mem.env.active
+        h.stage.activate(h.app.scene.nodes, true)
+        let _ = h.heard(pointer_app)
+        assert h.app.scene.mem.env.active
+    }
+}
+
+priv fn scroll_app(_s: Heard, mut v: native.View<Word>) {
+    v.view("page", style.new().fill()) { mut v =>
+        v.scroll("list", style.new().h(128.0)) { mut v =>
+            probe(mut v, "zoom", native.WANTS_WHEEL, style.new().h(16.0))
+            v.scroll("inner", style.new().h(48.0).shrink(0.0)) { mut v => for i in 0..6 { v.text("t$i", "inner $i") } }
+            for i in 0..20 { probe(mut v, "row$i", native.FOCUSABLE | native.TAB_STOP, style.new().h(16.0).shrink(0.0)) }
+        }
+        v.text("end", "end")
+    }
+}
+
+test "the wheel scrolls the innermost box that still moves, unless a node wants it" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 9, scroll_app)
+        assert h.text().starts_with("zoom") && h.text().contains("inner 0") && !h.text().contains("inner 3")
+        h.mouse(.WheelDown, 2, 0)
+        assert h.heard(scroll_app) == "zoom wheel(0.0,1.0)"
+        h.mouse(.WheelDown, 2, 2)
+        let _ = h.heard(scroll_app)
+        assert h.text().contains("inner 5") && !h.text().contains("inner 2") && h.text().starts_with("zoom")
+        // The inner one is at its end.
+        h.mouse(.WheelDown, 2, 2)
+        let _ = h.heard(scroll_app)
+        assert h.text().starts_with("inner 5")
+        h.mouse(.WheelUp, 2, 7)
+        let _ = h.heard(scroll_app)
+        assert h.text().starts_with("zoom")
+        // The app knows the position in points.
+        for _ in 0..9 { h.mouse(.WheelDown, 2, 7) }
+        let _ = h.heard(scroll_app)
+        let list = h.app.scene.mem.scroll(native.id(["page", "list"]))
+        assert list.y == 256.0
+        assert h.text().contains("row19") && h.text().trim().ends_with("end")
+    }
+}
+
+test "the thumb of a scroll bar can be dragged, and a press beside it brings it there" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 9, scroll_app)
+        // 24 rows in 8: the thumb has 3 of them.
+        assert h.stage.paper.text_of(h.stage.paper.spot(29, 2)) == "\u{2503}" && h.stage.paper.text_of(h.stage.paper.spot(29, 3)) == "\u{2502}"
+        h.mouse(.Down, 29, 1)
+        h.mouse(.Move, 29, 3)
+        h.mouse(.Up, 29, 3)
+        let _ = h.heard(scroll_app)
+        assert h.stage.paper.text_of(h.stage.paper.spot(29, 2)) == "\u{2503}" && h.stage.paper.text_of(h.stage.paper.spot(29, 1)) == "\u{2502}"
+        h.click(29, 7)
+        let _ = h.heard(scroll_app)
+        assert h.text().contains("row19")
+    }
+}
+
+test "keys that the app leaves alone scroll and go to what is nearest" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 9, scroll_app)
+        h.key("End")
+        let _ = h.heard(scroll_app)
+        assert h.text().contains("row19")
+        h.key("Home")
+        let _ = h.heard(scroll_app)
+        // The focus is on the first row, and what is above it can be seen.
+        assert h.text().starts_with("zoom") && h.stage.focused() == native.id(["page", "list", "row0"])
+        h.key("ArrowDown")
+        h.key("ArrowDown")
+        let _ = h.heard(scroll_app)
+        assert h.stage.focused() == native.id(["page", "list", "row2"])
+        h.key("ArrowUp")
+        let _ = h.heard(scroll_app)
+        assert h.stage.focused() == native.id(["page", "list", "row1"])
+    }
+}
+
+priv fn menu_app(s: Heard, mut v: native.View<Word>) {
+    v.view("page", style.new().fill()) { mut v =>
+        v.button("open", "Open", .Open)
+        v.button("other", "Other", .Word("other"))
+        if s.open {
+            v.overlay("menu", native.Anchor { to: v.id_of("open") }, style.new().bg(style.rgb(0x202020)), .Close) { mut v =>
+                v.button("one", "One", .Word("one"))
+                v.button("two", "Two", .Word("two"))
+            }
+        }
+    }
+}
+
+test "Tab stays in an open overlay, and the focus comes back when it closes" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(20, 8, menu_app)
+        h.key("Tab")
+        h.key("Enter")
+        let _ = h.heard(menu_app)
+        assert h.app.state.open && h.stage.focused() == native.id(["page", "open"])
+        h.key("Tab")
+        h.key("Tab")
+        h.key("Enter")
+        assert h.heard(menu_app) == "two"
+        h.key("Tab")
+        h.key("Enter")
+        assert h.heard(menu_app) == "one"
+        h.key("Escape")
+        let _ = h.heard(menu_app)
+        assert !h.app.state.open && h.stage.focused() == native.id(["page", "open"])
+        h.key("Tab")
+        h.key("Enter")
+        assert h.heard(menu_app) == "other"
+    }
+}
+
+priv fn text_app(_s: Heard, mut v: native.View<Word>) {
+    v.view("page", style.new().fill()) { mut v =>
+        v.text("t", "Some words to select", style.new().selectable())
+        v.rich("l", native.Text { spans: [native.Span { text: "see " }, native.Span { text: "the page", link: "https://example.com/a" }] })
+        let id = v.open("drop", style.new().h(32.0), native.WANTS_DROP)
+        note(mut v, "drop", id)
+        v.text("d", "Drop here")
+        v.close()
+    }
+}
+
+fn asked(mut h: Headless<Heard, Word>) -> str {
+    let out = ""
+    for e in std.mem.replace(mut h.stage.errands, []) { out.push(match e { .Title(t) => "title $t;", .Copy(t) => "copy $t;", .Open(u) => "open $u;" }) }
+    out
+}
+
+test "text can be selected and copied, and Ctrl+C ends the app without a selection" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 5, text_app)
+        h.mouse(.Down, 5, 0)
+        h.mouse(.Move, 9, 0)
+        h.mouse(.Up, 9, 0)
+        h.key("c", native.CTRL)
+        h.run(text_app, write_down)
+        assert asked(mut h) == "copy words;" && !h.over
+        // A double click takes a word, and dragging on whole words more.
+        h.now += 1000.0
+        h.click(1, 0)
+        h.mouse(.Down, 1, 0)
+        h.mouse(.Move, 12, 0)
+        h.mouse(.Up, 12, 0)
+        h.key("c", native.CTRL)
+        assert asked(mut h) == "copy Some words to;"
+        h.now += 1000.0
+        h.click(20, 3)
+        h.key("c", native.CTRL)
+        h.run(text_app, write_down)
+        assert asked(mut h) == "" && h.over
+    }
+}
+
+test "a selection grows with Shift and Ctrl+A, and other keys end it" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 5, text_app)
+        h.mouse(.Down, 5, 0)
+        h.mouse(.Move, 9, 0)
+        h.mouse(.Up, 9, 0)
+        h.mouse(.Down, 14, 0, 0, native.SHIFT)
+        h.mouse(.Up, 14, 0)
+        h.key("w", native.ALT)
+        assert asked(mut h) == "copy words to s;"
+        h.mouse(.Down, 0, 0, 0, native.SHIFT)
+        h.mouse(.Up, 0, 0)
+        h.key("Insert", native.CTRL)
+        assert asked(mut h) == "copy Some words to s;"
+        h.key("a", native.CTRL)
+        h.key("c", native.CTRL)
+        assert asked(mut h) == "copy Some words to select;"
+        h.key("Escape")
+        h.key("w", native.ALT)
+        assert asked(mut h) == ""
+        h.now += 1000.0
+        h.mouse(.Down, 5, 0)
+        h.mouse(.Move, 9, 0)
+        h.mouse(.Up, 9, 0)
+        h.key("ArrowDown")
+        h.key("w", native.ALT)
+        h.stage.activate(h.app.scene.nodes, false)
+        assert asked(mut h) == "" && !h.over
+    }
+}
+
+priv fn linked_row(_s: Heard, mut v: native.View<Word>) {
+    v.pressable("row", style.new().row(), .Word("row")) { mut v =>
+        v.rich("l", native.Text { spans: [native.Span { text: "see " }, native.Span { text: "the page", link: "https://example.com/a" }] })
+    }
+}
+
+test "a link comes before the row it stands in" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 5, linked_row)
+        h.click(6, 0)
+        assert h.heard(linked_row) == "" && asked(mut h) == "open https://example.com/a;"
+        h.click(1, 0)
+        assert h.heard(linked_row) == "row" && asked(mut h) == ""
+    }
+}
+
+test "a press on a link asks for its page" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 5, text_app)
+        h.click(1, 1)
+        assert asked(mut h) == ""
+        h.click(6, 1)
+        assert asked(mut h) == "open https://example.com/a;"
+        // Dragging across it does not.
+        h.mouse(.Down, 6, 1)
+        h.mouse(.Move, 7, 1)
+        h.mouse(.Up, 7, 1)
+        assert asked(mut h) == ""
+    }
+}
+
+test "paths that a terminal types for dropped files arrive as files" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 5, text_app)
+        h.paste("/tmp/a")
+        assert h.heard(text_app) == ""
+        h.mouse(.Move, 2, 2)
+        h.paste("/tmp/a\\ b.txt '/tmp/c d'")
+        assert h.heard(text_app) == "drop files(/tmp/a b.txt,/tmp/c d)"
+        h.paste("just words")
+        assert h.heard(text_app) == "drop dropped(just words)"
+    }
+}
+
+priv fn control_app(_s: Heard, mut v: native.View<Word>) {
+    v.view("page", style.new().fill()) { mut v =>
+        v.checkbox("tick", "Tick", false) { on => Word.Word("tick $on") }
+        v.slider("level", 50.0, 0.0, 100.0) { x => Word.Word("level $x") }
+        v.field("name", native.Field { text: "abc" }, style.new()) { move t => Word.Word("name $t") }
+        v.on_submit("name", .Word("done"))
+        v.checkbox("dead", "Dead", false, enabled: false) { on => Word.Word("dead $on") }
+        if v.key_here() is .Some(k) { v.send(.Word("key ${k.key}")) }
+    }
+}
+
+test "controls take the keys that are theirs and leave the others to the app" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 8, control_app)
+        h.key("Tab")
+        h.key(" ")
+        h.key("x")
+        assert h.heard(control_app) == "key Tab tick true key x"
+        h.key("Tab")
+        h.key("ArrowRight")
+        h.key("End")
+        h.key("Home")
+        // Only the last position counts, and it stays though the app does not follow.
+        assert h.heard(control_app) == "key Tab level 0.0"
+        h.key("PageUp")
+        assert h.heard(control_app) == "level 20.0"
+        h.key("Tab")
+        h.key("Enter")
+        assert h.heard(control_app) == "key Tab done"
+        // Its text was selected by Tab, so typing replaces it.
+        h.write("xy")
+        assert h.heard(control_app) == "name xy"
+        assert h.stage.paper.find("abc").is_some()
+        h.key("F1")
+        assert h.heard(control_app) == "key F1"
+        assert h.click_on("Dead")
+        h.key("Tab")
+        assert h.heard(control_app) == "key Tab"
+        assert h.stage.focused() == native.id(["page", "tick"])
+    }
+}
+
+test "the cursor of the terminal is where text is typed" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 8, control_app)
+        assert h.stage.paper.cursor.is_none() && !h.stage.edits()
+        let at = h.stage.paper.find("abc") ?? NOWHERE
+        h.click(at.x + 1, at.y)
+        h.run(control_app, write_down)
+        assert h.stage.paper.cursor == .Some(Mark { x: at.x + 1, y: at.y }) && h.stage.edits()
+        h.key("End")
+        h.run(control_app, write_down)
+        assert h.stage.paper.cursor == .Some(Mark { x: at.x + 3, y: at.y })
+        h.stage.activate(h.app.scene.nodes, false)
+        h.run(control_app, write_down)
+        assert h.stage.paper.cursor.is_none()
+    }
+}
+
+priv fn long_page(_s: Heard, mut v: native.View<Word>) {
+    v.view("page", style.new().fill()) { mut v =>
+        v.text("top", "The first line is here")
+        v.scroll("list", style.new().h(48.0)) { mut v =>
+            for i in 0..12 { probe(mut v, "row$i", native.FOCUSABLE | native.TAB_STOP, style.new().shrink(0.0), "Line $i of twelve") }
+        }
+        v.button("b", "In line", .Word("pressed"))
+        if v.key_here() is .Some(k) { v.send(.Word("key ${k.key}")) }
+    }
+}
+priv fn last_row(h: Headless<Heard, Word>) -> str { h.stage.paper.line(h.stage.rows - 1) }
+
+/// What is shown in reverse, also within a row that has the focus, except for the last row.
+priv fn found_text(h: Headless<Heard, Word>) -> str {
+    let out = ""
+    for y in 0..h.stage.rows - 1 { for x in 0..h.stage.cols {
+        let s = h.stage.paper.spot(x, y)
+        if s.bg == h.stage.theme.ink || s.bg == contrast(h.stage.theme.accent) { out.push(h.stage.paper.text_of(s)) }
+    } }
+    out
+}
+
+priv fn quiet(_s: Heard, mut v: native.View<Word>) {
+    v.view("page", style.new().fill()) { mut v =>
+        v.text("top", "The first line is here")
+        v.scroll("list", style.new().h(48.0)) { mut v =>
+            for i in 0..12 { probe(mut v, "row$i", native.FOCUSABLE | native.TAB_STOP, style.new().shrink(0.0), "Line $i of twelve") }
+        }
+        v.button("b", "In line", .Word("pressed"))
+    }
+}
+
+test "Ctrl+S finds text as it is typed, also where it is out of sight" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 7, quiet)
+        h.key("s", native.CTRL)
+        h.run(quiet, write_down)
+        assert last_row(h) == "/" && h.stage.paper.cursor == .Some(Mark { x: 1, y: 6 })
+        h.write("line")
+        h.run(quiet, write_down)
+        assert last_row(h) == "/line" && found_text(h) == "line"
+        h.write(" 7")
+        h.run(quiet, write_down)
+        assert found_text(h) == "Line 7" && h.text().contains("Line 7 of") && h.stage.focused() == native.id(["page", "list", "row7"])
+        // One step back for each letter.
+        h.key("Backspace")
+        h.key("Backspace")
+        h.run(quiet, write_down)
+        assert last_row(h) == "/line" && found_text(h) == "line"
+        // The next ones are those below on the screen, where the list still shows the rows 5 to 7.
+        for _ in 0..2 { h.key("s", native.CTRL) }
+        h.run(quiet, write_down)
+        assert h.stage.focused() == native.id(["page", "list", "row6"]) && found_text(h) == "Line"
+        h.key("r", native.CTRL)
+        h.run(quiet, write_down)
+        assert h.stage.focused() == native.id(["page", "list", "row5"]) && last_row(h) == "?line"
+        h.key("Escape")
+        h.run(quiet, write_down)
+        assert h.stage.focused() == 0 && h.text().contains("Line 0") && last_row(h) == "" && found_text(h) == ""
+    }
+}
+
+test "a search tells apart what it cannot find, goes round, and remembers" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 7, quiet)
+        h.key("s", native.CTRL)
+        h.run(quiet, write_down)
+        // A capital wants a capital.
+        h.write("In L")
+        h.run(quiet, write_down)
+        assert last_row(h) == "/In L" && h.stage.paper.spot(1, 6).attr == terminal.ATTR_STRIKE.bits
+        h.key("Backspace")
+        h.write("l")
+        h.run(quiet, write_down)
+        assert h.stage.focused() == native.id(["page", "b"])
+        h.key("Enter")
+        h.key("Enter")
+        // The first ended the search, and the second presses what was found.
+        assert h.heard(quiet) == "pressed"
+        h.key("s", native.CTRL)
+        h.run(quiet, write_down)
+        h.key("s", native.CTRL)
+        h.run(quiet, write_down)
+        assert last_row(h) == "/In l"
+        h.click(0, 0)
+        h.run(quiet, write_down)
+        assert last_row(h) == ""
+    }
+}
+
+test "an app that uses Ctrl+S keeps it" {
+    provide { std.sys.SystemFs } {
+        let h = stage_of(30, 7, long_page)
+        h.key("s", native.CTRL)
+        assert h.heard(long_page) == "key s" && last_row(h) == ""
+    }
+}

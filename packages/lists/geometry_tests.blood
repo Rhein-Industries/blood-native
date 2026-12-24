@@ -1,0 +1,390 @@
+// Ported from nsh crates/nsh-core/src/core/list.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace lists
+
+/// A list of `count` rows in a viewport of its own, before its first layout.
+priv fn rows_of(count: u64, estimated: f64, viewport: f64) -> List {
+    let l = List.new(count, Options { estimated })
+    l.viewport = viewport
+    l
+}
+
+/// Measures item `i` as a layout does: scrolls by what keeps the rows in view in place.
+priv fn measure(mut l: List, i: u64, size: f64) -> f64 {
+    let scroll = l.measured(i, size)
+    l.offset += scroll
+    let _ = anchor_end(mut l, scroll)
+    scroll
+}
+
+/// The scroll that the last change of the items left to send.
+priv fn take_splice_scroll(mut l: List) -> f64 {
+    let by = l.splice_anchor
+    l.splice_anchor = 0.0
+    by
+}
+
+/// Where item `i` starts in the viewport.
+priv fn in_viewport(l: List, i: u64) -> f64 { l.item_at(i) - natural_offset(l) }
+
+/// Where an item of `len` points shows on the screen, for lists laid out from their end too.
+priv fn on_screen(l: List, i: u64, len: f64) -> f64 { l.to_content(l.item_at(i), len) - l.offset }
+
+priv fn is_at(r: layout.Rect, x: f64, y: f64, w: f64, h: f64) -> bool { r.x == x && r.y == y && r.w == w && r.h == h }
+
+priv fn padded(top: f64, right: f64, bottom: f64, left: f64) -> Content { Content { padding: Padding { top, right, bottom, left } } }
+
+test "padding, gaps, a header and a footer" {
+    let l = rows_of(3, 50.0, 1000.0)
+    let _ = l.set_content(Content { row_gap: 8.0, ..padded(10.0, 16.0, 20.0, 16.0) })
+    l.set_extra(.Header, true)
+    let _ = l.measured_extra(.Header, 30.0)
+    l.set_extra(.Footer, true)
+    let _ = l.measured_extra(.Footer, 40.0)
+    let b = l.blocks()
+    assert b.header == 10.0
+    assert b.body == 10.0 + 30.0 + 8.0
+    // Three items with two gaps between them.
+    assert b.footer == b.body + 3.0 * 50.0 + 2.0 * 8.0 + 8.0
+    assert b.total == b.footer + 40.0 + 20.0
+    assert l.full_width(400.0) == Stretch { at: 16.0, len: 368.0 }
+    // Without items, what shows instead takes their place.
+    l.set_count(0)
+    l.set_extra(.Empty, true)
+    let _ = l.measured_extra(.Empty, 100.0)
+    assert l.blocks().footer == l.blocks().body + 100.0 + 8.0
+}
+
+test "columns share rows, which are as tall as their tallest item" {
+    let l = rows_of(10, 50.0, 1000.0)
+    assert l.set_columns(3)
+    assert l.blocks().total == 200.0
+    assert l.item_at(4) == 50.0
+    assert l.measured(4, 80.0) == 0.0
+    assert l.item_at(6) == 130.0
+    assert l.row_len(3) == 80.0
+    assert l.column(320.0, 2, .None) == Stretch { at: 320.0 * 2.0 / 3.0, len: 320.0 / 3.0 }
+    assert is_at(l.item_rect(4, 300.0), 100.0, 50.0, 100.0, 80.0)
+    assert l.update_window().binds.len() == 10
+}
+
+test "the columns of a terminal are whole equal cells" {
+    // 9 columns in 170 cells of 8 points, a cell of padding on each side and 2 cells apart: 16.9
+    // cells each, rounded down.
+    let l = rows_of(90, 50.0, 1000.0)
+    let _ = l.set_columns(9)
+    let _ = l.set_content(Content { column_gap: 16.0, ..padded(0.0, 8.0, 0.0, 8.0) })
+    assert l.column(1360.0, 1, .Some(8.0)) == Stretch { at: 8.0 + 128.0 + 16.0, len: 128.0 }
+    let last = l.column(1360.0, 8, .Some(8.0))
+    assert last.at + last.len <= 1360.0 - 8.0
+}
+
+test "cells align across the list" {
+    for horizontal in [false, true] {
+        let l = rows_of(2, 50.0, 200.0)
+        l.set_horizontal(horizontal)
+        let column = l.column(200.0, 0, .None)
+        assert align_cross(l, column, 40.0) == 0.0
+        assert l.set_content(Content { align: .Start })
+        assert align_cross(l, column, 40.0) == 0.0
+        assert l.set_content(Content { align: .Center })
+        assert align_cross(l, column, 40.0) == 80.0
+        assert l.set_content(Content { align: .End })
+        assert align_cross(l, column, 40.0) == 160.0
+    }
+}
+
+test "a mirrored horizontal list keeps its left padding on the left" {
+    let l = rows_of(3, 50.0, 1000.0)
+    l.set_horizontal(true)
+    let _ = l.set_content(padded(0.0, 0.0, 0.0, 16.0))
+    assert l.blocks().body == 16.0
+    l.set_mirrored(true)
+    assert l.blocks().body == 0.0
+    assert l.blocks().total == 3.0 * 50.0 + 16.0
+}
+
+test "a horizontal list runs along x, with its gaps and padding turned" {
+    let l = List.new(10, Options { estimated: 100.0, horizontal: true, content: Content { row_gap: 3.0, column_gap: 7.0, ..padded(1.0, 2.0, 4.0, 5.0) } })
+    assert l.item_at(2) == 5.0 + 2.0 * 107.0
+    assert l.content_len() == 5.0 + 10.0 * 107.0 - 7.0 + 2.0
+    assert is_at(l.item_rect(2, 60.0), 219.0, 1.0, 100.0, 55.0)
+}
+
+test "the position is the row at the start of the viewport and how far into it" {
+    assert rows_of(0, 50.0, 400.0).position() is .None
+    // A header, then rows 50 points apart with gaps of 8.
+    let l = rows_of(100, 50.0, 400.0)
+    let _ = l.set_content(Content { row_gap: 8.0 })
+    l.set_extra(.Header, true)
+    let _ = l.measured_extra(.Header, 30.0)
+    assert l.position() == .Some(Position { index: 0, past: -38.0 })
+    let _ = l.measured(1, 90.0)
+    l.offset = 38.0 + 58.0 + 98.0 + 5.0
+    assert l.position() == .Some(Position { index: 2, past: 5.0 })
+    // In the gap after row 2.
+    l.offset = 38.0 + 58.0 + 98.0 + 52.0
+    assert l.position() == .Some(Position { index: 2, past: 52.0 })
+    // In rows of three, the first item of the row.
+    let _ = l.set_columns(3)
+    l.offset = 38.0 + 58.0 + 10.0
+    assert l.position() == .Some(Position { index: 3, past: 10.0 })
+    // An inverted list counts from item 0 at the bottom.
+    let l = rows_of(100, 50.0, 400.0)
+    l.set_inverted(true)
+    let _ = anchor_end(mut l, 0.0)
+    assert l.position() == .Some(Position { index: 0, past: 0.0 })
+    l.offset -= 120.0
+    assert l.position() == .Some(Position { index: 2, past: 20.0 })
+}
+
+test "a position scrolls back to where it was taken" {
+    let l = rows_of(100, 50.0, 400.0)
+    for i in 0..20 { let _ = l.measured(i, 30.0 + (i % 4).to_f64() * 20.0) }
+    for offset in [0.0f64, 13.0, 487.5, 900.0] {
+        l.offset = offset
+        let p = l.position() ?? Position { index: 99, past: 0.0 }
+        assert l.offset_for_index(p.index, 0.0, -p.past) == offset
+    }
+}
+
+test "scrolling to an item places it in the viewport" {
+    let l = rows_of(100, 50.0, 400.0)
+    assert l.offset_for_index(10, 0.0, 0.0) == 500.0
+    assert l.offset_for_index(10, 0.5, 0.0) == 500.0 - 175.0
+    assert l.offset_for_index(10, 1.0, 0.0) == 500.0 - 350.0
+    // 20 points lower in the viewport, as under a bar.
+    assert l.offset_for_index(10, 0.0, 20.0) == 480.0
+    assert l.offset_for_index(99, 0.0, 0.0) == 5000.0 - 400.0
+    assert l.offset_for_index(0, 1.0, 0.0) == 0.0
+    // Past the last item means the last item.
+    assert l.offset_for_index(500, 0.0, 0.0) == 4600.0
+    l.set_inverted(true)
+    assert l.offset_for_index(0, 0.0, 0.0) == 4600.0
+}
+
+/// Where each row starts, and after them all where the next would.
+priv fn row_starts_by_hand(sizes: [Option<f64>], estimated: f64, columns: u64, gap: f64) -> Vec<f64> {
+    let out: Vec<f64> = [0.0]
+    let i: u64 = 0
+    while i < sizes.len() {
+        let row: f64 = 0.0
+        for k in i..i + columns {
+            if k < sizes.len() { row = row.max(sizes[k] ?? estimated) }
+        }
+        out.push(out[out.len() - 1] + row + gap)
+        i += columns
+    }
+    out
+}
+
+/// What is wrong with the offsets of `l`, or nothing.
+priv fn wrong_offsets(l: List, sizes: [Option<f64>], gap: f64) -> str {
+    let starts = row_starts_by_hand(sizes, l.options.estimated, l.options.columns, gap)
+    if l.count != sizes.len() || l.rows() + 1 != starts.len() { return "count ${l.count} rows ${l.rows()}" }
+    let rows = l.rows()
+    let total = starts[rows] - if rows > 0 { gap } else { 0.0 }
+    if (items_len(l) - total).abs() > 0.000001 { return "total ${items_len(l)}, not ${total}" }
+    let at = 0
+    for r in 0..starts.len() {
+        if (row_start(l, r) - starts[r]).abs() > 0.000001 { return "row ${r} at ${row_start(l, r)}, not ${starts[r]}" }
+        for y in [(starts[r] - 0.125).max(0.0), starts[r], starts[r] + 0.5] {
+            // The last row that starts at `y` or before it.
+            at = r
+            while at > 0 && (at >= rows || starts[at] > y) { at -= 1 }
+            while at + 1 < rows && starts[at + 1] <= y { at += 1 }
+            if row_at(l, y) != at { return "${y} in row ${row_at(l, y)}, not ${at}" }
+        }
+    }
+    ""
+}
+
+test "offsets follow every kind of change" {
+    for columns in [1u64, 3] {
+        let l = rows_of(0, 40.0, 400.0)
+        let _ = l.set_columns(columns)
+        let sizes: Vec<Option<f64>> = []
+        assert wrong_offsets(l, sizes, 0.0) == ""
+        l.set_count(220)
+        for _ in 0..220 { sizes.push(.None) }
+        assert wrong_offsets(l, sizes, 0.0) == ""
+        // From the end, so that the blocks of the index split. Rows without height share their start.
+        for k in 0..220 {
+            let i: u64 = 219 - k
+            let size: f64 = match i % 7 {
+                0 => 0.0,
+                1 => 0.0,
+                2 => 40.0,
+                3 => 12.5,
+                4 => 95.25,
+                5 => -4.0,
+                _ => continue,
+            }
+            let _ = l.measured(i, size)
+            sizes[i] = .Some(size)
+        }
+        assert wrong_offsets(l, sizes, 0.0) == ""
+        for i in [0u64, 1, 7, 14, 63, 64, 65, 130, 219] {
+            let _ = l.forget_size(i)
+            sizes[i] = .None
+        }
+        assert wrong_offsets(l, sizes, 0.0) == ""
+        l.set_estimated(27.5)
+        assert wrong_offsets(l, sizes, 0.0) == ""
+        let _ = l.set_content(Content { row_gap: 6.25 })
+        assert wrong_offsets(l, sizes, 6.25) == ""
+        let _ = l.set_content(Content {})
+
+        l.splice(0, 0, 5)
+        for _ in 0..5 { sizes.insert(0, .None)? }
+        assert wrong_offsets(l, sizes, 0.0) == ""
+        l.splice(20, 13, 4)
+        for _ in 0..13 { let _ = sizes.remove(20)? }
+        for _ in 0..4 { sizes.insert(20, .None)? }
+        assert wrong_offsets(l, sizes, 0.0) == ""
+        l.splice(l.count, 0, 7)
+        for _ in 0..7 { sizes.push(.None) }
+        assert wrong_offsets(l, sizes, 0.0) == ""
+        l.set_count(95)
+        sizes.truncate(95)
+        assert wrong_offsets(l, sizes, 0.0) == ""
+
+        let old = count_to(95)
+        let d = changed(Diff.new<u64>(old, reversed(old)))
+        l.reorder(d)
+        sizes.reverse()
+        assert wrong_offsets(l, sizes, 0.0) == ""
+        // Every fifth row goes, the rest are turned by 17 and three new ones come in.
+        let left: Vec<u64> = [k for k in old if k % 5 != 2]
+        let new: Vec<u64> = [left[(i + 17) % left.len()] for i in 0..left.len()]
+        for k in [10_002u64, 10_001, 10_000] { new.insert(10, k)? }
+        l.reorder(changed(Diff.new<u64>(old, new)))
+        let moved: Vec<Option<f64>> = [if k < 95 { sizes[k] } else { Option<f64>.None } for k in new]
+        assert wrong_offsets(l, moved, 0.0) == ""
+
+        l.splice(0, l.count, 10)
+        let none: Vec<Option<f64>> = Vec.filled<Option<f64>>(10, .None)
+        assert wrong_offsets(l, none, 0.0) == ""
+        assert l.sizes.is_empty()
+        l.set_count(0)
+        assert wrong_offsets(l, [], 0.0) == ""
+    }
+}
+
+test "appending and dropping rows matches working the offsets out again" {
+    for columns in [1u64, 3] {
+        let l = rows_of(0, 30.0, 400.0)
+        let _ = l.set_columns(columns)
+        let _ = l.set_content(Content { row_gap: 4.0 })
+        let sizes: Vec<Option<f64>> = []
+        for c in 1..40 {
+            l.set_count(c)
+            let size = 20.0 + (c % 5).to_f64() * 7.0
+            let _ = l.measured(c - 1, size)
+            sizes.push(.Some(size))
+            assert wrong_offsets(l, sizes, 4.0) == ""
+        }
+        for _ in 0..10 {
+            l.splice(l.count, 0, 2)
+            for _ in 0..2 { sizes.push(.None) }
+            assert wrong_offsets(l, sizes, 4.0) == ""
+        }
+        for c in [55u64, 31, 30, 7, 0, 5] {
+            l.set_count(c)
+            while sizes.len() > c { sizes.truncate(c) }
+            while sizes.len() < c { sizes.push(.None) }
+            assert wrong_offsets(l, sizes, 4.0) == ""
+        }
+    }
+}
+
+test "offsets match sums made by hand through random changes" {
+    let estimates: [f64; 5] = [12.5, 27.5, 40.0, 64.25, 101.0]
+    // Rows measured at most estimates, at none and at one.
+    let measures: [[f64; 5]; 3] = [[0.0, 12.5, 27.5, 64.25, 120.0], [0.0, 8.0, 33.0, 55.75, 120.0], [0.0, -4.0, 33.0, 101.0, 120.0]]
+    let noise = Noise { state: 0x2545_f491 }
+    for columns in [1u64, 2, 3, 5] {
+        for sizes in measures {
+            let l = rows_of(400, 40.0, 400.0)
+            let _ = l.set_columns(columns)
+            let known: Vec<Option<f64>> = Vec.filled<Option<f64>>(400, .None)
+            let gap = 0.0
+            let wrong = ""
+            for step in 0..600 {
+                match next_below(mut noise, 10) {
+                    0 => l.set_estimated(estimates[next_below(mut noise, 5)]),
+                    1 => {
+                        let i = next_below(mut noise, l.count)
+                        let _ = l.forget_size(i)
+                        known[i] = .None
+                    },
+                    2 => match step % 4 {
+                        0 => {
+                            let at = next_below(mut noise, l.count + 1)
+                            let removed = std.num.min(next_below(mut noise, 8), l.count - at)
+                            let inserted = next_below(mut noise, 8)
+                            l.splice(at, removed, inserted)
+                            for _ in 0..removed { let _ = known.remove(at)? }
+                            for _ in 0..inserted { known.insert(at, .None)? }
+                        },
+                        1 => {
+                            let count = 300 + next_below(mut noise, 200)
+                            l.set_count(count)
+                            known.truncate(std.num.min(count, known.len()))
+                            while known.len() < count { known.push(.None) }
+                        },
+                        _ => {
+                            gap = next_below(mut noise, 3).to_f64() * 2.25
+                            let _ = l.set_content(Content { row_gap: gap })
+                        },
+                    },
+                    _ => {
+                        let i = next_below(mut noise, l.count)
+                        let size = sizes[next_below(mut noise, 5)]
+                        let _ = l.measured(i, size)
+                        known[i] = .Some(size)
+                    },
+                }
+                if step % 97 == 0 || step == 599 { wrong = wrong_offsets(l, known, gap) }
+                assert wrong == ""
+            }
+        }
+    }
+}
+
+test "rows measured at the estimate do not follow the next one" {
+    let l = rows_of(200, 40.0, 400.0)
+    for i in 0..100 { let _ = l.measured(i, 40.0) }
+    assert deltas_total(l.deltas) == 0.0
+    l.set_estimated(25.0)
+    assert row_start(l, 200) == 100.0 * 40.0 + 100.0 * 25.0
+    l.set_estimated(40.0)
+    assert row_start(l, 200) == 200.0 * 40.0
+    l.set_estimated(64.0)
+    assert row_start(l, 200) == 100.0 * 40.0 + 100.0 * 64.0
+}
+
+test "a million rows cost what the drawn ones do" {
+    let n: u64 = 1_000_000
+    let l = rows_of(n, 50.0, 800.0)
+    assert row_start(l, n) == 50_000_000.0
+    assert row_at(l, 25_000_000.0) == 500_000
+    assert row_at(l, 1_000_000_000_000.0) == n - 1
+    for b in l.update_window().binds {
+        l.drawn(b.slot, b.index)
+        let _ = l.measured(b.index, 50.0 + (b.index % 5).to_f64() * 4.0)
+    }
+    assert l.sizes.len() <= 64
+    l.splice(0, n, n)
+    assert l.count == n && l.sizes.is_empty()
+    assert row_start(l, n) == 50_000_000.0
+}
+
+test "a row without height at the start stays in the window" {
+    // Its content has not arrived. The row after it shares its start, and the search finds that one.
+    let l = rows_of(4, 32.0, 400.0)
+    let _ = l.measured(0, 0.0)
+    assert items_in(l, 0.0, 400.0) == .Some(Span { first: 0, last: 3 })
+    let _ = l.measured(0, 32.0)
+    assert items_in(l, 0.0, 400.0) == .Some(Span { first: 0, last: 3 })
+    assert items_len(l) == 32.0 * 4.0
+}

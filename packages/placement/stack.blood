@@ -56,7 +56,11 @@ namespace placement
     pub backdrop: bool = true
 }
 
-@derive(Copy) priv struct Shown { layer: Layer, closing: bool = false, had_focus: bool = false }
+/// Where the keyboard focus is, as a layer sees it. `Trigger`: it went from the layer to its trigger,
+/// and may come back.
+@derive(Copy, Eq) priv enum Focus { Out, In, Trigger }
+
+@derive(Copy) priv struct Shown { layer: Layer, closing: bool = false, focus: Focus = .Out }
 
 /// The open popups and dialogs of an app, in all its windows.
 pub struct Stack {
@@ -116,48 +120,88 @@ pub fn Stack.open(mut s: Stack, layer: Layer) {
         return
     }
     let to = s.layers.len()
-    if !layer.dialog {
-        let floor = s.dialog_of(layer.parent)
-        for i in floor..to {
+    if !layer.dialog && s.layers.any(|l| l.layer.dialog && l.layer.window == layer.window) {
+        let home = s.dialog_of(layer.parent)
+        for i in from_top(0, to) {
             let l = s.layers[i].layer
-            if l.dialog && l.window == layer.window {
-                to = i
-                break
-            }
+            if !l.dialog || l.window != layer.window { continue }
+            if home == Option.Some(l.id) { break }
+            to = i
         }
     }
     s.layers.push(Shown { layer })
     for i in from_top(to, s.layers.len() - 1) { s.layers.swap(i, i + 1) }
 }
 
-/// The place after the dialog that `id` is in: 0 when it is in none.
-priv fn Stack.dialog_of(s: Stack, id: Option<u64>) -> u64 {
-    let at = id
-    for _ in 0..s.layers.len() {
-        let .Some(here) = at else { return 0 }
-        let .Some(i) = s.at(here) else { return 0 }
-        if s.layers[i].layer.dialog { return i + 1 }
-        at = s.layers[i].layer.parent
+/// The nearest dialog that `id` is or is in.
+priv fn Stack.dialog_of(s: Stack, id: Option<u64>) -> Option<u64> {
+    let .Some(first) = id else { return .None }
+    let places = s.places()
+    // From the inside out, as `around` finds them.
+    for here in s.around([first]).items_view() {
+        if places.get_cloned(here) is .Some(i) && s.layers[i].layer.dialog { return .Some(here) }
     }
-    0
+    .None
+}
+
+/// The place of every layer, by its id.
+priv fn Stack.places(s: Stack) -> std.Map<u64, u64> {
+    let places: std.Map<u64, u64> = std.Map.new()
+    for i in 0..s.layers.len() { places.insert(s.layers[i].layer.id, i) }
+    places
+}
+
+/// `id` and what was opened from it, however deep.
+priv fn Stack.opened_from(s: Stack, id: u64) -> std.Set<u64> {
+    let children: std.Map<u64, Vec<u64>> = std.Map.new()
+    for l in s.layers { if l.layer.parent is .Some(p) { children.push_entry(p, l.layer.id) } }
+    let found: std.Set<u64> = std.Set.new()
+    let next: Vec<u64> = [id]
+    let i: u64 = 0
+    while i < next.len() {
+        let here = next[i]
+        i += 1
+        if !found.insert(here) { continue }
+        if children.get_view(here) is .Some(more) { next.append_copy(more) }
+    }
+    found
+}
+
+/// The layers that hold something of `path`: those it names and those they were opened from, from the
+/// inside out.
+priv fn Stack.around(s: Stack, path: Vec<u64>) -> std.Set<u64> {
+    let found: std.Set<u64> = std.Set.new()
+    if path.is_empty() { return found }
+    let places = s.places()
+    for p in path {
+        let at: Option<u64> = if places.contains(p) { .Some(p) } else { .None }
+        while at is .Some(id) {
+            if !found.insert(id) { break }
+            let .Some(i) = places.get_cloned(id) else { break }
+            at = s.layers[i].layer.parent
+        }
+    }
+    found
 }
 
 /// Sends `id` and what was opened from it on their way out. Returns those that were open, the top
 /// one first. Call [[Stack.remove]] when their exit is over, or at once when they have none.
 pub fn Stack.close(mut s: Stack, id: u64) -> Vec<u64> {
     let gone: Vec<u64> = []
+    let within = s.opened_from(id)
     for i in from_top(0, s.layers.len()) {
         let here = s.layers[i].layer.id
-        if s.layers[i].closing || !s.is_within(here, id) { continue }
+        if s.layers[i].closing || !within.contains(here) { continue }
         gone.push(here)
         s.layers[i].closing = true
+        if s.layers[i].focus == .Trigger { s.layers[i].focus = .Out }
     }
     gone
 }
 
 /// Takes `id` off the stack, with what was opened from it.
 pub fn Stack.remove(mut s: Stack, id: u64) {
-    let gone = [l.layer.id for l in s.layers if s.is_within(l.layer.id, id)]
+    let gone = s.opened_from(id)
     s.layers.retain(|l| !gone.contains(l.layer.id))
 }
 
@@ -171,55 +215,64 @@ priv fn Stack.reachable(s: Stack, window: u64) -> u64 {
 }
 
 /// Whether what `path` holds is in `id` or in something opened from it.
-pub fn Stack.holds(s: Stack, id: u64, path: Vec<u64>) -> bool {
-    for p in path { if s.has(p) && s.is_within(p, id) { return true } }
-    false
-}
+pub fn Stack.holds(s: Stack, id: u64, path: Vec<u64>) -> bool { s.around(path).contains(id) }
 
 priv fn has_id(path: Vec<u64>, id: Option<u64>) -> bool {
     if id is .Some(x) { path.contains(x) } else { false }
 }
 
 /// A press went down in `window`. `path` names the layers and triggers it hit, none for the plain
-/// window. What it was outside of is told; do nothing else with the press when it is `taken`.
+/// window. What it was outside of is told; do nothing else with the press when it is `taken`. The
+/// layers of the other windows are told as by [[Stack.press_beyond]], without taking the press.
 pub fn Stack.press(s: Stack, path: Vec<u64>, by: Pointer = .Primary, window: u64 = 0) -> Pressed {
     let told: Vec<u64> = []
     let taken = false
     // The press hit a layer, so no backdrop below that caught it.
     let landed = false
-    // The layer whose backdrop caught it: what is under that was not hit.
-    let caught: Option<u64> = .None
-    for i in from_top(s.reachable(window), s.layers.len()) {
+    // A backdrop caught it: what is under that was not hit.
+    let caught = false
+    let inside = s.around(path)
+    // The windows whose top dialog was passed: nothing under that hears a press.
+    let covered: Vec<u64> = []
+    for i in from_top(0, s.layers.len()) {
         let l = s.layers[i].layer
-        if s.layers[i].closing || l.window != window { continue }
+        if s.layers[i].closing || covered.contains(l.window) { continue }
+        if l.dialog { covered.push(l.window) }
+        let here = l.window == window
         if path.contains(l.id) {
             landed = true
             continue
         }
-        let inside = if caught is .Some(c) { s.is_within(c, l.id) } else { s.holds(l.id, path) }
-        if inside { continue }
+        if inside.contains(l.id) { continue }
         let finger = by == .Touch && l.backdrop
-        if l.dialog || (finger && l.on_press == .Close && caught.is_none() && !landed) {
+        if here && (l.dialog || (finger && l.on_press == .Close && !caught && !landed)) {
             if l.on_press != .Ignore && !taken { told.push(l.id) }
-            caught = .Some(l.id)
+            inside = s.around([l.id])
+            caught = true
             taken = true
             continue
         }
-        if finger || l.on_press == .Ignore || (caught.is_none() && has_id(path, l.trigger)) { continue }
+        if l.dialog || finger || l.on_press == .Ignore || (!caught && has_id(path, l.trigger)) { continue }
         told.push(l.id)
-        if by == .Secondary && l.on_press == .Close { taken = true }
+        if here && by == .Secondary && l.on_press == .Close { taken = true }
     }
     Pressed { told: move told, taken }
 }
 
-/// A press went down where no view of the app is: beyond its windows, or in `window` beyond the
-/// root view. Returns the layers told, the top one first. Dialogs stay.
+/// A press went down where no view of the app is: beyond its windows, or beyond the root view of
+/// `window` (on its frame, or because it lost the focus to another app). Returns the layers told, the
+/// top one first. Dialogs stay.
 pub fn Stack.press_beyond(s: Stack, window: Option<u64> = .None) -> Vec<u64> {
     let told: Vec<u64> = []
+    let covered: Vec<u64> = []
     for i in from_top(0, s.layers.len()) {
         let l = s.layers[i].layer
-        if s.layers[i].closing || l.dialog || l.on_press == .Ignore || i < s.reachable(l.window) { continue }
-        if window is .Some(w) && w != l.window { continue }
+        if s.layers[i].closing || covered.contains(l.window) { continue }
+        if l.dialog {
+            covered.push(l.window)
+            continue
+        }
+        if l.on_press == .Ignore || (window is .Some(w) && w != l.window) { continue }
         told.push(l.id)
     }
     told
@@ -255,18 +308,20 @@ pub fn Stack.scrolled(s: Stack, id: u64, hidden: bool) -> bool {
 }
 
 /// The keyboard focus moved to the view at `path`. Returns the layers it left that close on that, the
-/// top one first. An empty path, the window having lost the focus, closes nothing.
+/// top one first. An empty path, the window having lost the focus, closes nothing, nor does a move to
+/// the layer's own trigger.
 pub fn Stack.focus_moved(mut s: Stack, path: Vec<u64>) -> Vec<u64> {
     let left: Vec<u64> = []
     if path.is_empty() { return left }
+    let inside = s.around(path)
     for i in from_top(0, s.layers.len()) {
-        let l = s.layers[i].layer
-        let inside = s.holds(l.id, path)
-        if s.layers[i].had_focus && !inside && !has_id(path, l.trigger) {
-            s.layers[i].had_focus = false
-            if l.close_on_blur && !s.layers[i].closing { left.push(l.id) }
-        } else if inside {
-            s.layers[i].had_focus = true
+        let here = s.layers[i]
+        if inside.contains(here.layer.id) {
+            s.layers[i].focus = .In
+        } else if here.focus != .Out {
+            let on_trigger = !here.closing && has_id(path, here.layer.trigger)
+            s.layers[i].focus = if on_trigger { .Trigger } else { .Out }
+            if !on_trigger && here.layer.close_on_blur && !here.closing { left.push(here.layer.id) }
         }
     }
     left

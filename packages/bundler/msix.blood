@@ -1,0 +1,350 @@
+// Ported from nsh crates/nsh-cli/src/msix.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The app as an MSIX package, for the Microsoft Store or, signed, for installing without it.
+///
+/// It is made without the Windows SDK: a ZIP of stored files with the app's manifest, a block map (a SHA-256
+/// of every 64 KiB of every file) and the content types. The Store signs what it publishes, so an upload is
+/// not signed. Elsewhere Windows installs only packages signed with a certificate whose subject is
+/// `windows.publisher`; [[signtool]] and [[osslsigncode]] do that.
+namespace bundler
+
+const MSIX_BLOCK: u64 = 64 * 1024
+
+/// The logos the manifest names: the tile and the list icon of the Start menu, and the Store's.
+const MSIX_LOGOS: [(str, u32); 3] = [("Square150x150Logo.png", 150), ("Square44x44Logo.png", 44), ("StoreLogo.png", 50)]
+
+/// Midnight, 1980-01-01: the first time a ZIP can hold.
+const DOS_TIME: u32 = 0x00210000
+
+/// The MSIX package of the folder of [[windows_folder]], as `<name>.msix`. The logos are made from `icon`,
+/// from [[read_icon]]. A package cannot have empty folders, so they are left out.
+pub fn msix(app: App, folder: Tree, icon: image.Image) -> Package fails { Problem } {
+    app.check()?
+    let program = windows_program_name(app)
+    let .Some(arch) = pe_arch(part(folder, program)?) else {
+        fail Problem { message: "$program is not a Windows program for x64, arm64 or x86" }
+    }
+    let warnings: Vec<str> = []
+    let manifest = appx_manifest(app, arch, mut warnings)?
+    let logos: Vec<str> = []
+    for (name, _) in MSIX_LOGOS { logos.push("Assets/$name") }
+    check_shipped(folder, logos, true)?
+    let files = folder.clone()
+    for (name, size) in MSIX_LOGOS { files.file("Assets/$name", icon_png(icon, size)?)? }
+    let bytes = msix_archive(files, manifest)?
+    Package { name: "${file_stem(app.name)}.msix", bytes, warnings }
+}
+
+/// The app's id as a package name, which has letters, digits, `.` and `-`.
+priv fn identity_name(id: str) -> str { id.replace("_", "-") }
+
+priv fn check_identity(name: str) fails { Problem } {
+    let ok = name.len >= 3 && name.len <= 50 && !name.ends_with(".")
+        && all_bytes(name, |b| std.text.is_ascii_alnum(b) || b == '.' || b == '-')
+    if !ok {
+        fail Problem {
+            message: "the package name \"$name\" must be 3 to 50 letters, digits, `.` or `-`: set windows.identity_name",
+        }
+    }
+}
+
+/// `name` as a value in a certificate's subject, quoted when a character in it would end the value.
+priv fn subject_value(name: str) -> str {
+    let marks: [str; 8] = [",", "+", "=", "\"", "<", ">", ";", "#"]
+    for m in marks {
+        if name.contains(m) { return "\"${name.replace("\"", "'")}\"" }
+    }
+    name.clone()
+}
+
+/// `1.2.3` as `1.2.3.0`: four numbers up to 65535, the last 0, which the Store keeps for itself. What
+/// follows `-` or `+` is dropped.
+priv fn msix_version(version: str) -> str fails { Problem } {
+    let core = version.split("-")[0].split("+")[0].clone()
+    let parts = core.split(".")
+    if parts.len() > 3 {
+        fail Problem { message: "the version \"$version\" must have one to three numbers for an MSIX package" }
+    }
+    let out = ""
+    for i in 0u64..3 {
+        let text = if i < parts.len() { parts[i].clone() } else { "0" }
+        let n = text.parse_u64() ?? 0x10000
+        if n > 0xffff || !all_bytes(text, |b| std.text.is_ascii_digit(b)) {
+            fail Problem { message: "the version \"$version\" must be numbers up to 65535 for an MSIX package, such as 1.2.0" }
+        }
+        out.push("$n.")
+    }
+    "${out}0"
+}
+
+/// The file types as a manifest can have them: an extension has one part of at most 63 characters and
+/// belongs to one type. Others are left out with a warning, and so is a type that keeps none.
+priv fn associations(types: Vec<FileType>, mut warnings: Vec<str>) -> Vec<FileType> {
+    let declared: Vec<str> = []
+    let out: Vec<FileType> = []
+    for t in types {
+        let kept = t.clone()
+        kept.extensions = []
+        for x in t.extensions {
+            if x.contains(".") || x.len > 63 {
+                warnings.push("the file type \"${t.name}\": `.$x` is left out of the MSIX package, whose extensions have one part of at most 63 characters")
+            } else if declared.contains(x) {
+                warnings.push("the file type \"${t.name}\": `.$x` is left out of the MSIX package, where an earlier file type has it")
+            } else {
+                declared.push(x.clone())
+                kept.extensions.push(x.clone())
+            }
+        }
+        if !kept.extensions.is_empty() { out.push(move kept) }
+    }
+    out
+}
+
+/// The names of the types' associations, each once. They come from the types' names and not from their
+/// order, so an update that reorders them keeps the user's choice of default app.
+priv fn association_names(types: Vec<FileType>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in types {
+        let base = ""
+        for b in std.bytes.of_str(t.name) {
+            if std.text.is_ascii_alnum(b) && base.len < 60 { base.push_scalar(std.text.ascii_lower(b).to_u32()) }
+        }
+        if base.is_empty() { base.push("files") }
+        let name = base.clone()
+        let n: u64 = 2
+        while out.contains(name) {
+            name = "$base$n"
+            n += 1
+        }
+        out.push(name)
+    }
+    out
+}
+
+/// `AppxManifest.xml`: a desktop app with a user's full rights, for `arch` (`x64`, `arm64` or `x86`). It
+/// declares the app's schemes and file types, since what a packaged app writes to the registry stays in the
+/// package. File types it cannot declare are named in `warnings`.
+pub fn appx_manifest(app: App, arch: str, mut warnings: Vec<str>) -> str fails { Problem } {
+    let w = app.windows.clone()
+    let identity = if w.identity_name.is_empty() { identity_name(app.id) } else { w.identity_name }
+    check_identity(identity)?
+    let publisher = if w.publisher.is_empty() { "CN=${subject_value(app.name)}" } else { w.publisher }
+    if !publisher.contains("=") {
+        fail Problem { message: "windows.publisher \"$publisher\" is not a certificate's subject, such as `CN=Example`" }
+    }
+    let name = xml_text(app.name)
+    let publisher_name = if w.publisher_name.is_empty() { name.clone() } else { xml_text(w.publisher_name) }
+    let extensions = msix_extensions(app, name, mut warnings)?
+    """
+        <?xml version="1.0" encoding="utf-8"?>
+        <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" IgnorableNamespaces="uap rescap">
+          <Identity Name="$identity" Publisher="${xml_text(publisher)}" Version="${msix_version(app.version)?}" ProcessorArchitecture="$arch"/>
+          <Properties>
+            <DisplayName>$name</DisplayName>
+            <PublisherDisplayName>$publisher_name</PublisherDisplayName>
+            <Logo>Assets\\StoreLogo.png</Logo>
+          </Properties>
+          <Dependencies>
+            <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0"/>
+          </Dependencies>
+          <Resources>
+            <Resource Language="en-us"/>
+          </Resources>
+          <Applications>
+            <Application Id="App" Executable="${xml_text(windows_program_name(app))}" EntryPoint="Windows.FullTrustApplication">
+              <uap:VisualElements DisplayName="$name" Description="$name" BackgroundColor="transparent" Square150x150Logo="Assets\\Square150x150Logo.png" Square44x44Logo="Assets\\Square44x44Logo.png"/>$extensions
+            </Application>
+          </Applications>
+          <Capabilities>
+            <rescap:Capability Name="runFullTrust"/>
+          </Capabilities>
+        </Package>
+
+        """
+}
+
+/// The app's `<Extensions>`: a protocol for each scheme and an association for each file type with
+/// extensions; empty without either.
+priv fn msix_extensions(app: App, name: str, mut warnings: Vec<str>) -> str fails { Problem } {
+    let types = associations(app.file_types, mut warnings)
+    if app.schemes.is_empty() && types.is_empty() { return "" }
+    let out = "\n      <Extensions>"
+    for s in app.schemes {
+        if s.len < 2 || s.len > 39 {
+            fail Problem { message: "an MSIX package cannot have the URL scheme \"$s\": it takes those of 2 to 39 characters" }
+        }
+        out.push("\n        <uap:Extension Category=\"windows.protocol\">\n          <uap:Protocol Name=\"${xml_text(s)}\">")
+        out.push("\n            <uap:DisplayName>$name</uap:DisplayName>\n          </uap:Protocol>\n        </uap:Extension>")
+    }
+    let names = association_names(types)
+    for i in 0..types.len() {
+        out.push("\n        <uap:Extension Category=\"windows.fileTypeAssociation\">")
+        out.push("\n          <uap:FileTypeAssociation Name=\"${names[i]}\">")
+        out.push("\n            <uap:DisplayName>${xml_text(types[i].name)}</uap:DisplayName>")
+        out.push("\n            <uap:SupportedFileTypes>")
+        for x in types[i].extensions { out.push("\n              <uap:FileType>.${xml_text(x)}</uap:FileType>") }
+        out.push("\n            </uap:SupportedFileTypes>\n          </uap:FileTypeAssociation>\n        </uap:Extension>")
+    }
+    out.push("\n      </Extensions>")
+    out
+}
+
+/// A path as the name of a part: every byte outside letters, digits and `-._~/` as `%XX`.
+priv fn part_name(path: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(path) {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' || b == '/' {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push("%${std.enc.hex_str([b]).upper()}")
+        }
+    }
+    out
+}
+
+/// The extension of a path's file name in lower case, or nothing.
+priv fn extension_of(path: str) -> str {
+    let parts = base_name(path).split(".")
+    if parts.len() < 2 { "" } else { parts[parts.len() - 1].lower() }
+}
+
+priv fn content_type(extension: str) -> str {
+    match extension {
+        "exe" | "dll" => "application/x-msdownload",
+        "png" => "image/png",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "ico" => "image/vnd.microsoft.icon",
+        "txt" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The package: the files, the manifest, the block map and the content types, as a ZIP of stored entries.
+priv fn msix_archive(files: Tree, manifest: str) -> Vec<u8> fails { Problem } {
+    let out: Vec<u8> = []
+    let directory: Vec<u8> = []
+    let count: u64 = 0
+    let map = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<BlockMap xmlns=\"http://schemas.microsoft.com/appx/2010/blockmap\" HashMethod=\"http://www.w3.org/2001/04/xmlenc#sha256\">\n"
+    let types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+    let overrides = ""
+    let seen: std.Map<str, bool> = .new()
+    for e in files.entries {
+        let lower = e.path.lower()
+        if lower == "appxmanifest.xml" || lower == "appxblockmap.xml" || lower == "[content_types].xml" {
+            fail Problem { message: "the app has a file ${e.path}, which the MSIX package makes itself" }
+        }
+        match e.content {
+            .Folder => {},
+            .Link { .. } => fail Problem { message: "${e.path} is a link, which an MSIX package cannot have" },
+            _ => {
+                let name = part_name(e.path)
+                add_stored(mut out, mut directory, name, e.bytes())?
+                count += 1
+                push_block_map(mut map, e.path, name, e.bytes())
+                let extension = extension_of(e.path)
+                let kind = content_type(extension)
+                // A default can only name an extension of letters and digits.
+                if extension.is_empty() || !all_bytes(extension, |b| std.text.is_ascii_alnum(b)) {
+                    overrides.push("<Override PartName=\"/${xml_text(name)}\" ContentType=\"$kind\"/>")
+                } else if !seen.contains(extension) {
+                    types.push("<Default Extension=\"$extension\" ContentType=\"$kind\"/>")
+                    seen.put(extension, true)
+                }
+            },
+        }
+    }
+    let info = std.bytes.of_str(manifest)
+    add_stored(mut out, mut directory, "AppxManifest.xml", info)?
+    push_block_map(mut map, "AppxManifest.xml", "AppxManifest.xml", info)
+    map.push("</BlockMap>\n")
+    add_stored(mut out, mut directory, "AppxBlockMap.xml", std.bytes.of_str(map))?
+    types.push(overrides)
+    types.push("<Override PartName=\"/AppxManifest.xml\" ContentType=\"application/vnd.ms-appx.manifest+xml\"/>")
+    types.push("<Override PartName=\"/AppxBlockMap.xml\" ContentType=\"application/vnd.ms-appx.blockmap+xml\"/></Types>")
+    add_stored(mut out, mut directory, "[Content_Types].xml", std.bytes.of_str(types))?
+    count += 3
+    if count > 0xffff { fail Problem { message: "the app has too many files for an MSIX package" } }
+    let start = out.len()
+    out.push_bytes(directory)
+    if out.len() > 0xffffffff { fail Problem { message: "the app is over 4 GiB, too large for an MSIX package" } }
+    out.push_u32_le(0x06054b50)
+    out.push_u32_le(0)
+    out.push_u16_le(count.to_u16())
+    out.push_u16_le(count.to_u16())
+    out.push_u32_le(directory.len().to_u32())
+    out.push_u32_le(start.to_u32())
+    out.push_u16_le(0)
+    out
+}
+
+/// A file in the block map: its size, the size of its header in the ZIP, and the hash of each block.
+priv fn push_block_map(mut map: str, path: str, name: str, data: [u8]) {
+    map.push("  <File Name=\"${xml_text(path.replace("/", "\\"))}\" Size=\"${data.len}\" LfhSize=\"${30 + name.len}\">\n")
+    let at: u64 = 0
+    while at < data.len {
+        let end = std.num.min(at + MSIX_BLOCK, data.len)
+        let hash = std.enc.base64_str(std.crypto.sha256(data[at..end]), std.enc.Base64.Standard)
+        map.push("    <Block Hash=\"$hash\"/>\n")
+        at = end
+    }
+    map.push("  </File>\n")
+}
+
+/// Appends a file as it is, and its line in the ZIP's directory.
+priv fn add_stored(mut out: Vec<u8>, mut directory: Vec<u8>, name: str, data: [u8]) fails { Problem } {
+    if out.len() + data.len > 0xffffffff {
+        fail Problem { message: "the app is over 4 GiB, too large for an MSIX package" }
+    }
+    // Version 2.0, no flags, stored, the time, the checksum, both sizes, the name's length, no extra field.
+    let head: Vec<u8> = []
+    head.push_u16_le(20)
+    head.push_u32_le(0)
+    head.push_u32_le(DOS_TIME)
+    head.push_u32_le(std.hash.crc32(data))
+    head.push_u32_le(data.len.to_u32())
+    head.push_u32_le(data.len.to_u32())
+    head.push_u16_le(name.len.to_u16())
+    head.push_u16_le(0)
+    directory.push_u32_le(0x02014b50)
+    directory.push_u16_le(20)
+    directory.push_bytes(head)
+    // No comment, first disk, no attributes.
+    directory.push_u16_le(0)
+    directory.push_u32_le(0)
+    directory.push_u32_le(0)
+    directory.push_u32_le(out.len().to_u32())
+    directory.push_bytes(std.bytes.of_str(name))
+    out.push_u32_le(0x04034b50)
+    out.push_bytes(head)
+    out.push_bytes(std.bytes.of_str(name))
+    out.push_bytes(data)
+}
+
+/// The command that signs a program, an installer or an MSIX package in place on Windows with the
+/// certificate file `pfx`. The certificate's subject must be an MSIX package's publisher. Other users of
+/// the machine can read a password in a command while it runs; leave it empty for a file without one.
+pub fn signtool(file: str, pfx: str, password: str) -> Command {
+    let args: Vec<str> = ["sign", "/fd", "SHA256", "/f", pfx.clone()]
+    if !password.is_empty() {
+        args.push("/p")
+        args.push(password.clone())
+    }
+    args.push(file.clone())
+    Command { program: "signtool", args }
+}
+
+/// A certificate with its key, as a `.pfx` file. The file `password_file` holds its password, when it has one.
+pub struct Certificate { pub pfx: str, pub password_file: str = "" }
+
+/// The command that writes `file` signed to `signed`, on a system other than Windows, with osslsigncode 2.6
+/// or newer.
+pub fn osslsigncode(file: str, signed: str, certificate: Certificate) -> Command {
+    let args: Vec<str> = ["sign", "-h", "sha256", "-pkcs12", certificate.pfx.clone()]
+    if !certificate.password_file.is_empty() {
+        args.push("-readpass")
+        args.push(certificate.password_file.clone())
+    }
+    let files: Vec<str> = ["-in", file.clone(), "-out", signed.clone()]
+    for f in files { args.push(f.clone()) }
+    Command { program: "osslsigncode", args }
+}

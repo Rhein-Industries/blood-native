@@ -43,6 +43,7 @@ one.
 - An element is as large as its style says. What that leaves open is the size that the element tells of itself.
 - `label` is what a screen reader calls it. With `focusable: true` Tab goes into it, through what is in it and on to what is behind it.
 - Attributes are numbers, texts, flags, colors, bytes, lists, and names with values: see `native.Value`.
+- One may be another in every frame. `v.animate()` asks for the next frame, and only what moves is sent.
 
 ## On the platform's side
 

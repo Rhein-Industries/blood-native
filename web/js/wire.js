@@ -19,7 +19,7 @@ export const Mod = { SHIFT: 1, CTRL: 2, ALT: 4, SUPER: 8 }
 export const Ev = {
   IDLE: 0, PRESS: 1, CONTEXT: 2, HOVER: 3, ACTIVE: 4, FOCUS: 5, KEY: 6, POINTER: 7, WHEEL: 8,
   TEXT: 9, SELECT: 10, SUBMIT: 11, NUMBER: 12, TOGGLE: 13, SCROLL: 14, DRAG_OVER: 15, DROP_FILES: 16,
-  DROP_TEXT: 17, DISMISS: 18, ENV: 19, FRAME: 20, CLOSE: 21, TYPED: 22, LINK: 23, LOCALE: 24, COMPOSE: 25, PASTE: 26, LOADED: 27, FACTS: 28, BACK: 29,
+  DROP_TEXT: 17, DISMISS: 18, ENV: 19, FRAME: 20, CLOSE: 21, TYPED: 22, LINK: 23, LOCALE: 24, COMPOSE: 25, PASTE: 26, LOADED: 27, FACTS: 28, BACK: 29, PASTED: 36,
   // Only between this page and web/host.blood. A message for the app: `text` is its name, `head` texts that belong to
   // its `body`, `code` a status, and `a`, `b` and `c` how far it is. Tab came into the app from the page around it, from
   // behind it if `a` is set. The user may be about to leave the page, and the page is gone.
@@ -168,6 +168,13 @@ export function readAccess(r) {
   if (f & 0x40000) for (let n = r.u16(); n > 0; n--) { r.text(); r.text() }
   a.testId = f & 0x80000 ? r.text() : ''
   return a
+}
+
+/** Of what `Typing` in native/node.blood says only what a field tells of a paste: whether, whether it holds it back, and how large a file may be. */
+export function readTyping(r) {
+  r.part(17)
+  const tells = r.u32()
+  return { pastes: (tells & 8) !== 0, held: (tells & 16) !== 0, most: r.f64() || Infinity }
 }
 
 const HEAD = 61

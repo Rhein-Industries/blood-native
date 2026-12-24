@@ -1,7 +1,7 @@
 // Ported from nsh crates/nsh-platform-web/web/nsh.js (Apache-2.0, Copyright 2026 Longbridge), changed.
 // The elements behind the nodes, and the changes an update brings.
 
-import { Kind, Wants, Ev, Reader, WIRE_VERSION, readLook, readText, readImage, readField, readControl, readAccess, indexOfByte } from './wire.js'
+import { Kind, Wants, Ev, Reader, WIRE_VERSION, readLook, readText, readImage, readField, readControl, readAccess, readTyping, indexOfByte } from './wire.js'
 import { borderUsed, borderWithin, lookCss } from './look.js'
 import { fillText, textSlack, textCss, safeUrl } from './text.js'
 import { makeControl, setControl } from './control.js'
@@ -141,9 +141,9 @@ export class Views {
   elementId(id) { return `${this.host.name}-${id}` }
 
   change(op, r) {
-    // The operations up to 9 change views, the ones from 20 are commands.
+    // The operations up to 19 change views, the ones from 20 are commands.
     if (op === 1) return this.create(r)
-    if (op <= 9 || op === 20 || (op >= 22 && op <= 24) || op === 32 || op === 33 || op === 39) {
+    if (op <= 9 || op === 11 || op === 20 || (op >= 22 && op <= 24) || op === 32 || op === 33 || op === 39) {
       const v = this.find(r.u64())
       switch (op) {
         case 2: if (v) this.remove(v); return
@@ -154,6 +154,7 @@ export class Views {
         case 7: { const w = r.u32(); if (v) this.setWants(v, w); return }
         case 8: { const a = readAccess(r); if (v) { v.access = a; this.setAccess(v) } return }
         case 9: { const e = r.floats(2); if (v) this.setExtent(v, e); return }
+        case 11: { const t = readTyping(r); if (v) v.typed = t; return }
         case 20: if (v) this.focus(v); return
         case 22: if (v) this.reveal(v); return
         case 23: { const x = r.f32(), y = r.f32(), smooth = r.flag(); if (v) this.scrollTo(v, x, y, smooth); return }

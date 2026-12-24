@@ -450,6 +450,20 @@ async function checkClipboard(browser) {
   await page.keyboard.press('Control+v')
   await rest(page)
   check('  nobody hears of it who does not want to', await log(page), [])
+  // As a paste of the user's, with a file that no browser lets a script put into the clipboard.
+  const paste = () => page.evaluate(() => {
+    const data = new DataTransfer()
+    data.setData('text/plain', 'words')
+    data.setData('text/html', '<i>words</i>')
+    data.items.add(new File(['what is in it'], 'a.txt', { type: 'text/plain' }))
+    return !document.querySelector('.bn-field').dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+  })
+  if (isChromium) {
+    await act(page, 'field pastes', 'told')
+    check('a field tells what is pasted into it, and the app reads the files', [await paste(), await lines(page, 3)], [false, ['pasted words|<i>words</i>|1', 'a.txt text/plain true false', 'pasted 200 what is in it']])
+    await act(page, 'field pastes', 'held')
+    check('  or leaves it to the app', [await paste(), (await lines(page, 3)).length], [true, 3])
+  }
   await page.context().close()
 }
 

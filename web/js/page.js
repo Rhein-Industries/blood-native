@@ -155,10 +155,18 @@ export class Page {
     t.stop.abort()
   }
 
-  /** The user pasted something. An app that watches hears of it, whatever takes the text. */
+  /** The user pasted something. A field that asked for it is told, and an app that watches, whatever takes the text. */
   async pasted(e) {
     const { host } = this
     const inside = host.root.contains(e.target)
+    const field = inside && e.clipboardData && host.views.of(e.target)
+    if (field?.typed?.pastes) {
+      const { held, most } = field.typed
+      const all = [['t', e.clipboardData.getData('text/plain')], ['h', e.clipboardData.getData('text/html')]].filter(([, text]) => text)
+      for (const f of e.clipboardData.files) all.push(['f', [f.name, '', f.type, f.size, host.keepFile(f), f.size > most ? 'b' : ''].join('\x1f')])
+      host.post({ kind: Ev.PASTED, id: field.id, text: all.map((part) => part.join('')).join('\x1e') })
+      if (held) { e.preventDefault(); e.stopImmediatePropagation() }
+    }
     if (!this.pastes || !e.clipboardData || (!inside && !(host.full && e.target === document.body))) return
     const { held, most } = this.pastes
     const view = inside ? host.views.of(e.target) : null

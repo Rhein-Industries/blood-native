@@ -86,11 +86,11 @@ struct BnView {
     BOOL stale;         /* it looks different by now, or is somewhere else */
 
     /* Accessibility, as in BnAccess. */
-    uint8_t checked, selected, expanded, pressed, disabled, hidden, read_only, required, invalid, busy, orientation, ranged;
+    uint8_t checked, selected, expanded, pressed, disabled, hidden, read_only, required, invalid, busy, orientation, ranged, skipped, one, live, current, popup;
     uint32_t level, position, count;
     double now, min, max;
     uint64_t described_by, controls, active_part;
-    WCHAR *label, *hint, *value;
+    WCHAR *label, *hint, *value, *description, *test_id;
     BnProvider *provider, **links; /* of the view, and of the links in its text */
     int n_links;
 };

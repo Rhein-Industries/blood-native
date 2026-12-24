@@ -21,9 +21,13 @@ void putd(double x) { put(&x, 8); }
 void puts_(const char *s) { put32((uint32_t)strlen(s)); put(s, strlen(s)); }
 size_t made(void) { return out.len; }
 uint8_t *made_bytes(void) { return out.p; }
-void restart_at(size_t len) { out.len = len; }
 
-void begin(void) { out.len = 0; put32(BN_WIRE_VERSION); }
+static size_t op_at; /* where the last operation says how long it is, or 0 */
+
+void restart_at(size_t len) { out.len = len; op_at = 0; }
+static void close_op(void) { if (op_at) close_part(op_at); op_at = 0; }
+
+void begin(void) { out.len = 0; op_at = 0; put32(BN_WIRE_VERSION); }
 
 /* A read past the end hits memory that cannot be read, and the program ends. */
 uint32_t apply_part(size_t len) {
@@ -39,7 +43,7 @@ uint32_t apply_part(size_t len) {
     if (len) memcpy(room + size - len, out.p, len);
     return bn_apply(room ? room + size - len : out.p, len);
 }
-uint32_t end(void) { put8(BN_OP_END); return apply_part(out.len); }
+uint32_t end(void) { close_op(); put8(BN_OP_END); return apply_part(out.len); }
 
 size_t open_part(void) { put32(0); return out.len; }
 void close_part(size_t at) {
@@ -47,7 +51,8 @@ void close_part(size_t at) {
     memcpy(out.p + at - 4, &n, 4);
 }
 
-void op(uint32_t code, uint64_t id) { put8(code); put64(id); }
+void command(uint32_t code) { close_op(); put8(code); op_at = open_part(); }
+void op(uint32_t code, uint64_t id) { command(code); put64(id); }
 void frame(uint64_t id, double x, double y, double w, double h) {
     op(BN_OP_FRAME, id);
     putf(x); putf(y); putf(w); putf(h);
@@ -90,12 +95,19 @@ void access_of(uint64_t id, const BnAccess *a) {
     op(BN_OP_ACCESS, id);
     put8(a->role);
     put32((a->disabled ? 1u : 0u) | (a->hidden ? 2u : 0u) | (a->read_only ? 4u : 0u) | (a->required ? 8u : 0u) | (a->invalid ? 16u : 0u) | (a->busy ? 32u : 0u)
-        | (a->orientation == 1 ? 64u : a->orientation == 2 ? 128u : 0u) | 0x300u | (a->ranged ? 1024u : 0u) | 2048u);
+        | (a->orientation == 1 ? 64u : a->orientation == 2 ? 128u : 0u) | 0x300u | (a->ranged ? 1024u : 0u) | 2048u
+        | (a->skipped ? 0x1000u : 0u) | (a->one ? 0x2000u : 0u) | (a->live ? 0x4000u : 0u) | (a->current ? 0x8000u : 0u) | (a->popup ? 0x10000u : 0u)
+        | (a->description.len ? 0x20000u : 0u) | (a->test_id.len ? 0x80000u : 0u));
     put8(a->checked); put8(a->selected); put8(a->expanded); put8(a->pressed);
     put_str(a->label); put_str(a->hint); put_str(a->value);
     put32(a->level); put32(a->position); put32(a->count);
     if (a->ranged) { putd(a->now); putd(a->min); putd(a->max); }
     put64(a->described_by); put64(a->controls); put64(a->active);
+    if (a->live) put8(a->live);
+    if (a->current) put8(a->current);
+    if (a->popup) put8(a->popup);
+    if (a->description.len) put_str(a->description);
+    if (a->test_id.len) put_str(a->test_id);
 }
 void name(uint64_t id, const char *text) {
     BnAccess a;

@@ -151,16 +151,16 @@ static void change_one(void) {
         case 5: op(BN_OP_PASTE, id); break;
         case 6: op(BN_OP_TYPE_AT, id); for (int i = 0; i < 4; i++) putf(number()); break;
         case 0: op(BN_OP_FOCUS, id); break;
-        case 1: put8(BN_OP_BLUR); break;
+        case 1: command(BN_OP_BLUR); break;
         case 2: op(BN_OP_REVEAL, id); break;
         case 3: op(BN_OP_SCROLL_TO, id); putf(number()); putf(number()); put8(roll(2)); break;
         case 4: op(BN_OP_SELECT, id); put64(roll(9)); put64(one_in(4) ? UINT64_MAX : roll(9)); break;
         }
         break;
     default:
-        if (one_in(4)) { put8(BN_OP_TITLE); puts_(words()); }
-        else if (one_in(20)) { put8(BN_OP_RESIZE); putf(100 + roll(400)); putf(100 + roll(400)); }
-        else if (one_in(10)) { put8(BN_OP_COPY); puts_(words()); }
+        if (one_in(4)) { command(BN_OP_TITLE); puts_(words()); }
+        else if (one_in(20)) { command(BN_OP_RESIZE); putf(100 + roll(400)); putf(100 + roll(400)); }
+        else if (one_in(10)) { command(BN_OP_COPY); puts_(words()); }
     }
 }
 
@@ -265,8 +265,7 @@ static void cut_short(void) {
         seed(1000 + s);
         begin();
         for (int n = 0; n < 40; n++) change_one();
-        put8(BN_OP_END);
-        size_t len = made();
+        size_t len = (end(), made());
         for (size_t k = 0; k < len; k += 1 + roll(3)) { wrong += apply_part(k) != 0; cuts++; }
         wrong += !apply_part(len);
         drain(0);
@@ -379,7 +378,7 @@ static void texts(void) {
         double size[3], from = bn_now();
         restart_at(0);
         label(1, t, NULL);
-        bn_measure(BN_KIND_TEXT, made_bytes() + 13, made() - 13, -1, -1, 300, size, 3);
+        bn_measure(BN_KIND_TEXT, made_bytes() + 17, made() - 17, -1, -1, 300, size, 3);
         double measured = bn_now() - from;
         at_work("measured", (unsigned)i);
         begin();

@@ -25,7 +25,7 @@ static uint32_t told(void) {
  * undo what is done next. */
 static void calm(void) { said_for(400, 0); }
 
-static void order(uint8_t code) { calm(); begin(); put8(code); end(); }
+static void order(uint8_t code) { calm(); begin(); command(code); end(); }
 
 static BOOL same_place(RECT a, RECT b) { return EqualRect(&a, &b); }
 
@@ -34,10 +34,10 @@ static void by_the_app(void) {
     begin(); create(1, 0, 0, BN_KIND_VIEW, 0); end(); /* it shows once there is something in it */
     calm();
     said(ANY);
-    begin(); put8(BN_OP_TITLE); puts_("Gr\xc3\xb6\xc3\x9f" "e \xe2\x82\xac"); end();
+    begin(); command(BN_OP_TITLE); puts_("Gr\xc3\xb6\xc3\x9f" "e \xe2\x82\xac"); end();
     same("the app names the window", text_of_window(w), "Gr\xc3\xb6\xc3\x9f" "e \xe2\x82\xac");
     said(ANY);
-    begin(); put8(BN_OP_RESIZE); putf(400); putf(300); end();
+    begin(); command(BN_OP_RESIZE); putf(400); putf(300); end();
     const char *s = said(ONLY(BN_EV_ENV));
     check("and gives it a size", strncmp(s, "env window=400,300,", 19) == 0, "%s", s);
     RECT was, now;
@@ -50,7 +50,7 @@ static void by_the_app(void) {
     GetWindowRect(w, &now);
     check("and as it was before", !IsZoomed(w) && !(state & BN_ENV_MAXIMIZED) && same_place(was, now), "%u, at %ld %ld %ld %ld", state, now.left, now.top, now.right, now.bottom);
     calm();
-    begin(); put8(BN_OP_FULLSCREEN); put8(1); end();
+    begin(); command(BN_OP_FULLSCREEN); put8(1); end();
     state = told();
     GetWindowRect(w, &now);
     MONITORINFO m;
@@ -59,7 +59,7 @@ static void by_the_app(void) {
     GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &m);
     check("lets it fill the screen", state & BN_ENV_FULLSCREEN && same_place(now, m.rcMonitor), "%u, at %ld %ld %ld %ld", state, now.left, now.top, now.right, now.bottom);
     calm();
-    begin(); put8(BN_OP_FULLSCREEN); put8(0); end();
+    begin(); command(BN_OP_FULLSCREEN); put8(0); end();
     state = told();
     GetWindowRect(w, &now);
     check("and no longer", !(state & BN_ENV_FULLSCREEN) && same_place(was, now), "%u, at %ld %ld %ld %ld", state, now.left, now.top, now.right, now.bottom);
@@ -343,7 +343,7 @@ static void field_menu(void) {
     HMENU menu = (HMENU)SendMessageW(m, MN_GETHMENU, 0, 0);
     char state[80] = "";
     static const UINT ids[] = {WM_UNDO, WM_CUT, WM_COPY, WM_PASTE, WM_CLEAR, EM_SETSEL};
-    begin(); put8(BN_OP_COPY); puts_("new"); end();
+    begin(); command(BN_OP_COPY); puts_("new"); end();
     for (size_t i = 0; i < ARRAYSIZE(ids); i++) strcat(state, GetMenuState(menu, ids[i], MF_BYCOMMAND) & MF_GRAYED ? "-" : "+");
     check("with nothing selected there is nothing to cut or copy", strncmp(state, "---", 3) == 0 && state[4] == '-' && state[5] == '+', "%s", state);
     check("the app goes on while it is open", goes_on(), "it does not");
@@ -517,7 +517,7 @@ static const char *opened(int ms) {
     return text;
 }
 
-static void open_address(const char *url) { begin(); put8(BN_OP_OPEN_URL); puts_(url); end(); }
+static void open_address(const char *url) { begin(); command(BN_OP_OPEN_URL); puts_(url); end(); }
 
 static void addresses(void) {
     /* Wine knows no kinds of a single user. */

@@ -414,7 +414,7 @@ static void typing(void) {
 
 static void copy_text(const char *t) {
     begin();
-    put8(BN_OP_COPY); puts_(t);
+    command(BN_OP_COPY); puts_(t);
     end();
 }
 
@@ -533,6 +533,10 @@ static void refused(void) {
     begin(); op(BN_OP_MOVE, 1); put64(77); end();
     begin(); op(BN_OP_REMOVE, 77); op(BN_OP_FOCUS, 77); op(BN_OP_REVEAL, 77); wants(77, 0); ground(77, 0xff); end();
     check("changes to what is not there change nothing", strcmp(was, views()) == 0, "%s", views());
+    begin(); command(200); put32(7); puts_("news"); wants(1, BN_WANTS_PRESS); end();
+    check("an operation of a later core is passed over, and what follows is done", bn_find(1)->wants == BN_WANTS_PRESS, "%x", bn_find(1)->wants);
+    begin(); op(BN_OP_WANTS, 1); put32(BN_WANTS_HOVER); put32(9); ground(1, 0x123456ff); end();
+    check("so is what it adds to one", bn_find(1)->wants == BN_WANTS_HOVER && bn_find(1)->look.bg == 0x123456ff, "%x %08x", bn_find(1)->wants, bn_find(1)->look.bg);
     restart_at(0);
     put32(BN_WIRE_VERSION + 1);
     check("another version is refused", !end(), "it is not");
@@ -565,7 +569,7 @@ static void ends(void) {
         double size[3] = {-1, -1, -1};
         restart_at(0);
         label(1, "Some text", NULL);
-        bn_measure(BN_KIND_TEXT, made_bytes() + 13, made() - 13, -1, -1, 100, size, 3);
+        bn_measure(BN_KIND_TEXT, made_bytes() + 17, made() - 17, -1, -1, 100, size, 3);
         quiet &= size[0] > 10 && size[1] > 10;
         again &= bn_open((const uint8_t *)"Again", 5, 540, 640) != 0;
     }

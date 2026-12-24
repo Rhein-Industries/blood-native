@@ -149,13 +149,14 @@ static uint32_t page_apply(const BYTE *b, DWORD len) {
 
 void change(uint8_t op, uint64_t id, const void *rest, size_t n) {
     uint8_t b[256];
-    uint32_t version = BN_WIRE_VERSION;
+    uint32_t version = BN_WIRE_VERSION, len = (uint32_t)(8 + n);
     memcpy(b, &version, 4);
     b[4] = op;
-    memcpy(b + 5, &id, 8);
-    if (n) memcpy(b + 13, rest, n);
-    b[13 + n] = BN_OP_END;
-    if (!bn_apply(b, 14 + n)) printf("FAIL  a change was refused\n");
+    memcpy(b + 5, &len, 4);
+    memcpy(b + 9, &id, 8);
+    if (n) memcpy(b + 17, rest, n);
+    b[17 + n] = BN_OP_END;
+    if (!bn_apply(b, 18 + n)) printf("FAIL  a change was refused\n");
 }
 void focus(const char *path) { change(BN_OP_FOCUS, frame_at(path)->id, NULL, 0); }
 

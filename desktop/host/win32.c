@@ -853,63 +853,70 @@ void bn_fullscreen(BOOL on) {
     }
 }
 
+/* Carries out one operation, of which `in` has the bytes. */
+static void carry_out(uint8_t op, BnIn *in) {
+    BnView *v = NULL;
+    if ((op >= BN_OP_REMOVE && op <= BN_OP_EXTENT) || op == BN_OP_FOCUS || (op >= BN_OP_REVEAL && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT) v = bn_find(bn_u64(in));
+    switch (op) {
+    case BN_OP_CREATE: create(in); break;
+    case BN_OP_REMOVE: remove_view(v); bn_ask_paint(); break;
+    case BN_OP_MOVE: { uint64_t after = bn_u64(in); if (!in->bad) move_view(v, after); break; }
+    case BN_OP_FRAME: {
+        BnRect r; BnSides s;
+        r.x = bn_f32(in); r.y = bn_f32(in); r.w = bn_f32(in); r.h = bn_f32(in);
+        s.top = bn_f32(in); s.right = bn_f32(in); s.bottom = bn_f32(in); s.left = bn_f32(in);
+        if (v && !in->bad) bn_view_set_frame(v, r, s);
+        break;
+    }
+    case BN_OP_LOOK: {
+        BnLook l = bn_look(in);
+        if (v && !in->bad) bn_view_set_look(v, l); else bn_look_free(&l);
+        break;
+    }
+    case BN_OP_CONTENT: {
+        uint32_t n = bn_u32(in);
+        const uint8_t *p = n ? bn_take(in, n) : in->p;
+        if (v && !in->bad) bn_view_set_content(v, p, n);
+        break;
+    }
+    case BN_OP_WANTS: { uint32_t w = bn_u32(in); if (v && !in->bad) bn_set_wants(v, w); break; }
+    case BN_OP_ACCESS: { BnAccess a = bn_access(in); if (v && !in->bad) bn_access_set(v, a); break; }
+    case BN_OP_EXTENT: { float w = bn_f32(in), h = bn_f32(in); if (v && !in->bad) { v->extent_w = w; v->extent_h = h; bn_redraw(v); } break; }
+    case BN_OP_FOCUS: if (v && bn_can_focus(v)) { bn_reveal(v); bn_focus(v, BN_BY_APP); bn_focus_given = TRUE; } break;
+    case BN_OP_BLUR: bn_focus(NULL, BN_BY_APP); break;
+    case BN_OP_REVEAL: if (v) bn_reveal(v); break;
+    case BN_OP_SCROLL_TO: { float x = bn_f32(in), y = bn_f32(in); uint8_t smooth = bn_u8(in); if (v && !in->bad && v->kind == BN_KIND_SCROLL) bn_scroll_to(v, x, y, smooth ? 250 : 0); break; }
+    case BN_OP_SELECT: { uint64_t a = bn_u64(in), b = bn_u64(in); if (v && !in->bad && v->edit) bn_edit_select(v, (size_t)a, (size_t)b); break; }
+    case BN_OP_TITLE: { BnStr s = bn_str(in); if (in->bad) break; WCHAR *t = bn_wide(s.p, s.len); SetWindowTextW(bn_host.window, t); free(t); break; }
+    case BN_OP_COPY: { BnStr s = bn_str(in); if (in->bad) break; WCHAR *t = bn_wide(s.p, s.len); bn_copy(t, -1); free(t); break; }
+    case BN_OP_OPEN_URL: { BnStr s = bn_str(in); if (!in->bad) open_url(s); break; }
+    case BN_OP_RESIZE: { float w = bn_f32(in), h = bn_f32(in); if (!in->bad && w > 0 && h > 0) { if (IsZoomed(bn_host.window)) ShowWindow(bn_host.window, SW_RESTORE); size_window(bn_host.window, w, h); } break; }
+    case BN_OP_MINIMIZE: shown = TRUE; ShowWindow(bn_host.window, SW_MINIMIZE); break;
+    case BN_OP_MAXIMIZE:
+        if (!shown) grown = !grown;
+        else ShowWindow(bn_host.window, IsZoomed(bn_host.window) ? SW_RESTORE : SW_MAXIMIZE);
+        break;
+    case BN_OP_FULLSCREEN: { uint8_t on = bn_u8(in); if (!in->bad) bn_fullscreen(on != 0); break; }
+    case BN_OP_PASTE: if (v && !in->bad) bn_paste(v); break;
+    case BN_OP_TYPE_AT: {
+        BnRect r;
+        r.x = bn_f32(in); r.y = bn_f32(in); r.w = bn_f32(in); r.h = bn_f32(in);
+        if (v && !in->bad) bn_type_at(v, r);
+        break;
+    }
+    default: break; /* from a later version of the core */
+    }
+}
+
 static BOOL apply(const uint8_t *bytes, size_t len) {
     BnIn in = {bytes, bytes + len, 0};
     if (!bn_host.window || bn_u32(&in) != BN_WIRE_VERSION) return FALSE;
     while (!in.bad) {
-        uint8_t op = bn_u8(&in);
+        BnIn part;
+        uint8_t op = bn_next_op(&in, &part);
         if (op == BN_OP_END) return !in.bad;
-        BnView *v = NULL;
-        if ((op >= BN_OP_REMOVE && op <= BN_OP_EXTENT) || op == BN_OP_FOCUS || (op >= BN_OP_REVEAL && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT) v = bn_find(bn_u64(&in));
-        switch (op) {
-        case BN_OP_CREATE: create(&in); break;
-        case BN_OP_REMOVE: remove_view(v); bn_ask_paint(); break;
-        case BN_OP_MOVE: { uint64_t after = bn_u64(&in); if (!in.bad) move_view(v, after); break; }
-        case BN_OP_FRAME: {
-            BnRect r; BnSides s;
-            r.x = bn_f32(&in); r.y = bn_f32(&in); r.w = bn_f32(&in); r.h = bn_f32(&in);
-            s.top = bn_f32(&in); s.right = bn_f32(&in); s.bottom = bn_f32(&in); s.left = bn_f32(&in);
-            if (v && !in.bad) bn_view_set_frame(v, r, s);
-            break;
-        }
-        case BN_OP_LOOK: {
-            BnLook l = bn_look(&in);
-            if (v && !in.bad) bn_view_set_look(v, l); else bn_look_free(&l);
-            break;
-        }
-        case BN_OP_CONTENT: {
-            uint32_t n = bn_u32(&in);
-            const uint8_t *p = n ? bn_take(&in, n) : bytes;
-            if (v && !in.bad) bn_view_set_content(v, p, n);
-            break;
-        }
-        case BN_OP_WANTS: { uint32_t w = bn_u32(&in); if (v && !in.bad) bn_set_wants(v, w); break; }
-        case BN_OP_ACCESS: { BnAccess a = bn_access(&in); if (v && !in.bad) bn_access_set(v, a); break; }
-        case BN_OP_EXTENT: { float w = bn_f32(&in), h = bn_f32(&in); if (v && !in.bad) { v->extent_w = w; v->extent_h = h; bn_redraw(v); } break; }
-        case BN_OP_FOCUS: if (v && bn_can_focus(v)) { bn_reveal(v); bn_focus(v, BN_BY_APP); bn_focus_given = TRUE; } break;
-        case BN_OP_BLUR: bn_focus(NULL, BN_BY_APP); break;
-        case BN_OP_REVEAL: if (v) bn_reveal(v); break;
-        case BN_OP_SCROLL_TO: { float x = bn_f32(&in), y = bn_f32(&in); uint8_t smooth = bn_u8(&in); if (v && !in.bad && v->kind == BN_KIND_SCROLL) bn_scroll_to(v, x, y, smooth ? 250 : 0); break; }
-        case BN_OP_SELECT: { uint64_t a = bn_u64(&in), b = bn_u64(&in); if (v && !in.bad && v->edit) bn_edit_select(v, (size_t)a, (size_t)b); break; }
-        case BN_OP_TITLE: { BnStr s = bn_str(&in); if (in.bad) break; WCHAR *t = bn_wide(s.p, s.len); SetWindowTextW(bn_host.window, t); free(t); break; }
-        case BN_OP_COPY: { BnStr s = bn_str(&in); if (in.bad) break; WCHAR *t = bn_wide(s.p, s.len); bn_copy(t, -1); free(t); break; }
-        case BN_OP_OPEN_URL: { BnStr s = bn_str(&in); if (!in.bad) open_url(s); break; }
-        case BN_OP_RESIZE: { float w = bn_f32(&in), h = bn_f32(&in); if (!in.bad && w > 0 && h > 0) { if (IsZoomed(bn_host.window)) ShowWindow(bn_host.window, SW_RESTORE); size_window(bn_host.window, w, h); } break; }
-        case BN_OP_MINIMIZE: shown = TRUE; ShowWindow(bn_host.window, SW_MINIMIZE); break;
-        case BN_OP_MAXIMIZE:
-            if (!shown) grown = !grown;
-            else ShowWindow(bn_host.window, IsZoomed(bn_host.window) ? SW_RESTORE : SW_MAXIMIZE);
-            break;
-        case BN_OP_FULLSCREEN: { uint8_t on = bn_u8(&in); if (!in.bad) bn_fullscreen(on != 0); break; }
-        case BN_OP_PASTE: if (v && !in.bad) bn_paste(v); break;
-        case BN_OP_TYPE_AT: {
-            BnRect r;
-            r.x = bn_f32(&in); r.y = bn_f32(&in); r.w = bn_f32(&in); r.h = bn_f32(&in);
-            if (v && !in.bad) bn_type_at(v, r);
-            break;
-        }
-        default: in.bad = 1;
-        }
+        carry_out(op, &part);
+        in.bad |= part.bad;
     }
     return FALSE;
 }

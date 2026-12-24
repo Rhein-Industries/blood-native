@@ -34,6 +34,8 @@ void bn_view_free(BnView *v) {
     free(v->label);
     free(v->hint);
     free(v->value);
+    free(v->description);
+    free(v->test_id);
     uncover(v, window);
     free(v);
 }

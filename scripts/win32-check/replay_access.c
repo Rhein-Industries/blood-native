@@ -522,6 +522,47 @@ void said_links(void) {
     remove_all();
 }
 
+static const char *text_of(IRawElementProviderFragment *f, int id) {
+    static char out[200];
+    VARIANT v = asked(f, id);
+    char *s = V_VT(&v) == VT_BSTR ? bn_narrow(V_BSTR(&v), -1) : NULL;
+    snprintf(out, sizeof out, "%s", s ? s : "nothing");
+    free(s);
+    VariantClear(&v);
+    return out;
+}
+
+/* A card that is read as one, a frame that is only there for the looks, and what has no pattern. */
+static void said_whole(void) {
+    begin();
+    create(11, 0, 0, BN_KIND_VIEW, 0); create(12, 11, 0, BN_KIND_TEXT, 0); label(12, "Anna", NULL); create(13, 11, 12, BN_KIND_VIEW, 0); create(14, 13, 0, BN_KIND_TEXT, 0); label(14, "is here", NULL);
+    BnAccess a = of(BN_ROLE_LIST, ""); access_of(13, &a);
+    a = of(BN_ROLE_NONE, ""); a.one = 1; a.test_id.p = "card"; a.test_id.len = 4; a.description.p = "Since noon"; a.description.len = 10; access_of(11, &a);
+    create(21, 0, 11, BN_KIND_VIEW, 0); create(22, 21, 0, BN_KIND_TEXT, 0); label(22, "Inside", NULL);
+    a = of(BN_ROLE_GROUP, "Frame"); a.skipped = 1; access_of(21, &a);
+    create(31, 0, 21, BN_KIND_VIEW, 0); wants(31, BN_WANTS_PRESS);
+    a = of(BN_ROLE_BUTTON, "More"); a.popup = 1; a.current = 2; a.busy = 1; access_of(31, &a);
+    create(32, 0, 31, BN_KIND_TEXT, 0); label(32, "3 left", NULL);
+    a = of(BN_ROLE_NONE, ""); a.live = 2; access_of(32, &a);
+    create(33, 0, 32, BN_KIND_VIEW, 0); wants(33, BN_FOCUSABLE | BN_WANTS_KEYS);
+    a = of(BN_ROLE_SPIN_BUTTON, "Any"); a.ranged = 1; a.now = 5; a.min = 0; a.max = INFINITY; access_of(33, &a);
+    end();
+    said(0);
+    show_lines("what is read as one, what is left out itself, and what speaks up", ask_window(),
+        " group Anna is here:\n"
+        " text Inside:\n"
+        " button More: can be pressed\n"
+        " text 3 left: live 2\n"
+        " spinner Any: at 5 of 0 to 1.79769e+308\n");
+    same("a name for tests", text_of(numbered(11), UIA_AutomationIdPropertyId), "card");
+    same("more about it", text_of(numbered(11), 30159 /* UIA_FullDescriptionPropertyId */), "Since noon");
+    same("what a press opens, and which one is meant", text_of(numbered(31), UIA_AriaPropertiesPropertyId), "busy=true;current=page;haspopup=menu");
+    IRangeValueProvider *r = pattern(numbered(33), UIA_RangeValuePatternId);
+    r->lpVtbl->SetValue(r, 6);
+    same("a range without an end can be stepped through", said(MAIN), "key #33=ArrowUp|");
+    remove_all();
+}
+
 /* A slider that draws itself, a combobox whose list is somewhere else, a button that stays down. */
 void said_more(void) {
     begin();
@@ -592,4 +633,5 @@ void said_more(void) {
     check("without its list it has it itself", is_true(numbered(16), UIA_HasKeyboardFocusPropertyId), "it has not");
     same("nor does it name what is gone", first_of(numbered(16), UIA_ControllerForPropertyId), "nothing");
     remove_all();
+    said_whole();
 }

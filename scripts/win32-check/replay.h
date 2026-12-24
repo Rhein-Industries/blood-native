@@ -77,7 +77,8 @@ void create(uint64_t id, uint64_t parent, uint64_t after, uint32_t kind, uint32_
 void frame(uint64_t id, double x, double y, double w, double h);
 void ground(uint64_t id, uint32_t color);
 void wants(uint64_t id, uint32_t w);
-void op(uint32_t code, uint64_t id); /* one with nothing else */
+void command(uint32_t code); /* starts an operation, which goes on until the next one */
+void op(uint32_t code, uint64_t id); /* one that is about a view */
 void style(uint32_t color, double size);
 void label(uint64_t id, const char *text, const char *link); /* with a link, "Read " comes before it */
 void field(uint64_t id, BOOL many, const char *text);

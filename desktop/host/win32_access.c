@@ -6,6 +6,8 @@
  * are looked through. A control with a window of its own stays the element Windows makes of that
  * window; the view's provider adds its name and its place among the others. */
 #include "win32_access.h"
+#include <float.h>
+#include <math.h>
 #include <stddef.h>
 
 BnUia bn_uia;
@@ -15,7 +17,7 @@ BnUia bn_uia;
 enum {
     TYPE_BUTTON = 50000, TYPE_CHECKBOX = 50002, TYPE_COMBOBOX = 50003, TYPE_EDIT = 50004, TYPE_LINK = 50005,
     TYPE_IMAGE = 50006, TYPE_LIST_ITEM = 50007, TYPE_LIST = 50008, TYPE_MENU = 50009, TYPE_MENU_BAR = 50010,
-    TYPE_MENU_ITEM = 50011, TYPE_PROGRESS = 50012, TYPE_RADIO = 50013, TYPE_SLIDER = 50015, TYPE_SPINNER = 50016, TYPE_STATUS = 50017,
+    TYPE_MENU_ITEM = 50011, TYPE_PROGRESS = 50012, TYPE_RADIO = 50013, TYPE_SCROLL_BAR = 50014, TYPE_SLIDER = 50015, TYPE_SPINNER = 50016, TYPE_STATUS = 50017,
     TYPE_TABS = 50018, TYPE_TAB = 50019, TYPE_TEXT = 50020, TYPE_TOOLBAR = 50021, TYPE_TOOLTIP = 50022,
     TYPE_TREE = 50023, TYPE_TREE_ITEM = 50024, TYPE_GROUP = 50026, TYPE_GRID = 50028, TYPE_DATA = 50029,
     TYPE_DOCUMENT = 50030, TYPE_PANE = 50033, TYPE_HEADER = 50035, TYPE_TABLE = 50036, TYPE_SEPARATOR = 50038
@@ -32,7 +34,7 @@ enum {
     IS_OFFSCREEN = 30022, IS_ORIENTATION = 30023, IS_FRAMEWORK = 30024, IS_REQUIRED = 30025, IS_VALUE = 30045, IS_RANGE = 30047, IS_EXPANDED = 30070,
     IS_SELECTED = 30079, IS_TOGGLED = 30086, IS_WEB_STATES = 30102, IS_VALID = 30103, IS_CONTROLLER_FOR = 30104, IS_DESCRIBED_BY = 30105,
     IS_LIVE = 30135, IS_POSITION = 30152, IS_COUNT = 30153, IS_LEVEL = 30154, IS_LANDMARK = 30157,
-    IS_LANDMARK_NAME = 30158, IS_HEADING = 30173, IS_DIALOG = 30174
+    IS_LANDMARK_NAME = 30158, IS_DESCRIPTION = 30159, IS_HEADING = 30173, IS_DIALOG = 30174
 };
 enum {
     DID_FOCUS = 20005, DID_INVOKE = 20009, DID_SELECT = 20012, DID_SELECT_TEXT = 20014, DID_CHANGE_TEXT = 20015,
@@ -68,7 +70,7 @@ enum { CONTENT = 1 /* belongs to the name of a button around it */, FOLDS = 2 /*
 /* What was last told of an element, to find out what has changed. */
 typedef struct {
     const Part *part;
-    WCHAR *name, *help, *value;
+    WCHAR *name, *help, *value, *states;
     double range;
     int toggled, expanded, selected, enabled, valid, from, to, links;
 } Told;
@@ -110,6 +112,7 @@ static void forget_told(Told *t) {
     free(t->name);
     free(t->help);
     free(t->value);
+    free(t->states);
     memset(t, 0, sizeof *t);
 }
 
@@ -210,7 +213,10 @@ static const Part parts[] = {
     [BN_ROLE_SEARCH] = {TYPE_GROUP, LANDMARK_SEARCH, 0, NULL}, [BN_ROLE_FORM] = {TYPE_GROUP, LANDMARK_FORM, 0, L"form"},
     [BN_ROLE_DOCUMENT] = {TYPE_DOCUMENT, 0, 0, NULL}, [BN_ROLE_CODE] = {TYPE_TEXT, 0, CONTENT, L"code"},
     [BN_ROLE_FIGURE] = {TYPE_GROUP, 0, 0, L"figure"}, [BN_ROLE_METER] = {TYPE_PROGRESS, 0, 0, L"meter"},
-    [BN_ROLE_SPIN_BUTTON] = {TYPE_SPINNER, 0, 0, NULL}};
+    [BN_ROLE_SPIN_BUTTON] = {TYPE_SPINNER, 0, 0, NULL}, [BN_ROLE_IMAGE_BUTTON] = {TYPE_BUTTON, 0, FOLDS, NULL},
+    [BN_ROLE_KEYBOARD_KEY] = {TYPE_BUTTON, 0, FOLDS, L"key"}, [BN_ROLE_STATIC_TEXT] = {TYPE_TEXT, 0, FOLDS | CONTENT, NULL},
+    [BN_ROLE_SUMMARY] = {TYPE_GROUP, 0, 0, L"summary"}, [BN_ROLE_SCROLL_BAR] = {TYPE_SCROLL_BAR, 0, 0, NULL},
+    [BN_ROLE_TIMER] = {TYPE_TEXT, 0, FOLDS | CONTENT, L"timer"}, [BN_ROLE_ROW_GROUP] = {TYPE_GROUP, 0, 0, L"row group"}};
 static const Part text_part = {TYPE_TEXT, 0, CONTENT, NULL}, pane_part = {TYPE_PANE, 0, 0, NULL}, spinner_part = {TYPE_PROGRESS, 0, 0, L"busy indicator"};
 
 static BOOL some(const WCHAR *s) { return s && *s; }
@@ -222,14 +228,16 @@ static const Part *part_of(const BnView *v) {
     static const uint8_t controls[] = {[BN_BUTTON] = BN_ROLE_BUTTON, [BN_CHECKBOX] = BN_ROLE_CHECKBOX, [BN_SWITCH] = BN_ROLE_SWITCH, [BN_SLIDER] = BN_ROLE_SLIDER, [BN_PROGRESS] = BN_ROLE_PROGRESS};
     /* Of a window with something modal open, only that is there. */
     if (v->hidden || v->look.hidden || (v->parent == bn_host.stage && v->parent && !bn_is_reached(v))) return &hidden_part;
+    if (v->skipped) return NULL;
     if (v->control) return v->control->kind < ARRAYSIZE(controls) ? &parts[controls[v->control->kind]] : &spinner_part;
     if (v->edit) return v->role == BN_ROLE_COMBOBOX ? &parts[BN_ROLE_COMBOBOX] : v->role == BN_ROLE_SEARCH || bn_edit_search(v) ? &search_part : &parts[BN_ROLE_TEXT_FIELD];
     if (v->role && v->role < ARRAYSIZE(parts)) return &parts[v->role];
     if (v->kind == BN_KIND_TEXT) return &text_part;
     if (can_press(v)) return &parts[BN_ROLE_BUTTON];
+    if (v->one && !some(v->label)) return &parts[BN_ROLE_GROUP];
     if (some(v->label)) return &parts[v->kind == BN_KIND_IMAGE || v->kind == BN_KIND_CANVAS ? BN_ROLE_IMAGE : BN_ROLE_GROUP];
     if (v->kind == BN_KIND_SCROLL) return &pane_part;
-    return v->wants & BN_FOCUSABLE ? &parts[BN_ROLE_GROUP] : NULL;
+    return v->wants & BN_FOCUSABLE || v->live ? &parts[BN_ROLE_GROUP] : NULL;
 }
 
 /* The links in a text are elements in it. */
@@ -238,16 +246,17 @@ static int links_of(const BnView *v) {
     return p && p->type == TYPE_TEXT ? bn_para_links(v->para, -1, NULL, NULL) : 0;
 }
 
-/* Whether the name of an element is what is in it: 2 if it is one thing to press or to choose, 1 if
+/* Whether the name of an element is what is in it: 3 if the app wants it read as one, 2 if it is one thing to press or to choose, 1 if
  * texts with links in it are still elements of their own. */
 static int toggled(const BnView *v);
 static int selected(const BnView *v);
 static int folds(const BnView *v) {
     const Part *p = v ? part_of(v) : NULL;
+    if (p && v->one) return 3;
     if (!p || !(p->flags & FOLDS)) return 0;
     return v->control || can_press(v) || toggled(v) >= 0 || selected(v) >= 0 || p->type == TYPE_BUTTON || p->type == TYPE_LINK ? 2 : 1;
 }
-static BOOL folded(const BnView *v, const Part *p, int folding) { return p->flags & CONTENT && folding > (links_of(v) > 0); }
+static BOOL folded(const BnView *v, const Part *p, int folding) { return folding == 3 || (p->flags & CONTENT && folding > (links_of(v) > 0)); }
 
 /* The element a view belongs to: itself or the one it is folded into; NULL for the window. */
 static BnView *exposed(BnView *v, BOOL *hidden) {
@@ -327,13 +336,13 @@ static void say(Words *w, const WCHAR *s) {
     w->p[w->len] = 0;
 }
 
-static void say_content(BnView *v, Words *w) {
+static void say_content(BnView *v, Words *w, BOOL all) {
     for (v = v->first; v && w->len < LONGEST; v = v->next) {
         const Part *p = part_of(v);
-        if (p == &hidden_part || (p && !(p->flags & CONTENT))) continue;
+        if (p == &hidden_part || (p && !all && !(p->flags & CONTENT))) continue;
         if (some(v->label)) say(w, v->label);
         else if (v->para) say(w, bn_para_text(v->para));
-        else say_content(v, w);
+        else say_content(v, w, all);
     }
 }
 
@@ -342,7 +351,7 @@ static WCHAR *name_of(BnView *v) {
     const WCHAR *s = some(v->label) ? v->label : v->para ? bn_para_text(v->para) : v->edit ? bn_edit_hint(v) : v->control ? v->control->label : NULL;
     if (some(s)) return _wcsdup(s);
     Words w = {NULL, 0};
-    if (folds(v)) say_content(v, &w);
+    if (folds(v)) say_content(v, &w, v->one);
     return w.p;
 }
 
@@ -386,12 +395,31 @@ static BOOL range_of(const BnView *v, Range *r) {
     r->lo = c ? c->lo : v->min;
     r->hi = c ? c->hi : v->max;
     /* One that draws itself hears of it as a key. */
+    /* An end that is open is as far away as a number can be. */
+    if (isinf(r->lo)) r->lo = r->lo < 0 ? -DBL_MAX : DBL_MAX;
+    if (isinf(r->hi)) r->hi = r->hi < 0 ? -DBL_MAX : DBL_MAX;
     r->fixed = !enabled(v) || v->read_only || !bn_is_reached(v) || (!c && (v->role == BN_ROLE_PROGRESS || v->role == BN_ROLE_METER || !(v->wants & BN_WANTS_KEYS)));
     return TRUE;
 }
 static BOOL has_range(const BnView *v) { Range r; return range_of(v, &r); }
 
-static BOOL is_live(const BnView *v) { return v->role == BN_ROLE_STATUS || v->role == BN_ROLE_ALERT; }
+/* The part of a range that a step goes. */
+static double step_of(const Range *r, int parts) { return r->fixed ? 0 : r->lo <= -DBL_MAX || r->hi >= DBL_MAX ? 100.0 / parts : (r->hi - r->lo) / parts; }
+
+/* 1 if it is read when it changes, 2 if at once. */
+static int is_live(const BnView *v) { return v->live ? v->live : v->role == BN_ROLE_ALERT ? 2 : v->role == BN_ROLE_STATUS; }
+
+/* What there is no other word for in UI Automation, as browsers tell it. The caller frees it. */
+static WCHAR *states_of(const BnView *v) {
+    static const WCHAR *const marks[] = {NULL, L"true", L"page", L"step", L"location", L"date", L"time"}, *const opens[] = {NULL, L"menu", L"listbox", L"tree", L"grid", L"dialog"};
+    WCHAR *s = bn_alloc(100 * sizeof *s);
+    if (v->busy) wcscat(s, L"busy=true;");
+    if (v->current && v->current < ARRAYSIZE(marks)) { wcscat(s, L"current="); wcscat(s, marks[v->current]); wcscat(s, L";"); }
+    if (v->popup && v->popup < ARRAYSIZE(opens)) { wcscat(s, L"haspopup="); wcscat(s, opens[v->popup]); wcscat(s, L";"); }
+    if (v->read_only) wcscat(s, L"readonly=true;");
+    if (*s) s[wcslen(s) - 1] = 0;
+    return s;
+}
 static BOOL has_items(const BnView *v) { return v->role == BN_ROLE_LISTBOX || v->role == BN_ROLE_LIST || v->role == BN_ROLE_TAB_LIST || v->role == BN_ROLE_TREE || v->role == BN_ROLE_RADIO_GROUP; }
 static BOOL is_table(const BnView *v) { return v->role == BN_ROLE_TABLE || v->role == BN_ROLE_GRID; }
 static BOOL is_row(const BnView *v) { return v->role == BN_ROLE_ROW; }
@@ -574,7 +602,8 @@ static VARIANT property(BnView *v, PROPERTYID id) {
         BnView *more = !some(v->hint) && v->described_by ? bn_find(v->described_by) : NULL;
         return more ? words_of(name_of(more)) : words(v->hint);
     }
-    case IS_ID: _ui64tow(v->id, text, 10); return words(text);
+    case IS_ID: if (some(v->test_id)) return words(v->test_id); _ui64tow(v->id, text, 10); return words(text);
+    case IS_DESCRIPTION: return some(v->description) ? words(v->description) : nothing();
     case IS_ENABLED: return truth(enabled(v));
     case IS_FOCUSABLE: return truth(bn_can_focus(v) || focused_element() == v);
     case IS_FOCUSED: return truth(bn_host.has_keys && focused_element() == v);
@@ -582,7 +611,7 @@ static VARIANT property(BnView *v, PROPERTYID id) {
     case IS_CONTROL: case IS_CONTENT: return truth(TRUE);
     case IS_PASSWORD: return truth(v->edit && bn_edit_password(v));
     case IS_FRAMEWORK: return words(L"BloodNative");
-    case IS_LIVE: return is_live(v) ? number(v->role == BN_ROLE_ALERT ? 2 : 1) : nothing();
+    case IS_LIVE: return is_live(v) ? number(is_live(v)) : nothing();
     case IS_HEADING: return v->role == BN_ROLE_HEADING ? number(HEADING_1 + (int)min(max(v->level, 1), 9) - 1) : nothing();
     case IS_LEVEL: return v->role == BN_ROLE_TREE_ITEM && v->level ? number((int)v->level) : nothing();
     case IS_POSITION: case IS_COUNT: { int n = place_of(v, id == IS_COUNT); return n > 0 ? number(n) : nothing(); }
@@ -591,7 +620,7 @@ static VARIANT property(BnView *v, PROPERTYID id) {
     case IS_VALID: return truth(!v->invalid);
     case IS_DESCRIBED_BY: return element(v->described_by);
     case IS_CONTROLLER_FOR: return element(v->controls);
-    case IS_WEB_STATES: return words(v->busy ? (v->read_only ? L"busy=true;readonly=true" : L"busy=true") : v->read_only ? L"readonly=true" : NULL);
+    case IS_WEB_STATES: { WCHAR *s = states_of(v); if (*s) return words_of(s); free(s); return nothing(); }
     case IS_LANDMARK: return p->landmark ? number(p->landmark) : nothing();
     case IS_LANDMARK_NAME: return p->landmark ? words(p->name) : nothing();
     case IS_DIALOG: return truth(v->role == BN_ROLE_DIALOG || v->role == BN_ROLE_ALERT_DIALOG);
@@ -814,8 +843,8 @@ static HRESULT STDMETHODCALLTYPE range_set(IRangeValueProvider *i, double x) {
 static HRESULT STDMETHODCALLTYPE range_now(IRangeValueProvider *i, double *out) { RANGE; *out = r.now; return S_OK; }
 static HRESULT STDMETHODCALLTYPE range_hi(IRangeValueProvider *i, double *out) { RANGE; *out = r.hi; return S_OK; }
 static HRESULT STDMETHODCALLTYPE range_lo(IRangeValueProvider *i, double *out) { RANGE; *out = r.lo; return S_OK; }
-static HRESULT STDMETHODCALLTYPE range_page(IRangeValueProvider *i, double *out) { RANGE; *out = r.fixed ? 0 : (r.hi - r.lo) / 10; return S_OK; }
-static HRESULT STDMETHODCALLTYPE range_step(IRangeValueProvider *i, double *out) { RANGE; *out = r.fixed ? 0 : (r.hi - r.lo) / 100; return S_OK; }
+static HRESULT STDMETHODCALLTYPE range_page(IRangeValueProvider *i, double *out) { RANGE; *out = step_of(&r, 10); return S_OK; }
+static HRESULT STDMETHODCALLTYPE range_step(IRangeValueProvider *i, double *out) { RANGE; *out = step_of(&r, 100); return S_OK; }
 static HRESULT STDMETHODCALLTYPE range_fixed(IRangeValueProvider *i, BOOL *out) { RANGE; *out = r.fixed; return S_OK; }
 
 static HRESULT STDMETHODCALLTYPE value_set(IValueProvider *i, LPCWSTR text) {
@@ -1020,6 +1049,7 @@ static Told describe(BnView *v, const Part *part) {
     t.name = name_of(v);
     t.help = some(v->hint) ? _wcsdup(v->hint) : NULL;
     t.value = value_of(v);
+    t.states = states_of(v);
     Range r;
     t.range = range_of(v, &r) ? r.now : 0;
     t.toggled = toggled(v);
@@ -1052,6 +1082,7 @@ static BOOL compare(BnView *v, const Part *part) {
     p->told = now;
     if (primed && !fresh) {
         if (differs(was.name, now.name)) changed(p, IS_NAME, words(was.name), words(now.name));
+        if (differs(was.states, now.states)) changed(p, IS_WEB_STATES, words(was.states), words(now.states));
         if (differs(was.help, now.help)) changed(p, IS_HELP, words(was.help), words(now.help));
         if (differs(was.value, now.value)) {
             changed(p, IS_VALUE, words(was.value), words(now.value));
@@ -1133,9 +1164,16 @@ void bn_access_set(BnView *v, BnAccess a) {
     v->described_by = a.described_by;
     v->controls = a.controls;
     v->active_part = a.active;
+    v->skipped = a.skipped;
+    v->one = a.one;
+    v->live = a.live;
+    v->current = a.current;
+    v->popup = a.popup;
     set_words(&v->label, a.label);
     set_words(&v->hint, a.hint);
     set_words(&v->value, a.value);
+    set_words(&v->description, a.description);
+    set_words(&v->test_id, a.test_id);
 }
 
 LRESULT bn_access_object(HWND window, WPARAM w, LPARAM l) {

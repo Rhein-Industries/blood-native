@@ -809,4 +809,5 @@ void page_start(void) {
     ok = bn_open((const uint8_t *)"My App", 6, 300, 200);
     check("and can try again", ok != 0, "it cannot");
     bn_close();
+    first_orders();
 }

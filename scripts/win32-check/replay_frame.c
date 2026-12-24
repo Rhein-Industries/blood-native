@@ -182,3 +182,52 @@ void key_that_never_came_up(void) {
     same("a key whose end went elsewhere goes down and up as ever", said(ONLY(BN_EV_KEY)), "key #2=a|a; key #2=a|a up");
     remove_all();
 }
+
+/* What an app wants of its window before anybody has seen it, a window that hardly has any room, and one
+ * that goes away in the middle of something. */
+void first_orders(void) {
+    if (!bn_open((const uint8_t *)"First", 5, 300, 200)) { check("a window opens again", FALSE, "it does not"); return; }
+    HWND w = bn_host.window;
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); command(BN_OP_MAXIMIZE); command(BN_OP_FULLSCREEN); put8(1); end();
+    calm();
+    BOOL full = bn_is_fullscreen() && IsWindowVisible(w);
+    begin(); command(BN_OP_FULLSCREEN); put8(0); end();
+    calm();
+    check("a window can fill the screen from the start and be large after that", full && IsZoomed(w), "%d, %d", full, IsZoomed(w));
+    begin(); command(BN_OP_RESTORE); end();
+    calm();
+    check("and have its first size at last", !IsZoomed(w) && bn_host.width == 300 * (int)bn_host.dpi / 96 && bn_host.height == 200 * (int)bn_host.dpi / 96, "%d x %d", bn_host.width, bn_host.height);
+    bn_close();
+
+    bn_open((const uint8_t *)"First", 5, 300, 200);
+    w = bn_host.window;
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); command(BN_OP_FULLSCREEN); put8(1); command(BN_OP_MAXIMIZE); command(BN_OP_RESTORE); end();
+    calm();
+    check("orders that cancel each other leave it as it is", IsWindowVisible(w) && !IsZoomed(w) && !bn_is_fullscreen() && bn_host.width == 300 * (int)bn_host.dpi / 96, "%d wide", bn_host.width);
+    begin();
+    create(2, 1, 0, BN_KIND_TEXT, 0); label(2, "words", "https://example.org");
+    create(3, 1, 2, BN_KIND_INPUT, 0); field(3, TRUE, "a\nb");
+    create(4, 1, 3, BN_KIND_CONTROL, 0); control(4, BN_SLIDER, 0.5, "");
+    command(BN_OP_RESIZE); putf(1); putf(1);
+    end();
+    calm();
+    BnRect all = {0, 0, 0, 0};
+    all.w = (float)bn_host.width;
+    check("one with hardly any room does no harm", IsWindow(w) && all.w > 0, "%g", (double)all.w);
+    begin(); command(BN_OP_RESIZE); putf(300); putf(200); wants(1, BN_WINDOW_DRAG); end();
+    calm();
+    hand_to(100, 60);
+    send(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0);
+    send(MOUSEEVENTF_RIGHTUP, 0, 0, 0);
+    said(0);
+    BOOL open = FindWindowW(L"#32768", NULL) != NULL;
+    bn_close();
+    check("a window can go while its menu is open", open && !IsWindow(w), "%d", open);
+    BOOL again = bn_open((const uint8_t *)"First", 5, 300, 200) != 0;
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 300, 200); wants(1, BN_WANTS_PRESS); end();
+    calm();
+    SetForegroundWindow(bn_host.window);
+    click_at(100, 100);
+    same("and the next one works", again ? said(MAIN) : "none", "press #1=1");
+    bn_close();
+}

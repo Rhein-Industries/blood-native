@@ -1,5 +1,6 @@
-/* Posts: words for the app from code outside the window, see native/post.blood. Every platform uses
- * this file; it needs only bn_wake from the window's host. */
+/* Posts: words for the app from code outside the window, see native/post.blood. And steps of the app
+ * inside the loops of the system. Every platform uses this file; it needs only bn_wake and bn_next from
+ * the window's host. */
 #include "native_host.h"
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -46,3 +47,30 @@ void bn_read_post(uint8_t *out, size_t cap) {
     memcpy(out, p->bytes, cap < p->len ? cap : p->len);
     free(p);
 }
+
+/* ---- steps ---- */
+
+static uint32_t (*stepper)(void *); /* set while bn_wait waits */
+static void *stepped;
+static uint32_t stepping;
+
+size_t bn_wait(double ms, uint32_t (*step)(void *app), void *app) {
+    stepper = step;
+    stepped = app;
+    size_t n = bn_next(ms);
+    stepper = NULL;
+    return n;
+}
+
+void bn_step(void) {
+    if (!stepper || stepping) return;
+    stepping = 1;
+    /* An app that wants to end needs bn_wait to return. */
+    if (stepper(stepped)) {
+        stepper = NULL;
+        bn_wake();
+    }
+    stepping = 0;
+}
+
+uint32_t bn_stepping(void) { return stepping; }

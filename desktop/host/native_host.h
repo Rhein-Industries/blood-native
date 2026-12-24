@@ -1,6 +1,6 @@
 /* The interface between `native` and a platform host. `native/host.blood` declares the same
  * functions. A host creates and updates the platform's own views and queues what the user does; it
- * holds no app state. Every call happens on the main thread, except bn_wake.
+ * holds no app state. Every call happens on the main thread, except bn_wake and bn_post.
  *
  * Changes made through bn_apply must not come back as events, and neither must an event come from a
  * view that is gone, even if another has its number by now. A node the host does not know is
@@ -36,6 +36,20 @@ double bn_now(void);
 void bn_wake(void);
 
 /* The rest is in post.c, the same for every platform. */
+
+/* bn_next for the loop of an app. While it waits, the host may let the app go on with bn_step, which
+ * calls `step` with `app`. */
+size_t bn_wait(double ms, uint32_t (*step)(void *app), void *app);
+
+/* For a host, not for the app. Some systems keep bn_next for long: a loop of their own runs as long as
+ * the user sizes the window or has a menu open. From inside such a loop the host calls bn_step when a
+ * frame is due, when something was queued and after bn_wake; the app then takes what is queued and
+ * draws. Outside of bn_wait, and from inside itself, it does nothing.
+ *
+ * While bn_stepping, bn_next is called with 0 and must take only what is in the host's queue. The
+ * events of the system belong to the loop that runs. */
+void bn_step(void);
+uint32_t bn_stepping(void);
 
 /* Leaves `len` bytes for the app from the code named `of`, from any thread. The app hears of them in
  * the order they came, once it has drawn for the first time. */

@@ -52,7 +52,9 @@ static BOOL may_change(NSTextView *t, NSRange range, NSString *s, uint32_t most,
 /* A field is asked about every change to its text, whether or not AppKit's own fields answer. */
 @interface NSTextField (Asked)
 - (BOOL)textView:(NSTextView *)t shouldChangeTextInRange:(NSRange)r replacementString:(NSString *)s;
+- (void)textViewDidChangeSelection:(NSNotification *)note;
 @end
+static void selection_changed(BNView *v);
 
 #ifdef GNUSTEP
 /* It puts the editor into a gray view. */
@@ -67,6 +69,10 @@ static BOOL may_change(NSTextView *t, NSRange range, NSString *s, uint32_t most,
         BNView *v = bn_owner(self); \
         if ([self.superclass instancesRespondToSelector:_cmd] && ![super textView:t shouldChangeTextInRange:r replacementString:s]) return NO; \
         return !v || may_change(t, r, s, v->max_len, YES); \
+    } \
+    - (void)textViewDidChangeSelection:(NSNotification *)note { \
+        if ([self.superclass instancesRespondToSelector:_cmd]) [super textViewDidChangeSelection:note]; \
+        selection_changed(bn_owner(self)); \
     }
 
 @interface BNField : NSTextField
@@ -80,10 +86,7 @@ FIELD_BODY
 FIELD_BODY
 @end
 
-@interface BNArea : NSTextView {
-@public
-    NSTextStorage *storage; /* nobody else keeps it */
-}
+@interface BNArea : NSTextView
 @end
 @implementation BNArea
 @end
@@ -118,14 +121,21 @@ FIELD_BODY
 - (void)mouseUp:(NSEvent *)e { (void)e; }
 @end
 
+/* What turns by itself is kept by what turns it. */
+void bn_hold_still(BNView *v) {
+    if ([v->inner isKindOfClass:[NSProgressIndicator class]]) [(NSProgressIndicator *)v->inner stopAnimation:nil];
+}
+
 static void set_inner(BNView *v, NSView *inner) {
     BOOL was = v->silent;
     v->silent = YES;
     if (v->inner && bn_owner(v.window.firstResponder) == v) [v.window makeFirstResponder:nil];
+    bn_hold_still(v);
     [v->inner removeFromSuperview];
     v->silent = was;
     v->inner = inner;
     v->edit = nil;
+    v->told = 0;
     if (inner) [v addSubview:inner positioned:NSWindowBelow relativeTo:v.subviews.firstObject];
 }
 
@@ -136,9 +146,16 @@ static BNArea *area_of(BNView *v) { return [v->edit isKindOfClass:[BNArea class]
 /* What does the editing: the window's field editor while a field has the focus. */
 static NSTextView *editor_of(BNView *v) { return area_of(v) ?: (NSTextView *)field_of(v).currentEditor; }
 
+/* What an input method shows while it is at work does not belong to the text yet. */
 NSString *bn_field_text(BNView *v) {
     NSTextView *t = editor_of(v);
-    return (t ? [t.string copy] : field_of(v).stringValue) ?: @"";
+    if (!t) return field_of(v).stringValue ?: @"";
+    return t.hasMarkedText ? [t.string stringByReplacingCharactersInRange:t.markedRange withString:@""] : [t.string copy];
+}
+
+BOOL bn_shows_hint(BNView *v) {
+    NSTextView *t = editor_of(v);
+    return v->hint && !v->composing && !(t ? t.string.length : field_of(v).stringValue.length);
 }
 
 NSRange bn_field_caret(BNView *v) {
@@ -146,8 +163,14 @@ NSRange bn_field_caret(BNView *v) {
     return t ? t.selectedRange : v->caret;
 }
 
+/* A place in `s`, not between the two halves of a letter. */
+static NSUInteger place_in(NSUInteger at, NSString *s) {
+    if (at >= s.length) return s.length;
+    return at && ([s characterAtIndex:at] & 0xfc00) == 0xdc00 && ([s characterAtIndex:at - 1] & 0xfc00) == 0xd800 ? at - 1 : at;
+}
+
 static NSRange within(NSRange r, NSString *s) {
-    NSUInteger from = MIN(r.location, s.length), to = MIN(NSMaxRange(r), s.length);
+    NSUInteger from = place_in(r.location, s), to = place_in(NSMaxRange(r), s);
     return NSMakeRange(from, to - from);
 }
 
@@ -155,12 +178,49 @@ static NSTextAlignment alignment(uint8_t a) {
     return a == BN_ALIGN_CENTER ? NSTextAlignmentCenter : a == BN_ALIGN_END ? NSTextAlignmentRight : a == BN_ALIGN_JUSTIFY ? NSTextAlignmentJustified : NSTextAlignmentNatural;
 }
 
-static void text_changed(BNView *v) {
+/* Offsets are in bytes. */
+static void say_selection(BNView *v) {
+    if (!(v->wants & BN_WANTS_SELECT)) return;
+    NSString *s = bn_field_text(v);
+    NSRange r = within(bn_field_caret(v), s);
+    NSUInteger from = [[s substringToIndex:r.location] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    bn_say(v, (BnEvent){.kind = BN_EV_SELECT, .a = (double)from, .b = (double)(from + [[s substringWithRange:r] lengthOfBytesUsingEncoding:NSUTF8StringEncoding])});
+}
+
+static void selection_changed(BNView *v) {
+    if (!v || v->silent || bn_applying || !(v->wants & BN_WANTS_SELECT) || editor_of(v).hasMarkedText) return;
+    /* In the middle of a change: text_changed tells of both. */
+    if ([bn_field_text(v) isEqual:v->known]) say_selection(v);
+}
+
+/* What an input method ends with is not cut while it is at work. */
+static void keep_length(BNView *v, NSTextView *t) {
+    NSUInteger most = MAX(v->max_len, count_letters(v->known)), all = count_letters(t.string);
+    if (!v->max_len || all <= most) return;
+    NSString *s = t.string;
+    NSUInteger to = place_in(NSMaxRange(t.selectedRange), s), from = to;
+    while (from > 0 && all - count_letters([s substringWithRange:NSMakeRange(from, to - from)]) > most) from = [s rangeOfComposedCharacterSequenceAtIndex:from - 1].location;
+    v->silent = YES;
+    [t replaceCharactersInRange:NSMakeRange(from, to - from) withString:@""];
+    t.selectedRange = NSMakeRange(from, 0);
+    v->silent = NO;
+}
+
+/* Also when AppKit undoes something. An input method that is given up leaves the text as it was. */
+void bn_edited(BNView *v) {
     NSTextView *t = editor_of(v);
-    if (v->silent || (t && t.hasMarkedText)) return;
-    if (t) v->caret = t.selectedRange;
+    if (!v->edit || v->silent) return;
     if (v->hint) bn_view_change(v, YES);
-    bn_push((BnEvent){.kind = BN_EV_TEXT, .id = v->nid, .text = bn_field_text(v).UTF8String});
+    if (t.hasMarkedText) return;
+    if (t) keep_length(v, t);
+    if (t) v->caret = t.selectedRange;
+    NSString *s = bn_field_text(v);
+    if ([s isEqual:v->known]) return;
+    v->known = s;
+    /* What the app wanted before it hears of this is out of date. */
+    v->held = nil;
+    bn_say(v, (BnEvent){.kind = BN_EV_TEXT, .text = s.UTF8String});
+    say_selection(v);
 }
 
 /* What a plain field cannot say of itself: spacing and lines through the letters. */
@@ -192,13 +252,28 @@ static NSAttributedString *styled(BNView *v, NSTextField *f, NSString *s) {
     return [[NSAttributedString alloc] initWithString:s attributes:a];
 }
 
+static NSHashTable<BNView *> *waiting; /* fields with a text in `held` */
+
+/* The app's text, unless the user is ahead of it: then the app answers that next. While an input
+ * method is at work, a new text would end that. */
 static void put_text(BNView *v, NSString *s) {
     NSTextView *t = editor_of(v);
-    if (t.hasMarkedText || [bn_field_text(v) isEqualToString:s]) return;
+    if (bn_is_waiting(v, BN_EV_TEXT)) s = v->known;
+    v->held = nil;
+    if (v->composing || t.hasMarkedText) {
+        if (!waiting) waiting = [NSHashTable weakObjectsHashTable];
+        [waiting addObject:v];
+        v->held = s;
+        return;
+    }
+    v->known = s;
+    if ([bn_field_text(v) isEqualToString:s]) return;
     NSRange at = bn_field_caret(v);
     if (t) {
         t.string = s;
         t.selectedRange = within(NSMakeRange(NSMaxRange(at), 0), s);
+        /* What can be undone is about the text before. */
+        if (t.textStorage) [t.undoManager removeAllActionsWithTarget:t.textStorage];
         dress_editor(v);
     } else if (v->extras) {
         field_of(v).attributedStringValue = styled(v, field_of(v), s);
@@ -206,6 +281,23 @@ static void put_text(BNView *v, NSString *s) {
         field_of(v).stringValue = s;
     }
     v->caret = within(NSMakeRange(NSMaxRange(at), 0), s);
+}
+
+void bn_edits_settle(void) {
+    for (BNView *v in waiting.allObjects) {
+        if (v->composing || editor_of(v).hasMarkedText) continue;
+        [waiting removeObject:v];
+        if (!v->held) continue;
+        v->silent = YES;
+        put_text(v, v->held);
+        v->silent = NO;
+        if (v->hint) bn_view_change(v, YES);
+    }
+}
+
+void bn_compose(BNView *v, NSString *s) {
+    v->composing = s.length > 0;
+    if (v->hint) bn_view_change(v, YES);
 }
 
 /* Puts the caret back into a field whose editing ended because it was changed. */
@@ -222,11 +314,9 @@ static BOOL same(id a, id b) { return a == b || [a isEqual:b]; }
 static void set_line(BNView *v, const BnField *f) {
     BOOL secret = f->purpose == 1;
     NSTextField *t = field_of(v);
-    BOOL edits = t && t.currentEditor;
     NSRange at = bn_field_caret(v);
     if (!t || [t isKindOfClass:[NSSecureTextField class]] != secret) {
         /* Showing a password swaps the field under the user's hands. */
-        NSString *had = t ? bn_field_text(v) : @"";
         BOOL focused = v->focused;
         t = secret ? [BNSecret new] : [BNField new];
         t.bezeled = NO;
@@ -238,7 +328,6 @@ static void set_line(BNView *v, const BnField *f) {
         cell.scrollable = YES;
         cell.wraps = NO;
         cell.lineBreakMode = NSLineBreakByClipping;
-        t.stringValue = had;
         set_inner(v, t);
         v->focused = focused;
         v->edit = t;
@@ -272,25 +361,24 @@ static void set_line(BNView *v, const BnField *f) {
         if (!same(editor.textColor, ink)) editor.textColor = ink;
         editor.insertionPointColor = ink;
     }
-    NSString *text = bn_string(f->text);
-    put_text(v, text);
-    if (v->extras && !editor) t.attributedStringValue = styled(v, t, text);
+    put_text(v, bn_string(f->text));
+    if (v->extras && !editor) t.attributedStringValue = styled(v, t, bn_field_text(v));
     dress_editor(v);
-    if (edits && !t.currentEditor) edit_again(v, at);
 }
 
 static void set_area(BNView *v, const BnField *f) {
     BNArea *t = area_of(v);
     if (!t) {
-        NSTextStorage *store = [NSTextStorage new];
-        NSLayoutManager *m = [NSLayoutManager new];
-        NSTextContainer *c = [[NSTextContainer alloc] initWithSize:NSMakeSize(100, 1e7)];
-        c.lineFragmentPadding = 0;
-        c.widthTracksTextView = YES;
-        [store addLayoutManager:m];
-        [m addTextContainer:c];
-        t = [[BNArea alloc] initWithFrame:NSMakeRect(0, 0, 100, 10) textContainer:c];
-        t->storage = store;
+        /* It owns what it is made of. With the parts made here their text storage would own the view,
+         * and somebody would have to let go of that. The layout manager is the one that measures. */
+#ifndef GNUSTEP
+        if (@available(macOS 12.0, *)) t = [BNArea textViewUsingTextLayoutManager:NO];
+        t.frame = NSMakeRect(0, 0, 100, 10);
+#endif
+        if (!t) t = [[BNArea alloc] initWithFrame:NSMakeRect(0, 0, 100, 10)];
+        t.textContainer.size = NSMakeSize(100, 1e7);
+        t.textContainer.lineFragmentPadding = 0;
+        t.textContainer.widthTracksTextView = YES;
         t.minSize = NSMakeSize(0, 0);
         t.maxSize = NSMakeSize(1e7, 1e7);
         t.verticallyResizable = YES;
@@ -338,8 +426,6 @@ static void set_area(BNView *v, const BnField *f) {
         v->extras = a;
     }
     t.insertionPointColor = ink;
-    t.editable = !f->read_only;
-    t.selectable = YES;
     BOOL prose = f->purpose == 0;
     if (!prose) {
         t.automaticQuoteSubstitutionEnabled = NO;
@@ -355,9 +441,13 @@ static void set_area(BNView *v, const BnField *f) {
 
 void bn_set_field(BNView *v, BnIn *in) {
     BnField f = bn_field(in);
+    NSRange at = bn_field_caret(v);
+    BOOL edits = v->edit && bn_owner(bn_window.firstResponder) == v;
     v->max_len = f.max_len;
+    v->read_only = f.read_only != 0;
     v->silent = YES;
     if (f.multiline) set_area(v, &f); else { v->hint = nil; set_line(v, &f); }
+    if (edits && (bn_owner(bn_window.firstResponder) != v || !editor_of(v))) edit_again(v, at);
     v->silent = NO;
     bn_enable_inner(v, bn_enabled(v));
     bn_view_flush_access(v);
@@ -374,7 +464,7 @@ BOOL bn_type(BNView *v, NSString *s) {
     NSRange at = within(v->caret, old);
     field_of(v).stringValue = [old stringByReplacingCharactersInRange:at withString:part];
     v->caret = NSMakeRange(at.location + part.length, 0);
-    text_changed(v);
+    bn_edited(v);
     return YES;
 }
 
@@ -408,16 +498,13 @@ void bn_edit_begins(BNView *v, BOOL tabbed) {
 /* ---- controls ---- */
 
 @implementation BNView (Field)
-- (void)pressed:(id)sender { (void)sender; bn_push((BnEvent){.kind = BN_EV_PRESS, .id = nid, .a = 1}); }
-- (void)toggled:(id)sender {
-    if (!silent) bn_push((BnEvent){.kind = BN_EV_TOGGLE, .id = nid, .a = (control == BN_SWITCH ? ((NSSwitch *)sender).state : ((NSButton *)sender).state) != 0});
-}
-- (void)slid:(id)sender {
-    if (!silent) bn_push((BnEvent){.kind = BN_EV_NUMBER, .id = nid, .a = [sender doubleValue]});
-}
-- (void)controlTextDidChange:(NSNotification *)note { (void)note; dress_editor(self); text_changed(self); }
+- (void)pressed:(id)sender { (void)sender; bn_say(self, (BnEvent){.kind = BN_EV_PRESS, .a = 1}); }
+- (void)toggled:(id)sender { bn_say(self, (BnEvent){.kind = BN_EV_TOGGLE, .a = (control == BN_SWITCH ? ((NSSwitch *)sender).state : ((NSButton *)sender).state) != 0}); }
+- (void)slid:(id)sender { bn_say(self, (BnEvent){.kind = BN_EV_NUMBER, .a = [sender doubleValue]}); }
+- (void)controlTextDidChange:(NSNotification *)note { (void)note; dress_editor(self); bn_edited(self); }
 - (void)controlTextDidBeginEditing:(NSNotification *)note { (void)note; dress_editor(self); }
-- (void)textDidChange:(NSNotification *)note { (void)note; text_changed(self); }
+- (void)textDidChange:(NSNotification *)note { (void)note; bn_edited(self); }
+- (void)textViewDidChangeSelection:(NSNotification *)note { (void)note; selection_changed(self); }
 - (BOOL)textView:(NSTextView *)t shouldChangeTextInRange:(NSRange)r replacementString:(NSString *)s { return silent || may_change(t, r, s, max_len, NO); }
 
 /* AppKit turns keys into commands for the text. Some of them mean nothing in a line of text and go
@@ -425,19 +512,23 @@ void bn_edit_begins(BNView *v, BOOL tabbed) {
 - (BOOL)control:(NSControl *)c textView:(NSTextView *)t doCommandBySelector:(SEL)s {
     (void)c, (void)t;
     if (sel_isEqual(s, @selector(insertNewline:)) || sel_isEqual(s, @selector(insertNewlineIgnoringFieldEditor:)) || sel_isEqual(s, @selector(insertLineBreak:))) {
-        bn_push((BnEvent){.kind = BN_EV_SUBMIT, .id = nid});
+        bn_say(self, (BnEvent){.kind = BN_EV_SUBMIT});
         return YES;
     }
-    SEL keys[] = {@selector(insertTab:), @selector(insertBacktab:), @selector(cancelOperation:), @selector(complete:), @selector(moveUp:), @selector(moveDown:),
+    SEL keys[] = {@selector(insertTab:), @selector(insertBacktab:), @selector(selectNextKeyView:), @selector(selectPreviousKeyView:), @selector(cancelOperation:), @selector(complete:), @selector(moveUp:), @selector(moveDown:),
                   @selector(pageUp:), @selector(pageDown:), @selector(scrollPageUp:), @selector(scrollPageDown:), @selector(noop:)};
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
         if (sel_isEqual(s, keys[i])) return bn_command_key();
     }
     return NO;
 }
+/* Tab moves the focus here as well. Option and Tab, which is another command, types one. */
 - (BOOL)textView:(NSTextView *)t doCommandBySelector:(SEL)s {
     (void)t;
-    if (sel_isEqual(s, @selector(insertBacktab:)) || sel_isEqual(s, @selector(cancelOperation:)) || sel_isEqual(s, @selector(complete:)) || sel_isEqual(s, @selector(noop:))) return bn_command_key();
+    SEL keys[] = {@selector(insertTab:), @selector(insertBacktab:), @selector(selectNextKeyView:), @selector(selectPreviousKeyView:), @selector(cancelOperation:), @selector(complete:), @selector(noop:)};
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+        if (sel_isEqual(s, keys[i])) return bn_command_key();
+    }
     return NO;
 }
 /* The caret stays where it was when the focus comes back. */
@@ -525,25 +616,28 @@ void bn_set_control(BNView *v, BnIn *in) {
         bn_enable_inner(v, bn_enabled(v));
     }
     v->silent = YES;
+    /* If the user moved on, the app answers that next. */
+    BOOL ahead = bn_is_waiting(v, c.kind == BN_SLIDER ? BN_EV_NUMBER : BN_EV_TOGGLE);
     switch (c.kind) {
     case BN_BUTTON: ((NSButton *)v->inner).title = bn_string(c.label); break;
     case BN_CHECKBOX:
         ((NSButton *)v->inner).title = bn_string(c.label);
-        ((NSButton *)v->inner).state = c.value != 0 ? NSControlStateValueOn : NSControlStateValueOff;
+        if (!ahead) ((NSButton *)v->inner).state = c.value != 0 ? NSControlStateValueOn : NSControlStateValueOff;
         break;
-    case BN_SWITCH: ((NSSwitch *)v->inner).state = c.value != 0 ? NSControlStateValueOn : NSControlStateValueOff; break;
+    case BN_SWITCH: if (!ahead) ((NSSwitch *)v->inner).state = c.value != 0 ? NSControlStateValueOn : NSControlStateValueOff; break;
     case BN_SLIDER: {
         NSSlider *s = (NSSlider *)v->inner;
         s.minValue = c.lo;
         s.maxValue = MAX(c.hi, c.lo);
-        if (s.doubleValue != c.value) s.doubleValue = c.value;
+        if (!ahead && s.doubleValue != c.value) s.doubleValue = c.value;
         break;
     }
     case BN_PROGRESS: {
         NSProgressIndicator *p = (NSProgressIndicator *)v->inner;
         BOOL unknown = c.value < 0;
+        if (!unknown && p.isIndeterminate) [p stopAnimation:nil];
         if (p.isIndeterminate != unknown) p.indeterminate = unknown;
-        if (unknown) [p startAnimation:nil]; else { [p stopAnimation:nil]; p.doubleValue = MIN(c.value, 1); }
+        if (unknown) [p startAnimation:nil]; else p.doubleValue = MIN(c.value, 1);
         break;
     }
     default: break;
@@ -572,6 +666,10 @@ void bn_place_inner(BNView *v) {
         f = [v->inner frameForAlignmentRect:NSMakeRect(in.origin.x, in.origin.y + (in.size.height - h) / 2, in.size.width, h)];
     }
     if (!NSEqualRects(f, v->inner.frame)) v->inner.frame = f;
+    /* By itself the text only follows the differences, and what is rounded off adds up. */
+    BNArea *t = area_of(v);
+    CGFloat wide = t ? ((NSScrollView *)v->inner).contentSize.width : 0;
+    if (t && t.frame.size.width != wide) [t setFrameSize:NSMakeSize(wide, t.frame.size.height)];
 }
 
 void bn_enable_inner(BNView *v, BOOL on) {
@@ -580,11 +678,13 @@ void bn_enable_inner(BNView *v, BOOL on) {
         if (c.isEnabled != on) c.enabled = on;
     }
     BNArea *t = area_of(v);
-    if (t && !on) t.editable = NO;
+    if (t) { t.editable = on && !v->read_only; t.selectable = on; }
 }
 
-void bn_press_control(BNView *v) {
-    if ([v->inner isKindOfClass:[NSControl class]]) [(NSControl *)v->inner performClick:nil];
+BOOL bn_press_control(BNView *v) {
+    if (!v->inner || v->control > BN_SWITCH || !bn_enabled(v) || !bn_reached(v)) return NO;
+    [(NSControl *)v->inner performClick:nil];
+    return YES;
 }
 
 void bn_set_number(BNView *v, double value) {

@@ -6,7 +6,12 @@
 
 @implementation BNHolder
 - (instancetype)initWithFrame:(NSRect)f {
-    if ((self = [super initWithFrame:f])) self.wantsLayer = YES;
+    if ((self = [super initWithFrame:f])) {
+        self.wantsLayer = YES;
+#ifndef GNUSTEP
+        self.clipsToBounds = YES;
+#endif
+    }
     return self;
 }
 - (BOOL)isFlipped { return YES; }
@@ -21,7 +26,7 @@
 }
 @end
 
-static void draw_ink(BNView *v, CGContextRef c, BOOL up);
+static void draw_ink(BNView *v, CGContextRef c, NSRect part, BOOL up);
 
 @implementation BNPen
 - (void)drawLayer:(CALayer *)layer inContext:(CGContextRef)c {
@@ -36,10 +41,10 @@ static void draw_ink(BNView *v, CGContextRef c, BOOL up);
     }
     CGContextTranslateCTM(c, -at.x, -at.y);
 #ifdef GNUSTEP
-    draw_ink(v, c, up);
+    draw_ink(v, c, layer.frame, up);
 #else
     /* The system's own colors are those of the view's appearance. */
-    [v.effectiveAppearance performAsCurrentDrawingAppearance:^{ draw_ink(v, c, up); }];
+    [v.effectiveAppearance performAsCurrentDrawingAppearance:^{ draw_ink(v, c, layer.frame, up); }];
 #endif
 }
 - (id<CAAction>)actionForLayer:(CALayer *)layer forKey:(NSString *)key {
@@ -52,6 +57,9 @@ static void draw_ink(BNView *v, CGContextRef c, BOOL up);
 - (instancetype)initWithFrame:(NSRect)f {
     if ((self = [super initWithFrame:f])) {
         self.wantsLayer = YES;
+#ifndef GNUSTEP
+        self.clipsToBounds = NO; /* before macOS 14 it was YES at first */
+#endif
         bn_look_plain(&look);
         bn_look_plain(&from);
         paint = [[BNLook alloc] initOn:self.layer];
@@ -88,7 +96,7 @@ void bn_quietly(void (^change)(void)) {
 /* ---- the tree ---- */
 
 NSView *bn_nest(BNView *v) { return v->holder ? v->holder : v->wrap ? v->wrap : v; }
-BNView *bn_parent(BNView *v) { return v->parent_id ? bn_find(v->parent_id) : nil; }
+BNView *bn_parent(BNView *v) { return v->up; }
 
 NSArray<BNView *> *bn_children(BNView *v) {
     NSMutableArray *out = [NSMutableArray array];
@@ -196,7 +204,8 @@ void bn_view_set_look(BNView *v, BnLook look) {
     v->look = look;
     if (look.animated && look.ms > 0 && can_ease(v)) ease_from(v, at, box); else rest(v);
     bn_look_free(&old);
-    if (v.isHidden != (look.hidden != 0)) v.hidden = look.hidden;
+    BOOL hidden = look.hidden != 0;
+    if (v.isHidden != hidden) v.hidden = hidden;
     bn_view_change(v, YES);
 }
 
@@ -282,10 +291,65 @@ static void set_clip(BNView *v, const BnLook *l) {
 
 static BOOL has_ink(BNView *v) { return v->text || v->image || v->hint || (v->kind == BN_KIND_CANVAS && v->content.length); }
 
+/* A layer needs memory for all of its pixels. So only what can be seen is drawn, and a margin around
+ * it for scrolling: whole layers up to a size, and parts of larger ones. */
+enum { MARGIN = 1024, LARGE = 4096 };
+static NSMutableSet<BNView *> *inked; /* all views with an ink layer */
+enum { SAME, MOVED, SCROLLED };
+static int sight; /* what happened to the places of views since the last look */
+
+static NSRect in_sight(BNView *v) { return NSInsetRect(bn_in_sight(v), -MARGIN, -MARGIN); }
+
+/* What of `all`, where there is something to draw, is worth a layer. */
+static NSRect worth(BNView *v, NSRect all) {
+    NSRect near = NSIntersectionRect(all, in_sight(v));
+    if (NSIsEmptyRect(near)) return NSMakeRect(all.origin.x, all.origin.y, 0, 0);
+    if (all.size.width <= LARGE && all.size.height <= LARGE) return all;
+    /* In a view that is made tiny much is in sight, but nothing of it can be read. */
+    near.size.width = MIN(near.size.width, 4 * LARGE);
+    near.size.height = MIN(near.size.height, 4 * LARGE);
+    return NSIntegralRect(near);
+}
+
+static void set_ink(BNView *v, NSRect all, BOOL redraw) {
+    NSRect at = worth(v, all);
+    v->ink_all = all;
+    v->partly = !NSEqualRects(at, all);
+    if (!NSEqualSizes(at.size, v->ink.bounds.size) || (v->partly && !NSEqualRects(at, v->ink.frame))) redraw = YES;
+    v->ink.contentsScale = bn_scale();
+    v->ink.frame = at;
+    if (NSIsEmptyRect(at)) v->ink.contents = nil; else if (redraw) [v->ink setNeedsDisplay];
+}
+
+/* Draws what came near and drops what is far away by now. */
+static void look_around(void) {
+    int how = sight;
+    sight = SAME;
+    if (how == SAME) return;
+    for (BNView *v in inked) {
+        if (v->partly) {
+            NSRect need = NSIntersectionRect(v->ink_all, bn_in_sight(v));
+            if (!NSIsEmptyRect(need) && !NSContainsRect(v->ink.frame, need)) set_ink(v, v->ink_all, NO);
+        } else if (how == SCROLLED && !NSIntersectsRect(v->ink_all, NSInsetRect(in_sight(v), -MARGIN, -MARGIN))) {
+            set_ink(v, v->ink_all, NO);
+        }
+    }
+}
+
+void bn_look_again(BNView *scroll) {
+    if (scroll) {
+        NSPoint p = bn_scrolled(scroll);
+        if (fabs(p.x - scroll->looked.x) < MARGIN / 2 && fabs(p.y - scroll->looked.y) < MARGIN / 2) return;
+        scroll->looked = p;
+    }
+    sight = SCROLLED;
+}
+
 static void place_ink(BNView *v, const BnLook *l, BOOL redraw) {
     if (!has_ink(v)) {
         [v->ink removeFromSuperlayer];
         v->ink = nil;
+        [inked removeObject:v];
         return;
     }
     if (!v->ink) {
@@ -297,12 +361,16 @@ static void place_ink(BNView *v, const BnLook *l, BOOL redraw) {
         v->ink.anchorPoint = CGPointMake(0, 0);
         v->ink.delegate = pen;
         [v.layer addSublayer:v->ink];
+        if (!inked) inked = [NSMutableSet set];
+        [inked addObject:v];
         redraw = YES;
     }
     NSRect in = bn_inside(v), at = in;
     if (v->look.clip) {
         at = v.bounds;
-        bn_clip(v->ink, l, at.size.width, at.size.height, (BnSides){0});
+        /* The corners of a large view are not worth the size of its layer. */
+        if (at.size.width <= LARGE && at.size.height <= LARGE) bn_clip(v->ink, l, at.size.width, at.size.height, (BnSides){0});
+        else { v->ink.mask = nil; v->ink.cornerRadius = 0; }
     } else {
         v->ink.mask = nil;
         v->ink.masksToBounds = NO;
@@ -314,10 +382,7 @@ static void place_ink(BNView *v, const BnLook *l, BOOL redraw) {
             at = NSIntegralRect(NSInsetRect(at, -o, -o));
         }
     }
-    if (!NSEqualSizes(at.size, v->ink.bounds.size)) redraw = YES;
-    v->ink.contentsScale = bn_scale();
-    v->ink.frame = at;
-    if (redraw) [v->ink setNeedsDisplay];
+    set_ink(v, at, redraw);
 }
 
 static void place(BNView *v, BOOL redraw) {
@@ -329,13 +394,15 @@ static void place(BNView *v, BOOL redraw) {
     if (l.transformed && only_moves(&l.transform)) { f.origin.x += l.transform.x; f.origin.y += l.transform.y; }
     if (v != bn_stage) {
         if (!NSEqualSizes(f.size, v.frame.size)) redraw = YES;
-        if (!NSEqualRects(f, v.frame)) v.frame = f;
+        if (!NSEqualRects(f, v.frame)) { v.frame = f; if (sight == SAME) sight = MOVED; }
         [v->paint show:&l width:f.size.width height:f.size.height];
         if (v.alphaValue != l.opacity) v.alphaValue = l.opacity;
     }
     set_transform(v);
 #ifndef GNUSTEP
     if (l.blur > 0 || v.layer.filters.count) {
+        /* More than this leaves nothing to be seen, and costs a lot. */
+        l.blur = MIN(l.blur, 200);
         CIFilter *soft = l.blur > 0 ? [CIFilter filterWithName:@"CIGaussianBlur" withInputParameters:@{kCIInputRadiusKey: @(l.blur)}] : nil;
         if (soft) v.layerUsesCoreImageFilters = YES;
         v.layer.filters = soft ? @[soft] : @[];
@@ -356,8 +423,13 @@ void bn_view_change(BNView *v, BOOL redraw) {
     [changed addObject:v];
 }
 
+void bn_view_forget(BNView *v) {
+    [changed removeObject:v];
+    [inked removeObject:v];
+}
+
 void bn_view_flush(void) {
-    if (!changed.count) return;
+    if (!changed.count && sight == SAME) return;
     NSArray<BNView *> *now = changed.array.copy;
     [changed removeAllObjects];
     bn_quietly(^{
@@ -368,6 +440,7 @@ void bn_view_flush(void) {
             place(v, redraw);
             v->shown = YES;
         }
+        look_around();
     });
 }
 
@@ -375,7 +448,8 @@ void bn_view_flush(void) {
 
 void bn_view_set_content(BNView *v, NSData *bytes) {
     v->content = bytes;
-    BnIn in = {bytes.bytes, (const uint8_t *)bytes.bytes + bytes.length, 0};
+    const uint8_t *p = bytes.length ? bytes.bytes : (const uint8_t *)"";
+    BnIn in = {p, p + bytes.length, 0};
     switch (v->kind) {
     case BN_KIND_TEXT:
         v->text = [[BNText alloc] initWithText:&in];
@@ -435,7 +509,7 @@ static void draw_image(BNView *v, CGContextRef c, NSRect box) {
     CGContextRestoreGState(c);
 }
 
-static void draw_ink(BNView *v, CGContextRef c, BOOL up) {
+static void draw_ink(BNView *v, CGContextRef c, NSRect part, BOOL up) {
     NSRect in = bn_inside(v);
     if (v->image) draw_image(v, c, in);
     if (v->kind == BN_KIND_CANVAS && v->content && in.size.width > 0 && in.size.height > 0) {
@@ -446,9 +520,9 @@ static void draw_ink(BNView *v, CGContextRef c, BOOL up) {
         bn_canvas_paint(c, &d, NSColor.labelColor, up);
         CGContextRestoreGState(c);
     }
-    if (v->text) bn_with_appkit(c, ^{ [v->text drawAt:in.origin selected:v->selected]; });
-    if (v->hint && !bn_field_text(v).length) {
+    if (v->text) bn_with_appkit(c, ^{ [v->text drawAt:in.origin selected:v->selected in:part]; });
+    if (bn_shows_hint(v)) {
         [v->hint layOut:in.size.width slack:0.6];
-        bn_with_appkit(c, ^{ [v->hint drawAt:in.origin selected:NSMakeRange(0, 0)]; });
+        bn_with_appkit(c, ^{ [v->hint drawAt:in.origin selected:NSMakeRange(0, 0) in:part]; });
     }
 }

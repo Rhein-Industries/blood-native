@@ -6,6 +6,10 @@
 
 #import <AppKit/AppKit.h>
 
+/* GNUstep reads its settings for the mouse with the first click, and while it waits for them the
+ * release of the button gets ahead of the press. This reads them now. */
+void bn_gnustep_mouse(void);
+
 /* ---- Core Graphics ---- */
 
 typedef struct CGPath *CGPathRef, *CGMutablePathRef;
@@ -65,6 +69,9 @@ void CGPathAddArcToPoint(CGMutablePathRef p, const CGAffineTransform *m, CGFloat
 void CGPathAddRect(CGMutablePathRef p, const CGAffineTransform *m, CGRect r);
 void CGPathAddPath(CGMutablePathRef p, const CGAffineTransform *m, CGPathRef other);
 void CGPathCloseSubpath(CGMutablePathRef p);
+typedef enum { kCGPathElementMoveToPoint, kCGPathElementAddLineToPoint, kCGPathElementAddQuadCurveToPoint, kCGPathElementAddCurveToPoint, kCGPathElementCloseSubpath } CGPathElementType;
+typedef struct { CGPathElementType type; CGPoint *points; } CGPathElement;
+void CGPathApply(CGPathRef p, void *info, void (*use)(void *info, const CGPathElement *e));
 
 CGColorRef CGColorCreateSRGB(CGFloat r, CGFloat g, CGFloat b, CGFloat a);
 void CGColorRelease(CGColorRef c);
@@ -97,10 +104,16 @@ void CGContextReplacePathWithStrokedPath(CGContextRef c);
 void CGContextClip(CGContextRef c);
 void CGContextEOClip(CGContextRef c);
 void CGContextClipToRect(CGContextRef c, CGRect r);
+CGRect CGContextGetClipBoundingBox(CGContextRef c);
+/* Only for what is asked for here: 8 bits a part, blue first, dimmed by the alpha. */
+enum { kCGImageAlphaPremultipliedFirst = 2, kCGBitmapByteOrder32Little = 2 << 12 };
+CGContextRef CGBitmapContextCreate(void *data, size_t w, size_t h, size_t bits, size_t row, CGColorSpaceRef s, uint32_t info);
+void CGContextRelease(CGContextRef c);
 void CGContextFillRect(CGContextRef c, CGRect r);
 void CGContextClearRect(CGContextRef c, CGRect r);
 void CGContextSetFillColorWithColor(CGContextRef c, CGColorRef color);
 void CGContextSetStrokeColorWithColor(CGContextRef c, CGColorRef color);
+void CGContextSetShouldAntialias(CGContextRef c, bool on);
 void CGContextSetLineWidth(CGContextRef c, CGFloat w);
 void CGContextSetLineCap(CGContextRef c, CGLineCap cap);
 void CGContextSetLineJoin(CGContextRef c, CGLineJoin join);
@@ -149,6 +162,7 @@ CATransform3D CATransform3DMakeAffineTransform(CGAffineTransform t);
 @property (nonatomic) CGColorRef backgroundColor, borderColor, shadowColor;
 @property (nonatomic) CGPathRef shadowPath;
 @property (nonatomic, copy) NSArray *filters;
+@property (nonatomic, strong) id contents; /* always nil: layers are drawn anew every time */
 @property (nonatomic, strong) CALayer *mask;
 @property (nonatomic, weak) id<CALayerDelegate> delegate;
 @property (nonatomic, copy, readonly) NSArray<CALayer *> *sublayers;
@@ -218,10 +232,15 @@ void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *name, NSD
 @interface NSView (BnGNUstep)
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)s;
 - (NSArray *)accessibilityChildren;
+- (BOOL)isAccessibilityElement;
 - (void)viewWillDraw;
 - (void)viewDidChangeBackingProperties;
 - (NSRect)alignmentRectForFrame:(NSRect)f;
 - (NSRect)frameForAlignmentRect:(NSRect)f;
+@end
+
+@interface NSWindow (BnGNUstep)
+- (NSPoint)convertPointFromScreen:(NSPoint)p;
 @end
 
 @interface NSTextView (BnGNUstep)

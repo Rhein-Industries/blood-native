@@ -5,7 +5,7 @@
 #import "appkit_host.h"
 #include <math.h>
 
-static NSString *const LINE_HEIGHT = @"BNLineHeight", *const BACK = @"BNBackground";
+static NSString *const LINE_HEIGHT = @"BNLineHeight", *const BACK = @"BNBackground", *const LINK = @"BNLink";
 
 /* ---- fonts ---- */
 
@@ -41,14 +41,18 @@ static NSFont *family(NSString *name, CGFloat size, NSFontWeight weight) {
     return [f.familyName caseInsensitiveCompare:name] == NSOrderedSame ? f : nil;
 }
 
+static NSCache<NSString *, NSFont *> *known;
+
+void bn_forget_fonts(void) { [known removeAllObjects]; }
+
 NSFont *bn_font(BnTextStyle t) {
-    static NSCache<NSString *, NSFont *> *known;
     if (!known) known = [NSCache new];
     NSString *names = bn_string(t.family);
     NSString *key = [NSString stringWithFormat:@"%g %u %u %@", t.size, t.weight, t.italic, names];
     NSFont *f = [known objectForKey:key];
     if (f) return f;
-    CGFloat size = t.size > 0 ? t.size : NSFont.systemFontSize;
+    /* As the GTK host, no larger than 10000 points; no font can be opened at nearly nothing. */
+    CGFloat size = t.size > 0 ? MAX(0.1, MIN(t.size, 10000)) : NSFont.systemFontSize;
     NSFontWeight weight = weight_of(t.weight ? t.weight : 400);
     for (NSString *part in [names componentsSeparatedByString:@","]) {
         NSString *name = [part stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" \t'\""]];
@@ -121,7 +125,9 @@ typedef struct {
     double _line_height;
     Line *_lines;
     NSUInteger _count;
-    double _overhang;
+    double _overhang, _width, _slack;
+    BOOL _laid_out, _para_rtl;
+    NSRange _para; /* the paragraph that was looked at last */
 }
 
 - (instancetype)initWithAttributed:(NSAttributedString *)s style:(BnTextStyle)t {
@@ -156,18 +162,26 @@ static NSParagraphStyle *paragraph(uint8_t align) {
     NSMutableAttributedString *all = [NSMutableAttributedString new];
     NSMutableString *given = [NSMutableString string];
     BnTextStyle first = {0};
-    BOOL inside = NO;
+    BOOL inside = NO, found = NO;
     for (uint32_t i = 0; i < t.spans && !in->bad; i++) {
         BnSpan s = bn_span(in);
         NSString *text = bn_string(s.text);
         if (i == 0) first = s.style;
+        NSDictionary *a = attributes(s.style);
+        if (s.link.len) {
+            NSMutableDictionary *b = [a mutableCopy];
+            b[LINK] = bn_string(s.link);
+            a = b;
+            found = YES;
+        }
         [given appendString:text];
-        [all appendAttributedString:[[NSAttributedString alloc] initWithString:bn_cased(text, s.style.text_case, &inside) attributes:attributes(s.style)]];
+        [all appendAttributedString:[[NSAttributedString alloc] initWithString:bn_cased(text, s.style.text_case, &inside) attributes:a]];
     }
     [all addAttribute:NSParagraphStyleAttributeName value:paragraph(t.align) range:NSMakeRange(0, all.length)];
     if ((self = [self initWithAttributed:all style:first])) {
         head = t;
         plain = given;
+        has_links = found;
     }
     return self;
 }
@@ -225,6 +239,11 @@ static NSParagraphStyle *paragraph(uint8_t align) {
 }
 
 - (void)layOut:(double)width slack:(double)slack {
+    if (_laid_out && width == _width && slack == _slack) return;
+    _laid_out = YES;
+    _width = width;
+    _slack = slack;
+    _para = NSMakeRange(0, 0);
     BOOL breaks = head.wrap && width >= 0;
     double room = width >= 0 && width < 1e7 && (head.wrap || head.lines == 1) ? width : -1;
     if (width >= 0) width += slack;
@@ -256,13 +275,15 @@ static NSParagraphStyle *paragraph(uint8_t align) {
 - (BOOL)rightToLeft:(NSUInteger)at {
     NSString *s = _store.string;
     if (at >= s.length) return NO;
-    NSRange p = [s paragraphRangeForRange:NSMakeRange(at, 0)];
-    for (NSUInteger i = p.location; i < NSMaxRange(p); i++) {
+    if (NSLocationInRange(at, _para)) return _para_rtl;
+    _para = [s paragraphRangeForRange:NSMakeRange(at, 0)];
+    _para_rtl = NO;
+    for (NSUInteger i = _para.location; i < NSMaxRange(_para); i++) {
         unichar c = [s characterAtIndex:i];
-        if ((c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfeff)) return YES;
-        if ([NSCharacterSet.letterCharacterSet characterIsMember:c]) return NO;
+        if ((c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfeff)) { _para_rtl = YES; break; }
+        if ([NSCharacterSet.letterCharacterSet characterIsMember:c]) break;
     }
-    return NO;
+    return _para_rtl;
 }
 
 /* A line without a line height of its own is as high as TextKit has it, which is what a text view
@@ -333,9 +354,20 @@ static NSParagraphStyle *paragraph(uint8_t align) {
     return NSMakeRect(l->x + b.origin.x - l->from_x, l->y, b.size.width, l->h);
 }
 
-- (void)drawAt:(NSPoint)p selected:(NSRange)range {
-    for (NSUInteger i = 0; i < _count; i++) {
+/* The line at the height `y`, the first or the last beyond the ends. */
+- (NSUInteger)lineAt:(double)y {
+    NSUInteger lo = 0, hi = _count ? _count - 1 : 0;
+    while (lo < hi) {
+        NSUInteger mid = (lo + hi + 1) / 2;
+        if (y >= _lines[mid].y) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+}
+
+- (void)drawAt:(NSPoint)p selected:(NSRange)range in:(NSRect)part {
+    for (NSUInteger i = [self lineAt:NSMinY(part) - p.y - _overhang]; i < _count; i++) {
         const Line *l = &_lines[i];
+        if (p.y + l->y - _overhang > NSMaxY(part)) break;
         if (!l->glyphs.length) continue;
         [_store enumerateAttribute:BACK inRange:l->chars options:0 usingBlock:^(NSNumber *back, NSRange r, BOOL *stop) {
             (void)stop;
@@ -357,8 +389,7 @@ static NSParagraphStyle *paragraph(uint8_t align) {
 - (NSUInteger)indexAt:(NSPoint)p {
     if (!_store.length || !_count) return 0;
     if (p.y < 0) return 0;
-    NSUInteger i = 0;
-    while (i + 1 < _count && p.y >= _lines[i + 1].y) i++;
+    NSUInteger i = [self lineAt:p.y];
     const Line *l = &_lines[i];
     if (p.y > l->y + l->h) return _store.length;
     if (!l->glyphs.length) return l->chars.location;
@@ -371,6 +402,24 @@ static NSParagraphStyle *paragraph(uint8_t align) {
     NSUInteger end = NSMaxRange(l->chars);
     if (at >= end && end > l->chars.location && i + 1 < _count) at = end - 1;
     return at;
+}
+
+- (NSString *)linkAt:(NSPoint)p {
+    if (!has_links || !_count) return nil;
+    const Line *l = &_lines[[self lineAt:p.y]];
+    __block NSString *found = nil;
+    [_store enumerateAttribute:LINK inRange:l->chars options:0 usingBlock:^(NSString *link, NSRange r, BOOL *stop) {
+        if (link && NSPointInRect(p, [self part:l of:r])) { found = link; *stop = YES; }
+    }];
+    return found;
+}
+
+- (void)eachLink:(void (^)(NSString *link, NSString *words))use {
+    if (!has_links) return;
+    [_all enumerateAttribute:LINK inRange:NSMakeRange(0, _all.length) options:0 usingBlock:^(NSString *link, NSRange r, BOOL *stop) {
+        (void)stop;
+        if (link) use(link, [self->_all.string substringWithRange:r]);
+    }];
 }
 
 - (NSRange)wordAt:(NSUInteger)i clicks:(NSInteger)clicks {

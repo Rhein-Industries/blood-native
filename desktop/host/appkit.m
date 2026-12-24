@@ -13,12 +13,13 @@
 #error "compile the AppKit host with -fobjc-arc"
 #endif
 
-/* In later versions of bn_wire.h; the core ignores what it does not know. */
-enum { ENV_APPLE = 64, OS_MACOS = 1, EV_LOCALE = 24 };
-
 NSWindow *bn_window;
 BNView *bn_stage;
+BOOL bn_applying;
 static NSMutableDictionary<NSNumber *, BNView *> *views;
+static uint64_t births;
+static BOOL shown;      /* the window is on screen */
+static double fonts;    /* how often the system's fonts changed */
 
 BNView *bn_find(uint64_t id) { return views[@(id)]; }
 
@@ -53,6 +54,7 @@ BOOL bn_may_move(void) {
     BnEvent ev; /* its text is in `text` */
     NSData *text;
     double time;
+    uint64_t born; /* of the view that it is about, or 0 */
 }
 @end
 @implementation BNQueued
@@ -67,7 +69,12 @@ static atomic_int woken;
 static BOOL replaces(const BnEvent *a, const BnEvent *b) {
     if (a->kind != b->kind || a->id != b->id) return NO;
     if (a->kind == BN_EV_POINTER) return a->code == b->code && (a->code & 0xff) != 0 && (a->code & 0xff) != 2 && (a->code & 0xff) != 3;
-    return a->kind == BN_EV_SCROLL || a->kind == BN_EV_ENV || a->kind == BN_EV_FRAME || a->kind == BN_EV_TEXT || a->kind == BN_EV_NUMBER;
+    return a->kind == BN_EV_SCROLL || a->kind == BN_EV_ENV || a->kind == BN_EV_FRAME || a->kind == BN_EV_TEXT || a->kind == BN_EV_NUMBER || a->kind == BN_EV_SELECT;
+}
+
+/* What only the user can bring about. AppKit reports some changes of the app the same way. */
+static BOOL is_users(uint8_t kind) {
+    return kind == BN_EV_TEXT || kind == BN_EV_SELECT || kind == BN_EV_NUMBER || kind == BN_EV_TOGGLE || kind == BN_EV_PRESS || kind == BN_EV_SUBMIT;
 }
 
 /* AppKit only returns from waiting for an event with an event. */
@@ -78,9 +85,12 @@ static void interrupt(void) {
 }
 
 void bn_push(BnEvent ev) {
+    if (!bn_window || (bn_applying && is_users(ev.kind))) return;
     if (!events) events = [NSMutableArray array];
+    BNView *v = ev.id ? bn_find(ev.id) : nil;
+    uint64_t born = v ? v->born : 0;
     BNQueued *q = events.lastObject;
-    if (!q || !replaces(&q->ev, &ev)) {
+    if (!q || q->born != born || !replaces(&q->ev, &ev)) {
         q = [BNQueued new];
         [events addObject:q];
     }
@@ -88,36 +98,58 @@ void bn_push(BnEvent ev) {
     q->ev.text = NULL;
     q->text = ev.text ? [NSData dataWithBytes:ev.text length:strlen(ev.text)] : nil;
     q->time = bn_now();
+    q->born = born;
     interrupt();
+}
+
+void bn_say(BNView *v, BnEvent ev) {
+    if (!v || v->silent || bn_find(v->nid) != v) return;
+    ev.id = v->nid;
+    bn_push(ev);
+}
+
+BOOL bn_is_waiting(BNView *v, uint8_t kind) {
+    for (BNQueued *q in events) if (q->ev.kind == kind && q->born == v->born) return YES;
+    return NO;
 }
 
 static void put(const void *p, size_t n) { [current appendBytes:p length:n]; }
 
+/* Moves the next event to `current`. One from a view that is gone is passed over, also if another
+ * view has its id by now. */
 static BOOL take(void) {
     if (!current) current = [NSMutableData data];
     current.length = 0;
-    BNQueued *q = events.firstObject;
-    if (!q) return NO;
-    const BnEvent *e = &q->ev;
-    uint32_t len = (uint32_t)q->text.length;
-    put(&e->kind, 1); put(&e->id, 8); put(&q->time, 8);
-    put(&e->a, 8); put(&e->b, 8); put(&e->c, 8); put(&e->d, 8);
-    put(&e->mods, 4); put(&e->code, 4); put(&len, 4);
-    if (len) put(q->text.bytes, len);
-    [events removeObjectAtIndex:0];
-    return YES;
+    while (events.count) {
+        BNQueued *q = events.firstObject;
+        [events removeObjectAtIndex:0];
+        const BnEvent *e = &q->ev;
+        BNView *v = q->born ? bn_find(e->id) : nil;
+        if (q->born && (!v || v->born != q->born)) continue;
+        uint32_t len = (uint32_t)q->text.length;
+        put(&e->kind, 1); put(&e->id, 8); put(&q->time, 8);
+        put(&e->a, 8); put(&e->b, 8); put(&e->c, 8); put(&e->d, 8);
+        put(&e->mods, 4); put(&e->code, 4); put(&len, 4);
+        if (len) put(q->text.bytes, len);
+        return YES;
+    }
+    return NO;
 }
 
 static void handle(NSEvent *e) {
-    /* AppKit keeps the release of a key to itself while Command is held. */
-    if (e.type == NSEventTypeKeyUp && e.modifierFlags & NSEventModifierFlagCommand) [bn_window sendEvent:e];
-    else [NSApp sendEvent:e];
-    [NSApp updateWindows];
+    /* What goes wrong with one event ends that event and not the app, as in AppKit's own loop. */
+    @try {
+        /* AppKit keeps the release of a key to itself while Command is held. */
+        if (e.type == NSEventTypeKeyUp && e.modifierFlags & NSEventModifierFlagCommand) [bn_window sendEvent:e];
+        else [NSApp sendEvent:e];
+        [NSApp updateWindows];
+    } @catch (NSException *x) { [NSApp reportException:x]; }
     bn_focus_changed();
 }
 
 /* Brings views up to date that changed while an event was handled. */
 static void tidy(void) {
+    bn_edits_settle();
     bn_view_flush();
     bn_settle();
     bn_view_flush();
@@ -125,19 +157,19 @@ static void tidy(void) {
 
 size_t bn_next(double ms) {
     @autoreleasepool {
-        NSDate *until = ms < 0 ? NSDate.distantFuture : ms == 0 ? NSDate.distantPast : [NSDate dateWithTimeIntervalSinceNow:ms / 1000];
+        NSDate *until = ms < 0 ? NSDate.distantFuture : ms > 0 ? [NSDate dateWithTimeIntervalSinceNow:MIN(ms, 1e12) / 1000] : NSDate.distantPast;
+        BOOL late = !bn_window;
         for (;;) {
             @autoreleasepool {
-                tidy();
-                if (events.count || atomic_exchange(&woken, 0)) break;
+                if (bn_window) tidy();
+                if (take()) return current.length;
+                if (late || atomic_exchange(&woken, 0)) return 0;
                 waiting = YES;
                 NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
                 waiting = NO;
-                if (!e) break;
-                handle(e);
+                if (e) handle(e); else late = YES;
             }
         }
-        return take() ? current.length : 0;
     }
 }
 
@@ -234,16 +266,16 @@ void bn_push_env(void) {
     static BnEvent last;
     if (!bn_stage) { last.kind = 0; return; }
     NSSize s = bn_stage.bounds.size;
-    uint32_t flags = ENV_APPLE;
-    if (prefers_dark()) flags |= 1;
-    if (!bn_may_move()) flags |= 2;
+    uint32_t flags = BN_ENV_APPLE | BN_ENV_CORE_KEYS;
+    if (prefers_dark()) flags |= BN_ENV_DARK;
+    if (!bn_may_move()) flags |= BN_ENV_LESS_MOTION;
 #ifndef GNUSTEP
-    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast) flags |= 4;
+    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast) flags |= BN_ENV_CONTRAST;
 #endif
-    if (NSApp.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft) flags |= 8;
-    if (bn_window.isKeyWindow) flags |= 16;
-    BnEvent now = {.kind = BN_EV_ENV, .a = s.width, .b = s.height, .c = bn_scale(), .mods = flags, .code = OS_MACOS};
-    if (now.kind == last.kind && now.a == last.a && now.b == last.b && now.c == last.c && now.mods == last.mods) return;
+    if (NSApp.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft) flags |= BN_ENV_RTL;
+    if (bn_window.isKeyWindow) flags |= BN_ENV_ACTIVE;
+    BnEvent now = {.kind = BN_EV_ENV, .a = s.width, .b = s.height, .c = bn_scale(), .d = fonts, .mods = flags, .code = BN_OS_MACOS};
+    if (now.kind == last.kind && now.a == last.a && now.b == last.b && now.c == last.c && now.d == last.d && now.mods == last.mods) return;
     last = now;
     bn_push(now);
 }
@@ -265,14 +297,22 @@ void bn_surroundings_changed(void) {
     return NSTerminateCancel;
 }
 - (void)displayOptionsChanged:(NSNotification *)n { (void)n; bn_surroundings_changed(); }
+/* AppKit's text views do not say so when they undo something. */
+- (void)undone:(NSNotification *)n {
+    (void)n;
+    BNView *v = bn_owner(bn_window.firstResponder);
+    if (v && v->edit) bn_edited(v);
+}
+- (void)fontsChanged:(NSNotification *)n {
+    (void)n;
+    fonts++;
+    bn_forget_fonts();
+    for (BNView *v in views.allValues) if (v->text) bn_view_set_content(v, v->content);
+    bn_push_env();
+}
 #ifdef GNUSTEP
 - (void)application:(NSApplication *)a openFiles:(NSArray *)files { (void)a, (void)files; /* the program's own arguments */ }
 #else
-/* Links and documents that the user opens with this app. */
-- (void)application:(NSApplication *)a openURLs:(NSArray<NSURL *> *)urls {
-    (void)a;
-    for (NSURL *u in urls) bn_push((BnEvent){.kind = BN_EV_OPEN_URL, .text = u.absoluteString.UTF8String});
-}
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)a { (void)a; return YES; }
 #endif
 @end
@@ -316,7 +356,16 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     @autoreleasepool {
         static BNApp *app;
         if (bn_window) return 0;
+#ifdef GNUSTEP
+        @try { [NSApplication sharedApplication]; } @catch (NSException *e) { return 0; }
+        bn_gnustep_mouse();
+#else
+        /* Without a window server, as when one is logged in from elsewhere, AppKit would end the process. */
+        CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+        if (!session) return 0;
+        CFRelease(session);
         [NSApplication sharedApplication];
+#endif
         if (NSScreen.screens.count == 0) return 0;
         bn_now();
         NSString *name = bn_string((BnStr){(const char *)title, (uint32_t)title_len});
@@ -326,15 +375,16 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
             [NSUserDefaults.standardUserDefaults registerDefaults:@{@"NSTreatUnknownArgumentsAsOpen": @"NO"}];
             NSApp.delegate = app;
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+            for (NSString *name in @[NSUndoManagerDidUndoChangeNotification, NSUndoManagerDidRedoChangeNotification]) [NSNotificationCenter.defaultCenter addObserver:app selector:@selector(undone:) name:name object:nil];
 #ifndef GNUSTEP
             [NSWorkspace.sharedWorkspace.notificationCenter addObserver:app selector:@selector(displayOptionsChanged:) name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+            [NSNotificationCenter.defaultCenter addObserver:app selector:@selector(fontsChanged:) name:NSFontSetChangedNotification object:nil];
 #endif
             make_menu(name);
             [NSApp finishLaunching];
         }
-        NSString *language = NSLocale.preferredLanguages.firstObject;
-        if (language) bn_push((BnEvent){.kind = EV_LOCALE, .text = language.UTF8String});
         views = [NSMutableDictionary dictionary];
+        shown = NO;
         beat = [BNClock new];
         NSRect r = NSMakeRect(0, 0, MAX(width, 1), MAX(height, 1));
         BNWindow *w = [[BNWindow alloc] initWithContentRect:r styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
@@ -356,8 +406,8 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
 #endif
         [w center];
         [w makeFirstResponder:nil];
-        [NSApp activateIgnoringOtherApps:YES];
-        [w makeKeyAndOrderFront:nil];
+        NSString *language = NSLocale.preferredLanguages.firstObject;
+        if (language) bn_push((BnEvent){.kind = BN_EV_LOCALE, .text = language.UTF8String});
         bn_push_env();
         return 1;
     }
@@ -386,13 +436,18 @@ void bn_close(void) {
         /* Lets AppKit take the window off the screen. */
         NSEvent *e;
         while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES])) [NSApp sendEvent:e];
-        [events removeAllObjects];
     }
 }
 
 /* ---- changes ---- */
 
-static NSView *nest_of(BNView *v) { return v->parent_id ? bn_nest(bn_find(v->parent_id)) : bn_stage; }
+/* Deeper trees than this are refused: AppKit draws them by recursion. */
+enum { MOST_DEEP = 1000 };
+
+static NSView *nest_of(BNView *v) { return v->up ? bn_nest(v->up) : bn_stage; }
+
+/* Whether the view with the id `after` lies in `nest`, or none is meant. */
+static BOOL is_in(uint64_t after, NSView *nest) { return !after || bn_find(after).superview == nest; }
 
 static void insert(BNView *v, uint64_t after) {
     BNView *s = after ? bn_find(after) : nil;
@@ -407,9 +462,8 @@ static NSComparisonResult by_place(NSView *a, NSView *b, void *places) {
 /* A view that is taken out and put back loses the focus inside it, and what is being typed there:
  * such a view stays while the others are sorted around it. */
 static void move_view(BNView *v, uint64_t after) {
-    BNView *f = bn_owner(bn_window.firstResponder);
-    while (f && f != v) f = bn_parent(f);
-    if (!f) { insert(v, after); return; }
+    if (after == v->nid || !is_in(after, nest_of(v))) return;
+    if (!bn_has_focus(v)) { insert(v, after); return; }
     NSMutableArray<NSView *> *order = [nest_of(v).subviews mutableCopy];
     [order removeObject:v];
     NSUInteger i = after ? [order indexOfObject:bn_find(after)] : NSNotFound;
@@ -424,10 +478,16 @@ static void create(BnIn *in) {
     uint8_t kind = bn_u8(in);
     uint32_t layer = bn_u32(in);
     uint8_t role = bn_u8(in);
-    if (in->bad || (parent && !bn_find(parent)) || bn_find(id)) return;
+    BNView *p = parent ? bn_find(parent) : bn_stage;
+    if (in->bad || !id || kind > BN_KIND_CONTROL || !p || p->depth >= MOST_DEEP || bn_find(id)) return;
+    /* A field or a control is AppKit's and takes no others inside. */
+    if ((p->kind != BN_KIND_VIEW && p->kind != BN_KIND_SCROLL) || !is_in(after, parent ? bn_nest(p) : bn_stage)) return;
     BNView *v = [[BNView alloc] initWithFrame:NSZeroRect];
     v->nid = id;
+    v->born = ++births;
+    v->depth = p->depth + 1;
     v->parent_id = parent;
+    if (parent) v->up = p;
     v->kind = kind;
     v->layer_no = layer;
     v->access.role = role;
@@ -442,19 +502,16 @@ static void forget(BNView *v) {
     bn_forget(v);
     v->focused = NO;
     v->silent = YES;
+    v->up = nil;
+    bn_view_forget(v);
+    bn_hold_still(v);
     [moving removeObject:v];
     [views removeObjectForKey:@(v->nid)];
 }
 
 static void remove_view(BNView *v) {
     if (!v) return;
-    BNView *f = bn_owner(bn_window.firstResponder);
-    for (BNView *at = f; at; at = bn_parent(at)) {
-        if (at != v) continue;
-        f->silent = YES;
-        [bn_window makeFirstResponder:nil];
-        break;
-    }
+    bn_drop_focus(v);
     forget(v);
     [v removeFromSuperview];
 }
@@ -468,16 +525,31 @@ static void enable_all(BNView *v, BOOL on) {
 static void set_wants(BNView *v, uint32_t wants) {
     uint32_t was = v->wants;
     v->wants = wants;
-    if (!((was ^ wants) & BN_DISABLED)) return;
-    enable_all(v, bn_enabled(v));
-    BNView *f = bn_owner(bn_window.firstResponder);
-    if (f && !bn_enabled(f)) [bn_window makeFirstResponder:nil];
+    if ((was ^ wants) & BN_DISABLED) enable_all(v, bn_enabled(v));
+    bn_unwanted(v);
 }
 
-static void copy_text(NSString *s) {
-    NSPasteboard *b = NSPasteboard.generalPasteboard;
-    [b declareTypes:@[NSPasteboardTypeString] owner:nil];
-    [b setString:s forType:NSPasteboardTypeString];
+static void open_url(NSString *s) {
+    /* A path is meant as the file there. */
+    NSURL *u = s.isAbsolutePath ? [NSURL fileURLWithPath:s] : [NSURL URLWithString:s];
+    if (u.scheme.length) [NSWorkspace.sharedWorkspace openURL:u];
+}
+
+static void set_box(BNView *v, BnIn *in) {
+    BnRect r;
+    BnSides s;
+    r.x = bn_f32(in); r.y = bn_f32(in); r.w = bn_f32(in); r.h = bn_f32(in);
+    s.top = bn_f32(in); s.right = bn_f32(in); s.bottom = bn_f32(in); s.left = bn_f32(in);
+    if (v && !in->bad) bn_view_set_box(v, r, s);
+}
+
+/* The clipboard belongs to another process, and AppKit throws when that one does not answer. */
+void bn_copy(NSString *s) {
+    @try {
+        NSPasteboard *b = NSPasteboard.generalPasteboard;
+        [b declareTypes:@[NSPasteboardTypeString] owner:nil];
+        [b setString:s forType:NSPasteboardTypeString];
+    } @catch (NSException *e) { NSLog(@"Nothing was copied: %@", e.reason); }
 }
 
 static BOOL apply(BnIn *in) {
@@ -487,47 +559,41 @@ static BOOL apply(BnIn *in) {
         /* Commands act on the views as the changes before them left them. */
         if (op == BN_OP_END || op >= BN_OP_FOCUS) bn_view_flush();
         if (op == BN_OP_END) return !in->bad;
+        /* Every operation up to the choice of a text names its node first. */
+        BNView *v = op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT ? bn_find(bn_u64(in)) : nil;
         switch (op) {
         case BN_OP_CREATE: create(in); break;
-        case BN_OP_REMOVE: remove_view(bn_find(bn_u64(in))); break;
-        case BN_OP_MOVE: { BNView *v = bn_find(bn_u64(in)); uint64_t after = bn_u64(in); if (v) move_view(v, after); break; }
-        case BN_OP_FRAME: {
-            BNView *v = bn_find(bn_u64(in));
-            BnRect r; BnSides s;
-            r.x = bn_f32(in); r.y = bn_f32(in); r.w = bn_f32(in); r.h = bn_f32(in);
-            s.top = bn_f32(in); s.right = bn_f32(in); s.bottom = bn_f32(in); s.left = bn_f32(in);
-            if (v) bn_view_set_box(v, r, s);
-            break;
-        }
-        case BN_OP_LOOK: { BNView *v = bn_find(bn_u64(in)); BnLook l = bn_look(in); if (v) bn_view_set_look(v, l); else bn_look_free(&l); break; }
+        case BN_OP_REMOVE: remove_view(v); break;
+        case BN_OP_MOVE: { uint64_t after = bn_u64(in); if (v && !in->bad) move_view(v, after); break; }
+        case BN_OP_FRAME: set_box(v, in); break;
+        case BN_OP_LOOK: { BnLook l = bn_look(in); if (v && !in->bad) bn_view_set_look(v, l); else bn_look_free(&l); break; }
         case BN_OP_CONTENT: {
-            BNView *v = bn_find(bn_u64(in));
             uint32_t n = bn_u32(in);
             const uint8_t *p = n ? bn_take(in, n) : NULL;
             if (v && !in->bad) bn_view_set_content(v, [NSData dataWithBytes:p length:n]);
             break;
         }
-        case BN_OP_WANTS: { BNView *v = bn_find(bn_u64(in)); uint32_t w = bn_u32(in); if (v) set_wants(v, w); break; }
-        case BN_OP_ACCESS: { BNView *v = bn_find(bn_u64(in)); BnAccess a = bn_access(in); if (v) bn_view_set_access(v, a); break; }
+        case BN_OP_WANTS: { uint32_t w = bn_u32(in); if (v && !in->bad) set_wants(v, w); break; }
+        case BN_OP_ACCESS: { BnAccess a = bn_access(in); if (v && !in->bad) bn_view_set_access(v, a); break; }
         case BN_OP_EXTENT: {
-            BNView *v = bn_find(bn_u64(in));
             float w = bn_f32(in), h = bn_f32(in);
-            if (v && v->holder) { v->extent_w = w; v->extent_h = h; bn_view_change(v, NO); }
+            if (v && v->holder && !in->bad) { v->extent_w = w; v->extent_h = h; bn_view_change(v, NO); }
             break;
         }
-        case BN_OP_FOCUS: bn_focus(bn_find(bn_u64(in))); break;
+        case BN_OP_FOCUS: bn_apply_focus(v); break;
         case BN_OP_BLUR: [bn_window makeFirstResponder:nil]; break;
-        case BN_OP_REVEAL: bn_reveal(bn_find(bn_u64(in))); break;
-        case BN_OP_SCROLL_TO: { BNView *v = bn_find(bn_u64(in)); float x = bn_f32(in), y = bn_f32(in); bn_scroll_to(v, x, y, bn_u8(in)); break; }
-        case BN_OP_SELECT: { BNView *v = bn_find(bn_u64(in)); uint64_t a = bn_u64(in), b = bn_u64(in); bn_select(v, a, b); break; }
-        case BN_OP_TITLE: bn_window.title = bn_string(bn_str(in)); break;
-        case BN_OP_COPY: copy_text(bn_string(bn_str(in))); break;
-        case BN_OP_OPEN_URL: { NSURL *u = [NSURL URLWithString:bn_string(bn_str(in))]; if (u) [NSWorkspace.sharedWorkspace openURL:u]; break; }
-        case BN_OP_RESIZE: { float w = bn_f32(in), h = bn_f32(in); if (w > 0 && h > 0) [bn_window setContentSize:NSMakeSize(w, h)]; break; }
+        case BN_OP_REVEAL: bn_reveal(v); break;
+        case BN_OP_SCROLL_TO: { float x = bn_f32(in), y = bn_f32(in); BOOL smooth = bn_u8(in) != 0; if (!in->bad) bn_scroll_to(v, x, y, smooth); break; }
+        case BN_OP_SELECT: { uint64_t a = bn_u64(in), b = bn_u64(in); if (!in->bad) bn_select(v, a, b); break; }
+        case BN_OP_TITLE: { BnStr t = bn_str(in); if (!in->bad) bn_window.title = bn_string(t); break; }
+        case BN_OP_COPY: { BnStr t = bn_str(in); if (!in->bad) bn_copy(bn_string(t)); break; }
+        case BN_OP_OPEN_URL: { BnStr t = bn_str(in); if (!in->bad) open_url(bn_string(t)); break; }
+        case BN_OP_RESIZE: { float w = bn_f32(in), h = bn_f32(in); if (!in->bad && w >= 1 && h >= 1) [bn_window setContentSize:NSMakeSize(MIN(w, 30000), MIN(h, 30000))]; break; }
         case BN_OP_MINIMIZE: [bn_window miniaturize:nil]; break;
-        case BN_OP_MAXIMIZE: if (!bn_window.isZoomed) [bn_window zoom:nil]; break;
+        case BN_OP_MAXIMIZE: [bn_window zoom:nil]; break; /* also back */
         case BN_OP_FULLSCREEN: {
             BOOL on = bn_u8(in) != 0;
+            if (in->bad) break;
 #ifndef GNUSTEP
             if (on != ((bn_window.styleMask & NSWindowStyleMaskFullScreen) != 0)) [bn_window toggleFullScreen:nil];
 #else
@@ -546,8 +612,21 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     @autoreleasepool {
         __block BnIn in = {bytes, bytes + len, 0};
         __block BOOL whole = NO;
+        uint64_t since = births;
+        bn_applying = YES;
         bn_quietly(^{ whole = apply(&in); });
-        bn_read_out();
+        /* The window comes with its first content. */
+        if (whole && !shown) {
+            shown = YES;
+            NSResponder *focus = bn_window.firstResponder;
+            [NSApp activateIgnoringOtherApps:YES];
+            [bn_window makeKeyAndOrderFront:nil];
+            /* AppKit gives the focus to the first field by itself. */
+            if (bn_window.firstResponder != focus && bn_owner(bn_window.firstResponder) != bn_owner(focus)) [bn_window makeFirstResponder:focus == bn_window ? nil : focus];
+        }
+        bn_applying = NO;
+        bn_focus_changed();
+        bn_read_out(since);
         bn_hover_again();
         return whole;
     }
@@ -559,12 +638,14 @@ uint32_t bn_probe(uint32_t what, uint64_t id, double a, double b, const uint8_t 
     @autoreleasepool {
         BNView *v = bn_find(id);
         NSString *t = len ? bn_string((BnStr){(const char *)text, (uint32_t)len}) : @"";
-        if (what == BN_EV_KEY) { bn_send_key(t, (uint32_t)a, YES, NO); return 1; }
-        if (!v || !bn_enabled(v)) return 0;
+        if (!bn_window) return 0;
+        if (what == BN_EV_KEY) { bn_type_key(t, (uint32_t)a); return 1; }
+        if (!v || !bn_enabled(v) || !bn_reached(v)) return 0;
         BOOL done = YES;
-        if (what == BN_EV_PRESS && v->kind == BN_KIND_CONTROL) bn_press_control(v);
-        else if (what == BN_EV_PRESS && v->wants & BN_WANTS_PRESS) bn_push((BnEvent){.kind = BN_EV_PRESS, .id = id, .a = 1});
+        if (what == BN_EV_PRESS) done = v->kind == BN_KIND_CONTROL ? bn_press_control(v) : bn_press(v);
+        else if (what == BN_EV_LINK) done = bn_press_link(v, t);
         else if (what == BN_EV_TEXT && v->edit) done = bn_type(v, t);
+        else if (what == BN_PROBE_COMPOSE && v->edit) bn_compose(v, t);
         else if (what == BN_EV_NUMBER && [v->inner isKindOfClass:[NSSlider class]]) bn_set_number(v, a);
         else if (what == BN_EV_FOCUS) done = bn_focus(v);
         else if (what == BN_EV_SCROLL && v->holder) bn_scroll_to(v, a, b, NO);
@@ -594,6 +675,7 @@ static void dump(BNView *v, int depth, NSMutableString *out) {
     if (v->kind == BN_KIND_CONTROL && v->inner) {
         if (v->control == BN_BUTTON) [out appendFormat:@" %@", ((NSButton *)v->inner).title];
         if (v->control == BN_CHECKBOX) [out appendFormat:@" %@|%d", ((NSButton *)v->inner).title, ((NSButton *)v->inner).state != 0];
+        if (v->control == BN_SWITCH) [out appendFormat:@" %d", ((NSSwitch *)v->inner).state != 0];
         if (v->control == BN_SLIDER) [out appendFormat:@" %.2f", ((NSSlider *)v->inner).doubleValue];
     }
     if (v->holder) [out appendFormat:@" scrolled %g of %g, page %g", bn_scrolled(v).y, v->holder.frame.size.height, ((NSScrollView *)v->inner).contentView.bounds.size.height];

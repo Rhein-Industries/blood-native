@@ -45,6 +45,7 @@
     if (!_held || !v) return;
     BOOL up = self.bounds.size.height >= self.bounds.size.width;
     NSPoint at = [self convertPoint:e.locationInWindow fromView:nil], now = bn_scrolled(v);
+    v->glide_since = 0;
     NSRect slot = [self rectForPart:NSScrollerKnobSlot], knob = [self rectForPart:NSScrollerKnob];
     double room = up ? slot.size.height - knob.size.height : slot.size.width - knob.size.width;
     double part = room > 0 ? ((up ? at.y - NSMinY(slot) : at.x - NSMinX(slot)) - _grab) / room : 0;
@@ -68,9 +69,10 @@
     p.x = MAX(0, MIN(p.x, all.width - page.width));
     p.y = MAX(0, MIN(p.y, all.height - page.height));
     bn_hover_again();
+    bn_look_again(v);
     if (NSEqualPoints(p, v->reported)) return;
     v->reported = p;
-    if (v->wants & BN_WANTS_SCROLL) bn_push((BnEvent){.kind = BN_EV_SCROLL, .id = v->nid, .a = p.x, .b = p.y});
+    if (v->wants & BN_WANTS_SCROLL) bn_say(v, (BnEvent){.kind = BN_EV_SCROLL, .a = p.x, .b = p.y});
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 @end
@@ -102,9 +104,9 @@ void bn_make_scroll(BNView *v) {
 }
 
 void bn_set_scroll(BNView *v, BnIn *in) {
-    v->scroll_x = bn_u8(in);
-    v->scroll_y = bn_u8(in);
-    v->bars = bn_u8(in);
+    v->scroll_x = bn_u8(in) != 0;
+    v->scroll_y = bn_u8(in) != 0;
+    v->bars = bn_u8(in) != 0;
 }
 
 NSPoint bn_scrolled(BNView *v) { return v->holder ? ((NSScrollView *)v->inner).contentView.bounds.origin : NSMakePoint(0, 0); }
@@ -171,17 +173,25 @@ BOOL bn_scrolls(BNView *v, NSEvent *e) {
     return dy > 0 ? p.y < all.height - page.height - 0.5 : p.y > 0.5;
 }
 
+/* Where to scroll so that what lies at `at` can be seen, with as little movement as possible. */
+static double shown_at(double at, double size, double scroll, double page) {
+    if ((at >= scroll && at + size <= scroll + page) || (at <= scroll && at + size >= scroll + page)) return scroll;
+    /* What is larger than the page is shown from the end that is nearer. */
+    return (at < scroll) == (size <= page) ? at : at + size - page;
+}
+
 void bn_reveal(BNView *v) {
     if (!v) return;
     double x = 0, y = 0, w = v->box.w, h = v->box.h;
     for (BNView *at = v; at; at = bn_parent(at)) {
         if (at->holder && at != v) {
-            NSPoint s = bn_scrolled(at), n = s;
-            if (x < s.x) n.x = x; else if (x + w > s.x + at->box.w) n.x = x + w - at->box.w;
-            if (y < s.y) n.y = y; else if (y + h > s.y + at->box.h) n.y = y + h - at->box.h;
-            bn_scroll_to(at, n.x, n.y, NO);
-            x -= n.x;
-            y -= n.y;
+            const BnSides *b = &at->look.border;
+            NSPoint s = bn_scrolled(at);
+            NSSize page = ((NSScrollView *)at->inner).contentView.bounds.size;
+            bn_scroll_to(at, shown_at(x - b->left, w, s.x, page.width), shown_at(y - b->top, h, s.y, page.height), NO);
+            s = bn_scrolled(at);
+            x -= s.x;
+            y -= s.y;
         }
         x += at->box.x;
         y += at->box.y;

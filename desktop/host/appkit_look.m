@@ -266,6 +266,9 @@ static void set_color(CALayer *l, void (^set)(CGColorRef), uint32_t c) {
     CGColorRelease(k);
 }
 
+/* A blur wider than any screen would only take time. */
+static double blur_of(const BnShadow *s) { return MAX(0, MIN(s->blur, 1000)); }
+
 /* Core Animation blurs with a radius close to the deviation, which in CSS is half the blur. */
 static void cast(CAShapeLayer *l, CGPathRef shape, CGPathRef hidden, const BnShadow *s, double x, double y) {
     l.path = hidden;
@@ -274,10 +277,10 @@ static void cast(CAShapeLayer *l, CGPathRef shape, CGPathRef hidden, const BnSha
     l.shadowPath = shape;
     l.shadowOpacity = (s->color & 0xff) / 255.0f;
     l.shadowOffset = CGSizeMake(x, y);
-    l.shadowRadius = s->blur / 2;
+    l.shadowRadius = blur_of(s) / 2;
 }
 
-static double reach_of(const BnShadow *s) { return MAX(fabsf(s->x), fabsf(s->y)) + fabsf(s->spread) + s->blur * 2 + 4; }
+static double reach_of(const BnShadow *s) { return MAX(fabsf(s->x), fabsf(s->y)) + fabsf(s->spread) + blur_of(s) * 2 + 4; }
 
 - (void)showShadows:(const BnLook *)l radii:(const double *)r box:(CGRect)box {
     int outer = 0, inset = 0;
@@ -345,6 +348,12 @@ static double reach_of(const BnShadow *s) { return MAX(fabsf(s->x), fabsf(s->y))
     }
 }
 
+/* Dots or dashes for a line of the width `t`, unless they are too many and too small to be seen. */
+static NSArray<NSNumber *> *dashes(BOOL dots, double t, double length) {
+    if (length / t > 1e5) return nil;
+    return dots ? @[@0, @(t * 2)] : @[@(t * 3), @(t * 3)];
+}
+
 /* The part of the box that belongs to one side: corners are cut from the outer to the inner one. */
 static CGMutablePathRef side_area(int side, double w, double h, BnSides s, const double r[4]) {
     CGMutablePathRef p = CGPathCreateMutable();
@@ -387,6 +396,7 @@ static CGMutablePathRef side_line(int side, double w, double h, double t, const 
 
 - (void)showBorder:(const BnLook *)l radii:(const double *)r width:(double)w height:(double)h {
     const double t[4] = {l->border.top, l->border.right, l->border.bottom, l->border.left};
+    double most = 0;
     BOOL any = NO, one_color = YES, even = YES;
     uint32_t color = 0;
     for (int i = 0; i < 4; i++) {
@@ -395,9 +405,11 @@ static CGMutablePathRef side_line(int side, double w, double h, double t, const 
         if (any && l->border_color[i] != color) one_color = NO;
         color = l->border_color[i];
         any = YES;
+        most = MAX(most, t[i]);
     }
     any = any && l->border_style != BN_LINE_NONE;
-    BOOL solid = l->border_style == BN_LINE_SOLID, plain = any && solid && even && one_color && alike(r);
+    /* There is no room for a pattern in a border that covers the whole box. */
+    BOOL solid = l->border_style == BN_LINE_SOLID || most * 2 > MAX(w, h), plain = any && solid && even && one_color && alike(r);
     if (plain) {
         _line = [self ready:_line of:[CALayer class] z:Z_BORDER];
         _line.frame = CGRectMake(0, 0, w, h);
@@ -435,7 +447,7 @@ static CGMutablePathRef side_line(int side, double w, double h, double t, const 
             side.fillColor = NULL;
             side.lineWidth = t[i];
             side.lineCap = dots ? kCALineCapRound : kCALineCapButt;
-            side.lineDashPattern = dots ? @[@0, @(t[i] * 2)] : @[@(t[i] * 3), @(t[i] * 3)];
+            side.lineDashPattern = dashes(dots, t[i], MAX(w, h));
             set_color(side, ^(CGColorRef k) { side.strokeColor = k; }, t[i] > 0 ? l->border_color[i] : 0);
         }
         side.path = p;
@@ -489,7 +501,7 @@ static CGMutablePathRef side_line(int side, double w, double h, double t, const 
         line.fillColor = NULL;
         line.lineWidth = t;
         line.lineCap = l->outline_style == BN_LINE_DOTTED ? kCALineCapRound : kCALineCapButt;
-        line.lineDashPattern = l->outline_style == BN_LINE_DOTTED ? @[@0, @(t * 2)] : l->outline_style == BN_LINE_DASHED ? @[@(t * 3), @(t * 3)] : nil;
+        line.lineDashPattern = l->outline_style == BN_LINE_SOLID ? nil : dashes(l->outline_style == BN_LINE_DOTTED, t, 2 * (w + h));
         set_color(line, ^(CGColorRef k) { line.strokeColor = k; }, l->outline_color);
         CGMutablePathRef p = bn_outline(l, w, h, l->outline_offset + t / 2);
         line.path = p;

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Runs the checks of the AppKit host (desktop/host/appkit*.m) on Linux: its own, in
-# desktop/host/appkit_checks.m, and the program `checks`. GNUstep stands in for AppKit and
+# desktop/host/appkit*_checks.m, and the program `checks`. GNUstep stands in for AppKit and
 # desktop/host/appkit_gnustep.m for the layers GNUstep does not have. They cover the tree of views,
-# their places, text, fields, controls, scrolling, keys, focus, events and some colors on the
-# screen. It is no substitute for scripts/check.sh on a Mac: what the host asks of AppKit there
-# may behave differently, and code under `#ifndef GNUSTEP` is not even compiled.
+# their places, text, fields, controls, scrolling, keys, focus, events, drawings, broken buffers,
+# memory and some colors on the screen. It is no substitute for scripts/check.sh and the host's own
+# checks on a Mac: what the host asks of AppKit there may behave differently, and code under
+# `#ifndef GNUSTEP` is not even compiled.
 #
 #   scripts/check-gnustep.sh [FROM TO]    the random trees to check, as for `checks`
 #   scripts/check-gnustep.sh --app MODULE OUT  builds another program that way, to look at it
@@ -83,5 +84,10 @@ BLOOD_CC=$work/cc blood build "$module" -o "${out:=$work/run-checks}"
 "$work/cc" -fobjc-arc desktop/host/appkit*.m -o "$work/host-checks" -lgnustep-gui -lgnustep-base -lobjc -lcairo -lm
 run=()
 if [ -z "${DISPLAY:-}" ]; then run=(xvfb-run -a); fi
-timeout "${CHECK_SECONDS:-300}" "${run[@]}" "$work/host-checks"
-timeout "${CHECK_SECONDS:-300}" "${run[@]}" "$work/run-checks" "$@"
+# Programs with GNUstep share a process for the clipboard, which they find through this folder and
+# which ends with the display of the first of them. These two get one of their own.
+export TEMP=$work/tmp
+mkdir -m 700 "$TEMP"
+# GNUstep catches the signal that asks a program to end.
+"${run[@]}" timeout -k 5 "${CHECK_SECONDS:-600}" "$work/host-checks"
+"${run[@]}" timeout -k 5 "${CHECK_SECONDS:-600}" "$work/run-checks" "$@"

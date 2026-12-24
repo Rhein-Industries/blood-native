@@ -2,10 +2,18 @@
  * that its code runs and draws on Linux with GNUstep. Written from Apple's documentation; it is no
  * proof of how a Mac draws. Not part of the package. */
 #import "appkit_gnustep.h"
+#import <GNUstepGUI/GSDisplayServer.h>
 #import <GNUstepGUI/GSFontInfo.h>
 #include <cairo.h>
 #include <math.h>
 #include <objc/runtime.h>
+
+@interface NSObject (BnMouse)
+- (void)initializeMouse;
+@end
+void bn_gnustep_mouse(void) {
+    if ([GSCurrentServer() respondsToSelector:@selector(initializeMouse)]) [GSCurrentServer() initializeMouse];
+}
 
 /* ---- objects behind the C types ---- */
 
@@ -141,6 +149,18 @@ void CGPathAddArcToPoint(CGMutablePathRef p, const CGAffineTransform *m, CGFloat
 }
 void CGPathAddRect(CGMutablePathRef p, const CGAffineTransform *m, CGRect r) { cairo_rectangle(path_in(p, m), r.origin.x, r.origin.y, r.size.width, r.size.height); }
 void CGPathCloseSubpath(CGMutablePathRef p) { cairo_close_path(PATH(p)); }
+void CGPathApply(CGPathRef p, void *info, void (*use)(void *, const CGPathElement *)) {
+    cairo_identity_matrix(PATH(p));
+    cairo_path_t *c = cairo_copy_path(PATH(p));
+    for (int i = 0; i < c->num_data; i += c->data[i].header.length) {
+        CGPoint at[3];
+        const cairo_path_data_t *d = &c->data[i];
+        for (int k = 1; k < d->header.length; k++) at[k - 1] = CGPointMake(d[k].point.x, d[k].point.y);
+        static const CGPathElementType types[] = {[CAIRO_PATH_MOVE_TO] = kCGPathElementMoveToPoint, [CAIRO_PATH_LINE_TO] = kCGPathElementAddLineToPoint, [CAIRO_PATH_CURVE_TO] = kCGPathElementAddCurveToPoint, [CAIRO_PATH_CLOSE_PATH] = kCGPathElementCloseSubpath};
+        use(info, &(CGPathElement){types[d->header.type], at});
+    }
+    cairo_path_destroy(c);
+}
 
 /* ---- colors, gradients, images ---- */
 
@@ -226,6 +246,23 @@ static CGContextRef context_on(cairo_t *cr) {
 static void context_end(CGContextRef c) {
     if (c->text_clip) cairo_path_destroy(c->text_clip);
     free(c);
+}
+
+CGContextRef CGBitmapContextCreate(void *data, size_t w, size_t h, size_t bits, size_t row, CGColorSpaceRef s, uint32_t info) {
+    (void)bits, (void)s, (void)info;
+    cairo_surface_t *to = cairo_image_surface_create_for_data(data, CAIRO_FORMAT_ARGB32, (int)w, (int)h, (int)row);
+    cairo_t *cr = cairo_create(to);
+    cairo_surface_destroy(to);
+    /* These count upwards. */
+    cairo_translate(cr, 0, (double)h);
+    cairo_scale(cr, 1, -1);
+    return context_on(cr);
+}
+void CGContextRelease(CGContextRef c) {
+    cairo_t *cr = c->cr;
+    cairo_surface_flush(cairo_get_target(cr));
+    context_end(c);
+    cairo_destroy(cr);
 }
 
 static void box_blur(unsigned char *data, int w, int h, int stride, double sigma) {
@@ -404,8 +441,14 @@ void CGContextClip(CGContextRef c) {
 }
 void CGContextEOClip(CGContextRef c) { cairo_set_fill_rule(c->cr, CAIRO_FILL_RULE_EVEN_ODD); cairo_clip(c->cr); }
 void CGContextClipToRect(CGContextRef c, CGRect r) { cairo_new_path(c->cr); CGContextAddRect(c, r); CGContextClip(c); }
+CGRect CGContextGetClipBoundingBox(CGContextRef c) {
+    double x0, y0, x1, y1;
+    cairo_clip_extents(c->cr, &x0, &y0, &x1, &y1);
+    return CGRectMake(x0, y0, x1 - x0, y1 - y0);
+}
 void CGContextSetFillColorWithColor(CGContextRef c, CGColorRef color) { color_parts(color, c->now.fill); }
 void CGContextSetStrokeColorWithColor(CGContextRef c, CGColorRef color) { color_parts(color, c->now.stroke); }
+void CGContextSetShouldAntialias(CGContextRef c, bool on) { cairo_set_antialias(c->cr, on ? CAIRO_ANTIALIAS_DEFAULT : CAIRO_ANTIALIAS_NONE); }
 void CGContextSetLineWidth(CGContextRef c, CGFloat w) { cairo_set_line_width(c->cr, w); }
 void CGContextSetLineCap(CGContextRef c, CGLineCap k) { cairo_set_line_cap(c->cr, k == kCGLineCapRound ? CAIRO_LINE_CAP_ROUND : k == kCGLineCapSquare ? CAIRO_LINE_CAP_SQUARE : CAIRO_LINE_CAP_BUTT); }
 void CGContextSetLineJoin(CGContextRef c, CGLineJoin k) { cairo_set_line_join(c->cr, k == kCGLineJoinRound ? CAIRO_LINE_JOIN_ROUND : k == kCGLineJoinBevel ? CAIRO_LINE_JOIN_BEVEL : CAIRO_LINE_JOIN_MITER); }
@@ -910,7 +953,10 @@ static cairo_t *window_cairo(NSGraphicsContext *c) {
         BOOL masked = self.layer.mask || self.layer.masksToBounds;
         through(cr, self.layer.opacity, masked ? ^(cairo_t *to) { [self.layer drawMask:to]; } : NULL, ^{
             layers(YES);
-            for (NSView *v in [self.subviews copy]) if (!v.isHidden) [v displayRectIgnoringOpacity:v.bounds inContext:c];
+            /* Not those that are far away, which in a long list are nearly all. */
+            NSView *page = self.window.contentView;
+            NSRect near = NSInsetRect([self convertRect:page.bounds fromView:page], -1000, -1000);
+            for (NSView *v in [self.subviews copy]) if (!v.isHidden && NSIntersectsRect(near, NSInsetRect(v.frame, -1, -1))) [v displayRectIgnoringOpacity:v.bounds inContext:c];
             layers(NO);
         });
         cairo_destroy(cr);
@@ -975,10 +1021,15 @@ void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *name, NSD
 @implementation NSView (BnGNUstep)
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)s { return [self respondsToSelector:s]; }
 - (NSArray *)accessibilityChildren { return self.subviews; }
+- (BOOL)isAccessibilityElement { return NO; }
 - (void)viewWillDraw {}
 - (void)viewDidChangeBackingProperties {}
 - (NSRect)alignmentRectForFrame:(NSRect)f { return f; }
 - (NSRect)frameForAlignmentRect:(NSRect)f { return f; }
+@end
+
+@implementation NSWindow (BnGNUstep)
+- (NSPoint)convertPointFromScreen:(NSPoint)p { return [self convertScreenToBase:p]; }
 @end
 
 @implementation NSTextView (BnGNUstep)

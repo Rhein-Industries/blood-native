@@ -13,6 +13,12 @@
 #define BN_LAYERED_VIEW NSView
 #endif
 
+#ifndef BN_MOST
+/* What later versions of bn_wire.h have. The core of those moves the focus on Tab by itself, which
+ * CORE_KEYS stands for. */
+enum { BN_WANTS_SELECT = 0x80000, BN_EV_LINK = BN_EV_OPEN_URL, BN_PROBE_COMPOSE = 100, BN_ENV_CORE_KEYS = 0 };
+#endif
+
 @class BNView, BNLook;
 
 /* Holds the children of a view that scrolls or clips: flipped, with nothing of its own. */
@@ -24,6 +30,7 @@
 @public
     BnText head;
     NSString *plain;  /* as the app gave it */
+    BOOL has_links;
     double w, h, baseline;
 }
 - (instancetype)initWithText:(BnIn *)in;
@@ -34,8 +41,11 @@
 - (NSUInteger)lines;
 /* How far ink may reach beyond the box of the lines. */
 - (double)overhang;
-- (void)drawAt:(NSPoint)p selected:(NSRange)range;
+/* Draws the lines that reach into `part`. */
+- (void)drawAt:(NSPoint)p selected:(NSRange)range in:(NSRect)part;
 - (NSUInteger)indexAt:(NSPoint)p;
+- (NSString *)linkAt:(NSPoint)p;      /* nil where there is none */
+- (void)eachLink:(void (^)(NSString *link, NSString *words))use;
 - (NSRange)wordAt:(NSUInteger)i clicks:(NSInteger)clicks;
 - (NSString *)shown;
 @end
@@ -44,8 +54,9 @@
  * children; `inner` is AppKit's own view where the node is one. */
 @interface BNView : BN_LAYERED_VIEW <NSTextFieldDelegate, NSTextViewDelegate, CALayerDelegate> {
 @public
-    uint64_t nid, parent_id;
-    uint32_t kind, layer_no, wants;
+    uint64_t nid, parent_id, born; /* `born` tells it from an earlier view with the same id */
+    uint32_t kind, layer_no, wants, depth;
+    __unsafe_unretained BNView *up; /* the parent, which is never gone before its children are */
     BnRect box;
     BnSides pad;
     BnLook look;
@@ -67,25 +78,32 @@
     NSView *inner;
     NSView *edit;       /* the text field or text view inside `inner` */
     uint8_t control;    /* BN_BUTTON and so on */
-    BOOL silent;        /* the app itself is changing `inner` */
+    BOOL silent;        /* the app itself is changing `inner`, or the view is gone */
     NSRange caret;      /* of a field that is not being edited */
     BOOL chosen;        /* the app chose it, so it holds when the focus comes */
+    NSString *known;    /* the text that the app has or was told of */
+    NSString *held;     /* what the app wants while an input method is at work */
+    BOOL composing;     /* a check plays the input method */
     NSDictionary *extras; /* attributes that a field does not have of its own */
     uint32_t max_len;
+    BOOL read_only;
 
     BNHolder *wrap;     /* clips what is inside it */
     BNHolder *holder;   /* what a scrolling view scrolls */
     float extent_w, extent_h;
     BOOL scroll_x, scroll_y, bars;
     double glide_since;
-    NSPoint glide_from, glide_to, reported;
+    NSPoint glide_from, glide_to, reported, looked;
 
     BNLook *paint;
     CALayer *ink;       /* text, image and drawing */
     id ink_pen;         /* draws it */
     BOOL redraw, bent;  /* out of date; has a transform that a frame cannot express */
+    NSRect ink_all;     /* where there is something to draw */
+    BOOL partly;        /* `ink` does not cover all of it */
     BnAccess access;    /* its strings are not kept: see the three below */
     NSString *access_label, *access_hint, *access_value;
+    uint8_t told;       /* which of these three `inner` has */
     BOOL hovered, active, focused;
     NSString *marked;   /* what an input method has not ended yet */
 }
@@ -108,13 +126,17 @@ typedef struct {
 
 /* appkit.m */
 void bn_push(BnEvent ev);
+void bn_say(BNView *v, BnEvent ev);  /* about `v`, unless it is gone */
+BOOL bn_is_waiting(BNView *v, uint8_t kind); /* whether the app has yet to hear of a newer change */
 extern NSWindow *bn_window;
 extern BNView *bn_stage; /* holds the page and the overlays */
+extern BOOL bn_applying; /* the app's changes are being made */
 BNView *bn_find(uint64_t id);
 void bn_push_env(void);
 void bn_surroundings_changed(void);
 void bn_move(BNView *v); /* steps its easing and gliding with every frame until both are over */
 NSString *bn_string(BnStr s);
+void bn_copy(NSString *s); /* to the clipboard */
 double bn_scale(void);
 BOOL bn_may_move(void);  /* unless the user asked for less motion */
 
@@ -130,6 +152,9 @@ BNView *bn_parent(BNView *v);         /* nil at the top */
 NSArray<BNView *> *bn_children(BNView *v);
 CGAffineTransform bn_to_parent(BNView *v); /* where the view is on screen, from its space to its parent's */
 BOOL bn_enabled(BNView *v);
+void bn_look_again(BNView *scroll);   /* this one, or all with nil, shows other parts now */
+void bn_view_forget(BNView *v);       /* it is gone */
+void bn_hold_still(BNView *v);        /* its control turns no longer */
 NSRect bn_inside(BNView *v);          /* within border and padding */
 void bn_quietly(void (^change)(void)); /* without Core Animation's own animations */
 
@@ -149,6 +174,7 @@ BnStop *bn_unroll(const BnGradient *g, double reach, int *n);
 /* appkit_text.m */
 NSFont *bn_font(BnTextStyle t);
 double bn_line_height(NSFont *f);
+void bn_forget_fonts(void);           /* others may be there now */
 NSString *bn_cased(NSString *s, uint8_t text_case, BOOL *inside_word);
 void bn_with_appkit(CGContextRef c, void (^draw)(void));
 
@@ -160,10 +186,14 @@ void bn_place_inner(BNView *v);
 BOOL bn_type(BNView *v, NSString *s); /* as the user would */
 void bn_select(BNView *v, NSUInteger from, NSUInteger to);
 void bn_edit_begins(BNView *v, BOOL tabbed); /* it was given the focus, by the Tab key or by the app */
+void bn_edited(BNView *v);            /* tells the app of a new text in it */
+BOOL bn_shows_hint(BNView *v);
+void bn_edits_settle(void);           /* texts that waited for an input method */
+void bn_compose(BNView *v, NSString *s); /* for checks: an input method shows `s` */
 NSString *bn_field_text(BNView *v);
 NSRange bn_field_caret(BNView *v);
 void bn_enable_inner(BNView *v, BOOL on);
-void bn_press_control(BNView *v);
+BOOL bn_press_control(BNView *v);
 void bn_set_number(BNView *v, double value);
 
 /* appkit_scroll.m */
@@ -186,17 +216,25 @@ BNView *bn_owner(NSResponder *r);
 BNView *bn_hit(NSPoint in_window);    /* nil outside of every node */
 NSPoint bn_local(BNView *v, NSPoint in_window);
 NSRect bn_on_stage(BNView *v);
+NSRect bn_in_sight(BNView *v);        /* the whole window, in the space of the view */
 void bn_hover_again(void);            /* views moved under a resting pointer */
 void bn_settle(void);                 /* does what bn_hover_again asked for */
 void bn_set_hovered(BNView *v, BOOL on);
 void bn_forget(BNView *v);            /* it is gone */
-BOOL bn_send_key(NSString *name, uint32_t mods, BOOL down, BOOL repeat);
+void bn_unwanted(BNView *v);          /* what it wants to hear of has changed */
+void bn_type_key(NSString *name, uint32_t mods); /* down and up again, as the user would */
+BOOL bn_reached(BNView *v);           /* not behind a modal overlay */
+BOOL bn_press(BNView *v);
+BOOL bn_open_context(BNView *v);      /* not with the pointer: at the lower corner */
+BOOL bn_press_link(BNView *v, NSString *link);
 void bn_key(NSEvent *e);
 BOOL bn_command_key(void);            /* the key being handled is none that a field uses */
+void bn_apply_focus(BNView *v);       /* the app gives it */
+BOOL bn_has_focus(BNView *v);         /* itself or something inside it */
+void bn_drop_focus(BNView *v);        /* AppKit would pass it on to a view of its own choice */
 void bn_focus_changed(void);
 BOOL bn_focus(BNView *v);
 BOOL bn_move_focus(BOOL back);
-BNView *bn_top_overlay(void);
 NSDragOperation bn_drag(id<NSDraggingInfo> info, BOOL over);
 BOOL bn_drop(id<NSDraggingInfo> info);
 void bn_show_cursor(void);
@@ -204,12 +242,12 @@ void bn_show_cursor(void);
 /* appkit_canvas.m */
 /* `up`: the context itself counts upwards, below the transform that turns it. */
 void bn_canvas_paint(CGContextRef c, BnIn *in, NSColor *ink, BOOL up);
-CGImageRef bn_load_image(NSString *path) CF_RETURNS_NOT_RETAINED;
+CGImageRef bn_load_image(NSString *uri) CF_RETURNS_NOT_RETAINED; /* a file or a data: address */
 
 /* appkit_access.m */
 void bn_view_set_access(BNView *v, BnAccess a);
 void bn_view_flush_access(BNView *v); /* onto a new `inner` */
 void bn_text_changed(BNView *v);      /* a status or an alert around it is read out ... */
-void bn_read_out(void);               /* ... by this */
+void bn_read_out(uint64_t since);     /* ... by this; one born later than `since` is not news */
 
 #endif

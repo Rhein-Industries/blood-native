@@ -42,6 +42,9 @@ puts both into the environment before the app starts, so `appdata` finds them:
 `XDG_DATA_HOME` and `HOME` name the first, `XDG_CACHE_HOME` and `TMPDIR` the second.
 `NativeProgram.setFolders` puts others in their place.
 
+Android ends an app that nobody sees without asking. The moment to save is when it goes out of sight:
+`v.on_change("life", v.env().life(), .Save)`.
+
 `on` only changes the state. What has to be written is written after `step`, with `android.tend`:
 `example/main.blood` keeps its list that way. `android.save` is for something else: for what the user is in
 the middle of when Android ends the app to get memory, and brings it back later. It holds up to 500,000 bytes; the log

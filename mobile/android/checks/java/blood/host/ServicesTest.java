@@ -964,6 +964,10 @@ public class ServicesTest {
         Stage.pass(100);
         assertFalse(s.view.rtl);
         assertTrue(env().endsWith("false"));
+        s.close();
+        s = new Stage(Stage.program("asks rtl"));
+        Stage.pass(100);
+        assertTrue("from the start", s.view.rtl && env().endsWith("true"));
     }
 
     private View box() {

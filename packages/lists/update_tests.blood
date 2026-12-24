@@ -1,0 +1,978 @@
+// Ported from nsh crates/nsh-core/src/core/tests/lists.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace lists
+
+/// A view around a list, as a platform keeps it: rows with real sizes, and a scroll view that cuts
+/// its offset to its content.
+priv struct Stage {
+    list: List
+    /// The real size of each row.
+    sizes: Vec<f64>
+    wide: f64 = 320.0
+    tall: f64 = 400.0
+    offset: f64 = 0.0
+    content: f64 = 0.0
+    applied: u64 = 0
+    /// What the last layout asked for.
+    last: Update = Update {}
+    /// The scrolls since `scrolled` was last set to zero.
+    scrolled: f64 = 0.0
+    header: Option<f64> = .None
+    now: u64 = 0
+}
+
+priv fn stage_of(count: u64, size: f64, move options: Options) -> Stage {
+    Stage { list: List.new(count, move options), sizes: Vec.filled<f64>(count, size) }
+}
+
+priv fn Stage.cut(mut s: Stage) { s.offset = s.offset.max(0.0).min((s.content - s.tall).max(0.0)) }
+
+/// One layout, without drawing what it asks for.
+priv fn Stage.lay(mut s: Stage) {
+    let cells: Vec<Cell> = []
+    for slot in 0..s.list.slots.len() {
+        let c = s.list.slots[slot]
+        if c.made && c.drawn is .Some(i) {
+            let column = s.list.column(s.wide, 0, .None)
+            cells.push(Cell { slot, size: layout.Size { w: column.len, h: if i < s.sizes.len() { s.sizes[i] } else { 50.0 } } })
+        }
+    }
+    let header: Option<layout.Size> = if s.header is .Some(h) { .Some(layout.Size { w: s.wide, h }) } else { .None }
+    let up = s.list.update(Layout { size: layout.Size { w: s.wide, h: s.tall }, cells: move cells, header, now: s.now })
+    if up.content_grew { s.content = up.content.h }
+    for x in up.scrolls {
+        s.applied += 1
+        let before = s.offset
+        match x {
+            .By(d) => s.offset += d,
+            .To { offset, .. } => s.offset = offset,
+        }
+        s.cut()
+        s.scrolled += s.offset - before
+    }
+    s.content = up.content.h
+    s.cut()
+    s.last = move up
+}
+
+priv fn Stage.draw(mut s: Stage) -> u64 {
+    let binds = std.mem.take(mut s.last.binds)
+    for b in binds { s.list.drawn(b.slot, b.index) }
+    binds.len()
+}
+
+/// Lays out and draws until nothing is left to do, then reports the offset.
+priv fn Stage.settle(mut s: Stage) -> u64 {
+    let drawn = s.draw()
+    for _ in 0..12 {
+        s.lay()
+        s.list.reported(s.offset, s.applied, s.now)
+        drawn += s.draw()
+        if !s.last.again && !s.list.dirty { break }
+    }
+    drawn
+}
+
+/// The user scrolls the view to `offset`.
+priv fn Stage.scroll(mut s: Stage, offset: f64) {
+    s.offset = offset
+    s.cut()
+    s.list.reported(s.offset, s.applied, s.now)
+}
+
+/// Where item `i` was placed last.
+priv fn Stage.rect_of(s: Stage, i: u64) -> Option<layout.Rect> {
+    for c in s.last.cells {
+        if c.index == i { return .Some(c.rect) }
+    }
+    .None
+}
+
+/// What is wrong with what shows, or nothing: each row in view has its cell, where the rows before it
+/// end, and nothing else shows there.
+priv fn Stage.wrong(s: Stage) -> str {
+    // The list takes what is nearer than a pixel's rounding for its own offset.
+    if (s.offset - s.list.offset).abs() > SLACK { return "the list is at ${s.list.offset}, the view at ${s.offset}" }
+    let gap = s.list.options.content.row_gap
+    let inverted = s.list.options.inverted
+    let head = if s.header is .Some(h) { h + gap } else { 0.0 }
+    let rows: Vec<Stretch> = []
+    for i in 0..s.sizes.len() {
+        let at = if s.sizes.len() > 0 && i > 0 { rows[i - 1].at + rows[i - 1].len + gap } else { head }
+        rows.push(Stretch { at, len: s.list.measured_size(i) ?? s.list.options.estimated })
+    }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        // The same from the end of the content.
+        if inverted { row.at = s.content - row.at - row.len }
+        if row.at + row.len <= s.offset || row.at >= s.offset + s.tall { continue }
+        let .Some(r) = s.rect_of(i) else { return "row ${i} has no cell at ${s.offset}" }
+        if (r.y - row.at).abs() > 0.001 || r.h != s.sizes[i] { return "row ${i} is at ${r.y}, not ${row.at}" }
+        if s.last.hidden.contains(cell_of(s.list, i) ?? 999) { return "row ${i} is hidden" }
+    }
+    for slot in s.last.left_behind {
+        if s.list.standing[slot].frame is .Some(f) && f.y + f.h > s.offset && f.y < s.offset + s.tall { return "cell ${slot} was left in view" }
+    }
+    ""
+}
+
+test "a list draws its window, then measures and places it" {
+    let s = stage_of(1000, 100.0, Options {})
+    s.lay()
+    // By the estimate 8 rows are in view. The overscan comes once these are costed.
+    assert indices(s.last.binds) == span_of(0, 7)
+    assert s.last.again
+    let _ = s.draw()
+    let _ = s.settle()
+    assert s.wrong() == ""
+    assert is_at(s.rect_of(3) ?? layout.Rect {}, 0.0, 300.0, 320.0, 100.0)
+    let known = s.list.sizes.len().to_f64()
+    assert s.content == known * 100.0 + (1000.0 - known) * 50.0
+    // Far down among rows of 50, the cells there are used again, and few more made.
+    for i in 100..1000 { s.sizes[i] = 50.0 }
+    s.scroll(10_000.0)
+    let _ = s.settle()
+    let made = how_many_made(s.list)
+    s.scroll(20_000.0)
+    assert s.settle() > 20
+    assert how_many_made(s.list) == made
+    assert s.wrong() == ""
+}
+
+test "both cells of an inverted row are placed after the whole row is measured" {
+    let s = stage_of(4, 0.0, Options { columns: 2, inverted: true })
+    s.sizes = [40.0, 70.0, 80.0, 30.0]
+    let _ = s.settle()
+    assert is_at(s.rect_of(0) ?? layout.Rect {}, 0.0, 330.0, 160.0, 40.0)
+    assert is_at(s.rect_of(1) ?? layout.Rect {}, 160.0, 330.0, 160.0, 70.0)
+    assert is_at(s.rect_of(2) ?? layout.Rect {}, 0.0, 250.0, 160.0, 80.0)
+    // The last cell becomes the tallest, and the one beside it moves in the same layout.
+    s.sizes[3] = 125.0
+    s.lay()
+    assert is_at(s.rect_of(2) ?? layout.Rect {}, 0.0, 205.0, 160.0, 80.0)
+    assert is_at(s.rect_of(3) ?? layout.Rect {}, 160.0, 205.0, 160.0, 125.0)
+}
+
+/// 1000 rows of seven sizes, 30 to 120 points.
+priv fn uneven() -> Stage {
+    let s = stage_of(1000, 0.0, Options {})
+    for i in 0..1000 { s.sizes[i] = 30.0 + (i * 37 % 7).to_f64() * 15.0 }
+    s
+}
+
+test "a position is where the user sees it, and a new list goes back there" {
+    let s = uneven()
+    let _ = s.settle()
+    assert s.list.position() == .Some(Position { index: 0, past: 0.0 })
+    s.list.scroll_to_index(400, 0.0, 0.0, false)
+    let _ = s.settle()
+    assert s.list.position() == .Some(Position { index: 400, past: 0.0 })
+    assert (s.rect_of(400) ?? layout.Rect {}).y == s.offset
+    // The rows measured on the way moved it from where the estimates put it.
+    assert s.offset != 400.0 * 50.0
+    assert !s.list.following()
+    s.scroll(s.offset + 70.0)
+    let _ = s.settle()
+    let at = s.list.position() ?? Position { index: 0, past: 0.0 }
+    assert at.past > 0.0
+    assert (s.rect_of(at.index) ?? layout.Rect {}).y + at.past == s.offset
+
+    let again = uneven()
+    again.list.scroll_to_index(at.index, 0.0, -at.past, false)
+    let _ = again.settle()
+    assert again.list.position() == .Some(at)
+    assert again.wrong() == ""
+}
+
+test "a list opens where the options say" {
+    let s = Stage { list: List.new(1000, Options { opening: .Index(400) }), ..uneven() }
+    let _ = s.settle()
+    assert s.list.position() == .Some(Position { index: 400, past: 0.0 })
+    let s = Stage { list: List.new(1000, Options { opening: .End }), ..uneven() }
+    let _ = s.settle()
+    assert s.offset == s.content - 400.0
+    let last = s.rect_of(999) ?? layout.Rect {}
+    assert last.y + last.h == s.content
+}
+
+/// The first row that starts in view.
+priv fn first_read(l: List) -> u64 {
+    let at = l.position() ?? Position { index: 0, past: 0.0 }
+    if at.past > SLACK { at.index + 1 } else { at.index }
+}
+
+test "scrolling into rows that are larger than expected keeps what is in view" {
+    let s = stage_of(100, 80.0, Options {})
+    let _ = s.settle()
+    // Past rows that were never measured, then up into them.
+    s.scroll(4510.0)
+    let _ = s.settle()
+    s.scroll(s.offset - 800.0)
+    s.scrolled = 0.0
+    let read = first_read(s.list)
+    let top = in_viewport(s.list, read)
+    let _ = s.settle()
+    assert s.scrolled > 0.0
+    assert (s.rect_of(read) ?? layout.Rect {}).y - s.offset == top
+    assert s.wrong() == ""
+}
+
+test "cells without a row are hidden until they are placed again" {
+    let s = stage_of(1000, 50.0, Options {})
+    let _ = s.settle()
+    assert s.list.slots.len() == 25
+    assert s.last.hidden == [] && s.last.left_behind == []
+    // The items shrink to 3. The other cells still show their old rows.
+    s.list.set_count(3)
+    s.lay()
+    assert s.last.cells.len() == 3
+    assert s.last.hidden == span_of(3, 24)
+    s.list.set_count(1000)
+    s.lay()
+    let fresh = s.draw()
+    assert fresh == 22
+    s.lay()
+    let tops: Vec<f64> = [c.rect.y for c in s.last.cells]
+    tops.sort_by { a, b => a.to_u64().cmp(b.to_u64()) }
+    assert tops == [50.0 * i.to_f64() for i in 0..25]
+    assert s.last.hidden == []
+    let new: Vec<Placed> = [c for c in s.last.cells if c.new]
+    assert new.len() == 22
+
+    // Far down the rows are 30 points, and the window takes more cells. Back at the top the ones it
+    // no longer needs stay where they are, and only a screen reader needs to skip them.
+    for i in 100..1000 { s.sizes[i] = 30.0 }
+    s.scroll(10_000.0)
+    let _ = s.settle()
+    let made = s.list.slots.len()
+    assert made > 25
+    s.scroll(0.0)
+    s.lay()
+    assert s.last.left_behind.len() == made && s.last.hidden == []
+    let _ = s.draw()
+    s.lay()
+    assert s.last.left_behind.len() == made - 25 && s.last.hidden == []
+    // Once the items change, the rows they show may be gone.
+    let left = s.last.left_behind.clone()
+    s.list.set_count(999)
+    s.lay()
+    assert s.last.hidden == left && s.last.left_behind == []
+    // They stay hidden until they are placed.
+    s.lay()
+    assert s.last.hidden == left
+}
+
+test "scrolling on hides no cell" {
+    let s = stage_of(1000, 70.0, Options {})
+    let _ = s.settle()
+    let hidden = s.last.hidden.clone()
+    let at: f64 = 0.0
+    while at < 3000.0 {
+        at += 10.0
+        s.scroll(at)
+        s.lay()
+        for slot in s.last.hidden { assert hidden.contains(slot) }
+        let _ = s.draw()
+        s.lay()
+        hidden = s.last.hidden.clone()
+        assert s.wrong() == ""
+    }
+    assert hidden == []
+}
+
+/// A list back at its top with cells left behind far down.
+priv fn with_cells_left_behind(inverted: bool) -> Stage {
+    let s = stage_of(1000, 50.0, Options { inverted })
+    let far: u64 = if inverted { 0 } else { 100 }
+    let to: u64 = if inverted { 100 } else { 1000 }
+    for i in far..to { s.sizes[i] = 30.0 }
+    let _ = s.settle()
+    if !inverted {
+        s.scroll(10_000.0)
+        let _ = s.settle()
+    }
+    s.scroll(if inverted { 40_000.0 } else { 0.0 })
+    let _ = s.settle()
+    s
+}
+
+test "cells left behind are hidden when they are laid out again" {
+    let s = with_cells_left_behind(false)
+    let left = s.last.left_behind.clone()
+    assert left.len() > 0
+    s.wide = 200.0
+    s.lay()
+    assert s.last.hidden == left && s.last.left_behind == []
+    for c in s.last.cells { assert c.rect.w == 200.0 }
+    // Back down there they show again at the new width.
+    s.scroll(10_000.0)
+    let _ = s.settle()
+    assert s.last.hidden == []
+    assert s.wrong() == ""
+}
+
+test "cells left behind are hidden when a row is placed over them" {
+    let s = stage_of(1000, 50.0, Options {})
+    let _ = s.settle()
+    // What the overscan at the top leaves is drawn below, to 1250. A first row larger by 200 moves
+    // the rows there over the cells that leave the window.
+    s.sizes[0] = 250.0
+    s.lay()
+    let over = [cell_of(s.list, 21) is .None, cell_of(s.list, 22) is .None, cell_of(s.list, 23) is .None]
+    assert over == [true, true, true]
+    assert s.last.hidden.len() == 4
+    s.sizes[0] = 50.0
+    s.lay()
+    // They still show their rows, so they are back without being drawn.
+    assert s.last.binds.len() == 0 && s.last.hidden == []
+    assert s.last.cells.len() == 25
+}
+
+test "cells left behind in an inverted list are hidden when its length changes" {
+    let s = with_cells_left_behind(true)
+    let left = s.last.left_behind.clone()
+    assert left.len() > 0
+    let i = s.list.viewable_items() ?? Span { first: 0, last: 0 }
+    s.sizes[i.first] = 250.0
+    s.lay()
+    for slot in left { assert s.last.hidden.contains(slot) }
+    s.scroll(s.content - 400.0)
+    let _ = s.settle()
+    assert s.last.hidden == []
+}
+
+test "a paced list shows the cells that wait once they are drawn" {
+    let s = stage_of(1000, 50.0, Options { paced: true })
+    s.lay()
+    let _ = s.draw()
+    for b in take_everything(mut s.list) { s.list.drawn(b.slot, b.index) }
+    s.lay()
+    s.list.set_count(3)
+    s.lay()
+    s.list.set_count(1000)
+    s.lay()
+    assert indices(s.last.binds) == span_of(3, 7)
+    assert s.list.has_waiting()
+    let waiting = s.list.take_waiting(100)
+    assert indices(waiting) == span_of(8, 24)
+    for b in waiting { s.list.drawn(b.slot, b.index) }
+    let _ = s.settle()
+    assert s.last.cells.len() == 25 && s.last.hidden == []
+    assert s.wrong() == ""
+}
+
+/// 100 rows of 50 points that follow the end, scrolled there.
+priv fn at_its_end(move options: Options) -> Stage {
+    let s = stage_of(100, 50.0, move options)
+    let _ = s.settle()
+    s.scroll(4600.0)
+    let _ = s.settle()
+    s
+}
+
+test "following the end survives a shrink that the platform did not report" {
+    let s = at_its_end(Options { follow_end: .Some(80.0) })
+    let sent = s.applied
+    s.sizes[99] = 10.0
+    s.lay()
+    assert s.offset == 4560.0
+    // Without a report in between.
+    s.sizes[99] = 80.0
+    s.lay()
+    assert s.offset == 4630.0
+    assert s.applied > sent
+}
+
+test "a new last row is followed once, to its real size" {
+    let s = stage_of(100, 50.0, Options { alignment: .Bottom, follow_end: .Some(32.0) })
+    s.sizes[99] = 200.0
+    let _ = s.settle()
+    assert s.offset == 4750.0
+    // Two rows of 220 points together take the place of the last one.
+    s.list.splice(99, 1, 2)
+    s.sizes[99] = 50.0
+    s.sizes.push(170.0)
+    s.lay()
+    let _ = s.draw()
+    s.lay()
+    assert s.offset == 4770.0 && s.content == 5170.0
+}
+
+test "a change of how the end is followed keeps the reader's place" {
+    for inverted in [false, true] {
+        let s = stage_of(100, 50.0, Options { inverted, alignment: if inverted { Alignment.Top } else { .Bottom }, follow_end: .Some(0.0) })
+        let _ = s.settle()
+        assert s.offset == 4600.0
+        s.scroll(4200.0)
+        let sent = s.applied
+        for within in [Option<f64>.None, .Some(0.0), .Some(40.0)] {
+            s.list.set_follow_end(within, false)
+            let _ = s.settle()
+            assert s.offset == 4200.0 && s.applied == sent
+        }
+    }
+}
+
+test "rows that arrive as the viewport grows keep the list at its end" {
+    let s = stage_of(0, 50.0, Options { follow_end: .Some(48.0) })
+    s.tall = 200.0
+    let _ = s.settle()
+    s.tall = 400.0
+    s.list.set_count(100)
+    for _ in 0..100 { s.sizes.push(50.0) }
+    s.lay()
+    // The content grows first, or the platform would cut the scroll to the end.
+    assert s.last.content_grew && s.last.scrolls.len() == 1
+    assert s.offset == 4600.0
+    let _ = s.draw()
+    let _ = s.settle()
+    assert s.offset == 4600.0 && s.wrong() == ""
+}
+
+test "an animated follow is a scroll to the end" {
+    let s = at_its_end(Options { follow_end: .Some(40.0), follow_end_animated: true })
+    s.sizes[99] = 250.0
+    s.lay()
+    assert s.last.scrolls == [.To { offset: 4800.0, animated: true }]
+    assert s.list.following()
+    // The end moves on while the animation runs, so it is sent further.
+    s.sizes[99] = 270.0
+    s.lay()
+    assert s.last.scrolls == [.To { offset: 4820.0, animated: true }]
+}
+
+test "the size of the content follows the rows" {
+    let s = stage_of(1, 36.0, Options { estimated: 80.0 })
+    s.wide = 300.0
+    s.lay()
+    assert s.last.content.h == 80.0 && s.last.again
+    let _ = s.settle()
+    assert s.last.content.w == 300.0 && s.last.content.h == 36.0
+    for h in [56.0f64, 76.0, 96.0] {
+        s.sizes[0] = h
+        s.lay()
+        assert s.last.content.h == h
+    }
+}
+
+test "commands take the scroll back from the user's hand" {
+    let s = at_its_end(Options { follow_end: .Some(80.0) })
+    s.list.gesture(.DragStart, 0)
+    s.list.scroll_to(200.0, false)
+    s.lay()
+    assert s.offset == 200.0 && s.list.ownership is .Dragging
+    s.list.gesture(.DragEnd, 0)
+    s.list.scroll_to(400.0, false)
+    s.lay()
+    assert s.offset == 400.0 && s.list.ownership is .Idle
+    s.list.gesture(.DragStart, 0)
+    s.list.scroll_to_index(10, 0.0, 0.0, false)
+    s.lay()
+    assert s.offset == 500.0 && s.list.ownership is .Dragging
+    s.list.scroll_to_end(false)
+    s.lay()
+    assert s.offset == 4600.0 && s.list.ownership is .Idle
+}
+
+test "a scroll command reaches into a leading inset, and the last command wins" {
+    let l = List.new(100, Options {})
+    l.scroll_to(-60.0, false)
+    let up = l.update(Layout { size: layout.Size { w: 320.0, h: 400.0 }, inset: Ends { start: 60.0, end: 0.0 } })
+    assert up.scrolls == [.To { offset: -60.0, animated: false }]
+    assert l.offset == -60.0
+    l.scroll_to_index(50, 0.0, 0.0, false)
+    l.scroll_to_index(20, 0.0, 0.0, true)
+    let up = l.update(Layout { size: layout.Size { w: 320.0, h: 400.0 }, inset: Ends { start: 60.0, end: 0.0 } })
+    assert up.scrolls == [.To { offset: 2500.0, animated: false }, .To { offset: 1000.0, animated: true }]
+    assert l.following()
+}
+
+test "a list in a page scrolls the page, in its offsets" {
+    let l = List.new(100, Options { in_page: true })
+    let page = Page { start: 300.0, offset: 0.0, viewport: 400.0, max: 4900.0 }
+    let up = l.update(Layout { size: layout.Size { w: 320.0, h: 5000.0 }, page: .Some(page) })
+    // The first 100 points of it show, two rows. The overscan comes with the next layout.
+    assert indices(up.binds) == [0, 1]
+    for b in up.binds { l.drawn(b.slot, b.index) }
+    assert up.viewable == .Some(ViewableChange { now: .Some(Span { first: 0, last: 1 }), before: .None })
+    l.scroll_to_index(40, 0.0, 0.0, false)
+    let up = l.update(Layout { size: layout.Size { w: 320.0, h: 5000.0 }, page: .Some(page) })
+    assert up.scrolls == [.To { offset: 300.0 + 2000.0, animated: false }]
+    assert up.content.h == 5000.0
+    // The page counts its own scrolls.
+    assert l.settled()
+}
+
+test "the view hears once that the ends are near, and what is viewable" {
+    let s = stage_of(100, 50.0, Options { more_at_start: .Some(1.0) })
+    s.lay()
+    assert !s.last.near_end && !s.last.near_start
+    assert s.last.viewable == .Some(ViewableChange { now: .Some(Span { first: 0, last: 7 }), before: .None })
+    let _ = s.settle()
+    s.scroll(4500.0)
+    s.lay()
+    assert s.last.near_end
+    assert s.last.viewable == .Some(ViewableChange { now: .Some(Span { first: 90, last: 97 }), before: .Some(Span { first: 0, last: 7 }) })
+    s.lay()
+    assert !s.last.near_end && s.last.viewable is .None
+    s.scroll(100.0)
+    s.lay()
+    assert s.last.near_start
+    // Without a threshold for the start, nothing is asked there.
+    let s = stage_of(100, 50.0, Options {})
+    let _ = s.settle()
+    s.scroll(3000.0)
+    s.lay()
+    s.scroll(100.0)
+    s.lay()
+    assert !s.last.near_start
+}
+
+test "sticky cells come with how they travel" {
+    let s = stage_of(100, 50.0, Options { sticky: [0, 30] })
+    s.sizes[0] = 30.0
+    let _ = s.settle()
+    s.scroll(1000.0)
+    let _ = s.settle()
+    let rows: Vec<u64> = [t.index for t in s.last.sticky]
+    rows.sort()
+    assert rows == [0, 30]
+    let t = if s.last.sticky[0].index == 0 { s.last.sticky[0] } else { s.last.sticky[1] }
+    assert t.slot == (cell_of(s.list, 0) ?? 999)
+    // Item 30 starts at 1480 and pushes the 30 points of item 0 out.
+    assert t.start == 0.0 && t.end == 1450.0
+    assert sticky_shift(s.offset, t.start, t.end) == 1000.0
+}
+
+test "a drag held at the edge scrolls the list, and drops where the rows are then" {
+    let s = stage_of(100, 50.0, Options {})
+    let _ = s.settle()
+    let d = dragged(s.list, Spot { along: 60.0 }, Spot { along: 200.0 }, 320.0)
+    assert !d.auto_scroll(mut s.list, 0)
+    let _ = d.move_to(Spot { along: 399.0 })
+    assert d.auto_scroll(mut s.list, 100)
+    // Not again within the same frame.
+    assert !d.auto_scroll(mut s.list, 110)
+    let _ = s.settle()
+    assert s.offset > 0.0 && s.offset < 30.0
+    for k in 1..60 {
+        let _ = d.auto_scroll(mut s.list, 100 + k * 16)
+        let _ = s.settle()
+    }
+    assert s.offset > 1000.0
+    let to = d.target(s.list) ?? Drop { item: 0, after: false }
+    assert to.item == ((s.offset + 399.0) / 50.0).to_u64()
+    // At the end there is nowhere to go.
+    s.scroll(4600.0)
+    let _ = s.settle()
+    assert !d.auto_scroll(mut s.list, 9000)
+    // Nor does it scroll while the pointer is outside of it, on any side.
+    for (along, across) in [(-1.0f64, 10.0f64), (401.0, 10.0), (2.0, -1.0), (2.0, 321.0)] {
+        let _ = d.move_to(Spot { along, across })
+        assert !d.auto_scroll(mut s.list, 9100)
+    }
+    let _ = d.move_to(Spot { along: 0.0, across: 320.0 })
+    assert d.auto_scroll(mut s.list, 9100)
+    let _ = s.settle()
+    assert s.offset == 4600.0 + edge_speed(0.0, 400.0, INNER) && s.offset < 4600.0 - SLOWEST
+}
+
+test "random scrolling, splicing and resizing never misplaces a row in view" {
+    let noise = Noise { state: 4242 }
+    for round in 0..12 {
+        let s = stage_of(200, 0.0, Options { content: Content { row_gap: (round % 3).to_f64() * 4.0 } })
+        if round % 2 == 0 { s.header = .Some(70.0) }
+        for i in 0..200 { s.sizes[i] = 10.0 + next_below(mut noise, 120).to_f64() }
+        let _ = s.settle()
+        assert s.wrong() == ""
+        for step in 0..40 {
+            let what = ""
+            // What the reader looks at: the first row that starts in view and does not go.
+            let cut = (s.list.position() ?? Position { index: 0, past: 0.0 }).index
+            let read = first_read(s.list)
+            let top = in_viewport(s.list, read)
+            match next_below(mut noise, 5) {
+                0 => {
+                    s.scroll(next_below(mut noise, 12_000).to_f64())
+                    read = 9999
+                },
+                1 => {
+                    s.scroll(s.offset + next_below(mut noise, 300).to_f64() - 150.0)
+                    read = 9999
+                },
+                2 => {
+                    let at = next_below(mut noise, s.sizes.len())
+                    let removed = std.num.min(next_below(mut noise, 4), s.sizes.len() - at)
+                    let inserted = next_below(mut noise, 5)
+                    s.list.splice(at, removed, inserted)
+                    what = "splice ${at} ${removed} ${inserted}"
+                    for _ in 0..removed { let _ = s.sizes.remove(at)? }
+                    for _ in 0..inserted { s.sizes.insert(at, 10.0 + next_below(mut noise, 120).to_f64())? }
+                    read = if at + removed <= read { read - removed + inserted } else if at > read { read } else { 9999 }
+                },
+                3 => {
+                    let n = s.sizes.len()
+                    let from = next_below(mut noise, n)
+                    let to = next_below(mut noise, n)
+                    if Diff.moved(n, from, 1, to) is .Some(d) {
+                        s.list.reorder(d)
+                        s.sizes = d.apply(s.sizes, s.sizes)
+                    }
+                    read = 9999
+                },
+                _ => {
+                    let i = next_below(mut noise, s.sizes.len())
+                    // The row that the viewport cuts, or one the reader sees, moves what is below it.
+                    what = "size ${i} was ${s.list.measured_size(i) ?? -1.0}"
+                    if i < cut || i > read {
+                        s.sizes[i] = 10.0 + next_below(mut noise, 120).to_f64()
+                    }
+                },
+            }
+            let was = s.offset
+            let _ = s.settle()
+            assert s.wrong() == ""
+            // At the ends the platform cuts the scroll, so nothing is promised there.
+            if read != 9999 && was > 0.0 && s.offset > 0.0 && s.offset < s.content - s.tall - 1.0 && read < s.sizes.len() {
+                let moved = in_viewport(s.list, read) - top
+                assert (if moved.abs() < 0.01 { "" } else { "round ${round} step ${step} ${what}: row ${read} by ${moved}, cut ${cut} offset ${was} to ${s.offset} of ${s.content}, top ${top}" }) == ""
+            }
+        }
+    }
+}
+
+/// Something new at the end, at a random place or in a random row.
+priv fn Stage.disturb(mut s: Stage, mut noise: Noise) {
+    let n = s.sizes.len()
+    let size = 10.0 + next_below(mut noise, 120).to_f64()
+    match next_below(mut noise, 4) {
+        0 => {
+            s.list.splice(n, 0, 1)
+            s.sizes.push(size)
+        },
+        1 => {
+            let at = next_below(mut noise, n)
+            s.list.splice(at, 1, 2)
+            s.sizes[at] = size
+            s.sizes.insert(at, size + 5.0) ?? ()
+        },
+        2 => {
+            let at = next_below(mut noise, n)
+            s.list.splice(at, 1, 0)
+            let _ = s.sizes.try_remove(at)
+        },
+        _ => s.sizes[next_below(mut noise, n)] = size,
+    }
+}
+
+test "a list at its end stays there whatever changes" {
+    let noise = Noise { state: 5 }
+    for inverted in [false, true] {
+        for _ in 0..6 {
+            let s = stage_of(150, 0.0, Options { inverted, alignment: if inverted { Alignment.Top } else { .Bottom } })
+            for i in 0..150 { s.sizes[i] = 10.0 + next_below(mut noise, 120).to_f64() }
+            let _ = s.settle()
+            for _ in 0..40 {
+                s.disturb(mut noise)
+                let _ = s.settle()
+                assert s.wrong() == ""
+                assert (s.offset - (s.content - 400.0)).abs() < 0.001
+            }
+        }
+    }
+}
+
+test "an inverted list that loads at its start holds what is read while new rows come" {
+    let noise = Noise { state: 31 }
+    for _ in 0..10 {
+        let s = stage_of(150, 0.0, Options { inverted: true, more_at_start: .Some(1.0) })
+        for i in 0..150 { s.sizes[i] = 10.0 + next_below(mut noise, 120).to_f64() }
+        let _ = s.settle()
+        for _ in 0..12 {
+            s.scroll(s.offset - 200.0 - next_below(mut noise, 300).to_f64())
+            let _ = s.settle()
+            // The rows are read from their top: hold on to one all in view.
+            let read = (s.list.viewable_items() ?? Span { first: 0, last: 0 }).first + 1
+            let top = on_screen(s.list, read, s.list.row_len(read))
+            let new = 1 + next_below(mut noise, 4)
+            s.list.splice(0, 0, new)
+            for _ in 0..new { s.sizes.insert(0, 10.0 + next_below(mut noise, 120).to_f64())? }
+            let _ = s.settle()
+            assert s.wrong() == ""
+            assert (on_screen(s.list, read + new, s.list.row_len(read + new)) - top).abs() < 0.01
+        }
+    }
+}
+
+test "a list of one row, and of none after it" {
+    for inverted in [false, true] {
+        let s = stage_of(1, 80.0, Options { inverted, sticky: [0], follow_end: .Some(20.0) })
+        let _ = s.settle()
+        assert s.wrong() == "" && s.list.rows() == 1
+        assert s.content == (if inverted { 400.0 } else { 80.0 })
+        assert s.list.set_keys<str>(["a"], ["a"]) is .None
+        // Another row in its place starts over with the estimate.
+        assert s.list.set_keys<str>(["a"], ["é"]) is .Some(_)
+        s.sizes = [500.0]
+        let _ = s.settle()
+        assert s.wrong() == "" && s.content == 500.0
+        s.list.splice(0, 1, 0)
+        s.sizes = []
+        let _ = s.settle()
+        assert s.content == (if inverted { 400.0 } else { 0.0 }) && s.list.count == 0
+        assert s.last.cells.len() == 0
+        s.list.set_count(2)
+        s.sizes = [30.0, 40.0]
+        let _ = s.settle()
+        assert s.wrong() == "" && s.last.cells.len() == 2
+    }
+}
+
+/// A list of rows with keys, and how tall the row of each key is.
+priv struct Keyed { stage: Stage, keys: Vec<u64> }
+
+priv fn tall(key: u64) -> f64 { 10.0 + (key * 7919 % 120).to_f64() }
+
+priv fn Keyed.to(mut k: Keyed, new: [u64], whole: bool) {
+    if whole {
+        if Diff.new<u64>(k.keys, new) is .Some(d) { k.stage.list.reorder(d) }
+    } else {
+        let _ = k.stage.list.set_keys<u64>(k.keys, new)
+    }
+    k.keys = new.to_vec()
+    k.stage.sizes = [tall(x) for x in new]
+    let _ = k.stage.settle()
+}
+
+/// `keys` after a random change: some go, some come, some move, a stretch is replaced or all turn around.
+priv fn shaken(keys: [u64], mut noise: Noise, mut next: u64) -> Vec<u64> {
+    let out = keys.to_vec()
+    let kind = next_below(mut noise, 6)
+    let times = 1 + next_below(mut noise, 4)
+    if kind == 0 {
+        out.reverse()
+        return out
+    }
+    for _ in 0..times {
+        let at = next_below(mut noise, out.len())
+        if kind == 1 || kind == 2 {
+            // One stretch, for the most part.
+            let _ = out.try_remove(at)
+        }
+        if kind == 2 || kind == 3 {
+            out.insert(std.num.min(at, out.len()), next) ?? ()
+            next += 1
+        }
+        if kind >= 4 {
+            let k = out[at]
+            let _ = out.try_remove(at)
+            let to = if kind == 4 { next_below(mut noise, out.len() + 1) } else { std.num.min(at + 1, out.len()) }
+            out.insert(to, k) ?? ()
+        }
+    }
+    out
+}
+
+test "changing the items by key shows the same as the whole diff, whatever changes" {
+    let noise = Noise { state: 77 }
+    let next: u64 = 1000
+    for round in 0..8 {
+        let inverted = round % 2 == 1
+        let keys = count_to(160)
+        let a = Keyed { stage: stage_of(160, 0.0, Options { inverted, more_at_start: .Some(1.0) }), keys: keys.clone() }
+        let b = Keyed { stage: stage_of(160, 0.0, Options { inverted, more_at_start: .Some(1.0) }), keys: keys.clone() }
+        a.stage.sizes = [tall(x) for x in keys]
+        b.stage.sizes = [tall(x) for x in keys]
+        let _ = a.stage.settle()
+        let _ = b.stage.settle()
+        for step in 0..30 {
+            if step % 2 == 0 {
+                let to = next_below(mut noise, 9000).to_f64()
+                a.stage.scroll(to)
+                b.stage.scroll(to)
+                let _ = a.stage.settle()
+                let _ = b.stage.settle()
+            }
+            let new = shaken(a.keys, mut noise, mut next)
+            a.to(new, true)
+            b.to(new, false)
+            assert a.stage.wrong() == ""
+            assert b.stage.wrong() == ""
+            let same = a.stage.offset == b.stage.offset && a.stage.content == b.stage.content
+            assert (if same { "" } else { "round ${round} step ${step}: ${a.stage.offset} of ${a.stage.content}, ${b.stage.offset} of ${b.stage.content}" }) == ""
+        }
+    }
+}
+
+/// `Stage.wrong` for rows of several items, whose tallest one gives the row its length.
+priv fn Stage.wrong_grid(s: Stage) -> str {
+    if (s.offset - s.list.offset).abs() > SLACK { return "the list is at ${s.list.offset}, the view at ${s.offset}" }
+    let columns = s.list.options.columns
+    let gap = s.list.options.content.row_gap
+    let at = if s.header is .Some(h) { h + gap } else { 0.0 }
+    let first: u64 = 0
+    while first < s.sizes.len() {
+        let end = std.num.min(first + columns, s.sizes.len())
+        let len: f64 = 0.0
+        for i in first..end { len = len.max(s.list.measured_size(i) ?? s.list.options.estimated) }
+        for i in first..end {
+            let h = s.sizes[i]
+            // The items of a row in an inverted list start where the tallest of them does.
+            let y = if s.list.options.inverted { s.content - at - len } else { at }
+            if y + len <= s.offset || y >= s.offset + s.tall { continue }
+            let .Some(r) = s.rect_of(i) else { return "item ${i} has no cell at ${s.offset}" }
+            if (r.y - y).abs() > 0.001 || r.h != h { return "item ${i} is at ${r.y}, not ${y}" }
+            let x = s.list.column(s.wide, i % columns, .None).at
+            if r.x != x { return "item ${i} is ${r.x} across, not ${x}" }
+        }
+        at += len + gap
+        first = end
+    }
+    ""
+}
+
+test "random changes of a grid never misplace an item in view" {
+    let noise = Noise { state: 99 }
+    for round in 0..10 {
+        let inverted = round % 2 == 1
+        let s = stage_of(300, 0.0, Options { inverted, columns: 1 + round / 2, content: Content { row_gap: 3.0, column_gap: 5.0 } })
+        if round % 3 == 0 { s.header = .Some(45.0) }
+        for i in 0..300 { s.sizes[i] = 5.0 + next_below(mut noise, 90).to_f64() }
+        let _ = s.settle()
+        assert s.wrong_grid() == ""
+        for step in 0..40 {
+            let n = s.sizes.len()
+            let what = next_below(mut noise, 6)
+            match what {
+                0 => s.scroll(next_below(mut noise, 9000).to_f64()),
+                1 => s.scroll(s.offset + next_below(mut noise, 400).to_f64() - 200.0),
+                2 => {
+                    let at = next_below(mut noise, n)
+                    let removed = std.num.min(next_below(mut noise, 9), n - at - 1)
+                    let inserted = next_below(mut noise, 9)
+                    s.list.splice(at, removed, inserted)
+                    for _ in 0..removed { let _ = s.sizes.remove(at)? }
+                    for _ in 0..inserted { s.sizes.insert(at, 5.0 + next_below(mut noise, 90).to_f64())? }
+                },
+                3 => {
+                    if Diff.moved(n, next_below(mut noise, n), 1 + next_below(mut noise, 5), next_below(mut noise, n)) is .Some(d) {
+                        s.list.reorder(d)
+                        s.sizes = d.apply(s.sizes, s.sizes)
+                    }
+                },
+                4 => { let _ = s.list.set_columns(1 + next_below(mut noise, 7)) },
+                _ => {
+                    let left = std.num.max(n.saturating_sub(next_below(mut noise, 6)), 20)
+                    s.list.set_count(left)
+                    s.sizes.truncate(left)
+                },
+            }
+            let _ = s.settle()
+            let wrong = s.wrong_grid()
+            assert (if wrong == "" { "" } else { "round ${round} step ${step} change ${what}: ${wrong}" }) == ""
+        }
+    }
+}
+
+/// A page that scrolls: something above the list, the list at its full length and something below.
+priv struct Paged { list: List, sizes: Vec<f64>, above: f64, below: f64, tall: f64 = 500.0, offset: f64 = 0.0, cells: Vec<Placed> = [], binds: Vec<Bind> = [] }
+
+priv fn Paged.most(p: Paged) -> f64 { (p.above + p.list.content_len() + p.below - p.tall).max(0.0) }
+
+priv fn Paged.settle(mut p: Paged) {
+    for _ in 0..12 {
+        for b in std.mem.take(mut p.binds) { p.list.drawn(b.slot, b.index) }
+        let cells: Vec<Cell> = []
+        for slot in 0..p.list.slots.len() {
+            let c = p.list.slots[slot]
+            if c.made && c.drawn is .Some(i) && i < p.sizes.len() { cells.push(Cell { slot, size: layout.Size { w: 300.0, h: p.sizes[i] } }) }
+        }
+        let page = Page { start: p.above, offset: p.offset, viewport: p.tall, max: p.most() }
+        let up = p.list.update(Layout { size: layout.Size { w: 300.0, h: p.list.content_len() }, cells: move cells, page: .Some(page) })
+        for x in up.scrolls {
+            match x {
+                .By(d) => p.offset += d,
+                .To { offset, .. } => p.offset = offset,
+            }
+        }
+        p.offset = p.offset.max(0.0).min(p.most())
+        p.cells = move up.cells
+        p.binds = move up.binds
+        if !up.again { return }
+    }
+}
+
+priv fn Paged.wrong(p: Paged) -> str {
+    let at = p.above
+    for i in 0..p.sizes.len() {
+        let len = p.list.measured_size(i) ?? p.list.options.estimated
+        if at + len > p.offset && at < p.offset + p.tall {
+            let found = false
+            for c in p.cells {
+                if c.index == i { found = (p.above + c.rect.y - at).abs() < 0.001 && c.rect.h == p.sizes[i] }
+            }
+            if !found { return "row ${i} is not at ${at}, with the page at ${p.offset}" }
+        }
+        at += len
+    }
+    ""
+}
+
+test "random changes in a page never misplace a row in view" {
+    let noise = Noise { state: 1234 }
+    for round in 0..6 {
+        let p = Paged { list: List.new(200, Options { in_page: true }), sizes: Vec.filled<f64>(200, 0.0), above: 300.0 * round.to_f64(), below: 250.0 }
+        for i in 0..200 { p.sizes[i] = 10.0 + next_below(mut noise, 120).to_f64() }
+        p.settle()
+        assert p.wrong() == ""
+        for step in 0..40 {
+            let n = p.sizes.len()
+            let what = next_below(mut noise, 5)
+            // The first row that starts in view stays where the reader sees it when rows above it change.
+            let read = first_read(p.list)
+            let top = in_viewport(p.list, read)
+            let holds = false
+            match what {
+                0 => p.offset = next_below(mut noise, 14_000).to_f64().min(p.most()),
+                1 => p.offset = (p.offset + next_below(mut noise, 500).to_f64() - 250.0).max(0.0).min(p.most()),
+                2 => {
+                    let at = next_below(mut noise, n)
+                    let removed = std.num.min(next_below(mut noise, 4), n - at - 1)
+                    let inserted = next_below(mut noise, 4)
+                    holds = p.offset > p.above && at + removed <= read
+                    if holds { read = read - removed + inserted }
+                    p.list.splice(at, removed, inserted)
+                    for _ in 0..removed { let _ = p.sizes.remove(at)? }
+                    for _ in 0..inserted { p.sizes.insert(at, 10.0 + next_below(mut noise, 120).to_f64())? }
+                },
+                3 => p.sizes[next_below(mut noise, n)] = 10.0 + next_below(mut noise, 120).to_f64(),
+                // What is above the list grows or shrinks, and the page scrolls along as it anchors.
+                _ => {
+                    let by = next_below(mut noise, 200).to_f64() - 100.0
+                    p.above = (p.above + by).max(0.0)
+                },
+            }
+            p.settle()
+            let wrong = p.wrong()
+            assert (if wrong == "" { "" } else { "round ${round} step ${step} change ${what}: ${wrong}" }) == ""
+            if holds && p.offset > p.above && p.offset < p.most() {
+                let moved = in_viewport(p.list, read) - top
+                assert (if moved.abs() < 0.01 { "" } else { "round ${round} step ${step}: row ${read} by ${moved}" }) == ""
+            }
+        }
+    }
+}
+
+test "rows that arrive above a list in a page do not take its window along" {
+    let p = Paged { list: List.new(400, Options { in_page: true }), sizes: Vec.filled<f64>(400, 50.0), above: 200.0, below: 0.0 }
+    p.offset = 10_200.0
+    p.settle()
+    assert p.list.offset == 10_000.0
+    p.list.splice(0, 0, 100)
+    for _ in 0..100 { p.sizes.push(50.0) }
+    let page = Page { start: p.above, offset: p.offset, viewport: p.tall, max: p.most() }
+    let up = p.list.update(Layout { size: layout.Size { w: 300.0, h: p.list.content_len() }, page: .Some(page) })
+    assert up.scrolls == [Scroll.By(5000.0)]
+    // The same rows show, so the cells only learn their new indices.
+    assert p.list.offset == 15_000.0
+    for b in up.binds { assert b.index >= 290 }
+}

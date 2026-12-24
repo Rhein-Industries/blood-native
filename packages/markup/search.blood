@@ -1,0 +1,363 @@
+// Ported from nsh crates/nsh-base/src/text_view/search.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Searching a document and showing the matches in it. Ranges are of the document's plain text
+/// ([[Document.plain_text]]), so a match can run over differently formatted text, from one block
+/// into the next, and count as one.
+namespace markup
+
+/// A range of a text in bytes: `start` included, `end` not.
+@derive(Copy, Eq, Show)
+pub struct TextRange { pub start: u64 = 0, pub end: u64 = 0 }
+
+/// What counts as a match of [[find_text]].
+@derive(Copy, Eq, Show)
+pub struct FindOptions {
+    /// Letters match only in the same case.
+    pub match_case: bool = false
+    /// A match has no letter, digit or `_` right before or after it.
+    pub whole_word: bool = false
+}
+
+/// The matches of `query` in `text`, in order, none overlapping another. An empty `query` has none.
+pub fn find_text(text: str, query: str, options: FindOptions = FindOptions {}) -> Vec<TextRange> {
+    let wanted = scalars(query, options.match_case)
+    let out: Vec<TextRange> = []
+    if wanted.is_empty() { return move out }
+    let back = failure_table(wanted)
+    let matched: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        at += char_len(c)
+        let folded = if options.match_case { c } else { fold(c) }
+        while matched > 0 && wanted[matched] != folded { matched = back[matched - 1] }
+        if wanted[matched] == folded { matched += 1 }
+        if matched < wanted.len() { continue }
+        let start = at
+        for _ in 0..wanted.len() { start = std.text.char_start_before(text, start) }
+        if options.whole_word && !is_whole_word(text, start, at) {
+            matched = back[matched - 1]
+            continue
+        }
+        out.push(TextRange { start, end: at })
+        matched = 0
+    }
+    move out
+}
+
+/// The matches of `query` in the document's plain text, for [[SearchMarks.new]].
+pub fn Document.find(d: Document, query: str, options: FindOptions = FindOptions {}) -> Vec<TextRange> {
+    find_text(d.plain_text(), query, options)
+}
+
+priv fn fold(c: u32) -> u32 {
+    if c < 0x80 { return if c >= 0x41 && c <= 0x5a { c + 32 } else { c } }
+    std.text.fold_char(std.text.Char(c))
+}
+
+priv fn scalars(text: str, match_case: bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        out.push(if match_case { c } else { fold(c) })
+        at += char_len(c)
+    }
+    move out
+}
+
+/// For each prefix of `wanted` the length of its longest proper prefix that also ends it: where a
+/// search goes on after a mismatch, so that it never reads the text twice.
+fn failure_table(wanted: Vec<u32>) -> Vec<u64> {
+    let back: Vec<u64> = [0 for _ in 0..wanted.len()]
+    let length: u64 = 0
+    for i in 1..wanted.len() {
+        while length > 0 && wanted[i] != wanted[length] { length = back[length - 1] }
+        if wanted[i] == wanted[length] { length += 1 }
+        back[i] = length
+    }
+    move back
+}
+
+priv fn is_whole_word(text: str, start: u64, end: u64) -> bool {
+    if char_before(text, start) is .Some(c) { if is_alphanumeric(c) || c == '_' { return false } }
+    if char_after(text, end) is .Some(c) { if is_alphanumeric(c) || c == '_' { return false } }
+    true
+}
+
+/// The matches to show in a document, put in order and apart from each other.
+pub struct SearchMarks {
+    priv ranges: Vec<Marked>
+    priv current: Option<u32>
+}
+
+/// A range with its place among the ranges given.
+@derive(Copy, Eq, Ord)
+priv struct Marked { start: u64, end: u64, index: u32 }
+
+/// The matches at `ranges` of the document's plain text; the one at `current` in `ranges` is the
+/// current one. They may be in any order. Of overlapping ranges the later one keeps what the
+/// earlier one leaves of it; empty ones are dropped.
+pub fn SearchMarks.new(ranges: Vec<TextRange>, current: Option<u32>) -> SearchMarks {
+    let sorted: Vec<Marked> = Vec.with_capacity(ranges.len())
+    for i in 0..ranges.len() {
+        if ranges[i].start < ranges[i].end { sorted.push(Marked { start: ranges[i].start, end: ranges[i].end, index: i.to_u32() }) }
+    }
+    sorted.sort()
+    let apart: Vec<Marked> = Vec.with_capacity(sorted.len())
+    let before: u64 = 0
+    for r in sorted {
+        let start = std.num.max<u64>(r.start, before)
+        if start < r.end {
+            apart.push(Marked { start, end: r.end, index: r.index })
+            before = r.end
+        }
+    }
+    SearchMarks { ranges: move apart, current }
+}
+
+/// Whether there is nothing to show.
+pub fn SearchMarks.is_empty(m: SearchMarks) -> bool { m.ranges.is_empty() }
+
+/// `d` with its matches as [[Inline]]`.SearchMatch`. Its plain text stays the same. A match in a
+/// code block, a formula, an image's `alt` or a custom node counts, but is not marked.
+pub fn SearchMarks.document(m: SearchMarks, d: Document) -> Document {
+    let blocks: Vec<Block> = Vec.with_capacity(d.blocks.len())
+    let at: u64 = 0
+    for block in d.blocks {
+        if at > 0 { at += 2 }
+        blocks.push(m.block(block, at) ?? block.clone())
+        at += text_length(block)
+    }
+    Document { blocks: move blocks, footnotes: d.footnotes.clone() }
+}
+
+/// The block whose plain text starts at `start` of the document's (see [[Document.block_ranges]])
+/// with its matches marked; `None` when none touches it. A view that keeps its blocks marks only
+/// those it shows, and moving the current match changes only the two blocks it leaves and enters.
+pub fn SearchMarks.block(m: SearchMarks, block: Block, start: u64) -> Option<Block> {
+    let marker = MarkWalk { at: start, next: m.first_after(start) }
+    if marker.next >= m.ranges.len() || m.ranges[marker.next].start >= start + text_length(block) { return .None }
+    .Some(marker.block(m, block.clone()))
+}
+
+/// The first range that ends after `at`.
+priv fn SearchMarks.first_after(m: SearchMarks, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = m.ranges.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if m.ranges[middle].end <= at { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Where each block's text is in the document's plain text.
+pub fn Document.block_ranges(d: Document) -> Vec<TextRange> {
+    let out: Vec<TextRange> = Vec.with_capacity(d.blocks.len())
+    let at: u64 = 0
+    for block in d.blocks {
+        if at > 0 { at += 2 }
+        let start = at
+        at += text_length(block)
+        out.push(TextRange { start, end: at })
+    }
+    move out
+}
+
+/// The place of the block that the byte `at` of the document's plain text is in, to scroll to a
+/// match: the block after it for the blank line between two, the last one past the end, `None` in an
+/// empty document.
+pub fn Document.block_at(d: Document, at: u64) -> Option<u64> {
+    if d.blocks.is_empty() { return .None }
+    let end: u64 = 0
+    for i in 0..d.blocks.len() {
+        if end > 0 { end += 2 }
+        end += text_length(d.blocks[i])
+        if at < end { return .Some(i) }
+    }
+    .Some(d.blocks.len() - 1)
+}
+
+/// The length of a block's plain text, without writing it.
+fn text_length(block: Block) -> u64 {
+    match block {
+        .Paragraph { content, .. } | .Heading { content, .. } => content_length(content)
+        .Quote { children, .. } => blocks_length(children, 2)
+        .List { items, .. } => {
+            let length = gaps(items.len())
+            for item in items { length += blocks_length(item.children, 1) }
+            length
+        }
+        .Code { code } => trim_end_newlines(code.code).len()
+        .Math { tex } => tex.len()
+        .Table { table } => {
+            let length = gaps(table.rows.len() + (if table.head.is_empty() { 0 } else { 1 }))
+            length += row_length(table.head)
+            for row in table.rows { length += row_length(row) }
+            length
+        }
+        .Rule => 0
+        .Details { summary, children, .. } => content_length(summary) + (if children.is_empty() { 0 } else { 2 + blocks_length(children, 2) })
+        .Custom { node } => node_length(node)
+    }
+}
+
+/// The separators between `count` parts.
+priv fn gaps(count: u64) -> u64 { if count > 0 { count - 1 } else { 0 } }
+
+priv fn blocks_length(blocks: Vec<Block>, separator: u64) -> u64 {
+    let length = gaps(blocks.len()) * separator
+    for block in blocks { length += text_length(block) }
+    length
+}
+
+priv fn row_length(row: Vec<TableCell>) -> u64 {
+    let length = gaps(row.len())
+    for cell in row { length += content_length(cell.content) }
+    length
+}
+
+priv fn content_length(content: Vec<Inline>) -> u64 {
+    let length: u64 = 0
+    for inline in content { length += inline_length(inline) }
+    length
+}
+
+fn inline_length(inline: Inline) -> u64 {
+    match inline {
+        .Text { text } | .Keyboard { text } => text.len()
+        .Code { code } => code.len()
+        .Math { tex } => tex.len()
+        .Strong { content }
+        | .Emphasis { content }
+        | .Strikethrough { content }
+        | .Underline { content }
+        | .Highlight { content, .. }
+        | .SearchMatch { content, .. }
+        | .TextStyle { content, .. }
+        | .Superscript { content }
+        | .Subscript { content }
+        | .Small { content }
+        | .Link { content, .. } => content_length(content)
+        .Image { image } => image.alt.len()
+        .Break => 1
+        .FootnoteReference { index, .. } => 2 + std.text.decimal_len(index.to_u64())
+        .Custom { node } => node_length(node)
+    }
+}
+
+priv fn node_length(node: CustomNode) -> u64 {
+    if node.content.len() > 0 { return content_length(node.content) }
+    if node.children.len() > 0 { blocks_length(node.children, 2) } else { node.text.len() }
+}
+
+/// The walk over a document's plain text that marks the matches.
+@derive(Copy)
+priv struct MarkWalk {
+    /// Where the walk is in the plain text.
+    at: u64
+    /// The first range that may still meet the text from there on.
+    next: u64
+}
+
+priv fn MarkWalk.block(mut w: MarkWalk, m: SearchMarks, move block: Block) -> Block {
+    match move block {
+        .Paragraph { content, align } => .Paragraph { content: w.content(m, move content), align }
+        .Heading { level, content, anchor, align } => .Heading { level, content: w.content(m, move content), anchor: move anchor, align }
+        .Quote { children, alert } => .Quote { children: w.blocks(m, move children, 2), alert }
+        .List { ordered, start, loose, items } => {
+            let marked: Vec<ListItem> = Vec.with_capacity(items.len())
+            for item in move items {
+                if !marked.is_empty() { w.at += 1 }
+                let children = w.blocks(m, std.mem.take(mut item.children), 1)
+                marked.push(ListItem { checked: item.checked, children: move children })
+            }
+            .List { ordered, start, loose, items: move marked }
+        }
+        .Table { table } => {
+            let head = std.mem.take(mut table.head)
+            let has_head = !head.is_empty()
+            let marked_head = if has_head { w.row(m, move head) } else { move head }
+            let rows: Vec<Vec<TableCell>> = Vec.with_capacity(table.rows.len())
+            let source = std.mem.take(mut table.rows)
+            for row in move source {
+                if has_head || !rows.is_empty() { w.at += 1 }
+                rows.push(w.row(m, move row))
+            }
+            .Table { table: Table { align: std.mem.take(mut table.align), head: move marked_head, rows: move rows } }
+        }
+        .Details { open, summary, children } => {
+            let marked = w.content(m, move summary)
+            if !children.is_empty() { w.at += 2 }
+            .Details { open, summary: move marked, children: w.blocks(m, move children, 2) }
+        }
+        // Code, formulas, rules and custom nodes count, unmarked.
+        other => {
+            w.at += text_length(other)
+            move other
+        }
+    }
+}
+
+priv fn MarkWalk.blocks(mut w: MarkWalk, m: SearchMarks, move blocks: Vec<Block>, separator: u64) -> Vec<Block> {
+    let out: Vec<Block> = Vec.with_capacity(blocks.len())
+    for block in move blocks {
+        if !out.is_empty() { w.at += separator }
+        out.push(w.block(m, move block))
+    }
+    move out
+}
+
+priv fn MarkWalk.row(mut w: MarkWalk, m: SearchMarks, move row: Vec<TableCell>) -> Vec<TableCell> {
+    let out: Vec<TableCell> = Vec.with_capacity(row.len())
+    for cell in move row {
+        if !out.is_empty() { w.at += 1 }
+        let content = w.content(m, std.mem.take(mut cell.content))
+        out.push(TableCell { content: move content, colspan: cell.colspan })
+    }
+    move out
+}
+
+priv fn MarkWalk.content(mut w: MarkWalk, m: SearchMarks, move content: Vec<Inline>) -> Vec<Inline> {
+    let out: Vec<Inline> = Vec.with_capacity(content.len())
+    for inline in move content {
+        match move take_format(move inline) {
+            .Formatted(format, inner) => out.push(Format.of(move format, w.content(m, move inner)))
+            .Other(.Text { text }) => w.text(m, text, mut out)
+            .Other(.Link { url, title, content: inner }) => out.push(.Link { url: move url, title: move title, content: w.content(m, move inner) })
+            // Code, formulas, images, breaks, footnote numbers and custom nodes count, unmarked.
+            .Other(other) => {
+                w.at += inline_length(other)
+                out.push(move other)
+            }
+        }
+    }
+    move out
+}
+
+/// `text` into `out`, the parts that ranges cover as matches. A range that starts or ends inside a
+/// character takes the whole of it.
+priv fn MarkWalk.text(mut w: MarkWalk, m: SearchMarks, text: str, mut out: Vec<Inline>) {
+    let from = w.at
+    let to = from + text.len()
+    w.at = to
+    while w.next < m.ranges.len() && m.ranges[w.next].end <= from { w.next += 1 }
+    let done: u64 = 0
+    while w.next < m.ranges.len() && m.ranges[w.next].start < to {
+        let r = m.ranges[w.next]
+        let start = std.num.max<u64>(if r.start > from { text.floor_char_boundary(r.start - from) } else { 0 }, done)
+        let end = std.num.min<u64>(r.end - from, text.len())
+        while !text.is_char_boundary(end) { end += 1 }
+        if start < end {
+            if start > done { out.push(.Text { text: cut(text, done, start) }) }
+            let is_current = m.current is .Some(i) && i == r.index
+            out.push(.SearchMatch { index: r.index, current: is_current, content: [.Text { text: cut(text, start, end) }] })
+            done = end
+        }
+        // One that goes on past this text is met again in the next.
+        if r.end > to { break }
+        w.next += 1
+    }
+    if done < text.len() { out.push(.Text { text: cut(text, done, text.len()) }) }
+}

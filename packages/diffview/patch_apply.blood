@@ -1,0 +1,178 @@
+// Ported from nsh crates/nsh-base/src/diff/patch.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What the hunks of a patch show, and applying them.
+namespace diffview
+
+/// A line of each side, from 0.
+@derive(Copy, Eq, Show)
+pub struct Place { pub old: u64 = 0, pub new: u64 = 0 }
+
+/// The two texts the hunks of a patch show: only their lines, which is all a pull request's diff gives.
+@derive(Eq, Show)
+pub struct PatchTexts {
+    pub old: str = ""
+    pub new: str = ""
+    /// For each hunk, where its lines start in the files, to number them.
+    pub starts: Vec<Place> = []
+}
+
+/// A hunk's first line in its file, from 0.
+priv fn file_line(start: u64, count: u64) -> u64 { if count == 0 || start == 0 { start } else { start - 1 } }
+
+pub fn PatchHunk.place(h: PatchHunk) -> Place {
+    Place { old: file_line(h.old_start, h.old_count), new: file_line(h.new_start, h.new_count) }
+}
+
+pub fn FilePatch.texts(f: FilePatch) -> PatchTexts {
+    let out = PatchTexts {}
+    for h in f.hunks {
+        out.starts.push(h.place())
+        for i in 0..h.lines.len() {
+            let broken = i + 1 == h.lines.len() || !(h.lines[i + 1] is .NoNewline)
+            match h.lines[i] {
+                .Context(line) => {
+                    push_line(mut out.old, line, broken)
+                    push_line(mut out.new, line, broken)
+                }
+                .Deleted(line) => push_line(mut out.old, line, broken)
+                .Added(line) => push_line(mut out.new, line, broken)
+                .NoNewline => {}
+            }
+        }
+    }
+    move out
+}
+
+priv fn push_line(mut text: str, line: str, broken: bool) {
+    text.push(line)
+    if broken { text.push("\n") }
+}
+
+/// Each run of deleted and added lines, as lines of the texts of `texts`. Hunks that touch make one
+/// run; lines the patch skips between two hunks, as `git diff -U0` does, end it.
+pub fn FilePatch.blocks(f: FilePatch) -> Vec<Hunk> {
+    let at = Place {}
+    let out: Vec<Hunk> = []
+    let open = false
+    let end: Option<Place> = .None
+    for h in f.hunks {
+        let start = h.place()
+        if end is .Some(e) && (start.old > e.old || start.new > e.new) { open = false }
+        end = .Some(Place { old: start.old.saturating_add(h.old_count), new: start.new.saturating_add(h.new_count) })
+        for line in h.lines {
+            if line is .NoNewline { continue }
+            if line is .Context(_) {
+                open = false
+                at = Place { old: at.old + 1, new: at.new + 1 }
+                continue
+            }
+            if !open { out.push(Hunk { old: span(at.old, at.old), new: span(at.new, at.new) }) }
+            open = true
+            let last = out.len() - 1
+            if line is .Deleted(_) {
+                at.old += 1
+                out[last].old.end = at.old
+            } else {
+                at.new += 1
+                out[last].new.end = at.new
+            }
+        }
+    }
+    move out
+}
+
+/// For each hunk, the first of its lines in the texts of `texts`.
+pub fn FilePatch.text_starts(f: FilePatch) -> Vec<Place> {
+    let at = Place {}
+    let out: Vec<Place> = []
+    for h in f.hunks {
+        out.push(at)
+        for line in h.lines {
+            match line {
+                .Context(_) => at = Place { old: at.old + 1, new: at.new + 1 }
+                .Deleted(_) => at.old += 1
+                .Added(_) => at.new += 1
+                .NoNewline => {}
+            }
+        }
+    }
+    move out
+}
+
+/// Why a patch does not fit a text. Lines count from 1.
+@derive(Eq, Show, Copy)
+pub enum ApplyError {
+    /// A binary patch has no lines to apply.
+    Binary
+    /// The hunk at old line `hunk` starts before the last one ends, or past the text.
+    OutOfPlace { hunk: u64 }
+    /// The hunk at old line `hunk` expects another line `line`.
+    Mismatch { hunk: u64, line: u64 }
+}
+
+pub fn ApplyError.message(e: ApplyError) -> str {
+    match e {
+        .Binary => "a binary patch has no lines to apply"
+        .OutOfPlace { hunk } => "the hunk at old line $hunk is out of place"
+        .Mismatch { hunk, line } => "the hunk at old line $hunk does not match old line $line"
+    }
+}
+
+/// The new file's text from the old one's. The lines the hunks show must be exactly where their headers
+/// say. The text ends with a line break as the old one does, unless a hunk that reaches its end says
+/// otherwise.
+pub fn FilePatch.apply(f: FilePatch, old: str) -> str fails { ApplyError } {
+    if f.binary { fail ApplyError.Binary }
+    let lines = lines_of(old)
+    let count = lines.count()
+    let text = ""
+    let any = false
+    let at: u64 = 0
+    let final_newline = lines.final_newline || old.len() == 0
+    for h in f.hunks {
+        let start = h.place().old
+        if start < at || start > count { fail ApplyError.OutOfPlace { hunk: h.old_start } }
+        while at < start {
+            next_line(mut text, mut any, lines.line(old, at))
+            at += 1
+        }
+        // Whether the last new line of this hunk ends the file without a line break.
+        let bare = false
+        let was_new = false
+        for l in h.lines {
+            match l {
+                .Context(line) => {
+                    if at >= count || !lines.line(old, at).eq(line) { fail ApplyError.Mismatch { hunk: h.old_start, line: at + 1 } }
+                    at += 1
+                    next_line(mut text, mut any, line)
+                    was_new = true
+                    bare = false
+                }
+                .Deleted(line) => {
+                    if at >= count || !lines.line(old, at).eq(line) { fail ApplyError.Mismatch { hunk: h.old_start, line: at + 1 } }
+                    at += 1
+                    was_new = false
+                }
+                .Added(line) => {
+                    next_line(mut text, mut any, line)
+                    was_new = true
+                    bare = false
+                }
+                .NoNewline => if was_new { bare = true }
+            }
+        }
+        if at == count { final_newline = !bare }
+    }
+    while at < count {
+        next_line(mut text, mut any, lines.line(old, at))
+        at += 1
+    }
+    if any && final_newline { text.push("\n") }
+    move text
+}
+
+/// Adds a line, after the line break of the one before.
+priv fn next_line(mut text: str, mut any: bool, line: str) {
+    if any { text.push("\n") }
+    any = true
+    text.push(line)
+}

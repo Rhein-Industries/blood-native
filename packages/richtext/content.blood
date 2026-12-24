@@ -28,6 +28,15 @@ pub fn ContentMatch.match_type(m: ContentMatch, schema: Schema, kind: NodeType) 
     .None
 }
 
+/// Whether whatever may come next leaves the match as it is.
+priv fn is_settled(m: ContentMatch, schema: Schema) -> bool {
+    let state = schema.state(m)
+    for e in state.next {
+        if e.state != m.state { return false }
+    }
+    true
+}
+
 /// The match after the children `start` to `end` of `content`, if they fit.
 pub fn ContentMatch.match_fragment(m: ContentMatch, schema: Schema, content: Fragment, start: u64, end: u64) -> Option<ContentMatch> {
     let at = m
@@ -78,35 +87,81 @@ pub fn ContentMatch.edge(m: ContentMatch, schema: Schema, i: u64) -> ContentEdge
 /// The nodes to put before the children of `after` from `start` on so that they fit here and, with
 /// `to_end`, end the content. None when nodes made from nothing cannot do it.
 pub fn ContentMatch.fill_before(m: ContentMatch, schema: Schema, after: Fragment, to_end: bool, start: u64) -> Option<Fragment> {
-    let seen: Vec<u32> = [m.state]
+    fill_below(m, schema, after, to_end, start, NO_FILL)
+}
+
+/// As `fill_before`, only with types of a lower fill rank than `rank`.
+priv fn fill_below(m: ContentMatch, schema: Schema, after: Fragment, to_end: bool, start: u64, rank: u32) -> Option<Fragment> {
     let kinds: Vec<NodeType> = []
-    if !search_fill(m, schema, after, to_end, start, mut seen, mut kinds) { return .None }
+    if !search_fill(m, schema, after, to_end, start, .Some(rank), mut kinds) { return .None }
     let nodes: Vec<Node> = []
     for kind in kinds { nodes.push(kind.create_and_fill(schema, Attrs.new(), Fragment.new(), [])?) }
     .Some(Fragment.of(move nodes))
 }
 
-/// Leaves in `kinds` the first path of types that makes the rest fit.
-priv fn search_fill(m: ContentMatch, schema: Schema, after: Fragment, to_end: bool, start: u64, mut seen: Vec<u32>, mut kinds: Vec<NodeType>) -> bool {
-    if m.match_fragment(schema, after, start, after.len()) is .Some(end) {
-        if (!to_end || end.valid_end(schema)) && all_fillable(schema, kinds) { return true }
-    }
-    for i in 0..m.edge_count(schema) {
-        let e = m.edge(schema, i)
-        if !is_generatable(e.kind) || seen.contains(e.next.state) { continue }
-        seen.push(e.next.state)
+@derive(Copy) priv struct FillStep { at: ContentMatch, edge: u64 = 0 }
+
+/// Leaves in `kinds` the first path of types that makes the rest fit. With `below`, only through
+/// types of a lower fill rank.
+priv fn search_fill(m: ContentMatch, schema: Schema, after: Fragment, to_end: bool, start: u64, below: Option<u32>, mut kinds: Vec<NodeType>) -> bool {
+    if is_filled(m, schema, after, to_end, start) { return true }
+    let seen: Vec<bool> = Vec.filled(schema.matches.len(), false)
+    seen[m.state.to_u64()] = true
+    // The matches on the way, each after one more of `kinds`.
+    let path: Vec<FillStep> = [FillStep { at: m }]
+    while path.len() > 0 {
+        let last = path.len() - 1
+        let here = path[last]
+        if here.edge == here.at.edge_count(schema) {
+            path.truncate(last)
+            kinds.truncate(last.saturating_sub(1))
+            continue
+        }
+        path[last].edge += 1
+        let e = here.at.edge(schema, here.edge)
+        if !is_generatable(e.kind) || seen[e.next.state.to_u64()] { continue }
+        if below is .Some(rank) && fill_rank(schema, e.kind) >= rank { continue }
+        seen[e.next.state.to_u64()] = true
         kinds.push(e.kind)
-        if search_fill(e.next, schema, after, to_end, start, mut seen, mut kinds) { return true }
-        kinds.truncate(kinds.len() - 1)
+        if is_filled(e.next, schema, after, to_end, start) { return true }
+        path.push(FillStep { at: e.next })
     }
     false
 }
 
-priv fn all_fillable(schema: Schema, kinds: Vec<NodeType>) -> bool {
-    for kind in kinds {
-        if kind.create_and_fill(schema, Attrs.new(), Fragment.new(), []) is .None { return false }
+priv fn is_filled(m: ContentMatch, schema: Schema, after: Fragment, to_end: bool, start: u64) -> bool {
+    let .Some(end) = m.match_fragment(schema, after, start, after.len()) else { return false }
+    !to_end || end.valid_end(schema)
+}
+
+/// The rank of a type that cannot be made from nothing.
+priv const NO_FILL: u32 = 0xffffffff
+
+/// A type made from nothing is filled with types of lower ranks only, so that filling ends.
+priv fn fill_rank(schema: Schema, kind: NodeType) -> u32 { schema.nodes[kind.index.to_u64()].fill_rank }
+
+/// Ranks the types of a schema. What fills a type is what its content allows first; where that leads
+/// back to the type itself, as when a blockquote comes first of the blocks it may hold, it is the
+/// first that does not.
+priv fn rank_fills(mut s: Schema) {
+    for around in [false, true] {
+        let again = true
+        while again {
+            again = false
+            for i in 0..s.nodes.len() {
+                let kind = s.nodes[i].kind
+                if s.nodes[i].fill_rank != NO_FILL || !is_generatable(kind) { continue }
+                let kinds: Vec<NodeType> = []
+                let below: Option<u32> = if around { .Some(NO_FILL) } else { .None }
+                if !search_fill(kind.content_match(), s, Fragment.new(), true, 0, below, mut kinds) { continue }
+                let rank: u32 = 0
+                for k in kinds { rank = std.num.max<u32>(rank, fill_rank(s, k).saturating_add(1)) }
+                if rank == NO_FILL { continue }
+                s.nodes[i].fill_rank = rank
+                again = true
+            }
+        }
     }
-    true
 }
 
 @derive(Copy) priv struct WrapStep { state: ContentMatch, kind: NodeType, via: u64 }
@@ -363,58 +418,58 @@ priv fn nfa_add(mut nfa: Nfa, expr: Expr, from: u64) -> Vec<EdgeRef> {
     }
 }
 
-/// The states reached from `state` over null edges, sorted.
-priv fn null_from(nfa: Nfa, state: u64) -> Vec<u64> {
+/// The states reached from `states` over null edges, sorted.
+priv fn null_from(nfa: Nfa, move states: Vec<u64>) -> Vec<u64> {
+    let seen: Vec<bool> = Vec.filled(nfa.states.len(), false)
     let found: Vec<u64> = []
-    scan_null(nfa, state, mut found)
+    let open = move states
+    while open.try_pop() is .Some(state) {
+        if seen[state] { continue }
+        seen[state] = true
+        let edges = nfa.states[state].view_of()
+        // One that only leads on does not count itself.
+        if !(edges.len == 1 && edges[0].term is .None && edges[0].to is .Some(_)) { found.push(state) }
+        for e in edges {
+            if e.term is .None && e.to is .Some(to) { open.push(to) }
+        }
+    }
     found.sort_u64()
     found
 }
 
-priv fn scan_null(nfa: Nfa, state: u64, mut found: Vec<u64>) {
-    let edges = nfa.states[state].view_of()
-    if edges.len == 1 && edges[0].term is .None {
-        if edges[0].to is .Some(to) {
-            scan_null(nfa, to, mut found)
-            return
-        }
-    }
-    found.push(state)
-    for e in edges {
-        if e.term is .None && e.to is .Some(to) && !found.contains(to) { scan_null(nfa, to, mut found) }
-    }
-}
-
-priv struct StateSet { states: Vec<u64>, index: u32 }
 priv struct TermSet { kind: u32, states: Vec<u64> }
 
-/// Adds the state that stands for all of `states`, and those it leads to; its index.
-priv fn add_state_set(nfa: Nfa, move states: Vec<u64>, mut known: Vec<StateSet>, mut out: Vec<MatchState>) -> u32 {
-    let terms: Vec<TermSet> = []
-    for state in states {
-        for e in nfa.states[state] {
-            if e.term is .Some(kind) && e.to is .Some(to) {
-                let at = terms.find_index({ t => t.kind == kind }) ?? terms.len()
-                if at == terms.len() { terms.push(TermSet { kind, states: [] }) }
-                for n in null_from(nfa, to) {
-                    if !terms[at].states.contains(n) { terms[at].states.push(n) }
+/// Adds the state that stands for all of `start`, and those it leads to; its index.
+priv fn add_state_sets(nfa: Nfa, move start: Vec<u64>, mut out: Vec<MatchState>) -> u32 {
+    let first = out.len()
+    let last = nfa.states.len() - 1
+    out.push(MatchState { valid_end: start.contains(last) })
+    // What each state from `first` on stands for.
+    let sets: Vec<Vec<u64>> = [move start]
+    let i: u64 = 0
+    while i < sets.len() {
+        let terms: Vec<TermSet> = []
+        for state in sets[i] {
+            for e in nfa.states[state] {
+                if e.term is .Some(kind) && e.to is .Some(to) {
+                    let at = terms.find_index({ t => t.kind == kind }) ?? terms.len()
+                    if at == terms.len() { terms.push(TermSet { kind, states: [] }) }
+                    terms[at].states.push(to)
                 }
             }
         }
-    }
-    let index = out.len()
-    out.push(MatchState { valid_end: states.contains(nfa.states.len() - 1) })
-    known.push(StateSet { states: move states, index: index.to_u32() })
-    for t in move terms {
-        let set = t.states.clone()
-        set.sort_u64()
-        let next = match known.find_index({ k => k.states == set }) {
-            .Some(i) => known[i].index,
-            .None => add_state_set(nfa, move set, mut known, mut out),
+        for t in terms {
+            let set = null_from(nfa, t.states.clone())
+            let next = sets.find_index({ s => s == set }) ?? sets.len()
+            if next == sets.len() {
+                out.push(MatchState { valid_end: set.contains(last) })
+                sets.push(set)
+            }
+            out[first + i].next.push(MatchEdge { kind: t.kind, state: (first + next).to_u32() })
         }
-        out[index].next.push(MatchEdge { kind: t.kind, state: next })
+        i += 1
     }
-    index.to_u32()
+    first.to_u32()
 }
 
 /// Compiles the content of the type `node` into `matches`; the state it starts in.
@@ -430,8 +485,7 @@ priv fn compile_content(node: str, content: str, types: Vec<NodeTypeData>, mut m
     nfa_connect(mut nfa, ends, last)
 
     let first = matches.len()
-    let known: Vec<StateSet> = []
-    let start = add_state_set(nfa, null_from(nfa, 0), mut known, mut matches)
+    let start = add_state_sets(nfa, null_from(nfa, [0]), mut matches)
     // A state that cannot end and goes on only through types that cannot be made from nothing
     // could never be filled.
     for i in first..matches.len() {

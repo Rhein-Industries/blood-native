@@ -1,0 +1,751 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/commands/base.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The commands of prosemirror-commands: deleting, joining, splitting, lifting, wrapping, selecting
+/// and marking. `Command` names them.
+namespace richtext
+
+/// Where a command puts its transaction.
+priv struct Out {
+    /// False when the caller only asks whether the command applies.
+    is_run: bool = true
+    tr: Option<Transaction> = .None
+}
+
+/// Hands over a transaction that scrolls the selection into view.
+priv fn send(mut out: Out, move tr: Transaction) {
+    tr.is_scrolling = true
+    out.tr = .Some(move tr)
+}
+
+priv fn put(mut out: Out, move tr: Transaction) { out.tr = .Some(move tr) }
+
+/// Selects what there is to select; a selection that does not fit changes nothing.
+priv fn select_in(mut tr: Transaction, selection: Selection) { if (try tr.set_selection(selection)) is .Err(_) { return } }
+
+priv fn select_found(mut tr: Transaction, selection: Option<Selection>) { if selection is .Some(x) { select_in(mut tr, x) } }
+
+priv fn step_in(mut tr: Transaction, schema: Schema, move step: Step) -> bool { !((try tr.transform.step(schema, move step)) is .Err(_)) }
+
+priv fn run_delete_selection(s: EditorState, mut out: Out) -> bool {
+    if s.selection.is_empty() { return false }
+    if out.is_run {
+        let tr = s.tr()
+        if (try tr.delete_selection(s.schema)) is .Err(_) { return false }
+        send(mut out, move tr)
+    }
+    true
+}
+
+/// The cursor, when it is at the start of its textblock.
+priv fn cursor_at_start(s: EditorState) -> Option<ResolvedPos> from { s } {
+    let p = resolve_in(s.doc, s.selection.cursor() ?? return .None)
+    if p.parent_offset == 0 { .Some(p) } else { .None }
+}
+
+/// The cursor, when it is at the end of its textblock.
+priv fn cursor_at_end(s: EditorState) -> Option<ResolvedPos> from { s } {
+    let p = resolve_in(s.doc, s.selection.cursor() ?? return .None)
+    if p.parent_offset >= p.parent().content.size { .Some(p) } else { .None }
+}
+
+/// Lifts the block that a position is in out of what is around it.
+priv fn lift_around(s: EditorState, p: ResolvedPos, mut out: Out) -> bool {
+    let .Some(range) = p.block_range(p) else { return false }
+    lift_blocks(s, range, mut out)
+}
+
+priv fn lift_blocks(s: EditorState, range: NodeRange, mut out: Out) -> bool {
+    let .Some(target) = lift_target(s.doc, s.schema, range) else { return false }
+    if out.is_run {
+        let tr = s.tr()
+        if (try tr.transform.lift(s.schema, range, target)) is .Err(_) { return false }
+        send(mut out, move tr)
+    }
+    true
+}
+
+/// The place between the innermost node with something before it and that. None at the start of an
+/// isolating node or of the document.
+priv fn cut_before(p: ResolvedPos) -> Option<u64> {
+    if p.parent().kind.is_isolating() { return .None }
+    let d = p.depth
+    while d > 0 {
+        d -= 1
+        if p.index(d) > 0 { return .Some(p.before(d + 1)) }
+        if p.node(d).kind.is_isolating() { return .None }
+    }
+    .None
+}
+
+/// As `cut_before`, with what comes after.
+priv fn cut_after(p: ResolvedPos) -> Option<u64> {
+    if p.parent().kind.is_isolating() { return .None }
+    let d = p.depth
+    while d > 0 {
+        d -= 1
+        if p.index(d) + 1 < p.node(d).len() { return .Some(p.after(d + 1)) }
+        if p.node(d).kind.is_isolating() { return .None }
+    }
+    .None
+}
+
+/// Whether there is a textblock at the start or, without `at_start`, the end of a node. With `only`
+/// each node on the way to it must have no other child.
+priv fn has_textblock_at(n: Node, at_start: bool, only: bool = false) -> bool {
+    let scan: view Node = n
+    while !scan.is_textblock() {
+        if scan.len() == 0 || (only && scan.len() != 1) { return false }
+        scan = scan.content.nodes[if at_start { 0 } else { scan.len() - 1 }]
+    }
+    true
+}
+
+/// The step that deletes from one position to another, when it leaves less than there was.
+priv fn deleting_step(s: EditorState, from: u64, to: u64) -> Option<Step> {
+    let step = replace_step(s.doc, s.schema, from, to, Slice.empty()) ?? return .None
+    if step is .Replace { from: a, to: b, slice, .. } { if slice.size() < b - a { return .Some(step) } }
+    .None
+}
+
+priv fn run_join_backward(s: EditorState, mut out: Out) -> bool {
+    let .Some(cursor) = cursor_at_start(s) else { return false }
+    let .Some(cut) = cut_before(cursor) else { return lift_around(s, cursor, mut out) }
+    let at = resolve_in(s.doc, cut)
+    let .Some(before) = at.node_before() else { return false }
+    if delete_barrier(s, at, mut out, false) { return true }
+    let ends_in_text = has_textblock_at(before, false)
+    if cursor.parent().content.size == 0 && (ends_in_text || is_node_selectable(before)) {
+        // An empty block goes, and with it what holds only that.
+        let depth = cursor.depth
+        while true {
+            if deleting_step(s, cursor.before(depth), cursor.after(depth)) is .Some(step) {
+                if out.is_run {
+                    let tr = s.tr()
+                    if !step_in(mut tr, s.schema, step) { return false }
+                    if ends_in_text {
+                        let found = Selection.find_from(tr.doc(), tr.transform.mapping.map(cut, .Before), .Backward)
+                        select_found(mut tr, found)
+                    } else {
+                        let found = Selection.node_at(tr.doc(), cut - before.size())
+                        select_found(mut tr, found)
+                    }
+                    send(mut out, move tr)
+                }
+                return true
+            }
+            if depth == 1 || cursor.node(depth - 1).len() > 1 { break }
+            depth -= 1
+        }
+    }
+    if before.is_atom() && at.depth + 1 == cursor.depth {
+        if out.is_run {
+            let tr = s.tr()
+            if (try tr.transform.delete(s.schema, cut - before.size(), cut)) is .Err(_) { return false }
+            send(mut out, move tr)
+        }
+        return true
+    }
+    false
+}
+
+priv fn run_join_forward(s: EditorState, mut out: Out) -> bool {
+    let .Some(cursor) = cursor_at_end(s) else { return false }
+    let .Some(cut) = cut_after(cursor) else { return false }
+    let at = resolve_in(s.doc, cut)
+    let .Some(after) = at.node_after() else { return false }
+    if delete_barrier(s, at, mut out, true) { return true }
+    let starts_in_text = has_textblock_at(after, true)
+    if cursor.parent().content.size == 0 && (starts_in_text || is_node_selectable(after)) {
+        if deleting_step(s, cursor.before(cursor.depth), cursor.after(cursor.depth)) is .Some(step) {
+            if out.is_run {
+                let tr = s.tr()
+                if !step_in(mut tr, s.schema, step) { return false }
+                let next = tr.transform.mapping.map(cut, .After)
+                let found = if starts_in_text { Selection.find_from(tr.doc(), next, .Forward) } else { Selection.node_at(tr.doc(), next) }
+                select_found(mut tr, found)
+                send(mut out, move tr)
+            }
+            return true
+        }
+    }
+    if after.is_atom() && at.depth + 1 == cursor.depth {
+        if out.is_run {
+            let tr = s.tr()
+            if (try tr.transform.delete(s.schema, cut, cut + after.size())) is .Err(_) { return false }
+            send(mut out, move tr)
+        }
+        return true
+    }
+    false
+}
+
+priv fn run_join_text(s: EditorState, forward: bool, mut out: Out) -> bool {
+    let .Some(cursor) = (if forward { cursor_at_end(s) } else { cursor_at_start(s) }) else { return false }
+    let .Some(cut) = (if forward { cut_after(cursor) } else { cut_before(cursor) }) else { return false }
+    join_text_around(s, cut, mut out)
+}
+
+/// Joins the textblocks right before and after a place, however deep each is.
+priv fn join_text_around(s: EditorState, cut: u64, mut out: Out) -> bool {
+    let at = resolve_in(s.doc, cut)
+    if at.node_before() is .None || at.node_after() is .None { return false }
+    let from = cut - 1
+    let n: view Node = at.parent().content.nodes[at.index(at.depth) - 1]
+    while !n.is_textblock() {
+        if n.kind.is_isolating() || n.len() == 0 { return false }
+        n = n.content.nodes[n.len() - 1]
+        from -= 1
+    }
+    let to = cut + 1
+    n = at.parent().content.nodes[at.index(at.depth)]
+    while !n.is_textblock() {
+        if n.kind.is_isolating() || n.len() == 0 { return false }
+        n = n.content.nodes[0]
+        to += 1
+    }
+    let .Some(step) = replace_step(s.doc, s.schema, from, to, Slice.empty()) else { return false }
+    let fits = match step {
+        .Replace { from: a, slice, .. } => a == from && slice.size() < to - from,
+        .ReplaceAround { from: a, .. } => a == from,
+        _ => false,
+    }
+    if !fits { return false }
+    if out.is_run {
+        let tr = s.tr()
+        if !step_in(mut tr, s.schema, step) { return false }
+        select_in(mut tr, Selection.cursor_at(from))
+        send(mut out, move tr)
+    }
+    true
+}
+
+/// Selects the node before or after an empty selection, when nothing is in between.
+priv fn run_select_node(s: EditorState, forward: bool, mut out: Out) -> bool {
+    if !s.selection.is_empty() { return false }
+    let head = resolve_in(s.doc, s.selection.head())
+    let cut = head.pos
+    if head.parent().is_textblock() {
+        if (if forward { head.parent_offset < head.parent().content.size } else { head.parent_offset > 0 }) { return false }
+        cut = (if forward { cut_after(head) } else { cut_before(head) }) ?? return false
+    }
+    let at = resolve_in(s.doc, cut)
+    let .Some(n) = (if forward { at.node_after() } else { at.node_before() }) else { return false }
+    if !is_node_selectable(n) { return false }
+    if out.is_run {
+        let tr = s.tr()
+        select_found(mut tr, Selection.node_at(s.doc, if forward { cut } else { cut - n.size() }))
+        send(mut out, move tr)
+    }
+    true
+}
+
+/// Joins the selected block, or the nearest around the selection that can be, with the one next to it.
+priv fn run_join_blocks(s: EditorState, down: bool, mut out: Out) -> bool {
+    let place = if down { s.selection.to() } else { s.selection.from() }
+    let selected = s.selection.selected_node(s.doc)
+    let point = place
+    if selected is .Some(n) {
+        if n.is_textblock() || !can_join(s.doc, s.schema, place) { return false }
+    } else {
+        point = join_point(s.doc, s.schema, place, if down { .Forward } else { .Backward }) ?? return false
+    }
+    if out.is_run {
+        let tr = s.tr()
+        if (try tr.transform.join(s.schema, point)) is .Err(_) { return false }
+        if !down && selected is .Some(_) {
+            let before: u64 = match resolve_in(s.doc, point).node_before() { .Some(n) => n.size(), .None => 0 }
+            let found = Selection.node_at(tr.doc(), point - before)
+            select_found(mut tr, found)
+        }
+        send(mut out, move tr)
+    }
+    true
+}
+
+/// The blocks that the selection is in.
+priv fn selected_blocks(s: EditorState) -> Option<NodeRange> { resolve_in(s.doc, s.selection.from()).block_range(resolve_in(s.doc, s.selection.to())) }
+
+priv fn run_lift(s: EditorState, mut out: Out) -> bool {
+    let .Some(range) = selected_blocks(s) else { return false }
+    lift_blocks(s, range, mut out)
+}
+
+/// The end of the selection, when all of it is in one block of code.
+priv fn head_in_code(s: EditorState) -> Option<ResolvedPos> from { s } {
+    let head = resolve_in(s.doc, s.selection.head())
+    if head.parent().kind.is_code() && head.same_parent(resolve_in(s.doc, s.selection.anchor())) { .Some(head) } else { .None }
+}
+
+priv fn run_newline_in_code(s: EditorState, mut out: Out) -> bool {
+    if head_in_code(s) is .None { return false }
+    if out.is_run {
+        let tr = s.tr()
+        if (try tr.insert_text(s.schema, "\n")) is .Err(_) { return false }
+        send(mut out, move tr)
+    }
+    true
+}
+
+/// The first textblock that can be made as it is at a place in a node.
+priv fn default_block(s: Schema, m: ContentMatch) -> Option<NodeType> {
+    for i in 0..m.edge_count(s) {
+        let k = m.edge(s, i).kind
+        if k.is_textblock() && !k.has_required_attrs() { return .Some(k) }
+    }
+    .None
+}
+
+/// Puts an empty textblock in at `pos` and the cursor in it.
+priv fn add_block(s: EditorState, kind: NodeType, pos: u64, mut out: Out) -> bool {
+    let .Some(block) = kind.create_and_fill(s.schema, Attrs.new(), Fragment.new(), []) else { return false }
+    let tr = s.tr()
+    if (try tr.transform.insert(s.schema, pos, [block])) is .Err(_) { return false }
+    let found = Selection.near(tr.doc(), pos + 1)
+    select_in(mut tr, found)
+    send(mut out, move tr)
+    true
+}
+
+priv fn run_exit_code(s: EditorState, mut out: Out) -> bool {
+    let .Some(head) = head_in_code(s) else { return false }
+    let above = head.node(head.depth - 1)
+    let after = head.index_after(head.depth - 1)
+    let .Some(m) = above.content_match_at(s.schema, after) else { return false }
+    let .Some(kind) = default_block(s.schema, m) else { return false }
+    if !above.can_replace_with(s.schema, after, after, kind, []) { return false }
+    !out.is_run || add_block(s, kind, head.after(head.depth), mut out)
+}
+
+priv fn run_create_paragraph_near(s: EditorState, mut out: Out) -> bool {
+    let from = resolve_in(s.doc, s.selection.from())
+    let to = resolve_in(s.doc, s.selection.to())
+    if s.selection is .All { .. } || from.parent().inline_content() || to.parent().inline_content() { return false }
+    let .Some(m) = to.parent().content_match_at(s.schema, to.index_after(to.depth)) else { return false }
+    let .Some(kind) = default_block(s.schema, m) else { return false }
+    let side = if from.parent_offset == 0 && to.index(to.depth) < to.parent().len() { from.pos } else { to.pos }
+    !out.is_run || add_block(s, kind, side, mut out)
+}
+
+priv fn run_lift_empty_block(s: EditorState, mut out: Out) -> bool {
+    let cursor = resolve_in(s.doc, s.selection.cursor() ?? return false)
+    if cursor.parent().content.size > 0 { return false }
+    if cursor.depth > 1 && cursor.after(cursor.depth) != cursor.end(cursor.depth - 1) {
+        let before = cursor.before(cursor.depth)
+        if can_split(s.doc, s.schema, before) {
+            if out.is_run {
+                let tr = s.tr()
+                if (try tr.transform.split(s.schema, before)) is .Err(_) { return false }
+                send(mut out, move tr)
+            }
+            return true
+        }
+    }
+    lift_around(s, cursor, mut out)
+}
+
+/// Splits the block around the selection, after deleting what is selected. `shape` says what the
+/// new block is, from the block that is split and whether the cursor is at its end; where it says
+/// none, a block split at its end is followed by the default one.
+priv fn split_block(s: EditorState, mut out: Out, shape: |Node, bool| -> Option<NodeShape>) -> bool {
+    let schema: view Schema = s.schema
+    let from = resolve_in(s.doc, s.selection.from())
+    let to = resolve_in(s.doc, s.selection.to())
+    if s.selection.selected_node(s.doc) is .Some(n) && n.is_block() {
+        if from.parent_offset == 0 || !can_split(s.doc, schema, from.pos) { return false }
+        if out.is_run {
+            let tr = s.tr()
+            if (try tr.transform.split(schema, from.pos)) is .Err(_) { return false }
+            send(mut out, move tr)
+        }
+        return true
+    }
+    let depth = from.depth
+    while depth > 0 && !from.node(depth).is_block() { depth -= 1 }
+    if depth == 0 { return false }
+    let n = from.node(depth)
+    let kept = n.kind.split_attrs(schema, n.attrs)
+    let at_end = from.end(depth) == from.pos + (from.depth - depth)
+    let at_start = from.start(depth) + (from.depth - depth) == from.pos
+    let default: Option<NodeType> = match from.node(depth - 1).content_match_at(schema, from.index_after(depth - 1)) {
+        .Some(m) => default_block(schema, m),
+        .None => .None,
+    }
+    let fallback: Option<NodeShape> = match default { .Some(k) => .Some(NodeShape { kind: k, attrs: kept }), .None => .None }
+    let first = shape(to.parent(), at_end)
+    if first is .None && at_end { first = fallback.clone() }
+    let types: Vec<Option<NodeShape>> = [first]
+    for _ in depth..from.depth { types.push(.None) }
+    let tr = s.tr()
+    if !(s.selection is .Gap { .. }) && (try tr.delete_selection(schema)) is .Err(_) { return false }
+    let at = tr.transform.mapping.map(from.pos, .After)
+    if !can_split(tr.doc(), schema, at, types.len(), types) {
+        types[0] = fallback
+        if !can_split(tr.doc(), schema, at, types.len(), types) { return false }
+    }
+    if (try tr.transform.split(schema, at, types.len(), types)) is .Err(_) { return false }
+    if !at_end && at_start && default is .Some(k) && n.kind != k {
+        // Split at its start: what is left before it is the default block.
+        let before = tr.transform.mapping.map(from.before(depth), .After)
+        let index = resolve_in(tr.doc(), before).index(depth - 1)
+        if from.node(depth - 1).can_replace_with(schema, index, index + 1, k, []) {
+            if (try tr.transform.set_node_markup(schema, before, Attrs.new(), .Some(k))) is .Err(_) { return false }
+        }
+    }
+    send(mut out, move tr)
+    true
+}
+
+/// The marks that text typed next would get, where typing goes on from something.
+priv fn typed_marks(s: EditorState) -> Option<Vec<Mark>> {
+    if s.stored_marks is .Some(marks) { return .Some(marks.clone()) }
+    if resolve_in(s.doc, s.selection.to()).parent_offset == 0 { return .None }
+    .Some(resolve_in(s.doc, s.selection.from()).marks())
+}
+
+/// Has text typed next get the marks that it would have before a split.
+priv fn keep_marks(s: EditorState, mut out: Out) {
+    let .Some(marks) = typed_marks(s) else { return }
+    if out.tr is .Some(tr) {
+        let next = tr.clone()
+        next.ensure_marks(s.schema, marks_kept_on_split(marks))
+        out.tr = .Some(move next)
+    }
+}
+
+priv fn run_split_block(s: EditorState, keep: bool, mut out: Out) -> bool {
+    if !(split_block(s, mut out) { _, _ => .None }) { return false }
+    if keep { keep_marks(s, mut out) }
+    true
+}
+
+priv fn run_select_parent_node(s: EditorState, mut out: Out) -> bool {
+    let from = resolve_in(s.doc, s.selection.from())
+    let same = from.shared_depth(s.selection.to())
+    if same == 0 { return false }
+    if out.is_run {
+        let tr = s.tr()
+        select_found(mut tr, Selection.node_at(s.doc, from.before(same)))
+        put(mut out, move tr)
+    }
+    true
+}
+
+priv fn run_select(s: EditorState, selection: Selection, mut out: Out) -> bool {
+    if out.is_run {
+        let tr = s.tr()
+        select_in(mut tr, selection)
+        put(mut out, move tr)
+    }
+    true
+}
+
+priv fn run_select_textblock_edge(s: EditorState, at_start: bool, mut out: Out) -> bool {
+    let p = resolve_in(s.doc, if at_start { s.selection.from() } else { s.selection.to() })
+    let depth = p.depth
+    while p.node(depth).is_inline() {
+        if depth == 0 { return false }
+        depth -= 1
+    }
+    if !p.node(depth).is_textblock() { return false }
+    run_select(s, Selection.cursor_at(if at_start { p.start(depth) } else { p.end(depth) }), mut out)
+}
+
+priv fn run_wrap_in(s: EditorState, kind: NodeType, attrs: Attrs, mut out: Out) -> bool {
+    let .Some(range) = selected_blocks(s) else { return false }
+    let .Some(wrapping) = find_wrapping(s.doc, s.schema, range, kind, attrs) else { return false }
+    if out.is_run {
+        let tr = s.tr()
+        if (try tr.transform.wrap(s.schema, range, wrapping)) is .Err(_) { return false }
+        send(mut out, move tr)
+    }
+    true
+}
+
+/// Whether some textblock that is selected can become a `kind`, and is not one like it.
+priv fn can_set_block_type(s: EditorState, kind: NodeType, attrs: Attrs) -> bool {
+    let full = (try kind.compute_attrs(s.schema, attrs)).ok()
+    for range in s.selection.ranges(s.doc) {
+        let w = s.doc.walk(range.from, range.to)
+        while w.next() {
+            let n = w.node()
+            if !n.is_textblock() { continue }
+            if n.kind == kind {
+                if full is .None || n.marks.len() > 0 || full != .Some(n.attrs.clone()) { return true }
+            } else if can_change_type(s.doc, s.schema, w.pos(), kind) { return true }
+        }
+    }
+    false
+}
+
+priv fn run_set_block_type(s: EditorState, kind: NodeType, attrs: Attrs, mut out: Out) -> bool {
+    if !kind.is_textblock() || !can_set_block_type(s, kind, attrs) { return false }
+    if out.is_run {
+        let tr = s.tr()
+        for range in s.selection.ranges(s.doc) { if (try tr.transform.set_block_type(s.schema, range.from, range.to, kind, attrs)) is .Err(_) { return false } }
+        send(mut out, move tr)
+    }
+    true
+}
+
+/// Whether a mark can go on some of what is between positions.
+priv fn mark_applies(s: EditorState, ranges: Vec<Range>, kind: MarkType, enter_atoms: bool) -> bool {
+    let doc: view Node = s.doc
+    for range in ranges {
+        if doc.inline_content() && doc.kind.allows_mark_type(s.schema, kind) { return true }
+        let w = doc.walk(range.from, range.to)
+        while w.next() {
+            let n = w.node()
+            if !enter_atoms && n.is_atom() && n.is_inline() && w.pos() >= range.from && w.pos() + n.size() <= range.to {
+                w.skip()
+            } else if n.inline_content() && n.kind.allows_mark_type(s.schema, kind) { return true }
+        }
+    }
+    false
+}
+
+/// The parts of the ranges that are not the content of inline atoms.
+priv fn without_inline_atoms(doc: Node, ranges: Vec<Range>) -> Vec<Range> {
+    let kept: Vec<Range> = []
+    for range in ranges {
+        let from = range.from
+        let w = doc.walk(range.from, range.to)
+        while w.next() {
+            let n = w.node()
+            let pos = w.pos()
+            if !n.is_atom() || n.content.size == 0 || !n.is_inline() || pos < from || pos + n.size() > range.to { continue }
+            if pos + 1 > from { kept.push(Range { from, to: pos + 1 }) }
+            from = pos + 1 + n.content.size
+            w.skip()
+        }
+        if from < range.to { kept.push(Range { from, to: range.to }) }
+    }
+    kept
+}
+
+/// How marks go on and off, with `Command.ToggleMarkWith`.
+@derive(Copy, Eq, Show) pub struct ToggleMarkOptions {
+    /// Take the mark off when any of the selection has it. Otherwise it is put on the rest, until
+    /// all but blank text has it.
+    pub remove_when_present: bool = true
+    /// Mark the content of inline nodes that are selected as one.
+    pub enter_inline_atoms: bool = true
+    /// Mark the white space at both ends of the selection too.
+    pub include_whitespace: bool = false
+}
+
+priv fn run_toggle_mark_with(s: EditorState, kind: MarkType, attrs: Attrs, options: ToggleMarkOptions, mut out: Out) -> bool {
+    let selection = s.selection
+    let ranges = selection.ranges(s.doc)
+    if (selection.is_empty() && selection.cursor() is .None) || !mark_applies(s, ranges, kind, options.enter_inline_atoms) { return false }
+    if !out.is_run { return true }
+    let .Some(mark) = (try kind.create(s.schema, attrs)).ok() else { return false }
+    let tr = s.tr()
+    if selection.cursor() is .Some(cursor) {
+        let marks = s.stored_marks ?? resolve_in(s.doc, cursor).marks()
+        if kind.find_in(marks) is .Some(_) { tr.remove_stored_mark(s.schema, .Type { kind }) } else { tr.add_stored_mark(s.schema, mark) }
+        put(mut out, move tr)
+        return true
+    }
+    if !options.enter_inline_atoms { ranges = without_inline_atoms(s.doc, ranges) }
+    let add = if options.remove_when_present { !ranges.any({ r => s.doc.range_has_mark(r.from, r.to, kind) }) }
+        else { ranges.any({ r => lacks_mark(s, r, kind) }) }
+    for range in ranges {
+        if !add {
+            if (try tr.transform.remove_mark(s.schema, range.from, range.to, .Type { kind })) is .Err(_) { return false }
+            continue
+        }
+        let from = range.from
+        let to = range.to
+        if !options.include_whitespace {
+            let blank = blank_ends(s.doc, range)
+            if from + blank.from < to {
+                from += blank.from
+                to = to.saturating_sub(blank.to)
+            }
+        }
+        if from < to { if (try tr.transform.add_mark(s.schema, from, to, mark)) is .Err(_) { return false } }
+    }
+    send(mut out, move tr)
+    true
+}
+
+/// Whether some text in a range that is not blank could have a mark and does not.
+priv fn lacks_mark(s: EditorState, range: Range, kind: MarkType) -> bool {
+    let w = s.doc.walk(range.from, range.to)
+    while w.next() {
+        let n = w.node()
+        if kind.find_in(n.marks) is .Some(_) { continue }
+        let .Some(parent) = w.parent() else { continue }
+        if !parent.kind.allows_mark_type(s.schema, kind) { continue }
+        if n.is_text() {
+            let pos = w.pos()
+            let part = utf16_slice(n.text, range.from.saturating_sub(pos), std.num.min<u64>(range.to - pos, n.size()))
+            if part.trim() == "" { continue }
+        }
+        return true
+    }
+    false
+}
+
+/// How much white space there is at both ends of a range, as far as the text there goes.
+priv fn blank_ends(doc: Node, range: Range) -> Range {
+    let start: u64 = 0
+    if resolve_in(doc, range.from).node_after() is .Some(n) {
+        for c in n.text.chars() {
+            if !is_blank(c) { break }
+            start += if c > 0xffff { 2 } else { 1 }
+        }
+    }
+    let end: u64 = 0
+    if resolve_in(doc, range.to).node_before() is .Some(n) {
+        for c in n.text.chars() { end = if !is_blank(c) { 0 } else if c > 0xffff { end + 2 } else { end + 1 } }
+    }
+    Range { from: start, to: end }
+}
+
+priv fn is_blank(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) }
+
+/// Joins two nodes when the content of the second can go in the first, or deletes an empty first one.
+priv fn join_or_clear(s: EditorState, at: ResolvedPos, mut out: Out) -> bool {
+    let .Some(before) = at.node_before() else { return false }
+    let .Some(after) = at.node_after() else { return false }
+    let index = at.index(at.depth)
+    if !before.kind.compatible_content(s.schema, after.kind) { return false }
+    if before.content.size == 0 && at.parent().can_replace(s.schema, index - 1, index, Fragment.new(), 0, 0) {
+        if out.is_run {
+            let tr = s.tr()
+            if (try tr.transform.delete(s.schema, at.pos - before.size(), at.pos)) is .Err(_) { return false }
+            send(mut out, move tr)
+        }
+        return true
+    }
+    if !at.parent().can_replace(s.schema, index, index + 1, Fragment.new(), 0, 0) || !(after.is_textblock() || can_join(s.doc, s.schema, at.pos)) { return false }
+    if out.is_run {
+        let tr = s.tr()
+        if (try tr.transform.join(s.schema, at.pos)) is .Err(_) { return false }
+        send(mut out, move tr)
+    }
+    true
+}
+
+/// Does away with what is between the nodes at both sides of a place, as Backspace after it or, with
+/// `forward`, Delete before it does: joins them, moves the second into the first, lifts it, or joins
+/// the text in them.
+priv fn delete_barrier(s: EditorState, at: ResolvedPos, mut out: Out, forward: bool) -> bool {
+    let .Some(before) = at.node_before() else { return false }
+    let .Some(after) = at.node_after() else { return false }
+    let isolated = before.kind.is_isolating() || after.kind.is_isolating()
+    if !isolated && join_or_clear(s, at, mut out) { return true }
+    let index = at.index(at.depth)
+    let can_delete_after = !isolated && at.parent().can_replace(s.schema, index, index + 1, Fragment.new(), 0, 0)
+    if can_delete_after && move_into(s, at, before, after, mut out) is .Some(done) { return done }
+    // Out of what is around the first text after.
+    if !after.kind.is_isolating() && !(forward && isolated) && Selection.find_from(s.doc, at.pos, .Forward) is .Some(next) {
+        if resolve_in(s.doc, next.from()).block_range(resolve_in(s.doc, next.to())) is .Some(range) {
+            if lift_target(s.doc, s.schema, range) is .Some(target) && target >= at.depth { return lift_blocks(s, range, mut out) }
+        }
+    }
+    can_delete_after && join_deep_text(s, at, before, after, mut out)
+}
+
+/// Moves the node after a place into the end of the one before it. None when it does not go there.
+priv fn move_into(s: EditorState, at: ResolvedPos, before: Node, after: Node, mut out: Out) -> Option<bool> {
+    let m = before.content_match_at(s.schema, before.len()) ?? return .None
+    let wrap = m.find_wrapping(s.schema, after.kind) ?? return .None
+    let first = if wrap.len() > 0 { wrap[0] } else { after.kind }
+    let next = m.match_type(s.schema, first) ?? return .None
+    if !next.valid_end(s.schema) { return .None }
+    if !out.is_run { return .Some(true) }
+    let end = at.pos + after.size()
+    let content = Fragment.new()
+    for i in 0..wrap.len() {
+        content = Fragment.of([(try wrap[wrap.len() - 1 - i].create(s.schema, Attrs.new(), content, [])).ok() ?? return .Some(false)])
+    }
+    let tr = s.tr()
+    let step = Step.ReplaceAround {
+        from: at.pos - 1,
+        to: end,
+        gap_from: at.pos,
+        gap_to: end,
+        slice: Slice.new(Fragment.of([before.with_content(content)]), 1, 0),
+        insert: wrap.len(),
+        structure: true,
+    }
+    if !step_in(mut tr, s.schema, step) { return .Some(false) }
+    let joint = end + 2 * wrap.len()
+    if kind_after(resolve_in(tr.doc(), joint)) == .Some(before.kind) && can_join(tr.doc(), s.schema, joint) {
+        if (try tr.transform.join(s.schema, joint)) is .Err(_) { return .Some(false) }
+    }
+    send(mut out, move tr)
+    .Some(true)
+}
+
+/// Adds the text that the second node starts with, when it holds nothing else, to that at the end of
+/// the first.
+priv fn join_deep_text(s: EditorState, at: ResolvedPos, before: Node, after: Node, mut out: Out) -> bool {
+    if !has_textblock_at(after, true, true) || !has_textblock_at(before, false) { return false }
+    let around: Vec<Node> = []
+    let last: view Node = before
+    while !last.is_textblock() {
+        around.push(last.to_owned())
+        last = last.content.nodes[last.len() - 1]
+    }
+    around.push(last.to_owned())
+    let text: view Node = after
+    let depth: u64 = 1
+    while !text.is_textblock() {
+        text = text.content.nodes[0]
+        depth += 1
+    }
+    if !last.can_replace(s.schema, last.len(), last.len(), text.content, 0, text.len()) { return false }
+    if !out.is_run { return true }
+    let content = Fragment.new()
+    let i = around.len()
+    while i > 0 {
+        i -= 1
+        content = Fragment.of([around[i].clone().with_content(content)])
+    }
+    let tr = s.tr()
+    let step = Step.ReplaceAround {
+        from: at.pos - around.len(),
+        to: at.pos + after.size(),
+        gap_from: at.pos + depth,
+        gap_to: at.pos + after.size() - depth,
+        slice: Slice.new(content, around.len(), 0),
+        insert: 0,
+        structure: true,
+    }
+    if !step_in(mut tr, s.schema, step) { return false }
+    send(mut out, move tr)
+    true
+}
+
+/// Joins nodes of the same type that a transaction brought next to each other and that `accept`
+/// takes, like two lists after the block between them became an item.
+pub fn Transaction.join_adjacent(mut tr: Transaction, schema: Schema, accept: |Node, Node| -> bool) {
+    let ends: Vec<Range> = []
+    for m in tr.transform.mapping.maps {
+        for r in mut ends { r = Range { from: m.map(r.from, .After), to: m.map(r.to, .After) } }
+        for c in m.changes() { ends.push(Range { from: c.new_start, to: c.new_end }) }
+    }
+    let found: Vec<u64> = []
+    for r in ends {
+        let start = resolve_in(tr.doc(), r.from)
+        let depth = start.shared_depth(r.to)
+        let parent = start.node(depth)
+        let index = start.index_after(depth)
+        let pos = if depth + 1 > start.depth { start.pos } else { start.after(depth + 1) }
+        while pos <= r.to && index < parent.len() {
+            let after: view Node = parent.content.nodes[index]
+            if index > 0 && !found.contains(pos) {
+                let before: view Node = parent.content.nodes[index - 1]
+                if before.kind == after.kind && accept(before, after) { found.push(pos) }
+            }
+            pos += after.size()
+            index += 1
+        }
+    }
+    found.sort_by({ a, b => b.cmp(a) })
+    for pos in found {
+        if can_join(tr.doc(), schema, pos) { if (try tr.transform.join(schema, pos)) is .Err(_) { return } }
+    }
+}

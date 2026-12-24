@@ -1,0 +1,226 @@
+// Ported from nsh crates/nsh-core/src/{url_scheme,share_text,single_instance,core/components}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace appdata
+
+/// How many links are kept for an app that does not read them. The oldest goes for a new one.
+pub const LINKS_WAITING: u64 = 16
+
+/// How many files are kept so.
+pub const FILES_WAITING: u64 = 64
+
+/// How many texts other apps shared are kept so, and how many starts of the app.
+pub const TEXTS_WAITING: u64 = 16
+pub const LAUNCHES_WAITING: u64 = 16
+
+/// What moved the app's address when the app did not.
+@derive(Copy, Eq, Show)
+pub enum AddressReason {
+    /// The browser's back.
+    Back
+    /// The browser's forward.
+    Forward
+    /// The person wrote an address of the app's.
+    Address
+}
+
+/// The reason a browser's host names. `.None` for another word.
+pub fn AddressReason.of(name: str) -> Option<AddressReason> {
+    match name {
+        "back" => .Some(.Back),
+        "forward" => .Some(.Forward),
+        "address" => .Some(.Address),
+        _ => .None,
+    }
+}
+
+/// An address the app moved to without moving there itself. The app shows what it names.
+@derive(Eq, Show)
+pub struct AddressMove { pub url: str, pub reason: AddressReason }
+
+/// Someone who waits for one link, such as a sign-in that ends with one ([[LinkInbox.wait_for]]).
+@derive(Copy, Eq, Show)
+pub struct LinkWait { priv id: u64 }
+
+/// What the system opens an app with, at its start or while it runs: links, files, text another app
+/// shares, and the command line of a second start. It also keeps the app's address.
+///
+/// A host hands over what the system gave it. Only what the app claims comes in, so another program
+/// that calls the app directly gets no further than the system would. What comes waits until the
+/// app reads it, and opens nothing by itself.
+pub struct LinkInbox {
+    priv claims: AppLinks
+    priv opens_files: bool
+    priv platform: Platform
+    priv links: Vec<str>
+    priv files: Vec<str>
+    priv texts: Vec<SharedText>
+    priv launches: Vec<Launch>
+    priv moves: Vec<AddressMove>
+    /// Moves are kept from the first time the app asks for them.
+    priv hears_moves: bool = false
+    priv waits: Vec<Waiting>
+    priv last_wait: u64 = 0
+    priv address: Option<str>
+    /// What the address of a page is relative to. Only the web has one.
+    priv page_base: Option<std.url.Url>
+}
+
+/// A wait and, once its link came, the link.
+priv struct Waiting { wait: LinkWait, scheme: str, link: Option<str> }
+
+/// The inbox of an app that claims `claims`. One that declares file types ([[FileType]]) takes
+/// files too.
+pub fn LinkInbox.new(claims: AppLinks, opens_files: bool, platform: Platform) -> LinkInbox {
+    LinkInbox {
+        claims: claims.clone(), opens_files: opens_files, platform: platform,
+        links: [], files: [], texts: [], launches: [], moves: [], waits: [], address: .None, page_base: .None,
+    }
+}
+
+/// Takes a URL the system opened the app with. A `file:` URL becomes a file, and any other a link,
+/// which goes to who waits for its scheme, or else to the app and becomes its address. Fails for
+/// one the app did not claim, which is dropped.
+pub fn LinkInbox.receive(mut inbox: LinkInbox, url: str) fails { Refused } {
+    if is_file_url(url) {
+        if !inbox.opens_files { fail Refused { why: "the app declares no file types" } }
+        match file_path(url, inbox.platform) {
+            .Some(path) => push_bounded(mut inbox.files, path, FILES_WAITING),
+            .None => fail Refused { why: "${url} is not a file of this computer" },
+        }
+        return
+    }
+    inbox.claims.admit(url)?
+    let scheme = before_colon(url) ?? ""
+    for w in mut inbox.waits {
+        if w.link.is_none() && std.text.eq_ignore_ascii_case(w.scheme, scheme) {
+            w.link = .Some(url.clone())
+            return
+        }
+    }
+    inbox.address = .Some(url.clone())
+    push_bounded(mut inbox.links, url.clone(), LINKS_WAITING)
+}
+
+/// The next link the app was opened with.
+pub fn LinkInbox.next(mut inbox: LinkInbox) -> Option<str> { take_first(mut inbox.links) }
+
+/// The path of the next file the app was opened with.
+pub fn LinkInbox.next_file(mut inbox: LinkInbox) -> Option<str> { take_first(mut inbox.files) }
+
+/// Takes text another app shared, with what it is about. False when there is none in it
+/// ([[SharedText.of]]).
+pub fn LinkInbox.receive_text(mut inbox: LinkInbox, text: str, subject: str) -> bool {
+    let shared = SharedText.of(text, subject) ?? return false
+    push_bounded(mut inbox.texts, shared, TEXTS_WAITING)
+    true
+}
+
+/// The next text another app shared.
+pub fn LinkInbox.next_text(mut inbox: LinkInbox) -> Option<SharedText> { take_first(mut inbox.texts) }
+
+/// Takes the command line of a second start of the app, which ended instead of opening a window.
+pub fn LinkInbox.receive_launch(mut inbox: LinkInbox, launch: Launch) {
+    push_bounded(mut inbox.launches, launch.clone(), LAUNCHES_WAITING)
+}
+
+/// The next start of the app while it ran.
+pub fn LinkInbox.next_launch(mut inbox: LinkInbox) -> Option<Launch> { take_first(mut inbox.launches) }
+
+/// Waits for the next link of `scheme` from here on. The link is for this wait alone: the app does
+/// not hear of it and it does not become the address, for it may hold a key. Several who wait for
+/// one scheme are served in the order they came. `https` waits for any web link of the app.
+///
+/// Fails for a scheme the app does not claim, as no link of it ever comes in.
+pub fn LinkInbox.wait_for(mut inbox: LinkInbox, scheme: str) -> LinkWait fails { Refused } {
+    let lower = std.text.ascii_lower_str(scheme)
+    if !inbox.claims.schemes.contains(lower) && !(lower == "https" && !inbox.claims.web.is_empty()) {
+        fail Refused { why: "the app does not claim `${scheme}:`, so no link of it comes" }
+    }
+    inbox.last_wait += 1
+    let wait = LinkWait { id: inbox.last_wait }
+    inbox.waits.push(Waiting { wait, scheme: lower, link: .None })
+    wait
+}
+
+/// The link `wait` was for, once it came. That ends the wait.
+pub fn LinkInbox.arrived(mut inbox: LinkInbox, wait: LinkWait) -> Option<str> {
+    for i in 0..inbox.waits.len() {
+        if inbox.waits[i].wait == wait && inbox.waits[i].link.is_some() {
+            let link = inbox.waits[i].link.clone()
+            inbox.stop_waiting(wait)
+            return link
+        }
+    }
+    .None
+}
+
+/// Waits no more. The next link of the scheme is the app's again.
+pub fn LinkInbox.stop_waiting(mut inbox: LinkInbox, wait: LinkWait) {
+    inbox.waits.retain { w => w.wait != wait }
+}
+
+/// The address of the app: the last link it took, what it set itself, or on the web the page's.
+pub fn LinkInbox.address(inbox: LinkInbox) -> Option<view str> {
+    match inbox.address {
+        .Some(url) => .Some(url),
+        .None => .None,
+    }
+}
+
+/// Takes the address of the page the app is, on the web. `base` is what the page's own addresses
+/// are relative to (`document.baseURI`). It is no link the app was opened with.
+pub fn LinkInbox.on_page(mut inbox: LinkInbox, url: str, base: str) fails { Refused } {
+    admit_page(url)?
+    inbox.page_base = .Some(parsed_url(base, "the page's base")?)
+    inbox.address = .Some(url.clone())
+}
+
+/// Takes an address the page moved to without the app's doing. The app reads it with
+/// [[LinkInbox.next_move]].
+pub fn LinkInbox.on_page_moved(mut inbox: LinkInbox, url: str, reason: AddressReason) fails { Refused } {
+    admit_page(url)?
+    inbox.address = .Some(url.clone())
+    if !inbox.hears_moves { return }
+    push_bounded(mut inbox.moves, AddressMove { url: url.clone(), reason }, LINKS_WAITING)
+}
+
+/// The next move of the address. Those before the app first asked are not told, for the address has
+/// them.
+pub fn LinkInbox.next_move(mut inbox: LinkInbox) -> Option<AddressMove> {
+    inbox.hears_moves = true
+    take_first(mut inbox.moves)
+}
+
+/// Makes `url` the app's address and answers it whole, for the host to show: the browser in its
+/// history, a phone to its system. On the web it may be relative to the page, and has to be of the
+/// page's origin.
+pub fn LinkInbox.set_address(mut inbox: LinkInbox, url: str) -> str fails { Refused } {
+    admit_address(url, "an address")?
+    let whole = match inbox.page_base {
+        .Some(base) => {
+            let on_page = try { base.resolve(url)? } catch { _ => fail Refused { why: "an address is not a URL (${url})" } }
+            if !same_origin(on_page, base) { fail Refused { why: "${on_page.text} is not of the page's origin" } }
+            on_page.text.clone()
+        },
+        .None => url.clone(),
+    }
+    inbox.address = .Some(whole.clone())
+    whole
+}
+
+priv fn admit_page(url: str) fails { Refused } {
+    admit_address(url, "a page's address")?
+    let parsed = parsed_url(url, "a page's address")?
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        fail Refused { why: "a page's address is of http or https, not `${parsed.scheme}:`" }
+    }
+}
+
+/// Adds to a list that keeps `most`: past it the oldest goes.
+priv fn push_bounded<T>(mut list: Vec<T>, move item: T, most: u64) {
+    if list.len() == most { let _ = take_first(mut list) }
+    list.push(item)
+}
+
+priv fn take_first<T>(mut list: Vec<T>) -> Option<T> {
+    try { .Some(list.remove(0)?) } catch { NotFound => .None }
+}

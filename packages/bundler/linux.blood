@@ -1,0 +1,103 @@
+// Ported from nsh crates/nsh-cli/src/linux_store.rs and package.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Where an app's files go on Linux.
+namespace bundler
+
+/// The size of the app's icon on Linux, in pixels: what Flathub asks for.
+pub const LINUX_ICON_SIZE: u32 = 256
+
+/// Everything a Linux package has, in one folder: the program, the assets and `app.json`, the desktop
+/// entry, the metainfo and the icon. Packed by [[tar_gz]] this is the app's release archive; [[deb]],
+/// [[rpm]] and [[app_dir]] are made from it. `icon` is a PNG of [[LINUX_ICON_SIZE]] pixels, or empty when
+/// the app has none. `time` is when the version was released, in seconds since 1970. An asset cannot have the
+/// name of a file made here: the assets lie next to them, where nsh has them in a folder of their own.
+pub fn linux_folder(app: App, move program: Vec<u8>, move icon: Vec<u8>, assets: Tree, time: i64) -> Tree fails { Problem } {
+    app.check()?
+    check_time(time)?
+    let has_icon = !app.icon.path(.Linux).is_empty()
+    if has_icon && icon.is_empty() { fail Problem { message: "the app names a Linux icon, but the package got none" } }
+    let exe = app.program_name()
+    let id = app.id.clone()
+    check_shipped(assets, [exe.clone(), "app.json", "$id.desktop", "$id.metainfo.xml", "$id.png"], false)?
+    let t = Tree.new()
+    t.graft("", assets)?
+    t.program(exe, move program)?
+    t.text("app.json", app_json(app))?
+    t.text("$id.desktop", desktop_entry(app)?)?
+    t.text("$id.metainfo.xml", metainfo(app, time))?
+    if has_icon { t.file("$id.png", move icon)? }
+    t
+}
+
+/// Refuses a time that a package cannot hold, such as one in milliseconds.
+priv fn check_time(time: i64) fails { Problem } {
+    if time < 0 || time > 0xffffffff {
+        fail Problem { message: "the time $time is out of range: a package takes the seconds since 1970, up to 2106" }
+    }
+}
+
+/// The bytes of a file the folder must have.
+priv fn part(folder: view Tree, path: str) -> [u8] from { folder } fails { Problem } {
+    let .Some(e) = folder.find(path) else { fail Problem { message: "the app's folder has no $path" } }
+    e.bytes()
+}
+
+priv fn owned(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b)
+    out
+}
+
+/// The folder of [[linux_folder]] as Linux lays out an app under `prefix`, such as `usr`: the app in
+/// `lib/<id>`, its program linked from `bin`, and the entry, icon and metainfo under `share`.
+pub fn linux_prefix(app: App, folder: Tree, prefix: str) -> Tree fails { Problem } {
+    let id = app.id.clone()
+    let exe = app.program_name()
+    let _ = part(folder, exe)?
+    let entry = "$id.desktop"
+    let info = "$id.metainfo.xml"
+    let icon = "$id.png"
+    let t = Tree.new()
+    for e in folder.entries {
+        if e.path == entry || e.path == info || e.path == icon { continue }
+        let moved = e.clone()
+        moved.path = "$prefix/lib/$id/${e.path}"
+        put(mut t, move moved)?
+    }
+    t.link("$prefix/bin/$exe", "../lib/$id/$exe")?
+    t.file("$prefix/share/applications/$entry", owned(part(folder, entry)?))?
+    t.file("$prefix/share/metainfo/$info", owned(part(folder, info)?))?
+    if folder.find(icon) is .Some(e) {
+        t.file("$prefix/share/icons/hicolor/${LINUX_ICON_SIZE}x$LINUX_ICON_SIZE/apps/$icon", owned(e.bytes()))?
+    }
+    t
+}
+
+/// The folder `appimagetool` makes an AppImage of, usually written as `<name>.AppDir`. The app runs with
+/// the system's own GTK, as from the release archive.
+pub fn app_dir(app: App, folder: Tree) -> Tree fails { Problem } {
+    let id = app.id.clone()
+    if folder.find("$id.png") is .None { fail Problem { message: "an AppImage needs an icon: set `icon`" } }
+    let t = linux_prefix(app, folder, "usr")?
+    t.file("$id.desktop", owned(part(folder, "$id.desktop")?))?
+    t.file("$id.png", owned(part(folder, "$id.png")?))?
+    t.link(".DirIcon", "$id.png")?
+    let run = """
+        #!/bin/sh
+        HERE="$$(dirname "$$(readlink -f "$$0")")"
+        exec "$$HERE/usr/lib/$id/${app.program_name()}" "$$@"
+
+        """
+    t.program("AppRun", std.bytes.of_str(run))?
+    t
+}
+
+/// The command that makes `<name>-<arch>.AppImage` of an [[app_dir]] written to `dir`. Its two variables
+/// name the processor and let the tool run without FUSE, as in a container.
+pub fn appimagetool(dir: str, image: str, arch: str) -> Command {
+    Command {
+        program: "env",
+        args: [
+            "ARCH=$arch", "APPIMAGE_EXTRACT_AND_RUN=1", "appimagetool", "--no-appstream", dir.clone(), image.clone(),
+        ],
+    }
+}

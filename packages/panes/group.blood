@@ -1,0 +1,720 @@
+// Ported from nsh crates/nsh-base/src/resizable/panel.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Panels side by side or stacked, whose sizes the user changes by the handles between them.
+///
+/// ```
+/// let g = panes.Group.horizontal()
+/// g.set_panels([panes.Panel { id: "side", size: .Some(240.0) }, panes.Panel { id: "main" }])
+/// let _ = g.place(size)
+/// // Lay "side" out at g.frame("side"), and press what g.handle_at(pointer, touch) answers.
+/// ```
+///
+/// Keep a `Group` in the UI's memory. On each update tell it the panels as the app describes them
+/// (`set_panels`), lay them out, and place the handles (`handles`). There are two ways to lay out:
+/// `place` works out every panel's frame, or `flexes` gives your own flexbox what it needs and
+/// `set_size` and `set_frames` tell the group what came of it. A handle is moved with `press`,
+/// `drag` and `release`, with `key`, or with `step` for assistive technologies.
+///
+/// Everything here goes from left to right, or from top to bottom: the order of the panels once laid
+/// out, the numbers of the handles, and offsets. That does not change where text runs right to left.
+///
+/// What a panel wants is the size the user last gave it, else the app's `size`. The group's own size
+/// never changes that: panels shrink while the group is too small for them and come back once there
+/// is room, and nothing is reported for it.
+namespace panes
+
+/// A panel as the app describes it.
+@derive(Eq) pub struct Panel {
+    /// Tells the panels of one group apart, from one update to the next.
+    pub id: str
+    /// The size it wants, in points. `.None` takes an even share of what the others leave. A new
+    /// value replaces the size the user gave the panel.
+    pub size: Option<f64> = .None
+    /// The smallest it gets. A group too short for all its minimums shares its length in proportion
+    /// to them.
+    pub min: f64 = MIN_SIZE
+    pub max: Option<f64> = .None
+    /// Keeps its size when the group grows or shrinks. It needs a size to keep, and one panel of the
+    /// group should not be fixed. Its own handles still resize it.
+    pub fixed: bool = false
+    /// A hidden panel takes no room, and comes back at its size. A new value replaces whether the
+    /// user closed the panel.
+    pub visible: bool = true
+    /// Dragging a handle beside it well below `min` closes it, as nsh closes its docks. nsh's own
+    /// groups have no such panels.
+    pub collapsible: bool = false
+}
+
+@derive(Eq) pub struct PanelSize { pub id: str, pub size: f64 }
+
+/// What a drag, a key, a step or a reset did.
+@derive(Eq) pub enum Change {
+    /// The size of every visible panel, in the order they are laid out, and the panels whose size
+    /// is not what it was. Pass a size back as the panel's `size` to keep it in the app.
+    Resized { sizes: Vec<f64>, changed: Vec<PanelSize> }
+    /// A collapsible panel was dragged shut. The others have the sizes they had, and share its room.
+    Closed(str)
+}
+
+/// What a key did to a handle.
+pub struct Keyed {
+    /// The key is the handle's, so it should go no further, even if nothing moved.
+    pub handled: bool = false
+    pub change: Option<Change> = .None
+}
+
+/// Where a handle is, for assistive technologies: the size of the panel before it.
+@derive(Copy, Eq) pub struct HandleValue { pub now: f64, pub min: f64, pub max: Option<f64> }
+
+/// What the user made of a panel, to store and give back to `restore`.
+@derive(Eq) pub struct Saved { pub id: str, pub size: Option<f64> = .None, pub closed: bool = false }
+
+priv struct Entry {
+    panel: Panel
+    /// Its place in the app's list.
+    order: u64
+    /// As last laid out. `.None` while it is hidden.
+    frame: Option<layout.Rect> = .None
+    /// The size the user gave it.
+    dragged: Option<f64> = .None
+    /// The user closed it.
+    closed: bool = false
+    /// A drag holds it below its minimum, towards closing.
+    closing: bool = false
+}
+
+priv struct Drag {
+    /// The panel before the handle, and its size at the press.
+    at: u64
+    from: f64
+    /// Every visible panel's size at the press, and the size the user had given it by then.
+    before: Vec<f64>
+    held: Vec<Option<f64>>
+    /// The sizes and limits at the press, which every move starts from.
+    sizes: Sizes
+    /// The only panel without a size. It stays without one, and takes the rest.
+    flexible: Option<u64>
+}
+
+priv struct Reset { ids: Vec<str>, sizes: Vec<f64> }
+
+/// What the visible panels come to together.
+@derive(Copy) priv struct Whole {
+    count: u64
+    /// The part of their minimums that they get: all of it, unless the group is too short for them
+    /// together.
+    scale: f64
+    /// None of them takes the rest, so they share it.
+    all_sized: bool
+}
+
+pub struct Group {
+    /// Off, the panels touch and the user cannot resize them.
+    pub has_handles: bool = true
+    /// The first panel of the app's list is on the right in a horizontal group.
+    pub rtl: bool = false
+    /// In a terminal, the size of a cell: a handle is one cell thick and a key moves it by one.
+    pub cell: Option<layout.Size> = .None
+    priv axis: Axis = .Horizontal
+    /// The visible panels in the order they are laid out, then the hidden ones.
+    priv entries: Vec<Entry> = []
+    /// How long the app's list is. A panel whose `id` came before has no entry.
+    priv listed: u64 = 0
+    /// The sizes a drag or a step decided, until the panels are laid out at them.
+    priv expected: Option<Vec<f64>> = .None
+    priv size: Option<layout.Size> = .None
+    priv drag: Option<Drag> = .None
+    priv reset: Option<Reset> = .None
+    /// The pointer over a handle, and which handle that is.
+    priv handle: Handle = Handle {}
+    priv on: u64 = 0
+    /// Given to panels the group has not heard of yet, by `id`.
+    priv saved: Map<str, Saved> = Map.new()
+}
+
+/// Sizes this close are the same. Anything less is what adding fractions leaves behind.
+priv fn same(a: f64, b: f64) -> bool { (a - b).abs() < 0.001 }
+
+/// A size a host may give: a length that is negative or not finite is 0.
+priv fn sane(s: layout.Size) -> layout.Size {
+    layout.Size { w: if s.w.is_finite() { s.w.max(0.0) } else { 0.0 }, h: if s.h.is_finite() { s.h.max(0.0) } else { 0.0 } }
+}
+
+priv fn is_finite(r: layout.Rect) -> bool { r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() }
+
+priv fn Entry.shows(e: Entry) -> bool { e.panel.visible && !e.closed }
+
+priv fn Entry.wanted(e: Entry) -> Option<f64> {
+    if e.dragged.is_some() { return e.dragged }
+    if e.panel.size is .Some(x) && x.is_finite() { return .Some(x) }
+    .None
+}
+
+priv fn Entry.fixed(e: Entry) -> bool { e.panel.fixed && e.wanted().is_some() }
+
+priv fn Entry.limits(e: Entry) -> Limits { Limits { min: e.panel.min, max: e.panel.max ?? MAX_SIZE }.normalized() }
+
+priv fn Entry.max(e: Entry) -> Option<f64> {
+    let max = e.limits().max
+    if max < MAX_SIZE { .Some(max) } else { .None }
+}
+
+/// Its frame, once it was laid out. An empty frame only counts for a panel that may be that small,
+/// so one dragged to nothing keeps its handles, which it does not in nsh.
+priv fn Entry.placed(e: Entry, axis: Axis) -> Option<layout.Rect> {
+    if e.frame is .Some(f) && (axis.length(f) > 0.0 || e.closing || e.limits().min == 0.0) { return e.frame }
+    .None
+}
+
+/// Which of two panels comes first. With `back`, panels with no place yet go in the reverse of the
+/// app's order.
+priv fn earlier(a: Entry, b: Entry, axis: Axis, back: bool) -> Ordering {
+    if a.shows() != b.shows() { return if a.shows() { Ordering.Less } else { Ordering.Greater } }
+    if !a.shows() { return a.order.cmp(b.order) }
+    let x = a.placed(axis)
+    let y = b.placed(axis)
+    if x.is_some() != y.is_some() { return if x.is_some() { Ordering.Less } else { Ordering.Greater } }
+    if x is .Some(f) && y is .Some(h) {
+        if axis.start(f) < axis.start(h) { return .Less }
+        if axis.start(f) > axis.start(h) { return .Greater }
+    }
+    if back { b.order.cmp(a.order) } else { a.order.cmp(b.order) }
+}
+
+pub fn Group.new(axis: Axis) -> Group { Group { axis } }
+
+/// Panels side by side.
+pub fn Group.horizontal() -> Group { Group {} }
+
+/// Panels on top of each other.
+pub fn Group.vertical() -> Group { Group { axis: .Vertical } }
+
+pub fn Group.axis(g: Group) -> Axis { g.axis }
+
+/// How many panels show.
+priv fn Group.count(g: Group) -> u64 {
+    let n = 0
+    while n < g.entries.len() && g.entries[n].shows() { n += 1 }
+    n
+}
+
+priv fn Group.find(g: Group, id: str) -> Option<u64> {
+    for i in 0..g.entries.len() { if g.entries[i].panel.id == id { return .Some(i) } }
+    .None
+}
+
+/// The visible panels in the order they are laid out, whatever the order of the app's list, with
+/// those not laid out yet last.
+pub fn Group.shown(g: Group) -> Vec<str> { [g.entries[i].panel.id.clone() for i in 0..g.count()] }
+
+/// Whether there is a handle `at`, which moves the panel `at` and the one after it.
+priv fn Group.has_handle(g: Group, at: u64) -> bool { g.has_handles && has_next(at, g.count()) }
+
+/// Ends what depends on the panels and their order.
+priv fn Group.interrupt(mut g: Group) {
+    g.drag = .None
+    g.expected = .None
+    g.reset = .None
+    for e in mut g.entries { e.closing = false }
+}
+
+/// Puts the panels in order. Answers whether that moved any.
+priv fn Group.sort(mut g: Group) -> bool {
+    let axis = g.axis
+    let back = g.rtl && axis == .Horizontal
+    let moved = false
+    for i in 1..g.entries.len() {
+        if earlier(g.entries[i], g.entries[i - 1], axis, back) == .Less { moved = true }
+    }
+    if moved { g.entries.sort_by { a, b => earlier(a, b, axis, back) } }
+    moved
+}
+
+/// The panels as the app describes them now, in its order. A panel keeps what the user did to it for
+/// as long as its `id` is in the list. A panel shown, hidden, added or removed ends a drag, without a
+/// report. Of two panels with one `id` the first counts, and the other one is hidden.
+pub fn Group.set_panels(mut g: Group, panels: Vec<Panel>) {
+    let before = g.shown()
+    let old: Map<str, Entry> = Map.new()
+    for e in move std.mem.take(mut g.entries) {
+        let id = e.panel.id.clone()
+        old.insert(move id, move e)
+    }
+    let seen: Set<str> = Set.new()
+    let entries: Vec<Entry> = []
+    for i in 0..panels.len() {
+        let id = panels[i].id
+        if !seen.insert(id.clone()) { continue }
+        if old.remove(id) is .Some(e) {
+            if e.panel != panels[i] {
+                if e.panel.size != panels[i].size { e.dragged = .None }
+                if e.panel.visible != panels[i].visible { e.closed = false }
+                e.panel = panels[i].clone()
+                g.reset = .None
+            }
+            e.order = i
+            entries.push(move e)
+            continue
+        }
+        let e = Entry { panel: panels[i].clone(), order: i }
+        if g.saved.remove(id) is .Some(s) {
+            e.dragged = s.size
+            e.closed = s.closed
+        }
+        entries.push(move e)
+    }
+    g.entries = move entries
+    g.listed = panels.len()
+    let _ = g.sort()
+    if g.shown() != before { g.interrupt() }
+}
+
+/// Lays the panels out along another axis. A drag ends without a report, as its offsets mean nothing
+/// on the new one.
+pub fn Group.set_axis(mut g: Group, axis: Axis) {
+    if g.axis == axis { return }
+    g.axis = axis
+    g.handle = Handle { disabled: g.handle.disabled }
+    g.interrupt()
+    let _ = g.sort()
+}
+
+/// The group is now `size` large. A new length along the axis ends a drag and answers what it did,
+/// as the sizes it was working from are gone. A new length across it does not.
+pub fn Group.set_size(mut g: Group, size: layout.Size) -> Option<Change> {
+    let out: Option<Change> = .None
+    let now = sane(size)
+    if g.size is .Some(old) && g.axis.along(old) != g.axis.along(now) {
+        let _ = g.handle.release(0.0)
+        out = g.finish()
+        g.expected = .None
+        g.reset = .None
+    }
+    g.size = .Some(now)
+    move out
+}
+
+/// Where the panels were laid out, in the group's coordinates: a frame for each panel of the app's
+/// list, in its order. Those of hidden panels do not count, and a panel whose frame is missing or not
+/// finite stays where it was. The group hears of all of them at once, as two panels of which only one
+/// has moved can seem to have changed places, and that ends a drag.
+pub fn Group.set_frames(mut g: Group, frames: Vec<layout.Rect>) {
+    for e in mut g.entries {
+        if !e.shows() {
+            e.frame = .None
+        } else if e.order < frames.len() && is_finite(frames[e.order]) {
+            e.frame = .Some(frames[e.order])
+        }
+    }
+    if g.drag.is_none() { g.expected = .None }
+    if g.sort() { g.interrupt() }
+}
+
+/// The frame of panel `id` as last laid out, in the group's coordinates. `.None` while it is hidden.
+/// It is what a group inside the panel is laid out in.
+pub fn Group.frame(g: Group, id: str) -> Option<layout.Rect> {
+    if g.find(id) is .Some(i) && g.entries[i].shows() { return g.entries[i].frame }
+    .None
+}
+
+/// The `frame` of every panel, in the order of the app's list.
+pub fn Group.frames(g: Group) -> Vec<Option<layout.Rect>> {
+    let out: Vec<Option<layout.Rect>> = Vec.filled(g.listed, .None)
+    for i in 0..g.count() { out[g.entries[i].order] = g.entries[i].frame }
+    move out
+}
+
+/// The room a handle takes between two panels.
+pub fn Group.gap(g: Group) -> f64 {
+    if !g.has_handles { return 0.0 }
+    if g.cell is .Some(c) {
+        let cell = cell_along(g.axis, c)
+        // No more than there is, so that any number of them has an end.
+        return if g.size is .Some(s) { cell.min(g.axis.along(s)) } else { cell }
+    }
+    HANDLE_LINE
+}
+
+priv fn Group.whole(g: Group) -> Whole {
+    let w = Whole { count: g.count(), scale: 1.0, all_sized: true }
+    let sum = 0.0
+    let gaps = 0.0
+    for i in 0..w.count {
+        sum += g.entries[i].limits().min
+        if g.entries[i].wanted().is_none() { w.all_sized = false }
+        if i == 0 { continue }
+        if g.entries[i - 1].frame is .Some(a) && g.entries[i].frame is .Some(b) {
+            gaps += (g.axis.start(b) - g.axis.start(a) - g.axis.length(a)).max(0.0)
+        } else {
+            gaps += g.gap()
+        }
+    }
+    if g.size is .Some(size) {
+        let room = (g.axis.along(size) - gaps).max(0.0)
+        if sum.is_finite() && sum > room { w.scale = room / sum }
+    }
+    w
+}
+
+/// The smallest panel `i` gets, for the layout and for drags.
+priv fn Group.floor(g: Group, i: u64) -> f64 { g.entries[i].limits().min * g.whole().scale }
+
+/// Whether every visible panel is laid out.
+priv fn Group.is_ready(g: Group) -> bool {
+    for i in 0..g.count() {
+        if g.entries[i].placed(g.axis).is_none() { return false }
+    }
+    true
+}
+
+/// The visible panels' sizes, in the order they are laid out: what a drag or a step decided, else as
+/// laid out. `.None` until all of them are.
+pub fn Group.sizes(g: Group) -> Option<Vec<f64>> {
+    if g.expected is .Some(xs) { return .Some(xs.clone()) }
+    if !g.is_ready() { return .None }
+    let out: Vec<f64> = []
+    for i in 0..g.count() { if g.entries[i].frame is .Some(f) { out.push(g.axis.length(f)) } }
+    .Some(move out)
+}
+
+/// How panel `id` is laid out. A panel with a size starts from it, and shrinks with the others when
+/// the group is too small for them, unless it is fixed. When every panel has a size they share what
+/// is left in proportion to them.
+pub fn Group.flex(g: Group, id: str) -> Flex {
+    if g.find(id) is .Some(i) { return g.flex_at(i, g.whole()) }
+    Flex { axis: g.axis }
+}
+
+/// The `flex` of every panel, in the order of the app's list. Give each one your style of its panel.
+pub fn Group.flexes(g: Group) -> Vec<Flex> {
+    let out = Vec.filled(g.listed, Flex { axis: g.axis, hidden: true })
+    let w = g.whole()
+    for i in 0..g.entries.len() { out[g.entries[i].order] = g.flex_at(i, w) }
+    move out
+}
+
+priv fn Group.flex_at(g: Group, i: u64, w: Whole) -> Flex {
+    let e = g.entries[i]
+    let min = if e.closing { 0.0 } else { e.limits().min * w.scale }
+    let f = Flex { axis: g.axis, hidden: !e.shows(), min, max: e.max() }
+    if f.hidden { return f }
+    if e.wanted() is .Some(x) {
+        let size = within(f, x)
+        f.basis = .Some(size)
+        f.grow = if w.all_sized { size } else { 0.0 }
+        if e.panel.fixed {
+            f.grow = 0.0
+            f.shrink = 0.0
+        }
+    }
+    f
+}
+
+/// The style of the group itself: it fills its parent, and its handles have room between the panels.
+pub fn Group.style(g: Group) -> layout.Style {
+    layout.Style {
+        dir: if g.axis == .Vertical { .Column } else { .Row }
+        rtl: g.rtl
+        gap_row: .Px(g.gap())
+        gap_col: .Px(g.gap())
+        width: .Percent(1.0)
+        height: .Percent(1.0)
+    }
+}
+
+/// Lays the panels out in a group of `size`, in the order of the app's list, for a host that has no
+/// flexbox of its own to do it. Call it after every change. Answers what `set_size` and `settle`
+/// would.
+pub fn Group.place(mut g: Group, size: layout.Size) -> Option<Change> {
+    let ended = g.set_size(size)
+    for e in mut g.entries { e.frame = .None }
+    if g.sort() { g.interrupt() }
+    let w = g.whole()
+    let n = w.count
+    let panels = [g.flex_at(i, w) for i in 0..n]
+    let gap = g.gap()
+    let area = sane(size)
+    let room = g.axis.along(area)
+    if n > 1 { room -= gap * (n - 1).to_f64() }
+    let lengths = resolve(panels, room.max(0.0))
+    let at = 0.0
+    for i in 0..n {
+        g.entries[i].frame = .Some(g.axis.rect(at, lengths[i], g.axis.across(area)))
+        at += lengths[i] + gap
+    }
+    if g.drag.is_none() { g.expected = .None }
+    if ended.is_some() { return move ended }
+    g.settle()
+}
+
+/// Where the handles are, in the group's coordinates: one after each visible panel but the last,
+/// once they are all laid out. During a drag they follow it, a layout ahead of the panels.
+pub fn Group.handles(g: Group) -> Vec<Bar> {
+    let out: Vec<Bar> = []
+    let n = g.count()
+    if !g.has_handles || n < 2 || (g.expected.is_none() && !g.is_ready()) { return move out }
+    let across = if g.size is .Some(s) { g.axis.across(s) } else { 0.0 }
+    let .Some(prev) = g.entries[0].frame else { return move out }
+    let at = g.axis.start(prev)
+    for i in 1..n {
+        let .Some(next) = g.entries[i].frame else { return [] }
+        let gap = g.axis.start(next) - g.axis.start(prev) - g.axis.length(prev)
+        at += if g.expected is .Some(xs) { xs[i - 1] } else { g.axis.length(prev) }
+        out.push(Bar.centered(g.axis, at + gap / 2.0, across, g.cell))
+        at += gap
+        prev = next
+    }
+    move out
+}
+
+/// The handle that a pointer at `p` is on. A finger reaches further than a mouse.
+pub fn Group.handle_at(g: Group, p: layout.Point, touch: bool) -> Option<u64> { bar_at(g.handles(), p, touch) }
+
+/// The value of handle `at` for assistive technologies.
+pub fn Group.value(g: Group, at: u64) -> Option<HandleValue> {
+    let .Some(sizes) = g.sizes() else { return .None }
+    if at >= sizes.len() || at >= g.count() { return .None }
+    .Some(HandleValue { now: sizes[at].round(), min: g.floor(at), max: g.entries[at].max() })
+}
+
+pub fn Group.is_disabled(g: Group) -> bool { g.handle.disabled }
+
+/// Locks the handles where they are, or frees them. Locking ends a drag and answers what it did.
+pub fn Group.disable(mut g: Group, disabled: bool) -> Option<Change> {
+    if g.handle.disable(disabled).is_some() { return g.finish() }
+    .None
+}
+
+/// How far the pointer has gone with handle `at`.
+pub fn Group.handle_state(g: Group, at: u64) -> HandleState { if g.on == at { g.handle.state } else { .Idle } }
+
+/// The pointer is over handle `at`, or over none.
+pub fn Group.hover(mut g: Group, at: Option<u64>) {
+    if g.handle.state.is_active() { return }
+    if at != .Some(g.on) { g.handle.leave() }
+    if at is .Some(i) {
+        g.on = i
+        g.handle.enter()
+    }
+}
+
+/// The pointer went down on handle `at`. Answers whether the handle takes it, which it does not while
+/// another pointer has one.
+pub fn Group.press(mut g: Group, at: u64) -> bool {
+    if !g.has_handle(at) || g.handle.press().is_none() { return false }
+    g.on = at
+    g.begin(at)
+    true
+}
+
+/// The pointer that is down on a handle is `by` along the axis from where it went down. The panels
+/// follow it, and are reported once it is released.
+pub fn Group.drag(mut g: Group, by: f64) {
+    if g.handle.drag(by) is .Some(.Move(x)) { g.move_by(x) }
+}
+
+/// The pointer was lifted, or the system took it away. Answers what the drag did, and `.None` when
+/// it changed nothing.
+pub fn Group.release(mut g: Group) -> Option<Change> {
+    if g.handle.release(0.0).is_some() { return g.finish() }
+    .None
+}
+
+/// Moves handle `at` by `by` at once, as a whole drag. Screen readers move it by `STEP` either way.
+/// Nothing happens while a pointer has a handle.
+pub fn Group.step(mut g: Group, at: u64, by: f64) -> Option<Change> {
+    if !g.is_free(at) { return .None }
+    g.begin(at)
+    g.move_by(by)
+    g.finish()
+}
+
+/// Whether a key or a step may move handle `at`.
+priv fn Group.is_free(g: Group, at: u64) -> bool { g.has_handle(at) && !g.handle.disabled && !g.handle.state.is_active() }
+
+/// `key` went down, without modifiers, while handle `at` has the keyboard focus. An arrow key along
+/// the axis moves the handle its way, also where text runs right to left, unless a pointer has one.
+pub fn Group.key(mut g: Group, at: u64, key: str) -> Keyed {
+    if !g.is_free(at) { return Keyed {} }
+    if arrow(g.axis, key, g.cell) is .Some(by) { return Keyed { handled: true, change: g.step(at, by) } }
+    Keyed {}
+}
+
+/// Handle `at` was double-clicked: the panels on its two sides go back to the app's `size`, or to
+/// their share of the room. Lay the panels out and then ask `settle` what changed (`place` does).
+/// Answers whether there is anything to ask.
+pub fn Group.reset(mut g: Group, at: u64) -> bool {
+    if g.handle.disabled || !g.has_handle(at) { return false }
+    if g.entries[at].dragged.is_none() && g.entries[at + 1].dragged.is_none() { return false }
+    // The second click's own press began a drag from the sizes that go now.
+    if g.drag is .Some(d) && d.at == at {
+        g.drag = .None
+        for e in mut g.entries { e.closing = false }
+    }
+    let armed = false
+    if g.reset.is_none() && g.sizes() is .Some(sizes) {
+        g.reset = .Some(Reset { ids: g.shown(), sizes: sizes.clone() })
+        armed = true
+    }
+    g.entries[at].dragged = .None
+    g.entries[at + 1].dragged = .None
+    g.expected = .None
+    armed
+}
+
+/// What a reset did, once the panels have been laid out after it. Anything that decided the sizes
+/// since then has taken over, and there is no answer.
+pub fn Group.settle(mut g: Group) -> Option<Change> {
+    let .Some(r) = std.mem.take(mut g.reset) else { return .None }
+    if g.drag.is_some() || g.shown() != r.ids { return .None }
+    let .Some(sizes) = g.sizes() else { return .None }
+    g.resized(r.sizes, sizes)
+}
+
+/// Closes panel `id` or opens it again, at the size it had. Answers whether that changed anything.
+pub fn Group.set_open(mut g: Group, id: str, open: bool) -> bool {
+    let .Some(i) = g.find(id) else { return false }
+    if g.entries[i].closed == !open { return false }
+    let showed = g.entries[i].shows()
+    g.entries[i].closed = !open
+    if g.entries[i].shows() != showed {
+        let _ = g.sort()
+        g.interrupt()
+    }
+    true
+}
+
+/// Whether panel `id` is not closed. It may still be hidden by the app.
+pub fn Group.is_open(g: Group, id: str) -> bool {
+    if g.find(id) is .Some(i) { return !g.entries[i].closed }
+    false
+}
+
+/// What the user did to the panels, in the app's order, and then what `restore` gave for panels the
+/// app has not listed since. Panels left as the app has them are not in it.
+pub fn Group.saved(g: Group) -> Vec<Saved> {
+    let found: Vec<(u64, Saved)> = []
+    for e in g.entries {
+        if e.dragged.is_none() && !e.closed { continue }
+        found.push((e.order, Saved { id: e.panel.id.clone(), size: e.dragged, closed: e.closed }))
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let out = [f.1.clone() for f in found]
+    for s in g.saved.values_view() { out.push(s.clone()) }
+    move out
+}
+
+/// Puts the panels back as `saved` told, those that are not in it as the app has them. Panels the
+/// group has not been told of yet get theirs when it is. A size that is negative or not a number is
+/// left out. Ends a drag, without a report.
+pub fn Group.restore(mut g: Group, saved: Vec<Saved>) {
+    let left: Map<str, Saved> = Map.new()
+    for s in saved {
+        let size: Option<f64> = if s.size is .Some(x) && x.is_finite() && x >= 0.0 { .Some(x) } else { .None }
+        if size.is_some() || s.closed { left.insert(s.id.clone(), Saved { id: s.id.clone(), size, closed: s.closed }) }
+    }
+    for e in mut g.entries {
+        let s = left.remove(e.panel.id) ?? Saved { id: "" }
+        e.dragged = s.size
+        e.closed = s.closed
+    }
+    g.saved = move left
+    let _ = g.sort()
+    g.interrupt()
+}
+
+/// A drag of handle `at` begins, from the sizes now.
+priv fn Group.begin(mut g: Group, at: u64) {
+    g.reset = .None
+    g.drag = .None
+    let w = g.whole()
+    let n = w.count
+    let .Some(before) = g.sizes() else { return }
+    let sizes = Sizes.new(g.axis)
+    sizes.set_count(g.axis, n)
+    let _ = sizes.set_container(total(before))
+    let flexible: Option<u64> = .None
+    let count = 0u64
+    let held: Vec<Option<f64>> = []
+    for i in 0..n {
+        let e = g.entries[i]
+        let l = e.limits()
+        let _ = sizes.measure(i, .Some(before[i]), Limits { min: l.min * w.scale, max: l.max }, e.fixed())
+        if e.wanted().is_none() {
+            count += 1
+            flexible = .Some(i)
+        }
+        held.push(e.dragged)
+    }
+    if count != 1 { flexible = .None }
+    sizes.start(at)
+    g.drag = .Some(Drag { at, from: before[at], before: before.clone(), held: move held, sizes: move sizes, flexible })
+}
+
+/// The drag is `by` from its start. Every move is worked out from the sizes at the press, so moves do
+/// not add up and going back undoes them.
+priv fn Group.move_by(mut g: Group, by: f64) {
+    if !by.is_finite() { return }
+    let .Some(d) = std.mem.take(mut g.drag) else { return }
+    let out: Vec<f64> = []
+    let to = d.from + by
+    // The panel that gives up room closes before any other has to, if it can.
+    let gives = if by < 0.0 { d.at } else { d.at + 1 }
+    let closing = false
+    if g.entries[gives].panel.collapsible {
+        let was = d.before[gives]
+        let max = g.entries[gives].limits().max
+        let floor = g.floor(gives)
+        let fixed = g.entries[gives].fixed()
+        let _ = d.sizes.measure(gives, .Some(was), Limits { min: 0.0, max }, fixed)
+        d.sizes.at_handle_into(d.at, if by < 0.0 { to.max(0.0) } else { d.from + by.min(was) }, mut out)
+        let _ = d.sizes.measure(gives, .Some(was), Limits { min: floor, max }, fixed)
+        closing = out[gives] < floor && !same(out[gives], floor) && !same(out[gives], was)
+    }
+    if !closing { d.sizes.at_handle_into(d.at, to, mut out) }
+    for i in 0..out.len() {
+        g.entries[i].closing = closing && i == gives
+        // Back at its size at the press, a panel wants what it wanted then.
+        let back = same(out[i], d.before[i])
+        if back { out[i] = d.before[i] }
+        if d.flexible != .Some(i) { g.entries[i].dragged = if back { d.held[i] } else { .Some(out[i]) } }
+    }
+    g.expected = .Some(move out)
+    g.drag = .Some(move d)
+}
+
+/// The drag is over. A press that moved nothing answers nothing.
+priv fn Group.finish(mut g: Group) -> Option<Change> {
+    let .Some(d) = std.mem.take(mut g.drag) else { return .None }
+    let .Some(p) = (g.entries.find_index { e => e.closing }) else {
+        let .Some(sizes) = g.expected else { return .None }
+        return g.resized(d.before, sizes)
+    }
+    let shown = if g.expected is .Some(xs) { xs[p] } else { 0.0 }
+    let floor = g.floor(p)
+    if shown < floor * COLLAPSE_AT {
+        // The panel keeps the size it had for when it opens again, and so do the others.
+        for i in 0..d.held.len() { g.entries[i].dragged = d.held[i] }
+        g.entries[p].closed = true
+        let id = g.entries[p].panel.id.clone()
+        let _ = g.sort()
+        g.interrupt()
+        return .Some(.Closed(move id))
+    }
+    let by = if p == d.at { floor - d.before[p] } else { d.before[p] - floor }
+    let before = d.before.clone()
+    g.drag = .Some(move d)
+    g.move_by(by)
+    g.drag = .None
+    let .Some(sizes) = g.expected else { return .None }
+    g.resized(before, sizes)
+}
+
+/// The report of the visible panels going from `before` to `now`.
+priv fn Group.resized(g: Group, before: Vec<f64>, now: Vec<f64>) -> Option<Change> {
+    let changed: Vec<PanelSize> = []
+    for i in 0..now.len() {
+        if !same(now[i], before[i]) { changed.push(PanelSize { id: g.entries[i].panel.id.clone(), size: now[i] }) }
+    }
+    if changed.is_empty() { return .None }
+    .Some(.Resized { sizes: now.clone(), changed: move changed })
+}

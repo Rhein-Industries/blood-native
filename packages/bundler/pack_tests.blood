@@ -1,0 +1,163 @@
+namespace bundler
+
+const TILE: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"red\"/></svg>"
+
+/// What [[pack]] writes for this program, as names in the output folder, and its warnings.
+priv fn packed(app: App, os: Os, program: [u8]) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    save("/app/icon.svg", std.bytes.of_str(TILE), 420)?
+    save("/app/data/list.txt", b"one", 420)?
+    save("/build/program", program, 493)?
+    let p = pack(app, os, "/build/program", "/app", "/out", 1_700_000_000)?
+    let names: Vec<str> = []
+    for path in p.paths {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        names.push(path.replace("/out/", ""))
+    }
+    (names, p.warnings.clone())
+}
+
+priv fn packable() -> App {
+    App { name: "My Notes", id: "com.acme.notes", version: "1.2.0", icon: Icons { all: "icon.svg" }, assets: ["data"] }
+}
+
+test "each system gets its packages" {
+    let app = packable()
+    provide { std.sys.MemFs } {
+        let (names, warnings) = packed(app, .Linux, elf_file(0x3e, [], []))?
+        let want: Vec<str> = [
+            "My Notes", "My Notes.tar.gz", "my-notes_1.2.0_amd64.deb", "my-notes-1.2.0-1.x86_64.rpm",
+        ]
+        assert names == want
+        assert warnings.is_empty()
+        assert std.sys.Fs.read("/out/My Notes/data/list.txt")? == b"one"
+    }
+    provide { std.sys.MemFs } {
+        let (names, _) = packed(app, .Windows, pe_file(0x8664))?
+        let want: Vec<str> = ["My Notes", "My Notes.zip", "My Notes.iss", "My Notes.msix"]
+        assert names == want
+        assert pe_arch(std.sys.Fs.read("/out/My Notes/My Notes.exe")?) == Option.Some("x64")
+    }
+    provide { std.sys.MemFs } {
+        let (names, _) = packed(app, .Macos, b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00")?
+        let want: Vec<str> = ["My Notes.app"]
+        assert names == want
+        assert std.sys.Fs.read("/out/My Notes.app/Contents/Resources/data/list.txt")? == b"one"
+        assert be32(std.sys.Fs.read("/out/My Notes.app/Contents/Resources/AppIcon.icns")?, 0) == 0x69636e73
+    }
+}
+
+test "what the Store refuses keeps the other Windows packages" {
+    let app = packable()
+    app.id = "com.example.${"a".repeat(60)}"
+    provide { std.sys.MemFs } {
+        let (names, warnings) = packed(app, .Windows, pe_file(0x8664))?
+        assert names.len() == 3
+        assert warnings.len() == 2
+        expect_has(warnings[0], "placeholder")
+        expect_has(warnings[1], "no MSIX package: the package name")
+    }
+}
+
+test "a file that is missing or is no icon is named" {
+    let app = packable()
+    provide { std.sys.MemFs } {
+        expect_problem(try pack(app, .Linux, "/none", "/app", "/out", 0), "cannot read /none")
+        save("/build/program", elf_file(0x3e, [], []), 493)?
+        expect_problem(try pack(app, .Linux, "/build/program", "/app", "/out", 0), "cannot read /app/icon.svg")
+        save("/app/icon.svg", b"text", 420)?
+        expect_problem(try pack(app, .Linux, "/build/program", "/app", "/out", 0), "icon.svg: ")
+        app.icon.all = "../icon.svg"
+        expect_problem(try pack(app, .Linux, "/build/program", "/app", "/out", 0), "not a path inside the app")
+        app.icon.all = ""
+        expect_problem(try pack(app, .Linux, "/build/program", "/app", "/out", 0), "assets[0]")
+    }
+}
+
+test "an app named from right to left has files and packages of its own" {
+    let app = packable()
+    app.name = "ملاحظات"
+    provide { std.sys.MemFs } {
+        let (names, _) = packed(app, .Linux, elf_file(0x3e, [], []))?
+        let want: Vec<str> = ["ملاحظات", "ملاحظات.tar.gz", "notes_1.2.0_amd64.deb", "notes-1.2.0-1.x86_64.rpm"]
+        assert names == want
+        expect_has(std.text.from_utf8_lossy(std.sys.Fs.read("/out/ملاحظات/com.acme.notes.desktop")?), "Name=ملاحظات\nExec=notes\n")
+    }
+    provide { std.sys.MemFs } {
+        let (names, warnings) = packed(app, .Windows, pe_file(0x8664))?
+        assert names.len() == 4 && warnings.is_empty()
+        assert std.sys.Fs.read("/out/ملاحظات/ملاحظات.exe")?.len() > 0x400
+    }
+}
+
+const MACOS_PROGRAM: [u8; 12] = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00"
+
+test "what a macOS app is signed with is next to it" {
+    let app = packable()
+    app.id = "ai.example.board"
+    app.web_microphone = true
+    app.macos.entitlements.set_texts("keychain-access-groups", ["TEAMID.shared"])
+    provide { std.sys.MemFs } {
+        let (names, warnings) = packed(app, .Macos, MACOS_PROGRAM)?
+        let want: Vec<str> = ["My Notes.app", "My Notes.entitlements"]
+        assert names == want
+        assert warnings.len() == 1
+        expect_has(warnings[0], "`keychain-access-groups` only under a provisioning profile")
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read("/out/My Notes.entitlements")?)
+        expect_has(text, "<key>com.apple.security.device.audio-input</key>\n\t<true/>")
+
+        // A profile goes into the app and gives it its identity.
+        save("/mine.provisionprofile", signed_file(element(0x04, PROFILE)), 420)?
+        let p = pack(app, .Macos, "/build/program", "/app", "/out", 0, "/mine.provisionprofile")?
+        assert p.warnings.is_empty()
+        assert p.tree.find("My Notes.app/Contents/embedded.provisionprofile") is .Some(_)
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read("/out/My Notes.entitlements")?)
+        expect_has(text, "<string>TEAMID.ai.example.board</string>")
+        let steps = signing_steps(app, p.tree, "/out", Signing { identity: "-", entitlements: "/out/My Notes.entitlements" })?
+        assert steps.len() == 2
+
+        // The next one asks for nothing, so the file goes.
+        app.web_microphone = false
+        app.macos.entitlements = Dict.new()
+        let (names, _) = packed(app, .Macos, MACOS_PROGRAM)?
+        assert names.len() == 1
+        assert (try std.sys.Fs.read("/out/My Notes.entitlements")) is .Err(_)
+        save("/bad.provisionprofile", b"x", 420)?
+        expect_problem(try pack(app, .Macos, "/build/program", "/app", "/out", 0, "/bad.provisionprofile"), "not a provisioning profile")
+        save("/build/program", elf_file(0x3e, [], []), 493)?
+        expect_problem(try pack(app, .Macos, "/build/program", "/app", "/out", 0), "is not a program for macOS")
+    }
+}
+
+test "a second run leaves nothing of the first" {
+    let app = packable()
+    provide { std.sys.MemFs } {
+        let _ = packed(app, .Linux, elf_file(0x3e, [], []))?
+        std.sys.Fs.remove_tree("/app/data")?
+        app.assets = []
+        save("/out/other.txt", b"kept", 420)?
+        let p = pack(app, .Linux, "/build/program", "/app", "/out", 0)?
+        assert p.tree.find("data") is .None
+        assert (try std.sys.Fs.read("/out/My Notes/data/list.txt")) is .Err(_)
+        assert std.sys.Fs.read("/out/other.txt")? == b"kept"
+    }
+}
+
+test "a package never takes the place of the app's own folder" {
+    let app = packable()
+    provide { std.sys.MemFs } {
+        for (folder, os) in [("/work/My Notes", Os.Linux), ("/work/My Notes/app", Os.Windows), ("/work/My Notes.app", Os.Macos)] {
+            save("$folder/icon.svg", std.bytes.of_str(TILE), 420)?
+            save("$folder/data/list.txt", b"mine", 420)?
+            let program = match os {
+                .Linux => elf_file(0x3e, [], []),
+                .Windows => pe_file(0x8664),
+                .Macos => owned(MACOS_PROGRAM),
+            }
+            save("/build/program", program, 493)?
+            expect_problem(try pack(app, os, "/build/program", folder, "/work", 0), "somewhere else")
+            assert std.sys.Fs.read("$folder/data/list.txt")? == b"mine"
+            assert !pack(app, os, "/build/program", folder, "$folder/dist", 0)?.paths.is_empty()
+            std.sys.Fs.remove_tree("/work")?
+        }
+    }
+}

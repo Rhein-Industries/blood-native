@@ -1,0 +1,261 @@
+// Ported from nsh crates/nsh-core/src/image/animation.rs and nsh-platform-linux/src/image.rs
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace images
+
+test "a frame that says it is too short shows for a tenth of a second" {
+    for (ms, shown) in [(70u32, 70u32), (0, 100), (10, 100), (19, 100), (20, 20)] { assert frame_delay(ms) == shown }
+}
+
+/// A GIF of 1x1 frames that show for `delays` hundredths of a second.
+priv fn gif(delays: [u64], loops: Option<u64>) -> std.bytes.Bytes {
+    let out = bytes_of(b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff")
+    if loops is .Some(n) {
+        out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")
+        put_uint(mut out, n, 2, false)
+        out.push_byte(0)
+    }
+    for d in delays {
+        out.push_bytes(b"\x21\xf9\x04\x00")
+        put_uint(mut out, d, 2, false)
+        out.push_bytes(b"\x00\x00")
+        // The frame has its own table of 4 colors, then two data blocks.
+        out.push_bytes(b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x81")
+        out.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+        out.push_bytes(b"\x02\x02\x44\x01\x01\x3b\x00")
+    }
+    out.push_byte(0x3b)
+    out
+}
+
+priv fn check_frames(bytes: [u8], delays: [u32], plays: u32) {
+    let .Some(f) = frames(bytes) else { assert false }
+    assert f.delays == delays.to_vec()
+    assert f.plays == plays && !f.cut
+}
+
+test "a GIF lists its delays and how often it plays" {
+    check_frames(gif([7, 0, 20], .Some(0)), [70, 100, 200], 0)
+    // Two repeats after the first play.
+    check_frames(gif([7, 7], .Some(2)), [70, 70], 3)
+    check_frames(gif([7, 7], .None), [70, 70], 1)
+    // A single frame is a still picture.
+    assert frames(gif([7], .Some(0))).is_none()
+}
+
+test "a file cut short plays the frames it has" {
+    let whole = gif([5, 6, 7], .Some(0))
+    let bytes: [u8] = whole.view_of()
+    let .Some(f) = frames(bytes[0..bytes.len() - 3]) else { assert false }
+    assert f.cut && f.plays == 0 && f.delays == [50u32, 60].to_vec()
+    assert frames(bytes[0..20]).is_none()
+}
+
+priv fn riff_part(mut out: std.bytes.Bytes, name: [u8], body: [u8]) {
+    out.push_bytes(name)
+    put_uint(mut out, body.len(), 4, false)
+    out.push_bytes(body)
+    if body.len() % 2 == 1 { out.push_byte(0) }
+}
+
+test "a WebP lists its frames in its chunks" {
+    let anim = std.bytes.Bytes.new()
+    put_uint(mut anim, 0, 4, false)
+    put_uint(mut anim, 3, 2, false)
+    let frame = std.bytes.Bytes.new()
+    put_uint(mut frame, 0, 12, false)
+    put_uint(mut frame, 41, 3, false)
+    // An odd length is padded.
+    put_uint(mut frame, 0, 2, false)
+    let out = bytes_of(b"RIFF\x00\x00\x00\x00WEBP")
+    riff_part(mut out, b"ANIM", anim)
+    for _ in 0..3 { riff_part(mut out, b"ANMF", frame) }
+    check_frames(out, [41, 41, 41], 3)
+    assert frames(b"RIFF\x00\x00\x00\x00WEBPVP8X").is_none()
+}
+
+test "an animated PNG lists its frames before their pixels" {
+    let out = bytes_of(b"\x89PNG\r\n\x1a\n")
+    chunk(mut out, b"IHDR", b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00")
+    let still = out.clone()
+    chunk(mut out, b"acTL", b"\x00\x00\x00\x02\x00\x00\x00\x05")
+    for denom in [1000u64, 0] {
+        let control = std.bytes.Bytes.new()
+        put_uint(mut control, 0, 20, true)
+        put_uint(mut control, 30, 2, true)
+        put_uint(mut control, denom, 2, true)
+        put_uint(mut control, 0, 2, true)
+        chunk(mut out, b"fcTL", control)
+        chunk(mut out, b"IDAT", b"x")
+    }
+    let .Some(f) = frames(out) else { assert false }
+    assert f.cut
+    chunk(mut out, b"IEND", b"")
+    // 30 thousandths, then 30 hundredths: a denominator of 0 means 100.
+    check_frames(out, [30, 300], 5)
+    chunk(mut still, b"IDAT", b"x")
+    assert frames(still).is_none()
+}
+
+test "frames decode at the size shown, never larger than they are" {
+    assert scaled(Pixels { w: 400, h: 200 }, 100) == Pixels { w: 100, h: 50 }
+    assert scaled(Pixels { w: 400, h: 200 }, 0) == Pixels { w: 400, h: 200 }
+    assert scaled(Pixels { w: 400, h: 200 }, 900) == Pixels { w: 400, h: 200 }
+    assert scaled(Pixels { w: 1000, h: 1 }, 10) == Pixels { w: 10, h: 1 }
+    assert scaled(Pixels { w: 10000, h: 5000 }, 0) == Pixels { w: 8192, h: 4096 }
+}
+
+test "small animations keep their frames, large ones are streamed or made smaller" {
+    let icon = Pixels { w: 16, h: 16 }
+    assert holding(icon, 0, 3, true) == Holding.All { longest: 16 }
+    let large = Pixels { w: 1024, h: 1024 }
+    let .Stream { longest, working } = holding(large, 1024, 14, true) else { assert false }
+    assert longest == 1024
+    assert Option.Some(working) == working_bytes(large, 1024)
+    let .All { longest: fitted } = holding(large, 1024, 14, false) else { assert false }
+    let side = fitted.to_u64()
+    assert side < 1024 && 14 * side * side * 4 <= MAX_CACHED
+    assert working_bytes(Pixels { w: 1600, h: 920 }, 1200).is_some()
+    assert working_bytes(Pixels { w: 8192, h: 8192 }, 8192).is_none()
+}
+
+test "streams share their memory" {
+    let s = Streams {}
+    for _ in 0..MAX_STREAMS { assert s.reserve(1) }
+    assert !s.reserve(1)
+    s.release(1)
+    assert !s.reserve(MAX_STREAMING)
+    assert s.reserve(MAX_STREAMING - 3)
+}
+
+/// Decodes what the stream asks for, frame by frame, and gives what it asked for.
+priv fn fill(mut s: Stream<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while s.next() is .Some(i) {
+        out.push(i)
+        let _ = s.decoded(i, i * 10)
+    }
+    out
+}
+
+test "a stream decodes two frames ahead, around the end" {
+    let s: Stream<u64> = Stream.new(14, 0, 0)
+    assert fill(mut s) == [1, 2]
+    // The next one shows at once, and one more is decoded.
+    assert s.want(1, 0) == [0]
+    assert s.frame() == 10
+    assert fill(mut s) == [3]
+    for i in 2..13 {
+        let _ = s.want(i, 0)
+        let _ = fill(mut s)
+    }
+    assert s.want(13, 0) == [120]
+    assert fill(mut s) == [1]
+    assert s.want(0, 0) == [130]
+    assert s.shown() == 0 && s.frame() == 0
+}
+
+test "a stream that fell behind shows its frame until the right one is ready" {
+    let s: Stream<u64> = Stream.new(14, 0, 0)
+    assert fill(mut s) == [1, 2]
+    // The timeline skipped to 7.
+    assert s.want(7, 0) == [10, 20]
+    assert s.shown() == 0
+    assert s.next() == Option.Some(7)
+    // It went on to 9 while 7 was decoded, which nobody needs now.
+    assert s.want(9, 0).is_empty()
+    assert s.decoded(7, 70) == [70]
+    assert s.next() == Option.Some(9)
+    assert s.decoded(9, 90) == [0]
+    assert s.shown() == 9
+    // Back to the start, as when its view shows it anew.
+    assert fill(mut s) == [10, 11]
+    assert s.want(0, 0) == [100, 110]
+    assert fill(mut s) == [0, 1, 2]
+}
+
+test "short animations never decode the frame that shows" {
+    for len in 1..5u64 {
+        let s: Stream<u64> = Stream.new(len, 0, 0)
+        for at in 0..40u64 {
+            let _ = s.want(at, 0)
+            for i in fill(mut s) { assert i < len }
+            assert s.shown() == at % len
+            assert s.frame() == at % len * 10
+        }
+        // Every order of skips leaves it on the frame that was asked for.
+        for at in 0..40u64 {
+            let _ = s.want(at * at + 3 * at / 2, 0)
+            let _ = fill(mut s)
+            assert s.shown() == (at * at + 3 * at / 2) % len
+        }
+    }
+    let none: Stream<u64> = Stream.new(0, 5, 0)
+    assert none.want(9, 0).is_empty() && none.next().is_none() && none.frame() == 5
+}
+
+test "a stream stops when a frame fails or nobody asks" {
+    let s: Stream<u64> = Stream.new(5, 0, 1000)
+    assert !s.is_idle(1000 + IDLE_MS - 1)
+    assert s.is_idle(1000 + IDLE_MS)
+    let _ = s.want(1, 5000)
+    assert !s.is_idle(5000 + IDLE_MS - 1)
+    s.fail_frame()
+    assert s.next().is_none()
+    assert s.decoded(1, 10) == [10]
+    assert s.shown() == 0
+}
+
+test "frames that are all kept always fit" {
+    for (w, h) in [(8192u32, 1u32), (8192, 2), (8192, 3), (1, 8192), (5, 7000), (4096, 4096), (333, 777), (1, 1), (100000, 3)] {
+        for count in [1u64, 2, 7, 60, 599, 600, 100000] {
+            for longest in [0u32, 1, 100, 1000, 8192, 4294967295] {
+                let .All { longest: side } = holding(Pixels { w, h }, longest, count, false) else { assert false }
+                let size = scaled(Pixels { w, h }, side)
+                assert size.w.to_u64() * size.h.to_u64() * 4 * std.num.min(count, MAX_FRAMES) <= MAX_CACHED
+                assert side >= 1
+            }
+        }
+    }
+}
+
+test "an animation follows the clock" {
+    let delays: [u32; 3] = [100, 50, 200]
+    let t = Timeline {}
+    // The first step starts the clock.
+    assert t.advance(delays, 0, 1000) == Stepped { changed: false, running: true }
+    assert t.advance(delays, 0, 1099) == Stepped { changed: false, running: true }
+    assert t.advance(delays, 0, 1100) == Stepped { changed: true, running: true }
+    assert t.frame == 1
+    // A late step skips the frames it missed.
+    assert t.advance(delays, 0, 1400) == Stepped { changed: true, running: true }
+    assert t.frame == 0 && t.played == 1
+    // Far behind, it goes on from now.
+    assert t.advance(delays, 0, 9000) == Stepped { changed: true, running: true }
+    assert t.frame == 1
+    assert t.due == Option.Some(9050)
+}
+
+test "an animation stops on its last frame" {
+    let delays: [u32; 2] = [100, 100]
+    let t = Timeline {}
+    let _ = t.advance(delays, 1, 0)
+    assert t.advance(delays, 1, 100) == Stepped { changed: true, running: true }
+    assert t.advance(delays, 1, 200) == Stepped { changed: false, running: false }
+    assert t.frame == 1
+    assert t.finished(1)
+    assert t.advance(delays, 1, 900) == Stepped { changed: false, running: false }
+    // One frame never plays.
+    let still = Timeline {}
+    assert still.advance([100], 0, 0) == Stepped { changed: false, running: false }
+}
+
+test "a paused animation goes on where it was" {
+    let delays: [u32; 2] = [100, 100]
+    let t = Timeline {}
+    let _ = t.advance(delays, 0, 0)
+    let _ = t.advance(delays, 0, 100)
+    t.pause()
+    let _ = t.advance(delays, 0, 5000)
+    assert t.frame == 1
+    assert t.due == Option.Some(5100)
+}

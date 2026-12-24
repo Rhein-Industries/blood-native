@@ -1,0 +1,484 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/link.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Links: which addresses may be ones, finding them in text, and what typing, pasting and clicking do.
+namespace richtext
+
+/// A transaction with this in its `meta` makes no links of the text it changes.
+pub const PREVENT_AUTOLINK_META: str = "preventAutolink"
+
+/// What links do. Where nsh takes functions to say which addresses to allow and to link, there is
+/// only the list of protocols here.
+@derive(Eq, Show) pub struct LinkOptions {
+    /// The mark that makes text a link.
+    pub mark: str = "link"
+    /// Make links of addresses when a space or Enter is typed after them, and of those in pasted text.
+    pub is_autolink: bool = true
+    /// Make a link of the selection when an address is pasted over it.
+    pub links_on_paste: bool = true
+    /// Open links on a click with Mod, and on any click where the text cannot be edited.
+    pub opens_on_click: bool = true
+    /// Select the whole link on a click.
+    pub selects_on_click: bool = false
+    /// Tell how to open a link that the pointer is on.
+    pub has_hint: bool = true
+    /// Protocols that are allowed besides the usual ones.
+    pub protocols: Vec<str> = []
+    /// The protocol of addresses that are written without one.
+    pub default_protocol: str = "http"
+}
+
+priv const USUAL_PROTOCOLS: [str; 10] = ["http", "https", "ftp", "ftps", "mailto", "tel", "callto", "sms", "cid", "xmpp"]
+
+/// Whether a character is white space that browsers leave out of addresses, or that ends one.
+priv fn is_link_space(c: u32) -> bool {
+    c <= 0x20 || c == 0xA0 || c == 0x1680 || c == 0x180E || (c >= 0x2000 && c <= 0x2029) || c == 0x205F || c == 0x3000
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn is_letters(text: str) -> bool {
+    let bytes: [u8] = text
+    for b in bytes { if !is_letter(b) { return false } }
+    true
+}
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether an address starts with this protocol and a colon.
+priv fn has_protocol(address: str, protocol: str) -> bool {
+    let n = protocol.len()
+    if protocol == "" || address.len() <= n || address.byte(n) != ':' { return false }
+    std.text.lower(address[0..n]) == std.text.lower(protocol)
+}
+
+/// Whether an address may be opened: one with no protocol, or one of the usual or given ones, and never
+/// `javascript:` or `data:`. White space in it does not hide what it is.
+pub fn is_allowed_address(address: str, protocols: Vec<str> = []) -> bool {
+    let clean = ""
+    for c in address.chars() { if !is_link_space(c) { std.text.push_char(mut clean, std.text.Char(c)) } }
+    if clean == "" { return true }
+    for p in USUAL_PROTOCOLS { if has_protocol(clean, p) { return true } }
+    for p in protocols { if has_protocol(clean, p) { return true } }
+    let bytes: [u8] = clean
+    if !is_letter(bytes[0]) { return true }
+    // A name before a colon is a protocol, unless it has a digit: then it may be a host with a port.
+    let i: u64 = 1
+    let has_digit = false
+    while i < bytes.len {
+        let b = bytes[i]
+        if is_digit(b) { has_digit = true } else if !is_letter(b) && b != '+' && b != '.' && b != '-' { break }
+        i += 1
+    }
+    i == bytes.len || bytes[i] != ':' || has_digit
+}
+
+pub fn LinkOptions.allows(o: LinkOptions, address: str) -> bool { is_allowed_address(address, o.protocols) }
+
+/// Whether `name:` comes first in an address.
+priv fn starts_with_name(address: str, with_slashes: bool) -> bool {
+    let bytes: [u8] = address
+    if bytes.len == 0 || !is_letter(bytes[0]) { return false }
+    let i: u64 = 1
+    while i < bytes.len && (is_letter(bytes[i]) || is_digit(bytes[i]) || bytes[i] == '+' || bytes[i] == '.' || bytes[i] == '-') { i += 1 }
+    address[i..address.len()].starts_with(if with_slashes { "://" } else { ":" })
+}
+
+/// Whether an address becomes a link by itself: one with a protocol, or a name with a dot in it that is
+/// no number of a host.
+pub fn is_linked_by_itself(address: str) -> bool {
+    if starts_with_name(address, true) || (starts_with_name(address, false) && !address.contains("@")) { return true }
+    let parts = address.split("@")
+    let host = parts[parts.len() - 1].clone()
+    let end: u64 = 0
+    let bytes: [u8] = host
+    let has_dot = false
+    let is_number = true
+    while end < bytes.len && bytes[end] != '/' && bytes[end] != '?' && bytes[end] != '#' && bytes[end] != ':' {
+        if bytes[end] == '.' { has_dot = true } else if !is_digit(bytes[end]) { is_number = false }
+        end += 1
+    }
+    if !has_dot { return false }
+    let name = host[0..end].clone()
+    !(is_number && name.split(".").len() == 4 && !name.split(".").any({ n => n == "" || n.len() > 3 }))
+}
+
+/// An address in a text, by the bytes it is at.
+@derive(Eq, Show) pub struct FoundLink {
+    pub text: str
+    /// The address to open, with a protocol.
+    pub href: str
+    pub is_email: bool
+    pub start: u64
+    pub end: u64
+}
+
+/// Finds addresses in text.
+pub struct LinkFinder { priv protocol: regex.Pike, priv email: regex.Pike, priv domain: regex.Pike }
+
+/// What an address goes on with.
+priv const ADDRESS_CHAR: str = "[^\\s<>\"'`\u{A0}\u{3000}]"
+
+pub fn LinkFinder.new() -> LinkFinder fails { Error } {
+    let label = "[a-z0-9](?:[a-z0-9\\-]{0,61}[a-z0-9])?"
+    LinkFinder {
+        protocol: read_pattern("(?i)\\b([a-z][a-z0-9+.\\-]*):(//)?$ADDRESS_CHAR+")?,
+        email: read_pattern("(?i)[a-z0-9.!#$%&*+/=?^_{|}~\\-]+@((?:$label\\.)+([a-z][a-z0-9\\-]{1,62}))")?,
+        domain: read_pattern("(?i)(?:$label\\.)+([a-z][a-z0-9\\-]{1,62})(?::\\d{1,5})?(?:[/?#]$ADDRESS_CHAR*)?")?,
+    }
+}
+
+/// The names that end the addresses of hosts, besides those of two letters, which are countries.
+priv const TOP_DOMAINS: str = """
+     com net org edu gov mil int info biz name pro aero coop museum mobi asia tel travel jobs cat app dev page blog cloud online site store
+     shop tech xyz top club art design news live life world today space website email link network digital media studio agency company systems
+     solutions software codes tools wiki social chat team zone work run fun games game video music photo photos pics events community
+     foundation group global center academy school education health finance money bank capital fund market markets trade exchange ventures
+     partners consulting services support help guide review reviews blue red green black pink gold new one plus win lol wtf ninja rocks cool
+     cafe bar pub restaurant pizza city london nyc paris berlin tokyo google apple amazon microsoft youtube xn--fiqs8s xn--fiqz9s
+    """
+
+priv fn is_top_domain(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len == 2 && is_letter(bytes[0]) && is_letter(bytes[1]) { return true }
+    let small = std.text.ascii_lower_str(name)
+    TOP_DOMAINS.split_whitespace().any({ d => d == small })
+}
+
+/// An address without the marks of the sentence it is in at its end: `.` and the like, and a bracket
+/// that does not open in it.
+priv fn without_ending(text: str) -> str {
+    let end = text.len()
+    while end > 0 {
+        let last = text.byte(end - 1)
+        let is_ending = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '*' | '_' | '~' => true,
+            ')' => closes_more(text[0..end], "(", ")"),
+            ']' => closes_more(text[0..end], "[", "]"),
+            '}' => closes_more(text[0..end], "{", "}"),
+            '>' => closes_more(text[0..end], "<", ">"),
+            _ => false,
+        }
+        if !is_ending { break }
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
+priv fn closes_more(text: str, open: str, close: str) -> bool { text.split(close).len() > text.split(open).len() }
+
+priv fn has_char(text: str, c: u32) -> bool {
+    for x in text.chars() { if x == c { return true } }
+    false
+}
+
+priv fn char_count(text: str) -> u64 {
+    let out: u64 = 0
+    for _ in text.chars() { out += 1 }
+    out
+}
+
+/// The character before a byte of a text.
+priv fn char_before(text: str, at: u64) -> Option<u32> {
+    let last: Option<u32> = .None
+    for c in text[0..at].chars() { last = .Some(c) }
+    last
+}
+
+priv fn char_at(text: str, at: u64) -> Option<u32> {
+    for c in text[at..text.len()].chars() { return .Some(c) }
+    .None
+}
+
+priv fn is_letter_or_digit(c: u32) -> bool { std.text.is_alphanumeric(std.text.Char(c)) }
+
+/// Whether an address may start here, and not in the middle of a word or another address.
+priv fn starts_apart(text: str, at: u64) -> bool {
+    let .Some(c) = char_before(text, at) else { return true }
+    !(is_letter_or_digit(c) || c == '.' || c == '@' || c == '-' || c == '_' || c == '/' || c == ':')
+}
+
+/// The addresses in a text, in order: with a protocol, of mail, and those without a protocol that end
+/// with a name that hosts have.
+pub fn LinkFinder.find(f: LinkFinder, text: str, options: LinkOptions = LinkOptions {}) -> Vec<FoundLink> {
+    let out: Vec<FoundLink> = []
+    if !text.contains(".") && !text.contains(":") { return out }
+    let work = f.protocol.work()
+    let protocols: buf<regex.Captures> = regex.captures_all_bytes(f.protocol, mut work, text)
+    for i in 0..protocols.len() {
+        let c = protocols.get(i)
+        let .Some(span) = c.group(0) else { continue }
+        let name = std.text.ascii_lower_str(c.text(text, 1) ?? "")
+        let has_slashes = c.group(2) is .Some(_)
+        let is_known = ["mailto", "tel", "sms", "callto", "xmpp"].any({ n => n == name }) || options.protocols.any({ p => std.text.ascii_lower_str(p) == name })
+        let is_plain = is_letters(name)
+        if !((has_slashes && is_plain) || is_known) || !starts_apart(text, span.0) { continue }
+        let found = without_ending(text[span.0..span.1])
+        if found.len() <= name.len() + (if has_slashes { 3 } else { 1 }) { continue }
+        add_found(mut out, FoundLink { text: found.clone(), href: found.clone(), is_email: name == "mailto", start: span.0, end: span.0 + found.len() })
+    }
+    work = f.email.work()
+    let emails: buf<regex.Captures> = regex.captures_all_bytes(f.email, mut work, text)
+    for i in 0..emails.len() {
+        let c = emails.get(i)
+        let .Some(span) = c.group(0) else { continue }
+        if !is_top_domain(c.text(text, 2) ?? "") || !starts_apart(text, span.0) { continue }
+        let found = without_ending(text[span.0..span.1])
+        add_found(mut out, FoundLink { text: found.clone(), href: "mailto:$found", is_email: true, start: span.0, end: span.0 + found.len() })
+    }
+    work = f.domain.work()
+    let domains: buf<regex.Captures> = regex.captures_all_bytes(f.domain, mut work, text)
+    for i in 0..domains.len() {
+        let c = domains.get(i)
+        let .Some(span) = c.group(0) else { continue }
+        if !is_top_domain(c.text(text, 1) ?? "") || !starts_apart(text, span.0) { continue }
+        if char_at(text, span.1) is .Some(next) && (is_letter_or_digit(next) || next == '@') { continue }
+        let found = without_ending(text[span.0..span.1])
+        add_found(mut out, FoundLink { text: found.clone(), href: "${options.default_protocol}://$found", is_email: false, start: span.0, end: span.0 + found.len() })
+    }
+    out.sort_by({ a, b => a.start.cmp(b.start) })
+    out
+}
+
+/// Adds an address that is not part of one that is there.
+priv fn add_found(mut out: Vec<FoundLink>, link: FoundLink) {
+    if link.end > link.start && !out.any({ l => l.start < link.end && link.start < l.end }) { out.push(link.clone()) }
+}
+
+/// The address that a word is, also in brackets.
+pub fn LinkFinder.word(f: LinkFinder, word: str, options: LinkOptions = LinkOptions {}) -> Option<FoundLink> {
+    let links = f.find(word, options)
+    if links.len() != 1 { return .None }
+    let link = links[0].clone()
+    let around = "${word[0..link.start]} ${word[link.end..word.len()]}"
+    if around == " " || around == "( )" || around == "[ ]" { .Some(link) } else { .None }
+}
+
+// Typing.
+
+priv fn link_mark(s: Schema, kind: MarkType, href: str) -> Option<Mark> { (try kind.create(s, Attrs.new().with_str("href", href))).ok() }
+
+/// Marks the last word of a text as a link when it is an address. The text starts at `start`.
+priv fn link_last_word(f: LinkFinder, o: LinkOptions, mut tr: Transaction, s: EditorState, kind: MarkType, start: u64, text: str) {
+    // The word, by its bytes.
+    let from: u64 = 0
+    let to: u64 = 0
+    let at: u64 = 0
+    let in_word = false
+    for c in text.chars() {
+        let size: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if is_link_space(c) { in_word = false } else {
+            if !in_word { from = at }
+            in_word = true
+            to = at + size
+        }
+        at += size
+    }
+    if from == to { return }
+    let .Some(link) = f.word(text[from..to], o) else { return }
+    let a = start + utf16_len(text[0..from + link.start])
+    let b = a + utf16_len(link.text)
+    if s.schema.mark_type("code") is .Some(code) && s.doc.range_has_mark(a, b, code) { return }
+    if !o.allows(link.text) || !is_linked_by_itself(link.text) || s.doc.range_has_mark(a, b, kind) { return }
+    if link_mark(s.schema, kind, link.href) is .Some(mark) { if (try tr.transform.add_mark(s.schema, a, b, mark)) is .Err(_) { return } }
+}
+
+/// What makes links of the addresses that transactions ended with a space or a new block. `before` is
+/// the document before them, and `s` the state after them.
+priv fn autolinks(f: LinkFinder, o: LinkOptions, trs: [Transaction], before: Node, s: EditorState) -> Option<Transaction> {
+    if !o.is_autolink { return .None }
+    for tr in trs {
+        if tr.origin == .Some(.History) { return .None }
+        if tr.meta.get_view(PREVENT_AUTOLINK_META) is .Some(v) && v.as_bool() != .Some(false) { return .None }
+    }
+    if !trs.any({ tr => tr.transform.is_changed() }) || before == s.doc { return .None }
+    let kind = s.schema.mark_type(o.mark) ?? return .None
+    let out = s.tr()
+    for i in 0..trs.len {
+        let .Some(range) = trs[i].transform.changed_range() else { continue }
+        for j in i + 1..trs.len {
+            let from = trs[j].transform.mapping.map(range.from, .After)
+            range = Range { from, to: std.num.max<u64>(trs[j].transform.mapping.map(range.to, .Before), from) }
+        }
+        let blocks: Vec<u64> = []
+        let w = s.doc.walk(range.from, range.to)
+        while w.next() {
+            if w.node().is_textblock() {
+                blocks.push(w.pos())
+                w.skip()
+            }
+        }
+        if blocks.len() == 0 { continue }
+        let start = blocks[0]
+        let end = start + (s.doc.node_at(start) ?? continue).size() - 1
+        if blocks.len() == 1 {
+            // Only what is typed right after white space.
+            let typed = s.doc.text_between(s.schema, range.from, range.to, " ", .Some(" "))
+            let .Some(last) = char_before(typed, typed.len()) else { continue }
+            if !is_link_space(last) { continue }
+            end = range.to
+        }
+        link_last_word(f, o, mut out, s, kind, start + 1, s.doc.text_between(s.schema, start + 1, end, "", .Some(" ")))
+    }
+    if !out.transform.is_changed() { return .None }
+    out.origin = .Some(.Plugin { name: "autolink" })
+    .Some(move out)
+}
+
+// Pasting.
+
+/// Makes a link of the selection when what is pasted over it is an address.
+priv fn paste_as_link(f: LinkFinder, o: LinkOptions, s: EditorState, slice: Slice) -> Option<Transaction> {
+    if !o.links_on_paste || s.selection.is_empty() { return .None }
+    let kind = s.schema.mark_type(o.mark) ?? return .None
+    let text = ""
+    for n in slice.content.nodes { text.push(n.text_content(s.schema)) }
+    let links = f.find(text, o)
+    let i = links.find_index({ l => l.text == text }) ?? return .None
+    if !is_linked_by_itself(text) || !o.allows(links[i].href) { return .None }
+    let out = Out {}
+    if !run_set_mark(s, kind, Attrs.new().with_str("href", links[i].href), mut out) { return .None }
+    let tr = out.tr ?? return .None
+    tr.meta.set(PREVENT_AUTOLINK_META, .Bool(true))
+    tr.origin = .Some(.Paste)
+    .Some(tr)
+}
+
+/// Pasted content with links for the addresses in it.
+priv fn with_links(f: LinkFinder, o: LinkOptions, s: EditorState, slice: Slice) -> Slice {
+    if !o.is_autolink || resolve_in(s.doc, s.selection.from()).parent().kind.is_code() { return slice.clone() }
+    let .Some(kind) = s.schema.mark_type(o.mark) else { return slice.clone() }
+    Slice.new(linked_content(f, o, s.schema, kind, slice.content, false), slice.open_start, slice.open_end)
+}
+
+priv fn linked_content(f: LinkFinder, o: LinkOptions, schema: Schema, kind: MarkType, content: Fragment, in_code: bool) -> Fragment {
+    let out: Vec<Node> = []
+    for n in content.nodes {
+        if n.is_text() && !in_code && !n.marks.any({ m => m.kind == kind || m.kind.is_code() }) {
+            let last: u64 = 0
+            for link in f.find(n.text, o) {
+                if !o.allows(link.href) || !is_linked_by_itself(link.text) { continue }
+                let .Some(mark) = link_mark(schema, kind, link.href) else { continue }
+                push_text(mut out, schema, n.text[last..link.start], n.marks)
+                push_text(mut out, schema, link.text, mark.add_to_set(schema, n.marks))
+                last = link.end
+            }
+            push_text(mut out, schema, n.text[last..n.text.len()], n.marks)
+        } else if n.len() > 0 {
+            out.push(n.with_content(linked_content(f, o, schema, kind, n.content, in_code || n.kind.is_code())))
+        } else { out.push(n.clone()) }
+    }
+    Fragment.of(out)
+}
+
+// Pointing.
+
+/// The link at a position, or that ends there, and how far it goes.
+pub fn link_at(doc: Node, pos: u64, kind: MarkType) -> Option<MarkedRange> {
+    if pos > doc.content.size { return .None }
+    let at = resolve_in(doc, pos)
+    if at.node_after() is .Some(n) && kind.find_in(n.marks) is .Some(m) { return link_around(at, m) }
+    if at.node_before() is .Some(n) && kind.find_in(n.marks) is .Some(m) { return link_around(at, m) }
+    .None
+}
+
+priv fn link_around(at: ResolvedPos, mark: Mark) -> Option<MarkedRange> {
+    let parent = at.parent()
+    let start = at.start(at.depth)
+    let from = start
+    let is_linked = false
+    // The run of nodes with the mark that has the position in it or at an edge.
+    for n in parent.content.nodes {
+        let end = start + n.size()
+        if mark.is_in_set(n.marks) {
+            if !is_linked { from = start }
+            is_linked = true
+        } else {
+            if is_linked && from <= at.pos && at.pos <= start { return .Some(MarkedRange { mark: mark.clone(), from, to: start }) }
+            is_linked = false
+        }
+        start = end
+    }
+    if is_linked && from <= at.pos && at.pos <= start { .Some(MarkedRange { mark: mark.clone(), from, to: start }) } else { .None }
+}
+
+/// What a click on a link asks for.
+@derive(Eq) pub struct LinkPress {
+    pub pos: u64
+    /// The address to open, if it is to be opened.
+    pub href: Option<str> = .None
+    /// The window to open it in, if the link says so.
+    pub target: Option<str> = .None
+    /// What to select.
+    pub selection: Option<Selection> = .None
+}
+
+/// What a click at a position does. None where there is no link or the click is not for it. `follows`
+/// says whether the click may open one: with Mod held, or in a document that is not edited.
+pub fn LinkOptions.press(o: LinkOptions, s: EditorState, pos: u64, follows: bool) -> Option<LinkPress> {
+    let kind = s.schema.mark_type(o.mark) ?? return .None
+    let link = link_at(s.doc, pos, kind) ?? return .None
+    let out = LinkPress { pos }
+    if o.selects_on_click { out.selection = .Some(Selection.text(link.from, link.to)) }
+    let href = link.mark.attrs.get_str("href") ?? ""
+    if o.opens_on_click && follows && href != "" && o.allows(href) {
+        out.href = .Some(href)
+        out.target = link.mark.attrs.get_str("target")
+    }
+    if out.href is .None && out.selection is .None { .None } else { .Some(out) }
+}
+
+/// The position to take for a click at `pos`, given whether the pointer is on the text between two
+/// positions: a position between two links is one or the other's. None when the pointer is on no link.
+pub fn LinkOptions.click_pos(o: LinkOptions, s: EditorState, pos: u64, contains: |u64, u64| -> bool) -> Option<u64> {
+    let kind = s.schema.mark_type(o.mark) ?? return .None
+    if pos > s.doc.content.size { return .None }
+    let at = resolve_in(s.doc, pos)
+    let after: Option<Mark> = .None
+    if at.node_after() is .Some(n) && kind.find_in(n.marks) is .Some(m) {
+        after = .Some(m.to_owned())
+        if link_around(at, m) is .Some(r) && contains(r.from, r.to) { return .Some(pos) }
+    }
+    let before = at.node_before() ?? return .None
+    let mark = kind.find_in(before.marks) ?? return .None
+    if after == .Some(mark.to_owned()) { return .None }
+    let r = link_around(at, mark) ?? return .None
+    if !contains(r.from, r.to) { return .None }
+    if after is .None { return .Some(pos) }
+    // Into the link before, by its last character.
+    let step = if before.is_text() { if (char_before(before.text, before.text.len()) ?? 0) > 0xFFFF { 2 } else { 1 } } else { before.size() }
+    .Some(pos.saturating_sub(step))
+}
+
+// Commands.
+
+priv fn without_autolink(mut out: Out) {
+    if out.tr is .Some(tr) {
+        let next = tr.clone()
+        next.meta.set(PREVENT_AUTOLINK_META, .Bool(true))
+        out.tr = .Some(move next)
+    }
+}
+
+/// The attributes of a link that its mark has.
+priv fn link_attrs(schema: Schema, kind: MarkType, href: Option<str>, attrs: Attrs) -> Attrs {
+    let out = Attrs.new()
+    for a in attrs.items() { if kind.spec(schema).attrs.any({ x => x.name == a.name }) { out.set(a.name, a.value.clone()) } }
+    if href is .Some(address) { out.set("href", .Str(address.clone())) }
+    out
+}
+
+priv fn run_set_link(s: EditorState, kind: MarkType, href: str, attrs: Attrs, protocols: Vec<str>, mut out: Out) -> bool {
+    if !is_allowed_address(href, protocols) || !run_set_mark(s, kind, link_attrs(s.schema, kind, .Some(href.clone()), attrs), mut out) { return false }
+    without_autolink(mut out)
+    true
+}
+
+priv fn run_toggle_link(s: EditorState, kind: MarkType, href: Option<str>, attrs: Attrs, protocols: Vec<str>, mut out: Out) -> bool {
+    if href is .Some(address) && !is_allowed_address(address, protocols) { return false }
+    if !run_toggle_mark(s, kind, link_attrs(s.schema, kind, href, attrs), true, mut out) { return false }
+    without_autolink(mut out)
+    true
+}
+
+priv fn run_unset_link(s: EditorState, kind: MarkType, mut out: Out) -> bool {
+    if !run_unset_mark(s, kind, true, mut out) { return false }
+    without_autolink(mut out)
+    true
+}

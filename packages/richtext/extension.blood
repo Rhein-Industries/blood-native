@@ -1,0 +1,144 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/extension.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Extensions: the parts that an editor is put together from, and the kit that they make.
+namespace richtext
+
+/// Attributes that an extension gives to types of others. One that the type has already is replaced.
+@derive(Eq) pub struct SharedAttrs { pub types: Vec<str>, pub attrs: Vec<AttrSpec> }
+
+/// Something that an `Editor` does by itself.
+@derive(Eq) pub enum Behavior {
+    /// Keeps what can be undone. Without it nothing can.
+    Undo { options: HistoryOptions = HistoryOptions {} }
+    /// Keeps a block to type in at the end of the document.
+    TrailingBlock { options: TrailingBlockOptions = TrailingBlockOptions {} }
+    /// Leaves a plain block when all is deleted.
+    ClearEmptied
+    /// Makes tables full grids after changes that left them otherwise.
+    FixTables
+    /// Selects cells where a selection goes over several, and pastes cells into cells.
+    SelectCells { allow_table_node: bool = false }
+    /// Makes, pastes and opens links.
+    Links { options: LinkOptions = LinkOptions {} }
+    /// Follows what is typed after a character, for a menu.
+    Suggest { options: SuggestionOptions = SuggestionOptions {} }
+    /// Keeps the document within a number of characters.
+    Limit { limit: CharacterLimit }
+    /// Says something in empty blocks.
+    Placeholder { options: PlaceholderOptions }
+    /// How what a search finds looks.
+    Search { options: SearchOptions }
+}
+
+/// A part of an editor: a type of node or mark, keys, rules for typing and pasting, and what it does by
+/// itself. Everything in it is data, so where nsh's extensions have options an app changes the fields.
+@derive(Eq) pub struct Extension {
+    pub name: str
+    /// Extensions with a higher one come before others in all. Of those with the same, the types of the
+    /// first come first, and the keys and rules of the last.
+    pub priority: i64 = 100
+    pub node: Option<NodeSpec> = .None
+    /// The node is that of whole documents.
+    pub is_top_node: bool = false
+    pub mark: Option<MarkSpec> = .None
+    pub shared_attrs: Vec<SharedAttrs> = []
+    pub keys: Vec<KeyBinding> = []
+    /// Keys that are tried after those of all other extensions.
+    pub late_keys: Vec<KeyBinding> = []
+    pub input_rules: Vec<InputRule> = []
+    pub paste_rules: Vec<PasteRule> = []
+    pub behaviors: Vec<Behavior> = []
+}
+
+/// An extension of a node type.
+pub fn Extension.of_node(spec: NodeSpec) -> Extension { Extension { name: spec.name.clone(), node: .Some(spec.clone()) } }
+
+/// An extension of a mark type.
+pub fn Extension.of_mark(spec: MarkSpec) -> Extension { Extension { name: spec.name.clone(), mark: .Some(spec.clone()) } }
+
+/// The extensions in order: by priority, else as they are given. Fails when two have the same name.
+priv fn sorted_extensions(all: Vec<Extension>) -> Vec<Extension> fails { Error } {
+    let out = all.clone()
+    out.sort_by({ a, b => b.priority.cmp(a.priority) })
+    let names: std.Set<str> = std.Set.new()
+    for e in out { if !names.insert(e.name.clone()) { fail .Spec { message: "There are two extensions `${e.name}`" } } }
+    out
+}
+
+/// The schema that extensions make.
+pub fn schema_of(extensions: Vec<Extension>) -> SchemaSpec fails { Error } {
+    let sorted = sorted_extensions(extensions)?
+    let out = SchemaSpec { nodes: [] }
+    let has_top = false
+    for e in sorted {
+        if e.node is .Some(n) {
+            if e.is_top_node && !has_top {
+                out.top_node = e.name.clone()
+                has_top = true
+            }
+            out.nodes.push(n.clone())
+        }
+        if e.mark is .Some(m) { out.marks.push(m.clone()) }
+    }
+    for e in sorted {
+        for shared in e.shared_attrs {
+            for name in shared.types {
+                if out.nodes.find_index({ n => n.name == name }) is .Some(i) { set_attr_specs(mut out.nodes[i].attrs, shared.attrs) }
+                else if out.marks.find_index({ m => m.name == name }) is .Some(i) { set_attr_specs(mut out.marks[i].attrs, shared.attrs) }
+            }
+        }
+    }
+    out
+}
+
+priv fn set_attr_specs(mut has: Vec<AttrSpec>, attrs: Vec<AttrSpec>) {
+    for a in attrs { if has.find_index({ x => x.name == a.name }) is .Some(i) { has[i] = a.clone() } else { has.push(a.clone()) } }
+}
+
+/// What extensions make together, ready to use.
+pub struct Kit {
+    priv schema: Schema
+    priv keymap: Keymap
+    priv late_keymap: Keymap
+    priv input_rules: InputRules
+    priv paste_rules: PasteRules
+    priv behaviors: Vec<Behavior>
+    priv links: Option<LinkFinder>
+}
+
+/// Reads extensions, with the ones every editor has (`core_extension`) unless one of that name is
+/// among them. Fails when two have the same name, or a schema, a key or a pattern cannot be read.
+/// `is_mac` is for `Mod` and the keys that text fields have on a Mac.
+pub fn Kit.new(extensions: Vec<Extension>, is_mac: bool = false) -> Kit fails { Error } {
+    let core = core_extension(is_mac)
+    let all: Vec<Extension> = []
+    if !extensions.any({ e => e.name == core.name }) { all.push(core) }
+    for e in extensions { all.push(e.clone()) }
+    let schema = Schema.new(schema_of(all)?)?
+    // Those that come later go before those that others are built on.
+    let order = sorted_extensions(all)?
+    order.reverse()
+    order.sort_by({ a, b => b.priority.cmp(a.priority) })
+    let keys: Vec<KeyBinding> = []
+    let late_keys: Vec<KeyBinding> = []
+    let input_rules: Vec<InputRule> = []
+    let paste_rules: Vec<PasteRule> = []
+    let behaviors: Vec<Behavior> = []
+    for e in order {
+        for k in e.keys { keys.push(k.clone()) }
+        for k in e.late_keys { late_keys.push(k.clone()) }
+        for r in e.input_rules { input_rules.push(r.clone()) }
+        for r in e.paste_rules { paste_rules.push(r.clone()) }
+        for b in e.behaviors { behaviors.push(b.clone()) }
+    }
+    let links: Option<LinkFinder> = .None
+    if behaviors.any({ b => b is .Links { .. } }) { links = .Some(LinkFinder.new()?) }
+    Kit {
+        schema, keymap: Keymap.new(keys, is_mac)?, late_keymap: Keymap.new(late_keys, is_mac)?,
+        input_rules: InputRules.new(input_rules)?, paste_rules: PasteRules.new(paste_rules)?, behaviors, links,
+    }
+}
+
+pub fn Kit.schema(k: Kit) -> view Schema { k.schema }
+
+/// What a key does to a state.
+pub fn Kit.plan(k: Kit, s: EditorState, press: KeyPress) -> Option<Transaction> { .Some(k.keymap.plan(s, press) ?? k.late_keymap.plan(s, press) ?? return .None) }

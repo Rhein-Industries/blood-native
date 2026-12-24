@@ -1,0 +1,168 @@
+// Ported from nsh crates/nsh-base/src/plot (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Charts: lines, areas, bars, dots, candles and heat maps on two axes, and pies, radars, sankeys and
+/// treemaps. The pointer, a finger and the arrow keys go through what they show.
+///
+/// ```
+/// base.chart(mut v, "sales", .Plot(charts.lines(days, [charts.Series { name: "Sales", values }])), label: "Sales of the week")
+/// ```
+namespace base
+
+pub struct ChartOptions {
+    pub enabled: bool = true
+    /// What a screen reader calls the chart. What it shows is read out by itself.
+    pub label: str = ""
+    /// Follows the pointer and can be reached with Tab. Turn it off for a chart beside a number.
+    pub interactive: bool = true
+    /// What a panel over the chart says of the hovered row, and where that is.
+    pub tooltip: bool = true
+    pub tooltip_side: plot.TipSide = .Pointer
+    pub tooltip_offset: f64 = 12.0
+    /// How a plot's values are written there and for a screen reader. The other charts have a format
+    /// of their own.
+    pub format: plot.Format = plot.Format {}
+    /// How long new data takes to move, and more. Nothing moves for who does not want that.
+    pub timing: charts.Timing = charts.Timing {}
+    /// With another number than before the chart appears once more.
+    pub round: u64 = 0
+    /// What a screen reader says of the chart, in English by default.
+    pub words: charts.Words = charts.Words {}
+    /// 240 points tall and as wide as there is room by default.
+    pub style: style.Style = style.Style {}
+}
+
+/// Shows `c`. When it is another one in a later update, its values move to the new ones.
+pub fn chart<Msg>(mut v: native.View<Msg>, key: str, move c: charts.Chart, move o: ChartOptions = ChartOptions {}) {
+    let _ = put_chart(mut v, key, move c, move o)
+}
+
+/// A chart that tells the app which row the pointer or the keys are at, `.None` when they left. For a
+/// number beside the chart that follows them.
+pub fn chart_hover<Msg>(mut v: native.View<Msg>, key: str, move c: charts.Chart, move o: ChartOptions = ChartOptions {}, send: (Option<u64>) -> Msg) {
+    if put_chart(mut v, key, move c, move o) is .Some(turn) { v.send(send(turn.row)) }
+}
+
+/// The hover went to another row.
+@derive(Copy) priv struct ChartTurn { row: Option<u64> }
+
+priv fn chart_theme(c: style.Palette, own: style.Style, text: style.TextStyle) -> charts.Theme {
+    let family = if own.text.family.is_empty() { text.family.clone() } else { own.text.family.clone() }
+    charts.Theme {
+        colors: [c.chart_1, c.chart_2, c.chart_3, c.chart_4, c.chart_5], ink: c.foreground, quiet: c.muted_foreground, line: c.border,
+        paper: if own.look.bg.is_clear() { c.background } else { own.look.bg },
+        text: style.TextStyle { size: if own.text.size > 0.0 { own.text.size } else { 12.0 }, family: move family },
+    }
+}
+
+priv fn put_chart<Msg>(mut v: native.View<Msg>, key: str, move c: charts.Chart, move o: ChartOptions) -> Option<ChartTurn> {
+    let ChartOptions { enabled, label, interactive, tooltip, tooltip_side, tooltip_offset, format, timing, round, words, style: own } = move o
+    let env = v.env()
+    let now = env.now
+    let colors = v.colors()
+    let id = v.id_of(key)
+    let at = v.state(key)
+    let live = enabled && interactive
+    let timing = if env.reduced_motion { charts.Timing { appear: 0.0, update: 0.0, fade: 0.0, glide: 0.0 } } else { timing }
+    let m = match v.model(id) { .Some(.Chart(m)) => move m, _ => charts.State {} }
+    let before = m.hover.row
+    if label.is_empty() && c is .Plot(p) { label = p.label.clone() }
+
+    // The chart is as large as the room for it, which it learns from the layout.
+    let theme = chart_theme(colors, own, v.text_style())
+    let room = v.size_of(native.child_id(id, "chart", 0))
+    if room is .Some(size) && size.w > 0.0 && size.h > 0.0 {
+        let desk = std.sync.Shared.new_mutex<ChartDesk>(ChartDesk { texts: std.mem.replace(mut v.mem.texts, native.Texts.new()), guessed: false })
+        provide { ChartTexts(desk.share()) } { m.show(move c, move theme, size, env.scale, round, now, timing) }
+        let (texts, guessed) = std.sync.Shared.with_mutex<ChartDesk, (native.Texts, bool)>(desk, |mut d: ChartDesk| -> (native.Texts, bool) {
+            (std.mem.replace(mut d.texts, native.Texts.new()), d.guessed)
+        })
+        std.sync.Shared.release_mutex<ChartDesk>(move desk)
+        v.mem.texts = move texts
+        if guessed { m.guess() }
+    }
+
+    if !live {
+        let _ = m.leave(now)
+    } else {
+        chart_input(mut v, mut m, id, now, env.touch)
+    }
+    if m.paint(now, timing) { v.animate() }
+
+    let said = match m.hover.row { .Some(row) => match m.details(row, format) { .Some(d) => d.line(), .None => "" }, .None => "" }
+    let access = native.Access { role: .Image, label: move label, hint: m.summary(words, format), value: move said, disabled: !enabled }
+    let wants = if live { native.WANTS_POINTER | native.WANTS_HOVER | native.WANTS_KEYS | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP } else { 0 }
+    let _ = v.open(key, dimmed(ring(style.new().h(240.0).rounded(small_radius(colors)), at, colors), enabled).with(own), wants, move access)
+    let _ = v.add("chart", .Canvas, style.new().flex(1.0).w_full(), .Canvas { drawing: m.drawing(), rev: m.rev() })
+    if tooltip && live && m.hover.row is .Some(row) && m.details(row, format) is .Some(d) { chart_tip(mut v, m, id, d, tooltip_side, tooltip_offset, m.shown(now, timing), if m.is_gliding() { timing.glide } else { 0.0 }) }
+    v.close()
+    let row = m.hover.row
+    v.keep(id, .Model(.Chart(move m)))
+    if row == before { .None } else { .Some(ChartTurn { row }) }
+}
+
+priv fn chart_input<Msg>(mut v: native.View<Msg>, mut m: charts.State, id: u64, now: f64, touch: bool) {
+    match v.take(id) {
+        .Some(.Pointer(p)) => {
+            // The chart is inside the padding of its node.
+            let at = p.at
+            if v.bounds_of(id) is .Some(outer) && v.bounds_of(native.child_id(id, "chart", 0)) is .Some(inner) { at = layout.Point { x: at.x - inner.x + outer.x, y: at.y - inner.y + outer.y } }
+            let _ = if touch {
+                match p.phase {
+                    .Down => { m.touch_down(at); false }
+                    .Move => m.touch_move(at, now)
+                    .Up => m.touch_up(at, now)
+                    .Cancel => m.leave(now)
+                    .Hover => m.point(at, now)
+                }
+            } else {
+                m.point(at, now)
+            }
+        }
+        .Some(.Hover(on)) => if !on { let _ = m.leave(now) }
+        .Some(.Focus { on, .. }) => if !on { let _ = m.blur(now) }
+        _ => {}
+    }
+    if v.key_at(id) is .Some(k) && k.down && k.mods == 0 && m.key(k.key, now) { v.stop() }
+}
+
+priv fn one_line() -> style.Style { style.Style { nowrap: true } }
+
+/// What a row holds, in a panel beside it.
+priv fn chart_tip<Msg>(mut v: native.View<Msg>, m: charts.State, id: u64, d: plot.Details, side: plot.TipSide, offset: f64, shown: f64, glide: f64) {
+    let c = v.colors()
+    let size = v.size_of(native.child_id(id, "tip", 0))
+    let place = m.tip_at(size ?? layout.Size {}, side, offset) ?? layout.Point {}
+    let look = panel(c).absolute().left(place.x).top(place.y).z(1).pad_x(10.0).pad_y(8.0).gap(6.0).min_w(120.0).font_size(12.0)
+        .opacity(if size.is_some() { shown } else { 0.0 })
+    if glide > 0.0 { look = look.transition(style.Transition { ms: glide, props: style.TRANSITION_FRAME }) }
+    let _ = v.open("tip", move look, native.NO_POINTER, native.Access { hidden: true })
+    if !d.title.is_empty() { v.text("title", d.title, one_line().weight(500)) }
+    for i in 0..d.readings.len() {
+        let r = d.readings[i]
+        let _ = v.open("row-$i", style.new().row().items(.Center).gap(8.0))
+        let _ = v.add("key", .View, style.new().size(8.0, 8.0).shrink(0.0).rounded(2.0).bg(r.color))
+        if !r.name.is_empty() { v.text("name", r.name, one_line().color(c.muted_foreground)) }
+        v.text("value", r.text, one_line().grow(1.0).text_align(if r.name.is_empty() { .Start } else { .End }).weight(500))
+        v.close()
+    }
+    v.close()
+}
+
+// ---- the sizes of texts ----
+
+/// The sizes of texts that the view knows, while a chart is laid out with them.
+priv struct ChartDesk { texts: native.Texts, guessed: bool }
+
+priv fn release_desk(move desk: std.sync.Shared<std.sync.Mutex<ChartDesk>>) { std.sync.Shared.release_mutex<ChartDesk>(move desk) }
+
+priv layer ChartTexts(move desk: std.sync.Shared<std.sync.Mutex<ChartDesk>>): plot.TextSize {
+    let shared: std.sync.Shared<std.sync.Mutex<ChartDesk>> = move desk
+    defer release_desk(move shared)
+    fn measure(text: str, style: style.TextStyle) -> layout.Size {
+        std.sync.Shared.with_mutex<ChartDesk, layout.Size>(shared, |mut d: ChartDesk| -> layout.Size {
+            if d.texts.size_of(text, style) is .Some(size) { return size }
+            d.guessed = true
+            d.texts.ask(text, style)
+            native.Texts.guess(text, style)
+        })
+    }
+}

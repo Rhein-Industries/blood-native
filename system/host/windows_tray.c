@@ -63,6 +63,8 @@ static Entries *in_menu(In *in) {
         e->checked = in_u8(in);
         e->radio = in_u8(in);
         e->icon = in_wide(in);
+        /* A symbol of Apple's, and a second line, which a menu of Windows has no place for. */
+        free(in_text(in)), free(in_text(in));
         e->mods = in_u8(in);
         e->key = in_text(in);
     }

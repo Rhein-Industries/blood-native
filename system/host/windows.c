@@ -398,9 +398,6 @@ void bn_sys_refresh(const uint8_t *folder, size_t len) { (void)folder, (void)len
 
 /* --- Requests --- */
 
-/* Two that system/wire.blood makes for Windows: what the app opens, and starting at login. */
-enum { ASK_AUTOSTART = 40, ASK_LINKS = 41 };
-
 void bn_sys_ask(const uint8_t *bytes, size_t len) {
     In in = {bytes, bytes + len};
     uint8_t kind = in_u8(&in);
@@ -423,8 +420,8 @@ void bn_sys_ask(const uint8_t *bytes, size_t len) {
     case BN_ASK_WINDOW: case BN_ASK_WINDOW_CHANGE: window_ask(kind, tag, &in); break;
     case BN_ASK_MEDIA: media_ask(tag, &in); break;
     case BN_ASK_COLOR: on_thread(color_job, kind, tag, &in); break;
-    case ASK_AUTOSTART: autostart_ask(tag, &in); break;
-    case ASK_LINKS: links_ask(tag, &in); break;
+    case BN_ASK_AUTOSTART: autostart_ask(tag, &in); break;
+    case BN_ASK_LINKS: links_ask(tag, &in); break;
     case BN_ASK_MENU_BAR: failed(tag, BN_NO_UNAVAILABLE, "Windows has no menu bar outside of windows"); break;
     case BN_ASK_SHARE: failed(tag, BN_NO_UNAVAILABLE, "this version of the package cannot open the share sheet of Windows"); break;
     case BN_ASK_HANDOFF: failed(tag, BN_NO_UNAVAILABLE, "Windows cannot hand an address to another device"); break;

@@ -259,6 +259,9 @@ char *plain_label(const char *text) {
 
 /* --- Starting --- */
 
+/* In desktop/host/gtk.c: the app hears that the user opened it again. */
+void bn_reopen(void);
+
 /* Posts what another start of the app, or the desktop, wants from this one. */
 static void launched(char **args, const char *folder) {
     Out *o = event(BN_TELL_LAUNCHED, "");
@@ -267,6 +270,7 @@ static void launched(char **args, const char *folder) {
     out_u8(o, folder != NULL);
     if (folder) out_text(o, folder);
     tell(o);
+    bn_reopen();
 }
 
 static int on_command_line(GApplication *app, GApplicationCommandLine *line, gpointer data) {

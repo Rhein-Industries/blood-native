@@ -324,7 +324,12 @@ void bn_set_menu_bar(NSMenu *bar, NSMenu *window) {
     NSApp.mainMenu = bar;
     if (services) NSApp.servicesMenu = services;
     /* AppKit lists the open windows at its end. */
+#ifdef GNUSTEP
+    /* This one trips over each window that it takes out of the old menu. */
+    for (int i = 0; i < 9 && NSApp.windowsMenu != window; i++) @try { NSApp.windowsMenu = window; } @catch (NSException *e) {}
+#else
     NSApp.windowsMenu = window;
+#endif
 }
 
 /* ---- the end ---- */

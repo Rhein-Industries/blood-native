@@ -30,6 +30,7 @@
 @end
 #endif
 
+#ifdef GNUSTEP
 static Method answers;
 static int answered; /* 0 not, 1 no, 2 yes */
 
@@ -40,6 +41,7 @@ static void note_answers(void) {
 }
 
 static void answer(int what) { begin(); order(BN_OP_ANSWER); u8(what); apply(); }
+#endif
 
 static void asked_to_end(void) {
     [bn_window performClose:nil];

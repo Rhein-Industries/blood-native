@@ -35,6 +35,14 @@ if [ -x "$out/host-checks" ]; then
     step host-checks "$out/host-checks"
     grep FAIL "$out/host-checks.txt"
 fi
+services=("${frameworks[@]}" -framework Carbon -framework ImageIO -framework MediaPlayer -framework ServiceManagement -framework UniformTypeIdentifiers -framework UserNotifications)
+together=()
+for f in desktop/host/appkit*.m system/host/macos*.m; do case "$f" in desktop/host/*_checks.m | desktop/host/appkit_gnustep.m) ;; *) together+=("$f") ;; esac; done
+step system-compile clang -std=gnu17 -fobjc-arc -Wall -Wextra -Werror -Wno-error=deprecated-declarations "${services[@]}" "${together[@]}" -x c desktop/host/post.c -o "$out/system-checks"
+if [ -x "$out/system-checks" ]; then
+    step system-checks "$out/system-checks"
+    grep FAIL "$out/system-checks.txt"
+fi
 step repository scripts/check.sh
 grep FAIL "$out/repository.txt"
 step checks blood build checks.main -o "$out/checks"
@@ -69,5 +77,18 @@ Now by hand. Start  $out/gallery  and  $out/tasks  and look at:
     the page, and Ctrl+Option+Shift+Down and the arrows move a slider.
  8. Dragging a slider and a scroll bar while the page redraws, and resizing the window: the page follows
     the edge while you pull, and a spinner turns on while a menu is open.
+ 9. Menus: with the system in another language the app's own menus are too. About, Hide, Services, Full
+    Screen and Close do what they say. Command+W hides the window of the gallery, a click on its icon in the
+    Dock brings it back, and Command+Q ends it.
+10. Log out with the gallery open and something unsaved in an app that uses View.on_close: it asks, and
+    Cancel stops the logout.
+11. The gallery's page "system": every button. Dialogs hang on the window. A tray icon shows, its menu opens,
+    and a click on one that takes clicks opens a window below it. The Dock shows badge and progress.
+12. What needs a package, which packages/bundler makes: notifications with buttons and a picture,
+    starting at login, links and files that open the app, Handoff, and an app without a Dock icon.
+13. Settings while the gallery is open: accent color, 24-hour time, first day of the week, time zone,
+    VoiceOver, Wi-Fi off, sleep and wake. Pages that show such things follow at once.
+14. Tables in VoiceOver: Ctrl+Option+arrows go from cell to cell and say row, column and header, and
+    Ctrl+Option+Command+Space or the rotor "Actions" offers the actions of a row.
 LIST
 exit $((failed > 0))

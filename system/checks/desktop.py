@@ -320,8 +320,8 @@ def key(*names):
     settle(300)
 
 
-def windows():
-    out = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", ID], capture_output=True, text=True).stdout
+def windows(of=ID):
+    out = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", of], capture_output=True, text=True).stdout
     return out.split()
 
 
@@ -422,6 +422,20 @@ for what in ("name", "about", "pictures"):
     check(f"Linux has no `{what}` and says so", "Refusal.Unavailable" in app.answer("no", what, "no"), app.lines[-1:])
 badges = []
 bus.signal_subscribe(None, "com.canonical.Unity.LauncherEntry", "Update", None, None, 0, lambda *a: badges.append(a[5].unpack()))
+# A sound as `appdata.Notification` has it: a path among what comes with the program.
+os.makedirs(f"{HOME}/program/sounds", exist_ok=True)
+open(f"{HOME}/program/sounds/ding.oga", "w").write("ding")
+for said, hint in (
+    ("asset:/sounds/ding.oga", ("sound-file", f"{HOME}/program/sounds/ding.oga")),
+    ("sounds/ding.oga", ("sound-file", f"{HOME}/program/sounds/ding.oga")),
+    ("asset:sounds/gone.oga", None),
+    ("message-new-instant", ("sound-name", "message-new-instant")),
+    (f"{HOME}/elsewhere.oga", ("sound-file", f"{HOME}/elsewhere.oga")),
+):
+    app.answer("s", "sound", "s", said)
+    hints = notices.last("Notify")[6]
+    got = [(k, v) for k, v in hints.items() if k.startswith("sound")]
+    check(f"the sound `{said.replace(HOME, '~')}` reaches the desktop as it takes it", got == ([hint] if hint else []), got)
 app.answer("badge", "badge", "12")
 until(lambda: badges)
 check("the icon gets a number", badges and badges[0] == (f"application://{ID}.desktop", {"count": 12, "count-visible": True}), badges)
@@ -466,6 +480,7 @@ def shown(wanted):
     return get(item, "/StatusNotifierItem", ITEM, wanted)
 
 
+check("and no guide for the width of the title, which changes", shown("XAyatanaLabelGuide") == "", shown("XAyatanaLabelGuide"))
 check("with its icon, title and tooltip", (shown("IconName"), shown("XAyatanaLabel"), shown("ToolTip")[2], shown("Id")) == ("mail-unread", "3", "Checks & more", ID), shown("ToolTip"))
 check("a click opens the menu", shown("ItemIsMenu") and shown("Menu") == "/MenuBar", shown("Menu"))
 check("which a panel that only clicks learns", isinstance(call(item, "/StatusNotifierItem", ITEM, "Activate", GLib.Variant("(ii)", (0, 0))), GLib.Error))
@@ -492,8 +507,14 @@ def click(number):
 
 click(by_label["Status"][2][1][0])
 check("choosing an item is heard", app.hears(r'^MenuChosen \{ tag: tray, id: off, role: Option.None'), app.lines[-1:])
+app.ask("unsaved", "on")
+settle(300)
 click(by_label["Quit"][0])
 check("a standard item by its role", app.hears(r'^MenuChosen \{ tag: tray, id: , role: Option.Some { value: .*Quit'), app.lines[-1:])
+check("and the system asks the app to quit", app.hears(r"^MayEnd \{ why: Leave.Quit \}"), app.lines[app.read :])
+app.ask("stay")
+app.ask("unsaved", "off")
+settle(300)
 click(by_label["Never"][0])
 settle(200)
 check("a disabled one is not", len(app.lines) == app.read, app.lines[app.read :])
@@ -502,7 +523,7 @@ bus.signal_subscribe(None, None, None, None, None, 0, lambda *a: changed.append(
 check("a change is answered at once", app.answer("tray", "tray", "tray", "", "4", "opening") == 'Done { tag: tray }', app.lines[-1:])
 until(lambda: len(changed) >= 2)
 names = [name for name, _ in changed]
-check("the panel hears what changed", names.count("NewIcon") == 1 and ("XAyatanaNewLabel", ("4", "4")) in changed and "LayoutUpdated" not in names, changed)
+check("the panel hears what changed", names.count("NewIcon") == 1 and ("XAyatanaNewLabel", ("4", "")) in changed and "LayoutUpdated" not in names, changed)
 again = call(item, "/MenuBar", MENU, "AboutToShow", GLib.Variant("(i)", (0,)))
 check("the app changes a menu before it opens", again == (True,), again)
 revision, root = layout()
@@ -798,6 +819,11 @@ check("a kind has to be one", "not a MIME type" in app.answer("p", "paste-data",
 check("files are copied", "Done" in app.answer("c", "copy-files", "c", f"{HOME}/a b.note", f"{HOME}/plain.txt"), app.lines[-1:])
 line = app.answer("p", "paste-files", "p")
 check("and pasted", f"{HOME}/a b.note" in line and "plain.txt" in line, line)
+# Against the folder of whoever started the app such a path would name anything.
+open(f"{HOME}/rel", "w").write("stays")
+for what in ("trash", "open-path", "reveal"):
+    got = app.answer("t", what, "t", "rel")
+    check(f"`{what}` takes no relative path", "Refusal.Invalid" in got and "not an absolute path" in got and os.path.exists(f"{HOME}/rel"), got)
 check("no files are nothing to copy", "no files" in app.answer("c", "copy-files", "c"), app.lines[-1:])
 check("but not from a path that is not whole", "not an absolute path" in app.answer("c", "copy-files", "c", "x"), app.lines[-1:])
 got = app.answers("long", 3, "long", "long", "40000")
@@ -815,7 +841,19 @@ check("which other apps see", until(lambda: os.path.exists(recent) and "Checks &
 app.answer("r", "recent", "r", "add", f"{HOME}/a b.note")
 line = app.answer("r", "recent", "r", "forget", f"{HOME}/plain.txt")
 check("one is forgotten", "a b.note" in line and "plain.txt" not in line, line)
-check("then all", "files: []" in app.answer("r", "recent", "r", "clear"), app.lines[-1:])
+# A file that another app used too.
+open(f"{HOME}/shared.txt", "w").write("shared")
+app.answer("r", "recent", "r", "add", f"{HOME}/shared.txt")
+until(lambda: "shared.txt" in open(recent).read())
+marks = GLib.BookmarkFile.new()
+marks.load_from_file(recent)
+marks.add_application(GLib.filename_to_uri(f"{HOME}/shared.txt", None), "Other App", "other %u")
+marks.to_file(recent)
+settle(2500)
+line = app.answer("r", "recent", "r", "clear")
+check("then all of the app's own, and another's stays", "shared.txt" in line and "a b.note" not in line, line)
+line = app.answer("r", "recent", "r", "forget", f"{HOME}/shared.txt")
+check("until the app forgets it by name", "files: []" in line, line)
 login_entry = f"{config}/autostart/{ID}.desktop"
 os.remove(installed)
 shutil.copy(APP, installed)
@@ -896,6 +934,24 @@ check("a save dialog gives the suggested name", app.hears(rf'^Files \{{ tag: s, 
 
 # --- The window ---
 
+# A box that loses something, and names no button for Enter.
+for buttons, cancel, wanted in ((("Delete", "Keep"), "1", 1), (("Delete", "Keep"), "", 1), (("Keep", "Delete", "Not now"), "2", 2)):
+    lost = str(buttons.index("Delete"))
+    app.ask("doom", "q", lost, cancel, *buttons)
+    box = dialog()
+    settle(500)
+    if box:
+        subprocess.run(["xdotool", "windowfocus", "--sync", box])
+        key("Return")
+    check(
+        f"Enter spares what {buttons} would lose, cancel {cancel or 'none'}",
+        app.hears(rf'^Chosen \{{ tag: q, button: Option.Some \{{ value: {wanted} \}}'),
+        app.lines[-1:],
+    )
+    if len(windows()) > 1:
+        key("Escape")
+        until(lambda: len(windows()) == 1)
+
 app.answer("w", "hide", "w")
 check("the window hides", until(lambda: not windows()), windows())
 app.ask("show", "w")
@@ -964,11 +1020,14 @@ until(lambda: app.process.poll() is not None)
 
 # --- An app that is written wrongly, and one that ends early ---
 
+os.remove(f"{data}/applications/{ID}.desktop")
 app = App("--wrong", "a b.note")
 until(windows)
 check("a scheme that is none is told", app.hears("^Failed { tag: links, why: `mail to` is not a URL scheme.*Refusal.Invalid"), app.lines)
 check("but a file still opens", app.hears("^Open { 0: .*/a b.note }"), app.lines)
-check("and the desktop hears nothing of it", "mail to" not in open(f"{data}/applications/{ID}.desktop").read())
+entry_now = f"{data}/applications/{ID}.desktop"
+check("and the desktop hears of its kinds of files", until(lambda: os.path.exists(entry_now)) and "MimeType=text/x-note;\n" in open(entry_now).read(), os.path.exists(entry_now) and open(entry_now).read())
+check("and nothing of the links", os.path.exists(entry_now) and "mail to" not in open(entry_now).read())
 app.ask("quit")
 until(lambda: app.process.poll() is not None)
 app = App()
@@ -999,6 +1058,63 @@ app.ask("work", "50")
 check("work on another thread and the desktop go together", until(lambda: notices.last("Notify")[3] == "Counted to 50"), notices.last("Notify"))
 app.ask("quit", "badly")
 check("and such an app ends too, with its own code", until(lambda: app.process.poll() is not None) and app.process.returncode == 3, app.process.returncode)
+
+# --- An id with a part that starts with a digit, which the bus does not take as it is ---
+
+app = App("--digits")
+until(lambda: windows("org.example.2048"))
+settle(500)
+again = app.ask("--digits", "checks://digits")
+check("such an app runs once all the same", again == 0 and app.hears("^Link { 0: checks://digits }") and len(windows("org.example.2048")) == 1, (again, app.lines[app.read :], windows("org.example.2048")))
+app.ask("quit", "", "--digits")
+check("and ends", until(lambda: app.process.poll() is not None), app.process.poll())
+
+# --- Menu items that the system carries out by their role ---
+
+app = App()
+until(windows)
+settle(500)
+app.ask("field", "carried over")
+settle(500)
+key("Tab")
+settle(200)
+
+
+def perform(role):
+    return app.answer("p", "perform", "p", role)
+
+
+got = [perform("selectAll"), perform("copy")]
+line = app.answer("v", "paste", "v")
+check("`Copy` copies what is selected in the focused field", got == ["Done { tag: p }"] * 2 and "carried over" in line, (got, line))
+got = [perform("cut")]
+line = app.answer("v", "paste", "v")
+check("`Cut` takes it out", got == ["Done { tag: p }"] and "Field { 0:  }" in app.lines and "carried over" in line, (got, line, app.lines[-6:]))
+app.read = len(app.lines)
+got = [perform("paste")]
+check("`Paste` puts it back", got == ["Done { tag: p }"] and app.hears("^Field { 0: carried over }"), (got, app.lines[-6:]))
+check("`About` is still not there", "Refusal.Unavailable" in perform("about"), app.lines[-1:])
+app.ask("unsaved", "on")
+settle(300)
+app.ask("perform", "p", "close")
+check("`Close` closes the window as its owner does", app.hears("^MayEnd { why: Leave.Window }"), app.lines[app.read :])
+app.ask("quit")
+until(lambda: app.process.poll() is not None)
+
+watcher.start()
+for role in ("Quit",):
+    app = App()
+    until(windows)
+    settle(300)
+    app.answer("tray", "tray", "tray", "mail-unread", "")
+    item = watcher.last("RegisterStatusNotifierItem")[0]
+    _, root = layout()
+    number = next(child[0] for child in root[2] if child[1].get("label") == role)
+    app.read = len(app.lines)
+    call(item, "/MenuBar", MENU, "Event", GLib.Variant("(isvu)", (number, "clicked", GLib.Variant("s", ""), 0)))
+    check(f"choosing `{role}` in the tray is heard", app.hears(r"^MenuChosen .*Quit"), app.lines[app.read :])
+    check("and the app quits", until(lambda: app.process.poll() is not None) and app.process.returncode == 0 and app.lines[-1:] == ["Quitting"], (app.process.poll(), app.lines[-3:]))
+watcher.stop()
 
 # --- The window, with a window manager, and the displays ---
 
@@ -1147,6 +1263,22 @@ if shutil.which("openbox") and shutil.which("xwininfo"):
     check("and so does a new size", told("mode: WindowMode.Normal", back(400, 300, 30, 40)), state())
     app.ask("quit")
     until(lambda: app.process.poll() is not None)
+    # Hyprland calls every window maximized, so there the flag says nothing, to the window's own host neither.
+    for hyprland, said in ((False, "true"), (True, "false")):
+        if hyprland:
+            os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = "check"
+        app = App()
+        until(windows)
+        settle(500)
+        app.ask("window", "w", "maximized")
+        settle(700)
+        app.ask("frame")
+        check(f"a window the desktop calls maximized is one: {said}", app.hears(rf"^Frame \{{ maximized: {said} \}}"), app.lines[-3:])
+        app.ask("window", "w", "normal")
+        settle(300)
+        app.ask("quit")
+        until(lambda: app.process.poll() is not None)
+    del os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
     del os.environ["GTK_CSD"]
     manager.terminate()
     manager.wait()

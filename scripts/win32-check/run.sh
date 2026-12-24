@@ -96,6 +96,8 @@ if command -v "${CLANG:=clang}" >/dev/null; then
 fi
 
 export WINEPREFIX=$out/wine WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml="
+# What the checks throw away stays in here.
+export XDG_DATA_HOME=$out/xdg
 export BN_HOST_EXE="exec wine $out/host.exe 2>/dev/null"
 # A picture with transparent corners, for the page with pictures.
 convert -size 40x30 gradient:red-blue \( -size 40x30 xc:black -fill white -draw 'roundrectangle 0,0,39,29,8,8' \) -alpha off -compose CopyOpacity -composite "$out/picture.png"
@@ -113,6 +115,10 @@ scale() { screen 120 wine reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t R
 say "A new Windows"
 rm -rf "$WINEPREFIX"
 screen 300 wineboot -i
+# A drive Q: of a network, which has no Recycle Bin. It is the folder that services.exe works in.
+mkdir -p "$out/files"
+ln -sfn "$out/files" "$WINEPREFIX/dosdevices/q:"
+screen 120 wine reg add 'HKLM\Software\Wine\Drives' /v q: /d network /f >/dev/null
 scale 96
 
 say "The interfaces that are written down in win32_com.h"

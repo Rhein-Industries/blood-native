@@ -68,6 +68,8 @@ ask share x 'Look'
 hears "what Windows does not have is unavailable" 'Failed { tag: x' 'Unavailable'
 ask url u 'file:///C:/windows/notepad.exe'
 hears "an address that starts a program is refused" 'Failed { tag: u' 'Invalid'
+ask trash t 'a b.note'
+hears "a path that is not whole is refused" 'Failed { tag: t' 'not an absolute path' 'Invalid'
 ask trash t 'C:\steered\a b.note'
 hears "a file is thrown away" 'Done { tag: t }'
 [ -e "$home/a b.note" ] && echo "FAIL  but it is still there" || echo "ok    and is gone"

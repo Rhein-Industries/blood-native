@@ -184,6 +184,7 @@ void alert_ask(const char *tag, In *in) {
         failed(tag, BN_NO_UNAVAILABLE, "a message box on Linux has no field to type in");
         return;
     }
+    uint32_t destructive = in_u32(in);
     for (int i = 0; buttons[i]; i++) {
         char *written = buttons[i];
         buttons[i] = plain_label(written);
@@ -194,6 +195,11 @@ void alert_ask(const char *tag, In *in) {
     /* A number of no button stands for none. GTK would give it back as if somebody had pressed it. */
     guint count = g_strv_length(buttons);
     if (cancel < count) gtk_alert_dialog_set_cancel_button(dialog, (int)cancel);
+    /* Without a button for Enter the first one would get it, which must not be the one that loses something. */
+    if (preferred >= count && destructive < count) {
+        preferred = cancel;
+        for (guint i = count; (preferred >= count || preferred == destructive) && i-- > 0;) preferred = i;
+    }
     if (preferred < count) gtk_alert_dialog_set_default_button(dialog, (int)preferred);
     gtk_alert_dialog_choose(dialog, app_window(), NULL, on_chosen, g_strdup(tag));
 }
@@ -247,8 +253,13 @@ void recent_ask(const char *tag, In *in) {
         gtk_recent_manager_remove_item(manager, uri, NULL);
     } else if (change == 3) {
         GList *all = gtk_recent_manager_get_items(manager);
-        for (GList *l = all; l; l = l->next)
-            if (gtk_recent_info_has_application(l->data, app_name)) gtk_recent_manager_remove_item(manager, gtk_recent_info_get_uri(l->data), NULL);
+        for (GList *l = all; l; l = l->next) {
+            gsize used_by = 0;
+            g_strfreev(gtk_recent_info_get_applications(l->data, &used_by));
+            /* GTK takes a file off the list whole, so one that another app used too stays. */
+            if (used_by == 1 && gtk_recent_info_has_application(l->data, app_name))
+                gtk_recent_manager_remove_item(manager, gtk_recent_info_get_uri(l->data), NULL);
+        }
         g_list_free_full(all, (GDestroyNotify)gtk_recent_info_unref);
     }
     /* GTK writes a change down a while later, which an app that ends now would not see. This writes it. */

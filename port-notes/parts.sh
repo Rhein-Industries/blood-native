@@ -5,10 +5,11 @@
 # Exit code: 0 only if every part passed. `parts.sh --show` prints the parts.
 most=${PART_TESTS:-1300}
 mapfile -t all < <(git ls-files '*package.blood' | sed -E 's#/?package\.blood$##' | grep -v '^$' | sort)
-count() { grep -rhsE '^\s*test\b|^\s*prop' --include='*.blood' "$1" | wc -l; }
+count() { git grep -hE '^\s*(test|property|prop) "' -- "$1" | wc -l; }
 parts=(); cur=; n=0
 for d in "${all[@]}"; do
   c=$(count "$d")
+  [ $c = 0 ] && continue # without tests of its own Blood would run everything that uses it, once more
   if [ -n "$cur" ] && { [ "$d" = base ] || [ "${cur% }" = base ] || [ $((n + c)) -gt $most ]; }; then parts+=("$cur"); cur=; n=0; fi
   cur+="$d "; n=$((n + c))
 done
@@ -26,6 +27,8 @@ for p in "${parts[@]}"; do
   for kv in $(grep -oE '[a-z]+=[0-9]+' <<< "$last"); do sum[${kv%=*}]=$((${sum[${kv%=*}]:-0} + ${kv#*=})); done
 done
 rm -f "$t"
+own=$(count .)
+if [ $bad = 0 ] && [ $((${sum[picked]:-0} + 20)) -lt $own ]; then bad=1; echo "TESTS LEFT OUT: the source has $own, the parts ran ${sum[picked]:-0}"; fi
 line=; for k in listed picked executed passed failed skipped refused cached; do line+=" $k=${sum[$k]:-0}"; done
 [ $bad = 0 ] && echo "ok$line parts=${#parts[@]}" || echo "failed$line parts=${#parts[@]}"
 exit $bad

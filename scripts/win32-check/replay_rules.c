@@ -247,6 +247,22 @@ static void selecting(void) {
     remove_all();
 }
 
+/* Scroll bars are where lines end. */
+static void bars(void) {
+    BnBox track[2][2];
+    BOOL was = bn_host.rtl;
+    begin();
+    create(1, 0, 0, BN_KIND_SCROLL, 0); frame(1, 0, 0, 200, 100);
+    op(BN_OP_CONTENT, 1); put32(3); put8(1); put8(1); put8(1);
+    op(BN_OP_EXTENT, 1); putf(400); putf(400);
+    end();
+    for (int k = 0; k < 2; k++) for (int across = 0; across < 2; across++) { bn_host.rtl = k; bn_bar(bn_find(1), across, &track[k][across]); }
+    bn_host.rtl = was;
+    check("a scroll bar stands on the right", track[0][0].left == 188 && track[0][0].right == 200 && track[0][1].left == 0 && track[0][1].right == 188, "from %g to %g", track[0][0].left, track[0][0].right);
+    check("and on the left where lines start on the right", track[1][0].left == 0 && track[1][0].right == 12 && track[1][1].left == 12 && track[1][1].right == 200, "from %g to %g", track[1][0].left, track[1][0].right);
+    remove_all();
+}
+
 static void links(void) {
     begin(); create(1, 0, 0, BN_KIND_TEXT, 0); label(1, "the manual", "https://example.org/a?b"); wants(1, BN_WANTS_PRESS); end();
     said(ANY);
@@ -576,6 +592,7 @@ void page_rules(void) {
     typing_ahead(TRUE);
     selecting();
     links();
+    bars();
     overlays();
     typing();
     pasting();

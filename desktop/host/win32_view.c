@@ -333,7 +333,10 @@ BnBox bn_bar(const BnView *v, BOOL across, BnBox *track) {
     if (room <= 0 || f.w < LEAST_VIEW || f.h < LEAST_VIEW) return none;
     const BnSides *b = &v->look.border;
     BnBox t = {b->left, b->top, f.w - b->right, f.h - b->bottom};
-    if (across) { t.top = t.bottom - BAR; if (ry > 0) t.right -= BAR; } else { t.left = t.right - BAR; if (rx > 0) t.bottom -= BAR; }
+    /* The one that stands is where lines end, which is on the left if they are read from the right. */
+    float beside = bn_host.rtl ? t.left + BAR : t.right - BAR;
+    if (across) { t.top = t.bottom - BAR; if (ry > 0) *(bn_host.rtl ? &t.left : &t.right) = beside; }
+    else { *(bn_host.rtl ? &t.right : &t.left) = beside; if (rx > 0) t.bottom -= BAR; }
     *track = t;
     float page = across ? f.w - b->left - b->right : f.h - b->top - b->bottom, len = across ? t.right - t.left : t.bottom - t.top;
     float thumb = min(max(len * page / (page + (float)room), LEAST_THUMB), len), at = (len - thumb) * (float)((across ? v->at_x : v->at_y) / room);

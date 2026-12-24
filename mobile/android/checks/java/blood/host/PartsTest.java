@@ -624,7 +624,8 @@ public class PartsTest {
         int[] at = new int[3];
         int i = 0;
         for (NodeView n : s.all()) {
-            if (n.text == null || !n.text.text.toString().startsWith("/storage")) continue;
+            String shown = n.text == null ? "" : n.text.text.toString();
+            if (!shown.startsWith("/storage") && !shown.startsWith("\u2026")) continue;
             android.text.Layout l = n.text.fit(n.inside().width());
             if (i == 3) {
                 // Without an ellipsis the letters go on up to the edge, and not beyond it.
@@ -642,9 +643,12 @@ public class PartsTest {
                 continue;
             }
             assertEquals(1, l.getLineCount());
-            assertTrue(l.getEllipsisCount(0) > 0);
+            // At its end Android cuts a text. At its start and in its middle the core has, and the ellipsis is in the text.
+            assertEquals(i == 0, l.getEllipsisCount(0) > 0);
+            assertEquals(i == 0 ? -1 : shown.lastIndexOf('\u2026'), shown.indexOf('\u2026'));
             assertTrue(l.getLineMax(0) <= n.getWidth() + 2);
-            at[i] = l.getEllipsisStart(0);
+            at[i] = i == 0 ? l.getEllipsisStart(0) : shown.indexOf('\u2026');
+            if (i > 0) assertTrue(shown, shown.length() - at[i] > 4);
             i++;
         }
         assertEquals(4, i);

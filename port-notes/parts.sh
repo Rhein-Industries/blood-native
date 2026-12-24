@@ -28,13 +28,13 @@ room() { local need=2800; [[ $1 == *.blood* ]] && need=5000; for i in $(seq 300)
 declare -A sum; bad=0; t=$(mktemp)
 for p in "${parts[@]}"; do
   for try in 1 2; do
-    room "$p"
+    from=$SECONDS; room "$p"; waited=$((SECONDS - from)); from=$SECONDS
     /usr/bin/env blood test $p > "$t" 2>&1; rc=$?
     [ $rc = 143 ] && [ $try = 1 ] && { echo "somebody stopped this part from outside, once more: $p"; continue; }
     [ $rc = 137 ] && [ $try = 1 ] && { echo "out of memory, this part once more: $p"; sleep 20; continue; }
     break
   done
-  cat "$t"; last=$(grep -E 'picked=[0-9]+' "$t" | tail -1)
+  cat "$t"; echo "part of $(wc -w <<< "$p") took $((SECONDS - from))s, waited ${waited}s for memory"; last=$(grep -E 'picked=[0-9]+' "$t" | tail -1)
   [ $rc = 0 ] && [ -n "$last" ] || { bad=1; echo "PART FAILED (exit $rc): blood test $p"; [ $rc = 137 ] && bad=137; }
   for kv in $(grep -oE '[a-z]+=[0-9]+' <<< "$last"); do sum[${kv%=*}]=$((${sum[${kv%=*}]:-0} + ${kv#*=})); done
 done

@@ -5,20 +5,22 @@ Run it in the background; go on working meanwhile (only the commit it took is la
 same trunk. On each machine one landing runs at a time, in one permanent folder ($S/landing) whose compiler store
 still knows what the last landing compiled and proved. It takes all branches that wait here together: merges them onto
 the newest trunk, writes the generated files, type-checks and runs ALL tests once, and pushes. If that fails, each
-branch is tried alone, so nobody pays for somebody else's fault. If another machine landed meanwhile, it starts again
-from the new trunk. After it says landed: `git merge nsh-port` before you go on in your worktree.
+branch is tried alone, so nobody pays for somebody else's fault. The machines take turns (see `Order`), so that none
+overtakes another. Whoever has a conflict with the trunk hears it at once, not only when its turn comes.
+After it says landed: `git merge nsh-port` before you go on in your worktree.
 Exit codes: 0 landed; 2 uncommitted files; 3 conflict with the trunk; 5 type check; 6 tests; 7 trunk or push.
 """
-import fcntl, json, os, signal, subprocess, sys, time
+import fcntl, json, os, random, re, signal, subprocess, sys, time
 
 S = os.environ.get('LAND_ROOT', '/tmp/claude-0/s/582132403189/scratchpad')
 R = os.environ.get('LAND_REPO', '/home/user/blood-native')
 L, Q = S + '/landing', S + '/queue'
 TRUNK = 'nsh-port'
 TRAILER = '\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01KbH56zYQ5onMdxPAvJf6UH'
+NAMES = {'session_01KbH56zYQ5onMdxPAvJf6UH': 'A', 'session_01KbH571eirr2TaTCc6B349a': 'B',
+         'session_01KbH573Cox5fxxSPbz6VWhH': 'C', 'session_01KbH56xprUpMJxrQFRLXuyS': 'D'}
 GENERATED = {'package.lock', 'examples/gallery/main.blood'}
-MOST = 4    # branches in one landing
-ROUNDS = 8  # new starts because another machine was faster
+MOST = 6    # branches in one landing
 
 
 def git(*args, cwd=R):
@@ -40,6 +42,10 @@ def run(cmd, log, limit, mode='a'):
             os.killpg(p.pid, signal.SIGKILL)
             p.wait()
             return 124
+        except BaseException:  # this script is told to stop: nothing may go on in the landing folder
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            raise
 
 
 def note(who, text):
@@ -85,6 +91,139 @@ def alone(reqs):
             json.dump(r, f)
 
 
+def pick():
+    """What lands next on this machine: one that has to be tried alone, or all others together."""
+    reqs = waiting()
+    return reqs[:1] if reqs and reqs[0].get('alone') else [r for r in reqs if not r.get('alone')][:MOST]
+
+
+def fetch():
+    for i in range(5):
+        f = git('fetch', '-q', 'origin', TRUNK)
+        if f.returncode == 0:
+            return None
+        time.sleep(2 ** i)
+    return f.stderr or 'no answer'
+
+
+def turn_down(seen):
+    """Tells every branch that has a conflict with the newest trunk. Files that are generated do not count."""
+    trunk = out('rev-parse', f'refs/remotes/origin/{TRUNK}')
+    for r in waiting():
+        if (trunk, r['commit']) in seen:
+            continue
+        seen.add((trunk, r['commit']))
+        m = git('merge-tree', '--write-tree', '--name-only', '--no-messages', f'refs/remotes/origin/{TRUNK}', r['commit'])
+        files = set(m.stdout.split()[1:])
+        if m.returncode == 1 and files and not files <= GENERATED:
+            conflict(r, '\n'.join(sorted(files)))
+
+
+def conflict(req, files):
+    finish(req, 3, 'conflict with the trunk',
+           files + '\nMerge nsh-port into your branch yourself, resolve, test, and call this again.')
+
+
+def give_up(reqs, text, detail):
+    for r in reqs:
+        finish(r, 7, text, detail)
+
+
+class Order:
+    """Whose turn it is among the machines: a list in a file of the helper branch on GitHub. Only one machine can move
+    that branch on from a given commit, so the list never has two first ones. An entry is {who, since, first, go}:
+    since when it waits, since when it is the first one, and when it last said that it is at work. The first one is
+    dropped if it says nothing for 3 minutes or works for 25. Without the helper branch everybody lands as before."""
+    BRANCH, FILE = 'nsh-port-unfinished', 'port-notes/landing-order.json'
+    me = os.environ.get('LAND_NAME') or NAMES.get((re.search(r'session_\w+', TRAILER) or [''])[0], 'X')
+    mine = False
+    broken = False
+
+    def change(o, how):
+        """Applies `how` to the list. Returns the list as it is now, or None if that is impossible."""
+        ref = f'refs/remotes/origin/{o.BRANCH}'
+        for i in range(12):
+            f = git('fetch', '-q', 'origin', f'+refs/heads/{o.BRANCH}:{ref}')
+            head = out('rev-parse', '--verify', '-q', ref)
+            if f.returncode or not head:
+                time.sleep(1 + i)
+                continue
+            try:
+                was = json.loads(out('show', f'{ref}:{o.FILE}') or '[]')
+            except ValueError:
+                was = []
+            now = time.time()
+            new = [dict(e) for e in was]
+            while new and (now - new[0]['go'] > 1500 if new[0].get('go') else now - new[0].get('first', now) > 180):
+                new.pop(0)
+            new = how(new, now)
+            if new and not new[0].get('first'):
+                new[0]['first'] = now
+            if new == was:
+                return new
+            index = {**os.environ, 'GIT_INDEX_FILE': f'{S}/tmp/order-{os.getpid()}.index'}
+            blob = subprocess.run(['git', 'hash-object', '-w', '--stdin'], cwd=R, text=True, capture_output=True, input=json.dumps(new, indent=1)).stdout.strip()
+            tree = ''
+            for step in (['read-tree', head], ['update-index', '--add', '--cacheinfo', f'100644,{blob},{o.FILE}'], ['write-tree']):
+                tree = subprocess.run(['git', *step], cwd=R, text=True, capture_output=True, env=index).stdout.strip()
+            os.path.exists(index['GIT_INDEX_FILE']) and os.remove(index['GIT_INDEX_FILE'])
+            c = out('commit-tree', tree, '-p', head, '-m', f'Landing order: machine {o.me}{TRAILER}')
+            p = git('push', 'origin', f'{c}:refs/heads/{o.BRANCH}')
+            if p.returncode == 0:
+                return new
+            if re.search(r'(error:|HTTP) 403|denied', p.stderr):
+                break
+            time.sleep(random.random() * (1 + i))
+        o.broken = True
+        note(o.me, 'the order of the machines cannot be read or written, landing without it')
+        return None
+
+    def say(o):
+        """This machine is at work."""
+        def how(l, now):
+            for e in l:
+                if e['who'] == o.me:
+                    e['go'] = now
+            return l
+        if o.mine and not o.broken:
+            o.change(how)
+
+    def take(o):
+        """Waits until it is this machine's turn. False if nothing is left to land here."""
+        if o.mine or o.broken:
+            return True
+        told, seen = False, set()
+        while True:
+            if fetch() is None:
+                turn_down(seen)
+            if not pick():
+                o.leave()
+                return False
+
+            def how(l, now):
+                if o.me not in [e['who'] for e in l]:
+                    l.append({'who': o.me, 'since': now})
+                if l[0]['who'] == o.me:
+                    l[0].setdefault('first', now)
+                    l[0]['go'] = now
+                return l
+            l = o.change(how)
+            if l is None:
+                return True
+            if l[0]['who'] == o.me:
+                o.mine = True
+                return True
+            if not told:
+                note(o.me, 'waiting for the turn after ' + ', '.join(e['who'] for e in l[:[e['who'] for e in l].index(o.me)]))
+                told = True
+            time.sleep(12)
+
+    def leave(o):
+        if not o.broken:
+            o.change(lambda l, now: [e for e in l if e['who'] != o.me])
+        o.mine = False
+
+
 def tail(log, n):
     lines = [x for x in open(log, errors='replace').read().splitlines()
              if not x.lstrip().startswith('pass') and not x.endswith('native')]
@@ -108,84 +247,78 @@ def merge(req):
     return '\n'.join(sorted(files)) or (m.stdout + m.stderr)[-1500:]
 
 
-def land(group):
+def land(order):
+    """One landing. Returns whether another machine was faster, which happens only to one without an order."""
     start = time.time()
+    wrong, group = fetch(), pick()
+    if not group:
+        return
+    if wrong:
+        return give_up(group, 'the trunk cannot be fetched', wrong)
     log = f"{S}/tmp/land-{group[0]['branch'].replace('/', '-')}.log"
-    for turn in range(ROUNDS):
-        for i in range(5):
-            f = git('fetch', '-q', 'origin', TRUNK)
-            if f.returncode == 0:
-                break
-            time.sleep(2 ** i)
-        else:
-            return [finish(r, 7, 'the trunk cannot be fetched', f.stderr) for r in group]
-        base = out('rev-parse', f'refs/remotes/origin/{TRUNK}')
-        if not os.path.isdir(L):
-            git('worktree', 'add', '-q', '--detach', L, base)
-        size = subprocess.run(['du', '-sm', L + '/.blood'], text=True, capture_output=True).stdout.split()
-        if size and int(size[0]) > 9000:
-            subprocess.run(['rm', '-rf', L + '/.blood'])
-        # The folder shows exactly the trunk: nothing of an earlier landing, the compiler's store kept.
-        git('merge', '--abort', cwd=L)
-        for step in (('reset', '-q', '--hard'), ('clean', '-qfdx', '-e', '.blood'), ('checkout', '-q', '--detach', base)):
-            g = git(*step, cwd=L)
-            if g.returncode:
-                return [finish(r, 7, 'the landing folder cannot show the trunk', g.stderr) for r in group]
-        taken = []
-        for r in list(group):
-            wrong = merge(r)
-            if wrong is None:
-                taken.append(r)
-            elif not taken:
-                group.remove(r)
-                finish(r, 3, 'conflict with the trunk',
-                       wrong + '\nMerge nsh-port into your branch yourself, resolve, test, and call this again.')
-            else:
-                group.remove(r)  # perhaps only with one that lands right now: its turn comes next
-        if not taken:
-            return
-        open(log, 'w').close()
-        if os.path.exists(L + '/scripts/gallery.py'):
-            run(['python3', 'scripts/gallery.py'], log, 120)
-        run([S + '/bb', 'blood', 'pkg', 'lock', '--offline'], log, 300) and run([S + '/bb', 'blood', 'pkg', 'lock'], log, 300)
-        run([S + '/bb', 'blood', 'pkg', 'fetch'], log, 300)  # a new folder or a new dependency has nothing yet
-        if out('status', '--short', cwd=L):
-            git('add', '-A', cwd=L)
-            git('commit', '-qm', f'Write the generated files again{TRAILER}', cwd=L)
-        for what, limit, code, text in (('check', 1800, 5, 'type check failed'), ('test', 5400, 6, 'tests failed')):
+    base = out('rev-parse', f'refs/remotes/origin/{TRUNK}')
+    if not os.path.isdir(L):
+        git('worktree', 'add', '-q', '--detach', L, base)
+    size = subprocess.run(['du', '-sm', L + '/.blood'], text=True, capture_output=True).stdout.split()
+    if size and int(size[0]) > 9000:
+        subprocess.run(['rm', '-rf', L + '/.blood'])
+    # The folder shows exactly the trunk: nothing of an earlier landing, the compiler's store kept.
+    git('merge', '--abort', cwd=L)
+    for step in (('reset', '-q', '--hard'), ('clean', '-qfdx', '-e', '.blood'), ('checkout', '-q', '--detach', base)):
+        g = git(*step, cwd=L)
+        if g.returncode:
+            return give_up(group, 'the landing folder cannot show the trunk', g.stderr)
+    taken = []
+    for r in list(group):
+        wrong = merge(r)
+        if wrong is None:
+            taken.append(r)
+        elif not taken:
+            conflict(r, wrong)
+        # Else perhaps only with one that lands right now: its turn comes next.
+    if not taken:
+        return
+    open(log, 'w').close()
+    if os.path.exists(L + '/scripts/gallery.py'):
+        run(['python3', 'scripts/gallery.py'], log, 120)
+    run([S + '/bb', 'blood', 'pkg', 'lock', '--offline'], log, 300) and run([S + '/bb', 'blood', 'pkg', 'lock'], log, 300)
+    run([S + '/bb', 'blood', 'pkg', 'fetch'], log, 300)  # a new folder or a new dependency has nothing yet
+    if out('status', '--short', cwd=L):
+        git('add', '-A', cwd=L)
+        git('commit', '-qm', f'Write the generated files again{TRAILER}', cwd=L)
+    for what, limit, code, text in (('check', 1800, 5, 'type check failed'), ('test', 5400, 6, 'tests failed')):
+        what == 'test' and order.say()
+        rc = run([S + '/bb', 'blood', what], log, limit, 'w')
+        if rc in (137, -9):
+            note(taken[0]['branch'], 'out of memory, trying once more')
             rc = run([S + '/bb', 'blood', what], log, limit, 'w')
-            if rc in (137, -9):
-                note(taken[0]['branch'], 'out of memory, trying once more')
-                rc = run([S + '/bb', 'blood', what], log, limit, 'w')
-            changed = out('status', '--short', cwd=L)
-            if rc == 0 and changed:
-                rc, text = 1, 'the tests changed files'
-            if rc:
-                if len(taken) > 1:
-                    # Whoever changed a file that the errors name is tried alone; the others go on together.
-                    said = tail(log, 200)
-                    blamed = [r for r in taken if any(f in said for f in out('diff', '--name-only', f"{base}...{r['commit']}").split())]
-                    if len(blamed) in (0, len(taken)):
-                        blamed = taken
-                    note(' + '.join(r['branch'] for r in taken), f'{text} together, tried alone now: ' + ', '.join(r['branch'] for r in blamed))
-                    return alone(blamed)
-                saved = f"{log[:-4]}-failed.log"
-                os.replace(log, saved)
-                return finish(taken[0], code, f'{text}, see {saved}' if rc not in (137, -9) else 'killed for lack of memory twice, land again',
-                              (changed + '\n' if changed else '') + tail(saved, 60))
-        head = out('rev-parse', 'HEAD', cwd=L)
-        for i in range(5):
-            p = git('push', 'origin', f'{head}:refs/heads/{TRUNK}')
-            if p.returncode == 0 or 'rejected' in p.stderr or 'non-fast-forward' in p.stderr:
-                break
-            time.sleep(2 ** i)
-        if p.returncode == 0:
+        changed = out('status', '--short', cwd=L)
+        if rc == 0 and changed:
+            rc, text = 1, 'the tests changed files'
+        if rc:
+            if len(taken) > 1:
+                # Whoever changed a file that the errors name is tried alone; the others go on together.
+                said = tail(log, 200)
+                blamed = [r for r in taken if any(f in said for f in out('diff', '--name-only', f"{base}...{r['commit']}").split())]
+                if len(blamed) in (0, len(taken)):
+                    blamed = taken
+                note(' + '.join(r['branch'] for r in taken), f'{text} together, tried alone now: ' + ', '.join(r['branch'] for r in blamed))
+                return alone(blamed)
+            saved = f"{log[:-4]}-failed.log"
+            os.replace(log, saved)
+            return finish(taken[0], code, f'{text}, see {saved}' if rc not in (137, -9) else 'killed for lack of memory twice, land again',
+                          (changed + '\n' if changed else '') + tail(saved, 60))
+    head = out('rev-parse', 'HEAD', cwd=L)
+    for i in range(5):
+        p = git('push', 'origin', f'{head}:refs/heads/{TRUNK}')
+        if p.returncode == 0 or 'rejected' in p.stderr or 'non-fast-forward' in p.stderr:
             break
-        if 'rejected' not in p.stderr:
-            return [finish(r, 7, 'the push failed', p.stderr[-1500:]) for r in taken]
+        time.sleep(2 ** i)
+    if p.returncode and 'rejected' not in p.stderr:
+        return give_up(taken, 'the push failed', p.stderr[-1500:])
+    if p.returncode:
         note(taken[0]['branch'], 'another machine landed meanwhile, again from the new trunk')
-    else:
-        return [finish(r, 7, f'another machine was faster {ROUNDS} times, land again') for r in taken]
+        return True
     moved = git('merge', '-q', '--ff-only', head)
     if moved.returncode:
         note(taken[0]['branch'], f'landed, but the checkout in {R} did not move: {moved.stderr.strip()[:200]}')
@@ -219,15 +352,26 @@ def main():
     os.replace(req['file'] + '.tmp', req['file'])
     lock = open(S + '/land.lock', 'a')
     os.set_inheritable(lock.fileno(), True)
-    fcntl.flock(lock, fcntl.LOCK_EX)
     done = req['file'] + '.done'
+    order = Order()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     while not os.path.exists(done):
-        reqs = waiting()
-        if not reqs:
-            print('the request is gone: call this again')
-            return 7
-        land([reqs[0]] if reqs[0].get('alone') else [r for r in reqs if not r.get('alone')][:MOST])
-    fcntl.flock(lock, fcntl.LOCK_UN)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:  # another call works for all
+            time.sleep(2)
+            continue
+        try:
+            while not os.path.exists(done):
+                if not os.path.exists(req['file']):
+                    print('the request is gone: call this again')
+                    return 7
+                again = order.take() and land(order)
+                if order.mine and not again:
+                    order.leave()
+        finally:
+            order.mine and order.leave()
+            fcntl.flock(lock, fcntl.LOCK_UN)
     r = json.load(open(done))
     os.remove(done)
     if r['detail']:

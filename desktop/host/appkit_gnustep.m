@@ -1098,7 +1098,7 @@ void bn_gnustep_settings(BnSettings s) {
 
 @implementation NSApplication (BnGNUstep)
 - (BOOL)setActivationPolicy:(NSApplicationActivationPolicy)p { (void)p; return YES; }
-- (NSUserInterfaceLayoutDirection)userInterfaceLayoutDirection { return NSUserInterfaceLayoutDirectionLeftToRight; }
+- (NSUserInterfaceLayoutDirection)userInterfaceLayoutDirection { return settings.rtl ? NSUserInterfaceLayoutDirectionRightToLeft : NSUserInterfaceLayoutDirectionLeftToRight; }
 @end
 
 @implementation NSEvent (BnGNUstep)

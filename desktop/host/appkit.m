@@ -39,6 +39,8 @@ double bn_scale(void) {
     return s > 0 ? s : 1;
 }
 
+BOOL bn_is_rtl(void) { return NSApp.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft; }
+
 BOOL bn_may_move(void) {
     return !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
 }
@@ -292,7 +294,7 @@ void bn_push_env(void) {
     if (prefers_dark()) flags |= BN_ENV_DARK;
     if (!bn_may_move()) flags |= BN_ENV_LESS_MOTION;
     if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast) flags |= BN_ENV_CONTRAST;
-    if (NSApp.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft) flags |= BN_ENV_RTL;
+    if (bn_is_rtl()) flags |= BN_ENV_RTL;
     if (bn_window.isKeyWindow) flags |= BN_ENV_ACTIVE;
     if (bn_window.styleMask & NSWindowStyleMaskFullScreen) flags |= BN_ENV_FULLSCREEN;
     else if (bn_window.isZoomed) flags |= BN_ENV_MAXIMIZED;

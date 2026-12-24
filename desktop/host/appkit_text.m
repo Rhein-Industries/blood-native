@@ -295,7 +295,8 @@ static NSParagraphStyle *paragraph(uint8_t align) {
     if (room < 0) room = w;
     for (NSUInteger i = 0; i < _count; i++) {
         Line *l = &_lines[i];
-        BOOL flip = [self rightToLeft:l->chars.location];
+        /* Where a line starts goes by the system's language, not by its letters. */
+        BOOL flip = bn_is_rtl();
         double k = head.align == BN_ALIGN_CENTER ? 0.5 : head.align == BN_ALIGN_END ? !flip : head.align == BN_ALIGN_JUSTIFY ? 0 : flip;
         l->x = (MAX(room, w) - l->w) * k;
     }

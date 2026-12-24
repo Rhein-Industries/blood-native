@@ -13,7 +13,7 @@ void bn_gnustep_begin(void);
 
 /* What the user has chosen in the system's settings. Checks change it while the host runs, and views
  * and notifications say so as on a Mac. */
-typedef struct { BOOL dark, contrast, still; } BnSettings;
+typedef struct { BOOL dark, contrast, still, rtl; } BnSettings;
 void bn_gnustep_settings(BnSettings s);
 
 /* ---- Core Graphics ---- */

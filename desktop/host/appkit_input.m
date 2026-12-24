@@ -324,8 +324,7 @@ static void push_key(BNView *v, NSEvent *e, NSString *name, NSString *typed, uin
 BOOL bn_open_context(BNView *v) {
     while (v && !(v->wants & BN_WANTS_CONTEXT)) v = bn_parent(v);
     if (!v) return NO;
-    BOOL rtl = NSApp.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft;
-    bn_say(v, (BnEvent){.kind = BN_EV_CONTEXT, .a = rtl ? v.bounds.size.width : 0, .b = v.bounds.size.height});
+    bn_say(v, (BnEvent){.kind = BN_EV_CONTEXT, .a = bn_is_rtl() ? v.bounds.size.width : 0, .b = v.bounds.size.height});
     return YES;
 }
 

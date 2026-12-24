@@ -514,6 +514,38 @@ static void links_for_voiceover(void) {
     CHECK(![element(parts, 3) accessibilityPerformPress]);
 }
 
+/* A number that is typed: a screen reader asks its field for more. */
+static void number_fields(void) {
+    make(2, 1, 0, BN_KIND_INPUT, 0, 0, 100, 24); field(2, "3", PLAIN, 0); said_of(2, BN_ROLE_SPIN_BUTTON, 1024, 0, 0, 0, "Count", "", ""); f64(3); f64(0); f64(INFINITY);
+    make(3, 1, 2, BN_KIND_INPUT, 0, 30, 100, 24); field(3, "words", PLAIN, 0);
+    apply(); run(10);
+    NSView *count_field = bn_find(2)->edit, *plain_field = bn_find(3)->edit;
+    CHECK([(id)count_field accessibilityPerformIncrement]); run(1);
+    CHECK(number_of(BN_EV_KEY) == 2); CHECK(!strncmp(event(BN_EV_KEY, 2)->text, "ArrowUp\x1f", 8));
+    CHECK([count_field isAccessibilitySelectorAllowed:@selector(accessibilityPerformIncrement)]); CHECK(![plain_field isAccessibilitySelectorAllowed:@selector(accessibilityPerformIncrement)]); CHECK(![(id)plain_field accessibilityPerformIncrement]);
+}
+
+#ifdef GNUSTEP
+/* In a system written from the right every text starts there, whatever its letters are. */
+static void from_the_right(void) {
+    apply();
+    for (int rtl = 0; rtl < 2; rtl++) {
+        bn_gnustep_settings((BnSettings){.rtl = rtl != 0});
+        begin(); make(2, 1, 0, BN_KIND_TEXT, 0, 0, 300, 20); text(2, "Latin", NO);
+        make(3, 1, 2, BN_KIND_TEXT, 0, 30, 300, 20); text(3, "\u05d0\u05d1\u05d2", NO);
+        make(4, 1, 3, BN_KIND_INPUT, 0, 60, 300, 24); field(4, "Latin", PLAIN, 0); apply(); run(1);
+        for (uint64_t id = 2; id < 4; id++) {
+            NSRect r = [bn_find(id)->text boxOf:NSMakeRange(0, 3)];
+            CHECK(rtl ? NSMaxX(r) > 250 : NSMaxX(r) < 100);
+        }
+        CHECK(((NSTextField *)bn_find(4)->edit).alignment == (rtl ? NSTextAlignmentRight : NSTextAlignmentLeft));
+        begin(); take_away(2); take_away(3); take_away(4); apply();
+    }
+    bn_gnustep_settings((BnSettings){0});
+    run(1);
+}
+#endif
+
 static void more_for_voiceover(void) {
     make(2, 1, 0, 0, 0, 0, 100, 20); wants(2, BN_WANTS_KEYS | BN_FOCUSABLE);
     said_of(2, BN_ROLE_SLIDER, 64 | 512 | 1024 | 2048 | 8 | 16 | 32, 0, 0, 0, "Volume", "", "loud"); u32(3); u32(9); f64(7); f64(0); f64(INFINITY); u64(3); u64(4); u64(5);
@@ -558,4 +590,8 @@ const Check input_checks[] = {
     {"input methods", input_methods}, {"keys in an editor", keys_in_an_editor}, {"edit commands", edit_commands}, {"pasting", pasting}, {"loaded pictures", loaded_pictures},
     {"context menus", context_menus}, {"cursors", cursors}, {"moving the window", moving_the_window}, {"settings that change", settings_that_change},
     {"selecting by keys", selecting_by_keys}, {"cut texts", cut_texts}, {"font families", font_families}, {"bent controls", bent_controls},
-    {"links for VoiceOver", links_for_voiceover}, {"more for VoiceOver", more_for_voiceover}, {"cards for VoiceOver", cards_for_voiceover}, {NULL, NULL}};
+    {"links for VoiceOver", links_for_voiceover}, {"more for VoiceOver", more_for_voiceover}, {"cards for VoiceOver", cards_for_voiceover}, {"number fields", number_fields},
+#ifdef GNUSTEP
+    {"from the right", from_the_right},
+#endif
+     {NULL, NULL}};

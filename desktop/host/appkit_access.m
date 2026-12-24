@@ -68,6 +68,9 @@ void bn_view_flush_access(BNView *v) {
 #endif
 }
 
+/* Fields whose help is the text of another node, which may come later or change. */
+static NSHashTable<BNView *> *explained;
+
 void bn_view_set_access(BNView *v, BnAccess a) {
     NSString *label = bn_string(a.label), *value = bn_string(a.value);
     BOOL new_name = v->access_label && ![label isEqual:v->access_label];
@@ -83,6 +86,8 @@ void bn_view_set_access(BNView *v, BnAccess a) {
     v->access_more = bn_string(a.description);
     v->access_id = bn_string(a.test_id);
     v->access_value = value;
+    if (!explained) explained = [NSHashTable weakObjectsHashTable];
+    if (a.described_by && (v->edit || v->kind == BN_KIND_CONTROL)) [explained addObject:v]; else [explained removeObject:v];
     bn_view_flush_access(v);
     if (!v->shown) return;
     if (new_value) NSAccessibilityPostNotification(v, NSAccessibilityValueChangedNotification);
@@ -114,6 +119,7 @@ void bn_text_changed(BNView *v) {
 
 /* What was there from the start is not news, but an alert is, whenever it appears. */
 void bn_read_out(uint64_t since) {
+    for (BNView *v in explained.allObjects) if (v.window) bn_view_flush_access(v);
     for (BNView *v in news) {
         if (!v.window || (v->access.role != BN_ROLE_ALERT && v->born > since)) continue;
         NSMutableArray *parts = [NSMutableArray array];
@@ -213,6 +219,13 @@ static NSArray *in_reach(void) {
         [out addObject:v];
     }
     return out;
+}
+
+/* The app sees to it with the arrow keys, as when the user presses them. */
+BOOL bn_ask_for_more(BNView *v, BOOL more) {
+    if (!v || !v->access.ranged || v->access.read_only || !bn_enabled(v) || !bn_reached(v)) return NO;
+    bn_ask_for_key(v, more ? @"ArrowUp" : @"ArrowDown");
+    return YES;
 }
 
 /* ---- a text with links ---- */
@@ -346,14 +359,8 @@ static BOOL link_under(BNView *v, NSPoint on_screen) {
     return access.orientation == 1 ? NSAccessibilityOrientationHorizontal : access.orientation == 2 ? NSAccessibilityOrientationVertical : NSAccessibilityOrientationUnknown;
 }
 - (BOOL)isAccessibilityRequired { return access.required; }
-/* The app sees to it with the arrow keys, as when the user presses them. */
-- (BOOL)asksFor:(NSString *)key {
-    if (!access.ranged || access.read_only || !bn_enabled(self) || !bn_reached(self)) return NO;
-    bn_ask_for_key(self, key);
-    return YES;
-}
-- (BOOL)accessibilityPerformIncrement { return [self asksFor:@"ArrowUp"]; }
-- (BOOL)accessibilityPerformDecrement { return [self asksFor:@"ArrowDown"]; }
+- (BOOL)accessibilityPerformIncrement { return bn_ask_for_more(self, YES); }
+- (BOOL)accessibilityPerformDecrement { return bn_ask_for_more(self, NO); }
 /* What is active inside while the focus stays here, and what this one changes elsewhere. */
 - (NSArray *)accessibilitySelectedChildren {
     BNView *on = access.active ? bn_find(access.active) : nil;

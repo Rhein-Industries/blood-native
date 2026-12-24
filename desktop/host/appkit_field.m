@@ -73,6 +73,13 @@ static void selection_changed(BNView *v);
     - (void)textViewDidChangeSelection:(NSNotification *)note { \
         if ([self.superclass instancesRespondToSelector:_cmd]) [super textViewDidChangeSelection:note]; \
         selection_changed(bn_owner(self)); \
+    } \
+    - (BOOL)accessibilityPerformIncrement { return bn_ask_for_more(bn_owner(self), YES); } \
+    - (BOOL)accessibilityPerformDecrement { return bn_ask_for_more(bn_owner(self), NO); } \
+    - (BOOL)isAccessibilitySelectorAllowed:(SEL)s { \
+        BNView *v = bn_owner(self); \
+        if (sel_isEqual(s, @selector(accessibilityPerformIncrement)) || sel_isEqual(s, @selector(accessibilityPerformDecrement))) return v && v->access.ranged && !v->read_only; \
+        return [super isAccessibilitySelectorAllowed:s]; \
     }
 
 @interface BNField : NSTextField
@@ -186,7 +193,8 @@ static NSRange within(NSRange r, NSString *s) {
 }
 
 static NSTextAlignment alignment(uint8_t a) {
-    return a == BN_ALIGN_CENTER ? NSTextAlignmentCenter : a == BN_ALIGN_END ? NSTextAlignmentRight : a == BN_ALIGN_JUSTIFY ? NSTextAlignmentJustified : NSTextAlignmentNatural;
+    if (a == BN_ALIGN_CENTER || a == BN_ALIGN_JUSTIFY) return a == BN_ALIGN_CENTER ? NSTextAlignmentCenter : NSTextAlignmentJustified;
+    return (a == BN_ALIGN_END) != bn_is_rtl() ? NSTextAlignmentRight : NSTextAlignmentLeft;
 }
 
 /* Offsets are in bytes. */

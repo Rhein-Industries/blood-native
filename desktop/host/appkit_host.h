@@ -151,6 +151,7 @@ void bn_move(BNView *v); /* steps its easing and gliding with every frame until 
 NSString *bn_string(BnStr s);
 void bn_copy(NSString *s); /* to the clipboard */
 double bn_scale(void);
+BOOL bn_is_rtl(void);    /* the system's language is written from the right */
 BOOL bn_may_move(void);  /* unless the user asked for less motion */
 
 /* appkit_view.m */
@@ -277,6 +278,7 @@ void bn_forget_images(void);          /* those that nothing shows */
 void bn_view_set_access(BNView *v, BnAccess a);
 void bn_view_flush_access(BNView *v); /* onto a new `inner` */
 void bn_text_changed(BNView *v);      /* a status or an alert around it is read out ... */
+BOOL bn_ask_for_more(BNView *v, BOOL more); /* an assistive tool does, of a number */
 void bn_read_out(uint64_t since);     /* ... by this; one born later than `since` is not news */
 
 #endif

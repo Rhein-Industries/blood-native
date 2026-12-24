@@ -512,18 +512,30 @@ static guint held_key;
 /* The stage hears the keys of what it holds. The window hears the rest, when nothing has the focus. */
 static gboolean not_mine(gpointer data) { return data == window && gtk_window_get_focus(GTK_WINDOW(window)) != NULL; }
 
+/* On the way in, while a node takes typed text: the scrollers around it would take Home, End and the page keys. */
+static gboolean on_typed_key(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
+    (void)code, (void)state, (void)data;
+    char buf[8];
+    if (!typed_into) return FALSE;
+    if (types(k)) return TRUE;
+    const char *name = key_name(key, buf);
+    if (!name) return FALSE;
+    gboolean repeat = held_key == key;
+    held_key = key;
+    send_key(name, mods_of(GTK_EVENT_CONTROLLER(k)), TRUE, repeat);
+    return TRUE;
+}
+
 static gboolean on_key(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
     (void)code, (void)state;
     char buf[8];
     const char *name = key_name(key, buf);
-    if (not_mine(data)) return FALSE;
-    if (types(k)) return TRUE;
-    if (!name) return FALSE;
+    if (not_mine(data) || !name || typed_into) return FALSE;
     gboolean repeat = held_key == key;
     held_key = key;
     if (send_key(name, mods_of(GTK_EVENT_CONTROLLER(k)), TRUE, repeat)) return TRUE;
     /* GTK would move the focus with the arrow keys, which here belong to the app. */
-    return strncmp(name, "Arrow", 5) == 0 || (strcmp(name, "Tab") == 0 && (typed_into || modal_open()));
+    return strncmp(name, "Arrow", 5) == 0 || (strcmp(name, "Tab") == 0 && modal_open());
 }
 
 static void on_key_up(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
@@ -565,6 +577,10 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     GtkEventController *k = gtk_event_controller_key_new();
     g_signal_connect(k, "key-pressed", G_CALLBACK(on_key), NULL);
     g_signal_connect(k, "key-released", G_CALLBACK(on_key_up), NULL);
+    gtk_widget_add_controller(GTK_WIDGET(stage), k);
+    k = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(k, GTK_PHASE_CAPTURE);
+    g_signal_connect(k, "key-pressed", G_CALLBACK(on_typed_key), NULL);
     gtk_widget_add_controller(GTK_WIDGET(stage), k);
     k = gtk_event_controller_key_new();
     g_signal_connect(k, "key-pressed", G_CALLBACK(on_key), window);

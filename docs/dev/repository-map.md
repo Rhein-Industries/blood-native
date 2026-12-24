@@ -7,6 +7,7 @@
 | `base/` | Components |
 | `console/` | Runs an app in a terminal |
 | `mobile/` | Runs an app where the system owns the loop. The host for iOS is in `mobile/ios/`. |
+| `web/` | Runs an app in a browser, as a page of HTML elements |
 | `system/` | What an app asks of the desktop around its window: dialogs, notifications, a tray icon |
 | `work/` | Jobs on other threads, files, programs, values that load |
 | `packages/` | Models and other packages without platform code, listed below |
@@ -28,6 +29,11 @@
 | `native/keys.blood` | Shortcuts, keymaps and actions |
 | `native/wire.blood`, `native/signal.blood` | The buffer to the host, and events from it |
 | `native/app.blood` | `Session`: an app between two events, with its timers |
+| `native/life.blood` | Start, closing, the end, and going on after a mistake |
+| `native/moments.blood` | Timers, changed values, nodes that come and go, ends of transitions |
+| `native/surroundings.blood` | What a host tells about the system, and what the app sets in its place |
+| `native/parts.blood` | Modules, state and values of components, calls to a component |
+| `native/zoom.blood`, `native/ask.blood`, `native/back.blood` | Text size and zoom; appearance, announcements, haptics and more; going back |
 | `native/post.blood` | Messages from and to code outside the window |
 
 ## Scripts

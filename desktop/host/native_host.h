@@ -37,6 +37,11 @@ void bn_wake(void);
 
 /* The rest is in post.c, the same for every platform. */
 
+/* The window that bn_open just made shall not show with its first content, but with BN_OP_SHOW or when the user
+ * starts the app again. For a host: bn_starts_hidden says whether that is so. */
+void bn_start_hidden(void);
+uint32_t bn_starts_hidden(void);
+
 /* bn_next for the loop of an app. While it waits, the host may give the app a turn with bn_turn, which
  * calls `turn` with `app`. That returns whether the app wants to end. */
 size_t bn_wait(double ms, uint32_t (*turn)(void *app), void *app);

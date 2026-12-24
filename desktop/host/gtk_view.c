@@ -515,6 +515,7 @@ void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad) {
 
 static void dispose(GObject *o) {
     BnView *v = BN_VIEW(o);
+    bn_view_goes(v);
     /* Losing the focus or its text while it is torn down must not reach the app as an edit. */
     bn_view_drop_content(v);
     rest(v);
@@ -558,7 +559,15 @@ static GtkAccessible *first_told(GtkWidget *w) {
     return w ? g_object_ref(GTK_ACCESSIBLE(w)) : NULL;
 }
 
-static GtkAccessible *first_child_told(GtkAccessible *a) { return first_told(gtk_widget_get_first_child(GTK_WIDGET(a))); }
+/* For each view that comes or goes GTK counts those in front of it, to tell screen readers its place. That is
+ * minutes for ten thousand rows in one update. So with many changes it finds none to count, and screen readers
+ * hear that the place is unknown, upon which they ask anew for what the view around holds. */
+#define MANY_CHANGES 200
+
+static GtkAccessible *first_child_told(GtkAccessible *a) {
+    if (bn_applying && bn_changes > MANY_CHANGES) return NULL;
+    return first_told(gtk_widget_get_first_child(GTK_WIDGET(a)));
+}
 
 static GtkAccessible *next_told(GtkAccessible *a) { return first_told(gtk_widget_get_next_sibling(GTK_WIDGET(a))); }
 

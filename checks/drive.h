@@ -177,7 +177,7 @@ static const char *heard(const char *last) {
         if (!g.kind) { if (seen || !last) break; continue; }
         char *w = NULL, *cut = strchr(g.text, 0x1f);
         uint32_t phase = g.code & 0xff;
-        if (g.kind == BN_EV_DROP_FILES) g_strdelimit(g.text, "\x1f", '|');
+        if (g.kind == BN_EV_DROP_FILES || g.kind == BN_EV_PASTED) g_strdelimit(g.text, "\x1f", '|');
         else if (cut) *cut = 0;
         if (g.kind == BN_EV_PRESS) w = g_strdup_printf("press %g", g.a);
         else if (g.kind == BN_EV_POINTER && phase == 0) w = g_strdup_printf("down %u %g", g.code >> 8, g.c);
@@ -195,6 +195,7 @@ static const char *heard(const char *last) {
         else if (g.kind == BN_EV_DROP_TEXT) w = g_strdup_printf("dropped %s", g.text);
         else if (g.kind == BN_EV_CARRIED) w = g_strdup(g.a ? "carried" : "kept");
         else if (g.kind == BN_EV_PASTE) w = g_strdup_printf("pasted %s", g.text);
+        else if (g.kind == BN_EV_PASTED) w = g_strdup_printf("got %s", g_strdelimit(g.text, "\x1e", ' '));
         if (!w) continue;
         char *one = g_strdup_printf("%" G_GUINT64_FORMAT " %s", g.id, w);
         if (g_strcmp0(one, before) != 0) g_string_append_printf(all, "%s%s", all->len ? ", " : "", one);

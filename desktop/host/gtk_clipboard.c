@@ -194,7 +194,7 @@ static void read_next(GdkClipboard *from, Paste *p) {
             gdk_clipboard_read_async(from, (const char **)HTML, G_PRIORITY_DEFAULT, NULL, on_stream, p);
             return;
         }
-        if (p->step == READ_FILES && gdk_content_formats_contain_mime_type(has, "text/uri-list")) {
+        if (p->step == READ_FILES && (gdk_content_formats_contain_gtype(has, GDK_TYPE_FILE_LIST) || gdk_content_formats_contain_mime_type(has, "text/uri-list"))) {
             gdk_clipboard_read_value_async(from, GDK_TYPE_FILE_LIST, G_PRIORITY_DEFAULT, NULL, on_files, p);
             return;
         }

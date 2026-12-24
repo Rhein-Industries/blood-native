@@ -204,6 +204,17 @@ def keys_and_pointer(app):
     xdo("click", "1")
     check("a click beside it closes it as well", find(app, "menu item", "Delete", 0) is None)
     check("and does nothing else", "CHECKED" in states(box), states(box))
+    # The app draws anew at each press, and the release comes at once.
+    lost = 0
+    for _ in range(20):
+        at_middle(window, box)
+        xdo("click", "1")
+        at_middle(window, more)
+        xdo("click", "1")
+        lost += find(app, "menu item", "Delete", 1) is None
+        xdo("key", "Escape")
+    check("no quick click is lost", lost == 0, f"{lost} of 20")
+    check("nor one on a box", "CHECKED" in states(box), states(box))
 
 
 def main():

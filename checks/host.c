@@ -738,24 +738,28 @@ static void writing(void) {
     check(fine && left > 30 && right < 5, "a text ends where it should");
 }
 
-static void drawings(void) {
+static void drawings(uint32_t random) {
     lines();
     fills();
     shapes();
     states();
     writing();
     int misread = 0;
-    for (int i = 0; i < 3000; i++) {
+    for (uint32_t i = 0; i < random; i++) {
+        g_rand_set_seed(dice, i);
         g_byte_array_set_size(out, 0);
         drawing();
         double from = bn_now();
-        if (!painted()) misread++;
-        if (bn_now() - from > 300) {
-            fprintf(stderr, "      drawing %d took %.0f ms\n", i, bn_now() - from);
-            if (g_getenv("BN_SHOW") && !g_file_test(g_getenv("BN_SHOW"), G_FILE_TEST_EXISTS)) g_file_set_contents(g_getenv("BN_SHOW"), (const char *)out->data, out->len, NULL);
-        }
+        gboolean fine = painted();
+        if (!fine) misread++;
+        if (fine && bn_now() - from < 1000) continue;
+        fprintf(stderr, "      drawing %u took %.0f ms\n", i, bn_now() - from);
+        if (!g_getenv("BN_KEEP")) continue;
+        char *path = g_strdup_printf("%s/drawing-%u", g_getenv("BN_KEEP"), i);
+        g_file_set_contents(path, (const char *)out->data, out->len, NULL);
+        g_free(path);
     }
-    check(misread == 0, "3000 random drawings are read to their end");
+    check(misread == 0, "random drawings are read to their end");
     cairo_surface_destroy(paper);
     paper = NULL;
 }
@@ -830,13 +834,13 @@ int main(int argc, char **argv) {
         typing_ahead(TRUE);
         modal();
         ends();
-        drawings();
+        drawings(50 * seeds);
         extremes();
         cut_short();
         broken_bytes(100 * seeds);
         random_updates(seeds, 60);
     } else if (!strcmp(mode, "drawings")) {
-        drawings();
+        drawings(50 * seeds);
     } else if (!strcmp(mode, "speed")) {
         speed();
     } else if (!strcmp(mode, "extremes")) {

@@ -657,7 +657,38 @@ static void on_active(GObject *o, GParamSpec *p, gpointer data) {
     space_on = 0;
 }
 
+/* On X11 GTK makes up a motion after every redraw, with the buttons as they are at that time. After a
+ * quick click they are up by then, though the release is still to be handled, and every gesture would
+ * drop the press as one that came to nothing. Such a motion is held back while the release may still
+ * be on its way. */
+static guint button_down;
+static double up_early;
+
+static gboolean on_pointer(GtkEventController *c, GdkEvent *e, gpointer data) {
+    (void)c, (void)data;
+    switch ((int)gdk_event_get_event_type(e)) {
+    case GDK_BUTTON_PRESS:
+        button_down = gdk_button_event_get_button(e);
+        up_early = 0;
+        break;
+    case GDK_BUTTON_RELEASE:
+    case GDK_GRAB_BROKEN:
+        button_down = 0;
+        break;
+    case GDK_MOTION_NOTIFY:
+        if (!button_down || button_down > 5) break;
+        if (gdk_event_get_modifier_state(e) & (GdkModifierType)(GDK_BUTTON1_MASK << (button_down - 1))) { up_early = 0; break; }
+        if (up_early <= 0) up_early = bn_now();
+        if (bn_now() - up_early < 500) return GDK_EVENT_STOP;
+        button_down = 0;
+        break;
+    default: break;
+    }
+    return GDK_EVENT_PROPAGATE;
+}
+
 void bn_input_open(void) {
+    button_down = 0;
     focused = focused_born = space_on = 0;
     held_key = 0;
     by_key = by_tab = FALSE;
@@ -671,6 +702,10 @@ void bn_input_open(void) {
     k = gtk_event_controller_key_new();
     g_signal_connect(k, "key-pressed", G_CALLBACK(on_key_last), NULL);
     gtk_widget_add_controller(bn_window, k);
+    GtkEventController *p = gtk_event_controller_legacy_new();
+    gtk_event_controller_set_propagation_phase(p, GTK_PHASE_CAPTURE);
+    g_signal_connect(p, "event", G_CALLBACK(on_pointer), NULL);
+    gtk_widget_add_controller(bn_window, p);
     GtkGesture *g = gtk_gesture_click_new();
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g), 0);
     gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g), GTK_PHASE_CAPTURE);

@@ -1072,6 +1072,22 @@ static double shown_after(void) {
     return bn_now() - from;
 }
 
+static void turning(void) {
+    /* On the way to an angle, along a curve that goes far past its ends. */
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0);
+    end();
+    drain(50);
+    begin();
+    tell(BN_OP_LOOK); u64(1); u32(256 | 8192);
+    f32(0); f32(0); f32(1); f32(1); f32(1e7f); f32(0); f32(0); f32(0.5f); f32(0.5f);
+    f32(300); f32(0); u32(BN_ANIMATE_TRANSFORM); f32(0.5f); f32(1e7f); f32(0.5f); f32(1e7f);
+    double from = shown_after();
+    drain(400);
+    check(from < 5000, "a view that turns without measure is drawn in time");
+    begin(); remove_it(1); end();
+}
+
 /* A list of 10,000 rows with a text in each. */
 static void speed(void) {
     enum { ROWS = 10000 };
@@ -1279,6 +1295,7 @@ int main(int argc, char **argv) {
         more_room();
         far_down();
         extremes();
+        turning();
         cut_short();
         broken_bytes(100 * seeds);
         random_updates(seeds, 60);
@@ -1301,6 +1318,7 @@ int main(int argc, char **argv) {
         speed();
     } else if (!strcmp(mode, "extremes")) {
         extremes();
+        turning();
     } else if (!strcmp(mode, "broken")) {
         broken_bytes(100 * seeds);
     } else {

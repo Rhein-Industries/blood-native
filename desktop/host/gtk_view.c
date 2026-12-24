@@ -337,7 +337,9 @@ static GskTransform *child_transform(BnView *c, BnRect f, float dx, float dy) {
     const BnTransform *m = &l.transform;
     float ox = CLAMP(f.w * m->origin_x, -FAR, FAR), oy = CLAMP(f.h * m->origin_y, -FAR, FAR);
     t = gsk_transform_translate(t, &GRAPHENE_POINT_INIT(ox + CLAMP(m->x, -FAR, FAR), oy + CLAMP(m->y, -FAR, FAR)));
-    if (m->rotate != 0) t = gsk_transform_rotate(t, m->rotate);
+    /* GSK takes a full turn off again and again, which has no end for an angle that is large enough. One on
+     * the way with a curve that goes far past its ends is. */
+    if (m->rotate != 0) t = gsk_transform_rotate(t, remainderf(m->rotate, 360));
     /* A quarter turn would make it endless. */
     if (m->skew_x != 0 || m->skew_y != 0) t = gsk_transform_skew(t, CLAMP(remainderf(m->skew_x, 180), -89, 89), CLAMP(remainderf(m->skew_y, 180), -89, 89));
     /* A scale of zero has no inverse, which GTK needs to find what is under the pointer. */

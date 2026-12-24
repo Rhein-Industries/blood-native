@@ -368,7 +368,7 @@ static inline BnAccess bn_access(BnIn *in) {
     return a;
 }
 
-/* Progress of a CSS cubic-bezier at time `t`, both from 0 to 1. */
+/* Progress of a CSS cubic-bezier at time `t`, both from 0 to 1. The first can go past that on the way. */
 static inline float bn_ease(const float e[4], float t) {
     if (t <= 0) return 0;
     if (t >= 1) return 1;
@@ -378,8 +378,9 @@ static inline float bn_ease(const float e[4], float t) {
         if (x < t) lo = u; else hi = u;
         u = (lo + hi) / 2;
     }
-    float v = 1 - u;
-    return 3 * v * v * u * e[1] + 3 * v * u * u * e[3] + u * u * u;
+    float v = 1 - u, y = 3 * v * v * u * e[1] + 3 * v * u * u * e[3] + u * u * u;
+    /* A curve may go past its ends, but not to where numbers lose their meaning. */
+    return y < -20 ? -20 : y > 20 ? 20 : y;
 }
 
 static inline uint32_t bn_mix_color(uint32_t a, uint32_t b, float t) {

@@ -103,6 +103,9 @@ pub enum Change {
 /// It draws nothing and knows no window. Give it columns, rows and a size, pass it the pointer and
 /// the keys, act on the changes it returns, and draw what its frames and values say. Points are
 /// in the table's view: 0, 0 is its left top corner, over the titles.
+///
+/// Its columns go from left to right. For a table that reads from the right, mirror the x of the
+/// points and of the frames in the view's width, and swap the Left and Right keys.
 pub struct Table {
     priv defs: Vec<Column> = [],
     priv columns: Columns = Columns {},
@@ -122,6 +125,8 @@ pub struct Table {
     priv streak: Option<Streak> = .None,
     priv tap: Option<HandleTap> = .None,
     priv edit: Option<Edit> = .None,
+    /// Whether columns, rows or options came since `measure` last looked for texts to fit.
+    priv fit_due: bool = true,
     priv told: Told = Told {},
 }
 
@@ -173,7 +178,7 @@ pub fn Table.menu_target(table: Table) -> Option<Target> {
 
 /// How many rows there are, held or not.
 pub fn Table.row_count(table: Table) -> u64 {
-    table.options.row_count ?? (table.options.data_start + table.rows.count)
+    table.options.row_count ?? table.options.data_start.saturating_add(table.rows.count)
 }
 
 /// The index of the column with this key.
@@ -207,7 +212,7 @@ pub fn Table.value(table: Table, cell: Cell) -> Value {
 
 /// The text a cell shows, on one line.
 pub fn Table.cell_text(table: Table, cell: Cell) -> str {
-    single_line(table.value(cell).text())
+    if held(table, cell) is .Some(value) { single_line(value.text()) } else { "" }
 }
 
 /// The title of a column, on one line.
@@ -239,9 +244,11 @@ pub fn Table.resize(mut table: Table, size: layout.Size) -> Vec<Change> {
 }
 
 /// Gives the table other rows. The scroll offset stays, also between two rows, and a selection of
-/// a row that is gone goes.
+/// a row that is gone goes. An open field stays open over its row's number, so an app that puts
+/// other rows there calls `commit_edit` first.
 pub fn Table.set_rows(mut table: Table, move rows: Rows) -> Vec<Change> {
     table.rows = move rows
+    table.fit_due = true
     let changes: Vec<Change> = []
     keep_valid(mut table, mut changes)
     refresh(mut table, mut changes)
@@ -250,6 +257,14 @@ pub fn Table.set_rows(mut table: Table, move rows: Rows) -> Vec<Change> {
 
 pub fn Table.set_options(mut table: Table, options: Options) -> Vec<Change> {
     table.options = options.clone()
+    table.fit_due = true
+    // A column that may not be resized or moved any more is let go.
+    if table.drag is .Resize { column, .. } && !table.resizable(column) {
+        table.drag = .None
+    }
+    if table.drag is .Move { from, .. } && !table.movable(table.columns.index_at(from) ?? 0) {
+        table.drag = .None
+    }
     let changes: Vec<Change> = []
     keep_valid(mut table, mut changes)
     refresh(mut table, mut changes)
@@ -264,8 +279,9 @@ pub fn Table.set_groups(mut table: Table, move levels: Vec<Vec<Group>>) -> Vec<C
     changes
 }
 
-/// Gives the table other columns. A column is known by its key: it keeps its width, its selection
-/// and the context menu that is open for it. Drags in progress end.
+/// Gives the table other columns. A column is known by its key: it keeps its width, its selection,
+/// a press or a range that the pointer is at, and the context menu that is open for it. A column
+/// that is being resized or moved is let go.
 ///
 /// The same columns again change nothing, so an app may give them every time it draws.
 pub fn Table.set_columns(mut table: Table, move columns: Vec<Column>) -> Vec<Change> {
@@ -283,9 +299,11 @@ pub fn Table.set_columns(mut table: Table, move columns: Vec<Column>) -> Vec<Cha
     }
     let old_of: Vec<Option<u64>> = [before.lookup(c.key) for c in columns]
     let new_of: Vec<Option<u64>> = [after.lookup(c.key) for c in table.defs]
+    let held_title: Option<u64> = if table.drag is .Move { from, .. } { table.columns.index_at(from) } else { .None }
     table.columns = table.columns.updated([spec_of(c) for c in columns], old_of)
     table.defs = move columns
-    table.drag = .None
+    table.fit_due = true
+    table.drag = kept_drag(table, new_of, held_title)
     table.tap = .None
     let moved = remapped(table.selection, new_of)
     if moved != table.selection {
@@ -385,9 +403,11 @@ pub fn Table.set_sorts(mut table: Table, move sorts: Vec<Sort>) {
     table.sorts = move sorts
 }
 
-/// A press on a column's sort button: the next sort. `add` keeps the other columns' sorts.
+/// A press on a column's sort button: the next sort. `add` keeps the other columns' sorts. The text
+/// of an open field goes in its cell first, for the rows come back in another order.
 pub fn Table.sort(mut table: Table, column: u64, add: bool) -> Vec<Change> {
     let changes: Vec<Change> = []
+    commit(mut table, mut changes)
     sort_next(mut table, column, add, mut changes)
     changes
 }
@@ -425,14 +445,20 @@ pub enum Key {
 /// The arrows, pages, Home and End move the selection, and with Shift the end of a range. Tab and
 /// Shift+Tab go through the cells. Enter activates the selected row or sorts the selected column,
 /// and Space sorts it too. Escape clears the selection, then leaves the table. The platform's
-/// modifier with C copies. In a cell that can be edited, F2 or typing opens its field; while it is
-/// open, Enter and Tab keep the text, Escape drops it, and the other keys are the field's.
-pub fn Table.key(mut table: Table, key: Key, mods: Mods) -> Option<Vec<Change>> {
+/// modifier with C copies.
+///
+/// In a cell that can be edited, F2 or typing opens its field; a space does too, except over a
+/// boolean. While the field is open, Enter and Tab keep the text and go on, Escape drops it, and
+/// the other keys are the field's.
+///
+/// `repeat` says that the key is held down and comes again. Only the keys that move the selection
+/// and those that type go on then: the table still uses the others, and they do nothing.
+pub fn Table.key(mut table: Table, key: Key, mods: Mods, repeat: bool = false) -> Option<Vec<Change>> {
     let changes: Vec<Change> = []
     let used = if table.edit is .Some(_) {
-        edit_key(mut table, key, mods, mut changes)
+        edit_key(mut table, key, mods, repeat, mut changes)
     } else {
-        table_key(mut table, key, mods, mut changes)
+        table_key(mut table, key, mods, repeat, mut changes)
     }
     if !used {
         return .None
@@ -441,9 +467,9 @@ pub fn Table.key(mut table: Table, key: Key, mods: Mods) -> Option<Vec<Change>> 
     .Some(move changes)
 }
 
-priv fn table_key(mut table: Table, key: Key, mods: Mods, mut changes: Vec<Change>) -> bool {
+priv fn table_key(mut table: Table, key: Key, mods: Mods, repeat: bool, mut changes: Vec<Change>) -> bool {
     if key is .Text(text) && secondary(mods, table.options.apple) && !mods.alt && !mods.shift && text.lower() == "c" {
-        if table.selection_text() is .Some(copied) {
+        if !repeat && table.selection_text() is .Some(copied) {
             changes.push(.Copied(copied.clone()))
         }
         return true
@@ -460,18 +486,20 @@ priv fn table_key(mut table: Table, key: Key, mods: Mods, mut changes: Vec<Chang
     }
     if key is .Tab {
         let to = nav_of(table).tab(table.selection, !mods.shift)
-        if to is .Some(next) {
+        if to is .Some(next) && !repeat {
             set_selection(mut table, next, mut changes)
             show_selection(mut table)
-            return true
         }
-        return false
+        return to is .Some(_)
     }
     if start_edit_by_key(mut table, key, mut changes) {
         return true
     }
     if mods.shift {
         return false
+    }
+    if repeat && key is .Enter | .Space | .Escape {
+        return true
     }
     match key {
         .Enter => {
@@ -552,7 +580,7 @@ priv fn secondary(mods: Mods, apple: bool) -> bool {
     if apple { mods.platform } else { mods.control }
 }
 
-/// `x`, or `low` when it is less or not a number.
+/// `x`, or `low` when it is less, endless or not a number.
 priv fn at_least(x: f64, low: f64) -> f64 {
-    if x >= low { x } else { low }
+    if x >= low && x.is_finite() { x } else { low }
 }

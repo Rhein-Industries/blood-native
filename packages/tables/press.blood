@@ -42,8 +42,9 @@ pub enum Drag {
     None,
     /// It is down and dragged nothing: it presses when it goes up on the same thing.
     Press(Hit),
-    /// It selects a range of cells.
-    Range { range: CellRange, x: f64, y: f64, moved: bool },
+    /// It selects a range of cells, once `moved` to another cell. It is `still` until it moves at
+    /// all.
+    Range { range: CellRange, x: f64, y: f64, still: bool, moved: bool },
     /// It resizes a column that was `width` wide when the pointer went down at `x`.
     Resize { column: u64, width: f64, x: f64 },
     /// It moves the column at place `from` to place `to`, once `moving`.
@@ -151,10 +152,12 @@ pub fn Table.press(mut table: Table, at: layout.Point, clicks: u64, mods: Mods) 
 }
 
 /// A press of a row's cell, or of its number without a column, by a screen reader or a key.
+/// Nothing happens for a row that isn't there or a column that doesn't show.
 pub fn Table.press_row(mut table: Table, row: u64, column: Option<u64>, clicks: u64, mods: Mods) -> Vec<Change> {
     let area: Area = if column is .None { .Number } else { .Body }
     let changes: Vec<Change> = []
-    if row < table.row_count() {
+    let shows = if column is .Some(c) { table.columns.place_of(c) is .Some(_) } else { true }
+    if shows && row < table.row_count() {
         press_hit(mut table, Hit { area, row: .Some(row), column }, clicks, mods, mut changes)
         refresh(mut table, mut changes)
     }
@@ -164,7 +167,7 @@ pub fn Table.press_row(mut table: Table, row: u64, column: Option<u64>, clicks: 
 /// A press of a column's title, as `press_row`.
 pub fn Table.press_title(mut table: Table, column: u64, clicks: u64, mods: Mods) -> Vec<Change> {
     let changes: Vec<Change> = []
-    if column < table.defs.len() {
+    if table.columns.place_of(column) is .Some(_) {
         press_hit(mut table, Hit { area: .Title, column: .Some(column) }, clicks, mods, mut changes)
         refresh(mut table, mut changes)
     }
@@ -269,11 +272,14 @@ priv fn range_to(selection: Selection, cell: Cell, extend: bool) -> CellRange {
 }
 
 /// Asks for a context menu at a point: a right press or a long one. Its target keeps its mark until
-/// `close_menu`, or a press on the rows.
+/// `close_menu`, or a press on the rows. Below the last row the menu is for no row. The groups and
+/// the corner over the row numbers have none, and in an open field the menu is the field's.
 pub fn Table.open_menu(mut table: Table, at: layout.Point) -> Vec<Change> {
     let changes: Vec<Change> = []
     let hit = table.hit(at, false)
-    stays_in_edit(mut table, hit, mut changes)
+    if hit.area is .Outside | .Corner | .Group || stays_in_edit(mut table, hit, mut changes) {
+        return changes
+    }
     // Where rows select and cells don't, the menu is the whole row's.
     let whole_row = hit.row is .Some(_) && !table.options.cells_selectable
     table.mark = .Some(Target { row: hit.row, column: if whole_row { .None } else { hit.column } })
@@ -304,7 +310,7 @@ pub fn Table.pointer_down(mut table: Table, at: layout.Point, mods: Mods, touch:
             table.drag = .Move { from: place, to: place, x: at.x, y: at.y, moving: false }
         } else if hit.area is .Body && !touch && hit.row is .Some(row) && drags_range(table, column, mods) {
             let range = range_to(table.selection, Cell.new(row, column), mods.shift)
-            table.drag = .Range { range, x: at.x, y: at.y, moved: false }
+            table.drag = .Range { range, x: at.x, y: at.y, still: true, moved: false }
         }
     }
     refresh(mut table, mut changes)
@@ -325,11 +331,18 @@ pub fn Table.pointer_move(mut table: Table, at: layout.Point) -> Vec<Change> {
 }
 
 priv fn follow_pointer(mut table: Table, at: layout.Point, mut changes: Vec<Change>) {
+    if at.x.is_nan() || at.y.is_nan() {
+        return
+    }
     match table.drag {
         .None | .Press(_) => {},
         .Resize { column, width, x } => {
-            set_width(mut table, column, width + (at.x - x), mut changes)
-            show_trailing_edge(mut table, column)
+            // A press alone sets no width: the column would stop growing.
+            let to = width + (at.x - x)
+            if to != table.columns.width(column) {
+                set_width(mut table, column, to, mut changes)
+                show_trailing_edge(mut table, column)
+            }
         },
         .Move { from, x, y, moving, .. } => {
             let sideways = (at.x - x).abs()
@@ -337,8 +350,8 @@ priv fn follow_pointer(mut table: Table, at: layout.Point, mut changes: Vec<Chan
             let started = moving || (sideways > SLOP && sideways > (at.y - y).abs())
             table.drag = .Move { from, to, x, y, moving: started }
         },
-        .Range { range, moved, .. } => {
-            table.drag = .Range { range, x: at.x, y: at.y, moved }
+        .Range { range, x, y, still, moved } => {
+            table.drag = .Range { range, x: at.x, y: at.y, still: still && at.x == x && at.y == y, moved }
             let g = table.geometry()
             extend_drag(mut table, cell_near(table, g, at), mut changes)
         },
@@ -360,7 +373,7 @@ priv fn drop_place(table: Table, from: u64, x: f64) -> u64 {
 priv fn extend_drag(mut table: Table, end: Option<Cell>, mut changes: Vec<Change>) {
     if table.drag is .Range { range, x, y, .. } && end is .Some(cell) && cell != range.end {
         let next = CellRange { end: cell, ..range }
-        table.drag = .Range { range: next, x, y, moved: true }
+        table.drag = .Range { range: next, x, y, still: false, moved: true }
         // The app may have taken rows away, or stopped selecting ranges, since the drag began.
         let selects = table.options.ranges_selectable && table.options.cells_selectable
         if selects && Selection.Range(next).within(table.row_count(), table.defs.len()) {
@@ -386,7 +399,7 @@ priv fn cell_near(table: Table, g: Geometry, at: layout.Point) -> Option<Cell> {
 
 /// Whether the pointer drags a range past an edge, so `tick` has to run every frame.
 pub fn Table.needs_tick(table: Table) -> bool {
-    if table.drag is .Range { x, y, .. } {
+    if table.drag is .Range { x, y, still, .. } && !still {
         let by = edge_scroll(table.geometry(), x, y)
         by.x != 0.0 || by.y != 0.0
     } else {
@@ -398,7 +411,7 @@ pub fn Table.needs_tick(table: Table) -> bool {
 /// into view, faster the further out the pointer is.
 pub fn Table.tick(mut table: Table) -> Vec<Change> {
     let changes: Vec<Change> = []
-    if table.drag is .Range { x, y, .. } {
+    if table.drag is .Range { x, y, still, .. } && !still {
         let g = table.geometry()
         let by = edge_scroll(g, x, y)
         let to_x = g.columns.clamp(g.x + by.x)
@@ -487,6 +500,29 @@ priv fn handle_pressed(mut table: Table, column: u64, by: f64, now: u64, mut cha
         changes.push(.FitAsked(column))
     } else {
         table.tap = .Some(HandleTap { column, at: now })
+    }
+}
+
+/// What the pointer goes on doing after the app gave other columns, told by `new_of` where each old
+/// column is now. A press or a range goes with its columns; a column that is moved or resized is let
+/// go, since the places under the pointer are others now.
+priv fn kept_drag(table: Table, new_of: Vec<Option<u64>>, held_title: Option<u64>) -> Drag {
+    match table.drag {
+        .None | .Resize { .. } => .None,
+        .Press(hit) => {
+            let .Some(old) = hit.column else { return .Press(hit) }
+            if new_index(new_of, old) is .Some(column) { .Press(Hit { column: .Some(column), ..hit }) } else { .None }
+        },
+        .Range { range, x, y, still, moved } => {
+            let next = remapped(.Range(range), new_of)
+            if next is .Range(kept) && !on_hidden(table, next) { .Range { range: kept, x, y, still, moved } } else { .None }
+        },
+        // The title was only pressed so far, and still is.
+        .Move { moving, .. } => if !moving && held_title is .Some(old) && new_index(new_of, old) is .Some(column) {
+            .Press(Hit { area: .Title, column: .Some(column) })
+        } else {
+            .None
+        },
     }
 }
 

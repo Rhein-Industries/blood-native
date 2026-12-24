@@ -14,6 +14,8 @@ priv const OVERSCAN: f64 = 1.0
 priv const MOST_OVERSCAN: f64 = 1000.0
 /// Offsets this close are the same. A platform rounds the one it reports to a pixel.
 priv const SLACK: f64 = 2.0
+/// The most items of a row.
+priv const MOST_COLUMNS: u64 = 4_294_967_295
 
 /// Where a list rests.
 @derive(Copy, Eq, Show) pub enum Alignment {
@@ -49,7 +51,7 @@ pub fn Padding.all(x: f64) -> Padding { Padding { top: x, right: x, bottom: x, l
 
 /// What the app asks of a list. The defaults are a vertical list of one column.
 pub struct Options {
-    /// The size of an item along the list until it is measured. Zero or less is ignored.
+    /// The size of an item along the list until it is measured. Zero, less or no finite number is ignored.
     pub estimated: f64 = 50.0
     pub columns: u64 = 1
     pub horizontal: bool = false
@@ -184,7 +186,7 @@ pub struct List {
     priv resized: bool = false
     /// A row grows under an animation of its own, so the list does not follow the end it moves.
     priv revealing: bool = false
-    priv commands: Vec<Command> = []
+    priv commands: Vec<Queued> = []
     /// In a page: where the list starts in it, and the offsets the page can scroll to, counted from there.
     priv page_start: Option<f64> = .None
     priv limits: Ends = Ends {}
@@ -235,7 +237,7 @@ pub fn List.configure(mut l: List, move options: Options) {
 
 /// Changes the estimate. The first row in view stays where it is.
 pub fn List.set_estimated(mut l: List, estimated: f64) {
-    if !(estimated > 0.0) || estimated == l.options.estimated { return }
+    if !(estimated > 0.0 && estimated.is_finite()) || estimated == l.options.estimated { return }
     let anchor = if inverted(l) { Option<Anchor>.None } else { visible_anchor(l) }
     l.options.estimated = estimated
     rebuild_offsets(mut l)
@@ -245,7 +247,7 @@ pub fn List.set_estimated(mut l: List, estimated: f64) {
 /// Changes how many items share a row. The first item in view stays where it is, and all items are
 /// measured again. Returns whether the cells changed width.
 pub fn List.set_columns(mut l: List, columns: u64) -> bool {
-    let n = std.num.max(columns, 1)
+    let n = std.num.clamp(columns, 1, MOST_COLUMNS)
     if n == l.options.columns { return false }
     let anchor = if inverted(l) { Option<Anchor>.None } else { visible_anchor(l) }
     // Changing back and forth must not drift to the first item of the row each time.
@@ -262,7 +264,15 @@ pub fn List.set_columns(mut l: List, columns: u64) -> bool {
 }
 
 /// Changes the padding, the gaps and the alignment of cells. Returns whether the cells changed width.
-pub fn List.set_content(mut l: List, content: Content) -> bool {
+/// Space that is negative or no finite number counts as none.
+pub fn List.set_content(mut l: List, given: Content) -> bool {
+    let p = given.padding
+    let content = Content {
+        padding: Padding { top: some_size(p.top), right: some_size(p.right), bottom: some_size(p.bottom), left: some_size(p.left) },
+        row_gap: some_size(given.row_gap),
+        column_gap: some_size(given.column_gap),
+        align: given.align,
+    }
     if content == l.options.content { return false }
     let (padding, gap, align) = (cross_padding(l), cross_gap(l), l.options.content.align)
     l.options.content = content
@@ -294,9 +304,11 @@ pub fn List.set_inverted(mut l: List, on: bool) {
     let_go(mut l)
 }
 
+/// Stays at the end while the end is within `within` points, less than zero counting as zero, or no
+/// longer with `None`.
 pub fn List.set_follow_end(mut l: List, within: Option<f64>, animated: bool) {
     let before = follow_end(l)
-    l.options.follow_end = within
+    l.options.follow_end = if within is .Some(x) { Option.Some(if x > 0.0 { x } else { 0.0 }) } else { .None }
     l.options.follow_end_animated = animated
     if follow_end(l) != before {
         if !rests_at_end(l) && !inverted(l) { l.anchored_end = .None }
@@ -329,8 +341,10 @@ pub fn List.set_in_page(mut l: List, in_page: bool) {
     l.dirty = true
 }
 
-/// Items that stay drawn outside the window: the one with the focus, an open menu or an end of a
-/// text selection. They follow their items when the list changes.
+/// Items that stay drawn outside the window: the one with the focus and the ones beside it
+/// (`List.focus_rows`), one with an open menu or an end of a text selection, and the one that is
+/// dragged. A cell given to another row would lose all of that. They follow their items when the
+/// list changes.
 pub fn List.set_kept(mut l: List, move items: Vec<u64>) {
     items.sort()
     items.dedup()
@@ -338,6 +352,18 @@ pub fn List.set_kept(mut l: List, move items: Vec<u64>) {
     l.kept = move items
     l.dirty = true
 }
+
+/// Item `index`, which holds the focus, and the ones on either side of it, for `List.set_kept`. Tab and
+/// Shift+Tab reach only what is drawn, so without its neighbors they would jump past the next row.
+pub fn List.focus_rows(l: List, index: u64) -> Vec<u64> {
+    if index >= l.count { return [] }
+    [i for i in index.saturating_sub(1)..std.num.min(index + 2, l.count)]
+}
+
+/// Whether a separator stands between item `index` and the next one. Draw it in the item's own cell,
+/// after the row, or before the row in an inverted list, so that it is measured and moves with it.
+/// Items side by side have none.
+pub fn List.separator_after(l: List, index: u64) -> bool { l.options.columns == 1 && index < l.count && index != l.count - 1 }
 
 pub fn List.set_sticky(mut l: List, move items: Vec<u64>) {
     items.sort()
@@ -361,6 +387,11 @@ pub fn List.set_extra(mut l: List, extra: Extra, shown: bool) {
     set_extra_size(mut l, extra, if shown { Option.Some(0.0) } else { .None })
     l.dirty = true
 }
+
+/// `x` as a size: nothing when it is negative or no finite number.
+priv fn some_size(x: f64) -> f64 { if x > 0.0 && x.is_finite() { x } else { 0.0 } }
+
+priv fn finite(x: f64) -> f64 { if x.is_finite() { x } else { 0.0 } }
 
 /// What a page or the app decided, as far as the list can follow it.
 priv fn inverted(l: List) -> bool { l.options.inverted && !l.options.in_page }

@@ -84,6 +84,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/style` | Colors and typed styles, shared by the UI, the components and the hosts |
 | `packages/surfaces` | Dialogs, sheets, alerts and toasts as plain state and geometry |
 | `packages/tables` | A data table's model: columns, sorting, selection, scrolling, editing and copying, without drawing |
+| `packages/tailwind` | Turns Tailwind CSS classes, such as `flex items-center gap-2 bg-primary/90 hover:bg-primary`, into a typed `style.Style`, by the state, the window and the theme of the moment |
 | `packages/termview` | The model of a terminal view |
 | `packages/textview` | What a text view knows besides drawing: a document's texts with their marks, the selection across them, and what an update leaves as it was |
 | `packages/theme` | Design tokens with a light and a dark value, themes in shadcn's format, Tailwind's scales, and the ready-made look of the base controls |

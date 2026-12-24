@@ -7,19 +7,37 @@ const REPORT: str = r#"{"route":"query-v2","choices":[
 {"name":"app.kept from last time","refusal":"","observation":null,"cached":true},
 {"name":"app.fails \"loudly\"","refusal":"","observation":{"stop":"Failed","detail":"assert failed at main_tests.blood:5: 1 < 2 & more\nbacktrace:\n  #0 x\n","stdout":"seen\n","stderr":""},"cached":false},
 {"name":"app.does not compile","refusal":"[check] rejected type_mismatch","observation":null,"cached":false},
-{"name":"app.never ran","refusal":"","observation":null,"cached":false}],"passed":2,"ok":false}"#
+{"name":"app.never ran","refusal":"","observation":null,"cached":false}],"refusals":[{"name":"app.does not compile","why":"[check] rejected type_mismatch"},{"name":"notes","why":"unknown test target"}],"passed":2,"ok":false}"#
 
 test "Blood's report becomes one outcome per test" {
-    let cases = read_cases(REPORT)?
+    let cases = read_report(REPORT)?.cases
     assert cases.map({ c => c.outcome }) == [.Passed, .Passed, .Failed, .Refused, .Skipped]
     assert cases[2].name == "app.fails \"loudly\""
     assert cases[2].why == "assert failed at main_tests.blood:5: 1 < 2 & more\nbacktrace:\n  #0 x\nstandard output:\nseen"
     assert cases[3].why == "[check] rejected type_mismatch"
-    assert (try read_cases("error: no such package")) is .Err(_)
+    assert (try read_report("error: no such package")) is .Err(_)
+}
+
+test "code that no test can run is not kept back" {
+    let r = read_report(r#"{"choices":[{"name":"app.a","observation":{"stop":"Complete"}}],"refusals":[{"name":"app.wrong","why":"incomplete reach: [check] rejected x\n"}]}"#)?
+    assert r == Report { cases: [Case { name: "app.a", outcome: .Passed }, Case { name: "app.wrong", outcome: .Broken, why: "[check] rejected x" }] }
+    let (code, out) = reported(r.cases, TestOptions {})
+    assert code == 1
+    assert out == "✗ app.wrong (does not compile)\n  [check] rejected x\nerror 1 test passed, but the app has code that does not compile (1.2s)\n"
+    assert junit("App", r.cases, 5).contains("name=\"app.wrong\">\n      <error message=\"[check] rejected x\">")
+}
+
+test "a run that could not start is no run without tests" {
+    assert read_report(r#"{"choices":[],"refusals":[{"name":"request","why":"[load] rejected syntax_error: x\n --> a.blood:1\n"}]}"#)?.trouble
+        == "[load] rejected syntax_error: x\n --> a.blood:1"
+    assert read_report(r#"{"ok":false,"error":"bad_operand","message":"test: --failed cannot combine with targets"}"#)?.trouble == "test: --failed cannot combine with targets"
+    // Nothing matched, and nothing failed last time.
+    assert read_report(r#"{"choices":[],"refusals":[{"name":"zoom","why":"no matching tests"}]}"#)? == Report {}
+    assert read_report(r#"{"schema_version":1,"ok":true,"failed":0,"refused":0,"message":"no failed tests in the last saved run (passed=1)"}"#)? == Report {}
 }
 
 test "a JUnit report says how each test ended" {
-    let xml = junit("My App", read_cases(REPORT)?, 2034)
+    let xml = junit("My App", read_report(REPORT)?.cases, 2034)
     assert xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"5\" failures=\"1\" errors=\"1\" skipped=\"1\" time=\"2.034\">\n")
     assert xml.contains("  <testsuite name=\"My App\" tests=\"5\"")
     assert xml.contains("<testcase classname=\"My App\" name=\"app.counts\"/>")
@@ -62,8 +80,22 @@ test "the options become Blood's" {
         write_text("/repo/workspace.blood", "Workspace { members: [\"apps/*\"] }")?
         write_text("/repo/apps/one/package.blood", "Package { name: \"one\" }")?
         write_text("/two/package.blood", "Package { name: \"two\" }")?
+        write_text("/two/main.blood", "// A comment\nnamespace two // the app\n\nfn f() {}\n")?
+        write_text("/two/parts/list.blood", "namespace two.parts\nfn f() {}\n")?
+        write_text("/two/tools/make.blood", "namespace tools; fn g() {}\nnamespace two_more\n\ntest \"x\" {}\n")?
+        write_text("/two/notes.blood", "/// Nothing here.\nnamespace two_notes\n// Nor here.\n")?
+        write_text("/two/build/old.blood", "namespace old\n")?
+        write_text("/two/trees/a/main.blood", "namespace other\n")?
+        write_text("/two/trees/a/.git", "gitdir: x")?
         let one = find_project("/repo/apps/one")?
         assert test_arguments(one, TestOptions { filter: ["a", "b"], bail: true }, ["--asan"]) == ["--json", "test", "apps/one", "-k", "a", "-k", "b", "--fail-fast", "--asan"]
-        assert test_arguments(find_project("/two")?, TestOptions { only_failed: true, release: true, list: true }, []) == ["--json", "test", "--failed", "--release", "--list"]
+        assert test_arguments(find_project("/two")?, TestOptions { release: true, list: true }, [])
+            == ["--json", "test", "tools", "two", "two_more", "--release", "--list"]
+        // Blood remembers the last run itself.
+        assert test_arguments(find_project("/two")?, TestOptions { only_failed: true }, []) == ["--json", "test", "--failed"]
+        assert test_arguments(one, TestOptions { only_failed: true }, []) == ["--json", "test", "--failed"]
+        // Tests without a namespace are found by naming nothing.
+        write_text("/two/plain.blood", "fn h() {}\n")?
+        assert test_arguments(find_project("/two")?, TestOptions {}, []) == ["--json", "test"]
     }
 }

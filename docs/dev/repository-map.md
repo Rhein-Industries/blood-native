@@ -41,12 +41,12 @@
 
 | Script | What it does |
 |---|---|
-| `scripts/check.sh` | Everything: types, lint, docs, tests, real widgets |
+| `scripts/check.sh` | Everything, or the parts you name: docs, types, lint, tests, real widgets, screen readers, the hosts, phones and browsers |
 | `scripts/check-gnustep.sh` | The checks of the AppKit host on Linux, with GNUstep in place of AppKit |
 | `scripts/first-mac.sh` | The first run of the AppKit host on a Mac, with a list of what to look at |
 | `scripts/test.py` | All tests, in parts that need less memory |
 | `scripts/docs.py` | Writes the samples of the docs into `docs/samples/`, checks links, and fills in the table below |
-| `scripts/gallery.py` | Writes `examples/gallery/main.blood` from the pages next to it |
+| `scripts/gallery.py` | Writes `examples/gallery/main.blood` from the pages next to it; `--check` compares |
 | `scripts/icons.py` | Writes the icons from Lucide's SVG files |
 | `scripts/style-with.py` | Writes `packages/style/with.blood` from the fields of the style structs |
 
@@ -63,8 +63,8 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/bundler` | Turns a built program into something people can install, on macOS, Linux and Windows |
 | `packages/charts` | The charts of `plot` in an app: the theme's colors, what a chart keeps from one update to the next, moves to new data, charts from plain lists, and the words for a screen reader |
 | `packages/choices` | Choosing from options with the keyboard, the pointer or a query |
-| `packages/code` | What a code editor needs besides `editing` and `codeedit`: rows with wrapping and folds, and colors for every language, all without a window |
 | `packages/codeedit` | A code editor as a model on top of `editing`: finding and replacing, marks that follow the text, a history of selections, hovers, and a log of the changes for whatever keeps up with the text; what it shows, as numbers and pieces of text: wrapped and folded rows, colors, a gutter, scrolling; and what pops up in it: completion, snippets, signatures and hover cards |
+| `packages/controls` | What the models of all controls share |
 | `packages/css` | Reads CSS values (colors, lengths, gradients, shadows, transforms, fonts, transitions) and applies `property: value` lists to a typed `style.Style` |
 | `packages/dates` | Calendars, date and time pickers, segment fields, and dates written in 19 languages |
 | `packages/diffview` | The model of a diff viewer |
@@ -82,7 +82,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/markup` | Rich text to display |
 | `packages/menus` | Menus, context menus, menu bars and trays as plain data and state machines |
 | `packages/numbers` | Models of number fields, sliders, one-time codes, page lists, progress and avatars |
-| `packages/panes` | Resizable panel groups, side panels sized by their edge, split views, and dock areas whose tabs the user drags to where they are wanted |
+| `packages/panes` | Resizable panel groups, side panels sized by their edge, and split views |
 | `packages/pickers` | Models of color, emoji and file pickers |
 | `packages/placement` | Where popups go, how they stack and what closes them |
 | `packages/plot` | Charts drawn into `draw.Drawing`: scales, axes, lines, areas, bars, rules, dots, cells, pies, radars, sankeys, treemaps, legends, and the row under the pointer |

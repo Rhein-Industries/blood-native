@@ -67,7 +67,7 @@ mkdir "$out/copy"
 (cd "$repo" && git ls-files -z --cached --others --exclude-standard | xargs -0 cp --parents -t "$out/copy" --)
 cp -r "$here/pages" "$out/copy"
 cp "$here"/{bridge.c,link.h} "$out/copy/desktop/host/"
-sed -i 's/"checks"\]/"checks", "pages"]/' "$out/copy/workspace.blood"
+sed -i 's/^\( *\)members: \[/\1members: ["pages", /' "$out/copy/workspace.blood"
 sed -i '/^ *linux: Link {/,/^        }/c\        linux: Link { c_sources: ["host/bridge.c"], c_flags: ["-std=gnu17"] }' "$out/copy/desktop/package.blood"
 # GTK's loop is not there, and Blood takes no file from outside of a package for another system.
 sed -i 's/^#ifdef __linux__/#if 0/; s|^#include "../desktop/host/native_host.h"|#include <stdint.h>|' "$out/copy/checks/loop.c"

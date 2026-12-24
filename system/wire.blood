@@ -46,6 +46,10 @@ priv const ASK_PERFORM: u8 = 39
 priv const ASK_AUTOSTART: u8 = 40
 priv const ASK_COPY_DATA: u8 = 41
 priv const ASK_PASTE_DATA: u8 = 42
+priv const ASK_PUSH: u8 = 43
+priv const ASK_PUSH_DONE: u8 = 44
+priv const ASK_IN_FRONT: u8 = 45
+priv const ASK_WITHDRAW_THREAD: u8 = 46
 
 priv const EVENT_DONE: u8 = 1
 priv const EVENT_FAILED: u8 = 2
@@ -73,6 +77,9 @@ priv const EVENT_SHARE_ENDED: u8 = 23
 priv const EVENT_SHARED: u8 = 24
 priv const EVENT_PICTURES: u8 = 25
 priv const EVENT_DATA: u8 = 26
+priv const EVENT_PUSH_READY: u8 = 27
+priv const EVENT_PUSHED: u8 = 28
+priv const EVENT_STARTED_BY: u8 = 29
 priv const EVENT_WINDOW: u8 = 30
 priv const EVENT_DISPLAYS: u8 = 31
 
@@ -216,6 +223,7 @@ priv fn encode_ask(a: Ask) -> Vec<u8> {
             o.flag(alert.input.is_some())
             if alert.input is .Some(field) { o.text(field.text); o.text(field.hint); o.flag(field.secret); o.flag(field.required) }
             o.u32(place(alert.destructive, alert.buttons))
+            o.flag(alert.sheet); o.maybe_rect(alert.at)
             finish(move o)
         }
         .Clipboard { tag, request } => encode_clipboard(tag, request)
@@ -235,17 +243,30 @@ priv fn encode_ask(a: Ask) -> Vec<u8> {
         }
         .PasteData { tag, kind } => { let o = begin(ASK_PASTE_DATA, tag); o.text(kind); finish(move o) }
         .Perform { tag, role } => { let o = begin(ASK_PERFORM, tag); o.text(role.name()); finish(move o) }
-        .Notify { note, buttons, picture } => {
+        .Notify { note, buttons, picture, at } => {
             let o = begin(ASK_NOTIFY, note.id)
             o.text(note.title); o.text(note.body); o.flag(note.is_silent)
             o.text(if note.is_silent { "" } else { note.sound.clone() ?? "" })
             o.u32(buttons.len().to_u32())
             for b in buttons { o.text(b.id); o.text(b.label) }
-            o.text(picture)
+            o.text(picture); o.f64(if at.is_finite() && at > 0.0 { at } else { 0.0 })
             finish(move o)
         }
         .MayNotify { tag, ask } => { let o = begin(ASK_MAY_NOTIFY, tag); o.flag(ask); finish(move o) }
         .Withdraw { tag } => finish(begin(ASK_WITHDRAW, tag))
+        .Push { tag, on } => { let o = begin(ASK_PUSH, tag); o.flag(on); finish(move o) }
+        .PushDone { tag, outcome } => {
+            let o = begin(ASK_PUSH_DONE, tag)
+            o.u8(match outcome { .NothingNew => 0, .NewData => 1, .Failed => 2 })
+            finish(move o)
+        }
+        .InFront { tag, thread, show } => {
+            let o = begin(ASK_IN_FRONT, tag)
+            o.text(thread); o.flag(show.is_some())
+            if show is .Some(s) { o.u8((if s.banner { 1u8 } else { 0 }) | (if s.list { 2u8 } else { 0 }) | (if s.sound { 4u8 } else { 0 }) | (if s.badge { 8u8 } else { 0 })) }
+            finish(move o)
+        }
+        .WithdrawThread { tag, thread } => { let o = begin(ASK_WITHDRAW_THREAD, tag); o.text(thread); finish(move o) }
         .WithdrawAll { tag } => finish(begin(ASK_WITHDRAW_ALL, tag))
         .Badge { tag, count } => {
             let o = begin(ASK_BADGE, tag)
@@ -373,6 +394,9 @@ priv fn decode_handoff(bytes: Vec<u8>) -> Option<str> {
     let (_, i) = body_of(bytes)
     i.maybe()
 }
+
+/// Whether an `Ask.Notify` is for later. The time is the last thing in it.
+priv fn is_for_later(bytes: Vec<u8>) -> bool { bytes.len() > 8 && f64.from_bits(std.bytes.load_u64_le(bytes, bytes.len() - 8)) > 0.0 }
 
 /// The kinds of an `Ask.CopyData` or `Ask.PasteData`.
 priv fn decode_kinds(bytes: Vec<u8>) -> Vec<str> {
@@ -558,6 +582,14 @@ priv fn encode_event(e: Event) -> Vec<u8> {
             if bytes is .Some(b) { o.bytes(b) }
             finish(move o)
         }
+        .PushReady { tag, token } => { let o = begin(EVENT_PUSH_READY, tag); o.text(token); finish(move o) }
+        .Pushed { tag, push, moment } => {
+            let o = begin(EVENT_PUSHED, tag)
+            o.u8(match moment { .Arrived => 0, .Pressed => 1, .Work => 2 })
+            o.text(push.id); o.text(push.thread); o.text(push.data)
+            finish(move o)
+        }
+        .StartedBy(why) => { let o = begin(EVENT_STARTED_BY, ""); o.text(why); finish(move o) }
         .Has { tag, has } => { let o = begin(EVENT_HAS, tag); o.flag(has); finish(move o) }
         .MayNotify { tag, permission } => { let o = begin(EVENT_MAY_NOTIFY, tag); o.text(permission.name()); finish(move o) }
         .Autostart { tag, on } => { let o = begin(EVENT_AUTOSTART, tag); o.flag(on); finish(move o) }
@@ -649,6 +681,12 @@ priv fn decode_event(bytes: Vec<u8>) -> Option<Event> {
             let kind = i.text()
             .Data { tag, kind, bytes: if i.flag() { .Some(i.bytes()) } else { .None } }
         }
+        EVENT_PUSH_READY => .PushReady { tag, token: i.text() }
+        EVENT_PUSHED => {
+            let moment: PushMoment = match i.u8() { 0 => .Arrived, 1 => .Pressed, _ => .Work }
+            .Pushed { tag, push: Push { id: i.text(), thread: i.text(), data: i.text() }, moment }
+        }
+        EVENT_STARTED_BY => .StartedBy(i.text())
         EVENT_HAS => .Has { tag, has: i.flag() }
         EVENT_MAY_NOTIFY => .MayNotify { tag, permission: appdata.NotificationPermission.of(i.text()) }
         EVENT_AUTOSTART => .Autostart { tag, on: i.flag() }
@@ -736,6 +774,8 @@ test "every event comes back as it was" {
         .Chosen { tag: "a", button: .Some(0) }, .Chosen { tag: "a", button: .None }, .Chosen { tag: "a", button: .Some(1), text: "Ann" }
         .Pictures { tag: "a", pictures: [] }, .Pictures { tag: "a", pictures: [Picture { path: "/a.jpg", name: "a.jpg", mime_type: "image/jpeg", width: 40, height: 30 }, Picture { path: "/b" }] }
         .Data { tag: "a", kind: "application/x-cards", bytes: .Some([0, 255, 7]) }, .Data { tag: "a", kind: "x/y", bytes: .None }, .Data { tag: "a", kind: "x/y", bytes: .Some([]) }
+        .PushReady { tag: "a", token: "00ff" }, .StartedBy("{\"x\":1}"), .Pushed { push: Push { id: "1", thread: "ann", data: "{\"aps\":{}}" }, moment: .Arrived }
+        .Pushed { push: Push { id: "1" }, moment: .Pressed }, .Pushed { tag: "work-1", push: Push {}, moment: .Work }
         .Text { tag: "a", item: .None }
         .Text { tag: "a", item: .Some(appdata.ClipboardItem { text: "x\ny" }) }
         .Text { tag: "a", item: .Some(appdata.ClipboardItem { text: "", html: .Some("<b>x</b>") }) }
@@ -852,17 +892,44 @@ test "a silent notification has no sound, and a button that is not there is none
     let note = appdata.Notification { id: "n", title: "T", is_silent: true, sound: .Some("/a.ogg") }
     let i = In { b: encode_ask(.Notify { note, buttons: [NoticeButton { id: "ok", label: "OK" }] }) }
     assert i.u8() == ASK_NOTIFY && i.text() == "n" && i.text() == "T" && i.text() == "" && i.flag() && i.text() == ""
-    assert i.u32() == 1 && i.text() == "ok" && i.text() == "OK" && i.text() == "" && i.at == i.b.len()
+    assert i.u32() == 1 && i.text() == "ok" && i.text() == "OK" && i.text() == "" && i.f64() == 0.0 && i.at == i.b.len()
     let a = In { b: encode_ask(.Alert { tag: "a", alert: Alert { title: "T", buttons: ["Yes"], cancel: .Some(3), preferred: .Some(0) } }) }
     assert a.u8() == ASK_ALERT && a.text() == "a" && a.text() == "T" && a.text() == "" && a.texts().len() == 1
-    assert a.u32() == NONE && a.u32() == 0 && !a.flag() && a.u32() == NONE && a.at == a.b.len()
+    assert a.u32() == NONE && a.u32() == 0 && !a.flag() && a.u32() == NONE && !a.flag() && !a.flag() && a.at == a.b.len()
 }
 
 test "a message box says what its field is like" {
     let alert = Alert { title: "Name?", buttons: ["Delete", "Keep"], destructive: .Some(0), input: .Some(AlertInput { text: "Ann", hint: "Name", required: true }) }
     let a = In { b: encode_ask(.Alert { tag: "a", alert }) }
     assert a.u8() == ASK_ALERT && a.text() == "a" && a.text() == "Name?" && a.text() == "" && a.texts().len() == 2 && a.u32() == NONE && a.u32() == NONE
-    assert a.flag() && a.text() == "Ann" && a.text() == "Name" && !a.flag() && a.flag() && a.u32() == 0 && a.at == a.b.len()
+    assert a.flag() && a.text() == "Ann" && a.text() == "Name" && !a.flag() && a.flag() && a.u32() == 0 && !a.flag() && !a.flag() && a.at == a.b.len()
+}
+
+test "a list of actions says what it is about" {
+    let spot = layout.Rect { x: 1.0, y: 2.0, w: 30.0, h: 40.0 }
+    let a = In { b: encode_ask(.Alert { tag: "a", alert: Alert { title: "", buttons: ["Delete"], sheet: true, at: .Some(spot) } }) }
+    let _ = a.u8()
+    for _ in 0..3 { let _ = a.text() }
+    assert a.texts().len() == 1 && a.u32() == NONE && a.u32() == NONE && !a.flag() && a.u32() == NONE
+    assert a.flag() && a.maybe_rect() is .Some(r) && r == spot && a.at == a.b.len()
+}
+
+test "a notification for later says when, in the same place whatever else it has" {
+    let note = appdata.Notification { id: "n", title: "T" }
+    assert is_for_later(encode_ask(.Notify { note: note.clone(), at: 1.8e12 }))
+    for at in [0.0f64, -5.0, std.f64.NAN, std.f64.INFINITY] { assert !is_for_later(encode_ask(.Notify { note: note.clone(), buttons: [NoticeButton { id: "a", label: "A" }], picture: "/p.png", at })) }
+}
+
+test "what servers send has its settings" {
+    let on = In { b: encode_ask(.Push { tag: "p" }) }
+    assert on.u8() == ASK_PUSH && on.text() == "p" && on.flag() && on.at == on.b.len()
+    let done = In { b: encode_ask(.PushDone { tag: "w", outcome: .Failed }) }
+    assert done.u8() == ASK_PUSH_DONE && done.text() == "w" && done.u8() == 2
+    let quiet = In { b: encode_ask(.InFront { tag: "q", thread: "ann", show: .Some(InFront { banner: false, sound: false }) }) }
+    assert quiet.u8() == ASK_IN_FRONT && quiet.text() == "q" && quiet.text() == "ann" && quiet.flag() && quiet.u8() == 10 && quiet.at == quiet.b.len()
+    let usual = In { b: encode_ask(.InFront { tag: "q" }) }
+    assert usual.u8() == ASK_IN_FRONT && usual.text() == "q" && usual.text() == "" && !usual.flag() && usual.at == usual.b.len()
+    assert (Event.Pushed { push: Push {}, moment: .Arrived }).tag() == .None && (Event.Pushed { tag: "w", push: Push {}, moment: .Work }).tag() == .Some("w")
 }
 
 test "a pick of pictures comes to whoever answers it" {

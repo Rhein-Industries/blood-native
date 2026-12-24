@@ -37,7 +37,7 @@ if [ -x "$out/host-checks" ]; then
 fi
 services=("${frameworks[@]}" -framework Carbon -framework ImageIO -framework MediaPlayer -framework ServiceManagement -framework UniformTypeIdentifiers -framework UserNotifications)
 together=()
-for f in desktop/host/appkit*.m system/host/macos*.m; do case "$f" in desktop/host/*_checks.m | desktop/host/appkit_gnustep.m) ;; *) together+=("$f") ;; esac; done
+for f in desktop/host/appkit*.m system/host/macos*.m system/host/apple*.m; do case "$f" in desktop/host/*_checks.m | desktop/host/appkit_gnustep.m) ;; *) together+=("$f") ;; esac; done
 step system-compile clang -std=gnu17 -fobjc-arc -Wall -Wextra -Werror -Wno-error=deprecated-declarations "${services[@]}" "${together[@]}" -x c desktop/host/post.c -o "$out/system-checks"
 if [ -x "$out/system-checks" ]; then
     step system-checks "$out/system-checks"

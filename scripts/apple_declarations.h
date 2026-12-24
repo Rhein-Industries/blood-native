@@ -381,6 +381,7 @@ extern NSString *const UNNotificationDefaultActionIdentifier, *const UNNotificat
 @end
 @interface UNNotificationContent : NSObject
 @property (readonly, copy) NSDictionary *userInfo;
+@property (readonly, copy) NSString *threadIdentifier;
 @end
 @interface UNMutableNotificationContent : UNNotificationContent
 @property (copy) NSString *title, *body, *categoryIdentifier;
@@ -388,10 +389,15 @@ extern NSString *const UNNotificationDefaultActionIdentifier, *const UNNotificat
 @property (copy) NSDictionary *userInfo;
 @property (copy) NSArray<UNNotificationAttachment *> *attachments;
 @end
+@interface UNNotificationTrigger : NSObject
+@end
+@interface UNTimeIntervalNotificationTrigger : UNNotificationTrigger
++ (instancetype)triggerWithTimeInterval:(NSTimeInterval)seconds repeats:(BOOL)repeats;
+@end
 @interface UNNotificationRequest : NSObject
 @property (readonly, copy) NSString *identifier;
 @property (readonly, copy) UNNotificationContent *content;
-+ (instancetype)requestWithIdentifier:(NSString *)identifier content:(UNNotificationContent *)content trigger:(id)trigger;
++ (instancetype)requestWithIdentifier:(NSString *)identifier content:(UNNotificationContent *)content trigger:(UNNotificationTrigger *)trigger;
 @end
 @interface UNNotification : NSObject
 @property (readonly, copy) UNNotificationRequest *request;
@@ -421,6 +427,9 @@ extern NSString *const UNNotificationDefaultActionIdentifier, *const UNNotificat
 - (void)removePendingNotificationRequestsWithIdentifiers:(NSArray<NSString *> *)identifiers;
 - (void)getDeliveredNotificationsWithCompletionHandler:(void (^)(NSArray<UNNotification *> *notifications))done;
 - (void)removeDeliveredNotificationsWithIdentifiers:(NSArray<NSString *> *)identifiers;
+#if TARGET_OS_IPHONE
+- (void)setBadgeCount:(NSInteger)count withCompletionHandler:(void (^)(NSError *error))done;
+#endif
 @end
 @protocol UNUserNotificationCenterDelegate <NSObject>
 @optional

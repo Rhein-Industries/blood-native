@@ -153,16 +153,6 @@ void bn_want_frame(void) {
 
 /* ---- surroundings ---- */
 
-/* "de_AT.UTF-8" is written "de-AT". */
-static void push_locale(void) {
-    const char *name = g_get_language_names()[0];
-    char *tag = g_strdup(strcmp(name, "C") == 0 || strcmp(name, "POSIX") == 0 ? "en" : name);
-    tag[strcspn(tag, ".@")] = 0;
-    g_strdelimit(tag, "_", '-');
-    bn_push((BnEvent){.kind = BN_EV_LOCALE, .text = tag});
-    g_free(tag);
-}
-
 static void push_env(void) {
     if (!bn_window) return;
     GtkSettings *s = gtk_widget_get_settings(bn_window);
@@ -174,7 +164,7 @@ static void push_env(void) {
     if (dark || (lower && strstr(lower, "dark"))) flags |= BN_ENV_DARK;
     if (!moves) flags |= BN_ENV_LESS_MOTION;
     if (lower && strstr(lower, "contrast")) flags |= BN_ENV_CONTRAST;
-    if (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL) flags |= BN_ENV_RTL;
+    if (bn_system_rtl()) flags |= BN_ENV_RTL;
     if (gtk_window_is_active(GTK_WINDOW(bn_window))) flags |= BN_ENV_ACTIVE;
     flags |= bn_window_state();
     g_free(theme);
@@ -315,8 +305,9 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     g_signal_connect(gtk_native_get_surface(GTK_NATIVE(bn_window)), "notify::scale", G_CALLBACK(on_surroundings), NULL);
     g_signal_connect(gtk_native_get_surface(GTK_NATIVE(bn_window)), "notify::state", G_CALLBACK(on_surroundings), NULL);
     g_bus_get(G_BUS_TYPE_SESSION, NULL, on_bus, NULL);
-    push_locale();
-    bn_push((BnEvent){.kind = BN_EV_FACTS, .text = "can\x1fstick"});
+    bn_push_languages();
+    bn_push((BnEvent){.kind = BN_EV_FACTS, .text = "can\x1fstick language"});
+    bn_watch_texts();
     push_env();
     return 1;
 }
@@ -327,6 +318,7 @@ void bn_close(void) {
     g_signal_handlers_disconnect_by_func(s, on_surroundings, NULL);
     g_signal_handlers_disconnect_by_func(s, on_fonts, NULL);
     g_signal_handlers_disconnect_by_func(bn_window, on_surroundings, NULL);
+    bn_forget_texts();
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(bn_window));
     if (surface) g_signal_handlers_disconnect_by_func(surface, on_surroundings, NULL);
     if (portal) g_dbus_connection_signal_unsubscribe(bus, portal);
@@ -623,6 +615,7 @@ static void apply(BnIn *in, uint8_t op) {
     }
     case BN_OP_WINDOW: { uint8_t flags = bn_u8(in); float w = bn_f32(in), h = bn_f32(in); if (in->bad) break; bn_window_options(flags, w, h); push_env(); break; }
     case BN_OP_FONT: { char *path = bn_dup(bn_str(in)); if (!in->bad && bn_add_font(path)) fonts_changed(); g_free(path); break; }
+    case BN_OP_LANGUAGE: { uint8_t rtl = bn_u8(in); char *tag = bn_dup(bn_str(in)); if (!in->bad && bn_set_language(tag, rtl)) fonts_changed(); g_free(tag); break; }
     default: break; /* from a later version of the core */
     }
 }

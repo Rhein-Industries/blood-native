@@ -159,7 +159,9 @@ static void change(void) {
     case 16: tell(BN_OP_ACCESS); u64(id); access_of(); break;
     case 17: tell(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
-        switch (roll(9)) {
+        switch (roll(10)) {
+        /* Each measures every text anew. */
+        case 9: if (one_in(9)) { static const char *const tags[] = {"", "ja", "zh-Hant-HK", "fa", "x", "\xff-"}; uint32_t n = roll(6); tell(BN_OP_LANGUAGE); u8(n == 3); str(tags[n]); } break;
         case 7: tell(BN_OP_CARRY); u64(id); { uint32_t n = roll(3); u16((uint16_t)n); while (n--) str("/tmp/x"); str(words()); } break;
         case 8: if (one_in(9)) { tell(BN_OP_WINDOW); u8((uint8_t)roll(9)); f32((float)roll(400)); f32((float)roll(400)); } break;
         case 0: tell(BN_OP_FOCUS); u64(id); break;

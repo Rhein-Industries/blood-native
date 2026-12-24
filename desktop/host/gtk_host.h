@@ -101,6 +101,18 @@ gboolean bn_is_new(BnView *v);
 void bn_root_resized(int w, int h);
 void bn_scroll_to(BnView *v, double x, double y, gboolean smooth);
 
+/* gtk_language.c */
+/* Tells what the user reads, and whose dates and numbers they want. */
+void bn_push_languages(void);
+gboolean bn_system_rtl(void); /* the system's language is written from the right; GTK's direction is that of the app's */
+PangoLanguage *bn_language_of(const char *tag);
+PangoLanguage *bn_language(void); /* the app's, for the forms of letters */
+/* Whether that changes anything. An empty tag is for the system's. */
+gboolean bn_set_language(const char *tag, gboolean rtl);
+/* Sends the texts in the file that BLOOD_NATIVE_TEXTS names, now and whenever they change. */
+void bn_watch_texts(void);
+void bn_forget_texts(void);
+
 /* gtk_input.c */
 void bn_view_wants(BnView *v, uint32_t wants);
 /* `v` is about to go: nothing that GTK has still under way reaches it from here on. */

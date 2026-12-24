@@ -21,6 +21,7 @@ PangoContext *bn_pango(void) {
         GtkWidget *source = g_object_ref_sink(gtk_label_new(NULL));
         pango = gtk_widget_create_pango_context(source);
         pango_context_set_round_glyph_positions(pango, FALSE);
+        pango_context_set_language(pango, bn_language());
         g_object_unref(source);
     }
     return pango;
@@ -255,6 +256,7 @@ static PangoContext *one_way(uint8_t runs) {
         GtkWidget *source = g_object_ref_sink(gtk_label_new(NULL));
         PangoContext *cx = gtk_widget_create_pango_context(source);
         pango_context_set_round_glyph_positions(cx, FALSE);
+        pango_context_set_language(cx, bn_language());
         pango_context_set_base_dir(cx, runs == 2 ? PANGO_DIRECTION_RTL : PANGO_DIRECTION_LTR);
         g_object_unref(source);
         pango_ways[runs - 1] = cx;

@@ -113,6 +113,12 @@ typedef enum { BN_BY_LETTER, BN_BY_WORD, BN_BY_LINE_END, BN_BY_LINE, BN_BY_PARAG
     BnAccess access;    /* its strings are not kept: see the three below */
     NSString *access_label, *access_hint, *access_value, *access_more, *access_id;
     uint8_t told;       /* which of these three `inner` has */
+    NSArray<NSArray<NSString *> *> *actions; /* names and labels of what else can be done with it */
+    NSMutableArray *columns; /* of a table, for VoiceOver */
+    NSString *told_text;     /* what the app draws as a text, or nil, and what is selected in it */
+    NSRange told_selected;
+    NSUInteger told_before;  /* the characters before that part */
+    NSArray *told_lines;     /* for each a range and its box */
     BOOL hovered, active, focused;
     NSString *marked;   /* what an input method has not ended yet */
     NSRange marked_part; /* what of it is worked on */
@@ -155,6 +161,26 @@ void bn_copy(NSString *s); /* to the clipboard */
 double bn_scale(void);
 BOOL bn_is_rtl(void);    /* the system's language is written from the right */
 BOOL bn_may_move(void);  /* unless the user asked for less motion */
+
+void bn_fonts_changed(void);
+void bn_wake_appkit(void); /* any loop of AppKit's gets an event that means nothing */
+void bn_after_changes(void (^what)(void)); /* once bn_apply is through with its buffer */
+BOOL bn_is_shown(void);  /* the app has drawn for the first time; the window may be hidden all the same */
+
+/* appkit_app.m. The package `system` uses the first five. */
+extern double bn_logout_seconds; /* how long a logout waits for the app */
+extern id<NSApplicationDelegate> bn_companion; /* what AppKit asks an app and this host does not answer goes to it */
+enum { BN_MODE_NORMAL, BN_MODE_ZOOMED, BN_MODE_FULL };
+void bn_set_mode(uint8_t mode);
+void bn_show_window(BOOL on); /* to the front, or away while the app runs on */
+void bn_set_menu_bar(NSMenu *bar, NSMenu *window); /* `window` lists the windows. With nil the standard menus */
+void bn_app_begin(NSString *name); /* before the first window */
+void bn_app_end(void);             /* the window closes */
+void bn_tell_surroundings(void);   /* all there is to know, to an app that just opened its window */
+void bn_tell_look(void);           /* the system's colors are others */
+void bn_window_turns(BOOL now);    /* it begins to fill the screen or to leave it, or is done with that */
+void bn_leave_loops(void);         /* the app wants to end */
+BOOL bn_app_command(uint8_t op, BnIn *in); /* NO for an operation that is not about the app */
 
 /* appkit_view.m */
 void bn_view_set_look(BNView *v, BnLook look);
@@ -277,11 +303,16 @@ void bn_canvas_paint(CGContextRef c, BnIn *in, NSColor *ink, BOOL up);
 CGImageRef bn_load_image(NSString *uri) CF_RETURNS_NOT_RETAINED; /* a file or a data: address */
 void bn_forget_images(void);          /* those that nothing shows */
 
+/* appkit_table.m */
+int bn_table_allows(BNView *v, SEL s); /* whether that is asked of it, or -1 if it is not about tables */
+
 /* appkit_access.m */
 void bn_view_set_access(BNView *v, BnAccess a);
 void bn_view_flush_access(BNView *v); /* onto a new `inner` */
 void bn_text_changed(BNView *v);      /* a status or an alert around it is read out ... */
+BOOL bn_act(BNView *v, NSString *name); /* has the app do one of its own actions, if there is this one */
 BOOL bn_ask_for_more(BNView *v, BOOL more); /* an assistive tool does, of a number */
 void bn_read_out(uint64_t since);     /* ... by this; one born later than `since` is not news */
+void bn_reader_goes_to(BNView *v);    /* VoiceOver goes on from there */
 
 #endif

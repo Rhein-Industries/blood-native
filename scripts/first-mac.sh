@@ -25,7 +25,7 @@ step() {
 head -3 "$out/system.txt"
 for tool in clang xcrun blood; do command -v $tool >/dev/null || { echo "$tool is missing" >&2; exit 2; }; done
 
-frameworks=(-framework AppKit -framework QuartzCore -framework CoreImage -framework CoreText -framework CoreGraphics)
+frameworks=(-framework AppKit -framework QuartzCore -framework CoreImage -framework CoreText -framework CoreGraphics -framework Network)
 sources=()
 for f in desktop/host/appkit*.m; do [ "$f" = desktop/host/appkit_gnustep.m ] || sources+=("$f"); done
 

@@ -1125,8 +1125,8 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
 
 - (BOOL)windowShouldClose:(id)sender {
     (void)sender;
-    bn_push((BnEvent){.kind = BN_EV_CLOSE});
-    return NO; /* the app closes the window with bn_close */
+    bn_push((BnEvent){.kind = BN_EV_CLOSE, .code = BN_CLOSE_WINDOW});
+    return NO; /* the app closes the window with bn_close, or hides it */
 }
 /* What is held down now was not pressed here. */
 - (void)windowDidBecomeKey:(NSNotification *)n {
@@ -1145,8 +1145,14 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
 }
 /* A view may get its new size without a word. */
 - (void)windowDidResize:(NSNotification *)n { (void)n; bn_sized(); }
-- (void)windowDidEnterFullScreen:(NSNotification *)n { (void)n; bn_push_env(); }
-- (void)windowDidExitFullScreen:(NSNotification *)n { (void)n; bn_push_env(); }
+- (void)windowWillEnterFullScreen:(NSNotification *)n { (void)n; bn_window_turns(YES); }
+- (void)windowWillExitFullScreen:(NSNotification *)n { (void)n; bn_window_turns(YES); }
+- (void)windowDidEnterFullScreen:(NSNotification *)n { (void)n; bn_window_turns(NO); bn_push_env(); }
+- (void)windowDidExitFullScreen:(NSNotification *)n { (void)n; bn_window_turns(NO); bn_push_env(); }
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)w { (void)w; bn_window_turns(NO); }
+- (void)windowDidFailToExitFullScreen:(NSWindow *)w { (void)w; bn_window_turns(NO); }
+- (void)windowDidMiniaturize:(NSNotification *)n { (void)n; bn_push_env(); }
+- (void)windowDidDeminiaturize:(NSNotification *)n { (void)n; bn_push_env(); }
 /* Whether it fills the screen, which a new size alone does not say. */
 - (void)windowDidMove:(NSNotification *)n { (void)n; bn_push_env(); }
 @end

@@ -1,0 +1,151 @@
+/// Raw HTML in Markdown as CommonMark finds it: tags, comments, declarations in text, and the lines
+/// that start and end a block of HTML.
+namespace markup
+
+/// The end of the HTML construct that starts with the `<` at `at` of `s` and ends before `end`: a
+/// tag, a comment, an instruction (`<? .. ?>`), a declaration (`<!X .. >`) or CDATA.
+fn html_end(s: str, at: u64, end: u64) -> Option<u64> {
+    if at + 1 >= end { return .None }
+    let b = s.byte(at + 1)
+    if b == '?' { return after_text(s, at + 2, end, "?>") }
+    if b != '!' { return tag_end(s, at, end) }
+    if std.text.matches_at(s, at, "<!--") {
+        if std.text.matches_at(s, at, "<!-->") { return .Some(at + 5) }
+        if std.text.matches_at(s, at, "<!--->") { return .Some(at + 6) }
+        return after_text(s, at + 4, end, "-->")
+    }
+    if std.text.matches_at(s, at, "<![CDATA[") { return after_text(s, at + 9, end, "]]>") }
+    if at + 2 < end && is_ascii_letter(s.byte(at + 2)) { return after_text(s, at + 3, end, ">") }
+    .None
+}
+
+/// Where the first `text` from `from` on, before `end`, ends.
+priv fn after_text(s: str, from: u64, end: u64, text: str) -> Option<u64> {
+    if from > end { return .None }
+    if std.text.find_sub_in(s, from, end, text) is .Some(at) { .Some(at + text.len()) } else { .None }
+}
+
+/// The end of the opening or closing tag that starts with the `<` at `at` and ends before `end`.
+fn tag_end(s: str, at: u64, end: u64) -> Option<u64> {
+    let closing = at + 1 < end && s.byte(at + 1) == '/'
+    let i = if closing { at + 2 } else { at + 1 }
+    if i >= end || !is_ascii_letter(s.byte(i)) { return .None }
+    while i < end && is_name_byte(s.byte(i)) { i += 1 }
+    if closing {
+        i = skip_space(s, i, end)
+        return if i < end && s.byte(i) == '>' { .Some(i + 1) } else { .None }
+    }
+    loop {
+        let next = skip_space(s, i, end)
+        if next >= end { return .None }
+        let b = s.byte(next)
+        if b == '>' { return .Some(next + 1) }
+        if b == '/' { return if next + 1 < end && s.byte(next + 1) == '>' { .Some(next + 2) } else { .None } }
+        // An attribute: white space, a name, perhaps a value.
+        if next == i || !(is_ascii_letter(b) || b == '_' || b == ':') { return .None }
+        i = next
+        while i < end && (is_name_byte(s.byte(i)) || s.byte(i) == '_' || s.byte(i) == ':' || s.byte(i) == '.') { i += 1 }
+        let equals = skip_space(s, i, end)
+        if equals >= end { return .None }
+        if s.byte(equals) != '=' { continue }
+        let .Some(after) = attribute_value_end(s, skip_space(s, equals + 1, end), end) else { return .None }
+        i = after
+    }
+}
+
+/// The end of the attribute's value that starts at `at`, quoted or not.
+priv fn attribute_value_end(s: str, at: u64, end: u64) -> Option<u64> {
+    if at >= end { return .None }
+    let quote = s.byte(at)
+    if quote == '"' || quote == '\'' {
+        let close = std.text.find_byte_in(s, at + 1, end, quote)
+        return if close < end { .Some(close + 1) } else { .None }
+    }
+    let i = at
+    while i < end {
+        match s.byte(i) {
+            ' ' | '\t' | '\n' | '"' | '\'' | '<' | '=' | '>' | '`' => break
+            _ => i += 1
+        }
+    }
+    if i == at { .None } else { .Some(i) }
+}
+
+/// Whether `b` may be in the name of a tag, after its first letter.
+fn is_name_byte(b: u8) -> bool { is_ascii_letter(b) || is_ascii_digit(b) || b == '-' }
+
+/// Where the spaces, tabs and line breaks from `at` on end, `end` at most.
+fn skip_space(s: str, at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n') { i += 1 }
+    i
+}
+
+/// What ends a block of HTML.
+@derive(Copy, Eq, Show)
+enum HtmlEnd {
+    /// The closing tag of an element whose content is raw text (`</script>`).
+    RawTag
+    /// `-->`
+    Comment
+    /// `?>`
+    Instruction
+    /// `>`
+    Declaration
+    /// `]]>`
+    Cdata
+    /// A blank line.
+    Blank
+}
+
+/// The block of HTML that the line `line` starts at its byte `at`, a `<`. A line that would
+/// continue a paragraph (`interrupts`) starts one only with the tag of a block's element.
+fn html_block(line: str, at: u64, interrupts: bool) -> Option<HtmlEnd> {
+    if std.text.matches_at(line, at, "<!--") { return .Some(.Comment) }
+    if std.text.matches_at(line, at, "<?") { return .Some(.Instruction) }
+    if std.text.matches_at(line, at, "<![CDATA[") { return .Some(.Cdata) }
+    if std.text.matches_at(line, at, "<!") { return if at + 2 < line.len() && is_ascii_letter(line.byte(at + 2)) { .Some(.Declaration) } else { .None } }
+    let closing = byte_is(line, at + 1, '/')
+    let start = if closing { at + 2 } else { at + 1 }
+    let end = start
+    while end < line.len() && is_name_byte(line.byte(end)) { end += 1 }
+    if end == start || !is_ascii_letter(line.byte(start)) { return .None }
+    let name = ascii_lowered(line[start..end])
+    let ended = end == line.len() || line.byte(end) == ' ' || line.byte(end) == '\t' || line.byte(end) == '>'
+    if ended && !closing && is_raw_name(name) { return .Some(.RawTag) }
+    if (ended || std.text.matches_at(line, end, "/>")) && is_block_name(name) { return .Some(.Blank) }
+    if interrupts { return .None }
+    // Any other tag, alone on its line.
+    let .Some(after) = tag_end(line, at, line.len()) else { return .None }
+    if is_blank_line(line[after..line.len()]) { .Some(.Blank) } else { .None }
+}
+
+/// Whether the block of HTML that `end` ends does so on the line `line`, from its byte `from` on.
+fn html_block_ends(line: str, from: u64, end: HtmlEnd) -> bool {
+    let text = line[from..line.len()]
+    match end {
+        .RawTag => {
+            finds_fold(line, from, "</script>") || finds_fold(line, from, "</pre>") || finds_fold(line, from, "</style>") || finds_fold(line, from, "</textarea>")
+        }
+        .Comment => text.contains("-->")
+        .Instruction => text.contains("?>")
+        .Declaration => text.contains(">")
+        .Cdata => text.contains("]]>")
+        .Blank => is_blank_line(text)
+    }
+}
+
+/// The elements whose content is raw text or keeps its blank lines.
+priv fn is_raw_name(name: str) -> bool { name == "pre" || name == "script" || name == "style" || name == "textarea" }
+
+/// The elements whose tags start a block of HTML also inside a paragraph.
+priv fn is_block_name(name: str) -> bool {
+    match name {
+        "address" | "article" | "aside" | "base" | "basefont" | "blockquote" | "body" | "caption" | "center" | "col" | "colgroup" | "dd" => true
+        "details" | "dialog" | "dir" | "div" | "dl" | "dt" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "frame" => true
+        "frameset" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "header" | "hr" | "html" | "iframe" | "legend" | "li" => true
+        "link" | "main" | "menu" | "menuitem" | "nav" | "noframes" | "ol" | "optgroup" | "option" | "p" | "param" | "search" => true
+        "section" | "summary" | "table" | "tbody" | "td" | "tfoot" | "th" | "thead" | "title" | "tr" | "track" | "ul" => true
+        _ => false
+    }
+}

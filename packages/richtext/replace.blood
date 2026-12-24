@@ -1,0 +1,226 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/model/node.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Putting a slice in the place of a part of a document.
+namespace richtext
+
+/// What a replacement comes to: `nodes` in the place of the children `from` to `to` of the node at
+/// the end of `path`. Only that node's children change, so nothing else is copied.
+priv struct Change { path: Vec<u64>, from: u64, to: u64, nodes: Vec<Node> }
+
+/// Replaces what is between two positions with `slice`, when it fits: its open sides must be as
+/// deep as the positions they join. The document is as it was when this fails.
+pub fn Node.replace(mut n: Node, schema: Schema, from: u64, to: u64, slice: Slice) fails { Error } {
+    let change = plan_replace(n, schema, from, to, slice)?
+    make_change(mut n, move change)
+}
+
+priv fn make_change(mut n: Node, move change: Change) {
+    splice_at(mut n, change.path, 0, change.from, change.to, move change.nodes)
+}
+
+priv fn splice_at(mut n: Node, path: Vec<u64>, level: u64, from: u64, to: u64, move nodes: Vec<Node>) {
+    if level == path.len() {
+        splice_fragment(mut n.content, from, to, move nodes)
+        return
+    }
+    let i = path[level]
+    let old = n.content.nodes[i].size()
+    splice_at(mut n.content.nodes[i], path, level + 1, from, to, move nodes)
+    resize_child(mut n.content, i, old)
+}
+
+priv fn plan_replace(doc: Node, schema: Schema, from: u64, to: u64, slice: Slice) -> Change fails { Error } {
+    let a = doc.resolve(from)?
+    let b = doc.resolve(to)?
+    if from > to { fail replace_error("The range ends before it starts") }
+    if slice.open_start > a.depth { fail replace_error("Inserted content deeper than insertion position") }
+    if slice.open_end > b.depth || a.depth - slice.open_start != b.depth - slice.open_end { fail replace_error("Inconsistent open depths") }
+    if !is_open_as_said(slice) { fail replace_error("The slice is open deeper than it is") }
+    // Down to the innermost node that holds the whole change.
+    let path: Vec<u64> = []
+    let depth: u64 = 0
+    while depth < a.depth - slice.open_start && a.index(depth) == b.index(depth) {
+        path.push(a.index(depth))
+        depth += 1
+    }
+    let nodes: Vec<Node> = []
+    if slice.content.size == 0 {
+        join_two(a, b, depth, schema, false, mut nodes)?
+    } else if slice.open_start == 0 && slice.open_end == 0 && a.depth == depth && b.depth == depth {
+        add_left(a, depth, false, mut nodes)
+        for child in slice.content.nodes { join_node(mut nodes, child.clone()) }
+        add_right(b, depth, false, mut nodes)
+    } else {
+        // The slice inside copies of the nodes around the position, so that it has positions too.
+        let extra = a.depth - slice.open_start
+        let around = a.node(extra).with_content(slice.content.clone())
+        let level = extra
+        while level > 0 {
+            level -= 1
+            around = a.node(level).with_content(Fragment.of([move around]))
+        }
+        if around.content.size < slice.open_end + extra { fail replace_error("The slice is open deeper than it is") }
+        let start = around.resolve(slice.open_start + extra)?
+        let end = around.resolve(around.content.size - slice.open_end - extra)?
+        if start.depth != a.depth || end.depth != b.depth { fail replace_error("The slice is open deeper than it is") }
+        join_three(a, start, end, b, depth, schema, false, mut nodes)?
+    }
+    let change = Change { path, from: a.index(depth), to: b.index_after(depth), nodes }
+    check_change(a.node(depth), schema, change)?
+    change
+}
+
+/// Fails unless the node's content is valid with the change made. What stays is taken to be valid
+/// where it is, so that a change among many children does not look at them all.
+priv fn check_change(parent: Node, schema: Schema, change: Change) fails { Error } {
+    let count = change.nodes.len()
+    let before = match_before(parent, schema, change.from)
+    let at = before
+    let marks = true
+    // Texts that meet at the sides of the change become one.
+    for i in 0..count {
+        let n: view Node = change.nodes[i]
+        marks = marks && parent.kind.allows_marks(schema, n.marks)
+        if i == 0 && change.from > 0 && is_same_text(parent.child(change.from - 1), n) { continue }
+        at = match at { .Some(m) => m.match_type(schema, n.kind), .None => .None }
+    }
+    let rest = change.to
+    if rest < parent.len() {
+        let n = parent.child(rest)
+        let joins = if count > 0 { is_same_text(change.nodes[count - 1], n) } else { change.from > 0 && is_same_text(parent.child(change.from - 1), n) }
+        if joins { rest += 1 }
+    }
+    if marks && at is .Some(m) && goes_on(parent, schema, m, before, change.from, rest) { return }
+    let changed = parent.content.clone()
+    splice_fragment(mut changed, change.from, change.to, change.nodes.clone())
+    fail content_error(parent.kind, schema, changed)
+}
+
+priv fn is_same_text(a: Node, b: Node) -> bool { a.is_text() && a.same_markup(b) }
+
+/// The match after the children before `index`, which are valid.
+priv fn match_before(parent: Node, schema: Schema, index: u64) -> Option<ContentMatch> {
+    let at = parent.kind.content_match()
+    for i in 0..index {
+        if is_settled(at, schema) { break }
+        at = at.match_type(schema, parent.content.nodes[i].kind)?
+    }
+    .Some(at)
+}
+
+/// Whether the children from `to` on, which are valid where they are, are so after `m`: there the
+/// match got from `before`, that of the child `from`, to before.
+priv fn goes_on(parent: Node, schema: Schema, m: ContentMatch, before: Option<ContentMatch>, from: u64, to: u64) -> bool {
+    let content: view Fragment = parent.content
+    if before is .Some(b) && b.match_fragment(schema, content, from, to) is .Some(old) && old == m { return true }
+    let .Some(end) = m.match_fragment(schema, content, to, content.len()) else { return false }
+    end.valid_end(schema)
+}
+
+/// Puts `middle` in the place of the children `from` to `to`, joining texts at both sides.
+priv fn splice_fragment(mut f: Fragment, from: u64, to: u64, move middle: Vec<Node>) {
+    let first = from
+    let last = to
+    let nodes: Vec<Node> = []
+    if first > 0 && f.nodes[first - 1].is_text() {
+        first -= 1
+        nodes.push(f.nodes[first].clone())
+    }
+    for n in move middle { join_node(mut nodes, move n) }
+    if last < f.nodes.len() && f.nodes[last].is_text() {
+        join_node(mut nodes, f.nodes[last].clone())
+        last += 1
+    }
+    if last - first == 1 && nodes.len() == 1 {
+        for n in move nodes {
+            let old = f.nodes[first].size()
+            f.nodes[first] = move n
+            resize_child(mut f, first, old)
+        }
+        return
+    }
+    // Those after it, last one first.
+    let after: Vec<Node> = []
+    while f.nodes.len() > last && f.nodes.try_pop() is .Some(n) { after.push(move n) }
+    f.nodes.truncate(first)
+    f.nodes.append_move(move nodes)
+    while after.try_pop() is .Some(n) { f.nodes.push(move n) }
+    measure_from(mut f, first)
+}
+
+priv fn check_join(main: Node, sub: Node, schema: Schema) fails { Error } {
+    if !sub.kind.compatible_content(schema, main.kind) {
+        fail replace_error("Cannot join ${sub.name(schema)} onto ${main.name(schema)}")
+    }
+}
+
+/// `n` with other content, which must be valid.
+priv fn close_node(n: Node, schema: Schema, move content: Vec<Node>) -> Node fails { Error } {
+    let inner = fragment_of_joined(move content)
+    n.kind.check_content(schema, inner)?
+    n.with_content(move inner)
+}
+
+/// Adds what is left of `p` in the node at `depth`: the children before the one it is in, when they
+/// are wanted, and the part of a text it is in.
+priv fn add_left(p: ResolvedPos, depth: u64, whole: bool, mut out: Vec<Node>) {
+    if whole {
+        for i in 0..p.index(depth) { join_node(mut out, p.node(depth).child(i).to_owned()) }
+    }
+    if p.depth == depth && p.text_offset() > 0 && p.node_before() is .Some(n) { join_node(mut out, n.clone()) }
+}
+
+/// Adds what is right of `p` in the node at `depth`, as `add_left` does.
+priv fn add_right(p: ResolvedPos, depth: u64, whole: bool, mut out: Vec<Node>) {
+    if p.depth == depth && p.text_offset() > 0 && p.node_after() is .Some(n) { join_node(mut out, n.clone()) }
+    if whole {
+        for i in p.index_after(depth)..p.node(depth).len() { join_node(mut out, p.node(depth).child(i).to_owned()) }
+    }
+}
+
+/// Adds what is between two positions of the same node at `depth`.
+priv fn add_between(a: ResolvedPos, b: ResolvedPos, depth: u64, mut out: Vec<Node>) {
+    if a.depth == depth && a.text_offset() > 0 && a.node_after() is .Some(n) { join_node(mut out, n.clone()) }
+    for i in a.index_after(depth)..b.index(depth) { join_node(mut out, b.node(depth).child(i).to_owned()) }
+    if b.depth == depth && b.text_offset() > 0 && b.node_before() is .Some(n) { join_node(mut out, n.clone()) }
+}
+
+/// Adds the content of the node at `depth` with what is between the two positions taken out.
+/// Without `whole` the children wholly outside them are left out.
+priv fn join_two(a: ResolvedPos, b: ResolvedPos, depth: u64, schema: Schema, whole: bool, mut out: Vec<Node>) fails { Error } {
+    add_left(a, depth, whole, mut out)
+    if a.depth > depth {
+        check_join(a.node(depth + 1), b.node(depth + 1), schema)?
+        let inner: Vec<Node> = []
+        join_two(a, b, depth + 1, schema, true, mut inner)?
+        join_node(mut out, close_node(a.node(depth + 1), schema, move inner)?)
+    }
+    add_right(b, depth, whole, mut out)
+}
+
+/// As `join_two`, with what is between `start` and `end`, positions in the slice, in between.
+priv fn join_three(a: ResolvedPos, start: ResolvedPos, end: ResolvedPos, b: ResolvedPos, depth: u64, schema: Schema, whole: bool, mut out: Vec<Node>) fails { Error } {
+    let open_start = a.depth > depth
+    let open_end = b.depth > depth
+    if open_start { check_join(a.node(depth + 1), start.node(depth + 1), schema)? }
+    if open_end { check_join(end.node(depth + 1), b.node(depth + 1), schema)? }
+    add_left(a, depth, whole, mut out)
+    if open_start && open_end && start.index(depth) == end.index(depth) {
+        check_join(a.node(depth + 1), end.node(depth + 1), schema)?
+        let inner: Vec<Node> = []
+        join_three(a, start, end, b, depth + 1, schema, true, mut inner)?
+        join_node(mut out, close_node(a.node(depth + 1), schema, move inner)?)
+    } else {
+        if open_start {
+            let inner: Vec<Node> = []
+            join_two(a, start, depth + 1, schema, true, mut inner)?
+            join_node(mut out, close_node(a.node(depth + 1), schema, move inner)?)
+        }
+        add_between(start, end, depth, mut out)
+        if open_end {
+            let inner: Vec<Node> = []
+            join_two(end, b, depth + 1, schema, true, mut inner)?
+            join_node(mut out, close_node(end.node(depth + 1), schema, move inner)?)
+        }
+    }
+    add_right(b, depth, whole, mut out)
+}

@@ -1,0 +1,242 @@
+// Ported from nsh crates/nsh-updater/src/lib.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// The SHA-256 of nothing, where a test only needs a hash.
+priv const SOME_HASH: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// A release for linux-x86_64 at `url`.
+priv fn test_manifest(version: str, url: str) -> Manifest {
+    let manifest = Manifest { id: "com.example.app", version: version.clone(), notes: .None, localized_notes: std.Map.new(), rollout: .None }
+    manifest.platforms.insert("linux-x86_64", Asset { url: url.clone(), sha256: .Some(SOME_HASH), size: .Some(2), deltas: [] })
+    manifest
+}
+
+/// What `feed` makes of `manifest`, signed with the test key, on linux-x86_64.
+priv fn offered(feed: Feed, manifest: Manifest) -> Option<Available> fails { Error } {
+    let text = std.json.encode(manifest)
+    feed.check(text, .Some(signature_of(text)), "linux-x86_64", .Everyone)?
+}
+
+priv fn signature_of(text: str) -> Vec<u8> { bytes_of(sign(test_key(), text)) }
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(text)
+    out
+}
+
+/// The feed of an app at `version` with its own host and the test key.
+priv fn feed_of_version(version: str) -> Feed fails { Error } {
+    let config = Config { version: version.clone(), ..signed_config() }
+    config.feed()?
+}
+
+test "only a newer version for this platform is offered" {
+    let feed = test_config().feed()?
+    let cases: Vec<(str, str, bool)> = [
+        ("1.2.0", "linux-x86_64", false),
+        ("1.1.9", "linux-x86_64", false),
+        ("1.3.0", "macos-aarch64", false),
+        ("1.3.0", "", false),
+        ("1.10.0", "linux-x86_64", true),
+        ("2.0.0-beta.1", "linux-x86_64", true),
+        ("1.2.0-beta.1", "linux-x86_64", false),
+    ]
+    for (version, platform, newer) in cases {
+        let text = std.json.encode(test_manifest(version, "app.tar.gz"))
+        let found = feed.check(text, .None, platform, .Everyone)?
+        assert found is .Some(_) == newer
+        if found is .Some(update) {
+            assert update.version == version && update.sha256 == .Some(SOME_HASH) && update.size == .Some(2)
+            assert update.url == "https://github.com/owner/repo/releases/latest/download/app.tar.gz"
+        }
+    }
+}
+
+test "build metadata does not make a version newer" {
+    let cases: Vec<(str, str, bool)> = [
+        ("1.2.0", "1.2.0+20241231", false),
+        ("1.2.0+b2", "1.2.0+b10", false),
+        ("1.2.0+build.1", "1.2.0", false),
+        ("1.2.0-rc.1+a", "1.2.0+a", true),
+        ("1.2.0+a", "1.2.1+a", true),
+    ]
+    for (running, version, newer) in cases {
+        assert offered(feed_of_version(running)?, test_manifest(version, "a.tar.gz"))? is .Some(_) == newer
+    }
+}
+
+test "a manifest is refused unless this key signed exactly these bytes" {
+    let feed = feed_of_version("1.2.0")?
+    let text = std.json.encode(test_manifest("2.0.0", "a.tar.gz"))
+    assert feed.check(text, .Some(signature_of(text)), "linux-x86_64", .Everyone)? is .Some(_)
+    // Unsigned, changed, cut short, or signed by another key.
+    assert (try feed.check(text, .None, "linux-x86_64", .Everyone)) is .Err(.Manifest { .. })
+    let changed = std.json.encode(test_manifest("3.0.0", "a.tar.gz"))
+    assert (try feed.check(changed, .Some(signature_of(text)), "linux-x86_64", .Everyone)) is .Err(.Manifest { .. })
+    assert (try feed.check(text[..text.len() - 1], .Some(signature_of(text)), "linux-x86_64", .Everyone)) is .Err(.Manifest { .. })
+    assert (try feed.check(text, .Some(bytes_of(sign(other_key(), text))), "linux-x86_64", .Everyone)) is .Err(.Manifest { .. })
+    assert (try feed.check(text, .Some([]), "linux-x86_64", .Everyone)) is .Err(.Manifest { .. })
+    // Even where it offers nothing, so that a forged "nothing new" is noticed.
+    let same = std.json.encode(test_manifest("1.2.0", "a.tar.gz"))
+    assert (try feed.check(same, .None, "linux-x86_64", .Everyone)) is .Err(.Manifest { .. })
+}
+
+test "with a key, github's manifests must be signed too" {
+    let feed = (Config { public_key: test_public(), ..test_config() }).feed()?
+    let text = std.json.encode(test_manifest("2.0.0", "a.tar.gz"))
+    assert (try feed.check(text, .None, "linux-x86_64", .Everyone)) is .Err(_)
+    assert feed.check(text, .Some(signature_of(text)), "linux-x86_64", .Everyone)? is .Some(_)
+}
+
+test "replaying an older signed manifest never downgrades" {
+    let feed = feed_of_version("1.5.0")?
+    for version in ["1.5.0", "1.4.9", "1.5.0-rc.9", "0.0.1", "1.5.0+later"] {
+        assert offered(feed, test_manifest(version, "a.tar.gz"))? is .None
+    }
+    // Nor does leaving a channel for one that is behind.
+    let config = with_channel("beta", "https://x.dev/beta/latest.json")
+    config.version = "2.0.0-beta.3"
+    assert offered(config.feed()?, test_manifest("1.9.0", "a.tar.gz"))? is .None
+    assert offered(config.channel("beta")?, test_manifest("2.0.0-beta.4", "a.tar.gz"))? is .Some(update) && update.url == "https://x.dev/beta/a.tar.gz"
+}
+
+test "a manifest that can't be read fails" {
+    let feed = test_config().feed()?
+    let bad: Vec<str> = [
+        "",
+        "null",
+        "{}",
+        r#"{"id":"a","version":"2.0.0""#,
+        r#"{"id":"a","version":"2"}"#,
+        r#"{"id":"a","version":"99999999999999999999.0.0"}"#,
+        r#"{"id":"a","version":"2.0.0","version":"1.0.0"}"#,
+        r#"{"id":"a","version":"2.0.0","platforms":{"linux-x86_64":{"sha256":"ab"}}}"#,
+        r#"{"id":"a","version":"2.0.0","platforms":{"linux-x86_64":{"url":"a","sha256":"ab"}}}"#,
+        r#"{"id":"a","version":"2.0.0","platforms":{"linux-x86_64":{"url":"a","size":-1}}}"#,
+    ]
+    for text in bad { assert (try feed.check(text, .None, "linux-x86_64", .Everyone)) is .Err(.Manifest { .. }) }
+    // A release without a download for any platform offers nothing.
+    assert feed.check(r#"{"id":"a","version":"2.0.0"}"#, .None, "linux-x86_64", .Everyone)? is .None
+}
+
+test "a manifest of another id is taken, plain http and user info are refused" {
+    let feed = feed_of_version("1.2.0")?
+    // An app that moves to a new id: the signature ties the update to it, not the id.
+    let moved = Manifest { id: "com.other", ..test_manifest("2.0.0", "https://x.dev/a.tar.gz") }
+    assert offered(feed, moved)? is .Some(update) && update.url == "https://x.dev/a.tar.gz"
+    for url in ["http://x.dev/a.tar.gz", "//user@host/a.tar.gz", "file:///tmp/a.tar.gz", "https://x.dev\\@y.dev/a"] {
+        assert (try offered(feed, test_manifest("2.0.0", url))) is .Err(.Manifest { .. })
+    }
+}
+
+test "a plain-http feed stays on its origin" {
+    let feed = runtime_config(true).feed_at("http://10.0.0.2:8080/updates/latest.json")?
+    let kept: Vec<(str, str)> = [
+        ("app.tar.gz", "http://10.0.0.2:8080/updates/app.tar.gz"),
+        ("HTTP://10.0.0.2:8080/p/app.tar.gz", "HTTP://10.0.0.2:8080/p/app.tar.gz"),
+        ("https://cdn.example/app.tar.gz", "https://cdn.example/app.tar.gz"),
+        ("//10.0.0.2:8080/p/app.tar.gz", "http://10.0.0.2:8080/p/app.tar.gz"),
+    ]
+    for (url, want) in kept { assert offered(feed, test_manifest("2.0.0", url))? is .Some(update) && update.url == want }
+    let elsewhere: Vec<str> = [
+        "http://10.0.0.3:8080/app.tar.gz",
+        "http://10.0.0.2/app.tar.gz",
+        "http://10.0.0.2:8080@evil.dev/app.tar.gz",
+        "//evil.dev/app.tar.gz",
+        "//user@10.0.0.2:8080/app.tar.gz",
+        "//localhost:80@evil.dev/app.tar.gz",
+    ]
+    for url in elsewhere { assert (try offered(feed, test_manifest("2.0.0", url))) is .Err(_) }
+    // Notes and patches too.
+    let notes = test_manifest("2.0.0", "a.tar.gz")
+    notes.localized_notes.insert("ja", NotesFile { url: "http://evil.dev/ja.md", sha256: SOME_HASH })
+    assert (try offered(feed, notes)) is .Err(_)
+    // Port 80 and no port are one origin.
+    let plain = runtime_config(true).feed_at("http://10.0.0.2/latest.json")?
+    for url in ["http://10.0.0.2:80/a", "http://10.0.0.2:080/a", "http://10.0.0.2:/a", "//10.0.0.2:80/a"] {
+        assert offered(plain, test_manifest("2.0.0", url))? is .Some(_)
+    }
+    for url in ["http://10.0.0.2:8080/a", "http://10.0.0.2:+80/a"] {
+        assert (try offered(plain, test_manifest("2.0.0", url))) is .Err(_)
+    }
+    // An HTTPS feed gets no plain-HTTP downloads from the opt-in.
+    let secure = runtime_config(true).feed_at("https://a.example/latest.json")?
+    assert (try offered(secure, test_manifest("2.0.0", "http://a.example/a.tar.gz"))) is .Err(_)
+}
+
+test "the patch from the running version is offered" {
+    let feed = test_config().feed()?
+    let manifest = test_manifest("1.3.0", "a.tar.gz")
+    let deltas: Vec<Delta> = []
+    for from in ["1.1.0", "1.2.0"] {
+        deltas.push(Delta { from: from.clone(), base: SOME_HASH, url: "from-$from.patch", sha256: SOME_HASH, size: 3, result: SOME_HASH })
+    }
+    manifest.platforms.insert("linux-x86_64", Asset { url: "a.tar.gz", sha256: .Some(SOME_HASH), size: .Some(2), deltas: deltas.clone() })
+    let found = offered(feed, manifest)?
+    assert found is .Some(update) && update.delta is .Some(delta) && delta.from == "1.2.0"
+    assert found is .Some(update) && update.delta is .Some(delta) && delta.url == "https://github.com/owner/repo/releases/latest/download/from-1.2.0.patch"
+    // None from this version.
+    manifest.platforms.insert("linux-x86_64", Asset { url: "a.tar.gz", sha256: .Some(SOME_HASH), size: .Some(2), deltas: [deltas[0].clone()] })
+    assert offered(feed, manifest)? is .Some(update) && update.delta is .None
+    // One whose hashes can't match anything.
+    let bad = Delta { from: "1.2.0", base: "aa", ..deltas[0].clone() }
+    manifest.platforms.insert("linux-x86_64", Asset { url: "a.tar.gz", sha256: .Some(SOME_HASH), size: .Some(2), deltas: [bad] })
+    assert (try offered(feed, manifest)) is .Err(_)
+}
+
+test "android takes the entry of its architecture before the universal or store one" {
+    let feed = test_config().feed()?
+    let manifest = test_manifest("2.0.0", "a.tar.gz")
+    manifest.platforms.insert("android-aarch64", Asset { url: "arm64.apk", sha256: .Some(SOME_HASH), size: .None, deltas: [] })
+    assert feed.check(std.json.encode(manifest), .None, "android-x86_64", .Everyone)? is .None
+    manifest.platforms.insert("android", Asset { url: "https://play.google.com/store/apps/details?id=a", sha256: .None, size: .None, deltas: [] })
+    let text = std.json.encode(manifest)
+    let direct = feed.check(text, .None, "android-aarch64", .Everyone)?
+    assert direct is .Some(update) && update.url.ends_with("/arm64.apk") && !update.is_page()
+    // Another architecture, and a build from the store, get the page.
+    for platform in ["android-arm", "android"] {
+        let store = feed.check(text, .None, platform, .Everyone)?
+        assert store is .Some(update) && update.url == "https://play.google.com/store/apps/details?id=a" && update.is_page()
+    }
+}
+
+test "notes fall back one subtag at a time" {
+    let notes: std.Map<str, NotesFile> = std.Map.new()
+    for tag in ["zh-TW", "zh-Hant", "zh", "ja"] { notes.insert(tag.clone(), NotesFile { url: tag.clone(), sha256: SOME_HASH }) }
+    let cases: Vec<(str, Option<str>)> = [
+        ("zh-TW", .Some("zh-TW")), ("zh_TW", .Some("zh-TW")), ("ZH-tw", .Some("zh-TW")), ("zh-Hant-TW", .Some("zh-Hant")),
+        ("zh_Hant_HK", .Some("zh-Hant")), ("zh-Hans-CN", .Some("zh")), ("ja-JP", .Some("ja")), ("en-US", .None), ("", .None),
+    ]
+    for (locale, want) in cases {
+        let got: Option<str> = match notes_for(notes, locale) {
+            .Some(file) => .Some(file.url.clone()),
+            .None => .None,
+        }
+        assert got == want
+    }
+    // A hand-written `zh_HK` still matches.
+    let written: std.Map<str, NotesFile> = std.Map.new()
+    written.insert("zh_HK", NotesFile { url: "hk", sha256: SOME_HASH })
+    assert notes_for(written, "zh-HK") is .Some(file) && file.url == "hk"
+}
+
+test "localized notes are files beside the manifest, checked by hash" {
+    let feed = test_config().feed()?
+    let manifest = test_manifest("2.0.0", "a.tar.gz")
+    manifest.notes = .Some("Fixes")
+    manifest.localized_notes.insert("zh-TW", NotesFile { url: "notes.zh-TW.md", sha256: std.text.ascii_upper_str(sha256("修復")) })
+    manifest.localized_notes.insert("ja", NotesFile { url: "https://cdn.example.com/notes.ja.md", sha256: SOME_HASH })
+    let .Some(update) = offered(feed, manifest)? else { assert false; return }
+    assert update.notes == .Some("Fixes")
+    let .Some(file) = notes_for(update.localized_notes, "zh-tw") else { assert false; return }
+    assert file.url == "https://github.com/owner/repo/releases/latest/download/notes.zh-TW.md"
+    assert file.open("修復")? == "修復"
+    assert (try file.open("tampered")) is .Err(_)
+    assert notes_for(update.localized_notes, "ja-JP") is .Some(ja) && ja.url == "https://cdn.example.com/notes.ja.md"
+    assert notes_for(update.localized_notes, "zh-CN") is .None
+    let binary: Vec<u8> = [0xff, 0xfe]
+    assert (try (NotesFile { url: "a", sha256: sha256(binary) }).open(binary)) is .Err(_)
+    // A manifest without them doesn't mention them.
+    assert !std.json.encode(test_manifest("2.0.0", "a")).contains("localizedNotes")
+}

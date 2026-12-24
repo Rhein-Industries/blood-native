@@ -1,0 +1,514 @@
+// Ported from nsh crates/nsh-base/src/menu.rs and crates/nsh-base/src/popup.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The panels of an open menu and its submenus, which menu buttons, context menus and menu bars share.
+/// They only say what the user did; the menu's model decides what follows.
+namespace base
+
+/// Where the panels go and what they show besides the items.
+priv struct MenuPanels {
+    /// The node that the menu opens at.
+    to: u64 = 0
+    /// Opens at this point of the window instead, moved so that it fits.
+    at: Option<layout.Point> = .None
+    side: native.Side = .Bottom
+    align: native.Across = .Start
+    gap: f64 = 4.0
+    sheet: bool = false
+    /// A press outside is told but closes nothing, and it reaches what was pressed.
+    stays_open: bool = false
+    title: str = ""
+    label: str = ""
+    min_width: f64 = 0.0
+    icons: Vec<icons.Icon> = []
+    style: style.Style = style.Style {}
+}
+
+/// What the user did in the panels.
+@derive(Copy) priv enum MenuAct {
+    Press(menus.Spot)
+    /// The pointer moved on a row.
+    Over(menus.Spot)
+    /// The pointer left a row.
+    Left
+    /// Escape, or the row of a sheet that leads back.
+    Back
+    /// A press outside, on the node `on` if that is known.
+    Away { reason: menus.Reason, on: u64 }
+    Scroll { level: u64, y: f64 }
+}
+
+/// What stood before the user's input, so that the focus and the scrolling follow what it changed.
+priv struct MenuBefore { levels: u64 = 0, focus: Option<menus.Spot> = .None, scrolls: Vec<f64> = [], sheet: bool = false }
+
+priv fn menu_before(m: menus.Menu) -> MenuBefore {
+    let scrolls: Vec<f64> = []
+    for l in m.levels { scrolls.push(l.scroll) }
+    MenuBefore { levels: m.levels.len(), focus: m.focus(), scrolls, sheet: m.options.sheet }
+}
+
+// ---- ids ----
+
+/// The overlay of a level, where `root` is the menu's. A sheet has one for all, and submenus are declared
+/// in the menu they open from.
+priv fn menu_overlay(root: u64, level: u64, sheet: bool) -> u64 {
+    let at = root
+    if !sheet { for _i in 0..level { at = native.child_id(at, "submenu", 0) } }
+    at
+}
+
+/// The scrolling node of a level.
+priv fn menu_list(root: u64, level: u64, sheet: bool) -> u64 {
+    let overlay = menu_overlay(root, level, sheet)
+    if !sheet { return native.child_id(overlay, "list", 0) }
+    // Its own name for each level, or a submenu would start where the menu was scrolled to.
+    native.child_id(native.child_id(overlay, "panel", 0), "list-$level", 0)
+}
+
+priv fn menu_row_id(root: u64, at: menus.Spot, sheet: bool) -> u64 { native.child_id(menu_list(root, at.level, sheet), "row-${at.row}", 0) }
+
+// ---- measures ----
+
+/// Rows have fixed heights, so that a menu knows what fits before it is laid out.
+priv fn menu_row_height(x: menus.Item, touch: bool) -> f64 {
+    match x.kind {
+        .Separator => 9.0
+        .Heading => if touch { 36.0 } else { 28.0 }
+        _ => (if touch { 48.0 } else { 30.0 }) + (if x.subtitle.is_empty() { 0.0 } else { 16.0 })
+    }
+}
+
+/// The rows of a level from its top, and the height of all.
+priv fn menu_rows(items: Vec<menus.Item>, touch: bool) -> (Vec<menus.Row>, f64) {
+    let out: Vec<menus.Row> = []
+    let y: f64 = 0.0
+    for x in items {
+        let h = menu_row_height(x, touch)
+        out.push(menus.Row { y, h })
+        y += h
+    }
+    (move out, y)
+}
+
+/// What stands before the labels of a level, so that they line up.
+@derive(Copy) priv struct MenuColumns { marks: bool, icons: bool }
+
+priv fn menu_columns(items: Vec<menus.Item>) -> MenuColumns {
+    MenuColumns { marks: items.any { x => x.checked.is_some() }, icons: items.any { x => !x.icon.is_empty() } }
+}
+
+const MENU_PAD: f64 = 4.0
+const MENU_TITLE: f64 = 28.0
+/// With more rows than this only those in view are declared.
+const MENU_WHOLE: u64 = 100
+
+/// Moves a menu's point so that `needs` points below or above it fit in the window, if they fit at all.
+priv fn menu_point(p: layout.Point, needs: f64, gap: f64, env: native.Env) -> layout.Point {
+    if p.y + gap + needs + 8.0 <= env.height || p.y - gap - needs >= 8.0 { return p }
+    layout.Point { x: p.x, y: (env.height - 8.0 - needs - gap).max(8.0 - gap) }
+}
+
+// ---- the panels ----
+
+/// Draws the open levels of `m` and returns what the user did there. Call it inside the node that hears
+/// the menu's keys, where `root` is what `next_id("menu")` returned. `items` are the menu's, as
+/// `menus.shown` returns them. With `leaving` it draws them on their way out, where they do nothing.
+priv fn menu_panels<Msg>(mut v: native.View<Msg>, mut m: menus.Menu, items: Vec<menus.Item>, root: u64, look: MenuPanels, leaving: bool = false) -> Vec<MenuAct> {
+    let acts: Vec<MenuAct> = []
+    if !m.is_open() { return acts }
+    let env = v.env()
+    let c = v.colors()
+    let sheet = look.sheet
+    let aim_at = v.beside(root, "aim")
+    let aim = match v.model(aim_at) { .Some(.MenuAim(a)) => move a, _ => menus.Aim.new(look.at) }
+    if aim.tick(millis(env)) is .Some(row) { acts.push(.Over(row)) }
+    let popups: Vec<Popup> = []
+    // A sheet shows the innermost level alone.
+    let first = if sheet { m.levels.len() - 1 } else { 0 }
+    for level in first..m.levels.len() {
+        let key = if level == 0 || sheet { "menu" } else { "submenu" }
+        if !popup_shows(mut v, key, !leaving) { break }
+        let there = m.items(items, level)
+        let (rows, total) = menu_rows(there, env.touch)
+        let titled = level == 0 && !look.title.is_empty()
+        let head = (if titled { MENU_TITLE } else { 0.0 }) + (if sheet && level > 0 { 48.0 } else { 0.0 })
+        let o = PopupOptions {
+            to: look.to, side: look.side, align: look.align, gap: look.gap, max_h: env.height - 16.0, pad: MENU_PAD, takes_focus: level == 0
+            role: .Menu, label: look.label.clone(), style: look.style.clone(), sheet: .Some(sheet), wants: native.FOCUSABLE | native.WANTS_KEYS | native.WANTS_FOCUS,
+        }
+        // The panel is declared in what opens it, which may write in bold.
+        if o.style.text.weight == 0 { o.style.text.weight = 400 }
+        if !sheet {
+            o.style.box.min_width = if o.style.box.min_width is .Auto { .Px(look.min_width.max(160.0)) } else { o.style.box.min_width }
+            if o.style.box.max_width is .Auto { o.style.box.max_width = .Px((env.width - 16.0).min(420.0)) }
+        }
+        if level == 0 {
+            if look.at is .Some(p) { o.at = .Some(menu_point(p, total + head + 2.0 * MENU_PAD + 2.0, look.gap, env)) }
+            if look.stays_open { o.wants = o.wants | native.PRESS_THROUGH }
+        } else if !sheet {
+            // Presses outside and Escape come to the menu itself.
+            o.wants = o.wants | native.PASSIVE
+            o.to = native.child_id(menu_row_id(root, menus.Spot { level: level - 1, row: m.levels[level].row }, sheet), "edge", 0)
+            o.side = if v.is_rtl() { .Left } else { .Right }
+            o.align = .Start
+            o.gap = 0.0
+            o.label = m.items(items, level - 1)[m.levels[level].row].label.clone()
+        }
+        let p = open_popup(mut v, key, move o)
+        popups.push(p)
+        if popup_away(mut v, p) is .Some(away) {
+            acts.push(match away {
+                .Escape => .Back
+                .Outside(on) => .Away { reason: if sheet { .BackdropPress } else { .PressOutside }, on }
+            })
+        }
+        if titled {
+            v.text("title", look.title, style.new().truncate().h(MENU_TITLE).shrink(0.0).pad_x(8.0).pad_y(6.0).font_size(12.0).weight(500).color(c.muted_foreground))
+        }
+        if sheet && level > 0 {
+            if menu_back(mut v, m.items(items, level - 1)[m.levels[level].row].label) { acts.push(.Back) }
+        }
+
+        let list = menu_list(root, level, sheet)
+        let at = v.bounds_of(list) ?? layout.Rect {}
+        let high = total.min(p.max_h - head).max(0.0)
+        let was = m.levels[level].scroll
+        m.set_panel(level, menus.Panel { frame: layout.Rect { h: high, ..at }, rows, content: total })
+        let scroll = m.levels[level].scroll
+        if scroll != was { v.ask(.ScrollTo { id: list, to: layout.Point { y: scroll }, smooth: false }) }
+        // Asking for it brings the news of scrolling here.
+        let _ = v.scroll_of(list)
+        let frame = style.new().h(high).shrink(0.0)
+        frame.box.overflow_y = .Scroll
+        let _ = v.open(if sheet { "list-$level" } else { "list" }, move frame, native.WANTS_SCROLL, native.Access {}, .Scroll(native.ScrollAxes {}))
+        if v.take(list) is .Some(.Scroll(to)) {
+            acts.push(.Scroll { level, y: to.y })
+            aim.scrolled()
+        }
+        menu_items(mut v, m, items, root, level, look, mut aim, mut acts)
+        v.close()
+    }
+    for i in 0..popups.len() { close_popup(mut v, popups[popups.len() - 1 - i]) }
+    if aim.deadline() is .Some(t) { v.wake(t.to_f64()) }
+    v.keep(aim_at, .Model(.MenuAim(move aim)))
+    acts
+}
+
+/// Draws what `m` showed when it closed, until that has faded away. Call it in place of `menu_panels`
+/// while the menu is closed.
+priv fn menu_fades<Msg>(mut v: native.View<Msg>, m: menus.Menu, items: Vec<menus.Item>, root: u64, look: MenuPanels) {
+    if m.is_open() || !popup_shows(mut v, "menu", false) { return }
+    let last = m.leaving()
+    last.update(items)
+    let _ = menu_panels(mut v, mut last, items, root, look, true)
+}
+
+/// The row at the top of a sheet that leaves a submenu.
+priv fn menu_back<Msg>(mut v: native.View<Msg>, label: str) -> bool {
+    let c = v.colors()
+    let at = v.state("back")
+    let look = style.new().row().items(.Center).gap(8.0).h(47.0).shrink(0.0).pad_x(8.0).underline(1.0, c.border).font_size(14.0).weight(500)
+    let pressed = v.open_press("back", ring(move look, at, c), label: label.clone())
+    icon(mut v, "arrow", if v.is_rtl() { icons.CHEVRON_RIGHT } else { icons.CHEVRON_LEFT }, color: c.muted_foreground)
+    v.text("label", label, style.new().truncate().shrink(1.0).min_w(0.0))
+    v.close()
+    pressed
+}
+
+/// Which of the items of a level a row is, not counting separators and headings.
+@derive(Copy) priv struct MenuPlace { nth: u32 = 0, of: u32 }
+
+/// The rows of a level in its list.
+priv fn menu_items<Msg>(
+    mut v: native.View<Msg>, m: menus.Menu, items: Vec<menus.Item>, root: u64, level: u64, look: MenuPanels, mut aim: menus.Aim, mut acts: Vec<MenuAct>,
+) {
+    let there = m.items(items, level)
+    let columns = menu_columns(there)
+    let panel = m.levels[level].panel
+    let scroll = m.levels[level].scroll
+    let whole = there.len() <= MENU_WHOLE
+    if !whole { menu_width(mut v, there, columns, look) }
+    // Rows out of view leave a gap as high as they are, and are still counted for screen readers.
+    let gap: f64 = 0.0
+    let place = MenuPlace { of: 0 }
+    for i in 0..there.len() { if !(there[i].kind is .Separator | .Heading) { place.of += 1 } }
+    for row in 0..there.len() {
+        if !(there[row].kind is .Separator | .Heading) { place.nth += 1 }
+        let r = panel.rows[row]
+        let near = r.y + r.h > scroll - panel.frame.h && r.y < scroll + 2.0 * panel.frame.h
+        if !whole && !near && !m.is_lit(level, row) {
+            gap += r.h
+            continue
+        }
+        if gap > 0.0 {
+            let _ = v.add("gap-$row", .View, style.new().h(gap).shrink(0.0))
+            gap = 0.0
+        }
+        menu_row(mut v, m, there[row], root, menus.Spot { level, row }, place, columns, look, mut aim, mut acts)
+    }
+    if gap > 0.0 { let _ = v.add("gap", .View, style.new().h(gap).shrink(0.0)) }
+}
+
+/// Keeps a long menu as wide as its longest row, wherever it is scrolled to.
+priv fn menu_width<Msg>(mut v: native.View<Msg>, there: Vec<menus.Item>, columns: MenuColumns, look: MenuPanels) {
+    let widest: u64 = 0
+    let most: u64 = 0
+    for i in 0..there.len() {
+        let x = there[i]
+        let keys = if x.shortcut is .Some(s) { s.label(menu_os(v.env())).len() + 3 } else { 0 }
+        let long = std.num.max(x.label.len(), x.subtitle.len()) + keys
+        if long > most { most = long; widest = i }
+    }
+    let _ = v.open("width", style.new().h(0.0).shrink(0.0).clip(), 0, native.Access { hidden: true })
+    let _ = v.open("row", menu_row_look(30.0))
+    menu_row_body(mut v, there[widest], columns, look)
+    v.close()
+    v.close()
+}
+
+priv fn menu_row_look(height: f64) -> style.Style { style.new().row().items(.Center).gap(8.0).h(height).shrink(0.0).pad_x(8.0).font_size(14.0) }
+
+priv fn menu_row<Msg>(
+    mut v: native.View<Msg>, m: menus.Menu, x: menus.Item, root: u64, at: menus.Spot, place: MenuPlace, columns: MenuColumns, look: MenuPanels,
+    mut aim: menus.Aim, mut acts: Vec<MenuAct>,
+) {
+    let env = v.env()
+    let c = v.colors()
+    let key = "row-${at.row}"
+    let height = menu_row_height(x, env.touch)
+    if x.kind is .Separator {
+        let _ = v.open(key, style.new().h(height).shrink(0.0).pad_y(4.0), 0, native.Access { role: .Separator })
+        let _ = v.add("line", .View, style.new().h(1.0).bg(c.border))
+        v.close()
+        return
+    }
+    if x.kind is .Heading {
+        let _ = v.open(key, style.new().h(height).shrink(0.0).justify(.Center))
+        v.text("text", x.label, style.new().truncate().shrink(0.0).pad_x(8.0).font_size(12.0).weight(500).color(c.muted_foreground))
+        v.close()
+        return
+    }
+    let opens = x.kind is .Submenu
+    let expanded = m.is_expanded(at.level, at.row)
+    let live = x.is_enabled()
+    let s = menu_row_look(height).rounded(small_radius(c))
+    if x.destructive { s = (move s).color(c.destructive) }
+    if live && m.is_lit(at.level, at.row) {
+        s = if x.destructive { (move s).bg(c.destructive.opacity(0.1)) } else { (move s).bg(c.accent).color(c.accent_foreground) }
+    }
+    // A screen reader says the shortcut after the name, and the second line at the end.
+    let more: Vec<str> = [s.clone() for s in [x.hint.clone(), x.subtitle.clone()] if !s.is_empty()]
+    let access = native.Access {
+        role: if x.checked.is_none() { .MenuItem } else if x.radio { .MenuItemRadio } else { .MenuItemCheckbox }
+        label: if x.spoken.is_empty() { x.label.clone() } else { x.spoken.clone() }
+        hint: std.text.join(more, ". "), value: if x.shortcut is .Some(k) { k.label(menu_os(env)) } else { "" }
+        checked: match x.checked { .Some(on) => if on { .Yes } else { .No }, .None => .Unset }
+        expanded: if !opens { .Unset } else if expanded { .Yes } else { .No }, disabled: !live, position: place.nth, count: place.of,
+    }
+    let wants = native.WANTS_PRESS | native.WANTS_KEYS | native.WANTS_FOCUS | native.FOCUSABLE | (if env.touch { 0 } else { native.WANTS_HOVER | native.WANTS_POINTER })
+    let id = v.open(key, dimmed(move s, live), wants, move access)
+    menu_row_body(mut v, x, columns, look)
+    if expanded && !look.sheet {
+        // Where the submenu goes: over the edge of this panel, with its first row beside this one.
+        let edge = style.new().absolute().top(-MENU_PAD - 1.0).right(-3.0).left(-3.0).h(0.0)
+        let _ = v.add("edge", .View, move edge, .None, 0, native.Access { hidden: true })
+    }
+    v.close()
+
+    let from = v.bounds_of(id) ?? layout.Rect {}
+    match v.take(id) {
+        .Some(.Press { .. }) => acts.push(.Press(at))
+        .Some(.Pointer(p)) => if p.phase == .Hover {
+            let here = layout.Point { x: from.x + p.at.x, y: from.y + p.at.y }
+            if !aim.moved(here, m.focus().is_some()) { return }
+            if expanded {
+                aim.leaves_from(here)
+            } else if at.level + 1 < m.levels.len() {
+                let submenu = v.bounds_of(menu_overlay(root, at.level + 1, false)) ?? layout.Rect {}
+                if aim.crosses(at, here, submenu, millis(env), m.options.open_delay) { return }
+            } else {
+                aim.reset()
+            }
+            acts.push(.Over(at))
+        }
+        .Some(.Hover(on)) => if !on {
+            aim.leaves(at)
+            // The row of an open submenu stays highlighted until the pointer is on another.
+            if !expanded && m.focus() == Option.Some(at) { acts.push(.Left) }
+        }
+        _ => ()
+    }
+}
+
+/// What a row shows: a mark, an icon, the label with its second line, the shortcut or an arrow.
+priv fn menu_row_body<Msg>(mut v: native.View<Msg>, x: menus.Item, columns: MenuColumns, look: MenuPanels) {
+    let env = v.env()
+    let c = v.colors()
+    let soft = if x.destructive { c.destructive } else { c.muted_foreground }
+    if columns.marks {
+        if x.checked is .Some(true) && !x.radio {
+            icon(mut v, "mark", icons.CHECK)
+        } else {
+            let _ = v.open("mark", style.new().size(16.0, 16.0).shrink(0.0).center())
+            if x.checked is .Some(true) { let _ = v.add("dot", .View, style.new().size(7.0, 7.0).rounded(3.5).bg(if v.text_style().color.is_clear() { c.foreground } else { v.text_style().color })) }
+            v.close()
+        }
+    }
+    if columns.icons { menu_icon(mut v, x.icon, look.icons, soft) }
+    let _ = v.open("words", style.new().grow(1.0).shrink(1.0).min_w(0.0).justify(.Center))
+    v.text("label", x.label, style.new().truncate())
+    if !x.subtitle.is_empty() { v.text("more", x.subtitle, style.new().truncate().font_size(12.0).color(soft)) }
+    v.close()
+    if x.kind is .Submenu {
+        icon(mut v, "arrow", if v.is_rtl() { icons.CHEVRON_LEFT } else { icons.CHEVRON_RIGHT }, color: c.muted_foreground)
+    } else if x.shortcut is .Some(s) && !look.sheet {
+        let gap = style.new().shrink(0.0).truncate().font_size(12.0).color(soft)
+        if v.is_rtl() { gap.box.margin.right = .Px(16.0) } else { gap.box.margin.left = .Px(16.0) }
+        v.text("keys", s.label(menu_os(env)), move gap)
+    }
+}
+
+/// An item's icon: one of `known` by its name, or else an image.
+priv fn menu_icon<Msg>(mut v: native.View<Msg>, name: str, known: Vec<icons.Icon>, color: style.Color) {
+    for i in known {
+        if i.name == name {
+            icon(mut v, "icon", i, color: color)
+            return
+        }
+    }
+    if name.is_empty() {
+        let _ = v.add("icon", .View, style.new().size(16.0, 16.0).shrink(0.0))
+    } else {
+        v.image("icon", native.Image { uri: name.clone() }, style.new().size(16.0, 16.0).shrink(0.0))
+    }
+}
+
+// ---- what the menus have in common ----
+
+/// The system whose shortcuts and commands a menu shows. A browser on a Mac is used like a Mac.
+priv fn menu_os(env: native.Env) -> menus.Os {
+    match env.os {
+        .MacOs => .MacOs
+        .Ios => .Ios
+        .Windows => .Windows
+        .Android => .Android
+        .Web => if env.apple { .MacOs } else { .Web }
+        .Linux | .Terminal => .Linux
+    }
+}
+
+/// Whether a menu is a sheet: on phones, and in narrow windows of tablets.
+priv fn menu_is_sheet(p: menus.Presentation, env: native.Env) -> bool {
+    let (wide, tall) = (env.width >= 600.0, env.height >= 600.0)
+    let device: menus.Device = if !env.touch { .Desktop } else if wide && tall { .Tablet } else { .Phone }
+    p.is_sheet(menus.Screen { os: menu_os(env), device, wide, tall })
+}
+
+/// The items as the menu shows them: sections in place with their title above them, separators only
+/// between items, and the labels and shortcuts of roles filled in.
+priv fn menu_shown<Msg>(v: native.View<Msg>, items: [menus.Item]) -> Vec<menus.Item> {
+    let os = menu_os(v.env())
+    menus.shown(menu_titled(items), os, menus.Labels.for_locale(v.locale(), os), "")
+}
+
+priv fn menu_titled(items: [menus.Item]) -> Vec<menus.Item> {
+    let out: Vec<menus.Item> = []
+    for x in items {
+        let inner: Vec<menus.Item> = []
+        if x.kind is .Section && !x.label.is_empty() { inner.push(menus.heading(x.label.clone())) }
+        inner.append_move(menu_titled(x.items))
+        out.push(menus.Item { items: move inner, ..x.clone() })
+    }
+    out
+}
+
+/// A key as `menus` reads it. `.None` for keys that no menu has, such as Shift on its own.
+priv fn menu_key(k: native.Key) -> Option<menus.Shortcut> {
+    let key: menus.Key = match k.key {
+        "ArrowLeft" => .Left
+        "ArrowRight" => .Right
+        " " => .Space
+        _ => {
+            let first: u32 = 0
+            let count: u64 = 0
+            for c: u32 in std.text.lower(k.key).chars() {
+                if count == 0 { first = c }
+                count += 1
+            }
+            if count == 1 { .Char(first) } else if menus.Key.parse(k.key) is .Some(named) { named } else { return .None }
+        }
+    }
+    .Some(menus.Shortcut {
+        key, ctrl: k.mods & native.CTRL != 0, alt: k.mods & native.ALT != 0, shift: k.mods & native.SHIFT != 0, meta: k.mods & native.SUPER != 0,
+    })
+}
+
+/// Lets the menu do what the user did in its panels.
+priv fn menu_act(mut m: menus.Menu, items: Vec<menus.Item>, acts: Vec<MenuAct>, mut before: MenuBefore, now: u64) -> Vec<menus.Event> {
+    let out: Vec<menus.Event> = []
+    for a in acts {
+        match a {
+            .Press(at) => out.append_move(m.press(items, at))
+            .Over(at) => m.hover(items, at, now)
+            .Left => m.leave()
+            .Back => out.append_move(m.back(items))
+            .Away { reason, .. } => out.append_move(m.dismiss(reason))
+            .Scroll { level, y } => menu_scrolled(mut m, level, y, mut before)
+        }
+    }
+    out
+}
+
+/// The user scrolled a level, so nobody has to.
+priv fn menu_scrolled(mut m: menus.Menu, level: u64, y: f64, mut before: MenuBefore) {
+    m.scroll_to(level, y)
+    if level < before.scrolls.len() && level < m.levels.len() { before.scrolls[level] = m.levels[level].scroll }
+}
+
+/// Moves the focus and the scrolling to where the menu has them after the user's input.
+priv fn menu_follow<Msg>(mut v: native.View<Msg>, m: menus.Menu, before: MenuBefore, root: u64) {
+    if !m.is_open() { return }
+    let sheet = m.options.sheet
+    if m.focus() != before.focus || m.levels.len() != before.levels || sheet != before.sheet {
+        v.ask(.Focus(if m.focus() is .Some(at) { menu_row_id(root, at, sheet) } else { root }))
+    }
+    for i in 0..m.levels.len() {
+        let was = if i < before.scrolls.len() { before.scrolls[i] } else { 0.0 }
+        let now = m.levels[i].scroll
+        if now != was { v.ask(.ScrollTo { id: menu_list(root, i, sheet), to: layout.Point { y: now }, smooth: false }) }
+    }
+    if m.deadline() is .Some(t) { v.wake(t.to_f64()) }
+}
+
+/// Does what a menu asks of the platform, and returns the events that are the app's.
+priv fn menu_settle<Msg>(mut v: native.View<Msg>, move events: Vec<menus.Event>, owner: u64) -> Vec<menus.Event> {
+    let out: Vec<menus.Event> = []
+    for e in move events {
+        match e {
+            .Focus(to) => {
+                // The focus goes back to the trigger by itself when the panel is gone.
+                if !(to is .Trigger) { v.focus_past(owner, to is .Previous) }
+                continue
+            }
+            .Chosen { id, role: .Some(r), .. } if id.is_empty() => match r {
+                .Minimize => v.ask(.Minimize)
+                .Zoom => v.ask(.Maximize)
+                .Quit | .Close => v.ask(.Quit)
+                _ => ()
+            }
+            _ => ()
+        }
+        out.push(move e)
+    }
+    out
+}
+
+/// What the app knows the chosen item by: its id, or the name of its role, such as `copy`, where it has
+/// only that. `.None` if nothing was chosen, or if the platform did it already: Quit, Close, Minimize and
+/// Zoom of an item without an id.
+pub fn chosen_item(e: menus.Event) -> Option<str> {
+    let .Chosen { id, role, .. } = e else { return .None }
+    if !id.is_empty() { return .Some(id.clone()) }
+    match role {
+        .Some(r) => if r is .Quit | .Close | .Minimize | .Zoom { .None } else { .Some(r.name()) }
+        .None => .Some("")
+    }
+}

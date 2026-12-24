@@ -1,54 +1,226 @@
-// Ported from nsh crates/nsh-base/src/dialog.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh website/elements/dialog.md (Apache-2.0, Copyright 2026 Longbridge), changed.
 /// A window within the window that has to be dealt with first. The page behind is dimmed and out of
 /// reach, Tab stays inside, and the focus returns to where it was.
 namespace base
 
-pub struct DialogOptions {
+/// How a dialog comes in and leaves.
+@derive(Copy, Eq, Show) pub enum DialogMotion {
+    /// It fades and grows a little.
+    Zoom
+    Fade
+    /// It comes up from below the window.
+    Slide
+    None
+}
+
+pub struct DialogOptions<Msg> {
+    /// Declare the dialog all the time and say here whether it is open: then it also leaves with
+    /// its motion. While it leaves, `body` still draws it from the state of the app.
+    pub open: bool = true
     pub title: str = ""
     pub text: str = ""
     /// Escape, a press beside it and the cross in its corner close it. Turn it off for a question
     /// that needs an answer; screen readers then announce it as an alert.
     pub dismissable: bool = true
+    /// These turn off the single ways to close it.
+    pub on_escape: bool = true
+    pub on_outside: bool = true
+    pub cross: bool = true
+    /// What a screen reader calls the cross.
+    pub cross_label: str = "Close"
+    /// It asks to confirm something, or tells something urgent. Screen readers say so.
+    pub alert: bool = false
+    /// What a screen reader calls it where `title` does not say it.
+    pub label: str = ""
+    /// Its first control gets the focus as it opens. Without this the focus only moves into it with
+    /// Tab, so that a key the user was pressing answers nothing.
+    pub auto_focus: bool = true
+    pub motion: DialogMotion = .Zoom
     pub width: f64 = 512.0
+    /// It covers the whole window, for a task of its own. `width` does not count then.
+    pub full_screen: bool = false
     pub style: style.Style = style.Style {}
+    /// The page behind it.
+    pub shade: style.Style = style.Style {}
+    /// Sent once it is all there, and once it is all gone.
+    pub opened: Option<Msg> = .None
+    pub closed: Option<Msg> = .None
 }
 
-/// Declare it only while it is open: `if s.asking { base.dialog(mut v, "ask", .Close, title: "Delete?") { mut v => … } }`.
-/// `close` is sent when the user wants it gone.
-pub fn dialog<Msg>(mut v: native.View<Msg>, key: str, move close: Msg, move o: DialogOptions = DialogOptions {}, body: (mut native.View<Msg>) -> ()) {
-    let DialogOptions { title, text, dismissable, width, style: own } = move o
+/// Declare it as long as it exists, `base.dialog(mut v, "ask", .Close, open: s.asking, title: "Delete?") { mut v => … }`,
+/// or only while it is open.
+/// `close` is sent when the user wants it gone. It stays until the app says otherwise, so an app may
+/// ask first, with another dialog inside of this one. What may get taller than the window goes into
+/// `dialog_body`, which scrolls while the title and the buttons stay in sight. Where the window is too
+/// low for that, all of the dialog scrolls.
+pub fn dialog<Msg>(mut v: native.View<Msg>, key: str, move close: Msg, move o: DialogOptions<Msg>, body: (mut native.View<Msg>) -> ()) {
+    let DialogOptions { open, title, text, dismissable, on_escape, on_outside, cross, cross_label, alert, label, auto_focus, motion, width, full_screen, style: own, shade, opened, closed } = move o
     let env = v.env()
     let c = v.colors()
-    let gone = false
-    let overlay = v.open_overlay(key, native.Anchor { side: .Center }, style.new().fill().center(), native.MODAL)
-    if v.take(overlay) is .Some(.Dismiss { .. }) { gone = true }
-    let shade = v.add("shade", .View, style.new().absolute().top(0.0).left(0.0).right(0.0).bottom(0.0).bg(style.rgba(0x00000080)), .None, native.WANTS_PRESS)
-    if v.take(shade) is .Some(.Press { .. }) { gone = true }
-    let look = panel(c).bg(c.background).color(c.foreground).w(width.min(env.width - 32.0)).max_h(env.height - env.insets.top - env.insets.bottom - 32.0)
-        .rounded(c.radius).pad(24.0).gap(16.0).with(own)
-    let _ = v.open("panel", move look, 0, native.Access { role: if dismissable { .Dialog } else { .AlertDialog }, label: title.clone(), hint: text.clone() })
-    if !title.is_empty() || !text.is_empty() {
-        let _ = v.open("head", style.new().gap(8.0))
-        if !title.is_empty() { v.text("title", title, style.new().font_size(18.0).weight(600)) }
-        if !text.is_empty() { v.text("text", text, style.new().font_size(14.0).color(c.muted_foreground)) }
-        v.close()
+    let around = style.new().fill().center()
+    if !full_screen {
+        around.box.padding = beside(env, 16.0)
     }
+    let over = open_over(mut v, key, open, move around, move shade, motion)
+    let at = over.at
+    if at.life == .Some(.Opened) && move opened is .Some(msg) { v.send(move msg) }
+    if at.life == .Some(.Closed) && move closed is .Some(msg) { v.send(move msg) }
+    if !at.shown { return }
+    if at.fresh && !auto_focus { v.ask(.Blur) }
+    let gone = match over.away { .Some(.Escape) => on_escape, .Some(.Outside(_)) => on_outside, .None => false }
+
+    let look = if full_screen {
+        style.new().bg(c.background).color(c.foreground).fill().gap(16.0).pad(24.0)
+    } else {
+        panel(c).bg(c.background).color(c.foreground).w(width.min(free_width(env))).max_h(free_height(env)).rounded(c.radius).pad(24.0).gap(16.0)
+    }
+    if full_screen { look.box.padding = beside(env, 24.0) }
+    look = (move look).with(own)
+    let moved = match motion {
+        .Zoom => zooming(at, move look)
+        .Fade => fading(at, move look)
+        .Slide => sliding(at, move look, layout.Point { y: env.height })
+        .None => move look
+    }
+    let access = native.Access { role: if dismissable && !alert { .Dialog } else { .AlertDialog }, label: if label.is_empty() { title.clone() } else { move label }, hint: text.clone() }
+    open_surface(mut v, free_height(env) < LOW, move moved, move access)
+    let crossed = dismissable && cross
+    surface_head(mut v, title, text, crossed)
     body(mut v)
-    if dismissable {
-        let at = v.state("close")
-        let cross = style.new().absolute().top(12.0).right(12.0).size(24.0, 24.0).center().rounded(small_radius(c)).opacity(if at.hovered { 1.0 } else { 0.7 })
-        if v.open_press("close", ring(move cross, at, c), label: "Close") { gone = true }
-        icon(mut v, "x", icons.X)
-        v.close()
-    }
+    page_keys(mut v)
+    let corner = if full_screen { layout.Point { x: if v.is_rtl() { env.insets.left } else { env.insets.right }, y: env.insets.top } } else { layout.Point {} }
+    if crossed && surface_cross(mut v, corner, cross_label) { gone = true }
     v.close()
     v.close_overlay()
-    if gone && dismissable { v.send(move close) }
+    if gone && dismissable && open { v.send(move close) }
+}
+
+/// The space that a panel in the middle keeps free around it: `edge` points inside of what the system
+/// keeps of the window's edges.
+priv fn beside(env: native.Env, edge: f64) -> layout.Edges {
+    let i = env.insets
+    layout.Edges { top: .Px(i.top + edge), right: .Px(i.right + edge), bottom: .Px(i.bottom.max(i.keyboard) + edge), left: .Px(i.left + edge) }
+}
+
+/// The room for such a panel.
+priv fn free_width(env: native.Env) -> f64 { (env.width - env.insets.left - env.insets.right - 32.0).max(0.0) }
+priv fn free_height(env: native.Env) -> f64 { (env.height - env.insets.top - env.insets.bottom.max(env.insets.keyboard) - 32.0).max(0.0) }
+
+/// With less room than this a panel scrolls as a whole: a title, buttons and some lines between them
+/// have no room beside each other.
+priv const LOW: f64 = 240.0
+
+/// Opens the panel of a dialog or a sheet, which scrolls as a whole when it is `low`. The space above
+/// and below its content gives way before it makes the panel higher than it may be.
+priv fn open_surface<Msg>(mut v: native.View<Msg>, low: bool, move look: style.Style, move access: native.Access) {
+    let most = if look.box.max_height is .Px(x) { x } else { v.env().height }
+    if look.box.padding.top is .Px(top) && look.box.padding.bottom is .Px(bottom) && top + bottom > most {
+        look.box.padding.top = .Px(top * most / (top + bottom))
+        look.box.padding.bottom = .Px(bottom * most / (top + bottom))
+    }
+    if low { open_scroll(mut v, "panel", move look, move access) } else { let _ = v.open("panel", move look, 0, move access) }
+}
+
+/// Something that has to be dealt with first, over the dimmed page.
+@derive(Copy) priv struct Over {
+    at: Stay
+    /// How the user wants it gone.
+    away: Option<Away> = .None
+}
+
+/// Declares it while it is `open` and on its way out. When it is `shown`, what is declared next goes
+/// inside, over the shade, until `close_overlay`.
+priv fn open_over<Msg>(mut v: native.View<Msg>, key: str, open: bool, move around: style.Style, move shade: style.Style, motion: DialogMotion) -> Over {
+    let id = v.next_id(key)
+    let at = stay(mut v, id, open, match motion { .None => 0.0, .Slide => SLIDE_OUT_MS, _ => OUT_MS })
+    if motion == .None { at.away = false }
+    if !at.shown {
+        v.skip(key)
+        return Over { at }
+    }
+    let away: Option<Away> = .None
+    let overlay = v.open_overlay(key, native.Anchor { side: .Center }, move around, wants_while(at, native.MODAL), native.Access { hidden: at.leaving })
+    if v.take(overlay) is .Some(.Dismiss { outside, on }) { away = .Some(if outside { .Outside(on) } else { .Escape }) }
+    let behind = v.add("shade", .View, fading(at, shade_look().with(move shade)), .None, native.WANTS_PRESS)
+    if v.take(behind) is .Some(.Press { .. }) { away = .Some(.Outside(behind)) }
+    Over { at, away: if at.leaving { .None } else { away } }
+}
+
+/// The title and the text of a dialog or a sheet. They scroll when they are too long even without
+/// anything below them. With `crossed` the title leaves room for the cross beside it.
+priv fn surface_head<Msg>(mut v: native.View<Msg>, title: str, text: str, crossed: bool) {
+    if title.is_empty() && text.is_empty() { return }
+    let c = v.colors()
+    open_scroll(mut v, "head", wide_scroll().gap(8.0).shrink(1.0))
+    let look = style.new().font_size(18.0).weight(600)
+    if crossed { if v.is_rtl() { look.box.padding.left = .Px(24.0) } else { look.box.padding.right = .Px(24.0) } }
+    if !title.is_empty() { v.text("title", title, (move look).shrink(0.0)) }
+    if !text.is_empty() { v.text("text", text, style.new().font_size(14.0).shrink(0.0).color(c.muted_foreground)) }
+    v.close()
+}
+
+/// The page keys scroll what is too long, wherever in the panel the focus is: a text has none itself.
+priv fn page_keys<Msg>(mut v: native.View<Msg>) {
+    let body = v.kept_text(v.beside(v.here(), "body"))
+    page_key(mut v, native.child_id(v.here(), if body.is_empty() { "head" } else { body }, 0))
+}
+
+/// Has the page keys scroll the node `id` in the container being filled.
+priv fn page_key<Msg>(mut v: native.View<Msg>, id: u64) {
+    let .Some(k) = v.key_here() else { return }
+    let part = match k.key { "PageDown" => 0.9, "PageUp" => -0.9, _ => return }
+    let from = v.mem.scroll(id)
+    let room = (v.size_of(id) ?? layout.Size {}).h
+    let to = (from.y + part * room).clamp(0.0, ((v.extent_of(id) ?? layout.Size {}).h - room).max(0.0))
+    if k.mods != 0 || to == from.y { return }
+    v.stop()
+    v.ask(.ScrollTo { id, to: layout.Point { x: from.x, y: to }, smooth: !k.repeat })
+}
+
+/// The cross in its corner, which is `corner` away from the panel's own. Answers whether it was pressed.
+priv fn surface_cross<Msg>(mut v: native.View<Msg>, corner: layout.Point, label: str) -> bool {
+    let env = v.env()
+    let c = v.colors()
+    let over = v.state("close")
+    // A finger needs more room than what shows.
+    let size = if env.touch { 44.0 } else { 24.0 }
+    let out = (size - 24.0) / 2.0
+    let place = style.new().absolute().top(12.0 + corner.y - out).size(size, size).center().rounded(small_radius(c)).opacity(if over.hovered { 1.0 } else { 0.7 })
+    place = if v.is_rtl() { (move place).left(12.0 + corner.x - out) } else { (move place).right(12.0 + corner.x - out) }
+    let pressed = v.open_press("close", ring(move place, over, c), label: label.clone())
+    icon(mut v, "x", icons.X)
+    v.close()
+    pressed
+}
+
+/// Opens a box that scrolls when there is not enough room for what is in it.
+priv fn open_scroll<Msg>(mut v: native.View<Msg>, key: str, move look: style.Style, move access: native.Access = native.Access {}) {
+    look.box.overflow_x = .Hidden
+    look.box.overflow_y = .Scroll
+    let _ = v.open(key, move look, native.WANTS_SCROLL, move access, .Scroll(native.ScrollAxes {}))
+}
+
+/// A part of a panel that scrolls. It reaches to the panel's edges, where its bar is.
+priv fn wide_scroll() -> style.Style {
+    let look = style.new().pad_x(24.0)
+    look.box.margin = layout.Edges { right: .Px(-24.0), left: .Px(-24.0) }
+    move look
+}
+
+/// The part of a dialog or a sheet that scrolls when the window is too low for all of it. What is
+/// declared before and after it stays in sight. Page Up and Page Down scroll it wherever the focus is.
+pub fn dialog_body<Msg>(mut v: native.View<Msg>, key: str, move own: style.Style = style.Style {}, body: (mut native.View<Msg>) -> ()) {
+    // It gives way long before the title does, and leaves room for the rings of what has the focus.
+    let look = wide_scroll().shrink(1000000.0).pad_y(3.0).gap(16.0)
+    look.box.margin.top = .Px(-3.0)
+    look.box.margin.bottom = .Px(-3.0)
+    v.keep(v.beside(v.here(), "body"), .Text(key.clone()))
+    v.scroll(key, (move look).with(own), native.ScrollAxes {}, body)
 }
 
 /// The buttons at the foot of a dialog, on its right.
 pub fn dialog_buttons<Msg>(mut v: native.View<Msg>, key: str, body: (mut native.View<Msg>) -> ()) {
-    let _ = v.open(key, style.new().row().justify(.End).gap(8.0))
+    let _ = v.open(key, style.new().row().wrap().justify(.End).gap(8.0).shrink(0.0))
     body(mut v)
     v.close()
 }

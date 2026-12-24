@@ -9,16 +9,26 @@ priv const ANSWER_NS: u64 = 200_000_000
 /// Asks for the text color and for images, then for something that every terminal answers.
 priv const QUESTIONS: str = "\u{1b}]10;?\u{1b}\\\u{1b}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\\u{1b}[c"
 
+/// Reports of the focus and of what is pasted, and of the mouse, which a multiplexer may have turned
+/// off while it showed another program.
+priv const MODES: str = "\u{1b}[?1004h\u{1b}[?2004h"
+priv const MOUSE_MODES: str = "\u{1b}[?1003h\u{1b}[?1006h"
+/// Has the wheel send arrow keys where the mouse is the terminal's own.
+priv const WHEEL_KEYS: str = "\u{1b}[?1007h"
+
 /// The terminal's side of a running app.
 priv struct Line {
     screen: terminal.Screen
     /// The app's wish for a number of colors.
     depth: Option<terminal.ColorDepth>
     placeholders: bool
+    mouse: bool
     /// Answers to `CSI c` that are still to come.
     answers: u32 = 2
     frames: u64 = 0
     edits: bool = false
+    /// The terminal has the focus again.
+    back: bool = false
 }
 
 /// Runs an app in the terminal until it quits, the user presses Ctrl+C or the terminal is gone.
@@ -41,7 +51,8 @@ pub fn run<S, Msg: Storable>(title: str, move state: S, draw: (S, mut native.Vie
     let (depth, fixed) = depth_of(vars)
     let caps = terminal.caps_from_env()
     caps.color = depth
-    let host = terminal.Host.open_options(terminal.HostOptions {})
+    let mouse = has_mouse(vars)
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse })
     if !host.is_tty() {
         let _ = terminal.Host.close(move host)
         return 2
@@ -51,15 +62,18 @@ pub fn run<S, Msg: Storable>(title: str, move state: S, draw: (S, mut native.Vie
         screen: terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, std.num.max(size.ws_col, 1), std.num.max(size.ws_row, 1))
         depth: if fixed { .Some(depth) } else { .None }
         placeholders: has_placeholders(vars)
+        mouse
     }
     l.screen.look.ground.follow = true
     let stage = Stage.new(l.screen.cols.to_i64(), l.screen.rows.to_i64(), Theme.new(depth, dark_by(vars)))
+    stage.speak(language_of(vars))
     stage.pic.method = l.screen.look.width_method
     if size.ws_xpixel > 0 && size.ws_ypixel > 0 { stage.pic.images.cell(size.ws_xpixel.to_u32() / l.screen.cols.to_u32(), size.ws_ypixel.to_u32() / l.screen.rows.to_u32()) }
     // The title is put back at the end by terminals that remember it.
     let ask = std.bytes.Bytes.new()
     ask.push_str("\u{1b}[22;0t")
     terminal.write_title(mut ask, title)
+    if !mouse { ask.push_str(WHEEL_KEYS) }
     ask.push_str(QUESTIONS)
     let _ = host.write(ask.view_of())
     let app: native.Session<S, Msg> = native.Session.new(move state, native.Env {})
@@ -132,11 +146,13 @@ priv fn sooner(a: f64, b: f64) -> f64 { let c = std.f64.max(b, 0.0); if a < 0.0 
 
 /// Takes in something the terminal said. Returns whether the app may hear of it together with what
 /// comes next.
-priv fn Line.hear(mut l: Line, mut stage: Stage, nodes: Vec<native.Node>, e: terminal.Event, now: f64) -> bool {
+priv fn Line.hear(mut l: Line, mut stage: Stage, nodes: Vec<native.Node>, e: terminal.Event, now: f64) -> bool needs { std.sys.Process } {
     let calm = false
     match e {
-        .Key { code, mods, kind, .. } => if kind != terminal.KEY_RELEASE && key_of(code, mods, kind == terminal.KEY_REPEAT) is .Some(k) {
-            calm = stage.types(k)
+        .Key { code, mods, kind, .. } => if key_of(code, mods, kind == terminal.KEY_REPEAT) is .Some(k) {
+            k.down = kind != terminal.KEY_RELEASE
+            calm = !k.down || stage.types(k)
+            if stage.wants_clip(k) && outside_text() is .Some(t) { stage.lend(t) }
             stage.key(nodes, k)
         }
         .Mouse { kind, button, col, row, mods, sub_x, sub_y } => if mouse_of(kind, button, col, row, mods, sub_x, sub_y) is .Some(m) {
@@ -147,7 +163,7 @@ priv fn Line.hear(mut l: Line, mut stage: Stage, nodes: Vec<native.Node>, e: ter
             let text = std.text.from_utf8_lossy(l.screen.rx.view_span(span))
             stage.paste(nodes, text)
         }
-        .Focus { gained } => stage.activate(nodes, gained)
+        .Focus { gained } => { if gained && !stage.active { l.back = true }; stage.activate(nodes, gained) }
         .Resize { cols, rows, width, height, .. } => {
             if width > 0 && height > 0 && cols > 0 && rows > 0 { stage.pic.images.cell(width / cols, height / rows) }
             stage.pic.images.forget()
@@ -176,6 +192,7 @@ priv fn Line.hear(mut l: Line, mut stage: Stage, nodes: Vec<native.Node>, e: ter
 /// Does what the app asked for besides drawing. Returns whether the terminal is still there.
 priv fn Line.errands(mut l: Line, mut host: terminal.Host, mut stage: Stage) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Process } {
     let ok = true
+    if l.back { l.back = false; ok = host.write(MODES) && (!l.mouse || host.write(MOUSE_MODES)) }
     for e in std.mem.replace(mut stage.errands, []) {
         let out = std.bytes.Bytes.new()
         match e {
@@ -207,22 +224,22 @@ priv fn Line.frame(mut l: Line, mut host: terminal.Host, mut stage: Stage, nodes
     host.show(mut l.screen, bytes)
 }
 
-/// Opens an address with the program the system has for it.
-priv fn open_url(url: str) needs { std.sys.Process } {
-    if !is_address(url) { return }
-    let script = "if [ \"$(uname)\" = Darwin ]; then open \"$1\"; else xdg-open \"$1\"; fi >/dev/null 2>&1 </dev/null &"
-    let _ = (try std.sys.run_argvs([["sh", "-c", script, "sh", url.clone()]], 1)).ok()
+/// The clipboard of the desktop that this program runs on, if there is one and it holds text.
+priv fn outside_text() -> Option<str> needs { std.sys.Process } {
+    let script = "if [ \"$(uname)\" = Darwin ]; then pbpaste; else wl-paste --no-newline || xclip -selection clipboard -out; fi 2>/dev/null </dev/null"
+    let c = std.sys.argv_command(["sh", "-c", script])
+    c.stdout = .Capture
+    c.timeout_ns = 1_000_000_000
+    let got = (try std.sys.run_bytes(c, 0x1000000)).ok()
+    if got is .Some(o) && !o.timed_out && o.stdout.len() > 0 { .Some(std.text.from_utf8_lossy(o.stdout.view_of())) } else { .None }
 }
 
-/// Whether a link names what it leads to by a scheme. Anything else could be taken for an option.
-fn is_address(url: str) -> bool {
-    let i: u64 = 0
-    while i < url.len() {
-        let b = url.byte(i)
-        let letter = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
-        if b == 58 { return i > 1 }
-        if !letter && (i == 0 || !((b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46)) { return false }
-        i += 1
-    }
-    false
+/// Opens an address with the program the system has for it.
+priv fn open_url(url: str) needs { std.sys.Process } {
+    // An app may open files too. Anything else could be taken for an option.
+    let file = url.starts_with("/") || url.starts_with("file:///")
+    let address = if file { url.clone() } else { address_of(url) ?? "" }
+    if address.is_empty() { return }
+    let script = "if [ \"$(uname)\" = Darwin ]; then open \"$1\"; else xdg-open \"$1\"; fi >/dev/null 2>&1 </dev/null &"
+    let _ = (try std.sys.run_argvs([["sh", "-c", script, "sh", move address]], 1)).ok()
 }

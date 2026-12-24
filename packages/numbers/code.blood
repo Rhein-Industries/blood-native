@@ -1,0 +1,249 @@
+// Ported from nsh crates/nsh-base/src/otp_input.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// A one-time code: a fixed number of characters typed or pasted into cells. One text field lies
+/// under the cells and takes the keys, with its caret always at the end; the model tells that field
+/// what to hold and the view what each cell shows.
+namespace numbers
+
+/// Which characters a code takes. Full-width ones count as the ASCII ones they look like.
+@derive(Copy, Eq, Show) pub enum Code.Kind {
+    Numeric
+    /// ASCII letters, made upper case, and digits.
+    Alphanumeric
+}
+
+@derive(Copy, Eq, Show) pub struct Code.Options {
+    /// How many characters the code has.
+    pub length: u64 = 6
+    pub kind: Code.Kind = .Numeric
+    /// Shows bullets for the characters.
+    pub masked: bool = false
+    pub disabled: bool = false
+    /// Into how many groups the cells are split, as evenly as they go.
+    pub groups: u64 = 1
+    /// Shows the caret without blinking, for people who want less motion.
+    pub steady: bool = false
+}
+
+@derive(Eq, Show) pub enum Code.Event {
+    Change(str)
+    /// The last character was filled in. Follows the `Change`.
+    Complete(str)
+    Focus
+    Blur
+}
+
+/// One cell of the code.
+@derive(Eq, Show) pub struct Code.Cell {
+    /// The character, a bullet for a masked one, or nothing.
+    pub text: str = ""
+    pub filled: bool = false
+    /// The cell that takes the next character, while the field has the focus.
+    pub active: bool = false
+    /// Whether the caret shows in it now.
+    pub caret: bool = false
+    pub group: u64 = 0
+}
+
+/// How long the caret shows, and how long it hides, in milliseconds.
+priv const BLINK: f64 = 500.0
+/// How long the caret stays after an edit before it blinks again.
+priv const BLINK_PAUSE: f64 = 300.0
+priv const MASK: str = "•"
+/// How many reported codes can be on their way through the app at once.
+priv const ECHOES: u64 = 16
+
+pub struct Code {
+    priv options: Code.Options
+    /// The code while the app passes none.
+    priv own: str
+    priv given: Option<str>
+    /// The code as the user edited it: what the next edit builds on, also when the app is behind.
+    priv typed: str
+    /// The codes reported and not yet seen back from the app.
+    priv echoes: Vec<str>
+    priv focused: bool
+    /// When the caret hides next, from when it blinks.
+    priv blink: f64
+}
+
+/// A field that starts with `start` and keeps its code itself, until the app passes one to
+/// [[Code.follow]].
+pub fn Code.new(options: Code.Options, start: str) -> Code {
+    Code { options: options, own: start.clone(), given: .None, typed: start.clone(), echoes: [], focused: false, blink: 0.0 }
+}
+
+/// The app's code, to pass on every update, or none while the field keeps its own. A code that the
+/// field reported and that comes back late does not undo what was typed since.
+pub fn Code.follow(mut c: Code, value: Option<str>) {
+    if value == c.given { return }
+    c.given = value.clone()
+    let code = c.value()
+    for i in 0..c.echoes.len() {
+        if c.echoes[i] == code {
+            c.echoes.drop_front(i + 1)
+            return
+        }
+    }
+    c.echoes.clear()
+    c.typed = code
+}
+
+/// New options from the app. Disabling a focused field drops its focus.
+pub fn Code.set_options(mut c: Code, options: Code.Options) -> Vec<Code.Event> {
+    c.options = options
+    if !c.options.disabled || !c.focused { return [] }
+    c.focused = false
+    [.Blur]
+}
+
+/// The code the cells show: the app's, else the field's own.
+pub fn Code.value(c: Code) -> str { c.given.clone() ?? c.own.clone() }
+
+/// What the text field under the cells holds.
+pub fn Code.text(c: Code) -> str { c.typed.clone() }
+
+pub fn Code.is_focused(c: Code) -> bool { c.focused }
+
+/// The user made the text of the field `text`: typed, deleted, pasted, or let the system fill in the
+/// code. Only what changed at the end counts. A whole code at once replaces the old one; anything
+/// shorter is added to it. Show [[Code.text]] in the field afterwards, with the caret at its end.
+pub fn Code.edit(mut c: Code, text: str, now: f64) -> Vec<Code.Event> {
+    let (deleted, inserted) = code_diff(c.typed, text)
+    c.change(deleted, inserted, now)
+}
+
+/// Text typed or pasted at the end, for a host without a text field of its own.
+pub fn Code.insert(mut c: Code, text: str, now: f64) -> Vec<Code.Event> { c.change(0, text, now) }
+
+/// Backspace, for a host without a text field of its own.
+pub fn Code.backspace(mut c: Code, now: f64) -> Vec<Code.Event> { c.change(1, "", now) }
+
+/// The selection of the text field is now `start` to `end`, in bytes. Gives where to put the caret
+/// instead, as nothing is edited in the middle, or none when it is fine. A caret past the end belongs
+/// to an edit that the platform has not told yet.
+pub fn Code.select(c: Code, start: u64, end: u64) -> Option<u64> {
+    let last = c.typed.len
+    if c.options.disabled || (start == end && start >= last) { return .None }
+    .Some(last)
+}
+
+/// The field took the focus. A disabled one must not: the view takes the focus away again.
+pub fn Code.focus(mut c: Code, now: f64) -> Vec<Code.Event> {
+    if c.options.disabled || c.focused { return [] }
+    c.focused = true
+    c.blink = now + BLINK
+    [.Focus]
+}
+
+pub fn Code.blur(mut c: Code) -> Vec<Code.Event> {
+    if !c.focused { return [] }
+    c.focused = false
+    [.Blur]
+}
+
+/// The cells at the time `now`, in milliseconds.
+pub fn Code.cells(c: Code, now: f64) -> Vec<Code.Cell> {
+    let code = scalars(c.value())
+    let length = c.options.length
+    let groups = std.num.min(std.num.max(c.options.groups, 1), std.num.max(length, 1))
+    let active = std.num.min(code.len(), if length > 0 { length - 1 } else { 0 })
+    let caret = c.caret_shows(now)
+    let out: Vec<Code.Cell> = []
+    for i in 0..length {
+        let cell = Code.Cell { filled: i < code.len(), active: c.focused && i == active, group: code_group(i, length, groups) }
+        if cell.filled { cell.text = if c.options.masked { MASK } else { std.text.from_scalar(code[i]) } }
+        cell.caret = cell.active && !cell.filled && caret
+        out.push(cell)
+    }
+    out
+}
+
+/// When the caret next shows or hides, none while it does not blink: when to draw the cells again.
+pub fn Code.next_blink(c: Code, now: f64) -> Option<f64> {
+    if !c.focused || c.options.steady { return .None }
+    if now < c.blink { return .Some(c.blink) }
+    .Some(c.blink + (std.f64.floor((now - c.blink) / BLINK) + 1.0) * BLINK)
+}
+
+/// What a terminal writes in the cell: its slot where it is empty. The terminal's own cursor is the
+/// caret.
+pub fn Code.Cell.terminal_text(cell: Code.Cell) -> str {
+    if !cell.filled { return "·" }
+    if cell.text == MASK { "●" } else { cell.text.clone() }
+}
+
+/// The keyboard for a phone, which also offers the code of a message it got.
+pub fn Code.keyboard(c: Code) -> Keyboard { if c.options.kind == .Numeric { .Digits } else { .Default } }
+
+priv fn Code.caret_shows(c: Code, now: f64) -> bool {
+    if !c.focused || c.options.steady || now < c.blink { return c.focused }
+    std.f64.rem_euclid(std.f64.floor((now - c.blink) / BLINK), 2.0) == 1.0
+}
+
+/// Takes `deleted` characters off the end of the code and adds the ones of `inserted` it can take.
+priv fn Code.change(mut c: Code, deleted: u64, inserted: str, now: f64) -> Vec<Code.Event> {
+    if c.options.disabled { return [] }
+    let next = code_edit(c.typed, deleted, inserted, c.options.length, c.options.kind)
+    if next == c.typed { return [] }
+    c.typed = next.clone()
+    if c.given.is_none() {
+        c.own = next.clone()
+    } else {
+        if c.echoes.len() == ECHOES { c.echoes.drop_front(1) }
+        c.echoes.push(next.clone())
+    }
+    c.blink = now + BLINK_PAUSE
+    if std.text.char_count(next) == c.options.length { return [.Change(next.clone()), .Complete(next)] }
+    [.Change(next)]
+}
+
+/// The group of the cell `i` of `length` in `groups` groups: the first ones take one cell more where
+/// the cells do not go evenly, so 4 cells in 3 groups are 2, 1 and 1.
+priv fn code_group(i: u64, length: u64, groups: u64) -> u64 {
+    let base = length / groups
+    let extra = length % groups
+    let wide = extra * (base + 1)
+    if i < wide { i / (base + 1) } else { extra + (i - wide) / std.num.max(base, 1) }
+}
+
+/// `c` as a character of a code, or none.
+priv fn code_char(c: u32, kind: Code.Kind) -> Option<u32> {
+    let x: u32 = if c >= 0xFF01 && c <= 0xFF5E { c - 0xFEE0 } else { c }
+    if x >= '0' && x <= '9' { return .Some(x) }
+    if kind == .Numeric { return .None }
+    if x >= 'a' && x <= 'z' { return .Some(x - 32) }
+    if x >= 'A' && x <= 'Z' { .Some(x) } else { .None }
+}
+
+/// How many characters `before` lost at its end, and what came in their place, to make it `after`.
+priv fn code_diff(before: str, after: str) -> (u64, str) {
+    let a = scalars(before)
+    let b = scalars(after)
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    (a.len() - same, text_of(b.slice(same, b.len())))
+}
+
+/// `shown` after an edit at its end. A whole code at once takes its place; fewer characters are added
+/// up to `length`.
+priv fn code_edit(shown: str, deleted: u64, inserted: str, length: u64, kind: Code.Kind) -> str {
+    let taken: Vec<u32> = []
+    for c in scalars(inserted) {
+        if code_char(c, kind) is .Some(x) { taken.push(x) }
+    }
+    if length > 0 && taken.len() >= length { return text_of(taken.slice(0, length)) }
+    let code = scalars(shown)
+    code = code.slice(0, code.len() - std.num.min(deleted, code.len()))
+    for c in taken {
+        if code.len() >= length { break }
+        code.push(c)
+    }
+    text_of(code)
+}
+
+priv fn text_of(scalars: Vec<u32>) -> str {
+    let out = ""
+    for c in scalars { out.push_scalar(c) }
+    out
+}

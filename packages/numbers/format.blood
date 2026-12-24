@@ -1,0 +1,336 @@
+// Ported from nsh crates/nsh-js/src/web/format/number.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Numbers as a person reads them, and the way back: grouped, as a percentage or as money, in the
+/// marks of a language. Rounding works on the decimal digits of a value, so `1.005` with two decimals
+/// is `1.01`.
+namespace numbers
+
+/// Which numbers get a sign.
+@derive(Copy, Eq, Show) pub enum Sign {
+    /// The ones that show as less than 0.
+    Negative
+    /// Every one, also 0.
+    Always
+    /// Every one but 0.
+    ExceptZero
+    Never
+}
+
+/// What stands beside the number.
+@derive(Copy, Eq, Show) pub enum Unit {
+    None
+    /// A fraction shown in hundredths: 0.25 is `25%`.
+    Percent
+    Currency
+}
+
+/// How a number is written. Build one with [[Format.number]], [[Format.percent]] or
+/// [[Format.money]], and change what should differ.
+@derive(Eq, Show) pub struct Format {
+    pub symbols: Symbols = Symbols {}
+    pub unit: Unit = .None
+    /// The currency's symbol or code, for `Unit.Currency`.
+    pub currency: str = ""
+    /// Zeros fill up to this many decimals.
+    pub min_decimals: u64 = 0
+    /// Decimals beyond this many are rounded away. For a percentage they are those of the number
+    /// shown, not of the fraction.
+    pub max_decimals: u64 = 3
+    pub grouping: bool = true
+    pub sign: Sign = .Negative
+}
+
+/// `1,234.5` in the language of `tag`, with at most 3 decimals.
+pub fn Format.number(tag: str) -> Format { Format { symbols: symbols(tag) } }
+
+/// `25%` in the language of `tag`, for the value 0.25.
+pub fn Format.percent(tag: str) -> Format { Format { symbols: symbols(tag), unit: .Percent, max_decimals: 0 } }
+
+/// `$$1,234.50` in the language of `tag`, with the decimals of the ISO 4217 currency `code`.
+pub fn Format.money(tag: str, code: str) -> Format {
+    Format {
+        symbols: symbols(tag)
+        unit: .Currency
+        currency: currency_symbol(tag, code, false)
+        min_decimals: currency_digits(code)
+        max_decimals: currency_digits(code)
+    }
+}
+
+/// The same format with exactly `n` decimals.
+pub fn Format.with_decimals(f: Format, n: u64) -> Format { Format { min_decimals: n, max_decimals: n, ..f.clone() } }
+
+/// `v` as text.
+pub fn Format.text(f: Format, v: f64) -> str {
+    let s = f.symbols.clone()
+    let number = ""
+    let zero = false
+    if std.f64.is_nan(v) {
+        number = s.nan.clone()
+        zero = true
+    } else if std.f64.is_infinite(v) {
+        number = "∞"
+    } else {
+        let d = Decimal.of(std.f64.abs(v))
+        if f.unit == .Percent { d.shift(2) }
+        d.round(std.num.max(f.min_decimals, f.max_decimals))
+        zero = d.is_zero()
+        number = f.digits(d)
+    }
+    let negative = v < 0.0 || std.f64.to_bits(v) >> 63 == 1 && !std.f64.is_nan(v)
+    let out = match f.sign {
+        .Negative => if negative && !zero { s.minus.clone() } else { "" }
+        .Always => if negative { s.minus.clone() } else { s.plus.clone() }
+        .ExceptZero => if zero { "" } else if negative { s.minus.clone() } else { s.plus.clone() }
+        .Never => ""
+    }
+    match f.unit {
+        .None => out.push(number)
+        .Percent => if s.percent_before {
+            out.push(s.percent)
+            out.push(number)
+        } else {
+            out.push(number)
+            out.push(s.percent)
+        }
+        .Currency => if s.currency_before {
+            out.push(s.currency_mark)
+            out.push(f.currency)
+            out.push(if s.currency_space.is_empty() && needs_space(f.currency) { "\u{a0}" } else { s.currency_space.clone() })
+            out.push(number)
+        } else {
+            out.push(number)
+            out.push(if s.currency_space.is_empty() { "\u{a0}" } else { s.currency_space.clone() })
+            out.push(f.currency)
+        }
+    }
+    out
+}
+
+/// The number `text` reads as in this format, or none where there is none yet: `1,234.5`, `$$ 12`,
+/// `25%`, also with the unit left out. Group separators are skipped wherever they are among the
+/// whole digits, as they are while someone edits a grouped number. A point or a comma that is not
+/// the group separator is the decimal separator, whichever of them the language uses.
+pub fn Format.parse(f: Format, text: str) -> Option<f64> {
+    let plain = f.plain(text)?
+    if !has_digit(plain) { return .None }
+    if f.unit == .Percent { plain.push("e-2") }
+    let v = std.num.parse_f64(plain) catch { std.Malformed => { return .None } }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// Whether `text` is a number in this format or on the way to one: `-`, `$$`, `1,`.
+pub fn Format.accepts(f: Format, text: str) -> bool { f.plain(text).is_some() }
+
+/// The value that `v` has once written and read back: `v` without the decimals this format drops.
+pub fn Format.rounded(f: Format, v: f64) -> f64 { f.parse(f.text(v)) ?? v }
+
+/// `text` as a plain number, or a text on the way to one, or none.
+priv fn Format.plain(f: Format, text: str) -> Option<str> {
+    let t = ascii_number_text(f.latin(text))
+    match f.unit {
+        .None => {}
+        .Percent => { t = t.replace("%", "").replace("\u{66a}", "") }
+        .Currency => { t = f.without_currency(t) }
+    }
+    let decimal = f.decimal()
+    let group = f.group()
+    let out = ""
+    let signed = false
+    let started = false
+    let pointed = false
+    // A space is part of the number only between its whole digits.
+    let spaced = false
+    for c in t.chars() {
+        let digit = c >= '0' && c <= '9'
+        if (c == '-' || c == '+') && !signed && !started {
+            signed = true
+            out.push_char(c)
+        } else if digit {
+            if spaced && (pointed || !is_space(group)) { return .None }
+            started = true
+            spaced = false
+            out.push_char(c)
+        } else if is_space(c) {
+            spaced = started
+        } else if f.grouping && same_mark(c, group) && started && !pointed {
+            spaced = false
+        } else if (c == decimal || ((c == '.' || c == ',') && !(f.grouping && c == group))) && !pointed && !spaced {
+            started = true
+            pointed = true
+            out.push(".")
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// `text` with this language's digits as `0` to `9` and without invisible marks.
+priv fn Format.latin(f: Format, text: str) -> str {
+    let digits = scalars(f.symbols.digits)
+    let out = ""
+    for c: u32 in text.chars() {
+        if c == 0x200E || c == 0x200F || c == 0x61C { continue }
+        let digit: u32 = c
+        for i in 0..digits.len() {
+            if digits[i] == c { digit = '0' + i.to_u32() }
+        }
+        out.push_scalar(digit)
+    }
+    out
+}
+
+priv fn Format.without_currency(f: Format, text: str) -> str {
+    let symbol = ascii_number_text(f.latin(f.currency))
+    if symbol.is_empty() { return text.clone() }
+    let .Some(at) = index_of(text, symbol) else { return text.clone() }
+    let out: str = text[0..at].clone()
+    out.push(text[at + symbol.len..text.len])
+    out
+}
+
+priv fn Format.decimal(f: Format) -> u32 {
+    let s = f.symbols.clone()
+    first_scalar(if f.unit == .Currency && !s.currency_decimal.is_empty() { s.currency_decimal } else { s.decimal })
+}
+
+priv fn Format.group(f: Format) -> u32 {
+    let s = f.symbols.clone()
+    first_scalar(if f.unit == .Currency && !s.currency_group.is_empty() { s.currency_group } else { s.group })
+}
+
+priv fn first_scalar(text: str) -> u32 {
+    if text.is_empty() { 0 } else { std.text.scalar_at(text, 0) }
+}
+
+priv fn scalars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in text.chars() { out.push(c) }
+    out
+}
+
+priv fn is_space(c: u32) -> bool { c == ' ' || c == '\t' || c == 0xA0 || c == 0x202F || c == 0x2009 }
+
+priv fn same_mark(a: u32, b: u32) -> bool {
+    a == b || ((a == '\'' || a == 0x2019) && (b == '\'' || b == 0x2019))
+}
+
+/// The digits of `d` with separators, in the digits of the language.
+priv fn Format.digits(f: Format, d: Decimal) -> str {
+    let digits = scalars(f.symbols.digits)
+    let whole = d.whole()
+    let grouped = f.grouping && whole.len >= 3 + f.symbols.min_grouping
+    let out = ""
+    for i in 0..whole.len {
+        let left = whole.len - i
+        if grouped && i > 0 && starts_group(left, f.symbols.indian) { out.push_scalar(f.group()) }
+        out.push_scalar(digits.get(((whole.byte(i) - '0').to_u64())) ?? whole.byte(i).to_u32())
+    }
+    let fraction = d.fraction(f.min_decimals)
+    if fraction.is_empty() { return out }
+    out.push_scalar(f.decimal())
+    for i in 0..fraction.len {
+        out.push_scalar(digits.get((fraction.byte(i) - '0').to_u64()) ?? fraction.byte(i).to_u32())
+    }
+    out
+}
+
+/// Whether a separator goes before the last `left` digits.
+priv fn starts_group(left: u64, indian: bool) -> bool {
+    if indian && left > 3 { (left - 3) % 2 == 0 } else { left % 3 == 0 }
+}
+
+/// Whether a currency that ends like this needs a space before digits: letters and a dot do (`USD`,
+/// `Fr.`), currency signs do not.
+priv fn needs_space(currency: str) -> bool {
+    let last = if currency.is_empty() { 0 } else { std.text.scalar_at(currency, std.text.char_start_before(currency, currency.len)) }
+    let sign = last == '$' || (last >= 0xA2 && last <= 0xA5) || last == 0x58F || last == 0x60B || last == 0x9F2 || last == 0x9F3
+        || last == 0xE3F || last == 0x17DB || (last >= 0x20A0 && last <= 0x20C0) || last == 0xFDFC
+        || last == 0xFFE0 || last == 0xFFE1 || last == 0xFFE5 || last == 0xFFE6
+    last != 0 && !sign && !is_space(last)
+}
+
+/// A number of 0 or more as its decimal digits: `0.` followed by `digits`, times 10 to the `point`.
+priv struct Decimal { digits: str, point: i64 }
+
+/// The shortest digits that read back as `v`.
+priv fn Decimal.of(v: f64) -> Decimal {
+    let text = number_text(v)
+    let point = (index_of(text, ".") ?? text.len).to_i64()
+    let digits = text.replace(".", "")
+    let zeros: u64 = 0
+    while zeros < digits.len && digits.byte(zeros) == '0' { zeros += 1 }
+    Decimal { digits: digits[zeros..digits.len].clone(), point: point - zeros.to_i64() }
+}
+
+/// Times 10 to the `n`.
+priv fn Decimal.shift(mut d: Decimal, n: i64) { d.point += n }
+
+priv fn Decimal.is_zero(d: Decimal) -> bool { std.text.trim_matches(d.digits, "0").is_empty() }
+
+/// Rounds to `decimals`, halves away from 0.
+priv fn Decimal.round(mut d: Decimal, decimals: u64) {
+    let keep = d.point + decimals.to_i64()
+    if keep < 0 {
+        d.digits = ""
+        return
+    }
+    let n = keep.to_u64()
+    if n >= d.digits.len { return }
+    let up = d.digits.byte(n) >= '5'
+    let kept: str = d.digits[0..n].clone()
+    if up {
+        // The digits before a run of nines go up by one, the nines become nothing.
+        let end = n
+        while end > 0 && kept.byte(end - 1) == '9' { end -= 1 }
+        if end == 0 {
+            kept = "1"
+            d.point += 1
+        } else {
+            let last = kept.byte(end - 1) + 1
+            kept = kept[0..end - 1].clone()
+            kept.push_byte(last & 127)
+        }
+    }
+    d.digits = kept
+}
+
+/// The digits before the point, `0` where there are none.
+priv fn Decimal.whole(d: Decimal) -> str {
+    if d.point <= 0 || d.is_zero() { return "0" }
+    let n = d.point.to_u64()
+    if n <= d.digits.len { return d.digits[0..n].clone() }
+    "${d.digits}${std.text.repeat("0", n - d.digits.len)}"
+}
+
+/// The digits after the point without trailing zeros, but at least `min` of them.
+priv fn Decimal.fraction(d: Decimal, min: u64) -> str {
+    let out = ""
+    if !d.is_zero() {
+        if d.point < 0 { out.push(std.text.repeat("0", (0 - d.point).to_u64())) }
+        let from = if d.point > 0 { std.num.min(d.point.to_u64(), d.digits.len) } else { 0 }
+        out.push(d.digits[from..d.digits.len])
+    }
+    let end = out.len
+    while end > min && out.byte(end - 1) == '0' { end -= 1 }
+    out = out[0..end].clone()
+    if out.len < min { out.push(std.text.repeat("0", min - out.len)) }
+    out
+}
+
+/// The number `text`, rounded to `max` decimals if it has more, but with at least `min` of those left.
+priv fn cut(text: str, max: u64, min: u64) -> str {
+    if fraction_digits(text) <= max { return text.clone() }
+    let v = parse_number(text) ?? 0.0
+    let d = Decimal.of(std.f64.abs(v))
+    d.round(max)
+    let fraction = d.fraction(std.num.min(min, max))
+    let out = if v < 0.0 && !d.is_zero() { "-" } else { "" }
+    out.push(d.whole())
+    if !fraction.is_empty() {
+        out.push(".")
+        out.push(fraction)
+    }
+    out
+}

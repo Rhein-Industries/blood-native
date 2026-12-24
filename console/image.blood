@@ -17,12 +17,12 @@ priv struct Hung {
     pixels: Vec<u8>
     /// The number the terminal knows it by, `0` for half blocks.
     number: u32
-    seen: bool
 }
 
 pub struct Gallery {
-    priv arts: Map<str, u64>
-    priv list: Vec<Art> = []
+    priv arts: Map<str, Art>
+    /// Bytes of all pictures in `arts`.
+    priv held: u64 = 0
     priv hung: Map<u64, Hung>
     /// Whether the terminal shows pixels, and how many a cell has.
     pub graphics: bool = false
@@ -36,19 +36,18 @@ pub struct Gallery {
 pub fn Gallery.new() -> Gallery { Gallery { arts: Map.new(), hung: Map.new() } }
 
 /// Whether the image at `uri` was looked for already, found or not.
-pub fn Gallery.knows(g: Gallery, uri: str) -> bool { g.arts.lookup_str(uri).is_some() }
+pub fn Gallery.knows(g: Gallery, uri: str) -> bool { g.arts.contains(uri) }
 
 /// Takes in the content of an image file. What cannot be read is shown by its label.
 pub fn Gallery.add(mut g: Gallery, uri: str, bytes: [u8]) {
     let art = (try image.decode(bytes, image.Caps {})).ok()
-    g.arts.insert(uri.clone(), g.list.len())
-    g.list.push(Art { image: move art })
+    if art is .Some(i) { g.held += i.pixels.len() }
+    g.arts.insert(uri.clone(), Art { image: move art })
 }
 
 /// The size in pixels of an image that was loaded.
 pub fn Gallery.size(g: Gallery, uri: str) -> (u32, u32) {
-    let .Some(at) = g.arts.lookup_str(uri) else { return (0, 0) }
-    match g.list[at].image { .Some(i) => (i.w, i.h), .None => (0, 0) }
+    if g.arts.get_view(uri) is .Some(a) && a.image is .Some(i) { (i.w, i.h) } else { (0, 0) }
 }
 
 /// The points an image of `pixels` takes: as large as it is, or in its proportions if one side is
@@ -93,8 +92,23 @@ pub fn Gallery.load(mut g: Gallery, nodes: Vec<native.Node>) needs { std.sys.Fs 
         if i.uri.is_empty() || g.knows(i.uri) { continue }
         let file = (try std.sys.Fs.read_regular_bounded(i.uri, LARGEST)).ok() ?? std.bytes.Bytes.new()
         g.add(i.uri, file.view_of())
+        if g.held > MOST { g.drop_unused(nodes) }
     }
 }
+
+/// Pictures that are not in use are kept up to this many bytes, for when they come back.
+priv const MOST: u64 = 0x4000000
+
+priv fn Gallery.drop_unused(mut g: Gallery, nodes: Vec<native.Node>) {
+    let used: Set<str> = Set.new()
+    for n in nodes { if n.content is .Image(i) { let _ = used.insert(i.uri.clone()) } }
+    let old: Vec<str> = []
+    for uri in g.arts.keys_view() { if !used.contains(uri) { old.push(uri.clone()) } }
+    for uri in old { if g.arts.remove(uri) is .Some(a) && a.image is .Some(i) { g.held -= i.pixels.len() } }
+}
+
+/// A box of more cells than this along a side is no picture any more.
+priv const WIDEST: i64 = 2048
 
 /// Brings the images in sight to the size they are shown in.
 pub fn Gallery.hang(mut g: Gallery, nodes: Vec<native.Node>, sheet: Sheet, depth: terminal.ColorDepth) {
@@ -105,10 +119,9 @@ pub fn Gallery.hang(mut g: Gallery, nodes: Vec<native.Node>, sheet: Sheet, depth
         let place = sheet.places[i]
         let r = place.inner
         if !place.shown || place.seen().is_empty() || r.is_empty() || depth == .Mono || depth == .C16 { continue }
-        let .Some(at) = g.arts.lookup_str(x.uri) else { continue }
+        if !g.knows(x.uri) || r.width() > WIDEST || r.height() > WIDEST { continue }
         if g.hung.get_view(nodes[i].id) is .Some(h) && h.uri == x.uri && h.cols == r.width() && h.rows == r.height() && h.fit == x.fit && h.tint == x.tint && h.density == x.density { continue }
         g.take_down(nodes[i].id)
-        let .Some(art) = g.list[at].image else { continue }
         let real = g.graphics && depth == .Truecolor && r.width() <= 297 && r.height() <= 297
         let w = r.width().to_u32() * (if real { g.cell_w } else { 1 })
         let h = r.height().to_u32() * (if real { g.cell_h } else { 2 })
@@ -117,8 +130,9 @@ pub fn Gallery.hang(mut g: Gallery, nodes: Vec<native.Node>, sheet: Sheet, depth
             w = std.num.max((w.to_f64() * k).to_u32(), 1)
             h = std.num.max((h.to_f64() * k).to_u32(), 1)
         }
-        let pixels = fitted(art, x, r.width().to_f64() * CELL_W, r.height().to_f64() * CELL_H, w, h)
-        let hung = Hung { uri: x.uri.clone(), cols: r.width(), rows: r.height(), fit: x.fit, tint: x.tint, density: x.density, pixels: [], number: 0, seen: true }
+        let pixels: Vec<u8> = []
+        if g.arts.get_view(x.uri) is .Some(a) && a.image is .Some(art) { pixels = fitted(art, x, r.width().to_f64() * CELL_W, r.height().to_f64() * CELL_H, w, h) } else { continue }
+        let hung = Hung { uri: x.uri.clone(), cols: r.width(), rows: r.height(), fit: x.fit, tint: x.tint, density: x.density, pixels: [], number: 0 }
         if real {
             g.last = g.last % 0xffffff + 1
             hung.number = g.last
@@ -142,8 +156,9 @@ pub fn Gallery.cell(mut g: Gallery, w: u32, h: u32) {
     g.forget()
 }
 
-/// Everything has to be sent again, as after another program had the screen.
-pub fn Gallery.forget(mut g: Gallery) { g.hung.clear() }
+/// Everything has to be sent again, as after another program had the screen. The terminal forgets
+/// what it was sent before.
+pub fn Gallery.forget(mut g: Gallery) { for id in g.hung.keys() { g.take_down(id) } }
 
 priv fn Gallery.take_down(mut g: Gallery, id: u64) {
     let was = g.hung.remove(id)

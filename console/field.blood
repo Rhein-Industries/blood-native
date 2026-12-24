@@ -6,6 +6,8 @@ namespace console
 /// How a drag grows the selection: after a double click by words, after a triple click by lines.
 @derive(Copy, Eq, Show) pub enum Unit { Char, Word, Line }
 
+/// Bytes that the steps of one field may hold for undoing them.
+priv const LARGEST_PAST: u64 = 0x1000000
 priv struct Past { text: str, caret: u64 }
 
 pub struct Entry {
@@ -65,6 +67,10 @@ pub fn Entry.sync(mut e: Entry, text: str) {
 priv fn Entry.leave(mut e: Entry) {
     if e.text == e.agreed { e.agreed_at = e.caret; e.agreed_past = e.past.len() }
 }
+
+// The characters next to a caret, which may be at an end of the text.
+priv fn after(text: str, at: u64) -> u64 { if at < text.len() { std.text.next_grapheme(text, at) } else { text.len() } }
+priv fn before(text: str, at: u64) -> u64 { if at > 0 { std.text.prev_grapheme(text, at) } else { 0 } }
 
 /// The start of the character that byte `at` is in.
 priv fn snap(text: str, at: u64) -> u64 {
@@ -128,7 +134,7 @@ priv fn Entry.replace(mut e: Entry, a: u64, b: u64, text: str, rules: Rules, typ
         let room = if used >= rules.max_len { 0 } else { rules.max_len - used }
         if letters(clean) > room {
             let end: u64 = 0
-            for _ in 0..room { end = std.text.next_grapheme(clean, end) }
+            for _ in 0..room { end = after(clean, end) }
             while end > 0 && letters(clean[0..end]) > room { end = std.text.prev_grapheme(clean, end) }
             clean = clean[0..end].clone()
         }
@@ -137,7 +143,14 @@ priv fn Entry.replace(mut e: Entry, a: u64, b: u64, text: str, rules: Rules, typ
     e.leave()
     if !(typed && e.typing && a == b) {
         e.past.push(Past { text: e.text.clone(), caret: e.caret })
-        if e.past.len() > 200 { let _ = e.past.remove(0) catch { NotFound { .. } => return false } }
+        // Each step is a whole copy, so a large text goes back fewer of them.
+        let most = std.num.clamp(LARGEST_PAST / (e.text.len() + 1), 4, 200)
+        if e.past.len() > most {
+            let extra = e.past.len() - most
+            for i in extra..e.past.len() { e.past.swap(i - extra, i) }
+            e.past.truncate(most)
+            e.agreed_past = if e.agreed_past > extra { e.agreed_past - extra } else { 0 }
+        }
     }
     e.next.clear()
     let after = "${e.text[0..a]}${clean}${e.text[b..e.text.len()]}"
@@ -375,7 +388,7 @@ priv fn Entry.go(mut e: Entry, to: u64, extend: bool) -> Typed { e.move_to(to, e
 priv fn Entry.aside(mut e: Entry, back: bool, extend: bool) -> Typed {
     let (a, b) = e.range()
     if a != b && !extend { return e.go(if back { a } else { b }, false) }
-    e.go(if back { std.text.prev_grapheme(e.text, e.caret) } else { std.text.next_grapheme(e.text, e.caret) }, extend)
+    e.go(if back { before(e.text, e.caret) } else { after(e.text, e.caret) }, extend)
 }
 
 /// Handles a key in a field that is shown as `l` in `height` rows: the keys of a shell's line and
@@ -398,14 +411,14 @@ pub fn Entry.key(mut e: Entry, k: native.Key, l: Lines, rules: Rules, height: u6
         }
         "Tab" | "Escape" => return .No
         "Backspace" => {
-            if (plain || (ctrl && shift)) { return done(e.erase(std.text.prev_grapheme(e.text, e.caret), rules)) }
+            if (plain || (ctrl && shift)) { return done(e.erase(before(e.text, e.caret), rules)) }
             if ctrl || alt { return if e.anchor != e.caret { done(e.erase(0, rules)) } else { let to = if rules.password { 0 } else { word_before(e.text, e.caret) }; e.kill(to, rules, mut desk) } }
             if command { return e.kill(home, rules, mut desk) }
             return .No
         }
         "Delete" => {
             if shift && plain { return e.cut(rules, mut desk) }
-            if plain { return done(e.erase(std.text.next_grapheme(e.text, e.caret), rules)) }
+            if plain { return done(e.erase(after(e.text, e.caret), rules)) }
             if ctrl || alt { return if e.anchor != e.caret { done(e.erase(0, rules)) } else { let to = if rules.password { n } else { word_after(e.text, e.caret) }; e.kill(to, rules, mut desk) } }
             return .No
         }
@@ -451,14 +464,15 @@ pub fn Entry.key(mut e: Entry, k: native.Key, l: Lines, rules: Rules, height: u6
             "e" => return e.go(end, false)
             "b" => return e.aside(true, false)
             "f" => return e.aside(false, false)
-            "d" => return done(e.erase(std.text.next_grapheme(e.text, e.caret), rules))
-            "h" => return done(e.erase(std.text.prev_grapheme(e.text, e.caret), rules))
-            "k" => return e.kill(if end == e.caret && rules.multiline { std.text.next_grapheme(e.text, e.caret) } else { end }, rules, mut desk)
+            "d" => return done(e.erase(after(e.text, e.caret), rules))
+            "h" => return done(e.erase(before(e.text, e.caret), rules))
+            "k" => return e.kill(if end == e.caret && rules.multiline { after(e.text, e.caret) } else { end }, rules, mut desk)
             "u" => return e.kill(home, rules, mut desk)
             "w" => return if e.anchor != e.caret { done(e.erase(0, rules)) } else { let to = if rules.password { 0 } else { blank_before(e.text, e.caret) }; e.kill(to, rules, mut desk) }
             "y" => return done(e.insert(desk.killed, rules))
             "t" => return done(e.swap(rules))
             "_" | "/" => return done(e.undo(rules))
+            "n" | "p" => if rules.multiline { e.climb(l, if name == "p" { -1 } else { 1 }, false); return .Moved }
             _ => {}
         }
     }

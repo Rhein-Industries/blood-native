@@ -1,0 +1,204 @@
+/// What a text view keeps between updates: its text read into blocks, and each block ready to draw. An
+/// update that adds to the text reads and makes again only the block that is being written.
+namespace textview
+
+@derive(Copy, Eq, Show) pub enum Format { Markdown, Html }
+
+pub struct View {
+    priv stream: Option<markup.MarkdownStream> = .None
+    /// The source, for HTML, and what it was read with.
+    priv source: str = ""
+    priv format: Format = .Markdown
+    priv options: markup.Options = markup.Options {}
+    priv extensions: Vec<markup.Extension> = []
+    /// For documents that were not written as Markdown.
+    priv document: markup.Document = markup.Document {}
+    /// Which document of the app it shows, by the app's own count.
+    priv edition: Option<u64> = .None
+    pub blocks: Vec<Shown> = []
+    pub notes: Vec<Note> = []
+    /// How often a block was made ready, for tests.
+    pub made: u64 = 0
+    /// Disclosures that the user opened or closed, by the node.
+    pub folds: std.Map<u64, bool> = std.Map.new()
+    /// The block of code that was copied, and until when that shows.
+    pub copied: Option<(u64, f64)> = .None
+    /// The sizes of pictures as they are, by their file.
+    pub sizes: std.Map<str, layout.Size> = std.Map.new()
+    /// The match that the page was last scrolled to.
+    pub revealed: Option<(u64, u64)> = .None
+    /// The area it is in, and whether that belongs to something around it.
+    pub area: u64 = 0
+    pub nested: bool = false
+}
+
+/// A footnote ready to draw.
+pub struct Note { pub label: str, pub index: u32, pub blocks: Vec<Shown> }
+
+pub fn View.new() -> View { View {} }
+
+/// Shows `source`. Text that only grew keeps its blocks.
+pub fn View.read(mut v: View, source: str, format: Format, options: markup.Options, extensions: Vec<markup.Extension>) {
+    v.edition = .None
+    let same = v.format == format && v.options == options && v.extensions == extensions
+    if format == .Html {
+        if same && v.stream.is_none() && v.source == source && (v.blocks.len() > 0 || source.is_empty()) { return }
+        v.start(format, options, extensions)
+        v.source = source.clone()
+        v.document = markup.Parser.new(options, extensions.clone()).html(source)
+        v.show_document()
+        return
+    }
+    let stream = match std.mem.replace(mut v.stream, .None) {
+        .Some(s) if same => move s
+        .Some(s) if v.ended(options) && v.extensions == extensions && v.format == format => {
+            // The text is complete: what is as it was keeps its views.
+            let done = move s
+            let _ = done.finish()
+            v.options = options
+            move done
+        }
+        _ => {
+            v.start(format, options, extensions)
+            markup.MarkdownStream.new(markup.Parser.new(options, extensions.clone()))
+        }
+    }
+    let _ = stream.update(source)
+    let old = std.mem.take(mut v.blocks)
+    let at: u64 = 0
+    for b in stream.blocks {
+        // Blocks go and come at the end, so what is kept comes in the same order.
+        while at < old.len() && old[at].id < b.id { at += 1 }
+        if at < old.len() && old[at].id == b.id && old[at].revision == b.revision { v.blocks.push(std.mem.replace(mut old[at], nothing())) }
+        else { v.made += 1; v.blocks.push(show(b.id, b.revision, b.block)) }
+    }
+    v.show_notes(stream.footnotes)
+    v.stream = .Some(move stream)
+}
+
+/// Whether nothing but the end of the stream is new in `options`.
+priv fn View.ended(v: View, options: markup.Options) -> bool {
+    let was = v.options
+    if !was.streaming || options.streaming { return false }
+    was.streaming = false
+    was == options
+}
+
+/// Shows a document that the app made. `edition` says when it is another one.
+pub fn View.take(mut v: View, document: markup.Document, edition: u64) {
+    if v.edition == .Some(edition) { return }
+    v.stream = .None
+    v.edition = .Some(edition)
+    v.document = document.clone()
+    v.show_document()
+}
+
+priv fn View.start(mut v: View, format: Format, options: markup.Options, extensions: Vec<markup.Extension>) {
+    v.stream = .None
+    v.format = format
+    v.options = options
+    v.extensions = extensions.clone()
+    v.document = markup.Document {}
+}
+
+/// Blocks that say the same as the one in their place before stay.
+priv fn View.show_document(mut v: View) {
+    let old = std.mem.take(mut v.blocks)
+    let text = Fingerprint {}
+    for i in 0..v.document.blocks.len() {
+        let mark = text.of(v.document.blocks[i])
+        if i < old.len() && old[i].revision == mark { v.blocks.push(std.mem.replace(mut old[i], nothing())) }
+        else { v.made += 1; v.blocks.push(show(i, mark, v.document.blocks[i])) }
+    }
+    let notes = v.document.footnotes.clone()
+    v.show_notes(notes)
+}
+
+priv fn nothing() -> Shown { Shown { id: 0, revision: 0, piece: .Rule, len: 0, tasks: 0 } }
+
+/// A number that stands for all a block says.
+priv struct Fingerprint {}
+priv fn Fingerprint.of(_f: Fingerprint, block: markup.Block) -> u64 {
+    let json = markup.Document.new([block.clone()]).to_json()
+    std.hash.wyhash(json, 0)
+}
+
+priv fn View.show_notes(mut v: View, notes: Vec<markup.Footnote>) {
+    let old = std.mem.take(mut v.notes)
+    let text = Fingerprint {}
+    for i in 0..notes.len() {
+        let blocks: Vec<Shown> = []
+        for k in 0..notes[i].children.len() {
+            let mark = text.of(notes[i].children[k])
+            if i < old.len() && k < old[i].blocks.len() && old[i].blocks[k].revision == mark {
+                blocks.push(std.mem.replace(mut old[i].blocks[k], nothing()))
+            } else { v.made += 1; blocks.push(show(k, mark, notes[i].children[k])) }
+        }
+        v.notes.push(Note { label: notes[i].label.clone(), index: notes[i].index, blocks: move blocks })
+    }
+}
+
+/// What it shows, as a document.
+pub fn View.document(v: View) -> markup.Document { if v.stream is .Some(s) { s.document() } else { v.document.clone() } }
+
+/// The text as it was written, if it was.
+pub fn View.source(v: View, format: Format) -> Option<str> {
+    if format != v.format || v.edition.is_some() { return .None }
+    if v.stream is .Some(s) { .Some(s.source()) } else { .Some(v.source.clone()) }
+}
+
+/// Where the plain text of each block starts in that of the document, footnotes at the end.
+pub fn View.starts(v: View) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    for i in 0..v.blocks.len() {
+        if i > 0 { at += 2 }
+        out.push(at)
+        at += v.blocks[i].len
+    }
+    for n in v.notes {
+        for b in n.blocks {
+            if at > 0 { at += 2 }
+            out.push(at)
+            at += b.len
+        }
+    }
+    move out
+}
+
+/// Whether anything in it can be pressed.
+pub fn View.has_links(v: View) -> bool {
+    for b in v.blocks { if piece_has_links(b.piece) { return true } }
+    for n in v.notes { for b in n.blocks { if piece_has_links(b.piece) { return true } } }
+    false
+}
+
+priv fn any_has_links(pieces: Vec<Piece>) -> bool {
+    for p in pieces { if piece_has_links(p) { return true } }
+    false
+}
+
+priv fn piece_has_links(p: Piece) -> bool {
+    match p {
+        .Text { flow, .. } | .Heading { flow, .. } => flow.links.len() > 0
+        .Group(inside) => any_has_links(inside)
+        .Quote { children, .. } | .Node { children, .. } => any_has_links(children)
+        // A summary opens and closes at a press on its text.
+        .Details { .. } => true
+        .List { items, .. } => {
+            for item in items { if any_has_links(item.children) { return true } }
+            false
+        }
+        .Table(t) => {
+            if row_has_links(t.head) { return true }
+            for row in t.rows { if row_has_links(row) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn row_has_links(row: Vec<Cell>) -> bool {
+    for cell in row { for bit in cell.bits { if bit is .Text(f) && f.links.len() > 0 { return true } } }
+    false
+}

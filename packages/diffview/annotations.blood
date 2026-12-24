@@ -1,0 +1,192 @@
+// Ported from nsh crates/nsh-base/src/diff/controller.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What an app shows under lines, as review comments, and how tall it is there.
+///
+/// An app only lays out what is in view. The others take the mean height of those it did lay out, so
+/// that the rows below are about where they will be.
+namespace diffview
+
+/// Something under a line of a side. Several under one line stack in the order they are given.
+@derive(Eq, Show)
+pub struct Annotation {
+    /// Its own among all of them.
+    pub id: str = ""
+    pub side: Side = .New
+    /// The line in the text of its side, from 0.
+    pub line: u64 = 0
+}
+
+/// Under which row an annotation is, and how far below its lines.
+@derive(Copy, Eq, Show)
+priv struct Under { row: u64, below: f64 }
+
+/// The annotations of a view: where they are, and the heights they laid out.
+priv struct Cards {
+    list: Vec<Annotation> = []
+    /// `None` for one whose line does not show.
+    placed: Vec<Option<Under>> = []
+    /// The first with each id.
+    index: Map<str, u64> = Map.new()
+    /// Those under each row, in order.
+    in_row: Map<u64, Vec<u64>> = Map.new()
+    /// Heights stay for a while when their annotation goes: it may come back with its file.
+    heights: Map<str, f64> = Map.new()
+    /// Those with a height from another width. It still places their own row but is no estimate.
+    stale: Set<str> = Set.new()
+    /// Those that laid out empty while the view scrolls to a target: their content is still to come.
+    held: Set<str> = Set.new()
+    /// Those with a new height since the rows were placed.
+    reported: Vec<str> = []
+    /// Those made once. They stay while their line shows, for what a person typed in them.
+    made: Set<str> = Set.new()
+    /// The first row whose height the last heights changed.
+    moved_from: Option<u64> = .None
+}
+
+/// The height of an annotation that has none yet: the mean of those at this width, else of all.
+/// An empty one says nothing about the others.
+priv fn estimated(c: Cards) -> f64 {
+    let sum = 0.0
+    let count: u64 = 0
+    let sum_all = 0.0
+    let count_all: u64 = 0
+    for a in c.list {
+        let height = c.heights.lookup(a.id) ?? 0.0
+        if height <= 0.0 { continue }
+        sum_all += height
+        count_all += 1
+        if c.stale.contains(a.id) { continue }
+        sum += height
+        count += 1
+    }
+    if count > 0 { sum / count.to_f64() } else if count_all > 0 { sum_all / count_all.to_f64() } else { 0.0 }
+}
+
+/// Forgets what is left of annotations that are gone. Their heights go once there are many.
+priv fn set_cards(mut c: Cards, move list: Vec<Annotation>) {
+    c.list = move list
+    if c.heights.is_empty() && c.made.is_empty() { return }
+    let ids: Set<str> = Set.new()
+    for a in c.list { ids.insert(a.id.clone()) }
+    c.made.retain(|id: str| -> bool { ids.contains(id) })
+    c.held.retain(|id: str| -> bool { ids.contains(id) })
+    if c.heights.len() > 1024 + 4 * ids.len() {
+        for id in c.heights.keys() { if !ids.contains(id) { c.heights.remove(id) } }
+        c.stale.retain(|id: str| -> bool { ids.contains(id) })
+    }
+}
+
+/// Takes the height that an annotation laid out. Returns whether it is the first new one since the rows
+/// were placed. `aiming`: the view scrolls to a target, and an empty one keeps the height it had.
+priv fn take_height(mut c: Cards, id: str, height: f64, aiming: bool) -> bool {
+    let known = c.heights.lookup(id)
+    if aiming && height <= 0.0 && known is .Some(h) && h > 0.0 {
+        c.held.insert(id.clone())
+        return false
+    }
+    c.held.remove(id)
+    let stale = c.stale.remove(id)
+    if !stale && known is .Some(h) && (h - height).abs() < 0.5 { return false }
+    c.heights.insert(id.clone(), height)
+    c.reported.push(id.clone())
+    c.reported.len() == 1
+}
+
+/// The view is where it scrolled to: what is still empty is as tall as that. Returns whether rows have
+/// to be placed again.
+priv fn release_held(mut c: Cards) -> bool {
+    let held = c.held.items()
+    c.held.clear()
+    for id in held { take_height(mut c, id, 0.0, false) }
+    c.reported.len() > 0
+}
+
+/// What places annotations: the rows with their wrapped lines, and whether sides stack on their own.
+@derive(Copy)
+priv struct Placing { split: bool, line_height: f64, action_rows: bool }
+
+/// Places all rows and what is under them. In a split row each side stacks its own, and the row takes the
+/// taller stack; in one column they stack together.
+priv fn place_all(mut c: Cards, rows: Vec<Row>, row_lines: Vec<u32>, p: Placing) -> Geometry {
+    c.reported.clear()
+    c.index = Map.new()
+    c.in_row = Map.new()
+    c.placed = [.None for _ in 0..c.list.len()]
+    let extra: Vec<f64> = [0.0 for _ in 0..rows.len()]
+    if c.list.len() > 0 {
+        let estimate = estimated(c)
+        // The row of each line with an annotation, by twice the line, plus one for the new side.
+        let wanted: Set<u64> = Set.new()
+        for i in 0..c.list.len() {
+            if !c.index.contains(c.list[i].id) { c.index.insert(c.list[i].id.clone(), i) }
+            wanted.insert(side_key(c.list[i].side, c.list[i].line))
+        }
+        let at: Map<u64, u64> = Map.new()
+        for i in 0..rows.len() {
+            if rows[i] is .Line(l) {
+                if l.old is .Some(line) && wanted.contains(side_key(.Old, line)) { at.insert(side_key(.Old, line), i) }
+                if l.new is .Some(line) && wanted.contains(side_key(.New, line)) { at.insert(side_key(.New, line), i) }
+            }
+        }
+        let stacks: Map<u64, f64> = Map.new()
+        for i in 0..c.list.len() {
+            let .Some(row) = at.lookup(side_key(c.list[i].side, c.list[i].line)) else { continue }
+            let stack = side_key(if p.split { c.list[i].side } else { .New }, row)
+            let below = stacks.lookup(stack) ?? 0.0
+            c.placed[i] = .Some(Under { row, below })
+            c.in_row.push_entry(row, i)
+            below += c.heights.lookup(c.list[i].id) ?? estimate
+            stacks.insert(stack, below)
+            extra[row] = std.num.max(extra[row], below)
+        }
+    }
+    if p.action_rows { for row in 0..rows.len() { extra[row] += action_height(rows, row, p) } }
+    geometry(row_lines, extra, p.line_height)
+}
+
+/// A key for a line of a side. No text has so many lines that two get the same.
+priv fn side_key(side: Side, line: u64) -> u64 { std.num.min(line, std.u64.MAX / 2) * 2 + if side == .Old { 0 } else { 1 } }
+
+/// The room for an app's buttons below the last row of each hunk.
+priv fn action_height(rows: Vec<Row>, row: u64, p: Placing) -> f64 {
+    if !p.action_rows { return 0.0 }
+    let .Line(line) = rows[row] else { return 0.0 }
+    let .Some(hunk) = line.hunk else { return 0.0 }
+    let goes_on = row + 1 < rows.len() && (if rows[row + 1] is .Line(next) { next.hunk == .Some(hunk) } else { false })
+    if goes_on { 0.0 } else { p.line_height }
+}
+
+/// Places the rows whose annotations have new heights, those that take the estimate too. Returns
+/// whether there were any.
+priv fn place_reported(mut c: Cards, mut g: Geometry, rows: Vec<Row>, row_lines: Vec<u32>, p: Placing) -> bool {
+    let reported = std.mem.take(mut c.reported)
+    if reported.len() == 0 { return false }
+    if c.index.len() != c.list.len() {
+        // The same id under several lines.
+        g = place_all(mut c, rows, row_lines, p)
+        c.moved_from = .Some(0)
+        return true
+    }
+    let again: Vec<u64> = []
+    for id in reported { if c.index.lookup(id) is .Some(i) && c.placed[i] is .Some(u) { again.push(u.row) } }
+    for i in 0..c.list.len() { if !c.heights.contains(c.list[i].id) && c.placed[i] is .Some(u) { again.push(u.row) } }
+    again.sort()
+    again.dedup()
+    let estimate = estimated(c)
+    c.moved_from = .None
+    for row in again {
+        let old = 0.0
+        let new = 0.0
+        for i in c.in_row.lookup(row) ?? [] {
+            let height = c.heights.lookup(c.list[i].id) ?? estimate
+            if p.split && c.list[i].side == .Old {
+                c.placed[i] = .Some(Under { row, below: old })
+                old += height
+            } else {
+                c.placed[i] = .Some(Under { row, below: new })
+                new += height
+            }
+        }
+        if g.set_extra(row, std.num.max(old, new) + action_height(rows, row, p)) && c.moved_from.is_none() { c.moved_from = .Some(row) }
+    }
+    true
+}

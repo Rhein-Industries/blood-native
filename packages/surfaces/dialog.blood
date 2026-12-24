@@ -1,0 +1,195 @@
+// Ported from nsh crates/{nsh-base,nsh-core,nsh-platform-ios}/src/navigation.rs and website/elements/dialog.md (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A dialog: a modal layer over the whole window that shows the app's panel and backdrop.
+namespace surfaces
+
+/// How a dialog comes in and goes.
+@derive(Copy, Eq, Show) pub enum Animation {
+    /// Up from below the window. With less motion it fades.
+    Slide
+    Fade
+    None
+}
+
+/// Its form on iOS. Elsewhere a dialog always fills the window.
+@derive(Copy, Eq, Show) pub enum Presentation { FullScreen, PageSheet, FormSheet }
+
+/// What it is for a screen reader. `AlertDialog` is one that asks to confirm something or tells
+/// something urgent.
+@derive(Copy, Eq, Show) pub enum DialogRole { Dialog, AlertDialog }
+
+pub struct DialogOptions {
+    /// The app shows it. A dialog that the user closed stays closed until this goes to false and
+    /// back.
+    pub open: bool = true
+    pub animation: Animation = .Slide
+    pub presentation: Presentation = .FullScreen
+    pub role: DialogRole = .Dialog
+    /// Escape and Android's back button close it.
+    pub close_on_escape: bool = true
+    pub close_on_backdrop_press: bool = true
+    /// The system's swipe closes it, where the system shows it as a sheet.
+    pub close_on_swipe: bool = true
+    /// Its first control gets the keyboard focus as it opens. See `focus_trap`.
+    pub auto_focus: bool = true
+    /// Its title and message for a screen reader.
+    pub label: Option<str> = .None
+    pub description: Option<str> = .None
+    /// The heights a system sheet rests at. None: the system's full height.
+    pub detents: Vec<Detent> = []
+    /// The one it moves to when this changes. The user's moves stand even if the app does not follow.
+    pub detent: Option<Detent> = .None
+    /// The one it opens at. The lowest without one.
+    pub default_detent: Option<Detent> = .None
+    pub grabber: bool = false
+    /// Up to this height what is behind a system sheet stays bright and takes presses.
+    pub largest_undimmed: Option<Detent> = .None
+}
+
+pub struct Dialog {
+    priv options: DialogOptions
+    priv room: Room
+    /// The user closed it, whatever the app says.
+    priv dismissed: bool = false
+    priv phase: Phase = .Hidden
+    /// How far in it is, 0 to 1.
+    priv shown: Moving = Moving {}
+    /// The app heard that it opened, and not yet that it closed.
+    priv opened: bool = false
+    /// The height the user or the app moved it to last.
+    priv at: Option<Detent> = .None
+    priv events: Vec<Event> = []
+}
+
+priv const SLIDE_MS: f64 = 300.0
+priv const FADE_MS: f64 = 200.0
+
+pub fn dialog(move options: DialogOptions, room: Room, now: f64) -> Dialog {
+    let d = Dialog { options: move options, room }
+    d.follow(now)
+    d
+}
+
+/// The app drew the dialog again.
+pub fn Dialog.update(mut d: Dialog, move options: DialogOptions, now: f64) {
+    if options.open && !d.options.open { d.dismissed = false }
+    if options.detent != d.options.detent && options.detent.is_some() { d.at = options.detent }
+    d.options = move options
+    d.follow(now)
+}
+
+pub fn Dialog.resize(mut d: Dialog, room: Room) { d.room = room }
+
+/// Moves it on to `now`. Answers whether it wants another frame.
+pub fn Dialog.frame(mut d: Dialog, now: f64) -> bool {
+    let going = d.phase == .Entering || d.phase == .Leaving
+    if !d.shown.frame(now) && going { d.arrive() }
+    d.shown.is_moving()
+}
+
+/// What happened since the last call, for the app.
+pub fn Dialog.take_events(mut d: Dialog) -> Vec<Event> { std.mem.take(mut d.events) }
+
+/// Escape or Android's back button. It does nothing to a dialog that is on its way out.
+pub fn Dialog.escape(mut d: Dialog, now: f64) {
+    let may = d.options.close_on_escape
+    d.attempt(may, .Cancel, now)
+}
+
+/// A press beside the panel.
+pub fn Dialog.press_backdrop(mut d: Dialog, now: f64) {
+    let may = d.options.close_on_backdrop_press
+    d.attempt(may, .BackdropPress, now)
+}
+
+/// The system's sheet was swiped down far enough to go.
+pub fn Dialog.swipe(mut d: Dialog, now: f64) {
+    let may = d.options.close_on_swipe
+    d.attempt(may, .Swipe, now)
+}
+
+/// It closes by itself and tells the app, which sets its `open` to match. To ask first, an app turns
+/// the `close_on` settings off and waits for `Cancel`.
+priv fn Dialog.attempt(mut d: Dialog, may: bool, reason: Reason, now: f64) {
+    if !d.is_open() { return }
+    if may { d.count_opened() }
+    d.events.push(.Cancel)
+    if !may { return }
+    d.dismissed = true
+    d.events.push(.OpenChange { open: false, reason })
+    d.follow(now)
+}
+
+/// The user moved the system's sheet to rest at another of its heights.
+pub fn Dialog.rest_at(mut d: Dialog, detent: Detent) {
+    if d.options.presentation == .FullScreen || !d.options.detents.contains(detent) { return }
+    if d.detent() == .Some(detent) { return }
+    d.at = .Some(detent)
+    d.events.push(.DetentChange(detent))
+}
+
+/// The height the system's sheet should rest at. None: its full height, or it is no sheet.
+pub fn Dialog.detent(d: Dialog) -> Option<Detent> {
+    if d.options.presentation == .FullScreen { return .None }
+    let tries: Vec<Option<Detent>> = [d.at, d.options.detent, d.options.default_detent]
+    for t in tries { if t is .Some(x) && d.options.detents.contains(x) { return .Some(x) } }
+    let low: Option<Detent> = .None
+    for x in d.options.detents { if low.is_none() || d.tall(x) < d.tall(low ?? x) { low = .Some(x) } }
+    low
+}
+
+priv fn Dialog.tall(d: Dialog, x: Detent) -> f64 { x.height(d.room.window.h - d.room.safe_top, d.room.window.h) }
+
+/// Whether what is behind it is dimmed and out of reach. Only where the system shows it as a sheet
+/// can it rest low enough to leave that as it is.
+pub fn Dialog.is_dimming(d: Dialog) -> bool {
+    let .Some(most) = d.options.largest_undimmed else { return true }
+    let .Some(at) = d.detent() else { return true }
+    !d.options.detents.contains(most) || d.tall(at) > d.tall(most)
+}
+
+/// Whether it is open, not counting its way out.
+pub fn Dialog.is_open(d: Dialog) -> bool { d.options.open && !d.dismissed }
+
+/// Whether its views are there: open, or on its way out.
+pub fn Dialog.is_shown(d: Dialog) -> bool { d.phase != .Hidden }
+pub fn Dialog.is_settled(d: Dialog) -> bool { d.phase == .There }
+pub fn Dialog.is_closing(d: Dialog) -> bool { d.phase == .Leaving }
+
+/// How far below its place the whole layer stands, its backdrop included.
+pub fn Dialog.offset(d: Dialog) -> layout.Point {
+    layout.Point { y: if d.slides() { d.room.window.h * (1.0 - d.shown.at) } else { 0.0 } }
+}
+
+/// The opacity of the whole layer.
+pub fn Dialog.opacity(d: Dialog) -> f64 { if d.slides() { 1.0 } else { d.shown.at } }
+
+priv fn Dialog.slides(d: Dialog) -> bool { d.options.animation == .Slide && !d.room.reduce_motion }
+
+priv fn Dialog.follow(mut d: Dialog, now: f64) {
+    let there = d.phase == .Entering || d.phase == .There
+    if d.is_open() == there { return }
+    if there { d.count_opened() }
+    let span = if d.options.animation == .None { 0.0 } else if d.slides() { SLIDE_MS } else { FADE_MS }
+    d.phase = if there { .Leaving } else { .Entering }
+    d.shown.ease(if there { 0.0 } else { 1.0 }, .Glide, span, now)
+    if !d.shown.is_moving() { d.arrive() }
+}
+
+priv fn Dialog.arrive(mut d: Dialog) {
+    if d.phase == .Leaving {
+        d.phase = .Hidden
+        d.opened = false
+        d.events.push(.Closed)
+        return
+    }
+    d.phase = .There
+    d.count_opened()
+}
+
+/// It has opened once it is all there, or when it leaves before that, so that every `Closed` has its
+/// `Opened`.
+priv fn Dialog.count_opened(mut d: Dialog) {
+    if d.opened { return }
+    d.opened = true
+    d.events.push(.Opened)
+}

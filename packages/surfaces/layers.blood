@@ -1,0 +1,175 @@
+// Ported from nsh crates/nsh-core/src/core/overlay.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Which dialogs, sheets, popups and toast stacks are up, and which of them takes Escape, the back
+/// button or a press outside. It only says so: closing is up to the owner of the layer.
+namespace surfaces
+
+/// Something shown above the page. Layers, anchors and windows are named by ids of the caller's
+/// choice; a layer and an anchor must not share one.
+@derive(Copy, Eq, Show) pub struct Layer {
+    pub id: u64
+    pub window: u64 = 0
+    /// A dialog or a sheet: what is under it is out of reach while it shows.
+    pub modal: bool = false
+    /// The layer it was opened from.
+    pub inside: Option<u64> = .None
+    /// The view that opened it. A press there is not outside: it toggles the layer itself.
+    pub anchor: Option<u64> = .None
+    /// It wants Escape and the back button. A modal always takes them, if only to hear that the user
+    /// tried to close it.
+    pub on_escape: bool = true
+    /// The back button passes it by: a toast is no page to go back from.
+    pub escape_only: bool = false
+    /// It wants to hear of presses outside it.
+    pub on_press_outside: bool = false
+    /// It means to stay open after one, so that a secondary click outside still opens its menu.
+    pub passes_secondary: bool = false
+    /// It is on its way out and takes nothing: what is under it does. A sheet that leaves is better
+    /// not marked, since a second Escape would then close what is behind it; `Sheet.escape` ignores
+    /// that one.
+    pub closing: bool = false
+}
+
+/// The layers of an app, in all its windows.
+pub struct Layers {
+    /// In the order they opened.
+    priv list: Vec<Layer> = []
+}
+
+/// Who gets a key.
+@derive(Copy, Eq, Show) pub enum Taker {
+    /// This layer: it should close, or say why not.
+    Layer(u64)
+    /// The control with the keyboard focus, which takes the key itself.
+    Focus
+    /// No layer wants it.
+    App
+}
+
+/// What a secondary click did.
+pub struct Clicked {
+    /// The layers that hear of a press outside.
+    pub told: Vec<u64>
+    /// It closed something, and so opens no menu of its own.
+    pub taken: bool
+}
+
+priv fn Layers.find(s: Layers, id: u64) -> Option<u64> {
+    for i in 0..s.list.len() { if s.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Shows a layer above the others of its kind. One that is there already takes on the new settings
+/// and keeps its place.
+pub fn Layers.open(mut s: Layers, layer: Layer) {
+    if s.find(layer.id) is .Some(i) { s.list[i] = layer } else { s.list.push(layer) }
+}
+
+/// Marks it as on its way out, or takes that back.
+pub fn Layers.set_closing(mut s: Layers, id: u64, closing: bool) {
+    if s.find(id) is .Some(i) { s.list[i].closing = closing }
+}
+
+/// It is gone, and with it every layer opened from it.
+pub fn Layers.remove(mut s: Layers, id: u64) {
+    let gone: Vec<u64> = [l.id for l in s.list if s.is_within(l.id, id)]
+    s.list.retain { l => !gone.contains(l.id) }
+}
+
+pub fn Layers.is_empty(s: Layers) -> bool { s.list.len() == 0 }
+
+/// Whether `id` is `outer` or was opened from it, however deep.
+pub fn Layers.is_within(s: Layers, id: u64, outer: u64) -> bool {
+    let at = id
+    // No chain is longer than the list, not even one that goes in circles.
+    for _ in 0..s.list.len() + 1 {
+        if at == outer { return true }
+        let .Some(i) = s.find(at) else { return false }
+        let .Some(up) = s.list[i].inside else { return false }
+        at = up
+    }
+    false
+}
+
+/// The modal that `layer` shows in: the nearest one it was opened from.
+priv fn Layers.host(s: Layers, layer: Layer) -> Option<u64> {
+    let at = layer.inside
+    for _ in 0..s.list.len() {
+        let .Some(id) = at else { return .None }
+        let .Some(i) = s.find(id) else { return .None }
+        if s.list[i].modal { return .Some(id) }
+        at = s.list[i].inside
+    }
+    .None
+}
+
+/// The modal in front in a window. Tab stays in it, and nothing under it can be reached.
+pub fn Layers.top_modal(s: Layers, window: u64) -> Option<u64> {
+    let top: Option<u64> = .None
+    for l in s.list { if l.modal && l.window == window && !l.closing { top = .Some(l.id) } }
+    top
+}
+
+/// Whether a modal covers this layer.
+pub fn Layers.is_covered(s: Layers, id: u64) -> bool {
+    let .Some(i) = s.find(id) else { return false }
+    let layer = s.list[i]
+    let top = s.top_modal(layer.window)
+    top.is_some() && top != .Some(id) && top != s.host(layer)
+}
+
+/// The layers of a window from the bottom up: each modal above the ones before it, with the popups
+/// and toasts that opened in it right above it, however late they came.
+pub fn Layers.order(s: Layers, window: u64) -> Vec<u64> {
+    let order: Vec<u64> = [l.id for l in s.list if l.window == window && !l.modal && s.host(l).is_none()]
+    for m in s.list {
+        if !m.modal || m.window != window { continue }
+        order.push(m.id)
+        for l in s.list { if !l.modal && l.window == window && s.host(l) == .Some(m.id) { order.push(l.id) } }
+    }
+    order
+}
+
+/// Who takes Escape in a window: the last popup opened in the modal in front, then that modal.
+/// `focused` is the layer of the control with the keyboard focus, given when that control takes
+/// Escape itself (an editor, a terminal): inside the layer that would close, it goes first.
+pub fn Layers.escape(s: Layers, window: u64, focused: Option<u64>) -> Taker {
+    let .Some(id) = s.taker(window, false) else { return .App }
+    if focused is .Some(f) && s.is_within(f, id) { return .Focus }
+    .Layer(id)
+}
+
+/// Who takes the back button.
+pub fn Layers.back(s: Layers, window: u64) -> Taker {
+    if s.taker(window, true) is .Some(id) { .Layer(id) } else { .App }
+}
+
+priv fn Layers.taker(s: Layers, window: u64, back: bool) -> Option<u64> {
+    let modal = s.top_modal(window)
+    let top: Option<u64> = .None
+    for l in s.list {
+        let deaf = l.modal || l.closing || !l.on_escape || back && l.escape_only
+        if !deaf && l.window == window && s.host(l) == modal { top = .Some(l.id) }
+    }
+    if top.is_some() { top } else { modal }
+}
+
+/// The layers that hear of a press outside them. `path` names the view that was pressed and every
+/// view around it. Presses inside a layer, on its anchor or in a layer opened from it do not count.
+/// An empty path is a press beside the app; with `window`, only that window's layers hear of it.
+pub fn Layers.pressed_outside(s: Layers, path: Vec<u64>, window: Option<u64>) -> Vec<u64> {
+    [l.id for l in s.list if l.on_press_outside && !l.closing && (window ?? l.window) == l.window && !s.holds(l, path)]
+}
+
+priv fn Layers.holds(s: Layers, l: Layer, path: Vec<u64>) -> bool {
+    for p in path { if l.anchor == .Some(p) || s.is_within(p, l.id) { return true } }
+    false
+}
+
+/// A secondary click of a mouse, which would open a menu. A menu asked for by the keyboard or by a
+/// long press is no press outside.
+pub fn Layers.secondary_click(s: Layers, path: Vec<u64>) -> Clicked {
+    let told = s.pressed_outside(path, .None)
+    let taken = false
+    for l in s.list { if !l.passes_secondary && told.contains(l.id) { taken = true } }
+    Clicked { told, taken }
+}

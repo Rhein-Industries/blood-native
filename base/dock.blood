@@ -7,6 +7,7 @@ namespace base
 /// What a tab says about the panel of the area with the key `id`.
 pub struct DockPanel {
     pub id: str
+    /// Without a title and an icon the tab shows the key.
     pub title: str = ""
     pub icon: Option<icons.Icon> = .None
     /// Has a cross, for as long as something else is left where it is.
@@ -69,8 +70,8 @@ pub struct DockOptions {
     Tab { panel: str, active: bool }
 }
 
-/// The panels of `area`, which the app keeps in its state. `panels` says what their tabs show; one that
-/// is missing there is not shown. `send` gets what the user did, and `docks.Area.apply` does it.
+/// The panels of `area`, which the app keeps in its state. `panels` says what their tabs show; the tab of
+/// one that is missing there shows its key. `send` gets what the user did, and `docks.Area.apply` does it.
 /// `body` draws the parts that are the app's; leave out the ones you have no use for.
 ///
 /// ```
@@ -94,16 +95,15 @@ pub fn dock<Msg>(
     move o: DockOptions = DockOptions {}, body: (mut native.View<Msg>, move DockPart) -> (),
 ) {
     let c = v.colors()
-    let id = v.id_of(key)
-    let live = match v.model(id) { .Some(.Dock(l)) => move l, _ => docks.Live.new() }
     let own = std.mem.replace(mut o.style, style.new())
     let look = style.new().w_full().h_full().min_w(0.0).min_h(0.0).clip().bg(c.background).color(c.foreground).with(own)
-    let _ = v.open(key, dimmed(move look, o.enabled), 0, native.Access { role: .Group, label: o.label.clone(), disabled: !o.enabled })
+    let id = v.open(key, dimmed(move look, o.enabled), 0, native.Access { role: .Group, label: o.label.clone(), disabled: !o.enabled })
+    let live = match v.model(id) { .Some(.Dock(l)) => move l, _ => docks.Live.new() }
 
     let inner = v.id_of("area")
     let d = dock_view(mut v, inner, area, panels, move o)
-    live.check(d.area, d.fixed)
     d.plan = d.area.arrange(d.room, d.hidden, live)
+    live.check(d.area, d.plan, d.hidden, !(live.tab is .Some(t) && d.plan.bar_of(t.panel) is .Some(s) && dock_can_drag(d, s, t.panel)))
     for e in dock_input(mut v, mut live, d) { v.send(send(e)) }
 
     // Declared from the model as it is now.
@@ -138,6 +138,22 @@ pub fn dock<Msg>(
     v.keep(id, .Model(.Dock(move live)))
 }
 
+/// Whether the dock with the node `id` is drawn compact, as it was laid out last. A button that shows and
+/// hides a side dock tells the app with it which way that goes, as only the dock knows how wide it is:
+///
+/// ```
+/// let compact = base.dock_compact(mut v, v.id_of("work"))
+/// base.button(mut v, "files", "Files", Msg.Toggle(.Left, compact))
+/// // In `on`:
+/// .Toggle(side, compact) => { let _ = s.area.toggle_dock(side, compact) }
+/// ```
+pub fn dock_compact<Msg>(mut v: native.View<Msg>, id: u64, form: DockForm = .Auto) -> bool {
+    let w = if v.size_of(native.child_id(id, "area", 0)) is .Some(s) { s.w } else { v.env().width }
+    is_compact(form, w)
+}
+
+priv fn is_compact(form: DockForm, w: f64) -> bool { match form { .Auto => w < docks.COMPACT_WIDTH, .Full => false, .Compact => true } }
+
 /// What a dock was given and what follows from it.
 priv struct DockView {
     /// The node that everything is in, and where it is in the window.
@@ -145,6 +161,9 @@ priv struct DockView {
     origin: layout.Point
     area: docks.Area
     panels: Vec<DockPanel>
+    /// Where each panel of the area is in `panels`, and what the user may do with it.
+    index: Map<str, u64>
+    rules: Map<str, docks.Rules>
     o: DockOptions
     hidden: Set<str>
     /// Tabs stay where they are.
@@ -156,34 +175,44 @@ priv struct DockView {
 priv fn dock_view<Msg>(mut v: native.View<Msg>, id: u64, area: docks.Area, panels: [DockPanel], move o: DockOptions) -> DockView {
     let env = v.env()
     let hidden: Set<str> = Set.new()
-    for p in area.panels() { let _ = hidden.insert(p.clone()) }
-    for p in panels { if p.visible { let _ = hidden.remove(p.id) } }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..panels.len() {
+        if !panels[i].visible { let _ = hidden.insert(panels[i].id.clone()) }
+        index.insert(panels[i].id.clone(), i)
+    }
+    let rules: Map<str, docks.Rules> = Map.new()
+    for g in area.groups() {
+        let r = g.rules(hidden)
+        for p in g.panels { rules.insert(p.clone(), r) }
+    }
     let size = v.size_of(id) ?? layout.Size { w: env.width, h: env.height }
-    let compact = match o.form { .Auto => size.w < docks.COMPACT_WIDTH, .Full => false, .Compact => true }
+    let compact = is_compact(o.form, size.w)
     let room = docks.Room { size, bar: control_height(o.size, env), header: o.header, compact, rtl: env.rtl }
     let at = v.bounds_of(id) ?? layout.Rect {}
-    let fixed = o.locked || !o.enabled || (area.zoomed != 0 && !compact)
+    let fixed = o.locked || !o.enabled || (!compact && area.filled(hidden).is_some())
     DockView {
-        id, origin: layout.Point { x: at.x, y: at.y }, area: area.clone(), panels: panels.to_vec(), o: move o, hidden: move hidden,
-        fixed, room, plan: docks.Plan { room },
+        id, origin: layout.Point { x: at.x, y: at.y }, area: area.clone(), panels: panels.to_vec(), index: move index, rules: move rules, o: move o,
+        hidden: move hidden, fixed, room, plan: docks.Plan { room },
     }
 }
 
 priv fn dock_panel(d: DockView, id: str) -> DockPanel {
-    for p in d.panels { if p.id == id { return p.clone() } }
+    if d.index.lookup(id) is .Some(i) { return d.panels[i].clone() }
     DockPanel { id: id.clone() }
 }
 
-priv fn dock_title(p: DockPanel) -> str { if p.label.is_empty() { p.title.clone() } else { p.label.clone() } }
+/// What tells a panel apart in words.
+priv fn dock_title(p: DockPanel) -> str { if !p.label.is_empty() { p.label.clone() } else if !p.title.is_empty() { p.title.clone() } else { p.id.clone() } }
 
 priv fn dock_can_close(d: DockView, panel: str) -> bool {
-    dock_panel(d, panel).closable && d.o.enabled && d.area.rules(d.area.group_of(panel) ?? 0, d.o.locked, d.hidden).closable
+    d.o.enabled && !d.o.locked && (d.rules.lookup(panel) is .Some(r) && r.closable) && dock_panel(d, panel).closable
 }
 
-priv fn dock_can_drag(d: DockView, panel: str) -> bool {
-    // In a compact area the tabs only change places.
+/// Whether the tab of `panel`, which is in the bar `s`, can be dragged. In a compact area the tabs only
+/// change places.
+priv fn dock_can_drag(d: DockView, s: docks.Spot, panel: str) -> bool {
     if d.fixed { return false }
-    if d.room.compact { d.plan.bar_of(panel) is .Some(s) && s.tabs.len() > 1 } else { d.area.rules(d.area.group_of(panel) ?? 0, false, d.hidden).draggable }
+    if d.room.compact { s.tabs.len() > 1 } else { d.rules.lookup(panel) is .Some(r) && r.draggable }
 }
 
 // Where the nodes are, so that events find them before they are declared.
@@ -214,6 +243,8 @@ priv fn dock_input<Msg>(mut v: native.View<Msg>, mut live: docks.Live, d: DockVi
     // While something is dragged, Escape is about that and nothing else.
     if v.key_at(d.id) is .Some(k) && k.key == "Escape" && live.cancel() { v.stop() }
     if v.take(native.child_id(d.id, "backdrop", 0)) is .Some(.Press { .. }) { edits.push(.Present(.None)) }
+    // A dock that got wide has no drawer, and when it is narrow again it starts without one.
+    if !d.room.compact && d.area.presented.is_some() { edits.push(.Present(.None)) }
     if !d.o.enabled { return edits }
     for x in d.plan.pieces {
         match x {
@@ -246,8 +277,8 @@ priv fn dock_tab_pointer<Msg>(
     let tab = dock_frame(mut v, d, id) ?? layout.Rect {}
     let at = layout.Point { x: tab.x + p.at.x, y: tab.y + p.at.y }
     match p.phase {
-        .Down => if p.button == 0 && dock_can_drag(d, panel) {
-            live.tab = .Some(docks.TabDrag.start(panel, at, env.now, env.touch))
+        .Down => if p.button == 0 && dock_can_drag(d, s, panel) {
+            live.tab = .Some(docks.TabDrag.start(panel, at, env.now, env.touch, s.group))
             // With it, Escape comes here.
             v.ask(.Focus(id))
         }
@@ -256,19 +287,23 @@ priv fn dock_tab_pointer<Msg>(
             if t.panel == panel && t.move_to(at, env.now) { live.tab = .Some(move t) }
         }
         .Up => {
-            // The middle button closes a tab.
+            // The middle button closes a tab, where the platform tells of it. GTK does not yet.
             if p.button == 1 && dock_can_close(d, panel) && docks.contains(tab, at) { edits.push(.Close(panel.clone())) }
             let .Some(t) = std.mem.take(mut live.tab) else { return }
             if !t.moving {
                 edits.push(.Select(panel.clone()))
                 return
             }
+            // The platform says where in the tab the pointer is, and may be a step behind with where the tab
+            // is while the bar scrolls. The pointer did not move then.
+            let at = if env.now < live.scrolled + 100.0 { t.at } else { at }
             let window = layout.Point { x: d.origin.x + at.x, y: d.origin.y + at.y }
             if !docks.contains(layout.Rect { w: env.width, h: env.height }, window) {
                 edits.push(.DropOutside { panel: panel.clone(), at: window })
             } else if d.area.landing(panel, dock_zones(mut v, d), at, env.rtl) is .Some(l) {
                 edits.push(.Move { panel: panel.clone(), to: l.to })
                 live.follow = .Some(docks.Follow { panel: panel.clone(), group: s.group, from: id, now: env.now })
+                live.move_away(panel, env.now)
             }
         }
         .Cancel => live.tab = .None
@@ -296,9 +331,10 @@ priv fn dock_tab_key<Msg>(
             "ArrowDown" => dock_beside(d, s.group, .Bottom)
             _ => return false
         }
-        if to is .Some(t) && (k.key.starts_with("Page") || dock_can_drag(d, panel)) {
+        if to is .Some(t) && (k.key.starts_with("Page") || dock_can_drag(d, s, panel)) {
             edits.push(.Move { panel: panel.clone(), to: t })
             live.follow = .Some(move follow)
+            live.move_away(panel, env.now)
         }
         return true
     }
@@ -388,8 +424,13 @@ priv fn dock_handle_input<Msg>(mut v: native.View<Msg>, mut live: docks.Live, d:
     if h.grip is .Edge(side) {
         if !(d.area.dock(side) is .Some(x) && x.collapsible) { return }
         edits.push(.DockOpen { side, open: false })
-        // The handle goes with it, and the focus to the center.
-        for s in d.plan.bars() { if s.place == .Center && s.visible && s.shown is .Some(p) { return v.ask(.Focus(dock_tab_id(d, s.group, p))) } }
+        // The handle goes with it, and the focus to the center, or if that is empty to another dock.
+        let to: Option<docks.Spot> = .None
+        for s in d.plan.bars() {
+            let better = if to is .Some(t) { s.place == .Center && t.place != .Center } else { s.place.side() != .Some(side) }
+            if s.visible && better { to = .Some(s.clone()) }
+        }
+        if to is .Some(s) && s.shown is .Some(p) { v.ask(.Focus(dock_tab_id(d, s.group, p))) }
     } else if d.area.even(h, d.room, d.hidden) is .Some(e) { edits.push(move e) }
 }
 
@@ -444,17 +485,19 @@ priv fn dock_follow<Msg>(mut v: native.View<Msg>, mut live: docks.Live, d: DockV
     live.follow = .Some(move f)
 }
 
-/// What a tab can be dropped on, as it was drawn last.
+/// What a tab can be dropped on, as it was drawn last. In a compact dock that is only a bar, and under a
+/// drawer nothing.
 priv fn dock_zones<Msg>(mut v: native.View<Msg>, d: DockView) -> Vec<docks.Zone> {
     let out: Vec<docks.Zone> = []
+    let drawer = d.area.drawer(d.hidden)
     for s in d.plan.bars() {
-        if !s.visible { continue }
+        if !s.visible || (d.room.compact && s.place.side() != drawer) { continue }
         let tabs: Vec<docks.Tab> = []
         for p in s.tabs {
             if dock_frame(mut v, d, dock_tab_id(d, s.group, p)) is .Some(frame) { tabs.push(docks.Tab { panel: p.clone(), frame }) }
         }
         let strip = dock_frame(mut v, d, dock_strip_id(d, s.group)) ?? s.bar
-        out.push(docks.Zone { group: s.group, bar: s.bar, strip, content: s.content, tabs: move tabs })
+        out.push(docks.Zone { group: s.group, bar: s.bar, strip, content: if d.room.compact { layout.Rect {} } else { s.content }, tabs: move tabs })
     }
     out
 }
@@ -490,7 +533,7 @@ priv fn dock_bar<Msg>(mut v: native.View<Msg>, mut live: docks.Live, d: DockView
     let look = dock_box(s.bar).bg(c.muted.opacity(0.6)).underline(1.0, c.border)
     look.box.dir = if d.room.rtl { .RowReverse } else { .Row }
     look.look.hidden = !s.visible
-    let _ = v.open("bar-${s.group}", move look, 0, native.Access { hidden: !s.visible })
+    let _ = v.open("bar-${s.group}", move look, 0, native.Access { hidden: !s.visible || dock_covered(d, s) })
     let side = style.new().row().shrink(0.0).items(.Center)
     let _ = v.open("before", side.clone())
     if s.shown is .Some(p) { body(mut v, DockPart.Prefix(p.clone())) }
@@ -502,7 +545,12 @@ priv fn dock_bar<Msg>(mut v: native.View<Msg>, mut live: docks.Live, d: DockView
     let view = dock_frame(mut v, d, strip) ?? layout.Rect {}
     let all = dock_frame(mut v, d, row) ?? layout.Rect {}
     let last = (all.w - view.w).max(0.0)
-    let shift = v.scroll_of(strip).x
+    let now = v.env().now
+    if v.take(strip) is .Some(.Scroll(_)) {
+        live.stepped = now
+        live.scrolled_to(s.group)
+    }
+    let shift = live.shift(s.group, v.scroll_of(strip).x, now)
     let scroller = style.new().row().flex(1.0).min_w(0.0)
     scroller.box.overflow_x = .Scroll
     scroller.box.overflow_y = .Hidden
@@ -510,7 +558,8 @@ priv fn dock_bar<Msg>(mut v: native.View<Msg>, mut live: docks.Live, d: DockView
     if v.take(row) is .Some(.Wheel(w)) {
         // A wheel turns only one way, and there is nothing above or below.
         let by = (if w.dx != 0.0 { w.dx } else { w.dy }) * (if w.precise { 1.0 } else { 40.0 })
-        v.ask(.ScrollTo { id: strip, to: layout.Point { x: (shift + by).min(last).max(0.0) }, smooth: false })
+        live.let_go(s.group)
+        shift = dock_scroll_to(mut v, mut live, d, s.group, shift, (shift + by).min(last).max(0.0))
     }
     let list = style.new().shrink(0.0)
     list.box.dir = if d.room.rtl { .RowReverse } else { .Row }
@@ -520,10 +569,14 @@ priv fn dock_bar<Msg>(mut v: native.View<Msg>, mut live: docks.Live, d: DockView
     let grips = !v.env().touch || last <= 0.5
     let most = if view.w > 0.0 { view.w.max(DOCK_TAB_LEAST).min(DOCK_TAB_MOST) } else { DOCK_TAB_MOST }
     for p in s.tabs { dock_tab(mut v, d, s, p, most, grips, live, body) }
+    // From right to left the first tab is at the right end, with what is left over behind the last one.
+    if d.room.rtl { let _ = v.add("rest", .View, style.new().grow(1.0)) }
     v.close()
     v.close()
     dock_scroll(mut v, mut live, d, s, view, all, shift)
 
+    // A button at its end has room for its ring.
+    if d.room.rtl { side.box.padding.left = .Px(4.0) } else { side.box.padding.right = .Px(4.0) }
     let _ = v.open("after", move side)
     if s.shown is .Some(p) { body(mut v, DockPart.Toolbar(p.clone())) }
     v.close()
@@ -535,15 +588,17 @@ priv fn dock_bar<Msg>(mut v: native.View<Msg>, mut live: docks.Live, d: DockView
 priv fn dock_scroll<Msg>(mut v: native.View<Msg>, mut live: docks.Live, d: DockView, s: docks.Spot, view: layout.Rect, all: layout.Rect, shift: f64) {
     if !s.visible { return }
     let env = v.env()
-    let strip = dock_strip_id(d, s.group)
     let last = (all.w - view.w).max(0.0)
     if live.tab is .Some(t) && t.moving {
         let speed = docks.pull(view, t.at)
         if speed == 0.0 || last == 0.0 { return }
         v.animate()
+        // The platform tells of a step at once, which draws the dock again. It goes on with the next frame
+        // only, or there would be no time to show any of it.
+        if env.now == live.stepped { return }
         let to = (shift + speed * (env.now - live.scrolled).min(32.0)).min(last).max(0.0)
         live.scrolled = env.now
-        if to != shift { v.ask(.ScrollTo { id: strip, to: layout.Point { x: to }, smooth: false }) }
+        let _ = dock_scroll_to(mut v, mut live, d, s.group, shift, to)
         return
     }
     let .Some(p) = s.shown else { return }
@@ -552,10 +607,18 @@ priv fn dock_scroll<Msg>(mut v: native.View<Msg>, mut live: docks.Live, d: DockV
         v.animate()
         return
     }
-    if view.w <= 0.0 || !live.reveals(s.group, p, view.w) { return }
-    let x = tab.x - all.x
-    let to = if x < shift { x - 24.0 } else if x + tab.w > shift + view.w { x + tab.w - view.w + 24.0 } else { return }
-    v.ask(.ScrollTo { id: strip, to: layout.Point { x: to.min(last).max(0.0) }, smooth: false })
+    if live.moved == env.now { v.animate() }
+    if view.w <= 0.0 || !live.reveals(s.group, p, view.w, env.now) { return }
+    let _ = dock_scroll_to(mut v, mut live, d, s.group, shift, docks.in_sight(tab.x - all.x, tab.w, shift, view.w).min(last).max(0.0))
+}
+
+/// Scrolls the tabs of `group` from `shift` to `to`. Answers `to`.
+priv fn dock_scroll_to<Msg>(mut v: native.View<Msg>, mut live: docks.Live, d: DockView, group: u64, shift: f64, to: f64) -> f64 {
+    if to != shift {
+        v.ask(.ScrollTo { id: dock_strip_id(d, group), to: layout.Point { x: to }, smooth: false })
+        live.scroll_to(group, to, v.env().now)
+    }
+    to
 }
 
 /// The widest that a tab gets, and how wide it may be at least in a bar that has less room than that.
@@ -598,11 +661,12 @@ priv fn dock_tab<Msg>(
         body(mut v, DockPart.Tab { panel: panel.clone(), active: on })
     } else {
         if p.icon is .Some(i) { icon(mut v, "icon", i, size: 14.0) }
-        if !p.title.is_empty() { v.text("title", p.title, style.new().truncate().shrink(1.0).min_w(0.0)) }
+        let title = if p.title.is_empty() && p.icon.is_none() { p.id } else { p.title }
+        if !title.is_empty() { v.text("title", title, style.new().truncate().shrink(1.0).min_w(0.0)) }
     }
     // It takes the pointer for dragging, as a node that is pressed gets no more of it. It lies over all
-    // but the cross.
-    if grips && dock_can_drag(d, panel) {
+    // but the cross. The one that was picked up stays, or the drag would have no end.
+    if (grips || (live.tab is .Some(t) && t.panel == panel)) && dock_can_drag(d, s, panel) {
         let _ = v.add("grip", .View, style.new().fill(), .None, native.WANTS_POINTER, native.Access { hidden: true })
     }
     if closable {
@@ -619,6 +683,9 @@ priv fn dock_tab<Msg>(
     v.close()
 }
 
+/// Whether a drawer is above `s`.
+priv fn dock_covered(d: DockView, s: docks.Spot) -> bool { d.room.compact && s.place == .Center && d.area.drawer(d.hidden).is_some() }
+
 /// The panels of a bar: the displayed one, and the others out of sight.
 priv fn dock_panels<Msg>(mut v: native.View<Msg>, d: DockView, s: docks.Spot, body: (mut native.View<Msg>, move DockPart) -> ()) {
     let all = if s.group == 0 { d.area.center.all_panels() } else if d.area.node(s.group) is .Some(n) { n.panels.clone() } else { [] }
@@ -627,7 +694,7 @@ priv fn dock_panels<Msg>(mut v: native.View<Msg>, d: DockView, s: docks.Spot, bo
         if !shown && !d.o.keep { continue }
         let look = dock_box(s.content)
         look.look.hidden = !shown
-        let _ = v.open("panel-$p", move look, 0, native.Access { role: .TabPanel, label: dock_title(dock_panel(d, p)), hidden: !shown })
+        let _ = v.open("panel-$p", move look, 0, native.Access { role: .TabPanel, label: dock_title(dock_panel(d, p)), hidden: !shown || dock_covered(d, s) })
         body(mut v, DockPart.Panel(p.clone()))
         v.close()
     }
@@ -667,12 +734,10 @@ priv fn dock_drag<Msg>(mut v: native.View<Msg>, d: DockView, live: docks.Live) {
     if t.landing is .Some(l) {
         let look = dock_box(l.frame).z(4)
         look.look.inert = true
-        if l.line {
-            look = look.bg(c.primary).rounded(1.0)
-        } else {
-            look = look.bg(c.primary.opacity(0.12)).border(2.0, c.primary.opacity(0.6)).rounded(small_radius(c))
-            if !v.env().reduced_motion { look = look.transition(style.Transition { ms: 160.0, props: style.TRANSITION_FRAME }) }
-        }
+        look = if l.line { look.bg(c.ring).rounded(1.0) } else { look.bg(c.primary.opacity(0.12)).border(2.0, c.primary.opacity(0.6)).rounded(small_radius(c)) }
+        // While the tabs scroll by themselves the line goes with them, and does not chase them.
+        let env = v.env()
+        if !env.reduced_motion && env.now > live.scrolled + 100.0 { look = look.transition(style.Transition { ms: 160.0, props: style.TRANSITION_FRAME }) }
         let _ = v.add(if l.line { "drop-line" } else { "drop" }, .View, move look, .None, 0, native.Access { hidden: true })
     }
     let p = dock_panel(d, t.panel)

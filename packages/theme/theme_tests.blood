@@ -1,0 +1,702 @@
+// Ported from nsh crates/nsh-base/src/theme.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace theme
+
+/// A theme that is read whole.
+priv fn read_whole(file: str) -> Theme fails { std.json.Bad } {
+    let (t, ignored) = Theme.from_json(file)?
+    assert ignored == []
+    t
+}
+
+/// A theme with one value for both appearances, and what of it is left out.
+priv fn read_one(name: str, value: str) -> (Theme, Vec<str>) fails { std.json.Bad } {
+    Theme.from_json("{\"cssVars\": {\"theme\": {\"$name\": ${std.json.encode(value)}}}}")?
+}
+
+/// A theme of values for both appearances.
+priv fn read_all(values: Vec<(str, str)>) -> (Theme, Vec<str>) fails { std.json.Bad } {
+    let fields: Vec<str> = []
+    for (name, value) in values { fields.push("\"$name\": ${std.json.encode(value)}") }
+    Theme.from_json("{\"cssVars\": {\"theme\": {${std.text.join(fields, ", ")}}}}")?
+}
+
+/// Overrides that are read whole.
+priv fn read_overrides(file: str) -> Tokens fails { std.json.Bad } {
+    let (t, ignored) = Tokens.from_json(file)?
+    assert ignored == []
+    t
+}
+
+test "the standard theme is shadcn's neutral" {
+    let t = Theme.standard()
+    assert t.light == style.Palette.light()
+    assert t.dark == style.Palette.dark()
+    assert t.tokens().colors() == sorted([name.clone() for name in NAMES])
+    assert t.tokens().numbers() == ["radius"]
+    assert t.tokens().fonts() == []
+    assert t.color("primary") == .Some(Adaptive.rgb(0x171717, 0xe5e5e5))
+    assert t.number("radius") == .Some(10.0)
+    assert t.font_sans == .None
+    // Tokens without shadcn's have the standard ones.
+    assert Theme.of(Tokens.new()).light == t.light
+    // As shadcn writes some of them.
+    let written = read_whole(r#"{ "cssVars": {
+        "theme": { "radius": "0.625rem" },
+        "light": { "primary": "oklch(0.205 0 0)", "destructive": "oklch(0.577 0.245 27.325)" },
+        "dark": { "primary": "oklch(0.922 0 0)", "destructive": "oklch(0.704 0.191 22.216)", "border": "oklch(1 0 0 / 10%)",
+                  "sidebar-primary": "oklch(0.488 0.243 264.376)" }
+    } }"#)?
+    assert written == t
+}
+
+test "a theme file goes over the standard theme" {
+    let t = read_whole(r##"{ "cssVars": {
+        "theme": { "font-sans": "Inter, sans-serif", "font-mono": "'JetBrains Mono', monospace", "radius-card": "14px",
+                   "shadow-sm": "0 1px 2px #0000" },
+        "light": { "primary": "#7c3aed", "surface": "#ffffff", "up": "#138a5a", "sidebar-ring": "var(--primary)", "radius": "0.5rem",
+                   "up-subtle": "color-mix(in srgb, var(--up) 50%, transparent)" },
+        "dark": { "surface": "#18191c" }
+    } }"##)?
+    // Only light is both.
+    assert t.color("primary") == .Some(one(0x7c3aed))
+    assert t.light.primary == style.rgb(0x7c3aed)
+    assert t.dark.primary == style.rgb(0x7c3aed)
+    assert t.color("surface") == .Some(Adaptive.rgb(0xffffff, 0x18191c))
+    assert t.light.sidebar_ring == style.rgb(0x7c3aed)
+    assert t.color("up-subtle") == .Some(Adaptive.both(style.rgba(0x138a5a80)))
+    assert t.light.radius == 8.0 && t.dark.radius == 8.0
+    assert t.number("radius-card") == .Some(14.0)
+    assert t.font_sans == .Some("Inter, sans-serif")
+    assert t.font_mono == .Some("'JetBrains Mono', monospace")
+    // Of no kind that a token has.
+    assert t.tokens().get("shadow-sm") == .None
+    assert t.light.muted == style.Palette.light().muted
+    let bad = try Theme.from_json("not json")
+    assert bad is .Err(_)
+}
+
+test "what cannot be read is left out" {
+    let (t, ignored) = Theme.from_json(r##"{ "cssVars": {
+        "theme": { "radius": "0.5rem" },
+        "light": { "a": "var(--b)", "b": "var(--a)", "primary": "#e11d48", "odd": [1], "off": null },
+        "dark": "nope"
+    } }"##)?
+    assert t.light.primary == style.rgb(0xe11d48)
+    assert t.color("a") == .None
+    assert ignored == [
+        "cssVars.light.odd: expected a CSS value, got [1]", "cssVars.dark: expected an object", "`a` names itself", "`b` names itself"
+    ]
+    let (t, ignored) = Theme.from_json(r#"{ "colors": {} }"#)?
+    assert t == Theme.standard()
+    assert ignored == [r#"no shadcn `{ "cssVars": { ... } }`"#]
+}
+
+test "values that are no object are reported" {
+    for vars in ["null", "[]", "true", "12", "\"light\""] {
+        let (_, ignored) = Theme.from_json("{ \"cssVars\": $vars }")?
+        assert ignored == ["cssVars: expected an object"]
+    }
+    let (_, ignored) = Theme.from_json(r#"{ "cssVars": {} }"#)?
+    assert ignored == []
+}
+
+priv fn why_refused(file: str) -> str {
+    try {
+        let _ = Theme.from_json_strict(file)?
+        ""
+    } catch {
+        std.json.Bad { .. } => "not JSON"
+        Unreadable { what } => what
+    }
+}
+
+test "a strict reader refuses a theme with a part it cannot read" {
+    assert why_refused(r##"{ "cssVars": { "light": { "a": "#zz", "b": "calc(1%)" } } }"##) == "`a`: #zz is no color; `b`: calc(1%) is no number"
+    assert why_refused("[") == "not JSON"
+    assert why_refused(r##"{ "cssVars": { "light": { "a": "#fff" } } }"##) == ""
+}
+
+test "a color function with a mistake is reported" {
+    for value in [
+        "rgb(255 0 0", "oklch(0.7 0.1", "color-mix(in srgb, rgb(255 0 0), #fff", "rgb(255 0 0)garbage", "RGB(255 0 0)garbage"
+        "oklch(0.7 0.1 30)junk", "color-mix(in srgb, rgb(255 0 0), #fff)garbage", "rgb(255 0 0)inset-x 0 1px", "rgb(255 0 0)inset2 0 1px"
+        "rgb(255 0 0)_junk", "rgb(255 0 0)--junk", "rgb(255 0 0))", "rgb(255 0 0) )", "rgb(255 0 0) extra)"
+    ] {
+        let (t, ignored) = read_one("x", value)?
+        assert ignored == ["`x`: $value is no color"]
+        assert t.color("x") == .None
+    }
+    for value in ["var(--radius))", "var(--radius) )", "var(--primary))", "var(--primary) extra)"] {
+        let (t, ignored) = read_one("x", value)?
+        assert ignored == ["`x`: $value is no color or number"]
+        assert t.tokens().get("x") == .None
+    }
+}
+
+test "shadows and other values that no token has are left out without a word" {
+    for value in [
+        "rgb(0 0 0 / 0.1) 0px 1px 2px", "rgb(0 0 0 / 0.1)0px 1px 2px", "rgb(0 0 0 / 0.1)-1px 1px 2px", "rgb(0 0 0 / 0.1)0 .1em .2em"
+        "rgb(0 0 0 / 0.1)inset 0 1px", "rgb(0 0 0 / 0.1)INSET 0 1px", r"rgb(0 0 0 / 0.1)i\6e set 0 1px", "rgb(0 0 0 / 0.1)var(--shadow-x) 1px"
+        "rgb(0 0 0 / 0.1)calc(1px + 1em) 2px", "rgb(0 0 0 / 0.1)0 1px 2px, inset 0 1px 1px #000", "calc(0px + 1px) 1px 2px #0000"
+        "calc(1px + 1px) 2px 4px hsl(0 0% 0% / 0.1)", "calc(1px + 1px) +2px 4px #0000", "calc(1px + 1px) -2px 4px #0000"
+        "var(--shadow-x) var(--shadow-y) 4px hsl(0 0% 0% / 0.1)", "rgb(0 0 0 / 0.1) 0px 1px 2px, 0px 2px 4px hsl(0 0% 0% / 0.1)"
+        "foo-var(1)", "myVar(1)", "0em"
+    ] {
+        let (t, ignored) = read_one("shadow-sm", value)?
+        assert ignored == []
+        assert t.tokens().get("shadow-sm") == .None
+    }
+}
+
+test "a dark length does not hide a light color that cannot be read" {
+    let (t, ignored) = Theme.from_json(r##"{ "cssVars": { "light": { "brand": "#zz" }, "dark": { "brand": "12px" } } }"##)?
+    assert ignored == ["`brand`: #zz is no color"]
+    assert t.number("brand") == .Some(12.0)
+}
+
+test "a color that is none is reported" {
+    let (t, ignored) = Theme.from_json(r##"{ "cssVars": {
+        "theme": { "shadow-sm": "0 1px 2px #0000", "letter-spacing": "0em" },
+        "light": { "brand": "#e11d48", "edge": "#zzz", "glow": "lab(50% 40", "ink": "var(--nothing)", "accent": "#7c3aed" },
+        "dark": { "brand": "#12", "accent": "oklch(0.7 0.1" }
+    } }"##)?
+    assert ignored == [
+        "`accent`: oklch(0.7 0.1 is no color in the dark appearance", "`brand`: #12 is no color in the dark appearance"
+        "`edge`: #zzz is no color", "`glow`: lab(50% 40 is no color", "`ink`: var(--nothing) is no color or number"
+    ]
+    // A color of one appearance is that of both.
+    assert t.color("brand") == .Some(one(0xe11d48))
+    assert t.color("edge") == .None
+}
+
+test "a name that nothing has takes the fallback" {
+    let t = read_whole(r##"{ "cssVars": { "light": { "edge": "var(--nothing, #ff0000)", "line": "var(--border)" } } }"##)?
+    assert t.color("edge") == .Some(one(0xff0000))
+    assert t.color("line") == Theme.standard().color("border")
+}
+
+test "overrides are the tokens that the file sets" {
+    let t = read_overrides(r##"{ "cssVars": {
+        "theme": { "radius": "0.75rem" },
+        "light": { "primary": "#e11d48", "ring": "var(--primary)", "focus": "var(--border)" },
+        "dark": { "primary": "#fb7185" }
+    } }"##)?
+    assert t.color("primary") == .Some(Adaptive.rgb(0xe11d48, 0xfb7185))
+    assert t.color("ring") == .Some(Adaptive.rgb(0xe11d48, 0xfb7185))
+    assert t.color("focus") == Theme.standard().color("border")
+    assert t.number("radius") == .Some(12.0)
+    assert t.colors() == ["focus", "primary", "ring"]
+    let (none, ignored) = Tokens.from_json("{}")?
+    assert none.is_empty()
+    assert ignored.len() == 1
+}
+
+test "numbers can name others and calculate" {
+    let cases: Vec<(str, str, f64)> = [
+        ("radius", "0.5rem", 8.0)
+        ("zero-radius", "0", 0.0)
+        ("radius-card", "var(--radius)", 8.0)
+        ("radius-popover", "calc(var(--radius) + 4px)", 12.0)
+        ("radius-sm", "calc(var(--radius) - 4px)", 4.0)
+        ("radius-md", "calc(var(--radius) - 2px)", 6.0)
+        ("radius-xl", "calc(var(--radius) * 1.5)", 12.0)
+        ("radius-half", "calc(var(--radius) / 2)", 4.0)
+        ("tight-mul", "calc(var(--radius)*1.5)", 12.0)
+        ("tight-div", "calc(var(--radius)/2)", 4.0)
+        ("chained", "var(--radius-popover)", 12.0)
+        ("repeated", "calc(var(--radius) + var(--radius))", 16.0)
+        ("mixed", "calc(.5rem + +4px)", 12.0)
+        ("precedence", "calc(2px + 4px * 3)", 14.0)
+        ("left-assoc", "calc(10px - 4px - 2px)", 4.0)
+        ("div-assoc", "calc(24px / 6 / 2)", 2.0)
+        ("parens", "calc((var(--radius) + 4px) / 2)", 6.0)
+        ("nested-calc", "calc(calc(var(--radius) + 2px) * 2)", 20.0)
+        ("neg-mul", "calc(var(--radius) * -1)", -8.0)
+        ("sub-from-zero", "calc(0px - var(--radius))", -8.0)
+        ("sub-neg", "calc(var(--radius) - -4px)", 12.0)
+        ("ratio", "calc(14px / 7px)", 2.0)
+        ("unitless-math", "calc(1.5 * 2 + 0.5)", 3.5)
+        ("upper", "CALC(VAR(--radius) + 4PX)", 12.0)
+        ("sci", "1e1px", 10.0)
+        ("neg-lit", "-4px", -4.0)
+        ("pos-lit", "+4px", 4.0)
+        ("from-zero-radius", "calc(var(--zero-radius) + 4px)", 4.0)
+    ]
+    let (t, ignored) = read_all([(name.clone(), written.clone()) for (name, written, _) in cases])?
+    assert ignored == []
+    for (name, _, expected) in cases { assert (name.clone(), t.number(name)) == (name.clone(), Option.Some(expected)) }
+    assert t.light.radius == 8.0
+    let json = read_whole(r#"{ "cssVars": { "theme": { "json-num": 8, "from-json-num": "calc(var(--json-num) + 4px)" } } }"#)?
+    assert json.number("from-json-num") == .Some(12.0)
+}
+
+test "numbers know whether they are lengths" {
+    let t = read_whole(r#"{ "cssVars": { "theme": {
+        "px": "20px", "rem": "1.25rem", "bare": "1.4286", "json": 2, "ratio-calc": "calc(1.25 / 0.875)",
+        "length-calc": "calc(var(--radius) + 4px)", "scaled": "calc(var(--px) * 1.5)", "divided": "calc(var(--px) / 2)",
+        "length-ratio": "calc(14px / 7px)", "bare-var": "var(--bare)", "bare-fallback": "var(--missing, 1.5)",
+        "length-fallback": "var(--missing, 12px)", "bare-min": "min(1.2, var(--bare))", "mixed-sum": "calc(4px + 1)",
+        "mixed-min": "min(4px, 1)", "number-over-length": "calc(2 / 4px)", "length-times-length": "calc(2px * 2px)"
+    } } }"#)?.tokens()
+    for name in ["bare", "json", "ratio-calc", "length-ratio", "bare-var", "bare-fallback", "bare-min"] { assert (name.clone(), t.is_factor(name)) == (name.clone(), true) }
+    for name in [
+        "radius", "px", "rem", "length-calc", "scaled", "divided", "length-fallback", "mixed-sum", "mixed-min", "number-over-length"
+        "length-times-length"
+    ] { assert (name.clone(), t.is_factor(name)) == (name.clone(), false) }
+    assert t.number("rem") == .Some(20.0)
+    assert t.number("ratio-calc") == .Some(1.25 / 0.875)
+
+    // A name has the unit of the token under the file.
+    let base = Tokens.new()
+    base.set_number("leading", 1.5, .Factor)
+    base.set_number("size", 16.0)
+    let sheet = Sheet {}
+    sheet.both.insert("from-factor", "calc(var(--leading) * 1.2)")
+    sheet.both.insert("from-length", "calc(var(--size) * 1.25)")
+    let out = Tokens.new()
+    let ignored: Vec<str> = []
+    apply_sheet(mut out, base, sheet, false, mut ignored)
+    assert ignored == []
+    assert out.is_factor("from-factor")
+    assert !out.is_factor("from-length")
+    let over = read_overrides(r#"{ "cssVars": { "theme": { "px": "1.5", "bare": "24px" } } }"#)?.over(t)
+    assert over.is_factor("px")
+    assert !over.is_factor("bare")
+}
+
+test "numbers can be the least, the greatest and between" {
+    let cases: Vec<(str, str, f64)> = [
+        ("radius", "0.5rem", 8.0)
+        ("radius-xs", "calc(max(var(--radius) - 12px, 0px))", 0.0)
+        ("standalone-min", "min(var(--radius), 6px)", 6.0)
+        ("standalone-max", "MAX(2px, var(--radius), 4px)", 8.0)
+        ("one-argument", "min(3px)", 3.0)
+        ("in-a-sum", "calc(min(4px, 10px) + max(1px, 2px) * 2)", 8.0)
+        ("nested", "max(min(1 - (1 - 0.97) / 0.3, 1), 0.8)", 0.9)
+        ("clamp-inside", "clamp(4px, var(--radius), 12px)", 8.0)
+        ("clamp-low", "clamp(10px, var(--radius), 12px)", 10.0)
+        ("clamp-high", "clamp(1px, var(--radius), 6px)", 6.0)
+        // The lower bound wins.
+        ("clamp-crossed", "clamp(10px, 8px, 4px)", 10.0)
+        ("from-a-token", "calc(var(--radius-xs) + 2px)", 2.0)
+    ]
+    let (t, ignored) = read_all([(name.clone(), written.clone()) for (name, written, _) in cases])?
+    assert ignored == []
+    for (name, _, expected) in cases { assert (name.clone(), ((t.number(name) ?? -1.0) - expected).abs() < 0.00001) == (name.clone(), true) }
+}
+
+test "numbers and colors name the tokens under the file, or take the fallback" {
+    let t = read_whole(r##"{ "cssVars": { "theme": {
+        "from-base": "var(--radius)", "base-sub": "calc(var(--radius) - 4px)", "base-mul-add": "calc(var(--radius) * 1.5 + 2px)",
+        "base-div-sub": "calc(var(--radius) / 2 - 1px)", "base-div-by-var": "calc(20px / var(--radius))", "fb-lit": "var(--missing, 12px)",
+        "fb-var": "var(--missing, var(--radius))", "fb-calc": "var(--missing, calc(var(--radius) + 2px))",
+        "fb-font-missing": "var(--font-size, 14px)", "fb-color-var": "var(--missing, var(--primary))",
+        "fb-color-nested": "var(--missing, var(--also-missing, #ff0000))", "num-over-color-fb": "var(--radius, #ff0000)",
+        "upper-color": "VAR(--primary)", "upper-color-fb": "VAR(--missing, #ff0000)"
+    } } }"##)?
+    let cases: Vec<(str, f64)> = [
+        ("from-base", 10.0), ("base-sub", 6.0), ("base-mul-add", 17.0), ("base-div-sub", 4.0), ("base-div-by-var", 2.0), ("fb-lit", 12.0)
+        ("fb-var", 10.0), ("fb-calc", 12.0), ("fb-font-missing", 14.0), ("num-over-color-fb", 10.0)
+    ]
+    for (name, expected) in cases { assert (name.clone(), t.number(name)) == (name.clone(), Option.Some(expected)) }
+    assert t.color("num-over-color-fb") == .None
+    assert t.color("fb-color-var") == Theme.standard().color("primary")
+    assert t.color("fb-color-nested") == .Some(one(0xff0000))
+    assert t.color("upper-color") == Theme.standard().color("primary")
+    assert t.color("upper-color-fb") == .Some(one(0xff0000))
+
+    // A number under the file is one, whatever its name.
+    let base = Tokens.new()
+    base.set_number("font-size", 16.0)
+    let sheet = Sheet {}
+    sheet.both.insert("text-lg", "calc(var(--font-size) + 2px)")
+    let out = Tokens.new()
+    let ignored: Vec<str> = []
+    apply_sheet(mut out, base, sheet, false, mut ignored)
+    assert ignored == []
+    assert out.number("text-lg") == .Some(18.0)
+}
+
+test "a token that is no color takes no fallback" {
+    let (t, ignored) = Theme.from_json(r##"{ "cssVars": { "theme": {
+        "font-sans": "Inter, sans-serif", "font-size": "12px", "font-color": "#ff0000", "letter-spacing": "0em",
+        "shadow-sm": "0 1px 2px #0000", "bad": "calc(100% - 4px)", "from-font": "var(--font-sans, #ff0000)",
+        "from-font-num": "var(--font-size)", "from-font-color": "var(--font-color)", "from-tracking": "var(--letter-spacing, #ff0000)",
+        "from-shadow": "var(--shadow-sm, #ff0000)", "from-bad": "var(--bad, #ff0000)"
+    } } }"##)?
+    for name in ["from-font", "from-font-num", "from-font-color", "from-tracking", "from-shadow", "from-bad"] {
+        assert (name.clone(), t.tokens().get(name)) == (name.clone(), Option.None)
+    }
+    assert ignored == [
+        "`bad`: calc(100% - 4px) is no number", "`from-bad`: var(--bad, #ff0000) is no color or number"
+        "`from-font`: var(--font-sans, #ff0000) is no color or number", "`from-font-color`: var(--font-color) is no color or number"
+        "`from-font-num`: var(--font-size) is no color or number", "`from-shadow`: var(--shadow-sm, #ff0000) is no color or number"
+        "`from-tracking`: var(--letter-spacing, #ff0000) is no color or number"
+    ]
+}
+
+test "font weights are numbers" {
+    let t = read_whole(r#"{ "cssVars": { "theme": {
+        "font-sans": "Inter, sans-serif", "font-weight-medium": "500", "font-weight-strong": "calc(var(--font-weight-medium) + 100)",
+        "label-font-weight": "var(--font-weight-medium)"
+    } } }"#)?
+    assert t.number("font-weight-medium") == .Some(500.0)
+    assert t.number("font-weight-strong") == .Some(600.0)
+    assert t.number("label-font-weight") == .Some(500.0)
+    assert t.font("font-weight-medium") == .None
+    assert t.font("font-sans") == .Some("Inter, sans-serif")
+}
+
+test "font lists are kept whole, but for those with only the system's fonts" {
+    let kept: Vec<(str, str)> = [
+        ("font-sans", "Segoe UI, Microsoft YaHei UI, sans-serif"), ("font-mono", "'JetBrains Mono', Menlo, monospace")
+        ("font-cjk", "Inter, PingFang SC, sans-serif"), ("font-quoted-comma", "'ACME, Inc', serif"), ("font-escaped", r#""A\"B", sans-serif"#)
+        ("font-system-cjk", "system-ui, 'Noto Sans SC', sans-serif"), ("font-quoted-generic", "'serif'"), ("font-mono-generic", "monospace")
+        ("font-ui-mono", "ui-monospace, monospace"), ("font-rounded", "ui-rounded")
+    ]
+    let (t, ignored) = read_all(kept)?
+    assert ignored == []
+    for (name, list) in kept { assert (name.clone(), t.font(name)) == (name.clone(), Option.Some(list.clone())) }
+    assert t.font_sans == .Some("Segoe UI, Microsoft YaHei UI, sans-serif")
+    assert t.font_mono == .Some("'JetBrains Mono', Menlo, monospace")
+    let (trimmed, _) = read_one("font-x", "  Inter  ")?
+    assert trimmed.font("font-x") == .Some("Inter")
+    for list in [
+        "", " , ", "sans-serif", "system-ui", "ui-sans-serif", "-apple-system", "BlinkMacSystemFont", "serif", "ui-serif"
+        "ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif", "ui-serif, serif"
+    ] {
+        let (t, ignored) = read_one("font-sans", list)?
+        assert ignored == []
+        assert t.font_sans == .None
+    }
+    let over = read_overrides(r#"{ "cssVars": { "theme": { "font-sans": "Inter, 'Noto Sans SC', sans-serif" } } }"#)?
+    assert over.font("font-sans") == .Some("Inter, 'Noto Sans SC', sans-serif")
+}
+
+test "a font list can name others" {
+    let (t, ignored) = read_all([
+        ("font-body", "Inter, sans-serif"), ("font-sans", "var(--font-body)"), ("font-title", "Recoleta, var(--font-body)")
+        ("font-mono", "var(--font-geist-mono)"), ("font-code", "var(--font-gone, 'Fira Code')"), ("font-loop", "var(--font-loop)")
+    ])?
+    assert t.font_sans == .Some("Inter, sans-serif")
+    assert t.font("font-title") == .Some("Recoleta, Inter, sans-serif")
+    assert t.font("font-code") == .Some("'Fira Code'")
+    assert t.font_mono == .None
+    assert ignored == ["`font-loop`: var(--font-loop) is no font", "`font-mono`: var(--font-geist-mono) is no font"]
+}
+
+test "names in a circle are reported" {
+    let (t, ignored) = read_all([
+        ("base", "8px"), ("radius", "calc(var(--radius) + 4px)"), ("a", "calc(var(--b) + 4px)"), ("b", "calc(var(--a) + 4px)")
+        ("c", "var(--missing, var(--c))"), ("self-num", "calc(var(--base) + var(--self-num))"), ("nx", "calc(var(--base) + var(--ny))")
+        ("ny", "calc(var(--base) + var(--nx))"), ("fb-num", "var(--missing, calc(var(--base) + var(--fb-num)))")
+        ("second-op", "calc(var(--base) + var(--a))")
+    ])?
+    assert t.number("base") == .Some(8.0)
+    for name in ["a", "b", "c", "self-num", "nx", "ny", "fb-num", "second-op"] { assert (name.clone(), t.number(name)) == (name.clone(), Option.None) }
+    // One that names itself keeps what is under the file.
+    assert t.light.radius == 10.0
+    assert ignored == [
+        "`a` names itself", "`b` names itself", "`c` names itself", "`fb-num` names itself", "`nx` names itself", "`ny` names itself"
+        "`radius` names itself", "`second-op`: `a` names itself", "`self-num` names itself"
+    ]
+}
+
+/// `v0` is `leaf`, and each next one `step` with the one before for `@`.
+priv fn chain_of(leaf: str, step: str, count: u64) -> (Theme, Vec<str>) fails { std.json.Bad } {
+    let all: Vec<(str, str)> = [("v0", leaf.clone())]
+    for i in 1..count + 1 { all.push(("v$i", step.replace("@", "var(--v${i - 1})"))) }
+    read_all(all)?
+}
+
+test "a value is worked out once however often it is named" {
+    let (t, ignored) = chain_of("1px", "calc(@ + @)", 24)?
+    assert ignored == []
+    assert t.number("v24") == .Some(16777216.0)
+    let (t, ignored) = chain_of("#ff0000", "color-mix(in srgb, @ 50%, @)", 24)?
+    assert ignored == []
+    assert t.color("v24") == .Some(one(0xff0000))
+    let (t, ignored) = chain_of("#ff0000", "calc(@ + @)", 24)?
+    assert t.number("v24") == .None
+    assert ignored.len() == 24
+    // Longer chains of names end, instead of the stack.
+    let (t, _) = chain_of("1px", "@", 64)?
+    assert t.number("v63") == .Some(1.0)
+    assert t.number("v64") == .None
+}
+
+test "numbers that cannot be read are reported" {
+    let deep = "calc(${"(".repeat(64)}1px${")".repeat(64)})"
+    for value in [
+        "calc(100% - 4px)", "calc(1rem + 2em)", "calc(var(--missing) + 4px)", "calc(var(--primary) + 4px)", "calc(var(--primary, 8px) + 4px)"
+        "calc(10px / 0)", "calc(10px / (4px - 4px))", "calc()", "min()", "max(8px,)", "max(8px 4px)", "min(8px, 4px", "clamp(1px, 2px)"
+        "clamp(1px, 2px, 3px, 4px)", "max(var(--missing), 4px)", "calc(min(8px, var(--primary)))", "max(8px)garbage", "calc(10px + 4px"
+        "calc(var(--radius) + 4px))", "calc(10px) )", "calc(10px) foo)", "calc(10px)garbage", "calc(10px 4px)", "calc(var(--radius)+4px)"
+        "calc(var(--radius)-4px)", "calc(10px -4px)", "calc(10px-4px)", "calc(10px --4px)", "calc(10px +-4px)", "calc(-var(--radius))"
+        "calc(--4px)", "calc(- - 4px)", "calc(- 4px)", "calc(1e38px * 10)", deep
+    ] {
+        let (t, ignored) = read_one("radius-card", value)?
+        assert ignored == ["`radius-card`: $value is no number"]
+        assert t.number("radius-card") == .None
+    }
+}
+
+test "a var() that cannot be read is reported with the token it is in" {
+    for value in ["var(--)", "var(--radius + 4px, 12px)", "var(--a b, #ff0000)", "var(--a:b, 12px)", "var(--a#b, 12px)", "var(--a!important)"] {
+        let (t, ignored) = read_one("r", value)?
+        assert ignored == ["`r`: var() names no `--` variable"]
+        assert t.tokens().get("r") == .None
+    }
+    let (_, ignored) = Theme.from_json(r#"{ "cssVars": {
+        "theme": { "base": "8px", "radius": "var(oops)", "radius-card": "var(--radius)",
+                   "radius-popover": "calc(var(--base) + var(--radius))" },
+        "light": { "primary": "var(--accent", "ring": "var(--primary)" }
+    } }"#)?
+    assert ignored == [
+        "`primary`: unclosed var()", "`radius`: var() names no `--` variable", "`radius-card`: `radius`: var() names no `--` variable"
+        "`radius-popover`: `radius`: var() names no `--` variable", "`ring`: `primary`: unclosed var()"
+    ]
+}
+
+test "a number that only one appearance has is that of both" {
+    let cases: Vec<(str, str)> = [
+        (r#"{ "cssVars": { "light": { "r": "calc(100% - 4px)" }, "dark": { "r": "12px" } } }"#, "`r`: calc(100% - 4px) is no number")
+        (r#"{ "cssVars": { "light": { "r": "12px" }, "dark": { "r": "calc(100% - 4px)" } } }"#, "`r`: calc(100% - 4px) is no number")
+        (r#"{ "cssVars": { "theme": { "r": "calc(var(--extra) + 4px)" }, "dark": { "extra": "8px" } } }"#,
+            "`r`: calc(var(--extra) + 4px) is no number in the light appearance")
+    ]
+    for (file, expected) in cases {
+        let (t, ignored) = Theme.from_json(file)?
+        assert t.number("r") == .Some(12.0)
+        assert ignored == [expected.clone()]
+    }
+}
+
+test "overrides go over the app's theme as written" {
+    let app = read_whole(r##"{ "cssVars": { "light": { "primary": "#0000ff", "ring": "var(--primary)", "brand": "#00ff00" } } }"##)?
+    let host = read_overrides(r##"{ "cssVars": { "light": { "primary": "#ff0000", "accent": "var(--brand)" } } }"##)?
+    let t = app.with(host)
+    assert t.color("primary") == .Some(one(0xff0000))
+    assert t.color("ring") == .Some(one(0xff0000))
+    assert t.light.ring == style.rgb(0xff0000)
+    assert t.color("accent") == .Some(one(0x00ff00))
+    assert t.color("brand") == .Some(one(0x00ff00))
+}
+
+test "overrides follow the app in each appearance and keep what they cannot name" {
+    let app = read_whole(r##"{ "cssVars": {
+        "light": { "success": "#00aa00", "x-chart-up": "var(--success)", "edge": "color-mix(in srgb, var(--primary) 50%, transparent)" },
+        "dark": { "success": "#00ff00" }
+    } }"##)?
+    let t = app.with(read_overrides(r##"{ "cssVars": {
+        "light": { "success": "#0000aa", "primary": "#ff0000", "ring": "var(--x-chart-up)", "accent": "var(--nothing)" },
+        "dark": { "success": "#0000ff" }
+    } }"##)?)
+    assert t.color("x-chart-up") == .Some(Adaptive.rgb(0x0000aa, 0x0000ff))
+    assert t.color("ring") == .Some(Adaptive.rgb(0x0000aa, 0x0000ff))
+    assert t.color("edge") == .Some(Adaptive.both(style.rgba(0xff000080)))
+    // One that names no color anywhere leaves the app's.
+    assert t.color("accent") == app.color("accent")
+    let ring = app.with(read_overrides(r##"{ "cssVars": { "light": { "ring": "#123456" } } }"##)?)
+    assert ring.light.ring == style.rgb(0x123456)
+    let other = app.with(read_overrides(r##"{ "cssVars": { "light": { "muted": "#123456" } } }"##)?)
+    assert other.color("x-chart-up") == app.color("x-chart-up")
+    // Colors that only the app may have are not reported.
+    let later = read_overrides(r#"{ "cssVars": { "light": { "accent": "var(--brand)" }, "dark": { "ring": "var(--brand)" } } }"#)?
+    assert later.color("accent") == .None
+}
+
+test "a dark override keeps the app's light color" {
+    let app = read_whole(r##"{ "cssVars": {
+        "light": { "primary": "#0000ff", "ring": "var(--primary)", "success": "#00aa00", "brand": "#00ff00" },
+        "dark": { "primary": "#000088", "success": "#008800", "brand": "#008800" }
+    } }"##)?
+    let t = app.with(read_overrides(r##"{ "cssVars": { "dark": { "primary": "#ff0000", "success": "#0000ff" } } }"##)?)
+    assert t.color("primary") == .Some(Adaptive.rgb(0x0000ff, 0xff0000))
+    assert t.color("ring") == .Some(Adaptive.rgb(0x0000ff, 0xff0000))
+    assert t.color("success") == .Some(Adaptive.rgb(0x00aa00, 0x0000ff))
+    let t = app.with(read_overrides(r#"{ "cssVars": { "dark": { "ring": "var(--brand)" } } }"#)?)
+    assert t.color("ring") == .Some(Adaptive.rgb(0x0000ff, 0x008800))
+    // The light one is still written as the app has it, so it follows a light override.
+    let t = app.with(read_overrides(r##"{ "cssVars": { "light": { "primary": "#ff0000" }, "dark": { "ring": "var(--brand)" } } }"##)?)
+    assert t.color("ring") == .Some(Adaptive.rgb(0xff0000, 0x008800))
+
+    let number = read_overrides(r#"{ "cssVars": { "light": { "radius-card": "var(--radius)" } } }"#)?
+    assert number.number("radius-card") == .Some(10.0)
+    assert number.color("radius-card") == .None
+    assert app.with(number).color("radius-card") == .None
+}
+
+test "overrides that name a font are no color, and those that calculate wait for the app" {
+    let app = read_whole(r##"{ "cssVars": { "light": { "brand": "#00ff00" } } }"##)?.tokens()
+    let base = standard_tokens()
+    base.set_font("font-sans", "Inter")
+    let sheet = Sheet {}
+    sheet.light.insert("from-font", "var(--font-sans)")
+    sheet.light.insert("from-calc", "calc(var(--brand) + 4px)")
+    let t = Tokens.new()
+    let ignored: Vec<str> = []
+    apply_sheet(mut t, base, sheet, true, mut ignored)
+    assert ignored == ["`from-font`: var(--font-sans) is no color or number"]
+    assert t.colors() == []
+    assert t.numbers() == []
+    assert t.over(app).get("from-calc") == .None
+    let numbered = app.clone()
+    numbered.set_number("brand", 2.0)
+    assert t.over(numbered).number("from-calc") == .Some(6.0)
+}
+
+test "a dark color of a whole theme keeps its light one over an app" {
+    let host = read_whole(r##"{ "cssVars": { "light": { "brand": "#00ff00" }, "dark": { "ring": "var(--brand)" } } }"##)?
+    let ring = Adaptive { light: style.Palette.light().ring, dark: style.rgb(0x00ff00) }
+    assert host.color("ring") == .Some(ring)
+    let app = read_whole(r##"{ "cssVars": { "light": { "ring": "#0000ff" }, "dark": { "ring": "#000088" } } }"##)?
+    assert app.with(host.tokens()).color("ring") == .Some(ring)
+    let over = read_overrides(r##"{ "cssVars": { "light": { "muted": "#123456" } } }"##)?
+    assert app.with(over.over(host.tokens())).color("ring") == .Some(ring)
+}
+
+test "the app's numbers follow the overrides" {
+    let app = read_whole(r#"{ "cssVars": { "theme": {
+        "radius": "10px", "radius-sm": "calc(var(--radius) - 4px)", "button-radius": "var(--radius-sm)",
+        "radius-lg": "calc(var(--button-radius) * 2)", "radius-min": "min(var(--radius), 8px)", "radius-max": "max(var(--radius-sm), 4px)",
+        "radius-clamp": "clamp(4px, var(--radius) * 2, 16px)", "radius-fallback": "var(--radius-missing, var(--radius))", "gap": "4px"
+    } } }"#)?
+    assert app.number("radius-sm") == .Some(6.0)
+    let t = app.with(read_overrides(r#"{ "cssVars": { "theme": { "radius": "6px" } } }"#)?)
+    let cases: Vec<(str, f64)> = [
+        ("radius", 6.0), ("radius-sm", 2.0), ("button-radius", 2.0), ("radius-lg", 4.0), ("radius-min", 6.0), ("radius-max", 4.0)
+        ("radius-clamp", 12.0), ("radius-fallback", 6.0), ("gap", 4.0)
+    ]
+    for (name, expected) in cases { assert (name.clone(), t.number(name)) == (name.clone(), Option.Some(expected)) }
+    let again = t.with(read_overrides(r#"{ "cssVars": { "theme": { "radius": "20px" } } }"#)?)
+    assert again.number("button-radius") == .Some(16.0)
+    let other = app.with(read_overrides(r#"{ "cssVars": { "theme": { "gap": "8px" } } }"#)?)
+    assert other.number("radius-sm") == .Some(6.0)
+    assert other.number("gap") == .Some(8.0)
+}
+
+test "overrides win by name, and name the app's numbers" {
+    let app = read_whole(r#"{ "cssVars": { "theme": {
+        "radius": "10px", "radius-sm": "calc(var(--radius) - 4px)", "button-radius": "var(--radius-sm)", "app-gap": "12px"
+    } } }"#)?
+    let host = read_overrides(r#"{ "cssVars": { "theme": {
+        "radius": "6px", "radius-sm": "3px", "card-gap": "var(--app-gap)", "panel-gap": "calc(var(--app-gap) / 2)",
+        "radius-xl": "calc(var(--radius) * 3)"
+    } } }"#)?
+    assert host.number("card-gap") == .None
+    let t = app.with(host)
+    let cases: Vec<(str, f64)> = [("radius-sm", 3.0), ("button-radius", 3.0), ("card-gap", 12.0), ("panel-gap", 6.0), ("radius-xl", 18.0)]
+    for (name, expected) in cases { assert (name.clone(), t.number(name)) == (name.clone(), Option.Some(expected)) }
+    // What they do not set is the app's.
+    let derived = read_overrides(r#"{ "cssVars": { "theme": { "radius-xl": "calc(var(--radius) * 3)" } } }"#)?
+    let large = app.clone()
+    large.set_number("radius", 20.0)
+    assert large.with(derived).number("radius-xl") == .Some(60.0)
+    let nothing = read_overrides(r#"{ "cssVars": { "theme": { "radius-sm": "calc(var(--nothing) + 1px)" } } }"#)?
+    assert app.with(nothing).number("radius-sm") == .Some(6.0)
+}
+
+test "numbers keep their unit under overrides" {
+    let app = read_whole(r#"{ "cssVars": { "theme": {
+        "text-sm": "14px", "leading": "1.25", "text-sm--line-height": "calc(var(--leading) / 0.875)", "space": "calc(var(--text-sm) * 2)",
+        "ratio": "calc(var(--text-sm) / 7px)", "odd": "calc(4px + 1)", "odd-ratio": "calc(var(--odd) / 5px)"
+    } } }"#)?.tokens()
+    assert app.is_factor("text-sm--line-height")
+    let t = read_overrides(r#"{ "cssVars": { "theme": { "leading": "1.5", "text-sm": "21px" } } }"#)?.over(app)
+    assert t.number("text-sm--line-height") == .Some(1.5 / 0.875)
+    assert t.is_factor("text-sm--line-height")
+    assert t.number("space") == .Some(42.0)
+    assert !t.is_factor("space")
+    assert t.number("ratio") == .Some(3.0)
+    assert t.is_factor("ratio")
+    assert !app.is_factor("odd-ratio")
+    assert !t.is_factor("odd-ratio")
+    let host = Tokens.new()
+    host.set_number("leading", 2.0)
+    let t = host.over(app)
+    assert t.number("text-sm--line-height") == .Some(2.0 / 0.875)
+    assert !t.is_factor("text-sm--line-height")
+}
+
+test "numbers of a theme and its overrides that name each other keep theirs" {
+    let app = read_whole(r#"{ "cssVars": { "theme": {
+        "radius": "10px", "radius-sm": "calc(var(--radius) - 4px)", "button-radius": "var(--radius-sm)"
+    } } }"#)?
+    let t = app.with(read_overrides(r#"{ "cssVars": { "theme": { "radius": "calc(var(--radius-sm) + 4px)" } } }"#)?)
+    assert t.number("radius") == .Some(10.0)
+    assert t.number("radius-sm") == .Some(6.0)
+    assert t.number("button-radius") == .Some(6.0)
+}
+
+test "a theme's fields follow its setters" {
+    let t = Theme.standard()
+    t.set_color("primary", Adaptive.rgb(0x111111, 0xeeeeee))
+    t.set_color("brand", one(0x123456))
+    t.set_number("radius", 4.0)
+    t.set_font(FONT_MONO, "Iosevka")
+    assert t.light.primary == style.rgb(0x111111)
+    assert t.palette(.Dark).primary == style.rgb(0xeeeeee)
+    assert t.light.radius == 4.0 && t.dark.radius == 4.0
+    assert t.font_mono == .Some("Iosevka")
+    assert t.color("brand") == .Some(one(0x123456))
+    // The primary color at 22%, or its own.
+    assert t.selection() == Adaptive.rgb(0x111111, 0xeeeeee).opacity(0.22)
+    t.set_color("selection", one(0xffcc00))
+    assert t.selection() == one(0xffcc00)
+}
+
+test "font lists that double each other, or name themselves, end" {
+    let all: Vec<(str, str)> = [("font-f0", ""), ("font-self", "var(--font-self, var(--font-self))")]
+    for i in 1..40 { all.push(("font-f$i", "var(--font-f${i - 1})var(--font-f${i - 1})")) }
+    let (t, ignored) = read_all(all)?
+    assert t.font("font-f39") == .None && t.font("font-self") == .None
+    assert ignored.contains("`font-self`: var(--font-self, var(--font-self)) is no font")
+}
+
+test "overrides that are there already change nothing" {
+    let (t, _) = Theme.from_json(r##"{"cssVars":{"light":{"primary":"#111111","ring":"var(--primary)","radius":"8px","radius-sm":"calc(var(--radius) / 2)"},"dark":{"primary":"#eeeeee"}}}"##)?
+    let (o, _) = Tokens.from_json(r##"{"cssVars":{"dark":{"primary":"#0000ff"},"theme":{"radius":"20px","accent":"var(--ring)"}}}"##)?
+    let once = t.with(o)
+    assert once.with(o) == once
+    assert once.color("ring") == .Some(Adaptive.rgb(0x111111, 0x0000ff))
+    assert once.number("radius-sm") == .Some(10.0)
+    assert t.with(Tokens.new()) == t
+}
+
+test "files that are empty, say nothing, say it twice or begin with a mark" {
+    let (t, ignored) = Theme.from_json("\u{feff}{\"cssVars\":{\"light\":{\"primary\":\"#111111\",\"primary\":\"#222222\"}}}")?
+    assert ignored == []
+    assert t.light.primary == style.rgb(0x222222)
+    assert (try Theme.from_json("")) is .Err(_)
+    assert (try Theme.from_json("\u{feff}")) is .Err(_)
+    let (t, ignored) = Theme.from_json("{}")?
+    assert ignored.len() == 1 && t == Theme.standard()
+    let (t, ignored) = Theme.from_json("{\"cssVars\":{}}")?
+    assert ignored == [] && t == Theme.standard()
+    for text in ["null", "[]", "3", "\"\""] { let (_, ignored) = Theme.from_json(text)? ; assert ignored.len() == 1 }
+}
+
+test "names may have letters of any script" {
+    let (t, ignored) = Theme.from_json(r##"{ "cssVars": { "light": { "größe": "4px", "主色": "#ff0000", "x": "var(--主色)", "": "#fff", "a b": "#fff" } } }"##)?
+    assert ignored == []
+    assert t.number("größe") == .Some(4.0)
+    assert t.color("x") == .Some(one(0xff0000))
+}
+
+test "a font that names a color takes no fallback" {
+    let (t, ignored) = read_one("font-x", "var(--primary, Inter)")?
+    assert t.font("font-x") == .None
+}
+
+test "a theme file for Tailwind 3 has the parts of its colors" {
+    let t = read_whole(r##"{ "cssVars": {
+        "theme": { "opacity": "50%", "line": "1.5" },
+        "light": { "primary": "0 100% 50%", "ring": "hsl(var(--primary) / 0.5)", "accent": "210, 40%, 98%" },
+        "dark": { "primary": "120 100% 50%" }
+    } }"##)?
+    assert t.color("primary") == .Some(Adaptive.rgb(0xff0000, 0x00ff00))
+    assert t.color("ring") == .Some(Adaptive { light: style.rgba(0xff000080), dark: style.rgba(0x00ff0080) })
+    assert t.color("accent").is_some()
+    assert t.number("line") == .Some(1.5)
+}

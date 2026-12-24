@@ -1,0 +1,161 @@
+// Ported from nsh crates/nsh-base/src/editor/diagnostics.rs and app_highlight.rs beside it
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Things said about ranges of the text (a diagnostic, a highlight), kept on
+// their text through edits.
+namespace codeedit
+
+/// The bytes a short mark spans at most. A lookup finds the short ones by
+/// two searches, and goes through the longer ones, which are few.
+const SHORT_MARK: u64 = 256
+
+/// `item`, said about the bytes of `range`. An empty range is a place.
+@derive(Copy, Eq, Show)
+struct Mark<T> {
+    range: editing.Span,
+    item: T,
+}
+
+/// Marks in the order they start in, then end in; those of one range in the
+/// order they were given.
+struct Marks<T> {
+    priv list: Vec<Mark<T>> = [],
+    /// Where in `list` the long ones are, in order.
+    priv long: Vec<u64> = [],
+}
+
+/// `list` in order. A range given backwards is turned round.
+fn Marks.new<T>(move list: Vec<Mark<T>>) -> Marks<T> {
+    for mark in mut list {
+        let a = mark.range.start
+        let b = mark.range.end
+        mark.range = editing.Span { start: std.num.min(a, b), end: std.num.max(a, b) }
+    }
+    let marks = Marks { list: move list }
+    order_marks(mut marks)
+    marks
+}
+
+fn Marks.all<T>(m: Marks<T>) -> view Vec<Mark<T>> from { m } { m.list }
+
+fn Marks.len<T>(m: Marks<T>) -> u64 { m.list.len() }
+
+fn Marks.is_empty<T>(m: Marks<T>) -> bool { m.list.is_empty() }
+
+/// Moves the ends that are past the text's, or inside a char, back into it.
+fn Marks.clip<T>(mut m: Marks<T>, text: editing.Rope) {
+    let moved = false
+    for mark in mut m.list {
+        let range = editing.Span { start: text.clip(mark.range.start), end: text.clip(mark.range.end) }
+        if range != mark.range {
+            mark.range = range
+            moved = true
+        }
+    }
+    if moved {
+        order_marks(mut m)
+    }
+}
+
+/// Takes the marks along with `changes` of the text (`Carry.range`): what is
+/// typed at a mark's ends stays outside of it, what is typed inside makes it
+/// longer; a mark whose text was all replaced ends up empty where that starts.
+fn Marks.follow<T>(mut m: Marks<T>, changes: [editing.Change]) { carry_marks(mut m, Carry.new(changes)) }
+
+priv fn carry_marks<T>(mut m: Marks<T>, carry: Carry) {
+    let moved = false
+    for mark in mut m.list {
+        // What ends before every change stays.
+        if mark.range.end < carry.first {
+            continue
+        }
+        mark.range = carry.range(mark.range)
+        moved = true
+    }
+    if moved {
+        order_marks(mut m)
+    }
+}
+
+/// Where in `all()` the marks are that hold or touch a byte of `low` to
+/// `high`, those that end at `low` and start at `high` included; in order.
+fn Marks.touching<T>(m: Marks<T>, low: u64, high: u64) -> Vec<u64> {
+    let floor = if low > SHORT_MARK { low - SHORT_MARK } else { 0 }
+    let from = m.list.view_of().partition_point { mark => mark.range.start < floor }
+    let found: Vec<u64> = []
+    // Every long one before `from` starts before the rest.
+    for i in m.long {
+        if i < from && m.list[i].range.end >= low {
+            found.push(i)
+        }
+    }
+    for i in from..m.list.len() {
+        let range = m.list[i].range
+        if range.start > high {
+            break
+        }
+        if range.end >= low {
+            found.push(i)
+        }
+    }
+    found
+}
+
+/// Where in `all()` the marks at `offset` are: those whose range holds it or
+/// ends at it.
+fn Marks.at<T>(m: Marks<T>, offset: u64) -> Vec<u64> { m.touching(offset, offset) }
+
+/// Where in `all()` the marks on `count` lines from `first` on are. One that
+/// ends with a line break is not on the line after it; an empty one is on the
+/// line it is in.
+fn Marks.on_lines<T>(m: Marks<T>, text: editing.Rope, first: u64, count: u64) -> Vec<u64> {
+    let last = lines_end(text, first, count)
+    if first >= last {
+        return []
+    }
+    let low = text.line_start(first)
+    let high = text.line_end(last - 1)
+    [i for i in m.touching(low, high) if m.list[i].range.is_empty() || m.list[i].range.end > low]
+}
+
+/// Sorts the marks and finds the long ones.
+priv fn order_marks<T>(mut m: Marks<T>) {
+    let sorted = for i in 1..std.num.max(m.list.len(), 1) {
+        if starts_after(m.list[i - 1].range, m.list[i].range) {
+            break false
+        }
+    } else {
+        true
+    }
+    if !sorted {
+        m.list.sort_by { a, b =>
+            if a.range.start != b.range.start {
+                a.range.start.cmp(b.range.start)
+            } else {
+                a.range.end.cmp(b.range.end)
+            }
+        }
+    }
+    m.long.clear()
+    for i in 0..m.list.len() {
+        if m.list[i].range.len() > SHORT_MARK {
+            m.long.push(i)
+        }
+    }
+}
+
+priv fn starts_after(a: editing.Span, b: editing.Span) -> bool {
+    a.start > b.start || a.start == b.start && a.end > b.end
+}
+
+/// The line after the last of `count` lines from `first` on, in the text.
+priv fn lines_end(text: editing.Rope, first: u64, count: u64) -> u64 {
+    let lines = text.line_count()
+    if first >= lines { lines } else { first + std.num.min(count, lines - first) }
+}
+
+/// The last line of the lines `range` covers: a range that ends with a line
+/// break does not cover the line after it.
+fn last_line_of(text: editing.Rope, range: editing.Span) -> u64 {
+    let last = text.line_of(range.end)
+    if last > text.line_of(range.start) && range.end == text.line_start(last) { last - 1 } else { last }
+}

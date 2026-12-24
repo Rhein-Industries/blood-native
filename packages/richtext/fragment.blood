@@ -1,0 +1,338 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/model/fragment.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Fragments: the children of a node.
+namespace richtext
+
+/// A sequence of nodes. Neighboring texts with the same marks are always joined and empty texts
+/// dropped, so two fragments that read the same are equal.
+@derive(Eq) pub struct Fragment {
+    priv nodes: Vec<Node> = []
+    priv size: u64 = 0
+    /// Where each child ends, kept from `INDEXED_CHILDREN` children on.
+    priv ends: Vec<u64> = []
+}
+
+/// A long document is where a search for a position pays; below this a scan is as fast.
+priv const INDEXED_CHILDREN: u64 = 32
+
+/// A child by its index, and the offset it starts at.
+@derive(Copy, Eq, Show) pub struct ChildAt { pub index: u64, pub start: u64 }
+
+pub fn Fragment.new() -> Fragment { Fragment {} }
+
+pub fn Fragment.of(move nodes: Vec<Node>) -> Fragment {
+    let joined: Vec<Node> = Vec.with_capacity(nodes.len())
+    for n in move nodes { join_node(mut joined, move n) }
+    fragment_of_joined(move joined)
+}
+
+/// Adds `node` to `out`, to the text before it when it is text of the same marks.
+priv fn join_node(mut out: Vec<Node>, move node: Node) {
+    if node.is_text() {
+        if node.units == 0 { return }
+        if out.len() > 0 && out[out.len() - 1].same_markup(node) {
+            let last = out.len() - 1
+            out[last].text.push(node.text)
+            out[last].units += node.units
+            return
+        }
+    }
+    out.push(move node)
+}
+
+/// A fragment of nodes that are joined already.
+priv fn fragment_of_joined(move nodes: Vec<Node>) -> Fragment {
+    let f = Fragment { nodes: move nodes }
+    measure_fragment(mut f)
+    f
+}
+
+/// Brings the size and the ends up to date with the children.
+priv fn measure_fragment(mut f: Fragment) { measure_from(mut f, 0) }
+
+/// As `measure_fragment`, when the children before `first` and their number are as they were.
+priv fn measure_from(mut f: Fragment, first: u64) {
+    let indexed = f.nodes.len() >= INDEXED_CHILDREN
+    // Without ends for those before it, all have to be looked at.
+    let start = if indexed && first <= f.ends.len() { first } else { 0 }
+    f.ends.truncate(start)
+    let size: u64 = if start == 0 { 0 } else { f.ends[start - 1] }
+    for i in start..f.nodes.len() {
+        size += f.nodes[i].size()
+        if indexed { f.ends.push(size) }
+    }
+    f.size = size
+}
+
+/// Brings them up to date when only the child `index` has changed, from the size `old`.
+priv fn resize_child(mut f: Fragment, index: u64, old: u64) {
+    let size = f.nodes[index].size()
+    if size == old { return }
+    f.size = f.size - old + size
+    for i in index..f.ends.len() { f.ends[i] = f.ends[i] - old + size }
+}
+
+/// The sum of the children's sizes.
+pub fn Fragment.size(f: Fragment) -> u64 { f.size }
+/// The number of children.
+pub fn Fragment.len(f: Fragment) -> u64 { f.nodes.len() }
+pub fn Fragment.is_empty(f: Fragment) -> bool { f.nodes.len() == 0 }
+/// The children.
+pub fn Fragment.nodes(f: Fragment) -> [Node] { f.nodes.view_of() }
+pub fn Fragment.get_view(f: Fragment, index: u64) -> Option<view Node> { f.nodes.get_view(index) }
+pub fn Fragment.first(f: Fragment) -> Option<view Node> { f.nodes.get_view(0) }
+pub fn Fragment.last(f: Fragment) -> Option<view Node> {
+    if f.nodes.len() == 0 { return .None }
+    f.nodes.get_view(f.nodes.len() - 1)
+}
+
+/// Where the child at `index` starts; for the number of children, the size.
+pub fn Fragment.offset_at(f: Fragment, index: u64) -> u64 {
+    if index == 0 { return 0 }
+    if f.ends.len() > 0 { return f.ends[index - 1] }
+    let at: u64 = 0
+    for i in 0..index { at += f.nodes[i].size() }
+    at
+}
+
+/// The child that holds the offset `pos`. On a boundary it is the child after it; past the end, the
+/// number of children.
+pub fn Fragment.find_child(f: Fragment, pos: u64) -> ChildAt {
+    if pos == 0 { return ChildAt { index: 0, start: 0 } }
+    if pos >= f.size { return ChildAt { index: f.nodes.len(), start: f.size } }
+    if f.ends.len() > 0 {
+        // The first child that ends after `pos`.
+        let low: u64 = 0
+        let high = f.ends.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if f.ends[mid] <= pos { low = mid + 1 } else { high = mid }
+        }
+        return ChildAt { index: low, start: f.offset_at(low) }
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < f.nodes.len() {
+        let end = start + f.nodes[i].size()
+        if end > pos { break }
+        start = end
+        i += 1
+    }
+    ChildAt { index: i, start }
+}
+
+/// Adds the children of `other`, joining texts where the two meet.
+pub fn Fragment.append(mut f: Fragment, move other: Fragment) {
+    if other.nodes.len() == 0 { return }
+    if f.nodes.len() == 0 {
+        f = move other
+        return
+    }
+    let last = f.nodes.len() - 1
+    for n in move other.nodes { join_node(mut f.nodes, move n) }
+    measure_from(mut f, last)
+}
+
+/// Adds `node` last.
+pub fn Fragment.push(mut f: Fragment, move node: Node) {
+    let last = f.nodes.len().saturating_sub(1)
+    join_node(mut f.nodes, move node)
+    measure_from(mut f, last)
+}
+
+/// The part between two offsets, cutting the nodes that cross them.
+pub fn Fragment.cut(f: Fragment, from: u64, to: u64) -> Fragment {
+    let end = std.num.min<u64>(to, f.size)
+    if from == 0 && end == f.size { return f.clone() }
+    let out: Vec<Node> = []
+    if end > from {
+        let at = f.find_child(from)
+        let i = at.index
+        let pos = at.start
+        while i < f.nodes.len() && pos < end {
+            let child: view Node = f.nodes[i]
+            let next = pos + child.size()
+            if pos >= from && next <= end {
+                out.push(child.to_owned())
+            } else {
+                // A text counts from its own start, other nodes from their content's.
+                let inner = if child.is_text() { pos } else { pos + 1 }
+                out.push(child.cut(from.saturating_sub(inner), end.saturating_sub(inner)))
+            }
+            pos = next
+            i += 1
+        }
+    }
+    fragment_of_joined(move out)
+}
+
+/// The children `from` to `to`.
+pub fn Fragment.cut_by_index(f: Fragment, from: u64, to: u64) -> Fragment {
+    fragment_of_joined(f.nodes.slice(from, to))
+}
+
+/// This fragment with the child at `index` replaced.
+pub fn Fragment.with_child(move f: Fragment, index: u64, move node: Node) -> Fragment {
+    let old = f.nodes[index].size()
+    f.nodes[index] = move node
+    resize_child(mut f, index, old)
+    move f
+}
+
+/// The offset from which the two differ, `pos` being where they start. None when they are equal.
+pub fn Fragment.find_diff_start(f: Fragment, other: Fragment, pos: u64) -> Option<u64> {
+    let at = pos
+    let i: u64 = 0
+    loop {
+        if i == f.nodes.len() || i == other.nodes.len() {
+            return if f.nodes.len() == other.nodes.len() { .None } else { .Some(at) }
+        }
+        let a: view Node = f.nodes[i]
+        let b: view Node = other.nodes[i]
+        if a != b {
+            if !a.same_markup(b) { return .Some(at) }
+            if a.is_text() { return .Some(at + common_units(a.text, b.text)) }
+            if a.content.find_diff_start(b.content, at + 1) is .Some(inner) { return .Some(inner) }
+        }
+        at += a.size()
+        i += 1
+    }
+}
+
+/// How many units two texts start with in common.
+priv fn common_units(a: str, b: str) -> u64 {
+    let x: [u8] = a
+    let y: [u8] = b
+    let n = std.num.min<u64>(x.len, y.len)
+    let i: u64 = 0
+    while i < n && x[i] == y[i] { i += 1 }
+    utf16_len(a[0..a.floor_char_boundary(i)])
+}
+
+/// The text between two offsets: `separator` before each textblock but the first, and what leaves
+/// other than text count as (`leaf_text` for all of them, else their type's).
+pub fn Fragment.text_between(f: Fragment, schema: Schema, from: u64, to: u64, separator: str = "", leaf_text: Option<str> = .None) -> str {
+    let out = ""
+    let first = true
+    let walk = f.walk(from, to)
+    while walk.next() {
+        let n = walk.node()
+        let own = if n.is_leaf() && !n.is_text() { match leaf_text { .Some(t) => t.clone(), .None => leaf_text_of(n, schema) } } else { "" }
+        let part: view str = if n.is_text() { utf16_slice_of(n.text, n.units, from.saturating_sub(walk.pos()), to - walk.pos()) } else { own }
+        if n.is_block() && (n.is_textblock() || (n.is_leaf() && part.len() > 0)) {
+            if !first { out.push(separator) }
+            first = false
+        }
+        out.push(part)
+    }
+    out
+}
+
+/// The fragment as text for people: `<paragraph("a"), horizontal_rule>`.
+pub fn Fragment.debug(f: Fragment, schema: Schema) -> str {
+    let out = "<"
+    debug_nodes(mut out, f, schema)
+    out.push(">")
+    out
+}
+
+priv fn debug_nodes(mut out: str, f: Fragment, schema: Schema) {
+    for i in 0..f.nodes.len() {
+        if i > 0 { out.push(", ") }
+        debug_node(mut out, f.nodes[i], schema)
+    }
+}
+
+/// An array of nodes, `null` when there are none.
+pub fn Fragment.to_json(f: Fragment, schema: Schema) -> std.json.Value {
+    if f.nodes.len() == 0 { return .Null }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for n in f.nodes { items.push(n.to_json(schema)) }
+    .List { items }
+}
+
+pub fn Fragment.from_json(schema: Schema, json: std.json.Value) -> Fragment fails { Error } {
+    match json {
+        .Null => Fragment.new(),
+        .List { items } => {
+            let nodes: Vec<Node> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { nodes.push(Node.from_json(schema, items[i])?) }
+            Fragment.of(move nodes)
+        }
+        _ => fail json_error("Content must be an array of nodes"),
+    }
+}
+
+/// Goes over the nodes that overlap a range, parents before their children:
+/// `let walk = doc.walk(from, to)`, then `while walk.next() { walk.node() .. }`.
+pub struct Walk {
+    priv from: u64
+    priv to: u64
+    priv root: view Fragment
+    /// The node whose content `root` is, when the walk began at one.
+    priv top: Option<view Node>
+    /// At each depth the child to look at next. The one before it holds the depth below.
+    priv at: Vec<ChildAt>
+    priv pos: u64 = 0
+    priv descend: bool = false
+}
+
+/// Goes over the nodes that overlap `from` to `to`, offsets in this fragment.
+pub fn Fragment.walk(f: Fragment, from: u64, to: u64) -> Walk { Walk { from, to, root: f, top: .None, at: [f.find_child(from)] } }
+
+/// The children the walk is among at `depth`.
+priv fn walk_level(w: Walk, depth: u64) -> view Fragment {
+    let level: view Fragment = w.root
+    for d in 0..depth { level = level.nodes[w.at[d].index - 1].content }
+    level
+}
+
+/// Goes to the next node; false when there is none.
+pub fn Walk.next(mut w: Walk) -> bool {
+    if w.descend {
+        w.descend = false
+        let start = w.pos + 1
+        let inner: Option<ChildAt> = .None
+        {
+            let node: view Node = w.node()
+            if node.content.size > 0 { inner = .Some(node.content.find_child(w.from.saturating_sub(start))) }
+        }
+        if inner is .Some(at) { w.at.push(ChildAt { index: at.index, start: start + at.start }) }
+    }
+    while w.at.len() > 0 {
+        let depth = w.at.len() - 1
+        let here = w.at[depth]
+        let level = walk_level(w, depth)
+        if here.index < level.nodes.len() && here.start < w.to {
+            let end = here.start + level.nodes[here.index].size()
+            w.at[depth] = ChildAt { index: here.index + 1, start: end }
+            if end > w.from {
+                w.pos = here.start
+                w.descend = true
+                return true
+            }
+        } else {
+            w.at.truncate(depth)
+        }
+    }
+    false
+}
+
+/// The node the walk is at. Only after `next` gave true.
+pub fn Walk.node(w: Walk) -> view Node {
+    let depth = w.at.len() - 1
+    let level: view Fragment = walk_level(w, depth)
+    level.nodes[w.at[depth].index - 1]
+}
+/// Where that node starts.
+pub fn Walk.pos(w: Walk) -> u64 { w.pos }
+/// Its place among its parent's children.
+pub fn Walk.index(w: Walk) -> u64 { w.at[w.at.len() - 1].index - 1 }
+/// The node it is a child of; none for the children of the fragment the walk began at.
+pub fn Walk.parent(w: Walk) -> Option<view Node> {
+    if w.at.len() == 1 { return w.top }
+    let depth = w.at.len() - 2
+    let level: view Fragment = walk_level(w, depth)
+    .Some(level.nodes[w.at[depth].index - 1])
+}
+/// Leaves out the children of the node the walk is at.
+pub fn Walk.skip(mut w: Walk) { w.descend = false }

@@ -1,0 +1,1077 @@
+// Ported from nsh crates/nsh-core/src/svg/mod.rs, svg/drawing.rs, svg/sniff.rs and canvas.rs
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// SVG files as drawings, sharp at every size.
+///
+/// Shapes, groups, `use`, `symbol`, nested `svg`, clip paths, gradients, dashes, markers, blend
+/// modes and style sheets are drawn. `currentColor` takes the color of the text around the picture. What a
+/// drawing has no operation for comes as near as it can: a group's opacity goes to each of its
+/// shapes, a gradient does not repeat, masks and filters are left out so that what they apply to
+/// shows whole, and patterns, text and images are not drawn.
+namespace images
+
+@derive(Eq, Show) pub enum SvgError {
+    /// It is no SVG, or a broken one.
+    Invalid(str)
+    TooLarge
+    /// It has no width or no height, and nothing to take them from.
+    NoArea
+    /// It nests or repeats its parts too much to be drawn.
+    TooComplex
+}
+
+pub fn SvgError.message(e: SvgError) -> str {
+    match e {
+        .Invalid(why) => "invalid SVG: $why",
+        .TooLarge => "the SVG is larger than ${MAX_SVG >> 20} MiB",
+        .NoArea => "the SVG has no area: a zero width or height, or nothing to size it by",
+        .TooComplex => "the SVG nests or repeats its parts too much",
+    }
+}
+
+/// The largest SVG that is read, unpacked if it is a `.svgz`.
+pub const MAX_SVG: u64 = 16 << 20
+
+/// The most pixels that a bitmap of a drawing should have, for hosts that draw it on one.
+pub const MAX_PIXELS: u64 = 1 << 24
+
+/// The pixels a point that a host draws a drawing at when it keeps one bitmap for every size, and
+/// the longest side of that bitmap.
+pub const OVERSAMPLE: f64 = 4.0
+pub const MAX_OVERSAMPLED_SIDE: u32 = 2048
+
+/// The bitmap to draw a picture of `size` points on so that its longest side has `longest` pixels:
+/// in the picture's own ratio, each side from 1 to `max_side` pixels (`MAX_SIDE` for most), and no
+/// more than `MAX_PIXELS` in all. `.None` without a size or without pixels.
+pub fn raster_size(size: layout.Size, longest: f64, max_side: u32) -> Option<Pixels> {
+    if !usable_size(size) || !(longest > 0.0) || max_side == 0 { return .None }
+    let most = max_side.to_f64()
+    let scale = longest.clamp(1.0, most) / size.w.max(size.h)
+    let (w, h) = ((size.w * scale).round().clamp(1.0, most), (size.h * scale).round().clamp(1.0, most))
+    if w * h > MAX_PIXELS.to_f64() {
+        // Rounded down, so that the product stays below.
+        scale *= (MAX_PIXELS.to_f64() / (size.w * scale) / (size.h * scale)).sqrt().min(1.0)
+        w = (size.w * scale).floor().clamp(1.0, most)
+        h = (size.h * scale).floor().clamp(1.0, most)
+    }
+    .Some(Pixels { w: w.to_u32(), h: h.to_u32() })
+}
+
+/// The most operations a picture may take: parts that are used again and again could otherwise
+/// make a small file enormous.
+priv const MAX_OPS: u64 = 1 << 20
+
+/// The longest reach back in packed bytes.
+priv const WINDOW: u64 = 1 << 15
+
+/// Whether `bytes` are an SVG file, packed or not, by what they say and not by a name.
+pub fn is_svg(bytes: [u8]) -> bool {
+    if !starts(bytes, 0, b"\x1f\x8b") { return sniff_svg(bytes) }
+    let .Ok(head) = try gunzip(bytes, 4096, true) else { return false }
+    sniff_svg(head)
+}
+
+/// The bytes a gzip file holds, at most `most`. `start_only` is content with the first of them.
+priv fn gunzip(bytes: [u8], most: u64, start_only: bool) -> Vec<u8> fails { SvgError } {
+    let .Ok(from) = try packed_from(bytes) else { fail .Invalid("a broken .svgz") }
+    let options = std.compress.deflate.Options { max_out: most }
+    let packed: view [u8] = bytes[from..bytes.len()]
+    if start_only {
+        let head: Vec<u8> = []
+        std.compress.deflate.inflate_prefix_into(packed, options, WINDOW, mut head) catch { _ => fail .Invalid("a broken .svgz") }
+        return head
+    }
+    std.compress.deflate.inflate(packed, options) catch {
+        why => fail if why is .OutputTooLarge { SvgError.TooLarge } else { SvgError.Invalid("a broken .svgz") }
+    }
+}
+
+/// Where the packed bytes of a gzip file start.
+priv fn packed_from(bytes: [u8]) -> u64 fails { NotFound } {
+    if uint(bytes, 2, 1, false)? != 8 { fail NotFound {} }
+    let flags = uint(bytes, 3, 1, false)?
+    let at: u64 = 10
+    if flags & 4 != 0 { at += 2 + uint(bytes, at, 2, false)? }
+    for flag in [8u64, 16] {
+        if flags & flag != 0 {
+            while uint(bytes, at, 1, false)? != 0 { at += 1 }
+            at += 1
+        }
+    }
+    if flags & 2 != 0 { at += 2 }
+    if at > bytes.len() { fail NotFound {} }
+    at
+}
+
+priv fn svg_text(bytes: [u8]) -> str fails { SvgError } {
+    let text = if starts(bytes, 0, b"\x1f\x8b") {
+        try std.text.from_utf8(gunzip(bytes, MAX_SVG, false)?)
+    } else {
+        if bytes.len() > MAX_SVG { fail .TooLarge }
+        try std.text.from_utf8_slice(bytes)
+    }
+    let .Ok(text) = text else { fail .Invalid("not UTF-8") }
+    text
+}
+
+/// The size an SVG file gives itself, in points. It reads no further than the first tag, unless
+/// that says no size: then what the picture draws, from its origin, is the size.
+pub fn svg_size(bytes: [u8]) -> layout.Size fails { SvgError } {
+    let text = svg_text(bytes)?
+    let head = read_xml(text, true)?
+    if head.nodes[0].name != "svg" { fail .Invalid("its root is `${head.nodes[0].name}`") }
+    if root_size(head)? is .Some(size) { return size }
+    svg(text)?.size
+}
+
+/// The size the root says, if it says one. A side it leaves out follows from the view box.
+priv fn root_size(x: Xml) -> Option<layout.Size> fails { SvgError } {
+    let work: u64 = 0
+    let props = props_of(x, Sheet {}, 0, mut work)
+    let view_box = read_view_box(prop(props, "viewBox"))
+    let of = Rule100 { w: view_box.w, h: view_box.h }
+    let boxed = view_box.w > 0.0
+    let w = root_side(prop(props, "width"), of, .X, boxed)
+    let h = root_side(prop(props, "height"), of, .Y, boxed)
+    let size = match (w, h) {
+        (.Some(w), .Some(h)) => layout.Size { w, h },
+        (.Some(w), .None) if boxed => layout.Size { w, h: w * view_box.h / view_box.w },
+        (.None, .Some(h)) if boxed => layout.Size { w: h * view_box.w / view_box.h, h },
+        (.None, .None) if boxed => layout.Size { w: view_box.w, h: view_box.h },
+        _ => return .None,
+    }
+    if usable_size(size) { .Some(size) } else { fail .NoArea }
+}
+
+/// `width` or `height` of the root. A percentage is one of the view box, and says nothing without.
+priv fn root_side(value: Option<view str>, of: Rule100, along: Along, boxed: bool) -> Option<f64> {
+    let .Some(s) = value else { return .None }
+    if s.ends_with("%") && !boxed { return .None }
+    svg_length(s, of, along)
+}
+
+/// A view box with an area, or an empty one.
+priv fn read_view_box(value: Option<view str>) -> layout.Rect {
+    let .Some(s) = value else { return layout.Rect {} }
+    let .Some(n) = numbers(s, false) else { return layout.Rect {} }
+    if n.len() != 4 || n[2] <= 0.0 || n[3] <= 0.0 { return layout.Rect {} }
+    layout.Rect { x: n[0], y: n[1], w: n[2], h: n[3] }
+}
+
+/// How a view box fills a box of another shape: SVG's `preserveAspectRatio`.
+@derive(Copy) pub struct Aspect {
+    /// Its own ratio is lost, and it fills the box. The rest then has no meaning.
+    pub stretch: bool = false
+    /// It covers the box, which cuts it, instead of fitting inside.
+    pub slice: bool = false
+    /// Where it sits, from 0 at the start to 1 at the end.
+    pub x: f64 = 0.5
+    pub y: f64 = 0.5
+}
+
+priv fn read_aspect(value: Option<view str>) -> Aspect {
+    let out = Aspect {}
+    let .Some(s) = value else { return out }
+    let s = s.to_owned()
+    let words: Vec<str> = []
+    for w in std.text.split_whitespace(s) { if w != "defer" { words.push(w.clone()) } }
+    if words.is_empty() { return out }
+    if words[0] == "none" { out.stretch = true }
+    if words[0].len() == 8 && words[0].starts_with("x") && words[0].byte(4) == 'Y' {
+        if aspect_part(words[0][1..4]) is .Some(x) && aspect_part(words[0][5..8]) is .Some(y) {
+            out.x = x
+            out.y = y
+        }
+    }
+    out.slice = words.len() > 1 && words[1] == "slice"
+    out
+}
+
+priv fn aspect_part(s: str) -> Option<f64> {
+    match s {
+        "Min" => .Some(0.0),
+        "Mid" => .Some(0.5),
+        "Max" => .Some(1.0),
+        _ => .None,
+    }
+}
+
+/// The matrix that puts `view_box` into a box of `size` at the origin.
+pub fn Aspect.matrix(a: Aspect, view_box: layout.Rect, size: layout.Size) -> draw.Matrix {
+    if view_box.w <= 0.0 || view_box.h <= 0.0 { return draw.Matrix { a: 0.0, d: 0.0 } }
+    let (sx, sy) = (size.w.max(0.0) / view_box.w, size.h.max(0.0) / view_box.h)
+    if !a.stretch {
+        let s = if a.slice { sx.max(sy) } else { sx.min(sy) }
+        sx = s
+        sy = s
+    }
+    let (x, y): (f64, f64) = if a.stretch { (0.0, 0.0) } else { (a.x, a.y) }
+    draw.Matrix {
+        a: sx,
+        d: sy,
+        e: (size.w.max(0.0) - view_box.w * sx) * x - view_box.x * sx,
+        f: (size.h.max(0.0) - view_box.h * sy) * y - view_box.y * sy,
+    }
+}
+
+/// A picture made of shapes: an SVG that was read, or an icon. It draws at any size.
+pub struct Vector {
+    /// Its natural size in points.
+    pub size: layout.Size
+    /// The part of its own coordinates that it shows.
+    pub view_box: layout.Rect
+    pub aspect: Aspect = Aspect {}
+    /// Whether anything may reach out of its box, which then cuts it.
+    pub cut: bool = true
+    /// The operations that draw it, in the coordinates of the view box. Paint in the color of the
+    /// text is black here: see `currents`.
+    pub ops: Vec<draw.Op> = []
+    /// Where `ops` paint with the color of the text.
+    pub currents: Vec<Current> = []
+}
+
+/// A paint in the color of the text: the operation that sets it, the stop when it is a gradient's,
+/// and how opaque it is.
+@derive(Copy, Eq, Show) pub struct Current { pub op: u64, pub stop: Option<u64> = .None, pub alpha: f64 = 1.0 }
+
+/// The picture in a box of `size` points at the origin. `text` is what its `currentColor` means:
+/// the color of the text around it, or the color to tint an icon with.
+pub fn Vector.draw(v: Vector, size: layout.Size, text: style.Color) -> draw.Drawing {
+    let out = draw.new()
+    v.draw_into(mut out, layout.Rect { w: size.w, h: size.h }, text)
+    out
+}
+
+/// Adds the picture to a drawing, in `frame`. The drawing's state is as before afterwards.
+pub fn Vector.draw_into(v: Vector, mut out: draw.Drawing, frame: layout.Rect, text: style.Color) {
+    if !(frame.w > 0.0 && frame.h > 0.0 && (frame.x + frame.y + frame.w + frame.h).is_finite()) { return }
+    out.push(.Save)
+    if frame.x != 0.0 || frame.y != 0.0 { out.push(.Translate { x: frame.x, y: frame.y }) }
+    if v.cut {
+        out.push(.Begin)
+        out.push(.Path(.Rect { x: 0.0, y: 0.0, w: frame.w, h: frame.h }))
+        out.push(.Clip(.NonZero))
+    }
+    let m = v.aspect.matrix(v.view_box, layout.Size { w: frame.w, h: frame.h })
+    if !is_plain(m) { out.push(.Transform(m)) }
+    let base = out.ops.len()
+    for op in v.ops { out.push(op.clone()) }
+    for c in v.currents {
+        let color = text.opacity(c.alpha)
+        let i = base + c.op
+        match out.ops[i] {
+            .FillWith(paint) => { out.ops[i] = .FillWith(recolored(paint, c.stop, color)) }
+            .StrokeWith(paint) => { out.ops[i] = .StrokeWith(recolored(paint, c.stop, color)) }
+            _ => {}
+        }
+    }
+    out.push(.Restore)
+}
+
+priv fn recolored(paint: draw.Paint, stop: Option<u64>, color: style.Color) -> draw.Paint {
+    let .Some(i) = stop else { return .Color(color) }
+    match paint.clone() {
+        .Linear { x0, y0, x1, y1, stops } => {
+            stops[i].color = color
+            .Linear { x0, y0, x1, y1, stops: move stops }
+        }
+        .Radial { x0, y0, r0, x1, y1, r1, stops } => {
+            stops[i].color = color
+            .Radial { x0, y0, r0, x1, y1, r1, stops: move stops }
+        }
+        other => other,
+    }
+}
+
+/// Reads an SVG file, packed or not.
+pub fn vector(bytes: [u8]) -> Vector fails { SvgError } { svg(svg_text(bytes)?)? }
+
+/// Reads the text of an SVG file.
+pub fn svg(text: str) -> Vector fails { SvgError } { svg_within(text, MAX_WORK)? }
+
+priv fn svg_within(text: str, most_work: u64) -> Vector fails { SvgError } {
+    if text.len() > MAX_SVG { fail .TooLarge }
+    let x = read_xml(text, false)?
+    if x.nodes[0].name != "svg" { fail .Invalid("its root is `${x.nodes[0].name}`") }
+    let sheets: Vec<str> = []
+    for i in 0..x.nodes.len() {
+        if x.nodes[i].name != "style" { continue }
+        let kind = attr(x, i, "type")
+        if kind is .Some(k) && !k.trim().is_empty() && k.trim() != "text/css" { continue }
+        sheets.push(x.nodes[i].text.clone())
+    }
+    let r = SvgReader { sheet: read_sheets(sheets), most_work }
+    let props = r.props(x, 0)?
+    let view_box = read_view_box(prop(props, "viewBox"))
+    let size = root_size(x)?
+    if view_box.w <= 0.0 {
+        let s = size ?? layout.Size { w: 100.0, h: 100.0 }
+        view_box = layout.Rect { w: s.w, h: s.h }
+    }
+    let of = Rule100 { w: view_box.w, h: view_box.h }
+    r.page = of
+    r.children(x, 0, css_of(Css {}, props, of), of, svg_alpha(props), 0)?
+    if size.is_none() {
+        // Nothing says a size: what is drawn does.
+        let all: Vec<draw.PathOp> = []
+        r.outline(x, 0, draw.Matrix {}, of, Css {}, false, mut all, 0)?
+        let b = path_bounds(all) ?? layout.Rect {}
+        let s = layout.Size { w: b.x + b.w, h: b.y + b.h }
+        if !usable_size(s) { fail .NoArea }
+        size = .Some(s)
+        view_box = layout.Rect { w: s.w, h: s.h }
+    }
+    Vector {
+        size: size ?? layout.Size {},
+        view_box,
+        aspect: read_aspect(prop(props, "preserveAspectRatio")),
+        ops: move r.ops,
+        currents: move r.currents,
+    }
+}
+
+priv fn svg_alpha(p: Props) -> f64 { if prop(p, "opacity") is .Some(s) { svg_part(s) ?? 1.0 } else { 1.0 } }
+
+/// Turns elements into operations.
+priv struct SvgReader {
+    sheet: Sheet
+    ops: Vec<draw.Op> = []
+    currents: Vec<Current> = []
+    pen: Pen = Pen {}
+    /// Whether it draws a marker, whose own lines have none.
+    marking: bool = false
+    /// The elements visited, against documents that use parts of themselves over and over.
+    visits: u64 = 0
+    /// What reading properties took, each time it was done, against documents that ask for more
+    /// than their size explains: with long style sheets, gradients of many stops, or long paths
+    /// that are used and not seen.
+    work: u64 = 0
+    most_work: u64 = MAX_WORK
+    /// The elements and clip paths that are being drawn, from the outside in. One that uses itself
+    /// leaves that use out.
+    open: Vec<u64> = []
+    /// What a percentage means to a gradient that is measured in the picture's coordinates.
+    page: Rule100 = Rule100 { w: 100.0, h: 100.0 }
+}
+
+/// The most elements that are drawn, each time they are used.
+priv const MAX_VISITS: u64 = 1 << 20
+
+/// The most that `SvgReader.work` may be. A unit takes a fraction of a microsecond.
+priv const MAX_WORK: u64 = 1 << 25
+
+/// What an element says of itself.
+priv fn SvgReader.props(mut r: SvgReader, x: Xml, node: u64) -> Props fails { SvgError } {
+    let work: u64 = 0
+    let out = props_of(x, r.sheet, node, mut work)
+    r.work += work
+    if r.work > r.most_work { fail .TooComplex }
+    out
+}
+
+/// How lines are drawn now, to say only what changes. It starts as every canvas does.
+priv struct Pen {
+    width: f64 = 1.0
+    cap: draw.LineCap = .Butt
+    join: draw.LineJoin = .Miter
+    miter: f64 = 10.0
+    dash: Vec<f64> = []
+    offset: f64 = 0.0
+}
+
+/// An element is one of a kind that is drawn where it stands.
+priv fn is_drawn(name: str) -> bool {
+    match name {
+        "g" | "a" | "svg" | "switch" | "use" => true,
+        _ => is_shape(name),
+    }
+}
+
+priv fn is_shape(name: str) -> bool {
+    match name {
+        "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => true,
+        _ => false,
+    }
+}
+
+priv fn SvgReader.visit(mut r: SvgReader, depth: u64) fails { SvgError } {
+    r.visits += 1
+    if r.visits > MAX_VISITS || depth > MAX_DEPTH || r.ops.len() > MAX_OPS { fail .TooComplex }
+}
+
+/// The last of `open` is drawn.
+priv fn SvgReader.close(mut r: SvgReader) {
+    let left = r.open.len() - 1
+    r.open.truncate(left)
+}
+
+priv fn SvgReader.children(mut r: SvgReader, x: Xml, node: u64, css: Css, of: Rule100, alpha: f64, depth: u64) fails { SvgError } {
+    for child in x.nodes[node].children {
+        if is_drawn(x.nodes[child].name) { r.element(x, child, css, of, alpha, depth + 1)? }
+    }
+}
+
+priv fn SvgReader.element(mut r: SvgReader, x: Xml, node: u64, up: Css, around: Rule100, faded: f64, depth: u64) fails { SvgError } {
+    r.visit(depth)?
+    let p = r.props(x, node)?
+    if prop(p, "display") is .Some(s) && s == "none" { return }
+    let alpha = faded * svg_alpha(p)
+    if alpha <= 0.0 { return }
+    let css = css_of(up, p, around)
+    // Every element copies the dashes it draws with.
+    r.work += css.dash.len() / 8
+    let of = Rule100 { w: around.w, h: around.h, font: css.font }
+    let m = if prop(p, "transform") is .Some(s) { read_transform(s) } else { draw.Matrix {} }
+    let blend: Option<draw.Blend> = if prop(p, "mix-blend-mode") is .Some(s) { blend_of(s) } else { .None }
+    let clip: Option<u64> = if prop(p, "clip-path") is .Some(s) { link_to(x, s, "clipPath") } else { .None }
+    let kept = !is_plain(m) || blend.is_some() || clip.is_some()
+    let pen = r.pen.clone()
+    if kept {
+        r.ops.push(.Save)
+        if !is_plain(m) { r.ops.push(.Transform(m)) }
+        if blend is .Some(b) { r.ops.push(.BlendWith(b)) }
+        if clip is .Some(c) { r.clip(x, c, node, of, css, depth)? }
+    }
+    r.open.push(node)
+    match x.nodes[node].name {
+        "g" | "a" => r.children(x, node, css, of, alpha, depth)?,
+        "switch" => {
+            // The first part that is meant for this reader.
+            for child in x.nodes[node].children {
+                if is_drawn(x.nodes[child].name) && is_meant(x, child) {
+                    r.element(x, child, css, of, alpha, depth + 1)?
+                    break
+                }
+            }
+        }
+        "svg" => r.window(x, node, p, p, css, of, alpha, depth)?,
+        "use" => r.reuse(x, p, css, of, alpha, depth)?,
+        name => {
+            if css.visible {
+                let path = shape_path(name, p, of)
+                if !path.is_empty() {
+                    r.shape(x, path, css, alpha)?
+                    if !css.markers.is_empty() && has_corners(name) { r.markers(x, path, css, of, alpha, depth)? }
+                }
+            }
+        }
+    }
+    r.close()
+    if kept {
+        r.ops.push(.Restore)
+        r.pen = move pen
+    }
+}
+
+/// Whether a part of a `switch` asks for nothing but a language this reader may speak.
+priv fn is_meant(x: Xml, node: u64) -> bool {
+    if attr(x, node, "requiredExtensions") is .Some(s) && !s.is_empty() { return false }
+    let .Some(s) = attr(x, node, "systemLanguage") else { return true }
+    let s = s.to_owned()
+    for word in s.split(",") { if word.trim() == "en" || word.trim().starts_with("en-") { return true } }
+    false
+}
+
+/// The element of kind `name` that `s` links to.
+priv fn link_to(x: Xml, s: str, name: str) -> Option<u64> {
+    let .Some(id) = link_id(s) else { return .None }
+    let .Some(node) = linked_node(x, id) else { return .None }
+    if x.nodes[node].name == name { .Some(node) } else { .None }
+}
+
+priv fn length_or(p: Props, name: str, of: Rule100, along: Along, or: f64) -> f64 {
+    let .Some(s) = prop(p, name) else { return or }
+    svg_length(s, of, along) ?? or
+}
+
+/// Where a nested `svg` or a `symbol` is, how its own coordinates map into it, and what lengths in
+/// it are measured against.
+priv struct Window { frame: layout.Rect, m: draw.Matrix, inner: Rule100 }
+
+/// `place` says where it is and how large: its own properties, or those of the `use` that shows it.
+/// `.None` when it has no area.
+priv fn window_of(name: str, p: Props, place: Props, of: Rule100) -> Option<Window> {
+    let w = length_or(place, "width", of, .X, length_or(p, "width", of, .X, of.w))
+    let h = length_or(place, "height", of, .Y, length_or(p, "height", of, .Y, of.h))
+    if !(w > 0.0 && h > 0.0) { return .None }
+    let frame = layout.Rect { w, h }
+    if name == "svg" {
+        frame.x = length_or(p, "x", of, .X, 0.0)
+        frame.y = length_or(p, "y", of, .Y, 0.0)
+    }
+    let m = draw.Matrix { e: frame.x, f: frame.y }
+    let view_box = read_view_box(prop(p, "viewBox"))
+    if !(view_box.w > 0.0) { return .Some(Window { frame, m, inner: Rule100 { w, h, font: of.font } }) }
+    m = within(m, read_aspect(prop(p, "preserveAspectRatio")).matrix(view_box, layout.Size { w, h }))
+    .Some(Window { frame, m, inner: Rule100 { w: view_box.w, h: view_box.h, font: of.font } })
+}
+
+/// Draws a nested `svg` or a `symbol`. For `place` see `window_of`.
+priv fn SvgReader.window(mut r: SvgReader, x: Xml, node: u64, p: Props, place: Props, css: Css, of: Rule100, alpha: f64, depth: u64) fails { SvgError } {
+    let .Some(w) = window_of(x.nodes[node].name, p, place, of) else { return }
+    let pen = r.pen.clone()
+    r.ops.push(.Save)
+    if !(prop(p, "overflow") is .Some(s) && (s == "visible" || s == "auto")) {
+        r.ops.push(.Begin)
+        r.ops.push(.Path(.Rect { x: w.frame.x, y: w.frame.y, w: w.frame.w, h: w.frame.h }))
+        r.ops.push(.Clip(.NonZero))
+    }
+    if !is_plain(w.m) { r.ops.push(.Transform(w.m)) }
+    r.children(x, node, css, w.inner, alpha, depth)?
+    r.ops.push(.Restore)
+    r.pen = move pen
+}
+
+priv fn SvgReader.reuse(mut r: SvgReader, x: Xml, p: Props, css: Css, of: Rule100, alpha: f64, depth: u64) fails { SvgError } {
+    let .Some(s) = prop(p, "href") else { return }
+    let .Some(id) = link_id(s) else { return }
+    let .Some(target) = used_node(x, id) else { return }
+    let name = x.nodes[target].name.clone()
+    if (name != "symbol" && !is_drawn(name)) || r.open.contains(target) { return }
+    let (dx, dy) = (length_or(p, "x", of, .X, 0.0), length_or(p, "y", of, .Y, 0.0))
+    let pen = r.pen.clone()
+    let moved = dx != 0.0 || dy != 0.0
+    if moved {
+        r.ops.push(.Save)
+        r.ops.push(.Translate { x: dx, y: dy })
+    }
+    if name == "symbol" || name == "svg" {
+        r.visit(depth + 1)?
+        let own = r.props(x, target)?
+        r.open.push(target)
+        r.window(x, target, own, p, css_of(css, own, of), of, alpha * svg_alpha(own), depth + 1)?
+        r.close()
+    } else {
+        r.element(x, target, css, of, alpha, depth + 1)?
+    }
+    if moved {
+        r.ops.push(.Restore)
+        r.pen = move pen
+    }
+}
+
+/// The outline of a shape in its own coordinates. Empty when it has none.
+priv fn shape_path(name: str, p: Props, of: Rule100) -> Vec<draw.PathOp> {
+    match name {
+        // A path that does not start with a move is an error, which draws nothing. A canvas is not
+        // so strict.
+        "path" => if prop(p, "d") is .Some(d) && (d.starts_with("M") || d.starts_with("m")) { path(d) } else { [] },
+        "rect" => {
+            let (w, h) = (length_or(p, "width", of, .X, 0.0), length_or(p, "height", of, .Y, 0.0))
+            if !(w > 0.0 && h > 0.0) { return [] }
+            // One radius stands for both, and neither passes the middle.
+            let (rx, ry) = (length_or(p, "rx", of, .X, -1.0), length_or(p, "ry", of, .Y, -1.0))
+            if rx < 0.0 { rx = ry }
+            if ry < 0.0 { ry = rx }
+            let c = Radius { w: rx.min(w / 2.0).max(0.0), h: ry.min(h / 2.0).max(0.0) }
+            let frame = layout.Rect { x: length_or(p, "x", of, .X, 0.0), y: length_or(p, "y", of, .Y, 0.0), w, h }
+            if c.w <= 0.0 || c.h <= 0.0 { return box_path(frame) }
+            rounded_rect(frame, Radii { tl: c, tr: c, br: c, bl: c }, Outline {})
+        }
+        "circle" => {
+            let radius = length_or(p, "r", of, .Both, 0.0)
+            ellipse(length_or(p, "cx", of, .X, 0.0), length_or(p, "cy", of, .Y, 0.0), radius, radius)
+        }
+        "ellipse" => {
+            let (rx, ry) = (length_or(p, "rx", of, .X, -1.0), length_or(p, "ry", of, .Y, -1.0))
+            if rx < 0.0 { rx = ry }
+            if ry < 0.0 { ry = rx }
+            ellipse(length_or(p, "cx", of, .X, 0.0), length_or(p, "cy", of, .Y, 0.0), rx, ry)
+        }
+        "line" => [
+            .Move { x: length_or(p, "x1", of, .X, 0.0), y: length_or(p, "y1", of, .Y, 0.0) },
+            .Line { x: length_or(p, "x2", of, .X, 0.0), y: length_or(p, "y2", of, .Y, 0.0) },
+        ],
+        "polyline" => if prop(p, "points") is .Some(s) { polyline(s, false) } else { [] },
+        "polygon" => if prop(p, "points") is .Some(s) { polyline(s, true) } else { [] },
+        _ => [],
+    }
+}
+
+priv fn box_path(r: layout.Rect) -> Vec<draw.PathOp> {
+    [
+        .Move { x: r.x, y: r.y },
+        .Line { x: r.x + r.w, y: r.y },
+        .Line { x: r.x + r.w, y: r.y + r.h },
+        .Line { x: r.x, y: r.y + r.h },
+        .Close,
+    ]
+}
+
+/// The points of `ops`, which are lines and curves, mapped by `m`.
+priv fn mapped_path(m: draw.Matrix, ops: [draw.PathOp]) -> Vec<draw.PathOp> {
+    let out: Vec<draw.PathOp> = Vec.with_capacity(ops.len())
+    for op in ops {
+        match op {
+            .Move { x, y } => {
+                let (x, y) = mapped(m, x, y)
+                out.push(.Move { x, y })
+            }
+            .Line { x, y } => {
+                let (x, y) = mapped(m, x, y)
+                out.push(.Line { x, y })
+            }
+            .Quad { cx, cy, x, y } => {
+                let (cx, cy) = mapped(m, cx, cy)
+                let (x, y) = mapped(m, x, y)
+                out.push(.Quad { cx, cy, x, y })
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                let (c1x, c1y) = mapped(m, c1x, c1y)
+                let (c2x, c2y) = mapped(m, c2x, c2y)
+                let (x, y) = mapped(m, x, y)
+                out.push(.Cubic { c1x, c1y, c2x, c2y, x, y })
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Every outline below `node`, mapped by `m`: what a clip path lets through, or what an element
+/// without a size covers. `clipping` counts only what a clip path may hold.
+priv fn SvgReader.outline(mut r: SvgReader, x: Xml, node: u64, m: draw.Matrix, of: Rule100, up: Css, clipping: bool, mut out: Vec<draw.PathOp>, depth: u64) fails { SvgError } {
+    r.visit(depth)?
+    for child in x.nodes[node].children {
+        let name = x.nodes[child].name.clone()
+        if !is_drawn(name) || (clipping && (name == "g" || name == "svg" || name == "a" || name == "switch")) { continue }
+        r.outline_of(x, child, m, of, up, clipping, mut out, depth + 1)?
+    }
+}
+
+priv fn SvgReader.outline_of(mut r: SvgReader, x: Xml, node: u64, m: draw.Matrix, of: Rule100, up: Css, clipping: bool, mut out: Vec<draw.PathOp>, depth: u64) fails { SvgError } {
+    r.visit(depth)?
+    let p = r.props(x, node)?
+    if prop(p, "display") is .Some(s) && s == "none" { return }
+    let css = css_of(up, p, of)
+    let own = if prop(p, "transform") is .Some(s) { within(m, read_transform(s)) } else { m }
+    let name = x.nodes[node].name.clone()
+    if is_shape(name) {
+        if is_finite(own) && (css.visible || !clipping) { for op in mapped_path(own, shape_path(name, p, of)) { out.push(op) } }
+        if out.len() > MAX_OPS { fail .TooComplex }
+        return
+    }
+    if name == "use" {
+        let .Some(s) = prop(p, "href") else { return }
+        let .Some(id) = link_id(s) else { return }
+        let .Some(target) = used_node(x, id) else { return }
+        let kind = x.nodes[target].name.clone()
+        let framed = kind == "symbol" || kind == "svg"
+        if (!is_shape(kind) && (clipping || !(framed || is_drawn(kind)))) || r.open.contains(target) { return }
+        let at = within(own, draw.Matrix { e: length_or(p, "x", of, .X, 0.0), f: length_or(p, "y", of, .Y, 0.0) })
+        if !framed { return r.outline_of(x, target, at, of, css, clipping, mut out, depth + 1)? }
+        let inside = r.props(x, target)?
+        if window_of(kind, inside, p, of) is .Some(w) {
+            r.outline_in(x, target, within(at, w.m), w.inner, css_of(css, inside, of), clipping, mut out, depth)?
+        }
+        return
+    }
+    if name != "svg" { return r.outline_in(x, node, own, of, css, clipping, mut out, depth)? }
+    if window_of(name, p, p, of) is .Some(w) {
+        r.outline_in(x, node, within(own, w.m), w.inner, css, clipping, mut out, depth)?
+    }
+}
+
+/// `outline` of an element that parts of it must not use again.
+priv fn SvgReader.outline_in(mut r: SvgReader, x: Xml, node: u64, m: draw.Matrix, of: Rule100, up: Css, clipping: bool, mut out: Vec<draw.PathOp>, depth: u64) fails { SvgError } {
+    r.open.push(node)
+    r.outline(x, node, m, of, up, clipping, mut out, depth)?
+    r.close()
+}
+
+/// The box around what `node` draws, in its own coordinates.
+priv fn SvgReader.bounds(mut r: SvgReader, x: Xml, node: u64, of: Rule100, depth: u64) -> layout.Rect fails { SvgError } {
+    let name = x.nodes[node].name.clone()
+    if is_shape(name) { return path_bounds(shape_path(name, r.props(x, node)?, of)) ?? layout.Rect {} }
+    let all: Vec<draw.PathOp> = []
+    r.outline(x, node, draw.Matrix {}, of, Css {}, false, mut all, depth)?
+    path_bounds(all) ?? layout.Rect {}
+}
+
+/// Clips to clip path `clip`, for the element `node`. The clip path's own clip path counts too.
+priv fn SvgReader.clip(mut r: SvgReader, x: Xml, clip: u64, node: u64, of: Rule100, css: Css, depth: u64) fails { SvgError } {
+    r.visit(depth + 1)?
+    let p = r.props(x, clip)?
+    r.open.push(clip)
+    if prop(p, "clip-path") is .Some(s) && link_to(x, s, "clipPath") is .Some(outer) && !r.open.contains(outer) {
+        r.clip(x, outer, node, of, css, depth + 1)?
+    }
+    let m = draw.Matrix {}
+    let within_of = of
+    if prop(p, "clipPathUnits") is .Some(s) && s == "objectBoundingBox" {
+        let b = r.bounds(x, node, of, depth + 1)?
+        m = draw.Matrix { a: b.w, d: b.h, e: b.x, f: b.y }
+        within_of = Rule100 { w: 1.0, h: 1.0, font: of.font }
+    }
+    if prop(p, "transform") is .Some(s) { m = within(m, read_transform(s)) }
+    let all: Vec<draw.PathOp> = []
+    let own = css_of(Css {}, p, of)
+    r.outline(x, clip, m, within_of, own, true, mut all, depth + 1)?
+    let rule = r.clip_rule(x, clip, own, of)?
+    r.close()
+    r.ops.push(.Begin)
+    for op in all { r.ops.push(.Path(op)) }
+    r.ops.push(.Clip(rule))
+}
+
+/// The rule of a clip path's only shape. Several shapes are one path, and count where any is.
+priv fn SvgReader.clip_rule(mut r: SvgReader, x: Xml, clip: u64, own: Css, of: Rule100) -> draw.FillRule fails { SvgError } {
+    let found: Option<draw.FillRule> = .None
+    for child in x.nodes[clip].children {
+        if !is_drawn(x.nodes[child].name) { continue }
+        if found.is_some() { return .NonZero }
+        found = .Some(css_of(own, r.props(x, child)?, of).clip_rule)
+    }
+    found ?? .NonZero
+}
+
+// Markers -------------------------------------------------------------------------------------
+
+/// A corner of a line: where it is, and the angles that the line comes in and leaves at.
+@derive(Copy) priv struct Corner { x: f64, y: f64, into: Option<f64> = .None, out: Option<f64> = .None }
+
+/// The shapes that may have markers.
+priv fn has_corners(name: str) -> bool { name == "path" || name == "line" || name == "polyline" || name == "polygon" }
+
+/// The angle from the first of `points` to the next one that is elsewhere.
+priv fn heading(points: [(f64, f64)]) -> Option<f64> {
+    for i in 1..points.len() {
+        let (dx, dy) = (points[i].0 - points[0].0, points[i].1 - points[0].1)
+        if dx != 0.0 || dy != 0.0 { return .Some(dy.atan2(dx)) }
+    }
+    .None
+}
+
+priv fn turned_back(angle: Option<f64>) -> Option<f64> {
+    let .Some(a) = angle else { return .None }
+    .Some(a + std.f64.PI)
+}
+
+priv fn corners(path: [draw.PathOp]) -> Vec<Corner> {
+    let out: Vec<Corner> = []
+    // Where the part that is being walked starts.
+    let first: u64 = 0
+    for op in path {
+        if op is .Move { x, y } {
+            first = out.len()
+            out.push(Corner { x, y })
+            continue
+        }
+        if out.is_empty() { continue }
+        let last = out.len() - 1
+        let from = (out[last].x, out[last].y)
+        match op {
+            .Line { x, y } => {
+                let a = heading([from, (x, y)])
+                out[last].out = a
+                out.push(Corner { x, y, into: a })
+            }
+            .Quad { cx, cy, x, y } => {
+                out[last].out = heading([from, (cx, cy), (x, y)])
+                out.push(Corner { x, y, into: turned_back(heading([(x, y), (cx, cy), from])) })
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                out[last].out = heading([from, (c1x, c1y), (c2x, c2y), (x, y)])
+                out.push(Corner { x, y, into: turned_back(heading([(x, y), (c2x, c2y), (c1x, c1y), from])) })
+            }
+            .Close => {
+                let start = out[first]
+                let a = heading([from, (start.x, start.y)])
+                if a.is_some() {
+                    out[last].out = a
+                    out.push(Corner { x: start.x, y: start.y, into: a })
+                }
+                // Its ends are one corner now.
+                let end = out.len() - 1
+                out[first].into = out[end].into
+                out[end].out = start.out
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The angle halfway between how a line comes to a corner and how it leaves it.
+priv fn Corner.angle(c: Corner) -> f64 {
+    match (c.into, c.out) {
+        (.Some(a), .Some(b)) => {
+            let (x, y) = (a.cos() + b.cos(), a.sin() + b.sin())
+            if x.hypot(y) < 0.000001 { a + std.f64.PI / 2.0 } else { y.atan2(x) }
+        }
+        (.Some(a), .None) => a,
+        (.None, .Some(b)) => b,
+        _ => 0.0,
+    }
+}
+
+/// Draws the markers of a line on its corners.
+priv fn SvgReader.markers(mut r: SvgReader, x: Xml, path: [draw.PathOp], css: Css, of: Rule100, alpha: f64, depth: u64) fails { SvgError } {
+    if r.marking { return }
+    let found = corners(path)
+    for i in 0..found.len() {
+        for part in 0..3u64 {
+            let here = if part == 0 { i == 0 } else if part == 2 { i == found.len() - 1 } else { i > 0 && i < found.len() - 1 }
+            if !here { continue }
+            let .Some(node) = linked_node(x, css.markers[part]) else { continue }
+            if x.nodes[node].name != "marker" { continue }
+            r.marking = true
+            r.marker(x, node, found[i], part == 0, css.width, of, alpha, depth + 1)?
+            r.marking = false
+        }
+    }
+}
+
+priv fn SvgReader.marker(mut r: SvgReader, x: Xml, node: u64, at: Corner, start: bool, width: f64, of: Rule100, alpha: f64, depth: u64) fails { SvgError } {
+    r.visit(depth)?
+    let p = r.props(x, node)?
+    let size = layout.Size { w: length_or(p, "markerWidth", of, .X, 3.0), h: length_or(p, "markerHeight", of, .Y, 3.0) }
+    let unit = if prop(p, "markerUnits") is .Some(s) && s == "userSpaceOnUse" { 1.0 } else { width }
+    if !(size.w > 0.0 && size.h > 0.0 && unit > 0.0) { return }
+    let view_box = read_view_box(prop(p, "viewBox"))
+    let inner = if view_box.w > 0.0 { read_aspect(prop(p, "preserveAspectRatio")).matrix(view_box, size) } else { draw.Matrix {} }
+    let units = if view_box.w > 0.0 { Rule100 { w: view_box.w, h: view_box.h } } else { of }
+    // Its own point goes on the corner, turned as the line goes.
+    let (rx, ry) = mapped(inner, length_or(p, "refX", units, .X, 0.0), length_or(p, "refY", units, .Y, 0.0))
+    let angle = 0.0
+    if prop(p, "orient") is .Some(s) {
+        if s == "auto" || s == "auto-start-reverse" {
+            angle = at.angle() * 180.0 / std.f64.PI + if start && s != "auto" { 180.0 } else { 0.0 }
+        } else {
+            angle = css_number(s[0..number_end(s, 0)]) ?? 0.0
+        }
+    }
+    let turn = within(draw.Matrix { a: unit, d: unit, e: at.x, f: at.y }, turned(angle))
+    let pen = r.pen.clone()
+    r.ops.push(.Save)
+    r.ops.push(.Transform(within(turn, draw.Matrix { e: 0.0 - rx, f: 0.0 - ry })))
+    if !(prop(p, "overflow") is .Some(s) && (s == "visible" || s == "auto")) {
+        r.ops.push(.Begin)
+        r.ops.push(.Path(.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h }))
+        r.ops.push(.Clip(.NonZero))
+    }
+    if !is_plain(inner) { r.ops.push(.Transform(inner)) }
+    let css = r.css_at(x, node, of)?
+    r.children(x, node, css, units, alpha * svg_alpha(p), depth)?
+    r.ops.push(.Restore)
+    r.pen = move pen
+}
+
+/// What an element's children take from it where it stands in the document.
+priv fn SvgReader.css_at(mut r: SvgReader, x: Xml, node: u64, of: Rule100) -> Css fails { SvgError } {
+    let up: Vec<u64> = [node]
+    while x.nodes[up[up.len() - 1]].parent is .Some(p) { up.push(p) }
+    let css = Css {}
+    for i in 0..up.len() { css = css_of(css, r.props(x, up[up.len() - 1 - i])?, of) }
+    css
+}
+
+// Painting ------------------------------------------------------------------------------------
+
+/// Fills and strokes one outline.
+priv fn SvgReader.shape(mut r: SvgReader, x: Xml, path: [draw.PathOp], css: Css, alpha: f64) fails { SvgError } {
+    let ready = false
+    for stroke in [css.stroke_first, !css.stroke_first] {
+        let part = alpha * if stroke { css.stroke_alpha } else { css.fill_alpha }
+        if part <= 0.0 || (stroke && css.width <= 0.0) { continue }
+        let painted = if stroke { r.paint(x, css.stroke, css, path, part)? } else { r.paint(x, css.fill, css, path, part)? }
+        let .Some(paint) = painted else { continue }
+        if stroke { r.set_pen(css) }
+        if paint.own_space is .Some(m) && !stroke {
+            // The gradient is an ellipse here: it is drawn where it is a circle.
+            let .Some(back) = inverse(m) else { continue }
+            r.ops.push(.Save)
+            r.ops.push(.Transform(m))
+            r.set_paint(false, move paint)
+            r.ops.push(.Begin)
+            for op in mapped_path(back, path) { r.ops.push(.Path(op)) }
+            r.ops.push(.Fill(css.fill_rule))
+            r.ops.push(.Restore)
+            ready = false
+            continue
+        }
+        if !ready {
+            r.ops.push(.Begin)
+            for op in path { r.ops.push(.Path(op)) }
+            ready = true
+        }
+        r.set_paint(stroke, move paint)
+        r.ops.push(if stroke { .Stroke } else { .Fill(css.fill_rule) })
+    }
+}
+
+priv fn SvgReader.set_paint(mut r: SvgReader, stroke: bool, move p: Painted) {
+    for c in p.currents { r.currents.push(Current { op: r.ops.len(), stop: c.stop, alpha: c.alpha }) }
+    r.ops.push(if stroke { .StrokeWith(move p.paint) } else { .FillWith(move p.paint) })
+}
+
+priv fn SvgReader.set_pen(mut r: SvgReader, css: Css) {
+    if r.pen.width != css.width { r.ops.push(.LineWidth(css.width)) }
+    if r.pen.cap != css.cap { r.ops.push(.Cap(css.cap)) }
+    if r.pen.join != css.join { r.ops.push(.Join(css.join)) }
+    if css.join is .Miter && r.pen.miter != css.miter {
+        r.ops.push(.MiterLimit(css.miter))
+        r.pen.miter = css.miter
+    }
+    if r.pen.dash != css.dash || r.pen.offset != css.dash_offset {
+        r.ops.push(.Dash { segments: css.dash.clone(), offset: css.dash_offset })
+        r.pen.dash = css.dash.clone()
+        r.pen.offset = css.dash_offset
+    }
+    r.pen.width = css.width
+    r.pen.cap = css.cap
+    r.pen.join = css.join
+}
+
+/// A paint, where it has the color of the text, and the space to draw it in when that is not the
+/// shape's.
+priv struct Painted { paint: draw.Paint, currents: Vec<Current> = [], own_space: Option<draw.Matrix> = .None }
+
+priv fn plain_paint(color: Option<style.Color>, alpha: f64) -> Painted {
+    if color is .Some(c) { return Painted { paint: .Color(c.opacity(alpha)) } }
+    Painted { paint: .Color(style.rgb(0).opacity(alpha)), currents: [Current { op: 0, alpha }] }
+}
+
+/// The paint of `ink` for a shape. `.None`: it paints nothing.
+priv fn SvgReader.paint(mut r: SvgReader, x: Xml, ink: Ink, css: Css, path: [draw.PathOp], alpha: f64) -> Option<Painted> fails { SvgError } {
+    match ink {
+        .None => .None,
+        .Current => .Some(plain_paint(css.color, alpha)),
+        .Color(c) => .Some(plain_paint(.Some(c), alpha)),
+        .Link { id, or } => {
+            let .Some(node) = linked_node(x, id) else {
+                let .Some(c) = or else { return .None }
+                return .Some(plain_paint(.Some(c), alpha))
+            }
+            r.gradient(x, node, path, alpha)?
+        }
+    }
+}
+
+/// The gradients that `node` takes what it does not say from, itself first.
+priv fn gradient_chain(x: Xml, node: u64) -> Vec<u64> {
+    let out: Vec<u64> = [node]
+    let at = node
+    while out.len() < 16 {
+        let .Some(s) = attr(x, at, "href") else { return out }
+        let .Some(id) = link_id(s) else { return out }
+        let .Some(next) = linked_node(x, id) else { return out }
+        let name = x.nodes[next].name.clone()
+        if name != "linearGradient" && name != "radialGradient" { return out }
+        out.push(next)
+        at = next
+    }
+    out
+}
+
+priv fn chained(x: Xml, chain: [u64], name: str) -> Option<view str> {
+    for node in chain { if attr(x, node, name) is .Some(s) { return .Some(s) } }
+    .None
+}
+
+priv fn SvgReader.gradient(mut r: SvgReader, x: Xml, node: u64, path: [draw.PathOp], alpha: f64) -> Option<Painted> fails { SvgError } {
+    let linear = x.nodes[node].name == "linearGradient"
+    if !linear && x.nodes[node].name != "radialGradient" { return .None }
+    let chain = gradient_chain(x, node)
+    let stops: Vec<style.Stop> = []
+    let currents: Vec<Current> = []
+    for from in chain {
+        r.stops(x, from, alpha, mut stops, mut currents)?
+        if !stops.is_empty() { break }
+    }
+    if stops.is_empty() { return .None }
+    let last = stops.len() - 1
+    // One color, whatever the shape of the gradient is.
+    let flat = Painted { paint: .Color(stops[last].color) }
+    for c in currents { if c.stop == Option.Some(last) { flat.currents.push(Current { op: 0, alpha: c.alpha }) } }
+    if last == 0 { return .Some(flat) }
+    let m = if chained(x, chain, "gradientTransform") is .Some(s) { read_transform(s) } else { draw.Matrix {} }
+    let of = Rule100 { w: 1.0, h: 1.0 }
+    if chained(x, chain, "gradientUnits") is .Some(s) && s == "userSpaceOnUse" {
+        of = r.page
+    } else {
+        // Measured by the box around the shape, which must have one.
+        let b = path_bounds(path) ?? layout.Rect {}
+        if b.w <= 0.0 || b.h <= 0.0 { return .None }
+        m = within(draw.Matrix { a: b.w, d: b.h, e: b.x, f: b.y }, m)
+    }
+    if linear {
+        let (x1, y1) = (chained_length(x, chain, "x1", of, .X, "0%"), chained_length(x, chain, "y1", of, .Y, "0%"))
+        let (x2, y2) = (chained_length(x, chain, "x2", of, .X, "100%"), chained_length(x, chain, "y2", of, .Y, "0%"))
+        let .Some((ax, ay, bx, by)) = mapped_line(m, x1, y1, x2, y2) else { return .Some(flat) }
+        return .Some(Painted { paint: .Linear { x0: ax, y0: ay, x1: bx, y1: by, stops: move stops }, currents: move currents })
+    }
+    let radius = chained_length(x, chain, "r", of, .Both, "50%")
+    let (cx, cy) = (chained_length(x, chain, "cx", of, .X, "50%"), chained_length(x, chain, "cy", of, .Y, "50%"))
+    let fx = if chained(x, chain, "fx") is .Some(s) { svg_length(s, of, .X) ?? cx } else { cx }
+    let fy = if chained(x, chain, "fy") is .Some(s) { svg_length(s, of, .Y) ?? cy } else { cy }
+    if radius <= 0.0 || m.a * m.d == m.b * m.c || !is_finite(m) { return .Some(flat) }
+    // A focus outside the circle moves to its edge.
+    let far = (fx - cx).hypot(fy - cy)
+    if far > radius * 0.999 {
+        fx = cx + (fx - cx) * radius * 0.999 / far
+        fy = cy + (fy - cy) * radius * 0.999 / far
+    }
+    // A turn and an even scale keep a circle a circle.
+    let size = m.a.abs().max(m.b.abs()).max(m.c.abs()).max(m.d.abs())
+    let even = (m.a - m.d).abs() <= 0.0001 * size && (m.b + m.c).abs() <= 0.0001 * size
+    let own: draw.Paint = .Radial { x0: fx, y0: fy, r0: 0.0, x1: cx, y1: cy, r1: radius, stops: stops.clone() }
+    if !even { return .Some(Painted { paint: move own, currents: move currents, own_space: .Some(m) }) }
+    .Some(Painted { paint: circle_paint(m, fx, fy, cx, cy, radius, move stops), currents: move currents })
+}
+
+/// A radial gradient mapped by `m`, as a circle of the same area.
+priv fn circle_paint(m: draw.Matrix, fx: f64, fy: f64, cx: f64, cy: f64, radius: f64, move stops: Vec<style.Stop>) -> draw.Paint {
+    let (x0, y0) = mapped(m, fx, fy)
+    let (x1, y1) = mapped(m, cx, cy)
+    .Radial { x0, y0, r0: 0.0, x1, y1, r1: radius * (m.a * m.d - m.b * m.c).abs().sqrt(), stops: move stops }
+}
+
+priv fn chained_length(x: Xml, chain: [u64], name: str, of: Rule100, along: Along, or: str) -> f64 {
+    let s = chained(x, chain, name) ?? or
+    svg_length(s, of, along) ?? 0.0
+}
+
+/// The line of a linear gradient under `m`. Lines of one color stay parallel, but not square to the
+/// gradient's line, so it is the one square to them. `.None` when it has no length.
+priv fn mapped_line(m: draw.Matrix, x1: f64, y1: f64, x2: f64, y2: f64) -> Option<(f64, f64, f64, f64)> {
+    let (dx, dy) = (x2 - x1, y2 - y1)
+    let (det, length) = (m.a * m.d - m.b * m.c, dx * dx + dy * dy)
+    if det == 0.0 || length == 0.0 { return .None }
+    let (x, y) = mapped(m, x1, y1)
+    let (gx, gy) = ((m.d * dx - m.b * dy) / det / length, (m.a * dy - m.c * dx) / det / length)
+    let g = gx * gx + gy * gy
+    let (bx, by) = (x + gx / g, y + gy / g)
+    if (x + y + bx + by).is_finite() { .Some((x, y, bx, by)) } else { .None }
+}
+
+/// The stops of one gradient. Each is at least as far as the one before it.
+priv fn SvgReader.stops(mut r: SvgReader, x: Xml, node: u64, alpha: f64, mut out: Vec<style.Stop>, mut currents: Vec<Current>) fails { SvgError } {
+    let at: f64 = 0.0
+    for child in x.nodes[node].children {
+        if x.nodes[child].name != "stop" { continue }
+        let p = r.props(x, child)?
+        if prop(p, "offset") is .Some(s) { at = at.max(svg_part(s) ?? 0.0) }
+        let part = alpha * if prop(p, "stop-opacity") is .Some(s) { svg_part(s) ?? 1.0 } else { 1.0 }
+        let color = style.rgb(0)
+        if prop(p, "stop-color") is .Some(s) {
+            if std.text.lower(s) == "currentcolor" {
+                // The nearest `color` above the stop, or the text's.
+                let own = r.inherited_color(x, child)?
+                if own is .Some(c) { color = c } else { currents.push(Current { op: 0, stop: .Some(out.len()), alpha: part }) }
+            } else {
+                color = css_color(s) ?? color
+            }
+        }
+        out.push(style.Stop { color: color.opacity(part), at })
+    }
+}
+
+priv fn SvgReader.inherited_color(mut r: SvgReader, x: Xml, node: u64) -> Option<style.Color> fails { SvgError } {
+    let at = Option.Some(node)
+    while at is .Some(n) {
+        let own = r.props(x, n)?
+        if prop(own, "color") is .Some(s) { if css_color(s) is .Some(c) { return .Some(c) } }
+        at = x.nodes[n].parent
+    }
+    .None
+}

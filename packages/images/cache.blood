@@ -1,0 +1,237 @@
+// Ported from nsh crates/nsh-core/src/image/memory.rs and image/loader.rs (Apache-2.0, Copyright
+// 2026 Longbridge), changed.
+/// Caches of decoded images and of files' bytes, bounded by what they take.
+namespace images
+
+/// What a view holds of a cached value while it shows it. A leased value never leaves the cache.
+/// Give it back with `Cache.release`. A lease whose value was removed does nothing.
+@derive(Eq, Show) pub struct Lease { pub key: str, priv serial: u64 }
+
+/// Values that share one budget of bytes. The values no lease holds stay as long as they fit, the
+/// least recently used leaving first. Keep every kind of picture in one cache, with an enum as its
+/// value and a prefix in its keys, and one budget covers them all.
+pub struct Cache<V: Discard + Storable> {
+    priv entries: Map<str, Entry<V>> = Map.new()
+    /// The keys without a lease, least recently used first.
+    priv idle: std.OrderedMap<str, bool> = std.OrderedMap.new()
+    priv limit: u64
+    priv used: u64 = 0
+    priv serials: u64 = 0
+    /// Whether to keep the values that leave until `take_dropped`, for values that own something
+    /// outside this program's memory, such as a texture.
+    pub keeps_dropped: bool = false
+    priv dropped: Vec<Dropped<V>> = []
+}
+
+@derive(Copy) priv struct Entry<V: Discard + Storable> { value: V, cost: u64, leases: u64, serial: u64, transient: bool }
+
+/// A value that left the cache: dropped for room, removed or replaced.
+pub struct Dropped<V: Discard + Storable> { pub key: str, pub value: V }
+
+pub fn Cache.new<V: Storable>(limit: u64) -> Cache<V> { Cache { limit } }
+
+/// The budget for decoded images on a machine with `memory` bytes: a sixteenth of it, at most 256
+/// MiB. A phone gives an eighth, at most 128 MiB.
+pub fn default_budget(memory: u64, phone: bool) -> u64 {
+    if phone { std.num.min(memory / 8, 128 << 20) } else { std.num.min(memory / 16, 256 << 20) }
+}
+
+pub fn Cache.len<V: Storable>(c: Cache<V>) -> u64 { c.entries.len() }
+/// What the values take now. More than the limit when leases hold more.
+pub fn Cache.used<V: Storable>(c: Cache<V>) -> u64 { c.used }
+pub fn Cache.limit<V: Storable>(c: Cache<V>) -> u64 { c.limit }
+/// Whether it has `key`. Not a use of it.
+pub fn Cache.contains<V: Storable>(c: Cache<V>, key: str) -> bool { c.entries.contains(key) }
+
+/// The value at `key`. Not a use of it.
+pub fn Cache.peek<V: Storable>(c: Cache<V>, key: str) -> Option<view V> {
+    let .Some(e) = c.entries.get_view(key) else { return .None }
+    .Some(e.value)
+}
+
+/// The value a lease holds.
+pub fn Cache.get_view<V: Storable>(c: Cache<V>, lease: Lease) -> Option<view V> {
+    let .Some(e) = c.entries.get_view(lease.key) else { return .None }
+    if e.serial == lease.serial { .Some(e.value) } else { .None }
+}
+
+/// A lease on the value at `key`, which makes it the most recently used. `.None`: not cached.
+pub fn Cache.lease<V: Storable>(mut c: Cache<V>, key: str) -> Option<Lease> {
+    let .Some(i) = c.entries.index_of_opt(key) else { return .None }
+    let entries: [Entry<V>] = c.entries.values_view_mut()
+    entries[i].leases += 1
+    let serial = entries[i].serial
+    let _ = c.idle.remove(key)
+    .Some(Lease { key: key.clone(), serial })
+}
+
+/// Another lease on the value `lease` holds.
+pub fn Cache.share<V: Storable>(mut c: Cache<V>, lease: Lease) -> Option<Lease> {
+    if c.get_view(lease).is_none() { return .None }
+    c.lease(lease.key)
+}
+
+/// Keeps `value`, which takes `cost` bytes, and leases it. A value already at `key` is replaced,
+/// and its leases hold the new one.
+pub fn Cache.insert<V: Storable>(mut c: Cache<V>, key: str, move value: V, cost: u64) -> Lease {
+    put(mut c, key, move value, cost, false)
+}
+
+/// Keeps `value` only as long as a lease holds it: a frame of a stream, which nobody asks for
+/// again, must not push out what is.
+pub fn Cache.insert_transient<V: Storable>(mut c: Cache<V>, key: str, move value: V, cost: u64) -> Lease {
+    put(mut c, key, move value, cost, true)
+}
+
+/// More than any picture takes. Costs are held to it, so that their sum never overflows.
+priv const MAX_COST: u64 = 1 << 44
+
+priv fn put<V: Storable>(mut c: Cache<V>, key: str, move value: V, cost: u64, transient: bool) -> Lease {
+    let bytes = std.num.min(cost, MAX_COST)
+    let (leases, serial) = (1u64, c.serials + 1)
+    c.serials = serial
+    if c.entries.remove(key) is .Some(old) {
+        leases += old.leases
+        serial = old.serial
+        c.used -= old.cost
+        drop_value(mut c, key, move old.value)
+    }
+    let _ = c.idle.remove(key)
+    c.used += bytes
+    c.entries.insert(key.clone(), Entry { value: move value, cost: bytes, leases, serial, transient })
+    trim(mut c)
+    Lease { key: key.clone(), serial }
+}
+
+/// Gives a lease back. The last one of a value puts it with the unused ones, or drops it when it
+/// is transient or larger than the whole budget.
+pub fn Cache.release<V: Storable>(mut c: Cache<V>, move lease: Lease) {
+    let .Some(i) = c.entries.index_of_opt(lease.key) else { return }
+    let limit = c.limit
+    let entries: [Entry<V>] = c.entries.values_view_mut()
+    if entries[i].serial != lease.serial || entries[i].leases == 0 { return }
+    entries[i].leases -= 1
+    if entries[i].leases > 0 { return }
+    let over = entries[i].transient || entries[i].cost > limit
+    if over {
+        c.remove(lease.key)
+        return
+    }
+    c.idle.insert(move lease.key, true)
+    trim(mut c)
+}
+
+/// Counts `more` bytes for the value at `key`, as when a texture is made from it. Below 0, fewer.
+pub fn Cache.add_cost<V: Storable>(mut c: Cache<V>, key: str, more: i64) {
+    let .Some(i) = c.entries.index_of_opt(key) else { return }
+    let before: u64 = c.entries.values_view()[i].cost
+    let after: u64 = if more < 0 { before.saturating_sub(more.unsigned_abs()) } else { std.num.min(before.saturating_add(more.to_u64()), MAX_COST) }
+    let entries: [Entry<V>] = c.entries.values_view_mut()
+    entries[i].cost = after
+    c.used = c.used - before + after
+    trim(mut c)
+}
+
+/// Drops the value at `key`, leased or not.
+pub fn Cache.remove<V: Storable>(mut c: Cache<V>, key: str) {
+    let _ = c.idle.remove(key)
+    if c.entries.remove(key) is .Some(old) {
+        c.used -= old.cost
+        drop_value(mut c, key, move old.value)
+    }
+}
+
+/// Drops every value without a lease.
+pub fn Cache.clear<V: Storable>(mut c: Cache<V>) {
+    while first_key(c.idle) is .Some(key) { c.remove(key) }
+}
+
+pub fn Cache.set_limit<V: Storable>(mut c: Cache<V>, limit: u64) {
+    c.limit = limit
+    trim(mut c)
+}
+
+/// The values that left since the last call. Empty unless `keeps_dropped`.
+pub fn Cache.take_dropped<V: Storable>(mut c: Cache<V>) -> Vec<Dropped<V>> { std.mem.take(mut c.dropped) }
+
+priv fn drop_value<V: Storable>(mut c: Cache<V>, key: str, move value: V) {
+    if c.keeps_dropped { c.dropped.push(Dropped { key: key.clone(), value: move value }) }
+}
+
+priv fn trim<V: Storable>(mut c: Cache<V>) {
+    while c.used > c.limit {
+        let .Some(key) = first_key(c.idle) else { return }
+        c.remove(key)
+    }
+}
+
+priv fn first_key<V>(m: std.OrderedMap<str, V>) -> Option<str> {
+    let .Some(key) = m.key_view_at(0) else { return .None }
+    .Some(key.to_owned())
+}
+
+// Files' bytes --------------------------------------------------------------------------------
+
+/// What the bytes of files take by default, to decode an image again at another size without
+/// reading it again.
+pub const ENCODED_BYTES: u64 = 32 << 20
+/// The same on a phone.
+pub const ENCODED_BYTES_PHONE: u64 = 16 << 20
+
+/// The bytes of image files, least recently used leaving first. A file that would take more than a
+/// quarter of it is not kept.
+pub struct Encoded { priv files: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new(), priv limit: u64 = ENCODED_BYTES, priv used: u64 = 0 }
+
+pub fn Encoded.new(limit: u64) -> Encoded { Encoded { limit } }
+pub fn Encoded.used(e: Encoded) -> u64 { e.used }
+pub fn Encoded.limit(e: Encoded) -> u64 { e.limit }
+pub fn Encoded.contains(e: Encoded, key: str) -> bool { e.files.contains(key) }
+pub fn Encoded.get_view(e: Encoded, key: str) -> Option<view Vec<u8>> { e.files.get_view(key) }
+
+/// Makes the file at `key` the most recently used. Whether it is there.
+pub fn Encoded.touch(mut e: Encoded, key: str) -> bool {
+    let .Some(bytes) = e.files.remove(key) else { return false }
+    e.files.insert(key.clone(), move bytes)
+    true
+}
+
+/// Keeps `bytes`, if they are not too many. Whether it did.
+pub fn Encoded.insert(mut e: Encoded, key: str, move bytes: Vec<u8>) -> bool {
+    e.remove(key)
+    if bytes.len() > e.limit / 4 { return false }
+    e.used += bytes.len()
+    e.files.insert(key.clone(), move bytes)
+    trim_files(mut e)
+    true
+}
+
+pub fn Encoded.remove(mut e: Encoded, key: str) { let _ = e.take(key) }
+
+/// Takes the file at `key` out.
+pub fn Encoded.take(mut e: Encoded, key: str) -> Option<Vec<u8>> {
+    let .Some(old) = e.files.remove(key) else { return .None }
+    e.used -= old.len()
+    .Some(move old)
+}
+
+/// Changes the limit and drops what no longer fits. 0 keeps nothing, so that every decode reads
+/// its file again.
+pub fn Encoded.set_limit(mut e: Encoded, limit: u64) {
+    e.limit = limit
+    let large: Vec<str> = []
+    e.files.for_each(|key, bytes| { if bytes.len() > limit / 4 { large.push(key.clone()) } })
+    for key in large { e.remove(key) }
+    trim_files(mut e)
+}
+
+pub fn Encoded.clear(mut e: Encoded) {
+    e.files.clear()
+    e.used = 0
+}
+
+priv fn trim_files(mut e: Encoded) {
+    while e.used > e.limit {
+        let .Some(key) = first_key(e.files) else { return }
+        e.remove(key)
+    }
+}

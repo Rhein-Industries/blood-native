@@ -1,0 +1,110 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/tables/fix.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Making tables full grids again, whatever a change or a paste left.
+namespace richtext
+
+/// The `meta` of a transaction that only repairs tables.
+pub const FIX_TABLES_META: str = "fixTables"
+
+/// A transaction that repairs the tables of the document. None when they are all full grids. With the
+/// document before a change it looks only at what that changed.
+pub fn EditorState.fix_tables(s: EditorState, before: Option<Node> = .None) -> Option<Transaction> {
+    let found: Vec<u64> = []
+    if before is .Some(old) { find_changed_tables(mut found, old.content, s.doc.content, 0) } else { find_tables(mut found, s.doc.content, 0) }
+    let tr = s.tr()
+    for pos in found { if s.doc.node_at(pos) is .Some(table) { fix_table(mut tr, s.schema, table, pos) } }
+    if !tr.transform.is_changed() { return .None }
+    tr.meta.set(FIX_TABLES_META, .Bool(true))
+    .Some(move tr)
+}
+
+/// Adds where the tables in `f` start, whose content is at `start`.
+priv fn find_tables(mut out: Vec<u64>, f: Fragment, start: u64) {
+    let w = f.walk(0, f.size)
+    while w.next() {
+        if w.node().kind.is_table() { out.push(start + w.pos()) }
+        // Nothing in text blocks can hold one.
+        if w.node().inline_content() { w.skip() }
+    }
+}
+
+/// As `find_tables`, without what is the same in `old`.
+priv fn find_changed_tables(mut out: Vec<u64>, old: Fragment, now: Fragment, start: u64) {
+    let same_start: u64 = 0
+    while same_start < old.len() && same_start < now.len() && old.nodes[same_start] == now.nodes[same_start] { same_start += 1 }
+    let same_end: u64 = 0
+    while same_end < old.len() - same_start && same_end < now.len() - same_start && old.nodes[old.len() - 1 - same_end] == now.nodes[now.len() - 1 - same_end] { same_end += 1 }
+    let pos = start + now.offset_at(same_start)
+    for i in same_start..now.len() - same_end {
+        let n = now.nodes[i]
+        if n.kind.is_table() { out.push(pos) }
+        if i < old.len() - same_end && old.nodes[i].kind == n.kind && !n.inline_content() {
+            find_changed_tables(mut out, old.nodes[i].content, n.content, pos + 1)
+        } else { find_tables(mut out, n.content, pos + 1) }
+        pos += n.size()
+    }
+}
+
+/// Repairs the table that is at `pos` in the document the transaction started from.
+priv fn fix_table(mut tr: Transaction, schema: Schema, table: Node, pos: u64) {
+    let m = TableMap.of(table)
+    if m.problems.len() == 0 || m.problems.contains(.TooLarge) { return }
+    let to_add: Vec<u64> = Vec.filled(m.height, 0)
+    for problem in m.problems {
+        match problem {
+            .Collision { row, pos: cell_pos, count } => {
+                let .Some(cell) = table.node_at(cell_pos) else { continue }
+                for j in 0..rowspan(cell) { if row + j < to_add.len() { to_add[row + j] += count } }
+                let left = colspan(cell).saturating_sub(count)
+                fix_cell(mut tr, schema, pos + 1 + cell_pos, without_columns(cell.attrs, left, count))
+            }
+            .Missing { row, count } => { to_add[row] += count }
+            .LongRowspan { pos: cell_pos, count } => {
+                let .Some(cell) = table.node_at(cell_pos) else { continue }
+                fix_cell(mut tr, schema, pos + 1 + cell_pos, with_rowspan(cell.attrs, std.num.max<u64>(rowspan(cell).saturating_sub(count), 1)))
+            }
+            .WrongWidths { pos: cell_pos, widths } => {
+                let .Some(cell) = table.node_at(cell_pos) else { continue }
+                fix_cell(mut tr, schema, pos + 1 + cell_pos, cell.attrs.clone().with("colwidth", widths_json(widths)))
+            }
+            .Empty => {
+                let at = tr.transform.mapping.map(pos, .After)
+                if (try tr.transform.delete(schema, at, at + table.size())) is .Err(_) { return }
+                return
+            }
+            .TooLarge => {}
+        }
+    }
+    add_missing_cells(mut tr, schema, table, pos, to_add)
+}
+
+priv fn fix_cell(mut tr: Transaction, schema: Schema, pos: u64, attrs: Attrs) {
+    let at = tr.transform.mapping.map(pos, .After)
+    if (try tr.transform.set_node_markup(schema, at, attrs)) is .Err(_) { return }
+}
+
+/// Adds cells to the rows that have too few.
+priv fn add_missing_cells(mut tr: Transaction, schema: Schema, table: Node, pos: u64, to_add: Vec<u64>) {
+    let .Some(types) = schema.table_types() else { return }
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for i in 0..to_add.len() {
+        if to_add[i] == 0 { continue }
+        if first is .None { first = .Some(i) }
+        last = i
+    }
+    let start = pos + 1
+    for i in 0..to_add.len() {
+        let row = table.child(i)
+        let end = start + row.size()
+        if to_add[i] > 0 {
+            let is_header = row.len() > 0 && row.child(0).kind.table_role() == .Some(.HeaderCell)
+            // One or two rows that miss cells look bitten at the start of the last of them.
+            let at_start = (i == 0 || first == .Some(i - 1)) && last == i
+            if empty_cell(schema, if is_header { types.header_cell } else { types.cell }) is .Some(cell) {
+                let at = tr.transform.mapping.map(if at_start { start + 1 } else { end - 1 }, .After)
+                if (try tr.transform.insert(schema, at, Vec.filled(to_add[i], cell))) is .Err(_) { return }
+            }
+        }
+        start = end
+    }
+}

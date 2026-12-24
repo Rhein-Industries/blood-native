@@ -1,5 +1,5 @@
-/// What lies at a point of the window. A component that follows the pointer beyond its own node, such
-/// as a drag, asks this to find out what the pointer is on.
+/// What lies at a point of the window, and events that one node hands to another. A component that
+/// follows the pointer beyond its own node, such as a drag, needs both.
 namespace native
 
 /// A node at a point of the window.
@@ -13,156 +13,76 @@ namespace native
     pub extent: layout.Size = layout.Size {}
 }
 
-/// A node as the layout left it. `up` is the place of the one that holds it, which comes before it.
-@derive(Copy) priv struct Laid {
-    id: u64
-    up: u64
-    kind: Kind
-    frame: layout.Rect
-    extent: layout.Size
-    /// What it holds does not show beyond its edges.
-    clips: bool
-    /// Neither it nor what it holds can be pointed at.
-    out: bool
-    modal: bool
-    z: i32
-}
-
-/// Stands for the window itself as the holder of a node.
-priv const WINDOW: u64 = 0xffffffffffffffff
-
-/// Remembers the tree for `hits_at`, once it is laid out.
-fn Memory.note_tree(mut m: Memory, nodes: Vec<Node>) {
-    m.laid.clear()
-    let index: Map<u64, u64> = Map.new()
-    for i in 0..nodes.len() {
-        let n = nodes[i]
-        index.insert(n.id, i)
-        m.laid.push(Laid {
-            id: n.id, up: index.get(n.parent) ?? WINDOW, kind: n.kind, frame: n.frame, extent: n.extent, z: n.look.z,
-            clips: n.look.clip || n.kind == .Scroll || n.box.overflow_x != .Visible || n.box.overflow_y != .Visible,
-            out: n.look.hidden || n.look.inert || n.box.display == .None || n.wants & NO_POINTER != 0,
-            modal: n.wants & MODAL != 0,
-        })
-    }
-    m.laid_at = move index
-}
-
-/// Where the node `id` stands in the window right now. `bounds_of` knows only how it was scrolled when
-/// it was drawn last.
-pub fn Memory.bounds_now(m: Memory, id: u64) -> Option<layout.Rect> {
-    let .Some(i) = m.laid_at.lookup(id) else { return .None }
-    let r = m.laid[i].frame
-    let up = m.laid[i].up
-    while up != WINDOW {
-        let l = m.laid[up]
-        let off = m.scroll(l.id)
-        r.x += l.frame.x - off.x
-        r.y += l.frame.y - off.y
-        up = l.up
-    }
-    .Some(r)
-}
-
-/// The place of the modal overlay in front, or of the page.
-priv fn Memory.modal(m: Memory) -> u64 {
-    let modal: u64 = 0
-    for i in 0..m.laid.len() { if m.laid[i].modal { modal = i } }
-    modal
-}
-
-/// Whether the user could point at the node `id` once it is scrolled into view: it is there, neither it
-/// nor what holds it is hidden, and no modal overlay is in front of it.
-pub fn Memory.is_reachable(m: Memory, id: u64) -> bool {
-    let .Some(i) = m.laid_at.lookup(id) else { return false }
-    let top = i
-    let at = i
-    while at != WINDOW {
-        if m.laid[at].out { return false }
-        top = at
-        at = m.laid[at].up
-    }
-    top >= m.modal()
-}
-
 priv fn holds(r: layout.Rect, at: layout.Point) -> bool { at.x >= r.x && at.y >= r.y && at.x < r.x + r.w && at.y < r.y + r.h }
 
 /// The node in front at `at` and those that hold it, innermost first. Overlays are in front of the page,
 /// nothing behind a modal one can be reached, and what is scrolled out of sight is not there. How
 /// `transform` moves a node on the screen is left out, as it is in all of the layout.
 pub fn Memory.hits_at(m: Memory, at: layout.Point) -> Vec<Hit> {
-    let n = m.laid.len()
+    let n = m.places.len()
     let rects: Vec<layout.Rect> = Vec.with_capacity(n)
     // Whether the point can be on what a node holds, and which overlay (or the page) a node is in.
     let open: Vec<bool> = Vec.with_capacity(n)
     let root: Vec<u64> = Vec.with_capacity(n)
-    let modal = m.modal()
-    let front: Option<u64> = .None
+    let modal: u64 = 0
+    for i in 1..n { if m.places[i].modal && m.places[i].z >= m.places[modal].z { modal = i } }
+    let front = NONE
     for i in 0..n {
-        let l = m.laid[i]
-        let r = l.frame
-        let reached = !l.out
+        let p = m.places[i]
+        let r = p.frame
+        let reached = !p.out
         let top = i
-        if l.up != WINDOW {
-            let off = m.scroll(m.laid[l.up].id)
-            r.x += rects[l.up].x - off.x
-            r.y += rects[l.up].y - off.y
-            reached = reached && open[l.up]
-            top = root[l.up]
+        if p.up != NONE {
+            let off = m.scroll(m.places[p.up].id)
+            r.x += rects[p.up].x - off.x
+            r.y += rects[p.up].y - off.y
+            reached = reached && open[p.up]
+            top = root[p.up]
         }
         let on = reached && holds(r, at)
         rects.push(r)
-        open.push(if l.clips { on } else { reached })
+        open.push(if p.clips { on } else { reached })
         root.push(top)
-        if on && top >= modal && (front is .Some(f) && m.is_behind(f, i) || front.is_none()) { front = .Some(i) }
+        if !on || (modal != 0 && top != modal && (top == 0 || !m.is_behind(modal, top))) { continue }
+        if front == NONE || m.is_behind(front, i) { front = i }
     }
     let out: Vec<Hit> = []
-    let up = front ?? WINDOW
-    while up != WINDOW {
-        let l = m.laid[up]
-        let offset = if l.kind == .Scroll { m.scroll(l.id) } else { layout.Point {} }
-        out.push(Hit { id: l.id, bounds: rects[up], kind: l.kind, offset, extent: l.extent })
-        up = l.up
+    let up = front
+    while up != NONE {
+        let p = m.places[up]
+        let offset = if p.kind == .Scroll { m.scroll(p.id) } else { layout.Point {} }
+        out.push(Hit { id: p.id, bounds: rects[up], kind: p.kind, offset, extent: m.extents.lookup(p.id) ?? layout.Size {} })
+        up = p.up
     }
     out
 }
 
-/// Whether the node at `a` is painted before the one at `b`, which comes after it in the tree.
+/// Whether the node at `a` is painted before the one at `b`.
 priv fn Memory.is_behind(m: Memory, a: u64, b: u64) -> bool {
     let x = a
     let y = b
-    // Up to the two siblings that they are in, or to `a` itself. A holder comes before what it holds, so
-    // the one whose holder comes later is further in.
-    while x != y && m.laid[x].up != m.laid[y].up {
-        if m.laid[x].up != WINDOW && (m.laid[y].up == WINDOW || m.laid[x].up > m.laid[y].up) { x = m.laid[x].up } else { y = m.laid[y].up }
+    // Up to the two siblings that they are in, or to one of them itself. A holder comes before what it
+    // holds, so the one whose holder comes later is further in.
+    while x != y && m.places[x].up != m.places[y].up {
+        if m.places[x].up != NONE && (m.places[y].up == NONE || m.places[x].up > m.places[y].up) { x = m.places[x].up } else { y = m.places[y].up }
     }
-    x == y || m.laid[x].z <= m.laid[y].z
-}
-
-/// `Memory.hits_at` for something that is drawn from the answer.
-fn Memory.tell_hits(mut m: Memory, at: layout.Point) -> Vec<Hit> {
-    let hits = m.hits_at(at)
-    m.told_hits = .Some((at, [h.id for h in hits]))
-    hits
-}
-
-/// Whether a layout since then changed what `tell_hits` spoke of.
-fn Memory.is_hit_outdated(m: Memory) -> bool {
-    match m.told_hits { .Some(told) => [h.id for h in m.hits_at(told.0)] != told.1, .None => false }
+    if x == y { return a <= b }
+    if m.places[x].up == NONE && (x == 0 || y == 0) { return x == 0 }
+    if m.places[x].z == m.places[y].z { x < y } else { m.places[x].z < m.places[y].z }
 }
 
 /// The node in front at the point `at` of the window and those that hold it, innermost first, as they
-/// were laid out last and are scrolled now. Whoever asks is drawn again on the next frame if this
-/// update puts something else there.
-pub fn View.hits_at<Msg>(mut v: View<Msg>, at: layout.Point) -> Vec<Hit> { v.mem.tell_hits(at) }
+/// were laid out last and are scrolled now. Whoever asks is drawn again right away if this update puts
+/// something else there.
+pub fn View.hits_at<Msg>(mut v: View<Msg>, at: layout.Point) -> Vec<Hit> {
+    let hits = v.mem.hits_at(at)
+    v.mem.told.push(.Hits { at, was: [h.id for h in hits] })
+    hits
+}
 
-/// Where the node `id` stands in the window right now, also if it was scrolled since it was drawn. To
-/// turn the place of a pointer inside a node into one in the window.
-pub fn View.bounds_now<Msg>(v: View<Msg>, id: u64) -> Option<layout.Rect> { v.mem.bounds_now(id) }
-
-/// Whether the user could point at the node `id` once it is scrolled into view, for keys that lead to
-/// what the pointer reaches.
-pub fn View.is_reachable<Msg>(v: View<Msg>, id: u64) -> bool { v.mem.is_reachable(id) }
+/// Where the node `id` stands in the window right now. Unlike with `bounds_of` nobody is drawn again
+/// when that changes: to turn the place of a pointer inside a node into one in the window.
+pub fn View.bounds_now<Msg>(v: View<Msg>, id: u64) -> Option<layout.Rect> { v.mem.bounds_of(id) }
 
 // ---- events between nodes ----
 
@@ -183,10 +103,8 @@ fn Scene.steer(mut s: Scene, move event: Event) -> Event {
         s.mem.key_holder = 0
         return move event
     }
-    let is_key = match event.input { .Key(_) => true, _ => false }
-    let is_escape = match event.input { .Dismiss { outside: false, .. } => true, _ => false }
-    if is_escape { return Event { id: to, input: .Key(Key { key: "Escape" }) } }
-    if is_key { event.id = to }
+    if event.input is .Dismiss { outside: false, .. } { return Event { id: to, input: .Key(Key { key: "Escape" }) } }
+    if event.input is .Key(_) { event.id = to }
     move event
 }
 
@@ -202,12 +120,10 @@ fn Scene.pass_on<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View<Ms
         if events.is_empty() { return any }
         any = true
         for event in move events {
+            if s.find(event.id).is_none() { continue }
             s.mem.note(event)
-            let path = s.path_to(event.id)
-            let v = View.new<Msg>(std.mem.replace(mut s.mem, Memory.new()), .Some(move event), move path)
-            draw(state, mut v)
-            let (_, mem, more) = View.finish(move v)
-            s.mem = move mem
+            let path = s.way_from(event.id)
+            let Drawn { sent: more, .. } = s.hear(.Some(move event), move path, Plan {}, state, draw)
             sent.append_move(move more)
         }
     }

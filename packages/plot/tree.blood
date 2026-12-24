@@ -1,0 +1,290 @@
+// Ported from nsh crates/nsh-base/src/plot/treemap/layout.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Rows as a tree, by their ids and those of their parents, and its layout as boxes in boxes.
+namespace plot
+
+/// What is wrong with the rows of a tree. They are laid out as far as they can be.
+pub enum TreeProblem {
+    /// The row has the id of an earlier one, which is the one that the id names.
+    DuplicateId { row: u64, id: str }
+    /// No row has the id that this one names as its parent. It is on the top level.
+    UnknownParent { row: u64, id: str }
+    /// The row is its own ancestor. Neither it nor what is under it is laid out.
+    Cycle { row: u64 }
+}
+
+/// Rows as a tree.
+pub struct Tree {
+    /// The value of each row: a leaf's own when it is above zero, a group's the sum of its leaves.
+    pub values: Vec<f64> = []
+    pub problems: Vec<TreeProblem> = []
+    /// The rows on the top level, and those under each row, in the order of the rows.
+    top: Vec<u64> = []
+    under: Vec<Vec<u64>> = []
+}
+
+pub fn Tree.is_group(t: Tree, row: u64) -> bool { row < t.under.len() && !t.under[row].is_empty() }
+
+/// The tree of rows with these ids, parents and values. A row whose parent is empty is on the top
+/// level. Without ids a row's id is its index, and without parents all are on the top level.
+pub fn Tree.of(ids: Vec<str>, parents: Vec<str>, values: Vec<f64>) -> Tree {
+    let n = values.len()
+    if !ids.is_empty() { n = std.num.min(n, ids.len()) }
+    if !parents.is_empty() { n = std.num.min(n, parents.len()) }
+    let out = Tree {}
+    let by_id: Map<str, u64> = Map.new()
+    for row in 0..n {
+        let id = if ids.is_empty() { "${row}" } else { ids[row].clone() }
+        if by_id.contains(id) { out.problems.push(.DuplicateId { row, id: move id }) } else { by_id.insert(move id, row) }
+    }
+    let parent: Vec<Option<u64>> = [.None for _ in 0..n]
+    for row in 0..std.num.min(n, parents.len()) {
+        if parents[row].is_empty() { continue }
+        parent[row] = by_id.lookup(parents[row])
+        if parent[row].is_none() { out.problems.push(.UnknownParent { row, id: parents[row].clone() }) }
+    }
+    let lost = lost_rows(parent, mut out.problems)
+    out.under = [[] for _ in 0..n]
+    for row in 0..n {
+        if lost[row] { continue }
+        if parent[row] is .Some(p) { out.under[p].push(row) } else { out.top.push(row) }
+    }
+    out.values = Vec.filled(n, 0.0)
+    // Each row comes after its parent here, so that the sums go up from the end.
+    let order = out.top.clone()
+    let next = 0u64
+    while next < order.len() {
+        for row in out.under[order[next]] { order.push(row) }
+        next += 1
+    }
+    for i in 0..order.len() {
+        let row = order[order.len() - 1 - i]
+        if out.under[row].is_empty() {
+            out.values[row] = if is_worth(values[row]) { values[row] } else { 0.0 }
+            continue
+        }
+        let sum = 0.0
+        for child in out.under[row] { sum += out.values[child] }
+        // A sum of numbers this large is still a number.
+        out.values[row] = if std.f64.is_finite(sum) { sum } else { LARGEST }
+    }
+    move out
+}
+
+priv const LARGEST: f64 = 1.7976931348623157e308
+
+@derive(Copy, Eq) priv enum Seen { No, OnTheWay, Yes }
+
+/// The rows that are their own ancestors, and those under them.
+priv fn lost_rows(parent: Vec<Option<u64>>, mut problems: Vec<TreeProblem>) -> Vec<bool> {
+    let lost = Vec.filled(parent.len(), false)
+    let seen: Vec<Seen> = [.No for _ in 0..parent.len()]
+    for start in 0..parent.len() {
+        let way: Vec<u64> = []
+        let at: Option<u64> = .Some(start)
+        let round = false
+        while at is .Some(row) {
+            if seen[row] == .Yes {
+                round = lost[row]
+                break
+            }
+            if seen[row] == .OnTheWay {
+                round = true
+                problems.push(.Cycle { row })
+                break
+            }
+            seen[row] = .OnTheWay
+            way.push(row)
+            at = parent[row]
+        }
+        for row in way {
+            seen[row] = .Yes
+            lost[row] = round
+        }
+    }
+    move lost
+}
+
+/// The order in which the nodes of a group are cut: the largest first, or as the rows are.
+@derive(Copy, Eq, Show) pub enum TileOrder { Value, Rows }
+
+pub struct TreeOptions {
+    pub tiling: Tiling = .Squarify(GOLDEN)
+    pub order: TileOrder = .Value
+    /// Between the nodes of a group, for each level from the top down. The last one goes for the
+    /// levels below too. There is no gap at the edges of the group.
+    pub gaps: Vec<f64> = []
+    /// Inside each group, around its nodes, by level.
+    pub margins: Vec<f64> = []
+    /// The band at the top of each group, by level. The groups beside each other all have it, or
+    /// none does where one of them is too small.
+    pub bands: Vec<f64> = []
+}
+
+/// The value for a level, of which the last goes for those below, and none is zero.
+priv fn at_level(all: Vec<f64>, level: u64) -> f64 { if all.is_empty() { 0.0 } else { std.f64.max(all[std.num.min(level, all.len() - 1)], 0.0) } }
+
+/// A node laid out.
+@derive(Eq, Show) pub struct TreeNode {
+    pub row: u64
+    /// Zero on the top level.
+    pub level: u64
+    pub tile: Tile
+    /// It has nodes in it.
+    pub group: bool = false
+    /// The height of its band, zero for none.
+    pub band: f64 = 0.0
+    /// Its place among the nodes, and that of the last one in it.
+    pub first: u64
+    pub last: u64
+    /// Which node of the top level it is, or is in.
+    pub top: u64
+    /// The part of a group that its nodes are in.
+    inside: Tile
+}
+
+/// The nodes that have an area, each group before what is in it.
+pub struct TreeLayout {
+    pub nodes: Vec<TreeNode> = []
+    by_row: Map<u64, u64> = Map.new()
+}
+
+/// A node that is still to be placed: a row, its level, its tile, half the gap that it leaves
+/// there, its band, and the place of its group among the nodes.
+priv struct Waiting { row: u64, level: u64, tile: Tile, half: f64, band: f64, parent: Option<u64> }
+
+/// Lays a tree out in a box at zero. Boxes are on whole points, and one that would be smaller than a
+/// point either way is left out.
+pub fn Tree.layout(t: Tree, size: layout.Size, o: TreeOptions) -> TreeLayout {
+    let out = TreeLayout {}
+    if !(size.w > 0.0 && size.h > 0.0) { return move out }
+    let waiting: Vec<Waiting> = []
+    cut_level(t, o, t.top, Tile { x0: 0.0, y0: 0.0, x1: size.w, y1: size.h }, 0, .None, mut waiting)
+    let tops = 0u64
+    let parents: Vec<Option<u64>> = []
+    while (try waiting.pop()).ok() is .Some(w) {
+        let .Some(tile) = shrunk(w.tile, w.half) else { continue }
+        let at = out.nodes.len()
+        let top = if w.parent is .Some(p) { out.nodes[p].top } else {
+            tops += 1
+            tops - 1
+        }
+        let margin = at_level(o.margins, w.level)
+        let inside = Tile { x0: tile.x0 + margin, y0: std.f64.min(tile.y0 + margin + w.band, tile.y1), x1: std.f64.max(tile.x1 - margin, tile.x0 + margin), y1: tile.y1 - margin }
+        inside.y1 = std.f64.max(inside.y1, inside.y0)
+        out.nodes.push(TreeNode { row: w.row, level: w.level, tile, band: w.band, first: at, last: at, top, inside })
+        out.by_row.insert(w.row, at)
+        parents.push(w.parent)
+        if t.is_group(w.row) { cut_level(t, o, t.under[w.row], inside, w.level + 1, .Some(at), mut waiting) }
+    }
+    for i in 0..out.nodes.len() {
+        let at = out.nodes.len() - 1 - i
+        out.nodes[at].group = out.nodes[at].last > at
+        // One with nothing in it that is large enough is drawn as a leaf.
+        if !out.nodes[at].group { out.nodes[at].band = 0.0 }
+        if parents[at] is .Some(p) { out.nodes[p].last = std.num.max(out.nodes[p].last, out.nodes[at].last) }
+    }
+    move out
+}
+
+/// Cuts a box for the rows of one group, and leaves the first of them on top of those that wait.
+priv fn cut_level(t: Tree, o: TreeOptions, all: Vec<u64>, area: Tile, level: u64, parent: Option<u64>, mut waiting: Vec<Waiting>) {
+    let rows = [r for r in all if t.values[r] > 0.0]
+    if o.order == .Value { rows.sort_by { a, b => if t.values[a] > t.values[b] { Ordering.Less } else if t.values[a] < t.values[b] { Ordering.Greater } else if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } } }
+    // Each tile gives half a gap on each side. The box is as much larger, so that there is no gap
+    // along its edges.
+    let half = at_level(o.gaps, level) / 2.0
+    let tiles = o.tiling.cut([t.values[r] for r in rows], Tile { x0: area.x0 - half, y0: area.y0 - half, x1: area.x1 + half, y1: area.y1 + half }, level)
+    let band = at_level(o.bands, level)
+    for i in 0..rows.len() {
+        let room = std.f64.min(tiles[i].width(), tiles[i].height()) - 2.0 * half
+        if t.is_group(rows[i]) && room < 2.0 * band { band = 0.0 }
+    }
+    for i in 0..rows.len() {
+        let k = rows.len() - 1 - i
+        waiting.push(Waiting { row: rows[k], level, tile: tiles[k], half, band: if t.is_group(rows[k]) { band } else { 0.0 }, parent })
+    }
+}
+
+priv fn shrunk(t: Tile, by: f64) -> Option<Tile> {
+    let a = Tile { x0: std.f64.round(t.x0 + by), y0: std.f64.round(t.y0 + by), x1: std.f64.round(t.x1 - by), y1: std.f64.round(t.y1 - by) }
+    if a.width() >= 1.0 && a.height() >= 1.0 { .Some(a) } else { .None }
+}
+
+/// The node of a row, unless it has no area.
+pub fn TreeLayout.node(l: TreeLayout, row: u64) -> Option<TreeNode> { l.nodes.get_cloned(l.by_row.lookup(row)?) }
+
+priv fn Tile.distance(t: Tile, at: layout.Point) -> f64 { outside_by(t.rect(), at) }
+
+priv fn middle_of(t: Tile) -> layout.Point { layout.Point { x: (t.x0 + t.x1) / 2.0, y: (t.y0 + t.y1) / 2.0 } }
+
+/// The place of the nearest node to a point of those in a group, or on the top level.
+priv fn nearest_in(l: TreeLayout, from: u64, to: u64, at: layout.Point, reach: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = std.f64.INFINITY
+    let i = from
+    while i <= to && i < l.nodes.len() {
+        let away = l.nodes[i].tile.distance(at)
+        if away <= reach && away < least {
+            best = .Some(i)
+            least = away
+        }
+        i = l.nodes[i].last + 1
+    }
+    best
+}
+
+/// The row of the node at a point: a leaf, across a gap the nearest one in the same group, or a
+/// group in its band or its margin. Past the edges a node on the top level is found from as far
+/// away as `reach`.
+pub fn TreeLayout.row_at(l: TreeLayout, at: layout.Point, reach: f64) -> Option<u64> {
+    if l.nodes.is_empty() { return .None }
+    let here = nearest_in(l, 0, l.nodes.len() - 1, at, reach)?
+    loop {
+        let n = l.nodes[here]
+        if !n.group || n.inside.distance(at) > 0.0 { return .Some(n.row) }
+        let .Some(next) = nearest_in(l, here + 1, n.last, at, std.f64.INFINITY) else { return .Some(n.row) }
+        here = next
+        continue
+    }
+}
+
+/// How well a leaf fits a step in a direction: whether the two overlap across it, how far away it
+/// is, and how far apart their middles are across. None for one that is not on that side.
+priv fn beside_by(from: Tile, to: Tile, step: Step) -> Option<(bool, f64, f64)> {
+    let (a, b) = (middle_of(from), middle_of(to))
+    let level = to.y0 < from.y1 && to.y1 > from.y0
+    let above = to.x0 < from.x1 && to.x1 > from.x0
+    let (fits, away, across) = match step {
+        .Next => (level, to.x0 - from.x1, std.f64.abs(b.y - a.y))
+        .Previous => (level, from.x0 - to.x1, std.f64.abs(b.y - a.y))
+        .Down => (above, to.y0 - from.y1, std.f64.abs(b.x - a.x))
+        .Up => (above, from.y0 - to.y1, std.f64.abs(b.x - a.x))
+        _ => return .None
+    }
+    if away >= -0.5 { .Some((fits, away, across)) } else { .None }
+}
+
+/// The row of the leaf that a step goes to: the nearest on that side, or the first or the last. At
+/// an edge it stays. Without a node to start from, a step forward goes to the first leaf and one
+/// back to the last.
+pub fn TreeLayout.step(l: TreeLayout, from: Option<u64>, step: Step) -> Option<u64> {
+    let leaves = [i for i in 0..l.nodes.len() if !l.nodes[i].group]
+    if leaves.is_empty() { return .None }
+    let (first, last) = (l.nodes[leaves[0]].row, l.nodes[leaves[leaves.len() - 1]].row)
+    if step == .First { return .Some(first) }
+    if step == .Last { return .Some(last) }
+    let start: Option<TreeNode> = if from is .Some(row) { l.node(row) } else { .None }
+    let .Some(here) = start else { return .Some(if step == .Previous || step == .Up { last } else { first }) }
+    let best: Option<(u64, (bool, f64, f64))> = .None
+    for i in leaves {
+        let row = l.nodes[i].row
+        if row == here.row { continue }
+        let .Some(k) = beside_by(here.tile, l.nodes[i].tile, step) else { continue }
+        let better = if best is .Some(b) {
+            let was = b.1
+            if k.0 != was.0 { k.0 } else if k.1 != was.1 { k.1 < was.1 } else { k.2 < was.2 }
+        } else { true }
+        if better { best = .Some((row, k)) }
+    }
+    .Some(if best is .Some(b) { b.0 } else { here.row })
+}

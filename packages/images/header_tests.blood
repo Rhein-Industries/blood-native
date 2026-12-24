@@ -1,0 +1,352 @@
+// Ported from nsh crates/nsh-core/src/image/header.rs and crates/nsh-bundler/src/image.rs
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace images
+
+// Files made of their headers alone.
+
+priv fn put_uint(mut out: std.bytes.Bytes, value: u64, n: u64, big: bool) {
+    for i in 0..n {
+        let k = if big { n - 1 - i } else { i }
+        out.push_byte(if k < 8 { ((value >> (k * 8)) & 0xff).to_u8() } else { 0 })
+    }
+}
+
+/// A TIFF block with an unrelated tag and then the orientation.
+priv fn tiff_orientated(orientation: u64, kind: u64, big: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(if big { b"MM" } else { b"II" })
+    put_uint(mut out, 42, 2, big)
+    put_uint(mut out, 8, 4, big)
+    put_uint(mut out, 2, 2, big)
+    put_uint(mut out, 0x10f, 2, big)
+    put_uint(mut out, 3, 2, big)
+    put_uint(mut out, 1, 4, big)
+    put_uint(mut out, 0, 4, big)
+    put_uint(mut out, 0x112, 2, big)
+    put_uint(mut out, kind, 2, big)
+    put_uint(mut out, 1, 4, big)
+    let size: u64 = match kind {
+        1 | 6 => 1,
+        3 | 8 => 2,
+        _ => 4,
+    }
+    put_uint(mut out, orientation, size, big)
+    put_uint(mut out, 0, 4 - size, big)
+    put_uint(mut out, 0, 4, big)
+    out
+}
+
+priv fn segment(mut out: std.bytes.Bytes, marker: u8, body: [u8]) {
+    out.push_byte(0xff)
+    out.push_byte(marker)
+    put_uint(mut out, body.len() + 2, 2, true)
+    out.push_bytes(body)
+}
+
+priv fn frame_header(mut out: std.bytes.Bytes, w: u64, h: u64) {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(8)
+    put_uint(mut body, h, 2, true)
+    put_uint(mut body, w, 2, true)
+    body.push_bytes(b"\x01\x01\x11\x00")
+    segment(mut out, 0xc0, body)
+}
+
+priv fn exif(orientation: u64, big: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"Exif\x00\x00")
+    out.push_bytes(tiff_orientated(orientation, 3, big))
+    out
+}
+
+priv fn jpeg(w: u64, h: u64, app1: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\xff\xd8")
+    segment(mut out, 0xe0, b"JFIF\x00")
+    segment(mut out, 0xe1, b"http://ns.adobe.com/xap/1.0/\x00<x:xmpmeta/>")
+    if app1.len() > 0 { segment(mut out, 0xe1, app1) }
+    frame_header(mut out, w, h)
+    segment(mut out, 0xda, b"\x01\x01\x00\x00\x3f\x00")
+    out.push_bytes(b"\xff\xd9")
+    out
+}
+
+priv fn chunk(mut out: std.bytes.Bytes, name: [u8], body: [u8]) {
+    put_uint(mut out, body.len(), 4, true)
+    out.push_bytes(name)
+    out.push_bytes(body)
+    put_uint(mut out, 0, 4, true)
+}
+
+/// A PNG header, with an `eXIf` chunk before or after its pixels when `exif` is not empty.
+priv fn png(w: u64, h: u64, exif: [u8], after: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let head = std.bytes.Bytes.new()
+    put_uint(mut head, w, 4, true)
+    put_uint(mut head, h, 4, true)
+    head.push_bytes(b"\x08\x02\x00\x00\x00")
+    chunk(mut out, b"IHDR", head)
+    if exif.len() > 0 && !after { chunk(mut out, b"eXIf", exif) }
+    chunk(mut out, b"IDAT", b"0123456789")
+    if exif.len() > 0 && after { chunk(mut out, b"eXIf", exif) }
+    chunk(mut out, b"IEND", b"")
+    out
+}
+
+priv fn webp(w: u64, h: u64, exif: [u8]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(b"WEBPVP8X")
+    put_uint(mut body, 10, 4, false)
+    put_uint(mut body, 8, 4, false)
+    put_uint(mut body, w - 1, 3, false)
+    put_uint(mut body, h - 1, 3, false)
+    // An odd length, padded.
+    body.push_bytes(b"VP8 \x05\x00\x00\x0012345\x00")
+    if exif.len() > 0 {
+        body.push_bytes(b"EXIF")
+        put_uint(mut body, exif.len(), 4, false)
+        body.push_bytes(exif)
+        if exif.len() & 1 == 1 { body.push_byte(0) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"RIFF")
+    put_uint(mut out, body.len(), 4, false)
+    out.push_bytes(body)
+    out
+}
+
+priv fn heif_part(name: [u8], body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_uint(mut out, body.len() + 8, 4, true)
+    out.push_bytes(name)
+    out.push_bytes(body)
+    out
+}
+
+/// A HEIF file of a thumbnail and an image of `w` x `h`, turned `turns` quarters.
+priv fn heif(brand: [u8], w: u64, h: u64, turns: u8) -> std.bytes.Bytes {
+    let props = std.bytes.Bytes.new()
+    for (iw, ih) in [(w / 2, h / 2), (w, h)] {
+        let size = std.bytes.Bytes.new()
+        put_uint(mut size, 0, 4, true)
+        put_uint(mut size, iw, 4, true)
+        put_uint(mut size, ih, 4, true)
+        props.push_bytes(heif_part(b"ispe", size))
+    }
+    props.push_bytes(heif_part(b"irot", [turns]))
+    let meta = std.bytes.Bytes.new()
+    put_uint(mut meta, 0, 4, true)
+    meta.push_bytes(heif_part(b"hdlr", b"pict"))
+    meta.push_bytes(heif_part(b"iprp", heif_part(b"ipco", props)))
+    let kinds = std.bytes.Bytes.new()
+    kinds.push_bytes(b"mif1\x00\x00\x00\x00mif1")
+    kinds.push_bytes(brand)
+    let out = heif_part(b"ftyp", kinds)
+    out.push_bytes(heif_part(b"meta", meta))
+    out
+}
+
+/// A TIFF whose directory comes after its pixels.
+priv fn tiff(w: u64, h: u64, big: bool, wide: bool) -> std.bytes.Bytes {
+    let word: u64 = if wide { 8 } else { 4 }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(if big { b"MM" } else { b"II" })
+    put_uint(mut out, if wide { 43 } else { 42 }, 2, big)
+    if wide {
+        put_uint(mut out, 8, 2, big)
+        put_uint(mut out, 0, 2, big)
+    }
+    put_uint(mut out, word * 2 + 4, word, big)
+    put_uint(mut out, 0, 4, big)
+    put_uint(mut out, 2, if wide { 8 } else { 2 }, big)
+    for (tag, value) in [(0x100u64, w), (0x101, h)] {
+        put_uint(mut out, tag, 2, big)
+        put_uint(mut out, 4, 2, big)
+        put_uint(mut out, 1, word, big)
+        put_uint(mut out, value, 4, big)
+        put_uint(mut out, 0, word - 4, big)
+    }
+    out
+}
+
+priv fn is_size(size: Option<Pixels>, w: u32, h: u32) -> bool { size == Option.Some(Pixels { w, h }) }
+
+test "a header tells the format and the size" {
+    let small = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x03\x08\x06\x00\x00\x00"
+    assert is_size(coded_size(small), 2, 3)
+    assert sniff(small) == Option.Some(Format.Png)
+    assert Format.Png.mime() == "image/png"
+    assert coded_size(b"not an image").is_none()
+    assert sniff(b"not an image").is_none()
+    assert sniff(b"").is_none()
+}
+
+test "every format reads its own header" {
+    assert is_size(coded_size(jpeg(640, 480, b"")), 640, 480)
+    assert is_size(coded_size(b"GIF89a\x20\x01\x10\x00"), 288, 16)
+    assert is_size(coded_size(webp(120, 240, b"")), 120, 240)
+    assert is_size(coded_size(b"RIFF\x20\x00\x00\x00WEBPVP8 \x14\x00\x00\x00\x30\x01\x00\x9d\x01\x2a\x78\x00\xf0\x40"), 120, 240)
+    // 14 bits a side, less one: 120 x 240.
+    assert is_size(coded_size(b"RIFF\x20\x00\x00\x00WEBPVP8L\x14\x00\x00\x00\x2f\x77\xc0\x3b\x00"), 120, 240)
+    assert is_size(coded_size(b"BM\x00\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00\x10\x00\x00\x00\xe0\xff\xff\xff"), 16, 32)
+    assert is_size(coded_size(b"BM\x00\x00\x00\x00\x00\x00\x00\x00\x1a\x00\x00\x00\x0c\x00\x00\x00\x10\x00\x20\x00"), 16, 32)
+    for big in [false, true] {
+        for wide in [false, true] { assert is_size(coded_size(tiff(300, 200, big, wide)), 300, 200) }
+    }
+}
+
+test "an icon file is as large as its largest image" {
+    let entry = std.bytes.Bytes.new()
+    entry.push_bytes(b"\x00\x00\x01\x00\x03\x00")
+    entry.push_bytes(b"\x10\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    entry.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    assert is_size(coded_size(entry), 256, 256)
+    // The third is cut off, and so might the second be.
+    assert is_size(coded_size(entry.view_of()[0..22]), 16, 16)
+}
+
+test "damaged files have no size" {
+    let files: Vec<Vec<u8>> = [
+        std.bytes.Bytes.into_vec(png(10, 20, b"", false)),
+        std.bytes.Bytes.into_vec(jpeg(10, 20, b"")),
+        std.bytes.Bytes.into_vec(webp(10, 20, b"")),
+        std.bytes.Bytes.into_vec(tiff(10, 20, false, false)),
+        std.bytes.Bytes.into_vec(heif(b"heic", 10, 20, 1)),
+    ]
+    for f in files {
+        // Cut anywhere: a size or none, never a trap, and the right one if any.
+        for end in 0..f.len() {
+            let size = coded_size(f[0..end])
+            let _ = orientation(f[0..end])
+            if size is .Some(p) { assert std.num.max(p.w, p.h) <= 20 }
+        }
+        assert coded_size(f).is_some()
+    }
+    assert coded_size(png(0, 20, b"", false)).is_none()
+}
+
+test "a JPEG's orientation turns its size" {
+    for big in [false, true] {
+        for o in 1..=8 {
+            let file = jpeg(120, 240, exif(o, big))
+            assert orientation(file) == Option.Some(o)
+            assert is_size(coded_size(file), 120, 240)
+            if o >= 5 {
+                assert is_size(upright_size(file), 240, 120)
+            } else {
+                assert is_size(upright_size(file), 120, 240)
+            }
+        }
+        // Not orientations.
+        assert is_size(upright_size(jpeg(120, 240, exif(0, big))), 120, 240)
+        assert is_size(upright_size(jpeg(120, 240, exif(9, big))), 120, 240)
+    }
+}
+
+test "fill bytes and bare markers do not hide a JPEG's orientation" {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\xff\xd8")
+    frame_header(mut out, 120, 240)
+    out.push_bytes(b"\xff\xd0\xff\xff")
+    segment(mut out, 0xe1, exif(8, true))
+    segment(mut out, 0xda, b"\x01\x01\x00\x00\x3f\x00")
+    assert is_size(upright_size(out), 240, 120)
+}
+
+test "malformed EXIF keeps the stored size" {
+    let bad: Vec<str> = ["short", "Exif\0\0NOT_TIFF_HEADER"]
+    for b in bad { assert is_size(upright_size(jpeg(120, 240, std.bytes.of_str(b))), 120, 240) }
+    assert is_size(upright_size(jpeg(120, 240, b"Exif\x00\x00II\x2a\x00\x08\x00\x00\x00\xff\xff")), 120, 240)
+    assert is_size(upright_size(jpeg(120, 240, b"Exif\x00\x00II\x2a\x00\x04\x00\x00\x00")), 120, 240)
+}
+
+test "an orientation may be any whole number type, in or out of line" {
+    for big in [false, true] {
+        for kind in [1u64, 3, 4, 6, 8, 9] {
+            assert (try tiff_orientation(tiff_orientated(6, kind, big))).ok() == Option.Some(6)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"II\x2a\x00\x08\x00\x00\x00")
+    put_uint(mut out, 1, 2, false)
+    put_uint(mut out, 0x112, 2, false)
+    put_uint(mut out, 3, 2, false)
+    put_uint(mut out, 3, 4, false)
+    put_uint(mut out, 26, 4, false)
+    put_uint(mut out, 0, 4, false)
+    put_uint(mut out, 8, 2, false)
+    put_uint(mut out, 0, 4, false)
+    assert (try tiff_orientation(out)).ok() == Option.Some(8)
+}
+
+test "PNG and WebP keep their orientation in a chunk" {
+    let turned = tiff_orientated(6, 3, false)
+    let upright = tiff_orientated(1, 3, false)
+    let half = tiff_orientated(3, 3, true)
+    assert is_size(upright_size(png(120, 240, turned, false)), 240, 120)
+    assert is_size(upright_size(png(120, 240, turned, true)), 240, 120)
+    assert is_size(upright_size(png(120, 240, upright, false)), 120, 240)
+    assert is_size(upright_size(png(120, 240, half, true)), 120, 240)
+    assert is_size(upright_size(webp(120, 240, turned)), 240, 120)
+    assert is_size(upright_size(webp(120, 240, exif(8, true))), 240, 120)
+    assert is_size(upright_size(webp(120, 240, upright)), 120, 240)
+    assert is_size(upright_size(webp(120, 240, b"")), 120, 240)
+}
+
+test "a HEIF file is turned by its own rotation" {
+    assert is_size(upright_size(heif(b"heic", 120, 240, 0)), 120, 240)
+    assert is_size(upright_size(heif(b"heic", 120, 240, 1)), 240, 120)
+    assert is_size(upright_size(heif(b"avif", 120, 240, 3)), 240, 120)
+    assert sniff(heif(b"heic", 2, 2, 0)) == Option.Some(Format.Heic)
+    assert sniff(heif(b"avif", 2, 2, 0)) == Option.Some(Format.Avif)
+    // A film is no image, though it starts the same way.
+    assert sniff(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42").is_none()
+}
+
+test "a HEIF file may give the length of a box in 64 bits" {
+    let small = std.bytes.Bytes.into_vec(heif(b"heic", 120, 240, 1))
+    // The boxes after the first are moved behind one with a long length.
+    let first = uint(small, 0, 4, true)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(small[0..first])
+    put_uint(mut out, 1, 4, true)
+    out.push_bytes(b"free")
+    put_uint(mut out, 20, 8, true)
+    out.push_bytes(b"xxxx")
+    out.push_bytes(small[first..small.len()])
+    assert is_size(upright_size(out), 240, 120)
+    // Lengths past any file end where the file does.
+    for len in [15u64, 16, 1 << 40, std.u64.MAX] {
+        let odd = std.bytes.Bytes.new()
+        odd.push_bytes(small[0..first])
+        put_uint(mut odd, 1, 4, true)
+        odd.push_bytes(b"meta")
+        put_uint(mut odd, len, 8, true)
+        odd.push_bytes(small[first + 8..small.len()])
+        assert is_size(upright_size(odd), 240, 120) == (len > 16)
+    }
+}
+
+test "no cut or changed byte breaks the reading of a header" {
+    let files: Vec<Vec<u8>> = [
+        std.bytes.Bytes.into_vec(heif(b"avif", 120, 240, 1)), std.bytes.Bytes.into_vec(tiff(3, 4, true, true)), std.bytes.Bytes.into_vec(tiff(3, 4, false, false)),
+        std.bytes.Bytes.into_vec(png(5, 6, exif(6, true).view_of(), true)), std.bytes.Bytes.into_vec(webp(5, 6, exif(6, false).view_of())),
+        std.bytes.Bytes.into_vec(jpeg(5, 6, exif(6, true).view_of())),
+    ]
+    for file in files {
+        let .Some(most) = upright_size(file) else { assert false }
+        for i in 0..file.len() {
+            // A cut file says no more than the whole one.
+            let part = upright_size(file[0..i]) ?? Pixels {}
+            assert part.longest() <= most.longest()
+            for b in [0u8, 1, 0x7f, 0xff] {
+                let bad = file.clone()
+                bad[i] = b
+                let _ = upright_size(bad)
+                let _ = natural(bad)
+                let _ = frames(bad)
+            }
+        }
+    }
+}

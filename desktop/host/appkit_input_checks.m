@@ -712,6 +712,95 @@ static void more_for_voiceover(void) {
     CHECK(v.accessibilityHelp == nil); CHECK(v.accessibilityValue == nil); CHECK([v accessibilityAttributeValue:@"AXInvalid"] == nil); CHECK(v.accessibilitySelectedChildren.count == 0);
 }
 
+#ifdef GNUSTEP
+/* What the cell of a field tells, which only AppKit declares for every cell. */
+@interface NSCell (Spoken)
+@property (readonly) NSString *accessibilityRole;
+@property (readonly) BOOL isAccessibilityExpanded;
+@property (readonly) NSArray *accessibilitySelectedChildren, *accessibilityLinkedUIElements;
+- (NSArray *)accessibilityAttributeNames;
+- (id)accessibilityAttributeValue:(NSString *)name;
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)s;
+@end
+#endif
+
+/* A field with a list: what is expanded, the lit row and the list, as bits of bn_access say. */
+static void tied(uint64_t id, int role, int expanded, int invalid, uint64_t list, uint64_t lit) {
+    order(BN_OP_ACCESS); u64(id);
+    u8(role); u32(2048 | (invalid ? 16 : 0)); u8(0); u8(0); u8(expanded); u8(0); str("Fruit"); str(""); str("");
+    u64(0); u64(list); u64(lit);
+}
+
+static void fields_for_voiceover(void) {
+    make(2, 1, 0, BN_KIND_INPUT, 0, 0, 100, 24); field(2, "", PLAIN, 0);
+    /* The list and its row come after the field, in the same buffer. */
+    tied(2, BN_ROLE_COMBOBOX, 2, 1, 3, 4);
+    make(3, 1, 2, 0, 0, 30, 100, 60); said_of(3, BN_ROLE_LISTBOX, 0, 0, 0, 0, "", "", "");
+    make(4, 3, 0, 0, 0, 0, 100, 20); said_of(4, BN_ROLE_OPTION, 0, 0, 2, 0, "Apple", "", "");
+    make(5, 1, 3, BN_KIND_INPUT, 0, 100, 100, 24); field(5, "", SECRET, 0);
+    make(6, 1, 5, BN_KIND_INPUT, 0, 130, 100, 60); field(6, "", LINES, 0);
+    tied(6, BN_ROLE_TEXT_FIELD, 0, 1, 0, 0);
+    apply(); run(20);
+    BNView *in = bn_find(2), *list = bn_find(3), *row = bn_find(4), *secret = bn_find(5), *lines = bn_find(6);
+    NSCell *cell = ((NSControl *)in->edit).cell;
+    CHECK([cell.accessibilityRole isEqual:NSAccessibilityComboBoxRole]);
+    CHECK(cell.isAccessibilityExpanded); CHECK([cell isAccessibilitySelectorAllowed:@selector(isAccessibilityExpanded)]);
+    CHECK([cell.accessibilitySelectedChildren isEqual:@[row]]);
+    CHECK([cell.accessibilityLinkedUIElements isEqual:@[list]]);
+    CHECK([[cell accessibilityAttributeValue:@"AXInvalid"] isEqual:@"true"]); CHECK([[cell accessibilityAttributeNames] containsObject:@"AXInvalid"]);
+    /* The editor of a field of several lines answers for itself. */
+    CHECK([[(id)lines->edit accessibilityAttributeValue:@"AXInvalid"] isEqual:@"true"]); CHECK([[(id)lines->edit accessibilityAttributeNames] containsObject:@"AXInvalid"]);
+    /* So does the one that the window lends to a field with the focus. */
+    CHECK(bn_focus(in)); run(10);
+    CHECK([[(id)((NSControl *)in->edit).currentEditor accessibilityAttributeValue:@"AXInvalid"] isEqual:@"true"]);
+    /* A field that has none of this says nothing about it. */
+    NSCell *plain = ((NSControl *)secret->edit).cell;
+    CHECK(![plain isAccessibilitySelectorAllowed:@selector(isAccessibilityExpanded)]); CHECK(!plain.accessibilityLinkedUIElements.count);
+    CHECK(![[plain accessibilityAttributeNames] containsObject:@"AXInvalid"]);
+    /* The list closes and the value is good again. */
+    begin(); tied(2, BN_ROLE_COMBOBOX, 1, 0, 0, 0); apply(); run(10);
+    CHECK(!cell.isAccessibilityExpanded); CHECK(!cell.accessibilitySelectedChildren.count); CHECK(!cell.accessibilityLinkedUIElements.count);
+    CHECK([cell accessibilityAttributeValue:@"AXInvalid"] == nil); CHECK(![[cell accessibilityAttributeNames] containsObject:@"AXInvalid"]);
+}
+
+#ifdef GNUSTEP
+static void labels_that_change(void) {
+    NSMutableArray<NSString *> *read_out = [NSMutableArray array];
+    bn_heard = read_out;
+    make(2, 1, 0, 0, 0, 0, 100, 20); said_of(2, 0, 0x4000, 0, 0, 0, "3 results", "", ""); u8(1);
+    make(3, 1, 2, 0, 0, 30, 100, 20); said_of(3, BN_ROLE_STATUS, 0, 0, 0, 0, "Busy", "", "");
+    apply(); run(10);
+    CHECK(read_out.count == 0); /* there from the start */
+    begin(); said_of(2, 0, 0x4000, 0, 0, 0, "5 results", "", ""); u8(1); said_of(3, BN_ROLE_STATUS, 0, 0, 0, 0, "Idle", "", ""); apply(); run(10);
+    CHECK([read_out isEqual:@[@"5 results"]]); /* a status of its own that is not live stays silent */
+    [read_out removeAllObjects];
+    begin(); make(4, 1, 3, 0, 0, 60, 100, 20); said_of(4, BN_ROLE_ALERT, 0, 0, 0, 0, "Offline", "", ""); apply(); run(10);
+    CHECK([read_out isEqual:@[@"Offline"]]);
+    [read_out removeAllObjects];
+    begin(); said_of(4, BN_ROLE_ALERT, 0, 0, 0, 0, "Back online", "", ""); apply(); run(10);
+    CHECK([read_out isEqual:@[@"Back online"]]);
+    [read_out removeAllObjects];
+    begin(); said_of(4, BN_ROLE_ALERT, 0, 0, 0, 0, "Back online", "", ""); apply(); run(10);
+    CHECK(read_out.count == 0);
+    bn_heard = nil;
+}
+#endif
+
+static void texts_for_voiceover(void) {
+    make(2, 1, 0, BN_KIND_TEXT, 0, 0, 100, 20); text(2, "3*", NO); said_of(2, 0, 0, 0, 0, 0, "3 stars", "", "");
+    make(3, 1, 2, 0, 0, 30, 100, 20); said_of(3, BN_ROLE_OPTION, 0, 0, 0, 0, "Apple", "", "in stock");
+    make(4, 1, 3, 0, 0, 60, 100, 20); said_of(4, BN_ROLE_BUTTON, 0, 0, 0, 0, "", "", "");
+    order(BN_OP_ACCESS); u64(4); u8(BN_ROLE_BUTTON); u32(2048); u8(0); u8(0); u8(0); u8(0); str("Save"); str("Required"); str(""); u64(5); u64(0); u64(0);
+    make(5, 1, 4, BN_KIND_TEXT, 0, 90, 100, 20); text(5, "At least 8 characters", NO);
+    make(6, 1, 5, 0, 0, 120, 100, 20); said_of(6, BN_ROLE_BUTTON, 0, 0, 0, 0, "", "", "");
+    order(BN_OP_ACCESS); u64(6); u8(BN_ROLE_BUTTON); u32(2048); u8(0); u8(0); u8(0); u8(0); str("Go"); str("Ready?"); str(""); u64(5); u64(0); u64(0);
+    apply(); run(10);
+    CHECK([bn_find(2).accessibilityValue isEqual:@"3 stars"]); CHECK(bn_find(2).accessibilityLabel == nil);
+    CHECK([bn_find(3).accessibilityValue isEqual:@"Apple, in stock"]);
+    CHECK([bn_find(4).accessibilityHelp isEqual:@"Required. At least 8 characters"]);
+    CHECK([bn_find(6).accessibilityHelp isEqual:@"Ready? At least 8 characters"]);
+}
+
 static void cards_for_voiceover(void) {
     /* A card that is read as one, with a button in it that cannot be reached by itself. */
     make(2, 1, 0, 0, 0, 0, 200, 60); said_of(2, 0, 0x2000 | 0x20000 | 0x80000, 0, 0, 0, "", "", ""); str("two days old"); str("card");
@@ -735,7 +824,9 @@ const Check input_checks[] = {
     {"context menus", context_menus}, {"cursors", cursors}, {"moving the window", moving_the_window}, {"settings that change", settings_that_change},
     {"selecting by keys", selecting_by_keys}, {"steps in any text", steps_in_any_text}, {"cut texts", cut_texts}, {"font families", font_families}, {"bent controls", bent_controls}, {"bent bars", bent_bars},
     {"links for VoiceOver", links_for_voiceover}, {"more for VoiceOver", more_for_voiceover}, {"cards for VoiceOver", cards_for_voiceover}, {"number fields", number_fields},
+    {"fields for VoiceOver", fields_for_voiceover}, {"texts for VoiceOver", texts_for_voiceover},
 #ifdef GNUSTEP
+    {"labels that change", labels_that_change},
     {"from the right", from_the_right},
 #endif
      {NULL, NULL}};

@@ -96,11 +96,13 @@ static void select_all_if_asked(BNView *v, BOOL had);
 @interface BNField : NSTextField
 @end
 @implementation BNField
++ (Class)cellClass { return bn_field_cell(NO); }
 FIELD_BODY
 @end
 @interface BNSecret : NSSecureTextField
 @end
 @implementation BNSecret
++ (Class)cellClass { return bn_field_cell(YES); }
 FIELD_BODY
 @end
 

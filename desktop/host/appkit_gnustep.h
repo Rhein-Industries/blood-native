@@ -253,6 +253,15 @@ void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *name, NSD
 - (NSRect)frameForAlignmentRect:(NSRect)f;
 @end
 
+/* What a field's cell passes on to AppKit, which only asks where AppKit has an answer. */
+@interface NSCell (BnGNUstep)
+- (NSString *)accessibilityRole;
+- (BOOL)isAccessibilityExpanded;
+- (NSArray *)accessibilitySelectedChildren;
+- (NSArray *)accessibilityLinkedUIElements;
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)s;
+@end
+
 @interface NSWindow (BnGNUstep)
 - (NSPoint)convertPointFromScreen:(NSPoint)p;
 - (void)performWindowDragWithEvent:(NSEvent *)e; /* does nothing */
@@ -308,6 +317,9 @@ extern NSString *const NSWorkspaceAccessibilityDisplayOptionsDidChangeNotificati
 + (NSFont *)systemFontOfSize:(CGFloat)size weight:(CGFloat)weight;
 + (NSFont *)monospacedSystemFontOfSize:(CGFloat)size weight:(CGFloat)weight;
 @end
+
+/* While this is set, what is asked to be read out goes into it. */
+extern NSMutableArray<NSString *> *bn_heard;
 
 /* Draws with AppKit where `c` draws. On a Mac this makes `c` AppKit's current context. */
 void bn_gnustep_with_context(CGContextRef c, void (^draw)(void));

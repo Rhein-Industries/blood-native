@@ -213,6 +213,10 @@ extern NSPasteboardType const NSPasteboardTypeURL;
 @interface NSView (BnAppleSpoken)
 BN_SPOKEN
 @end
+@interface NSCell (BnAppleSpoken)
+BN_SPOKEN
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)selector;
+@end
 @interface NSAccessibilityElement (BnAppleSpoken)
 BN_SPOKEN
 @end

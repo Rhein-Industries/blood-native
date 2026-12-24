@@ -144,6 +144,7 @@ int bn_units(double points);
 PangoAttrList *bn_text_attrs(BnTextStyle t, guint from, guint to, PangoAttrList *into);
 /* Reads the content of a text node. `width` below 0 leaves the lines as long as they are. The
  * links go to `links` if there are any. */
+PangoEllipsizeMode bn_ellipsis(BnText t);
 PangoLayout *bn_text_layout(PangoContext *cx, BnIn *in, BnText *head, double width, GArray **links);
 PangoContext *bn_pango(void);
 void bn_pango_reset(void);

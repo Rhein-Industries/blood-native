@@ -31,7 +31,9 @@ enum {
     /* Overlays: see native/node.blood. */
     BN_MODAL = 0x4000, BN_TAKES_FOCUS = 0x8000, BN_PASSIVE = 0x10000, BN_PRESS_THROUGH = 0x20000, BN_NO_POINTER = 0x40000,
     BN_WANTS_SELECT = 0x80000, BN_WANTS_LOAD = 0x100000, BN_WANTS_TEXT = 0x200000,
-    BN_WANTS_ESCAPE = 0x400000 /* for the core alone */
+    BN_WANTS_ESCAPE = 0x400000, /* for the core alone */
+    /* What a finger does on a node with BN_WANTS_POINTER: see native/node.blood. */
+    BN_PAN_X = 0x800000, BN_PAN_Y = 0x1000000
 };
 enum { BN_SHIFT = 1, BN_CTRL = 2, BN_ALT = 4, BN_SUPER = 8 };
 enum {
@@ -63,6 +65,7 @@ enum {
     BN_BLEND_EXCLUSION, BN_BLEND_HUE, BN_BLEND_SATURATION, BN_BLEND_COLOR, BN_BLEND_LUMINOSITY
 };
 enum { BN_ALIGN_START, BN_ALIGN_CENTER, BN_ALIGN_END, BN_ALIGN_JUSTIFY };
+enum { BN_ELLIPSIS_END, BN_ELLIPSIS_START, BN_ELLIPSIS_MIDDLE };
 enum { BN_LINE_SOLID, BN_LINE_DASHED, BN_LINE_DOTTED, BN_LINE_NONE };
 enum { BN_FIT_CONTAIN, BN_FIT_COVER, BN_FIT_FILL, BN_FIT_NONE, BN_FIT_SCALE_DOWN };
 enum { BN_ANIMATE_COLORS = 1, BN_ANIMATE_OPACITY = 2, BN_ANIMATE_TRANSFORM = 4, BN_ANIMATE_FRAME = 8, BN_ANIMATE_SHADOW = 16 };
@@ -228,11 +231,12 @@ static inline BnTextStyle bn_text_style(BnIn *in) {
 }
 
 /* Followed by `spans` times bn_span. */
-typedef struct { uint8_t align; uint32_t lines; uint8_t selectable, wrap; uint32_t spans; } BnText;
+typedef struct { uint8_t align, ellipsis; uint32_t lines; uint8_t selectable, wrap; uint32_t spans; } BnText;
 typedef struct { BnStr text, link; BnTextStyle style; } BnSpan;
 static inline BnText bn_text(BnIn *in) {
     BnText t;
-    t.align = bn_u8(in); t.lines = bn_u32(in); t.selectable = bn_u8(in); t.wrap = bn_u8(in); t.spans = bn_u32(in);
+    uint8_t a = bn_u8(in);
+    t.align = a & 15; t.ellipsis = a >> 4; t.lines = bn_u32(in); t.selectable = bn_u8(in); t.wrap = bn_u8(in); t.spans = bn_u32(in);
     return t;
 }
 static inline BnSpan bn_span(BnIn *in) {
@@ -330,7 +334,9 @@ enum {
     BN_EV_DRAG_OVER, BN_EV_DROP_FILES, BN_EV_DROP_TEXT, BN_EV_DISMISS, BN_EV_ENV, BN_EV_FRAME, BN_EV_CLOSE,
     BN_EV_KEY_TEXT, /* `text` was typed into a node with BN_WANTS_TEXT */
     BN_EV_LINK,     /* a press on the part of a text with the address in `text` */
-    /* The user's language, as text such as "de-AT". */
+    /* The user's languages, as text such as "de-AT". What the user set apart from the language stands
+     * behind it as BCP 47 writes it: "de-AT-u-fw-sun-hc-h12". Behind a \x1f each, the name of the time
+     * zone, "Europe/Vienna" or nothing, and the other languages in order. All but the first may be left out. */
     BN_EV_LOCALE,
     BN_EV_COMPOSE,  /* what an input method composes in a node with BN_WANTS_TEXT; a b are the part it works on, in bytes */
     BN_EV_PASTE,    /* the clipboard's text, after BN_OP_PASTE or the platform's own way to paste */

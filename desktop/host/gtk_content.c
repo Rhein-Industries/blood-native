@@ -418,7 +418,7 @@ static void set_text(BnView *v, BnIn *in) {
         gtk_label_set_wrap(l, t.wrap);
         gtk_label_set_wrap_mode(l, PANGO_WRAP_WORD_CHAR);
         gtk_label_set_lines(l, t.lines ? (int)MIN(t.lines, 1000000) : -1);
-        gtk_label_set_ellipsize(l, t.lines ? PANGO_ELLIPSIZE_END : PANGO_ELLIPSIZE_NONE);
+        gtk_label_set_ellipsize(l, t.lines ? bn_ellipsis(t) : PANGO_ELLIPSIZE_NONE);
         gtk_label_set_xalign(l, t.align == BN_ALIGN_CENTER ? 0.5f : t.align == BN_ALIGN_END ? 1 : 0);
         gtk_label_set_yalign(l, 0);
         gtk_label_set_justify(l, t.align == BN_ALIGN_CENTER ? GTK_JUSTIFY_CENTER : (t.align == BN_ALIGN_END) != rtl ? GTK_JUSTIFY_RIGHT : GTK_JUSTIFY_LEFT);

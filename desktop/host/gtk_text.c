@@ -68,6 +68,12 @@ PangoAttrList *bn_text_attrs(BnTextStyle t, guint from, guint to, PangoAttrList 
 
 static void drop_link(gpointer l) { g_free(((BnLink *)l)->url); }
 
+/* Text of several lines only has it at the end. */
+PangoEllipsizeMode bn_ellipsis(BnText t) {
+    if (t.wrap && t.lines != 1) return PANGO_ELLIPSIZE_END;
+    return t.ellipsis == BN_ELLIPSIS_START ? PANGO_ELLIPSIZE_START : t.ellipsis == BN_ELLIPSIS_MIDDLE ? PANGO_ELLIPSIZE_MIDDLE : PANGO_ELLIPSIZE_END;
+}
+
 PangoLayout *bn_text_layout(PangoContext *cx, BnIn *in, BnText *head, double width, GArray **links) {
     BnText t = bn_text(in);
     if (head) *head = t;
@@ -97,7 +103,7 @@ PangoLayout *bn_text_layout(PangoContext *cx, BnIn *in, BnText *head, double wid
     pango_layout_set_wrap(l, PANGO_WRAP_WORD_CHAR);
     if (width >= 0 && width < 1e6) pango_layout_set_width(l, bn_units(width));
     if (!t.wrap || t.lines) {
-        pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
+        pango_layout_set_ellipsize(l, bn_ellipsis(t));
         /* A negative height counts lines. */
         pango_layout_set_height(l, t.wrap ? -(int)MIN(t.lines, 1000000) : -1);
     }

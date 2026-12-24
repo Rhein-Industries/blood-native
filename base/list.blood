@@ -1,6 +1,6 @@
 // Ported from nsh website/elements/list.md and crates/nsh-core/src/core/lists.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
-/// A list of any length. Only the rows near the ones in view are drawn, so 100,000 rows cost what a
-/// screenful costs. Rows are chosen, found by typing and walked through with the keyboard.
+/// A list of any length. Only the rows near the ones in view are drawn, so 100,000 rows cost little more
+/// than a screenful. Rows are chosen, found by typing and walked through with the keyboard.
 namespace base
 
 /// `row` is called with these, too, for what an option adds around the rows.
@@ -29,8 +29,9 @@ pub struct ListOptions {
     /// Keys of rows that cannot be chosen.
     pub disabled: Vec<u64> = []
 
-    /// The height of every row (the width in a horizontal list). Without it each row takes what is in
-    /// it: it is measured when it comes near, and counts as `estimated` until then.
+    /// The height of every row (the width in a horizontal list). Without it, or with less than a point,
+    /// each row takes what is in it: it is measured when it comes near, and counts as `estimated` until
+    /// then. Rows to choose from are at least 44 points for fingers.
     pub row_size: Option<f64> = .None
     pub estimated: f64 = 40.0
     /// Rows side by side: a grid.
@@ -38,7 +39,7 @@ pub struct ListOptions {
     pub gap: f64 = 0.0
     pub column_gap: f64 = 0.0
     pub padding: lists.Padding = lists.Padding {}
-    /// A line between the rows.
+    /// A line between the rows. A grid has none.
     pub lines: bool = false
     pub horizontal: bool = false
     /// Places of the rows that head a section, as `lists.Sections.headers` gives them. They cannot be
@@ -46,6 +47,8 @@ pub struct ListOptions {
     /// are several columns or the list is inverted.
     pub headers: Vec<u64> = []
     pub sticky: bool = true
+    /// How far below the top they stick, as under a bar that lies over the list.
+    pub sticky_offset: f64 = 0.0
 
     /// Calls `row` with `LIST_HEADER` for what scrolls above the first row, and with `LIST_FOOTER` for
     /// what comes after the last.
@@ -56,12 +59,15 @@ pub struct ListOptions {
     /// More rows are on their way: a spinner turns below the last one.
     pub loading: bool = false
 
-    /// Row 0 is at the bottom, as the newest message of a chat, and the list opens there.
+    /// Row 0 is at the bottom, as the newest message of a chat, and the list opens there. New ones show
+    /// when it is at the bottom; scrolled up, it stays with the rows in view.
     pub inverted: bool = false
     /// `.Bottom` opens at the end and stays there while rows are added. Few rows lie at the bottom.
     pub alignment: lists.Alignment = .Top
     /// Stays at the end while the content grows, when it is within this many points of it.
     pub follow_end: Option<f64> = .None
+    /// Scrolls there smoothly when the end moved away by a quarter of the list's height or more.
+    pub follow_end_animated: bool = false
     pub opening: lists.Opening = .Start
     /// Where the app sends the list. Keep one in the state and change it with its functions.
     pub scroll: ListScroll = ListScroll {}
@@ -95,8 +101,9 @@ pub enum ListEvent {
     InView(Option<lists.Span>)
     /// Rows about to come into view, by their places: time to load pictures for them.
     Soon(lists.Span)
-    /// The list is scrolled this far from its start now, in points.
-    Scrolled(f64)
+    /// The list is scrolled somewhere else now. Keep the place to come back to it with
+    /// `ListScroll.to_place`.
+    Scrolled(rows.Place)
 }
 
 /// Where the app sends a list. A list that is shown anew goes there again.
@@ -110,6 +117,8 @@ pub fn ListScroll.to_start(mut s: ListScroll, animated: bool = false) { s.go(.St
 pub fn ListScroll.to_end(mut s: ListScroll, animated: bool = false) { s.go(.End, animated) }
 /// To so many points from the start of the content.
 pub fn ListScroll.to_offset(mut s: ListScroll, offset: f64, animated: bool = false) { s.go(.Offset(offset), animated) }
+/// Back to where the list was, by the row that was at the top, also in a list made anew.
+pub fn ListScroll.to_place(mut s: ListScroll, place: rows.Place) { s.go(.Place(place), false) }
 priv fn ListScroll.go(mut s: ListScroll, goal: rows.Goal, animated: bool) { s = ListScroll { turn: s.turn + 1, goal, animated } }
 
 /// `keys` has a number for each row, which stays with the row when the list changes: what is chosen, the
@@ -126,8 +135,10 @@ pub fn list<Msg>(
     let id = v.id_of(key)
     let at = v.state(key)
     let picks = o.choosing != .None || o.opens
+    if o.row_size is .Some(x) { o.row_size = if !(x >= 1.0 && x.is_finite()) { .None } else if picks && env.touch { .Some(x.max(44.0)) } else { .Some(x) } }
     let r = match v.model(id) { .Some(.Rows(m)) => move m, _ => rows.Rows.new(keys, list_options(o, env)) }
     r.set_keys(keys)
+    r.set_size(o.row_size)
     r.list.configure(list_options(o, env))
     r.set_fixed(o.headers, o.disabled)
     r.set_chosen(o.choosing, chosen)
@@ -148,6 +159,8 @@ pub fn list<Msg>(
     if v.take(id) is .Some(.Focus { on, visible }) {
         r.keyed = on && visible
         if on && picks { r.focus() } else { r.blur() }
+        // Tab came here: the ring has to be seen.
+        if r.keyed && picks && r.highlighted() is .Some(i) { r.reveal(i) }
     }
 
     // The scroll view, and in it the content, which is as long as all rows together.
@@ -163,7 +176,7 @@ pub fn list<Msg>(
     let len = r.list.content_len()
     let _ = v.open("content", if across { style.new().w(len).h_full().shrink(0.0) } else { style.new().h(len).w_full().shrink(0.0) })
     if o.header {
-        open_part(mut v, "header", laid.up.header, o, env)
+        open_part(mut v, "header", laid.up.header, r, env)
         row(mut v, LIST_HEADER)
         v.close()
     }
@@ -175,23 +188,20 @@ pub fn list<Msg>(
             if r.is_chosen(s.at) { icon(mut v, "check", icons.CHECK) } else { let _ = v.add("room", .View, style.new().size(16.0, 16.0).shrink(0.0)) }
         }
         v.close()
-        if v.take(node) is .Some(.Press { mods, clicks }) && o.enabled {
+        if v.take(node) is .Some(.Press { mods, clicks }) && o.enabled && r.is_enabled(s.at) {
             v.ask(.Focus(id))
-            // The second press of a double one opens and leaves what the first one chose.
-            if o.opens && (o.choosing == .None || clicks == 2) {
-                events.push(.Open(s.key))
-            } else if r.press(s.at, held_of(mods, env), env.touch) {
-                events.push(.Choose(r.chosen().to_owned()))
-            }
+            // The second press of a double one opens and leaves what the first one chose. A third does nothing.
+            if !(o.opens && clicks > 1) && r.press(s.at, held_of(mods, env), env.touch) { events.push(.Choose(r.chosen().to_owned())) }
+            if o.opens && clicks == (if o.choosing == .None { 1 } else { 2 }) { events.push(.Open(s.key)) }
         }
     }
     if keys.len() == 0 && !o.loading {
-        open_part(mut v, "empty", laid.up.empty, o, env)
+        open_part(mut v, "empty", laid.up.empty, r, env)
         v.text("text", o.empty, style.new().pad_y(24.0).text_align(.Center).color(c.muted_foreground))
         v.close()
     }
     if o.footer || o.loading {
-        open_part(mut v, "footer", laid.up.footer, o, env)
+        open_part(mut v, "footer", laid.up.footer, r, env)
         if o.footer { row(mut v, LIST_FOOTER) }
         if o.loading {
             let _ = v.open("loading", style.new().row().justify(.Center).pad(12.0))
@@ -228,12 +238,14 @@ priv fn held_of(mods: u32, env: native.Env) -> choices.Modifiers {
 priv fn list_options(o: ListOptions, env: native.Env) -> lists.Options {
     lists.Options {
         estimated: o.row_size ?? o.estimated, columns: o.columns, horizontal: o.horizontal, mirrored: o.horizontal && env.rtl,
-        inverted: o.inverted, alignment: o.alignment, follow_end: o.follow_end, opening: o.opening,
+        inverted: o.inverted, alignment: o.alignment, follow_end: o.follow_end, follow_end_animated: o.follow_end_animated && !env.reduced_motion, opening: o.opening,
         content: lists.Content {
             padding: o.padding, row_gap: if o.horizontal { o.column_gap } else { o.gap }, column_gap: if o.horizontal { o.gap } else { o.column_gap },
         },
-        sticky: if o.sticky { o.headers.clone() } else { [] },
-        viewability: o.in_view ?? lists.Viewability {}, more_at_end: o.more_at_end, more_at_start: o.more_at_start,
+        sticky: if o.sticky { o.headers.clone() } else { [] }, sticky_offset: o.sticky_offset,
+        viewability: o.in_view ?? lists.Viewability {}, more_at_end: o.more_at_end,
+        // This is also what keeps the rows in view in place in an inverted list.
+        more_at_start: if o.inverted && o.more_at_start.is_none() { .Some(0.0) } else { o.more_at_start },
     }
 }
 
@@ -242,7 +254,7 @@ priv fn list_options(o: ListOptions, env: native.Env) -> lists.Options {
 
 priv struct Laid { up: lists.Update, rows: Vec<ListRow>, events: Vec<ListEvent> }
 
-priv fn row_node(content: u64, key: u64) -> u64 { native.child_id(content, "row-${key}", 0) }
+priv fn row_node(content: u64, r: rows.Rows, at: u64) -> u64 { native.child_id(content, r.tag(at), 0) }
 
 /// Works out which rows to draw and where, from the sizes that the last layout gave the rows drawn so
 /// far, and asks the platform to scroll where rows moved.
@@ -257,16 +269,17 @@ priv fn lay_list<Msg>(mut v: native.View<Msg>, mut r: rows.Rows, o: ListOptions,
     if size.w <= 0.0 || size.h <= 0.0 { return out }
     let cross = if across { size.h } else { size.w }
 
-    // The row with the focus stays, wherever it is. Taking it away would take the focus.
+    // The row with the focus stays, wherever it is: taking it away would take the focus. So do the ones
+    // beside it, where Tab goes next.
     let kept: Vec<u64> = []
     if r.highlighted() is .Some(i) { kept.push(i) }
     let cells: Vec<lists.Cell> = []
     for n in 0..r.list.slots.len() {
         let .Some(i) = r.list.slots[n].ready() else { continue }
-        let .Some(key) = r.key_at(i) else { continue }
-        let node = row_node(content, key)
+        if i >= r.count() { continue }
+        let node = row_node(content, r, i)
         if v.holds_focus(node) {
-            kept.push(i)
+            kept.append_copy(r.list.focus_rows(i))
             r.entered(i)
         }
         if size_of_row(mut v, r, i, node, o, cross) is .Some(s) { cells.push(lists.Cell { slot: n, size: s }) }
@@ -282,14 +295,14 @@ priv fn lay_list<Msg>(mut v: native.View<Msg>, mut r: rows.Rows, o: ListOptions,
     out.up = r.lay(given, across && env.rtl, mut scrolls, mut news)
     for s in scrolls { v.ask(.ScrollTo { id: port, to: if across { layout.Point { x: s.to } } else { layout.Point { y: s.to } }, smooth: s.smooth }) }
     if out.up.again { v.animate() }
-    if news.near_start { out.events.push(.MoreAtStart) }
+    if news.near_start && o.more_at_start.is_some() { out.events.push(.MoreAtStart) }
     if news.near_end { out.events.push(.MoreAtEnd) }
     if o.in_view.is_some() && news.viewable is .Some(view) { r.saw(view, o.in_view_for.max(0.0).to_u64(), now) }
     if r.take_view(now) is .Some(view) { out.events.push(.InView(view)) }
     if r.view_due() is .Some(t) { v.wake(t.to_f64()) }
     if o.soon { for s in news.to_load { out.events.push(.Soon(s)) } }
 
-    if o.scrolled && r.take_offset() is .Some(y) { out.events.push(.Scrolled(y)) }
+    if o.scrolled && r.take_place() is .Some(p) { out.events.push(.Scrolled(p)) }
 
     let placed: Map<u64, layout.Rect> = Map.new()
     for cell in out.up.cells { placed.insert(cell.index, cell.rect) }
@@ -301,7 +314,7 @@ priv fn lay_list<Msg>(mut v: native.View<Msg>, mut r: rows.Rows, o: ListOptions,
         let column = r.list.column(cross, i % r.list.options.columns, .None)
         if across { rect.y = column.at; rect.h = column.len } else { rect.x = column.at; rect.w = column.len }
         // A new row is measured by the coming layout, and then this runs again.
-        if size_of_row(mut v, r, i, row_node(content, key), o, cross).is_none() { v.animate() }
+        if size_of_row(mut v, r, i, row_node(content, r, i), o, cross).is_none() { v.animate() }
         let shift = 0.0
         for t in out.up.sticky { if t.index == i { shift = lists.sticky_shift(r.list.offset, t.start, t.end) } }
         // On whole pixels, or the size of a row would depend on where it is.
@@ -326,6 +339,19 @@ priv fn size_of_row<Msg>(mut v: native.View<Msg>, r: rows.Rows, at: u64, node: u
     v.size_of(node)
 }
 
+/// A line at the end of a row, on the side of the next one.
+priv fn between(move s: style.Style, across: bool, rtl: bool, c: style.Color) -> style.Style {
+    if !across { return (move s).underline(1.0, c) }
+    if rtl {
+        s.box.border.left = .Px(1.0)
+        s.look.border_left = c
+    } else {
+        s.box.border.right = .Px(1.0)
+        s.look.border_right = c
+    }
+    move s
+}
+
 /// Puts a box at its place in the content, from the side the text starts on.
 priv fn put(move s: style.Style, rect: layout.Rect, env: native.Env) -> style.Style {
     let t = (move s).absolute().top(rect.y)
@@ -333,12 +359,12 @@ priv fn put(move s: style.Style, rect: layout.Rect, env: native.Env) -> style.St
 }
 
 /// What is around the rows: a header, a footer, or what shows without rows.
-priv fn open_part<Msg>(mut v: native.View<Msg>, key: str, rect: Option<layout.Rect>, o: ListOptions, env: native.Env) {
+priv fn open_part<Msg>(mut v: native.View<Msg>, key: str, rect: Option<layout.Rect>, r: rows.Rows, env: native.Env) {
     let at = rect ?? layout.Rect {}
     let s = put(style.new(), at, env)
-    let p = o.padding
+    let p = r.list.options.content.padding
     // As wide as the rows are together. Its length is its own.
-    if o.horizontal {
+    if r.list.options.horizontal {
         s = (move s).top(p.top)
         s.box.inset.bottom = .Px(p.bottom)
     } else {
@@ -351,7 +377,7 @@ priv fn open_part<Msg>(mut v: native.View<Msg>, key: str, rect: Option<layout.Re
 priv fn open_row<Msg>(mut v: native.View<Msg>, r: rows.Rows, s: ListRow, o: ListOptions, name: str, ringed: bool, ground: style.Color) -> u64 {
     let env = v.env()
     let c = v.colors()
-    let key = "row-${s.key}"
+    let key = r.tag(s.at)
     let head = r.is_header(s.at)
     let picks = (o.choosing != .None || o.opens) && !head
     let live = picks && o.enabled && r.is_enabled(s.at)
@@ -361,15 +387,18 @@ priv fn open_row<Msg>(mut v: native.View<Msg>, r: rows.Rows, s: ListRow, o: List
         style.new().row().items(.Center).gap(8.0).pad_x(8.0).pad_y(6.0).font_size(12.0).weight(500).color(c.muted_foreground).bg(ground).with(o.header_style.clone())
     } else if picks {
         let l = list_row(chosen, r.is_enabled(s.at), env.touch, c)
-        if env.touch { l = (move l).pad_y(13.0).min_h(44.0) }
+        // A row of a given height has its text in the middle of that.
+        if o.row_size.is_some() && !o.horizontal { l = (move l).pad_y(0.0) } else if env.touch { l = (move l).pad_y(13.0).min_h(44.0) }
         if at.hovered && live && !chosen && !env.touch { l = (move l).bg(c.accent.opacity(0.5)) }
         if ringed { l = (move l).outline(2.0, -2.0, c.ring) }
         (move l).with(o.row_style.clone())
     } else {
         style.new().with(o.row_style.clone())
     }
-    if o.lines && !o.horizontal && s.at + 1 < r.count() {
-        look = (move look).underline(1.0, c.border)
+    // It belongs to the row above it, or before it.
+    let last = if o.inverted { s.at == 0 } else { s.at + 1 == r.count() }
+    if o.lines && r.list.options.columns == 1 && !last {
+        look = between(move look, o.horizontal, env.rtl, c.border)
         look.look.radius = style.Corners {}
     }
     look = put(move look, s.rect, env)

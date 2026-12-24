@@ -52,7 +52,7 @@ round, `cx.post(name, bytes)` and `web.post` reach `onMessage`.
 
 The oldest are Safari 16.4, Chrome and Edge 111, and Firefox 113. An older one says on the page that it is too old.
 
-`checks/check.sh` drives an app in Chromium with real clicks and keys and compares every place on the page with the
+`web/checks/check.sh` drives an app in Chromium with real clicks and keys and compares every place on the page with the
 core's; `BROWSER=firefox` and `BROWSER=webkit` do the same in Playwright's builds of those. In them input methods,
 swipes and notches are left out, as only Chromium lets a script do them. The checks were also run once, with an older
 Playwright, in builds of Chromium 111, Firefox 113 and WebKit 16.4. Never run so far: Safari itself, keyboards on

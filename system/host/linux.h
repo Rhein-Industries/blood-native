@@ -27,7 +27,10 @@ void out_text(Out *o, const char *text);
 void tell(Out *o);
 
 void done(const char *tag);
-G_GNUC_PRINTF(2, 3) void failed(const char *tag, const char *format, ...);
+/* `reason` is a BN_NO_*. */
+G_GNUC_PRINTF(3, 4) void failed(const char *tag, uint8_t reason, const char *format, ...);
+/* The BN_NO_* that `error` stands for. */
+uint8_t why_error(const GError *error);
 /* Fails with the message of `error`, which it frees, without the parts for programs. */
 void failed_with(const char *tag, GError *error);
 
@@ -37,6 +40,10 @@ extern char *app_id, *app_name;
 GtkWindow *app_window(void);
 /* Brings the window to the front. */
 void present(void);
+/* The window's X11 surface, or NULL on Wayland or without a window. */
+GdkSurface *x11_surface(void);
+/* How many pixels of X11 a point has, or 0 on Wayland. */
+double x11_scale(void);
 /* Keeps the token that came with a press outside the window. On Wayland it allows the next `present`. */
 void keep_token(const char *token);
 /* Lets the desktop work until `is_busy` says no, for a second at most. For the end of the app. */
@@ -60,6 +67,18 @@ char *keys_label(uint8_t mods, const char *key);
 char *plain_label(const char *text);
 const char *key_name(const char *key);
 
+/* The portal's answer to a request: 0 for yes, 1 if the person said no, else 2, and `results`, an a{sv}. If
+ * the call itself failed there is `error`, for `then` to free. */
+typedef void (*PortalAnswer)(uint32_t code, GVariant *results, GError *error, gpointer data);
+/* Calls a method of the portal that answers through a request. `args` starts the arguments, and the
+ * options come last. Takes `args`, if they are floating, and `data`. */
+void portal_call(GDBusConnection *bus, const char *interface, const char *method, GVariant *args, PortalAnswer then, gpointer data);
+
+void window_ask(uint8_t kind, const char *tag, In *in);
+void window_stop(void);
+void media_ask(const char *tag, In *in);
+void media_stop(void);
+void color_ask(const char *tag);
 void files_ask(uint8_t kind, const char *tag, In *in);
 void alert_ask(const char *tag, In *in);
 void recent_ask(const char *tag, In *in);

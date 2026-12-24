@@ -43,10 +43,14 @@ mobile/ios/app.sh mobile/ios/example mobile/ios/example/Info.plist org.example.s
 3. Copy `example/project.yml` and `example/Info.plist`. Change the names, `BLOOD_PACKAGE`, and the
    paths to this folder.
 
+`mobile.step` copies the state before each event, so that an app that fails can go on: see below. For a
+state so large that this takes long, write `mobile.start<State, Msg>(…, recovers: false)`.
+
 Objective-C or Swift of your own talks to the app with *posts*. `bn_post("radio", 5, bytes, size)`
 from any thread reaches `v.post("radio")` in `draw`. The other way, `cx.post("radio", bytes)` goes to
 the `native.Outside` that you provide around `mobile.step_in`, which takes the place of `mobile.step`
-in the example.
+in the example. Blood code on another thread sends a message with `mobile.tell`. There is no `run_working`
+yet as on the desktop: long work has to run in threads of your own, or in short steps.
 
 To show the app inside another one, leave `uikit_main.m` out and present `BNController`
 (`uikit_controller.h`) where you want it. There is one app in a library, so show one at a time.
@@ -61,14 +65,22 @@ To show the app inside another one, leave `uikit_main.m` out and present `BNCont
 - **Give back your state** in `save`. iOS ends apps that nobody looks at. When the user returns, `start`
   gets the text that `save` returned last. An app that was thrown out of the list of apps starts fresh.
 - **Expect a new size at any time**, when the phone turns or the iPad window changes.
+- **Say what back does.** A swipe from the edge at which texts begin goes to `v.on_back`, or closes the
+  overlay that is open. `v.back_at` follows the finger. VoiceOver's gesture for back does the same.
+- **Let texts grow.** They follow the size that the user chose for reading (`env().text_scale`). A row of
+  a fixed height does not; `v.use_text_scale` sets a limit where there is no room.
+- **Ask with commands and declarations for the rest**: `v.status_bar`, `v.orientations` (only ways that
+  `Info.plist` allows), `cx.appearance`, `cx.haptic`, `cx.announce`, `cx.app_settings`.
 
 A long press comes as `Context`, as the right mouse button does. In a node with `WANTS_TEXT` that does
 not ask for it, one opens the system's edit menu: what is pasted comes as `Paste`, and Cut, Copy and
 Select All come as the keys Command+X, C and A. A finger that moves in a scrolling
 node scrolls it, unless it started on a node with `WANTS_POINTER`.
 
-If the app fails (a trap in Blood), the host raises `BNAppFailed` with the reason, and iOS writes a
-crash report. An app that quits stays on screen, because iOS has no way to end it. It starts anew when
+If the app fails (a trap in Blood), it goes on as it was before the event, with a new view, and hears of it
+in `v.on_failure`. The reason goes to the log. After four times in a row without anything that went well,
+or with `recovers: false`, the host raises `BNAppFailed` with the reason, and iOS writes a crash report.
+An app that quits stays on screen, because iOS has no way to end it. It starts anew when
 the user comes back to it.
 
 ## Files
@@ -76,13 +88,14 @@ the user comes back to it.
 | File | |
 |---|---|
 | `uikit_main.m` | `main`, the app and scene delegates, and the state that iOS keeps |
-| `uikit_controller.m` | the notch, the keyboard, dark mode, text size, language |
+| `uikit_controller.m` | the notch, the keyboard, dark mode, language, the status bar, turning |
+| `uikit_system.m` | the user's settings, the network and the clock as the app hears of them, taps for the hand |
 | `uikit.m` | the queue of events, the clock, and the changes from the app |
 | `uikit_view.m`, `uikit_scroll.m` | the view of a node, easing, scrolling |
 | `uikit_field.m`, `uikit_control.m` | text fields, buttons, switches, sliders, progress |
-| `uikit_touch.m`, `uikit_keys.m` | fingers, mice, trackpads, keyboards, focus |
+| `uikit_touch.m`, `uikit_keys.m` | fingers, going back, mice, trackpads, keyboards, focus |
 | `uikit_access.m` | VoiceOver |
-| `uikit_look.m`, `uikit_text.m`, `uikit_canvas.m` | borders, text and drawing: `desktop/host/appkit_*.m` compiled for UIKit, with the names in `uikit_names.h` |
+| `uikit_look.m`, `uikit_text.m`, `uikit_canvas.m` | borders, text and drawing: `desktop/host/appkit_*.m` compiled for UIKit, with the names in `uikit_names.h` and the declarations in `desktop/host/appkit_shared.h` |
 | `uikit_post.m` | posts: `desktop/host/post.c` |
 | `library.sh`, `app.sh` | build the library, and an app without Xcode's projects |
 

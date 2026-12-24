@@ -33,13 +33,14 @@ priv const READS: str = "blood.host.reads"
 /// What a handle stands for: the box with the app, and the one with what it takes to bring it back.
 @derive(Copy) priv struct Held { app: u64, safe: u64 }
 
-/// What the app has said of the view itself.
-@derive(Copy) priv struct Wishes { behind: Option<bool> = .None, way: style.Reading = .Auto }
+/// What the app has asked for once, and what every new view has to hear.
+priv struct Asked { behind: Option<bool> = .None, way: style.Reading = .Auto, appearance: Option<native.Appearance> = .None, title: Option<str> = .None }
 
-priv struct Shown<S, Msg> { session: native.Session<S, Msg>, wishes: Wishes = Wishes {}, recovers: bool = true }
+/// The app, and what it asked for.
+priv struct Shown<S, Msg> { session: native.Session<S, Msg>, asked: Asked = Asked {}, recovers: bool = true }
 
 /// The app as it was before the event at work.
-priv struct Safe<S, Msg> { backup: native.Backup<S, Msg>, wishes: Wishes }
+priv struct Safe<S, Msg> { backup: native.Backup<S, Msg>, asked: Asked }
 
 /// Tells Java where the functions of `blood.host.NativeProgram` are. Java calls `JNI_OnLoad` with its
 /// `JavaVM *` when it loads the library, and refuses the library if this returns less than zero.
@@ -62,7 +63,7 @@ pub fn load(vm: u64) -> i32 needs { Host } { Host.load(vm) }
 pub fn start<S: Storable, Msg: Storable>(move state: S, o: StartOptions = StartOptions {}) -> u64 {
     let behind: Option<bool> = if o.behind_bars { .Some(true) } else { .None }
     let session = native.Session.new<S, Msg>(move state, native.Env {})
-    let app = std.hot.box_new<Shown<S, Msg>>(Shown { session: move session, wishes: Wishes { behind, way: o.reading }, recovers: o.recovers })
+    let app = std.hot.box_new<Shown<S, Msg>>(Shown { session: move session, asked: Asked { behind, way: o.reading }, recovers: o.recovers })
     std.hot.box_new<Held>(Held { app, safe: std.hot.box_new<Option<Safe<S, Msg>>>(.None) })
 }
 
@@ -113,14 +114,14 @@ pub fn step<S: Storable + std.Clone, Msg: Storable + std.Clone>(
     let a = std.hot.box_take<Shown<S, Msg>>(h.app)
     if (kind == ENV || kind == LOCALE) && std.bytes.load_u64_le(event, NODE_AT) == NEW_VIEWS {
         forget_views(mut a.session.scene)
+        a.session.scene.tell_anew()
         // A frame that the view before was asked for does not come.
         a.session.framed = false
-        if a.wishes.behind is .Some(behind) { Host.behind_bars(if behind { 1 } else { 0 }) }
-        if a.wishes.way != .Auto { Host.reads(way_number(a.wishes.way).to_u32()) }
+        ask_again(a.asked)
     }
     if a.recovers {
         let _ = std.hot.box_take<Option<Safe<S, Msg>>>(h.safe)
-        std.hot.box_put<Option<Safe<S, Msg>>>(h.safe, .Some(Safe { backup: a.session.backup(), wishes: a.wishes }))
+        std.hot.box_put<Option<Safe<S, Msg>>>(h.safe, .Some(Safe { backup: a.session.backup(), asked: a.asked.clone() }))
     }
     let wait = provide { Sizes } { work(mut a, if kind == FAILED { event[0..0] } else { event }, now, draw, on) }
     std.hot.box_put(h.app, move a)
@@ -134,12 +135,23 @@ priv const MOST_FAILURES: u32 = 3
 /// there is still hope for it.
 priv fn come_back<S: Storable + std.Clone, Msg: Storable + std.Clone>(h: Held, why: str) -> bool {
     let safe = std.hot.with_box_mut<Option<Safe<S, Msg>>, Option<Safe<S, Msg>>>(h.safe) { mut s => std.mem.replace(mut s, .None) }
-    let .Some(Safe { backup, wishes }) = move safe else { return false }
-    if backup.failures >= MOST_FAILURES { return false }
+    let .Some(Safe { backup, asked }) = move safe else { return false }
+    let hope = backup.failures < MOST_FAILURES
     // It went with the event, unless the trap came later.
     let _ = std.hot.try_box_take<Shown<S, Msg>>(h.app)
-    std.hot.box_put(h.app, Shown<S, Msg> { session: backup.restore(why), wishes })
-    true
+    // Without hope, too: whoever calls `tend` or `save` after this finds the state.
+    std.hot.box_put(h.app, Shown<S, Msg> { session: backup.restore(why), asked: move asked })
+    hope
+}
+
+/// Tells a new view what the app asked for while it had the one before.
+priv fn ask_again(a: Asked) needs { Host } {
+    if a.behind is .Some(behind) { Host.behind_bars(if behind { 1 } else { 0 }) }
+    if a.way != .Auto { Host.reads(way_number(a.way).to_u32()) }
+    let commands: Vec<native.Command> = []
+    if a.appearance is .Some(x) { commands.push(.Appearance(x)) }
+    if a.title is .Some(t) { commands.push(.Title(t.clone())) }
+    show([], native.Update { commands: move commands })
 }
 
 priv fn work<S, Msg: Storable>(
@@ -168,17 +180,22 @@ priv fn read(event: [u8]) -> native.Signal {
 priv fn carry_out<S, Msg>(mut app: Shown<S, Msg>, u: native.Update) needs { Host } {
     show(app.session.scene.nodes, u)
     for c in u.commands {
-        if c is .Post(p) {
-            let first: u8 = if p.bytes.is_empty() { 0 } else { p.bytes[0] }
-            if p.of == BARS {
-                app.wishes.behind = .Some(first == 1)
-                Host.behind_bars(if first == 1 { 1 } else { 0 })
-            } else if p.of == READS {
-                app.wishes.way = way_of(first)
-                Host.reads(first.to_u32())
-            } else {
-                Host.post(p.of, p.bytes.view_of())
+        match c {
+            .Post(p) => {
+                let first: u8 = if p.bytes.is_empty() { 0 } else { p.bytes[0] }
+                if p.of == BARS {
+                    app.asked.behind = .Some(first == 1)
+                    Host.behind_bars(if first == 1 { 1 } else { 0 })
+                } else if p.of == READS {
+                    app.asked.way = way_of(first)
+                    Host.reads(first.to_u32())
+                } else {
+                    Host.post(p.of, p.bytes.view_of())
+                }
             }
+            .Appearance(x) => app.asked.appearance = .Some(x)
+            .Title(t) => app.asked.title = .Some(t.clone())
+            _ => ()
         }
     }
 }

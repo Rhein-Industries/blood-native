@@ -94,6 +94,7 @@ void bn_focus_moved(void) {
     if (old && old->born != focused_born) old = NULL;
     type_into(v && v->wants & BN_WANTS_TEXT ? v : NULL);
     if (v == old) return;
+    bn_reader_leaves();
     focused = v ? v->id : 0;
     focused_born = v ? v->born : 0;
     if (space_on && old && old->id == space_on) set_active(old, FALSE);
@@ -642,7 +643,8 @@ void bn_view_wants(BnView *v, uint32_t wants) {
     if (edge) bn_view_cursor(v, NULL);
     /* The core forgets these as well, so nobody waits for their end. */
     if (!(told & BN_WANTS_HOVER)) v->hovered = FALSE;
-    if (!(told & BN_WANTS_ACTIVE)) v->active = FALSE;
+    /* A press needs it too, and may be under way: the focus that comes with it often changes what is wanted. */
+    if (!(told & (BN_WANTS_ACTIVE | BN_WANTS_PRESS))) v->active = FALSE;
     if (!(told & BN_WANTS_DROP)) v->over = FALSE;
     /* GTK would pass the focus on by itself. What is inside loses it only when all of this is off. */
     if (off || (gtk_widget_is_focus(GTK_WIDGET(v)) && !(wants & BN_FOCUSABLE))) bn_drop_focus(GTK_WIDGET(v));

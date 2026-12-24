@@ -32,6 +32,13 @@ final class Stage {
     /** An activity that takes its library from a file of this machine. */
     public static final class Host extends AppActivity {
         static Program next;
+        /** The system does not do what it is asked for. */
+        static boolean refuses;
+
+        @Override public void setTitle(CharSequence title) {
+            if (refuses) throw new IllegalStateException("not now");
+            super.setTitle(title);
+        }
 
         @Override protected Program start(byte[] saved) {
             Program p = next;

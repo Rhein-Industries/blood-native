@@ -25,6 +25,8 @@ import android.widget.TextView;
 public class AppActivity extends Activity {
     private static final String STATE = "blood.host.state", MARKS = "blood.host.marks";
 
+    private static final int MOST = 500_000;
+
     private AppView view;
     /** What the app last gave to be started with, and nothing if it could not even start with that. */
     private byte[] last;
@@ -161,6 +163,11 @@ public class AppActivity extends Activity {
                 Log.e("blood", "the app cannot save its state: " + e.getMessage(), e);
             }
             out.putBundle(MARKS, view.saveMarks());
+        }
+        // Android ends an app that hands over more than about a megabyte.
+        if (last != null && last.length > MOST) {
+            Log.e("blood", "the app wants to keep " + last.length + " bytes, and Android keeps no more than " + MOST + " for it: nothing is kept");
+            last = null;
         }
         out.putByteArray(STATE, last);
     }

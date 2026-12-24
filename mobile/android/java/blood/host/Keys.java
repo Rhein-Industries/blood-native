@@ -59,7 +59,7 @@ final class Keys {
         return null;
     }
 
-    private static String latin(int code) {
+    static String latin(int code) {
         if (code >= KeyEvent.KEYCODE_A && code <= KeyEvent.KEYCODE_Z) return String.valueOf((char) ('a' + code - KeyEvent.KEYCODE_A));
         if (code >= KeyEvent.KEYCODE_0 && code <= KeyEvent.KEYCODE_9) return String.valueOf((char) ('0' + code - KeyEvent.KEYCODE_0));
         return null;

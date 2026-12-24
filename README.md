@@ -58,6 +58,7 @@ blood run counter.main   # the smallest app
 blood run tasks.main     # a task list
 blood run gallery.main   # every component
 blood run foldersizes.main -- /usr   # work in the background
+blood run webreader.main   # loads an address
 ```
 
 [Installation](docs/installation.md) has the details, and [Your first app](docs/first-app.md) takes you from an empty folder

@@ -108,8 +108,8 @@ def parts_of(page):
 
 def names_in(text, known):
     """The packages whose names stand before a dot in Blood code."""
-    text = re.sub(r"//.*", "", text)
-    text = re.sub(r'"(?:[^"\\]|\\.)*"', lambda m: " ".join(re.findall(r"\$\{([^}]*)\}", m.group(0))), text)
+    # Strings and comments in one go: an address in a string has `//` in it.
+    text = re.sub(r'"(?:[^"\\]|\\.)*"|//.*', lambda m: " ".join(re.findall(r"\$\{([^}]*)\}", m.group(0))) if m.group(0)[0] == '"' else "", text)
     return {n for n in re.findall(r"(?<![\w.])([a-z_]\w*)\.", text) if n in known}
 
 
@@ -167,7 +167,7 @@ def sample_package(page, known):
         if code:
             for missing in sorted(used - deps.keys()): problem(page, line, f"the samples use `{missing}`, which this manifest lacks")
     if not out: return None
-    deps = ", ".join(f'Dep {{ name: "{n}"{", allow_ffi: true" if n == "desktop" else ""} }}' for n in sorted(used))
+    deps = ", ".join(f'Dep {{ name: "{n}"{", allow_ffi: true" if n in ("desktop", "net") else ""} }}' for n in sorted(used))
     entry = f'    entry: "{main}.main"\n' if main else ""
     note = f"// Written by scripts/docs.py from {at}. Change that page and run the script again.\n"
     manifest = f'{note}/// The samples of {at}, for the compiler.\nPackage {{\n    name: "{package}"\n{entry}    deps: [{deps}]\n}}\n'

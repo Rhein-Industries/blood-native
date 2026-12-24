@@ -34,8 +34,7 @@ pub fn Session.handle<S, Msg: Storable>(
     let u = Update {}
     a.scene.mem.look_around(now)
     let ripe = a.ready && a.scene.mem.ripen()
-    let ended = a.ready && a.scene.mem.end_transitions(now)
-    if ended || !(signal is .Frame) { a.scene.unsettled = 0 }
+    if !(signal is .Frame) { a.scene.unsettled = 0 }
     match move signal {
         .Input(event) => if a.ready {
             let waits = event.input is .Key(k) && k.waits
@@ -60,9 +59,8 @@ pub fn Session.handle<S, Msg: Storable>(
             if a.ready && different { u = a.scene.tick(mut a.state, draw, on, mut a.later) }
         }
         .Locale(tag) => {
-            a.scene.mem.locale = move tag
-            a.scene.mem.around.changes += 1
-            if a.ready { u = a.scene.tick(mut a.state, draw, on, mut a.later) }
+            let different = a.scene.mem.tell_locale(move tag)
+            if a.ready && different { u = a.scene.tick(mut a.state, draw, on, mut a.later) }
         }
         .Frame => {
             a.framed = false
@@ -84,14 +82,14 @@ pub fn Session.handle<S, Msg: Storable>(
         // `on` hears it at once, and `catch_up` draws once for many of them.
         .Post(post) => if post.of == LETTER {
             let msgs = post.open<Msg>()
-            if a.ready { u.commands = a.hear(move msgs, now, on) } else { for msg in move msgs { a.later.push(Later { at: now, msg: move msg }) } }
+            if a.ready { u.commands = a.hear(move msgs, now, draw, on) } else { for msg in move msgs { a.later.push(Later { at: now, msg: move msg }) } }
         } else if a.ready {
             u = a.scene.send(Event { id: ROOT, input: .Post(move post) }, mut a.state, draw, on, mut a.later)
         }
         .Idle => if a.ready {
             if a.scene.keys_wait() is .Some(t) && t <= now {
                 u = a.scene.expire_keys(mut a.state, draw, on, mut a.later)
-            } else if ended || ripe || (a.scene.mem.wake_at is .Some(t) && t <= now) {
+            } else if ripe || (a.scene.mem.wake_at is .Some(t) && t <= now) {
                 u = a.scene.tick(mut a.state, draw, on, mut a.later)
             }
         }
@@ -102,6 +100,7 @@ pub fn Session.handle<S, Msg: Storable>(
             let more = a.scene.deliver([], mut a.state, draw, on, mut a.later)
             u.ops = std.mem.take(mut more.ops)
             u.commands.append_move(std.mem.take(mut more.commands))
+            if more.quit { u.quit = true }
         } else { a.scene.mem.wants_frame = true }
     }
     a.scene.add_asked(mut u)
@@ -113,12 +112,15 @@ pub fn Session.handle<S, Msg: Storable>(
 /// Lets `on` hear `msgs` without drawing. Returns the posts it sends because of them: if it cancels
 /// something, what comes from outside after that must not be under way any more. All else that it asks
 /// for waits for `catch_up`, since it may be about something that is not drawn yet.
-priv fn Session.hear<S, Msg: Storable>(mut a: Session<S, Msg>, move msgs: Vec<Msg>, now: f64, on: (mut S, move Msg, mut Cx<Msg>) -> ()) -> Vec<Command> {
+priv fn Session.hear<S, Msg: Storable>(
+    mut a: Session<S, Msg>, move msgs: Vec<Msg>, now: f64, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
+) -> Vec<Command> {
     // What was due before the first letter comes first. What `on` asked for since then, such as the next slice
     // of long work, waits until the window has shown this one.
-    let all = if a.heard.is_none() { due(mut a.later, now) } else { [] }
+    let before: Option<Vec<Msg>> = if a.heard.is_none() { a.overdue(now, draw) } else { .None }
+    if before.is_none() && msgs.is_empty() { return [] }
+    let all = move before ?? []
     all.append_move(move msgs)
-    if all.is_empty() { return [] }
     let cx = match move std.mem.replace(mut a.heard, .None) { .Some(cx) => move cx, .None => Cx.new<Msg>(a.scene.mem.env, a.scene.mem.regional()) }
     cx.env = a.scene.mem.env
     for msg in move all { on(mut a.state, move msg, mut cx) }
@@ -135,8 +137,23 @@ priv fn Session.hear<S, Msg: Storable>(mut a: Session<S, Msg>, move msgs: Vec<Ms
     posts
 }
 
-/// Works off the messages due at `now`, if any, and whatever the app has to hear before it ends. Call it
-/// after carrying out what `handle` returned, and stop when it says `quit`, too.
+/// What was due by `now` while the window still shows the state: the ends of transitions, calls to components
+/// that have come since, and messages. `.None` if nothing was.
+priv fn Session.overdue<S, Msg: Storable>(mut a: Session<S, Msg>, now: f64, draw: (S, mut View<Msg>) -> ()) -> Option<Vec<Msg>> {
+    let ripe = due(mut a.later, now)
+    let ended = a.scene.mem.end_transitions(now)
+    let calls = a.scene.take_early()
+    if !ended && !calls { return if ripe.is_empty() { .None } else { .Some(move ripe) } }
+    a.scene.unsettled = 0
+    // What is over was so before the app begins anything new.
+    let sent: Vec<Msg> = []
+    let _ = a.scene.pass_on(a.state, draw, mut sent)
+    sent.append_move(move ripe)
+    .Some(move sent)
+}
+
+/// Works off the messages and the ends of transitions due at `now`, if any, and whatever the app has to hear
+/// before it ends. Call it after carrying out what `handle` returned, and stop when it says `quit`, too.
 pub fn Session.catch_up<S, Msg: Storable>(
     mut a: Session<S, Msg>, now: f64, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (),
 ) -> Update needs { Gauge } {
@@ -147,13 +164,15 @@ pub fn Session.catch_up<S, Msg: Storable>(
         return a.go_on(next, now, draw, on)
     }
     let u = Update {}
-    let ripe = due(mut a.later, now)
     let heard = std.mem.replace(mut a.heard, .None)
-    if !ripe.is_empty() || heard.is_some() {
+    // What `on` heard since the last drawing may begin a transition anew, or bring the component that is called: that
+    // has to be drawn first.
+    let ripe: Option<Vec<Msg>> = if heard.is_none() { a.overdue(now, draw) } else { .Some(due(mut a.later, now)) }
+    if move ripe is .Some(sent) {
         a.scene.unsettled = 0
         let cx = match move heard { .Some(cx) => move cx, .None => Cx.new<Msg>(a.scene.mem.env, a.scene.mem.regional()) }
         cx.env = a.scene.mem.env
-        u = a.scene.deliver_with(move cx, move ripe, mut a.state, draw, on, mut a.later)
+        u = a.scene.deliver_with(move cx, move sent, mut a.state, draw, on, mut a.later)
         a.scene.add_asked(mut u)
     }
     if a.end.until is .Some(t) && t <= now { u.quit = true }
@@ -161,13 +180,16 @@ pub fn Session.catch_up<S, Msg: Storable>(
     u
 }
 
+/// The longest wait that a host is asked for, a day: some count in numbers that hold little more.
+priv const LONGEST_WAIT: f64 = 86400000.0
+
 /// How long to wait for events before something else is due, in milliseconds. Negative: for ever.
 pub fn Session.patience<S, Msg>(a: Session<S, Msg>, now: f64) -> f64 {
     if !a.ready { return -1.0 }
-    if a.heard.is_some() { return 0.0 }
+    if a.heard.is_some() || !a.scene.mem.early.is_empty() { return 0.0 }
     let until = sooner(sooner(a.scene.mem.wake_at, a.scene.keys_wait()), sooner(a.scene.mem.next_ending(), sooner(a.scene.mem.touch_due(), a.end.due(now))))
     for l in a.later { if l.is_timed() { until = sooner(until, .Some(l.at)) } }
-    match until { .Some(t) => if t > now { t - now } else { 0.0 }, .None => -1.0 }
+    match until { .Some(t) if t < std.f64.INFINITY => std.num.clamp(t - now, 0.0, LONGEST_WAIT), _ => -1.0 }
 }
 
 fn sooner(a: Option<f64>, b: Option<f64>) -> Option<f64> {

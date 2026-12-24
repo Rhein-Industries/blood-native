@@ -1,0 +1,702 @@
+// The reading of a line of HTML, XML, YAML and Markdown.
+namespace codeedit
+
+/// What a line of code starts inside of, in any language but Markdown, which
+/// has all of these in it.
+@derive(Copy, Eq)
+priv enum CodeLexer {
+    Plain,
+    /// One of those `syntax` reads.
+    Known(syntax.Lexer),
+    /// One of `GRAMMARS`.
+    Words(u64, Inside),
+    Style(StyleKind, StylePlace),
+    Markup(MarkupPlace),
+    Yaml(YamlPlace),
+}
+
+/// What a line starts inside of.
+@derive(Copy, Eq)
+priv enum LineLexer {
+    Code(CodeLexer),
+    Markdown(MarkdownPlace),
+}
+
+/// How the first line of a text starts, in the language that `hint` names: a
+/// file extension or a name, in capitals or not. None for plain text and for a
+/// language that nothing here reads.
+priv fn lexer_of(hint: str) -> Option<LineLexer> {
+    let name = hint.trim_view()
+    if has_word_in_any_case("md markdown mkd mkdown mdx", name) {
+        return .Some(.Markdown(.Start))
+    }
+    let code = code_lexer_of(name)
+    if code == .Plain { .None } else { .Some(.Code(code)) }
+}
+
+priv fn code_lexer_of(name: str) -> CodeLexer {
+    let known = syntax.start(name)
+    if !(known.language is .Plain) {
+        return .Known(known)
+    }
+    if grammar_index(name) is .Some(index) {
+        return .Words(index, .Code)
+    }
+    if has_word_in_any_case("html htm xhtml vue svelte xml svg plist xsd xsl xslt rss atom xaml", name) {
+        return .Markup(.Content)
+    }
+    if has_word_in_any_case("yaml yml", name) {
+        return .Yaml(.Lines(0))
+    }
+    if std.text.eq_ignore_ascii_case(name, "css") {
+        return .Style(.Css, StylePlace {})
+    }
+    if std.text.eq_ignore_ascii_case(name, "scss") {
+        return .Style(.Scss, StylePlace {})
+    }
+    if std.text.eq_ignore_ascii_case(name, "sass") {
+        return .Style(.Sass, StylePlace {})
+    }
+    if std.text.eq_ignore_ascii_case(name, "less") {
+        return .Style(.Less, StylePlace {})
+    }
+    .Plain
+}
+
+/// Reads the next line, without its line break, and gives its tokens.
+priv fn read_colors(mut l: LineLexer, line: str) -> Vec<TokenSpan> {
+    let out: Vec<TokenSpan> = []
+    match l {
+        .Code(code) => {
+            let next = code
+            read_code(mut next, line, mut out)
+            l = .Code(next)
+        },
+        .Markdown(place) => {
+            let next = place
+            read_markdown(mut next, line, mut out)
+            l = .Markdown(next)
+        },
+    }
+    out
+}
+
+priv fn read_code(mut code: CodeLexer, line: str, mut out: Vec<TokenSpan>) {
+    match code {
+        .Plain => {},
+        .Known(lexer) => {
+            let next = lexer
+            let spans: Vec<syntax.Span> = []
+            syntax.lex_line(mut next, line, mut spans)
+            let shell = next.language is .Shell
+            for span in spans {
+                // What a shell sets: `NAME=`.
+                let sets = shell && span.tone is .Variable && span.end < line.len() && line.byte(span.end) == '='
+                let token: Option<Token> =
+                    if sets { .Some(.Attr) } else { token_of_tone(span.tone, line[span.start..span.end]) }
+                if token is .Some(known) {
+                    add_token(mut out, span.start, span.end, known)
+                }
+            }
+            code = .Known(next)
+        },
+        .Words(index, inside) => {
+            let table: [Grammar] = GRAMMARS
+            let next = inside
+            read_words(mut next, table[index], line, mut out)
+            code = .Words(index, next)
+        },
+        .Style(kind, place) => {
+            let next = place
+            read_style(mut next, kind, line, mut out)
+            code = .Style(kind, next)
+        },
+        .Markup(place) => {
+            let next = place
+            read_markup(mut next, line, mut out)
+            code = .Markup(next)
+        },
+        .Yaml(place) => {
+            let next = place
+            read_yaml(mut next, line, mut out)
+            code = .Yaml(next)
+        },
+    }
+}
+
+/// Reads the part of `line` from `from` to before `to` in another language.
+priv fn read_part(mut code: CodeLexer, line: str, from: u64, to: u64, mut out: Vec<TokenSpan>) {
+    let part: Vec<TokenSpan> = []
+    read_code(mut code, line[from..to], mut part)
+    for one in part {
+        add_token(mut out, from + one.start, from + one.end, one.token)
+    }
+}
+
+/// What `syntax` calls `text`, as a token.
+priv fn token_of_tone(tone: syntax.Tone, text: str) -> Option<Token> {
+    match tone {
+        .Keyword | .Info => .Some(.Keyword),
+        .StringLit | .Addition => .Some(.String),
+        .Comment => .Some(.Comment),
+        .Number | .Constant => .Some(.Number),
+        .Type => .Some(.Built),
+        .Function => .Some(.Title),
+        .Property | .Parameter => .Some(.Attr),
+        // Most names are plain, but not a shell's `$$HOME`.
+        .Variable => if text.starts_with("$$") { .Some(.Attr) } else { .None },
+        .Deletion => .Some(.Deletion),
+        // One that is a word is colored, a sign is not.
+        .Operator => if text.len() > 0 && is_word_byte(text.byte(0)) { .Some(.Operator) } else { .None },
+        .Plain | .Space | .Punctuation => .None,
+    }
+}
+
+// ---- HTML and XML ----
+
+/// What the text after a tag is.
+@derive(Copy, Eq)
+priv enum Raw {
+    Markup,
+    Script,
+    Style(StyleKind),
+}
+
+/// Where a line of markup starts.
+@derive(Copy, Eq)
+priv enum MarkupPlace {
+    Content,
+    Comment,
+    /// `<![CDATA[`
+    Data,
+    /// Between a tag's name and its `>`.
+    Tag(Raw),
+    /// In the value of an attribute that this quote ends.
+    Value(Raw, u8),
+    Script(syntax.Lexer),
+    Style(StyleKind, StylePlace),
+}
+
+priv fn read_markup(mut place: MarkupPlace, line: str, mut out: Vec<TokenSpan>) {
+    let at: u64 = 0
+    loop {
+        // An empty line counts in a script, too: its lexer may want it.
+        match place {
+            .Content => { at = read_content(mut place, line, at, mut out) },
+            .Comment | .Data => {
+                let comment = place == .Comment
+                let (end, closed) = text_end(line, at, if comment { "-->" } else { "]]>" }, "")
+                add_token(mut out, at, end, if comment { .Comment } else { .String })
+                if closed {
+                    place = .Content
+                }
+                at = end
+            },
+            .Tag(raw) => { at = read_tag(mut place, raw, line, at, mut out) },
+            .Value(raw, quote) => {
+                let end = std.text.find_byte_in(line, at, line.len(), quote)
+                let closed = end < line.len()
+                let to = if closed { end + 1 } else { end }
+                add_token(mut out, at, to, .String)
+                let value: view str = line[at..end]
+                let next: Raw = if !(raw is .Style(_)) {
+                    raw
+                } else if value == "scss" {
+                    .Style(.Scss)
+                } else if value == "sass" {
+                    .Style(.Sass)
+                } else if value == "less" {
+                    .Style(.Less)
+                } else {
+                    raw
+                }
+                if closed {
+                    place = .Tag(next)
+                }
+                at = to
+            },
+            .Script(lexer) => {
+                let end = closing_tag(line, at, "</script")
+                let code: CodeLexer = .Known(lexer)
+                read_part(mut code, line, at, end, mut out)
+                place = if end < line.len() {
+                    .Content
+                } else if code is .Known(after) {
+                    .Script(after)
+                } else {
+                    .Script(lexer)
+                }
+                at = end
+            },
+            .Style(kind, sheet) => {
+                let end = closing_tag(line, at, "</style")
+                let code: CodeLexer = .Style(kind, sheet)
+                read_part(mut code, line, at, end, mut out)
+                place = if end < line.len() {
+                    .Content
+                } else if code is .Style(_, after) {
+                    .Style(kind, after)
+                } else {
+                    .Style(kind, sheet)
+                }
+                at = end
+            },
+        }
+        if at >= line.len() {
+            return
+        }
+    }
+}
+
+/// Where `tag` closes what is between `at` and it, or the line's end.
+priv fn closing_tag(line: str, at: u64, tag: str) -> u64 {
+    let from = at
+    while from + tag.len() <= line.len() {
+        if line.byte(from) == '<' && std.text.eq_ignore_ascii_case(line[from..from + tag.len()], tag) {
+            return from
+        }
+        from += 1
+    }
+    line.len()
+}
+
+/// Reads text up to a tag or the like, and that.
+priv fn read_content(mut place: MarkupPlace, line: str, from: u64, mut out: Vec<TokenSpan>) -> u64 {
+    let at = std.text.skip_bytes(line, from) { b => b != '<' && b != '&' }
+    if at >= line.len() {
+        return at
+    }
+    if line.byte(at) == '&' {
+        let end = std.text.skip_bytes(line, at + 1) { b => is_word_byte(b) || b == '#' }
+        if end > at + 1 && end < line.len() && line.byte(end) == ';' {
+            add_token(mut out, at, end + 1, .Number)
+            return end + 1
+        }
+        return at + 1
+    }
+    if starts_at(line, at, "<!--") {
+        add_token(mut out, at, at + 4, .Comment)
+        place = .Comment
+        return at + 4
+    }
+    if starts_at(line, at, "<![CDATA[") {
+        add_token(mut out, at, at + 9, .String)
+        place = .Data
+        return at + 9
+    }
+    let name = at + 1
+    let closes = name < line.len() && line.byte(name) == '/'
+    if name < line.len() && (closes || line.byte(name) == '!' || line.byte(name) == '?') {
+        name += 1
+    }
+    let end = std.text.skip_bytes(line, name) { b => is_word_byte(b) || b == '-' || b == ':' || b == '.' }
+    if end == name {
+        return name
+    }
+    add_token(mut out, name, end, .Built)
+    let word: view str = line[name..end]
+    place = .Tag(if closes {
+        .Markup
+    } else if std.text.eq_ignore_ascii_case(word, "script") {
+        .Script
+    } else if std.text.eq_ignore_ascii_case(word, "style") {
+        .Style(.Css)
+    } else {
+        .Markup
+    })
+    end
+}
+
+/// Reads one thing in a tag.
+priv fn read_tag(mut place: MarkupPlace, raw: Raw, line: str, at: u64, mut out: Vec<TokenSpan>) -> u64 {
+    if at >= line.len() {
+        return at
+    }
+    let b = line.byte(at)
+    if b == '>' {
+        let empty = at > 0 && line.byte(at - 1) == '/'
+        place = if empty || raw == .Markup {
+            .Content
+        } else if raw is .Style(kind) {
+            .Style(kind, StylePlace {})
+        } else {
+            .Script(syntax.start("ts"))
+        }
+        return at + 1
+    }
+    if b == '"' || b == '\'' {
+        add_token(mut out, at, at + 1, .String)
+        place = .Value(raw, b)
+        return at + 1
+    }
+    if !is_attribute_byte(b) {
+        return at + 1
+    }
+    let end = std.text.skip_bytes(line, at) { c => is_attribute_byte(c) }
+    // Right after a `=` it is a value without quotes.
+    let before = std.text.rskip_bytes(line, at) { c => c == ' ' || c == '\t' }
+    add_token(mut out, at, end, if before > 0 && line.byte(before - 1) == '=' { .String } else { .Attr })
+    end
+}
+
+priv fn is_attribute_byte(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | '>' | '=' | '/' | '"' | '\'' | '{' | '}' | '?' => false,
+        _ => true,
+    }
+}
+
+// ---- YAML ----
+
+/// Where a line of YAML starts.
+@derive(Copy, Eq)
+priv enum YamlPlace {
+    /// On its own, so many brackets deep.
+    Lines(u64),
+    /// In a text of the lines that are indented by more than this, or by any
+    /// blank if that is None.
+    Block(Option<u64>),
+    /// In a string that this quote ends, so many brackets deep.
+    Text(u8, u64),
+}
+
+priv fn read_yaml(mut place: YamlPlace, line: str, mut out: Vec<TokenSpan>) {
+    let at: u64 = 0
+    let flow: u64 = 0
+    let start = std.text.skip_bytes(line, 0) { b => b == ' ' }
+    match place {
+        .Lines(depth) => { flow = depth },
+        .Block(indent) => {
+            let inside = if indent is .Some(least) { start > least } else { start > 0 }
+            if inside || start == line.len() {
+                add_token(mut out, start, line.len(), .String)
+                return
+            }
+        },
+        .Text(quote, depth) => {
+            flow = depth
+            let (end, closed) = yaml_text_end(line, 0, quote)
+            add_token(mut out, 0, end, .String)
+            if !closed {
+                return
+            }
+            at = end
+        },
+    }
+    place = .Lines(flow)
+    if at == 0 && (starts_at(line, 0, "---") || starts_at(line, 0, "%")) {
+        at = if line.byte(0) == '%' { line.len() } else { 3 }
+    }
+    // The column of what a text of several lines would belong to; None: of
+    // nothing, at the left edge.
+    let parent: Option<u64> = .None
+    while at < line.len() {
+        let b = line.byte(at)
+        let next: u8 = if at + 1 < line.len() { line.byte(at + 1) } else { ' ' }
+        let spaced = next == ' ' || next == '\t'
+        if b == ' ' || b == '\t' || b == ',' {
+            at += 1
+        } else if b == '#' && (at == 0 || line.byte(at - 1) == ' ' || line.byte(at - 1) == '\t') {
+            add_token(mut out, at, line.len(), .Comment)
+            return
+        } else if (b == '-' || b == '?') && spaced {
+            parent = .Some(at)
+            at += 1
+        } else if b == ':' && (spaced || flow > 0) {
+            at += 1
+        } else if b == '[' || b == '{' {
+            flow += 1
+            at += 1
+        } else if b == ']' || b == '}' {
+            flow = if flow > 0 { flow - 1 } else { 0 }
+            at += 1
+        } else if b == '"' || b == '\'' {
+            let (end, closed) = yaml_text_end(line, at + 1, b)
+            let key = closed && end < line.len() && line.byte(end) == ':'
+            add_token(mut out, at, end, if key { .Attr } else { .String })
+            if key {
+                parent = .Some(at)
+            }
+            if !closed {
+                place = .Text(b, flow)
+                return
+            }
+            at = end
+        } else if (b == '&' || b == '*' || b == '!') && !spaced {
+            let end = std.text.skip_bytes(line, at) { c => c != ' ' && c != ',' && c != ']' && c != '}' }
+            add_token(mut out, at, end, if b == '!' { .Built } else { .Attr })
+            at = end
+        } else if (b == '|' || b == '>') && flow == 0 {
+            let end = std.text.skip_bytes(line, at) { c => c != ' ' }
+            add_token(mut out, at, end, .Keyword)
+            place = .Block(parent)
+            at = std.text.skip_bytes(line, end) { c => c == ' ' }
+            if at < line.len() && line.byte(at) == '#' {
+                add_token(mut out, at, line.len(), .Comment)
+            }
+            return
+        } else {
+            let end = yaml_plain_end(line, at, flow > 0)
+            let key = end < line.len() && line.byte(end) == ':'
+            let to = std.text.rskip_bytes(line, end) { c => c == ' ' || c == '\t' }
+            let word: view str = line[at..to]
+            let token: Token = if key {
+                .Attr
+            } else if has_word_in_any_case("true false null yes no on off ~", word) || is_yaml_number(word) {
+                .Number
+            } else {
+                .String
+            }
+            add_token(mut out, at, to, token)
+            if key {
+                parent = .Some(at)
+            }
+            at = std.num.max(end, at + 1)
+        }
+    }
+    place = .Lines(flow)
+}
+
+priv fn yaml_text_end(line: str, from: u64, quote: u8) -> (u64, bool) {
+    if quote == '"' { text_end(line, from, "\"", "\\") } else { text_end(line, from, "'", "") }
+}
+
+/// Where the text without quotes at `at` ends: before a comment, or the `:` of
+/// a key.
+priv fn yaml_plain_end(line: str, at: u64, flow: bool) -> u64 {
+    let end = at
+    while end < line.len() {
+        let b = line.byte(end)
+        let next: u8 = if end + 1 < line.len() { line.byte(end + 1) } else { ' ' }
+        if b == ':' && (next == ' ' || next == '\t' || flow && (next == ',' || next == '}' || next == ']')) {
+            break
+        }
+        if b == ' ' && next == '#' || flow && (b == ',' || b == '[' || b == ']' || b == '{' || b == '}') {
+            break
+        }
+        end += 1
+    }
+    end
+}
+
+/// Whether `word` is a number, a date or a time.
+priv fn is_yaml_number(word: str) -> bool {
+    let from: u64 = if word.starts_with("-") || word.starts_with("+") { 1 } else { 0 }
+    let first: u8 = if from < word.len() { word.byte(from) } else { ' ' }
+    if first == '.' {
+        return has_word(".inf .Inf .INF .nan .NaN .NAN", word[from..])
+            || from + 1 < word.len() && number_end(word, from + 1) == word.len() && word.byte(from + 1) <= '9'
+    }
+    if first < '0' || first > '9' {
+        return false
+    }
+    let digits = std.text.skip_bytes(word, from) { b => b >= '0' && b <= '9' || b == '-' || b == ':' || b == '.' }
+    let hex = word.starts_with("0x") || word.starts_with("0o")
+    digits == word.len() || number_end(word, from) == word.len() && (hex || is_float_text(word[from..]))
+        || digits >= from + 8 && (word.byte(digits) == 'T' || word.byte(digits) == ' ' || word.byte(digits) == 'Z')
+}
+
+/// Digits with `_`, a point and an exponent, and nothing else.
+priv fn is_float_text(word: str) -> bool {
+    let end = std.text.skip_bytes(word, 0) { b =>
+        b >= '0' && b <= '9' || b == '_' || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-'
+    }
+    end == word.len()
+}
+
+// ---- Markdown ----
+
+/// Where a line of Markdown starts.
+@derive(Copy, Eq)
+priv enum MarkdownPlace {
+    /// At the first line, where a block of YAML can be.
+    Start,
+    Front(YamlPlace),
+    Text,
+    Comment,
+    /// In a block of code that so many of this char open and close.
+    Fence(u8, u64, CodeLexer),
+}
+
+priv fn read_markdown(mut place: MarkdownPlace, line: str, mut out: Vec<TokenSpan>) {
+    match place {
+        .Start => {
+            if line.trim_end_view() == "---" {
+                place = .Front(.Lines(0))
+                return
+            }
+            place = .Text
+        },
+        .Front(yaml) => {
+            let bare = line.trim_end_view()
+            if bare == "---" || bare == "..." {
+                place = .Text
+            } else {
+                let next = yaml
+                read_yaml(mut next, line, mut out)
+                place = .Front(next)
+            }
+            return
+        },
+        .Fence(mark, count, code) => {
+            let (from, run) = fence_at(line)
+            let closes = run >= count && line.byte(from) == mark && is_blank_text(line[from + run..])
+            if closes {
+                place = .Text
+            } else {
+                let next = code
+                read_code(mut next, line, mut out)
+                place = .Fence(mark, count, next)
+            }
+            return
+        },
+        .Text | .Comment => {},
+    }
+    let at: u64 = 0
+    if place is .Text {
+        at = markdown_start(line)
+        let (from, run) = fence_at(line[at..])
+        let info = at + from + run
+        let mark: u8 = if run > 0 { line.byte(at + from) } else { ' ' }
+        if run >= 3 && !(mark == '`' && std.text.find_byte_in(line, info, line.len(), '`') < line.len()) {
+            let start = std.text.skip_bytes(line, info) { b => b == ' ' || b == '{' || b == '.' }
+            let end = std.text.skip_bytes(line, start) { b => b != ' ' && b != ',' && b != '{' && b != '}' }
+            add_token(mut out, start, end, .Number)
+            place = .Fence(mark, run, code_lexer_of(line[start..end]))
+            return
+        }
+        let marks = std.text.skip_bytes(line, at) { b => b == '#' }
+        let heading = marks > at && marks <= at + 6 && (marks == line.len() || line.byte(marks) == ' ')
+        let underline = std.text.skip_bytes(line, at) { b => b == '=' }
+        if heading || underline > at + 1 && is_blank_text(line[underline..]) {
+            add_token(mut out, at, line.trim_end_view().len(), .Keyword)
+            return
+        }
+    }
+    read_inline(mut place, line, at, mut out)
+}
+
+/// Past what starts a line of Markdown before its own text: blanks, the signs
+/// of quotes and those of lists.
+priv fn markdown_start(line: str) -> u64 {
+    let at: u64 = 0
+    loop {
+        let from = std.text.skip_bytes(line, at) { b => b == ' ' || b == '\t' || b == '>' }
+        let digits = std.text.skip_bytes(line, from) { b => b >= '0' && b <= '9' }
+        let sign: u8 = if digits < line.len() { line.byte(digits) } else { ' ' }
+        let bullet = digits == from && (sign == '-' || sign == '*' || sign == '+')
+        let number = digits > from && digits < from + 10 && (sign == '.' || sign == ')')
+        let spaced = digits + 1 < line.len() && line.byte(digits + 1) == ' '
+        if !(bullet || number) || !spaced {
+            return from
+        }
+        at = digits + 1
+    }
+}
+
+/// Where three or more ` or ~ start `line`, after blanks, and how many; none
+/// else.
+priv fn fence_at(line: str) -> (u64, u64) {
+    let from = std.text.skip_bytes(line, 0) { b => b == ' ' }
+    let mark: u8 = if from < line.len() { line.byte(from) } else { ' ' }
+    if mark != '`' && mark != '~' {
+        return (from, 0)
+    }
+    let end = std.text.skip_bytes(line, from) { b => b == mark }
+    (from, if end >= from + 3 { end - from } else { 0 })
+}
+
+/// Reads the text of a paragraph.
+priv fn read_inline(mut place: MarkdownPlace, line: str, from: u64, mut out: Vec<TokenSpan>) {
+    let at = from
+    while at < line.len() {
+        let b = line.byte(at)
+        if place is .Comment || starts_at(line, at, "<!--") {
+            let (end, closed) = text_end(line, at, "-->", "")
+            add_token(mut out, at, end, .Comment)
+            place = if closed { .Text } else { .Comment }
+            at = end
+        } else if b == '\\' {
+            at += 2
+        } else if b == '`' {
+            let run = std.text.skip_bytes(line, at) { c => c == '`' }
+            at = if run_from_to(line, run, '`', run - at) is .Some(end) {
+                add_token(mut out, at, end, .String)
+                end
+            } else {
+                run
+            }
+        } else if b == '*' || b == '_' {
+            at = read_emphasis(line, at, b, mut out)
+        } else if b == '[' {
+            at = read_link(line, at, mut out)
+        } else if b == '<' {
+            let end = std.text.skip_bytes(line, at) { c => c != '>' && c != ' ' }
+            let name = if at + 1 < line.len() && line.byte(at + 1) == '/' { at + 2 } else { at + 1 }
+            let to = std.text.skip_bytes(line, name) { c => is_word_byte(c) || c == '-' }
+            if to > name && to < line.len() && (line.byte(to) == ' ' || line.byte(to) == '>' || line.byte(to) == '/') {
+                add_token(mut out, name, to, .Built)
+                at = to
+            } else if to > name && end < line.len() && line.byte(end) == '>' {
+                // An address on its own.
+                add_token(mut out, at + 1, end, .String)
+                at = end + 1
+            } else {
+                at += 1
+            }
+        } else {
+            at += std.text.scalar_len(b)
+        }
+    }
+}
+
+/// Where the next run of just `count` of `mark` from `from` on ends.
+priv fn run_from_to(line: str, from: u64, mark: u8, count: u64) -> Option<u64> {
+    let at = from
+    while at < line.len() {
+        at = std.text.find_byte_in(line, at, line.len(), mark)
+        let end = std.text.skip_bytes(line, at) { c => c == mark }
+        if end - at == count && count > 0 {
+            return .Some(end)
+        }
+        at = end
+    }
+    .None
+}
+
+/// Reads the text that a run of `mark` at `at` makes bold or italic, if one
+/// ends it, and gives where to go on.
+priv fn read_emphasis(line: str, at: u64, mark: u8, mut out: Vec<TokenSpan>) -> u64 {
+    let run = std.text.skip_bytes(line, at) { c => c == mark }
+    let alone = mark == '*' || at == 0 || !is_word_byte(line.byte(at - 1))
+    let opens = run < line.len() && line.byte(run) != ' ' && alone
+    if !opens || run - at > 3 {
+        return run
+    }
+    let from = run
+    while run_from_to(line, from, mark, run - at) is .Some(end) {
+        let last = line.byte(end - (run - at) - 1)
+        let inside = mark == '_' && end < line.len() && is_word_byte(line.byte(end))
+        if last != ' ' && last != '\\' && !inside {
+            add_token(mut out, at, end, if run - at == 1 { .Italic } else { .Bold })
+            return end
+        }
+        from = end
+    }
+    run
+}
+
+/// Reads `[text](address)`, `[text][name]` or `[name]:`, or just the bracket.
+priv fn read_link(line: str, at: u64, mut out: Vec<TokenSpan>) -> u64 {
+    let close = std.text.find_byte_in(line, at, line.len(), ']')
+    let next: u8 = if close + 1 < line.len() { line.byte(close + 1) } else { ' ' }
+    if next != '(' && next != '[' && next != ':' {
+        return at + 1
+    }
+    add_token(mut out, at + 1, close, if next == ':' { .Attr } else { .String })
+    if next == ':' {
+        return close + 2
+    }
+    let end = std.text.find_byte_in(line, close + 2, line.len(), if next == '(' { ')' } else { ']' })
+    std.num.min(end + 1, line.len())
+}

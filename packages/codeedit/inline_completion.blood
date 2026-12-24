@@ -1,0 +1,162 @@
+// Ported from nsh crates/nsh-base/src/editor/completion.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// The text a model suggests at the caret, shown muted until Tab takes it. It
+// is asked for once typing pauses; nsh waits with a timer of its own, here the
+// host has the clock and calls `tick` when `due_ms` says so.
+namespace codeedit
+
+/// How long typing pauses, in milliseconds, before a completion is asked for.
+const INLINE_DELAY_MS: f64 = 300.0
+
+/// How far a completion at a caret has come.
+@derive(Eq)
+priv enum InlineStage {
+    Idle,
+    /// It is asked for at that time.
+    Waiting(f64),
+    /// By the request of that number.
+    Asked(u64),
+    Shown(str),
+}
+
+/// The inline completion of an editor.
+struct InlineCompletion {
+    /// The pause before asking; not a number, or 0 and less: none. Infinite: it
+    /// is never asked for.
+    delay_ms: f64 = INLINE_DELAY_MS,
+    /// Off, it never asks for any.
+    enabled: bool = true,
+    priv stage: InlineStage = .Idle,
+    priv last_id: u64 = 0,
+    /// The text and the caret it is for.
+    priv version: u64 = 0,
+    priv caret: editing.Selection = editing.Selection {},
+}
+
+/// Asks for the text that could follow `offset`: answer with
+/// `InlineCompletion.present`.
+@derive(Copy, Eq, Show)
+struct InlineRequest {
+    id: u64,
+    offset: u64,
+}
+
+/// How an inline completion shows, over the text and in a muted color.
+@derive(Eq, Show)
+struct GhostText {
+    /// From the caret on.
+    first: str,
+    /// The other lines, from the start of the row below on.
+    rest: Option<str> = .None,
+    /// Whether `first` is over text and needs the editor's background behind it.
+    /// `rest` always does.
+    covers: bool = false,
+}
+
+/// The inline completion of `e`.
+fn InlineCompletion.new(e: CodeEditor) -> InlineCompletion {
+    InlineCompletion { version: e.revisions().text, caret: e.selections().primary() }
+}
+
+/// Something happened in `e` at `now_ms`: call it after each event. After
+/// typing (`typed`) it waits for a pause; any other edit or move hides what
+/// there is. Whether something was hidden.
+fn InlineCompletion.follow(mut c: InlineCompletion, e: CodeEditor, typed: bool, now_ms: f64) -> bool {
+    let version = e.revisions().text
+    let caret = e.selections().primary()
+    if version == c.version && caret == c.caret && !typed {
+        return false
+    }
+    let hidden = c.hide()
+    c.version = version
+    c.caret = caret
+    if !typed || !c.enabled || e.options().read_only || !caret.is_empty() {
+        return hidden
+    }
+    // The first is false when it is not a number, too.
+    let delay = if c.delay_ms > 0.0 { c.delay_ms } else { 0.0 }
+    if delay < std.f64.INFINITY {
+        c.stage = .Waiting(now_ms + delay)
+    }
+    hidden
+}
+
+/// When to call `tick`: None while nothing waits.
+fn InlineCompletion.due_ms(c: InlineCompletion) -> Option<f64> {
+    if c.stage is .Waiting(due) { .Some(due) } else { .None }
+}
+
+/// The time is `now_ms`: a request, once typing has paused. None when the
+/// editor changed since, or is not `ready`: it has no focus, or shows a list of
+/// completions.
+fn InlineCompletion.tick(mut c: InlineCompletion, e: CodeEditor, now_ms: f64, ready: bool) -> Option<InlineRequest> {
+    let .Some(due) = c.due_ms() else { return .None }
+    if now_ms < due {
+        return .None
+    }
+    c.stage = .Idle
+    if !ready || e.options().read_only || !c.is_at(e) {
+        return .None
+    }
+    c.last_id += 1
+    c.stage = .Asked(c.last_id)
+    .Some(InlineRequest { id: c.last_id, offset: c.caret.head })
+}
+
+/// The answer to request `id`, which shows unless it comes too late or the
+/// editor is not `ready` as in `tick`. Whether it shows.
+fn InlineCompletion.present(mut c: InlineCompletion, e: CodeEditor, id: u64, text: str, ready: bool) -> bool {
+    if c.stage != InlineStage.Asked(id) {
+        return false
+    }
+    c.stage = .Idle
+    if text.is_empty() || !ready || e.options().read_only || !c.is_at(e) {
+        return false
+    }
+    c.stage = .Shown(editing.normalize_breaks(text))
+    true
+}
+
+priv fn InlineCompletion.is_at(c: InlineCompletion, e: CodeEditor) -> bool {
+    c.version == e.revisions().text && c.caret == e.selections().primary()
+}
+
+/// Whether there is one to show: Tab and Escape are its keys then.
+fn InlineCompletion.is_shown(c: InlineCompletion) -> bool { c.stage is .Shown(_) }
+
+/// What to draw at the caret of `e`.
+fn InlineCompletion.ghost(c: InlineCompletion, e: CodeEditor) -> Option<GhostText> {
+    let .Shown(text) = c.stage else { return .None }
+    let text_now = e.text()
+    let at = c.caret.head
+    if !c.is_at(e) {
+        return .None
+    }
+    let mid_line = at < text_now.line_end(text_now.line_of(at))
+    let end = std.text.find_byte_in(text, 0, text.len(), '\n')
+    if end == text.len() {
+        return .Some(GhostText { first: text.clone(), covers: mid_line })
+    }
+    .Some(GhostText { first: text[0..end].clone(), rest: .Some(text[end + 1..].clone()), covers: true })
+}
+
+/// Takes it away, shown or asked for. Whether one was shown.
+fn InlineCompletion.hide(mut c: InlineCompletion) -> bool {
+    let shown = c.is_shown()
+    c.stage = .Idle
+    shown
+}
+
+/// Inserts it at the caret, as one step to undo. False when there is none; the
+/// walk through a snippet ends otherwise.
+fn InlineCompletion.accept(mut c: InlineCompletion, mut e: CodeEditor) -> bool {
+    let fits = c.is_at(e) && !e.options().read_only
+    let stage = std.mem.replace(mut c.stage, .Idle)
+    let .Shown(text) = stage else { return false }
+    if !fits {
+        return false
+    }
+    let _outcome = e.edit([editing.Replacement { range: editing.Span.at(c.caret.head), text }])
+    c.version = e.revisions().text
+    c.caret = e.selections().primary()
+    true
+}

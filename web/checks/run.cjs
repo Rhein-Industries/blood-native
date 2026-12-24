@@ -1179,6 +1179,13 @@ async function checkEmbedded(browser) {
     const root = document.body.appendChild(document.createElement('div'))
     return run('app.wasm', root, { imports: { own_half() {} } }).catch((e) => [e.message, root.querySelector('[role=alert]').innerText.includes(e.message)])
   }), ['the app calls own_shout, which `imports` of run() does not have', true])
+  check('  and so is what is wrong with a module, or where it is', await page.evaluate(async () => {
+    const { run } = await import('./js/native.js')
+    const root = document.body.appendChild(document.createElement('div'))
+    const out = []
+    for (const source of [new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]), 'http://localhost:1/app.wasm']) out.push(await run(source, root).catch((e) => e.message))
+    return [out[0], out[1].startsWith('http://localhost:1/app.wasm: ') && out[1].length > 30]
+  }), ['the app exports no bn_start and no bn_step. Its package has to name what it exports under ffi.symbols', true])
   check('a function of the page may close the app', await page.evaluate(async () => {
     const { run } = await import('./js/native.js')
     const root = document.body.appendChild(document.createElement('div'))

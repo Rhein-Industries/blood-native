@@ -510,6 +510,9 @@ export async function run(source, root, options = {}) {
     signal?.throwIfAborted()
     app = new App(root, options)
     if (options.theme) app.setTheme(options.theme)
+    const offers = WebAssembly.Module.exports(module).map((e) => e.name)
+    const lost = ['bn_start', 'bn_step'].filter((name) => !offers.includes(name))
+    if (lost.length) throw new Error(`the app exports no ${lost.join(' and no ')}. Its package has to name what it exports under ffi.symbols`)
     const env = app.imports
     const missing = WebAssembly.Module.imports(module).filter((i) => i.module === 'env' && i.kind === 'function' && typeof env[i.name] !== 'function')
     if (missing.length) throw new Error(`the app calls ${missing.map((i) => i.name).join(', ')}, which \`imports\` of run() does not have`)
@@ -528,7 +531,11 @@ export async function run(source, root, options = {}) {
 
 async function load(source, signal) {
   let module = source
-  if (typeof module === 'string' || module instanceof URL) module = await fetch(module, { signal })
+  if (typeof module === 'string' || module instanceof URL) {
+    const from = module
+    // The browser says what went wrong, but not with what.
+    module = await fetch(from, { signal }).catch((error) => { throw signal?.aborted ? error : new Error(`${from}: ${error.message}`, { cause: error }) })
+  }
   if (module instanceof Response) {
     if (!module.ok) throw new Error(`${module.url}: ${module.status} ${module.statusText}`)
     // Compiling while loading needs the right type, which not every server sends.

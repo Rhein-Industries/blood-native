@@ -6,13 +6,21 @@ namespace testing
 /// What the parts of a double click are apart, in milliseconds.
 priv const CLICK_GAP: f64 = 80.0
 
+/// The buttons of a mouse besides the main one, which is `0`, as `native.Pointer.button` has them. Apps hear
+/// of `MIDDLE`, `BACK` and `FORWARD` in views that follow the pointer (`native.WANTS_POINTER`). A browser numbers
+/// them so, too; whether a host tells of them all is up to the host.
+pub const MIDDLE: u32 = 1
+pub const SECONDARY: u32 = 2
+pub const BACK: u32 = 3
+pub const FORWARD: u32 = 4
+
 /// How far a drag goes in one frame, in points.
 priv const DRAG_STEP: f64 = 10.0
 
 @derive(Copy) priv struct Pressing { clicks: u32 = 1, button: u32 = 0, mods: u32 = 0, at: Option<layout.Point> = .None, hold: f64 = 0.0 }
 
 /// What a step is after, which decides which node around a match it means.
-@derive(Copy, Eq) priv enum Aim { Any, Press, Context, Drop, Drag }
+@derive(Copy, Eq) priv enum Aim { Any, Press, Aux, Context, Drop, Drag }
 
 /// Whether the node takes part in what a step is after.
 priv fn takes(scene: native.Scene, i: u64, aim: Aim) -> bool {
@@ -21,14 +29,16 @@ priv fn takes(scene: native.Scene, i: u64, aim: Aim) -> bool {
         .Any => true
         .Context => n.wants & native.WANTS_CONTEXT != 0
         .Drop => n.wants & native.WANTS_DROP != 0
-        .Drag => n.wants & (native.WANTS_POINTER | native.WANTS_PRESS) != 0 && n.kind != .Control || n.content is .Control(c) && c.kind == .Slider
-        .Press => n.content is .Field(_) || is_interactive(n) || n.kind != .Control && n.wants & (native.WANTS_PRESS | native.WANTS_POINTER | native.FOCUSABLE) != 0
+        .Aux => n.wants & native.WANTS_POINTER != 0 && n.kind != .Control
+        .Drag => (is_pressed(n) || n.wants & native.WANTS_POINTER != 0) && n.kind != .Control || n.content is .Control(c) && c.kind == .Slider
+        .Press => n.content is .Field(_) || is_interactive(n) || n.kind != .Control && (is_pressed(n) || n.wants & (native.WANTS_POINTER | native.FOCUSABLE) != 0)
     }
 }
 
 /// The nearest node from `i` outwards that takes part, or `NONE`.
 priv fn taker(p: Platform, scene: native.Scene, i: u64, aim: Aim) -> u64 {
-    for k in outwards(p.screen, i) { if takes(scene, k, aim) { return k } }
+    // A text that can be selected takes a drag, too.
+    for k in outwards(p.screen, i) { if takes(scene, k, aim) || aim == .Drag && selects(p.screen, scene, k) { return k } }
     NONE
 }
 
@@ -36,7 +46,7 @@ priv fn taker(p: Platform, scene: native.Scene, i: u64, aim: Aim) -> u64 {
 @derive(Copy) priv struct Target { seen: u64, taker: u64 }
 
 priv fn aim_name(aim: Aim) -> str {
-    match aim { .Any => "view", .Press => "pressable view", .Context => "view with a context menu", .Drop => "view that takes drops", .Drag => "view that can be dragged" }
+    match aim { .Any => "view", .Press => "pressable view", .Aux => "view that follows the pointer", .Context => "view with a context menu", .Drop => "view that takes drops", .Drag => "view that can be dragged" }
 }
 
 /// What the selector means for a step. Several matches inside one taker are one.
@@ -61,7 +71,7 @@ priv fn target_of(p: Platform, scene: native.Scene, on: str, aim: Aim) -> Target
         fail refused(p, scene, .Ambiguous, "`$on` matches ${targets.len()} ${aim_name(aim)}s: say which (`$on >> nth=0`), or look inside a view around it (`id:list >> $on`)", [index_of(scene, t.seen) ?? 0 for t in targets])
     }
     if off.len() > 0 { fail refused(p, scene, .Disabled, "`$on` is disabled", off) }
-    let why = match aim { .Press => "hears a press", .Context => "asks for a context menu", .Drop => "takes a drop", .Drag => "can be dragged", .Any => "is there" }
+    let why = match aim { .Press => "hears a press", .Aux => "follows the pointer", .Context => "asks for a context menu", .Drop => "takes a drop", .Drag => "can be dragged", .Any => "is there" }
     fail refused(p, scene, .NotFound, "nothing at `$on` $why, nor does anything around it", found)
 }
 
@@ -115,8 +125,8 @@ priv fn check_reach(p: Platform, scene: native.Scene, on: str, t: Target, at: la
     // A press meant for something disabled was refused before, so this is news.
     if aim != .Any && p.screen.disabled[want] { fail refused(p, scene, .Disabled, "`$on` turned disabled when the pointer came", [want]) }
     let i = hit(p.screen, scene.nodes, at, aim != .Drop)
-    let does = match aim { .Any => "the pointer", .Press | .Context => "a press there", .Drop => "a drop there", .Drag => "a drag there" }
-    if aim == .Press || aim == .Context || aim == .Drag {
+    let does = match aim { .Any => "the pointer", .Press | .Aux | .Context => "a press there", .Drop => "a drop there", .Drag => "a drag there" }
+    if aim != .Any && aim != .Drop {
         let shut = swallower(scene, in_front_of(p.screen, scene, i))
         if shut != NONE { fail refused(p, scene, .Covered, "`$on` is behind ${called(p, scene, shut)}, which is open: $does only closes that", [want, shut]) }
         if i != NONE && p.screen.disabled[i] { fail refused(p, scene, .Covered, "`$on` is covered: $does lands on ${called(p, scene, i)}, which is disabled", [want, i]) }
@@ -127,7 +137,8 @@ priv fn check_reach(p: Platform, scene: native.Scene, on: str, t: Target, at: la
         fail refused(p, scene, .Covered, move why, [want])
     }
     let got = if aim == .Any { if is_within(p.screen, i, want) { want } else { i } } else { taker(p, scene, i, aim) }
-    if got == want { return }
+    // A cover that a component lays over a view of its own to follow the pointer is a part of that view.
+    if got == want || got != NONE && p.screen.silent[got] && is_within(p.screen, got, want) { return }
     for k in outwards(p.screen, want) {
         if scene.nodes[k].look.inert { fail refused(p, scene, .Covered, "`$on` lets the pointer through: ${called(p, scene, k)} is inert", [want]) }
     }
@@ -149,14 +160,21 @@ priv fn check_free(p: Platform) fails { Failure } {
 
 priv fn do_press<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, on: str, how: Pressing) fails { Failure } {
     check_free(d.platform)?
-    if how.button != 0 && how.button != 2 { fail failed(.Unsupported, "apps hear of presses of the main button (0) and the secondary one (2), not of button ${how.button}") }
-    if how.button == 2 && d.platform.env.touch { fail failed(.Unsupported, "a finger has no second button: `long_press` opens the menu") }
-    let aim = if how.button == 2 { Aim.Context } else { Aim.Press }
+    if how.button > FORWARD { fail failed(.Invalid, "no mouse has a button ${how.button}: 0 is the main one, then `MIDDLE`, `SECONDARY`, `BACK` and `FORWARD`") }
+    if how.button == SECONDARY && d.platform.env.touch { fail failed(.Unsupported, "a finger has no second button: `long_press` opens the menu") }
+    if how.button != 0 && d.platform.env.touch { fail failed(.Unsupported, "a finger has no other buttons") }
+    let aim = match how.button { 0 => Aim.Press, SECONDARY => Aim.Context, _ => Aim.Any }
     let t = target_of(d.platform, d.app.scene, on, aim)?
     if how.clicks > 1 && index_of(d.app.scene, t.taker) is .Some(i) && d.app.scene.nodes[i].kind == .Input {
         fail refused(d.platform, d.app.scene, .Unsupported, "what several presses select in a field depends on the platform's fonts: `select` it", [i])
     }
     go_to(mut d, on, t, how.at, how.mods, aim)?
+    if aim == .Any {
+        // Whatever follows the pointer there hears of such a button, also a part of the view.
+        let at = pointer_at(d.platform)?
+        let i = hit(d.platform.screen, d.app.scene.nodes, at, true)
+        if i == NONE || taker(d.platform, d.app.scene, i, .Aux) == NONE { fail refused(d.platform, d.app.scene, .NotFound, "nothing at `$on` hears of such a button, nor does anything around it", [index_of(d.app.scene, t.seen) ?? 0]) }
+    }
     for n in 1..how.clicks + 1 {
         press_down(mut d.platform, d.app.scene, how.button, how.mods, n)
         pump(mut d)?
@@ -208,12 +226,12 @@ priv fn do_press_outside<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>) fail
 priv fn do_hover<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, on: str) fails { Failure } {
     let t = target_of(d.platform, d.app.scene, on, .Any)?
     if d.platform.held.is_none() && d.platform.env.touch { fail failed(.Unsupported, "a finger does not hover: `press` or `hold`") }
-    if d.platform.held.is_none() { go_to(mut d, on, t, .None, 0, .Any)?; return }
+    if d.platform.held.is_none() { go_to(mut d, on, t, .None, d.platform.mods, .Any)?; return }
     // What is dragged may well be in front, so a held button only needs the place.
     let i = index_of(d.app.scene, t.seen) ?? 0
     let seen = d.platform.screen.visible[i]
     if is_empty(seen) { fail refused(d.platform, d.app.scene, .Covered, "`$on` is out of sight, so there is no dragging to it: scroll until it can be seen", [i]) }
-    point_to(mut d.platform, d.app.scene, .Some(middle(seen)), 0)
+    point_to(mut d.platform, d.app.scene, .Some(middle(seen)), d.platform.mods)
 }
 
 priv fn pointer_at(p: Platform) -> layout.Point fails { Failure } {
@@ -236,14 +254,22 @@ priv fn do_move<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, dx: f64, dy: 
 
 priv fn do_hold<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, on: str, mods: u32, at: Option<layout.Point>) fails { Failure } {
     check_free(d.platform)?
-    let t = target_of(d.platform, d.app.scene, on, .Press)?
-    go_to(mut d, on, t, at, mods, .Press)?
+    let aim = Aim.Press
+    let t = target_of(d.platform, d.app.scene, on, .Press) catch {
+        f => {
+            if f.reason != .NotFound { fail f }
+            // A text can be held to select in it.
+            aim = .Drag
+            target_of(d.platform, d.app.scene, on, .Drag) catch { _ => fail f }
+        }
+    }
+    go_to(mut d, on, t, at, mods, aim)?
     press_down(mut d.platform, d.app.scene, 0, mods, 1)
 }
 
 priv fn do_release<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
     if d.platform.held.is_none() { fail failed(.Invalid, "no mouse button is down") }
-    press_up(mut d.platform, d.app.scene, 0)
+    press_up(mut d.platform, d.app.scene, d.platform.mods)
 }
 
 /// Drags by a distance, or to the middle of what `to` names.
@@ -333,19 +359,21 @@ priv fn do_reveal<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, on: str) fa
 
 // ---- things from other apps ----
 
-priv fn do_drag_over<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, on: str) fails { Failure } {
+priv fn do_drag_over<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, on: str) -> layout.Point fails { Failure } {
     let t = target_of(d.platform, d.app.scene, on, .Drop)?
-    let _ = place_of(mut d, on, t, .None, .Drop)?
+    let at = place_of(mut d, on, t, .None, .Drop)?
     drag_over(mut d.platform, t.taker)
+    at
 }
 
 priv fn do_drop<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, on: str, move what: native.Drop) fails { Failure } {
-    do_drag_over(mut d, on)?
+    let at = do_drag_over(mut d, on)?
     let id = d.platform.dragging
     pump(mut d)?
-    if index_of(d.app.scene, id).is_none() { fail refused(d.platform, d.app.scene, .NotFound, "`$on` went away when something was dragged over it", []) }
+    let .Some(i) = index_of(d.app.scene, id) else { fail refused(d.platform, d.app.scene, .NotFound, "`$on` went away when something was dragged over it", []) }
     d.platform.dragging = 0
-    tell(mut d.platform, id, .Drop { what: move what, at: layout.Point {} })
+    let place = inside_of(d.platform.screen, i, at)
+    tell(mut d.platform, id, .Drop { what: move what, at: place })
 }
 
 // ---- sliders ----

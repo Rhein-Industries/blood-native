@@ -16,6 +16,8 @@ pub struct Driver<S, Msg> {
     priv platform: Platform
     priv settle: f64
     priv print: Option<fn(str) -> ()>
+    /// The tree that `print` got last.
+    priv printed: str = ""
 }
 
 /// The window an app opens in, and how the driver treats time.
@@ -43,8 +45,13 @@ pub struct Options {
     /// After each step frames run while the app asks for them, at most for this long, in milliseconds
     /// of the app's time. `0` leaves every frame to `wait` and `frame`.
     pub settle: f64 = 2000.0
-    /// Gets the whole message when a step or a check fails. The test runner of Blood 0.0.20 shows the
-    /// first 200 bytes of it, which is the reason but not all of the tree. In the package of the test:
+    /// Answers what the app asks for outside its window, such as message boxes: see `answers.blood`.
+    pub answer: Option<fn(native.Post) -> Vec<native.Post>> = .None
+    /// Gets each step before it is taken, the tree whenever it has changed, and the whole message when a step
+    /// or a check fails. The test runner of Blood 0.0.20 shows the first 200 bytes of a message, which is the
+    /// reason but not all of the tree. And when the app itself stops the test, with an index out of range
+    /// or the like, nobody is left to write one: the runner says where, and what was printed before tells the
+    /// steps and the last screen. It shows all this only for tests that fail. In the package of the test:
     /// `fn say(text: str) { let _ = dbg(text.clone()) }`, and `print: .Some(say)` here.
     pub print: Option<fn(str) -> ()> = .None
 }
@@ -58,7 +65,7 @@ pub fn open<S: Storable, Msg: Storable>(
     let env = native.Env {
         width: options.width, height: options.height, scale: options.scale, dark: options.dark, reduced_motion: options.reduced_motion,
         high_contrast: options.high_contrast, rtl: options.rtl, active: true, os: options.os, apple: options.apple, touch: options.touch,
-        insets: options.insets,
+        insets: options.insets, core_keys: true,
     }
     let app = native.Session.new<S, Msg>(move state, env)
     let platform = new_platform(app.scene, env)
@@ -67,9 +74,20 @@ pub fn open<S: Storable, Msg: Storable>(
     d.platform.locale = options.locale.clone()
     d.platform.pending.push_back(.Locale(options.locale.clone()))
     d.platform.pending.push_back(.Env(env))
+    d.platform.answer = options.answer
+    if d.print is .Some(f) { f("open") }
     begin(mut d.platform.log, "open")
     settle(mut d) catch { f => end_test(d.print, "open: ${f.report()}") }
     move d
+}
+
+/// Tells `print` of a step before it is taken, and of the screen it finds.
+priv fn announce<S, Msg>(mut d: Driver<S, Msg>, name: str) {
+    let .Some(f) = d.print else { return }
+    let tree = tree_text(d.platform, d.app.scene, TreeOptions {})
+    if tree != d.printed { f("\n$tree") }
+    d.printed = move tree
+    f(name)
 }
 
 /// The app's state, to look at.
@@ -113,7 +131,7 @@ priv fn hand_over<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, move signal
         .Locale(tag) => note(mut d.platform.log, "the language is $tag")
         .Frame => note(mut d.platform.log, "frame")
         .Close => note(mut d.platform.log, "the window is asked to close")
-        .Post(p) => note(mut d.platform.log, "post from ${p.of}")
+        .Post(p) => note(mut d.platform.log, "post from ${shown_post(p)}")
         .Idle => {}
     }
     let now = d.platform.now
@@ -140,7 +158,8 @@ priv fn run_app<S: Storable, Msg: Storable>(
 }
 
 priv fn take_update<S, Msg>(mut d: Driver<S, Msg>, move u: native.Update) {
-    let native.Update { ops, commands, quit, .. } = move u
+    let native.Update { ops, commands, quit, used, .. } = move u
+    if used { d.platform.used = true }
     if quit { note(mut d.platform.log, "quit"); d.platform.quit = true; return }
     if ops.len() > 0 { refresh(mut d.platform, d.app.scene, ops) }
     carry_out(mut d.platform, d.app.scene, move commands)
@@ -186,12 +205,16 @@ priv fn run_until<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, end: f64) f
     d.platform.now = std.f64.max(d.platform.now, end)
 }
 
-/// Ends a step: works off what it caused, then runs frames while something moves.
+/// Ends a step: works off what it caused, then lets time pass while something moves, whether the app moves it
+/// frame by frame or the platform from one look to the next.
 priv fn settle<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
     pump(mut d)?
+    if d.platform.paused { return }
     let end = d.platform.now + d.settle
-    while !d.platform.quit && (d.platform.frame_at.is_some() || d.platform.glides.len() > 0) {
-        let .Some(t) = next_due(d) else { break }
+    while !d.platform.quit && (d.platform.frame_at.is_some() || d.platform.glides.len() > 0 || d.platform.moving_until > d.platform.now) {
+        let t = next_due(d) ?? d.platform.moving_until
+        // What the platform moves by itself ends without anything to do, and what waits for its end is due then.
+        if d.platform.moving_until > d.platform.now { t = std.f64.min(t, d.platform.moving_until) }
         if t > end { break }
         step_to(mut d, t)?
     }

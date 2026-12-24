@@ -98,8 +98,40 @@ priv struct Screen {
     disabled: Vec<bool>
     /// Assistive technologies leave it out.
     silent: Vec<bool>
-    /// The order selectors go through: the overlay in front first, the page last.
+    /// The order selectors go through: the overlay in front first, the page last. What scrolls comes in the
+    /// order it stands there, all else as it was declared.
     order: Vec<u64>
+}
+
+/// Sorts what a scroll view holds, and what the boxes right in it hold, by where it stands along the way it scrolls.
+priv fn sort_by_place(mut xs: Vec<u64>, nodes: Vec<native.Node>, i: u64, holder: u64) {
+    let axes = match nodes[i].content { .Scroll(a) => a, _ => match (if holder == NONE { native.Content.None } else { nodes[holder].content.clone() }) { .Scroll(a) => a, _ => return } }
+    let rtl = nodes[i].box.rtl
+    for a in 1..xs.len() {
+        let j = a
+        while j > 0 {
+            let x = nodes[xs[j - 1]].frame
+            let y = nodes[xs[j]].frame
+            let later = if axes.y { x.y > y.y } else if rtl { x.x + x.w < y.x + y.w } else { x.x > y.x }
+            if !later { break }
+            let was = xs[j - 1]
+            xs[j - 1] = xs[j]
+            xs[j] = was
+            j -= 1
+        }
+    }
+}
+
+/// Adds `i` and all that it holds to `order`, in the order `kids` has it.
+priv fn walk(kids: Vec<Vec<u64>>, i: u64, mut order: Vec<u64>) {
+    let left: Vec<u64> = [i]
+    while left.len() > 0 {
+        let at = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        order.push(at)
+        let n = kids[at].len()
+        for k in 0..n { left.push(kids[at][n - 1 - k]) }
+    }
 }
 
 /// The part of a scrolling node its content shows through.
@@ -197,11 +229,13 @@ priv fn screen_of(scene: native.Scene, offsets: Map<u64, layout.Point>) -> Scree
         let around = s.owner[i]
         if around != NONE { s.end[around] = std.num.max(s.end[around], s.end[i]) }
     }
+    let lined = s.kids.clone()
+    for i in 0..n { if lined[i].len() > 1 { sort_by_place(mut lined[i], nodes, i, s.parent[i]) } }
     for i in 0..n { sort_by_z(mut s.kids[i], nodes) }
     sort_by_z(mut s.tops, nodes)
     for k in 0..s.tops.len() {
         let t = s.tops[s.tops.len() - 1 - k]
-        for i in 0..n { if s.top[i] == t { s.order.push(i) } }
+        walk(lined, t, mut s.order)
     }
     move s
 }
@@ -366,6 +400,9 @@ priv fn checked_of(n: native.Node) -> native.Tri {
     .Unset
 }
 
+/// Whether the user sees it disabled. Some components take presses all the same, to say why nothing happens.
+priv fn is_off(s: Screen, nodes: Vec<native.Node>, i: u64) -> bool { s.disabled[i] || nodes[i].access.disabled }
+
 priv fn is_so(s: Screen, scene: native.Scene, focused: u64, i: u64, state: Condition) -> bool {
     let n = scene.nodes[i]
     let touched = scene.mem.state(n.id)
@@ -376,8 +413,8 @@ priv fn is_so(s: Screen, scene: native.Scene, focused: u64, i: u64, state: Condi
         .Selected => n.access.selected == .Yes
         .Expanded => n.access.expanded == .Yes
         .Collapsed => n.access.expanded == .No
-        .Disabled => s.disabled[i]
-        .Enabled => !s.disabled[i]
+        .Disabled => is_off(s, scene.nodes, i)
+        .Enabled => !is_off(s, scene.nodes, i)
         .Focused => n.id == focused
         .Hovered => touched.hovered
         .Pressed => touched.pressed
@@ -441,6 +478,12 @@ priv fn matches_of(s: Screen, nodes: Vec<native.Node>, room: Vec<u64>, m: Matche
 
 // ---- one node, for tests ----
 
+priv fn opacity_of(s: Screen, nodes: Vec<native.Node>, i: u64) -> f64 {
+    let out = 1.0
+    for k in outwards(s, i) { out *= nodes[k].look.opacity }
+    out
+}
+
 /// One node as the user meets it, taken at the moment of asking.
 pub struct Element {
     pub id: u64
@@ -475,10 +518,17 @@ pub struct Element {
     /// How far it is scrolled, and how far it can be.
     pub scroll: layout.Point
     pub scroll_end: layout.Point
-    /// The colors, corners and shadows the app gave it. What the platform draws itself is not in here.
+    /// The colors, borders, corners and shadows the app gave it. What the platform draws itself is not in
+    /// here. While a transition runs these are the values at its end.
     pub look: style.Look
+    /// How much of it can be seen through what is behind: its own opacity times that of everything around it.
+    pub opacity: f64
     /// The font and color of a field's text, or of where a text begins.
     pub font: style.TextStyle
+    /// The parts of a text, each with its words, its style and its link.
+    pub spans: Vec<native.Span>
+    /// All that assistive technologies are told, as the app said it.
+    pub access: native.Access
 }
 
 priv fn element_of(s: Screen, scene: native.Scene, offsets: Map<u64, layout.Point>, focused: u64, i: u64) -> Element {
@@ -490,12 +540,14 @@ priv fn element_of(s: Screen, scene: native.Scene, offsets: Map<u64, layout.Poin
         hint: match n.content { .Field(f) => f.hint.clone(), _ => "" },
         number: match n.content { .Control(c) => c.value, _ => 0.0 },
         bounds: s.drawn[i], visible: s.visible[i],
-        enabled: !s.disabled[i] && !(n.content is .Field(f) && f.read_only),
+        enabled: !is_off(s, scene.nodes, i) && !(n.content is .Field(f) && f.read_only),
         focused: n.id == focused, hovered: touched.hovered, pressed: touched.pressed,
         checked: checked_of(n), selected: n.access.selected, expanded: n.access.expanded,
         value: n.access.value.clone(), level: n.access.level,
         scroll: offsets.get(n.id) ?? layout.Point {}, scroll_end: scroll_room(n),
-        look: n.look.clone(),
+        look: n.look.clone(), opacity: opacity_of(s, scene.nodes, i),
+        spans: match n.content { .Text(t) => t.spans.clone(), _ => [] },
+        access: n.access.clone(),
         font: match n.content {
             .Field(f) => f.style.clone(),
             .Text(t) => if t.spans.len() > 0 { t.spans[0].style.clone() } else { style.TextStyle {} }

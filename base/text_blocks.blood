@@ -1,0 +1,358 @@
+// Ported from nsh crates/nsh-base/src/text_view/ (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// The blocks of a text view that are more than text: code, tables and pictures.
+namespace base
+
+/// How long a button shows that it copied, in milliseconds.
+priv const COPIED_FOR: f64 = 1600.0
+
+priv fn draw_code<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, key: str, code: textview.Code, mut p: Page, parts: P) {
+    if parts.wants(.Code, code.language) {
+        let _ = v.open(key, style.new())
+        match parts.draw(mut v, .Code { language: code.language.clone(), meta: code.meta.clone(), code: code.text() }) {
+            .Own => ()
+            .Usual => draw_usual_code(mut v, "usual", code, [], mut p)
+            .Colored(own) => draw_usual_code(mut v, "usual", code, own, mut p)
+        }
+        v.close()
+    } else { draw_usual_code(mut v, key, code, [], mut p) }
+}
+
+priv fn draw_usual_code<Msg>(mut v: native.View<Msg>, key: str, code: textview.Code, own: Vec<CodeColor>, mut p: Page) {
+    let size = p.em(0.87)
+    let look = style.new().bg(p.c.muted).border(1.0, p.c.border).rounded(8.0).font_size(size).line_height((size * CODE_LINE).round()).family(MONO)
+    // Code reads from the left in every language.
+    let id = v.open(key, p.dress((move look).ltr().clip(), .CodeBlock), native.WANTS_HOVER, native.Access { role: .Code, label: code.language.clone() })
+    let pad = p.dress(style.new().pad_x(16.0).pad_y(14.0), .CodeText)
+    if code.wrap { let _ = v.open("body", move pad) } else {
+        let scroll = style.new()
+        scroll.box.overflow_x = .Scroll
+        scroll.box.overflow_y = .Hidden
+        let at = v.open("scroll", move scroll, native.WANTS_SCROLL, native.Access {}, .Scroll(native.ScrollAxes { x: true, y: false, bars: p.code_bars }))
+        // The selection has to know where the texts are.
+        let _ = v.scroll_of(at)
+        let _ = v.open("body", (move pad).items(.Start).self_align(.Start))
+    }
+    for i in 0..code.parts.len() { draw_code_part(mut v, "part-$i", code.parts[i], code.parts[i].flow.plain - code.parts[0].flow.plain, own, code.wrap, mut p) }
+    v.close()
+    if !code.wrap { v.close() }
+    if p.copy_code || p.actions.len() > 0 { draw_code_actions(mut v, id, code, mut p) }
+    v.close()
+}
+
+/// Some lines of a block of code, which start at the byte `start` of it. `own` are the colors that the app has for
+/// all of it.
+priv fn draw_code_part<Msg>(mut v: native.View<Msg>, key: str, part: textview.CodePart, start: u64, own: Vec<CodeColor>, wrap: bool, mut p: Page) {
+    let id = v.id_of(key)
+    let _ = p.meet(part.flow, id)
+    let tints = p.tints(part.flow, id)
+    let text = native.Text { wrap }
+    let flow = part.flow
+    if own.len() > 0 {
+        // The first color that ends behind the start of the part.
+        let i: u64 = 0
+        let hi = own.len()
+        while i < hi {
+            let mid = (i + hi) / 2
+            if own[mid].end <= start { i = mid + 1 } else { hi = mid }
+        }
+        let from: u64 = 0
+        while i < own.len() && own[i].start < start + flow.text.len() {
+            let c = own[i]
+            let a = std.num.max<u64>(from, flow.text.floor_char_boundary(std.num.max<u64>(c.start, start) - start))
+            let b = flow.text.floor_char_boundary(std.num.min<u64>(c.end - start, flow.text.len()))
+            i += 1
+            if a >= b { continue }
+            push_spans(mut text.spans, flow.text, from, a, style.TextStyle {}, tints)
+            push_spans(mut text.spans, flow.text, a, b, c.look, tints)
+            from = b
+        }
+        push_spans(mut text.spans, flow.text, from, flow.text.len(), style.TextStyle {}, tints)
+    } else if part.tones.is_empty() || flow.runs.len() > 1 {
+        let from: u64 = 0
+        for r in flow.runs {
+            push_spans(mut text.spans, flow.text, from, r.to, p.run_look(r, flow, v.text_style().size), tints)
+            from = r.to
+        }
+    } else {
+        let from: u64 = 0
+        for t in part.tones {
+            push_spans(mut text.spans, flow.text, from, t.to, p.tone_look(t.tone), tints)
+            from = t.to
+        }
+    }
+    if text.spans.is_empty() { text.spans.push(native.Span { text: "" }) }
+    v.rich(key, move text)
+}
+
+/// The colors of code, those of nsh's own theme.
+fn Page.tone_look(p: Page, tone: syntax.Tone) -> style.TextStyle {
+    let color = match tone {
+        .Comment => p.tone(0x6e7781, 0x7d7a72)
+        .Keyword => p.tone(0x8250df, 0xc4a7ff)
+        .StringLit | .Addition => p.tone(0x116329, 0x9fd68a)
+        .Number | .Constant => p.tone(0x953800, 0xf5b27a)
+        .Function => p.tone(0x0550ae, 0x82b8ff)
+        .Property => p.tone(0x7d4e00, 0xf0c674)
+        .Type | .Info => p.tone(0x0a7285, 0x6fd3d8)
+        .Deletion => p.tone(0xcf222e, 0xf87171)
+        _ => style.Color {}
+    }
+    style.TextStyle { color, italic: tone is .Comment }
+}
+
+/// The buttons in the corner of a block of code. They show while the pointer is over the block, where
+/// there is one, and while the keyboard is on them.
+priv fn draw_code_actions<Msg>(mut v: native.View<Msg>, id: u64, code: textview.Code, mut p: Page) {
+    let copied = p.copied is .Some(c) && c.0 == id && p.env.now < c.1
+    let bar = v.id_of("actions")
+    let shown = p.env.touch || copied || v.mem.state(id).hovered || v.mem.state(native.child_id(bar, "copy", 0)).focus_visible
+    for a in p.actions { if v.mem.state(native.child_id(bar, a.id, 0)).focus_visible { shown = true } }
+    let _ = v.open("actions", style.new().absolute().top(6.0).right(6.0).row().gap(4.0).rounded(6.0).bg(p.c.muted).opacity(if shown { 1.0 } else { 0.0 }), 0, native.Access { role: .Toolbar })
+    let pressed: Option<str> = .None
+    for a in p.actions { if code_button(mut v, a.id, a.label, a.icon, p) { pressed = .Some(a.id.clone()) } }
+    if p.copy_code && code_button(mut v, "copy", if copied { p.words.copied } else { p.words.copy_code }, if copied { icons.CHECK } else { icons.COPY }, p) {
+        v.ask(.Copy(code.text()))
+        p.copied = .Some((id, p.env.now + COPIED_FOR))
+        pressed = .Some("copy")
+    }
+    if p.copied is .Some(c) && c.0 == id && p.env.now < c.1 { v.wake(c.1) }
+    v.close()
+    if pressed is .Some(action) { p.events.push(.Code { action: action.clone(), code: code.text(), language: code.language.clone(), id: code.id.clone() }) }
+}
+
+priv fn code_button<Msg>(mut v: native.View<Msg>, key: str, label: str, mark: icons.Icon, p: Page) -> bool {
+    let at = v.state(key)
+    let side = if p.env.touch { 36.0 } else { 24.0 }
+    let look = style.new().size(side, side).center().rounded(6.0).cursor(.Pointer)
+    if at.pressed { look = (move look).bg(p.shade(0.14)) } else if at.hovered { look = (move look).bg(p.shade(0.08)) }
+    look = p.dress((move look).color(p.c.muted_foreground), .CodeButton)
+    let ink = look.text.color
+    let pressed = v.open_press(key, ring(move look, at, p.c), label: label.clone())
+    icon(mut v, "icon", mark, size: 14.0, color: ink)
+    v.close()
+    pressed
+}
+
+// ---- formulas ----
+
+/// The fonts that a formula looks for its letters in: those made for formulas on each system, then any.
+priv const MATH: str = "STIX Two Math, Cambria Math, Latin Modern Math, Noto Sans Math, FreeSerif, serif"
+
+/// A formula in the middle of its own lines, which scrolls where it is wider than the text. One that
+/// cannot be laid out is its TeX as readable text.
+priv fn draw_formula<Msg>(mut v: native.View<Msg>, flow: textview.Flow, tex: str, mut p: Page) {
+    let size = (p.size * 1.2).round()
+    let .Some(f) = markup.typeset_formula(tex, true, size) else {
+        let _ = draw_flow(mut v, "text", flow, style.new().font_size(size).text_align(.Center), mut p)
+        return
+    }
+    let ink = v.text_style().color
+    let d = draw.new()
+    d.fill_color(ink)
+    d.push(.Align { x: .Start, y: .Alphabetic })
+    let letters = 0.0
+    for m in f.marks {
+        match m {
+            .Glyph { x, y, size: own, code, .. } => {
+                if letters != own { letters = own; d.push(.Font(style.TextStyle { size: own, family: MATH })) }
+                let letter = ""
+                letter.push_scalar(code)
+                d.text(letter, x, y)
+            }
+            .Text { x, y, size: own, text } => {
+                d.push(.Font(style.TextStyle { size: own, family: MATH }))
+                letters = 0.0
+                d.text(text, x, y)
+            }
+            .Rule { x, y, width, height } => d.fill_rect(layout.Rect { x, y, w: width, h: height })
+        }
+    }
+    let scroll = style.new()
+    scroll.box.overflow_x = .Scroll
+    scroll.box.overflow_y = .Hidden
+    scroll.box.max_width = .Percent(1.0)
+    let _ = v.open("scroll", (move scroll).ltr().self_align(.Center), native.WANTS_SCROLL, native.Access {}, .Scroll(native.ScrollAxes { x: true, y: false, bars: false }))
+    let rev = std.hash.wyhash("$tex $size ${ink.rgba}", 0)
+    v.canvas("formula", style.new().size(f.width.ceil(), f.height.ceil()).shrink(0.0), move d, rev)
+    v.close()
+}
+
+// ---- tables ----
+
+/// A table as wide as the text, or wider with a scroll bar where its columns need that to be read.
+priv fn draw_table<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, key: str, table: textview.Table, mut p: Page, parts: P) {
+    let id = v.open(key, style.new())
+    if parts.wants(.AboveTable, "") {
+        let texts: Vec<Vec<str>> = []
+        if table.head.len() > 0 { texts.push([cell_text(c) for c in table.head]) }
+        for row in table.rows { texts.push([cell_text(c) for c in row]) }
+        let _ = parts.draw(mut v, .AboveTable(move texts))
+    }
+    let room = match v.size_of(id) { .Some(s) => s.w, .None => p.room }
+    let size = p.em(0.933)
+    let widths = table.widths((room - 1.0).max(100.0), size)
+    let whole = 1.0
+    for w in widths { whole += w }
+    let scroll = style.new()
+    scroll.box.overflow_x = .Scroll
+    scroll.box.overflow_y = .Hidden
+    let at = v.open("scroll", move scroll, native.WANTS_SCROLL, native.Access {}, .Scroll(native.ScrollAxes { x: true, y: false, bars: p.table_bars }))
+    let _ = v.scroll_of(at)
+    let look = style.new().w(whole).shrink(0.0).self_align(.Start).font_size(size).line_height((size * 1.55).round())
+    look.box.border.top = .Px(1.0)
+    look.look.border_top = p.c.border
+    if v.is_rtl() { look.box.border.right = .Px(1.0); look.look.border_right = p.c.border }
+    else { look.box.border.left = .Px(1.0); look.look.border_left = p.c.border }
+    let _ = v.open("grid", p.dress(move look, .Table), 0, native.Access { role: .Table })
+    if table.head.len() > 0 {
+        let head = p.dress(p.dress(style.new().row().bg(p.c.muted).weight(500).color(p.c.muted_foreground).font_size(p.em(0.87)), .TableRow), .TableHead)
+        let _ = v.open("head", move head, 0, native.Access { role: .Row })
+        draw_cells(mut v, table, table.head, widths, .ColumnHeader, mut p, parts)
+        v.close()
+    }
+    for i in 0..table.rows.len() {
+        let _ = v.open("$i", p.dress(style.new().row(), .TableRow), 0, native.Access { role: .Row })
+        draw_cells(mut v, table, table.rows[i], widths, .Cell, mut p, parts)
+        v.close()
+    }
+    v.close()
+    v.close()
+    v.close()
+}
+
+priv fn cell_text(c: textview.Cell) -> str {
+    let out = ""
+    for b in c.bits { match b { .Text(f) => out.push(f.text), .Pictures(all) => for x in all { out.push(x.image.alt) } } }
+    move out
+}
+
+priv fn draw_cells<Msg, P: TextParts<Msg>>(
+    mut v: native.View<Msg>, table: textview.Table, row: Vec<textview.Cell>, widths: Vec<f64>, role: native.Role, mut p: Page, parts: P,
+) {
+    let column: u64 = 0
+    for i in 0..row.len() {
+        let w = 0.0
+        for k in column..std.num.min<u64>(column + row[i].span, widths.len()) { w += widths[k] }
+        let align = table.align.get(column) ?? .None
+        column += row[i].span
+        let look = style.new().w(w).shrink(0.0).pad_x(12.0).pad_y(8.0)
+        look.box.border.bottom = .Px(1.0)
+        look.look.border_bottom = p.c.border
+        if v.is_rtl() { look.box.border.left = .Px(1.0); look.look.border_left = p.c.border }
+        else { look.box.border.right = .Px(1.0); look.look.border_right = p.c.border }
+        look = p.dress(move look, .TableCell)
+        if role == .ColumnHeader { look = p.dress(move look, .HeadCell) }
+        let _ = v.open("c$i", move look, 0, native.Access { role })
+        for b in 0..row[i].bits.len() {
+            match row[i].bits[b] {
+                .Text(flow) => { let _ = draw_flow(mut v, "$b", flow, style.new(), mut p, align) }
+                .Pictures(all) => draw_pictures(mut v, "$b", all, mut p, parts)
+            }
+        }
+        v.close()
+    }
+}
+
+// ---- pictures ----
+
+/// The file that shows the picture `src`, if there is one. Of files that the text names only those of this
+/// computer count: asking another one for a file tells it who the user is.
+priv fn picture_file(src: str, files: Vec<PictureFile>, by_name: bool, os: native.Os) -> Option<str> {
+    for f in files { if f.src == src { return .Some(f.file.clone()) } }
+    if src.starts_with("data:") { return .Some(src.clone()) }
+    if !by_name || src.is_empty() || src.starts_with("//") || src.starts_with("\\\\") { return .None }
+    if appdata.is_file_url(src) {
+        let path = appdata.file_path(src, if os == .Windows { .Windows } else { .Linux })?
+        return if path.starts_with("\\\\") { .None } else { .Some(path) }
+    }
+    if scheme_of(src) != "path" { .None } else { .Some(src.clone()) }
+}
+
+/// Pictures beside each other as far as there is room, none wider than the text.
+priv fn draw_pictures<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, key: str, all: Vec<textview.Picture>, mut p: Page, parts: P) {
+    let id = v.open(key, style.new().gap(8.0))
+    let room = match v.size_of(id) { .Some(s) => s.w, .None => p.room }
+    // The size of each. One that is not known yet is measured out of sight and shows in the next moment.
+    let sizes: Vec<Option<layout.Size>> = []
+    for i in 0..all.len() {
+        let image = all[i].image
+        let .Some(file) = picture_file(image.src, p.files, p.picture_files, p.env.os) else { sizes.push(.None); continue }
+        if !p.sizes.contains(file) {
+            let _ = v.open("probe-$i", style.new().absolute().size(1.0, 1.0).clip().opacity(0.0), 0, native.Access { hidden: true })
+            let probe = v.add("image", .Image, style.new().shrink(0.0).self_align(.Start), .Image(native.Image { uri: file.clone() }))
+            v.close()
+            if v.size_of(probe) is .Some(s) { p.sizes.insert(file.clone(), s) }
+        }
+        sizes.push(if p.sizes.lookup(file) is .Some(s) { fitted(image, s, room) } else { .Some(layout.Size {}) })
+    }
+    let used: f64 = 0.0
+    let line: u64 = 0
+    for i in 0..all.len() {
+        let w = if sizes[i] is .Some(s) { s.w } else { room.min(320.0) }
+        if i == 0 || used + 8.0 + w > room {
+            if i > 0 { v.close() }
+            let _ = v.open("line-$line", style.new().row().items(.End).gap(8.0))
+            line += 1
+            used = w
+        } else { used += 8.0 + w }
+        draw_picture(mut v, "$i", all[i], sizes[i], mut p, parts)
+    }
+    if all.len() > 0 { v.close() }
+    v.close()
+}
+
+/// The size to show a picture at that is `own` large by itself. `.None` for one that cannot be read.
+priv fn fitted(image: markup.Image, own: layout.Size, room: f64) -> Option<layout.Size> {
+    if own.w <= 0.0 || own.h <= 0.0 { return .None }
+    let w = own.w
+    let h = own.h
+    if image.width is .Some(l) { w = length_of(l, room); h = w * own.h / own.w }
+    if image.height is .Some(l) { h = length_of(l, own.h); if image.width.is_none() { w = h * own.w / own.h } }
+    if w > room && room > 0.0 { h = h * room / w; w = room }
+    .Some(layout.Size { w: w.round(), h: h.round() })
+}
+
+priv fn length_of(l: markup.ImageLength, whole: f64) -> f64 { match l { .Points(x) => x, .Fraction(x) => x * whole } }
+
+priv fn draw_picture<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, key: str, picture: textview.Picture, size: Option<layout.Size>, mut p: Page, parts: P) {
+    let image = picture.image
+    let link = !picture.url.is_empty()
+    let live = link || p.press_pictures
+    let at = v.state(key)
+    let look = style.new().shrink(0.0).max_w(p.room.max(1.0)).rounded(8.0)
+    if live { look = (move look).cursor(.Pointer) }
+    let wants = if live { native.WANTS_PRESS | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP } else { 0 }
+    let access = native.Access { role: if link { .Link } else if live { .Button } else { .None }, label: if live { image.alt.clone() } else { "" }, hint: if link { picture.url.clone() } else { "" } }
+    let id = v.open(key, ring(move look, at, p.c), wants, move access)
+    if v.take(id) is .Some(.Press { mods, .. }) {
+        if link { p.press(textview.Link { url: picture.url.clone(), title: picture.title.clone() }, mods) } else { p.events.push(.Picture { src: image.src.clone(), alt: image.alt.clone() }) }
+    }
+    // The menu asked for on the picture of a link is about that link.
+    let below = v.bounds_of(id) ?? layout.Rect {}
+    let on = p.asked is .Some(q) && q.x >= below.x && q.x < below.x + below.w && q.y >= below.y && q.y < below.y + below.h
+    if link && (on || (p.on_menu is .Some(m) && m.text == id)) {
+        p.menu_here = true
+        p.on_menu = .Some(textview.Spot { text: id })
+        p.menu_link = .Some(textview.Link { url: picture.url.clone(), title: picture.title.clone() })
+    }
+    if link && at.focused {
+        p.focused = .Some((textview.Spot { text: id }, id))
+        if p.on_menu.is_none() { p.menu_link = .Some(textview.Link { url: picture.url.clone(), title: picture.title.clone() }) }
+    }
+    if !(parts.wants(.Picture, "") && parts.draw(mut v, .Picture(image.clone())) is .Own) {
+        let file = picture_file(image.src, p.files, p.picture_files, p.env.os)
+        if size is .Some(s) && file is .Some(uri) {
+            v.image("image", native.Image { uri: uri.clone(), fit: .Fill }, p.dress(style.new().size(s.w, s.h).rounded(8.0).clip(), .Picture), image.alt)
+        } else {
+            // What it would show, where it cannot be shown.
+            let says = if image.alt.is_empty() { image.src.clone() } else { image.alt.clone() }
+            let _ = v.open("alt", p.dress(style.new().row().items(.Center).gap(8.0).pad_x(10.0).pad_y(6.0).rounded(8.0).bg(p.c.muted).color(p.c.muted_foreground).font_size(p.em(0.87)).line_height(p.em(1.35)), .MissingPicture))
+            icon(mut v, "icon", icons.IMAGE)
+            v.text("text", says, style.new().truncate().shrink(1.0))
+            v.close()
+        }
+    }
+    v.close()
+    if link { link_hint(mut v, key, picture.url, picture.title, 0.0, p.hints) }
+}

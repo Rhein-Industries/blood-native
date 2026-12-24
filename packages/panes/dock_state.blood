@@ -1,0 +1,247 @@
+// Ported from nsh crates/nsh-base/src/dock/{state,state_convert}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A dock layout as GPUI apps and nsh write it to their files. The names in it are fixed, as files of
+/// users have them: `StackPanel` and `TabPanel` for splits and groups, any other name for a panel,
+/// and `left_dock`, `right_dock` and `bottom_dock` for the docks there are.
+///
+/// ```
+/// let text = layout.to_state({ key => panes.PanelState.leaf(key) }).encode()
+/// let layout = panes.DockLayout.from_state(panes.DockState.decode(text)?, { p => p.key() })
+/// ```
+///
+/// Ids are not part of it, nor whether a dock is collapsible. An app that keeps data of its own with
+/// a panel puts it in the `info` of its leaf, and gets it back with it. It should also keep the leaves
+/// of panels it does not know, and write them back as they were.
+namespace panes
+
+/// A whole area as saved.
+@derive(Eq) pub struct DockState {
+    /// The app's number for the data in its panels, to tell files of an older structure apart.
+    pub version: Option<u64> = .None
+    pub center: PanelState = PanelState {}
+    /// One for each side at most.
+    pub docks: Vec<SavedDock> = []
+}
+
+@derive(Eq) pub struct SavedDock {
+    pub side: Side
+    pub panel: PanelState
+    pub size: f64 = DOCK_SIZE
+    pub open: bool = true
+}
+
+/// A split, a group or a panel.
+@derive(Eq) pub struct PanelState {
+    /// `StackPanel`, `TabPanel`, or the app's name for the kind of panel.
+    pub panel_name: str = ""
+    pub children: Vec<PanelState> = []
+    pub info: PanelInfo = .Panel(.Null)
+}
+
+@derive(Eq) pub enum PanelInfo {
+    /// A split: the size of each child, 0 for one that shares the rest, and 0 for a horizontal axis or
+    /// 1 for a vertical one.
+    Stack { sizes: Vec<f64>, axis: u64 }
+    /// A group.
+    Tabs { active_index: u64 }
+    /// A panel, with whatever the app keeps of it.
+    Panel(std.json.Value)
+}
+
+const SPLIT_NAME: str = "StackPanel"
+const GROUP_NAME: str = "TabPanel"
+
+/// The panel `key`, of the kind `panel_name`. Its key goes into its info as `id`.
+pub fn PanelState.leaf(key: str, panel_name: str = "Panel") -> PanelState {
+    let o = std.json.object()
+    set(mut o, "id", words(key))
+    PanelState { panel_name: panel_name.clone(), info: .Panel(o.finish()) }
+}
+
+/// The key that `leaf` wrote, or else the name of the panel's kind.
+pub fn PanelState.key(p: PanelState) -> str {
+    if p.info is .Panel(info) && info.get_view("id") is .Some(id) && id.as_str() is .Some(key) { return key }
+    p.panel_name.clone()
+}
+
+/// An empty group used to be written without the info of a group.
+priv fn PanelState.is_empty_group(p: PanelState) -> bool { p.panel_name == GROUP_NAME && p.info is .Panel(_) }
+
+// --- From and to a layout ---------------------------------------------------
+
+/// The layout as saved, with `leaf` for each of its panels.
+pub fn DockLayout.to_state(l: DockLayout, leaf: str -> PanelState) -> DockState {
+    let own = l.clone().normalized()
+    let leaves = [leaf(p) for p in own.panels()]
+    // The first one is last, to be taken off as the trees are written.
+    leaves.reverse()
+    DockState {
+        center: node_to_state(own.center, mut leaves)
+        docks: [SavedDock { side: d.side, panel: node_to_state(d.root, mut leaves), size: d.size, open: d.open } for d in own.docks]
+    }
+}
+
+priv fn node_to_state(n: DockNode, mut leaves: Vec<PanelState>) -> PanelState {
+    if n.axis() is .Some(axis) {
+        let sizes = [c.size ?? 0.0 for c in n.children]
+        return PanelState {
+            panel_name: SPLIT_NAME
+            children: [node_to_state(c, mut leaves) for c in n.children]
+            info: .Stack { sizes, axis: if axis == .Horizontal { 0 } else { 1 } }
+        }
+    }
+    PanelState {
+        panel_name: GROUP_NAME
+        children: [leaves.try_pop() ?? PanelState {} for _ in n.panels]
+        info: .Tabs { active_index: n.active }
+    }
+}
+
+/// The saved layout, with `key` for each of its panels. A key given twice counts the first time.
+///
+/// Files that other versions wrote are read too: a group in a group gives its panels to it, and a
+/// panel right in a split gets a group of its own.
+pub fn DockLayout.from_state(s: DockState, key: PanelState -> str) -> DockLayout {
+    let leaves: Vec<PanelState> = []
+    leaves_into(s.center, mut leaves)
+    for d in s.docks { leaves_into(d.panel, mut leaves) }
+    let keys = [key(p) for p in leaves]
+    keys.reverse()
+    let l = DockLayout { center: node_from_state(s.center, mut keys) }
+    for d in s.docks {
+        l.docks.push(Dock { side: d.side, root: node_from_state(d.panel, mut keys), size: d.size, open: d.open })
+    }
+    l.normalized()
+}
+
+/// The panels in `p`, in order.
+priv fn leaves_into(p: PanelState, mut out: Vec<PanelState>) {
+    if p.info is .Panel(_) {
+        if !p.is_empty_group() { out.push(p.clone()) }
+        return
+    }
+    for c in p.children { leaves_into(c, mut out) }
+}
+
+priv fn node_from_state(p: PanelState, mut keys: Vec<str>) -> DockNode {
+    if p.info is .Stack { sizes, axis } {
+        let n = DockNode { kind: .Split(if axis == 0 { .Horizontal } else { .Vertical }) }
+        for i in 0..p.children.len() {
+            let c = node_from_state(p.children[i], mut keys)
+            c.size = if i < sizes.len() { positive(.Some(sizes[i])) } else { .None }
+            n.children.push(move c)
+        }
+        return n
+    }
+    let count: Vec<PanelState> = []
+    leaves_into(p, mut count)
+    let n = DockNode { panels: [keys.try_pop() ?? "" for _ in count] }
+    if p.info is .Tabs { active_index } { n.active = active_index }
+    move n
+}
+
+// --- JSON -------------------------------------------------------------------
+
+pub fn DockState.to_json(s: DockState) -> std.json.Value {
+    let o = std.json.object()
+    set(mut o, "version", if s.version is .Some(v) { std.json.Value.from_u64(v) } else { .Null })
+    set(mut o, "center", s.center.to_json())
+    for d in s.docks {
+        let dock = std.json.object()
+        set(mut dock, "panel", d.panel.to_json())
+        set(mut dock, "placement", words(side_key(d.side)))
+        set(mut dock, "size", std.json.Value.from_f64(d.size))
+        set(mut dock, "open", .Bool { value: d.open })
+        set(mut o, "${side_key(d.side)}_dock", dock.finish())
+    }
+    o.finish()
+}
+
+/// The text of the file.
+pub fn DockState.encode(s: DockState) -> str { s.to_json().encode() }
+
+pub fn PanelState.to_json(p: PanelState) -> std.json.Value {
+    let info = std.json.object()
+    match p.info {
+        .Stack { sizes, axis } => {
+            let stack = std.json.object()
+            set(mut stack, "sizes", list([std.json.Value.from_f64(x) for x in sizes]))
+            set(mut stack, "axis", std.json.Value.from_u64(axis))
+            set(mut info, "stack", stack.finish())
+        }
+        .Tabs { active_index } => {
+            let tabs = std.json.object()
+            set(mut tabs, "active_index", std.json.Value.from_u64(active_index))
+            set(mut info, "tabs", tabs.finish())
+        }
+        .Panel(data) => set(mut info, "panel", data.clone())
+    }
+    let o = std.json.object()
+    set(mut o, "panel_name", words(p.panel_name))
+    set(mut o, "children", list([c.to_json() for c in p.children]))
+    set(mut o, "info", info.finish())
+    o.finish()
+}
+
+/// Reads what `to_json` writes. A dock is where the field that has it says, and fields that are not
+/// known are passed over.
+pub fn DockState.from_json(v: std.json.Value) -> DockState fails { BadLayout } {
+    if !v.is_object() { fail expected("", "a layout", v) }
+    let center = needed(v, "center", "")?
+    let s = DockState { center: panel_from_json(center, "`center`: ", 0)? }
+    if field(v, "version") is .Some(x) { s.version = .Some(whole(x, "`version`: ")?) }
+    for side in [Side.Left, Side.Right, Side.Bottom] {
+        let key = "${side_key(side)}_dock"
+        let .Some(d) = field(v, key) else { continue }
+        let at = "`$key`: "
+        if !d.is_object() { fail expected(at, "a dock", d) }
+        let panel = needed(d, "panel", at)?
+        let size = needed(d, "size", at)?
+        let open = needed(d, "open", at)?
+        s.docks.push(SavedDock {
+            side
+            panel: panel_from_json(panel, "$at`panel`: ", 0)?
+            size: number(size, "$at`size`: ")?
+            open: flag(open, "$at`open`: ")?
+        })
+    }
+    move s
+}
+
+/// Reads the text of a file.
+pub fn DockState.decode(text: str) -> DockState fails { BadLayout } {
+    let v = parsed(text)?
+    DockState.from_json(v)?
+}
+
+pub fn PanelState.from_json(v: std.json.Value) -> PanelState fails { BadLayout } { panel_from_json(v, "", 0)? }
+
+priv fn panel_from_json(v: std.json.Value, at: str, depth: u64) -> PanelState fails { BadLayout } {
+    if depth > MAX_NESTING { fail BadLayout { message: "${at}panels nested deeper than $MAX_NESTING" } }
+    if !v.is_object() { fail expected(at, "a panel", v) }
+    let name = needed(v, "panel_name", at)?
+    let info = needed(v, "info", at)?
+    let p = PanelState { panel_name: text(name, "$at`panel_name`: ")?, info: info_from_json(info, "$at`info`: ")? }
+    let children = needed(v, "children", at)?
+    for i in 0..length(children, "$at`children`: ")? {
+        if children.at_view(i) is .Some(c) { p.children.push(panel_from_json(c, "$at`children`: [$i]: ", depth + 1)?) }
+    }
+    move p
+}
+
+priv fn info_from_json(v: std.json.Value, at: str) -> PanelInfo fails { BadLayout } {
+    if field(v, "stack") is .Some(stack) {
+        let xs = needed(stack, "sizes", "$at`stack`: ")?
+        let axis = needed(stack, "axis", "$at`stack`: ")?
+        let sizes: Vec<f64> = []
+        for i in 0..length(xs, "$at`stack`: `sizes`: ")? {
+            if xs.at_view(i) is .Some(x) { sizes.push(number(x, "$at`stack`: `sizes`: [$i]: ")?) }
+        }
+        return .Stack { sizes, axis: whole(axis, "$at`stack`: `axis`: ")? }
+    }
+    if field(v, "tabs") is .Some(tabs) {
+        let active = needed(tabs, "active_index", "$at`tabs`: ")?
+        return .Tabs { active_index: whole(active, "$at`tabs`: `active_index`: ")? }
+    }
+    if v.get_view("panel") is .Some(data) { return .Panel(data.to_owned()) }
+    fail expected(at, "`stack`, `tabs` or `panel`", v)
+}

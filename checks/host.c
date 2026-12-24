@@ -537,7 +537,9 @@ static long in_use(void) {
     return (long)((m.uordblks + m.hblkhd) / 1024);
 }
 
-static void many_updates(uint32_t updates) {
+/* Without drawing, what is in use has to stay the same to the end. Drawing fills the caches of Cairo
+ * and Pango for a long time, so there only the size of the process is looked at. */
+static void many_updates(uint32_t updates, gboolean drawn) {
     long at[5], used[5];
     quick = TRUE;
     for (uint32_t i = 0; i < updates; i++) {
@@ -554,12 +556,11 @@ static void many_updates(uint32_t updates) {
         u8(BN_OP_FOCUS); u64(1 + roll(24));
         end();
         poke();
-        /* Drawing takes far longer than the rest, so not every update waits for it. */
-        if (i % 10 == 0) drain(15);
+        if (drawn) drain(i % 10 ? 0 : 15);
         begin();
         for (uint64_t id = 1; id < 25; id++) remove_it(id);
         end();
-        if (i % 10 == 0) drain(0);
+        drain(0);
         if (i % (updates / 5) == updates / 5 - 1) {
             uint32_t fifth = i / (updates / 5);
             at[fifth] = resident();
@@ -567,7 +568,8 @@ static void many_updates(uint32_t updates) {
             fprintf(stderr, "      %u updates: %ld KiB resident, %ld KiB in use (%.0f ms)\n", i + 1, at[fifth], used[fifth], bn_now());
         }
     }
-    check(at[4] - at[1] < at[1] / 20 && used[4] - used[1] < used[1] / 50, "memory levels off");
+    if (drawn) check(at[4] - at[1] < at[1] / 20, "memory levels off while the views are drawn");
+    else check(used[4] - used[1] < used[1] / 200, "views that come and go leave nothing behind");
 }
 
 /* ---- drawings ---- */
@@ -836,7 +838,9 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "broken")) {
         broken_bytes(100 * seeds);
     } else {
-        many_updates(argc > 2 ? (uint32_t)atoi(argv[2]) : 10000);
+        uint32_t updates = argc > 2 ? (uint32_t)atoi(argv[2]) : 10000;
+        many_updates(updates, FALSE);
+        many_updates(updates / 2, TRUE);
     }
     bn_close();
     check(complaints == 0, "GTK had nothing to complain about");

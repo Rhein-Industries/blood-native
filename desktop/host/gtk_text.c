@@ -182,9 +182,12 @@ static gboolean is_unused(gpointer css, gpointer rule, gpointer data) {
     return ((BnRule *)rule)->uses == 0;
 }
 
+/* GTK keeps every class name it has ever seen, so the names of rules that are gone are used again. */
+static GPtrArray *free_names;
+
 static void drop_rule(gpointer r) {
     BnRule *rule = r;
-    g_free(rule->name);
+    g_ptr_array_add(free_names, rule->name);
     g_free(rule->css);
     g_free(rule);
 }
@@ -247,7 +250,10 @@ static void load_sheet(void) {
 
 BnRule *bn_rule(BnTextStyle t, uint32_t hint) {
     static guint count;
-    if (!rules) rules = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, drop_rule);
+    if (!rules) {
+        rules = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, drop_rule);
+        free_names = g_ptr_array_new();
+    }
     char *css = css_of(t, hint);
     BnRule *rule = g_hash_table_lookup(rules, css);
     if (rule) { g_free(css); return rule; }
@@ -258,7 +264,7 @@ BnRule *bn_rule(BnTextStyle t, uint32_t hint) {
     while (g_hash_table_iter_next(&i, NULL, &r)) unused += ((BnRule *)r)->uses == 0;
     if (unused >= most_unused) g_hash_table_foreach_remove(rules, is_unused, NULL);
     rule = g_new0(BnRule, 1);
-    rule->name = g_strdup_printf("bn-text-%u", count++);
+    rule->name = free_names->len ? g_ptr_array_steal_index_fast(free_names, free_names->len - 1) : g_strdup_printf("bn-text-%u", count++);
     rule->css = css;
     g_hash_table_insert(rules, css, rule);
     load_sheet();

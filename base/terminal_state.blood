@@ -49,7 +49,8 @@ pub enum TerminalMsg {
     Leave
     /// The secondary button was pressed, and the program wants to know.
     Secondary(layout.Point)
-    Wheel(native.Wheel)
+    /// The wheel turned with the pointer at `at`.
+    Wheel { turn: native.Wheel, at: layout.Point }
     /// Time went by, for what changes by itself.
     Tick
     /// The scroll bar was dragged until this line is the first.
@@ -82,7 +83,8 @@ pub enum TerminalSearch { Query(str), Case, Next, Previous, Close }
     priv guards_paste: bool
 }
 
-@derive(Copy, Eq) priv enum TerminalPlace { Text, Query }
+/// `Back` is the text after the search, also in a read-only terminal.
+@derive(Copy, Eq) priv enum TerminalPlace { Text, Back, Query }
 
 priv struct TerminalFind { query: str = "", match_case: bool = false }
 
@@ -127,6 +129,10 @@ pub struct TerminalState {
     /// Where the pointer went down, and whether it stayed there since.
     priv down: layout.Point = layout.Point {}
     priv taps: bool = false
+    /// A button is down, as far as the terminal knows.
+    priv held: bool = false
+    /// When the wheel last moved the lines.
+    priv wheeled: f64 = -1000.0
     /// How fast the finger moves the text, in points a millisecond, and when it was last seen to.
     priv speed: f64 = 0.0
     priv moved: f64 = 0.0
@@ -234,7 +240,7 @@ pub fn TerminalState.close_search(mut s: TerminalState) {
     if s.find.is_none() { return }
     s.find = .None
     s.found = s.view.find("", false)
-    s.wants = .Some(.Text)
+    s.wants = .Some(.Back)
     s.refresh()
 }
 
@@ -296,9 +302,12 @@ pub fn TerminalState.update<Msg>(mut s: TerminalState, move msg: TerminalMsg, mu
             out.append_cloned(s.view.mouse_up(p).events)
             out
         }
-        .Wheel(w) => {
+        .Wheel { turn: w, at } => {
+            s.at = at
             let dy = if w.precise { w.dy } else { w.dy * WHEEL_ROWS * s.cell.h }
-            s.view.wheel(termview.Wheel { at: s.at, dy, stepped: !w.precise, mods: terminal_mods(w.mods) }).events.clone()
+            let reply = s.view.wheel(termview.Wheel { at, dy, stepped: !w.precise, mods: terminal_mods(w.mods) })
+            if reply.used { s.wheeled = now }
+            reply.events.clone()
         }
         .Tick => { s.glide(now); s.view.tick(now) }
         .First(line) => { let _ = s.view.scroll_to(line); [] }
@@ -331,6 +340,8 @@ priv fn TerminalState.take_look(mut s: TerminalState, move l: TerminalLook) -> V
         read_only: l.read_only
         word_characters: l.words.clone()
     }
+    // The model forgets it then, too.
+    if l.read_only { s.typed = "" }
     s.look = .Some(move l)
     s.view.update(move options)
 }
@@ -383,6 +394,8 @@ priv fn TerminalState.refresh(mut s: TerminalState) {
 }
 
 priv fn TerminalState.take_typed(mut s: TerminalState, text: str, now: f64) -> Vec<termview.Event> {
+    // What a read-only terminal did not send it does not send later either.
+    if s.view.options().read_only { return [] }
     s.typed = "${s.typed}$text"
     let out = s.view.input(s.typed, now)
     if s.typed.len() > TYPED { out.append_cloned(s.view.clear_input()) }
@@ -514,6 +527,13 @@ priv fn TerminalState.take_pointer(mut s: TerminalState, p: native.Pointer, now:
     let opens = touch && p.phase == .Up && terminal_opens(s, p)
     s.at = p.at
     s.mods = p.mods
+    if p.phase == .Hover && s.held {
+        // The button came up where nobody told of it, while the terminal was disabled or something covered it.
+        let q = termview.Pointer { at: p.at, mods: terminal_mods(p.mods) }
+        s.held = false
+        return without_links(s.view.mouse_up(q).events)
+    }
+    s.held = p.phase == .Down || p.phase == .Move
     match p.phase {
         .Down => {
             s.down = p.at
@@ -554,14 +574,16 @@ priv fn TerminalState.take_pointer(mut s: TerminalState, p: native.Pointer, now:
     match p.phase {
         .Down => s.view.mouse_down(q, now).events.clone()
         .Up => s.view.mouse_up(q).events.clone()
-        .Cancel => {
-            // It was no click, so it opens no link.
-            let out: Vec<termview.Event> = []
-            for e in s.view.mouse_up(q).events { if !(e is .Open(_)) { out.push(e.clone()) } }
-            out
-        }
+        .Cancel => without_links(s.view.mouse_up(q).events)
         .Move | .Hover => s.view.mouse_move(q, now).events.clone()
     }
+}
+
+/// What a button that came up means where it was no click, so it opens no link.
+priv fn without_links(events: [termview.Event]) -> Vec<termview.Event> {
+    let out: Vec<termview.Event> = []
+    for e in events { if !(e is .Open(_)) { out.push(e.clone()) } }
+    out
 }
 
 /// Moves the text on, slower and slower, until it stops or is at its end.
@@ -588,7 +610,7 @@ priv fn terminal_reports(s: TerminalState) -> bool { s.view.modes().mouse_tracki
 
 /// Whether the pointer at `at` makes a difference while no button is down.
 priv fn terminal_minds(s: TerminalState, p: native.Pointer) -> bool {
-    if terminal_reports(s) || p.mods != s.mods { return true }
+    if s.held || terminal_reports(s) || p.mods != s.mods { return true }
     s.view.link_at(p.at) != s.view.hovered_link()
 }
 

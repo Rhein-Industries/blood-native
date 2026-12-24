@@ -2,8 +2,11 @@
 /// The programs the tool runs: Blood's compiler, git, the packaging tools and the app itself.
 namespace blood_native
 
-/// What a command works with: the machine's files, its programs, the environment and the terminal.
-priv bundle Shell = { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+/// What a command works with: the machine's files, its programs, the environment, the terminal and the
+/// signals that stop it.
+priv bundle Shell = { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+/// What a step works with.
+priv bundle Steps = { std.sys.Process, std.sys.Signals, std.sys.Stdio }
 
 /// How often a waiting command looks at its child, its signals and its spinner.
 const TICK: u64 = 80_000_000
@@ -75,8 +78,8 @@ pub enum Keep {
 }
 
 /// Runs a step of the tool and returns what it printed and how it ended. A spinner with `label` turns
-/// while it runs.
-pub fn Voice.run_step(v: Voice, label: str, c: std.sys.Command, keep: Keep = .Together) -> std.sys.Output needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+/// while it runs. A signal that asks this tool to end stops the step and fails without a message.
+pub fn Voice.run_step(v: Voice, label: str, c: std.sys.Command, keep: Keep = .Together) -> std.sys.Output needs { Steps } fails { Problem } {
     v.debug(command_line(c))
     let through = v.verbose && keep == .Together
     let options = std.sys.SpawnOptions {
@@ -84,18 +87,48 @@ pub fn Voice.run_step(v: Voice, label: str, c: std.sys.Command, keep: Keep = .To
         stderr: if through { .Inherit } else if keep == .Apart { .Capture } else { .MergeStdout },
         own_group: false, reset_sigpipe: true,
     }
-    let child = std.sys.spawn_io(c, options) catch { std.sys.IoError { kind, path } => fail cannot_start(c, std.sys.IoError { kind, path }) }
+    let signals = watch_signals()?
+    match (try std.sys.spawn_io(c, options)) {
+        .Err(e) => {
+            unwatch(move signals)
+            fail cannot_start(c, e)
+        }
+        .Ok(child) => {
+            let end = v.attend(label, mut child, signals, through)
+            unwatch(move signals)
+            match end {
+                .Exited => {}
+                .Stopped(n) => {
+                    stop(move child)
+                    fail stopped_by(n)
+                }
+                .Lost => {
+                    child.abort()
+                    fail Problem { message: "lost track of ${c.program}" }
+                }
+            }
+            child.close() catch { std.sys.IoError { kind, path } => fail cannot_start(c, std.sys.IoError { kind, path }) }
+        }
+    }
+}
+
+/// How waiting for a step came to its end.
+@derive(Copy, Eq)
+priv enum StepEnd { Exited, Stopped(i32), Lost }
+
+/// Turns the spinner until the step or this tool ends, and takes it off the terminal.
+priv fn Voice.attend(v: Voice, label: str, mut child: std.sys.IoChild, signals: std.sys.SignalWatcher, through: bool) -> StepEnd needs { Steps } {
     let waited: u64 = 0
     let frame: u64 = 0
     let drawn = false
     let announced = false
-    let lost = false
-    loop {
+    let end = loop {
         match (try child.wait_within(TICK)) {
-            .Ok(.Some(_)) => break,
-            .Ok(.None) => {},
-            .Err(_) => { lost = true; break },
+            .Ok(.Some(_)) => break StepEnd.Exited
+            .Ok(.None) => {}
+            .Err(_) => break StepEnd.Lost
         }
+        if signal_of(signals) is .Some(n) { break StepEnd.Stopped(n) }
         waited += TICK
         if through { continue }
         if v.columns > 0 {
@@ -108,12 +141,18 @@ pub fn Voice.run_step(v: Voice, label: str, c: std.sys.Command, keep: Keep = .To
         }
     }
     if drawn { let _ = std.sys.Stdio.write_err_bytes("\r\u{1b}[2K") ?? () }
-    if lost {
-        child.abort()
-        fail Problem { message: "lost track of ${c.program}" }
-    }
-    child.close() catch { std.sys.IoError { kind, path } => fail cannot_start(c, std.sys.IoError { kind, path }) }
+    // The terminal's Ctrl-C ends the step as well, maybe before its signal is seen here.
+    if signal_of(signals) is .Some(n) { StepEnd.Stopped(n) } else { end }
 }
+
+/// The end of a command that the signal `n` stopped. The user knows why.
+priv fn stopped_by(n: i32) -> Problem { Problem { message: "", code: signal_code(n) } }
+
+/// What a shell reports for a program that this signal ended.
+priv fn signal_code(n: i32) -> u8 { if n >= 0 && n < 128 { 128 + n.to_u8() } else { 1 } }
+
+/// Whether the user stopped the command: there is nothing more to say or do then.
+fn Problem.is_stop(p: Problem) -> bool { p.message.is_empty() && p.code > 128 }
 
 /// One frame, cut to the terminal's width: a line that wraps could not be taken back.
 priv fn spinner_line(v: Voice, label: str, frame: u64, seconds: u64) -> str {
@@ -138,16 +177,15 @@ priv fn exit_code(e: std.sys.Exit) -> u8 {
 
 /// Runs a step that has to succeed. When it fails, `failed` is the reason, with what the program printed
 /// under it.
-pub fn Voice.must_run(v: Voice, label: str, c: std.sys.Command, failed: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { Problem } {
+pub fn Voice.must_run(v: Voice, label: str, c: std.sys.Command, failed: str) -> str needs { Steps } fails { Problem } {
     let out = v.run_step(label, c)?
     if succeeded(out.status) { return out.stdout.clone() }
     fail failure(failed, out)
 }
 
 priv fn failure(reason: str, out: std.sys.Output) -> Problem {
-    let said = out.stdout.trim_end()
     let why = if out.status is .Signal { number } { "$reason (signal $number)" } else { reason.clone() }
-    Problem { message: if said.is_empty() { why } else { "$why\n$said" }, code: 1 }
+    Problem { message: move why, details: out.stdout.trim_end() }
 }
 
 /// How a program that the user looks at came to its end.
@@ -217,7 +255,7 @@ priv fn unwatch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let _
 /// The code this tool ends with after the app did. An app that crashed is worth a word.
 pub fn Voice.report_ending(v: Voice, name: str, e: Ending) -> u8 needs { std.sys.Stdio } {
     match e {
-        .Stopped(n) => if n >= 0 && n < 128 { 128 + n.to_u8() } else { 1 },
+        .Stopped(n) => signal_code(n),
         .Ended(exit) => {
             if exit is .Signal { number } { v.error("$name was ended by signal $number${signal_name(number)}") }
             exit_code(exit)

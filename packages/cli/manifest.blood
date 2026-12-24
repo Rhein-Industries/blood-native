@@ -20,6 +20,8 @@ pub struct Dependency {
     pub name: str
     pub source: Source = .Member
     pub allow_ffi: bool = false
+    /// What it may use, such as `Fs`.
+    pub caps: Vec<str> = []
     /// Only for tests.
     pub for_tests: bool = false
 }
@@ -52,6 +54,7 @@ priv enum Node {
     /// A name or number as it stands there: `true`, `.Blood`, `3`.
     Word(str)
     List(Vec<Node>)
+    /// `Dep { name: "x" }`, or `.Path("x")`, whose fields have no names.
     Record { name: str, fields: Vec<NodeField> }
 }
 
@@ -61,16 +64,35 @@ priv struct NodeField { name: str, value: Node }
 /// Deeper than any real file, and shallow enough for the stack.
 const DEEPEST: u64 = 32
 
-priv struct NodeReader { bytes: Vec<u8>, at: u64 = 0, depth: u64 = 0 }
+priv struct NodeReader {
+    bytes: Vec<u8>
+    at: u64 = 0
+    depth: u64 = 0
+    /// The `Dep` and `Grant` records that were read, in order.
+    entries: Vec<Entry> = []
+    /// The place after the bracket of the file's `grants`.
+    grants: Option<u64> = .None
+    /// The place of the last closing brace.
+    end: u64 = 0
+}
+
+/// Where a record stands in the file.
+priv struct Entry { name: str, value: Node, from: u64, to: u64 }
 
 /// The file's only value. `file` names it in problems.
 priv fn read_node(text: str, file: str) -> Node fails { Problem } {
+    let (node, _) = read_places(text, file)?
+    node
+}
+
+/// The file's only value, and the reader that knows where things are in it.
+priv fn read_places(text: str, file: str) -> (Node, NodeReader) fails { Problem } {
     let r = NodeReader { bytes: std.bytes.of_str(text) }
     if r.bytes.view_of().starts_with(b"\xef\xbb\xbf") { r.at = 3 }
     let node = read_value(mut r) catch { Problem { message, .. } => fail Problem { message: "$file, line ${line_of(r)}: $message" } }
     skip_blank(mut r)
     if r.at < r.bytes.len() { fail Problem { message: "$file, line ${line_of(r)}: there is more after the end" } }
-    node
+    (move node, move r)
 }
 
 priv fn line_of(r: NodeReader) -> u64 {
@@ -100,8 +122,9 @@ priv fn read_value(mut r: NodeReader) -> Node fails { Problem } {
     r.depth += 1
     skip_blank(mut r)
     let b = next_byte(r)
-    let node: Node = if b == '"' {
-        .Text(read_quoted(mut r)?)
+    let from = r.at
+    let node: Node = if r.at_quote() {
+        .Text(read_text(mut r)?)
     } else if b == '[' {
         r.at += 1
         let items: Vec<Node> = []
@@ -119,9 +142,19 @@ priv fn read_value(mut r: NodeReader) -> Node fails { Problem } {
                 skip_blank(mut r)
                 if field.is_empty() || next_byte(r) != ':' { fail Problem { message: "a field and its value are expected" } }
                 r.at += 1
+                skip_blank(mut r)
+                if r.depth == 1 && field == "grants" && next_byte(r) == '[' { r.grants = .Some(r.at + 1) }
                 fields.push(NodeField { name: move field, value: read_value(mut r)? })
             }
-            .Record { name: move name, fields: move fields }
+            r.end = r.at - 1
+            let record = Node.Record { name: name.clone(), fields: move fields }
+            if name == "Dep" || name == "Grant" { r.entries.push(Entry { name: move name, value: record.clone(), from, to: r.at }) }
+            record
+        } else if next_byte(r) == '(' {
+            r.at += 1
+            let fields: Vec<NodeField> = []
+            while !read_end(mut r, ')')? { fields.push(NodeField { name: "", value: read_value(mut r)? }) }
+            if variant_of(name) == "Some" && fields.len() == 1 { fields[0].value.clone() } else { .Record { name: move name, fields: move fields } }
         } else {
             .Word(move name)
         }
@@ -149,25 +182,94 @@ priv fn read_name(mut r: NodeReader) -> str {
     std.text.from_utf8_lossy(r.bytes.view_of()[from..r.at])
 }
 
+/// The hashes between an `r` here and the quote after them, if this is a text without escapes.
+priv fn raw_hashes(r: NodeReader) -> Option<u64> {
+    if next_byte(r) != 'r' { return .None }
+    let at = r.at + 1
+    while at < r.bytes.len() && r.bytes[at] == '#' { at += 1 }
+    if at < r.bytes.len() && r.bytes[at] == '"' { .Some(at - r.at - 1) } else { .None }
+}
+
+priv fn NodeReader.at_quote(r: NodeReader) -> bool { next_byte(r) == '"' || raw_hashes(r) is .Some(_) }
+
+/// A text in any of Blood's ways to write one.
+priv fn read_text(mut r: NodeReader) -> str fails { Problem } {
+    if raw_hashes(r) is .Some(hashes) {
+        r.at += hashes + 2
+        return read_until(mut r, "\"${"#".repeat(hashes)}")?
+    }
+    if r.bytes.view_of()[r.at..].starts_with(b"\"\"\"") {
+        // The tool reads nothing that is written this way: finding its end is enough.
+        r.at += 3
+        return read_until(mut r, "\"\"\"")?
+    }
+    read_quoted(mut r)?
+}
+
+/// What stands before `end`, which is taken as well.
+priv fn read_until(mut r: NodeReader, end: str) -> str fails { Problem } {
+    let from = r.at
+    let mark = std.bytes.of_str(end)
+    while r.at < r.bytes.len() {
+        if r.bytes.view_of()[r.at..].starts_with(mark) {
+            let text = std.text.from_utf8_lossy(r.bytes.view_of()[from..r.at])
+            r.at += mark.len()
+            return text
+        }
+        r.at += 1
+    }
+    fail Problem { message: "a text is not closed" }
+}
+
 priv fn read_quoted(mut r: NodeReader) -> str fails { Problem } {
-    let out: Vec<u8> = []
+    let out = std.bytes.Bytes.new()
     r.at += 1
     while r.at < r.bytes.len() {
         let b = r.bytes[r.at]
         r.at += 1
-        if b == '"' { return std.text.from_utf8_lossy(out) }
+        if b == '"' { return std.text.from_utf8_lossy(out.view_of()) }
         if b == '\n' { break }
         if b == '\\' && r.at < r.bytes.len() {
             let e = r.bytes[r.at]
             r.at += 1
-            out.push(match e { 'n' => '\n', 't' => '\t', 'r' => '\r', _ => e })
+            match e {
+                'n' => out.push_byte('\n')
+                't' => out.push_byte('\t')
+                'r' => out.push_byte('\r')
+                '0' => out.push_byte(0)
+                'x' => { let _ = out.push_scalar(read_code(mut r, 2)) }
+                'u' => {
+                    if next_byte(r) == '{' { r.at += 1 }
+                    let _ = out.push_scalar(read_code(mut r, 6))
+                    if next_byte(r) == '}' { r.at += 1 }
+                }
+                _ => out.push_byte(e)
+            }
         } else {
             // Two dollars stand for one, and a single one is a dollar, too.
             if b == '$' && next_byte(r) == '$' { r.at += 1 }
-            out.push(b)
+            out.push_byte(b)
         }
     }
     fail Problem { message: "a text is not closed" }
+}
+
+/// The number that stands here in at most `most` hexadecimal digits.
+priv fn read_code(mut r: NodeReader, most: u64) -> u32 {
+    let code: u32 = 0
+    for _ in 0..most {
+        let b = std.text.ascii_lower(next_byte(r))
+        let digit: u8 = if std.text.is_ascii_digit(b) { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { break }
+        code = code * 16 + digit.to_u32()
+        r.at += 1
+    }
+    code
+}
+
+/// The end of a variant's name: `Git` for `.Git` and `DepSource.Git`.
+priv fn variant_of(name: str) -> str {
+    let parts = name.split(".")
+    parts[parts.len() - 1].clone()
 }
 
 priv fn Node.field(n: Node, name: str) -> Option<Node> {
@@ -200,18 +302,20 @@ priv fn read_dependency(n: Node, for_tests: bool) -> Option<Dependency> {
     let name = n.text("name")
     if name.is_empty() { return .None }
     let source: Source = match n.field("source") {
-        .Some(.Word(w)) => if w == ".Blood" { .Blood } else { .Member },
+        .Some(.Word(w)) => if variant_of(w) == "Blood" { .Blood } else { .Member },
         .Some(.Record { name: kind, fields }) => {
             let s = Node.Record { name: kind.clone(), fields: fields.clone() }
-            if kind == ".Path" {
-                .Path(s.text("path"))
+            if variant_of(kind) == "Path" {
+                .Path(if s.field("") is .Some(.Text(path)) { path.clone() } else { s.text("path") })
             } else {
                 .Git(GitSource { url: s.text("url"), rev: s.text("rev"), tag: s.text("tag"), branch: s.text("branch"), path: s.text("path") })
             }
         },
         _ => .Member,
     }
-    .Some(Dependency { name: move name, source: move source, allow_ffi: n.is_true("allow_ffi"), for_tests })
+    let caps: Vec<str> = []
+    for c in n.items("caps") { if c is .Word(w) { caps.push(variant_of(w)) } }
+    .Some(Dependency { name: move name, source: move source, allow_ffi: n.is_true("allow_ffi"), caps, for_tests })
 }
 
 pub fn Manifest.dependency(m: Manifest, name: str) -> Option<Dependency> {
@@ -227,6 +331,26 @@ pub fn Manifest.has_external(m: Manifest) -> bool {
 /// Whether something comes from a repository on this machine. Blood takes those only when told to.
 pub fn Manifest.has_local_git(m: Manifest) -> bool {
     m.deps.any { d => if d.source is .Git(g) { g.url.starts_with("file://") } else { false } }
+}
+
+/// The file `text` with the dependency or grant `entry`, as Blood writes one, in place of the one for the same
+/// package. A grant for another package is added; a dependency has to be there.
+priv fn with_entry(text: str, entry: str) -> str fails { Problem } {
+    let (new, _) = read_places(entry, "the entry")?
+    let kind = if new is .Record { name, .. } { name.clone() } else { "" }
+    let (_, places) = read_places(text, "the file")?
+    for e in places.entries {
+        let same = e.name == kind && e.value.text("name") == new.text("name") && e.value.items("via") == new.items("via")
+        if same { return "${text[..e.from]}$entry${text[e.to..]}" }
+    }
+    if kind != "Grant" { fail Problem { message: "there is no dependency ${new.text("name")} to change" } }
+    if places.grants is .Some(at) {
+        let rest = text[at..].trim_start()
+        let gap = if rest.starts_with("]") { "\n    " } else { "\n        " }
+        return "${text[..at]}\n        $entry$gap$rest"
+    }
+    let above = text[..places.end].clone()
+    "${above.trim_end()}\n    grants: [\n        $entry\n    ]\n${text[places.end..]}"
 }
 
 /// What a `workspace.blood` says.

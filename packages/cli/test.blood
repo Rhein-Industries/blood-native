@@ -34,7 +34,7 @@ priv enum Outcome {
 
 /// A test with the reason why it failed.
 @derive(Eq, Show)
-priv struct Case { name: str, outcome: Outcome, why: str = "" }
+priv struct Case { name: str, outcome: Outcome, why: str = "", attempts: u64 = 1 }
 
 /// What a run gave: its tests, or why there was none.
 @derive(Eq, Show)
@@ -43,20 +43,35 @@ priv struct Report { cases: Vec<Case> = [], trouble: str = "" }
 /// Runs the tests and returns the code to end with: 1 when one failed.
 pub fn test_app(v: Voice, o: TestOptions, more: Vec<str>) -> u8 needs { Shell, std.sys.Clock } fails { Problem } {
     refuse_target("test", o.target)?
-    let p = open_project(v, o.app)?
-    let args = test_arguments(p, o, more)
+    let (p, paths) = open_tested(v, o)?
+    let targets = if o.only_failed { [] } else { test_targets(p, paths) }
+    if targets.is_empty() && !o.only_failed {
+        for path in paths { if path != p.folder { fail Problem { message: "there are no tests in ${short_path(path)}" } } }
+        if o.reporter == .Json { print_line("{\"choices\":[],\"refusals\":[],\"passed\":0,\"ok\":true}") }
+        if o.junit is .Some(file) { write_text(absolute(file)?, junit(p.app.name, [], 0))? }
+        return if o.reporter == .Json { 0 } else { report_cases(v, [], 0, TestOptions {}) }
+    }
     let start = std.sys.Clock.now()
-    let out = p.run_blood(v, "testing ${p.app.name}", args, .Apart)?
-    let took = (std.sys.Clock.now() - start) / 1_000_000
+    let label = "testing ${p.app.name}"
+    let failed = "the tests of ${p.app.name} could not run"
+    let out = p.run_blood(v, label, test_arguments(targets, o, more), .Apart)?
     if o.reporter == .Json {
         std.sys.Stdio.write_out(out.stdout) ?? ()
         if !out.stderr.is_empty() { v.detail(out.stderr.trim_end()) }
         if o.junit is .None { return exit_code(out.status) }
     }
-    let failed = "the tests of ${p.app.name} could not run"
     let report = read_report(out.stdout) catch { std.json.Bad { .. } => fail failure(failed, everything(out)) }
-    if !report.trouble.is_empty() { fail Problem { message: "$failed\n${report.trouble}" } }
+    if !report.trouble.is_empty() { fail Problem { message: move failed, details: report.trouble.clone() } }
     let cases = report.cases.clone()
+    for attempt in 2..o.retry.to_u64() + 2 {
+        let again = cases.filter { c => c.outcome == .Failed }
+        if again.is_empty() { break }
+        let args = test_arguments(targets, TestOptions { filter: again.map { c => c.name.clone() }, release: o.release }, more)
+        args.push("--exact")
+        let next = read_report(p.run_blood(v, "$label again", args, .Apart)?.stdout) ?? Report {}
+        cases = tried_again(move cases, next.cases, attempt)
+    }
+    let took = (std.sys.Clock.now() - start) / 1_000_000
     if o.junit is .Some(file) {
         write_text(absolute(file)?, junit(p.app.name, cases, took))?
         v.debug("wrote ${short_path(file)}")
@@ -69,16 +84,81 @@ pub fn test_app(v: Voice, o: TestOptions, more: Vec<str>) -> u8 needs { Shell, s
     report_cases(v, cases, took, o)
 }
 
+/// The app that the paths are in, and what they name of it: absolute paths, each inside the app or its folder.
+priv fn open_tested(v: Voice, o: TestOptions) -> (Project, Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let named: Vec<str> = if o.paths.is_empty() { ["."] } else { o.paths.clone() }
+    let p = open_project(v, named[0])?
+    let paths: Vec<str> = []
+    for i in 0..named.len() {
+        if i > 0 {
+            let other = find_project(named[i])?.folder
+            if other != p.folder { fail Problem { message: "${named[i]} belongs to another app than ${named[0]}: test one app at a time", code: 2 } }
+        }
+        let path = std.sys.Fs.resolve(named[i]) ?? named[i].clone()
+        // Where the command is run says which app is meant, and not which part of it.
+        if o.paths.is_empty() || path == "${p.folder}/package.blood" { path = p.folder.clone() }
+        if o.only_failed && path != p.folder { fail Problem { message: "--only-failed runs every test of the app that failed: leave ${named[i]} out", code: 2 } }
+        paths.push(move path)
+    }
+    (move p, move paths)
+}
+
+/// What Blood is to test: files and folders with tests, from the root of the workspace. Without them it would
+/// also run the tests of the packages that the app uses. A namespace will not do: another name of Blood's
+/// library may end with it.
+priv fn test_targets(p: Project, paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for path in paths {
+        if path != p.folder || p.folder != p.root {
+            if has_tests(path) { out.push(std.path.relative(p.root, path)) }
+            continue
+        }
+        let names = (std.sys.Fs.list(path) ?? []).map { e => e.name.clone() }
+        names.sort()
+        for name in names { if !is_left_out(path, name) && has_tests("$path/$name") { out.push(name.clone()) } }
+    }
+    out
+}
+
+/// Whether an entry of an app's folder is none of its sources.
+priv fn is_left_out(folder: str, name: str) -> bool needs { std.sys.Fs } {
+    name.starts_with(".") || name == "build" || name == "node_modules" || exists("$folder/$name/.git")
+}
+
+/// Whether there is a test in the file, or in a file below the folder.
+priv fn has_tests(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.list(path)) is .Ok(entries) {
+        for e in entries { if !is_left_out(path, e.name) && has_tests("$path/${e.name}") { return true } }
+        return false
+    }
+    if !path.ends_with(".blood") { return false }
+    for line in (std.sys.Fs.read_text(path) ?? "").lines() {
+        if line.starts_with("test ") || line.starts_with("prop ") || (line.starts_with("@") && line.contains(" test \"")) { return true }
+    }
+    false
+}
+
+/// The cases after `next`, which ran those that had failed once more.
+priv fn tried_again(move cases: Vec<Case>, next: Vec<Case>, attempt: u64) -> Vec<Case> {
+    let at: Map<str, u64> = []
+    for i in 0..next.len() { let _ = at.insert(next[i].name.clone(), i) }
+    for c in mut cases {
+        if c.outcome != .Failed { continue }
+        let i = at.get(c.name) ?? continue
+        c.outcome = next[i].outcome
+        c.why = next[i].why.clone()
+        c.attempts = attempt
+    }
+    cases
+}
+
 priv fn everything(o: std.sys.Output) -> std.sys.Output {
     std.sys.Output { status: o.status, stdout: "${o.stdout}${o.stderr}", stderr: "", elapsed_ms: o.elapsed_ms }
 }
 
-priv fn test_arguments(p: Project, o: TestOptions, more: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+priv fn test_arguments(targets: Vec<str>, o: TestOptions, more: Vec<str>) -> Vec<str> {
     let args: Vec<str> = ["--json", "test"]
-    // By itself Blood also runs tests of the packages that the app uses. It takes no names for the failed ones.
-    if !o.only_failed {
-        if p.folder != p.root { args.push(p.member()) } else { for n in p.namespaces() { args.push(n.clone()) } }
-    }
+    for t in targets { args.push(t.clone()) }
     for f in o.filter { args.push("-k"); args.push(f.clone()) }
     if o.only_failed { args.push("--failed") }
     if o.bail { args.push("--fail-fast") }
@@ -93,7 +173,9 @@ priv fn read_report(text: str) -> Report fails { std.json.Bad } {
     let run: TestRun = std.json.decode<TestRun>(text)?
     if !run.error.is_empty() { return Report { trouble: if run.message.is_empty() { run.error.clone() } else { run.message.clone() } } }
     let out: Vec<Case> = []
+    let named: Set<str> = []
     for c in run.choices {
+        let _ = named.insert(c.name.clone())
         if !c.refusal.is_empty() { out.push(Case { name: c.name.clone(), outcome: .Refused, why: c.refusal.clone() }); continue }
         let .Some(seen) = c.observation else {
             // A listed test has none, and neither has one whose last result still holds.
@@ -111,7 +193,7 @@ priv fn read_report(text: str) -> Report fails { std.json.Bad } {
         // The sources cannot be read, or the packages are not there.
         if r.name == "request" { return Report { trouble: r.why.trim_end().clone() } }
         // A filter without a match, and a test that already has its refusal.
-        if r.why == "no matching tests" || r.why == "unknown test target" || out.any({ c => c.name == r.name }) { continue }
+        if r.why == "no matching tests" || r.why == "unknown test target" || !named.insert(r.name.clone()) { continue }
         out.push(Case { name: r.name.clone(), outcome: .Broken, why: (after(r.why, "incomplete reach: ") ?? r.why.clone()).trim_end().clone() })
     }
     Report { cases: move out }
@@ -126,13 +208,13 @@ priv fn report_cases(v: Voice, cases: Vec<Case>, took: u64, o: TestOptions) -> u
         return 0
     }
     // Tests that do not compile often share their reason: say it once.
-    let said: Vec<str> = []
+    let said: Set<str> = []
     for c in cases {
+        if c.outcome == .Passed && c.attempts > 1 { v.warn("${c.name} passed, but only at attempt ${c.attempts}") }
         if c.outcome == .Passed || c.outcome == .Skipped { continue }
         std.sys.Stdio.eprintln("${v.paint(RED, "✗")} ${c.name}${if c.outcome == .Failed { "" } else { v.dim(" (does not compile)") }}")
-        if said.contains(c.why) { std.sys.Stdio.eprintln("  ${v.dim("for the same reason")}"); continue }
+        if !said.insert(c.why.clone()) { std.sys.Stdio.eprintln("  ${v.dim("for the same reason")}"); continue }
         for line in c.why.lines() { std.sys.Stdio.eprintln("  $line") }
-        said.push(c.why.clone())
     }
     let passed = count_of(cases, .Passed)
     let bad = count_of(cases, .Failed) + count_of(cases, .Refused)
@@ -165,6 +247,7 @@ priv fn junit(app: str, cases: Vec<Case>, took: u64) -> str {
     let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites $counts>\n  <testsuite name=\"${xml_text(app)}\" $counts>\n"
     for c in cases {
         out.push("    <testcase classname=\"${xml_text(app)}\" name=\"${xml_text(c.name)}\"")
+        if c.attempts > 1 { out.push(" attempts=\"${c.attempts}\"${if c.outcome == .Passed { " flaky=\"true\"" } else { "" }}") }
         let lines = c.why.lines()
         let first = if lines.is_empty() { "" } else { lines[0].clone() }
         match c.outcome {
@@ -181,7 +264,7 @@ priv fn junit(app: str, cases: Vec<Case>, took: u64) -> str {
 priv fn pad3(n: u64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
 
 /// Text for an attribute or an element of XML. Line breaks are written out so that attributes keep them, and
-/// control characters, which XML has no way to write, are left out.
+/// characters that XML has no way to write are left out.
 priv fn xml_text(text: str) -> str {
     let out = ""
     for c in text.chars() {
@@ -193,7 +276,7 @@ priv fn xml_text(text: str) -> str {
             '\'' => out.push("&apos;")
             '\n' => out.push("&#10;")
             '\t' => out.push("\t")
-            _ => if c >= ' ' { out.push_char(c) }
+            _ => if c >= ' ' && c != 0xfffe && c != 0xffff { out.push_char(c) }
         }
     }
     out

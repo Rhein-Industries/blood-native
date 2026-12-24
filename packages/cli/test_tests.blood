@@ -45,7 +45,7 @@ test "a JUnit report says how each test ended" {
     assert xml.contains("<error message=\"[check] rejected type_mismatch\">")
     assert xml.contains("name=\"app.never ran\">\n      <skipped/>")
     assert xml.ends_with("  </testsuite>\n</testsuites>\n")
-    assert xml_text("a\u{1}b\tc") == "ab\tc"
+    assert xml_text("a\u{1}b\tc\u{fffe}\u{ffff}😀é") == "ab\tc😀é"
 }
 
 /// What the report of the cases writes, and its code.
@@ -66,6 +66,38 @@ test "failures are said with their reason, one reason once" {
     assert code == 0 && out == "✓ 1 test passed (1.2s)\n"
 }
 
+test "a test that fails and then passes is flaky, and is said to be" {
+    let first: Vec<Case> = [
+        Case { name: "a", outcome: .Passed }, Case { name: "b", outcome: .Failed, why: "one" }, Case { name: "c", outcome: .Failed, why: "one" }, Case { name: "d", outcome: .Failed, why: "one" },
+    ]
+    let cases = tried_again(first, [Case { name: "b", outcome: .Passed }, Case { name: "c", outcome: .Failed, why: "two" }], 2)
+    // A test that the second run did not have keeps its first result.
+    assert cases == [
+        Case { name: "a", outcome: .Passed }, Case { name: "b", outcome: .Passed, attempts: 2 }, Case { name: "c", outcome: .Failed, why: "two", attempts: 2 },
+        Case { name: "d", outcome: .Failed, why: "one" },
+    ]
+    let (code, out) = reported(cases, TestOptions {})
+    assert code == 1 && out.contains("warn b passed, but only at attempt 2\n") && out.contains("error 2 of 4 tests failed")
+    assert junit("App", cases, 0).contains("name=\"b\" attempts=\"2\" flaky=\"true\"/>")
+    assert junit("App", cases, 0).contains("name=\"c\" attempts=\"2\">\n      <failure")
+    assert tried_again([], [], 2) == []
+}
+
+test "a report of ten thousand tests is read, merged and written in one go" {
+    provide { std.sys.Host } {
+        let list: Vec<str> = []
+        for i in 0u64..10_000 { list.push("{\"name\":\"app.t$i\",\"observation\":{\"stop\":\"Failed\",\"detail\":\"why $i\"}}") }
+        let start = std.sys.Clock.now()
+        let r = read_report("{\"choices\":[${std.text.join(list, ",")}]}")?
+        let again = r.cases.map { c => Case { name: c.name.clone(), outcome: .Passed } }
+        let cases = tried_again(r.cases.clone(), again, 2)
+        let xml = junit("App", r.cases, 0)
+        let took = (std.sys.Clock.now() - start) / 1_000_000
+        assert count_of(cases, .Passed) == 10_000 && xml.contains("tests=\"10000\" failures=\"10000\"")
+        assert took < 4_000
+    }
+}
+
 test "no test at all is a word, and a filter that finds none a failure" {
     let (code, out) = reported([], TestOptions {})
     assert code == 0 && out.contains("has no tests")
@@ -75,27 +107,40 @@ test "no test at all is a word, and a filter that finds none a failure" {
     assert code == 0
 }
 
-test "the options become Blood's" {
-    provide { std.sys.MemFs } {
-        write_text("/repo/workspace.blood", "Workspace { members: [\"apps/*\"] }")?
-        write_text("/repo/apps/one/package.blood", "Package { name: \"one\" }")?
-        write_text("/two/package.blood", "Package { name: \"two\" }")?
-        write_text("/two/main.blood", "// A comment\nnamespace two // the app\n\nfn f() {}\n")?
-        write_text("/two/parts/list.blood", "namespace two.parts\nfn f() {}\n")?
-        write_text("/two/tools/make.blood", "namespace tools; fn g() {}\nnamespace two_more\n\ntest \"x\" {}\n")?
-        write_text("/two/notes.blood", "/// Nothing here.\nnamespace two_notes\n// Nor here.\n")?
-        write_text("/two/build/old.blood", "namespace old\n")?
-        write_text("/two/trees/a/main.blood", "namespace other\n")?
-        write_text("/two/trees/a/.git", "gitdir: x")?
+/// Two apps: one in a workspace, and one by itself with tests in some of its files.
+priv fn tested_apps() needs { std.sys.Fs } fails { Problem } {
+    for (path, text) in [
+        ("/repo/workspace.blood", "Workspace { members: [\"apps/*\"] }"), ("/repo/apps/one/package.blood", "Package { name: \"one\" }"),
+        ("/repo/apps/one/one_tests.blood", "namespace one\ntest \"a\" { assert true }\n"), ("/repo/apps/none/package.blood", "Package { name: \"none\" }"),
+        ("/two/package.blood", "Package { name: \"two\" }"), ("/two/main.blood", "namespace two\n// test \"no\"\nfn f() {}\n"),
+        ("/two/main_tests.blood", "namespace two\n@budget(max_heap_allocs: 0) test \"x\" {}\n"), ("/two/parts/deep/list_tests.blood", "namespace two.parts\nprop \"y\" {}\n"),
+        ("/two/parts/list.blood", "namespace two.parts\n"), ("/two/build/old_tests.blood", "test \"old\" {}\n"), ("/two/.blood/x_tests.blood", "test \"old\" {}\n"),
+        ("/two/trees/a/a_tests.blood", "test \"other\" {}\n"), ("/two/trees/a/.git", "gitdir: x"), ("/two/notes.md", "test \"no\"\n"),
+    ] { write_text(path, text)? }
+}
+
+test "the files and folders with tests are what is tested" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        tested_apps()?
         let one = find_project("/repo/apps/one")?
-        assert test_arguments(one, TestOptions { filter: ["a", "b"], bail: true }, ["--asan"]) == ["--json", "test", "apps/one", "-k", "a", "-k", "b", "--fail-fast", "--asan"]
-        assert test_arguments(find_project("/two")?, TestOptions { release: true, list: true }, [])
-            == ["--json", "test", "tools", "two", "two_more", "--release", "--list"]
-        // Blood remembers the last run itself.
-        assert test_arguments(find_project("/two")?, TestOptions { only_failed: true }, []) == ["--json", "test", "--failed"]
-        assert test_arguments(one, TestOptions { only_failed: true }, []) == ["--json", "test", "--failed"]
-        // Tests without a namespace are found by naming nothing.
-        write_text("/two/plain.blood", "fn h() {}\n")?
-        assert test_arguments(find_project("/two")?, TestOptions {}, []) == ["--json", "test"]
+        assert test_targets(one, [one.folder.clone()]) == ["apps/one"]
+        let none = find_project("/repo/apps/none")?
+        assert test_targets(none, [none.folder.clone()]) == []
+        let two = find_project("/two")?
+        assert test_targets(two, ["/two"]) == ["main_tests.blood", "parts"]
+        assert test_targets(two, ["/two/parts", "/two/main.blood", "/two/main_tests.blood"]) == ["parts", "main_tests.blood"]
+        let (p, paths) = open_tested(Voice {}, TestOptions { paths: ["/two/parts/deep", "/two/main_tests.blood"] })?
+        assert p.folder == "/two" && paths == ["/two/parts/deep", "/two/main_tests.blood"]
+        // The file that makes a folder an app stands for the app.
+        assert open_tested(Voice {}, TestOptions { paths: ["/two/package.blood"] })?.1 == ["/two"]
+        match (try open_tested(Voice {}, TestOptions { paths: ["/two", "/repo/apps/one"] })) { .Ok(_) => assert false, .Err(p) => assert p.code == 2 && p.message.contains("another app") }
+        match (try open_tested(Voice {}, TestOptions { paths: ["/two/parts"], only_failed: true })) { .Ok(_) => assert false, .Err(p) => assert p.code == 2 }
     }
+}
+
+test "the options become Blood's" {
+    assert test_arguments(["apps/one"], TestOptions { filter: ["a", "b"], bail: true }, ["--asan"]) == ["--json", "test", "apps/one", "-k", "a", "-k", "b", "--fail-fast", "--asan"]
+    assert test_arguments(["a", "b"], TestOptions { release: true, list: true }, []) == ["--json", "test", "a", "b", "--release", "--list"]
+    // Blood remembers the last run itself.
+    assert test_arguments([], TestOptions { only_failed: true }, []) == ["--json", "test", "--failed"]
 }

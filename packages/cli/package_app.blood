@@ -19,7 +19,7 @@ pub struct Packing {
 }
 
 /// Packages the app and returns the code to end with.
-pub fn package_app(v: Voice, o: PackageOptions) -> u8 needs { Shell, std.sys.Clock, std.sys.Signals } fails { Problem } {
+pub fn package_app(v: Voice, o: PackageOptions) -> u8 needs { Shell, std.sys.Clock } fails { Problem } {
     let start = std.sys.Clock.now()
     let target = text_or(o.target)
     let os = os_of(target)?
@@ -37,6 +37,7 @@ pub fn package_app(v: Voice, o: PackageOptions) -> u8 needs { Shell, std.sys.Clo
     }
     k.work = "${k.out}/.making"
     k.check_tools()?
+    if o.run { k.check_run()? }
     if os != .Macos && (o.sign is .Some(_) || o.notarize is .Some(_) || o.installer_sign is .Some(_)) {
         // They may come from the environment, where one job packages for every system.
         v.warn("the certificates and the notarytool profile are for macOS: nothing is signed for ${os_name(os)}")
@@ -74,7 +75,8 @@ priv fn override_app(mut a: bundler.App, folder: str, o: PackageOptions) needs {
         if path == ".." || path.starts_with("../") { fail Problem { message: "--icon $x: the icon has to be in the app's folder $folder" } }
         a.icon = bundler.Icons { all: move path }
     }
-    a.check() catch { bundler.Problem { message } => fail Problem { message: "app.toml: $message" } }
+    let from_file = o.name is .None && o.id is .None && o.app_version is .None
+    a.check() catch { bundler.Problem { message } => fail Problem { message: if from_file { "app.toml: $message" } else { message } } }
 }
 
 /// The time of `SOURCE_DATE_EPOCH`, so that two builds of the same sources make the same files, or now.
@@ -148,7 +150,7 @@ pub fn Packing.check_tools(k: Packing) needs { std.sys.Env, std.sys.Fs } fails {
 }
 
 /// Makes everything in the work folder, then moves what was asked for to its place. Returns the paths.
-pub fn Packing.make(k: Packing, v: Voice, program: str, profile: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+pub fn Packing.make(k: Packing, v: Voice, program: str, profile: str) -> Vec<str> needs { std.sys.Fs, Steps } fails { Problem } {
     let clean = try { std.sys.Fs.remove_tree(k.work)?; std.sys.Fs.make_dir_all(k.work)? }
     if clean is .Err(e) { fail Problem { message: "cannot write to ${k.out}: ${e.kind}" } }
     let packed = bundler.pack(k.p.app, k.os, program, k.p.folder, k.work, k.time, profile) catch {
@@ -202,7 +204,7 @@ pub fn Packing.guard(k: Packing, to: str) needs { std.sys.Fs } fails { Problem }
 
 priv fn bundler_call(c: bundler.Command) -> std.sys.Command { call(c.program, c.args) }
 
-pub fn Packing.make_appimage(k: Packing, v: Voice, folder: bundler.Tree, program: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+pub fn Packing.make_appimage(k: Packing, v: Voice, folder: bundler.Tree, program: str) -> str needs { std.sys.Fs, Steps } fails { Problem } {
     let bytes = std.sys.Fs.read(program) catch { std.sys.IoError { kind, .. } => fail Problem { message: "cannot read $program: $kind" } }
     let arch = bundler.elf_arch(bytes) ?? "x86_64"
     let dir = "${k.work}/${k.stem}.AppDir"
@@ -213,7 +215,7 @@ pub fn Packing.make_appimage(k: Packing, v: Voice, folder: bundler.Tree, program
     image
 }
 
-pub fn Packing.make_flatpak(k: Packing, v: Voice, folder: bundler.Tree) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+pub fn Packing.make_flatpak(k: Packing, v: Voice, folder: bundler.Tree) -> str needs { std.sys.Fs, Steps } fails { Problem } {
     let text = bundler.flatpak_manifest(k.p.app, folder, .Path { path: "${k.stem}.tar.gz" }) catch {
         bundler.Problem { message } => fail Problem { message },
     }
@@ -228,7 +230,7 @@ pub fn Packing.make_flatpak(k: Packing, v: Voice, folder: bundler.Tree) -> str n
 }
 
 /// Signs the bundle. Only a Mac can: elsewhere the app stays as it is, and the commands are said.
-pub fn Packing.sign_app(k: Packing, v: Voice, tree: bundler.Tree, mut names: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+pub fn Packing.sign_app(k: Packing, v: Voice, tree: bundler.Tree, mut names: Vec<str>) needs { std.sys.Fs, Steps } fails { Problem } {
     let s = bundler.Signing { identity: k.signing.identity.clone(), notary: k.signing.notary.clone(), installer: k.signing.installer.clone() }
     let grants = "${k.stem}.entitlements"
     if exists("${k.work}/$grants") { s.entitlements = "${k.work}/$grants" }
@@ -253,15 +255,22 @@ pub fn Packing.sign_app(k: Packing, v: Voice, tree: bundler.Tree, mut names: Vec
     }
 }
 
+/// Refuses `--run`, before the long build, where there will be nothing to start.
+pub fn Packing.check_run(k: Packing) fails { Problem } {
+    if k.os != host_os() { fail Problem { message: "--run needs a package for this system", code: 2 } }
+    if !k.formats.contains(if k.os == .Macos { .App } else { .Folder }) {
+        fail Problem { message: "--run needs the format ${if k.os == .Macos { "app" } else { "folder" }}", code: 2 }
+    }
+}
+
 /// Starts the app from its package, as `--run` asks.
-pub fn Packing.start_packaged(k: Packing, v: Voice, results: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { Problem } {
-    if k.os != host_os() { fail Problem { message: "--run needs a package for this system" } }
+pub fn Packing.start_packaged(k: Packing, v: Voice, results: Vec<str>) -> u8 needs { std.sys.Env, Steps } fails { Problem } {
+    let file = k.p.program(k.os)
     for path in results {
-        let file = k.p.program(k.os)
-        let inside = match format_of(path) { .Some(.Folder) => file, .Some(.App) => "Contents/MacOS/$file", _ => continue }
+        let inside = match format_of(path) { .Some(.Folder) => file.clone(), .Some(.App) => "Contents/MacOS/$file", _ => continue }
         return v.report_app(k.p.app.name, run_shown(call("$path/$inside", []))?)
     }
-    fail Problem { message: "--run needs the format ${if k.os == .Macos { "app" } else { "folder" }}" }
+    0
 }
 
 /// The bytes in a file, or in all files of a folder.

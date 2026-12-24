@@ -108,6 +108,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
         case BN_OP_REVEAL: break;
         case BN_OP_SCROLL_TO: bn_f32(&part); bn_f32(&part); bn_u8(&part); break;
         case BN_OP_SELECT: bn_u64(&part); bn_u64(&part); break;
+        case BN_OP_TOUCH: case BN_OP_TYPING: case BN_OP_MENU: part.p = part.end; break;
         case BN_OP_BACK: goes_back = bn_u8(&part); break;
         default: printf("steps.c: unexpected operation %d\n", op); unread++; return 0;
         }

@@ -1095,6 +1095,19 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
     if (--_depth == 0) bn_focus_changed();
     return done;
 }
+/* The keys of the Edit menu, which AppKit asks the window about first. They belong to fields and to a
+ * text with a selection. Elsewhere they are the app's: its editors and lists have their own way to copy
+ * or to undo. */
+- (BOOL)performKeyEquivalent:(NSEvent *)e {
+    if ([super performKeyEquivalent:e]) return YES;
+    NSString *name = key_name(e);
+    BNView *v = bn_owner(self.firstResponder);
+    if (e.type != NSEventTypeKeyDown || (mods_of(e.modifierFlags) & ~(uint32_t)BN_SHIFT) != BN_SUPER || (v && v->edit)) return NO;
+    if (![@[@"a", @"c", @"v", @"x", @"z", @"Z"] containsObject:name]) return NO;
+    if (selectable(v) && ([name isEqual:@"a"] || ([name isEqual:@"c"] && v->selected.length))) return NO;
+    key_down(e);
+    return YES;
+}
 /* Keys while nothing has the focus. */
 - (void)keyDown:(NSEvent *)e { bn_key(e); }
 - (void)keyUp:(NSEvent *)e { bn_key(e); }

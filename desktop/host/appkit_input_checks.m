@@ -80,6 +80,29 @@ static void keys_in_an_editor(void) {
     CHECK([bn_place_name(0x73) isEqual:@"Home"]); CHECK([bn_place_name(0x7e) isEqual:@"ArrowUp"]); CHECK([bn_place_name(0x34) isEqual:@""]); CHECK([bn_place_name(999) isEqual:@""]);
 }
 
+/* Command and a key, as AppKit asks the window about it before the menu. */
+static BOOL command(char c) {
+    NSString *s = [NSString stringWithFormat:@"%c", c];
+    return [bn_window performKeyEquivalent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSMakePoint(0, 0) modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:bn_window.windowNumber context:nil characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:8]];
+}
+
+static void edit_commands(void) {
+    make(2, 1, 0, 0, 0, 0, 200, 60); wants(2, BN_WANTS_TEXT | BN_WANTS_KEYS | BN_FOCUSABLE);
+    make(3, 1, 2, BN_KIND_INPUT, 0, 70, 200, 24); field(3, "abc", PLAIN, 0);
+    make(4, 1, 3, BN_KIND_TEXT, 0, 100, 200, 20); text(4, "to select", YES);
+    focus_on(2); apply(); run(10);
+    CHECK(command('v')); CHECK(!command('q')); run(1);
+    CHECK(count == 1); CHECK(event(BN_EV_KEY, 2)->mods == BN_SUPER); CHECK(event(BN_EV_KEY, 2)->text[0] == 'v');
+    /* Without a focus they are the page's. */
+    begin(); u8(BN_OP_BLUR); apply();
+    CHECK(command('z')); run(1);
+    CHECK(got(BN_EV_KEY, 1));
+    begin(); focus_on(3); apply();
+    CHECK(!command('v'));
+    click(5, 110, 2);
+    CHECK(!command('c')); CHECK(!command('a')); CHECK(command('x'));
+}
+
 static void pasting(void) {
     make(2, 1, 0, 0, 0, 0, 200, 60); wants(2, BN_WANTS_TEXT | BN_WANTS_KEYS | BN_FOCUSABLE);
     make(3, 1, 2, BN_KIND_INPUT, 0, 70, 200, 24); field(3, "abc", PLAIN, 0);
@@ -514,7 +537,7 @@ static void more_for_voiceover(void) {
 }
 
 const Check input_checks[] = {
-    {"input methods", input_methods}, {"keys in an editor", keys_in_an_editor}, {"pasting", pasting}, {"loaded pictures", loaded_pictures},
+    {"input methods", input_methods}, {"keys in an editor", keys_in_an_editor}, {"edit commands", edit_commands}, {"pasting", pasting}, {"loaded pictures", loaded_pictures},
     {"context menus", context_menus}, {"cursors", cursors}, {"moving the window", moving_the_window}, {"settings that change", settings_that_change},
     {"selecting by keys", selecting_by_keys}, {"cut texts", cut_texts}, {"font families", font_families}, {"bent controls", bent_controls},
     {"links for VoiceOver", links_for_voiceover}, {"more for VoiceOver", more_for_voiceover}, {NULL, NULL}};

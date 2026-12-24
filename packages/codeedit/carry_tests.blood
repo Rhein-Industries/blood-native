@@ -1,0 +1,119 @@
+namespace codeedit
+
+/// A list of changes any text of `len` bytes can have, often touching each
+/// other.
+priv fn some_changes(mut dice: Dice, len: u64) -> Vec<editing.Change> {
+    let now = len
+    let changes: Vec<editing.Change> = []
+    let count = 1 + roll(mut dice, 10)
+    let last = editing.Change { range: sp(0, 0), new_len: 0 }
+    for _ in 0..count {
+        // After the last one, before it, or anywhere.
+        let start = match roll(mut dice, 3) {
+            0 => last.range.start + last.new_len + roll(mut dice, 3),
+            1 => {
+                let back = roll(mut dice, 3)
+                if last.range.start > back { last.range.start - back } else { 0 }
+            },
+            _ => roll(mut dice, now + 1),
+        }
+        start = std.num.min(start, now)
+        let range = sp(start, std.num.min(start + roll(mut dice, 4), now))
+        last = editing.Change { range, new_len: roll(mut dice, 4) }
+        now = now - range.len() + last.new_len
+        changes.push(last)
+    }
+    changes
+}
+
+/// What `spliced` gives, by putting each change among the splices so far.
+priv fn spliced_in_turn(changes: [editing.Change]) -> Vec<Splice> {
+    let out: Vec<Splice> = []
+    for change in changes {
+        let first = out.view_of().partition_point { s => s.new.end < change.range.start }
+        let after = out.view_of().partition_point { s => s.new.start <= change.range.end }
+        let start = change.range.start
+        let end = change.range.end
+        if first < after {
+            start = std.num.min(start, out[first].new.start)
+            end = std.num.max(end, out[after - 1].new.end)
+        }
+        let old = sp(before_splices(out, first, start), before_splices(out, after, end))
+        let next = out.view_of()[0..first].to_vec()
+        next.push(Splice { old, new: sp(start, end - change.range.len() + change.new_len) })
+        for s in out.view_of()[after..] {
+            let moved = s.new.start - change.range.len() + change.new_len
+            next.push(Splice { old: s.old, new: sp(moved, moved + s.new.len()) })
+        }
+        out = move next
+    }
+    out
+}
+
+/// Where `offset`, after the first `count` splices, was before them.
+priv fn before_splices(splices: [Splice], count: u64, offset: u64) -> u64 {
+    if count == 0 { offset } else { splices[count - 1].old.end + (offset - splices[count - 1].new.end) }
+}
+
+test "a place goes through many changes as through each in turn" {
+    let dice = Dice { state: 0x1234567890abcdef }
+    for _ in 0..4000 {
+        let len = roll(mut dice, 24)
+        let changes = some_changes(mut dice, len)
+        let carry = Carry.new(changes)
+        for offset in 0..=len + 1 {
+            for bias in [editing.Bias.Left, .Right] {
+                assert carry.offset(offset, bias) == editing.map_offset(changes, offset, bias)
+            }
+        }
+        assert spliced(changes) == spliced_in_turn(changes)
+    }
+}
+
+test "a place no change is before stays" {
+    let none = Carry.new([])
+    assert none.offset(0, .Right) == 0 && none.range(sp(3, std.u64.MAX)) == sp(3, std.u64.MAX)
+    let one = Carry.new([editing.Change { range: sp(4, 6), new_len: 1 }])
+    assert one.offset(3, .Right) == 3 && one.offset(4, .Right) == 4 && one.offset(6, .Left) == 5
+}
+
+test "typing and deleting at one place are one change to go through" {
+    let typed = [editing.Change { range: sp(4 + i, 4 + i), new_len: 1 } for i in 0..100]
+    assert Carry.new(typed).runs.len() == 1 && Carry.new(typed).runs[0].list.len() == 1
+    let back = [editing.Change { range: sp(99 - i, 100 - i), new_len: 0 } for i in 0..100]
+    assert Carry.new(back).runs.len() == 1 && Carry.new(back).runs[0].list.len() == 1
+    assert Carry.new(back).range(sp(20, 120)) == sp(0, 20)
+}
+
+test "changes that touch become one splice" {
+    let typed = [
+        editing.Change { range: sp(4, 4), new_len: 1 }, editing.Change { range: sp(5, 5), new_len: 1 },
+        editing.Change { range: sp(6, 6), new_len: 1 },
+    ]
+    assert spliced(typed) == [Splice { old: sp(4, 4), new: sp(4, 7) }]
+    // Two places, then a change over both.
+    let apart = [editing.Change { range: sp(2, 3), new_len: 0 }, editing.Change { range: sp(8, 8), new_len: 2 }]
+    assert spliced(apart) == [Splice { old: sp(2, 3), new: sp(2, 2) }, Splice { old: sp(9, 9), new: sp(8, 10) }]
+    let over = apart.to_vec()
+    over.push(editing.Change { range: sp(1, 9), new_len: 3 })
+    assert spliced(over) == [Splice { old: sp(1, 9), new: sp(1, 5) }]
+    assert spliced([]).is_empty()
+}
+
+test "a mark on each of thousands of replaced matches, and back" {
+    let lines: u64 = 20000
+    let b = editing.Buffer.new("x = 1\n".repeat(lines))
+    let marks = Marks.new<u64>([mark(i * 6, i * 6 + 5) for i in 0..lines])
+    let changes = change(mut b, [put(sp(i * 6, i * 6 + 1), "abc") for i in 0..lines])
+    marks.follow(changes)
+    assert ranges(marks) == [sp(i * 8, i * 8 + 7) for i in 0..lines]
+    assert spliced(changes) == [Splice { old: sp(i * 6, i * 6 + 1), new: sp(i * 8, i * 8 + 3) } for i in 0..lines]
+    let .Some(undone) = b.undo() else { return assert false }
+    marks.follow(undone.changes)
+    assert ranges(marks) == [sp(i * 6, i * 6 + 5) for i in 0..lines]
+    let both = changes.view_of().to_vec()
+    for one in undone.changes {
+        both.push(one)
+    }
+    assert spliced(both) == [Splice { old: sp(i * 6, i * 6 + 1), new: sp(i * 6, i * 6 + 1) } for i in 0..lines]
+}

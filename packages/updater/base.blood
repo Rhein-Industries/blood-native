@@ -1,0 +1,113 @@
+// Ported from nsh crates/nsh-updater/src/delta.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// What a patch starts from: the app at `path`, written so that the same files always give the same
+/// bytes, wherever they came from. Its SHA-256 is `base` in a [[Delta]].
+///
+/// A directory or `.app` becomes a `.tar` under `app/` with every mode, owner and time the same, byte
+/// for byte what nsh writes. Only a link whose target is over 100 bytes long, or has `//` or `/./` in
+/// it, isn't written quite as there. A single file, such as an AppImage, is its own bytes.
+pub fn base_archive(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.kind is .File { return std.sys.Fs.read(path)? }
+    write_tree(path, "app", false)?
+}
+
+/// The app at `path` as a `.tar` to install, under its own name and with its executable bits. Use it
+/// as the result of a patch.
+pub fn app_archive(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.kind is .File { return std.sys.Fs.read(path)? }
+    let name = std.path.file_name(path) catch { _ => fail Error.Install { why: "$path: no file name" } }
+    write_tree(path, name, true)?
+}
+
+/// The most the 11 octal digits of a tar header can say.
+priv const MAX_FILE: u64 = 0o77_777_777_777
+
+priv fn write_tree(root: str, name: str, modes: bool) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let out: Vec<u8> = []
+    append_entry(mut out, root, name, modes)?
+    pad(mut out, 1024)
+    out
+}
+
+/// Appends `path` and all in it, in byte order.
+priv fn append_entry(mut out: Vec<u8>, path: str, name: str, modes: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let info = std.sys.Fs.stat(path)?
+    match info.kind {
+        .Symlink => append_header(mut out, name, '2', 0o777, 0, std.sys.Fs.read_link(path)?),
+        .Dir => {
+            append_header(mut out, "$name/", '5', 0o755, 0, "")
+            let listing = std.sys.Fs.list_lossless(path)?
+            if !listing.invalid.is_empty() { fail Error.Install { why: "$path: a file name that is not UTF-8" } }
+            let names = listing.entries.map({ e => e.name.clone() })
+            names.sort()
+            for child in names {
+                // Files macOS makes for extended attributes, and what an update left.
+                if child.starts_with("._") || child.starts_with(STAGING) { continue }
+                append_entry(mut out, "$path/$child", "$name/$child", modes)?
+            }
+        },
+        .File => {
+            if info.len > MAX_FILE { fail Error.Install { why: "$path: over 8 GiB" } }
+            let bytes = std.sys.Fs.read(path)?
+            let mode: u64 = if modes && info.mode.to_u64() & 0o111 != 0 { 0o755 } else { 0o644 }
+            append_header(mut out, name, '0', mode, bytes.len(), "")
+            append_padded(mut out, bytes)
+        },
+        .Other => fail Error.Install { why: "$path: not a file, directory or link" },
+    }
+}
+
+/// A GNU tar header. Written here rather than by a tar library: its bytes are part of the format,
+/// since a publisher and an app years older must get the same hash.
+priv fn append_header(mut out: Vec<u8>, name: str, kind: u8, mode: u64, size: u64, link: str) {
+    if name.len() > 100 { append_long(mut out, 'L', name) }
+    if link.len() > 100 { append_long(mut out, 'K', link) }
+    let at = out.len()
+    pad(mut out, 512)
+    put_name(mut out, at, name)
+    put_octal(mut out, at + 100, 8, mode)
+    put_octal(mut out, at + 108, 8, 0)
+    put_octal(mut out, at + 116, 8, 0)
+    put_octal(mut out, at + 124, 12, size)
+    put_octal(mut out, at + 136, 12, 0)
+    out[at + 156] = kind
+    put_name(mut out, at + 157, link)
+    out.copy_from_slice(at + 257, b"ustar  ", 0, 7)
+    // The checksum counts its own eight bytes as spaces.
+    let sum: u64 = 8 * 32
+    for i in at..at + 512 { sum += out[i].to_u64() }
+    put_octal(mut out, at + 148, 8, sum)
+}
+
+/// As much of `name` as fits its 100 bytes.
+priv fn put_name(mut out: Vec<u8>, at: u64, name: str) {
+    for i in 0..std.text.floor_char_boundary(name, 100) { out[at + i] = name.byte(i) }
+}
+
+/// GNU's way to write a name over 100 bytes: as the contents of an entry before the real one.
+priv fn append_long(mut out: Vec<u8>, kind: u8, name: str) {
+    append_header(mut out, "././@LongLink", kind, 0o644, name.len() + 1, "")
+    let bytes: Vec<u8> = []
+    bytes.push_str(name)
+    bytes.push(0)
+    append_padded(mut out, bytes)
+}
+
+/// Appends `bytes` and zeros up to the next 512.
+priv fn append_padded(mut out: Vec<u8>, bytes: [u8]) {
+    out.push_bytes(bytes)
+    let over = bytes.len() % 512
+    if over > 0 { pad(mut out, 512 - over) }
+}
+
+priv fn pad(mut out: Vec<u8>, count: u64) { for _i in 0..count { out.push(0) } }
+
+/// `value` in octal, filling `width` bytes at `at` but for the zero at the end.
+priv fn put_octal(mut out: Vec<u8>, at: u64, width: u64, value: u64) {
+    let left = value
+    for i in 1..width {
+        out[at + width - 1 - i] = '0' + (left % 8).to_u8()
+        left /= 8
+    }
+}

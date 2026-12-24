@@ -1,0 +1,289 @@
+// Ported from nsh crates/gpui/nsh-platform-gpui/src/text_input.rs and
+// crates/nsh-platform-tui/src/key_scheme.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// nsh spreads these over its backends; here each platform is a table to ask.
+namespace editing
+
+/// How far a step or a deletion goes.
+@derive(Copy, Eq, Show)
+enum Unit {
+    /// One user-perceived char.
+    Char,
+    /// One word, and the spaces after it going forward.
+    Word,
+    /// To the far end of a run of letters and digits, as readline's Alt+F.
+    PlainWord,
+    /// To the far end of a run without spaces, as readline's Ctrl+W.
+    Spaced,
+}
+
+/// Which way along the text.
+@derive(Copy, Eq, Show)
+enum Way { Back, Forward }
+
+/// What a key does in a text field. `select` keeps the selection's anchor.
+@derive(Copy, Eq, Show)
+enum FieldAction {
+    Step { unit: Unit, way: Way, select: bool },
+    /// To an end of the row as it shows.
+    RowEdge { end: bool, select: bool },
+    /// To an end of the line, however it wraps.
+    LineEdge { end: bool, select: bool },
+    TextEdge { end: bool, select: bool },
+    Vertical { down: bool, select: bool },
+    Page { down: bool, select: bool },
+    Delete { unit: Unit, way: Way },
+    /// Deletes to an end of the line.
+    DeleteLine { way: Way },
+    /// As `Delete`, keeping the text for `Yank`.
+    Kill { unit: Unit, way: Way },
+    /// As `DeleteLine`, keeping the text; at the line's end, the line break.
+    KillLine { way: Way },
+    /// Puts back the text killed last.
+    Yank,
+    /// Swaps the two chars around the caret.
+    Transpose,
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+    Undo,
+    Redo,
+    /// The return key; with `newline` it breaks the line in a field of
+    /// several lines, whatever the field's `submit` says.
+    Enter { newline: bool },
+    /// Told to the host, which may leave the field.
+    Escape,
+}
+
+/// What `press` does in a field on `platform`; None for a key that is not
+/// the field's.
+fn field_action(press: KeyPress, platform: Platform, multiline: bool) -> Option<FieldAction> {
+    match platform {
+        .Apple => apple_action(press.stroke, multiline),
+        .Other => other_action(press.stroke, multiline),
+        .Terminal => terminal_action(press.stroke, multiline),
+    }
+}
+
+/// The keys that do the same everywhere, without Control, Option or Command.
+priv fn plain_action(s: Stroke, multiline: bool) -> Option<FieldAction> {
+    let select = s.mods.shift
+    match s.key {
+        .Left => .Some(.Step { unit: .Char, way: .Back, select }),
+        .Right => .Some(.Step { unit: .Char, way: .Forward, select }),
+        .Up if multiline => .Some(.Vertical { down: false, select }),
+        .Down if multiline => .Some(.Vertical { down: true, select }),
+        .PageUp if multiline => .Some(.Page { down: false, select }),
+        .PageDown if multiline => .Some(.Page { down: true, select }),
+        .Home => .Some(edge(false, select, multiline)),
+        .End => .Some(edge(true, select, multiline)),
+        .Backspace => .Some(.Delete { unit: .Char, way: .Back }),
+        .Delete => .Some(if select { .Cut } else { .Delete { unit: .Char, way: .Forward } }),
+        .Insert if select => .Some(.Paste),
+        .Enter => .Some(.Enter { newline: select }),
+        .Escape => .Some(.Escape),
+        _ => .None,
+    }
+}
+
+priv fn edge(end: bool, select: bool, multiline: bool) -> FieldAction {
+    if multiline { .RowEdge { end, select } } else { .TextEdge { end, select } }
+}
+
+/// The clipboard, history and Select All letters, held with the platform's
+/// command key.
+priv fn letter_action(s: Stroke) -> Option<FieldAction> {
+    let .Char(c) = s.key else { return .None }
+    let shift = s.mods.shift
+    if c == 'a' {
+        .Some(.SelectAll)
+    } else if c == 'c' {
+        .Some(.Copy)
+    } else if c == 'x' {
+        .Some(.Cut)
+    } else if c == 'v' {
+        .Some(.Paste)
+    } else if c == 'z' {
+        .Some(if shift { .Redo } else { .Undo })
+    } else if c == 'y' {
+        .Some(.Redo)
+    } else {
+        .None
+    }
+}
+
+priv fn other_action(s: Stroke, multiline: bool) -> Option<FieldAction> {
+    let m = s.mods
+    let select = m.shift
+    if s.key == .Escape {
+        return if m.ctrl || m.alt { .None } else { .Some(.Escape) }
+    }
+    // Alt with an arrow or a letter is the app's (or a menu's).
+    if m.cmd || m.alt && s.key is .Left | .Right | .Char(_) {
+        return .None
+    }
+    if s.key == .Enter {
+        return .Some(.Enter { newline: select || m.alt })
+    }
+    if !m.ctrl {
+        return plain_action(s, multiline)
+    }
+    match s.key {
+        .Left => .Some(.Step { unit: .Word, way: .Back, select }),
+        .Right => .Some(.Step { unit: .Word, way: .Forward, select }),
+        .Home => .Some(.TextEdge { end: false, select }),
+        .End => .Some(.TextEdge { end: true, select }),
+        .Up if multiline => .Some(.Vertical { down: false, select }),
+        .Down if multiline => .Some(.Vertical { down: true, select }),
+        .PageUp if multiline => .Some(.Page { down: false, select }),
+        .PageDown if multiline => .Some(.Page { down: true, select }),
+        .Backspace => .Some(.Delete { unit: .Word, way: .Back }),
+        .Delete => .Some(.Delete { unit: .Word, way: .Forward }),
+        .Insert if !select => .Some(.Copy),
+        _ => letter_action(s),
+    }
+}
+
+/// Command goes to the ends of lines and of the text, Option by words, and
+/// Control alone has Emacs keys. Whatever else is held, the arrows and the
+/// deleting keys are the field's.
+priv fn apple_action(s: Stroke, multiline: bool) -> Option<FieldAction> {
+    let m = s.mods
+    let select = m.shift
+    let unit: Unit = if m.alt { .Word } else { .Char }
+    match s.key {
+        .Left => .Some(if m.cmd { edge(false, select, multiline) } else { .Step { unit, way: .Back, select } }),
+        .Right => .Some(if m.cmd { edge(true, select, multiline) } else { .Step { unit, way: .Forward, select } }),
+        .Up if m.cmd => .Some(.TextEdge { end: false, select }),
+        .Down if m.cmd => .Some(.TextEdge { end: true, select }),
+        .Backspace => .Some(if m.cmd { .DeleteLine { way: .Back } } else { .Delete { unit, way: .Back } }),
+        .Delete if select && !m.ctrl => .Some(.Cut),
+        .Delete => .Some(if m.cmd { .DeleteLine { way: .Forward } } else { .Delete { unit, way: .Forward } }),
+        .Enter => .Some(.Enter { newline: select || m.alt }),
+        .Escape => if m.ctrl || m.alt { .None } else { .Some(.Escape) },
+        .Insert if m.cmd && !m.ctrl && !m.alt && !select => .Some(.Copy),
+        .Insert if select && !m.ctrl => .Some(.Paste),
+        .Insert => .None,
+        .Char(c) => if m.alt || m.ctrl == m.cmd {
+            .None
+        } else if m.ctrl {
+            emacs_action(c, select, multiline)
+        } else {
+            letter_action(s)
+        },
+        _ => plain_action(s, multiline),
+    }
+}
+
+/// Control's Emacs keys that macOS and readline share.
+priv fn emacs_action(c: u32, select: bool, multiline: bool) -> Option<FieldAction> {
+    if c == 'a' {
+        .Some(.LineEdge { end: false, select })
+    } else if c == 'e' {
+        .Some(.LineEdge { end: true, select })
+    } else if c == 'f' {
+        .Some(.Step { unit: .Char, way: .Forward, select })
+    } else if c == 'b' {
+        .Some(.Step { unit: .Char, way: .Back, select })
+    } else if c == 'd' {
+        .Some(.Delete { unit: .Char, way: .Forward })
+    } else if c == 'h' {
+        .Some(.Delete { unit: .Char, way: .Back })
+    } else if c == 'k' {
+        .Some(.KillLine { way: .Forward })
+    } else if c == 'y' {
+        .Some(.Yank)
+    } else if c == 't' {
+        .Some(.Transpose)
+    } else if c == 'n' && multiline {
+        .Some(.Vertical { down: true, select })
+    } else if c == 'p' && multiline {
+        .Some(.Vertical { down: false, select })
+    } else {
+        .None
+    }
+}
+
+/// Readline's keys, and Ctrl+G as another Escape. Page Up and Page Down
+/// scroll, so they are the view's.
+priv fn terminal_action(s: Stroke, multiline: bool) -> Option<FieldAction> {
+    let m = s.mods
+    let select = m.shift
+    if s.key is .Char(c) && !m.alt && m.cmd != m.ctrl && (m.cmd || select) {
+        // Terminals that report Shift send Ctrl+Shift+C for a copy. Ctrl+Y
+        // yanks, so Redo is Shift+Z only.
+        return if c == 'y' || m.cmd && select && c != 'z' { .None } else { letter_action(s) }
+    }
+    if m.cmd {
+        return .None
+    }
+    if m.ctrl {
+        if m.alt {
+            return .None
+        }
+        let .Char(c) = s.key else {
+            return match s.key {
+                .Home => .Some(.TextEdge { end: false, select }),
+                .End => .Some(.TextEdge { end: true, select }),
+                .Left => .Some(.Step { unit: .Word, way: .Back, select }),
+                .Right => .Some(.Step { unit: .Word, way: .Forward, select }),
+                _ if select => .None,
+                .Insert => .Some(.Copy),
+                .Backspace => .Some(.Delete { unit: .Word, way: .Back }),
+                .Delete => .Some(.Delete { unit: .Word, way: .Forward }),
+                _ => .None,
+            }
+        }
+        if c == 'u' {
+            return .Some(.KillLine { way: .Back })
+        }
+        if c == 'w' {
+            return .Some(.Kill { unit: .Spaced, way: .Back })
+        }
+        if c == 'g' {
+            return .Some(.Escape)
+        }
+        if c == 'v' {
+            return .Some(.Paste)
+        }
+        if c == 'z' {
+            return .Some(.Undo)
+        }
+        return emacs_action(c, false, multiline)
+    }
+    if m.alt {
+        return match s.key {
+            .Left => .Some(.Step { unit: .Word, way: .Back, select }),
+            .Right => .Some(.Step { unit: .Word, way: .Forward, select }),
+            .Backspace => .Some(.Kill { unit: .PlainWord, way: .Back }),
+            .Enter => .Some(.Enter { newline: true }),
+            .Char(c) => meta_action(c, select),
+            _ => .None,
+        }
+    }
+    match s.key {
+        .Home => .Some(.LineEdge { end: false, select }),
+        .End => .Some(.LineEdge { end: true, select }),
+        .PageUp | .PageDown => .None,
+        _ => plain_action(s, multiline),
+    }
+}
+
+/// Readline's Alt keys. Alt+< and Alt+> are the text's start and end.
+priv fn meta_action(c: u32, shift: bool) -> Option<FieldAction> {
+    if c == 'f' {
+        .Some(.Step { unit: .PlainWord, way: .Forward, select: false })
+    } else if c == 'b' {
+        .Some(.Step { unit: .PlainWord, way: .Back, select: false })
+    } else if c == 'd' {
+        .Some(.Kill { unit: .PlainWord, way: .Forward })
+    } else if c == 'w' {
+        .Some(.Copy)
+    } else if c == ',' && shift {
+        .Some(.TextEdge { end: false, select: false })
+    } else if c == '.' && shift {
+        .Some(.TextEdge { end: true, select: false })
+    } else {
+        .None
+    }
+}

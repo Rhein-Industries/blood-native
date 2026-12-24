@@ -1,0 +1,154 @@
+// Ported from nsh crates/nsh-base/src/diff/{files,highlight}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Syntax colors, read line by line with Blood's `syntax` package.
+///
+/// A hunk of a patch is read on its own: the lines between two hunks are not in the patch, so a comment
+/// or a string that one leaves open must not color the next.
+namespace diffview
+
+/// Lines of a side read in one go, from a fresh state.
+pub struct Segment {
+    /// Its lines in the side's text.
+    pub lines: Span = Span {}
+    /// A name or a file extension that `syntax` knows; empty for plain text.
+    pub language: str = ""
+    /// The reader's state before each line, as far as it got.
+    priv states: Vec<syntax.Lexer> = []
+}
+
+/// Lines this much further than what is read are guessed.
+priv const GUESS_DISTANCE: u64 = 500
+/// Where a guess starts, above the first line it is for.
+priv const GUESS_CONTEXT: u64 = 40
+
+pub fn segment(lines: Span, language: str) -> Segment { Segment { lines, language: language.clone() } }
+
+/// The language of a file by its name: its extension, or a shell's own files. Empty when `syntax` does
+/// not know it.
+pub fn language_of(path: str) -> str {
+    let from: u64 = 0
+    let dot: Option<u64> = .None
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' {
+            from = i + 1
+            dot = .None
+        } else if c == '.' {
+            dot = .Some(i)
+        }
+    }
+    let name: view str = path[from..path.len()]
+    let shells: Vec<str> = [".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile", ".envrc"]
+    if shells.contains(name) { return "sh" }
+    let .Some(at) = dot else { return "" }
+    let ending: view str = path[at + 1..path.len()]
+    if syntax.lang_from_name(ending) == .Plain { "" } else { ending.to_owned() }
+}
+
+/// `name` when `syntax` knows it as a language, else empty. A path names the language of its file.
+pub fn known_language(name: str) -> str {
+    if syntax.lang_from_name(name) != .Plain { return name.clone() }
+    if name.contains("/") || name.contains(".") { language_of(name) } else { "" }
+}
+
+/// Whether any of `segments` has colors.
+pub fn colored(segments: Vec<Segment>) -> bool {
+    for s in segments { if s.language.len() > 0 { return true } }
+    false
+}
+
+/// How many segments start at `line` or before it.
+priv fn segments_to(segments: Vec<Segment>, line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = segments.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if segments[mid].lines.start <= line { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The segment that has line `line`.
+priv fn segment_at(segments: Vec<Segment>, line: u64) -> Option<u64> {
+    let n = segments_to(segments, line)
+    if n > 0 && segments[n - 1].lines.has(line) { .Some(n - 1) } else { .None }
+}
+
+/// Reads on so that `lines` have colors, at most `most` lines in all: `false` when that was not enough.
+/// A long text's end needs all lines before it, so an app may spread the work over frames.
+priv fn read_on(mut segments: Vec<Segment>, text: str, at: Lines, lines: Span, mut most: u64) -> bool {
+    for i in segments_to(segments, lines.start).saturating_sub(1)..segments_to(segments, lines.end) {
+        let end = std.num.min(lines.end, segments[i].lines.end)
+        if segments[i].language.len() == 0 || end <= lines.start || end <= segments[i].lines.start { continue }
+        if segments[i].states.len() == 0 { segments[i].states.push(syntax.start(segments[i].language)) }
+        let want = end - segments[i].lines.start
+        let spans: Vec<syntax.Span> = []
+        while segments[i].states.len() <= want {
+            if most == 0 { return false }
+            most -= 1
+            let done = segments[i].states.len() - 1
+            let state = segments[i].states[done]
+            syntax.lex_line(mut state, code_line(at, text, segments[i].lines.start + done), mut spans)
+            segments[i].states.push(state)
+        }
+    }
+    true
+}
+
+/// Guesses the colors of lines that are far below what is read, so that they show some at once: read from a
+/// fresh state a little above them, as most code looks the same from there. Adds segments of these lines alone.
+priv fn guess(segments: Vec<Segment>, text: str, at: Lines, lines: Span, mut out: Vec<Segment>) {
+    for i in segments_to(segments, lines.start).saturating_sub(1)..segments_to(segments, lines.end) {
+        let of = segments[i].lines
+        let first = std.num.max(lines.start, of.start)
+        let end = std.num.min(lines.end, of.end)
+        if segments[i].language.len() == 0 || end <= first || first <= of.start + segments[i].states.len() + GUESS_DISTANCE { continue }
+        let s = segment(span(std.num.max(first.saturating_sub(GUESS_CONTEXT), of.start), end), segments[i].language)
+        let state = syntax.start(s.language)
+        let spans: Vec<syntax.Span> = []
+        s.states.push(state)
+        for line in s.lines.start..end {
+            syntax.lex_line(mut state, code_line(at, text, line), mut spans)
+            s.states.push(state)
+        }
+        out.push(move s)
+    }
+}
+
+/// Whether a line was read, so that `line_tones` has its colors.
+priv fn is_read(segments: Vec<Segment>, line: u64) -> bool {
+    let .Some(i) = segment_at(segments, line) else { return false }
+    line - segments[i].lines.start + 1 < segments[i].states.len()
+}
+
+/// The colored runs of a line, plain ones left out: none while it has not been read.
+priv fn line_tones(segments: Vec<Segment>, text: str, at: Lines, line: u64) -> Vec<syntax.Span> {
+    let .Some(i) = segment_at(segments, line) else { return [] }
+    let done = line - segments[i].lines.start
+    if done + 1 >= segments[i].states.len() { return [] }
+    let state = segments[i].states[done]
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut state, code_line(at, text, line), mut spans)
+    [s for s in spans if s.tone != .Plain && s.tone != .Space]
+}
+
+/// Line `line` without its line break, the `\r` of one included.
+priv fn code_line(at: Lines, text: str, line: u64) -> view str from { text } {
+    let c = at.content(line)
+    let b: [u8] = text
+    if c.end > c.start && b[c.end - 1] == '\r' { c.end -= 1 }
+    text[c.start..c.end]
+}
+
+/// Moves what was read of `was` to the segments of a new text: all of a segment that is the same, and
+/// otherwise the lines before the first one that differs.
+priv fn keep_read(mut was: Vec<Segment>, old_text: str, old_at: Lines, mut now: Vec<Segment>, new_text: str, new_at: Lines) {
+    for i in 0..std.num.min(was.len(), now.len()) {
+        if was[i].language != now[i].language || was[i].states.len() == 0 { continue }
+        let count = std.num.min(was[i].lines.len(), now[i].lines.len())
+        let same: u64 = 0
+        while same < count && same + 1 < was[i].states.len() && old_at.line(old_text, was[i].lines.start + same).eq(new_at.line(new_text, now[i].lines.start + same)) { same += 1 }
+        let states = std.mem.take(mut was[i].states)
+        states.truncate(same + 1)
+        now[i].states = move states
+    }
+}

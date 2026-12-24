@@ -25,6 +25,9 @@ A sample holds whole definitions. What a reader does not need to see goes into c
     <!-- blood: file app/main.blood -->
         The next sample is a whole file of the app that the page has the reader make: see --app.
 
+    <!-- blood: needs Dep { name: "pty", source: .Blood, allow_ffi: true } -->
+        A package that the script does not list by itself, or that needs more said. One line for each.
+
 A sample that begins with `Package {` or `Workspace {` is a manifest: what it names has to exist, and the
 dependencies have to cover the packages that the page uses. Code that does not compile, or is no Blood, is marked otherwise (`text`).
 """
@@ -78,6 +81,7 @@ def parts_of(page):
                 if i == len(lines): problem(page, start + 1, "this comment has no end")
             if kind == "in": wrap = " ".join([rest, *text]).strip()
             elif kind == "file": name = rest
+            elif kind == "needs": parts.append(("needs", rest, start + 1, []))
             elif kind == "with": parts.append(("code", None, start + 2, text))
             elif kind == "new":
                 if not re.fullmatch(r"[a-z]\w*", rest): problem(page, start + 1, "`blood: new` needs a name in small letters")
@@ -121,24 +125,26 @@ def sample_package(page, known):
     # README.md at the top is `front`, as docs/README.md is `readme`.
     path = at.relative_to("docs") if at.parts[0] == "docs" else pathlib.Path("front")
     name = "docs_" + re.sub(r"\W", "_", "_".join(path.with_suffix("").parts).lower())
-    package, out, manifests = name, [], []
+    package, out, manifests, needs = name, [], [], {}
     code = "\n".join("\n".join(t) for k, _, _, t in parts if k == "code")
     if own := re.search(r"^namespace (\w+)", code, re.M): package = own.group(1)
     where, written, main = package, None, None
     for kind, wrap, line, text in parts:
         if kind == "new":
             where = f"{package}.{wrap}"
+        elif kind == "needs":
+            needs[re.search(r'name: "([^"]+)"', wrap).group(1)] = wrap
         elif kind == "manifest":
             manifests.append((line, "\n".join(text)))
         else:
             first = re.search(r"^namespace (\S+)", "\n".join(text), re.M)
             if not first and written != where: out.append(f"namespace {where}")
             written = first.group(1) if first else where
-            if any(t.startswith("pub fn main(") for t in text): main = written
+            if any(t.startswith("pub fn main(") for t in [wrap or "", *text]): main = written
             out.append(f"// {at}:{line}")
             if wrap: out += [f"{wrap} {{", *(f"    {t}" if t else "" for t in text), "}"]
             else: out += text
-        if kind != "new": out.append("")
+        if kind not in ("new", "needs"): out.append("")
     used = names_in("\n".join(out), known) - {package}
     for line, text in manifests:
         if "Workspace {" in text:
@@ -167,10 +173,13 @@ def sample_package(page, known):
         if code:
             for missing in sorted(used - deps.keys()): problem(page, line, f"the samples use `{missing}`, which this manifest lacks")
     if not out: return None
-    deps = ", ".join(f'Dep {{ name: "{n}"{", allow_ffi: true" if n == "desktop" else ""} }}' for n in sorted(used))
+    for n in used: needs.setdefault(n, f'Dep {{ name: "{n}"{", allow_ffi: true" if n == "desktop" else ""} }}')
+    deps = ", ".join(needs[n] for n in sorted(needs))
+    # What reaches for C itself has to say so.
+    ffi = "    ffi: Ffi {}\n" if "std.os.Libc" in "\n".join(out) else ""
     entry = f'    entry: "{main}.main"\n' if main else ""
     note = f"// Written by scripts/docs.py from {at}. Change that page and run the script again.\n"
-    manifest = f'{note}/// The samples of {at}, for the compiler.\nPackage {{\n    name: "{package}"\n{entry}    deps: [{deps}]\n}}\n'
+    manifest = f'{note}/// The samples of {at}, for the compiler.\nPackage {{\n    name: "{package}"\n{entry}    deps: [{deps}]\n{ffi}}}\n'
     return name.removeprefix("docs_"), {"package.blood": manifest, "samples.blood": note + "\n".join(out).rstrip() + "\n"}
 
 

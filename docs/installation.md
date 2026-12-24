@@ -3,7 +3,8 @@
 You need the Blood compiler and a C compiler, and on Linux the headers of GTK 4. The library itself comes with each
 app as a Git submodule ([Your first app](first-app.md)), so there is nothing to install for it.
 
-Apps are known to work on Linux. The host for macOS is new and untried, and other systems are in the works: see
+Apps are known to work on Linux, in a window and in a terminal. The hosts for macOS, Windows and iOS are new and have not
+run on the real system: see
 [what works where](../README.md#what-works-where).
 
 ## Linux
@@ -53,8 +54,20 @@ the host has only run on Linux, against a stand-in for AppKit. Please
 
 ## Windows
 
-Blood calls its Windows support experimental, and has published Windows builds since 0.0.21, one version after the
-one pinned here. The library has no Windows host in this branch. For now, use WSL 2 and follow the steps for Linux.
+The library has a host for Windows that has only run under Wine so far. Trying it on Windows takes some patience: Blood
+calls its Windows support experimental, and its first build for Windows is 0.0.21, one version after the one pinned
+here. Blood 0.0.22 refuses some of the library's code, so changing the pin is not enough. To work on an app now, use WSL 2 and
+follow the steps for Linux.
+
+## Terminals
+
+The package `console` shows an app in a terminal. It needs what the list for your system above says, but no GTK:
+
+```sh
+blood run terminal_tasks.main
+```
+
+[Running in a terminal](project-structure.md#running-in-a-terminal) shows what an app has to do for it.
 
 ## See that it works
 

@@ -58,6 +58,7 @@ blood run counter.main   # the smallest app
 blood run tasks.main     # a task list
 blood run gallery.main   # every component
 blood run foldersizes.main -- /usr   # work in the background
+blood run terminal_tasks.main        # the task list in this terminal
 ```
 
 [Installation](docs/installation.md) has the details, and [Your first app](docs/first-app.md) takes you from an empty folder
@@ -85,8 +86,10 @@ to a tested app.
 |---|---|
 | **Linux**, GTK 4 | Works. All tests, the checks on real widgets, and use with mouse, keyboard and a screen reader's interface run on Ubuntu 24.04 with GTK 4.14 under X11. Nobody has tried it on real hardware or on Wayland yet. |
 | **macOS**, AppKit | Written, but never run on a Mac. Its checks pass on Linux against GNUstep, an open-source stand-in for AppKit. If you have a Mac, `scripts/first-mac.sh` tries everything and says what to look at. |
-| **Windows** | No host yet. The Blood half compiles for it. |
-| **Web, terminal, Android, iOS** | Nothing in this branch. |
+| **Terminals**, on Linux | Works: the same `draw` and `on`, drawn in character cells by the package `console`. |
+| **Windows**, Win32 and Direct2D | Written, but never run on Windows. Its checks pass on Linux under Wine. |
+| **iOS**, UIKit | Written, but never compiled with Apple's tools or run on a phone: see [its notes](mobile/ios/README.md). |
+| **Web, Android** | Nothing in this branch. |
 
 Hosts for the other platforms are being written on branches of their own. A row changes when one has landed here and its
 checks pass.

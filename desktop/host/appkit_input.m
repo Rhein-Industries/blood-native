@@ -73,9 +73,10 @@ static NSView *view_at(NSPoint in_window) {
     BNView *v = bn_hit(in_window);
     /* The bars of a scrolling view lie over what it holds. */
     for (BNView *s = v; s; s = bn_parent(s)) {
-        if (!s->holder || bn_is_bent(s)) continue;
+        if (!s->holder) continue;
         NSScrollView *area = (NSScrollView *)s->inner;
-        NSView *h = [area hitTest:[area.superview convertPoint:in_window fromView:nil]];
+        /* Also in what is scaled or turned: the bar finds its place by itself. */
+        NSView *h = [area hitTest:bn_local(s, in_window)];
         if ([h isKindOfClass:[NSScroller class]] && h.superview == area) return h;
     }
     /* In what is scaled or turned AppKit would look elsewhere: its views there get the mouse from here. */
@@ -317,7 +318,7 @@ static NSString *typed_by(NSEvent *e, NSString *name) {
 
 static void push_key(BNView *v, NSEvent *e, NSString *name, NSString *typed, uint32_t mods, BOOL down, BOOL repeat) {
     NSString *text = [NSString stringWithFormat:@"%@\x1f%@\x1f%@\x1f%@", name, typed ?: @"", e ? place_of(e) : @"", base_of(e)];
-    bn_push((BnEvent){.kind = BN_EV_KEY, .id = v ? v->nid : 1, .a = down, .b = repeat, .mods = mods, .text = text.UTF8String});
+    bn_push((BnEvent){.kind = BN_EV_KEY, .id = v ? v->nid : 1, .a = down, .b = repeat, .mods = mods, .text = text});
 }
 
 /* The menu key opens the menu of the nearest view that has one, at its lower corner. */
@@ -476,14 +477,17 @@ static double bytes_before(NSString *s, NSUInteger at) { return (double)[[s subs
 static void say_marked(BNView *v) {
     NSString *s = v->marked ?: @"";
     NSRange r = v->marked_part;
-    bn_say(v, (BnEvent){.kind = BN_EV_COMPOSE, .a = bytes_before(s, r.location), .b = bytes_before(s, NSMaxRange(r)), .text = s.UTF8String});
+    bn_say(v, (BnEvent){.kind = BN_EV_COMPOSE, .a = bytes_before(s, r.location), .b = bytes_before(s, NSMaxRange(r)), .text = s});
 }
 
 static void mark(BNView *v, NSString *s, NSRange part) {
-    BOOL was = v->marked != nil;
-    v->marked = s.length ? s : nil;
+    NSString *was = v->marked;
+    NSRange old = v->marked_part;
+    v->marked = s.length ? [s copy] : nil;
     v->marked_part = v->marked ? NSMakeRange(MIN(part.location, s.length), MIN(part.length, s.length - MIN(part.location, s.length))) : NSMakeRange(0, 0);
-    if (was || v->marked) say_marked(v);
+    /* Some input methods say the same again and again. */
+    if ((!was && !v->marked) || ([was isEqual:v->marked] && NSEqualRanges(old, v->marked_part))) return;
+    say_marked(v);
 }
 
 void bn_stop_composing(BNView *v) {
@@ -514,7 +518,7 @@ static BOOL passed_on; /* the input method had no use for the key being handled 
     (void)r;
     NSString *t = plain(s);
     mark(self, nil, NSMakeRange(0, 0));
-    if (t.length) bn_say(self, (BnEvent){.kind = BN_EV_KEY_TEXT, .text = t.UTF8String});
+    if (t.length) bn_say(self, (BnEvent){.kind = BN_EV_KEY_TEXT, .text = t});
 }
 /* AppKit's name for what a key does in a text. The app has names of its own: it gets the key. */
 - (void)doCommandBySelector:(SEL)s { (void)s; passed_on = YES; }
@@ -610,7 +614,7 @@ BOOL bn_press(BNView *v) {
 BOOL bn_press_link(BNView *v, NSString *link) {
     __block BOOL done = NO;
     [v->text eachLink:^(NSString *l, NSString *words) { (void)words; if ([l isEqual:link]) done = YES; }];
-    if (done) bn_say(v, (BnEvent){.kind = BN_EV_LINK, .text = link.UTF8String});
+    if (done) bn_say(v, (BnEvent){.kind = BN_EV_LINK, .text = link});
     return done;
 }
 
@@ -687,7 +691,7 @@ static BOOL press_outside(NSEvent *e) {
     for (BNView *v in bn_children(bn_stage).reverseObjectEnumerator) {
         if (v == in || v->layer_no == 0) break;
         if (v->wants & BN_PASSIVE) continue;
-        bn_say(v, (BnEvent){.kind = BN_EV_DISMISS, .a = 1, .text = on.UTF8String});
+        bn_say(v, (BnEvent){.kind = BN_EV_DISMISS, .a = 1, .text = on});
         if (!(v->wants & BN_PRESS_THROUGH)) any = YES;
     }
     return any;
@@ -949,12 +953,12 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
 #endif
     if (paths.count) {
         /* A name may hold a line break but never this. */
-        bn_say(v, (BnEvent){.kind = BN_EV_DROP_FILES, .a = at.x, .b = at.y, .text = [paths componentsJoinedByString:@"\x1f"].UTF8String});
+        bn_say(v, (BnEvent){.kind = BN_EV_DROP_FILES, .a = at.x, .b = at.y, .text = [paths componentsJoinedByString:@"\x1f"]});
         return YES;
     }
     NSString *text = [board stringForType:NSPasteboardTypeString];
     if (!text) return NO;
-    bn_say(v, (BnEvent){.kind = BN_EV_DROP_TEXT, .a = at.x, .b = at.y, .text = text.UTF8String});
+    bn_say(v, (BnEvent){.kind = BN_EV_DROP_TEXT, .a = at.x, .b = at.y, .text = text});
     return YES;
 }
 
@@ -978,7 +982,7 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
 - (void)paste:(id)sender {
     (void)sender;
     NSString *s = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
-    bn_say(self, (BnEvent){.kind = BN_EV_PASTE, .text = (s ?: @"").UTF8String});
+    bn_say(self, (BnEvent){.kind = BN_EV_PASTE, .text = (s ?: @"")});
 }
 - (void)undo:(id)sender { (void)sender; menu_key(self, @"z", 0); }
 - (void)redo:(id)sender { (void)sender; menu_key(self, @"Z", BN_SHIFT); }
@@ -1061,6 +1065,13 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
 
 @implementation BNWindow {
     int _depth;
+    NSText *_line_editor;
+}
+- (id)windowWillReturnFieldEditor:(NSWindow *)w toObject:(id)field {
+    (void)w;
+    NSText *t = bn_line_editor(_line_editor, field);
+    if (t) _line_editor = t;
+    return t;
 }
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return YES; }

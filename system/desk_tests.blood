@@ -1,0 +1,140 @@
+namespace system
+
+/// A desktop where another app opens the scheme `taken`. It leaves a file where it read the entries again.
+priv layer Others: Handlers needs { std.sys.Fs } {
+    fn has(kind: str) -> bool { kind == "x-scheme-handler/taken" }
+    fn refresh(folder: str) { let _ = try std.sys.Fs.write("$folder/refreshed", []) }
+}
+
+priv fn home() -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/a"), ("PATH", "/usr/bin:/opt/b")])?
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "(none)" }
+
+test "starting at login is switched on and off with a file" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?) } {
+        let app = App { id: "com.a.b", name: "B" }
+        let path = "/home/a/.config/autostart/com.a.b.desktop"
+        assert !autostart(app, "/opt/b/b", .None)?
+        assert !autostart(app, "/opt/b/b", .Some(false))?
+        assert autostart(app, "/opt/b/b", .Some(true))?
+        assert autostart(app, "/opt/b/b", .None)?
+        assert text_of(path).contains("\nExec=/opt/b/b\n")
+        // Another copy of the app neither counts nor is switched off.
+        assert !autostart(app, "/other/b", .None)?
+        assert !autostart(app, "/other/b", .Some(false))?
+        assert autostart(app, "/opt/b/b", .None)?
+        // The desktop's settings switched it off.
+        let text = text_of(path)
+        std.sys.Fs.write(path, std.slice.to_vec(std.bytes.of_str("${text}Hidden=true\n")))?
+        assert !autostart(app, "/opt/b/b", .None)?
+        assert autostart(app, "/opt/b/b", .Some(true))?
+        assert text_of(path) == text
+        assert !autostart(app, "/opt/b/b", .Some(false))?
+        assert !std.sys.Fs.exists(path)?
+        let bad: Option<bool> = try autostart(App { id: "../x", name: "B" }, "/opt/b/b", .Some(true))
+        assert bad == .None
+    }
+}
+
+test "links are written down for the desktop once" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?), Others } {
+        let app = App { id: "com.a.b", name: "B", schemes: ["bee", "taken"], opens: [appdata.FileType { name: "Text", extensions: ["txt"], mime_types: ["text/plain"] }] }
+        let entry = "/home/a/.local/share/applications/com.a.b.desktop"
+        std.sys.Fs.make_dir_all("/home/a/.local/share/applications")?
+        std.sys.Fs.write("/home/a/.local/share/applications/mimeinfo.cache", [])?
+        register(app, "/opt/b/b")?
+        assert text_of(entry).contains("\nMimeType=x-scheme-handler/bee;x-scheme-handler/taken;text/plain;\n")
+        assert std.sys.Fs.exists("/home/a/.local/share/applications/refreshed")?
+        // Only for the scheme that no app had.
+        assert text_of("/home/a/.config/mimeapps.list") == "[Default Applications]\nx-scheme-handler/bee=com.a.b.desktop\n"
+        // One that an installer wrote for another copy stays, and the app hears why links do not come.
+        std.sys.Fs.write(entry, std.slice.to_vec(std.bytes.of_str("[Desktop Entry]\nExec=/other/b %u\n")))?
+        let written: Option<()> = try register(app, "/opt/b/b")
+        assert written.is_none()
+        assert text_of(entry) == "[Desktop Entry]\nExec=/other/b %u\n"
+        // One that starts this program by its name gets the types.
+        std.sys.Fs.make_dir_all("/opt/b")?
+        std.sys.Fs.write("/opt/b/b", [])?
+        std.sys.Fs.write(entry, std.slice.to_vec(std.bytes.of_str("[Desktop Entry]\nExec=b\n")))?
+        register(app, "/opt/b/b")?
+        assert text_of(entry) == "[Desktop Entry]\nExec=b %U\nMimeType=x-scheme-handler/bee;x-scheme-handler/taken;text/plain;\n"
+    }
+}
+
+test "an app that opens nothing leaves the desktop alone" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?), Others } {
+        register(App { id: "com.a.b", name: "B" }, "/opt/b/b")?
+        assert !std.sys.Fs.exists("/home/a/.local/share/applications")?
+    }
+}
+
+test "links and files are found among the arguments" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/a/dir")?
+        std.sys.Fs.write("/home/a/x y.txt", [])?
+        std.sys.Fs.write("/home/a/x.png", [])?
+        let app = App { id: "com.a.b", name: "B", schemes: ["bee"], opens: [appdata.FileType { name: "Text", extensions: ["txt"] }] }
+        let launch = appdata.Launch {
+            args: ["--fast", "bee://open/1", "https://a.example", "x y.txt", "file:///home/a/x%20y.txt", "/home/a/x.png", "dir", "gone.txt"]
+            folder: .Some("/home/a")
+        }
+        assert openings(app, launch) == [Event.Link("bee://open/1"), .Open("/home/a/x y.txt"), .Open("/home/a/x y.txt")]
+        assert openings(App { id: "com.a.b", name: "B" }, launch).is_empty()
+    }
+}
+
+test "a window comes back as it was and fits the screen" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?) } {
+        let app = App { id: "com.a.b", name: "B" }
+        assert kept_placement(app) == .None
+        let place = Placement { width: 900.5, height: 500.0, maximized: true }
+        assert keep_placement(app, place)
+        assert kept_placement(app) == .Some(place)
+        // A window that never had a size does not replace one that had.
+        assert !keep_placement(app, Placement {})
+        assert kept_placement(app) == .Some(place)
+        std.sys.Fs.write("/home/a/.local/share/com.a.b/window.json", std.slice.to_vec(b"{"))?
+        assert kept_placement(app) == .None
+        let usual = Placement { width: 640.0, height: 480.0 }
+        assert fitted(place, usual, 800.0, 600.0) == Placement { width: 800.0, height: 500.0, maximized: true }
+        assert fitted(place, usual, 0.0, 0.0) == place
+        assert fitted(Placement { width: 3.0, height: 9000.0, full_screen: true }, usual, 800.0, 400.0) == Placement { width: 640.0, height: 400.0, full_screen: true }
+        assert mode_of(Placement { full_screen: true, maximized: true }) == .FullScreen
+    }
+}
+
+// --- An app that uses all of this, without a window ---
+
+priv enum Said { Import, System(Event) }
+priv struct Page { paths: Vec<str> = [], trouble: str = "" }
+
+priv fn draw_page(p: Page, mut v: native.View<Said>) {
+    listen(mut v) { move e => Said.System(e) }
+    v.pressable("import", style.new().h(20.0), .Import) { mut v => v.text("t", "Import ${p.paths.len()}") }
+}
+
+priv fn on_page(mut p: Page, move msg: Said, mut cx: native.Cx<Said>) {
+    match move msg {
+        .Import => ask(mut cx, .Files { tag: "import", request: appdata.FileDialog {}.open(.Files, true) })
+        .System(.Files { tag: "import", paths }) => p.paths = paths.clone()
+        .System(.Failed { why, .. }) => p.trouble = why.clone()
+        .System(_) => {}
+    }
+}
+
+test "an app asks from `on` and hears the answer as a message" {
+    provide { native.Gauge.Estimate } {
+        let a = native.Session.new<Page, Said>(Page {}, native.Env {})
+        let _ = a.handle(.Env(native.Env {}), 0.0, draw_page, on_page)
+        let u = a.handle(.Input(native.Event { id: native.id(["import"]), input: .Press {} }), 1.0, draw_page, on_page)
+        assert u.commands.len() == 1
+        assert u.commands[0] is .Post(p) && p == Ask.Files { tag: "import", request: appdata.FileDialog {}.open(.Files, true) }.post()
+        let _ = a.handle(.Post(Event.Files { tag: "import", paths: ["/a", "/b"] }.post()), 2.0, draw_page, on_page)
+        assert a.state.paths == ["/a", "/b"]
+        let _ = a.handle(.Post(Event.Failed { tag: "x", why: "no" }.post()), 3.0, draw_page, on_page)
+        let _ = a.handle(.Post(native.Post { of: "others", bytes: [2, 0, 0, 0, 0] }), 3.0, draw_page, on_page)
+        assert a.state.trouble == "no"
+    }
+}

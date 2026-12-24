@@ -1,0 +1,592 @@
+"""Plays the desktop for the app of main.blood and compares what each side hears.
+
+The services are small stand-ins on a bus of their own, so nothing here depends on the desktop it runs
+on. Run it with run.sh, which starts the bus and a screen.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+from gi.repository import Gio, GLib
+
+APP, HOME = sys.argv[1], sys.argv[2]
+ID = "org.example.Checks"
+failed = 0
+passed = 0
+trouble = []
+
+
+def check(name, ok, got=""):
+    global failed, passed
+    print(("ok    " if ok else "FAIL  ") + name + ("" if ok else f"\n  got  {got}"), flush=True)
+    failed += not ok
+    passed += bool(ok)
+
+
+def settle(ms=100):
+    loop = GLib.MainLoop()
+    GLib.timeout_add(ms, loop.quit)
+    loop.run()
+
+
+def until(what, seconds=8.0):
+    """Lets the bus work until `what` returns something."""
+    end = time.monotonic() + seconds
+    while True:
+        got = what()
+        if got or time.monotonic() > end:
+            return got
+        settle(20)
+
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+
+
+class Service:
+    """An object on the bus whose calls are kept in `calls` and answered by `answers`."""
+
+    def __init__(self, name, path, xml, answers, properties=None):
+        self.name, self.path, self.calls = name, path, []
+        self.answers, self.properties = answers, properties or {}
+        node = Gio.DBusNodeInfo.new_for_xml(f"<node>{xml}</node>")
+        self.interfaces = [i.name for i in node.interfaces]
+        for interface in node.interfaces:
+            bus.register_object(path, interface, self.on_call, self.on_get, None)
+        self.owner = 0
+
+    def on_call(self, _bus, sender, _path, _interface, method, args, call):
+        self.calls.append((method, args.unpack()))
+        answer = self.answers.get(method)
+        got = answer(*args.unpack()) if callable(answer) else answer
+        if isinstance(got, Exception):
+            call.return_dbus_error("org.example.Error.Refused", str(got))
+        elif got is not None and got.get_type_string() == "(h)":
+            files = Gio.UnixFDList.new()
+            self.lock, theirs = os.pipe()
+            files.append(theirs)
+            os.close(theirs)
+            call.return_value_with_unix_fd_list(got, files)
+        else:
+            call.return_value(got)
+
+    def on_get(self, _bus, _sender, _path, _interface, name):
+        return self.properties[name]
+
+    def start(self, name=None):
+        there = []
+        self.owner = Gio.bus_own_name_on_connection(bus, name or self.name, 0, lambda *_: there.append(1), None)
+        until(lambda: there)
+
+    def stop(self):
+        Gio.bus_unown_name(self.owner)
+        settle(150)
+
+    def last(self, method):
+        return next((args for name, args in reversed(self.calls) if name == method), None)
+
+    def count(self, method):
+        return sum(name == method for name, _ in self.calls)
+
+    def signal(self, name, args, path=None, interface=None):
+        bus.emit_signal(None, path or self.path, interface or self.interfaces[0], name, args)
+
+
+def method(name, ins, outs=""):
+    args = "".join(f'<arg type="{t}" direction="in"/>' for t in ins) + "".join(f'<arg type="{t}" direction="out"/>' for t in outs)
+    return f'<method name="{name}">{args}</method>'
+
+
+numbers = iter(range(1, 1000))
+notices = Service(
+    "org.freedesktop.Notifications",
+    "/org/freedesktop/Notifications",
+    '<interface name="org.freedesktop.Notifications">'
+    + method("GetCapabilities", [], ["as"])
+    + method("Notify", ["s", "u", "s", "s", "s", "as", "a{sv}", "i"], ["u"])
+    + method("CloseNotification", ["u"])
+    + "</interface>",
+    {
+        "GetCapabilities": GLib.Variant("(as)", (["actions", "body-markup"],)),
+        "Notify": lambda *a: GLib.Variant("(u)", (a[1] or next(numbers),)),
+    },
+)
+watcher = Service(
+    "org.kde.StatusNotifierWatcher",
+    "/StatusNotifierWatcher",
+    '<interface name="org.kde.StatusNotifierWatcher">' + method("RegisterStatusNotifierItem", ["s"]) + "</interface>",
+    {},
+)
+registrar = Service(
+    "com.canonical.AppMenu.Registrar",
+    "/com/canonical/AppMenu/Registrar",
+    '<interface name="com.canonical.AppMenu.Registrar">'
+    + method("RegisterWindow", ["u", "o"])
+    + method("UnregisterWindow", ["u"])
+    + "</interface>",
+    {},
+)
+saver = Service(
+    "org.freedesktop.ScreenSaver",
+    "/org/freedesktop/ScreenSaver",
+    '<interface name="org.freedesktop.ScreenSaver">' + method("Inhibit", ["s", "s"], ["u"]) + method("UnInhibit", ["u"]) + "</interface>",
+    {"Inhibit": GLib.Variant("(u)", (77,))},
+)
+# On the system bus in real life. run.sh says that both are this one.
+login = Service(
+    "org.freedesktop.login1",
+    "/org/freedesktop/login1",
+    '<interface name="org.freedesktop.login1.Manager">' + method("Inhibit", ["s", "s", "s", "s"], ["h"]) + "</interface>",
+    {"Inhibit": GLib.Variant("(h)", (0,))},
+)
+files = Service(
+    "org.freedesktop.FileManager1",
+    "/org/freedesktop/FileManager1",
+    '<interface name="org.freedesktop.FileManager1">' + method("ShowItems", ["as", "s"]) + method("ShowFolders", ["as", "s"]) + "</interface>",
+    {},
+)
+
+
+class Portal(Service):
+    """Global shortcuts, and keeping the computer awake."""
+
+    def __init__(self):
+        self.refuses = False
+        self.sessions = []
+        super().__init__(
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            '<interface name="org.freedesktop.portal.GlobalShortcuts">'
+            + method("CreateSession", ["a{sv}"], ["o"])
+            + method("BindShortcuts", ["o", "a(sa{sv})", "s", "a{sv}"], ["o"])
+            + '</interface><interface name="org.freedesktop.host.portal.Registry">'
+            + method("Register", ["s", "a{sv}"])
+            + '</interface><interface name="org.freedesktop.portal.Inhibit">'
+            + method("Inhibit", ["s", "u", "a{sv}"], ["o"])
+            + "</interface>",
+            {},
+        )
+
+    def on_call(self, _bus, sender, _path, _interface, name, args, call):
+        got = args.unpack()
+        self.calls.append((name, got))
+        if name == "Register":
+            return call.return_value(None)
+        options = got[-1]
+        # Requests are named by whoever asks, sessions too.
+        base = "/org/freedesktop/portal/desktop"
+        client = sender[1:].replace(".", "_")
+        request = f"{base}/request/{client}/{options.get('handle_token', 'inhibit')}"
+        call.return_value(GLib.Variant("(o)", (request,)))
+        if name == "Inhibit":
+            closing = Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.freedesktop.portal.Request"><method name="Close"/></interface></node>')
+            self.held = bus.register_object(request, closing.interfaces[0], self.on_close, None, None)
+            return None
+        results, code = {}, 0
+        if name == "CreateSession":
+            session = f"{base}/session/{client}/{options['session_handle_token']}"
+            self.sessions.append(session)
+            closing = Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.freedesktop.portal.Session"><method name="Close"/></interface></node>')
+            bus.register_object(session, closing.interfaces[0], self.on_close, None, None)
+            results["session_handle"] = GLib.Variant("s", session)
+        elif self.refuses:
+            code = 1
+        else:
+            given = [(i, {"trigger_description": GLib.Variant("s", f"Press {o['preferred_trigger']}")}) for i, o in got[1]]
+            results["shortcuts"] = GLib.Variant("a(sa{sv})", given)
+        bus.emit_signal(sender, request, "org.freedesktop.portal.Request", "Response", GLib.Variant("(ua{sv})", (code, results)))
+
+    def on_close(self, _bus, _sender, path, _interface, _method, _args, call):
+        self.calls.append(("Close", path))
+        call.return_value(None)
+
+
+portal = Portal()
+
+
+class App:
+    """The app, and what it heard."""
+
+    def __init__(self, *args):
+        self.lines, self.read = [], 0
+        self.process = subprocess.Popen([APP, *args], stderr=subprocess.PIPE, text=True, cwd=HOME)
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        for line in self.process.stderr:
+            if line.startswith("Event."):
+                self.lines.append(line.rstrip("\n").removeprefix("Event."))
+            elif re.search("CRITICAL|Sanitizer|runtime error", line):
+                trouble.append(line)
+
+    def ask(self, *args, cwd=HOME):
+        """Starts the app again, which hands its arguments to this one."""
+        self.read = len(self.lines)
+        again = subprocess.Popen([APP, *args], cwd=cwd, stderr=subprocess.PIPE)
+        until(lambda: again.poll() is not None)
+        return again.returncode
+
+    def hears(self, pattern, seconds=8.0):
+        """The first new line with `pattern`."""
+        return until(lambda: next((line for line in self.lines[self.read :] if re.search(pattern, line)), None), seconds)
+
+    def answer(self, tag, *args):
+        """Asks, and returns the answer with this tag."""
+        self.ask(*args)
+        return self.hears(rf'^(?!NoticePressed|MenuChosen)\w+ \{{ tag: {tag}\b') or "nothing"
+
+
+def key(*names):
+    subprocess.run(["xdotool", "key", *names], check=True)
+    settle(300)
+
+
+def windows():
+    out = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", ID], capture_output=True, text=True).stdout
+    return out.split()
+
+
+def get(name, path, interface, wanted):
+    got = bus.call_sync(name, path, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (interface, wanted)), None, 0, 3000)
+    return got.unpack()[0]
+
+
+def call(name, path, interface, wanted, args=None, wait=3000):
+    """Calls without blocking this loop, for calls that wait for the app."""
+    got = []
+
+    def then(source, result):
+        try:
+            answer = source.call_finish(result)
+            got.append(answer.unpack() if answer else ())
+        except GLib.Error as e:
+            got.append(e)
+
+    bus.call(name, path, interface, wanted, args, None, 0, wait, None, then)
+    until(lambda: got)
+    return got[0] if got else None
+
+
+# --- Starting ---
+
+data, config = f"{HOME}/.local/share", f"{HOME}/.config"
+open(f"{HOME}/a b.note", "w").write("note")
+open(f"{HOME}/plain.txt", "w").write("text")
+app = App("checks://first", "a b.note", "plain.txt")
+check("links and files of the first start are heard", app.hears("^Link { 0: checks://first }") and app.hears("^Open { 0: .*/a b.note }"), app.lines)
+check("there is one window", until(lambda: len(windows()) == 1), windows())
+entry = open(f"{data}/applications/{ID}.desktop").read()
+check("the desktop entry opens links and files", "MimeType=x-scheme-handler/checks;text/x-note;\n" in entry and " %U\n" in entry, entry)
+check("the app opens its scheme", f"x-scheme-handler/checks={ID}.desktop" in open(f"{config}/mimeapps.list").read())
+info = Gio.AppInfo.get_default_for_type("x-scheme-handler/checks", False)
+check("GLib finds the app for the scheme", info and info.get_id() == f"{ID}.desktop", info)
+
+status = app.ask("--second", "checks://again", "a b.note", cwd=HOME)
+check("a second start ends at once", status == 0, status)
+line = app.hears("^Launched") or ""
+check("its arguments and folder arrive", "args: [--second," in line and HOME in line, line)
+check("and its links and files", app.hears("^Link { 0: checks://again }") and app.hears("^Open "), app.lines[app.read :])
+check("there is still one window", len(windows()) == 1, windows())
+if info:
+    app.read = len(app.lines)
+    info.launch_uris(["checks://from-the-desktop"], None)
+    check("the desktop opens a link with the app", app.hears("^Link { 0: checks://from-the-desktop }"), app.lines[app.read :])
+
+# --- Notifications ---
+
+check("no notifications without a service", "shows no notifications" in app.answer("mail", "notify", "mail", "New mail"), app.lines[-1:])
+notices.start()
+check("a notification is shown", app.answer("mail", "notify", "mail", "New <mail>", "From <Ann> & Bob", "Read", "Default") == 'Done { tag: mail }', app.lines[-1:])
+name, replaces, icon, title, body, actions, hints, wait = notices.last("Notify")
+check("with its title and an escaped text", (name, title, body) == ("Checks & more", "New <mail>", "From &lt;Ann&gt; &amp; Bob"), (name, title, body))
+check("with its buttons", actions == ["default", "", "-read", "Read", "-default", "Default"], actions)
+check("with the app's entry", hints.get("desktop-entry") == ID, hints)
+app.read = len(app.lines)
+notices.signal("ActivationToken", GLib.Variant("(us)", (1, "token")))
+notices.signal("ActionInvoked", GLib.Variant("(us)", (1, "default")))
+check("a press is heard", app.hears(r'^NoticePressed \{ tag: mail, button:  \}'), app.lines[-2:])
+notices.signal("ActionInvoked", GLib.Variant("(us)", (1, "-default")))
+check("a button is heard by its id", app.hears(r'^NoticePressed \{ tag: mail, button: default \}'), app.lines[-2:])
+app.answer("mail", "notify", "mail", "Two mails")
+check("the same tag takes its place", notices.last("Notify")[1] == 1, notices.last("Notify"))
+app.read = len(app.lines)
+notices.signal("ActionInvoked", GLib.Variant("(us)", (999, "default")))
+notices.signal("NotificationClosed", GLib.Variant("(uu)", (1, 2)))
+check("closing it is heard", app.hears("^NoticeClosed"), app.lines[-2:])
+check("presses on others' notifications are not", not any("NoticePressed" in l for l in app.lines[app.read :]), app.lines[app.read :])
+app.answer("a", "notify", "a", "A")
+app.answer("b", "notify", "b", "B")
+app.answer("a", "withdraw", "a")
+check("one is taken back", notices.last("CloseNotification") == (2,), notices.last("CloseNotification"))
+app.answer("all", "withdraw-all", "all")
+check("and then the rest", until(lambda: notices.last("CloseNotification") == (3,)), notices.last("CloseNotification"))
+badges = []
+bus.signal_subscribe(None, "com.canonical.Unity.LauncherEntry", "Update", None, None, 0, lambda *a: badges.append(a[5].unpack()))
+app.answer("badge", "badge", "12")
+until(lambda: badges)
+check("the icon gets a number", badges and badges[0] == (f"application://{ID}.desktop", {"count": 12, "count-visible": True}), badges)
+
+# --- The tray icon ---
+
+check("no tray icon without a panel", "no panel shows tray icons" in app.answer("tray", "tray", "tray", "mail-unread", "3"), app.lines[-1:])
+watcher.start()
+check("a panel that starts gets it", until(lambda: watcher.last("RegisterStatusNotifierItem")), watcher.calls)
+item = watcher.last("RegisterStatusNotifierItem")[0]
+ITEM, MENU = "org.kde.StatusNotifierItem", "com.canonical.dbusmenu"
+
+
+def shown(wanted):
+    return get(item, "/StatusNotifierItem", ITEM, wanted)
+
+
+check("with its icon, title and tooltip", (shown("IconName"), shown("XAyatanaLabel"), shown("ToolTip")[2], shown("Id")) == ("mail-unread", "3", "Checks & more", ID), shown("ToolTip"))
+check("a click opens the menu", shown("ItemIsMenu") and shown("Menu") == "/MenuBar", shown("Menu"))
+check("which a panel that only clicks learns", isinstance(call(item, "/StatusNotifierItem", ITEM, "Activate", GLib.Variant("(ii)", (0, 0))), GLib.Error))
+
+
+def layout():
+    return bus.call_sync(item, "/MenuBar", MENU, "GetLayout", GLib.Variant("(iias)", (0, -1, [])), None, 0, 3000).unpack()
+
+
+revision, root = layout()
+labels = [child[1].get("label", child[1].get("type")) for child in root[2]]
+check("the menu has its items", labels == ["Show the__window", "separator", "Status", "Loud", "Never", "Opened 0 times", "Quit"], labels)
+by_label = {child[1].get("label"): child for child in root[2]}
+check("with shortcuts", by_label["Show the__window"][1]["shortcut"] == [["Control", "Shift", "o"]], by_label["Show the__window"])
+online = by_label["Status"][2][0]
+check("with marks", (online[1]["toggle-type"], online[1]["toggle-state"], by_label["Loud"][1]["toggle-type"]) == ("radio", 1, "checkmark"), online)
+check("and what cannot be chosen", by_label["Never"][1]["enabled"] is False and by_label["Opened 0 times"][1]["enabled"] is False)
+
+
+def click(number):
+    app.read = len(app.lines)
+    call(item, "/MenuBar", MENU, "Event", GLib.Variant("(isvu)", (number, "clicked", GLib.Variant("s", ""), 0)))
+
+
+click(by_label["Status"][2][1][0])
+check("choosing an item is heard", app.hears(r'^MenuChosen \{ tag: tray, id: off, role: Option.None'), app.lines[-1:])
+click(by_label["Quit"][0])
+check("a standard item by its role", app.hears(r'^MenuChosen \{ tag: tray, id: , role: Option.Some { value: .*Quit'), app.lines[-1:])
+click(by_label["Never"][0])
+settle(200)
+check("a disabled one is not", len(app.lines) == app.read, app.lines[app.read :])
+changed = []
+bus.signal_subscribe(None, None, None, None, None, 0, lambda *a: changed.append((a[4], a[5].unpack())) if a[3] in (ITEM, MENU) else None)
+check("a change is answered at once", app.answer("tray", "tray", "tray", "", "4", "opening") == 'Done { tag: tray }', app.lines[-1:])
+until(lambda: len(changed) >= 2)
+names = [name for name, _ in changed]
+check("the panel hears what changed", names.count("NewIcon") == 1 and ("XAyatanaNewLabel", ("4", "4")) in changed and "LayoutUpdated" not in names, changed)
+again = call(item, "/MenuBar", MENU, "AboutToShow", GLib.Variant("(i)", (0,)))
+check("the app changes a menu before it opens", again == (True,), again)
+revision, root = layout()
+check("and the panel gets the new one", "Opened 1 times" in str(root) and by_label["Show the__window"][0] == root[2][0][0], root)
+app.answer("tray", "tray", "tray", "/nowhere.png", "")
+check("an icon that is not there is refused", "Failed" in app.lines[-1], app.lines[-1])
+picture = f"{HOME}/icon.png"
+subprocess.run([sys.executable, "-c", f"""
+import gi
+gi.require_version('GdkPixbuf', '2.0')
+from gi.repository import GdkPixbuf
+p = GdkPixbuf.Pixbuf.new(0, True, 8, 64, 64); p.fill(0x2060ff80); p.savev({picture!r}, 'png', [], [])
+"""], check=True)
+app.answer("tray", "tray", "tray", picture, "", "clicks")
+pixels = shown("IconPixmap")
+check("a picture goes out as pixels", [p[0] for p in pixels] == [16, 22, 24, 32, 48] and bytes(pixels[0][2][:4]) == b"\x80\x20\x60\xff", [p[:2] for p in pixels])
+app.read = len(app.lines)
+call(item, "/StatusNotifierItem", ITEM, "ProvideXdgActivationToken", GLib.Variant("(s)", ("t",)))
+call(item, "/StatusNotifierItem", ITEM, "Activate", GLib.Variant("(ii)", (0, 0)))
+check("an icon that takes clicks tells the app", app.hears(r'^TrayClicked \{ tag: tray \}'), app.lines[-1:])
+app.answer("tray", "no-tray", "tray")
+there = bus.call_sync("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "NameHasOwner", GLib.Variant("(s)", (item,)), None, 0, 3000).unpack()[0]
+check("taking it away takes it off the bus", not there)
+
+# --- The menu bar ---
+
+check("no menu bar where the desktop has none", "no menu bar" in app.answer("bar", "menu-bar", "bar"), app.lines[-1:])
+registrar.start()
+check("else the desktop shows the menus", "Done" in app.answer("bar", "menu-bar", "bar") and int(windows()[0]) == registrar.last("RegisterWindow")[0], registrar.calls)
+app.answer("bar", "no-menu-bar", "bar")
+check("until the app takes them away", until(lambda: registrar.last("UnregisterWindow")), registrar.calls)
+
+# --- Keeping awake ---
+
+check("nothing keeps the screen on without a service", "can keep the screen on" in app.answer("film", "awake", "film", "screen"), app.lines[-1:])
+saver.start()
+login.start()
+check("the screen saver does", "Done" in app.answer("film", "awake", "film", "screen", "computer"), app.lines[-1:])
+check("and logind against sleep", saver.last("Inhibit") == ("Checks & more", "Playing") and login.last("Inhibit") == ("sleep", "Checks & more", "Playing", "block"), login.calls)
+os.set_blocking(login.lock, False)
+try:
+    os.read(login.lock, 1)
+    check("the lock is held", False)
+except BlockingIOError:
+    check("the lock is held", True)
+app.answer("film", "sleep", "film")
+check("letting go gives both back", until(lambda: saver.last("UnInhibit") == (77,)) and os.read(login.lock, 1) == b"", saver.calls)
+check("no shortcuts without a portal", "gives no app shortcuts" in app.answer("find", "shortcut", "find", "ctrl+shift+k", "Find"), app.lines[-1:])
+portal.start()
+check("the portal comes first", "Done" in app.answer("film", "awake", "film", "screen", "computer") and portal.last("Inhibit")[1] == 12, portal.calls)
+app.answer("film", "sleep", "film")
+check("and hears the end", until(lambda: portal.last("Close")), portal.calls)
+
+# --- Shortcuts everywhere ---
+
+line = app.answer("find", "shortcut", "find", "ctrl+shift+k", "Find a note")
+check("the portal binds a shortcut", line == 'ShortcutReady { tag: find, keys: Press CTRL+SHIFT+k }', line)
+check("and is told what for, and by whom", portal.last("BindShortcuts")[1][0][1]["description"] == "Find a note" and (portal.last("Register") or [""])[0] == ID, portal.calls)
+app.read = len(app.lines)
+first = portal.sessions[-1]
+portal.signal("Activated", GLib.Variant("(osta{sv})", ("/another/session", "find", 0, {})))
+portal.signal("Activated", GLib.Variant("(osta{sv})", (first, "find", 0, {})))
+check("a press is heard", app.hears(r'^ShortcutPressed \{ tag: find \}'), app.lines[-1:])
+settle(200)
+check("but only our own", len(app.lines) == app.read + 1, app.lines[app.read :])
+line = app.answer("new", "shortcut", "new", "super+pagedown", "New note")
+check("a second one is bound with the first", line == 'ShortcutReady { tag: new, keys: Press LOGO+Page_Down }' and len(portal.last("BindShortcuts")[1]) == 2, line)
+check("and the old session ends", until(lambda: ("Close", first) in portal.calls), portal.calls)
+portal.refuses = True
+check("a person can say no", "did not allow" in app.answer("no", "shortcut", "no", "f9", ""), app.lines[-1:])
+app.read = len(app.lines)
+portal.signal("Activated", GLib.Variant("(osta{sv})", (portal.sessions[1], "find", 0, {})))
+check("the ones before go on", app.hears("^ShortcutPressed"), app.lines[-1:])
+portal.refuses = False
+app.answer("new", "no-shortcut", "new")
+check("one is given back", until(lambda: len(portal.last("BindShortcuts")[1]) == 1), portal.last("BindShortcuts"))
+portal.stop()
+count = portal.count("BindShortcuts")
+portal.start()
+check("a portal that starts again gets them again", until(lambda: portal.count("BindShortcuts") > count), portal.calls[-3:])
+
+# --- Files, links and the clipboard ---
+
+opened = f"{HOME}/opened"
+os.makedirs(f"{HOME}/bin", exist_ok=True)
+open(f"{HOME}/bin/opener", "w").write(f'#!/bin/sh\necho "$@" >> "{opened}"\n')
+os.chmod(f"{HOME}/bin/opener", 0o755)
+open(f"{data}/applications/opener.desktop", "w").write(
+    f"[Desktop Entry]\nType=Application\nName=Opener\nExec={HOME}/bin/opener %U\nMimeType=text/plain;x-scheme-handler/https;inode/directory;\n"
+)
+with open(f"{config}/mimeapps.list", "a") as out:
+    out.write("text/plain=opener.desktop\nx-scheme-handler/https=opener.desktop\ninode/directory=opener.desktop\n")
+
+
+def was_opened(what):
+    return until(lambda: os.path.exists(opened) and what in open(opened).read())
+
+
+settle(500)
+check("a file opens in its app", "Done" in app.answer("open", "open-path", "open", f"{HOME}/plain.txt") and was_opened("plain.txt"), app.lines[-1:])
+check("a page opens in the browser", "Done" in app.answer("url", "url", "url", "https://example.com/a?b=c") and was_opened("https://example.com/a?b=c"), app.lines[-1:])
+check("a file that is gone does not", "there is no" in app.answer("open", "open-path", "open", f"{HOME}/gone"), app.lines[-1:])
+check("nor what is no URL", "is not a URL" in app.answer("url", "url", "url", "example"), app.lines[-1:])
+check("nor a scheme that nobody opens", "Failed" in app.answer("url", "url", "url", "nobody:x"), app.lines[-1:])
+check("the folder opens where no file manager can point", "Done" in app.answer("show", "reveal", "show", f"{HOME}/plain.txt") and was_opened(HOME), app.lines[-1:])
+files.start()
+app.answer("show", "reveal", "show", f"{HOME}/plain.txt")
+check("a file manager points at the file", files.last("ShowItems") and files.last("ShowItems")[0] == [f"file://{HOME}/plain.txt"], files.calls)
+shutil.copy(f"{HOME}/plain.txt", f"{HOME}/old.txt")
+check("a file goes to the trash", "Done" in app.answer("bin", "trash", "bin", f"{HOME}/old.txt") and not os.path.exists(f"{HOME}/old.txt") and os.path.exists(f"{data}/Trash/files/old.txt"), app.lines[-1:])
+
+check("an empty clipboard has no text", "None" in app.answer("p", "paste", "p") and "false" in app.answer("p", "has-text", "p"), app.lines[-1:])
+check("text is copied", "Done" in app.answer("c", "copy", "c", "plain ü", "<b>bold</b>"), app.lines[-1:])
+line = app.answer("p", "paste", "p")
+check("and pasted with its HTML", "text: plain ü" in line and "<b>bold</b>" in line, line)
+if shutil.which("xclip"):
+    out = subprocess.run(["xclip", "-o", "-selection", "clipboard", "-t", "text/html"], capture_output=True, text=True, timeout=5).stdout
+    check("another app gets the HTML", out == "<b>bold</b>", out)
+    copying = subprocess.Popen(["xclip", "-selection", "clipboard", "-loops", "3"], stdin=subprocess.PIPE)
+    copying.communicate("from outside".encode())
+    settle(300)
+    line = app.answer("p", "paste", "p")
+    check("text of another app is pasted", "text: from outside" in line and "html: Option.None" in line, line)
+check("an image is copied", "Done" in app.answer("c", "copy-image", "c") and "true" in app.answer("p", "has-image", "p"), app.lines[-1:])
+line = app.answer("p", "paste-image", "p")
+check("and pasted", "width: 2, height: 2" in line, line[:200])
+check("files are copied", "Done" in app.answer("c", "copy-files", "c", f"{HOME}/a b.note", f"{HOME}/plain.txt"), app.lines[-1:])
+line = app.answer("p", "paste-files", "p")
+check("and pasted", f"{HOME}/a b.note" in line and "plain.txt" in line, line)
+check("but not from a path that is not whole", "not an absolute path" in app.answer("c", "copy-files", "c", "x"), app.lines[-1:])
+
+# --- Recent files and starting at login ---
+
+line = app.answer("r", "recent", "r", "add", f"{HOME}/plain.txt")
+check("a file becomes a recent one", f"{HOME}/plain.txt" in line and "text/plain" in line, line)
+recent = f"{data}/recently-used.xbel"
+check("which other apps see", until(lambda: os.path.exists(recent) and "Checks &amp; more" in open(recent).read()))
+app.answer("r", "recent", "r", "add", f"{HOME}/a b.note")
+line = app.answer("r", "recent", "r", "forget", f"{HOME}/plain.txt")
+check("one is forgotten", "a b.note" in line and "plain.txt" not in line, line)
+check("then all", "files: []" in app.answer("r", "recent", "r", "clear"), app.lines[-1:])
+login_entry = f"{config}/autostart/{ID}.desktop"
+check("the app starts at login if asked", "on: true" in app.answer("l", "autostart", "l", "on") and os.path.exists(login_entry), app.lines[-1:])
+check("and says so", "on: true" in app.answer("l", "autostart", "l", "ask"), app.lines[-1:])
+check("and stops", "on: false" in app.answer("l", "autostart", "l", "off") and not os.path.exists(login_entry), app.lines[-1:])
+
+# --- Dialogs, with real keys ---
+
+
+def dialog():
+    return until(lambda: len(windows()) == 2 and next(w for w in windows() if w != main_window))
+
+
+main_window = windows()[0]
+app.ask("alert", "q", "Close the note?")
+box = dialog()
+check("a message box opens", box, windows())
+settle(500)
+if box:
+    subprocess.run(["xdotool", "windowfocus", "--sync", box])
+    key("Return")
+check("Enter takes the preferred button", app.hears(r'^Chosen \{ tag: q, button: Option.Some { value: 2 } \}'), app.lines[-1:])
+app.ask("alert", "q", "Close the note?")
+box = dialog()
+settle(300)
+if box:
+    subprocess.run(["xdotool", "windowfocus", "--sync", box])
+    key("Escape")
+check("Escape takes the one that cancels", app.hears(r'^Chosen \{ tag: q, button: Option.Some { value: 0 } \}'), app.lines[-1:])
+app.ask("pick", "f", "file", HOME)
+box = dialog()
+settle(800)
+if box:
+    subprocess.run(["xdotool", "windowfocus", "--sync", box])
+    key("Escape")
+check("a file dialog that is cancelled gives no files", app.hears(r'^Files \{ tag: f, paths: \[\] \}'), app.lines[-1:])
+app.ask("pick", "s", "save", HOME)
+box = dialog()
+settle(800)
+if box:
+    subprocess.run(["xdotool", "windowfocus", "--sync", box])
+    key("Return")
+check("a save dialog gives the suggested name", app.hears(rf'^Files \{{ tag: s, paths: \[{HOME}/new.txt\]'), app.lines[-1:])
+
+# --- The window ---
+
+app.answer("w", "hide", "w")
+check("the window hides", until(lambda: not windows()), windows())
+app.ask("show", "w")
+check("and comes back", until(lambda: len(windows()) == 1), windows())
+app.ask("resize")
+kept = f"{data}/{ID}/window.json"
+check("its new size is kept", until(lambda: os.path.exists(kept) and '"width":500' in open(kept).read()), os.path.exists(kept) and open(kept).read())
+app.answer("late", "notify", "late", "One more")
+app.ask("quit")
+check("the app ends", until(lambda: app.process.poll() is not None) and app.process.returncode == 0, app.process.returncode)
+app = App()
+until(windows)
+settle(500)
+size = subprocess.run(["xdotool", "getwindowgeometry", windows()[0]], capture_output=True, text=True).stdout
+check("the next window has the size of the last", "500x420" in size, size)
+check("and is the first one again", app.process.poll() is None)
+app.ask("quit")
+until(lambda: app.process.poll() is not None)
+
+check("nothing went wrong inside", not trouble, trouble)
+print(f"{passed} passed, {failed} failed")
+sys.exit(failed > 0)

@@ -1,0 +1,138 @@
+/// An app that is steered from outside. Every start after the first one hands its arguments over, and
+/// they are what this app asks the desktop: `checks notify mail "New mail"`. It writes everything it
+/// hears to standard error, one event on a line, where `desktop.py` compares it with what the desktop's
+/// services got.
+namespace system.checks
+
+priv struct State { heard: Vec<str> = [], opened: u64 = 0 }
+priv enum Msg { System(system.Event) }
+
+/// Four red pixels.
+priv const PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4z8AARAwQCgAf7gP9Y167WwAAAABJRU5ErkJggg=="
+
+priv fn draw(s: State, mut v: native.View<Msg>) {
+    system.listen(mut v) { move e => Msg.System(e) }
+    let _ = v.open("page", style.new().pad(20.0).gap(4.0))
+    v.text("title", "Steered from outside")
+    for i in 0..s.heard.len() { v.text("$i", s.heard[i]) }
+    v.close()
+}
+
+priv fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
+    let .System(e) = move msg
+    s.heard.push("$e")
+    cx.post(LOG, std.slice.to_vec(std.bytes.of_str("$e")))
+    match move e {
+        .Launched(launch) => obey(mut s, launch.args, mut cx)
+        .TrayOpens { tag } => {
+            s.opened += 1
+            system.ask(mut cx, .Tray { tag, tray: tray("", "", s.opened, false, true) })
+        }
+        _ => {}
+    }
+}
+
+/// The word at `i`, or nothing.
+priv fn word(args: Vec<str>, i: u64) -> str { args.get(i) ?? "" }
+
+priv fn rest(args: Vec<str>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..std.num.max(from, args.len()) { out.push(args[i].clone()) }
+    out
+}
+
+priv fn tray(icon: str, title: str, opened: u64, takes_clicks: bool, tells_opening: bool) -> menus.Tray {
+    menus.Tray {
+        icon: icon.clone(), title: if title.is_empty() { [] } else { [menus.TitleRun { text: title.clone() }] }
+        takes_clicks, tells_opening
+        menu: [
+            menus.action("show", "Show the_window").with_shortcut(menus.primary('o').with_shift()), menus.separator()
+            menus.submenu("Status", [menus.radio("on", "Online", true), menus.radio("off", "Offline", false)])
+            menus.check("loud", "Loud", true), menus.action("never", "Never").disabled_if(true)
+            menus.heading("Opened $opened times"), menus.standard(.Quit)
+        ]
+    }
+}
+
+priv fn obey(mut s: State, args: Vec<str>, mut cx: native.Cx<Msg>) {
+    let tag = word(args, 1)
+    let more = word(args, 2)
+    match word(args, 0) {
+        "notify" => {
+            let buttons: Vec<system.NoticeButton> = []
+            for label in rest(args, 4) { buttons.push(system.NoticeButton { id: std.text.lower(label), label: label.clone() }) }
+            system.ask(mut cx, .Notify { note: appdata.Notification { id: tag, title: more, body: word(args, 3) }, buttons })
+        }
+        "withdraw" => system.ask(mut cx, .Withdraw { tag })
+        "withdraw-all" => system.ask(mut cx, .WithdrawAll { tag })
+        "badge" => system.ask(mut cx, .Badge { tag: "badge", count: std.text.parse_u64(tag) ?? 0 })
+        "tray" => system.ask(mut cx, .Tray { tag, tray: tray(more, word(args, 3), s.opened, args.contains("clicks"), args.contains("opening")) })
+        "no-tray" => system.ask(mut cx, .RemoveTray { tag })
+        "menu-bar" => system.ask(mut cx, .MenuBar { tag, items: [menus.submenu("File", [menus.action("new", "New")])] })
+        "no-menu-bar" => system.ask(mut cx, .MenuBar { tag, items: [] })
+        "shortcut" => {
+            let keys = menus.Shortcut.parse(more) catch { menus.BadShortcut { .. } => menus.plain(.Escape) }
+            system.ask(mut cx, .Shortcut { tag, keys, what: word(args, 3) })
+        }
+        "no-shortcut" => system.ask(mut cx, .RemoveShortcut { tag })
+        "awake" => system.ask(mut cx, .KeepAwake { tag, why: "Playing", computer: args.contains("computer"), screen: args.contains("screen") })
+        "sleep" => system.ask(mut cx, .LetSleep { tag })
+        "autostart" => system.ask(mut cx, .Autostart { tag, set: match more { "on" => .Some(true), "off" => .Some(false), _ => .None } })
+        "recent" => system.ask(mut cx, .Recent { tag, change: match more {
+            "add" => .Add(word(args, 3)), "forget" => .Forget(word(args, 3)), "clear" => .Clear, _ => .Nothing
+        } })
+        "open-path" => system.ask(mut cx, .Files { tag, request: .OpenPath { path: more } })
+        "reveal" => system.ask(mut cx, .Files { tag, request: .RevealPath { path: more } })
+        "trash" => system.ask(mut cx, .Files { tag, request: .MoveToTrash { path: more } })
+        "url" => system.ask(mut cx, .OpenUrl { tag, url: more })
+        "pick" => {
+            let dialog = appdata.FileDialog {
+                title: .Some("Pick something"), button: .Some("Take"), folder: .Some(word(args, 3)), file_name: .Some("new.txt")
+                filters: [appdata.FileFilter.new("Text", ["txt"]), appdata.FileFilter.new("Pictures", ["png"])]
+            }
+            system.ask(mut cx, .Files { tag, request: match more {
+                "file" => dialog.open(.Files, false), "files" => dialog.open(.Files, true)
+                "folder" => dialog.open(.Folders, false), "folders" => dialog.open(.Folders, true), _ => dialog.save()
+            } })
+        }
+        "alert" => system.ask(mut cx, .Alert { tag, alert: system.Alert { title: more, text: "It has unsaved changes.", buttons: ["Cancel", "Discard", "Save"], cancel: .Some(0), preferred: .Some(2) } })
+        "copy" => system.ask(mut cx, .Clipboard { tag, request: .Write { item: appdata.ClipboardItem { text: more, html: if args.len() > 3 { .Some(word(args, 3)) } else { .None } } } })
+        "copy-image" => {
+            let bytes = std.enc.base64_decode_vec(std.bytes.of_str(PNG), .Standard) catch { std.Malformed => [] }
+            let image = appdata.ClipboardImage.of(bytes) catch { appdata.Refused { .. } => return }
+            system.ask(mut cx, .Clipboard { tag, request: .WriteImage { image } })
+        }
+        "copy-files" => system.ask(mut cx, .CopyFiles { tag, paths: rest(args, 2) })
+        "paste" => system.ask(mut cx, .Clipboard { tag, request: .Read })
+        "paste-image" => system.ask(mut cx, .Clipboard { tag, request: .ReadImage })
+        "paste-files" => system.ask(mut cx, .Clipboard { tag, request: .ReadFiles })
+        "has-text" => system.ask(mut cx, .Clipboard { tag, request: .HasText })
+        "has-image" => system.ask(mut cx, .Clipboard { tag, request: .HasImage })
+        "hide" => system.ask(mut cx, .ShowWindow { tag, show: false })
+        "show" => system.ask(mut cx, .ShowWindow { tag })
+        "resize" => cx.commands.push(.Resize { width: 500.0, height: 420.0 })
+        "maximize" => cx.commands.push(.Maximize)
+        "quit" => cx.quit()
+        _ => {}
+    }
+}
+
+/// Who writes down what the app heard.
+priv const LOG: str = "log"
+
+priv layer Loud: native.Outside needs { native.Outside, std.sys.Stdio } {
+    fn send(post: native.Post) {
+        if post.of == LOG { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(post.bytes)) } else { native.Outside.send(post) }
+    }
+    ..
+}
+
+pub fn main() -> u8 {
+    let app = system.App {
+        id: "org.example.Checks", name: "Checks & more", width: 420.0, height: 360.0, schemes: ["checks"]
+        opens: [appdata.FileType { name: "Notes", extensions: ["note"], mime_types: ["text/x-note"] }]
+    }
+    provide { desktop.Host, system.Backend, std.sys.Host } {
+        provide { desktop.Alone } { provide { Loud } { system.run_in<State, Msg>(app, State {}, draw, on) } }
+    }
+}

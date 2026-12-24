@@ -1,0 +1,249 @@
+/* Ported from nsh crates/nsh-platform-linux/src/file_requests.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+ * File dialogs, opening things, message boxes and recent files, through GTK, which goes through the
+ * desktop's portal where there is one. */
+#include "linux.h"
+
+static GFile *file_or_null(const char *path) { return *path ? g_file_new_for_path(path) : NULL; }
+
+/* Whether the person closed the dialog, which is an answer and no failure. */
+static gboolean was_dismissed(const GError *error) {
+    return g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED) ||
+           g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_CANCELLED);
+}
+
+static void tell_files(char *tag, GListModel *files, GFile *file, GError *error) {
+    g_autofree char *owned = tag;
+    if (error && !was_dismissed(error)) {
+        failed_with(tag, error);
+        return;
+    }
+    g_clear_error(&error);
+    guint n = files ? g_list_model_get_n_items(files) : file ? 1 : 0;
+    g_autoptr(GPtrArray) paths = g_ptr_array_new_with_free_func(g_free);
+    for (guint i = 0; i < n; i++) {
+        g_autoptr(GFile) one = files ? g_list_model_get_item(files, i) : g_object_ref(file);
+        char *path = g_file_get_path(one);
+        if (path) g_ptr_array_add(paths, path);
+    }
+    if (n > 0 && paths->len == 0) {
+        failed(tag, "what was picked is not a file on this computer");
+    } else {
+        Out *o = event(BN_TELL_FILES, tag);
+        out_u32(o, paths->len);
+        for (guint i = 0; i < paths->len; i++) out_text(o, paths->pdata[i]);
+        tell(o);
+    }
+    g_clear_object(&files);
+    g_clear_object(&file);
+}
+
+#define ON_FILE(name, finish)                                                     \
+    static void name(GObject *dialog, GAsyncResult *result, gpointer tag) {       \
+        GError *error = NULL;                                                     \
+        GFile *file = finish(GTK_FILE_DIALOG(dialog), result, &error);            \
+        tell_files(tag, NULL, file, error);                                       \
+    }
+#define ON_FILES(name, finish)                                                    \
+    static void name(GObject *dialog, GAsyncResult *result, gpointer tag) {       \
+        GError *error = NULL;                                                     \
+        GListModel *files = finish(GTK_FILE_DIALOG(dialog), result, &error);      \
+        tell_files(tag, files, NULL, error);                                      \
+    }
+ON_FILE(on_opened, gtk_file_dialog_open_finish)
+ON_FILE(on_saved, gtk_file_dialog_save_finish)
+ON_FILE(on_folder, gtk_file_dialog_select_folder_finish)
+ON_FILES(on_several, gtk_file_dialog_open_multiple_finish)
+ON_FILES(on_folders, gtk_file_dialog_select_multiple_folders_finish)
+
+static void ask_dialog(uint8_t kind, const char *tag, In *in) {
+    g_autoptr(GtkFileDialog) dialog = gtk_file_dialog_new();
+    g_autofree char *title = in_text(in), *button = in_text(in), *folder = in_text(in), *name = in_text(in);
+    if (*title) gtk_file_dialog_set_title(dialog, title);
+    if (*button) gtk_file_dialog_set_accept_label(dialog, button);
+    g_autoptr(GFile) start = file_or_null(folder);
+    if (start) gtk_file_dialog_set_initial_folder(dialog, start);
+    if (*name) gtk_file_dialog_set_initial_name(dialog, name);
+    g_autoptr(GListStore) filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+    for (uint32_t n = in_u32(in); n > 0 && in->at < in->end; n--) {
+        g_autoptr(GtkFileFilter) filter = gtk_file_filter_new();
+        g_autofree char *label = in_text(in);
+        gtk_file_filter_set_name(filter, label);
+        g_auto(GStrv) extensions = in_texts(in);
+        for (int i = 0; extensions[i]; i++) gtk_file_filter_add_suffix(filter, extensions[i]);
+        g_list_store_append(filters, filter);
+        if (g_list_model_get_n_items(G_LIST_MODEL(filters)) == 1) gtk_file_dialog_set_default_filter(dialog, filter);
+    }
+    if (g_list_model_get_n_items(G_LIST_MODEL(filters))) gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+    GtkWindow *over = app_window();
+    char *data = g_strdup(tag);
+    if (kind == BN_ASK_SAVE) {
+        gtk_file_dialog_save(dialog, over, NULL, on_saved, data);
+        return;
+    }
+    gboolean folders = in_u8(in), several = in_u8(in);
+    if (folders && several) gtk_file_dialog_select_multiple_folders(dialog, over, NULL, on_folders, data);
+    else if (folders) gtk_file_dialog_select_folder(dialog, over, NULL, on_folder, data);
+    else if (several) gtk_file_dialog_open_multiple(dialog, over, NULL, on_several, data);
+    else gtk_file_dialog_open(dialog, over, NULL, on_opened, data);
+}
+
+/* --- Opening things --- */
+
+static void tell_whether(char *tag, gboolean ok, GError *error) {
+    if (ok) done(tag);
+    else if (error && !was_dismissed(error)) failed_with(tag, g_steal_pointer(&error));
+    else failed(tag, "no app was chosen to open it");
+    g_clear_error(&error);
+    g_free(tag);
+}
+
+static void on_url(GObject *launcher, GAsyncResult *result, gpointer tag) {
+    GError *error = NULL;
+    gboolean ok = gtk_uri_launcher_launch_finish(GTK_URI_LAUNCHER(launcher), result, &error);
+    tell_whether(tag, ok, error);
+}
+static void on_path(GObject *launcher, GAsyncResult *result, gpointer tag) {
+    GError *error = NULL;
+    gboolean ok = gtk_file_launcher_launch_finish(GTK_FILE_LAUNCHER(launcher), result, &error);
+    tell_whether(tag, ok, error);
+}
+static void on_revealed(GObject *launcher, GAsyncResult *result, gpointer tag) {
+    GError *error = NULL;
+    gboolean ok = gtk_file_launcher_open_containing_folder_finish(GTK_FILE_LAUNCHER(launcher), result, &error);
+    if (ok || was_dismissed(error)) {
+        tell_whether(tag, ok, error);
+        return;
+    }
+    /* No file manager that can point at a file: opening the folder is the next best. */
+    g_autoptr(GFile) folder = g_file_get_parent(gtk_file_launcher_get_file(GTK_FILE_LAUNCHER(launcher)));
+    g_autoptr(GtkFileLauncher) next = folder ? gtk_file_launcher_new(folder) : NULL;
+    if (!next) {
+        tell_whether(tag, FALSE, error);
+        return;
+    }
+    g_clear_error(&error);
+    gtk_file_launcher_launch(next, app_window(), NULL, on_path, tag);
+}
+static void on_trashed(GObject *file, GAsyncResult *result, gpointer tag) {
+    GError *error = NULL;
+    gboolean ok = g_file_trash_finish(G_FILE(file), result, &error);
+    tell_whether(tag, ok, error);
+}
+
+void files_ask(uint8_t kind, const char *tag, In *in) {
+    if (kind == BN_ASK_OPEN || kind == BN_ASK_SAVE) {
+        ask_dialog(kind, tag, in);
+        return;
+    }
+    g_autofree char *what = in_text(in);
+    if (kind == BN_ASK_OPEN_URL) {
+        g_autofree char *scheme = g_uri_parse_scheme(what);
+        if (!scheme) {
+            failed(tag, "“%s” is not a URL", what);
+            return;
+        }
+        g_autoptr(GtkUriLauncher) launcher = gtk_uri_launcher_new(what);
+        gtk_uri_launcher_launch(launcher, app_window(), NULL, on_url, g_strdup(tag));
+        return;
+    }
+    g_autoptr(GFile) file = g_file_new_for_path(what);
+    /* A portal would only say that something went wrong. */
+    if (!g_file_query_exists(file, NULL)) {
+        failed(tag, "there is no “%s”", what);
+        return;
+    }
+    if (kind == BN_ASK_TRASH) {
+        g_file_trash_async(file, G_PRIORITY_DEFAULT, NULL, on_trashed, g_strdup(tag));
+        return;
+    }
+    g_autoptr(GtkFileLauncher) launcher = gtk_file_launcher_new(file);
+    if (kind == BN_ASK_REVEAL) gtk_file_launcher_open_containing_folder(launcher, app_window(), NULL, on_revealed, g_strdup(tag));
+    else gtk_file_launcher_launch(launcher, app_window(), NULL, on_path, g_strdup(tag));
+}
+
+/* --- Message boxes --- */
+
+static void on_chosen(GObject *dialog, GAsyncResult *result, gpointer data) {
+    g_autofree char *tag = data;
+    g_autoptr(GError) error = NULL;
+    int button = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(dialog), result, &error);
+    /* A box without a cancel button that is closed gives an error, and one without buttons only closes. */
+    const char *const *buttons = gtk_alert_dialog_get_buttons(GTK_ALERT_DIALOG(dialog));
+    Out *o = event(BN_TELL_CHOSEN, tag);
+    out_u32(o, error || button < 0 || !buttons || !buttons[0] ? BN_SYS_NONE : (uint32_t)button);
+    tell(o);
+}
+
+void alert_ask(const char *tag, In *in) {
+    g_autofree char *title = in_text(in), *text = in_text(in);
+    g_auto(GStrv) buttons = in_texts(in);
+    uint32_t cancel = in_u32(in), preferred = in_u32(in);
+    g_autoptr(GtkAlertDialog) dialog = g_object_new(GTK_TYPE_ALERT_DIALOG, "message", title, "detail", text, "modal", TRUE, NULL);
+    if (buttons[0]) gtk_alert_dialog_set_buttons(dialog, (const char *const *)buttons);
+    if (cancel != BN_SYS_NONE) gtk_alert_dialog_set_cancel_button(dialog, (int)cancel);
+    if (preferred != BN_SYS_NONE) gtk_alert_dialog_set_default_button(dialog, (int)preferred);
+    gtk_alert_dialog_choose(dialog, app_window(), NULL, on_chosen, g_strdup(tag));
+}
+
+/* --- Recent files: the list that GTK's and most other desktops' apps share --- */
+
+static gint64 used_at(GtkRecentInfo *info) {
+    GDateTime *at = gtk_recent_info_get_modified(info), *seen = gtk_recent_info_get_visited(info);
+    gint64 a = at ? g_date_time_to_unix_usec(at) : 0, b = seen ? g_date_time_to_unix_usec(seen) : 0;
+    return MAX(a, b);
+}
+
+static int later_first(gconstpointer a, gconstpointer b) {
+    gint64 x = used_at((GtkRecentInfo *)a), y = used_at((GtkRecentInfo *)b);
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+static void tell_recent(const char *tag) {
+    GList *all = g_list_sort(gtk_recent_manager_get_items(gtk_recent_manager_get_default()), later_first);
+    g_autoptr(GPtrArray) kept = g_ptr_array_new();
+    for (GList *l = all; l; l = l->next)
+        if (gtk_recent_info_is_local(l->data) && gtk_recent_info_exists(l->data)) g_ptr_array_add(kept, l->data);
+    Out *o = event(BN_TELL_RECENT, tag);
+    out_u32(o, kept->len);
+    for (guint i = 0; i < kept->len; i++) {
+        GtkRecentInfo *info = kept->pdata[i];
+        g_autofree char *path = g_filename_from_uri(gtk_recent_info_get_uri(info), NULL, NULL);
+        out_text(o, path);
+        out_text(o, gtk_recent_info_get_mime_type(info));
+        out_f64(o, (double)used_at(info) / 1000.0);
+    }
+    tell(o);
+    g_list_free_full(all, (GDestroyNotify)gtk_recent_info_unref);
+}
+
+static gboolean tell_recent_later(gpointer data) {
+    tell_recent(data);
+    return G_SOURCE_REMOVE;
+}
+
+void recent_ask(const char *tag, In *in) {
+    GtkRecentManager *manager = gtk_recent_manager_get_default();
+    uint8_t change = in_u8(in);
+    g_autofree char *path = change == 1 || change == 2 ? in_text(in) : NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree char *uri = path ? g_filename_to_uri(path, NULL, &error) : NULL;
+    if (path && !uri) {
+        failed(tag, "“%s” is not an absolute path", path);
+        return;
+    }
+    if (change == 1) {
+        g_autofree char *type = in_text(in), *command = g_strconcat(app_id, " %u", NULL);
+        GtkRecentData data = {.mime_type = type, .app_name = app_name, .app_exec = command};
+        gtk_recent_manager_add_full(manager, uri, &data);
+    } else if (change == 2) {
+        gtk_recent_manager_remove_item(manager, uri, NULL);
+    } else if (change == 3) {
+        GList *all = gtk_recent_manager_get_items(manager);
+        for (GList *l = all; l; l = l->next)
+            if (gtk_recent_info_has_application(l->data, app_name)) gtk_recent_manager_remove_item(manager, gtk_recent_info_get_uri(l->data), NULL);
+        g_list_free_full(all, (GDestroyNotify)gtk_recent_info_unref);
+    }
+    /* GTK takes a change into the list when it is idle. */
+    if (change) g_timeout_add_full(G_PRIORITY_LOW, 50, tell_recent_later, g_strdup(tag), g_free);
+    else tell_recent(tag);
+}

@@ -1022,8 +1022,10 @@ void bn_gnustep_with_context(CGContextRef c, void (^draw)(void)) {
 }
 @end
 
+NSMutableArray<NSString *> *bn_heard;
 void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *name, NSDictionary *info) {
     (void)element;
+    if (info[NSAccessibilityAnnouncementKey]) [bn_heard addObject:info[NSAccessibilityAnnouncementKey]];
     fprintf(stderr, "%s: %s\n", name.UTF8String, [info description].UTF8String);
 }
 
@@ -1068,12 +1070,14 @@ void bn_gnustep_settings(BnSettings s) {
 @end
 
 @implementation NSTextView (BnGNUstep)
-- (BOOL)automaticQuoteSubstitutionEnabled { return NO; }
-- (void)setAutomaticQuoteSubstitutionEnabled:(BOOL)on { (void)on; }
-- (BOOL)automaticDashSubstitutionEnabled { return NO; }
-- (void)setAutomaticDashSubstitutionEnabled:(BOOL)on { (void)on; }
-- (BOOL)automaticTextReplacementEnabled { return NO; }
-- (void)setAutomaticTextReplacementEnabled:(BOOL)on { (void)on; }
+/* Kept, and of no effect. */
+static const char quotes_key, dashes_key, replacement_key;
+- (BOOL)automaticQuoteSubstitutionEnabled { return [objc_getAssociatedObject(self, &quotes_key) boolValue]; }
+- (void)setAutomaticQuoteSubstitutionEnabled:(BOOL)on { objc_setAssociatedObject(self, &quotes_key, @(on), OBJC_ASSOCIATION_RETAIN); }
+- (BOOL)automaticDashSubstitutionEnabled { return [objc_getAssociatedObject(self, &dashes_key) boolValue]; }
+- (void)setAutomaticDashSubstitutionEnabled:(BOOL)on { objc_setAssociatedObject(self, &dashes_key, @(on), OBJC_ASSOCIATION_RETAIN); }
+- (BOOL)automaticTextReplacementEnabled { return [objc_getAssociatedObject(self, &replacement_key) boolValue]; }
+- (void)setAutomaticTextReplacementEnabled:(BOOL)on { objc_setAssociatedObject(self, &replacement_key, @(on), OBJC_ASSOCIATION_RETAIN); }
 - (NSUInteger)characterIndexForInsertionAtPoint:(NSPoint)p {
     NSPoint from = self.textContainerOrigin;
     CGFloat part = 0;

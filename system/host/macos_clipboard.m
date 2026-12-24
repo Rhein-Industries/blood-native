@@ -1,6 +1,9 @@
 // Ported from nsh crates/nsh-platform-macos/src/system.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* The clipboard. */
 #import "macos.h"
+#ifndef GNUSTEP
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#endif
 
 static NSPasteboard *board(void) { return NSPasteboard.generalPasteboard; }
 
@@ -18,7 +21,11 @@ static NSString *type_of(NSString *mime) {
     NSDictionary *all = @{@"text/plain": NSPasteboardTypeString, @"text/html": HTML_TYPE, @"text/rtf": NSPasteboardTypeRTF, @"application/pdf": @"com.adobe.pdf", @"image/png": @"public.png",
                           @"image/jpeg": @"public.jpeg", @"image/gif": @"com.compuserve.gif", @"image/webp": @"org.webmproject.webp", @"image/tiff": @"public.tiff", @"image/bmp": @"com.microsoft.bmp",
                           @"image/svg+xml": @"public.svg-image", @"application/json": @"public.json", @"text/csv": @"public.comma-separated-values-text"};
-    return all[mime.lowercaseString] ?: mime;
+    NSString *known = all[mime.lowercaseString];
+#ifndef GNUSTEP
+    if (!known) if (@available(macOS 11.0, *)) { UTType *t = [UTType typeWithMIMEType:mime]; if (t && !t.dynamic) known = t.identifier; }
+#endif
+    return known ?: mime;
 }
 
 static void wrote(NSString *tag, BOOL ok) { if (ok) sys_done(tag); else sys_failed(tag, BN_NO_BROKEN, @"the clipboard did not take it"); }
@@ -34,13 +41,28 @@ static void tell_has(NSString *tag, BOOL has) {
 /* The text of a page as another app wrote it, in UTF-8 or with a mark that says UTF-16. */
 static NSString *page(NSData *d) {
     const uint8_t *b = d.bytes;
+    if (!d.length) return nil;
     BOOL wide = d.length >= 2 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff));
     return [[NSString alloc] initWithData:d encoding:wide ? NSUTF16StringEncoding : NSUTF8StringEncoding];
 }
 
+/* The page in what Safari and Mail copy: a list of a page and all it needs. */
+static NSString *archived(NSData *d) {
+    id all = d ? [NSPropertyListSerialization propertyListWithData:d options:NSPropertyListImmutable format:NULL error:NULL] : nil;
+    id main = [all isKindOfClass:[NSDictionary class]] ? all[@"WebMainResource"] : nil;
+    if (![main isKindOfClass:[NSDictionary class]]) return nil;
+    NSData *bytes = main[@"WebResourceData"];
+    NSString *encoding = main[@"WebResourceTextEncodingName"];
+    if (![bytes isKindOfClass:[NSData class]]) return nil;
+    NSString *name = [encoding isKindOfClass:[NSString class]] ? encoding.lowercaseString : @"";
+    if ([name isEqual:@"utf-16be"]) return [[NSString alloc] initWithData:bytes encoding:NSUTF16BigEndianStringEncoding];
+    if ([name isEqual:@"utf-16le"]) return [[NSString alloc] initWithData:bytes encoding:NSUTF16LittleEndianStringEncoding];
+    return page(bytes);
+}
+
 static NSString *html_now(void) {
     NSString *html = page([board() dataForType:HTML_TYPE]) ?: [board() stringForType:HTML_TYPE];
-    if (html.length) return html;
+    if (html.length || (html = archived([board() dataForType:@"com.apple.webarchive"])).length) return html;
 #ifndef GNUSTEP
     /* Apps of the system's own copy rich text. As a page it is what the app can read. */
     NSData *rich = [board() dataForType:NSPasteboardTypeRTFD];
@@ -89,6 +111,7 @@ static NSString *type_in(NSData *d) {
     if (!memcmp(b, "GIF8", 4)) return @"com.compuserve.gif";
     if (!memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WEBP", 4)) return @"org.webmproject.webp";
     if (!memcmp(b, "BM", 2)) return @"com.microsoft.bmp";
+    if (!memcmp(b, "II*\0", 4) || !memcmp(b, "MM\0*", 4)) return NSPasteboardTypeTIFF;
     return nil;
 }
 
@@ -103,7 +126,7 @@ static NSData *as_png(NSData *d) {
 static void tell_picture(NSString *tag, NSData *d) {
     NSString *type = type_in(d);
     /* The system's own screenshots are TIFF, which nothing else reads. */
-    if (d && (!type || [type isEqual:@"com.microsoft.bmp"])) d = as_png(d);
+    if (d && (!type || [type isEqual:@"com.microsoft.bmp"] || [type isEqual:NSPasteboardTypeTIFF])) d = as_png(d);
     NSMutableData *o = sys_event(BN_TELL_IMAGE, tag);
     sys_put_u8(o, d != nil);
     if (d) sys_put_bytes(o, d);
@@ -125,8 +148,9 @@ static void copy_picture(NSString *tag, In *in) {
     NSString *type = type_in(d);
     if (!type || !tiff) { sys_failed(tag, BN_NO_INVALID, @"this is no picture that can be read"); return; }
     /* Older apps take nothing but the second. */
-    [board() declareTypes:@[type, NSPasteboardTypeTIFF] owner:nil];
-    BOOL ok = [board() setData:d forType:type];
+    BOOL is_tiff = [type isEqual:NSPasteboardTypeTIFF];
+    [board() declareTypes:is_tiff ? @[type] : @[type, NSPasteboardTypeTIFF] owner:nil];
+    BOOL ok = is_tiff || [board() setData:d forType:type];
     wrote(tag, [board() setData:tiff forType:NSPasteboardTypeTIFF] && ok);
 }
 

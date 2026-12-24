@@ -20,6 +20,8 @@ struct _BnView {
     guint64 born;       /* tells it from an earlier view with the same id */
     uint32_t kind, layer, wants, depth;
     uint8_t role;
+    uint32_t tells;     /* BN_TELLS_* */
+    double paste_most;  /* bytes of a pasted picture, 0 for any number */
     GtkWidget *awaits;  /* what it goes into, while it is not in there yet */
     BnRect frame;
     BnSides pad;
@@ -192,6 +194,12 @@ void bn_rule_apply(BnRule *rule, GtkWidget *to);
 void bn_rule_drop(BnRule *rule, GtkWidget *from);
 /* The picture in a file or a `data:` address, or NULL. End it with g_object_unref. */
 GdkTexture *bn_texture(const char *uri);
+
+/* gtk_clipboard.c */
+/* `html` is the same text as HTML, or NULL. */
+void bn_copy(GdkClipboard *to, const char *text, const char *html);
+/* Sends all that is on the clipboard as BN_EV_PASTED. */
+void bn_paste_all(BnView *v, GdkClipboard *from);
 
 /* gtk_canvas.c */
 void bn_canvas_paint(cairo_t *cr, BnIn *in, PangoContext *text, GdkRGBA ink);

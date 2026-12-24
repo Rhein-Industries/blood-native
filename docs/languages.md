@@ -132,12 +132,14 @@ The two can differ. Someone in Zurich can have an English system with Swiss date
 
 What the platforms do so far:
 
-| | Linux (GTK) | Browser | Others |
-|---|---|---|---|
-| The list of the user's languages | yes | yes | Windows and iOS; macOS tells only the first |
-| Dates and numbers of another country than the language | yes | no | no |
-| Direction, texts, formats and menus in the language chosen in the app | yes | yes | yes |
-| Text fields, forms of characters and screen readers in that language | yes, but not screen readers | yes | no, those stay in the system's |
+| | Linux (GTK) | Browser | Windows | Terminal | macOS, iOS, Android |
+|---|---|---|---|---|---|
+| Direction, texts, formats and menus in the language chosen in the app | yes | yes | yes | yes | yes |
+| The list of the user's languages | yes | yes | yes | yes | yes |
+| Dates and numbers of another country than the language | yes | no | yes | yes | no |
+| Separators that the user chose | yes | no | yes | no | no |
+| Text fields and the forms of characters in the language of the app | yes | yes | yes | as the terminal has them | no, in the system's |
+| Voice of a screen reader in the language of the app | no | yes | no | no | no |
 
 ## Before you ship
 

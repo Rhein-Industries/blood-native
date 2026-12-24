@@ -1,0 +1,327 @@
+// Ported from nsh crates/nsh-core/src/image/animation.rs and nsh-platform-linux/src/image.rs
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Animated images: how long each frame shows, how much memory the frames take, and which frame
+/// shows when. Times are in milliseconds.
+namespace images
+
+/// The most frames an animation plays.
+pub const MAX_FRAMES: u64 = 600
+/// The most an animation's decoded frames may take when all of them are kept.
+pub const MAX_CACHED: u64 = 48 << 20
+/// The most memory the animations decoded while they play may take together.
+pub const MAX_STREAMING: u64 = 128 << 20
+/// How many animations are decoded while they play at once.
+pub const MAX_STREAMS: u64 = 4
+/// How many frames past the shown one a stream decodes.
+pub const AHEAD: u64 = 2
+
+/// How long a frame shows that its file gives `ms`. Under 20 it is 100, as browsers have it: old
+/// files say 0 or 10 and mean "at a normal speed".
+pub fn frame_delay(ms: u32) -> u32 { if ms >= 20 { ms } else { 100 } }
+
+/// The frames of an animated image, as its file lists them.
+pub struct Frames {
+    /// How long each shows. At most `MAX_FRAMES`.
+    pub delays: Vec<u32> = []
+    /// How often it plays. 0: forever.
+    pub plays: u32 = 1
+    /// Whether the file ends before it should. It plays the frames that came before.
+    pub cut: bool = false
+}
+
+/// The frames of a GIF, a WebP or an animated PNG, without decoding them. `.None` for a file that
+/// is no animation, one with a single frame included.
+pub fn frames(bytes: [u8]) -> Option<Frames> {
+    let .Some(format) = sniff(bytes) else { return .None }
+    let out = Frames {}
+    let walked = match format {
+        .Gif => try gif_frames(mut out, bytes),
+        .Webp => try webp_frames(mut out, bytes),
+        .Png => try png_frames(mut out, bytes),
+        _ => return .None,
+    }
+    out.cut = walked.is_err()
+    if out.delays.len() < 2 { .None } else { .Some(out) }
+}
+
+priv fn gif_frames(mut out: Frames, bytes: [u8]) fails { NotFound } {
+    let flags = uint(bytes, 10, 1, false)?
+    let at: u64 = 13 + color_table(flags)
+    let delay: u64 = 0
+    while out.delays.len() < MAX_FRAMES {
+        let kind = uint(bytes, at, 1, false)?
+        if kind == 0x21 {
+            let label = uint(bytes, at + 1, 1, false)?
+            if label == 0xf9 { delay = uint(bytes, at + 4, 2, false)? }
+            if label == 0xff && (starts(bytes, at + 3, b"NETSCAPE2.0") || starts(bytes, at + 3, b"ANIMEXTS1.0")) {
+                // The count says how often it repeats, so it plays once more than that.
+                let count = uint(bytes, at + 16, 2, false)?
+                out.plays = if count == 0 { 0 } else { count.to_u32() + 1 }
+            }
+            at = skip_blocks(bytes, at + 2)?
+        } else if kind == 0x2c {
+            let end = skip_blocks(bytes, at + 11 + color_table(uint(bytes, at + 9, 1, false)?))?
+            out.delays.push(frame_delay(delay.to_u32() * 10))
+            delay = 0
+            at = end
+        } else {
+            return
+        }
+    }
+}
+
+/// The bytes of the color table that a GIF's flags announce.
+priv fn color_table(flags: u64) -> u64 { if flags & 0x80 != 0 { 3 << ((flags & 7) + 1) } else { 0 } }
+
+/// The place after a GIF's data blocks, the last of which is empty.
+priv fn skip_blocks(bytes: [u8], start: u64) -> u64 fails { NotFound } {
+    let at = start
+    loop {
+        let len = uint(bytes, at, 1, false)?
+        at += 1 + len
+        if len == 0 { return at }
+    }
+}
+
+priv fn webp_frames(mut out: Frames, bytes: [u8]) fails { NotFound } {
+    let at: u64 = 12
+    while out.delays.len() < MAX_FRAMES && at < bytes.len() {
+        let len = uint(bytes, at + 4, 4, false)?
+        if starts(bytes, at, b"ANIM") { out.plays = uint(bytes, at + 12, 2, false)?.to_u32() }
+        if starts(bytes, at, b"ANMF") && at + 8 + len <= bytes.len() {
+            out.delays.push(frame_delay(uint(bytes, at + 20, 3, false)?.to_u32()))
+        }
+        at += 8 + len
+        if at > bytes.len() { fail NotFound {} }
+        at += len & 1
+    }
+}
+
+priv fn png_frames(mut out: Frames, bytes: [u8]) fails { NotFound } {
+    let at: u64 = 8
+    // Without this chunk, before the pixels, it is a still picture.
+    let animated = false
+    while out.delays.len() < MAX_FRAMES {
+        let len = uint(bytes, at, 4, true)?
+        if starts(bytes, at + 4, b"acTL") {
+            animated = true
+            out.plays = uint(bytes, at + 12, 4, true)?.to_u32()
+        }
+        if starts(bytes, at + 4, b"IDAT") && !animated { return }
+        if starts(bytes, at + 4, b"IEND") { return }
+        if starts(bytes, at + 4, b"fcTL") && at + 12 + len <= bytes.len() {
+            let numer = uint(bytes, at + 28, 2, true)?
+            let denom = uint(bytes, at + 30, 2, true)?
+            if denom == 0 { denom = 100 }
+            out.delays.push(frame_delay((numer * 1000 / denom).to_u32()))
+        }
+        at += 12 + len
+    }
+}
+
+// Memory --------------------------------------------------------------------------------------
+
+/// The size `size` decodes at with its longest side at most `longest` pixels, and never above
+/// `MAX_SIDE`. 0 asks for its own size. Images are not made larger.
+pub fn scaled(size: Pixels, longest: u32) -> Pixels {
+    let limit = if longest == 0 { MAX_SIDE } else { std.num.min(longest, MAX_SIDE) }
+    if size.longest() <= limit { return size }
+    let f = limit.to_f64() / size.longest().to_f64()
+    Pixels {
+        w: std.num.max((size.w.to_f64() * f).round().to_u32(), 1),
+        h: std.num.max((size.h.to_f64() * f).round().to_u32(), 1),
+    }
+}
+
+/// How an animation's frames are held.
+@derive(Copy, Eq, Show) pub enum Holding {
+    /// Every frame, decoded with this longest side.
+    All { longest: u32 }
+    /// The shown frame and the next `AHEAD`, decoded as it plays, which works in this many bytes.
+    Stream { longest: u32, working: u64 }
+}
+
+/// How to hold `count` frames of `natural` size shown at `longest` pixels: all of them if they fit
+/// in `MAX_CACHED`. If not they are streamed, when `stream` allows it and the memory for it is not
+/// too much, and else kept as small as it takes to fit.
+pub fn holding(natural: Pixels, longest: u32, count: u64, stream: bool) -> Holding {
+    let size = scaled(natural, longest)
+    let total = kept_bytes(size, count)
+    if total <= MAX_CACHED { return .All { longest: size.longest() } }
+    if stream && working_bytes(natural, longest) is .Some(working) { return .Stream { longest: size.longest(), working } }
+    let side = std.num.max((size.longest().to_f64() * (MAX_CACHED.to_f64() / total.to_f64()).sqrt()).floor().to_u32(), 1)
+    // The short side is rounded, so a long and thin image may still be over.
+    while side > 1 && kept_bytes(scaled(natural, side), count) > MAX_CACHED { side -= 1 }
+    .All { longest: side }
+}
+
+priv fn kept_bytes(size: Pixels, count: u64) -> u64 { size.w.to_u64() * size.h.to_u64() * 4 * std.num.min(count, MAX_FRAMES) }
+
+/// What streaming an animation takes: its decoder's own frames and the frames held, all at 4 bytes
+/// a pixel. `.None` when that is more than `MAX_STREAMING` allows.
+pub fn working_bytes(natural: Pixels, longest: u32) -> Option<u64> {
+    let size = scaled(natural, longest)
+    // A side is below 2^32, so an area may not fit; every step is checked.
+    let full = natural.w.to_u64().saturating_mul(natural.h.to_u64()).saturating_mul(12)
+    let held = size.w.to_u64() * size.h.to_u64() * 4 * (AHEAD + 2)
+    let bytes = full.saturating_add(held)
+    if bytes <= MAX_STREAMING { .Some(bytes) } else { .None }
+}
+
+/// The memory the running streams share.
+@derive(Copy) pub struct Streams { priv count: u64 = 0, priv used: u64 = 0 }
+
+/// Takes `working` bytes for one more stream. False when there is no room: its picture stays on
+/// the frame it has, and may ask again with the next one.
+pub fn Streams.reserve(mut s: Streams, working: u64) -> bool {
+    if s.count >= MAX_STREAMS || s.used.saturating_add(working) > MAX_STREAMING { return false }
+    s.count += 1
+    s.used += working
+    true
+}
+
+pub fn Streams.release(mut s: Streams, working: u64) {
+    s.count = s.count.saturating_sub(1)
+    s.used = s.used.saturating_sub(working)
+}
+
+/// A stream that was asked for no frame this long stops decoding, and gives its memory back with
+/// `Streams.release`.
+pub const IDLE_MS: i64 = 2000
+
+/// The frames of an animation that is decoded while it plays: the one that shows and those after
+/// it that are ready. `F` is a decoded frame, or a lease on one. The functions that take a frame's
+/// place give back the frames nobody needs any more.
+pub struct Stream<F: Discard + Storable> {
+    priv len: u64
+    /// The frame the timeline is at.
+    priv wanted: u64 = 0
+    /// The frame that shows.
+    priv at: u64 = 0
+    priv frame: F
+    /// The frames after it that are decoded, in the order they play.
+    priv ready: Vec<F> = []
+    priv failed: bool = false
+    priv asked: i64
+}
+
+/// A stream of `len` frames that shows its first one, at the time `now`.
+pub fn Stream.new<F: Storable>(len: u64, move first: F, now: i64) -> Stream<F> {
+    Stream { len: std.num.max(len, 1), frame: move first, asked: now }
+}
+
+/// Asks for frame `index` at the time `now`. It shows at once if it is ready; until it is, the
+/// stream stays on the frame it has. Frames the timeline skipped go.
+pub fn Stream.want<F: Storable>(mut s: Stream<F>, index: u64, now: i64) -> Vec<F> {
+    s.wanted = index % s.len
+    s.asked = now
+    let ahead = (s.wanted + s.len - s.at) % s.len
+    let gone: Vec<F> = []
+    if ahead == 0 { return gone }
+    // When the timeline is past all that is ready, nothing of it is of use.
+    let ready = std.mem.take(mut s.ready)
+    let nth: u64 = 0
+    for frame in move ready {
+        nth += 1
+        if nth < ahead {
+            gone.push(move frame)
+        } else if nth == ahead {
+            gone.push(std.mem.replace(mut s.frame, move frame))
+            s.at = s.wanted
+        } else {
+            s.ready.push(move frame)
+        }
+    }
+    gone
+}
+
+/// The frame that shows, and its number.
+pub fn Stream.frame<F: Storable>(s: Stream<F>) -> view F { s.frame }
+pub fn Stream.shown<F: Storable>(s: Stream<F>) -> u64 { s.at }
+
+/// The frame to decode next. `.None` while it is `AHEAD` frames ahead, or a frame failed. A decoder
+/// that is past it has to start over: frames build on those before them.
+pub fn Stream.next<F: Storable>(s: Stream<F>) -> Option<u64> {
+    if s.failed || s.ready.len() >= AHEAD { return .None }
+    if s.at != s.wanted { return .Some(s.wanted) }
+    let next = (s.wanted + s.ready.len() + 1) % s.len
+    // A short animation comes around to the frame that shows.
+    if next == s.wanted { .None } else { .Some(next) }
+}
+
+/// Takes frame `index` in. It comes back when the timeline has moved past it since `next` asked for
+/// it, together with a frame it replaces.
+pub fn Stream.decoded<F: Storable>(mut s: Stream<F>, index: u64, move frame: F) -> Vec<F> {
+    if s.next() != Option.Some(index) { return [move frame] }
+    if s.at != s.wanted {
+        s.at = index
+        return [std.mem.replace(mut s.frame, move frame)]
+    }
+    s.ready.push(move frame)
+    []
+}
+
+/// A frame could not be decoded: the stream stays on the one it shows.
+pub fn Stream.fail_frame<F: Storable>(mut s: Stream<F>) { s.failed = true }
+
+/// Whether nobody asked for a frame in the last `IDLE_MS`.
+pub fn Stream.is_idle<F: Storable>(s: Stream<F>, now: i64) -> bool { now - s.asked >= IDLE_MS }
+
+// Playing -------------------------------------------------------------------------------------
+
+/// Where an animation is. It starts and resumes on `frame`, and then follows the clock.
+@derive(Copy, Eq, Show) pub struct Timeline {
+    /// The frame that shows.
+    pub frame: u64 = 0
+    /// When it ends, on the clock `advance` is given. `.None` while paused.
+    pub due: Option<i64> = .None
+    /// How often it played to its end.
+    pub played: u32 = 0
+}
+
+/// Whether it has played `plays` times. 0 means forever.
+pub fn Timeline.finished(t: Timeline, plays: u32) -> bool { plays > 0 && t.played >= plays }
+
+/// What a step in time did.
+@derive(Copy, Eq, Show) pub struct Stepped {
+    /// Another frame shows.
+    pub changed: bool
+    /// It plays on: call `advance` again at `Timeline.due`.
+    pub running: bool
+}
+
+/// Goes on to the time `now` through frames that show for `delays`. Frames that `now` is past are
+/// skipped. More than a second late, it plays on from `now` instead of racing after the clock. The
+/// last play stays on its last frame.
+pub fn Timeline.advance(mut t: Timeline, delays: [u32], plays: u32, now: i64) -> Stepped {
+    let len = delays.len()
+    if len < 2 || t.finished(plays) { return Stepped { changed: false, running: false } }
+    if t.frame >= len { t.frame = 0 }
+    let due = t.due ?? now + shows(delays, t.frame)
+    t.due = .Some(due)
+    if now < due { return Stepped { changed: false, running: true } }
+    if now - due > 1000 { due = now }
+    let changed = false
+    while now >= due {
+        let next = t.frame + 1
+        if next == len {
+            t.played = t.played.saturating_add(1)
+            if t.finished(plays) {
+                t.due = .None
+                return Stepped { changed, running: false }
+            }
+            next = 0
+        }
+        t.frame = next
+        changed = true
+        due += shows(delays, next)
+    }
+    t.due = .Some(due)
+    Stepped { changed, running: true }
+}
+
+priv fn shows(delays: [u32], frame: u64) -> i64 { std.num.max(delays[frame], 1).to_i64() }
+
+/// Stops the clock, as for a view that left the screen. The next `advance` goes on with the frame
+/// it stopped at, which then shows for its whole time.
+pub fn Timeline.pause(mut t: Timeline) { t.due = .None }

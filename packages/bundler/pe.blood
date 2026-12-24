@@ -1,0 +1,352 @@
+// Ported from nsh crates/nsh-cli/src/windows.rs and msix.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Windows programs: the processor one is for, and its resources. Nsh has Windows write the resources and
+/// leaves them out elsewhere; here they are written on any system.
+namespace bundler
+
+pub const RESOURCE_ICON: u16 = 3
+pub const RESOURCE_ICON_GROUP: u16 = 14
+pub const RESOURCE_VERSION: u16 = 16
+pub const RESOURCE_MANIFEST: u16 = 24
+
+/// A resource of a Windows program.
+@derive(Eq)
+pub struct Resource { pub kind: u16, pub id: u16, pub data: Vec<u8> }
+
+/// The type, name or language of a resource: a number, or UTF-16 text in `name`.
+@derive(Eq)
+priv struct ResourceKey { pub id: u32, pub name: Vec<u8> = [] }
+
+/// A resource as the file has it.
+priv struct FileResource { pub kind: ResourceKey, pub id: ResourceKey, pub language: ResourceKey, pub page: u32, pub data: Vec<u8> }
+
+/// Where the parts of a program's headers are.
+@derive(Copy)
+priv struct PeHeaders { pub file: u64, pub optional: u64, pub directories: u64, pub sections: u64, pub count: u64 }
+
+@overflow(wrap)
+priv fn pe_headers(b: [u8]) -> Option<PeHeaders> {
+    if b.len < 0x40 || b[0] != 'M' || b[1] != 'Z' { return .None }
+    let pe = le32(b, 0x3c).to_u64()
+    if le32(b, pe) != 0x4550 { return .None }
+    let file = pe + 4
+    let optional = file + 20
+    // The data directories follow the fixed fields, which are longer in a 64-bit program.
+    let directories = match le16(b, optional) {
+        0x10b => optional + 96,
+        0x20b => optional + 112,
+        _ => return .None,
+    }
+    let sections = optional + le16(b, file + 16).to_u64()
+    let count = le16(b, file + 2).to_u64()
+    // Every linker writes all sixteen directories.
+    if le32(b, directories - 4) < 16 || sections + count * 40 > b.len || directories + 128 > b.len { return .None }
+    .Some(PeHeaders { file, optional, directories, sections, count })
+}
+
+/// The processor of a Windows program, as Inno Setup and MSIX name it: `x64`, `arm64` or `x86`. Nothing for
+/// another file.
+pub fn pe_arch(b: [u8]) -> Option<str> {
+    let .Some(h) = pe_headers(b) else { return .None }
+    match le16(b, h.file) {
+        0x8664 => .Some("x64"),
+        0xaa64 => .Some("arm64"),
+        0x14c => .Some("x86"),
+        _ => .None,
+    }
+}
+
+/// Where the bytes at a memory address are in the file; past its end when nowhere.
+@overflow(wrap)
+priv fn pe_offset(b: [u8], h: PeHeaders, address: u64) -> u64 {
+    for i in 0..h.count {
+        let at = h.sections + i * 40
+        let size = std.num.max(le32(b, at + 8), le32(b, at + 16)).to_u64()
+        let start = le32(b, at + 12).to_u64()
+        if address >= start && address - start < size { return le32(b, at + 20).to_u64() + (address - start) }
+    }
+    b.len
+}
+
+/// The resource types of a Windows program that have a number, or nothing for another file.
+priv fn resource_types(b: [u8]) -> Option<Vec<u16>> {
+    let .Some(all) = pe_resources(b) else { return .None }
+    let out: Vec<u16> = []
+    for r in all {
+        if !r.kind.name.is_empty() || r.kind.id > 0xffff { continue }
+        let kind = r.kind.id.to_u16()
+        if !out.contains(kind) { out.push(kind) }
+    }
+    .Some(move out)
+}
+
+/// Windows loads no program of 2 GB.
+const PE_LARGEST: u64 = 0x7fff0000
+
+/// The most a file aligns its parts to.
+const PE_FILE_ALIGNMENT: u64 = 0x10000
+
+/// The entries of the table at `at`: key and offset, whose high bit says that it is a table too. `left` is how
+/// many lines all tables together can still have. Damaged tables can point back to themselves, and end so.
+@overflow(wrap)
+priv fn resource_table(b: [u8], root: u64, at: u64, mut left: u64) -> Vec<(ResourceKey, u32)> {
+    let out: Vec<(ResourceKey, u32)> = []
+    let count = le16(b, root + at + 12).to_u64() + le16(b, root + at + 14).to_u64()
+    for i in 0..count {
+        let line = root + at + 16 + i * 8
+        if line + 8 > b.len || left == 0 { break }
+        left -= 1
+        let key = ResourceKey { id: le32(b, line) }
+        if key.id >= 0x80000000 {
+            let text = root + (key.id & 0x7fffffff).to_u64()
+            let size = le16(b, text).to_u64() * 2
+            if text + 2 + size > b.len { continue }
+            key.id = 0
+            key.name.push_bytes(b[text + 2..text + 2 + size])
+        }
+        out.push((key, le32(b, line + 4)))
+    }
+    out
+}
+
+/// Every resource of the program; nothing for another file.
+@overflow(wrap)
+priv fn pe_resources(b: [u8]) -> Option<Vec<FileResource>> {
+    let .Some(h) = pe_headers(b) else { return .None }
+    let out: Vec<FileResource> = []
+    let address = le32(b, h.directories + 16).to_u64()
+    if address == 0 { return .Some(move out) }
+    let root = pe_offset(b, h, address)
+    // A line has 8 bytes, so the file has no more of them.
+    let left = b.len / 8
+    for (kind, names) in resource_table(b, root, 0, mut left) {
+        if names < 0x80000000 { continue }
+        for (id, languages) in resource_table(b, root, (names & 0x7fffffff).to_u64(), mut left) {
+            if languages < 0x80000000 { continue }
+            for (language, entry) in resource_table(b, root, (languages & 0x7fffffff).to_u64(), mut left) {
+                if entry >= 0x80000000 { continue }
+                let at = root + entry.to_u64()
+                let start = pe_offset(b, h, le32(b, at).to_u64())
+                let size = le32(b, at + 4).to_u64()
+                if start + size > b.len { continue }
+                out.push(FileResource {
+                    kind: kind.clone(), id: id.clone(), language: language.clone(), page: le32(b, at + 8),
+                    data: owned(b[start..start + size]),
+                })
+            }
+        }
+    }
+    .Some(move out)
+}
+
+/// Names come before numbers, each in rising order.
+priv fn compare_keys(a: ResourceKey, b: ResourceKey) -> Ordering {
+    if a.name.is_empty() != b.name.is_empty() { return if b.name.is_empty() { Ordering.Less } else { Ordering.Greater } }
+    for i in 0..std.num.min(a.name.len(), b.name.len()) / 2 {
+        let left = le16(a.name, i * 2)
+        let right = le16(b.name, i * 2)
+        if left != right { return left.cmp(right) }
+    }
+    if a.name.len() != b.name.len() { return a.name.len().cmp(b.name.len()) }
+    a.id.cmp(b.id)
+}
+
+/// The program with the resources in it. They replace those with their type and number; an icon group
+/// replaces every icon the program had. The program must not be signed yet.
+pub fn set_resources(b: [u8], resources: Vec<Resource>) -> Vec<u8> fails { Problem } {
+    let .Some(h) = pe_headers(b) else { fail Problem { message: "the program is not one for Windows" } }
+    if le32(b, h.directories + 32) != 0 {
+        fail Problem { message: "the Windows program is signed already: sign it after packaging" }
+    }
+    let new_icon = resources.any { r => r.kind == RESOURCE_ICON_GROUP }
+    let all: Vec<FileResource> = []
+    for old in pe_resources(b) ?? [] {
+        let numbered = old.kind.name.is_empty() && old.id.name.is_empty()
+        if numbered && resources.any({ r => r.kind.to_u32() == old.kind.id && r.id.to_u32() == old.id.id }) { continue }
+        let icon = old.kind.name.is_empty()
+            && (old.kind.id == RESOURCE_ICON.to_u32() || old.kind.id == RESOURCE_ICON_GROUP.to_u32())
+        if new_icon && icon { continue }
+        all.push(old.clone())
+    }
+    for r in resources {
+        // Language 0 is the one a program falls back to.
+        all.push(FileResource {
+            kind: ResourceKey { id: r.kind.to_u32() }, id: ResourceKey { id: r.id.to_u32() },
+            language: ResourceKey { id: 0 }, page: 0, data: r.data.clone(),
+        })
+    }
+    all.sort_by { x, y =>
+        match compare_keys(x.kind, y.kind) {
+            .Equal => match compare_keys(x.id, y.id) {
+                .Equal => compare_keys(x.language, y.language),
+                other => other,
+            },
+            other => other,
+        }
+    }
+
+    // The new section goes after everything the file has, in memory and on disk.
+    let page = std.num.max(le32(b, h.optional + 32), 1).to_u64()
+    let block = std.num.max(le32(b, h.optional + 36), 1).to_u64()
+    if block > PE_FILE_ALIGNMENT { fail Problem { message: "the Windows program has a damaged header" } }
+    let end: u64 = 0
+    let first = b.len
+    for i in 0..h.count {
+        let at = h.sections + i * 40
+        end = std.num.max(end, le32(b, at + 12).to_u64() + std.num.max(le32(b, at + 8), le32(b, at + 16)).to_u64())
+        let raw = le32(b, at + 20).to_u64()
+        if raw > 0 && raw < first { first = raw }
+    }
+    let line = h.sections + h.count * 40
+    let room = std.num.min(first, le32(b, h.optional + 60).to_u64())
+    let free = line + 40 <= room
+    if free {
+        for x in b[line..line + 40] {
+            if x != 0 { free = false }
+        }
+    }
+    if !free { fail Problem { message: "the Windows program's header has no room for the app's icon and version" } }
+    let address = align(end, page)
+    let total = b.len
+    for r in all { total += r.kind.name.len() + r.id.name.len() + r.language.name.len() + r.data.len() + 80 }
+    if address >= PE_LARGEST || total >= PE_LARGEST { fail Problem { message: "the Windows program is too large" } }
+    let section = resource_section(all, address)
+    let at = align(b.len, block)
+    let size = align(section.len(), block)
+
+    let out: Vec<u8> = []
+    out.reserve_u8(at + size)
+    out.push_bytes(b)
+    // The section it had is no longer read; another name keeps tools from reading it too.
+    for i in 0..h.count {
+        let name = h.sections + i * 40
+        if le32(b, name) == 0x7273722e && le32(b, name + 4) == 0x63 {
+            for c in 0u64..8 { out[name + c] = "oldrsrc\0".byte(c) }
+        }
+    }
+    for c in 0u64..5 { out[line + c] = ".rsrc".byte(c) }
+    out.put_u32_le(line + 8, section.len().to_u32())
+    out.put_u32_le(line + 12, address.to_u32())
+    out.put_u32_le(line + 16, size.to_u32())
+    out.put_u32_le(line + 20, at.to_u32())
+    out.put_u32_le(line + 36, 0x40000040)
+    let count = (h.count + 1).to_u32()
+    out[h.file + 2] = (count & 0xff).to_u8()
+    out[h.file + 3] = (count >> 8).to_u8()
+    out.put_u32_le(h.optional + 8, le32(b, h.optional + 8).wrapping_add(size.to_u32()))
+    out.put_u32_le(h.optional + 56, align(address + section.len(), page).to_u32())
+    out.put_u32_le(h.directories + 16, address.to_u32())
+    out.put_u32_le(h.directories + 20, section.len().to_u32())
+    out.resize_u8(at, 0)
+    out.push_bytes(section)
+    out.resize_u8(at + size, 0)
+    out.put_u32_le(h.optional + 64, 0)
+    let sum = pe_checksum(out)
+    out.put_u32_le(h.optional + 64, sum)
+    out
+}
+
+/// The checksum of a program whose checksum field is zero.
+priv fn pe_checksum(b: [u8]) -> u32 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= b.len {
+        sum += b[i].to_u64() | (b[i + 1].to_u64() << 8)
+        sum += b[i + 2].to_u64() | (b[i + 3].to_u64() << 8)
+        i += 4
+    }
+    while i < b.len {
+        sum += b[i].to_u64() << (8 * (i % 2))
+        i += 1
+    }
+    while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16) }
+    sum.to_u32().wrapping_add(b.len.to_u32())
+}
+
+/// The section for the sorted resources, loaded at `address`: three levels of tables (type, number,
+/// language), the names, the place of each resource, and their data.
+priv fn resource_section(all: Vec<FileResource>, address: u64) -> Vec<u8> {
+    // Where a new type or number starts, and which of those start a type.
+    let kinds: Vec<u64> = []
+    let ids: Vec<u64> = []
+    for i in 0..all.len() {
+        let kind = i == 0 || all[i].kind != all[i - 1].kind
+        if kind { kinds.push(ids.len()) }
+        if kind || all[i].id != all[i - 1].id { ids.push(i) }
+    }
+    kinds.push(ids.len())
+    ids.push(all.len())
+    let kind_count = kinds.len() - 1
+    let id_count = ids.len() - 1
+    let second = 16 + 8 * kind_count
+    let third = second + 16 * kind_count + 8 * id_count
+    let places = third + 16 * id_count + 8 * all.len()
+    let names_at = places + 16 * all.len()
+    let names: Vec<u8> = []
+    let out: Vec<u8> = []
+
+    let keys: Vec<ResourceKey> = []
+    for k in 0..kind_count { keys.push(all[ids[kinds[k]]].kind.clone()) }
+    push_table(mut out, keys)
+    let at = second
+    for k in 0..kind_count {
+        push_key(mut out, all[ids[kinds[k]]].kind, names_at, mut names)
+        out.push_u32_le(0x80000000 | at.to_u32())
+        at += 16 + 8 * (kinds[k + 1] - kinds[k])
+    }
+    at = third
+    for k in 0..kind_count {
+        keys.clear()
+        for n in kinds[k]..kinds[k + 1] { keys.push(all[ids[n]].id.clone()) }
+        push_table(mut out, keys)
+        for n in kinds[k]..kinds[k + 1] {
+            push_key(mut out, all[ids[n]].id, names_at, mut names)
+            out.push_u32_le(0x80000000 | at.to_u32())
+            at += 16 + 8 * (ids[n + 1] - ids[n])
+        }
+    }
+    for n in 0..id_count {
+        keys.clear()
+        for i in ids[n]..ids[n + 1] { keys.push(all[i].language.clone()) }
+        push_table(mut out, keys)
+        for i in ids[n]..ids[n + 1] {
+            push_key(mut out, all[i].language, names_at, mut names)
+            out.push_u32_le((places + 16 * i).to_u32())
+        }
+    }
+    let data = align(names_at + names.len(), 8)
+    for r in all {
+        out.push_u32_le((address + data).to_u32())
+        out.push_u32_le(r.data.len().to_u32())
+        out.push_u32_le(r.page)
+        out.push_u32_le(0)
+        data = align(data + r.data.len(), 8)
+    }
+    out.push_bytes(names)
+    for r in all {
+        out.resize_u8(align(out.len(), 8), 0)
+        out.push_bytes(r.data)
+    }
+    out
+}
+
+/// The head of a table: how many of its keys are names and how many are numbers.
+priv fn push_table(mut out: Vec<u8>, keys: Vec<ResourceKey>) {
+    let named: u64 = 0
+    for k in keys {
+        if !k.name.is_empty() { named += 1 }
+    }
+    for _ in 0u64..3 { out.push_u32_le(0) }
+    out.push_u16_le(named.to_u16())
+    out.push_u16_le((keys.len() - named).to_u16())
+}
+
+/// The key of a line in a table. A name goes to `names`, which will stand at `at`.
+priv fn push_key(mut out: Vec<u8>, key: ResourceKey, at: u64, mut names: Vec<u8>) {
+    if key.name.is_empty() {
+        out.push_u32_le(key.id)
+        return
+    }
+    out.push_u32_le(0x80000000 | (at + names.len()).to_u32())
+    names.push_u16_le((key.name.len() / 2).to_u16())
+    names.push_bytes(key.name)
+}

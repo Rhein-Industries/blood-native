@@ -1,0 +1,307 @@
+// Ported from nsh crates/nsh-base/src/updater_prompt.rs and
+// crates/nsh-core/src/runtime/updater/prompt.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+// The question about a new version, as macOS apps ask it, without its drawing. A view shows what
+// Prompt's functions say and hands each press to Prompt.press, which returns what the app does next.
+// The app tells the prompt how that went with Prompt.progress and Prompt.done.
+
+/// Where the prompt is.
+@derive(Eq, Show)
+pub enum Stage {
+    /// Whether to install the new version.
+    Ask
+    Downloading { progress: Progress }
+    /// Downloaded: now or on quit.
+    Ready
+    Installing
+    Failed { why: str }
+}
+
+/// A button of the prompt.
+@derive(Copy, Eq, Show)
+pub enum Press { Skip, Later, Install, Cancel, OnQuit, Relaunch, Close }
+
+/// What the app does after a press.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Nothing
+    /// Keep the choice not to be asked about this version: [[Preferences.skip]].
+    Skip
+    /// Start [[Available.download]]. Pass on its progress with [[Prompt.progress]] and its end with
+    /// [[Prompt.done]].
+    Download
+    /// Stop the download.
+    StopDownload
+    /// Open the update's URL: the app can't install it itself.
+    OpenPage
+    /// Install now and start the new version. Report a failure with [[Prompt.done]].
+    InstallAndRelaunch
+    /// [[Installation.stage]] now and [[Staged.finish]] when the app quits. Report the end of the
+    /// first with [[Prompt.done]].
+    InstallOnQuit
+}
+
+/// The prompt of one new version.
+@derive(Eq)
+pub struct Prompt {
+    /// The app's name for people.
+    pub app: str
+    /// The version that runs.
+    pub current: str
+    pub version: str
+    /// What changed, as Markdown.
+    pub notes: Option<str>
+    /// Whether the app can install it itself. Else "Install Update" opens the update's page.
+    pub can_install: bool
+    /// The checkbox: install the next ones without asking. The app keeps it with
+    /// [[Preferences.save]] when it changes.
+    pub automatic: bool = false
+    pub stage: Stage = .Ask
+    /// Whether the window should be gone.
+    pub closed: bool = false
+}
+
+/// How a button looks.
+@derive(Eq, Show)
+pub struct PromptButton {
+    pub text: str
+    pub press: Press
+    /// The one in the theme's primary color.
+    pub primary: bool
+}
+
+/// The prompt's window. It can't be resized, minimized or maximized.
+@derive(Eq, Show)
+pub struct PromptWindow {
+    pub title: str
+    pub width: f32
+    pub height: f32
+    /// Whether it's as high as its content instead of `height`: without notes there is nothing to
+    /// fill it.
+    pub fit_height: bool
+}
+
+pub fn Prompt.window(p: Prompt) -> PromptWindow {
+    let has_notes = p.shown_notes() is .Some(_)
+    PromptWindow { title: "Software Update", width: 560.0, height: if has_notes { 540.0 } else { 200.0 }, fit_height: !has_notes }
+}
+
+/// The notes, unless they're blank.
+pub fn Prompt.shown_notes(p: Prompt) -> Option<str> {
+    if p.notes is .Some(notes) && !notes.trim().is_empty() { p.notes.clone() } else { .None }
+}
+
+pub fn Prompt.title(p: Prompt) -> str { "A new version of ${p.app} is available" }
+
+/// The line under the title. The question is only in it while it is one.
+pub fn Prompt.subtitle(p: Prompt) -> str {
+    let versions = "${p.app} ${p.version} is now available\u{2014}you have ${p.current}."
+    if p.stage is .Ask { "$versions Would you like to download it now?" } else { versions }
+}
+
+/// The checkbox's label, or `.None` where there is no checkbox: it's a choice about the next
+/// updates, and only for an app that installs them.
+pub fn Prompt.checkbox(p: Prompt) -> Option<str> {
+    if p.can_install && p.stage is .Ask { .Some("Automatically download and install updates in the future") } else { .None }
+}
+
+/// What the footer says before its buttons.
+pub fn Prompt.status(p: Prompt) -> str {
+    match p.stage {
+        .Ask => "",
+        .Downloading { .. } => "Downloading update\u{2026}",
+        .Ready => "Ready to install",
+        .Installing => "Installing update\u{2026}",
+        .Failed { why } => "The update failed: $why",
+    }
+}
+
+/// The footer's buttons, from left to right. "Skip This Version" stands apart at the left.
+pub fn Prompt.buttons(p: Prompt) -> Vec<PromptButton> {
+    match p.stage {
+        .Ask => [
+            PromptButton { text: "Skip This Version", press: .Skip, primary: false },
+            PromptButton { text: "Remind Me Later", press: .Later, primary: false },
+            PromptButton { text: "Install Update", press: .Install, primary: true },
+        ],
+        .Downloading { .. } => [PromptButton { text: "Cancel", press: .Cancel, primary: false }],
+        .Ready | .Installing => [
+            PromptButton { text: "Install on Quit", press: .OnQuit, primary: false },
+            PromptButton { text: "Install and Relaunch", press: .Relaunch, primary: true },
+        ],
+        .Failed { .. } => [PromptButton { text: "Close", press: .Close, primary: true }],
+    }
+}
+
+/// Whether the buttons can be pressed: not while it installs, when they're dimmed.
+pub fn Prompt.enabled(p: Prompt) -> bool { !(p.stage is .Installing) && !p.closed }
+
+/// How much of the download is there, from 0 to 100. `.None` outside a download and while the size
+/// isn't known: the bar is empty then.
+pub fn Prompt.percent(p: Prompt) -> Option<f32> {
+    let .Downloading { progress } = p.stage else { return .None }
+    let .Some(total) = progress.total else { return .None }
+    if total == 0 { return .None }
+    .Some((std.num.min<u64>(progress.received, total).to_f64() / total.to_f64() * 100.0).to_f32())
+}
+
+/// "3.2 MB of 18.4 MB", or only what has arrived when the size isn't known. Empty outside a
+/// download. Show it in digits of one width, so that it doesn't jitter.
+pub fn Prompt.amount(p: Prompt) -> str {
+    let .Downloading { progress } = p.stage else { return "" }
+    let received = megabytes(progress.received)
+    if progress.total is .Some(total) { "$received of ${megabytes(total)}" } else { received }
+}
+
+/// Millions of bytes with one decimal.
+priv fn megabytes(bytes: u64) -> str {
+    let tenths = bytes / 100_000 + (bytes % 100_000) / 50_000
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+/// Takes a press and returns what the app does. A button that isn't there now does nothing.
+pub fn Prompt.press(mut p: Prompt, press: Press) -> Action {
+    if !p.enabled() || !p.buttons().any({ button => button.press == press }) { return .Nothing }
+    match press {
+        .Skip => { p.closed = true; .Skip },
+        .Later | .Close => { p.closed = true; .Nothing },
+        .Cancel => { p.closed = true; .StopDownload },
+        .Install => if p.can_install {
+            p.stage = .Downloading { progress: Progress { received: 0, total: .None } }
+            .Download
+        } else {
+            p.closed = true
+            .OpenPage
+        },
+        .OnQuit => { p.stage = .Installing; .InstallOnQuit },
+        .Relaunch => { p.stage = .Installing; .InstallAndRelaunch },
+    }
+}
+
+/// The user closed the window itself, with its close button. Returns what the app does, as
+/// [[Prompt.press]] does: during a download that's "Cancel", else nothing. An installation goes on; if
+/// it fails with the window gone, [[update_failed_alert]] says so.
+pub fn Prompt.close(mut p: Prompt) -> Action {
+    let downloads = !p.closed && p.stage is .Downloading { .. }
+    p.closed = true
+    if downloads { .StopDownload } else { .Nothing }
+}
+
+/// How far the download is. Late news about one that has ended changes nothing.
+pub fn Prompt.progress(mut p: Prompt, now: Progress) {
+    if p.stage is .Downloading { .. } { p.stage = .Downloading { progress: now } }
+}
+
+/// The download or the installation has ended: with `failure` it failed. After the download the
+/// prompt asks when to install, after the installation it closes.
+pub fn Prompt.done(mut p: Prompt, failure: Option<str>) {
+    if !(p.stage is .Downloading { .. } | .Installing) { return }
+    if failure is .Some(why) { p.stage = .Failed { why: why.clone() }; return }
+    if p.stage is .Installing { p.closed = true } else { p.stage = .Ready }
+}
+
+/// A question or a notice in the system's own alert.
+@derive(Eq, Show)
+pub struct Alert {
+    pub title: str
+    pub text: str
+    /// From the first on. Empty means only "OK".
+    pub buttons: Vec<PromptButton>
+}
+
+/// The longest notes an alert shows, in characters: it doesn't scroll everywhere.
+priv const ALERT_NOTES: u64 = 600
+
+/// The prompt as an alert, where there is no window for it. Pass the pressed button to
+/// [[Prompt.press]]; without a window the app installs and relaunches when the download is done.
+pub fn Prompt.alert(p: Prompt) -> Alert {
+    let text = "${p.app} ${p.version} is now available\u{2014}you have ${p.current}."
+    if p.shown_notes() is .Some(notes) { text.push("\n\n${shortened(notes.trim(), ALERT_NOTES)}") }
+    Alert {
+        title: "A new version of ${p.app} is available!",
+        text,
+        buttons: [
+            PromptButton { text: if p.can_install { "Install Update" } else { "Update" }, press: .Install, primary: true },
+            PromptButton { text: "Skip This Version", press: .Skip, primary: false },
+            PromptButton { text: "Remind Me Later", press: .Later, primary: false },
+        ],
+    }
+}
+
+/// `text` cut after `count` characters, with an ellipsis.
+priv fn shortened(text: str, count: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..text.len() {
+        // Where a character starts.
+        if text.byte(i) & 0xc0 == 0x80 { continue }
+        if seen == count { return "${text[..i]}\u{2026}" }
+        seen += 1
+    }
+    text.clone()
+}
+
+/// The answer to a user who asked for updates when there is none.
+pub fn up_to_date_alert(app: str, version: str) -> Alert {
+    Alert { title: "You're up to date!", text: "$app $version is currently the newest version available.", buttons: [] }
+}
+
+/// The answer to a user who asked for updates when the check failed.
+pub fn check_failed_alert(why: str) -> Alert {
+    Alert {
+        title: "Update Error!",
+        text: "An error occurred in retrieving update information. Please try again later.\n\n$why",
+        buttons: [],
+    }
+}
+
+/// The notice where [[Prompt.alert]] asked, the user chose to install, and the download or the
+/// installation failed. A window says it itself: [[Stage.Failed]].
+pub fn update_failed_alert(why: str) -> Alert { Alert { title: "Update Error!", text: why.clone(), buttons: [] } }
+
+/// What the user chose, kept between runs.
+@derive(std.Json, Eq)
+pub struct Preferences {
+    /// The version of "Skip This Version".
+    @std.Json(omit_empty: true)
+    pub skipped: Option<str>
+    /// Whether to download and install updates without asking.
+    pub automatic: bool = false
+}
+
+/// What to do about a new version.
+@derive(Copy, Eq, Show)
+pub enum Next {
+    Nothing
+    /// Download it, and install it when the app quits, without asking.
+    InstallOnQuit
+    /// Show the [[Prompt]].
+    Ask
+}
+
+/// Remembers not to ask about `version` again.
+pub fn Preferences.skip(mut p: Preferences, version: str) { p.skipped = .Some(version.clone()) }
+
+/// What to do about `version`, found by a check for `audience`. A user who asked (`Everyone`) is
+/// always answered. An `Install` checking on its own, at startup for example, says nothing about a
+/// skipped version, and installs by itself if the user chose that and the app can.
+pub fn Preferences.next(p: Preferences, version: str, can_install: bool, audience: Audience) -> Next {
+    if audience is .Everyone { return .Ask }
+    if p.skipped == .Some(version.clone()) { return .Nothing }
+    if p.automatic && can_install { .InstallOnQuit } else { .Ask }
+}
+
+/// The choices kept in `dir`, the app's data directory, or the defaults if they can't be read.
+pub fn load_preferences(dir: str) -> Preferences needs { std.sys.Fs } {
+    let none = Preferences { skipped: .None }
+    let bytes = std.sys.Fs.read("$dir/updates/prompt.json") catch { std.sys.IoError { .. } => return none }
+    std.json.decode_bytes<Preferences>(bytes) catch { std.json.Bad { .. } => none }
+}
+
+/// Keeps the choices in `dir/updates/prompt.json`.
+pub fn Preferences.save(p: Preferences, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = []
+    bytes.push_str(std.json.encode(p))
+    std.sys.Fs.make_dir_all("$dir/updates")?
+    std.sys.Fs.write("$dir/updates/prompt.json", bytes)?
+}

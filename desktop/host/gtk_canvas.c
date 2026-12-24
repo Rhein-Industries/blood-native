@@ -34,10 +34,10 @@ static double on_screen(cairo_t *cr, double length) {
 }
 
 /* Text of a size that nobody can read makes the font library fail, and with it the whole drawing. */
-static gboolean is_legible(cairo_t *cr, double size) {
+static gboolean is_legible(cairo_t *cr, double size, double squeeze) {
     cairo_matrix_t m;
     cairo_get_matrix(cr, &m);
-    double most = on_screen(cr, size), area = fabs(m.xx * m.yy - m.xy * m.yx) * size * size;
+    double most = on_screen(cr, size), area = fabs(m.xx * m.yy - m.xy * m.yx) * size * size * squeeze;
     return most <= 2000 && area / MAX(most, 1e-9) >= 0.1;
 }
 
@@ -134,8 +134,26 @@ static cairo_pattern_t *fan(cairo_t *cr, const Conic *c) {
     return p;
 }
 
+/* Pixman counts in 16 bits before and 16 after the point when it places a gradient. One that does
+ * not fit ends the whole drawing, so its first color stands for it. */
+static gboolean fits(cairo_t *cr) {
+    cairo_matrix_t m;
+    cairo_get_matrix(cr, &m);
+    if (cairo_matrix_invert(&m) != CAIRO_STATUS_SUCCESS) return FALSE;
+    double most = MAX(MAX(fabs(m.xx), fabs(m.xy)), MAX(fabs(m.yx), fabs(m.yy)));
+    return most < 3e4 && fabs(m.xx * m.yy - m.xy * m.yx) > 1e-8 && fabs(m.x0) < 3e4 && fabs(m.y0) < 3e4;
+}
+
 static void use(cairo_t *cr, cairo_pattern_t *p) {
     const Conic *c = cairo_pattern_get_user_data(p, &conic_key);
+    int n = 0;
+    double red, green, blue, alpha, at;
+    gboolean blend = cairo_pattern_get_color_stop_count(p, &n) == CAIRO_STATUS_SUCCESS && n > 0;
+    if (blend && !fits(cr)) {
+        cairo_pattern_get_color_stop_rgba(p, 0, &at, &red, &green, &blue, &alpha);
+        cairo_set_source_rgba(cr, red, green, blue, alpha);
+        return;
+    }
     if (!c) { cairo_set_source(cr, p); return; }
     cairo_pattern_t *now = fan(cr, c);
     cairo_set_source(cr, now);
@@ -268,7 +286,6 @@ static void draw_text(cairo_t *cr, BnIn *in, const State *s, PangoContext *cx) {
     float x = bn_f32(in), y = bn_f32(in), max = bn_f32(in);
     uint8_t stroke = bn_u8(in);
     BnStr t = bn_str(in);
-    if (!is_legible(cr, s->font.size > 0 ? s->font.size : 16)) return;
     PangoLayout *l = pango_layout_new(cx);
     PangoAttrList *attrs = bn_text_attrs(s->font, 0, G_MAXUINT, pango_attr_list_new());
     pango_layout_set_attributes(l, attrs);
@@ -280,6 +297,7 @@ static void draw_text(cairo_t *cr, BnIn *in, const State *s, PangoContext *cx) {
     pango_layout_get_size(l, &w, &h);
     double pw = (double)w / PANGO_SCALE, ph = (double)h / PANGO_SCALE, base = (double)pango_layout_get_baseline(l) / PANGO_SCALE;
     double squeeze = max > 0 && pw > max ? max / pw : 1;
+    if (!is_legible(cr, s->font.size > 0 ? s->font.size : 16, squeeze)) { g_object_unref(l); return; }
     double dx = s->align_x == 1 ? -pw * squeeze / 2 : s->align_x == 2 ? -pw * squeeze : 0;
     double dy = s->base_y == 0 ? -base : s->base_y == 2 ? -ph / 2 : s->base_y == 3 ? -ph : 0;
     cairo_save(cr);

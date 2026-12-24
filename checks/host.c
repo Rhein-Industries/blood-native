@@ -39,6 +39,7 @@ static void stops(void) {
 
 #include <limits.h>
 #include "looks.h"
+#include "given.h"
 
 static void look(void) {
     uint32_t f = g_rand_int(dice) & 0x3fff;
@@ -112,6 +113,7 @@ static void content(uint32_t kind) {
         u8((uint8_t)roll(7)); f64(v); f64(one_in(9) ? (double)number() : 0); f64(one_in(9) ? (double)number() : 1); str(words());
         break;
     }
+    case BN_KIND_NATIVE: given_name(); break;
     default: break;
     }
     GByteArray *part = out;
@@ -143,7 +145,7 @@ static void change(void) {
     uint64_t id = roll(NODES);
     switch (roll(20)) {
     case 0: case 1: case 2: case 3: {
-        uint32_t kind = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 7);
+        uint32_t kind = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 8);
         kinds[id] = kind;
         tell(BN_OP_CREATE); u64(id); u64(one_in(3) ? 0 : roll(NODES)); u64(one_in(2) ? 0 : roll(NODES)); u8((uint8_t)kind); u32(one_in(6) ? roll(3) : 0); u8((uint8_t)roll(50));
         break;
@@ -172,7 +174,8 @@ static void change(void) {
         }
         break;
     default:
-        if (one_in(4)) { tell(BN_OP_TITLE); str(words()); }
+        if (one_in(2)) hand_over(id);
+        else if (one_in(4)) { tell(BN_OP_TITLE); str(words()); }
         else if (one_in(20)) { tell(BN_OP_RESIZE); f32(100 + (float)roll(400)); f32(100 + (float)roll(400)); }
         else if (one_in(10)) { tell(BN_OP_COPY); str(words()); }
         /* One of a later version, and a known one with more in it. */
@@ -1351,6 +1354,7 @@ int main(int argc, char **argv) {
     out = g_byte_array_new();
     dice = g_rand_new_with_seed(1);
     g_log_set_writer_func(on_log, NULL, NULL);
+    bn_add_element(&parts_class);
     if (!strcmp(mode, "desktop")) {
         int r = dark_and_light();
         if (r >= 0) return r;
@@ -1372,6 +1376,7 @@ int main(int argc, char **argv) {
         input();
         pictures();
         rare_all();
+        given_all();
         ends();
         drawings(50 * seeds);
         sides();
@@ -1391,6 +1396,8 @@ int main(int argc, char **argv) {
         input();
     } else if (!strcmp(mode, "looks")) {
         rare_all();
+    } else if (!strcmp(mode, "given")) {
+        given_all();
     } else if (!strcmp(mode, "cut")) {
         cut_short();
     } else if (!strcmp(mode, "random")) {

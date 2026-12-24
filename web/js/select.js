@@ -55,8 +55,8 @@ export function selected(stage) {
   return text ? { text, found } : null
 }
 
-/** The box around the selected parts, from the corner of `stage`. */
-export function boxOf(stage, found) {
+/** The box around the selected parts, from the corner of `stage`, on a page that shows a point as `scale` pixels. */
+export function boxOf(stage, found, scale) {
   let [l, t, r, b] = [Infinity, Infinity, -Infinity, -Infinity]
   for (const p of found) {
     for (const q of p.range.getClientRects()) {
@@ -65,7 +65,7 @@ export function boxOf(stage, found) {
     }
   }
   const at = stage.getBoundingClientRect()
-  return l > r ? [0, 0, 0, 0] : [l - at.left, t - at.top, r - l, b - t]
+  return l > r ? [0, 0, 0, 0] : [l - at.left, t - at.top, r - l, b - t].map((x) => x / scale)
 }
 
 /** Selects all text in `el`. */

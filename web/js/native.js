@@ -44,6 +44,16 @@ function trapped(exports, error) {
 
 const LONGEST = 2 ** 31 - 1
 
+/** The elements in which an app runs or loads, each with a mark of that run. */
+const taken = new WeakMap()
+
+/** Throws in a browser that lacks what everything here needs, instead of leaving the page empty. */
+function checkBrowser() {
+  let old = !CSS.supports('color', 'color-mix(in srgb, red 50%, blue)')
+  try { new CSSStyleSheet() } catch { old = true }
+  if (old) throw new Error('This browser is too old. The app needs Safari 16.4, Chrome or Edge 111, Firefox 113 or a newer one.')
+}
+
 /** How many apps this page has had, for names that differ. */
 let apps = 0
 
@@ -102,6 +112,12 @@ export class App {
   resolve(url) {
     if (/^[a-z][a-z0-9+.-]*:/i.test(url) || !this.base) return url
     try { return new URL(url, this.base).href } catch { return url }
+  }
+
+  /** How many pixels of the page a point of the app takes, where the page shows it scaled. */
+  scale() {
+    this.measurer.factor = 0
+    return this.measurer.scale() || 1
   }
 
   /** What the app calls: `Page` in web/page.blood, and what the page brings along itself. */
@@ -201,7 +217,7 @@ export class App {
     if (this.busy || this.held || this.closed || !this.exports) return
     this.busy = true
     try {
-      while (this.queue.length && !this.over) {
+      while (this.queue.length && !this.over && !this.closed) {
         const { event, done } = this.queue.shift()
         // Another view may have got the number of one that went meanwhile.
         if (event.view?.gone) continue
@@ -215,6 +231,8 @@ export class App {
       this.busy = false
     }
     this.measurer.rest()
+    // The page may have closed it, in a function that it called.
+    if (this.closed) return
     // The page ends with it anyway, or comes back whole.
     if (this.over && !this.gone) {
       this.close()
@@ -273,19 +291,32 @@ export class App {
 
   /** Ends the app. Its elements go away unless `keep` is set. */
   close(keep = false) {
-    if (this.closed) return
+    if (this.closed) {
+      // What is left of an app that failed, unless another one took its place.
+      if (this.kept && !keep && !taken.has(this.root)) this.clear()
+      return
+    }
     this.closed = true
+    taken.delete(this.root)
     this.input.close()
     this.askToLeave(false)
     this.site.close()
     this.page.close()
     this.stop.abort()
     this.sizes?.disconnect()
+    this.sides?.disconnect()
     clearTimeout(this.timer)
     cancelAnimationFrame(this.frame)
+    cancelAnimationFrame(this.look)
     for (const url of this.files.keys()) URL.revokeObjectURL(url)
     if (this.full) document.documentElement.classList.remove('bn-page')
-    if (keep) { this.views.stage.inert = true; return }
+    this.kept = keep
+    if (keep) this.views.stage.inert = true
+    else this.clear()
+  }
+
+  clear() {
+    this.kept = false
     this.root.replaceChildren()
     this.root.classList.remove('bn-root', 'bn-full', 'bn-choose', 'bn-light', 'bn-dark')
     for (const name of ['--bn-dir', '--bn-start', '--bn-end', '--bn-pixel']) this.root.style.removeProperty(name)
@@ -319,6 +350,9 @@ export class App {
     window.addEventListener('languagechange', () => { this.tellLocale(); this.tellFacts() }, { signal })
     // A keyboard on screen covers part of the page without changing its size.
     window.visualViewport?.addEventListener('resize', tell, { signal })
+    window.visualViewport?.addEventListener('scroll', () => { if (this.insets() !== this.inset) tell() }, { signal })
+    this.sides = new MutationObserver(tell)
+    this.sides.observe(document.documentElement, { attributes: true, attributeFilter: ['dir'] })
     document.fonts?.addEventListener('loadingdone', () => this.fontCame(), { signal })
     const density = () => {
       matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener('change', () => { this.measurer.forget(); tell(); this.views.redraw(); density() }, { signal, once: true })
@@ -364,11 +398,15 @@ export class App {
   /** Sends the app a message (`web.Message`): `data` is text, bytes or nothing. */
   send(name, data) { this.page.send(name, data) }
 
-  /** Tells the app about its surroundings. Call it after changing the direction of the page. */
+  /** Tells the app about its surroundings. Call it after changing the direction of an element around it. */
   tellEnv() {
+    if (this.closed) return
     const box = this.views.stage
-    const width = box.clientWidth
-    const height = box.clientHeight
+    // An app that the page does not show keeps its size, and with it all that depends on one.
+    const shown = box.getClientRects().length > 0
+    if (shown || !this.size) this.size = [box.clientWidth, box.clientHeight]
+    const [width, height] = this.size
+    this.lookAgain(shown)
     const [dark, still, contrast, touch] = this.media.map((m) => m.matches)
     const theme = this.root.classList.contains('bn-dark') || (dark && !this.root.classList.contains('bn-light'))
     const rtl = getComputedStyle(this.root).direction === 'rtl'
@@ -382,7 +420,22 @@ export class App {
     this.env = { still, rtl, dark: theme, apple }
     const mods = Env.CORE_KEYS | (document.fullscreenElement ? Env.FULLSCREEN : 0) | (theme ? Env.DARK : 0) | (still ? Env.LESS_MOTION : 0) | (contrast ? Env.CONTRAST : 0) | (rtl ? Env.RTL : 0)
       | (active ? Env.ACTIVE : 0) | (touch ? Env.TOUCH : 0) | (apple ? Env.APPLE : 0)
-    this.post({ kind: Ev.ENV, a: width, b: height, c: window.devicePixelRatio || 1, d: this.changes, mods, code: Env.OS_WEB, text: this.insets() })
+    this.post({ kind: Ev.ENV, a: width, b: height, c: window.devicePixelRatio || 1, d: this.changes, mods, code: Env.OS_WEB, text: (this.inset = this.insets()) })
+  }
+
+  /** Has what was measured while the app was not `shown` measured again as soon as it can be. */
+  lookAgain(shown) {
+    if (!this.measurer.blind) return
+    this.measurer.factor = 0
+    if (this.measurer.scale()) {
+      this.measurer.blind = false
+      this.measurer.forget()
+      this.changes++
+    } else if (shown) {
+      // Something around it grows from nothing, which nobody tells.
+      cancelAnimationFrame(this.look)
+      this.look = requestAnimationFrame(() => this.tellEnv())
+    }
   }
 
   /** Measures and draws all text anew. */
@@ -493,32 +546,63 @@ export class App {
  * Without it that is so in a frame, and wherever the element does not fill the window. `selection: false`
  * leaves only text that the app marks as such to be selected. `notices: false` keeps the page from saying
  * that it loads or failed, and `words` has other words for that: `loading`, `failed`, `stopped` and `again`.
+ *
+ * `signal`, of an `AbortController`, takes the app off the page again, also while it still loads; `app.close()`
+ * does so once it runs. An element holds one app at a time.
  */
 export async function run(source, root, options = {}) {
   if (!root?.isConnected) throw new Error('native: the element to run in is not part of the page')
+  const { signal } = options
+  signal?.throwIfAborted()
+  if (taken.has(root)) throw new Error('native: another app runs in this element. Close that one first')
+  const mark = {}
+  taken.set(root, mark)
   const notice = options.notices === false ? null : new Notice(root, options.words)
-  root.classList.add('bn-root')
-  addSheet(root)
-  notice?.loading()
   let app = null
+  const end = () => {
+    app?.close()
+    if (taken.get(root) !== mark) return
+    taken.delete(root)
+    notice?.close()
+    root.classList.remove('bn-root')
+  }
+  signal?.addEventListener('abort', end, { once: true })
   try {
-    const module = await load(source)
+    checkBrowser()
+    root.classList.add('bn-root')
+    addSheet(root)
+    notice?.loading()
+    const module = await load(source, signal)
+    signal?.throwIfAborted()
     app = new App(root, options)
     if (options.theme) app.setTheme(options.theme)
-    app.start((await WebAssembly.instantiate(module, { env: app.imports })).exports)
+    const offers = WebAssembly.Module.exports(module).map((e) => e.name)
+    const lost = ['bn_start', 'bn_step'].filter((name) => !offers.includes(name))
+    if (lost.length) throw new Error(`the app exports no ${lost.join(' and no ')}. Its package has to name what it exports under ffi.symbols`)
+    const env = app.imports
+    const missing = WebAssembly.Module.imports(module).filter((i) => i.module === 'env' && i.kind === 'function' && typeof env[i.name] !== 'function')
+    if (missing.length) throw new Error(`the app calls ${missing.map((i) => i.name).join(', ')}, which \`imports\` of run() does not have`)
+    const { exports } = await WebAssembly.instantiate(module, { env })
+    signal?.throwIfAborted()
+    app.start(exports)
     options.onStart?.(app)
     return app
   } catch (error) {
-    app?.close()
+    end()
+    if (signal?.aborted) throw error
     root.classList.toggle('bn-root', !!notice)
     notice?.failed(error, false)
     throw error
   }
 }
 
-async function load(source) {
+async function load(source, signal) {
   let module = source
-  if (typeof module === 'string' || module instanceof URL) module = await fetch(module)
+  if (typeof module === 'string' || module instanceof URL) {
+    const from = module
+    // The browser says what went wrong, but not with what.
+    module = await fetch(from, { signal }).catch((error) => { throw signal?.aborted ? error : new Error(`${from}: ${error.message}`, { cause: error }) })
+  }
   if (module instanceof Response) {
     if (!module.ok) throw new Error(`${module.url}: ${module.status} ${module.statusText}`)
     // Compiling while loading needs the right type, which not every server sends.

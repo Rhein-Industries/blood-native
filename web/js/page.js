@@ -111,7 +111,7 @@ export class Page {
   selection() {
     const { stage } = this.host.views
     const s = selected(stage)
-    return s && [s.text, boxOf(stage, s.found).map((x) => Math.round(x * 100) / 100).join(' ')]
+    return s && [s.text, boxOf(stage, s.found, this.host.scale()).map((x) => Math.round(x * 100) / 100).join(' ')]
   }
 
   /** Tells an app that wants to know of it that something else is selected now, once for each frame. */

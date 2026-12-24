@@ -247,6 +247,21 @@ async function checkTyping(browser) {
   const t = await state(page)
   check('  so are the edits of a keyboard on screen', [t.typed, t.log, await typing()], ['h\u00e9yyook', ['key Enter||||0'], [true, 2, 5 + 8 * 7]])
 
+  check('  words and lines are deleted as the system does it', await page.evaluate(() => {
+    const { el } = view('page/editor').typing
+    const was = app.env.apple
+    const struck = []
+    const { strike } = app.input
+    app.input.strike = (v, key, mods) => { struck.push(`${key} ${mods}`) }
+    for (const apple of [true, false]) {
+      app.env.apple = apple
+      for (const inputType of ['deleteWordBackward', 'deleteSoftLineBackward', 'deleteWordForward']) el.dispatchEvent(new InputEvent('beforeinput', { inputType, bubbles: true, cancelable: true }))
+    }
+    app.env.apple = was
+    app.input.strike = strike
+    return struck
+  }), ['Backspace 4', 'Backspace 8', 'Delete 4', 'Backspace 2', 'Backspace 3', 'Delete 2'])
+
   if (isChromium) {
     const cdp = await page.context().newCDPSession(page)
     await cdp.send('Input.imeSetComposition', { text: 'k', selectionStart: 1, selectionEnd: 1 })
@@ -316,6 +331,8 @@ async function checkKeys(browser) {
   await press({ key: 'z', code: 'KeyY' })
   check('  on a German one', [await press({ key: 'z', code: 'KeyY', ctrlKey: true }), await log(page)], [true, ['undo']])
   check('  another key with it is left to the browser', [await press({ key: 'y', code: 'KeyZ', ctrlKey: true }), await log(page)], [false, []])
+  await page.evaluate(() => app.input.bases.delete('KeyZ'))
+  check('  a key that waits for its letter alone does not wait with Ctrl', [await press({ key: 'Dead', code: 'KeyZ', ctrlKey: true }), await press({ key: 'Dead', code: 'KeyZ' }), await log(page)], [true, false, ['undo']])
   await page.keyboard.down('ShiftLeft')
   await page.keyboard.up('ShiftLeft')
   check('  held keys say which side they are on', await page.evaluate(() => last[6].text.split('\x1f')[2]), 'ShiftLeft')
@@ -372,6 +389,9 @@ async function checkSelection(browser) {
   await page.mouse.click(start.x + 400, start.y + 500)
   await wait(page)
   check('  a press takes it away', (await log(page)).filter((l) => l.startsWith('selected')).at(-1), 'selected nothing')
+  await page.keyboard.press('Control+a')
+  await page.keyboard.press('Escape')
+  check('  so does Escape', await text(), '')
   const a = await center(page, 'page/order/a')
   await drag(a, [a[0] + 60, a[1]])
   check('  a button cannot be selected', await text(), '')
@@ -394,6 +414,17 @@ async function checkParts(browser) {
   await wait(page)
   const list = await page.evaluate(() => { const v = app.views.overlays()[0]; return [v.el.id, v.el.getAttribute('aria-activedescendant'), [...v.children][0].el.id] })
   check('  what is open, and what in it is active', [await said('page/opener'), list[1] === list[2] && !!list[0]], [{ role: 'button', 'aria-label': 'Choose', 'aria-expanded': 'true', 'aria-haspopup': 'listbox', 'aria-controls': list[0] }, true])
+  check('  a view that went and came back can still be named', await page.evaluate(() => {
+    const { views } = app
+    const v = view('page/below')
+    const { el } = v
+    const name = el.id
+    const out = new DataView(new ArrayBuffer(40))
+    out.setUint32(0, 4, true); out.setUint8(4, 1); out.setUint32(5, 30, true); out.setBigUint64(9, v.id, true); out.setBigUint64(17, v.parent.id, true)
+    views.remove(v)
+    views.apply(out.buffer, 0, 40)
+    return view('page/below').el.id === name && view('page/below').el !== el
+  }), true)
   check('  a heading can change its level', (await tags())[0], 'h3')
   check('  what is read as one, with the rest of what is said', [await said('page/whole'), await page.evaluate(() => [view('page/whole').el.dataset.testid, view('page/whole/t').el.getAttribute('aria-hidden')])], [
     { role: 'group', 'aria-label': 'All of it', 'aria-description': 'More', 'aria-live': 'polite', 'aria-haspopup': 'menu', 'aria-current': 'page' }, ['whole', 'true']])
@@ -412,6 +443,9 @@ async function checkMirror(browser) {
   // A sideways list starts at its right end.
   check('  a sideways list starts at the right', await page.evaluate(() => { const s = view('page/side').scroller; return [s.scrollLeft, view('page/side/item-0').el.getBoundingClientRect().right === s.getBoundingClientRect().right] }), [968, true])
   if (pictures) await page.screenshot({ path: path.join(pictures, 'mirrored.png') })
+  await page.evaluate(() => { document.documentElement.dir = 'ltr' })
+  await wait(page)
+  check('  and back, without being told', await places(), ltr)
   await page.context().close()
   const other = await open(browser)
   await other.evaluate(() => { document.documentElement.dir = 'rtl'; app.tellEnv() })
@@ -483,6 +517,8 @@ async function checkWhole(browser) {
   await page.waitForSelector('.bn-button')
   check('the page works under a strict content policy', [await page.evaluate(() => refused), wrong], [[], []])
   check('  it stands still', await page.evaluate(() => [getComputedStyle(document.documentElement).overscrollBehaviorY ?? 'none', getComputedStyle(document.querySelector('.bn-root')).touchAction, getComputedStyle(document.querySelector('.bn-scroller')).touchAction]), ['none', 'none', 'pan-x pan-y'])
+  check('  and leaves room for what a phone has around it, without zooming in on fields', await page.evaluate(() => document.querySelector('meta[name=viewport]').content), 'width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover')
+  check('  nor does it zoom by a pinch in Safari', await page.evaluate(() => { const e = new Event('gesturestart', { bubbles: true, cancelable: true }); document.querySelector('.bn-stage').dispatchEvent(e); return e.defaultPrevented }), true)
   check('  and does not zoom by the wheel', await page.evaluate(() => { const e = new WheelEvent('wheel', { deltaY: 9, ctrlKey: true, bubbles: true, cancelable: true }); document.querySelector('.bn-stage').dispatchEvent(e); return e.defaultPrevented }), true)
   if (pictures) await page.screenshot({ path: path.join(pictures, 'whole.png') })
   wrong.length = 0
@@ -501,6 +537,11 @@ async function checkWhole(browser) {
   await go('old')
   await alert.waitFor()
   check('  or in a browser that cannot read the scripts', (await alert.innerText()).startsWith('This app could not be loaded. It needs Safari'), true)
+  // One that reads them, but has not all they use.
+  await page.addInitScript(() => { if (location.pathname === '/strict/') window.CSSStyleSheet = class { constructor() { throw new TypeError('Illegal constructor') } } })
+  await go('strict')
+  await alert.waitFor()
+  check('  or in one that lacks something', (await alert.innerText()).includes('This browser is too old. The app needs Safari 16.4'), true)
   await context.close()
 }
 
@@ -1071,6 +1112,94 @@ async function checkAsked(browser) {
   await page.context().close()
 }
 
+/** An app in a part of a page that is hidden, scaled or taken away. */
+async function checkEmbedded(browser) {
+  const page = await open(browser)
+  await page.evaluate(() => {
+    window.start = async (css, options = {}) => {
+      const { run } = await import('./js/native.js')
+      window.around = document.body.appendChild(document.createElement('div'))
+      around.style.cssText = `position:absolute;left:10px;top:20px;transform-origin:0 0;${css}`
+      const root = around.appendChild(document.createElement('div'))
+      root.style.cssText = 'width:640px;height:560px'
+      window.app = await run('app.wasm', root, { imports: window.app.options.imports, onError: (e) => failures.push(e.message), ...options })
+      ;(0, eval)(`(${helperText})()`)
+    }
+    window.sizes2 = () => [...app.views.byId.values()].filter((v) => v.kind === 1 || v.kind === 6).map((v) => `${v.el.offsetWidth}x${v.el.offsetHeight}`).join(' ')
+  })
+  const sizes = () => page.evaluate(() => sizes2())
+  const shown = async (on) => { await page.evaluate((on) => { around.style.display = on ? '' : 'none' }, on); await page.waitForTimeout(150) }
+  const own = await sizes()
+  await click(page, 'page/top/press')
+  const press = (await box(page, 'page/top/press')).w
+  await page.evaluate(() => app.close())
+  await page.evaluate(() => start('display:none'))
+  await shown(true)
+  check('an app that starts unseen has its sizes once it is shown', await sizes(), own)
+  await shown(false)
+  await page.evaluate(() => { app.post({ kind: 1, id: id('page/jump'), a: 1 }); app.post({ kind: 1, id: id('page/top/press'), a: 1 }) })
+  await page.waitForTimeout(100)
+  await shown(true)
+  check('  so has one that is hidden for a while', [await page.evaluate(() => [view('page/jump/t').el.offsetHeight, view('page/top/press').el.offsetWidth]), (await state(page)).cards], [[17, press], '1'])
+  await page.evaluate(() => { app.close(); around.remove() })
+
+  await page.evaluate(() => start('transform:scale(0)'))
+  await wait(page)
+  await page.evaluate(() => { around.style.transform = 'scale(0.5)' })
+  await page.waitForTimeout(150)
+  check('one that the page scales has the same sizes', await sizes(), own)
+  await click(page, 'page/top/press')
+  check('  and is pressed where it stands', (await state(page)).presses, '1')
+  const pad = await box(page, 'page/pad')
+  await page.mouse.click(pad.x + 15, pad.y + 5)
+  check('  in its own points', (await log(page)).filter((l) => l.startsWith('pad down')), ['pad down 30 10 1 0'])
+  const twice = await page.evaluate(async () => {
+    const { run } = await import('./js/native.js')
+    return run('app.wasm', app.root).catch((e) => e.message)
+  })
+  check('an element holds one app', twice, 'native: another app runs in this element. Close that one first')
+
+  check('an app can be taken away while it loads, and another put in its place at once', await page.evaluate(async () => {
+    const { run } = await import('./js/native.js')
+    const { root } = app
+    const { imports } = app.options
+    app.close()
+    const stop = new AbortController()
+    const first = run('app.wasm', root, { imports, signal: stop.signal }).catch((e) => e.name)
+    stop.abort()
+    const left = [root.childElementCount, root.className]
+    const again = new AbortController()
+    const second = await run('app.wasm', root, { imports, signal: again.signal })
+    const there = [await first, second.views.byId.size > 20]
+    again.abort()
+    return [left, there, second.closed, root.childElementCount, root.className]
+  }), [[0, ''], ['AbortError', true], true, 0, ''])
+  check('functions that the app calls and nobody gave are named', await page.evaluate(async () => {
+    const { run } = await import('./js/native.js')
+    const root = document.body.appendChild(document.createElement('div'))
+    return run('app.wasm', root, { imports: { own_half() {} } }).catch((e) => [e.message, root.querySelector('[role=alert]').innerText.includes(e.message)])
+  }), ['the app calls own_shout, which `imports` of run() does not have', true])
+  check('  and so is what is wrong with a module, or where it is', await page.evaluate(async () => {
+    const { run } = await import('./js/native.js')
+    const root = document.body.appendChild(document.createElement('div'))
+    const out = []
+    for (const source of [new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]), 'http://localhost:1/app.wasm']) out.push(await run(source, root).catch((e) => e.message))
+    return [out[0], out[1].startsWith('http://localhost:1/app.wasm: ') && out[1].length > 30]
+  }), ['the app exports no bn_start and no bn_step. Its package has to name what it exports under ffi.symbols', true])
+  check('a function of the page may close the app', await page.evaluate(async () => {
+    const { run } = await import('./js/native.js')
+    const root = document.body.appendChild(document.createElement('div'))
+    root.style.cssText = 'width:640px;height:560px'
+    const one = await run('app.wasm', root, { imports: { own_half: () => { one.close(); return 1 }, own_shout: () => 0 }, onError: (e) => failures.push(e.message) })
+    one.exports.check_core(one.handle)
+    one.tellEnv()
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'o', bubbles: true }))
+    return [one.closed, root.childElementCount]
+  }), [true, 0])
+  check('  nothing failed', await page.evaluate(() => failures), [])
+  await page.context().close()
+}
+
 /** Two apps on one page, the second in a shadow root. */
 async function checkTwo(browser) {
   const page = await open(browser)
@@ -1170,7 +1299,8 @@ async function checkPictures(browser) {
   })
   const sizes = () => page.evaluate(() => ['own', 'wide', 'dense', 'cover', 'tint', 'free'].map((k) => view(`page/${k}`).el).map((e) => `${e.offsetWidth}x${e.offsetHeight}`))
   check('an image has no size before it is there', (await sizes()).slice(0, 3), ['0x0', '80x0', '0x0'])
-  await page.waitForTimeout(400)
+  await page.waitForFunction(() => view('page/own').el.offsetWidth > 0, null, { timeout: 5000 }).catch(() => {})
+  await page.waitForTimeout(100)
   check('  then the page makes room for it', await sizes(), ['40x20', '80x40', '20x10', '30x30', '40x20', '60x40'])
   check('  and what is below stands below it', await page.evaluate(() => differences().out), [])
   const colors = async () => {
@@ -1186,7 +1316,10 @@ async function checkPictures(browser) {
       return { own: at('own', 5, 5), cover: at('cover', 15, 2), tint: at('tint', 20, 10), free: [at('free', 30, 20), at('free', 18, 20), at('free', 30, 13)], canvas: [at('canvas', 25, 10), at('canvas', 70, 10), at('canvas', 10, 45)] }
     }, shot)
   }
-  check('  in their colors', await colors(), { own: '0000ff', cover: '0000ff', tint: '00ff00', free: ['0000ff', 'ffffff', 'ffffff'], canvas: ['ff0000', '0000ff', '000000'] })
+  // Firefox loads what it masks with once more, and shows it when it is there.
+  let seen = await colors()
+  for (let i = 0; i < 20 && seen.tint !== '00ff00'; i++) { await page.waitForTimeout(100); seen = await colors() }
+  check('  in their colors', seen, { own: '0000ff', cover: '0000ff', tint: '00ff00', free: ['0000ff', 'ffffff', 'ffffff'], canvas: ['ff0000', '0000ff', '000000'] })
   await page.emulateMedia({ colorScheme: 'dark' })
   await wait(page)
   check('  text without a color follows the theme', (await colors()).canvas[2], name === 'firefox' ? 'fbfbfe' : 'ffffff')
@@ -1201,6 +1334,7 @@ async function checkPictures(browser) {
   await page.keyboard.press('f')
   const [failure] = await page.evaluate(() => failures)
   check('an app that fails says where and stops', [/the app stopped: bounds_check in/.test(failure), await page.evaluate(() => app.closed)], [true, true])
+  check('  what is left of it can be taken away', await page.evaluate(() => { const { root } = app; const was = root.childElementCount > 0; app.close(); return [was, root.childElementCount, root.className] }), [true, 0, ''])
   await page.context().close()
 }
 
@@ -1252,6 +1386,22 @@ async function checkHtml(browser) {
   const far = still.filter((p, i) => p.at.some((x, k) => Math.abs(x - live[i].at[k]) > 2)).map((p) => `${p.text} at ${p.at}, not ${live.find((l) => l.text === p.text).at}`)
   check('  in the same places', far, [])
   if (pictures) await page.screenshot({ path: path.join(pictures, 'html.png') })
+  await page.context().close()
+}
+
+/** Escape that the app has no use for ends typing in a field. */
+async function checkEscape(browser) {
+  const page = await open(browser)
+  const found = await page.evaluate(() => {
+    for (let i = 1; i < 60; i++) {
+      app.exports.check_show(app.handle, BigInt(i))
+      app.tellEnv()
+      const v = [...app.views.byId.values()].find((v) => v.field)
+      if (v) { v.field.focus(); return app.views.focused() === v.field }
+    }
+  })
+  await page.keyboard.press('Escape')
+  check('Escape that nobody wants leaves a field', [found, await page.evaluate(() => app.views.focused() === document.body)], [true, true])
   await page.context().close()
 }
 
@@ -1311,7 +1461,7 @@ async function main() {
   await new Promise((done) => server.listen(0, done))
   const browser = await engine.launch(isChromium ? { ignoreDefaultArgs: ['--hide-scrollbars'] } : {})
   console.log(`${name} ${browser.version()}`)
-  const parts = { typing: checkTyping, tabs: checkTabs, keys: checkKeys, selection: checkSelection, parts: checkParts, mirror: checkMirror, around: checkAround, own: checkOwn, whole: checkWhole, trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, dialog: checkDialog, page: checkPage, harm: checkHarm, many: checkMany, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, asked: checkAsked, two: checkTwo, end: checkEnd }
+  const parts = { typing: checkTyping, tabs: checkTabs, keys: checkKeys, selection: checkSelection, parts: checkParts, mirror: checkMirror, around: checkAround, own: checkOwn, whole: checkWhole, trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, dialog: checkDialog, page: checkPage, harm: checkHarm, many: checkMany, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, embedded: checkEmbedded, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, escape: checkEscape, asked: checkAsked, two: checkTwo, end: checkEnd }
   for (const [name, part] of Object.entries(parts)) if (!process.env.ONLY || process.env.ONLY.split(',').includes(name)) await part(browser)
   await browser.close()
   server.close()

@@ -1,3 +1,4 @@
+// Ported from nsh crates/nsh-platform-web/web/nsh.js (Apache-2.0, Copyright 2026 Longbridge), changed.
 // The elements behind the nodes, and the changes an update brings.
 
 import { Kind, Wants, Ev, Reader, WIRE_VERSION, readLook, readText, readImage, readField, readControl, readAccess, indexOfByte } from './wire.js'
@@ -23,7 +24,7 @@ const NAMED = new Set([1, 2, 3, 4, 5, 10, 11, 15, 16, 19, 20, 21, 22, 27, 32, 33
 
 /** One node on screen. */
 class View {
-  constructor(id, parent, kind, layer, tag) {
+  constructor(id, parent, kind, layer, tag, scale) {
     this.id = id
     this.parent = parent
     this.kind = kind
@@ -51,7 +52,7 @@ class View {
       this.holder = div('bn-holder')
       this.scroller.append(this.holder)
       this.el.append(this.scroller)
-      this.bars = new Bars(this.scroller)
+      this.bars = new Bars(this.scroller, scale)
       this.sent = [0, 0]
     }
   }
@@ -72,7 +73,7 @@ export class Views {
     this.byId = new Map()
     this.canvases = new Set()
     this.drawn = 0
-    /** Views that others name in ARIA, which takes an `id` on their elements. */
+    /** Views that others name in ARIA, which takes an `id` on their elements. One that goes may come back, as the rows of long lists do. */
     this.named = new Set()
     /** An overlay came, went, or keeps the rest of the page out now. */
     this.layered = false
@@ -184,7 +185,7 @@ export class Views {
     const role = r.u8()
     const parent = parentId ? this.find(parentId) : null
     if ((parentId && !parent) || this.byId.has(id)) return
-    const v = new View(id, parent, kind, layer, this.tagFor(kind, role, parent))
+    const v = new View(id, parent, kind, layer, this.tagFor(kind, role, parent), () => this.host.scale())
     v.role = role
     if (this.named.has(id)) v.el.id = this.elementId(id)
     if (!parent) this.layered = true
@@ -240,7 +241,6 @@ export class Views {
   forget(v) {
     for (const c of v.children) this.forget(c)
     this.byId.delete(v.id)
-    this.named.delete(v.id)
     this.canvases.delete(v)
     v.bars?.close()
     this.host.input.forget(v)

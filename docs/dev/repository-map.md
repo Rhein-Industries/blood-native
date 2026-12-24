@@ -8,6 +8,7 @@
 | `console/` | Runs an app in a terminal |
 | `web/` | Runs an app in a web page. The host in JavaScript is in `web/js/`, `web/html/` writes an app as HTML, and `web/site/` has its address and what search engines see. |
 | `mobile/` | Runs an app where the system owns the loop. The host for iOS is in `mobile/ios/`. |
+| `web/` | Runs an app in a browser, as a page of HTML elements |
 | `system/` | What an app asks of the desktop around its window: dialogs, notifications, a tray icon |
 | `work/` | Jobs on other threads, files, programs, values that load |
 | `packages/` | Models and other packages without platform code, listed below |

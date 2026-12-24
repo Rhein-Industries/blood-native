@@ -43,11 +43,11 @@ priv fn start_timers<Msg>(mut later: Vec<Later<Msg>>, stopped: Vec<u64>, move mo
 /// the order they were sent. One with a key that others come before stays in for the next call, which is to
 /// follow at once: what the app does with those may stop it.
 pub fn due<Msg: Storable>(mut later: Vec<Later<Msg>>, now: f64) -> Vec<Msg> {
-    if !later.any({ l => l.gone == 0 && l.at <= now }) { return [] }
+    if !later.any({ l => l.is_timed() && l.at <= now }) { return [] }
     let ripe: Vec<Later<Msg>> = []
     let rest: Vec<Later<Msg>> = []
     let all = std.mem.replace(mut later, [])
-    for l in move all { if l.gone == 0 && l.at <= now { ripe.push(move l) } else { rest.push(move l) } }
+    for l in move all { if l.is_timed() && l.at <= now { ripe.push(move l) } else { rest.push(move l) } }
     later = move rest
     ripe.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
     let out: Vec<Msg> = []
@@ -62,13 +62,16 @@ pub fn due<Msg: Storable>(mut later: Vec<Later<Msg>>, now: f64) -> Vec<Msg> {
 }
 
 // ---- what `draw` keeps an eye on ----
+//
+// A pass that takes an event to its node goes over an app that may be another one before the picture is drawn.
+// So only the passes for the picture count here.
 
 /// Something that is remembered from one draw to the next for as long as it is declared.
 @derive(Copy) priv struct Watch { id: u64, fresh: bool }
 
-/// The place where `name` is kept for the container being filled, and whether the draw before did
-/// without it: then what is there is old. The second one of a name in the same draw has a place of its own, as
-/// nodes with the same key have.
+/// The place where `name` is kept for the container being filled, and whether what is on screen did without it:
+/// then what is there is old. Some passes in between may leave it out, as before a size is known. The second one
+/// of a name in the same draw has a place of its own, as nodes with the same key have.
 priv fn View.watch<Msg>(mut v: View<Msg>, name: str) -> Watch {
     let id = v.beside(v.here(), name)
     let n: u64 = 1
@@ -76,7 +79,7 @@ priv fn View.watch<Msg>(mut v: View<Msg>, name: str) -> Watch {
         n += 1
         id = v.beside(v.here(), "$name\u{1f}$n")
     }
-    let fresh = match v.mem.watched.lookup(id) { .Some(at) => at + 1 != v.mem.draws, .None => true }
+    let fresh = match v.mem.watched.lookup(id) { .Some(at) => at < v.mem.shown, .None => true }
     v.mem.watched.insert(id, v.mem.draws)
     Watch { id, fresh }
 }
@@ -85,6 +88,7 @@ priv fn View.watch<Msg>(mut v: View<Msg>, name: str) -> Watch {
 /// first time after `ms`. It keeps its beat: a message that comes late does not put off the others, and
 /// those missed while the computer slept are left out.
 pub fn View.every<Msg>(mut v: View<Msg>, key: str, ms: f64, move msg: Msg) {
+    if !v.is_picture { return }
     let w = v.watch("every $key")
     let step = if ms > 1.0 { ms } else { 1.0 }
     let now = v.mem.env.now
@@ -108,6 +112,7 @@ pub fn View.every<Msg>(mut v: View<Msg>, key: str, ms: f64, move msg: Msg) {
 /// What `on` changes because of it is seen in the same update, so two of them that change each other's
 /// value are stopped after a few rounds and go on with the next frame.
 pub fn View.on_change<T: std.Hash, Msg>(mut v: View<Msg>, key: str, value: T, move msg: Msg) {
+    if !v.is_picture { return }
     let w = v.watch("change $key")
     let h = std.Hash.hash(value)
     let kept: Local = .Numbers([(h >> 32).to_f64(), (h & 0xffffffff).to_f64()])
@@ -128,6 +133,7 @@ pub fn View.on_env_change<Msg>(mut v: View<Msg>, send: (Env) -> Msg) {
 /// It is sent again when the container was gone in between. Several in the same container are told apart by
 /// their order, or by `key` where some of them come and go.
 pub fn View.on_appear<Msg>(mut v: View<Msg>, move msg: Msg, key: str = "") {
+    if !v.is_picture { return }
     let draw = v.mem.draws.to_f64()
     let id = v.beside(v.here(), "appear $key")
     let n: u64 = 1
@@ -147,20 +153,37 @@ pub fn View.on_gone<Msg>(mut v: View<Msg>, move msg: Msg) {
     v.gone.push(Later<Msg> { at: v.mem.env.now, msg: move msg, gone: id })
 }
 
-/// Puts what the nodes in `index` leave behind in the place of what those of the draw before did, and adds
-/// the messages of the ones that are gone to `sent`.
-priv fn part_from<Msg: Storable>(mut later: Vec<Later<Msg>>, move fresh: Vec<Later<Msg>>, index: Map<u64, u64>, mut sent: Vec<Msg>) {
-    if later.any({ l => l.gone != 0 }) {
-        let all = std.mem.take(mut later)
-        for l in move all {
-            if l.gone != 0 && index.contains(l.gone) { continue }
-            if l.gone == 0 { later.push(move l); continue }
-            let Later { msg, .. } = move l
-            sent.push(move msg)
-        }
-    }
+/// Puts what the nodes in `index`, which a pass declared, leave behind in the place of what they said before.
+/// Those that are not among them may come back in the next pass: see `part_ways`.
+priv fn note_gone<Msg: Storable>(mut later: Vec<Later<Msg>>, move fresh: Vec<Later<Msg>>, index: Map<u64, u64>) {
+    later.retain { l => l.gone == 0 || !index.contains(l.gone) }
     later.append_move(move fresh)
 }
+
+/// The tree with this `index` is what is shown: what nodes that are not in it left behind is due at `now`.
+priv fn part_ways<Msg: Storable>(mut later: Vec<Later<Msg>>, index: Map<u64, u64>, now: f64) {
+    for l in mut later { if l.gone != 0 && l.gone != PARTED && !index.contains(l.gone) { l.gone = PARTED; l.at = now } }
+}
+
+/// Stands in `Later.gone` for a node that is gone.
+priv const PARTED: u64 = NONE
+
+/// Takes out what nodes that are gone left behind. It is heard before anything else, as whatever comes next may
+/// bring one of them back.
+priv fn partings<Msg: Storable>(mut later: Vec<Later<Msg>>) -> Vec<Msg> {
+    if !later.any({ l => l.gone == PARTED }) { return [] }
+    let out: Vec<Msg> = []
+    let all = std.mem.take(mut later)
+    for l in move all {
+        if l.gone != PARTED { later.push(move l); continue }
+        let Later { msg, .. } = move l
+        out.push(move msg)
+    }
+    move out
+}
+
+/// Whether the message waits for a time, not for the end of a node.
+fn Later.is_timed<Msg>(l: Later<Msg>) -> bool { l.gone == 0 || l.gone == PARTED }
 
 /// Sends `msg` when the transition of the node called `key`, declared before in this container, is over.
 /// A change that needs no transition, because the user wants less motion, is over at once. One that is

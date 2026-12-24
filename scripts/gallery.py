@@ -53,11 +53,12 @@ pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {{
     }}
 }}
 
-pub fn main() -> u8 needs {{ std.sys.Env }} {{
+pub fn main() -> u8 {{
     let s = State {{}}
-    let name = std.os.args().get(0) ?? ""
+    let name = provide {{ std.sys.Host }} {{ std.os.args().get(0) ?? "" }}
     if !name.is_empty() {{ s.page = move name }}
-    provide {{ desktop.Host }} {{ desktop.run<State, Msg>("Gallery", 960.0, 680.0, move s, draw, on) }}
+    let app = system.App {{ id: "org.blood.Gallery", name: "Gallery", height: 680.0, single: false, keeps_window: false }}
+    provide {{ desktop.Host, desktop.Bell, system.Backend, std.sys.Host }} {{ system.run<State, Msg>(app, move s, draw, on) }}
 }}
 ''')
 print(len(pages), "pages")

@@ -114,8 +114,8 @@ pub enum Dropped {
 pub struct DropEvent {
     pub phase: DropPhase = .Drop
     pub what: Dropped
-    /// The pointer in the target, from its upper left corner. The middle of it for what was moved with
-    /// keys or comes from another program.
+    /// The pointer in the target, from its upper left corner. The middle of it for what is moved with
+    /// keys, and until something from another program is let go.
     pub at: layout.Point = layout.Point {}
     /// How large the target is: `at.y > size.h / 2.0` is its lower half.
     pub size: layout.Size = layout.Size {}
@@ -189,11 +189,11 @@ pub fn drop_target<Msg>(
             let at = if inside { drop_point(d, bounds) } else { middle }
             v.send(send(DropEvent { phase, what: if inside { .Item(d.item.clone()) } else { .Unknown }, at, size }))
         }
-        .Some(.Drop(what)) => if enabled {
+        .Some(.Drop { what, at }) => if enabled {
             match move what {
-                .Item { kind, value, at } => v.send(send(DropEvent { what: .Item(dnd.Item { kind: move kind, value: move value, label: d.item.label.clone() }), at, size }))
-                .Files(paths) => if files { v.send(send(DropEvent { what: .Files(move paths), at: middle, size })) }
-                .Text(t) => if text { v.send(send(DropEvent { what: .Text(move t), at: middle, size })) }
+                .Item { kind, value } => v.send(send(DropEvent { what: .Item(dnd.Item { kind: move kind, value: move value, label: d.item.label.clone() }), at, size }))
+                .Files(paths) => if files { v.send(send(DropEvent { what: .Files(move paths), at, size })) }
+                .Text(t) => if text { v.send(send(DropEvent { what: .Text(move t), at, size })) }
             }
         }
         _ => ()
@@ -260,7 +260,7 @@ priv fn drag_source<Msg>(mut v: native.View<Msg>, source: u64, handle: u64, move
             let bounds = v.bounds_now(source) ?? layout.Rect {}
             // A handle is for nothing else, so a finger need not rest on it.
             d = dnd.Drag.press(move item, source, handle, at, bounds, now, env.touch && handle == source)
-            d.origin = window_point(v, handle, layout.Point {})
+            d.stands_at(window_point(v, handle, layout.Point {}))
             d.path = [h.id for h in v.hits_at(at)]
             d.from = d.path.clone()
             if d.ready_at() > now { v.wake(d.ready_at()) }
@@ -287,17 +287,13 @@ priv fn drag_source<Msg>(mut v: native.View<Msg>, source: u64, handle: u64, move
         return false
     }
     d.sweep()
+    if !d.by_keys { d.stands_at(window_point(v, handle, layout.Point {})) }
     if !enabled { return drag_end(mut v, move d, false) }
     d.item = move item
 
     match input {
         .Some(.Pointer(p)) => {
-            // A platform that has not drawn again since something scrolled still counts from where the
-            // handle was. Then the pointer rests, though its place in the handle changed.
-            let origin = window_point(v, handle, layout.Point {})
-            let rests = (d.origin.x + p.at.x - d.pointer.x).abs() < 0.1 && (d.origin.y + p.at.y - d.pointer.y).abs() < 0.1
-            let at = if rests { d.pointer } else { layout.Point { x: origin.x + p.at.x, y: origin.y + p.at.y } }
-            d.origin = origin
+            let at = d.locate(p.at)
             match p.phase {
                 .Move => match d.move_to(at, now) {
                     .GivenUp => return false
@@ -392,12 +388,13 @@ priv fn drag_end<Msg>(mut v: native.View<Msg>, move d: dnd.Drag, wanted: bool) -
     v.release_keys()
     if d.stage == .Held { return false }
     if takes {
-        v.pass(d.over, .Drop(.Item { kind: d.item.kind.clone(), value: d.item.value.clone(), at: drop_point(d, v.bounds_now(d.over) ?? layout.Rect {}) }))
+        v.pass(d.over, .Drop { what: .Item { kind: d.item.kind.clone(), value: d.item.value.clone() }, at: drop_point(d, v.bounds_now(d.over) ?? layout.Rect {}) })
     } else if d.over != 0 {
         v.pass(d.over, .DragOver(false))
     }
     d.land(takes, now)
-    if v.env().reduced_motion { d.skip_landing() }
+    // With keys it takes its time, for what a screen reader has to hear.
+    if v.env().reduced_motion && !d.by_keys { d.skip_landing() }
     v.animate()
     keep_drag(mut v, move d)
     false
@@ -518,7 +515,8 @@ priv fn open_preview<Msg>(mut v: native.View<Msg>, home: u64, move own: style.St
 /// How what makes room and what is let go moves. It is done a little before `dnd.LANDING` is over.
 priv fn gliding() -> style.Transition { style.Transition { ms: dnd.LANDING - 40.0, easing: style.Easing { x1: 0.2, y1: 0.0, x2: 0.0, y2: 1.0 }, props: style.TRANSITION_FRAME } }
 
-/// Tells a screen reader where the thing is that is moved with keys.
+/// Tells a screen reader where the thing is that is moved with keys. It reads what changes in a status,
+/// and not what was in it when it came, so a new one is empty until the next frame.
 priv fn drag_says<Msg>(mut v: native.View<Msg>, words: DragWords) {
     let d = take_drag(mut v)
     let target = match d.target(d.over) { .Some(t) => t.label.clone(), .None => "" }
@@ -528,6 +526,9 @@ priv fn drag_says<Msg>(mut v: native.View<Msg>, words: DragWords) {
     let slot = match d.place { .Some(p) => p.slot + 1, .None => 1 }
     let count = if d.target(d.over) is .Some(t) && t.lane is .Some(l) { l.slots } else { 1 }
     let says = template.replace("{item}", d.item.label).replace("{target}", target).replace("{place}", "$slot").replace("{count}", "$count")
+    let me = v.next_id("says")
+    if d.voice != me { d.voice = me; d.voiced = v.env().now; v.animate() }
+    if v.env().now <= d.voiced { says = "" }
     keep_drag(mut v, move d)
     let hidden = style.new().absolute().left(0.0).top(0.0).size(1.0, 1.0).opacity(0.0).truncate()
     let _ = v.add("says", .Text, move hidden, .Text(native.Text { spans: [native.Span { text: says.clone() }], lines: 1, wrap: false }), 0, native.Access { role: .Status, label: move says })

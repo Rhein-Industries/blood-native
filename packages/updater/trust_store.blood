@@ -1,0 +1,127 @@
+// Ported from nsh crates/nsh-package/src/trust.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// The store's file in its directory.
+priv const TRUST_FILE: str = "trust.json"
+
+@derive(std.Json)
+priv struct TrustState {
+    /// The newest list, still signed.
+    @std.Json(omit_empty: true)
+    revocations: Option<Revocations>
+    /// The highest build accepted of each app.
+    builds: std.Map<str, u64> = std.Map.new()
+}
+
+/// The roots an app trusts, what they revoked and the builds the app took. It checks seals.
+pub struct TrustStore {
+    priv roots: Vec<PublicKey>
+    priv state: TrustState
+    /// Where the state is kept, if anywhere.
+    priv dir: Option<str>
+}
+
+/// A release whose seal is good, from [[TrustStore.verify]].
+@derive(Eq, Show)
+pub struct Verified {
+    pub release: Release
+    /// The id of the release key that signed it.
+    pub key: str
+}
+
+/// A store in memory that trusts `roots`.
+pub fn TrustStore.new(roots: Vec<PublicKey>) -> TrustStore {
+    TrustStore { roots: roots.clone(), state: TrustState { revocations: .None }, dir: .None }
+}
+
+/// A store that keeps its revocations and accepted builds in the directory `dir`, so that both
+/// survive a restart. A file that can't be read fails: without it the store would forget what was
+/// revoked.
+pub fn TrustStore.open(dir: str, roots: Vec<PublicKey>) -> TrustStore needs { std.sys.Fs } fails { TrustError } {
+    let store = TrustStore.new(roots)
+    store.dir = .Some(dir.clone())
+    let bytes = std.sys.Fs.read("$dir/$TRUST_FILE") catch {
+        std.sys.IoError { kind: .NotFound, .. } => return store,
+        bad => fail TrustError.State { why: "$bad" },
+    }
+    store.state = std.json.decode_bytes<TrustState>(bytes) catch { bad => fail TrustError.State { why: bad.format() } }
+    store
+}
+
+/// Takes a list signed by a trusted root if it's newer than the one there is, and returns its
+/// sequence number.
+pub fn TrustStore.update_revocations(mut store: TrustStore, list: Revocations) -> u64 needs { std.sys.Fs } fails { TrustError } {
+    let offered = read_revocations(open_body(list.signed, REVOCATIONS_CONTEXT, store.roots)?)?
+    if store.state.revocations is .Some(_) { check_newer(store, offered.sequence)? }
+    store.state.revocations = .Some(list.clone())
+    save(store)?
+    offered.sequence
+}
+
+/// Fails unless list number `got` is newer than the one there is. One of a root that isn't trusted
+/// any more doesn't stand in the way.
+priv fn check_newer(store: TrustStore, got: u64) fails { TrustError } {
+    let kept = revocations(store) catch { TrustError.State { .. } => return, _ => ? }
+    if got <= kept.sequence { fail TrustError.StaleRevocations { got, have: kept.sequence } }
+}
+
+/// What is revoked now. A list that no trusted root signed fails: the app changed its roots, or
+/// somebody changed the file. nsh goes on as if nothing were revoked; here nothing verifies until
+/// [[TrustStore.update_revocations]] has a list of a trusted root.
+priv fn revocations(store: TrustStore) -> RevocationsBody fails { TrustError } {
+    let .Some(list) = store.state.revocations else {
+        return RevocationsBody { format: 1, sequence: 0, issued_at: 0, keys: [], packages: [] }
+    }
+    let body = open_body(list.signed, REVOCATIONS_CONTEXT, store.roots) catch { bad => fail TrustError.State { why: "the kept revocation list: $bad" } }
+    read_revocations(body)?
+}
+
+/// Checks that `seal` vouches for the archive with the hash `sha256` as a release of `app`: a
+/// trusted root certified its key for the app and the signing time, nothing of it is revoked, and
+/// the build isn't older than what was accepted.
+///
+/// The time is the one the signer gives, as in nsh: a stolen key is stopped by revoking it, not by
+/// waiting for its certificate to end.
+pub fn TrustStore.verify(store: TrustStore, seal: Seal, app: str, sha256: str) -> Verified fails { TrustError } {
+    let revoked = revocations(store)?
+    let certified = read_certificate(open_body(seal.certificate.signed, CERTIFICATE_CONTEXT, store.roots)?)?
+    let key = PublicKey.from_base64(certified.key) catch { bad => fail TrustError.Format { why: "$bad" } }
+    if revoked.keys.contains(key.id()) { fail TrustError.Revoked { what: "release key ${key.id()}" } }
+    let body = open_body(seal.release, RELEASE_CONTEXT, [key])?
+    let release = std.json.decode_bytes<Release>(body) catch { bad => fail TrustError.Format { why: "release: ${bad.format()}" } }
+    check_release(release)?
+    check_covers(certified, release.app, release.signed_at)?
+    if release.app != app { fail TrustError.Mismatch { why: "the app ${std.text.fmt_quoted(release.app)}" } }
+    let hash = std.text.ascii_lower_str(release.sha256).clone()
+    if hash != std.text.ascii_lower_str(sha256) { fail TrustError.Mismatch { why: "the archive with SHA-256 $hash" } }
+    if revoked.packages.contains(hash) { fail TrustError.Revoked { what: "the archive with SHA-256 $hash" } }
+    let accepted = store.accepted_build(app) ?? 0
+    if release.build < accepted { fail TrustError.Rollback { app: app.clone(), build: release.build, accepted } }
+    Verified { release, key: key.id() }
+}
+
+/// Records that `verified` was installed and works: older builds of its app are refused from now
+/// on. Until then the app can go back to the build it had. It fails if the release was revoked
+/// since it was verified. An older build than the one accepted changes nothing.
+pub fn TrustStore.accept(mut store: TrustStore, verified: Verified) needs { std.sys.Fs } fails { TrustError } {
+    let revoked = revocations(store)?
+    if revoked.keys.contains(verified.key) { fail TrustError.Revoked { what: "release key ${verified.key}" } }
+    let hash = std.text.ascii_lower_str(verified.release.sha256).clone()
+    if revoked.packages.contains(hash) { fail TrustError.Revoked { what: "the archive with SHA-256 $hash" } }
+    let build = verified.release.build
+    if store.state.builds.contains(verified.release.app) && build <= (store.accepted_build(verified.release.app) ?? 0) { return }
+    store.state.builds.insert(verified.release.app.clone(), build)
+    save(store)?
+}
+
+/// The highest build of `app` accepted so far.
+pub fn TrustStore.accepted_build(store: TrustStore, app: str) -> Option<u64> { store.state.builds.get_cloned(app) }
+
+/// Written as a whole or not at all.
+priv fn save(store: TrustStore) needs { std.sys.Fs } fails { TrustError } {
+    let .Some(dir) = store.dir else { return }
+    let bytes: Vec<u8> = []
+    bytes.push_str(std.json.encode_pretty(store.state))
+    std.sys.Fs.make_dir_all(dir) catch { bad => fail TrustError.State { why: "$bad" } }
+    std.sys.Fs.write("$dir/$TRUST_FILE", bytes) catch { bad => fail TrustError.State { why: "$bad" } }
+}

@@ -1,0 +1,477 @@
+// Ported from nsh crates/nsh-cli/src/package.rs, nsh-core/src/{file_type,url_scheme}.rs (Apache-2.0, Copyright 2026
+// Longbridge), changed.
+/// Reading `app.toml`.
+///
+/// ```toml
+/// name = "Orders"
+/// id = "com.acme.orders"
+/// version = "1.4.0"
+/// build = 7
+/// icon = "assets/icon.png"        # or a table: icon.macos, icon.windows, icon.linux
+/// assets = ["sounds"]
+/// schemes = ["orders"]
+/// locales = ["en", "de"]
+/// names.de = "Bestellungen"
+///
+/// [[file_types]]
+/// name = "Order"
+/// extensions = ["order"]
+/// role = "editor"
+///
+/// [listing]
+/// summary = "Every order in one place"
+///
+/// [macos.info]
+/// LSApplicationCategoryType = "public.app-category.business"
+/// ```
+namespace bundler
+
+/// An app and what its file had that could not be used, one sentence each.
+pub struct AppFile { pub app: App, pub warnings: Vec<str> }
+
+/// The app an `app.toml` describes. Unknown keys and values of the wrong form are left out with a warning,
+/// so a file written for a newer version still builds; text that is no TOML and what would make a broken
+/// package are refused.
+pub fn read_app(text: str) -> AppFile fails { Problem } {
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail Problem { message: "app.toml, line $line, column $col: $msg" },
+    }
+    let app = App { name: "", id: "" }
+    let w: Vec<str> = []
+    if doc is .Table { entries } {
+        for e in entries { read_key(mut app, mut w, e.key, e.value) }
+    }
+    if app.name.is_empty() { app.name = "App" }
+    check_macos(app)?
+    AppFile { app: move app, warnings: move w }
+}
+
+priv fn read_key(mut app: App, mut w: Vec<str>, key: str, v: toml.Value) {
+    match key {
+        "name" => {
+            let t = text(mut w, key, v)
+            if is_file_name(t) { app.name = t } else { w.push("name: \"$t\" cannot name a file") }
+        },
+        "id" => {
+            let t = text(mut w, key, v)
+            if is_file_name(t) { app.id = t } else { w.push("id: \"$t\" cannot name a file") }
+        },
+        "names" => app.names = read_names(mut w, v),
+        "version" => {
+            let t = text(mut w, key, v)
+            if !t.is_empty() { app.version = t }
+        },
+        "build" => {
+            if v is .Int { v: n } {
+                if n >= 0 && n <= 4294967295 {
+                    app.build = n.to_u32()
+                    return
+                }
+            }
+            w.push("build: ${show(v)} is not a whole number")
+        },
+        "icon" => app.icon = icon_paths(mut w, v),
+        "assets" => app.assets = read_assets(mut w, key, v),
+        "schemes" => app.schemes = read_schemes(mut w, v),
+        "file_types" => app.file_types = read_file_types(mut w, v),
+        "locales" => {
+            for l in words(mut w, key, v) {
+                if is_language(l) { app.locales.push(l.clone()) } else { w.push("locales: \"$l\" is no language code, such as \"en\" or \"zh-Hans\"") }
+            }
+        },
+        "handoff" => app.handoff = flag(mut w, key, v),
+        "notifications" => app.notifications = flag(mut w, key, v),
+        "single_instance" => app.single_instance = flag(mut w, key, v),
+        "appearance" => {
+            let t = text(mut w, key, v)
+            app.appearance = match t {
+                "light" => .Light,
+                "dark" => .Dark,
+                "system" => .System,
+                _ => {
+                    w.push("appearance: \"$t\" is not `light`, `dark` or `system`")
+                    .System
+                },
+            }
+        },
+        "data_dir" => app.data_dir = read_dir(mut w, key, v),
+        "log_dir" => app.log_dir = read_dir(mut w, key, v),
+        "web_media" => {
+            for m in words(mut w, key, v) {
+                if m == "microphone" {
+                    app.web_microphone = true
+                } else if m == "camera" {
+                    app.web_camera = true
+                } else {
+                    w.push("web_media: \"$m\" is not `microphone` or `camera`")
+                }
+            }
+        },
+        "listing" => read_listing(mut app.listing, mut w, v),
+        "macos" => read_macos(mut app.macos, mut w, v),
+        "linux" => read_linux(mut app.linux, mut w, v),
+        "windows" => read_windows(mut app.windows, mut w, v),
+        _ => w.push("unknown key `$key`"),
+    }
+}
+
+/// The members of a table; none, with a warning, for anything else.
+priv fn members(mut w: Vec<str>, path: str, v: toml.Value) -> Vec<toml.Entry> {
+    if v is .Table { entries } { return entries.clone() }
+    w.push("$path: ${show(v)} is not a table")
+    []
+}
+
+priv fn read_listing(mut l: Listing, mut w: Vec<str>, v: toml.Value) {
+    for e in members(mut w, "listing", v) {
+        let at = "listing.${e.key}"
+        match e.key {
+            "summary" => l.summary = text(mut w, at, e.value),
+            "description" => l.description = text(mut w, at, e.value),
+            "homepage" => l.homepage = text(mut w, at, e.value),
+            "license" => l.license = text(mut w, at, e.value),
+            "developer" => l.developer = text(mut w, at, e.value),
+            "maintainer" => l.maintainer = text(mut w, at, e.value),
+            "categories" => l.categories = words(mut w, at, e.value),
+            "keywords" => l.keywords = words(mut w, at, e.value),
+            "screenshots" => l.screenshots = words(mut w, at, e.value),
+            _ => w.push("unknown key `$at`"),
+        }
+    }
+}
+
+priv fn read_macos(mut m: Macos, mut w: Vec<str>, v: toml.Value) {
+    for e in members(mut w, "macos", v) {
+        let at = "macos.${e.key}"
+        match e.key {
+            "assets" => m.assets = read_assets(mut w, at, e.value),
+            "info" => m.info = read_dict(mut w, at, e.value),
+            "entitlements" => m.entitlements = read_dict(mut w, at, e.value),
+            "menu_bar_only" => m.menu_bar_only = flag(mut w, at, e.value),
+            "info_texts" => {
+                for lang in members(mut w, at, e.value) {
+                    let inside = "$at.${lang.key}"
+                    let texts: Vec<LocaleText> = []
+                    for t in members(mut w, inside, lang.value) {
+                        if t.value is .Str { v: s } {
+                            texts.push(LocaleText { locale: t.key.clone(), text: s.clone() })
+                        } else {
+                            w.push("$inside.${t.key}: ${show(t.value)} is not text")
+                        }
+                    }
+                    m.info_texts.push(InfoTexts { language: lang.key.clone(), texts: move texts })
+                }
+            },
+            _ => w.push("unknown key `$at`"),
+        }
+    }
+}
+
+priv fn read_linux(mut l: Linux, mut w: Vec<str>, v: toml.Value) {
+    for e in members(mut w, "linux", v) {
+        let at = "linux.${e.key}"
+        match e.key {
+            "assets" => l.assets = read_assets(mut w, at, e.value),
+            "deb_depends" => l.deb_depends = words(mut w, at, e.value),
+            "rpm_requires" => l.rpm_requires = words(mut w, at, e.value),
+            "flatpak_runtime" => {
+                let t = text(mut w, at, e.value)
+                if !t.is_empty() { l.flatpak_runtime = t }
+            },
+            "flatpak_args" => l.flatpak_args = words(mut w, at, e.value),
+            _ => w.push("unknown key `$at`"),
+        }
+    }
+}
+
+priv fn read_windows(mut x: Windows, mut w: Vec<str>, v: toml.Value) {
+    for e in members(mut w, "windows", v) {
+        let at = "windows.${e.key}"
+        match e.key {
+            "assets" => x.assets = read_assets(mut w, at, e.value),
+            "identity_name" => x.identity_name = text(mut w, at, e.value),
+            "publisher" => x.publisher = text(mut w, at, e.value),
+            "publisher_name" => x.publisher_name = text(mut w, at, e.value),
+            "remove_on_uninstall" => {
+                for p in words(mut w, at, e.value) {
+                    if is_data_path(p) {
+                        x.remove_on_uninstall.push(p.clone())
+                    } else {
+                        w.push("$at: left out \"$p\", which is not a path of names inside the app's data folder")
+                    }
+                }
+            },
+            _ => w.push("unknown key `$at`"),
+        }
+    }
+}
+
+/// Whether an uninstall may remove `path` in the app's data folder: names only, none that Windows reads as
+/// another place.
+priv fn is_data_path(path: str) -> bool {
+    path.replace("\\", "/").split("/").all { n =>
+        !n.is_empty() && !n.ends_with(".") && !n.ends_with(" ")
+            && !n.contains(":") && !n.contains("*") && !n.contains("?") && !has_control(n)
+    }
+}
+
+/// The value as a message shows it.
+priv fn show(value: toml.Value) -> str {
+    match value {
+        .Str { v } => "\"$v\"",
+        .Int { v } => "$v",
+        .Float { v } => "$v",
+        .Bool { v } => "$v",
+        .DateTime { raw, .. } => raw.clone(),
+        .Array { .. } => "a list",
+        .Table { .. } => "a table",
+    }
+}
+
+priv fn text(mut w: Vec<str>, path: str, v: toml.Value) -> str {
+    if v is .Str { v: s } { return s.clone() }
+    w.push("$path: ${show(v)} is not text")
+    ""
+}
+
+priv fn flag(mut w: Vec<str>, path: str, v: toml.Value) -> bool {
+    if v is .Bool { v: b } { return b }
+    w.push("$path: ${show(v)} is not `true` or `false`")
+    false
+}
+
+/// A list of texts without the items that are none.
+priv fn words(mut w: Vec<str>, path: str, v: toml.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Array { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { v: s } {
+                out.push(s.clone())
+            } else {
+                w.push("$path[$i]: ${show(items[i])} is not text")
+            }
+        }
+    } else {
+        w.push("$path: ${show(v)} is not a list")
+    }
+    out
+}
+
+/// Paths inside the app's folder, without a `./` in front or a `/` at the end.
+priv fn read_assets(mut w: Vec<str>, path: str, v: toml.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in words(mut w, path, v) {
+        match asset_path(p) {
+            .Some(clean) => out.push(move clean),
+            .None => w.push("$path: \"$p\" is not a path inside the app"),
+        }
+    }
+    out
+}
+
+/// The app's name by language. One that no system could use is left out.
+priv fn read_names(mut w: Vec<str>, v: toml.Value) -> Vec<LocalName> {
+    let out: Vec<LocalName> = []
+    for e in members(mut w, "names", v) {
+        let name = text(mut w, "names.${e.key}", e.value)
+        match (try check_local_name(e.key, name)) {
+            .Ok(_) => out.push(LocalName { language: e.key.clone(), name }),
+            .Err(p) => w.push("names.${e.key}: ${p.message}"),
+        }
+    }
+    out.sort_by { a, b => a.language.cmp(b.language) }
+    out
+}
+
+priv fn icon_paths(mut w: Vec<str>, v: toml.Value) -> Icons {
+    let out = Icons {}
+    match v {
+        .Str { v: s } => out.all = s.clone(),
+        .Table { entries } => for e in entries {
+            let at = "icon.${e.key}"
+            match e.key {
+                "all" => out.all = text(mut w, at, e.value),
+                "macos" => out.macos = text(mut w, at, e.value),
+                "windows" => out.windows = text(mut w, at, e.value),
+                "linux" => out.linux = text(mut w, at, e.value),
+                _ => w.push("unknown key `$at`"),
+            }
+        },
+        _ => w.push("icon: ${show(v)} is not a path or a table of paths"),
+    }
+    out
+}
+
+/// Schemes that belong to the system or to other apps.
+const TAKEN_SCHEMES: [str; 17] = [
+    "http", "https", "ws", "wss", "file", "ftp", "mailto", "tel", "sms", "javascript", "vbscript", "data", "blob",
+    "about", "asset", "content", "intent",
+]
+
+/// Whether an app can claim `scheme`: a letter, then letters, digits, `+`, `-` or `.`, and not one of the
+/// system's.
+pub fn is_own_scheme(scheme: str) -> bool {
+    if scheme.is_empty() || !std.text.is_ascii_alpha(scheme.byte(0)) { return false }
+    if !all_bytes(scheme, |b| std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') { return false }
+    let low = scheme.lower()
+    for t in TAKEN_SCHEMES {
+        if low == t { return false }
+    }
+    true
+}
+
+priv fn read_schemes(mut w: Vec<str>, v: toml.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in words(mut w, "schemes", v) {
+        let low = s.lower()
+        if !is_own_scheme(s) {
+            w.push("schemes: \"$s\" is not a scheme an app can claim")
+        } else if out.contains(low) {
+            w.push("schemes: \"$s\" is there twice")
+        } else {
+            out.push(low)
+        }
+    }
+    out
+}
+
+priv fn read_file_types(mut w: Vec<str>, v: toml.Value) -> Vec<FileType> {
+    let out: Vec<FileType> = []
+    if v is .Array { items } {
+        for i in 0..items.len() {
+            match (try read_file_type("file_types[$i]", items[i], mut w)) {
+                .Ok(t) => out.push(t.clone()),
+                .Err(p) => w.push(p.message),
+            }
+        }
+    } else {
+        w.push("file_types: ${show(v)} is not a list of tables")
+    }
+    out
+}
+
+/// One file type. A bad part refuses the whole type: half of one would open the wrong files. A key that is not
+/// known here is only named in `unknown`.
+priv fn read_file_type(at: str, v: toml.Value, mut unknown: Vec<str>) -> FileType fails { Problem } {
+    let out = FileType { name: "" }
+    let w: Vec<str> = []
+    for e in members(mut w, at, v) {
+        let inside = "$at.${e.key}"
+        match e.key {
+            "name" => out.name = text(mut w, inside, e.value).trim(),
+            "extensions" => {
+                for x in words(mut w, inside, e.value) {
+                    let ok = !x.is_empty() && !x.starts_with(".")
+                        && all_bytes(x, |b| std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.')
+                    if !ok { w.push("$inside: \"$x\" is not an extension") }
+                    let low = x.lower()
+                    if !out.extensions.contains(low) { out.extensions.push(low) }
+                }
+            },
+            "mime_types" => {
+                for m in words(mut w, inside, e.value) {
+                    if !is_mime(m) { w.push("$inside: \"$m\" is not a MIME type") }
+                    if !out.mime_types.any({ o => o.eq_ignore_ascii_case(m) }) { out.mime_types.push(m.clone()) }
+                }
+            },
+            "content_types" => {
+                for c in words(mut w, inside, e.value) {
+                    if c.is_empty() || !all_bytes(c, |b| std.text.is_ascii_alnum(b) || b == '-' || b == '.') {
+                        w.push("$inside: \"$c\" is not a content type")
+                    }
+                    if !out.content_types.any({ o => o.eq_ignore_ascii_case(c) }) { out.content_types.push(c.clone()) }
+                }
+            },
+            "role" => {
+                let r = text(mut w, inside, e.value)
+                if r == "editor" {
+                    out.role = .Editor
+                } else if r != "viewer" {
+                    w.push("$inside: \"$r\" is not `viewer` or `editor`")
+                }
+            },
+            _ => unknown.push("unknown key `$inside`"),
+        }
+    }
+    if !w.is_empty() { fail Problem { message: w[0].clone() } }
+    if out.name.is_empty() { fail Problem { message: "$at: the file type has no name" } }
+    if out.extensions.is_empty() && out.content_types.is_empty() {
+        fail Problem { message: "$at: \"${out.name}\" needs `extensions` or `content_types`" }
+    }
+    out
+}
+
+priv fn is_mime(m: str) -> bool {
+    let parts = m.split("/")
+    if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() { return false }
+    for c: u32 in m.chars() {
+        if c == ';' || is_control(c) || std.text.is_whitespace(std.text.Char(c)) { return false }
+    }
+    true
+}
+
+/// A folder the app can find on every machine: absolute, or under the user's home as `$${homeDir}/...`.
+priv fn read_dir(mut w: Vec<str>, key: str, v: toml.Value) -> str {
+    let t = text(mut w, key, v)
+    if is_app_dir(t) { return t }
+    w.push("$key: \"$t\" is not an absolute path or one like $${homeDir}/.myapp")
+    ""
+}
+
+priv fn is_app_dir(path: str) -> bool {
+    let p = path.replace("\\", "/")
+    let rest = p.clone()
+    let home = p.starts_with("$${homeDir}")
+    if home {
+        rest = p[10..p.len].clone()
+        if rest.is_empty() { return true }
+        if !rest.starts_with("/") || rest.starts_with("//") || rest.contains(":") { return false }
+    } else if !(p.starts_with("/") || is_drive_path(p)) {
+        return false
+    }
+    !rest.contains("$${") && !rest.split("/").contains("..")
+}
+
+priv fn is_drive_path(p: str) -> bool {
+    p.len >= 3 && std.text.is_ascii_alpha(p.byte(0)) && p.byte(1) == ':' && p.byte(2) == '/'
+}
+
+priv fn read_dict(mut w: Vec<str>, path: str, v: toml.Value) -> Dict {
+    let out = Dict.new()
+    for e in members(mut w, path, v) {
+        if to_plist(mut w, "$path.${e.key}", e.value) is .Some(p) { out.set(e.key, p.clone()) }
+    }
+    out
+}
+
+/// The property list value of a TOML one. Dates have none, nor have infinity and what is no number.
+priv fn to_plist(mut w: Vec<str>, path: str, value: toml.Value) -> Option<Plist> {
+    match value {
+        .Str { v } => .Some(text_value(v)),
+        .Int { v } => .Some(.Int { v }),
+        .Float { v } => {
+            if v.is_finite() { return .Some(.Real { v }) }
+            w.push("$path: a property list cannot have the number $v")
+            .None
+        },
+        .Bool { v } => .Some(.Bool { v }),
+        .Array { items } => {
+            let out: Vec<Plist> = []
+            for i in 0..items.len() {
+                if to_plist(mut w, "$path[$i]", items[i]) is .Some(p) { out.push(p.clone()) }
+            }
+            .Some(.List { items: move out })
+        },
+        .Table { entries } => {
+            let out = Dict.new()
+            for e in entries {
+                if to_plist(mut w, "$path.${e.key}", e.value) is .Some(p) { out.set(e.key, p.clone()) }
+            }
+            .Some(.Table { dict: move out })
+        },
+        .DateTime { raw, .. } => {
+            w.push("$path: a property list cannot have the date $raw here; write it as text")
+            .None
+        },
+    }
+}

@@ -1,0 +1,122 @@
+/// A program on a pseudo-terminal, shown by a view. nsh leaves this to its apps.
+namespace termview
+
+/// The program to run, usually a shell.
+pub struct Command {
+    pub program: str
+    pub args: Vec<str> = []
+    /// Where it works. Empty: where the app does.
+    pub directory: str = ""
+    /// Variables on top of the app's own. `TERM` and `COLORTERM` are set unless they are here.
+    pub env: Vec<(str, str)> = []
+}
+
+/// A running program. `finish` or `stop` must take it, so that it does not outlive the app's use:
+///
+///     let view = termview.View.new(options)
+///     let shell = termview.Shell.start(termview.Command { program: "/bin/sh" }, view.size())?
+///     errdefer termview.Shell.stop(move shell)
+///     while shell.is_open() {
+///         let events = shell.pump(mut view, 10.0, now)?
+///         // For a key: shell.take(view.key(press, now).events.clone())?
+///     }
+///     let status = termview.Shell.finish(move shell)
+pub linear struct Shell {
+    priv pty: pty.Pty
+    /// Input for the program. It took the first `sent` bytes of it.
+    priv input: Vec<u8>
+    priv sent: u64
+}
+
+/// Starts a program in a terminal of `size`. Give it the view's size, or wait for its first
+/// `Resize`: many programs draw for the size they start with.
+pub fn Shell.start(command: Command, size: Size) -> Shell needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let env: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]
+    for e in command.env { env.push(e.clone()) }
+    let p = pty.Pty.spawn(command.program, command.args, pty.SpawnOptions {
+        cwd: command.directory.clone()
+        env: .Overlay(env)
+        size: window(size)
+    })?
+    // The program can stop reading while it writes. Waiting for it here would hang both.
+    if p.wait_handle().as_raw_fd() is .Some(fd) { std.os.fcntl_nonblocking(fd, true) ?? {} }
+    Shell { pty: move p, input: [], sent: 0 }
+}
+
+priv fn window(size: Size) -> pty.WinSize {
+    let most: u64 = 65535
+    pty.WinSize.new(std.num.min(size.rows, most).to_u16(), std.num.min(size.cols, most).to_u16())
+}
+
+/// Hands the program what is for it: the bytes of `Data`, and a new size. Answers the other events,
+/// which are the app's. Call it with every event a view answers.
+pub fn Shell.take(mut s: Shell, move events: Vec<Event>) -> Vec<Event> needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let rest: Vec<Event> = []
+    for e in events {
+        match e {
+            .Data(bytes) => s.input.append_copy(bytes)
+            .Resize(size) => s.pty.resize(window(size))?
+            _ => rest.push(e.clone())
+        }
+    }
+    s.send()?
+    rest
+}
+
+/// Writes as much input as the program takes now. The rest goes with the next call.
+priv fn Shell.send(mut s: Shell) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    while s.sent < s.input.len() {
+        let n = try { s.pty.write_some(s.input[s.sent..s.input.len()])? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            // The program is gone. What it wrote can still be read.
+            std.sys.IoError { kind: .BrokenPipe, .. } => s.input.len() - s.sent
+            e => fail e
+        }
+        if n == 0 { break }
+        s.sent += n
+    }
+    // Moving the rest to the front costs its length, so not for every few bytes the program takes.
+    if s.sent * 2 >= s.input.len() {
+        s.input = s.input[s.sent..s.input.len()].to_vec()
+        s.sent = 0
+    }
+}
+
+/// Waits up to `wait` milliseconds for output, shows it, and answers the program's queries. 0 only
+/// takes what is there. Answers what is the app's to handle.
+pub fn Shell.pump(mut s: Shell, mut v: View, wait: f64, now: f64) -> Vec<Event>
+    needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError }
+{
+    s.send()?
+    // Input that waits must go as soon as there is room for it.
+    let most = if s.input.is_empty() { wait } else { std.num.min(wait, 10.0) }
+    let output = std.bytes.Bytes.new()
+    let n = try { s.pty.read_within(mut output, std.time.nanos((std.num.max(most, 0.0) * 1000000.0).to_u64()))? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => 0
+        e => fail e
+    }
+    if n == 0 { return [] }
+    s.take(v.write(output.view_of(), now))?
+}
+
+/// Whether the program can still write. It ends the output when it ends, or before.
+pub fn Shell.is_open(s: Shell) -> bool { !s.pty.is_eof() }
+
+/// How the program ended, once it has.
+pub fn Shell.ended(mut s: Shell) -> Option<pty.ExitStatus> needs { pty.PtySys } { s.pty.try_wait() }
+
+/// Sends a signal to the program and what it started.
+pub fn Shell.signal(mut s: Shell, signal: pty.Signal) needs { pty.PtySys } fails { std.sys.IoError } { s.pty.signal(signal)? }
+
+/// Closes the terminal and waits a moment for the program to end: it is told that its terminal is
+/// gone, and made to stop if it stays.
+pub fn Shell.finish(move s: Shell) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    let Shell { pty: p, .. } = move s
+    pty.Pty.close(move p)
+}
+
+/// Stops the program at once.
+pub fn Shell.stop(move s: Shell) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    let Shell { pty: p, .. } = move s
+    pty.Pty.kill_and_close(move p)
+}

@@ -1,0 +1,346 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/search.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Finding and replacing text in a document.
+namespace richtext
+
+/// What to look for, and what to put there instead.
+@derive(Eq, Show) pub struct SearchQuery {
+    pub search: str = ""
+    pub case_sensitive: bool = false
+    /// Take `\n`, `\r`, `\t` and `\\` in the texts as they are written, not as what they stand for.
+    pub literal: bool = false
+    /// `search` is a regular expression.
+    pub is_pattern: bool = false
+    /// `$&` stands for what was found, `$1` to `$9` for the groups of a regular expression and `$$` for
+    /// a dollar.
+    pub replacement: str = ""
+    /// Only where no word goes on before or after it.
+    pub whole_word: bool = false
+}
+
+/// Something that was found. `groups` has the whole text first and then what each group matched.
+@derive(Eq, Show) pub struct SearchMatch { pub from: u64, pub to: u64, pub groups: Vec<Option<str>> }
+
+/// Text as it is where a backslash and a letter stand for something.
+priv fn unquoted(text: str) -> str {
+    let out = ""
+    let is_escaped = false
+    for c in text.chars() {
+        if !is_escaped {
+            if c == '\\' { is_escaped = true } else { std.text.push_char(mut out, std.text.Char(c)) }
+            continue
+        }
+        is_escaped = false
+        match c {
+            'n' => out.push("\n"),
+            'r' => out.push("\r"),
+            't' => out.push("\t"),
+            '\\' => out.push("\\"),
+            _ => {
+                out.push("\\")
+                std.text.push_char(mut out, std.text.Char(c))
+            }
+        }
+    }
+    if is_escaped { out.push("\\") }
+    out
+}
+
+/// A regular expression that finds this text.
+priv fn escaped(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if has_char(".+*?()|[]{}^$\\#&-~/", c) { out.push("\\") }
+        std.text.push_char(mut out, std.text.Char(c))
+    }
+    out
+}
+
+/// None when there is nothing to look for. Fails when it is no regular expression.
+priv fn SearchQuery.compile(q: SearchQuery) -> Option<regex.Pike> fails { Error } {
+    if q.search == "" { return .None }
+    let pattern = q.search.clone()
+    if !q.is_pattern { pattern = escaped((if q.literal { q.search.clone() } else { unquoted(q.search) }).replace("\r\n", "\n").replace("\r", "\n")) }
+    .Some(read_pattern("${if q.case_sensitive { "(?m)" } else { "(?im)" }}$pattern")?)
+}
+
+/// What is wrong with it, when it is a regular expression that cannot be read.
+pub fn SearchQuery.error(q: SearchQuery) -> Option<str> { match (try q.compile()) { .Ok(_) => .None, .Err(e) => .Some(e.message()) } }
+
+/// Whether it can find anything.
+pub fn SearchQuery.is_valid(q: SearchQuery) -> bool { match (try q.compile()).ok() { .Some(p) => p is .Some(_), .None => false } }
+
+pub fn SearchQuery.to_json(q: SearchQuery) -> std.json.Value {
+    let o = std.json.object()
+    put_member(mut o, "search", .Str(q.search.clone()))
+    put_member(mut o, "caseSensitive", .Bool(q.case_sensitive))
+    put_member(mut o, "literal", .Bool(q.literal))
+    put_member(mut o, "regexp", .Bool(q.is_pattern))
+    put_member(mut o, "replace", .Str(q.replacement.clone()))
+    put_member(mut o, "wholeWord", .Bool(q.whole_word))
+    o.finish()
+}
+
+/// Reads what `to_json` writes. What is missing is as by default.
+pub fn SearchQuery.from_json(json: std.json.Value) -> SearchQuery fails { Error } {
+    if !(json is .Object { .. }) { fail json_error("A search query is an object") }
+    SearchQuery {
+        search: str_key(json, "search")? ?? "",
+        case_sensitive: bool_key(json, "caseSensitive")? ?? false,
+        literal: bool_key(json, "literal")? ?? false,
+        is_pattern: bool_key(json, "regexp")? ?? false,
+        replacement: str_key(json, "replace")? ?? "",
+        whole_word: bool_key(json, "wholeWord")? ?? false,
+    }
+}
+
+/// All that is found between two positions, in order. Text is searched over marks but not over other
+/// inline nodes, nor from one textblock into the next. Nothing when the query is not valid.
+pub fn SearchQuery.find_all(q: SearchQuery, doc: Node, from: u64, to: u64) -> Vec<SearchMatch> {
+    match (try q.compile()).ok() ?? Option<regex.Pike>.None { .Some(p) => q.find_with(p, doc, from, to), .None => [] }
+}
+
+pub fn SearchQuery.find_next(q: SearchQuery, doc: Node, from: u64, to: u64) -> Option<SearchMatch> {
+    let all = q.find_all(doc, from, to)
+    if all.len() == 0 { .None } else { .Some(all[0].clone()) }
+}
+
+/// The last between `to` and `from`, where `from` comes after `to`.
+pub fn SearchQuery.find_previous(q: SearchQuery, doc: Node, from: u64, to: u64) -> Option<SearchMatch> {
+    let all = q.find_all(doc, to, from)
+    if all.len() == 0 { .None } else { .Some(all[all.len() - 1].clone()) }
+}
+
+/// The text to put in the place of something found.
+pub fn SearchQuery.replacement_for(q: SearchQuery, found: SearchMatch) -> str {
+    let text = if q.literal { q.replacement.clone() } else { unquoted(q.replacement) }
+    let out = ""
+    let bytes: [u8] = text
+    let i: u64 = 0
+    // Where what is copied as it is starts.
+    let start: u64 = 0
+    while i + 1 < bytes.len {
+        let next = bytes[i + 1]
+        let group: Option<u64> = if next == '&' { .Some(0) } else if next >= '1' && next <= '9' { .Some(next.to_u64() - 48) } else { .None }
+        let is_group = group is .Some(n) && (n == 0 || n < found.groups.len())
+        if bytes[i] != '$' || !(next == '$' || is_group) {
+            i += 1
+            continue
+        }
+        out.push(text[start..i])
+        if next == '$' { out.push("$$") }
+        if group is .Some(n) && n < found.groups.len() && found.groups[n] is .Some(t) { out.push(t) }
+        i += 2
+        start = i
+    }
+    out.push(text[start..text.len()])
+    out
+}
+
+/// Text of a textblock with no other inline node in it, over marks.
+priv struct TextRun { text: str, start: u64 }
+
+priv fn SearchQuery.find_with(q: SearchQuery, p: regex.Pike, doc: Node, from: u64, to: u64) -> Vec<SearchMatch> {
+    let out: Vec<SearchMatch> = []
+    let end = std.num.min<u64>(to, doc.content.size)
+    if from > end { return out }
+    let w = doc.walk(from, end)
+    while w.next() {
+        if !w.node().is_textblock() { continue }
+        let runs: Vec<TextRun> = []
+        let pos = w.pos() + 1
+        let goes_on = false
+        for n in w.node().content.nodes {
+            if n.is_text() {
+                if goes_on { runs[runs.len() - 1].text.push(n.text) } else { runs.push(TextRun { text: n.text.clone(), start: pos }) }
+            }
+            goes_on = n.is_text()
+            pos += n.size()
+        }
+        for r in runs { q.find_in_run(p, r, from, end, mut out) }
+        w.skip()
+    }
+    out
+}
+
+priv fn SearchQuery.find_in_run(q: SearchQuery, p: regex.Pike, r: TextRun, from: u64, to: u64, mut out: Vec<SearchMatch>) {
+    let work = p.work()
+    let at = utf16_to_byte(r.text, from.saturating_sub(r.start))
+    let last_end: Option<u64> = .None
+    // The position of `counted` bytes, so that the text is measured once.
+    let counted: u64 = 0
+    let pos = r.start
+    while at <= r.text.len() {
+        let .Some(c) = regex.captures_bytes(p, mut work, r.text, at) else { break }
+        let .Some(span) = c.group(0) else { break }
+        let (start, end) = span
+        let is_empty = start == end
+        if (is_empty && last_end == .Some(start)) || (q.whole_word && !is_whole_word(r.text, start, end)) {
+            at = start + char_bytes(char_at(r.text, start) ?? 0)
+            continue
+        }
+        last_end = .Some(end)
+        pos += utf16_len(r.text[counted..start])
+        counted = start
+        let size = utf16_len(r.text[start..end])
+        if pos >= from && pos + size <= to {
+            let groups: Vec<Option<str>> = []
+            for i in 0..c.len() { groups.push(match c.group(i) { .Some(g) => .Some(r.text[g.0..g.1].clone()), .None => .None }) }
+            out.push(SearchMatch { from: pos, to: pos + size, groups })
+        }
+        if pos > to { break }
+        at = if is_empty { end + char_bytes(char_at(r.text, end) ?? 0) } else { end }
+    }
+}
+
+priv fn is_whole_word(text: str, start: u64, end: u64) -> bool {
+    let goes_over_start = is_in_word(char_before(text, start)) && is_in_word(if start < end { char_at(text, start) } else { .None })
+    let goes_over_end = is_in_word(char_at(text, end)) && is_in_word(if start < end { char_before(text, end) } else { .None })
+    !goes_over_start && !goes_over_end
+}
+
+priv fn is_in_word(c: Option<u32>) -> bool { c is .Some(x) && (is_letter_or_digit(x) || x == '_') }
+
+/// How searching looks.
+@derive(Eq, Show) pub struct SearchOptions {
+    /// The class of what is found.
+    pub class: str = "bg-amber-400/30"
+    /// The class of what is found where that is selected.
+    pub active_class: str = "bg-amber-400/70"
+}
+
+/// A search that goes on while the document changes.
+pub struct Search {
+    pub options: SearchOptions = SearchOptions {}
+    priv query: SearchQuery = SearchQuery {}
+    /// Where it looks. Everywhere without one.
+    priv range: Option<Range> = .None
+    priv pattern: Option<regex.Pike> = .None
+    priv matches: Vec<SearchMatch> = []
+}
+
+pub fn Search.new(options: SearchOptions = SearchOptions {}) -> Search { Search { options: options.clone() } }
+pub fn Search.query(g: Search) -> view SearchQuery { g.query }
+pub fn Search.range(g: Search) -> Option<Range> { g.range }
+
+/// All that is found, in order.
+pub fn Search.matches(g: Search) -> view Vec<SearchMatch> { g.matches }
+
+/// Looks for something else, in all of the document or in a range that then moves with its text.
+pub fn Search.set(mut g: Search, doc: Node, query: SearchQuery, range: Option<Range> = .None) {
+    g.query = query.clone()
+    g.range = range
+    g.pattern = (try query.compile()).ok() ?? .None
+    g.find(doc)
+}
+
+priv fn Search.find(mut g: Search, doc: Node) {
+    let area = g.range ?? Range { from: 0, to: doc.content.size }
+    g.matches = match g.pattern { .Some(p) => g.query.find_with(p, doc, area.from, area.to), .None => [] }
+}
+
+/// Follows a transaction.
+pub fn Search.update(mut g: Search, tr: Transaction) {
+    if !tr.transform.is_changed() || g.pattern is .None { return }
+    let mapping: view Mapping = tr.transform.mapping
+    if g.range is .Some(r) { g.range = .Some(Range { from: mapping.map(r.from, .Before), to: mapping.map(r.to, .After) }) }
+    g.find(tr.doc())
+}
+
+/// Which of what is found is selected.
+pub fn Search.active(g: Search, selection: Selection) -> Option<u64> { g.matches.find_index({ m => m.from == selection.from() && m.to == selection.to() && m.from < m.to }) }
+
+/// The decorations of what is found.
+pub fn Search.decorations(g: Search, selection: Selection) -> Vec<Decoration> {
+    let out: Vec<Decoration> = []
+    let active = g.active(selection)
+    for i in 0..g.matches.len() {
+        let m = g.matches[i].clone()
+        if m.from == m.to { continue }
+        out.push(Decoration.inline(m.from, m.to, Attrs.new().with_str("class", if active == .Some(i) { g.options.active_class } else { g.options.class })))
+    }
+    out
+}
+
+/// The first or the last that is found between two positions, looking from the first of them on.
+priv fn Search.one_in(g: Search, doc: Node, from: u64, to: u64, is_last: bool = false) -> Option<SearchMatch> {
+    let .Some(p) = g.pattern else { return .None }
+    let all = g.query.find_with(p, doc, from, to)
+    if all.len() == 0 { return .None }
+    .Some(all[if is_last { all.len() - 1 } else { 0 }].clone())
+}
+
+/// Selects the next or the previous one, around the end when `wraps`. None when there is none.
+pub fn Search.go(g: Search, s: EditorState, direction: Direction = .Forward, wraps: bool = true) -> Option<Transaction> {
+    let area = g.range ?? Range { from: 0, to: s.doc.content.size }
+    let (from, to) = (s.selection.from(), s.selection.to())
+    let is_back = direction == .Backward
+    let found = if is_back { g.one_in(s.doc, area.from, std.num.min<u64>(from, area.to), true) } else { g.one_in(s.doc, std.num.max<u64>(to, area.from), area.to) }
+    if found is .None && wraps {
+        found = if is_back { g.one_in(s.doc, clamped(to, area), area.to, true) } else { g.one_in(s.doc, area.from, clamped(from, area)) }
+    }
+    let m = found ?? return .None
+    let tr = s.tr()
+    select_in(mut tr, Selection.text(m.from, m.to))
+    tr.is_scrolling = true
+    .Some(tr)
+}
+
+priv fn clamped(pos: u64, r: Range) -> u64 { std.num.min<u64>(std.num.max<u64>(pos, r.from), r.to) }
+
+/// What is selected, when it is something to find.
+priv fn Search.selected(g: Search, s: EditorState) -> Option<SearchMatch> {
+    if s.selection.is_empty() { return .None }
+    let m = g.one_in(s.doc, s.selection.from(), s.selection.to()) ?? return .None
+    if m.from == s.selection.from() && m.to == s.selection.to() { .Some(m) } else { .None }
+}
+
+/// What to select after one is replaced.
+@derive(Copy, Eq, Show) pub enum AfterReplace {
+    /// The next one, which after the last is the first.
+    Next
+    /// The next one, if there is one after it.
+    NextBelow
+    /// What was put in.
+    Replacement
+}
+
+/// Replaces the one that is selected. Where none is selected it only selects the next, if `then` says
+/// to. None when there is nothing to do.
+pub fn Search.replace(g: Search, s: EditorState, then: AfterReplace = .Next) -> Option<Transaction> {
+    let .Some(m) = g.selected(s) else { return if then == .Replacement { .None } else { g.go(s, .Forward, then == .Next) } }
+    let area = g.range ?? Range { from: 0, to: s.doc.content.size }
+    let text = g.query.replacement_for(m)
+    let next: Option<SearchMatch> = .None
+    if then != .Replacement {
+        next = g.one_in(s.doc, m.to, area.to)
+        if next is .None && then == .Next { next = g.one_in(s.doc, area.from, m.from) }
+    }
+    let tr = s.tr()
+    if !put_found_text(mut tr, s.schema, text, m) { return .None }
+    let mapping: view Mapping = tr.transform.mapping
+    let selection = match next {
+        .Some(n) => Selection.text(mapping.map(n.from, .After), mapping.map(n.to, .Before)),
+        .None => Selection.text(m.from, m.from + utf16_len(text)),
+    }
+    select_in(mut tr, selection)
+    tr.is_scrolling = true
+    .Some(tr)
+}
+
+/// Replaces all that is found. None when there is nothing.
+pub fn Search.replace_all(g: Search, s: EditorState) -> Option<Transaction> {
+    if g.matches.len() == 0 { return .None }
+    let tr = s.tr()
+    let i = g.matches.len()
+    while i > 0 {
+        i -= 1
+        if !put_found_text(mut tr, s.schema, g.query.replacement_for(g.matches[i]), g.matches[i]) { return .None }
+    }
+    tr.is_scrolling = true
+    .Some(tr)
+}
+
+priv fn put_found_text(mut tr: Transaction, schema: Schema, text: str, m: SearchMatch) -> bool {
+    if text == "" && m.from == m.to { return true }
+    !((try tr.insert_text_at(schema, text, m.from, m.to)) is .Err(_))
+}

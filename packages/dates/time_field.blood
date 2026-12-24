@@ -1,0 +1,444 @@
+// Ported from nsh crates/nsh-base/src/time_field.rs and otp_input.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A time of day edited one segment at a time: the hour, the minute, the second and AM or PM.
+namespace dates
+
+/// One segment of a [`TimeField`].
+@derive(Copy, Eq, Hash, Show)
+pub enum TimeSegment {
+    Hour
+    Minute
+    Second
+    /// AM or PM, on a clock that has them.
+    Period
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimeFieldOptions {
+    /// The smallest unit to edit.
+    pub precision: Precision = .Minute
+    pub cycle: HourCycle = .H23
+    /// The earliest time. A step that would go before it lands on it, and a typed time before it is held
+    /// to it. Ignored when `max` is earlier.
+    pub min: Option<Time> = .None
+    pub max: Option<Time> = .None
+    /// No keyboard and no edits.
+    pub disabled: bool = false
+    /// AM and PM come before the hour, as in Korean. nsh has them last in every language.
+    pub period_first: bool = false
+}
+
+/// The clock of a locale: its hour cycle and where its day period goes.
+pub fn TimeFieldOptions.of(l: Locale) -> TimeFieldOptions {
+    TimeFieldOptions { cycle: l.cycle(), period_first: l.period_first }
+}
+
+/// What an edit did.
+@derive(Copy, Eq, Show)
+pub enum TimeFieldEvent {
+    /// Nothing: the field has no use for it. Tab past the last segment goes on to the next control.
+    Ignored
+    /// The selection moved, or a digit was typed that changed no time.
+    Moved
+    Changed(Time)
+}
+
+/// Something a segmented field shows: a segment, or the text between two (without a `segment`).
+@derive(Eq, Show)
+pub struct FieldPart<S> {
+    pub segment: Option<S>
+    pub text: str
+    /// The keys edit this segment.
+    pub selected: bool = false
+    /// `text` stands for a segment without a value.
+    pub is_placeholder: bool = false
+}
+
+/// A time field's state.
+@derive(Copy, Eq, Show)
+pub struct TimeField {
+    priv options: TimeFieldOptions
+    priv time: Time
+    priv segment: TimeSegment = .Hour
+    /// The first digit typed into the segment, while a second can follow.
+    priv pending: Option<i64> = .None
+    priv has_focus: bool = false
+}
+
+/// A field showing `time` without what its precision does not show, the first segment selected.
+pub fn TimeField.new(time: Time, move options: TimeFieldOptions) -> TimeField {
+    let f = TimeField { time: options.precision.truncate(time), options }
+    f.segment = f.segments()[0]
+    f
+}
+
+pub fn TimeField.time(f: TimeField) -> Time {
+    f.time
+}
+
+/// Shows `time`. A half typed segment stays when it is the time already shown.
+pub fn TimeField.set_time(mut f: TimeField, time: Time) {
+    let shown = f.options.precision.truncate(time)
+    if f.time != shown {
+        f.time = shown
+        f.pending = .None
+    }
+}
+
+pub fn TimeField.options(f: TimeField) -> TimeFieldOptions {
+    f.options
+}
+
+/// Changes the options. Disabling takes the keyboard and a half typed digit away and holds nothing to
+/// the bounds.
+pub fn TimeField.set_options(mut f: TimeField, move options: TimeFieldOptions) {
+    let reshaped = options.precision != f.options.precision || options.cycle != f.options.cycle
+    f.options = options
+    if reshaped {
+        f.time = f.options.precision.truncate(f.time)
+        f.pending = .None
+        if !f.segments().contains(f.segment) {
+            f.segment = .Hour
+        }
+    }
+    if f.options.disabled {
+        f.pending = .None
+        f.has_focus = false
+    }
+}
+
+/// The segments in reading order.
+pub fn TimeField.segments(f: TimeField) -> Vec<TimeSegment> {
+    let out: Vec<TimeSegment> = []
+    if f.options.cycle.has_period() && f.options.period_first {
+        out.push(.Period)
+    }
+    out.push(.Hour)
+    out.push(.Minute)
+    if f.options.precision == .Second {
+        out.push(.Second)
+    }
+    if f.options.cycle.has_period() && !f.options.period_first {
+        out.push(.Period)
+    }
+    out
+}
+
+/// What a segment shows: the hour as the clock counts it, the minute, the second, or 0 for AM and 1 for PM.
+pub fn TimeField.value(f: TimeField, segment: TimeSegment) -> u8 {
+    match segment {
+        .Hour => f.options.cycle.hour(f.time.hour),
+        .Minute => f.time.minute,
+        .Second => f.time.second,
+        .Period => f.time.hour / 12,
+    }
+}
+
+/// A segment's text: two digits, `AM` or `PM`.
+pub fn TimeField.label(f: TimeField, segment: TimeSegment) -> str {
+    let value = f.value(segment)
+    if segment == .Period {
+        return if value == 0 { "AM" } else { "PM" }
+    }
+    let out = ""
+    push_zeros(mut out, value.to_i64(), 2)
+    out
+}
+
+/// What to draw, in order: the segments with the locale's digits and day periods, `:` between the
+/// numbers and the locale's space beside the day period.
+pub fn TimeField.parts(f: TimeField, l: Locale) -> Vec<FieldPart<TimeSegment>> {
+    let out: Vec<FieldPart<TimeSegment>> = []
+    let segments = f.segments()
+    for i in 0..segments.len() {
+        let segment = segments[i]
+        if i > 0 {
+            let beside_period = segment == .Period || segments[i - 1] == .Period
+            let between = if beside_period { l.period_space.clone() } else { ":" }
+            if !between.is_empty() {
+                out.push(FieldPart { segment: .None, text: between })
+            }
+        }
+        let text = match (segment, f.value(segment)) {
+            (.Period, 0) => l.names.am.clone(),
+            (.Period, _) => l.names.pm.clone(),
+            _ => l.numbering.write(f.label(segment)),
+        }
+        out.push(FieldPart { segment: .Some(segment), text, selected: f.selected() == .Some(segment) })
+    }
+    out
+}
+
+/// The time as the field shows it with Latin digits, for screen readers: `09:30`, `09:30 AM`.
+pub fn TimeField.text(f: TimeField) -> str {
+    let out = ""
+    let segments = f.segments()
+    for i in 0..segments.len() {
+        if i > 0 {
+            out.push(if segments[i] == .Period || segments[i - 1] == .Period { " " } else { ":" })
+        }
+        out.push(f.label(segments[i]))
+    }
+    out
+}
+
+/// The segment the keys edit, while the field has the keyboard.
+pub fn TimeField.selected(f: TimeField) -> Option<TimeSegment> {
+    if f.has_focus { .Some(f.segment) } else { .None }
+}
+
+/// Gives the field the keyboard, on the segment it had. A disabled field takes none.
+pub fn TimeField.focus(mut f: TimeField) {
+    f.has_focus = !f.options.disabled
+}
+
+/// The keyboard leaves: a half typed time is held to the bounds.
+pub fn TimeField.blur(mut f: TimeField) -> TimeFieldEvent {
+    if !f.has_focus {
+        return .Ignored
+    }
+    f.has_focus = false
+    let before = f.time
+    f.hold()
+    f.report(before)
+}
+
+/// A press on a segment selects it and gives the field the keyboard. On AM or PM already selected it
+/// switches to the other.
+pub fn TimeField.press(mut f: TimeField, segment: TimeSegment) -> TimeFieldEvent {
+    if f.options.disabled || !f.segments().contains(segment) {
+        return .Ignored
+    }
+    let before = f.time
+    if f.selected() == .Some(segment) && segment == .Period {
+        f.replace(1 - f.value(.Period).to_i64())
+    } else {
+        f.segment = segment
+    }
+    f.hold()
+    f.has_focus = true
+    f.report(before)
+}
+
+/// A key while the field has the keyboard: digits fill the segment and move on, Up and Down step it,
+/// Left, Right and Tab move between segments, Backspace and Delete reset it, A and P pick the period.
+pub fn TimeField.key(mut f: TimeField, press: Press) -> TimeFieldEvent {
+    if !f.has_focus || press.modified {
+        return .Ignored
+    }
+    if press.key is .Text(text) {
+        return f.type_text(text)
+    }
+    let before = f.time
+    if press.key == .Tab {
+        if press.repeat || !f.can_move(if press.shift { -1 } else { 1 }) {
+            return .Ignored
+        }
+        f.hold()
+        f.move_by(if press.shift { -1 } else { 1 })
+        return f.report(before)
+    }
+    if press.shift {
+        return .Ignored
+    }
+    match press.key {
+        .Up => f.step(1),
+        .Down => f.step(-1),
+        .Left => {
+            f.hold()
+            f.move_by(-1)
+        },
+        .Right => {
+            f.hold()
+            f.move_by(1)
+        },
+        .Backspace | .Delete => f.clear(),
+        _ => return .Ignored,
+    }
+    f.report(before)
+}
+
+/// Types characters: digits of any numbering system, and `a` or `p` on the day period. Others do nothing.
+pub fn TimeField.type_text(mut f: TimeField, text: str) -> TimeFieldEvent {
+    if f.options.disabled {
+        return .Ignored
+    }
+    let before = f.time
+    let used = false
+    for c in text.chars() {
+        if digit_value(c) is .Some(digit) {
+            f.type_digit(digit)
+            used = true
+        } else if f.segment == .Period && (c == 'a' || c == 'A' || c == 'p' || c == 'P') {
+            f.replace(if c == 'p' || c == 'P' { 1 } else { 0 })
+            f.hold()
+            used = true
+        }
+    }
+    if used { f.report(before) } else { .Ignored }
+}
+
+/// The user changed the text of a platform text field that stands under this one. `held` are the texts
+/// it may have had, the last one sent to it at the end: see [`field_edit`].
+pub fn TimeField.text_changed(mut f: TimeField, held: [str], text: str) -> TimeFieldEvent {
+    if f.options.disabled {
+        return .Ignored
+    }
+    let edit = field_edit(held, text)
+    if !edit.inserted.is_empty() {
+        return f.type_text(edit.inserted)
+    }
+    if edit.deleted == 0 {
+        return .Ignored
+    }
+    let before = f.time
+    f.clear()
+    f.report(before)
+}
+
+priv fn TimeField.report(f: TimeField, before: Time) -> TimeFieldEvent {
+    if f.time == before { .Moved } else { .Changed(f.time) }
+}
+
+/// The bounds in use: none when they are the wrong way round.
+priv fn TimeField.limits(f: TimeField) -> (Option<Time>, Option<Time>) {
+    if f.options.min is .Some(min) && f.options.max is .Some(max) && max < min {
+        return (.None, .None)
+    }
+    (f.options.min, f.options.max)
+}
+
+/// Ends a half typed segment and holds the time to the bounds.
+priv fn TimeField.hold(mut f: TimeField) {
+    f.pending = .None
+    let (min, max) = f.limits()
+    let time = f.options.precision.truncate(f.time)
+    if min is .Some(low) && time < low {
+        time = low
+    }
+    if max is .Some(high) && time > high {
+        time = high
+    }
+    f.time = f.options.precision.truncate(time)
+}
+
+/// The smallest and the largest value a segment shows.
+priv fn TimeField.range_of(f: TimeField, segment: TimeSegment) -> (i64, i64) {
+    match (segment, f.options.cycle) {
+        (.Period, _) => (0, 1),
+        (.Hour, .H23) => (0, 23),
+        (.Hour, .H24) => (1, 24),
+        (.Hour, .H12) => (1, 12),
+        (.Hour, .H11) => (0, 11),
+        _ => (0, 59),
+    }
+}
+
+/// Sets what the selected segment shows. 12 AM is midnight and 12 PM is noon.
+priv fn TimeField.replace(mut f: TimeField, value: i64) {
+    let half = (f.time.hour / 12 * 12).to_i64()
+    match f.segment {
+        .Hour if f.options.cycle.has_period() => f.time.hour = (value % 12 + half).to_u8(),
+        .Hour => f.time.hour = (value % 24).to_u8(),
+        .Minute => f.time.minute = value.to_u8(),
+        .Second => f.time.second = value.to_u8(),
+        .Period => f.time.hour = f.time.hour % 12 + value.to_u8() * 12,
+    }
+}
+
+/// Resets the segment: 0, or 12 on a clock without 0. The period becomes AM.
+priv fn TimeField.clear(mut f: TimeField) {
+    f.replace(0)
+    f.hold()
+}
+
+/// Steps the segment, wrapping within it. A step past a bound lands on it, and one from a bound outward
+/// does nothing.
+priv fn TimeField.step(mut f: TimeField, by: i64) {
+    f.pending = .None
+    let (min, max) = f.limits()
+    if by > 0 && max is .Some(high) && f.time >= high || by < 0 && min is .Some(low) && f.time <= low {
+        return
+    }
+    let (first, last) = f.range_of(f.segment)
+    f.replace(first + floor_mod(f.value(f.segment).to_i64() - first + by, last - first + 1))
+    f.hold()
+}
+
+/// A digit completes the segment when it follows another that it fits, or when none can follow it. A
+/// complete one is held to the bounds and the next segment is selected.
+priv fn TimeField.type_digit(mut f: TimeField, digit: i64) {
+    if f.segment == .Period {
+        return
+    }
+    let (first, last) = f.range_of(f.segment)
+    let value = digit
+    let is_complete = digit * 10 > last
+    if f.pending is .Some(tens) && tens * 10 + digit >= first && tens * 10 + digit <= last {
+        value = tens * 10 + digit
+        is_complete = true
+    }
+    f.replace(value)
+    if is_complete {
+        f.hold()
+        f.move_by(1)
+    } else {
+        f.pending = .Some(digit)
+    }
+}
+
+priv fn TimeField.can_move(f: TimeField, by: i64) -> bool {
+    f.neighbor(by) is .Some(_)
+}
+
+/// Selects the next segment, or the one before. At an end the selection stays.
+priv fn TimeField.move_by(mut f: TimeField, by: i64) {
+    if f.neighbor(by) is .Some(segment) {
+        f.segment = segment
+        f.pending = .None
+    }
+}
+
+priv fn TimeField.neighbor(f: TimeField, by: i64) -> Option<TimeSegment> {
+    let segments = f.segments()
+    let index = (segments.find_index(|s| s == f.segment) ?? 0).to_i64() + by
+    if index < 0 || index >= segments.len().to_i64() { .None } else { .Some(segments[index.to_u64()]) }
+}
+
+/// What an edit took off the end of a text, in characters, and what it put there.
+@derive(Eq, Show)
+pub struct FieldEdit {
+    pub deleted: u64 = 0
+    pub inserted: str = ""
+}
+
+/// The edit that left a platform text field with `text`.
+///
+/// A platform can drop a text the app sends while the user types, so the edit was made on one of the
+/// texts in `held`: the one it changes least, and of those the last. A text that is in `held` is no edit.
+pub fn field_edit(held: [str], text: str) -> FieldEdit {
+    let best: Option<FieldEdit> = .None
+    let cost: u64 = 0
+    for i in 0..held.len {
+        let before = held[held.len - 1 - i].clone()
+        if before == text {
+            return FieldEdit {}
+        }
+        let same: u64 = 0
+        while same < before.len() && same < text.len() && before.byte(same) == text.byte(same) {
+            same += 1
+        }
+        while !before.is_char_boundary(same) || !text.is_char_boundary(same) {
+            same -= 1
+        }
+        let edit = FieldEdit {
+            deleted: before[same..before.len()].char_count(),
+            inserted: text[same..text.len()].clone(),
+        }
+        let changes = edit.deleted + edit.inserted.char_count()
+        if best is .None || changes < cost {
+            best = .Some(edit)
+            cost = changes
+        }
+    }
+    best ?? FieldEdit {}
+}

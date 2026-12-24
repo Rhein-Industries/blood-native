@@ -4,7 +4,7 @@ namespace css
 /// Sets a property of the text. `.Some(false)` if it is not one.
 ///
 /// A `style.TextStyle` takes the surrounding text's value for what it leaves empty. That is what
-/// `currentColor` comes to here, and why a clear color and a size of 0 are refused.
+/// `currentColor` comes to here, and why a size of 0 is refused.
 priv fn set_text(mut t: style.TextStyle, mut d: Draft, around: Around, name: str, v: str) -> Option<bool> {
     let word = std.text.ascii_lower_str(v)
     match name {
@@ -12,8 +12,10 @@ priv fn set_text(mut t: style.TextStyle, mut d: Draft, around: Around, name: str
             t.color = style.Color {}
         } else {
             let c = color(with_current_color(v, around.color))?
-            if c.is_clear() { return refuse(mut d, .Unsupported) }
+            // A share of the color around it is not known here.
+            if c.is_current() || (around.color.is_current() && mentions_current_color(v)) { return refuse(mut d, .Unsupported) }
             t.color = c
+            if c.is_clear() || t.letters.is_some() { t.letter { l => l.clear = c.is_clear() } }
         }
         "font-size" => {
             if is_size_name(word) { return refuse(mut d, .Unsupported) }
@@ -44,36 +46,38 @@ priv fn set_text(mut t: style.TextStyle, mut d: Draft, around: Around, name: str
         "font" => {
             if is_general(v) { return .None }
             let f = font(v, around.font_size)?
-            if f.features.len() > 0 { return refuse(mut d, .Unsupported) }
             let .Some(names) = family_names(f.families) else { return refuse(mut d, .Unsupported) }
             t.size = f.size
             t.weight = f.weight
             t.italic = f.italic
             t.family = names
-            t.line_height = f.line_height.resolve(f.size)
+            put_height(mut t, f.line_height, f.size)
+            let set = forms_of(f.features)
+            if set != 0 || t.letters.is_some() { t.letter { l => l.forms = set } }
         }
-        "line-height" => { t.line_height = line_height(v)?.resolve(d.font_size) }
-        "letter-spacing" => { t.spacing = if word == "normal" { 0.0 } else { length(v)? } }
+        "line-height" => put_height(mut t, line_height(v)?, d.font_size)
+        "letter-spacing" => {
+            let em: Option<f64> = if word == "normal" { .None } else { ems(v.trim_view()) }
+            t.spacing = if word == "normal" || em.is_some() { 0.0 } else { length(with_ems(v, d.font_size))? }
+            t.spacing_em = em ?? 0.0
+        }
         "text-align" => {
             t.align = match word {
-                "start" | "left" => .Start
+                "start" => .Start
+                "left" => .Left
                 "center" => .Center
-                "end" | "right" => .End
+                "end" => .End
+                "right" => .Right
+                "auto" => .Natural
                 "justify" => .Justify
                 _ => { return .None }
             }
         }
-        "text-decoration" | "text-decoration-line" => {
-            if decoration(v) is .Some(x) {
-                t.decoration = x
-            } else {
-                // A line over the text, and colors and shapes of lines.
-                if words(word).contains("underline") || words(word).contains("overline") || words(word).contains("line-through") {
-                    return refuse(mut d, .Unsupported)
-                }
-                return .None
-            }
+        "text-decoration-line" => {
+            if words(word).contains("overline") { return refuse(mut d, .Unsupported) }
+            t.decoration = decoration(v)?
         }
+        "text-decoration" => { return set_decoration(mut t, mut d, v) }
         "text-transform" => {
             t.case = match word {
                 "none" => .None
@@ -86,6 +90,72 @@ priv fn set_text(mut t: style.TextStyle, mut d: Draft, around: Around, name: str
         _ => { return .Some(false) }
     }
     .Some(true)
+}
+
+priv fn put_height(mut t: style.TextStyle, h: LineHeight, size: f64) {
+    t.line_factor = if h is .Times(n) { n } else { 0.0 }
+    t.line_height = if h is .Times(_) { 0.0 } else { h.resolve(size) }
+}
+
+/// The features that `font_features` reads, as a set of `style.TABULAR_NUMS` and the like.
+priv fn forms_of(tags: Vec<str>) -> u32 {
+    let set: u32 = 0
+    for tag in tags {
+        set |= match tag {
+            "smcp" => style.SMALL_CAPS
+            "onum" => style.OLDSTYLE_NUMS
+            "lnum" => style.LINING_NUMS
+            "tnum" => style.TABULAR_NUMS
+            _ => style.PROPORTIONAL_NUMS
+        }
+    }
+    set
+}
+
+/// The shorthand `text-decoration`: lines, a form, a color and a thickness in any order. What it leaves out is as it
+/// is without it.
+priv fn set_decoration(mut t: style.TextStyle, mut d: Draft, v: str) -> Option<bool> {
+    let lines = ""
+    let form: Option<style.LineForm> = .None
+    let tint: Option<style.Color> = .None
+    let width: Option<f64> = .None
+    let w = words(v)
+    if w.len() == 0 { return .None }
+    for word in w {
+        if is_word(word, "overline") { return refuse(mut d, .Unsupported) }
+        if is_word(word, "none") || is_word(word, "underline") || is_word(word, "line-through") {
+            lines.push("$word ")
+        } else if line_form(word) is .Some(x) && form is .None {
+            form = .Some(x)
+        } else if (is_word(word, "auto") || is_word(word, "from-font")) && width is .None {
+            width = .Some(0.0)
+        } else if own_color(mut d, word) is .Some(c) && tint is .None {
+            tint = .Some(c)
+        } else {
+            if width is .Some(_) { return .None }
+            width = .Some(positive(length(word))?)
+        }
+    }
+    t.decoration = if lines == "" { .None } else { decoration(lines)? }
+    if t.letters.is_some() || form.is_some() || tint.is_some() || width.is_some() {
+        t.letter { l =>
+            l.line_form = form ?? .Solid
+            l.line_color = tint ?? style.Color.current()
+            l.line_width = width ?? 0.0
+        }
+    }
+    .Some(true)
+}
+
+priv fn line_form(word: str) -> Option<style.LineForm> {
+    match std.text.ascii_lower_str(word) {
+        "solid" => .Some(.Solid)
+        "double" => .Some(.Double)
+        "dotted" => .Some(.Dotted)
+        "dashed" => .Some(.Dashed)
+        "wavy" => .Some(.Wavy)
+        _ => .None
+    }
 }
 
 /// Whether this is one of CSS's names for sizes, which depend on what a browser is set to.
@@ -106,27 +176,39 @@ priv fn set_lines(mut s: style.Style, mut d: Draft, name: str, v: str) -> Option
             if n < 0 { return .None }
             s.lines = std.num.min(n, 0xffffffffi64).to_u32()
         }
+        // Texts keep their spaces and line breaks in any case.
         "white-space" | "text-wrap" | "text-wrap-mode" => {
+            let pretty = word == "pretty" && name == "text-wrap"
             s.nowrap = match word {
-                "normal" if name == "white-space" => false
+                "normal" | "pre-wrap" | "break-spaces" if name == "white-space" => false
+                "pre" if name == "white-space" => true
                 "wrap" if name != "white-space" => false
                 "nowrap" => true
-                "pre" | "pre-wrap" | "pre-line" | "break-spaces" | "balance" | "pretty" | "stable" => { return refuse(mut d, .Unsupported) }
+                "pre-line" | "balance" | "stable" => { return refuse(mut d, .Unsupported) }
+                _ => if pretty { false } else { return .None }
+            }
+            if name == "text-wrap" && (pretty || s.text.letters.is_some()) { s.text.letter { l => l.pretty = pretty } }
+        }
+        "text-overflow" => {
+            s.cut = match word {
+                "ellipsis" => .End
+                "clip" => .Clip
+                "ellipsis-start" => .Start
+                "ellipsis-middle" => .Middle
                 _ => { return .None }
             }
-        }
-        "text-overflow" => match word {
-            "ellipsis" => { d.ellipsis = true }
-            "clip" | "ellipsis-start" | "ellipsis-middle" => { return refuse(mut d, .Unsupported) }
-            _ => { return .None }
+            d.ellipsis = word != "clip"
         }
         "user-select" | "-webkit-user-select" => {
-            s.selectable = match word {
-                "text" => true
-                "auto" | "none" => false
+            let on: Option<bool> = match word {
+                "text" => .Some(true)
+                "none" => .Some(false)
+                "auto" => .None
                 "all" | "contain" => { return refuse(mut d, .Unsupported) }
                 _ => { return .None }
             }
+            s.selectable = on ?? false
+            s.text.letter { l => l.select = on }
         }
         _ => { return .Some(false) }
     }

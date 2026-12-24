@@ -199,6 +199,33 @@ static void small_changes(void) {
     remove_all();
 }
 
+/* Something comes to cover a part of a control, which is drawn from then on, and in all of its place. Windows
+ * has to hear of that place, and not only of what covers it. */
+static void half_covered(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, W, H); ground(1, 0xf0f0f0ff);
+    create(2, 1, 0, BN_KIND_VIEW, 0); frame(2, 10, 10, 50, 50);
+    create(6, 1, 2, BN_KIND_CONTROL, 0); frame(6, 200, 400, 100, 30); control(6, BN_BUTTON, 0, "Real");
+    create(7, 1, 6, BN_KIND_VIEW, 0); frame(7, 400, 400, 60, 60); ground(7, 0x3366ccff);
+    end();
+    said(0);
+    settle();
+    begin(); ground(2, 0xff0000ff); end(); paint();
+    int before = bn_told_parts;
+    begin(); frame(7, 250, 390, 100, 60); end(); paint();
+    int covered = bn_told_parts;
+    BnPixmap half = on_window(205, 405, 40, 20);
+    int ink = 0;
+    for (int i = 0; i < half.w * half.h; i++) ink += (half.bits[i] & 0xffffff) != 0xf0f0f0;
+    check("a control that is covered in part shows where it is not", bn_find(6)->control->own && covered == 0 && ink > half.w * half.h / 2, "%d parts, %d dots", covered, ink);
+    free(half.bits);
+    settle();
+    begin(); frame(7, 400, 400, 60, 60); end(); paint();
+    check("and is a window again when nothing covers it", !bn_find(6)->control->own && bn_told_parts == 0, "%d parts", bn_told_parts);
+    check("where Windows hears of the changed parts alone", before == 1, "%d parts", before);
+    remove_all();
+}
+
 /* A part of what is blurred cannot be painted alone: it needs what is around that part. */
 static void blurred(void) {
     int wrong = 1, x = 0, y = 0;
@@ -231,6 +258,7 @@ void page_parts(void) {
     hand_to(538, 638);
     said(ANY);
     small_changes();
+    half_covered();
     inside_areas();
     random_pictures();
     blurred();

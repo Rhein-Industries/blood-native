@@ -42,6 +42,8 @@
 | Script | What it does |
 |---|---|
 | `scripts/check.sh` | Everything: types, lint, docs, tests, real widgets |
+| `scripts/check-gnustep.sh` | The checks of the AppKit host on Linux, with GNUstep in place of AppKit |
+| `scripts/first-mac.sh` | The first run of the AppKit host on a Mac, with a list of what to look at |
 | `scripts/test.py` | All tests, in parts that need less memory |
 | `scripts/docs.py` | Writes the samples of the docs into `docs/samples/`, checks links, and fills in the table below |
 | `scripts/gallery.py` | Writes `examples/gallery/main.blood` from the pages next to it |
@@ -90,6 +92,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/rig` | An app without a platform, for unit tests of components |
 | `packages/rows` | Choosing from a long list |
 | `packages/scrolling` | Scroll offsets and how they move, snapping, nested scrollers, anchors and scroll bars |
+| `packages/shell` | Programs on pseudo-terminals that run beside an app, on Linux and macOS |
 | `packages/structure` | Models that show and hide content |
 | `packages/style` | Colors and typed styles, shared by the UI, the components and the hosts |
 | `packages/surfaces` | Dialogs, sheets, alerts and toasts as plain state and geometry |

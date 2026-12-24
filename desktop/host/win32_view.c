@@ -922,6 +922,8 @@ static BOOL paint_all(const RECT *changed, int n) {
         bn_controls_begin();
         paint_part(window_box(), TRUE);
         BOOL again = bn_controls_settle() && turn < 2;
+        /* A control that is drawn by now, or no longer, changes in all of its place. */
+        if (again) n = 0;
         if (!bn_gfx_end(!again, changed, n)) return FALSE;
         if (!again) break;
     }

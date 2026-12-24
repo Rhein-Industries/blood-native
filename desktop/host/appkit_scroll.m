@@ -23,11 +23,13 @@
 + (BOOL)isCompatibleWithOverlayScrollers { return self == [BNScroller class]; }
 #endif
 - (BNScrollView *)area { return [self.superview isKindOfClass:[BNScrollView class]] ? (BNScrollView *)self.superview : nil; }
+/* AppKit does not see transforms. */
+- (NSPoint)place:(NSEvent *)e of:(BNView *)v { return v ? [self convertPoint:bn_local(v, e.locationInWindow) fromView:v] : [self convertPoint:e.locationInWindow fromView:nil]; }
 - (void)mouseDown:(NSEvent *)e {
     BNScrollView *s = self.area;
     BNView *v = s ? s->owner : nil;
     BOOL up = self.bounds.size.height >= self.bounds.size.width;
-    NSPoint at = [self convertPoint:e.locationInWindow fromView:nil];
+    NSPoint at = [self place:e of:v];
     NSRect knob = [self rectForPart:NSScrollerKnob];
     double p = up ? at.y : at.x, from = up ? NSMinY(knob) : NSMinX(knob), to = up ? NSMaxY(knob) : NSMaxX(knob);
     _held = p >= from && p <= to;
@@ -44,7 +46,7 @@
     BNView *v = s ? s->owner : nil;
     if (!_held || !v) return;
     BOOL up = self.bounds.size.height >= self.bounds.size.width;
-    NSPoint at = [self convertPoint:e.locationInWindow fromView:nil], now = bn_scrolled(v);
+    NSPoint at = [self place:e of:v], now = bn_scrolled(v);
     v->glide_since = 0;
     NSRect slot = [self rectForPart:NSScrollerKnobSlot], knob = [self rectForPart:NSScrollerKnob];
     double room = up ? slot.size.height - knob.size.height : slot.size.width - knob.size.width;

@@ -1,11 +1,11 @@
-// Ported from nsh crates/nsh-platform-macos/src/{popup,text}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh crates/nsh-core/src/core/cut_text.rs and nsh-platform-macos/src/popup.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* A text that was cut shows whole in a small window below it while the pointer rests on it. A tooltip
  * of the app's own goes first. Screen readers get the whole text from the view itself. */
 #import "appkit_host.h"
 #include <math.h>
 
 /* As the tooltips of `base`, which come after 500 ms, and a little later than those. */
-enum { REST = 600, WIDEST = 320, PAD_X = 6, PAD_Y = 3, BELOW = 4 };
+enum { REST = 600, AGAIN = 300, WIDEST = 464, MOST_LINES = 20, PAD_X = 8, PAD_Y = 6, BELOW = 4 };
 
 @interface BNHint : NSView {
 @public
@@ -30,6 +30,7 @@ enum { REST = 600, WIDEST = 320, PAD_X = 6, PAD_Y = 3, BELOW = 4 };
 static __weak BNView *rests; /* the cut text under the pointer */
 static NSTimer *patience;
 static NSPanel *panel;
+static double left = -1e9; /* when one went because the pointer moved on */
 
 static BOOL app_has_one(void) {
     for (BNView *v in bn_children(bn_stage)) if (v->access.role == BN_ROLE_TOOLTIP) return YES;
@@ -51,7 +52,8 @@ static void show(BNView *v) {
     if (!panel) panel = make_panel();
     BNHint *h = (BNHint *)panel.contentView;
     BnTextStyle small = {.size = (float)[NSFont toolTipsFontOfSize:0].pointSize};
-    h->text = [[BNText alloc] initWithString:v->text->plain style:small align:0];
+    h->text = [[BNText alloc] initWithString:[v->text->plain stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] style:small align:0];
+    h->text->head.lines = MOST_LINES;
     [h->text layOut:WIDEST slack:0];
     NSSize s = NSMakeSize(ceil(h->text->w) + 2 * PAD_X, ceil(h->text->h) + 2 * PAD_Y);
     NSRect at = bn_on_screen(v, v.bounds), all = (bn_window.screen ?: NSScreen.mainScreen).visibleFrame;
@@ -78,19 +80,22 @@ static void leave(void) {
     (void)t;
     patience = nil;
     BNView *v = rests;
-    if (v && v->text->cut && v.window && bn_window.isKeyWindow && !app_has_one()) show(v);
+    if (v && v->text.hides && v.window && bn_window.isKeyWindow && !app_has_one()) show(v);
 }
 @end
 
 void bn_hint_for(BNView *v) {
-    if (v && !(v->text && v->text->cut)) v = nil;
+    if (v && !v->text.hides) v = nil;
     if (v && v == rests) {
         if (panel.isVisible && app_has_one()) [panel orderOut:nil];
         return;
     }
+    if (panel.isVisible) left = bn_now();
     leave();
     if (!v) return;
     rests = v;
+    /* From row to row it comes at once. */
+    if (bn_now() - left < AGAIN) { [BNPatience over:nil]; return; }
     patience = [NSTimer timerWithTimeInterval:REST / 1000.0 target:[BNPatience class] selector:@selector(over:) userInfo:nil repeats:NO];
     [NSRunLoop.mainRunLoop addTimer:patience forMode:NSRunLoopCommonModes];
 }
@@ -98,6 +103,7 @@ void bn_hint_for(BNView *v) {
 void bn_hint_gone(BNView *v) {
     if (v ? rests == v : rests != nil || panel.isVisible) {
         BNView *was = rests;
+        left = -1e9;
         leave();
         /* After a press or a key it stays away until the pointer has been elsewhere. */
         if (!v) rests = was;

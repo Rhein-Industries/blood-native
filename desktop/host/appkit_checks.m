@@ -463,6 +463,11 @@ static void fields(void) {
     CHECK(bn_focus(bn_find(5)));
     key('a', 0); key(13, 0); key('b', 0); run(1);
     CHECK([bn_field_text(bn_find(5)) isEqual:@"a\nb"]); CHECK(number_of(BN_EV_SUBMIT) == 0);
+    /* With Control it is the app's. */
+    [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSMakePoint(0, 0) modifierFlags:NSEventModifierFlagControl timestamp:0 windowNumber:bn_window.windowNumber context:nil characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:0x24] atStart:YES];
+    [NSApp nextEventMatchingMask:NSEventMaskFromType(NSEventTypeKeyDown) untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES];
+    [(id<NSTextViewDelegate>)bn_find(5) textView:(NSTextView *)bn_find(5)->edit doCommandBySelector:@selector(insertLineBreak:)]; run(1);
+    CHECK([bn_field_text(bn_find(5)) isEqual:@"a\nb"]); CHECK(number_of(BN_EV_KEY) == 1); CHECK(event(BN_EV_KEY, 5)->mods == BN_CTRL);
     CHECK(bn_focus(bn_find(4)));
     key(13, 0); run(1);
     CHECK(number_of(BN_EV_SUBMIT) == 1);

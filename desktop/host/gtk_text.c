@@ -119,6 +119,22 @@ G_GNUC_END_IGNORE_DEPRECATIONS
     return l;
 }
 
+float bn_text_shift(PangoLayout *l, float room) {
+    if (pango_layout_get_width(l) >= 0) return 0;
+    PangoAlignment at = pango_layout_get_alignment(l);
+    gboolean turned;
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    turned = pango_find_base_dir(pango_layout_get_text(l), -1) == PANGO_DIRECTION_RTL;
+G_GNUC_END_IGNORE_DEPRECATIONS
+    int w;
+    pango_layout_get_size(l, &w, NULL);
+    float free = room - (float)w / PANGO_SCALE;
+    if (at == PANGO_ALIGN_CENTER) return free > 0 ? free / 2 : 0;
+    gboolean right = (at == PANGO_ALIGN_RIGHT) != turned;
+    /* What is too long goes on where its lines end. */
+    return right && (free > 0 || turned) ? free : 0;
+}
+
 /* ---- sizes ---- */
 
 static void sizes_of(PangoLayout *l, double *w, double *h, double *baseline) {

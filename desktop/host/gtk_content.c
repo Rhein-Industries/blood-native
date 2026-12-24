@@ -463,6 +463,7 @@ const char *bn_link_at(BnView *v, double x, double y) {
     if (!v->links || !v->layout) return NULL;
     graphene_rect_t r = bn_inside(v, &v->look, v->frame.w, v->frame.h);
     if (pango_layout_get_width(v->layout) >= 0) pango_layout_set_width(v->layout, bn_units(r.size.width + 0.6));
+    x -= bn_text_shift(v->layout, r.size.width);
     int at, trailing;
     if (!pango_layout_xy_to_index(v->layout, bn_units(x - r.origin.x), bn_units(y - r.origin.y), &at, &trailing)) return NULL;
     for (guint i = 0; i < v->links->len; i++) {

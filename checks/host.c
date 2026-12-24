@@ -773,6 +773,42 @@ static void label(uint64_t id, const char *text) {
     u32(0x202020ff); f32(14); u16(400); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
 }
 
+/* Where in a box 300 points wide a text begins, seen from the left, and where it ends. */
+static void reach_of(const char *text, uint8_t align, int *from, int *to) {
+    begin();
+    label(1, text);
+    guint at = 4 + 1 + 8 + 4; /* the version, the operation, the view and the length */
+    out->data[at] = align;
+    BnIn in = {out->data + at, out->data + out->len, 0};
+    PangoLayout *l = bn_text_layout(bn_pango(), &in, NULL, 300, NULL);
+    PangoRectangle r;
+    pango_layout_get_pixel_extents(l, NULL, &r);
+    *from = r.x;
+    *to = r.x + r.width;
+    g_object_unref(l);
+}
+
+/* Texts begin at the side where the window's language does, whatever they are written in. */
+static void sides(void) {
+    static const char *const texts[] = {"Open the file", "\u05e4\u05ea\u05d7 \u05e7\u05d5\u05d1\u05e5", "123"};
+    GtkTextDirection usual = gtk_widget_get_default_direction();
+    for (int rtl = 0; rtl < 2; rtl++) {
+        gtk_widget_set_default_direction(rtl ? GTK_TEXT_DIR_RTL : GTK_TEXT_DIR_LTR);
+        bn_pango_reset();
+        gboolean fine = TRUE;
+        for (guint i = 0; i < G_N_ELEMENTS(texts); i++) {
+            int from, to;
+            reach_of(texts[i], BN_ALIGN_START, &from, &to);
+            fine = fine && (rtl ? to >= 299 && from > 150 : from == 0 && to < 150);
+            reach_of(texts[i], BN_ALIGN_END, &from, &to);
+            fine = fine && (rtl ? from == 0 && to < 150 : to >= 299 && from > 150);
+        }
+        check(fine, rtl ? "texts begin at the right in a window that is read from there" : "texts begin at the left");
+    }
+    gtk_widget_set_default_direction(usual);
+    bn_pango_reset();
+}
+
 /* Applies the buffer, waits for the frame, and returns how long both took. */
 static double shown_after(void) {
     double from = bn_now();
@@ -835,12 +871,15 @@ int main(int argc, char **argv) {
         modal();
         ends();
         drawings(50 * seeds);
+        sides();
         extremes();
         cut_short();
         broken_bytes(100 * seeds);
         random_updates(seeds, 60);
     } else if (!strcmp(mode, "drawings")) {
         drawings(50 * seeds);
+    } else if (!strcmp(mode, "sides")) {
+        sides();
     } else if (!strcmp(mode, "speed")) {
         speed();
     } else if (!strcmp(mode, "extremes")) {

@@ -279,7 +279,8 @@ def check_links(pages, files):
             for code in re.findall(r"`([^`]+)`", line):
                 if re.fullmatch(r"[\w.-]+(/[\w.-]+)*/?", code) and "/" in code and code.split("/")[0] in tops:
                     count += 1
-                    if code.rstrip("/") not in files and code.rstrip("/") not in folders: problem(page, n, f"there is no `{code}`")
+                    here = page.parent.relative_to(ROOT).as_posix() + "/"
+                    if not any(p + code.rstrip("/") in files | folders for p in ("", here)): problem(page, n, f"there is no `{code}`")
     return web, count
 
 

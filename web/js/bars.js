@@ -91,6 +91,17 @@ export class Bars {
     }
   }
 
+  /** Whether the mouse at `e` is by one of the bars, shown or not. */
+  near(e) {
+    const grab = 12 * this.scale()
+    return this.bars.some((b) => {
+      if (b.el.style.display === 'none') return false
+      const r = b.el.getBoundingClientRect()
+      const [along, across, from, to, edge] = b.down ? [e.clientY, e.clientX, r.top, r.bottom, r.right] : [e.clientX, e.clientY, r.left, r.right, r.bottom]
+      return across >= edge - grab && across <= edge && along >= from - 4 && along <= to + 4
+    })
+  }
+
   /** Shows them for a moment. */
   show() {
     if (!this.bars.length) return

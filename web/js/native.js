@@ -347,7 +347,7 @@ export class App {
     document.addEventListener('freeze', () => this.rest(true), { signal })
     document.addEventListener('resume', () => this.rest(false), { signal })
     document.addEventListener('fullscreenchange', tell, { signal })
-    window.addEventListener('languagechange', () => { this.tellLocale(); this.tellFacts() }, { signal })
+    window.addEventListener('languagechange', () => { this.tellLocale(); this.tellFacts(); this.tellEnv() }, { signal })
     // A keyboard on screen covers part of the page without changing its size.
     window.visualViewport?.addEventListener('resize', tell, { signal })
     window.visualViewport?.addEventListener('scroll', () => { if (this.insets() !== this.inset) tell() }, { signal })
@@ -409,7 +409,10 @@ export class App {
     this.lookAgain(shown)
     const [dark, still, contrast, touch] = this.media.map((m) => m.matches)
     const theme = this.root.classList.contains('bn-dark') || (dark && !this.root.classList.contains('bn-light'))
-    const rtl = getComputedStyle(this.root).direction === 'rtl'
+    // A page that says nothing about its direction leaves it to the user's language.
+    const styled = getComputedStyle(this.root).direction === 'rtl'
+    const rtl = styled || (!saysDirection(this.root) && rightToLeft(navigator.language || 'en'))
+    box.dir = rtl && !styled ? 'rtl' : ''
     if (this.env.dark !== undefined && this.env.dark !== theme) this.views.redraw()
     // As on every page, with a mouse all text can be selected.
     this.root.classList.toggle('bn-choose', !touch && this.options.selection !== false)
@@ -476,6 +479,9 @@ export class App {
       queueMicrotask(() => {
         place.textContent = place.textContent === place.bnSaid ? `${place.bnSaid}\u00a0` : place.bnSaid
         place.bnSaid = ''
+        // Whoever reads the page later does not come upon it.
+        clearTimeout(place.bnClear)
+        place.bnClear = setTimeout(() => { place.textContent = '' }, ANNOUNCE_CLEAR)
       })
     }
   }
@@ -518,6 +524,29 @@ export class App {
     const address = url.split('#')[0]
     if (this.files.delete(address)) URL.revokeObjectURL(address)
   }
+}
+
+/** How long what was announced stays on the page, in milliseconds. */
+const ANNOUNCE_CLEAR = 7000
+
+/** Whether something around `el`, or `el` itself, has a `dir`. */
+function saysDirection(el) {
+  for (; el; el = el.parentElement ?? el.getRootNode().host) if (el.hasAttribute('dir')) return true
+  return false
+}
+
+/** Whether the script of `locale` is written from right to left. */
+function rightToLeft(locale) {
+  try {
+    const l = new Intl.Locale(locale)
+    const info = l.getTextInfo?.() ?? l.textInfo
+    if (info?.direction) return info.direction === 'rtl'
+    const { script } = l.maximize()
+    if (script) return ['Arab', 'Hebr', 'Thaa', 'Syrc', 'Nkoo', 'Adlm', 'Rohg'].includes(script)
+  } catch {
+    // No such tag.
+  }
+  return /^(ar|he|iw|fa|ur|ps|sd|ug|yi|dv|ckb|syr)(-|$)/i.test(locale)
 }
 
 /**

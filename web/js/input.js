@@ -61,7 +61,6 @@ export class Input {
     /** What each key types without modifiers, as far as the browser or the user has shown. */
     this.bases = new Map()
     this.stop = new AbortController()
-    latest = this
   }
 
   listen(target, names, on, options = {}) {
@@ -70,6 +69,7 @@ export class Input {
 
   start() {
     const { root } = this
+    latest = this
     this.listen(root, 'pointerdown focusin', () => { latest = this }, { capture: true })
     this.listen(document, 'pointerdown focusin', (e) => { this.entered = e.composedPath().includes(root) }, { capture: true })
     this.listen(root, 'pointermove pointerover', (e) => { if (e.pointerType === 'mouse') this.mouse = [e.clientX, e.clientY] }, { passive: true })

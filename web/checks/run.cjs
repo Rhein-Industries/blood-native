@@ -448,11 +448,21 @@ async function checkOwn(browser) {
   check('the app calls functions the page brings along', [await log(page), await page.evaluate(() => told)], [['own 45 QUIET'], ['answer from the app 12']])
   await page.evaluate(() => app.send('knock', 'who'))
   check('  a message reaches the views, too', (await log(page)).sort(), ['knock 0 who', 'post who'])
+  check('  random numbers are the browser\'s', await page.evaluate(() => {
+    const at = app.exports.blood_alloc(32, 1)
+    app.bytesAt(at, 32).fill(0)
+    const answers = [app.imports.getentropy(at, 32), app.imports.getentropy(at, 257)]
+    return [answers, app.bytesAt(at, 32).some((b) => b !== 0)]
+  }), [[0, -1], true])
   check('  names of the host are taken', await page.evaluate(async () => {
     const { run } = await import('./js/native.js')
     const el = document.body.appendChild(document.createElement('div'))
     return run('app.wasm', el, { imports: { bn_apply() {} }, notices: false }).catch((e) => e.message)
   }), 'native: imports may not be named bn_apply, as names from bn_ on are taken')
+  await page.evaluate(() => { window.old = true })
+  await page.keyboard.press('r')
+  await page.waitForFunction(() => !window.old && window.app?.exports)
+  check('an app can start again', await page.evaluate(() => app.closed), undefined)
   await page.context().close()
   const other = await open(browser)
   await other.evaluate(() => { app.exports.check_pictures(app.handle); app.tellEnv() })
@@ -1046,6 +1056,8 @@ async function checkAsked(browser) {
     app.exports.check_pictures(app.handle)
     app.tellEnv()
   })
+  // Until the pictures above are there and nothing moves any more.
+  await page.waitForTimeout(600)
   const links = page.locator('.bn a')
   check('only a link that leads somewhere is one', await links.evaluateAll((all) => all.map((a) => a.getAttribute('href'))), ['https://example.com/a', null])
   await page.evaluate(() => { view('page/links').wants = 1 })
@@ -1167,7 +1179,7 @@ async function checkPictures(browser) {
       const img = new Image()
       img.src = `data:image/png;base64,${shot}`
       await img.decode()
-      const c = new OffscreenCanvas(img.width, img.height).getContext('2d')
+      const c = Object.assign(document.createElement('canvas'), { width: img.width, height: img.height }).getContext('2d')
       c.drawImage(img, 0, 0)
       const at = (key, x, y) => { const r = view(`page/${key}`).el.getBoundingClientRect(); return [...c.getImageData(Math.round((r.x + x) * 2), Math.round((r.y + y) * 2), 1, 1).data.slice(0, 3)].map((x) => x.toString(16).padStart(2, '0')).join('') }
       // The free image is 20 by 10 points in the middle of 60 by 40.

@@ -133,9 +133,16 @@ export class App {
         this.wait = wait
         this.used = used !== 0
         this.over = quit !== 0
+        this.again = quit === 2
         if (frame !== 0) this.wantFrame()
       },
       ...this.page.imports,
+      // As in C: random bytes for an app that asks `std.sys.Random`, up to 256 at once.
+      getentropy: (at, len) => {
+        if (len >>> 0 > 256) return -1
+        crypto.getRandomValues(this.bytesAt(at, len))
+        return 0
+      },
     }
   }
 
@@ -193,7 +200,13 @@ export class App {
       this.busy = false
     }
     this.measurer.rest()
-    if (this.over) { this.close(); this.options.onQuit?.(); return }
+    if (this.over) {
+      this.close()
+      // Starting again is loading the page again, with all that is new on the server.
+      if (this.again) location.reload()
+      else this.options.onQuit?.()
+      return
+    }
     clearTimeout(this.timer)
     if (this.wait >= 0) this.timer = setTimeout(() => this.post({ kind: Ev.IDLE }), Math.min(Math.ceil(this.wait), LONGEST))
   }
@@ -280,7 +293,7 @@ export class App {
   tellFacts() {
     const facts = {
       background: document.hidden ? 1 : 0, languages: navigator.languages?.join(',') || 'en', time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? '',
-      network: navigator.onLine === false ? 'none' : 'other', can: 'announce',
+      network: navigator.onLine === false ? 'none' : 'other', can: 'announce restart',
       // Told again whenever the page is looked at again, as the user may have travelled.
       clock: `${Date.now()} ${-new Date().getTimezoneOffset()}`,
     }
@@ -421,13 +434,15 @@ export async function run(source, root, options = {}) {
   root.classList.add('bn-root')
   addSheet(root)
   notice?.loading()
+  let app = null
   try {
     const module = await load(source)
-    const app = new App(root, options)
+    app = new App(root, options)
     if (options.theme) app.setTheme(options.theme)
     app.start((await WebAssembly.instantiate(module, { env: app.imports })).exports)
     return app
   } catch (error) {
+    app?.close()
     root.classList.toggle('bn-root', !!notice)
     notice?.failed(error, false)
     throw error

@@ -589,3 +589,198 @@ test "a view that is made anew is not scrolled, also while the pointer is over i
         assert r.place(["list", "row"]).y == 0.0 && r.a.scene.mem.state(id(["list"])) == State {}
     }
 }
+
+// ---- what comes and goes ----
+
+/// The part is there as soon as its title was measured, which another title has to be first.
+priv fn draw_titled(s: Edge, mut v: View<str>) {
+    let title = "Title ${s.step}"
+    if v.width_of(title, style.TextStyle {}).is_none() || s.many == 9 { return }
+    v.view("part", style.new()) { mut v =>
+        v.on_appear("seen")
+        v.on_gone("gone")
+        v.on_change("many", s.many, "many ${s.many}")
+        v.every("beat", 100.0, "beat")
+        v.text("t", title)
+    }
+}
+
+/// Lets the messages come that are due.
+priv fn EdgeRun.catch_up(mut r: EdgeRun, draw: (Edge, mut View<str>) -> ()) needs { Gauge } {
+    for _ in 0..8u64 { if r.a.patience(r.now) != 0.0 { return }; let _ = r.a.catch_up(r.now, draw, on_edge) }
+}
+
+test "what is only gone while a text is measured was never gone" {
+    provide { Gauge.Estimate } {
+        let r = edge(Edge {}, draw_titled)
+        r.catch_up(draw_titled)
+        assert r.a.state.heard == ["seen"]
+        for i in 1..=5u64 {
+            r.now += 20.0
+            r.a.state.step = i
+            r.a.state.many = i % 2
+            let _ = r.tell(.Frame, draw_titled)
+            r.catch_up(draw_titled)
+        }
+        // No change is missed, and its beat goes on: the first one comes after 100 ms.
+        assert r.a.state.heard == ["seen", "many 1", "many 0", "many 1", "many 0", "many 1", "beat"]
+        r.a.state.many = 9
+        let _ = r.tell(.Frame, draw_titled)
+        r.catch_up(draw_titled)
+        assert r.a.state.heard.len() == 8 && r.a.state.heard[7] == "gone"
+    }
+}
+
+/// A part that a press takes away or brings back.
+priv fn draw_coming(s: Edge, mut v: View<str>) {
+    v.button("toggle", "Toggle", "toggle")
+    if s.step % 2 == 0 { v.view("part", style.new()) { mut v => v.on_appear("seen"); v.on_gone("gone") } }
+}
+priv fn on_coming(mut s: Edge, move msg: str, mut _cx: Cx<str>) {
+    if msg == "toggle" { s.step += 1 } else { s.heard.push(move msg) }
+}
+
+test "a part that is gone says so before it is there again" {
+    provide { Gauge.Estimate } {
+        let a: Session<Edge, str> = Session.new(Edge {}, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_coming, on_coming)
+        // A host may be told of the next press before it asks for what else is due.
+        for i in 1..=4u64 { let _ = a.handle(.Input(Event { id: id(["toggle"]), input: .Press {} }), i.to_f64(), draw_coming, on_coming) }
+        assert a.state.heard == ["seen", "gone", "seen", "gone", "seen"]
+        assert a.patience(4.0) < 0.0
+    }
+}
+
+test "an event on its way brings no news of a picture that nobody saw" {
+    provide { Gauge.Estimate } {
+        let a: Session<Edge, str> = Session.new(Edge { step: 1 }, Env {})
+        let _ = a.handle(.Env(Env {}), 0.0, draw_coming, on_coming)
+        // Something else changed the state, such as a file that was read, and there was no frame since.
+        a.state.step = 0
+        let _ = a.handle(.Input(Event { id: id(["toggle"]), input: .Press {} }), 1.0, draw_coming, on_coming)
+        assert a.state.step == 1 && a.state.heard.is_empty()
+    }
+}
+
+priv fn draw_two_fields(_s: Edge, mut v: View<str>) {
+    for name in ["first", "second"] {
+        v.field("name", Field {}, style.new()) { move t => t }
+        v.on_submit("name", name.clone())
+    }
+}
+
+test "Enter is heard in the second field of the same name, too" {
+    provide { Gauge.Estimate } {
+        let r = edge(Edge {}, draw_two_fields)
+        for i in 0..2u64 { let _ = r.tell(.Input(Event { id: child_id(ROOT, "name", i), input: .Submit }), draw_two_fields) }
+        assert r.a.state.heard == ["first", "second"]
+    }
+}
+
+priv fn draw_fading(s: Edge, mut v: View<str>) {
+    let look = style.new().size(20.0, 20.0).opacity(if s.step == 0 { 1.0 } else { 0.5 })
+    v.view("box", look.transition(style.Transition { ms: 50.0, props: style.TRANSITION_OPACITY })) { mut _v => () }
+    v.on_transition_end("box", "ended")
+}
+
+test "the end of a transition is heard whatever the host has to say at that time" {
+    provide { Gauge.Estimate } {
+        for k in 0..4u64 {
+            let r = edge(Edge {}, draw_fading)
+            r.a.state.step = 1
+            let _ = r.tell(.Frame, draw_fading)
+            r.now += 60.0
+            let _ = r.tell(match k { 0 => .Input(Event { id: ROOT, input: .Key(Key { key: "q" }) }), 1 => .Told([]), 2 => .Reopen, _ => .Back(Back { phase: .Start, progress: 0.0 }) }, draw_fading)
+            assert r.a.state.heard == ["ended"]
+            assert r.a.scene.mem.passed.is_empty() && !r.a.needs_frame()
+        }
+    }
+}
+
+// ---- children that are wrapped ----
+
+@derive(Copy) priv enum Wrapped { A }
+
+test "what is wrapped is seen in its place at once, also inside of what is wrapped again" {
+    provide { Gauge.Estimate } {
+        let v = View.new<Wrapped>(Memory.new(), .None, [])
+        let outer = v.open("outer", style.new())
+        for i in 0..3u64 {
+            let _ = v.open("c$i", style.new(), FOCUSABLE | TAB_STOP)
+            v.text("t", "$i")
+            v.close()
+        }
+        let all = v.children()
+        // The last one first: neither the order nor what a list of them says depends on it.
+        let cell2 = v.wrap(all[2], "cell-2", style.new()) ?? 0
+        let cell0 = v.wrap(all[0], "cell-0", style.new()) ?? 0
+        let again = v.wrap(cell0, "again", style.new()) ?? 0
+        assert v.children() == [again, all[1], cell2]
+        // What sits in a cell is no child of the container any more, and nobody wraps it a second time there.
+        assert v.wrap(all[0], "twice", style.new()).is_none() && v.wrap(12345, "nobody", style.new()).is_none()
+        assert v.is_inside(all[0], again) && v.is_inside(all[0], cell0) && v.is_inside(all[0], outer) && v.is_inside(cell0, again)
+        assert !v.is_inside(again, all[0]) && !v.is_inside(all[1], again) && !v.is_inside(all[0], cell2) && !v.is_inside(all[2], all[0])
+        assert [s.id for s in v.tab_stops()] == all
+        let said: Vec<str> = []
+        for part in v.texts_in(outer) { said.push(v.text_of(part)) }
+        assert said == ["0", "1", "2"]
+        assert v.texts_in(again).len() == 1 && v.texts_in(cell2).len() == 1 && v.texts_in(all[1]).len() == 1
+        // One that is opened behind them is filled as ever, and has cells of its own.
+        let _ = v.open("more", style.new())
+        v.text("t", "3")
+        let own = v.wrap(v.children()[0], "cell", style.new()) ?? 0
+        assert v.children() == [own]
+        v.close()
+        v.close()
+        let (nodes, _, _) = View.finish(move v)
+        assert [n.key.clone() for n in nodes] == ["", "outer", "again", "cell-0", "c0", "t", "c1", "t", "cell-2", "c2", "t", "more", "cell", "t"]
+        for i in 1..nodes.len() { assert nodes[i].up < i && nodes[i].parent == nodes[nodes[i].up].id }
+    }
+}
+
+// ---- overlays of what is hidden ----
+
+/// A page that is covered while `step` is 1, one that takes no room while it is 2, and a dialog open on it.
+priv fn draw_covered(s: Edge, mut v: View<str>) {
+    v.pressable("new", style.new().size(50.0, 50.0), "new") { mut v => v.text("t", "New") }
+    let page = style.new().size(100.0, 100.0)
+    if s.step == 1 { page.look.hidden = true }
+    if s.step == 2 { page.box.display = .None }
+    v.view("page", move page) { mut v =>
+        v.overlay("dialog", Anchor { side: .Center }, style.new().size(80.0, 40.0), "closed", MODAL) { mut v =>
+            v.pressable("ok", style.new().size(20.0, 20.0), "ok") { mut v => v.text("t", "OK") }
+            v.overlay("menu", Anchor { to: v.id_of("ok") }, style.new().size(20.0, 20.0), "menu closed") { mut v => v.text("t", "More") }
+        }
+    }
+}
+
+test "what is open on a page that is hidden is gone from the window until the page shows again" {
+    provide { Gauge.Estimate } {
+        let r = edge(Edge {}, draw_covered)
+        r.use_core_keys(draw_covered)
+        let new = id(["new"])
+        let ok = id(["page", "dialog", "ok"])
+        let _ = r.focus(ok, draw_covered)
+        assert !r.a.scene.mem.is_reachable(new) && r.a.scene.mem.is_reachable(ok)
+        for step in 1..3u64 {
+            r.a.state.step = step
+            let _ = r.focus(ok, draw_covered)
+            assert r.a.scene.mem.is_reachable(new) && !r.a.scene.mem.is_reachable(ok)
+            for overlay in [id(["page", "dialog"]), id(["page", "dialog", "menu"])] {
+                let i = r.a.scene.find(overlay) ?? 0
+                assert r.a.scene.nodes[i].look.hidden && r.a.scene.nodes[i].wants & (MODAL | TAKES_FOCUS) == 0
+            }
+            assert r.a.scene.stops(ROOT) == [new]
+            // Neither Escape nor going back closes what nobody sees.
+            let _ = r.input(["new"], .Key(Key { key: "Escape" }), draw_covered)
+            assert r.a.state.heard.is_empty() && r.a.scene.back_goes_to().is_none()
+            r.a.state.step = 0
+            let back = r.tell(.Frame, draw_covered)
+            assert !r.a.scene.mem.is_reachable(new) && r.a.scene.mem.is_reachable(ok)
+            // It takes the focus as it did when it was opened.
+            assert back.commands.any { c => c is .Focus(at) && at == ok }
+        }
+        let _ = r.input(["page", "dialog", "ok"], .Key(Key { key: "Escape" }), draw_covered)
+        assert r.a.state.heard == ["menu closed"]
+    }
+}

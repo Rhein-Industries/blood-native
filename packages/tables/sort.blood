@@ -1,0 +1,241 @@
+// Ported from nsh crates/nsh-base/src/{sort,data_table/controller}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace tables
+
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Ascending,
+    Descending,
+}
+
+/// One column a table is sorted by.
+@derive(Eq, Show)
+pub struct Sort {
+    pub key: str,
+    pub direction: Direction = .Ascending,
+}
+
+/// How a column's values are compared. Gaps, NaN and empty texts come last in either direction.
+@derive(Eq, Show)
+pub enum Compare {
+    /// Numbers by size, then texts by their characters, then false and true.
+    Auto,
+    /// Numbers by size. A text counts as the number written at its start, so "+1.2%" is 1.2 and
+    /// "1,250 km" is 1250; other texts are gaps.
+    Number,
+    /// The texts that show, by their characters: "B" comes before "a".
+    Text,
+    /// As `Text`, with capitals and small letters alike.
+    Caseless,
+    /// As `Caseless`, with the numbers inside a text compared as numbers: "file 9" comes before
+    /// "file 10".
+    Natural,
+    /// By how many characters the text has.
+    Length,
+    /// By the place in this list, such as ["low", "medium", "high"]; other texts come after those
+    /// in it, and before them in descending order.
+    List(Vec<str>),
+}
+
+/// The direction `key` is sorted in, if it is.
+pub fn sorted_by(sorts: Vec<Sort>, key: str) -> Option<Direction> {
+    for sort in sorts {
+        if sort.key == key {
+            return .Some(sort.direction)
+        }
+    }
+    .None
+}
+
+/// The sorts after a press on the sort button of `key`: it goes from unsorted to ascending, to
+/// descending, and back. The other columns stop sorting, unless `add`: then `key` joins them as
+/// the last to decide.
+pub fn next_sorts(sorts: Vec<Sort>, key: str, add: bool) -> Vec<Sort> {
+    let direction: Option<Direction> = match sorted_by(sorts, key) {
+        .None => .Some(.Ascending),
+        .Some(.Ascending) => .Some(.Descending),
+        .Some(.Descending) => .None,
+    }
+    let next: Vec<Sort> = []
+    let placed = false
+    if add {
+        for sort in sorts {
+            if sort.key != key {
+                next.push(sort.clone())
+            } else if direction is .Some(to) && !placed {
+                next.push(Sort { key: key.clone(), direction: to })
+                placed = true
+            }
+        }
+    }
+    if direction is .Some(to) && !placed {
+        next.push(Sort { key: key.clone(), direction: to })
+    }
+    next
+}
+
+/// The rows' numbers in the order `sorts` gives them. The first sort decides, the next one among
+/// rows that are equal for it, and so on; rows equal for all of them keep their order. Pass the
+/// result to `Rows.pick`.
+///
+/// Each value is prepared once, so sorting many rows doesn't read their texts again and again.
+pub fn Rows.order(rows: Rows, columns: Vec<Column>, sorts: Vec<Sort>) -> Vec<u64> {
+    let order: Vec<u64> = [r for r in 0..rows.count]
+    if sorts.is_empty() {
+        return order
+    }
+    let keys: Vec<Vec<SortKey>> = []
+    let down: Vec<bool> = [s.direction is .Descending for s in sorts]
+    for sort in sorts {
+        let position = columns.find_index { c => c.key == sort.key } ?? columns.len()
+        let compare: Compare = if position < columns.len() { columns[position].compare.clone() } else { .Auto }
+        let made: Vec<SortKey> = Vec.with_capacity(rows.count)
+        for r in 0..rows.count {
+            made.push(if value_at(rows, r, sort.key, position) is .Some(value) {
+                sort_key(value, compare)
+            } else {
+                gap()
+            })
+        }
+        keys.push(move made)
+    }
+    order.sort_by { a, b => compare_rows(keys, down, a, b) }
+    order
+}
+
+/// A value prepared for comparing: by group, then by number, then by text.
+priv struct SortKey {
+    priv group: u8 = 0,
+    priv number: f64 = 0.0,
+    priv text: str = "",
+}
+
+/// The group of gaps, which comes last in both directions.
+priv const GAP: u8 = 9
+
+priv fn gap() -> SortKey {
+    SortKey { group: GAP }
+}
+
+priv fn compare_rows(keys: Vec<Vec<SortKey>>, down: Vec<bool>, a: u64, b: u64) -> Ordering {
+    for i in 0..keys.len() {
+        let x = keys[i].get_view(a)
+        let y = keys[i].get_view(b)
+        if x is .Some(p) && y is .Some(q) {
+            let by = compare_keys(p, q)
+            if !(by is .Equal) {
+                let last = p.group == GAP || q.group == GAP
+                return if down[i] && !last { by.reverse() } else { by }
+            }
+        }
+    }
+    .Equal
+}
+
+priv fn compare_keys(a: SortKey, b: SortKey) -> Ordering {
+    if a.group != b.group {
+        a.group.cmp(b.group)
+    } else if a.number != b.number {
+        a.number.cmp(b.number)
+    } else {
+        a.text.cmp(b.text)
+    }
+}
+
+priv fn sort_key(value: Value, compare: Compare) -> SortKey {
+    let text = value.text()
+    if text.is_empty() {
+        return gap()
+    }
+    match compare {
+        .Auto => match value {
+            .Number(x) => SortKey { number: x },
+            .Text(_) => SortKey { group: 1, text: move text },
+            .Bool(on) => SortKey { group: if on { 3 } else { 2 } },
+            .Empty => gap(),
+        },
+        .Number => match value {
+            .Number(x) => SortKey { number: x },
+            .Bool(on) => SortKey { number: if on { 1.0 } else { 0.0 } },
+            .Text(_) => if leading_number(text) is .Some(x) { SortKey { number: x } } else { gap() },
+            .Empty => gap(),
+        },
+        .Text => SortKey { text: move text },
+        .Caseless => SortKey { text: text.lower() },
+        .Natural => SortKey { text: natural(text.lower()) },
+        .Length => SortKey { number: length(text) },
+        .List(order) => {
+            let at = order.find_index { it => it == text }
+            if at is .Some(i) { SortKey { number: i.to_f64() } } else { SortKey { group: 1, text: move text } }
+        },
+    }
+}
+
+priv fn length(text: str) -> f64 {
+    let n: u64 = 0
+    for _c in text.chars() {
+        n += 1
+    }
+    n.to_f64()
+}
+
+/// The number written at the start of `text`, with a sign, commas between its digits, and a point.
+priv fn leading_number(text: str) -> Option<f64> {
+    let kept = ""
+    let digits = false
+    let point = false
+    for c in text.trim_start().chars() {
+        if c >= '0' && c <= '9' {
+            digits = true
+            kept.push_scalar(c)
+        } else if (c == '-' || c == 0x2212) && kept.is_empty() {
+            kept.push("-")
+        } else if c == '.' && !point {
+            point = true
+            kept.push(if digits { "." } else { "0." })
+        } else if !((c == '+' && kept.is_empty()) || (c == ',' && digits && !point)) {
+            break
+        }
+    }
+    if !digits {
+        return .None
+    }
+    if kept.ends_with(".") {
+        kept.push("0")
+    }
+    let x = std.num.parse_f64(kept) catch { std.Malformed => return .None }
+    .Some(x)
+}
+
+/// `text` with every run of digits led by its length, so that comparing characters compares the
+/// numbers: a longer run is a greater number. The length is written in digits that keep their own
+/// order (8, then 90, 91, .. 98, 990, ..), so a number still sorts among characters as a digit.
+priv fn natural(text: str) -> str {
+    let out = ""
+    let run = ""
+    for c in text.chars() {
+        if c >= '0' && c <= '9' {
+            if run == "0" {
+                run = ""
+            }
+            run.push_scalar(c)
+        } else {
+            push_run(mut out, run)
+            run = ""
+            out.push_scalar(c)
+        }
+    }
+    push_run(mut out, run)
+    out
+}
+
+priv fn push_run(mut out: str, run: str) {
+    if run.is_empty() {
+        return
+    }
+    let n = run.len()
+    while n >= 9 {
+        out.push("9")
+        n -= 9
+    }
+    out.push("$n$run")
+}

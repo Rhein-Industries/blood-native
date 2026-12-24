@@ -8,7 +8,7 @@ namespace console
 priv const WHEEL_ROWS: i64 = 3
 priv const WHEEL_COLS: i64 = 6
 /// Presses this close together, in milliseconds, count as a double click.
-priv const CLICK_MS: f64 = 500.0
+const CLICK_MS: f64 = 500.0
 
 /// What the mouse did, at a cell.
 @derive(Copy, Eq, Show) pub enum Act { Down, Up, Move, WheelUp, WheelDown, WheelLeft, WheelRight, Leave }
@@ -38,6 +38,8 @@ pub enum Errand {
     Open(str)
     /// Ask for what another program put into the clipboard and give it to `Stage.hand`.
     Fetch(u64)
+    /// Read the log for `Stage.show_log`.
+    Log
     /// For what is around the app: see `native.Outside`.
     Post(native.Post)
 }
@@ -55,8 +57,9 @@ pub struct Stage {
     pub errands: Vec<Errand> = []
     /// The screen has to be painted again.
     pub stale: bool = true
-    /// The user asked for the messages that programs left on standard error and in the log.
-    pub shows_log: bool = false
+    /// The open log, and that Ctrl+H came, so that the next key may open it.
+    log: Option<LogPanel> = .None
+    priv helps: bool = false
     pub desk: Desk = Desk {}
     /// Whether the terminal has the keyboard.
     pub active: bool = true
@@ -264,7 +267,7 @@ priv fn holds_focus(n: native.Node, link: u64) -> bool {
 priv fn is_tab_stop(n: native.Node) -> bool { is_stop(n) && (n.content is .Control(_) || (n.wants & native.TAB_STOP) != 0) }
 
 /// The first node of the overlay or the page that `i` is in.
-priv fn top_of(s: Stage, nodes: Vec<native.Node>, i: u64) -> u64 {
+fn top_of(s: Stage, nodes: Vec<native.Node>, i: u64) -> u64 {
     let at = i
     while nodes[at].parent != 0 { at = s.pic.sheet.parents[at] }
     at
@@ -390,7 +393,7 @@ priv fn Stage.scroll_to(mut s: Stage, nodes: Vec<native.Node>, i: u64, to: Offse
 
 /// Scrolls everything around a node as little as needed to have it in sight, or so far that it is
 /// in the `middle` if it was out of sight.
-priv fn Stage.reveal(mut s: Stage, nodes: Vec<native.Node>, i: u64, middle: bool = false) {
+fn Stage.reveal(mut s: Stage, nodes: Vec<native.Node>, i: u64, middle: bool = false) {
     let r = s.place(i).rect
     s.reveal_part(nodes, i, Rect { right: r.width(), bottom: r.height() }, middle)
 }
@@ -465,6 +468,9 @@ priv fn Stage.copy_out(mut s: Stage, text: str) {
 
 /// The node with the focus, `0` for none.
 pub fn Stage.focused(s: Stage) -> u64 { s.pic.touch.focus }
+
+/// The cell the pointer is on.
+pub fn Stage.pointer(s: Stage) -> Option<Mark> { s.at }
 
 /// Whether a field is being edited.
 pub fn Stage.edits(s: Stage) -> bool { s.pic.fields.contains(s.pic.touch.focus) }
@@ -627,7 +633,7 @@ fn Stage.stops(s: Stage, nodes: Vec<native.Node>) -> Vec<Stop> {
         let end = s.place(top).trait.end
         while i < end {
             if (i != top && nodes[i].parent == 0) || !shows(s, i) { i = s.place(i).trait.end; continue }
-            if is_tab_stop(nodes[i]) { out.push(Stop { at: i, link: 0, rect: s.place(i).rect, seen: s.place(i).seen() }) } else if nodes[i].content is .Text(t) { s.links_of(i, t, mut out) }
+            if is_tab_stop(nodes[i]) && !s.place(i).rect.is_empty() { out.push(Stop { at: i, link: 0, rect: s.place(i).rect, seen: s.place(i).seen() }) } else if nodes[i].content is .Text(t) { s.links_of(i, t, mut out) }
             i += 1
         }
         if out.len() > 0 || k == 0 || (nodes[top].wants & native.MODAL) != 0 { return out }
@@ -682,13 +688,13 @@ priv fn Stage.go(mut s: Stage, nodes: Vec<native.Node>, i: u64, keyed: bool, who
 // ---- keys ----
 
 /// What a key does here if the app has no use for it.
-@derive(Copy, Eq, Show) priv enum Move { Next, Previous, Up, Down, Left, Right, PageUp, PageDown, Start, End, Back, Find, FindBack, Leave }
+@derive(Copy, Eq, Show) priv enum Move { Next, Previous, Up, Down, Left, Right, PageUp, PageDown, Start, End, Back, Find, FindBack, Leave, Help }
 
 priv fn move_of(k: native.Key) -> Option<Move> {
     if k.mods == native.CTRL {
         return match k.key {
             "n" => .Some(.Next), "p" => .Some(.Previous), "f" => .Some(.Right), "b" => .Some(.Left)
-            "g" => .Some(.Back), "v" => .Some(.PageDown), "s" => .Some(.Find), "r" => .Some(.FindBack), "c" | "C" => .Some(.Leave)
+            "g" => .Some(.Back), "v" => .Some(.PageDown), "s" => .Some(.Find), "r" => .Some(.FindBack), "c" | "C" => .Some(.Leave), "h" => .Some(.Help)
             _ => .None
         }
     }
@@ -700,6 +706,8 @@ priv fn move_of(k: native.Key) -> Option<Move> {
         "ArrowUp" => .Some(.Up), "ArrowDown" => .Some(.Down), "ArrowLeft" => .Some(.Left), "ArrowRight" => .Some(.Right)
         "PageUp" => .Some(.PageUp), "PageDown" => .Some(.PageDown), "Home" => .Some(.Start), "End" => .Some(.End)
         "Escape" => .Some(.Back)
+        // What many terminals send for Ctrl+H.
+        "Backspace" => .Some(.Help)
         _ => .None
     }
 }
@@ -723,12 +731,14 @@ pub fn Stage.key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
 
 priv fn Stage.take_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     if s.unsettled() { s.later.push(.Key(k.clone())); return }
+    if k.down && s.log_key(k) { return }
     if !k.down {
         // Terminals that tell of it tell of every key, and few nodes care.
         if s.index(s.pic.touch.focus) is .Some(i) && s.wanting(nodes, i, native.WANTS_KEYS) is .Some(w) && !(nodes[w].content is .Field(_)) { s.send(nodes[i].id, .Key(k.clone())) }
         return
     }
     let alone = match k.key { "Shift" | "Control" | "Alt" | "Meta" => true, _ => false }
+    if !alone && std.mem.replace(mut s.helps, false) && k.key.lower() == "e" { s.errands.push(.Log); return }
     if !alone && s.search_key(nodes, k) { return }
     if !alone { s.keyed = true; s.tabbed = k.key == "Tab" && (k.mods & ~native.SHIFT) == 0 }
     if !alone { s.show_focus(nodes, true) }
@@ -870,6 +880,7 @@ priv fn Stage.fall_back(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
         .Back => s.back(nodes)
         // The way out of every app that has no other use for it.
         .Leave => s.push(.Close)
+        .Help => s.helps = true
         .Find | .FindBack => s.begin_search(nodes, to == .Find)
     }
 }
@@ -1158,6 +1169,7 @@ pub fn Stage.mouse(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f64) {
 
 priv fn Stage.take_mouse(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f64) {
     if s.unsettled() { s.later.push(.Mouse(m, now)); return }
+    if s.log_mouse(m) { return }
     let part = layout.Point { x: m.part_x, y: m.part_y }
     let within = part.x != s.part.x || part.y != s.part.y
     s.part = part
@@ -1176,7 +1188,7 @@ priv fn Stage.take_mouse(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f
     }
 }
 
-priv fn Stage.holds(s: Stage) -> bool { s.pressed != 0 || s.pointed != 0 || s.gripped != 0 }
+fn Stage.holds(s: Stage) -> bool { s.pressed != 0 || s.pointed != 0 || s.gripped != 0 }
 
 /// Tells nodes that the pointer left or came. If it `moved`, with these keys held, those that
 /// follow it hear where it is.
@@ -1186,7 +1198,7 @@ priv fn Stage.hover(mut s: Stage, nodes: Vec<native.Node>, moved: Option<u32>) {
     let on: u64 = 0
     let follow: Option<u64> = .None
     if s.at is .Some(m) && s.hit(nodes, m.x, m.y) is .Some(i) {
-        if nodes[i].content is .Control(_) { on = nodes[i].id }
+        if nodes[i].content is .Control(_) { on = nodes[i].id } else if s.wanting(nodes, i, native.WANTS_PRESS) is .Some(k) { on = nodes[k].id }
         follow = s.wanting(nodes, i, native.WANTS_POINTER)
         let at = i
         while true {
@@ -1267,6 +1279,8 @@ priv fn Stage.press_on(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f64
     if stop is .Some(f) && !(press is .Some(a) && a > f) { s.focus_on(nodes, nodes[f].id, false) } else if stop.is_none() { s.leave_field(nodes) }
     if press is .Some(a) {
         s.pressed = nodes[a].id
+        s.pic.touch.held = s.pressed
+        s.stale = true
         if (nodes[a].wants & native.WANTS_ACTIVE) != 0 { s.send(nodes[a].id, .Active(true)) }
     }
     if point is .Some(b) {
@@ -1341,6 +1355,7 @@ priv fn Stage.drag(mut s: Stage, nodes: Vec<native.Node>, m: Mouse) {
             // It was no press after all.
             if s.index(s.pressed) is .Some(p) && (nodes[p].wants & native.WANTS_ACTIVE) != 0 { s.send(s.pressed, .Active(false)) }
             s.pressed = 0
+            s.pic.touch.held = 0
             s.gripped = nodes[k].id
             let o = s.place(k).offset
             let sum = if down { o.y + at.y } else { o.x + at.x }
@@ -1650,6 +1665,7 @@ pub fn Stage.paint(mut s: Stage, nodes: Vec<native.Node>) {
     s.pic.paint(nodes, mut s.paper)
     if s.caret(nodes) is .Some(at) { s.paper.cursor = .Some(at) }
     s.paint_search(nodes)
+    s.paint_log()
     if !s.active { s.paper.cursor = .None }
     s.stale = false
     if s.shifted { s.shifted = false; s.hover(nodes, .None) }

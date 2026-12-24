@@ -13,6 +13,8 @@ namespace console
     pub link: u16 = 0
     /// `2` for the first half of a wide character and `0` for its second.
     pub width: u8 = 1
+    /// A part of a picture: its colors are not exchanged for those of the terminal's theme.
+    pub raw: bool = false
 }
 
 priv const POOLED: u32 = 0x80000000
@@ -24,6 +26,8 @@ pub struct Paper {
     pub theme: Theme
     /// The color the page is filled with, clear for the terminal's own.
     pub base: style.Color = style.Color {}
+    /// What is painted now is a picture: see `Spot.raw`.
+    raw: bool = false
     /// Where the text cursor stands.
     pub cursor: Option<Mark> = .None
     pub links: Vec<str> = []
@@ -102,7 +106,7 @@ priv fn Paper.set(mut p: Paper, x: i64, y: i64, glyph: u32, width: u32, fg: styl
     p.part(x, y)
     let i = p.index(x, y)
     let ink = if fg.is_clear() || (fg.rgba & 255) == 255 { fg } else { over(fg, p.ground(p.spots[i])) }
-    p.spots[i] = Spot { glyph, fg: ink, bg: p.spots[i].bg, attr, link, width: if width > 1 { 2 } else { 1 } }
+    p.spots[i] = Spot { glyph, fg: ink, bg: p.spots[i].bg, attr, link, width: if width > 1 { 2 } else { 1 }, raw: p.raw || p.spots[i].raw }
     if width > 1 {
         p.part(x + 1, y)
         let bg = p.spots[i + 1].bg
@@ -140,7 +144,7 @@ pub fn Paper.tint(mut p: Paper, x: i64, y: i64, color: style.Color) {
     let i = p.index(x, y)
     if (color.rgba & 255) == 255 {
         p.part(x, y)
-        p.spots[i] = Spot { bg: color }
+        p.spots[i] = Spot { bg: color, raw: p.raw }
         return
     }
     let s = p.spots[i]
@@ -183,6 +187,24 @@ pub fn Paper.underline(mut p: Paper, box: Rect) {
     for y in r.top..r.bottom { for x in r.left..r.right { let i = p.index(x, y); p.spots[i].attr = p.spots[i].attr | terminal.ATTR_UNDERLINE.bits } }
 }
 
+/// Changes how the characters in a box are written, and with `all` also the empty cells.
+fn Paper.write_as(mut p: Paper, box: Rect, on: u16, off: u16 = 0, all: bool = false) {
+    let r = box.cut(p.area())
+    for y in r.top..r.bottom {
+        for x in r.left..r.right {
+            let i = p.index(x, y)
+            if all || p.spots[i].glyph != 32 { p.spots[i].attr = (p.spots[i].attr & ~off) | on }
+        }
+    }
+}
+
+/// Whether any cell of a box is shown in reverse, as far as its colors go.
+fn Paper.is_turned(p: Paper, box: Rect) -> bool {
+    let r = box.cut(p.area())
+    for y in r.top..r.bottom { for x in r.left..r.right { let s = p.spot(x, y); if p.theme.show(s.fg, s.bg, p.base, s.raw).reverse { return true } } }
+    false
+}
+
 /// Takes the characters out of a box and leaves its colors.
 pub fn Paper.blank(mut p: Paper, box: Rect) {
     let r = box.cut(p.area())
@@ -212,6 +234,13 @@ pub fn Paper.link(mut p: Paper, url: str) -> u16 {
 
 /// Takes the sheet to a grid of the same size. Only cells that change count as damaged there.
 pub fn Paper.print(p: Paper, mut g: terminal.Grid) {
+    if p.cursor.is_none() { terminal.hide_cursor(mut g) }
+    p.print_at(mut g, 0, 0)
+}
+
+/// Takes the sheet to a part of a grid, with its first cell at `left` and `top`. What goes beyond the grid is
+/// left out, and its cursor is left alone if there is none on the sheet.
+pub fn Paper.print_at(p: Paper, mut g: terminal.Grid, left: i64, top: i64) {
     let slots: Vec<u64> = []
     let had = g.links.len()
     for url in p.links { slots.push(terminal.link_slot(mut g, url)) }
@@ -227,8 +256,8 @@ pub fn Paper.print(p: Paper, mut g: terminal.Grid) {
     for y in 0..p.rows {
         for x in 0..p.cols {
             let s = p.spots[p.index(x, y)]
-            if s.fg != last.fg || s.bg != last.bg {
-                shown = p.theme.show(s.fg, s.bg, p.base)
+            if s.fg != last.fg || s.bg != last.bg || s.raw != last.raw {
+                shown = p.theme.show(s.fg, s.bg, p.base, s.raw)
                 colors = terminal.pack_cell_b(shown.fg, shown.bg)
                 last = s
             }
@@ -246,9 +275,13 @@ pub fn Paper.print(p: Paper, mut g: terminal.Grid) {
             a[x.to_u64()] = terminal.pack_cell_a_flags(glyph, terminal.Attr { bits }, s.width, slot.to_u16())
             b[x.to_u64()] = colors
         }
-        let _ = terminal.put_lanes(mut g, y.to_u64(), 0, a.view_of(), b.view_of())
+        // Cells beside the grid are cut off on the left here, and on the right there.
+        let skip = std.num.clamp(-left, 0, p.cols).to_u64()
+        if y + top >= 0 && y + top < g.rows.to_i64() && left < g.cols.to_i64() && skip < a.len() {
+            let _ = terminal.put_lanes(mut g, (y + top).to_u64(), std.num.max(left, 0).to_u64(), a.view_of()[skip..a.len()], b.view_of()[skip..b.len()])
+        }
     }
-    if p.cursor is .Some(c) { terminal.set_cursor(mut g, c.x.to_u64(), c.y.to_u64(), true) } else { terminal.hide_cursor(mut g) }
+    if p.cursor is .Some(c) && c.x + left >= 0 && c.y + top >= 0 && c.x + left < g.cols.to_i64() && c.y + top < g.rows.to_i64() { terminal.set_cursor(mut g, (c.x + left).to_u64(), (c.y + top).to_u64(), true) }
 }
 
 /// The characters on the sheet, one line per row, without spaces at the ends of rows. For tests
@@ -259,6 +292,71 @@ pub fn Paper.text(p: Paper) -> str {
         if y > 0 { out.push("\n") }
         out.push(p.line(y))
     }
+    out
+}
+
+priv const COLOR_NAMES: [str; 16] = [
+    "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"
+    "gray", "bright red", "bright green", "bright yellow", "bright blue", "bright magenta", "bright cyan", "bright white"
+]
+
+/// A color of a terminal as `Paper.snapshot` says it.
+fn color_name(c: terminal.Color) -> str {
+    match c {
+        .Default => "plain"
+        .Ansi { idx } => COLOR_NAMES[idx.to_u64() % 16].clone()
+        .Palette { idx } => "color ${idx}"
+        .Rgb { r, g, b } => {
+            let out = "#"
+            for v in [r, g, b] { for half in [v >> 4, v & 15] { out.push(std.text.from_scalar(std.enc.hex_digit_lower(half.to_u64()).to_u32())) } }
+            out
+        }
+    }
+}
+
+/// How a cell is shown, empty for the terminal's own colors without anything else.
+fn Paper.look_of(p: Paper, x: i64, y: i64) -> str {
+    let s = p.spot(x, y)
+    let c = p.theme.show(s.fg, s.bg, p.base, s.raw)
+    let out: Vec<str> = []
+    let blank = s.glyph == 32
+    if c.fg != .Default && !blank { out.push(color_name(c.fg)) }
+    if c.bg != .Default { out.push("on ${color_name(c.bg)}") }
+    if (c.bold && !blank) || (s.attr & terminal.ATTR_BOLD.bits) != 0 { out.push("bold") }
+    if (c.dim && !blank) || (s.attr & terminal.ATTR_DIM.bits) != 0 { out.push("dim") }
+    if (s.attr & terminal.ATTR_ITALIC.bits) != 0 { out.push("italic") }
+    if (s.attr & terminal.ATTR_UNDERLINE.bits) != 0 { out.push("underlined") }
+    if (s.attr & terminal.ATTR_STRIKE.bits) != 0 { out.push("struck") }
+    if c.reverse { out.push("reversed") }
+    if s.link != 0 { out.push("link ${p.links[s.link.to_u64() - 1]}") }
+    std.text.join(out, ", ")
+}
+
+/// The whole screen as text to compare in tests: its characters as `text` gives them, a line of dashes, then for
+/// each row that has any colors the columns, from 0, and how they are shown, and at last where the cursor is.
+///
+/// ```text
+///  Save  Cancel
+/// ---
+/// 0: 0-5 #ffffff, on #2563eb, bold; 6-13 dim
+/// cursor 3,2
+/// ```
+pub fn Paper.snapshot(p: Paper) -> str {
+    let out = p.text().trim_end()
+    out.push("\n---\n")
+    for y in 0..p.rows {
+        let runs: Vec<str> = []
+        let from: i64 = 0
+        while from < p.cols {
+            let look = p.look_of(from, y)
+            let to = from + 1
+            while to < p.cols && p.look_of(to, y) == look { to += 1 }
+            if !look.is_empty() { runs.push("${if to - from == 1 { "$from" } else { "$from-${to - 1}" }} ${look}") }
+            from = to
+        }
+        if runs.len() > 0 { out.push("$y: ${std.text.join(runs, "; ")}\n") }
+    }
+    if p.cursor is .Some(c) { out.push("cursor ${c.x},${c.y}\n") }
     out
 }
 

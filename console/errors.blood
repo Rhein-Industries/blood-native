@@ -1,52 +1,98 @@
-/// Standard error while an app is on the screen. What a panic or a library prints there would land
-/// between the cells and be gone with the app's screen, so a small shell keeps it and prints it when
-/// the program has ended, however it ended.
+/// The log. What a trap, a library or the app prints on standard error while the app is on the screen would
+/// land between the cells and be gone with the app's screen, so it goes to a file, which the panel of
+/// `log.blood` shows. A small shell waits for the program to end, however it ends, and then prints it.
 namespace console
 
-/// The calls that lead standard error through a pipe.
+/// The calls that lead standard error to a file.
 @target(os: "linux", os: "macos")
 pub extern service ErrorPipe {
     fn popen(command: std.ffi.CStr, mode: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "popen"
     fn pclose(f: std.ffi.Ptr<u8>) -> i32 = "pclose"
+    fn fopen(path: std.ffi.CStr, mode: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "fopen"
+    fn fclose(f: std.ffi.Ptr<u8>) -> i32 = "fclose"
     fn fputs(text: std.ffi.CStr, f: std.ffi.Ptr<u8>) -> i32 = "fputs"
     fn fileno(f: std.ffi.Ptr<u8>) -> i32 = "fileno"
     fn isatty(fd: i32) -> i32 = "isatty"
     fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    fn getpid() -> i32 = "getpid"
 }
 
 /// The command of `fcntl` that gives a file another number, on Linux and on macOS.
 priv const F_DUPFD: i32 = 0
-/// Text that ends it if the program goes on after its app, as others may hold the pipe open.
-priv const LAST: str = "-- end of the app --\n"
-/// Prints the end of what comes when no more does. `\u{24}` is a dollar sign for the shell.
-priv const KEEPER: str = "while IFS= read -r l || [ -n \"\u{24}l\" ]; do case \u{24}l in *'-- end of the app --') l=\u{24}{l%'-- end of the app --'}; [ -z \"\u{24}l\" ] || printf '%s\\n' \"\u{24}l\"; exit;; esac; printf '%s\\n' \"\u{24}l\"; done | tail -c 100000 >&2"
 
-/// Standard error on its way to the shell that keeps it.
-@derive(Copy) struct Errors { priv keeper: std.ffi.Ptr<u8>, priv out: i32 }
+/// Standard error on its way to a file, and the shell that prints it in the end.
+struct Errors { path: str, priv keeper: std.ffi.Ptr<u8>, priv out: i32 }
 
-/// Has standard error kept if it is the terminal. A file or a pipe is left as it is.
-fn Errors.keep() -> Option<Errors> needs { ErrorPipe, std.os.Libc } {
-    if std.os.target_os() >= 2u8 || ErrorPipe.isatty(2) == 0 { return .None }
-    let out = (try std.os.Libc.fcntl(2, F_DUPFD, 3)).ok() ?? return .None
+/// `text` as one word for the shell.
+fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// What the shell does. `ok` comes when the app has ended by itself, and an end without it when the program is
+/// gone. The user's own log is then as good as the screen, unless something went wrong. Only what came
+/// after `from` bytes is new. `\u{24}` is a dollar sign.
+fn keeper_script(path: str, from: u64, temporary: bool) -> str {
+    let file = quoted(path)
+    let print = "tail -c +${from + 1} ${file} | tail -c 100000 >&2"
+    if temporary { "trap '' INT TERM HUP; read -r end; ${print}; rm -f ${file}" } else { "trap '' INT TERM HUP; read -r end; [ \"\u{24}end\" = ok ] || ${print}" }
+}
+
+/// Has standard error go to the file `log`, or to one in the temporary folder if that is empty and standard
+/// error is the terminal. Otherwise it is left as it is.
+fn Errors.keep(log: str) -> Option<Errors> needs { ErrorPipe, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    if std.os.target_os() >= 2u8 || (log.is_empty() && ErrorPipe.isatty(2) == 0) { return .None }
+    let temporary = log.is_empty()
+    let path = log.clone()
+    if temporary {
+        let folder = std.sys.Env.var("TMPDIR") ?? ""
+        let name = "console-${ErrorPipe.getpid()}"
+        path = std.path.join(if folder.is_empty() { "/tmp" } else { folder }, "${name}.log")
+        // An earlier program of the same number may have been killed together with its shell.
+        for i in 1..10 { if length_of(path).is_some() { path = std.path.join(std.path.parent(path) ?? "/tmp", "${name}-${i}.log") } }
+    }
+    let from = if temporary { 0 } else { length_of(path) ?? 0 }
     provide { std.mem.Arena } {
-        let command = (try std.ffi.CStr.from_str(KEEPER)).ok()
-        let mode = (try std.ffi.CStr.from_str("w")).ok()
-        if command is .Some(c) && mode is .Some(w) && ErrorPipe.popen(c, w) is .Some(keeper) {
-            // Neither is for the programs that this one starts.
-            for fd in [out, ErrorPipe.fileno(keeper)] { let _ = (try std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)).ok() }
-            let _ = ErrorPipe.dup2(ErrorPipe.fileno(keeper), 2)
-            return .Some(Errors { keeper, out })
+        let command = (try std.ffi.CStr.from_str(keeper_script(path, from, temporary))).ok()
+        let name = (try std.ffi.CStr.from_str(path)).ok()
+        // A file of that name that somebody else put there is not taken.
+        let how = (try std.ffi.CStr.from_str(if temporary { "ax" } else { "a" })).ok()
+        let to = (try std.ffi.CStr.from_str("w")).ok()
+        if command is .Some(c) && name is .Some(n) && how is .Some(h) && to is .Some(w) && ErrorPipe.fopen(n, h) is .Some(file) {
+            let out = (try std.os.Libc.fcntl(2, F_DUPFD, 3)).ok() ?? -1
+            let keeper: Option<std.ffi.Ptr<u8>> = if out < 0 { .None } else { ErrorPipe.popen(c, w) }
+            if keeper is .Some(k) {
+                // Neither is for the programs that this one starts, or the shell would wait for them, too.
+                for fd in [out, ErrorPipe.fileno(k)] { let _ = (try std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)).ok() }
+                let _ = ErrorPipe.dup2(ErrorPipe.fileno(file), 2)
+                let _ = ErrorPipe.fclose(file)
+                return .Some(Errors { path, keeper: k, out })
+            }
+            let _ = ErrorPipe.fclose(file)
+            if out >= 0 { std.os.close_quiet(move std.os.from_raw(out)) }
         }
     }
-    std.os.close_quiet(move std.os.from_raw(out))
     .None
 }
 
-/// Prints what was kept, and has standard error go to the terminal again.
+/// Has standard error go where it went before, and what was kept printed there.
 fn Errors.show(e: Errors) needs { ErrorPipe, std.os.Libc } {
-    if std.os.target_os() >= 2u8 { return }
     let _ = ErrorPipe.dup2(e.out, 2)
     std.os.close_quiet(move std.os.from_raw(e.out))
-    provide { std.mem.Arena } { if (try std.ffi.CStr.from_str(LAST)).ok() is .Some(last) { let _ = ErrorPipe.fputs(last, e.keeper) } }
+    provide { std.mem.Arena } { if (try std.ffi.CStr.from_str("ok\n")).ok() is .Some(end) { let _ = ErrorPipe.fputs(end, e.keeper) } }
     let _ = ErrorPipe.pclose(e.keeper)
+}
+
+/// The most of a log that is read for the panel.
+priv const LOG_TAIL: u64 = 0x20000
+
+fn length_of(path: str) -> Option<u64> needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)).ok() is .Some(s) { .Some(s.len) } else { .None } }
+
+/// How long a file is, and the end of it as text.
+fn read_log(path: str) -> Option<(u64, str)> needs { std.sys.Fs } {
+    let length = length_of(path) ?? return .None
+    let out = std.bytes.Bytes.new()
+    let file = (try std.sys.Fs.open(path, .ReadNonBlock)).ok()
+    let .Some(fd) = move file else { return .None }
+    let from = if length > LOG_TAIL { length - LOG_TAIL } else { 0 }
+    let _ = (try std.sys.Fs.read_at(fd, from, LOG_TAIL, mut out)).ok()
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    .Some((length, std.text.from_utf8_lossy(out.view_of())))
 }

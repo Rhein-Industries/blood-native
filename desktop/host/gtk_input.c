@@ -177,11 +177,26 @@ static void on_pressed(GtkGestureClick *g, int n, double x, double y, gpointer d
     bn_claim(GTK_GESTURE(g));
 }
 
+/* Where a point of a view is in the window, for the text of an event. What turns, moves or scrolls the view on
+ * the screen is in it, which the app cannot know. */
+enum { PLACE_LEN = 2 * G_ASCII_DTOSTR_BUF_SIZE };
+static const char *window_place(BnView *v, double x, double y, char out[PLACE_LEN]) {
+    char right[G_ASCII_DTOSTR_BUF_SIZE];
+    graphene_point_t p = GRAPHENE_POINT_INIT((float)x, (float)y), at;
+    if (!bn_stage || !gtk_widget_compute_point(GTK_WIDGET(v), GTK_WIDGET(bn_stage), &p, &at)) return NULL;
+    g_ascii_dtostr(out, G_ASCII_DTOSTR_BUF_SIZE, at.x);
+    g_strlcat(out, "\x1f", PLACE_LEN);
+    g_strlcat(out, g_ascii_dtostr(right, sizeof right, at.y), PLACE_LEN);
+    return out;
+}
+
 static void on_released(GtkGestureClick *g, int n, double x, double y, gpointer data) {
     BnView *v = data;
     if (!v->active) return;
     set_active(v, FALSE);
-    if (gtk_widget_contains(GTK_WIDGET(v), x, y)) bn_push((BnEvent){.kind = BN_EV_PRESS, .id = v->id, .a = n, .mods = mods_of(GTK_EVENT_CONTROLLER(g))});
+    if (!gtk_widget_contains(GTK_WIDGET(v), x, y)) return;
+    char at[PLACE_LEN];
+    bn_push((BnEvent){.kind = BN_EV_PRESS, .id = v->id, .a = n, .b = x, .c = y, .mods = mods_of(GTK_EVENT_CONTROLLER(g)), .text = window_place(v, x, y, at)});
 }
 
 static void on_click_cancel(GtkGesture *g, GdkEventSequence *s, gpointer data) {
@@ -205,7 +220,8 @@ static void on_link_released(GtkGestureClick *g, int n, double x, double y, gpoi
 
 /* code: the phase in the low byte (0 down, 1 move, 2 up, 3 cancel, 4 hover), then the button. */
 static void push_pointer(BnView *v, uint32_t phase, uint32_t button, double x, double y, uint32_t mods, int clicks) {
-    bn_push((BnEvent){.kind = BN_EV_POINTER, .id = v->id, .a = x, .b = y, .c = clicks, .mods = mods, .code = phase | button << 8});
+    char at[PLACE_LEN];
+    bn_push((BnEvent){.kind = BN_EV_POINTER, .id = v->id, .a = x, .b = y, .c = clicks, .mods = mods, .code = phase | button << 8, .text = window_place(v, x, y, at)});
 }
 
 /* GTK's drag gesture does not count clicks. */

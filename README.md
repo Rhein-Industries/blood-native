@@ -110,5 +110,5 @@ Bug reports and small repairs help most at this stage. [CONTRIBUTING](CONTRIBUTI
 
 ## License
 
-[MIT](LICENSE). Parts are ported from Native Shell and stay under the [Apache License 2.0](LICENSE-APACHE), and the icons are
-Lucide's: [NOTICE](NOTICE) has the details.
+[MIT](LICENSE). Parts are ported from Native Shell and stay under the [Apache License 2.0](LICENSE-APACHE), the icons are
+Lucide's, and tables of languages and characters come from [Unicode](LICENSE-UNICODE): [NOTICE](NOTICE) has the details.

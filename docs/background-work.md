@@ -5,7 +5,7 @@ hundredth of a second is fine, a second is not. This page shows what to do with 
 
 | You want to | Use |
 |---|---|
-| do something later or every second | [`cx.after`, `v.every`](#later-and-again) |
+| do something later or every second | [`cx.after` and `v.every`](#later-and-again) |
 | read a file, run a program, compute for long | [`work.start`](#slow-work) |
 | show whether something is loading, there or failed | [`work.Load`](#loading-a-value) |
 | do long work without threads | [slices](#long-work-in-slices) |
@@ -15,76 +15,68 @@ Requests over the network have no function of their own yet. Use the package `ht
 
 ## Later and again
 
-`v.every(key, ms, msg)` in `draw` sends a message again and again, for as long as `draw` declares it. That is all a
-clock needs:
+`cx.after(ms, msg, key)` sends your own app a message after so many milliseconds. `v.every(key, ms, msg)` sends one
+again and again, for as long as `draw` declares it:
 
 ```blood
-@derive(Copy) pub struct Timer { pub seconds: u64 = 0, pub running: bool = false }
+pub struct State { pub query: str = "", pub found: str = "", pub seconds: u64 = 0 }
 
-@derive(Copy) pub enum TimerMsg { Start, Stop, Tick }
+pub enum Msg { Query(str), Clear, Search, Tick }
 
-pub fn draw_timer(s: Timer, mut v: native.View<TimerMsg>) {
-    if s.running { v.every("tick", 1000.0, .Tick) }
-    v.text("seconds", "${s.seconds}")
+pub fn draw(s: State, mut v: native.View<Msg>) {
+    v.view("page", style.new().fill().pad(16.0).gap(12.0)) { mut v =>
+        v.field("query", native.Field { text: s.query.clone(), hint: "Search" }, style.new()) { move t => Msg.Query(move t) }
+        v.button("clear", "Clear", .Clear)
+        if !s.found.is_empty() {
+            v.text("found", "${s.found}, ${s.seconds} seconds ago")
+            v.every("age", 1000.0, .Tick)
+        }
+    }
 }
 
-pub fn on_timer(mut s: Timer, move msg: TimerMsg) {
-    match msg {
-        .Start => s.running = true
-        .Stop => s.running = false
+pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
+    match move msg {
+        .Query(text) => {
+            s.query = move text
+            cx.after(300.0, .Search, "search")
+        }
+        .Clear => {
+            s = State {}
+            cx.stop("search")
+        }
+        .Search => {
+            s.found = "Results for ${s.query}"
+            s.seconds = 0
+        }
         .Tick => s.seconds += 1
     }
 }
 ```
 
-It keeps its beat: a tick that comes late does not put off the next. Ticks that were missed while the computer slept are
-left out, so take the time itself from `cx.env.now` if it matters.
+The search starts 300 milliseconds after the last letter. A timer with a key takes the place of the one that has
+this key already, so typing puts it off. `cx.stop(key)` stops it. The clock runs only while there is a result: there is
+nothing to stop, as it ends when it is no longer declared.
 
-`cx.after(ms, msg)` in `on` sends a message once. With a key as the last argument, a new timer takes the place of the one
-before, and `cx.stop(key)` ends it. So a search waits until the user stops typing:
-
-<!-- blood: with
-fn search(query: str) -> Vec<str> { [query.clone()] }
--->
-```blood
-pub struct Find { pub query: str = "", pub found: Vec<str> = [] }
-
-pub enum FindMsg { Typed(str), Cleared, Search }
-
-pub fn on_find(mut s: Find, move msg: FindMsg, mut cx: native.Cx<FindMsg>) {
-    match move msg {
-        .Typed(text) => {
-            s.query = move text
-            cx.after(300.0, .Search, "search")
-        }
-        .Cleared => {
-            s = Find {}
-            cx.stop("search")
-        }
-        .Search => s.found = search(s.query)
-    }
-}
-```
-
-A timer without a key cannot be stopped.
-
-A test does not wait for real: `rig` has its own clock.
+A test does not wait for real. `rig` has its own clock:
 
 ```blood
-impl rig.App<TimerMsg> for Timer {
-    fn draw(s: Self, mut v: native.View<TimerMsg>) { draw_timer(s, mut v) }
-    fn on(mut s: Self, move msg: TimerMsg, mut _cx: native.Cx<TimerMsg>) { on_timer(mut s, msg) }
+impl rig.App<Msg> for State {
+    fn draw(s: Self, mut v: native.View<Msg>) { draw(s, mut v) }
+    fn on(mut s: Self, move msg: Msg, mut cx: native.Cx<Msg>) { on(mut s, move msg, mut cx) }
 }
 
-test "the clock stands still while it is stopped" {
+test "the search waits until the user stops typing" {
     provide { native.Gauge.Estimate } {
-        let r = rig.start<Timer, TimerMsg>(Timer { running: true })
-        r.wait(3500.0)
-        assert r.app.state.seconds == 3
-        r.app.state.running = false
-        r.signal(.Frame)
-        r.wait(3500.0)
-        assert r.app.state.seconds == 3
+        let r = rig.start<State, Msg>(State {})
+        r.send(native.id(["page", "query"]), .Text("bl"))
+        r.wait(200.0)
+        r.send(native.id(["page", "query"]), .Text("blood"))
+        r.wait(200.0)
+        assert !r.shows(["page", "found"])
+        r.wait(200.0)
+        assert r.has_text("Results for blood, 0 seconds ago")
+        r.wait(2000.0)
+        assert r.has_text("Results for blood, 2 seconds ago")
     }
 }
 ```

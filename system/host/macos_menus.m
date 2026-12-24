@@ -186,7 +186,8 @@ static void open_menu(BNTray *t) {
 
 /* The app may want to change the menu before it opens: it has its turn first, see sys_menus_settled. */
 static void want_menu(BNTray *t) {
-    if (!t->menu.numberOfItems || t->opening) return;
+    /* An empty one may be filled by the app when it hears that it opens. */
+    if (t->opening || (!t->menu.numberOfItems && !t->tells_opening)) return;
     if (!t->tells_opening) { sys_soon(^{ open_menu(t); }); return; }
     t->opening = YES;
     sys_tell(sys_event(BN_TELL_TRAY_OPENS, t->tag));
@@ -254,7 +255,7 @@ static void set_tray(NSString *tag, In *in) {
     NSStatusBarButton *b = t->item.button;
     BOOL own = takes_clicks || tells_opening;
     t->item.menu = own || !t->menu.numberOfItems ? nil : t->menu;
-    b.menu = own && t->menu.numberOfItems ? t->context : nil;
+    b.menu = own && (t->menu.numberOfItems || tells_opening) ? t->context : nil;
     b.target = own ? t : nil;
     b.action = own ? @selector(clicked:) : NULL;
     [b sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];

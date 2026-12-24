@@ -29,15 +29,19 @@ const CLICK_MS: f64 = 500.0
 }
 
 /// What the user did, kept until the app has answered what came before.
-priv enum Done { Key(native.Key), Mouse(Mouse, f64), Paste(str) }
+priv enum Done { Key(native.Key), Mouse(Mouse, f64), Paste(str), Into(u64, str) }
 
 /// What the terminal has to do besides showing the screen.
 pub enum Errand {
     Title(str)
     Copy(str)
+    /// The user selected a text, which the middle button pastes elsewhere on Linux.
+    CopySelected(str)
     Open(str)
     /// Ask for what another program put into the clipboard and give it to `Stage.hand`.
     Fetch(u64)
+    /// The same for the text that was selected last.
+    FetchSelected(u64)
     /// Read the log for `Stage.show_log`.
     Log
     /// For what is around the app: see `native.Outside`.
@@ -67,6 +71,11 @@ pub struct Stage {
     pub active: bool = true
     /// Whether the user's language is written from right to left.
     pub rtl: bool = false
+    /// The time of the last thing that happened, in milliseconds.
+    pub clock: f64 = 0.0
+    notices: Notices = Notices {}
+    /// The app says that it goes on, although it was asked to end.
+    stays: bool = false
     priv queue: Vec<native.Signal> = []
     priv later: Vec<Done> = []
     offsets: Map<u64, Offset>
@@ -92,6 +101,21 @@ pub struct Stage {
     priv left: u64 = 0
     /// A key that moves the focus or scrolls if the app has no use for it.
     priv spare: Option<native.Key> = .None
+    /// A key that the app is asked about before whatever has the focus gets it.
+    priv offered: Option<native.Key> = .None
+    /// It was asked again as if Command were held instead of Ctrl.
+    priv retried: bool = false
+    /// The key itself, while the app is asked about it like that and nothing else has a use for it.
+    priv first: Option<native.Key> = .None
+    /// The keys that the app wants first, `*` for all.
+    priv taken: Vec<native.TakenKey> = []
+    /// The keys that are down, for a terminal that tells when they come up.
+    priv down: Vec<native.Key> = []
+    priv tells_up: bool = false
+    /// Fields that get the clipboard's text typed, rather than hear of it.
+    priv awaits: Vec<u64> = []
+    /// Where the caret was last told to be in a field that tells it, and in which.
+    priv caret_told: Option<(u64, layout.Rect)> = .None
     /// The open search, and what was looked for last.
     search: Option<Search> = .None
     sought: str = ""
@@ -111,6 +135,8 @@ pub struct Stage {
     priv clicks: u32 = 0
     /// The press that lasts, or the last one, is none on a link: it went elsewhere, or was meant for something else.
     priv moved: bool = false
+    /// Something in sight moves by itself.
+    priv steps: bool = false
     priv next_step: f64 = 0.0
     /// A selection is dragged past an edge, and when that scrolls again.
     priv hauls: bool = false
@@ -177,7 +203,7 @@ fn Stage.resume(mut s: Stage, nodes: Vec<native.Node>) -> bool {
     let i: u64 = 0
     while i < rest.len() {
         // As soon as something is unsettled again, the rest waits behind it.
-        match rest[i] { .Key(k) => s.key(nodes, k), .Mouse(m, now) => s.mouse(nodes, m, now), .Paste(t) => s.paste(nodes, t) }
+        match rest[i] { .Key(k) => s.key(nodes, k), .Mouse(m, now) => s.mouse(nodes, m, now), .Paste(t) => s.paste(nodes, t), .Into(id, t) => s.paste_into(nodes, id, t) }
         i += 1
     }
     true
@@ -187,7 +213,7 @@ fn Stage.resume(mut s: Stage, nodes: Vec<native.Node>) -> bool {
 pub fn Stage.next(mut s: Stage) -> Option<native.Signal> {
     if s.queue.is_empty() { return .None }
     let e = s.queue.remove(0) catch { NotFound { .. } => return .None }
-    if e is .Input(i) && i.input is .Key(k) && k.down && move_of(k).is_some() { s.spare = .Some(k.clone()) } else { s.spare = .None }
+    s.spare = if e is .Input(i) && i.input is .Key(k) && k.down && !k.waits && (move_of(k).is_some() || s.has_command(k) || s.first.is_some()) { .Some(k.clone()) } else { .None }
     .Some(move e)
 }
 
@@ -229,6 +255,7 @@ pub fn Stage.activate(mut s: Stage, nodes: Vec<native.Node>, on: bool) {
     // Without the focus nothing is held, pointed at or selected.
     if !on {
         s.let_go(nodes)
+        s.drop_keys(nodes)
         s.pic.touch.marked = 0
         if nodes.len() > 0 { s.at = .None; s.hover(nodes, .None) }
     }
@@ -288,7 +315,10 @@ pub fn Stage.show(mut s: Stage, nodes: Vec<native.Node>, u: native.Update) {
     }
     let moves = false
     for c in u.commands { if c is .Focus(_) | .Blur { moves = true } }
-    if std.mem.replace(mut s.spare, .None) is .Some(k) && !u.used && !moves { s.fall_back(nodes, k) }
+    if std.mem.replace(mut s.spare, .None) is .Some(k) {
+        let first = std.mem.replace(mut s.first, .None)
+        if !u.used && !moves { if first is .Some(f) { s.fall_back(nodes, f) } else { s.leave_over(nodes, k) } }
+    }
     // What is under the pointer now is found out with the next frame, not at once: a box that
     // moves away from the pointer when it is hovered would keep the app busy without end.
     if fresh {
@@ -299,6 +329,7 @@ pub fn Stage.show(mut s: Stage, nodes: Vec<native.Node>, u: native.Update) {
     }
     for c in u.commands { s.obey(nodes, c) }
     if s.keyed { s.tell_selection(nodes) }
+    if fresh || sized { s.tell_caret(nodes) }
 }
 
 /// Lets go of what the pointer held or marked, if that is gone.
@@ -367,6 +398,25 @@ priv fn Stage.tell_selection(mut s: Stage, nodes: Vec<native.Node>) {
     if s.selected.lookup(id) == .Some(now) { return }
     s.selected.insert(id, now)
     s.send(id, .Select { from: now.0, to: now.1 })
+}
+
+/// Tells the field with the focus where its caret stands inside of it, if it wants to know.
+priv fn Stage.tell_caret(mut s: Stage, nodes: Vec<native.Node>) {
+    let id = s.pic.touch.focus
+    if s.caret_told is .Some(t) && t.0 != id { s.caret_told = .None }
+    let .Some(i) = s.index(id) else { return }
+    if (nodes[i].typing.tells & native.TELLS_CARET) == 0 { return }
+    let .Field(f) = nodes[i].content else { return }
+    let .Some(e) = s.pic.fields.get_view(id) else { return }
+    let r = field_area(s.place(i), f.multiline)
+    let box = s.place(i).rect
+    let (row, col) = e.lines(Rules.of(f), r.width().to_u64(), s.pic.method).spot(e.caret)
+    let x = r.left - box.left + col.to_i64() - e.left.to_i64()
+    let y = r.top - box.top + row.to_i64() - e.top.to_i64()
+    let now = layout.Rect { x: x.to_f64() * s.cell.w, y: y.to_f64() * s.cell.h, w: 1.0, h: s.cell.h }
+    if s.caret_told == .Some((id, now)) { return }
+    s.caret_told = .Some((id, now))
+    s.send(id, .Caret(now))
 }
 
 /// Works out the places again after scrolling, and tells the app about positions that changed.
@@ -446,7 +496,16 @@ priv fn Stage.obey(mut s: Stage, nodes: Vec<native.Node>, c: native.Command) {
         }
         .Title(t) => s.errands.push(.Title(t.clone()))
         .Copy(t) => s.copy_out(t)
-        .Paste(id) => if s.desk.clip.is_empty() { s.errands.push(.Fetch(id)) } else { s.hand(id, s.desk.clip) }
+        .Paste(id) => if s.asks_outside() { s.errands.push(.Fetch(id)) } else { s.hand(id, s.desk.clip) }
+        .CopySelected(t) => s.errands.push(.CopySelected(t.clone()))
+        .PasteSelected(id) => s.errands.push(.FetchSelected(id))
+        .Insert { id, text } => s.type_text(nodes, id, text)
+        .Edit { what, id } => s.edit(nodes, what, id)
+        .TakeKeys(all) => s.taken = all.clone()
+        .PassKey(on) => if std.mem.replace(mut s.offered, .None) is .Some(k) && on { s.pass_key(nodes, k) }
+        .Announce { text, assertive } => s.announce(text, assertive)
+        .Answer(a) => if a == .No { s.stays = true }
+        .Finger { node, .. } => if node != 0 { s.end_press(nodes) }
         .TypeAt { id, at } => { s.types_at = .Some((id, at)); s.stale = true }
         .Post(p) => s.errands.push(.Post(p.clone()))
         .OpenUrl(u) => s.errands.push(.Open(u.clone()))
@@ -455,14 +514,91 @@ priv fn Stage.obey(mut s: Stage, nodes: Vec<native.Node>, c: native.Command) {
     }
 }
 
-/// Gives a node the text it asked for with `Command.Paste`.
-pub fn Stage.hand(mut s: Stage, id: u64, text: str) { s.send(id, .Paste(text.clone())) }
+/// Gives a node the text that was asked for it with `Errand.Fetch` or `Errand.FetchSelected`.
+pub fn Stage.hand(mut s: Stage, id: u64, text: str) {
+    let n = s.awaits.len()
+    s.awaits.retain { x => x != id }
+    if s.awaits.len() < n { s.later.push(.Into(id, text.clone())) } else { s.send(id, .Paste(text.clone())) }
+}
+
+/// Asks for the text of the clipboard, or for the selected one, to type it into the field `id`.
+priv fn Stage.fetch_into(mut s: Stage, nodes: Vec<native.Node>, id: u64, selected: bool = false) {
+    if !selected && !s.asks_outside() { s.paste_into(nodes, id, s.desk.clip); return }
+    if !s.awaits.contains(id) { s.awaits.push(id) }
+    s.errands.push(if selected { .FetchSelected(id) } else { .Fetch(id) })
+}
+
+/// Types a text into the field `id` where its caret stands, as one step to undo.
+priv fn Stage.type_text(mut s: Stage, nodes: Vec<native.Node>, id: u64, text: str) {
+    let .Some(i) = s.index(id) else { return }
+    let .Field(f) = nodes[i].content else { return }
+    let rules = Rules.of(f)
+    rules.read_only = rules.read_only || off_at(s, nodes, i)
+    let e = s.pic.fields.remove(id) ?? Entry.new(f.text)
+    let did = e.insert(text, rules)
+    if did { s.send(id, .Text(e.text.clone())) }
+    s.pic.fields.insert(id, move e)
+    s.keep_caret(nodes, i)
+    s.stale = true
+}
+
+/// Pastes a text into the field `id`. The app may want it for itself, and all that is no text.
+priv fn Stage.paste_into(mut s: Stage, nodes: Vec<native.Node>, id: u64, text: str) {
+    let .Some(i) = s.index(id) else { return }
+    if s.tell_paste(nodes, i, text) { return }
+    s.type_text(nodes, id, text)
+}
+
+/// Tells a node what is pasted into it, if it asks for that. Returns whether nothing else is to be done with it.
+priv fn Stage.tell_paste(mut s: Stage, nodes: Vec<native.Node>, i: u64, text: str) -> bool {
+    let tells = nodes[i].typing.tells
+    if (tells & native.TELLS_PASTE) == 0 { return false }
+    // Terminals paste the paths of files that are dropped on them.
+    let files = [native.GoodsFile { name: last_name(p), path: p.clone() } for p in dropped(text)]
+    let only = !files.is_empty()
+    s.send(nodes[i].id, .Pasted(native.Goods { files: move files, text: if only { "" } else { text.clone() } }))
+    only || (tells & native.HOLDS_PASTE) != 0
+}
+
+priv fn last_name(path: str) -> str {
+    let from = path.len()
+    while from > 0 && path.byte(from - 1) != 47 { from -= 1 }
+    path[from..path.len()].clone()
+}
+
+/// Does what an Edit menu asks for: to the field `id`, or with `0` to the text that is selected.
+priv fn Stage.edit(mut s: Stage, nodes: Vec<native.Node>, what: native.Edit, id: u64) {
+    if s.index(id) is .Some(i) && nodes[i].content is .Field(f) {
+        if what == .Paste { s.fetch_into(nodes, id); return }
+        let rules = Rules.of(f)
+        rules.read_only = rules.read_only || off_at(s, nodes, i)
+        let e = s.pic.fields.remove(id) ?? Entry.new(f.text)
+        let did = e.edit(what, rules, mut s.desk)
+        s.note_copy()
+        if did == .Changed { s.send(id, .Text(e.text.clone())) }
+        s.pic.fields.insert(id, move e)
+        s.keep_caret(nodes, i)
+        s.stale = true
+        return
+    }
+    if what == .Copy && s.marked_text(nodes) is .Some(t) { s.copy_out(t) }
+    if what == .SelectAll && s.pic.touch.marked != 0 { s.mark_all(nodes) }
+}
+
+/// Hands on what a key of a field copied.
+priv fn Stage.note_copy(mut s: Stage) {
+    if !s.desk.copied { return }
+    s.desk.copied = false
+    s.desk.from = .App
+    s.errands.push(.Copy(s.desk.clip.clone()))
+}
 
 /// Opens what a link in a text leads to. One into the app itself is not the system's to open.
 priv fn Stage.follow_link(mut s: Stage, url: str) { if address_of(url) is .Some(a) { s.errands.push(.Open(move a)) } }
 
 priv fn Stage.copy_out(mut s: Stage, text: str) {
     s.desk.clip = text.clone()
+    s.desk.from = .App
     s.errands.push(.Copy(text.clone()))
 }
 
@@ -529,6 +665,12 @@ fn Stage.focus_on(mut s: Stage, nodes: Vec<native.Node>, id: u64, keyed: bool, l
     s.pic.touch.focus = id
     s.pic.touch.link = link
     s.pic.touch.visible = visible
+    if nodes[i].content is .Field(f) && f.select_on_focus && s.pic.fields.contains(id) {
+        let e = s.pic.fields.remove(id) ?? Entry {}
+        let n = e.text.len()
+        e.select(0, n)
+        s.pic.fields.insert(id, move e)
+    }
     if hears_focus(nodes[i]) {
         s.look = nodes[i].look.bg.rgba
         s.judged = false
@@ -727,23 +869,100 @@ priv fn Stage.top_overlay(s: Stage, nodes: Vec<native.Node>) -> Option<u64> {
 /// A key went down, repeats, or was let go.
 pub fn Stage.key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     if nodes.len() == 0 { return }
-    s.take_key(nodes, k)
+    let timed = k.clone()
+    if timed.time == 0.0 { timed.time = s.clock }
+    s.take_key(nodes, timed)
     s.tell_selection(nodes)
+    s.tell_caret(nodes)
 }
 
 priv fn Stage.take_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     if s.unsettled() { s.later.push(.Key(k.clone())); return }
-    if k.down && s.log_key(k) { return }
-    if !k.down {
-        // Terminals that tell of it tell of every key, and few nodes care.
-        if s.index(s.pic.touch.focus) is .Some(i) && s.wanting(nodes, i, native.WANTS_KEYS) is .Some(w) && !(nodes[w].content is .Field(_)) { s.send(nodes[i].id, .Key(k.clone())) }
-        return
-    }
-    let alone = match k.key { "Shift" | "Control" | "Alt" | "Meta" => true, _ => false }
+    if !k.down { s.key_up(nodes, k); return }
+    if s.log_key(k) { return }
+    if !k.repeat && !s.down.any({ x => x.key == k.key }) && s.down.len() < 32 { s.down.push(k.clone()) }
+    let alone = is_modifier(k)
     if !alone && std.mem.replace(mut s.helps, false) && k.key.lower() == "e" { s.errands.push(.Log); return }
     if !alone && s.search_key(nodes, k) { return }
     if !alone { s.keyed = true; s.tabbed = k.key == "Tab" && (k.mods & ~native.SHIFT) == 0 }
     if !alone { s.show_focus(nodes, true) }
+    if !alone && s.is_offered(nodes, k) {
+        let first = k.clone()
+        first.waits = true
+        s.offered = .Some(k.clone())
+        s.retried = false
+        s.send(s.pic.touch.focus, .Key(move first))
+        return
+    }
+    s.use_key(nodes, k, false)
+}
+
+priv fn is_modifier(k: native.Key) -> bool { match k.key { "Shift" | "Control" | "Alt" | "Meta" => true, _ => false } }
+
+/// Whether the app is asked about a key before a field, a control or a button with the focus has it: those that it wants
+/// first, and in a field all that are shortcuts, as a field has a use for many of them.
+priv fn Stage.is_offered(s: Stage, nodes: Vec<native.Node>, k: native.Key) -> bool {
+    let .Some(i) = s.index(s.pic.touch.focus) else { return false }
+    if nodes[i].typing.secret { return false }
+    if s.taken.any({ t => t.key == "*" || (t.mods == k.mods && t.key.lower() == k.key.lower()) }) { return true }
+    nodes[i].content is .Field(_) && (k.mods & (native.CTRL | native.ALT | native.SUPER)) != 0
+}
+
+/// Whether to ask the app about a key once more with Command: a terminal on a Mac does not pass that on, so Ctrl stands
+/// for it.
+priv fn Stage.has_command(s: Stage, k: native.Key) -> bool { s.os == .MacOs && (k.mods & native.CTRL) != 0 && (k.mods & native.SUPER) == 0 }
+
+priv fn with_command(k: native.Key, waits: bool) -> native.Key {
+    let other = k.clone()
+    other.mods = (k.mods & ~native.CTRL) | native.SUPER
+    other.waits = waits
+    move other
+}
+
+/// The app has no use for a key that it was asked about, so whatever has the focus gets it.
+priv fn Stage.pass_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
+    if s.has_command(k) && !s.retried {
+        s.retried = true
+        s.offered = .Some(k.clone())
+        s.send(s.pic.touch.focus, .Key(with_command(k, true)))
+        return
+    }
+    s.retried = false
+    s.use_key(nodes, k, true)
+    s.tell_selection(nodes)
+    s.tell_caret(nodes)
+}
+
+/// Nobody took a key.
+priv fn Stage.leave_over(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
+    if s.has_command(k) {
+        s.first = .Some(k.clone())
+        s.send(if s.pic.touch.focus != 0 { s.pic.touch.focus } else { native.ROOT }, .Key(with_command(k, false)))
+        return
+    }
+    s.fall_back(nodes, k)
+}
+
+/// A key came up. Terminals that tell of it tell of every key.
+priv fn Stage.key_up(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
+    s.tells_up = true
+    s.down.retain { x => x.key.lower() != k.key.lower() }
+    if s.shows_log() || s.edits() { return }
+    let at = s.index(s.pic.touch.focus)
+    s.send(if at is .Some(i) { nodes[i].id } else { native.ROOT }, .Key(k.clone()))
+}
+
+/// What is held counts as let go when the user turns to another program, as nobody tells when that happens.
+priv fn Stage.drop_keys(mut s: Stage, nodes: Vec<native.Node>) {
+    let all = std.mem.replace(mut s.down, [])
+    if !s.tells_up || s.edits() { return }
+    let to = if s.index(s.pic.touch.focus) is .Some(i) { nodes[i].id } else { native.ROOT }
+    for k in all { s.send(to, .Key(native.Key { key: k.key.clone(), code: k.code.clone(), base: k.base.clone(), mods: 0, down: false, time: s.clock, cancelled: true })) }
+}
+
+/// Gives a key to what has the focus, and if that has no use for it to the app, unless it was `asked` already.
+priv fn Stage.use_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key, asked: bool) {
+    let alone = is_modifier(k)
     let focus = s.index(s.pic.touch.focus)
     if focus is .Some(i) {
         if nodes[i].content is .Field(f) && s.type_into(nodes, i, f, k) { return }
@@ -773,7 +992,7 @@ priv fn Stage.take_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
             return
         }
         if !(n.content is .Field(_)) && (n.wants & native.WANTS_PRESS) != 0 && (n.wants & native.WANTS_KEYS) == 0 && k.mods == 0 && (k.key == "Enter" || k.key == " ") {
-            if !k.repeat { s.send(n.id, .Press { mods: 0, clicks: 1 }) }
+            if !k.repeat { let at = s.middle(i); s.send(n.id, .Press { mods: 0, clicks: 1, at: at.0, window: at.1 }) }
             return
         }
         if (n.wants & native.WANTS_CONTEXT) != 0 && (k.key == "ContextMenu" || (k.key == "F10" && k.mods == native.SHIFT)) {
@@ -781,7 +1000,15 @@ priv fn Stage.take_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
             return
         }
     }
+    if asked { s.fall_back(nodes, k); return }
     s.send(if focus is .Some(i) { nodes[i].id } else { native.ROOT }, .Key(k.clone()))
+}
+
+/// The middle of a node, inside of it and in the window.
+priv fn Stage.middle(s: Stage, i: u64) -> (layout.Point, layout.Point) {
+    let r = s.place(i).rect
+    let at = layout.Point { x: r.width().to_f64() * s.cell.w / 2.0, y: r.height().to_f64() * s.cell.h / 2.0 }
+    (at, layout.Point { x: r.left.to_f64() * s.cell.w + at.x, y: r.top.to_f64() * s.cell.h + at.y })
 }
 
 priv fn copies(k: native.Key) -> bool {
@@ -793,29 +1020,29 @@ priv fn copies(k: native.Key) -> bool {
     }
 }
 
-/// Whether a key is about to paste into a field and nothing was copied in this app yet. What another
-/// program has copied may be handed over by `lend` then.
-fn Stage.wants_clip(s: Stage, k: native.Key) -> bool {
-    if !k.down || !s.desk.clip.is_empty() || !s.edits() { return false }
-    (k.key.lower() == "v" && (k.mods & (native.CTRL | native.SUPER)) != 0 && (k.mods & native.ALT) == 0) || (k.key == "Insert" && k.mods == native.SHIFT)
-}
-fn Stage.lend(mut s: Stage, text: str) { s.desk.clip = text.clone() }
-
 /// Keys of a field. Returns whether the field had a use for it.
 priv fn Stage.type_into(mut s: Stage, nodes: Vec<native.Node>, i: u64, f: native.Field, k: native.Key) -> bool {
     let id = nodes[i].id
     let rules = Rules.of(f)
     rules.read_only = rules.read_only || off_at(s, nodes, i)
+    if (nodes[i].typing.tells & native.TELLS_TYPING) != 0 && types(k, rules) { s.send(id, .Typing(if k.text.is_empty() { k.key.clone() } else { k.text.clone() })) }
+    if pastes(k) { s.paste_into(nodes, id, s.desk.clip); return true }
     let r = field_area(s.place(i), f.multiline)
     let e = s.pic.fields.remove(id) ?? Entry.new(f.text)
     let l = e.lines(rules, r.width().to_u64(), s.pic.method)
     let did = e.key(k, l, rules, r.height().to_u64(), mut s.desk)
-    if s.desk.copied { s.desk.copied = false; s.errands.push(.Copy(s.desk.clip.clone())) }
+    s.note_copy()
     if did == .Changed { s.send(id, .Text(e.text.clone())) }
     if did == .Submit { s.send(id, .Submit) }
     s.pic.fields.insert(id, move e)
     if did != .No { s.keep_caret(nodes, i); s.stale = true }
     did != .No
+}
+
+/// Whether a key does something to the text of a field that keyboards on a screen have as well.
+priv fn types(k: native.Key, rules: Rules) -> bool {
+    if (k.mods & (native.CTRL | native.ALT | native.SUPER)) != 0 || rules.read_only { return false }
+    !k.text.is_empty() || k.key == "Backspace" || k.key == "Enter"
 }
 
 /// Scrolls the field, and what is around it, to where the caret is.
@@ -879,7 +1106,7 @@ priv fn Stage.fall_back(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
         .Up | .Down => s.climb(nodes, to == .Down)
         .Left | .Right => if s.beside(nodes, to == .Right) is .Some(i) { s.go_to(nodes, i) }
         .PageUp | .PageDown | .Start | .End => s.page(nodes, to)
-        .Back => s.back(nodes)
+        .Back => s.back(nodes, k)
         // The way out of every app that has no other use for it.
         .Leave => s.push(.Quit(.Quit))
         .Help => s.helps = true
@@ -892,9 +1119,13 @@ priv fn Stage.has_modal(s: Stage, nodes: Vec<native.Node>) -> bool {
     false
 }
 
-/// Closes the topmost overlay, or leaves a field, so that keys mean something else again.
-priv fn Stage.back(mut s: Stage, nodes: Vec<native.Node>) {
-    if s.top_overlay(nodes) is .Some(top) { s.send(nodes[top].id, .Dismiss {}) } else { s.leave_field(nodes) }
+/// Closes the topmost overlay, or leaves a field, so that keys mean something else again, or goes back to where the
+/// user came from.
+priv fn Stage.back(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
+    if s.top_overlay(nodes) is .Some(top) { s.send(nodes[top].id, .Dismiss {}); return }
+    if s.edits() { s.leave_field(nodes); return }
+    // The core knows Escape, and has gone back with it already if there was anywhere to go.
+    if k.key != "Escape" { s.push(.Back(native.Back {})) }
 }
 
 priv fn Stage.leave_field(mut s: Stage, nodes: Vec<native.Node>) {
@@ -1056,6 +1287,7 @@ pub fn Stage.paste(mut s: Stage, nodes: Vec<native.Node>, text: str) {
     if nodes.len() == 0 { return }
     s.take_paste(nodes, text)
     s.tell_selection(nodes)
+    s.tell_caret(nodes)
 }
 
 priv fn Stage.take_paste(mut s: Stage, nodes: Vec<native.Node>, text: str) {
@@ -1064,25 +1296,19 @@ priv fn Stage.take_paste(mut s: Stage, nodes: Vec<native.Node>, text: str) {
     s.keyed = true
     s.helps = false
     if s.search_paste(nodes, text) { return }
-    if s.index(s.pic.touch.focus) is .Some(i) && nodes[i].content is .Field(f) {
-        let id = nodes[i].id
-        let rules = Rules.of(f)
-        rules.read_only = rules.read_only || off_at(s, nodes, i)
-        let e = s.pic.fields.remove(id) ?? Entry.new(f.text)
-        let did = e.insert(text, rules)
-        if did { s.send(id, .Text(e.text.clone())) }
-        s.pic.fields.insert(id, move e)
-        s.keep_caret(nodes, i)
-        s.stale = true
+    if s.index(s.pic.touch.focus) is .Some(i) && nodes[i].content is .Field(_) {
+        s.paste_into(nodes, nodes[i].id, text)
         return
     }
-    if s.typed_into(nodes) is .Some(i) { s.hand(nodes[i].id, text); return }
+    if s.typed_into(nodes) is .Some(i) { if !s.tell_paste(nodes, i, text) { s.hand(nodes[i].id, text) }; return }
     // Terminals type the paths of files that are dropped on them.
     let .Some(at) = s.at else { return }
     let .Some(i) = s.hit(nodes, at.x, at.y) else { return }
     let .Some(to) = s.wanting(nodes, i, native.WANTS_DROP) else { return }
     let files = dropped(text)
-    s.send(nodes[to].id, .Drop { what: if files.len() > 0 { .Files(move files) } else { .Text(text.clone()) }, at: s.local(nodes, to, at.x, at.y) })
+    let place = s.local(nodes, to, at.x, at.y)
+    let all = native.Goods { files: [native.GoodsFile { name: last_name(p), path: p.clone() } for p in files], text: if files.is_empty() { text.clone() } else { "" } }
+    s.send(nodes[to].id, .Drop { what: if files.len() > 0 { .Files(move files) } else { .Text(text.clone()) }, at: place, all: move all })
 }
 
 /// The paths in a text that is nothing but paths, as a shell would read them.
@@ -1164,11 +1390,16 @@ priv fn Stage.local(s: Stage, nodes: Vec<native.Node>, i: u64, x: i64, y: i64) -
     layout.Point { x: ((x - r.left).to_f64() + s.part.x) * s.cell.w, y: ((y - r.top).to_f64() + s.part.y) * s.cell.h }
 }
 
+/// Where the pointer is in the window, in points.
+priv fn Stage.in_window(s: Stage, x: i64, y: i64) -> layout.Point { layout.Point { x: (x.to_f64() + s.part.x) * s.cell.w, y: (y.to_f64() + s.part.y) * s.cell.h } }
+
 /// The mouse did something. `now` counts milliseconds.
 pub fn Stage.mouse(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f64) {
     if nodes.len() == 0 { return }
+    s.clock = now
     s.take_mouse(nodes, m, now)
     s.tell_selection(nodes)
+    s.tell_caret(nodes)
 }
 
 priv fn Stage.take_mouse(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f64) {
@@ -1220,7 +1451,7 @@ priv fn Stage.hover(mut s: Stage, nodes: Vec<native.Node>, moved: Option<u32>) {
     s.hovered = move chain
     if follow is .Some(f) && moved is .Some(mods) && s.at is .Some(m) {
         let p = s.local(nodes, f, m.x, m.y)
-        s.send(nodes[f].id, .Pointer(native.Pointer { phase: .Hover, at: p, mods, clicks: 1 }))
+        s.send(nodes[f].id, .Pointer(native.Pointer { phase: .Hover, at: p, mods, clicks: 1, window: s.in_window(m.x, m.y) }))
     }
 }
 
@@ -1256,12 +1487,16 @@ priv fn Stage.press_on(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f64
         if s.wanting(nodes, i, native.WANTS_CONTEXT) is .Some(k) { let p = s.local(nodes, k, m.x, m.y); s.send(nodes[k].id, .Context(p)) }
         return
     }
+    if m.button == 1 { s.press_middle(nodes, i, m); return }
     if m.button != 0 { return }
     s.moved = false
     let id = nodes[i].id
     match nodes[i].content {
         .Field(f) => {
+            let whole = f.select_on_focus && s.pic.touch.focus != id
             s.focus_on(nodes, id, false)
+            // It was just selected as a whole, and a press puts the caret into it only from then on.
+            if whole { s.keep_caret(nodes, i); return }
             s.gripped = id
             s.grip = .Field
             s.press_field(nodes, i, f, m, false)
@@ -1282,7 +1517,9 @@ priv fn Stage.press_on(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f64
     let from = if nodes[i].content is .Text(_) && nodes[i].parent != 0 { s.pic.sheet.parents[i] } else { i }
     let press = s.wanting(nodes, from, native.WANTS_PRESS)
     let point = s.wanting(nodes, i, native.WANTS_POINTER)
-    if press is .Some(a) && point is .Some(b) && a != b { if a > b { point = .None } else { press = .None } }
+    // One that only watches takes the pointer from nobody: see `Command.Finger`.
+    let watches = point is .Some(b) && (nodes[b].wants & native.WANTS_TOUCH) != 0
+    if !watches && press is .Some(a) && point is .Some(b) && a != b { if a > b { point = .None } else { press = .None } }
     let stop = s.wanting(nodes, i, native.FOCUSABLE)
     if stop is .Some(f) && !(press is .Some(a) && a > f) { s.focus_on(nodes, nodes[f].id, false) } else if stop.is_none() { s.leave_field(nodes) }
     if press is .Some(a) {
@@ -1294,11 +1531,29 @@ priv fn Stage.press_on(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f64
     if point is .Some(b) {
         s.pointed = nodes[b].id
         let p = s.local(nodes, b, m.x, m.y)
-        s.send(nodes[b].id, .Pointer(native.Pointer { phase: .Down, at: p, mods: m.mods, clicks: s.clicks }))
+        s.send(nodes[b].id, .Pointer(native.Pointer { phase: .Down, at: p, mods: m.mods, clicks: s.clicks, window: s.in_window(m.x, m.y), held: 1 }))
     }
-    if point.is_some() { return }
+    if point.is_some() && !watches { return }
     if press.is_none() && nodes[i].content is .Text(t) && t.selectable { s.start_mark(nodes, i, m); return }
     if s.pullable(nodes, i, true).is_some() || s.pullable(nodes, i, false).is_some() { s.gripped = id; s.grip = .Page(Mark { x: m.x, y: m.y }) }
+}
+
+/// The middle button pastes what was selected last into a field, as everywhere on Linux. Other nodes that follow the
+/// pointer hear of it.
+priv fn Stage.press_middle(mut s: Stage, nodes: Vec<native.Node>, i: u64, m: Mouse) {
+    let id = nodes[i].id
+    if nodes[i].content is .Field(f) {
+        if s.os != .Linux { return }
+        s.focus_on(nodes, id, false)
+        s.press_field(nodes, i, f, m, false)
+        s.fetch_into(nodes, id, true)
+        return
+    }
+    let .Some(b) = s.wanting(nodes, i, native.WANTS_POINTER) else { return }
+    if s.wanting(nodes, i, native.FOCUSABLE) is .Some(f) { s.focus_on(nodes, nodes[f].id, false) }
+    s.pointed = nodes[b].id
+    let at = s.local(nodes, b, m.x, m.y)
+    s.send(s.pointed, .Pointer(native.Pointer { phase: .Down, at, button: 1, mods: m.mods, clicks: s.clicks, window: s.in_window(m.x, m.y), held: 2 }))
 }
 
 /// A press beside open overlays closes those above what was pressed, and does nothing else. They are
@@ -1346,7 +1601,7 @@ priv fn Stage.slide_to(mut s: Stage, nodes: Vec<native.Node>, i: u64, c: native.
 priv fn Stage.drag(mut s: Stage, nodes: Vec<native.Node>, m: Mouse) {
     if s.index(s.pointed) is .Some(i) {
         let p = s.local(nodes, i, m.x, m.y)
-        s.send(s.pointed, .Pointer(native.Pointer { phase: .Move, at: p, button: s.button, mods: m.mods, clicks: 1 }))
+        s.send(s.pointed, .Pointer(native.Pointer { phase: .Move, at: p, button: s.button, mods: m.mods, clicks: 1, window: s.in_window(m.x, m.y), held: 1u32 << s.button }))
     }
     let .Some(i) = s.index(s.gripped) else { return }
     match s.grip {
@@ -1438,7 +1693,7 @@ priv fn Stage.release(mut s: Stage, nodes: Vec<native.Node>, m: Mouse) {
     if s.pic.touch.held != 0 { s.pic.touch.held = 0; s.stale = true }
     if s.index(pointed) is .Some(i) {
         let p = s.local(nodes, i, m.x, m.y)
-        s.send(pointed, .Pointer(native.Pointer { phase: .Up, at: p, button: s.button, mods: m.mods, clicks: 1 }))
+        s.send(pointed, .Pointer(native.Pointer { phase: .Up, at: p, button: s.button, mods: m.mods, clicks: 1, window: s.in_window(m.x, m.y) }))
     }
     let link = if pointed != 0 || s.moved || s.clicks > 1 || m.button != 0 { "" } else { s.link_under(nodes, m.x, m.y) }
     if s.index(pressed) is .Some(i) {
@@ -1447,11 +1702,21 @@ priv fn Stage.release(mut s: Stage, nodes: Vec<native.Node>, m: Mouse) {
         if link.is_empty() && s.place(i).seen().has(m.x, m.y) {
             match nodes[i].content {
                 .Control(c) if c.kind == .Checkbox || c.kind == .Switch => s.send(pressed, .Toggle(!(c.value > 0.0)))
-                _ => s.send(pressed, .Press { mods: m.mods, clicks: s.clicks })
+                _ => { let at = s.local(nodes, i, m.x, m.y); s.send(pressed, .Press { mods: m.mods, clicks: s.clicks, at, window: s.in_window(m.x, m.y), by: .Some(0) }) }
             }
         }
     }
     if !link.is_empty() { s.follow_link(link) }
+}
+
+/// The pointer turned out to be dragging something, so the press and the scrolling that began with it are none.
+priv fn Stage.end_press(mut s: Stage, nodes: Vec<native.Node>) {
+    if s.index(s.pressed) is .Some(p) && (nodes[p].wants & native.WANTS_ACTIVE) != 0 { s.send(s.pressed, .Active(false)) }
+    s.pressed = 0
+    s.moved = true
+    s.gripped = 0
+    s.grip = .None
+    if s.pic.touch.held != 0 { s.pic.touch.held = 0; s.stale = true }
 }
 
 /// The address of the link at a cell, empty if there is none.
@@ -1477,14 +1742,14 @@ priv fn Stage.wheel(mut s: Stage, nodes: Vec<native.Node>, m: Mouse) {
     let shift = (m.mods & native.SHIFT) != 0
     let dy: i64 = match m.act { .WheelUp => -1, .WheelDown => 1, _ => 0 }
     let dx: i64 = match m.act { .WheelLeft => -1, .WheelRight => 1, _ => 0 }
-    let turned = native.Wheel { dx: dx.to_f64(), dy: dy.to_f64(), mods: m.mods }
+    let turned = native.Wheel { dx: dx.to_f64(), dy: dy.to_f64(), mods: m.mods, window: s.in_window(m.x, m.y) }
     if shift && dx == 0 { dx = dy; dy = 0 }
     let at = i
     // A box that only scrolls sideways, if nothing around goes up or down.
     let side: Option<u64> = .None
     while true {
         let n = nodes[at]
-        if (n.wants & native.WANTS_WHEEL) != 0 && !is_off(n) { s.send(n.id, .Wheel(turned)); return }
+        if (n.wants & native.WANTS_WHEEL) != 0 && !is_off(n) { turned.at = s.local(nodes, at, m.x, m.y); s.send(n.id, .Wheel(turned)); return }
         if n.content is .Scroll(_) {
             let o = s.place(at).offset
             if s.scroll_to(nodes, at, Offset { x: o.x + dx * WHEEL_COLS, y: o.y + dy * WHEEL_ROWS }) { return }
@@ -1638,23 +1903,31 @@ priv fn Stage.marked_text(s: Stage, nodes: Vec<native.Node>) -> Option<str> {
 /// Whether a key only adds to what is being typed, so that the app may hear of several at once.
 fn Stage.types(s: Stage, k: native.Key) -> bool { s.search.is_none() && !k.text.is_empty() && s.pic.fields.contains(s.pic.touch.focus) }
 
-/// Whether something in sight moves by itself.
+/// Whether something changes without the user or the app: a control in sight that moves, a selection that is dragged past
+/// an edge, or a text on the status line.
 pub fn Stage.moving(mut s: Stage, nodes: Vec<native.Node>) -> bool {
     s.hauls = s.haul(nodes, false)
-    if s.hauls { return true }
+    s.steps = false
     for i in 0..nodes.len() {
-        if nodes[i].content is .Control(c) && moves(c) && s.place(i).shown && !s.place(i).seen().is_empty() { return true }
+        if nodes[i].content is .Control(c) && moves(c) && s.place(i).shown && !s.place(i).seen().is_empty() { s.steps = true; break }
     }
-    false
+    s.hauls || s.steps || !s.notices.text.is_empty()
 }
 
 /// When `tick` has something to do again.
-pub fn Stage.next_tick(s: Stage) -> f64 { if s.hauls { s.next_haul } else { s.next_step } }
+pub fn Stage.next_tick(s: Stage) -> f64 {
+    let at = if s.steps { s.next_step } else { std.f64.INFINITY }
+    if s.hauls { at = at.min(s.next_haul) }
+    if !s.notices.text.is_empty() { at = at.min(s.notices.until) }
+    at
+}
 
 /// Moves what moves by itself on, if it is time.
 pub fn Stage.tick(mut s: Stage, nodes: Vec<native.Node>, now: f64) {
+    s.clock = now
+    s.pass_notices(now)
     if now >= s.next_haul && s.haul(nodes, true) { s.next_haul = now + HAUL_MS }
-    if now < s.next_step { return }
+    if !s.steps || now < s.next_step { return }
     s.next_step = now + STEP_MS
     s.pic.touch.step += 1
     s.stale = true
@@ -1673,6 +1946,7 @@ pub fn Stage.paint(mut s: Stage, nodes: Vec<native.Node>) {
     s.pic.paint(nodes, mut s.paper)
     if s.caret(nodes) is .Some(at) { s.paper.cursor = .Some(at) }
     s.paint_search(nodes)
+    s.paint_notice()
     s.paint_log()
     if !s.active { s.paper.cursor = .None }
     s.stale = false

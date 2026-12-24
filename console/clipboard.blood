@@ -1,0 +1,78 @@
+// Ported from nsh crates/nsh-tui-host/src/clipboard.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What other programs have copied. An app in a terminal gives what it copies to the terminal, which may be on another
+/// computer, and asks the programs of the desktop for what it pastes, as few terminals tell.
+namespace console
+
+/// The commands that print the clipboard of `os` as text, the best first. With `selected` it is the text that the user
+/// selected last, which Linux keeps beside it.
+fn clip_commands(os: native.Os, wayland: bool, selected: bool) -> Vec<Vec<str>> {
+    match os {
+        .MacOs => if selected { [] } else { [["pbpaste"]] }
+        // Without the first part what is not ASCII comes in the code page of the console, and what is only named is
+        // printed with a line break behind it.
+        .Windows => if selected { [] } else { [["powershell", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Out.Write((Get-Clipboard -Raw))"]] }
+        _ => {
+            let own: Vec<str> = ["wl-paste", "--no-newline", "--type", "text"]
+            let x11: Vec<Vec<str>> = [["xclip", "-selection", if selected { "primary" } else { "clipboard" }, "-out"], ["xsel", if selected { "--primary" } else { "--clipboard" }, "--output"]]
+            if selected { own.push("--primary") }
+            if !wayland { return x11 }
+            let all: Vec<Vec<str>> = [move own]
+            for c in move x11 { all.push(move c) }
+            all
+        }
+    }
+}
+
+/// How long a command may take. The shell of Windows needs more than a second to start.
+priv fn clip_patience(os: native.Os) -> u64 { if os == .Windows { 8_000_000_000 } else { 1_000_000_000 } }
+
+/// The output of the first of `commands` that ends well, as text. `.None` if none does or there is nothing in it.
+fn first_output(commands: Vec<Vec<str>>, patience: u64) -> Option<str> needs { std.sys.Process } {
+    for words in commands {
+        let c = std.sys.argv_command(words)
+        c.stdout = .Capture
+        c.stderr = .Capture
+        c.timeout_ns = patience
+        let got = (try std.sys.run_bytes(c, 0x1000000)).ok()
+        if got is .Some(o) && !o.timed_out && o.status is .Code { code: 0 } { return if o.stdout.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(o.stdout.view_of())) } }
+    }
+    .None
+}
+
+/// What another program put into the clipboard of the desktop that this program runs on.
+priv fn outside_text(l: Line, selected: bool = false) -> Option<str> needs { std.sys.Process } {
+    let os = this_system()
+    first_output(clip_commands(os, l.wayland, selected), clip_patience(os))
+}
+
+// ---- which clipboard counts ----
+
+/// Whose text `Desk.clip` is.
+@derive(Eq) enum ClipFrom {
+    /// Whatever the desktop has now.
+    Outside
+    /// Copied in the app. What another program copied before is older.
+    App
+    /// The same, and since then the user was in another program. The desktop had this text when they left the
+    /// app: only another one is newer.
+    Left(Option<str>)
+}
+
+/// Whether to ask the desktop before something is pasted.
+fn Stage.asks_outside(s: Stage) -> bool { !(s.desk.from is .App) }
+
+/// Whether a key pastes into the field with the focus and the desktop has to be asked first: see `lend`.
+fn Stage.wants_clip(s: Stage, k: native.Key) -> bool { pastes(k) && s.edits() && s.asks_outside() && !s.shows_log() }
+
+/// The text of the desktop's clipboard, asked for just now.
+fn Stage.lend(mut s: Stage, text: Option<str>) {
+    if s.desk.from is .Left(old) {
+        // A terminal that does not take what the app copies leaves the desktop with an older text.
+        if text.is_none() || text == old { return }
+    }
+    s.desk.from = .Outside
+    s.desk.clip = match text { .Some(t) => t.clone(), .None => "" }
+}
+
+/// The user leaves the app for another program. `text` is what the desktop has then.
+fn Stage.leave_clip(mut s: Stage, text: Option<str>) { if s.desk.from is .App { s.desk.from = .Left(text.clone()) } }

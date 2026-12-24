@@ -16,10 +16,8 @@ priv enum Act {
     EndSearch
     /// Asks for completions.
     Suggest
-    /// Highlights a completion so many rows down.
-    Along(i64)
-    Accept
-    EndList
+    /// A key of the list of completions.
+    List(editing.KeyPress)
     /// Goes to the next place of a snippet, or the one before.
     Stop(bool)
     EndStops
@@ -35,7 +33,11 @@ pub fn EditorState.update<Msg>(mut s: EditorState, move msg: EditorMsg, mut cx: 
     let before = (s.scroll, s.events.len())
     s.editor.tick(now)
     match move msg {
-        .Laid { id, room, gutter, line, cell, ascii } => s.laid(id, room, gutter, line, cell, move ascii)
+        .Laid { id, room, gutter, line, cell, ascii, fonts, fresh, focused } => {
+            if fresh { s.focused = focused; s.moved_at = now }
+            s.laid(id, room, gutter, line, cell, move ascii, fonts, fresh)
+            match std.mem.replace(mut s.awaits, .Nothing) { .Text => s.focus(mut cx), .Search => editor_enter_search(mut s, mut cx), .Nothing => () }
+        }
         .Measured(found) => {
             for (cluster, wide) in move found { s.rows.widths.others.insert(cluster, wide) }
             if s.rows.room > 0.0 {
@@ -76,7 +78,7 @@ pub fn EditorState.update<Msg>(mut s: EditorState, move msg: EditorMsg, mut cx: 
             s.focused = on
             s.moved_at = now
             if !on {
-                s.offered = .None
+                editor_end_completion(mut s)
                 s.quiet()
                 s.editor.release()
                 s.editor.compose("", .None)
@@ -89,7 +91,12 @@ pub fn EditorState.update<Msg>(mut s: EditorState, move msg: EditorMsg, mut cx: 
         .Fold(line) => s.toggle_fold(line)
         .Context { at, window } => {
             let offset = s.offset_under(at)
-            if !(s.editor.selections().all().any { one => one.range().contains(offset) }) { s.select([editing.Span.at(offset)]) }
+            s.finger = .None
+            if !(s.editor.selections().all().any { one => one.range().contains(offset) }) {
+                // A long press takes the word under the finger.
+                let word: Option<editing.Span> = if cx.env.touch { s.word_at(offset) } else { .None }
+                s.select([word ?? editing.Span.at(offset)])
+            }
             s.events.push(.Menu(window))
         }
         .Query(text) => {
@@ -101,11 +108,22 @@ pub fn EditorState.update<Msg>(mut s: EditorState, move msg: EditorMsg, mut cx: 
         .With(text) => if s.panel is .Some(p) { s.panel = .Some(Panel { replaces: p.replaces, with: move text }) }
         .Panel(button) => s.press_button(button, mut cx)
         .Choose(i) => {
-            if std.mem.take(mut s.offered) is .Some(o) && i < o.hits.len() { o.at = i; s.offered = .Some(move o) }
-            s.accept()
+            s.accept(.Some(i))
             s.focus(mut cx)
         }
+        .Mark { row, at } => {
+            // Rows that go by below a pointer at rest are not pointed at.
+            let moved = s.pointed is .Some(last) && last != at
+            s.pointed = .Some(at)
+            if moved { let _ = s.completion.select(row) }
+        }
         .ListWheel(by) => s.scroll_list(by)
+        .EndList => editor_end_completion(mut s)
+    }
+    if s.scroll != s.told {
+        s.told = s.scroll
+        s.events.push(.Scrolled)
+        if !editor_shows_caret(s) { editor_end_completion(mut s) }
     }
     if s.events.len() > before.1 { s.moved_at = now }
     if s.focused && (s.events.len() > before.1 || s.scroll != before.0 || s.editor.composition().is_some()) {
@@ -117,21 +135,39 @@ pub fn EditorState.update<Msg>(mut s: EditorState, move msg: EditorMsg, mut cx: 
 /// The id of a node right inside the editor.
 priv fn editor_part_id(s: EditorState, key: str) -> u64 { native.child_id(s.id, key, 0) }
 
+/// Whether the caret is in the part of the text that shows.
+priv fn editor_shows_caret(s: EditorState) -> bool {
+    let at = s.caret_box()
+    at.y > -s.line && at.y < s.room.h && at.x >= s.gutter - 1.0 && at.x <= s.gutter + s.room.w
+}
+
 /// Where the caret is in the part of the text that shows.
 priv fn EditorState.caret_box(s: EditorState) -> layout.Rect {
     let at = s.rows.place(s.editor.text(), s.editor.selections().primary().head)
     layout.Rect { x: s.gutter + PAD + at.x - s.scroll.x, y: at.row.to_f64() * s.line - s.scroll.y, w: 2.0, h: s.line }
 }
 
-priv fn EditorState.laid(mut s: EditorState, id: u64, room: layout.Size, gutter: f64, line: f64, cell: f64, move ascii: Vec<f64>) {
+priv fn EditorState.laid(mut s: EditorState, id: u64, room: layout.Size, gutter: f64, line: f64, cell: f64, move ascii: Vec<f64>, rev: u32, fresh: bool) {
     let first = s.id == 0
-    let fonts = cell != s.rows.widths.cell || ascii != s.rows.widths.ascii
+    let fonts = cell != s.rows.widths.cell || ascii != s.rows.widths.ascii || rev != s.fonts
     let wide = room.w != s.room.w
     let top = editor_top_line(s)
     s.id = id
     s.room = room
     s.gutter = gutter
     s.line = line
+    s.fonts = rev
+    if fresh {
+        // What was open when it went is not any more.
+        editor_end_completion(mut s)
+        s.quiet()
+        s.over = .None
+        s.link = .None
+        s.finger = .None
+        s.grab = .None
+        s.glide = 0.0
+        s.editor.release()
+    }
     set_page(mut s, std.num.max((room.h / line).floor().to_u64(), 2) - 1)
     if fonts {
         s.rows.widths.cell = cell
@@ -142,80 +178,54 @@ priv fn EditorState.laid(mut s: EditorState, id: u64, room: layout.Size, gutter:
         editor_lay_out(mut s)
         editor_scroll_to(mut s, top)
     } else { editor_clamp_scroll(mut s) }
+    if std.mem.take(mut s.reveals) is .Some(to) { s.reveal(to.0, to.1) }
     if s.follows { s.follows = false; editor_follow_caret(mut s) }
 }
 
 // ---- Keys ----
 
-/// The key as `editing` knows it: what it is on the US layout without Shift, and what is held with it.
-priv fn stroke_of(key: native.Key) -> Option<editing.Stroke> {
-    let mods = editing.Mods {
-        shift: key.mods & native.SHIFT != 0, ctrl: key.mods & native.CTRL != 0
-        alt: key.mods & native.ALT != 0, cmd: key.mods & native.SUPER != 0
+/// The key as `editing` knows it: `keymap` tells which one it is on the user's layout.
+priv fn stroke_of(key: native.Key, env: native.Env) -> Option<editing.Stroke> {
+    let .Some(on) = key.as_event(env).keystroke() else { return .None }
+    let named: editing.Key = match on.key {
+        .Char { c } => .Char(c.to_u32())
+        .Enter => .Enter
+        .Escape => .Escape
+        .Tab => .Tab
+        .Backspace => .Backspace
+        .Delete => .Delete
+        .Insert => .Insert
+        .Up => .Up
+        .Down => .Down
+        .Left => .Left
+        .Right => .Right
+        .Home => .Home
+        .End => .End
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .F { n } => .F(n)
     }
-    let named: Option<editing.Key> = match key.key {
-        "Enter" => .Some(.Enter)
-        "Escape" => .Some(.Escape)
-        "Tab" => .Some(.Tab)
-        "Backspace" => .Some(.Backspace)
-        "Delete" => .Some(.Delete)
-        "Insert" => .Some(.Insert)
-        "ArrowUp" => .Some(.Up)
-        "ArrowDown" => .Some(.Down)
-        "ArrowLeft" => .Some(.Left)
-        "ArrowRight" => .Some(.Right)
-        "Home" => .Some(.Home)
-        "End" => .Some(.End)
-        "PageUp" => .Some(.PageUp)
-        "PageDown" => .Some(.PageDown)
-        "F1" => .Some(.F(1))
-        "F2" => .Some(.F(2))
-        "F3" => .Some(.F(3))
-        "F4" => .Some(.F(4))
-        "F5" => .Some(.F(5))
-        "F6" => .Some(.F(6))
-        "F7" => .Some(.F(7))
-        "F8" => .Some(.F(8))
-        "F9" => .Some(.F(9))
-        "F10" => .Some(.F(10))
-        "F11" => .Some(.F(11))
-        "F12" => .Some(.F(12))
-        _ => .None
-    }
-    if named is .Some(k) { return .Some(editing.Stroke { key: k, mods }) }
-    if key.key.len() != 1 { return .None }
-    let b = key.key.byte(0)
-    let c = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-    // The host names a key by what it types, which is another character with Shift.
-    let shifted: view str = "~!@#$%^&*()_+{}|:\"<>?"
-    let plain: view str = "`1234567890-=[]\\;',./"
-    for i in 0..shifted.len() { if shifted.byte(i) == b { c = plain.byte(i) } }
-    .Some(editing.Stroke { key: .Char(c.to_u32()), mods })
+    // What AltGr types is no shortcut.
+    if on.modifiers.alt_graph { return .None }
+    .Some(editing.Stroke { key: named, mods: editing.Mods { shift: on.modifiers.shift, ctrl: on.modifiers.ctrl, alt: on.modifiers.alt, cmd: on.modifiers.cmd } })
 }
 
 /// What `key` does, or `.None` for one that is not for the editor. The editor's own node asks before it
 /// keeps a key from what is around it.
 priv fn editor_meaning(s: EditorState, key: native.Key, env: native.Env) -> Option<Act> {
     if !key.down || s.editor.composition().is_some() { return .None }
-    if stroke_of(key) is .Some(k) {
+    if stroke_of(key, env) is .Some(k) {
         let bare = k.mods == editing.Mods {}
-        if s.offered.is_some() && bare {
-            match k.key {
-                .Up => return .Some(.Along(-1))
-                .Down => return .Some(.Along(1))
-                .PageUp => return .Some(.Along(-(LIST_ROWS.to_i64() - 1)))
-                .PageDown => return .Some(.Along(LIST_ROWS.to_i64() - 1))
-                .Enter | .Tab => return .Some(.Accept)
-                .Escape => return .Some(.EndList)
-                _ => ()
-            }
+        let press = editing.KeyPress { stroke: k, repeat: key.repeat, now_ms: env.now }
+        if editor_lists(s) {
+            let probe = s.completion.clone()
+            if probe.key(press) != .Other { return .Some(.List(press)) }
         }
-        if s.stops.is_some() {
+        if s.walk.is_some() {
             if k.key == .Tab && !k.mods.ctrl && !k.mods.alt && !k.mods.cmd { return .Some(.Stop(k.mods.shift)) }
             if k.key == .Escape && bare { return .Some(.EndStops) }
         }
         if editor_own_key(s, k, env.apple) is .Some(act) { return .Some(act) }
-        let press = editing.KeyPress { stroke: k, repeat: key.repeat, now_ms: env.now }
         if codeedit.code_binding(press, platform_of(env)) is .Some(binding) {
             let command = binding.command
             // With nothing to give up Escape is for the search, and then for what the editor is in.
@@ -262,7 +272,6 @@ priv fn EditorState.act<Msg>(mut s: EditorState, act: Act, mut cx: native.Cx<Msg
     match act {
         .Run(command) => {
             s.run(command)
-            if command is .Edit(.Backspace | .Delete) { editor_narrow(mut s) } else { s.offered = .None }
             // What is looked for shows in the panel.
             if command is .FindSelected {
                 if s.editor.search() is .Some(q) { s.search = q.clone() }
@@ -281,12 +290,18 @@ priv fn EditorState.act<Msg>(mut s: EditorState, act: Act, mut cx: native.Cx<Msg
         .Paste => if !s.setup.read_only { cx.commands.push(.Paste(editor_part_id(s, "text"))) }
         .Find(replace) => s.open_search(mut cx, replace)
         .EndSearch => s.close_search()
-        .Suggest => s.suggest("")
-        .Along(by) => s.along(by)
-        .Accept => s.accept()
-        .EndList => s.offered = .None
-        .Stop(back) => s.next_stop(back)
-        .EndStops => s.stops = .None
+        .Suggest => if s.completion.invoke(s.editor) is .Some(request) { editor_ask(mut s, request) }
+        .List(press) => match s.completion.key(press) {
+            .Accept => s.accept(.None)
+            .Closed => editor_end_completion(mut s)
+            _ => ()
+        }
+        .Stop(back) => {
+            if s.walk is .Some(w) { if !w.tab(mut s.editor, back) { s.walk = .None } }
+            editor_settle(mut s)
+            editor_follow_caret(mut s)
+        }
+        .EndStops => s.walk = .None
         .Fold(close) => {
             let line = s.position().0
             if close { s.fold(line) } else { s.unfold(line) }
@@ -304,133 +319,33 @@ pub fn EditorState.copy_selected<Msg>(mut s: EditorState, mut cx: native.Cx<Msg>
 
 priv fn EditorState.type_in(mut s: EditorState, text: str) {
     if s.setup.read_only || text.is_empty() { return }
+    s.typing = text.clone()
     let _ = s.editor.type_text(text)
     editor_settle(mut s)
+    s.typing = ""
     editor_follow_caret(mut s)
-    if !s.setup.completes { return }
-    let word = true
-    let at: u64 = 0
-    while at < text.len() {
-        let one = std.text.from_scalar(std.text.scalar_at(text, at))
-        if !is_part_of_word(s, one) { word = false }
-        at += std.num.max(one.len(), 1)
+}
+
+// ---- Completions ----
+
+/// Puts a completion in at every caret, the one in row `row` of the list or the highlighted one.
+priv fn EditorState.accept(mut s: EditorState, row: Option<u64>) {
+    let at = row ?? s.completion.selected()
+    let hits = s.completion.candidates()
+    let item: Option<EditorItem> = if at < hits.len() && hits[at].index < s.offered.len() { .Some(s.offered[hits[at].index].clone()) } else { .None }
+    if s.completion.accept(mut s.editor, .Some(at)) is .Some(took) {
+        s.walk = took.walk.clone()
+        if item is .Some(one) { s.events.push(.Accepted(one.clone())) }
     }
-    if s.setup.triggers.contains(text) {
-        s.offered = .None
-        s.suggest(text)
-    } else if !word { s.offered = .None } else if s.offered.is_some() { editor_narrow(mut s) } else {
-        // Numbers are written, not chosen.
-        let first = s.editor.text().char_at(editor_word_start(s)) ?? 0
-        if !(first >= '0' && first <= '9') { s.suggest("") }
-    }
-}
-
-priv fn is_part_of_word(s: EditorState, one: str) -> bool { editing.is_word_char(std.text.scalar_at(one, 0)) || s.editor.rules().word_chars.contains(one) }
-
-// ---- Completions and snippets ----
-
-/// Where the word before the caret starts.
-priv fn editor_word_start(s: EditorState) -> u64 {
-    let text = s.editor.text()
-    let head = s.editor.selections().primary().head
-    let start = text.line_start(text.line_of(head))
-    let own = text.slice(editing.Span { start, end: head })
-    let at = own.len()
-    while at > 0 {
-        let before = own.floor_char_boundary(at - 1)
-        let one = own[before..at].clone()
-        if !is_part_of_word(s, one) { break }
-        at = before
-    }
-    start + at
-}
-
-priv fn EditorState.suggest(mut s: EditorState, trigger: str) {
-    if !s.setup.completes || s.setup.read_only { return }
-    let from = editor_word_start(s)
-    let to = s.editor.selections().primary().head
-    s.events.push(.Complete { from, to, typed: s.editor.text().slice(editing.Span { start: from, end: to }), trigger: trigger.clone() })
-}
-
-/// Leaves in the list what goes on from what is typed now.
-priv fn editor_narrow(mut s: EditorState) {
-    let .Some(o) = std.mem.take(mut s.offered) else { return }
-    let head = s.editor.selections().primary().head
-    if head < o.from || editor_word_start(s) != o.from { return }
-    let names = [item.label.clone() for item in o.items]
-    let hits = code.rank(names, s.editor.text().slice(editing.Span { start: o.from, end: head }), 1000)
-    if hits.is_empty() { return }
-    o.hits = move hits
-    o.at = 0
-    o.top = 0
-    s.offered = .Some(move o)
-}
-
-priv fn EditorState.along(mut s: EditorState, by: i64) {
-    let .Some(o) = std.mem.take(mut s.offered) else { return }
-    let count = o.hits.len()
-    // One step goes round at the ends, a page stops there.
-    let at = o.at.to_i64() + by
-    let next = if at < 0 { if by == -1 { count - 1 } else { 0 } } else if at.to_u64() >= count { if by == 1 { 0 } else { count - 1 } } else { at.to_u64() }
-    o.at = next
-    if next < o.top { o.top = next } else if next >= o.top + LIST_ROWS { o.top = next + 1 - LIST_ROWS }
-    s.offered = .Some(move o)
+    editor_settle(mut s)
+    editor_follow_caret(mut s)
 }
 
 priv fn EditorState.scroll_list(mut s: EditorState, by: f64) {
-    let .Some(o) = std.mem.take(mut s.offered) else { return }
-    let most = if o.hits.len() > LIST_ROWS { o.hits.len() - LIST_ROWS } else { 0 }
-    o.top = (o.top.to_f64() + by).max(0.0).min(most.to_f64()).to_u64()
-    s.offered = .Some(move o)
-}
-
-/// Puts the highlighted completion in at every caret, in place of what is typed of it there.
-priv fn EditorState.accept(mut s: EditorState) {
-    let .Some(o) = std.mem.take(mut s.offered) else { return }
-    let item = o.items[o.hits[o.at].index].clone()
-    let text = s.editor.text()
-    let head = s.editor.selections().primary().head
-    let typed = text.slice(editing.Span { start: std.num.min(o.from, head), end: head })
-    let source = if item.insert.is_empty() { item.label } else { item.insert }
-    let plain = code.Snippet { text: source.clone(), stops: [[editing.Span.at(source.len())]] }
-    let line = text.line_text(text.line_of(head))
-    let indent = line[0..line.len() - line.trim_start().len()].clone()
-    let tab = if s.editor.options().hard_tabs { "\t" } else { " ".repeat(s.editor.options().tab_size) }
-    let new = (if item.snippet { code.snippet(source) } else { move plain }).indented(if item.snippet { indent } else { "" }, tab)
-    let edits: Vec<editing.Replacement> = []
-    // Where the new text of each caret starts once all of them are in.
-    let starts: Vec<u64> = []
-    let grown: u64 = 0
-    let lost: u64 = 0
-    for one in s.editor.selections().all().view_of() {
-        let r = one.range()
-        let before = r.start.saturating_sub(typed.len())
-        if one.is_empty() && text.clip(before) == before && text.slice(editing.Span { start: before, end: r.start }) == typed { r.start = before }
-        starts.push(r.start + grown - lost)
-        grown += new.text.len()
-        lost += r.len()
-        edits.push(editing.Replacement { range: r, text: new.text.clone() })
-    }
-    s.replace(edits)
-    s.stops = .None
-    let stops: Vec<Vec<editing.Span>> = []
-    for stop in new.stops {
-        let all: Vec<editing.Span> = []
-        for at in starts { for r in stop { all.push(editing.Span { start: at + r.start, end: at + r.end }) } }
-        stops.push(move all)
-    }
-    s.select(stops[0])
-    if stops.len() > 1 { s.stops = .Some(Stops { list: move stops }) }
-}
-
-priv fn EditorState.next_stop(mut s: EditorState, back: bool) {
-    let .Some(stops) = std.mem.take(mut s.stops) else { return }
-    let at = if back { stops.at.saturating_sub(1) } else { stops.at + 1 }
-    if at >= stops.list.len() { return }
-    s.select(stops.list[at])
-    // At the last one it is over.
-    stops.at = at
-    if at + 1 < stops.list.len() { s.stops = .Some(move stops) }
+    s.list_moved += by
+    let rows = s.list_moved.trunc()
+    s.list_moved -= rows
+    s.completion.scroll(rows.to_i64())
 }
 
 // ---- The pointer ----
@@ -462,12 +377,8 @@ priv fn EditorState.press_at(mut s: EditorState, at: layout.Point, clicks: u64, 
     let _ = s.editor.press(press, under)
     s.block = if press.block { .Some(press.at) } else { .None }
     s.dragged = at
-    s.offered = .None
+    editor_end_completion(mut s)
     editor_settle(mut s)
-    // A press outside of a snippet's place ends it.
-    let head = s.editor.selections().primary().head
-    let outside = if s.stops is .Some(stops) { !(stops.list[stops.at].any { r => r.start <= head && head <= r.end }) } else { false }
-    if outside { s.stops = .None }
 }
 
 priv fn EditorState.drag_to(mut s: EditorState, at: layout.Point) {

@@ -30,6 +30,8 @@ pub struct EditorOptions {
     pub max_rows: u64 = 0
     /// A border around it, with round corners.
     pub framed: bool = true
+    /// Takes the focus when it appears.
+    pub autofocus: bool = false
     pub style: style.Style = style.Style {}
 }
 
@@ -86,12 +88,14 @@ priv struct Paper {
 }
 
 /// A code editor of `s`, which the app keeps in its state. `send` turns what the editor tells into a
-/// message; the app hands it on with `s.update(msg, mut cx)`.
+/// message; the app hands it on with `s.update(msg, mut cx)`. One state is for one editor on screen: a second
+/// one shows the same text at the same place.
 pub fn editor<Msg>(mut v: native.View<Msg>, key: str, s: EditorState, move o: EditorOptions = EditorOptions {}, send: (move EditorMsg) -> Msg) {
     let env = v.env()
     let c = v.colors()
     let outer = style.new().col().bg(c.background).color(c.foreground)
-    let field = native.child_id(v.id_of(key), "text", 0)
+    let field = native.child_id(v.next_id(key), "text", 0)
+    let line_height = o.line_height.max(1.0)
     if o.framed { outer = (move outer).border(1.0, if v.holds_focus(field) { c.ring } else { c.border }).rounded(control_radius(c)) }
     // Either as high as some rows, or as the place it is in.
     let grown = o.min_rows > 0 || o.max_rows > 0
@@ -99,51 +103,57 @@ pub fn editor<Msg>(mut v: native.View<Msg>, key: str, s: EditorState, move o: Ed
     outer.box.min_height = .Px(0.0)
     outer.box.min_width = .Px(0.0)
     outer = dimmed((move outer).clip(), o.enabled).with(o.style.clone())
-    let id = v.open(key, move outer, 0, native.Access { role: .Group, label: o.label.clone() })
+    // Escape is for what is open in it before it is for a dialog around it.
+    let id = v.open(key, move outer, native.WANTS_ESCAPE, native.Access { role: .Group, label: o.label.clone() })
     if s.panel is .Some(p) && o.enabled { search_panel(mut v, s, p, send) }
     let font = style.TextStyle {
-        size: if o.style.text.size > 0.0 { o.style.text.size } else { o.font_size }
+        size: if o.style.text.size > 0.0 { o.style.text.size } else { o.font_size.max(1.0) }
         family: if o.style.text.family.is_empty() { "monospace" } else { o.style.text.family.clone() }
-        line_height: o.line_height, weight: 400
+        line_height, weight: 400
     }
     let digits = std.num.max("${s.line_count()}".len(), 2).to_f64()
     let numbers = if o.line_numbers { 12.0 + (digits * s.rows.widths.cell).ceil() } else { 0.0 }
-    let folds = if o.folding { o.line_height } else { 0.0 }
+    let folds = if o.folding { line_height } else { 0.0 }
     let gutter = if numbers + folds > 0.0 { numbers + folds + 4.0 } else { 0.0 }
-    let size = v.size_of(field) ?? layout.Size { w: s.room.w + gutter, h: s.room.h }
+    let measured = v.size_of(field)
+    let size = measured ?? layout.Size { w: s.room.w + gutter, h: s.room.h }
+    if measured.is_none() && o.autofocus && o.enabled && !env.touch { v.ask(.Focus(field)) }
     let room = layout.Size { w: (size.w - gutter).max(1.0), h: size.h }
     if fonts(mut v, font) is .Some(f) {
-        if s.id != id || s.room != room || s.line != o.line_height || s.rows.widths.cell != f.0 || s.rows.widths.ascii != f.1 {
-            v.send(send(.Laid { id, room, gutter, line: o.line_height, cell: f.0, ascii: f.1.clone() }))
+        // Another place on screen draws the same state: that one says how large it is.
+        let second = s.id != 0 && s.id != id && v.size_of(native.child_id(s.id, "text", 0)).is_some()
+        let fresh = measured.is_none() && (s.id != id || editor_stirs(s))
+        let other = s.id != id || s.room != room || s.gutter != gutter || s.line != line_height || s.fonts != env.fonts || s.rows.widths.cell != f.0 || s.rows.widths.ascii != f.1
+        if !second && (fresh || other) {
+            v.send(send(.Laid { id, room, gutter, line: line_height, cell: f.0, ascii: f.1.clone(), fonts: env.fonts, fresh: fresh || s.id != id, focused: v.state("text").focused }))
         }
     }
     let text = s.editor.text()
     let rows = s.rows.count()
-    let first = std.num.min((s.scroll.y / o.line_height).floor().max(0.0).to_u64(), rows - 1)
-    let end = std.num.min(first + (room.h / o.line_height).ceil().to_u64() + 1, rows)
+    let first = std.num.min((s.scroll.y / line_height).floor().max(0.0).to_u64(), rows - 1)
+    let end = std.num.min(first + (room.h / line_height).ceil().to_u64() + 1, rows)
     let focused = v.state("text").focused && o.enabled
     let paper = Paper {
-        c, dark: is_dark(c), focused, touch: env.touch, line: o.line_height, cell: s.rows.widths.cell, room, gutter, first, end
+        c, dark: is_dark(c), focused, touch: env.touch, line: line_height, cell: s.rows.widths.cell, room, gutter, first, end
         // Places are single precision once they reach the screen, so those of a long text start over now and then.
         base: first / 512 * 512
         shown: editing.Span { start: s.rows.row(text, first).text.start, end: s.rows.row(text, end - 1).text.end }
         line_of_first: s.rows.line_of_row(first).0, line_of_last: s.rows.line_of_row(end - 1).0, font: font.clone()
     }
-    let look = style.new().clip().cursor(.Text)
+    // Code reads from left to right in every window.
+    let look = style.new().clip().cursor(.Text).ltr()
     if grown {
         let most = if o.max_rows > 0 { std.num.max(o.max_rows, o.min_rows) } else { rows }
-        look = (move look).h(std.num.max(std.num.min(rows, most), o.min_rows).to_f64() * o.line_height).shrink(0.0)
+        look = (move look).h(std.num.max(std.num.min(rows, most), o.min_rows).to_f64() * line_height).shrink(0.0)
     } else { look = (move look).grow(1.0) }
     look.box.min_height = .Px(0.0)
     look.text = font.clone()
-    let head = s.editor.selections().primary().head
-    let line = text.line_of(head)
-    let access = native.Access {
-        role: .TextField, label: o.label.clone(), value: text.line_text(line), disabled: !o.enabled
-        hint: "Line ${line + 1} of ${text.line_count()}, column ${std.text.char_count(text.slice(editing.Span { start: text.line_start(line), end: head })) + 1}"
-    }
-    let wants = native.WANTS_POINTER | native.WANTS_WHEEL | native.WANTS_KEYS | native.WANTS_TEXT | native.WANTS_FOCUS | native.WANTS_HOVER | native.WANTS_CONTEXT | native.FOCUSABLE | native.TAB_STOP
-    let _ = v.open("text", move look, if o.enabled { wants } else { native.DISABLED }, move access)
+    let far = editor_furthest(s)
+    // A text that shows as a whole leaves the wheel to the page around it, and one to read only the keys to
+    // no input method.
+    let wants = native.WANTS_POINTER | native.WANTS_KEYS | native.WANTS_FOCUS | native.WANTS_HOVER | native.WANTS_CONTEXT | native.FOCUSABLE | native.TAB_STOP
+        | (if far.x > 0.5 || far.y > 0.5 { native.WANTS_WHEEL } else { 0 }) | (if s.setup.read_only { 0 } else { native.WANTS_TEXT })
+    let at = v.open("text", move look, if o.enabled { wants } else { native.DISABLED }, told(s, o))
     if s.rows.widths.cell > 0.0 {
         gutter_of(mut v, s, o, paper, numbers, send)
         area_of(mut v, s, o, paper, send)
@@ -151,9 +161,37 @@ pub fn editor<Msg>(mut v: native.View<Msg>, key: str, s: EditorState, move o: Ed
     }
     listen(mut v, s, paper, numbers, field, send)
     v.close()
-    if o.enabled { popups_of(mut v, s, paper, field, send) }
+    if o.enabled {
+        let list = popups_of(mut v, s, paper, field, send)
+        if s.setup.completes && !s.setup.read_only {
+            let _ = v.amend(at) { mut n =>
+                n.access.expanded = if list.is_some() { .Yes } else { .No }
+                if list is .Some(open) { n.access.controls = open.0; n.access.active = open.1 }
+            }
+        }
+    }
     v.close()
-    keep_time(mut v, s, o, paper, send)
+    if o.enabled { keep_time(mut v, s, paper, send) }
+}
+
+/// The bytes of a line that a screen reader gets at each side of the caret.
+priv const TOLD: u64 = 1000
+
+/// What a screen reader is told: the line of the caret, which changes as that goes through the text, where it
+/// is, and the problems there.
+priv fn told(s: EditorState, o: EditorOptions) -> native.Access {
+    let text = s.editor.text()
+    let head = s.editor.selections().primary().head
+    let line = text.line_of(head)
+    let (from, to) = (text.line_start(line), text.line_end(line))
+    let own = editing.Span { start: text.clip(std.num.max(from + TOLD, head) - TOLD), end: text.clip(std.num.min(to, head + TOLD)) }
+    let hint = "Line ${line + 1} of ${text.line_count()}, column ${std.text.char_count(text.slice(editing.Span { start: from, end: head })) + 1}"
+    let marks = s.editor.diagnostics()
+    for i in codeedit.diagnostics_at(marks, text, head) { hint.push(". ${marks.all()[i].item.message}") }
+    let more = s.editor.selections().len() - 1
+    if more > 0 { hint.push(if more == 1 { ". 1 more caret" } else { ". $more more carets" }) }
+    if text.is_empty() && !o.placeholder.is_empty() { hint = o.placeholder.clone() }
+    native.Access { role: .TextField, label: o.label.clone(), value: text.slice(own), disabled: !o.enabled, read_only: s.setup.read_only, hint: move hint }
 }
 
 /// How wide a digit is and, in a font whose letters differ, each character from space to `~`. A long run is
@@ -190,16 +228,18 @@ priv fn listen<Msg>(mut v: native.View<Msg>, s: EditorState, paper: Paper, numbe
         .Some(.Paste(text)) => v.send(send(.Pasted(text.clone())))
         .Some(.Focus { on, .. }) => v.send(send(.Focus(on)))
         .Some(.Pointer(p)) => {
-            if p.phase is .Down {
-                if !paper.focused { v.ask(.Focus(field)) }
-                if p.at.x < numbers && p.button == 0 {
-                    let row = ((p.at.y + s.scroll.y) / paper.line).floor().max(0.0).to_u64()
-                    if row < s.rows.count() { v.send(send(.Number(s.rows.line_of_row(row).0))) }
-                    return
-                }
-            }
+            // A finger that scrolls does not bring up a keyboard.
+            let taps = p.phase is .Up && (if s.finger is .Some(f) { !f.scrolls } else { false })
+            if !paper.focused && (if paper.touch { taps } else { p.phase is .Down }) { v.ask(.Focus(field)) }
             let q = p
             q.at.x -= paper.gutter
+            // A finger that goes down on a number may be about to scroll.
+            if p.at.x < numbers && p.button == 0 && (if paper.touch { taps } else { p.phase is .Down }) {
+                let row = ((p.at.y + s.scroll.y) / paper.line).floor().max(0.0).to_u64()
+                if row < s.rows.count() { v.send(send(.Number(s.rows.line_of_row(row).0))) }
+                if !paper.touch { return }
+                q.phase = .Cancel
+            }
             v.send(send(.Pointer(q)))
         }
         .Some(.Hover(false)) => v.send(send(.Left))
@@ -211,6 +251,7 @@ priv fn listen<Msg>(mut v: native.View<Msg>, s: EditorState, paper: Paper, numbe
         }
         .Some(.Context(at)) => {
             let corner = v.bounds_of(field) ?? layout.Rect {}
+            if !paper.focused { v.ask(.Focus(field)) }
             v.send(send(.Context { at: layout.Point { x: at.x - paper.gutter, y: at.y }, window: layout.Point { x: corner.x + at.x, y: corner.y + at.y } }))
         }
         _ => ()
@@ -218,9 +259,9 @@ priv fn listen<Msg>(mut v: native.View<Msg>, s: EditorState, paper: Paper, numbe
 }
 
 /// Asks for a picture when something will look different by itself.
-priv fn keep_time<Msg>(mut v: native.View<Msg>, s: EditorState, o: EditorOptions, paper: Paper, send: (move EditorMsg) -> Msg) {
+priv fn keep_time<Msg>(mut v: native.View<Msg>, s: EditorState, paper: Paper, send: (move EditorMsg) -> Msg) {
     let now = v.env().now
-    if !o.enabled || s.id == 0 { return }
+    if s.id == 0 { return }
     if editor_is_busy(s) {
         v.animate()
         if now - s.stepped_at >= 12.0 || now < s.stepped_at { v.send(send(.Tick)) }
@@ -228,7 +269,7 @@ priv fn keep_time<Msg>(mut v: native.View<Msg>, s: EditorState, o: EditorOptions
     if s.hover.due_ms() is .Some(due) {
         if now >= due { v.send(send(.Tick)) } else { v.wake(due) }
     }
-    if paper.focused && !v.env().reduced_motion && now - s.moved_at < BLINKS_FOR { v.wake(s.moved_at + ((now - s.moved_at) / BLINK_MS).floor() * BLINK_MS + BLINK_MS) }
+    if paper.focused && v.env().active && !v.env().reduced_motion && now - s.moved_at < BLINKS_FOR { v.wake(s.moved_at + ((now - s.moved_at) / BLINK_MS).floor() * BLINK_MS + BLINK_MS) }
 }
 
 /// How long the caret shows and then does not, and when it stays, so that an editor nobody types in does
@@ -679,7 +720,7 @@ priv fn over_text<Msg>(mut v: native.View<Msg>, s: EditorState, o: EditorOptions
             }
         }
     }
-    if !p.focused || !caret_shows(s, v.env()) { return }
+    if !p.focused || !v.env().active || !caret_shows(s, v.env()) { return }
     let text = s.editor.text()
     let primary = s.editor.selections().primary_index()
     for i in 0..s.editor.selections().len() {

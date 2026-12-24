@@ -16,6 +16,7 @@ static gint woken;
 static gint64 started;
 static guint64 births, known; /* views made so far, and before the update at hand */
 static gboolean shown, frame_asked;
+static int opens;           /* the app said that the window shows with its first content, or below 0 that it does not */
 static guint fonts;         /* how often the system's fonts changed */
 static int stage_w, stage_h;
 
@@ -92,6 +93,7 @@ static gboolean take(void) {
         BnView *v = q->born ? bn_find(q->ev.id) : NULL;
         gboolean valid = !q->born || (v && v->born == q->born);
         if (valid) {
+            bn_session_taken(&q->ev);
             uint32_t len = q->text ? (uint32_t)strlen(q->text) : 0;
             put(&q->ev.kind, 1); put(&q->ev.id, 8); put(&q->time, 8);
             put(&q->ev.a, 8); put(&q->ev.b, 8); put(&q->ev.c, 8); put(&q->ev.d, 8);
@@ -116,6 +118,7 @@ static gint64 frames(void) {
 size_t bn_next(double ms) {
     gboolean late = FALSE, got;
     if (isnan(ms)) ms = 0;
+    bn_session_waits();
     gint64 before = frames();
     guint timer = ms > 0 ? g_timeout_add_once((guint)ceil(MIN(ms, 1e9)), set_flag, &late) : 0;
     while (!(got = take()) && !late && !bn_turning() && !g_atomic_int_compare_and_exchange(&woken, 1, 0)) {
@@ -153,32 +156,27 @@ void bn_want_frame(void) {
 
 /* ---- surroundings ---- */
 
-/* "de_AT.UTF-8" is written "de-AT". */
+/* The first language that the user reads. */
 static void push_locale(void) {
-    const char *name = g_get_language_names()[0];
-    char *tag = g_strdup(strcmp(name, "C") == 0 || strcmp(name, "POSIX") == 0 ? "en" : name);
-    tag[strcspn(tag, ".@")] = 0;
-    g_strdelimit(tag, "_", '-');
+    char *tag = bn_languages();
+    tag[strcspn(tag, ",")] = 0;
     bn_push((BnEvent){.kind = BN_EV_LOCALE, .text = tag});
     g_free(tag);
 }
 
-static void push_env(void) {
+void bn_push_env(void) {
     if (!bn_window) return;
     GtkSettings *s = gtk_widget_get_settings(bn_window);
-    gboolean dark = FALSE, moves = TRUE;
-    char *theme = NULL;
-    g_object_get(s, "gtk-application-prefer-dark-theme", &dark, "gtk-enable-animations", &moves, "gtk-theme-name", &theme, NULL);
-    char *lower = theme ? g_ascii_strdown(theme, -1) : NULL;
+    gboolean moves = TRUE;
+    g_object_get(s, "gtk-enable-animations", &moves, NULL);
     uint32_t flags = BN_ENV_CORE_KEYS;
-    if (dark || (lower && strstr(lower, "dark"))) flags |= BN_ENV_DARK;
-    if (!moves) flags |= BN_ENV_LESS_MOTION;
-    if (lower && strstr(lower, "contrast")) flags |= BN_ENV_CONTRAST;
+    /* What the desktop has, also where the app has GTK draw the other. */
+    if (bn_system_dark()) flags |= BN_ENV_DARK;
+    if (!moves || bn_system_less_motion()) flags |= BN_ENV_LESS_MOTION;
+    if (bn_system_contrast()) flags |= BN_ENV_CONTRAST;
     if (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL) flags |= BN_ENV_RTL;
     if (gtk_window_is_active(GTK_WINDOW(bn_window))) flags |= BN_ENV_ACTIVE;
     flags |= bn_window_state();
-    g_free(theme);
-    g_free(lower);
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(bn_window));
     bn_push((BnEvent){.kind = BN_EV_ENV, .a = stage_w, .b = stage_h, .c = surface ? gdk_surface_get_scale(surface) : 1, .d = fonts, .mods = flags});
 }
@@ -187,17 +185,38 @@ void bn_root_resized(int w, int h) {
     if (w == stage_w && h == stage_h) return;
     stage_w = w;
     stage_h = h;
-    push_env();
+    bn_push_env();
     /* GTK is about to place what is inside and to paint. An app that waits answers right now, so that this
      * frame already shows what it makes of the new size. */
     if (shown) bn_turn();
 }
 
-static void on_surroundings(GObject *o, GParamSpec *p, gpointer data) { (void)o, (void)p, (void)data; push_env(); }
+static void on_surroundings(GObject *o, GParamSpec *p, gpointer data) {
+    (void)o, (void)p, (void)data;
+    bn_life_changed();
+    bn_push_env();
+}
+static void on_active(GObject *o, GParamSpec *p, gpointer data) {
+    (void)p, (void)data;
+    if (gtk_window_is_active(GTK_WINDOW(o))) bn_session_active();
+    bn_push_env();
+}
+
+gboolean bn_is_shown(void) { return shown; }
+
+/* Puts the window away while the app runs on, or brings it to the front. */
+static void show_window(gboolean on) {
+    if (on) gtk_window_present(GTK_WINDOW(bn_window));
+    else gtk_widget_set_visible(bn_window, FALSE);
+    bn_life_changed();
+}
+
+void bn_reopen(void) { bn_push((BnEvent){.kind = BN_EV_REOPEN}); }
 
 static void fonts_changed(void) {
     if (!views) return;
     fonts++;
+    bn_tell_text_scale();
     bn_pango_reset();
     GHashTableIter i;
     gpointer v;
@@ -205,69 +224,13 @@ static void fonts_changed(void) {
     g_hash_table_iter_init(&i, views);
     while (g_hash_table_iter_next(&i, NULL, &v)) bn_view_refont(v);
     bn_applying--;
-    push_env();
+    bn_push_env();
 }
 
 static void on_fonts(GObject *o, GParamSpec *p, gpointer data) { (void)o, (void)p, (void)data; fonts_changed(); }
 
-static const char *const look_settings[] = {"notify::gtk-application-prefer-dark-theme", "notify::gtk-theme-name", "notify::gtk-enable-animations"};
-static const char *const window_states[] = {"notify::is-active", "notify::maximized", "notify::fullscreened"};
+static const char *const window_states[] = {"notify::maximized", "notify::fullscreened", "notify::visible"};
 static const char *const font_settings[] = {"notify::gtk-font-name", "notify::gtk-xft-dpi", "notify::gtk-xft-antialias", "notify::gtk-xft-hinting", "notify::gtk-xft-hintstyle", "notify::gtk-xft-rgba", "notify::gtk-hint-font-metrics", "notify::gtk-font-rendering"};
-
-/* GTK does not say whether the desktop is dark; the settings portal does. */
-static GDBusConnection *bus;
-static guint portal;
-static int own_dark = -1; /* what GTK's settings said before the portal did */
-
-static void portal_says(GVariant *value) {
-    GVariant *v = g_variant_ref(value);
-    while (g_variant_is_of_type(v, G_VARIANT_TYPE_VARIANT)) {
-        GVariant *in = g_variant_get_variant(v);
-        g_variant_unref(v);
-        v = in;
-    }
-    /* 1 is dark, 2 light, and anything else no preference. */
-    if (bn_window && g_variant_is_of_type(v, G_VARIANT_TYPE_UINT32)) {
-        guint32 n = g_variant_get_uint32(v);
-        GtkSettings *s = gtk_widget_get_settings(bn_window);
-        gboolean is, says = n == 1 || n == 2, dark = n == 1;
-        g_object_get(s, "gtk-application-prefer-dark-theme", &is, NULL);
-        if (own_dark < 0) own_dark = is;
-        if (!says) { dark = own_dark; own_dark = -1; }
-        if (dark != is) g_object_set(s, "gtk-application-prefer-dark-theme", dark, NULL);
-    }
-    g_variant_unref(v);
-}
-
-static void on_portal(GDBusConnection *c, const char *from, const char *path, const char *iface, const char *signal, GVariant *args, gpointer data) {
-    (void)c, (void)from, (void)path, (void)iface, (void)signal, (void)data;
-    if (!g_variant_is_of_type(args, G_VARIANT_TYPE("(ssv)"))) return;
-    const char *space, *key;
-    GVariant *value;
-    g_variant_get(args, "(&s&sv)", &space, &key, &value);
-    if (strcmp(space, "org.freedesktop.appearance") == 0 && strcmp(key, "color-scheme") == 0) portal_says(value);
-    g_variant_unref(value);
-}
-
-static void on_portal_read(GObject *o, GAsyncResult *r, gpointer data) {
-    (void)data;
-    GVariant *v = g_dbus_connection_call_finish(G_DBUS_CONNECTION(o), r, NULL);
-    if (!v) return;
-    GVariant *value = g_variant_get_child_value(v, 0);
-    portal_says(value);
-    g_variant_unref(value);
-    g_variant_unref(v);
-}
-
-static void on_bus(GObject *o, GAsyncResult *r, gpointer data) {
-    (void)o, (void)data;
-    GDBusConnection *c = g_bus_get_finish(r, NULL);
-    if (!c || !bn_window || bus) { g_clear_object(&c); return; }
-    bus = c;
-    static const char *path = "/org/freedesktop/portal/desktop", *iface = "org.freedesktop.portal.Settings";
-    portal = g_dbus_connection_signal_subscribe(bus, NULL, iface, "SettingChanged", path, "org.freedesktop.appearance", G_DBUS_SIGNAL_FLAGS_NONE, on_portal, NULL, NULL);
-    g_dbus_connection_call(bus, "org.freedesktop.portal.Desktop", path, iface, "Read", g_variant_new("(ss)", "org.freedesktop.appearance", "color-scheme"), G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, -1, NULL, on_portal_read, NULL);
-}
 
 /* ---- window ---- */
 
@@ -300,12 +263,14 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     stage_w = (int)CLAMP(width, 1, 30000);
     stage_h = (int)CLAMP(height, 1, 30000);
     shown = frame_asked = FALSE;
+    opens = 0;
     bn_stage = bn_view_make(0, BN_KIND_VIEW, 0);
     gtk_window_set_child(GTK_WINDOW(bn_window), GTK_WIDGET(bn_stage));
     g_signal_connect(bn_window, "close-request", G_CALLBACK(on_close), NULL);
     for (size_t i = 0; i < G_N_ELEMENTS(window_states); i++) g_signal_connect(bn_window, window_states[i], G_CALLBACK(on_surroundings), NULL);
+    g_signal_connect(bn_window, "notify::is-active", G_CALLBACK(on_active), NULL);
     GtkSettings *s = gtk_widget_get_settings(bn_window);
-    for (size_t i = 0; i < G_N_ELEMENTS(look_settings); i++) g_signal_connect(s, look_settings[i], G_CALLBACK(on_surroundings), NULL);
+    g_signal_connect(s, "notify::gtk-enable-animations", G_CALLBACK(on_surroundings), NULL);
     for (size_t i = 0; i < G_N_ELEMENTS(font_settings); i++) if (g_object_class_find_property(G_OBJECT_GET_CLASS(s), font_settings[i] + strlen("notify::"))) g_signal_connect(s, font_settings[i], G_CALLBACK(on_fonts), NULL);
     bn_window_options(BN_WINDOW_FRAMED | BN_WINDOW_RESIZABLE, 0, 0);
     bn_input_open();
@@ -314,10 +279,10 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     bn_set_size(stage_w, stage_h);
     g_signal_connect(gtk_native_get_surface(GTK_NATIVE(bn_window)), "notify::scale", G_CALLBACK(on_surroundings), NULL);
     g_signal_connect(gtk_native_get_surface(GTK_NATIVE(bn_window)), "notify::state", G_CALLBACK(on_surroundings), NULL);
-    g_bus_get(G_BUS_TYPE_SESSION, NULL, on_bus, NULL);
+    bn_facts_open();
+    bn_session_signals();
     push_locale();
-    bn_push((BnEvent){.kind = BN_EV_FACTS, .text = "can\x1fstick"});
-    push_env();
+    bn_push_env();
     return 1;
 }
 
@@ -327,11 +292,10 @@ void bn_close(void) {
     g_signal_handlers_disconnect_by_func(s, on_surroundings, NULL);
     g_signal_handlers_disconnect_by_func(s, on_fonts, NULL);
     g_signal_handlers_disconnect_by_func(bn_window, on_surroundings, NULL);
+    g_signal_handlers_disconnect_by_func(bn_window, on_active, NULL);
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(bn_window));
     if (surface) g_signal_handlers_disconnect_by_func(surface, on_surroundings, NULL);
-    if (portal) g_dbus_connection_signal_unsubscribe(bus, portal);
-    portal = 0;
-    g_clear_object(&bus);
+    bn_facts_close();
     bn_input_close();
     GtkWidget *w = bn_window;
     /* Nothing that happens from here on is an event. */
@@ -612,6 +576,11 @@ static void apply(BnIn *in, uint8_t op) {
     case BN_OP_MAXIMIZE: bn_maximize(); break;
     case BN_OP_RESTORE: bn_restore(); break;
     case BN_OP_FULLSCREEN: { uint8_t on = bn_u8(in); if (in->bad) break; if (on) gtk_window_fullscreen(GTK_WINDOW(bn_window)); else gtk_window_unfullscreen(GTK_WINDOW(bn_window)); break; }
+    case BN_OP_SHOW: { uint8_t on = bn_u8(in); if (in->bad) break; if (shown) show_window(on != 0); else opens = on ? 1 : -1; break; }
+    case BN_OP_ANSWER: { uint8_t what = bn_u8(in); if (!in->bad) bn_session_answer(what); break; }
+    case BN_OP_APPEARANCE: { uint8_t look = bn_u8(in); if (!in->bad) bn_force_look(look); break; }
+    case BN_OP_ANNOUNCE: { uint8_t at_once = bn_u8(in); char *t = bn_dup(bn_str(in)); if (!in->bad) bn_announce(t, at_once != 0); g_free(t); break; }
+    case BN_OP_READER_FOCUS: { BnView *to = bn_find(bn_u64(in)); if (to && !in->bad) bn_reader_focus(to); break; }
     case BN_OP_PASTE: if (v) paste(v, gtk_widget_get_clipboard(bn_window)); break;
     case BN_OP_COPY_SELECTED: { char *t = bn_dup(bn_str(in)); if (!in->bad) gdk_clipboard_set_text(gtk_widget_get_primary_clipboard(bn_window), t); g_free(t); break; }
     case BN_OP_PASTE_SELECTED: if (v) paste_selected(v); break;
@@ -621,7 +590,7 @@ static void apply(BnIn *in, uint8_t op) {
         if (v && !in->bad) bn_type_at(v, r);
         break;
     }
-    case BN_OP_WINDOW: { uint8_t flags = bn_u8(in); float w = bn_f32(in), h = bn_f32(in); if (in->bad) break; bn_window_options(flags, w, h); push_env(); break; }
+    case BN_OP_WINDOW: { uint8_t flags = bn_u8(in); float w = bn_f32(in), h = bn_f32(in); if (in->bad) break; bn_window_options(flags, w, h); bn_push_env(); break; }
     case BN_OP_FONT: { char *path = bn_dup(bn_str(in)); if (!in->bad && bn_add_font(path)) fonts_changed(); g_free(path); break; }
     default: break; /* from a later version of the core */
     }
@@ -649,7 +618,8 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     if (whole) bn_read_out(known);
     if (whole && !shown) {
         shown = TRUE;
-        if (!bn_starts_hidden()) gtk_window_present(GTK_WINDOW(bn_window));
+        if (opens ? opens > 0 : !bn_starts_hidden()) gtk_window_present(GTK_WINDOW(bn_window));
+        bn_life_changed();
     }
     bn_applying--;
     bn_focus_moved();

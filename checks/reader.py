@@ -1,0 +1,185 @@
+"""Looks at the views of checks/reader.h through AT-SPI, as a screen reader does, and at what it is told to say.
+
+Needs what checks/access.py needs. checks/host.sh runs it as
+    dbus-run-session -- xvfb-run -a python3 checks/reader.py PATH-TO-AROUND
+"""
+
+import re
+import subprocess
+import sys
+import time
+
+import gi
+
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi, GLib
+
+failed = 0
+
+
+def check(name, ok, got=""):
+    global failed
+    print(("ok    " if ok else "FAIL  ") + name + ("" if ok else f"\n  got  {got}"), flush=True)
+    failed += not ok
+
+
+def settle(ms=150):
+    loop = GLib.MainLoop()
+    GLib.timeout_add(ms, loop.quit)
+    loop.run()
+
+
+def until(what, seconds=5.0):
+    end = time.monotonic() + seconds
+    while not what() and time.monotonic() < end:
+        settle(30)
+    return what()
+
+
+def walk(node):
+    yield node
+    for i in range(node.get_child_count()):
+        child = node.get_child_at_index(i)
+        if child is not None:
+            yield from walk(child)
+
+
+def role(node):
+    return node.get_role_name().removeprefix("push ")
+
+
+def has(node, state):
+    return node.get_state_set().contains(getattr(Atspi.StateType, state))
+
+
+def actions(node):
+    return [Atspi.Action.get_action_name(node, i) for i in range(node.get_n_actions())]
+
+
+def describe(node):
+    return f"{role(node)} {node.get_name()!r} {node.get_description()!r} {actions(node)}"
+
+
+def main():
+    Atspi.init()
+    process = subprocess.Popen([sys.argv[1], "reader"], stderr=subprocess.PIPE, text=True)
+    try:
+        look(process)
+        check("the app is still there", process.poll() is None)
+    finally:
+        process.kill()
+        said = process.communicate()[1]
+    complaints = [line for line in said.splitlines() if re.match(r"\s+(Gtk|GLib|GObject|Gdk|Pango)\b.*:", line) or "Sanitizer" in line]
+    check("GTK had nothing to complain about", not complaints, "\n       ".join(complaints[:5]))
+    return 1 if failed else 0
+
+
+def look(process):
+    def own():
+        desktop = Atspi.get_desktop(0)
+        apps = [desktop.get_child_at_index(i) for i in range(desktop.get_child_count())]
+        return next((a for a in apps if a is not None and a.get_process_id() == process.pid), None)
+
+    app = until(own, 20)
+    if app is None:
+        check("the app is on the accessibility bus", False)
+        return
+    settle(500)
+
+    def find(name):
+        return next((n for n in walk(app) if n.get_name() == name), None)
+
+    def said(name, kind):
+        node = find(name)
+        check(f"{name!r} is a {kind}", node is not None and role(node) == kind, node and describe(node))
+        return node
+
+    heard = []
+    listener = Atspi.EventListener.new(lambda e: heard.append((e.any_data, e.detail1)))
+    listener.register("object:announcement")
+    changes = []
+    texts = Atspi.EventListener.new(lambda e: changes.append((e.type, e.detail1, e.detail2, e.any_data)))
+    for kind in ("object:text-changed", "object:text-caret-moved"):
+        texts.register(kind)
+
+    field = said("Drawn", "text")
+    check("a field that the app draws can be edited", has(field, "EDITABLE") and has(field, "MULTI_LINE") and has(field, "FOCUSABLE"), describe(field))
+    text = Atspi.Text
+    count = text.get_character_count(field)
+    check("its text can be read", count == 17 and text.get_text(field, 0, count) == "One word\nand more", (count, text.get_text(field, 0, count)))
+    check("by letters", text.get_text(field, 4, 5) == "w")
+
+    def around(at, how):
+        r = text.get_string_at_offset(field, at, how)
+        return r.content, r.start_offset, r.end_offset
+
+    check("by words", around(5, Atspi.TextGranularity.WORD)[0].strip() == "word", around(5, Atspi.TextGranularity.WORD))
+    check("and by the lines that the app drew", around(5, Atspi.TextGranularity.LINE) == ("word\nand more", 4, 17), around(5, Atspi.TextGranularity.LINE))
+    check("the caret is where it says", text.get_caret_offset(field) == 4 and text.get_n_selections(field) == 0, text.get_caret_offset(field))
+
+    group = said("Rust", "panel")
+    said("x + 1", "panel")
+    check("code and figures are read by their names", group is not None)
+    page = said("Page 2", "link")
+    check("the page that is open says so", "current page" in page.get_description(), page.get_description())
+    menu = said("File", "button")
+    check("a button says that it opens something", has(menu, "HAS_POPUP"), describe(menu))
+    check("and what else there is to say", menu.get_description() == "Has six entries, Opens the menu", menu.get_description())
+    letter = said("A letter", "list item")
+    check("the app's own actions are offered in words", {a.split(".")[-1] for a in actions(letter)} == {"Put it away", "delete"}, actions(letter))
+    card = said("The whole card", "panel")
+    check("what is read as one hides what is in it", card.get_child_count() == 0 and find("Inside") is None, card.get_child_count())
+    said("Anna 3 letters", "list item")
+    said("Results", "heading")
+    rows = next((n for n in walk(app) if n.get_name() == "Rows"), None)
+    check("rows have a group", rows is not None and role(rows) not in ("filler", "panel", "unknown"), rows and describe(rows))
+    slider = said("Volume", "slider")
+    value = Atspi.Value
+    check("a slider that the app draws has a number", (value.get_current_value(slider), value.get_maximum_value(slider)) == (30.0, 100.0), value.get_current_value(slider))
+    told = next(n for n in walk(app) if n.get_name() == "nothing")
+
+    def act(node, name):
+        i = next(i for i, a in enumerate(actions(node)) if a.split(".")[-1] == name)
+        node.do_action(i)
+
+    act(letter, "Put it away")
+    check("the app hears of an action by its own name", until(lambda: told.get_name() == "9 archive"), told.get_name())
+    value.set_current_value(slider, 31)
+    check("asked for more the app gets a key", until(lambda: told.get_name() == "13 ArrowUp"), told.get_name())
+    value.set_current_value(slider, 29)
+    check("and one for less", until(lambda: told.get_name() == "13 ArrowDown"), told.get_name())
+
+    steps = find("Steps")
+
+    def hears(step, want):
+        heard.clear()
+        act(steps, step)
+        until(lambda: heard)
+        settle(100)
+        return heard == [want]
+
+    # 1 is polite and 2 at once.
+    check("news in a live part are read, and only they", hears("polite", ("Second message", 1)), heard)
+    check("what is read as one follows its texts", find("Anna 4 letters") is not None)
+    check("or at once, if it says so", hears("urgent", ("Third message", 2)), heard)
+    check("the app says something at once", hears("announce at once", ("Said at once", 2)), heard)
+    check("or when there is time", hears("announce", ("Said politely", 1)), heard)
+    heard.clear()
+    act(steps, "read heading")
+    heading = find("Results")
+    until(lambda: heard or has(heading, "FOCUSED"))
+    # GTK before 4.18 has no focus for screen readers alone.
+    check("a screen reader goes on from a heading", has(heading, "FOCUSED") or [h[0] for h in heard] == ["Results"], heard)
+    act(steps, "read field")
+    check("and from a field with the keyboard", until(lambda: told.get_name() == "4 focus" or has(field, "FOCUSED")), told.get_name())
+    changes.clear()
+    act(steps, "type")
+    until(lambda: any("caret" in c[0] for c in changes))
+    settle(100)
+    inserted = [c for c in changes if "insert" in c[0]]
+    check("what is typed into a drawn field is told", [(c[1], c[2], c[3]) for c in inserted] == [(4, 5, "more ")], changes)
+    check("with the caret", any("caret" in c[0] and c[1] == 8 for c in changes), changes)
+    check("and what is selected", text.get_n_selections(field) == 1 and (lambda r: (r.start_offset, r.end_offset))(text.get_selection(field, 0)) == (4, 8), text.get_n_selections(field))
+
+
+sys.exit(main())

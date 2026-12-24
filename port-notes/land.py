@@ -148,6 +148,7 @@ def land(group):
         if os.path.exists(L + '/scripts/gallery.py'):
             run(['python3', 'scripts/gallery.py'], log, 120)
         run([S + '/bb', 'blood', 'pkg', 'lock', '--offline'], log, 300) and run([S + '/bb', 'blood', 'pkg', 'lock'], log, 300)
+        run([S + '/bb', 'blood', 'pkg', 'fetch'], log, 300)  # a new folder or a new dependency has nothing yet
         if out('status', '--short', cwd=L):
             git('add', '-A', cwd=L)
             git('commit', '-qm', f'Write the generated files again{TRAILER}', cwd=L)

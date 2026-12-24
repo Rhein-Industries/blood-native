@@ -29,7 +29,7 @@ export DEBIAN_FRONTEND=noninteractive
 wait; pkg-config --exists gtk4 || { tail -5 $S/tmp/base/apt.log; fail "GTK 4"; }
 command -v clang-19 xvfb-run convert xdotool >/dev/null || fail "tools"
 echo "4. trial"
-cd $R && timeout 1500 $S/bb blood check > $S/tmp/base/check.log 2>&1 || { tail -5 $S/tmp/base/check.log; fail "type check"; }
+cd $R && $S/bb blood pkg fetch > $S/tmp/base/fetch.log 2>&1; timeout 1500 $S/bb blood check > $S/tmp/base/check.log 2>&1 || { tail -5 $S/tmp/base/check.log; fail "type check"; }
 timeout 1500 $S/bb blood test packages/style > $S/tmp/base/test.log 2>&1 || { tail -5 $S/tmp/base/test.log; fail "tests"; }
 tail -1 $S/tmp/base/test.log
 git push --dry-run origin nsh-port:refs/heads/nsh-port 2>&1 | tail -1

@@ -1,0 +1,184 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/state/decoration.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace richtext
+
+priv fn class(name: str) -> Attrs { Attrs.new().with_str("class", name) }
+
+/// An inline decoration to know by its number.
+priv fn numbered(from: u64, to: u64, id: u64) -> Decoration { Decoration.inline(from, to, class("c")).with_data(Attrs.new().with_u64("id", id)) }
+
+priv fn id_of(d: Decoration) -> u64 { (d.data.get_view("id") ?? std.json.Value.Null).as_u64() ?? 99 }
+
+priv fn ids_of(items: Vec<Decoration>) -> Vec<u64> { items.map({ d => id_of(d) }) }
+
+priv fn ranges_of(set: DecorationSet) -> str {
+    let out: Vec<str> = set.items().map({ d => "${d.from}-${d.to}" })
+    std.text.join(out, " ")
+}
+
+test "decorations move with changes" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "one")?, tp(s, "two")?])?
+    let set = DecorationSet.new(state.doc(), [Decoration.inline(6, 9, class("b")), Decoration.inline(1, 4, class("a"))])
+    assert ranges_of(set) == "1-4 6-9"
+    // Typing at the end of the last one moves none.
+    let end = state.tr()
+    end.insert_text_at(s, "!", 9, 9)?
+    let same = set.clone()
+    same.map(end.doc(), end.transform.mapping())
+    assert same == set
+    let between = state.tr()
+    between.insert_text_at(s, "!", 4, 4)?
+    let moved = set.clone()
+    moved.map(between.doc(), between.transform.mapping())
+    assert ranges_of(moved) == "1-4 7-10"
+    assert moved == DecorationSet.new(between.doc(), moved.items().to_owned())
+    // One that joins at its end takes in what is typed there.
+    let joined = DecorationSet.new(state.doc(), [Decoration.inline(1, 4, class("a")).with_joins(DecorationJoins { end: true })])
+    joined.map(between.doc(), between.transform.mapping())
+    assert ranges_of(joined) == "1-5"
+    let clear = state.tr()
+    clear.transform.delete(s, 0, 5)?
+    set.map(clear.doc(), clear.transform.mapping())
+    assert ranges_of(set) == "1-4"
+}
+
+/// Where the decorations of "- **hi**" are after a change of it: a bullet for the dash and nothing
+/// for the stars.
+priv fn after_edit(s: Schema, text: str, from: u64, to: u64) -> str fails { Error } {
+    let state = EditorState.new(s.clone(), StateOptions { doc: .Some(tdoc(s, [tp(s, "- **hi**")?])?) })?
+    let set = DecorationSet.new(state.doc(), [Decoration.glyph(1, "•"), Decoration.hidden(3, 5), Decoration.hidden(7, 9)])
+    let tr = state.tr()
+    tr.insert_text_at(s, text, from, to)?
+    set.map(tr.doc(), tr.transform.mapping())
+    ranges_of(set)
+}
+
+test "hidden and replaced characters move and go" {
+    let s = test_schema()?
+    assert after_edit(s, "!", 9, 9)? == "1-2 3-5 7-9"
+    assert after_edit(s, "ab", 1, 1)? == "3-4 5-7 9-11"
+    // In the middle of what is hidden.
+    assert after_edit(s, "*", 4, 4)? == "1-2 3-6 8-10"
+    // The replaced character deleted, or another in its place.
+    assert after_edit(s, "", 1, 2)? == "2-4 6-8"
+    assert after_edit(s, "+", 1, 2)? == "3-5 7-9"
+    assert after_edit(s, "", 3, 5)? == "1-2 5-7"
+}
+
+test "widgets and nodes go with what they are at" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "abc")?, tn(s, "horizontal_rule", [])?])?
+    let set = DecorationSet.new(state.doc(), [Decoration.widget(2, "before", -1), Decoration.widget(2, "after", 1), Decoration.node(5, 6, class("n"))])
+    let typed = state.tr()
+    typed.insert_text_at(s, "x", 2, 2)?
+    let moved = set.clone()
+    moved.map(typed.doc(), typed.transform.mapping())
+    assert moved.len() == 3
+    assert moved.find_by(0, 99, { d => d.kind == DecorationKind.Widget { key: "before", side: -1 } })[0].from == 2
+    assert moved.find_by(0, 99, { d => d.kind == DecorationKind.Widget { key: "after", side: 1 } })[0].from == 3
+    // Without the character after it, only the one that goes with the character before stays.
+    let cut = state.tr()
+    cut.transform.delete(s, 2, 3)?
+    let left = set.clone()
+    left.map(cut.doc(), cut.transform.mapping())
+    assert ranges_of(left) == "2-2 4-5"
+    let ruled = state.tr()
+    ruled.transform.delete(s, 5, 6)?
+    set.map(ruled.doc(), ruled.transform.mapping())
+    assert ranges_of(set) == "2-2 2-2"
+}
+
+test "decorations with a range they cannot have are left out" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "abc")?])?
+    let bad: Vec<Decoration> = [Decoration.hidden(3, 3), Decoration.hidden(4, 2), Decoration { from: 1, to: 3, kind: .Glyph { glyph: "x" } },
+        Decoration.node(2, 2, Attrs.new()), Decoration.inline(3, 1, Attrs.new())]
+    assert DecorationSet.new(d, bad.clone()).is_empty()
+    let set = DecorationSet {}
+    set.add(bad)
+    assert set.len() == 0
+    assert DecorationSet.new(d, [Decoration.inline(1, 9, Attrs.new())]).is_empty()
+}
+
+test "decorations are found by where they are" {
+    let set = DecorationSet {}
+    let items: Vec<Decoration> = [numbered(0, 200, 0), Decoration.widget(10, "w")]
+    // Some long ones among many short ones.
+    for i in 0..300 { items.push(numbered(i * 7 % 190, i * 7 % 190 + (if i % 9 == 0 { 40 } else { i % 5 }), i + 1)) }
+    set.add(items)
+    let queries: Vec<Range> = [Range { from: 0, to: 0 }, Range { from: 10, to: 10 }, Range { from: 5, to: 15 }, Range { from: 60, to: 61 },
+        Range { from: 12, to: 6 }, Range { from: 180, to: 999 }, Range { from: 240, to: 300 }, Range { from: 0, to: 999 }]
+    for q in queries {
+        let want = set.items().filter({ d => d.from <= q.to && d.to >= q.from })
+        assert set.find(q.from, q.to) == want
+    }
+    assert set.find(240, 300).len() == 0
+    let even = set.find_by(14, 18, { d => id_of(d) % 2 == 0 })
+    assert even.len() > 0 && even.len() < set.find(14, 18).len()
+}
+
+test "decorations with the same range stay in order" {
+    let s = test_schema()?
+    let state = state_of(s, [tp(s, "abcdef")?])?
+    let set = DecorationSet.new(state.doc(), [numbered(2, 5, 1), numbered(2, 5, 2), numbered(2, 5, 1)])
+    set.add([numbered(2, 5, 3), Decoration.hidden(4, 2), numbered(2, 5, 4), numbered(2, 5, 2)])
+    assert ids_of(set.items().to_owned()) == [1, 2, 1, 3, 4, 2]
+    let tr = state.tr()
+    tr.insert_text_at(s, "!", 1, 1)?
+    set.map(tr.doc(), tr.transform.mapping())
+    assert ids_of(set.items().to_owned()) == [1, 2, 1, 3, 4, 2]
+    // A change can put them in another order.
+    let mixed = DecorationSet.new(state.doc(), [Decoration.widget(3, "w", 1).with_data(Attrs.new().with_u64("id", 10)),
+        numbered(3, 5, 11).with_joins(DecorationJoins { start: true })])
+    assert ids_of(mixed.items().to_owned()) == [10, 11]
+    let typed = state.tr()
+    typed.insert_text_at(s, "xy", 3, 3)?
+    mixed.map(typed.doc(), typed.transform.mapping())
+    assert ids_of(mixed.items().to_owned()) == [11, 10]
+    assert ranges_of(mixed) == "3-7 5-5"
+}
+
+test "removing takes out all that are equal" {
+    let set = DecorationSet {}
+    let other = Decoration.inline(4, 8, class("y")).with_data(Attrs.new().with_u64("id", 1))
+    set.add([numbered(4, 8, 1), numbered(4, 8, 2), numbered(4, 8, 1), other.clone(), numbered(10, 12, 3)])
+    let all = set.clone()
+    set.remove([])
+    assert set == all
+    set.remove([numbered(4, 8, 1), numbered(99, 100, 1)])
+    assert ids_of(set.items().to_owned()) == [2, 1, 3]
+    assert set.items()[1] == other
+}
+
+test "decorations at the end of the numbers are left out" {
+    let s = test_schema()?
+    let big: u64 = 18446744073709551615
+    let set = DecorationSet.new(tdoc(s, [tp(s, "abc")?])?, [Decoration.glyph(big, "x"), Decoration.widget(big, "w"), Decoration.hidden(big - 1, big), Decoration.glyph(1, "x")])
+    assert ranges_of(set) == "1-2"
+    assert set.find(big, big).is_empty()
+    assert set.find(0, big).len() == 1
+}
+
+test "decorations are found among ones of any length" {
+    let seed: u64 = 7
+    for count in 0..36 {
+        let items: Vec<Decoration> = []
+        for i in 0..count {
+            let from = next_number(mut seed, 90)
+            items.push(numbered(from, from + next_number(mut seed, if i % 5 == 0 { 80 } else { 3 }), i))
+        }
+        let set = DecorationSet {}
+        set.add(items.clone())
+        for from in 0..30 {
+            for to in from..34 {
+                let want = set.items().filter({ d => d.from <= to * 5 && d.to >= from * 5 })
+                assert set.find(from * 5, to * 5) == want
+            }
+        }
+        let gone = items.filter({ d => d.from % 2 == 0 })
+        let left = set.items().filter({ d => d.from % 2 == 1 })
+        set.remove(gone)
+        assert set.items() == left
+        assert set.find(0, 200) == left
+    }
+}

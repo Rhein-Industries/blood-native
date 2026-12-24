@@ -1,0 +1,509 @@
+// Ported from nsh crates/nsh-core/src/animation/graph.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace animate
+
+/// A spring slow enough to be caught on its way.
+priv fn slow_spring(to: f64) -> Driver { .Spring { to, spring: Spring { stiffness: 100.0, damping: 10.0 } } }
+
+/// All at once, and one that is interrupted leaves the others alone.
+priv fn apart(move children: Vec<Timeline>) -> Timeline { .Parallel { children: move children, stop_together: false } }
+
+test "a sequence goes step by step without gaps" {
+    let a = values([1, 2])
+    a.play(5, sequence([run(1, timing(100.0, 100.0)), delay(50.0), run(2, timing(10.0, 100.0))]))
+    assert a.animating() && a.is_playing(5)
+    let ended = run_frames(mut a, 0.0, 120.0)
+    assert a.number(1) == 100.0 && a.number(2) == 0.0
+    // The second run started at 150 although no frame was there.
+    ended.append_copy(a.tick(200.0).ended)
+    assert near(a.number(2), 5.0, 1e-9)
+    ended.append_copy(run_frames(mut a, 200.0, 400.0))
+    assert a.number(2) == 10.0
+    assert told(ended) == "t5+"
+    assert !a.animating() && !a.is_playing(5)
+}
+
+test "a group stops together when one is interrupted" {
+    let a = values([1, 2])
+    a.play(9, parallel([run(1, timing(100.0, 1000.0)), run(2, timing(100.0, 1000.0))]))
+    assert told(run_frames(mut a, 0.0, 100.0)) == ""
+    // The steps of a timeline are not told.
+    a.set(1, 0.0)
+    assert told(a.take_ended()) == ""
+    assert told(a.tick(120.0).ended) == "t9-"
+    let there = a.number(2)
+    assert there > 0.0
+    let _ = a.tick(500.0)
+    assert a.number(2) == there && !a.animating()
+}
+
+test "the end of a step that was replaced is not lost" {
+    let a = values([1, 2, 3])
+    a.play(8, run(1, timing(100.0, 1000.0)))
+    let _ = a.tick(0.0)
+    // This replaces the step of 8 beside a loop that puts its value back.
+    a.play(9, apart([sequence([run(2, timing(1.0, 0.0)), run(1, timing(50.0, 100.0))]), run(3, timing(1.0, 0.0)).repeat(2)]))
+    let ended = a.tick(50.0).ended
+    assert told(ended) == "t8-"
+    ended.append_copy(run_frames(mut a, 50.0, 300.0))
+    assert a.number(1) == 50.0
+    assert told(ended) == "t8- t9+"
+    assert !a.animating()
+}
+
+test "a delay that is not a number is none" {
+    let a = values([1])
+    a.play(3, sequence([delay(std.f64.NAN), run(1, timing(10.0, 100.0))]))
+    assert told(run_frames(mut a, 0.0, 120.0)) == "t3+"
+    assert a.number(1) == 10.0
+}
+
+test "loops count, and start over" {
+    let a = values([1])
+    a.play(3, run(1, timing(10.0, 100.0)).repeat(3))
+    let _ = a.tick(0.0)
+    let _ = a.tick(150.0)
+    assert near(a.number(1), 5.0, 1e-9)
+    assert told(run_frames(mut a, 150.0, 290.0)) == ""
+    assert told(run_frames(mut a, 300.0, 500.0)) == "t3+"
+    assert a.number(1) == 10.0
+    // Until it is stopped.
+    a.play(4, Timeline.forever(run(1, timing(20.0, 100.0))))
+    assert told(run_frames(mut a, 1000.0, 3000.0)) == ""
+    a.stop_timeline(4)
+    assert told(a.take_ended()) == "t4-" && !a.animating()
+    // Back to where it started from, also when it is over.
+    a.set(1, 7.0)
+    a.reset(4)
+    assert a.number(1) == 10.0
+    a.set(1, 7.0)
+    a.forget(4)
+    a.reset(4)
+    assert a.number(1) == 7.0
+    // None at all.
+    a.play(5, run(1, timing(99.0, 0.0)).repeat(0))
+    assert told(a.tick(4000.0).ended) == "t5+" && a.number(1) == 7.0
+}
+
+test "a loop without a reset goes on from where it is" {
+    let a = values([1])
+    let t: Timeline = .Loop { child: Box.new(run(1, timing(10.0, 100.0))), iterations: .Some(2), reset: false }
+    a.play(3, t)
+    let _ = a.tick(0.0)
+    let _ = a.tick(150.0)
+    assert a.number(1) == 10.0 && a.animating()
+}
+
+test "a loop whose runs take no time does not hold the frame" {
+    let a = values([1])
+    a.play(3, Timeline.forever(run(1, timing(1.0, 0.0))))
+    for i in 0..5 { let _ = a.tick(i.to_f64()) }
+    assert a.number(1) == 1.0 && a.is_playing(3)
+    // Nor does one without any steps.
+    a.play(4, Timeline.forever(sequence([])))
+    let _ = a.tick(5.0)
+    assert a.is_playing(4)
+}
+
+test "what repeats for ever does not finish" {
+    let a = values([1, 2, 3, 4])
+    a.play(1, Timeline.forever(run(1, timing(360.0, 900.0))))
+    let _ = run_frames(mut a, 0.0, 100.0)
+    assert a.animating() && !a.finishing()
+    let _ = a.start(2, timing(1.0, 200.0))
+    assert a.finishing()
+    let _ = run_frames(mut a, 100.0, 400.0)
+    assert a.animating() && !a.finishing()
+    // What comes before a loop finishes, and so does what ends beside one.
+    let around: Vec<Timeline> = [
+        sequence([run(3, timing(1.0, 200.0)), Timeline.forever(run(3, timing(360.0, 500.0)))])
+        parallel([Timeline.forever(run(4, timing(360.0, 500.0))), run(3, timing(0.0, 200.0))])
+    ]
+    for t in around {
+        a.play(3, t)
+        let _ = run_frames(mut a, 1000.0, 1100.0)
+        assert a.finishing()
+        let _ = run_frames(mut a, 1100.0, 1400.0)
+        assert a.animating() && !a.finishing()
+        a.stop_timeline(3)
+        let _ = a.take_ended()
+    }
+}
+
+test "a timeline ends when its value is removed" {
+    let a = values([1, 2])
+    // While it moves the value, and while it waits.
+    let bodies: Vec<Timeline> = [run(1, timing(10.0, 100.0)), sequence([delay(100.0), run(2, timing(10.0, 100.0))])]
+    for key in 1..3 {
+        a.play(key, Timeline.forever(bodies[key - 1].clone()))
+        assert told(run_frames(mut a, 0.0, 500.0)) == "" && a.animating()
+        a.remove(key)
+        let ended = a.take_ended()
+        ended.append_copy(run_frames(mut a, 500.0, 1000.0))
+        assert told(ended) == "t${key}-"
+        assert !a.animating()
+    }
+}
+
+/// A box that comes in at `key`.
+priv fn entrance(key: u64) -> Timeline {
+    parallel([
+        sequence([run(key, timing(0.0, 0.0)), run(key, timing(1.0, 200.0))])
+        sequence([run(key + 1, timing(6.0, 0.0)), run(key + 1, timing(0.0, 200.0))])
+    ])
+}
+
+test "a timeline that has not started ends when its value is taken" {
+    // By a stop.
+    let a = values([1, 2])
+    a.play(2, entrance(1))
+    a.stop(1)
+    assert told(a.take_ended()) == "t2-" && !a.animating()
+    assert told(run_frames(mut a, 0.0, 300.0)) == ""
+    assert a.number(1) == 0.0 && a.number(2) == 0.0
+    // By another animation.
+    let b = values([1, 2])
+    b.set(1, 1.0)
+    b.play(2, entrance(1))
+    let _ = b.start(1, timing(0.0, 150.0))
+    assert told(b.take_ended()) == "t2-"
+    assert told(run_frames(mut b, 0.0, 300.0)) == "v1+"
+    assert b.number(1) == 0.0 && !b.animating()
+    // By a finger.
+    let c = values([1, 2])
+    c.play(2, entrance(1))
+    c.set(1, 0.5)
+    assert told(c.take_ended()) == "t2-" && !c.animating()
+    assert c.number(1) == 0.5
+    // By another timeline, but not by one of other values.
+    let d = values([1, 2, 3])
+    d.play(2, entrance(1))
+    d.play(4, run(3, timing(90.0, 100.0)))
+    assert told(d.take_ended()) == ""
+    d.play(6, run(1, timing(0.25, 100.0)))
+    assert told(d.take_ended()) == "t2-"
+    assert told(run_frames(mut d, 0.0, 250.0)) == "t4+ t6+"
+    assert d.number(1) == 0.25 && d.number(3) == 90.0
+}
+
+test "a timeline that waits ends when its value is taken" {
+    let a = values([1])
+    a.play(2, sequence([run(1, timing(0.0, 0.0)), delay(100.0), run(1, timing(1.0, 150.0))]))
+    assert told(run_frames(mut a, 0.0, 40.0)) == ""
+    let _ = a.start(1, timing(0.5, 200.0))
+    assert told(a.take_ended()) == "t2-"
+    // It does not wake up at 100 ms.
+    assert told(run_frames(mut a, 40.0, 350.0)) == "v1+"
+    assert a.number(1) == 0.5 && !a.animating()
+    // Also while it only waits out its end.
+    let b = values([1])
+    b.play(6, sequence([run(1, timing(1.0, 100.0)), delay(100.0)]))
+    assert told(run_frames(mut b, 0.0, 140.0)) == "" && b.animating()
+    b.stop(1)
+    assert told(b.take_ended()) == "t6-" && !b.animating()
+}
+
+test "playing an id again ends the timeline that had it" {
+    let a = values([1, 2])
+    a.play(5, run(1, timing(10.0, 100.0)))
+    let _ = run_frames(mut a, 0.0, 50.0)
+    a.play(5, run(2, timing(10.0, 100.0)))
+    assert told(a.take_ended()) == "t5-"
+    let there = a.number(1)
+    assert told(run_frames(mut a, 60.0, 200.0)) == "t5+"
+    assert a.number(1) == there && a.number(2) == 10.0
+}
+
+test "a branch that is lost leaves the others alone if they do not stop together" {
+    let a = values([1, 2])
+    a.play(2, apart([sequence([delay(100.0), run(1, timing(10.0, 100.0))]), run(2, timing(20.0, 150.0))]))
+    let _ = run_frames(mut a, 0.0, 40.0)
+    a.stop(1)
+    assert told(a.take_ended()) == "" && a.animating()
+    assert told(run_frames(mut a, 40.0, 300.0)) == "t2-"
+    assert a.number(1) == 0.0 && a.number(2) == 20.0 && !a.animating()
+}
+
+test "a lost branch in a loop or a sequence lets the others finish, and then it ends" {
+    let branch = apart([sequence([delay(100.0), run(1, timing(10.0, 100.0))]), run(2, timing(20.0, 150.0))])
+    let around: Vec<Timeline> = [Timeline.repeat(branch.clone(), 3), sequence([branch.clone(), run(1, timing(30.0, 100.0)), run(3, timing(40.0, 100.0))])]
+    for t in around {
+        let a = values([1, 2, 3])
+        a.play(2, t)
+        let _ = run_frames(mut a, 0.0, 40.0)
+        // Again while the other branch goes on.
+        a.stop(1)
+        a.stop(1)
+        a.stop(3)
+        assert told(a.take_ended()) == "" && a.animating()
+        assert told(run_frames(mut a, 40.0, 500.0)) == "t2-"
+        assert a.number(1) == 0.0 && a.number(2) == 20.0 && a.number(3) == 0.0
+        assert !a.animating()
+    }
+}
+
+test "an endless loop that lost a branch has a deadline" {
+    let a = values([1, 2])
+    a.play(2, Timeline.forever(apart([sequence([delay(100.0), run(1, timing(10.0, 100.0))]), run(2, timing(20.0, 150.0))])))
+    let _ = run_frames(mut a, 0.0, 40.0)
+    assert !a.finishing() && a.deadline(40.0) == .None
+    a.stop(1)
+    assert a.finishing()
+    let deadline = a.deadline(40.0) ?? 0.0
+    assert deadline == 151.0
+    assert told(a.tick(deadline).ended) == "t2-"
+    assert a.number(1) == 0.0 && a.number(2) == 20.0
+    assert !a.animating() && !a.finishing() && a.deadline(deadline) == .None
+}
+
+/// Value 2 on a spring beside value 1, which only waits: after 100 ms, and where value 2 is then.
+priv fn sprung_pair() -> (Animator, f64) {
+    let a = values([1, 2])
+    a.play(2, parallel([sequence([run(1, timing(10.0, 50.0)), delay(300.0)]), run(2, slow_spring(100.0))]))
+    let _ = run_frames(mut a, 0.0, 100.0)
+    let there = a.number(2)
+    (move a, there)
+}
+
+test "a spring that replaces a timeline takes over the velocity of its values" {
+    let pair = sprung_pair()
+    let there = pair.1
+    assert there > 10.0 && there < 90.0
+    let a = pair.0.clone()
+    // To where it is: it passes that only with the velocity it had.
+    a.play(4, parallel([run(1, timing(0.0, 100.0)), run(2, slow_spring(there))]))
+    assert told(a.take_ended()) == "t2-"
+    let _ = a.tick(116.0)
+    let _ = a.tick(160.0)
+    assert a.number(2) > there + 1.0
+    // Also from a sequence that is cancelled for the sake of a later step.
+    let b = values([1, 2])
+    b.play(6, sequence([run(2, slow_spring(100.0)), run(1, timing(10.0, 100.0))]))
+    let _ = run_frames(mut b, 0.0, 100.0)
+    let at = b.number(2)
+    b.play(8, parallel([run(1, timing(0.0, 100.0)), run(2, slow_spring(at))]))
+    assert told(b.take_ended()) == "t6-"
+    let _ = b.tick(116.0)
+    let _ = b.tick(160.0)
+    assert b.number(2) > at + 1.0
+}
+
+test "a spring that starts later starts from rest" {
+    let pair = sprung_pair()
+    let there = pair.1
+    let a = pair.0.clone()
+    a.play(4, parallel([run(1, timing(0.0, 100.0)), sequence([delay(100.0), run(2, slow_spring(there))])]))
+    assert told(a.take_ended()) == "t2-"
+    let _ = run_frames(mut a, 116.0, 300.0)
+    assert near(a.number(2), there, 1e-3)
+}
+
+/// Starts a spring to where value 2 is, long after: it stays there unless a velocity was left.
+priv fn is_at_rest(mut a: Animator, there: f64) -> bool {
+    let _ = a.start(2, slow_spring(there))
+    let _ = a.tick(200.0)
+    let _ = a.tick(250.0)
+    near(a.number(2), there, 1e-3)
+}
+
+test "a velocity that waits for its animation goes when that does not come" {
+    // It is stopped before it starts.
+    let first = sprung_pair()
+    let a = first.0.clone()
+    a.play(4, parallel([run(1, timing(0.0, 100.0)), run(2, slow_spring(first.1))]))
+    a.stop_timeline(4)
+    assert told(a.take_ended()) == "t2- t4-"
+    assert is_at_rest(mut a, first.1)
+    // The head of its sequence is taken.
+    let b = first.0.clone()
+    b.play(4, sequence([run(1, timing(0.0, 0.0)), run(2, slow_spring(first.1))]))
+    b.stop(1)
+    assert told(b.take_ended()) == "t2- t4-"
+    assert is_at_rest(mut b, first.1)
+    // Its sequence fails on the way: more steps of no time than one tick takes.
+    let c = first.0.clone()
+    let steps: Vec<Timeline> = [run(1, timing(0.0, 0.0)) for _ in 0..17]
+    steps.push(run(2, slow_spring(first.1)))
+    c.play(4, sequence(move steps))
+    assert told(c.take_ended()) == "t2-"
+    let _ = c.tick(116.0)
+    assert c.is_playing(4)
+    c.remove(1)
+    let ended = c.take_ended()
+    ended.append_copy(c.tick(132.0).ended)
+    assert told(ended) == "t4-"
+    assert is_at_rest(mut c, first.1)
+}
+
+test "the keys of a timeline come once and in order" {
+    let steps: Vec<Timeline> = [run(k, timing(1.0, 1.0)) for k in 1..25]
+    steps.push(run(5, timing(2.0, 1.0)))
+    steps.push(Timeline.repeat(run(30, timing(2.0, 1.0)), 2))
+    let want: Vec<u64> = [k for k in 1..25]
+    want.push(30)
+    assert sequence(move steps).keys() == want
+}
+
+test "a thousand timelines play side by side" {
+    let a = animator()
+    for k in 0..1000 {
+        a.add(k, 0.0)
+        a.play(k, sequence([delay((k % 20).to_f64() * 10.0), run(k, timing(1.0, 100.0))]))
+    }
+    let ended = run_frames(mut a, 0.0, 400.0)
+    assert ended.len() == 1000 && !a.animating()
+    assert a.number(999) == 1.0
+}
+
+test "timelines of nothing end at once" {
+    let a = values([1])
+    let none: Vec<Timeline> = [
+        sequence([]), parallel([]), delay(0.0), stagger([], 10.0, .Center), sequence([sequence([]), parallel([delay(-5.0)])])
+        run(1, timing(1.0, 100.0)).repeat(0), keyframes(1, [], KeyframeTiming {}), keyframes(1, through([3.0]), KeyframeTiming { iterations: .Some(0) })
+    ]
+    for i in 0..none.len() { a.play(i, none[i]) }
+    let ended = a.tick(0.0).ended
+    assert ended.len() == none.len() && !a.animating() && a.number(1) == 0.0
+    for e in ended { assert e.finished }
+    // One that has nothing to repeat goes on without holding a frame, until it is stopped.
+    a.play(9, sequence([]).forever())
+    for i in 0..100 { assert a.tick(i.to_f64()).ended.len() == 0 }
+    a.stop_timeline(9)
+    assert told(a.take_ended()) == "t9-" && !a.animating()
+    assert stagger_gaps(3, 0, .Last) == 0.0 && stagger_gaps(9, 1, .Index(9)) == 0.0
+}
+
+test "beside a timeline without an end nothing is gathered" {
+    let a = values([1, 2])
+    a.play(9, Timeline.forever(run(1, timing(1.0, 10.0))))
+    for i in 0..300 {
+        // Two branches for one value: the second takes it from the first.
+        a.play(5, apart([run(2, timing(1.0, 1000.0)), run(2, timing(2.0, 1000.0))]))
+        if i % 3 != 0 { let _ = a.tick(i.to_f64()) }
+        a.set(2, 0.0)
+        a.play(5, run(2, timing(1.0, 1000.0)))
+        a.play(6, run(2, timing(3.0, 1000.0)))
+    }
+    assert a.is_playing(9) && a.is_playing(6) && !a.is_playing(5)
+    assert a.leaf_ends.len() <= 1 && a.users.len() == 2 && a.plays.len() == 2 && a.programs.len() <= 20
+    let _ = a.tick(300.0)
+    assert a.programs.len() == 2
+}
+
+/// A timeline over the values 1 to 5, made from the digits of `r`.
+priv fn any_timeline(r: u64, deep: u64) -> Timeline {
+    let key = r % 5 + 1
+    let ms = ((r / 5) % 4).to_f64() * 20.0
+    let rest = r / 40
+    match (r / 20) % (if deep == 0 { 2 } else { 6 }) {
+        0 => run(key, timing(ms, ms))
+        1 => run(key, .Spring { to: ms, spring: Spring { stiffness: 900.0, damping: 60.0 } })
+        2 => delay(ms)
+        3 => sequence([any_timeline(rest, deep - 1), any_timeline(rest / 7, deep - 1), any_timeline(rest / 11, deep - 1)])
+        4 => .Parallel { children: [any_timeline(rest, deep - 1), any_timeline(rest / 7, deep - 1)], stop_together: rest % 2 == 0 }
+        _ => .Loop { child: Box.new(any_timeline(rest, deep - 1)), iterations: .Some(rest % 3 + 1), reset: rest % 2 == 0 }
+    }
+}
+
+/// The steps under `s` whose end is still to be seen.
+priv fn open_leaves(s: Step, mut out: Set<u64>) {
+    if s.kind == .Run && s.leaf > 0 { let _ = out.insert(s.leaf) }
+    for i in 0..s.steps.len() { if s.kind != .Parallel || s.ends[i].is_none() { open_leaves(s.steps[i], mut out) } }
+}
+
+/// Whether what the animator keeps beside its nodes and timelines agrees with them.
+priv fn in_order(a: Animator) -> bool {
+    let live: u64 = 0
+    let used: u64 = 0
+    for i in 0..a.programs.len() {
+        if a.programs[i].over { continue }
+        live += 1
+        used += a.programs[i].keys.len()
+        if a.plays.lookup(a.programs[i].id) != .Some(i) { return false }
+        for key in a.programs[i].keys {
+            let .Some(ids) = a.users.get_view(key) else { return false }
+            if !ids.contains(a.programs[i].id) { return false }
+        }
+    }
+    for ids in a.users.values_view() { used -= ids.len() }
+    let open: Set<u64> = Set.new()
+    for p in a.programs { open_leaves(p.root, mut open) }
+    for leaf in a.leaf_ends.keys_view() { if !open.contains(leaf) { return false } }
+    let moving: u64 = 0
+    for n in a.nodes { if n.animation.is_some() { moving += 1 } }
+    live == a.plays.len() && used == 0 && moving == a.running
+}
+
+test "each timeline ends once, whatever is done to its values" {
+    for seed in 1..13 {
+        let a = values([1, 2, 3, 4, 5])
+        let r = seed * 7919
+        let now: f64 = 0.0
+        let played: u64 = 0
+        let ends: u64 = 0
+        for _ in 0..300 {
+            r = (r * 1103515245 + 12345) % 2147483648
+            let key = (r / 8) % 5 + 1
+            match (r / 64) % 9 {
+                0 | 1 | 2 => {
+                    a.play((r / 1024) % 6, any_timeline(r / 97, 3))
+                    played += 1
+                }
+                3 => a.set(key, 1.0)
+                4 => { let _ = a.start(key, .Spring { to: 9.0 }) }
+                5 => a.stop(key)
+                6 => a.reset(key)
+                7 => { a.remove(key); a.add(key, 0.0) }
+                _ => {
+                    now += ((r / 4096) % 40).to_f64()
+                    let ended = if r % 3 == 0 { a.tick(now).ended } else { a.tick_frame(now).ended }
+                    for e in ended { if e.timeline { ends += 1 } }
+                }
+            }
+            assert in_order(a)
+        }
+        // All that is left ends by itself.
+        for _ in 0..2000 {
+            if !a.animating() { break }
+            now += 16.0
+            for e in a.tick(now).ended { if e.timeline { ends += 1 } }
+        }
+        assert !a.animating() && in_order(a) && ends == played
+        // What was stopped is put away with the next tick.
+        assert a.tick(now).ended.len() == 0
+        assert a.leaf_ends.len() == 0 && a.users.len() == 0 && a.programs.len() == 0 && a.moving.len() == 0
+    }
+}
+
+test "ten thousand timelines take a moment" {
+    // Each part would take seconds if a timeline went over all of the others.
+    let n: u64 = 10000
+    let a = animator()
+    for k in 0..n {
+        a.add(k, 0.0)
+        a.play(k, sequence([delay(10.0), run(k, timing(1.0, 90.0))]))
+    }
+    // Again, as when each is drawn anew, and with a finger on half of them.
+    for k in 0..n { a.play(k, run(k, timing(1.0, 100.0))) }
+    let _ = a.tick(0.0)
+    for k in 0..n / 2 { a.set(k, 5.0) }
+    assert a.tick(50.0).ended.len() == n / 2
+    assert a.number(n - 1) == 0.5 && a.number(0) == 5.0
+    assert a.tick(100.0).ended.len() == n / 2 && !a.animating()
+}
+
+test "a timeline over ten thousand values takes a moment" {
+    let n: u64 = 10000
+    let a = values([k for k in 0..n])
+    let all: Vec<Timeline> = [run(k, timing(1.0, 100.0)) for k in 0..n]
+    let t = apart(move all)
+    a.play(1, t)
+    let _ = a.tick(0.0)
+    let _ = a.tick(50.0)
+    // Another takes over all of the values, and then one after the other is stopped.
+    a.play(2, t)
+    assert told(a.tick(60.0).ended) == "t1-"
+    for k in 1..n { a.stop(k) }
+    let _ = a.tick(70.0)
+    assert a.is_playing(2) && a.running == 1
+    assert told(a.tick(200.0).ended) == "t2-" && a.number(0) == 1.0
+}

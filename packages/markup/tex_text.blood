@@ -1,0 +1,276 @@
+// Ported from nsh crates/nsh-base/src/text_view/tex_text.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// A formula's TeX as text to read, for where nothing can draw it: a terminal, a screen reader, a
+/// plain label.
+namespace markup
+
+/// Groups below this depth are read without a level of their own.
+priv const MAX_TEX_DEPTH: u64 = 128
+
+/// `tex` as one line of plain text (`16.7 ms`, `t_frame = 1000/60 ms`): commands become their
+/// Unicode symbols, `\text{..}` and the font commands their content, `\frac{a}{b}` `a/b`,
+/// spacing a space. A command that is not known stays as written.
+pub fn tex_text(tex: str) -> str {
+    let read = ""
+    let reader = TexReader {}
+    reader.group(tex, 0, 0, mut read)
+    // Spacing commands and the source's own spaces leave runs of spaces.
+    let line = trim_text(read)
+    let out = std.text.with_capacity(line.len())
+    for i in 0..line.len() {
+        if line.byte(i) == ' ' && i > 0 && line.byte(i - 1) == ' ' { continue }
+        if line.is_char_boundary(i) { out.push_scalar(std.text.scalar_at(line, i)) }
+    }
+    move out
+}
+
+@derive(Copy)
+priv struct TexReader { priv at: u64 = 0 }
+
+/// Reads into `out` up to and including `close` (0 for the end of the text).
+priv fn TexReader.group(mut r: TexReader, tex: str, close: u8, depth: u64, mut out: str) {
+    while r.at < tex.len() {
+        let c = std.text.scalar_at(tex, r.at)
+        r.at += char_len(c)
+        if close != 0 && c == close.to_u32() { return }
+        match c {
+            '{' => if depth < MAX_TEX_DEPTH { r.group(tex, '}', depth + 1, mut out) }
+            '\\' => r.command(tex, depth, mut out)
+            '^' => r.script(tex, depth, true, mut out)
+            '_' => r.script(tex, depth, false, mut out)
+            '~' | '&' | '\n' | '\t' => out.push(" ")
+            _ => out.push_scalar(c)
+        }
+    }
+}
+
+/// One argument: a group, a command or the next character.
+priv fn TexReader.argument(mut r: TexReader, tex: str, depth: u64) -> str {
+    let out = ""
+    while byte_is(tex, r.at, ' ') { r.at += 1 }
+    if r.at >= tex.len() { return move out }
+    let c = std.text.scalar_at(tex, r.at)
+    r.at += char_len(c)
+    if c == '{' {
+        if depth < MAX_TEX_DEPTH { r.group(tex, '}', depth + 1, mut out) }
+    } else if c == '\\' {
+        if depth < MAX_TEX_DEPTH { r.command(tex, depth + 1, mut out) }
+    } else {
+        out.push_scalar(c)
+    }
+    move out
+}
+
+/// A superscript or a subscript: in Unicode's small characters when it has them all, else after `^`
+/// or `_`.
+priv fn TexReader.script(mut r: TexReader, tex: str, depth: u64, raised: bool, mut out: str) {
+    let argument = r.argument(tex, depth)
+    let small = ""
+    let at: u64 = 0
+    while at < argument.len() {
+        let c = std.text.scalar_at(argument, at)
+        let mapped: u32 = if raised { superscript(c) } else { subscript(c) }
+        if mapped == 0 { break }
+        small.push_scalar(mapped)
+        at += char_len(c)
+    }
+    if at == argument.len() && at > 0 {
+        out.push(small)
+        return
+    }
+    let bracketed = raised && argument.char_count() > 1
+    out.push(if !raised { "_" } else if bracketed { "^(" } else { "^" })
+    out.push(argument)
+    if bracketed { out.push(")") }
+}
+
+priv fn TexReader.command(mut r: TexReader, tex: str, depth: u64, mut out: str) {
+    if r.at >= tex.len() {
+        out.push("\\")
+        return
+    }
+    let start = r.at
+    while r.at < tex.len() && is_ascii_letter(tex.byte(r.at)) { r.at += 1 }
+    if r.at == start {
+        let c = std.text.scalar_at(tex, start)
+        r.at += char_len(c)
+        match c {
+            ',' | ';' | ':' | ' ' | '>' | '\\' => out.push(" ")
+            '!' => {}
+            // `\{`, `\%`, `\$`, `\_`, `\&`, `\#`: the character.
+            _ => out.push_scalar(c)
+        }
+        return
+    }
+    let name: str = cut(tex, start, r.at)
+    match name {
+        "text" | "textrm" | "textit" | "textbf" | "mathrm" | "mathbf" | "mathit" | "mathsf" | "mathtt" | "mathcal" | "mathbb"
+        | "mathfrak" | "mathscr" | "operatorname" | "boldsymbol" | "bm" | "mbox" | "hbox" => out.push(r.argument(tex, depth))
+        "frac" | "tfrac" | "dfrac" | "cfrac" => {
+            push_operand(mut out, r.argument(tex, depth))
+            out.push("/")
+            push_operand(mut out, r.argument(tex, depth))
+        }
+        "sqrt" => {
+            if byte_is(tex, r.at, '[') {
+                let degree = ""
+                r.at += 1
+                r.group(tex, ']', depth, mut degree)
+                let raised = TexReader {}
+                raised.script("{$degree}", depth, true, mut out)
+            }
+            out.push("\u{221a}")
+            push_operand(mut out, r.argument(tex, depth))
+        }
+        // An environment is its content.
+        "begin" | "end" => { let _ = r.argument(tex, depth) }
+        "displaystyle" | "textstyle" | "left" | "right" | "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr" | "Bigl" | "Bigr"
+        | "limits" | "nolimits" => {}
+        "quad" | "qquad" | "enspace" | "thinspace" => out.push(" ")
+        _ => {
+            let known = tex_symbol(name)
+            if known.is_empty() { out.push("\\$name") } else { out.push(known) }
+        }
+    }
+}
+
+/// An operand of `/` or of a root, in brackets when it is more than one term.
+priv fn push_operand(mut out: str, operand: str) {
+    let term = trim_text(operand)
+    let at: u64 = 0
+    while at < term.len() {
+        let c = std.text.scalar_at(term, at)
+        match c {
+            ' ' | '+' | '-' | '=' | '<' | '>' | '/' | 0xb1 | 0x2212 | 0x2264 | 0x2265 => break
+            _ => at += char_len(c)
+        }
+    }
+    if at == term.len() { out.push(term) } else { out.push("($term)") }
+}
+
+/// The small raised form of `c`, 0 when Unicode has none.
+priv fn superscript(c: u32) -> u32 {
+    match c {
+        0x30 => 0x2070
+        0x31 => 0xb9
+        0x32 => 0xb2
+        0x33 => 0xb3
+        0x34 => 0x2074
+        0x35 => 0x2075
+        0x36 => 0x2076
+        0x37 => 0x2077
+        0x38 => 0x2078
+        0x39 => 0x2079
+        0x2b => 0x207a
+        0x2d | 0x2212 => 0x207b
+        0x3d => 0x207c
+        0x28 => 0x207d
+        0x29 => 0x207e
+        0x6e => 0x207f
+        0x69 => 0x2071
+        _ => 0
+    }
+}
+
+/// The small lowered form of `c`, 0 when Unicode has none.
+priv fn subscript(c: u32) -> u32 {
+    match c {
+        0x30 => 0x2080
+        0x31 => 0x2081
+        0x32 => 0x2082
+        0x33 => 0x2083
+        0x34 => 0x2084
+        0x35 => 0x2085
+        0x36 => 0x2086
+        0x37 => 0x2087
+        0x38 => 0x2088
+        0x39 => 0x2089
+        0x2b => 0x208a
+        0x2d | 0x2212 => 0x208b
+        0x3d => 0x208c
+        0x28 => 0x208d
+        0x29 => 0x208e
+        _ => 0
+    }
+}
+
+/// What the command `name` reads as, empty when it is not known.
+priv fn tex_symbol(name: str) -> str {
+    let common = match name {
+        "alpha" => "\u{3b1}"
+        "beta" => "\u{3b2}"
+        "gamma" => "\u{3b3}"
+        "delta" => "\u{3b4}"
+        "epsilon" | "varepsilon" => "\u{3b5}"
+        "zeta" => "\u{3b6}"
+        "eta" => "\u{3b7}"
+        "theta" | "vartheta" => "\u{3b8}"
+        "iota" => "\u{3b9}"
+        "kappa" => "\u{3ba}"
+        "lambda" => "\u{3bb}"
+        "mu" => "\u{3bc}"
+        "nu" => "\u{3bd}"
+        "xi" => "\u{3be}"
+        "pi" => "\u{3c0}"
+        "rho" => "\u{3c1}"
+        "sigma" => "\u{3c3}"
+        "tau" => "\u{3c4}"
+        "upsilon" => "\u{3c5}"
+        "phi" | "varphi" => "\u{3c6}"
+        "chi" => "\u{3c7}"
+        "psi" => "\u{3c8}"
+        "omega" => "\u{3c9}"
+        "Gamma" => "\u{393}"
+        "Delta" => "\u{394}"
+        "Theta" => "\u{398}"
+        "Lambda" => "\u{39b}"
+        "Xi" => "\u{39e}"
+        "Pi" => "\u{3a0}"
+        "Sigma" => "\u{3a3}"
+        "Phi" => "\u{3a6}"
+        "Psi" => "\u{3a8}"
+        "Omega" => "\u{3a9}"
+        "times" => "\u{d7}"
+        "cdot" => "\u{b7}"
+        "div" => "\u{f7}"
+        "pm" => "\u{b1}"
+        "mp" => "\u{2213}"
+        "le" | "leq" => "\u{2264}"
+        "ge" | "geq" => "\u{2265}"
+        "ne" | "neq" => "\u{2260}"
+        "approx" => "\u{2248}"
+        "sim" => "\u{223c}"
+        "equiv" => "\u{2261}"
+        "propto" => "\u{221d}"
+        "to" | "rightarrow" => "\u{2192}"
+        "leftarrow" => "\u{2190}"
+        "Rightarrow" | "implies" => "\u{21d2}"
+        "Leftrightarrow" | "iff" => "\u{21d4}"
+        "infty" => "\u{221e}"
+        "sum" => "\u{2211}"
+        "prod" => "\u{220f}"
+        "int" => "\u{222b}"
+        "partial" => "\u{2202}"
+        "nabla" => "\u{2207}"
+        "in" => "\u{2208}"
+        "notin" => "\u{2209}"
+        "subset" => "\u{2282}"
+        "subseteq" => "\u{2286}"
+        "cup" => "\u{222a}"
+        "cap" => "\u{2229}"
+        "forall" => "\u{2200}"
+        "exists" => "\u{2203}"
+        "emptyset" | "varnothing" => "\u{2205}"
+        "degree" | "circ" => "\u{b0}"
+        "ldots" | "dots" | "cdots" => "\u{2026}"
+        "lvert" | "rvert" | "vert" => "|"
+        "langle" => "\u{27e8}"
+        "rangle" => "\u{27e9}"
+        _ => ""
+    }
+    if !common.is_empty() { return owned(common) }
+    // The rarer ones, and the names of functions.
+    if math.tex.lookup_symbol(name) is .Some(symbol) { return std.text.from_scalar(symbol.codepoint) }
+    if math.tex.lookup_operator_text(name) is .Some(words) { return move words }
+    if math.tex.lookup_operator(name) is .Some(_) { owned(name) } else { "" }
+}

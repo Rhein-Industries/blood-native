@@ -1,0 +1,491 @@
+// Ported from nsh crates/nsh-base/src/plot/sankey/layout.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The layout of a sankey: where the nodes of a graph of flows go, and how wide each flow is at its
+/// ends. It is that of d3-sankey with three changes that nsh has too. A link has a width at each
+/// end, so that its links always cover the side of a node. Each column is centered in the box. And
+/// where columns of one node follow each other, every other one is moved down a little, so that the
+/// ribbons between them bend.
+namespace plot
+
+/// A flow from one node to another, which are numbered from zero. A value that is not a number or
+/// is below zero carries nothing.
+@derive(Copy, Eq, Show) pub struct Link { pub source: u64, pub target: u64, pub value: f64 }
+
+/// Which column a node goes in.
+@derive(Copy, Eq, Show) pub enum FlowAlign {
+    /// As far left as the nodes before it let it.
+    Left
+    /// As far right as the nodes after it let it.
+    Right
+    /// As `Left`, but one that nothing flows into goes just before the nearest of its targets.
+    Center
+    /// As `Left`, but one that nothing flows out of goes in the last column.
+    Justify
+}
+
+/// How values become heights and widths. The square root keeps a small flow in sight beside a much
+/// larger one. Both cover each side of a node whole.
+@derive(Copy, Eq, Show) pub enum FlowScale { Linear, Sqrt }
+
+@derive(Copy) pub struct FlowOptions {
+    pub node_width: f64 = 24.0
+    /// Between the nodes of a column. Less in one that is too crowded for it.
+    pub node_gap: f64 = 8.0
+    pub align: FlowAlign = .Justify
+    pub scale: FlowScale = .Linear
+    /// How often the nodes are moved toward their flows.
+    pub iterations: u64 = 6
+}
+
+/// A node laid out.
+pub struct FlowNode {
+    /// The most that flows into it or out of it, on the scale of the layout.
+    pub value: f64 = 0.0
+    /// The longest way from a node that nothing flows into, and to one that nothing flows out of.
+    pub depth: u64 = 0
+    pub height: u64 = 0
+    pub column: u64 = 0
+    pub x0: f64 = 0.0
+    pub x1: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub y1: f64 = 0.0
+    /// The links out of it and into it, from the top down.
+    pub outgoing: Vec<u64> = []
+    pub incoming: Vec<u64> = []
+}
+
+/// A link laid out: the middle and the width of its ribbon at each end.
+@derive(Copy, Eq, Show) pub struct FlowLink {
+    pub source: u64
+    pub target: u64
+    /// On the scale of the layout.
+    pub value: f64
+    pub from_y: f64 = 0.0
+    pub to_y: f64 = 0.0
+    /// The width that the value has everywhere on the scale. The ends have it too where as much
+    /// flows into a node as out of it.
+    pub width: f64 = 0.0
+    pub from_width: f64 = 0.0
+    pub to_width: f64 = 0.0
+}
+
+pub struct FlowGraph { pub nodes: Vec<FlowNode> = [], pub links: Vec<FlowLink> = [] }
+
+/// Why a graph has no layout.
+@derive(Copy, Eq, Show) pub enum FlowProblem {
+    /// A link names a node that there is not.
+    MissingNode(u64)
+    /// The links go round in a circle.
+    Cycle
+}
+
+pub fn FlowGraph.columns(g: FlowGraph) -> u64 {
+    let n = 0u64
+    for x in g.nodes { n = std.num.max(n, x.column + 1) }
+    n
+}
+
+/// No flow is larger than this on the layout's scale, or their sums would not be numbers.
+priv const LARGEST_FLOW: f64 = 1e250
+
+/// The depths, the heights and the columns of the nodes, and the values, without places in a box.
+pub fn flow_topology(count: u64, links: Vec<Link>, o: FlowOptions) -> FlowGraph fails { FlowProblem } {
+    let g = FlowGraph {}
+    for l in links {
+        if l.source >= count { fail FlowProblem.MissingNode(l.source) }
+        if l.target >= count { fail FlowProblem.MissingNode(l.target) }
+        let v = if std.f64.is_finite(l.value) { std.f64.clamp(l.value, 0.0, LARGEST_FLOW) } else { 0.0 }
+        g.links.push(FlowLink { source: l.source, target: l.target, value: if o.scale == .Sqrt { std.f64.sqrt(v) } else { v } })
+    }
+    g.nodes = [FlowNode {} for _ in 0..count]
+    for i in 0..g.links.len() {
+        let l = g.links[i]
+        g.nodes[l.source].outgoing.push(i)
+        g.nodes[l.target].incoming.push(i)
+    }
+    for i in 0..count { g.nodes[i].value = std.f64.max(sum_of(g, g.nodes[i].outgoing), sum_of(g, g.nodes[i].incoming)) }
+    if !rank_nodes(mut g) { fail FlowProblem.Cycle }
+    set_columns(mut g, o.align)
+    move g
+}
+
+/// Lays a graph out in a box.
+pub fn flow_layout(count: u64, links: Vec<Link>, o: FlowOptions, area: layout.Rect) -> FlowGraph fails { FlowProblem } {
+    let g = flow_topology(count, links, o)?
+    place_flows(mut g, o, area)
+    move g
+}
+
+priv fn sum_of(g: FlowGraph, links: Vec<u64>) -> f64 {
+    let sum = 0.0
+    for i in links { sum += g.links[i].value }
+    sum
+}
+
+/// Finds how deep and how high each node is, from one order in which each comes after all that flow
+/// into it. False when there is none, as in a circle.
+priv fn rank_nodes(mut g: FlowGraph) -> bool {
+    let n = g.nodes.len()
+    let open = [x.incoming.len() for x in g.nodes]
+    let order = [i for i in 0..n if open[i] == 0]
+    let next = 0u64
+    while next < order.len() {
+        let at = order[next]
+        next += 1
+        let depth = g.nodes[at].depth + 1
+        for k in 0..g.nodes[at].outgoing.len() {
+            let to = g.links[g.nodes[at].outgoing[k]].target
+            g.nodes[to].depth = std.num.max(g.nodes[to].depth, depth)
+            open[to] -= 1
+            if open[to] == 0 { order.push(to) }
+        }
+    }
+    if order.len() != n { return false }
+    for j in 0..n {
+        let at = order[n - 1 - j]
+        let height = 0u64
+        for i in g.nodes[at].outgoing { height = std.num.max(height, g.nodes[g.links[i].target].height + 1) }
+        g.nodes[at].height = height
+    }
+    true
+}
+
+priv fn column_of(g: FlowGraph, x: FlowNode, align: FlowAlign, count: u64) -> u64 {
+    match align {
+        .Left => x.depth
+        .Right => count - 1 - x.height
+        .Justify => if x.outgoing.is_empty() { count - 1 } else { x.depth }
+        .Center => {
+            if !x.incoming.is_empty() { return x.depth }
+            if x.outgoing.is_empty() { return 0 }
+            let nearest = count
+            for i in x.outgoing { nearest = std.num.min(nearest, g.nodes[g.links[i].target].depth) }
+            if nearest > 0 { nearest - 1 } else { 0 }
+        }
+    }
+}
+
+priv fn set_columns(mut g: FlowGraph, align: FlowAlign) {
+    let count = 0u64
+    for x in g.nodes { count = std.num.max(count, x.depth + 1) }
+    let columns = [std.num.min(column_of(g, x, align, count), count - 1) for x in g.nodes]
+    for i in 0..columns.len() { g.nodes[i].column = columns[i] }
+}
+
+/// Completes a graph with its places in a box.
+priv fn place_flows(mut g: FlowGraph, o: FlowOptions, area: layout.Rect) {
+    if g.nodes.is_empty() { return }
+    let count = g.columns()
+    let deepest = 0u64
+    for x in g.nodes { deepest = std.num.max(deepest, x.depth) }
+    let wide = std.f64.max(o.node_width, 0.0)
+    let step = if deepest > 0 { std.f64.max(area.w - wide, 0.0) / deepest.to_f64() } else { 0.0 }
+    let columns: Vec<Vec<u64>> = [[] for _ in 0..count]
+    for i in 0..g.nodes.len() {
+        let c = g.nodes[i].column
+        g.nodes[i].x0 = area.x + c.to_f64() * step
+        g.nodes[i].x1 = g.nodes[i].x0 + wide
+        columns[c].push(i)
+    }
+    let (top, bottom) = (area.y, area.y + area.h)
+    let most = 0u64
+    for c in columns { most = std.num.max(most, c.len()) }
+    let gap = std.f64.max(if most > 1 { std.f64.min(o.node_gap, area.h / (most - 1).to_f64()) } else { o.node_gap }, 0.0)
+    stack_columns(mut g, columns, gap, top, bottom)
+    for i in 0..o.iterations {
+        let alpha = std.f64.pow(0.99, i.to_f64())
+        let beta = std.f64.max(1.0 - alpha, (i + 1).to_f64() / o.iterations.to_f64())
+        // Toward what flows out, from the right, and then toward what flows in, from the left.
+        for k in 1..count {
+            let c = count - 1 - k
+            pull_column(mut g, columns[c], true, alpha, gap)
+            settle(mut g, mut columns[c], beta, gap, top, bottom)
+        }
+        for c in 1..count {
+            pull_column(mut g, columns[c], false, alpha, gap)
+            settle(mut g, mut columns[c], beta, gap, top, bottom)
+        }
+    }
+    for i in 0..g.nodes.len() { for out in [true, false] { if is_crowded(g, i, out) { sort_ends(mut g, i, out) } } }
+    set_ends(mut g)
+    center_columns(mut g, count, top, bottom)
+    stagger_columns(mut g, columns, top, bottom)
+}
+
+/// Puts the nodes of each column under each other, on a scale that fits the fullest one.
+priv fn stack_columns(mut g: FlowGraph, columns: Vec<Vec<u64>>, gap: f64, top: f64, bottom: f64) {
+    let scale = std.f64.INFINITY
+    for c in columns {
+        let sum = 0.0
+        for i in c { sum += g.nodes[i].value }
+        if sum > 0.0 { scale = std.f64.min(scale, (bottom - top - (c.len() - 1).to_f64() * gap) / sum) }
+    }
+    // Without values, or with more gaps than there is room for, there are no heights.
+    if !std.f64.is_finite(scale) || scale < 0.0 { scale = 0.0 }
+    for c in columns {
+        let y = top
+        for i in c {
+            g.nodes[i].y0 = y
+            g.nodes[i].y1 = y + g.nodes[i].value * scale
+            y = g.nodes[i].y1 + gap
+        }
+        // What is left goes between them, evenly.
+        let left = (bottom - y + gap) / (c.len() + 1).to_f64()
+        for k in 0..c.len() { shift(mut g, c[k], left * (k + 1).to_f64()) }
+    }
+    for l in mut g.links { l.width = l.value * scale }
+    for i in 0..g.nodes.len() {
+        sort_ends(mut g, i, true)
+        sort_ends(mut g, i, false)
+    }
+}
+
+priv fn shift(mut g: FlowGraph, node: u64, by: f64) {
+    g.nodes[node].y0 += by
+    g.nodes[node].y1 += by
+}
+
+/// How many links a node has out of it, or into it.
+priv fn end_count(g: FlowGraph, node: u64, out: bool) -> u64 { if out { g.nodes[node].outgoing.len() } else { g.nodes[node].incoming.len() } }
+
+/// One of these links, from the top. A list of them picked with `if` would be a copy of it.
+priv fn end_link(g: FlowGraph, node: u64, out: bool, k: u64) -> u64 { if out { g.nodes[node].outgoing[k] } else { g.nodes[node].incoming[k] } }
+
+/// The node at the other end of a link out of a node, or into it.
+priv fn other_end(g: FlowGraph, link: u64, out: bool) -> u64 { if out { g.links[link].target } else { g.links[link].source } }
+
+/// Puts a node's links out of it, or those into it, in the order of the nodes at their other ends.
+priv fn sort_ends(mut g: FlowGraph, node: u64, out: bool) {
+    let keyed: Vec<(f64, u64)> = []
+    for k in 0..end_count(g, node, out) { keyed.push(end_place(g, end_link(g, node, out, k), out)) }
+    sort_by_place(mut keyed)
+    let sorted = [k.1 for k in keyed]
+    if out { g.nodes[node].outgoing = move sorted } else { g.nodes[node].incoming = move sorted }
+}
+
+/// Where the other end of a node's link is, and its number.
+priv fn end_place(g: FlowGraph, link: u64, out: bool) -> (f64, u64) { (g.nodes[other_end(g, link, out)].y0, link) }
+
+/// Whether the first of two such places comes before the second one.
+priv fn is_before(a: (f64, u64), b: (f64, u64)) -> bool { a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) }
+
+/// Sorts a node's links after the node `moved` at the other end of one of them did. Where the others
+/// are in order only that link changes its place, so that a node with many links stays quick.
+priv fn resort_ends(mut g: FlowGraph, node: u64, out: bool, moved: u64) {
+    let links = if out { std.mem.take(mut g.nodes[node].outgoing) } else { std.mem.take(mut g.nodes[node].incoming) }
+    let only = only_out_of_place(g, links, out, moved)
+    if only is .Some(from) {
+        let at = from
+        while at > 0 && is_before(end_place(g, links[at], out), end_place(g, links[at - 1], out)) {
+            links.swap(at, at - 1)
+            at -= 1
+        }
+        while at + 1 < links.len() && is_before(end_place(g, links[at + 1], out), end_place(g, links[at], out)) {
+            links.swap(at, at + 1)
+            at += 1
+        }
+    }
+    if out { g.nodes[node].outgoing = move links } else { g.nodes[node].incoming = move links }
+    if only.is_none() { sort_ends(mut g, node, out) }
+}
+
+/// The place of the only link to `moved`, if the others are in order.
+priv fn only_out_of_place(g: FlowGraph, links: Vec<u64>, out: bool, moved: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    let last = (-std.f64.INFINITY, 0u64)
+    for k in 0..links.len() {
+        if other_end(g, links[k], out) == moved {
+            if found.is_some() { return .None }
+            found = .Some(k)
+            continue
+        }
+        let next = end_place(g, links[k], out)
+        if is_before(next, last) { return .None }
+        last = next
+    }
+    found
+}
+
+/// From the top down, and those at one place in the order of their numbers.
+priv fn sort_by_place(mut all: Vec<(f64, u64)>) {
+    all.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else if a.1 < b.1 { Ordering.Less } else if a.1 > b.1 { Ordering.Greater } else { Ordering.Equal } }
+}
+
+/// With more links than this on a side, a node has them sorted once for each time that a column is
+/// moved, and not after each node of it: the time for that grows with the square of the links. nsh
+/// sorts them each time, however many there are.
+priv const CROWD: u64 = 500
+
+priv fn is_crowded(g: FlowGraph, node: u64, out: bool) -> bool { end_count(g, node, out) > CROWD }
+
+/// Where the ribbons of the crowded nodes start, by the pair of nodes that each is between.
+priv struct Crowds { met: Set<u64>, starts: Map<u64, f64> }
+
+priv fn pair_of(g: FlowGraph, crowded: u64, other: u64) -> u64 { crowded * g.nodes.len() + other }
+
+/// Moves the nodes of a column toward where their links out of them, or into them, would be level.
+priv fn pull_column(mut g: FlowGraph, column: Vec<u64>, out: bool, alpha: f64, gap: f64) {
+    let crowds = Crowds { met: Set.new(), starts: Map.new() }
+    for at in column {
+        if is_crowded(g, at, out) { sort_ends(mut g, at, out) }
+        for k in 0..end_count(g, at, out) {
+            let other = other_end(g, end_link(g, at, out, k), out)
+            if is_crowded(g, other, !out) { meet(mut g, mut crowds, other, !out, gap) }
+        }
+        pull(mut g, crowds, at, out, alpha, gap)
+    }
+}
+
+/// Sorts the links of a crowded node and adds up where their ribbons start, once.
+priv fn meet(mut g: FlowGraph, mut crowds: Crowds, node: u64, out: bool, gap: f64) {
+    if crowds.met.contains(node) { return }
+    crowds.met.insert(node)
+    sort_ends(mut g, node, out)
+    let y = 0.0
+    for k in 0..end_count(g, node, out) {
+        let i = end_link(g, node, out, k)
+        let pair = pair_of(g, node, other_end(g, i, out))
+        if !crowds.starts.contains(pair) { crowds.starts.insert(pair, y) }
+        y += g.links[i].width + gap
+    }
+}
+
+/// Moves a node toward where its links out of it, or into it, would be level.
+priv fn pull(mut g: FlowGraph, crowds: Crowds, node: u64, out: bool, alpha: f64, gap: f64) {
+    let y = 0.0
+    let weight = 0.0
+    // Where on this node the first ribbon to each other node starts.
+    let starts: Map<u64, f64> = Map.new()
+    let start = 0.0
+    for k in 0..end_count(g, node, out) {
+        let l = g.links[end_link(g, node, out, k)]
+        let other = if out { l.target } else { l.source }
+        let v = l.value * (g.nodes[l.target].column.to_f64() - g.nodes[l.source].column.to_f64())
+        let from = starts.lookup(other) ?? start
+        starts.insert(other, from)
+        y += (place_on(g, crowds, other, node, out, gap) - from) * v
+        weight += v
+        start += l.width
+    }
+    if weight <= 0.0 { return }
+    shift(mut g, node, (y / weight - g.nodes[node].y0) * alpha)
+    // The nodes at the other ends may have their links in another order now.
+    for side in [false, true] {
+        for k in 0..end_count(g, node, side) {
+            let other = other_end(g, end_link(g, node, side, k), side)
+            if !is_crowded(g, other, !side) { resort_ends(mut g, other, !side, node) }
+        }
+    }
+}
+
+/// Where the ribbon between `other` and `node` starts on `other`, with gaps between its ribbons.
+/// `out` is whether it flows out of `node`.
+priv fn place_on(g: FlowGraph, crowds: Crowds, other: u64, node: u64, out: bool, gap: f64) -> f64 {
+    let count = end_count(g, other, !out)
+    let y = g.nodes[other].y0 - (if count == 0 { 0.0 } else { (count - 1).to_f64() * gap / 2.0 })
+    if crowds.starts.lookup(pair_of(g, other, node)) is .Some(start) { return y + start }
+    for k in 0..count {
+        let i = end_link(g, other, !out, k)
+        if other_end(g, i, !out) == node { break }
+        y += g.links[i].width + gap
+    }
+    y
+}
+
+/// Moves the nodes of a column off each other, from the middle one outward, and into the box.
+priv fn settle(mut g: FlowGraph, mut column: Vec<u64>, beta: f64, gap: f64, top: f64, bottom: f64) {
+    let keyed: Vec<(f64, u64)> = []
+    for k in 0..column.len() { keyed.push((g.nodes[column[k]].y0, k)) }
+    // Those at one place keep their order.
+    sort_by_place(mut keyed)
+    column = [column[k.1] for k in keyed]
+    let n = column.len()
+    if n == 0 { return }
+    let middle = n / 2
+    let (above, below) = (g.nodes[column[middle]].y0 - gap, g.nodes[column[middle]].y1 + gap)
+    push_up(mut g, column, 0, middle, above, beta, gap)
+    push_down(mut g, column, middle + 1, n, below, beta, gap)
+    push_up(mut g, column, 0, n, bottom, beta, gap)
+    push_down(mut g, column, 0, n, top, beta, gap)
+}
+
+priv fn push_down(mut g: FlowGraph, column: Vec<u64>, from: u64, to: u64, start: f64, share: f64, gap: f64) {
+    let y = start
+    for k in from..to {
+        let by = (y - g.nodes[column[k]].y0) * share
+        if by > TINY { shift(mut g, column[k], by) }
+        y = g.nodes[column[k]].y1 + gap
+    }
+}
+
+priv fn push_up(mut g: FlowGraph, column: Vec<u64>, from: u64, to: u64, start: f64, share: f64, gap: f64) {
+    let y = start
+    for k in 0..to - from {
+        let i = column[to - 1 - k]
+        let by = (g.nodes[i].y1 - y) * share
+        if by > TINY { shift(mut g, i, -by) }
+        y = g.nodes[i].y0 - gap
+    }
+}
+
+/// Stacks the links of each side of a node along all of its height, in proportion to their values.
+priv fn set_ends(mut g: FlowGraph) {
+    for node in 0..g.nodes.len() {
+        let (top, height) = (g.nodes[node].y0, g.nodes[node].y1 - g.nodes[node].y0)
+        for out in [true, false] {
+            let links = if out { g.nodes[node].outgoing.clone() } else { g.nodes[node].incoming.clone() }
+            let sum = sum_of(g, links)
+            let y = top
+            for i in links {
+                let width = if sum > 0.0 { g.links[i].value / sum * height } else { 0.0 }
+                if out {
+                    g.links[i].from_width = width
+                    g.links[i].from_y = y + width / 2.0
+                } else {
+                    g.links[i].to_width = width
+                    g.links[i].to_y = y + width / 2.0
+                }
+                y += width
+            }
+        }
+    }
+}
+
+/// Moves the nodes of each column with the ends of their links.
+priv fn shift_columns(mut g: FlowGraph, by: Vec<f64>) {
+    for i in 0..g.nodes.len() { shift(mut g, i, by[g.nodes[i].column]) }
+    let away = [by[n.column] for n in g.nodes]
+    for l in mut g.links {
+        l.from_y += away[l.source]
+        l.to_y += away[l.target]
+    }
+}
+
+/// Where a crowded column makes the scale small the others do not fill the box, and would sit high.
+priv fn center_columns(mut g: FlowGraph, count: u64, top: f64, bottom: f64) {
+    let lo = Vec.filled(count, std.f64.INFINITY)
+    let hi = Vec.filled(count, -std.f64.INFINITY)
+    for x in g.nodes {
+        lo[x.column] = std.f64.min(lo[x.column], x.y0)
+        hi[x.column] = std.f64.max(hi[x.column], x.y1)
+    }
+    shift_columns(mut g, [if std.f64.is_finite(lo[c]) && hi[c] > lo[c] { (top + bottom - lo[c] - hi[c]) / 2.0 } else { 0.0 } for c in 0..count])
+}
+
+/// How far a column is moved to bend a level ribbon, as a share of the height of its node.
+priv const STAGGER: f64 = 0.15
+
+priv fn stagger_columns(mut g: FlowGraph, columns: Vec<Vec<u64>>, top: f64, bottom: f64) {
+    let heights = [if c.len() == 1 { g.nodes[c[0]].y1 - g.nodes[c[0]].y0 } else { 0.0 } for c in columns]
+    let by: Vec<f64> = Vec.filled(columns.len(), 0.0)
+    let run = 0u64
+    for c in 1..columns.len() {
+        if columns[c].len() != 1 || columns[c - 1].len() != 1 || std.f64.abs(heights[c] - heights[c - 1]) >= 0.001 {
+            run = 0
+            continue
+        }
+        run += 1
+        // As far as there is room, so not where the node is as tall as the box.
+        if run % 2 == 1 { by[c] = std.f64.min(heights[c] * STAGGER, std.f64.max(bottom - top - heights[c], 0.0) / 2.0) }
+    }
+    shift_columns(mut g, by)
+}

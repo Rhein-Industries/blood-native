@@ -1,0 +1,93 @@
+// Ported from nsh crates/nsh-cli/src/linux_pkg.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace bundler
+
+/// The index of the header at `at`, four numbers for each entry, then where its data starts and ends.
+priv fn read_header(b: [u8], at: u64) -> (Vec<[u32; 4]>, u64, u64) {
+    assert be32(b, at) == 0x8eade801
+    let count = be32(b, at + 8).to_u64()
+    let index: Vec<[u32; 4]> = []
+    for i in 0..count {
+        let e = at + 16 + i * 16
+        index.push([be32(b, e), be32(b, e + 4), be32(b, e + 8), be32(b, e + 12)])
+    }
+    let data = at + 16 + count * 16
+    (index, data, data + be32(b, at + 12).to_u64())
+}
+
+/// The entry of a tag: its offset and count; zeros without one.
+priv fn tag_of(index: Vec<[u32; 4]>, tag: u32) -> (u64, u32) {
+    for e in index {
+        if e[0] == tag { return (e[2].to_u64(), e[3]) }
+    }
+    (0, 0)
+}
+
+test "cpio aligns names and data" {
+    let files: Vec<Entry> = []
+    for n in 0u64..4 {
+        let bytes: Vec<u8> = []
+        bytes.resize_u8(n, 0xff)
+        files.push(Entry { path: "界${"x".repeat(n)}", content: .File { bytes: move bytes } })
+    }
+    let b = cpio_bytes(files, 0)
+    let at: u64 = 0
+    for n in 0u64..4 {
+        assert b.view_of()[at..at + 6] == b"070701"
+        let name = std.bytes.of_str("./${files[n].path}")
+        name.push_byte(0)
+        at += 110
+        assert b.view_of()[at..at + name.len()] == name.view_of()
+        at = align(at + name.len(), 4)
+        assert b.view_of()[at..at + n] == files[n].bytes()
+        at = align(at + n, 4)
+    }
+    assert b.view_of()[at + 110..b.len()] == b"TRAILER!!!\x00\x00\x00\x00"
+}
+
+test "an rpm has a lead, two headers and a cpio payload" {
+    let p = rpm(notes_app(), folder_with(["libgtk-4.so.1", "libc.so.6"])?, 1700000000)?
+    assert p.name == "my-notes-1.2.0~beta.1-1.x86_64.rpm"
+    let b = p.bytes.view_of()
+    assert be32(b, 0) == 0xedabeedb
+    assert zero_text(b, 10) == "my-notes-1.2.0~beta.1-1"
+    let (sig, sig_data, sig_end) = read_header(b, 96)
+    // The region comes first, and its trailer points back to the index.
+    assert sig[0][0] == 62
+    assert be32(b, sig_data + sig[0][2].to_u64() + 8).to_u64() + sig.len() * 16 == 1 << 32
+    let start = align(sig_end, 8)
+    let (index, data, end) = read_header(b, start)
+    assert index[0][0] == 63
+    for i in 2..index.len() { assert index[i - 1][0] < index[i][0] }
+    assert zero_text(b, data + tag_of(index, 1000).0) == "my-notes"
+    assert zero_text(b, data + tag_of(index, 1022).0) == "x86_64"
+    assert zero_text(b, data + tag_of(index, 1044).0) == "my-notes-1.2.0~beta.1-1.src.rpm"
+
+    // The header's digest is in the signature, the payload's in the header.
+    assert zero_text(b, sig_data + tag_of(sig, 273).0) == std.enc.hex_str(std.crypto.sha256(b[start..end]))
+    let payload = b[end..b.len]
+    assert zero_text(b, data + tag_of(index, 5092).0) == std.enc.hex_str(std.crypto.sha256(payload))
+    assert be32(b, sig_data + tag_of(sig, 1000).0).to_u64() == b.len - start
+    let md5 = sig_data + tag_of(sig, 1004).0
+    assert b[md5..md5 + 16] == std.crypto.md5(b[start..b.len])
+
+    // Only the app's own folders are in it, not /usr or /usr/bin.
+    let cpio = gunzip(payload)?
+    assert be32(b, sig_data + tag_of(sig, 1007).0).to_u64() == cpio.len()
+    let text = std.text.from_utf8_lossy(cpio)
+    expect_has(text, "./usr/bin/MyNotes\0")
+    expect_has(text, "./usr/lib/com.acme.notes/app.json\0")
+    assert !text.contains("./usr/share\0")
+    assert !text.contains("./usr/bin\0")
+    assert tag_of(index, 1117).1 == 9
+    let header = std.text.from_utf8_lossy(b[data..end])
+    expect_has(header, "\0libgtk-4.so.1()(64bit)\0libc.so.6()(64bit)\0libc.so.6(GLIBC_2.2.5)(64bit)\0libc.so.6(GLIBC_2.34)(64bit)\0")
+}
+
+test "an rpm needs what the app names" {
+    assert requirement("gtk4")?.name == "gtk4"
+    let r = requirement(" gtk4  >= 4.10")?
+    assert r.name == "gtk4" && r.version == "4.10" && r.sense == 12
+    assert requirement("a < 1")?.sense == 2
+    let bad: Vec<str> = ["", "a b", "a => 1", "a >= 1 2"]
+    for b in bad { expect_problem(try requirement(b), "linux.rpm_requires") }
+}

@@ -1,0 +1,311 @@
+// Ported from Taffy (https://github.com/DioxusLabs/taffy, MIT), changed.
+/// Block layout: boxes below each other, as wide as the room there is, whose margins collapse.
+/// https://www.w3.org/TR/CSS22/visudet.html
+namespace layout
+
+/// The sizes that a child of a block box has from its style.
+priv struct BlockItem {
+    size: Known
+    lo: Known
+    hi: Known
+    edges: Size
+    /// Whether its margins may collapse with those of its own children.
+    flows: bool
+}
+
+/// A block box, once its width is known.
+priv struct BlockBox {
+    rtl: bool
+    justify: Align
+    /// Its inside: what percentages of its children are of.
+    inner: Known
+    /// That as far as it was known before its content was measured.
+    given: Known
+    /// Around the content box.
+    around: Sides
+    width: f64
+    /// Whether its margins collapse with those of its first and last child.
+    joins_top: bool
+    joins_bottom: bool
+    /// Whether the last child's margin would, if the box had no height of its own.
+    open_bottom: bool
+}
+
+/// What the children of a block box add up to.
+@derive(Copy) priv struct Stack {
+    height: f64 = 0.0
+    top: Margins = Margins {}
+    bottom: Margins = Margins {}
+    base: Option<f64> = .None
+    /// Whether margins collapse through every child.
+    through: bool = true
+}
+
+priv fn margins_with(m: Margins, x: f64) -> Margins { Margins { up: big(m.up, x), down: small(m.down, x) } }
+priv fn margins_both(a: Margins, b: Margins) -> Margins { Margins { up: big(a.up, b.up), down: small(a.down, b.down) } }
+priv fn margins_sum(m: Margins) -> f64 { m.up + m.down }
+
+/// Whether the margins inside of `s` stay inside, whatever is around it.
+priv fn contains_margins(s: Style) -> bool { scrolls_any(s) || s.flow_root || s.align_content != .Stretch || s.position == .Absolute }
+
+priv fn block_item(s: Style, of: Known) -> BlockItem {
+    let edges = sums(sides_plus(sides(s.padding, of.w), sides(s.border, of.w)))
+    let ratio = ratio_of(s)
+    BlockItem {
+        size: own_size(s, of, edges, ratio), lo: own_least(s, of, edges, ratio), hi: own_most(s, of, edges, ratio), edges
+        flows: s.display == .Block && !s.replaced && !contains_margins(s)
+    }
+}
+
+priv fn block(items: Vec<Item>, mut v: Solver, at: u64, q: Input) -> Output needs { Measure } {
+    let s = items[at].style
+    let padding = sides(s.padding, q.parent.w)
+    let border = sides(s.border, q.parent.w)
+    let edges = sums(sides_plus(padding, border))
+    let ratio = ratio_of(s)
+    let size = own_size(s, q.parent, edges, ratio)
+    let lo = own_least(s, q.parent, edges, ratio)
+    let hi = own_most(s, q.parent, edges, ratio)
+    let known = known_or(q.known, known_or(decided(lo, hi), if q.styled { known_clamped(size, lo, hi) } else { Known {} }))
+    known = known_floored(known, edges)
+    if !q.place && known.w.is_some() && (known.h.is_some() || q.axis == .X) {
+        return Output { size: Size { w: known.w ?? 0.0, h: known.h ?? 0.0 } }
+    }
+    known = known_or(known, known_clamped(with_ratio(known, ratio), lo, hi))
+
+    let bars = bars_of(s)
+    let bar = bar_sides(bars, s.rtl)
+    let around = sums(sides_plus(sides_plus(padding, border), bar))
+    let firm = Known { w: known.w, h: if q.firm_h { known.h } else { .None } }
+    let given = known_floored(known_plus(firm, -around.w, -around.h), Size {})
+    let width = known.w ?? big(clamp(block_width(items, mut v, at, given, room_plus(q.room.w, -around.w)) + around.w, lo.w, hi.w), edges.w)
+    if !q.place && known.h is .Some(h) { return Output { size: Size { w: width, h } } }
+    if !q.place && q.axis == .X { return Output { size: Size { w: width, h: 0.0 } } }
+
+    // A root without a room has its own width to take its padding from.
+    let of = q.parent.w ?? width
+    let pad = sides(s.padding, .Some(of))
+    let line = sides(s.border, .Some(of))
+    let outside = sides_plus(line, bar)
+    let inset = sides_plus(outside, pad)
+    let inset_h = inset.top + inset.bottom
+    let styled_h: Option<f64> = if q.styled && size.h is .Some(h) { .Some(at_least(h, lo.h)) } else { .None }
+    let open = q.flows && !contains_margins(s)
+    let open_bottom = open && padding.bottom == 0.0 && border.bottom == 0.0
+    let b = BlockBox {
+        rtl: s.rtl, justify: s.justify_items, given, around: inset, width
+        inner: Known { w: .Some(big(width - inset.left - inset.right, 0.0)), h: floored(plus(either(firm.h, styled_h), -inset_h), 0.0) }
+        joins_top: open && padding.top == 0.0 && border.top == 0.0
+        joins_bottom: open_bottom && size.h.is_none()
+        open_bottom
+    }
+    let kids = block_stack(items, mut v, at, b, q.place)
+
+    let height = big(known.h ?? clamp(kids.height, lo.h, hi.h), edges.h)
+    // A least height that decides the height comes between the last child's margin and the box's.
+    let held = if lo.h is .Some(h) { h > 0.0 && h >= height } else { false }
+    let out = Output {
+        size: Size { w: width, h: height }
+        base: kids.base
+        top: if b.joins_top { kids.top } else { margins_with(Margins {}, px0(s.margin.top, q.parent.w)) }
+        bottom: if b.joins_bottom && !held { kids.bottom } else { margins_with(Margins {}, px0(s.margin.bottom, q.parent.w)) }
+        through: open && s.display == .Block && edges.h == 0.0 && height == 0.0 && kids.through
+    }
+    if !q.place { return out }
+
+    let down: f64 = 0.0
+    if s.align_content != .Stretch {
+        let free = height - kids.height
+        down = pack_offset(pack(s.align_content, 1, free), 1, free, 0.0, false, true)
+        out.base = plus(kids.base, down)
+    }
+    let inside = Size { w: width - outside.left - outside.right, h: height - outside.top - outside.bottom }
+    let f = Frame { scrolls: scrolls_any(s), size: inside, from_right: s.rtl, from_bottom: false, padding: pad }
+    let reach = block_reach(items, mut v, at, b, f, Point { x: outside.left, y: outside.top }, down)
+    if f.scrolls {
+        let wide = big(inside.w, 0.0)
+        reach = reach_union(reach, Sides { left: if s.rtl { small(wide - pad.left, 0.0) } else { 0.0 }, right: if s.rtl { wide } else { pad.right }, bottom: pad.bottom })
+    }
+    let h = Holder { f, from: Point { x: outside.left, y: outside.top }, rtl: s.rtl, scroll_x: scrolls(s.overflow_x), scroll_y: scrolls(s.overflow_y) }
+    out.reach = absolutes(items, mut v, at, h, reach)
+    out.from_right = f.scrolls && s.rtl
+    out
+}
+
+/// The width of the content: that of the widest child with its margins.
+priv fn block_width(items: Vec<Item>, mut v: Solver, at: u64, given: Known, room: Space) -> f64 needs { Measure } {
+    let widest: f64 = 0.0
+    let i = v.nodes[at].first
+    while i != NONE {
+        let s = items[i].style
+        if s.position != .Absolute {
+            let c = block_item(s, given)
+            let known = known_clamped(c.size, c.lo, c.hi)
+            let margin = sums(sides(s.margin, definite(room))).w
+            let w = known.w ?? 0.0
+            if known.w.is_none() {
+                let own = room_plus(room, -margin)
+                if asked(s.fit_width, .None) is .Content(r) { own = r }
+                w = run(items, mut v, i, Input { styled: true, flows: c.flows, axis: .X, known, room: Room { w: own, h: .MinContent } }).size.w
+                if s.replaced && block_cap(s, c) is .Some(cap) {
+                    // An image as wide as a part of its parent can get as narrow as nothing.
+                    match own {
+                        .MinContent => { w = at_least(small(w, cap), c.lo.w) }
+                        .Definite(x) => { w = at_least(small(w, big(cap, x)), c.lo.w) }
+                        .MaxContent => {}
+                    }
+                }
+            }
+            widest = big(widest, big(w, c.edges.w) + margin)
+        }
+        i = v.nodes[i].next
+    }
+    widest
+}
+
+/// How wide a replaced item can be if the width that percentages are of is 0.
+priv fn block_cap(s: Style, c: BlockItem) -> Option<f64> {
+    let hi = px(s.max_width, .Some(0.0))
+    let w = if px(own_width(s), .Some(0.0)) is .Some(x) { Option.Some(at_most(x, hi)) } else { hi }
+    plus(w, left_out(s, c.edges).w)
+}
+
+/// The size that child `i` is laid out with: it fills the `room`, unless its style says otherwise.
+priv fn block_known(items: Vec<Item>, mut v: Solver, i: u64, b: BlockBox, c: BlockItem, m: Sides, room: f64) -> Known needs { Measure } {
+    let s = items[i].style
+    let whole = if s.justify_self is .Some(j) { j == .Stretch } else { false }
+    if s.replaced && !whole { return Known {} }
+    let fit = s.fit_width
+    if fit == .None && is_auto(s.width) && (s.justify_self ?? b.justify) != .Stretch { fit = .FitContent }
+    let w = c.size.w
+    match asked(fit, .Some(room)) {
+        .Exactly(x) => { w = .Some(x) }
+        // An aspect ratio and a height already say how wide the content is.
+        .Content(r) => if w.is_none() {
+            w = .Some(run(items, mut v, i, Input { styled: true, flows: c.flows, axis: .X, parent: b.inner, room: Room { w: r, h: .MaxContent } }).size.w)
+        }
+        .Nothing => {}
+    }
+    let h = c.size.h
+    if s.fit_height == .Stretch && b.inner.h is .Some(x) {
+        let left = x - (if b.joins_top { 0.0 } else { m.top }) - (if b.open_bottom { 0.0 } else { m.bottom })
+        h = .Some(big(left, c.edges.h))
+    }
+    known_clamped(Known { w: .Some(w ?? room), h }, c.lo, c.hi)
+}
+
+/// Lays out the children below each other. With `place` they get their frames, and the absolute
+/// ones among them the place where they would be.
+priv fn block_stack(items: Vec<Item>, mut v: Solver, at: u64, b: BlockBox, place: bool) -> Stack needs { Measure } {
+    let inner_w = b.inner.w ?? 0.0
+    let k = Stack {}
+    // The end of the last child with a height, and the margins since.
+    let y = b.around.top
+    let open = Margins {}
+    let first = true
+    let rest_y = y
+    let i = v.nodes[at].first
+    while i != NONE {
+        let s = items[i].style
+        if s.position == .Absolute {
+            if place { block_rest(mut v, i, s, b, rest_y) }
+            i = v.nodes[i].next
+            continue
+        }
+        let c = block_item(s, b.given)
+        let m = sides(s.margin, b.inner.w)
+        let room = big(inner_w - m.left - m.right, 0.0)
+        let known = block_known(items, mut v, i, b, c, m, room)
+        let out = run(items, mut v, i, Input { place, styled: true, flows: c.flows, known, parent: b.inner, room: Room { w: .Definite(room), h: .MaxContent } })
+        let top = margins_with(out.top, m.top)
+        let bottom = margins_with(out.bottom, m.bottom)
+
+        // Until something has a height, margins are outside of a box that joins them.
+        let gap: f64 = 0.0
+        if !first || !b.joins_top { gap = margins_sum(if c.flows { margins_both(open, top) } else { margins_with(open, m.top) }) }
+        let start = y + gap
+        if k.base.is_none() { k.base = plus(first_baseline(out.base, out.size.h, s.overflow_y), start) }
+        if place {
+            let by = if s.anchor { shift(s, b.inner, b.rtl) } else { Point {} }
+            set(items, mut v, i, block_x(s, b, m, out.size.w, room) + by.x, start + by.y, out, b.inner.w)
+        }
+
+        if first {
+            k.top = margins_both(k.top, top)
+            if out.through { k.top = margins_both(k.top, bottom) } else { first = false }
+        }
+        if out.through {
+            open = margins_both(margins_both(open, top), bottom)
+            rest_y = y + out.size.h + gap
+        } else {
+            k.through = false
+            y = start + out.size.h
+            open = bottom
+            rest_y = y + margins_sum(open)
+        }
+        i = v.nodes[i].next
+    }
+    k.bottom = open
+    let outside = b.joins_bottom || (first && b.joins_top)
+    k.height = big(y + b.around.bottom + (if outside { 0.0 } else { margins_sum(open) }), 0.0)
+    k
+}
+
+/// Where a child of width `w` starts: automatic margins take the free space first, then
+/// `justify_self` says where it goes.
+priv fn block_x(s: Style, b: BlockBox, m: Sides, w: f64, room: f64) -> f64 {
+    let left = b.around.left + m.left
+    let right = b.width - b.around.right - w - m.right
+    let auto_l = is_auto(s.margin.left)
+    let auto_r = is_auto(s.margin.right)
+    if auto_l || auto_r {
+        let share = big(room - w, 0.0) / (if auto_l && auto_r { 2.0 } else { 1.0 })
+        if b.rtl { return if auto_r { right - share } else { right } }
+        return if auto_l { left + share } else { left }
+    }
+    let align = s.justify_self ?? b.justify
+    if align == .Stretch { return if b.rtl { right } else { left } }
+    let free = (b.inner.w ?? 0.0) - w - m.left - m.right
+    match align {
+        .Center => left + free / 2.0
+        .End => if b.rtl { left } else { left + free }
+        _ => if b.rtl { left + free } else { left }
+    }
+}
+
+/// Notes where absolute child `i` would be: on a line at `y`, across the content box.
+priv fn block_rest(mut v: Solver, i: u64, s: Style, b: BlockBox, y: f64) {
+    let across: Edge = match s.justify_self ?? b.justify {
+        .Center => .Center
+        .End => if b.rtl { .Start } else { .End }
+        _ => if b.rtl { .End } else { .Start }
+    }
+    let down: Edge = match s.align_self ?? Align.Stretch { .Center => .Center, .End => .End, _ => .Start }
+    let still = v.nodes[i].still
+    v.stills[still].x = Rest { from: b.around.left, to: b.width - b.around.right, edge: across }
+    v.stills[still].y = Rest { from: y, to: y, edge: down }
+}
+
+/// Moves all children `down`, and returns how far they reach. `from` is the inner corner of the
+/// box's border.
+priv fn block_reach(items: Vec<Item>, mut v: Solver, at: u64, b: BlockBox, f: Frame, from: Point, down: f64) -> Sides {
+    let reach = Sides {}
+    let i = v.nodes[at].first
+    while i != NONE {
+        let s = items[i].style
+        if s.position == .Absolute {
+            let still = v.nodes[i].still
+            v.stills[still].y.from += down
+            v.stills[still].y.to += down
+        } else {
+            v.placed[i].frame.y += down
+            let p = v.placed[i].frame
+            let m = sides(s.margin, b.inner.w)
+            // Margins do not add to what can be scrolled to, but negative ones take from it.
+            let less = Sides { top: small(m.top, 0.0), right: small(m.right, 0.0), bottom: small(m.bottom, 0.0), left: small(m.left, 0.0) }
+            reach = reach_union(reach, reach_of(f, s, p.x - from.x, p.y - from.y, Size { w: p.w, h: p.h }, v.finals[i].out.reach, v.placed[i].border, less))
+        }
+        i = v.nodes[i].next
+    }
+    reach
+}

@@ -1,0 +1,174 @@
+// Ported from nsh crates/nsh-base/src/editor/commands.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// An editing command first plans its edits, all as ranges of the text as it
+// is, and where its selections go; then they are applied as one undo step.
+// A selection's end is either inside the text an edit puts in, or an old
+// offset carried through the edits, so it lands right however many come
+// before it.
+namespace editing
+
+/// Where one end of a selection goes.
+@derive(Copy)
+priv enum Place {
+    /// An offset of the text before the edits, carried through them.
+    Old { at: u64, bias: Bias },
+    /// `at` bytes into the text of edit `edit` of the plan.
+    New { edit: u64, at: u64 },
+}
+
+@derive(Copy)
+priv struct Ends {
+    anchor: Place,
+    head: Place,
+}
+
+/// The edits of one command, in any order, and its selections after them.
+priv struct Plan {
+    edits: Vec<Replacement> = [],
+    ends: Vec<Ends> = [],
+    primary: u64,
+}
+
+/// Adds an edit; gives its index, for `Place.New`.
+priv fn add_edit(mut p: Plan, range: Span, move text: str) -> u64 {
+    p.edits.push(Replacement { range, text: move text })
+    p.edits.len() - 1
+}
+
+priv fn add_selection(mut p: Plan, anchor: Place, head: Place) { p.ends.push(Ends { anchor, head }) }
+
+priv fn add_caret(mut p: Plan, at: Place) { add_selection(mut p, at, at) }
+
+/// Replaces `range`, a caret after the new text.
+priv fn add_text(mut p: Plan, range: Span, move text: str) {
+    let len = text.len()
+    let edit = add_edit(mut p, range, move text)
+    add_caret(mut p, .New { edit, at: len })
+}
+
+/// `s` carried through the edits: a caret goes after what is put in at it, a
+/// selection grows over what is put in at its ends.
+priv fn add_followed(mut p: Plan, s: Selection) {
+    if s.is_empty() {
+        add_caret(mut p, .Old { at: s.head, bias: .Right })
+        return
+    }
+    let range = s.range()
+    let start = Place.Old { at: range.start, bias: .Left }
+    let end = Place.Old { at: range.end, bias: .Right }
+    if s.is_reversed() { add_selection(mut p, end, start) } else { add_selection(mut p, start, end) }
+}
+
+/// Selects `len` bytes of edit `edit`'s text from `at` on, in the direction
+/// of `s`.
+priv fn add_selection_inside(mut p: Plan, edit: u64, at: u64, len: u64, s: Selection) {
+    let start = Place.New { edit, at }
+    let end = Place.New { edit, at: at + len }
+    if s.is_reversed() { add_selection(mut p, end, start) } else { add_selection(mut p, start, end) }
+}
+
+/// Which edit a planned one became part of, and how much of its text is
+/// before the planned one's.
+@derive(Copy)
+priv struct Part {
+    edit: u64 = 0,
+    before: u64 = 0,
+}
+
+/// A plan's edits, sorted and apart from each other.
+priv struct Settled {
+    edits: Vec<Replacement> = [],
+    parts: Vec<Part> = [],
+    /// Where each edit's text starts in the new text.
+    starts: Vec<u64> = [],
+    /// The new text's length.
+    len: u64 = 0,
+}
+
+/// Sorts the edits of a text of `len` bytes. Equal ones (two carets on a
+/// line asking for the same) count once; those that overlap become one, with
+/// both texts.
+priv fn settled(p: Plan, len: u64) -> Settled {
+    let order: Vec<u64> = [i for i in 0..p.edits.len()]
+    order.sort_by { a, b =>
+        let x = p.edits[a].range
+        let y = p.edits[b].range
+        if x.start != y.start { x.start.cmp(y.start) } else { x.end.cmp(y.end) }
+    }
+    let s = Settled { parts: Vec.filled<Part>(p.edits.len(), Part {}) }
+    for i in order {
+        let range = p.edits[i].range
+        let count = s.edits.len()
+        if count > 0 {
+            let last = s.edits[count - 1].range
+            if last == range && s.edits[count - 1].text == p.edits[i].text {
+                s.parts[i] = Part { edit: count - 1 }
+                continue
+            }
+            if range.start < last.end || last.is_empty() && range.start == last.start {
+                s.parts[i] = Part { edit: count - 1, before: s.edits[count - 1].text.len() }
+                s.edits[count - 1].text.push(p.edits[i].text)
+                s.edits[count - 1].range.end = std.num.max(last.end, range.end)
+                continue
+            }
+        }
+        s.parts[i] = Part { edit: count }
+        s.edits.push(p.edits[i].clone())
+    }
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    for e in s.edits {
+        s.starts.push(e.range.start + grown - shrunk)
+        grown += e.text.len()
+        shrunk += e.range.len()
+    }
+    s.len = len + grown - shrunk
+    s
+}
+
+/// Where `place` is in the new text.
+priv fn Settled.offset(s: Settled, place: Place) -> u64 {
+    let offset = match place {
+        .New { edit, at } => s.starts[s.parts[edit].edit] + s.parts[edit].before + at,
+        .Old { at, bias } => {
+            // Only the last edit that starts before the offset can cover it;
+            // at the offset itself, an insertion counts with a bias to the right.
+            let past = s.edits.view_of().partition_point { e =>
+                e.range.start < at || e.range.start == at && e.range.is_empty() && bias == .Right
+            }
+            if past == 0 {
+                at
+            } else {
+                let start = s.starts[past - 1]
+                let range = s.edits[past - 1].range
+                if at < range.end && bias == .Left {
+                    start
+                } else {
+                    start + s.edits[past - 1].text.len() + if at > range.end { at - range.end } else { 0 }
+                }
+            }
+        },
+    }
+    std.num.min(offset, s.len)
+}
+
+/// Applies `p` to `e` as one undo step and places the selections.
+priv fn commit_plan(mut e: Editor, move p: Plan, kind: EditKind) -> Outcome {
+    let s = settled(p, e.buffer.text.len())
+    let list: Vec<Selection> = []
+    for ends in p.ends {
+        list.push(Selection { anchor: s.offset(ends.anchor), head: s.offset(ends.head) })
+    }
+    let after = Selections.new(move list, p.primary)
+    let edits: Vec<Replacement> = []
+    for one in s.edits {
+        if !one.range.is_empty() || !one.text.is_empty() {
+            edits.push(one.clone())
+        }
+    }
+    if edits.is_empty() || e.options.read_only {
+        return place_selections(mut e, move after)
+    }
+    let changes = e.buffer.edit(move edits, e.selections, after, kind)
+    let moved = place_selections(mut e, move after)
+    if changes.is_empty() { moved } else { .Edited(move changes) }
+}

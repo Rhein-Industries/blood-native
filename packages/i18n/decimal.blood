@@ -1,0 +1,188 @@
+// Ported from nsh crates/nsh-js/src/web/format/number.rs (Apache-2.0, Copyright 2026 Longbridge),
+// changed.
+namespace i18n
+
+/// A number to format. A decimal keeps every digit, so large and exact numbers come out as they are.
+@derive(Eq, Show) pub enum Number {
+    NotANumber
+    Infinite { negative: bool }
+    Finite { value: Decimal }
+}
+
+/// A finite number, `0.digits × 10^point`: `[1, 2, 5]` and 1 are 1.25. There are no zeros at the
+/// ends of the digits, and zero has none.
+@derive(Eq, Show) pub struct Decimal {
+    pub negative: bool = false
+    pub digits: Vec<u8> = []
+    pub point: i64 = 0
+}
+
+/// How the digits of a number are cut, always half away from zero.
+@derive(Copy, Eq, Show) pub enum Rounding {
+    /// Digits after the point: at least `min`, at most `max`.
+    Fraction { min: u64, max: u64 }
+    /// Digits from the first that is not zero.
+    Significant { min: u64, max: u64 }
+    /// Whichever of the two is more precise, or with `more: false` less.
+    Both { min_fraction: u64, max_fraction: u64, min_significant: u64, max_significant: u64, more: bool }
+}
+
+/// The most digits a rounding asks for, and the longest number that is read.
+priv const MAX_DIGITS: u64 = 100
+priv const MAX_POWER: i64 = 5000
+
+/// A float by its shortest digits, so 1.005 is exactly that and rounds to 1.01.
+pub fn Number.of_f64(x: f64) -> Number {
+    if x.is_nan() { return .NotANumber }
+    if !x.is_finite() { return .Infinite(x < 0.0) }
+    let text = ""
+    std.text.push_f64_shortest(mut text, x)
+    Number.parse(text) ?? .NotANumber
+}
+
+pub fn Number.of_int(n: i64) -> Number { Number.parse("$n") ?? .NotANumber }
+
+/// A number as it is written: `-1234.5`, `1e21`, `Infinity`; nothing at all is 0. `.None` for other
+/// text, and for a power of ten beyond 5000.
+pub fn Number.parse(text: str) -> Option<Number> {
+    let rest = trimmed(text)
+    if rest.is_empty() { return .Some(.Finite(Decimal {})) }
+    let negative = rest.starts_with("-")
+    if negative || rest.starts_with("+") { rest = rest[1..].clone() }
+    if rest == "Infinity" { return .Some(.Infinite(negative)) }
+    if rest == "NaN" { return .Some(.NotANumber) }
+    let mantissa = before(before(rest, "e"), "E")
+    let power: i64 = 0
+    if mantissa.len() < rest.len() {
+        power = (try std.text.parse_i64(rest[mantissa.len() + 1..])).ok() ?? return .None
+        if power > MAX_POWER || power < -MAX_POWER { return .None }
+    }
+    let whole = before(mantissa, ".")
+    let part = if whole.len() < mantissa.len() { mantissa[whole.len() + 1..].clone() } else { "" }
+    let digits = "$whole$part"
+    if !is_digits(digits) { return .None }
+    let out = Decimal { negative, digits: std.bytes.of_str(digits), point: whole.len().to_i64() + power }
+    normalize(mut out)
+    .Some(.Finite(move out))
+}
+
+/// `text` without the white space around it, Unicode's too.
+priv fn trimmed(text: str) -> str { split_spaces(text, false).1 }
+
+/// The white space before a text, the text, and the white space after it. With `marks`, direction
+/// marks count as white space.
+priv fn split_spaces(text: str, marks: bool) -> (str, str, str) {
+    let codes = scalars(text)
+    let start: u64 = 0
+    let end = codes.len()
+    while start < end && is_blank(codes[start], marks) { start += 1 }
+    while end > start && is_blank(codes[end - 1], marks) { end -= 1 }
+    let parts = ("", "", "")
+    for i in 0..codes.len() {
+        if i < start { parts.0.push_scalar(codes[i]) } else if i < end { parts.1.push_scalar(codes[i]) } else { parts.2.push_scalar(codes[i]) }
+    }
+    parts
+}
+
+priv fn is_blank(c: u32, marks: bool) -> bool {
+    c == ' ' || c >= 9 && c <= 13 || c == 0x85 || c == 0xa0 || c == 0x1680 || c >= 0x2000 && c <= 0x200a || c == 0x2028 ||
+        c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff || marks && (c == 0x200e || c == 0x200f || c == 0x61c)
+}
+
+priv fn normalize(mut d: Decimal) {
+    let lead: u64 = 0
+    while lead < d.digits.len() && d.digits[lead] == '0' { lead += 1 }
+    let end = d.digits.len()
+    while end > lead && d.digits[end - 1] == '0' { end -= 1 }
+    d.digits = d.digits[lead..end].to_vec()
+    d.point = if d.digits.is_empty() { 0 } else { d.point - lead.to_i64() }
+}
+
+pub fn Decimal.is_zero(d: Decimal) -> bool { d.digits.is_empty() }
+
+/// The power of ten of the first digit: 3 for 1234.
+priv fn magnitude(d: Decimal) -> i64 { d.point - 1 }
+
+/// The number times a power of ten.
+priv fn shifted(d: Decimal, power: i64) -> Decimal {
+    Decimal { negative: d.negative, digits: d.digits.clone(), point: if d.is_zero() { 0 } else { d.point + power } }
+}
+
+/// The number with its first `keep` digits, rounded half away from zero.
+priv fn Decimal.kept(d: Decimal, keep: i64) -> Decimal {
+    let out = d.clone()
+    if keep < 0 { return Decimal { negative: d.negative } }
+    let n = keep.to_u64()
+    if n >= out.digits.len() { return out }
+    let up = out.digits[n] >= '5'
+    out.digits.truncate(n)
+    if up {
+        let i = n
+        while i > 0 && out.digits[i - 1] == '9' {
+            out.digits[i - 1] = '0'
+            i -= 1
+        }
+        if i == 0 {
+            // All nines, now zeros: the next power of ten.
+            out.digits = ['1']
+            out.point += 1
+        } else {
+            out.digits[i - 1] += 1
+        }
+    }
+    normalize(mut out)
+    out
+}
+
+/// A rounded number, the fraction digits it shows at least, and the power of ten it is cut at.
+priv struct Rounded { number: Decimal, min_fraction: u64, cut: i64 }
+
+priv fn rounded(d: Decimal, rounding: Rounding) -> Rounded {
+    match rounding {
+        .Fraction { min, max } => d.by_fraction(min, max)
+        .Significant { min, max } => d.by_significance(min, max)
+        .Both { min_fraction, max_fraction, min_significant, max_significant, more } => {
+            let fraction = d.by_fraction(min_fraction, max_fraction)
+            let significant = d.by_significance(min_significant, max_significant)
+            if (significant.cut <= fraction.cut) == more { significant } else { fraction }
+        }
+    }
+}
+
+priv fn Decimal.by_fraction(d: Decimal, min: u64, max: u64) -> Rounded {
+    let low = std.num.min<u64>(min, MAX_DIGITS)
+    let high = std.num.max<u64>(low, std.num.min<u64>(max, MAX_DIGITS)).to_i64()
+    Rounded { number: d.kept(d.point + high), min_fraction: low, cut: -high }
+}
+
+priv fn Decimal.by_significance(d: Decimal, min: u64, max: u64) -> Rounded {
+    let low = std.num.min<u64>(std.num.max<u64>(min, 1), MAX_DIGITS)
+    let high = std.num.max<u64>(low, std.num.min<u64>(max, MAX_DIGITS)).to_i64()
+    let number = d.kept(high)
+    // Zero counts as one digit before the point. Rounding can add a digit, which counts.
+    let point = if number.is_zero() { 1 } else { number.point }
+    Rounded { number, min_fraction: std.num.max<i64>(low.to_i64() - point, 0).to_u64(), cut: point - high }
+}
+
+/// The digits before and after the point, with zeros for at least as many as asked for.
+priv fn split_digits(d: Decimal, min_integer: u64, min_fraction: u64) -> (str, str) {
+    let whole = ""
+    let part = ""
+    for i in d.point..0i64 { part.push("0") }
+    for i in 0..d.digits.len() {
+        let digit = d.digits[i] & 127
+        if i.to_i64() < d.point { whole.push_byte(digit) } else { part.push_byte(digit) }
+    }
+    for i in d.digits.len().to_i64()..d.point { whole.push("0") }
+    while part.len() < min_fraction { part.push("0") }
+    let short = std.num.max<u64>(min_integer, 1)
+    if whole.len() < short { whole = "${"0".repeat(short - whole.len())}$whole" }
+    (whole, part)
+}
+
+/// The number as the plural rules read it, when it is written with these fraction digits.
+priv fn operands_of(d: Decimal, min_fraction: u64, strip: bool) -> Operands {
+    let (whole, part) = split_digits(d, 1, min_fraction)
+    if strip && trim_zeros(part).is_empty() { return Operands.parse(whole) ?? Operands {} }
+    Operands.parse(if part.is_empty() { whole } else { "$whole.$part" }) ?? Operands {}
+}

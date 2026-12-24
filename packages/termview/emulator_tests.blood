@@ -1,0 +1,385 @@
+// Ported from nsh crates/nsh-base/src/term/vt.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// nsh parses escape sequences itself; here the package `vt` does. These are nsh's tests of what a
+// screen shows after some output. Two things differ: a new width wraps lines anew, where
+// nsh cuts them off, and cells a program wrote blank stay in a line's text, so the tests compare
+// rows without the blanks at their ends.
+namespace termview
+
+/// A view of `cols` by `rows` cells, each 10 by 20 points.
+priv fn view_with(cols: u64, rows: u64, scrollback: u64) -> View {
+    let v = View.new(Options { theme: Theme.light(), scrollback })
+    fit_to(mut v, cols, rows)
+    v
+}
+
+priv fn view_of(cols: u64, rows: u64) -> View { view_with(cols, rows, 100) }
+
+/// Gives the view a size and lets it settle.
+priv fn fit_to(mut v: View, cols: u64, rows: u64) {
+    let _ = v.fit(layout.Rect { w: cols.to_f64() * 10.0, h: rows.to_f64() * 20.0 }, layout.Size { w: 10.0, h: 20.0 }, 0.0)
+    let _ = v.tick(1000.0)
+}
+
+/// The rows of the screen after some more output.
+priv fn after(mut v: View, output: str) -> Vec<str> {
+    let _ = v.write_str(output, 0.0)
+    screen_rows(v)
+}
+
+priv fn screen_rows(v: View) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in v.line_count() - v.size().rows..v.line_count() { out.push(row_text(v, i)) }
+    out
+}
+
+priv fn row_text(v: View, index: u64) -> str { v.line(index).text().trim_end().clone() }
+
+priv fn history(v: View) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.line_count() - v.size().rows { out.push(row_text(v, i)) }
+    out
+}
+
+/// "col,row" of a cursor that shows.
+priv fn cursor_text(v: View) -> str { if v.cursor() is .Some(c) { "${c.col},${c.row}" } else { "hidden" } }
+
+test "output prints, wraps and scrolls into the scrollback" {
+    let v = view_of(4, 2)
+    assert after(mut v, "abcdef\r\nxy") == ["ef", "xy"]
+    assert history(v) == ["abcd"]
+    assert v.line(0).wrapped && !v.line(1).wrapped
+    assert cursor_text(v) == "2,1"
+}
+
+test "the scrollback holds as many lines as asked for" {
+    let v = view_with(4, 2, 1)
+    assert after(mut v, "中\r\nB\r\nC") == ["B", "C"]
+    assert history(v) == ["中"]
+    assert after(mut v, "\r\n") == ["C", ""]
+    assert history(v) == ["B"]
+    fit_to(mut v, 6, 2)
+    assert after(mut v, "D\r\n123456") == ["D", "123456"]
+    assert history(v) == ["C"]
+
+    let none = view_with(6, 2, 0)
+    assert after(mut none, "a\r\nb\r\nc\r\nd") == ["c", "d"]
+    assert none.line_count() == 2
+}
+
+test "the oldest lines go first in long output" {
+    let v = view_with(20, 5, 300)
+    for i in 0..2000 { let _ = v.write_str("line $i\r\n", 0.0) }
+    assert v.line_count() == 305
+    assert row_text(v, 0) == "line 1696"
+    assert row_text(v, 303) == "line 1999"
+}
+
+test "a larger scrollback set later is used" {
+    let v = view_with(200, 5, 10)
+    for i in 0..50 { let _ = v.write_str("a $i\r\n", 0.0) }
+    assert v.line_count() == 15
+    let _ = v.update(Options { theme: Theme.light(), scrollback: 9000 })
+    for i in 0..9500 { let _ = v.write_str("b $i\r\n", 0.0) }
+    assert v.line_count() == 9005
+    assert row_text(v, 0) == "b 496"
+    assert row_text(v, 9003) == "b 9499"
+    let _ = v.update(Options { theme: Theme.light(), scrollback: 3 })
+    assert v.line_count() == 8
+    assert row_text(v, 0) == "b 9493"
+}
+
+test "scrolling a region keeps its neighbors and the erase background" {
+    let v = view_of(4, 5)
+    let _ = v.write_str("A\r\nB\r\nC\r\nD\r\nE", 0.0)
+    let _ = v.write_str("\x1b[2;4r\x1b[44;1m\x1b[2S", 0.0)
+    assert screen_rows(v) == ["A", "D", "", "", "E"]
+    // Four blue blanks, and not bold.
+    let blank = v.line(2)
+    assert blank.text() == "    " && blank.runs.len() == 1
+    assert blank.runs[0].style == (CellStyle { bg: .Some(.Indexed(4)) })
+    assert after(mut v, "\x1b[0m\x1b[99T") == ["A", "", "", "", "E"]
+    assert v.line_count() == 5
+}
+
+test "a line has its colors and styles" {
+    let v = view_of(10, 1)
+    let _ = v.write_str("\x1b[1;31mA\x1b[38;5;200mB\x1b[38;2;1;2;3mC\x1b[0mD", 0.0)
+    let runs = v.line(0).runs
+    assert runs.len() == 4
+    assert runs[0].style == (CellStyle { fg: .Some(.Indexed(1)), bold: true })
+    assert runs[1].style.fg == .Some(.Indexed(200))
+    assert runs[2].style.fg == .Some(.Rgb { r: 1, g: 2, b: 3 })
+    assert runs[3].style == (CellStyle {})
+    assert runs[3].text == "D"
+}
+
+test "each style of text is told apart" {
+    let v = view_of(12, 1)
+    let _ = v.write_str("\x1b[2ma\x1b[0;3mb\x1b[0;4mc\x1b[0;4:3md\x1b[0;7me\x1b[0;8mf\x1b[0;9mg\x1b[0;53mh\x1b[0;4;58;5;9mi\x1b[0;21mj\x1b[0;5mk", 0.0)
+    let s: Vec<CellStyle> = []
+    for r in v.line(0).runs { s.push(r.style) }
+    assert s == [
+        CellStyle { dim: true }
+        CellStyle { italic: true }
+        CellStyle { underline: .Single }
+        CellStyle { underline: .Curly }
+        CellStyle { inverse: true }
+        CellStyle { hidden: true }
+        CellStyle { strikethrough: true }
+        CellStyle { overline: true }
+        CellStyle { underline: .Single, underline_color: .Some(.Indexed(9)) }
+        CellStyle { underline: .Double }
+        CellStyle { blink: true }
+    ]
+}
+
+test "extended colors take only their own arguments" {
+    let v = view_of(10, 1)
+    // The color after 38 is taken whole, and bold after it is bold.
+    let _ = v.write_str("\x1b[38;5;31;1mA\x1b[0;38;2;255;0;0;4mB\x1b[0;38:2:0:255:0:0::mC", 0.0)
+    let runs = v.line(0).runs
+    assert runs[0].style == (CellStyle { fg: .Some(.Indexed(31)), bold: true })
+    assert runs[1].style == (CellStyle { fg: .Some(.Rgb { r: 255, g: 0, b: 0 }), underline: .Single })
+    assert runs[2].style.fg == .Some(.Rgb { r: 255, g: 0, b: 0 })
+}
+
+test "the cursor moves and erases" {
+    let v = view_of(5, 2)
+    assert after(mut v, "hello\r\nworld\x1b[1;3H\x1b[K\x1b[2;2H\x1b[1P") == ["he", "wrld"]
+}
+
+test "the alternate screen leaves the primary as it was" {
+    let v = view_of(5, 2)
+    assert after(mut v, "shell\x1b[?1049h\x1b[2J\x1b[Hvim") == ["vim", ""]
+    assert after(mut v, "\x1b[?1049l")[0] == "shell"
+}
+
+// nsh forgets a scroll region when the screen changes. Here it stays, as in xterm, and full-screen
+// programs reset it themselves.
+test "leaving the alternate screen brings the scrollback back" {
+    let v = view_of(6, 4)
+    let _ = v.write_str("row0\r\nrow1\r\nrow2", 0.0)
+    let _ = v.write_str("\x1b[?1049h\x1b[2;3r\x1b[r\x1b[?1049l", 0.0)
+    let _ = v.write_str("\r\nrow3\r\nrow4\r\nrow5", 0.0)
+    assert screen_rows(v) == ["row2", "row3", "row4", "row5"]
+    assert history(v) == ["row0", "row1"]
+}
+
+test "a shorter terminal keeps the primary screen's rows under the alternate one" {
+    let v = view_of(6, 10)
+    let _ = v.write_str("row0\r\nrow1\r\nrow2\r\nrow3\r\nrow4\r\nrow5\r\nrow6\r\nrow7\r\nrow8\r\nrow9", 0.0)
+    assert cursor_text(v) == "4,9"
+    let _ = v.write_str("\x1b[?1049h\x1b[H", 0.0)
+    let _ = v.write_str("alt0\r\nalt1\r\nalt2\r\nalt3\r\nalt4\r\nalt5\r\nalt6\r\nalt7\r\nalt8\r\nalt9", 0.0)
+    fit_to(mut v, 6, 4)
+    // The alternate screen's rows are lost, the primary's go into the scrollback.
+    assert screen_rows(v) == ["alt6", "alt7", "alt8", "alt9"]
+    assert history(v) == ["row0", "row1", "row2", "row3", "row4", "row5"]
+    assert after(mut v, "\x1b[?1049l") == ["row6", "row7", "row8", "row9"]
+    assert v.line_count() == 10
+    assert cursor_text(v) == "4,3"
+    assert after(mut v, "!") == ["row6", "row7", "row8", "row9!"]
+}
+
+test "the older way to the alternate screen keeps the rows too, and the cursor goes along" {
+    let v = view_of(6, 5)
+    let _ = v.write_str("r0\r\nr1\r\nr2\r\nr3\r\nr4\x1b[?1047h\x1b[1;2H", 0.0)
+    fit_to(mut v, 6, 2)
+    assert after(mut v, "\x1b[?1047l") == ["r3", "r4"]
+    assert history(v) == ["r0", "r1", "r2"]
+    assert cursor_text(v) == "1,0"
+}
+
+test "a shorter terminal drops blank rows before any other" {
+    let v = view_of(6, 8)
+    let _ = v.write_str("row0\r\nrow1\r\nrow2\x1b[?1049h", 0.0)
+    fit_to(mut v, 6, 5)
+    assert v.line_count() == 5
+    fit_to(mut v, 6, 2)
+    assert after(mut v, "\x1b[?1049l") == ["row1", "row2"]
+    assert history(v) == ["row0"]
+    assert cursor_text(v) == "4,1"
+}
+
+test "shrinking respects the scrollback's limit" {
+    let v = view_with(6, 4, 1)
+    let _ = v.write_str("a\r\nb\r\nc\r\nd\x1b[?1049h", 0.0)
+    fit_to(mut v, 6, 2)
+    assert after(mut v, "\x1b[?1049l") == ["c", "d"]
+    assert history(v) == ["b"]
+
+    let none = view_with(6, 4, 0)
+    let _ = none.write_str("a\r\nb\r\nc\r\nd\x1b[?1049h", 0.0)
+    fit_to(mut none, 6, 2)
+    assert after(mut none, "\x1b[?1049l") == ["c", "d"]
+    assert none.line_count() == 2
+    assert cursor_text(none) == "1,1"
+}
+
+test "inserting and deleting lines ends a pending wrap" {
+    let a = view_of(4, 3)
+    assert after(mut a, "abcd\x1b[LX") == ["X", "abcd", ""]
+    assert cursor_text(a) == "1,0"
+    let b = view_of(4, 3)
+    assert after(mut b, "abcd\x1b[MX") == ["X", "", ""]
+    assert cursor_text(b) == "1,0"
+}
+
+test "going up a line ends a pending wrap" {
+    let a = view_of(4, 3)
+    assert after(mut a, "\r\nabcd\x1bMX") == ["   X", "abcd", ""]
+    assert cursor_text(a) == "3,0"
+    let b = view_of(4, 3)
+    assert after(mut b, "abcd\x1bMX") == ["   X", "abcd", ""]
+    assert cursor_text(b) == "3,0"
+}
+
+test "a tab ends a pending wrap" {
+    let v = view_of(4, 2)
+    assert after(mut v, "abcd\tX") == ["abcX", ""]
+    assert cursor_text(v) == "3,0"
+}
+
+// nsh knows none of these. vt answers two: `CSI > c`, which terminal it is, and `CSI ? u`, which
+// keyboard modes are on.
+test "sequences with unknown markers change nothing" {
+    let v = view_of(8, 5)
+    let _ = v.write_str("first\r\nsecond\r\nthird\r\nfourth\r\nlast\x1b[2;4r\x1b[3;2H\x1b[1;31m", 0.0)
+    let rows = screen_rows(v)
+    let actions = "@ABCDEFGHJKLMPSTX`acdefmrsu"
+    for marks in [">|", "<|", "=|", "?|", "|$$", "| ", "|!", "?| "] {
+        let parts = marks.split("|")
+        let answered: Vec<str> = []
+        for i in 0..actions.len() {
+            let action = actions[i..i + 1].clone()
+            if !v.write_str("\x1b[${parts[0]}${parts[1]}$action", 0.0).is_empty() { answered.push(action) }
+            assert cursor_text(v) == "1,2" && screen_rows(v) == rows
+        }
+        assert answered == (match marks { ">|" => ["c"], "?|" => ["u"], _ => [] })
+    }
+    // The style and the scroll region are still those from before.
+    assert after(mut v, "x\x1b[4;1H\n") == ["first", "txird", "fourth", "", "last"]
+    assert v.line(1).runs[1].style == (CellStyle { fg: .Some(.Indexed(1)), bold: true })
+}
+
+test "a new style keeps a pending wrap" {
+    let v = view_of(4, 2)
+    assert after(mut v, "abcd\x1b[31mX") == ["abcd", "X"]
+    assert cursor_text(v) == "1,1"
+}
+
+test "wide characters take two cells" {
+    let v = view_of(4, 1)
+    assert after(mut v, "中文") == ["中文"]
+    assert cursor_text(v) == "3,0"
+    let l = v.line(0)
+    assert l.cols() == 4
+    assert l.runs[0].glyphs == [Glyph { end: 3, cols: 2 }, Glyph { end: 6, cols: 2 }]
+}
+
+test "queries are answered, and titles and the bell reported" {
+    let v = view_of(5, 2)
+    assert v.write_str("\x1b]0;hi\x07ab\x1b[6n\x07", 0.0) == [
+        .Title("hi"), .Data(std.bytes.of_str("\x1b[1;3R")), .Bell,
+    ]
+    assert v.title() == "hi"
+}
+
+test "the program's modes show" {
+    let v = view_of(5, 2)
+    let _ = v.write_str("\x1b[?1h\x1b[?2004h\x1b[?25l", 0.0)
+    assert v.modes().app_cursor && v.modes().bracketed_paste
+    assert v.cursor() == .None
+    assert v.cursor_at() == (Spot { row: 0, col: 0 })
+}
+
+test "overwriting half of a wide character blanks the other half" {
+    let a = view_of(6, 1)
+    assert after(mut a, "中文\x1b[1Ga") == ["a 文"]
+    let b = view_of(6, 1)
+    assert after(mut b, "中文\x1b[2Gb") == [" b文"]
+    // One over the right half of one and the left half of the next.
+    let c = view_of(6, 1)
+    assert after(mut c, "中文\x1b[2G字") == [" 字"]
+    let d = view_of(6, 1)
+    assert after(mut d, "😀😀\x1b[2G🎉") == [" 🎉"]
+}
+
+test "erasing half of a wide character erases it whole" {
+    let a = view_of(6, 1)
+    assert after(mut a, "中文\x1b[2G\x1b[X") == ["  文"]
+    let b = view_of(6, 1)
+    assert after(mut b, "中文\x1b[3G\x1b[X") == ["中"]
+    let c = view_of(6, 1)
+    assert after(mut c, "😀x\x1b[2G\x1b[K") == [""]
+    let d = view_of(6, 1)
+    assert after(mut d, "a中b\x1b[2G\x1b[1K") == ["   b"]
+    let e = view_of(4, 2)
+    assert after(mut e, "中\x1b[2G\x1b[J") == ["", ""]
+}
+
+test "inserting and deleting cells moves a wide character whole or blanks it" {
+    let a = view_of(6, 1)
+    assert after(mut a, "中文\x1b[1G\x1b[@") == [" 中文"]
+    let b = view_of(6, 1)
+    assert after(mut b, "中文\x1b[2G\x1b[@") == ["   文"]
+    let c = view_of(5, 1)
+    assert after(mut c, "a中文\x1b[1G\x1b[@") == [" a中"]
+    let d = view_of(6, 1)
+    assert after(mut d, "中文\x1b[2G\x1b[P") == [" 文"]
+    let e = view_of(6, 1)
+    assert after(mut e, "中文\x1b[1G\x1b[2P") == ["文"]
+    let f = view_of(6, 1)
+    assert after(mut f, "ab😀\x1b[1G\x1b[P") == ["b😀"]
+}
+
+test "a wide character that does not fit wraps, and the line's text has no blank for it" {
+    let v = view_of(3, 2)
+    assert after(mut v, "ab中") == ["ab", "中"]
+    assert v.line(0).wrapped
+}
+
+test "a new width wraps lines anew" {
+    let v = view_of(6, 3)
+    let _ = v.write_str("abcdefgh\r\nxy", 0.0)
+    assert screen_rows(v) == ["abcdef", "gh", "xy"]
+    fit_to(mut v, 10, 3)
+    assert screen_rows(v) == ["abcdefgh", "xy", ""]
+    fit_to(mut v, 4, 3)
+    assert screen_rows(v) == ["abcd", "efgh", "xy"]
+    assert cursor_text(v) == "2,2"
+}
+
+test "output may stop inside a character or a sequence" {
+    let v = view_of(10, 1)
+    let bytes: [u8] = "中\x1b[31mx"
+    for i in 0..bytes.len() { let _ = v.write(bytes[i..i + 1], 0.0) }
+    let runs = v.line(0).runs
+    assert runs[0].text == "中" && runs[1].text == "x"
+    assert runs[1].style.fg == .Some(.Indexed(1))
+}
+
+test "a reset clears the screen, the scrollback and the modes" {
+    let v = view_of(4, 2)
+    let _ = v.write_str("a\r\nb\r\nc\x1b[?1h\x1b[31m", 0.0)
+    let _ = v.reset(0.0)
+    assert after(mut v, "x") == ["x", ""]
+    assert v.line_count() == 2
+    assert !v.modes().app_cursor
+    assert v.line(0).runs[0].style == (CellStyle {})
+}
+
+test "the text is every line without the blanks at their ends" {
+    let v = view_of(6, 2)
+    let _ = v.write_str("one\r\ntwo  \r\nthree", 0.0)
+    assert v.text() == "one\ntwo\nthree"
+    v.clear_scrollback()
+    assert v.text() == "two\nthree"
+}
+
+test "links a program made are in the line" {
+    let v = view_of(20, 1)
+    let _ = v.write_str("a \x1b]8;id=x;https://e.com/\x1b\\link\x1b]8;;\x1b\\ b", 0.0)
+    assert v.line(0).text() == "a link b"
+    assert v.line(0).links == [LinkSpan { start: 2, end: 6, uri: "https://e.com/", id: "x" }]
+}

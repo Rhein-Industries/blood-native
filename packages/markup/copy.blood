@@ -1,0 +1,518 @@
+// Ported from nsh crates/nsh-base/src/text_view/selection.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Copying a part of a document as text, Markdown or HTML. A selection is known by its range in the
+/// document's plain text ([[Document.copied_range]]), or, where a platform selects, by the text that
+/// it reports ([[Document.copied]]).
+///
+/// A platform's copy of a view is not the document's plain text: blocks are one line break apart and
+/// not two, list items have their markers, an inline formula is given as its source (`$x$`) or left
+/// out, formula blocks and images are left out. So the two are compared without white space, first as
+/// they are, then with the formulas as source, then without what a copy leaves out.
+namespace markup
+
+/// What a selection is copied as.
+@derive(Copy, Eq, Show)
+pub enum CopyFormat {
+    /// The text without markup.
+    Plain
+    /// Markdown; the source as it was written when all of it is selected.
+    Markdown
+    /// HTML; the source as it was written when all of it is selected.
+    Html
+}
+
+/// What a document was read from.
+@derive(Eq, Show)
+pub enum DocumentSource {
+    /// Nothing: the app built the document.
+    None
+    Markdown(str)
+    Html(str)
+}
+
+/// The part of the document that a platform reports as selected by its `text`, in `format`. `start`
+/// is where it starts, in bytes, in the copy of the whole view: it tells the same text in two places
+/// apart. Text that is not in the document, such as that of a view of the app's own, is given as it
+/// is.
+pub fn Document.copied(d: Document, source: DocumentSource, text: str, format: CopyFormat, start: Option<u64> = .None) -> str {
+    if text.is_empty() || format == .Plain { return owned(text) }
+    match d.find_copied(text, start) {
+        .Some(range) => d.copied_range(source, range, format)
+        .None => if format == .Markdown { escape_markdown(text) } else {
+            let out = "<p>"
+            push_html_text(mut out, text)
+            out.push("</p>")
+            out
+        }
+    }
+}
+
+/// The part of the document at `range` of its plain text, in `format`.
+pub fn Document.copied_range(d: Document, source: DocumentSource, range: TextRange, format: CopyFormat) -> str {
+    let plain = d.plain_text()
+    let end = snapped(plain, range.end)
+    let start = std.num.min<u64>(snapped(plain, range.start), end)
+    if format == .Plain { return cut(plain, start, end) }
+    let atoms = atom_marks(d)
+    let all = is_gap(plain, atoms, 0, start) && is_gap(plain, atoms, end, plain.len())
+    if all {
+        match source {
+            .Markdown(text) => if format == .Markdown { return owned(text) }
+            .Html(text) => if format == .Html { return owned(text) }
+            .None => {}
+        }
+        return if format == .Markdown { d.to_markdown() } else { d.to_html() }
+    }
+    let part = d.part(TextRange { start, end })
+    if format == .Markdown { part.to_markdown() } else { part.to_html() }
+}
+
+/// Where the text that a copy gives as `text` is in the document's plain text: of several places
+/// the one nearest to `start`, which is in bytes of the copy of the whole view. Formulas and images
+/// next to it are in the range when `text` goes on past their line. `None` when it is nowhere.
+pub fn Document.find_copied(d: Document, text: str, start: Option<u64> = .None) -> Option<TextRange> {
+    let plain = d.plain_text()
+    let atoms = atom_marks(d)
+    // The text as copied first: a paragraph may itself start with what reads as a marker.
+    if find_reported(plain, atoms, text, start) is .Some(range) { return .Some(range) }
+    let unmarked = without_list_markers(text)
+    if unmarked == text { .None } else { find_reported(plain, atoms, unmarked, start) }
+}
+
+priv fn find_reported(plain: str, atoms: Vec<Atom>, text: str, start: Option<u64>) -> Option<TextRange> {
+    for form in [CopyForm.Shown, .Sourced, .WithoutAtoms] {
+        if locate(copy_chars(plain, atoms, form), text, start) is .Some(range) { return .Some(widen(plain, atoms, text, range)) }
+    }
+    .None
+}
+
+/// `text` without the markers of list items at the start of its lines: a bullet, a number or the box
+/// of a task, then a tab or a space.
+fn without_list_markers(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let end = find_byte(text, at, '\n')
+        let line = text[at..end]
+        out.push(line[list_marker_len(line)..line.len()])
+        if end == text.len() { break }
+        out.push("\n")
+        at = end + 1
+    }
+    move out
+}
+
+priv fn list_marker_len(line: str) -> u64 {
+    let tab = find_byte(line, 0, '\t')
+    let gap = if tab < line.len() { tab } else { find_byte(line, 0, ' ') }
+    if gap == line.len() { return 0 }
+    let mark = line[0..text_end(line, gap)]
+    let is_marker = match mark {
+        "\u{2022}" | "\u{25e6}" | "\u{25aa}" | "\u{2610}" | "\u{2611}" => true
+        _ => is_item_number(mark)
+    }
+    if is_marker { gap + 1 } else { 0 }
+}
+
+/// Whether `text` is digits and a `.`.
+priv fn is_item_number(text: str) -> bool {
+    if text.len() < 2 || !text.ends_with(".") { return false }
+    for i in 0..text.len() - 1 { if !is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+/// What a byte of a document's plain text belongs to.
+@derive(Copy, Eq)
+enum Atom {
+    Text
+    /// An inline formula; the next one is the other, so that two side by side stay apart.
+    Formula
+    OtherFormula
+    /// A formula block or an image, which a copy leaves out.
+    Hidden
+}
+
+/// For each byte of the document's plain text what it belongs to.
+fn atom_marks(d: Document) -> Vec<Atom> {
+    let out: Vec<Atom> = []
+    let last: Atom = .OtherFormula
+    for block in d.blocks { mark_apart(mut out, mut last, block) }
+    for note in d.footnotes { for block in note.children { mark_apart(mut out, mut last, block) } }
+    move out
+}
+
+priv fn mark_apart(mut out: Vec<Atom>, mut last: Atom, block: Block) {
+    if !out.is_empty() { mark_bytes(mut out, 2, .Text) }
+    mark_block(mut out, mut last, block)
+}
+
+priv fn mark_bytes(mut out: Vec<Atom>, count: u64, atom: Atom) { for _ in 0..count { out.push(atom) } }
+
+priv fn mark_blocks(mut out: Vec<Atom>, mut last: Atom, blocks: Vec<Block>, separator: u64) {
+    for i in 0..blocks.len() {
+        if i > 0 { mark_bytes(mut out, separator, .Text) }
+        mark_block(mut out, mut last, blocks[i])
+    }
+}
+
+priv fn mark_block(mut out: Vec<Atom>, mut last: Atom, block: Block) {
+    match block {
+        .Paragraph { content, .. } | .Heading { content, .. } => mark_content(mut out, mut last, content)
+        .Quote { children, .. } => mark_blocks(mut out, mut last, children, 2)
+        .List { items, .. } => for i in 0..items.len() {
+            if i > 0 { mark_bytes(mut out, 1, .Text) }
+            mark_blocks(mut out, mut last, items[i].children, 1)
+        }
+        .Math { tex } => mark_bytes(mut out, tex.len(), .Hidden)
+        .Table { table } => {
+            if table.head.len() > 0 { mark_row(mut out, mut last, table.head) }
+            for i in 0..table.rows.len() {
+                if i > 0 || table.head.len() > 0 { mark_bytes(mut out, 1, .Text) }
+                mark_row(mut out, mut last, table.rows[i])
+            }
+        }
+        .Details { summary, children, .. } => {
+            mark_content(mut out, mut last, summary)
+            if children.len() > 0 {
+                mark_bytes(mut out, 2, .Text)
+                mark_blocks(mut out, mut last, children, 2)
+            }
+        }
+        .Custom { node } => mark_node(mut out, mut last, node)
+        .Code { .. } | .Rule => mark_bytes(mut out, text_length(block), .Text)
+    }
+}
+
+priv fn mark_row(mut out: Vec<Atom>, mut last: Atom, row: Vec<TableCell>) {
+    for i in 0..row.len() {
+        if i > 0 { mark_bytes(mut out, 1, .Text) }
+        mark_content(mut out, mut last, row[i].content)
+    }
+}
+
+priv fn mark_content(mut out: Vec<Atom>, mut last: Atom, content: Vec<Inline>) {
+    for inline in content {
+        match inline {
+            .Math { tex } => {
+                last = if last == .Formula { .OtherFormula } else { .Formula }
+                mark_bytes(mut out, tex.len(), last)
+            }
+            .Image { image } => mark_bytes(mut out, image.alt.len(), .Hidden)
+            .Custom { node } => mark_node(mut out, mut last, node)
+            .Strong { content: inner }
+            | .Emphasis { content: inner }
+            | .Strikethrough { content: inner }
+            | .Underline { content: inner }
+            | .Highlight { content: inner, .. }
+            | .SearchMatch { content: inner, .. }
+            | .TextStyle { content: inner, .. }
+            | .Superscript { content: inner }
+            | .Subscript { content: inner }
+            | .Small { content: inner }
+            | .Link { content: inner, .. } => mark_content(mut out, mut last, inner)
+            .Text { .. } | .Keyboard { .. } | .Code { .. } | .Break | .FootnoteReference { .. } => mark_bytes(mut out, inline_length(inline), .Text)
+        }
+    }
+}
+
+priv fn mark_node(mut out: Vec<Atom>, mut last: Atom, node: CustomNode) {
+    if node.content.len() > 0 {
+        mark_content(mut out, mut last, node.content)
+    } else if node.children.len() > 0 {
+        mark_blocks(mut out, mut last, node.children, 2)
+    } else {
+        mark_bytes(mut out, node.text.len(), .Text)
+    }
+}
+
+/// How a copy may give the formulas and images.
+@derive(Copy, Eq)
+enum CopyForm {
+    /// As their text in the document.
+    Shown
+    /// Inline formulas as their source, between two `$`.
+    Sourced
+    /// Not at all.
+    WithoutAtoms
+}
+
+/// A character that a copy may have, and where it is in the plain text. The `$` around a formula
+/// takes no room there: it is at the start or the end of its TeX.
+@derive(Copy, Eq, Show)
+struct CopyChar { start: u64, end: u64, c: u32 }
+
+/// The characters of `plain` as a copy gives them in `form`, without white space.
+fn copy_chars(plain: str, atoms: Vec<Atom>, form: CopyForm) -> Vec<CopyChar> {
+    let out: Vec<CopyChar> = Vec.with_capacity(plain.len())
+    let at: u64 = 0
+    while at < plain.len() {
+        let c = std.text.scalar_at(plain, at)
+        let end = at + char_len(c)
+        let atom = atoms[at]
+        let formula = form == .Sourced && (atom == .Formula || atom == .OtherFormula)
+        if formula && (at == 0 || atoms[at - 1] != atom) { out.push(CopyChar { start: at, end: at, c: '$' }) }
+        if !is_space(c) && !(form == .WithoutAtoms && atom != .Text) { out.push(CopyChar { start: at, end, c }) }
+        if formula && (end == plain.len() || atoms[end] != atom) { out.push(CopyChar { start: end, end, c: '$' }) }
+        at = end
+    }
+    move out
+}
+
+/// Where `text` is among `chars`, both without white space: of several places, which may overlap,
+/// the one that starts nearest to `start`, of two as near the first.
+fn locate(chars: Vec<CopyChar>, text: str, start: Option<u64>) -> Option<TextRange> {
+    let wanted: Vec<u32> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        // U+FFFC stands for a view in the text.
+        if !is_space(c) && c != 0xfffc { wanted.push(c) }
+        at += char_len(c)
+    }
+    if wanted.is_empty() || wanted.len() > chars.len() { return .None }
+    let back = failure_table(wanted)
+    let near = start ?? 0
+    let best: Option<TextRange> = .None
+    let best_distance: u64 = 0
+    let matched: u64 = 0
+    for i in 0..chars.len() {
+        while matched > 0 && wanted[matched] != chars[i].c { matched = back[matched - 1] }
+        if wanted[matched] == chars[i].c { matched += 1 }
+        if matched < wanted.len() { continue }
+        matched = back[matched - 1]
+        let found = TextRange { start: chars[i + 1 - wanted.len()].start, end: chars[i].end }
+        // The `$` of a formula alone has no text of the document.
+        if found.start == found.end { continue }
+        let distance = if found.start > near { found.start - near } else { near - found.start }
+        if best is .None || distance < best_distance {
+            best = .Some(found)
+            best_distance = distance
+        }
+        if found.start >= near { break }
+    }
+    best
+}
+
+/// `range` with the formulas and images right before or after it when `text` goes on past its first
+/// or last line there: of one that is a line of its own a copy has only the line break.
+priv fn widen(plain: str, atoms: Vec<Atom>, text: str, range: TextRange) -> TextRange {
+    let (start, end) = (range.start, range.end)
+    let first = text_start(text, 0)
+    if text[0..first].contains("\n") {
+        let from = start
+        let has_atom = false
+        while from > 0 {
+            let before = std.text.char_start_before(plain, from)
+            if atoms[before] != .Text { has_atom = true } else if !is_space(std.text.scalar_at(plain, before)) { break }
+            from = before
+        }
+        if has_atom { start = gap_start(plain, atoms, from) }
+    }
+    if text[text_end(text, text.len())..text.len()].contains("\n") {
+        let to = end
+        let last = end
+        while to < plain.len() {
+            let c = std.text.scalar_at(plain, to)
+            let is_atom = atoms[to] != .Text
+            if !is_atom && !is_space(c) { break }
+            to += char_len(c)
+            if is_atom { last = to }
+        }
+        end = last
+    }
+    TextRange { start, end }
+}
+
+/// Past the white space from `at` that is not in a formula or an image.
+priv fn gap_start(plain: str, atoms: Vec<Atom>, from: u64) -> u64 {
+    let at = from
+    while at < plain.len() && atoms[at] == .Text {
+        let c = std.text.scalar_at(plain, at)
+        if !is_space(c) { break }
+        at += char_len(c)
+    }
+    at
+}
+
+/// Whether there is only white space, formulas and images in `start..end`.
+priv fn is_gap(plain: str, atoms: Vec<Atom>, start: u64, end: u64) -> bool {
+    let at = start
+    while at < end {
+        let c = std.text.scalar_at(plain, at)
+        if atoms[at] == .Text && !is_space(c) { return false }
+        at += char_len(c)
+    }
+    true
+}
+
+/// The part of the document at `range` of its plain text: the blocks that it touches, cut to it, with
+/// their formatting. What has no text to cut (a formula, an image) is in it whole or not at all. List
+/// items keep their numbers, and rows of a table its header. Footnotes come after the other blocks.
+pub fn Document.part(d: Document, range: TextRange) -> Document {
+    let w = PartWalk { at: 0, start: range.start, end: range.end }
+    let blocks: Vec<Block> = []
+    let source = d.blocks.clone()
+    for block in move source { w.apart(mut blocks, move block) }
+    let notes = d.footnotes.clone()
+    for note in mut notes {
+        let children = std.mem.take(mut note.children)
+        for block in move children { w.apart(mut blocks, move block) }
+    }
+    Document.new(move blocks)
+}
+
+/// The walk over a document's plain text that keeps what is in `start..end`.
+@derive(Copy)
+priv struct PartWalk { at: u64, start: u64, end: u64 }
+
+/// Adds what is kept of `block`, a blank line after the text before it.
+priv fn PartWalk.apart(mut w: PartWalk, mut out: Vec<Block>, move block: Block) {
+    if w.at > 0 { w.at += 2 }
+    match move w.block(move block) {
+        .Some(kept) => out.push(move kept)
+        .None => {}
+    }
+}
+
+/// The part of `text` that is kept.
+priv fn PartWalk.text(mut w: PartWalk, text: str) -> Option<str> {
+    let start = w.at
+    w.at += text.len()
+    if w.at <= w.start || start >= w.end { return .None }
+    let from = if w.start > start { text.floor_char_boundary(w.start - start) } else { 0 }
+    let to = std.num.min<u64>(w.end - start, text.len())
+    while !text.is_char_boundary(to) { to += 1 }
+    if from < to { .Some(cut(text, from, to)) } else { .None }
+}
+
+/// Whether something of `length` is kept: it when it is empty, only inside of the range.
+priv fn PartWalk.meets(mut w: PartWalk, length: u64) -> bool {
+    let start = w.at
+    w.at += length
+    if length == 0 { start > w.start && start < w.end } else { start < w.end && w.at > w.start }
+}
+
+priv fn PartWalk.content(mut w: PartWalk, move content: Vec<Inline>) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    for inline in move content {
+        match move take_format(move inline) {
+            .Formatted(format, inner) => {
+                let kept = w.content(move inner)
+                if kept.len() > 0 { out.push(Format.of(move format, move kept)) }
+            }
+            .Other(.Text { text }) => if w.text(text) is .Some(part) { out.push(Inline.text(part)) }
+            .Other(.Keyboard { text }) => if w.text(text) is .Some(part) { out.push(.Keyboard { text: owned(part) }) }
+            .Other(.Code { code }) => if w.text(code) is .Some(part) { out.push(.Code { code: owned(part) }) }
+            .Other(.Link { url, title, content: inner }) => {
+                let kept = w.content(move inner)
+                if kept.len() > 0 { out.push(.Link { url: move url, title: move title, content: move kept }) }
+            }
+            .Other(other) => if w.meets(inline_length(other)) { out.push(move other) }
+        }
+    }
+    move out
+}
+
+priv fn PartWalk.blocks(mut w: PartWalk, move blocks: Vec<Block>, separator: u64) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let first = true
+    for block in move blocks {
+        if !first { w.at += separator }
+        first = false
+        match move w.block(move block) {
+            .Some(kept) => out.push(move kept)
+            .None => {}
+        }
+    }
+    move out
+}
+
+priv fn PartWalk.row(mut w: PartWalk, move row: Vec<TableCell>) -> Vec<TableCell> {
+    let out: Vec<TableCell> = Vec.with_capacity(row.len())
+    for cell in move row {
+        if !out.is_empty() { w.at += 1 }
+        let content = w.content(std.mem.take(mut cell.content))
+        out.push(TableCell { content: move content, colspan: cell.colspan })
+    }
+    move out
+}
+
+priv fn PartWalk.block(mut w: PartWalk, move block: Block) -> Option<Block> {
+    match move block {
+        .Paragraph { content, align } => {
+            let kept = w.content(move content)
+            if kept.is_empty() { .None } else { .Some(.Paragraph { content: move kept, align }) }
+        }
+        .Heading { level, content, anchor, align } => {
+            let kept = w.content(move content)
+            if kept.is_empty() { .None } else { .Some(.Heading { level, content: move kept, anchor: move anchor, align }) }
+        }
+        .Quote { children, alert } => {
+            let kept = w.blocks(move children, 2)
+            if kept.is_empty() { .None } else { .Some(.Quote { children: move kept, alert }) }
+        }
+        .List { ordered, start, loose, items } => {
+            let kept: Vec<ListItem> = []
+            let number = start.to_u64()
+            let first = number
+            for item in move items {
+                if number > start.to_u64() { w.at += 1 }
+                let children = w.blocks(std.mem.take(mut item.children), 1)
+                if children.len() > 0 {
+                    if kept.is_empty() { first = number }
+                    kept.push(ListItem { checked: item.checked, children: move children })
+                }
+                number += 1
+            }
+            if kept.is_empty() { .None } else { .Some(.List { ordered, start: std.num.min<u64>(first, 0xffff_ffff).to_u32(), loose, items: move kept }) }
+        }
+        .Code { code } => {
+            let .Some(part) = w.text(trim_end_newlines(code.code)) else { return .None }
+            code.code = owned(part)
+            code.content = []
+            .Some(.Code { code: move code })
+        }
+        .Table { table } => w.table(move table)
+        .Details { open, summary, children } => {
+            let line = w.content(summary.clone())
+            if !children.is_empty() { w.at += 2 }
+            let kept = w.blocks(move children, 2)
+            if kept.len() > 0 {
+                .Some(.Details { open, summary: move summary, children: move kept })
+            } else if line.len() > 0 {
+                .Some(Block.paragraph(move line))
+            } else {
+                .None
+            }
+        }
+        other => if w.meets(text_length(other)) { .Some(move other) } else { .None }
+    }
+}
+
+priv fn PartWalk.table(mut w: PartWalk, move table: Table) -> Option<Block> {
+    let head = table.head.clone()
+    let kept_head = false
+    if !head.is_empty() {
+        let row = w.row(std.mem.take(mut table.head))
+        if has_content(row) {
+            head = move row
+            kept_head = true
+        }
+    }
+    let rows: Vec<Vec<TableCell>> = []
+    let first = head.is_empty()
+    let source = std.mem.take(mut table.rows)
+    for row in move source {
+        if !first { w.at += 1 }
+        first = false
+        let kept = w.row(move row)
+        if has_content(kept) { rows.push(move kept) }
+    }
+    if rows.is_empty() && !kept_head { return .None }
+    .Some(.Table { table: Table { align: std.mem.take(mut table.align), head: move head, rows: move rows } })
+}
+
+priv fn has_content(row: Vec<TableCell>) -> bool {
+    for cell in row { if cell.content.len() > 0 { return true } }
+    false
+}

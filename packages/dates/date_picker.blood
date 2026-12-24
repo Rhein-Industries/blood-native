@@ -1,0 +1,590 @@
+// Ported from nsh crates/nsh-base/src/date_picker.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A date, a range of dates, or a date with a time, picked from a popup at a trigger.
+///
+/// Keep a [`DatePicker`] in the app's state. Draw its popup from [`DatePicker.calendar`],
+/// [`DatePicker.time_field`] and its presets while [`DatePicker.is_open`], and give it every press, key and
+/// mouse move. Each function returns what happened, in order.
+namespace dates
+
+/// A button of the popup that sets the value.
+@derive(Eq, Show)
+pub struct DatePreset {
+    pub label: str
+    /// What it sets, as given.
+    pub value: Moment
+    /// A second line, such as the dates the label stands for.
+    pub description: Option<str> = .None
+}
+
+/// A preset of a date or a range of dates, at midnight.
+pub fn DatePreset.new(move label: str, dates: Selection) -> DatePreset {
+    DatePreset { label, value: Moment.of(dates, Time.MIDNIGHT, Time.MIDNIGHT) }
+}
+
+pub struct DatePickerOptions {
+    /// Pick the first and the last date of a range.
+    pub range: bool = false
+    /// The calendar's options. Its `mode` and `controlled` are the picker's to set.
+    pub calendar: CalendarOptions = CalendarOptions {}
+    /// Edit the time of day too, down to this: a time field under the calendar of a single date. A pick
+    /// then leaves the popup open, and the selected day again closes it. In a sheet a pick closes it.
+    pub precision: Option<Precision> = .None
+    pub cycle: HourCycle = .H23
+    /// AM and PM come before the hour.
+    pub period_first: bool = false
+    /// The time of a date before the user sets one.
+    pub default_time: Time = Time.MIDNIGHT
+    pub presets: Vec<DatePreset> = []
+    /// Delete and Backspace on the trigger, and the clear button, clear the value.
+    pub cleanable: bool = false
+    /// Closed, and no press or key does anything.
+    pub disabled: bool = false
+    /// The popup is a sheet of a touch screen: the days do not take the keyboard when it opens.
+    pub sheet: bool = false
+    /// How [`DatePicker.text`] writes the value ([`DateTime.format`]). `%Y/%m/%d` without one, with the
+    /// time when there is a precision.
+    pub pattern: Option<str> = .None
+    /// The popup is open at first. While the picker is disabled it is not, nor later.
+    pub open: bool = false
+    /// The app decides over the value: a pick is reported and shows once the app sets it.
+    pub controlled: bool = false
+    /// The app decides over the popup: opening and closing is asked for, and [`DatePicker.set_open`] does it.
+    pub controls_open: bool = false
+}
+
+/// Why a popup opens or closes.
+@derive(Copy, Eq, Show)
+pub enum OpenReason {
+    /// Its trigger was pressed.
+    TriggerPress
+    /// A press outside it.
+    PressOutside
+    /// A press on the backdrop of a sheet.
+    BackdropPress
+    /// A sheet was swiped away.
+    Swipe
+    /// Escape, or the system's back button.
+    Cancel
+    /// A date or a preset was picked, or the value cleared.
+    Select
+}
+
+@derive(Copy, Eq, Show)
+pub enum DatePickerEvent {
+    /// The first date of a range was picked, its end not yet. It is gone when the popup closes unless the
+    /// app sets it as the value.
+    Started(Moment)
+    /// A new complete value, or an empty one.
+    Changed(Moment)
+    /// The popup should open or close. It did, unless the app controls it.
+    OpenChanged { open: bool, reason: OpenReason }
+    /// The popup shows, or is gone.
+    Opened
+    Closed
+    /// The user closed the popup without picking. An [`DatePickerEvent.OpenChanged`] follows.
+    Canceled
+}
+
+/// What has the keyboard.
+@derive(Copy, Eq, Show)
+pub enum DatePickerFocus {
+    Elsewhere
+    Trigger
+    /// One of the presets.
+    Preset(u64)
+    /// The days, or the months or years to pick from.
+    Calendar
+    Time
+}
+
+/// What a key did, and whether it was the picker's. A key it did not use goes on to the app.
+@derive(Eq, Show)
+pub struct DatePickerReply {
+    pub events: Vec<DatePickerEvent> = []
+    pub used: bool = false
+}
+
+/// A date picker's state.
+pub struct DatePicker {
+    priv options: DatePickerOptions
+    priv today: Date
+    priv value: Moment
+    /// Open or wanted open: a disabled picker does not show it.
+    priv open: bool
+    /// The times the user set while the value was this one.
+    priv edited: Option<(Moment, Time, Time)> = .None
+    priv grid: Calendar
+    priv field: TimeField
+    priv focus: DatePickerFocus = .Elsewhere
+    /// The preset Tab reaches.
+    priv preset_stop: u64 = 0
+    /// Why the last input asked to close the popup, until the next input.
+    priv closing: Option<OpenReason> = .None
+}
+
+/// A picker showing `value`. `today` is the date of [`local_now`] or [`Zone.today`].
+pub fn DatePicker.new(today: Date, value: Moment, move options: DatePickerOptions) -> DatePicker {
+    let p = DatePicker {
+        today,
+        value,
+        open: options.open && !(options.disabled && !options.controls_open),
+        grid: Calendar.new(today, value.dates(), CalendarOptions {}),
+        field: TimeField.new(Time.MIDNIGHT, TimeFieldOptions {}),
+        options,
+    }
+    p.refill()
+    p
+}
+
+pub fn DatePicker.value(p: DatePicker) -> Moment {
+    p.value
+}
+
+/// Sets the value. The calendar turns to its month.
+pub fn DatePicker.set_value(mut p: DatePicker, value: Moment) {
+    if value != p.value {
+        p.value = value
+        // Times set for the value before do not come back with it.
+        p.edited = .None
+        p.sync()
+    }
+}
+
+pub fn DatePicker.options(p: DatePicker) -> DatePickerOptions {
+    p.options.clone()
+}
+
+/// Changes the options. Disabling closes the popup, which stays closed when the picker is enabled again
+/// unless the app keeps it open.
+pub fn DatePicker.set_options(mut p: DatePicker, move options: DatePickerOptions) -> Vec<DatePickerEvent> {
+    let was = p.is_open()
+    p.options = options
+    if p.options.disabled {
+        p.focus = .Elsewhere
+        if !p.options.controls_open {
+            p.open = false
+        }
+    }
+    p.grid.set_options(p.calendar_options())
+    p.field.set_options(p.field_options())
+    if !p.has_part(p.focus) {
+        p.focus = .Elsewhere
+        let _ = p.field.blur()
+    }
+    p.sync()
+    let events: Vec<DatePickerEvent> = []
+    p.settle(was, mut events)
+    events
+}
+
+/// Sets which day is today, when midnight passes.
+pub fn DatePicker.set_today(mut p: DatePicker, today: Date) {
+    p.today = today
+    p.grid.set_today(today)
+}
+
+/// Whether the popup shows.
+pub fn DatePicker.is_open(p: DatePicker) -> bool {
+    p.open && !p.options.disabled
+}
+
+/// Opens or closes the popup for the app. Only what shows is reported, not a change asked for.
+pub fn DatePicker.set_open(mut p: DatePicker, open: bool) -> Vec<DatePickerEvent> {
+    let was = p.is_open()
+    p.open = open && !(p.options.disabled && !p.options.controls_open)
+    let events: Vec<DatePickerEvent> = []
+    p.settle(was, mut events)
+    events
+}
+
+/// The popup's calendar, to draw. A new one is made each time the popup opens.
+pub fn DatePicker.calendar(p: DatePicker) -> Calendar {
+    p.grid.clone()
+}
+
+/// The popup's time field, to draw while [`DatePicker.edits_time`].
+pub fn DatePicker.time_field(p: DatePicker) -> TimeField {
+    p.field
+}
+
+/// Whether the popup has a time field: with a precision, for a single date.
+pub fn DatePicker.edits_time(p: DatePicker) -> bool {
+    p.options.precision is .Some(_) && !p.options.range
+}
+
+/// The times a date picked now gets: the start's and the end's.
+pub fn DatePicker.times(p: DatePicker) -> (Time, Time) {
+    if p.edited is .Some(edit) && edit.0 == p.value {
+        return (edit.1, edit.2)
+    }
+    let start = if p.value.start() is .Some(at) { at.time } else { p.options.default_time }
+    let end = if p.value.end() is .Some(at) { at.time } else { start }
+    (start, end)
+}
+
+/// The value as the trigger shows it and screen readers say it, `.None` while it is not complete.
+pub fn DatePicker.text(p: DatePicker) -> Option<str> {
+    let pattern = match (p.options.pattern, p.options.precision) {
+        (.Some(own), _) => own.clone(),
+        (.None, .None) => "%Y/%m/%d",
+        (.None, .Some(precision)) => "%Y/%m/%d ${precision.pattern(p.options.cycle)}",
+    }
+    p.shown_value().format(pattern)
+}
+
+/// The value as `l` writes it, a range as `start - end`.
+pub fn DatePicker.text_in(p: DatePicker, l: Locale, style: FormatStyle) -> Option<str> {
+    let format = match p.options.precision {
+        .None => l.styled(.Some(style), .None),
+        .Some(.Minute) => l.styled(.Some(style), .Some(.Short)),
+        .Some(.Second) => l.styled(.Some(style), .Some(.Medium)),
+    }
+    match p.shown_value() {
+        .Single(.Some(at)) => .Some(l.format(at, format)),
+        .Range(.Some(start), .Some(end)) => .Some("${l.format(start, format)} - ${l.format(end, format)}"),
+        _ => .None,
+    }
+}
+
+/// The value in the picker's shape, with the times in use.
+priv fn DatePicker.shown_value(p: DatePicker) -> Moment {
+    let (start, end) = p.times()
+    Moment.of(p.value.dates().shaped(p.mode()), start, end)
+}
+
+/// Whether there is something to clear: when to show a clear button.
+pub fn DatePicker.can_clear(p: DatePicker) -> bool {
+    p.options.cleanable && !p.options.disabled && p.value.is_some()
+}
+
+/// What has the keyboard. Opening the popup gives it to the days (not in a sheet), and closing it to the
+/// trigger, unless a press outside closed it. macOS and iOS give it back to what had it before when the
+/// mouse opened the popup: that is the app's to do.
+pub fn DatePicker.focused(p: DatePicker) -> DatePickerFocus {
+    p.focus
+}
+
+/// The keyboard moved to a part of the picker, or away from it: a press or Tab. A half typed time is
+/// held when the time field loses it. A preset or a time field that is not there takes none.
+pub fn DatePicker.set_focus(mut p: DatePicker, focus: DatePickerFocus) -> Vec<DatePickerEvent> {
+    p.closing = .None
+    let events: Vec<DatePickerEvent> = []
+    if p.focus == .Time && focus != .Time {
+        let edit = p.field.blur()
+        p.take_time(edit, mut events)
+    }
+    if p.focus == .Calendar && focus != .Calendar {
+        p.grid.blur()
+    }
+    let can = !p.options.disabled && (p.is_open() || focus == .Trigger) && p.has_part(focus)
+    p.focus = if can { focus } else { .Elsewhere }
+    match p.focus {
+        .Calendar => p.grid.focus(),
+        .Time => p.field.focus(),
+        .Preset(index) => p.preset_stop = index,
+        _ => {},
+    }
+    events
+}
+
+/// The keyboard moved to one item of the calendar, as a press on it does where presses take the focus. An
+/// item that does not show or cannot be picked leaves the keyboard where it was among the days.
+pub fn DatePicker.focus_item(mut p: DatePicker, item: CalendarItem) -> Vec<DatePickerEvent> {
+    let events: Vec<DatePickerEvent> = []
+    if p.focus != .Calendar {
+        events = p.set_focus(.Calendar)
+    }
+    if p.focus == .Calendar {
+        let _ = p.grid.focus_item(item)
+    }
+    events
+}
+
+/// The preset Tab reaches: the last one that had the keyboard.
+pub fn DatePicker.preset_stop(p: DatePicker) -> u64 {
+    if p.preset_stop < p.options.presets.len() { p.preset_stop } else { 0 }
+}
+
+/// A press on the trigger opens the popup or closes it.
+pub fn DatePicker.press_trigger(mut p: DatePicker) -> Vec<DatePickerEvent> {
+    p.closing = .None
+    let was = p.is_open()
+    let events: Vec<DatePickerEvent> = []
+    p.change(!was, .TriggerPress, mut events)
+    p.settle(was, mut events)
+    events
+}
+
+/// A press on an item of the calendar.
+pub fn DatePicker.press(mut p: DatePicker, item: CalendarItem) -> Vec<DatePickerEvent> {
+    p.closing = .None
+    if !p.is_open() {
+        return []
+    }
+    let events: Vec<DatePickerEvent> = []
+    let event = p.grid.press(item)
+    p.take_pick(event, mut events)
+    p.settle(true, mut events)
+    events
+}
+
+/// The mouse is over `date`. Returns whether the calendar looks different.
+pub fn DatePicker.hover(mut p: DatePicker, date: Date) -> bool {
+    p.is_open() && p.grid.hover(date)
+}
+
+/// A press on the preset at `index`: it is the value and closes the popup.
+pub fn DatePicker.press_preset(mut p: DatePicker, index: u64) -> Vec<DatePickerEvent> {
+    p.closing = .None
+    if !p.is_open() || index >= p.options.presets.len() {
+        return []
+    }
+    let value = p.options.presets[index].value
+    let start = if value.start() is .Some(at) { at.time } else { p.options.default_time }
+    let end = if value.end() is .Some(at) { at.time } else { p.options.default_time }
+    p.edited = .Some((p.value, start, end))
+    let events: Vec<DatePickerEvent> = []
+    p.report(value, mut events)
+    p.change(false, .Select, mut events)
+    p.settle(true, mut events)
+    events
+}
+
+/// A press on a segment of the time field.
+pub fn DatePicker.press_time(mut p: DatePicker, segment: TimeSegment) -> Vec<DatePickerEvent> {
+    p.closing = .None
+    if !p.is_open() || !p.edits_time() {
+        return []
+    }
+    let events = p.set_focus(.Time)
+    let edit = p.field.press(segment)
+    p.take_time(edit, mut events)
+    events
+}
+
+/// Text typed into the time field, by an input method or a platform's text field.
+pub fn DatePicker.type_time(mut p: DatePicker, text: str) -> Vec<DatePickerEvent> {
+    let events: Vec<DatePickerEvent> = []
+    if p.is_open() && p.edits_time() {
+        let edit = p.field.type_text(text)
+        p.take_time(edit, mut events)
+    }
+    events
+}
+
+/// A whole time pasted into the time field, as [`TimeField.paste`] takes it, or digits for its segments.
+pub fn DatePicker.paste_time(mut p: DatePicker, text: str, l: Locale) -> Vec<DatePickerEvent> {
+    let events: Vec<DatePickerEvent> = []
+    if p.is_open() && p.edits_time() {
+        let edit = p.field.paste(text, l)
+        if edit == .Ignored {
+            edit = p.field.type_text(text)
+        }
+        p.take_time(edit, mut events)
+    }
+    events
+}
+
+/// Clears the value: the clear button. Nothing when there is none.
+pub fn DatePicker.clear(mut p: DatePicker) -> Vec<DatePickerEvent> {
+    p.closing = .None
+    if p.options.disabled || !p.value.is_some() {
+        return []
+    }
+    let was = p.is_open()
+    p.edited = .Some((p.value, p.options.default_time, p.options.default_time))
+    let events: Vec<DatePickerEvent> = []
+    p.report(Moment.Single(.None).shaped(p.options.range), mut events)
+    p.change(false, .Select, mut events)
+    p.settle(was, mut events)
+    events
+}
+
+/// The user leaves the popup without a pick: Escape, a press outside or on the backdrop, a swipe, the
+/// system's back button.
+pub fn DatePicker.dismiss(mut p: DatePicker, reason: OpenReason) -> Vec<DatePickerEvent> {
+    if !p.is_open() {
+        return []
+    }
+    let events: Vec<DatePickerEvent> = [.Canceled]
+    p.change(false, reason, mut events)
+    p.settle(true, mut events)
+    events
+}
+
+/// A key on what has the keyboard. On the trigger Enter and Space open and close the popup, and Delete
+/// and Backspace clear the value while it is closed. In the popup Escape closes it, and the days, the
+/// presets and the time field have their own keys. Tab is the time field's until its last segment.
+pub fn DatePicker.key(mut p: DatePicker, press: Press) -> DatePickerReply {
+    p.closing = .None
+    if p.options.disabled || press.modified {
+        return DatePickerReply {}
+    }
+    if p.is_open() && press.key == .Escape && !press.shift {
+        return DatePickerReply { events: p.dismiss(.Cancel), used: true }
+    }
+    match p.focus {
+        .Elsewhere => DatePickerReply {},
+        .Trigger => p.trigger_key(press),
+        .Preset(index) => p.preset_key(press, index),
+        .Calendar => {
+            let events: Vec<DatePickerEvent> = []
+            let event = p.grid.key(press)
+            let used = event != .Ignored
+            p.take_pick(event, mut events)
+            p.settle(true, mut events)
+            DatePickerReply { events, used }
+        },
+        .Time => {
+            let events: Vec<DatePickerEvent> = []
+            let edit = p.field.key(press)
+            let used = edit != .Ignored
+            p.take_time(edit, mut events)
+            DatePickerReply { events, used }
+        },
+    }
+}
+
+priv fn DatePicker.trigger_key(mut p: DatePicker, press: Press) -> DatePickerReply {
+    if press.repeat || press.shift {
+        return DatePickerReply {}
+    }
+    match press.key {
+        .Enter | .Space => DatePickerReply { events: p.press_trigger(), used: true },
+        .Delete | .Backspace if p.options.cleanable && !p.is_open() => DatePickerReply { events: p.clear(), used: true },
+        _ => DatePickerReply {},
+    }
+}
+
+/// Up and Down move between the presets and around their ends, Home and End to the first and the last.
+priv fn DatePicker.preset_key(mut p: DatePicker, press: Press, index: u64) -> DatePickerReply {
+    let count = p.options.presets.len()
+    if press.shift || count == 0 {
+        return DatePickerReply {}
+    }
+    let next = match press.key {
+        .Up => (index + count - 1) % count,
+        .Down => (index + 1) % count,
+        .Home => 0,
+        .End => count - 1,
+        .Enter | .Space if !press.repeat => return DatePickerReply { events: p.press_preset(index), used: true },
+        _ => return DatePickerReply {},
+    }
+    DatePickerReply { events: p.set_focus(.Preset(next)), used: true }
+}
+
+/// Whether the popup has what `focus` names.
+priv fn DatePicker.has_part(p: DatePicker, focus: DatePickerFocus) -> bool {
+    match focus {
+        .Preset(index) => index < p.options.presets.len(),
+        .Time => p.edits_time(),
+        _ => true,
+    }
+}
+
+priv fn DatePicker.mode(p: DatePicker) -> SelectionMode {
+    if p.options.range { .Range } else { .Single }
+}
+
+/// What a pick in the calendar does.
+priv fn DatePicker.take_pick(mut p: DatePicker, event: CalendarEvent, mut events: Vec<DatePickerEvent>) {
+    let (start, end) = p.times()
+    match event {
+        .Started(dates) => events.push(.Started(Moment.of(dates, start, end))),
+        .Changed(dates) => {
+            let stays = p.edits_time() && !p.options.sheet
+            if !stays || dates != p.value.dates().shaped(p.mode()) {
+                p.report(Moment.of(dates, start, end), mut events)
+            } else {
+                stays = false
+            }
+            if !stays {
+                p.change(false, .Select, mut events)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// What an edit in the time field does: the date gets the new time.
+priv fn DatePicker.take_time(mut p: DatePicker, edit: TimeFieldEvent, mut events: Vec<DatePickerEvent>) {
+    let .Changed(time) = edit else { return }
+    let end = p.times().1
+    p.edited = .Some((p.value, time, end))
+    let dates = p.value.dates().shaped(p.mode())
+    if dates.is_complete() {
+        p.report(Moment.of(dates, time, end), mut events)
+    }
+}
+
+priv fn DatePicker.report(mut p: DatePicker, value: Moment, mut events: Vec<DatePickerEvent>) {
+    if !p.options.controlled {
+        p.set_value(value)
+    }
+    events.push(.Changed(value))
+}
+
+/// Asks for the popup to open or close, and does it unless the app controls it.
+priv fn DatePicker.change(mut p: DatePicker, open: bool, reason: OpenReason, mut events: Vec<DatePickerEvent>) {
+    if p.options.disabled || p.open == open {
+        return
+    }
+    events.push(.OpenChanged { open, reason })
+    p.closing = if open { .None } else { .Some(reason) }
+    if !p.options.controls_open {
+        p.open = open
+    }
+}
+
+/// Makes or leaves the popup after something that opened or closed it.
+priv fn DatePicker.settle(mut p: DatePicker, was: bool, mut events: Vec<DatePickerEvent>) {
+    let is = p.is_open()
+    if is == was {
+        return
+    }
+    if is {
+        p.refill()
+        events.push(.Opened)
+        return
+    }
+    events.push(.Closed)
+    p.grid.blur()
+    // A finger asks for no keyboard on the trigger.
+    let had_none = p.options.sheet && p.focus == .Elsewhere
+    p.focus = if p.options.disabled || had_none || p.closing == .Some(.PressOutside) { .Elsewhere } else { .Trigger }
+}
+
+/// Fills the popup as it opens: a new calendar on the value's month and a new time field.
+priv fn DatePicker.refill(mut p: DatePicker) {
+    p.grid = Calendar.new(p.today, p.value.dates(), p.calendar_options())
+    p.field = TimeField.new(p.times().0, p.field_options())
+    if p.is_open() {
+        p.focus = .Elsewhere
+        if !p.options.sheet {
+            p.grid.focus()
+            p.focus = .Calendar
+        }
+    }
+}
+
+/// Shows the value in the calendar and its time in the field.
+priv fn DatePicker.sync(mut p: DatePicker) {
+    p.grid.set_value(p.value.dates())
+    p.field.set_time(p.times().0)
+}
+
+priv fn DatePicker.calendar_options(p: DatePicker) -> CalendarOptions {
+    let options = p.options.calendar.clone()
+    options.mode = p.mode()
+    options.controlled = true
+    options
+}
+
+priv fn DatePicker.field_options(p: DatePicker) -> TimeFieldOptions {
+    TimeFieldOptions {
+        precision: p.options.precision ?? .Minute,
+        cycle: p.options.cycle,
+        disabled: p.options.disabled,
+        period_first: p.options.period_first,
+    }
+}

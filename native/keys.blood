@@ -1,0 +1,662 @@
+// Ported in part from nsh crates/nsh-core/src/actions.rs and keymap.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Shortcuts. Tables say which keys run which action and in which context, and containers say which
+/// context they are and which actions they do: `use_keys`, `key_context` and `on_action`.
+///
+/// A key goes from the node with the focus outwards. A component further in than the context whose
+/// binding decides has it first. Then the action runs in the innermost container that does it. Without
+/// one the key goes on as if nothing were bound.
+namespace native
+
+/// The shortcuts of the window, and where the user is in one of several keys.
+pub struct Keys {
+    /// The tables as they were given.
+    priv app: str = ""
+    priv user: str = ""
+    priv defaults: bool = true
+    priv map: Option<keymap.Keymap> = .None
+    /// What is wrong with the tables.
+    priv app_mistake: str = ""
+    priv user_mistake: str = ""
+    priv pending: keymap.PendingKeys = keymap.PendingKeys {}
+    /// The keys behind `pending`, which began a chord, and the node they went to.
+    priv held: Vec<Held> = []
+    priv held_at: u64 = 0
+    /// What the nodes that are being declared say, and what those of the last tree said.
+    priv now: Bound = Bound {}
+    priv last: Bound = Bound {}
+    /// The nodes that an action passes, from the focus outwards. Behind the first `near` of them come
+    /// those that do something, but not where the focus is.
+    priv path: Vec<u64> = []
+    priv near: u64 = 0
+    /// Whether something was drawn from what an action does, or which keys it has. Always one, in a list
+    /// because a struct with a cell of its own cannot be read out of what a call returns.
+    priv asked: Vec<std.cell.Cell<bool>> = [std.cell.Cell.new(false)]
+    /// The tables became others after that.
+    priv changed: bool = false
+    /// Actions that components want run.
+    priv queue: Vec<keymap.Action> = []
+}
+
+/// A key that began a chord. Nodes before the place `from` on its way heard it already.
+priv struct Held { key: Key, from: u64 }
+
+priv struct Bound {
+    contexts: Vec<Context> = []
+    handlers: Vec<Handler> = []
+    /// `use_keys` was called.
+    used: bool = false
+    /// What is wrong with what the app says about its shortcuts.
+    mistake: str = ""
+}
+priv struct Context { id: u64, context: keymap.KeyContext }
+/// The node `id` does the action whose name has this hash.
+@derive(Copy, Eq) priv struct Handler { id: u64, action: u64 }
+
+/// Whether both say the same about which node does what.
+priv fn Bound.same(a: Bound, b: Bound) -> bool {
+    if a.handlers != b.handlers || a.contexts.len() != b.contexts.len() { return false }
+    for i in 0..a.contexts.len() { if a.contexts[i].id != b.contexts[i].id || a.contexts[i].context != b.contexts[i].context { return false } }
+    true
+}
+
+/// How the key or action on its way goes along the path.
+priv struct Plan {
+    /// What runs unless a node further in takes the key.
+    run: Option<keymap.Action> = .None
+    /// The places that hear the key: from `from` up to `reach`, that one not included.
+    from: u64 = 0
+    reach: u64 = FAR
+    /// Nodes from this place on are there for actions alone.
+    near: u64 = FAR
+    /// The key ends here even if nothing runs.
+    holds: bool = false
+    /// The focus is in a text field.
+    typing: bool = false
+    /// It is in one for passwords, and the key types there: no shortcut may see it.
+    secret: bool = false
+}
+priv const FAR: u64 = 0xffffffffffffffff
+
+priv fn name_hash(name: str) -> u64 {
+    let bytes: [u8] = name
+    std.hash.wyhash(bytes, 0)
+}
+
+priv fn place_in(path: Vec<u64>, id: u64) -> Option<u64> {
+    for i in 0..path.len() { if path[i] == id { return .Some(i) } }
+    .None
+}
+
+/// Whether a node on `path` does the action.
+priv fn does(b: Bound, path: Vec<u64>, action: str) -> bool {
+    let wanted = name_hash(action)
+    for h in b.handlers { if h.action == wanted && path.contains(h.id) { return true } }
+    false
+}
+
+/// The contexts of the first `near` nodes on `path`, innermost first, and the place of each.
+priv fn chain_on(b: Bound, path: Vec<u64>, near: u64) -> (Vec<keymap.KeyContext>, Vec<u64>) {
+    let chain: Vec<keymap.KeyContext> = []
+    let places: Vec<u64> = []
+    if b.contexts.is_empty() { return (move chain, move places) }
+    for i in 0..near {
+        for c in b.contexts {
+            if c.id != path[i] { continue }
+            chain.push(c.context.clone())
+            places.push(i)
+        }
+    }
+    (move chain, move places)
+}
+
+priv fn forget_chord(mut k: Keys) {
+    let _ = k.pending.cancel()
+    k.held.clear()
+}
+
+priv fn key_time(m: Memory) -> u64 { m.env.now.max(0.0).to_u64() }
+
+/// The system as the `keymap` package names it. A terminal does not tell of Command, so `mod` is Ctrl
+/// there on a Mac, too.
+pub fn Env.key_os(e: Env) -> keymap.Os {
+    match e.os { .Linux | .Terminal => .Linux, .MacOs => .MacOs, .Windows => .Windows, .Ios => .Ios, .Android => .Android, .Web => .Web }
+}
+
+/// Whether shortcuts go by a Mac's keys: `cmd` where others have `ctrl`.
+pub fn Env.apple_keys(e: Env) -> bool { e.key_os().apple_keys(e.apple) }
+
+/// The key as the `keymap` package reads it.
+pub fn Key.as_event(k: Key, env: Env) -> keymap.KeyEvent {
+    let ctrl = k.mods & CTRL != 0
+    let alt = k.mods & ALT != 0
+    // Caps Lock makes a letter large without Shift. A terminal has only the letter to go by.
+    let one = k.key.len() == 1 && env.os != .Terminal
+    let key = if one { std.text.ascii_lower_str(k.key) } else { k.key.clone() }
+    let modifiers = keymap.Modifiers {
+        ctrl, alt, shift: k.mods & SHIFT != 0, cmd: k.mods & SUPER != 0,
+        // Ctrl and Alt type nothing, unless they are how the system says AltGr.
+        alt_graph: ctrl && alt && !k.text.is_empty(),
+    }
+    keymap.KeyEvent { key: move key, code: k.code.clone(), base: k.base.clone(), modifiers, repeat: k.repeat, timestamp: env.now }
+}
+
+// ---- for apps ----
+
+/// What `use_keys` takes besides the app's table.
+pub struct KeyTables {
+    /// What the user changed.
+    pub user: str = ""
+    /// With the platform's own keys below the app's.
+    pub defaults: bool = true
+}
+
+/// Gives the window its shortcuts. Call it at the start of `draw`, every time; tables that stay the same
+/// cost nothing. `app` is the app's own table, as `keymap.Keymap.load_json` reads it:
+///
+/// ```json
+/// [
+///   { "bindings": { "mod+k": "app::Search", "mod+k mod+s": "app::Shortcuts" } },
+///   { "context": "Editor && !read_only", "bindings": { "mod+shift+r": "editor::Rename", "mod+y": null } }
+/// ]
+/// ```
+///
+/// `mod` is Command on Apple's keyboards and Ctrl on others. `user` is what the user changed, which goes
+/// over the app's table: `keymap.Keymap.user_json` writes it, and the app saves it. Below both are the
+/// keys that the platform has for the contexts of Native Shell, such as `Editor`, unless `defaults` is off.
+///
+/// A table with a mistake is left out. If it is the app's own, the window says so at its foot, so that it
+/// is seen the first time the app runs; for the user's ask `keys_mistake`.
+pub fn View.use_keys<Msg>(mut v: View<Msg>, app: str, move tables: KeyTables = KeyTables {}) {
+    let KeyTables { user, defaults } = move tables
+    v.mem.keys.now.used = true
+    let os = v.mem.env.key_os()
+    let apple = v.mem.env.apple_keys()
+    let same = match v.mem.keys.map { .Some(m) => m.os == os && m.apple == apple, .None => false }
+    if same && v.mem.keys.app == app && v.mem.keys.user == user && v.mem.keys.defaults == defaults {
+        note_mistake(mut v, v.mem.keys.app_mistake.clone())
+        return
+    }
+    let map = if defaults { keymap.Keymap.defaults(os, apple) } else { keymap.Keymap.empty(os, apple) }
+    v.mem.keys.app_mistake = load_keys(mut map, app, .App)
+    v.mem.keys.user_mistake = load_keys(mut map, user, .User)
+    note_mistake(mut v, v.mem.keys.app_mistake.clone())
+    v.mem.keys.map = .Some(move map)
+    v.mem.keys.changed = v.mem.keys.asked[0].get()
+    v.mem.keys.app = app.clone()
+    v.mem.keys.user = user.clone()
+    v.mem.keys.defaults = defaults
+    forget_chord(mut v.mem.keys)
+}
+
+/// Loads a table and returns what is wrong with it.
+priv fn load_keys(mut map: keymap.Keymap, table: str, origin: keymap.Origin) -> str {
+    if table.is_empty() { return "" }
+    try {
+        map.load_json(table, origin)?
+        ""
+    } catch { keymap.Error { message } => message.clone() }
+}
+
+/// What is wrong with the user's table, in a sentence, or nothing.
+pub fn View.keys_mistake<Msg>(v: View<Msg>) -> str { v.mem.keys.user_mistake.clone() }
+
+/// Keeps the first mistake for `show_mistake`.
+priv fn note_mistake<Msg>(mut v: View<Msg>, move mistake: str) {
+    if v.mem.keys.now.mistake.is_empty() { v.mem.keys.now.mistake = move mistake }
+}
+
+/// Ends a draw: without `use_keys` in it there are no tables any more.
+fn end_keys<Msg>(mut v: View<Msg>) {
+    if !v.mem.keys.now.used && v.mem.keys.map.is_some() {
+        v.mem.keys.map = .None
+        v.mem.keys.changed = v.mem.keys.asked[0].get()
+        forget_chord(mut v.mem.keys)
+    }
+    show_mistake(mut v)
+}
+
+/// Shows a mistake in what the app itself says about its shortcuts, at the foot of the window.
+priv fn show_mistake<Msg>(mut v: View<Msg>) {
+    let mistake = v.mem.keys.now.mistake.clone()
+    if mistake.is_empty() { return }
+    let c = v.colors()
+    let look = style.new().absolute().left(0.0).right(0.0).bottom(0.0).z(1000).pad(8.0).bg(c.destructive).color(c.background).font_size(13.0)
+    v.text("shortcut-mistake", "Shortcuts: $mistake", move look)
+}
+
+/// The shortcuts as `use_keys` put them together, to change them: a copy, or `.None` before `use_keys`.
+pub fn View.keymap<Msg>(v: View<Msg>) -> Option<keymap.Keymap> { v.mem.keys.map.clone() }
+
+/// Names the container being filled for the tables: `v.key_context("Editor mode=full read_only")`. A
+/// binding with a context applies while the focus is inside.
+pub fn View.key_context<Msg>(mut v: View<Msg>, context: str) {
+    let mistake = ""
+    let read = try { keymap.KeyContext.parse(context)? } catch {
+        keymap.Error { message } => {
+            mistake = message.clone()
+            keymap.KeyContext {}
+        }
+    }
+    note_mistake(mut v, move mistake)
+    let id = v.here()
+    v.key_context_at(id, move read)
+}
+
+/// `key_context` for components, of the node `id`.
+pub fn View.key_context_at<Msg>(mut v: View<Msg>, id: u64, move context: keymap.KeyContext) {
+    v.mem.keys.now.contexts.push(Context { id, context: move context })
+}
+
+@derive(Copy) pub struct ActionOptions { pub enabled: bool = true }
+
+/// Sends `msg` when the action `name` runs while the focus is in the container being filled. If several
+/// containers around the focus do it, the innermost does. At the top of `draw` it is for the whole window,
+/// and while nothing has the focus every container may do it. With `enabled` off it is as if it were not
+/// there.
+pub fn View.on_action<Msg>(mut v: View<Msg>, name: str, move msg: Msg, options: ActionOptions = ActionOptions {}) {
+    let id = v.here()
+    if options.enabled && v.runs_at(id, name) is .Some(place) { v.acted = .Some(Reply<Msg> { place, msg: move msg }) }
+}
+
+/// `on_action` for an action that the table passes something to: `["editor::Indent", { "levels": 2 }]`.
+pub fn View.on_action_with<Msg>(mut v: View<Msg>, name: str, options: ActionOptions = ActionOptions {}, send: (keymap.Action) -> Msg) {
+    let id = v.here()
+    if !options.enabled { return }
+    let .Some(place) = v.runs_at(id, name) else { return }
+    let msg: Option<Msg> = if v.plan.run is .Some(action) { .Some(send(action)) } else { .None }
+    if move msg is .Some(m) { v.acted = .Some(Reply<Msg> { place, msg: move m }) }
+}
+
+/// The action on its way, if it is one of `names` and the node `id` is the one to do it. For components
+/// that do actions themselves. Call it after declaring the children; what it returns counts as done.
+pub fn View.action_at<Msg>(mut v: View<Msg>, id: u64, names: [str]) -> Option<keymap.Action> {
+    let mine = false
+    for name in names { if v.runs_at(id, name).is_some() { mine = true } }
+    if !mine { return .None }
+    v.acted = .None
+    v.ran = true
+    v.event = .None
+    std.mem.replace(mut v.plan.run, .None)
+}
+
+/// Notes that the node `id` does the action `name`. Returns its place if that is on its way and nobody
+/// further in does it.
+priv fn View.runs_at<Msg>(mut v: View<Msg>, id: u64, name: str) -> Option<u64> {
+    v.mem.keys.now.handlers.push(Handler { id, action: name_hash(name) })
+    let .Some(action) = v.plan.run else { return .None }
+    if action.name != name { return .None }
+    let .Some(place) = place_in(v.path, id) else { return .None }
+    if v.acted is .Some(r) && r.place <= place { return .None }
+    .Some(place)
+}
+
+@derive(Copy) pub struct ShortcutOptions {
+    /// In a text field, too: `.Auto` unless the field would use the keys.
+    pub when: keymap.When = .Auto
+    /// Again and again while the keys are held down.
+    pub repeat: bool = false
+}
+
+/// Sends `msg` when `keys`, such as `mod+s`, is pressed while the focus is in the container being filled:
+/// for a shortcut that needs no name and no place in a table. The innermost container that wants the
+/// keys gets them.
+///
+/// A text field keeps the keys it edits with unless `when` is `.Always`, and a password field keeps what
+/// is typed there in any case. Held down, the keys count once unless `repeat` is on. Enter and Space press
+/// the button that has the focus and never come here.
+pub fn View.on_shortcut<Msg>(mut v: View<Msg>, keys: str, move msg: Msg, options: ShortcutOptions = ShortcutOptions {}) {
+    let ShortcutOptions { when, repeat } = options
+    let mistake = ""
+    let env = v.mem.env
+    let read: Option<keymap.Keystroke> = try { .Some(keymap.Keystroke.parse(keys, env.key_os(), env.apple)?) } catch {
+        keymap.Error { message } => {
+            mistake = message.clone()
+            .None
+        }
+    }
+    note_mistake(mut v, move mistake)
+    let .Some(stroke) = read else { return }
+    let id = v.here()
+    let .Some(k) = v.key_for(id) else { return }
+    if v.plan.secret || k.as_event(env).keystroke() != .Some(stroke) { return }
+    if v.plan.typing && !(when == .Always || when == .Auto && !stroke.edits_text()) { return }
+    if k.repeat && !repeat {
+        v.stop()
+        return
+    }
+    let place = place_in(v.path, id) ?? 0
+    if v.keyed is .Some(r) && r.place <= place { return }
+    v.keyed = .Some(Reply<Msg> { place, msg: move msg })
+}
+
+/// The keys that run the action where the focus is, as menus and hints show them: `⌘K` or `Ctrl+K`.
+/// Keys of another context if there are none here, and nothing if it has none at all.
+pub fn View.keys_of<Msg>(v: View<Msg>, action: str) -> str {
+    let env = v.mem.env
+    match v.chord_of(action) { .Some(c) => c.label(env.key_os(), env.apple_keys()), .None => "" }
+}
+
+/// `keys_of` as keys rather than text.
+pub fn View.chord_of<Msg>(v: View<Msg>, action: str) -> Option<keymap.Chord> {
+    v.mem.keys.asked[0].set(true)
+    let .Some(map) = v.mem.keys.map else { return .None }
+    let (chain, _) = chain_on(v.mem.keys.last, v.mem.keys.path, std.num.min(v.mem.keys.near, v.mem.keys.path.len()))
+    let here = map.chords_for(action, chain)
+    if !here.is_empty() { return here.get_cloned(0) }
+    for i in 0..map.bindings.len() {
+        let b: view keymap.ActionBinding = map.bindings[i]
+        let .Some(a) = b.action else { continue }
+        if a.name != action { continue }
+        // A later one of the same keys and context stands over it.
+        let gone = false
+        for n in i + 1..map.bindings.len() { if map.bindings[n].chord == b.chord && map.bindings[n].context == b.context { gone = true } }
+        if !gone { return .Some(b.chord.clone()) }
+    }
+    .None
+}
+
+/// `mod+shift+k` as menus and hints show it on the user's keyboard: `⇧⌘K` or `Ctrl+Shift+K`. What is no
+/// shortcut stays as it is.
+pub fn View.key_label<Msg>(v: View<Msg>, keys: str) -> str {
+    let env = v.mem.env
+    try { keymap.Chord.parse(keys, env.key_os(), env.apple)?.label(env.key_os(), env.apple) } catch { keymap.Error { .. } => keys.clone() }
+}
+
+/// Whether something would do the action if it ran now, so that a menu can dim what does nothing.
+pub fn View.can_run<Msg>(v: View<Msg>, action: str) -> bool {
+    v.mem.keys.asked[0].set(true)
+    does(v.mem.keys.last, v.mem.keys.path, action)
+}
+
+/// The keys pressed so far of a shortcut that takes several, as `keys_of` shows them: `Ctrl+K`. For a
+/// line such as "Ctrl+K was pressed, waiting for another key".
+pub fn View.keys_held<Msg>(v: View<Msg>) -> str {
+    match v.mem.keys.map { .Some(map) => keymap.Chord { strokes: v.mem.keys.pending.strokes.clone() }.label(map.os, map.apple), .None => "" }
+}
+
+/// Runs an action as if its keys were pressed where the focus is, for components such as a menu whose
+/// rows are actions. While a popup has the focus, what the focus was on before gets it, too. If nothing
+/// there does the action, the outermost container that does it gets it.
+pub fn View.run<Msg>(mut v: View<Msg>, move action: keymap.Action) { v.mem.keys.queue.push(move action) }
+
+/// `View.run` for `on`.
+pub fn Cx.run<Msg>(mut cx: Cx<Msg>, name: str) { cx.actions.push(keymap.Action { name: name.clone() }) }
+
+// ---- the way of a key ----
+
+/// Whether the node at this place of the path may have the key.
+priv fn hears<Msg>(v: View<Msg>, place: u64) -> bool {
+    if v.keyed is .Some(r) && r.place < place { return false }
+    place >= v.plan.from && place < v.plan.reach && place < v.plan.near
+}
+
+/// How the way of a key ended.
+@derive(Copy, Eq) priv enum Taker { Nobody, Node, Shortcut }
+
+/// Sends what answers the key or the action. Call it when everything is declared.
+fn decide<Msg: Storable>(mut v: View<Msg>) -> Taker {
+    let keyed = std.mem.replace(mut v.keyed, .None)
+    let acted = std.mem.replace(mut v.acted, .None)
+    if v.ran { return .Shortcut }
+    if v.event.is_none() && v.had_event { return .Node }
+    if move keyed is .Some(r) {
+        let Reply { msg, .. } = move r
+        v.sent.push(move msg)
+        return .Node
+    }
+    if move acted is .Some(r) {
+        let Reply { msg, .. } = move r
+        v.sent.push(move msg)
+        return .Shortcut
+    }
+    if v.plan.holds { .Shortcut } else { .Nobody }
+}
+
+@derive(Copy) priv struct Reply<Msg> { place: u64, msg: Msg }
+
+/// Adds the other nodes inside `nodes[within]` that do actions, those further out first.
+fn Scene.add_others(s: Scene, mut path: Vec<u64>, within: u64) {
+    if s.mem.keys.now.handlers.is_empty() { return }
+    let doers: Set<u64> = Set.new()
+    for h in s.mem.keys.now.handlers { let _ = doers.insert(h.id) }
+    for id in path { let _ = doers.remove(id) }
+    if doers.is_empty() { return }
+    for i in within..s.nodes.len() {
+        let id = s.nodes[i].id
+        if doers.contains(id) && (within == 0 || s.is_inside(id, s.nodes[within].id)) { path.push(id) }
+    }
+}
+
+/// The nodes that a key passes which goes to the node `id`, and how many of them hear it. While nothing
+/// has the focus, no container is nearer than another, so all of them may do its action, but nothing
+/// behind a modal overlay.
+fn Scene.key_way(s: Scene, id: u64) -> (Vec<u64>, u64) {
+    let path = s.way_from(id)
+    let near = path.len()
+    if id == ROOT { s.add_others(mut path, s.scope()) }
+    (move path, near)
+}
+
+/// The nodes that an action passes which no key began, and how many of them are around the focus: from
+/// that outwards, and while it is in a popup from where it was before, too. Then all others, since who
+/// presses a button of a toolbar means what the button is for.
+fn Scene.action_way(s: Scene) -> (Vec<u64>, u64) {
+    let path = s.way_from(s.mem.focused() ?? ROOT)
+    let i = s.holders.len()
+    while i > 0 {
+        i -= 1
+        let h = s.holders[i]
+        if h.before == 0 || !path.contains(h.overlay) { continue }
+        for id in s.way_from(h.before) { if !path.contains(id) { path.push(id) } }
+    }
+    let near = path.len()
+    s.add_others(mut path, 0)
+    (move path, near)
+}
+
+/// Tells the next draw where the focus is.
+fn Scene.note_way(mut s: Scene) {
+    if s.mem.keys.now.handlers.is_empty() && s.mem.keys.map.is_none() { return }
+    let (path, near) = s.action_way()
+    s.mem.keys.path = move path
+    s.mem.keys.near = near
+}
+
+/// Whether something was drawn from what an action did in another tree than `nodes`, which was just drawn
+/// and stands in the memory already.
+fn Scene.is_way_outdated(mut s: Scene, mut nodes: Vec<Node>) -> bool {
+    if !s.mem.keys.asked[0].get() { return false }
+    std.mem.swap(mut s.nodes, mut nodes)
+    let moved = s.has_way_moved()
+    std.mem.swap(mut s.nodes, mut nodes)
+    moved || s.mem.keys.changed || !s.mem.keys.now.same(s.mem.keys.last)
+}
+
+/// `note_way`, if something was drawn from that. Returns whether an action goes another way now.
+fn Scene.has_way_moved(mut s: Scene) -> bool {
+    if !s.mem.keys.asked[0].get() { return false }
+    let path = s.mem.keys.path.clone()
+    let near = s.mem.keys.near
+    s.note_way()
+    path != s.mem.keys.path || near != s.mem.keys.near
+}
+
+/// What the shortcuts make of a key.
+priv struct Ahead {
+    /// What keys held back came to, now that this one follows.
+    first: Vec<keymap.KeyStep> = []
+    plan: Plan = Plan {}
+    /// The keys held back if nobody takes this one. `.None` if it says nothing about them.
+    pending: Option<keymap.PendingKeys> = .None
+    key: Key = Key { key: "" }
+}
+
+/// What the keys that are bound make of `event` on its `path`, before anything hears it.
+fn Scene.look_ahead(s: Scene, event: Event, path: Vec<u64>, near: u64) -> Ahead {
+    let nothing = Ahead {}
+    let k = match event.input {
+        .Key(k) if k.down => k.clone()
+        .Submit => Key { key: "Enter" }
+        _ => return move nothing
+    }
+    let e = k.as_event(s.mem.env)
+    let (focus, secret) = s.key_focus(event.id)
+    if secret && keymap.secure_field_keeps(e, s.mem.env.apple_keys()) { return Ahead { plan: Plan { secret: true } } }
+    let .Some(map) = s.mem.keys.map else { return move nothing }
+    let .Some(stroke) = e.keystroke() else { return move nothing }
+    let (chain, places) = chain_on(s.mem.keys.now, path, near)
+    let pending = s.mem.keys.pending.clone()
+    let began = pending.waiting()
+    let steps = map.press(mut pending, stroke, chain, focus, key_time(s.mem), k.repeat)
+    let last = steps.pop() ?? keymap.KeyStep.Pass { stroke }
+    let plan = Plan {}
+    match last {
+        .Run { action, chord } => if does(s.mem.keys.now, path, action.name) {
+            // Once a chord has begun its keys are nobody else's.
+            plan.reach = if chord.strokes.len() > 1 { 0 } else { reach_of(map, chord.strokes, false, chain, places) }
+            plan.run = .Some(action.clone())
+        }
+        .Hold => {
+            let more = pending.waiting() && !k.repeat
+            plan.holds = true
+            plan.reach = if began || pending.ended is .Some(_) { 0 } else if more { reach_of(map, pending.strokes, true, chain, places) } else { FAR }
+        }
+        .Pass { .. } => {}
+    }
+    Ahead { first: move steps, plan: move plan, pending: .Some(move pending), key: move k }
+}
+
+/// The place of the innermost node whose context binds `strokes`, or with `longer` a chord that begins
+/// with them. `FAR` if only the root does.
+priv fn reach_of(map: keymap.Keymap, strokes: Vec<keymap.Keystroke>, longer: bool, chain: Vec<keymap.KeyContext>, places: Vec<u64>) -> u64 {
+    for i in 0..chain.len() {
+        for b in map.bindings {
+            let .Some(where_) = b.context else { continue }
+            if (b.chord.strokes.len() > strokes.len()) == longer && b.chord.starts_with(strokes) && where_.holds(chain[i]) { return places[i] }
+        }
+    }
+    FAR
+}
+
+/// What has the focus, as far as keys go, and whether it is a password.
+fn Scene.key_focus(s: Scene, id: u64) -> (keymap.KeyFocus, bool) {
+    let focus = keymap.KeyFocus { by_pointer: !s.mem.state(id).focus_visible }
+    let .Some(i) = s.find(id) else { return (focus, false) }
+    if s.nodes[i].content is .Field(f) {
+        focus.editing = true
+        focus.multiline = f.multiline
+        return (focus, f.purpose == .Password)
+    }
+    if s.nodes[i].wants & WANTS_TEXT != 0 {
+        focus.editing = true
+        focus.multiline = true
+        return (focus, false)
+    }
+    focus.control = s.nodes[i].content is .Control(_) || s.nodes[i].wants & WANTS_PRESS != 0
+    (focus, false)
+}
+
+/// Takes over what `look_ahead` found, when the key has gone its way.
+fn Scene.after_key(mut s: Scene, move ahead: Ahead, taker: Taker, id: u64) {
+    let Ahead { plan, pending, key, .. } = move ahead
+    let .Some(p) = move pending else { return }
+    if taker == .Node {
+        forget_chord(mut s.mem.keys)
+        return
+    }
+    if !p.waiting() { s.mem.keys.held.clear() }
+    if p.strokes.len() > s.mem.keys.held.len() {
+        s.mem.keys.held.push(Held { key: move key, from: plan.reach })
+        s.mem.keys.held_at = id
+    }
+    s.mem.keys.pending = move p
+}
+
+/// One draw for an event or an action. The app hears what comes of it, but nothing is shown yet.
+fn Scene.pass_through<S, Msg: Storable>(
+    mut s: Scene, move event: Option<Event>, move path: Vec<u64>, move plan: Plan, mut state: S,
+    draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (), mut cx: Cx<Msg>,
+) -> Taker {
+    let Drawn { sent, taker, .. } = s.hear(move event, move path, move plan, state, draw)
+    for msg in move sent { on(mut state, move msg, mut cx) }
+    taker
+}
+
+/// Works off keys that were held back, now that it is clear what they are.
+fn Scene.let_go<S, Msg: Storable>(
+    mut s: Scene, steps: Vec<keymap.KeyStep>, id: u64, mut state: S,
+    draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (), mut cx: Cx<Msg>,
+) {
+    if steps.is_empty() { return }
+    let (path, near) = s.key_way(id)
+    let typing = s.key_focus(id).0.editing
+    let held = std.mem.take(mut s.mem.keys.held)
+    let at: u64 = 0
+    for step in steps {
+        let from = at
+        at = std.num.min(at + (match step { .Run { chord, .. } => chord.strokes.len(), .Pass { .. } => 1, .Hold => 0 }), held.len())
+        if step is .Run { action, .. } && does(s.mem.keys.now, path, action.name) {
+            let _ = s.pass_through(.None, path.clone(), Plan { run: .Some(action.clone()) }, mut state, draw, on, mut cx)
+            continue
+        }
+        for i in from..at {
+            // What is further in heard it when it was pressed.
+            let h = held[i].clone()
+            if h.from < near { let _ = s.pass_through(.Some(Event { id, input: .Key(h.key.clone()) }), path.clone(), Plan { from: h.from, near, typing }, mut state, draw, on, mut cx) }
+        }
+    }
+    // The rest still waits.
+    s.mem.keys.held = [held[i].clone() for i in at..held.len()]
+}
+
+/// Runs the actions that components and the app asked for.
+fn Scene.run_queued<S, Msg: Storable>(
+    mut s: Scene, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (), mut cx: Cx<Msg>,
+) {
+    for _round in 0..ROUNDS {
+        let next = std.mem.take(mut s.mem.keys.queue)
+        next.append_move(std.mem.take(mut cx.actions))
+        if next.is_empty() { return }
+        let (path, _) = s.action_way()
+        for action in move next {
+            if does(s.mem.keys.now, path, action.name) { let _ = s.pass_through(.None, path.clone(), Plan { run: .Some(move action) }, mut state, draw, on, mut cx) }
+        }
+    }
+    s.mem.keys.queue.clear()
+    cx.actions.clear()
+}
+
+/// When keys that began a chord have waited long enough, or `.None` if none do.
+pub fn Scene.keys_wait(s: Scene) -> Option<f64> {
+    if s.mem.keys.pending.waiting() { .Some(s.mem.keys.pending.deadline_ms.to_f64()) } else { .None }
+}
+
+/// Gives up waiting for the rest of a chord: the keys pressed run what they run by themselves.
+pub fn Scene.expire_keys<S, Msg: Storable>(
+    mut s: Scene, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (), mut later: Vec<Later<Msg>>,
+) -> Update needs { Gauge } {
+    let cx = Cx.new<Msg>(s.mem.env)
+    let id = s.mem.keys.held_at
+    let path = s.way_from(id)
+    let (chain, _) = chain_on(s.mem.keys.now, path, path.len())
+    let (focus, _) = s.key_focus(id)
+    let steps: Vec<keymap.KeyStep> = []
+    let now = key_time(s.mem)
+    if s.mem.keys.map is .Some(map) { steps = map.expire(mut s.mem.keys.pending, chain, focus, now) }
+    s.let_go(steps, id, mut state, draw, on, mut cx)
+    if !s.mem.keys.pending.waiting() { s.mem.keys.held.clear() }
+    s.deliver_with(move cx, [], mut state, draw, on, mut later)
+}
+
+/// The node that gets Escape before the overlay `id` closes: the one that holds all keys, or the one with the
+/// focus if it is in there and wants it.
+fn Scene.escape_taker(s: Scene, id: u64) -> Option<u64> {
+    if s.mem.key_holder != 0 { return .Some(s.mem.key_holder) }
+    let .Some(at) = s.mem.focused() else { return .None }
+    let wanted = false
+    for on in s.way_from(at) {
+        if on == id { return if wanted { .Some(at) } else { .None } }
+        if s.find(on) is .Some(i) && s.nodes[i].wants & WANTS_ESCAPE != 0 { wanted = true }
+    }
+    .None
+}

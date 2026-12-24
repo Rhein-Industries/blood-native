@@ -410,12 +410,13 @@ check("until there is none", on_icon("progress", "icon", "off") == {"progress": 
 subprocess.run(["xdotool", "windowfocus", "--sync", windows()[0]])
 settle(300)
 check("a window with the keyboard does not call", on_icon("attention", "icon") == {"urgent": False}, badges)
-# Starting the app again gives its window the keyboard, so this comes another way.
-app.answer("call", "notify", "call", "A call")
+# Starting the app again gives its window the keyboard, and so does a press on a notification. One on a
+# button leaves it alone.
+app.answer("call", "notify", "call", "A call", "", "Later")
 look.away()
 settle(300)
 badges.clear()
-notices.signal("ActionInvoked", GLib.Variant("(us)", (next(numbers) - 1, "default")))
+notices.signal("ActionInvoked", GLib.Variant("(us)", (next(numbers) - 1, "-later")))
 check("another does", until(lambda: badges) and badges == [(f"application://{ID}.desktop", {"urgent": True})], badges)
 badges.clear()
 subprocess.run(["xdotool", "windowfocus", "--sync", windows()[0]])

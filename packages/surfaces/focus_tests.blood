@@ -1,0 +1,202 @@
+// Ported from nsh crates/nsh-core/src/core/tests/rust_windows.rs, crates/nsh-base/tests/base/sheet.rs and crates/nsh-testing/src/headless/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace surfaces
+
+priv fn root() -> Node { Node { id: 1 } }
+priv fn modal_at(depth: u64) -> Node { Node { id: 10, depth, role: .Dialog } }
+priv fn button(id: u64, depth: u64) -> Node { Node { id, depth, takes_press: true } }
+priv fn field(id: u64, depth: u64) -> Node { Node { id, depth, role: .Input } }
+
+/// A page with an opener (2) and a dialog with a title, a button (12) and a field (13).
+priv fn page() -> Vec<Node> { [root(), button(2, 1), modal_at(1), Node { id: 11, depth: 2 }, button(12, 2), field(13, 2)] }
+
+test "a dialog focuses its first enabled control" {
+    assert first_control(page(), 10) == .At(12)
+    let off: Vec<Node> = [root(), modal_at(1), Node { disabled: true, ..button(11, 2) }, field(12, 2)]
+    assert first_control(off, 10) == .At(12)
+    let bare: Vec<Node> = [root(), modal_at(1), Node { id: 11, depth: 2 }]
+    assert first_control(bare, 10) == .Nothing
+    assert first_control(bare, 99) == .Nothing
+}
+
+test "a field that focuses itself is left to do so, unless it cannot" {
+    let own: Vec<Node> = [root(), modal_at(1), button(11, 2), Node { auto_focus: true, ..field(12, 2) }]
+    assert first_control(own, 10) == .Itself
+    let off: Vec<Node> = [root(), modal_at(1), Node { auto_focus: true, disabled: true, ..field(11, 2) }, button(12, 2)]
+    assert first_control(off, 10) == .At(12)
+    let group: Vec<Node> = [
+        root(), modal_at(1), Node { id: 11, depth: 2, disabled: true }, Node { auto_focus: true, ..field(12, 3) }, button(13, 2)
+    ]
+    assert first_control(group, 10) == .At(13)
+    let shy: Vec<Node> = [root(), modal_at(1), Node { auto_focus: true, focusable: .Some(false), ..field(11, 2) }, button(12, 2)]
+    assert first_control(shy, 10) == .At(12)
+}
+
+test "being disabled reaches everything inside, but not into a dialog from outside" {
+    let outside: Vec<Node> = [Node { id: 1, disabled: true }, modal_at(1), Node { auto_focus: true, ..field(11, 2) }]
+    assert first_control(outside, 10) == .Itself
+    let itself: Vec<Node> = [root(), Node { disabled: true, ..modal_at(1) }, button(11, 2)]
+    assert first_control(itself, 10) == .Nothing
+    let nested: Vec<Node> = [
+        root(), modal_at(1), Node { id: 11, depth: 2, disabled: true }, Node { id: 12, depth: 3 }, button(13, 4), button(14, 2)
+    ]
+    assert first_control(nested, 10) == .At(14)
+}
+
+test "spans, hidden views, other dialogs and popups shown elsewhere hold no first control" {
+    let tree: Vec<Node> = [
+        root(), modal_at(1)
+        Node { id: 11, depth: 2 }, Node { id: 12, depth: 3, role: .Span, takes_press: true }
+        Node { id: 13, depth: 2, hidden: true }, button(14, 3)
+        Node { id: 20, depth: 2, role: .Dialog }, button(21, 3)
+        Node { id: 30, depth: 2, role: .Popup }, button(31, 3)
+        Node { id: 40, depth: 2, role: .Popup, host: .Some(1) }, button(41, 3)
+        button(50, 2)
+    ]
+    assert first_control(tree, 10) == .At(50)
+    // A dialog that draws its panel in a popup of its own.
+    let panel: Vec<Node> = [root(), modal_at(1), Node { id: 11, depth: 2, role: .Popup, host: .Some(10) }, button(12, 3)]
+    assert first_control(panel, 10) == .At(12)
+    let away: Vec<Node> = [root(), Node { id: 5, depth: 1, hidden: true }, modal_at(2), button(12, 3)]
+    assert first_control(away, 10) == .Nothing
+}
+
+test "Tab goes round the stops of the dialog it is in" {
+    let tree = page()
+    assert tab_neighbor(tree, 12, true, .None) == .Some(13)
+    assert tab_neighbor(tree, 13, true, .None) == .Some(12)
+    assert tab_neighbor(tree, 12, false, .None) == .Some(13)
+    // The page has one stop only: the dialog in it does not count.
+    assert tab_neighbor(tree, 2, true, .None) == .None
+    assert tab_neighbor(tree, 99, true, .None) == .None
+}
+
+test "Tab moves on from a view that is no stop itself, past what is closing" {
+    let tree: Vec<Node> = [
+        root(), button(2, 1), Node { id: 3, depth: 1, role: .Popup, host: .Some(1) }, button(4, 2), field(5, 1)
+        Node { id: 6, depth: 1, role: .Popup }, button(7, 2)
+    ]
+    assert tab_neighbor(tree, 2, true, .None) == .Some(4)
+    assert tab_neighbor(tree, 2, true, .Some(3)) == .Some(5)
+    assert tab_neighbor(tree, 3, true, .None) == .Some(4)
+    assert tab_neighbor(tree, 5, true, .None) == .Some(2)
+}
+
+test "a trap gives the focus once, waits for late content, and gives up in time" {
+    let t = focus_trap(10, .Some(2), true)
+    assert t.drawn(page(), .Some(2)) == .To(12)
+    assert t.drawn(page(), .Some(12)) == .Stay
+    let empty: Vec<Node> = [root(), button(2, 1), modal_at(1)]
+    let late = focus_trap(10, .Some(2), true)
+    // Meanwhile nothing under it has the focus.
+    assert late.drawn(empty, .Some(2)) == .Off
+    assert late.drawn(empty, .None) == .Stay
+    assert late.drawn(page(), .None) == .To(12)
+    let never = focus_trap(10, .None, true)
+    for _ in 0..3 { assert never.drawn(empty, .None) == .Stay }
+    assert never.drawn(page(), .None) == .Stay
+}
+
+test "a trap leaves the focus where the app or the user put it" {
+    let t = focus_trap(10, .Some(2), true)
+    assert t.drawn(page(), .Some(13)) == .Stay
+    assert t.drawn(page(), .Some(2)) == .Stay
+    let empty: Vec<Node> = [root(), button(2, 1), button(3, 1), modal_at(1)]
+    let moved = focus_trap(10, .Some(2), true)
+    assert moved.drawn(empty, .Some(2)) == .Off
+    assert moved.drawn(page(), .Some(3)) == .Stay
+    assert moved.drawn(page(), .Some(3)) == .Stay
+    // Where the app put it as the dialog opened is where it was all along.
+    let put = focus_trap(10, .Some(2), true)
+    assert put.drawn(empty, .Some(3)) == .Off
+    assert put.drawn(page(), .Some(3)) == .To(12)
+    // `auto_focus` off: a second Return must not press the opener again.
+    let quiet = focus_trap(10, .Some(2), false)
+    assert quiet.drawn(page(), .Some(2)) == .Off && quiet.drawn(page(), .None) == .Stay
+    assert quiet.tab(page(), .Some(2), true) == .To(12)
+    assert quiet.tab(page(), .None, false) == .To(13)
+    assert quiet.tab(page(), .Some(12), true) == .To(13)
+    // A phone keeps the focus, and its keyboard, where they are.
+    let phone = focus_trap(10, .Some(2), true, .Touch)
+    assert phone.drawn(page(), .Some(2)) == .Stay && phone.closed(page(), .Some(12)) == .To(2)
+}
+
+test "a closing dialog gives the focus back to what had it" {
+    let t = focus_trap(10, .Some(2), true)
+    assert t.closed(page(), .Some(12)) == .To(2)
+    // Also when the dialog is gone already, and the focus with it.
+    let after: Vec<Node> = [root(), button(2, 1), button(3, 1)]
+    assert t.closed(after, .Some(12)) == .To(2)
+    assert t.closed(after, .None) == .To(2)
+    // Another control took it.
+    assert t.closed(after, .Some(3)) == .Stay
+}
+
+test "a focus with nowhere to go back to is only taken off" {
+    let t = focus_trap(10, .Some(2), true)
+    let gone: Vec<Node> = [root(), modal_at(1), button(12, 2)]
+    assert t.closed(gone, .Some(12)) == .Off
+    let hidden: Vec<Node> = [root(), Node { id: 5, depth: 1, hidden: true }, button(2, 2), modal_at(1), button(12, 2)]
+    assert t.closed(hidden, .Some(12)) == .Off
+    assert t.closed(hidden, .None) == .Stay
+}
+
+test "the focus goes back only to what can take it" {
+    let t = focus_trap(10, .Some(2), true)
+    let off: Vec<Node> = [root(), Node { id: 5, depth: 1, disabled: true }, button(2, 2), modal_at(1), button(12, 2)]
+    assert t.closed(off, .Some(12)) == .Off && t.closed(off, .None) == .Stay
+    let plain: Vec<Node> = [root(), Node { id: 2, depth: 1 }]
+    assert t.closed(plain, .None) == .Stay
+    let input: Vec<Node> = [root(), field(2, 1)]
+    assert t.closed(input, .None) == .To(2)
+    // In a dialog that a disabled view is around, but that is not disabled itself.
+    let outer: Vec<Node> = [root(), Node { id: 5, depth: 1, disabled: true }, Node { id: 20, depth: 2, role: .Dialog }, button(2, 3)]
+    assert t.closed(outer, .None) == .To(2)
+}
+
+test "the focus does not go back under a dialog that is still in front" {
+    let outer = Node { id: 20, depth: 1, role: .Dialog }
+    let tree: Vec<Node> = [root(), button(2, 1), modal_at(1), button(12, 2), outer, button(21, 2)]
+    let t = focus_trap(10, .Some(2), true)
+    assert t.closed(tree, .None, .Some(20)) == .Stay
+    assert t.closed(tree, .Some(12), .Some(20)) == .Off
+    assert t.closed(tree, .None, .Some(10)) == .To(2)
+    let inner = focus_trap(10, .Some(21), true)
+    assert inner.closed(tree, .Some(12), .Some(20)) == .To(21)
+}
+
+test "a dialog that outlives the one it was opened from gives the focus back to where that would have" {
+    let sheet_trap = focus_trap(10, .Some(2), true)
+    let alert_trap = focus_trap(20, .Some(12), true)
+    let tree: Vec<Node> = [root(), button(2, 1), modal_at(1), button(12, 2), Node { id: 20, depth: 1, role: .Dialog }, button(21, 2)]
+    let other = alert_trap
+    alert_trap.outlive(sheet_trap, tree)
+    let after: Vec<Node> = [root(), button(2, 1), Node { id: 20, depth: 1, role: .Dialog }, button(21, 2)]
+    assert alert_trap.closed(after, .Some(21)) == .To(2)
+    assert other.closed(after, .Some(21)) == .Off
+    // One that was opened from the page keeps what it has.
+    let own = focus_trap(20, .Some(2), true)
+    own.outlive(focus_trap(10, .None, true), tree)
+    assert own.closed(after, .Some(21)) == .To(2)
+}
+
+test "trees with nothing in them have nowhere to go" {
+    let none: Vec<Node> = []
+    let t = focus_trap(10, .Some(2), true)
+    assert t.drawn(none, .Some(2)) == .Off && t.tab(none, .Some(2), true) == .Stay
+    assert t.closed(none, .Some(2)) == .Off && t.closed(none, .None) == .Stay
+    assert first_control(none, 10) == .Nothing && tab_neighbor(none, 1, true, .None) == .None
+    let alone: Vec<Node> = [modal_at(0)]
+    assert t.tab(alone, .None, false) == .Stay && !is_inside(alone, 1, 10) && is_inside(alone, 10, 10)
+}
+
+test "a dialog with very much in it is gone through once" {
+    let tree: Vec<Node> = [root(), button(2, 1), modal_at(1)]
+    // Disabled views in each other as deep as they come, then a long list.
+    for i in 0..20000 { tree.push(Node { id: 100 + i, depth: 2 + i, disabled: true }) }
+    for i in 0..100000 { tree.push(button(1000000 + i, 2)) }
+    let t = focus_trap(10, .Some(2), true)
+    assert t.drawn(tree, .Some(2)) == .To(1000000)
+    assert t.tab(tree, .Some(1000000), false) == .To(1099999)
+    assert t.tab(tree, .Some(1099999), true) == .To(1000000)
+    assert t.closed(tree, .Some(1099999)) == .To(2)
+}

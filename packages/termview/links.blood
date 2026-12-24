@@ -1,0 +1,174 @@
+/// Links in a terminal: those a program made (OSC 8) and addresses in the text. nsh has neither.
+namespace termview
+
+@derive(Eq, Show) pub struct Link {
+    pub uri: str
+    /// The program made it. Its text can be anything, so show where it leads.
+    pub made: bool
+    /// Its cells. Rows count from the first line of `View.line`.
+    pub bands: Vec<Band>
+}
+
+/// The schemes a terminal opens. A program can write any address, and some start programs.
+priv const SCHEMES: [str; 4] = ["https", "http", "mailto", "file"]
+
+/// Whether an address is one to open: a scheme this package knows, and no control characters.
+pub fn is_safe_link(uri: str) -> bool {
+    for i in 0..uri.len() { if uri.byte(i) < 32 || uri.byte(i) == 127 { return false } }
+    for s in SCHEMES { if has_scheme(uri, 0, s) && uri.len() > s.len() + 1 { return true } }
+    false
+}
+
+/// Whether `text` has `scheme` and a colon at `at`, in any case.
+priv fn has_scheme(text: str, at: u64, scheme: str) -> bool {
+    let end = at + scheme.len()
+    if end >= text.len() || text.byte(end) != ':' { return false }
+    for i in 0..scheme.len() { if text.byte(at + i) | 0x20 != scheme.byte(i) { return false } }
+    true
+}
+
+/// An address in a text, bytes `start` up to `end`.
+@derive(Copy, Eq, Show) pub struct Address { pub start: u64, pub end: u64 }
+
+/// Finds the addresses in a text: `https://`, `http://` and `file://` with what follows, and
+/// `mailto:` with an at sign. Punctuation after one is not part of it, nor is a bracket that was
+/// opened before.
+pub fn find_addresses(text: str) -> Vec<Address> {
+    let out: Vec<Address> = []
+    // Up to here there is no at sign, so that a text of many `mailto:` is not read again for each.
+    let no_mail = 0
+    let i = 0
+    while i < text.len() {
+        if i > 0 && is_scheme_byte(text.byte(i - 1)) {
+            i += 1
+            continue
+        }
+        let body = address_body(text, i)
+        let mail = body > 0 && has_scheme(text, i, "mailto")
+        if body > 0 && !(mail && body < no_mail) {
+            let end = address_end(text, body)
+            if end > body && (!mail || text[body..end].contains("@")) {
+                out.push(Address { start: i, end })
+                i = end
+                continue
+            }
+            if mail { no_mail = end }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn is_scheme_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '+' || b == '_' }
+
+/// Where an address that starts at `at` goes on after its scheme, or 0.
+priv fn address_body(text: str, at: u64) -> u64 {
+    if has_scheme(text, at, "mailto") { return at + 7 }
+    for s in ["https", "http", "file"] {
+        let slashes = at + s.len() + 1
+        if has_scheme(text, at, s) && slashes + 1 < text.len() && text.byte(slashes) == '/' && text.byte(slashes + 1) == '/' { return slashes + 2 }
+    }
+    0
+}
+
+priv fn address_end(text: str, from: u64) -> u64 {
+    let end = from
+    let round: u64 = 0
+    let square: u64 = 0
+    while end < text.len() {
+        let b = text.byte(end)
+        if b <= 32 || b == 127 || b == '"' || b == '<' || b == '>' || b == '`' || b == '|' || b == '{' || b == '}' { break }
+        if b == '(' { round += 1 }
+        if b == '[' { square += 1 }
+        if b == ')' {
+            if round == 0 { break }
+            round -= 1
+        }
+        if b == ']' {
+            if square == 0 { break }
+            square -= 1
+        }
+        // The signs a drawn frame is made of, and spaces and punctuation of Asian scripts.
+        if b >= 0xe2 {
+            let c: u32 = std.text.decode_char(text, end).c
+            if c >= 0x2500 && c <= 0x259f || c >= 0x3000 && c <= 0x3011 || c == 0xff0c || c == 0xff09 { break }
+        }
+        end += 1
+    }
+    while end > from {
+        let b = text.byte(end - 1)
+        if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '\'' || b == '*' { end -= 1 } else { break }
+    }
+    end
+}
+
+/// The link at a point, one that is safe to open.
+pub fn View.link_at(v: View, at: layout.Point) -> Option<Link> {
+    let g = v.grid
+    let bottom = g.frame.y + g.frame.h
+    if at.x < g.frame.x || at.x >= g.frame.x + g.cell.w * g.size.cols.to_f64() || at.y < std.num.max(g.top(), g.frame.y) || at.y >= bottom { return .None }
+    let spot = g.spot(at)
+    let row = first_row(v) + spot.row
+    let above = if v.term.is_alt_screen() { v.term.primary.scrollback_len() } else { 0 }
+    let found = on_screen(v.term) { s => link_in(s, row, spot.col) }
+    let .Some(link) = found else { return .None }
+    if !is_safe_link(link.uri) { return .None }
+    for b in mut link.bands { b.row += above }
+    .Some(link)
+}
+
+priv fn link_in(s: vt.Screen, row: u64, col: u64) -> Option<Link> {
+    for l in line_of(s, row).links {
+        if col >= l.start && col < l.end { return .Some(Link { uri: l.uri.clone(), made: true, bands: made_bands(s, row, l) }) }
+    }
+    let j = joined(s, row)
+    let cell = (row - j.row) * s.cols + col
+    for a in find_addresses(j.text) {
+        let (from, to) = joined_cells(j, a.start, a.end)
+        if cell < from || cell >= to { continue }
+        return .Some(Link { uri: j.text[a.start..a.end].clone(), made: false, bands: bands_of(j.row, from, to, s.cols) })
+    }
+    .None
+}
+
+/// Cells `from` up to `to`, counted from the start of row `first`, row by row.
+priv fn bands_of(first: u64, from: u64, to: u64, cols: u64) -> Vec<Band> {
+    let out: Vec<Band> = []
+    let at = from
+    while at < to {
+        let end = std.num.min(to, (at / cols + 1) * cols)
+        out.push(Band { row: first + at / cols, start: at % cols, end: at % cols + (end - at) })
+        at = end
+    }
+    out
+}
+
+/// The cells of a link a program made. It goes on in the next row when it reaches the edge, for as
+/// many rows as are looked at for an address in the text.
+priv fn made_bands(s: vt.Screen, row: u64, link: LinkSpan) -> Vec<Band> {
+    let out: Vec<Band> = [Band { row, start: link.start, end: link.end }]
+    let up = row
+    while up > 0 && row - up < JOIN_MOST && out[out.len() - 1].start == 0 {
+        up -= 1
+        let .Some(b) = same_link(s, up, link, true) else { break }
+        out.push(b)
+    }
+    out.reverse()
+    let down = row
+    while down + 1 < s.pages.total_rows && down - row < JOIN_MOST && out[out.len() - 1].end == s.cols {
+        down += 1
+        let .Some(b) = same_link(s, down, link, false) else { break }
+        out.push(b)
+    }
+    out
+}
+
+/// The part of a link in another row: at the end of the row, or at its start.
+priv fn same_link(s: vt.Screen, row: u64, link: LinkSpan, at_end: bool) -> Option<Band> {
+    for l in line_of(s, row).links {
+        if l.uri == link.uri && l.id == link.id && (if at_end { l.end == s.cols } else { l.start == 0 }) {
+            return .Some(Band { row, start: l.start, end: l.end })
+        }
+    }
+    .None
+}

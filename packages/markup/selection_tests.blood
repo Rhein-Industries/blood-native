@@ -1,0 +1,615 @@
+// Ported from nsh crates/nsh-core/src/selection.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Tests of a selection over the texts of a view: presses, drags, handles, keys and copies.
+namespace markup
+
+/// Texts in a font whose characters are all `width` wide, on lines of 20 that end at a line break.
+struct FakeTexts { texts: SelectionTexts, width: f64 = 8.0, dictionary: Vec<str> = [] }
+
+impl TextPlaces for FakeTexts {
+    fn offset_at(places: Self, text: u64, point: layout.Point) -> u64 {
+        let content = places.texts.texts[text].content
+        let frame = places.texts.texts[text].frame
+        let row = std.f64.floor(std.num.max<f64>((point.y - frame.y) / 20.0, 0.0)).to_u64()
+        let at: u64 = 0
+        for _ in 0..row {
+            let end = find_byte(content, at, '\n')
+            if end == content.len() { break }
+            at = end + 1
+        }
+        let column = std.f64.round(std.num.max<f64>((point.x - frame.x) / places.width, 0.0)).to_u64()
+        for _ in 0..column {
+            if at == content.len() || content.byte(at) == '\n' { break }
+            at += char_len(std.text.scalar_at(content, at))
+        }
+        at
+    }
+
+    fn range_bounds(places: Self, text: u64, range: TextRange) -> Option<layout.Rect> {
+        let content = places.texts.texts[text].content
+        let frame = places.texts.texts[text].frame
+        let (row, column) = row_and_column(content, range.start)
+        let (last_row, last_column) = row_and_column(content, range.end)
+        let y = frame.y + row * 20.0
+        let h = (last_row - row + 1.0) * 20.0
+        if row != last_row { return .Some(layout.Rect { x: frame.x, y, w: frame.w, h }) }
+        .Some(layout.Rect { x: frame.x + column * places.width, y, w: (last_column - column) * places.width, h })
+    }
+
+    fn word_at(places: Self, run: str, at: u64) -> Option<TextRange> {
+        for word in places.dictionary {
+            for start in 0..run.len() { if start <= at && at < start + word.len() && start + word.len() <= run.len() && run.is_char_boundary(start) && run.is_char_boundary(start + word.len()) && cut(run, start, start + word.len()) == word { return .Some(TextRange { start, end: start + word.len() }) } }
+        }
+        .None
+    }
+}
+
+priv fn row_and_column(content: str, offset: u64) -> (f64, f64) {
+    let (row, column): (f64, f64) = (0.0, 0.0)
+    let at: u64 = 0
+    while at < offset {
+        if content.byte(at) == '\n' {
+            row += 1.0
+            column = 0.0
+        } else {
+            column += 1.0
+        }
+        at += char_len(std.text.scalar_at(content, at))
+    }
+    (row, column)
+}
+
+/// A text of a [[FakeTexts]] with its frame.
+fn fake(content: str, x: f64, y: f64, w: f64, h: f64) -> SelectionText { SelectionText { content: owned(content), frame: layout.Rect { x, y, w, h } } }
+
+/// The texts, each with its place in them as its key.
+fn fakes(texts: Vec<SelectionText>) -> FakeTexts {
+    let keyed = texts.clone()
+    for i in 0..keyed.len() { keyed[i].key = i }
+    FakeTexts { texts: SelectionTexts { texts: move keyed } }
+}
+
+/// The texts, those in `parts` going on where the one before them ends.
+fn fakes_wrapped(texts: Vec<SelectionText>, parts: Vec<u64>) -> FakeTexts {
+    let out = fakes(texts)
+    for i in parts { out.texts.texts[i].continues = true }
+    move out
+}
+
+/// Three texts in a column: one line, two lines, one line, with gaps.
+fn fake_column() -> FakeTexts { fakes([fake("Hello world", 0.0, 0.0, 200.0, 20.0), fake("Second line\nmore text", 0.0, 40.0, 200.0, 40.0), fake("Last", 0.0, 100.0, 200.0, 20.0)]) }
+
+/// A line, one that is wrapped into two texts, and another line.
+fn fake_wrap() -> FakeTexts { fakes_wrapped([fake("first line", 0.0, 0.0, 200.0, 20.0), fake("a long li", 0.0, 20.0, 200.0, 20.0), fake("ne wrapped", 0.0, 40.0, 200.0, 20.0), fake("last", 0.0, 60.0, 200.0, 20.0)], [2]) }
+
+fn position(text: u64, offset: u64) -> TextPosition { TextPosition { text, offset } }
+
+fn click(mut m: SelectionModel, f: FakeTexts, x: f64, y: f64, clicks: u32) -> bool { m.press(f.texts, f, layout.Point { x, y }, clicks, false) }
+
+fn shift_click(mut m: SelectionModel, f: FakeTexts, x: f64, y: f64) -> bool { m.press(f.texts, f, layout.Point { x, y }, 1, true) }
+
+fn drag_to(mut m: SelectionModel, f: FakeTexts, x: f64, y: f64) -> bool { m.drag(f.texts, f, layout.Point { x, y }) }
+
+fn press_key(mut m: SelectionModel, f: FakeTexts, movement: Movement, forward: bool) -> bool { m.extend(f.texts, f, movement, forward) }
+
+/// A selection of nothing at `offset` of `text`, for keys to extend.
+fn caret_in(f: FakeTexts, text: u64, offset: u64) -> SelectionModel {
+    let m = SelectionModel.new()
+    m.select_range(f.texts, position(text, offset), position(text, offset))
+    move m
+}
+
+fn shown_position(at: Option<TextPosition>) -> str { if at is .Some(p) { "${p.text}:${p.offset}" } else { "none" } }
+
+/// The ends of a selection as `text:offset text:offset`.
+fn shown_ends(m: SelectionModel) -> str {
+    let .Some((start, end)) = m.bounds() else { return "none" }
+    "${shown_position(.Some(start))} ${shown_position(.Some(end))}"
+}
+
+/// The selected parts as `text:start-end`.
+fn shown_ranges(m: SelectionModel, f: FakeTexts) -> str {
+    let out = ""
+    for r in m.ranges(f.texts) {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${r.text}:${r.start}-${r.end}")
+    }
+    move out
+}
+
+fn shown_box(box: Option<layout.Rect>) -> str {
+    let .Some(b) = box else { return "none" }
+    "${b.x} ${b.y} ${b.w} ${b.h}"
+}
+
+/// Where the focus goes while the key moves it.
+fn key_stops(mut m: SelectionModel, f: FakeTexts, movement: Movement, forward: bool) -> str {
+    let out = ""
+    while press_key(mut m, f, movement, forward) {
+        if !out.is_empty() { out.push(" ") }
+        out.push(shown_position(m.focus()))
+    }
+    move out
+}
+
+test "one click puts the start" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    assert m.is_empty()
+    assert click(mut m, f, 17.0, 5.0, 1)
+    assert m.is_empty()
+    assert shown_ends(m) == "0:2 0:2"
+    assert shown_ranges(m, f) == ""
+    assert m.text(f.texts) == ""
+}
+
+test "drags forward and backward across texts" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    click(mut m, f, 16.0, 5.0, 1)
+    assert drag_to(mut m, f, 24.0, 105.0)
+    assert shown_ends(m) == "0:2 2:3"
+    assert shown_ranges(m, f) == "0:2-11 1:0-21 2:0-3"
+    assert m.text(f.texts) == "llo world\n\nSecond line\nmore text\n\nLas"
+    // The same point changes nothing.
+    assert !drag_to(mut m, f, 24.0, 105.0)
+
+    let back = SelectionModel.new()
+    click(mut back, f, 24.0, 105.0, 1)
+    drag_to(mut back, f, 16.0, 5.0)
+    assert shown_ends(back) == "0:2 2:3"
+    assert shown_ranges(back, f) == "0:2-11 1:0-21 2:0-3"
+    assert shown_position(back.focus()) == "0:2"
+}
+
+test "the box around the selection has the part of each text" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    assert shown_box(m.selected_bounds(f.texts, f)) == "none"
+    click(mut m, f, 16.0, 5.0, 1)
+    assert shown_box(m.selected_bounds(f.texts, f)) == "none"
+    drag_to(mut m, f, 40.0, 5.0)
+    assert m.selected_bounds(f.texts, f) is .Some(line) && line.x == 16.0 && line.y == 0.0 && line.w == 24.0 && line.h == 20.0
+    drag_to(mut m, f, 24.0, 105.0)
+    assert m.selected_bounds(f.texts, f) is .Some(all) && all.x == 0.0 && all.y == 0.0 && all.w == 200.0 && all.h == 120.0
+}
+
+test "a drag without a press does nothing" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    assert !drag_to(mut m, f, 10.0, 10.0)
+    assert shown_ends(m) == "none"
+}
+
+test "a double click selects and drags by words" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    assert click(mut m, f, 56.0, 5.0, 2)
+    assert shown_ends(m) == "0:6 0:11"
+    assert m.text(f.texts) == "world"
+    // Into the next text: to the end of the word there.
+    drag_to(mut m, f, 9.0, 45.0)
+    assert shown_ends(m) == "0:6 1:6"
+    // Back before the first word: from the start of the word there to the end of the first.
+    drag_to(mut m, f, 8.0, 5.0)
+    assert shown_ends(m) == "0:0 0:11"
+    assert m.text(f.texts) == "Hello world"
+    // Back in the first word: only it.
+    drag_to(mut m, f, 64.0, 5.0)
+    assert shown_ends(m) == "0:6 0:11"
+}
+
+test "a double click past the end of a line selects its last word" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    click(mut m, f, 150.0, 45.0, 2)
+    assert m.text(f.texts) == "line"
+    click(mut m, f, 150.0, 5.0, 2)
+    assert m.text(f.texts) == "world"
+}
+
+test "a triple click selects and drags by paragraphs" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    click(mut m, f, 20.0, 65.0, 3)
+    assert shown_ends(m) == "1:0 1:21"
+    drag_to(mut m, f, 8.0, 105.0)
+    assert shown_ends(m) == "1:0 2:4"
+    assert m.text(f.texts) == "Second line\nmore text\n\nLast"
+    drag_to(mut m, f, 8.0, 5.0)
+    assert shown_ends(m) == "0:0 1:21"
+}
+
+test "a click with Shift goes on from the start" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    click(mut m, f, 16.0, 5.0, 1)
+    assert shift_click(mut m, f, 24.0, 105.0)
+    assert shown_ends(m) == "0:2 2:3"
+    // Again, before the start.
+    shift_click(mut m, f, 8.0, 5.0)
+    assert shown_ends(m) == "0:1 0:2"
+    // By words after a double click.
+    click(mut m, f, 56.0, 5.0, 2)
+    shift_click(mut m, f, 8.0, 105.0)
+    assert shown_ends(m) == "0:6 2:4"
+    // Without a selection it is a click.
+    let fresh = SelectionModel.new()
+    shift_click(mut fresh, f, 16.0, 5.0)
+    assert shown_ends(fresh) == "0:2 0:2"
+}
+
+test "a long press selects a word" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    assert m.select_word_at(f.texts, f, layout.Point { x: 10.0, y: 65.0 })
+    assert m.text(f.texts) == "more"
+}
+
+test "a long press selects a hostname whole, a double click a word of it" {
+    let f = fakes([fake("Open demo-app.pages.dev now.", 0.0, 0.0, 300.0, 20.0)])
+    let m = SelectionModel.new()
+    assert m.select_word_at(f.texts, f, layout.Point { x: 44.0, y: 10.0 })
+    assert m.text(f.texts) == "demo-app.pages.dev"
+    click(mut m, f, 44.0, 10.0, 2)
+    assert m.text(f.texts) == "demo"
+    drag_to(mut m, f, 124.0, 10.0)
+    assert m.text(f.texts) == "demo-app.pages"
+}
+
+test "a double click selects a word of the dictionary" {
+    let f = fakes([fake("\u{8bf7}\u{9009}\u{62e9}\u{8fd9}", 0.0, 0.0, 100.0, 20.0)])
+    f.dictionary = ["\u{9009}\u{62e9}"]
+    let m = SelectionModel.new()
+    click(mut m, f, 17.0, 5.0, 2)
+    assert m.text(f.texts) == "\u{9009}\u{62e9}"
+    click(mut m, f, 1.0, 5.0, 2)
+    assert m.text(f.texts) == "\u{8bf7}"
+}
+
+test "handles move their end and change roles when they pass" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    assert !m.move_handle(f.texts, f, .End, layout.Point { x: 0.0, y: 0.0 })
+    assert m.select_all(f.texts)
+    assert shown_ends(m) == "0:0 2:4"
+    assert m.move_handle(f.texts, f, .End, layout.Point { x: 16.0, y: 5.0 })
+    assert shown_ends(m) == "0:0 0:2"
+    assert m.move_handle(f.texts, f, .Start, layout.Point { x: 8.0, y: 45.0 })
+    assert shown_ends(m) == "0:2 1:1"
+    assert m.text(f.texts) == "llo world\n\nS"
+    // The start handle passed the end: it is the end now.
+    assert m.move_handle(f.texts, f, .End, layout.Point { x: 24.0, y: 5.0 })
+    assert shown_ends(m) == "0:2 0:3"
+}
+
+test "ranges are put at whole characters, and a text that is not there clears" {
+    // U+524D, an emoji of four bytes, U+65E5 and U+672C.
+    let f = fakes([fake("\u{524d}\u{1f600}\u{65e5}\u{672c}", 0.0, 0.0, 100.0, 20.0)])
+    let m = SelectionModel.new()
+    assert m.select_range(f.texts, position(0, 5), position(0, 99))
+    assert !m.select_range(f.texts, position(0, 3), position(0, 13))
+    assert m.text(f.texts) == "\u{1f600}\u{65e5}\u{672c}"
+    assert m.start_offset(f.texts) == 3
+    m.select_range(f.texts, position(0, 7), position(0, 3))
+    assert m.text(f.texts) == "\u{1f600}"
+    assert m.select_range(f.texts, position(1, 0), position(0, 1))
+    assert m.is_empty()
+}
+
+test "a character of several bytes is never cut" {
+    let f = fakes([fake("a\u{1f600}b c", 0.0, 0.0, 200.0, 20.0)])
+    let m = SelectionModel.new()
+    click(mut m, f, 9.0, 5.0, 2)
+    assert shown_ends(m) == "0:1 0:5"
+    assert m.text(f.texts) == "\u{1f600}"
+    click(mut m, f, 0.0, 5.0, 1)
+    drag_to(mut m, f, 16.0, 5.0)
+    assert m.text(f.texts) == "a\u{1f600}"
+    let places: Vec<(u64, u64)> = [(0, 0), (1, 1), (2, 1), (4, 1), (5, 5), (6, 6), (9, 6)]
+    for (offset, at) in places { assert snapped("a\u{1f600}b", offset) == at }
+}
+
+test "all is selected and cleared" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    assert m.select_all(f.texts)
+    assert !m.select_all(f.texts)
+    assert shown_ranges(m, f) == "0:0-11 1:0-21 2:0-4"
+    assert m.clear()
+    assert !m.clear()
+    assert shown_ends(m) == "none"
+    let none = fakes([])
+    assert !m.select_all(none.texts)
+    assert !click(mut m, none, 0.0, 0.0, 1)
+}
+
+test "texts that change clamp the selection or clear it" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    click(mut m, f, 16.0, 5.0, 1)
+    drag_to(mut m, f, 24.0, 105.0)
+    let shorter = fakes([fake("Hello world", 0.0, 0.0, 200.0, 20.0), fake("Second", 0.0, 40.0, 200.0, 20.0), fake("L", 0.0, 100.0, 200.0, 20.0)])
+    assert m.texts_changed(shorter.texts)
+    assert shown_ends(m) == "0:2 2:1"
+    assert !m.texts_changed(shorter.texts)
+    let fewer = fakes([fake("Hello world", 0.0, 0.0, 200.0, 20.0)])
+    assert m.texts_changed(fewer.texts)
+    assert shown_ends(m) == "none"
+    assert !m.texts_changed(fewer.texts)
+}
+
+priv fn fake_line(content: str) -> FakeTexts { fakes([fake(content, 0.0, 0.0, 200.0, 20.0)]) }
+
+test "other text in the same view clears the selection" {
+    let f = fake_line("Hello world")
+    let m = SelectionModel.new()
+    click(mut m, f, 16.0, 5.0, 1)
+    drag_to(mut m, f, 48.0, 5.0)
+    assert m.text(f.texts) == "llo "
+    // Text that comes after it, or changes there, leaves it.
+    assert !m.texts_changed(fake_line("Hello world, and more").texts)
+    assert !m.texts_changed(fake_line("Hello there").texts)
+    assert shown_ends(m) == "0:2 0:6"
+    // Another message in the same view.
+    assert m.texts_changed(fake_line("Good morning").texts)
+    assert shown_ends(m) == "none"
+}
+
+/// `f` with these keys.
+priv fn with_keys(f: FakeTexts, keys: Vec<u64>) -> FakeTexts {
+    let out = f.clone()
+    for i in 0..keys.len() { out.texts.texts[i].key = keys[i] }
+    move out
+}
+
+test "a selection follows its texts by their keys" {
+    let f = with_keys(fake_column(), [10, 20, 30])
+    let m = SelectionModel.new()
+    click(mut m, f, 0.0, 45.0, 1)
+    drag_to(mut m, f, 16.0, 105.0)
+    assert shown_ends(m) == "1:0 2:2"
+    // A text comes before them.
+    let more = with_keys(fakes([fake("New", 0.0, 0.0, 200.0, 20.0), fake("Hello world", 0.0, 30.0, 200.0, 20.0), fake("Second line\nmore text", 0.0, 70.0, 200.0, 40.0), fake("Last", 0.0, 130.0, 200.0, 20.0)]), [5, 10, 20, 30])
+    assert m.texts_changed(more.texts)
+    assert shown_ends(m) == "2:0 3:2"
+    assert m.text(more.texts) == "Second line\nmore text\n\nLa"
+    // The text of an end goes, and the selection with it.
+    let gone = with_keys(fakes([fake("New", 0.0, 0.0, 200.0, 20.0), fake("Second line\nmore text", 0.0, 70.0, 200.0, 40.0)]), [5, 20])
+    assert m.texts_changed(gone.texts)
+    assert shown_ends(m) == "none"
+}
+
+test "texts that change places take the ends of a selection with them" {
+    let f = with_keys(fake_column(), [10, 20, 30])
+    let m = SelectionModel.new()
+    click(mut m, f, 16.0, 5.0, 1)
+    drag_to(mut m, f, 16.0, 45.0)
+    assert shown_ends(m) == "0:2 1:2"
+    // The same places are selected, from the other end.
+    let swapped = with_keys(fakes([fake("Second line", 0.0, 0.0, 200.0, 20.0), fake("Hello world", 0.0, 40.0, 200.0, 20.0)]), [20, 10])
+    assert m.texts_changed(swapped.texts)
+    assert m.key_ends(swapped.texts) == .Some(((10, 2), (20, 2)))
+    assert !m.texts_changed(swapped.texts)
+}
+
+test "a word stays the unit of a drag while its texts move" {
+    let f = with_keys(fake_column(), [10, 20, 30])
+    let m = SelectionModel.new()
+    click(mut m, f, 56.0, 5.0, 2)
+    let moved = with_keys(fakes([fake("New", 0.0, 0.0, 200.0, 20.0), fake("Hello world", 0.0, 30.0, 200.0, 20.0)]), [5, 10])
+    assert m.texts_changed(moved.texts)
+    drag_to(mut m, moved, 8.0, 35.0)
+    assert m.text(moved.texts) == "Hello world"
+}
+
+test "the two ends keep the order that they were made in" {
+    let f = with_keys(fake_column(), [10, 20, 30])
+    let m = SelectionModel.new()
+    assert m.key_ends(f.texts) is .None
+    // A drag upwards, from the last text back into the second.
+    click(mut m, f, 16.0, 105.0, 1)
+    assert m.key_ends(f.texts) is .None
+    drag_to(mut m, f, 8.0, 45.0)
+    assert m.key_ends(f.texts) == .Some(((30, 2), (20, 1)))
+}
+
+test "the rows to keep are those of the ends" {
+    let f = with_keys(fake_column(), [10, 20, 30])
+    let m = SelectionModel.new()
+    assert m.kept_keys().is_empty()
+    click(mut m, f, 4.0, 105.0, 1)
+    assert m.kept_keys() == [30]
+    drag_to(mut m, f, 4.0, 4.0)
+    assert m.kept_keys() == [10, 30]
+    m.clear()
+    assert m.kept_keys().is_empty()
+}
+
+test "a wrapped line is one paragraph, and a word that a wrap cut is one word" {
+    let f = fake_wrap()
+    let m = SelectionModel.new()
+    click(mut m, f, 16.0, 45.0, 3)
+    assert shown_ends(m) == "1:0 2:10"
+    assert m.text(f.texts) == "a long line wrapped"
+    // A text alone on its line is its own paragraph.
+    click(mut m, f, 8.0, 5.0, 3)
+    assert m.text(f.texts) == "first line"
+    // At the end of the first part and at the start of the second.
+    click(mut m, f, 60.0, 25.0, 2)
+    assert m.text(f.texts) == "line"
+    click(mut m, f, 8.0, 45.0, 2)
+    assert m.text(f.texts) == "line"
+    // The next text does not go on with this one.
+    click(mut m, f, 60.0, 5.0, 2)
+    assert m.text(f.texts) == "line"
+    assert shown_ends(m) == "0:6 0:10"
+}
+
+test "a token that a wrap cut after a hyphen is one word" {
+    let f = fakes_wrapped([fake("Open demo-", 0.0, 0.0, 80.0, 20.0), fake("app.pages.dev now.", 0.0, 20.0, 144.0, 20.0)], [1])
+    let m = SelectionModel.new()
+    m.select_word_at(f.texts, f, layout.Point { x: 44.0, y: 5.0 })
+    assert m.text(f.texts) == "demo-app.pages.dev"
+    assert shown_ends(m) == "0:5 1:13"
+    m.select_word_at(f.texts, f, layout.Point { x: 4.0, y: 25.0 })
+    assert m.text(f.texts) == "demo-app.pages.dev"
+    click(mut m, f, 44.0, 5.0, 2)
+    assert m.text(f.texts) == "demo"
+}
+
+test "keys do nothing before a press" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    assert !press_key(mut m, f, .Character, true)
+    assert shown_ends(m) == "none"
+    assert m.focus_caret(f.texts, f) is .None
+}
+
+test "a character key extends from a press and goes on into other texts" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    click(mut m, f, 72.0, 5.0, 1)
+    assert shown_position(m.focus()) == "0:9"
+    for _ in 0..2 { assert press_key(mut m, f, .Character, true) }
+    assert m.text(f.texts) == "ld"
+    // The end of a text and the start of the next one: the break between them.
+    assert press_key(mut m, f, .Character, true)
+    assert shown_position(m.focus()) == "1:0"
+    assert press_key(mut m, f, .Character, true)
+    assert m.text(f.texts) == "ld\n\nS"
+    // Back past where it started, which stays.
+    for _ in 0..6 { press_key(mut m, f, .Character, false) }
+    assert shown_ends(m) == "0:7 0:9"
+    assert m.text(f.texts) == "or"
+    // Nothing moves at the ends of the texts.
+    let first = caret_in(f, 0, 0)
+    assert !press_key(mut first, f, .Character, false)
+    let last = caret_in(f, 2, 4)
+    assert !press_key(mut last, f, .Character, true)
+}
+
+test "a character key takes what a reader counts as a character" {
+    // An accent, a flag, a skin tone and a line break of two characters.
+    let f = fakes([fake("e\u{301}\u{1f1e9}\u{1f1ea}\u{1f44d}\u{1f3fd}\r\nx", 0.0, 0.0, 200.0, 40.0)])
+    let m = caret_in(f, 0, 0)
+    assert key_stops(mut m, f, .Character, true) == "0:3 0:11 0:19 0:21 0:22"
+    assert key_stops(mut m, f, .Character, false) == "0:21 0:19 0:11 0:3 0:0"
+}
+
+test "a character key runs on over a wrap" {
+    let f = fake_wrap()
+    let m = caret_in(f, 1, 8)
+    press_key(mut m, f, .Character, true)
+    assert shown_position(m.focus()) == "1:9"
+    // The next part starts where this one ends: a character more.
+    press_key(mut m, f, .Character, true)
+    assert shown_position(m.focus()) == "2:1"
+    assert m.text(f.texts) == "in"
+    press_key(mut m, f, .Character, false)
+    press_key(mut m, f, .Character, false)
+    assert shown_position(m.focus()) == "1:8"
+}
+
+test "a word key goes over spaces and punctuation to the edge of a word" {
+    let f = fakes([fake("foo, bar.baz  ", 0.0, 0.0, 200.0, 20.0), fake("  next \u{65e5}\u{672c}", 0.0, 20.0, 200.0, 20.0)])
+    let m = caret_in(f, 0, 0)
+    assert key_stops(mut m, f, .Word, true) == "0:3 0:8 0:12 1:6 1:10 1:13"
+    assert key_stops(mut m, f, .Word, false) == "1:10 1:7 1:2 0:9 0:5 0:0"
+}
+
+test "a line key keeps its x over short lines and texts" {
+    let f = fakes([fake("a long first line\nab\nanother long line", 0.0, 0.0, 200.0, 60.0), fake("x", 0.0, 70.0, 200.0, 20.0), fake("the last long line", 0.0, 100.0, 200.0, 20.0)])
+    // Column 10 of the first line; the end of `ab`, column 10, the end of `x`, column 10, the end.
+    let m = caret_in(f, 0, 10)
+    assert key_stops(mut m, f, .Line, true) == "0:20 0:31 1:1 2:10 2:18"
+    // Another key forgets the x.
+    let up = caret_in(f, 2, 10)
+    press_key(mut up, f, .Line, false)
+    assert shown_position(up.focus()) == "1:1"
+    press_key(mut up, f, .Character, false)
+    assert key_stops(mut up, f, .Line, false) == "0:21 0:18 0:0"
+}
+
+test "a line key passes the texts beside it on a row" {
+    let f = fakes([fake("name", 0.0, 0.0, 100.0, 20.0), fake("value", 100.0, 0.0, 100.0, 20.0), fake("below the row", 0.0, 30.0, 200.0, 20.0)])
+    let m = caret_in(f, 0, 2)
+    press_key(mut m, f, .Line, true)
+    assert shown_position(m.focus()) == "2:2"
+    // The last text above.
+    press_key(mut m, f, .Line, false)
+    assert shown_position(m.focus()) == "1:0"
+}
+
+test "a line edge key goes to the ends of the line of the focus" {
+    let f = fakes([fake("first line\nsecond", 0.0, 0.0, 200.0, 40.0)])
+    let m = caret_in(f, 0, 3)
+    press_key(mut m, f, .LineEdge, true)
+    assert shown_position(m.focus()) == "0:10"
+    // Again, it stays at the end of that line.
+    assert !press_key(mut m, f, .LineEdge, true)
+    press_key(mut m, f, .LineEdge, false)
+    assert shown_ends(m) == "0:0 0:3"
+    let second = caret_in(f, 0, 14)
+    press_key(mut second, f, .LineEdge, false)
+    assert shown_position(second.focus()) == "0:11"
+    press_key(mut second, f, .LineEdge, true)
+    assert shown_position(second.focus()) == "0:17"
+}
+
+test "paragraph and document keys" {
+    let f = fake_wrap()
+    let m = caret_in(f, 1, 3)
+    press_key(mut m, f, .Paragraph, true)
+    assert shown_position(m.focus()) == "2:10"
+    press_key(mut m, f, .Paragraph, true)
+    assert shown_position(m.focus()) == "3:4"
+    press_key(mut m, f, .Paragraph, false)
+    assert shown_position(m.focus()) == "3:0"
+    press_key(mut m, f, .Paragraph, false)
+    assert shown_position(m.focus()) == "1:0"
+    press_key(mut m, f, .Document, false)
+    assert shown_ends(m) == "0:0 1:3"
+    press_key(mut m, f, .Document, true)
+    assert shown_ends(m) == "1:3 3:4"
+}
+
+test "a word of a double click is extended from the end that the key points to" {
+    let f = fake_column()
+    let m = SelectionModel.new()
+    click(mut m, f, 56.0, 5.0, 2)
+    press_key(mut m, f, .Character, false)
+    assert m.text(f.texts) == " world"
+    click(mut m, f, 56.0, 5.0, 2)
+    press_key(mut m, f, .Character, true)
+    assert shown_ends(m) == "0:6 1:0"
+}
+
+test "the caret follows the keys" {
+    let f = fake_column()
+    let m = caret_in(f, 1, 3)
+    assert m.focus_caret(f.texts, f) is .Some(first) && first.x == 24.0 && first.y == 40.0 && first.w == 0.0 && first.h == 20.0
+    press_key(mut m, f, .Line, true)
+    assert m.focus_caret(f.texts, f) is .Some(second) && second.x == 24.0 && second.y == 60.0 && second.w == 0.0 && second.h == 20.0
+}
+
+test "a drag near an edge scrolls, faster outwards" {
+    assert autoscroll_step(200.0, 400.0) == 0.0
+    assert autoscroll_step(17.0, 400.0) == 0.0
+    assert autoscroll_step(15.0, 400.0) < 0.0
+    assert autoscroll_step(385.0, 400.0) > 0.0
+    assert autoscroll_step(400.0 - 16.0 + 96.0, 400.0) == AUTOSCROLL_MAX
+    assert autoscroll_step(-500.0, 400.0) == -AUTOSCROLL_MAX
+    assert autoscroll_step(420.0, 400.0) > autoscroll_step(390.0, 400.0)
+}
+
+test "a color with an alpha is the highlight as written, an opaque one a tint" {
+    for rgba in [0x2563eb33u32, 0x2563ebfe, 0x2563eb00] { assert highlight_color(style.Color { rgba }, 0.3).rgba == rgba }
+    assert highlight_color(style.Color { rgba: 0x2563ebff }, 0.3).rgba == 0x2563eb4d
+    assert highlight_color(style.Color { rgba: 0x2563ebff }, 0.2).rgba == 0x2563eb33
+}
+
+test "the handles are the color made opaque, or hidden with it" {
+    for rgba in [0x2563eb33u32, 0x2563eb01, 0x2563ebff] { assert handle_color(style.Color { rgba }).rgba == 0x2563ebff }
+    assert handle_color(style.Color { rgba: 0x2563eb00 }).rgba == 0x2563eb00
+}

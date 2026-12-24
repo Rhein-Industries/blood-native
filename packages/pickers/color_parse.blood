@@ -1,0 +1,164 @@
+// Ported from nsh crates/nsh-base/src/color_picker/model.rs and crates/nsh-core/src/css.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Colors as people type them.
+namespace pickers
+
+@derive(Copy, Eq) pub enum ParsedColor {
+    Css(style.Color)
+    /// Kept as channels: `hsb(200 0% 50%)` is a gray, but its hue was written.
+    Hsb { channels: [f64; 3], alpha: f64 }
+}
+
+/// Reads what `css_color` does, hex without its `#`, and `hsb()`.
+pub fn parse_color(text: str) -> Option<ParsedColor> {
+    let t = trimmed(text)
+    if css_color(t) is .Some(c) { return .Some(.Css(c)) }
+    if hex_color(t) is .Some(c) { return .Some(.Css(c)) }
+    let .Some(call) = split_call(t) else { return .None }
+    if call.name != "hsb" { return .None }
+    hsb_color(call.args)
+}
+
+pub fn ParsedColor.apply(p: ParsedColor, m: ColorModel) -> ColorModel {
+    match p {
+        .Css(c) => m.follow(c)
+        .Hsb { channels, alpha } => {
+            let next = m.with_channels(.Hsb, channels)
+            next.alpha = alpha
+            next
+        }
+    }
+}
+
+/// Reads a CSS color: hex, `rgb()`, `hsl()`, `oklch()`, `oklab()` or a name. The other functions of
+/// CSS, such as `hwb()` and `color-mix()`, are not read.
+pub fn css_color(text: str) -> Option<style.Color> {
+    let t = trimmed(text)
+    if t.starts_with("#") { return hex_color(t[1..]) }
+    if split_call(t) is .Some(call) {
+        return match call.name {
+            "rgb" => rgb_color(call.args)
+            "rgba" => rgb_color(call.args)
+            "hsl" => hsl_color(call.args)
+            "hsla" => hsl_color(call.args)
+            "oklch" => oklab_color(call.args, true)
+            "oklab" => oklab_color(call.args, false)
+            _ => .None
+        }
+    }
+    let name = std.text.ascii_lower_str(t)
+    if name == "transparent" { return .Some(style.Color.clear()) }
+    named_color(name)
+}
+
+priv struct Call { name: str, args: str }
+
+/// `name(args)`, with the name in lower case.
+priv fn split_call(t: str) -> Option<Call> {
+    let open = t.find("(") catch { NotFound => return .None }
+    if !t.ends_with(")") { return .None }
+    .Some(Call { name: std.text.ascii_lower_str(trimmed(t[..open])), args: t[open + 1..t.len() - 1].clone() })
+}
+
+/// 3, 4, 6 or 8 hexadecimal digits.
+priv fn hex_color(digits: str) -> Option<style.Color> {
+    let n = digits.len()
+    if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+    let v: u32 = 0
+    for i in 0..n {
+        let b = digits.byte(i)
+        if !std.text.is_ascii_hexdigit(b) { return .None }
+        let d = std.num.digit_value(b).to_u32()
+        v = if n < 5 { (v << 8) | (d * 0x11) } else { (v << 4) | d }
+    }
+    .Some(if n == 3 || n == 6 { style.rgb(v) } else { style.rgba(v) })
+}
+
+/// A finite number, without spaces around it.
+priv fn number(text: str) -> Option<f64> {
+    let v = std.num.parse_f64(trimmed(text)) catch { std.Malformed => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// A number where `100%` stands for `whole`.
+priv fn amount(text: str, whole: f64) -> Option<f64> {
+    let t = trimmed(text)
+    if !t.ends_with("%") { return number(t) }
+    .Some(number(t[..t.len() - 1])? / 100.0 * whole)
+}
+
+/// Degrees: a number, or an angle in `deg`, `grad`, `rad` or `turn`.
+priv fn angle(text: str) -> Option<f64> {
+    let t = std.text.ascii_lower_str(trimmed(text))
+    if t.ends_with("deg") { return number(t[..t.len() - 3]) }
+    if t.ends_with("grad") { return .Some(number(t[..t.len() - 4])? * 0.9) }
+    if t.ends_with("rad") { return .Some(number(t[..t.len() - 3])? / DEGREE) }
+    if t.ends_with("turn") { return .Some(number(t[..t.len() - 4])? * 360.0) }
+    number(t)
+}
+
+/// The three channels and the alpha of a color function: `1, 2, 3, 0.5` or `1 2 3 / 50%`. Only
+/// the second form has `none`, which is 0.
+priv struct Args { parts: Vec<str>, alpha: f64 }
+
+priv fn split_args(args: str) -> Option<Args> {
+    let halves = args.split("/")
+    if halves.len() > 2 { return .None }
+    let legacy = halves[0].contains(",")
+    let parts: Vec<str> = if legacy { halves[0].split(",") } else { words(halves[0]).map { p => zero_if_none(p) } }
+    let alpha: Option<str> = if halves.len() == 2 { .Some(trimmed(halves[1])) } else { .None }
+    if parts.len() == 4 && alpha.is_none() { alpha = parts.try_pop() }
+    if parts.len() != 3 { return .None }
+    let a = match alpha {
+        .Some(text) => amount(if legacy { text } else { zero_if_none(text) }, 1.0)?
+        .None => 1.0
+    }
+    .Some(Args { parts, alpha: a })
+}
+
+priv fn zero_if_none(part: str) -> str {
+    if std.text.eq_ignore_ascii_case(part, "none") { "0" } else { part.clone() }
+}
+
+priv fn rgb_color(args: str) -> Option<style.Color> {
+    let a = split_args(args)?
+    let rgb = [amount(a.parts[0], 255.0)? / 255.0, amount(a.parts[1], 255.0)? / 255.0, amount(a.parts[2], 255.0)? / 255.0]
+    .Some(pack(rgb, a.alpha))
+}
+
+/// The `%` of saturation and lightness can be left out.
+priv fn hsl_color(args: str) -> Option<style.Color> {
+    let a = split_args(args)?
+    let hue = std.f64.rem_euclid(angle(a.parts[0])?, 360.0)
+    let s = std.f64.clamp(amount(a.parts[1], 100.0)?, 0.0, 100.0)
+    let l = std.f64.clamp(amount(a.parts[2], 100.0)?, 0.0, 100.0)
+    .Some(pack(hsl_to_rgb([hue, s, l]), a.alpha))
+}
+
+/// `oklch(L C H)` if `polar`, else `oklab(L a b)`. As in CSS, each channel is clamped to sRGB.
+priv fn oklab_color(args: str, polar: bool) -> Option<style.Color> {
+    let v = split_args(args)?
+    let l = std.f64.clamp(amount(v.parts[0], 1.0)?, 0.0, 1.0)
+    let a = amount(v.parts[1], 0.4)?
+    let linear = if polar {
+        oklch_to_linear(l * 100.0, std.f64.max(a, 0.0), angle(v.parts[2])?)
+    } else {
+        oklab_to_linear(l, a, amount(v.parts[2], 0.4)?)
+    }
+    .Some(pack(linear_to_rgb(linear), v.alpha))
+}
+
+priv fn hsb_color(args: str) -> Option<ParsedColor> {
+    let halves = args.split("/")
+    if halves.len() > 2 { return .None }
+    let values: Vec<f64> = []
+    // The percent signs of saturation and brightness can be left out.
+    for part in words(halves[0].replace(",", " ")) {
+        values.push(number(if part.ends_with("%") { part[..part.len() - 1].clone() } else { part.clone() })?)
+    }
+    if values.len() != 3 { return .None }
+    let alpha = if halves.len() == 2 { amount(halves[1], 1.0)? } else { 1.0 }
+    .Some(.Hsb {
+        channels: [std.f64.rem_euclid(values[0], 360.0), std.f64.clamp(values[1], 0.0, 100.0), std.f64.clamp(values[2], 0.0, 100.0)],
+        alpha: std.f64.clamp(alpha, 0.0, 1.0),
+    })
+}

@@ -26,6 +26,6 @@ failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 cat "$out"/*.txt
 # What the package `system` asks of a desktop, against stand-ins for its services.
-if command -v xdotool dbus-run-session >/dev/null; then system/checks/run.sh || failed=1
+if command -v xdotool >/dev/null && command -v dbus-run-session >/dev/null; then system/checks/run.sh || failed=1
 else echo "system/checks: left out, it needs xdotool and dbus-run-session"; fi
 exit "$failed"

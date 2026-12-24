@@ -548,7 +548,9 @@ enum {
 };
 enum { BN_PINCH_START, BN_PINCH_MOVE, BN_PINCH_END, BN_PINCH_CANCEL };
 enum { BN_SCROLL_REST, BN_SCROLL_DRAG, BN_SCROLL_GLIDE };
-/* What is dropped or pasted comes as a text of parts with \x1e between them. The first letter of each says what it is: */
+/* What is dropped or pasted comes as a text of parts with \x1e between them. The first letter of each says what it is. Files
+ * go first: a file behind another part is not taken for one, as a text that another program made may hold anything. Leave
+ * \x1e and \x1f out of such texts and addresses, and a file out whose name has one. */
 enum {
     BN_GOODS_TEXT = 't', BN_GOODS_HTML = 'h', BN_GOODS_LINK = 'l',
     BN_GOODS_KIND = 'k', /* a kind that is there, as a MIME type: often all that is known during a drag */
@@ -572,6 +574,8 @@ enum { BN_CLOSE_WINDOW, BN_CLOSE_QUIT, BN_CLOSE_LOGOUT, BN_CLOSE_TERMINATE };
  * with what `Env` in native/surroundings.blood starts with; one that the core does not know is skipped.
  *   text_scale     what the user set for texts: 1.3. The core makes them larger, so draw the sizes given
  *   accent         the color chosen for what stands out, as 8 hexadecimal digits, or nothing
+ *   last_input     touch or pointer, before BN_EV_ACTIVE and BN_EV_PRESS come of the other of them: a finger on a computer
+ *                  with a mouse, a mouse on a tablet. A host that never says it is taken at BN_ENV_TOUCH
  *   screen_reader  0 or 1, as all that is a yes or no
  *   background     nothing of the app can be seen
  *   woke           the computer woke up; the value says nothing
@@ -621,14 +625,16 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  * - Fingers. The innermost node with BN_WANTS_POINTER hears of each finger that goes down in it, with its
  *   number, until that is lifted, wherever it goes: down, every move, up, or cancelled if the system takes it.
  *   So it does of a mouse, also without a button (BN_POINTER_HOVER), and of its buttons at the side, 3 and 4,
- *   which go to the window's own node (1) if nothing else wants them. The core makes drags, pinches and long
- *   presses of it.
+ *   which go to the window's own node (1) if nothing else wants them. The core makes drags, pinches, long presses
+ *   and clicks with the other buttons of it, so tell it when any button goes down and up.
+ * - A finger in a scroll view holds BN_EV_ACTIVE back for 130 ms, or until it is lifted, and sends none if it scrolls: rows
+ *   do not flash then. The core keeps the look of a short tap long enough to be seen.
  * - Such a node with BN_OP_TOUCH and without `for_good` shares its fingers: presses, scroll views and the menu
  *   work as if it were not there, but a finger that goes one of its `ways` must not scroll anything yet.
  *   BN_OP_FINGER follows as soon as it is clear whose it is. With 0 it may scroll, from where it is by then.
  *   With a node all else that the finger did is over: no press, no scrolling, no menu; send BN_EV_ACTIVE and
  *   BN_EV_SCROLLING for what ended, and go on with BN_EV_POINTER. Both can come more than once for a finger.
- * - `slop`: the node takes fingers and presses there, too, unless something in front does.
+ * - `slop`: the node takes fingers and presses there, too, unless something in front does. What clips it clips that.
  * - `finds` when looking for what is under the pointer.
  * - BN_WANTS_PINCH: BN_EV_PINCH for the gesture of a touchpad, and the wheel with Ctrl held as BN_EV_WHEEL.
  * - The menu of a node (BN_EV_CONTEXT) by holding a finger down: not where a node inside of it has `long_ms`.
@@ -645,7 +651,9 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   BN_DOES_SEND_AND_LEAVE is BN_DOES_SEND: the core takes the focus away.
  * - BN_OP_TAKE_KEYS: hold these back from the field that has the focus, or its input method, and send them as
  *   BN_EV_KEY with c: 4. BN_OP_PASS_KEY answers each: with 1 the field gets it after all. Never hold back what
- *   is typed into a field with `secret`.
+ *   is typed into a field with `secret`, and nothing while an input method composes: the keys are its own then.
+ *   The names are those of BN_EV_KEY. A letter means the key that types it, or, where the layout has none, the
+ *   one at its place on a US keyboard: "c" with Ctrl is Ctrl and the Cyrillic letter there.
  * - BN_OP_TYPE_INTO: while no field has the focus, and input methods are off for that, give the focus to this
  *   one as soon as an input method begins to compose. Letters come by BN_OP_INSERT without that.
  * - BN_EV_KEY also when a key comes up, and for all that are down with c: 2 when the window loses the keyboard.

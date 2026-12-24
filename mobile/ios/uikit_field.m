@@ -200,6 +200,7 @@ static BOOL may_change(BNView *v, NSRange range, NSString *s) {
 /* ---- what the app wants ---- */
 
 static NSHashTable<BNView *> *waiting; /* fields with a text in `held` */
+static BOOL again;                      /* the app has said nothing new about the field */
 
 static void write(BNView *v, NSString *s) {
     if (field_of(v)) { field_of(v).text = s; return; }
@@ -212,7 +213,7 @@ static void write(BNView *v, NSString *s) {
 /* The app's text, unless the user is ahead of it: then the app answers that next. While an input
  * method is at work, a new text would end that. */
 static void put_text(BNView *v, NSString *s) {
-    if (bn_is_waiting(v, BN_EV_TEXT)) s = v->known;
+    if (again || bn_is_waiting(v, BN_EV_TEXT)) s = v->held ?: v->known;
     v->held = nil;
     if (composing(v)) {
         if (!waiting) waiting = [NSHashTable weakObjectsHashTable];
@@ -386,6 +387,12 @@ void bn_set_field(BNView *v, BnIn *in) {
     v->silent = NO;
     bn_enable_inner(v, bn_enabled(v));
     bn_speak(v);
+}
+
+void bn_dress_again(BNView *v) {
+    again = v->known != nil;
+    bn_view_set_content(v, v->content);
+    again = NO;
 }
 
 void bn_select(BNView *v, NSUInteger from, NSUInteger to) {

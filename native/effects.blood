@@ -1,0 +1,389 @@
+// Ported in part from nsh crates/nsh-core/src/{effects,transform}.rs and core/sticky.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What few boxes look like, on its way to the hosts: `style.Effects`, the shapes that boxes are cut to, and
+/// boxes that stay in sight while what is around them scrolls.
+namespace native
+
+// ---- what drawings and controls take over from the boxes around them ----
+
+/// The paint that drawings and the platform's own controls take over from the boxes around them, unless they
+/// say it themselves: `style.Style.fill_ink`, `stroke_ink`, `accent`.
+@derive(Eq) pub struct Inks {
+    /// Of the platform's own controls. Clear is the platform's.
+    pub accent: style.Color = style.Color {}
+    /// What a drawing fills and strokes with before it says so itself.
+    pub fill: Option<style.Ink> = .None
+    pub stroke: Option<style.Ink> = .None
+    /// The width of its lines, which icons go by, too.
+    pub stroke_width: Option<f64> = .None
+    pub dashes: Vec<f64> = []
+}
+
+/// These with what the look of a box says besides.
+fn Inks.within(around: Inks, look: style.Look) -> Inks {
+    let out = around.clone()
+    let .Some(kept) = look.effects else { return move out }
+    let e = kept.view()
+    if !e.accent.is_clear() { out.accent = e.accent }
+    if e.fill.is_some() { out.fill = e.fill }
+    if e.stroke.is_some() { out.stroke = e.stroke }
+    if e.stroke_width.is_some() { out.stroke_width = e.stroke_width }
+    if !e.dashes.is_empty() { out.dashes = e.dashes.clone() }
+    move out
+}
+
+/// The paint for what is declared here with the style `own`, for components that draw: what `style.Style.fill_ink` and
+/// its like say in it or on the boxes around it.
+pub fn View.inks<Msg>(v: View<Msg>, own: style.Style = style.Style {}) -> Inks { v.inks.within(own.look) }
+
+/// A drawing that begins with the paint of the boxes around it, and what its `rev` is with that.
+priv fn inked(move d: draw.Drawing, rev: u64, i: Inks) -> (draw.Drawing, u64) {
+    let first: Vec<draw.Op> = []
+    let h = rev
+    if i.fill is .Some(x) {
+        first.push(.FillWith(.Color(ink_color(x))))
+        h = mix(mix(h, 1), ink_color(x).rgba.to_u64())
+    }
+    if i.stroke is .Some(x) {
+        first.push(.StrokeWith(.Color(ink_color(x))))
+        h = mix(mix(h, 2), ink_color(x).rgba.to_u64())
+    }
+    if i.stroke_width is .Some(w) {
+        first.push(.LineWidth(w))
+        h = mix(mix(h, 3), w.to_bits())
+    }
+    if !i.dashes.is_empty() {
+        first.push(.Dash { segments: i.dashes.clone(), offset: 0.0 })
+        for x in i.dashes { h = mix(mix(h, 4), x.to_bits()) }
+    }
+    if first.is_empty() { return (move d, rev) }
+    let draw.Drawing { ops, marks, .. } = move d
+    first.append_move(move ops)
+    (draw.Drawing { ops: move first, marks: move marks }, h)
+}
+
+priv fn ink_color(i: style.Ink) -> style.Color { match i { .None => style.Color {}, .Color(c) => c } }
+
+/// Gives a picture, a drawing or a control what the look of its box says about it.
+fn View.dress<Msg>(v: View<Msg>, mut look: style.Look, mut c: Content) {
+    if !(c is .Image(_) | .Canvas { .. } | .Control(_)) { return }
+    let own: Option<Inks> = if look.effects.is_some() { .Some(v.inks.within(look)) } else { .None }
+    let inks = own ?? v.inks.clone()
+    let was = std.mem.replace(mut c, .None)
+    c = match move was {
+        .Image(i) => {
+            let g = move i
+            if look.effects is .Some(kept) {
+                let e = kept.view()
+                if e.fit is .Some(f) { g.fit = match f { .Contain => .Contain, .Cover => .Cover, .Fill => .Fill, .None => .None, .ScaleDown => .ScaleDown } }
+                if e.object_at is .Some(at) { g.at = at }
+                if e.hard_pixels { g.hard_pixels = true }
+                if !e.tint.is_clear() { g.tint = e.tint }
+            }
+            .Image(move g)
+        }
+        .Canvas { drawing, rev } => {
+            let (d, r) = inked(move drawing, rev, inks)
+            .Canvas { drawing: move d, rev: r }
+        }
+        .Control(k) => {
+            if !inks.accent.is_clear() && look.effects_of().accent != inks.accent { look.effect { e => e.accent = inks.accent } }
+            .Control(move k)
+        }
+        other => move other
+    }
+}
+
+// ---- on the wire ----
+
+// The groups of `BN_OP_EFFECTS`, present if their bit is set, in this order.
+priv const FX_FILTERS: u32 = 1
+priv const FX_BACKDROP: u32 = 2
+priv const FX_BLEND: u32 = 4
+priv const FX_SHAPE: u32 = 8
+priv const FX_MASK: u32 = 16
+priv const FX_GLASS: u32 = 32
+priv const FX_MATERIAL: u32 = 64
+priv const FX_MAC: u32 = 128
+priv const FX_STEPS: u32 = 256
+priv const FX_EYE: u32 = 512
+priv const FX_TRANSITIONS: u32 = 1024
+priv const FX_ANIMATION: u32 = 2048
+priv const FX_RIPPLE: u32 = 4096
+priv const FX_ELEVATION: u32 = 8192
+priv const FX_ACCENT: u32 = 0x4000
+priv const FX_CURSOR: u32 = 0x8000
+// These have nothing but their bit.
+priv const FX_BG_IN_TEXT: u32 = 0x10000
+priv const FX_SMOOTH: u32 = 0x20000
+priv const FX_BEHIND_WINDOW: u32 = 0x40000
+priv const FX_BACK_HIDDEN: u32 = 0x80000
+
+/// The cursors behind the first 21, which hosts from before them do not know: they get the one that is nearest.
+fn plain_cursor(x: style.Cursor) -> style.Cursor {
+    match x {
+        .ResizeN | .ResizeS => .ResizeY
+        .ResizeE | .ResizeW => .ResizeX
+        .ResizeNe | .ResizeSw => .ResizeNesw
+        .ResizeNw | .ResizeSe => .ResizeNwse
+        .NoDrop => .NotAllowed
+        .Alias | .Copy | .Cell | .ContextMenu => .Default
+        .AllScroll => .Move
+        .VerticalText => .Text
+        other => other
+    }
+}
+
+/// The filters that a blur alone does not stand for: `Look.blur` has that one for every host.
+priv fn has_filters(l: style.Look, e: style.Effects) -> bool {
+    if e.filters.is_empty() { return false }
+    !(e.filters.len() == 1 && e.filters[0] is .Blur(r) && r == l.blur)
+}
+
+/// Which groups there are to tell of a look, `0` for one that `BN_OP_LOOK` says all about.
+fn effect_groups(l: style.Look) -> u32 {
+    let f: u32 = 0
+    if plain_cursor(l.cursor) != l.cursor { f |= FX_CURSOR }
+    let .Some(kept) = l.effects else { return f }
+    let e = kept.view()
+    if has_filters(l, e) { f |= FX_FILTERS }
+    if !e.backdrop.is_empty() { f |= FX_BACKDROP }
+    if e.blend != .Normal { f |= FX_BLEND }
+    if e.shape.is_some() { f |= FX_SHAPE }
+    if e.mask.is_some() { f |= FX_MASK }
+    if e.glass.is_some() { f |= FX_GLASS }
+    if e.material.is_some() { f |= FX_MATERIAL }
+    if e.mac.is_some() { f |= FX_MAC }
+    if !e.depth.is_empty() { f |= FX_STEPS }
+    if e.perspective > 0.0 { f |= FX_EYE }
+    if !e.transitions.is_empty() { f |= FX_TRANSITIONS }
+    if e.animation.is_some() { f |= FX_ANIMATION }
+    if e.ripple.is_some() { f |= FX_RIPPLE }
+    if e.elevation > 0.0 { f |= FX_ELEVATION }
+    if !e.accent.is_clear() { f |= FX_ACCENT }
+    if e.bg_in_text { f |= FX_BG_IN_TEXT }
+    if e.smooth { f |= FX_SMOOTH }
+    if e.blur_behind_window { f |= FX_BEHIND_WINDOW }
+    if e.backface_hidden { f |= FX_BACK_HIDDEN }
+    f
+}
+
+/// Whether hosts have to be told of `now` what `BN_OP_EFFECTS` says.
+fn has_new_effects(was: style.Look, now: style.Look) -> bool {
+    if plain_cursor(was.cursor) != was.cursor || plain_cursor(now.cursor) != now.cursor { if was.cursor != now.cursor { return true } }
+    if was.effects.is_none() && now.effects.is_none() { return false }
+    // A blur that is alone stands in the look, and joins the others here.
+    was.effects != now.effects && (effect_groups(was) | effect_groups(now)) != 0
+}
+
+fn Out.easing(mut o: Out, e: style.Easing) { o.f32(e.x1); o.f32(e.y1); o.f32(e.x2); o.f32(e.y2) }
+
+/// A length and the share of the box that goes with it.
+fn Out.offset(mut o: Out, x: style.Offset) { o.points(x.px); o.f32(x.fraction) }
+
+fn Out.filters(mut o: Out, all: Vec<style.Filter>) {
+    let n = o.few(all.len())
+    for i in 0..n {
+        match all[i] {
+            .Blur(x) => { o.u8(0); o.points(x) }
+            .Brightness(x) => { o.u8(1); o.f32(x) }
+            .Contrast(x) => { o.u8(2); o.f32(x) }
+            .Grayscale(x) => { o.u8(3); o.f32(x) }
+            .HueRotate(x) => { o.u8(4); o.f32(x) }
+            .Invert(x) => { o.u8(5); o.f32(x) }
+            .Opacity(x) => { o.u8(6); o.f32(x) }
+            .Saturate(x) => { o.u8(7); o.f32(x) }
+            .Sepia(x) => { o.u8(8); o.f32(x) }
+            .DropShadow(s) => { o.u8(9); o.points(s.blur); o.points(s.x); o.points(s.y); o.color(s.color) }
+        }
+    }
+}
+
+fn Out.shape(mut o: Out, c: style.Clip) {
+    match c {
+        .Inset(i) => {
+            o.u8(0)
+            o.offset(i.top); o.offset(i.right); o.offset(i.bottom); o.offset(i.left)
+            o.points(i.radii.tl); o.points(i.radii.tr); o.points(i.radii.br); o.points(i.radii.bl)
+        }
+        .Polygon { points, even_odd } => {
+            o.u8(if even_odd { 2 } else { 1 })
+            let n = o.few(points.len())
+            for i in 0..n { o.offset(points[i].x); o.offset(points[i].y) }
+        }
+    }
+}
+
+/// A step of a transform. The scene has put its moves into points.
+fn Out.step(mut o: Out, s: style.Step) {
+    match s {
+        .MoveX(x) => { o.u8(0); o.points(x.px) }
+        .MoveY(x) => { o.u8(1); o.points(x.px) }
+        .Scale(k) => { o.u8(2); o.f32(k) }
+        .ScaleX(k) => { o.u8(3); o.f32(k) }
+        .ScaleY(k) => { o.u8(4); o.f32(k) }
+        .Rotate(a) => { o.u8(5); o.f32(a) }
+        .RotateX(a) => { o.u8(6); o.f32(a) }
+        .RotateY(a) => { o.u8(7); o.f32(a) }
+        .SkewX(a) => { o.u8(8); o.f32(a) }
+        .SkewY(a) => { o.u8(9); o.f32(a) }
+        .Perspective(d) => { o.u8(10); o.points(d) }
+    }
+}
+
+priv fn blend_look_code(b: style.Blend) -> u8 {
+    match b {
+        .Normal => 0, .Multiply => 1, .Screen => 2, .Overlay => 3, .Darken => 4, .Lighten => 5, .ColorDodge => 6, .ColorBurn => 7, .HardLight => 8,
+        .SoftLight => 9, .Difference => 10, .Exclusion => 11, .Hue => 12, .Saturation => 13, .Color => 14, .Luminosity => 15, .PlusDarker => 16, .PlusLighter => 17
+    }
+}
+
+priv fn mac_code(k: style.MacKind) -> u8 {
+    match k {
+        .Titlebar => 0, .Selection => 1, .Menu => 2, .Popover => 3, .Sidebar => 4, .HeaderView => 5, .Sheet => 6, .WindowBackground => 7, .HudWindow => 8,
+        .FullScreenUi => 9, .ToolTip => 10, .ContentBackground => 11, .UnderWindowBackground => 12, .UnderPageBackground => 13
+    }
+}
+
+fn Out.transition(mut o: Out, t: style.Transition) { o.f32(t.ms); o.f32(t.delay); o.u32(t.props); o.easing(t.easing) }
+
+/// What `bn_effects` in desktop/host/bn_wire.h reads.
+fn Out.effects(mut o: Out, l: style.Look) {
+    let f = effect_groups(l)
+    o.u32(f)
+    if l.effects is .Some(kept) {
+        let e = kept.view()
+        if f & FX_FILTERS != 0 { o.filters(e.filters) }
+        if f & FX_BACKDROP != 0 { o.filters(e.backdrop) }
+        if f & FX_BLEND != 0 { o.u8(blend_look_code(e.blend)) }
+        if e.shape is .Some(s) { o.shape(s) }
+        if e.mask is .Some(g) { o.gradient(g) }
+        if e.glass is .Some(g) {
+            o.u8((if g.clear { 1 } else { 0 }) | (if g.interactive { 2 } else { 0 }) | (if g.tint.is_some() { 4 } else { 0 }))
+            o.color(g.tint ?? style.Color {})
+        }
+        if e.material is .Some(m) { o.u8(match m { .UltraThin => 0, .Thin => 1, .Regular => 2, .Thick => 3, .Chrome => 4 }) }
+        if e.mac is .Some(m) {
+            o.u8(mac_code(m.kind)); o.flag(m.behind_window)
+            o.u8(match m.active { .Always => 0, .WithWindow => 1, .Never => 2 })
+        }
+        if f & FX_STEPS != 0 {
+            let n = o.few(e.depth.len())
+            for i in 0..n { o.step(e.depth[i]) }
+        }
+        if f & FX_EYE != 0 { o.points(e.perspective) }
+        if f & FX_TRANSITIONS != 0 {
+            let n = o.few(e.transitions.len())
+            for i in 0..n { o.transition(e.transitions[i]) }
+        }
+        if e.animation is .Some(a) {
+            o.u8(match a.keyframes { .Spin => 0, .Ping => 1, .Pulse => 2, .Bounce => 3 })
+            o.f32(a.ms); o.f32(a.delay); o.easing(a.easing); o.u32(a.times); o.f32(a.fps)
+        }
+        if e.ripple is .Some(r) {
+            o.u8((if r.borderless { 1 } else { 0 }) | (if r.foreground { 2 } else { 0 }) | (if r.color.is_some() { 4 } else { 0 }) | (if r.radius.is_some() { 8 } else { 0 }))
+            o.color(r.color ?? style.Color {}); o.points(r.radius ?? 0.0)
+        }
+        if f & FX_ELEVATION != 0 { o.points(e.elevation) }
+        if f & FX_ACCENT != 0 { o.color(e.accent) }
+    }
+    if f & FX_CURSOR != 0 { o.u8(cursor_code(l.cursor)) }
+}
+
+// ---- boxes that stay in sight ----
+
+/// How far a box goes along with what scrolls around it, one way: `scroll - from`, but not less than nothing and
+/// not more than `most`. If that is nothing, it stays back by `until - scroll`, up to `least`.
+@derive(Copy, Eq, Show) pub struct Stay {
+    pub from: f64 = 0.0
+    pub most: f64 = 0.0
+    pub until: f64 = 0.0
+    pub least: f64 = 0.0
+}
+
+/// How far the box moves when what is around it is scrolled to `scroll`.
+pub fn Stay.shift(s: Stay, scroll: f64) -> f64 {
+    let on = std.f64.min(std.f64.max(scroll - s.from, 0.0), s.most)
+    if on > 0.0 { on } else { std.f64.max(std.f64.min(scroll - s.until, 0.0), -s.least) }
+}
+
+/// A box that stays in sight while the node `scroller` scrolls.
+@derive(Copy, Eq, Show) pub struct Stick {
+    pub scroller: u64 = 0
+    pub x: Stay = Stay {}
+    pub y: Stay = Stay {}
+}
+
+/// One way of `Stick`: a box at `at`, `size` long, in what scrolls, which shows `page` of it. `first` to `last` is the
+/// inside of the box around it, which it does not leave. `lead` and `trail` are how far it keeps from the edges.
+priv fn stay(at: f64, size: f64, page: f64, first: f64, last: f64, lead: Option<f64>, trail: Option<f64>) -> Stay {
+    let s = Stay {}
+    if lead is .Some(d) {
+        s.from = at - d
+        s.most = std.f64.max(last - size - at, 0.0)
+    }
+    if trail is .Some(d) {
+        s.until = at + size + d - page
+        s.least = std.f64.max(at - first, 0.0)
+    }
+    s
+}
+
+/// Works out where the sticky boxes among `part` stay, once the layout knows where they are. A host that cannot
+/// hold them by itself gets them where they belong right now, and again after each step of the scrolling.
+fn Scene.hold(mut s: Scene, mut nodes: Vec<Node>, part: Vec<u64>) {
+    for i in part {
+        let .Some(edges) = nodes[i].sticky else { continue }
+        nodes[i].stick = .None
+        // From the box around it out to what scrolls. An overlay is not part of what scrolls around it.
+        let around = nodes[i].up
+        let x = nodes[i].frame.x
+        let y = nodes[i].frame.y
+        let at = around
+        while nodes[at].kind != .Scroll && at != 0 && nodes[at].parent != 0 {
+            x += nodes[at].frame.x
+            y += nodes[at].frame.y
+            at = nodes[at].up
+        }
+        let n = nodes[at]
+        if n.kind != .Scroll { continue }
+        let page = layout.Size { w: n.frame.w - n.border.left - n.border.right, h: n.frame.h - n.border.top - n.border.bottom }
+        // The inside of the box around it, as far from the outer corner of what scrolls as `x` and `y` are.
+        let p = nodes[around]
+        let own = nodes[i].frame
+        let (x0, y0) = (x - own.x, y - own.y)
+        let far = if around == at { n.extent } else { layout.Size { w: p.frame.w - p.border.right, h: p.frame.h - p.border.bottom } }
+        let first = layout.Point { x: x0 + p.border.left + p.pad.left, y: y0 + p.border.top + p.pad.top }
+        let last = layout.Point { x: x0 + far.w - p.pad.right, y: y0 + far.h - p.pad.bottom }
+        let stick = Stick {
+            scroller: n.id
+            x: stay(x - n.border.left, own.w, page.w, first.x - n.border.left, last.x - n.border.left, keeps(edges.left, page.w), keeps(edges.right, page.w))
+            y: stay(y - n.border.top, own.h, page.h, first.y - n.border.top, last.y - n.border.top, keeps(edges.top, page.h), keeps(edges.bottom, page.h))
+        }
+        if stick == (Stick { scroller: n.id }) { continue }
+        if s.mem.env.can(CAN_STICK) {
+            nodes[i].stick = .Some(stick)
+            s.mem.places[i].stick = .Some(stick)
+            continue
+        }
+        s.mem.follow_scroll(n.id)
+        // While it is enlarged, everything goes along.
+        if s.mem.zoom_of(n.id) != 1.0 { continue }
+        let scroll = s.mem.scroll(n.id)
+        nodes[i].frame.x += stick.x.shift(scroll.x)
+        nodes[i].frame.y += stick.y.shift(scroll.y)
+        s.mem.places[i].frame = nodes[i].frame
+    }
+}
+
+/// How far a box keeps from an edge, or `.None` if it does not mind that one.
+priv fn keeps(l: layout.Length, of: f64) -> Option<f64> { if l is .Auto { .None } else { .Some(points(l, of)) } }
+
+/// How far a node that stays in sight is from where the layout put it.
+fn Memory.stuck(m: Memory, p: Place) -> layout.Point {
+    let .Some(s) = p.stick else { return layout.Point {} }
+    if m.zoom_of(s.scroller) != 1.0 { return layout.Point {} }
+    let at = m.scroll(s.scroller)
+    layout.Point { x: s.x.shift(at.x), y: s.y.shift(at.y) }
+}
+
+fn Out.stay(mut o: Out, s: Stay) { o.points(s.from); o.points(s.most); o.points(s.until); o.points(s.least) }

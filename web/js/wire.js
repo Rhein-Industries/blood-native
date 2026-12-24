@@ -1,7 +1,7 @@
 // Reads the bytes that native/wire.blood writes and writes the events native/signal.blood reads.
 // Both are little-endian; change them together.
 
-export const WIRE_VERSION = 3
+export const WIRE_VERSION = 4
 
 export const Kind = { VIEW: 0, TEXT: 1, IMAGE: 2, SCROLL: 3, INPUT: 4, CANVAS: 5, CONTROL: 6 }
 export const Control = { BUTTON: 0, CHECKBOX: 1, SWITCH: 2, SLIDER: 3, PROGRESS: 4, SPINNER: 5 }
@@ -19,7 +19,7 @@ export const Mod = { SHIFT: 1, CTRL: 2, ALT: 4, SUPER: 8 }
 export const Ev = {
   IDLE: 0, PRESS: 1, CONTEXT: 2, HOVER: 3, ACTIVE: 4, FOCUS: 5, KEY: 6, POINTER: 7, WHEEL: 8,
   TEXT: 9, SELECT: 10, SUBMIT: 11, NUMBER: 12, TOGGLE: 13, SCROLL: 14, DRAG_OVER: 15, DROP_FILES: 16,
-  DROP_TEXT: 17, DISMISS: 18, ENV: 19, FRAME: 20, CLOSE: 21, TYPED: 22, LINK: 23, LOCALE: 24, COMPOSE: 25, PASTE: 26, LOADED: 27,
+  DROP_TEXT: 17, DISMISS: 18, ENV: 19, FRAME: 20, CLOSE: 21, TYPED: 22, LINK: 23, LOCALE: 24, COMPOSE: 25, PASTE: 26, LOADED: 27, FACTS: 28,
   // Only between this page and web/host.blood. A message for the app: `text` is its name, `body` its bytes and
   // `code` a status. And Tab came into the app from the page around it, from behind it if `a` is set.
   MESSAGE: 101, ENTER: 102,
@@ -58,6 +58,21 @@ export class Reader {
     if (n > this.left) throw new RangeError('the update ends too early')
     this.at += n
     return this.bytes.subarray(this.at - n, this.at)
+  }
+
+  /** The next operation: its code, or 0 behind the last one, and where it ends. Reading it goes no further than `check` allows. */
+  op() {
+    const code = this.u8()
+    const size = code ? this.u32() : 0
+    if (size > this.left) throw new RangeError('the update ends too early')
+    this.end = this.at + size
+    return code
+  }
+
+  /** Goes to the end of the operation, past what this host does not know of it. */
+  next() {
+    if (this.at > this.end) throw new RangeError('an operation is shorter than it says')
+    this.at = this.end
   }
 
   text() { return utf8.decode(this.part(this.u32())) }
@@ -142,6 +157,15 @@ export function readAccess(r) {
   if (f & 512) { a.position = r.u32(); a.count = r.u32() }
   if (f & 1024) a.range = [r.f64(), r.f64(), r.f64()]
   if (f & 2048) { a.describedBy = r.u64(); a.controls = r.u64(); a.active = r.u64() }
+  a.skipped = !!(f & 0x1000)
+  a.one = !!(f & 0x2000)
+  a.live = f & 0x4000 ? r.u8() : 0
+  a.current = f & 0x8000 ? r.u8() : 0
+  a.popup = f & 0x10000 ? r.u8() : 0
+  a.description = f & 0x20000 ? r.text() : ''
+  // What a screen reader could offer to do. No browser has a way to offer it yet.
+  if (f & 0x40000) for (let n = r.u16(); n > 0; n--) { r.text(); r.text() }
+  a.testId = f & 0x80000 ? r.text() : ''
   return a
 }
 

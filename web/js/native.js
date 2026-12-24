@@ -79,7 +79,14 @@ export class App {
       el.setAttribute('aria-hidden', 'true')
       return el
     })
-    root.replaceChildren(this.guards[0], this.views.stage, this.guards[1])
+    // Outside of the stage, as a dialog keeps readers out of what is behind it.
+    this.sayings = ['polite', 'assertive'].map((when) => {
+      const el = document.createElement('div')
+      el.className = 'bn-said'
+      el.setAttribute('aria-live', when)
+      return el
+    })
+    root.replaceChildren(this.guards[0], this.views.stage, this.guards[1], ...this.sayings)
     this.measurer = new Measurer(root, this.images, () => this.fontCame())
     this.input = new Input(this)
     this.page = new Page(this)
@@ -145,6 +152,7 @@ export class App {
     this.input.start()
     this.watchPage()
     this.tellLocale()
+    this.tellFacts()
     this.tellEnv()
   }
 
@@ -246,9 +254,10 @@ export class App {
     for (const m of this.media) m.addEventListener('change', tell, { signal })
     window.addEventListener('focus', tell, { signal })
     window.addEventListener('blur', tell, { signal })
-    document.addEventListener('visibilitychange', tell, { signal })
+    document.addEventListener('visibilitychange', () => { tell(); this.tellFacts() }, { signal })
+    for (const name of ['online', 'offline']) window.addEventListener(name, () => this.tellFacts(), { signal })
     document.addEventListener('fullscreenchange', tell, { signal })
-    window.addEventListener('languagechange', () => this.tellLocale(), { signal })
+    window.addEventListener('languagechange', () => { this.tellLocale(); this.tellFacts() }, { signal })
     // A keyboard on screen covers part of the page without changing its size.
     window.visualViewport?.addEventListener('resize', tell, { signal })
     document.fonts?.addEventListener('loadingdone', () => this.fontCame(), { signal })
@@ -266,6 +275,17 @@ export class App {
   }
 
   tellLocale() { this.post({ kind: Ev.LOCALE, text: navigator.language || 'en' }) }
+
+  /** Tells the app what surrounds it besides the window: see BN_EV_FACTS in desktop/host/bn_wire.h. */
+  tellFacts() {
+    const facts = {
+      background: document.hidden ? 1 : 0, languages: navigator.languages?.join(',') || 'en', time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? '',
+      network: navigator.onLine === false ? 'none' : 'other', can: 'announce',
+      // Told again whenever the page is looked at again, as the user may have travelled.
+      clock: `${Date.now()} ${-new Date().getTimezoneOffset()}`,
+    }
+    this.post({ kind: Ev.FACTS, text: Object.entries(facts).flat().join('\x1f') })
+  }
 
   /** What notches, home bars and a keyboard on screen take of the app: top, right, bottom, left, keyboard. */
   insets() {
@@ -330,6 +350,16 @@ export class App {
   setTitle(text) {
     if (this.options.onTitle) this.options.onTitle(text)
     else document.title = text
+  }
+
+  /** What the app itself chose: 0 as the system or the page has it, 1 light, 2 dark. */
+  setAppearance(which) { this.setTheme(['', 'light', 'dark'][which] || this.options.theme) }
+
+  /** Has a screen reader say `text`, which stands nowhere on the page. */
+  announce(text, now) {
+    const place = this.sayings[now ? 1 : 0]
+    // The same words again are news only behind something else.
+    place.textContent = place.textContent === text ? `${text}\u00a0` : text
   }
 
   copy(text) {

@@ -8,6 +8,7 @@ const ROLES = [
   'listbox', 'option', 'combobox', 'menu', 'menubar', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'tablist', 'tabpanel', 'dialog',
   'alertdialog', 'tooltip', 'status', 'alert', 'table', 'row', 'cell', 'columnheader', 'rowheader', 'grid', 'tree', 'treeitem', 'toolbar',
   'separator', 'group', 'region', 'navigation', 'search', 'form', 'document', 'code', 'figure', 'meter', 'spinbutton',
+  'button', 'button', '', 'status', 'scrollbar', 'timer', 'rowgroup',
 ]
 const roles = (names) => new Set(names.split(' '))
 const CHECKABLE = roles('checkbox switch radio menuitemcheckbox menuitemradio option treeitem')
@@ -22,6 +23,8 @@ const POPUPS = roles('menu listbox tree grid dialog')
 const EXPANDING = roles('button link combobox menuitem menuitemcheckbox menuitemradio treeitem row tab checkbox switch gridcell columnheader rowheader listbox')
 /** Roles whose elements say them already, see `TAGS` in view.js. Lists keep theirs, as Safari takes it from those without marks. */
 const SAID = roles('heading navigation document code figure')
+const CURRENT = ['', 'true', 'page', 'step', 'location', 'date', 'time']
+const OPENS = ['', 'menu', 'listbox', 'tree', 'grid', 'dialog']
 const STATES = [null, 'false', 'true', 'mixed']
 
 function set(el, name, value) {
@@ -34,6 +37,7 @@ function roleOf(v, a) {
   const role = ROLES[a.role] ?? ''
   if (v.field || v.typing) return role === 'textbox' ? '' : role
   if (v.control) return v.control.el.getAttribute('role') ?? ''
+  if (a.skipped) return 'none'
   if (v.target.localName !== 'div' && SAID.has(role)) return ''
   // A name on a plain box is ignored, unless the box says that it is something.
   if (!role && a.label) return v.kind === Kind.TEXT ? 'img' : 'group'
@@ -45,9 +49,12 @@ export function clearAccess(el) {
   for (const { name } of [...el.attributes]) if (name === 'role' || (name.startsWith('aria-') && name !== 'aria-hidden')) el.removeAttribute(name)
 }
 
+/** Leaves a view out of what is read, with everything in it. */
+export function setHidden(v, on) { set(v.el ?? v.target, 'aria-hidden', on ? 'true' : '') }
+
 /** What a view opens, as far as that is known: the role of what it controls, or the menu of a menu item. */
 function popupOf(a, role, views) {
-  if (!a.expanded) return ''
+  if (a.popup || !a.expanded) return OPENS[a.popup] ?? ''
   const opened = ROLES[views?.find(a.controls)?.access?.role] ?? ''
   if (POPUPS.has(opened)) return opened
   if (opened === 'alertdialog') return 'dialog'
@@ -72,13 +79,15 @@ export function setAccess(v, a, views) {
   set(el, 'aria-valuenow', number(now))
   set(el, 'aria-valuemin', number(min))
   set(el, 'aria-valuemax', number(max))
-  set(el, 'aria-description', [a.hint, range ? '' : a.value].filter(Boolean).join(', '))
+  set(el, 'aria-description', [a.hint, a.description, range ? '' : a.value].filter(Boolean).join(', '))
   set(el, 'aria-level', a.level && known !== 'heading' ? String(a.level) : '')
   set(el, 'aria-posinset', a.position && PLACED.has(known) ? String(a.position) : '')
   set(el, 'aria-setsize', a.count && PLACED.has(known) ? String(a.count) : '')
   set(el, 'aria-orientation', ORIENTED.has(known) ? a.orientation : '')
   // On the view itself, so that what is in it goes as well.
-  set(v.el ?? el, 'aria-hidden', a.hidden ? 'true' : '')
+  setHidden(v, a.hidden || !!v.parent?.one)
+  set(el, 'aria-live', a.live === 2 ? 'assertive' : a.live ? 'polite' : '')
+  set(el, 'data-testid', a.testId)
   set(el, 'aria-expanded', a.expanded && EXPANDING.has(known) ? STATES[Math.min(a.expanded, 2)] : '')
   set(el, 'aria-haspopup', popupOf(a, known, views))
   set(el, 'aria-modal', v.wants & Wants.MODAL ? 'true' : '')
@@ -97,5 +106,5 @@ export function setAccess(v, a, views) {
   const button = role === 'button'
   set(el, 'aria-pressed', button ? STATES[a.pressed || a.checked || (a.expanded ? 0 : Math.min(a.selected, 2))] : '')
   set(el, 'aria-selected', SELECTABLE.has(role) && a.selected ? STATES[Math.min(a.selected, 2)] : '')
-  set(el, 'aria-current', !button && !SELECTABLE.has(role) && a.selected === 2 ? 'true' : '')
+  set(el, 'aria-current', CURRENT[a.current] || (!button && !SELECTABLE.has(role) && a.selected === 2 ? 'true' : ''))
 }

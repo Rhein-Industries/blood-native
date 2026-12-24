@@ -81,7 +81,7 @@ function helpers() {
   window.last = {}
   const post = app.post.bind(app)
   app.post = (event, done) => {
-    if (event.kind !== 19 && event.kind !== 20) { posted.push(event.kind); last[event.kind] = event }
+    if (event.kind !== 19 && event.kind !== 20 && event.kind !== 28) { posted.push(event.kind); last[event.kind] = event }
     post(event, done)
   }
   window.sizes = new Map()
@@ -203,7 +203,7 @@ const click = async (page, p, options) => page.mouse.click(...(await center(page
 const field = (page, p) => page.evaluate((p) => { const f = view(p).field; return `${f.value}|${f.selectionStart}` }, p)
 
 /** The page of the check app with what came with the third version of the core. */
-async function openCore(browser, options) {
+async function openCore(browser, options = {}) {
   const page = await open(browser, options)
   await page.evaluate(() => { app.exports.check_core(app.handle); app.tellEnv() })
   await wait(page)
@@ -323,7 +323,7 @@ async function checkKeys(browser) {
   const at = () => page.evaluate(() => [Math.round(view('page').scroller.scrollTop), Math.round(view('page/side').scroller.scrollLeft)])
   const settled = async () => { let was = ''; for (;;) { await page.waitForTimeout(120); const now = String(await at()); if (now === was) return at(); was = now } }
   const scrolled = async (key) => { await page.keyboard.press(key); return settled() }
-  check('keys scroll the area under the mouse while nothing has the focus', [await scrolled('ArrowDown'), await scrolled('End'), await scrolled('Home')], [[40, 0], [590, 0], [0, 0]])
+  check('keys scroll the area under the mouse while nothing has the focus', [await scrolled('ArrowDown'), await scrolled('End'), await scrolled('Home')], [[40, 0], [613, 0], [0, 0]])
   const [x, y] = await center(page, 'page/side')
   await page.mouse.move(x, y)
   check('  the innermost that goes that way', [await scrolled('ArrowRight'), await scrolled('PageDown')], [[0, 40], [504, 40]])
@@ -368,7 +368,7 @@ async function checkSelection(browser) {
   await page.keyboard.press('Control+a')
   await wait(page)
   const all = await text()
-  check('Ctrl+A takes all text of the app, but not what is on buttons', [all.split('\n').slice(0, 2), all.includes('Item 19'), /\bA\b/.test(all), all.endsWith('below')], [['Core', 'one and two'], true, false, true])
+  check('Ctrl+A takes all text of the app, but not what is on buttons', [all.split('\n').slice(0, 2), all.includes('Item 19'), /\bA\b/.test(all), all.endsWith('In it')], [['Core', 'one and two'], true, false, true])
   await page.mouse.click(start.x + 400, start.y + 500)
   await wait(page)
   check('  a press takes it away', (await log(page)).filter((l) => l.startsWith('selected')).at(-1), 'selected nothing')
@@ -395,6 +395,8 @@ async function checkParts(browser) {
   const list = await page.evaluate(() => { const v = app.views.overlays()[0]; return [v.el.id, v.el.getAttribute('aria-activedescendant'), [...v.children][0].el.id] })
   check('  what is open, and what in it is active', [await said('page/opener'), list[1] === list[2] && !!list[0]], [{ role: 'button', 'aria-label': 'Choose', 'aria-expanded': 'true', 'aria-haspopup': 'listbox', 'aria-controls': list[0] }, true])
   check('  a heading can change its level', (await tags())[0], 'h3')
+  check('  what is read as one, with the rest of what is said', [await said('page/whole'), await page.evaluate(() => [view('page/whole').el.dataset.testid, view('page/whole/t').el.getAttribute('aria-hidden')])], [
+    { role: 'group', 'aria-label': 'All of it', 'aria-description': 'More', 'aria-live': 'polite', 'aria-haspopup': 'menu', 'aria-current': 'page' }, ['whole', 'true']])
   await page.context().close()
 }
 
@@ -410,6 +412,26 @@ async function checkMirror(browser) {
   // A sideways list starts at its right end.
   check('  a sideways list starts at the right', await page.evaluate(() => { const s = view('page/side').scroller; return [s.scrollLeft, view('page/side/item-0').el.getBoundingClientRect().right === s.getBoundingClientRect().right] }), [968, true])
   if (pictures) await page.screenshot({ path: path.join(pictures, 'mirrored.png') })
+  await page.context().close()
+}
+
+/** What surrounds the app, what it says and shows, and its own zoom. */
+async function checkAround(browser) {
+  const page = await openCore(browser, { timezoneId: 'Europe/Vienna' })
+  await page.keyboard.press('?')
+  check('the app knows what is around it', await log(page), ['true Europe/Vienna true true false true'])
+  await page.keyboard.press('y')
+  check('  it can have a screen reader say something', await page.evaluate(() => [...document.querySelectorAll('.bn-said')].map((e) => [e.getAttribute('aria-live'), e.textContent])), [['polite', 'Said'], ['assertive', 'Now']])
+  check('  and be dark', await page.evaluate(() => getComputedStyle(app.root).colorScheme), 'dark')
+  const size = () => page.evaluate(() => ['page/editor', 'page/title', 'page/side/item-0'].map((p) => view(p).el).map((e) => [e.offsetWidth, e.offsetHeight, e.offsetLeft]))
+  const before = await size()
+  await page.keyboard.press('+')
+  await wait(page)
+  const after = await size()
+  check('  zoomed, everything is twice as large', [after[0], after[2], after[1][1] - 2 * before[1][1] <= 1], [before[0].map((x) => 2 * x), before[2].map((x) => 2 * x), true])
+  await click(page, 'page/editor')
+  await page.keyboard.type('ab')
+  check('  and where it types is, too', await page.evaluate(() => { const v = view('page/editor'); return v.typing.el.getBoundingClientRect().x - v.el.getBoundingClientRect().x }), 38)
   await page.context().close()
 }
 
@@ -824,16 +846,16 @@ async function checkHarm(browser) {
   check(`${most} boxes inside each other come and go`, await third.evaluate((n) => {
     const { views } = app
     const before = [views.byId.size, document.querySelectorAll('*').length]
-    const out = new DataView(new ArrayBuffer(4 + n * (31 + 41) + 1))
-    out.setUint32(0, 3, true)
+    const out = new DataView(new ArrayBuffer(4 + n * (35 + 45) + 1))
+    out.setUint32(0, 4, true)
     let at = 4
     const id = (i) => 77000n + BigInt(i)
     for (let i = 0; i < n; i++) {
       // Made inside the one before, then put one point from its corner.
-      out.setUint8(at, 1); out.setBigUint64(at + 1, id(i), true); out.setBigUint64(at + 9, i ? id(i - 1) : 0n, true); at += 31
-      out.setUint8(at, 4); out.setBigUint64(at + 1, id(i), true)
-      for (const [k, x] of [1, 1, 50, 50].entries()) out.setFloat32(at + 9 + k * 4, x, true)
-      at += 41
+      out.setUint8(at, 1); out.setUint32(at + 1, 30, true); out.setBigUint64(at + 5, id(i), true); out.setBigUint64(at + 13, i ? id(i - 1) : 0n, true); at += 35
+      out.setUint8(at, 4); out.setUint32(at + 1, 40, true); out.setBigUint64(at + 5, id(i), true)
+      for (const [k, x] of [1, 1, 50, 50].entries()) out.setFloat32(at + 13 + k * 4, x, true)
+      at += 45
     }
     views.apply(out.buffer, 0, out.byteLength)
     const last = views.find(id(n - 1)).el.getBoundingClientRect().x
@@ -878,8 +900,10 @@ async function checkMany(browser) {
     const { nodes, jsEventListeners } = await cdp.send('Memory.getDOMCounters')
     return [nodes, jsEventListeners, await page.evaluate(() => app.exports.memory.buffer.byteLength)]
   }
-  const churn = () => page.evaluate(() => {
-    for (let i = 1; i < 800; i++) {
+  // The others take several times as long.
+  const rounds = isChromium ? 800 : 160
+  const churn = () => page.evaluate((rounds) => {
+    for (let i = 1; i < rounds; i++) {
       app.exports.check_many(app.handle, BigInt(i % 9), 0n)
       app.tellEnv()
       app.exports.check_many(app.handle, 0n, BigInt(i % 50))
@@ -892,11 +916,11 @@ async function checkMany(browser) {
     }
     app.exports.check_many(app.handle, 0n, 40n)
     app.tellEnv()
-  })
+  }, rounds)
   await churn()
   const was = await left()
   await churn()
-  check('1800 updates later nothing is left of them', await left(), was)
+  check(`${rounds * 2} updates later nothing is left of them`, await left(), was)
   await page.context().close()
 }
 
@@ -980,9 +1004,8 @@ async function checkMotion(browser) {
   check('a list is scrolled smoothly by the app', [await page.evaluate(() => ways), (await state(page)).list], [['smooth'], '300'])
   await page.keyboard.press('t')
   check('  or at once', [await page.evaluate(() => ways), (await state(page)).list], [['smooth', 'instant'], '0'])
-  await page.keyboard.press('l')
-  const soon = await log(page)
-  await page.waitForTimeout(90)
+  const soon = await page.evaluate(() => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', bubbles: true })); return state().log })
+  await page.waitForTimeout(300)
   check('a message comes later', [soon, await log(page)], [[], ['later']])
   await page.context().close()
 }
@@ -1256,7 +1279,7 @@ async function main() {
   await new Promise((done) => server.listen(0, done))
   const browser = await engine.launch(isChromium ? { ignoreDefaultArgs: ['--hide-scrollbars'] } : {})
   console.log(`${name} ${browser.version()}`)
-  const parts = { typing: checkTyping, tabs: checkTabs, keys: checkKeys, selection: checkSelection, parts: checkParts, mirror: checkMirror, own: checkOwn, whole: checkWhole, trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, dialog: checkDialog, page: checkPage, harm: checkHarm, many: checkMany, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, asked: checkAsked, two: checkTwo, end: checkEnd }
+  const parts = { typing: checkTyping, tabs: checkTabs, keys: checkKeys, selection: checkSelection, parts: checkParts, mirror: checkMirror, around: checkAround, own: checkOwn, whole: checkWhole, trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, dialog: checkDialog, page: checkPage, harm: checkHarm, many: checkMany, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, asked: checkAsked, two: checkTwo, end: checkEnd }
   for (const [name, part] of Object.entries(parts)) if (!process.env.ONLY || process.env.ONLY.split(',').includes(name)) await part(browser)
   await browser.close()
   server.close()

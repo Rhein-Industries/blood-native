@@ -179,7 +179,9 @@ export class Input {
     for (const v of this.views.up(at)) {
       if (v.disabled) return null
       if (v.own || v.wants & Wants.FOCUSABLE) return v
-      if (v.wants & (Wants.PRESS | Wants.POINTER)) return null
+      if (v.wants & Wants.PRESS) return null
+      // The page of an editor follows the pointer, and the editor around it takes the text.
+      if (v.wants & Wants.POINTER) return [...this.views.up(v)].find((u) => u.typing && !u.disabled) ?? null
     }
     return undefined
   }

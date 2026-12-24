@@ -1,0 +1,238 @@
+/// How an app starts, is asked whether it may end, and ends.
+namespace rig
+
+priv struct Notes { log: Vec<str> = [], unsaved: bool = false, asks: bool = true, saves: f64 = 0.0, mode: native.QuitMode = .Platform, saved: bool = false }
+priv enum Note { Started, Edit, Leave(native.Leave), Stay, Quit(i32), CloseOnly, Ending, Saved, Closed, Reopened, Restart, Hide, Failed(str) }
+
+priv fn word(why: native.Leave) -> str { match why { .Window => "window", .Quit => "quit", .Logout => "logout", .Terminate => "terminate" } }
+
+impl App<Note> for Notes {
+    fn draw(s: Self, mut v: native.View<Note>) {
+        v.on_start(.Started)
+        v.quit_mode(s.mode)
+        if s.unsaved && s.asks { v.on_close { why => .Leave(why) } }
+        v.on_quit(.Ending)
+        v.on_closed(.Closed)
+        v.on_reopen(.Reopened)
+        v.on_failure { why => .Failed(why.clone()) }
+        v.button("edit", "Edit", .Edit)
+        v.button("stay", "Cancel", .Stay)
+        v.button("quit", "Discard", .Quit(3))
+        v.button("close", "Close", .CloseOnly)
+        v.button("restart", "Restart", .Restart)
+        v.button("hide", "Hide", .Hide)
+        v.button("saved", "Saved", .Saved)
+    }
+    fn on(mut s: Self, move msg: Note, mut cx: native.Cx<Note>) {
+        match move msg {
+            .Started => s.log.push("start")
+            .Edit => s.unsaved = true
+            .Leave(why) => s.log.push("ask ${word(why)}")
+            .Stay => cx.stay()
+            .Quit(code) => cx.quit(code)
+            .CloseOnly => cx.close_window()
+            .Ending => {
+                s.log.push("end")
+                if s.saves > 0.0 { cx.linger(s.saves); cx.after(s.saves / 2.0, .Saved) }
+            }
+            .Saved => { s.saved = true; s.log.push("saved"); cx.quit() }
+            .Closed => s.log.push("closed")
+            .Reopened => s.log.push("reopened")
+            .Restart => cx.restart()
+            .Hide => cx.show_window(false)
+            .Failed(why) => s.log.push("failed $why")
+        }
+    }
+}
+
+priv const MAC: native.Env = native.Env { os: .MacOs, abilities: native.CAN_HIDE }
+
+priv fn notes(move s: Notes = Notes {}, env: native.Env = native.Env {}) -> Rig<Notes, Note> needs { native.Gauge } { start<Notes, Note>(move s, env) }
+
+test "an app hears its start once, before the first picture" {
+    provide { native.Gauge.Estimate } {
+        let r = notes()
+        assert r.app.state.log == ["start"]
+        r.press(["edit"])
+        r.signal(.Env(native.Env { width: 300.0 }))
+        assert r.app.state.log == ["start"]
+    }
+}
+
+test "without a reason against it a window closes and takes the app with it" {
+    provide { native.Gauge.Estimate } {
+        let r = notes()
+        r.close()
+        assert r.quit && r.code == 0 && !r.restarts
+        assert r.app.state.log == ["start", "end"]
+        // It hears nothing any more.
+        r.press(["edit"])
+        assert !r.app.state.unsaved
+    }
+}
+
+test "an app keeps its window while something is not saved, and ends when its user says so" {
+    provide { native.Gauge.Estimate } {
+        let r = notes()
+        r.press(["edit"])
+        r.close()
+        assert !r.quit && r.app.state.log == ["start", "ask window"]
+        // A window that is closed asks no system for time.
+        assert r.answer is .None
+        r.press(["stay"])
+        assert !r.quit && r.answer is .None
+        r.close()
+        r.press(["quit"])
+        assert r.quit && r.code == 3
+        assert r.app.state.log == ["start", "ask window", "ask window", "end"]
+    }
+}
+
+test "a system that asks is told to wait, and then no" {
+    provide { native.Gauge.Estimate } {
+        let r = notes(Notes { unsaved: true })
+        for why in [native.Leave.Quit, .Logout, .Terminate] {
+            r.leave(why)
+            assert !r.quit && r.answer == .Some(native.Answer.Wait)
+            r.press(["stay"])
+            assert r.answer == .Some(native.Answer.No)
+        }
+        assert r.app.state.log == ["start", "ask quit", "ask logout", "ask terminate"]
+        // An answer is given once.
+        r.answer = .None
+        r.press(["stay"])
+        assert r.answer is .None
+        r.leave(.Logout)
+        r.press(["quit"])
+        assert r.quit
+    }
+}
+
+test "an app that does not ask ends when the system says so" {
+    provide { native.Gauge.Estimate } {
+        for why in [native.Leave.Quit, .Logout, .Terminate] {
+            let r = notes(Notes {}, MAC)
+            r.leave(why)
+            assert r.quit && r.answer is .None && r.app.state.log == ["start", "end"]
+        }
+    }
+}
+
+test "an app gets the time to save that it asks for, and no more" {
+    provide { native.Gauge.Estimate } {
+        let r = notes(Notes { saves: 400.0 })
+        r.close()
+        assert !r.quit && r.app.state.log == ["start", "end"]
+        // It is told once, and neither the user nor the system hurries it.
+        r.close()
+        r.leave(.Logout)
+        assert !r.quit && r.app.state.log == ["start", "end"] && r.answer == .Some(native.Answer.Wait)
+        r.wait(150.0)
+        assert !r.quit && !r.app.state.saved
+        r.wait(100.0)
+        assert r.quit && r.app.state.saved
+
+        // One that does not come to an end is ended.
+        let slow = notes(Notes { saves: 1000.0 })
+        slow.app.state.saves = 60000.0
+        slow.close()
+        slow.wait(native.LONGEST_LINGER - 100.0)
+        assert !slow.quit
+        slow.wait(200.0)
+        assert slow.quit && !slow.app.state.saved
+    }
+}
+
+test "on a Mac the window goes and the app stays, until it is quit" {
+    provide { native.Gauge.Estimate } {
+        let r = notes(Notes {}, MAC)
+        r.close()
+        assert !r.quit && !r.window
+        assert r.app.state.log == ["start", "closed"]
+        r.reopen()
+        assert r.window && r.app.state.log == ["start", "closed", "reopened"]
+        r.leave()
+        assert r.quit
+    }
+}
+
+test "an app says whether it ends with its window" {
+    provide { native.Gauge.Estimate } {
+        // Ends on a Mac, too.
+        let r = notes(Notes { mode: .Closed }, MAC)
+        r.close()
+        assert r.quit
+        // Stays elsewhere, where the platform can put the window away.
+        let tray = notes(Notes { mode: .Asked }, native.Env { os: .Windows, abilities: native.CAN_HIDE | native.CAN_TRAY })
+        tray.close()
+        assert !tray.quit && !tray.window
+        // One that cannot would leave the user without a way back.
+        let plain = notes(Notes { mode: .Asked })
+        plain.close()
+        assert plain.quit
+    }
+}
+
+test "closing the window from the app asks nobody" {
+    provide { native.Gauge.Estimate } {
+        let r = notes(Notes { unsaved: true }, MAC)
+        r.press(["close"])
+        assert !r.quit && !r.window && r.app.state.log == ["start", "closed"]
+        // It answers a system that asked: the app goes on.
+        r.leave(.Logout)
+        assert r.answer == .Some(native.Answer.Wait)
+        r.press(["close"])
+        assert !r.quit && r.answer == .Some(native.Answer.No)
+        r.press(["hide"])
+        assert !r.window
+    }
+}
+
+test "an app can start itself again" {
+    provide { native.Gauge.Estimate } {
+        let r = notes()
+        r.press(["restart"])
+        assert r.quit && r.restarts && r.app.state.log == ["start", "end"]
+    }
+}
+
+test "the keys that quit do so where the platform leaves them to the app" {
+    provide { native.Gauge.Estimate } {
+        let r = notes(Notes { unsaved: true })
+        r.key("q")
+        assert r.app.state.log == ["start"]
+        r.key("q", native.CTRL)
+        assert !r.quit && r.app.state.log == ["start", "ask quit"]
+        // No system asked, so none gets an answer.
+        r.press(["edit"])
+        r.press(["stay"])
+        assert r.answer is .None
+        let free = notes()
+        free.key("q", native.CTRL)
+        assert free.quit
+        // There the menu of the system does it.
+        let mac = notes(Notes {}, MAC)
+        mac.key("q", native.CTRL)
+        assert !mac.quit
+    }
+}
+
+test "an app that was brought back goes on where it was and hears what went wrong" {
+    provide { native.Gauge.Estimate } {
+        let r = notes(Notes {}, native.Env { width: 500.0 })
+        r.press(["edit"])
+        r.tell([.TextScale(1.5)])
+        let safe = r.app.backup()
+        // What the step did that failed is lost.
+        r.app.state.log.push("half done")
+        r.app = safe.restore("index out of range")
+        assert r.app.scene.nodes.is_empty() && r.app.failures == 1
+        assert r.app.patience(r.now) == 0.0
+        r.signal(.Idle)
+        assert r.app.state.log == ["start", "failed index out of range"] && r.app.state.unsaved
+        assert r.shows(["edit"]) && r.app.scene.mem.env.width == 500.0 && r.app.scene.mem.env.text_scale == 1.5
+        // Once something that the user did goes well, it counts from the start again.
+        r.press(["edit"])
+        assert r.app.failures == 0
+    }
+}

@@ -4,7 +4,7 @@ import { Kind, Wants, Ev, Reader, WIRE_VERSION, readLook, readText, readImage, r
 import { borderUsed, borderWithin, lookCss } from './look.js'
 import { fillText, textSlack, textCss, safeUrl } from './text.js'
 import { makeControl, setControl } from './control.js'
-import { clearAccess, setAccess } from './access.js'
+import { clearAccess, setAccess, setHidden } from './access.js'
 import { replay } from './canvas.js'
 import { Bars } from './bars.js'
 import { limit } from './field.js'
@@ -19,7 +19,7 @@ const div = (name) => make('div', name)
 /** The elements for roles that HTML has a word for, so that a reader and a search engine find the parts of the page. */
 const TAGS = { 11: 'h2', 12: 'ul', 13: 'li', 41: 'section', 42: 'nav', 45: 'article', 46: 'code', 47: 'figure' }
 /** Roles whose texts are the name or the value of one thing, and no paragraphs. */
-const NAMED = new Set([1, 2, 3, 4, 5, 10, 11, 15, 16, 19, 20, 21, 22, 27, 32, 33, 34, 37])
+const NAMED = new Set([1, 2, 3, 4, 5, 10, 11, 15, 16, 19, 20, 21, 22, 27, 32, 33, 34, 37, 50, 51, 52])
 
 /** One node on screen. */
 class View {
@@ -43,7 +43,8 @@ class View {
     this.border = NONE
     this.lookCss = ''
     this.access = null
-    this.muted = 0
+    /** Read as one thing, with nothing in it. */
+    this.one = false
     if (kind === Kind.SCROLL) {
       this.scroller = div('bn-scroller')
       this.scroller.tabIndex = -1
@@ -104,11 +105,12 @@ export class Views {
     const version = r.u32()
     if (version !== WIRE_VERSION) throw new Error(`the app writes version ${version} of the format, this page reads ${WIRE_VERSION}`)
     for (;;) {
-      const op = r.u8()
+      const op = r.op()
       // What was behind a dialog has to be there again before it gets the focus.
       if ((op === 0 || op >= 20) && this.layered) this.shutOut()
       if (op === 0) return
       this.change(op, r)
+      r.next()
     }
   }
 
@@ -140,7 +142,7 @@ export class Views {
   change(op, r) {
     // The operations up to 9 change views, the ones from 20 are commands.
     if (op === 1) return this.create(r)
-    if (op <= 9 || op === 20 || (op >= 22 && op <= 24) || op === 32 || op === 33) {
+    if (op <= 9 || op === 20 || (op >= 22 && op <= 24) || op === 32 || op === 33 || op === 39) {
       const v = this.find(r.u64())
       switch (op) {
         case 2: if (v) this.remove(v); return
@@ -155,9 +157,9 @@ export class Views {
         case 22: if (v) this.reveal(v); return
         case 23: { const x = r.f32(), y = r.f32(), smooth = r.flag(); if (v) this.scrollTo(v, x, y, smooth); return }
         case 32: if (v) this.host.input.paste(v); return
+        case 39: if (v) this.readFrom(v); return
         case 33: { const at = r.floats(4); v?.typing?.place(at); return }
         case 24: { const from = Number(r.u64()), to = Number(r.u64()); if (v) this.select(v, from, to); return }
-        default: throw new RangeError(`no operation ${op}`)
       }
     }
     switch (op) {
@@ -169,7 +171,9 @@ export class Views {
       // A page has no say over the browser's window.
       case 29: case 30: return
       case 31: this.host.fullscreen(r.flag()); return
-      default: throw new RangeError(`no operation ${op}`)
+      case 37: this.host.setAppearance(r.u8()); return
+      case 38: { const now = r.flag(); this.host.announce(r.text(), now); return }
+      // The others are for what a page has not, or for later hosts.
     }
   }
 
@@ -184,6 +188,7 @@ export class Views {
     v.role = role
     if (this.named.has(id)) v.el.id = this.elementId(id)
     if (!parent) this.layered = true
+    if (parent?.one) setHidden(v, true)
     this.byId.set(id, v)
     parent?.children.add(v)
     this.insert(v, after)
@@ -544,6 +549,11 @@ export class Views {
     if (!v.access) return
     if (v.role === 11) this.retag(v, `h${Math.min(6, v.access.level || 2)}`)
     setAccess(v, v.access, this)
+    // What is read as one has nothing in it for a reader.
+    if (v.one !== v.access.one) {
+      v.one = v.access.one
+      for (const c of v.children) if (c.access) this.setAccess(c); else setHidden(c, v.one)
+    }
   }
 
   // ---- scrolling ----
@@ -601,6 +611,16 @@ export class Views {
     v.target.focus(v.typing ? { preventScroll: true } : undefined)
     // As on every page, Tab into a field selects what is in it.
     if (this.host.input.lastKey === 'Tab' && v.field?.localName === 'input') v.field.select()
+  }
+
+  /** Moves the place of a screen reader to a view, which for that has to have the focus. */
+  readFrom(v) {
+    const el = v.target
+    if (el.tabIndex < 0 && !el.hasAttribute('tabindex')) {
+      el.tabIndex = -1
+      el.addEventListener('blur', () => this.setTarget(v), { once: true })
+    }
+    el.focus({ preventScroll: true })
   }
 
   blur() {

@@ -130,6 +130,7 @@ export const SHEET = `
   font-size: 16px;
   pointer-events: none;
 }
+.bn-said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .bn-guard { position: absolute; width: 1px; height: 1px; outline: none; pointer-events: none; }
 
 .bn-control { box-sizing: border-box; margin: 0; font: inherit; letter-spacing: inherit; }

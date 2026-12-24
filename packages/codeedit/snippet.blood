@@ -1,0 +1,176 @@
+// Ported from nsh crates/nsh-base/src/editor/snippet.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// The snippets of language servers: a text with places to fill in, `$1`,
+// `${1:default}`, `${1|one,two|}`, a last one `$0`, and `\` before a `$`, `}`
+// or `\` that is none. A choice puts in its first text, a variable
+// (`${NAME:default}`) its default or nothing: nobody is asked for values. What
+// is not written right stays as it is.
+namespace codeedit
+
+/// So many placeholders can be inside each other; more are not read.
+priv const SNIPPET_DEPTH: u64 = 100
+
+/// A place to fill in.
+@derive(Copy, Eq, Show)
+struct Placeholder {
+    /// The stop it belongs to: those of one number are filled in together.
+    number: u32,
+    /// Its default in `Snippet.text`; empty for a bare `$1`.
+    range: editing.Span,
+}
+
+/// A snippet as it was read.
+@derive(Eq, Show)
+struct Snippet {
+    /// What to insert, the defaults in place.
+    text: str = "",
+    /// In the order they were written; one inside another comes before it.
+    placeholders: Vec<Placeholder> = [],
+}
+
+/// Reads a snippet. Line breaks become `\n`.
+fn Snippet.parse(source: str) -> Snippet {
+    let s = Snippet {}
+    let _end = s.read(editing.normalize_breaks(source), 0, 0)
+    s
+}
+
+/// Whether it says where the caret goes at the end, by a `$0`.
+fn Snippet.has_final(s: Snippet) -> bool { s.placeholders.view_of().any({ one => one.number == 0 }) }
+
+/// The stops in the order to visit them: by number, `$0` last, each with the
+/// ranges of all placeholders of that number. Without a `$0` the last stop is
+/// the end of the text. Empty when there are no placeholders.
+fn Snippet.stops(s: Snippet) -> Vec<Vec<editing.Span>> {
+    let numbers = [one.number for one in s.placeholders if one.number != 0]
+    numbers.sort()
+    numbers.dedup()
+    if s.has_final() {
+        numbers.push(0)
+    }
+    let stops: Vec<Vec<editing.Span>> = []
+    for number in numbers {
+        stops.push([one.range for one in s.placeholders if one.number == number])
+    }
+    if !stops.is_empty() && !s.has_final() {
+        stops.push([editing.Span.at(s.text.len())])
+    }
+    stops
+}
+
+/// Reads from `from` to the end of `source`, or in a placeholder (`depth` is
+/// not 0) to the `}` that ends it, and gives where that is.
+priv fn Snippet.read(mut s: Snippet, source: str, from: u64, depth: u64) -> u64 {
+    let at = from
+    while at < source.len() {
+        let b = source.byte(at)
+        if b == '}' && depth > 0 {
+            return at
+        }
+        at = if b == '\\' {
+            s.read_escape(source, at)
+        } else if b == '$' {
+            s.read_dollar(source, at, depth)
+        } else {
+            s.read_char(source, at)
+        }
+    }
+    at
+}
+
+priv fn Snippet.read_char(mut s: Snippet, source: str, at: u64) -> u64 {
+    let end = at + std.text.scalar_len(source.byte(at))
+    s.text.push(source[at..end])
+    end
+}
+
+priv fn Snippet.read_escape(mut s: Snippet, source: str, at: u64) -> u64 {
+    if at + 1 < source.len() {
+        let next = source.byte(at + 1)
+        if next == '$' || next == '}' || next == '\\' {
+            return s.read_char(source, at + 1)
+        }
+    }
+    s.read_char(source, at)
+}
+
+/// Reads what the `$` at `at` starts.
+priv fn Snippet.read_dollar(mut s: Snippet, source: str, at: u64, depth: u64) -> u64 {
+    let braced = at + 1 < source.len() && source.byte(at + 1) == '{'
+    let name = if braced { at + 2 } else { at + 1 }
+    let digits = std.text.skip_bytes(source, name) { b => b >= '0' && b <= '9' }
+    // A variable has a letter first.
+    let word = std.text.skip_bytes(source, name) { b => is_word_byte(b) && b < 0x80 }
+    let end = if digits > name { digits } else { word }
+    let start = s.text.len()
+    let numbered = digits > name
+    if !braced {
+        if end == name {
+            return s.read_char(source, at)
+        }
+        if numbered {
+            s.add_placeholder(source[name..end], start)
+        }
+        return end
+    }
+    let next: u8 = if end < source.len() { source.byte(end) } else { ' ' }
+    if end == name || depth >= SNIPPET_DEPTH || next != '}' && next != ':' && next != '|' {
+        // It goes in as it was written, and reading goes on after its brace.
+        s.text.push("$${")
+        return at + 2
+    }
+    let after = end + 1
+    if next == ':' {
+        after = past_brace(source, s.read(source, end + 1, depth + 1))
+    } else if next == '|' {
+        after = s.read_choice(source, end + 1)
+    }
+    if numbered {
+        s.add_placeholder(source[name..end], start)
+    }
+    after
+}
+
+priv fn Snippet.add_placeholder(mut s: Snippet, digits: str, start: u64) {
+    let number: u64 = 0
+    for i in 0..digits.len() {
+        number = std.num.min(number * 10 + (digits.byte(i) - '0').to_u64(), 0xffffffff)
+    }
+    s.placeholders.push(Placeholder { number: number.to_u32(), range: editing.Span { start, end: s.text.len() } })
+}
+
+/// Puts in the first of the choices from `from` on, and gives where their
+/// `|}` ends.
+priv fn Snippet.read_choice(mut s: Snippet, source: str, from: u64) -> u64 {
+    let at = from
+    let first = true
+    while at < source.len() {
+        let b = source.byte(at)
+        if b == '|' {
+            return past_brace(source, at + 1)
+        }
+        if b == ',' {
+            first = false
+            at += 1
+        } else if b == '\\' && first {
+            at = s.read_choice_escape(source, at)
+        } else if first {
+            at = s.read_char(source, at)
+        } else {
+            at += if b == '\\' { 1 } else { 0 }
+            if at < source.len() {
+                at += std.text.scalar_len(source.byte(at))
+            }
+        }
+    }
+    at
+}
+
+/// In a choice a `,` and a `|` can have a `\` too.
+priv fn Snippet.read_choice_escape(mut s: Snippet, source: str, at: u64) -> u64 {
+    let next: u8 = if at + 1 < source.len() { source.byte(at + 1) } else { ' ' }
+    if next == ',' || next == '|' { s.read_char(source, at + 1) } else { s.read_escape(source, at) }
+}
+
+priv fn past_brace(source: str, at: u64) -> u64 {
+    if at < source.len() && source.byte(at) == '}' { at + 1 } else { at }
+}

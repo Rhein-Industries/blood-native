@@ -1,0 +1,126 @@
+// Ported from nsh crates/nsh-cli/src/linux_store.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace bundler
+
+priv fn hash_of(digit: str) -> str { digit.repeat(64) }
+
+test "a manifest is written, then updated in place" {
+    let app = App { name: "Counter", id: "com.example.Counter", icon: Icons { all: "icon.png" } }
+    let folder = linux_folder(app, elf_file(0xb7, [], []), b"png", Tree.new(), 0)?
+    let source = FlatpakSource.Url { url: "https://e.com/a-1.tar.gz", sha256: hash_of("a") }
+    let text = flatpak_manifest(app, folder, source)?
+    std.test.assert_eq("manifest", text, """
+        id: com.example.Counter
+        runtime: org.gnome.Platform
+        runtime-version: '49'
+        sdk: org.gnome.Sdk
+        command: Counter
+        finish-args:
+          - --share=ipc
+          - --socket=wayland
+          - --socket=fallback-x11
+          - --device=dri
+          - --share=network
+        modules:
+          - name: counter
+            buildsystem: simple
+            build-commands:
+              - mkdir -p /app/lib/com.example.Counter /app/bin
+              - cp -a . /app/lib/com.example.Counter/
+              - rm -f /app/lib/com.example.Counter/com.example.Counter.desktop /app/lib/com.example.Counter/com.example.Counter.png /app/lib/com.example.Counter/com.example.Counter.metainfo.xml
+              - ln -s ../lib/com.example.Counter/Counter /app/bin/Counter
+              - install -Dm644 com.example.Counter.desktop /app/share/applications/com.example.Counter.desktop
+              - install -Dm644 com.example.Counter.metainfo.xml /app/share/metainfo/com.example.Counter.metainfo.xml
+              - install -Dm644 com.example.Counter.png /app/share/icons/hicolor/256x256/apps/com.example.Counter.png
+            sources:
+              # bundler: release archive
+              - type: archive
+                url: https://e.com/a-1.tar.gz
+                sha256: ${hash_of("a")}
+                only-arches:
+                  - aarch64
+
+        """)
+    let edited = text.replace("  - --share=network\n", "")
+    let updated = update_flatpak(edited, Release { url: "https://e.com/a-2.tar.gz", sha256: hash_of("b"), arch: "x86_64" })? ?? ""
+    expect_has(updated, "url: https://e.com/a-2.tar.gz\n        sha256: ${hash_of("b")}\n")
+    expect_has(updated, "only-arches:\n          - x86_64\n")
+    assert !updated.contains("aarch64")
+    assert !updated.contains("aaa")
+    assert !updated.contains("--share=network")
+    // Nothing else changes.
+    assert update_flatpak(updated, Release { url: "https://e.com/a-1.tar.gz", sha256: hash_of("a"), arch: "aarch64" })? == Option.Some(edited)
+}
+
+test "the manifest of a local build gains the hash" {
+    let app = App { name: "Counter", id: "com.example.Counter" }
+    let folder = linux_folder(app, elf_file(0x3e, [], []), [], Tree.new(), 0)?
+    let local = flatpak_manifest(app, folder, FlatpakSource.Path { path: "../my app.tar.gz" })?
+    expect_has(local, "path: '../my app.tar.gz'\n        only-arches:\n          - x86_64\n")
+    assert !local.contains("hicolor")
+    let updated = update_flatpak(local, Release { url: "https://e.com/a.tar.gz", sha256: hash_of("c"), arch: "x86_64" })? ?? ""
+    expect_has(updated, "url: https://e.com/a.tar.gz\n        sha256: ${hash_of("c")}\n        only-arches:")
+    assert update_flatpak("id: x\n", Release { url: "u", sha256: hash_of("c"), arch: "x86_64" })? is .None
+    expect_problem(try update_flatpak(local, Release { url: "u\n- x", sha256: hash_of("c"), arch: "x86_64" }), "the archive's address")
+    expect_problem(try update_flatpak(local, Release { url: "u", sha256: "s", arch: "x86_64" }), "not a SHA-256")
+    expect_problem(try update_flatpak(local, Release { url: "u", sha256: hash_of("c"), arch: "amd64" }), "not \"amd64\"")
+}
+
+test "only the marked archive is updated" {
+    let text = """
+        modules:
+          - name: other
+            sources:
+              - type: archive
+                url: https://e.com/other.tar.gz
+          - name: counter
+            sources:
+              # bundler: release archive
+              - type: archive
+                url: https://e.com/a-1.tar.gz
+              - type: file
+                url: https://e.com/extra
+                sha256: 0
+
+        """
+    let want = text.replace("        url: https://e.com/a-1.tar.gz\n", "        url: https://e.com/a-2.tar.gz\n        sha256: ${hash_of("f")}\n")
+    let release = Release { url: "https://e.com/a-2.tar.gz", sha256: hash_of("f"), arch: "x86_64" }
+    std.test.assert_eq("updated", update_flatpak(text, release)? ?? "", want)
+}
+
+test "a manifest takes the app's permissions and keeps to YAML" {
+    let app = App {
+        name: "Counter", id: "com.example.Counter",
+        linux: Linux { flatpak_runtime: "50", flatpak_args: ["--socket=wayland", "--filesystem=xdg-music: ro"] },
+    }
+    let folder = linux_folder(app, elf_file(0x3e, [], []), [], Tree.new(), 0)?
+    let source = FlatpakSource.Url { url: "https://e.com/a", sha256: "12e4".repeat(16) }
+    let text = flatpak_manifest(app, folder, source)?
+    expect_has(text, "runtime-version: '50'\n")
+    expect_has(text, "finish-args:\n  - --socket=wayland\n  - '--filesystem=xdg-music: ro'\nmodules:")
+    // A hash that YAML would read as a number.
+    expect_has(text, "sha256: '12e412e4")
+    let short = FlatpakSource.Url { url: "https://e.com/a", sha256: "ab" }
+    expect_problem(try flatpak_manifest(app, folder, short), "not a SHA-256")
+    app.linux.flatpak_args = ["--a\n- b"]
+    expect_problem(try flatpak_manifest(app, folder, source), "linux.flatpak_args")
+}
+
+test "a name that YAML reads as something else is in quotes" {
+    for (name, command, module) in [("2048", "'2048'", "'2048'"), ("On", "'On'", "'on'"), ("1e9", "'1e9'", "'1e9'"), ("Nö", "N", "'n'")] {
+        let app = App { name: name.clone(), id: "org.example.App" }
+        let folder = linux_folder(app, elf_file(0x3e, [], []), [], Tree.new(), 0)?
+        let text = flatpak_manifest(app, folder, FlatpakSource.Path { path: "a.tar.gz" })?
+        let quoted = if command == "N" { "'N'" } else { command.clone() }
+        expect_has(text, "\ncommand: $quoted\n")
+        expect_has(text, "\n  - name: $module\n")
+    }
+    assert yaml_name("1.2") == "'1.2'"
+    assert yaml_name("com.acme.notes") == "com.acme.notes"
+}
+
+test "commands that build a Flatpak" {
+    assert flatpak_builder("flatpak/com.a.B.yml", "flatpak/build", "flatpak/repo").line()
+        == "flatpak-builder --user --install-deps-from=flathub --force-clean --repo=flatpak/repo flatpak/build flatpak/com.a.B.yml"
+    assert flatpak_bundle("flatpak/repo", "B.flatpak", "com.a.B").line()
+        == "flatpak build-bundle flatpak/repo B.flatpak com.a.B"
+}

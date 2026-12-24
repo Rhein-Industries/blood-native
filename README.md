@@ -58,6 +58,7 @@ blood run counter.main   # the smallest app
 blood run tasks.main     # a task list
 blood run gallery.main   # every component
 blood run foldersizes.main -- /usr   # work in the background
+blood run terminal_tour.main         # an app in the terminal
 ```
 
 [Installation](docs/installation.md) has the details, and [Your first app](docs/first-app.md) takes you from an empty folder
@@ -86,7 +87,8 @@ to a tested app.
 | **Linux**, GTK 4 | Works. All tests, the checks on real widgets, and use with mouse, keyboard and a screen reader's interface run on Ubuntu 24.04 with GTK 4.14 under X11. Nobody has tried it on real hardware or on Wayland yet. |
 | **macOS**, AppKit | Does not run. The host in `desktop/host/appkit.m` speaks an older protocol. The Blood half compiles for it. |
 | **Windows** | No host yet. The Blood half compiles for it. |
-| **Web, terminal, Android, iOS** | Nothing in this branch. |
+| **Terminal**, `console/` | Works on Linux: the tests, checks through a pseudo terminal, and use in tmux and xterm. As a program for Windows it starts and answers keys under Wine 9; no real Windows console and no terminal of macOS has been tried. |
+| **Web, Android, iOS** | Nothing in this branch. |
 
 Hosts for the other platforms are being written on branches of their own. A row changes when one has landed here and its
 checks pass.

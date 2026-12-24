@@ -212,7 +212,7 @@ static int updates;
 static uint32_t answer(size_t n) {
     Got g = got(n);
     if (g.kind == BN_EV_ENV) {
-        told = (Told){g.a, g.b, g.mods & (BN_ENV_MAXIMIZED | BN_ENV_FULLSCREEN | BN_ENV_MINIMIZED)};
+        told = (Told){g.a, g.b, g.mods & (BN_ENV_MAXIMIZED | BN_ENV_FULLSCREEN | BN_ENV_MINIMIZED | BN_ENV_BARE)};
         begin(); place(1, 0, 0, (float)g.a, (float)g.b); end();
         updates++;
     }
@@ -289,6 +289,42 @@ static void states(void) {
     begin(); tell(BN_OP_RESIZE); f32(500); f32(400); end(); live(500);
 }
 
+static void options(uint8_t flags, float w, float h) { begin(); tell(BN_OP_WINDOW); u8(flags); f32(w); f32(h); end(); live(500); }
+static void ask_for(float w, float h) { begin(); tell(BN_OP_RESIZE); f32(w); f32(h); end(); live(500); }
+
+/* What the window has around it, and how small it gets. */
+static void around(void) {
+    options(BN_WINDOW_RESIZABLE, 300, 250);
+    state_is(told.state == BN_ENV_BARE && told.w == 500 && told.h == 400, "a window without a frame says so and keeps its size");
+    ask_for(100, 100);
+    state_is(told.w == 300 && told.h == 250, "it gets no smaller than the app wants");
+    options(BN_WINDOW_FRAMED | BN_WINDOW_RESIZABLE, 0, 0);
+    state_is(!told.state, "the frame comes back");
+    ask_for(200, 150);
+    state_is(told.w == 200 && told.h == 150, "and it may be small again");
+    options(BN_WINDOW_FRAMED, 0, 0);
+    gboolean kept = told.w == 200 && told.h == 150 && !gtk_window_get_resizable(GTK_WINDOW(bn_window));
+    ask_for(500, 400);
+    state_is(kept && told.w == 500 && told.h == 400, "one that the user cannot size keeps its size, but the app can change it");
+    options(BN_WINDOW_FRAMED | BN_WINDOW_RESIZABLE | BN_WINDOW_TRANSPARENT, 0, 0);
+    /* The window alone, without what is in it. */
+    begin(); tell(BN_OP_LOOK); u64(1); u32(0); end(); live(100);
+    GdkPaintable *all = gtk_widget_paintable_new(bn_window);
+    GtkSnapshot *snap = gtk_snapshot_new();
+    gdk_paintable_snapshot(all, snap, 500, 400);
+    GskRenderNode *node = gtk_snapshot_free_to_node(snap);
+    uint32_t dot = 0;
+    if (node) {
+        GdkTexture *t = gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(bn_window)), node, &GRAPHENE_RECT_INIT(250, 200, 1, 1));
+        gdk_texture_download(t, (guchar *)&dot, 4);
+        g_object_unref(t);
+        gsk_render_node_unref(node);
+    }
+    g_object_unref(all);
+    check(dot >> 24 == 0, "a transparent window paints nothing where the app does not");
+    options(BN_WINDOW_FRAMED | BN_WINDOW_RESIZABLE, 0, 0);
+}
+
 static void by_hand(void) {
     int x, y, to_x, to_y;
     begin();
@@ -335,6 +371,7 @@ static int managed(void) {
     live(500);
     if (!has_input()) return 2;
     states();
+    around();
     by_hand();
     /* A window that closes while it is being laid out. */
     begin(); tell(BN_OP_RESIZE); f32(700); f32(500); end();
@@ -485,6 +522,39 @@ static void letters_now(int *w, int *h, double *measured) {
     double got[3];
     bn_measure(BN_KIND_TEXT, view(2)->content, view(2)->content_len, -1, -1, 1000, got, 3);
     *measured = got[0];
+}
+
+/* A font with one letter, a box for an x that is three times as wide as it is high. */
+#define WIDE_BOX "AAEAAAAKAIAAAwAgT1MvMkVXSYAAAAEoAAAAYGNtYXAADADLAAABkAAAADRnbHlmTRZ1sAAAAcwAAAAwaGVhZDkQZqwAAACsAAAANmhoZWEOdgtXAAAA5AAAACRobXR4DUgAAAAAAYgAAAAIbG9jYQAYAAwAAAHEAAAABm1heHAABAAGAAABCAAAACBuYW1ldt7AvQAAAfwAAABscG9zdAADAAAAAAJoAAAAIAABAAAAAQAA6Qy27V8PPPUAAwPoAAAAAOdTEYgAAAAA51MRiAAAAAALVAK8AAAAAwACAAAAAAAAAAEAAAMg/zgAAAu4AAAAZAtUAAEAAAAAAAAAAAAAAAAAAAACAAEAAAACAAQAAQAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAwakAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAHgAeAMgAAAAAAMgAMgAAAAAAAAAAAAAAAAAAAAgAAABkAAAC7gAAAAAAAIAAAADAAAAFAADAAEAAAAUAAQAIAAAAAQABAABAAAAeP//AAAAeP///4kAAQAAAAAAAAAMABgAAAABAAAAAAEsArwAAwAAMREhEQEsArz9RAABAAAAAAtUArwAAwAAMREhEQtUArz9RAAAAAQANgABAAAAAAABAAsAAAABAAAAAAACAAcACwADAAEECQABABYAEgADAAEECQACAA4AKEJuIFdpZGUgQm94UmVndWxhcgBCAG4AIABXAGkAZABlACAAQgBvAHgAUgBlAGcAdQBsAGEAcgADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+static void own_font(void) {
+    char *path = g_build_filename(g_get_tmp_dir(), "bn-wide-box.ttf", NULL);
+    gsize n;
+    guchar *data = g_base64_decode(WIDE_BOX, &n);
+    g_file_set_contents(path, (const char *)data, (gssize)n, NULL);
+    g_free(data);
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); place(1, 0, 0, 500, 400); box(1, 0xffffffff, 0, 0, FALSE);
+    create(2, 1, 0, BN_KIND_TEXT, 0); place(2, 0, 0, 400, 60);
+    tell(BN_OP_CONTENT); u64(2); u32(11 + 8 + 2 + 29 + 11);
+    u8(0); u32(0); u8(0); u8(0); u32(1);
+    str("xx"); str(""); u32(0xff); f32(20); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("Bn Wide Box");
+    end();
+    double before = told_fonts(), was, now;
+    int w, h, w2;
+    letters_now(&w, &h, &was);
+    begin(); tell(BN_OP_FONT); str(path); end();
+    double after = told_fonts();
+    letters_now(&w2, &h, &now);
+    if (w2 < 110) fprintf(stderr, "      %d points wide, then %d; measured %g, then %g\n", w, w2, was, now);
+    check(w < 40 && w2 > 110 && w2 < 125 && now == 120 && h >= 13 && h <= 15, "a text has a font from a file of the app, also one that was there before");
+    check(after > MAX(before, 0), "and the app is told to measure again");
+    begin(); tell(BN_OP_FONT); str("/nowhere.ttf"); end();
+    check(told_fonts() < 0, "a file without a font changes nothing");
+    begin(); remove_it(1); end();
+    drain(50);
+    g_remove(path);
+    g_free(path);
 }
 
 static void fonts(void) {
@@ -720,6 +790,36 @@ static void drops(const char *program) {
     drags(program, "slow", "", "a view that is gone before the other program answers hears nothing");
 }
 
+static void take(uint64_t from, uint64_t to, float to_x, const char *what, const char *name) {
+    rest();
+    point_at(from, 20, 20); drain(50);
+    button(1, TRUE); drain(50);
+    for (int i = 1; i <= 8; i++) { point_at(from, 20 + (float)i * 5, 20); spin(30); }
+    for (int i = 0; i < 6; i++) { point_at(to, to_x + (float)i, 20); spin(40); }
+    button(1, FALSE);
+    expect(what, name);
+}
+
+/* What the app lets go out of its window can also come back in. */
+static void carries(void) {
+    begin();
+    create(2, 0, 1, BN_KIND_VIEW, 0); place(2, 10, 200, 100, 40);
+    tell(BN_OP_CARRY); u64(2); u16(2); str("/tmp/a b.txt"); str("/tmp/c"); str("both");
+    create(3, 0, 2, BN_KIND_VIEW, 0); place(3, 150, 200, 100, 40); wants(3, BN_WANTS_PRESS);
+    tell(BN_OP_CARRY); u64(3); u16(0); str("https://example.org/");
+    create(4, 0, 3, BN_KIND_VIEW, 0); place(4, 300, 200, 100, 40);
+    end();
+    drain(100);
+    take(2, 1, 60, "1 over, 1 files /tmp/a b.txt|/tmp/c, 2 carried", "a view is dragged with its files");
+    take(3, 1, 60, "1 over, 1 dropped https://example.org/, 3 carried", "or with a text, also if it can be pressed");
+    take(3, 4, 20, "3 kept", "and hears that nobody took it");
+    rest();
+    point_at(3, 20, 20); click(1);
+    expect("3 press 1", "a press is still a press");
+    begin(); tell(BN_OP_CARRY); u64(2); u16(0); str(""); end();
+    take(2, 1, 60, "", "until it carries nothing any more");
+}
+
 /* ---- before GTK starts ---- */
 
 /* GTK has this from 4.18 on. The host looks for it by name, and so finds this one as well. */
@@ -802,8 +902,8 @@ int main(int argc, char **argv) {
         drain(100);
         if (!has_input()) return 2;
         if (!strcmp(mode, "asked")) { bars(); inside_a_bar(); edges(); }
-        else if (!strcmp(mode, "drop")) drops(argv[0]);
-        else { beside_a_field(); inside_a_card(); selections(); other_letters(); fonts(); looks(); }
+        else if (!strcmp(mode, "drop")) { drops(argv[0]); carries(); }
+        else { beside_a_field(); inside_a_card(); selections(); other_letters(); own_font(); fonts(); looks(); }
         bn_close();
     }
     if (r) return r;

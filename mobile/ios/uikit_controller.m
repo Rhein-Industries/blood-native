@@ -176,7 +176,7 @@ static double covered(CGRect window, CGRect view, CGRect frame) {
     UIWindowScene *scene = self.viewIfLoaded.window.windowScene;
     if (which && !_watches) {
         _watches = YES;
-        _usual = scene ? scene.interfaceOrientation : UIInterfaceOrientationUnknown;
+        _usual = scene ? scene.effectiveGeometry.interfaceOrientation : UIInterfaceOrientationUnknown;
         [device beginGeneratingDeviceOrientationNotifications];
     }
     asked.turns = which;
@@ -195,7 +195,7 @@ static double covered(CGRect window, CGRect view, CGRect frame) {
     }
     [device endGeneratingDeviceOrientationNotifications];
     UIInterfaceOrientationMask one = (UIInterfaceOrientationMask)1 << to;
-    if (to == UIInterfaceOrientationUnknown || !scene || !(self.supportedInterfaceOrientations & one) || scene.interfaceOrientation == to) return;
+    if (to == UIInterfaceOrientationUnknown || !scene || !(self.supportedInterfaceOrientations & one) || scene.effectiveGeometry.interfaceOrientation == to) return;
     UIWindowSceneGeometryPreferencesIOS *want = [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:one];
     [scene requestGeometryUpdateWithPreferences:want errorHandler:^(NSError *e) { (void)e; /* it stays as it is */ }];
 }

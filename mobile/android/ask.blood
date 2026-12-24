@@ -1,0 +1,385 @@
+// Ported from nsh crates/nsh-platform-android/src/{activity,permissions,receiver,proxy}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What only Android has: permissions, the activities of other apps and what comes back from them, broadcasts, and the
+/// objects of Java behind the app. For what every system has there is the package `system`, which needs nothing more
+/// here than its `ask` and `listen`.
+///
+///     fn draw(s: State, mut v: native.View<Msg>) {
+///         android.listen(mut v) { move e => Msg.Phone(e) }
+///         base.button(mut v, "photo", "Take a photo", .Photo)
+///     }
+///
+///     fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
+///         match move msg {
+///             .Photo => android.ask(mut cx, .Start {
+///                 tag: "photo", intent: android.Intent { action: "android.media.action.IMAGE_CAPTURE" }, writes: .Some("photo.jpg")
+///             })
+///             .Phone(.Returned { tag: "photo", files, .. }) => if !files.is_empty() { s.photo = files[0].clone() }
+///             .Phone(.Failed { why, .. }) => s.trouble = why.clone()
+///             .Phone(_) => {}
+///         }
+///     }
+///
+/// Each request has a tag, a name of the app's own, and gets one answer with the same tag. The user may take their time
+/// with it, and Android may end the app in between: it comes all the same once the app is there again.
+///
+/// `java/blood/host/Phone.java` reads and writes the same bytes. Change both together.
+namespace android
+
+/// The name of the posts between an app and this package.
+pub const POST_OF: str = "android"
+
+/// What an app asks of Android.
+@derive(Eq, Show) pub enum Ask {
+    /// Whether the user allows these, by the names that Android has for them: `android.permission.CAMERA`. The app's
+    /// manifest has to name them, too. With `ask` Android asks the user, for those that it may still ask for. Answered
+    /// with `Permissions`. For notifications there is `system.Ask.MayNotify`.
+    Permissions { tag: str, names: Vec<str>, ask: bool = true }
+    /// Starts an activity, of another app as a rule. Answered with `Returned` when the user is back.
+    ///
+    /// `writes` is the name of a file for the other app to write, for those that take the extra
+    /// `MediaStore.EXTRA_OUTPUT`: the camera does. With `reads` the app gets copies of the files that the
+    /// answer points at, since nobody else can open an address that begins with `content:`. They lie in the
+    /// app's cache for a week.
+    Start { tag: str, intent: Intent, writes: Option<str> = .None, reads: bool = false }
+    /// Whether an app is there for this. Answered with `CanStart`. From Android 11 on an app sees only the apps that
+    /// its manifest names in `<queries>`.
+    CanStart { tag: str, intent: Intent }
+    /// Listens to broadcasts with these actions, from the system and from the app itself, until `Deafen`. Answered
+    /// with `Done`; each broadcast then comes as `Heard`. A later one with the same tag takes its place. Other apps are
+    /// not heard. What the app sends itself has to name its own package, as Android wants it.
+    Hear { tag: str, actions: Vec<str> }
+    Deafen { tag: str }
+}
+
+/// What the app hears of Android.
+@derive(Eq, Show) pub enum Event {
+    Done { tag: str }
+    Failed { tag: str, why: str, reason: Refusal = .Broken }
+    /// The state of each permission, in the order of the request.
+    Permissions { tag: str, states: Vec<Permission> }
+    /// An activity is done. `code` is `RETURNED_OK`, `RETURNED_NOTHING` or one of its own.
+    Returned { tag: str, code: i32, files: Vec<str> = [], data: Option<Intent> = .None }
+    CanStart { tag: str, can: bool }
+    /// A broadcast that the app listens to.
+    Heard { tag: str, intent: Intent }
+    /// Somebody called a method of a `listener`.
+    Called { tag: str, method: str, args: Vec<Extra> = [] }
+}
+
+/// The activity did what it was started for.
+pub const RETURNED_OK: i32 = -1
+/// The user went back without an answer, or the activity gives none.
+pub const RETURNED_NOTHING: i32 = 0
+
+/// What the user has to say to a permission.
+@derive(Copy, Eq, Show) pub enum Permission {
+    /// They were not asked, or would be asked once more.
+    NotAsked
+    Granted
+    /// Android does not ask any more. Only the settings change it: `native.Cx.app_settings` opens them.
+    Denied
+    /// The app's manifest does not name it.
+    Undeclared
+}
+
+/// Why a request failed, for the app to decide by.
+@derive(Copy, Eq, Show) pub enum Refusal {
+    /// This device has no such thing, or the app is not in front.
+    Unavailable
+    /// Android does not let the app do that.
+    Denied
+    /// The request makes no sense, such as a file that does not belong to the app.
+    Invalid
+    /// No app does that, or the file is not there.
+    Missing
+    /// Anything else.
+    Broken
+}
+
+/// A message between apps in Android's own words. What is left empty is not in it.
+@derive(Eq, Show) pub struct Intent {
+    /// Such as `android.intent.action.DIAL`.
+    pub action: str = ""
+    /// The address that it is about, such as `tel:112`. An absolute path stands for a file of the app: the other app
+    /// may read it.
+    pub data: str = ""
+    /// The MIME type of `data`. For a file it goes by the name.
+    pub kind: str = ""
+    /// The app that it is for, such as `com.example.maps`.
+    pub app: str = ""
+    /// The class of the activity in that app, or in this one.
+    pub activity: str = ""
+    pub categories: Vec<str> = []
+    /// Android's `FLAG_` numbers, added up.
+    pub flags: u32 = 0
+    /// More that goes with it, by name.
+    pub extras: Vec<(str, Extra)> = []
+}
+
+/// The extra with this name.
+pub fn Intent.extra(i: Intent, name: str) -> Option<Extra> {
+    for (own, value) in i.extras { if own == name { return .Some(value.clone()) } }
+    .None
+}
+
+/// A value in an intent, or one that Java calls a listener with. Android tells an `Int` from a `Long` and gives the
+/// other app nothing if it asks for the wrong one: see what the documentation of the extra says.
+@derive(Eq, Show) pub enum Extra {
+    Text(str)
+    Int(i32)
+    Long(i64)
+    Real(f64)
+    Yes(bool)
+    Texts(Vec<str>)
+    Bytes(Vec<u8>)
+    /// A file of the app, by its absolute path, that the other app may read. What comes back is a `Text` with its
+    /// address.
+    File(str)
+}
+
+/// Asks Android for something. For use in `on`.
+pub fn ask<Msg>(mut cx: native.Cx<Msg>, a: Ask) { cx.commands.push(.Post(a.post())) }
+
+/// The request on its way out: for `v.ask(.Post(a.post()))` in a component, and for tests.
+pub fn Ask.post(a: Ask) -> native.Post { native.Post { of: POST_OF, bytes: encode_ask(a) } }
+
+/// Turns everything that Android tells into messages. Call it once in `draw`.
+pub fn listen<Msg>(mut v: native.View<Msg>, message: |move Event| -> Msg) {
+    let .Some(p) = v.post(POST_OF) else { return }
+    let .Some(e) = Event.of(p) else { return }
+    v.stop()
+    v.send(message(move e))
+}
+
+/// The event that a post brings, or none if it is not from here.
+pub fn Event.of(p: native.Post) -> Option<Event> { if p.of == POST_OF { decode_event(p.bytes) } else { .None } }
+
+/// The post that brings `e` to an app. A test sends it as `native.Signal.Post`.
+pub fn Event.post(e: Event) -> native.Post { native.Post { of: POST_OF, bytes: encode_event(e) } }
+
+// ---- Java ----
+
+/// What Java holds for the app, as the pointers that JNI knows them by: for code of the app's own in C, which calls
+/// Java with them. It gets the same from `host/bn_android.h`. `0` stands for what is not there.
+@derive(Copy) pub struct Java {
+    /// The `JavaVM *`. The only one that other threads may use.
+    pub vm: u64
+    /// The `JNIEnv *` of the main thread.
+    pub env: u64
+    /// The `Context` of the application.
+    pub context: u64
+    /// The `Activity` that shows the app, for what needs one.
+    pub activity: u64
+}
+
+/// Java's side of the app, while it works off an event: call it in `bn_app_step`, before or after `step`. All of it but
+/// `vm` lasts until that export returns.
+///
+///     let wait = android.step<State, Msg>(app, event, now, draw, on)
+///     android.tend<State, Msg, ()>(app) { mut s => if s.wants_print { s.wants_print = false; Printer.start(android.java().activity) } }
+pub fn java() -> Java needs { Host } { Java { vm: Host.vm(), env: Host.env(), context: Host.context(), activity: Host.activity() } }
+
+/// The `View` that stands for the node `id` (`native.View.latest` says it in `draw`), to show something of Android's beside it, such as a
+/// `PopupMenu`. `0` if there is none now. Change nothing about it: it belongs to the app. It lasts as long as what `java`
+/// gives.
+pub fn view(id: u64) -> u64 needs { Host } { Host.view(id) }
+
+/// An object of Java's that has these interfaces, such as `android.speech.RecognitionListener`, to give to what calls
+/// back. The app hears each call as `Event.Called` with this tag. A method that gives something back gives nothing, `0`
+/// or `false`. For an abstract class write a few lines of Java, and hand them the object. `0` if an interface is not there,
+/// with Java's exception waiting. It lasts as long as what `java` gives, or as Java holds it.
+pub fn listener(tag: str, interfaces: [str]) -> u64 needs { Host } {
+    let all = ""
+    for i in interfaces { all.push(i); all.push("\n") }
+    Host.listener(std.bytes.of_str(tag), std.bytes.of_str(all))
+}
+
+// ---- bytes ----
+
+priv const ASK_PERMISSIONS: u8 = 1
+priv const ASK_START: u8 = 2
+priv const ASK_CAN_START: u8 = 3
+priv const ASK_HEAR: u8 = 4
+priv const ASK_DEAFEN: u8 = 5
+
+priv const EVENT_DONE: u8 = 1
+priv const EVENT_FAILED: u8 = 2
+priv const EVENT_PERMISSIONS: u8 = 3
+priv const EVENT_RETURNED: u8 = 4
+priv const EVENT_CAN_START: u8 = 5
+priv const EVENT_HEARD: u8 = 6
+priv const EVENT_CALLED: u8 = 7
+
+priv struct Out { b: Vec<u8> = [] }
+
+priv fn begin(kind: u8, tag: str) -> Out {
+    let o = Out {}
+    o.b.push(kind)
+    o.text(tag)
+    o
+}
+priv fn finish(move o: Out) -> Vec<u8> {
+    let Out { b } = move o
+    move b
+}
+priv fn Out.flag(mut o: Out, x: bool) { o.b.push(if x { 1 } else { 0 }) }
+priv fn Out.u32(mut o: Out, x: u32) { for i in 0u32..4 { o.b.push(((x >> (i * 8)) & 0xff).to_u8()) } }
+priv fn Out.u64(mut o: Out, x: u64) { o.u32((x & 0xffff_ffff).to_u32()); o.u32((x >> 32).to_u32()) }
+priv fn Out.bytes(mut o: Out, x: [u8]) { o.u32(x.len.to_u32()); o.b.push_bytes(x) }
+priv fn Out.text(mut o: Out, s: str) { o.bytes(std.bytes.of_str(s)) }
+priv fn Out.texts(mut o: Out, all: Vec<str>) {
+    o.u32(all.len().to_u32())
+    for s in all { o.text(s) }
+}
+
+/// Reads what `Out` or Java wrote. What is missing reads as nothing.
+priv struct In { b: Vec<u8>, at: u64 = 0 }
+
+priv fn In.more(i: In) -> bool { i.at < i.b.len() }
+priv fn In.u8(mut i: In) -> u8 {
+    if !i.more() { return 0 }
+    i.at += 1
+    i.b[i.at - 1]
+}
+priv fn In.flag(mut i: In) -> bool { i.u8() != 0 }
+priv fn In.u32(mut i: In) -> u32 {
+    if i.at + 4 > i.b.len() {
+        i.at = i.b.len()
+        return 0
+    }
+    i.at += 4
+    std.bytes.load_u32_le(i.b, i.at - 4)
+}
+priv fn In.u64(mut i: In) -> u64 {
+    let low = i.u32().to_u64()
+    low | (i.u32().to_u64() << 32)
+}
+priv fn In.bytes(mut i: In) -> Vec<u8> {
+    let end = std.num.min(i.u32().to_u64() + i.at, i.b.len())
+    let out = std.slice.to_vec(i.b[i.at..end])
+    i.at = end
+    out
+}
+priv fn In.text(mut i: In) -> str {
+    let bytes = i.bytes()
+    std.text.from_utf8_lossy(bytes)
+}
+priv fn In.texts(mut i: In) -> Vec<str> {
+    let out: Vec<str> = []
+    let left = i.u32()
+    while left > 0 && i.more() {
+        out.push(i.text())
+        left -= 1
+    }
+    out
+}
+
+priv fn Out.extra(mut o: Out, e: Extra) {
+    match e {
+        .Text(s) => { o.b.push(1); o.text(s) }
+        .Int(n) => { o.b.push(2); o.u32(n.to_u32()) }
+        .Long(n) => { o.b.push(3); o.u64(n.to_u64()) }
+        .Real(x) => { o.b.push(4); o.u64(x.to_bits()) }
+        .Yes(x) => { o.b.push(5); o.flag(x) }
+        .Texts(all) => { o.b.push(6); o.texts(all) }
+        .Bytes(b) => { o.b.push(7); o.bytes(b) }
+        .File(path) => { o.b.push(8); o.text(path) }
+    }
+}
+priv fn In.extra(mut i: In) -> Extra {
+    match i.u8() {
+        2 => .Int(i.u32().to_i32())
+        3 => .Long(i.u64().to_i64())
+        4 => .Real(f64.from_bits(i.u64()))
+        5 => .Yes(i.flag())
+        6 => .Texts(i.texts())
+        7 => .Bytes(i.bytes())
+        8 => .File(i.text())
+        _ => .Text(i.text())
+    }
+}
+
+priv fn Out.intent(mut o: Out, i: Intent) {
+    o.text(i.action); o.text(i.data); o.text(i.kind); o.text(i.app); o.text(i.activity); o.texts(i.categories); o.u32(i.flags)
+    o.u32(i.extras.len().to_u32())
+    for (name, value) in i.extras { o.text(name); o.extra(value) }
+}
+priv fn In.intent(mut i: In) -> Intent {
+    let out = Intent { action: i.text(), data: i.text(), kind: i.text(), app: i.text(), activity: i.text(), categories: i.texts(), flags: i.u32() }
+    let left = i.u32()
+    while left > 0 && i.more() {
+        let name = i.text()
+        out.extras.push((name, i.extra()))
+        left -= 1
+    }
+    out
+}
+
+priv fn encode_ask(a: Ask) -> Vec<u8> {
+    match a {
+        .Permissions { tag, names, ask } => { let o = begin(ASK_PERMISSIONS, tag); o.texts(names); o.flag(ask); finish(move o) }
+        .Start { tag, intent, writes, reads } => {
+            let o = begin(ASK_START, tag)
+            o.intent(intent); o.flag(writes.is_some())
+            if writes is .Some(name) { o.text(name) }
+            o.flag(reads)
+            finish(move o)
+        }
+        .CanStart { tag, intent } => { let o = begin(ASK_CAN_START, tag); o.intent(intent); finish(move o) }
+        .Hear { tag, actions } => { let o = begin(ASK_HEAR, tag); o.texts(actions); finish(move o) }
+        .Deafen { tag } => finish(begin(ASK_DEAFEN, tag))
+    }
+}
+
+priv fn permission_name(p: Permission) -> str { match p { .NotAsked => "default", .Granted => "granted", .Denied => "denied", .Undeclared => "undeclared" } }
+priv fn permission_of(name: str) -> Permission { match name { "granted" => .Granted, "denied" => .Denied, "undeclared" => .Undeclared, _ => .NotAsked } }
+priv fn reason_number(r: Refusal) -> u8 { match r { .Broken => 0, .Unavailable => 1, .Denied => 2, .Invalid => 3, .Missing => 4 } }
+priv fn reason_of(n: u8) -> Refusal { match n { 1 => .Unavailable, 2 => .Denied, 3 => .Invalid, 4 => .Missing, _ => .Broken } }
+
+priv fn encode_event(e: Event) -> Vec<u8> {
+    match e {
+        .Done { tag } => finish(begin(EVENT_DONE, tag))
+        .Failed { tag, why, reason } => { let o = begin(EVENT_FAILED, tag); o.b.push(reason_number(reason)); o.text(why); finish(move o) }
+        .Permissions { tag, states } => { let o = begin(EVENT_PERMISSIONS, tag); o.texts([permission_name(p) for p in states]); finish(move o) }
+        .Returned { tag, code, files, data } => {
+            let o = begin(EVENT_RETURNED, tag)
+            o.u32(code.to_u32()); o.texts(files); o.flag(data.is_some())
+            if data is .Some(i) { o.intent(i) }
+            finish(move o)
+        }
+        .CanStart { tag, can } => { let o = begin(EVENT_CAN_START, tag); o.flag(can); finish(move o) }
+        .Heard { tag, intent } => { let o = begin(EVENT_HEARD, tag); o.intent(intent); finish(move o) }
+        .Called { tag, method, args } => {
+            let o = begin(EVENT_CALLED, tag)
+            o.text(method); o.u32(args.len().to_u32())
+            for x in args { o.extra(x) }
+            finish(move o)
+        }
+    }
+}
+
+priv fn decode_event(bytes: Vec<u8>) -> Option<Event> {
+    let i = In { b: bytes.clone() }
+    let kind = i.u8()
+    let tag = i.text()
+    let e: Event = match kind {
+        EVENT_DONE => .Done { tag }
+        EVENT_FAILED => { let reason = reason_of(i.u8()); .Failed { tag, why: i.text(), reason } }
+        EVENT_PERMISSIONS => .Permissions { tag, states: [permission_of(name) for name in i.texts()] }
+        EVENT_RETURNED => { let code = i.u32().to_i32(); let files = i.texts(); .Returned { tag, code, files, data: if i.flag() { .Some(i.intent()) } else { .None } } }
+        EVENT_CAN_START => .CanStart { tag, can: i.flag() }
+        EVENT_HEARD => .Heard { tag, intent: i.intent() }
+        EVENT_CALLED => {
+            let method = i.text()
+            let args: Vec<Extra> = []
+            let left = i.u32()
+            while left > 0 && i.more() {
+                args.push(i.extra())
+                left -= 1
+            }
+            .Called { tag, method, args }
+        }
+        _ => return .None
+    }
+    .Some(move e)
+}

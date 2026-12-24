@@ -1,6 +1,7 @@
 package blood.host;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -66,6 +67,15 @@ public class AppActivity extends Activity {
         Kept kept = (Kept) getLastNonConfigurationInstance();
         last = saved != null ? saved.getByteArray(STATE) : null;
         if (kept != null) show(kept.program, kept.marks); else begin(saved != null ? saved.getBundle(MARKS) : null);
+        // An activity that Android makes again gets the intent of the first.
+        if (saved == null && view != null) view.receive(getIntent());
+    }
+
+    /** What comes while the app runs: a link, a file, a notification that was pressed. See {@link AppView#receive}. */
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (view != null) view.receive(intent);
     }
 
     private void begin(Bundle marks) {
@@ -165,6 +175,7 @@ public class AppActivity extends Activity {
         boolean over = view.hasStopped();
         view.close();
         if (over || isChangingConfigurations()) return;
+        Phone.forget(this, view.program());
         try {
             view.program().stop();
         } catch (Trap e) {

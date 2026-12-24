@@ -85,7 +85,8 @@ PangoAttrList *bn_text_attrs(BnTextStyle t, guint from, guint to, PangoAttrList 
 /* A line that the host draws itself, since Pango knows neither its thickness nor its place: under the bytes
  * from `from` to `to` or through them. */
 typedef struct { guint from, to; uint8_t decoration, form, offset; uint32_t color; float width, line_offset, size; } Rule;
-/* The part of a text with the same shadows, drawn for itself: the letters of the others are clear in it. */
+/* The part of a text with the same shadows, drawn for itself: the letters of the others are clear in it. Without a
+ * layout it is all of the text, which owns this and so cannot be held here. */
 typedef struct { PangoLayout *layout; GskShadow *shadows; guint n; } Shade;
 /* What a layout has that Pango knows nothing of. */
 typedef struct {
@@ -102,7 +103,7 @@ typedef struct {
 static GQuark extras_key(void) { static GQuark q; if (!q) q = g_quark_from_static_string("bn-extras"); return q; }
 static Extras *extras_of(PangoLayout *l) { return g_object_get_qdata(G_OBJECT(l), extras_key()); }
 
-static void drop_shade(gpointer p) { Shade *s = p; g_object_unref(s->layout); g_free(s->shadows); }
+static void drop_shade(gpointer p) { Shade *s = p; g_clear_object(&s->layout); g_free(s->shadows); }
 
 static void drop_extras(gpointer p) {
     Extras *e = p;
@@ -231,7 +232,7 @@ static void make_shades(PangoLayout *l, Extras *e, GArray *casts, guint end) {
             to = next->to;
             i++;
         }
-        Shade s = {from == 0 && to == end ? g_object_ref(l) : only(l, from, to), g_new(GskShadow, c->n), (guint)c->n};
+        Shade s = {from == 0 && to == end ? NULL : only(l, from, to), g_new(GskShadow, c->n), (guint)c->n};
         BnIn in = c->list;
         /* The first is on top, and GSK draws the last on top. Its blur is twice the deviation, as here. */
         for (int k = c->n - 1; k >= 0; k--) { BnShadow x = bn_letter_shadow(&in); s.shadows[k] = (GskShadow){bn_rgba(x.color), CLAMP(x.x, -1000, 1000), CLAMP(x.y, -1000, 1000), CLAMP(x.blur, 0, 200)}; }
@@ -346,7 +347,10 @@ static void set_width(PangoLayout *l, int width) {
     } else if (e->pretty) width -= e->slack;
     pango_layout_set_width(l, width);
     if (e->solid) pango_layout_set_width(e->solid, width);
-    for (guint i = 0; e->shades && i < e->shades->len; i++) pango_layout_set_width(g_array_index(e->shades, Shade, i).layout, width);
+    for (guint i = 0; e->shades && i < e->shades->len; i++) {
+        PangoLayout *part = g_array_index(e->shades, Shade, i).layout;
+        if (part) pango_layout_set_width(part, width);
+    }
 }
 
 PangoLayout *bn_text_layout(BnIn *in, BnText *head, double width, GArray **links) {
@@ -523,7 +527,7 @@ void bn_add_text(GtkSnapshot *snap, PangoLayout *l, graphene_point_t at, graphen
         for (guint i = 0; i < e->shades->len; i++) {
             Shade *s = &g_array_index(e->shades, Shade, i);
             if (s->n) gtk_snapshot_push_shadow(snap, s->shadows, s->n);
-            gtk_snapshot_append_layout(snap, s->layout, ink);
+            gtk_snapshot_append_layout(snap, s->layout ? s->layout : l, ink);
             if (s->n) gtk_snapshot_pop(snap);
         }
         gtk_snapshot_pop(snap);

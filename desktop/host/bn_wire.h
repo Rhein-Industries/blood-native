@@ -49,7 +49,10 @@ enum {
 };
 enum { BN_WAIT, BN_STAY };
 enum { BN_EDIT_UNDO, BN_EDIT_REDO, BN_EDIT_CUT, BN_EDIT_COPY, BN_EDIT_PASTE, BN_EDIT_SELECT_ALL };
-enum { BN_TAP_SELECTION, BN_TAP_LIGHT, BN_TAP_MEDIUM, BN_TAP_HEAVY, BN_TAP_SOFT, BN_TAP_RIGID, BN_TAP_SUCCESS, BN_TAP_WARNING, BN_TAP_ERROR };
+enum {
+    BN_TAP_SELECTION, BN_TAP_LIGHT, BN_TAP_MEDIUM, BN_TAP_HEAVY, BN_TAP_SOFT, BN_TAP_RIGID,
+    BN_TAP_SUCCESS, BN_TAP_WARNING, BN_TAP_ERROR
+};
 /* The device's top is up, down, on the left, on the right. */
 enum { BN_PORTRAIT = 1, BN_PORTRAIT_UPSIDE_DOWN = 2, BN_LANDSCAPE_LEFT = 4, BN_LANDSCAPE_RIGHT = 8 };
 enum {
@@ -102,7 +105,7 @@ enum { BN_FIT_CONTAIN, BN_FIT_COVER, BN_FIT_FILL, BN_FIT_NONE, BN_FIT_SCALE_DOWN
 enum { BN_ANIMATE_COLORS = 1, BN_ANIMATE_OPACITY = 2, BN_ANIMATE_TRANSFORM = 4, BN_ANIMATE_FRAME = 8, BN_ANIMATE_SHADOW = 16 };
 
 static inline const uint8_t *bn_take(BnIn *in, size_t n) {
-    static const uint8_t zeros[8];
+    static const uint8_t zeros[8] = {0};
     if (in->bad || (size_t)(in->end - in->p) < n) {
         in->bad = 1;
         return n <= sizeof zeros ? zeros : NULL;
@@ -356,7 +359,10 @@ static inline BnTouch bn_touch(BnIn *in) {
 }
 
 /* What typing into a node is like. BN_KEYS_NONE brings no keyboard to the screen. */
-enum { BN_KEYS_AUTO, BN_KEYS_TEXT, BN_KEYS_EMAIL, BN_KEYS_URL, BN_KEYS_PHONE, BN_KEYS_DIGITS, BN_KEYS_DECIMAL, BN_KEYS_SIGNED, BN_KEYS_SEARCH, BN_KEYS_NONE };
+enum {
+    BN_KEYS_AUTO, BN_KEYS_TEXT, BN_KEYS_EMAIL, BN_KEYS_URL, BN_KEYS_PHONE, BN_KEYS_DIGITS,
+    BN_KEYS_DECIMAL, BN_KEYS_SIGNED, BN_KEYS_SEARCH, BN_KEYS_NONE
+};
 enum { BN_CAPS_AUTO, BN_CAPS_NONE, BN_CAPS_SENTENCES, BN_CAPS_WORDS, BN_CAPS_ALL };
 enum { BN_RETURN_AUTO, BN_RETURN_RETURN, BN_RETURN_DONE, BN_RETURN_GO, BN_RETURN_NEXT, BN_RETURN_SEARCH, BN_RETURN_SEND };
 enum {
@@ -598,30 +604,36 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
 /* What a host has to do about fingers, fields and drops. Everything here is new in version 4 and can be left out: what is missing
  * then does nothing, and says nothing wrong.
  *
- * - Fingers. The innermost node with BN_WANTS_POINTER hears of each finger that goes down in it, with its number, until
- *   that is lifted, wherever it goes: down, every move, up, or cancelled if the system takes it. So it does of a mouse, also
- *   without a button (BN_POINTER_HOVER), and of its buttons at the side, 3 and 4, which go to the window's own node (1) if nothing
- *   else wants them. The core makes drags, pinches and long presses of it.
- * - Such a node with BN_OP_TOUCH and without `for_good` shares its fingers: presses, scroll views and the menu work as if it were not
- *   there, but a finger that goes one of its `ways` must not scroll anything yet. BN_OP_FINGER follows as soon as it is clear whose it is. With 0 it
- *   may scroll, from where it is by then. With a node all else that the finger did is over: no press, no scrolling, no menu; send
- *   BN_EV_ACTIVE and BN_EV_SCROLLING for what ended, and go on with BN_EV_POINTER. Both can come more than once for a finger.
+ * - Fingers. The innermost node with BN_WANTS_POINTER hears of each finger that goes down in it, with its
+ *   number, until that is lifted, wherever it goes: down, every move, up, or cancelled if the system takes it.
+ *   So it does of a mouse, also without a button (BN_POINTER_HOVER), and of its buttons at the side, 3 and 4,
+ *   which go to the window's own node (1) if nothing else wants them. The core makes drags, pinches and long
+ *   presses of it.
+ * - Such a node with BN_OP_TOUCH and without `for_good` shares its fingers: presses, scroll views and the menu
+ *   work as if it were not there, but a finger that goes one of its `ways` must not scroll anything yet.
+ *   BN_OP_FINGER follows as soon as it is clear whose it is. With 0 it may scroll, from where it is by then.
+ *   With a node all else that the finger did is over: no press, no scrolling, no menu; send BN_EV_ACTIVE and
+ *   BN_EV_SCROLLING for what ended, and go on with BN_EV_POINTER. Both can come more than once for a finger.
  * - `slop`: the node takes fingers and presses there, too, unless something in front does.
  * - BN_POINTER_INSIDE and its like when looking for what is under the pointer.
  * - BN_WANTS_PINCH: BN_EV_PINCH for the gesture of a touchpad, and the wheel with Ctrl held as BN_EV_WHEEL.
  * - The menu of a node (BN_EV_CONTEXT) by holding a finger down: not where a node inside of it has `long_ms`.
- * - BN_WANTS_SCROLL_STATE: BN_EV_SCROLLING when that changes, while something is pulled past its edge with each step.
- * - Scrolling as `BnScroll` says. A node with a `zoom_max` that is not 1 zooms by itself, with two fingers, a touchpad, Ctrl and the wheel, and
- *   tells it with BN_EV_ZOOMED, then BN_EV_SCROLL: its offset counts in points as they are shown.
- * - BN_EV_OFFER whenever something is dragged over another node or place, with what the system tells before it is let go. It may be let
- *   go if BN_OP_TAKE_DROP says so, and until that comes if the node has BN_WANTS_DROP. Then BN_EV_DROP. A picture
- *   that is in no file goes into one of the host's own, with BN_GOODS_FILE and `t`.
- * - BN_OP_TYPING for the keyboard, what the system fills in and how return works: with BN_DOES_SEND it sends BN_EV_SUBMIT also in a field of
- *   several lines, where Shift or Alt with it break the line. BN_DOES_SEND_AND_LEAVE is BN_DOES_SEND: the core takes the focus away.
- * - BN_OP_TAKE_KEYS: hold these back from the field that has the focus, or its input method, and send them as BN_EV_KEY with c: 4. BN_OP_PASS_KEY answers each:
- *   with 1 the field gets it after all. Never hold back what is typed into a field with `secret`.
- * - BN_OP_TYPE_INTO: while no field has the focus, and input methods are off for that, give the focus to this one as soon as an
- *   input method begins to compose. Letters come by BN_OP_INSERT without that.
+ * - BN_WANTS_SCROLL_STATE: BN_EV_SCROLLING when that changes, while something is pulled past its edge with each
+ *   step.
+ * - Scrolling as `BnScroll` says. A node with a `zoom_max` that is not 1 zooms by itself, with two fingers, a
+ *   touchpad, Ctrl and the wheel, and tells it with BN_EV_ZOOMED, then BN_EV_SCROLL: its offset counts in
+ *   points as they are shown.
+ * - BN_EV_OFFER whenever something is dragged over another node or place, with what the system tells before it
+ *   is let go. It may be let go if BN_OP_TAKE_DROP says so, and until that comes if the node has BN_WANTS_DROP.
+ *   Then BN_EV_DROP. A picture that is in no file goes into one of the host's own, with BN_GOODS_FILE and `t`.
+ * - BN_OP_TYPING for the keyboard, what the system fills in and how return works: with BN_DOES_SEND it sends
+ *   BN_EV_SUBMIT also in a field of several lines, where Shift or Alt with it break the line.
+ *   BN_DOES_SEND_AND_LEAVE is BN_DOES_SEND: the core takes the focus away.
+ * - BN_OP_TAKE_KEYS: hold these back from the field that has the focus, or its input method, and send them as
+ *   BN_EV_KEY with c: 4. BN_OP_PASS_KEY answers each: with 1 the field gets it after all. Never hold back what
+ *   is typed into a field with `secret`.
+ * - BN_OP_TYPE_INTO: while no field has the focus, and input methods are off for that, give the focus to this
+ *   one as soon as an input method begins to compose. Letters come by BN_OP_INSERT without that.
  * - BN_EV_KEY also when a key comes up, and for all that are down with c: 2 when the window loses the keyboard.
  * - `text` and `lines` of BN_OP_ACCESS, for a screen reader that goes through a text by letter, word and line.
  *

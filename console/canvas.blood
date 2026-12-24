@@ -1,0 +1,376 @@
+// Ported from nsh crates/nsh-platform-tui/src/canvas.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Drawings in cells. Lines are braille dots, two across and four down a cell, areas are filled
+/// half cells, and text stands on whole cells above both. Line widths, joins, blending, shadows
+/// and images in a drawing do not show.
+namespace console
+
+priv const DOTS_X: i64 = 2
+priv const DOTS_Y: i64 = 4
+/// Fills fainter than this are a sprinkle of dots, so that what is under them can be told apart.
+priv const WASH: f64 = 0.5
+/// And those fainter than this are only an outline.
+priv const TEXTURE: f64 = 0.15
+
+@derive(Copy, Eq) priv struct Dot { color: style.Color = style.Color {}, at: u32 = 0 }
+
+priv struct Label { x: i64, y: i64, text: str, width: i64, color: style.Color, attr: u16, clip: i64, left: f64, right: f64 }
+
+priv struct Brush {
+    matrix: draw.Matrix = draw.Matrix {}
+    fill: style.Color = style.rgb(0x000000)
+    stroke: style.Color = style.rgb(0x000000)
+    alpha: f64 = 1.0
+    dash: Vec<f64> = []
+    offset: f64 = 0.0
+    align: draw.AlignX = .Start
+    base: draw.BaseY = .Alphabetic
+    attr: u16 = 0
+    /// Which of `Replay.clips` applies, `-1` for none.
+    clip: i64 = -1
+}
+
+priv struct Replay {
+    // The dots of the cells in sight.
+    w: i64
+    h: i64
+    // The first of them, in dots from the corner of the box.
+    x0: i64
+    y0: i64
+    ink: Vec<Dot>
+    solid: Vec<Dot>
+    painted: u32
+    labels: Vec<Label>
+    clips: Vec<Vec<bool>>
+    brush: Brush
+    saved: Vec<Brush>
+    path: Outline
+    faint: style.Color
+}
+
+priv const STEP_X: f64 = 4.0
+priv const STEP_Y: f64 = 4.0
+
+/// One color for a paint: that in the middle of a gradient.
+priv fn flat(p: draw.Paint) -> style.Color {
+    match p {
+        .Color(c) => c
+        .Linear { stops, .. } => middle(stops)
+        .Radial { stops, .. } => middle(stops)
+        .Conic { stops, .. } => middle(stops)
+    }
+}
+priv fn middle(stops: Vec<style.Stop>) -> style.Color { if stops.len() == 0 { style.Color {} } else { stops[stops.len() / 2].color } }
+
+priv fn Brush.again(b: Brush) -> Brush {
+    Brush { matrix: b.matrix, fill: b.fill, stroke: b.stroke, alpha: b.alpha, dash: b.dash.clone(), offset: b.offset, align: b.align, base: b.base, attr: b.attr, clip: b.clip }
+}
+
+priv fn Replay.dots_in(r: Replay, o: Outline, rule: draw.FillRule) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for y in 0..r.h {
+        for s in o.spans(((r.y0 + y).to_f64() + 0.5) * STEP_Y, rule) {
+            let first = std.f64.max((s.from / STEP_X - r.x0.to_f64() - 0.5).ceil(), 0.0)
+            let after = std.f64.min((s.to / STEP_X - r.x0.to_f64() - 0.5).ceil(), r.w.to_f64())
+            if first < after { for x in first.to_i64()..after.to_i64() { out.push((y * r.w + x).to_u64()) } }
+        }
+    }
+    out
+}
+
+/// The part of a line inside the dots, as shares of its length.
+fn cut_line(a: Pt, b: Pt, w: f64, h: f64) -> Option<(f64, f64)> {
+    if !(a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite()) { return .None }
+    let enter = 0.0
+    let leave = 1.0
+    let ps: [f64; 4] = [a.x - b.x, b.x - a.x, a.y - b.y, b.y - a.y]
+    let qs: [f64; 4] = [a.x, w - a.x, a.y, h - a.y]
+    for i in 0..4 {
+        if ps[i] == 0.0 {
+            if qs[i] < 0.0 { return .None }
+        } else if ps[i] < 0.0 {
+            enter = std.f64.max(enter, qs[i] / ps[i])
+        } else {
+            leave = std.f64.min(leave, qs[i] / ps[i])
+        }
+    }
+    if enter <= leave { .Some((enter, leave)) } else { .None }
+}
+
+/// A line that ends exactly on the edge of a dot does not reach into it.
+priv fn dot_of(x: f64, from: f64, to: f64) -> i64 {
+    let f = x.floor()
+    if x == std.f64.max(from, to) && from != to && f == x { f.to_i64() - 1 } else { f.to_i64() }
+}
+
+/// Of very large numbers the difference is a large one too, so a cut end may still be far away.
+priv fn Replay.near(r: Replay, p: Pt) -> Pt {
+    Pt { x: std.f64.max(std.f64.min(p.x, r.w.to_f64()), 0.0), y: std.f64.max(std.f64.min(p.y, r.h.to_f64()), 0.0) }
+}
+
+/// Adds the dots of the line from `a` to `b` that `dash` draws; the line starts `run` points into
+/// its path.
+priv fn Replay.line(r: Replay, a: Pt, b: Pt, dash: Dash, run: f64, mut out: Vec<u64>) {
+    let from = Pt { x: a.x / STEP_X - r.x0.to_f64(), y: a.y / STEP_Y - r.y0.to_f64() }
+    let to = Pt { x: b.x / STEP_X - r.x0.to_f64(), y: b.y / STEP_Y - r.y0.to_f64() }
+    let .Some((enter, leave)) = cut_line(from, to, r.w.to_f64(), r.h.to_f64()) else { return }
+    let p = r.near(Pt { x: from.x + (to.x - from.x) * enter, y: from.y + (to.y - from.y) * enter })
+    let q = r.near(Pt { x: from.x + (to.x - from.x) * leave, y: from.y + (to.y - from.y) * leave })
+    let n = std.f64.max(std.f64.max((q.x - p.x).abs(), (q.y - p.y).abs()).ceil(), 1.0).to_u64()
+    let long = apart(a, b)
+    for i in 0..n + 1 {
+        let t = i.to_f64() / n.to_f64()
+        let x = dot_of(if i == n { q.x } else { p.x + (q.x - p.x) * t }, p.x, q.x)
+        let y = dot_of(if i == n { q.y } else { p.y + (q.y - p.y) * t }, p.y, q.y)
+        if x < 0 || y < 0 || x >= r.w || y >= r.h { continue }
+        let along = 0.0
+        if long > 0.0 {
+            let cx = ((r.x0 + x).to_f64() + 0.5) * STEP_X
+            let cy = ((r.y0 + y).to_f64() + 0.5) * STEP_Y
+            along = std.num.clamp(((cx - a.x) * (b.x - a.x) + (cy - a.y) * (b.y - a.y)) / long, 0.0, long)
+        }
+        if dash.is_on(run + along) { out.push((y * r.w + x).to_u64()) }
+    }
+}
+
+priv fn Replay.lines(r: Replay, o: Outline, dash: Dash) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in o.strands {
+        let n = s.points.len()
+        if n < 2 { continue }
+        let run = 0.0
+        for k in 0..(if s.closed { n } else { n - 1 }) {
+            let a = s.points[k]
+            let b = s.points[if k + 1 == n { 0 } else { k + 1 }]
+            r.line(a, b, dash, run, mut out)
+            run += apart(a, b)
+        }
+    }
+    out
+}
+
+priv fn Replay.hides(r: Replay, i: u64) -> bool { r.brush.clip >= 0 && !r.clips[r.brush.clip.to_u64()][i] }
+
+priv fn Replay.mark(mut r: Replay, dots: Vec<u64>, c: style.Color, below: bool = false) {
+    for i in dots {
+        if r.hides(i) { continue }
+        if below { if r.ink[i].at == 0 { r.ink[i] = Dot { color: c, at: 1 } } } else { r.painted += 1; r.ink[i] = Dot { color: c, at: r.painted } }
+    }
+}
+
+priv fn Replay.fill(mut r: Replay, o: Outline, rule: draw.FillRule) {
+    let c = r.brush.fill.opacity(r.brush.alpha)
+    let a = (c.rgba & 255).to_f64() / 255.0
+    if a <= 0.0 { return }
+    if a < TEXTURE { let dots = r.lines(o, Dash {}); r.mark(dots, r.faint, true); return }
+    let dots = r.dots_in(o, rule)
+    if dots.len() == 0 {
+        // Too thin to be inside any dot's middle: a line, or one dot.
+        r.mark(r.sliver(o), c)
+        return
+    }
+    if a >= WASH {
+        for i in dots { if !r.hides(i) { r.painted += 1; r.solid[i] = Dot { color: c, at: r.painted }; r.ink[i] = Dot {} } }
+        return
+    }
+    let some: Vec<u64> = []
+    let w = r.w.to_u64()
+    for i in dots { if (i % w) % 2 == 0 && (i / w) % 4 == 3 { some.push(i) } }
+    r.mark(some, c)
+}
+
+priv fn Replay.sliver(r: Replay, o: Outline) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let any = false
+    let lo = Pt {}
+    let hi = Pt {}
+    for s in o.strands {
+        for p in s.points {
+            if !any { lo = p; hi = p; any = true }
+            lo = Pt { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y) }
+            hi = Pt { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y) }
+        }
+    }
+    if !any { return out }
+    let mid = Pt { x: (lo.x + hi.x) / 2.0, y: (lo.y + hi.y) / 2.0 }
+    let a = mid
+    let b = mid
+    if hi.x - lo.x > STEP_X || hi.y - lo.y > STEP_Y {
+        if hi.x - lo.x >= hi.y - lo.y { a.x = lo.x; b.x = hi.x } else { a.y = lo.y; b.y = hi.y }
+    }
+    r.line(a, b, Dash {}, 0.0, mut out)
+    out
+}
+
+priv fn Replay.stroke(mut r: Replay, o: Outline) {
+    let c = r.brush.stroke.opacity(r.brush.alpha)
+    let a = (c.rgba & 255).to_f64() / 255.0
+    if a <= 0.0 { return }
+    let dots = r.lines(o, Dash.new(r.brush.dash, r.brush.offset, mean_scale(r.brush.matrix), 2.0 * STEP_X))
+    if a < TEXTURE { r.mark(dots, r.faint, true) } else { r.mark(dots, c) }
+}
+
+priv fn Replay.text(mut r: Replay, text: str, x: f64, y: f64, max: f64, color: style.Color, method: ui.tokens.WidthMethod) {
+    let c = color.opacity(r.brush.alpha)
+    if (c.rgba & 255) == 0 { return }
+    let flow = Flow.plain(text, method)
+    let end: u64 = 0
+    let width: i64 = 0
+    for g in flow.glyphs {
+        if max > 0.0 && (width + g.width.to_i64()).to_f64() * CELL_W > max * mean_scale(r.brush.matrix) { break }
+        width += g.width.to_i64()
+        end = g.to.to_u64()
+    }
+    if width == 0 { return }
+    let at = moved_by(r.brush.matrix, x, y)
+    let long = width.to_f64() * CELL_W
+    let left = match r.brush.align { .Start => at.x, .Center => at.x - long / 2.0, .End => at.x - long }
+    let above = match r.brush.base { .Top => 0.0, .Middle => 0.5, .Alphabetic => 0.75, .Bottom => 1.0 }
+    r.labels.push(Label {
+        x: edge(left / CELL_W) - r.x0 / DOTS_X, y: edge(at.y / CELL_H - above) - r.y0 / DOTS_Y
+        text: text[0..end].clone(), width, color: c, attr: r.brush.attr, clip: r.brush.clip, left, right: left + long
+    })
+}
+
+priv fn Replay.by(mut r: Replay, m: draw.Matrix) { r.brush.matrix = times(r.brush.matrix, m) }
+
+priv fn Replay.op(mut r: Replay, op: draw.Op, method: ui.tokens.WidthMethod) {
+    match op {
+        .Save => { let b = r.brush.again(); r.saved.push(move b) }
+        .Restore => { let b = r.saved.pop() catch { NotFound { .. } => return }; r.brush = move b }
+        .Translate { x, y } => r.by(draw.Matrix { e: x, f: y })
+        .Scale { x, y } => r.by(draw.Matrix { a: x, d: y })
+        .Rotate(t) => r.by(draw.Matrix { a: t.cos(), b: t.sin(), c: -t.sin(), d: t.cos() })
+        .Transform(m) => r.by(m)
+        .Begin => r.path = Outline {}
+        .Path(p) => { let m = r.brush.matrix; r.path.add(p, m) }
+        .Fill(rule) => { let o = std.mem.replace(mut r.path, Outline {}); r.fill(o, rule); r.path = move o }
+        .Stroke => { let o = std.mem.replace(mut r.path, Outline {}); r.stroke(o); r.path = move o }
+        .Clip(rule) => {
+            let inside: Vec<bool> = Vec.filled((r.w * r.h).to_u64(), false)
+            for i in r.dots_in(r.path, rule) { inside[i] = !r.hides(i) }
+            r.clips.push(move inside)
+            r.brush.clip = r.clips.len().to_i64() - 1
+        }
+        .FillRect(b) => { let o = Outline {}; o.add_rect(b, r.brush.matrix); r.fill(o, .NonZero) }
+        .StrokeRect(b) => { let o = Outline {}; o.add_rect(b, r.brush.matrix); r.stroke(o) }
+        .ClearRect(b) => {
+            let o = Outline {}
+            o.add_rect(b, r.brush.matrix)
+            for i in r.dots_in(o, .NonZero) { if !r.hides(i) { r.ink[i] = Dot {}; r.solid[i] = Dot {} } }
+        }
+        .FillWith(p) => r.brush.fill = flat(p)
+        .StrokeWith(p) => r.brush.stroke = flat(p)
+        .Dash { segments, offset } => { r.brush.dash = segments.clone(); r.brush.offset = if offset.is_finite() { offset } else { 0.0 } }
+        .Alpha(a) => if a >= 0.0 && a <= 1.0 { r.brush.alpha = a }
+        .Font(f) => r.brush.attr = attr_of(f)
+        .Align { x, y } => { r.brush.align = x; r.brush.base = y }
+        .Text { text, x, y, max_width, stroke } => r.text(text, x, y, max_width, if stroke { r.brush.stroke } else { r.brush.fill }, method)
+        .LineWidth(_) | .Cap(_) | .Join(_) | .MiterLimit(_) | .BlendWith(_) | .Shadow { .. } | .Image { .. } => {}
+    }
+}
+
+// The bit of each dot in a braille pattern, row by row.
+priv const BITS: [u32; 8] = [0x01, 0x08, 0x02, 0x10, 0x04, 0x20, 0x40, 0x80]
+
+/// Paints a drawing that was made for a box of the size of `frame`, in points, into the cells the
+/// node got.
+fn paint_drawing(d: draw.Drawing, place: Place, frame: layout.Rect, opacity: f64, method: ui.tokens.WidthMethod, mut p: Paper) {
+    let area = place.inner
+    let seen = area.cut(place.clip)
+    if seen.is_empty() || d.ops.len() == 0 { return }
+    let w = seen.width() * DOTS_X
+    let h = seen.height() * DOTS_Y
+    let n = (w * h).to_u64()
+    let ink = p.bar_ink(seen.left, seen.top, 0.35)
+    let r = Replay {
+        w, h, x0: (seen.left - area.left) * DOTS_X, y0: (seen.top - area.top) * DOTS_Y
+        ink: Vec.filled(n, Dot {}), solid: Vec.filled(n, Dot {}), painted: 1, labels: [], clips: [], saved: [], path: Outline {}, faint: ink
+        brush: Brush { alpha: opacity }
+    }
+    // The dots are counted for cells of the usual size, whatever a cell stands for in points.
+    let sx = if frame.w > 0.0 { area.width().to_f64() * CELL_W / frame.w } else { 1.0 }
+    let sy = if frame.h > 0.0 { area.height().to_f64() * CELL_H / frame.h } else { 1.0 }
+    r.brush.matrix = draw.Matrix { a: sx, d: sy }
+    for op in d.ops { r.op(op, method) }
+    for y in 0..seen.height() { for x in 0..seen.width() { r.cell(x, y, seen, mut p) } }
+    r.write(seen, method, mut p)
+}
+
+/// The color of the dots in one half of a cell if they are all filled, and when that was.
+priv fn Replay.half(r: Replay, x: i64, y: i64, half: i64) -> Dot {
+    let last = Dot {}
+    for row in y * DOTS_Y + half * 2..y * DOTS_Y + half * 2 + 2 {
+        for col in x * DOTS_X..(x + 1) * DOTS_X {
+            let d = r.solid[(row * r.w + col).to_u64()]
+            if d.at == 0 { return Dot {} }
+            if d.at > last.at { last = d }
+        }
+    }
+    last
+}
+
+priv fn Replay.cell(r: Replay, x: i64, y: i64, seen: Rect, mut p: Paper) {
+    let top = r.half(x, y, 0)
+    let low = r.half(x, y, 1)
+    let bits: u32 = 0
+    let extra: u32 = 0
+    let last = Dot {}
+    let rest = Dot {}
+    for row in 0..DOTS_Y {
+        for col in 0..DOTS_X {
+            let i = ((y * DOTS_Y + row) * r.w + x * DOTS_X + col).to_u64()
+            let bit = BITS[(row * 2 + col).to_u64()]
+            if r.ink[i].at > 0 { bits = bits | bit; if r.ink[i].at > last.at { last = r.ink[i] } }
+            if r.solid[i].at > 0 { extra = extra | bit; if r.solid[i].at > rest.at { rest = r.solid[i] } }
+        }
+    }
+    let px = seen.left + x
+    let py = seen.top + y
+    let whole = top.at > 0 && low.at > 0 && top.color == low.color
+    if whole {
+        p.tint(px, py, over(top.color, p.ground(p.spot(px, py))))
+        if bits != 0 { p.mark(px, py, 0x2800 | bits, seen, last.color) }
+        return
+    }
+    if bits == 0 && (top.at > 0 || low.at > 0) {
+        let under = p.ground(p.spot(px, py))
+        if top.at > 0 && low.at > 0 {
+            p.tint(px, py, over(low.color, under))
+            p.mark(px, py, 0x2580, seen, over(top.color, under))
+        } else if top.at > 0 { p.mark(px, py, 0x2580, seen, top.color) } else { p.mark(px, py, 0x2584, seen, low.color) }
+        return
+    }
+    bits = bits | extra
+    if bits != 0 { p.mark(px, py, 0x2800 | bits, seen, if last.at > 0 { last.color } else { rest.color }) }
+}
+
+/// Puts the labels on top, from left to right. One that was apart from its neighbour in points
+/// stays apart from it by a column.
+priv fn Replay.write(mut r: Replay, seen: Rect, method: ui.tokens.WidthMethod, mut p: Paper) {
+    r.labels.sort_by_key(|l| l.left)
+    for i in 0..r.labels.len() {
+        for k in 0..i {
+            if r.labels[k].y == r.labels[i].y && r.labels[i].left > r.labels[k].right {
+                r.labels[i].x = std.num.max(r.labels[i].x, r.labels[k].x + r.labels[k].width + 1)
+            }
+        }
+    }
+    let area = Rect { right: seen.width(), bottom: seen.height() }
+    for l in r.labels {
+        if l.y < 0 || l.y >= area.bottom { continue }
+        // Dots right beside a word look like a part of it.
+        for x in [l.x - 1, l.x + l.width] {
+            if area.has(x, l.y) {
+                let g = p.spot(seen.left + x, seen.top + l.y).glyph
+                if g > 0x2800 && g < 0x2900 { p.mark(seen.left + x, seen.top + l.y, 32, seen, style.Color {}) }
+            }
+        }
+        let flow = Flow.plain(l.text, method)
+        let x = l.x
+        for g in flow.glyphs {
+            let inside = area.has(x, l.y) && (l.clip < 0 || r.clips[l.clip.to_u64()][((l.y * DOTS_Y + 2) * r.w + x * DOTS_X + 1).to_u64()])
+            if inside && g.kind != .Control && g.kind != .Newline { p.put(seen.left + x, seen.top + l.y, flow.piece(g), g.width, seen, l.color, l.attr) }
+            x += g.width.to_i64()
+        }
+    }
+}

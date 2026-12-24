@@ -1,0 +1,278 @@
+// Ported from nsh crates/nsh-testing/src/driver.rs and crates/nsh-platform-tui/src/agent.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// An app in a terminal that is not there, for tests. Steps name what they are for with a selector, as those of
+/// the package `testing` do, and go the way of a user: with the mouse at a cell, and with keys.
+///
+/// ```blood
+/// impl rig.App<Msg> for State {
+///     fn draw(s: State, mut v: native.View<Msg>) { draw(s, mut v) }
+///     fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) { on(mut s, move msg, mut cx) }
+/// }
+///
+/// test "adding a task" {
+///     provide { std.sys.SystemFs } {
+///         let d: console.Driver<State, Msg> = console.open(State {})
+///         d.type_text("id:draft", "Buy milk")
+///         d.press("role:button[Add]")
+///         assert d.shows("text:Buy milk") && d.state().tasks.len() == 1
+///         assert d.screen().contains("[ ] Buy milk")
+///     }
+/// }
+/// ```
+///
+/// A step that a user could not take, such as a press on something disabled, covered or not there, fails the
+/// test and says why, with the screen below it.
+namespace console
+
+pub struct Driver<S, Msg> { priv h: Headless<S, Msg> }
+
+/// The terminal that an app is tested in.
+pub struct Screen {
+    pub cols: i64 = 80
+    pub rows: i64 = 24
+    pub theme: Theme = Theme {}
+    /// Points to a cell.
+    pub cell: layout.Size = layout.Size { w: CELL_W, h: CELL_H }
+    /// The user's language.
+    pub locale: str = "en"
+}
+
+/// Starts an app the way `run` does. Its state says with `rig.App` which functions draw it and change it.
+pub fn open<S: rig.App<Msg>, Msg: Storable>(move state: S, screen: Screen = Screen {}) -> Driver<S, Msg> needs { std.sys.Fs } {
+    let d = Driver<S, Msg> { h: Headless.new(move state, screen.cols, screen.rows, screen.theme) }
+    d.h.stage.cell = cell_of_points(screen.cell.w, screen.cell.h)
+    d.h.stage.speak(screen.locale)
+    d.settle()
+    move d
+}
+
+/// How long an app may move by itself after a step, in milliseconds of its own time.
+priv const SETTLES: f64 = 2000.0
+
+/// Lets the app work off what happened, and what moves come to rest.
+priv fn Driver.settle<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>) needs { std.sys.Fs } {
+    d.work()
+    let end = d.h.now + SETTLES
+    while d.h.now < end && !d.h.over && d.h.app.scene.mem.wants_frame {
+        d.h.wait(FRAME_MS)
+        d.work()
+    }
+}
+
+priv fn Driver.work<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>) needs { std.sys.Fs } {
+    d.h.run({ s, mut v => rig.App.draw(s, mut v) }, { mut s, move msg, mut cx => rig.App.on(mut s, move msg, mut cx) })
+}
+
+// ---- questions ----
+
+/// The app's state, to look at.
+pub fn Driver.state<S, Msg>(d: Driver<S, Msg>) -> view S { d.h.app.state }
+
+/// The characters on the screen, one line for each row.
+pub fn Driver.screen<S, Msg>(d: Driver<S, Msg>) -> str { d.h.text() }
+
+/// The screen with its colors: see `Paper.snapshot`.
+pub fn Driver.snapshot<S, Msg>(d: Driver<S, Msg>) -> str { d.h.stage.paper.snapshot() }
+
+/// The stage, for everything else that there is to know.
+pub fn Driver.stage<S, Msg>(d: Driver<S, Msg>) -> view Stage { d.h.stage }
+
+/// Whether the app has ended.
+pub fn Driver.has_quit<S, Msg>(d: Driver<S, Msg>) -> bool { d.h.over }
+
+priv fn Driver.found<S, Msg>(d: Driver<S, Msg>, on: str) -> Vec<u64> needs { std.r#test.Asserts } {
+    let sel = Selector.parse(on) catch { BadSelector { why } => { std.r#test.fail_msg(why); return [] } }
+    sel.find(d.h.stage, d.h.app.scene)
+}
+
+/// How many nodes the selector names.
+pub fn Driver.count<S, Msg>(d: Driver<S, Msg>, on: str) -> u64 needs { std.r#test.Asserts } { d.found(on).len() }
+
+/// Whether the selector names anything that is on the screen or can be scrolled to.
+pub fn Driver.shows<S, Msg>(d: Driver<S, Msg>, on: str) -> bool needs { std.r#test.Asserts } { d.count(on) > 0 }
+
+/// What the one node reads that the selector names, texts inside it included. For a field, what it holds.
+pub fn Driver.text<S, Msg>(d: Driver<S, Msg>, on: str) -> str needs { std.r#test.Asserts } { text_in(d.h.stage, d.h.app.scene.nodes, d.one("text", on)) }
+
+/// Where the one node is, in points.
+pub fn Driver.bounds<S, Msg>(d: Driver<S, Msg>, on: str) -> layout.Rect needs { std.r#test.Asserts } {
+    d.h.app.scene.mem.bounds_of(d.h.app.scene.nodes[d.one("bounds", on)].id) ?? layout.Rect {}
+}
+
+/// The cells of the one node, as far as they are in sight.
+pub fn Driver.cells<S, Msg>(d: Driver<S, Msg>, on: str) -> Rect needs { std.r#test.Asserts } { d.h.stage.place(d.one("cells", on)).seen() }
+
+/// Whether the keyboard is on the node that the selector names.
+pub fn Driver.has_focus<S, Msg>(d: Driver<S, Msg>, on: str) -> bool needs { std.r#test.Asserts } { d.h.app.scene.nodes[d.one("has_focus", on)].id == d.h.stage.focused() }
+
+/// Ends the test with what is on the screen.
+priv fn Driver.fails<S, Msg>(d: Driver<S, Msg>, step: str, why: str) needs { std.r#test.Asserts } { std.r#test.fail_msg("${step}: ${why}\n${d.h.text().trim_end()}") }
+
+/// The only node the selector names.
+fn Driver.one<S, Msg>(d: Driver<S, Msg>, step: str, on: str) -> u64 needs { std.r#test.Asserts } {
+    let all = d.found(on)
+    if all.len() == 0 { d.fails("${step}(${on})", "nothing on the screen matches"); return 0 }
+    if all.len() > 1 { d.fails("${step}(${on})", "${all.len()} nodes match: ${std.text.join([path_of(d.h.app.scene.nodes, i) for i in all], ", ")}") }
+    all[0]
+}
+
+// ---- steps ----
+
+/// The cell in the middle of a node, which is scrolled into sight for that.
+priv fn Driver.reach<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, step: str, on: str) -> Mark needs { std.sys.Fs, std.r#test.Asserts } {
+    let i = d.one(step, on)
+    if is_shut(d.h.app.scene.nodes, i) { d.fails("${step}(${on})", "it is disabled") }
+    if d.h.stage.place(i).seen().is_empty() || d.h.stage.place(i).seen() != d.h.stage.place(i).rect {
+        d.h.stage.reveal(d.h.app.scene.nodes, i)
+        d.settle()
+        i = d.one(step, on)
+    }
+    let r = d.h.stage.place(i).seen()
+    let at = Mark { x: r.left + (r.width() - 1) / 2, y: r.top + (r.height() - 1) / 2 }
+    if r.is_empty() { d.fails("${step}(${on})", "it takes no room that could be pressed"); return at }
+    let hit = d.h.stage.hit(d.h.app.scene.nodes, at.x, at.y)
+    let nodes = d.h.app.scene.nodes
+    let clear = hit is .Some(k) && (k >= i && k < end_of(nodes, i) || i > k && i < end_of(nodes, k) && top_of(d.h.stage, nodes, i) == top_of(d.h.stage, nodes, k))
+    if !clear { d.fails("${step}(${on})", if hit is .Some(k) { "`${path_of(nodes, k)}` is in front of it" } else { "a dialog is in front of it" }) }
+    at
+}
+
+priv fn Driver.point<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, act: Act, at: Mark, button: u32 = 0, mods: u32 = 0) needs { std.sys.Fs } {
+    d.h.mouse(act, at.x, at.y, button, mods)
+    d.settle()
+}
+
+/// Presses the middle of a node.
+pub fn Driver.press<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, on: str, mods: u32 = 0) needs { std.sys.Fs, std.r#test.Asserts } {
+    let at = d.reach("press", on)
+    // Two presses in a row are not meant as a double click.
+    d.h.now += CLICK_MS + 1.0
+    d.point(.Move, at, 0, mods)
+    d.point(.Down, at, 0, mods)
+    d.point(.Up, at, 0, mods)
+}
+
+/// Presses it twice, quickly.
+pub fn Driver.double_press<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, on: str) needs { std.sys.Fs, std.r#test.Asserts } {
+    d.press(on)
+    let at = d.reach("double_press", on)
+    d.h.mouse(.Down, at.x, at.y)
+    d.h.mouse(.Up, at.x, at.y)
+    d.settle()
+}
+
+/// Asks for the context menu there.
+pub fn Driver.secondary_press<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, on: str) needs { std.sys.Fs, std.r#test.Asserts } {
+    let at = d.reach("secondary_press", on)
+    d.point(.Down, at, 2)
+    d.point(.Up, at, 2)
+}
+
+/// Moves the pointer onto a node.
+pub fn Driver.hover<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, on: str) needs { std.sys.Fs, std.r#test.Asserts } {
+    let at = d.reach("hover", on)
+    d.point(.Move, at)
+}
+
+/// Moves the pointer out of the terminal.
+pub fn Driver.leave<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>) needs { std.sys.Fs } { d.point(.Leave, Mark { x: 0, y: 0 }) }
+
+/// Holds the button down on a node, until `release`.
+pub fn Driver.hold<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, on: str) needs { std.sys.Fs, std.r#test.Asserts } {
+    let at = d.reach("hold", on)
+    d.h.now += CLICK_MS + 1.0
+    d.point(.Move, at)
+    d.point(.Down, at)
+}
+
+/// Moves the pointer by some cells.
+pub fn Driver.move_by<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, dx: i64, dy: i64) needs { std.sys.Fs } {
+    let from = d.h.stage.pointer() ?? Mark { x: 0, y: 0 }
+    d.point(.Move, Mark { x: from.x + dx, y: from.y + dy })
+}
+
+pub fn Driver.release<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>) needs { std.sys.Fs } { d.point(.Up, d.h.stage.pointer() ?? Mark { x: 0, y: 0 }) }
+
+/// Drags a node by some cells.
+pub fn Driver.drag<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, on: str, dx: i64, dy: i64) needs { std.sys.Fs, std.r#test.Asserts } {
+    d.hold(on)
+    d.move_by(dx, dy)
+    d.release()
+}
+
+/// Drags a node onto another one.
+pub fn Driver.drag_to<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, on: str, to: str) needs { std.sys.Fs, std.r#test.Asserts } {
+    d.hold(on)
+    let r = d.cells(to)
+    d.point(.Move, Mark { x: r.left + (r.width() - 1) / 2, y: r.top + (r.height() - 1) / 2 })
+    d.release()
+}
+
+/// Turns the wheel over a node, down or with a negative number up.
+pub fn Driver.wheel<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, on: str, steps: i64) needs { std.sys.Fs, std.r#test.Asserts } {
+    let at = d.reach("wheel", on)
+    for _ in 0..(if steps < 0 { -steps } else { steps }) { d.point(if steps < 0 { .WheelUp } else { .WheelDown }, at) }
+}
+
+/// Presses a key where the focus is, such as `Enter`, `shift+Tab`, `ctrl+k` or `a`. `mod` is Ctrl.
+pub fn Driver.key<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, name: str, times: u64 = 1) needs { std.sys.Fs, std.r#test.Asserts } {
+    let .Some((key, mods)) = key_called(name) else { d.fails("key(${name})", "there is no such key"); return }
+    for _ in 0..times {
+        d.h.key(key, mods)
+        d.settle()
+    }
+}
+
+/// Puts the focus into a field with a press, unless it has it, and types a text there, letter by letter.
+pub fn Driver.type_text<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, into: str, text: str) needs { std.sys.Fs, std.r#test.Asserts } {
+    if !d.has_focus(into) { d.press(into) }
+    for c in text.chars() {
+        d.h.key(if c == 10 { "Enter" } else { std.text.from_scalar(c) })
+        d.settle()
+    }
+}
+
+/// The same with the clipboard of the terminal, all at once.
+pub fn Driver.paste<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, into: str, text: str) needs { std.sys.Fs, std.r#test.Asserts } {
+    if !d.has_focus(into) { d.press(into) }
+    d.h.paste(text)
+    d.settle()
+}
+
+/// Lets `ms` pass, with every frame and timer that falls into them.
+pub fn Driver.wait<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, ms: f64) needs { std.sys.Fs } {
+    let end = d.h.now + ms
+    while d.h.now < end && !d.h.over {
+        let next = d.h.app.patience(d.h.now)
+        let step = if d.h.app.scene.mem.wants_frame || d.h.stage.moving(d.h.app.scene.nodes) { FRAME_MS } else if next > 0.0 { next } else if next == 0.0 { 1.0 } else { ms }
+        d.h.wait(std.f64.min(step, end - d.h.now))
+        d.work()
+    }
+}
+
+/// Gives the terminal another size.
+pub fn Driver.resize<S: rig.App<Msg>, Msg: Storable>(mut d: Driver<S, Msg>, cols: i64, rows: i64) needs { std.sys.Fs } {
+    d.h.resize(cols, rows)
+    d.settle()
+}
+
+/// A key by its name on the web or a short one, with the keys held.
+priv fn key_called(name: str) -> Option<(str, u32)> {
+    let rest = name.clone()
+    let mods: u32 = 0
+    while true {
+        let at = rest.find("+") catch { NotFound { .. } => break }
+        // A plus with nothing before it is the key itself.
+        if at == 0 || at + 1 == rest.len() { break }
+        let m = match rest[0..at].lower() { "ctrl" | "control" | "mod" => native.CTRL, "shift" => native.SHIFT, "alt" | "option" => native.ALT, "super" | "cmd" | "meta" => native.SUPER, _ => return .None }
+        mods = mods | m
+        rest = rest[at + 1..rest.len()].clone()
+    }
+    if std.text.grapheme_count(rest) == 1 { return .Some((move rest, mods)) }
+    let known = ["Enter", "Tab", "Escape", "Backspace", "Delete", "Insert", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown", "ContextMenu"]
+    let low = rest.lower()
+    for k in known { if k.lower() == low || k.lower() == "arrow${low}" { return .Some((k.clone(), mods)) } }
+    if low == "space" { return .Some((" ", mods)) }
+    if low == "esc" { return .Some(("Escape", mods)) }
+    let n = if low.starts_with("f") { std.num.parse_u64(low[1..low.len()]) ?? 0 } else { 0 }
+    if n >= 1 && n <= 24 { .Some(("F${n}", mods)) } else { .None }
+}

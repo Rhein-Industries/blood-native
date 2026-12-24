@@ -49,6 +49,8 @@ The library draws again and changes only the native views that differ.
 6. [Background work](background-work.md): timers, files, programs, loading, progress
 7. [The window](window.md): its keys and size, a title bar of your own, what is dropped on it
 8. [Networking](networking.md): requests, streams, WebSockets, tests without a network
+9. [Pictures and fonts](pictures-and-fonts.md): from files and from memory, how loading stands, a PNG of what shows
+10. [Views of the platform's own](native-elements.md): a map, a camera or a widget that you have as part of an app
 
 Then:
 

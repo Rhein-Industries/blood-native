@@ -4,10 +4,11 @@
 const MOST = 1000
 
 export class Images {
-  /** `changed(uri)` is called when an image has come in. */
-  constructor(changed) {
+  /** `changed(uri)` is called when an image has come in, and `resolve(uri)` gives the whole address of one. */
+  constructor(changed, resolve = (uri) => uri) {
     this.known = new Map()
     this.changed = changed
+    this.resolve = resolve
   }
 
   get(uri) {
@@ -27,7 +28,7 @@ export class Images {
         console.warn(`native: no image at ${uri.slice(0, 200)}`)
         for (const f of i.done.splice(0)) f(false)
       }
-      el.src = uri
+      el.src = this.resolve(uri)
       // A `data:` address may be there at once.
       if (el.complete && el.naturalWidth > 0) i.ready = true
       this.drop()

@@ -15,7 +15,8 @@ system          asks the desktop: dialogs, notifications, a tray icon         an
 host            real views: GTK 4, AppKit, Win32                  C, behind one small interface
 ```
 
-In a terminal, `console` takes the place of `desktop` and the host, on a phone `mobile` does.
+In a terminal, `console` takes the place of `desktop` and the host, on a phone `mobile` does,
+and in a browser `web`.
 
 Around them, `packages/` holds about forty packages. Most are models: plain structs with functions, such as a list
 that knows its rows in view, or an editor that knows its selection. They draw nothing and read no clock, so they are

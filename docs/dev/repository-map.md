@@ -28,6 +28,11 @@
 | `native/keys.blood` | Shortcuts, keymaps and actions |
 | `native/wire.blood`, `native/signal.blood` | The buffer to the host, and events from it |
 | `native/app.blood` | `Session`: an app between two events, with its timers |
+| `native/life.blood` | Start, closing, the end, and going on after a mistake |
+| `native/moments.blood` | Timers, changed values, nodes that come and go, ends of transitions |
+| `native/surroundings.blood` | What a host tells about the system, and what the app sets in its place |
+| `native/parts.blood` | Modules, state and values of components, calls to a component |
+| `native/zoom.blood`, `native/ask.blood`, `native/back.blood` | Text size and zoom; appearance, announcements, haptics and more; going back |
 | `native/post.blood` | Messages from and to code outside the window |
 
 ## Scripts

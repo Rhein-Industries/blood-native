@@ -1,0 +1,111 @@
+// Ported in part from nsh crates/nsh-core/src/keymap.rs and element/builder.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Keys that do not go where they usually would: some that a container has before the field in it that has the
+/// focus, and typing that goes to a field while none has the focus. Shortcuts are in `keys.blood`.
+namespace native
+
+/// A key that a host gives to the app before the field with the focus has it, `*` for every key.
+@derive(Eq) pub struct TakenKey { pub key: str, pub mods: u32 = 0 }
+
+/// The keys that the node `id` wants first.
+priv struct Capture { id: u64, keys: Vec<TakenKey> }
+
+/// The bits for the modifiers of a keystroke.
+priv fn held_with(s: keymap.Keystroke) -> u32 {
+    let m = s.modifiers
+    (if m.shift { SHIFT } else { 0 }) | (if m.ctrl { CTRL } else { 0 }) | (if m.alt { ALT } else { 0 }) | (if m.cmd { SUPER } else { 0 })
+}
+
+/// Notes that the node `id` wants `stroke` first.
+fn View.capture<Msg>(mut v: View<Msg>, id: u64, stroke: keymap.Keystroke) {
+    v.mem.captures.push(Capture { id, keys: [TakenKey { key: stroke.key.dom_key(), mods: held_with(stroke) }] })
+}
+
+/// Makes a message of `keys`, such as `["Tab", "mod+c"]`, that are pressed while the focus is in the container being
+/// filled, before anything in it has them: a native field, an editor, a button, a shortcut. `["*"]` stands for every key:
+/// a terminal takes them all. Call it first in the container. What is typed into a password field never comes.
+pub fn View.capture_keys<Msg>(mut v: View<Msg>, keys: [str], send: (move Key) -> Msg) {
+    let id = v.here()
+    if v.captured_at(id, keys) is .Some(k) { v.send(send(k.clone())) }
+}
+
+/// `capture_keys` for components: the key, if it is on its way to the node `id` or something in it.
+pub fn View.captured_at<Msg>(mut v: View<Msg>, id: u64, keys: [str]) -> Option<Key> {
+    let env = v.mem.env
+    let wanted: Vec<keymap.Keystroke> = []
+    let all = false
+    for name in keys {
+        if name == "*" { all = true; continue }
+        try { wanted.push(keymap.Keystroke.parse(name, env.key_os(), env.apple)?) } catch { keymap.Error { message } => note_mistake(mut v, message.clone()) }
+    }
+    if all { v.mem.captures.push(Capture { id, keys: [TakenKey { key: "*" }] }) } else { for s in wanted { v.capture(id, s) } }
+    if v.plan.secret { return .None }
+    let key: Option<Key> = match v.event { .Some(e) => match e.input { .Key(k) if k.down => .Some(k.clone()), .Submit => .Some(Key { key: "Enter" }), _ => .None }, .None => .None }
+    let .Some(k) = key else { return .None }
+    let .Some(place) = place_in(v.path, id) else { return .None }
+    if place >= v.plan.near { return .None }
+    let stroke = k.as_event(env).keystroke()
+    if !all && !wanted.any({ w => stroke == .Some(w) }) { return .None }
+    v.looked = true
+    v.stop()
+    .Some(move k)
+}
+
+/// Sends what the user types to the field called `key` in the container being filled, while the focus is in the container but
+/// in no field, or nowhere: the field gets the focus, and the letter along with it. A chat does that, so that
+/// nobody has to click into the field first. Shortcuts and the space bar stay what they are.
+pub fn View.type_into<Msg>(mut v: View<Msg>, key: str) {
+    let id = v.latest(key) ?? v.id_of(key)
+    v.mem.typed_into.push((v.here(), id))
+}
+
+/// The field that typing goes to right now although it has no focus, `0` for none.
+priv fn Scene.typing_goal(s: Scene) -> u64 {
+    if s.mem.typed_into.is_empty() { return 0 }
+    let focused = s.mem.focused()
+    if focused is .Some(id) && s.find(id) is .Some(i) && (s.nodes[i].kind == .Input || s.nodes[i].wants & WANTS_TEXT != 0) { return 0 }
+    let from = focused ?? s.nodes[s.scope()].id
+    for around in s.way_from(from) {
+        for t in s.mem.typed_into {
+            if t.0 != around && (focused.is_some() || !s.is_inside(t.0, from)) { continue }
+            let .Some(i) = s.find(t.1) else { continue }
+            let open = match s.nodes[i].content { .Field(f) => !f.read_only, _ => s.nodes[i].wants & WANTS_TEXT != 0 }
+            if open && !s.is_shut(i) && s.mem.is_reachable(t.1) { return t.1 }
+        }
+    }
+    0
+}
+
+/// The field that the key `k`, which nobody wanted, is to be typed into, if there is one.
+fn Scene.jumps_to(s: Scene, k: Key) -> Option<u64> {
+    let to = s.typing_goal()
+    if to != 0 && k.as_event(s.mem.env).moves_into_field(s.mem.env.apple_keys()) { .Some(to) } else { .None }
+}
+
+/// The keys that the host has to give to the app first where the focus is.
+priv fn Scene.keys_first(s: Scene) -> Vec<TakenKey> {
+    let out: Vec<TakenKey> = []
+    for c in s.mem.captures {
+        if !s.mem.focus_path.contains(c.id) { continue }
+        for k in c.keys { if !out.contains(k) { out.push(k.clone()) } }
+    }
+    if out.any({ k => k.key == "*" }) { [TakenKey { key: "*" }] } else { move out }
+}
+
+/// Adds to `commands` what changed about these keys since the last update.
+fn Scene.tell_keys(mut s: Scene, mut commands: Vec<Command>) {
+    let first = s.keys_first()
+    if first != s.first_keys { commands.push(.TakeKeys(first.clone())) }
+    s.first_keys = move first
+    let goal = s.typing_goal()
+    if goal != s.typed_to { commands.push(.TypeInto(goal)) }
+    s.typed_to = goal
+}
+
+/// Gives a key that types no Latin letter the name of the one at its place while Ctrl or Command is held:
+/// shortcuts mean that one, whatever the layout of the keyboard.
+fn Key.in_latin(mut k: Key, env: Env) {
+    if k.mods & (CTRL | SUPER) == 0 || k.key.len() < 2 || k.key.byte(0) < 0x80 || k.code.is_empty() { return }
+    let e = k.as_event(env)
+    if e.modifiers.alt_graph { return }
+    if e.keystroke() is .Some(stroke) && stroke.key is .Char { .. } { k.key = stroke.key.dom_key() }
+}

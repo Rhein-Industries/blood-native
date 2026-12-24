@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Keeps the documentation true: every sample in it compiles, every link in it leads somewhere.
+
+    scripts/docs.py          writes docs/samples/ from the pages and the table of packages in the
+                             repository map, then checks the links
+    scripts/docs.py --check  changes nothing; fails if something is out of date or a link is dead
+    scripts/docs.py --web    also asks the web about links to other sites
+    scripts/docs.py --app    also makes the app of docs/first-app.md from the last commit, as a reader would,
+                             in a folder outside, and checks, tests and builds it
+
+A block marked `blood` in README.md or docs/ is a sample. The samples of a page become one package in
+docs/samples/, a member of the workspace, so `blood check` compiles them and `blood test` runs the tests
+among them like any other code. Its lines say which line of the page they come from.
+
+A sample holds whole definitions. What a reader does not need to see goes into comments of the page:
+
+    <!-- blood: in fn page(s: State, mut v: native.View<Msg>) -->
+        The next sample is the body of this function.
+    <!-- blood: with
+    pub struct State { pub open: bool = false }
+    -->
+        Code that the samples after it need.
+    <!-- blood: new slices -->
+        What follows shares nothing with what came before. It gets this name in the package.
+    <!-- blood: file app/main.blood -->
+        The next sample is a whole file of the app that the page has the reader make: see --app.
+
+A sample that begins with `Package {` or `Workspace {` is a manifest: what it names has to exist, and the
+dependencies have to cover the packages that the page uses. Code that does not compile, or is no Blood, is marked otherwise (`text`).
+"""
+import argparse, concurrent.futures, pathlib, re, shutil, subprocess, sys, tempfile, urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SAMPLES = ROOT / "docs/samples"
+REPO = "https://github.com/Rhein-Industries/blood-native"
+FILES = {}  # the files that a page has its reader write, by page and name
+problems = []
+
+
+def problem(file, line, text):
+    problems.append(f"{file.relative_to(ROOT)}:{line}: {text}")
+
+
+def tracked():
+    """Every file of the repository, new ones included, so that a build folder cannot satisfy a link."""
+    out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=ROOT, text=True, capture_output=True, check=True)
+    return {p for p in out.stdout.splitlines() if (ROOT / p).exists()}
+
+
+def packages(files):
+    """The packages of the workspace by name, with their folders."""
+    found = {}
+    for f in files:
+        if f.endswith("package.blood") and not f.startswith("docs/samples/"):
+            name = re.search(r'\bname:\s*"([^"]+)"', (ROOT / f).read_text())
+            if name: found[name.group(1)] = f.rpartition("/")[0]
+    return found
+
+
+# ---- samples ----
+
+def parts_of(page):
+    """The samples and the hidden code of a page: (what it is, its argument, first line, text)."""
+    lines = page.read_text().split("\n")
+    parts, wrap, name, i = [], None, None, 0
+    while i < len(lines):
+        line = lines[i]
+        if m := re.match(r"<!-- blood: (\w+) ?(.*)$", line):
+            kind, rest, start = m.group(1), m.group(2), i
+            if rest.endswith("-->"):
+                rest, text = rest[:-3].strip(), []
+            else:
+                text = []
+                i += 1
+                while i < len(lines) and lines[i] != "-->":
+                    text.append(lines[i])
+                    i += 1
+                if i == len(lines): problem(page, start + 1, "this comment has no end")
+            if kind == "in": wrap = " ".join([rest, *text]).strip()
+            elif kind == "file": name = rest
+            elif kind == "with": parts.append(("code", None, start + 2, text))
+            elif kind == "new":
+                if not re.fullmatch(r"[a-z]\w*", rest): problem(page, start + 1, "`blood: new` needs a name in small letters")
+                parts.append(("new", rest, start + 1, []))
+            else: problem(page, start + 1, f"no such instruction: {kind}")
+        elif m := re.match(r"( *)(`{3,}|~{3,})\s*(\S*)", line):
+            indent, fence, lang, start = len(m.group(1)), m.group(2), m.group(3), i
+            text = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith(fence):
+                text.append(lines[i][indent:] if lines[i][:indent].isspace() else lines[i])
+                i += 1
+            if i == len(lines): problem(page, start + 1, "this block has no end")
+            if name: FILES.setdefault(page, {})[name] = "\n".join(text) + "\n"
+            name = None
+            if lang == "blood":
+                manifest = re.match(r"(//.*\n|\s)*(Package|Workspace) \{", "\n".join(text))
+                parts.append(("manifest" if manifest else "code", wrap, start + 2, text))
+                wrap = None
+            elif wrap:
+                problem(page, start + 1, "`blood: in` has to stand before a sample")
+            elif lang == "":
+                problem(page, start + 1, "say what this block holds, `text` if nothing else fits")
+        i += 1
+    if wrap: problem(page, len(lines), "`blood: in` has no sample after it")
+    return parts
+
+
+def names_in(text, known):
+    """The packages whose names stand before a dot in Blood code."""
+    text = re.sub(r"//.*", "", text)
+    text = re.sub(r'"(?:[^"\\]|\\.)*"', lambda m: " ".join(re.findall(r"\$\{([^}]*)\}", m.group(0))), text)
+    return {n for n in re.findall(r"(?<![\w.])([a-z_]\w*)\.", text) if n in known}
+
+
+# What an app grants: `base` brings the terminal, whose packages have C code and read the environment.
+GRANTS = {"base": ", caps: [.Env], allow_ffi: true", "desktop": ", allow_ffi: true"}
+
+
+def sample_package(page, known):
+    """The package made from the samples of a page: its name and its files, or None without samples."""
+    parts = parts_of(page)
+    if not any(p[0] in ("code", "manifest") for p in parts): return None
+    at = page.relative_to(ROOT)
+    # README.md at the top is `front`, as docs/README.md is `readme`.
+    path = at.relative_to("docs") if at.parts[0] == "docs" else pathlib.Path("front")
+    name = "docs_" + re.sub(r"\W", "_", "_".join(path.with_suffix("").parts).lower())
+    package, out, manifests = name, [], []
+    code = "\n".join("\n".join(t) for k, _, _, t in parts if k == "code")
+    if own := re.search(r"^namespace (\w+)", code, re.M): package = own.group(1)
+    where, written, main = package, None, None
+    for kind, wrap, line, text in parts:
+        if kind == "new":
+            where = f"{package}.{wrap}"
+        elif kind == "manifest":
+            manifests.append((line, "\n".join(text)))
+        else:
+            first = re.search(r"^namespace (\S+)", "\n".join(text), re.M)
+            if not first and written != where: out.append(f"namespace {where}")
+            written = first.group(1) if first else where
+            if any(t.startswith("pub fn main(") for t in text): main = written
+            out.append(f"// {at}:{line}")
+            if wrap: out += [f"{wrap} {{", *(f"    {t}" if t else "" for t in text), "}"]
+            else: out += text
+        if kind != "new": out.append("")
+    used = names_in("\n".join(out), known) - {package}
+    for line, text in manifests:
+        if "Workspace {" in text:
+            # Whatever an app of the page needs has to be among the members.
+            given = [m.removeprefix("blood-native/") for m in re.findall(r'"(blood-native/[^"]+)"', text)]
+            todo = sorted(used)
+            seen = set(todo)
+            while todo:
+                at = known[todo.pop()]
+                if not any(re.fullmatch(m.replace("*", "[^/]+"), at) for m in given): problem(page, line, f"{at} is needed, and no member")
+                for d in re.findall(r'Dep \{ name: "([^"]+)"[^}]*\}', (ROOT / at / "package.blood").read_text()):
+                    if d in known and d not in seen:
+                        seen.add(d)
+                        todo.append(d)
+            pin = re.compile(r'toolchain: "([^"]+)"')
+            if (at_pin := pin.search(text)) and at_pin.group(1) != pin.search((ROOT / "workspace.blood").read_text()).group(1):
+                problem(page, line, "the toolchain is not the one in workspace.blood")
+            continue
+        deps = {}
+        for d in re.finditer(r'Dep \{ name: "([^"]+)"(.*)', text): deps[d.group(1)] = d.group(2)
+        for dep, rest in deps.items():
+            if ".Blood }" in rest: continue
+            if dep not in known: problem(page, line, f"the repository has no package `{dep}`")
+            elif (path := re.search(r'path: "([^"]+)"', rest)) and path.group(1) != known[dep]:
+                problem(page, line, f"`{dep}` is in {known[dep]}, not in {path.group(1)}")
+        if code:
+            for missing in sorted(used - deps.keys()): problem(page, line, f"the samples use `{missing}`, which this manifest lacks")
+    if not out: return None
+    deps = ", ".join(f'Dep {{ name: "{n}"{GRANTS.get(n, "")} }}' for n in sorted(used))
+    entry = f'    entry: "{main}.main"\n' if main else ""
+    note = f"// Written by scripts/docs.py from {at}. Change that page and run the script again.\n"
+    manifest = f'{note}/// The samples of {at}, for the compiler.\nPackage {{\n    name: "{package}"\n{entry}    deps: [{deps}]\n}}\n'
+    return name.removeprefix("docs_"), {"package.blood": manifest, "samples.blood": note + "\n".join(out).rstrip() + "\n"}
+
+
+def write_samples(pages, known, check):
+    wanted = {}
+    for page in pages:
+        made = sample_package(page, known)
+        if made: wanted |= {SAMPLES / made[0] / f: text for f, text in made[1].items()}
+    there = {p: p.read_text() for p in SAMPLES.glob("*/*.blood")} if SAMPLES.exists() else {}
+    if wanted == there: return len(wanted) // 2
+    if check:
+        for p in sorted(wanted.keys() | there.keys()):
+            if wanted.get(p) != there.get(p): problem(p, 1, "out of date: run scripts/docs.py")
+    else:
+        shutil.rmtree(SAMPLES, ignore_errors=True)
+        for p, text in wanted.items():
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+    return len(wanted) // 2
+
+
+# ---- the table of packages ----
+
+def write_packages(known, check):
+    """Fills the table of the repository map with the first sentence of each package."""
+    page = ROOT / "docs/dev/repository-map.md"
+    rows = ["| Package | What it is |", "|---|---|"]
+    for name, folder in sorted(known.items()):
+        if not folder.startswith("packages/"): continue
+        about = " ".join(re.findall(r"^/// ?(.*)$", (ROOT / folder / "package.blood").read_text(), re.M))
+        about = re.sub(rf"^`{re.escape(name)}`: ", "", about)
+        about = re.split(r"(?<=[^.])\.(?= [A-Z]|$)", about)[0]
+        rows.append(f"| `{folder}` | {about[:1].upper()}{about[1:]} |")
+    old = page.read_text()
+    new = re.sub(r"(<!-- packages -->\n).*?(<!-- end of packages -->)", lambda m: m[1] + "\n" + "\n".join(rows) + "\n\n" + m[2], old, flags=re.S)
+    if new == old: return
+    if check: problem(page, 1, "the table of packages is out of date: run scripts/docs.py")
+    else: page.write_text(new)
+
+
+# ---- links ----
+
+def prose_of(page):
+    """The lines of a page without code blocks and comments, numbered."""
+    fence, hidden = None, False
+    for n, line in enumerate(page.read_text().split("\n"), 1):
+        mark = re.match(r"\s*(`{3,}|~{3,})", line)
+        if fence:
+            if mark and line.strip().startswith(fence): fence = None
+        elif mark: fence = mark.group(1)
+        elif hidden: hidden = "-->" not in line
+        elif line.lstrip().startswith("<!--"): hidden = "-->" not in line
+        else: yield n, line
+
+
+def anchors_of(page):
+    """The anchors GitHub gives the headings of a page."""
+    seen, out = {}, set(re.findall(r'<a (?:id|name)="([^"]+)"', page.read_text()))
+    for _, line in prose_of(page):
+        if m := re.match(r"#{1,6} +(.+?)\s*#*$", line):
+            text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", m.group(1))
+            slug = re.sub(r"[^\w\- ]", "", text.lower()).replace(" ", "-")
+            n = seen.get(slug, 0)
+            seen[slug] = n + 1
+            out.add(f"{slug}-{n}" if n else slug)
+    return out
+
+
+def check_links(pages, files):
+    """Checks the links inside the repository and returns those that lead out of it."""
+    folders = {"/".join(f.split("/")[:n]) for f in files for n in range(1, f.count("/") + 1)}
+    tops = {f.split("/")[0] for f in files if "/" in f}
+    web, count = {}, 0
+    for page in pages:
+        for n, line in prose_of(page):
+            bare = re.sub(r"`[^`]*`", "``", line)
+            found = re.findall(r"\]\(\s*<?([^)\s>]+)", bare) + re.findall(r"^\[[^\]]+\]:\s*(\S+)", bare)
+            found += re.findall(r'(?:href|src)="([^"]+)"', bare) + re.findall(r"<(https?://[^>]+)>", bare)
+            for to in found:
+                count += 1
+                if to.startswith(REPO + "/issues") or to.startswith(REPO + "/pull"): continue
+                if to.startswith(("http://", "https://")):
+                    web.setdefault(to, (page, n))
+                    continue
+                if to.startswith("mailto:"): continue
+                path, _, anchor = to.partition("#")
+                target = (page.parent / path).resolve() if path else page
+                try: at = str(target.relative_to(ROOT))
+                except ValueError: at = ".."
+                if at != "." and at not in files and at not in folders:
+                    problem(page, n, f"there is no {to}")
+                elif anchor and target.suffix == ".md" and anchor not in anchors_of(target):
+                    problem(page, n, f"{path or 'this page'} has no heading for #{anchor}")
+            # A path in the text, such as `native/view.blood`, is a promise as well.
+            for code in re.findall(r"`([^`]+)`", line):
+                if re.fullmatch(r"[\w.-]+(/[\w.-]+)*/?", code) and "/" in code and code.split("/")[0] in tops:
+                    count += 1
+                    if code.rstrip("/") not in files and code.rstrip("/") not in folders: problem(page, n, f"there is no `{code}`")
+    return web, count
+
+
+def reach(url):
+    """Why a link to another site is dead, None if it is not, or `untold` if the site turns programs away."""
+    for method in ("HEAD", "GET"):
+        try:
+            ask = urllib.request.Request(url.partition("#")[0], method=method, headers={"User-Agent": "Mozilla/5.0 (link check)"})
+            with urllib.request.urlopen(ask, timeout=20): return None
+        except urllib.error.HTTPError as e:
+            why = "untold" if e.code in (403, 429) else f"answers {e.code}"
+        except Exception as e: why = str(e)
+    return why
+
+
+def make_app(page):
+    """Follows the page: writes its files beside a copy of the last commit and runs the commands on them."""
+    with tempfile.TemporaryDirectory() as folder:
+        there = pathlib.Path(folder)
+        subprocess.run(["git", "clone", "-q", "--shared", ROOT, there / "blood-native"], check=True)
+        for name, text in FILES[page].items():
+            (there / name).parent.mkdir(parents=True, exist_ok=True)
+            (there / name).write_text(text)
+        for command in ("pkg lock", "check app", "test app", "build my_app.main -o counter"):
+            print(f"blood {command}", flush=True)
+            if subprocess.run(["blood", *command.split()], cwd=there).returncode:
+                return problem(page, 1, f"the app made from this page fails at `blood {command}`")
+
+
+def main():
+    ask = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ask.add_argument("--check", action="store_true", help="change nothing, fail if docs/samples/ is out of date")
+    ask.add_argument("--web", action="store_true", help="also ask the web about links to other sites")
+    ask.add_argument("--app", action="store_true", help="make the app of docs/first-app.md from the last commit, and test and build it")
+    ask = ask.parse_args()
+    files = tracked()
+    known = packages(files)
+    pages = sorted(ROOT / f for f in files if f.endswith(".md"))
+    ours = [p for p in pages if p == ROOT / "README.md" or ROOT / "docs" in p.parents]
+    write_packages(known, ask.check)
+    made = write_samples(ours, known, ask.check)
+    web, links = check_links(pages, tracked())
+    asked = " not asked"
+    if ask.web:
+        untold = 0
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            for (url, (page, n)), why in zip(web.items(), pool.map(reach, web)):
+                if why == "untold":
+                    untold += 1
+                    print(f"cannot tell: {url} turns programs away")
+                elif why: problem(page, n, f"{url} {why}")
+        asked = f", {untold} of them not told" if untold else ""
+    if ask.app: make_app(ROOT / "docs/first-app.md")
+    print("\n".join(problems) or f"ok: samples of {made} pages, {links} links in {len(pages)} pages, {len(web)} other sites{asked}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

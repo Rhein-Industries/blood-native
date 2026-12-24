@@ -1,0 +1,648 @@
+// Ported from nsh crates/nsh-base/src/diff/{controller,mod}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What an app keeps of a diff view: the texts or the patch, what is expanded and selected, and where it
+/// is scrolled to. `diff_view` draws it.
+namespace base
+
+/// Two texts, or the files of a patch, and how they show. An app keeps one, gives it to `diff_view`, and
+/// hands every `DiffStep` that comes back to `on`:
+///
+///     diff: base.DiffState = base.DiffState.new(old, new, language: "rust")
+///     …
+///     base.diff_view(mut v, "diff", s.diff) { x => Msg.Diff(x.clone()) }
+///     …
+///     .Diff(step) => for e in s.diff.on(step) { if e is .Line(line) { s.open(line.number) } }
+pub struct DiffState {
+    priv viewer: diffview.Viewer
+    /// The rows that are drawn, and the code of each of their columns.
+    priv rows: diffview.Span = diffview.Span {}
+    priv cells: Vec<Option<diffview.Cell>> = []
+    priv cards: Vec<diffview.Card> = []
+    /// How large what the app draws under lines was, by its id.
+    priv sizes: Map<str, layout.Size> = Map.new()
+    /// Where the view is to scroll to, and how often it was told to.
+    priv goal: f64 = 0.0
+    priv smooth: bool = false
+    priv goals: u64 = 0
+    /// When a wheel last scrolled it.
+    priv wheeled: f64 = -1000.0
+    /// How often code was scrolled sideways, for the columns to follow. The one that a finger moves leads.
+    priv sideways: u64 = 0
+    priv leader: Option<DiffLeader> = .None
+    /// The side that keys and selecting everything go by, and the end of the selected lines that moves.
+    priv side: diffview.Side = .New
+    priv head: Option<u64> = .None
+    /// What is under the pointer.
+    priv over: Option<diffview.Hit> = .None
+    /// Where the pointer is while it is held on numbers or code, from the top of the view.
+    priv held: Option<layout.Point> = .None
+    /// How far into the thumb of the sideways bar the pointer took it.
+    priv thumb: Option<f64> = .None
+    /// Colors are still being read, and something waits for time to pass.
+    priv reading: bool = false
+    priv waiting: bool = false
+    priv ticked: f64 = 0.0
+}
+
+@derive(Copy) priv struct DiffLeader { column: diffview.Column, at: f64 }
+
+/// Something `diff_view` noticed. Apps hand it to `DiffState.on` and need not look inside.
+pub enum DiffStep {
+    /// The room there is, and the font.
+    Laid { size: layout.Size, column: f64, wide: f64, line: f64 }
+    /// What the app draws under a line is this large.
+    Note { id: str, size: layout.Size }
+    Scroll { y: f64, now: f64 }
+    /// A wheel over a view whose code goes sideways, too: the way to go, in points.
+    Wheel { by: layout.Point, now: f64 }
+    /// The code of a column was scrolled sideways by a finger.
+    Sideways { column: diffview.Column, x: f64, now: f64 }
+    /// The bar under the code: the pointer took its thumb, moved it, or let it go.
+    Bar { x: f64, width: f64, phase: native.Phase }
+    Down { at: layout.Point, clicks: u64, shift: bool }
+    Drag(layout.Point)
+    Up { cancelled: bool }
+    Hover(Option<layout.Point>)
+    /// The number of a row was pressed by a finger or a screen reader.
+    Number { row: u64, column: diffview.Column }
+    Gap { gap: u64, way: diffview.Expand }
+    File(u64)
+    Comment(diffview.LineRange)
+    Revert(u64)
+    Accept(u64)
+    /// On the marks beside the view, `0` at their top and `1` at their end.
+    Ruler(f64)
+    Menu { at: layout.Point, window: layout.Point }
+    Key { way: DiffWay, extend: bool }
+    /// Enter on the selected lines.
+    Enter { comment: bool }
+    Tick(f64)
+}
+
+/// Where a key goes.
+@derive(Copy, Eq, Show) pub enum DiffWay {
+    Up, Down, PageUp, PageDown, Start, End, Left, Right
+    /// To the old text's side, and to the new one's.
+    Old, New
+    NextChange, PreviousChange
+    /// Selects all code of the side, or nothing.
+    All, Nothing
+}
+
+/// What a person did to a diff.
+@derive(Eq) pub enum DiffEvent {
+    /// The number of this line was pressed, or its code with `select_on_press`.
+    Line(diffview.LineInfo)
+    /// Other lines are selected now, or none.
+    Selected(Option<diffview.LineRange>)
+    /// A comment on these lines is wanted.
+    Comment(diffview.FileRange)
+    /// A change was reverted or kept: these are the texts now.
+    Changed(diffview.TextChange)
+    /// Hidden lines between two changes show now.
+    Opened(u64)
+    File { index: u64, path: str, collapsed: bool }
+    /// It scrolled, or shows other lines: see `visible` and `scroll_offset`.
+    Scrolled
+    /// A menu is wanted at a point of the window, for a line if it is on one.
+    Menu { line: Option<diffview.LineInfo>, at: layout.Point }
+}
+
+/// Lines beyond the edge that the pointer drags over: points for each second and point of distance.
+priv const DIFF_PULL: f64 = 12.0
+/// How long the other side does not lead after a person scrolled one sideways, in milliseconds.
+priv const DIFF_LEAD: f64 = 200.0
+/// How long after a wheel a place that it did not go to is an old one, in milliseconds.
+priv const DIFF_ECHO: f64 = 100.0
+/// How long after a wheel moved the rows the next one may move what is around the view, in milliseconds.
+priv const DIFF_REST: f64 = 300.0
+
+/// The changes from `old` to `new`.
+pub fn DiffState.new(old: str, new: str, move options: diffview.ViewerOptions = diffview.ViewerOptions {}) -> DiffState {
+    let s = DiffState { viewer: diffview.viewer(move options, 7.8, 20.0) }
+    s.set_texts(old, new)
+    move s
+}
+
+/// The files of a unified diff, such as `git diff` prints.
+pub fn DiffState.of_patch(patch: str, move options: diffview.ViewerOptions = diffview.ViewerOptions {}) -> DiffState fails { diffview.PatchError } {
+    let files = diffview.parse_patch(patch)?
+    let s = DiffState { viewer: diffview.viewer(move options, 7.8, 20.0) }
+    s.set_files(move files)
+    move s
+}
+
+// ---- reading ----
+
+/// The model under it, to read whatever this has no function for: `files`, `rows`, `text_line`.
+pub fn DiffState.viewer(s: DiffState) -> view diffview.Viewer { s.viewer }
+pub fn DiffState.options(s: DiffState) -> diffview.ViewerOptions { s.viewer.options.clone() }
+pub fn DiffState.stats(s: DiffState) -> diffview.Stats { s.viewer.diff.stats() }
+/// How many changes there are.
+pub fn DiffState.changes(s: DiffState) -> u64 { s.viewer.diff.hunks.len() }
+/// The changes, in the order they show.
+pub fn DiffState.hunks(s: DiffState) -> Vec<diffview.HunkInfo> {
+    let out: Vec<diffview.HunkInfo> = []
+    for i in 0..s.changes() { if s.viewer.hunk(i) is .Some(h) { out.push(h) } }
+    move out
+}
+/// The change that was gone to last while the view is there, else the first in view.
+pub fn DiffState.current_change(s: DiffState) -> Option<u64> { s.viewer.current_hunk() }
+/// The files of a patch, none for two texts.
+pub fn DiffState.files(s: DiffState) -> Vec<diffview.FileInfo> { s.viewer.files.list() }
+pub fn DiffState.selected_lines(s: DiffState) -> Option<diffview.LineRange> { s.viewer.selection }
+
+/// What a copy takes: the code selected as text, else the selected lines. Without numbers and marks.
+pub fn DiffState.selected_text(s: DiffState) -> str {
+    let code = s.viewer.selected_code()
+    if code.is_empty() { s.viewer.selected_text() } else { move code }
+}
+
+pub fn DiffState.scroll_offset(s: DiffState) -> f64 { s.viewer.scroll_y }
+/// The lines of a side that are in view. In a patch they count in their files, from 0.
+pub fn DiffState.visible(s: DiffState, side: diffview.Side) -> Vec<diffview.ShownLines> { s.viewer.lines_shown(s.viewer.rows_shown(), side) }
+
+// ---- changing ----
+
+/// Shows other texts. What was selected and expanded is gone then; the same ones change nothing.
+pub fn DiffState.set_texts(mut s: DiffState, old: str, new: str) {
+    if s.viewer.set_texts(old, new) || s.cells.is_empty() { s.renew() }
+}
+
+/// Shows another patch, as `diffview.parse_patch` reads one.
+pub fn DiffState.set_files(mut s: DiffState, move files: Vec<diffview.FilePatch>) {
+    if s.viewer.set_patch(move files) || s.cells.is_empty() { s.renew() }
+}
+
+priv fn DiffState.renew(mut s: DiffState) {
+    s.head = .None
+    s.held = .None
+    s.over = .None
+    s.settle()
+}
+
+pub fn DiffState.set_options(mut s: DiffState, move options: diffview.ViewerOptions) {
+    s.viewer.set_options(move options)
+    s.settle()
+}
+
+/// Side by side or in one column. The options have the rest.
+pub fn DiffState.set_layout(mut s: DiffState, layout: diffview.Layout) {
+    let o = s.options()
+    o.layout = layout
+    s.set_options(move o)
+}
+
+/// What the app draws under lines, such as comments: `diff_view_with` asks for each by its id.
+pub fn DiffState.set_annotations(mut s: DiffState, move list: Vec<diffview.Annotation>) {
+    s.viewer.set_annotations(move list)
+    s.settle()
+}
+
+/// The app's own marks on the texts: colors, underlines, tinted lines.
+pub fn DiffState.set_decorations(mut s: DiffState, move list: Vec<diffview.Decoration>) {
+    s.viewer.set_decorations(move list)
+    s.settle()
+}
+
+pub fn DiffState.select_lines(mut s: DiffState, range: Option<diffview.LineRange>) {
+    s.viewer.select_lines(range)
+    s.head = .None
+    if s.viewer.selection is .Some(r) { s.side = r.side }
+}
+
+/// Puts the old lines of a change back in the new text. Returns the texts, for the app to keep, or
+/// `.None` for a patch, which has only parts of its files.
+pub fn DiffState.revert(mut s: DiffState, change: u64) -> Option<diffview.TextChange> {
+    let done = s.viewer.revert(change)
+    if done.is_some() { s.renew() }
+    done
+}
+
+/// Makes the new lines of a change the old text's, so that it is one no more. Returns as `revert` does.
+pub fn DiffState.accept(mut s: DiffState, change: u64) -> Option<diffview.TextChange> {
+    let done = s.viewer.accept(change)
+    if done.is_some() { s.renew() }
+    done
+}
+
+/// Shows hidden lines: `gap` 0 is before the first change, 1 behind it, and so on.
+pub fn DiffState.expand(mut s: DiffState, gap: u64, way: diffview.Expand = .All, lines: u64 = 20) {
+    s.viewer.expand(gap, way, lines)
+    s.settle()
+}
+pub fn DiffState.expand_all(mut s: DiffState) {
+    s.viewer.expand_all()
+    s.settle()
+}
+/// Hides again what was expanded.
+pub fn DiffState.collapse_all(mut s: DiffState) {
+    s.viewer.collapse_all()
+    s.settle()
+}
+/// Hides the lines of a patch's file under its header, or shows them. Returns whether that changed it.
+pub fn DiffState.collapse_file(mut s: DiffState, path: str, collapsed: bool) -> bool {
+    let changed = s.viewer.collapse_file(path, collapsed)
+    s.settle()
+    changed
+}
+
+/// Scrolls to a change, counted from 0. Returns whether there is one.
+pub fn DiffState.go_to_change(mut s: DiffState, change: u64) -> bool {
+    let there = s.viewer.go_to_hunk(change)
+    s.settle()
+    there
+}
+/// Scrolls to the next change, after the last one to the first. Returns it.
+pub fn DiffState.next_change(mut s: DiffState) -> Option<u64> {
+    let change = s.viewer.next_hunk()
+    s.settle()
+    change
+}
+pub fn DiffState.previous_change(mut s: DiffState) -> Option<u64> {
+    let change = s.viewer.previous_hunk()
+    s.settle()
+    change
+}
+pub fn DiffState.scroll_to_file(mut s: DiffState, path: str) -> bool {
+    let there = s.viewer.scroll_to_file(path)
+    s.settle()
+    there
+}
+/// Scrolls a line into view, counted from 0, in a patch in the file at `path`. What hides it opens.
+/// Returns whether there is such a line.
+pub fn DiffState.reveal_line(mut s: DiffState, side: diffview.Side, line: u64, path: str = "", align: diffview.ScrollAlign = .Nearest, animated: bool = true) -> bool {
+    let there = s.viewer.reveal_line(side, line, path, align, animated)
+    s.settle()
+    there
+}
+pub fn DiffState.scroll_to(mut s: DiffState, y: f64) {
+    s.viewer.scroll_to(y)
+    s.settle()
+}
+
+/// Notes the scrolls to make and prepares what is drawn. After everything that moves or changes rows.
+priv fn DiffState.settle(mut s: DiffState) {
+    for scroll in s.viewer.take_scrolls() {
+        match scroll {
+            // The rows moved under the view, which goes along at once.
+            .By(_) => { s.goal = s.viewer.scroll_y; s.smooth = false }
+            .To { y, animated } => { s.goal = y; s.smooth = animated }
+        }
+        s.goals += 1
+        s.waiting = true
+    }
+    s.paint()
+}
+
+priv fn DiffState.paint(mut s: DiffState) {
+    s.reading = !s.viewer.read_colors()
+    s.rows = s.viewer.rows_to_draw()
+    let cells: Vec<Option<diffview.Cell>> = []
+    let columns = s.viewer.columns()
+    for row in s.rows.start..s.rows.end { for column in columns { cells.push(s.viewer.cell(row, column)) } }
+    s.cells = move cells
+    s.cards = s.viewer.annotations_to_draw(s.rows)
+}
+
+/// Where `cells` has a row that is drawn, `column` columns from the left.
+fn DiffState.cell_at(s: DiffState, row: u64, column: u64) -> u64 {
+    (row - s.rows.start) * (if s.viewer.options.layout == .Split { 2 } else { 1 }) + column
+}
+
+/// Whether the pointer at `at` is over something else than before.
+fn DiffState.is_news(s: DiffState, at: layout.Point) -> bool { s.viewer.hit(at) != s.over }
+
+/// The change under the pointer, else that of the selected lines: its buttons show.
+fn DiffState.change_at_hand(s: DiffState) -> Option<u64> {
+    if s.over is .Some(hit) && hit.row < s.viewer.rows.len() && s.viewer.rows[hit.row] is .Line(l) && l.hunk.is_some() { return l.hunk }
+    let .Some(r) = s.viewer.selection else { return .None }
+    let head = s.head ?? r.lines.start
+    for row in s.rows.start..s.rows.end { if s.line_of(row, .Some(r.side)) is .Some(at) && at.1 == head && s.viewer.rows[row] is .Line(l) { return l.hunk } }
+    .None
+}
+
+/// Where the selected line that keys move is, if it is drawn: the code of its side.
+fn DiffState.head_rect(s: DiffState) -> Option<layout.Rect> {
+    let .Some(r) = s.viewer.selection else { return .None }
+    let head = s.head ?? r.lines.start
+    for row in s.rows.start..s.rows.end {
+        if s.line_of(row, .Some(r.side)) is .Some(at) && at.1 == head {
+            let line = s.viewer.row_rect(row)
+            let area = s.viewer.code_area(if s.viewer.options.layout == .Unified { .Both } else if r.side == .Old { .Old } else { .New })
+            return .Some(layout.Rect { x: area.x, y: line.y, w: area.w, h: line.h })
+        }
+    }
+    .None
+}
+
+/// How far the pointer that is held on code or numbers stands outside of what shows of them.
+fn DiffState.pull(s: DiffState) -> layout.Point {
+    let .Some(at) = s.held else { return layout.Point {} }
+    let y = if at.y < 0.0 { at.y } else { (at.y - s.viewer.size.h).max(0.0) }
+    let x = 0.0
+    if s.viewer.code_selection is .Some(r) {
+        let area = s.viewer.code_area(r.column)
+        x = if at.x < area.x { at.x - area.x } else { (at.x - area.x - area.w).max(0.0) }
+    }
+    layout.Point { x, y }
+}
+
+// ---- what a person does ----
+
+/// Carries out what `diff_view` noticed and returns what an app may want to know, in order.
+pub fn DiffState.on(mut s: DiffState, step: DiffStep) -> Vec<DiffEvent> {
+    let was = s.viewer.selection
+    let shown = s.viewer.rows_shown()
+    let y = s.viewer.scroll_y
+    let events: Vec<DiffEvent> = []
+    let more = s.step(step)
+    if s.viewer.selection != was { events.push(.Selected(s.viewer.selection)) }
+    events.append_move(move more)
+    if s.viewer.scroll_y != y || s.viewer.rows_shown() != shown { events.push(.Scrolled) }
+    move events
+}
+
+priv fn DiffState.step(mut s: DiffState, step: DiffStep) -> Vec<DiffEvent> {
+    match step {
+        .Laid { size, column, wide, line } => {
+            s.viewer.set_font(column, line, wide)
+            s.viewer.set_size(size)
+            s.settle()
+        }
+        .Note { id, size } => {
+            s.sizes.insert(id.clone(), size)
+            if s.viewer.annotation_height(id, size.h) { s.viewer.place_annotations() }
+            s.settle()
+        }
+        .Scroll { y, now } => {
+            // While a wheel turns, the platform still tells of places that it has left.
+            if now - s.wheeled < DIFF_ECHO && y != s.goal { return [] }
+            s.viewer.scrolled_to(y)
+            s.waiting = s.viewer.tick(now.max(0.0).to_u64())
+            s.ticked = now
+            if s.viewer.rows_to_draw() != s.rows { s.settle() }
+        }
+        .Wheel { by, now } => {
+            // A hand on a touchpad never goes quite straight.
+            let to = by
+            if by.x.abs() < by.y.abs() / 2.0 { to.x = 0.0 } else if by.y.abs() < by.x.abs() / 2.0 { to.y = 0.0 }
+            let x = s.viewer.scroll_x
+            let y = s.viewer.scroll_y
+            let _ = s.viewer.scroll_by(to.x, to.y)
+            if s.viewer.scroll_x != x { s.leader = .None; s.sideways += 1 }
+            if s.viewer.scroll_y != y {
+                s.goal = s.viewer.scroll_y
+                s.smooth = false
+                s.goals += 1
+                s.wheeled = now
+                s.settle()
+            }
+        }
+        .Sideways { column, x, now } => {
+            // The other side only follows, a little late.
+            if s.leader is .Some(l) && l.column != column && now - l.at < DIFF_LEAD { return [] }
+            if x == s.viewer.scroll_x { return [] }
+            s.leader = .Some(DiffLeader { column, at: now })
+            s.viewer.scroll_sideways(x)
+            s.sideways += 1
+        }
+        .Bar { x, width, phase } => s.drag_bar(x, width, phase)
+        .Down { at, clicks, shift } => return s.down(at, clicks, shift)
+        .Drag(at) => {
+            if s.held.is_some() { s.drag(layout.Point { x: at.x, y: at.y - s.viewer.scroll_y }) }
+        }
+        .Up { cancelled } => {
+            s.held = .None
+            if s.viewer.release(cancelled) is .Some(line) { return [.Line(line)] }
+        }
+        .Hover(at) => {
+            let _ = s.viewer.set_hover(at)
+            s.over = if at is .Some(p) { s.viewer.hit(p) } else { .None }
+        }
+        .Number { row, column } => {
+            let side: diffview.Side = column.side() ?? (if s.viewer.rows[row] is .Line(l) && l.new.is_none() { .Old } else { .New })
+            if s.viewer.press_row(row, side) is .Some(line) {
+                s.side = side
+                s.head = .Some(line.line)
+                return [.Line(line)]
+            }
+        }
+        .Gap { gap, way } => {
+            s.expand(gap, way)
+            return [.Opened(gap)]
+        }
+        .File(index) => {
+            let .Some(f) = s.viewer.files.file(index) else { return [] }
+            let _ = s.collapse_file(f.path, !f.collapsed)
+            return [.File { index, path: f.path.clone(), collapsed: !f.collapsed }]
+        }
+        .Comment(range) => { if s.viewer.in_file(range) is .Some(lines) { return [.Comment(lines)] } }
+        .Revert(change) => { if s.revert(change) is .Some(texts) { return [.Changed(texts)] } }
+        .Accept(change) => { if s.accept(change) is .Some(texts) { return [.Changed(texts)] } }
+        .Ruler(part) => s.scroll_to(part * s.viewer.content_height() - s.viewer.size.h / 2.0)
+        .Menu { at, window } => {
+            let line: Option<diffview.LineInfo> = .None
+            if s.viewer.hit(at) is .Some(hit) && hit.line is .Some(l) { line = s.viewer.line_info(hit.side, l) }
+            return [.Menu { line, at: window }]
+        }
+        .Key { way, extend } => s.go(way, extend)
+        .Enter { comment } => {
+            let .Some(range) = s.viewer.selection else { return [] }
+            if comment { return if s.viewer.in_file(range) is .Some(lines) { [.Comment(lines)] } else { [] } }
+            if s.viewer.line_info(range.side, s.head ?? range.lines.start) is .Some(line) { return [.Line(line)] }
+        }
+        .Tick(now) => s.tick(now)
+    }
+    []
+}
+
+priv fn DiffState.down(mut s: DiffState, at: layout.Point, clicks: u64, shift: bool) -> Vec<DiffEvent> {
+    if s.viewer.hit(at) is .Some(hit) { s.side = hit.side }
+    let done = s.viewer.press(at, diffview.Press { shift, clicks })
+    match done {
+        .Nothing => []
+        .Line(line) => { s.head = .Some(line.line); [.Line(line)] }
+        .Numbers => {
+            // Either lines or code are selected, so that a copy is never of the other.
+            s.viewer.clear_code_selection()
+            s.head = if s.viewer.selection is .Some(r) && !shift { .Some(r.lines.start) } else { .None }
+            s.held = .Some(layout.Point { x: at.x, y: at.y - s.viewer.scroll_y })
+            []
+        }
+        .Code => {
+            s.viewer.select_lines(.None)
+            s.head = .None
+            s.held = .Some(layout.Point { x: at.x, y: at.y - s.viewer.scroll_y })
+            []
+        }
+        .Gap(gap) => { s.settle(); [.Opened(gap)] }
+        .File { index, collapsed } => {
+            s.settle()
+            let path = if s.viewer.files.file(index) is .Some(f) { f.path.clone() } else { "" }
+            [.File { index, path, collapsed }]
+        }
+    }
+}
+
+/// The pointer is at `at` of the view, still held.
+priv fn DiffState.drag(mut s: DiffState, at: layout.Point) {
+    s.held = .Some(at)
+    let _ = s.viewer.drag(layout.Point { x: at.x, y: at.y + s.viewer.scroll_y })
+}
+
+priv fn DiffState.drag_bar(mut s: DiffState, x: f64, width: f64, phase: native.Phase) {
+    let bar = DiffBar.of(s.viewer, width)
+    match phase {
+        .Down => {
+            // Beside the thumb its middle comes under the pointer.
+            let inside = x - bar.at
+            s.thumb = .Some(if inside >= 0.0 && inside < bar.thumb { inside } else { bar.thumb / 2.0 })
+        }
+        .Move => {}
+        _ => { s.thumb = .None; return }
+    }
+    let .Some(grip) = s.thumb else { return }
+    if bar.width <= bar.thumb { return }
+    s.viewer.scroll_sideways((x - grip) / (bar.width - bar.thumb) * s.viewer.scroll_x_end())
+    s.leader = .None
+    s.sideways += 1
+}
+
+priv fn DiffState.go(mut s: DiffState, way: DiffWay, extend: bool) {
+    let page = (s.viewer.size.h - s.viewer.line_height).max(s.viewer.line_height)
+    match way {
+        .Up => s.step_line(false, extend)
+        .Down => s.step_line(true, extend)
+        .PageUp => s.scroll_to(s.viewer.scroll_y - page)
+        .PageDown => s.scroll_to(s.viewer.scroll_y + page)
+        .Start => s.scroll_to(0.0)
+        .End => s.scroll_to(s.viewer.content_height())
+        .Left | .Right => {
+            let by = s.viewer.column_width * 8.0
+            s.viewer.scroll_sideways(s.viewer.scroll_x + if way == .Left { -by } else { by })
+            s.leader = .None
+            s.sideways += 1
+        }
+        .Old | .New => s.change_side(if way == .Old { .Old } else { .New })
+        .NextChange => { let _ = s.next_change() }
+        .PreviousChange => { let _ = s.previous_change() }
+        .All => {
+            s.viewer.select_lines(.None)
+            s.head = .None
+            s.viewer.select_all_code(if s.viewer.options.layout == .Unified { .Both } else if s.side == .Old { .Old } else { .New })
+        }
+        .Nothing => {
+            s.viewer.select_lines(.None)
+            s.viewer.clear_code_selection()
+            s.head = .None
+        }
+    }
+}
+
+/// The line that keys select in a row: of the side they go by, or in one column the one that shows.
+priv fn DiffState.line_of(s: DiffState, row: u64, only: Option<diffview.Side>) -> Option<(diffview.Side, u64)> {
+    let .Line(line) = s.viewer.rows[row] else { return .None }
+    let side: diffview.Side = if only is .Some(x) { x } else if line.new.is_some() { .New } else { .Old }
+    let .Some(at) = line.of(side) else { return .None }
+    .Some((side, at))
+}
+
+/// Selects the line above or below, or with `extend` that one too. The first time a line in view.
+priv fn DiffState.step_line(mut s: DiffState, down: bool, extend: bool) {
+    let count = s.viewer.rows.len()
+    if count == 0 { return }
+    let split = s.viewer.options.layout == .Split
+    let only: Option<diffview.Side> = if split || extend { .Some(s.side) } else { .None }
+    let was = s.viewer.selection
+    let row: Option<u64> = .None
+    if was is .Some(r) {
+        s.side = r.side
+        only = if split || extend { .Some(r.side) } else { .None }
+        let head = s.head ?? (if down { r.lines.end - 1 } else { r.lines.start })
+        s.head = .Some(head)
+        for i in 0..count { if s.line_of(i, .Some(r.side)) is .Some(at) && at.1 == head { row = .Some(i); break } }
+    }
+    let next: Option<u64> = .None
+    if row is .Some(from) {
+        let i = from
+        while if down { i + 1 < count } else { i > 0 } {
+            i = if down { i + 1 } else { i - 1 }
+            if s.line_of(i, only).is_some() { next = .Some(i); break }
+        }
+    } else {
+        let shown = s.viewer.rows_shown()
+        for k in 0..shown.len() {
+            let i = if down { shown.start + k } else { shown.end - 1 - k }
+            let r = s.viewer.row_rect(i)
+            let whole = r.y >= s.viewer.scroll_y && r.y + r.h <= s.viewer.scroll_y + s.viewer.size.h
+            if whole && s.line_of(i, only).is_some() { next = .Some(i); break }
+        }
+    }
+    let .Some(to) = next else { return }
+    let .Some(at) = s.line_of(to, only) else { return }
+    s.take_line(at.0, at.1, if extend && was.is_some() { was } else { .None })
+    s.bring(to)
+}
+
+/// Selects a line, or `from` as far as that line. The head of `from` is the end that moves.
+priv fn DiffState.take_line(mut s: DiffState, side: diffview.Side, line: u64, from: Option<diffview.LineRange>) {
+    let fixed = line
+    if from is .Some(r) && s.head is .Some(head) { fixed = if head == r.lines.start { r.lines.end - 1 } else { r.lines.start } }
+    s.viewer.clear_code_selection()
+    s.viewer.select_lines(.Some(diffview.LineRange { side, lines: diffview.Span { start: std.num.min(line, fixed), end: std.num.max(line, fixed) + 1 } }))
+    s.side = side
+    s.head = .Some(line)
+}
+
+/// Selects the line of the other side in the same row, or the nearest one above it.
+priv fn DiffState.change_side(mut s: DiffState, side: diffview.Side) {
+    if s.viewer.options.layout == .Unified { return }
+    let from = s.side
+    s.side = side
+    let .Some(r) = s.viewer.selection else { return }
+    if r.side == side { return }
+    let head = s.head ?? r.lines.start
+    let near: Option<(u64, u64)> = .None
+    for i in 0..s.viewer.rows.len() {
+        if s.line_of(i, .Some(side)) is .Some(at) { near = .Some((i, at.1)) }
+        if s.line_of(i, .Some(from)) is .Some(at) && at.1 == head && near.is_some() { break }
+    }
+    let .Some(to) = near else { return }
+    s.take_line(side, to.1, .None)
+    s.bring(to.0)
+}
+
+/// Scrolls as little as it takes for a row to show.
+priv fn DiffState.bring(mut s: DiffState, row: u64) {
+    let r = s.viewer.row_rect(row)
+    if r.y < s.viewer.scroll_y {
+        s.scroll_to(r.y)
+    } else if r.y + r.h > s.viewer.scroll_y + s.viewer.size.h { s.scroll_to(r.y + r.h - s.viewer.size.h) }
+}
+
+priv fn DiffState.tick(mut s: DiffState, now: f64) {
+    let since = (now - s.ticked).max(0.0).min(50.0)
+    s.ticked = now
+    s.waiting = s.viewer.tick(now.max(0.0).to_u64())
+    let pull = s.pull()
+    if pull != (layout.Point {}) && s.held is .Some(at) {
+        let by = DIFF_PULL * since / 1000.0
+        let y = (s.viewer.scroll_y + pull.y * by).max(0.0).min(s.viewer.scroll_end())
+        if y != s.viewer.scroll_y { s.scroll_to(y) }
+        let x = s.viewer.scroll_x
+        s.viewer.scroll_sideways(x + pull.x * by)
+        if s.viewer.scroll_x != x { s.sideways += 1 }
+        s.drag(at)
+    }
+    if s.reading || s.viewer.rows_to_draw() != s.rows { s.settle() }
+}
+
+/// The bar under code that is wider than its side.
+@derive(Copy) priv struct DiffBar { width: f64, thumb: f64, at: f64 }
+
+fn DiffBar.of(v: diffview.Viewer, width: f64) -> DiffBar {
+    let end = v.scroll_x_end()
+    let whole = v.code_content_width().max(1.0)
+    let thumb = (width * (whole - end) / whole).max(24.0).min(width)
+    DiffBar { width, thumb, at: if end > 0.0 { (width - thumb) * v.scroll_x / end } else { 0.0 } }
+}

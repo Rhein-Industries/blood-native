@@ -79,12 +79,19 @@ priv fn grid_size(items: Vec<Item>, mut v: Solver, at: u64, p: GridPass) needs {
     if done { return }
 
     grid_spread(mut v, p)
-    let span: i64 = 0
-    while grid_next_span(v, p, span) is .Some(next) {
-        span = next
-        if span == 1 { grid_fit_single(items, mut v, p) } else { grid_fit(items, mut v, p, .Some(span)) }
+    // The items in one track, those in two, and so on; last those that share the room there is.
+    let first = v.grid_order.len()
+    grid_sort(mut v, p)
+    let last = v.grid_order.len()
+    let from = first
+    while from < last {
+        let span = v.grid_order[from] >> 32
+        let to = from + 1
+        while to < last && v.grid_order[to] >> 32 == span { to += 1 }
+        if span == 1 { grid_fit_single(items, mut v, p, from, to) } else { grid_fit(items, mut v, p, from, to, span == SHARING) }
+        from = to
     }
-    grid_fit(items, mut v, p, .None)
+    v.grid_order.truncate(first)
     for k in p.from..p.to {
         if !v.grid_tracks[k].limit.is_finite() { v.grid_tracks[k].limit = v.grid_tracks[k].size }
     }
@@ -140,24 +147,31 @@ priv fn grid_spread(mut v: Solver, p: GridPass) {
     for k in 1..n / 2 { v.grid_tracks[p.from_across + 2 * k].spread = more }
 }
 
-/// The least number of tracks, but more than `past`, that an item is in, if none of them takes a
-/// share of the room.
-priv fn grid_next_span(v: Solver, p: GridPass, past: i64) -> Option<i64> {
-    let next: Option<i64> = .None
+/// Puts the items on top of `Solver.grid_order`, as numbers: how many tracks each is in, or `SHARING`
+/// if one of those takes a share of the room, then which item it is.
+priv fn grid_sort(mut v: Solver, p: GridPass) {
+    v.grid_keys.clear()
     for i in p.first..p.last {
         let g = v.grid_items[i]
-        let n = grid_len(g, p.x)
-        if !grid_shares(g, p.x) && n > past { next = .Some(lower(next ?? n, n)) }
+        v.grid_keys.push(((if grid_shares(g, p.x) { SHARING } else { grid_len(g, p.x).to_u64() }) << 32) | (i - p.first))
     }
-    next
+    v.grid_keys.sort_unstable()
+    for i in 0..v.grid_keys.len() { v.grid_order.push(v.grid_keys[i]) }
 }
 
-/// Makes each track large enough for the items that are in no other one.
-priv fn grid_fit_single(items: Vec<Item>, mut v: Solver, p: GridPass) needs { Measure } {
+/// More tracks than an item can be in.
+priv const SHARING: u64 = 0xFFFF_FFFF
+
+/// The item at place `k` of `Solver.grid_order`.
+priv fn grid_nth(v: Solver, p: GridPass, k: u64) -> u64 { p.first + (v.grid_order[k] & 0xFFFF_FFFF) }
+
+/// Makes each track large enough for the items that are in no other one, which are those at
+/// `first..last` of `Solver.grid_order`.
+priv fn grid_fit_single(items: Vec<Item>, mut v: Solver, p: GridPass, first: u64, last: u64) needs { Measure } {
     let of = known_main(p.x, p.inner)
-    for i in p.first..p.last {
+    for n in first..last {
+        let i = grid_nth(v, p, n)
         let g = v.grid_items[i]
-        if grid_shares(g, p.x) || grid_len(g, p.x) != 1 { continue }
         let (k, _) = grid_range(g, p.x)
         let t = v.grid_tracks[k]
         let size: f64 = match t.least {
@@ -222,13 +236,6 @@ priv fn grid_most(v: Solver, from: u64, to: u64, of: Option<f64>) -> Option<f64>
     sum
 }
 
-/// Whether item `g` is looked at together with those in `span` tracks; none is for all of those
-/// with a track that takes a share of the room.
-priv fn is_in(g: GridItem, x: bool, span: Option<i64>) -> bool {
-    if span is .Some(n) { return !grid_shares(g, x) && grid_len(g, x) == n }
-    grid_shares(g, x)
-}
-
 /// Whether one of the tracks of `g` is one of `who`.
 priv fn has_one(v: Solver, g: GridItem, x: bool, who: Who, of: Option<f64>) -> bool {
     let (from, to) = grid_range(g, x)
@@ -236,28 +243,26 @@ priv fn has_one(v: Solver, g: GridItem, x: bool, who: Who, of: Option<f64>) -> b
     false
 }
 
-/// Makes the tracks large enough for the items that are in several, or that share the room there
-/// is: those of one `span` at a time, so that none of them counts more than another.
-priv fn grid_fit(items: Vec<Item>, mut v: Solver, p: GridPass, span: Option<i64>) needs { Measure } {
+/// Makes the tracks large enough for the items at `first..last` of `Solver.grid_order`, which are in
+/// as many tracks each or `share` the room there is. They are looked at together, so that none of
+/// them counts more than another.
+priv fn grid_fit(items: Vec<Item>, mut v: Solver, p: GridPass, first: u64, last: u64, share: bool) needs { Measure } {
     let of = known_main(p.x, p.inner)
-    let share = span.is_none()
-    let any = false
-    for i in p.first..p.last {
+    for n in first..last {
+        let i = grid_nth(v, p, n)
         let g = v.grid_items[i]
-        if !is_in(g, p.x, span) { continue }
-        any = true
         if !grid_grows(g, p.x) { continue }
         let (from, to) = grid_range(g, p.x)
         let space = grid_minimum(items, mut v, i, p, grid_most(v, from, to, of), share)
         let cut = scrolls(over_main(items[g.at].style, p.x))
         grid_widen(mut v, g, p, space, Growth { who: .Least, upto: if cut { .Capped } else { .Limit }, share })
     }
-    if !any { return }
     grid_widened(mut v, p)
 
-    for i in p.first..p.last {
+    for n in first..last {
+        let i = grid_nth(v, p, n)
         let g = v.grid_items[i]
-        if !is_in(g, p.x, span) || !has_one(v, g, p.x, .LeastContent, of) { continue }
+        if !has_one(v, g, p.x, .LeastContent, of) { continue }
         let space = grid_need(items, mut v, i, p, .Narrow)
         let cut = scrolls(over_main(items[g.at].style, p.x))
         grid_widen(mut v, g, p, space, Growth { who: .LeastContent, upto: if cut { .Capped } else { .Limit }, share })
@@ -265,9 +270,9 @@ priv fn grid_fit(items: Vec<Item>, mut v: Solver, p: GridPass, span: Option<i64>
     grid_widened(mut v, p)
 
     if p.room is .MaxContent {
-        for i in p.first..p.last {
+        for n in first..last {
+            let i = grid_nth(v, p, n)
             let g = v.grid_items[i]
-            if !is_in(g, p.x, span) { continue }
             let wide = has_one(v, g, p.x, .LeastWide, of)
             if !wide && !has_one(v, g, p.x, .LeastAuto, of) { continue }
             let (from, to) = grid_range(g, p.x)
@@ -278,9 +283,10 @@ priv fn grid_fit(items: Vec<Item>, mut v: Solver, p: GridPass, span: Option<i64>
         grid_widened(mut v, p)
     }
 
-    for i in p.first..p.last {
+    for n in first..last {
+        let i = grid_nth(v, p, n)
         let g = v.grid_items[i]
-        if !is_in(g, p.x, span) || !has_one(v, g, p.x, .LeastWide, of) { continue }
+        if !has_one(v, g, p.x, .LeastWide, of) { continue }
         let space = grid_need(items, mut v, i, p, .Wide)
         grid_widen(mut v, g, p, space, Growth { who: .LeastWide, upto: .Limit, wide: true, share })
     }
@@ -288,15 +294,17 @@ priv fn grid_fit(items: Vec<Item>, mut v: Solver, p: GridPass, span: Option<i64>
     for k in p.from..p.to { v.grid_tracks[k].limit = big(v.grid_tracks[k].limit, v.grid_tracks[k].size) }
     if share { return }
 
-    for i in p.first..p.last {
+    for n in first..last {
+        let i = grid_nth(v, p, n)
         let g = v.grid_items[i]
-        if !is_in(g, p.x, span) || !has_one(v, g, p.x, .Most, of) { continue }
+        if !has_one(v, g, p.x, .Most, of) { continue }
         grid_raise(mut v, g, p.x, grid_need(items, mut v, i, p, .Narrow), .Most, of)
     }
     grid_raised(mut v, p, true)
-    for i in p.first..p.last {
+    for n in first..last {
+        let i = grid_nth(v, p, n)
         let g = v.grid_items[i]
-        if !is_in(g, p.x, span) || !has_one(v, g, p.x, .MostWide, of) { continue }
+        if !has_one(v, g, p.x, .MostWide, of) { continue }
         grid_raise(mut v, g, p.x, grid_need(items, mut v, i, p, .Wide), .MostWide, of)
     }
     grid_raised(mut v, p, false)
@@ -367,31 +375,34 @@ priv fn grid_raise(mut v: Solver, g: GridItem, x: bool, space: f64, who: Who, of
 /// Shares `space` out among the tracks with a `share`, each up to its `bound`. Returns what is left.
 priv fn grid_deal(mut v: Solver, from: u64, to: u64, space: f64) -> f64 {
     let left = space
-    // Each time at least one track gets to its bound.
+    // Each time all of them get their part, but some no more than up to their bound. The others share
+    // what those leave.
     for _ in from..to + 1 {
-        if left <= GRAIN { return left }
+        if !(left > GRAIN) { return left }
         let shares: f64 = 0.0
-        let step = ENDLESS
-        for k in from..to {
-            let t = v.grid_tracks[k]
-            if t.share > 0.0 && t.from + t.got < t.bound {
-                shares += t.share
-                step = small(step, (t.bound - t.from - t.got) / t.share)
-            }
-        }
+        for k in from..to { if grid_open(v.grid_tracks[k]) { shares += v.grid_tracks[k].share } }
         if shares == 0.0 { return left }
-        step = small(step, left / shares)
+        let step = left / shares
+        let full = false
         for k in from..to {
             let t = v.grid_tracks[k]
+            if !grid_open(t) { continue }
+            let room = t.bound - t.from - t.got
             let more = step * t.share
-            if more > 0.0 && t.from + t.got + more <= t.bound + GRAIN {
-                v.grid_tracks[k].got = t.got + more
-                left -= more
+            if more > room {
+                more = room
+                full = true
             }
+            v.grid_tracks[k].got = t.got + more
+            left -= more
         }
+        if !full { return 0.0 }
     }
     left
 }
+
+/// Whether `t` gets some of the room that is shared out.
+priv fn grid_open(t: GridTrack) -> bool { t.share > 0.0 && t.from + t.got + GRAIN < t.bound }
 
 /// Of what several items want of a track, the most counts.
 priv fn grid_note(mut v: Solver, from: u64, to: u64) {

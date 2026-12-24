@@ -1,0 +1,309 @@
+// Ported from Taffy (https://github.com/DioxusLabs/taffy, MIT), changed.
+/// The items of a grid, and how much room each needs in its tracks.
+///
+/// What is asked for along one axis depends on the size of the item's area along the other one.
+/// `x` in a name's arguments says which axis is meant: the width of the columns, or else the height
+/// of the rows.
+namespace layout
+
+/// An item of a grid, while that is laid out.
+priv struct GridItem {
+    at: u64
+    ask_x: GridAsk
+    ask_y: GridAsk
+    cols: GridLines = GridLines {}
+    rows: GridLines = GridLines {}
+    /// The gaps in front of its tracks and behind them, as places in `Solver.grid_tracks`.
+    x0: u64 = 0
+    x1: u64 = 0
+    y0: u64 = 0
+    y1: u64 = 0
+    /// Whether one of its tracks takes a share of the room, and whether one depends on what is in it.
+    shares_x: bool = false
+    shares_y: bool = false
+    grows_x: bool = false
+    grows_y: bool = false
+    /// None is CSS's `normal`: stretched, unless the item has a size of its own.
+    align_x: Option<Align>
+    align_y: Option<Align>
+    /// Whether it is aligned by its baseline, and the room above it that this takes.
+    on_base: bool = false
+    shim: f64 = 0.0
+    /// The size of its area as far as it is known, and the sizes it asked for with that: the least
+    /// one along each axis, and those of its content with the least and with endless room.
+    area: Option<Known> = .None
+    least: Known = Known {}
+    narrow: Known = Known {}
+    wide: Known = Known {}
+    /// Once it is placed: its baseline, or else its bottom, from the top of the grid.
+    base: f64 = 0.0
+}
+
+/// One pass over the tracks along an axis, which gives them their sizes.
+priv struct GridPass {
+    x: bool
+    /// The grid's items, the tracks of the axis and those of the other one, as places in the stacks
+    /// of `Solver`.
+    first: u64
+    last: u64
+    from: u64
+    to: u64
+    from_across: u64
+    to_across: u64
+    /// The inside of the grid as far as it is known, and the room there is for it.
+    inner: Known
+    room: Space
+    /// The least and the greatest size of the inside.
+    lo: Option<f64>
+    hi: Option<f64>
+    /// How the tracks are placed, and those of the other axis.
+    align: Justify
+    align_across: Justify
+    /// Whether the tracks of the other axis have no size yet. One can still be told from their style.
+    early: bool
+    /// Whether to look for the baselines of the items.
+    bases: bool
+}
+
+/// How much an item needs.
+@derive(Copy, Eq) priv enum Need {
+    /// Its least size: that of its content only where nothing else says how small it can get.
+    Least
+    /// The size of its content with the least room.
+    Narrow
+    /// The size of its content with endless room.
+    Wide
+}
+
+/// The tracks of `g` along an axis, with the gaps between them.
+priv fn grid_range(g: GridItem, x: bool) -> (u64, u64) { if x { (g.x0 + 1, g.x1) } else { (g.y0 + 1, g.y1) } }
+
+priv fn grid_shares(g: GridItem, x: bool) -> bool { if x { g.shares_x } else { g.shares_y } }
+priv fn grid_grows(g: GridItem, x: bool) -> bool { if x { g.grows_x } else { g.grows_y } }
+priv fn grid_len(g: GridItem, x: bool) -> i64 { if x { g.cols.to - g.cols.from } else { g.rows.to - g.rows.from } }
+priv fn over_main(s: Style, x: bool) -> Overflow { if x { s.overflow_x } else { s.overflow_y } }
+
+/// The items of grid `at` that are in its cells, in order.
+priv fn grid_gather(items: Vec<Item>, mut v: Solver, at: u64, given_x: i64, given_y: i64) {
+    let align_x: Option<Align> = if items[at].style.justify_items == .Stretch { .None } else { .Some(items[at].style.justify_items) }
+    let align_y: Option<Align> = if items[at].style.align_items == .Stretch { .None } else { .Some(items[at].style.align_items) }
+    let i = v.nodes[at].first
+    while i != NONE {
+        let s = items[i].style
+        if s.position != .Absolute {
+            v.grid_items.push(GridItem {
+                at: i
+                ask_x: grid_ask(s.cell.col, s.cell.col_end, given_x)
+                ask_y: grid_ask(s.cell.row, s.cell.row_end, given_y)
+                align_x: if s.justify_self.is_some() { s.justify_self } else { align_x }
+                align_y: if s.align_self.is_some() { s.align_self } else { align_y }
+            })
+        }
+        i = v.nodes[i].next
+    }
+}
+
+/// Tells the items from `first` on which tracks they are in. Those of the columns start at `cols`
+/// in `Solver.grid_tracks`, and those of the rows at `rows`.
+priv fn grid_join(items: Vec<Item>, mut v: Solver, first: u64, g: GridShape, cols: u64, rows: u64) {
+    for i in first..v.grid_items.len() {
+        let c = v.grid_items[i]
+        c.x0 = cols + 2 * track_after(g.cols, c.cols.from)
+        c.x1 = cols + 2 * track_after(g.cols, c.cols.to)
+        c.y0 = rows + 2 * track_after(g.rows, c.rows.from)
+        c.y1 = rows + 2 * track_after(g.rows, c.rows.to)
+        for k in c.x0 + 1..c.x1 {
+            c.shares_x = c.shares_x || is_share(v.grid_tracks[k])
+            c.grows_x = c.grows_x || is_grown(v.grid_tracks[k])
+        }
+        for k in c.y0 + 1..c.y1 {
+            c.shares_y = c.shares_y || is_share(v.grid_tracks[k])
+            c.grows_y = c.grows_y || is_grown(v.grid_tracks[k])
+        }
+        let s = items[c.at].style
+        // One whose height is a part of rows that depend on it cannot also move in them.
+        let turns = share(own_height(s)) && (c.shares_y || c.grows_y)
+        c.on_base = c.align_y is .Some(.Baseline) && !is_auto(s.margin.top) && !is_auto(s.margin.bottom) && !turns
+        v.grid_items[i] = c
+    }
+}
+
+/// Whether `t` takes a share of the room that is left.
+priv fn is_share(t: GridTrack) -> bool { t.most is .Fr(_) }
+
+/// Whether a bound of `t` is a size of what is in it.
+priv fn is_grown(t: GridTrack) -> bool { is_content(t.least) || is_content(t.most) }
+priv fn is_content(b: Bound) -> bool { b is .Auto | .MinContent | .MaxContent }
+
+/// The margins of an item, added up, as they count for its tracks: parts of the grid area's
+/// width are nothing across, where that width is what is being worked out.
+priv fn grid_margins(s: Style, shim: f64, width: Option<f64>) -> Size {
+    Size {
+        w: px0(s.margin.left, .Some(0.0)) + px0(s.margin.right, .Some(0.0))
+        h: px0(s.margin.top, width) + px0(s.margin.bottom, width) + shim
+    }
+}
+
+/// Whether an automatic size of `s` along an axis is that of its area. `free` says that a margin
+/// along it is automatic.
+priv fn grid_fills(s: Style, align: Option<Align>, free: bool) -> bool {
+    if free { return false }
+    if align is .Some(a) { return a == .Stretch }
+    !s.replaced
+}
+
+/// The size of `g` as far as it is known in an area of this size.
+priv fn grid_known(items: Vec<Item>, g: GridItem, area: Known) -> Known {
+    let s = items[g.at].style
+    let ratio = ratio_of(s)
+    let edges = sums(sides_plus(sides(s.padding, area.w), sides(s.border, area.w)))
+    let m = grid_margins(s, g.shim, area.w)
+    let fill = known_floored(known_plus(area, -m.w, -m.h), Size {})
+    let k = own_size(s, area, edges, ratio)
+    if k.w.is_none() {
+        if s.fit_width != .None {
+            if asked(s.fit_width, fill.w) is .Exactly(w) { k.w = .Some(w) }
+        } else if grid_fills(s, g.align_x, is_auto(s.margin.left) || is_auto(s.margin.right)) {
+            k.w = fill.w
+        }
+    }
+    k = with_ratio(k, ratio)
+    if k.h.is_none() {
+        if s.fit_height != .None {
+            if asked(s.fit_height, fill.h) is .Exactly(h) { k.h = .Some(h) }
+        } else if grid_fills(s, g.align_y, is_auto(s.margin.top) || is_auto(s.margin.bottom)) {
+            k.h = fill.h
+        }
+    }
+    let lo = known_floored(known_or(own_least(s, area, edges, ratio), all_known(edges)), edges)
+    known_clamped(with_ratio(k, ratio), lo, own_most(s, area, edges, ratio))
+}
+
+/// The size of item `g`'s area: along the axis of the pass if all of its tracks have a fixed size,
+/// and along the other one as far as those tracks have a size already.
+priv fn grid_area(v: Solver, g: GridItem, p: GridPass) -> Known {
+    let main: Option<f64> = .Some(0.0)
+    let (from, to) = grid_range(g, p.x)
+    let of = known_main(p.x, p.inner)
+    for k in from..to {
+        let t = v.grid_tracks[k]
+        if bound_px(t.least, of) is .Some(a) && bound_px(t.most, of) is .Some(b) && a == b && main is .Some(sum) {
+            main = .Some(sum + t.size)
+        } else {
+            main = .None
+        }
+    }
+    let cross: Option<f64> = .Some(0.0)
+    let (start, end) = grid_range(g, !p.x)
+    for k in start..end {
+        let t = v.grid_tracks[k]
+        if across_px(t, p) is .Some(size) && cross is .Some(sum) {
+            cross = .Some(sum + size + t.spread)
+        } else {
+            cross = .None
+        }
+    }
+    known_of(p.x, main, cross)
+}
+
+/// The size of `t`, a track of the other axis.
+priv fn across_px(t: GridTrack, p: GridPass) -> Option<f64> { if p.early { bound_px(t.most, known_cross(p.x, p.inner)) } else { .Some(t.size) } }
+
+/// How much room item `i` needs along the axis of the pass, margins included.
+priv fn grid_need(items: Vec<Item>, mut v: Solver, i: u64, p: GridPass, need: Need) -> f64 needs { Measure } {
+    let area = v.grid_items[i].area ?? grid_area(v, v.grid_items[i], p)
+    v.grid_items[i].area = .Some(area)
+    let g = v.grid_items[i]
+    let m = grid_margins(items[g.at].style, g.shim, area.w)
+    let room = known_of(p.x, .None, known_cross(p.x, area))
+    main_of(p.x, m) + (match need {
+        .Least => grid_least(items, mut v, i, p, area)
+        .Narrow => grid_narrow(items, mut v, i, p.x, area, room)
+        .Wide => grid_wide(items, mut v, i, p.x, area, room)
+    })
+}
+
+priv fn grid_narrow(items: Vec<Item>, mut v: Solver, i: u64, x: bool, area: Known, room: Known) -> f64 needs { Measure } {
+    if known_main(x, v.grid_items[i].narrow) is .Some(size) { return size }
+    let size = grid_content(items, mut v, v.grid_items[i], x, area, room, .MinContent)
+    if x { v.grid_items[i].narrow.w = .Some(size) } else { v.grid_items[i].narrow.h = .Some(size) }
+    size
+}
+
+priv fn grid_wide(items: Vec<Item>, mut v: Solver, i: u64, x: bool, area: Known, room: Known) -> f64 needs { Measure } {
+    if known_main(x, v.grid_items[i].wide) is .Some(size) { return size }
+    let size = grid_content(items, mut v, v.grid_items[i], x, area, room, .MaxContent)
+    if x { v.grid_items[i].wide.w = .Some(size) } else { v.grid_items[i].wide.h = .Some(size) }
+    size
+}
+
+/// The size of `g` along an axis if there is `open` room where `room` has none.
+priv fn grid_content(items: Vec<Item>, mut v: Solver, g: GridItem, x: bool, area: Known, room: Known, open: Space) -> f64 needs { Measure } {
+    let known = grid_known(items, g, area)
+    if known_main(x, known) is .Some(size) { return size }
+    let s = items[g.at].style
+    let out = sums(sides(s.margin, area.w))
+    let left = Room { w: room_or(floored(plus(room.w, -out.w), 0.0), open), h: room_or(floored(plus(room.h, -out.h - g.shim), 0.0), open) }
+    let m = grid_margins(s, g.shim, area.w)
+    let fill = known_floored(known_plus(area, -m.w, -m.h), Size {})
+    if asked(s.fit_width, fill.w) is .Content(r) { left.w = r }
+    if asked(s.fit_height, fill.h) is .Content(r) { left.h = r }
+    main_of(x, run(items, mut v, g.at, Input { axis: if x { .X } else { .Y }, styled: true, known, parent: area, room: left }).size)
+}
+
+/// The least size of item `i` along the axis of the pass: the one its style gives, or else that of
+/// its content if it has to show all of it.
+priv fn grid_least(items: Vec<Item>, mut v: Solver, i: u64, p: GridPass, area: Known) -> f64 needs { Measure } {
+    if known_main(p.x, v.grid_items[i].least) is .Some(size) { return size }
+    let g = v.grid_items[i]
+    let s = items[g.at].style
+    let edges = sums(sides_plus(sides(s.padding, area.w), sides(s.border, area.w)))
+    let size = grid_least_given(items, mut v, i, p.x, area, edges) ?? grid_least_shown(items, mut v, i, p, area, edges)
+    if p.x { v.grid_items[i].least.w = .Some(size) } else { v.grid_items[i].least.h = .Some(size) }
+    size
+}
+
+/// The least size that the style gives, if it does.
+priv fn grid_least_given(items: Vec<Item>, mut v: Solver, i: u64, x: bool, area: Known, edges: Size) -> Option<f64> needs { Measure } {
+    let s = items[v.grid_items[i].at].style
+    let ratio = ratio_of(s)
+    let of = known_main(x, area)
+    if known_main(x, own_size(s, area, edges, ratio)) is .Some(size) {
+        let out = main_of(x, left_out(s, edges))
+        let hi_of = if s.replaced { either(of, .Some(0.0)) } else { of }
+        let lo = plus(px(if x { s.min_width } else { s.min_height }, of), out)
+        let hi = plus(px(if x { s.max_width } else { s.max_height }, hi_of), out)
+        return .Some(clamp(size, lo, hi))
+    }
+    let fit = if x { s.fit_width } else { s.fit_height }
+    if fit != .None && fit != .Stretch { return .Some(grid_narrow(items, mut v, i, x, area, area)) }
+    let least = known_main(x, own_least(s, Known { w: .Some(area.w ?? 0.0), h: .Some(area.h ?? 0.0) }, edges, ratio))
+    if least.is_some() { return least }
+    if scrolls(over_main(s, x)) { .Some(0.0) } else { .None }
+}
+
+/// The least size of an item that shows all that is in it: that of its content if its tracks go by
+/// what is in them. In several tracks of which one takes a share of the room it is 0.
+priv fn grid_least_shown(items: Vec<Item>, mut v: Solver, i: u64, p: GridPass, area: Known, edges: Size) -> f64 needs { Measure } {
+    let g = v.grid_items[i]
+    let of = known_main(p.x, p.inner)
+    let (from, to) = grid_range(g, p.x)
+    let auto = false
+    let most: Option<f64> = .Some(0.0)
+    for k in from..to {
+        let t = v.grid_tracks[k]
+        auto = auto || goes_auto(t.least, of)
+        most = if bound_px(t.most, of) is .Some(m) { plus(most, m) } else { .None }
+    }
+    if !auto || (to - from > 1 && grid_shares(g, p.x)) { return 0.0 }
+    let s = items[g.at].style
+    let size = grid_narrow(items, mut v, i, p.x, area, area)
+    if s.replaced {
+        size = at_most(at_most(size, px(if p.x { own_width(s) } else { own_height(s) }, .Some(0.0))), px(if p.x { s.max_width } else { s.max_height }, .Some(0.0)))
+    }
+    let m = grid_margins(s, g.shim, area.w)
+    at_most(size, floored(plus(most, -main_of(p.x, m)), main_of(p.x, edges)))
+}
+
+/// Whether bound `b` goes by what is in the track: also if it is a part of something unknown.
+priv fn goes_auto(b: Bound, of: Option<f64>) -> bool { b is .Auto || (b is .Percent(_) && of.is_none()) }

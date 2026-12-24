@@ -553,7 +553,7 @@ static inline BnTextStyle bn_text_style(BnIn *in) {
     return t;
 }
 
-/* Followed by `spans` times bn_span. */
+/* Followed by `spans` times bn_span, then by bn_text_more. */
 typedef struct { uint8_t align; uint32_t lines; uint8_t selectable, wrap; uint32_t spans; } BnText;
 typedef struct { BnStr text, link; BnTextStyle style; } BnSpan;
 static inline BnText bn_text(BnIn *in) {
@@ -565,6 +565,90 @@ static inline BnSpan bn_span(BnIn *in) {
     BnSpan s;
     s.text = bn_str(in); s.link = bn_str(in); s.style = bn_text_style(in);
     return s;
+}
+
+/* What few texts say of their letters, for a span or a field. */
+enum { BN_UNDER_SOLID, BN_UNDER_DOUBLE, BN_UNDER_DOTTED, BN_UNDER_DASHED, BN_UNDER_WAVY };
+enum { BN_RAISE_NONE, BN_RAISE_SUB, BN_RAISE_SUPER, BN_RAISE_TOP, BN_RAISE_BOTTOM, BN_RAISE_MIDDLE, BN_RAISE_POINTS, BN_RAISE_SHARE };
+enum { BN_RUNS_AUTO, BN_RUNS_LTR, BN_RUNS_RTL };
+typedef struct { BnStr tag; uint32_t value; } BnFeature; /* OpenType, such as "tnum" */
+typedef struct { BnStr tag; float value; } BnAxis;       /* of a variable font, such as "wdth" */
+typedef struct { float x, y, blur; uint32_t color; } BnTextShadow;
+typedef struct {
+    uint32_t line_color; /* of underlines and strikes; 0: the text's */
+    uint8_t line_form;   /* BN_UNDER_* */
+    float line_width;    /* 0: the font's */
+    uint8_t has_line_offset;
+    float line_offset;   /* from the baseline down */
+    uint8_t n_shadows; BnTextShadow shadows[8];
+    uint8_t raise;       /* BN_RAISE_* */
+    float raise_by;      /* up from the baseline: points, or a share of the line's height */
+    uint8_t n_features; BnFeature features[32];
+    uint8_t n_axes; BnAxis axes[16];
+    float bg_radius, bg_pad_x, bg_pad_y; /* of the box behind the letters, `bg` */
+    uint8_t has_copies;
+    BnStr copies;        /* what a copy of the span has in its place */
+    BnStr lang;          /* "ja"; empty: the app's */
+    uint8_t antialiased;
+} BnLetters;
+static inline BnLetters bn_letters(BnIn *in) {
+    BnLetters l;
+    memset(&l, 0, sizeof l);
+    uint32_t len = bn_u32(in);
+    if (in->bad || (size_t)(in->end - in->p) < len) { in->bad = 1; return l; }
+    BnIn own = {in->p, in->p + len, 0};
+    in->p += len;
+    uint32_t f = bn_u32(&own);
+    if (f & 1) { l.line_color = bn_u32(&own); l.line_form = bn_u8(&own); l.line_width = bn_f32(&own); l.has_line_offset = bn_u8(&own); l.line_offset = bn_f32(&own); }
+    if (f & 2) {
+        for (int n = bn_count(&own, 16); n > 0; n--) {
+            BnTextShadow s;
+            s.x = bn_f32(&own); s.y = bn_f32(&own); s.blur = bn_f32(&own); s.color = bn_u32(&own);
+            if (l.n_shadows < 8) l.shadows[l.n_shadows++] = s;
+        }
+    }
+    if (f & 4) { l.raise = bn_u8(&own); l.raise_by = bn_f32(&own); }
+    if (f & 8) {
+        for (int n = bn_count(&own, 8); n > 0; n--) {
+            BnFeature x;
+            x.tag = bn_str(&own); x.value = bn_u32(&own);
+            if (l.n_features < 32) l.features[l.n_features++] = x;
+        }
+    }
+    if (f & 16) {
+        for (int n = bn_count(&own, 8); n > 0; n--) {
+            BnAxis x;
+            x.tag = bn_str(&own); x.value = bn_f32(&own);
+            if (l.n_axes < 16) l.axes[l.n_axes++] = x;
+        }
+    }
+    if (f & 32) { l.bg_radius = bn_f32(&own); l.bg_pad_x = bn_f32(&own); l.bg_pad_y = bn_f32(&own); }
+    if (f & 64) { l.has_copies = 1; l.copies = bn_str(&own); }
+    if (f & 128) l.lang = bn_str(&own);
+    l.antialiased = (f & 256) != 0;
+    if (own.bad) in->bad = 1;
+    return l;
+}
+
+/* What few texts say as a whole. It stands behind all spans: go past them with a copy of the BnIn, read this, and then,
+ * if `letters` is set, one bn_letters for each span, in the same order. */
+typedef struct {
+    float indent;       /* of the first line */
+    uint8_t runs;       /* BN_RUNS_* */
+    uint8_t clipped;    /* a text that is too long is cut off without an ellipsis */
+    uint32_t selection; /* behind what is selected; 0: the system's */
+    uint8_t letters;
+} BnTextMore;
+static inline BnTextMore bn_text_more(BnIn *in) {
+    BnTextMore m;
+    memset(&m, 0, sizeof m);
+    uint32_t f = bn_u32(in);
+    if (f & 1) m.indent = bn_f32(in);
+    if (f & 2) m.runs = bn_u8(in);
+    m.clipped = (f & 4) != 0;
+    if (f & 8) m.selection = bn_u32(in);
+    m.letters = (f & 16) != 0;
+    return m;
 }
 
 typedef struct {
@@ -586,6 +670,20 @@ static inline BnField bn_field(BnIn *in) {
     f.purpose = bn_u8(in); f.align = bn_u8(in); f.multiline = bn_u8(in); f.read_only = bn_u8(in);
     f.max_len = bn_u32(in); f.hint_color = bn_u32(in); f.style = bn_text_style(in); f.hint = bn_str(in); f.text = bn_str(in);
     return f;
+}
+
+/* What few fields say, behind bn_field: the color of the caret and behind what is selected (0: the system's), and
+ * which way it runs. bn_letters follows if `letters` is set. */
+typedef struct { uint32_t caret, selection; uint8_t runs, letters; } BnFieldMore;
+static inline BnFieldMore bn_field_more(BnIn *in) {
+    BnFieldMore m;
+    memset(&m, 0, sizeof m);
+    uint32_t f = bn_u32(in);
+    if (f & 1) m.caret = bn_u32(in);
+    if (f & 2) m.selection = bn_u32(in);
+    if (f & 4) m.runs = bn_u8(in);
+    m.letters = (f & 8) != 0;
+    return m;
 }
 
 typedef struct { uint8_t kind; double value, lo, hi; BnStr label; } BnControl;
@@ -924,6 +1022,32 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  * Of a picture: `at` is where it stands in its box once `fit` says how large it is: its left edge at
  * bn_offset(at.x, room), where room is the box's width less its own, which is less than nothing where it is cut. `hard_pixels`
  * enlarges it without smoothing. `blur` blurs the picture itself; the box's edge stays sharp. */
+
+/* What a host has to draw of bn_text_more, bn_letters and bn_field_more, field by field. What it leaves out changes only how the
+ * text looks, but it has to measure (native_measure) what it draws: `indent`, `runs`, `raise`, features, axes, `lang` and
+ * `bg_pad_x` can make a text wider or higher.
+ *
+ * - `indent`: the first line starts this far from where the others do. `runs`: which way it runs and where it starts,
+ *   in place of what its first letter says. `clipped`: no ellipsis where it is cut.
+ * - `selection`: behind the selected letters. The letters keep their color.
+ * - `line_*`: underlines and strikes, as CSS `text-decoration-*` and `text-underline-offset`.
+ * - `shadows`: drawn behind the letters, the last one first.
+ * - `raise`: as CSS `vertical-align`. SUB and SUPER as the font has it, or a fifth of the size down and a third up. TOP and
+ *   BOTTOM: with the top or the bottom of the letters around it; MIDDLE: its middle half an x above the baseline;
+ *   POINTS and SHARE as they say. The letters are as large as their size says in any case.
+ * - `bg_*`: `bg` of a span is as high as its font, on each line a box of its own with these corners. `bg_pad_x` is room
+ *   within the line at the two ends of the span, which `bg` fills; `bg_pad_y` makes only `bg` higher.
+ * - `copies`: a copy of selected text has this in place of the span, if any letter of it is selected. The core uses it
+ *   for the ellipsis of a text that it cut itself, and for hidden words, whose color is then nearly clear.
+ * - `lang`: which forms of letters the font takes, where lines may break, and the voice of a screen reader.
+ * - `antialiased`: macOS only: thinner letters, without the thickening of light text.
+ *
+ * Where an ellipsis goes at the start or in the middle, smaller letters, lines that break early and a text that sits
+ * lower in its box are all worked out by the core: a host sees another text or another padding.
+ *
+ * Links: a node with links has BN_WANTS_TOUCH and BN_WANTS_HOVER if they look different under the pointer, and the core finds out
+ * which one that is. On hosts with BN_ENV_CORE_KEYS it can have the focus, and the core has Tab and Enter. The press on
+ * a link is BN_EV_LINK as ever. */
 
 /* What a host has to do about fingers, fields and drops. Everything here is new in version 4 and can be left out: what is missing
  * then does nothing, and says nothing wrong.

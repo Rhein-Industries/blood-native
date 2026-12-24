@@ -31,6 +31,7 @@ typedef struct {
     /* As of the picture being drawn, in pixels of the main window. */
     RECT at, clip;
     COLORREF behind;
+    BOOL dark;             /* whether it is drawn for a dark ground */
     BOOL must_draw, covered;
     /* The window itself: where it was put, and whether a picture of it is drawn instead, because
      * something covers or changes it. */

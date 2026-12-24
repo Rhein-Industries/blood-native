@@ -6,6 +6,7 @@
 
 static void check_drops(void);
 static void check_settings(void);
+static void check_grounds(void);
 
 void page_controls(void) {
     double x, y;
@@ -186,6 +187,7 @@ void page_controls(void) {
         for (double end = bn_now() + 5000; bn_now() < end && strcmp(field_text("name-box/name"), steps[i].text) != 0;) said(0);
         same("a dead key, AltGr and umlauts", field_text("name-box/name"), steps[i].text);
     }
+    check_grounds();
 }
 
 void page_open(void) {
@@ -562,20 +564,65 @@ void page_canvas(void) {
     free(exact.bits);
 }
 
+/* Turns dark mode on, or puts back what the user has. */
+static void set_dark(BOOL on) {
+    static const WCHAR themes[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    static DWORD was;
+    static BOOL there;
+    DWORD size = sizeof was, dark = 0;
+    if (on) {
+        there = RegGetValueW(HKEY_CURRENT_USER, themes, L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &was, &size) == ERROR_SUCCESS;
+        RegSetKeyValueW(HKEY_CURRENT_USER, themes, L"AppsUseLightTheme", REG_DWORD, &dark, sizeof dark);
+    } else if (there) {
+        RegSetKeyValueW(HKEY_CURRENT_USER, themes, L"AppsUseLightTheme", REG_DWORD, &was, sizeof was);
+    } else {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, themes, L"AppsUseLightTheme");
+    }
+    SendMessageW(bn_host.window, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet");
+}
+
+/* How many dots of a view stand out from what is behind it; -1 if something else is behind it. */
+static int seen(const char *path, double from, uint32_t ground) {
+    const Frame *f = frame_at(path);
+    said(0);
+    BnPixmap p = shot(f->x + from, f->y, f->w - from, f->h);
+    int n = 0;
+    for (int i = 0; i < p.w * p.h; i++) n += !near_color(p.bits[i] & 0xffffff, ground, 0x40);
+    if (!near_color(p.bits[0] & 0xffffff, ground, 2)) n = -1;
+    free(p.bits);
+    return n;
+}
+
+/* An app with a ground of its own, whatever the system says: labels and switches can still be seen. */
+static void check_grounds(void) {
+    enum { LABEL = 18 }; /* where it begins, beside the box */
+    BnView *page = view_at("ticks");
+    while ((page->look.bg & 0xff) != 0xff) page = page->parent;
+    uint32_t was = page->look.bg;
+    int label = seen("ticks/tick", LABEL, 0xffffff), off = seen("ticks/off", 0, 0xffffff);
+    check("a label and a switch on a light page", label > 0 && off > 0, "%d and %d dots", label, off);
+    set_dark(TRUE);
+    int now = seen("ticks/tick", LABEL, 0xffffff), off_now = seen("ticks/off", 0, 0xffffff);
+    check("the same page in dark mode", now == label && off_now == off, "%d and %d dots, not %d and %d", now, off_now, label, off);
+    set_dark(FALSE);
+    page->look.bg = 0x202020ff;
+    bn_dirty();
+    now = seen("ticks/tick", LABEL, 0x202020);
+    off_now = seen("ticks/off", 0, 0x202020);
+    check("a dark page in light mode", now > label / 2 && off_now > off / 2, "%d and %d dots", now, off_now);
+    page->look.bg = was;
+    bn_dirty();
+    said(ANY);
+}
+
 /* The surroundings an app can adapt to. Puts everything back. */
 static void check_settings(void) {
-    static const WCHAR themes[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
-    DWORD was = 1, size = sizeof was, dark = 0;
-    BOOL there = RegGetValueW(HKEY_CURRENT_USER, themes, L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &was, &size) == ERROR_SUCCESS;
     said(ANY);
-    RegSetKeyValueW(HKEY_CURRENT_USER, themes, L"AppsUseLightTheme", REG_DWORD, &dark, sizeof dark);
-    SendMessageW(bn_host.window, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet");
+    set_dark(TRUE);
     const char *s = said(ONLY(BN_EV_ENV));
     const char *flags = strrchr(s, ':');
     check("dark mode is told", flags && atoi(flags + 1) & 1, "%s", s);
-    if (there) RegSetKeyValueW(HKEY_CURRENT_USER, themes, L"AppsUseLightTheme", REG_DWORD, &was, sizeof was);
-    else RegDeleteKeyValueW(HKEY_CURRENT_USER, themes, L"AppsUseLightTheme");
-    SendMessageW(bn_host.window, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet");
+    set_dark(FALSE);
     s = said(ONLY(BN_EV_ENV));
     flags = strrchr(s, ':');
     check("and its end", flags && !(atoi(flags + 1) & 1), "%s", s);

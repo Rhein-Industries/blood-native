@@ -108,10 +108,21 @@ static LRESULT CALLBACK control_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     return r;
 }
 
+/* Whether to draw for a dark ground. The user's setting holds, unless the app plainly has the other
+ * kind of ground there: then letters in the color of the setting could not be seen. */
+static BOOL dark_on(COLORREF ground) {
+    int light = (GetRValue(ground) * 299 + GetGValue(ground) * 587 + GetBValue(ground) * 114) / 1000;
+    return bn_host.contrast ? bn_host.dark : light < (bn_host.dark ? 160 : 64);
+}
+
+static uint32_t ink_of(const BnControlBox *c) { return bn_host.contrast ? bn_ink() : c->dark ? 0xffffffff : 0x1a1a1aff; }
+
 static void dress(BnControlBox *c) {
+    c->dark = dark_on(c->behind);
     if (!c->window) return;
-    SetWindowTheme(c->window, bn_host.dark && !bn_host.contrast ? L"DarkMode_Explorer" : NULL, NULL);
+    SetWindowTheme(c->window, c->dark && !bn_host.contrast ? L"DarkMode_Explorer" : NULL, NULL);
     SendMessageW(c->window, WM_SETFONT, (WPARAM)font, TRUE);
+    InvalidateRect(c->window, NULL, TRUE);
 }
 
 void bn_controls_settings(void) {
@@ -345,7 +356,11 @@ static void fill_round(float l, float t, float r, float b, float radius, uint32_
 static void draw_switch(BnView *v, BnBox b) {
     BnControlBox *c = v->control;
     float w = SWITCH_W, h = SWITCH_H, x = b.left, y = b.top + max((b.bottom - b.top - h) / 2, 0), r = h / 2;
-    uint32_t ink = bn_ink() & 0xffffff00;
+    uint32_t behind;
+    ground_of(v, &behind);
+    c->behind = rgb_of(behind);
+    c->dark = dark_on(c->behind);
+    uint32_t ink = ink_of(c) & 0xffffff00;
     BOOL on = c->value != 0, enabled = bn_enabled(v);
     float knob = v->hovered && enabled ? 7 : 6;
     if (on) {
@@ -419,6 +434,7 @@ void bn_control_draw(BnView *v, BnBox in) {
     COLORREF color = rgb_of(behind);
     if (color != c->behind) {
         c->behind = color;
+        if (dark_on(color) != c->dark) { dress(c); changed(v); }
         InvalidateRect(c->window, NULL, TRUE);
     }
     c->at = pixels(bn_box_of(m, in));
@@ -483,6 +499,9 @@ void bn_controls_place(void) {
             c->put_clip = clip;
             c->shown = TRUE;
         }
+        /* Together with the page: while something on it moves, the page is always to be painted first
+         * and the control would wait. */
+        UpdateWindow(c->window);
     }
 }
 
@@ -553,7 +572,7 @@ BOOL bn_control_message(UINT msg, WPARAM w, LPARAM l, LRESULT *out) {
         backdrop_color = c->behind;
     }
     SetBkColor((HDC)w, c->behind);
-    SetTextColor((HDC)w, rgb_of(bn_ink()));
+    SetTextColor((HDC)w, rgb_of(ink_of(c)));
     *out = (LRESULT)backdrop;
     return TRUE;
 }

@@ -1,0 +1,174 @@
+/// Definitions of links (`[label]: url "title"`), and the labels, destinations and titles they
+/// share with links in text.
+namespace markup
+
+/// Where a link or an image points.
+@derive(Eq)
+struct Target { url: str, title: Option<str> }
+
+/// The definitions of a document: the first of a label counts.
+struct Definitions {
+    links: std.Map<str, Target>
+    /// The blocks of the footnotes by label, as places in the tree.
+    notes: std.Map<str, u64>
+}
+
+fn Definitions.new() -> Definitions { Definitions { links: std.Map.new(), notes: std.Map.new() } }
+
+/// How long a label may be, in characters.
+priv const MAX_LABEL: u64 = 999
+
+/// How deep parentheses nest in a destination.
+priv const MAX_PARENS: u64 = 32
+
+/// The end of the label that starts with the `[` at `at`, after its `]`: one with something in it,
+/// without a bracket that is not escaped.
+fn label_end(s: str, at: u64) -> Option<u64> {
+    let i = at + 1
+    let size: u64 = 0
+    let filled = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ']' { return if filled && size <= MAX_LABEL { .Some(i + 1) } else { .None } }
+        if b == '[' { return .None }
+        if b != ' ' && b != '\t' && b != '\n' { filled = true }
+        if b == '\\' && (byte_is(s, i + 1, '[') || byte_is(s, i + 1, ']') || byte_is(s, i + 1, '\\')) {
+            i += 1
+            size += 1
+        }
+        if (b & 0xc0) != 0x80 { size += 1 }
+        i += 1
+    }
+    .None
+}
+
+/// The label `text` as references are matched: in one case, its white space collapsed.
+fn normalize_label(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let gap = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' {
+            gap = !out.is_empty()
+            continue
+        }
+        if gap && (b & 0xc0) != 0x80 { out.push(" ") }
+        if (b & 0xc0) != 0x80 {
+            gap = false
+            out.push_scalar(std.text.scalar_at(text, i))
+        }
+    }
+    // Upper case after lower case: `ß` and `SS` are the same label.
+    let lower = std.text.lower(out)
+    let upper = std.text.upper(lower)
+    if upper.contains("ß") { std.text.replace(upper, "ß", "SS") } else { owned(upper) }
+}
+
+/// The end of the destination that starts at `at`, and the URL: in `<` and `>`, or up to white
+/// space with its parentheses in pairs.
+fn destination(s: str, at: u64) -> Option<(u64, str)> {
+    if at >= s.len() { return .None }
+    let i = at
+    if s.byte(at) == '<' {
+        i += 1
+        while i < s.len() {
+            match s.byte(i) {
+                '>' => return .Some((i + 1, unescaped(s[at + 1..i])))
+                '<' | '\n' => return .None
+                '\\' => i += 1
+                _ => {}
+            }
+            i += 1
+        }
+        return .None
+    }
+    let depth: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' { break }
+        if b < 32 || b == 127 { return .None }
+        if b == '(' {
+            depth += 1
+            if depth > MAX_PARENS { return .None }
+        }
+        if b == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        if b == '\\' && i + 1 < s.len() && is_ascii_punctuation(s.byte(i + 1)) { i += 1 }
+        i += 1
+    }
+    if i == at || depth > 0 { return .None }
+    .Some((i, unescaped(s[at..i])))
+}
+
+/// The end of the title that starts at `at`, and its text: in double or single quotes or in
+/// parentheses, without a blank line.
+fn link_title(s: str, at: u64) -> Option<(u64, str)> {
+    if at >= s.len() { return .None }
+    let open = s.byte(at)
+    let close: u8 = if open == '(' { ')' } else { open }
+    if open != '"' && open != '\'' && open != '(' { return .None }
+    let i = at + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == close { return .Some((i + 1, unescaped(s[at + 1..i]))) }
+        if b == '(' && open == '(' { return .None }
+        if b == '\n' && blank_until_break(s, i + 1) { return .None }
+        if b == '\\' && i + 1 < s.len() && is_ascii_punctuation(s.byte(i + 1)) { i += 1 }
+        i += 1
+    }
+    .None
+}
+
+/// Whether the line that starts at `at` is blank and ends with a line break.
+priv fn blank_until_break(s: str, at: u64) -> bool { byte_is(s, skip_blanks(s, at), '\n') }
+
+/// `s` with its escapes (`\*`) and character references (`&amp;`) replaced by what they mean.
+fn unescaped(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < s.len() && is_ascii_punctuation(s.byte(i + 1)) {
+            out.push(s[copied..i])
+            copied = i + 1
+            i += 2
+            continue
+        }
+        if b == '&' && character_reference(s, i) is .Some((end, text)) {
+            out.push(s[copied..i])
+            out.push(text)
+            copied = end
+            i = end
+            continue
+        }
+        i += 1
+    }
+    out.push(s[copied..s.len()])
+    move out
+}
+
+/// The definition the paragraph `s` has at `at`, and where what follows it starts.
+fn definition(s: str, at: u64) -> Option<(u64, str, Target)> {
+    let start = skip_blanks(s, at)
+    if !byte_is(s, start, '[') { return .None }
+    let label = label_end(s, start)?
+    if !byte_is(s, label, ':') { return .None }
+    let from = skip_blanks(s, label + 1)
+    if byte_is(s, from, '\n') { from = skip_blanks(s, from + 1) }
+    let (end, url) = destination(s, from)?
+    let name = normalize_label(s[start + 1..label - 1])
+    // A title follows white space, on the same line or on the next one, and ends its line.
+    let line = skip_blanks(s, end)
+    let title_at = if byte_is(s, line, '\n') { skip_blanks(s, line + 1) } else { line }
+    if title_at > end && link_title(s, title_at) is .Some((after, title)) {
+        let rest = skip_blanks(s, after)
+        if rest == s.len() || s.byte(rest) == '\n' {
+            return .Some((std.num.min<u64>(rest + 1, s.len()), move name, Target { url: move url, title: .Some(title) }))
+        }
+    }
+    if line < s.len() && s.byte(line) != '\n' { return .None }
+    .Some((std.num.min<u64>(line + 1, s.len()), move name, Target { url: move url, title: .None }))
+}

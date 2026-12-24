@@ -397,6 +397,9 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
 #endif
         BNStage *stage = [[BNStage alloc] initWithFrame:r];
         bn_window = w;
+        /* Before the first size, with which the app lays out its first page. */
+        NSString *language = NSLocale.preferredLanguages.firstObject;
+        if (language) bn_push((BnEvent){.kind = BN_EV_LOCALE, .text = language.UTF8String});
         bn_stage = stage;
         w.contentView = stage;
 #ifdef GNUSTEP
@@ -406,8 +409,6 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
 #endif
         [w center];
         [w makeFirstResponder:nil];
-        NSString *language = NSLocale.preferredLanguages.firstObject;
-        if (language) bn_push((BnEvent){.kind = BN_EV_LOCALE, .text = language.UTF8String});
         bn_push_env();
         return 1;
     }

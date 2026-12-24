@@ -298,7 +298,7 @@ static void ends(void) {
         bn_measure(BN_KIND_TEXT, wire, used, -1, -1, 100, size, 3);
         CHECK(bn_open((const uint8_t *)"Again", 5, 400, 300));
         run(5);
-        CHECK(got(BN_EV_ENV, 0)); CHECK(got(BN_EV_LOCALE, 0));
+        CHECK(got(BN_EV_ENV, 0)); CHECK(seen[0].kind == BN_EV_LOCALE);
     }
     begin(); make(1, 0, 0, 0, 0, 0, 400, 300);
     apply(); run(50);

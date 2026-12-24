@@ -13,6 +13,8 @@ pub struct Session<S, Msg> {
     pub framed: bool = false
     /// How far it is on its way to its end.
     priv end: End = End {}
+    /// What `on` asked for because of letters whose messages it has heard and that are not drawn yet.
+    priv heard: Option<Cx<Msg>> = .None
     /// How often in a row it was brought back after a mistake: see `Backup`.
     pub failures: u32 = 0
 }
@@ -76,9 +78,10 @@ pub fn Session.handle<S, Msg: Storable>(
             if a.scene.mem.env.can(CAN_HIDE) { u.commands.push(.Show(true)) }
         }
         .Back(b) => if a.ready { u = a.scene.back(b, mut a.state, draw, on, mut a.later) }
-        // A message is due at once, so that many of them end in one update.
+        // `on` hears it at once, and `catch_up` draws once for many of them.
         .Post(post) => if post.of == LETTER {
-            for msg in move post.open<Msg>() { a.later.push(Later { at: now, msg: move msg }) }
+            let msgs = post.open<Msg>()
+            if a.ready { u.commands = a.hear(move msgs, now, on) } else { for msg in move msgs { a.later.push(Later { at: now, msg: move msg }) } }
         } else if a.ready {
             u = a.scene.send(Event { id: ROOT, input: .Post(move post) }, mut a.state, draw, on, mut a.later)
         }
@@ -102,6 +105,31 @@ pub fn Session.handle<S, Msg: Storable>(
     u
 }
 
+/// Lets `on` hear `msgs` without drawing. Returns the posts it sends because of them: if it cancels
+/// something, what comes from outside after that must not be under way any more. All else that it asks
+/// for waits for `catch_up`, since it may be about something that is not drawn yet.
+priv fn Session.hear<S, Msg: Storable>(mut a: Session<S, Msg>, move msgs: Vec<Msg>, now: f64, on: (mut S, move Msg, mut Cx<Msg>) -> ()) -> Vec<Command> {
+    // What was due before the first letter comes first. What `on` asked for since then, such as the next slice
+    // of long work, waits until the window has shown this one.
+    let all = if a.heard.is_none() { due(mut a.later, now) } else { [] }
+    all.append_move(move msgs)
+    if all.is_empty() { return [] }
+    let cx = match move std.mem.replace(mut a.heard, .None) { .Some(cx) => move cx, .None => Cx.new<Msg>(a.scene.mem.env, a.scene.mem.regional()) }
+    cx.env = a.scene.mem.env
+    for msg in move all { on(mut a.state, move msg, mut cx) }
+    // Before what else may happen until then starts or stops one.
+    let started = std.mem.take(mut cx.later)
+    let stopped = std.mem.take(mut cx.stopped)
+    start_timers(mut a.later, stopped, move started)
+    let posts: Vec<Command> = []
+    let rest: Vec<Command> = []
+    let asked = std.mem.take(mut cx.commands)
+    for c in move asked { if c is .Post(_) { posts.push(move c) } else { rest.push(move c) } }
+    cx.commands = move rest
+    a.heard = .Some(move cx)
+    posts
+}
+
 /// Works off the messages due at `now`, if any, and whatever the app has to hear before it ends. Call it
 /// after carrying out what `handle` returned, and stop when it says `quit`, too.
 pub fn Session.catch_up<S, Msg: Storable>(
@@ -115,9 +143,12 @@ pub fn Session.catch_up<S, Msg: Storable>(
     }
     let u = Update {}
     let ripe = due(mut a.later, now)
-    if !ripe.is_empty() {
+    let heard = std.mem.replace(mut a.heard, .None)
+    if !ripe.is_empty() || heard.is_some() {
         a.scene.unsettled = 0
-        u = a.scene.deliver(move ripe, mut a.state, draw, on, mut a.later)
+        let cx = match move heard { .Some(cx) => move cx, .None => Cx.new<Msg>(a.scene.mem.env, a.scene.mem.regional()) }
+        cx.env = a.scene.mem.env
+        u = a.scene.deliver_with(move cx, move ripe, mut a.state, draw, on, mut a.later)
         a.scene.add_asked(mut u)
     }
     if a.end.until is .Some(t) && t <= now { u.quit = true }
@@ -128,6 +159,7 @@ pub fn Session.catch_up<S, Msg: Storable>(
 /// How long to wait for events before something else is due, in milliseconds. Negative: for ever.
 pub fn Session.patience<S, Msg>(a: Session<S, Msg>, now: f64) -> f64 {
     if !a.ready { return -1.0 }
+    if a.heard.is_some() { return 0.0 }
     let until = sooner(sooner(a.scene.mem.wake_at, a.scene.keys_wait()), sooner(a.scene.mem.next_ending(), a.end.due(now)))
     for l in a.later { if l.is_timed() { until = sooner(until, .Some(l.at)) } }
     match until { .Some(t) => if t > now { t - now } else { 0.0 }, .None => -1.0 }

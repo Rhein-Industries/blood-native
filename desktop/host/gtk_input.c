@@ -550,6 +550,12 @@ static gboolean is_plain_tab(const char *name, uint32_t mods) { return !strcmp(n
 /* GTK's own widgets get keys first: they edit, select and slide. */
 static gboolean is_native(BnView *v) { return v && v->inner && v->kind != BN_KIND_SCROLL; }
 
+/* Enter with Ctrl, Alt or Super in a field of several lines, which sends a comment: the app's, as in a
+ * browser. GTK would break the line and say nothing. */
+static gboolean sends_field(BnView *v, const char *name, uint32_t mods) {
+    return GTK_IS_TEXT_VIEW(v->edit) && !strcmp(name, "Enter") && mods & (BN_CTRL | BN_ALT | BN_SUPER);
+}
+
 /* The next view outwards, also from an overlay to nothing. */
 static BnView *around(BnView *v) { return v->parent_id ? bn_find(v->parent_id) : NULL; }
 
@@ -620,7 +626,7 @@ static gboolean on_key_first(GtkEventControllerKey *k, guint key, guint code, Gd
         by_tab = is_plain_tab(name, mods);
         gtk_window_set_focus_visible(GTK_WINDOW(bn_window), TRUE);
     }
-    if (is_native(v) && !is_plain_tab(name, mods)) return FALSE;
+    if (is_native(v) && !is_plain_tab(name, mods) && !sends_field(v, name, mods)) return FALSE;
     send_key(k, code, name, mods, TRUE, repeats);
     /* Shortcuts may also be GTK's or the desktop's. */
     return !(mods & (BN_CTRL | BN_ALT | BN_SUPER)) || g_utf8_strlen(name, -1) > 1;

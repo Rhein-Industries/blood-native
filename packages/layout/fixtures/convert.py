@@ -87,7 +87,7 @@ def split(text, at):
     """`text` split where `at` matches outside of brackets."""
     parts, depth, start = [], 0, 0
     for i, c in enumerate(text):
-        depth += (c == "(") - (c == ")")
+        depth += (c in "([") - (c in ")]")
         if depth == 0 and c == at:
             parts.append(text[start:i])
             start = i + 1
@@ -111,26 +111,38 @@ def track(value):
 
 
 def tracks(box, prop, key):
-    """The tracks of a list, those that are repeated until the grid is full apart from the others."""
+    """The tracks of a list, those that are repeated until the grid is full apart from the others,
+    and the names of the lines between them, as `name@place`."""
     text = box.get(prop, "none")
     if text == "none":
         return []
-    if "[" in text or "subgrid" in text or "calc" in text:
-        raise Inexpressible("named lines" if "[" in text else prop + ": " + text)
-    out, more = [], []
+    if "subgrid" in text or "calc" in text:
+        raise Inexpressible(prop + ": " + text)
+    out, more, names, more_names = [], [], [], []
+
+    def listed(values, into, into_names, before):
+        for value in values:
+            if value.startswith("["):
+                into_names += ["%s@%d" % (name, len(into) + before) for name in value[1:-1].split()]
+            else:
+                into.append(track(value))
+
     for value in split(text, " "):
         if not value.startswith("repeat("):
-            out.append(track(value))
+            listed([value], out, names, len(more))
             continue
         count, rest = value[7:-1].split(",", 1)
-        found = [track(v) for v in split(rest, " ")]
         if count in ("auto-fill", "auto-fit"):
             if more:
                 raise Inexpressible("two lists of repeated tracks")
+            found = []
+            listed(split(rest, " "), found, more_names, 0)
             more = ["r%s=%d:%d:%s" % (key, len(out), count == "auto-fit", ",".join(found))]
         else:
-            out += int(count) * found
-    return [key + "=" + ",".join(out)] * (len(out) > 0) + more
+            for _ in range(int(count)):
+                listed(split(rest, " "), out, names, len(more))
+    lists = (("n", names), ("m", more_names))
+    return [key + "=" + ",".join(out)] * (len(out) > 0) + more + [n + key + "=" + ",".join(v) for n, v in lists if v]
 
 
 def line(value):
@@ -140,14 +152,21 @@ def line(value):
         return "s" + value[5:]
     if re.fullmatch(r"-?[0-9]+", value):
         return value
-    raise Inexpressible("named lines")
+    words = value.split()
+    numbers = [w for w in words if re.fullmatch(r"-?[0-9]+", w)]
+    names = [w for w in words if w != "span" and w not in numbers]
+    if len(names) != 1:
+        raise Inexpressible("line " + value)
+    if "span" in words:
+        return "t:%s:%s" % (names[0], (numbers + ["1"])[0])
+    return "n:%s:%s" % (names[0], (numbers + ["0"])[0])
 
 
 def cells(box):
     """The tracks of a grid, and where a box is in one."""
     out = []
     if box.get("grid-template-areas", "none") != "none":
-        raise Inexpressible("named areas")
+        raise Inexpressible("areas")
     for name, key in (("template-columns", "cols"), ("template-rows", "rows"), ("auto-columns", "acols"), ("auto-rows", "arows")):
         out += tracks(box, "grid-" + name, key)
     flow = box.get("grid-auto-flow", "row")

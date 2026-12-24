@@ -1,0 +1,90 @@
+// Ported from nsh crates/nsh-core/src/scroll.rs and crates/nsh-platform-linux/src/scroll.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Wheels and touchpads. Deltas are positive toward the end of the content.
+namespace scrolling
+
+/// A share of a notch below this comes from a wheel of high resolution, which is smooth already.
+priv const WHOLE_NOTCH: f64 = 0.999
+
+/// A touchpad starts to scroll the view. It ends with `wheel_end` or `wheel_settle`; what `wheel`
+/// gets without this is a mouse wheel.
+pub fn State.wheel_begin(mut s: State, now: f64) {
+    if !s.behavior.enabled { return }
+    interrupt(mut s)
+    s.phase = .Wheel { last: now, total: 0.0, gesture: true, to: pos(s), glide: WheelGlide {} }
+    note(mut s, .DragStart(s.reported()))
+}
+
+/// Scrolls by `by` points at once, never past an edge. A mouse wheel has come to rest 150 ms after
+/// the last of these, and a snapping view then moves on to a snap point.
+pub fn State.wheel(mut s: State, by: layout.Point, now: f64) { wheel_by(mut s, by, false, now) }
+
+/// Scrolls by `by` points on the curve of `WheelGlide`. Notches add up where the view is headed, not
+/// where it has got to.
+pub fn State.wheel_smooth(mut s: State, by: layout.Point, now: f64) { wheel_by(mut s, by, true, now) }
+
+/// One notch of a mouse wheel, of `by` points where the platform scrolls `line` points a notch. A
+/// view with a `wheel_line` of its own scrolls that instead. Whole notches glide, and so do parts of
+/// one with `smooth_wheel`, except with `reduce_motion` and in views that snap, page or zoom.
+pub fn State.wheel_notch(mut s: State, by: layout.Point, line: layout.Point, reduce_motion: bool, now: f64) {
+    let own = s.behavior.wheel_line
+    let d = layout.Point { x: in_lines(by.x, line.x, own), y: in_lines(by.y, line.y, own) }
+    let whole = is_whole(by.x, line.x) || is_whole(by.y, line.y)
+    let steps = s.behavior.zooms() || s.behavior.snaps() || s.behavior.paging
+    wheel_by(mut s, d, !reduce_motion && !steps && (whole || s.behavior.smooth_wheel), now)
+}
+
+priv fn in_lines(d: f64, line: f64, own: f64) -> f64 { if own > 0.0 && line > 0.0 { d * own / line } else { d } }
+
+priv fn is_whole(d: f64, line: f64) -> bool { line > 0.0 && d.abs() >= line * WHOLE_NOTCH }
+
+/// Past an edge, where a refresh shows, a wheel only moves back.
+priv fn wheel_step(at: f64, d: f64, min: f64, max: f64) -> f64 { held(at + d, min.min(at), max.max(min).max(at)) }
+
+priv fn wheel_by(mut s: State, by: layout.Point, smooth: bool, now: f64) {
+    if !s.behavior.enabled || !by.x.is_finite() || !by.y.is_finite() { return }
+    let gesture = false
+    let total = 0.0
+    let going: Option<WheelGlide> = .None
+    let from = pos(s)
+    match s.phase {
+        .Wheel { total: t, gesture: g, to, glide, .. } => {
+            total = t
+            gesture = g
+            if smooth && !g {
+                from = to
+                if now < glide.end() { going = .Some(glide) }
+            }
+        }
+        _ => interrupt(mut s)
+    }
+    let d = wheel_delta(s, by)
+    let r = rest(s)
+    let to = layout.Point { x: wheel_step(from.x, d.x, r.lo.x, r.hi.x), y: wheel_step(from.y, d.y, r.lo.y, r.hi.y) }
+    let glides = smooth && !gesture
+    let glide = if !glides { WheelGlide {} }
+        else if going is .Some(g) { g.retargeted(from, to, now) }
+        else { WheelGlide.new(pos(s), to, now) }
+    s.phase = .Wheel { last: now, total: total + along(d, s.horizontal), gesture, to, glide }
+    if glides { s.pin = .None } else {
+        let before = s.offset()
+        move_to(mut s, to, now)
+        pin_edge(mut s, before)
+    }
+}
+
+/// The scroll of a touchpad ended at `velocity`, points per millisecond along the offset, or the
+/// platform told that a mouse wheel rests. A snapping view moves on in the direction it went.
+pub fn State.wheel_end(mut s: State, velocity: layout.Point, now: f64) { end_wheel(mut s, velocity, true, now) }
+
+/// The scroll of a touchpad ended with its momentum spent, as where the system glides by itself. A
+/// snapping view settles on the nearest snap point.
+pub fn State.wheel_settle(mut s: State, now: f64) { end_wheel(mut s, layout.Point {}, false, now) }
+
+priv fn end_wheel(mut s: State, velocity: layout.Point, on: bool, now: f64) {
+    if s.phase is .Wheel { total, gesture, .. } {
+        s.phase = .Idle
+        if gesture { note(mut s, .DragEnd(s.reported())) }
+        let v = wheel_delta(s, velocity)
+        release(mut s, v, if on && v.x == 0.0 && v.y == 0.0 { onward(total) } else { 0.0 }, now)
+    }
+}

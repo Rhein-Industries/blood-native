@@ -1,0 +1,164 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/{view/keys,commands/base}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Where the cursor goes by a character, a word, a block or the document. Lines depend on how the
+/// text is laid out, see [[prose.Page]].
+namespace prose
+
+@derive(Copy, Eq, Show) pub enum Unit {
+    /// What reads as one character, though it may be made of several.
+    Char
+    Word
+    /// To the start or end of the paragraph.
+    Block
+    Document
+}
+
+/// The selection after moving the cursor. With `extend` the other end stays.
+pub fn Editor.moved(e: Editor, unit: Unit, to: richtext.Direction, extend: bool = false) -> richtext.Selection {
+    let forward = to == .Forward
+    let doc = e.doc()
+    let s = e.schema()
+    let selection = e.selection()
+    if unit == .Document {
+        let end = if forward { richtext.Selection.at_end(doc) } else { richtext.Selection.at_start(doc) }
+        return if extend { stretched(doc, selection, end.head()) } else { end }
+    }
+    if extend { return stretched(doc, selection, next_place(doc, s, selection.head(), unit, forward)) }
+    if !selection.is_empty() {
+        if selection is .Text { .. } && unit == .Char { return richtext.Selection.cursor_at(if forward { selection.to() } else { selection.from() }) }
+        if !(selection is .Text { .. }) {
+            // Beyond everything there is nothing, so then it is the first or the last place.
+            return beside(doc, s, if forward { selection.to() } else { selection.from() }, forward) ?? if forward { richtext.Selection.at_end(doc) } else { richtext.Selection.at_start(doc) }
+        }
+    }
+    let at = selection.head()
+    if step_in_block(doc, s, at, unit, forward) is .Some(next) { return richtext.Selection.cursor_at(next) }
+    let p = doc.resolve(at) ?? return selection
+    let edge = if !p.parent().is_textblock() || p.depth == 0 { at } else if forward { p.after(p.depth) } else { p.before(p.depth) }
+    beside(doc, s, edge, forward, p.parent().is_textblock()) ?? selection
+}
+
+/// From the anchor of a selection to a new head.
+priv fn stretched(doc: richtext.Node, selection: richtext.Selection, head: u64) -> richtext.Selection { selected(doc, selection.anchor(), head) }
+
+/// What is selected between two places: text, or whole cells when they are in different ones of a table.
+priv fn selected(doc: richtext.Node, anchor: u64, head: u64) -> richtext.Selection {
+    if richtext.Selection.cells_around(doc, anchor, head) is .Some(cells) { return cells }
+    let text = richtext.Selection.between(doc, anchor, head)
+    text.fitted_to_tables(doc) ?? text
+}
+
+/// The next place outside of a block: a gap next to what has no text, a node, or text.
+priv fn beside(doc: richtext.Node, s: richtext.Schema, pos: u64, forward: bool, is_leaving: bool = false) -> Option<richtext.Selection> {
+    let direction: richtext.Direction = if forward { .Forward } else { .Backward }
+    if richtext.find_gap(doc, s, pos, direction, !is_leaving) is .Some(gap) { return .Some(.Gap { pos: gap }) }
+    richtext.Selection.find_from(doc, pos, direction)
+}
+
+/// Where the head of a selection goes, in this block or the next text.
+priv fn next_place(doc: richtext.Node, s: richtext.Schema, at: u64, unit: Unit, forward: bool) -> u64 {
+    if step_in_block(doc, s, at, unit, forward) is .Some(to) { return to }
+    let p = doc.resolve(at) ?? return at
+    let edge = if !p.parent().is_textblock() || p.depth == 0 { at } else if forward { p.after(p.depth) } else { p.before(p.depth) }
+    let direction: richtext.Direction = if forward { .Forward } else { .Backward }
+    match richtext.Selection.find_from(doc, edge, direction, true) { .Some(next) => next.head(), .None => at }
+}
+
+/// Where a step ends inside the textblock that holds `at`; none at its edge or outside of text.
+priv fn step_in_block(doc: richtext.Node, s: richtext.Schema, at: u64, unit: Unit, forward: bool) -> Option<u64> {
+    let p = doc.resolve(at) ?? return .None
+    let block = p.parent()
+    if !block.is_textblock() { return .None }
+    let start = p.start(p.depth)
+    let size = block.content().size()
+    if (if forward { p.parent_offset >= size } else { p.parent_offset == 0 }) { return .None }
+    if unit == .Block || unit == .Document { return .Some(if forward { start + size } else { start }) }
+    let text = block.text_between(s, 0, size, "", .Some(LEAF))
+    let byte = richtext.utf16_to_byte(text, p.parent_offset)
+    let to = if unit == .Word { if forward { word_end(text, byte) } else { word_start(text, byte) } }
+        else if forward { std.text.next_grapheme(text, byte) } else { std.text.prev_grapheme(text, byte) }
+    .Some(start + richtext.utf16_len(text[0..to]))
+}
+
+/// What an image or another node in a text counts as.
+priv const LEAF: str = "\u{fffc}"
+
+/// Where Backspace goes in a script that is typed sign by sign, such as Hindi, Thai or Arabic: over the
+/// last sign of a character alone. None where the whole character goes.
+priv fn typed_last(doc: richtext.Node, s: richtext.Schema, at: u64) -> Option<u64> {
+    let p = doc.resolve(at) ?? return .None
+    if !p.parent().is_textblock() || p.parent_offset == 0 { return .None }
+    let text = p.parent().text_between(s, 0, p.parent_offset, "", .Some(LEAF))
+    let first = std.text.prev_grapheme(text, text.len())
+    let last = std.text.char_start_before(text, text.len())
+    let c = std.text.decode_char(text, first).c
+    let is_by_sign = (c >= 0x590 && c < 0x10a0) || (c >= 0x1780 && c < 0x1800)
+    if last > first && is_by_sign { .Some(at - richtext.utf16_len(text[last..text.len()])) } else { .None }
+}
+
+@derive(Copy, Eq) priv enum Class { Space, Word, Sign }
+
+priv fn class_of(c: u32) -> Class {
+    if c == 0xfffc { return .Sign }
+    if c < 128 { return if c <= 32 { .Space } else if std.text.is_ascii_alnum(c.to_u8()) || c == '_' { .Word } else { .Sign } }
+    let char = std.text.Char(c)
+    if std.text.is_whitespace(char) { .Space } else if (c >= 0x2010 && c <= 0x2027) || (c >= 0x3001 && c <= 0x3003) || c == 0xff0c || c == 0xff01 || c == 0xff1f { .Sign } else { .Word }
+}
+
+/// The end of the word after a place, past the space before it.
+priv fn word_end(text: str, from: u64) -> u64 {
+    let at = from
+    let seen: Option<Class> = .None
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let class = class_of(d.c)
+        if seen is .Some(first) { if class != first { break } } else if class != .Space { seen = .Some(class) }
+        at += d.len
+    }
+    at
+}
+
+/// The start of the word before a place.
+priv fn word_start(text: str, from: u64) -> u64 {
+    let at = from
+    let seen: Option<Class> = .None
+    while at > 0 {
+        let before = std.text.char_start_before(text, at)
+        let class = class_of(std.text.decode_char(text, before).c)
+        if seen is .Some(first) { if class != first { break } } else if class != .Space { seen = .Some(class) }
+        at = before
+    }
+    at
+}
+
+/// The word at a position, or the space or sign there, as a double click selects it.
+pub fn Editor.word_at(e: Editor, pos: u64) -> richtext.Selection {
+    let doc = e.state().doc()
+    let near = richtext.Selection.near(doc, pos)
+    let p = doc.resolve(near.head()) ?? return near
+    if !p.parent().is_textblock() || p.parent().content().is_empty() { return near }
+    let text = p.parent().text_between(e.state().schema(), 0, p.parent().content().size(), "", .Some(LEAF))
+    let at = richtext.utf16_to_byte(text, p.parent_offset)
+    let first = if at < text.len() { at } else { std.text.char_start_before(text, at) }
+    let class = class_of(std.text.decode_char(text, first).c)
+    let start = first
+    while start > 0 {
+        let before = std.text.char_start_before(text, start)
+        if class_of(std.text.decode_char(text, before).c) != class { break }
+        start = before
+    }
+    let end = first
+    while end < text.len() {
+        let d = std.text.decode_char(text, end)
+        if class_of(d.c) != class { break }
+        end += d.len
+    }
+    let base = p.start(p.depth)
+    richtext.Selection.text(base + richtext.utf16_len(text[0..start]), base + richtext.utf16_len(text[0..end]))
+}
+
+/// All the text of the block at a position, as a triple click selects it.
+pub fn Editor.block_at(e: Editor, pos: u64) -> richtext.Selection {
+    let near = richtext.Selection.near(e.state().doc(), pos)
+    let p = e.state().doc().resolve(near.head()) ?? return near
+    if p.parent().is_textblock() { richtext.Selection.text(p.start(p.depth), p.end(p.depth)) } else { near }
+}

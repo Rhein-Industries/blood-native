@@ -1,0 +1,334 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/core_keymap.rs, extensions/list_keymap.rs, extensions/code_block.rs and extensions/kit.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What Backspace, Delete, Enter, Tab and the arrows do at the edges of lists and blocks of code.
+namespace richtext
+
+/// Runs a command on the state that `whole` leaves, and adds what it does to `whole`.
+priv fn run_on(mut whole: Transaction, s: EditorState, command: Command) -> bool {
+    let now = state_at(s, whole.doc(), whole.selection(s.schema))
+    now.stored_marks = whole.stored_marks()
+    if !whole.transform.is_changed() && !whole.is_selection_set() { now.last_rule = s.last_rule.clone() }
+    let one = Out {}
+    if !run_command(now, command, mut one) { return false }
+    let .Some(tr) = one.tr else { return true }
+    add_transaction(mut whole, s.schema, tr)
+}
+
+/// Makes the first textblock of the document, or of a cell with nothing else in it, a default one when
+/// it is empty and is none.
+priv fn run_clear_first_block(s: EditorState, mut out: Out) -> bool {
+    if !s.selection.is_empty() { return false }
+    let at = resolve_in(s.doc, s.selection.anchor())
+    let parent = at.parent()
+    if at.depth == 0 || !parent.is_textblock() || parent.text_content(s.schema) != "" { return false }
+    let outer = resolve_in(s.doc, at.pos.saturating_sub(1))
+    let is_first = if outer.parent().kind.is_isolating() && outer.parent().len() == 1 { at.parent_offset == 0 } else { Selection.at_start(s.doc).from() == at.pos }
+    if !is_first { return false }
+    let m = at.node(at.depth - 1).content_match_at(s.schema, at.index(at.depth - 1))
+    if m is .Some(x) && x.default_type(s.schema) == .Some(parent.kind) { return false }
+    run_clear_nodes(s, mut out)
+}
+
+// Lists.
+
+/// Whether the cursor comes right after a list, or is right inside one.
+priv fn has_list_before(s: EditorState, lists: Vec<str>) -> bool {
+    let name = resolve_in(s.doc, s.selection.anchor().saturating_sub(2)).parent().kind.name(s.schema)
+    lists.any({ l => l == name })
+}
+
+/// Backspace at the start of a block after a list puts it at the end of the text of the list's last
+/// item. At the start of an item it takes the item out of the list.
+priv fn run_backspace_in_list(s: EditorState, item: NodeType, lists: Vec<str>, mut out: Out) -> bool {
+    if run_undo_input_rule(s, mut out) { return true }
+    if !s.selection.is_empty() { return false }
+    let in_item = s.is_node_active(item)
+    if !in_item && has_list_before(s, lists) { return move_after_last_item(s, item, mut out) }
+    let from = resolve_in(s.doc, s.selection.from())
+    if !in_item || from.parent_offset != 0 || from.depth < 1 { return false }
+    if from.node(from.depth - 1).kind != item || from.index(from.depth - 1) != 0 { return false }
+    run_lift_list_item(s, item, mut out)
+}
+
+priv fn move_after_last_item(s: EditorState, item: NodeType, mut out: Out) -> bool {
+    let anchor = resolve_in(s.doc, s.selection.anchor())
+    if anchor.depth == 0 { return false }
+    let before = anchor.before(anchor.depth)
+    if before == 0 { return false }
+    let list = resolve_in(s.doc, before - 1)
+    let last: Option<u64> = .None
+    let w = list.parent().walk_all()
+    while w.next() { if w.node().kind == item { last = .Some(w.pos()) } }
+    let inside = resolve_in(s.doc, list.start(list.depth) + (last ?? return false) + 1)
+    let target = inside.end(inside.depth)
+    let tr = s.tr()
+    let block = anchor.parent().to_owned()
+    if (try tr.transform.delete(s.schema, before, anchor.after(anchor.depth))) is .Err(_) { return false }
+    if (try tr.transform.insert(s.schema, target, [block])) is .Err(_) { return false }
+    select_in(mut tr, Selection.cursor_at(target + 1))
+    // Where the text cannot be joined, the block stays the last of the item.
+    let _ = run_on(mut tr, s, .JoinTextBackward)
+    put(mut out, move tr)
+    true
+}
+
+/// The innermost item around the selection, as nsh and Tiptap count it: a position in the text less
+/// than its depth in the item before it, and its depth.
+@derive(Copy) priv struct ItemPlace { pos: u64, depth: u64 }
+
+priv fn item_place(s: EditorState, item: NodeType) -> Option<ItemPlace> {
+    let from = resolve_in(s.doc, s.selection.from())
+    let d = from.depth
+    while d > 0 {
+        if from.node(d).kind == item { return .Some(ItemPlace { pos: from.pos - (from.depth - d), depth: d }) }
+        d -= 1
+    }
+    .None
+}
+
+/// How deep the item after the one the selection is in is.
+priv fn next_item_depth(s: EditorState, item: NodeType) -> Option<u64> {
+    let place = item_place(s, item) ?? return .None
+    if place.pos + 4 > s.doc.content.size { return .None }
+    let at = resolve_in(s.doc, place.pos + 4)
+    let d = std.num.min<u64>(at.depth, 20)
+    while d > 0 {
+        if at.node(d).kind == item { return .Some(d) }
+        d -= 1
+    }
+    .None
+}
+
+/// Delete at the end of a block that a list with items of several blocks comes after in the same item
+/// makes the items of that list ones of the outer list.
+priv fn run_hoist_nested_list(s: EditorState, item: NodeType, lists: Vec<str>, mut out: Out) -> bool {
+    if !s.selection.is_empty() { return false }
+    let from = resolve_in(s.doc, s.selection.from())
+    if !from.parent().is_textblock() || from.parent_offset != from.parent().content.size { return false }
+    let depth = from.depth
+    while depth > 0 && from.node(depth).kind != item { depth -= 1 }
+    if depth == 0 { return false }
+    let around = from.node(depth)
+    let index = from.index(depth)
+    if index + 1 >= around.len() { return false }
+    let next = around.child(index + 1)
+    let name = next.kind.name(s.schema)
+    if !(lists.any({ l => l == name }) || next.kind.is_in_group(s.schema, "list")) { return false }
+    if !next.content.nodes.any({ n => n.kind == item && n.len() > 1 }) { return false }
+    let start = from.after(from.depth)
+    if start + 1 > s.doc.content.size || resolve_in(s.doc, start).node_after() != .Some(next.to_owned()) { return false }
+    if !out.is_run { return true }
+    let tr = s.tr()
+    if (try tr.transform.delete(s.schema, start, start + next.size())) is .Err(_) { return false }
+    let target = tr.transform.mapping.map(from.after(depth), .After)
+    if (try tr.transform.insert(s.schema, target, next.content.nodes.clone())) is .Err(_) { return false }
+    let kept = s.selection.map(tr.doc(), s.schema, tr.transform.mapping)
+    select_in(mut tr, kept)
+    put(mut out, move tr)
+    true
+}
+
+/// Delete at the end of an item joins what comes after it: the next item, or the first one of a
+/// deeper list, taken out of that.
+priv fn run_delete_in_list(s: EditorState, item: NodeType, lists: Vec<str>, mut out: Out) -> bool {
+    if run_hoist_nested_list(s, item, lists, mut out) { return true }
+    if !s.selection.is_empty() || !s.is_node_active(item) || !is_at_end_of(s, item) { return false }
+    let .Some(place) = item_place(s, item) else { return run_join_item(s, .Forward, mut out) }
+    let .Some(next) = next_item_depth(s, item) else { return run_join_item(s, .Forward, mut out) }
+    if next < place.depth { return run_join_text(s, true, mut out) }
+    if next == place.depth { return run_join_item(s, .Forward, mut out) }
+    let to = s.selection.from() + 4
+    if to > s.doc.content.size { return false }
+    let tr = s.tr()
+    select_in(mut tr, Selection.near(s.doc, to))
+    if !run_on(mut tr, s, .Lift { node: item.name(s.schema).to_owned() }) || !run_on(mut tr, s, .JoinBackward) { return false }
+    put(mut out, move tr)
+    true
+}
+
+/// Tab at the start of a block after a list makes the block the last of the list's last item.
+priv fn run_move_into_list(s: EditorState, item: NodeType, lists: Vec<str>, mut out: Out) -> bool {
+    if !s.selection.is_empty() { return false }
+    let from = resolve_in(s.doc, s.selection.from())
+    if from.parent_offset != 0 || !from.parent().is_textblock() || from.depth == 0 || s.is_node_active(item) { return false }
+    let index = from.index(from.depth - 1)
+    if index == 0 { return false }
+    let list = from.node(from.depth - 1).child(index - 1)
+    let name = list.kind.name(s.schema)
+    if !lists.any({ l => l == name }) || list.len() == 0 { return false }
+    let last = list.child(list.len() - 1)
+    if last.kind != item || !last.can_replace(s.schema, last.len(), last.len(), Fragment.of([from.parent().to_owned()]), 0, 1) { return false }
+    if !out.is_run { return true }
+    let start = from.before(from.depth)
+    let tr = s.tr()
+    if (try tr.transform.delete(s.schema, start, from.after(from.depth))) is .Err(_) { return false }
+    if (try tr.transform.insert(s.schema, start - 2, [from.parent().to_owned()])) is .Err(_) { return false }
+    select_in(mut tr, Selection.cursor_at(start - 1))
+    send(mut out, move tr)
+    true
+}
+
+// Blocks of code.
+
+/// The cursor, when it is right inside a node of a type.
+priv fn cursor_right_in(s: EditorState, kind: NodeType) -> Option<ResolvedPos> from { s } {
+    let at = resolve_in(s.doc, s.selection.from())
+    if s.selection.is_empty() && at.parent().kind == kind { .Some(at) } else { .None }
+}
+
+priv fn run_backspace_in_code(s: EditorState, kind: NodeType, mut out: Out) -> bool {
+    let .Some(at) = cursor_right_in(s, kind) else { return false }
+    (at.pos == 1 || at.parent().content.size == 0) && run_clear_nodes(s, mut out)
+}
+
+priv fn run_leave_code_by_enter(s: EditorState, kind: NodeType, mut out: Out) -> bool {
+    let .Some(at) = cursor_right_in(s, kind) else { return false }
+    if at.parent_offset != at.parent().content.size || !at.parent().text_content(s.schema).ends_with("\n\n") { return false }
+    let tr = s.tr()
+    if (try tr.transform.delete(s.schema, at.pos - 2, at.pos)) is .Err(_) || !run_on(mut tr, s, .ExitCode) { return false }
+    put(mut out, move tr)
+    true
+}
+
+/// Puts in a default textblock at `pos` where one can be.
+priv fn run_add_default_block(s: EditorState, pos: u64, mut out: Out) -> bool {
+    let at = resolve_in(s.doc, pos)
+    let .Some(m) = at.parent().content_match_at(s.schema, at.index(at.depth)) else { return false }
+    let .Some(kind) = m.default_type(s.schema) else { return false }
+    kind.is_textblock() && add_block(s, kind, pos, mut out)
+}
+
+priv fn run_leave_code_up(s: EditorState, kind: NodeType, mut out: Out) -> bool {
+    let .Some(at) = cursor_right_in(s, kind) else { return false }
+    at.parent_offset == 0 && at.depth > 0 && at.before(at.depth) == 0 && run_add_default_block(s, 0, mut out)
+}
+
+priv fn run_leave_code_down(s: EditorState, kind: NodeType, mut out: Out) -> bool {
+    let .Some(at) = cursor_right_in(s, kind) else { return false }
+    if at.depth == 0 || at.parent_offset != at.parent().content.size { return false }
+    let after = at.after(at.depth)
+    if s.doc.node_at(after) is .None { return run_exit_code(s, mut out) }
+    let tr = s.tr()
+    select_in(mut tr, Selection.near(s.doc, after))
+    put(mut out, move tr)
+    true
+}
+
+priv fn spaces(count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(" ") }
+    out
+}
+
+/// The text of the selection, a line break for what is not text.
+priv fn selected_text(s: EditorState) -> str { s.doc.text_between(s.schema, s.selection.from(), s.selection.to(), "\n", .Some("\n")) }
+
+priv fn put_selected_text(s: EditorState, text: str, mut out: Out) -> bool {
+    let tr = s.tr()
+    let (from, to) = (s.selection.from(), s.selection.to())
+    let is_done = if text == "" { !((try tr.transform.delete(s.schema, from, to)) is .Err(_)) } else { !((try tr.transform.replace_with(s.schema, from, to, [s.schema.text(text, [])])) is .Err(_)) }
+    if is_done { put(mut out, move tr) }
+    is_done
+}
+
+priv fn run_indent_code(s: EditorState, kind: NodeType, size: u64, mut out: Out) -> bool {
+    if resolve_in(s.doc, s.selection.from()).parent().kind != kind { return false }
+    if !out.is_run { return true }
+    let indent = spaces(size)
+    if !s.selection.is_empty() { return put_selected_text(s, std.text.join(selected_text(s).split("\n").map({ line => "$indent$line" }), "\n"), mut out) }
+    let tr = s.tr()
+    if (try tr.insert_text(s.schema, indent)) is .Err(_) { return false }
+    put(mut out, move tr)
+    true
+}
+
+/// How many spaces a line starts with, at most `most`.
+priv fn indent_of(line: str, most: u64) -> u64 {
+    let n: u64 = 0
+    while n < most && line[n..line.len()].starts_with(" ") { n += 1 }
+    n
+}
+
+priv fn run_outdent_code(s: EditorState, kind: NodeType, size: u64, mut out: Out) -> bool {
+    let from = resolve_in(s.doc, s.selection.from())
+    if from.parent().kind != kind { return false }
+    if !out.is_run { return true }
+    if !s.selection.is_empty() {
+        return put_selected_text(s, std.text.join(selected_text(s).split("\n").map({ line => line[indent_of(line, size)..line.len()].clone() }), "\n"), mut out)
+    }
+    let start = from.start(from.depth)
+    let text = from.parent().text_between(s.schema, 0, from.parent().content.size, "\n", .Some("\n"))
+    for line in text.split("\n") {
+        let end = start + utf16_len(line)
+        if end < from.pos {
+            start = end + 1
+            continue
+        }
+        let count = indent_of(line, size)
+        if count == 0 { return true }
+        let tr = s.tr()
+        if (try tr.transform.delete(s.schema, start, start + count)) is .Err(_) { return false }
+        if from.pos - start <= count { select_in(mut tr, Selection.cursor_at(start)) }
+        put(mut out, move tr)
+        return true
+    }
+    true
+}
+
+// Rules across the page.
+
+/// Puts in a node that is a line across the page and the selection after it, in a new block when
+/// there is nothing after it.
+priv fn run_insert_divider(s: EditorState, kind: NodeType, mut out: Out) -> bool {
+    let from = resolve_in(s.doc, s.selection.from())
+    let is_fit = false
+    for d in 0..from.depth + 1 { if from.node(d).can_replace_with(s.schema, from.index(d), from.index(d), kind, []) { is_fit = true } }
+    if !is_fit { return false }
+    let .Some(rule) = (try kind.create(s.schema, Attrs.new(), Fragment.new(), [])).ok() else { return false }
+    let start = if s.selection is .Node { .. } { s.selection.to() } else { s.selection.from() }
+    let tr = s.tr()
+    if !tr.insert_nodes(s.schema, start, s.selection.to(), Fragment.of([rule])) { return false }
+    let after = resolve_in(tr.doc(), tr.selection(s.schema).to())
+    if after.node_after() is .Some(next) {
+        if next.is_textblock() { select_in(mut tr, Selection.cursor_at(after.pos + 1)) }
+        else if next.is_block() { select_found(mut tr, Selection.node_at(after.doc(), after.pos)) }
+        else { select_in(mut tr, Selection.cursor_at(after.pos)) }
+    } else {
+        let end = after.end(after.depth)
+        if after.parent().kind.content_match().default_type(s.schema) is .Some(block) {
+            if block.create_and_fill(s.schema, Attrs.new(), Fragment.new(), []) is .Some(node) {
+                if (try tr.transform.insert(s.schema, end, [node])) is .Ok(_) { select_in(mut tr, Selection.cursor_at(end + 1)) }
+            }
+        }
+    }
+    send(mut out, move tr)
+    true
+}
+
+// Marks and gaps.
+
+priv fn run_leave_mark(s: EditorState, mut out: Out) -> bool {
+    let at = resolve_in(s.doc, s.selection.cursor() ?? return false)
+    if at.pos != at.end(at.depth) || !at.parent().inline_content() { return false }
+    let marks = s.stored_marks ?? at.marks()
+    let i = marks.find_index({ m => m.kind.is_exitable() }) ?? return false
+    let tr = s.tr()
+    tr.remove_stored_mark(s.schema, .Mark { mark: marks[i].clone() })
+    put(mut out, move tr)
+    true
+}
+
+priv fn run_fill_gap(s: EditorState, mut out: Out) -> bool {
+    if !(s.selection is .Gap { .. }) { return false }
+    let from = resolve_in(s.doc, s.selection.from())
+    let m = from.parent().content_match_at(s.schema, from.index(from.depth)) ?? return false
+    let kinds = m.find_wrapping(s.schema, s.schema.text_type()) ?? return false
+    let content = Fragment.new()
+    kinds.reverse()
+    for kind in kinds { content = Fragment.of([kind.create_and_fill(s.schema, Attrs.new(), content, []) ?? return false]) }
+    let tr = s.tr()
+    if (try tr.transform.replace(s.schema, from.pos, from.pos, Slice.new(content, 0, 0))) is .Err(_) { return false }
+    let inside = Selection.near(tr.doc(), from.pos + 1)
+    select_in(mut tr, inside)
+    put(mut out, move tr)
+    true
+}

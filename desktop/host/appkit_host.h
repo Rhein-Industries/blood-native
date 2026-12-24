@@ -133,11 +133,12 @@ void bn_wake_appkit(void); /* any loop of AppKit's gets an event that means noth
 void bn_after_changes(void (^what)(void)); /* once bn_apply is through with its buffer */
 BOOL bn_is_shown(void);  /* the app has drawn for the first time; the window may be hidden all the same */
 
-/* appkit_app.m. The package `system` uses the first five. */
+/* appkit_app.m. The package `system` uses the first six, but not how long a logout waits. */
 extern double bn_logout_seconds; /* how long a logout waits for the app */
 extern id<NSApplicationDelegate> bn_companion; /* what AppKit asks an app and this host does not answer goes to it */
 enum { BN_MODE_NORMAL, BN_MODE_ZOOMED, BN_MODE_FULL };
 void bn_set_mode(uint8_t mode);
+BOOL bn_is_turning(void); /* it is on its way into the full screen or out of it */
 void bn_show_window(BOOL on); /* to the front, or away while the app runs on */
 void bn_set_menu_bar(NSMenu *bar, NSMenu *window); /* `window` lists the windows. With nil the standard menus */
 void bn_app_begin(NSString *name); /* before the first window */

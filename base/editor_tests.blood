@@ -1,0 +1,381 @@
+namespace base
+
+priv struct Sheet { code: EditorState, heard: Vec<EditorEvent> = [], items: Vec<EditorItem> = [], rows: u64 = 0, wide: f64 = 500.0, folding: bool = true }
+
+impl rig.App<EditorMsg> for Sheet {
+    fn draw(s: Self, mut v: native.View<EditorMsg>) {
+        let own = style.new().w(s.wide)
+        if s.rows == 0 { own = (move own).h(200.0) }
+        editor(mut v, "code", s.code, label: "Text", folding: s.folding, max_rows: s.rows, style: move own) { move m => move m }
+    }
+    fn on(mut s: Self, move msg: EditorMsg, mut cx: native.Cx<EditorMsg>) {
+        for e in s.code.update(move msg, mut cx) {
+            if e is .Complete { .. } && !s.items.is_empty() { s.code.offer(s.items.clone()) }
+            s.heard.push(e.clone())
+        }
+    }
+}
+
+priv fn sheet(text: str, move setup: EditorSetup = EditorSetup {}) -> Sheet { Sheet { code: EditorState.new(text, move setup) } }
+priv fn body() -> u64 { native.id(["code", "text"]) }
+
+/// The test's app with the focus in the editor.
+priv fn begin(move s: Sheet) -> rig.Rig<Sheet, EditorMsg> needs { native.Gauge } {
+    let r = rig.start<Sheet, EditorMsg>(move s)
+    r.move_focus(body())
+    r.wait(1.0)
+    r
+}
+
+/// The left part of the character at `line` and `column`, in the editor.
+priv fn spot(r: rig.Rig<Sheet, EditorMsg>, line: u64, column: u64) -> layout.Point {
+    let s = r.app.state.code
+    let gutter = r.frame(["code", "text"]).w - s.room.w
+    layout.Point { x: gutter + PAD + (column.to_f64() + 0.3) * s.rows.widths.cell - s.scroll.x, y: (line.to_f64() + 0.5) * s.line - s.scroll.y }
+}
+
+priv fn point_at(mut r: rig.Rig<Sheet, EditorMsg>, phase: native.Phase, at: layout.Point, mods: u32 = 0, clicks: u32 = 1) needs { native.Gauge } {
+    r.send(body(), .Pointer(native.Pointer { phase, at, mods, clicks }))
+}
+
+priv fn carets(r: rig.Rig<Sheet, EditorMsg>) -> Vec<(u64, u64)> { [(one.anchor, one.head) for one in r.app.state.code.model().selections().all().view_of()] }
+
+/// Lets `n` frames pass, as a platform gives them while something moves.
+priv fn frames(mut r: rig.Rig<Sheet, EditorMsg>, n: u64) needs { native.Gauge } {
+    for _ in 0..n { r.wait(16.0); r.signal(.Frame) }
+}
+
+priv fn said_carets(r: rig.Rig<Sheet, EditorMsg>) -> str { std.text.join(["${c.0}-${c.1}" for c in carets(r)], " ") }
+
+test "typing goes in at the caret, and keys edit" {
+    provide { native.Gauge.Estimate } {
+        let r = begin(sheet("ab\ncd"))
+        r.send(body(), .Typed("x"))
+        r.key("ArrowDown")
+        r.key("End")
+        r.key("Enter")
+        r.send(body(), .Typed("é"))
+        assert r.app.state.code.text() == "xab\ncd\né"
+        r.key("z", native.CTRL)
+        assert r.app.state.code.text() == "xab\ncd\n"
+        assert r.has_text("cd") && r.has_text("3")
+        assert r.app.state.heard.any { e => e is .Changed }
+        let a = r.access(["code", "text"])
+        assert a.label == "Text" && a.value.is_empty() && a.hint == "Line 3 of 3, column 1"
+    }
+}
+
+test "a press places the caret, a drag selects, and more presses take words and lines" {
+    provide { native.Gauge.Estimate } {
+        let r = begin(sheet("one two\nthree four"))
+        point_at(mut r, .Down, spot(r, 1, 0))
+        assert said_carets(r) == "8-8"
+        point_at(mut r, .Move, spot(r, 0, 4))
+        point_at(mut r, .Up, spot(r, 0, 4))
+        assert said_carets(r) == "8-4"
+        point_at(mut r, .Down, spot(r, 0, 5), 0, 2)
+        point_at(mut r, .Up, spot(r, 0, 5), 0, 2)
+        assert r.app.state.code.model().selected_text() == "two"
+        point_at(mut r, .Down, spot(r, 0, 5), 0, 3)
+        point_at(mut r, .Up, spot(r, 0, 5), 0, 3)
+        assert r.app.state.code.model().selected_text() == "one two\n"
+        // Moves without a press do nothing.
+        point_at(mut r, .Move, spot(r, 1, 5))
+        assert r.app.state.code.model().selected_text() == "one two\n"
+        point_at(mut r, .Down, spot(r, 0, 0))
+        point_at(mut r, .Up, spot(r, 0, 0))
+        point_at(mut r, .Down, spot(r, 1, 0), native.ALT)
+        point_at(mut r, .Up, spot(r, 1, 0), native.ALT)
+        assert carets(r).len() == 2
+        r.send(body(), .Typed("_"))
+        assert r.app.state.code.text() == "_one two\n_three four"
+        r.key("Escape")
+        assert carets(r).len() == 1
+    }
+}
+
+test "a drag out of the text scrolls on for as long as it is held" {
+    provide { native.Gauge.Estimate } {
+        let text = ""
+        for i in 0..100u32 { text.push("line $i\n") }
+        let r = begin(sheet(text))
+        point_at(mut r, .Down, spot(r, 1, 0))
+        let below = spot(r, 1, 3)
+        below.y = 260.0
+        point_at(mut r, .Move, below)
+        assert r.app.state.code.scroll.y == 0.0
+        frames(mut r, 30)
+        let far = r.app.state.code.scroll.y
+        assert far > 100.0
+        let head = r.app.state.code.position().0
+        assert head > 10
+        point_at(mut r, .Up, below)
+        frames(mut r, 10)
+        assert r.app.state.code.scroll.y == far
+    }
+}
+
+test "what an input method composes shows at the caret and goes in once" {
+    provide { native.Gauge.Estimate } {
+        let r = begin(sheet("ab"))
+        r.key("ArrowRight")
+        r.send(body(), .Compose { text: "に", from: 3, to: 3 })
+        assert r.app.state.code.text() == "ab" && r.has_text("に")
+        // The keys are the input method's.
+        r.key("ArrowRight")
+        r.send(body(), .Compose { text: "", from: 0, to: 0 })
+        r.send(body(), .Typed("日"))
+        assert r.app.state.code.text() == "a日b" && r.app.state.code.position() == (0, 2)
+        assert r.app.state.code.model().composition() is .None
+    }
+}
+
+test "copy, cut and paste, also of whole lines" {
+    provide { native.Gauge.Estimate } {
+        let r = begin(sheet("one\ntwo\n"))
+        r.key("x", native.CTRL)
+        assert r.app.state.code.text() == "two\n"
+        assert r.asked.any { c => if c is .Copy(text) { text == "one\n" } else { false } }
+        r.key("ArrowDown")
+        r.key("v", native.CTRL)
+        assert r.asked.any { c => if c is .Paste(id) { id == body() } else { false } }
+        r.send(body(), .Paste("one\n"))
+        assert r.app.state.code.text() == "two\none\n"
+        r.key("a", native.CTRL)
+        r.send(body(), .Paste("x"))
+        assert r.app.state.code.text() == "x"
+    }
+}
+
+test "an editor to read only does not change and lets Tab go" {
+    provide { native.Gauge.Estimate } {
+        let r = begin(sheet("one", read_only: true))
+        r.send(body(), .Typed("x"))
+        r.key("Delete")
+        r.send(body(), .Paste("x"))
+        assert r.app.state.code.text() == "one"
+        r.key("ArrowRight", native.SHIFT)
+        assert r.app.state.code.model().selected_text() == "o"
+        assert editor_meaning(r.app.state.code, native.Key { key: "Tab" }, native.Env {}) is .None
+        assert editor_meaning(sheet("one").code, native.Key { key: "Tab" }, native.Env {}) is .Some(_)
+    }
+}
+
+test "the search panel finds, counts, replaces and closes" {
+    provide { native.Gauge.Estimate } {
+        let r = begin(sheet("cat dog cat\nCAT concat"))
+        r.key("f", native.CTRL)
+        let query = native.id(["code", "search", "find", "query"])
+        assert r.focus == .Some(query)
+        r.send(query, .Text("cat"))
+        assert r.has_text("1 of 4") && r.app.state.code.model().selected_text() == "cat"
+        r.send(query, .Submit)
+        assert r.has_text("2 of 4")
+        r.press(["code", "search", "find", "previous"])
+        r.press(["code", "search", "find", "previous"])
+        assert r.has_text("4 of 4")
+        r.press(["code", "search", "find", "word"])
+        r.press(["code", "search", "find", "case"])
+        assert r.app.state.code.model().matches().len() == 2
+        assert !r.shows(["code", "search", "replace"])
+        r.press(["code", "search", "find", "expand"])
+        r.send(native.id(["code", "search", "replace", "with"]), .Text("cow"))
+        r.press(["code", "search", "find", "next"])
+        r.press(["code", "search", "replace", "one"])
+        assert r.app.state.code.text() == "cow dog cat\nCAT concat"
+        r.press(["code", "search", "replace", "all"])
+        assert r.app.state.code.text() == "cow dog cow\nCAT concat" && r.has_text("No results")
+        r.move_focus(query)
+        r.key("Escape")
+        assert !r.shows(["code", "search"]) && r.focus == .Some(body())
+        r.key("z", native.CTRL)
+        assert r.app.state.code.text() == "cow dog cat\nCAT concat"
+    }
+}
+
+test "folds close and open by their marks, by keys, and when the caret goes in" {
+    provide { native.Gauge.Estimate } {
+        let r = begin(sheet("fn a\n  one\n  two\nfn b\n  three"))
+        r.key("[", native.CTRL | native.SHIFT)
+        assert r.app.state.code.folded().len() == 1 && !r.has_text("one") && r.has_text("fn b")
+        // Down goes past the fold.
+        r.key("ArrowDown")
+        assert r.app.state.code.position().0 == 3
+        r.send(r.labelled(.Button, "Unfold line 1") ?? 0, .Press {})
+        assert r.has_text("  one")
+        r.app.state.code.fold_all()
+        assert r.app.state.code.folded().len() == 2
+        r.app.state.code.go_to(2)
+        assert r.app.state.code.folded().len() == 1
+        r.app.state.code.unfold_all()
+        assert r.app.state.code.folded().is_empty()
+    }
+}
+
+test "completions open while typing, narrow, and go in at every caret" {
+    provide { native.Gauge.Estimate } {
+        let s = sheet("", completes: true)
+        s.items = [EditorItem { label: "print" }, EditorItem { label: "private" }, EditorItem { label: "for", insert: "for $${1:x} in $$2 {\n\t$$0\n}", snippet: true }]
+        let r = begin(move s)
+        r.send(body(), .Typed("p"))
+        assert r.shows(["code", "list"]) && r.access(["code", "list", "i0"]).label == "print"
+        r.send(body(), .Typed("r"))
+        r.send(body(), .Typed("i"))
+        r.send(body(), .Typed("v"))
+        assert !r.shows(["code", "list", "i1"])
+        r.key("Backspace")
+        r.key("ArrowDown")
+        assert r.access(["code", "list", "i1"]).selected == .Yes
+        r.key("Enter")
+        assert r.app.state.code.text() == "private" && !r.shows(["code", "list"])
+        r.key("Enter")
+        r.send(body(), .Typed("f"))
+        r.key("Tab")
+        assert r.app.state.code.text() == "private\nfor x in  {\n    \n}" && r.app.state.code.model().selected_text() == "x"
+        r.send(body(), .Typed("k"))
+        r.key("Escape")
+        r.key("Tab")
+        r.send(body(), .Typed("ks"))
+        // The places are given up: Tab indents.
+        assert r.app.state.code.text() == "private\nfor k   ks in  {\n    \n}"
+    }
+}
+
+test "a snippet's places are gone through with Tab" {
+    provide { native.Gauge.Estimate } {
+        let s = sheet("", completes: true)
+        s.items = [EditorItem { label: "for", insert: "for $${1:x} in $$2 { $$1 }$$0", snippet: true }]
+        let r = begin(move s)
+        r.send(body(), .Typed("f"))
+        r.key("Tab")
+        assert carets(r).len() == 2
+        s_type(mut r, "ab")
+        r.key("Tab")
+        s_type(mut r, "list")
+        r.key("Tab", native.SHIFT)
+        assert carets(r).len() == 2
+        r.key("Tab")
+        r.key("Tab")
+        s_type(mut r, ";")
+        assert r.app.state.code.text() == "for ab in list { ab };"
+        assert editor_meaning(r.app.state.code, native.Key { key: "Tab" }, native.Env {}) is .Some(.Run(.Edit(.Indent)))
+    }
+}
+
+/// Types without completions.
+priv fn s_type(mut r: rig.Rig<Sheet, EditorMsg>, text: str) needs { native.Gauge } {
+    r.app.state.items = []
+    for i in 0..text.len() { r.send(body(), .Typed(text[i..i + 1].clone())) }
+}
+
+test "problems stay on their text, and resting on one tells what it is" {
+    provide { native.Gauge.Estimate } {
+        let s = sheet("let a = b;")
+        s.code.diagnose([codeedit.Mark { range: editing.Span { start: 8, end: 9 }, item: codeedit.Diagnostic { message: "no such value `b`", source: .Some("check") } }])
+        let r = begin(move s)
+        s_type(mut r, "xx")
+        assert r.app.state.code.model().diagnostics().all()[0].range == editing.Span { start: 10, end: 11 }
+        point_at(mut r, .Hover, spot(r, 0, 10))
+        assert !r.has_text("no such value `b`  check")
+        r.wait(500.0)
+        assert r.shows(["code", "said"])
+        assert r.app.state.heard.any { e => if e is .Hover(range) { range == editing.Span { start: 10, end: 11 } } else { false } }
+        point_at(mut r, .Hover, spot(r, 0, 5))
+        assert !r.shows(["code", "said"])
+        // Without the focus as well.
+        r.send(body(), .Focus { on: false, visible: false })
+        point_at(mut r, .Hover, spot(r, 0, 10))
+        r.wait(500.0)
+        assert r.shows(["code", "said"])
+        // The next rest is for the pointer that left.
+        r.send(body(), .Hover(false))
+        assert !r.shows(["code", "said"])
+    }
+}
+
+test "names are links while the key for it is held, when the app knows where they lead" {
+    provide { native.Gauge.Estimate } {
+        let r = begin(sheet("alpha beta", defines: true))
+        point_at(mut r, .Hover, spot(r, 0, 7), native.CTRL)
+        point_at(mut r, .Down, spot(r, 0, 7), native.CTRL)
+        assert r.app.state.heard.any { e => if e is .Define(range) { range == editing.Span { start: 6, end: 10 } } else { false } }
+        assert r.app.state.code.position() == (0, 0)
+    }
+}
+
+test "lines wrap at the width there is, and the caret goes by rows" {
+    provide { native.Gauge.Estimate } {
+        let r = begin(sheet("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen\nend", wrap: true))
+        let rows = r.app.state.code.rows.count()
+        assert rows > 2
+        r.key("ArrowDown")
+        assert r.app.state.code.position().0 == 0 && r.app.state.code.position().1 > 10
+        r.app.state.wide = 300.0
+        r.key("ArrowDown")
+        r.wait(1.0)
+        assert r.app.state.code.rows.count() > rows
+        // The line at the top stays there.
+        r.app.state.code.set_wrap(false)
+        assert r.app.state.code.rows.count() == 2
+    }
+}
+
+test "the wheel scrolls, and only the rows in view are drawn" {
+    provide { native.Gauge.Estimate } {
+        let text = ""
+        for i in 0..100000u32 { text.push("line $i\n") }
+        let r = begin(sheet(text))
+        assert r.has_text("line 3") && !r.has_text("line 50")
+        r.send(body(), .Wheel(native.Wheel { dx: 0.0, dy: 100.0 }))
+        assert r.app.state.code.scroll.y == 6000.0 && r.has_text("line 300") && !r.has_text("line 3")
+        r.key("End", native.CTRL)
+        assert r.app.state.code.position().0 == 100000 && r.has_text("line 99999") && r.has_text("100001")
+        s_type(mut r, "end")
+        assert r.app.state.code.text().ends_with("line 99999\nend")
+        r.key("Home", native.CTRL)
+        assert r.app.state.code.scroll.y == 0.0
+    }
+}
+
+test "an editor can be as high as its text" {
+    provide { native.Gauge.Estimate } {
+        let s = sheet("a")
+        s.rows = 4
+        let r = begin(move s)
+        assert r.frame(["code", "text"]).h == 20.0
+        r.key("Enter")
+        r.key("Enter")
+        assert r.frame(["code", "text"]).h == 60.0
+        for _ in 0..5u32 { r.key("Enter") }
+        assert r.frame(["code", "text"]).h == 80.0
+    }
+}
+
+test "a press on a number tells the line, and pulling the scroll bar scrolls" {
+    provide { native.Gauge.Estimate } {
+        let text = "x\n".repeat(200)
+        let r = begin(sheet(text))
+        point_at(mut r, .Down, layout.Point { x: 5.0, y: 50.0 })
+        assert r.app.state.heard.any { e => if e is .LineNumber(line) { line == 2 } else { false } }
+        let bar = native.id(["code", "text", "down"])
+        r.send(bar, .Pointer(native.Pointer { phase: .Down, at: layout.Point { x: 5.0, y: 2.0 } }))
+        r.send(bar, .Pointer(native.Pointer { phase: .Move, at: layout.Point { x: 5.0, y: 102.0 } }))
+        assert r.app.state.code.scroll.y > 1000.0
+        r.send(bar, .Pointer(native.Pointer { phase: .Up, at: layout.Point { x: 5.0, y: 102.0 } }))
+    }
+}
+
+test "the app's own changes keep the carets, and another file starts over" {
+    provide { native.Gauge.Estimate } {
+        let r = begin(sheet("one two three"))
+        r.app.state.code.select([editing.Span { start: 8, end: 13 }])
+        r.app.state.code.set_text("one two and three")
+        assert r.app.state.code.model().selected_text() == "three"
+        r.app.state.code.run(.Edit(.Undo))
+        assert r.app.state.code.text() == "one two three"
+        r.app.state.code.open("fn x", "rust")
+        assert r.app.state.code.position() == (0, 0) && !r.app.state.code.model().can_undo()
+        r.key("End")
+        assert r.has_text("fn x") || r.has_text("fn")
+    }
+}

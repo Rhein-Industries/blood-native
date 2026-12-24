@@ -134,6 +134,7 @@ def screen_reader(app):
     check("and one on its entry removes the task", find(app, "label", "Nothing to do") is not None)
     check("which is gone here as well", find(app, "check box", "Buy milk", 0) is None)
     hide = next((n for _, n in walk(app) if n.get_name() == "Hide done" and n.get_role_name() != "label"), None)
+    check("a view that is hidden from it is left out", find(app, "label", "Hide done", 0) is None)
     check("the switch has a name and is off", hide is not None and "CHECKED" not in states(hide), hide and describe(hide))
     act(hide)
     settle(300)

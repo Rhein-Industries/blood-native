@@ -1,0 +1,139 @@
+// Ported from nsh crates/nsh-core/src/effects.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Shapes that a box is cut to.
+namespace style
+
+/// A rounded rectangle inside of a box: how far each edge moves in, and the radii of the corners.
+@derive(Copy, Eq) pub struct Inset {
+    pub top: Offset = Offset {}
+    pub right: Offset = Offset {}
+    pub bottom: Offset = Offset {}
+    pub left: Offset = Offset {}
+    pub radii: Corners = Corners {}
+}
+
+/// The shape that everything a box draws is cut to.
+@derive(Eq) pub enum Clip {
+    Inset(Inset)
+    /// Points joined by lines. With `even_odd` there is a hole where the outline runs around an area twice.
+    Polygon { points: Vec<Spot>, even_odd: bool = false }
+}
+
+/// Radii scaled down together until they fit the box, as CSS draws them. A radius below zero is none.
+pub fn fit_corners(radii: Corners, size: layout.Size) -> Corners {
+    let r = Corners { tl: radii.tl.max(0.0), tr: radii.tr.max(0.0), br: radii.br.max(0.0), bl: radii.bl.max(0.0) }
+    let k = room(size.w, r.tl + r.tr).min(room(size.w, r.bl + r.br)).min(room(size.h, r.tl + r.bl)).min(room(size.h, r.tr + r.br))
+    if k >= 1.0 { return r }
+    Corners { tl: r.tl * k, tr: r.tr * k, br: r.br * k, bl: r.bl * k }
+}
+
+priv fn room(side: f64, sum: f64) -> f64 { if sum > side { (side / sum).max(0.0) } else { 1.0 } }
+
+/// Opposite edges that would pass each other meet, each keeping its share of the way.
+priv fn meet(a: f64, b: f64, whole: f64) -> (f64, f64) {
+    if a + b > whole && a + b > 0.0 { (a * whole / (a + b), b * whole / (a + b)) } else { (a, b) }
+}
+
+/// The rounded rectangle that is kept of a box.
+pub fn Inset.resolve(c: Inset, size: layout.Size) -> (layout.Rect, Corners) {
+    let (w, h) = (size.w.max(0.0), size.h.max(0.0))
+    let (top, bottom) = meet(c.top.resolve(h), c.bottom.resolve(h), h)
+    let (left, right) = meet(c.left.resolve(w), c.right.resolve(w), w)
+    let rect = layout.Rect { x: left, y: top, w: (w - left - right).max(0.0), h: (h - top - bottom).max(0.0) }
+    (rect, fit_corners(c.radii, layout.Size { w: rect.w, h: rect.h }))
+}
+
+/// The corners of a polygon over a box, which is never less than empty.
+priv fn points_over(points: Vec<Spot>, size: layout.Size) -> Vec<layout.Point> {
+    let whole = layout.Size { w: size.w.max(0.0), h: size.h.max(0.0) }
+    [s.resolve(whole) for s in points]
+}
+
+/// The smallest rectangle around the shape.
+pub fn Clip.bounds(c: Clip, size: layout.Size) -> layout.Rect {
+    match c {
+        .Inset(i) => i.resolve(size).0
+        .Polygon { points, .. } => {
+            if points.len() == 0 { return layout.Rect {} }
+            let all = points_over(points, size)
+            let low = all[0]
+            let high = low
+            for p in all {
+                low = layout.Point { x: low.x.min(p.x), y: low.y.min(p.y) }
+                high = layout.Point { x: high.x.max(p.x), y: high.y.max(p.y) }
+            }
+            layout.Rect { x: low.x, y: low.y, w: high.x - low.x, h: high.y - low.y }
+        }
+    }
+}
+
+/// Whether a point of the box is kept, for finding what the pointer is over.
+pub fn Clip.contains(c: Clip, size: layout.Size, p: layout.Point) -> bool {
+    match c {
+        .Inset(i) => {
+            let (r, k) = i.resolve(size)
+            rounded_contains(r, k, p)
+        }
+        .Polygon { points, even_odd } => polygon_contains(points_over(points, size), even_odd, p)
+    }
+}
+
+/// Whether a rounded rectangle covers a point. The radii have to fit it.
+pub fn rounded_contains(r: layout.Rect, k: Corners, p: layout.Point) -> bool {
+    let (x, y) = (p.x - r.x, p.y - r.y)
+    if !(x >= 0.0 && y >= 0.0 && x < r.w && y < r.h) { return false }
+    let (from_right, from_bottom) = (r.w - x, r.h - y)
+    in_corner(k.tl, x, y) && in_corner(k.tr, from_right, y) && in_corner(k.br, from_right, from_bottom)
+        && in_corner(k.bl, x, from_bottom)
+}
+
+/// Whether a point this far from both edges of a corner is not cut off by its radius.
+priv fn in_corner(radius: f64, x: f64, y: f64) -> bool {
+    if radius <= 0.0 || x >= radius || y >= radius { return true }
+    let (dx, dy) = (radius - x, radius - y)
+    dx * dx + dy * dy <= radius * radius
+}
+
+/// Counts the edges that a ray to the right crosses. An edge has its upper end and not its lower one, so
+/// that a ray through a corner crosses there once.
+priv fn polygon_contains(points: Vec<layout.Point>, even_odd: bool, p: layout.Point) -> bool {
+    if points.len() == 0 { return false }
+    let crossings: u64 = 0
+    let winding: i64 = 0
+    let a = points[points.len() - 1]
+    for b in points {
+        if (a.y <= p.y) != (b.y <= p.y) && p.x < lerp(a.x, b.x, (p.y - a.y) / (b.y - a.y)) {
+            crossings += 1
+            winding += if b.y > a.y { 1 } else { -1 }
+        }
+        a = b
+    }
+    if even_odd { crossings % 2 == 1 } else { winding != 0 }
+}
+
+/// The shape a part `t` of the way from `a` to `b`; `t` may overshoot. `.None` if the two do not blend:
+/// another kind of shape, another rule, or another number of points.
+pub fn Clip.between(a: Clip, b: Clip, t: f64) -> Option<Clip> {
+    if a is .Inset(x) && b is .Inset(y) {
+        let (r, q) = (x.radii, y.radii)
+        return Option.Some(.Inset(Inset {
+            top: x.top.between(y.top, t)
+            right: x.right.between(y.right, t)
+            bottom: x.bottom.between(y.bottom, t)
+            left: x.left.between(y.left, t)
+            radii: Corners {
+                tl: lerp(r.tl, q.tl, t).max(0.0)
+                tr: lerp(r.tr, q.tr, t).max(0.0)
+                br: lerp(r.br, q.br, t).max(0.0)
+                bl: lerp(r.bl, q.bl, t).max(0.0)
+            }
+        }))
+    }
+    let .Polygon { points, even_odd } = a else { return .None }
+    let .Polygon { points: to, even_odd: other } = b else { return .None }
+    if even_odd != other || points.len() != to.len() { return .None }
+    let mixed: Vec<Spot> = []
+    for i in 0..points.len() {
+        mixed.push(Spot { x: points[i].x.between(to[i].x, t), y: points[i].y.between(to[i].y, t) })
+    }
+    .Some(.Polygon { points: mixed, even_odd })
+}

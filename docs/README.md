@@ -1,0 +1,60 @@
+# Documentation
+
+blood-native lets you write an app once in [Blood](https://github.com/anomalyco/blood) and shows it with the platform's own
+views, text and input. It is a port of [Native Shell](https://github.com/longbridge/nsh) (nsh), which does the same for Rust
+and TypeScript.
+
+## What native means here
+
+Your app describes its view. A **host** for each platform makes real views from that: on Linux, GTK 4 widgets with
+Pango's text. So these things come from the system and behave as people know them:
+
+- text fields with the cursor, the selection and the input methods of the platform
+- scrolling
+- screen readers
+- keyboard focus
+- the light or dark appearance and reduced motion
+
+The look belongs to you. The components in `base` have a calm look that follows a theme; you can change every part
+of it, or draw your own.
+
+What you give up, compared to nsh: there is no TypeScript, no hot reload and no signal graph. An app is one compiled
+program. The gain is a model that fits on one page.
+
+## The model
+
+```blood
+@derive(Copy) pub struct State { pub on: bool = false }
+@derive(Copy) pub enum Msg { Turn(bool) }
+
+pub fn draw(s: State, mut v: native.View<Msg>) {
+    v.switch("light", s.on, label: "Light") { on => Msg.Turn(on) }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _cx: native.Cx<Msg>) {
+    match msg { .Turn(on) => s.on = on }
+}
+```
+
+The state decides what is shown. The user does something, which becomes a message. The message changes the state.
+The library draws again and changes only the native views that differ.
+
+## Start here
+
+1. [Installation](installation.md): what each system needs
+2. [Your first app](first-app.md): a counter, step by step, with a test
+3. [Project structure](project-structure.md): files, packages and updates
+4. [State and messages](state.md): the model in full, drawing twice, keys and identity
+5. [Components](components.md): use them and write your own
+6. [Background work](background-work.md): timers, files, programs, loading, progress
+
+Then:
+
+- [Architecture](architecture.md): how an update travels from your state to the screen
+- [What works where](../README.md#what-works-where): the state of each platform
+- `examples/`: a counter, a task list, an app that works in the background, and a gallery of all components
+- `blood show NAME`, for example `blood show base.select`: the documentation of any function
+- [Notes for contributors](dev/README.md)
+
+Guides for styling, layout, lists, forms, accessibility and packaging are not written yet. The comments in the code
+are: every public name has one.

@@ -597,8 +597,8 @@ static BnBox own_reach(const BnView *v, const BnLook *look) {
         float beyond = (float)w - (in.right - in.left);
         if (beyond > 0) { r.left -= beyond; r.right += beyond; }
     }
-    if (v->control) {
-        /* A switch keeps its size in a smaller place, and has a ring while it has the focus. */
+    if (v->control && v->control->kind == BN_SWITCH) {
+        /* It keeps its size in a smaller place, and has a ring while it has the focus. */
         double w, h, base;
         BnControl plain = {v->control->kind, 0, 0, 1, {"", 0}};
         BnBox in = bn_view_inside(v);

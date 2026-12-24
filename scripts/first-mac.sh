@@ -30,7 +30,7 @@ sources=()
 for f in desktop/host/appkit*.m; do [ "$f" = desktop/host/appkit_gnustep.m ] || sources+=("$f"); done
 
 # Notes about names that Apple has replaced are warnings here, not failures.
-step compile clang -std=gnu17 -fobjc-arc -Wall -Wextra -Werror -Wno-error=deprecated-declarations "${frameworks[@]}" "${sources[@]}" -o "$out/host-checks"
+step compile clang -std=gnu17 -fobjc-arc -Wall -Wextra -Werror -Wno-error=deprecated-declarations "${frameworks[@]}" "${sources[@]}" -x c desktop/host/post.c -o "$out/host-checks"
 if [ -x "$out/host-checks" ]; then
     step host-checks "$out/host-checks"
     grep FAIL "$out/host-checks.txt"

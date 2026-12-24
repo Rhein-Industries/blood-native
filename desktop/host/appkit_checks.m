@@ -6,7 +6,7 @@
  *
  * scripts/check-gnustep.sh runs them on Linux. On a Mac, in desktop/host:
  *   clang -fobjc-arc -framework AppKit -framework QuartzCore -framework CoreImage -framework CoreText \
- *       -framework CoreGraphics $(ls appkit*.m | grep -v gnustep) -o /tmp/appkit-checks && /tmp/appkit-checks */
+ *       -framework CoreGraphics $(ls appkit*.m | grep -v gnustep) -x c post.c -o /tmp/appkit-checks && /tmp/appkit-checks */
 #import "appkit_checks.h"
 #include <math.h>
 #include <stdio.h>

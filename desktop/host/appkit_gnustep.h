@@ -7,8 +7,9 @@
 #import <AppKit/AppKit.h>
 
 /* GNUstep reads its settings for the mouse with the first click, and while it waits for them the
- * release of the button gets ahead of the press. This reads them now. */
-void bn_gnustep_mouse(void);
+ * release of the button gets ahead of the press. This reads them now.
+ * And the modes that AppKit's own loops run in are not among the common ones, as they are on a Mac. */
+void bn_gnustep_begin(void);
 
 /* What the user has chosen in the system's settings. Checks change it while the host runs, and views
  * and notifications say so as on a Mac. */
@@ -249,6 +250,7 @@ void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *name, NSD
 @interface NSWindow (BnGNUstep)
 - (NSPoint)convertPointFromScreen:(NSPoint)p;
 - (void)performWindowDragWithEvent:(NSEvent *)e; /* does nothing */
+- (BOOL)inLiveResize; /* NO */
 @end
 
 extern NSString *const NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification;

@@ -1121,7 +1121,7 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
     bn_push_env();
 }
 /* A view may get its new size without a word. */
-- (void)windowDidResize:(NSNotification *)n { (void)n; bn_look_again(nil); bn_push_env(); }
+- (void)windowDidResize:(NSNotification *)n { (void)n; bn_sized(); }
 - (void)windowDidEnterFullScreen:(NSNotification *)n { (void)n; bn_push_env(); }
 - (void)windowDidExitFullScreen:(NSNotification *)n { (void)n; bn_push_env(); }
 /* Whether it fills the screen, which a new size alone does not say. */

@@ -279,6 +279,57 @@ static void composing(void) {
     begin();
 }
 
+/* ---- loops of the system ---- */
+
+static int turns, frames_inside, presses_inside, posts_inside;
+static BOOL looping, enough;
+
+static uint32_t take_turn(void *app) {
+    (void)app;
+    static uint8_t bytes[1 << 16];
+    if (looping) turns++;
+    for (size_t n; (n = bn_next(0)) != 0;) {
+        bn_read(bytes, sizeof bytes);
+        if (looping && bytes[0] == BN_EV_FRAME) frames_inside++;
+        if (looping && bytes[0] == BN_EV_PRESS) presses_inside++;
+    }
+    for (size_t n; (n = bn_posted()) != 0;) { bn_read_post(bytes, sizeof bytes); posts_inside += looping; }
+    if (looping && frames_inside < 3) bn_want_frame();
+    return enough;
+}
+
+/* As AppKit does while a menu is open. */
+@interface BNLoop : NSObject
+@end
+@implementation BNLoop
++ (void)run {
+    looping = YES;
+    probe(BN_EV_PRESS, 2, 0, "");
+    bn_want_frame();
+    bn_post((const uint8_t *)"clock", 5, (const uint8_t *)"ten", 3);
+    NSDate *end = [NSDate dateWithTimeIntervalSinceNow:0.3];
+    while (end.timeIntervalSinceNow > 0) [NSApp nextEventMatchingMask:0 untilDate:end inMode:NSEventTrackingRunLoopMode dequeue:YES];
+    looping = NO;
+}
+@end
+
+static void turns_of_the_app(void) {
+    make(2, 1, 0, 0, 0, 0, 50, 50); wants(2, BN_WANTS_PRESS); apply(); run(10);
+    turns = frames_inside = presses_inside = posts_inside = 0;
+    [BNLoop performSelector:@selector(run) withObject:nil afterDelay:0];
+    CHECK(bn_wait(400, take_turn, NULL) == 0);
+    CHECK(turns >= 3); CHECK(presses_inside == 1); CHECK(frames_inside >= 3); CHECK(posts_inside == 1);
+    run(10);
+    /* One that wants to end is let go as soon as that loop is over. */
+    enough = YES;
+    [BNLoop performSelector:@selector(run) withObject:nil afterDelay:0];
+    double from = bn_now();
+    bn_wait(5000, take_turn, NULL); /* perhaps with an event that came later */
+    CHECK(bn_now() - from < 2000);
+    enough = NO;
+    run(20);
+}
+
 /* ---- the end ---- */
 
 static void ends(void) {
@@ -596,6 +647,6 @@ static void many_updates(void) {
 }
 
 const Check rough_checks[] = {
-    {"events of the gone", events_of_the_gone}, {"focus on the way out", focus_on_the_way_out}, {"typing ahead", typing_ahead}, {"composing", composing},
+    {"events of the gone", events_of_the_gone}, {"focus on the way out", focus_on_the_way_out}, {"typing ahead", typing_ahead}, {"composing", composing}, {"turns of the app", turns_of_the_app},
     {"closing and opening", ends}, {"buffers cut short", cut_short}, {"broken bytes", broken_bytes}, {"random updates", random_updates}, {"widths of an area", area_widths}, {"senseless fonts", senseless_fonts}, {"what AppKit throws", what_appkit_throws},
     {"deep trees", deep_trees}, {"long lists", long_lists}, {"gone for good", gone_for_good}, {"many updates", many_updates}, {NULL, NULL}};

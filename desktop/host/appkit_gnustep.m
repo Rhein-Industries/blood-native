@@ -11,7 +11,12 @@
 @interface NSObject (BnMouse)
 - (void)initializeMouse;
 @end
-void bn_gnustep_mouse(void) {
+@interface NSRunLoop (BnPrivate)
+- (void)addCommonMode:(NSString *)mode;
+@end
+
+void bn_gnustep_begin(void) {
+    for (NSString *mode in @[NSEventTrackingRunLoopMode, NSModalPanelRunLoopMode]) [NSRunLoop.mainRunLoop addCommonMode:mode];
     if ([GSCurrentServer() respondsToSelector:@selector(initializeMouse)]) [GSCurrentServer() initializeMouse];
 }
 
@@ -1035,6 +1040,7 @@ void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *name, NSD
 @implementation NSWindow (BnGNUstep)
 - (NSPoint)convertPointFromScreen:(NSPoint)p { return [self convertScreenToBase:p]; }
 - (void)performWindowDragWithEvent:(NSEvent *)e { (void)e; }
+- (BOOL)inLiveResize { return NO; }
 @end
 
 NSString *const NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification = @"NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification";

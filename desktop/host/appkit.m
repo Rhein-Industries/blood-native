@@ -73,6 +73,26 @@ static BOOL is_users(uint8_t kind) {
     return kind == BN_EV_TEXT || kind == BN_EV_SELECT || kind == BN_EV_NUMBER || kind == BN_EV_TOGGLE || kind == BN_EV_PRESS || kind == BN_EV_SUBMIT;
 }
 
+/* While the user sizes the window, has a menu open or drags in a field, AppKit runs a loop of its own
+ * in a mode of its own, from inside of bn_next. The app gets its turns there. */
+static BOOL in_own_loop(void) {
+    NSString *mode = NSRunLoop.currentRunLoop.currentMode;
+    return mode && ![mode isEqual:NSDefaultRunLoopMode];
+}
+
+@interface BNTurn : NSObject
+@end
+@implementation BNTurn
+static BOOL asked;
++ (void)now { asked = NO; if (!bn_applying) bn_turn(); }
+/* Waits for such a loop, if there is one, so that it never comes in the middle of something. */
++ (void)ask {
+    if (asked) return;
+    asked = YES;
+    [self performSelector:@selector(now) withObject:nil afterDelay:0 inModes:@[NSEventTrackingRunLoopMode, NSModalPanelRunLoopMode]];
+}
+@end
+
 /* AppKit only returns from waiting for an event with an event. */
 static void interrupt(void) {
     if (!waiting) return;
@@ -96,6 +116,7 @@ void bn_push(BnEvent ev) {
     q->time = bn_now();
     q->born = born;
     interrupt();
+    if (!bn_turning()) [BNTurn ask];
 }
 
 void bn_say(BNView *v, BnEvent ev) {
@@ -153,6 +174,11 @@ static void tidy(void) {
 
 size_t bn_next(double ms) {
     @autoreleasepool {
+        /* AppKit's events belong to the loop that runs. */
+        if (bn_turning()) {
+            if (bn_window) tidy();
+            return take() ? current.length : 0;
+        }
         NSDate *until = ms < 0 ? NSDate.distantFuture : ms > 0 ? [NSDate dateWithTimeIntervalSinceNow:MIN(ms, 1e12) / 1000] : NSDate.distantPast;
         BOOL late = !bn_window;
         for (;;) {
@@ -176,7 +202,10 @@ void bn_read(uint8_t *out, size_t cap) {
 @interface BNWaker : NSObject
 @end
 @implementation BNWaker
-+ (void)wake { interrupt(); }
++ (void)wake {
+    interrupt();
+    if (in_own_loop()) [BNTurn now];
+}
 @end
 
 void bn_wake(void) {
@@ -227,6 +256,7 @@ static BOOL frame_wanted;
     if (frame_wanted) {
         frame_wanted = NO;
         bn_push((BnEvent){.kind = BN_EV_FRAME});
+        if (in_own_loop()) [BNTurn now];
     } else if (!moving.count) {
         [self stop];
     }
@@ -270,6 +300,13 @@ void bn_push_env(void) {
     if (now.kind == last.kind && now.a == last.a && now.b == last.b && now.c == last.c && now.d == last.d && now.mods == last.mods) return;
     last = now;
     bn_push(now);
+}
+
+/* The page follows the window at once, also while the user pulls at its edge. */
+void bn_sized(void) {
+    bn_look_again(nil);
+    bn_push_env();
+    if (bn_window.inLiveResize) [BNTurn now];
 }
 
 static void push_language(void) {
@@ -366,7 +403,7 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
         if (bn_window) return 0;
 #ifdef GNUSTEP
         @try { [NSApplication sharedApplication]; } @catch (NSException *e) { return 0; }
-        bn_gnustep_mouse();
+        bn_gnustep_begin();
 #else
         /* Without a window server, as when one is logged in from elsewhere, AppKit would end the process. */
         CFDictionaryRef session = CGSessionCopyCurrentDictionary();

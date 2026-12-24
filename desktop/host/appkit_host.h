@@ -145,6 +145,7 @@ extern BNView *bn_stage; /* holds the page and the overlays */
 extern BOOL bn_applying; /* the app's changes are being made */
 BNView *bn_find(uint64_t id);
 void bn_push_env(void);
+void bn_sized(void);     /* the window has another size */
 void bn_surroundings_changed(void);
 void bn_move(BNView *v); /* steps its easing and gliding with every frame until both are over */
 NSString *bn_string(BnStr s);

@@ -93,6 +93,9 @@ link = 'linux: Link { c_sources: %s, c_flags: ["-fobjc-arc"], libs: ["gnustep-gu
 open(at + "/package.blood", "w").write(text[:start] + link + "\n        " + text[end:])
 PY
 
+# Its loop of the system is one of GTK's. The host's own checks have one of AppKit's.
+sed -i 's/^#ifdef __linux__/#if 0/' "$work/checks/loop.c"
+
 # A package may not name folders outside of itself, so the compiler adds those of GNUstep.
 flags=$(gnustep-config --objc-flags | sed 's/-MMD -MP//; s/-Wall//')
 cat > "$work/cc" <<CC
@@ -107,7 +110,7 @@ cd "$work"
 BLOOD_CC=$work/cc blood build "$module" -o "${out:=$work/run-checks}"
 [[ $(ldd "$out") == *gnustep-gui* ]] || { echo "not linked against GNUstep" >&2; exit 1; }
 [ "${1:-}" != --app ] || exit 0
-"$work/cc" -fobjc-arc desktop/host/appkit*.m -o "$work/host-checks" -lgnustep-gui -lgnustep-base -lobjc -lcairo -lm
+"$work/cc" -fobjc-arc desktop/host/appkit*.m -x c desktop/host/post.c -x none -o "$work/host-checks" -lgnustep-gui -lgnustep-base -lobjc -lcairo -lm
 run=()
 if [ -z "${DISPLAY:-}" ]; then run=(xvfb-run -a); fi
 # Programs with GNUstep share a process for the clipboard, which they find through this folder and
@@ -117,3 +120,4 @@ mkdir -m 700 "$TEMP"
 # GNUstep catches the signal that asks a program to end.
 "${run[@]}" timeout -k 5 "${CHECK_SECONDS:-600}" "$work/host-checks"
 "${run[@]}" timeout -k 5 "${CHECK_SECONDS:-600}" "$work/run-checks" "$@"
+"${run[@]}" timeout -k 5 60 "$work/run-checks" work

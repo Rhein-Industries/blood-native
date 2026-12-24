@@ -7,6 +7,8 @@
 
 typedef struct { char *name, *label; } BnAct; /* one of the app's own actions, in `acts` of a view */
 
+static gboolean is_more(uint8_t role) { return role == BN_ROLE_SPIN_BUTTON || role == BN_ROLE_COMBOBOX; }
+
 GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind) {
     static const GtkAccessibleRole roles[] = {
         [BN_ROLE_BUTTON] = GTK_ACCESSIBLE_ROLE_BUTTON, [BN_ROLE_LINK] = GTK_ACCESSIBLE_ROLE_LINK,
@@ -39,8 +41,8 @@ GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind) {
         /* GTK has no word for these two, but reads the name of a group. */
         [BN_ROLE_CODE] = GTK_ACCESSIBLE_ROLE_GROUP, [BN_ROLE_FIGURE] = GTK_ACCESSIBLE_ROLE_GROUP,
     };
-    /* GTK's own widget inside a field or a control has the role. */
-    if (kind == BN_KIND_INPUT || kind == BN_KIND_CONTROL) return GTK_ACCESSIBLE_ROLE_GENERIC;
+    /* GTK's own widget inside a field or a control has the role. A field that is more than one says so around it. */
+    if (kind == BN_KIND_CONTROL || (kind == BN_KIND_INPUT && !is_more(role))) return GTK_ACCESSIBLE_ROLE_GENERIC;
     if (role == BN_ROLE_NONE && kind == BN_KIND_TEXT) return GTK_ACCESSIBLE_ROLE_LABEL;
     GtkAccessibleRole r = role < G_N_ELEMENTS(roles) ? roles[role] : GTK_ACCESSIBLE_ROLE_ALERT;
     /* Entries that are not in the table are 0, which GTK uses for alerts. */
@@ -118,6 +120,13 @@ static char *described(BnView *v, gboolean ranged) {
 
 static void collect(GtkWidget *w, GString *out);
 
+static void say_numbers(BnView *v) {
+    GtkAccessible *a = GTK_ACCESSIBLE(v);
+    number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_MIN, v->said.ranged, v->said.min);
+    number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_MAX, v->said.ranged, v->said.max);
+    number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_NOW, v->said.ranged, v->said.now);
+}
+
 void bn_view_speak(BnView *v) {
     gboolean own = v->kind == BN_KIND_CONTROL;
     GtkWidget *w = v->edit ? v->edit : own && v->inner ? v->inner : GTK_WIDGET(v);
@@ -137,7 +146,8 @@ void bn_view_speak(BnView *v) {
     char *all = described(v, ranged);
     put(a, GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, all);
     g_free(all);
-    put(a, GTK_ACCESSIBLE_PROPERTY_VALUE_TEXT, ranged ? v->value : NULL);
+    put(ranged && v->edit ? GTK_ACCESSIBLE(v) : a, GTK_ACCESSIBLE_PROPERTY_VALUE_TEXT, ranged ? v->value : NULL);
+    if (ranged && v->edit) say_numbers(v);
     if (v->said.level) gtk_accessible_update_property(a, GTK_ACCESSIBLE_PROPERTY_LEVEL, (int)MIN(v->said.level, 100), -1);
     else gtk_accessible_reset_property(a, GTK_ACCESSIBLE_PROPERTY_LEVEL);
     if (GTK_IS_CHECK_BUTTON(w)) {
@@ -149,9 +159,7 @@ void bn_view_speak(BnView *v) {
         if (!button) tri_state(a, GTK_ACCESSIBLE_STATE_CHECKED, v->said.checked);
         tri_state(a, GTK_ACCESSIBLE_STATE_SELECTED, v->said.selected);
         tri_state(a, GTK_ACCESSIBLE_STATE_EXPANDED, v->said.expanded);
-        number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_MIN, v->said.ranged, v->said.min);
-        number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_MAX, v->said.ranged, v->said.max);
-        number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_NOW, v->said.ranged, v->said.now);
+        say_numbers(v);
         /* GTK reads one that was reset as if it was there, so it stays. */
         if (v->said.orientation) gtk_accessible_update_property(a, GTK_ACCESSIBLE_PROPERTY_ORIENTATION, v->said.orientation == 2 ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL, -1);
     }
@@ -351,7 +359,7 @@ static void bn_ranged_class_init(BnRangedClass *k) { (void)k; }
 static void bn_ranged_init(BnRanged *r) { (void)r; }
 
 GType bn_type_for(uint8_t role, uint32_t kind) {
-    if (kind == BN_KIND_INPUT || kind == BN_KIND_CONTROL) return BN_TYPE_VIEW;
+    if (kind == BN_KIND_CONTROL || (kind == BN_KIND_INPUT && !is_more(role))) return BN_TYPE_VIEW;
     return role == BN_ROLE_TEXT_FIELD ? bn_drawn_text_get_type() : is_range(role) ? bn_ranged_get_type() : BN_TYPE_VIEW;
 }
 

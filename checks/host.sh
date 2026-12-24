@@ -39,12 +39,14 @@ if [ -n "$python" ]; then run dbus-run-session -- "$python" checks/reader.py "$d
 if command -v mutter >/dev/null; then
     mkdir -p "$dir/run"
     chmod 700 "$dir/run"
+    rm -f "$dir/run"/bn-check*
     env -u DISPLAY XDG_RUNTIME_DIR="$dir/run" GTK_A11Y=none dbus-run-session -- bash -c '
         mutter --headless --wayland --no-x11 --virtual-monitor 800x600 --wayland-display bn-check >"$1/mutter" 2>&1 & shell=$!
         for _ in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/bn-check" ] && break; sleep 0.1; done
         code=0
         WAYLAND_DISPLAY=bn-check "$1/around-asan" unseen || code=$?
         kill $shell
+        wait $shell || true
         exit $code' unseen "$dir"
 else echo "suspended windows: left out, it needs mutter"; fi
 if command -v labwc >/dev/null && command -v wl-paste >/dev/null; then CC=$cc checks/wayland.sh; else echo "Wayland: left out, it needs labwc and wl-clipboard"; fi

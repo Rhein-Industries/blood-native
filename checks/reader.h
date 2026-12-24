@@ -69,9 +69,11 @@ static int reader_views(void) {
     for (int i = 0; i < 4; i++) f32(0);
     u32(2); u64(0); u64(6); for (int i = 0; i < 4; i++) f32(0);
     u64(7); u64(15); for (int i = 0; i < 4; i++) f32(0);
+    /* A field for a number. */
+    shown(28, 0, 26, BN_KIND_INPUT, BN_ROLE_SPIN_BUTTON); field(28, FALSE, "7"); said(28, BN_ROLE_SPIN_BUTTON, 1024, "Seats", "", ""); f64(7); f64(1); f64(9);
     /* Each does something that the script wants to hear of. */
     static const char *const steps[] = {"polite", "urgent", "announce at once", "announce", "read heading", "read field", "type", "add"};
-    shown(30, 0, 26, BN_KIND_VIEW, BN_ROLE_GROUP);
+    shown(30, 0, 28, BN_KIND_VIEW, BN_ROLE_GROUP);
     said(30, BN_ROLE_GROUP, SAID_ACTS, "Steps", "", "");
     u16(G_N_ELEMENTS(steps));
     for (size_t i = 0; i < G_N_ELEMENTS(steps); i++) { char n[2] = {(char)('0' + i), 0}; str(n); str(steps[i]); }

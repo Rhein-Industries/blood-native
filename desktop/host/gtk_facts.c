@@ -503,8 +503,74 @@ static void on_reader_read(GObject *o, GAsyncResult *r, gpointer data) {
 
 static gboolean ending; /* the session may end: a good moment to save, whatever the window shows */
 
+/* On Wayland a window that nobody sees gets no more frames. If one was on its way by then GTK before 4.18 waits for it
+ * without end, and keeps to itself what the desktop says next, such as that the window is suspended. So one that has
+ * painted, and that the user is not in, is asked for another frame some seconds later. If none comes it is hidden. */
+enum { REST_MS = 4000, FRAME_MS = 1000, MISSED = 2 };
+static GdkFrameClock *beat; /* the window's, on Wayland */
+static gint64 painted, asked_at; /* when it painted last, and which frame it was at when it was asked */
+static guint beat_timer;
+static int missed;
+static gboolean stands;
+
+static gboolean on_beat(gpointer data);
+
+static gboolean ask_beat(gpointer data) {
+    (void)data;
+    gint64 rested = (g_get_monotonic_time() - painted) / 1000;
+    beat_timer = 0;
+    if (gtk_window_is_active(GTK_WINDOW(bn_window)) || !gtk_widget_get_mapped(bn_window)) return G_SOURCE_REMOVE;
+    if (rested < REST_MS) { beat_timer = g_timeout_add((guint)(REST_MS - rested + 1), ask_beat, NULL); return G_SOURCE_REMOVE; }
+    missed = 0;
+    asked_at = gdk_frame_clock_get_frame_counter(beat);
+    gdk_frame_clock_request_phase(beat, GDK_FRAME_CLOCK_PHASE_UPDATE);
+    beat_timer = g_timeout_add(FRAME_MS, on_beat, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+/* It has more than one chance, as a program that was busy finds this due together with the frame. */
+static gboolean on_beat(gpointer data) {
+    (void)data;
+    if (gdk_frame_clock_get_frame_counter(beat) == asked_at && ++missed < MISSED) return G_SOURCE_CONTINUE;
+    beat_timer = 0;
+    stands = missed == MISSED;
+    if (stands) bn_life_changed();
+    return G_SOURCE_REMOVE;
+}
+
+static void on_painted(GdkFrameClock *c, gpointer data) {
+    (void)c, (void)data;
+    painted = g_get_monotonic_time();
+    if (!beat_timer && !gtk_window_is_active(GTK_WINDOW(bn_window))) beat_timer = g_timeout_add(REST_MS, ask_beat, NULL);
+}
+
+static void on_frame_begins(GdkFrameClock *c, gpointer data) {
+    (void)c, (void)data;
+    if (!stands) return;
+    stands = FALSE;
+    bn_life_changed();
+}
+
+static void watch_beat(void) {
+    stands = FALSE;
+    if (strcmp(G_OBJECT_TYPE_NAME(gtk_widget_get_display(bn_window)), "GdkWaylandDisplay") != 0) return;
+    beat = g_object_ref(gtk_widget_get_frame_clock(bn_window));
+    g_signal_connect(beat, "before-paint", G_CALLBACK(on_frame_begins), NULL);
+    g_signal_connect(beat, "paint", G_CALLBACK(on_painted), NULL);
+}
+
+static void leave_beat(void) {
+    if (beat_timer) g_source_remove(beat_timer);
+    beat_timer = 0;
+    if (!beat) return;
+    g_signal_handlers_disconnect_by_func(beat, on_frame_begins, NULL);
+    g_signal_handlers_disconnect_by_func(beat, on_painted, NULL);
+    g_clear_object(&beat);
+}
+
 static gboolean is_hidden(void) {
     if (!gtk_widget_get_visible(bn_window)) return bn_is_shown() || bn_starts_hidden();
+    if (stands) return TRUE;
     GdkSurface *s = gtk_native_get_surface(GTK_NATIVE(bn_window));
     /* The second is for one that lies behind others or in another workspace, where the desktop says so. */
     return GDK_IS_TOPLEVEL(s) && gdk_toplevel_get_state(GDK_TOPLEVEL(s)) & (GDK_TOPLEVEL_STATE_MINIMIZED | GDK_TOPLEVEL_STATE_SUSPENDED);
@@ -584,6 +650,7 @@ void bn_facts_open(void) {
     tell_customs();
     tell_version();
     tell_clock();
+    watch_beat();
     bn_tell_text_scale();
     bn_life_changed();
     g_bus_get(G_BUS_TYPE_SESSION, going, on_session, NULL);
@@ -610,6 +677,7 @@ void bn_facts_close(void) {
     g_cancellable_cancel(going);
     g_clear_object(&going);
     bn_session_close();
+    leave_beat();
     unlisten(&session, &session_ears);
     unlisten(&machine, &machine_ears);
     if (alarm_source) g_source_remove(alarm_source);

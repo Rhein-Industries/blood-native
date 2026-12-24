@@ -153,6 +153,11 @@ def look(process):
     guests = said("Guests", "spin button")
     value.set_current_value(guests, 3)
     check("or the action that it has for that", until(lambda: told.get_name() == "25 increment"), told.get_name())
+    seats = said("Seats", "text")
+    around_it = seats.get_parent()
+    check("a field for a number is in a spin button", role(around_it) == "spin button" and value.get_current_value(around_it) == 7 and value.get_maximum_value(around_it) == 9, describe(around_it))
+    value.set_current_value(around_it, 8)
+    check("which can be asked for more", until(lambda: told.get_name() == "28 ArrowUp"), told.get_name())
     poem = said("Poem", "text")
     lines = [text.get_string_at_offset(poem, at, Atspi.TextGranularity.LINE).content for at in (0, 5, 6, 10)]
     check("a caret at the end of a line is in that line, whatever the letters", lines == ["Zwölf", "Zwölf", "שלום", "שלום"], lines)

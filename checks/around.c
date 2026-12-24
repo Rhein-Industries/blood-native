@@ -607,10 +607,18 @@ static int unseen(void) {
     begin(); create(1, 0, 0, BN_KIND_VIEW, 0); end();
     hear(1500);
     is("background", "0", "a window that opens is not in the background");
+    hear(7500);
+    is("background", NULL, "nor is one that has nothing to do");
     begin(); tell(BN_OP_MINIMIZE); end();
     /* It says so some seconds later. */
     for (int i = 0; i < 100 && g_strcmp0(value("background"), "1") != 0; i++) hear(100);
     is("background", "1", "one that is put away is");
+    hear(3000);
+    is("background", NULL, "and stays there");
+    /* Without a user at work the compositor brings nothing to the front, but it shows what opens anew. */
+    begin(); tell(BN_OP_SHOW); u8(0); tell(BN_OP_SHOW); u8(1); end();
+    for (int i = 0; i < 30 && !value("background"); i++) hear(100);
+    is("background", "0", "until it is back");
     bn_close();
     return 0;
 }

@@ -139,6 +139,7 @@ char *bn_narrow(const WCHAR *text, int len);
 void *bn_alloc(size_t n);
 void bn_blink_after(double ms); /* below 0: no more */
 void bn_fullscreen(BOOL on);
+BOOL bn_is_fullscreen(void);
 extern BOOL bn_focus_given; /* these changes give the focus to a view */
 
 /* ---- win32_gfx.c: Direct2D and pictures ---- */
@@ -284,6 +285,7 @@ BOOL bn_view_step(BnView *v, double now); /* returns whether there is more to co
 BOOL bn_paint(void); /* FALSE if there is no picture */
 void bn_damage(BnBox part); /* of the window; bn_ask_paint asks for the picture */
 void bn_damage_all(void);
+extern int bn_told_parts; /* for tests: how many parts of it Windows was told of as changed, 0 for all of it */
 extern float bn_painted; /* for tests: how much of the window the last picture was made anew, from 0 to 1 */
 BOOL bn_in_sight(const BnView *v);
 /* What is under a point: past what is disabled, or if that is so, with it. */

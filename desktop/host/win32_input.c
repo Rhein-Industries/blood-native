@@ -610,10 +610,31 @@ BOOL bn_press_link(BnView *v, const char *address) {
 /* Lets the user move the window by this view, as by its title. */
 static void move_window(float x, float y, int clicks) {
     HWND w = bn_host.window;
+    if (bn_is_fullscreen()) return;
     POINT p = {(LONG)(x * bn_host.scale), (LONG)(y * bn_host.scale)};
     ClientToScreen(w, &p);
     ReleaseCapture();
-    PostMessageW(w, clicks == 2 ? WM_NCLBUTTONDBLCLK : WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(p.x, p.y));
+    PostMessageW(w, clicks % 2 == 0 ? WM_NCLBUTTONDBLCLK : WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(p.x, p.y));
+}
+
+/* The sides of the window that a view sizes it by, or 0. */
+static const struct { uint32_t edges; WPARAM hit; uint8_t cursor; } edges[] = {
+    {BN_RESIZE_TOP, HTTOP, BN_CURSOR_RESIZE_Y}, {BN_RESIZE_BOTTOM, HTBOTTOM, BN_CURSOR_RESIZE_Y},
+    {BN_RESIZE_LEFT, HTLEFT, BN_CURSOR_RESIZE_X}, {BN_RESIZE_RIGHT, HTRIGHT, BN_CURSOR_RESIZE_X},
+    {BN_RESIZE_TOP | BN_RESIZE_LEFT, HTTOPLEFT, BN_CURSOR_RESIZE_NWSE}, {BN_RESIZE_BOTTOM | BN_RESIZE_RIGHT, HTBOTTOMRIGHT, BN_CURSOR_RESIZE_NWSE},
+    {BN_RESIZE_TOP | BN_RESIZE_RIGHT, HTTOPRIGHT, BN_CURSOR_RESIZE_NESW}, {BN_RESIZE_BOTTOM | BN_RESIZE_LEFT, HTBOTTOMLEFT, BN_CURSOR_RESIZE_NESW}};
+static int edge_of(const BnView *v) {
+    for (size_t i = 0; i < ARRAYSIZE(edges); i++) if ((v->wants & BN_RESIZE_ANY) == edges[i].edges) return (int)i;
+    return -1;
+}
+
+static void size_by(int edge, float x, float y) {
+    HWND w = bn_host.window;
+    if (bn_is_fullscreen() || IsZoomed(w)) return;
+    POINT p = {(LONG)(x * bn_host.scale), (LONG)(y * bn_host.scale)};
+    ClientToScreen(w, &p);
+    ReleaseCapture();
+    PostMessageW(w, WM_NCLBUTTONDOWN, edges[edge].hit, MAKELPARAM(p.x, p.y));
 }
 
 /* The menu of the window at a point, as a right click on its title opens it. */
@@ -629,6 +650,17 @@ static void window_menu(float x, float y) {
     ClientToScreen(w, &p);
     UINT chosen = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, w, NULL);
     if (chosen && bn_host.window == w) PostMessageW(w, WM_SYSCOMMAND, chosen, MAKELPARAM(p.x, p.y));
+}
+
+/* A press on an empty place beside a field ends its editing, so that a list hears its keys again. What can be
+ * pressed or dragged but does not take the focus leaves it on purpose, such as the choices below the
+ * field or a button that acts on its text. */
+static void leave_field(const BnView *hit) {
+    const BnView *f = bn_host.focus, *own = f && f->edit ? root_of(f) : NULL, *in = hit ? root_of(hit) : NULL;
+    if (!own || (in ? in != own : own->layer > 0)) return;
+    const uint32_t uses = BN_WANTS_PRESS | BN_WANTS_POINTER | BN_FOCUSABLE | BN_WINDOW_DRAG | BN_RESIZE_ANY;
+    for (const BnView *v = hit; v && v != bn_host.stage; v = v->parent) if (v->wants & uses || v->edit || v->control || (v->para && bn_para_selectable(v->para))) return;
+    bn_focus(NULL, BN_BY_POINTER);
 }
 
 void bn_mouse_down(int button, float x, float y) {
@@ -662,7 +694,8 @@ void bn_mouse_down(int button, float x, float y) {
         }
         return;
     }
-    if (button != 0 || !hit) { if (button == 0) select_none(); return; }
+    if (button != 0) return;
+    if (!hit) { select_none(); leave_field(NULL); return; }
     BOOL across = FALSE, focused = FALSE;
     BnView *bar = find_bar(hit, x, y, &across);
     if (bar) {
@@ -672,6 +705,7 @@ void bn_mouse_down(int button, float x, float y) {
         return;
     }
     if (!(hit->para && hit == selected)) select_none();
+    leave_field(hit);
     held.clicks = clicks;
     for (BnView *v = hit; v && v != bn_host.stage && !held.from; v = v->parent) {
         if (!focused && bn_can_focus(v)) {
@@ -703,8 +737,9 @@ void bn_mouse_down(int button, float x, float y) {
             if (held.clicks == 3) { held.anchor_from = 0; held.anchor_to = (UINT32)wcslen(bn_para_text(v->para)); }
             bn_para_select(v->para, held.anchor_from, held.anchor_to);
             bn_redraw(v);
-        } else if (v->wants & BN_WINDOW_DRAG && !(v->wants & (BN_WANTS_PRESS | BN_WANTS_POINTER))) {
-            move_window(x, y, clicks);
+        } else if ((v->wants & BN_WINDOW_DRAG || edge_of(v) >= 0) && !(v->wants & (BN_WANTS_PRESS | BN_WANTS_POINTER))) {
+            if (edge_of(v) >= 0) size_by(edge_of(v), x, y);
+            else move_window(x, y, clicks);
             return;
         } else if (v->wants & BN_WANTS_POINTER || can_press(v)) {
             held.from = v;
@@ -773,6 +808,7 @@ BOOL bn_set_cursor(void) {
     if (!held.bar && !bar_view) {
         for (const BnView *v = held.from ? held.from : over; v && v != bn_host.stage && !c; v = v->parent) {
             c = v->look.cursor;
+            if (!c && edge_of(v) >= 0) c = edges[edge_of(v)].cursor;
             if (!c && link_at(v, local(v, last_x, last_y))) c = BN_CURSOR_POINTER;
             if (!c && (v->edit || (v->para && bn_para_selectable(v->para)))) c = BN_CURSOR_TEXT;
             if (!c && v->control) c = BN_CURSOR_DEFAULT;
@@ -1088,7 +1124,11 @@ BOOL bn_key(UINT msg, WPARAM key, LPARAM info) {
     BOOL down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN, repeat = down && info & 0x40000000;
     if (vk == VK_PROCESSKEY || vk == VK_PACKET) return FALSE; /* an input method has it */
     static BYTE typed[256]; /* the keys that are down and came as text */
-    if (!down && typed[vk & 255]) { typed[vk & 255] = FALSE; return TRUE; }
+    if (typed[vk & 255] && !repeat) {
+        /* Its end may have gone to another window. */
+        typed[vk & 255] = FALSE;
+        if (!down) return TRUE;
+    }
     uint32_t mods = bn_mods();
     char buf[8];
     const char *name = key_name(vk, info, &mods, buf);
@@ -1099,7 +1139,7 @@ BOOL bn_key(UINT msg, WPARAM key, LPARAM info) {
         if (!is_modifier(name) && !(mods & ~(uint32_t)BN_SHIFT)) show_focus(TRUE);
     }
     if (down && name && strcmp(name, "F11") == 0 && !mods) {
-        if (!repeat) bn_fullscreen(GetWindowLongPtrW(bn_host.window, GWL_STYLE) & WS_CAPTION ? TRUE : FALSE);
+        if (!repeat) bn_fullscreen(!bn_is_fullscreen());
         typed[vk & 255] = TRUE;
         return TRUE;
     }

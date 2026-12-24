@@ -102,6 +102,12 @@ void page_start(void); /* opens a window itself */
 #define OPENED "--opened"
 int was_opened(const char *address); /* the program was started to open an address */
 
+/* replay_frame.c */
+void states_of_window(void);
+void beside_a_field(void);
+void key_that_never_came_up(void);
+void by_a_view(void); /* without a window manager */
+
 /* replay_parts.c */
 void page_parts(void);
 

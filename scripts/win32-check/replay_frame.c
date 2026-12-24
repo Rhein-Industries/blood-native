@@ -1,0 +1,184 @@
+/* The window that draws its own frame: how it lies on the screen by the app's word, and the views that
+ * move and size it. And what a press beside a field does. */
+#include "replay.h"
+
+static void calm(void) { said_for(400, 0); }
+
+/* What the app was told last of how the window lies, as BN_ENV_*. */
+static uint32_t told(void) {
+    static uint32_t last;
+    const char *s = said(ONLY(BN_EV_ENV)), *flags = strrchr(s, ':');
+    if (flags) last = (uint32_t)strtoul(flags + 1, NULL, 10);
+    return last & (BN_ENV_MAXIMIZED | BN_ENV_FULLSCREEN | BN_ENV_MINIMIZED);
+}
+
+static void order(uint8_t code) { calm(); begin(); command(code); end(); }
+static void fill(BOOL on) { calm(); begin(); command(BN_OP_FULLSCREEN); put8(on); end(); }
+static BOOL lies(RECT want) { RECT r; GetWindowRect(bn_host.window, &r); return EqualRect(&r, &want); }
+
+static const char *place(void) {
+    static char out[60];
+    RECT r;
+    GetWindowRect(bn_host.window, &r);
+    snprintf(out, sizeof out, "%ld %ld %ld %ld", r.left, r.top, r.right, r.bottom);
+    return out;
+}
+
+/* Every way to lie, and the way back from each. */
+void states_of_window(void) {
+    HWND w = bn_host.window;
+    RECT was, now;
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 400, 300); wants(1, BN_WINDOW_DRAG); end();
+    calm();
+    SetWindowPos(w, NULL, 100, 100, 500, 400, SWP_NOZORDER);
+    calm();
+    GetWindowRect(w, &was);
+    told();
+
+    order(BN_OP_RESTORE);
+    check("a window that lies as usual stays so when it is restored", told() == 0 && lies(was), "%u", told());
+    order(BN_OP_MINIMIZE);
+    uint32_t state = told();
+    check("the app hears that the window was put away", state == BN_ENV_MINIMIZED && IsIconic(w), "%u", state);
+    order(BN_OP_RESTORE);
+    state = told();
+    check("restoring brings it back", state == 0 && !IsIconic(w) && lies(was), "%u", state);
+    order(BN_OP_MAXIMIZE);
+    told();
+    order(BN_OP_MINIMIZE);
+    state = told();
+    check("a large one that is put away is both", state == (BN_ENV_MINIMIZED | BN_ENV_MAXIMIZED), "%u", state);
+    order(BN_OP_RESTORE);
+    state = told();
+    calm();
+    check("and neither once it is restored", state == 0 && lies(was), "%u", state);
+    order(BN_OP_MAXIMIZE);
+    fill(TRUE);
+    state = told();
+    order(BN_OP_RESTORE);
+    uint32_t after = told();
+    calm();
+    check("so is a large one that fills the screen", state == BN_ENV_FULLSCREEN && after == 0 && lies(was), "%u, then %u at %s", state, after, place());
+
+    fill(TRUE);
+    told();
+    GetWindowRect(w, &now);
+    order(BN_OP_MAXIMIZE);
+    state = told();
+    check("one that fills the screen does not become large", state == BN_ENV_FULLSCREEN && lies(now), "%u", state);
+    hand_to(200, 100);
+    send(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
+    said(0);
+    hand_to(260, 160);
+    said(0);
+    send(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+    said(0);
+    check("nor is it moved by what moves the window", lies(now), "it is");
+    calm();
+    begin(); command(BN_OP_RESIZE); putf(420); putf(320); end();
+    said(0);
+    BOOL still = lies(now);
+    fill(FALSE);
+    calm();
+    check("a size that it is given is for later", still && fabs(bn_host.width / (double)bn_host.scale - 420) < 1 && fabs(bn_host.height / (double)bn_host.scale - 320) < 1, "%s, %d x %d", still ? "later" : "at once", bn_host.width, bn_host.height);
+    begin(); command(BN_OP_RESIZE); putf(540); putf(640); end();
+    calm();
+    remove_all();
+}
+
+static const struct { uint32_t edges; const WCHAR *cursor; int left, top, right, bottom; const char *name; } sides[] = {
+    {BN_RESIZE_TOP, IDC_SIZENS, 0, 1, 0, 0, "top"}, {BN_RESIZE_BOTTOM, IDC_SIZENS, 0, 0, 0, 1, "bottom"},
+    {BN_RESIZE_LEFT, IDC_SIZEWE, 1, 0, 0, 0, "left"}, {BN_RESIZE_RIGHT, IDC_SIZEWE, 0, 0, 1, 0, "right"},
+    {BN_RESIZE_TOP | BN_RESIZE_LEFT, IDC_SIZENWSE, 1, 1, 0, 0, "top left"}, {BN_RESIZE_TOP | BN_RESIZE_RIGHT, IDC_SIZENESW, 0, 1, 1, 0, "top right"},
+    {BN_RESIZE_BOTTOM | BN_RESIZE_LEFT, IDC_SIZENESW, 1, 0, 0, 1, "bottom left"}, {BN_RESIZE_BOTTOM | BN_RESIZE_RIGHT, IDC_SIZENWSE, 0, 0, 1, 1, "bottom right"}};
+
+static void to_screen(LONG x, LONG y) {
+    POINT o = on_screen(0, 0);
+    hand_to((x - o.x + 0.5) / bn_host.scale, (y - o.y + 0.5) / bn_host.scale);
+}
+
+/* A view sizes the window by an edge, or by two that meet. */
+void by_a_view(void) {
+    HWND w = bn_host.window;
+    char wrong[300] = "", arrows[200] = "";
+    for (size_t i = 0; i < ARRAYSIZE(sides); i++) {
+        RECT was, now;
+        begin();
+        create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 300, 300);
+        create(2, 1, 0, BN_KIND_VIEW, 0); frame(2, 100, 100, 60, 60); wants(2, sides[i].edges);
+        end();
+        SetWindowPos(w, NULL, 200, 200, 500, 500, SWP_NOZORDER);
+        calm();
+        GetWindowRect(w, &was);
+        POINT at = on_screen(130, 130);
+        to_screen(at.x, at.y);
+        said(0);
+        if (GetCursor() != LoadCursorW(NULL, sides[i].cursor)) snprintf(arrows + strlen(arrows), sizeof arrows - strlen(arrows), "%s ", sides[i].name);
+        send(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
+        said(0);
+        for (int k = 1; k <= 3; k++) { to_screen(at.x - 10 * k, at.y - 5 * k); said(0); }
+        send(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+        said(0);
+        GetWindowRect(w, &now);
+        const int got[4] = {now.left - was.left, now.top - was.top, now.right - was.right, now.bottom - was.bottom};
+        const int want[4] = {-30 * sides[i].left, -15 * sides[i].top, -30 * sides[i].right, -15 * sides[i].bottom};
+        if (memcmp(got, want, sizeof got) != 0) snprintf(wrong + strlen(wrong), sizeof wrong - strlen(wrong), "%s %d %d %d %d; ", sides[i].name, got[0], got[1], got[2], got[3]);
+        remove_all();
+    }
+    check("a view sizes the window by the edge or corner that it stands for", !*wrong, "%s", wrong);
+    check("under the cursor for it", !*arrows, "not %s", arrows);
+    calm();
+    begin(); command(BN_OP_RESIZE); putf(540); putf(640); end();
+    calm();
+}
+
+/* ---- a field is left ---- */
+
+static const char *after_click(double x, double y) {
+    static char out[600];
+    begin(); op(BN_OP_FOCUS, 2); end();
+    said(0);
+    click_at(x, y);
+    snprintf(out, sizeof out, "%s", said(ONLY(BN_EV_FOCUS) | ONLY(BN_EV_PRESS)));
+    return out;
+}
+
+void beside_a_field(void) {
+    SetForegroundWindow(bn_host.window);
+    SetFocus(bn_host.window);
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 400, 400);
+    create(2, 1, 0, BN_KIND_INPUT, 0); frame(2, 10, 10, 200, 30); field(2, FALSE, "in"); wants(2, BN_WANTS_FOCUS | BN_FOCUSABLE);
+    create(3, 1, 2, BN_KIND_VIEW, 0); frame(3, 10, 60, 100, 30); wants(3, BN_WANTS_PRESS);
+    create(4, 1, 3, BN_KIND_TEXT, 0); frame(4, 10, 100, 200, 30); label(4, "words", NULL);
+    create(5, 0, 1, BN_KIND_VIEW, 1); frame(5, 10, 200, 100, 100); wants(5, BN_PRESS_THROUGH);
+    create(6, 1, 4, BN_KIND_VIEW, 0); frame(6, 10, 140, 100, 30); wants(6, BN_WANTS_POINTER);
+    create(7, 1, 6, BN_KIND_VIEW, 0); frame(7, 150, 140, 100, 30); wants(7, BN_WANTS_PRESS | BN_DISABLED);
+    end();
+    calm();
+    same("a press on an empty place ends the editing of a field", after_click(350, 350), "focus #2=0");
+    same("so does one on words", after_click(20, 110), "focus #2=0");
+    same("and one where there is nothing at all", after_click(450, 450), "focus #2=0");
+    same("a button that takes no focus leaves it in the field", after_click(20, 70), "press #3=1");
+    same("so does what is dragged", after_click(20, 150), "");
+    same("what is off", after_click(170, 150), "");
+    same("and the choices below the field", after_click(50, 250), "");
+    remove_all();
+}
+
+/* A key that goes down in one window and comes up in another one says nothing when it is pressed again. */
+void key_that_never_came_up(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 100, 50); wants(1, BN_WANTS_TEXT | BN_WANTS_KEYS | BN_FOCUSABLE);
+    create(2, 0, 1, BN_KIND_VIEW, 0); frame(2, 0, 60, 100, 50); wants(2, BN_WANTS_KEYS | BN_FOCUSABLE);
+    op(BN_OP_FOCUS, 1);
+    end();
+    said(ANY);
+    SendMessageW(bn_host.window, WM_KEYDOWN, 'A', 1 | 0x1e0000);
+    said(ANY);
+    begin(); op(BN_OP_FOCUS, 2); end();
+    said(ANY);
+    type('A');
+    same("a key whose end went elsewhere goes down and up as ever", said(ONLY(BN_EV_KEY)), "key #2=a|a; key #2=a|a up");
+    remove_all();
+}

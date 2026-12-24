@@ -8,8 +8,53 @@ it is. The layout, the order of Tab, shortcuts and overlays are the same core as
 web/build.sh my_app out     # out/ is a folder for any web server
 ```
 
-`host.blood` says what the package of such an app looks like. `page.blood` has what the page does for it: keeping
-values, asking servers, talking to scripts, and the text the user has selected.
+`host.blood` says what the package of such an app looks like. What the browser does for it:
+
+| File | What is in it |
+|---|---|
+| `page.blood` | Values that stay, the text the user has selected, words to the page |
+| `request.blood` | Requests, answers in pieces, WebSockets, functions of the page |
+| `files.blood` | Picking files and pictures, downloads, the browser's private files |
+| `around.blood` | The start address and data, the clipboard, notifications, keys for music, a color of the screen |
+| `message.blood` | `Message`, in which all of that answers |
+| `site/` | The package `site`: the address of what is shown, and what search engines and previews see |
+
+`examples/notebook` uses most of it in 130 lines.
+
+The rest is where it is on other platforms. `v.env()` and `v.regional()` know the languages, the time zone, the time
+of day, the size of texts, the network and whether this is a phone. `v.env().background` says that the page is hidden
+or frozen, `v.on_close` has the browser ask before unsaved work is lost, and `v.on_quit` is the last moment to save.
+Random numbers come from `std.sys.Random`.
+
+## Addresses
+
+```blood
+site.address(mut v, "/notes/${site.part(s.name)}")
+site.on_move(mut v) { m => .Go(m.url.clone()) }
+site.head(mut v, site.Head { title: s.name, description: s.summary })
+```
+
+`draw` says where the app is, and the browser gets an entry for each address, one for each open dialog, and the title
+of the page. Back and forward come as messages. An app that is opened at one of its addresses starts there with
+`web.location()`. All of this needs an app that is the whole page: in a part of a page or in a frame the address
+belongs to the page around it.
+
+For such an address the server has to send `index.html`, and that has to know where its files are:
+
+```sh
+web/build.sh --base /notes/ my_app out     # or --base / for a site of its own
+```
+
+| Server | What sends `index.html` for addresses without a file |
+|---|---|
+| nginx | `location /notes/ { try_files $uri /notes/index.html; }` |
+| Caddy | `try_files {path} /notes/index.html` |
+| Netlify, Cloudflare Pages | `/notes/*  /notes/index.html  200` in `_redirects` |
+| GitHub Pages | a copy of `index.html` as `404.html` |
+
+A program on a server can write a whole document for each address, which search engines read without the app:
+`web_html.document(state, env, draw, base: "https://example.com/notes/")`. The script then takes it over. The style of
+such a document is in itself, so a content policy needs `style-src 'unsafe-inline'` or its hash.
 
 ## In a page of your own
 
@@ -22,6 +67,19 @@ An app that fills the window owns it: nothing bounces, zooms or pulls. In a part
 wheels that it has no use for go on to the page, and Tab goes in at its first stop and out behind its last one.
 `embedded` says which of the two it is if that is not clear from its size. All options are described at `run` in
 `js/native.js`.
+
+The page that `build.sh` writes takes those options from a module of yours, `web/build.sh --module page.js my_app out`:
+
+```js
+export default (base) => ({
+  functions: { 'user.name': async (id) => (await fetch(`${base}api/users/${id}`)).text() },
+  onStart: (app) => addEventListener('storage', () => app.send('changed')),
+})
+```
+
+`web.call("name", "user.name", id)` calls such a function, and what it returns or throws comes back as a message. Data
+for the first picture comes with the page, in `<script type="application/json" id="bn-data">` before the element of the
+app or as `data` in the options, and `web.start_data()` has it at once.
 
 ## Your own JavaScript
 
@@ -43,7 +101,7 @@ run('app.wasm', element, {
 })
 ```
 
-Its package lists `my_*` under `ffi.symbols`, with `--allow-undefined` for the linker, as `checks/package.blood` does.
+Its package lists `my_*` under `ffi.symbols`, with `--allow-undefined` for the linker, as `web/checks/package.blood` does.
 Text and bytes come as an address and a length: `textAt`, `bytesAt` and `writeAt` of the app read and write them. An
 answer that takes time goes back with `app.send(name, data)`, which `step_with` and `v.post(name)` hear. The other way
 round, `cx.post(name, bytes)` and `web.post` reach `onMessage`.
@@ -52,11 +110,16 @@ round, `cx.post(name, bytes)` and `web.post` reach `onMessage`.
 
 The oldest are Safari 16.4, Chrome and Edge 111, and Firefox 113. An older one says on the page that it is too old.
 
-`checks/check.sh` drives an app in Chromium with real clicks and keys and compares every place on the page with the
+`web/checks/check.sh` drives two apps in Chromium with real clicks and keys and compares every place on the page with the
 core's; `BROWSER=firefox` and `BROWSER=webkit` do the same in Playwright's builds of those. In them input methods,
 swipes and notches are left out, as only Chromium lets a script do them. The checks were also run once, with an older
 Playwright, in builds of Chromium 111, Firefox 113 and WebKit 16.4. Never run so far: Safari itself, keyboards on
 the screens of phones, and screen readers.
+
+`web/checks/services` checks what the browser does for an app: its history, a server, files, the clipboard. That was run in
+Chromium only. The color of the screen, notifications, the number on an icon and the keys for music are checked against
+stand-ins, as nobody but a user can work them, and how older Safaris write files is checked in Chromium by taking the
+newer way from it.
 
 ## Content policy
 
@@ -67,4 +130,5 @@ default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-
 connect-src 'self' blob:; base-uri 'none'
 ```
 
-Add the servers that the app asks to `connect-src`, and those of its pictures to `img-src`.
+Add the servers that the app asks to `connect-src`, and those of its pictures to `img-src`. With
+`web/build.sh --connect https://api.example.com` the page says so itself, and the browser refuses all other servers.

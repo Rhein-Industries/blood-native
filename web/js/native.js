@@ -11,6 +11,8 @@ import { Measurer } from './measure.js'
 import { Views } from './view.js'
 import { Input } from './input.js'
 import { Page } from './page.js'
+import { Site, siteBase } from './site.js'
+import { device, facts } from './around.js'
 import { addSheet } from './sheet.js'
 import { Notice } from './notice.js'
 
@@ -69,7 +71,8 @@ export class App {
     root.classList.toggle('bn-full', this.full)
     if (this.full) document.documentElement.classList.add('bn-page')
     addSheet(root)
-    this.images = new Images(() => this.resized())
+    this.base = siteBase(options.base)
+    this.images = new Images(() => this.resized(), (uri) => this.resolve(uri))
     this.views = new Views(this)
     // Tab comes in here from the page around the app, and goes out here, see `Input.leave`.
     this.guards = [0, 1].map(() => {
@@ -89,7 +92,16 @@ export class App {
     root.replaceChildren(this.guards[0], this.views.stage, this.guards[1], ...this.sayings)
     this.measurer = new Measurer(root, this.images, () => this.fontCame())
     this.input = new Input(this)
+    this.site = new Site(this)
     this.page = new Page(this)
+    /** What the app runs on stays the same while it runs, whatever becomes of its window. */
+    this.device = options.device ?? device()
+  }
+
+  /** An address that the app gives, from the folder of the site and not from wherever the page is by now. */
+  resolve(url) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(url) || !this.base) return url
+    try { return new URL(url, this.base).href } catch { return url }
   }
 
   /** What the app calls: `Page` in web/page.blood, and what the page brings along itself. */
@@ -200,13 +212,15 @@ export class App {
       this.busy = false
     }
     this.measurer.rest()
-    if (this.over) {
+    // The page ends with it anyway, or comes back whole.
+    if (this.over && !this.gone) {
       this.close()
       // Starting again is loading the page again, with all that is new on the server.
       if (this.again) location.reload()
       else this.options.onQuit?.()
       return
     }
+    if (this.gone) return
     clearTimeout(this.timer)
     if (this.wait >= 0) this.timer = setTimeout(() => this.post({ kind: Ev.IDLE }), Math.min(Math.ceil(this.wait), LONGEST))
   }
@@ -231,6 +245,22 @@ export class App {
     })
   }
 
+  /** Has the browser ask the user before the page goes, unless the app says that it may end. Only while the app wants that, as such a page is not kept for the way back. */
+  askToLeave(on) {
+    if (on === !!this.leaving) return
+    this.leaving?.abort()
+    this.leaving = on ? new AbortController() : null
+    if (!on) return
+    window.addEventListener('beforeunload', (e) => {
+      this.mayEnd = true
+      this.post({ kind: Ev.LEAVING })
+      if (this.mayEnd) return
+      e.preventDefault()
+      // What browsers want that do not know the line above.
+      e.returnValue = ''
+    }, { signal: this.leaving.signal })
+  }
+
   fail(error) {
     this.close(true)
     if (this.options.notices !== false) this.notice.failed(error, this.views.byId.size > 0)
@@ -243,6 +273,8 @@ export class App {
     if (this.closed) return
     this.closed = true
     this.input.close()
+    this.askToLeave(false)
+    this.site.close()
     this.page.close()
     this.stop.abort()
     this.sizes?.disconnect()
@@ -269,6 +301,17 @@ export class App {
     window.addEventListener('blur', tell, { signal })
     document.addEventListener('visibilitychange', () => { tell(); this.tellFacts() }, { signal })
     for (const name of ['online', 'offline']) window.addEventListener(name, () => this.tellFacts(), { signal })
+    navigator.connection?.addEventListener?.('change', () => this.tellFacts(), { signal })
+    window.addEventListener('focus', () => this.tellFacts(), { signal })
+    // The browser may keep the page as it is for the way back, or stop it to save power. Otherwise it is over.
+    window.addEventListener('pagehide', (e) => {
+      if (e.persisted) { this.rest(true); return }
+      this.post({ kind: Ev.GONE })
+      this.gone = true
+    }, { signal })
+    window.addEventListener('pageshow', (e) => { if (e.persisted) this.rest(false) }, { signal })
+    document.addEventListener('freeze', () => this.rest(true), { signal })
+    document.addEventListener('resume', () => this.rest(false), { signal })
     document.addEventListener('fullscreenchange', tell, { signal })
     window.addEventListener('languagechange', () => { this.tellLocale(); this.tellFacts() }, { signal })
     // A keyboard on screen covers part of the page without changing its size.
@@ -290,14 +333,16 @@ export class App {
   tellLocale() { this.post({ kind: Ev.LOCALE, text: navigator.language || 'en' }) }
 
   /** Tells the app what surrounds it besides the window: see BN_EV_FACTS in desktop/host/bn_wire.h. */
-  tellFacts() {
-    const facts = {
-      background: document.hidden ? 1 : 0, languages: navigator.languages?.join(',') || 'en', time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? '',
-      network: navigator.onLine === false ? 'none' : 'other', can: 'announce restart',
-      // Told again whenever the page is looked at again, as the user may have travelled.
-      clock: `${Date.now()} ${-new Date().getTimezoneOffset()}`,
-    }
-    this.post({ kind: Ev.FACTS, text: Object.entries(facts).flat().join('\x1f') })
+  tellFacts(more = {}) {
+    const all = facts(this.root, { background: document.hidden || this.resting ? 1 : 0, device: this.device, can: `announce restart${this.site.on ? ' back' : ''}`, ...more })
+    this.post({ kind: Ev.FACTS, text: Object.entries(all).flat().join('\x1f') })
+  }
+
+  /** The page stands still from now on, or goes on after that, which is like waking from sleep. */
+  rest(on) {
+    if (on === !!this.resting) return
+    this.resting = on
+    this.tellFacts(on ? {} : { woke: 1 })
   }
 
   /** What notches, home bars and a keyboard on screen take of the app: top, right, bottom, left, keyboard. */
@@ -360,10 +405,7 @@ export class App {
 
   // ---- commands ----
 
-  setTitle(text) {
-    if (this.options.onTitle) this.options.onTitle(text)
-    else document.title = text
-  }
+  setTitle(text) { this.site.setTitle(text) }
 
   /** What the app itself chose: 0 as the system or the page has it, 1 light, 2 dark. */
   setAppearance(which) { this.setTheme(['', 'light', 'dark'][which] || this.options.theme) }
@@ -371,8 +413,15 @@ export class App {
   /** Has a screen reader say `text`, which stands nowhere on the page. */
   announce(text, now) {
     const place = this.sayings[now ? 1 : 0]
-    // The same words again are news only behind something else.
-    place.textContent = place.textContent === text ? `${text}\u00a0` : text
+    const first = !place.bnSaid
+    place.bnSaid = first ? text : `${place.bnSaid}\n${text}`
+    // Several at one moment are all said, and the same words again are news only behind something else.
+    if (first) {
+      queueMicrotask(() => {
+        place.textContent = place.textContent === place.bnSaid ? `${place.bnSaid}\u00a0` : place.bnSaid
+        place.bnSaid = ''
+      })
+    }
   }
 
   copy(text) {
@@ -406,22 +455,36 @@ export class App {
     return `${url}#${encodeURIComponent(file.name)}`
   }
 
-  /** The file behind an address the app got from a drop. */
+  /** The file behind an address the app got from `keepFile`. */
   file(url) { return this.files.get(url.split('#')[0]) ?? null }
+
+  dropFile(url) {
+    const address = url.split('#')[0]
+    if (this.files.delete(address)) URL.revokeObjectURL(address)
+  }
 }
 
 /**
  * Starts the app in `source` (an address, a response, bytes or a compiled module) inside `root`.
  *
- * Options: `onQuit()` when the app ended itself, `onError(error)` when it stopped with a fault,
+ * Options: `onStart(app)` when it runs, for a page that sends it messages (`app.send`), `onQuit()` when the app ended itself, `onError(error)` when it stopped with a fault,
  * `onTitle(text)` instead of setting the title of the page, `onResize(width, height)` when the app
  * asks for another size, which otherwise does nothing, `onMessage(name, text, bytes)` for what the
  * app tells the page (`web.post`), `theme`, 'light' or 'dark', to keep it, and `id`, a name to keep
- * the app's saved values under instead of the folder of the page.
+ * the app's saved values and files under instead of the folder of the site.
  *
  * `imports` has functions of your own that the app calls, by the names its `extern service` gives them, or is
  * a function that makes them from the app: `(app) => ({ my_say: (at, len) => alert(app.textAt(at, len)) })`.
  * For an answer that takes time, call `app.send(name, data)` later.
+ *
+ * `functions` has those that the app calls with `web.call` and waits for: `{ 'user.name': async (text, app) => 'Ada' }`.
+ * They get a text and return text, bytes, a promise, or anything that JSON can hold. `data`, of the same kinds, is what
+ * the app has before its first picture (`web.start_data`).
+ *
+ * `base` is the address of the folder that the site is in, for a page that is opened at deeper addresses; without it,
+ * that is the folder of the page. `history` says whether the app has the address and the back and forward of the
+ * browser (see the package `site`), which it otherwise has only if it is the whole page and not in a frame. `device` is
+ * 'phone', 'tablet' or 'desktop' in place of what the browser looks like.
  *
  * `embedded` says that the app is only a part of the page, which goes on scrolling and zooming under it.
  * Without it that is so in a frame, and wherever the element does not fill the window. `selection: false`
@@ -440,6 +503,7 @@ export async function run(source, root, options = {}) {
     app = new App(root, options)
     if (options.theme) app.setTheme(options.theme)
     app.start((await WebAssembly.instantiate(module, { env: app.imports })).exports)
+    options.onStart?.(app)
     return app
   } catch (error) {
     app?.close()

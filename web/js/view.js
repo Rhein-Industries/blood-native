@@ -166,7 +166,7 @@ export class Views {
       case 21: this.blur(); return
       case 25: this.host.setTitle(r.text()); return
       case 26: this.host.copy(r.text()); return
-      case 27: { const url = safeUrl(r.text()); if (url) window.open(url, '_blank', 'noopener'); return }
+      case 27: { const url = safeUrl(this.host.site.asset(r.text())); if (url) window.open(url, '_blank', 'noopener'); return }
       case 28: this.host.resize(r.f32(), r.f32()); return
       // A page has no say over the browser's window.
       case 29: case 30: return
@@ -360,7 +360,7 @@ export class Views {
     const box = v.inside ?? this.part(v, 'bn-inside', 'span')
     const copy = box.firstChild ?? box.appendChild(make('span', 'bn-copy'))
     // A selection in text that stays the same outlives an update.
-    fillText(copy, t)
+    fillText(copy, t, (link) => this.host.site.asset(link))
     copy.style.cssText += textSlack(t)
     v.selectable = t.selectable
     this.setHands(v)
@@ -379,11 +379,11 @@ export class Views {
     const el = v.picture
     if (tinted) {
       const size = ['contain', 'cover', '100% 100%', 'auto', 'contain'][i.fit]
-      const mask = `url(${JSON.stringify(i.uri)}) center / ${size} no-repeat`
+      const mask = `url(${JSON.stringify(this.host.resolve(i.uri))}) center / ${size} no-repeat`
       el.style.cssText = `background:${i.tint};-webkit-mask:${mask};mask:${mask};`
     } else {
       el.style.objectFit = FITS[i.fit] ?? 'contain'
-      if (uri !== i.uri || !el.src) el.src = i.uri
+      if (uri !== i.uri || !el.src) el.src = this.host.resolve(i.uri)
     }
     this.sizeImage(v)
     if (uri !== i.uri) this.tellLoaded(v)
@@ -617,6 +617,13 @@ export class Views {
   /** Moves the place of a screen reader to a view, which for that has to have the focus. */
   readFrom(v) {
     const el = v.target
+    const now = this.focused()
+    // A page can move a reader only along with the focus. Whoever is typing keeps that and hears instead what is there.
+    if (now?.matches('input:not([type=checkbox], [type=radio], [type=range]), textarea') && now !== el && !v.el.contains(now)) {
+      const said = (el.getAttribute('aria-label') || el.textContent).trim()
+      if (said) this.host.announce(said, false)
+      return
+    }
     if (el.tabIndex < 0 && !el.hasAttribute('tabindex')) {
       el.tabIndex = -1
       el.addEventListener('blur', () => this.setTarget(v), { once: true })

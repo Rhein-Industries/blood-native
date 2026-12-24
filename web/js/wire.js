@@ -19,10 +19,11 @@ export const Mod = { SHIFT: 1, CTRL: 2, ALT: 4, SUPER: 8 }
 export const Ev = {
   IDLE: 0, PRESS: 1, CONTEXT: 2, HOVER: 3, ACTIVE: 4, FOCUS: 5, KEY: 6, POINTER: 7, WHEEL: 8,
   TEXT: 9, SELECT: 10, SUBMIT: 11, NUMBER: 12, TOGGLE: 13, SCROLL: 14, DRAG_OVER: 15, DROP_FILES: 16,
-  DROP_TEXT: 17, DISMISS: 18, ENV: 19, FRAME: 20, CLOSE: 21, TYPED: 22, LINK: 23, LOCALE: 24, COMPOSE: 25, PASTE: 26, LOADED: 27, FACTS: 28,
-  // Only between this page and web/host.blood. A message for the app: `text` is its name, `body` its bytes and
-  // `code` a status. And Tab came into the app from the page around it, from behind it if `a` is set.
-  MESSAGE: 101, ENTER: 102,
+  DROP_TEXT: 17, DISMISS: 18, ENV: 19, FRAME: 20, CLOSE: 21, TYPED: 22, LINK: 23, LOCALE: 24, COMPOSE: 25, PASTE: 26, LOADED: 27, FACTS: 28, BACK: 29,
+  // Only between this page and web/host.blood. A message for the app: `text` is its name, `head` texts that belong to
+  // its `body`, `code` a status, and `a`, `b` and `c` how far it is. Tab came into the app from the page around it, from
+  // behind it if `a` is set. The user may be about to leave the page, and the page is gone.
+  MESSAGE: 101, ENTER: 102, LEAVING: 103, GONE: 104,
 }
 
 /** Bits of an ENV event, which also has the system in `code`. */
@@ -171,11 +172,12 @@ export function readAccess(r) {
 
 const HEAD = 61
 
-/** The bytes of an event: `{ kind, id, a, b, c, d, mods, code, text }`, all but `kind` optional. A message has its `body` behind the text, a key the view `over` which the pointer is. */
+/** The bytes of an event: `{ kind, id, a, b, c, d, mods, code, text }`, all but `kind` optional. A message has its `head` and its `body` behind the text, a key the view `over` which the pointer is. */
 export function encodeEvent(e, now) {
   const text = e.text ? toUtf8.encode(e.text) : null
   const named = text ? text.length : 0
-  const size = named + (e.body ? e.body.length : 0)
+  const split = named + (e.head ? e.head.length : 0)
+  const size = split + (e.body ? e.body.length : 0)
   const out = new Uint8Array(HEAD + size)
   const v = new DataView(out.buffer)
   v.setUint8(0, e.kind)
@@ -185,12 +187,13 @@ export function encodeEvent(e, now) {
   v.setFloat64(25, Number(e.b ?? 0), true)
   v.setFloat64(33, Number(e.c ?? 0), true)
   if (e.over !== undefined) v.setBigUint64(41, e.over, true)
-  else v.setFloat64(41, Number(e.d ?? 0), true)
+  else v.setFloat64(41, e.head ? e.head.length : Number(e.d ?? 0), true)
   v.setUint32(49, e.body ? named : e.mods ?? 0, true)
   v.setUint32(53, e.code ?? 0, true)
   v.setUint32(57, size, true)
   if (text) out.set(text, HEAD)
-  if (e.body) out.set(e.body, HEAD + named)
+  if (e.head) out.set(e.head, HEAD + named)
+  if (e.body) out.set(e.body, HEAD + split)
   return out
 }
 

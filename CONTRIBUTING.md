@@ -1,0 +1,90 @@
+# Contributing
+
+Thank you for looking into it. This is a beta that changes quickly, so a short word before a large change saves work: open
+an issue and say what you have in mind.
+
+- **A bug:** use the [form](https://github.com/Rhein-Industries/blood-native/issues/new/choose). A small app that shows it is worth
+  more than a long description.
+- **A small repair, a test, a clearer sentence:** send a pull request right away.
+- **Something from Native Shell that is missing here:** see [Porting from nsh](docs/dev/porting.md).
+
+Security problems do not belong in a public issue. Report them privately on GitHub:
+[Security, Report a vulnerability](https://github.com/Rhein-Industries/blood-native/security/advisories/new).
+
+## Set up
+
+[Installation](docs/installation.md) lists what each system needs. For all checks on Linux you also need these:
+
+```sh
+sudo apt install xvfb xauth python3
+```
+
+Then:
+
+```sh
+git clone -b nsh-port https://github.com/Rhein-Industries/blood-native.git
+cd blood-native
+blood check
+```
+
+Work on a branch from `nsh-port`. `main` still holds the first version.
+
+[Notes for contributors](docs/dev/README.md) explain how the library is built, with a [map](docs/dev/repository-map.md) and a page on
+[what is odd in Blood](docs/dev/blood.md).
+
+## Check a change
+
+While you work, check only what you touch:
+
+```sh
+blood check base
+blood test base -k "slider"
+blood lint base
+```
+
+Before you send it, run everything once:
+
+```sh
+scripts/check.sh
+```
+
+| Step | On its own |
+|---|---|
+| Docs: samples, links, table of packages | `scripts/docs.py --check` |
+| Types and ownership | `blood check` |
+| Lint, which has to find nothing in what you changed | `blood lint` |
+| All tests, in parts, for 8 GB of memory | `scripts/test.py` |
+| Real widgets of this platform, on Linux without a display through Xvfb | `blood build checks.main -o checks-app`, then run it |
+
+If you changed the GTK host, run `checks/host.sh` as well. It needs Clang's sanitizers: `libclang-rt-18-dev` on Ubuntu 24.04.
+
+A `skipped` or `refused` test counts as a failure. Do not run two `blood` commands at once in one checkout.
+
+## What a change needs
+
+- **One purpose.** A repair and a cleanup are two pull requests.
+- **A test** that fails without it. For behavior on screen that is a test with `rig` that acts like a user.
+- **A look.** If it changes what people see, look at it in a real window, light and dark, and put a picture into the
+  pull request. A passing test does not see.
+- **Comments.** Every public name has a `///` line that says what the name does not. Say why, not what, elsewhere.
+- **Docs.** If a page describes what you changed, change the page. After that run `scripts/docs.py` and commit `docs/samples/`.
+- **Honest words.** Say what you ran and where, and what you only compiled. Leave no stub that pretends to work.
+- **Files that scripts write** stay in step: `scripts/gallery.py` after a new page of the gallery, `blood pkg lock` after a change
+  of dependencies.
+
+Follow the style of the code around it. `blood guide naming` and `blood guide style` say what is usual in Blood.
+
+## Pull requests
+
+Describe the problem first, then the change, then how you checked it. Commit messages are one plain sentence that says what the
+change does, for example `Keep the focus in a dialog when its last button goes away`.
+
+If a tool wrote part of the change, read and test every line of it first. You answer for it.
+
+The workflows in `.github/workflows` run the checks on Linux, the ones without a window on macOS, and compile for Windows.
+
+## License
+
+What you contribute is under the [MIT license](LICENSE) of this repository. Code taken over from Native Shell stays under the
+[Apache License 2.0](LICENSE-APACHE), and its file says so in the first line. Do not bring in code from elsewhere without naming its
+license in `NOTICE`.

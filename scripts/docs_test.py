@@ -104,6 +104,9 @@ class Docs(unittest.TestCase):
         self.finds("<!-- blood: in fn x() -->", "has no sample after it")
         self.finds("<!-- blood: what is this -->", "no such instruction: what")
 
+    def test_a_sentence_more_changes_no_sample(self):
+        self.assertRegex(self.run_on({"README.md": PAGE.replace("```blood", "A sentence.\n\nAnother one.\n\n```blood")}), "^ok")
+
     def test_manifests(self):
         self.finds('```blood\nPackage { deps: [Dep { name: "nothing" }] }\n```', "has no package `nothing`", "the samples use `native`")
         self.finds('```blood\nWorkspace { members: ["blood-native/*"], toolchain: "1.0.0" }\n```', "the toolchain is not the one")

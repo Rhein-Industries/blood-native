@@ -10,7 +10,7 @@
 
 A block marked `blood` in README.md or docs/ is a sample. The samples of a page become one package in
 docs/samples/, a member of the workspace, so `blood check` compiles them and `blood test` runs the tests
-among them like any other code. Its lines say which line of the page they come from.
+among them like any other code. Comments say under which heading of the page they stand.
 
 A sample holds whole definitions. What a reader does not need to see goes into comments of the page:
 
@@ -140,6 +140,7 @@ def sample_package(page, known):
     code = "\n".join("\n".join(t) for k, _, _, t in parts if k == "code")
     if own := re.search(r"^namespace (\w+)", code, re.M): package = own.group(1)
     where, written, main = package, None, None
+    headings = [(n, m.group(1)) for n, l in prose_of(page) if (m := re.match(r"#+ +(.+?)\s*#*$", l))]
     for kind, wrap, line, text in parts:
         if kind == "new":
             where = f"{package}.{wrap}"
@@ -152,7 +153,9 @@ def sample_package(page, known):
             if not first and written != where: out.append(f"namespace {where}")
             written = first.group(1) if first else where
             if any(t.startswith("pub fn main(") for t in [wrap or "", *text]): main = written
-            out.append(f"// {at}:{line}")
+            # Not the number of the line: then a new sentence at the top would change every sample below it.
+            under = [title for n, title in headings if n < line]
+            out.append(f"// {at}" + (f", {under[-1]}" if under else ""))
             if wrap: out += [f"{wrap} {{", *(f"    {t}" if t else "" for t in text), "}"]
             else: out += text
         if kind not in ("new", "needs"): out.append("")

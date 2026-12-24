@@ -11,7 +11,7 @@
 | `system/` | What an app asks of the desktop around its window: dialogs, notifications, a tray icon |
 | `work/` | Jobs on other threads, files, programs, values that load |
 | `packages/` | Models and other packages without platform code, listed below |
-| `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, and `examples/gallery` with a page for each component |
+| `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, `examples/languages`, and `examples/gallery` with a page for each component |
 | `checks/` | A program that drives real widgets, checks of the GTK host in C, and measurements of speed and memory |
 | `docs/` | These pages. `docs/samples/` is written from them by a script. |
 | `scripts/` | Checks and generators |
@@ -32,6 +32,7 @@
 | `native/life.blood` | Start, closing, the end, and going on after a mistake |
 | `native/moments.blood` | Timers, changed values, nodes that come and go, ends of transitions |
 | `native/surroundings.blood` | What a host tells about the system, and what the app sets in its place |
+| `native/speech.blood` | The language that the app speaks, and its formats |
 | `native/parts.blood` | Modules, state and values of components, calls to a component |
 | `native/zoom.blood`, `native/ask.blood`, `native/back.blood` | Text size and zoom; appearance, announcements, haptics and more; going back |
 | `native/post.blood` | Messages from and to code outside the window |
@@ -98,6 +99,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/tables` | A data table's model: columns, sorting, selection, scrolling, editing and copying, without drawing |
 | `packages/tailwind` | Turns Tailwind CSS classes, such as `flex items-center gap-2 bg-primary/90 hover:bg-primary`, into a typed `style.Style`, by the state, the window and the theme of the moment |
 | `packages/termview` | The model of a terminal view |
+| `packages/texts` | Turns the translation files of an app into Blood code that the compiler checks, and finds their gaps |
 | `packages/textview` | What a text view knows besides drawing: a document's texts with their marks, the selection across them, and what an update leaves as it was |
 | `packages/theme` | Design tokens with a light and a dark value, themes in shadcn's format, Tailwind's scales, and the ready-made look of the base controls |
 | `packages/updater` | Signed self-updates for packaged apps: feeds, downloads, patches, installation, the prompt |

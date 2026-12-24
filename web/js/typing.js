@@ -3,16 +3,20 @@
 // keyboards on screen work only in a field of their own, so the view gets one that nobody sees. It has the
 // focus in place of the view and stands where the view says that its caret is.
 
-import { Ev, bytesBefore } from './wire.js'
+import { Ev, Mod, bytesBefore } from './wire.js'
 
 /** What stands in the field, with the caret in the middle: a keyboard on screen deletes only where there is something. */
 const REST = '\u00a0\u00a0'
 
 /** What an edit does that comes without its key, as those of a keyboard on screen. */
 const EDITS = {
-  deleteContentBackward: ['Backspace', 0], deleteWordBackward: ['Backspace', 2], deleteSoftLineBackward: ['Backspace', 2], deleteHardLineBackward: ['Backspace', 2],
-  deleteContentForward: ['Delete', 0], deleteWordForward: ['Delete', 2], insertLineBreak: ['Enter', 0], insertParagraph: ['Enter', 0],
+  deleteContentBackward: ['Backspace', ''], deleteWordBackward: ['Backspace', 'word'], deleteSoftLineBackward: ['Backspace', 'line'], deleteHardLineBackward: ['Backspace', 'line'],
+  deleteContentForward: ['Delete', ''], deleteWordForward: ['Delete', 'word'], deleteSoftLineForward: ['Delete', 'line'], deleteHardLineForward: ['Delete', 'line'],
+  insertLineBreak: ['Enter', ''], insertParagraph: ['Enter', ''],
 }
+
+/** What is held down with the key to delete that much, on Apple's systems and on the others. */
+const FAR = { '': [0, 0], word: [Mod.ALT, Mod.CTRL], line: [Mod.SUPER, Mod.CTRL | Mod.SHIFT] }
 
 export class Typing {
   constructor(host, view) {
@@ -56,7 +60,8 @@ export class Typing {
     const text = e.data ?? e.dataTransfer?.getData('text/plain') ?? ''
     if (type === 'insertFromPaste' || type === 'insertFromDrop') { if (text) this.send({ kind: Ev.PASTE, text }) } else if (EDITS[type]) {
       // With a keyboard the key was there first, and what the app left of it does nothing here.
-      const [key, mods] = EDITS[type]
+      const [key, much] = EDITS[type]
+      const mods = FAR[much][this.host.env.apple ? 0 : 1]
       if (this.host.input.lastKey !== key) this.host.input.strike(this.view, key, mods)
     } else if (type.startsWith('insert') && text) this.type(text)
   }

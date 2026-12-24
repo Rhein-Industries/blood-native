@@ -93,7 +93,8 @@ Of several fingers on one list the last one moves it. When that is lifted, the o
 
 A field of Android's takes the keys that it edits with before the app hears of them. A box that wants some of them
 first says so: `v.capture_keys(["Enter"]) { move k => Msg.Send }` in a chat sends with Enter in a field of several lines, and
-Shift and Enter still break the line. An input method that is composing keeps its keys, and nothing of a password comes.
+Shift and Enter still break the line. That is for real keyboards; one on the screen types a line break without a
+key. An input method that is composing keeps its keys, and nothing of a password comes.
 
 `v.type_into("find")` sends letters of a real keyboard to a field from anywhere on the page.
 

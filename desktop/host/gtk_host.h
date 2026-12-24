@@ -54,7 +54,7 @@ struct _BnView {
     gboolean is_holder;
     guint glide;        /* the scrolling under way */
 
-    gboolean hovered, active;
+    gboolean hovered, active, dragging;
     GtkEventController *click, *drag, *motion, *wheel, *drop;
     GSimpleAction *press; /* for screen readers */
 
@@ -101,6 +101,8 @@ void bn_offer_press(BnView *v);
 gboolean bn_press_link(BnView *v, const char *url);
 void bn_key(const char *name, uint32_t mods);
 void bn_set_hovered(BnView *v, gboolean on);
+/* Lets the wheel and the keys that nobody used go on from `scroller`, which is inside `v`. */
+void bn_watch_scroller(BnView *v, GtkWidget *scroller);
 
 /* gtk_view.c */
 BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role);
@@ -121,6 +123,11 @@ void bn_view_drop_content(BnView *v);
 void bn_update_bars(BnView *v);
 void bn_measure_control(BnControl c, double *w, double *h, double *baseline);
 const char *bn_link_at(BnView *v, double x, double y);
+/* The core takes a size up to this much over whole pixels for whole pixels. Lines must still break as
+ * they were measured. */
+#define BN_HAIR 0.02
+/* How far a text whose lines are as long as they are starts from the left edge of `room`. */
+float bn_text_shift(BnView *v, float room);
 
 /* gtk_access.c */
 GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind);

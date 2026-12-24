@@ -10,9 +10,13 @@ static uint64_t focused;     /* the node the app was last told has the focus */
 static guint64 focused_born;
 /* Whether the last thing the user did was on the keyboard, and whether it was Tab. */
 static gboolean by_key, by_tab;
+static gboolean told_ring;   /* whether it was told that its focus shows */
 static uint64_t space_on;    /* the node that the space bar holds down */
 
 static void set_active(BnView *v, gboolean on);
+
+/* The next view outwards, also from an overlay to nothing. */
+static BnView *around(BnView *v) { return v->parent_id ? bn_find(v->parent_id) : NULL; }
 
 /* The node that has the focus. In a window that is not in front it keeps it, as elsewhere. */
 static BnView *focus_view(void) {
@@ -31,7 +35,16 @@ void bn_focus_moved(void) {
     space_on = 0;
     if (old && old->wants & BN_WANTS_FOCUS) bn_push((BnEvent){.kind = BN_EV_FOCUS, .id = old->id});
     /* A field always shows where one types. */
-    if (v && v->wants & BN_WANTS_FOCUS) bn_push((BnEvent){.kind = BN_EV_FOCUS, .id = v->id, .a = 1, .b = by_key || v->edit});
+    told_ring = by_key || (v && v->edit);
+    if (v && v->wants & BN_WANTS_FOCUS) bn_push((BnEvent){.kind = BN_EV_FOCUS, .id = v->id, .a = 1, .b = told_ring});
+}
+
+/* A ring goes with a click and comes with a key, also while the focus stays where it is. */
+static void tell_ring(void) {
+    BnView *v = focus_view();
+    if (!v || v->id != focused || v->born != focused_born || v->edit || told_ring == by_key) return;
+    told_ring = by_key;
+    if (v->wants & BN_WANTS_FOCUS) bn_push((BnEvent){.kind = BN_EV_FOCUS, .id = v->id, .a = 1, .b = by_key});
 }
 
 static void on_focus_widget(GObject *o, GParamSpec *p, gpointer data) { (void)o, (void)p, (void)data; bn_focus_moved(); }
@@ -129,14 +142,21 @@ static void push_pointer(BnView *v, uint32_t phase, uint32_t button, double x, d
 }
 
 /* GTK's drag gesture does not count clicks. */
-static int count_clicks(double x, double y) {
+static int count_clicks(BnView *v, uint32_t button, double x, double y) {
     static double last_x, last_y, last;
+    static guint64 last_on;
+    static uint32_t last_button;
     static int n;
+    int wait = 400, far = 5;
     double now = bn_now();
-    n = now - last < 400 && fabs(x - last_x) < 5 && fabs(y - last_y) < 5 ? n + 1 : 1;
+    g_object_get(gtk_widget_get_settings(GTK_WIDGET(v)), "gtk-double-click-time", &wait, "gtk-double-click-distance", &far, NULL);
+    gboolean again = v->born == last_on && button == last_button && now - last < wait && fabs(x - last_x) <= far && fabs(y - last_y) <= far;
+    n = again ? n + 1 : 1;
     last = now;
     last_x = x;
     last_y = y;
+    last_on = v->born;
+    last_button = button;
     return n;
 }
 
@@ -145,39 +165,53 @@ static uint32_t button_of(GtkGestureDrag *g) {
     return b ? b - 1 : 0;
 }
 
+static void move_window(BnView *v, GtkGestureDrag *g, double x, double y) {
+    GdkSurface *s = gtk_native_get_surface(gtk_widget_get_native(GTK_WIDGET(v)));
+    double wx = x, wy = y;
+    graphene_point_t p = GRAPHENE_POINT_INIT((float)x, (float)y), q;
+    if (gtk_widget_compute_point(GTK_WIDGET(v), bn_window, &p, &q)) { wx = q.x; wy = q.y; }
+    if (GDK_IS_TOPLEVEL(s)) gdk_toplevel_begin_move(GDK_TOPLEVEL(s), gtk_gesture_get_device(GTK_GESTURE(g)), 1, wx, wy, gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(g)));
+}
+
 static void on_drag_begin(GtkGestureDrag *g, double x, double y, gpointer data) {
     BnView *v = data;
-    if (v->wants & BN_WINDOW_DRAG) {
-        GdkSurface *s = gtk_native_get_surface(gtk_widget_get_native(GTK_WIDGET(v)));
-        double wx = x, wy = y;
-        graphene_point_t p = GRAPHENE_POINT_INIT((float)x, (float)y), q;
-        if (gtk_widget_compute_point(GTK_WIDGET(v), bn_window, &p, &q)) { wx = q.x; wy = q.y; }
-        if (GDK_IS_TOPLEVEL(s)) gdk_toplevel_begin_move(GDK_TOPLEVEL(s), gtk_gesture_get_device(GTK_GESTURE(g)), 1, wx, wy, gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(g)));
+    uint32_t button = button_of(g);
+    v->dragging = FALSE;
+    /* The secondary button asks for a menu. */
+    if (button > 1) return;
+    if (hits_disabled(v, x, y)) { gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED); return; }
+    if (!(v->wants & BN_WANTS_POINTER)) {
+        /* What can be pressed is a button in the title bar. */
+        if (button == 0 && !(v->wants & BN_WANTS_PRESS)) move_window(v, g, x, y);
         return;
     }
+    v->dragging = TRUE;
     gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
-    push_pointer(v, 0, button_of(g), x, y, mods_of(GTK_EVENT_CONTROLLER(g)), count_clicks(x, y));
+    push_pointer(v, 0, button, x, y, mods_of(GTK_EVENT_CONTROLLER(g)), count_clicks(v, button, x, y));
 }
 
 static void on_drag_move(GtkGestureDrag *g, double dx, double dy, gpointer data) {
     double x, y;
-    if (((BnView *)data)->wants & BN_WINDOW_DRAG || !gtk_gesture_drag_get_start_point(g, &x, &y)) return;
+    if (!((BnView *)data)->dragging || !gtk_gesture_drag_get_start_point(g, &x, &y)) return;
     push_pointer(data, 1, button_of(g), x + dx, y + dy, mods_of(GTK_EVENT_CONTROLLER(g)), 1);
 }
 
-static void on_drag_end(GtkGestureDrag *g, double dx, double dy, gpointer data) {
+static void end_drag(BnView *v, GtkGestureDrag *g, uint32_t phase, double dx, double dy) {
     double x = 0, y = 0;
-    if (((BnView *)data)->wants & BN_WINDOW_DRAG) return;
+    if (!v->dragging) return;
+    v->dragging = FALSE;
     gtk_gesture_drag_get_start_point(g, &x, &y);
-    push_pointer(data, 2, button_of(g), x + dx, y + dy, mods_of(GTK_EVENT_CONTROLLER(g)), 1);
+    push_pointer(v, phase, button_of(g), x + dx, y + dy, mods_of(GTK_EVENT_CONTROLLER(g)), 1);
 }
 
+static void on_drag_end(GtkGestureDrag *g, double dx, double dy, gpointer data) { end_drag(data, g, 2, dx, dy); }
+
+/* GTK reports the end as well after this. */
 static void on_drag_cancel(GtkGesture *g, GdkEventSequence *s, gpointer data) {
     (void)s;
-    double x = 0, y = 0;
-    if (((BnView *)data)->wants & BN_WINDOW_DRAG) return;
-    gtk_gesture_drag_get_start_point(GTK_GESTURE_DRAG(g), &x, &y);
-    push_pointer(data, 3, button_of(GTK_GESTURE_DRAG(g)), x, y, mods_of(GTK_EVENT_CONTROLLER(g)), 1);
+    double dx = 0, dy = 0;
+    gtk_gesture_drag_get_offset(GTK_GESTURE_DRAG(g), &dx, &dy);
+    end_drag(data, GTK_GESTURE_DRAG(g), 3, dx, dy);
 }
 
 static void on_enter(GtkEventControllerMotion *m, double x, double y, gpointer data) { (void)m, (void)x, (void)y; bn_set_hovered(data, TRUE); }
@@ -188,15 +222,56 @@ static void on_motion(GtkEventControllerMotion *m, double x, double y, gpointer 
     bn_set_hovered(v, TRUE);
     if (v->links) bn_view_cursor(v, bn_link_at(v, x, y) ? "pointer" : v->inner ? "text" : NULL);
     if (!(v->wants & BN_WANTS_POINTER)) return;
-    if (v->drag && gtk_gesture_is_active(GTK_GESTURE(v->drag))) return;
+    if (v->dragging) return;
     push_pointer(v, 4, 0, x, y, mods_of(GTK_EVENT_CONTROLLER(m)), 1);
 }
+
+/* ---- the wheel ---- */
 
 static gboolean on_wheel(GtkEventControllerScroll *s, double dx, double dy, gpointer data) {
     gboolean precise = gtk_event_controller_scroll_get_unit(s) == GDK_SCROLL_UNIT_SURFACE;
     bn_push((BnEvent){.kind = BN_EV_WHEEL, .id = ((BnView *)data)->id, .a = dx, .b = dy, .c = precise, .mods = mods_of(GTK_EVENT_CONTROLLER(s))});
     return TRUE;
 }
+
+static GtkAdjustment *bar_of(BnView *v, gboolean down) {
+    GtkScrolledWindow *s = GTK_SCROLLED_WINDOW(v->inner);
+    return down ? gtk_scrolled_window_get_vadjustment(s) : gtk_scrolled_window_get_hadjustment(s);
+}
+
+static gboolean has_way(GtkAdjustment *a, double d) {
+    double at = gtk_adjustment_get_value(a);
+    return (d < 0 && at > gtk_adjustment_get_lower(a) + 0.5) || (d > 0 && at + gtk_adjustment_get_page_size(a) < gtk_adjustment_get_upper(a) - 0.5);
+}
+
+/* As far as GtkScrolledWindow goes for a step of the wheel or a move on the touchpad. */
+static double way_of(GtkAdjustment *a, double d, gboolean precise) { return d * (precise ? 2.5 : pow(gtk_adjustment_get_page_size(a), 2.0 / 3)); }
+
+/* GtkScrolledWindow keeps every turn of the wheel to itself, also one that it has no way to go with,
+ * so a row that scrolls sideways would hold up the page it lies in. This hears of a turn first. What
+ * is scrolled is the nearest view that can, and that one keeps the turns that follow at once. */
+static gboolean on_scroller_wheel(GtkEventControllerScroll *s, double dx, double dy, gpointer data) {
+    static guint64 last;
+    static double last_at;
+    BnView *v = data, *to = NULL;
+    double now = bn_now(), sx = dx, sy = dy;
+    gboolean precise = gtk_event_controller_scroll_get_unit(s) == GDK_SCROLL_UNIT_SURFACE;
+    if (mods_of(GTK_EVENT_CONTROLLER(s)) & BN_SHIFT) { sx = dy; sy = dx; }
+    for (BnView *o = v; o && !to && now - last_at < 300; o = around(o)) if (o->born == last) to = o;
+    for (BnView *o = v; o && !to; o = around(o)) {
+        if (o->wants & BN_WANTS_WHEEL) return on_wheel(s, dx, dy, o);
+        if (o == v || o->kind == BN_KIND_SCROLL) if (has_way(bar_of(o, FALSE), sx) || has_way(bar_of(o, TRUE), sy)) to = o;
+    }
+    if (!to) return TRUE;
+    last = to->born;
+    last_at = now;
+    if (to == v) return FALSE;
+    GtkAdjustment *x = bar_of(to, FALSE), *y = bar_of(to, TRUE);
+    bn_scroll_to(to, gtk_adjustment_get_value(x) + way_of(x, sx, precise), gtk_adjustment_get_value(y) + way_of(y, sy, precise), FALSE);
+    return TRUE;
+}
+
+/* ---- what is dropped ---- */
 
 static GdkDragAction on_drop_enter(GtkDropTarget *t, double x, double y, gpointer data) {
     (void)t, (void)x, (void)y;
@@ -239,6 +314,7 @@ static void attach(BnView *v, GtkEventController **slot, gboolean want, GtkEvent
         *slot = make(v);
         gtk_widget_add_controller(GTK_WIDGET(v), *slot);
     } else {
+        if (GTK_IS_GESTURE(*slot)) gtk_gesture_ungroup(GTK_GESTURE(*slot));
         /* A gesture that is taken away under the pointer would still report its end. */
         g_signal_handlers_disconnect_by_data(*slot, v);
         gtk_widget_remove_controller(GTK_WIDGET(v), *slot);
@@ -265,7 +341,7 @@ static GtkEventController *make_link_click(BnView *v) {
 }
 static GtkEventController *make_drag(BnView *v) {
     GtkGesture *g = gtk_gesture_drag_new();
-    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g), GDK_BUTTON_PRIMARY);
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g), 0);
     g_signal_connect(g, "drag-begin", G_CALLBACK(on_drag_begin), v);
     g_signal_connect(g, "drag-update", G_CALLBACK(on_drag_move), v);
     g_signal_connect(g, "drag-end", G_CALLBACK(on_drag_end), v);
@@ -332,9 +408,15 @@ void bn_view_wants(BnView *v, uint32_t wants) {
     gboolean clicks = linked || wants & BN_WANTS_CONTEXT || (!own && (v->edit || wants & (BN_WANTS_PRESS | BN_FOCUSABLE)));
     attach(v, &v->click, clicks, linked ? make_link_click : make_click);
     if (linked) g_object_set_data(G_OBJECT(v->click), "bn-links", GINT_TO_POINTER(TRUE));
-    attach(v, &v->drag, (wants & (BN_WANTS_POINTER | BN_WINDOW_DRAG)) != 0, make_drag);
+    if (!(told & BN_WANTS_POINTER)) v->dragging = FALSE;
+    gboolean drags = (wants & (BN_WANTS_POINTER | BN_WINDOW_DRAG)) != 0;
+    /* The one that came last hears of the pointer first. */
+    if (v->click && v->drag && !linked && !v->dragging && !gtk_gesture_is_grouped_with(GTK_GESTURE(v->click), GTK_GESTURE(v->drag))) attach(v, &v->drag, FALSE, NULL);
+    attach(v, &v->drag, drags, make_drag);
+    /* Otherwise each would take the pointer from the other. */
+    if (v->click && v->drag && !linked) gtk_gesture_group(GTK_GESTURE(v->click), GTK_GESTURE(v->drag));
     attach(v, &v->motion, linked || (wants & (BN_WANTS_HOVER | BN_WANTS_POINTER)) != 0, make_motion);
-    attach(v, &v->wheel, (wants & BN_WANTS_WHEEL) != 0, make_wheel);
+    attach(v, &v->wheel, (wants & BN_WANTS_WHEEL) != 0 && v->kind != BN_KIND_SCROLL, make_wheel);
     attach(v, &v->drop, (wants & BN_WANTS_DROP) != 0, make_drop);
     bn_offer_press(v);
     gtk_widget_set_can_target(GTK_WIDGET(v), !v->look.inert && !(wants & BN_NO_POINTER));
@@ -393,6 +475,7 @@ static void on_stage_pressed(GtkGestureClick *g, int n, double x, double y, gpoi
     (void)n, (void)data;
     by_key = by_tab = FALSE;
     gtk_window_set_focus_visible(GTK_WINDOW(bn_window), FALSE);
+    tell_ring();
     BnView *on = bn_owner(gtk_widget_pick(GTK_WIDGET(bn_stage), x, y, GTK_PICK_INSENSITIVE)), *in = on ? root_of(on) : NULL;
     /* A press on a notice is not one beside what is open. */
     if (in && in->layer > 0 && in->wants & BN_PASSIVE) return;
@@ -405,6 +488,20 @@ static void on_stage_pressed(GtkGestureClick *g, int n, double x, double y, gpoi
         if (!(v->wants & BN_PRESS_THROUGH)) any = TRUE;
     }
     if (any) gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
+}
+
+/* A finger that rests on a view asks for its menu. Fields and texts have GTK's own there. */
+static void on_stage_held(GtkGestureLongPress *g, double x, double y, gpointer data) {
+    (void)data;
+    GtkWidget *hit = gtk_widget_pick(GTK_WIDGET(bn_stage), x, y, GTK_PICK_INSENSITIVE);
+    BnView *v = hit ? bn_owner(hit) : NULL;
+    if (!v || !gtk_widget_is_sensitive(hit) || v->edit || (v->inner && v->kind == BN_KIND_TEXT)) return;
+    while (v && !(v->wants & BN_WANTS_CONTEXT)) v = around(v);
+    graphene_point_t p = GRAPHENE_POINT_INIT((float)x, (float)y), at;
+    if (!v || !gtk_widget_compute_point(GTK_WIDGET(bn_stage), GTK_WIDGET(v), &p, &at)) return;
+    /* Whatever was pressed or dragged under it comes to nothing. */
+    gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
+    bn_push((BnEvent){.kind = BN_EV_CONTEXT, .id = v->id, .a = at.x, .b = at.y});
 }
 
 /* ---- keys ---- */
@@ -448,13 +545,16 @@ static gboolean is_modifier(const char *name) {
     return !strcmp(name, "Shift") || !strcmp(name, "Control") || !strcmp(name, "Alt") || !strcmp(name, "Meta") || !strcmp(name, "CapsLock");
 }
 
+/* What is held once a key went down or up. GTK tells what was held before. */
+static uint32_t mods_after(const char *name, GdkModifierType state, gboolean down) {
+    uint32_t own = !strcmp(name, "Shift") ? BN_SHIFT : !strcmp(name, "Control") ? BN_CTRL : !strcmp(name, "Alt") ? BN_ALT : !strcmp(name, "Meta") ? BN_SUPER : 0;
+    return down ? mods_from(state) | own : mods_from(state) & ~own;
+}
+
 static gboolean is_plain_tab(const char *name, uint32_t mods) { return !strcmp(name, "Tab") && !(mods & ~(uint32_t)BN_SHIFT); }
 
 /* GTK's own widgets get keys first: they edit, select and slide. */
 static gboolean is_native(BnView *v) { return v && v->inner && v->kind != BN_KIND_SCROLL; }
-
-/* The next view outwards, also from an overlay to nothing. */
-static BnView *around(BnView *v) { return v->parent_id ? bn_find(v->parent_id) : NULL; }
 
 /* The menu key opens the menu of the nearest view that has one, at its lower corner. */
 static gboolean open_context(BnView *v) {
@@ -494,9 +594,19 @@ static void send_key(const char *name, uint32_t mods, gboolean down, gboolean re
     g_free(text);
 }
 
-void bn_key(const char *name, uint32_t mods) {
-    if (!is_modifier(name)) by_key = TRUE;
+/* A shortcut such as Ctrl+C says nothing about how the user gets around. */
+static void note_key(const char *name, uint32_t mods) {
+    if (is_modifier(name)) return;
     by_tab = is_plain_tab(name, mods);
+    if (mods & ~(uint32_t)BN_SHIFT) return;
+    by_key = TRUE;
+    gtk_window_set_focus_visible(GTK_WINDOW(bn_window), TRUE);
+    /* Tab mostly takes the focus elsewhere. If not, its end tells. */
+    if (!by_tab) tell_ring();
+}
+
+void bn_key(const char *name, uint32_t mods) {
+    note_key(name, mods);
     send_key(name, mods, TRUE, FALSE);
     send_key(name, mods, FALSE, FALSE);
 }
@@ -504,7 +614,18 @@ void bn_key(const char *name, uint32_t mods) {
 static guint held_key;
 static gboolean repeats;
 
-/* On the way in: Tab, and every key while no widget of GTK's has the focus. */
+/* Whether the cursor of a field stands before all of its text. */
+static gboolean is_at_start(BnView *v) {
+    if (GTK_IS_EDITABLE(v->edit)) return gtk_editable_get_position(GTK_EDITABLE(v->edit)) == 0 && !gtk_editable_get_selection_bounds(GTK_EDITABLE(v->edit), NULL, NULL);
+    if (!v->edit) return FALSE;
+    GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(v->edit));
+    GtkTextIter at;
+    gtk_text_buffer_get_iter_at_mark(b, &at, gtk_text_buffer_get_insert(b));
+    return gtk_text_iter_is_start(&at) && !gtk_text_buffer_get_has_selection(b);
+}
+
+/* On the way in: Tab, every key while no widget of GTK's has the focus, and Backspace where a field
+ * has nothing to take away. */
 static gboolean on_key_first(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
     (void)k, (void)data;
     char buf[8];
@@ -512,14 +633,10 @@ static gboolean on_key_first(GtkEventControllerKey *k, guint key, guint code, Gd
     repeats = held_key == key;
     held_key = key;
     const char *name = key_name(latin(key, code, state), buf);
-    uint32_t mods = mods_from(state);
     if (!name || (v && v->composing)) return FALSE;
-    if (!is_modifier(name)) {
-        by_key = TRUE;
-        by_tab = is_plain_tab(name, mods);
-        gtk_window_set_focus_visible(GTK_WINDOW(bn_window), TRUE);
-    }
-    if (is_native(v) && !is_plain_tab(name, mods)) return FALSE;
+    uint32_t mods = mods_after(name, state, TRUE);
+    note_key(name, mods);
+    if (is_native(v) && !is_plain_tab(name, mods) && !(strcmp(name, "Backspace") == 0 && !mods && is_at_start(v))) return FALSE;
     send_key(name, mods, TRUE, repeats);
     /* Shortcuts may also be GTK's or the desktop's. */
     return !(mods & (BN_CTRL | BN_ALT | BN_SUPER)) || g_utf8_strlen(name, -1) > 1;
@@ -532,9 +649,32 @@ static gboolean on_key_last(GtkEventControllerKey *k, guint key, guint code, Gdk
     BnView *v = focus_view();
     const char *name = key_name(latin(key, code, state), buf);
     if (!name || !is_native(v) || v->composing) return FALSE;
-    send_key(name, mods_from(state), TRUE, repeats);
+    send_key(name, mods_after(name, state, TRUE), TRUE, repeats);
     /* GTK would move the focus with these. */
     return strncmp(name, "Arrow", 5) == 0;
+}
+
+/* GtkScrolledWindow would scroll with these. What scrolls, if nobody has another use for the key, is
+ * for the core to say. */
+static gboolean on_scroller_key(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
+    char buf[8];
+    const char *name = key_name(latin(key, code, state), buf);
+    if (!name || !(g_str_has_prefix(name, "Arrow") || g_str_has_prefix(name, "Page") || !strcmp(name, "Home") || !strcmp(name, "End"))) return FALSE;
+    BnView *v = focus_view();
+    if (!is_native(v) || v->composing) return FALSE;
+    on_key_last(k, key, code, state, data);
+    return TRUE;
+}
+
+void bn_watch_scroller(BnView *v, GtkWidget *scroller) {
+    /* The controllers that came last are asked first. */
+    GtkEventController *c = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+    g_signal_connect(c, "scroll", G_CALLBACK(on_scroller_wheel), v);
+    gtk_widget_add_controller(scroller, c);
+    if (v->kind != BN_KIND_SCROLL) return;
+    c = gtk_event_controller_key_new();
+    g_signal_connect(c, "key-pressed", G_CALLBACK(on_scroller_key), NULL);
+    gtk_widget_add_controller(scroller, c);
 }
 
 static void on_key_up(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
@@ -543,7 +683,8 @@ static void on_key_up(GtkEventControllerKey *k, guint key, guint code, GdkModifi
     const char *name = key_name(latin(key, code, state), buf);
     BnView *v = focus_view();
     held_key = 0;
-    if (name && !(v && v->composing)) send_key(name, mods_from(state), FALSE, FALSE);
+    if (name && !(v && v->composing)) send_key(name, mods_after(name, state, FALSE), FALSE, FALSE);
+    if (name && !is_modifier(name)) tell_ring();
 }
 
 /* The window went to the back: the keys that are held are let go elsewhere. */
@@ -588,6 +729,7 @@ static gboolean on_pointer(GtkEventController *c, GdkEvent *e, gpointer data) {
 void bn_input_open(void) {
     button_down = 0;
     focused = focused_born = space_on = 0;
+    told_ring = FALSE;
     held_key = 0;
     by_key = by_tab = FALSE;
     g_signal_connect(bn_window, "notify::focus-widget", G_CALLBACK(on_focus_widget), NULL);
@@ -608,6 +750,11 @@ void bn_input_open(void) {
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g), 0);
     gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g), GTK_PHASE_CAPTURE);
     g_signal_connect(g, "pressed", G_CALLBACK(on_stage_pressed), NULL);
+    gtk_widget_add_controller(GTK_WIDGET(bn_stage), GTK_EVENT_CONTROLLER(g));
+    g = gtk_gesture_long_press_new();
+    gtk_gesture_single_set_touch_only(GTK_GESTURE_SINGLE(g), TRUE);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g), GTK_PHASE_CAPTURE);
+    g_signal_connect(g, "pressed", G_CALLBACK(on_stage_held), NULL);
     gtk_widget_add_controller(GTK_WIDGET(bn_stage), GTK_EVENT_CONTROLLER(g));
 }
 

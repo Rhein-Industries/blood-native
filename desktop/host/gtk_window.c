@@ -68,6 +68,9 @@ static graphene_point_t on_surface(BnView *v, double x, double y) {
     return GRAPHENE_POINT_INIT(q.x + (float)left, q.y + (float)top);
 }
 
+/* Hyprland marks every window as maximized when it shows and never takes it back, so there the flag says nothing. */
+static gboolean is_maximized(GtkWindow *w) { return !g_getenv("HYPRLAND_INSTANCE_SIGNATURE") && gtk_window_is_maximized(w); }
+
 static void toggle_maximized(void) {
     GtkWindow *w = GTK_WINDOW(bn_window);
     if (!gtk_window_get_resizable(w) || gtk_window_is_fullscreen(w)) return;
@@ -106,7 +109,7 @@ gboolean bn_bar_pressed(BnView *v, GtkGesture *g, guint button, double x, double
     GtkWindow *w = GTK_WINDOW(bn_window);
     if (i >= 0 && button == GDK_BUTTON_PRIMARY) {
         bn_claim(g);
-        if (!toplevel() || !gtk_window_get_resizable(w) || gtk_window_is_maximized(w) || gtk_window_is_fullscreen(w)) return FALSE;
+        if (!toplevel() || !gtk_window_get_resizable(w) || is_maximized(w) || gtk_window_is_fullscreen(w)) return FALSE;
         graphene_point_t at = on_surface(v, x, y);
         gdk_toplevel_begin_resize(toplevel(), edges[i].edge, gtk_gesture_get_device(g), (int)button, (double)at.x, (double)at.y, gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(g)));
         /* The window manager has the pointer from here on, and GTK does not hear of its release. */
@@ -204,7 +207,7 @@ void bn_set_size(double w, double h) {
 uint32_t bn_window_state(void) {
     GtkWindow *w = GTK_WINDOW(bn_window);
     GdkToplevel *t = toplevel();
-    return (bare ? BN_ENV_BARE : 0u) | (gtk_window_is_maximized(w) ? BN_ENV_MAXIMIZED : 0u) | (gtk_window_is_fullscreen(w) ? BN_ENV_FULLSCREEN : 0u) | (t && gdk_toplevel_get_state(t) & GDK_TOPLEVEL_STATE_MINIMIZED ? BN_ENV_MINIMIZED : 0u);
+    return (bare ? BN_ENV_BARE : 0u) | (is_maximized(w) ? BN_ENV_MAXIMIZED : 0u) | (gtk_window_is_fullscreen(w) ? BN_ENV_FULLSCREEN : 0u) | (t && gdk_toplevel_get_state(t) & GDK_TOPLEVEL_STATE_MINIMIZED ? BN_ENV_MINIMIZED : 0u);
 }
 
 void bn_maximize(void) { toggle_maximized(); }

@@ -108,7 +108,7 @@ size_t bn_next(double ms) {
     gboolean late = FALSE, got;
     if (isnan(ms)) ms = 0;
     guint timer = ms > 0 ? g_timeout_add_once((guint)ceil(MIN(ms, 1e9)), set_flag, &late) : 0;
-    while (!(got = take()) && !late && !g_atomic_int_compare_and_exchange(&woken, 1, 0)) {
+    while (!(got = take()) && !late && !bn_turning() && !g_atomic_int_compare_and_exchange(&woken, 1, 0)) {
         if (!g_main_context_iteration(NULL, ms != 0) && ms == 0) break;
     }
     if (timer && !late) g_source_remove(timer);

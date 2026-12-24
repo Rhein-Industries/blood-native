@@ -869,13 +869,92 @@ static void speed(void) {
     check(*views() == 0, "a long list comes and goes");
 }
 
+/* ---- other threads ---- */
+
+enum { THREADS = 4, POSTS = 20000 };
+
+static gpointer post_many(gpointer number) {
+    uint8_t who = (uint8_t)GPOINTER_TO_UINT(number);
+    for (uint32_t i = 0; i < POSTS; i++) bn_post(&who, 1, (const uint8_t *)&i, sizeof i);
+    return NULL;
+}
+static uint32_t no_step(void *app) { (void)app; return 0; }
+
+static void posts_of_threads(void) {
+    GThread *threads[THREADS];
+    uint32_t next_of_thread[THREADS] = {0}, wrong = 0, got = 0;
+    for (guint i = 0; i < THREADS; i++) threads[i] = g_thread_new("posts", post_many, GUINT_TO_POINTER(i));
+    gint64 until = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+    while (got < THREADS * POSTS && g_get_monotonic_time() < until) {
+        /* Each post wakes: no time limit is needed. One stands here in case that is wrong. */
+        bn_wait(5000, no_step, NULL);
+        while (bn_posted()) {
+            struct { uint8_t len[4], who, i[4]; } p;
+            uint32_t i;
+            bn_read_post((uint8_t *)&p, sizeof p);
+            memcpy(&i, p.i, sizeof i);
+            wrong += p.who >= THREADS || next_of_thread[p.who]++ != i;
+            got++;
+        }
+    }
+    for (guint i = 0; i < THREADS; i++) g_thread_join(threads[i]);
+    check(got == THREADS * POSTS, "what other threads post arrives");
+    check(!wrong, "and in the order of each thread");
+}
+
+/* ---- loops of the system ---- */
+
+typedef struct { GMainLoop *loop; int steps, inner, events; gboolean end; } Inner;
+
+static uint32_t one_step(void *app) {
+    Inner *in = app;
+    in->steps++;
+    /* What one step does may lead to another. */
+    int before = in->steps;
+    bn_turn();
+    in->inner += in->steps - before;
+    while (bn_next(0)) in->events++;
+    if (in->steps < 3) return 0;
+    g_main_loop_quit(in->loop);
+    return in->end;
+}
+static gboolean tick(gpointer data) {
+    (void)data;
+    probe(BN_EV_KEY, 0, 0, "a");
+    bn_turn();
+    return G_SOURCE_CONTINUE;
+}
+/* As when the user sizes the window: a source of GTK's loop that has a loop of its own. */
+static gboolean hold_up(gpointer data) {
+    Inner *in = data;
+    guint ticks = g_timeout_add(5, tick, NULL);
+    g_main_loop_run(in->loop);
+    g_source_remove(ticks);
+    return G_SOURCE_REMOVE;
+}
+
+static void steps_inside(gboolean end) {
+    Inner in = {.loop = g_main_loop_new(NULL, FALSE), .end = end};
+    drain(0);
+    g_idle_add(hold_up, &in);
+    gint64 from = g_get_monotonic_time();
+    bn_wait(end ? 10000 : 200, one_step, &in);
+    gint64 took = g_get_monotonic_time() - from;
+    check(in.steps == 3 && in.inner == 0, "the app goes on inside a loop of the system");
+    check(in.events >= 3, "and hears what is queued meanwhile");
+    if (end) check(took < 5 * G_USEC_PER_SEC, "an app that ends there need not wait");
+    bn_turn();
+    check(in.steps == 3, "but only while it waits");
+    g_main_loop_unref(in.loop);
+}
+
 static void frame(uint64_t id, float x, float y, float w, float h) { tell(BN_OP_FRAME); u64(id); f32(x); f32(y); f32(w); f32(h); for (int n = 0; n < 4; n++) f32(0); }
 
 /* The color the window shows there, near its corner. */
 static uint32_t seen(int x, int y) {
     GdkPaintable *window = gtk_widget_paintable_new(GTK_WIDGET(bn_stage));
     GtkSnapshot *snap = gtk_snapshot_new();
-    gdk_paintable_snapshot(window, snap, 500, 400);
+    gdk_paintable_snapshot(window, snap, gtk_widget_get_width(GTK_WIDGET(bn_stage)), gtk_widget_get_height(GTK_WIDGET(bn_stage)));
     GskRenderNode *node = gtk_snapshot_free_to_node(snap);
     paper = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, SIDE, SIDE);
     cairo_t *cr = cairo_create(paper);
@@ -908,6 +987,30 @@ static void more_room(void) {
     begin(); remove_it(1); end();
 }
 
+/* The rows of a long list lie in one view, millions of points down. */
+static void far_down(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_SCROLL, 0);
+    tell(BN_OP_CONTENT); u64(1); u32(3); u8(0); u8(1); u8(1);
+    tell(BN_OP_EXTENT); u64(1); f32(60); f32(6e6f);
+    frame(1, 0, 0, 60, 40);
+    create(2, 1, 0, BN_KIND_VIEW, 0);
+    frame(2, 0, 0, 60, 6e6f);
+    for (uint64_t row = 3; row < 6; row++) {
+        create(row, 2, row > 3 ? row - 1 : 0, BN_KIND_VIEW, 0);
+        frame(row, 0, row == 3 ? 0 : row == 4 ? 2.8e6f : 5.5e6f, 60, 20);
+        tell(BN_OP_LOOK); u64(row); u32(1); u32(BLUE);
+    }
+    shown_after();
+    gboolean first = about(seen(10, 10), BLUE) && !about(seen(10, 30), BLUE);
+    begin(); tell(BN_OP_SCROLL_TO); u64(1); f32(0); f32(2.8e6f); u8(0); shown_after();
+    gboolean second = about(seen(10, 10), BLUE) && !about(seen(10, 30), BLUE);
+    begin(); tell(BN_OP_SCROLL_TO); u64(1); f32(0); f32(5.5e6f - 20); u8(0); shown_after();
+    gboolean third = !about(seen(10, 10), BLUE) && about(seen(10, 30), BLUE);
+    check(first && second && third, "a list shows its rows however far down they are");
+    begin(); remove_it(1); end();
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "all";
     uint32_t seeds = argc > 2 ? (uint32_t)atoi(argv[2]) : 60;
@@ -929,17 +1032,26 @@ int main(int argc, char **argv) {
         ends();
         drawings(50 * seeds);
         sides();
+        steps_inside(FALSE);
+        steps_inside(TRUE);
+        posts_of_threads();
         more_room();
+        far_down();
         extremes();
         cut_short();
         broken_bytes(100 * seeds);
         random_updates(seeds, 60);
     } else if (!strcmp(mode, "drawings")) {
         drawings(50 * seeds);
+    } else if (!strcmp(mode, "threads")) {
+        steps_inside(FALSE);
+        steps_inside(TRUE);
+        posts_of_threads();
     } else if (!strcmp(mode, "sides")) {
         sides();
     } else if (!strcmp(mode, "room")) {
         more_room();
+        far_down();
     } else if (!strcmp(mode, "speed")) {
         speed();
     } else if (!strcmp(mode, "extremes")) {

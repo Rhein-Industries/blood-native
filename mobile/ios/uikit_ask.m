@@ -33,26 +33,26 @@ static UIViewController *top(void) {
     return c;
 }
 
-static void show(NSString *tag, UIViewController *c) {
+/* Without a window to show it in `c` goes, and says itself that nothing was chosen. */
+static void show(UIViewController *c) {
     UIViewController *over = top();
-    if (!over) { sys_failed(tag, BN_NO_MISSING, @"there is no window"); return; }
     /* UIKit drops what is shown over something that moves. */
     if (over.isBeingPresented || over.presentedViewController.isBeingDismissed) {
         id<UIViewControllerTransitionCoordinator> moves = over.transitionCoordinator;
         BOOL waits = [moves animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> x) {
             (void)x;
-            dispatch_async(dispatch_get_main_queue(), ^{ show(tag, c); });
+            dispatch_async(dispatch_get_main_queue(), ^{ show(c); });
         }];
         if (waits) return;
     }
     [over presentViewController:c animated:YES completion:nil];
 }
 
-void sys_present(NSString *tag, UIViewController *c, id with) {
+void sys_present(UIViewController *c, id with) {
     static char kept;
     if (with) objc_setAssociatedObject(c, &kept, with, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     c.overrideUserInterfaceStyle = bn_appearance();
-    show(tag, c);
+    show(c);
 }
 
 /* Not on an iPhone: with a source given iOS 26 draws a list of actions there as a bubble without its cancel button. */
@@ -120,7 +120,10 @@ static void perform(NSString *tag, NSString *role) {
     else sys_failed(tag, BN_NO_MISSING, @"nothing here does that now");
 }
 
+static BOOL needs_window(uint8_t kind) { return kind == BN_ASK_OPEN || kind == BN_ASK_PICTURES || kind == BN_ASK_ALERT || kind == BN_ASK_SHARE; }
+
 static void answer(uint8_t kind, NSString *tag, In *in) {
+    if (needs_window(kind) && !top()) { sys_failed(tag, BN_NO_MISSING, @"there is no window"); return; }
     switch (kind) {
     case BN_ASK_OPEN: case BN_ASK_SAVE: sys_files(kind, tag, in); break;
     case BN_ASK_PICTURES: sys_pictures(tag, in); break;

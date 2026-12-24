@@ -15,7 +15,7 @@
 /* Shows `c` over everything the app shows, once nothing else is on its way in or out. It keeps `with` as long as it
  * lives, for UIKit holds no delegate. On an iPad a list of actions points at `at` in the stage, or stands free if that
  * is null. */
-void sys_present(NSString *tag, UIViewController *c, id with);
+void sys_present(UIViewController *c, id with);
 void sys_point(UIViewController *c, CGRect at);
 CGRect sys_rect(In *in); /* a flag and, if it is 1, a place, else null */
 

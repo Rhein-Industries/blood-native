@@ -71,7 +71,7 @@ void sys_alert(NSString *tag, In *in) {
         }];
     }
     if (sheet) sys_point(a, at);
-    sys_present(tag, a, [[BNNeeded alloc] initFor:a answer:answer needed:needed]);
+    sys_present(a, [[BNNeeded alloc] initFor:a answer:answer needed:needed]);
 }
 
 /* ---- sharing ---- */
@@ -123,5 +123,5 @@ void sys_share(NSString *tag, In *in) {
         if (completed || !type) [answer give:ended(tag, completed, completed ? type : nil)];
     };
     sys_point(c, at);
-    sys_present(tag, c, nil);
+    sys_present(c, nil);
 }

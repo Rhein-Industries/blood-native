@@ -67,7 +67,7 @@ void sys_pictures(NSString *tag, In *in) {
     if (d->pick.limit > 1) c.selection = PHPickerConfigurationSelectionOrdered;
     PHPickerViewController *p = [[PHPickerViewController alloc] initWithConfiguration:c];
     p.delegate = d;
-    sys_present(tag, p, d);
+    sys_present(p, d);
 }
 
 /* ---- documents ---- */
@@ -113,5 +113,5 @@ void sys_files(uint8_t kind, NSString *tag, In *in) {
     p.delegate = d;
     p.allowsMultipleSelection = several;
     if (folder.length) p.directoryURL = [NSURL fileURLWithPath:folder isDirectory:YES];
-    sys_present(tag, p, d);
+    sys_present(p, d);
 }

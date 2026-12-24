@@ -15,10 +15,19 @@
 ## Form
 
 - The signature is `base.thing(mut v, "key", data, value, options) { x => Msg.Thing(x) }`. What the component cannot do
-  without is a parameter. The rest is in `ThingOptions` with defaults.
-- Every one takes `enabled`, `label` and `style`. The caller's style goes over the usual look with `look.with(own)`.
+  without is a parameter: the data, the value or whether it is open, the message that closes it, in this order. The rest is in
+  `ThingOptions`, which has defaults and comes last before the closure.
+- Names are those of the table in [Components](../components.md#using-the-components-of-base). Do not add a second one for the same
+  thing: it is `enabled` and never `disabled`, `title` for what shows and `label` for what is only heard.
+- Every one takes `label` and `style`, and `enabled` if it does anything. The caller's style goes over the usual look with
+  `look.with(own)`. A field also takes `size`, `invalid`, `hint` and `described_by`.
+- Words that the component says by itself are options. One is `<what>_label`; many are a struct `ThingWords` in `words`.
 - Lists come in as slices, `[choices.Item]`.
+- Types that several packages need are in one: keys, modifiers and axes in `controls`, shortcuts in `keymap`, the side of a popup is
+  `native.Side` and its alignment `placement.Align`, lengths around a box are `layout.Sides`.
 - The app owns the value. It goes in, and the new one comes back through `send`. A value the app does not change stays.
+- A large state is a `ThingState` that the app keeps. The component sends a `ThingStep`, and `ThingState.update(step)` returns a
+  `ThingEvent` if something happened that the app may want to know.
 - The rest the component keeps: take the model with `v.model(id)`, update it from the options, feed it the event, and put it
   back with `v.keep(id, .Model(...))`. Its type is a variant of `kept.Model`.
 - Handle an event where you declare its node, with `v.take(id)` or `v.key_at(id)`. `draw` runs several times: nothing may

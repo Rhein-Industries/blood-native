@@ -642,7 +642,8 @@ void bn_view_wants(BnView *v, uint32_t wants) {
     if (edge) bn_view_cursor(v, NULL);
     /* The core forgets these as well, so nobody waits for their end. */
     if (!(told & BN_WANTS_HOVER)) v->hovered = FALSE;
-    if (!(told & BN_WANTS_ACTIVE)) v->active = FALSE;
+    /* A press needs it too, and may be under way: the focus that comes with it often changes what is wanted. */
+    if (!(told & (BN_WANTS_ACTIVE | BN_WANTS_PRESS))) v->active = FALSE;
     if (!(told & BN_WANTS_DROP)) v->over = FALSE;
     /* GTK would pass the focus on by itself. What is inside loses it only when all of this is off. */
     if (off || (gtk_widget_is_focus(GTK_WIDGET(v)) && !(wants & BN_FOCUSABLE))) bn_drop_focus(GTK_WIDGET(v));

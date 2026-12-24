@@ -1,0 +1,257 @@
+// Ported from nsh crates/nsh-core/src/image/decoded.rs (Apache-2.0, Copyright 2026 Longbridge),
+// changed.
+namespace images
+
+/// The header of a GIF of `w` by `h` pixels, which is all that a size needs.
+priv fn gif_head(w: u8, h: u8) -> Vec<u8> {
+    let out: Vec<u8> = b"GIF89a".to_vec()
+    for b in [w, 0u8, h, 0, 0, 0, 0] { out.push(b) }
+    out
+}
+
+priv fn web_request(at: str, side: f64) -> ImageRequest {
+    ImageRequest { location: .Url("http://a.org/$at"), want: Want { size: layout.Size { w: side, h: side }, fit: .Contain } }
+}
+
+/// Reads whatever waits, as a GIF of 100 by 50 pixels.
+priv fn read_all(mut i: Images<u64>) -> u64 {
+    let n: u64 = 0
+    while i.start_read() is .Some(r) {
+        i.finish_read(r, gif_head(100, 50))
+        n += 1
+    }
+    n
+}
+
+/// Decodes whatever waits into its longest side, at `cost` bytes each.
+priv fn decode_all(mut i: Images<u64>, cost: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    while i.start_decode() is .Some(d) {
+        out.push(d.longest)
+        let side = d.longest
+        i.finish_decode(move d, side.to_u64(), .Pixels(Pixels { w: 100, h: 50 }), cost)
+    }
+    out
+}
+
+/// The picture of the only request that ended. Gives its lease back.
+priv fn ended_with(mut i: Images<u64>) -> str {
+    let ends = i.take_ended()
+    if ends.is_empty() { return "nothing" }
+    let out = ""
+    for e in move ends {
+        match e.outcome {
+            .Ready(lease) => {
+                let value: u64 = 0
+                if i.get_view(lease) is .Some(d) { value = d.value }
+                out.push("${e.wait}:$value ")
+                i.release(lease.clone())
+            }
+            .Failed(message) => out.push("${e.wait}:$message "),
+        }
+    }
+    out.trim().clone()
+}
+
+test "a request is read, decoded at its size and kept" {
+    let i: Images<u64> = Images.new(1000, decodes(4))
+    let memory = Memory {}
+    let a = i.load(memory, web_request("x", 40.0), 0)
+    assert i.take_ended().is_empty()
+    assert i.start_decode().is_none()
+    let .Some(r) = i.start_read() else { assert false }
+    assert r.key == "http://a.org/x"
+    i.finish_read(r, gif_head(100, 50))
+    let .Some(d) = i.start_decode() else { assert false }
+    assert d.longest == 40 && d.natural is .Some(.Pixels(p)) && p.w == 100
+    assert i.bytes(d) is .Some(b) && b.len() == 13
+    i.finish_decode(move d, 7, .Pixels(Pixels { w: 100, h: 50 }), 10)
+    assert ended_with(mut i) == "$a:7"
+    assert i.used() == 10
+    // The same again is at hand, another size decodes the bytes that were kept.
+    let b = i.load(memory, web_request("x", 40.0), 1)
+    assert ended_with(mut i) == "$b:7"
+    let c = i.load(memory, web_request("x", 20.0), 1)
+    assert i.start_read().is_none()
+    assert decode_all(mut i, 10) == [20]
+    assert ended_with(mut i) == "$c:20"
+    assert i.len() == 2
+    // What is kept under the key is what a request asks for.
+    let key = web_request("x", 20.0).key(.Pixels(Pixels { w: 100, h: 50 }))
+    i.add_cost(key, 5)
+    assert i.used() == 25
+    i.remove(key)
+    assert i.used() == 10 && i.len() == 1
+}
+
+test "requests share reads and decodes" {
+    let i: Images<u64> = Images.new(1000, decodes(4))
+    let memory = Memory {}
+    let all: Vec<u64> = []
+    for _ in 0..3 { all.push(i.load(memory, web_request("x", 40.0), 0)) }
+    let other = i.load(memory, web_request("x", 20.0), 0)
+    assert read_all(mut i) == 1
+    // One more comes while the bytes wait to be decoded.
+    all.push(i.load(memory, web_request("x", 40.0), 0))
+    assert i.start_read().is_none()
+    assert decode_all(mut i, 1) == [40, 20]
+    assert ended_with(mut i) == "${all[0]}:40 ${all[1]}:40 ${all[2]}:40 ${all[3]}:40 $other:20"
+    // The bytes went back to where the next size finds them.
+    assert i.files.len() == 0 && i.loader.encoded.contains("http://a.org/x")
+    assert i.waits.len() == 0 && i.pending.len() == 0 && i.decoding.len() == 0 && i.reading.len() == 0
+}
+
+test "a file too large to keep is there until it is decoded" {
+    let i: Images<u64> = Images.new(1000, Slots { running: 1 })
+    i.loader.encoded.set_limit(4)
+    let memory = Memory {}
+    let _ = i.load(memory, web_request("x", 40.0), 0)
+    let _ = i.load(memory, web_request("x", 20.0), 0)
+    assert read_all(mut i) == 1
+    let .Some(one) = i.start_decode() else { assert false }
+    assert i.start_decode().is_none()
+    i.finish_decode(move one, 1, .Pixels(Pixels { w: 100, h: 50 }), 1)
+    let .Some(two) = i.start_decode() else { assert false }
+    assert i.bytes(two) is .Some(b) && b.len() == 13
+    i.fail_decode(move two, "damaged")
+    assert ended_with(mut i).ends_with(":damaged")
+    assert i.files.len() == 0 && i.loader.encoded.used() == 0
+}
+
+test "requests that are given up stop their work" {
+    let i: Images<u64> = Images.new(1000, Slots { running: 1 })
+    let memory = Memory {}
+    // While it is read.
+    let a = i.load(memory, web_request("x", 40.0), 0)
+    let b = i.load(memory, web_request("x", 40.0), 0)
+    let .Some(r) = i.start_read() else { assert false }
+    assert i.give_up(a).is_none()
+    assert i.give_up(b) == Option.Some(Stop.Read(r.id))
+    assert i.give_up(b).is_none()
+    i.fail_read(r, "stopped", 0)
+    assert i.take_ended().is_empty()
+    // Before it is decoded.
+    let c = i.load(memory, web_request("x", 40.0), 0)
+    let d = i.load(memory, web_request("x", 20.0), 0)
+    assert read_all(mut i) == 1
+    let .Some(first) = i.start_decode() else { assert false }
+    assert i.give_up(d).is_none()
+    assert i.files.len() == 1
+    // While it is decoded: it ends all the same, and its picture is kept.
+    assert i.give_up(c) == Option.Some(Stop.Decode(first.id()))
+    // The next one who wants it does not have it decoded again.
+    let e = i.load(memory, web_request("x", 40.0), 0)
+    i.finish_decode(move first, 7, .Pixels(Pixels { w: 100, h: 50 }), 10)
+    assert i.start_decode().is_none()
+    assert ended_with(mut i) == "$e:7"
+    assert i.files.len() == 0 && i.waits.len() == 0 && i.pending.len() == 0 && i.decoding.len() == 0
+    // After it ended, before the caller heard: the lease goes back.
+    let f = i.load(memory, web_request("x", 40.0), 0)
+    assert i.give_up(f).is_none()
+    assert i.take_ended().is_empty()
+    i.clear()
+    assert i.len() == 0 && i.used() == 0
+}
+
+test "failed reads and decodes tell everyone" {
+    let i: Images<u64> = Images.new(1000, decodes(4))
+    let memory = Memory {}
+    let a = i.load(memory, web_request("x", 40.0), 0)
+    let b = i.load(memory, web_request("x", 20.0), 0)
+    let .Some(r) = i.start_read() else { assert false }
+    assert i.progress(r, 5, 10, 0) == [a, b]
+    i.fail_read(r, "404", 0)
+    assert ended_with(mut i) == "$a:404 $b:404"
+    let c = i.load(memory, web_request("x", 40.0), 1)
+    assert ended_with(mut i) == "$c:404"
+    let d = i.load(memory, ImageRequest { location: .Memory("data:,") }, 1)
+    assert ended_with(mut i) == "$d:no such image in memory"
+    // A header nobody can read: the decoder is asked for the image's own size.
+    let e = i.load(memory, web_request("y", 40.0), 1)
+    let .Some(y) = i.start_read() else { assert false }
+    i.finish_read(y, b"what?".to_vec())
+    let .Some(job) = i.start_decode() else { assert false }
+    assert job.natural.is_none() && job.longest == 0
+    i.fail_decode(move job, "invalid pixels")
+    assert ended_with(mut i) == "$e:invalid pixels"
+    assert i.naturals.len() == 0
+    // The decoder can: its word is remembered with the picture.
+    let _ = i.load(memory, web_request("y", 40.0), 1)
+    let .Some(again) = i.start_decode() else { assert false }
+    i.finish_decode(move again, 1, .Pixels(Pixels { w: 2, h: 2 }), 16)
+    assert i.natural("http://a.org/y") is .Some(.Pixels(p)) && p.w == 2
+}
+
+/// Keeps a picture of `source` as a decode that ended does.
+priv fn keep_picture(mut i: Images<u64>, source: str, longest: u32, value: u64, cost: u64) {
+    let d = Decode { location: .Url(source.clone()), natural: .None, longest, keep: .All, key: picture_key(source, longest, .All) }
+    i.finish_decode(move d, value, .Pixels(Pixels { w: 1, h: 1 }), cost)
+}
+
+test "sizes are remembered as long as a picture is" {
+    let i: Images<u64> = Images.new(8, decodes(4))
+    keep_picture(mut i, "active", 1, 7, 4)
+    let .Some(lease) = i.cache.lease("1 active") else { assert false }
+    for n in 0..10000 {
+        keep_picture(mut i, "inline:$n", 1, n, 4)
+        assert i.used() == 8 && i.naturals.len() == 2
+    }
+    assert i.natural("active").is_some() && i.natural("inline:0").is_none()
+    assert i.get_view(lease) is .Some(d) && d.value == 7
+    i.clear()
+    assert i.naturals.len() == 1
+    i.release(move lease)
+    i.clear()
+    assert i.naturals.len() == 0
+}
+
+test "a size lives until the last picture and its replacement go" {
+    let i: Images<u64> = Images.new(100, decodes(4))
+    i.keeps_dropped = true
+    keep_picture(mut i, "photo", 1, 1, 4)
+    keep_picture(mut i, "photo", 2, 2, 16)
+    keep_picture(mut i, "photo", 1, 3, 4)
+    assert i.naturals.get_cloned("photo") is .Some(k) && k.pictures == 2
+    i.remove("1 photo")
+    assert i.natural("photo").is_some()
+    i.remove("2 photo")
+    assert i.natural("photo").is_none()
+    assert i.take_dropped() == [1, 3, 2]
+}
+
+test "frames that come as pixels leave the other pictures alone" {
+    let i: Images<u64> = Images.new(256, decodes(4))
+    let memory = Memory {}
+    for n in 0..4u64 { keep_picture(mut i, "asset:/icon-$n.png", 4, n, 16) }
+    assert i.used() == 64
+    let shown: Option<Lease> = .None
+    for n in 0..64u64 {
+        let uri = memory.add_rgba(Pixels { w: 4, h: 4 }, Vec.filled(64, n.to_u8()))?
+        let _ = i.load(memory, ImageRequest { location: .Memory(uri.clone()), want: Want.natural(1.0) }, 0)
+        let .Some(d) = i.start_decode() else { assert false }
+        assert i.bytes(d).is_none()
+        i.finish_decode(move d, n, .Pixels(Pixels { w: 4, h: 4 }), 64)
+        if std.mem.replace(mut shown, .None) is .Some(old) { i.release(old.clone()) }
+        for e in i.take_ended() { if e.outcome is .Ready(lease) { shown = .Some(lease.clone()) } }
+        assert i.used() == 128
+        assert i.natural(uri).is_some()
+    }
+    if shown is .Some(last) { i.release(last.clone()) }
+    assert i.used() == 64 && i.naturals.len() == 4
+}
+
+test "ten thousand rows load quickly" {
+    let i: Images<u64> = Images.new(1 << 20, decodes(8))
+    i.loader = Loader { queue: Queue.new(Slots { running: 6 }) }
+    let memory = Memory {}
+    for n in 0..10000 { let _ = i.load(memory, web_request("${n % 5000}", 16.0 + (n / 5000).to_f64() * 16.0), 0) }
+    assert read_all(mut i) == 5000
+    assert decode_all(mut i, 1).len() == 10000
+    let ready: u64 = 0
+    for e in i.take_ended() { if e.outcome is .Ready(lease) {
+        ready += 1
+        i.release(lease.clone())
+    } }
+    assert ready == 10000 && i.used() == 10000
+    assert i.waits.len() == 0 && i.files.len() == 0
+}

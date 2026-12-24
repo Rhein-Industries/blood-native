@@ -1,0 +1,175 @@
+// Ported from nsh crates/nsh-core/src/animation/motion.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// One value through keyframes, as in CSS `@keyframes` and the Web Animations API.
+namespace animate
+
+/// Where a value is at one point of an iteration.
+pub struct Keyframe {
+    pub value: f64 = 0.0
+    /// The part of the iteration, 0 to 1. Without one it lies evenly between its neighbors.
+    pub at: Option<f64> = .None
+    /// The way to the next keyframe, or that of the timing.
+    pub easing: Option<Easing> = .None
+}
+
+pub fn keyframe(at: f64, value: f64) -> Keyframe { Keyframe { value, at: .Some(at) } }
+
+/// Keyframes of these values, spread evenly.
+pub fn through(values: Vec<f64>) -> Vec<Keyframe> { [Keyframe { value } for value in values] }
+
+pub fn Keyframe.eased(move k: Keyframe, easing: Easing) -> Keyframe {
+    k.easing = .Some(easing.clone())
+    move k
+}
+
+/// Which way iterations play. `Alternate` turns round at each end.
+@derive(Copy, Eq) pub enum Direction { Normal, Reverse, Alternate, AlternateReverse }
+
+/// Reads a CSS `animation-direction`.
+pub fn parse_direction(text: str) -> Option<Direction> {
+    match text {
+        "normal" => .Some(.Normal)
+        "reverse" => .Some(.Reverse)
+        "alternate" => .Some(.Alternate)
+        "alternate-reverse" => .Some(.AlternateReverse)
+        _ => .None
+    }
+}
+
+/// The name of the direction in CSS.
+pub fn Direction.name(d: Direction) -> str {
+    match d { .Normal => "normal", .Reverse => "reverse", .Alternate => "alternate", .AlternateReverse => "alternate-reverse" }
+}
+
+/// Whether iteration `i`, counted from 0, plays backwards.
+pub fn Direction.is_reversed(d: Direction, i: u64) -> bool {
+    match d { .Normal => false, .Reverse => true, .Alternate => i % 2 == 1, .AlternateReverse => i % 2 == 0 }
+}
+
+pub struct KeyframeTiming {
+    /// How long one iteration takes.
+    pub ms: f64 = 300.0
+    /// Before the first iteration. The value is at the first keyframe meanwhile.
+    pub delay: f64 = 0.0
+    /// Shapes each segment without an easing of its own, not the whole.
+    pub easing: Easing = .Ease
+    /// `.None` repeats until it is stopped.
+    pub iterations: Option<u64> = .Some(1)
+    pub direction: Direction = .Normal
+    /// See `Driver`.
+    pub frame_rate: Option<f64> = .None
+}
+
+/// A keyframe whose place is known.
+priv struct Spot { at: f64, value: f64, easing: Option<Easing> }
+
+/// The first is at 0 and the last at 1 unless they say otherwise, a single one at 1. None goes
+/// back before the one ahead of it.
+priv fn place(frames: Vec<Keyframe>) -> Vec<Spot> {
+    let n = frames.len()
+    let ats: Vec<Option<f64>> = []
+    for f in frames {
+        if f.at is .Some(at) && finite(at) { ats.push(.Some(hold(at, 0.0, 1.0))) } else { ats.push(.None) }
+    }
+    if n > 0 && ats[n - 1].is_none() { ats[n - 1] = .Some(1.0) }
+    if n > 1 && ats[0].is_none() { ats[0] = .Some(0.0) }
+    let out: Vec<Spot> = []
+    let last = 0.0
+    let i: u64 = 0
+    while i < n {
+        if ats[i] is .Some(at) {
+            last = std.f64.max(last, at)
+            out.push(Spot { at: last, value: frames[i].value, easing: frames[i].easing.clone() })
+            i += 1
+        } else {
+            let end = i
+            while ats[end].is_none() { end += 1 }
+            let from = ats[i - 1] ?? 0.0
+            let to = ats[end] ?? 1.0
+            for k in i..end {
+                let at = std.f64.max(last, from + (to - from) * (k - i + 1).to_f64() / (end - i + 1).to_f64())
+                last = at
+                out.push(Spot { at, value: frames[k].value, easing: frames[k].easing.clone() })
+            }
+            i = end
+        }
+    }
+    move out
+}
+
+/// The same keyframes played backwards: places mirror, and each segment runs its curve reversed.
+priv fn backwards(frames: Vec<Spot>, timing: KeyframeTiming) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let n = frames.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        let easing: Option<Easing> = .None
+        if i > 0 { easing = .Some(segment(frames[i - 1], timing).reversed()) }
+        out.push(Spot { at: 1.0 - frames[i].at, value: frames[i].value, easing: move easing })
+    }
+    move out
+}
+
+priv fn segment(p: Spot, timing: KeyframeTiming) -> Easing { if p.easing is .Some(e) { e.clone() } else { timing.easing.clone() } }
+
+priv fn iteration(key: u64, forward: Vec<Spot>, timing: KeyframeTiming, reversed: bool) -> Timeline {
+    let frames = if reversed { backwards(forward, timing) } else { forward.clone() }
+    let steps: Vec<Timeline> = []
+    if frames.len() == 0 { return sequence(move steps) }
+    let ms = std.f64.max(timing.ms, 0.0)
+    // Without a keyframe at 0 the value goes there from where it is.
+    steps.push(.Run { key, driver: .Timing { to: frames[0].value, ms: frames[0].at * ms, easing: timing.easing.clone(), frame_rate: timing.frame_rate } })
+    for i in 1..frames.len() {
+        let took = (frames[i].at - frames[i - 1].at) * ms
+        steps.push(.Run { key, driver: .Timing { to: frames[i].value, ms: took, easing: segment(frames[i - 1], timing), frame_rate: timing.frame_rate } })
+    }
+    let last = frames[frames.len() - 1].at
+    if last < 1.0 { steps.push(delay((1.0 - last) * ms)) }
+    sequence(move steps)
+}
+
+/// Takes the value `key` through `frames`. Each iteration jumps to its first keyframe, so a loop
+/// whose keyframes end where they start does not jump at all. The value stays where the last
+/// iteration leaves it.
+pub fn keyframes(key: u64, frames: Vec<Keyframe>, timing: KeyframeTiming) -> Timeline {
+    let placed = place(frames)
+    let first = timing.direction.is_reversed(0)
+    let turns = timing.direction == .Alternate || timing.direction == .AlternateReverse
+    let body = sequence([])
+    if turns && timing.iterations != .Some(1) {
+        let pairs: Option<u64> = if timing.iterations is .Some(n) { .Some(n / 2) } else { .None }
+        let both = sequence([iteration(key, placed, timing, first), iteration(key, placed, timing, !first)])
+        body = .Loop { child: Box.new(move both), iterations: pairs, reset: false }
+        if (timing.iterations ?? 0) % 2 == 1 { body = sequence([move body, iteration(key, placed, timing, first)]) }
+        // Half a pair is one iteration; none of a pair is none.
+        if timing.iterations == .Some(0) { body = sequence([]) }
+    } else if timing.iterations == .Some(1) {
+        body = iteration(key, placed, timing, first)
+    } else if timing.iterations != .Some(0) {
+        body = .Loop { child: Box.new(iteration(key, placed, timing, first)), iterations: timing.iterations, reset: false }
+    }
+    if !(timing.delay > 0.0) { return move body }
+    // The first keyframe shows during the delay, so that what comes in is not seen at rest first.
+    let steps: Vec<Timeline> = []
+    if placed.len() > 0 {
+        let p = if first { placed.len() - 1 } else { 0 }
+        let at = if first { 1.0 - placed[p].at } else { placed[p].at }
+        if at == 0.0 { steps.push(.Run { key, driver: .Timing { to: placed[p].value, ms: 0.0, easing: .Linear, frame_rate: timing.frame_rate } }) }
+    }
+    steps.push(delay(timing.delay))
+    steps.push(move body)
+    sequence(move steps)
+}
+
+/// Where a value played through `frames` starts and where it ends, `.None` without keyframes. One
+/// that repeats until it is stopped counts as a single iteration.
+pub fn keyframe_ends(frames: Vec<Keyframe>, timing: KeyframeTiming) -> Option<(f64, f64)> {
+    let n = frames.len()
+    if n == 0 { return .None }
+    let first = frames[0].value
+    let last = frames[n - 1].value
+    let d = timing.direction
+    let start = if d.is_reversed(0) { last } else { first }
+    let times = timing.iterations ?? 1
+    if times == 0 { return .Some((start, start)) }
+    .Some((start, if d.is_reversed(times - 1) { first } else { last }))
+}

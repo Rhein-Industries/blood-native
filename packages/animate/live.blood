@@ -1,0 +1,370 @@
+// Ported from nsh crates/nsh-core/src/{transition,ops}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace animate
+
+/// What animates on one box: its frame moving to a new place, its look and the color of its text
+/// changing to new ones, the box coming or going, and an effect. Keep it with the frame and the
+/// look that are drawn, tell it of each change, and `step` it on every frame while `animating`:
+///
+///     let next = target.clone()
+///     let _ = s.live.restyle(s.look, mut next, false)
+///     s.look = next
+///
+/// A `Stage` does this for many boxes.
+pub struct Live {
+    priv frame: Option<FrameTrack> = .None
+    priv look: Option<LookTrack> = .None
+    priv color: TextColor = TextColor {}
+    priv presence: Option<Presence> = .None
+    priv effect: Option<EffectRun> = .None
+    priv dying: bool = false
+    priv opacity: f64 = 1.0
+    priv extra: Extra = Extra {}
+}
+
+pub fn live() -> Live { Live {} }
+
+/// What one step did.
+@derive(Copy) pub struct LiveStep {
+    /// The box has gone: draw it no more.
+    pub removed: bool = false
+    /// Nothing is left to animate.
+    pub finished: bool = false
+    /// The size of its frame changed.
+    pub resized: bool = false
+    /// Its look or the color of its text changed.
+    pub restyled: bool = false
+}
+
+priv struct FrameTrack { from: layout.Rect, to: layout.Rect, clock: Clock, content: Option<(SharedResize, layout.Size)> = .None }
+priv struct LookTrack { from: style.Look, to: style.Look, props: u32, clock: Clock }
+priv struct EffectRun { effect: Effect, start: Option<f64> = .None }
+
+/// How much there is of the box, from 0 to 1.
+priv struct Presence { property: LayoutProperty, from: f64, to: f64, value: f64, clock: Clock }
+
+priv fn presence_opacity(p: Presence) -> f64 { if p.property == .Opacity { hold(p.value, 0.0, 1.0) } else { 1.0 } }
+/// Never quite nothing, so that the transform can be turned around to find what a pointer is on.
+priv fn presence_extra(p: Presence) -> Extra { if p.property == .Scale { Extra { scale: std.f64.max(p.value, 0.01) } } else { Extra {} } }
+
+/// What the opacity of the look is multiplied by.
+pub fn Live.opacity(l: Live) -> f64 { l.opacity }
+
+/// What is on top of the transform of the look.
+pub fn Live.extra(l: Live) -> Extra { l.extra }
+
+/// `look` as it is drawn on a box of this height, with the opacity and the transform of its
+/// presence and its effect.
+pub fn Live.drawn(l: Live, look: style.Look, height: f64) -> style.Look {
+    let out = look.clone()
+    out.opacity *= l.opacity
+    if !l.extra.is_none() { out.transform = l.extra.over(look.transform, height) }
+    move out
+}
+
+/// Whether the box is on its way out: it is drawn, but takes no pointer.
+pub fn Live.dying(l: Live) -> bool { l.dying }
+
+/// The one color that the text of the box is drawn in while that changes.
+pub fn Live.text_color(l: Live) -> Option<style.Color> { l.color.value() }
+
+/// Whether it needs steps.
+pub fn Live.animating(l: Live) -> bool { l.effect.is_some() || l.changing() }
+
+/// Whether anything but an effect is on its way.
+priv fn Live.changing(l: Live) -> bool { l.frame.is_some() || l.look.is_some() || l.color.animating() || l.presence.is_some() }
+
+/// When the next thing ends, just past it: what to step it at while nothing is drawn, so that a
+/// box on its way out goes in time. `now` for what has not started. `.None` if nothing ends.
+pub fn Live.deadline(l: Live, now: f64) -> Option<f64> {
+    let next: Option<f64> = .None
+    if l.frame is .Some(t) { next = sooner(next, clock_end(t.clock, now)) }
+    if l.look is .Some(t) { next = sooner(next, clock_end(t.clock, now)) }
+    if l.color.track is .Some(t) { next = sooner(next, clock_end(t.clock, now)) }
+    if l.presence is .Some(t) { next = sooner(next, clock_end(t.clock, now)) }
+    if l.effect is .Some(run) {
+        if run.effect.total_ms() is .Some(ms) { next = sooner(next, if run.start is .Some(start) { start + ms } else { now }) }
+    }
+    .Some(next? + PAST_MS)
+}
+
+priv fn sooner(a: Option<f64>, b: f64) -> Option<f64> { if a is .Some(x) { .Some(std.f64.min(x, b)) } else { .Some(b) } }
+
+/// The highest rate in Hz that it needs, while an effect with a rate is all that runs. `.None` is
+/// the highest that the screen has.
+pub fn Live.frame_rate(l: Live) -> Option<f64> { if l.changing() { .None } else if l.effect is .Some(run) { rate(run.effect.frame_rate) } else { .None } }
+
+// ---- Coming and going ----
+
+/// The box is new: it comes as `t` says. One on its way out comes back from where it is.
+pub fn Live.appear(mut l: Live, t: LayoutTransition) {
+    let from = 0.0
+    if l.dying && l.presence is .Some(p) { from = p.value }
+    l.dying = false
+    enter(mut l, t, from, 1.0)
+    show_presence(mut l)
+}
+
+/// The box was removed: it goes as `t` says, from where it is if it was still coming. Draw it
+/// until a step says that it is `removed`; after that it is not seen. One that goes already goes
+/// on as it does.
+pub fn Live.disappear(mut l: Live, t: LayoutTransition) {
+    if l.dying { return }
+    let from = if l.presence is .Some(p) { p.value } else { 1.0 }
+    l.dying = true
+    enter(mut l, t, from, 0.0)
+}
+
+/// Whether the box has gone, and is only waiting to be dropped.
+priv fn gone(l: Live) -> bool { l.dying && l.presence.is_none() }
+
+/// The opacity and the transform without an effect.
+priv fn show_presence(mut l: Live) {
+    l.opacity = if gone(l) { 0.0 } else { 1.0 }
+    l.extra = Extra {}
+    let .Some(p) = l.presence else { return }
+    l.opacity = presence_opacity(p)
+    l.extra = presence_extra(p)
+}
+
+priv fn enter(mut l: Live, t: LayoutTransition, from: f64, to: f64) { l.presence = .Some(Presence { property: t.property, from, to, value: from, clock: clock(t.pace) }) }
+
+/// The box is back before it was gone, and is there at once.
+pub fn Live.revive(mut l: Live) {
+    l.dying = false
+    l.presence = .None
+    // An effect adds its part again in the next step.
+    l.opacity = 1.0
+    l.extra = Extra {}
+}
+
+/// Whether the box was removed and has not begun to go. One in a box that goes too leaves with
+/// that instead of fading by itself: see `leave_with_ancestor`.
+pub fn Live.leaving(l: Live) -> bool { l.dying && l.presence is .Some(p) && p.clock.start.is_none() }
+
+/// A box around it goes and takes it along.
+pub fn Live.leave_with_ancestor(mut l: Live) {
+    l.presence = .None
+    l.dying = false
+}
+
+// ---- Frame ----
+
+/// How the content of a box follows it while it grows out of another one.
+@derive(Copy, Eq, Show) pub enum SharedResize {
+    /// Laid out anew at each size.
+    Layout
+    /// Laid out once and cut off at the edges of the box.
+    Clip
+    /// Laid out once and scaled to the width of the box.
+    Scale
+}
+
+/// The frame moves from `from`, where the box is seen, to `to`. This is a FLIP transition: lay out
+/// the new state at once and move only what is drawn. Each call starts a new move, so leave it out
+/// while `frame_target` is where the frame shall go.
+pub fn Live.move_frame(mut l: Live, from: layout.Rect, to: layout.Rect, pace: Pace) { l.frame = .Some(FrameTrack { from, to, clock: clock(pace) }) }
+
+/// Where the frame is moving to.
+pub fn Live.frame_target(l: Live) -> Option<layout.Rect> { if l.frame is .Some(t) { .Some(t.to) } else { .None } }
+
+/// The frame does not move any more: a new one is there at once.
+pub fn Live.stop_frame(mut l: Live) { l.frame = .None }
+
+/// For a frame that just started to move from the place of another box: until it is there, its
+/// content, laid out at `size`, follows it as `resize` says.
+pub fn Live.follow_content(mut l: Live, resize: SharedResize, size: layout.Size) {
+    let .Some(t) = l.frame.take() else { return }
+    t.content = if resize == .Layout { .None } else { .Some((resize, size)) }
+    l.frame = .Some(move t)
+}
+
+/// Whether the content is cut off at the edges of the frame, whatever the look says.
+pub fn Live.clips_content(l: Live) -> bool { l.frame is .Some(t) && t.content.is_some() }
+
+/// The scale of the content in a frame of `size` and where its top left corner goes, while the
+/// content is scaled.
+pub fn Live.content_scale(l: Live, size: layout.Size) -> Option<(f64, layout.Point)> {
+    let .Some(t) = l.frame else { return .None }
+    if t.content is .Some(c) && c.0 == .Scale { scale_to(c.1, size) } else { .None }
+}
+
+/// Scales `content` to the width of `size` and centers it. `.None` for content without a width.
+priv fn scale_to(content: layout.Size, size: layout.Size) -> Option<(f64, layout.Point)> {
+    if !(content.w > 0.0) || !finite(content.w) || !finite(content.h) { return .None }
+    let k = size.w / content.w
+    if !finite(k) { return .None }
+    .Some((k, layout.Point { x: (size.w - content.w * k) / 2.0, y: (size.h - content.h * k) / 2.0 }))
+}
+
+// ---- Look ----
+
+/// The look changes from `old`, which is drawn, to `look`. If the transition of `look` covers what
+/// differs, `look` is written back as it was and moves to the new one with each step; whether it
+/// does. Otherwise the new look is there at once. A look that it is on its way to already is no
+/// change, and neither is the first look of a box: from a look with nothing set it is there at
+/// once. `reduced` is for people who asked for less motion.
+pub fn Live.restyle(mut l: Live, old: style.Look, mut look: style.Look, reduced: bool) -> bool {
+    if same_look(old, style.Look {}) {
+        l.look = .None
+        return false
+    }
+    follow_look(mut l, old, mut look, reduced)
+}
+
+/// `restyle` from a look that is known to have been drawn.
+priv fn follow_look(mut l: Live, old: style.Look, mut look: style.Look, reduced: bool) -> bool {
+    let t = look.transition ?? style.Transition { ms: 0.0 }
+    if takes_time(t) { return l.restyle_at(old, mut look, transition_pace(t), t.props, reduced) }
+    l.look = .None
+    false
+}
+
+/// The same at a pace of its own, such as that of a spring, for the groups of the look in `props`,
+/// and from any look.
+pub fn Live.restyle_at(mut l: Live, old: style.Look, mut look: style.Look, pace: Pace, props: u32, reduced: bool) -> bool {
+    let track = l.look.take()
+    if reduced || pace.total_ms() <= 0.0 { return false }
+    if track is .Some(way) && way.props == props && same_look(way.to, look) {
+        look = old.clone()
+        l.look = move track
+        return true
+    }
+    if !look_differs(old, look, props) { return false }
+    let from = mix_look(old, look, props, 0.0)
+    let to = std.mem.replace(mut look, from)
+    l.look = .Some(LookTrack { from: old.clone(), to: move to, props, clock: clock(pace) })
+    true
+}
+
+/// The look does not change any more: a new one is there at once.
+pub fn Live.stop_style(mut l: Live) { l.look = .None }
+
+/// The color of the text changes: see `TextColor.recolor`.
+pub fn Live.recolor(mut l: Live, from: Option<style.Color>, to: Option<style.Color>, transition: Option<style.Transition>, reduced: bool) -> bool {
+    l.color.recolor(from, to, transition, reduced)
+}
+
+/// The color of a text changing to another. Draw the whole text in `value` while there is one, so
+/// that it is not laid out again on each frame.
+pub struct TextColor { priv track: Option<ColorTrack> = .None }
+priv struct ColorTrack { from: style.Color, to: style.Color, value: style.Color, clock: Clock }
+
+pub fn text_color() -> TextColor { TextColor {} }
+
+pub fn TextColor.value(c: TextColor) -> Option<style.Color> { if c.track is .Some(t) { .Some(t.value) } else { .None } }
+pub fn TextColor.animating(c: TextColor) -> bool { c.track.is_some() }
+
+/// The text changes from the one color `from` to `to`, `.None` being several. It takes the time
+/// of `transition` if that covers colors, and starts at the color that is seen, as CSS turns
+/// around on the way. The same color again changes nothing. Whether a change starts.
+pub fn TextColor.recolor(mut c: TextColor, from: Option<style.Color>, to: Option<style.Color>, transition: Option<style.Transition>, reduced: bool) -> bool {
+    let seen = c.value()
+    let old = c.track.take()
+    let .Some(t) = transition else { return false }
+    let .Some(end) = to else { return false }
+    let .Some(start) = from else { return false }
+    let pace = transition_pace(t)
+    if reduced || !takes_time(t) || (t.props & style.TRANSITION_COLORS) == 0 { return false }
+    if start == end {
+        let same = if old is .Some(track) { track.to == end } else { false }
+        if same { c.track = move old }
+        return false
+    }
+    let value = seen ?? start
+    c.track = .Some(ColorTrack { from: value, to: end, value, clock: clock(pace) })
+    true
+}
+
+/// The color at `now`; whether it is another. When it ends the text has its own color again.
+pub fn TextColor.step(mut c: TextColor, now: f64) -> bool { recolored(mut c, now, false) }
+
+/// `step` for a frame that is drawn: see `Live.step_frame`.
+pub fn TextColor.step_frame(mut c: TextColor, now: f64) -> bool { recolored(mut c, now, true) }
+
+priv fn recolored(mut c: TextColor, now: f64, drawn: bool) -> bool {
+    let .Some(t) = c.track.take() else { return false }
+    let at = clock_step(mut t.clock, now, drawn)
+    if at is .Some((_, true)) { return true }
+    if at is .Some((p, false)) { t.value = mix_color(t.from, t.to, p) }
+    c.track = .Some(move t)
+    at.is_some()
+}
+
+// ---- Effect ----
+
+/// Starts an effect, in place of the one before.
+pub fn Live.play_effect(mut l: Live, effect: Effect) { l.effect = .Some(EffectRun { effect: effect.clone() }) }
+
+pub fn Live.stop_effect(mut l: Live) {
+    l.effect = .None
+    show_presence(mut l)
+}
+
+// ---- Steps ----
+
+/// Brings everything to `now` ms: writes the frame and the look, and sets `opacity`, `extra` and
+/// `text_color`. The first step after a change starts it. For steps that are not drawn, as at a
+/// `deadline`.
+pub fn Live.step(mut l: Live, now: f64, mut frame: layout.Rect, mut look: style.Look) -> LiveStep { advance_live(mut l, now, false, mut frame, mut look) }
+
+/// `step` for a frame that is drawn. What was first stepped long before, as when laying out the
+/// change took long, counts from about this frame, so that its beginning is seen. Effects do not.
+pub fn Live.step_frame(mut l: Live, now: f64, mut frame: layout.Rect, mut look: style.Look) -> LiveStep { advance_live(mut l, now, true, mut frame, mut look) }
+
+priv fn advance_live(mut l: Live, now: f64, drawn: bool, mut frame: layout.Rect, mut look: style.Look) -> LiveStep {
+    let resized = change_frame(mut l, now, drawn, mut frame)
+    let restyled = change_look(mut l, now, drawn, mut look)
+    if recolored(mut l.color, now, drawn) { restyled = true }
+    let removed = change_presence(mut l, now, drawn)
+    run_effect(mut l, now)
+    LiveStep { removed, finished: removed || !l.animating(), resized, restyled }
+}
+
+/// Whether the size of the frame changed.
+priv fn change_frame(mut l: Live, now: f64, drawn: bool, mut frame: layout.Rect) -> bool {
+    let .Some(track) = l.frame.take() else { return false }
+    let at = clock_step(mut track.clock, now, drawn)
+    let old = frame
+    if at is .Some((p, done)) {
+        frame = if done { track.to } else { mix_rect(track.from, track.to, p) }
+        if done { return frame.w != old.w || frame.h != old.h }
+    }
+    l.frame = .Some(move track)
+    frame.w != old.w || frame.h != old.h
+}
+
+/// Whether the look moved.
+priv fn change_look(mut l: Live, now: f64, drawn: bool, mut look: style.Look) -> bool {
+    let .Some(track) = l.look.take() else { return false }
+    let at = clock_step(mut track.clock, now, drawn)
+    if at is .Some((p, done)) {
+        look = if done { track.to.clone() } else { mix_look(track.from, track.to, track.props, p) }
+        if done { return true }
+    }
+    l.look = .Some(move track)
+    at.is_some()
+}
+
+/// Whether the box has gone.
+priv fn change_presence(mut l: Live, now: f64, drawn: bool) -> bool {
+    if l.presence.take() is .Some(p) {
+        let ended = false
+        if clock_step(mut p.clock, now, drawn) is .Some((x, done)) {
+            p.value = if done { p.to } else { mix(p.from, p.to, x) }
+            ended = done
+        }
+        if !ended { l.presence = .Some(move p) }
+    }
+    show_presence(mut l)
+    gone(l)
+}
+
+priv fn run_effect(mut l: Live, now: f64) {
+    let .Some(run) = l.effect.take() else { return }
+    let start = run.start ?? now
+    let .Some(at) = run.effect.at(now - start) else { return }
+    l.opacity *= at.0
+    l.extra = l.extra.and(at.1)
+    run.start = .Some(start)
+    l.effect = .Some(move run)
+}

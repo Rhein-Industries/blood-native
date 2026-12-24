@@ -1,0 +1,135 @@
+// Ported from nsh crates/nsh-updater/src/install.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+priv const PACKED: [u8; 8] = b"{config}"
+
+/// Makes a packaged app in `dir`: `name` is its directory or `.app`, `program` its executable, and
+/// `version` is written in both the program and a file.
+priv fn package(dir: str, name: str, program: str, version: str) -> Installation needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "$dir/$name"
+    let executable = if name.ends_with(".app") { "Contents/MacOS/$program" } else { program.clone() }
+    put_program("$root/$executable", bytes_of(version))?
+    put("$root/${data_in(name)}$CONFIG", PACKED)?
+    put("$root/${data_in(name)}version", bytes_of(version))?
+    Installation { root, executable }
+}
+
+/// Where a package has its data.
+priv fn data_in(name: str) -> str { if name.ends_with(".app") { "Contents/Resources/" } else { "" } }
+
+/// Writes an executable file and the directories above it.
+priv fn put_program(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o755)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+}
+
+/// The version of the package at `root`, or why there is none.
+priv fn version_at(root: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("$root/${data_in(root)}version") catch { std.sys.IoError { .. } | std.Malformed {} => "none" }
+}
+
+/// The names in `dir`, sorted, joined by a space.
+priv fn names_at(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? { names.push(entry.name.clone()) }
+    names.sort()
+    std.text.join(names, " ")
+}
+
+/// Packs the package `app` as a `.tar.gz` at `path`.
+priv fn pack(app: Installation, path: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    std.sys.Fs.write(path, std.compress.gzip.compress(app_archive(app.root)?))?
+    path.clone()
+}
+
+/// One entry of an archive written by hand.
+priv struct Item { path: str, bytes: Vec<u8> = [], mode: u32 = 0o644, link: str = "", hard: bool = false }
+
+priv fn file_item(path: str, text: str, mode: u32) -> Item { Item { path: path.clone(), bytes: bytes_of(text), mode } }
+
+priv fn link_item(path: str, target: str) -> Item { Item { path: path.clone(), link: target.clone() } }
+
+/// A `.tar` with exactly these entries, good or bad.
+priv fn tar_of(items: Vec<Item>) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let writer = tar.Writer.for_format(.Gnu, tar.Options.raw())
+    for item in items {
+        let header = if item.link == "" {
+            tar.Header { mode: item.mode, ..tar.Header.file(item.path, item.bytes.len()) }
+        } else if item.hard {
+            tar.Header.hardlink(item.path, item.link)
+        } else {
+            tar.Header.symlink(item.path, item.link)
+        }
+        writer.write_entry(header, item.bytes, mut out)?
+    }
+    writer.finish(mut out)?
+    out
+}
+
+/// The same as a `.zip`, with Unix modes.
+priv fn zip_of(items: Vec<Item>) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    for item in items {
+        let bytes = if item.link == "" { item.bytes.clone() } else { bytes_of(item.link) }
+        let mode: u32 = if item.link == "" { 0o100_000 | item.mode } else { 0o120_777 }
+        archive.put_entry(zip.Entry {
+            path: item.path.clone(),
+            method: .Stored,
+            crc32: std.hash.crc32(bytes),
+            uncompressed_size: bytes.len(),
+            raw_compressed: bytes,
+            version_made_by: 0x0314,
+            external_attrs: mode << 16,
+        })?
+    }
+    archive.to_bytes()
+}
+
+/// What goes wrong on the disk.
+@derive(Copy)
+priv struct Faults {
+    /// Whether two paths can't change places, as on some file systems.
+    no_exchange: bool = true
+    /// Which rename fails, counted from 1. 0 is none.
+    fail_rename: u64 = 0
+    renames: u64 = 0
+    /// Whether no directory can be made.
+    read_only: bool = false
+}
+
+priv fn release_faults(move s: std.sync.Shared<std.sync.Mutex<Faults>>) { std.sync.Shared.release_mutex<Faults>(move s) }
+
+/// The real disk with [[Faults]].
+priv layer Flaky(move faults: std.sync.Shared<std.sync.Mutex<Faults>>): std.sys.Fs needs { std.sys.Fs } {
+    let shared: std.sync.Shared<std.sync.Mutex<Faults>> = move faults
+    defer release_faults(move shared)
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let broken = std.sync.Shared.with_mutex<Faults, bool>(shared, |mut f: Faults| -> bool {
+            f.renames += 1
+            f.renames == f.fail_rename
+        })
+        if broken { fail std.sys.io(.Denied, from) }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        if std.sync.Shared.with_mutex<Faults, bool>(shared, |mut f: Faults| -> bool { f.no_exchange }) { fail std.sys.io(.Invalid, from) }
+        std.sys.Fs.exchange(from, to)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if std.sync.Shared.with_mutex<Faults, bool>(shared, |mut f: Faults| -> bool { f.read_only }) { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    ..
+}
+
+/// A process whose program is at `path`, and in which commands end with `code`.
+priv layer Program(path: str, code: u8): std.sys.Process needs { std.sys.Process } {
+    fn self_path() -> str fails { std.sys.IoError } { path.clone() }
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output { status: .Code { code }, stdout: "", stderr: "" }
+    }
+    ..
+}

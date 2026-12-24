@@ -1,0 +1,210 @@
+// Ported from nsh crates/nsh-core/src/css.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Whether a text is a CSS color, as the documents' colors are written: the style of an element
+/// may say anything.
+namespace markup
+
+/// How opaque the CSS color `s` is, from 0 to 1: `None` when it is no color. Hex, `rgb()`, `hsl()`,
+/// `oklch()`, `oklab()`, `color-mix()` and the named colors are.
+fn color_opacity(s: str) -> Option<f64> { opacity_at(s, 0) }
+
+/// How deep `color-mix()` nests.
+priv const MAX_MIXES: u64 = 16
+
+priv fn opacity_at(s: str, depth: u64) -> Option<f64> {
+    let text = s.trim()
+    if text.starts_with("#") { return hex_opacity(text) }
+    let open = find_byte(text, 0, '(')
+    if open == text.len() {
+        let name = ascii_lowered(text)
+        return if name == "transparent" { .Some(0.0) } else if is_color_name(name) { .Some(1.0) } else { .None }
+    }
+    if !text.ends_with(")") { return .None }
+    let name = ascii_lowered(text[0..open].trim_end())
+    let args = text[open + 1..text.len() - 1]
+    match name {
+        "rgb" | "rgba" => {
+            let (parts, alpha) = channels(args)?
+            for part in parts { let _ = amount(part)? }
+            .Some(alpha)
+        }
+        "hsl" | "hsla" => {
+            let (parts, alpha) = channels(args)?
+            let _ = hue(parts[0])?
+            let _ = amount(parts[1])?
+            let _ = amount(parts[2])?
+            .Some(alpha)
+        }
+        "oklch" => {
+            let (parts, alpha) = channels(args)?
+            let _ = amount(parts[0])?
+            let _ = amount(parts[1])?
+            let _ = hue(parts[2])?
+            .Some(alpha)
+        }
+        "oklab" => {
+            let (parts, alpha) = channels(args)?
+            for part in parts { let _ = amount(part)? }
+            .Some(alpha)
+        }
+        "color-mix" => if depth < MAX_MIXES { mix_opacity(args, depth + 1) } else { .None }
+        _ => .None
+    }
+}
+
+/// `#rgb`, `#rgba`, `#rrggbb` and `#rrggbbaa`.
+priv fn hex_opacity(s: str) -> Option<f64> {
+    let value: u32 = 0
+    for i in 1..s.len() { value = (digit_value(s.byte(i), true)? | ((value & 0xf) << 4)) }
+    match s.len() - 1 {
+        3 | 6 => .Some(1.0)
+        4 => .Some((value & 0xf).to_f64() / 15.0)
+        8 => .Some(value.to_f64() / 255.0)
+        _ => .None
+    }
+}
+
+/// A number, a percentage as a fraction.
+priv fn amount(s: str) -> Option<f64> {
+    let text = s.trim()
+    let percent = text.ends_with("%")
+    let number = css_number(text[0..if percent { text.len() - 1 } else { text.len() }])?
+    .Some(if percent { number / 100.0 } else { number })
+}
+
+priv fn css_number(s: str) -> Option<f64> {
+    let number = std.num.parse_f64_bytes(s.trim()) ?? return .None
+    if std.f64.is_finite(number) { .Some(number) } else { .None }
+}
+
+/// An angle (`45deg`, `0.5turn`) or a number of degrees.
+priv fn hue(s: str) -> Option<f64> {
+    let text = ascii_lowered(s.trim())
+    for unit in ["deg", "grad", "rad", "turn"] {
+        if text.ends_with(unit) { return css_number(text[0..text.len() - unit.len()]) }
+    }
+    css_number(text)
+}
+
+/// The three channels of a color function and its opacity: with commas (`1, 2, 3, 0.5`) or without
+/// (`1 2 3 / 50%`, where `none` is 0).
+priv fn channels(args: str) -> Option<(Vec<str>, f64)> {
+    let slash = find_byte(args, 0, '/')
+    let main = args[0..slash]
+    let commas = find_byte(main, 0, ',') < main.len()
+    let parts = if commas { parts_at(main, ',') } else { css_words(main) }
+    let alpha = ""
+    if slash < args.len() {
+        if parts.len() != 3 { return .None }
+        alpha = args[slash + 1..args.len()].trim()
+    } else if parts.len() == 4 {
+        alpha = parts.try_pop() ?? ""
+    }
+    if parts.len() != 3 { return .None }
+    if !commas {
+        for i in 0..3 { if parts[i].eq_ignore_ascii_case("none") { parts[i] = "0" } }
+        if alpha.eq_ignore_ascii_case("none") { alpha = "0" }
+    }
+    let opacity = if alpha.is_empty() && slash == args.len() { 1.0 } else { amount(alpha)? }
+    .Some((move parts, std.num.min<f64>(std.num.max<f64>(opacity, 0.0), 1.0)))
+}
+
+/// `s` split at the `separator`s outside parentheses, without the white space around the parts.
+priv fn parts_at(s: str, separator: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '(' { depth += 1 }
+        if b == ')' { depth -= 1 }
+        if b == separator && depth == 0 {
+            out.push(cut(s, start, i).trim())
+            start = i + 1
+        }
+    }
+    out.push(cut(s, start, s.len()).trim())
+    move out
+}
+
+/// The words of `s`, functions (`rgb(0 0 0)`) whole.
+priv fn css_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let start: Option<u64> = .None
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_html_space(b) && depth == 0 {
+            if start is .Some(from) { out.push(cut(s, from, i)) }
+            start = .None
+            continue
+        }
+        if b == '(' { depth += 1 }
+        if b == ')' { depth -= 1 }
+        if start is .None { start = .Some(i) }
+    }
+    if start is .Some(from) { out.push(cut(s, from, s.len())) }
+    move out
+}
+
+/// `color-mix(in <space>, <color> <percentage>, <color> <percentage>)`.
+priv fn mix_opacity(args: str, depth: u64) -> Option<f64> {
+    let parts = parts_at(args, ',')
+    if parts.len() != 3 || !is_mix_method(ascii_lowered(parts[0])) { return .None }
+    let (first, p1) = mix_color(parts[1], depth)?
+    let (second, p2) = mix_color(parts[2], depth)?
+    let a = p1 ?? (if p2 is .Some(other) { 1.0 - other } else { 0.5 })
+    let b = p2 ?? 1.0 - a
+    let sum = a + b
+    if sum <= 0.0 { return .None }
+    // Percentages that miss 100% leave the rest transparent.
+    .Some((first * a + second * b) / sum * std.num.min<f64>(sum, 1.0))
+}
+
+priv fn is_mix_method(method: str) -> bool {
+    let words = css_words(method)
+    if words.len() < 2 || words[0] != "in" { return false }
+    let polar = words[1] == "oklch" || words[1] == "hsl"
+    match words[1] {
+        "srgb" | "srgb-linear" | "xyz" | "xyz-d65" | "xyz-d50" | "oklab" | "oklch" | "hsl" => {}
+        _ => return false
+    }
+    if words.len() == 2 { return true }
+    if !polar || words.len() != 4 || words[3] != "hue" { return false }
+    words[2] == "shorter" || words[2] == "longer" || words[2] == "increasing" || words[2] == "decreasing"
+}
+
+/// The opacity of a color of a mix, and its percentage as a fraction, before or after it.
+priv fn mix_color(s: str, depth: u64) -> Option<(f64, Option<f64>)> {
+    let words = css_words(s)
+    if words.len() == 1 { return .Some((opacity_at(words[0], depth)?, .None)) }
+    if words.len() != 2 { return .None }
+    let first = words[0].ends_with("%")
+    let percent = if first { words[0].clone() } else { words[1].clone() }
+    if !percent.ends_with("%") { return .None }
+    let share = amount(percent)?
+    if share < 0.0 || share > 1.0 { return .None }
+    .Some((opacity_at(if first { words[1].clone() } else { words[0].clone() }, depth)?, .Some(share)))
+}
+
+/// CSS's named colors.
+priv fn is_color_name(name: str) -> bool {
+    match name {
+        "aliceblue" | "antiquewhite" | "aqua" | "aquamarine" | "azure" | "beige" | "bisque" | "black" | "blanchedalmond" | "blue" | "blueviolet" => true
+        "brown" | "burlywood" | "cadetblue" | "chartreuse" | "chocolate" | "coral" | "cornflowerblue" | "cornsilk" | "crimson" | "cyan" | "darkblue" => true
+        "darkcyan" | "darkgoldenrod" | "darkgray" | "darkgreen" | "darkgrey" | "darkkhaki" | "darkmagenta" | "darkolivegreen" | "darkorange" => true
+        "darkorchid" | "darkred" | "darksalmon" | "darkseagreen" | "darkslateblue" | "darkslategray" | "darkslategrey" | "darkturquoise" | "darkviolet" => true
+        "deeppink" | "deepskyblue" | "dimgray" | "dimgrey" | "dodgerblue" | "firebrick" | "floralwhite" | "forestgreen" | "fuchsia" | "gainsboro" => true
+        "ghostwhite" | "gold" | "goldenrod" | "gray" | "green" | "greenyellow" | "grey" | "honeydew" | "hotpink" | "indianred" | "indigo" | "ivory" => true
+        "khaki" | "lavender" | "lavenderblush" | "lawngreen" | "lemonchiffon" | "lightblue" | "lightcoral" | "lightcyan" | "lightgoldenrodyellow" => true
+        "lightgray" | "lightgreen" | "lightgrey" | "lightpink" | "lightsalmon" | "lightseagreen" | "lightskyblue" | "lightslategray" | "lightslategrey" => true
+        "lightsteelblue" | "lightyellow" | "lime" | "limegreen" | "linen" | "magenta" | "maroon" | "mediumaquamarine" | "mediumblue" | "mediumorchid" => true
+        "mediumpurple" | "mediumseagreen" | "mediumslateblue" | "mediumspringgreen" | "mediumturquoise" | "mediumvioletred" | "midnightblue" => true
+        "mintcream" | "mistyrose" | "moccasin" | "navajowhite" | "navy" | "oldlace" | "olive" | "olivedrab" | "orange" | "orangered" | "orchid" => true
+        "palegoldenrod" | "palegreen" | "paleturquoise" | "palevioletred" | "papayawhip" | "peachpuff" | "peru" | "pink" | "plum" | "powderblue" => true
+        "purple" | "rebeccapurple" | "red" | "rosybrown" | "royalblue" | "saddlebrown" | "salmon" | "sandybrown" | "seagreen" | "seashell" | "sienna" => true
+        "silver" | "skyblue" | "slateblue" | "slategray" | "slategrey" | "snow" | "springgreen" | "steelblue" | "tan" | "teal" | "thistle" | "tomato" => true
+        "turquoise" | "violet" | "wheat" | "white" | "whitesmoke" | "yellow" | "yellowgreen" => true
+        _ => false
+    }
+}

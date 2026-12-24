@@ -1,0 +1,168 @@
+// Ported from nsh crates/nsh-base/src/editor/language.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// What indents the next line in the languages where the end of a line does not
+// tell: read from the one line, without a parser.
+namespace editing
+
+/// A language family whose indentation takes more than `CodeRules`' words.
+@derive(Copy, Eq, Show)
+enum Grammar {
+    /// Only the words and the brackets.
+    Words,
+    /// `def`, `class`, `if` and the like at a line's start, blocks with
+    /// `|x|`, and no body after `def f = x`.
+    Ruby,
+    /// `function f(a)`.
+    Lua,
+    /// `then`, `do`, `in`, and a case's `a|b)`.
+    Shell,
+    /// A block's word at a line's start, unless `end` ends the line.
+    Fish,
+    Julia,
+    /// A `=` at a line's end.
+    Haskell,
+    /// `key:`, `- ` and block scalars.
+    Yaml,
+    /// A rule's `target: parts`, not `x := y`.
+    Make,
+    /// An open tag, except HTML's elements without an end.
+    Html,
+    Xml,
+    /// An open tag, `<>` too.
+    Jsx,
+}
+
+/// Whether the line after `line` goes one level in; `code` is it without its
+/// comment and the spaces around it, not empty.
+fn Grammar.indents(g: Grammar, line: str, code: str) -> bool {
+    match g {
+        .Words => false,
+        .Ruby => ruby_indents(code),
+        .Lua => code.ends_with(")") && holds_word(code, "function"),
+        .Shell => shell_indents(code),
+        .Fish => FISH_OPENERS.any({ word => starts_with_word(code, 0, word) }) && !ends_with_word(code, "end"),
+        .Julia => JULIA_OPENERS.any({ word => starts_with_word(code, 0, word) }) && !ends_with_word(code, "end"),
+        .Haskell => code.ends_with("=") && !code.ends_with("=="),
+        .Yaml => yaml_indents(code),
+        .Make => make_indents(line, code),
+        .Html => if open_tag(code) is .Some(name) { !name.is_empty() && !is_void(name) } else { false },
+        .Xml => if open_tag(code) is .Some(name) { !name.is_empty() } else { false },
+        .Jsx => open_tag(code) is .Some(_),
+    }
+}
+
+priv const RUBY_OPENERS: [str; 16] = [
+    "def", "class", "module", "if", "unless", "while", "until", "for", "case", "begin", "else", "elsif", "when", "in",
+    "rescue", "ensure",
+]
+
+priv const FISH_OPENERS: [str; 8] = ["function", "if", "else", "while", "for", "switch", "case", "begin"]
+
+priv const JULIA_OPENERS: [str; 16] = [
+    "function", "if", "elseif", "else", "for", "while", "begin", "let", "module", "struct", "mutable", "try", "catch",
+    "finally", "macro", "quote",
+]
+
+/// HTML's elements without an end tag.
+priv const VOID_ELEMENTS: [str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+]
+
+priv fn is_void(name: str) -> bool { VOID_ELEMENTS.any { void => std.text.eq_ignore_ascii_case(void, name) } }
+
+/// Whether `word` is in `text` as a word of its own.
+priv fn holds_word(text: str, word: str) -> bool {
+    for at in places_of(text, word) {
+        let own = at == 0 || !is_word_char(std.text.scalar_at(text, prev_char(text, at)))
+        if own && starts_with_word(text, at, word) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ruby_indents(line: str) -> bool {
+    let code = without_block_params(line)
+    if ends_with_word(code, "do") || code.ends_with("{") {
+        return true
+    }
+    if !RUBY_OPENERS.any({ word => starts_with_word(code, 0, word) }) || ends_with_word(code, "end") {
+        return false
+    }
+    let endless = code.contains(") = ") || !code.contains("(") && code.contains(" = ")
+    !(endless && starts_with_word(code, 0, "def"))
+}
+
+/// `code` without the `|a, b|` it ends with.
+priv fn without_block_params(code: str) -> str {
+    if !code.ends_with("|") {
+        return code.clone()
+    }
+    let .Some(open) = rfind(code, "|", code.len() - 1) else { return code.clone() }
+    code[0..open].trim_end()
+}
+
+priv fn shell_indents(line: str) -> bool {
+    let code = (if line.ends_with(";;") { line[0..line.len() - 2] } else { line[0..] }).trim_end()
+    if ["then", "do", "else", "in"].any({ word => ends_with_word(code, word) }) {
+        return true
+    }
+    // A case's pattern.
+    code.ends_with(")") && !code.contains("(") && !code.starts_with("$")
+}
+
+priv fn yaml_indents(code: str) -> bool {
+    if is_yaml_parent(code) {
+        return true
+    }
+    // A block scalar, maybe with its indent and how its end is kept: `key: |2-`.
+    let end = std.text.rskip_bytes(code, code.len()) { b => b >= '0' && b <= '9' || b == '-' || b == '+' }
+    if end == 0 || code.byte(end - 1) != '|' && code.byte(end - 1) != '>' {
+        return false
+    }
+    is_yaml_parent(code[0..end - 1].trim_end())
+}
+
+priv fn is_yaml_parent(code: str) -> bool { code.ends_with(":") || code == "-" || code.ends_with(" -") }
+
+priv fn make_indents(line: str, code: str) -> bool {
+    if indent_len(line) > 0 || !code.contains(":") {
+        return false
+    }
+    let colon = std.text.find_byte_in(code, 0, code.len(), ':')
+    let rest: view str = code[colon..]
+    let target: view str = code[0..colon]
+    !target.contains("=") && !rest.starts_with(":=") && !rest.starts_with("::=")
+}
+
+/// The name of the tag that ends `code` and stays open; empty for `<>`.
+priv fn open_tag(code: str) -> Option<str> {
+    if !code.ends_with(">") {
+        return .None
+    }
+    let end = code.len() - 1
+    let inside: view str = code[0..end]
+    // An arrow, or a tag closed at once.
+    if inside.ends_with("=") || inside.ends_with("-") || inside.ends_with("/") {
+        return .None
+    }
+    let .Some(open) = rfind(code, "<", end) else { return .None }
+    if open > 0 {
+        // After a name it compares, or lists types.
+        let before = std.text.scalar_at(code, prev_char(code, open))
+        if is_word_char(before) || before == '$' || before == '.' {
+            return .None
+        }
+    }
+    let stop = open + 1
+    while stop < end && is_tag_char(std.text.scalar_at(code, stop)) {
+        stop = after_char(code, stop)
+    }
+    let name = code[open + 1..stop].clone()
+    // What follows a name is attributes; `</a>`, `<!-- -->` and `a < b >` are no open tags.
+    if stop < end && (name.is_empty() || !is_space(std.text.scalar_at(code, stop))) {
+        return .None
+    }
+    .Some(move name)
+}
+
+priv fn is_tag_char(c: u32) -> bool { is_word_char(c) || c == '-' || c == ':' || c == '.' }

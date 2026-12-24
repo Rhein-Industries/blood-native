@@ -1,0 +1,400 @@
+// Ported from nsh crates/nsh-core/src/navigation.rs, nsh-js/src/navigation.rs and nsh-platform-linux/src/navigation.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A navigation stack: pages over each other, of which the top one shows, and the way back and
+/// forward through them.
+///
+/// What a page shows is a route, a value of the app's own. The UI layer keeps a `NavStack`, keeps
+/// the state of every page in `mounted`, draws those in `layers` while one comes or goes, calls
+/// `tick` on each frame then, and passes Back keys and swipes on. Each call returns what
+/// happened, in order.
+///
+/// In nsh a page that a person goes back from stays among the routes until it is out of sight.
+/// Here the routes are always where the app or the person went, and the page that leaves is only
+/// in `mounted` and `layers`.
+namespace structure
+
+/// A page let go faster than this, in widths per second, goes on the way it was thrown.
+priv const SWIPE_SPEED: f64 = 1.0
+
+/// How a page comes, goes and is left.
+@derive(Copy, Eq, Show) pub struct PageOptions {
+    pub animation: PageAnimation = .Default
+    /// Going back takes the page away. Otherwise it stays and the app hears of it, to ask about
+    /// what is not saved.
+    pub pop_on_back: bool = true
+    /// A swipe from the edge takes the page away.
+    pub pop_on_swipe: bool = true
+}
+
+/// One page of a stack. The same route pushed twice is two pages.
+@derive(Copy, Eq, Show) pub struct Page<R> {
+    /// Tells the page from all others the stack ever had.
+    pub key: u64
+    pub route: R
+    pub options: PageOptions
+}
+
+/// Something that happened to a stack. Pages are told by their keys.
+@derive(Copy, Eq, Show) pub enum NavEvent {
+    /// The routes are others now.
+    Change
+    /// A page starts to come in, or to go when `closing`: because it is popped or a swipe began.
+    TransitionStart { page: u64, closing: bool }
+    /// It is there, or gone. A page without an animation has both events at once.
+    TransitionEnd { page: u64, closing: bool }
+    /// A person let a swipe go too early, and the page is back in its place.
+    GestureCancel(u64)
+    /// A person went back on the page, whether or not that takes it away.
+    BackPress(u64)
+    /// A person took the page away and it is out of sight.
+    Dismiss(u64)
+}
+
+/// Where a page is drawn while one comes or goes.
+@derive(Copy, Eq, Show) pub struct PageLayer {
+    pub page: u64
+    /// How far to the right of its place it is.
+    pub x: f64 = 0.0
+    pub opacity: f64 = 1.0
+    /// The opacity of the black over it.
+    pub dim: f64 = 0.0
+}
+
+/// A page on its way.
+@derive(Copy) priv struct NavMove<R> {
+    /// The page that comes or goes, and the one under it.
+    top: Page<R>
+    below: Page<R>
+    closing: bool
+    fades: bool
+    /// How far it was when it was let go: a swipe leaves it somewhere on the way.
+    from: f64 = 0.0
+    /// It goes back to its place after a swipe.
+    cancels: bool = false
+    /// A person took it away.
+    dismissed: bool = false
+}
+
+pub struct NavStack<R> {
+    /// What a page has when it is pushed without options of its own.
+    pub options: PageOptions = PageOptions {}
+    /// Slides are fades, as reduced motion asks for.
+    pub reduced_motion: bool = false
+    priv pages: Vec<Page<R>> = []
+    /// The pages gone back from, the nearest last.
+    priv ahead: Vec<Page<R>> = []
+    priv next_key: u64 = 1
+    /// The page on its way: never more than one.
+    priv moves: Transitions<NavMove<R>>
+    /// How far a finger pulled the top page away, from 0 to 1.
+    priv pulled: Option<f64> = .None
+}
+
+/// A stack of these routes, the lowest first.
+pub fn NavStack.new<R: std.Clone>(move routes: Vec<R>) -> NavStack<R> {
+    let n: NavStack<R> = NavStack { moves: Transitions.new() }
+    for route in routes { n.pages.push(new_page(mut n, route.clone())) }
+    n
+}
+
+priv fn new_page<R>(mut n: NavStack<R>, move route: R) -> Page<R> {
+    let key = n.next_key
+    n.next_key += 1
+    Page { key, route, options: n.options }
+}
+
+/// The pages, the lowest first.
+pub fn NavStack.pages<R: std.Clone>(n: NavStack<R>) -> Vec<Page<R>> { n.pages.clone() }
+
+pub fn NavStack.routes<R: std.Clone>(n: NavStack<R>) -> Vec<R> { [page.route.clone() for page in n.pages] }
+
+pub fn NavStack.len<R>(n: NavStack<R>) -> u64 { n.pages.len() }
+
+/// The page that shows, or is about to.
+pub fn NavStack.top<R: std.Clone>(n: NavStack<R>) -> Option<Page<R>> { if n.pages.is_empty() { .None } else { .Some(n.pages[n.pages.len() - 1].clone()) } }
+
+/// Gives a page other options: its animation before it is popped, or a guard while its form has
+/// changes.
+pub fn NavStack.set_options<R>(mut n: NavStack<R>, page: u64, options: PageOptions) { for i in 0..n.pages.len() { if n.pages[i].key == page { n.pages[i].options = options } } }
+
+// The app goes somewhere.
+
+/// Pushes a page over the others.
+pub fn NavStack.push<R: std.Clone>(mut n: NavStack<R>, move route: R) -> Vec<NavEvent> {
+    let options = n.options
+    n.push_with(route, options)
+}
+
+/// Pushes a page with options of its own.
+pub fn NavStack.push_with<R: std.Clone>(mut n: NavStack<R>, move route: R, options: PageOptions) -> Vec<NavEvent> {
+    let before = n.pages.clone()
+    let page = new_page(mut n, route)
+    page.options = options
+    n.pages.push(page)
+    n.ahead.clear()
+    pass(mut n, before, false)
+}
+
+/// Pops the top `count` pages. The first one always stays.
+pub fn NavStack.pop<R: std.Clone>(mut n: NavStack<R>, count: u64) -> Vec<NavEvent> {
+    let before = n.pages.clone()
+    pop_pages(mut n, count)
+    pass(mut n, before, false)
+}
+
+/// Pops all pages but the first.
+pub fn NavStack.pop_to_root<R: std.Clone>(mut n: NavStack<R>) -> Vec<NavEvent> {
+    let all = n.pages.len()
+    n.pop(all)
+}
+
+/// Pops the pages over the topmost one of `route`. Nothing happens when there is none.
+pub fn NavStack.pop_to<R: std.Clone + std.Eq>(mut n: NavStack<R>, route: R) -> Vec<NavEvent> {
+    for over in 0..n.pages.len() { if n.pages[n.pages.len() - 1 - over].route == route { return n.pop(over) } }
+    []
+}
+
+/// Takes pages off the top, for `go_forward` to bring back.
+priv fn pop_pages<R: std.Clone>(mut n: NavStack<R>, count: u64) {
+    for _ in 0..count {
+        if n.pages.len() < 2 { return }
+        if n.pages.try_pop() is .Some(page) { n.ahead.push(page) }
+    }
+}
+
+/// Puts a page of `route` in the place of the top one.
+pub fn NavStack.replace<R: std.Clone>(mut n: NavStack<R>, move route: R) -> Vec<NavEvent> {
+    let before = n.pages.clone()
+    let page = new_page(mut n, route)
+    n.pages.truncate(n.pages.len() - std.num.min(n.pages.len(), 1))
+    n.pages.push(page)
+    pass(mut n, before, false)
+}
+
+/// Takes these routes in place of all others, the lowest first. A route that was there keeps its
+/// page. One that a person has gone back from is there no more, and comes back as a new page: an
+/// app that wants to keep it turns `pop_on_back` off. Said again the same routes change nothing.
+pub fn NavStack.set_routes<R: std.Clone + std.Eq>(mut n: NavStack<R>, routes: Vec<R>) -> Vec<NavEvent> {
+    let before = n.pages.clone()
+    // Those at the bottom mostly stay, and are found without a search.
+    let same: u64 = 0
+    while same < std.num.min(before.len(), routes.len()) && before[same].route == routes[same] { same += 1 }
+    if same == before.len() && same == routes.len() { return [] }
+    n.pages.truncate(same)
+    let taken: Vec<bool> = [i < same for i in 0..before.len()]
+    for at in same..routes.len() {
+        let page: Option<Page<R>> = .None
+        for i in same..before.len() {
+            if !taken[i] && before[i].route == routes[at] {
+                taken[i] = true
+                page = .Some(before[i].clone())
+                break
+            }
+        }
+        if page is .Some(kept) { n.pages.push(kept) } else { n.pages.push(new_page(mut n, routes[at].clone())) }
+    }
+    n.ahead.clear()
+    pass(mut n, before, false)
+}
+
+/// Takes the topmost page of `route` away, wherever it is.
+pub fn NavStack.remove<R: std.Clone + std.Eq>(mut n: NavStack<R>, route: R) -> Vec<NavEvent> {
+    let before = n.pages.clone()
+    for over in 0..before.len() {
+        let i = before.len() - 1 - over
+        if before[i].route != route { continue }
+        n.pages.try_remove(i)
+        break
+    }
+    pass(mut n, before, false)
+}
+
+/// Whether there is a page to go forward to.
+pub fn NavStack.can_go_forward<R>(n: NavStack<R>) -> bool { !n.ahead.is_empty() }
+
+/// Brings back the page that was popped last, with its key, as a browser's Forward does. Pushing
+/// or setting routes ends the way forward; replacing and removing pages do not. nsh has no such
+/// history: its apps push the route again.
+pub fn NavStack.go_forward<R: std.Clone>(mut n: NavStack<R>) -> Vec<NavEvent> {
+    let before = n.pages.clone()
+    if n.ahead.try_pop() is .Some(page) { n.pages.push(page) }
+    pass(mut n, before, false)
+}
+
+// A person goes back.
+
+/// Whether going back is for this stack: it has a page to pop, or one that wants to hear of it.
+/// Otherwise it goes on to a stack around this one, or to the system.
+pub fn NavStack.takes_back<R>(n: NavStack<R>) -> bool {
+    let count = n.pages.len()
+    count > 1 || (count == 1 && !n.pages[0].options.pop_on_back)
+}
+
+/// A person goes back: with the button of a header, a key, or the system's. The top page hears
+/// it, and goes unless its `pop_on_back` is off.
+pub fn NavStack.back<R: std.Clone>(mut n: NavStack<R>) -> Reply<NavEvent> {
+    if !n.takes_back() { return Reply {} }
+    let before = n.pages.clone()
+    let events = finish(mut n, before)
+    let top = before[before.len() - 1].clone()
+    events.push(.BackPress(top.key))
+    if top.options.pop_on_back {
+        pop_pages(mut n, 1)
+        events.append_move(pass(mut n, before, true))
+    }
+    Reply { events, used: true }
+}
+
+/// The keys that go back on a desktop, Escape and Alt with Left, and Alt with Right to go
+/// forward. An Escape that a focused field or an open menu wants is theirs first. For a Back key
+/// and a mouse's back button the UI layer calls `back` itself.
+pub fn NavStack.key<R: std.Clone>(mut n: NavStack<R>, press: Press) -> Reply<NavEvent> {
+    if press.shift || press.command || press.other { return Reply {} }
+    if (press.key == .Escape && !press.alt) || (press.key == .Left && press.alt) {
+        if !press.repeat { return n.back() }
+        return Reply { used: n.takes_back() }
+    }
+    if press.key == .Right && press.alt && n.can_go_forward() { return Reply { events: n.go_forward(), used: true } }
+    Reply {}
+}
+
+/// A finger starts to pull the top page away from the edge. Nothing happens, and the finger is
+/// free for something else, when the page cannot be left that way.
+pub fn NavStack.swipe_start<R: std.Clone>(mut n: NavStack<R>) -> Reply<NavEvent> {
+    if n.pages.len() < 2 || n.pulled.is_some() { return Reply {} }
+    let options = n.pages[n.pages.len() - 1].options
+    if !options.pop_on_back || !options.pop_on_swipe { return Reply {} }
+    let pages = n.pages.clone()
+    let events = finish(mut n, pages)
+    n.pulled = .Some(0.0)
+    events.push(.TransitionStart { page: pages[pages.len() - 1].key, closing: true })
+    Reply { events, used: true }
+}
+
+/// The finger pulled the page this part of its width away, from 0 to 1.
+pub fn NavStack.swipe_to<R>(mut n: NavStack<R>, pulled: f64) { if n.pulled.is_some() && pulled.is_finite() { n.pulled = .Some(std.f64.clamp(pulled, 0.0, 1.0)) } }
+
+/// The finger let go, moving at `speed` widths per second. The page goes when it was pulled more
+/// than half away or thrown that way, and otherwise back to its place.
+pub fn NavStack.swipe_end<R: std.Clone>(mut n: NavStack<R>, speed: f64) -> Vec<NavEvent> {
+    let .Some(from) = std.mem.take(mut n.pulled) else { return [] }
+    let events: Vec<NavEvent> = []
+    if n.pages.len() < 2 { return events }
+    let thrown = if speed.is_finite() { speed } else { 0.0 }
+    let goes = thrown > SWIPE_SPEED || (from > 0.5 && thrown > -SWIPE_SPEED)
+    let top = n.pages[n.pages.len() - 1].clone()
+    let below = n.pages[n.pages.len() - 2].clone()
+    let passage = top.options.animation.passage(n.reduced_motion) ?? Passage { ms: SLIDE_MS, fades: n.reduced_motion }
+    if goes {
+        pop_pages(mut n, 1)
+        events.push(.Change)
+    }
+    let way = if goes { 1.0 - from } else { from }
+    n.moves.push(passage.ms * way, NavMove { top, below, closing: true, fades: passage.fades, from, cancels: !goes, dismissed: goes })
+    events
+}
+
+// Pages on their way.
+
+/// Starts the way from the pages `before` to the ones now, and reports it: nothing when they are
+/// the same. A new page on top comes in as its options say, one that is gone from there leaves as
+/// its own do.
+priv fn pass<R: std.Clone>(mut n: NavStack<R>, before: Vec<Page<R>>, dismissed: bool) -> Vec<NavEvent> {
+    let same = before.len() == n.pages.len()
+    if same { for i in 0..before.len() { if before[i].key != n.pages[i].key { same = false } } }
+    if same { return [] }
+    let events = finish(mut n, before)
+    events.push(.Change)
+    if before.is_empty() || n.pages.is_empty() { return events }
+    let old = before[before.len() - 1].clone()
+    let new = n.pages[n.pages.len() - 1].clone()
+    if old.key == new.key { return events }
+    let closing = before.any { page => page.key == new.key }
+    let top = if closing { old.clone() } else { new.clone() }
+    let below = if closing { new } else { old }
+    let page = top.key
+    events.push(.TransitionStart { page, closing })
+    if top.options.animation.passage(n.reduced_motion) is .Some(passage) {
+        n.moves.push(passage.ms, NavMove { top, below, closing, fades: passage.fades, dismissed })
+        return events
+    }
+    events.push(.TransitionEnd { page, closing })
+    if dismissed { events.push(.Dismiss(page)) }
+    events
+}
+
+/// Ends what is on its way among `pages` at once: a stack does one thing at a time.
+priv fn finish<R: std.Clone>(mut n: NavStack<R>, pages: Vec<Page<R>>) -> Vec<NavEvent> {
+    let events: Vec<NavEvent> = []
+    if std.mem.take(mut n.pulled).is_some() && !pages.is_empty() { events.push(.GestureCancel(pages[pages.len() - 1].key)) }
+    for m in n.moves.take({ _ => true }) { ended(m, mut events) }
+    events
+}
+
+priv fn ended<R>(m: NavMove<R>, mut events: Vec<NavEvent>) {
+    let page = m.top.key
+    if m.cancels {
+        events.push(.GestureCancel(page))
+        return
+    }
+    events.push(.TransitionEnd { page, closing: m.closing })
+    if m.dismissed { events.push(.Dismiss(page)) }
+}
+
+/// A frame at `now`, in milliseconds: starts what is new and ends what is over.
+pub fn NavStack.tick<R: std.Clone>(mut n: NavStack<R>, now: f64) -> Vec<NavEvent> {
+    let events: Vec<NavEvent> = []
+    for tick in n.moves.tick(now) { if tick is .Ended(m) { ended(m, mut events) } }
+    events
+}
+
+/// When `tick` is due where no frames are drawn. None while nothing is on its way.
+pub fn NavStack.next_tick<R>(n: NavStack<R>, now: f64) -> Option<f64> { n.moves.deadline(now) }
+
+/// Whether a page is on its way or held by a finger: the UI layer draws frames until it is not,
+/// and passes no presses to the pages.
+pub fn NavStack.is_moving<R>(n: NavStack<R>) -> bool { !n.moves.is_empty() || n.pulled.is_some() }
+
+/// The pages whose state is kept: those of the stack, the covered ones too, and one that is not
+/// in it any more but still on its way out. The lowest first.
+pub fn NavStack.mounted<R: std.Clone>(n: NavStack<R>) -> Vec<Page<R>> {
+    let pages = n.pages.clone()
+    if n.moves.is_empty() { return pages }
+    let m = n.moves.motion(0)
+    if m.closing {
+        if !(pages.any { page => page.key == m.top.key }) { pages.push(m.top) }
+    } else if !(pages.any { page => page.key == m.below.key }) {
+        // A replaced page, under the one that covers it.
+        let top = pages.try_pop()
+        pages.push(m.below)
+        if top is .Some(page) { pages.push(page) }
+    }
+    pages
+}
+
+/// The pages to draw at `now` in a stack of this width, the lowest first: the top one, and with
+/// one on its way also the one under it.
+pub fn NavStack.layers<R: std.Clone>(n: NavStack<R>, width: f64, now: f64) -> Vec<PageLayer> {
+    let count = n.pages.len()
+    if n.pulled is .Some(pulled) && count > 1 {
+        let options = n.pages[count - 1].options
+        let fades = if options.animation.passage(n.reduced_motion) is .Some(passage) { passage.fades } else { n.reduced_motion }
+        return leaving(n.pages[count - 1].key, n.pages[count - 2].key, fades, width, pulled)
+    }
+    if n.moves.is_empty() { return if count == 0 { [] } else { [PageLayer { page: n.pages[count - 1].key }] } }
+    let m = n.moves.motion(0)
+    let e = n.moves.progress(0, now)
+    if m.closing {
+        let gone = if m.cancels { m.from * (1.0 - e) } else { m.from + (1.0 - m.from) * e }
+        return leaving(m.top.key, m.below.key, m.fades, width, gone)
+    }
+    if m.fades { return [PageLayer { page: m.below.key }, PageLayer { page: m.top.key, opacity: e }] }
+    let (x, below_x) = push_offsets(width, e)
+    [PageLayer { page: m.below.key, x: below_x, dim: dim(e) }, PageLayer { page: m.top.key, x }]
+}
+
+/// The layers of a page that is this far gone, and of the one under it.
+priv fn leaving(top: u64, below: u64, fades: bool, width: f64, gone: f64) -> Vec<PageLayer> {
+    if fades { return [PageLayer { page: below }, PageLayer { page: top, opacity: 1.0 - gone }] }
+    let (x, below_x) = pop_offsets(width, gone)
+    [PageLayer { page: below, x: below_x, dim: dim(1.0 - gone) }, PageLayer { page: top, x }]
+}

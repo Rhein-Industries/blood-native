@@ -1,0 +1,244 @@
+/// Steps thrown at an app that changes everything it shows: whatever it does to the views meanwhile,
+/// the driver and the core have to agree on what is touched, and nothing may crash.
+namespace testing
+
+@derive(Copy) struct Storm {
+    seed: u64
+    /// What a view asks for depends on its key alone, so it never stops asking while it is there.
+    steady: bool = true
+    turns: u64 = 0
+}
+
+@derive(Copy) enum Gust { Turn(u64), Tick, Stay }
+
+@overflow(wrap) fn roll(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+const NAMES: [str; 7] = ["a", "b", "c", "d", "e", "f", "g"]
+const SIZES: [f64; 6] = [0.0, 3.0, 20.0, 60.0, 200.0, 2000.0]
+const TEXTS: [str; 9] = ["", "x", "Hello world", "שלום עולם", "👩‍👩‍👧‍👦🇦🇹", "e\u{301}\u{301}", "a\nb\r\nc", "\t\u{0}", "٣ مرحبا abc"]
+const PRESSED: [str; 16] = [
+    "Tab", "Tab", "shift+Tab", "Enter", "space", "Escape", "ContextMenu", "a", "Backspace", "ctrl+a", "ctrl+x", "ctrl+v", "ArrowLeft", "End", "ArrowDown", "shift+Home",
+]
+
+fn storm_on(mut s: Storm, move msg: Gust, mut cx: native.Cx<Gust>) {
+    match msg {
+        .Turn(n) => {
+            s.turns += 1
+            s.seed = n
+            match n % 9 {
+                0 => cx.focus(["page", NAMES[n / 9 % 7]])
+                1 => cx.reveal(["page", NAMES[n / 9 % 7], NAMES[n / 63 % 7]])
+                2 => cx.scroll_to(["page", NAMES[n / 9 % 7]], (n % 300).to_f64(), n % 2 == 0)
+                3 => cx.commands.push(.Select { id: native.id(["page", NAMES[n / 9 % 7]]), from: n % 50, to: n % 7 })
+                4 => cx.after((n % 200).to_f64(), .Turn(n / 9))
+                5 => cx.commands.push(.Blur)
+                _ => {}
+            }
+        }
+        // Something changes on its own now and then, too.
+        .Tick => {
+            let seed = s.seed
+            s.turns += 1
+            s.seed = roll(mut seed)
+            cx.after(300.0, .Tick)
+        }
+        .Stay => {}
+    }
+}
+
+fn storm_draw(s: Storm, mut v: native.View<Gust>) {
+    let seed = s.seed
+    v.view("page", style.new().fill()) { mut v =>
+        // The first key sets the clock going.
+        if v.key_here() is .Some(_) && s.turns == 0 { v.send(.Tick) }
+        if s.turns > 0 { debris(mut v, mut seed, s.steady, 0) }
+    }
+}
+
+fn debris(mut v: native.View<Gust>, mut seed: u64, steady: bool, depth: u64) {
+    for _ in 0..(if depth == 0 { 3 + roll(mut seed) % 5 } else { roll(mut seed) % 4 }) { piece(mut v, mut seed, steady, depth) }
+}
+
+fn piece(mut v: native.View<Gust>, mut seed: u64, steady: bool, depth: u64) {
+    let name = NAMES[roll(mut seed) % 7]
+    let bits = if steady { let own = name.byte(0).to_u64(); roll(mut own) } else { roll(mut seed) }
+    let wants = (bits & 0x1fff).to_u32()
+    // Few are off, or not much would happen.
+    if bits % 5 != 0 { wants &= ~native.DISABLED }
+    let s = sized(SIZES[roll(mut seed) % 6], SIZES[roll(mut seed) % 6])
+    let look = roll(mut seed)
+    if look % 11 == 0 { s.look.hidden = true }
+    if look % 13 == 0 { s.look.inert = true }
+    if look % 5 == 0 { s.look.clip = true }
+    if look % 7 == 0 { s.look.z = 1 }
+    if look % 17 == 0 { s = s.transform(style.Transform { rotate: 30.0, scale_x: 0.0 }) }
+    if look % 19 == 0 { s = s.absolute().top(-20.0).left(30.0) }
+    // The core knows a view by its place and its kind, so a steady one keeps both.
+    let kind = if depth > 4 { 0 } else if steady { (bits >> 16) % 12 } else { roll(mut seed) % 12 }
+    match kind {
+        0 => v.text(name, TEXTS[look % 9], move s)
+        1 => { let text = TEXTS[look % 9].clone(); v.field(name, native.Field { text: move text, multiline: look % 2 == 0, max_len: (look % 4).to_u32() * 5, read_only: look % 6 == 0 }, move s) { move _t => .Turn(look) } }
+        2 => v.checkbox(name, "Check", look % 2 == 0) { _on => .Turn(look) }
+        3 => v.slider(name, 0.3, 0.0, 1.0) { _x => .Stay }
+        4 | 5 => v.scroll(name, move s, x: look % 2 == 0, y: true) { mut v => debris(mut v, mut seed, steady, depth + 1) }
+        6 => {
+            let kinds: Vec<u32> = [0, native.MODAL, native.TAKES_FOCUS, native.PASSIVE, native.PRESS_THROUGH, native.PASSIVE | native.NO_POINTER]
+            let flags = kinds[if steady { (bits >> 20) % 6 } else { look % 6 }]
+            let id = v.open_overlay(name, native.Anchor { to: v.here(), side: .Bottom }, move s, flags)
+            if v.take(id) is .Some(_) { v.send(.Turn(roll(mut seed))) }
+            debris(mut v, mut seed, steady, depth + 1)
+            v.close_overlay()
+        }
+        _ => {
+            let id = v.open(name, move s, wants)
+            if v.take(id) is .Some(input) {
+                // Views that change whenever the pointer moves would not let it rest.
+                let quiet = input is .Hover(_) | .Pointer(_) | .Active(_) | .Scroll(_)
+                v.send(if quiet && look % 8 != 0 { .Stay } else { .Turn(roll(mut seed)) })
+            }
+            debris(mut v, mut seed, steady, depth + 1)
+            v.close()
+        }
+    }
+}
+
+fn some_step(d: Driver<Storm, Gust>, mut seed: u64) -> Step {
+    let nodes = d.app.scene.nodes
+    let on = "view:${nodes[roll(mut seed) % nodes.len()].id}"
+    let far = (roll(mut seed) % 400).to_f64() - 200.0
+    let text = TEXTS[roll(mut seed) % 9].clone()
+    match roll(mut seed) % 30 {
+        0 | 1 => .Press { on: move on, clicks: (1 + roll(mut seed) % 2).to_u32() }
+        2 => .Press { on: move on, button: 2 }
+        3 => .PressOutside
+        4 | 5 => .Hover(move on)
+        6 => .Move { dx: far, dy: -far }
+        7 => .Leave
+        8 => .Hold { on: move on }
+        9 | 10 => .Release
+        11 => .Drag { on: move on, dx: far, dy: 5.0 }
+        12 => .Wheel { on: move on, dy: far / 10.0, lines: true }
+        13 => .Scroll { on: move on, dx: far, dy: far }
+        14 => .Reveal(move on)
+        15 => .DragOver(move on)
+        16 => .DragAway
+        17 => .DropText { on: move on, text: move text }
+        18 => .Focus(move on)
+        19 | 20 => .Key { name: PRESSED[roll(mut seed) % 16].clone(), times: 1 + roll(mut seed) % 3 }
+        21 => .Type { into: move on, text: move text }
+        22 => .Paste { into: move on, text: move text }
+        23 => .CloseMenu
+        24 => .Wait(far + 200.0)
+        25 | 26 | 27 | 28 => .Wait(300.0)
+        _ => {
+            let n = roll(mut seed)
+            .Env(native.Env { width: 100.0 + (n % 500).to_f64(), height: 100.0 + (n % 300).to_f64(), scale: 1.0 + (n % 3).to_f64() / 2.0, touch: n % 5 == 0, rtl: n % 3 == 0, active: n % 4 != 0 })
+        }
+    }
+}
+
+/// What the platform and the app do not agree on, or nothing.
+fn quarrel(d: Driver<Storm, Gust>) -> str {
+    let p = d.platform
+    let scene = d.app.scene
+    if p.focused != 0 {
+        let .Some(i) = scene.find(p.focused) else { return "what has the focus is gone" }
+        if !can_focus(p.screen, scene, i) { return "what has the focus cannot have it" }
+    }
+    for id in p.hovered { if scene.find(id).is_none() { return "what is hovered is gone" } }
+    for i in 0..scene.nodes.len() {
+        let n = scene.nodes[i]
+        let s = scene.mem.state(n.id)
+        if n.wants & native.WANTS_HOVER != 0 && p.hovered.contains(n.id) != s.hovered && (d.state().steady || !s.hovered) { return "hovered: ${line_of(p, scene, i)}" }
+        // A view that asks only once it has the focus is told by no host.
+        if n.wants & native.WANTS_FOCUS != 0 && (n.id == p.focused) != s.focused && d.state().steady { return "focused: ${line_of(p, scene, i)}" }
+        if s.pressed && p.held.is_none() && p.spaced == 0 && d.state().steady { return "held: ${line_of(p, scene, i)}" }
+        if n.content is .Field(f) && p.fields.get_view(n.id) is .Some(h) && h.text != f.text { return "a field holds ${quoted(h.text)}, not ${quoted(f.text)}" }
+        if p.offsets.lookup(n.id) is .Some(at) {
+            let room = scroll_room(n)
+            if at.x < 0.0 || at.y < 0.0 || at.x > room.x || at.y > room.y { return "scrolled too far: ${line_of(p, scene, i)}" }
+            if n.wants & native.WANTS_SCROLL != 0 && scene.mem.scroll(n.id) != at { return "scrolled: ${line_of(p, scene, i)}" }
+        }
+    }
+    for id in p.offsets.keys() { if scene.find(id).is_none() { return "a view that is gone is scrolled" } }
+    for id in p.fields.keys() { if scene.find(id).is_none() { return "a field that is gone holds a text" } }
+    if p.pending.len() > 0 && !p.quit { return "${p.pending.len()} events are left" }
+    ""
+}
+
+/// Runs `count` steps and returns how many of them were taken.
+fn weather(start: u64, steady: bool, count: u64) -> u64 needs { std.r#test.Asserts } {
+    let seed = start
+    let d = open(Storm { seed: start, steady }, storm_draw, storm_on, width: 400.0, height: 300.0)
+    let taken: u64 = 0
+    d.key("x")
+    for k in 0..count {
+        let step = some_step(d, mut seed)
+        let name = step.name()
+        let busy = false
+        try { d.attempt(move step)?; taken += 1 } catch { f => busy = f.reason == .Restless }
+        for i in d.platform.log.steps[d.platform.log.steps.len() - 1].items { if i.text.starts_with("what is under the pointer") { busy = true } }
+        if busy { continue }
+        let wrong = quarrel(d)
+        if !wrong.is_empty() { std.r#test.fail_msg("storm $start, step $k $name: $wrong") }
+        if k % 50 == 0 { assert d.tree().split("\n").len() >= d.app.scene.nodes.len() }
+    }
+    assert d.state().turns >= count / 10
+    taken
+}
+
+test "steps while everything changes" {
+    let taken: u64 = 0
+    for start in 1..21u64 { taken += weather(start * 7919, true, 150) }
+    assert taken > 800
+}
+
+test "steps while views change what they ask for" {
+    let taken: u64 = 0
+    for start in 1..21u64 { taken += weather(start * 104729, false, 150) }
+    assert taken > 800
+}
+
+/// A view that turns into one of another kind under the same key, for which a platform makes a new one.
+struct Swap { scrolls: bool = false, brittle: bool = false, log: Vec<str> = [] }
+enum Swapped { Flip, Heard(str) }
+
+fn swap_draw(s: Swap, mut v: native.View<Swapped>) {
+    v.view("page", style.new().fill()) { mut v =>
+        if s.scrolls { v.scroll("x", sized(100.0, 100.0)) { _v => {} } }
+        else {
+            let id = v.open("x", sized(100.0, 100.0), native.WANTS_HOVER | native.WANTS_FOCUS | native.FOCUSABLE | native.WANTS_PRESS | native.WANTS_ACTIVE)
+            if v.take(id) is .Some(i) { v.send(.Heard(heard(i))) }
+            v.close()
+        }
+        if v.key_here() is .Some(_) { v.send(.Flip) }
+    }
+}
+
+fn swap_on(mut s: Swap, move msg: Swapped, mut _cx: native.Cx<Swapped>) {
+    match move msg {
+        .Flip => s.scrolls = !s.scrolls
+        .Heard(t) => { if s.brittle && t == "down" { s.scrolls = true }; s.log.push(move t) }
+    }
+}
+
+test "a view made anew starts from nothing" {
+    let d = open(Swap {}, swap_draw, swap_on)
+    d.press("id:x")
+    d.expect_focused("id:x")
+    d.key("k")
+    assert d.focused().is_none()
+    d.key("k")
+    // The pointer never moved, but this is another view.
+    assert d.focused().is_none() && d.state().log == ["enter", "focus", "down", "up", "press", "enter"]
+}
+
+test "a view that goes away while it is held is not pressed" {
+    let d = open(Swap { brittle: true }, swap_draw, swap_on)
+    d.press("id:x")
+    assert d.state().log == ["enter", "focus", "down"] && d.focused().is_none()
+    d.expect_shows("id:x")
+}

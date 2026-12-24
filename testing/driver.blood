@@ -1,0 +1,189 @@
+// Ported from nsh crates/nsh-testing/src/driver.rs and headless/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The app under test and the window that is not there.
+namespace testing
+
+/// The app's functions travel in the session next to its state, so nothing has to be handed over
+/// again at each step.
+@derive(Copy) priv struct Program<S, Msg> {
+    state: S
+    draw: fn(S, mut native.View<Msg>) -> ()
+    on: fn(mut S, move Msg, mut native.Cx<Msg>) -> ()
+}
+
+/// An app that runs without a window: `testing.open` starts it, steps such as `press` use it as a
+/// person would, and questions such as `text` say what is on screen.
+pub struct Driver<S, Msg> {
+    priv app: native.Session<Program<S, Msg>, Msg>
+    priv platform: Platform
+    priv settle: f64
+    priv print: Option<fn(str) -> ()>
+}
+
+/// The window an app opens in, and how the driver treats time.
+pub struct Options {
+    /// What the window is called until the app says otherwise.
+    pub title: str = ""
+    pub width: f64 = 800.0
+    pub height: f64 = 600.0
+    pub scale: f64 = 1.0
+    pub dark: bool = false
+    pub reduced_motion: bool = false
+    pub high_contrast: bool = false
+    pub rtl: bool = false
+    /// The system the app is told it runs on. What an app makes of it is the app's business: here only
+    /// `apple` and `touch` change what the steps do.
+    pub os: native.Os = .Linux
+    /// `mod` in keys, copying and pasting then take Command instead of Ctrl, and moving by words Alt.
+    pub apple: bool = false
+    /// Steps use a finger instead of a mouse: nothing hovers, only a press on a field moves the focus, and
+    /// `long_press` opens menus.
+    pub touch: bool = false
+    pub insets: native.Insets = native.Insets {}
+    /// The user's language.
+    pub locale: str = "en"
+    /// After each step frames run while the app asks for them, at most for this long, in milliseconds
+    /// of the app's time. `0` leaves every frame to `wait` and `frame`.
+    pub settle: f64 = 2000.0
+    /// Gets the whole message when a step or a check fails. The test runner of Blood 0.0.20 shows the
+    /// first 200 bytes of it, which is the reason but not all of the tree. In the package of the test:
+    /// `fn say(text: str) { let _ = dbg(text.clone()) }`, and `print: .Some(say)` here.
+    pub print: Option<fn(str) -> ()> = .None
+}
+
+/// Starts an app the way `desktop.run` does: `draw` declares the view for the state, `on` changes the
+/// state for each message.
+pub fn open<S, Msg: Storable>(
+    move state: S, draw: fn(S, mut native.View<Msg>) -> (), on: fn(mut S, move Msg, mut native.Cx<Msg>) -> (),
+    options: Options = Options {},
+) -> Driver<S, Msg> needs { std.r#test.Asserts } {
+    let env = native.Env {
+        width: options.width, height: options.height, scale: options.scale, dark: options.dark, reduced_motion: options.reduced_motion,
+        high_contrast: options.high_contrast, rtl: options.rtl, active: true, os: options.os, apple: options.apple, touch: options.touch,
+        insets: options.insets,
+    }
+    let app = native.Session.new<Program<S, Msg>, Msg>(Program<S, Msg> { state: move state, draw, on }, env)
+    let platform = new_platform(app.scene, env)
+    platform.title = options.title.clone()
+    let d = Driver<S, Msg> { app: move app, platform: move platform, settle: options.settle, print: options.print }
+    d.platform.locale = options.locale.clone()
+    d.platform.pending.push_back(.Locale(options.locale.clone()))
+    d.platform.pending.push_back(.Env(env))
+    begin(mut d.platform.log, "open")
+    settle(mut d) catch { f => end_test(d.print, "open: ${f.report()}") }
+    move d
+}
+
+/// The app's state, to look at.
+pub fn Driver.state<S, Msg>(d: Driver<S, Msg>) -> view S { d.app.state.state }
+
+/// The app's time in milliseconds since it was opened.
+pub fn Driver.now<S, Msg>(d: Driver<S, Msg>) -> f64 { d.platform.now }
+
+// ---- the event loop ----
+
+/// How many events may follow each other at one moment before the app counts as answering itself.
+priv const RESTLESS: u64 = 5000
+
+/// How often the nodes under a resting pointer are looked up again at one moment.
+priv const REPICKS: u64 = 20
+
+/// Lets the app work off everything the platform has to tell it now.
+priv fn pump<S, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
+    let rounds: u64 = 0
+    let picks: u64 = 0
+    while !d.platform.quit {
+        if d.platform.pending.len() == 0 {
+            // A view that jumps away from the pointer and back again would go on for ever.
+            if picks == REPICKS { note(mut d.platform.log, "what is under the pointer keeps changing"); break }
+            if !rehover(mut d.platform, d.app.scene) { break }
+            picks += 1
+        }
+        rounds += 1
+        if rounds > RESTLESS { fail failed(.Restless, "the app keeps causing itself events: more than $RESTLESS at one moment") }
+        // One at a time, as what one changes may take the next away.
+        let .Some(signal) = d.platform.pending.pop_front() else { break }
+        hand_over(mut d, move signal)
+    }
+}
+
+/// One turn of the loop `desktop.run` runs.
+priv fn hand_over<S, Msg: Storable>(mut d: Driver<S, Msg>, move signal: native.Signal) {
+    match signal {
+        .Input(e) => note(mut d.platform.log, event_line(d.platform.screen, d.app.scene, e))
+        .Env(e) => note(mut d.platform.log, "window of ${shown_number(e.width)} by ${shown_number(e.height)}${if e.dark { ", dark" } else { "" }}")
+        .Locale(tag) => note(mut d.platform.log, "the language is $tag")
+        .Frame => note(mut d.platform.log, "frame")
+        .Close => note(mut d.platform.log, "the window is asked to close")
+        .Idle => {}
+    }
+    let now = d.platform.now
+    let told = match move signal { .Env(e) => native.Signal.Env(native.Env { now, ..e }), other => move other }
+    let u = provide { native.Gauge.Estimate } {
+        d.app.handle(move told, now, { p, v => { let draw = p.draw; draw(p.state, mut v) } }, { p, move msg, cx => { let on = p.on; on(mut p.state, move msg, mut cx) } })
+    }
+    take_update(mut d, move u)
+    if d.platform.quit { return }
+    let more = provide { native.Gauge.Estimate } {
+        d.app.catch_up(now, { p, v => { let draw = p.draw; draw(p.state, mut v) } }, { p, move msg, cx => { let on = p.on; on(mut p.state, move msg, mut cx) } })
+    }
+    take_update(mut d, move more)
+    if d.app.needs_frame() && d.platform.frame_at.is_none() { d.platform.frame_at = .Some(now + FRAME) }
+}
+
+priv fn take_update<S, Msg>(mut d: Driver<S, Msg>, move u: native.Update) {
+    let native.Update { ops, commands, quit, .. } = move u
+    if quit { note(mut d.platform.log, "quit"); d.platform.quit = true; return }
+    if ops.len() > 0 { refresh(mut d.platform, d.app.scene, ops) }
+    carry_out(mut d.platform, d.app.scene, move commands)
+}
+
+// ---- time ----
+
+/// When something is due next: a frame, a step of a smooth scroll, or a timer of the app.
+priv fn next_due<S, Msg>(d: Driver<S, Msg>) -> Option<f64> {
+    let next = d.platform.frame_at
+    if d.platform.glides.len() > 0 {
+        let t = d.platform.now + FRAME
+        next = match next { .Some(n) => .Some(std.f64.min(n, t)), .None => .Some(t) }
+    }
+    let wait = d.app.patience(d.platform.now)
+    if wait >= 0.0 {
+        let t = d.platform.now + wait
+        next = match next { .Some(n) => .Some(std.f64.min(n, t)), .None => .Some(t) }
+    }
+    next
+}
+
+/// Moves on to the time `t`, for which something is due, and does it.
+priv fn step_to<S, Msg: Storable>(mut d: Driver<S, Msg>, t: f64) fails { Failure } {
+    d.platform.now = t
+    glide(mut d.platform, d.app.scene)
+    if d.platform.frame_at is .Some(f) && f <= t { d.platform.frame_at = .None; d.platform.pending.push_back(.Frame) }
+    else { d.platform.pending.push_back(.Idle) }
+    pump(mut d)?
+}
+
+/// Runs what is due until the time `end`, in order.
+priv fn run_until<S, Msg: Storable>(mut d: Driver<S, Msg>, end: f64) fails { Failure } {
+    pump(mut d)?
+    let still: u64 = 0
+    while !d.platform.quit {
+        let .Some(t) = next_due(d) else { break }
+        if t > end { break }
+        still = if t > d.platform.now { 0 } else { still + 1 }
+        if still > RESTLESS { fail failed(.Restless, "the app keeps asking to be called again at once: $RESTLESS times without time passing") }
+        step_to(mut d, t)?
+    }
+    d.platform.now = std.f64.max(d.platform.now, end)
+}
+
+/// Ends a step: works off what it caused, then runs frames while something moves.
+priv fn settle<S, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
+    pump(mut d)?
+    let end = d.platform.now + d.settle
+    while !d.platform.quit && (d.platform.frame_at.is_some() || d.platform.glides.len() > 0) {
+        let .Some(t) = next_due(d) else { break }
+        if t > end { break }
+        step_to(mut d, t)?
+    }
+}

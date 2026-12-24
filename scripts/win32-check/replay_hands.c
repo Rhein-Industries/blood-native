@@ -273,6 +273,26 @@ static void swipes(void) {
     remove_all();
 }
 
+/* Controls that show as pictures, as what is faded does: their windows get no finger. */
+static void controls(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 300, 300); op(BN_OP_LOOK, 1); put32(64); putf(0.5);
+    create(2, 1, 0, BN_KIND_CONTROL, 0); frame(2, 20, 20, 100, 30); control(2, BN_BUTTON, 0, "Go");
+    create(3, 1, 2, BN_KIND_CONTROL, 0); frame(3, 20, 60, 100, 30); control(3, BN_CHECKBOX, 0, "Tick");
+    create(4, 1, 3, BN_KIND_CONTROL, 0); frame(4, 20, 100, 116, 30); control(4, BN_SLIDER, 0, "Level");
+    create(5, 1, 4, BN_KIND_CONTROL, 0); frame(5, 20, 140, 60, 30); control(5, BN_SWITCH, 0, "On");
+    end();
+    said(0);
+    static const float places[][2] = {{60, 35}, {30, 75}, {30, 155}};
+    for (int i = 0; i < 3; i++) { bn_finger(1, 0, places[i][0], places[i][1], NULL); bn_finger(1, 2, places[i][0], places[i][1], NULL); }
+    same("a tap presses a button and turns what is on or off", said(MAIN), "press #2=1; toggle #3=1; toggle #5=1");
+    bn_finger(1, 0, 53, 115, NULL);
+    bn_finger(1, 1, 78, 115, NULL);
+    bn_finger(1, 2, 78, 115, NULL);
+    same("a slider goes along with the finger", said(MAIN), "number #4=0.5");
+    remove_all();
+}
+
 static void pulling(void) {
     begin();
     create(1, 0, 0, BN_KIND_SCROLL, 0); frame(1, 0, 0, 300, 200); wants(1, BN_WANTS_SCROLL_STATE); scroller(1, 0, 1, 300, 900);
@@ -802,6 +822,7 @@ void page_hands(void) {
     more_keys();
     finding();
     swipes();
+    controls();
     pulling();
     zooming();
     sticking();

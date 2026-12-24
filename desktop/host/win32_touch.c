@@ -13,6 +13,7 @@ typedef enum {
     WAITS,   /* it went down, and may still press */
     SCROLLS, /* `pan` */
     ZOOMS,   /* `pan`, together with the finger `other` */
+    SLIDES,  /* `hit`, a slider */
     AS_MOUSE,
     OWNED,   /* it belongs to `raw`, or to whom the core gave it */
     DONE
@@ -84,6 +85,14 @@ static BnView *pressed_at(BnView *hit, float x, float y) {
     return NULL;
 }
 
+static void slides(const Finger *f) {
+    enum { THUMB = 8 };
+    if (!f->hit || !f->hit->control) return;
+    const BnControlBox *c = f->hit->control;
+    float wide = max(bn_view_frame(f->hit).w - 2 * THUMB, 1), at = bn_local(f->hit, f->x, f->y).x - THUMB;
+    bn_control_slide(f->hit, c->lo + (c->hi - c->lo) * (double)min(max(at / wide, 0), 1));
+}
+
 static void zoom_begins(Finger *f);
 
 static void goes_down(Finger *f) {
@@ -97,8 +106,15 @@ static void goes_down(Finger *f) {
         return;
     }
     f->hit = hit;
-    /* A slider goes along with the finger, and so does the thumb of a scroll bar. */
-    if ((hit->control && hit->control->kind == BN_SLIDER) || bn_bar_at(hit, f->x, f->y, &across)) {
+    /* A slider goes along with the finger, and so does the thumb of a scroll bar. Where the window of a slider
+     * shows, it has the finger itself. */
+    if (hit->control && hit->control->kind == BN_SLIDER) {
+        f->state = SLIDES;
+        bn_focus(hit, BN_BY_POINTER);
+        slides(f);
+        return;
+    }
+    if (bn_bar_at(hit, f->x, f->y, &across)) {
         f->state = AS_MOUSE;
         bn_mouse_down(0, f->x, f->y);
         return;
@@ -261,7 +277,7 @@ static void taps(Finger *f) {
     BnPoint p = bn_local(press, f->x, f->y);
     const char *link = bn_link_at(press, p);
     if (press->edit) { bn_edit_mouse(press, 0, p.x, p.y, clicks); bn_edit_mouse(press, 2, p.x, p.y, clicks); }
-    else if (press->control) { bn_control_mouse(press, 0, p.x, p.y); bn_control_mouse(press, 2, p.x, p.y); }
+    else if (press->control) bn_control_press(press);
     else if (link) bn_press_link(press, link);
     else bn_press_at(press, f->x, f->y, clicks, number(f));
 }
@@ -323,6 +339,7 @@ void bn_finger(uint32_t pointer, int phase, float x, float y, const BnHow *how) 
     f->x = x;
     f->y = y;
     if (f->state == AS_MOUSE) { bn_mouse_move(x, y); return; }
+    if (f->state == SLIDES) { slides(f); return; }
     tell(f, BN_POINTER_MOVE);
     if (x == was_x && y == was_y) return;
     if (f->state == WAITS) waits(f, was_x, was_y, now);
@@ -379,7 +396,7 @@ void bn_touch_forget(BnView *v) {
         if (f->raw == v) f->raw = NULL;
         if (f->press == v) { f->press = NULL; f->active = FALSE; }
         if (f->caught == v) f->caught = NULL;
-        if (f->hit == v) f->hit = v->parent == bn_host.stage ? NULL : v->parent;
+        if (f->hit == v) { f->hit = v->parent == bn_host.stage ? NULL : v->parent; if (f->state == SLIDES) f->state = DONE; }
         if (f->pan != v) continue;
         f->pan = NULL;
         f->state = DONE;

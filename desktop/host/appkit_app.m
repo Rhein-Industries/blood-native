@@ -144,11 +144,11 @@ void bn_tell_surroundings(void) {
     tell_customs();
     tell_clock();
 #ifdef GNUSTEP
-    tell_facts(@{@"can": @"hide", @"device": @"desktop"});
+    tell_facts(@{@"can": @"hide stick", @"device": @"desktop"});
 #else
     NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
     tell_facts(@{
-        @"can": @"hide haptics announce tray",
+        @"can": @"hide haptics announce tray stick",
         @"device": @"desktop",
         @"version": [NSString stringWithFormat:@"%ld.%ld.%ld", (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion],
         @"screen_reader": NSWorkspace.sharedWorkspace.isVoiceOverEnabled ? @"1" : @"0",

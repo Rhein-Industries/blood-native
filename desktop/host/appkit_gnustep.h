@@ -148,6 +148,7 @@ void CTLineDraw(CTLineRef l, CGContextRef c);
 
 typedef struct { CGFloat m11, m12, m13, m14, m21, m22, m23, m24, m31, m32, m33, m34, m41, m42, m43, m44; } CATransform3D;
 CATransform3D CATransform3DMakeAffineTransform(CGAffineTransform t);
+#define CGAffineTransformMakeScale(x, y) CGAffineTransformScale(CGAffineTransformIdentity, (x), (y))
 
 @class CALayer;
 @protocol CAAction <NSObject>
@@ -223,6 +224,10 @@ CATransform3D CATransform3DMakeAffineTransform(CGAffineTransform t);
 #define BN_LAYERED_VIEW BnLayeredView
 
 #define NSEventMaskAny NSAnyEventMask
+#define NSEventSubtypeTabletPoint NSTabletPointEventSubtype
+#define NSEventSubtypeTabletProximity NSTabletProximityEventSubtype
+#define NSPointingDeviceTypeEraser NSEraserPointingDevice
+#define NSBitmapImageFileTypePNG NSPNGFileType
 #define NSButtonTypeMomentaryPushIn NSMomentaryPushInButton
 #define NSButtonTypeSwitch NSSwitchButton
 #define NSBezelStyleRounded NSRoundedBezelStyle

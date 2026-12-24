@@ -107,21 +107,28 @@ static BOOL command(char c) {
     return [bn_window performKeyEquivalent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSMakePoint(0, 0) modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:bn_window.windowNumber context:nil characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:8]];
 }
 
+/* The app has a use for the key that waits. */
+static void used_it(void) { begin(); order(BN_OP_PASS_KEY); u8(0); apply(); }
+
 static void edit_commands(void) {
     make(2, 1, 0, 0, 0, 0, 200, 60); wants(2, BN_WANTS_TEXT | BN_WANTS_KEYS | BN_FOCUSABLE);
     make(3, 1, 2, BN_KIND_INPUT, 0, 70, 200, 24); field(3, "abc", PLAIN, 0);
     make(4, 1, 3, BN_KIND_TEXT, 0, 100, 200, 20); text(4, "to select", YES);
     focus_on(2); apply(); run(10);
-    CHECK(command('v')); CHECK(!command('q')); run(1);
+    CHECK(command('v')); run(1);
     CHECK(count == 1); CHECK(event(BN_EV_KEY, 2)->mods == BN_SUPER); CHECK(event(BN_EV_KEY, 2)->text[0] == 'v');
+    used_it();
+    CHECK(!command('q'));
     /* Without a focus they are the page's. */
     begin(); order(BN_OP_BLUR); apply();
     CHECK(command('z')); run(1);
     CHECK(got(BN_EV_KEY, 1));
+    used_it();
     begin(); focus_on(3); apply();
     CHECK(!command('v'));
     click(5, 110, 2);
     CHECK(!command('c')); CHECK(!command('a')); CHECK(command('x'));
+    used_it();
 }
 
 static void pasting(void) {
@@ -569,7 +576,7 @@ static void bent_controls(void) {
 /* AppKit's bar in a view that is twice as large. GNUstep shows none by itself. */
 static void bent_bars(void) {
     make(2, 1, 0, 0, 40, 20, 150, 120); look(2, TRANSFORM); transform(0, 0, 2, 2, 0, 0);
-    make(3, 2, 0, BN_KIND_SCROLL, 0, 0, 150, 120); content(3); u8(0); u8(1); u8(1); close_content(); wants(3, BN_WANTS_SCROLL);
+    make(3, 2, 0, BN_KIND_SCROLL, 0, 0, 150, 120); scrolls(3, 0, 1, (BnScroll){0}); wants(3, BN_WANTS_SCROLL);
     order(BN_OP_EXTENT); u64(3); f32(150); f32(1200);
     apply(); run(20);
     BNView *v = bn_find(3);

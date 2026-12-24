@@ -90,5 +90,19 @@ Now by hand. Start  $out/gallery  and  $out/tasks  and look at:
     VoiceOver, Wi-Fi off, sleep and wake. Pages that show such things follow at once.
 14. Tables in VoiceOver: Ctrl+Option+arrows go from cell to cell and say row, column and header, and
     Ctrl+Option+Command+Space or the rotor "Actions" offers the actions of a row.
+15. Trackpad and mouse on the page "scroll_area": two fingers scroll and glide on, the area can be pulled past its
+    ends and comes back, and a pull at the top of one that refreshes does. A mouse with a wheel scrolls by steps.
+    Headers of the page "list" stick while the list glides, without trembling.
+16. In an app with ScrollAxes.zoom_max above 1: pinching zooms around the fingers, two taps with two fingers go to twice
+    the size and back, and letters are sharp once the fingers are up. View.on_pinch hears of pinching and turning.
+17. The middle button closes a tab. Those at the side go back and forward on the page "nav_stack". A pen in an app that
+    shows Pointer.pressure and tilt: the tilt goes the right way, and the other end of the pen erases.
+18. Fields: Return sends and Shift+Return breaks the line in a field with on_return: .Send. Dictation and
+    Option+E at the start of typing on a page with View.type_into begin in the field. A login field offers a saved password.
+    Copy a picture and a file, and paste them into a field with View.on_paste.
+19. The menu of a text that can be selected, and that of a field: Look Up, Share, Speech, Services and own items, in the
+    system's language.
+20. Drops on a node with View.on_drop: files from the Finder, a picture and a link out of Safari, an attachment out of
+    Mail. Dragging something out that carries a file, onto the Finder.
 LIST
 exit $((failed > 0))

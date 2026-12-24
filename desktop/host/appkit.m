@@ -67,7 +67,8 @@ static atomic_int woken;
 static BOOL replaces(const BnEvent *a, const BnEvent *b) {
     if (a->kind != b->kind || a->id != b->id) return NO;
     if (a->kind == BN_EV_POINTER) return a->code == b->code && (a->code & 0xff) != 0 && (a->code & 0xff) != 2 && (a->code & 0xff) != 3;
-    return a->kind == BN_EV_SCROLL || a->kind == BN_EV_ENV || a->kind == BN_EV_FRAME || a->kind == BN_EV_TEXT || a->kind == BN_EV_NUMBER || a->kind == BN_EV_SELECT;
+    if (a->kind == BN_EV_SCROLLING) return a->code == b->code;
+    return a->kind == BN_EV_OFFER || a->kind == BN_EV_ZOOMED || a->kind == BN_EV_CARET || a->kind == BN_EV_SCROLL || a->kind == BN_EV_ENV || a->kind == BN_EV_FRAME || a->kind == BN_EV_TEXT || a->kind == BN_EV_NUMBER || a->kind == BN_EV_SELECT;
 }
 
 /* What only the user can bring about. AppKit reports some changes of the app the same way. */
@@ -127,7 +128,7 @@ void bn_push(BnEvent ev) {
     q->ev = ev;
     q->ev.text = nil;
     q->text = bytes_of(ev.text);
-    q->time = bn_now();
+    q->time = MAX(bn_now() - ev.ago, 0);
     q->born = born;
     interrupt();
     if (!bn_turning()) [BNTurn ask];
@@ -376,11 +377,7 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
         /* Before the first size, with which the app lays out its first page. */
         bn_tell_surroundings();
         w.contentView = stage;
-#ifdef GNUSTEP
-        [stage registerForDraggedTypes:@[NSFilenamesPboardType, NSPasteboardTypeString]];
-#else
-        [stage registerForDraggedTypes:@[NSPasteboardTypeFileURL, NSPasteboardTypeString]];
-#endif
+        [stage registerForDraggedTypes:bn_drag_types()];
         [w center];
         [w makeFirstResponder:nil];
         bn_push_env();
@@ -398,6 +395,7 @@ void bn_close(void) {
         beat = nil;
         frame_wanted = NO;
         [moving removeAllObjects];
+        bn_keys_end();
         NSWindow *w = bn_window;
         bn_app_end();
         bn_window = nil;
@@ -518,9 +516,11 @@ static void open_url(NSString *s) {
 static void set_box(BNView *v, BnIn *in) {
     BnRect r;
     BnSides s;
+    BnStick k;
     r.x = bn_f32(in); r.y = bn_f32(in); r.w = bn_f32(in); r.h = bn_f32(in);
     s.top = bn_f32(in); s.right = bn_f32(in); s.bottom = bn_f32(in); s.left = bn_f32(in);
-    if (v && !in->bad) bn_view_set_box(v, r, s);
+    k = bn_stick(in);
+    if (v && !in->bad) bn_view_set_box(v, r, s, k);
 }
 
 /* The clipboard belongs to another process, and AppKit throws when that one does not answer. */
@@ -538,6 +538,34 @@ static void paste_into(BNView *v) {
     @try { s = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString]; }
     @catch (NSException *e) { NSLog(@"Nothing was pasted: %@", e.reason); }
     bn_say(v, (BnEvent){.kind = BN_EV_PASTE, .text = (s ?: @"")});
+}
+
+/* Names and labels, each pair as one. */
+static NSArray<NSArray<NSString *> *> *read_actions(BnIn *in) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (int n = bn_u16(in); n > 0 && !in->bad; n--) {
+        BnAction a = bn_action(in);
+        if (!in->bad) [out addObject:@[bn_string(a.name), bn_string(a.label)]];
+    }
+    return out.count ? out : nil;
+}
+
+static void set_carried(BNView *v, BnIn *in) {
+    NSMutableArray *files = [NSMutableArray array];
+    for (int n = bn_u16(in); n > 0 && !in->bad; n--) [files addObject:bn_string(bn_str(in))];
+    NSString *text = bn_string(bn_str(in));
+    if (!v || in->bad) return;
+    v->carried = files.count || text.length ? files : nil;
+    v->carried_text = text;
+}
+
+static void take_keys(BnIn *in) {
+    NSMutableArray *keys = [NSMutableArray array];
+    for (int n = bn_u16(in); n > 0 && !in->bad; n--) {
+        uint32_t mods = bn_u32(in);
+        [keys addObject:@[@(mods), bn_string(bn_str(in))]];
+    }
+    if (!in->bad) bn_take_keys(keys);
 }
 
 static BOOL apply(BnIn *all) {
@@ -570,6 +598,10 @@ static BOOL apply(BnIn *all) {
             if (v && v->holder && !in->bad) { v->extent_w = w; v->extent_h = h; bn_view_change(v, NO); }
             break;
         }
+        case BN_OP_TOUCH: { BnTouch t = bn_touch(in); if (v && !in->bad) bn_view_set_touch(v, t); break; }
+        case BN_OP_TYPING: { BnTyping t = bn_typing(in); if (v && !in->bad) { v->typing = t; bn_dress(v); } break; }
+        case BN_OP_MENU: { NSArray *own = read_actions(in); if (v && !in->bad) v->menu = own; break; }
+        case BN_OP_CARRY: set_carried(v, in); break;
         case BN_OP_FOCUS: bn_apply_focus(v); break;
         case BN_OP_BLUR: [bn_window makeFirstResponder:nil]; break;
         case BN_OP_REVEAL: bn_reveal(v); break;
@@ -584,6 +616,20 @@ static BOOL apply(BnIn *all) {
             NSRect r;
             r.origin.x = bn_f32(in); r.origin.y = bn_f32(in); r.size.width = bn_f32(in); r.size.height = bn_f32(in);
             if (v && !in->bad) bn_type_at(v, r);
+            break;
+        }
+        case BN_OP_FINGER: { uint32_t finger = bn_u32(in); uint64_t id = bn_u64(in); if (!in->bad) bn_take_finger(finger, bn_find(id)); break; }
+        case BN_OP_TAKE_DROP: { BOOL yes = bn_u8(in) != 0; if (!in->bad) bn_take_drop(yes); break; }
+        case BN_OP_INSERT: { uint64_t id = bn_u64(in); NSString *s = bn_string(bn_str(in)); if (!in->bad) bn_insert(bn_find(id), s); break; }
+        case BN_OP_END_COMPOSING: { uint64_t id = bn_u64(in); if (!in->bad) bn_end_composing(bn_find(id)); break; }
+        case BN_OP_TAKE_KEYS: take_keys(in); break;
+        case BN_OP_PASS_KEY: { BOOL on = bn_u8(in) != 0; if (!in->bad) bn_key_passed(on); break; }
+        case BN_OP_TYPE_INTO: { uint64_t id = bn_u64(in); if (!in->bad) bn_type_goes_to(id); break; }
+        case BN_OP_ZOOM_TO: {
+            uint64_t id = bn_u64(in);
+            float zoom = bn_f32(in), x = bn_f32(in), y = bn_f32(in);
+            BOOL smooth = bn_u8(in) != 0;
+            if (!in->bad) bn_zoom_to(bn_find(id), zoom, x, y, smooth);
             break;
         }
         /* What this does not know is from a later version of the core. */

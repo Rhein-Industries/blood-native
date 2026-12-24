@@ -20,7 +20,9 @@ enum {
     BN_OP_END, BN_OP_CREATE, BN_OP_REMOVE, BN_OP_MOVE, BN_OP_FRAME, BN_OP_LOOK, BN_OP_CONTENT,
     BN_OP_WANTS, BN_OP_ACCESS, BN_OP_EXTENT,
     BN_OP_FOCUS = 20, BN_OP_BLUR, BN_OP_REVEAL, BN_OP_SCROLL_TO, BN_OP_SELECT, BN_OP_TITLE,
-    BN_OP_COPY, BN_OP_OPEN_URL, BN_OP_RESIZE, BN_OP_MINIMIZE, BN_OP_MAXIMIZE, BN_OP_FULLSCREEN
+    BN_OP_COPY, BN_OP_OPEN_URL, BN_OP_RESIZE, BN_OP_MINIMIZE, BN_OP_MAXIMIZE, BN_OP_FULLSCREEN,
+    /* u64 node: answer with BN_EV_PASTE. u64 node, rect: where its caret is, for input methods. */
+    BN_OP_PASTE, BN_OP_TYPE_AT
 };
 enum {
     BN_WANTS_PRESS = 1, BN_WANTS_HOVER = 2, BN_WANTS_ACTIVE = 4, BN_WANTS_FOCUS = 8, BN_WANTS_KEYS = 16,
@@ -28,7 +30,8 @@ enum {
     BN_WANTS_SCROLL = 512, BN_FOCUSABLE = 1024, BN_TAB_STOP = 2048, BN_DISABLED = 4096,
     BN_WINDOW_DRAG = 8192,
     /* Overlays: see native/node.blood. */
-    BN_MODAL = 0x4000, BN_TAKES_FOCUS = 0x8000, BN_PASSIVE = 0x10000, BN_PRESS_THROUGH = 0x20000, BN_NO_POINTER = 0x40000
+    BN_MODAL = 0x4000, BN_TAKES_FOCUS = 0x8000, BN_PASSIVE = 0x10000, BN_PRESS_THROUGH = 0x20000, BN_NO_POINTER = 0x40000,
+    BN_WANTS_TEXT = 0x200000
 };
 enum { BN_SHIFT = 1, BN_CTRL = 2, BN_ALT = 4, BN_SUPER = 8 };
 enum {
@@ -293,7 +296,10 @@ enum {
     BN_EV_DRAG_OVER, BN_EV_DROP_FILES, BN_EV_DROP_TEXT, BN_EV_DISMISS, BN_EV_ENV, BN_EV_FRAME, BN_EV_CLOSE,
     BN_EV_KEY_TEXT, BN_EV_OPEN_URL,
     /* The user's language, as text such as "de-AT". */
-    BN_EV_LOCALE
+    BN_EV_LOCALE,
+    /* In a node with BN_WANTS_TEXT. BN_EV_KEY_TEXT: typed text. BN_EV_COMPOSE: what is being composed,
+     * with the part worked on from byte a to byte b. BN_EV_PASTE: the clipboard's text. */
+    BN_EV_COMPOSE, BN_EV_PASTE
 };
 /* In BN_EV_ENV: a b c are the width, the height and the scale, `mods` holds these bits, `code` the
  * system, and `text` the safe area as five numbers with \x1f between them (top, right, bottom,

@@ -64,6 +64,7 @@ static uint32_t roll(uint32_t n) { return (uint32_t)g_rand_int_range(dice, 0, (g
 static gboolean one_in(uint32_t n) { return roll(n) == 0; }
 
 static gboolean quick; /* leaves out what takes long to draw */
+static gboolean usual; /* leaves most views in reach of the user */
 
 /* Mostly sizes that occur, now and then ones that do not. */
 static float number(void) {
@@ -194,7 +195,7 @@ static void change(void) {
     case 6: case 7: case 8: u8(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32((float)roll(9)); break;
     case 9: case 10: u8(BN_OP_LOOK); u64(id); look(); break;
     case 11: case 12: case 13: u8(BN_OP_CONTENT); u64(id); content(one_in(30) ? roll(8) : kinds[id]); break;
-    case 14: case 15: u8(BN_OP_WANTS); u64(id); u32(g_rand_int(dice) & (one_in(5) ? 0x7fffff : 0xfff)); break;
+    case 14: case 15: u8(BN_OP_WANTS); u64(id); u32(usual ? (g_rand_int(dice) & 0x300fff) | (one_in(9) ? BN_DISABLED : 0) | (one_in(60) ? BN_MODAL : 0) : g_rand_int(dice) & (one_in(5) ? 0x7fffff : 0xfff)); break;
     case 16: u8(BN_OP_ACCESS); u64(id); access_of(); break;
     case 17: u8(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
@@ -796,26 +797,29 @@ static void wheel(void) {
 }
 
 /* A user who presses, turns and types while the views under the pointer come and go. */
-static void rough_hands(uint32_t seeds) {
-    static const guint keys[] = {GDK_KEY_Tab, GDK_KEY_Return, GDK_KEY_space, GDK_KEY_a, GDK_KEY_Escape, GDK_KEY_Down, GDK_KEY_End, GDK_KEY_Page_Up, GDK_KEY_BackSpace, GDK_KEY_F10, GDK_KEY_Menu, GDK_KEY_v};
+static void rough_hands(uint32_t seeds, gboolean menus) {
+    static const guint keys[] = {GDK_KEY_Tab, GDK_KEY_Return, GDK_KEY_space, GDK_KEY_a, GDK_KEY_Escape, GDK_KEY_Down, GDK_KEY_End, GDK_KEY_Page_Up, GDK_KEY_BackSpace, GDK_KEY_v, GDK_KEY_F10, GDK_KEY_Menu};
     static const guint with[] = {0, 0, 0, GDK_KEY_Shift_L, GDK_KEY_Control_L};
+    static const uint8_t buttons[] = {1, 2, 4, 5, 6, 7, 8, 9, 3};
     static struct { guint64 born; gboolean down; } hands[NODES];
-    int stray = 0, events = 0, drags = 0;
+    int stray = 0, events = 0, drags = 0, presses = 0;
+    quick = usual = TRUE;
     for (uint32_t s = 0; s < seeds; s++) {
         g_rand_set_seed(dice, 20000 + s);
         begin(); u8(BN_OP_RESIZE); f32(500); f32(400); end();
-        for (int i = 0; i < 40; i++) {
+        for (int i = 0; i < 60; i++) {
             begin();
-            for (uint32_t n = roll(i ? 12 : 60); n; n--) change();
+            for (uint32_t n = roll(i ? 8 : 200); n; n--) change();
             end();
             for (uint32_t n = roll(5); n; n--) {
                 uint32_t what = roll(10);
-                if (what < 4) { x_move(screen, -1, (int)roll(500), (int)roll(400), 0); XSync(screen, False); }
-                else if (what < 8) button(1 + roll(what < 6 ? 1 : 7), what % 2 == 0);
-                else type(keys[roll(G_N_ELEMENTS(keys))], with[roll(G_N_ELEMENTS(with))]);
+                if (what < 4) { x_move(screen, -1, (int)roll(300), (int)roll(300), 0); XSync(screen, False); }
+                else if (what < 8) button(what < 7 ? 1 : buttons[roll(G_N_ELEMENTS(buttons) - !menus)], roll(5) > 1);
+                else type(keys[roll(G_N_ELEMENTS(keys) - (menus ? 0 : 2))], with[roll(G_N_ELEMENTS(with))]);
             }
             for (Got g = next(one_in(3) ? 10 : 0); g.kind; g = next(0)) {
                 events++;
+                presses += g.kind == BN_EV_PRESS;
                 BnView *v = g.kind == BN_EV_POINTER && g.id < NODES ? bn_find(g.id) : NULL;
                 if (!v) continue;
                 uint32_t phase = g.code & 0xff;
@@ -826,12 +830,16 @@ static void rough_hands(uint32_t seeds) {
                 drags += phase == 0;
             }
         }
-        for (unsigned n = 1; n < 8; n++) button(n, FALSE);
+        for (unsigned n = 1; n < 10; n++) button(n, FALSE);
+        type(GDK_KEY_Escape, 0);
         begin(); for (uint64_t id = 0; id < NODES; id++) { u8(BN_OP_REMOVE); u64(id); } end();
         drain(5);
     }
-    if (stray || drags < (int)seeds) fprintf(stderr, "      %d events, %d drags, %d without a start\n", events, drags, stray);
-    check(!stray && drags >= (int)seeds && bn_probe_dump(NULL, 0) == 0, "a user at work while views come and go hears of no drag without its start");
+    quick = usual = FALSE;
+    begin(); u8(BN_OP_RESIZE); f32(500); f32(400); end();
+    drain(100);
+    fprintf(stderr, "      %d events, %d presses, %d drags\n", events, presses, drags);
+    check(!stray && drags >= (int)seeds && presses >= (int)seeds && bn_probe_dump(NULL, 0) == 0, "a user at work while views come and go hears of no drag without its start");
 }
 
 static void input(void) {
@@ -840,7 +848,7 @@ static void input(void) {
     finger();
     keyboard();
     wheel();
-    rough_hands(30);
+    rough_hands(20, FALSE);
 }
 
 /* ---- what is on the screen ---- */
@@ -1332,6 +1340,8 @@ int main(int argc, char **argv) {
         random_updates(seeds, 60);
     } else if (!strcmp(mode, "input")) {
         input();
+    } else if (!strcmp(mode, "hands")) {
+        if (has_input()) { rough_hands(seeds, argc > 3); }
     } else if (!strcmp(mode, "pictures")) {
         pictures();
     } else if (!strcmp(mode, "drawings")) {

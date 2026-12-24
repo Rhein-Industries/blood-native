@@ -41,6 +41,8 @@ struct _BnView {
     guint play;
     GskTransform *placed; /* where it was put in the view around it */
     float scaled;       /* by how much that makes it larger */
+    gboolean tilted;    /* whether it is not upright there */
+    gboolean cuts_alone; /* it cuts off what is in it without GTK's help, which would cut its shadow, too */
 
     /* How many views, from this one on inwards, need what is drawn behind them, and are held in sight. */
     guint behind, stuck;
@@ -156,6 +158,13 @@ void bn_maximize(void);
 void bn_restore(void);
 
 /* gtk_look.c */
+/* GTK's first GL renderer, which is still there up to 4.16 for old graphics, turns everything along a path into a
+ * picture and ends the program if that gets too large. While this is set a box is too large for that there: its
+ * lines are solid, its corners plain, nothing cuts it, and it has neither shadows nor filters. */
+extern gboolean bn_rough;
+/* Set while Cairo draws something that is turned or slanted: it would draw the shadow of a box upright. */
+extern gboolean bn_tilted;
+gboolean bn_is_old_renderer(void);
 /* Where something that goes on by itself is: a turn in degrees, a scale, an opacity, and a move by a share of
  * the height. */
 typedef struct { float turn, scale, opacity, lift; } BnPlay;

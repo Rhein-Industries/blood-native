@@ -37,6 +37,9 @@ static void stops(void) {
     for (uint32_t i = 0; i < n; i++) { u32(g_rand_int(dice)); f32(one_in(8) ? number() : (float)i / 4); }
 }
 
+/* A red point as a picture inside its address. */
+#define DOT "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
+
 #include <limits.h>
 #include "looks.h"
 
@@ -88,9 +91,6 @@ static void drawing(void) {
         if (op < G_N_ELEMENTS(numbers)) for (int i = 0; i < numbers[op]; i++) f32(number());
     }
 }
-
-/* A red point as a picture inside its address. */
-#define DOT "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
 
 static void content(uint32_t kind) {
     GByteArray *whole = out;

@@ -256,6 +256,7 @@ static void rest(void) { drain(0); double from = bn_now(); while (bn_now() - fro
 static uint32_t *shot; /* 0xffRRGGBB, line by line */
 static int shot_w, shot_h;
 
+/* With BN_PNG each one is written to a file whose name begins like that, to be looked at. */
 static void shoot_now(void) {
     shot_w = gtk_widget_get_width(GTK_WIDGET(bn_stage));
     shot_h = gtk_widget_get_height(GTK_WIDGET(bn_stage));
@@ -266,6 +267,10 @@ static void shoot_now(void) {
     GdkTexture *t = gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(bn_window)), node, &GRAPHENE_RECT_INIT(0, 0, (float)shot_w, (float)shot_h));
     shot = g_renew(uint32_t, shot, (gsize)shot_w * (gsize)shot_h);
     gdk_texture_download(t, (guchar *)shot, (gsize)shot_w * 4);
+    static int shots;
+    char *path = g_getenv("BN_PNG") ? g_strdup_printf("%s-%d.png", g_getenv("BN_PNG"), ++shots) : NULL;
+    if (path) gdk_texture_save_to_png(t, path);
+    g_free(path);
     g_object_unref(t);
     gsk_render_node_unref(node);
     g_object_unref(all);

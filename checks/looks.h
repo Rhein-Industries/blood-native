@@ -148,6 +148,46 @@ static void rare_pictures(void) {
     drain(0);
 }
 
+/* A look with a color and a border of `line` points in blue, and what the caller writes behind it. */
+static void lined(uint64_t id, uint32_t color, uint32_t f, uint8_t style, float line) {
+    tell(BN_OP_LOOK); u64(id); u32(9 | f); u32(color);
+    u8(style); for (int i = 0; i < 4; i++) f32(line); for (int i = 0; i < 4; i++) u32(0x0000ffff);
+}
+static void shadow(float x, float y, float blur, float spread, uint32_t color, uint8_t inset) { u16(1); f32(x); f32(y); f32(blur); f32(spread); u32(color); u8(inset); }
+
+/* Shadows and borders where they are easily wrong. */
+static void rare_edges(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); place(1, 0, 0, 400, 400); box(1, 0xffffffff, 0, 0, FALSE);
+    create(2, 1, 0, BN_KIND_VIEW, 0); place(2, 0, 0, 40, 40); lined(2, 0xffffffff, 16, BN_LINE_SOLID, 5); shadow(0, 0, 0, 5, 0xff0000ff, 1);
+    /* Its shadow turns with it: it is 10 wider, so that its corner comes 14 further out than that of the box. */
+    create(3, 1, 2, BN_KIND_VIEW, 0); place(3, 100, 40, 40, 40);
+    tell(BN_OP_LOOK); u64(3); u32(1 | 16 | 256); u32(0xffffffff); shadow(0, 0, 0, 10, 0xff0000ff, 0);
+    f32(0); f32(0); f32(1); f32(1); f32(45); f32(0); f32(0); f32(0.5f); f32(0.5f);
+    /* One in a view that is turned. */
+    create(4, 1, 3, BN_KIND_VIEW, 0); place(4, 200, 40, 40, 40);
+    create(5, 4, 0, BN_KIND_VIEW, 0); place(5, 0, 0, 40, 40); tell(BN_OP_LOOK); u64(5); u32(1 | 16); u32(0xffffffff); shadow(0, 0, 0, 10, 0xff0000ff, 0);
+    create(6, 1, 4, BN_KIND_VIEW, 0); place(6, 300, 0, 60, 60); lined(6, 0xffffffff, 0, BN_LINE_DASHED, 4);
+    /* A picture so wide that nobody can have meant it, and one far beside its box. */
+    create(7, 1, 6, BN_KIND_IMAGE, 0); place(7, 0, 100, 20, 20);
+    tell(BN_OP_CONTENT); u64(7); u32(13 + (uint32_t)strlen(DOT) + 17); u8(BN_FIT_NONE); u32(0); f32(1); str(DOT); f32(1e7f); f32(0); f32(0); f32(0); u8(0);
+    tile(8, 1, 7, 0, 150, 0xff0000ff, 0);
+    end();
+    shoot();
+    check(near_to(dot_at(2, 20), 0x0000ff) && near_to(dot_at(7, 20), 0xff0000) && near_to(dot_at(13, 20), 0xffffff), "a shadow inside a box begins where its border ends");
+    /* The corner of the box is 28 points from its middle at 120, 60, that of the shadow 42. */
+    check(near_to(dot_at(120, 60 - 38), 0xff0000) && near_to(dot_at(100, 40), 0xff0000) == near_to(dot_at(140, 40), 0xff0000) && near_to(dot_at(96, 36), 0xffffff), "the shadow of a box that is turned is turned, too");
+    begin(); tell(BN_OP_LOOK); u64(4); u32(256); f32(0); f32(0); f32(1); f32(1); f32(45); f32(0); f32(0); f32(0.5f); f32(0.5f); end();
+    shoot();
+    check(near_to(dot_at(220, 60 - 38), 0xff0000) && near_to(dot_at(196, 36), 0xffffff), "also when a view around it turns");
+    int line = 0, gaps = 0;
+    for (int i = 0; i < 60; i++) { line += near_to(dot_at(300 + i, 1), 0x0000ff); gaps += near_to(dot_at(300 + i, 1), 0xffffff); }
+    check(line > 15 && gaps > 15 && near_to(dot_at(302, 1), 0x0000ff), "a border can be dashed, from the corner on");
+    check(near_to(dot_at(20, 170), 0xff0000), "a picture far beside its box does not stop what comes after it");
+    begin(); remove_it(1); end();
+    drain(0);
+}
+
 static void rare_texts(void) {
     begin();
     create(1, 0, 0, BN_KIND_VIEW, 0); place(1, 0, 0, 400, 400); box(1, 0xffffffff, 0, 0, FALSE);
@@ -216,6 +256,15 @@ static void rare_aim(void) {
     begin(); tell(BN_OP_LOOK); u64(5); u32(0); end();
     drain(50);
     check(found_at(110, 20) == 6, "until it gives them back");
+    check(found_at(39.5f, 0.5f) == 1 && found_at(89.5f, 20) == 1 && found_at(90, 20) == 1, "a box ends before the point after its last");
+    /* A card with round corners and a shadow, and a row in it that is wider. */
+    begin();
+    create(8, 1, 7, BN_KIND_VIEW, 0); place(8, 200, 100, 100, 100);
+    tell(BN_OP_LOOK); u64(8); u32(1 | 16 | 128); u32(0xffffffff); shadow(0, 2, 4, 0, 0x80, 0);
+    create(9, 8, 0, BN_KIND_VIEW, 0); place(9, -50, 20, 200, 20);
+    end();
+    drain(50);
+    check(found_at(250, 130) == 9 && found_at(320, 130) == 1 && found_at(180, 130) == 1, "what a card with a shadow cuts off is not pressed beside it");
     begin(); remove_it(1); end();
     drain(0);
 }
@@ -264,6 +313,7 @@ static void rare_motion(void) {
 
 static void rare_all(void) {
     rare_pictures();
+    rare_edges();
     rare_texts();
     rare_aim();
     rare_motion();

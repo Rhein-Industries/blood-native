@@ -38,8 +38,17 @@ GskRoundedRect bn_inner_outline(const BnLook *l, GskRoundedRect shape, BnSides p
     return shape;
 }
 
+gboolean bn_rough, bn_tilted;
+
+gboolean bn_is_old_renderer(void) {
+    static int old = -1;
+    GskRenderer *r = old < 0 && bn_window ? gtk_native_get_renderer(GTK_NATIVE(bn_window)) : NULL;
+    if (r) old = gtk_get_minor_version() < 17 && strcmp(G_OBJECT_TYPE_NAME(r), "GskGLRenderer") == 0;
+    return old > 0;
+}
+
 static gboolean is_smooth(const BnLook *l) {
-    return l->rare && l->rare->smooth && (l->radius[0] > 0 || l->radius[1] > 0 || l->radius[2] > 0 || l->radius[3] > 0);
+    return !bn_rough && l->rare && l->rare->smooth && (l->radius[0] > 0 || l->radius[1] > 0 || l->radius[2] > 0 || l->radius[3] > 0);
 }
 
 /* Adds a corner that bends gradually: an arc between two curves that spread the bend over 1.6 times the
@@ -228,7 +237,7 @@ void bn_add_gradient(GtkSnapshot *snap, const BnGradient *g, const graphene_rect
 
 static void add_outset(GtkSnapshot *snap, const BnLook *l, float w, float h, const BnShadow *s, const GdkRGBA *c) {
     GskRoundedRect shape = bn_outline(l, w, h, 0);
-    if (!is_smooth(l)) {
+    if (!is_smooth(l) && !bn_tilted) {
         /* GSK, like CSS, blurs with half the given radius as deviation. */
         gtk_snapshot_append_outset_shadow(snap, &shape, c, line(s->x), line(s->y), line(s->spread), CLAMP(s->blur, 0, MOST_BLUR));
         return;
@@ -251,12 +260,15 @@ static void add_outset(GtkSnapshot *snap, const BnLook *l, float w, float h, con
 }
 
 void bn_add_shadows(GtkSnapshot *snap, const BnLook *l, float w, float h, gboolean inset) {
-    for (int i = l->n_shadows - 1; i >= 0; i--) {
+    for (int i = bn_rough ? -1 : l->n_shadows - 1; i >= 0; i--) {
         const BnShadow *s = &l->shadows[i];
         if (!!s->inset != inset) continue;
         GdkRGBA c = bn_rgba(s->color);
+        /* One that has shrunk to nothing casts none, and GTK's first GL renderer ends the program over it. */
+        if (!inset && (w + 2 * s->spread <= 0 || h + 2 * s->spread <= 0)) continue;
         if (!inset) { add_outset(snap, l, w, h, s, &c); continue; }
-        GskRoundedRect shape = bn_outline(l, w, h, 0);
+        /* It falls inside the border, as in CSS. */
+        GskRoundedRect shape = bn_inner_outline(l, bn_outline(l, w, h, 0), (BnSides){0});
         if (is_smooth(l)) bn_push_outline(snap, l, &shape);
         gtk_snapshot_append_inset_shadow(snap, &shape, &c, line(s->x), line(s->y), line(s->spread), CLAMP(s->blur, 0, MOST_BLUR));
         if (is_smooth(l)) gtk_snapshot_pop(snap);
@@ -269,6 +281,19 @@ void bn_add_fill(GtkSnapshot *snap, const BnLook *l, const graphene_rect_t *box)
     for (int i = l->n_gradients - 1; i >= 0; i--) bn_add_gradient(snap, &l->gradients[i], box);
 }
 
+/* Cuts what follows to one side of a border, where it meets the others at 45 degrees. */
+static void push_side(GtkSnapshot *snap, int side, float w, float h) {
+    float m = MIN(w, h) / 2;
+    const float corners[4][8] = {{0, 0, w, 0, w - m, m, m, m}, {w, 0, w, h, w - m, h - m, w - m, m}, {w, h, 0, h, m, h - m, w - m, h - m}, {0, h, 0, 0, m, m, m, h - m}};
+    GskPathBuilder *b = gsk_path_builder_new();
+    gsk_path_builder_move_to(b, corners[side][0], corners[side][1]);
+    for (int k = 2; k < 8; k += 2) gsk_path_builder_line_to(b, corners[side][k], corners[side][k + 1]);
+    gsk_path_builder_close(b);
+    GskPath *path = gsk_path_builder_free_to_path(b);
+    gtk_snapshot_push_fill(snap, path, GSK_FILL_RULE_WINDING);
+    gsk_path_unref(path);
+}
+
 /* The area between a box with corners that bend gradually and what its border leaves, a side at a time where
  * their colors differ. */
 static void add_smooth_border(GtkSnapshot *snap, const BnLook *l, float w, float h) {
@@ -279,19 +304,9 @@ static void add_smooth_border(GtkSnapshot *snap, const BnLook *l, float w, float
     GskPath *ring = gsk_path_builder_free_to_path(b);
     const uint32_t *all = l->border_color;
     gboolean same = all[0] == all[1] && all[1] == all[2] && all[2] == all[3];
-    float m = MIN(w, h) / 2;
-    const float corners[4][8] = {{0, 0, w, 0, w - m, m, m, m}, {w, 0, w, h, w - m, h - m, w - m, m}, {w, h, 0, h, m, h - m, w - m, h - m}, {0, h, 0, 0, m, m, m, h - m}};
     for (int i = 0; i < (same ? 1 : 4); i++) {
         GdkRGBA c = bn_rgba(all[i]);
-        if (!same) {
-            b = gsk_path_builder_new();
-            gsk_path_builder_move_to(b, corners[i][0], corners[i][1]);
-            for (int k = 2; k < 8; k += 2) gsk_path_builder_line_to(b, corners[i][k], corners[i][k + 1]);
-            gsk_path_builder_close(b);
-            GskPath *side = gsk_path_builder_free_to_path(b);
-            gtk_snapshot_push_fill(snap, side, GSK_FILL_RULE_WINDING);
-            gsk_path_unref(side);
-        }
+        if (!same) push_side(snap, i, w, h);
         gtk_snapshot_append_fill(snap, ring, GSK_FILL_RULE_EVEN_ODD, &c);
         if (!same) gtk_snapshot_pop(snap);
     }
@@ -311,7 +326,7 @@ static GskStroke *stroke_of(uint8_t style, float t, float around) {
 void bn_add_border(GtkSnapshot *snap, const BnLook *l, float w, float h) {
     float widths[4] = {line(l->border.top), line(l->border.right), line(l->border.bottom), line(l->border.left)};
     if (l->border_style == BN_LINE_NONE || (widths[0] <= 0 && widths[1] <= 0 && widths[2] <= 0 && widths[3] <= 0)) return;
-    if (l->border_style == BN_LINE_SOLID) {
+    if (l->border_style == BN_LINE_SOLID || bn_rough) {
         if (is_smooth(l)) { add_smooth_border(snap, l, w, h); return; }
         GskRoundedRect r = bn_outline(l, w, h, 0);
         GdkRGBA c[4];
@@ -319,23 +334,20 @@ void bn_add_border(GtkSnapshot *snap, const BnLook *l, float w, float h) {
         gtk_snapshot_append_border(snap, &r, widths, c);
         return;
     }
-    for (int i = 0; i < 4; i++) {
+    /* One line all around, or for each side one of its own that shows between the corners. */
+    const uint32_t *all = l->border_color;
+    gboolean same = all[0] == all[1] && all[1] == all[2] && all[2] == all[3] && widths[0] == widths[1] && widths[1] == widths[2] && widths[2] == widths[3];
+    for (int i = 0; i < (same ? 1 : 4); i++) {
         float t = widths[i];
         if (t <= 0) continue;
-        GdkRGBA c = bn_rgba(l->border_color[i]);
-        /* Each side runs from the middle of one corner to the middle of the next. */
-        GskPathBuilder *b = gsk_path_builder_new();
-        for (int end = 0; end < 2; end++) {
-            int k = (i + end) % 4;
-            float r = CLAMP(l->radius[k], 0, MIN(MIN(w, h) / 2, MOST_LINE)), in = r > 0 ? r : t / 2, out = MAX(r - t / 2, 0);
-            float x = k == 0 || k == 3 ? in : w - in, y = k < 2 ? in : h - in, from = (float)G_PI * (1 + (float)k / 2 + (end ? 0 : 0.25f)), to = from + (float)G_PI / 4;
-            if (end) gsk_path_builder_line_to(b, x + out * cosf(from), y + out * sinf(from));
-            else gsk_path_builder_move_to(b, x + out * cosf(from), y + out * sinf(from));
-            if (out > 0) gsk_path_builder_svg_arc_to(b, out, out, 0, FALSE, TRUE, x + out * cosf(to), y + out * sinf(to));
-        }
-        GskPath *path = gsk_path_builder_free_to_path(b);
+        GdkRGBA c = bn_rgba(all[i]);
+        GskRoundedRect middle = bn_outline(l, w, h, 0);
+        gsk_rounded_rect_shrink(&middle, t / 2, t / 2, t / 2, t / 2);
+        GskPath *path = path_of(l, &middle);
         GskStroke *stroke = stroke_of(l->border_style, t, w + h);
+        if (!same) push_side(snap, i, w, h);
         gtk_snapshot_append_stroke(snap, path, stroke, &c);
+        if (!same) gtk_snapshot_pop(snap);
         gsk_stroke_free(stroke);
         gsk_path_unref(path);
     }
@@ -346,7 +358,7 @@ void bn_add_ring(GtkSnapshot *snap, const BnLook *l, float w, float h) {
     float wide = line(l->outline_width), off = line(l->outline_offset);
     if (w + 2 * (off + wide) <= 0 || h + 2 * (off + wide) <= 0) return;
     GdkRGBA c = bn_rgba(l->outline_color), cs[4] = {c, c, c, c};
-    if (l->outline_style == BN_LINE_SOLID && !is_smooth(l)) {
+    if ((l->outline_style == BN_LINE_SOLID && !is_smooth(l)) || bn_rough) {
         GskRoundedRect r = bn_outline(l, w, h, off + wide);
         float widths[4] = {wide, wide, wide, wide};
         gtk_snapshot_append_border(snap, &r, widths, cs);
@@ -363,7 +375,7 @@ void bn_add_ring(GtkSnapshot *snap, const BnLook *l, float w, float h) {
 /* ---- filters, the cut and the mask ---- */
 
 /* One that is too large would leave the whole window empty, as GSK makes a picture of all that is inside. */
-static gboolean can_filter(float w, float h) { return w < 16000 && h < 16000 && w * h < 4e7f; }
+static gboolean can_filter(float w, float h) { return !bn_rough && w < 16000 && h < 16000 && w * h < 4e7f; }
 
 int bn_push_filters(GtkSnapshot *snap, const BnFilter *f, int n, float w, float h) {
     if (!n || !can_filter(w, h)) return 0;
@@ -399,14 +411,14 @@ int bn_push_filters(GtkSnapshot *snap, const BnFilter *f, int n, float w, float 
 int bn_push_effects(GtkSnapshot *snap, const BnLook *l, float w, float h) {
     const BnRare *r = l->rare;
     int pushed = 0;
-    if (r && r->masked) {
+    if (r && r->masked && !bn_rough) {
         graphene_rect_t box = GRAPHENE_RECT_INIT(0, 0, w, h);
         gtk_snapshot_push_mask(snap, GSK_MASK_MODE_ALPHA);
         bn_add_gradient(snap, &r->mask, &box);
         gtk_snapshot_pop(snap);
         pushed++;
     }
-    if (r && r->shaped) {
+    if (r && r->shaped && !bn_rough) {
         GskPath *p = cut_path(&r->shape, w, h);
         /* GSK has no path with nothing in it. */
         if (gsk_path_is_empty(p)) gtk_snapshot_push_clip(snap, &GRAPHENE_RECT_INIT(0, 0, 0, 0));

@@ -1,0 +1,155 @@
+/// The real network: the library of the system behind a small C interface (`host/net_host.h`).
+namespace net
+
+pub shareable extern service Wire {
+    fn begin(spec: [u8]) -> u64 = "bn_net_begin"
+    fn signal(id: u64) -> i32 = "bn_net_signal"
+    fn next(id: u64) -> std.ffi.CSize = "bn_net_next"
+    fn read(id: u64, mut out: [u8]) = "bn_net_read"
+    fn write(id: u64, bytes: [u8], kind: u32) -> u64 = "bn_net_write"
+    fn finish(id: u64, code: u32, reason: [u8]) = "bn_net_finish"
+    fn end(id: u64) = "bn_net_end"
+    fn forget() = "bn_net_forget"
+}
+
+/// The network with all it needs, for `main`. It stands beside `std.sys.Host`, which it asks to wait
+/// and for random numbers.
+pub bundle Live = { Wire, System }
+
+/// The network of the system: libcurl on Linux and macOS, WinHTTP on Windows.
+pub layer System: Net needs { Wire, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn begin(call: Call) -> u64 { Wire.begin(spec_of(call)) }
+    fn next(id: u64, ms: f64) -> Event { next_event(id, ms) }
+    fn write(id: u64, bytes: [u8], what: Piece) -> u64 {
+        Wire.write(id, bytes, match what { .Bytes => 4, .TextMessage => 7, .BinaryMessage => 8 })
+    }
+    fn finish(id: u64, code: u16, reason: str) { Wire.finish(id, code.to_u32(), reason) }
+    fn end(id: u64) { Wire.end(id) }
+    fn forget_cookies() { Wire.forget() }
+    fn random(n: u64) -> Vec<u8> { std.sys.Random.bytes(n) ?? [0 for _ in 0..n] }
+}
+
+/// The call in the form that `host/net_host.h` gives.
+priv fn spec_of(c: Call) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.field('K', [match c.kind { .Request => 0, .Connection => 1, .WebSocket => 2 }])
+    b.field('M', c.method)
+    b.field('U', c.url)
+    for h in c.headers { b.field('H', "${h.0}: ${h.1}") }
+    for p in c.body { match p { .Bytes(bytes) => b.field('B', bytes), .File(path) => b.field('F', path) } }
+    if c.more { b.field('O', "") }
+    b.field('T', "${std.num.clamp<f64>(c.connect_limit, 1.0, 2.0e9).to_u64()}")
+    match c.proxy { .System => (), .None => b.field('P', ""), .At(url) => b.field('P', url) }
+    if c.most > 0 { b.field('L', "${c.most}") }
+    if !c.cookies { b.field('C', [0]) }
+    if !c.unpack { b.field('Z', [0]) }
+    b.into_vec()
+}
+
+priv fn std.bytes.Bytes.field(mut b: std.bytes.Bytes, what: u8, value: [u8]) {
+    b.push_byte(what)
+    b.push_u32_le(value.len().to_u32())
+    b.push_bytes(value)
+}
+
+priv fn next_event(id: u64, ms: f64) -> Event needs { Wire, std.sys.Poll, std.sys.Clock } {
+    let until = clock_ms() + ms
+    let nap = 1.0
+    while true {
+        let size = Wire.next(id).to_u64()
+        if size > 0 {
+            let bytes: Vec<u8> = [0 for _ in 0..size]
+            Wire.read(id, mut bytes)
+            return read_event(move bytes)
+        }
+        let left = if ms < 0.0 { 1.0e9 } else { until - clock_ms() }
+        if left <= 0.0 || std.tasks.scope_cancelled() { return .Nothing }
+        if !wait_for(Wire.signal(id), left) {
+            // Nothing to wait at. Then it asks now and then, and less often while nothing happens.
+            std.sys.Clock.sleep(std.time.millis(std.f64.min(nap, std.f64.max(left, 1.0)).to_i64()))
+            nap = std.f64.min(nap * 2.0, 25.0)
+        }
+    }
+    .Nothing
+}
+
+/// Waits until `fd` can be read, the time is over, or the work is. `false` if this cannot be waited for.
+priv fn wait_for(fd: i32, ms: f64) -> bool needs { std.sys.Poll } {
+    if fd < 0 { return false }
+    try {
+        let p = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut p) ?? () }
+        std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let seen: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut p, mut seen, .Some((ms * 1.0e6).to_u64()))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn clock_ms() -> f64 { std.perf.now_ns().to_f64() / 1.0e6 }
+
+/// An event as `host/net_host.h` describes it.
+priv fn read_event(move bytes: Vec<u8>) -> Event {
+    let rest: [u8] = bytes[1..bytes.len()]
+    match bytes[0] {
+        1 => .Reached
+        2 => if rest.len() == 16 {
+            let of = std.bytes.load_u64_le(rest, 8)
+            .Sent { bytes: std.bytes.load_u64_le(rest, 0), of: if of == std.u64.MAX { .None } else { .Some(of) } }
+        } else {
+            .Nothing
+        }
+        3 => read_head(rest)
+        4 => .Data(std.slice.to_vec(rest))
+        5 => .End
+        7 => .Text(std.text.from_utf8_lossy(rest))
+        8 => .Binary(std.slice.to_vec(rest))
+        9 => if rest.len() >= 2 { .Closed { code: std.bytes.load_u16_le(rest, 0), reason: std.text.from_utf8_lossy(rest[2..]) } } else { .End }
+        6 => .Failed(if rest.is_empty() { .Other("") } else { read_why(rest[0], std.text.from_utf8_lossy(rest[1..])) })
+        _ => .Nothing
+    }
+}
+
+priv fn read_why(code: u8, text: str) -> Why {
+    let words = text.trim()
+    match code {
+        1 => .NoHost
+        2 => .Unreachable(words)
+        3 => .Refused
+        4 => .Unsafe(words)
+        5 => .TimedOut(.Connect)
+        6 => .Dropped(words)
+        7 => .Wrong(words)
+        8 => .Unsupported(words)
+        9 => .NoProxy(words)
+        10 => .TooLarge(work.ByteSize { bytes: std.num.parse_u64(words) ?? 0 })
+        _ => .Other(words)
+    }
+}
+
+/// Reads a status line and the headers after it.
+fn read_head(bytes: [u8]) -> Event {
+    let status: u16 = 0
+    let headers: Vec<(str, str)> = []
+    let first = true
+    // Headers are Latin-1 by the old rule. What is UTF-8 is meant as such.
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => std.text.from_windows_1252(bytes) }
+    for line in text.split("\n") {
+        if first {
+            first = false
+            let words = line.split(" ")
+            if words.len() > 1 { status = (std.num.parse_u64(words[1].trim()) ?? 0).to_u16() }
+            continue
+        }
+        if line.trim().is_empty() { continue }
+        // The old way to go on with a long value.
+        if line.starts_with(" ") || line.starts_with("\t") {
+            let n = headers.len()
+            if n > 0 { headers[n - 1].1.push(" ${line.trim()}") }
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        headers.push((line[0..colon].trim(), line[colon + 1..line.len()].trim()))
+    }
+    if status == 0 { .Failed(.Protocol("no status")) } else { .Head { status, headers } }
+}

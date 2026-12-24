@@ -105,14 +105,14 @@ pub struct Stage {
     priv offered: Option<native.Key> = .None
     /// It was asked again as if Command were held instead of Ctrl.
     priv retried: bool = false
-    /// The key itself, while the app is asked about it like that and nothing else has a use for it.
+    /// The key itself, while the app is asked about it as another one and nothing else has a use for it.
     priv first: Option<native.Key> = .None
     /// The keys that the app wants first, `*` for all.
     priv taken: Vec<native.TakenKey> = []
     /// The keys that are down, for a terminal that tells when they come up.
     priv down: Vec<native.Key> = []
     priv tells_up: bool = false
-    /// The text that the last key or press ended the selection of, for a command that came of it.
+    /// The text that the last key or press ended the selection of, for a command that came of it, also out of a menu.
     priv unmarked: str = ""
     /// Fields that get the clipboard's text typed, rather than hear of it.
     priv awaits: Vec<u64> = []
@@ -319,7 +319,7 @@ pub fn Stage.show(mut s: Stage, nodes: Vec<native.Node>, u: native.Update) {
     for c in u.commands { if c is .Focus(_) | .Blur { moves = true } }
     if std.mem.replace(mut s.spare, .None) is .Some(k) {
         let first = std.mem.replace(mut s.first, .None)
-        if !u.used && !moves { if first is .Some(f) { s.fall_back(nodes, f) } else { s.leave_over(nodes, k) } }
+        if !u.used && !moves { if first is .Some(f) { if arrow_of(k).is_none() && k.mods != 0 { s.ask_as_arrow(nodes, f) } else { s.fall_back(nodes, f) } } else { s.leave_over(nodes, k) } }
     }
     // What is under the pointer now is found out with the next frame, not at once: a box that
     // moves away from the pointer when it is hovered would keep the app busy without end.
@@ -885,11 +885,11 @@ priv fn Stage.take_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     if s.unsettled() { s.later.push(.Key(k.clone())); return }
     if !k.down { s.key_up(nodes, k); return }
     if s.log_key(k) { return }
-    s.unmarked = ""
-    if !k.repeat && !s.down.any({ x => x.key == k.key }) && s.down.len() < 32 { s.down.push(k.clone()) }
+    s.forget_unmarked(nodes)
     let alone = is_modifier(k)
     if !alone && std.mem.replace(mut s.helps, false) && k.key.lower() == "e" { s.errands.push(.Log); return }
     if !alone && s.search_key(nodes, k) { return }
+    if !s.down.any({ x => same_key(x, k) }) && s.down.len() < 32 { s.down.push(k.clone()) }
     if !alone { s.keyed = true; s.tabbed = k.key == "Tab" && (k.mods & ~native.SHIFT) == 0 }
     if !alone { s.show_focus(nodes, true) }
     if !alone && s.is_offered(nodes, k) {
@@ -902,6 +902,9 @@ priv fn Stage.take_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     }
     s.use_key(nodes, k, false)
 }
+
+/// While a menu is open the text that was selected before stays what its Copy is for.
+priv fn Stage.forget_unmarked(mut s: Stage, nodes: Vec<native.Node>) { if s.top_overlay(nodes).is_none() { s.unmarked = "" } }
 
 priv fn is_modifier(k: native.Key) -> bool { match k.key { "Shift" | "Control" | "Alt" | "Meta" => true, _ => false } }
 
@@ -946,14 +949,32 @@ priv fn Stage.leave_over(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
         s.send(if s.pic.touch.focus != 0 { s.pic.touch.focus } else { native.ROOT }, .Key(with_command(k, false)))
         return
     }
-    s.fall_back(nodes, k)
+    s.ask_as_arrow(nodes, k)
 }
 
-/// A key came up. Terminals that tell of it tell of every key.
+/// The arrow that Ctrl+F or Ctrl+B stands for.
+priv fn arrow_of(k: native.Key) -> Option<str> { if k.mods != native.CTRL { .None } else { match k.key { "f" => .Some("ArrowRight"), "b" => .Some("ArrowLeft"), _ => .None } } }
+
+/// Something in the app may have a use for the arrow that a key stands for, as tabs and sliders have, before it moves the
+/// focus.
+priv fn Stage.ask_as_arrow(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
+    let .Some(arrow) = arrow_of(k) else { s.fall_back(nodes, k); return }
+    s.first = .Some(k.clone())
+    s.send(if s.pic.touch.focus != 0 { s.pic.touch.focus } else { native.ROOT }, .Key(native.Key { key: arrow.clone(), repeat: k.repeat, time: k.time }))
+}
+
+/// Whether two events are of one key. What it is called changes with Shift, and the place on the keyboard does not.
+priv fn same_key(a: native.Key, b: native.Key) -> bool {
+    if !a.base.is_empty() && !b.base.is_empty() { a.base == b.base } else { a.key.lower() == b.key.lower() }
+}
+
+/// A key came up. Terminals that tell of it tell of every key, also of one that went down before the app was there, as the
+/// Enter that started it, or in the log or a search: the app hears only the end of what it could know of.
 priv fn Stage.key_up(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     s.tells_up = true
-    s.down.retain { x => x.key.lower() != k.key.lower() }
-    if s.shows_log() || s.edits() { return }
+    let held = s.down.len()
+    s.down.retain { x => !same_key(x, k) }
+    if s.down.len() == held || s.shows_log() || s.edits() { return }
     let at = s.index(s.pic.touch.focus)
     s.send(if at is .Some(i) { nodes[i].id } else { native.ROOT }, .Key(k.clone()))
 }
@@ -977,12 +998,12 @@ priv fn Stage.use_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key, aske
     let marked = s.marked_text(nodes)
     if copies(k) && marked is .Some(t) { s.copy_out(t); return }
     if s.pic.touch.marked != 0 && !alone {
-        if k.key.lower() == "a" && k.mods == native.CTRL { s.mark_all(nodes); return }
-        // Any other key ends the selection, and Escape does nothing else.
+        if k.key.lower() == "a" && ((k.mods & ~native.SHIFT) == native.CTRL || k.mods == native.SUPER) { s.mark_all(nodes); return }
+        // Any other key ends the selection, and Escape and Ctrl+G do nothing else.
         s.unmarked = s.marked_text(nodes) ?? ""
         s.pic.touch.marked = 0
         s.stale = true
-        if marked.is_some() && k.key == "Escape" { return }
+        if marked.is_some() && move_of(k) == .Some(.Back) { return }
     }
     if k.key == "Escape" && k.mods == 0 {
         if s.top_overlay(nodes) is .Some(top) { s.send(nodes[top].id, .Dismiss {}); return }
@@ -1472,7 +1493,7 @@ priv fn Stage.press_on(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f64
     s.keyed = false
     s.tabbed = false
     s.helps = false
-    s.unmarked = ""
+    s.forget_unmarked(nodes)
     s.end_search()
     let here = Mark { x: m.x, y: m.y }
     s.clicks = if here == s.down_at && m.button == s.button && now - s.down_ms < CLICK_MS { s.clicks + 1 } else { 1 }

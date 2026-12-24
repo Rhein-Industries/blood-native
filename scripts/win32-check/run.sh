@@ -54,7 +54,9 @@ x86_64-w64-mingw32-g++ -std=c++17 -w "${defines[@]}" -I"$repo/desktop/host" -o "
 say "The programs that drive it"
 rm -rf "$out/copy"
 mkdir "$out/copy"
-cp -r "$repo"/* "$here/pages" "$out/copy"
+# Everything the repository holds, as each member of the workspace has to be there.
+(cd "$repo" && git ls-files -z --cached --others --exclude-standard | xargs -0 cp --parents -t "$out/copy" --)
+cp -r "$here/pages" "$out/copy"
 cp "$here"/{bridge.c,link.h} "$out/copy/desktop/host/"
 sed -i 's/"checks"\]/"checks", "pages"]/' "$out/copy/workspace.blood"
 sed -i '/^ *linux: Link {/,/^        }/c\        linux: Link { c_sources: ["host/bridge.c"], c_flags: ["-std=gnu17"] }' "$out/copy/desktop/package.blood"

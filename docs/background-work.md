@@ -5,7 +5,7 @@ hundredth of a second is fine, a second is not. This page shows what to do with 
 
 | You want to | Use |
 |---|---|
-| do something later or every second | [`cx.after`](#later-and-again) |
+| do something later or every second | [`cx.after`, `v.every`](#later-and-again) |
 | read a file, run a program, compute for long | [`work.start`](#slow-work) |
 | show whether something is loading, there or failed | [`work.Load`](#loading-a-value) |
 | do long work without threads | [slices](#long-work-in-slices) |
@@ -15,52 +15,74 @@ Requests over the network have no function of their own yet. Use the package `ht
 
 ## Later and again
 
-`cx.after(ms, msg)` sends a message to your own app after so many milliseconds. A clock sends itself the next tick:
+`v.every(key, ms, msg)` in `draw` sends a message again and again, for as long as `draw` declares it. That is all a
+clock needs:
 
 ```blood
-@derive(Copy) pub struct Timer { pub seconds: u64 = 0, pub running: bool = false, pub run: u64 = 0 }
+@derive(Copy) pub struct Timer { pub seconds: u64 = 0, pub running: bool = false }
 
-@derive(Copy) pub enum TimerMsg { Start, Stop, Tick(u64) }
+@derive(Copy) pub enum TimerMsg { Start, Stop, Tick }
 
-pub fn on_timer(mut s: Timer, move msg: TimerMsg, mut cx: native.Cx<TimerMsg>) {
+pub fn draw_timer(s: Timer, mut v: native.View<TimerMsg>) {
+    if s.running { v.every("tick", 1000.0, .Tick) }
+    v.text("seconds", "${s.seconds}")
+}
+
+pub fn on_timer(mut s: Timer, move msg: TimerMsg) {
     match msg {
-        .Start => {
-            s.running = true
-            s.run += 1
-            cx.after(1000.0, .Tick(s.run))
-        }
+        .Start => s.running = true
         .Stop => s.running = false
-        .Tick(run) => if s.running && run == s.run {
-            s.seconds += 1
-            cx.after(1000.0, .Tick(run))
-        }
+        .Tick => s.seconds += 1
     }
 }
 ```
 
-Each tick counts from the one before, so such a clock falls behind a little. To show the time that passed, store
-`cx.env.now` at the start and take the difference.
+It keeps its beat: a tick that comes late does not put off the next. Ticks that were missed while the computer slept are
+left out, so take the time itself from `cx.env.now` if it matters.
 
-A message that was sent cannot be taken back. `run` tells an old tick from a new one: without it, Stop and Start
-within a second would leave two clocks running. The same number helps wherever only the newest answer counts, such
-as a search that waits until the user stops typing.
+`cx.after(ms, msg)` in `on` sends a message once. With a key as the last argument, a new timer takes the place of the one
+before, and `cx.stop(key)` ends it. So a search waits until the user stops typing:
+
+<!-- blood: with
+fn search(query: str) -> Vec<str> { [query.clone()] }
+-->
+```blood
+pub struct Find { pub query: str = "", pub found: Vec<str> = [] }
+
+pub enum FindMsg { Typed(str), Cleared, Search }
+
+pub fn on_find(mut s: Find, move msg: FindMsg, mut cx: native.Cx<FindMsg>) {
+    match move msg {
+        .Typed(text) => {
+            s.query = move text
+            cx.after(300.0, .Search, "search")
+        }
+        .Cleared => {
+            s = Find {}
+            cx.stop("search")
+        }
+        .Search => s.found = search(s.query)
+    }
+}
+```
+
+A timer without a key cannot be stopped.
 
 A test does not wait for real: `rig` has its own clock.
 
 ```blood
 impl rig.App<TimerMsg> for Timer {
-    fn draw(s: Self, mut v: native.View<TimerMsg>) { v.text("seconds", "${s.seconds}") }
-    fn on(mut s: Self, move msg: TimerMsg, mut cx: native.Cx<TimerMsg>) { on_timer(mut s, move msg, mut cx) }
+    fn draw(s: Self, mut v: native.View<TimerMsg>) { draw_timer(s, mut v) }
+    fn on(mut s: Self, move msg: TimerMsg, mut _cx: native.Cx<TimerMsg>) { on_timer(mut s, msg) }
 }
 
-test "stop and start within a second leave one clock" {
+test "the clock stands still while it is stopped" {
     provide { native.Gauge.Estimate } {
-        let r = rig.start<Timer, TimerMsg>(Timer {})
-        let cx = native.Cx.new<TimerMsg>(native.Env {})
-        on_timer(mut r.app.state, .Start, mut cx)
-        on_timer(mut r.app.state, .Stop, mut cx)
-        on_timer(mut r.app.state, .Start, mut cx)
-        r.app.later = move cx.later
+        let r = rig.start<Timer, TimerMsg>(Timer { running: true })
+        r.wait(3500.0)
+        assert r.app.state.seconds == 3
+        r.app.state.running = false
+        r.signal(.Frame)
         r.wait(3500.0)
         assert r.app.state.seconds == 3
     }

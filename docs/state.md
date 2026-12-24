@@ -83,7 +83,55 @@ as it was, the box goes back. That is how you turn down an edit, limit a text or
 | `cx.copy_text(text)`, `cx.open_url(url)` | the clipboard, the browser |
 | `cx.quit()` | ends the app |
 
-All of them are in `native/event.blood`.
+`blood map --sig native` lists all of them.
+
+### Messages without a press
+
+An app also has to know when it starts, when a value has changed, or when it is about to end. `draw` says what it wants to
+hear, like everything else:
+
+| Call | When the message comes |
+|---|---|
+| `v.on_start(msg)` | once, before the first picture |
+| `v.on_appear(msg)`, `v.on_gone(msg)` | when the container that they are in comes and goes |
+| `v.on_change(key, value, msg)` | when `value` is another one than in the last drawing |
+| `v.on_env_change { env => msg }` | when the window's size, light or dark or the like changed |
+| `v.on_close { why => msg }` | when the user closes the window or quits. The app goes on until you say `cx.quit()` |
+| `v.on_quit(msg)` | when the app is about to end, as the last moment to save |
+
+Declare `on_close` only while there is a reason to ask, and the window closes at once otherwise:
+
+<!-- blood: new closing -->
+```blood
+@derive(Copy) pub struct State { pub unsaved: bool = true, pub asks: bool = false }
+
+@derive(Copy) pub enum Msg { Asked, Discard, Stay }
+
+pub fn draw(s: State, mut v: native.View<Msg>) {
+    if s.unsaved { v.on_close { _why => Msg.Asked } }
+    v.view("page", style.new().fill().pad(16.0).gap(8.0)) { mut v =>
+        if s.asks {
+            v.text("question", "Close without saving?")
+            v.button("discard", "Discard", .Discard)
+            v.button("stay", "Go back", .Stay)
+        }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
+    match msg {
+        .Asked => s.asks = true
+        .Discard => cx.quit()
+        .Stay => {
+            s.asks = false
+            cx.stay()
+        }
+    }
+}
+```
+
+On Linux, the close button and Ctrl+Q ask the app. `SIGTERM`, which a logout sends, still ends it at once and without a
+word.
 
 ## From an event to the screen
 
@@ -170,6 +218,10 @@ pub fn on(mut s: State, move msg: Msg, mut _cx: native.Cx<Msg>) {
 
 The part's view is a `native.View<Msg>` of the whole app, and it wraps its messages: `Msg.Profile(.Name(...))`.
 `examples/gallery` holds more than fifty pages together this way.
+
+A part that several apps share, or that is there twice, should not know the app around it. Write it with messages, a
+`native.View` and a `native.Cx` of its own, like an app. `v.part` draws it and `cx.pass` hands it its messages; the comment at
+the top of `native/parts.blood` shows both.
 
 Hand down what several parts need as a parameter. The theme's colors are in the view already: `v.colors()`, set
 for everything below with `v.use_colors(...)`.

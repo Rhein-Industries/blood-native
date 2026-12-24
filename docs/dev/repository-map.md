@@ -25,6 +25,11 @@
 | `native/keys.blood` | Shortcuts, keymaps and actions |
 | `native/wire.blood`, `native/signal.blood` | The buffer to the host, and events from it |
 | `native/app.blood` | `Session`: an app between two events, with its timers |
+| `native/life.blood` | Start, closing, the end, and going on after a mistake |
+| `native/moments.blood` | Timers, changed values, nodes that come and go, ends of transitions |
+| `native/surroundings.blood` | What a host tells about the system, and what the app sets in its place |
+| `native/parts.blood` | Modules, state and values of components, calls to a component |
+| `native/zoom.blood`, `native/ask.blood`, `native/back.blood` | Text size and zoom; appearance, announcements, haptics and more; going back |
 | `native/post.blood` | Messages from and to code outside the window |
 
 ## Scripts
@@ -84,8 +89,9 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/style` | Colors and typed styles, shared by the UI, the components and the hosts |
 | `packages/surfaces` | Dialogs, sheets, alerts and toasts as plain state and geometry |
 | `packages/tables` | A data table's model: columns, sorting, selection, scrolling, editing and copying, without drawing |
+| `packages/tailwind` | Turns Tailwind CSS classes, such as `flex items-center gap-2 bg-primary/90 hover:bg-primary`, into a typed `style.Style`, by the state, the window and the theme of the moment |
 | `packages/termview` | The model of a terminal view |
-| `packages/textview` | What a text view knows besides drawing: a document's texts with their marks, the selection across them, search matches, formulas as readable text, and parts of a document written as Markdown and HTML |
+| `packages/textview` | What a text view knows besides drawing: a document's texts with their marks, the selection across them, and what an update leaves as it was |
 | `packages/theme` | Design tokens with a light and a dark value, themes in shadcn's format, Tailwind's scales, and the ready-made look of the base controls |
 | `packages/updater` | Signed self-updates for packaged apps: feeds, downloads, patches, installation, the prompt |
 

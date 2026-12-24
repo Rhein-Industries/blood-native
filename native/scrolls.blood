@@ -1,0 +1,191 @@
+// Ported in part from nsh crates/nsh-core/src/scroll.rs, props.rs and core/measure.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// How a node is scrolled: whether a finger holds it, how far it is pulled past its edge and how large it shows its
+/// content. The platform scrolls by itself, and most of what it does is nobody's business. Whoever asks is
+/// drawn again when it changes.
+namespace native
+
+@derive(Copy, Eq, Show) pub enum ScrollPhase {
+    /// Nothing moves it.
+    Rest
+    /// A finger, a touchpad or the scroll bar moves it.
+    Drag
+    /// It goes on by itself after that, or because the app wants it somewhere.
+    Glide
+}
+
+/// How a node is scrolled right now. How far is `View.scroll_of`.
+@derive(Copy, Eq) pub struct ScrollState {
+    pub phase: ScrollPhase = .Rest
+    /// How far it is pulled past an edge: below zero past the left or the top, above zero past the right or the
+    /// bottom.
+    pub past: layout.Point = layout.Point {}
+    /// In points per second.
+    pub speed: layout.Point = layout.Point {}
+}
+
+/// How the scrolling node called `key` in this container is scrolled right now.
+pub fn View.scroll_state<Msg>(mut v: View<Msg>, key: str) -> ScrollState {
+    let id = v.id_of(key)
+    v.scroll_state_of(id)
+}
+
+/// `scroll_state` for the node `id`.
+pub fn View.scroll_state_of<Msg>(mut v: View<Msg>, id: u64) -> ScrollState {
+    let _ = v.mem.state_seen.insert(id)
+    v.mem.scrolling.lookup(id) ?? ScrollState {}
+}
+
+/// Makes a message of each change of how the scrolling node called `key`, declared just before, is scrolled: a finger
+/// begins to scroll it, lets go, and it comes to rest.
+pub fn View.on_scrolling<Msg>(mut v: View<Msg>, key: str, send: (ScrollState) -> Msg) {
+    let .Some(id) = v.latest(key) else { return }
+    let _ = v.amend(id) { mut n => n.wants |= WANTS_SCROLL_STATE }
+    if v.event is .Some(e) && e.id == id && e.input is .Scrolling(now) { v.send(send(now)) }
+}
+
+/// Sends `msg` when the user pulls the scrolling node called `key`, declared just before, at least `far` points past
+/// its top and lets go: for a list that loads anew. `scroll_state` says how far it is pulled in the meantime, for a
+/// sign that the app draws there.
+pub fn View.on_pull<Msg>(mut v: View<Msg>, key: str, far: f64, move msg: Msg) {
+    let .Some(id) = v.latest(key) else { return }
+    let _ = v.amend(id) { mut n =>
+        n.wants |= WANTS_SCROLL_STATE
+        if n.content is .Scroll(axes) { n.content = .Scroll(ScrollAxes { bounce: .Always, ..axes }) }
+    }
+    if v.mem.let_go is .Some(l) && l.0 == id && v.event is .Some(e) && e.id == id && e.input is .Scrolling(_) && -l.1.y >= far { v.send(move msg) }
+}
+
+/// How many times its size the scrolling node `id` shows its content, for one that the user may zoom.
+pub fn View.zoom_of<Msg>(mut v: View<Msg>, id: u64) -> f64 {
+    v.mem.follow_scroll(id)
+    v.mem.zooms.lookup(id) ?? 1.0
+}
+
+/// Shows the content of the scrolling node at a path of keys `zoom` times its size, between what its `ScrollAxes`
+/// allow, with the point `at` of the content in the middle, or what is there now.
+pub fn Cx.zoom_to<Msg>(mut cx: Cx<Msg>, path: [str], zoom: f64, at: Option<layout.Point> = .None, smooth: bool = true) {
+    cx.commands.push(.ZoomAt { id: id_in(cx.at, path), zoom, at, smooth })
+}
+
+/// Where something is shown that is scrolled to.
+@derive(Copy, Eq, Show) pub enum ScrollAlign {
+    /// As little as it takes to show it, and nothing if it shows.
+    Nearest
+    Start
+    Center
+    End
+}
+
+/// How `Cx.reveal` scrolls.
+@derive(Copy, Eq) pub struct RevealOptions {
+    /// Where it comes to stand from the top to the bottom, and from the left to the right.
+    pub down: ScrollAlign = .Nearest
+    pub across: ScrollAlign = .Nearest
+    /// Room to leave around it.
+    pub margin: f64 = 0.0
+    pub smooth: bool = true
+}
+
+/// The offset that shows what is `from` points into the content and `size` long as `place` says.
+priv fn placed_at(from: f64, size: f64, page: f64, now: f64, place: ScrollAlign) -> f64 {
+    let end = from + size - page
+    match place {
+        .Start => from
+        .Center => from + (size - page) / 2.0
+        .End => end
+        .Nearest => {
+            let before = from < now
+            let after = end > now
+            // One that is larger than the page and shows on both sides stays.
+            if before == after { now } else if before == (size <= page) { from } else { end }
+        }
+    }
+}
+
+/// Turns commands about places into those that a host knows.
+fn Scene.find_places(s: Scene, mut commands: Vec<Command>) {
+    if !commands.any({ c => c is .RevealAt { .. } | .ZoomAt { .. } }) { return }
+    let out: Vec<Command> = []
+    for c in std.mem.take(mut commands) {
+        match c {
+            .RevealAt { id, how } => out.append_move(s.reveal_at(id, how))
+            .ZoomAt { id, zoom, at, smooth } => if s.zoom_at(id, zoom, at, smooth) is .Some(done) { out.push(done) }
+            _ => out.push(c.clone())
+        }
+    }
+    commands = move out
+}
+
+/// What scrolls the nodes around `id` until it is where `how` says, the innermost first.
+priv fn Scene.reveal_at(s: Scene, id: u64, how: RevealOptions) -> Vec<Command> {
+    let out: Vec<Command> = []
+    let .Some(start) = s.find(id) else { return move out }
+    let i = start
+    let margin = if how.margin.is_finite() { how.margin } else { 0.0 }
+    // Where it is inside of the node at `i`, as that is scrolled in the end.
+    let box = layout.Rect { x: -margin, y: -margin, w: s.nodes[i].frame.w + 2.0 * margin, h: s.nodes[i].frame.h + 2.0 * margin }
+    while i != 0 && s.nodes[i].parent != 0 {
+        let f = s.nodes[i].frame
+        box.x += f.x
+        box.y += f.y
+        i = s.nodes[i].up
+        let n = s.nodes[i]
+        let .Scroll(axes) = n.content else { continue }
+        let zoom = s.mem.zooms.lookup(n.id) ?? 1.0
+        box = layout.Rect { x: box.x * zoom, y: box.y * zoom, w: box.w * zoom, h: box.h * zoom }
+        let now = s.mem.scroll(n.id)
+        // What shows of the content is between the borders.
+        let page_w = std.f64.max(n.frame.w - n.border.left - n.border.right, 0.0)
+        let page_h = std.f64.max(n.frame.h - n.border.top - n.border.bottom, 0.0)
+        let wanted = layout.Point {
+            x: if axes.x { placed_at(box.x - n.border.left, box.w, page_w, now.x, how.across) } else { now.x }
+            y: if axes.y { placed_at(box.y - n.border.top, box.h, page_h, now.y, how.down) } else { now.y }
+        }
+        let to = n.within_zoom(wanted, zoom)
+        if to != now { out.push(.ScrollTo { id: n.id, to, smooth: how.smooth && !s.mem.env.reduced_motion }) }
+        box.x -= to.x
+        box.y -= to.y
+    }
+    move out
+}
+
+/// `within_reach` for a node that shows its content `zoom` times its size.
+fn Node.within_zoom(n: Node, to: layout.Point, zoom: f64) -> layout.Point {
+    if zoom == 1.0 { return n.within_reach(to) }
+    let page_w = std.f64.max(n.frame.w - n.border.left - n.border.right, 0.0)
+    let page_h = std.f64.max(n.frame.h - n.border.top - n.border.bottom, 0.0)
+    layout.Point {
+        x: within(to.x, page_w, 0.0, (n.extent.w - n.border.left) * zoom)
+        y: within(to.y, page_h, 0.0, (n.extent.h - n.border.top) * zoom)
+    }
+}
+
+/// What zooms a scrolling node.
+priv fn Scene.zoom_at(s: Scene, id: u64, zoom: f64, at: Option<layout.Point>, smooth: bool) -> Option<Command> {
+    let .Some(i) = s.find(id) else { return .None }
+    let n = s.nodes[i]
+    let .Scroll(axes) = n.content else { return .None }
+    let was = s.mem.zooms.lookup(id) ?? 1.0
+    let now = s.mem.scroll(id)
+    let half = layout.Point { x: (n.frame.w - n.border.left - n.border.right) / 2.0, y: (n.frame.h - n.border.top - n.border.bottom) / 2.0 }
+    let middle = at ?? layout.Point { x: (now.x + half.x) / was, y: (now.y + half.y) / was }
+    let to_zoom = std.num.clamp(if zoom.is_finite() { zoom } else { 1.0 }, axes.zoom_min, axes.zoom_max.max(axes.zoom_min))
+    let to = n.within_zoom(layout.Point { x: middle.x * to_zoom - half.x, y: middle.y * to_zoom - half.y }, to_zoom)
+    .Some(.ZoomTo { id, zoom: to_zoom, to, smooth: smooth && !s.mem.env.reduced_motion })
+}
+
+/// Notes how a node is scrolled. Returns whether somebody hears of it or draws from it.
+fn Scene.note_scrolling(mut s: Scene, event: Event) -> bool {
+    let .Scrolling(now) = event.input else { return false }
+    let .Some(i) = s.find(event.id) else { return false }
+    let was = s.mem.scrolling.lookup(event.id) ?? ScrollState {}
+    s.mem.let_go = if was.phase == .Drag && now.phase != .Drag { .Some((event.id, was.past)) } else { .None }
+    if now == (ScrollState {}) { let _ = s.mem.scrolling.remove(event.id) } else { s.mem.scrolling.insert(event.id, now) }
+    if was.phase != .Drag && now.phase == .Drag && s.nodes[i].content is .Scroll(axes) && axes.drag_keyboard == .Hides && s.is_typing() { s.mem.asked.push(.Blur) }
+    s.nodes[i].wants & WANTS_SCROLL_STATE != 0 || s.mem.state_seen.contains(event.id)
+}
+
+/// Whether the focus is where text is typed.
+priv fn Scene.is_typing(s: Scene) -> bool {
+    match s.mem.focused() { .Some(id) => s.find(id) is .Some(i) && (s.nodes[i].kind == .Input || s.nodes[i].wants & WANTS_TEXT != 0), .None => false }
+}

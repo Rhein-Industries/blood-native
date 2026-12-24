@@ -1,0 +1,247 @@
+// Ported in part from nsh crates/nsh-core/src/element/events.rs and drag.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What comes into the window from elsewhere: dropped on it or pasted into it.
+///
+///     v.on_drop("post", DropOptions { kinds: ["image/*"], links: true }) { move goods => .Dropped(move goods) }
+///
+/// Files are named, not read: one that has a path is read from there, and one that comes out of another program, such as
+/// a picture dragged out of a web page, is where the platform put it for the app.
+namespace native
+
+/// A file that was dropped or pasted.
+@derive(Eq) pub struct GoodsFile {
+    /// What to call it, without folders.
+    pub name: str = ""
+    /// Where it is. Empty while it is only dragged, in a browser, and for one that is `too_large`.
+    pub path: str = ""
+    /// Its kind as a MIME type, such as `image/png`: as the platform or the ending of the name says, empty if nobody knows.
+    pub kind: str = ""
+    /// In bytes, or negative if that is not known.
+    pub size: f64 = -1.0
+    /// An address to read it from, where files have no path.
+    pub url: str = ""
+    /// It was made for this one time, out of data that was in no file: whoever wants to keep it copies it.
+    pub temporary: bool = false
+    /// It has more bytes than `PasteOptions.most_bytes`, so nobody read it.
+    pub too_large: bool = false
+}
+
+/// All that a drag or the clipboard holds. The same thing may be there in several forms, best first for whom it is.
+@derive(Eq) pub struct Goods {
+    pub files: Vec<GoodsFile> = []
+    /// Addresses of `http` and `https`.
+    pub links: Vec<str> = []
+    pub text: str = ""
+    /// The text with its look, as another program wrote it: do not trust it.
+    pub html: str = ""
+    /// The kinds of all this as MIME types. While something is dragged that is often all there is to know.
+    pub kinds: Vec<str> = []
+}
+
+/// Whether there is nothing in it.
+pub fn Goods.is_empty(g: Goods) -> bool { g.files.is_empty() && g.links.is_empty() && g.text.is_empty() && g.html.is_empty() && g.kinds.is_empty() }
+
+/// What a node takes that is dropped on it.
+pub struct DropOptions {
+    /// Files of these kinds: `image/png`, `image/*` or `*/*` for all, also with the ending of a name: `.pdf`. None for no files.
+    pub kinds: Vec<str> = ["*/*"]
+    pub text: bool = false
+    pub links: bool = false
+    /// How many files at most, `0` for any number.
+    pub most: u64 = 0
+    pub enabled: bool = true
+}
+
+/// Whether a file is of one of `kinds`. One that nobody knows the kind of goes by its name, and while it has none it may be.
+priv fn is_kind(kinds: Vec<str>, name: str, kind: str) -> bool {
+    for k in kinds {
+        if k == "*/*" || k == "*" { return true }
+        if k.starts_with(".") {
+            let usual = kind_of(k)
+            if name.is_empty() && (usual.is_empty() || usual == kind) || !name.is_empty() && std.text.ascii_lower_str(name).ends_with(std.text.ascii_lower_str(k)) { return true }
+        } else if k.ends_with("/*") {
+            if kind.starts_with(k[..k.len() - 1]) { return true }
+        } else if kind == k { return true }
+        if kind.is_empty() && name.is_empty() { return true }
+    }
+    false
+}
+
+/// Whether what is dragged may be let go, as far as is known: with nothing told it may.
+pub fn DropOptions.takes(o: DropOptions, g: Goods) -> bool {
+    if !o.enabled { return false }
+    if g.is_empty() { return true }
+    if !g.files.is_empty() {
+        let fits = g.files.any({ f => is_kind(o.kinds, f.name, f.kind) })
+        if fits && (o.most == 0 || g.files.len() <= o.most) { return true }
+    }
+    if o.text && (!g.text.is_empty() || !g.html.is_empty()) || o.links && !g.links.is_empty() { return true }
+    // Only kinds are known: those of texts and links have names of their own.
+    if g.files.is_empty() && g.links.is_empty() && g.text.is_empty() && g.html.is_empty() {
+        for k in g.kinds {
+            let is_text = k.starts_with("text/") || k == "UTF8_STRING" || k == "STRING"
+            let is_link = k == "text/uri-list" || k == "text/x-moz-url"
+            if o.links && is_link || o.text && is_text || (!is_text || is_link) && !o.kinds.is_empty() && (is_link || is_kind(o.kinds, "", k)) { return true }
+        }
+    }
+    false
+}
+
+/// `g` without what the node does not take.
+priv fn DropOptions.sort_out(o: DropOptions, g: Goods) -> Goods {
+    let out = Goods { kinds: g.kinds.clone() }
+    for f in g.files { if is_kind(o.kinds, f.name, f.kind) && (o.most == 0 || out.files.len() < o.most) { out.files.push(f.clone()) } }
+    if o.links { out.links = g.links.clone() }
+    if o.text { out.text = g.text.clone(); out.html = g.html.clone() }
+    move out
+}
+
+/// Makes a message of what is dropped from other programs on the node called `key`, declared just before, without
+/// what it does not take. While something is dragged over the node that it takes, `v.state(key).drag_over` is set.
+pub fn View.on_drop<Msg>(mut v: View<Msg>, key: str, move options: DropOptions = DropOptions {}, send: (move Goods) -> Msg) {
+    let .Some(id) = v.latest(key) else { return }
+    if v.drop_at(id, options) is .Some(d) { v.send(send(d.0.clone())) }
+}
+
+/// `on_drop` for components, with the place inside of the node `id`.
+pub fn View.drop_at<Msg>(mut v: View<Msg>, id: u64, options: DropOptions) -> Option<(Goods, layout.Point)> {
+    if !options.enabled { return .None }
+    let _ = v.amend(id) { mut n => n.wants |= WANTS_DROP }
+    let out: Option<(Goods, layout.Point)> = .None
+    let offer: Option<bool> = .None
+    if v.event is .Some(e) && e.id == id {
+        if e.input is .Offer { what, .. } { offer = .Some(options.takes(what)) }
+        if e.input is .Drop { what, at, all } {
+            let g = if all.is_empty() { goods_of(what) } else { all.clone() }
+            out = .Some((options.sort_out(g), at))
+        }
+    }
+    if offer is .Some(takes) {
+        v.stop()
+        v.mem.refuse_drop(id, !takes)
+        v.ask(.TakeDrop(takes))
+    }
+    if out is .Some(d) {
+        v.stop()
+        if !options.takes(d.0) || d.0.files.is_empty() && d.0.links.is_empty() && d.0.text.is_empty() && d.0.html.is_empty() { return .None }
+    }
+    move out
+}
+
+/// What is dragged over the node called `key` in this container right now, as far as the system tells: for a sign that says
+/// how many pictures it are. Nothing without `on_drop`.
+pub fn View.offered<Msg>(v: View<Msg>, key: str) -> Option<Goods> {
+    match v.mem.offered { .Some(o) if o.0 == v.id_of(key) => .Some(o.1.clone()), _ => .None }
+}
+
+/// The kind that a name says by its ending, empty for one that is not among the usual ones.
+priv fn kind_of(name: str) -> str {
+    let from = name.len()
+    for i in 0..name.len() { if name.byte(i) == '.' { from = i + 1 } }
+    let end = name[from..].clone()
+    let ending = std.text.ascii_lower_str(end)
+    let kind = match ending {
+        "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", "avif" => "image/avif", "bmp" => "image/bmp"
+        "svg" => "image/svg+xml", "tif" | "tiff" => "image/tiff", "heic" => "image/heic", "ico" => "image/x-icon"
+        "mp4" | "m4v" => "video/mp4", "mov" => "video/quicktime", "webm" => "video/webm", "mkv" => "video/x-matroska", "avi" => "video/x-msvideo"
+        "mp3" => "audio/mpeg", "wav" => "audio/wav", "ogg" | "opus" => "audio/ogg", "m4a" => "audio/mp4", "flac" => "audio/flac", "aac" => "audio/aac"
+        "txt" | "log" => "text/plain", "md" => "text/markdown", "csv" => "text/csv", "html" | "htm" => "text/html", "css" => "text/css", "xml" => "application/xml"
+        "json" => "application/json", "pdf" => "application/pdf", "zip" => "application/zip", "gz" => "application/gzip"
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        _ => ""
+    }
+    kind.clone()
+}
+
+priv fn goods_of(d: Drop) -> Goods {
+    match d {
+        .Files(paths) => Goods { files: [GoodsFile { name: last_part(p), path: p.clone(), kind: kind_of(p) } for p in paths] }
+        .Text(t) => Goods { text: t.clone() }
+        .Item { .. } => Goods {}
+    }
+}
+
+/// The name at the end of a path.
+priv fn last_part(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { from = i + 1 } }
+    path[from..].clone()
+}
+
+/// The short form of what was dropped.
+fn drop_of(g: Goods) -> Drop {
+    let paths: Vec<str> = [f.path.clone() for f in g.files if !f.path.is_empty()]
+    if !paths.is_empty() { .Files(move paths) } else if !g.text.is_empty() { .Text(g.text.clone()) } else if g.links.len() > 0 { .Text(g.links[0].clone()) } else if g.files.is_empty() { .Text("") } else { .Files([]) }
+}
+
+/// Keeps a node from looking as if it took what is dragged over it.
+priv fn Memory.refuse_drop(mut m: Memory, id: u64, refuses: bool) {
+    let s = m.state(id)
+    s.drag_over = !refuses
+    if s == (State {}) { let _ = m.states.remove(id) } else { m.states.insert(id, s) }
+}
+
+/// Notes what is dragged over which node.
+fn Memory.note_offer(mut m: Memory, event: Event) {
+    match event.input {
+        .Offer { what, .. } => m.offered = .Some((event.id, what.clone()))
+        .DragOver(false) | .Drop { .. } => m.offered = .None
+        _ => {}
+    }
+}
+
+/// What a field does with what is pasted.
+pub struct PasteOptions {
+    /// The field does not put the text in by itself: the app looks at it first and gives it to `Cx.insert`.
+    pub hold: bool = false
+    /// Files with more bytes come as `too_large`, unread. `0.0` for no limit.
+    pub most_bytes: f64 = 0.0
+}
+
+/// Makes a message of what the user pastes into the node called `key`, declared just before: a field, or an editor
+/// that the app draws. A field takes the text by itself unless `hold` is set, after this message. Files and pictures it never
+/// takes: `v.on_paste("message") { move goods => .Attach(move goods) }`.
+pub fn View.on_paste<Msg>(mut v: View<Msg>, key: str, move options: PasteOptions = PasteOptions {}, send: (move Goods) -> Msg) {
+    let .Some(id) = v.latest(key) else { return }
+    let _ = v.amend(id) { mut n =>
+        n.typing.tells |= TELLS_PASTE | (if options.hold { HOLDS_PASTE } else { 0 })
+        n.typing.paste_most = options.most_bytes
+    }
+    if v.event is .Some(e) && e.id == id && e.input is .Pasted(g) {
+        let all = g.clone()
+        v.stop()
+        v.send(send(move all))
+    }
+}
+
+/// Reads what a host tells of a drag or the clipboard: parts with `\x1e` between them, each with a letter for what it is.
+fn read_goods(text: str) -> Goods {
+    let g = Goods {}
+    for part in text.split("\u{1e}") {
+        if part.is_empty() || part.byte(0) >= 0x80 { continue }
+        let rest = part[1..].clone()
+        match part.byte(0) {
+            't' => g.text = move rest
+            'h' => g.html = move rest
+            'l' => g.links.push(move rest)
+            'k' => g.kinds.push(move rest)
+            'f' => {
+                let p = rest.split("\u{1f}")
+                let path = p.get(1) ?? ""
+                let name = p.get(0) ?? ""
+                if name.is_empty() { name = last_part(path) }
+                let flags = p.get(5) ?? ""
+                let kind = p.get(2) ?? ""
+                if kind.is_empty() { kind = kind_of(name) }
+                g.files.push(GoodsFile {
+                    name: move name, path: move path, kind: move kind, size: std.num.parse_f64(p.get(3) ?? "") ?? -1.0, url: p.get(4) ?? "",
+                    temporary: flags.contains("t"), too_large: flags.contains("b"),
+                })
+            }
+            _ => {}
+        }
+    }
+    if g.kinds.is_empty() { for f in g.files { if !f.kind.is_empty() && !g.kinds.contains(f.kind) { g.kinds.push(f.kind.clone()) } } }
+    move g
+}

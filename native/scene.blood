@@ -173,6 +173,9 @@ pub struct Scene {
     priv shown: Wanted = Wanted {}
     priv has_back: bool = false
     priv way_back: Option<WayBack> = .None
+    /// The keys that the platform gives to the app first, and the field that it types into without the focus.
+    priv first_keys: Vec<TakenKey> = []
+    priv typed_to: u64 = 0
     /// The zoom that the native views were made for.
     priv zoom: f64 = 1.0
     /// How many updates in a row did not come to rest, although nothing happened. See `UNSETTLED`.
@@ -269,7 +272,9 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
         if n.wants & MODAL != 0 && i > 0 && n.look.z >= nodes[modal].look.z { modal = i }
         places.push(Place {
             id: n.id, up: if alone { NONE } else { n.up }, kind: n.kind, clips: n.look.clip || n.kind == .Scroll,
-            out: n.look.hidden || n.look.inert || n.wants & NO_POINTER != 0, modal: n.wants & MODAL != 0, z: n.look.z,
+            out: n.look.hidden || n.look.inert || n.wants & NO_POINTER != 0, hidden: n.look.hidden,
+            points: n.wants & (POINTER_INSIDE | POINTER_ITSELF | POINTER_AGAIN), slop: n.touch.slop, rank: n.rank,
+            modal: n.wants & MODAL != 0, z: n.look.z,
         })
     }
     s.mem.index = move index
@@ -338,6 +343,7 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
             let of = if up == NONE { window.w } else if nodes[i].box.position == .Absolute { padded[up] } else { inner[up] }
             nodes[i].border = sides(nodes[i].box.border, of)
             nodes[i].pad = sides(nodes[i].box.padding, of)
+            s.mem.places[i].corner = layout.Point { x: nodes[i].border.left, y: nodes[i].border.top }
             padded[i] = f.w - nodes[i].border.left - nodes[i].border.right
             inner[i] = padded[i] - nodes[i].pad.left - nodes[i].pad.right
             if nodes[i].content is .Scroll(axes) {
@@ -487,6 +493,7 @@ priv fn Scene.declare<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut Vi
     s.mem.wants_frame = false
     s.mem.wake_at = .None
     s.mem.followed.clear()
+    s.mem.state_seen.clear()
     s.mem.told.clear()
     s.mem.keys.asked[0].set(false)
     s.mem.keys.changed = false
@@ -495,6 +502,7 @@ priv fn Scene.declare<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut Vi
     let d = s.hear(.None, [], Plan {}, state, draw)
     s.mem.started = true
     join_texts(mut d.nodes)
+    if !s.mem.state_seen.is_empty() { for n in mut d.nodes { if s.mem.state_seen.contains(n.id) { n.wants |= WANTS_SCROLL_STATE } } }
     let gone = std.mem.take(mut d.gone)
     part_from(mut later, move gone, d.index, mut d.sent)
     move d
@@ -805,7 +813,7 @@ priv fn Scene.scroll_with(s: Scene, k: Key, from: u64) -> Option<Command> {
 }
 
 /// `to`, or as far as a scrolling node goes in that direction.
-priv fn Node.within_reach(n: Node, to: layout.Point) -> layout.Point {
+fn Node.within_reach(n: Node, to: layout.Point) -> layout.Point {
     let page_w = std.f64.max(n.frame.w - n.border.left - n.border.right, 0.0)
     let page_h = std.f64.max(n.frame.h - n.border.top - n.border.bottom, 0.0)
     // The extent counts from the outer corner, as the frames do.
@@ -868,6 +876,7 @@ pub fn Scene.add_asked(mut s: Scene, mut u: Update) {
         if c is .Quit { u.quit = true }
         if !(settled && c is .Focus(_)) { u.commands.push(move c) }
     }
+    s.find_places(mut u.commands)
     s.tell_platform(mut u.commands)
     u.zoom = s.mem.env.zoom
 }
@@ -942,8 +951,15 @@ pub fn Scene.send<S, Msg: Storable>(
     let event = s.steer(move given)
     // An app that was brought back hears of that before it is drawn.
     let anew = s.nodes.is_empty() && event.input is .Life(_)
+    let start: Option<u64> = if event.input is .Pointer(_) { s.follow_finger(mut event) } else { .Some(event.id) }
+    let shown = std.mem.replace(mut s.mem.touches.shown, false)
+    // Nobody hears of the finger itself, but something may have come of it.
+    let unheard = start.is_none()
+    let first = start ?? event.id
     let place: Option<u64> = if anew { .Some(0) } else { s.find(event.id) }
+    if place.is_none() && s.has_passed() { return s.deliver([], mut state, draw, on, mut later) }
     let .Some(at) = place else { return Update {} }
+    if !s.is_meant(mut event) { return if s.has_passed() { s.deliver([], mut state, draw, on, mut later) } else { Update {} } }
     // Late news of a scroll view that became something else. A field scrolls by itself.
     if event.input is .Scroll(_) && !(s.nodes[at].kind is .Scroll | .Input) { return Update {} }
     // A host tells of the text the user sees, which the app may have turned down since.
@@ -964,8 +980,24 @@ pub fn Scene.send<S, Msg: Storable>(
         s.mem.around.last_input = hand
         s.mem.look_around(s.mem.env.now)
     }
+    if unheard {
+        if s.goes_aside(event) is .Some(key) {
+            let cx = Cx.new<Msg>(s.mem.env, s.mem.regional())
+            let used = s.press_key(move key, mut state, draw, on, mut cx)
+            let u = s.deliver_with(move cx, [], mut state, draw, on, mut later)
+            u.used = used
+            return u
+        }
+        return if s.has_passed() || other_hand || shown { s.deliver([], mut state, draw, on, mut later) } else { Update {} }
+    }
+    if s.zoom_by_wheel(event) {
+        let u = s.deliver([], mut state, draw, on, mut later)
+        u.used = true
+        return u
+    }
     // Most scrolling is the platform's business alone.
-    if event.input is .Scroll(_) && !s.mem.follows_scroll(event.id) { return Update {} }
+    if event.input is .Scroll(_) | .Zoomed(_) && !s.mem.follows_scroll(event.id) { return Update {} }
+    if event.input is .Scrolling(_) && !s.note_scrolling(event) { return Update {} }
     let told = is_told(event.input)
     let mirrored = event.input is .Text(_) | .Toggle(_) | .Number(_)
     if !told && s.is_shut(at) { return s.deliver([], mut state, draw, on, mut later) }
@@ -987,7 +1019,9 @@ pub fn Scene.send<S, Msg: Storable>(
     let chord = s.mem.keys.pending.waiting()
     let id = event.id
     let page: Vec<u64> = [ROOT]
-    let (path, near) = if event.input is .Key(_) || id != ROOT { s.key_way(id) } else { (move page, 1u64) }
+    let (path, near) = if event.input is .Key(_) || first != ROOT { s.key_way(first) } else { (move page, 1u64) }
+    let aside = s.goes_aside(event)
+    let leaves = event.input is .Submit && s.nodes[at].typing.on_return == .SendAndLeave
     let ahead = s.look_ahead(event, path, near)
     s.let_go(ahead.first, id, mut state, draw, on, mut cx)
     let key: Option<Key> = match event.input { .Key(k) if k.down => .Some(k.clone()), _ => .None }
@@ -999,6 +1033,15 @@ pub fn Scene.send<S, Msg: Storable>(
     let Drawn { sent, looked, taker, .. } = s.hear(.Some(move event), move path, move plan, state, draw)
     s.after_key(move ahead, taker, id)
     let turned = taker == .Nobody && back is .Some(k) && s.turn_back(k, id)
+    if taker == .Nobody && move aside is .Some(k) {
+        for msg in move sent { on(mut state, move msg, mut cx) }
+        let used = s.press_key(move k, mut state, draw, on, mut cx)
+        s.mem.told.truncate(asked)
+        s.mem.texts.asked.clear()
+        let u = s.deliver_with(move cx, [], mut state, draw, on, mut later)
+        u.used = used
+        return u
+    }
     // Where an event points is a place in what the user saw.
     let asks = !s.mem.questions.is_empty()
     if asks { let _ = s.mem.answer(s.nodes, s.sizes) }
@@ -1006,10 +1049,17 @@ pub fn Scene.send<S, Msg: Storable>(
     s.mem.told.truncate(asked)
     s.mem.texts.asked.clear()
     // Neither the app nor what is remembered of the user's hands changed, nor what a view shows.
-    let idle = taker == .Nobody && !told && !mirrored && !looked && !chord && !asks && !other_hand && sent.is_empty() && !s.has_more(cx)
+    let idle = taker == .Nobody && !told && !mirrored && !looked && !shown && !chord && !asks && !other_hand && sent.is_empty() && !s.has_more(cx)
     let u = if idle { Update {} } else { s.deliver_with(move cx, move sent, mut state, draw, on, mut later) }
     u.used = turned || taker != .Nobody
+    if leaves && !moves_focus(u.commands) && s.focus_on.is_none() { u.commands.push(.Blur) }
     if taker == .Nobody && !turned && key is .Some(k) {
+        if s.jumps_to(k) is .Some(field) {
+            u.commands.push(.Focus(field))
+            u.commands.push(.Insert { id: field, text: k.text.clone() })
+            u.used = true
+            return u
+        }
         if k.key == "Tab" && (k.mods == 0 || k.mods == SHIFT) && s.tab(k.mods == SHIFT) { u.used = true }
         if s.scroll_with(k, id) is .Some(command) {
             u.commands.push(command)
@@ -1017,6 +1067,65 @@ pub fn Scene.send<S, Msg: Storable>(
         }
     }
     u
+}
+
+/// Whether something waits to be passed on.
+fn Scene.has_passed(s: Scene) -> bool { !s.mem.passed.is_empty() }
+
+/// Fills in what a host left out of an event. Returns `false` for one that means nothing by now: a press by a
+/// finger that has begun to drag something, or a menu where holding the finger down does something else.
+priv fn Scene.is_meant(mut s: Scene, mut event: Event) -> bool {
+    match event.input {
+        .Press { .. } => return s.place_press(mut event)
+        .Active(true) => return !s.mem.is_spent(event.id)
+        // It was told already that the press is over.
+        .Active(false) => return s.mem.is_down(event.id)
+        .Context(_) => return !s.is_long_press(event.id)
+        .Wheel(given) => {
+            let w = given
+            if w.window == (layout.Point {}) {
+                let b = s.mem.bounds_of(event.id) ?? layout.Rect {}
+                w.window = layout.Point { x: b.x + w.at.x, y: b.y + w.at.y }
+            }
+            event.input = .Wheel(w)
+        }
+        .Pinch(_) => s.follow_pad(mut event)
+        .Key(given) => {
+            let k = given.clone()
+            if k.time == 0.0 { k.time = s.mem.env.now }
+            k.in_latin(s.mem.env)
+            event.input = .Key(move k)
+        }
+        .Offer { .. } | .DragOver(_) | .Drop { .. } => s.mem.note_offer(event)
+        _ => {}
+    }
+    true
+}
+
+/// The key that a button at the side of a mouse stands for, where nobody has another use for it.
+priv fn Scene.goes_aside(s: Scene, event: Event) -> Option<Event> {
+    let .Pointer(p) = event.input else { return .None }
+    if p.phase != .Down || p.button != 3 && p.button != 4 { return .None }
+    let key = if p.button == 3 { "BrowserBack" } else { "BrowserForward" }
+    .Some(Event { id: s.mem.focused() ?? ROOT, input: .Key(Key { key, mods: p.mods }) })
+}
+
+/// Has the app hear a key within an update that began with something else. Returns whether it was used.
+priv fn Scene.press_key<S, Msg: Storable>(
+    mut s: Scene, move event: Event, mut state: S, draw: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cx<Msg>) -> (), mut cx: Cx<Msg>,
+) -> bool {
+    let id = event.id
+    let .Key(key) = event.input.clone() else { return false }
+    let (path, near) = s.key_way(id)
+    let ahead = s.look_ahead(event, path, near)
+    s.let_go(ahead.first, id, mut state, draw, on, mut cx)
+    let plan = ahead.plan.clone()
+    plan.typing = s.key_focus(id).0.editing
+    plan.near = near
+    let back = key.goes_back(s.mem.env, plan.typing)
+    let taker = s.pass_through(.Some(move event), move path, move plan, mut state, draw, on, mut cx)
+    s.after_key(move ahead, taker, id)
+    taker != .Nobody || back && s.turn_back(key, id)
 }
 
 /// Draws without an event, because the time for it came or the surroundings changed. What components
@@ -1058,6 +1167,10 @@ fn Scene.deliver_with<S, Msg: Storable>(
         let now = std.mem.take(mut next)
         for msg in move now { on(mut state, move msg, mut cx) }
         s.run_queued(mut state, draw, on, mut cx)
+        s.take_edits(mut cx.commands)
+        let wanted = std.mem.take(mut s.mem.asked)
+        s.take_edits(mut wanted)
+        s.mem.asked = move wanted
         // Surroundings that the app sets itself hold for what is drawn next.
         let _ = s.mem.take_own(mut cx.commands)
         let _ = s.mem.take_asked()

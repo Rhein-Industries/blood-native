@@ -1,5 +1,5 @@
 /* What the package `system` needs from a platform. One implementation per platform: linux*.c for GTK 4
- * and D-Bus, macos*.m for AppKit. none.c is for the platforms that have none yet and says so to every request. provide.c is
+ * and D-Bus, macos*.m for AppKit, windows*.c for Win32 and WinRT. none.c is for the platforms that have none yet and says so to every request. provide.c is
  * the same everywhere.
  *
  * Everything is called on the main thread, and nothing waits for the person or for another program,
@@ -128,10 +128,13 @@ enum {
      * if it is 1, f64 the quality of a JPEG; flag "keep the format". All are turned upright. -> PICTURES */
     BN_ASK_PICTURES = 38,
     BN_ASK_PERFORM = 39, /* text: the role of a menu item, which is done as if that had been chosen */
-    /* The app starts when the person logs in: u8 0 only ask, 1 no, 2 yes -> AUTOSTART. Only macOS gets it. */
+    /* The app starts when the person logs in: u8 0 only ask, 1 no, 2 yes -> AUTOSTART. Linux never gets it. */
     BN_ASK_AUTOSTART = 40,
-    BN_ASK_COPY_DATA = 41,  /* a count and so many, each text MIME type, u32 length, the bytes */
-    BN_ASK_PASTE_DATA = 42, /* text MIME type -> DATA */
+    /* What the app opens: texts schemes; a count and so many kinds of files, each text name, texts extensions, flag
+     * "folders". Only Windows gets it. */
+    BN_ASK_LINKS = 41,
+    BN_ASK_COPY_DATA = 42,  /* a count and so many, each text MIME type, u32 length, the bytes */
+    BN_ASK_PASTE_DATA = 43, /* text MIME type -> DATA */
 };
 
 /* A menu is a count and so many entries, each after the submenu it is in:

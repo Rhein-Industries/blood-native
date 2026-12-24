@@ -2,18 +2,21 @@
 namespace base
 
 /// An app that asks for a code and writes down what it hears. A deaf one keeps its code.
-priv struct Login { code: str = "", case: str = "", deaf: bool = false, heard: Vec<str> = [] }
+priv struct Login { code: str = "", case: str = "", deaf: bool = false, narrow: bool = false, heard: Vec<str> = [] }
 priv enum LoginMsg { Code(str), Said(str) }
 
 impl rig.App<LoginMsg> for Login {
     fn draw(s: Self, mut v: native.View<LoginMsg>) {
-        let _ = v.open("login", style.new().w(400.0))
+        let _ = v.open("login", style.new().w(if s.narrow { 200.0 } else { 400.0 }))
         let o = OtpInputOptions<LoginMsg> { label: "Verification code, 6 digits", complete: .Some(.Said("complete")), focus: .Some(.Said("focus")), blur: .Some(.Said("blur")) }
         match s.case {
             "masked" => o.masked = true
             "letters" => { o.kind = .Alphanumeric; o.length = 5 }
             "off" => o.enabled = false
             "groups" => { o.groups = 2; o.separator = "–"; o.submit = .Some(.Said("submit")) }
+            "short" => o.length = 4
+            "one" => o.length = 1
+            "none" => { o.length = 0; o.groups = 0 }
             "help" => { o.title = "Code"; o.label = ""; o.description = "We sent it to your phone." }
             _ => ()
         }
@@ -27,7 +30,10 @@ impl rig.App<LoginMsg> for Login {
                 s.heard.push(x.clone())
                 if !s.deaf { s.code = move x }
             }
-            .Said(x) => s.heard.push(move x)
+            .Said(x) => {
+                if s.case == "strict" && x == "complete" { s.code = "" }
+                s.heard.push(move x)
+            }
         }
     }
 }
@@ -134,7 +140,7 @@ test "the app has the last word on the code, too" {
         assert in_cells(r) == "......" && code_field(r).text == "" && told(r) == ""
         r.app.state.deaf = true
         type_code(mut r, "7")
-        assert told(r) == "7" && in_cells(r) == "......"
+        assert told(r) == "7" && in_cells(r) == "......" && code_field(r).text == ""
     }
 }
 
@@ -202,5 +208,100 @@ test "a screen reader hears one field with its name, help and code" {
         let a = r.access(CODE)
         assert a.role == .TextField && a.label == "Code" && a.hint == "We sent it to your phone." && a.value == "12"
         assert r.access(["login", "otp", "box", "cells"]).hidden
+    }
+}
+
+test "a code that takes the place of another counts as it is, also with the same end" {
+    provide { native.Gauge.Estimate } {
+        let r = start_login("123456")
+        r.send(native.id(CODE), .Text("987656"))
+        assert told(r) == "987656, complete" && in_cells(r) == "987656"
+        r = start_login("123456")
+        r.send(native.id(CODE), .Text("223456"))
+        assert r.app.state.code == "223456"
+        // The system fills in the code after a wrong first digit.
+        r = start_login("3")
+        r.send(native.id(CODE), .Text("123453"))
+        assert told(r) == "123453, complete"
+    }
+}
+
+test "a code that is disabled while someone types tells that the focus is gone, once" {
+    provide { native.Gauge.Estimate } {
+        let r = start_login("12")
+        r.move_focus(native.id(CODE))
+        r.app.state.case = "off"
+        r.signal(.Frame)
+        assert told(r) == "focus, blur" && !r.shows(["login", "otp", "box", "cells", "group-0", "cell-2", "caret"])
+        r.send(native.id(CODE), .Focus { on: false, visible: false })
+        type_code(mut r, "3")
+        assert told(r) == "focus, blur" && r.app.patience(0.0) < 0.0
+    }
+}
+
+test "cells get narrower where there is no room for them" {
+    provide { native.Gauge.Estimate } {
+        let r = start_login("123456", "", native.Env { touch: true })
+        assert r.frame(["login", "otp", "box", "cells", "group-0", "cell-5"]).w == 44.0
+        r.app.state.narrow = true
+        r.signal(.Frame)
+        let last = r.frame(["login", "otp", "box", "cells", "group-0", "cell-5"])
+        assert last.w >= 16.0 && last.w < 30.0 && last.x + last.w <= 201.0
+    }
+}
+
+test "an app that empties a wrong code at once gets the next one from the start" {
+    provide { native.Gauge.Estimate } {
+        let r = start_login("", "strict")
+        r.send(native.id(CODE), .Text("123456"))
+        assert told(r) == "123456, complete" && in_cells(r) == "......" && code_field(r).text == ""
+        type_code(mut r, "78")
+        assert in_cells(r) == "78...." && code_field(r).text == "78"
+        type_code(mut r, "9012")
+        assert in_cells(r) == "......" && r.app.state.heard.len() == 9
+    }
+}
+
+test "the characters of the unseen field do not shine through the cells" {
+    provide { native.Gauge.Estimate } {
+        let r = start_login("12")
+        assert code_field(r).style.color == style.Palette.light().background
+    }
+}
+
+test "a code gets another length while someone types it" {
+    provide { native.Gauge.Estimate } {
+        let r = start_login("12345")
+        r.move_focus(native.id(CODE))
+        r.app.state.case = "short"
+        r.signal(.Frame)
+        assert in_cells(r, 4) == "1234" && !r.shows(["login", "otp", "box", "cells", "group-0", "cell-4"])
+        r.send(native.id(CODE), .Text("123"))
+        type_code(mut r, "9")
+        assert r.app.state.code == "1239" && r.app.state.heard[r.app.state.heard.len() - 1] == "complete"
+        // No length at all leaves nothing to type, and one cell takes one character.
+        r.app.state.case = "none"
+        r.signal(.Frame)
+        type_code(mut r, "5")
+        r.app.state.case = "one"
+        r.app.state.code = ""
+        r.signal(.Frame)
+        type_code(mut r, "5")
+        assert in_cells(r, 1) == "5" && r.app.state.code == "5"
+    }
+}
+
+test "the app's code is shown as it is" {
+    provide { native.Gauge.Estimate } {
+        let r = start_login("1a\u{1f44d}")
+        assert in_cells(r) == "1a\u{1f44d}..." && code_field(r).text == "1a\u{1f44d}"
+        type_code(mut r, "x4")
+        assert r.app.state.code == "1a\u{1f44d}4"
+        // One that is too long fills the cells and can be shortened.
+        r.app.state.code = "12345678"
+        r.signal(.Frame)
+        assert in_cells(r) == "123456"
+        r.send(native.id(CODE), .Text("1234567"))
+        assert r.app.state.code.len() <= 7 && in_cells(r) == "123456"
     }
 }

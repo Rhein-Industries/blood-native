@@ -293,17 +293,26 @@ static void add_children(BnView *v, Parts *p) {
 }
 
 /* Counts for the view and all around it. */
-static void count(BnView *v, int behind_too, int stuck) {
-    if (!behind_too && !stuck) return;
-    for (GtkWidget *w = GTK_WIDGET(v); w; w = gtk_widget_get_parent(w)) if (BN_IS_VIEW(w)) { BN_VIEW(w)->behind += (guint)behind_too; BN_VIEW(w)->stuck += (guint)stuck; }
+static void count(BnView *v, int behind_too, int stuck, int reach) {
+    if (!behind_too && !stuck && !reach) return;
+    for (GtkWidget *w = GTK_WIDGET(v); w; w = gtk_widget_get_parent(w)) if (BN_IS_VIEW(w)) { BN_VIEW(w)->behind += (guint)behind_too; BN_VIEW(w)->stuck += (guint)stuck; BN_VIEW(w)->reach += (guint)reach; }
+}
+
+static void aim_around(BnView *v) {
+    for (GtkWidget *w = GTK_WIDGET(v); w; w = gtk_widget_get_parent(w)) if (BN_IS_VIEW(w) && BN_VIEW(w) != bn_stage && !BN_VIEW(w)->is_holder) bn_view_aim(BN_VIEW(w));
 }
 
 void bn_view_count(BnView *v) {
     GtkWidget *around = gtk_widget_get_parent(GTK_WIDGET(v));
-    if (BN_IS_VIEW(around)) count(BN_VIEW(around), (int)v->behind, (int)v->stuck);
+    if (BN_IS_VIEW(around)) count(BN_VIEW(around), (int)v->behind, (int)v->stuck, (int)v->reach);
+    if (v->reach) aim_around(v);
 }
 
-void bn_view_uncount(BnView *v) { count(v, -(int)v->behind, -(int)v->stuck); }
+void bn_view_uncount(BnView *v) {
+    gboolean reach = v->reach > 0;
+    count(v, -(int)v->behind, -(int)v->stuck, -(int)v->reach);
+    if (reach) aim_around(v);
+}
 
 /* ---- a view ---- */
 
@@ -470,14 +479,13 @@ static graphene_point_t held_by(BnView *v, BnRect f) {
     for (; s && !s->holder; s = bn_owner(gtk_widget_get_parent(GTK_WIDGET(s)))) { x += s->frame.x; y += s->frame.y; }
     if (!s || !s->inner) return by;
     const BnSides *b = &p->look.border, *e = &s->look.border;
-    GtkScrolledWindow *in = GTK_SCROLLED_WINDOW(s->inner);
     float w = p->frame.w, h = p->frame.h;
     /* What scrolls has room for all that it holds. */
     if (p == s) { w = MAX(s->holder->extent_w + b->left + b->right, w); h = MAX(s->holder->extent_h + b->top + b->bottom, h); }
     const float *at = v->stick.at;
     uint8_t on = v->stick.sides;
-    if (s->scroll_x) by.x = held_along(x + f.x, f.w, x + b->left + p->pad.left, x + w - b->right - p->pad.right, (float)gtk_adjustment_get_value(gtk_scrolled_window_get_hadjustment(in)) + e->left, s->frame.w - e->left - e->right, on & 8 ? &at[3] : NULL, on & 2 ? &at[1] : NULL);
-    if (s->scroll_y) by.y = held_along(y + f.y, f.h, y + b->top + p->pad.top, y + h - b->bottom - p->pad.bottom, (float)gtk_adjustment_get_value(gtk_scrolled_window_get_vadjustment(in)) + e->top, s->frame.h - e->top - e->bottom, on & 1 ? &at[0] : NULL, on & 4 ? &at[2] : NULL);
+    if (s->how.x) by.x = held_along(x + f.x, f.w, x + b->left + p->pad.left, x + w - b->right - p->pad.right, (float)(bn_scroll_at(s, TRUE) + s->past_x) / s->zoom + e->left, (s->frame.w - e->left - e->right) / s->zoom, on & 8 ? &at[3] : NULL, on & 2 ? &at[1] : NULL);
+    if (s->how.y) by.y = held_along(y + f.y, f.h, y + b->top + p->pad.top, y + h - b->bottom - p->pad.bottom, (float)(bn_scroll_at(s, FALSE) + s->past_y) / s->zoom + e->top, (s->frame.h - e->top - e->bottom) / s->zoom, on & 1 ? &at[0] : NULL, on & 4 ? &at[2] : NULL);
     return by;
 }
 
@@ -503,7 +511,7 @@ static void measure(GtkWidget *w, GtkOrientation o, int for_size, int *min, int 
     gboolean across = o == GTK_ORIENTATION_HORIZONTAL;
     /* Only the content of a scrolling view tells GTK its size; the core decides all others. */
     BnView *s = v->is_holder ? bn_owner(gtk_widget_get_parent(w)) : NULL;
-    int size = s && (across ? s->scroll_x : s->scroll_y) ? (int)ceilf(across ? v->extent_w : v->extent_h) : 0;
+    int size = s && bn_scrolls(s, across) ? (int)ceilf((across ? v->extent_w : v->extent_h) * s->zoom) : 0;
     *min = *nat = size;
     *min_base = *nat_base = -1;
 }
@@ -515,9 +523,12 @@ static void size_allocate(GtkWidget *w, int width, int height, int baseline) {
     (void)baseline;
     BnView *v = BN_VIEW(w);
     float dx = 0, dy = 0;
+    GskTransform *moved = NULL; /* what is pulled past an edge or zoomed */
     if (v->is_holder) {
         BnView *s = bn_owner(gtk_widget_get_parent(w));
         if (s) { dx = s->look.border.left; dy = s->look.border.top; }
+        if (s && (s->past_x != 0 || s->past_y != 0)) moved = gsk_transform_translate(moved, &GRAPHENE_POINT_INIT(-(float)s->past_x, -(float)s->past_y));
+        if (s && s->zoom != 1) moved = gsk_transform_scale(moved, s->zoom, s->zoom);
     }
     /* Only what it does to its children counts here, and that is gone when something is flat. */
     BnLook own = current_look(v);
@@ -527,7 +538,7 @@ static void size_allocate(GtkWidget *w, int width, int height, int baseline) {
         if (BN_IS_VIEW(c)) {
             BnRect f = current_frame(BN_VIEW(c));
             gsk_transform_unref(BN_VIEW(c)->placed);
-            BN_VIEW(c)->placed = child_transform(BN_VIEW(c), f, dx, dy, bn_perspective(NULL, &own, (float)width, (float)height));
+            BN_VIEW(c)->placed = child_transform(BN_VIEW(c), f, dx, dy, bn_perspective(gsk_transform_ref(moved), &own, (float)width, (float)height));
             gtk_widget_allocate(c, whole_points(f.w), whole_points(f.h), -1, gsk_transform_ref(BN_VIEW(c)->placed));
         } else if (c == v->inner) {
             gboolean whole = v->kind == BN_KIND_SCROLL;
@@ -545,6 +556,7 @@ static void size_allocate(GtkWidget *w, int width, int height, int baseline) {
             gtk_widget_allocate(c, cw, MAX(ch, need_h), -1, gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(left, top - lift)));
         }
     }
+    gsk_transform_unref(moved);
     if (v == bn_stage) bn_root_resized(width, height);
 }
 
@@ -695,11 +707,42 @@ void bn_view_cursor(BnView *v, const char *over) {
     gtk_widget_set_cursor_from_name(GTK_WIDGET(v), over ? over : own);
 }
 
+/* Whether the pointer finds nothing of the view for a reason of its own. */
+static gboolean is_out(BnView *v) {
+    BnLook l = current_look(v);
+    return v->look.inert || v->wants & BN_NO_POINTER || bn_is_turned_away(&l);
+}
+static gboolean finds_only_itself(BnView *v) { return (v->look.rare && v->look.rare->presses == 2) || v->touch.finds == BN_FINDS_ITSELF; }
+
 void bn_view_aim(BnView *v) {
     BnView *around = bn_owner(gtk_widget_get_parent(GTK_WIDGET(v)));
-    BnLook l = current_look(v);
-    gboolean to_itself = around && around->look.rare && around->look.rare->presses == 2;
-    gtk_widget_set_can_target(GTK_WIDGET(v), !v->look.inert && !(v->wants & BN_NO_POINTER) && !to_itself && !bn_is_turned_away(&l));
+    /* Something inside may be found all the same. Then `contains` says what is not. */
+    gtk_widget_set_can_target(GTK_WIDGET(v), v->reach || !(is_out(v) || (around && finds_only_itself(around))));
+}
+
+/* The same for a view that something can be found in. */
+static gboolean is_blocked(BnView *v) {
+    for (BnView *o = v; o; o = bn_owner(gtk_widget_get_parent(GTK_WIDGET(o)))) {
+        if (o->touch.finds == BN_FINDS_ALL) return FALSE;
+        if (is_out(o) || (o != v && finds_only_itself(o))) return TRUE;
+    }
+    return FALSE;
+}
+
+static guint reaches; /* how many views can be pointed at whatever is around them */
+
+static void aim_children(BnView *v) {
+    for (GtkWidget *c = gtk_widget_get_first_child(GTK_WIDGET(bn_holder(v))); c; c = gtk_widget_get_next_sibling(c)) if (BN_IS_VIEW(c)) bn_view_aim(BN_VIEW(c));
+}
+
+void bn_view_touch(BnView *v, BnTouch t) {
+    gboolean all = t.finds == BN_FINDS_ALL, was = v->touch.finds == BN_FINDS_ALL, only = finds_only_itself(v);
+    v->touch = t;
+    v->shares = !t.for_good;
+    count(v, 0, 0, all - was);
+    reaches += (guint)(all - was);
+    if (all != was) aim_around(v);
+    if (only != finds_only_itself(v)) aim_children(v);
 }
 
 void bn_view_set_look(BnView *v, BnLook look) {
@@ -710,7 +753,7 @@ void bn_view_set_look(BnView *v, BnLook look) {
     if ((old.rare && old.rare->perspective > 0) || (look.rare && look.rare->perspective > 0)) gtk_widget_queue_allocate(GTK_WIDGET(v));
     gboolean alike = plays_alike(old.rare, look.rare);
     int behind_now = needs_behind(&look), presses = look.rare ? look.rare->presses : 0, pressed = old.rare ? old.rare->presses : 0;
-    count(v, behind_now - needs_behind(&old), 0);
+    count(v, behind_now - needs_behind(&old), 0, 0);
     v->look = look;
     if (ease) ease_from(v, at, frame);
     else rest(v);
@@ -726,7 +769,7 @@ void bn_view_set_look(BnView *v, BnLook look) {
     gtk_widget_set_overflow(w, cuts || (look.rare && look.rare->shaped) ? GTK_OVERFLOW_HIDDEN : GTK_OVERFLOW_VISIBLE);
     gtk_widget_set_visible(w, !look.hidden);
     bn_view_aim(v);
-    if ((presses == 2) != (pressed == 2)) for (GtkWidget *c = gtk_widget_get_first_child(GTK_WIDGET(bn_holder(v))); c; c = gtk_widget_get_next_sibling(c)) if (BN_IS_VIEW(c)) bn_view_aim(BN_VIEW(c));
+    if ((presses == 2) != (pressed == 2)) aim_children(v);
     if (v->kind == BN_KIND_CONTROL) bn_view_accent(v);
     redraw(v);
 }
@@ -739,7 +782,13 @@ static gboolean contains(GtkWidget *w, double x, double y) {
         if (v->frame.w <= 0 || v->frame.h <= 0) return FALSE;
         BnLook l = current_look(v);
         BnRect f = current_frame(v);
-        if ((l.rare && l.rare->presses == 1) || !bn_is_in_shape(&l, f.w, f.h, x, y)) return FALSE;
+        if ((l.rare && l.rare->presses == 1) || v->touch.finds == BN_FINDS_INSIDE || !bn_is_in_shape(&l, f.w, f.h, x, y)) return FALSE;
+        if (reaches && is_blocked(v)) return FALSE;
+        const BnSides *more = &v->touch.slop;
+        if (more->top > 0 || more->right > 0 || more->bottom > 0 || more->left > 0) {
+            double left = (double)-more->left, top = (double)-more->top, right = (double)(f.w + more->right), bottom = (double)(f.h + more->bottom);
+            if (x >= left && y >= top && x < right && y < bottom && (x < 0 || y < 0 || x > (double)f.w || y > (double)f.h)) return TRUE;
+        }
     }
     return GTK_WIDGET_CLASS(bn_view_parent_class)->contains(w, x, y);
 }
@@ -751,7 +800,7 @@ void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad, BnStick stick) {
     gboolean ease = moved && bn_eases(&v->look, BN_ANIMATE_FRAME) && can_ease(v);
     v->frame = frame;
     v->pad = pad;
-    count(v, 0, (stick.sides != 0) - (v->stick.sides != 0));
+    count(v, 0, (stick.sides != 0) - (v->stick.sides != 0), 0);
     v->stick = stick;
     if (v->stuck) bn_view_hold(v);
     if (v->inner) bn_update_bars(v);
@@ -770,9 +819,10 @@ static void dispose(GObject *o) {
     rest(v);
     stop_play(v);
     g_clear_pointer(&v->placed, gsk_transform_unref);
-    if (v->glide) gtk_widget_remove_tick_callback(GTK_WIDGET(v), v->glide);
-    v->glide = 0;
+    if (v->touch.finds == BN_FINDS_ALL) reaches--;
+    v->touch.finds = 0;
     v->press = NULL;
+    g_clear_object(&v->items);
     g_clear_object(&v->carried);
     GtkWidget *c;
     while ((c = gtk_widget_get_first_child(GTK_WIDGET(o)))) gtk_widget_unparent(c);
@@ -842,6 +892,7 @@ static void speaks_init(GtkAccessibleInterface *a) {
 }
 
 static void bn_view_init(BnView *v) {
+    v->zoom = 1;
     bn_look_plain(&v->look);
     bn_look_plain(&v->from);
 }
@@ -851,16 +902,7 @@ BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role) {
     v->id = id;
     v->kind = kind;
     v->role = role;
-    if (kind == BN_KIND_SCROLL) {
-        v->holder = g_object_new(BN_TYPE_VIEW, "accessible-role", GTK_ACCESSIBLE_ROLE_GENERIC, NULL);
-        v->holder->is_holder = TRUE;
-        GtkWidget *s = gtk_scrolled_window_new();
-        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(s), GTK_WIDGET(v->holder));
-        /* A press on something half in view must not move it away; for the keyboard the core asks. */
-        gtk_viewport_set_scroll_to_focus(GTK_VIEWPORT(gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(s))), FALSE);
-        bn_watch_scroller(v, s);
-        bn_view_set_inner(v, s);
-    }
+    if (kind == BN_KIND_SCROLL) bn_scroll_make(v);
     return v;
 }
 

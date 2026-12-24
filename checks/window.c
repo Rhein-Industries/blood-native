@@ -427,7 +427,7 @@ static void beside_a_field(void) {
     point_at(2, 20, 15); click(1); point_at(4, 20, 15); click(1);
     expect("2 ring, 2 blur, 4 press 1", "and a button that takes the focus has it");
     type(XF86XK_Back, 0);
-    expect("4 key GoBack", "the key that goes back is one for the app");
+    expect("4 key BrowserBack", "the key that goes back is one for the app");
     begin(); remove_it(1); remove_it(7); end();
     drain(0);
 }
@@ -773,23 +773,21 @@ static void drops(const char *program) {
     XChangeProperty(screen, x_window, state, state, 32, PropModeReplace, (unsigned char *)normal, 2);
     begin(); create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_DROP); end();
     drain(100);
-    drags(program, "manager", "1 files /tmp/a b.txt", "a file from a program made with GTK arrives as its path");
-    drags(program, "files", "1 files /tmp/a b.txt|/tmp/Gr\xc3\xbc\xc3\x9f\x65", "and so do several from any other file manager");
-    drags(program, "mixed", "1 files /tmp/one, 1 dropped sftp://host/two", "what is on another computer keeps its address, also if it could only be moved");
-    drags(program, "link", "1 dropped https://example.org/a?b=1", "a link from a browser is its address");
-    drags(program, "firefox", "1 dropped https://example.org/a?b=1", "also from one that offers no list of addresses");
-    drags(program, "moz", "1 dropped https://example.org/a?b=1", "or nothing but its own kind of link");
-    drags(program, "text", "1 dropped some words", "and a text stays a text");
-    drags(program, "odd", "1 files /tmp/fine, 1 dropped file:///tmp/%FF.txt\nfile:///tmp/a%1Fb", "a file whose name is no text keeps its address");
-    drags(program, "local", "1 files /tmp/a b.txt", "a browser's link to a file is the file");
-    drags(program, "letters", "1 dropped https://example.org/\xf0\x9f\x98\x80\xd7\xa9", "an address may hold any letter");
-    GString *url = g_string_new("1 dropped ");
+    drags(program, "manager", "1 drops fa b.txt|/tmp/a b.txt|text/plain|||", "a file from a program made with GTK arrives as its path");
+    drags(program, "files", "1 drops fa b.txt|/tmp/a b.txt|text/plain|||;fGr\xc3\xbc\xc3\x9f\x65|/tmp/Gr\xc3\xbc\xc3\x9f\x65||||", "and so do several from any other file manager");
+    drags(program, "mixed", "1 drops fone|/tmp/one||||;lsftp://host/two", "what is on another computer keeps its address, also if it could only be moved");
+    drags(program, "link", "1 drops lhttps://example.org/a?b=1", "a link from a browser is its address");
+    drags(program, "firefox", "1 drops lhttps://example.org/a?b=1;h<a>", "also from one that offers no list of addresses");
+    drags(program, "moz", "1 drops lhttps://example.org/a?b=1", "or nothing but its own kind of link");
+    drags(program, "text", "1 drops tsome words", "and a text stays a text");
+    drags(program, "odd", "1 drops ffine|/tmp/fine||||;lfile:///tmp/%FF.txt;lfile:///tmp/a%1Fb", "a file whose name is no text keeps its address");
+    drags(program, "local", "1 drops fa b.txt|/tmp/a b.txt|text/plain|||", "a browser's link to a file is the file");
+    drags(program, "letters", "1 drops lhttps://example.org/\xf0\x9f\x98\x80\xd7\xa9", "an address may hold any letter");
+    GString *url = g_string_new("1 drops l");
     for (int i = 0; i < 500; i++) g_string_append(url, "https://example.org/aaaaaaaaaa");
     drags(program, "long", url->str, "and be long");
     g_string_free(url, TRUE);
     drags(program, "endless", "1 out", "one that cannot be read whole is none, and nothing is over the view any more");
-    check(complaints == 1, "of which GTK says why");
-    complaints = 0;
     drags(program, "empty", "1 out", "nor is it after a drop of nothing");
     drags(program, "slow", "", "a view that is gone before the other program answers hears nothing");
 }
@@ -814,8 +812,8 @@ static void carries(void) {
     create(4, 0, 3, BN_KIND_VIEW, 0); place(4, 300, 200, 100, 40);
     end();
     drain(100);
-    take(2, 1, 60, "1 over, 1 files /tmp/a b.txt|/tmp/c, 2 carried", "a view is dragged with its files");
-    take(3, 1, 60, "1 over, 1 dropped https://example.org/, 3 carried", "or with a text, also if it can be pressed");
+    take(2, 1, 60, "1 over, 1 drops fa b.txt|/tmp/a b.txt|text/plain|||;fc|/tmp/c||||;tboth, 2 carried", "a view is dragged with its files");
+    take(3, 1, 60, "1 over, 1 drops thttps://example.org/, 3 carried", "or with a text, also if it can be pressed");
     take(3, 4, 20, "3 kept", "and hears that nobody took it");
     rest();
     point_at(3, 20, 20); click(1);

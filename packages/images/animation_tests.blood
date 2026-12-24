@@ -127,19 +127,95 @@ test "streams share their memory" {
     assert s.reserve(MAX_STREAMING - 3)
 }
 
+/// Decodes what the stream asks for, frame by frame, and gives what it asked for.
+priv fn fill(mut s: Stream<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while s.next() is .Some(i) {
+        out.push(i)
+        let _ = s.decoded(i, i * 10)
+    }
+    out
+}
+
 test "a stream decodes two frames ahead, around the end" {
-    assert next_decode(0, 0, 14) == Option.Some(1)
-    assert next_decode(0, 1, 14) == Option.Some(2)
-    assert next_decode(0, 2, 14).is_none()
-    assert next_decode(13, 13, 14) == Option.Some(0)
-    assert next_decode(13, 0, 14) == Option.Some(1)
-    assert next_decode(13, 1, 14).is_none()
-    // The clock jumped past what was decoded.
-    assert next_decode(7, 2, 14) == Option.Some(8)
-    // Two frames are all there are.
-    assert next_decode(0, 0, 2) == Option.Some(1)
-    assert next_decode(0, 1, 2).is_none()
-    assert next_decode(0, 0, 1).is_none()
+    let s: Stream<u64> = Stream.new(14, 0, 0)
+    assert fill(mut s) == [1, 2]
+    // The next one shows at once, and one more is decoded.
+    assert s.want(1, 0) == [0]
+    assert s.frame() == 10
+    assert fill(mut s) == [3]
+    for i in 2..13 {
+        let _ = s.want(i, 0)
+        let _ = fill(mut s)
+    }
+    assert s.want(13, 0) == [120]
+    assert fill(mut s) == [1]
+    assert s.want(0, 0) == [130]
+    assert s.shown() == 0 && s.frame() == 0
+}
+
+test "a stream that fell behind shows its frame until the right one is ready" {
+    let s: Stream<u64> = Stream.new(14, 0, 0)
+    assert fill(mut s) == [1, 2]
+    // The timeline skipped to 7.
+    assert s.want(7, 0) == [10, 20]
+    assert s.shown() == 0
+    assert s.next() == Option.Some(7)
+    // It went on to 9 while 7 was decoded, which nobody needs now.
+    assert s.want(9, 0).is_empty()
+    assert s.decoded(7, 70) == [70]
+    assert s.next() == Option.Some(9)
+    assert s.decoded(9, 90) == [0]
+    assert s.shown() == 9
+    // Back to the start, as when its view shows it anew.
+    assert fill(mut s) == [10, 11]
+    assert s.want(0, 0) == [100, 110]
+    assert fill(mut s) == [0, 1, 2]
+}
+
+test "short animations never decode the frame that shows" {
+    for len in 1..5u64 {
+        let s: Stream<u64> = Stream.new(len, 0, 0)
+        for at in 0..40u64 {
+            let _ = s.want(at, 0)
+            for i in fill(mut s) { assert i < len }
+            assert s.shown() == at % len
+            assert s.frame() == at % len * 10
+        }
+        // Every order of skips leaves it on the frame that was asked for.
+        for at in 0..40u64 {
+            let _ = s.want(at * at + 3 * at / 2, 0)
+            let _ = fill(mut s)
+            assert s.shown() == (at * at + 3 * at / 2) % len
+        }
+    }
+    let none: Stream<u64> = Stream.new(0, 5, 0)
+    assert none.want(9, 0).is_empty() && none.next().is_none() && none.frame() == 5
+}
+
+test "a stream stops when a frame fails or nobody asks" {
+    let s: Stream<u64> = Stream.new(5, 0, 1000)
+    assert !s.is_idle(1000 + IDLE_MS - 1)
+    assert s.is_idle(1000 + IDLE_MS)
+    let _ = s.want(1, 5000)
+    assert !s.is_idle(5000 + IDLE_MS - 1)
+    s.fail_frame()
+    assert s.next().is_none()
+    assert s.decoded(1, 10) == [10]
+    assert s.shown() == 0
+}
+
+test "frames that are all kept always fit" {
+    for (w, h) in [(8192u32, 1u32), (8192, 2), (8192, 3), (1, 8192), (5, 7000), (4096, 4096), (333, 777), (1, 1), (100000, 3)] {
+        for count in [1u64, 2, 7, 60, 599, 600, 100000] {
+            for longest in [0u32, 1, 100, 1000, 8192, 4294967295] {
+                let .All { longest: side } = holding(Pixels { w, h }, longest, count, false) else { assert false }
+                let size = scaled(Pixels { w, h }, side)
+                assert size.w.to_u64() * size.h.to_u64() * 4 * std.num.min(count, MAX_FRAMES) <= MAX_CACHED
+                assert side >= 1
+            }
+        }
+    }
 }
 
 test "an animation follows the clock" {

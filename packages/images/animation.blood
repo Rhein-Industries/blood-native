@@ -146,12 +146,16 @@ pub fn scaled(size: Pixels, longest: u32) -> Pixels {
 /// too much, and else kept as small as it takes to fit.
 pub fn holding(natural: Pixels, longest: u32, count: u64, stream: bool) -> Holding {
     let size = scaled(natural, longest)
-    let total = size.w.to_u64() * size.h.to_u64() * 4 * std.num.min(count, MAX_FRAMES)
+    let total = kept_bytes(size, count)
     if total <= MAX_CACHED { return .All { longest: size.longest() } }
     if stream && working_bytes(natural, longest) is .Some(working) { return .Stream { longest: size.longest(), working } }
-    let side = size.longest().to_f64() * (MAX_CACHED.to_f64() / total.to_f64()).sqrt()
-    .All { longest: std.num.max(side.floor().to_u32(), 1) }
+    let side = std.num.max((size.longest().to_f64() * (MAX_CACHED.to_f64() / total.to_f64()).sqrt()).floor().to_u32(), 1)
+    // The short side is rounded, so a long and thin image may still be over.
+    while side > 1 && kept_bytes(scaled(natural, side), count) > MAX_CACHED { side -= 1 }
+    .All { longest: side }
 }
+
+priv fn kept_bytes(size: Pixels, count: u64) -> u64 { size.w.to_u64() * size.h.to_u64() * 4 * std.num.min(count, MAX_FRAMES) }
 
 /// What streaming an animation takes: its decoder's own frames and the frames held, all at 4 bytes
 /// a pixel. `.None` when that is more than `MAX_STREAMING` allows.
@@ -181,18 +185,87 @@ pub fn Streams.release(mut s: Streams, working: u64) {
     s.used = s.used.saturating_sub(working)
 }
 
-/// The frame a stream decodes next while `shown` shows, given the last one it has decoded, of
-/// `len`. `.None` while it is far enough ahead.
-pub fn next_decode(shown: u64, last: u64, len: u64) -> Option<u64> {
-    if len < 2 { return .None }
-    let next = (last + 1) % len
-    // How far ahead of the shown frame that is, around the end.
-    let ahead = (next + len - shown % len) % len
-    if ahead > 0 && ahead <= AHEAD { return .Some(next) }
-    // It fell behind: decode from the frame after the shown one.
-    if (last % len + len - shown % len) % len > AHEAD { return .Some((shown + 1) % len) }
-    .None
+/// A stream that was asked for no frame this long stops decoding, and gives its memory back with
+/// `Streams.release`.
+pub const IDLE_MS: i64 = 2000
+
+/// The frames of an animation that is decoded while it plays: the one that shows and those after
+/// it that are ready. `F` is a decoded frame, or a lease on one. The functions that take a frame's
+/// place give back the frames nobody needs any more.
+pub struct Stream<F: Discard + Storable> {
+    priv len: u64
+    /// The frame the timeline is at.
+    priv wanted: u64 = 0
+    /// The frame that shows.
+    priv at: u64 = 0
+    priv frame: F
+    /// The frames after it that are decoded, in the order they play.
+    priv ready: Vec<F> = []
+    priv failed: bool = false
+    priv asked: i64
 }
+
+/// A stream of `len` frames that shows its first one, at the time `now`.
+pub fn Stream.new<F: Storable>(len: u64, move first: F, now: i64) -> Stream<F> {
+    Stream { len: std.num.max(len, 1), frame: move first, asked: now }
+}
+
+/// Asks for frame `index` at the time `now`. It shows at once if it is ready; until it is, the
+/// stream stays on the frame it has. Frames the timeline skipped go.
+pub fn Stream.want<F: Storable>(mut s: Stream<F>, index: u64, now: i64) -> Vec<F> {
+    s.wanted = index % s.len
+    s.asked = now
+    let ahead = (s.wanted + s.len - s.at) % s.len
+    let gone: Vec<F> = []
+    if ahead == 0 { return gone }
+    // When the timeline is past all that is ready, nothing of it is of use.
+    let ready = std.mem.take(mut s.ready)
+    let nth: u64 = 0
+    for frame in move ready {
+        nth += 1
+        if nth < ahead {
+            gone.push(move frame)
+        } else if nth == ahead {
+            gone.push(std.mem.replace(mut s.frame, move frame))
+            s.at = s.wanted
+        } else {
+            s.ready.push(move frame)
+        }
+    }
+    gone
+}
+
+/// The frame that shows, and its number.
+pub fn Stream.frame<F: Storable>(s: Stream<F>) -> view F { s.frame }
+pub fn Stream.shown<F: Storable>(s: Stream<F>) -> u64 { s.at }
+
+/// The frame to decode next. `.None` while it is `AHEAD` frames ahead, or a frame failed. A decoder
+/// that is past it has to start over: frames build on those before them.
+pub fn Stream.next<F: Storable>(s: Stream<F>) -> Option<u64> {
+    if s.failed || s.ready.len() >= AHEAD { return .None }
+    if s.at != s.wanted { return .Some(s.wanted) }
+    let next = (s.wanted + s.ready.len() + 1) % s.len
+    // A short animation comes around to the frame that shows.
+    if next == s.wanted { .None } else { .Some(next) }
+}
+
+/// Takes frame `index` in. It comes back when the timeline has moved past it since `next` asked for
+/// it, together with a frame it replaces.
+pub fn Stream.decoded<F: Storable>(mut s: Stream<F>, index: u64, move frame: F) -> Vec<F> {
+    if s.next() != Option.Some(index) { return [move frame] }
+    if s.at != s.wanted {
+        s.at = index
+        return [std.mem.replace(mut s.frame, move frame)]
+    }
+    s.ready.push(move frame)
+    []
+}
+
+/// A frame could not be decoded: the stream stays on the one it shows.
+pub fn Stream.fail_frame<F: Storable>(mut s: Stream<F>) { s.failed = true }
+
+/// Whether nobody asked for a frame in the last `IDLE_MS`.
+pub fn Stream.is_idle<F: Storable>(s: Stream<F>, now: i64) -> bool { now - s.asked >= IDLE_MS }
 
 // Playing -------------------------------------------------------------------------------------
 

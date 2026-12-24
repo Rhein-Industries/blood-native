@@ -54,10 +54,14 @@ pub struct View {
     pub look: Look = Look {}
     priv image: Option<Picture> = .None
     priv load: Option<Load> = .None
+    /// The longest side, in pixels, that the image that shows was last needed at.
+    priv asked: u32 = 0
     priv under: Option<Picture> = .None
     priv under_load: Option<Load> = .None
     /// The source failed, or the placeholder did: no more loads until they change.
     priv failed: bool = false
+    /// The longest side, in pixels, that could not be loaded of an image that shows smaller.
+    priv failed_side: Option<u32> = .None
     priv under_failed: bool = false
     /// When the image began to fade in.
     priv fade: Option<i64> = .None
@@ -85,6 +89,7 @@ pub fn View.set(mut v: View, move look: Look) -> bool {
         v.fade = .None
         v.playing = Timeline {}
         v.failed = false
+        v.failed_side = .None
     }
     if !same_under {
         give_back(mut v.released, std.mem.replace(mut v.under, .None))
@@ -103,17 +108,22 @@ priv fn stop(mut stopped: Vec<u64>, load: Option<Load>) {
 }
 
 /// What to load for the view, now that it is `size` points large on a screen of `scale` pixels a
-/// point. Call it after layout: a view without a size asks for nothing. It asks for its source,
-/// for its placeholder while the source is away, and for a larger or much smaller decode of a
-/// picture whose size no longer fits the view. Loads that run are not asked for again.
+/// point. Call it after each layout and each time a load ends: a view may have grown while one ran.
+/// A view without a size asks for nothing. It asks for its source, for its placeholder while the
+/// source is away, and for a larger or much smaller decode of a picture whose size no longer fits
+/// the view. Loads that run are not asked for again, nor is a size that failed.
 pub fn View.requests(mut v: View, size: layout.Size, scale: f64) -> Vec<Request> {
     let out: Vec<Request> = []
-    if size.w <= 0.0 && size.h <= 0.0 { return out }
+    if !(size.w > 0.0) && !(size.h > 0.0) { return out }
     let want = Want { size, scale, fit: v.look.fit }
     if !v.look.source.uri.is_empty() && v.load.is_none() && !v.failed {
         let due = match v.image {
             .None => true,
-            .Some(p) => needs_reload(want.longest(p.natural, p.density, v.look.source.size), p.side),
+            .Some(p) => {
+                let longest = want.longest(p.natural, p.density, v.look.source.size)
+                v.asked = longest
+                v.failed_side != Option.Some(longest) && needs_reload(longest, p.side)
+            }
         }
         if due {
             v.load = .Some(Load { id: v.next })
@@ -166,6 +176,7 @@ pub fn View.loaded(mut v: View, id: u64, move picture: Picture, now: i64) -> Vec
         return []
     }
     v.load = .None
+    v.failed_side = .None
     let first = v.image.is_none()
     let size = picture.natural.reported()
     give_back(mut v.released, std.mem.replace(mut v.image, .Some(move picture)))
@@ -185,14 +196,18 @@ pub fn View.fail_load(mut v: View, id: u64, message: str) -> Vec<Event> {
     }
     if !is_load(v.load, id) { return [] }
     v.load = .None
+    if v.image.is_some() {
+        v.failed_side = .Some(v.asked)
+        return []
+    }
     v.failed = true
-    if v.image.is_some() { return [] }
     [.Error(message.clone()), .LoadEnd]
 }
 
 /// Lets a source that failed load again.
 pub fn View.retry(mut v: View) {
     v.failed = false
+    v.failed_side = .None
     v.under_failed = false
 }
 
@@ -229,12 +244,13 @@ pub fn View.tick(mut v: View, now: i64, on_screen: bool) -> Ticked {
 @derive(Copy, Show) pub struct Ticked {
     /// The view looks different now.
     pub changed: bool = false
-    /// When to tick again. Not later than the next frame when it is this very moment. `.None`:
-    /// nothing moves.
+    /// When to tick again: `now` itself while the image fades, which means with the screen's next
+    /// frame. `.None`: nothing moves.
     pub next: Option<i64> = .None
 }
 
-/// What to draw, from the back: the placeholder, then the image. `.None`: nothing to draw yet.
+/// What to draw, from the back: the placeholder, then the image. `.None`: nothing to draw yet. The
+/// image goes to `View.place`, the placeholder to `View.place_placeholder`.
 pub struct Layers { pub placeholder: Option<Lease> = .None, pub image: Option<Lease> = .None, pub alpha: f64 = 1.0 }
 
 /// What the view draws at the time `now`. `alpha` is the image's.
@@ -250,13 +266,22 @@ pub fn View.layers(v: View, now: i64) -> Layers {
 
 /// Where the image goes in a box of `size` points, or the placeholder while it stands in.
 pub fn View.place(v: View, size: layout.Size) -> layout.Rect {
-    let natural = layout.Size {}
-    if v.image is .Some(p) {
-        natural = v.look.source.size ?? p.natural.points(p.density)
-    } else if v.under is .Some(p) {
-        if v.look.placeholder is .Some(s) { natural = s.size ?? p.natural.points(p.density) }
-    }
-    v.look.fit.place(natural, size, v.look.at)
+    if v.image is .Some(p) { return place_picture(v.look, p, v.look.source.size, size) }
+    v.place_placeholder(size)
+}
+
+/// Where the placeholder goes, also while the image fades in over it: its shape is its own.
+pub fn View.place_placeholder(v: View, size: layout.Size) -> layout.Rect {
+    let .Some(p) = v.under else { return layout.Rect { w: size.w, h: size.h } }
+    let declared: Option<layout.Size> = if v.look.placeholder is .Some(s) { s.size } else { .None }
+    place_picture(v.look, p, declared, size)
+}
+
+/// A size that a source declares counts only when it is one.
+priv fn place_picture(look: Look, p: Picture, declared: Option<layout.Size>, size: layout.Size) -> layout.Rect {
+    let natural = p.natural.points(p.density)
+    if declared is .Some(own) && usable_size(own) { natural = own }
+    look.fit.place(natural, size, look.at)
 }
 
 /// How far the source is.

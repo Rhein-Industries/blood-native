@@ -9,6 +9,16 @@ priv struct Xml {
     nodes: Vec<XmlNode> = []
     /// The first element with each id.
     ids: Map<str, u64> = Map.new()
+    /// The last one, of an id that comes again.
+    again: Map<str, u64> = Map.new()
+}
+
+/// The element that a `use` with this id means.
+priv fn used_node(x: Xml, id: str) -> Option<u64> { x.ids.get_cloned(id) }
+
+/// The element that a paint, a clip path or a marker with this id means: among several the last.
+priv fn linked_node(x: Xml, id: str) -> Option<u64> {
+    if x.again.get_cloned(id) is .Some(last) { .Some(last) } else { x.ids.get_cloned(id) }
 }
 
 priv struct XmlNode {
@@ -23,7 +33,9 @@ priv struct XmlNode {
 /// The deepest an element may be nested.
 priv const MAX_DEPTH: u64 = 256
 /// The most elements a document may have.
-priv const MAX_NODES: u64 = 1 << 18
+priv const MAX_NODES: u64 = 1 << 20
+/// The most attributes an element may have.
+priv const MAX_ATTRS: u64 = 256
 /// The longest text that entities may make of one value.
 priv const MAX_EXPANDED: u64 = 1 << 16
 
@@ -46,7 +58,7 @@ priv fn read_xml(text: str, root_only: bool) -> Xml fails { SvgError } {
 
 priv fn bad(at: u64, what: str) -> SvgError { .Invalid("$what at byte $at") }
 
-priv fn XmlReader.has(r: XmlReader, what: str) -> bool { r.s[r.pos..r.s.len()].starts_with(what) }
+priv fn XmlReader.has(r: XmlReader, what: str) -> bool { std.text.matches_at(r.s, r.pos, what) }
 
 /// Goes past the next `what`.
 priv fn XmlReader.past(mut r: XmlReader, what: str) fails { SvgError } {
@@ -156,6 +168,7 @@ priv fn XmlReader.open_tag(mut r: XmlReader, parent: Option<u64>) -> bool fails 
     r.pos += 1
     let node = XmlNode { name: r.name()?, parent }
     let at = r.tree.nodes.len()
+    let names: Vec<str> = []
     loop {
         let before = r.pos
         r.space()
@@ -163,13 +176,21 @@ priv fn XmlReader.open_tag(mut r: XmlReader, parent: Option<u64>) -> bool fails 
         let ended = r.has("/>")
         if ended || r.has(">") {
             r.pos += if ended { 2 } else { 1 }
-            for a in node.attrs { if a.0 == "id" && !r.tree.ids.contains(a.1) { r.tree.ids.insert(a.1.clone(), at) } }
+            for a in node.attrs {
+                if a.0 != "id" { continue }
+                if r.tree.ids.contains(a.1) { r.tree.again.insert(a.1.clone(), at) } else { r.tree.ids.insert(a.1.clone(), at) }
+            }
             r.tree.nodes.push(move node)
             if parent is .Some(p) { r.tree.nodes[p].children.push(at) }
             return ended
         }
         if r.pos == before { fail bad(r.pos, "a space is missing") }
+        let from = r.pos
         let (prefix, name) = r.full_name()?
+        let full = r.s[from..r.pos].clone()
+        if names.contains(full) { fail bad(from, "`$full` is given twice") }
+        if names.len() >= MAX_ATTRS { fail .TooComplex }
+        names.push(move full)
         r.space()
         if !r.has("=") { fail bad(r.pos, "`=` is missing") }
         r.pos += 1
@@ -180,7 +201,7 @@ priv fn XmlReader.open_tag(mut r: XmlReader, parent: Option<u64>) -> bool fails 
     }
 }
 
-/// A quoted value with its entities replaced and its line breaks made spaces.
+/// A quoted value with its entities replaced, and its line breaks and tabs made spaces.
 priv fn XmlReader.value(mut r: XmlReader) -> str fails { SvgError } {
     let from = r.pos + 1
     if r.pos >= r.s.len() || (r.s.byte(r.pos) != '"' && r.s.byte(r.pos) != '\'') { fail bad(r.pos, "a quoted value is missing") }
@@ -189,6 +210,9 @@ priv fn XmlReader.value(mut r: XmlReader) -> str fails { SvgError } {
     r.past(quote)?
     let raw = r.s[from..r.pos - 1].clone()
     if raw.contains("<") { fail bad(from, "`<` in a value") }
+    if raw.contains("\n") || raw.contains("\t") || raw.contains("\r") {
+        raw = raw.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    }
     r.expand(raw, from, 0)?
 }
 
@@ -271,11 +295,11 @@ priv fn XmlReader.doctype(mut r: XmlReader) fails { SvgError } {
     let at: u64 = 0
     while (try part.find_from("<!", at)) is .Ok(start) {
         at = start + 2
-        if part[at..part.len()].starts_with("--") {
+        if std.text.matches_at(part, at, "--") {
             at = (try part.find_from("-->", at)).ok() ?? part.len()
             continue
         }
-        if !part[at..part.len()].starts_with("ENTITY") { continue }
+        if !std.text.matches_at(part, at, "ENTITY") { continue }
         let inner = XmlReader { s: part, pos: at + 6 }
         inner.space()
         // `%` declares an entity for the doctype alone.

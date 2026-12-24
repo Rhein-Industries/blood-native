@@ -24,7 +24,7 @@ test "one read serves everyone who waits, then the bytes are at hand" {
     let .Some(read) = l.start() else { assert false }
     assert l.start().is_none()
     assert read.key == "http://a.org/x"
-    assert l.finish(read, b"png") == [a, b, c]
+    assert l.finish(read, b"png".to_vec()) == [a, b, c]
     assert l.ask(url("http://a.org/x"), .Normal, 1).asked is .Ready
     assert l.encoded.get_view("http://a.org/x") is .Some(bytes) && bytes.len() == 3
 }
@@ -166,4 +166,119 @@ test "bytes too large to keep are read again" {
 
 test "decodes leave a processor for the interface" {
     for (cores, n) in [(1u64, 1u64), (2, 1), (3, 2), (8, 4), (0, 1)] { assert decodes(cores).running == n }
+}
+
+test "nothing is read for an image in memory" {
+    let l = Loader {}
+    let r = l.ask(.Memory("data:image/png;key=1"), .Visible, 0)
+    assert r.asked is .Here
+    assert l.start().is_none()
+}
+
+test "a stopped download does not speak for the one that took its place" {
+    let l = Loader {}
+    let gone = wait(mut l, "http://a.org/x", .Normal, 0)
+    let .Some(old) = l.start() else { assert false }
+    assert l.cancel(gone) == Option.Some(old.id)
+    let b = wait(mut l, "http://a.org/x", .Normal, 0)
+    let .Some(new) = l.start() else { assert false }
+    assert l.progress(old, 90, 100, 1000).is_empty()
+    assert l.progress(new, 10, 100, 1000) == [b]
+    assert l.finish(old, b"late".to_vec()).is_empty()
+    assert l.progress(old, 100, 100, 2000).is_empty()
+    assert l.finish(new, b"new".to_vec()) == [b]
+    assert l.progress(new, 100, 100, 3000).is_empty()
+    assert l.reported.len() == 0
+}
+
+test "old failures are forgotten" {
+    let l = Loader {}
+    for i in 0..5000i64 {
+        let _ = wait(mut l, "http://a.org/$i", .Normal, i * 1000)
+        let .Some(read) = l.start() else { assert false }
+        let _ = l.fail_read(read, "404", i * 1000)
+    }
+    assert l.failures.len() <= 512
+    assert l.failure("http://a.org/4999", 4999001) == Option.Some("404")
+    assert l.failure("http://a.org/1", 4999001).is_none()
+}
+
+test "a queue counts right whatever comes in what order" {
+    let q = Queue.new(Slots { running: 5, per_host: 2, queued: 40 })
+    let seed: u64 = 7
+    let tickets: Vec<Ticket> = []
+    let running: Vec<Started> = []
+    for _ in 0..20000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let (what, n) = (seed / 65536 % 8, seed / 1024 % 60)
+        let need: Priority = if n % 3 == 0 { .Prefetch } else if n % 3 == 1 { .Normal } else { .Visible }
+        if what < 3 {
+            // Some keys have a host, some none.
+            if q.ask("k$n", if n % 4 == 0 { "" } else { "h${n % 4}" }, need).ticket is .Some(t) { tickets.push(t) }
+        } else if what == 3 && !tickets.is_empty() {
+            let _ = q.cancel(tickets[n % tickets.len()])
+        } else if what == 4 && !tickets.is_empty() {
+            q.set_priority(tickets[n % tickets.len()], need)
+        } else if what == 5 && !running.is_empty() {
+            let .Ok(s) = try running.remove(n % running.len()) else { assert false }
+            let _ = q.finish(s.key, s.id)
+            // Told twice, nothing happens.
+            assert q.finish(s.key, s.id).is_empty()
+        } else if q.start() is .Some(s) {
+            // Nothing that waits and could start is needed more.
+            running.push(s.clone())
+        }
+        assert q.running() == running.len()
+        assert q.running() <= 5 && q.waiting() <= 40
+        for h in 1..4u64 {
+            let count: u64 = 0
+            if q.lanes.get_view("h$h") is .Some(lane) { count = lane.running }
+            assert count <= 2
+        }
+    }
+    for t in tickets { let _ = q.cancel(t) }
+    for s in running { let _ = q.finish(s.key, s.id) }
+    assert q.running() == 0 && q.waiting() == 0
+    assert q.jobs.len() == 0 && q.tickets.len() == 0 && q.lanes.len() == 0 && q.ready.len() == 0 && q.lost.len() == 0
+    assert q.start().is_none()
+}
+
+test "a long queue is as quick as a short one" {
+    let q = Queue.new(Slots { running: 4 })
+    let tickets: Vec<Ticket> = []
+    for i in 0..30000 {
+        if q.ask("k$i", "", .Normal).ticket is .Some(t) { tickets.push(t) }
+    }
+    // Everything scrolls into view, and then half of it away.
+    for t in tickets { q.set_priority(t, .Visible) }
+    for i in 0..15000 { let _ = q.cancel(tickets[i * 2]) }
+    let done: u64 = 0
+    while q.start() is .Some(s) {
+        assert s.key == "k${done * 2 + 1}"
+        assert q.finish(s.key, s.id).len() == 1
+        done += 1
+    }
+    assert done == 15000
+    // Many who wait for one job.
+    let same: Vec<Ticket> = []
+    for _ in 0..30000 { if q.ask("one", "", .Prefetch).ticket is .Some(t) { same.push(t) } }
+    for i in 0..29999 { assert q.cancel(same[i]).is_none() }
+    let .Some(s) = q.start() else { assert false }
+    assert q.finish(s.key, s.id) == [same[29999]]
+}
+
+test "a busy host does not slow the queue down" {
+    let q = Queue.new(Slots { running: 6, per_host: 4 })
+    for i in 0..20000 { let _ = q.ask("a$i", "a.org", .Visible) }
+    for i in 0..20000 { let _ = q.ask("b$i", "b${i % 5000}.org", .Prefetch) }
+    let done: u64 = 0
+    let running: Vec<Started> = []
+    loop {
+        while q.start() is .Some(s) { running.push(s.clone()) }
+        if running.is_empty() { break }
+        let .Ok(s) = try running.pop() else { break }
+        assert q.finish(s.key, s.id).len() == 1
+        done += 1
+    }
+    assert done == 40000
 }

@@ -2,43 +2,83 @@
 namespace images
 
 /// A style sheet's rules, weakest first.
-priv struct Sheet { rules: Vec<Rule> = [] }
+priv struct Sheet {
+    rules: Vec<Rule> = []
+    /// What the rules set. Selectors in one list share theirs.
+    bodies: Vec<Vec<Pair>> = []
+    /// The rules by the id, a class or the name that an element must have, and the rest, so that an
+    /// element is held against those that may be meant for it alone.
+    by_id: Map<str, Vec<u64>> = Map.new()
+    by_class: Map<str, Vec<u64>> = Map.new()
+    by_tag: Map<str, Vec<u64>> = Map.new()
+    for_all: Vec<u64> = []
+}
 
-priv struct Rule { selector: Vec<Compound>, weight: u64, pairs: Vec<Pair> }
+priv struct Rule { selector: Vec<Compound>, weight: u64, body: u64 }
 
 /// `path.a.b#c` in a selector, and whether it must be the parent of the next one.
 priv struct Compound { tag: str = "", id: str = "", classes: Vec<str> = [], direct: bool = false }
 
 priv struct Pair { name: str, value: str, important: bool }
 
-/// Reads the rules of a style sheet. Rules for media and fonts, and those whose selectors ask for
-/// more than names, classes, ids and nesting, are left out.
-priv fn read_sheet(text: str) -> Sheet {
+/// The longest selector that is read, in parts.
+priv const MAX_PARTS: u64 = 63
+
+/// Reads the rules of a document's style sheets. Rules for media and fonts, and those whose
+/// selectors ask for more than names, classes, ids and nesting, are left out.
+priv fn read_sheets(texts: [str]) -> Sheet {
     let out = Sheet {}
+    for text in texts { read_sheet(mut out, text) }
+    // Equal weights stay in order: the later rule wins.
+    out.rules.sort_by(|a, b| std.Ord.cmp(a.weight, b.weight))
+    for i in 0..out.rules.len() {
+        let last = out.rules[i].selector.len() - 1
+        let c = out.rules[i].selector[last].clone()
+        if !c.id.is_empty() {
+            index_rule(mut out.by_id, c.id, i)
+        } else if !c.classes.is_empty() {
+            index_rule(mut out.by_class, c.classes[0], i)
+        } else if !c.tag.is_empty() {
+            index_rule(mut out.by_tag, c.tag, i)
+        } else {
+            out.for_all.push(i)
+        }
+    }
+    out
+}
+
+priv fn read_sheet(mut out: Sheet, text: str) {
     let css = without_comments(text)
     let at: u64 = 0
     while (try css.find_from("{", at)) is .Ok(open) {
+        // An `@import` ends before the rule that this brace opens.
+        while css.byte(skip_space(css, at)) == '@' && (try css.find_from(";", at)) is .Ok(semi) && semi < open { at = semi + 1 }
         let head = css[at..open].trim().clone()
         if head.starts_with("@") {
-            // An `@import` ends before the rule that this brace opens.
-            if (try css.find_from(";", at)) is .Ok(semi) && semi < open {
-                at = semi + 1
-                continue
-            }
             at = block_end(css, open)
             continue
         }
         let end = block_end(css, open)
-        let body = read_pairs(css[open + 1..std.num.max(end, open + 2) - 1])
         for part in head.split(",") {
             let .Some((selector, weight)) = read_selector(part) else { continue }
-            out.rules.push(Rule { selector: move selector, weight, pairs: body.clone() })
+            out.rules.push(Rule { selector: move selector, weight, body: out.bodies.len() })
         }
+        out.bodies.push(read_pairs(css[open + 1..std.num.max(end, open + 2) - 1]))
         at = end
     }
-    // Equal weights stay in order: the later rule wins.
-    out.rules.sort_by(|a, b| std.Ord.cmp(a.weight, b.weight))
-    out
+}
+
+/// The first byte at or after `at` that is no space.
+priv fn skip_space(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && std.text.is_ascii_space(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn index_rule(mut of: Map<str, Vec<u64>>, name: str, rule: u64) {
+    let rules = of.remove(name) ?? []
+    rules.push(rule)
+    of.insert(name.clone(), move rules)
 }
 
 priv fn without_comments(css: str) -> str {
@@ -76,7 +116,7 @@ priv fn read_pairs(body: str) -> Vec<Pair> {
             important = value[mark + 1..value.len()].trim() == "important"
             value = value[0..mark].trim()
         }
-        out.push(Pair { name: std.text.lower(part[0..colon].trim()), value: value.clone(), important })
+        out.push(Pair { name: std.text.lower(std.text.trim_matches(part[0..colon].trim(), "*")), value: value.clone(), important })
     }
     out
 }
@@ -85,9 +125,7 @@ priv fn read_pairs(body: str) -> Vec<Pair> {
 priv fn read_selector(text: str) -> Option<(Vec<Compound>, u64)> {
     let out: Vec<Compound> = []
     let weight: u64 = 0
-    let spaced = text.replace(">", " > ").replace("\n", " ").replace("\t", " ")
-    for word in spaced.split(" ") {
-        if word.is_empty() { continue }
+    for word in std.text.split_whitespace(text.replace(">", " > ")) {
         if word == ">" {
             if out.is_empty() { return .None }
             let last = out.len() - 1
@@ -100,7 +138,7 @@ priv fn read_selector(text: str) -> Option<(Vec<Compound>, u64)> {
             if i < word.len() && word.byte(i) != '.' && word.byte(i) != '#' { continue }
             let part: view str = word[from..i]
             from = i
-            if part.contains(":") || part.contains("[") || part.contains("+") || part.contains("~") { return .None }
+            if part == "." || part == "#" || part.contains(":") || part.contains("[") || part.contains("+") || part.contains("~") { return .None }
             if part.starts_with(".") {
                 c.classes.push(part[1..part.len()].clone())
                 weight += 1 << 16
@@ -114,7 +152,7 @@ priv fn read_selector(text: str) -> Option<(Vec<Compound>, u64)> {
         }
         out.push(move c)
     }
-    if out.is_empty() || out[out.len() - 1].direct { .None } else { .Some((out, weight)) }
+    if out.is_empty() || out.len() > MAX_PARTS || out[out.len() - 1].direct { .None } else { .Some((out, weight)) }
 }
 
 priv fn matches_one(x: Xml, node: u64, c: Compound) -> bool {
@@ -122,23 +160,34 @@ priv fn matches_one(x: Xml, node: u64, c: Compound) -> bool {
     if !c.id.is_empty() && !(attr(x, node, "id") is .Some(id) && id == c.id) { return false }
     if c.classes.is_empty() { return true }
     let .Some(own) = attr(x, node, "class") else { return false }
-    let own = own.to_owned()
-    for class in c.classes {
-        let found = false
-        for word in own.split(" ") { found = found || word.trim() == class }
-        if !found { return false }
-    }
+    let own = std.text.split_whitespace(own.to_owned())
+    for class in c.classes { if !own.contains(class) { return false } }
     true
 }
 
-/// Whether the first `n` parts of a selector end at `node`.
-priv fn selects(x: Xml, node: u64, selector: [Compound], n: u64) -> bool {
+/// Whether a selector ends at `node`. `work` counts the elements it was held against.
+priv fn selects(x: Xml, node: u64, selector: [Compound], mut work: u64) -> bool {
+    let n = selector.len()
+    work += 1
     if !matches_one(x, node, selector[n - 1]) { return false }
     if n == 1 { return true }
+    // From the element up. Bit `k` of `wanted`: the parts from `k` on are found below, and part
+    // `k - 1` is due here. A part that must be the parent is due once, any other from here on up.
+    let wanted: u64 = 1 << (n - 1)
     let up = x.nodes[node].parent
     while up is .Some(p) {
-        if selects(x, p, selector, n - 1) { return true }
-        if selector[n - 2].direct { return false }
+        let next: u64 = 0
+        for k in 1..n {
+            if wanted & (1 << k) == 0 { continue }
+            work += 1
+            if !selector[k - 1].direct { next = next | (1 << k) }
+            if matches_one(x, p, selector[k - 1]) {
+                if k == 1 { return true }
+                next = next | (1 << (k - 1))
+            }
+        }
+        if next == 0 { return false }
+        wanted = next
         up = x.nodes[p].parent
     }
     false
@@ -170,19 +219,46 @@ priv fn prop(p: Props, name: str) -> Option<view str> {
     .None
 }
 
-priv fn props_of(x: Xml, sheet: Sheet, node: u64) -> Props {
+/// `work` counts what it takes.
+priv fn props_of(x: Xml, sheet: Sheet, node: u64, mut work: u64) -> Props {
     let out = Props {}
+    let own = x.nodes[node].attrs.len()
+    let long: u64 = 0
+    for a in x.nodes[node].attrs { long += a.1.len() }
+    work += 1 + own * own / 8 + long / 8
     for a in x.nodes[node].attrs {
         if a.0 != "style" && a.0 != "class" && a.0 != "id" { out.put(a.0, a.1.trim(), false) }
     }
-    for r in sheet.rules {
-        if selects(x, node, r.selector, r.selector.len()) {
-            for p in r.pairs { out.put(p.name, p.value, p.important) }
+    for i in rules_for(x, sheet, node) {
+        if selects(x, node, sheet.rules[i].selector, mut work) {
+            let pairs: view Vec<Pair> = sheet.bodies[sheet.rules[i].body]
+            work += pairs.len()
+            for k in 0..pairs.len() { out.put(pairs[k].name, pairs[k].value, pairs[k].important) }
         }
     }
     if attr(x, node, "style") is .Some(style) {
         for p in read_pairs(without_comments(style)) { out.put(p.name, p.value, p.important) }
+        work += out.names.len()
     }
+    out
+}
+
+/// The rules that may be meant for `node`, weakest first.
+priv fn rules_for(x: Xml, sheet: Sheet, node: u64) -> Vec<u64> {
+    let out = sheet.for_all.clone()
+    if sheet.rules.len() == out.len() { return out }
+    if sheet.by_tag.get_view(x.nodes[node].name) is .Some(rules) { for k in 0..rules.len() { out.push(rules[k]) } }
+    if attr(x, node, "id") is .Some(id) && sheet.by_id.get_view(id) is .Some(rules) { for k in 0..rules.len() { out.push(rules[k]) } }
+    if attr(x, node, "class") is .Some(class) && !sheet.by_class.is_empty() {
+        let words = std.text.split_whitespace(class.to_owned())
+        // A class said twice counts once.
+        words.sort()
+        words.dedup()
+        for k in 0..words.len() {
+            if sheet.by_class.get_view(words[k]) is .Some(rules) { for m in 0..rules.len() { out.push(rules[m]) } }
+        }
+    }
+    out.sort()
     out
 }
 
@@ -333,8 +409,7 @@ priv fn css_of(up: Css, p: Props, around: Rule100) -> Css {
 priv fn read_dash(s: str, of: Rule100) -> Vec<f64> {
     let out: Vec<f64> = []
     let sum: f64 = 0.0
-    for word in s.replace(",", " ").split(" ") {
-        if word.trim().is_empty() { continue }
+    for word in std.text.split_whitespace(s.replace(",", " ")) {
         let .Some(n) = svg_length(word, of, .Both) else { return [] }
         if n < 0.0 { return [] }
         sum += n
@@ -349,7 +424,7 @@ priv fn read_dash(s: str, of: Rule100) -> Vec<f64> {
 
 /// Whether `paint-order` has the stroke below the fill.
 priv fn strokes_first(s: str) -> bool {
-    for word in s.split(" ") {
+    for word in std.text.split_whitespace(s) {
         if word == "stroke" { return true }
         if word == "fill" || word == "normal" { return false }
     }
@@ -411,29 +486,37 @@ priv fn is_finite(m: draw.Matrix) -> bool { (m.a + m.b + m.c + m.d + m.e + m.f).
 
 priv fn is_plain(m: draw.Matrix) -> bool { m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == 0.0 && m.f == 0.0 }
 
-/// Reads a `transform`. From the first mistake on it is left out.
+/// Reads a `transform`. One with a mistake in it does nothing.
 priv fn read_transform(s: str) -> draw.Matrix {
     let m = draw.Matrix {}
     let at: u64 = 0
     while (try s.find_from("(", at)) is .Ok(open) {
-        let .Ok(end) = try s.find_from(")", open) else { return m }
-        let n: Vec<f64> = []
-        let inside = s[open + 1..end].clone().replace(",", " ")
-        for word in inside.split(" ") {
-            let word = word.trim()
-            if word.is_empty() { continue }
-            // Style sheets write units: `10px`, `45deg`.
-            let .Some(x) = css_number(word[0..number_end(word, 0)]) else { return m }
-            n.push(x)
-        }
-        let name = std.text.trim_matches(s[at..open].clone(), ", \n\t").clone()
-        let .Some(step) = one_transform(name, n) else { return m }
-        let next = within(m, step)
-        if !is_finite(next) { return m }
-        m = next
+        let .Ok(end) = try s.find_from(")", open) else { return draw.Matrix {} }
+        // Style sheets write units: `10px`, `45deg`.
+        let .Some(n) = numbers(s[open + 1..end], true) else { return draw.Matrix {} }
+        let name = std.text.trim_matches(s[at..open].clone(), ", \n\r\t").clone()
+        let .Some(step) = one_transform(name, n) else { return draw.Matrix {} }
+        m = within(m, step)
         at = end + 1
     }
-    m
+    if is_finite(m) && std.text.trim_matches(s[at..s.len()].clone(), ", \n\r\t").is_empty() { m } else { draw.Matrix {} }
+}
+
+/// The numbers in `s`, between which there may be spaces, commas or, before a sign, nothing.
+/// `units` lets each have letters after it. `.None` when there is anything else.
+priv fn numbers(s: str, units: bool) -> Option<Vec<f64>> {
+    let out: Vec<f64> = []
+    let at: u64 = 0
+    loop {
+        while at < s.len() && (is_xml_space(s.byte(at)) || s.byte(at) == ',') { at += 1 }
+        if at >= s.len() { return .Some(out) }
+        let end = number_end(s, at)
+        if end == at { return .None }
+        let .Some(n) = css_number(s[at..end]) else { return .None }
+        out.push(n)
+        at = end
+        while units && at < s.len() && (s.byte(at) | 0x20) >= 'a' && (s.byte(at) | 0x20) <= 'z' { at += 1 }
+    }
 }
 
 priv fn one_transform(name: str, n: [f64]) -> Option<draw.Matrix> {

@@ -311,6 +311,8 @@ pub fn data_key(mime: str, bytes: [u8]) -> str {
     /// The URL a development server serves them under.
     Http(str)
     Directory(str)
+    /// Directories, the most important first. See `asset_files`.
+    Directories(Vec<str>)
 }
 
 /// Where an image's bytes are.
@@ -322,16 +324,19 @@ pub fn data_key(mime: str, bytes: [u8]) -> str {
 }
 
 /// Where `uri` points. A bundled file needs its `base`, and its query and fragment name no other
-/// file on disk. `.None` for a relative path and for a URI of another kind.
+/// file on disk. Of several directories it is the first; `asset_files` gives them all. `.None` for
+/// a relative path, for a URI of another kind, and for a bundled file whose `..` lead out of its
+/// base. Links are for the caller to resolve: it opens the file.
 pub fn resolve(uri: str, base: Option<AssetBase>) -> Option<Location> {
     if uri.starts_with("asset:/") {
-        let start: u64 = 7
-        while start < uri.len() && uri.byte(start) == '/' { start += 1 }
         let .Some(root) = base else { return .None }
+        let .Some((path, tail)) = asset_path(uri) else { return .None }
         match root {
-            .Http(url) => { return .Some(.Url(under(url, uri[start..uri.len()]))) }
-            .Directory(dir) => {
-                return .Some(.File(under(dir, uri[start..std.num.max(start, path_end(uri))])))
+            .Http(url) => { return .Some(.Url("${under(url, path)}$tail")) }
+            .Directory(dir) => { return .Some(.File(under(dir, path))) }
+            .Directories(dirs) => {
+                if dirs.is_empty() { return .None }
+                return .Some(.File(under(dirs[0], path)))
             }
         }
     }
@@ -340,6 +345,44 @@ pub fn resolve(uri: str, base: Option<AssetBase>) -> Option<Location> {
     if uri.starts_with("file:") { return file_url(uri) }
     if is_absolute(uri) { return .Some(.File(uri.clone())) }
     .None
+}
+
+/// The files a bundled `uri` may be, in the order to look for them: load the first that is there,
+/// or `resolve`'s when none is, whose failure then names it. Empty for other URIs and over HTTP.
+pub fn asset_files(uri: str, base: AssetBase) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some((path, _)) = asset_path(uri) else { return out }
+    match base {
+        .Http(_) => {}
+        .Directory(dir) => out.push(under(dir, path)),
+        .Directories(dirs) => { for dir in dirs { out.push(under(dir, path)) } }
+    }
+    out
+}
+
+/// The path of an `asset:/` URI below its base, without `.` and `..`, and its query and fragment.
+/// `.None` when it leads out of the base.
+priv fn asset_path(uri: str) -> Option<(str, str)> {
+    if !uri.starts_with("asset:/") { return .None }
+    let start: u64 = 7
+    while start < uri.len() && uri.byte(start) == '/' { start += 1 }
+    let end = std.num.max(start, path_end(uri))
+    let tail: str = uri[end..uri.len()].clone()
+    let segments: Vec<str> = []
+    let dotted = false
+    for i in start..end + 1 {
+        if i < end && !is_slash(uri.byte(i)) { continue }
+        let segment: view str = uri[start..i]
+        start = i + 1
+        let n = dots(segment)
+        dotted = dotted || n > 0
+        if n == 0 { segments.push(segment.to_owned()) }
+        if n == 2 && (try segments.pop()).is_err() { return .None }
+    }
+    if dotted { return .Some((std.text.join(segments, "/"), tail)) }
+    let first: u64 = 7
+    while first < end && uri.byte(first) == '/' { first += 1 }
+    .Some((uri[first..end].clone(), tail))
 }
 
 priv fn under(root: str, path: str) -> str {
@@ -393,8 +436,8 @@ pub fn Location.density(l: Location) -> f64 {
 /// The host a download goes to, in lower case and without its port. Empty for other places.
 pub fn Location.host(l: Location) -> str {
     let .Url(url) = l else { return "" }
-    let start = (try url.find("//")).ok() ?? 0
-    let rest: view str = url[start + 2..path_end(url)]
+    let .Ok(start) = try url.find("//") else { return "" }
+    let rest: view str = url[start + 2..std.num.max(start + 2, path_end(url))]
     let end = (try rest.find("/")).ok() ?? rest.len()
     let user = last_byte(rest, '@', 0, end)
     let from = if user is .Some(at) { at + 1 } else { 0 }
@@ -409,39 +452,14 @@ pub fn Location.host(l: Location) -> str {
     out.to_str() ?? ""
 }
 
-/// Where a redirect from `url` to `location` goes, relative or absolute. A redirect may not go
-/// from `https` down to `http`, nor to another scheme.
+/// Where a redirect from `url` to `location` goes, relative or absolute (see `resolve_url`). A
+/// redirect may not go from `https` down to `http`, nor to another scheme.
 pub fn redirect(url: str, location: str) -> str fails { RedirectRefused } {
-    let to = join(url, location)
-    if !is_http(to) || (url.starts_with("https://") && !to.starts_with("https://")) {
-        fail RedirectRefused { from: url.clone(), to }
+    let .Some(to) = resolve_url(url, location) else {
+        fail RedirectRefused { from: url.clone(), to: location.clone() }
     }
+    if same_scheme(url, "https") && !to.starts_with("https://") { fail RedirectRefused { from: url.clone(), to } }
     to
 }
 
 @derive(Eq, Show) pub struct RedirectRefused { pub from: str, pub to: str }
-
-priv fn has_scheme(uri: str) -> bool {
-    for i in 0..uri.len() {
-        let c = uri.byte(i)
-        if c == ':' { return i > 0 }
-        let letter = (c | 0x20) >= 'a' && (c | 0x20) <= 'z'
-        let other = (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
-        if !letter && !(other && i > 0) { return false }
-    }
-    false
-}
-
-/// `location` as seen from `url`.
-priv fn join(url: str, location: str) -> str {
-    if has_scheme(location) { return location.clone() }
-    let scheme = (try url.find("//")).ok() ?? 0
-    if location.starts_with("//") { return "${url[0..scheme]}$location" }
-    let end = path_end(url)
-    let root = end
-    if (try url.find_from("/", scheme + 2)) is .Ok(slash) && slash < end { root = slash }
-    if location.starts_with("/") { return "${url[0..root]}$location" }
-    if location.is_empty() { return url.clone() }
-    let folder = last_byte(url, '/', root, end) ?? root
-    "${url[0..folder]}/$location"
-}

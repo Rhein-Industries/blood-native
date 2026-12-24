@@ -893,7 +893,7 @@ static uint32_t one_step(void *app) {
     in->steps++;
     /* What one step does may lead to another. */
     int before = in->steps;
-    bn_step();
+    bn_turn();
     in->inner += in->steps - before;
     while (bn_next(0)) in->events++;
     if (in->steps < 3) return 0;
@@ -903,7 +903,7 @@ static uint32_t one_step(void *app) {
 static gboolean tick(gpointer data) {
     (void)data;
     probe(BN_EV_KEY, 0, 0, "a");
-    bn_step();
+    bn_turn();
     return G_SOURCE_CONTINUE;
 }
 /* As when the user sizes the window: a source of GTK's loop that has a loop of its own. */
@@ -925,7 +925,7 @@ static void steps_inside(gboolean end) {
     check(in.steps == 3 && in.inner == 0, "the app goes on inside a loop of the system");
     check(in.events >= 3, "and hears what is queued meanwhile");
     if (end) check(took < 5 * G_USEC_PER_SEC, "an app that ends there need not wait");
-    bn_step();
+    bn_turn();
     check(in.steps == 3, "but only while it waits");
     g_main_loop_unref(in.loop);
 }

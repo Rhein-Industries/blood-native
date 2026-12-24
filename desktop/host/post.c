@@ -1,4 +1,4 @@
-/* Posts: words for the app from code outside the window, see native/post.blood. And steps of the app
+/* Posts: words for the app from code outside the window, see native/post.blood. And turns of the app
  * inside the loops of the system. Every platform uses this file; it needs only bn_wake and bn_next from
  * the window's host. */
 #include "native_host.h"
@@ -48,29 +48,29 @@ void bn_read_post(uint8_t *out, size_t cap) {
     free(p);
 }
 
-/* ---- steps ---- */
+/* ---- turns ---- */
 
-static uint32_t (*stepper)(void *); /* set while bn_wait waits */
-static void *stepped;
-static uint32_t stepping;
+static uint32_t (*turn_of_app)(void *); /* set while bn_wait waits */
+static void *turned_app;
+static uint32_t turning;
 
-size_t bn_wait(double ms, uint32_t (*step)(void *app), void *app) {
-    stepper = step;
-    stepped = app;
+size_t bn_wait(double ms, uint32_t (*turn)(void *app), void *app) {
+    turn_of_app = turn;
+    turned_app = app;
     size_t n = bn_next(ms);
-    stepper = NULL;
+    turn_of_app = NULL;
     return n;
 }
 
-void bn_step(void) {
-    if (!stepper || stepping) return;
-    stepping = 1;
+void bn_turn(void) {
+    if (!turn_of_app || turning) return;
+    turning = 1;
     /* An app that wants to end needs bn_wait to return. */
-    if (stepper(stepped)) {
-        stepper = NULL;
+    if (turn_of_app(turned_app)) {
+        turn_of_app = NULL;
         bn_wake();
     }
-    stepping = 0;
+    turning = 0;
 }
 
-uint32_t bn_stepping(void) { return stepping; }
+uint32_t bn_turning(void) { return turning; }

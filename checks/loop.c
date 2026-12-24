@@ -11,7 +11,7 @@ static gboolean inside;
 
 static gboolean on_tick(gpointer data) {
     (void)data;
-    bn_step();
+    bn_turn();
     return G_SOURCE_CONTINUE;
 }
 

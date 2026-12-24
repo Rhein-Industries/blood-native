@@ -107,6 +107,7 @@ typedef struct {
     GArray *shades;     /* of Shade; NULL if nothing has a shadow */
     PangoLayout *solid; /* the letters without colors, as a mask; made when it is asked for */
     int most;           /* only so many lines show; 0 for all */
+    gboolean whole;     /* one line whatever the room, cut off where the box ends */
     float at;           /* where the lines are in a higher box */
     uint32_t selection; /* behind what is selected; 0 for the system's color */
     gboolean pretty;
@@ -284,6 +285,7 @@ static void read_more(PangoLayout *l, PangoAttrList *attrs, BnIn *in, const BnTe
             pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_NONE);
             pango_layout_set_height(l, -1);
             need_extras(l)->most = t->wrap ? (int)MIN(t->lines, 1000000) : 1;
+            need_extras(l)->whole = !t->wrap;
         }
     }
     if (m.at != 0) need_extras(l)->at = CLAMP(m.at, 0, 1);
@@ -347,6 +349,7 @@ static int pretty_width(PangoLayout *l, int width) {
 
 static void set_width(PangoLayout *l, int width) {
     Extras *e = extras_of(l);
+    if (e && e->whole) return;
     if (!e) { pango_layout_set_width(l, width); return; }
     if (e->pretty && e->fits != width) {
         int narrow = pretty_width(l, width);
@@ -606,7 +609,8 @@ void bn_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, doubl
         PangoLayout *l = bn_text_layout(&in, NULL, width, NULL);
         sizes_of(l, &mw, &mh, &baseline);
         double wide = ceil(mw + letter_spacing(l));
-        mw = width >= 0 ? MAX(mw, MIN(wide, width)) : wide;
+        Extras *e = extras_of(l);
+        mw = width < 0 ? wide : e && e->whole ? MIN(wide, width) : MAX(mw, MIN(wide, width));
         g_object_unref(l);
     } else if (kind == BN_KIND_INPUT) {
         BnField f = bn_field(&in);

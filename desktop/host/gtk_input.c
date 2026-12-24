@@ -219,23 +219,39 @@ static void on_click_cancel(GtkGesture *g, GdkEventSequence *s, gpointer data) {
 }
 
 /* A link opens where the pointer is let go, if that is still on it. */
-static void on_link_pressed(GtkGestureClick *g, int n, double x, double y, gpointer data) {
-    (void)n;
-    const char *url = bn_link_at(data, x, y);
-    g_object_set_data_full(G_OBJECT(g), "bn-link", g_strdup(url), g_free);
-    if (url) bn_claim(GTK_GESTURE(g));
-}
-
-static void on_link_released(GtkGestureClick *g, int n, double x, double y, gpointer data) {
-    (void)n;
-    const char *url = bn_link_at(data, x, y), *was = g_object_get_data(G_OBJECT(g), "bn-link");
-    if (url && was && strcmp(url, was) == 0) bn_push((BnEvent){.kind = BN_EV_LINK, .id = ((BnView *)data)->id, .text = url});
-}
-
 /* code: the phase in the low byte (0 down, 1 move, 2 up, 3 cancel, 4 hover), then the button. */
 static void push_pointer(BnView *v, uint32_t phase, uint32_t button, double x, double y, uint32_t mods, int clicks) {
     char at[PLACE_LEN];
     bn_push((BnEvent){.kind = BN_EV_POINTER, .id = v->id, .a = x, .b = y, .c = clicks, .mods = mods, .code = phase | button << 8, .text = window_place(v, x, y, at)});
+}
+
+/* The press is the link's own, so the gesture that tells of the pointer elsewhere does not get it. A link may look
+ * different while it is held: that is why the pointer is told here. */
+static void on_link_pressed(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+    BnView *v = data;
+    const char *url = bn_link_at(v, x, y);
+    g_object_set_data_full(G_OBJECT(g), "bn-link", g_strdup(url), g_free);
+    if (!url) return;
+    if (v->wants & BN_WANTS_POINTER) push_pointer(v, 0, 0, x, y, mods_of(GTK_EVENT_CONTROLLER(g)), n);
+    bn_claim(GTK_GESTURE(g));
+}
+
+static void on_link_released(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+    BnView *v = data;
+    char *was = g_object_steal_data(G_OBJECT(g), "bn-link");
+    if (!was) return;
+    const char *url = bn_link_at(v, x, y);
+    if (v->wants & BN_WANTS_POINTER) push_pointer(v, 2, 0, x, y, mods_of(GTK_EVENT_CONTROLLER(g)), n);
+    if (url && strcmp(url, was) == 0) bn_push((BnEvent){.kind = BN_EV_LINK, .id = v->id, .text = url});
+    g_free(was);
+}
+
+static void on_link_cancel(GtkGesture *g, GdkEventSequence *s, gpointer data) {
+    (void)s;
+    BnView *v = data;
+    char *was = g_object_steal_data(G_OBJECT(g), "bn-link");
+    if (was && v->wants & BN_WANTS_POINTER) push_pointer(v, 3, 0, 0, 0, 0, 1);
+    g_free(was);
 }
 
 static guint64 last_on; /* the view of the press before this one */
@@ -528,6 +544,7 @@ static GtkEventController *make_link_click(BnView *v) {
     gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g), GTK_PHASE_CAPTURE);
     g_signal_connect(g, "pressed", G_CALLBACK(on_link_pressed), v);
     g_signal_connect(g, "released", G_CALLBACK(on_link_released), v);
+    g_signal_connect(g, "cancel", G_CALLBACK(on_link_cancel), v);
     return GTK_EVENT_CONTROLLER(g);
 }
 static GtkEventController *make_drag(BnView *v) {

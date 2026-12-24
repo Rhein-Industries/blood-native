@@ -32,7 +32,7 @@ msgs = "\n".join(f"    {n}({n}Msg)" for _, n, _ in pages)
 names = ",\n".join(f'    ("{k}", "{t}")' for k, _, t in pages)
 draws = "\n".join(f'        "{k}" => draw_{k}(s.{k}, mut v)' for k, _, _ in pages)
 heard = "".join(f"    hear_{k}(mut v)\n" for k in hears)
-layers = ["desktop.Host"] + sorted({x.rsplit(".", 1)[0] + ".Live" for x in services if not x.startswith("std.")})
+layers = ["desktop.Host", "desktop.Bell", "system.Backend", "std.sys.Host"] + sorted({x.rsplit(".", 1)[0] + ".Live" for x in services if not x.startswith("std.")})
 call = "{ mut s, move m, mut cx => on(mut s, move m, mut cx) }" if services else "on"
 ons = "\n".join(f"        .{n}(m) => on_{k}(mut s.{k}, move m, mut cx)" for k, n, _ in pages)
 (here / "main.blood").write_text(f'''// Written by scripts/gallery.py from the pages. Do not edit by hand.
@@ -71,11 +71,12 @@ pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {clause(services)
     }}
 }}
 
-pub fn main() -> u8 needs {{ std.sys.Env }} {{
+pub fn main() -> u8 {{
     let s = State {{}}
-    let name = std.os.args().get(0) ?? ""
+    let name = provide {{ std.sys.Host }} {{ std.os.args().get(0) ?? "" }}
     if !name.is_empty() {{ s.page = move name }}
-    provide {{ {", ".join(layers)} }} {{ desktop.run<State, Msg>("Gallery", 960.0, 680.0, move s, draw, {call}) }}
+    let app = system.App {{ id: "org.blood.Gallery", name: "Gallery", height: 680.0, single: false, keeps_window: false }}
+    provide {{ {", ".join(layers)} }} {{ system.run<State, Msg>(app, move s, draw, {call}) }}
 }}
 ''')
 print(len(pages), "pages")

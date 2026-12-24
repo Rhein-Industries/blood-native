@@ -8,6 +8,8 @@
 /// - `start() -> State`: the state it starts with, in place of `State {}`.
 /// - `save(s: State) -> str` and `restore(text: str) -> State`: what a phone keeps when it ends an app that
 ///   nobody looks at, and the state that the app goes on with. Both or neither.
+/// - `do_job(move job: Job, mut t: work.Task<Msg>) -> Msg`: does what takes long on other threads, once `on` has asked
+///   for it with `work.start`. Only a desktop does it yet, and only for apps in blood-native's own workspace.
 ///
 /// `draw` and `on` may need `app.About`. On a desktop and in the terminal they may need the services of `std`
 /// too, such as `std.sys.Fs`, and with `on needs { web.Page }` the app is for the web only.
@@ -24,10 +26,17 @@ priv struct Parts {
     start: bool = false
     save: bool = false
     restore: bool = false
+    /// It has work done in the background.
+    job: bool = false
 }
 
 /// A program that was written: the package it is, from the root of the workspace, and what Blood builds.
-priv struct Written { member: str, entry: str }
+priv struct Written {
+    member: str
+    entry: str
+    /// It uses other packages than before, or lets them do more: the lock has that as well.
+    renewed: bool
+}
 
 /// The app has a program of its own for desktops, and none has to be written.
 fn Project.has_own_entry(p: Project, t: Target) -> bool { t.platform == .Desktop && !p.manifest.entry.is_empty() }
@@ -44,7 +53,7 @@ fn Project.parts(p: Project) -> Parts needs { std.sys.Fs } fails { Problem } {
     if !missing.is_empty() {
         fail Problem { message: "${p.app.name} has no public ${std.text.join(missing, ", ")} in the namespace $root. An app is a `State`, a `Msg`, a `draw` and an `on`; `root` in app.toml names another namespace that has them" }
     }
-    let out = Parts { root: move root, start: found.contains("fn start"), save: found.contains("fn save"), restore: found.contains("fn restore") }
+    let out = Parts { root: move root, start: found.contains("fn start"), save: found.contains("fn save"), restore: found.contains("fn restore"), job: found.contains("fn do_job") }
     if out.save != out.restore { fail Problem { message: "${p.app.name} has a public `${if out.save { "save" } else { "restore" }}` and no `${if out.save { "restore" } else { "save" }}`: what one writes, the other has to read" } }
     out
 }
@@ -86,13 +95,20 @@ fn Project.write_entry(p: Project, v: Voice, t: Target) -> Written needs { std.s
     if t.platform is .Web | .Android | .Ios && p.manifest.dependency("desktop") is .Some(_) {
         fail Problem { message: "${p.app.name} uses the package desktop, which is for computers only. blood-native writes the program that opens the window as well: take `main` out of the app's code, and `entry` and desktop out of its package.blood" }
     }
+    if parts.job && t.platform != .Desktop { fail Problem { message: "${p.app.name} has work done in the background (`do_job`), which blood-native does only on desktops yet" } }
+    if parts.job && origin_of(p) != .Workspace {
+        // Blood lets a package from elsewhere pass on no more than its own package.blood names, and there it is nothing.
+        fail Problem { message: "${p.app.name} has work done in the background (`do_job`). In this version only apps inside of blood-native's own workspace can have that, as its package desktop does not say yet what the work may use" }
+    }
     let member = p.cover_entries(v)?
     let platform = t.platform.name()
     let folder = "${p.folder}/$ENTRIES/$platform"
     let entry = p.entry_files(parts, t.platform)?
+    let package = "$folder/package.blood"
+    let before = read_file(package) ?? ""
     for f in entry { write_changed("$folder/${f.path}", f.text)? }
     let own = "${p.manifest.name}-$platform"
-    Written { member: "$member/$platform", entry: if t.platform is .Desktop | .Terminal { "${namespace_of(own)}.main" } else { own } }
+    Written { member: "$member/$platform", renewed: before != (read_file(package) ?? ""), entry: if t.platform is .Desktop | .Terminal { "${namespace_of(own)}.main" } else { own } }
 }
 
 /// Writes the programs that are there again. One that no longer fits the app would be in the way of `check`.
@@ -145,16 +161,23 @@ priv fn workspace_file(pins: bool) -> str {
 
 /// The package that starts the app on a platform.
 fn Project.entry_files(p: Project, parts: Parts, platform: Platform) -> Vec<NewFile> needs { std.sys.Fs } fails { Problem } {
-    [NewFile { path: "package.blood", text: p.entry_package(platform) }, NewFile { path: "main.blood", text: p.entry_code(parts, platform)? }]
+    [NewFile { path: "package.blood", text: p.entry_package(parts, platform) }, NewFile { path: "main.blood", text: p.entry_code(parts, platform)? }]
 }
 
 const MARK: str = "// Written by blood-native from app.toml at each build: changes here are lost."
 
-fn Project.entry_package(p: Project, platform: Platform) -> str {
+fn Project.entry_package(p: Project, parts: Parts, platform: Platform) -> str {
     let origin = origin_of(p)
     let own = "${p.manifest.name}-${platform.name()}"
     let c = if p.manifest.calls_c || p.manifest.deps.any({ d => d.allow_ffi }) { ", allow_ffi: true" } else { "" }
     let lines: Vec<str> = ["Dep { name: ${quote_blood(p.manifest.name)}$c }", dependency_line("app", origin), dependency_line("native", origin), dependency_line(host_of(platform), origin)]
+    // The folders of the app are worked out for it there.
+    if platform is .Desktop | .Terminal { lines.push(p.allowed_line("appdata", ["Env", "Fs"], origin)) }
+    // Work beside the window takes threads and the time. What the work itself may do, the app has said.
+    if parts.job {
+        lines[3] = lines[3].replace(", allow_ffi: true", ", caps: [.Clock, .Env, .Scheduler], allow_ffi: true")
+        lines.push(p.allowed_line("work", [], origin))
+    }
     let ffi = match platform {
         .Desktop => ""
         .Terminal => { lines.push("Dep { name: \"terminal\", source: .Blood, caps: [.Env], allow_ffi: true }"); "    ffi: Ffi {}\n" }
@@ -164,6 +187,15 @@ fn Project.entry_package(p: Project, platform: Platform) -> str {
     }
     let entry = if platform is .Desktop | .Terminal { "    entry: \"${namespace_of(own)}.main\"\n" } else { "" }
     "$MARK\nPackage {\n    name: ${quote_blood(own)}\n    version: ${quote_blood(p.app.version)}\n$entry    deps: [\n        ${std.text.join(lines, "\n        ")}\n    ]\n$ffi}\n"
+}
+
+/// The line of a package that has to be allowed something, and not less than the app allows it: `caps`, unless the app
+/// uses the package itself.
+fn Project.allowed_line(p: Project, name: str, caps: Vec<str>, origin: Origin) -> str {
+    let all = if p.manifest.dependency(name) is .Some(d) { d.caps.clone() } else { caps.clone() }
+    let line = dependency_line(name, origin)
+    if all.is_empty() { return line }
+    "${before(line, " }") ?? line.clone()}, caps: [${std.text.join(all.map { c => ".$c" }, ", ")}] }"
 }
 
 /// The package of blood-native that runs apps on a platform.
@@ -189,15 +221,18 @@ fn Project.entry_code(p: Project, parts: Parts, platform: Platform) -> str needs
     let kinds = "<$shown, ${ns}.Msg>"
     let draw = "{ s, mut v => provide { app.Known(s.about) } { s.about.draw(mut v) { mut v => ${ns}.draw(s.state, mut v) } } }"
     let on = "{ mut s, move m, mut cx => provide { app.Known(s.about) } { ${ns}.on(mut s.state, move m, mut cx) } }"
+    let (run, more, job) = if parts.job {
+        ("run_working<$shown, ${ns}.Msg, ${ns}.Job>", ", desktop.Bell, std.tasks.PoolTasks", ",\n            { move j, mut t => ${ns}.do_job(move j, mut t) }")
+    } else { ("run$kinds", "", "") }
     let code = match platform {
         .Desktop => """
 
             pub fn main() -> u8 {
-                provide { std.sys.Host, desktop.Host } {
+                provide { std.sys.Host, desktop.Host$more } {
                     let about = settings()
-                    desktop.run$kinds(about.title(), about.window.width, about.window.height, $shown { state: $start, about },
+                    desktop.$run(about.title(), about.window.width, about.window.height, $shown { state: $start, about },
                         $draw,
-                        $on)
+                        $on$job)
                 }
             }
             """

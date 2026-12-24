@@ -125,6 +125,8 @@ void bn_view_drop_content(BnView *v);
 void bn_update_bars(BnView *v);
 void bn_measure_control(BnControl c, double *w, double *h, double *baseline);
 const char *bn_link_at(BnView *v, double x, double y);
+/* How far a text that does not break its lines starts from the left of `room`: Pango aligns only lines that have a width. */
+float bn_text_shift(PangoLayout *l, float room);
 
 /* gtk_access.c */
 GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind);

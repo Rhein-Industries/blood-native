@@ -195,7 +195,7 @@ typedef struct { uint8_t kind; BnOffset inset[4]; float radius[4]; uint16_t n; B
 /* The last step applies first. Angles are degrees, moves are points. */
 enum { BN_STEP_MOVE_X, BN_STEP_MOVE_Y, BN_STEP_SCALE, BN_STEP_SCALE_X, BN_STEP_SCALE_Y, BN_STEP_ROTATE, BN_STEP_ROTATE_X,
     BN_STEP_ROTATE_Y, BN_STEP_SKEW_X, BN_STEP_SKEW_Y, BN_STEP_PERSPECTIVE };
-typedef struct { uint8_t kind; float by; } BnStep;
+typedef struct { uint8_t kind; float by; } BnTransformStep;
 /* How some of what changes does so, in place of the times of the look: the last one that has a group in `props`
  * counts. With a stiffness it moves on a spring and `ms` and `easing` say nothing. */
 typedef struct { float ms, delay; uint32_t props; float easing[4]; float stiffness, damping, mass; } BnTiming;
@@ -210,7 +210,7 @@ typedef struct {
     uint8_t presses;       /* 1: they go through the box but not through what is in it, 2: nothing in it gets them */
     BnShape shape;
     BnGradient mask;       /* the box shows as far as this is opaque */
-    BnStep *steps;         /* the whole transform, in place of `transform`, around the same origin */
+    BnTransformStep *steps;         /* the whole transform, in place of `transform`, around the same origin */
     float perspective;     /* how far the eye is from what is in the box, 0 for no depth */
     uint8_t keyframes;
     float ms, delay, easing[4], fps;
@@ -279,7 +279,7 @@ static inline BnStop *bn_stops(BnIn *in, uint16_t *n) {
     return s;
 }
 
-static inline BnGradient bn_gradient(BnIn *in) {
+static inline BnGradient bn_read_gradient(BnIn *in) {
     BnGradient g;
     g.kind = bn_u8(in); g.angle = bn_f32(in); g.x = bn_f32(in); g.y = bn_f32(in);
     g.repeating = bn_u8(in);
@@ -325,9 +325,9 @@ static inline BnRare *bn_rare(BnIn *in, uint32_t f) {
             for (int i = 0; i < 2 * r->shape.n; i++) r->shape.points[i] = bn_offset(in);
         }
     }
-    if (f & 0x40000) { r->masked = 1; r->mask = bn_gradient(in); }
+    if (f & 0x40000) { r->masked = 1; r->mask = bn_read_gradient(in); }
     if (f & 0x80000) {
-        r->steps = (BnStep *)bn_list(in, &r->n_steps, sizeof *r->steps, 5);
+        r->steps = (BnTransformStep *)bn_list(in, &r->n_steps, sizeof *r->steps, 5);
         for (int i = 0; i < r->n_steps; i++) { r->steps[i].kind = bn_u8(in); r->steps[i].by = bn_f32(in); }
     }
     if (f & 0x100000) r->perspective = bn_f32(in);
@@ -362,7 +362,7 @@ static inline BnLook bn_look(BnIn *in) {
         uint16_t n = bn_u16(in);
         l.gradients = (BnGradient *)calloc(n ? n : 1, sizeof *l.gradients);
         for (; l.n_gradients < n && !in->bad; l.n_gradients++) {
-            l.gradients[l.n_gradients] = bn_gradient(in);
+            l.gradients[l.n_gradients] = bn_read_gradient(in);
         }
     }
     if (f & 4) for (int i = 0; i < 4; i++) l.radius[i] = bn_f32(in);

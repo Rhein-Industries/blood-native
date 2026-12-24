@@ -430,15 +430,15 @@ static gboolean has_depth(void) {
 /* What is left of a look where nothing can be shown in space: boxes that are turned there are narrow. */
 static BnLook flattened(BnLook l) {
     static BnRare flat;
-    static BnStep steps[32];
+    static BnTransformStep steps[32];
     if (!l.rare || (!l.rare->n_steps && l.rare->perspective <= 0) || has_depth()) return l;
     flat = *l.rare;
     flat.perspective = 0;
     flat.steps = steps;
     flat.n_steps = MIN(l.rare->n_steps, G_N_ELEMENTS(steps));
     for (int i = 0; i < flat.n_steps; i++) {
-        BnStep s = l.rare->steps[i];
-        if (s.kind == BN_STEP_ROTATE_X || s.kind == BN_STEP_ROTATE_Y) s = (BnStep){s.kind == BN_STEP_ROTATE_X ? BN_STEP_SCALE_Y : BN_STEP_SCALE_X, cosf(s.by * (float)G_PI / 180)};
+        BnTransformStep s = l.rare->steps[i];
+        if (s.kind == BN_STEP_ROTATE_X || s.kind == BN_STEP_ROTATE_Y) s = (BnTransformStep){s.kind == BN_STEP_ROTATE_X ? BN_STEP_SCALE_Y : BN_STEP_SCALE_X, cosf(s.by * (float)G_PI / 180)};
         if (s.kind == BN_STEP_PERSPECTIVE) s.by = 0;
         steps[i] = s;
     }

@@ -429,7 +429,7 @@ static float slant(float a) { return CLAMP(remainderf(a, 180), -89, 89); }
  * of numbers. */
 static float factor(float k) { return fabsf(k) < 0.0001f ? 0.0001f : CLAMP(k, -100, 100); }
 
-static GskTransform *add_step(GskTransform *t, BnStep s) {
+static GskTransform *add_step(GskTransform *t, BnTransformStep s) {
     graphene_vec3_t axis;
     switch (s.kind) {
     case BN_STEP_MOVE_X: return gsk_transform_translate(t, &GRAPHENE_POINT_INIT(CLAMP(s.by, -BN_FAR, BN_FAR), 0));
@@ -559,7 +559,7 @@ static void mix_offsets(BnOffset *out, const BnOffset *a, const BnOffset *b, int
 }
 
 /* A flat transform as steps, or as many still ones as `like` has if it does nothing. */
-static int steps_of(const BnLook *l, const BnStep *like, int n_like, BnStep *out, int cap) {
+static int steps_of(const BnLook *l, const BnTransformStep *like, int n_like, BnTransformStep *out, int cap) {
     const BnTransform *m = &l->transform;
     if (l->rare && l->rare->n_steps) {
         int n = MIN(l->rare->n_steps, cap);
@@ -569,7 +569,7 @@ static int steps_of(const BnLook *l, const BnStep *like, int n_like, BnStep *out
     gboolean still = m->x == 0 && m->y == 0 && m->rotate == 0 && m->skew_x == 0 && m->skew_y == 0 && m->scale_x == 1 && m->scale_y == 1;
     if (still) {
         int n = MIN(n_like, cap);
-        for (int i = 0; i < n; i++) out[i] = (BnStep){like[i].kind, like[i].kind >= BN_STEP_SCALE && like[i].kind <= BN_STEP_SCALE_Y ? 1 : like[i].kind == BN_STEP_PERSPECTIVE ? like[i].by : 0};
+        for (int i = 0; i < n; i++) out[i] = (BnTransformStep){like[i].kind, like[i].kind >= BN_STEP_SCALE && like[i].kind <= BN_STEP_SCALE_Y ? 1 : like[i].kind == BN_STEP_PERSPECTIVE ? like[i].by : 0};
         return n;
     }
     /* What it has is put into the steps of the other, the first of each kind. */
@@ -578,7 +578,7 @@ static int steps_of(const BnLook *l, const BnStep *like, int n_like, BnStep *out
     for (int i = 0; i < n; i++) {
         uint8_t k = like[i].kind;
         gboolean scales = k >= BN_STEP_SCALE && k <= BN_STEP_SCALE_Y;
-        out[i] = (BnStep){k, k == BN_STEP_PERSPECTIVE ? like[i].by : k < G_N_ELEMENTS(left) ? left[k] : 0};
+        out[i] = (BnTransformStep){k, k == BN_STEP_PERSPECTIVE ? like[i].by : k < G_N_ELEMENTS(left) ? left[k] : 0};
         if (k < G_N_ELEMENTS(left)) left[k] = scales ? 1 : 0;
     }
     return n;
@@ -586,8 +586,8 @@ static int steps_of(const BnLook *l, const BnStep *like, int n_like, BnStep *out
 
 static void mix_steps(BnRare *r, const BnLook *a, const BnLook *b, float t) {
     enum { MOST = 32 };
-    BnStep x[MOST], y[MOST];
-    const BnStep *sa = a->rare ? a->rare->steps : NULL, *sb = b->rare ? b->rare->steps : NULL;
+    BnTransformStep x[MOST], y[MOST];
+    const BnTransformStep *sa = a->rare ? a->rare->steps : NULL, *sb = b->rare ? b->rare->steps : NULL;
     int na = a->rare ? a->rare->n_steps : 0, nb = b->rare ? b->rare->n_steps : 0;
     if (!na && !nb) return;
     na = steps_of(a, sb, nb, x, MOST);
@@ -598,7 +598,7 @@ static void mix_steps(BnRare *r, const BnLook *a, const BnLook *b, float t) {
     free(r->steps);
     r->steps = calloc((size_t)MAX(na, 1), sizeof *r->steps);
     r->n_steps = (uint16_t)na;
-    for (int i = 0; i < na; i++) r->steps[i] = (BnStep){x[i].kind, mix(x[i].by, y[i].by, t)};
+    for (int i = 0; i < na; i++) r->steps[i] = (BnTransformStep){x[i].kind, mix(x[i].by, y[i].by, t)};
 }
 
 static void *copy_of(const void *p, size_t n) {

@@ -1,0 +1,145 @@
+// Ported from nsh crates/nsh-platform-web/src/{storage,net}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What the page does for an app: it shows and measures, keeps values, asks servers and passes
+/// messages on. Everything here can be called where a step is made and from `on`, see `step`.
+namespace web
+
+/// The functions of the page: `App.imports` in `js/native.js`.
+pub extern service Page {
+    /// Carries out the bytes of `native.encode`.
+    fn apply(update: [u8]) = "bn_apply"
+    /// Writes width, height and baseline of a content to `out`.
+    fn measure(kind: u32, content: [u8], w: f64, h: f64, room_w: f64, mut out: [f64]) = "bn_measure"
+    /// Ends a step. `wait` is how long until something is due, in milliseconds, negative for never;
+    /// `used` says that a key was, `frame` asks for a frame and `quit` ends the app.
+    fn settle(wait: f64, used: bool, frame: bool, quit: bool) = "bn_settle"
+    /// Writes what `save` kept to `out` and returns its length, negative if there is nothing.
+    /// Writes nothing if that is more than fits.
+    fn saved(key: [u8], mut out: [u8]) -> i64 = "bn_saved"
+    /// The same for all keys, each behind its length in four bytes.
+    fn saved_keys(mut out: [u8]) -> i64 = "bn_saved_keys"
+    /// Whether the browser kept it.
+    fn save(key: [u8], value: [u8]) -> bool = "bn_save"
+    fn erase(key: [u8]) = "bn_erase"
+    /// `headers` has names and values by turns, each behind its length in four bytes.
+    fn request(name: [u8], method: [u8], url: [u8], headers: [u8], body: [u8]) = "bn_request"
+    fn cancel(name: [u8]) = "bn_cancel"
+    fn post(name: [u8], body: [u8]) = "bn_post"
+}
+
+// ---- values that stay ----
+
+/// Runs `ask` with a buffer large enough for its answer.
+priv fn answer(ask: (mut [u8]) -> i64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = [0u8 for _ in 0..1024u64]
+    while true {
+        let len = ask(mut out)
+        if len < 0 { return .None }
+        let n = len.to_u64()
+        if n <= out.len() { out.truncate(n); return .Some(move out) }
+        out = [0u8 for _ in 0..n]
+    }
+    .None
+}
+
+/// The value kept under `key`, from this visit or an earlier one.
+pub fn saved(key: str) -> Option<str> needs { Page } {
+    match answer({ mut out => Page.saved(key, mut out) }) { .Some(b) => .Some(std.text.from_utf8_lossy(b)), .None => .None }
+}
+
+/// Every key with a value, in order.
+pub fn saved_keys() -> Vec<str> needs { Page } {
+    let b = answer({ mut out => Page.saved_keys(mut out) }) ?? []
+    let keys = parts(b)
+    keys.sort()
+    move keys
+}
+
+/// Keeps `value` in the browser for the next visit, for this app and this address of the page only.
+/// Returns whether it did: a browser may forbid it, and most stop at five megabytes.
+pub fn save(key: str, value: str) -> bool needs { Page } { Page.save(key, value) }
+
+/// Forgets the value of `key`.
+pub fn erase(key: str) needs { Page } { Page.erase(key) }
+
+/// The name of the message that says that the app in another tab changed a value. Its text is the
+/// key, or empty if all are gone.
+pub const SAVED_ELSEWHERE: str = "web.saved"
+
+// ---- requests and messages ----
+
+/// What comes to an app from outside: see `step_with`.
+@derive(Eq) pub struct Message {
+    /// The name that the request has, or that the page gave to `app.send`.
+    pub name: str
+    /// The status of the answer to a request. `0` if there was none, and then `body` says why, and
+    /// for all other messages.
+    pub status: u32 = 0
+    pub body: Vec<u8> = []
+}
+
+pub fn Message.text(m: Message) -> str { std.text.from_utf8_lossy(m.body) }
+
+/// What goes to the server with a request.
+pub struct RequestOptions {
+    pub method: str = "GET"
+    /// Names and values.
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+    /// Sent instead of `body` if there are any.
+    pub bytes: Vec<u8> = []
+}
+
+/// Asks the server at `url`, or the page's own for a relative one. The answer, or why there is none,
+/// comes as a message with this `name`. The browser decides which other servers a page may ask.
+pub fn request(name: str, url: str, options: RequestOptions = RequestOptions {}) needs { Page } {
+    let all: Vec<u8> = []
+    for h in options.headers {
+        let (key, value) = h
+        put(mut all, key)
+        put(mut all, value)
+    }
+    if options.bytes.len() > 0 { Page.request(name, options.method, url, all, options.bytes) } else { Page.request(name, options.method, url, all, options.body) }
+}
+
+/// Gives up the requests with this name. No message comes for them.
+pub fn cancel(name: str) needs { Page } { Page.cancel(name) }
+
+/// Tells the page something: it comes to the `onMessage` that was given to `run`.
+pub fn post(name: str, body: [u8]) needs { Page } { Page.post(name, body) }
+
+priv fn put(mut out: Vec<u8>, part: [u8]) {
+    let n = part.len().to_u32()
+    for i in 0..4u32 { out.push(((n >> (i * 8)) & 0xff).to_u8()) }
+    for b in part { out.push(b) }
+}
+
+priv fn parts(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at + 4 <= b.len() {
+        let end = at + 4 + std.bytes.load_u32_le(b, at).to_u64()
+        if end > b.len() { break }
+        out.push(std.text.from_utf8_lossy(b[at + 4..end]))
+        at = end
+    }
+    move out
+}
+
+/// The message in an event: its status stands where others have a code, and how long its name is
+/// where they have the modifiers.
+priv fn read_message(b: [u8]) -> Message {
+    if b.len() < 61 { return Message { name: "" } }
+    let split = 61 + std.bytes.load_u32_le(b, 49).to_u64()
+    if split > b.len() { return Message { name: "" } }
+    Message { name: std.text.from_utf8_lossy(b[61..split]), status: std.bytes.load_u32_le(b, 53), body: b[split..b.len()].to_vec() }
+}
+
+/// The name of a file dropped on the app. The browser does not tell its path, so the path the app
+/// gets is an address that `v.image` can show and `request` can read, with the name behind it.
+pub fn file_name(path: str) -> str {
+    let parts = path.split("#")
+    if parts.len() < 2 { return path.clone() }
+    let name = ""
+    std.enc.push_percent_decode_lossy(mut name, parts[parts.len() - 1])
+    move name
+}

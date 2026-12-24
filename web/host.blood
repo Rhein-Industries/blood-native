@@ -1,0 +1,153 @@
+/// Runs a `native` app inside a web page. An app is a WebAssembly module with two exports, which
+/// call `start` and `step`; `js/native.js` loads it, shows its views as elements of the page and
+/// hands it what the user does:
+///
+///     @export("bn_start") pub fn start() -> u64 { web.start<State, Msg>(State {}) }
+///     @export("bn_step") pub fn step(app: u64, event: [u8], now: f64) needs { web.Page } {
+///         web.step<State, Msg>(app, event, now, draw, on)
+///     }
+///
+/// Its package lists both names under `ffi.symbols` and allows `web` to use the FFI. Such a package
+/// links for the browser only, so keep an app with tests in one of its own.
+/// `web/build.sh PACKAGE OUTDIR` builds it.
+///
+/// What the browser keeps and loads for the app is in `page.blood`.
+namespace web
+
+/// An app between two events of the page.
+pub struct App<S, Msg> {
+    pub session: native.Session<S, Msg>
+    /// The open overlays that took the focus. The scene knows them as well, but not once
+    /// `forget_sizes` replaced it.
+    priv holders: Vec<Holder> = []
+}
+
+@derive(Copy) priv struct Holder { overlay: u64, before: u64 }
+
+/// Sizes contents as the page would show them.
+pub layer Sizes: native.Gauge needs { Page } {
+    fn size(content: native.Content, blob: [u8], w: f64, h: f64, room_w: f64) -> layout.LeafSize {
+        let kind: u32 = match content { .Text(_) => 1, .Image(_) => 2, .Field(_) => 4, .Control(_) => 6, _ => 0 }
+        let out: [f64; 3] = [0.0, 0.0, 0.0]
+        Page.measure(kind, blob, w, h, room_w, mut out)
+        layout.LeafSize { w: out[0], h: out[1], baseline: out[2] }
+    }
+}
+
+// Besides the events of the core: an image or a font came in, so sizes have to be taken again, and
+// a message for the app.
+priv const RESIZED: u8 = 100
+priv const MESSAGE: u8 = 101
+
+/// Starts an app with `state` and returns the handle that `step` takes.
+pub fn start<S: std.Storable, Msg: std.Storable>(move state: S) -> u64 {
+    std.hot.box_new<App<S, Msg>>(App { session: native.Session.new<S, Msg>(move state, native.Env {}) })
+}
+
+/// Works off one event of the page. `now` is in milliseconds since the app started.
+///
+/// `draw` declares the view for the state. `on` changes the state for each message. To call what
+/// needs `Page` from there, pass a closure: `{ mut s, move m, mut cx => on(mut s, move m, mut cx) }`.
+pub fn step<S: std.Storable, Msg: std.Storable>(
+    app: u64, event: [u8], now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) needs { Page } {
+    work<S, Msg>(app, event, now, draw, on, { move _m => .None })
+}
+
+/// The same for an app that asks for something with `request` or that the page talks to: `hear`
+/// makes a message of the app from what comes in.
+pub fn step_with<S: std.Storable, Msg: std.Storable>(
+    app: u64, event: [u8], now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (), hear: (move Message) -> Msg,
+) needs { Page } {
+    work<S, Msg>(app, event, now, draw, on, { move m => .Some(hear(move m)) })
+}
+
+priv fn work<S: std.Storable, Msg: std.Storable>(
+    app: u64, event: [u8], now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (), hear: (move Message) -> Option<Msg>,
+) needs { Page } {
+    // An app that failed in the middle of a step is gone, and so is its handle.
+    let .Some(a) = std.hot.try_box_take<App<S, Msg>>(app) else { return }
+    provide { Sizes } {
+        let signal = native.read_signal(event)
+        let kind: u8 = if event.len() > 0 { event[0] } else { 0 }
+        // Overlays that took the focus before do not take it again.
+        let again = kind == RESIZED && a.holders.len() > 0
+        if kind == RESIZED && a.session.ready {
+            forget_sizes(mut a.session)
+            signal = .Env(a.session.scene.mem.env)
+        }
+        if kind == MESSAGE && hear(read_message(event)) is .Some(msg) { a.session.later.push(native.Later<Msg> { at: now, msg: move msg }) }
+        let (u, used) = press(mut a.session, move signal, now, draw, on)
+        if again {
+            let rest: Vec<native.Command> = []
+            let all = std.mem.take(mut u.commands)
+            for c in move all { if c is .Focus(_) { continue } else { rest.push(move c) } }
+            u.commands = move rest
+        }
+        a.show(mut u)
+        let quit = u.quit
+        if !quit {
+            let more = a.session.catch_up(now, draw, on)
+            a.show(mut more)
+            quit = more.quit
+        }
+        Page.settle(a.session.patience(now), used, a.session.needs_frame(), quit)
+    }
+    std.hot.box_put<App<S, Msg>>(app, move a)
+}
+
+/// A scene keeps the sizes it asked for. A new one has none, and takes over all else.
+priv fn forget_sizes<S, Msg>(mut a: native.Session<S, Msg>) {
+    let fresh = native.Scene.new(a.scene.mem.env)
+    fresh.nodes = std.mem.take(mut a.scene.nodes)
+    fresh.mem = std.mem.replace(mut a.scene.mem, native.Memory.new())
+    a.scene = move fresh
+}
+
+/// Hands an event to the app. Also returns whether something took the key that it is, as the page
+/// then has to keep the browser from scrolling or searching with it. The core does not say so by
+/// itself, but the key is gone after the drawing that something took it in.
+priv fn press<S, Msg: std.Storable>(
+    mut a: native.Session<S, Msg>, move event: native.Signal, now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) -> (native.Update, bool) needs { native.Gauge } {
+    let used = std.cell.Cell.new(false)
+    let u = a.handle(move event, now, { s, mut v =>
+        let given = v.key_at(native.ROOT).is_some()
+        draw(s, mut v)
+        if given && v.key_at(native.ROOT).is_none() { used.set(true) }
+    }, on)
+    (move u, used.get())
+}
+
+/// Carries out an update on the page.
+priv fn App.show<S, Msg>(mut a: App<S, Msg>, mut u: native.Update) needs { Page } {
+    a.follow_overlays(mut u)
+    if u.ops.len() == 0 && u.commands.len() == 0 { return }
+    let bytes = native.encode(u.ops, a.session.scene.nodes, u.commands)
+    Page.apply(bytes.view_of())
+}
+
+/// Notes which overlays hold the focus, and gives it back when one closes and the scene does not.
+priv fn App.follow_overlays<S, Msg>(mut a: App<S, Msg>, mut u: native.Update) {
+    let focused = a.session.scene.mem.focused()
+    let back: Option<u64> = .None
+    let open: Vec<Holder> = []
+    for h in a.holders {
+        if a.session.scene.find(h.overlay).is_some() { open.push(h) } else if back.is_none() { back = .Some(h.before) }
+    }
+    for n in a.session.scene.nodes {
+        if n.wants & (native.MODAL | native.TAKES_FOCUS) == 0 { continue }
+        let known = false
+        for h in open { if h.overlay == n.id { known = true } }
+        if !known { open.push(Holder { overlay: n.id, before: focused ?? back ?? 0 }) }
+    }
+    a.holders = move open
+    let .Some(id) = back else { return }
+    if focused.is_some() || a.session.scene.find(id).is_none() { return }
+    for c in u.commands { if c is .Focus(_) | .Blur { return } }
+    u.commands.push(.Focus(id))
+}

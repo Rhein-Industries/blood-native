@@ -1,0 +1,308 @@
+// Ported from nsh crates/nsh-cli/src/{entry,rust_app}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The programs around an app. An app is the four names `State`, `Msg`, `draw` and `on` of one namespace, and
+/// `app.toml`. For each platform this writes a package of its own, which starts the app there, to
+/// `build/platforms` in the app's folder. Nothing in it is worth keeping: each build writes it again.
+///
+/// An app may have more names, all of them `pub`:
+///
+/// - `start() -> State`: the state it starts with, in place of `State {}`.
+/// - `save(s: State) -> str` and `restore(text: str) -> State`: what a phone keeps when it ends an app that
+///   nobody looks at, and the state that the app goes on with. Both or neither.
+/// - `do_job(move job: Job, mut t: work.Task<Msg>) -> Msg`: does what takes long on other threads, once `on` has asked
+///   for it with `work.start`. Only a desktop does it yet, and only for apps in blood-native's own workspace.
+///
+/// `draw` and `on` may need `app.About`. On a desktop and in the terminal they may need the services of `std`
+/// too, such as `std.sys.Fs`, and with `on needs { web.Page }` the app is for the web only.
+namespace blood_native
+
+/// The folder of the programs, in the app's own.
+const ENTRIES: str = "build/platforms"
+
+/// What the app's code has for its programs.
+@derive(Eq, Show)
+priv struct Parts {
+    /// The namespace they are in.
+    root: str
+    start: bool = false
+    save: bool = false
+    restore: bool = false
+    /// It has work done in the background.
+    job: bool = false
+}
+
+/// A program that was written: the package it is, from the root of the workspace, and what Blood builds.
+priv struct Written {
+    member: str
+    entry: str
+    /// It uses other packages than before, or lets them do more: the lock has that as well.
+    renewed: bool
+}
+
+/// The app has a program of its own for desktops, and none has to be written.
+fn Project.has_own_entry(p: Project, t: Target) -> bool { t.platform == .Desktop && !p.manifest.entry.is_empty() }
+
+/// Finds the app's four names. Without them there is nothing to start.
+fn Project.parts(p: Project) -> Parts needs { std.sys.Fs } fails { Problem } {
+    let root = if p.app.root.is_empty() { namespace_of(p.manifest.name) } else { p.app.root.clone() }
+    let found: Set<str> = []
+    collect_names(p.folder, root, mut found)
+    let missing: Vec<str> = []
+    for (item, name) in [("struct State", "State"), ("enum Msg", "Msg"), ("fn draw", "draw"), ("fn on", "on")] {
+        if !found.contains(item) && !(name == "State" && found.contains("enum State")) && !(name == "Msg" && found.contains("struct Msg")) { missing.push("`$name`") }
+    }
+    if !missing.is_empty() {
+        fail Problem { message: "${p.app.name} has no public ${std.text.join(missing, ", ")} in the namespace $root. An app is a `State`, a `Msg`, a `draw` and an `on`; `root` in app.toml names another namespace that has them" }
+    }
+    let out = Parts { root: move root, start: found.contains("fn start"), save: found.contains("fn save"), restore: found.contains("fn restore"), job: found.contains("fn do_job") }
+    if out.save != out.restore { fail Problem { message: "${p.app.name} has a public `${if out.save { "save" } else { "restore" }}` and no `${if out.save { "restore" } else { "save" }}`: what one writes, the other has to read" } }
+    out
+}
+
+/// Adds the public items of the namespace `root` in the files below `folder`, as `fn draw` or `struct State`.
+priv fn collect_names(folder: str, root: str, mut found: Set<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let path = "$folder/${e.name}"
+        if is_left_out(folder, e.name) { continue }
+        if (try std.sys.Fs.list(path)) is .Ok(_) { collect_names(path, root, mut found); continue }
+        if !e.name.ends_with(".blood") || e.name.ends_with("_tests.blood") || e.name == "package.blood" || e.name == "workspace.blood" { continue }
+        let here = false
+        for line in (std.sys.Fs.read_text(path) ?? "").lines() {
+            if after(line, "namespace ") is .Some(name) { here = name.replace(";", "").trim() == root; continue }
+            if here && public_item(line) is .Some(item) { let _ = found.insert(move item) }
+        }
+    }
+}
+
+/// `fn draw` of the line `pub fn draw(s: State, ...`, which may start with derives.
+priv fn public_item(line: str) -> Option<str> {
+    let rest = line.clone()
+    while rest.starts_with("@") {
+        let close = rest.find(")") ?? return .None
+        rest = rest[close + 1..].trim_start().clone()
+    }
+    let said = after(rest, "pub ") ?? return .None
+    let words = said.split(" ")
+    if words.len() < 2 { return .None }
+    let end: u64 = 0
+    while end < words[1].len() && (std.text.is_ascii_alnum(words[1].byte(end)) || words[1].byte(end) == '_') { end += 1 }
+    .Some("${words[0]} ${words[1][..end]}")
+}
+
+/// Writes the program for the platform and returns what to build. `run` has it take the app's files from the
+/// app's own folder.
+fn Project.write_entry(p: Project, v: Voice, t: Target) -> Written needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let parts = p.parts()?
+    if t.platform is .Web | .Android | .Ios && p.manifest.dependency("desktop") is .Some(_) {
+        fail Problem { message: "${p.app.name} uses the package desktop, which is for computers only. blood-native writes the program that opens the window as well: take `main` out of the app's code, and `entry` and desktop out of its package.blood" }
+    }
+    if parts.job && t.platform != .Desktop { fail Problem { message: "${p.app.name} has work done in the background (`do_job`), which blood-native does only on desktops yet" } }
+    if parts.job && origin_of(p) != .Workspace {
+        // Blood lets a package from elsewhere pass on no more than its own package.blood names, and there it is nothing.
+        fail Problem { message: "${p.app.name} has work done in the background (`do_job`). In this version only apps inside of blood-native's own workspace can have that, as its package desktop does not say yet what the work may use" }
+    }
+    let member = p.cover_entries(v)?
+    let platform = t.platform.name()
+    let folder = "${p.folder}/$ENTRIES/$platform"
+    let entry = p.entry_files(parts, t.platform)?
+    let package = "$folder/package.blood"
+    let before = read_file(package) ?? ""
+    for f in entry { write_changed("$folder/${f.path}", f.text)? }
+    let own = "${p.manifest.name}-$platform"
+    Written { member: "$member/$platform", renewed: before != (read_file(package) ?? ""), entry: if t.platform is .Desktop | .Terminal { "${namespace_of(own)}.main" } else { own } }
+}
+
+/// Writes the programs that are there again. One that no longer fits the app would be in the way of `check`.
+fn Project.refresh_entries(p: Project) needs { std.sys.Fs } {
+    let all: Vec<Platform> = [.Desktop, .Terminal, .Web, .Android, .Ios]
+    let there = all.filter { x => exists("${p.folder}/$ENTRIES/${x.name()}/package.blood") }
+    let parts = try p.parts()
+    for x in there {
+        let done = false
+        if parts is .Ok(found) {
+            if (try p.entry_files(found, x)) is .Ok(files) {
+                done = true
+                for f in files { if (try write_changed("${p.folder}/$ENTRIES/${x.name()}/${f.path}", f.text)) is .Err(_) { done = false } }
+            }
+        }
+        if !done { std.sys.Fs.remove_tree("${p.folder}/$ENTRIES/${x.name()}") ?? () }
+    }
+}
+
+/// Leaves a file with the same text alone.
+priv fn write_changed(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    let now: Option<str> = try std.sys.Fs.read_text(path)
+    if !(now is .Some(old) && old == text) { write_text(path, text)? }
+}
+
+/// Sees to it that the workspace takes the programs as members, and returns their folder from its root.
+fn Project.cover_entries(p: Project, v: Voice) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let own = p.member()
+    let folder = if own == "." { ENTRIES.clone() } else { "$own/$ENTRIES" }
+    let file = "${p.root}/workspace.blood"
+    if !exists(file) {
+        fail Problem {
+            message: "${p.app.name} is a package by itself, and its programs are packages next to it: they need a workspace. Write this to ${short_path(file)}, and take `toolchain` and `grants` out of package.blood:"
+            details: "  ${workspace_file(true).replace("\n", "\n  ").trim_end()}"
+        }
+    }
+    let text = read_file(file)?
+    if !read_workspace(text)?.covers("$folder/desktop") {
+        write_text(file, with_member(text, "$folder/*")?)?
+        v.note("added $folder/* to the members in ${short_path(file)}: the app's programs for the platforms are there")
+    }
+    folder
+}
+
+/// The `workspace.blood` of an app that stands alone.
+priv fn workspace_file(pins: bool) -> str {
+    let pin = if pins { "\n    toolchain: \"$TOOLCHAIN\"" } else { "" }
+    "Workspace {\n    // The app, and the programs that blood-native writes around it.\n    members: [\".\", \"$ENTRIES/*\"]$pin\n}\n"
+}
+
+/// The package that starts the app on a platform.
+fn Project.entry_files(p: Project, parts: Parts, platform: Platform) -> Vec<NewFile> needs { std.sys.Fs } fails { Problem } {
+    [NewFile { path: "package.blood", text: p.entry_package(parts, platform) }, NewFile { path: "main.blood", text: p.entry_code(parts, platform)? }]
+}
+
+const MARK: str = "// Written by blood-native from app.toml at each build: changes here are lost."
+
+fn Project.entry_package(p: Project, parts: Parts, platform: Platform) -> str {
+    let origin = origin_of(p)
+    let own = "${p.manifest.name}-${platform.name()}"
+    let c = if p.manifest.calls_c || p.manifest.deps.any({ d => d.allow_ffi }) { ", allow_ffi: true" } else { "" }
+    // Blood wants to read here what the app uses and what it lets its packages do.
+    let caps = p.manifest.caps.clone()
+    for d in p.manifest.deps { if !d.for_tests { for x in d.caps { if !caps.contains(x) { caps.push(x.clone()) } } } }
+    let allowed = if caps.is_empty() { "" } else { ", caps: [${std.text.join(caps.map { x => ".$x" }, ", ")}]" }
+    let lines: Vec<str> = ["Dep { name: ${quote_blood(p.manifest.name)}$allowed$c }", dependency_line("app", origin), dependency_line("native", origin), dependency_line(host_of(platform), origin)]
+    // Work beside the window takes threads and the time. What the work itself may do, the app has said.
+    if parts.job {
+        lines[3] = lines[3].replace(", allow_ffi: true", ", caps: [.Clock, .Env, .Scheduler], allow_ffi: true")
+        lines.push(p.allowed_line("work", origin))
+    }
+    let ffi = match platform {
+        .Desktop => ""
+        .Terminal => { lines.push("Dep { name: \"terminal\", source: .Blood, caps: [.Env], allow_ffi: true }"); "    ffi: Ffi {}\n" }
+        .Web => "    ffi: Ffi { symbols: [\"bn_start\", \"bn_step\"] }\n"
+        .Android => "    ffi: Ffi { symbols: [\"bn_*\", \"JNI_OnLoad\"] }\n"
+        .Ios => "    ffi: Ffi { symbols: [\"bn_*\"] }\n"
+    }
+    let entry = if platform is .Desktop | .Terminal { "    entry: \"${namespace_of(own)}.main\"\n" } else { "" }
+    "$MARK\nPackage {\n    name: ${quote_blood(own)}\n    version: ${quote_blood(p.app.version)}\n$entry    deps: [\n        ${std.text.join(lines, "\n        ")}\n    ]\n$ffi}\n"
+}
+
+/// The line of a package that the app allows something: no less has to be allowed here.
+fn Project.allowed_line(p: Project, name: str, origin: Origin) -> str {
+    let all: Vec<str> = if p.manifest.dependency(name) is .Some(d) { d.caps.clone() } else { [] }
+    let line = dependency_line(name, origin)
+    if all.is_empty() { return line }
+    "${before(line, " }") ?? line.clone()}, caps: [${std.text.join(all.map { c => ".$c" }, ", ")}] }"
+}
+
+/// The package of blood-native that runs apps on a platform.
+priv fn host_of(platform: Platform) -> str {
+    match platform { .Desktop => "desktop", .Terminal => "console", .Web => "web", .Android => "android", .Ios => "mobile" }
+}
+
+/// The code of an entry. The settings are part of it, so that the app has its colors, its appearance and its
+/// size from the first frame on, wherever it is.
+fn Project.entry_code(p: Project, parts: Parts, platform: Platform) -> str needs { std.sys.Fs } fails { Problem } {
+    let looks = ""
+    let texts = "priv const SETTINGS: str = ${raw_text(bundler.app_json(p.app))}\n"
+    for (key, path, name) in [("theme", p.app.theme.clone(), "THEME"), ("tailwind", p.app.tailwind.clone(), "TAILWIND")] {
+        if path.is_empty() { continue }
+        let text = std.sys.Fs.read_text("${p.folder}/$path") catch { _ => fail Problem { message: p.placed(key, "$key: cannot read $path") } }
+        texts.push("priv const $name: str = ${raw_text(text)}\n")
+        looks.push("    s.use_$key($name)\n")
+    }
+    let ns = parts.root.clone()
+    let start = if parts.start { "${ns}.start()" } else { "${ns}.State {}" }
+    let again = if parts.restore { "if saved.is_empty() { $start } else { ${ns}.restore(std.text.from_utf8_lossy(saved)) }" } else { start.clone() }
+    let shown = "app.Running<${ns}.State>"
+    let kinds = "<$shown, ${ns}.Msg>"
+    let draw = "{ s, mut v => provide { app.Known(s.about) } { s.about.draw(mut v) { mut v => ${ns}.draw(s.state, mut v) } } }"
+    let on = "{ mut s, move m, mut cx => provide { app.Known(s.about) } { ${ns}.on(mut s.state, move m, mut cx) } }"
+    let (run, more, job) = if parts.job {
+        ("run_working<$shown, ${ns}.Msg, ${ns}.Job>", ", desktop.Bell, std.tasks.PoolTasks", ",\n            { move j, mut t => ${ns}.do_job(move j, mut t) }")
+    } else { ("run$kinds", "", "") }
+    let code = match platform {
+        .Desktop => """
+
+            pub fn main() -> u8 {
+                provide { std.sys.Host, desktop.Host$more } {
+                    let about = settings()
+                    desktop.$run(about.title(), about.window.width, about.window.height, $shown { state: $start, about },
+                        $draw,
+                        $on$job)
+                }
+            }
+            """
+        .Terminal => """
+
+            pub fn main() -> u8 {
+                provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, console.ErrorPipe } {
+                    let about = settings()
+                    console.run$kinds(about.title(), $shown { state: $start, about },
+                        $draw,
+                        $on)
+                }
+            }
+            """
+        .Web => """
+
+            @export("bn_start")
+            pub fn start() -> u64 needs { web.Page } { web.start$kinds($shown { state: $start, about: settings() }) }
+
+            @export("bn_step")
+            pub fn step(handle: u64, event: [u8], now: f64) needs { web.Page } {
+                web.step$kinds(handle, event, now,
+                    $draw,
+                    $on)
+            }
+            """
+        .Android | .Ios => {
+            let host = host_of(platform)
+            let load = if platform == .Android { "@export(\"JNI_OnLoad\")\npub fn load(vm: u64, _reserved: u64) -> i32 needs { android.Host } { android.load(vm) }\n\n" } else { "" }
+            let saved = if parts.restore { "saved" } else { "_saved" }
+            let kept = if parts.save { "${ns}.save(s.state)" } else { "\"\"" }
+            let whose = if parts.save { "s" } else { "_s" }
+            """
+
+                ${load}@export("bn_app_start")
+                pub fn start($saved: [u8]) -> u64 { $host.start$kinds($shown { state: $again, about: settings() }) }
+
+                @export("bn_app_step")
+                pub fn step(handle: u64, event: [u8], now: f64) -> f64 needs { $host.Host } {
+                    $host.step$kinds(handle, event, now,
+                        $draw,
+                        $on)
+                }
+
+                @export("bn_app_save")
+                pub fn save(handle: u64) needs { $host.Host } { $host.save$kinds(handle) { $whose => $kept } }
+
+                @export("bn_app_stop")
+                pub fn stop(handle: u64) { $host.stop$kinds(handle) }
+                """
+        }
+    }
+    let (open, needs) = match platform {
+        .Desktop | .Terminal => ("app.open(SETTINGS)", " needs { std.sys.Fs, std.sys.Process }")
+        .Web => ("app.embedded(SETTINGS, \"assets/\")", "")
+        .Android => ("app.embedded(SETTINGS, \"asset:\")", "")
+        .Ios => ("app.embedded(SETTINGS, \"asset:/\")", "")
+    }
+    let settings = "\npriv fn settings() -> app.Settings$needs {\n    let s = $open\n$looks    move s\n}\n"
+    "$MARK\n/// Starts ${p.app.name} ${where_text(platform)}.\nnamespace ${namespace_of("${p.manifest.name}-${platform.name()}")}\n\n$texts$settings$code\n"
+}
+
+priv fn where_text(platform: Platform) -> str {
+    match platform { .Desktop => "in a window", .Terminal => "in the terminal", .Web => "in a web page", .Android => "on Android", .Ios => "on iOS" }
+}
+
+/// A text as Blood writes it without escapes.
+priv fn raw_text(text: str) -> str {
+    let marks = "#"
+    while text.contains("\"$marks") { marks.push("#") }
+    "r$marks\"$text\"$marks"
+}

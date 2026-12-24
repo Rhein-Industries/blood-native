@@ -17,6 +17,9 @@ pub struct DataTable {
     priv source: tables.Rows = tables.Rows.new(0)
     /// What each line shows; empty while line `n` is row `n`.
     priv lines: Vec<DataTableLine> = []
+    /// The app's rows in the order they show, a list for each group; empty while that is the app's
+    /// own order. It is made when sorts, groups or rows change, not when an edit changes a value.
+    priv members: Vec<Vec<u64>> = []
     priv groups: Vec<DataTableGroup> = []
     /// The names of the groups that are closed, and the app's rows that are open.
     priv shut: Set<str> = Set.new()
@@ -24,11 +27,15 @@ pub struct DataTable {
     priv sorts_rows: bool = true
     priv group_by: str = ""
     priv detail_lines: u64 = 0
-    /// The height of a row that the app asked for. Fingers may get more.
+    /// The heights that the app asked for. Fingers get more.
     priv row_height: f64 = 32.0
+    priv header_height: Option<f64> = .None
     priv touch: bool = false
     /// The size it was given last.
     priv room: layout.Size = layout.Size {}
+    /// The columns as the app gave them, and those that it pinned but that scroll for want of room.
+    priv defs: Vec<tables.Column> = []
+    priv loose: Vec<u64> = []
     /// The labels over the columns.
     priv bands: Vec<Vec<tables.Group>> = []
     /// Clicks in a row at the last press.
@@ -71,7 +78,7 @@ pub enum DataTableEvent {
     Wheel { dx: f64, dy: f64, precise: bool, shift: bool }
     ScrollTo(layout.Point)
     Tick(f64)
-    Key { key: tables.Key, mods: tables.Mods }
+    Key { key: tables.Key, mods: tables.Mods, repeat: bool }
     Menu(layout.Point)
     Sort { column: u64, add: bool }
     Toggle(u64)
@@ -83,8 +90,10 @@ pub enum DataTableEvent {
 /// What an event led to.
 pub enum DataTableChange {
     /// The table itself changed. It has sorted its rows and copied to the clipboard by itself by the
-    /// time the app hears of that.
+    /// time the app hears of that. Never `tables.Change.Edited`, which names a line: see `Edited`.
     Table(tables.Change)
+    /// The user changed what the app's row holds in the column `key`. The table's rows have it.
+    Edited { row: u64, key: str, before: tables.Value, after: tables.Value }
     /// The app's row showed or hid its details.
     RowOpened { row: u64, open: bool }
     GroupOpened { name: str, open: bool }
@@ -95,7 +104,7 @@ pub enum DataTableChange {
 /// It sorts its rows when the user asks. One with a `row_count` holds only some of them, from
 /// `data_start` on, and leaves that to the app: see `set_page`.
 pub fn DataTable.new(move columns: Vec<tables.Column>, move rows: tables.Rows, move options: tables.Options = tables.Options {}) -> DataTable {
-    let t = DataTable { table: tables.Table.new(move columns, options), row_height: options.row_height }
+    let t = DataTable { table: tables.Table.new(columns.clone(), options), defs: move columns, row_height: options.row_height, header_height: options.header_height }
     let _ = if options.row_count is .Some(count) { t.set_page(move rows, options.data_start, count) } else { t.set_rows(move rows) }
     move t
 }
@@ -122,6 +131,14 @@ pub fn DataTable.sorted_by_app(move t: DataTable) -> DataTable {
 
 /// The model under it, to read whatever this has no function for.
 pub fn DataTable.table(t: DataTable) -> view tables.Table { t.table }
+/// The options as the app gave them, to change some and give them to `set_options`.
+pub fn DataTable.options(t: DataTable) -> tables.Options {
+    tables.Options { row_height: t.row_height, header_height: t.header_height, ..t.table.options() }
+}
+/// The columns as the app gave them, to change some and give them to `set_columns`.
+pub fn DataTable.columns(t: DataTable) -> Vec<tables.Column> { t.defs.clone() }
+/// One of them, without a copy of all.
+fn DataTable.def(t: DataTable, column: u64) -> view tables.Column { t.defs[column] }
 pub fn DataTable.selection(t: DataTable) -> tables.Selection { t.table.selection() }
 /// How many rows the app gave, or says there are.
 pub fn DataTable.len(t: DataTable) -> u64 { if t.is_arranged() { t.source.len() - 1 } else { t.table.row_count() } }
@@ -163,8 +180,22 @@ pub fn DataTable.rows(t: DataTable) -> tables.Rows {
 pub fn DataTable.groups(t: DataTable) -> Vec<DataTableGroup> { t.groups.clone() }
 pub fn DataTable.is_open(t: DataTable, row: u64) -> bool { t.opened.contains(row) }
 
+/// The texts of the columns that show and of the rows under them, for an export: those in closed
+/// groups, headings and details are left out.
+pub fn DataTable.dump(t: DataTable) -> tables.Dump {
+    let all = t.table.dump(.None)
+    if !t.is_arranged() { return move all }
+    let line: u64 = 0
+    let rows: Vec<Vec<str>> = []
+    for r in move all.rows {
+        if t.row_of(line).is_some() { rows.push(move r) }
+        line += 1
+    }
+    tables.Dump { titles: move all.titles, rows: move rows }
+}
+
 /// The selection as text: tabs between columns and line breaks between rows, for spreadsheets.
-/// Headings and details are left out.
+/// Headings and details are left out, and rows after the first 100,000.
 pub fn DataTable.selection_text(t: DataTable) -> Option<str> {
     if !t.is_arranged() { return t.table.selection_text() }
     let lines: tables.Span = match t.table.selection() {
@@ -190,11 +221,12 @@ pub fn DataTable.selection_text(t: DataTable) -> Option<str> {
         _ => return .None
     }
     let out = ""
-    let first = true
+    let rows: u64 = 0
     for line in lines.from..lines.to {
         if t.row_of(line).is_none() { continue }
-        if !first { out.push("\n") }
-        first = false
+        if rows == GRID_COPIED { break }
+        if rows > 0 { out.push("\n") }
+        rows += 1
         for place in places.from..places.to {
             if place > places.from { out.push("\t") }
             let text = t.table.value(tables.Cell.new(line, columns.index_at(place) ?? 0)).text()
@@ -208,6 +240,19 @@ pub fn DataTable.selection_text(t: DataTable) -> Option<str> {
     .Some(out)
 }
 
+/// The most rows that a copy takes, as in `tables`.
+priv const GRID_COPIED: u64 = 100_000
+
+/// Whether a cell is in the selected range.
+fn DataTable.has_in_range(t: DataTable, cell: tables.Cell) -> bool {
+    let .Range(r) = t.table.selection() else { return false }
+    let columns = t.table.columns()
+    let .Some(place) = columns.place_of(cell.column) else { return false }
+    let a = columns.place_of(r.start.column) ?? 0
+    let b = columns.place_of(r.end.column) ?? 0
+    r.rows().contains(cell.row) && place >= std.num.min(a, b) && place <= std.num.max(a, b)
+}
+
 /// Whether it holds only some of its rows. Then lines are the app's business.
 priv fn DataTable.is_paged(t: DataTable) -> bool { t.table.options().row_count.is_some() }
 
@@ -216,29 +261,37 @@ fn DataTable.is_arranged(t: DataTable) -> bool { !t.lines.is_empty() || t.source
 
 // ---- changing ----
 
-/// Gives it other rows, in the app's order. Rows that are open stay open by their place in the list.
+/// Gives it other rows, in the app's order. Rows that are open stay open by their place in the
+/// list, and a field that is open stays over its row with what was typed in it.
 pub fn DataTable.set_rows(mut t: DataTable, move rows: tables.Rows) -> Vec<DataTableChange> {
     let held = t.hold()
     t.lines = []
     t.source = tables.Rows.new(0)
-    let _ = t.table.set_options(tables.Options { row_count: .None, data_start: 0, ..t.table.options() })
     let changes = t.table.set_rows(move rows)
-    t.arrange(held, mut changes)
+    if t.is_paged() || t.table.options().data_start > 0 {
+        changes.append_move(t.table.set_options(tables.Options { row_count: .None, data_start: 0, ..t.table.options() }))
+    }
+    t.order_rows()
+    t.lay_lines(held, mut changes)
     t.probe_columns()
-    grid_told(move changes)
+    t.told(move changes)
 }
 
 /// The same, for an app that holds only some of its rows: `first` is the place of the first one it
 /// gives and `count` how many there are. Such an app sorts the rows itself, and they have no groups
 /// and no details.
 pub fn DataTable.set_page(mut t: DataTable, move rows: tables.Rows, first: u64, count: u64) -> Vec<DataTableChange> {
+    let held = t.hold()
     t.sorts_rows = false
     t.lines = []
+    t.members = []
+    t.groups = []
     t.source = tables.Rows.new(0)
-    let changes = t.table.set_rows(move rows)
-    changes.append_move(t.table.set_options(tables.Options { row_count: .Some(count), data_start: first, ..t.table.options() }))
+    let changes = t.table.set_options(tables.Options { row_count: .Some(count), data_start: first, ..t.table.options() })
+    changes.append_move(t.table.set_rows(move rows))
+    t.put_back(held, mut changes)
     t.probe_columns()
-    grid_told(move changes)
+    t.told(move changes)
 }
 
 /// Adds rows at the end, as after `Change.LoadMore`.
@@ -250,9 +303,50 @@ pub fn DataTable.append(mut t: DataTable, move rows: tables.Rows) -> Vec<DataTab
 
 /// Gives it other columns. Those with a key it knows keep their width and place.
 pub fn DataTable.set_columns(mut t: DataTable, move columns: Vec<tables.Column>) -> Vec<DataTableChange> {
+    if columns == t.defs { return [] }
+    t.defs = columns.clone()
+    t.loose = []
     let changes = t.table.set_columns(move columns)
+    t.pin_again(mut changes)
     t.probe_columns()
-    grid_told(move changes)
+    t.told(move changes)
+}
+
+/// The least room that pinned columns leave to the others, if those need as much.
+priv const GRID_MIDDLE: f64 = 64.0
+
+/// Pins the columns that the app pinned, or as many as leave room for the others after the size or a
+/// width changed: those at the right go first and those at the edges last. Native Shell keeps them
+/// all, and then nobody can scroll to the others.
+priv fn DataTable.pin_again(mut t: DataTable, mut changes: Vec<tables.Change>) {
+    if t.room.w <= 0.0 || t.defs.all({ c => c.pin == .None }) { return }
+    let free = t.room.w - t.table.geometry().numbers
+    let rest: f64 = 0.0
+    let right: Vec<u64> = []
+    let left: Vec<u64> = []
+    for i in t.table.columns().order() {
+        let w = t.table.columns().width(i)
+        match t.defs[i].pin {
+            .None => { rest += w }
+            .Left => { left.push(i); free -= w }
+            .Right => { right.push(i); free -= w }
+        }
+    }
+    let first = move right
+    for k in 0..left.len() { first.push(left[left.len() - 1 - k]) }
+    let loose: Vec<u64> = []
+    for i in first {
+        if free >= GRID_MIDDLE.min(rest) { break }
+        let w = t.table.columns().width(i)
+        free += w
+        rest += w
+        loose.push(i)
+    }
+    if loose == t.loose { return }
+    let columns = t.defs.clone()
+    for i in loose { columns[i].pin = .None }
+    t.loose = move loose
+    changes.append_move(t.table.set_columns(move columns))
 }
 
 /// Labels over the columns, the lowest level first.
@@ -262,13 +356,15 @@ pub fn DataTable.set_column_groups(mut t: DataTable, move levels: Vec<Vec<tables
 }
 
 pub fn DataTable.hide_column(mut t: DataTable, key: str, hidden: bool) -> Vec<DataTableChange> {
-    let columns = t.table.defs()
+    let columns = t.columns()
     for c in mut columns { if c.key == key { c.hidden = hidden } }
     t.set_columns(move columns)
 }
 
+/// Lets a column stand still while the others scroll. In a table too narrow for all that are pinned,
+/// some scroll until it is wider.
 pub fn DataTable.pin_column(mut t: DataTable, key: str, pin: tables.Pin) -> Vec<DataTableChange> {
-    let columns = t.table.defs()
+    let columns = t.columns()
     for c in mut columns { if c.key == key { c.pin = pin } }
     t.set_columns(move columns)
 }
@@ -276,7 +372,8 @@ pub fn DataTable.pin_column(mut t: DataTable, key: str, pin: tables.Pin) -> Vec<
 pub fn DataTable.set_column_width(mut t: DataTable, key: str, width: f64) -> Vec<DataTableChange> {
     let .Some(at) = t.table.column_index(key) else { return [] }
     let changes = t.table.set_column_width(at, width)
-    grid_told(move changes)
+    t.pin_again(mut changes)
+    t.told(move changes)
 }
 
 /// Makes a column as wide as its widest text and its title, as a double press on its edge does. The
@@ -293,13 +390,15 @@ pub fn DataTable.move_column(mut t: DataTable, key: str, to: u64) -> Vec<DataTab
     let .Some(at) = t.table.column_index(key) else { return [] }
     let .Some(from) = t.table.columns().place_of(at) else { return [] }
     let changes = t.table.move_column(from, to)
-    grid_told(move changes)
+    t.told(move changes)
 }
 
 /// Sorts by these, as if the user had asked.
 pub fn DataTable.set_sorts(mut t: DataTable, move sorts: Vec<tables.Sort>) -> Vec<DataTableChange> {
+    let changes = t.table.commit_edit()
     t.table.set_sorts(sorts.clone())
-    t.finish([.Sorted(move sorts)])
+    changes.push(.Sorted(move sorts))
+    t.finish(move changes)
 }
 
 /// Groups the rows by another column, or by none if `key` is empty.
@@ -309,36 +408,37 @@ pub fn DataTable.set_group_by(mut t: DataTable, key: str) -> Vec<DataTableChange
     t.group_by = key.clone()
     t.shut = Set.new()
     let changes: Vec<tables.Change> = []
-    t.arrange(held, mut changes)
-    grid_told(move changes)
+    t.order_rows()
+    t.lay_lines(held, mut changes)
+    t.told(move changes)
 }
 
 /// Says that rows are on their way. While they are, no more are asked for.
 pub fn DataTable.set_loading(mut t: DataTable, loading: bool) -> Vec<DataTableChange> {
     let changes = t.table.set_options(tables.Options { loading, ..t.table.options() })
-    grid_told(move changes)
+    t.told(move changes)
 }
 
 /// Whether there are rows after those it has. Near the end it then tells `Change.LoadMore`.
 pub fn DataTable.set_has_more(mut t: DataTable, has_more: bool) -> Vec<DataTableChange> {
     let changes = t.table.set_options(tables.Options { has_more, ..t.table.options() })
-    grid_told(move changes)
+    t.told(move changes)
 }
 
 /// Other options. How many rows there are and which are held stays: that is `set_page`'s.
 pub fn DataTable.set_options(mut t: DataTable, options: tables.Options) -> Vec<DataTableChange> {
     let now = t.table.options()
     t.row_height = options.row_height
-    let changes = t.table.set_options(tables.Options {
-        row_count: now.row_count, data_start: now.data_start, apple: now.apple, row_height: t.height_of_rows(), ..options.clone()
-    })
-    grid_told(move changes)
+    t.header_height = options.header_height
+    let next = tables.Options { row_count: now.row_count, data_start: now.data_start, apple: now.apple, ..options.clone() }
+    let changes = t.table.set_options(t.for_fingers(next))
+    t.told(move changes)
 }
 
 /// Selects something, by its lines, and scrolls to it.
 pub fn DataTable.select(mut t: DataTable, selection: tables.Selection) -> Vec<DataTableChange> {
     let changes = t.table.select(selection)
-    grid_told(move changes)
+    t.told(move changes)
 }
 
 /// Selects the app's row, which may be in a closed group: then nothing happens.
@@ -351,13 +451,13 @@ pub fn DataTable.select_row(mut t: DataTable, row: u64) -> Vec<DataTableChange> 
 pub fn DataTable.scroll_to_row(mut t: DataTable, row: u64) -> Vec<DataTableChange> {
     let .Some(line) = t.line_of(row) else { return [] }
     let changes = t.table.scroll_to_row(line)
-    grid_told(move changes)
+    t.told(move changes)
 }
 
 pub fn DataTable.scroll_to_column(mut t: DataTable, key: str) -> Vec<DataTableChange> {
     let .Some(at) = t.table.column_index(key) else { return [] }
     let changes = t.table.scroll_to_column(at)
-    grid_told(move changes)
+    t.told(move changes)
 }
 
 /// Opens the field of a cell whose column is `editable`.
@@ -377,7 +477,7 @@ pub fn DataTable.open_row(mut t: DataTable, row: u64, open: bool) -> Vec<DataTab
     let held = t.hold()
     if open { let _ = t.opened.insert(row) } else { let _ = t.opened.remove(row) }
     let changes: Vec<tables.Change> = []
-    t.arrange(held, mut changes)
+    t.lay_lines(held, mut changes)
     // Shows the end of the details, and the row itself rather than that.
     if open && t.room.h > 0.0 && t.line_of(row) is .Some(line) {
         let from = t.table.visible_columns().from
@@ -385,28 +485,37 @@ pub fn DataTable.open_row(mut t: DataTable, row: u64, open: bool) -> Vec<DataTab
         changes.append_move(t.table.reveal(tables.Cell.new(line + t.detail_lines, column)))
         changes.append_move(t.table.reveal(tables.Cell.new(line, column)))
     }
-    let out = grid_told(move changes)
+    let out = t.told(move changes)
     out.push(.RowOpened { row, open })
     move out
 }
 
 pub fn DataTable.open_group(mut t: DataTable, name: str, open: bool) -> Vec<DataTableChange> {
-    if t.group_by.is_empty() || t.shut.contains(name) != open { return [] }
+    if t.group_by.is_empty() || t.shut.contains(name) != open || !t.groups.any({ g => g.name == name }) { return [] }
+    // A field that is about to go out of sight is done.
+    let edited = if open { [] } else { t.table.commit_edit() }
+    let out = t.told(move edited)
     let held = t.hold()
     if open { let _ = t.shut.remove(name) } else { let _ = t.shut.insert(name.clone()) }
+    for g in mut t.groups { if g.name == name { g.open = open } }
     let changes: Vec<tables.Change> = []
-    t.arrange(held, mut changes)
-    let out = grid_told(move changes)
+    t.lay_lines(held, mut changes)
+    out.append_move(t.told(move changes))
     out.push(.GroupOpened { name: name.clone(), open })
     move out
 }
 
 // ---- lines ----
 
-/// What is selected and where, while the lines change under it.
-priv struct GridHold { priv kind: tables.Selection, priv lines: Vec<DataTableLine>, priv name: str, priv x: f64, priv y: f64 }
+/// What is selected, edited and scrolled to, while the lines change under it.
+priv struct GridHold { priv kind: tables.Selection, priv lines: Vec<DataTableLine>, priv name: str, priv x: f64, priv y: f64, priv field: Option<GridField> }
 
-priv fn DataTable.hold(t: DataTable) -> GridHold {
+/// An open field: its row of the app, its column, and its text once the user has changed it.
+priv struct GridField { priv row: u64, priv column: u64, priv typed: Option<str> }
+
+/// Notes all that, and takes the open field away for the time being. `lay_lines` and `put_back`
+/// bring it back.
+priv fn DataTable.hold(mut t: DataTable) -> GridHold {
     let s = t.table.selection()
     let lines: Vec<DataTableLine> = match s {
         .Range(r) => [t.line(r.start.row), t.line(r.end.row), t.line(r.active_cell().row)]
@@ -415,7 +524,12 @@ priv fn DataTable.hold(t: DataTable) -> GridHold {
     let name = ""
     for l in lines { if l is .Group(at) && at < t.groups.len() { name = t.groups[at].name.clone() } }
     let g = t.table.geometry()
-    GridHold { kind: s, lines: move lines, name, x: g.x, y: g.y }
+    let field: Option<GridField> = .None
+    if t.table.edit() is .Some(e) && t.row_of(e.cell.row) is .Some(row) {
+        field = .Some(GridField { row, column: e.cell.column, typed: if e.text == t.table.value(e.cell).text() { .None } else { .Some(e.text.clone()) } })
+        let _ = t.table.cancel_edit()
+    }
+    GridHold { kind: s, lines: move lines, name, x: g.x, y: g.y, field: move field }
 }
 
 /// The line that shows now what `was` showed.
@@ -427,57 +541,67 @@ priv fn DataTable.find_line(t: DataTable, was: DataTableLine, name: str) -> Opti
     }
 }
 
-/// Works out which line shows what, after rows, sorts, groups or open rows changed. The selection
-/// goes with its row, and the scroll offset stays.
-priv fn DataTable.arrange(mut t: DataTable, held: GridHold, mut changes: Vec<tables.Change>) {
-    if t.is_paged() { return }
-    changes.append_move(t.table.commit_edit())
-    t.note_edits(changes)
+/// Works out the order and the groups of the rows.
+priv fn DataTable.order_rows(mut t: DataTable) {
+    t.members = []
+    t.groups = []
     let sorts = if t.sorts_rows { t.table.sorts() } else { [] }
-    if sorts.is_empty() && t.group_by.is_empty() && t.opened.is_empty() {
-        if !t.is_arranged() { return }
-        t.lines = []
-        t.groups = []
-        let n = t.source.len() - 1
-        let rows = t.source.pick([i for i in 0..n])
-        t.source = tables.Rows.new(0)
-        changes.append_move(t.table.set_rows(move rows))
+    if t.is_paged() || sorts.is_empty() && t.group_by.is_empty() { return }
+    t.keep_source()
+    let n = t.source.len() - 1
+    let order: Vec<u64> = if sorts.is_empty() { [i for i in 0..n] } else { [i for i in t.source.order(t.defs, sorts) if i < n] }
+    if t.group_by.is_empty() {
+        t.members.push(move order)
+        return
+    }
+    let at = t.table.column_index(t.group_by) ?? 0xffffffff
+    let places: Map<str, u64> = Map.new()
+    for row in order {
+        let name = t.source.value(row, t.group_by, at).text()
+        let g = places.lookup(name) ?? t.members.len()
+        if g == t.members.len() {
+            places.insert(name.clone(), g)
+            t.members.push([])
+            t.groups.push(DataTableGroup { open: !t.shut.contains(name), name, rows: 0 })
+        }
+        t.members[g].push(row)
+        t.groups[g].rows += 1
+    }
+}
+
+/// Puts the app's rows aside, with an empty one behind them for headings and details to hold.
+priv fn DataTable.keep_source(mut t: DataTable) {
+    if t.is_arranged() { return }
+    t.source = t.table.rows().pick([i for i in 0..t.table.rows().len()])
+    t.source.append(tables.Rows.new(1))
+}
+
+/// Works out which line shows what, after rows, sorts, groups or open rows changed. The selection
+/// and an open field go with their rows, and the scroll offset stays.
+priv fn DataTable.lay_lines(mut t: DataTable, held: GridHold, mut changes: Vec<tables.Change>) {
+    if t.is_paged() || t.members.is_empty() && t.opened.is_empty() {
+        if t.is_arranged() {
+            t.lines = []
+            let rows = t.source.pick([i for i in 0..t.source.len() - 1])
+            t.source = tables.Rows.new(0)
+            changes.append_move(t.table.set_rows(move rows))
+        }
     } else {
-        if !t.is_arranged() {
-            let n = t.table.rows().len()
-            t.source = t.table.rows().pick([i for i in 0..n])
-            t.source.append(tables.Rows.new(1))
-        }
-        let defs = t.table.defs()
-        let n = t.source.len() - 1
-        let order: Vec<u64> = if sorts.is_empty() { [i for i in 0..n] } else { [i for i in t.source.order(defs, sorts) if i < n] }
+        t.keep_source()
+        let blank = t.source.len() - 1
         t.lines = []
-        t.groups = []
         let number: u64 = 0
-        if t.group_by.is_empty() {
-            for row in order { t.push_row(row, mut number) }
-        } else {
-            let at = t.table.column_index(t.group_by) ?? 0xffffffff
-            let places: Map<str, u64> = Map.new()
-            let members: Vec<Vec<u64>> = []
-            for row in order {
-                let name = t.source.value(row, t.group_by, at).text()
-                let g = places.lookup(name) ?? members.len()
-                if g == members.len() {
-                    places.insert(name.clone(), g)
-                    members.push([])
-                    t.groups.push(DataTableGroup { open: !t.shut.contains(name), name, rows: 0 })
-                }
-                members[g].push(row)
-            }
-            for g in 0..members.len() {
-                t.groups[g].rows = members[g].len()
+        let members = std.mem.take(mut t.members)
+        if members.is_empty() { for row in 0..blank { t.push_row(row, mut number) } }
+        for g in 0..members.len() {
+            if g < t.groups.len() {
                 t.lines.push(.Group(g))
-                if t.groups[g].open { for row in members[g] { t.push_row(row, mut number) } }
+                if !t.groups[g].open { continue }
             }
+            for row in members[g] { t.push_row(row, mut number) }
         }
-        // The empty row behind the app's is what headings and details hold.
-        let picks: Vec<u64> = [match l { .Row { row, .. } => row, _ => n } for l in t.lines]
+        t.members = move members
+        let picks: Vec<u64> = [match l { .Row { row, .. } => row, _ => blank } for l in t.lines]
         changes.append_move(t.table.set_rows(t.source.pick(picks)))
     }
     t.put_back(held, mut changes)
@@ -489,11 +613,29 @@ priv fn DataTable.push_row(mut t: DataTable, row: u64, mut number: u64) {
     if t.opened.contains(row) { for part in 0..t.detail_lines { t.lines.push(.Detail { row, part }) } }
 }
 
-/// Selects again what was selected, without scrolling to it.
+/// Selects again what was selected and opens the field that was open, without scrolling to them.
 priv fn DataTable.put_back(mut t: DataTable, held: GridHold, mut changes: Vec<tables.Change>) {
+    let next = t.selection_again(held)
+    let news: Vec<tables.Change> = []
+    if next != t.table.selection() { news.append_move(t.table.select(next)) }
+    if held.field is .Some(f) {
+        let cell = tables.Cell.new(t.line_of(f.row) ?? t.table.row_count(), f.column)
+        for c in t.table.start_edit(cell) { if !(c is .EditStarted(_)) { news.push(c.clone()) } }
+        if t.table.edit().is_none() { news.push(.EditEnded(cell)) } else if f.typed is .Some(text) { t.table.set_edit_text(text) }
+    }
+    news.append_move(t.table.scroll_to(held.x, held.y))
+    // What was only lost on the way is no news.
+    let all = std.mem.take(mut changes)
+    for c in move all { if !(c is .Selected(_)) { changes.push(move c) } }
+    for c in move news { if !(c is .Selected(_)) { changes.push(move c) } }
+    if t.table.selection() != held.kind { changes.push(.Selected(t.table.selection())) }
+}
+
+/// The selection as it was, on the lines that its rows have now.
+priv fn DataTable.selection_again(t: DataTable, held: GridHold) -> tables.Selection {
     let found: Vec<Option<u64>> = [t.find_line(l, held.name) for l in held.lines]
-    let next: tables.Selection = match held.kind {
-        .None | .Column(_) => return
+    match held.kind {
+        .None | .Column(_) => t.table.selection()
         .Row(_) => if found[0] is .Some(line) { .Row(line) } else { .None }
         .Cell(cell) => if found[0] is .Some(row) { .Cell(tables.Cell { row, ..cell }) } else { .None }
         .Range(r) => {
@@ -508,22 +650,29 @@ priv fn DataTable.put_back(mut t: DataTable, held: GridHold, mut changes: Vec<ta
             }
         }
     }
-    if next == t.table.selection() { return }
-    changes.append_move(t.table.select(next))
-    changes.append_move(t.table.scroll_to(held.x, held.y))
 }
 
 priv fn grid_apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
 
-/// Puts edited values into the app's rows as well.
-priv fn DataTable.note_edits(mut t: DataTable, changes: Vec<tables.Change>) {
-    if !t.is_arranged() { return }
-    for c in changes {
-        if c is .Edited { cell, key, after, .. } && t.row_of(cell.row) is .Some(row) {
-            t.source.put(row, key, after.clone())
-            // A row that was given as a list keeps its cells by position.
-            if t.source.value(row, key, cell.column) != after { t.source.put_at(row, cell.column, after.clone()) }
+/// The model's changes as the app hears of them. Edits go into the app's rows as well. Lines have
+/// to be as they were when the model told of them.
+priv fn DataTable.told(mut t: DataTable, move changes: Vec<tables.Change>) -> Vec<DataTableChange> {
+    let out: Vec<DataTableChange> = []
+    for c in move changes { t.tell(move c, mut out) }
+    move out
+}
+
+priv fn DataTable.tell(mut t: DataTable, move change: tables.Change, mut out: Vec<DataTableChange>) {
+    match move change {
+        .Edited { cell, key, before, after } => if t.row_of(cell.row) is .Some(row) {
+            if t.is_arranged() {
+                t.source.put(row, key, after.clone())
+                // A row that was given as a list keeps its cells by position.
+                if t.source.value(row, key, cell.column) != after { t.source.put_at(row, cell.column, after.clone()) }
+            }
+            out.push(.Edited { row, key: move key, before: move before, after: move after })
         }
+        other => out.push(.Table(move other))
     }
 }
 
@@ -537,13 +686,15 @@ pub fn DataTable.update(mut t: DataTable, move event: DataTableEvent) -> Vec<Dat
             t.touch = touch
             t.room = size
             let now = t.table.options()
-            let next = tables.Options { apple, row_height: t.height_of_rows(), ..now.clone() }
+            let next = t.for_fingers(tables.Options { apple, ..now.clone() })
             let changes = if next == now { [] } else { t.table.set_options(next) }
             changes.append_move(t.table.resize(size))
-            grid_told(move changes)
+            t.pin_again(mut changes)
+            t.told(move changes)
         }
         .Down { at, clicks, mods, now } => {
             t.clicks = clicks
+            let flies = t.fling != (layout.Point {})
             t.fling = layout.Point {}
             t.pan = .None
             let hit = t.table.hit(at, t.touch)
@@ -551,8 +702,10 @@ pub fn DataTable.update(mut t: DataTable, move event: DataTableEvent) -> Vec<Dat
                 let changes = t.table.commit_edit()
                 return t.finish(move changes)
             }
-            if t.touch && hit.area is .Body | .Number { t.pan = .Some(GridPan { from: at, last: at, at: now }) }
+            if t.touch && hit.area is .Body | .Number { t.pan = .Some(GridPan { from: at, last: at, at: now, moving: flies }) }
             let changes = t.table.pointer_down(at, mods, t.touch)
+            // A tap on rows that fly by only stops them.
+            if flies { t.table.pointer_cancel() }
             t.finish(move changes)
         }
         .Move { at, now } => {
@@ -569,6 +722,7 @@ pub fn DataTable.update(mut t: DataTable, move event: DataTableEvent) -> Vec<Dat
             let hit = t.table.hit(at, t.touch)
             let clicks = if hit.row is .Some(line) && t.row_of(line).is_none() { 1 } else { t.clicks }
             let changes = t.table.pointer_up(at, clicks, mods, now.max(0.0).to_u64())
+            t.pin_again(mut changes)
             t.finish(move changes)
         }
         .Cancel => {
@@ -580,15 +734,18 @@ pub fn DataTable.update(mut t: DataTable, move event: DataTableEvent) -> Vec<Dat
             // A notch of a wheel is three lines on every platform.
             let by = if precise { 1.0 } else { 3.0 }
             let changes = t.table.wheel(dx * by, dy * by, if precise { .Points } else { .Lines }, shift)
-            grid_told(move changes)
+            t.told(move changes)
         }
         .ScrollTo(to) => {
             let changes = t.table.scroll_to(to.x, to.y)
-            grid_told(move changes)
+            t.told(move changes)
         }
         .Tick(now) => t.move_on(now)
-        .Key { key, mods } => t.press_key(key, mods)
+        .Key { key, mods, repeat } => t.press_key(key, mods, repeat)
         .Menu(at) => {
+            // The finger that asked for it by a long press presses nothing when it goes up.
+            t.pan = .None
+            t.table.pointer_cancel()
             let changes = t.table.open_menu(at)
             t.finish(move changes)
         }
@@ -612,15 +769,15 @@ pub fn DataTable.update(mut t: DataTable, move event: DataTableEvent) -> Vec<Dat
 /// Acts on what the model leaves to its owner.
 priv fn DataTable.finish(mut t: DataTable, move changes: Vec<tables.Change>) -> Vec<DataTableChange> {
     let out: Vec<DataTableChange> = []
-    t.note_edits(changes)
     for c in move changes {
         match move c {
             .Sorted(sorts) => {
                 if t.sorts_rows {
                     let held = t.hold()
                     let more: Vec<tables.Change> = []
-                    t.arrange(held, mut more)
-                    out.append_move(grid_told(move more))
+                    t.order_rows()
+                    t.lay_lines(held, mut more)
+                    out.append_move(t.told(move more))
                 }
                 out.push(.Table(.Sorted(move sorts)))
             }
@@ -637,20 +794,14 @@ priv fn DataTable.finish(mut t: DataTable, move changes: Vec<tables.Change>) -> 
             .ColumnPressed { column, clicks, mods } => {
                 out.push(.Table(.ColumnPressed { column, clicks, mods }))
                 // A title that selects nothing is free to sort.
-                if !t.table.options().columns_selectable && column < t.table.defs().len() && t.table.defs()[column].sortable {
+                if !t.table.options().columns_selectable && column < t.defs.len() && t.def(column).sortable {
                     let more = t.table.sort(column, mods.shift)
                     out.append_move(t.finish(move more))
                 }
             }
-            other => out.push(.Table(move other))
+            other => t.tell(move other, mut out)
         }
     }
-    move out
-}
-
-priv fn grid_told(move changes: Vec<tables.Change>) -> Vec<DataTableChange> {
-    let out: Vec<DataTableChange> = []
-    for c in move changes { out.push(.Table(move c)) }
     move out
 }
 
@@ -678,9 +829,12 @@ fn DataTable.openness(t: DataTable, line: u64) -> Option<bool> {
 /// Whether a cell can be edited, as the model sees it.
 priv fn DataTable.is_editable(t: DataTable, cell: tables.Cell) -> bool {
     let first = t.table.options().data_start
-    t.row_of(cell.row).is_some() && cell.column < t.table.defs().len() && t.table.defs()[cell.column].editable
+    t.row_of(cell.row).is_some() && cell.column < t.defs.len() && t.def(cell.column).editable
         && t.table.columns().place_of(cell.column).is_some() && cell.row >= first && cell.row - first < t.table.rows().len()
 }
+
+/// Whether the space bar types into a cell, as every letter does. Only booleans take no text.
+priv fn DataTable.edits_by_space(t: DataTable, cell: tables.Cell) -> bool { t.is_editable(cell) && !(t.table.value(cell) is .Bool(_)) }
 
 /// What a key opens or closes, if anything: Left and Right on a selected row or heading, and the
 /// space bar on a cell that is no field.
@@ -694,7 +848,7 @@ fn DataTable.opened_by(t: DataTable, key: tables.Key, mods: tables.Mods) -> Opti
     let does = match key {
         .Right => (heading || s is .Row(_)) && !open
         .Left => (heading || s is .Row(_)) && open
-        .Space => !(s is .Cell(cell) && t.is_editable(cell))
+        .Space => !(s is .Cell(cell) && t.edits_by_space(cell))
         _ => false
     }
     if does { .Some(line) } else { .None }
@@ -717,17 +871,22 @@ fn DataTable.takes(t: DataTable, key: tables.Key, mods: tables.Mods) -> bool {
         .Left | .Right => (!mods.shift || o.ranges_selectable) && (o.cells_selectable || o.columns_selectable)
         .Tab => t.after_tab(!mods.shift).is_some()
         .F2 => if s is .Cell(cell) { t.is_editable(cell) } else { false }
-        .Text(text) => if s is .Cell(cell) { !text.is_empty() && t.is_editable(cell) } else { false }
+        .Text(text) => if s is .Cell(cell) { grid_types(text) && t.is_editable(cell) } else { false }
         .Enter => !mods.shift && !(s is .None)
-        .Space => !mods.shift && s is .Column(_)
+        .Space => if s is .Cell(cell) { t.edits_by_space(cell) } else { !mods.shift && s is .Column(_) }
         .Escape => !mods.shift
     }
 }
 
+/// Whether a key types something, and not a control character such as that of Delete.
+priv fn grid_types(text: str) -> bool {
+    for c in text.chars() { if c < 0x20 || c >= 0x7f && c < 0xa0 { return false } }
+    !text.is_empty()
+}
+
 /// The cell that Tab goes to.
 priv fn DataTable.after_tab(t: DataTable, forward: bool) -> Option<tables.Selection> {
-    let defs = t.table.defs()
-    let nav = tables.Nav { selectable: t.table.selectable(), rows: t.table.row_count(), columns: [i for i in t.table.columns().order() if defs[i].selectable] }
+    let nav = tables.Nav { selectable: t.table.selectable(), rows: t.table.row_count(), columns: [i for i in t.table.columns().order() if t.def(i).selectable] }
     let next = nav.tab(t.table.selection(), forward)?
     if next is .Cell(cell) && t.line(cell.row) is .Detail { .. } {
         let row = t.next_row(cell.row, forward)?
@@ -747,17 +906,20 @@ priv fn DataTable.next_row(t: DataTable, line: u64, down: bool) -> Option<u64> {
     .None
 }
 
-priv fn DataTable.press_key(mut t: DataTable, key: tables.Key, mods: tables.Mods) -> Vec<DataTableChange> {
+priv fn DataTable.press_key(mut t: DataTable, key: tables.Key, mods: tables.Mods, repeat: bool) -> Vec<DataTableChange> {
     if !t.takes(key, mods) { return [] }
     let editing = t.table.edit().is_some()
     if !editing {
+        // A key that is held down opens, copies and leaves once. The arrows and letters go on.
+        let once = t.opened_by(key, mods).is_some() || key is .Tab || key is .Text(_) && (mods.control || mods.platform)
+        if repeat && once { return [] }
         if t.opened_by(key, mods) is .Some(line) { return t.toggle(line) }
         if key is .Text(_) && (mods.control || mods.platform) {
             return if t.selection_text() is .Some(copied) { [.Table(.Copied(copied))] } else { [] }
         }
         if key is .Tab && t.after_tab(!mods.shift) is .Some(next) { return t.select(next) }
     }
-    let changes = t.table.key(key, mods) ?? []
+    let changes = t.table.key(key, mods, repeat) ?? []
     // The keys pass over the details of a row, which hold no cells.
     let s = t.table.selection()
     let at = if s is .Range(r) { Option.Some(r.end.row) } else { s.row() }
@@ -798,7 +960,7 @@ priv fn DataTable.follow_finger(mut t: DataTable, was: GridPan, at: layout.Point
     p.at = now
     t.pan = .Some(p)
     let changes = t.table.scroll_by(by.x, by.y)
-    grid_told(move changes)
+    t.told(move changes)
 }
 
 /// Whether it moves by itself: a throw, or a range dragged past an edge.
@@ -815,11 +977,18 @@ priv fn DataTable.move_on(mut t: DataTable, now: f64) -> Vec<DataTableChange> {
     let left = std.f64.pow(0.998, ms)
     t.fling = if v.x.abs().max(v.y.abs()) < 0.02 { layout.Point {} } else { layout.Point { x: v.x * left, y: v.y * left } }
     let changes = t.table.scroll_by(v.x * ms, v.y * ms)
-    grid_told(move changes)
+    t.told(move changes)
 }
 
-/// Rows are at least as high as a finger is wide.
-priv fn DataTable.height_of_rows(t: DataTable) -> f64 { if t.touch { t.row_height.max(44.0) } else { t.row_height } }
+/// The least that a finger hits for sure, in points.
+priv const GRID_FINGER: f64 = 44.0
+
+/// `o` with the heights that the app asked for, or more where a finger has to hit rows and titles.
+priv fn DataTable.for_fingers(t: DataTable, o: tables.Options) -> tables.Options {
+    let least = if t.touch { GRID_FINGER } else { 0.0 }
+    let header: Option<f64> = if t.header_height is .Some(h) { .Some(h.max(least)) } else { .None }
+    tables.Options { row_height: t.row_height.max(least), header_height: header, ..o.clone() }
+}
 
 // ---- fitting ----
 
@@ -829,14 +998,13 @@ priv const GRID_CANDIDATES: u64 = 12
 priv const GRID_REACH: u64 = 500
 
 /// The size of the buttons in titles, and before the first cell of rows that open.
-priv fn grid_button_size(touch: bool) -> f64 { if touch { 36.0 } else { 20.0 } }
+priv fn grid_button_size(touch: bool) -> f64 { if touch { GRID_FINGER } else { 20.0 } }
 
 /// Notes which texts to measure, if a column waits to be fitted.
 priv fn DataTable.probe_columns(mut t: DataTable) {
     let columns: Vec<u64> = t.fits.clone()
     if t.table.needs_fit() {
-        let defs = t.table.defs()
-        for i in 0..defs.len() { if defs[i].auto_fit && !t.table.columns().fitted(i) { columns.push(i) } }
+        for i in 0..t.defs.len() { if t.def(i).auto_fit && !t.table.columns().fitted(i) { columns.push(i) } }
     }
     t.probe = []
     if t.table.row_numbers_show() { t.probe.push(GridProbe { text: "0000000000" }) }
@@ -845,7 +1013,7 @@ priv fn DataTable.probe_columns(mut t: DataTable) {
     let seen = t.table.visible_rows()
     let to = std.num.min(seen.to + GRID_REACH, t.table.row_count())
     for column in columns {
-        let sorts = t.table.defs()[column].sortable
+        let sorts = t.def(column).sortable
         // `tables` counts 20 for the button already.
         t.probe.push(GridProbe { text: t.table.title(column), beside: if sorts { grid_button_size(t.touch) + 4.0 - 20.0 } else { 0.0 } })
         let opens = if t.detail_lines > 0 && t.table.columns().place_of(column) == Option.Some(0u64) { grid_button_size(t.touch) + 6.0 } else { 0.0 }
@@ -888,5 +1056,6 @@ priv fn DataTable.fit(mut t: DataTable, widths: Vec<f64>) -> Vec<DataTableChange
     let fits = std.mem.take(mut t.fits)
     let changes = t.table.measure({ text => known.lookup(text) ?? 0.0 })
     for column in fits { changes.append_move(t.table.fit_column(column, { text => known.lookup(text) ?? 0.0 })) }
-    grid_told(move changes)
+    t.pin_again(mut changes)
+    t.told(move changes)
 }

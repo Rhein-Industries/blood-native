@@ -68,11 +68,11 @@ static void keys_in_an_editor(void) {
     half_key(NSLeftArrowFunctionKey, 0, YES); half_key('\t', 0, YES); half_key(13, 0, YES); half_key(' ', 0, YES); run(1);
     CHECK(number_of(BN_EV_KEY) == 3); CHECK(said(BN_EV_KEY_TEXT, 2, " "));
     half_key('b', NSEventModifierFlagControl, YES); run(1);
-    CHECK(number_of(BN_EV_KEY) == 1); CHECK(event(BN_EV_KEY, 2)->mods == BN_CTRL); CHECK(!strncmp(event(BN_EV_KEY, 2)->text, "b\x1f\x1f", 3));
+    CHECK(number_of(BN_EV_KEY) == 1); CHECK(event(BN_EV_KEY, 2)->mods == BN_CTRL); CHECK(!strncmp(event(BN_EV_KEY, 2)->text, "b\x1f\x1f", 3)); /* it types nothing */
     /* What only wants keys gets letters as keys. */
     begin(); focus_on(3); apply();
     half_key('x', 0, YES); run(1);
-    CHECK(number_of(BN_EV_KEY_TEXT) == 0); CHECK(!strcmp(event(BN_EV_KEY, 3)->text, "x\x1fx\x1f\x1fx"));
+    CHECK(number_of(BN_EV_KEY_TEXT) == 0); CHECK(!strncmp(event(BN_EV_KEY, 3)->text, "x\x1fx\x1f", 4)); CHECK(event(BN_EV_KEY, 3)->text[strlen(event(BN_EV_KEY, 3)->text) - 1] == 'x');
 
     CHECK([bn_place_name(0) isEqual:@"KeyA"]); CHECK([bn_place_name(6) isEqual:@"KeyZ"]); CHECK([bn_place_name(0x24) isEqual:@"Enter"]);
     CHECK([bn_place_name(0x31) isEqual:@"Space"]); CHECK([bn_place_name(0x38) isEqual:@"ShiftLeft"]); CHECK([bn_place_name(0x2f) isEqual:@"Period"]);

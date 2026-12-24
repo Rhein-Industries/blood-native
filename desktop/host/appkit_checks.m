@@ -141,9 +141,19 @@ void click(double x, double y, int clicks) {
     mouse(NSEventTypeLeftMouseDown, x, y, clicks);
     mouse(NSEventTypeLeftMouseUp, x, y, clicks);
 }
+/* Where a key is on an American keyboard: a Mac's input methods go by that. */
+static unsigned short code_of(unichar c) {
+    static const struct { unichar c; unsigned short code; } keys[] = {
+        {'a', 0}, {'A', 0}, {'x', 7}, {'c', 8}, {'b', 11}, {'/', 0x2c}, {13, 0x24}, {'\t', 0x30}, {NSBackTabCharacter, 0x30}, {' ', 0x31}, {0x7f, 0x33}, {0x1b, 0x35}, {3, 0x4c},
+        {NSHomeFunctionKey, 0x73}, {NSPageUpFunctionKey, 0x74}, {NSDeleteFunctionKey, 0x75}, {NSEndFunctionKey, 0x77}, {NSPageDownFunctionKey, 0x79}, {NSF1FunctionKey, 0x7a},
+        {NSLeftArrowFunctionKey, 0x7b}, {NSRightArrowFunctionKey, 0x7c}, {NSDownArrowFunctionKey, 0x7d}, {NSUpArrowFunctionKey, 0x7e}};
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) if (keys[i].c == c) return keys[i].code;
+    return 0x7f; /* no key at all */
+}
+
 void half_key(unichar c, NSEventModifierFlags mods, BOOL down) {
     NSString *s = [NSString stringWithCharacters:&c length:1];
-    NSEvent *e = [NSEvent keyEventWithType:down ? NSEventTypeKeyDown : NSEventTypeKeyUp location:NSMakePoint(0, 0) modifierFlags:mods timestamp:0 windowNumber:bn_window.windowNumber context:nil characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:0];
+    NSEvent *e = [NSEvent keyEventWithType:down ? NSEventTypeKeyDown : NSEventTypeKeyUp location:NSMakePoint(0, 0) modifierFlags:mods timestamp:0 windowNumber:bn_window.windowNumber context:nil characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:code_of(c)];
     /* Through the queue, so that it is the current event. */
     [NSApp postEvent:e atStart:YES];
     e = [NSApp nextEventMatchingMask:NSEventMaskFromType(NSEventTypeKeyDown) | NSEventMaskFromType(NSEventTypeKeyUp) untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES];

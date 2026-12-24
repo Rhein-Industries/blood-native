@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Presses real keys on a real app: Ctrl+Q, Ctrl+W and F11, Escape in a field and a press beside it.
+# Presses real keys on a real app: Ctrl+Q, Ctrl+W and F11, Escape in a field, a press beside it and one that brings the focus.
 # Usage: checks/window.sh CHECKS, where CHECKS is the program built from checks.main. Needs Openbox, xdotool,
 # xprop and an X server without a window manager, such as `xvfb-run -a checks/window.sh out/checks`.
 set -uo pipefail
@@ -38,6 +38,10 @@ click 100 $((HEIGHT - 165)); xdotool key End key c
 heard "a press in it begins again" "field bac"
 click 100 $((HEIGHT - 30)); xdotool key a
 heard "and one beside it ends that" "page"
+click 100 $((HEIGHT - 125))
+heard "a press counts that brings the focus and changes what is pressed" "pressed"
+click 100 $((HEIGHT - 30)); xdotool key a
+heard "and the page hears keys again" "page"
 xdotool key F11
 filled "F11 lets the window fill the screen" 1
 xdotool key F11

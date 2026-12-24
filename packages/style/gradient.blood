@@ -1,0 +1,130 @@
+// Ported from nsh crates/nsh-core/src/effects.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Gradients over a box, a mask or a text.
+namespace style
+
+/// A color along a gradient.
+@derive(Copy, Eq) pub struct Stop {
+    pub color: Color
+    /// A fraction of the gradient's length.
+    pub at: f64
+    /// Points to go on from there: a band of 12 points stays that wide in a box of any size.
+    pub px: f64 = 0.0
+}
+
+/// How far the ending shape of a radial gradient reaches.
+@derive(Copy, Eq, Show) pub enum Reach { ClosestSide, ClosestCorner, FarthestSide, FarthestCorner }
+
+@derive(Copy, Eq) pub enum GradientKind {
+    /// Degrees clockwise from "to top", as in CSS.
+    Linear { angle: f64 }
+    /// Center as fractions of the box, reaching the farthest corner.
+    Radial { x: f64, y: f64, circle: bool }
+    Conic { x: f64, y: f64, from: f64 }
+    /// Towards a corner, so that the two corners beside it get the color of the middle.
+    Corner { right: bool, bottom: bool }
+    /// `Radial` that reaches somewhere else. Hosts never meet this one or `Corner`: see `Gradient.sized`.
+    Reach { x: f64, y: f64, circle: bool, to: Reach }
+}
+
+@derive(Eq) pub struct Gradient { pub kind: GradientKind, pub stops: Vec<Stop>, pub repeating: bool = false }
+
+/// The colors spread evenly along a line at `angle`, in degrees clockwise from "to top".
+pub fn linear(angle: f64, colors: [Color]) -> Gradient { Gradient { kind: .Linear { angle }, stops: evenly(colors) } }
+
+/// The colors spread evenly from one corner to the one across: `to_corner(true, true, ..)` ends at the bottom
+/// right.
+pub fn to_corner(right: bool, bottom: bool, colors: [Color]) -> Gradient { Gradient { kind: .Corner { right, bottom }, stops: evenly(colors) } }
+
+/// The colors spread evenly from the middle to the corners, in the shape of the box.
+pub fn radial(colors: [Color]) -> Gradient { Gradient { kind: .Radial { x: 0.5, y: 0.5, circle: false }, stops: evenly(colors) } }
+
+/// The colors spread evenly around the middle, clockwise from `from` degrees.
+pub fn conic(from: f64, colors: [Color]) -> Gradient { Gradient { kind: .Conic { x: 0.5, y: 0.5, from }, stops: evenly(colors) } }
+
+/// One color alone is there twice, as a gradient has two ends.
+priv fn evenly(colors: [Color]) -> Vec<Stop> {
+    let out: Vec<Stop> = []
+    for i in 0..colors.len { out.push(Stop { color: colors[i], at: if colors.len > 1 { i.to_f64() / (colors.len - 1).to_f64() } else { 0.0 } }) }
+    if colors.len == 1 { out.push(Stop { color: colors[0], at: 1.0 }) }
+    out
+}
+
+/// The angle of a line towards a corner of a box, in degrees.
+pub fn corner_angle(right: bool, bottom: bool, size: layout.Size) -> f64 {
+    let a = size.h.max(1e-7).atan2(size.w.max(1e-7)) * 180.0 / std.f64.PI
+    if right { if bottom { 180.0 - a } else { a } } else { if bottom { 180.0 + a } else { 360.0 - a } }
+}
+
+/// The radii of a radial gradient's ending shape over a box. `x` and `y` are its middle.
+pub fn radii(circle: bool, reach: Reach, x: f64, y: f64, size: layout.Size) -> layout.Size {
+    let (cx, cy) = (x * size.w, y * size.h)
+    let near = layout.Size { w: cx.min(size.w - cx).abs(), h: cy.min(size.h - cy).abs() }
+    let far = layout.Size { w: cx.max(size.w - cx).abs(), h: cy.max(size.h - cy).abs() }
+    if circle {
+        let r = match reach {
+            .ClosestSide => near.w.min(near.h)
+            .FarthestSide => far.w.max(far.h)
+            .ClosestCorner => near.w.hypot(near.h)
+            .FarthestCorner => far.w.hypot(far.h)
+        }
+        return layout.Size { w: r, h: r }
+    }
+    // An ellipse to a corner has the proportions of the one to the sides.
+    let root: f64 = std.f64.sqrt(2.0)
+    match reach {
+        .ClosestSide => near
+        .FarthestSide => far
+        .ClosestCorner => layout.Size { w: near.w * root, h: near.h * root }
+        .FarthestCorner => layout.Size { w: far.w * root, h: far.h * root }
+    }
+}
+
+/// Whether it looks different in boxes of other sizes in more than its scale.
+pub fn Gradient.needs_size(g: Gradient) -> bool {
+    if g.kind is .Corner { .. } | .Reach { .. } { return true }
+    for s in g.stops { if s.px != 0.0 { return true } }
+    false
+}
+
+/// How long the line is that the stops are placed along, in points. Zero for a conic gradient.
+priv fn Gradient.length_over(g: Gradient, size: layout.Size) -> f64 {
+    let angle = match g.kind {
+        .Linear { angle } => angle
+        .Corner { right, bottom } => corner_angle(right, bottom, size)
+        .Radial { x, y, circle } => { return radii(circle, .FarthestCorner, x, y, size).w }
+        .Reach { x, y, circle, to } => { return radii(circle, to, x, y, size).w }
+        .Conic { .. } => { return 0.0 }
+    }
+    let a = angle * std.f64.PI / 180.0
+    (size.w * a.sin()).abs() + (size.h * a.cos()).abs()
+}
+
+/// The gradient over a box of this size, as hosts draw it: `Linear`, `Radial` or `Conic`, with stops
+/// at fractions alone. No stop is before the one in front of it.
+///
+/// `Radial` always reaches the farthest corner, so the stops of the other reaches come closer to the
+/// middle. That is exact for circles and for ellipses in the middle of the box; other ellipses are
+/// right along the horizontal axis.
+pub fn Gradient.sized(g: Gradient, size: layout.Size) -> Gradient {
+    if !g.needs_size() { return g.clone() }
+    let line = g.length_over(size)
+    let kind = g.kind
+    let scale: f64 = 1.0
+    match g.kind {
+        .Corner { right, bottom } => { kind = .Linear { angle: corner_angle(right, bottom, size) } }
+        .Reach { x, y, circle, .. } => {
+            kind = .Radial { x, y, circle }
+            let full = radii(circle, .FarthestCorner, x, y, size).w
+            if full > 0.0 { scale = line / full }
+        }
+        _ => {}
+    }
+    let stops: Vec<Stop> = []
+    let max: f64 = 0.0
+    for s in g.stops {
+        // In an empty box, lengths only stay in order.
+        max = max.max(s.at + (if line > 0.0 { s.px / line } else if s.px > 0.0 { 1.0 } else { 0.0 }))
+        stops.push(Stop { color: s.color, at: max * scale })
+    }
+    Gradient { kind, stops, repeating: g.repeating }
+}

@@ -1,0 +1,149 @@
+// Ported from nsh crates/nsh-base/src/term/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace termview
+
+/// An event of the hidden input: its whole text, or whether something is composed.
+priv enum Ev { Change(str), Compose(bool) }
+
+priv fn play(mut t: Typed, events: [Ev]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events {
+        let sent = match e {
+            .Change(text) => t.change(text)
+            .Compose(on) => t.compose(on)
+        }
+        if !sent.is_empty() { out.push(sent) }
+    }
+    out
+}
+
+priv fn sends_of(events: [Ev]) -> Vec<str> {
+    let t = Typed {}
+    play(mut t, events)
+}
+
+priv fn sends_live(events: [Ev]) -> Vec<str> {
+    let t = Typed { live: true }
+    play(mut t, events)
+}
+
+test "typing sends each new character" {
+    assert sends_of([.Change("l"), .Change("ls"), .Change("ls ")]) == ["l", "s", " "]
+    // The input emptied, then typed into again.
+    assert sends_of([.Change("ab"), .Change("c")]) == ["ab", "c"]
+    // A software keyboard's Delete edits the text.
+    assert sends_of([.Change("ab"), .Change("a"), .Change("ac"), .Change("")]) == ["ab", "\x7f", "c", "\x7f\x7f"]
+}
+
+test "emptying the input after a line sends nothing" {
+    let t = Typed {}
+    assert t.clear() == 0
+    assert t.change("ls") == "ls"
+    assert t.clear() == 2
+    // Typed before the emptying landed.
+    assert t.change("lsa") == "a"
+    // The line dropped; what follows it was sent.
+    assert t.change("a") == ""
+    // Deleting afterwards reaches the program again.
+    assert t.change("") == "\x7f"
+    assert t.clear() == 0
+    assert t.change("") == ""
+}
+
+test "emptying counts as platforms do, in UTF-16 units" {
+    let t = Typed {}
+    assert t.change("a中😀") == "a中😀"
+    assert t.clear() == 4
+}
+
+test "a composition in the input's text sends only its commit" {
+    // iOS, Android and the web: the composed text is in the input, reported after the
+    // composition's change, and the commit's change comes before its end.
+    let events: Vec<Ev> = [
+        .Change("$"), .Compose(true), .Change("$$n"), .Compose(true), .Change("$$ni"), .Change("$你"), .Compose(false),
+    ]
+    assert sends_of(events) == ["$", "你"]
+    events.push(.Change("$你a"))
+    assert sends_of(events) == ["$", "你", "a"]
+}
+
+test "a commit of the composed text unchanged is sent at the end" {
+    assert sends_of([.Compose(true), .Change("ni"), .Change("ni"), .Compose(false)]) == ["ni"]
+    assert sends_of([.Compose(true), .Change("ni"), .Compose(false)]) == ["ni"]
+}
+
+test "a cancelled composition sends nothing" {
+    // In the input's text, the change drops it before the end.
+    assert sends_of([.Change("a"), .Compose(true), .Change("ani"), .Change("a"), .Compose(false)]) == ["a"]
+    // Outside it nothing changes at all.
+    assert sends_of([.Change("a"), .Compose(true), .Compose(false)]) == ["a"]
+}
+
+test "a composition outside the input's text sends its commit once" {
+    // Windows and GTK: no change while it composes.
+    let events: Vec<Ev> = [.Change("a"), .Compose(true), .Compose(true), .Change("a你"), .Compose(false)]
+    assert sends_of(events) == ["a", "你"]
+    // GTK commits a part while it composes the rest: sent with the rest.
+    let partial: Vec<Ev> = [.Compose(true), .Change("你"), .Compose(true), .Change("你好")]
+    assert sends_of(partial).is_empty()
+    partial.push(.Compose(false))
+    assert sends_of(partial) == ["你好"]
+}
+
+test "a part committed while the rest composes in the text is sent at the end" {
+    let events: Vec<Ev> = [
+        .Compose(true), .Change("にほんご"), .Compose(true), .Change("日本ご"), .Change("日本語"),
+    ]
+    assert sends_of(events).is_empty()
+    events.push(.Compose(false))
+    assert sends_of(events) == ["日本語"]
+}
+
+test "a cancel that removes text like what was sent sends nothing" {
+    let events: Vec<Ev> = [.Change("abc"), .Compose(true), .Change("abcc"), .Change("abc"), .Compose(false)]
+    assert sends_of(events) == ["abc"]
+}
+
+test "nothing is sent while an empty composition lasts" {
+    assert sends_of([.Change("a"), .Compose(true), .Change("ax")]) == ["a"]
+    assert sends_of([.Change("a"), .Compose(true), .Change("ax"), .Change("a"), .Compose(false)]) == ["a"]
+    assert sends_of([.Change("a"), .Compose(true), .Change("ax"), .Compose(false)]) == ["a", "x"]
+}
+
+test "a composition that ends before its commit is reported sends the commit once" {
+    assert sends_of([.Change("a"), .Compose(true), .Compose(false), .Change("a你")]) == ["a", "你"]
+}
+
+test "live, a composed word is sent letter by letter" {
+    let events: Vec<Ev> = [
+        .Change("$ "), .Compose(true), .Change("$ l"), .Change("$ ls"), .Compose(false), .Change("$ ls "),
+    ]
+    assert sends_live(events) == ["$ ", "l", "s", " "]
+    assert sends_of(events) == ["$ ", "ls", " "]
+}
+
+test "live, a rewritten word is erased and sent again" {
+    // Autocorrect or a suggestion replaces letters sent already.
+    let events: Vec<Ev> = [.Compose(true), .Change("helo"), .Change("hello"), .Change("help"), .Compose(false)]
+    assert sends_live(events) == ["helo", "\x7flo", "\x7f\x7fp"]
+    assert sends_live([.Compose(true), .Change("ni"), .Change("你"), .Compose(false)]) == ["ni", "\x7f\x7f你"]
+}
+
+test "live, a cancelled composition erases what it sent" {
+    let events: Vec<Ev> = [
+        .Change("a"), .Compose(true), .Change("abc"), .Change("a"), .Compose(false), .Change("ad"),
+    ]
+    assert sends_live(events) == ["a", "bc", "\x7f\x7f", "d"]
+}
+
+test "live, a rewrite never erases what was sent before the composition" {
+    // A suggestion for the whole input, earlier lines included.
+    let events: Vec<Ev> = [
+        .Change("pwdls"), .Compose(true), .Change("pwdlsgi"), .Change("how'd i"), .Compose(false),
+    ]
+    assert sends_live(events) == ["pwdls", "gi", "\x7f\x7f i"]
+}
+
+test "live, a composition outside the input's text still sends its commit once" {
+    let events: Vec<Ev> = [.Change("a"), .Compose(true), .Compose(true), .Change("a你"), .Compose(false)]
+    assert sends_live(events) == ["a", "你"]
+}

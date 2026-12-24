@@ -1,0 +1,259 @@
+namespace keymap
+
+/// Steps as text: actions by name, `(key)` for one that passes, `...` for one held back.
+priv fn steps_text(steps: Vec<KeyStep>) -> str {
+    let out = ""
+    for step in steps {
+        if !out.is_empty() { out.push(" ") }
+        match step {
+            .Run { action, chord } => out.push("${action.name}[$chord]"),
+            .Pass { stroke } => out.push("($stroke)"),
+            .Hold => out.push("..."),
+        }
+    }
+    out
+}
+
+/// Presses the keys of `keys` 10 ms apart, from `at`, and gives what each came to, with `, ` between
+/// them.
+priv fn press_all(map: Keymap, mut pending: PendingKeys, keys: str, chain: str, focus: KeyFocus, at: u64 = 0) -> str fails { Error } {
+    let contexts = chain_of(chain)?
+    let now = at
+    let out = ""
+    for text in keys.split(" ") {
+        let stroke = Keystroke.parse(text, map.os, map.apple)?
+        if !out.is_empty() { out.push(", ") }
+        out.push(steps_text(map.press(mut pending, stroke, contexts.view_of(), focus, now)))
+        now += 10
+    }
+    out
+}
+
+priv fn once(map: Keymap, keys: str, chain: str, focus: KeyFocus) -> str fails { Error } {
+    let pending = PendingKeys {}
+    press_all(map, mut pending, keys, chain, focus)?
+}
+
+/// A keymap with chords.
+priv fn chorded() -> Keymap fails { Error } {
+    let map = Keymap.empty(.Linux)
+    map.load_json(r#"[
+        { "bindings": {
+            "ctrl+s": "file::Save",
+            "ctrl+k ctrl+s": "file::SaveAll",
+            "ctrl+k ctrl+t ctrl+x": "theme::Pick",
+            "ctrl+k z": "view::Zen",
+            "f1": "help::Open"
+        } }
+    ]"#)?
+    map
+}
+
+test "one key runs its action at once, or passes" {
+    let map = chorded()?
+    assert once(map, "ctrl+s", "", KeyFocus {})? == "file::Save[ctrl+s]"
+    assert once(map, "ctrl+q f1", "Editor", KeyFocus {})? == "(ctrl+q), help::Open[f1]"
+}
+
+test "a chord runs with its last key" {
+    let map = chorded()?
+    let pending = PendingKeys {}
+    assert press_all(map, mut pending, "ctrl+k", "", KeyFocus {})? == "..."
+    assert pending.waiting()
+    assert pending.strokes == [pc("ctrl+k")?]
+    assert pending.deadline_ms == 5000
+    assert press_all(map, mut pending, "ctrl+s", "", KeyFocus {}, 100)? == "file::SaveAll[ctrl+k ctrl+s]"
+    assert !pending.waiting()
+    assert once(map, "ctrl+k ctrl+t ctrl+x", "", KeyFocus {})? == "..., ..., theme::Pick[ctrl+k ctrl+t ctrl+x]"
+}
+
+test "keys that come to nothing pass, and the next one still does its own" {
+    let map = chorded()?
+    assert once(map, "ctrl+k ctrl+q", "", KeyFocus {})? == "..., (ctrl+k) (ctrl+q)"
+    assert once(map, "ctrl+k f1", "", KeyFocus {})? == "..., (ctrl+k) help::Open[f1]"
+    assert once(map, "ctrl+k ctrl+t ctrl+s", "", KeyFocus {})? == "..., ..., (ctrl+k) (ctrl+t) file::Save[ctrl+s]"
+    // The key that ends one chord may begin the next.
+    assert once(map, "ctrl+k ctrl+k ctrl+s", "", KeyFocus {})? == "..., (ctrl+k) ..., file::SaveAll[ctrl+k ctrl+s]"
+}
+
+test "keys that run something wait a shorter time for their chord" {
+    let map = Keymap.empty(.Linux)
+    map.load_json(r#"[{ "bindings": { "ctrl+k": "a::Short", "ctrl+k ctrl+s": "a::Long", "ctrl+k ctrl+d ctrl+e": "a::Longest" } }]"#)?
+    let pending = PendingKeys {}
+    assert press_all(map, mut pending, "ctrl+k", "", KeyFocus {}, 500)? == "..."
+    assert pending.deadline_ms == 1500
+    assert map.expire(mut pending, [], KeyFocus {}, 1499).is_empty()
+    assert pending.waiting()
+    assert steps_text(map.expire(mut pending, [], KeyFocus {}, 1500)) == "a::Short[ctrl+k]"
+    assert !pending.waiting()
+    assert map.expire(mut pending, [], KeyFocus {}, 9000).is_empty()
+    // Another key decides before the time is over.
+    assert once(map, "ctrl+k ctrl+s", "", KeyFocus {})? == "..., a::Long[ctrl+k ctrl+s]"
+    assert once(map, "ctrl+k a", "", KeyFocus {})? == "..., a::Short[ctrl+k] (a)"
+    assert once(map, "ctrl+k ctrl+d a", "", KeyFocus {})? == "..., ..., a::Short[ctrl+k] (ctrl+d) (a)"
+}
+
+test "a late timer does not make a chord of keys far apart" {
+    let map = chorded()?
+    let pending = PendingKeys {}
+    assert press_all(map, mut pending, "ctrl+k", "", KeyFocus {})? == "..."
+    assert press_all(map, mut pending, "ctrl+s", "", KeyFocus {}, 5000)? == "(ctrl+k) file::Save[ctrl+s]"
+    map.long_wait_ms = 100
+    assert press_all(map, mut pending, "ctrl+k", "", KeyFocus {}, 6000)? == "..."
+    assert pending.deadline_ms == 6100
+}
+
+test "keys bound later, or further in, leave a chord no turn" {
+    let map = chorded()?
+    map.load_json(r#"[{ "context": "List", "bindings": { "ctrl+k": "list::Up" } }]"#)?
+    assert once(map, "ctrl+k", "List", KeyFocus {})? == "list::Up[ctrl+k]"
+    assert once(map, "ctrl+k ctrl+s", "Editor", KeyFocus {})? == "..., file::SaveAll[ctrl+k ctrl+s]"
+    map.bind("ctrl+k", .Some(Action.new("a::Search")?))?
+    assert once(map, "ctrl+k", "Editor", KeyFocus {})? == "a::Search[ctrl+k]"
+    // A chord further in waits all the same.
+    map.bind("ctrl+k ctrl+d", .Some(Action.new("editor::Skip")?), .Some("Editor"))?
+    assert once(map, "ctrl+k ctrl+d", "Editor", KeyFocus {})? == "..., editor::Skip[ctrl+k ctrl+d]"
+}
+
+test "an unbound chord or key is not waited for" {
+    let map = Keymap.empty(.Linux)
+    map.bind("ctrl+k ctrl+s", .Some(Action.new("file::SaveAll")?))?
+    map.bind("ctrl+k ctrl+s", .None)?
+    assert once(map, "ctrl+k", "", KeyFocus {})? == "(ctrl+k)"
+    // Unbinding the short keys leaves the chord.
+    map.bind("ctrl+j", .Some(Action.new("a::Short")?))?
+    map.bind("ctrl+j ctrl+j", .Some(Action.new("a::Long")?))?
+    map.bind("ctrl+j", .None)?
+    assert once(map, "ctrl+j ctrl+j", "", KeyFocus {})? == "..., a::Long[ctrl+j ctrl+j]"
+}
+
+test "cancelling gives the keys back" {
+    let map = chorded()?
+    let pending = PendingKeys {}
+    assert press_all(map, mut pending, "ctrl+k ctrl+t", "", KeyFocus {})? == "..., ..."
+    assert pending.cancel() == [pc("ctrl+k")?, pc("ctrl+t")?]
+    assert !pending.waiting()
+    assert press_all(map, mut pending, "ctrl+s", "", KeyFocus {})? == "file::Save[ctrl+s]"
+}
+
+test "a suspended keymap runs nothing" {
+    let map = chorded()?
+    let pending = PendingKeys {}
+    assert press_all(map, mut pending, "ctrl+k", "", KeyFocus {})? == "..."
+    map.suspended = true
+    assert press_all(map, mut pending, "ctrl+s f1", "", KeyFocus {})? == "(ctrl+k) (ctrl+s), (f1)"
+    map.suspended = false
+    assert press_all(map, mut pending, "f1 ctrl+k", "", KeyFocus {})? == "help::Open[f1], ..."
+    // The timer runs nothing either.
+    map.bind("ctrl+k", .Some(Action.new("a::Short")?))?
+    map.suspended = true
+    assert steps_text(map.expire(mut pending, [], KeyFocus {}, 9000)) == "(ctrl+k)"
+}
+
+test "a field keeps the keys it uses" {
+    let map = Keymap.empty(.Linux)
+    map.load_json(r#"[
+        { "bindings": { "g": "go::To", "ctrl+z": "app::Undo", "escape": "app::Close", "ctrl+p": "app::Print", "enter": "app::Submit" } },
+        { "context": "Dialog", "bindings": { "home": "dialog::First", "enter": "dialog::Confirm", "down": "dialog::Next" } },
+        { "context": "TextField", "bindings": { "ctrl+z": "text::Undo" } }
+    ]"#)?
+    let field = KeyFocus { editing: true }
+    let inside = "TextField,Dialog"
+    // A letter types, and Home moves the caret, whatever the dialog has for them.
+    assert once(map, "g home", inside, field)? == "(g), (home)"
+    assert once(map, "ctrl+z", inside, field)? == "text::Undo[ctrl+z]"
+    // Return and Down do nothing in one line, so they are the dialog's.
+    assert once(map, "enter down", inside, field)? == "dialog::Confirm[enter], dialog::Next[down]"
+    // Escape is one a field may want, so the root does not take it from one; a dialog may.
+    assert once(map, "ctrl+p escape", inside, field)? == "app::Print[ctrl+p], (escape)"
+    map.bind("escape", .Some(Action.new("overlay::Dismiss")?), .Some("Dialog"))?
+    assert once(map, "escape", inside, field)? == "overlay::Dismiss[escape]"
+    // With several lines they are the field's.
+    assert once(map, "enter down escape", inside, KeyFocus { editing: true, multiline: true })? == "(enter), (down), overlay::Dismiss[escape]"
+    // The root's Return is for when no text is edited.
+    assert once(map, "enter", "TextField", field)? == "(enter)"
+    assert once(map, "enter g", "", KeyFocus {})? == "app::Submit[enter], go::To[g]"
+}
+
+test "a focused control keeps Return and Space" {
+    let map = Keymap.defaults(.Linux)
+    let button = KeyFocus { control: true }
+    assert once(map, "enter", ",Dialog", button)? == "(enter)"
+    assert once(map, "escape", ",Dialog", button)? == "overlay::Dismiss[escape]"
+    // Not a control: Return confirms the dialog.
+    assert once(map, "enter", ",Dialog", KeyFocus {})? == "dialog::Confirm[enter]"
+    // The control's own context comes first.
+    assert once(map, "space", "Select,Dialog", button)? == "select::Open[space]"
+    assert once(map, "enter", "", button)? == "(enter)"
+}
+
+test "a key held down" {
+    let map = chorded()?
+    map.load_json(r#"[{ "context": "List", "bindings": { "down": "list::Next" } }]"#)?
+    let list = chain_of("List")?
+    let pending = PendingKeys {}
+    // In a context it runs again, at the root once.
+    assert steps_text(map.press(mut pending, pc("down")?, list.view_of(), KeyFocus {}, 0, true)) == "list::Next[down]"
+    assert steps_text(map.press(mut pending, pc("ctrl+s")?, [], KeyFocus {}, 0, true)) == "..."
+    assert steps_text(map.press(mut pending, pc("a")?, [], KeyFocus {}, 0, true)) == "(a)"
+    // It does not begin a chord, and holding the first key does not end one.
+    assert steps_text(map.press(mut pending, pc("ctrl+k")?, [], KeyFocus {}, 0, true)) == "..."
+    assert !pending.waiting()
+    assert steps_text(map.press(mut pending, pc("ctrl+k")?, [], KeyFocus {}, 0)) == "..."
+    assert steps_text(map.press(mut pending, pc("ctrl+k")?, [], KeyFocus {}, 400, true)) == "..."
+    assert steps_text(map.press(mut pending, pc("ctrl+s")?, [], KeyFocus {}, 500)) == "file::SaveAll[ctrl+k ctrl+s]"
+    // Nor does the key that ended a chord go on to what it runs alone.
+    map.bind("ctrl+s", .Some(Action.new("list::Sort")?), .Some("List"))?
+    assert steps_text(map.press(mut pending, pc("ctrl+s")?, list.view_of(), KeyFocus {}, 900, true)) == "..."
+    assert steps_text(map.press(mut pending, pc("ctrl+s")?, list.view_of(), KeyFocus {}, 1500)) == "list::Sort[ctrl+s]"
+    assert steps_text(map.press(mut pending, pc("ctrl+s")?, list.view_of(), KeyFocus {}, 1900, true)) == "list::Sort[ctrl+s]"
+}
+
+test "a wait may be as long as a number holds" {
+    let map = chorded()?
+    map.long_wait_ms = u64.MAX
+    let pending = PendingKeys {}
+    assert press_all(map, mut pending, "ctrl+k", "", KeyFocus {}, 7)? == "..."
+    assert pending.deadline_ms == u64.MAX
+    assert map.expire(mut pending, [], KeyFocus {}, u64.MAX - 1).is_empty()
+    assert press_all(map, mut pending, "ctrl+s", "", KeyFocus {}, 1 << 60)? == "file::SaveAll[ctrl+k ctrl+s]"
+    // A clock that went back does not end the wait.
+    map.long_wait_ms = 5000
+    assert press_all(map, mut pending, "ctrl+k", "", KeyFocus {}, 9000)? == "..."
+    assert press_all(map, mut pending, "ctrl+s", "", KeyFocus {}, 0)? == "file::SaveAll[ctrl+k ctrl+s]"
+    // Waits of nothing: a chord cannot be typed, and the keys are not lost.
+    map.long_wait_ms = 0
+    assert press_all(map, mut pending, "ctrl+k ctrl+s", "", KeyFocus {}, 0)? == "..., (ctrl+k) file::Save[ctrl+s]"
+}
+
+test "every key pressed comes back once" {
+    let map = chorded()?
+    // However keys are mixed, those that run nothing pass, in order.
+    let keys: Vec<str> = ["ctrl+k", "ctrl+t", "ctrl+s", "ctrl+x", "z", "f1", "ctrl+k"]
+    let seed = 7u64
+    let pending = PendingKeys {}
+    let pressed_count = 0u64
+    let come_back = 0u64
+    for _ in 0..2000 {
+        seed = (seed * 48271) % 2147483647
+        pressed_count += 1
+        let steps = map.press(mut pending, pc(keys[seed % keys.len()])?, [], KeyFocus {}, pressed_count)
+        assert !steps.is_empty()
+        for step in steps {
+            match step {
+                .Run { chord, .. } => come_back += chord.strokes.len(),
+                .Pass { .. } => come_back += 1,
+                .Hold => {},
+            }
+        }
+        assert come_back + pending.strokes.len() == pressed_count
+        assert pending.strokes.len() <= 2
+    }
+}
+
+test "with a focus chain and no field, a control's keys at the root are its own" {
+    let map = Keymap.empty(.Linux)
+    map.load_json(r#"[{ "bindings": { "space space": "a::Twice", "enter": "a::Submit" } }]"#)?
+    assert once(map, "space enter", "", KeyFocus { control: true })? == "(space), (enter)"
+    assert once(map, "space space", "", KeyFocus {})? == "..., a::Twice[space space]"
+}

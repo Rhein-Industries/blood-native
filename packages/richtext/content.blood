@@ -1,0 +1,504 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/model/content.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Content expressions, compiled as ProseMirror compiles them: parsed, turned into an automaton
+/// with null edges, then into one without. A schema keeps the states of all its expressions in one
+/// table, whose first state is the empty content every leaf shares.
+namespace richtext
+
+/// How far matching some content against a node type's expression got.
+@derive(Copy, Eq, Hash, Show) pub struct ContentMatch { priv schema: u32, priv state: u32 }
+
+priv struct MatchState { valid_end: bool, next: Vec<MatchEdge> = [] }
+@derive(Copy) priv struct MatchEdge { kind: u32, state: u32 }
+
+/// One of the types that may come next, and the match after it.
+@derive(Copy) pub struct ContentEdge { pub kind: NodeType, pub next: ContentMatch }
+
+priv fn Schema.state(s: Schema, m: ContentMatch) -> view MatchState { s.matches[m.state.to_u64()] }
+
+/// Whether content may end here.
+pub fn ContentMatch.valid_end(m: ContentMatch, schema: Schema) -> bool { schema.state(m).valid_end }
+
+/// The match after a node of type `kind`, if one may come next.
+pub fn ContentMatch.match_type(m: ContentMatch, schema: Schema, kind: NodeType) -> Option<ContentMatch> {
+    if kind.schema != m.schema { return .None }
+    let state = schema.state(m)
+    for e in state.next {
+        if e.kind == kind.index { return .Some(ContentMatch { schema: m.schema, state: e.state }) }
+    }
+    .None
+}
+
+/// Whether whatever may come next leaves the match as it is.
+priv fn is_settled(m: ContentMatch, schema: Schema) -> bool {
+    let state = schema.state(m)
+    for e in state.next {
+        if e.state != m.state { return false }
+    }
+    true
+}
+
+/// The match after the children `start` to `end` of `content`, if they fit.
+pub fn ContentMatch.match_fragment(m: ContentMatch, schema: Schema, content: Fragment, start: u64, end: u64) -> Option<ContentMatch> {
+    let at = m
+    for i in start..std.num.min<u64>(end, content.len()) {
+        at = at.match_type(schema, content.nodes[i].kind)?
+    }
+    .Some(at)
+}
+
+/// Whether what may come next is inline.
+pub fn ContentMatch.inline_content(m: ContentMatch, schema: Schema) -> bool {
+    let next = schema.state(m).next.view_of()
+    next.len > 0 && schema.nodes[next[0].kind.to_u64()].kind.is_inline()
+}
+
+/// The first type that may come next and can be made from nothing: not text, no required
+/// attributes.
+pub fn ContentMatch.default_type(m: ContentMatch, schema: Schema) -> Option<NodeType> {
+    let state = schema.state(m)
+    for e in state.next {
+        let kind = schema.nodes[e.kind.to_u64()].kind
+        if is_generatable(kind) { return .Some(kind) }
+    }
+    .None
+}
+
+/// Whether some type may come next both here and in `other`.
+pub fn ContentMatch.compatible(m: ContentMatch, schema: Schema, other: ContentMatch) -> bool {
+    if m.schema != other.schema { return false }
+    let a = schema.state(m)
+    let b = schema.state(other)
+    for x in a.next {
+        for y in b.next {
+            if x.kind == y.kind { return true }
+        }
+    }
+    false
+}
+
+pub fn ContentMatch.edge_count(m: ContentMatch, schema: Schema) -> u64 { schema.state(m).next.len() }
+
+/// The edge `i`, below `edge_count`.
+pub fn ContentMatch.edge(m: ContentMatch, schema: Schema, i: u64) -> ContentEdge {
+    let e = schema.state(m).next[i]
+    ContentEdge { kind: schema.nodes[e.kind.to_u64()].kind, next: ContentMatch { schema: m.schema, state: e.state } }
+}
+
+/// The nodes to put before the children of `after` from `start` on so that they fit here and, with
+/// `to_end`, end the content. None when nodes made from nothing cannot do it.
+pub fn ContentMatch.fill_before(m: ContentMatch, schema: Schema, after: Fragment, to_end: bool, start: u64) -> Option<Fragment> {
+    fill_below(m, schema, after, to_end, start, NO_FILL)
+}
+
+/// As `fill_before`, only with types of a lower fill rank than `rank`.
+priv fn fill_below(m: ContentMatch, schema: Schema, after: Fragment, to_end: bool, start: u64, rank: u32) -> Option<Fragment> {
+    let kinds: Vec<NodeType> = []
+    if !search_fill(m, schema, after, to_end, start, .Some(rank), mut kinds) { return .None }
+    let nodes: Vec<Node> = []
+    for kind in kinds { nodes.push(kind.create_and_fill(schema, Attrs.new(), Fragment.new(), [])?) }
+    .Some(Fragment.of(move nodes))
+}
+
+@derive(Copy) priv struct FillStep { at: ContentMatch, edge: u64 = 0 }
+
+/// Leaves in `kinds` the first path of types that makes the rest fit. With `below`, only through
+/// types of a lower fill rank.
+priv fn search_fill(m: ContentMatch, schema: Schema, after: Fragment, to_end: bool, start: u64, below: Option<u32>, mut kinds: Vec<NodeType>) -> bool {
+    if is_filled(m, schema, after, to_end, start) { return true }
+    let seen: Vec<bool> = Vec.filled(schema.matches.len(), false)
+    seen[m.state.to_u64()] = true
+    // The matches on the way, each after one more of `kinds`.
+    let path: Vec<FillStep> = [FillStep { at: m }]
+    while path.len() > 0 {
+        let last = path.len() - 1
+        let here = path[last]
+        if here.edge == here.at.edge_count(schema) {
+            path.truncate(last)
+            kinds.truncate(last.saturating_sub(1))
+            continue
+        }
+        path[last].edge += 1
+        let e = here.at.edge(schema, here.edge)
+        if !is_generatable(e.kind) || seen[e.next.state.to_u64()] { continue }
+        if below is .Some(rank) && fill_rank(schema, e.kind) >= rank { continue }
+        seen[e.next.state.to_u64()] = true
+        kinds.push(e.kind)
+        if is_filled(e.next, schema, after, to_end, start) { return true }
+        path.push(FillStep { at: e.next })
+    }
+    false
+}
+
+priv fn is_filled(m: ContentMatch, schema: Schema, after: Fragment, to_end: bool, start: u64) -> bool {
+    let .Some(end) = m.match_fragment(schema, after, start, after.len()) else { return false }
+    !to_end || end.valid_end(schema)
+}
+
+/// The rank of a type that cannot be made from nothing.
+priv const NO_FILL: u32 = 0xffffffff
+
+/// A type made from nothing is filled with types of lower ranks only, so that filling ends.
+priv fn fill_rank(schema: Schema, kind: NodeType) -> u32 { schema.nodes[kind.index.to_u64()].fill_rank }
+
+/// Ranks the types of a schema. What fills a type is what its content allows first; where that leads
+/// back to the type itself, as when a blockquote comes first of the blocks it may hold, it is the
+/// first that does not.
+priv fn rank_fills(mut s: Schema) {
+    for around in [false, true] {
+        let again = true
+        while again {
+            again = false
+            for i in 0..s.nodes.len() {
+                let kind = s.nodes[i].kind
+                if s.nodes[i].fill_rank != NO_FILL || !is_generatable(kind) { continue }
+                let kinds: Vec<NodeType> = []
+                let below: Option<u32> = if around { .Some(NO_FILL) } else { .None }
+                if !search_fill(kind.content_match(), s, Fragment.new(), true, 0, below, mut kinds) { continue }
+                let rank: u32 = 0
+                for k in kinds { rank = std.num.max<u32>(rank, fill_rank(s, k).saturating_add(1)) }
+                if rank == NO_FILL { continue }
+                s.nodes[i].fill_rank = rank
+                again = true
+            }
+        }
+    }
+}
+
+@derive(Copy) priv struct WrapStep { state: ContentMatch, kind: NodeType, via: u64 }
+
+/// The types to wrap a node of type `target` in, outermost first, so that it can go here. Empty
+/// when it fits as it is, none when no wrapping does it.
+pub fn ContentMatch.find_wrapping(m: ContentMatch, schema: Schema, target: NodeType) -> Option<Vec<NodeType>> {
+    let seen: Vec<bool> = Vec.filled(schema.nodes.len(), false)
+    // The first entry stands for this match itself, wrapped in nothing.
+    let active: Vec<WrapStep> = [WrapStep { state: m, kind: target, via: 0 }]
+    let i: u64 = 0
+    while i < active.len() {
+        let current = active[i]
+        if current.state.match_type(schema, target) is .Some(_) {
+            let found: Vec<NodeType> = []
+            let at = i
+            while at > 0 {
+                found.push(active[at].kind)
+                at = active[at].via
+            }
+            found.reverse()
+            return .Some(found)
+        }
+        for k in 0..current.state.edge_count(schema) {
+            let e = current.state.edge(schema, k)
+            let index = e.kind.index.to_u64()
+            if e.kind.is_leaf() || e.kind.has_required_attrs() || seen[index] { continue }
+            if i > 0 && !e.next.valid_end(schema) { continue }
+            seen[index] = true
+            active.push(WrapStep { state: e.kind.content_match(), kind: e.kind, via: i })
+        }
+        i += 1
+    }
+    .None
+}
+
+// Parsing.
+
+priv enum Expr {
+    Choice(Vec<Expr>)
+    Seq(Vec<Expr>)
+    Plus(Box<Expr>)
+    Star(Box<Expr>)
+    Opt(Box<Expr>)
+    Range { inner: Box<Expr>, min: u64, max: Option<u64> }
+    Name(u32)
+}
+
+priv struct ExprReader { node: str, tokens: Vec<str>, at: u64 = 0, inline: Option<bool> = .None }
+
+priv fn is_word_char(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) || c == '_' }
+
+/// Words, and every other character by itself.
+priv fn expr_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if is_word_char(c) {
+            word.push_char(c)
+            continue
+        }
+        if !word.is_empty() { out.push(std.mem.take(mut word)) }
+        if !std.text.is_whitespace(c) {
+            let one = ""
+            one.push_char(c)
+            out.push(one)
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+priv fn expr_error(r: ExprReader, message: str) -> Error {
+    .ContentExpr { node: r.node.clone(), message: message.clone() }
+}
+
+/// The next token, empty at the end.
+priv fn peek_token(r: ExprReader) -> str {
+    if r.at < r.tokens.len() { r.tokens[r.at].clone() } else { "" }
+}
+
+priv fn eat_token(mut r: ExprReader, token: str) -> bool {
+    if peek_token(r) != token { return false }
+    r.at += 1
+    true
+}
+
+priv fn read_expr(mut r: ExprReader, types: Vec<NodeTypeData>) -> Expr fails { Error } {
+    let first = read_seq(mut r, types)?
+    if peek_token(r) != "|" { return first }
+    let exprs: Vec<Expr> = [move first]
+    while eat_token(mut r, "|") { exprs.push(read_seq(mut r, types)?) }
+    .Choice(exprs)
+}
+
+priv fn read_seq(mut r: ExprReader, types: Vec<NodeTypeData>) -> Expr fails { Error } {
+    let first = read_subscript(mut r, types)?
+    let exprs: Vec<Expr> = [move first]
+    loop {
+        let next = peek_token(r)
+        if next == "" || next == ")" || next == "|" { break }
+        exprs.push(read_subscript(mut r, types)?)
+    }
+    if exprs.len() > 1 { return .Seq(exprs) }
+    exprs.pop() ?? Expr.Choice([])
+}
+
+priv fn read_subscript(mut r: ExprReader, types: Vec<NodeTypeData>) -> Expr fails { Error } {
+    let expr = read_atom(mut r, types)?
+    loop {
+        if eat_token(mut r, "+") { expr = .Plus(Box.new(move expr)) }
+        else if eat_token(mut r, "*") { expr = .Star(Box.new(move expr)) }
+        else if eat_token(mut r, "?") { expr = .Opt(Box.new(move expr)) }
+        else if eat_token(mut r, "{") { expr = read_range(mut r, move expr)? }
+        else { return expr }
+    }
+}
+
+priv fn read_count(mut r: ExprReader) -> u64 fails { Error } {
+    let token = peek_token(r)
+    let n = std.num.parse_u64(token) ?? fail expr_error(r, "Expected number, got '$token'")
+    r.at += 1
+    n
+}
+
+priv fn read_range(mut r: ExprReader, move expr: Expr) -> Expr fails { Error } {
+    let min = read_count(mut r)?
+    let max: Option<u64> = .Some(min)
+    if eat_token(mut r, ",") {
+        max = if peek_token(r) == "}" { .None } else { .Some(read_count(mut r)?) }
+    }
+    if !eat_token(mut r, "}") { fail expr_error(r, "Unclosed braced range") }
+    if (max ?? min) < min { fail expr_error(r, "The range has a maximum below its minimum") }
+    .Range { inner: Box.new(move expr), min, max }
+}
+
+priv fn read_atom(mut r: ExprReader, types: Vec<NodeTypeData>) -> Expr fails { Error } {
+    if eat_token(mut r, "(") {
+        let expr = read_expr(mut r, types)?
+        if !eat_token(mut r, ")") { fail expr_error(r, "Missing closing paren") }
+        return expr
+    }
+    let name = peek_token(r)
+    let word = name != ""
+    for c in name.chars() { word = word && is_word_char(c) }
+    if !word { fail expr_error(r, "Unexpected token '$name'") }
+    let exprs: Vec<Expr> = []
+    for i in types_named(types, name) {
+        let inline = types[i].kind.is_inline()
+        if (r.inline ?? inline) != inline { fail expr_error(r, "Mixing inline and block content") }
+        r.inline = .Some(inline)
+        exprs.push(.Name(i.to_u32()))
+    }
+    if exprs.len() == 0 { fail expr_error(r, "No node type or group '$name' found") }
+    r.at += 1
+    if exprs.len() > 1 { return .Choice(exprs) }
+    exprs.pop() ?? Expr.Choice([])
+}
+
+/// The type of this name, or the types of this group.
+priv fn types_named(types: Vec<NodeTypeData>, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..types.len() {
+        if types[i].spec.name == name { return [i] }
+        if types[i].groups.contains(name) { out.push(i) }
+    }
+    out
+}
+
+// The automaton with null edges. An edge whose target is not known yet is connected later.
+
+@derive(Copy) priv struct NfaEdge { term: Option<u32>, to: Option<u64> }
+@derive(Copy) priv struct EdgeRef { state: u64, edge: u64 }
+priv struct Nfa { states: Vec<Vec<NfaEdge>> }
+
+priv fn nfa_state(mut nfa: Nfa) -> u64 {
+    nfa.states.push([])
+    nfa.states.len() - 1
+}
+
+priv fn nfa_edge(mut nfa: Nfa, from: u64, to: Option<u64>, term: Option<u32>) -> EdgeRef {
+    nfa.states[from].push(NfaEdge { term, to })
+    EdgeRef { state: from, edge: nfa.states[from].len() - 1 }
+}
+
+priv fn nfa_connect(mut nfa: Nfa, edges: Vec<EdgeRef>, to: u64) {
+    for e in edges { nfa.states[e.state][e.edge].to = .Some(to) }
+}
+
+/// Adds `expr` from the state `from` on; the edges that leave it.
+priv fn nfa_add(mut nfa: Nfa, expr: Expr, from: u64) -> Vec<EdgeRef> {
+    match expr {
+        .Choice(exprs) => {
+            let out: Vec<EdgeRef> = []
+            for e in exprs { out.append_copy(nfa_add(mut nfa, e, from)) }
+            out
+        }
+        .Seq(exprs) => {
+            let at = from
+            for i in 0..exprs.len() {
+                let next = nfa_add(mut nfa, exprs[i], at)
+                if i + 1 == exprs.len() { return next }
+                at = nfa_state(mut nfa)
+                nfa_connect(mut nfa, next, at)
+            }
+            []
+        }
+        .Star(inner) => {
+            let again = nfa_state(mut nfa)
+            let _ = nfa_edge(mut nfa, from, .Some(again), .None)
+            let ends = nfa_add(mut nfa, inner.view(), again)
+            nfa_connect(mut nfa, ends, again)
+            [nfa_edge(mut nfa, again, .None, .None)]
+        }
+        .Plus(inner) => {
+            let again = nfa_state(mut nfa)
+            let first = nfa_add(mut nfa, inner.view(), from)
+            nfa_connect(mut nfa, first, again)
+            let ends = nfa_add(mut nfa, inner.view(), again)
+            nfa_connect(mut nfa, ends, again)
+            [nfa_edge(mut nfa, again, .None, .None)]
+        }
+        .Opt(inner) => {
+            let out: Vec<EdgeRef> = [nfa_edge(mut nfa, from, .None, .None)]
+            out.append_copy(nfa_add(mut nfa, inner.view(), from))
+            out
+        }
+        .Range { inner, min, max } => {
+            let at = from
+            for _ in 0..min {
+                let next = nfa_state(mut nfa)
+                let ends = nfa_add(mut nfa, inner.view(), at)
+                nfa_connect(mut nfa, ends, next)
+                at = next
+            }
+            match max {
+                .None => {
+                    let ends = nfa_add(mut nfa, inner.view(), at)
+                    nfa_connect(mut nfa, ends, at)
+                }
+                .Some(most) => {
+                    for _ in min..most {
+                        let next = nfa_state(mut nfa)
+                        let _ = nfa_edge(mut nfa, at, .Some(next), .None)
+                        let ends = nfa_add(mut nfa, inner.view(), at)
+                        nfa_connect(mut nfa, ends, next)
+                        at = next
+                    }
+                }
+            }
+            [nfa_edge(mut nfa, at, .None, .None)]
+        }
+        .Name(kind) => [nfa_edge(mut nfa, from, .None, .Some(kind))],
+    }
+}
+
+/// The states reached from `states` over null edges, sorted.
+priv fn null_from(nfa: Nfa, move states: Vec<u64>) -> Vec<u64> {
+    let seen: Vec<bool> = Vec.filled(nfa.states.len(), false)
+    let found: Vec<u64> = []
+    let open = move states
+    while open.try_pop() is .Some(state) {
+        if seen[state] { continue }
+        seen[state] = true
+        let edges = nfa.states[state].view_of()
+        // One that only leads on does not count itself.
+        if !(edges.len == 1 && edges[0].term is .None && edges[0].to is .Some(_)) { found.push(state) }
+        for e in edges {
+            if e.term is .None && e.to is .Some(to) { open.push(to) }
+        }
+    }
+    found.sort_u64()
+    found
+}
+
+priv struct TermSet { kind: u32, states: Vec<u64> }
+
+/// Adds the state that stands for all of `start`, and those it leads to; its index.
+priv fn add_state_sets(nfa: Nfa, move start: Vec<u64>, mut out: Vec<MatchState>) -> u32 {
+    let first = out.len()
+    let last = nfa.states.len() - 1
+    out.push(MatchState { valid_end: start.contains(last) })
+    // What each state from `first` on stands for.
+    let sets: Vec<Vec<u64>> = [move start]
+    let i: u64 = 0
+    while i < sets.len() {
+        let terms: Vec<TermSet> = []
+        for state in sets[i] {
+            for e in nfa.states[state] {
+                if e.term is .Some(kind) && e.to is .Some(to) {
+                    let at = terms.find_index({ t => t.kind == kind }) ?? terms.len()
+                    if at == terms.len() { terms.push(TermSet { kind, states: [] }) }
+                    terms[at].states.push(to)
+                }
+            }
+        }
+        for t in terms {
+            let set = null_from(nfa, t.states.clone())
+            let next = sets.find_index({ s => s == set }) ?? sets.len()
+            if next == sets.len() {
+                out.push(MatchState { valid_end: set.contains(last) })
+                sets.push(set)
+            }
+            out[first + i].next.push(MatchEdge { kind: t.kind, state: (first + next).to_u32() })
+        }
+        i += 1
+    }
+    first.to_u32()
+}
+
+/// Compiles the content of the type `node` into `matches`; the state it starts in.
+priv fn compile_content(node: str, content: str, types: Vec<NodeTypeData>, mut matches: Vec<MatchState>) -> u32 fails { Error } {
+    let r = ExprReader { node: node.clone(), tokens: expr_tokens(content) }
+    if r.tokens.len() == 0 { return 0 }
+    let expr = read_expr(mut r, types)?
+    let rest = peek_token(r)
+    if rest != "" { fail expr_error(r, "Unexpected trailing text '$rest'") }
+    let nfa = Nfa { states: [[]] }
+    let ends = nfa_add(mut nfa, expr, 0)
+    let last = nfa_state(mut nfa)
+    nfa_connect(mut nfa, ends, last)
+
+    let first = matches.len()
+    let start = add_state_sets(nfa, null_from(nfa, [0]), mut matches)
+    // A state that cannot end and goes on only through types that cannot be made from nothing
+    // could never be filled.
+    for i in first..matches.len() {
+        if matches[i].valid_end { continue }
+        let names = ""
+        let fillable = false
+        for e in matches[i].next {
+            let data: view NodeTypeData = types[e.kind.to_u64()]
+            fillable = fillable || is_generatable(data.kind)
+            if !names.is_empty() { names.push(", ") }
+            names.push(data.spec.name)
+        }
+        if !fillable { fail expr_error(r, "Only non-generatable nodes ($names) in a required position") }
+    }
+    start
+}

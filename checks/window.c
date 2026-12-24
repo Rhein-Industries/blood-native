@@ -11,6 +11,9 @@
 
 static BnView *view(uint64_t id) { return bn_find(id); }
 
+/* Lets GTK work without taking the events that come. */
+static void spin(double ms) { double from = bn_now(); while (bn_now() - from < ms) if (!g_main_context_iteration(NULL, FALSE)) g_usleep(1000); }
+
 /* ---- what the window manager is asked for ---- */
 
 static Display *manager;
@@ -88,6 +91,10 @@ static void bars(void) {
     asks("", "nor does a hand that trembles");
     point_at(3, 60, 20);
     asks("move 8", "a drag does, also one that begins on a text in it");
+    button(1, FALSE); asked();
+    point_at(3, 20, 10); button(1, TRUE); drain(50); point_at(3, 60, 20); drain(50); button(1, FALSE); asked();
+    point_at(3, 20, 10); button(1, TRUE); drain(20);
+    asks("", "whoever takes it up again at once has not clicked twice");
     button(1, FALSE); rest(); asked();
     point_at(2, 10, 10); button(1, TRUE); point_at(2, 40, 20); button(1, FALSE);
     expect("2 press 1", "what can be pressed in it is pressed");
@@ -119,6 +126,46 @@ static void bars(void) {
     gtk_settings_reset_property(gtk_settings_get_default(), "gtk-titlebar-double-click");
     gtk_settings_reset_property(gtk_settings_get_default(), "gtk-titlebar-right-click");
     begin(); remove_it(1); end();
+}
+
+/* A search field in a title bar is as common as a button there. */
+static void inside_a_bar(void) {
+    static const char *const what[] = {"a field", "a field of several lines", "a switch", "the bar of a list", "a text that can be selected"};
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); place(1, 0, 0, 500, 160); wants(1, BN_WINDOW_DRAG);
+    create(2, 1, 0, BN_KIND_INPUT, 0); place(2, 10, 5, 80, 50); field(2, FALSE, "some words"); wants(2, BN_FOCUSABLE);
+    create(3, 1, 2, BN_KIND_INPUT, 0); place(3, 100, 5, 80, 50); field(3, TRUE, "some words"); wants(3, BN_FOCUSABLE);
+    create(4, 1, 3, BN_KIND_CONTROL, 0); place(4, 190, 5, 80, 50); tell(BN_OP_CONTENT); u64(4); u32(29); u8(BN_SWITCH); f64(0); f64(0); f64(1); str("");
+    create(5, 1, 4, BN_KIND_SCROLL, 0); place(5, 280, 5, 80, 150); scroller(5, 0, 1, 1, 80, 900);
+    create(6, 1, 5, BN_KIND_TEXT, 0); place(6, 370, 5, 80, 50); letters(6, 0, TRUE, "some words");
+    end();
+    gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(view(5)->inner), FALSE);
+    rest();
+    asked();
+    for (uint64_t id = 2; id < 7; id++) {
+        float x = id == 5 ? 77 : 20;
+        point_at(id, x, 12); click(1); drain(50); click(1);
+        rest();
+        button(1, TRUE); drain(50); point_at(id, x - 15, 30); drain(50); button(1, FALSE);
+        rest();
+        char *name = g_strdup_printf("%s in a title bar has its presses for itself", what[id - 2]);
+        asks("", name);
+        g_free(name);
+    }
+    point_at(5, 20, 12); button(1, TRUE); drain(50); point_at(5, 40, 30);
+    asks("move 8", "and what scrolls there is part of the bar");
+    button(1, FALSE); rest();
+    asked();
+    /* The app may take the bar away or make something else of it while it is held. */
+    point_at(1, 450, 20); button(1, TRUE); drain(50);
+    begin(); wants(1, 0); end();
+    point_at(1, 480, 40); drain(50); button(1, FALSE); rest();
+    begin(); wants(1, BN_WINDOW_DRAG); end();
+    point_at(1, 450, 20); button(1, TRUE); drain(50);
+    begin(); remove_it(1); end();
+    x_move(screen, -1, 300, 300, 0); XSync(screen, False); drain(50);
+    button(1, FALSE);
+    asks("", "a bar that goes while it is held takes nothing along");
 }
 
 static void edges(void) {
@@ -381,6 +428,24 @@ static void beside_a_field(void) {
     drain(0);
 }
 
+/* A card that can be dragged with a field in it. */
+static void inside_a_card(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); place(1, 0, 0, 500, 200); wants(1, BN_WANTS_POINTER);
+    create(2, 1, 0, BN_KIND_INPUT, 0); place(2, 10, 10, 200, 60); field(2, TRUE, "some words"); wants(2, BN_FOCUSABLE | BN_WANTS_SELECT);
+    end();
+    rest();
+    point_at(2, 4, 12); button(1, TRUE); drain(50); point_at(2, 60, 14); drain(50); point_at(2, 150, 14); button(1, FALSE);
+    drain(200);
+    GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view(2)->edit));
+    GtkTextIter from, to;
+    check(gtk_text_buffer_get_selection_bounds(b, &from, &to) && gtk_text_iter_get_offset(&to) == 10, "a drag in a field of several lines selects there");
+    point_at(1, 300, 100); button(1, TRUE); spin(50); point_at(1, 340, 100); spin(50); button(1, FALSE);
+    expect("1 down 0 1, 1 move, 1 up", "and beside it drags what is around the field");
+    begin(); remove_it(1); end();
+    drain(0);
+}
+
 /* The last selection, beside the clipboard. */
 static void selections(void) {
     begin();
@@ -404,10 +469,38 @@ static void selections(void) {
     expect("1 down 1 1, 1 up", "a drawn text hears of the middle button");
     begin(); tell(BN_OP_PASTE_SELECTED); u64(1); end();
     expect("1 pasted elsewhere", "and gets what was selected in a field");
+    g_object_set(gtk_settings_get_default(), "gtk-enable-primary-paste", FALSE, NULL);
+    begin(); tell(BN_OP_PASTE_SELECTED); u64(1); end();
+    expect("1 pasted ", "but not on a desktop where the middle button pastes nothing");
+    gtk_settings_reset_property(gtk_settings_get_default(), "gtk-enable-primary-paste");
     gdk_clipboard_set_content(gtk_widget_get_primary_clipboard(bn_window), NULL);
     begin(); tell(BN_OP_PASTE_SELECTED); u64(1); end();
     expect("1 pasted ", "or nothing, but always an answer");
     begin(); remove_it(1); remove_it(2); end();
+    drain(0);
+}
+
+/* The letters on the keys, as `setxkbmap` names them. */
+static void layout(const char *name) {
+    GSubprocess *p = g_subprocess_new(G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL, "setxkbmap", name, NULL);
+    if (p) g_subprocess_wait(p, NULL, NULL);
+    g_clear_object(&p);
+    drain(200);
+}
+
+static void other_letters(void) {
+    begin(); create(1, 0, 0, BN_KIND_INPUT, 0); field(1, FALSE, ""); wants(1, BN_FOCUSABLE); tell(BN_OP_FOCUS); u64(1); end();
+    drain(100);
+    unsigned w = XKeysymToKeycode(screen, GDK_KEY_w), ctrl = XKeysymToKeycode(screen, GDK_KEY_Control_L);
+    static const char *const layouts[] = {"ru", "ru,us", "gr"};
+    for (size_t i = 0; i < G_N_ELEMENTS(layouts); i++) {
+        layout(layouts[i]);
+        x_key(screen, ctrl, 1, 0); x_key(screen, w, 1, 0); x_key(screen, w, 0, 0); x_key(screen, ctrl, 0, 0);
+        XSync(screen, False);
+        expect("1 key ctrl-Control, 1 key ctrl-w", "the key with W on it closes the window whatever letters are on it");
+    }
+    layout("us");
+    begin(); remove_it(1); end();
     drain(0);
 }
 
@@ -564,6 +657,24 @@ static void looks(void) {
 
 /* ---- dragged from another program ---- */
 
+/* A link as Firefox and Chromium pass it on. */
+static GdkContentProvider *moz_of(const char *text, int times) {
+    GString *all = g_string_new(NULL);
+    while (times--) g_string_append(all, text);
+    gsize n;
+    char *wide = g_convert(all->str, (gssize)all->len, "UTF-16LE", "UTF-8", NULL, &n, NULL);
+    g_string_free(all, TRUE);
+    return gdk_content_provider_new_for_bytes("text/x-moz-url", g_bytes_new_take(wide, n));
+}
+
+/* A program that is busy when it is asked for what was dropped. */
+static gboolean write_now(gpointer data) {
+    g_output_stream_write_all(gdk_content_serializer_get_output_stream(data), "late", 4, NULL, NULL, NULL);
+    gdk_content_serializer_return_success(data);
+    return G_SOURCE_REMOVE;
+}
+static void write_late(GdkContentSerializer *s) { g_timeout_add(700, write_now, s); }
+
 /* The other program: a window at the right that lets one drag `kind` out of it. */
 static GdkContentProvider *goods(const char *kind) {
     static const char files[] = "file:///tmp/a%20b.txt\r\nfile:///tmp/Gr%C3%BC%C3%9Fe\r\n", link[] = "https://example.org/a?b=1\r\n", site[] = "https://example.org/a?b=1";
@@ -578,6 +689,16 @@ static GdkContentProvider *goods(const char *kind) {
     if (!strcmp(kind, "moz")) return gdk_content_provider_new_for_bytes("text/x-moz-url", moz);
     if (!strcmp(kind, "text")) return OF("text/plain;charset=utf-8", "some words");
     if (!strcmp(kind, "firefox")) return gdk_content_provider_new_union((GdkContentProvider *[]){gdk_content_provider_new_for_bytes("text/x-moz-url", moz), OF("text/html", "<a>"), OF("text/plain;charset=utf-8", site)}, 3);
+    if (!strcmp(kind, "odd")) return OF("text/uri-list", "file:///tmp/%FF.txt\r\nfile:///tmp/fine\r\nfile:///tmp/a%1Fb\r\n");
+    if (!strcmp(kind, "local")) return moz_of("file:///tmp/a%20b.txt\nTitle", 1);
+    if (!strcmp(kind, "letters")) return moz_of("https://example.org/\xf0\x9f\x98\x80\xd7\xa9", 1);
+    if (!strcmp(kind, "long")) return moz_of("https://example.org/aaaaaaaaaa", 500);
+    if (!strcmp(kind, "endless")) return moz_of("https://example.org/aaaaaaaaaa", 3000);
+    if (!strcmp(kind, "empty")) return OF("text/plain;charset=utf-8", "");
+    if (!strcmp(kind, "slow")) {
+        gdk_content_register_serializer(GTK_TYPE_ADJUSTMENT, "text/plain;charset=utf-8", write_late, NULL, NULL);
+        return gdk_content_provider_new_typed(GTK_TYPE_ADJUSTMENT, gtk_adjustment_new(0, 0, 0, 0, 0, 0));
+    }
     if (!strcmp(kind, "manager")) {
         GFile *f = g_file_new_for_path("/tmp/a b.txt");
         GSList *l = g_slist_prepend(NULL, f);
@@ -613,8 +734,10 @@ G_GNUC_END_IGNORE_DEPRECATIONS
     for (;;) g_main_context_iteration(NULL, TRUE);
 }
 
-/* Lets GTK work without taking the events that come. */
-static void spin(double ms) { double from = bn_now(); while (bn_now() - from < ms) if (!g_main_context_iteration(NULL, FALSE)) g_usleep(1000); }
+static void before_answer(void) {
+    spin(200);
+    begin(); remove_it(1); create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_DROP); end();
+}
 
 static void drags(const char *program, const char *kind, const char *what, const char *name) {
     GSubprocess *p = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL, program, "source", kind, NULL);
@@ -634,6 +757,7 @@ static void drags(const char *program, const char *kind, const char *what, const
         drain(0);
     }
     button(1, FALSE);
+    if (!strcmp(kind, "slow")) { before_answer(); spin(900); }
     expect(what, name);
     if (p) { g_subprocess_force_exit(p); g_subprocess_wait(p, NULL, NULL); g_object_unref(p); }
 }
@@ -652,6 +776,18 @@ static void drops(const char *program) {
     drags(program, "firefox", "1 dropped https://example.org/a?b=1", "also from one that offers no list of addresses");
     drags(program, "moz", "1 dropped https://example.org/a?b=1", "or nothing but its own kind of link");
     drags(program, "text", "1 dropped some words", "and a text stays a text");
+    drags(program, "odd", "1 files /tmp/fine, 1 dropped file:///tmp/%FF.txt\nfile:///tmp/a%1Fb", "a file whose name is no text keeps its address");
+    drags(program, "local", "1 files /tmp/a b.txt", "a browser's link to a file is the file");
+    drags(program, "letters", "1 dropped https://example.org/\xf0\x9f\x98\x80\xd7\xa9", "an address may hold any letter");
+    GString *url = g_string_new("1 dropped ");
+    for (int i = 0; i < 500; i++) g_string_append(url, "https://example.org/aaaaaaaaaa");
+    drags(program, "long", url->str, "and be long");
+    g_string_free(url, TRUE);
+    drags(program, "endless", "1 out", "one that cannot be read whole is none, and nothing is over the view any more");
+    check(complaints == 1, "of which GTK says why");
+    complaints = 0;
+    drags(program, "empty", "1 out", "nor is it after a drop of nothing");
+    drags(program, "slow", "", "a view that is gone before the other program answers hears nothing");
 }
 
 static void take(uint64_t from, uint64_t to, float to_x, const char *what, const char *name) {
@@ -686,7 +822,36 @@ static void carries(void) {
 
 /* ---- before GTK starts ---- */
 
+/* GTK has this from 4.18 on. The host looks for it by name, and so finds this one as well. */
+static int without_portals;
+__attribute__((visibility("default"))) void gtk_disable_portals(void);
+void gtk_disable_portals(void) { without_portals++; }
+
+static void portals(void) {
+    GTestDBus *own = g_test_dbus_new(G_TEST_DBUS_NONE);
+    char *display = g_strdup(g_getenv("DISPLAY")); /* which GLib takes away with the bus */
+    g_test_dbus_up(own);
+    if (display) g_setenv("DISPLAY", display, TRUE);
+    without_portals = 0;
+    bn_before_start();
+    check(without_portals == 1, "where no portal runs GTK is told not to wait for one");
+    GDBusConnection *c = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    if (c) g_dbus_connection_set_exit_on_close(c, FALSE);
+    GVariant *r = c ? g_dbus_connection_call_sync(c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", g_variant_new("(su)", "org.freedesktop.portal.Desktop", 0), NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL) : NULL;
+    bn_before_start();
+    check(r && without_portals == 1, "and where one runs GTK asks it");
+    g_clear_pointer(&r, g_variant_unref);
+    g_clear_object(&c);
+    /* Libraries keep the connection, so nobody waits for its end. */
+    g_test_dbus_stop(own);
+    g_object_unref(own);
+    if (display) g_setenv("DISPLAY", display, TRUE);
+    g_free(display);
+}
+
 static int start(void) {
+    g_unsetenv("DBUS_SESSION_BUS_ADDRESS");
+    portals();
     char *home = g_dir_make_tmp("bn-start-XXXXXX", NULL), *apps = g_build_filename(home, "flatpak/exports/share/applications", NULL);
     char *entry = g_build_filename(apps, "org.example.Browser.desktop", NULL), *cache = g_build_filename(apps, "mimeinfo.cache", NULL);
     g_mkdir_with_parents(apps, 0700);
@@ -736,9 +901,9 @@ int main(int argc, char **argv) {
         begin(); end();
         drain(100);
         if (!has_input()) return 2;
-        if (!strcmp(mode, "asked")) { bars(); edges(); }
+        if (!strcmp(mode, "asked")) { bars(); inside_a_bar(); edges(); }
         else if (!strcmp(mode, "drop")) { drops(argv[0]); carries(); }
-        else { beside_a_field(); selections(); own_font(); fonts(); looks(); }
+        else { beside_a_field(); inside_a_card(); selections(); other_letters(); own_font(); fonts(); looks(); }
         bn_close();
     }
     if (r) return r;

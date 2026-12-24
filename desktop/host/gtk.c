@@ -300,7 +300,6 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     stage_w = (int)CLAMP(width, 1, 30000);
     stage_h = (int)CLAMP(height, 1, 30000);
     shown = frame_asked = FALSE;
-    gtk_window_set_default_size(GTK_WINDOW(bn_window), stage_w, stage_h);
     bn_stage = bn_view_make(0, BN_KIND_VIEW, 0);
     gtk_window_set_child(GTK_WINDOW(bn_window), GTK_WIDGET(bn_stage));
     g_signal_connect(bn_window, "close-request", G_CALLBACK(on_close), NULL);
@@ -312,6 +311,7 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     bn_input_open();
     /* The window has its surface, and so its scale, but shows only with the first content. */
     gtk_widget_realize(bn_window);
+    bn_set_size(stage_w, stage_h);
     g_signal_connect(gtk_native_get_surface(GTK_NATIVE(bn_window)), "notify::scale", G_CALLBACK(on_surroundings), NULL);
     g_signal_connect(gtk_native_get_surface(GTK_NATIVE(bn_window)), "notify::state", G_CALLBACK(on_surroundings), NULL);
     g_bus_get(G_BUS_TYPE_SESSION, NULL, on_bus, NULL);
@@ -533,12 +533,6 @@ static void on_pasted(GObject *clipboard, GAsyncResult *result, gpointer data) {
 
 static void paste(BnView *v, GdkClipboard *from) { gdk_clipboard_read_text_async(from, NULL, on_pasted, g_memdup2(&v->id, sizeof v->id)); }
 
-static void resize(float w, float h) {
-    if (w < 1 || h < 1) return;
-    gtk_window_set_default_size(GTK_WINDOW(bn_window), (int)MIN(w, 30000), (int)MIN(h, 30000));
-    bn_window_sized((int)MIN(w, 30000), (int)MIN(h, 30000));
-}
-
 /* Files and a text as other programs take them. `files` has the last first. */
 static GdkContentProvider *carried(GSList *files, const char *text) {
     GdkContentProvider *all[2];
@@ -553,6 +547,14 @@ static GdkContentProvider *carried(GSList *files, const char *text) {
     }
     if (*text) all[n++] = gdk_content_provider_new_typed(G_TYPE_STRING, text);
     return n ? gdk_content_provider_new_union(all, n) : NULL;
+}
+
+/* A desktop may have the middle button paste nothing, which fields of GTK's follow by themselves. */
+static void paste_selected(BnView *v) {
+    gboolean on = TRUE;
+    g_object_get(gtk_widget_get_settings(bn_window), "gtk-enable-primary-paste", &on, NULL);
+    if (on) paste(v, gtk_widget_get_primary_clipboard(bn_window));
+    else bn_push((BnEvent){.kind = BN_EV_PASTE, .id = v->id, .text = ""});
 }
 
 static void apply(BnIn *in, uint8_t op) {
@@ -605,14 +607,14 @@ static void apply(BnIn *in, uint8_t op) {
     case BN_OP_TITLE: { char *t = bn_dup(bn_str(in)); if (!in->bad) gtk_window_set_title(GTK_WINDOW(bn_window), t); g_free(t); break; }
     case BN_OP_COPY: { char *t = bn_dup(bn_str(in)); if (!in->bad) gdk_clipboard_set_text(gtk_widget_get_clipboard(bn_window), t); g_free(t); break; }
     case BN_OP_OPEN_URL: { BnStr u = bn_str(in); if (!in->bad) open_url(u); break; }
-    case BN_OP_RESIZE: { float w = bn_f32(in), h = bn_f32(in); if (!in->bad) resize(w, h); break; }
+    case BN_OP_RESIZE: { float w = bn_f32(in), h = bn_f32(in); if (!in->bad) bn_set_size((double)w, (double)h); break; }
     case BN_OP_MINIMIZE: gtk_window_minimize(GTK_WINDOW(bn_window)); break;
     case BN_OP_MAXIMIZE: bn_maximize(); break;
     case BN_OP_RESTORE: bn_restore(); break;
     case BN_OP_FULLSCREEN: { uint8_t on = bn_u8(in); if (in->bad) break; if (on) gtk_window_fullscreen(GTK_WINDOW(bn_window)); else gtk_window_unfullscreen(GTK_WINDOW(bn_window)); break; }
     case BN_OP_PASTE: if (v) paste(v, gtk_widget_get_clipboard(bn_window)); break;
     case BN_OP_COPY_SELECTED: { char *t = bn_dup(bn_str(in)); if (!in->bad) gdk_clipboard_set_text(gtk_widget_get_primary_clipboard(bn_window), t); g_free(t); break; }
-    case BN_OP_PASTE_SELECTED: if (v) paste(v, gtk_widget_get_primary_clipboard(bn_window)); break;
+    case BN_OP_PASTE_SELECTED: if (v) paste_selected(v); break;
     case BN_OP_TYPE_AT: {
         BnRect r;
         r.x = bn_f32(in); r.y = bn_f32(in); r.w = bn_f32(in); r.h = bn_f32(in);
@@ -647,7 +649,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     if (whole) bn_read_out(known);
     if (whole && !shown) {
         shown = TRUE;
-        gtk_window_present(GTK_WINDOW(bn_window));
+        if (!bn_starts_hidden()) gtk_window_present(GTK_WINDOW(bn_window));
     }
     bn_applying--;
     bn_focus_moved();

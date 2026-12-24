@@ -101,25 +101,28 @@ static int edge_of(uint32_t wants) {
 
 const char *bn_edge_cursor(uint32_t wants) { int i = edge_of(wants); return i < 0 ? NULL : edges[i].cursor; }
 
-void bn_bar_pressed(BnView *v, GtkGesture *g, guint button, double x, double y) {
+gboolean bn_bar_pressed(BnView *v, GtkGesture *g, guint button, double x, double y) {
     int i = edge_of(v->wants);
     GtkWindow *w = GTK_WINDOW(bn_window);
     if (i >= 0 && button == GDK_BUTTON_PRIMARY) {
         bn_claim(g);
-        if (!toplevel() || !gtk_window_get_resizable(w) || gtk_window_is_maximized(w) || gtk_window_is_fullscreen(w)) return;
+        if (!toplevel() || !gtk_window_get_resizable(w) || gtk_window_is_maximized(w) || gtk_window_is_fullscreen(w)) return FALSE;
         graphene_point_t at = on_surface(v, x, y);
         gdk_toplevel_begin_resize(toplevel(), edges[i].edge, gtk_gesture_get_device(g), (int)button, (double)at.x, (double)at.y, gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(g)));
         /* The window manager has the pointer from here on, and GTK does not hear of its release. */
         bn_pointer_taken();
         gtk_event_controller_reset(GTK_EVENT_CONTROLLER(g));
-        return;
+        return FALSE;
     }
-    if (!(v->wants & BN_WINDOW_DRAG)) return;
-    if (button == GDK_BUTTON_SECONDARY && v->wants & BN_WANTS_CONTEXT) return;
+    if (!(v->wants & BN_WINDOW_DRAG) || (button == GDK_BUTTON_SECONDARY && v->wants & BN_WANTS_CONTEXT)) return FALSE;
     bn_claim(g);
     if (button == GDK_BUTTON_SECONDARY) do_as_set(g, "gtk-titlebar-right-click");
     if (button == GDK_BUTTON_MIDDLE) do_as_set(g, "gtk-titlebar-middle-click");
-    if (button == GDK_BUTTON_PRIMARY && bn_count_clicks(v, 0, x, y) % 2 == 0) do_as_set(g, "gtk-titlebar-double-click");
+    if (button != GDK_BUTTON_PRIMARY) return FALSE;
+    if (bn_count_clicks(v, 0, x, y) % 2) return TRUE;
+    /* The window may get another size under the pointer, which is no drag. */
+    do_as_set(g, "gtk-titlebar-double-click");
+    return FALSE;
 }
 
 /* The window moves only once the pointer does, so that a click is left to be one. */
@@ -128,6 +131,8 @@ void bn_bar_dragged(BnView *v, GtkGestureDrag *g, double dx, double dy) {
     if (!(v->wants & BN_WINDOW_DRAG) || gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(g)) != GDK_BUTTON_PRIMARY || !toplevel()) return;
     if (!gtk_drag_check_threshold(GTK_WIDGET(v), 0, 0, (int)dx, (int)dy) || !gtk_gesture_drag_get_start_point(g, &x, &y)) return;
     graphene_point_t at = on_surface(v, x, y);
+    /* Whoever grabs the bar again at once wants to move on. */
+    bn_forget_clicks();
     gdk_toplevel_begin_move(toplevel(), gtk_gesture_get_device(GTK_GESTURE(g)), GDK_BUTTON_PRIMARY, (double)at.x, (double)at.y, gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(g)));
     bn_pointer_taken();
     gtk_event_controller_reset(GTK_EVENT_CONTROLLER(g));
@@ -135,19 +140,27 @@ void bn_bar_dragged(BnView *v, GtkGestureDrag *g, double dx, double dy) {
 
 /* ---- what is around the content ---- */
 
+/* How high the title bar is that GTK puts into the window, as it does on Wayland. Where the window manager has one
+ * around the window it is 0. */
+static int bar_height(void) {
+    int high = 0;
+    for (GtkWidget *w = gtk_widget_get_first_child(bn_window); w; w = gtk_widget_get_next_sibling(w)) {
+        if (gtk_widget_has_css_class(w, "default-decoration")) gtk_widget_measure(w, GTK_ORIENTATION_VERTICAL, -1, NULL, &high, NULL, NULL);
+    }
+    return high;
+}
+
 static gboolean bare, fixed;
 static int least_w, least_h;
 
 /* GTK gives a window that cannot be sized the size that its content asks for. */
 static void ask_size(int w, int h) { gtk_widget_set_size_request(GTK_WIDGET(bn_stage), fixed ? MAX(w, least_w) : least_w ? least_w : -1, fixed ? MAX(h, least_h) : least_h ? least_h : -1); }
 
-void bn_window_sized(int w, int h) { if (fixed) ask_size(w, h); }
-
 void bn_window_options(uint8_t flags, float w, float h) {
     GtkWindow *win = GTK_WINDOW(bn_window);
     int now_w = gtk_widget_get_width(GTK_WIDGET(bn_stage)), now_h = gtk_widget_get_height(GTK_WIDGET(bn_stage));
     /* Before it is shown it has the size that it is going to have. */
-    if (now_w <= 0) gtk_window_get_default_size(win, &now_w, &now_h);
+    if (now_w <= 0) { gtk_window_get_default_size(win, &now_w, &now_h); now_h -= bar_height(); }
     bare = !(flags & BN_WINDOW_FRAMED);
     fixed = !(flags & BN_WINDOW_RESIZABLE);
     least_w = (int)CLAMP(ceilf(w), 0, 30000);
@@ -160,6 +173,13 @@ void bn_window_options(uint8_t flags, float w, float h) {
 }
 
 /* ---- how it lies on the screen ---- */
+
+void bn_set_size(double w, double h) {
+    if (!(w >= 1 && h >= 1)) return;
+    int new_w = (int)MIN(w, 30000), new_h = (int)MIN(h, 30000);
+    gtk_window_set_default_size(GTK_WINDOW(bn_window), new_w, new_h + bar_height());
+    if (fixed) ask_size(new_w, new_h);
+}
 
 uint32_t bn_window_state(void) {
     GtkWindow *w = GTK_WINDOW(bn_window);

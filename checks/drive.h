@@ -99,7 +99,7 @@ static void field(uint64_t id, gboolean many, const char *text) {
     g_byte_array_unref(part);
 }
 
-typedef struct { uint8_t kind; uint64_t id; double a, b, c, d; uint32_t mods, code; char text[256]; } Got;
+typedef struct { uint8_t kind; uint64_t id; double a, b, c, d; uint32_t mods, code; char text[24000]; } Got;
 /* The event of `n` bytes that the host returned last, or one of kind 0. */
 static Got got(size_t n) {
     Got g = {0};
@@ -205,7 +205,7 @@ static const char *heard(const char *last) {
 static void expect(const char *what, const char *name) {
     const char *last = strrchr(what, ',');
     const char *got = heard(*what ? last ? last + 2 : what : NULL);
-    if (strcmp(got, what) != 0) fprintf(stderr, "      heard \"%s\"\n      not   \"%s\"\n", got, what);
+    if (strcmp(got, what) != 0) fprintf(stderr, "      heard \"%.300s\"\n      not   \"%.300s\"\n", got, what);
     check(strcmp(got, what) == 0, name);
 }
 

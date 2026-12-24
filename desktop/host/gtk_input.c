@@ -1,3 +1,4 @@
+// Ported in part from nsh crates/nsh-platform-linux/src/{file_drop,input}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* What the user does to the views of the GTK host: the pointer, the keyboard and its focus, and
  * presses beside an overlay. */
 #include "gtk_host.h"
@@ -224,10 +225,13 @@ static void push_pointer(BnView *v, uint32_t phase, uint32_t button, double x, d
     bn_push((BnEvent){.kind = BN_EV_POINTER, .id = v->id, .a = x, .b = y, .c = clicks, .mods = mods, .code = phase | button << 8, .text = window_place(v, x, y, at)});
 }
 
+static guint64 last_on; /* the view of the press before this one */
+
+void bn_forget_clicks(void) { last_on = 0; }
+
 /* GTK's drag gesture does not count clicks. */
 int bn_count_clicks(BnView *v, uint32_t button, double x, double y) {
     static double last_x, last_y, last;
-    static guint64 last_on;
     static uint32_t last_button;
     static int n;
     int wait = 400, far = 5;
@@ -248,17 +252,30 @@ static uint32_t button_of(GtkGestureDrag *g) {
     return b ? b - 1 : 0;
 }
 
+/* Whether a widget of GTK's between the pointer and `v` has its own use for a press: a field, a control, a text
+ * that can be selected, the bar of a view that scrolls. Most take the press before `v` hears of it, but a field
+ * of several lines or a switch does so only once the pointer moves. */
+static gboolean is_for_native(BnView *v, double x, double y) {
+    GtkWidget *hit = gtk_widget_pick(GTK_WIDGET(v), x, y, GTK_PICK_DEFAULT);
+    if (hit && (GTK_IS_SCROLLBAR(hit) || gtk_widget_get_ancestor(hit, GTK_TYPE_SCROLLBAR))) return TRUE;
+    for (BnView *on = bn_owner(hit); on && on != v; on = around(on)) if (is_native(on)) return TRUE;
+    return FALSE;
+}
+
+static gboolean on_bar; /* the drag under way began on a title bar */
+
 static void on_drag_begin(GtkGestureDrag *g, double x, double y, gpointer data) {
     BnView *v = data;
     uint32_t button = button_of(g);
-    v->dragging = FALSE;
+    v->dragging = on_bar = FALSE;
     gboolean bar = (v->wants & (BN_WINDOW_DRAG | BN_RESIZE_ANY)) != 0;
     /* The secondary button asks for a menu, and what lies beyond has no meaning here. */
     if (button > (bar ? 2 : 1)) return;
     if (hits_disabled(v, x, y)) { bn_claim(GTK_GESTURE(g)); return; }
+    if (is_for_native(v, x, y)) return;
     if (!(v->wants & BN_WANTS_POINTER)) {
         /* What can be pressed is a button in the title bar. */
-        if (!(v->wants & BN_WANTS_PRESS)) bn_bar_pressed(v, GTK_GESTURE(g), button + 1, x, y);
+        on_bar = !(v->wants & BN_WANTS_PRESS) && bn_bar_pressed(v, GTK_GESTURE(g), button + 1, x, y);
         return;
     }
     if (button > 1) return;
@@ -270,7 +287,7 @@ static void on_drag_begin(GtkGestureDrag *g, double x, double y, gpointer data) 
 
 static void on_drag_move(GtkGestureDrag *g, double dx, double dy, gpointer data) {
     double x, y;
-    if (!((BnView *)data)->dragging && !(((BnView *)data)->wants & (BN_WANTS_POINTER | BN_WANTS_PRESS))) bn_bar_dragged(data, g, dx, dy);
+    if (!((BnView *)data)->dragging && on_bar && !(((BnView *)data)->wants & (BN_WANTS_POINTER | BN_WANTS_PRESS))) bn_bar_dragged(data, g, dx, dy);
     if (!((BnView *)data)->dragging || !gtk_gesture_drag_get_start_point(g, &x, &y)) return;
     push_pointer(data, 1, button_of(g), x + dx, y + dy, mods_of(GTK_EVENT_CONTROLLER(g)), 1);
 }
@@ -355,7 +372,7 @@ static gboolean on_scroller_wheel(GtkEventControllerScroll *s, double dx, double
 /* A link as browsers built on Firefox's code or Chromium pass it on: UTF-16, the address and then a line
  * with its title. Chromium offers a link as nothing else. */
 #define LINK_MIME "text/x-moz-url"
-enum { LONGEST_LINK = 16384 };
+enum { LONGEST_LINK = 2 * 16384 + 64 }; /* bytes: an address as long as one may be, and the end of its line */
 
 static GType link_type(void) {
     static GType t;
@@ -363,17 +380,20 @@ static GType link_type(void) {
     return t;
 }
 
-static char *read_link(const guint8 *p, gsize n) {
-    gboolean big = n > 1 && p[0] == 0xfe && p[1] == 0xff;
+/* The address, or NULL if this is not text or ends before the address does. */
+static char *read_link(const guint8 *p, gsize n, gboolean whole) {
+    gboolean big = n > 1 && p[0] == 0xfe && p[1] == 0xff, ends = whole;
     if (big || (n > 1 && p[0] == 0xff && p[1] == 0xfe)) { p += 2; n -= 2; }
-    GString *s = g_string_new(NULL);
+    gunichar2 *line = g_new(gunichar2, n / 2 + 1);
+    glong len = 0;
     for (gsize i = 0; i + 1 < n; i += 2) {
-        gunichar c = big ? (gunichar)(p[i] << 8 | p[i + 1]) : (gunichar)(p[i + 1] << 8 | p[i]);
-        if (!c || c == '\n' || c == '\r') break;
-        /* An address is written in letters without accents, or in those of the first plane. */
-        if (c < 0xd800 || c > 0xdfff) g_string_append_unichar(s, c);
+        gunichar2 c = big ? (gunichar2)(p[i] << 8 | p[i + 1]) : (gunichar2)(p[i + 1] << 8 | p[i]);
+        if (!c || c == '\n' || c == '\r') { ends = TRUE; break; }
+        line[len++] = c;
     }
-    return g_string_free(s, FALSE);
+    char *url = ends && len ? g_utf16_to_utf8(line, len, NULL, NULL, NULL) : NULL;
+    g_free(line);
+    return url;
 }
 
 static void on_link_bytes(GObject *stream, GAsyncResult *r, gpointer data) {
@@ -382,7 +402,9 @@ static void on_link_bytes(GObject *stream, GAsyncResult *r, gpointer data) {
     gsize n = 0;
     g_input_stream_read_all_finish(G_INPUT_STREAM(stream), r, &n, &e);
     if (e) { gdk_content_deserializer_return_error(d, e); return; }
-    g_value_take_boxed(gdk_content_deserializer_get_value(d), read_link(gdk_content_deserializer_get_task_data(d), n));
+    char *url = read_link(gdk_content_deserializer_get_task_data(d), n, n < LONGEST_LINK);
+    if (!url) { gdk_content_deserializer_return_error(d, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "not an address")); return; }
+    g_value_take_boxed(gdk_content_deserializer_get_value(d), url);
     gdk_content_deserializer_return_success(d);
 }
 
@@ -414,28 +436,41 @@ static void on_drop_leave(GtkDropTarget *t, gpointer data) {
     v->over = FALSE;
 }
 
+/* What was over the view came to nothing: it was let go but could not be read, or held nothing. */
+static void on_drop_over(GObject *t, GParamSpec *p, gpointer data) {
+    (void)p;
+    if (!gtk_drop_target_get_current_drop(GTK_DROP_TARGET(t))) on_drop_leave(GTK_DROP_TARGET(t), data);
+}
+
 /* Files of this computer come as their paths, and every other address as text. A file manager says it like
- * this for both, and so does a browser for a link. */
+ * this for both, and so does a browser for a link. A file whose name is no text keeps its address too, as
+ * a path that was put into letters would lead nowhere. */
+static void add_dropped(GFile *f, GString *paths, GString *links) {
+    gboolean web = g_file_has_uri_scheme(f, "http") || g_file_has_uri_scheme(f, "https");
+    char *path = web ? NULL : g_file_get_path(f), *uri = NULL;
+    if (path && g_utf8_validate(path, -1, NULL) && !strchr(path, 0x1f)) g_string_append_printf(paths, "%s%s", paths->len ? "\x1f" : "", path);
+    else if ((uri = g_file_get_uri(f))) g_string_append_printf(links, "%s%s", links->len ? "\n" : "", uri);
+    g_free(path);
+    g_free(uri);
+}
+
 static gboolean on_drop(GtkDropTarget *t, const GValue *value, double x, double y, gpointer data) {
     (void)t;
-    GSList *files = NULL;
-    /* A drop says itself that nothing is over it any more. GTK does so only when the next drag begins. */
-    ((BnView *)data)->over = FALSE;
-    if (G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) files = gdk_file_list_get_files(g_value_get_boxed(value));
-    else if (G_VALUE_HOLDS(value, link_type())) files = g_slist_prepend(NULL, g_file_new_for_uri(g_value_get_boxed(value)));
     GString *paths = g_string_new(NULL), *links = g_string_new(G_VALUE_HOLDS_STRING(value) ? g_value_get_string(value) : "");
-    for (GSList *f = files; f; f = f->next) {
-        gboolean web = g_file_has_uri_scheme(f->data, "http") || g_file_has_uri_scheme(f->data, "https");
-        char *path = web ? NULL : g_file_get_path(f->data), *uri = path ? NULL : g_file_get_uri(f->data);
-        /* A name may hold a line break but never this. */
-        if (path) g_string_append_printf(paths, "%s%s", paths->len ? "\x1f" : "", path);
-        else if (uri) g_string_append_printf(links, "%s%s", links->len ? "\n" : "", uri);
-        g_free(path);
-        g_free(uri);
+    if (G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) {
+        GSList *files = gdk_file_list_get_files(g_value_get_boxed(value));
+        for (GSList *f = files; f; f = f->next) add_dropped(f->data, paths, links);
+        g_slist_free(files);
+    } else if (G_VALUE_HOLDS(value, link_type())) {
+        const char *url = g_value_get_boxed(value);
+        GFile *f = g_ascii_strncasecmp(url, "file:", 5) ? NULL : g_file_new_for_uri(url);
+        if (f) add_dropped(f, paths, links); else g_string_append(links, url);
+        g_clear_object(&f);
     }
-    if (G_VALUE_HOLDS(value, link_type())) g_slist_free_full(files, g_object_unref); else g_slist_free(files);
     BnEvent ev = {.id = ((BnView *)data)->id, .a = x, .b = y};
     gboolean any = paths->len || links->len;
+    /* A drop says itself that nothing is over it any more. GTK does so only when the next drag begins. */
+    if (any) ((BnView *)data)->over = FALSE;
     if (paths->len) { ev.kind = BN_EV_DROP_FILES; ev.text = paths->str; bn_push(ev); }
     if (links->len) { ev.kind = BN_EV_DROP_TEXT; ev.text = links->str; bn_push(ev); }
     g_string_free(paths, TRUE);
@@ -445,6 +480,13 @@ static gboolean on_drop(GtkDropTarget *t, const GValue *value, double x, double 
 
 /* ---- what a view listens to ---- */
 
+/* GTK keeps a controller for as long as it waits for something, such as another program that still has to say
+ * what was dropped. Nothing of that reaches `v` any more, not even the end of what is under way. */
+static void let_go(BnView *v, GtkEventController *c) {
+    g_signal_handlers_disconnect_by_data(c, v);
+    if (GTK_IS_DROP_TARGET(c)) gtk_drop_target_reject(GTK_DROP_TARGET(c));
+}
+
 static void attach(BnView *v, GtkEventController **slot, gboolean want, GtkEventController *(*make)(BnView *)) {
     if (want == (*slot != NULL)) return;
     if (want) {
@@ -452,8 +494,7 @@ static void attach(BnView *v, GtkEventController **slot, gboolean want, GtkEvent
         gtk_widget_add_controller(GTK_WIDGET(v), *slot);
     } else {
         if (GTK_IS_GESTURE(*slot)) gtk_gesture_ungroup(GTK_GESTURE(*slot));
-        /* A gesture that is taken away under the pointer would still report its end. */
-        g_signal_handlers_disconnect_by_data(*slot, v);
+        let_go(v, *slot);
         gtk_widget_remove_controller(GTK_WIDGET(v), *slot);
         *slot = NULL;
     }
@@ -508,6 +549,7 @@ static GtkEventController *make_drop(BnView *v) {
     g_signal_connect(t, "motion", G_CALLBACK(on_drop_motion), v);
     g_signal_connect(t, "leave", G_CALLBACK(on_drop_leave), v);
     g_signal_connect(t, "drop", G_CALLBACK(on_drop), v);
+    g_signal_connect(t, "notify::current-drop", G_CALLBACK(on_drop_over), v);
     return GTK_EVENT_CONTROLLER(t);
 }
 
@@ -581,6 +623,14 @@ void bn_offer_press(BnView *v) {
         g_object_unref(group);
     }
     if (v->press) g_simple_action_set_enabled(v->press, on);
+}
+
+void bn_view_goes(BnView *v) {
+    GtkEventController **all[] = {&v->click, &v->drag, &v->motion, &v->wheel, &v->drop, &v->carrier};
+    for (size_t i = 0; i < G_N_ELEMENTS(all); i++) {
+        if (*all[i]) let_go(v, *all[i]);
+        *all[i] = NULL;
+    }
 }
 
 void bn_view_wants(BnView *v, uint32_t wants) {
@@ -734,22 +784,6 @@ static const char *key_name(guint key, char buf[8]) {
     return buf;
 }
 
-/* On a Greek or Russian keyboard, Ctrl and the key with C on it is still Ctrl+C. */
-static guint latin(guint key, guint code, GdkModifierType state) {
-    if (gdk_keyval_to_unicode(key) < 128 || !(state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK))) return key;
-    GdkKeymapKey *keys = NULL;
-    guint *values = NULL, found = key;
-    int n = 0;
-    if (!gdk_display_map_keycode(gdk_display_get_default(), code, &keys, &values, &n)) return key;
-    for (int i = 0; i < n && found == key; i++) {
-        gunichar c = gdk_keyval_to_unicode(values[i]);
-        if (keys[i].level == 0 && c > ' ' && c < 127) found = values[i];
-    }
-    g_free(keys);
-    g_free(values);
-    return found;
-}
-
 /* The key's place, as the web names it. X11 and Wayland number keys as the kernel does, from 8. */
 static const char *place_name(guint code) {
     static const char *const names[] = {
@@ -764,6 +798,25 @@ static const char *place_name(guint code) {
         [119] = "Pause", [125] = "MetaLeft", "MetaRight", "ContextMenu"};
     const char *name = code >= 8 && code - 8 < G_N_ELEMENTS(names) ? names[code - 8] : NULL;
     return name ? name : "";
+}
+
+/* On a Greek or Russian keyboard, Ctrl and the key with C on it is still Ctrl+C. If no layout
+ * with these letters is there to ask, the key's place says which one it is. */
+static guint latin(guint key, guint code, GdkModifierType state) {
+    if (gdk_keyval_to_unicode(key) < 128 || !(state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK))) return key;
+    GdkKeymapKey *keys = NULL;
+    guint *values = NULL, found = key;
+    int n = 0;
+    if (!gdk_display_map_keycode(gdk_display_get_default(), code, &keys, &values, &n)) return key;
+    for (int i = 0; i < n && found == key; i++) {
+        gunichar c = gdk_keyval_to_unicode(values[i]);
+        if (keys[i].level == 0 && c > ' ' && c < 127) found = values[i];
+    }
+    g_free(keys);
+    g_free(values);
+    const char *place = place_name(code);
+    if (found == key && g_str_has_prefix(place, "Key")) found = (guint)g_ascii_tolower(place[3]);
+    return found;
 }
 
 /* What the key types without modifiers, in the layout at work. */
@@ -873,6 +926,11 @@ static gboolean is_at_start(BnView *v) {
     return gtk_text_iter_is_start(&at) && !gtk_text_buffer_get_has_selection(b);
 }
 
+static gboolean is_in_window(BnView *v) {
+    graphene_rect_t at, all = GRAPHENE_RECT_INIT(0, 0, (float)gtk_widget_get_width(bn_window), (float)gtk_widget_get_height(bn_window));
+    return gtk_widget_compute_bounds(GTK_WIDGET(v), bn_window, &at) && graphene_rect_intersection(&at, &all, NULL);
+}
+
 /* On the way in: Tab, every key while no widget of GTK's has the focus, and Backspace where a field
  * has nothing to take away. */
 static gboolean on_key_first(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
@@ -886,6 +944,8 @@ static gboolean on_key_first(GtkEventControllerKey *k, guint key, guint code, Gd
     if (!name || (v && v->composing)) return FALSE;
     uint32_t mods = mods_after(name, state, TRUE);
     note_key(name, mods);
+    /* GTK would put the menu of a field where nobody sees it. */
+    if (is_native(v) && (!strcmp(name, "ContextMenu") || (!strcmp(name, "F10") && mods == BN_SHIFT)) && !is_in_window(v)) return TRUE;
     if (is_native(v) && !is_plain_tab(name, mods) && !(strcmp(name, "Backspace") == 0 && !mods && is_at_start(v)) && !sends_field(v, name, mods)) return FALSE;
     send_key(k, code, name, mods, TRUE, repeats);
     /* Shortcuts may also be GTK's or the desktop's. */

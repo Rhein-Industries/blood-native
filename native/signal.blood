@@ -54,8 +54,15 @@ pub fn read_signal(b: [u8]) -> Signal {
     let code = std.bytes.load_u32_le(b, 53)
     let text = std.text.from_utf8_lossy(b[61..b.len()])
     let at = layout.Point { x, y }
+    let last = f64_at(b, 41)
     let input: Input = match kind {
-        1 => .Press { mods, clicks: count(x).to_u32() }
+        1 => {
+            let n = numbers_of(text)
+            .Press {
+                mods, clicks: count(x).to_u32(), at: layout.Point { x: y, y: z }, window: point_in_list(n, 0),
+                by: if last >= 1.0 { .Some(count(last - 1.0).to_u32()) } else { .None },
+            }
+        }
         2 => .Context(at)
         3 => .Hover(x != 0.0)
         4 => .Active(x != 0.0)
@@ -64,11 +71,14 @@ pub fn read_signal(b: [u8]) -> Signal {
             let parts = text.split("\u{1f}")
             .Key(Key {
                 key: parts.get(0) ?? "", text: parts.get(1) ?? "", code: parts.get(2) ?? "", base: parts.get(3) ?? "",
-                mods, down: x != 0.0, repeat: y != 0.0,
+                mods, down: x != 0.0, repeat: y != 0.0, time: now, composing: count(z) & 1 != 0, cancelled: count(z) & 2 != 0, waits: count(z) & 4 != 0,
             })
         }
-        7 => .Pointer(Pointer { phase: phase_of(code & 0xff), at, button: code >> 8, mods, clicks: count(z).to_u32() })
-        8 => .Wheel(Wheel { dx: x, dy: y, mods, precise: z != 0.0 })
+        7 => .Pointer(pointer_of(code, at, mods, count(z).to_u32(), count(last).to_u32(), text))
+        8 => {
+            let n = numbers_of(text)
+            .Wheel(Wheel { dx: x, dy: y, mods, precise: z != 0.0, at: point_in_list(n, 0), window: point_in_list(n, 2) })
+        }
         9 => .Text(move text)
         10 => .Select { from: count(x), to: count(y) }
         11 => .Submit
@@ -76,7 +86,11 @@ pub fn read_signal(b: [u8]) -> Signal {
         13 => .Toggle(x != 0.0)
         14 => .Scroll(at)
         15 => .DragOver(x != 0.0)
-        16 => .Drop { what: .Files(text.split("\u{1f}")), at }
+        // A file that is nowhere on this computer has no path. Without any, nothing was dropped here.
+        16 => {
+            let files = [f.clone() for f in text.split("\u{1f}") if !f.is_empty()]
+            if files.is_empty() { .DragOver(false) } else { .Drop { what: .Files(move files), at } }
+        }
         17 => .Drop { what: .Text(move text), at }
         18 => .Dismiss { outside: x != 0.0, on: std.num.parse_u64(text) ?? 0 }
         19 => return .Env(Env {
@@ -100,13 +114,47 @@ pub fn read_signal(b: [u8]) -> Signal {
         })
         30 => return .Reopen
         31 => .Action(move text)
-        32 => .Carried(x != 0.0)
+        32 => .Offer { what: read_goods(text), at }
+        33 => {
+            let all = read_goods(text)
+            .Drop { what: drop_of(all), at, all: move all }
+        }
+        34 => .Pinch(Pinch {
+            phase: match code { 0 => .Start, 1 => .Move, 2 => .End, _ => .Cancel }, scale: x, turn: y,
+            at: layout.Point { x: z, y: last }, window: point_in_list(numbers_of(text), 0), fingers: 0,
+        })
+        35 => .Scrolling(ScrollState { phase: match code { 1 => .Drag, 2 => .Glide, _ => .Rest }, past: at, speed: layout.Point { x: z, y: last } })
+        36 => .Pasted(read_goods(text))
+        37 => .Caret(layout.Rect { x, y, w: z, h: last })
+        38 => .Composing(move text)
+        39 => .Typing(move text)
+        40 => {
+            let parts = text.split("\u{1f}")
+            .MenuItem { name: parts.get(0) ?? "", text: parts.get(1) ?? "" }
+        }
+        41 => .Zoomed(if x > 0.0 { x } else { 1.0 })
+        42 => .Carried(x != 0.0)
         _ => return .Idle
     }
     .Input(Event { id, input: move input })
 }
 
 priv fn phase_of(code: u32) -> Phase { match code { 0 => .Down, 1 => .Move, 2 => .Up, 3 => .Cancel, _ => .Hover } }
+
+/// Two of the numbers that stand behind each other from `at` on, `0` for those that a host left out.
+priv fn point_in_list(n: Vec<f64>, at: u64) -> layout.Point { layout.Point { x: n.get(at) ?? 0.0, y: n.get(at + 1) ?? 0.0 } }
+
+priv fn pointer_of(code: u32, at: layout.Point, mods: u32, clicks: u32, id: u32, text: str) -> Pointer {
+    let n = numbers_of(text)
+    let phase = phase_of(code & 0xff)
+    let button = code >> 8 & 0xff
+    let held = code >> 24
+    if held == 0 && phase is .Down | .Move && button < 8 { held = 1u32 << button }
+    Pointer {
+        phase, at, button, mods, clicks, id, kind: match code >> 16 & 0xff { 1 => .Touch, 2 => .Pen, 3 => .Eraser, _ => .Mouse }, held,
+        window: point_in_list(n, 0), pressure: std.num.clamp(n.get(2) ?? 0.5, 0.0, 1.0), tilt: point_in_list(n, 3),
+    }
+}
 
 priv fn os_of(code: u32) -> Os {
     match code { 1 => .MacOs, 2 => .Windows, 3 => .Ios, 4 => .Android, 5 => .Web, _ => .Linux }
@@ -115,11 +163,15 @@ priv fn os_of(code: u32) -> Os {
 /// The numbers in `text`. What is not a number counts as `0`, as in `f64_at`.
 priv fn numbers_of(text: str) -> Vec<f64> { [finite(std.num.parse_f64(part) ?? 0.0) for part in text.split("\u{1f}")] }
 
-/// Five numbers, or nothing where the whole window is free.
+/// Five numbers, or nothing where the whole window is free. Behind the three for the frame come how long the
+/// keyboard takes to come and go, and the four numbers of its curve.
 priv fn insets_of(text: str) -> Insets {
     let n = numbers_of(text)
     if n.len() < 5 { return Insets {} }
-    Insets { top: n[0], right: n[1], bottom: n[2], left: n[3], keyboard: n[4] }
+    let i = Insets { top: n[0], right: n[1], bottom: n[2], left: n[3], keyboard: n[4] }
+    if n.len() > 8 { i.keyboard_ms = std.num.clamp(n[8], 0.0, 5000.0) }
+    if n.len() > 12 { i.keyboard_easing = style.Easing { x1: n[9], y1: n[10], x2: n[11], y2: n[12] } }
+    i
 }
 
 /// Four flags of the environment and the three numbers behind the insets.

@@ -20,6 +20,7 @@ struct _BnView {
     guint64 born;       /* tells it from an earlier view with the same id */
     uint32_t kind, layer, wants, depth;
     uint8_t role;
+    GtkWidget *awaits;  /* what it goes into, while it is not in there yet */
     BnRect frame;
     BnSides pad;
     BnStick stick;      /* what holds it in sight, for a view with `sides` in it */
@@ -88,6 +89,7 @@ typedef struct {
 extern GtkWidget *bn_window;
 extern BnView *bn_stage;    /* holds the page and the overlays; its id is 0 */
 extern int bn_applying;     /* above 0 while the app changes the views, which is not an event */
+extern guint bn_changes;    /* how many views came, went or moved so far in the update being applied */
 void bn_push(BnEvent ev);
 /* Whether the app has yet to hear of a newer change that the user made to `v`. */
 gboolean bn_is_waiting(BnView *v, uint8_t kind);
@@ -194,6 +196,8 @@ void bn_view_look_again(BnView *v);
 void bn_view_aim(BnView *v);
 /* Tells the views around one that is about to go what they need not count any more. */
 void bn_view_uncount(BnView *v);
+/* The opposite for one that was just put into them. */
+void bn_view_count(BnView *v);
 /* Moves the views in a scrolling one that are held in sight, after it was scrolled. */
 void bn_view_hold(BnView *v);
 /* Shows the cursor named `over`, or if that is NULL the one of the look. */

@@ -183,9 +183,13 @@ These are declared in `draw` and send a message when their time has come:
 | Call | When it sends |
 |---|---|
 | `v.on_start(msg)` | once, before the first picture: load what the app needs |
+| `v.on_appear(msg)`, `v.on_gone(msg)` | when the container they are in comes and goes |
 | `v.on_change(key, value, msg)` | when `value` is another one than in the last picture, whoever changed it |
 | `v.on_close { why => msg }` | when the user closes the window, which then stays open. Declare it only while there is something to lose, and answer with `cx.quit()` or `cx.stay()`. |
 | `v.on_quit(msg)` | when the app is about to end: the last moment to save |
+| `v.on_env_change { env => msg }` | when the size of the window, light or dark or the like changed |
+
+On Linux, the close button and Ctrl+Q ask the app. `SIGTERM` still ends it at once and without a word.
 
 <!-- blood: new ending -->
 ```blood

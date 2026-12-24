@@ -7,6 +7,7 @@
 GtkWidget *bn_window;
 BnView *bn_stage;
 int bn_applying;
+guint bn_changes;
 
 static GHashTable *views;   /* id -> BnView */
 static GQueue events = G_QUEUE_INIT;
@@ -106,12 +107,22 @@ static gboolean take(void) {
 
 static void set_flag(gpointer flag) { *(gboolean *)flag = TRUE; }
 
+/* How many frames were begun. */
+static gint64 frames(void) {
+    GdkFrameClock *clock = bn_stage ? gtk_widget_get_frame_clock(GTK_WIDGET(bn_stage)) : NULL;
+    return clock ? gdk_frame_clock_get_frame_counter(clock) : 0;
+}
+
 size_t bn_next(double ms) {
     gboolean late = FALSE, got;
     if (isnan(ms)) ms = 0;
+    gint64 before = frames();
     guint timer = ms > 0 ? g_timeout_add_once((guint)ceil(MIN(ms, 1e9)), set_flag, &late) : 0;
     while (!(got = take()) && !late && !bn_turning() && !g_atomic_int_compare_and_exchange(&woken, 1, 0)) {
+        /* While something moves and a frame takes longer than it may, the next one is always due already. An
+         * app that does not wait goes on after one. */
         if (!g_main_context_iteration(NULL, ms != 0) && ms == 0) break;
+        if (ms == 0 && frames() != before) break;
     }
     if (timer && !late) g_source_remove(timer);
     return got ? current->len : 0;
@@ -334,6 +345,21 @@ void bn_close(void) {
 
 /* ---- changes ---- */
 
+/* What an update says about a new view comes right behind it. The view goes into its place only after that, as
+ * GTK sends screen readers a message for every single thing that is said about one in the window. */
+static BnView *fresh, *fresh_after;
+
+static void place_fresh(void) {
+    if (!fresh) return;
+    BnView *v = fresh;
+    GtkWidget *into = v->awaits;
+    fresh = NULL;
+    v->awaits = NULL;
+    gtk_widget_insert_after(GTK_WIDGET(v), into, fresh_after ? GTK_WIDGET(fresh_after) : NULL);
+    bn_view_count(v);
+    bn_view_aim(v);
+}
+
 static void create(BnIn *in) {
     uint64_t id = bn_u64(in), parent = bn_u64(in), after = bn_u64(in);
     uint8_t kind = bn_u8(in);
@@ -351,8 +377,10 @@ static void create(BnIn *in) {
     v->layer = layer;
     v->depth = p->depth + 1;
     g_hash_table_insert(views, &v->id, v);
-    gtk_widget_insert_after(GTK_WIDGET(v), holder, s ? GTK_WIDGET(s) : NULL);
-    bn_view_aim(v);
+    bn_changes++;
+    v->awaits = holder;
+    fresh = v;
+    fresh_after = s;
 }
 
 static void forget(GtkWidget *w) {
@@ -366,12 +394,14 @@ static void remove_view(BnView *v) {
     bn_drop_focus(GTK_WIDGET(v));
     forget(GTK_WIDGET(v));
     bn_view_uncount(v);
+    bn_changes++;
     gtk_widget_unparent(GTK_WIDGET(v));
 }
 
 static void move_view(BnView *v, uint64_t after) {
     BnView *s = after ? bn_find(after) : NULL;
     if (!v || s == v || (after && (!s || gtk_widget_get_parent(GTK_WIDGET(s)) != gtk_widget_get_parent(GTK_WIDGET(v))))) return;
+    bn_changes++;
     /* First means behind GTK's own part of the view, if it has one. */
     gtk_widget_insert_after(GTK_WIDGET(v), gtk_widget_get_parent(GTK_WIDGET(v)), s ? GTK_WIDGET(s) : NULL);
 }
@@ -529,6 +559,7 @@ static void apply(BnIn *in, uint8_t op) {
     BnView *v = NULL;
     /* Every operation up to the choice of a text names its node first. */
     if ((op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT || op == BN_OP_PASTE_SELECTED) v = bn_find(bn_u64(in));
+    if (!v || v != fresh || op < BN_OP_FRAME || op > BN_OP_EXTENT) place_fresh();
     switch (op) {
     case BN_OP_CREATE: create(in); break;
     case BN_OP_REMOVE: remove_view(v); break;
@@ -601,6 +632,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     known = births;
     gboolean whole = FALSE;
     if (version != BN_WIRE_VERSION) in.bad = 1;
+    bn_changes = 0;
     bn_applying++;
     while (!in.bad) {
         BnIn part;
@@ -609,6 +641,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
         apply(&part, op);
         in.bad |= part.bad;
     }
+    place_fresh();
     bn_update_reach();
     bn_link_views();
     if (whole) bn_read_out(known);

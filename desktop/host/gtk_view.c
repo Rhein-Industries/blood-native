@@ -292,6 +292,11 @@ static void count(BnView *v, int behind_too, int stuck) {
     for (GtkWidget *w = GTK_WIDGET(v); w; w = gtk_widget_get_parent(w)) if (BN_IS_VIEW(w)) { BN_VIEW(w)->behind += (guint)behind_too; BN_VIEW(w)->stuck += (guint)stuck; }
 }
 
+void bn_view_count(BnView *v) {
+    GtkWidget *around = gtk_widget_get_parent(GTK_WIDGET(v));
+    if (BN_IS_VIEW(around)) count(BN_VIEW(around), (int)v->behind, (int)v->stuck);
+}
+
 void bn_view_uncount(BnView *v) { count(v, -(int)v->behind, -(int)v->stuck); }
 
 /* ---- a view ---- */
@@ -472,7 +477,8 @@ static graphene_point_t held_by(BnView *v, BnRect f) {
 
 void bn_view_hold(BnView *v) {
     if (!v->stuck) return;
-    if (v->stick.sides) gtk_widget_queue_allocate(gtk_widget_get_parent(GTK_WIDGET(v)));
+    GtkWidget *around = gtk_widget_get_parent(GTK_WIDGET(v)); /* none yet if it is new */
+    if (v->stick.sides && around) gtk_widget_queue_allocate(around);
     for (GtkWidget *c = gtk_widget_get_first_child(GTK_WIDGET(v)); c; c = gtk_widget_get_next_sibling(c)) if (BN_IS_VIEW(c)) bn_view_hold(BN_VIEW(c));
 }
 
@@ -799,7 +805,15 @@ static GtkAccessible *first_told(GtkWidget *w) {
     return w ? g_object_ref(GTK_ACCESSIBLE(w)) : NULL;
 }
 
-static GtkAccessible *first_child_told(GtkAccessible *a) { return first_told(gtk_widget_get_first_child(GTK_WIDGET(a))); }
+/* For each view that comes or goes GTK counts those in front of it, to tell screen readers its place. That is
+ * minutes for ten thousand rows in one update. So with many changes it finds none to count, and screen readers
+ * hear that the place is unknown, upon which they ask anew for what the view around holds. */
+#define MANY_CHANGES 200
+
+static GtkAccessible *first_child_told(GtkAccessible *a) {
+    if (bn_applying && bn_changes > MANY_CHANGES) return NULL;
+    return first_told(gtk_widget_get_first_child(GTK_WIDGET(a)));
+}
 
 static GtkAccessible *next_told(GtkAccessible *a) { return first_told(gtk_widget_get_next_sibling(GTK_WIDGET(a))); }
 

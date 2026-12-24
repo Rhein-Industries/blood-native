@@ -1,0 +1,250 @@
+// Ported from nsh crates/nsh-base/src/scrollbar.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A scroll bar of the app's own look: how long its thumb is and where, what presses and drags
+/// scroll to, and when it shows. It works along one axis, on lengths, and knows no view: give it what
+/// the view it belongs to reports, and scroll that view to the offsets it answers, as with
+/// `State.jump_to`. Turn off the view's `indicator` then.
+namespace scrolling
+
+/// Content may be this much longer than its viewport from rounding, which is nothing to scroll to.
+priv const BAR_SLACK: f64 = 1.0
+
+/// When a bar shows. Never while the content fits, and always while its thumb is dragged.
+@derive(Copy, Eq) pub enum BarMode {
+    /// While the view scrolls and a while after. The pointer on it keeps it.
+    Scrolling
+    /// Also while the pointer is where it would be.
+    Hover
+    Always
+}
+
+/// How a bar that was hidden comes in.
+@derive(Copy, Eq) pub enum BarEntrance {
+    Fade
+    /// Comes in from the edge it is on.
+    SlideAndFade
+}
+
+/// How a bar comes and goes, in milliseconds. It snaps unless `enter` and `exit` say otherwise, and
+/// one that turns back midway takes the share of the time still to go.
+@derive(Copy) pub struct BarMotion {
+    /// How long it stays after the last scroll, drag or hover. An infinite one never hides it.
+    pub idle: f64 = 2000.0
+    pub enter: f64 = 0.0
+    pub exit: f64 = 0.0
+    pub entrance: BarEntrance = .Fade
+    /// Instead of `entrance` when the pointer on the hidden thumb brings it.
+    pub thumb_entrance: BarEntrance = .Fade
+}
+
+/// A drag of the thumb, by places on the rail: where it was grabbed and where the pointer put it. The
+/// places count and not the offset, for content measured on the way changes what a place means.
+@derive(Copy) priv struct Grab { from: f64, at: f64 }
+
+/// A change toward shown (1) or hidden (0) from what it was at `start`.
+@derive(Copy) priv struct BarFade { opacity: f64 = 0.0, place: f64 = 0.0, target: f64 = 0.0, start: f64 = 0.0, duration: f64 = 0.0 }
+
+/// A scroll bar along one axis. Set `rail` after each layout of the bar.
+pub struct Bar {
+    pub mode: BarMode = .Scrolling
+    pub motion: BarMotion = BarMotion {}
+    /// The shortest the thumb gets, so that it is easy to grab.
+    pub min_thumb: f64 = 48.0
+    /// The length the thumb travels in: the track without its padding.
+    pub rail: f64 = 0.0
+    /// On a touch screen the track lets taps through to the content, and only the thumb takes them.
+    pub touch: bool = false
+    pub reduce_motion: bool = false
+    /// Between 0 and 1, as of the last `frame`.
+    pub opacity: f64 = 0.0
+    /// How far it slid in, 0 to 1: draw it `1 - slid` of its thickness off its edge.
+    pub slid: f64 = 0.0
+    priv viewport: f64 = 0.0
+    priv content: f64 = 0.0
+    priv offset: f64 = 0.0
+    /// The view told where it is.
+    priv known: bool = false
+    priv active: bool = false
+    priv until: f64 = 0.0
+    priv over_track: bool = false
+    priv over_thumb: bool = false
+    priv grab: Option<Grab> = .None
+    priv fade: BarFade = BarFade {}
+}
+
+// The thumb.
+
+/// How far the view scrolls.
+priv fn Bar.range(b: Bar) -> f64 { (b.content - b.viewport).max(0.0) }
+
+priv fn Bar.travel(b: Bar) -> f64 { (b.rail - b.thumb_length()).max(0.0) }
+
+/// Whether there is anything to scroll.
+pub fn Bar.scrolls(b: Bar) -> bool { b.range() > BAR_SLACK }
+
+/// The share of the content in sight, as a length on the rail: all of it before the first `follow`.
+pub fn Bar.thumb_length(b: Bar) -> f64 {
+    if !b.known { return b.rail }
+    held(b.rail * b.viewport / b.content.max(1.0), b.min_thumb.min(b.rail), b.rail)
+}
+
+/// Where the thumb starts on the rail. A view pulled past an edge leaves it at that end.
+pub fn Bar.thumb_start(b: Bar) -> f64 {
+    let range = b.range()
+    if range <= 0.0 { 0.0 } else { b.travel() * held(b.offset / range, 0.0, 1.0) }
+}
+
+/// The offset that puts the thumb at `start` on the rail. A thumb as long as the rail is at every
+/// offset, and the view stays.
+pub fn Bar.offset_at(b: Bar, start: f64) -> f64 {
+    let travel = b.travel()
+    if travel <= 0.0 { held(b.offset, 0.0, b.range()) } else { held(start / travel, 0.0, 1.0) * b.range() }
+}
+
+// What happens to it.
+
+/// The view is at `offset` now, with these lengths of its viewport and of all its content. Call it
+/// after each scroll and layout. While the thumb is dragged it stays under the pointer: content that
+/// changed its length answers the offset to scroll to for that.
+pub fn Bar.follow(mut b: Bar, viewport: f64, content: f64, offset: f64, now: f64) -> Option<f64> {
+    let resized = b.known && (viewport != b.viewport || content != b.content)
+    // What the view reports trails the drag.
+    let moved = b.known && b.grab.is_none() && offset.is_finite() && offset != b.offset
+    if b.grab.is_none() && offset.is_finite() { b.offset = offset }
+    b.known = true
+    b.viewport = viewport
+    b.content = content
+    let to: Option<f64> = .None
+    if resized {
+        if b.grab is .Some(g) {
+            b.offset = b.offset_at(g.at)
+            to = .Some(b.offset)
+        }
+    }
+    // Neither the first place nor a new size is a scroll.
+    if moved { b.stay(now) }
+    b.turn(now)
+    to
+}
+
+/// `follow` for a scroll view of this package. In a mirrored one the rail starts at the right.
+pub fn Bar.follow_view(mut b: Bar, s: State, now: f64) -> Option<f64> {
+    b.follow(length_of(s.viewport, s.horizontal), length_of(extent(s), s.horizontal), s.offset(), now)
+}
+
+/// The pointer came over the track, or left it. It keeps a bar that shows, but brings a hidden one only
+/// with `.Hover`: the others let it through to the content.
+pub fn Bar.hover(mut b: Bar, over: bool, now: f64) {
+    let noticed = b.takes_track()
+    b.over_track = over
+    if noticed { b.stay(now) }
+    b.turn(now)
+}
+
+/// The pointer came over the thumb, or left it. Call it before `hover`, whose entrance it decides.
+pub fn Bar.hover_thumb(mut b: Bar, over: bool) { b.over_thumb = over }
+
+/// A press at `at` on the rail, beside the thumb: the middle of the thumb jumps there and a drag goes
+/// on from there. Answers the offset to scroll to.
+pub fn Bar.press_track(mut b: Bar, at: f64, now: f64) -> f64 {
+    let start = held(at - b.thumb_length() / 2.0, 0.0, b.travel())
+    b.grab = .Some(Grab { from: start, at: start })
+    b.offset = b.offset_at(start)
+    b.turn(now)
+    b.offset
+}
+
+/// A press on the thumb.
+pub fn Bar.press_thumb(mut b: Bar, now: f64) {
+    let start = b.thumb_start()
+    b.grab = .Some(Grab { from: start, at: start })
+    b.turn(now)
+}
+
+/// The pointer is `moved` along the rail from where it was pressed. Answers the offset to scroll to.
+pub fn Bar.drag(mut b: Bar, moved: f64) -> Option<f64> {
+    let .Some(g) = b.grab else { return .None }
+    let travel = b.travel()
+    if travel <= 0.0 { return .None }
+    let start = held(g.from + moved, 0.0, travel)
+    b.grab = .Some(Grab { from: g.from, at: start })
+    b.offset = b.offset_at(start)
+    .Some(b.offset)
+}
+
+/// The pointer lifted, or was taken away.
+pub fn Bar.release(mut b: Bar, now: f64) {
+    if b.grab.is_none() { return }
+    b.grab = .None
+    b.stay(now)
+    b.turn(now)
+}
+
+/// Whether the thumb is held, from a press on it or on the track.
+pub fn Bar.is_dragged(b: Bar) -> bool { b.grab.is_some() }
+
+// When it shows.
+
+/// Whether the bar shows, or is on its way to.
+pub fn Bar.is_shown(b: Bar) -> bool {
+    let hovered = b.over_track && !b.touch && (b.mode == .Hover || b.fade.target > 0.0)
+    b.scrolls() && (b.mode == .Always || b.grab.is_some() || b.active || hovered)
+}
+
+/// Whether the thumb takes the pointer. A hidden one lets it through to the content, except where
+/// hovering brings it.
+pub fn Bar.takes_thumb(b: Bar) -> bool { b.is_shown() || (b.mode == .Hover && !b.touch && b.scrolls()) }
+
+/// Whether the track beside the thumb does.
+pub fn Bar.takes_track(b: Bar) -> bool { !b.touch && b.takes_thumb() }
+
+/// Something kept the bar in sight: it hides `idle` from now.
+priv fn Bar.stay(mut b: Bar, now: f64) {
+    b.active = true
+    b.until = now + (if b.motion.idle > 0.0 { b.motion.idle } else { 0.0 })
+}
+
+/// Turns the fade toward where the bar goes now, from where it is.
+priv fn Bar.turn(mut b: Bar, now: f64) {
+    let visible = b.is_shown()
+    let target = if visible { 1.0 } else { 0.0 }
+    if target == b.fade.target { return }
+    let full = if b.mode == .Always || b.reduce_motion { 0.0 } else if visible { b.motion.enter } else { b.motion.exit }
+    if full > 0.0 {
+        let now_at = b.fade.at(now)
+        let entrance = if b.mode == .Hover && b.over_thumb { b.motion.thumb_entrance } else { b.motion.entrance }
+        // A bar that only fades in is in its place from the start.
+        let place = if visible && entrance == .Fade { 1.0 } else { now_at.place }
+        let left = (target - now_at.opacity).abs().max((target - place).abs())
+        b.fade = BarFade { opacity: now_at.opacity, place, target, start: now, duration: full * left }
+    } else { b.fade = BarFade { opacity: target, place: target, target, start: now, duration: 0.0 } }
+    b.show(now)
+}
+
+@derive(Copy) priv struct BarShows { opacity: f64, place: f64 }
+
+/// The fade at `now`. The opacity rises evenly and a slide in slows down; out, both speed up.
+priv fn BarFade.at(f: BarFade, now: f64) -> BarShows {
+    let t = if f.duration > 0.0 { held((now - f.start) / f.duration, 0.0, 1.0) } else { 1.0 }
+    let entering = f.target > f.opacity || f.target > f.place
+    let back = 1.0 - t
+    let fade = if entering { t } else { t * t * t }
+    let slide = if entering { 1.0 - back * back * back } else { fade }
+    BarShows { opacity: f.opacity + (f.target - f.opacity) * fade, place: f.place + (f.target - f.place) * slide }
+}
+
+priv fn Bar.show(mut b: Bar, now: f64) {
+    let at = b.fade.at(now)
+    b.opacity = at.opacity
+    b.slid = at.place
+}
+
+/// Hides the bar when it is time to, sets `opacity` and `slid`, and answers when to call this again.
+/// Call it after changing `mode` or `motion` too.
+pub fn Bar.frame(mut b: Bar, now: f64) -> Wake {
+    if b.active && now >= b.until { b.active = false }
+    b.turn(now)
+    b.show(now)
+    if now < b.fade.start + b.fade.duration { .Frame }
+    else if b.active && b.until.is_finite() { .At(b.until) }
+    else { .Never }
+}

@@ -1,0 +1,161 @@
+// Ported from nsh crates/nsh-core/src/core/{edge_pin,resize_anchor,list}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Keeping the place when a layout changes the content: at an edge the user jumped to, at an end the
+/// view follows, or on the view one reads.
+namespace scrolling
+
+/// How near an edge a jump must land to count as reaching it.
+priv const AT_EDGE: f64 = 1.0
+/// The share of the viewport from which a step of the end is eased.
+priv const FOLLOW_EASED: f64 = 0.25
+/// Shorter moves of an anchor are rounding.
+priv const ANCHOR_EPSILON: f64 = 0.01
+
+/// An end of the content along the axis the view scrolls.
+@derive(Copy, Eq) pub enum Edge { Start, End }
+
+/// The edge a view was brought to. What shows there may just now be made, and measuring it changes
+/// where the edge is. `calm` after a layout that left it in place.
+@derive(Copy) priv struct Pin { edge: Edge, calm: bool }
+
+/// Pins the view to an edge when the user came to it from more than a viewport away. Any other move
+/// lets go of it.
+priv fn pin_edge(mut s: State, from: f64) {
+    let at = s.offset()
+    if at == from { return }
+    let limits = s.limits()
+    let far = (at - from).abs() > length_of(s.viewport, s.horizontal)
+    s.pin = if !far || s.behavior.zooms() { .None }
+        else if limits.max > limits.min && at >= limits.max - AT_EDGE { .Some(Pin { edge: .End, calm: false }) }
+        else if at <= limits.min + AT_EDGE { .Some(Pin { edge: .Start, calm: false }) }
+        else { .None }
+}
+
+/// The edge the view is held at until its content settles.
+pub fn State.pinned(s: State) -> Option<Edge> { if s.pin is .Some(p) { .Some(p.edge) } else { .None } }
+
+/// Takes the sizes after a layout, and moves the view with the edge it is pinned to or the end it
+/// follows. Content that no longer reaches the offset pulls it back in the next `frame`.
+///
+/// A jump to an edge, by a key, the indicator or `scroll_to_end`, holds the view there until two
+/// layouts in a row leave the edge in place: rows made there turn out longer or shorter than guessed.
+pub fn State.resize(mut s: State, viewport: layout.Size, content: layout.Size, now: f64) {
+    let was = s.end
+    let reflowed = length_of(viewport, s.horizontal) != length_of(s.viewport, s.horizontal)
+    s.viewport = viewport
+    s.content = content
+    // Hidden, it still knows the end it was at, and follows what grew meanwhile once it shows.
+    if !has_length(s) { return }
+    let end = s.limits().max
+    s.end = .Some(end)
+    if s.pin is .Some(p) { hold_edge(mut s, p, now) }
+    else if s.behavior.follow_end is .Some(within) && was is .Some(old) {
+        if end > old && old - s.goal() <= within && !by_user(s, old) { follow(mut s, end, reflowed, now) }
+    }
+}
+
+priv fn hold_edge(mut s: State, p: Pin, now: f64) {
+    let limits = s.limits()
+    let to = match p.edge { .Start => limits.min, .End => limits.max }
+    let easing = s.phase is .Animate { .. }
+    if (to - s.goal()).abs() >= ANCHOR_EPSILON {
+        s.pin = .Some(Pin { edge: p.edge, calm: false })
+        if easing { animate_along(mut s, to, ANIMATION, true, now) } else { shift_along(mut s, to - s.offset(), now) }
+    } else if !easing { s.pin = if p.calm { .None } else { .Some(Pin { edge: p.edge, calm: true }) } }
+}
+
+priv fn shift_along(mut s: State, by: f64, now: f64) { s.shift(put(layout.Point {}, s.horizontal, by), now) }
+
+/// Whether the user moves the view, or let go of it and it has not come to rest. The end is not
+/// followed then, but it counts: what grew meanwhile may put the view out of its reach.
+priv fn by_user(s: State, end: f64) -> bool {
+    match s.phase {
+        .Drag { .. } => true
+        .Thumb(_) => true
+        .Glide { .. } => true
+        .Wheel { gesture, .. } => gesture
+        // The way back from past an edge is the user's too.
+        .Animate { momentum, .. } => momentum || s.offset() < s.limits().min - 0.5 || s.offset() > end + 0.5
+        _ => false
+    }
+}
+
+priv fn follow(mut s: State, end: f64, reflowed: bool, now: f64) {
+    let easing = s.phase is .Animate { .. }
+    let step = end - s.offset()
+    // The view's own new size makes no content: rows that wrap otherwise are followed at once.
+    let large = s.behavior.follow_smoothly && !reflowed && step >= length_of(s.viewport, s.horizontal) * FOLLOW_EASED
+    if easing || large { animate_along(mut s, end, ANIMATION, true, now) } else { shift_along(mut s, end - s.goal(), now) }
+}
+
+/// Something in the content of a scroll view, for finding what to keep in place. Lists of these are
+/// in pre-order, `parent` is an index, and the first is the content itself. `start` counts from the
+/// parent, along the axis the view scrolls.
+@derive(Copy) pub struct Shown {
+    /// The same before and after a layout.
+    pub id: u64
+    pub parent: u64 = 0
+    pub start: f64 = 0.0
+    pub length: f64 = 0.0
+    /// Hidden or placed out of the flow: where it is says nothing about the content around it.
+    pub skip: bool = false
+    /// Scrolls by itself, and what is inside keeps its own place.
+    pub scrolls: bool = false
+}
+
+/// What a view keeps in place, and where in the content it was.
+@derive(Copy, Eq) pub struct Anchor { pub id: u64, pub at: f64 }
+
+/// What the view shows first, to call before a layout: down through what the start of the viewport
+/// cuts, to the first thing wholly shown or the innermost one cut. `.None` at the start of the
+/// content, which stays there.
+pub fn State.anchor(s: State, views: [Shown]) -> Option<Anchor> {
+    if s.offset() <= 0.0 || s.behavior.zooms() { return .None }
+    let top = along(s.origin(), s.horizontal)
+    let bottom = top + length_of(s.viewport, s.horizontal)
+    let found: Option<Anchor> = .None
+    let parent = 0
+    let base = 0.0
+    for i in 1..views.len() {
+        let v = views[i]
+        let at = base + v.start
+        // Compared so that a place that is no number yet does not count as in sight.
+        let in_sight = v.length > 0.0 && at + v.length > top && at < bottom
+        if v.parent != parent || v.skip || !in_sight { continue }
+        found = .Some(Anchor { id: v.id, at })
+        if at >= top || v.scrolls { break }
+        parent = i
+        base = at
+    }
+    found
+}
+
+/// Moves the view by as much as its anchor moved, to call after `resize`. Answers how far.
+pub fn State.keep(mut s: State, anchor: Option<Anchor>, views: [Shown], now: f64) -> f64 {
+    let .Some(a) = anchor else { return 0.0 }
+    // An edge or an end the view stays at goes first, and a hidden view has nothing in sight to keep.
+    if s.pin.is_some() || !has_length(s) { return 0.0 }
+    let .Some(at) = place_of(views, a.id) else { return 0.0 }
+    let moved = (at - a.at).abs() >= ANCHOR_EPSILON
+    if !moved { return 0.0 }
+    let from = s.offset()
+    let by = held(from + at - a.at, 0.0, s.limits().max) - from
+    if by != 0.0 { shift_along(mut s, by, now) }
+    by
+}
+
+/// Where something is in the content, if it still is.
+priv fn place_of(views: [Shown], id: u64) -> Option<f64> {
+    for k in 1..views.len() {
+        if views[k].id != id { continue }
+        let at = 0.0
+        let i = k
+        while i != 0 {
+            at += views[i].start
+            // A parent comes first in pre-order. Anything else would lead around in circles.
+            if views[i].parent >= i { return .None }
+            i = views[i].parent
+        }
+        return .Some(at)
+    }
+    .None
+}

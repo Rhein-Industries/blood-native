@@ -1,0 +1,77 @@
+// Ported from nsh crates/nsh-package/tests/trust.rs and crates/nsh-updater/src/lib.rs
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// The key pair the tests sign with, and one no app trusts.
+priv fn test_key() -> SecretKey { SecretKey { seed: [1; 32] } }
+priv fn other_key() -> SecretKey { SecretKey { seed: [2; 32] } }
+
+test "keys round trip through base64" {
+    let key = provide { std.sys.Random.Live } { SecretKey.generate()? }
+    let again = SecretKey.from_base64(key.to_base64())?
+    assert again.public() == key.public()
+    let public = PublicKey.from_base64("  ${key.public().to_base64()}\n")?
+    assert public == key.public() && public.id() == key.public().id()
+    assert public.id().len() == 16
+    for bad in ["not base64!", "", "AQEB", "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB"] {
+        assert (try PublicKey.from_base64(bad)) is .Err(_)
+        assert (try SecretKey.from_base64(bad)) is .Err(_)
+    }
+}
+
+test "keys, ids and signatures are the ones other tools make" {
+    assert test_key().to_base64() == "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+    assert test_key().public().to_base64() == "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="
+    assert other_key().public().to_base64() == "gTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5Q="
+    assert test_key().public().id() == "34750f98bd59fcfc"
+    // Made with another Ed25519 implementation over nsh's framing.
+    let manifest = r#"{"id":"com.example.demo","version":"1.2.3"}"#
+    let signature = "DAkPQLVfFmVN5d3v46mw2lx14bhbQbtm14b9LvfjEN4mBEgaQs1z+Y6FbjlJzlhcbVRS8I6SDdWuHAuWUNL2Dg=="
+    assert sign(test_key(), manifest) == signature
+    verify(test_key().public(), manifest, "$signature\n")?
+    assert sign_in(test_key(), "nsh-certificate-v1", "body") == "8VvzEUirBPgFOnCHy+ncsQUvfiEwPUuJTWNqFIc/YgHWa99sekOCDgUFb2658JYbzeNuOzsUbfMiNxj25pqOAQ=="
+}
+
+test "a signature covers every byte, its key and its context" {
+    let manifest: Vec<u8> = b"{\"version\":\"1.2.3\"}"
+    let signature = sign(test_key(), manifest)
+    let key = test_key().public()
+    assert (try verify(key, manifest, signature)) is .Ok(_)
+    assert (try verify(other_key().public(), manifest, signature)) is .Err(_)
+    for i in 0..manifest.len() {
+        let changed = manifest.clone()
+        changed[i] = changed[i] ^ 1
+        assert (try verify(key, changed, signature)) is .Err(_)
+    }
+    // Cut short, or with something after it.
+    assert (try verify(key, manifest.view_of()[..manifest.len() - 1], signature)) is .Err(_)
+    let longer = manifest.clone()
+    longer.push(' ')
+    assert (try verify(key, longer, signature)) is .Err(_)
+    // Signed as another kind of thing.
+    assert (try verify(key, manifest, sign_in(test_key(), "nsh-certificate-v1", manifest))) is .Err(_)
+    assert !verify_in(key, "nsh-revocations-v1", manifest, sign_in(test_key(), "nsh-certificate-v1", manifest))
+}
+
+test "a damaged signature is refused" {
+    let manifest = "{}"
+    let key = test_key().public()
+    let raw = std.enc.base64_decode_vec(sign(test_key(), manifest), .Standard)?
+    for i in 0..raw.len() {
+        let changed = raw.clone()
+        changed[i] = changed[i] ^ 0x80
+        assert (try verify(key, manifest, std.enc.base64_str(changed, .Standard))) is .Err(_)
+    }
+    let whole = sign(test_key(), manifest)
+    let zeros: [u8; 64] = [0; 64]
+    let bad: Vec<str> = ["", "\n", "nonsense", whole[..40].clone(), "${whole}AAAA", std.enc.base64_str(zeros, .Standard)]
+    for text in bad { assert (try verify(key, manifest, text)) is .Err(_) }
+    // 32 bytes that are no key, among them the point at infinity, which a careless check takes.
+    let weak: [u8; 32] = [0; 32]
+    weak[0] = 1
+    for bytes in [zeros[..32], weak[..]] {
+        let none = PublicKey.from_base64(std.enc.base64_str(bytes, .Standard))?
+        assert (try verify(none, manifest, whole)) is .Err(_)
+        assert (try verify(none, manifest, std.enc.base64_str(zeros, .Standard))) is .Err(_)
+    }
+}

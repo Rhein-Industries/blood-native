@@ -1,0 +1,166 @@
+// Ported from nsh crates/nsh-updater/src/lib.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// The manifest's name, next to a release's archives.
+pub const MANIFEST: str = "latest.json"
+/// The name of the manifest's detached signature.
+pub const SIGNATURE: str = "latest.json.sig"
+
+/// What `Config.source` may say.
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "camelCase")
+pub enum Source {
+    /// The app's code names the manifest's URL at each check: [[Config.feed_at]].
+    Runtime
+}
+
+/// Where an app finds its updates and what it is now. It ships inside the app as JSON, so that
+/// what may update the app is fixed when it's packaged:
+///
+///     { "id": "com.example.demo", "version": "1.2.0",
+///       "url": "https://dl.example.com/demo/latest.json", "publicKey": "iojj..." }
+///
+/// The whole way of an update, with `config` the file's bytes and `Transport` provided by the app:
+///
+///     let app = Installation.current(config)
+///     let feed = Config.parse(config)?.feed()?
+///     if feed.look(platform()?, .Everyone)? is .Some(update) && app is .Some(installed) {
+///         let got = update.download(dir, app, Options {}, { _now => true })?
+///         let program = installed.install(got.archive)?
+///         // Quit, and start `program`.
+///     }
+///
+/// These are nsh's fields, and unknown ones are ignored, as nsh does. nsh's `packages`,
+/// `extensions` and `build` are for app code that is replaced without a new app, which a compiled
+/// Blood app doesn't have.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Config {
+    /// The app's id. A manifest may carry another one (an app that moved): its signature is what
+    /// ties an update to the app.
+    pub id: str
+    /// The running version, as semver.
+    pub version: str
+    /// The app's name, for the prompt.
+    @std.Json(omit_empty: true)
+    pub name: Option<str>
+    /// `owner/repo`: updates come from its GitHub Releases.
+    @std.Json(omit_empty: true)
+    pub github: Option<str>
+    /// The manifest's URL on a host of the app's own.
+    @std.Json(omit_empty: true)
+    pub url: Option<str>
+    @std.Json(omit_empty: true)
+    pub source: Option<Source>
+    /// Lets feeds named at run time use plain HTTP, on their own origin only.
+    pub allow_http: bool = false
+    /// Other manifests the app may check, by name (`"beta"`). The app's code picks one by its
+    /// name, never by its URL.
+    @std.Json(omit_empty: true)
+    pub channels: std.Map<str, str>
+    /// The Ed25519 key manifests are signed with, base64. Needed for everything except `github`,
+    /// and with it unsigned manifests are refused there too.
+    @std.Json(omit_empty: true)
+    pub public_key: Option<str>
+}
+
+/// Reads and checks a packaged configuration.
+pub fn Config.parse(bytes: [u8]) -> Config fails { Error } {
+    let config = std.json.decode_bytes<Config>(bytes) catch { bad => fail Error.Config { why: bad.format() } }
+    config.validate()?
+    config
+}
+
+/// Fails unless there is exactly one good source (none is fine for `source: "runtime"`), every
+/// channel has a name and an HTTPS URL, the key is there where it's needed, and the version is
+/// semver.
+pub fn Config.validate(c: Config) fails { Error } {
+    let version = std.text.fmt_quoted(c.version)
+    let _ = semver.Version.parse(c.version) catch { bad => fail Error.Config { why: "version $version: $bad" } }
+    let runtime = c.source is .Some(_)
+    if c.public_key is .Some(key) { let _ = PublicKey.from_base64(key)? }
+    if runtime && c.public_key is .None {
+        fail Error.Config { why: "source: a feed named at run time needs publicKey, as url does" }
+    }
+    if c.allow_http && !runtime {
+        fail Error.Config { why: "allowHttp: only feeds the app names at run time (\"source\": \"runtime\") may be plain HTTP" }
+    }
+    let both = c.github is .Some(_) && c.url is .Some(_)
+    let neither = c.github is .None && c.url is .None
+    if both || (neither && !runtime) { fail Error.Config { why: "set one of github and url" } }
+    if c.github is .Some(repo) {
+        let parts = std.text.split(repo, "/")
+        if parts.len() != 2 || !is_name(parts[0]) || !is_name(parts[1]) {
+            fail Error.Config { why: "github: expected \"owner/repo\", got ${std.text.fmt_quoted(repo)}" }
+        }
+    }
+    if c.url is .Some(url) {
+        if check_url(url) is .Err(why) { fail Error.Config { why: "url: $why" } }
+        if c.public_key is .None {
+            fail Error.Config { why: "url: a custom host needs publicKey, or whoever controls the host controls what the app runs" }
+        }
+    }
+    let names = c.channels.keys()
+    for name in names {
+        if !is_name(name) {
+            fail Error.Config { why: "channels: ${std.text.fmt_quoted(name)} is not a name (letters, digits, \"-\", \"_\", \".\")" }
+        }
+        let .Some(url) = c.channels.get_view(name) else { continue }
+        if check_url(url) is .Err(why) { fail Error.Config { why: "channels.$name: $why" } }
+    }
+    if names.len() > 0 && c.public_key is .None {
+        fail Error.Config { why: "channels: they need publicKey, as url does" }
+    }
+}
+
+/// The app's own feed: its GitHub Releases or its `url`.
+pub fn Config.feed(c: Config) -> Feed fails { Error } {
+    c.validate()?
+    if c.github is .Some(repo) {
+        return c.feed_of("https://github.com/$repo/releases/latest/download/$MANIFEST", false)?
+    }
+    let .Some(url) = c.url else {
+        fail Error.Config { why: "no update source: name a feed with Config.feed_at, or set github or url" }
+    }
+    c.feed_of(url, false)?
+}
+
+/// The feed of channel `name`, one of [[Config.channels]]. A name the package doesn't declare
+/// fails, so the app's code chooses among its sources and can't add one.
+pub fn Config.channel(c: Config, name: str) -> Feed fails { Error } {
+    c.validate()?
+    let .Some(url) = c.channels.get_cloned(name) else {
+        fail Error.Config { why: "channel ${std.text.fmt_quoted(name)}: the package declares no such channel" }
+    }
+    c.feed_of(url, false)?
+}
+
+/// The feed at `url`, for an app whose configuration says `"source": "runtime"`. The packaged key
+/// still checks its manifest. Plain HTTP needs `allowHttp`, except on this machine.
+pub fn Config.feed_at(c: Config, url: str) -> Feed fails { Error } {
+    c.validate()?
+    if c.source is .None {
+        fail Error.Config { why: "url: set \"source\" to \"runtime\" to choose the update source at run time" }
+    }
+    let plain = http_origin(url) is .Some(_)
+    if !(plain && c.allow_http) && check_url(url) is .Err(why) {
+        let hint: str = if plain { ": set allowHttp to true to allow plain HTTP" } else { "" }
+        fail Error.Config { why: "url: $why$hint" }
+    }
+    c.feed_of(url, c.allow_http)?
+}
+
+priv fn Config.feed_of(c: Config, url: str, allow_http: bool) -> Feed fails { Error } {
+    let key: Option<PublicKey> = .None
+    if c.public_key is .Some(text) { key = .Some(PublicKey.from_base64(text)?) }
+    Feed { url: url.clone(), running: c.version.clone(), key, allow_http }
+}
+
+/// Letters, digits, `-`, `_` and `.`, and not empty.
+priv fn is_name(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.') { return false }
+    }
+    !text.is_empty()
+}

@@ -1,0 +1,130 @@
+/// Where the platform's scroll view is, against where the list wants it. The platform reports each
+/// step of a scroll, and a report may be older than what it was told last. Following such a one would
+/// take the scroll back, so it is passed over.
+namespace rows
+
+/// Offsets this close are the same: a platform rounds them.
+priv const NEAR: f64 = 2.0
+/// How long a report that does not fit is passed over, in milliseconds.
+priv const DOUBT: u64 = 150
+
+priv struct Spot {
+    /// The offset the platform reported last, of those that count.
+    at: Option<f64> = .None
+    /// Where it was told to be, until it says that it is.
+    told: Option<f64> = .None
+    told_at: u64 = 0
+    /// A report that came instead.
+    doubt: Option<f64> = .None
+    /// Where a smooth scroll is going, on the list's scale.
+    glide: Option<f64> = .None
+    /// The list's own scale runs the other way.
+    flips: bool = false
+    /// How far the list could be scrolled at the last layout.
+    end: f64 = 0.0
+}
+
+/// What to ask of the platform's scroll view.
+@derive(Copy, Eq, Show) pub struct Go { pub to: f64, pub smooth: bool }
+
+/// The platform's scale for a list that runs from right to left counts from the left.
+priv fn Rows.turned(r: Rows, offset: f64) -> f64 { if r.spot.flips { r.list.content_len() - r.list.viewport - offset } else { offset } }
+
+/// The platform's scroll view is at `at`. Say so at each update. Returns when to say it again though
+/// nothing happened: a report that did not fit counts if no better one comes.
+pub fn Rows.heard(mut r: Rows, at: f64, now: u64) -> Option<u64> {
+    if r.spot.at == .Some(at) { return .None }
+    let off = match r.spot.told { .Some(to) => (at - to).abs() > NEAR, .None => false }
+    if off && now < r.spot.told_at + DOUBT && (r.spot.doubt.is_none() || r.spot.doubt == .Some(at)) {
+        r.spot.doubt = .Some(at)
+        return .Some(r.spot.told_at + DOUBT)
+    }
+    r.spot.at = .Some(at)
+    r.spot.told = .None
+    r.spot.doubt = .None
+    let own = r.turned(at)
+    if r.spot.glide is .Some(g) && (own - g).abs() <= NEAR { r.spot.glide = .None }
+    r.list.reported(own, std.u64.MAX, now)
+    .None
+}
+
+/// Lays the list out and draws the rows it asks for at once, until it asks for nothing more. `scrolls`
+/// gets what the platform has to do, and what the list has to say goes to `news`.
+pub fn Rows.lay(mut r: Rows, given: lists.Layout, mirrored: bool, mut scrolls: Vec<Go>, mut news: News) -> lists.Update {
+    let before = (r.list.content_len(), r.list.viewport)
+    let last = lists.Update {}
+    // Cells that show another row now than the one that was measured in them.
+    let rebound: Set<u64> = Set.new()
+    for _ in 0..ROUNDS {
+        last = r.list.update(lists.Layout {
+            size: given.size, inset: given.inset, cells: [c for c in given.cells if !rebound.contains(c.slot)], header: given.header, footer: given.footer,
+            empty: given.empty, now: given.now,
+        })
+        for b in last.binds {
+            r.list.drawn(b.slot, b.index)
+            let _ = rebound.insert(b.slot)
+        }
+        for s in last.scrolls {
+            match s {
+                .By(d) => {
+                    r.tell(r.list.offset, given.now, mut scrolls)
+                    // The platform stops a smooth scroll for that, so it starts again from there.
+                    if r.spot.glide is .Some(g) {
+                        r.spot.glide = .Some(g + d)
+                        r.spot.told = .None
+                        scrolls.push(Go { to: r.turned(g + d), smooth: true })
+                    }
+                }
+                .To { offset, animated } => {
+                    let to = r.list.clamped(offset)
+                    if animated {
+                        r.spot.glide = .Some(to)
+                        r.spot.told = .None
+                        scrolls.push(Go { to: r.turned(to), smooth: true })
+                    } else {
+                        r.spot.glide = .None
+                        r.tell(to, given.now, mut scrolls)
+                    }
+                }
+            }
+        }
+        if last.near_end { news.near_end = true }
+        if last.near_start { news.near_start = true }
+        if last.viewable is .Some(c) { news.viewable = .Some(c.now) }
+        news.to_load.append_copy(last.to_load)
+        // Rows went, or turned out smaller, and nothing is where the list is now. A platform cuts its scroll
+        // then, but it says so late or not at all.
+        let end = r.list.offset_limits().end
+        let past = end < r.spot.end && r.list.offset > end + NEAR && !r.list.options.in_page
+        r.spot.end = end
+        if past { r.list.scroll_to(end, false) }
+        if !last.again && !past { break }
+    }
+    // The other end moved, from which the platform counts.
+    let turned = r.spot.flips != mirrored
+    r.spot.flips = mirrored
+    if turned || (mirrored && before != (r.list.content_len(), r.list.viewport)) { r.tell(r.list.offset, given.now, mut scrolls) }
+    move last
+}
+
+priv const ROUNDS: u64 = 8
+
+/// What a list has to tell the app, from the updates of one drawing.
+pub struct News {
+    pub near_end: bool = false
+    pub near_start: bool = false
+    /// The rows in view, when they changed.
+    pub viewable: Option<Option<lists.Span>> = .None
+    pub to_load: Vec<lists.Span> = []
+}
+
+priv fn Rows.tell(mut r: Rows, offset: f64, now: u64, mut scrolls: Vec<Go>) {
+    let to = r.turned(r.list.clamped(offset))
+    // It would not move, and so say nothing.
+    let there = match r.spot.at { .Some(at) => (at - to).abs() < 0.01, .None => false }
+    if there && r.spot.told.is_none() { return }
+    r.spot.told = .Some(to)
+    r.spot.told_at = now
+    r.spot.doubt = .None
+    scrolls.push(Go { to, smooth: false })
+}

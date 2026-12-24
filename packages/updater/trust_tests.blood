@@ -1,0 +1,228 @@
+// Ported from nsh crates/nsh-package/tests/trust.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+priv const FOREVER: u64 = 18_446_744_073_709_551_615
+
+priv fn key_number(n: u8) -> SecretKey { SecretKey { seed: [n; 32] } }
+
+/// A root, a release key and the root's certificate of it.
+priv struct Keys { root: SecretKey, release: SecretKey, certificate: Certificate }
+
+priv fn keys_for(first: u8, apps: Vec<str>) -> Keys {
+    let root = key_number(first)
+    let release = key_number(first + 1)
+    let certificate = certify(root, release.public(), apps, 0, FOREVER)
+    Keys { root, release, certificate }
+}
+
+priv fn hash_of(app: str, build: u64) -> str { sha256("$app $build") }
+
+/// Build `build` of `app`, whose archive has [[hash_of]].
+priv fn sealed(k: Keys, app: str, build: u64) -> Seal fails { TrustError } {
+    seal(k.release, k.certificate, Release { app: app.clone(), version: "1.0.$build", build, sha256: hash_of(app, build), signed_at: 1000 })?
+}
+
+priv fn checked(store: TrustStore, k: Keys, app: str, build: u64) -> Verified fails { TrustError } {
+    store.verify(sealed(k, app, build)?, app, hash_of(app, build))?
+}
+
+/// The name of the failure, or "ok".
+priv fn outcome(store: TrustStore, seal: Seal, app: str, hash: str) -> str {
+    let _ = store.verify(seal, app, hash) catch { why => return "$why" }
+    "ok"
+}
+
+test "a release verifies against its root" {
+    let k = keys_for(10, ["com.example.*"])
+    let store = TrustStore.new([k.root.public()])
+    let verified = checked(store, k, "com.example.demo", 3)?
+    assert verified.key == k.release.public().id()
+    assert verified.release == Release { app: "com.example.demo", version: "1.0.3", build: 3, sha256: hash_of("com.example.demo", 3), signed_at: 1000 }
+    // As files, whatever the case of the hash asked for.
+    let read = Seal.from_json(sealed(k, "com.example.demo", 3)?.to_json())?
+    assert outcome(store, read, "com.example.demo", std.text.ascii_upper_str(hash_of("com.example.demo", 3))) == "ok"
+    assert Certificate.from_json(k.certificate.to_json())? == k.certificate
+    // A good seal says nothing about another archive or app.
+    assert outcome(store, read, "com.example.demo", hash_of("com.example.demo", 4)).starts_with("the seal is for something else")
+    assert outcome(store, read, "com.example.other", hash_of("com.example.demo", 3)).starts_with("the seal is for something else")
+}
+
+test "every byte of a seal is covered" {
+    let k = keys_for(10, ["*"])
+    let store = TrustStore.new([k.root.public()])
+    let json = std.json.encode(sealed(k, "a.b", 1)?)
+    assert outcome(store, Seal.from_json(json)?, "a.b", hash_of("a.b", 1)) == "ok"
+    let refused: u64 = 0
+    for i in 0..json.len() {
+        let bytes: Vec<u8> = bytes_of(json)
+        bytes[i] = if bytes[i] == 'A' { 'B' } else { 'A' }
+        let read: Option<Seal> = try Seal.from_json(std.text.from_utf8_lossy(bytes))
+        if read is .Some(changed) && outcome(store, changed, "a.b", hash_of("a.b", 1)) == "ok" { continue }
+        refused += 1
+    }
+    // The last digit before the padding of base64 has bits that say nothing, if they're ignored.
+    assert refused == json.len()
+}
+
+test "only trusted roots and certified apps" {
+    let k = keys_for(10, ["com.example.*"])
+    let good = sealed(k, "com.example.demo", 1)?
+    let hash = hash_of("com.example.demo", 1)
+    assert outcome(TrustStore.new([key_number(99).public()]), good, "com.example.demo", hash) == "signed by key ${k.root.public().id()}, which is not trusted"
+    assert outcome(TrustStore.new([]), good, "com.example.demo", hash).ends_with("not trusted")
+    // Signing refuses what apps would.
+    for app in ["com.evil.app", "com.examplex.app", "com.example", "com.example."] {
+        assert (try sealed(k, app, 1)) is .Err(e) && e is .Certificate { .. }
+    }
+    let thief = Keys { root: key_number(10), release: key_number(50), certificate: k.certificate.clone() }
+    assert (try sealed(thief, "com.example.demo", 1)) is .Err(e) && e is .Certificate { .. }
+    // And apps refuse what a changed signer would sign.
+    let store = TrustStore.new([k.root.public()])
+    let body = std.json.encode(Release { app: "com.evil.app", version: "1", build: 1, sha256: hash.clone(), signed_at: 1000 })
+    let evil = Seal { certificate: k.certificate.clone(), release: sign_body(k.release, RELEASE_CONTEXT, body) }
+    assert outcome(store, evil, "com.evil.app", hash).contains("com.evil.app")
+    let stolen = Seal { certificate: k.certificate.clone(), release: sign_body(thief.release, RELEASE_CONTEXT, body) }
+    assert outcome(store, stolen, "com.evil.app", hash).ends_with("not trusted")
+    // Naming the certified key doesn't help either.
+    stolen.release.signer = k.release.public().id()
+    assert outcome(store, stolen, "com.evil.app", hash) == "the signature does not match"
+    // A certificate signed as another kind of thing, by the root itself.
+    let confused = Seal { certificate: Certificate { signed: sign_body(k.root, REVOCATIONS_CONTEXT, "{}") }, release: good.release.clone() }
+    assert outcome(store, confused, "com.example.demo", hash) == "the signature does not match"
+}
+
+test "app patterns" {
+    assert app_matches("*", "any") && app_matches("a.b", "a.b") && app_matches("a.*", "a.b") && app_matches("a.*", "a.b.c")
+    assert !app_matches("a.b", "a.b.c") && !app_matches("a.*", "a") && !app_matches("a.*", "a.") && !app_matches("a.*", "ab.c") && !app_matches("", "a")
+}
+
+test "certificates have a time" {
+    let root = key_number(10)
+    let release = key_number(11)
+    let certificate = certify(root, release.public(), ["*"], 100, 200)
+    let store = TrustStore.new([root.public()])
+    for (at, good) in [(99u64, false), (100, true), (200, true), (201, false)] {
+        let made = Release { app: "a.b", version: "1.0.0", build: 1, sha256: hash_of("a.b", 1), signed_at: at }
+        assert (try seal(release, certificate, made)) is .Ok(_) == good
+        let forced = Seal { certificate: certificate.clone(), release: sign_body(release, RELEASE_CONTEXT, std.json.encode(made)) }
+        assert outcome(store, forced, "a.b", hash_of("a.b", 1)) == "ok" == good
+    }
+}
+
+test "release keys and roots change without a new app" {
+    let old = keys_for(10, ["*"])
+    let next = key_number(20)
+    let new = Keys { root: key_number(10), release: key_number(20), certificate: certify(old.root, next.public(), ["*"], 0, FOREVER) }
+    let store = TrustStore.new([old.root.public()])
+    assert (try checked(store, old, "a.b", 1)) is .Ok(_) && (try checked(store, new, "a.b", 2)) is .Ok(_)
+    // Two roots for the time of the change.
+    let other = keys_for(30, ["*"])
+    let both = TrustStore.new([old.root.public(), other.root.public()])
+    assert (try checked(both, other, "a.b", 1)) is .Ok(_) && (try checked(both, old, "a.b", 1)) is .Ok(_)
+}
+
+test "revocations are signed, newer and enforced" {
+    provide { std.sys.MemFs() } {
+        let k = keys_for(10, ["*"])
+        let store = TrustStore.new([k.root.public()])
+        let hash = hash_of("a.b", 1)
+        let first = sealed(k, "a.b", 1)?
+        // Not from a stranger, and not from a release key.
+        for key in [key_number(99), key_number(11)] { assert (try store.update_revocations(revoke(key, 9, 0, [], [hash.clone()]))) is .Err(e) && e is .UntrustedKey { .. } }
+        assert outcome(store, first, "a.b", hash) == "ok"
+        assert store.update_revocations(revoke(k.root, 1, 0, [], [std.text.ascii_upper_str(hash).clone()]))? == 1
+        assert outcome(store, first, "a.b", hash).starts_with("revoked: the archive")
+        // An older list, or the same again, can't take it back.
+        for sequence in [0u64, 1] {
+            assert (try store.update_revocations(revoke(k.root, sequence, 0, [], []))) is .Err(e) && e == TrustError.StaleRevocations { got: sequence, have: 1 }
+        }
+        assert outcome(store, first, "a.b", hash).starts_with("revoked: the archive")
+        // Nor can a changed one.
+        let forged = revoke(k.root, 2, 0, [], [])
+        forged.signed.body = std.enc.base64_str("{\"format\":1,\"sequence\":3,\"issuedAt\":0,\"keys\":[],\"packages\":[]}", .Standard)
+        assert (try store.update_revocations(forged)) is .Err(e) && e is .BadSignature
+        // A release key: everything it signed.
+        let list = Revocations.from_json(revoke(k.root, 2, 0, [k.release.public().id()], []).to_json())?
+        assert list.contents()? == (2, [k.release.public().id()], [])
+        let _ = store.update_revocations(list)?
+        assert outcome(store, sealed(k, "a.b", 2)?, "a.b", hash_of("a.b", 2)).starts_with("revoked: release key")
+    }
+}
+
+test "older builds are refused once a newer one was accepted" {
+    provide { std.sys.MemFs() } {
+        let k = keys_for(10, ["*"])
+        let store = TrustStore.new([k.root.public()])
+        store.accept(checked(store, k, "a.b", 1)?)?
+        // Build 2 is verified and may run; until it's accepted the app can go back.
+        let second = checked(store, k, "a.b", 2)?
+        assert store.accepted_build("a.b") == .Some(1) && (try checked(store, k, "a.b", 1)) is .Ok(_)
+        assert (try checked(store, k, "a.b", 0)) is .Err(e) && e == TrustError.Rollback { app: "a.b", build: 0, accepted: 1 }
+        store.accept(second)?
+        assert (try checked(store, k, "a.b", 1)) is .Err(e) && e == TrustError.Rollback { app: "a.b", build: 1, accepted: 2 }
+        // The same build again is fine, and other apps are separate.
+        assert (try checked(store, k, "a.b", 2)) is .Ok(_) && (try checked(store, k, "c.d", 1)) is .Ok(_)
+        // Accepting it again, or an older one, changes nothing.
+        store.accept(second)?
+        store.accept(checked(TrustStore.new([k.root.public()]), k, "a.b", 1)?)?
+        assert store.accepted_build("a.b") == .Some(2) && store.accepted_build("c.d") is .None
+    }
+}
+
+test "a release revoked after it was verified is not accepted" {
+    provide { std.sys.MemFs() } {
+        let k = keys_for(10, ["*"])
+        let store = TrustStore.new([k.root.public()])
+        store.accept(checked(store, k, "a.b", 1)?)?
+        let second = checked(store, k, "a.b", 2)?
+        let _ = store.update_revocations(revoke(k.root, 1, 0, [], [second.release.sha256.clone()]))?
+        assert (try store.accept(second)) is .Err(e) && e is .Revoked { .. }
+        assert store.accepted_build("a.b") == .Some(1) && (try checked(store, k, "a.b", 1)) is .Ok(_)
+        let third = checked(store, k, "a.b", 3)?
+        let _ = store.update_revocations(revoke(k.root, 2, 0, [third.key.clone()], []))?
+        assert (try store.accept(third)) is .Err(e) && e is .Revoked { .. }
+        assert store.accepted_build("a.b") == .Some(1)
+    }
+}
+
+test "the store remembers, and doesn't start without its file's meaning" {
+    provide { std.sys.MemFs() } {
+        let k = keys_for(10, ["*"])
+        let first = TrustStore.open("/data/trust", [k.root.public()])?
+        first.accept(checked(first, k, "a.b", 5)?)?
+        let _ = first.update_revocations(revoke(k.root, 7, 0, [], [hash_of("c.d", 1)]))?
+        let store = TrustStore.open("/data/trust", [k.root.public()])?
+        assert (try checked(store, k, "a.b", 1)) is .Err(e) && e is .Rollback { .. }
+        assert (try checked(store, k, "c.d", 1)) is .Err(e) && e is .Revoked { .. }
+        assert (try store.update_revocations(revoke(k.root, 3, 0, [], []))) is .Err(e) && e == TrustError.StaleRevocations { got: 3, have: 7 }
+
+        // The app's roots have changed: the kept list says nothing, so nothing passes.
+        let other = keys_for(30, ["*"])
+        let changed = TrustStore.open("/data/trust", [other.root.public()])?
+        assert (try checked(changed, other, "a.b", 6)) is .Err(e) && e is .State { .. }
+        let _ = changed.update_revocations(revoke(other.root, 1, 0, [], []))?
+        assert (try checked(changed, other, "a.b", 6)) is .Ok(_) && (try checked(changed, other, "a.b", 4)) is .Err(_)
+
+        for text in ["", "{", "[]", "{\"revocations\":{\"body\":1}}"] {
+            put("/data/trust/trust.json", bytes_of(text))?
+            assert (try TrustStore.open("/data/trust", [k.root.public()])) is .Err(e) && e is .State { .. }
+        }
+    }
+}
+
+test "what isn't a seal, a certificate or a list doesn't read as one" {
+    let k = keys_for(10, ["*"])
+    for text in ["", "{}", "[]", "null", "{\"body\":\"\",\"signer\":\"\",\"signature\":\"\",\"more\":1}"] {
+        assert (try Seal.from_json(text)) is .Err(e) && e is .Format { .. }
+        assert (try Certificate.from_json(text)) is .Err(c) && c is .Format { .. }
+        assert (try Revocations.from_json(text)) is .Err(r) && r is .Format { .. }
+    }
+    // Signed, but of a later format.
+    let store = TrustStore.new([k.root.public()])
+    let later = Certificate { signed: sign_body(k.root, CERTIFICATE_CONTEXT, std.text.replace(std.text.from_utf8_lossy(body_of(k.certificate.signed)?), "\"format\":1", "\"format\":2")) }
+    let made = sealed(k, "a.b", 1)?
+    assert outcome(store, Seal { certificate: later, release: made.release.clone() }, "a.b", hash_of("a.b", 1)) == "not readable: certificate format 2"
+    for bad in [Release { app: "", version: "1", build: 1, sha256: hash_of("a.b", 1), signed_at: 1 }, Release { app: "a.b", version: "1", build: 1, sha256: "../x", signed_at: 1 }] {
+        assert (try seal(k.release, k.certificate, bad)) is .Err(e) && e is .Format { .. }
+    }
+}

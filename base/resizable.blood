@@ -36,9 +36,10 @@ pub struct ResizableOptions {
 /// `panes.Panel` for its limits. The component keeps the user's sizes itself, and the app hears of
 /// them once a handle is let go.
 ///
-/// Each handle can be reached with Tab. The arrow keys move it by 10 points, Home and End as far as
-/// the panel before or after it goes, and Enter closes or opens the collapsible panel beside it, or
-/// resets it as a double press does if there is none. A panel closed at the edge of the group leaves
+/// Each handle can be reached with Tab. The arrow keys move it by 10 points, and of panels side by side
+/// Up and Down make the first of the two larger and smaller. Home and End move it as far as the panel
+/// before or after it goes, and Enter closes or opens the collapsible panel beside it, or resets it as
+/// a double press does if there is none. A panel closed at the edge of the group leaves
 /// its handle there, and a press or a drag opens it again.
 ///
 /// ```
@@ -131,26 +132,23 @@ priv fn told(move c: Option<panes.Change>, mut out: Vec<PanelsChange>) {
 /// `resizable` without the messages: what the event on its way changed.
 priv fn panels_of<Msg>(mut v: native.View<Msg>, key: str, panels: [panes.Panel], move o: ResizableOptions, body: (mut native.View<Msg>, str) -> ()) -> Vec<PanelsChange> {
     let ResizableOptions { axis, enabled, grip, label, handle_style, style: own } = move o
-    let env = v.env()
     let id = v.open(key, style.new().w_full().h_full().clip().with(own))
     let inner = v.id_of("panels")
     let out: Vec<PanelsChange> = []
-    // A new size of the window or the app may end a drag while nothing can be sent.
-    let late: Vec<panes.Change> = match v.model(inner) { .Some(.PanesLate(cs)) => move cs, _ => [] }
     let g = match v.model(id) { .Some(.Panes(g)) => move g, _ => panes.Group.new(axis) }
-    g.rtl = env.rtl
+    g.rtl = v.is_rtl()
     g.set_axis(axis)
     g.set_panels(panels.to_vec())
-    if g.disable(!enabled) is .Some(c) { late.push(c.clone()) }
+    told(g.disable(!enabled), mut out)
 
     let area = v.size_of(inner)
-    let look = style.new().flex(1.0)
+    let look = style.new().flex(1.0).min_w(0.0).min_h(0.0)
     look.box.dir = g.style().dir
     look.box.gap_row = g.style().gap_row
     look.box.gap_col = g.style().gap_col
     let _ = v.open("panels", move look)
-    if area is .Some(size) && g.place(size) is .Some(c) { late.push(c.clone()) }
-    if v.hears() { for c in move late { told(.Some(move c), mut out) } } else if !late.is_empty() { v.keep(inner, .Model(.PanesLate(move late))) }
+    // A new size of the window ends a drag, as locking the handles does.
+    if area is .Some(size) { told(g.place(size), mut out) }
     let focused = pull_handles(mut v, mut g, spots(g, panels), area ?? layout.Size {}, mut out)
     if area is .Some(size) { told(g.place(size), mut out) }
     // The focus stays on a handle when the one that had it goes with a panel.
@@ -161,10 +159,10 @@ priv fn panels_of<Msg>(mut v: native.View<Msg>, key: str, panels: [panes.Panel],
     let flexes = g.flexes()
     let frames = g.frames()
     let bars = g.handles()
+    let spare = spares(axis, flexes, frames)
     let at: u64 = 0
     for i in 0..panels.len() {
         let p = style.new().clip()
-        p.look.hidden = flexes[i].hidden
         p.box = flexes[i].style(std.mem.replace(mut p.box, layout.Style {}))
         // Exactly as large as the handles beside it take it to be.
         if area.is_some() && frames[i] is .Some(f) {
@@ -177,10 +175,10 @@ priv fn panels_of<Msg>(mut v: native.View<Msg>, key: str, panels: [panes.Panel],
         v.close()
         if at >= places.len() || places[at].after != i { continue }
         if area is .Some(size) && places[at].bar(g, bars, size) is .Some(bar) {
-            let value = if places[at].handle is .Some(h) && g.value(h) is .Some(x) { whole(x.now) } else { "0" }
             let state = if places[at].handle is .Some(h) { g.handle_state(h) } else { panes.HandleState.Idle }
             divider(mut v, places[at].key, DividerOptions {
-                bar: move bar, state, enabled, grip, label: label.clone(), value: move value, closed: places[at].handle.is_none(), at_edge: places[at].handle.is_none(), line: handle_style.clone(),
+                bar: move bar, state, enabled, grip, label: label.clone(), range: if places[at].handle.is_some() { range_at(axis, i, flexes, frames, spare) } else { .None },
+                at_edge: places[at].handle.is_none(), line: handle_style.clone(),
             })
         }
         at += 1
@@ -222,6 +220,10 @@ priv fn pull_handles<Msg>(mut v: native.View<Msg>, mut g: panes.Group, spots: Ve
                 "Enter" => if s.closed.is_some() { open = true } else if s.fold is .Some(p) {
                     if g.set_open(p, false) { out.push(.Closed(p.clone())) }
                 } else { let _ = g.reset(i) }
+                "ArrowUp" | "ArrowDown" if g.axis() == .Horizontal => {
+                    let by = step_of(typed) ?? 0.0
+                    told(g.step(i, if g.rtl { -by } else { by }), mut out)
+                }
                 _ => {
                     let k = g.key(i, typed)
                     used = k.handled
@@ -248,6 +250,30 @@ priv fn keep_focus<Msg>(mut v: native.View<Msg>, places: Vec<Spot>, was: str, ou
             if s.closed is .Some(x) && x == id && s.key != was { v.ask(.Focus(v.id_of(s.key))) }
         }
     }
+}
+
+/// What screen readers hear of the handle after panel `at` of the app's list: the size of that panel,
+/// or in a stack of the one below, which an arrow up makes larger. `spare` is what each panel can give up.
+priv fn range_at(axis: panes.Axis, at: u64, flexes: Vec<panes.Flex>, frames: Vec<Option<layout.Rect>>, spare: Vec<f64>) -> Option<native.ValueRange> {
+    let stacked = axis == .Vertical
+    let of = at
+    if stacked { of += 1 }
+    while of < frames.len() && frames[of].is_none() { of += 1 }
+    if of >= frames.len() { return .None }
+    let .Some(f) = frames[of] else { return .None }
+    let all = spare[spare.len() - 1]
+    .Some(range_of(panes.HandleValue { now: axis.length(f).round(), min: flexes[of].min, max: flexes[of].max }, if stacked { spare[at] } else { all - spare[at] }))
+}
+
+/// How much smaller the panels up to each one can get, all of them together.
+priv fn spares(axis: panes.Axis, flexes: Vec<panes.Flex>, frames: Vec<Option<layout.Rect>>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let sum = 0.0
+    for i in 0..frames.len() {
+        if frames[i] is .Some(f) { sum += (axis.length(f) - flexes[i].min).max(0.0) }
+        out.push(sum)
+    }
+    move out
 }
 
 /// How far handle `i` goes until the panel before it, or the one after it, is as small as it gets.

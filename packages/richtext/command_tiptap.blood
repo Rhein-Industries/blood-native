@@ -1,0 +1,475 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/commands/tiptap.rs and commands/helpers.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The commands that Tiptap adds: setting and toggling nodes and marks by name, attributes, inserting
+/// and deleting content, moving the selection.
+namespace richtext
+
+/// The attributes of the block that all of the selection is in.
+priv fn block_attrs(s: EditorState) -> Attrs {
+    let anchor = resolve_in(s.doc, s.selection.anchor())
+    if anchor.same_parent(resolve_in(s.doc, s.selection.head())) { anchor.parent().attrs.clone() } else { Attrs.new() }
+}
+
+/// Makes the selected blocks textblocks of a type, out of what is around them if they cannot be one
+/// there. Attributes that both types have are kept.
+priv fn run_set_node(s: EditorState, kind: NodeType, attrs: Attrs, mut out: Out) -> bool {
+    if !kind.is_textblock() { return false }
+    let all = merged_attrs(block_attrs(s), attrs)
+    if can_set_block_type(s, kind, all) { return run_set_block_type(s, kind, all, mut out) }
+    let tr = s.tr()
+    clear_nodes(mut tr, s)
+    let now = state_at(s, tr.doc(), tr.selection(s.schema))
+    if !can_set_block_type(now, kind, all) { return false }
+    if out.is_run {
+        for range in now.selection.ranges(now.doc) { if (try tr.transform.set_block_type(s.schema, range.from, range.to, kind, all)) is .Err(_) { return false } }
+        send(mut out, move tr)
+    }
+    true
+}
+
+priv fn run_toggle_node(s: EditorState, kind: NodeType, other: NodeType, attrs: Attrs, mut out: Out) -> bool {
+    if s.is_node_active(kind, attrs) { return run_set_node(s, other, Attrs.new(), mut out) }
+    run_set_node(s, kind, attrs, mut out)
+}
+
+priv fn run_toggle_wrap(s: EditorState, kind: NodeType, attrs: Attrs, mut out: Out) -> bool {
+    if s.is_node_active(kind, attrs) { return run_lift(s, mut out) }
+    run_wrap_in(s, kind, attrs, mut out)
+}
+
+/// Makes the selected textblocks default ones and takes the selected blocks out of what is around
+/// them.
+priv fn clear_nodes(mut tr: Transaction, s: EditorState) {
+    let schema: view Schema = s.schema
+    for part in s.selection.ranges(s.doc) {
+        let w = s.doc.walk(part.from, part.to)
+        while w.next() {
+            let n = w.node()
+            if n.is_text() { continue }
+            let from = resolve_in(tr.doc(), tr.transform.mapping.map(w.pos(), .After))
+            let to = resolve_in(tr.doc(), tr.transform.mapping.map(w.pos() + n.size(), .After))
+            let .Some(range) = from.block_range(to) else { continue }
+            let target = lift_target(tr.doc(), schema, range)
+            if n.is_textblock() && from.parent().content_match_until(schema, from.index(from.depth)).default_type(schema) is .Some(default) {
+                if (try tr.transform.set_node_markup(schema, range.start, Attrs.new(), .Some(default))) is .Err(_) { continue }
+            }
+            if target is .Some(depth) { if (try tr.transform.lift(schema, range, depth)) is .Err(_) { continue } }
+        }
+    }
+}
+
+priv fn run_clear_nodes(s: EditorState, mut out: Out) -> bool {
+    if out.is_run {
+        let tr = s.tr()
+        clear_nodes(mut tr, s)
+        put(mut out, move tr)
+    }
+    true
+}
+
+priv fn run_unset_all_marks(s: EditorState, mut out: Out) -> bool {
+    if s.selection.is_empty() || !out.is_run { return true }
+    let tr = s.tr()
+    for range in s.selection.ranges(s.doc) { if (try tr.transform.remove_mark(s.schema, range.from, range.to, .All)) is .Err(_) { return false } }
+    put(mut out, move tr)
+    true
+}
+
+priv fn run_extend_mark_range(s: EditorState, kind: MarkType, attrs: Option<Attrs>, mut out: Out) -> bool {
+    if !out.is_run { return true }
+    let tr = s.tr()
+    if mark_range(s.doc, s.selection.from(), kind, attrs) is .Some(r) && r.from <= s.selection.from() && r.to >= s.selection.to() {
+        select_in(mut tr, Selection.text(r.from, r.to))
+    }
+    put(mut out, move tr)
+    true
+}
+
+/// Whether text at the cursor or some of what is selected can get a mark: its parent allows it, and
+/// no mark that it has excludes it.
+priv fn can_set_mark(s: EditorState, kind: MarkType) -> bool {
+    if s.selection.cursor() is .Some(cursor) {
+        let p = resolve_in(s.doc, cursor)
+        let marks = s.stored_marks ?? p.marks()
+        return p.parent().kind.allows_mark_type(s.schema, kind) && takes_mark(s.schema, marks, kind)
+    }
+    for range in s.selection.ranges(s.doc) {
+        let w = s.doc.walk(range.from, range.to)
+        while w.next() {
+            if !w.node().is_inline() { continue }
+            let parent_allows = match w.parent() { .Some(p) => p.kind.allows_mark_type(s.schema, kind), .None => s.doc.kind.allows_mark_type(s.schema, kind) }
+            if parent_allows && takes_mark(s.schema, w.node().marks, kind) { return true }
+        }
+    }
+    false
+}
+
+priv fn takes_mark(schema: Schema, marks: Vec<Mark>, kind: MarkType) -> bool { kind.find_in(marks) is .Some(_) || !marks.any({ m => m.kind.excludes(schema, kind) }) }
+
+/// Whether a `textStyle` mark with these attributes would say nothing.
+priv fn is_empty_style(schema: Schema, kind: MarkType, attrs: Attrs) -> bool {
+    if kind.name(schema) != "textStyle" { return false }
+    for a in attrs.items() {
+        let is_blank = a.value.is_null() || (match a.value.as_str() { .Some(t) => t.trim() == "", .None => false })
+        if !is_blank { return false }
+    }
+    true
+}
+
+/// Puts a mark on the selection. Attributes that are not given stay as they are where it is there
+/// already.
+priv fn run_set_mark(s: EditorState, kind: MarkType, attrs: Attrs, mut out: Out) -> bool {
+    let schema: view Schema = s.schema
+    if !can_set_mark(s, kind) { return false }
+    let tr = s.tr()
+    if s.selection.is_empty() {
+        let all = merged_attrs(s.mark_attrs(kind), attrs)
+        if is_empty_style(schema, kind, all) { tr.remove_stored_mark(schema, .Type { kind }) } else {
+            let .Some(mark) = (try kind.create(schema, all)).ok() else { return false }
+            tr.add_stored_mark(schema, mark)
+        }
+        put(mut out, move tr)
+        return true
+    }
+    if !out.is_run { return true }
+    for range in s.selection.ranges(s.doc) {
+        let w = s.doc.walk(range.from, range.to)
+        while w.next() {
+            let n = w.node()
+            let from = std.num.max<u64>(w.pos(), range.from)
+            let to = std.num.min<u64>(w.pos() + n.size(), range.to)
+            let had = kind.find_in(n.marks)
+            let all = if had is .Some(m) { merged_attrs(m.attrs, attrs) } else { merged_attrs(Attrs.new(), attrs) }
+            if is_empty_style(schema, kind, all) {
+                if had is .Some(_) { if (try tr.transform.remove_mark(schema, from, to, .Type { kind })) is .Err(_) { return false } }
+            } else if (try kind.create(schema, all)) is .Ok(mark) {
+                if (try tr.transform.add_mark(schema, from, to, mark)) is .Err(_) { return false }
+            }
+        }
+    }
+    put(mut out, move tr)
+    true
+}
+
+/// Takes `textStyle` marks that say nothing off the selection.
+priv fn run_remove_empty_text_style(s: EditorState, mut out: Out) -> bool {
+    let .Some(kind) = s.schema.mark_type("textStyle") else { return false }
+    if !out.is_run { return true }
+    let tr = s.tr()
+    if s.selection.is_empty() {
+        if is_empty_style(s.schema, kind, s.mark_attrs(kind)) { tr.remove_stored_mark(s.schema, .Type { kind }) }
+    } else {
+        for range in s.selection.ranges(s.doc) {
+            let w = s.doc.walk(range.from, range.to)
+            while w.next() {
+                let .Some(m) = kind.find_in(w.node().marks) else { continue }
+                if !is_empty_style(s.schema, kind, m.attrs) { continue }
+                let from = std.num.max<u64>(w.pos(), range.from)
+                let to = std.num.min<u64>(w.pos() + w.node().size(), range.to)
+                if (try tr.transform.remove_mark(s.schema, from, to, .Type { kind })) is .Err(_) { return false }
+            }
+        }
+    }
+    put(mut out, move tr)
+    true
+}
+
+/// Takes a mark off the selection. With `extend` a cursor takes it off all that has it around it.
+priv fn run_unset_mark(s: EditorState, kind: MarkType, extend: bool, mut out: Out) -> bool {
+    if !out.is_run { return true }
+    let tr = s.tr()
+    let ranges = s.selection.ranges(s.doc)
+    if s.selection.is_empty() && extend {
+        let at = s.selection.from()
+        let attrs: Option<Attrs> = match kind.find_in(resolve_in(s.doc, at).marks()) { .Some(m) => .Some(m.attrs.clone()), .None => .None }
+        if mark_range(s.doc, at, kind, attrs) is .Some(r) { ranges = [r] }
+    }
+    for r in ranges { if (try tr.transform.remove_mark(s.schema, r.from, r.to, .Type { kind })) is .Err(_) { return false } }
+    tr.remove_stored_mark(s.schema, .Type { kind })
+    put(mut out, move tr)
+    true
+}
+
+priv fn run_toggle_mark(s: EditorState, kind: MarkType, attrs: Attrs, extend: bool, mut out: Out) -> bool {
+    if s.is_mark_active(kind, attrs) { return run_unset_mark(s, kind, extend, mut out) }
+    run_set_mark(s, kind, attrs, mut out)
+}
+
+/// Sets attributes of the selected nodes or marks of a type; for a cursor, of the innermost node of
+/// the type around it. Applies where there is one.
+priv fn run_update_attrs(s: EditorState, name: str, attrs: Attrs, mut out: Out) -> bool {
+    let schema: view Schema = s.schema
+    let node_kind = schema.node_type(name)
+    let mark_kind = schema.mark_type(name)
+    if node_kind is .None && mark_kind is .None { return false }
+    let tr = s.tr()
+    let found = false
+    for range in s.selection.ranges(s.doc) {
+        // Of the nodes that only hold the selection, the innermost.
+        let around: Option<u64> = .None
+        let inside: Vec<u64> = []
+        let w = s.doc.walk(range.from, range.to)
+        while w.next() {
+            let n = w.node()
+            if node_kind == .Some(n.kind) { if range.from == range.to || w.pos() < range.from { around = .Some(w.pos()) } else { inside.push(w.pos()) } }
+            let .Some(mark) = mark_kind else { continue }
+            if range.from == range.to { continue }
+            for m in n.marks {
+                if m.kind != mark { continue }
+                found = true
+                let .Some(changed) = (try mark.create(schema, merged_attrs(m.attrs, attrs))).ok() else { continue }
+                let from = std.num.max<u64>(w.pos(), range.from)
+                if (try tr.transform.add_mark(schema, from, std.num.min<u64>(w.pos() + n.size(), range.to), changed)) is .Err(_) { return false }
+            }
+        }
+        if around is .Some(pos) { inside.push(pos) }
+        for pos in inside {
+            found = true
+            let .Some(n) = s.doc.node_at(pos) else { continue }
+            if (try tr.transform.set_node_markup(schema, pos, merged_attrs(n.attrs, attrs))) is .Err(_) { return false }
+        }
+    }
+    if found { put(mut out, move tr) }
+    found
+}
+
+/// Sets attributes of all nodes of a type that are selected or around the selection, or of the marks of
+/// a type on them, back to their defaults.
+priv fn run_reset_attrs(s: EditorState, name: str, names: Vec<str>, mut out: Out) -> bool {
+    let schema: view Schema = s.schema
+    let node_kind = schema.node_type(name)
+    let mark_kind = schema.mark_type(name)
+    let tr = s.tr()
+    let found = false
+    for range in s.selection.ranges(s.doc) {
+        let w = s.doc.walk(range.from, range.to)
+        while w.next() {
+            let n = w.node()
+            if node_kind == .Some(n.kind) {
+                found = true
+                if (try tr.transform.set_node_markup(schema, w.pos(), without_attrs(n.attrs, names))) is .Err(_) { return false }
+            }
+            let .Some(kind) = mark_kind else { continue }
+            let .Some(m) = kind.find_in(n.marks) else { continue }
+            found = true
+            let .Some(plain) = (try kind.create(schema, without_attrs(m.attrs, names))).ok() else { continue }
+            if (try tr.transform.add_mark(schema, w.pos(), w.pos() + n.size(), plain)) is .Err(_) { return false }
+        }
+    }
+    if found { put(mut out, move tr) }
+    found
+}
+
+priv fn without_attrs(attrs: Attrs, names: Vec<str>) -> Attrs {
+    let left = attrs.clone()
+    for n in names { left.remove(n) }
+    left
+}
+
+/// Deletes the innermost node of a type around the anchor.
+priv fn run_delete_node(s: EditorState, kind: NodeType, mut out: Out) -> bool {
+    let .Some(pos) = parent_where(s.doc, s.selection.anchor(), { n => n.kind == kind }) else { return false }
+    delete_node_at(s, pos, mut out)
+}
+
+/// Deletes the block that the anchor is in when there is nothing in it.
+priv fn run_delete_current_node(s: EditorState, mut out: Out) -> bool {
+    let p = resolve_in(s.doc, s.selection.anchor())
+    if p.depth == 0 || p.parent().content.size > 0 { return false }
+    delete_node_at(s, p.before(p.depth), mut out)
+}
+
+priv fn delete_node_at(s: EditorState, pos: u64, mut out: Out) -> bool {
+    let .Some(n) = s.doc.node_at(pos) else { return false }
+    if out.is_run {
+        let tr = s.tr()
+        if (try tr.transform.delete(s.schema, pos, pos + n.size())) is .Err(_) { return false }
+        send(mut out, move tr)
+    }
+    true
+}
+
+priv fn run_delete_range(s: EditorState, from: u64, to: u64, mut out: Out) -> bool {
+    let tr = s.tr()
+    if (try tr.transform.delete(s.schema, from, to)) is .Err(_) { return false }
+    put(mut out, move tr)
+    true
+}
+
+/// Puts nodes in the place of what is between two positions, and the cursor after them when
+/// `select_end` says so. Plain text gets the marks of what it replaces; blocks go around the text
+/// that they are put in where they do not fit there. False when the nodes are not valid or do not
+/// fit.
+pub fn Transaction.insert_nodes(mut tr: Transaction, schema: Schema, from: u64, to: u64, nodes: Fragment, select_end: bool = true) -> bool {
+    if from > to || to > tr.doc().content.size { return false }
+    let start = from
+    let end = to
+    let is_text = true
+    let is_blocks = nodes.len() > 0
+    for n in nodes.nodes {
+        if (try n.check(schema)) is .Err(_) { return false }
+        if !n.is_text() || n.marks.len() > 0 { is_text = false }
+        if !n.is_block() { is_blocks = false }
+    }
+    if from == to && is_blocks {
+        if escape_point(tr.doc(), schema, from, nodes.nodes[0].kind) is .Some(at) {
+            start = at
+            end = at
+        } else {
+            // An empty textblock goes.
+            let parent = resolve_in(tr.doc(), from).parent()
+            if parent.is_textblock() && !parent.kind.is_code() && parent.len() == 0 {
+                start -= 1
+                end += 1
+            }
+        }
+    }
+    let steps = tr.transform.steps.len()
+    if is_text {
+        let text = ""
+        for n in nodes.nodes { text.push(n.text) }
+        if (try tr.insert_text_at(schema, text, start, end)) is .Err(_) { return false }
+    } else {
+        let p = resolve_in(tr.doc(), start)
+        // At the start of text, blocks go before it.
+        if p.parent_offset == 0 && p.parent().is_textblock() && p.parent().content.size > 0 && is_blocks { start = start.saturating_sub(1) }
+        let all: Vec<Node> = []
+        for n in nodes.nodes { all.push(n.clone()) }
+        if (try tr.transform.replace_with(schema, start, end, all)) is .Err(_) { return false }
+    }
+    if select_end && tr.transform.steps.len() > steps { if (try select_changed(mut tr, tr.transform.steps.len() - 1, .Backward)) is .Err(_) { return false } }
+    true
+}
+
+priv fn run_insert_at(s: EditorState, from: u64, to: u64, nodes: Fragment, select_end: bool, mut out: Out) -> bool {
+    let tr = s.tr()
+    if !tr.insert_nodes(s.schema, from, to, nodes, select_end) { return false }
+    put(mut out, move tr)
+    true
+}
+
+/// Moves what is between two positions to a third.
+priv fn run_cut(s: EditorState, from: u64, to: u64, target: u64, mut out: Out) -> bool {
+    let .Some(slice) = (try s.doc.slice(from, to)).ok() else { return false }
+    let tr = s.tr()
+    if (try tr.transform.delete_range(s.schema, from, to)) is .Err(_) { return false }
+    let at = tr.transform.mapping.map(target, .After)
+    let nodes: Vec<Node> = []
+    for n in slice.content.nodes { nodes.push(n.clone()) }
+    if (try tr.transform.insert(s.schema, at, nodes)) is .Err(_) { return false }
+    let near = Selection.near(tr.doc(), std.num.min<u64>(at.saturating_sub(1), tr.doc().content.size))
+    select_in(mut tr, near)
+    put(mut out, move tr)
+    true
+}
+
+/// Joins the list item that the selection starts in with the one before or after it, and their text.
+priv fn run_join_item(s: EditorState, direction: Direction, mut out: Out) -> bool {
+    let .Some(at) = join_point(s.doc, s.schema, s.selection.from(), direction) else { return false }
+    if !can_join_items(s.doc, at) { return false }
+    let tr = s.tr()
+    if (try tr.transform.join(s.schema, at, 2)) is .Err(_) { return false }
+    put(mut out, move tr)
+    true
+}
+
+/// Whether there are nodes on both sides of a position that editing may join.
+priv fn can_join_items(doc: Node, pos: u64) -> bool {
+    let p = resolve_in(doc, pos)
+    let .Some(before) = kind_before(p) else { return false }
+    let .Some(after) = kind_after(p) else { return false }
+    !before.is_isolating() && !after.is_isolating()
+}
+
+/// Selects text between two positions, moved to where text can be.
+priv fn run_set_text_selection(s: EditorState, from: u64, to: u64, mut out: Out) -> bool {
+    if !out.is_run { return true }
+    let least = Selection.at_start(s.doc).from()
+    let most = std.num.max<u64>(Selection.at_end(s.doc).to(), least)
+    let tr = s.tr()
+    select_in(mut tr, Selection.text(clamp_pos(from, least, most), clamp_pos(to, least, most)))
+    put(mut out, move tr)
+    true
+}
+
+priv fn clamp_pos(pos: u64, least: u64, most: u64) -> u64 { std.num.min<u64>(std.num.max<u64>(pos, least), most) }
+
+priv fn run_set_node_selection(s: EditorState, pos: u64, mut out: Out) -> bool {
+    let .Some(found) = Selection.node_at(s.doc, std.num.min<u64>(pos, s.doc.content.size)) else { return false }
+    run_select(s, found, mut out)
+}
+
+/// Where the cursor goes when the editor gets the focus.
+@derive(Copy, Eq, Show) pub enum FocusPlace {
+    /// Where it is.
+    Keep
+    Start
+    End
+    /// All text is selected.
+    All
+    At { pos: u64 }
+}
+
+/// The selection for a place in a document. None for the one there is.
+pub fn FocusPlace.selection(at: FocusPlace, doc: Node) -> Option<Selection> {
+    let start = Selection.at_start(doc)
+    let end = Selection.at_end(doc)
+    let least = start.from()
+    let most = std.num.max<u64>(end.to(), least)
+    match at {
+        .Keep => .None,
+        .Start => .Some(start),
+        .End => .Some(end),
+        .All => .Some(Selection.text(least, clamp_pos(doc.content.size, least, most))),
+        .At { pos } => .Some(Selection.cursor_at(clamp_pos(pos, least, most))),
+    }
+}
+
+/// The name under which a transaction's `meta` says that the editor should get the focus.
+pub const FOCUS_META: str = "focus"
+
+priv fn run_focus(s: EditorState, place: FocusPlace, mut out: Out) -> bool {
+    if !out.is_run { return true }
+    let tr = s.tr()
+    if place.selection(s.doc) is .Some(found) && found != s.selection { select_in(mut tr, found) }
+    tr.meta.set(FOCUS_META, .Bool(true))
+    send(mut out, move tr)
+    true
+}
+
+/// Puts a line break in, or leaves a block of code.
+priv fn run_set_hard_break(s: EditorState, keeps_marks: bool, mut out: Out) -> bool {
+    if run_exit_code(s, mut out) { return true }
+    let .Some(kind) = s.schema.linebreak_replacement() else { return false }
+    let from = resolve_in(s.doc, s.selection.from())
+    if from.parent().kind.is_isolating() { return false }
+    let .Some(node) = (try kind.create(s.schema, Attrs.new(), Fragment.new(), [])).ok() else { return false }
+    let marks = typed_marks(s)
+    let tr = s.tr()
+    if (try tr.replace_selection_with(s.schema, node, false)) is .Err(_) { return false }
+    if !out.is_run { return true }
+    if keeps_marks && marks is .Some(kept) { tr.ensure_marks(s.schema, marks_kept_on_split(kept)) }
+    send(mut out, move tr)
+    true
+}
+
+/// Whether an attribute may have this value.
+priv fn may_align(a: AttrSpec, align: Option<str>) -> bool { a.allowed_values.len() == 0 || align is .None || (align is .Some(name) && a.allowed_values.contains(name)) }
+
+/// Aligns the selected textblocks of some types, or back to the default.
+priv fn run_align(s: EditorState, align: Option<str>, nodes: Vec<str>, mut out: Out) -> bool {
+    let value: std.json.Value = match align { .Some(a) => .Str(a.clone()), .None => .Null }
+    if !s.schema.nodes.any({ d => nodes.contains(d.spec.name) && d.spec.attrs.any({ a => a.name == "textAlign" && may_align(a, align) }) }) { return false }
+    if !out.is_run { return true }
+    let tr = s.tr()
+    for range in s.selection.ranges(s.doc) {
+        let w = s.doc.walk(range.from, range.to)
+        while w.next() {
+            let n = w.node()
+            if !nodes.contains(n.kind.name(s.schema)) || !n.attrs.has("textAlign") { continue }
+            if n.attrs.get_view("textAlign") == .Some(value) { continue }
+            if (try tr.transform.set_node_attr(s.schema, w.pos(), "textAlign", value.clone())) is .Err(_) { return false }
+        }
+    }
+    put(mut out, move tr)
+    true
+}

@@ -26,7 +26,7 @@ static void tell_files(char *tag, GListModel *files, GFile *file, GError *error)
         if (path) g_ptr_array_add(paths, path);
     }
     if (n > 0 && paths->len == 0) {
-        failed(tag, "what was picked is not a file on this computer");
+        failed(tag, BN_NO_MISSING, "what was picked is not a file on this computer");
     } else {
         Out *o = event(BN_TELL_FILES, tag);
         out_u32(o, paths->len);
@@ -93,7 +93,7 @@ static void ask_dialog(uint8_t kind, const char *tag, In *in) {
 static void tell_whether(char *tag, gboolean ok, GError *error) {
     if (ok) done(tag);
     else if (error && !was_dismissed(error)) failed_with(tag, g_steal_pointer(&error));
-    else failed(tag, "no app was chosen to open it");
+    else failed(tag, BN_NO_DENIED, "no app was chosen to open it");
     g_clear_error(&error);
     g_free(tag);
 }
@@ -140,7 +140,7 @@ void files_ask(uint8_t kind, const char *tag, In *in) {
     if (kind == BN_ASK_OPEN_URL) {
         g_autofree char *scheme = g_uri_parse_scheme(what);
         if (!scheme) {
-            failed(tag, "“%s” is not a URL", what);
+            failed(tag, BN_NO_INVALID, "“%s” is not a URL", what);
             return;
         }
         g_autoptr(GtkUriLauncher) launcher = gtk_uri_launcher_new(what);
@@ -150,7 +150,7 @@ void files_ask(uint8_t kind, const char *tag, In *in) {
     g_autoptr(GFile) file = g_file_new_for_path(what);
     /* A portal would only say that something went wrong. */
     if (!g_file_query_exists(file, NULL)) {
-        failed(tag, "there is no “%s”", what);
+        failed(tag, BN_NO_MISSING, "there is no “%s”", what);
         return;
     }
     if (kind == BN_ASK_TRASH) {
@@ -231,7 +231,7 @@ void recent_ask(const char *tag, In *in) {
     g_autoptr(GError) error = NULL;
     g_autofree char *uri = path ? g_filename_to_uri(path, NULL, &error) : NULL;
     if (path && !uri) {
-        failed(tag, "“%s” is not an absolute path", path);
+        failed(tag, BN_NO_INVALID, "“%s” is not an absolute path", path);
         return;
     }
     if (change == 1) {

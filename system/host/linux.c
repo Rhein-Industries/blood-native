@@ -1,14 +1,10 @@
 /* Ported from nsh crates/nsh-platform-linux/src/{app,window,system}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
- * The desktop around a GTK window: starting once, the window as it was, and who answers what. */
+ * Bytes, buses and keys, starting once, and who answers what. */
 #include "linux.h"
 #include <gio/gdesktopappinfo.h>
-#include <math.h>
 
 char *app_id, *app_name;
 static GApplication *application;
-static GtkWindow *watched;
-static double placed[3]; /* width, height, mode */
-static guint placing;    /* the timer that tells of a change */
 
 /* --- Bytes --- */
 
@@ -96,19 +92,34 @@ void tell(Out *o) {
 
 void done(const char *tag) { tell(event(BN_TELL_DONE, tag)); }
 
-void failed(const char *tag, const char *format, ...) {
+void failed(const char *tag, uint8_t reason, const char *format, ...) {
     va_list args;
     va_start(args, format);
     g_autofree char *why = g_strdup_vprintf(format, args);
     va_end(args);
     Out *o = event(BN_TELL_FAILED, tag);
+    out_u8(o, reason);
     out_text(o, why);
     tell(o);
 }
 
+uint8_t why_error(const GError *error) {
+    static const struct {
+        int code;
+        uint8_t reason;
+    } io[] = {{G_IO_ERROR_NOT_FOUND, BN_NO_MISSING}, {G_IO_ERROR_PERMISSION_DENIED, BN_NO_DENIED}, {G_IO_ERROR_CANCELLED, BN_NO_DENIED},
+              {G_IO_ERROR_NOT_SUPPORTED, BN_NO_UNAVAILABLE}, {G_IO_ERROR_INVALID_FILENAME, BN_NO_INVALID}};
+    if (is_absent(error)) return BN_NO_UNAVAILABLE;
+    if (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED)) return BN_NO_DENIED;
+    for (size_t i = 0; i < G_N_ELEMENTS(io); i++)
+        if (g_error_matches(error, G_IO_ERROR, io[i].code)) return io[i].reason;
+    return BN_NO_BROKEN;
+}
+
 void failed_with(const char *tag, GError *error) {
+    uint8_t reason = why_error(error);
     g_dbus_error_strip_remote_error(error);
-    failed(tag, "%s", error->message);
+    failed(tag, reason, "%s", error->message);
     g_error_free(error);
 }
 
@@ -142,6 +153,76 @@ char *portal_token(void) {
 char *portal_request(GDBusConnection *bus, const char *token) {
     g_autofree char *sender = g_strdup(g_dbus_connection_get_unique_name(bus) + 1);
     return g_strdup_printf(PORTAL_PATH "/request/%s/%s", g_strdelimit(sender, ".", '_'), token);
+}
+
+static GHashTable *calls; /* those that wait, by the paths of their requests */
+
+typedef struct {
+    char *path;
+    GDBusConnection *bus;
+    guint signal, watch;
+    PortalAnswer then;
+    gpointer data;
+} Call;
+
+static void portal_end(Call *c, uint32_t code, GVariant *results, GError *error) {
+    g_dbus_connection_signal_unsubscribe(c->bus, c->signal);
+    if (c->watch) g_bus_unwatch_name(c->watch);
+    g_hash_table_remove(calls, c->path);
+    c->then(code, results, error, c->data);
+    g_free(c->path);
+    g_free(c);
+}
+
+static void on_portal_response(GDBusConnection *bus, const char *sender, const char *path, const char *interface, const char *name,
+                               GVariant *args, gpointer call) {
+    (void)bus, (void)sender, (void)path, (void)interface, (void)name;
+    guint32 code = 2;
+    g_autoptr(GVariant) results = NULL;
+    if (g_variant_is_of_type(args, G_VARIANT_TYPE("(ua{sv})"))) g_variant_get(args, "(u@a{sv})", &code, &results);
+    portal_end(call, code, results, NULL);
+}
+
+static void on_portal_stopped(GDBusConnection *bus, const char *name, gpointer call) {
+    (void)bus, (void)name;
+    portal_end(call, 2, NULL, g_error_new_literal(G_IO_ERROR, G_IO_ERROR_FAILED, "the desktop's portal stopped"));
+}
+
+static void on_portal_called(GObject *bus, GAsyncResult *result, gpointer data) {
+    g_autofree char *id = data;
+    GError *error = NULL;
+    g_autoptr(GVariant) answer = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, &error);
+    /* The response may have come first, and then the call is over. */
+    Call *c = g_hash_table_lookup(calls, id);
+    if (!c) {
+        g_clear_error(&error);
+        return;
+    }
+    if (!answer) portal_end(c, 2, NULL, error);
+    else c->watch = g_bus_watch_name_on_connection(c->bus, PORTAL, G_BUS_NAME_WATCHER_FLAGS_NONE, NULL, on_portal_stopped, c, NULL);
+}
+
+void portal_call(GDBusConnection *bus, const char *interface, const char *method, GVariant *args, PortalAnswer then, gpointer data) {
+    g_autofree char *token = portal_token();
+    Call *c = g_new0(Call, 1);
+    *c = (Call){.path = portal_request(bus, token), .bus = bus, .then = then, .data = data};
+    if (!calls) calls = g_hash_table_new(g_str_hash, g_str_equal);
+    g_hash_table_insert(calls, c->path, c);
+    /* From any sender, as in linux_shortcuts.c: nobody else knows the path. */
+    c->signal = g_dbus_connection_signal_subscribe(bus, NULL, "org.freedesktop.portal.Request", "Response", c->path, NULL,
+                                                   G_DBUS_SIGNAL_FLAGS_NONE, on_portal_response, c, NULL);
+    GVariantBuilder all;
+    g_variant_builder_init(&all, G_VARIANT_TYPE_TUPLE);
+    g_autoptr(GVariant) given = g_variant_ref_sink(args);
+    for (gsize i = 0; i < g_variant_n_children(given); i++) {
+        g_autoptr(GVariant) one = g_variant_get_child_value(given, i);
+        g_variant_builder_add_value(&all, one);
+    }
+    g_variant_builder_open(&all, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&all, "{sv}", "handle_token", g_variant_new_string(token));
+    g_variant_builder_close(&all);
+    g_dbus_connection_call(bus, PORTAL, PORTAL_PATH, interface, method, g_variant_builder_end(&all), NULL, G_DBUS_CALL_FLAGS_NONE, -1,
+                           NULL, on_portal_called, g_strdup(c->path));
 }
 
 /* --- Keys --- */
@@ -245,38 +326,7 @@ uint32_t bn_sys_start(const uint8_t *id, size_t id_len, const uint8_t *name, siz
     return gtk_init_check() ? 1 : 2;
 }
 
-void bn_sys_screen(double *size, size_t len) {
-    double wide = 0, high = 0;
-    GdkDisplay *display = gdk_display_get_default();
-    GListModel *monitors = display ? gdk_display_get_monitors(display) : NULL;
-    for (guint i = 0; monitors && i < g_list_model_get_n_items(monitors); i++) {
-        g_autoptr(GdkMonitor) monitor = g_list_model_get_item(monitors, i);
-        GdkRectangle at;
-        gdk_monitor_get_geometry(monitor, &at);
-        if ((double)at.width * at.height > wide * high) wide = at.width, high = at.height;
-    }
-    if (len > 0) size[0] = wide;
-    if (len > 1) size[1] = high;
-}
-
-/* --- The window --- */
-
-GtkWindow *app_window(void) { return watched; }
-
-static char *token;
-
-void keep_token(const char *next) {
-    if (!next || !*next) return;
-    g_free(token);
-    token = g_strdup(next);
-}
-
-void present(void) {
-    if (!watched) return;
-    if (token) gtk_window_set_startup_id(watched, token);
-    g_clear_pointer(&token, g_free);
-    gtk_window_present(watched);
-}
+/* --- Waiting --- */
 
 static gboolean on_late(gpointer late) {
     *(gboolean *)late = TRUE;
@@ -288,55 +338,6 @@ void wait_while(gboolean (*is_busy)(void)) {
     guint timer = g_timeout_add(1000, on_late, &late);
     while (!late && is_busy()) g_main_context_iteration(NULL, TRUE);
     if (!late) g_source_remove(timer);
-}
-
-static gboolean tell_placed(gpointer data) {
-    (void)data;
-    placing = 0;
-    Out *o = event(BN_TELL_PLACED, "");
-    for (int i = 0; i < 3; i++) out_f64(o, placed[i]);
-    tell(o);
-    return G_SOURCE_REMOVE;
-}
-
-static void on_placed(GtkWindow *window, GParamSpec *what, gpointer data) {
-    (void)what, (void)data;
-    int width, height;
-    /* The size the window goes back to, not the one it has while it fills the screen. */
-    gtk_window_get_default_size(window, &width, &height);
-    double now[3] = {width, height, gtk_window_is_fullscreen(window) ? 2 : gtk_window_is_maximized(window) ? 1 : 0};
-    if (width <= 0 || height <= 0 || !memcmp(now, placed, sizeof now)) return;
-    memcpy(placed, now, sizeof now);
-    /* Dragging an edge changes the size many times a second. */
-    g_clear_handle_id(&placing, g_source_remove);
-    placing = g_timeout_add(500, tell_placed, NULL);
-}
-
-static void on_window_gone(gpointer data, GObject *window) {
-    (void)data, (void)window;
-    watched = NULL;
-}
-
-void bn_sys_opened(uint32_t mode) {
-    GListModel *all = gtk_window_get_toplevels();
-    g_autoptr(GtkWindow) window = g_list_model_get_item(all, 0);
-    if (!window) return;
-    watched = window;
-    g_object_weak_ref(G_OBJECT(window), on_window_gone, NULL);
-    int width, height;
-    gtk_window_get_default_size(window, &width, &height);
-    placed[0] = width, placed[1] = height, placed[2] = mode;
-    if (mode == 1) gtk_window_maximize(window);
-    if (mode == 2) gtk_window_fullscreen(window);
-    static const char *const changes[] = {"default-width", "default-height", "maximized", "fullscreened"};
-    for (size_t i = 0; i < G_N_ELEMENTS(changes); i++) {
-        g_autofree char *name = g_strconcat("notify::", changes[i], NULL);
-        g_signal_connect(window, name, G_CALLBACK(on_placed), NULL);
-    }
-}
-
-void bn_sys_window(double *place, size_t len) {
-    for (size_t i = 0; i < len; i++) place[i] = i < 3 ? placed[i] : 0;
 }
 
 /* --- What the desktop knows of apps --- */
@@ -376,12 +377,13 @@ void bn_sys_ask(const uint8_t *bytes, size_t len) {
     case BN_ASK_SHORTCUT: case BN_ASK_NO_SHORTCUT: shortcuts_ask(kind, tag, &in); break;
     case BN_ASK_KEEP_AWAKE: case BN_ASK_LET_SLEEP: awake_ask(kind, tag, &in); break;
     case BN_ASK_RECENT: recent_ask(tag, &in); break;
-    case BN_ASK_WINDOW:
-        if (in_u8(&in)) present();
-        else if (watched) gtk_widget_set_visible(GTK_WIDGET(watched), FALSE);
-        done(tag);
-        break;
-    default: failed(tag, "this version of the package cannot do that"); break;
+    case BN_ASK_WINDOW: case BN_ASK_WINDOW_CHANGE: window_ask(kind, tag, &in); break;
+    case BN_ASK_MEDIA: media_ask(tag, &in); break;
+    case BN_ASK_COLOR: color_ask(tag); break;
+    case BN_ASK_SHARE: failed(tag, BN_NO_UNAVAILABLE, "Linux has no way to share with other apps"); break;
+    case BN_ASK_HANDOFF: failed(tag, BN_NO_UNAVAILABLE, "Linux cannot hand an address to another device"); break;
+    case BN_ASK_DOCK_MENU: failed(tag, BN_NO_UNAVAILABLE, "docks on Linux take no menu from an app that runs"); break;
+    default: failed(tag, BN_NO_UNAVAILABLE, "this version of the package cannot do that"); break;
     }
 }
 
@@ -390,7 +392,8 @@ void bn_sys_settled(uint32_t waiting) {
 }
 
 void bn_sys_stop(void) {
-    g_clear_handle_id(&placing, g_source_remove);
+    window_stop();
+    media_stop();
     clipboard_stop();
     notices_stop();
     menus_stop();

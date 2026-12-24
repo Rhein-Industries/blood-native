@@ -6,8 +6,8 @@ and TypeScript.
 
 ## What native means here
 
-Your app describes its view. A **host** for each platform makes real views from that: on Linux, GTK 4 widgets with
-Pango's text. So these things come from the system and behave as people know them:
+Your app describes its view. A **host** for each platform makes real views from that: GTK 4 widgets on
+Linux, AppKit's on macOS and so on. So these things come from the system and behave as people know them:
 
 - text fields with the cursor, the selection and the input methods of the platform
 - scrolling
@@ -47,6 +47,7 @@ The library draws again and changes only the native views that differ.
 4. [State and messages](state.md): the model in full, drawing twice, keys and identity
 5. [Components](components.md): use them and write your own
 6. [Background work](background-work.md): timers, files, programs, loading, progress
+7. [The window](window.md): its keys and size, a title bar of your own, what is dropped on it
 
 Then:
 

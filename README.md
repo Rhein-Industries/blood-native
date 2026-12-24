@@ -6,7 +6,7 @@ input. You describe the window for a state; the library changes only the native 
 It is a port of [Native Shell](https://github.com/longbridge/nsh), a UI framework for Rust and TypeScript.
 
 > [!WARNING]
-> **This is a beta, and it runs on Linux only.** Names and behavior still change without notice. Blood itself is an early
+> **This is a beta, and only Linux is known to work.** Names and behavior still change without notice. Blood itself is an early
 > pre-release. Do not ship anything with it that people rely on.
 
 ![The gallery's page for data tables, in the dark appearance](docs/gallery-linux.png)
@@ -58,6 +58,7 @@ blood run counter.main   # the smallest app
 blood run tasks.main     # a task list
 blood run gallery.main   # every component
 blood run foldersizes.main -- /usr   # work in the background
+blood run terminal_tasks.main        # the task list in this terminal
 ```
 
 [Installation](docs/installation.md) has the details, and [Your first app](docs/first-app.md) takes you from an empty folder
@@ -76,7 +77,8 @@ to a tested app.
 - **App life:** start, changes, closing with a question, timers, parts with state and messages of their own
 - **Background work:** jobs on other threads with progress and a typed result, files, programs, and values that load
 - **The desktop around the window**, on Linux so far: file dialogs, message boxes, notifications, a tray icon, the
-  clipboard, shortcuts that work everywhere, links that open the app, starting at login, with the package `system`
+  clipboard, shortcuts that work everywhere, links that open the app, starting at login, the window's place and mode,
+  the displays, media keys, a color from the screen, with the package `system`
 - **Models without a window:** Markdown, code editing, translations, dates in 19 languages, charts, a terminal and more in
   `packages/`
 - **Tests** that press, type and wait without a display
@@ -85,10 +87,12 @@ to a tested app.
 
 | Platform | State on this branch |
 |---|---|
-| **Linux**, GTK 4 | Works. All tests, the checks on real widgets, and use with mouse, keyboard and a screen reader's interface run on Ubuntu 24.04 with GTK 4.14 under X11. Nobody has tried it on real hardware or on Wayland yet. |
-| **macOS**, AppKit | Does not run. The host in `desktop/host/appkit.m` speaks an older protocol. The Blood half compiles for it. |
-| **Windows** | No host yet. The Blood half compiles for it. |
-| **Web, terminal, Android, iOS** | Nothing in this branch. |
+| **Linux**, GTK 4 | Works. All tests, the checks on real widgets, and use with mouse, keyboard and a screen reader's interface run on Ubuntu 24.04 with GTK 4.14 under X11. On Wayland only the window was checked (size, title bar, moving and sizing, the last selection), under labwc without a screen. Nobody has tried it on real hardware yet. |
+| **macOS**, AppKit | Written, but never run on a Mac. Its checks pass on Linux against GNUstep, an open-source stand-in for AppKit. If you have a Mac, `scripts/first-mac.sh` tries everything and says what to look at. |
+| **Terminals** | Works on Linux: the same `draw` and `on`, drawn in character cells by the package `console`. Never run on a Mac or on Windows; under Wine a program for Windows starts, takes letters, Tab, Enter and Escape, and ends well. |
+| **Windows**, Win32 and Direct2D | Written, but never run on Windows. Its checks pass on Linux under Wine. |
+| **iOS**, UIKit | Written, but never compiled with Apple's tools or run on a phone: see [its notes](mobile/ios/README.md). |
+| **Web, Android** | Nothing in this branch. |
 
 Hosts for the other platforms are being written on branches of their own. A row changes when one has landed here and its
 checks pass.
@@ -107,5 +111,5 @@ Bug reports and small repairs help most at this stage. [CONTRIBUTING](CONTRIBUTI
 
 ## License
 
-[MIT](LICENSE). Parts are ported from Native Shell and stay under the [Apache License 2.0](LICENSE-APACHE), and the icons are
-Lucide's: [NOTICE](NOTICE) has the details.
+[MIT](LICENSE). Parts are ported from Native Shell and stay under the [Apache License 2.0](LICENSE-APACHE), the icons are
+Lucide's, and tables of languages and characters come from [Unicode](LICENSE-UNICODE): [NOTICE](NOTICE) has the details.

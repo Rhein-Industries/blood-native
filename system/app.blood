@@ -14,15 +14,24 @@ pub struct App {
     pub name: str
     pub width: f64 = 960.0
     pub height: f64 = 680.0
+    /// The app starts with its window hidden, as one that lives in the tray and starts at login does, and shows
+    /// it with `Ask.ShowWindow`. It goes on without a window with `native.View.quit_mode`.
+    pub starts_hidden: bool = false
     /// Starting the app again brings the window of the one that runs to the front, which hears
     /// `Event.Launched`.
     pub single: bool = true
-    /// The window comes back with the size and the mode it had.
+    /// The window comes back with the size and the mode it had, and in its place where the system lets it.
     pub keeps_window: bool = true
     /// The schemes of links that open the app: `["notes"]` for `notes://today`. It hears `Event.Link`.
     pub schemes: Vec<str> = []
+    /// The web pages that open the app instead of the browser. It hears `Event.Link`. The package of the app and
+    /// the web site have to say the same: Apple calls it Universal Links, Android App Links. Linux and Windows
+    /// have no such thing for apps like this.
+    pub web_links: Vec<appdata.WebLink> = []
     /// The kinds of files the app opens. It hears `Event.Open`.
     pub opens: Vec<appdata.FileType> = []
+    /// Whether requests that fail are written to standard error, with their tag and why.
+    pub logs: bool = true
 }
 
 /// The tag of `Event.Failed` when links and files cannot open the app.
@@ -39,20 +48,21 @@ pub const LINKS: str = "links"
 pub fn run<S: Storable, Msg: Storable>(
     app: App, move state: S,
     draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
-) -> u8 needs { desktop.Host, desktop.Bell, Backend, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    provide { desktop.Alone } { run_in(app, move state, draw, on) }
+) -> u8 needs { desktop.Host, desktop.Bell, Backend, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { desktop.Alone, NoProvider } { run_in(app, move state, draw, on) }
 }
 
 /// `run` for an app that also posts to code of its own outside the window: a layer over `desktop.Alone`
-/// that takes the posts with `send`. See `native.Outside`.
+/// that takes the posts with `send`, see `native.Outside`. Or that does some of the desktop's work itself, see
+/// `Provider`; `NoProvider` is for one that does not.
 pub fn run_in<S: Storable, Msg: Storable>(
     app: App, move state: S,
     draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
-) -> u8 needs { desktop.Host, desktop.Bell, Backend, native.Outside, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> u8 needs { desktop.Host, desktop.Bell, Backend, Provider, native.Outside, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     match begin_app(app) {
         .Over(status) => status
         .Run { program, launch, place } => {
-            let status = provide { Desk(app, program, launch, mode_of(place)) } {
+            let status = provide { Desk(app, program, launch, place) } {
                 desktop.run_in<S, Msg>(app.name, place.width, place.height, move state, draw, on)
             }
             end_app(app, status)
@@ -66,12 +76,12 @@ pub fn run_working<S: Storable, Msg: Portable + Storable, Job: Portable + Storab
     app: App, move state: S,
     draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
     job: (move Job, mut work.Task<Msg>) -> Msg,
-) -> u8 needs { desktop.Host, desktop.Bell, Backend, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    provide { desktop.Alone } {
+) -> u8 needs { desktop.Host, desktop.Bell, Backend, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { desktop.Alone, NoProvider } {
         match begin_app(app) {
             .Over(status) => status
             .Run { program, launch, place } => {
-                let status = provide { Desk(app, program, launch, mode_of(place)) } {
+                let status = provide { Desk(app, program, launch, place) } {
                     desktop.run_working_in<S, Msg, Job>(app.name, place.width, place.height, move state, draw, on, job)
                 }
                 end_app(app, status)
@@ -94,19 +104,15 @@ priv fn begin_app(app: App) -> Start needs { Backend, std.sys.Env, std.sys.Fs, s
         2 => return .Over(2)
         _ => {}
     }
-    let room: [f64; 2] = [0.0, 0.0]
-    Backend.screen(mut room)
-    let usual = Placement { width: app.width, height: app.height }
-    let kept = if app.keeps_window { kept_placement(app) ?? usual } else { usual }
     // Without it only links and starting at login do not work, and the app hears why.
     let program: Option<str> = try std.sys.Process.self_path()
-    .Run { program: program ?? "", launch, place: fitted(kept, usual, room[0], room[1]) }
+    .Run { program: program ?? "", launch, place: first_placement(app, displays_now()) }
 }
 
 /// Keeps what lasts and gives back the rest. Returns `status`.
 priv fn end_app(app: App, status: u8) -> u8 needs { Backend, std.sys.Env, std.sys.Fs } {
     if app.keeps_window {
-        let last: [f64; 3] = [0.0, 0.0, 0.0]
+        let last: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
         Backend.window(mut last)
         let _ = keep_placement(app, placement_of(last))
     }
@@ -114,6 +120,7 @@ priv fn end_app(app: App, status: u8) -> u8 needs { Backend, std.sys.Env, std.sy
     status
 }
 
-priv fn placement_of(p: [f64; 3]) -> Placement {
-    Placement { width: p[0], height: p[1], maximized: p[2] == 1.0, full_screen: p[2] == 2.0 }
+priv fn placement_of(p: [f64; 5]) -> Placement {
+    let place = p[3].is_finite() && p[4].is_finite()
+    Placement { mode: mode_of(p[2].to_u8()), width: p[0], height: p[1], x: if place { .Some(p[3]) } else { .None }, y: if place { .Some(p[4]) } else { .None } }
 }

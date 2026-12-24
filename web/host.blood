@@ -1,0 +1,208 @@
+/// Runs a `native` app inside a web page. An app is a WebAssembly module with two exports, which
+/// call `start` and `step`; `js/native.js` loads it, shows its views as elements of the page and
+/// hands it what the user does:
+///
+///     @export("bn_start") pub fn start() -> u64 { web.start<State, Msg>(State {}) }
+///     @export("bn_step") pub fn step(app: u64, event: [u8], now: f64) needs { web.Page } {
+///         web.step<State, Msg>(app, event, now, draw, on)
+///     }
+///
+/// Its package lists both names under `ffi.symbols` and allows `web` to use the FFI. Such a package
+/// links for the browser only, so keep an app with tests in one of its own.
+/// `web/build.sh PACKAGE OUTDIR` builds it.
+///
+/// What the browser keeps and loads for the app is in `page.blood`. For everything else a browser can do, an
+/// app brings JavaScript of its own: `extern service Mine { fn vibrate(ms: f64) = "my_vibrate" }` here,
+/// and there `run('app.wasm', element, { imports: { my_vibrate: (ms) => navigator.vibrate(ms) } })`.
+namespace web
+
+/// An app between two events of the page.
+pub struct App<S, Msg> { pub session: native.Session<S, Msg> }
+
+/// Sizes contents as the page would show them.
+pub layer Sizes: native.Gauge needs { Page } {
+    fn size(content: native.Content, blob: [u8], w: f64, h: f64, room_w: f64) -> layout.LeafSize {
+        let kind: u32 = match content { .Text(_) => 1, .Image(_) => 2, .Field(_) => 4, .Control(_) => 6, _ => 0 }
+        let out: [f64; 3] = [0.0, 0.0, 0.0]
+        Page.measure(kind, blob, w, h, room_w, mut out)
+        layout.LeafSize { w: out[0], h: out[1], baseline: out[2] }
+    }
+    fn fit(_nodes: Vec<native.Node>, _env: native.Env, mut _out: Vec<native.Fitted>) {}
+}
+
+// Besides the events of the core: a message for the app, and Tab bringing the focus into the app from the
+// rest of the page.
+priv const MESSAGE: u8 = 101
+priv const ENTER: u8 = 102
+priv const KEY: u8 = 6
+
+/// Starts an app with `state` and returns the handle that `step` takes.
+pub fn start<S: std.Storable, Msg: std.Storable>(move state: S) -> u64 {
+    std.hot.box_new<App<S, Msg>>(App { session: native.Session.new<S, Msg>(move state, native.Env {}) })
+}
+
+/// Works off one event of the page. `now` is in milliseconds since the app started.
+///
+/// `draw` declares the view for the state. `on` changes the state for each message. To call what
+/// needs `Page` from there, pass a closure: `{ mut s, move m, mut cx => on(mut s, move m, mut cx) }`.
+pub fn step<S: std.Storable, Msg: std.Storable>(
+    app: u64, event: [u8], now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) needs { Page } {
+    work<S, Msg>(app, event, now, draw, on, { move _m => .None })
+}
+
+/// The same for an app that asks for something with `request` or that the page talks to: `hear`
+/// makes a message of the app from what comes in. A component hears of it, too: with `v.post(name)`.
+pub fn step_with<S: std.Storable, Msg: std.Storable>(
+    app: u64, event: [u8], now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (), hear: (move Message) -> Msg,
+) needs { Page } {
+    work<S, Msg>(app, event, now, draw, on, { move m => .Some(hear(move m)) })
+}
+
+priv fn work<S: std.Storable, Msg: std.Storable>(
+    app: u64, event: [u8], now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (), hear: (move Message) -> Option<Msg>,
+) needs { Page } {
+    // An app that failed in the middle of a step is gone, and so is its handle.
+    let .Some(a) = std.hot.try_box_take<App<S, Msg>>(app) else { return }
+    provide { Sizes } {
+        let signal = native.read_signal(event)
+        let kind: u8 = if event.len() >= 61 { event[0] } else { 0 }
+        if kind == MESSAGE {
+            let m = read_message(event)
+            signal = .Post(native.Post { of: m.name.clone(), bytes: m.body.clone() })
+            if hear(move m) is .Some(msg) { a.session.later.push(native.Later<Msg> { at: now, msg: move msg }) }
+        }
+        let (tab, from) = if kind == KEY { a.read_key(event, signal) } else { (Option<bool>.None, 0u64) }
+        let spot = a.session.scene.find(from)
+        let u = a.session.handle(move signal, now, draw, on)
+        if kind == ENTER { a.enter(std.bytes.load_u64_le(event, 17) != 0, mut u) }
+        if tab is .Some(back) && spot is .Some(at) { a.follow_tab(at, link_of(event), back, mut u) }
+        a.show(u)
+        let quit: u32 = if !u.quit { 0 } else if u.restart { 2 } else { 1 }
+        if quit == 0 {
+            let more = a.session.catch_up(now, draw, on)
+            a.show(more)
+            if more.quit { quit = if more.restart { 2 } else { 1 } }
+        }
+        Page.settle(a.session.patience(now), u.used, a.session.needs_frame(), quit)
+    }
+    std.hot.box_put<App<S, Msg>>(app, move a)
+}
+
+/// Carries out an update on the page.
+priv fn App.show<S, Msg>(a: App<S, Msg>, u: native.Update) needs { Page } {
+    if u.ops.len() > 0 || u.commands.len() > 0 {
+        let bytes = native.encode(u.ops, a.session.scene.nodes, u.commands, u.zoom)
+        Page.apply(bytes.view_of())
+    }
+    for c in u.commands { if c is .Post(p) { Page.post(p.of, p.bytes) } }
+}
+
+// ---- the keyboard ----
+//
+// The core knows the order in which Tab goes through the app. Only the page knows the links inside of texts,
+// and that there is something beyond the app: its other parts, and the browser itself.
+
+/// Notes the node under the pointer, which comes along with a key. Returns whether the key is a Tab, with `true`
+/// for one that goes back, and where the focus is.
+priv fn App.read_key<S, Msg>(mut a: App<S, Msg>, event: [u8], signal: native.Signal) -> (Option<bool>, u64) {
+    a.session.scene.over = std.bytes.load_u64_le(event, 41)
+    let .Input(e) = signal else { return (.None, 0) }
+    let .Key(k) = e.input else { return (.None, 0) }
+    let tab = k.down && k.key == "Tab" && (k.mods == 0 || k.mods == native.SHIFT)
+    (if tab { .Some(k.mods == native.SHIFT) } else { .None }, e.id)
+}
+
+/// Which link of a text has the focus, counted from 1, or `0`.
+priv fn link_of(event: [u8]) -> u32 { std.bytes.load_u32_le(event, 53) }
+
+/// Where the front modal overlay stands in the tree, or `0` for the page.
+priv fn App.scope<S, Msg>(a: App<S, Msg>) -> u64 {
+    let nodes = a.session.scene.nodes
+    let front: u64 = 0
+    for i in 1..nodes.len() { if nodes[i].wants & native.MODAL != 0 && (front == 0 || nodes[i].look.z >= nodes[front].look.z) { front = i } }
+    front
+}
+
+/// The places of the nodes that Tab reaches, in order.
+priv fn App.stops<S, Msg>(a: App<S, Msg>, scope: u64) -> Vec<u64> {
+    let nodes = a.session.scene.nodes
+    if nodes.is_empty() { return [] }
+    [a.session.scene.find(id) ?? 0 for id in a.session.scene.stops(nodes[scope].id)]
+}
+
+/// Before the first link of a text, or behind its last one.
+priv fn far_end(back: bool) -> u32 { if back { 0xffffffff } else { 0 } }
+
+/// Focuses the next link in the texts from `first` to `last`, both included: the one behind the link number
+/// `link` of the first text, or before it going back. Returns whether there is one.
+priv fn App.focus_link<S, Msg>(a: App<S, Msg>, scope: u64, first: u64, last: u64, link: u32, back: bool) -> bool needs { Page } {
+    let nodes = a.session.scene.nodes
+    if if back { first < last } else { first > last } { return false }
+    let i = first
+    while i < nodes.len() {
+        let n = nodes[i]
+        let has = false
+        if n.content is .Text(t) { for s in t.spans { if !s.link.is_empty() { has = true } } }
+        if has && a.session.scene.is_inside(n.id, nodes[scope].id) && Page.focus_link(n.id, if i == first { link } else { far_end(back) }, back) { return true }
+        if i == last { break }
+        if back { i -= 1 } else { i += 1 }
+    }
+    false
+}
+
+/// Lets Tab stop at the links between the focus and where the core moved it, and leave the app behind its
+/// last stop. `at` is where the focus was, and `link` which link of a text had it.
+priv fn App.follow_tab<S, Msg>(a: App<S, Msg>, at: u64, link: u32, back: bool, mut u: native.Update) needs { Page } {
+    let nodes = a.session.scene.nodes
+    if nodes.is_empty() { return }
+    let to: Option<u64> = .None
+    for c in u.commands { if c is .Focus(id) { to = a.session.scene.find(id) } }
+    let scope = a.scope()
+    let stops = a.stops(scope)
+    let next: Option<u64> = .None
+    for i in stops {
+        if back { if i < at { next = .Some(i) } } else if i > at && next.is_none() { next = .Some(i) }
+    }
+    let round: Option<u64> = if stops.is_empty() { .None } else { .Some(if back { stops[stops.len() - 1] } else { stops[0] }) }
+    // If a component took the key, that stands. If the focus was nowhere, the core knows better where it goes on.
+    if link == 0 && u.used && (at == 0 || to.is_none() || to != (if next.is_some() { next } else { round })) { return }
+    // The links of a text that is a stop itself come behind it.
+    let from: u32 = if back && link == 0 { 1 } else { link }
+    let found = a.focus_link(scope, at, a.end_of(next, scope, back), from, back)
+    if !found && next.is_none() && scope != 0 {
+        // A modal overlay keeps the focus: round to its other end.
+        found = a.focus_link(scope, if back { nodes.len() - 1 } else { scope }, a.end_of(round, scope, back), far_end(back), back)
+        next = round
+    }
+    drop_focus(mut u)
+    u.used = found || next.is_some()
+    if found { return }
+    if next is .Some(i) { u.commands.push(.Focus(nodes[i].id)); u.commands.push(.Reveal(nodes[i].id)) } else { Page.leave(back) }
+}
+
+/// The last node whose links come before the stop `stop`, or of the whole scope.
+priv fn App.end_of<S, Msg>(a: App<S, Msg>, stop: Option<u64>, scope: u64, back: bool) -> u64 {
+    match stop { .Some(i) if back => i, .Some(i) if i > 0 => i - 1, .Some(_) => 0, .None => if back { scope } else { a.session.scene.nodes.len() - 1 } }
+}
+
+priv fn drop_focus(mut u: native.Update) {
+    let rest: Vec<native.Command> = []
+    let all = std.mem.take(mut u.commands)
+    for c in move all { if c is .Focus(_) | .Reveal(_) { continue } else { rest.push(move c) } }
+    u.commands = move rest
+}
+
+/// Gives the focus to the first stop of the app, or to the last one if Tab came from behind it.
+priv fn App.enter<S, Msg>(a: App<S, Msg>, back: bool, mut u: native.Update) needs { Page } {
+    let nodes = a.session.scene.nodes
+    if nodes.is_empty() { return }
+    let scope = a.scope()
+    let stops = a.stops(scope)
+    let stop: Option<u64> = if stops.is_empty() { .None } else { .Some(if back { stops[stops.len() - 1] } else { stops[0] }) }
+    if a.focus_link(scope, if back { nodes.len() - 1 } else { scope }, a.end_of(stop, scope, back), far_end(back), back) { return }
+    if stop is .Some(i) { u.commands.push(.Focus(nodes[i].id)); u.commands.push(.Reveal(nodes[i].id)) }
+}

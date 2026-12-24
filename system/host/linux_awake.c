@@ -48,8 +48,8 @@ static void not_held(Hold *h, const char *what, GError *error) {
     if (!h->gone) {
         g_dbus_error_strip_remote_error(error);
         for (; h->asked; h->asked--) {
-            if (is_absent(error)) failed(h->tag, "%s", what);
-            else failed(h->tag, "%s: %s", what, error->message);
+            if (is_absent(error)) failed(h->tag, BN_NO_UNAVAILABLE, "%s", what);
+            else failed(h->tag, why_error(error), "%s: %s", what, error->message);
         }
         g_hash_table_steal(holds, h->tag);
     }
@@ -141,7 +141,7 @@ static guint drop(const char *tag) {
 void awake_ask(uint8_t kind, const char *tag, In *in) {
     guint asked = drop(tag);
     if (kind == BN_ASK_LET_SLEEP) {
-        for (; asked; asked--) failed(tag, "the app no longer wants it");
+        for (; asked; asked--) failed(tag, BN_NO_WITHDRAWN, "the app no longer wants it");
         done(tag);
         return;
     }
@@ -155,7 +155,7 @@ void awake_ask(uint8_t kind, const char *tag, In *in) {
     g_autoptr(GError) error = NULL;
     GDBusConnection *bus = session_bus(&error);
     if (!bus) {
-        for (; asked; asked--) failed(tag, "%s", error->message);
+        for (; asked; asked--) failed(tag, BN_NO_UNAVAILABLE, "%s", error->message);
         return;
     }
     if (!holds) holds = g_hash_table_new(g_str_hash, g_str_equal);

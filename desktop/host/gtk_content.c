@@ -459,6 +459,7 @@ const char *bn_link_at(BnView *v, double x, double y) {
     if (!v->links || !v->layout) return NULL;
     graphene_point_t from = bn_text_fit(v->layout, bn_inside(v, &v->look, v->frame.w, v->frame.h));
     int at, trailing;
+    if (!bn_is_line_shown(v->layout, y - (double)from.y)) return NULL;
     if (!pango_layout_xy_to_index(v->layout, bn_units(x - (double)from.x), bn_units(y - (double)from.y), &at, &trailing)) return NULL;
     for (guint i = 0; i < v->links->len; i++) {
         BnLink *l = &g_array_index(v->links, BnLink, i);

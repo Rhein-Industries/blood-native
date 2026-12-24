@@ -494,6 +494,8 @@ static double height_of(PangoLayout *l) {
     return (double)r.height / PANGO_SCALE;
 }
 
+gboolean bn_is_line_shown(PangoLayout *l, double y) { return y < height_of(l); }
+
 graphene_point_t bn_text_fit(PangoLayout *l, graphene_rect_t inside) {
     if (pango_layout_get_width(l) >= 0) set_width(l, bn_units((double)inside.size.width + BN_HAIR));
     Extras *e = extras_of(l);

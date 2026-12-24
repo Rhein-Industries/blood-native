@@ -163,8 +163,8 @@ void bn_window_options(uint8_t flags, float w, float h) {
     if (now_w <= 0) { gtk_window_get_default_size(win, &now_w, &now_h); now_h -= bar_height(); }
     bare = !(flags & BN_WINDOW_FRAMED);
     fixed = !(flags & BN_WINDOW_RESIZABLE);
-    least_w = (int)CLAMP(ceilf(w), 0, 30000);
-    least_h = (int)CLAMP(ceilf(h), 0, 30000);
+    least_w = w > 0 ? (int)MIN(ceilf(w), 30000) : 0; /* also if it is no number */
+    least_h = h > 0 ? (int)MIN(ceilf(h), 30000) : 0;
     gtk_window_set_decorated(win, !bare);
     gtk_window_set_resizable(win, !fixed);
     if (flags & BN_WINDOW_TRANSPARENT) bn_need_sheet();

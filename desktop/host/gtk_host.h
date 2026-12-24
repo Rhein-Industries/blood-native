@@ -325,6 +325,8 @@ PangoAttrList *bn_text_attrs(BnTextStyle t, guint from, guint to, PangoAttrList 
 PangoLayout *bn_text_layout(BnIn *in, BnText *head, double width, GArray **links);
 /* Breaks the lines for a box and says where they start in it. Drawing and looking for a letter begin with this. */
 graphene_point_t bn_text_fit(PangoLayout *l, graphene_rect_t inside);
+/* Whether what is `y` points down in the text shows, and is not on a line that was cut off. */
+gboolean bn_is_line_shown(PangoLayout *l, double y);
 /* Draws a text with all that Pango has no idea of: shadows, lines of any form, lines that are cut off. */
 void bn_add_text(GtkSnapshot *snap, PangoLayout *l, graphene_point_t at, graphene_rect_t inside, const GdkRGBA *ink);
 /* The letters alone and all of them opaque, as a mask. */

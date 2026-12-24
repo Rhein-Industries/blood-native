@@ -253,6 +253,23 @@ static void rare_labels(void) {
     drain(0);
 }
 
+/* A link in lines of which only the first two show, in a box that is higher than those. */
+static void rare_links(void) {
+    static const char words[] = "one two three four five six seven eight nine ten", url[] = "https://example.org/";
+    begin();
+    create(1, 0, 0, BN_KIND_TEXT, 0); place(1, 0, 0, 60, 200);
+    tell(BN_OP_CONTENT); u64(1); u32(0);
+    u8(0); u32(2); u8(0); u8(1); u32(1); str(words); str(url);
+    u32(0xff); f32(14); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
+    u8(BN_CUT_CLIP); f32(0); u16(0); seal();
+    end();
+    drain(50);
+    BnView *v = bn_find(1);
+    check(bn_link_at(v, 5, 25) && !strcmp(bn_link_at(v, 5, 25), url) && !bn_link_at(v, 5, 50), "a link on a line that is cut off is not there for the pointer");
+    begin(); remove_it(1); end();
+    drain(0);
+}
+
 /* Which view the pointer finds. */
 static uint64_t found_at(float x, float y) {
     BnView *v = bn_owner(gtk_widget_pick(GTK_WIDGET(bn_stage), (double)x, (double)y, GTK_PICK_DEFAULT));
@@ -320,7 +337,7 @@ static void rare_motion(void) {
     GtkSettings *s = gtk_settings_get_default();
     g_object_set(s, "gtk-enable-animations", FALSE, NULL);
     drain(60);
-    shoot_now();
+    shoot();
     gboolean still = !bn_find(3)->play && near_to(dot_at(101, 1), 0xff0000);
     g_object_set(s, "gtk-enable-animations", TRUE, NULL);
     drain(20);
@@ -346,6 +363,7 @@ static void rare_all(void) {
     rare_edges();
     rare_texts();
     rare_labels();
+    rare_links();
     rare_aim();
     rare_motion();
 }

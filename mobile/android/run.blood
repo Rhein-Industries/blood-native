@@ -1,0 +1,99 @@
+/// Running an app inside an Android view. Android owns the loop, so an app is a library whose
+/// functions the view calls: `JNI_OnLoad`, `bn_app_start`, `bn_app_step`, `bn_app_stop` and, to
+/// survive the end of the process, `bn_app_save`. The functions here are their bodies;
+/// `example/main.blood` shows all.
+namespace android
+
+/// What `step` returns when nothing is due: wait for the next event.
+pub const FOREVER: f64 = -1.0
+
+/// The kind of an event that only this view sends: an `ENV` event whose code says what else has
+/// changed. `NEW_SIZES`: content measures differently, as after the user chose another text size.
+/// `NEW_VIEWS`: an empty view has taken the place of the one before.
+pub const RENEW: u8 = 200
+pub const NEW_SIZES: u32 = 1
+pub const NEW_VIEWS: u32 = 2
+
+/// What `native.read_signal` takes for a change of the surroundings, and where an event has its code.
+priv const ENV: u8 = 19
+priv const CODE_AT: u64 = 53
+
+/// Tells Java where the functions of `blood.host.NativeProgram` are. Java calls `JNI_OnLoad` with its
+/// `JavaVM *` when it loads the library, and refuses the library if this returns less than zero.
+pub fn load(vm: u64) -> i32 needs { Host } { Host.load(vm) }
+
+/// Keeps an app with the given state and returns the handle that the other functions take.
+pub fn start<S: Storable, Msg: Storable>(move state: S) -> u64 {
+    std.hot.box_new<native.Session<S, Msg>>(native.Session.new(move state, native.Env {}))
+}
+
+/// Lets the app work off one event at the time `now`, in milliseconds; no bytes mean that only time
+/// has passed. Returns in how many milliseconds to call again, or `FOREVER`.
+///
+/// `draw` declares the view for the state. `on` changes the state for each message.
+pub fn step<S: Storable, Msg: Storable>(
+    app: u64, event: [u8], now: f64, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) -> f64 needs { Host } {
+    let a = std.hot.box_take<native.Session<S, Msg>>(app)
+    let wait = provide { Sizes } { work(mut a, event, now, draw, on) }
+    std.hot.box_put(app, move a)
+    wait
+}
+
+priv fn work<S, Msg: Storable>(
+    mut a: native.Session<S, Msg>, event: [u8], now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) -> f64 needs { Host, native.Gauge } {
+    let renew = event.len() > CODE_AT + 4 && event[0] == RENEW
+    if renew {
+        start_over(mut a.scene, std.bytes.load_u32_le(event, CODE_AT))
+        // A frame that the view before was asked for does not come.
+        a.framed = false
+    }
+    let signal = if renew { native.read_signal(as_env(event)) } else { native.read_signal(event) }
+    let u = a.handle(signal, now, draw, on)
+    show(a.scene.nodes, u)
+    if u.quit { Host.quit(); return FOREVER }
+    let more = a.catch_up(now, draw, on)
+    show(a.scene.nodes, more)
+    if more.quit { Host.quit(); return FOREVER }
+    if a.needs_frame() { Host.want_frame() }
+    a.patience(now)
+}
+
+/// The same event as the kind that the core knows.
+priv fn as_env(event: [u8]) -> Vec<u8> {
+    let out = event.to_vec()
+    out[0] = ENV
+    move out
+}
+
+priv fn start_over(mut s: native.Scene, why: u32) {
+    if why & NEW_VIEWS != 0 {
+        // Nobody touches the new view yet. It gives the focus back itself.
+        for n in std.mem.take(mut s.nodes) {
+            s.mem.note(native.Event { id: n.id, input: .Hover(false) })
+            s.mem.note(native.Event { id: n.id, input: .Active(false) })
+            s.mem.note(native.Event { id: n.id, input: .Focus { on: false, visible: false } })
+            s.mem.note(native.Event { id: n.id, input: .DragOver(false) })
+        }
+    }
+    if why & NEW_SIZES == 0 { return }
+    // A scene remembers sizes by content alone, so a new one takes over what else it knows.
+    let next = native.Scene.new(s.mem.env)
+    next.nodes = std.mem.take(mut s.nodes)
+    next.mem = std.mem.replace(mut s.mem, native.Memory.new())
+    s = move next
+}
+
+/// Hands what `pack` makes of the state to Android, which gives it to `bn_app_start` when it brings
+/// the app back after ending its process. Keep it small: Android allows an app about a megabyte.
+pub fn save<S: Storable, Msg: Storable>(app: u64, pack: (S) -> str) needs { Host } {
+    let a = std.hot.box_take<native.Session<S, Msg>>(app)
+    let text = pack(a.state)
+    std.hot.box_put(app, move a)
+    Host.keep(text)
+}
+
+/// Ends the app and drops its state.
+pub fn stop<S: Storable, Msg: Storable>(app: u64) { let _ = std.hot.try_box_drop<native.Session<S, Msg>>(app) }

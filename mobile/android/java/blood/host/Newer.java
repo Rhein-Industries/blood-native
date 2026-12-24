@@ -1,0 +1,154 @@
+package blood.host;
+
+import android.annotation.TargetApi;
+import android.graphics.BlendMode;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Insets;
+import android.graphics.Paint;
+import android.graphics.RadialGradient;
+import android.graphics.RecordingCanvas;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.RenderEffect;
+import android.graphics.RenderNode;
+import android.graphics.Shader;
+import android.os.Build;
+import android.text.StaticLayout;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
+import java.util.function.Consumer;
+
+/**
+ * Everything that Android 9 does not have. The rest of the host compiles against API 28 alone, so
+ * whoever calls this has to have asked for the version first: each section says which.
+ */
+@TargetApi(36)
+final class Newer {
+    private Newer() {}
+
+    // ---- Android 10, API 29 ----
+
+    /** Mixes as the wire format numbers it. */
+    static void blend(Paint p, int blend) {
+        BlendMode[] modes = {BlendMode.SRC_OVER, BlendMode.SRC_IN, BlendMode.SRC_OUT, BlendMode.SRC_ATOP, BlendMode.DST_OVER, BlendMode.DST_IN,
+                BlendMode.DST_OUT, BlendMode.DST_ATOP, BlendMode.PLUS, BlendMode.SRC, BlendMode.XOR, BlendMode.MULTIPLY, BlendMode.SCREEN,
+                BlendMode.OVERLAY, BlendMode.DARKEN, BlendMode.LIGHTEN, BlendMode.COLOR_DODGE, BlendMode.COLOR_BURN, BlendMode.HARD_LIGHT,
+                BlendMode.SOFT_LIGHT, BlendMode.DIFFERENCE, BlendMode.EXCLUSION, BlendMode.HUE, BlendMode.SATURATION, BlendMode.COLOR, BlendMode.LUMINOSITY};
+        p.setBlendMode(blend < modes.length ? modes[blend] : BlendMode.SRC_OVER);
+    }
+
+    // ---- Android 11, API 30 ----
+
+    static void fitsSystem(Window w, boolean on) {
+        w.setDecorFitsSystemWindows(on);
+    }
+
+    static void fullscreen(Window w, boolean on) {
+        WindowInsetsController c = w.getInsetsController();
+        if (c == null) return;
+        if (on) {
+            c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            c.hide(WindowInsets.Type.systemBars());
+        } else {
+            c.show(WindowInsets.Type.systemBars());
+        }
+    }
+
+    static void barsOnLight(Window w, boolean light) {
+        WindowInsetsController c = w.getInsetsController();
+        int both = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+        if (c != null) c.setSystemBarsAppearance(light ? both : 0, both);
+    }
+
+    /** What bars, cutouts and the keyboard cover of the window. */
+    static Rect covered(WindowInsets insets) {
+        Insets now = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime() | WindowInsets.Type.displayCutout());
+        // Some devices report no cutout while the status bar is hidden.
+        Insets all = Insets.max(now, insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout()));
+        return new Rect(all.left, all.top, all.right, all.bottom);
+    }
+
+    static void describeState(View v, CharSequence state) {
+        v.setStateDescription(state);
+    }
+
+    // ---- Android 12, API 31 ----
+
+    /** Colors from one circle to another. */
+    static Shader between(float x0, float y0, float r0, float x1, float y1, float r1, int[] colors, float[] at) {
+        long[] wide = new long[colors.length];
+        for (int i = 0; i < wide.length; i++) wide[i] = Color.pack(colors[i]);
+        return new RadialGradient(x0, y0, r0, x1, y1, r1, wide, at, Shader.TileMode.CLAMP);
+    }
+
+    /** A blurred picture of what is drawn, made by the graphics processor. */
+    @TargetApi(31)
+    static final class Softened {
+        private final RenderNode node = new RenderNode("blood blur");
+
+        /** Draws what {@code content} draws, which must stay within {@code reach}. */
+        void draw(Canvas canvas, RectF reach, float sigma, Consumer<Canvas> content) {
+            int w = (int) reach.width(), h = (int) reach.height();
+            node.setPosition(0, 0, w, h);
+            float radius = Math.max((sigma - 0.5f) / LookPainter.SIGMA, 0.01f);
+            node.setRenderEffect(RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.DECAL));
+            RecordingCanvas c = node.beginRecording(w, h);
+            try {
+                c.translate(-reach.left, -reach.top);
+                content.accept(c);
+            } finally {
+                node.endRecording();
+            }
+            canvas.save();
+            canvas.translate(reach.left, reach.top);
+            canvas.drawRenderNode(node);
+            canvas.restore();
+        }
+    }
+
+    // ---- Android 13, API 33 ----
+
+    /**
+     * Hears of the back button while an overlay is open. The system asks beforehand who wants to
+     * know; while nobody does, it may show where back leads to.
+     */
+    @TargetApi(33)
+    static final class Back {
+        private final OnBackInvokedDispatcher to;
+        private final OnBackInvokedCallback callback;
+
+        private Back(OnBackInvokedDispatcher to, Runnable then) {
+            this.to = to;
+            callback = then::run;
+            to.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+        }
+
+        /** Returns null for a view that is in no window. */
+        static Back listen(View v, Runnable then) {
+            OnBackInvokedDispatcher to = v.findOnBackInvokedDispatcher();
+            return to != null ? new Back(to, then) : null;
+        }
+
+        void stop() {
+            to.unregisterOnBackInvokedCallback(callback);
+        }
+    }
+
+    // ---- Android 15, API 35 ----
+
+    /** Has lines break by the advances of their letters, as they were measured, and not by the ink. */
+    static void breakByAdvance(StaticLayout.Builder b) {
+        b.setUseBoundsForWidth(false);
+        b.setShiftDrawingOffsetForStartOverhang(false);
+    }
+
+    /** Whether the device has this version of Android at least. */
+    static boolean has(int api) {
+        return Build.VERSION.SDK_INT >= api;
+    }
+}

@@ -1,0 +1,113 @@
+package blood.host;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Reads the wire format, which {@code native/wire.blood} writes: little endian numbers, texts as
+ * UTF-8 with their length in front, and colors as {@code 0xRRGGBBAA}. The numbers here are those of
+ * {@code desktop/host/bn_wire.h}.
+ *
+ * <p>Reading past the end throws {@link java.nio.BufferUnderflowException}.
+ */
+final class Wire {
+    static final int VERSION = 2;
+
+    /** Operations of an update. */
+    static final int END = 0, CREATE = 1, REMOVE = 2, MOVE = 3, FRAME = 4, LOOK = 5, CONTENT = 6, WANTS = 7, ACCESS = 8, EXTENT = 9,
+            FOCUS = 20, BLUR = 21, REVEAL = 22, SCROLL_TO = 23, SELECT = 24, TITLE = 25, COPY = 26, OPEN_URL = 27, RESIZE = 28,
+            MINIMIZE = 29, MAXIMIZE = 30, FULLSCREEN = 31;
+
+    /** Kinds of nodes. */
+    static final int VIEW = 0, TEXT = 1, IMAGE = 2, SCROLL = 3, INPUT = 4, CANVAS = 5, CONTROL = 6;
+
+    /** What a node wants to hear of, and how it behaves. */
+    static final int WANTS_PRESS = 1, WANTS_HOVER = 2, WANTS_ACTIVE = 4, WANTS_FOCUS = 8, WANTS_KEYS = 16, WANTS_POINTER = 32,
+            WANTS_WHEEL = 64, WANTS_CONTEXT = 128, WANTS_DROP = 256, WANTS_SCROLL = 512, FOCUSABLE = 1024, TAB_STOP = 2048,
+            DISABLED = 4096;
+
+    /** Held modifier keys. */
+    static final int SHIFT = 1, CTRL = 2, ALT = 4, SUPER = 8;
+
+    /** The window's own node. */
+    static final long ROOT = 1;
+
+    private final ByteBuffer in;
+
+    Wire(byte[] bytes) {
+        in = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    int u8() { return in.get() & 0xff; }
+    boolean flag() { return in.get() != 0; }
+    int u16() { return in.getShort() & 0xffff; }
+    int u32() { return in.getInt(); }
+    long u64() { return in.getLong(); }
+    float f32() { return in.getFloat(); }
+    double f64() { return in.getDouble(); }
+
+    byte[] bytes() {
+        int n = u32();
+        if (n < 0 || n > in.remaining()) throw new java.nio.BufferUnderflowException();
+        byte[] out = new byte[n];
+        in.get(out);
+        return out;
+    }
+
+    String str() {
+        return new String(bytes(), StandardCharsets.UTF_8);
+    }
+
+    /** A color as Android has it, {@code 0xAARRGGBB}. */
+    int color() {
+        return Integer.rotateRight(u32(), 8);
+    }
+
+    float[] floats(int n) {
+        float[] out = new float[n];
+        for (int i = 0; i < n; i++) out[i] = f32();
+        return out;
+    }
+
+    /** Colors along a gradient: how many, then each with its place. */
+    Stops stops() {
+        int n = u16();
+        if (n * 8 > in.remaining()) throw new java.nio.BufferUnderflowException();
+        Stops s = new Stops(n);
+        for (int i = 0; i < n; i++) {
+            s.colors[i] = color();
+            s.at[i] = f32();
+        }
+        return s;
+    }
+
+    /** At least two colors in order along a line from 0 to 1, as Android's shaders want them. */
+    static final class Stops {
+        int[] colors;
+        float[] at;
+
+        Stops(int n) {
+            colors = new int[n];
+            at = new float[n];
+        }
+
+        /** Places in order and within the line; a single color stands for a line of one color. */
+        Stops tidy() {
+            int n = colors.length;
+            Stops s = new Stops(Math.max(n, 2));
+            if (n == 0) {
+                s.at[1] = 1;
+                return s;
+            }
+            float last = 0;
+            for (int i = 0; i < s.colors.length; i++) {
+                int from = Math.min(i, n - 1);
+                last = Math.min(Math.max(at[from], last), 1);
+                s.colors[i] = colors[from];
+                s.at[i] = last;
+            }
+            return s;
+        }
+    }
+}

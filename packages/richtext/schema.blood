@@ -1,0 +1,484 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/model/schema.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Schemas and their node and mark types.
+namespace richtext
+
+/// The node and mark types a document may hold. Its types are small values that carry what is
+/// asked most (whether a node is a leaf, inline, ...); names, attributes and content rules are
+/// read with the schema at hand.
+pub struct Schema {
+    priv id: u32
+    priv nodes: Vec<NodeTypeData>
+    priv marks: Vec<MarkTypeData>
+    priv top: u64
+    priv text: u64
+    priv linebreak: Option<u64>
+    priv matches: Vec<MatchState>
+}
+
+/// A node type of a schema. Two schemas made from the same spec have the same types.
+@derive(Copy, Eq, Hash, Show) pub struct NodeType { priv schema: u32, priv index: u32, priv start: u32, priv bits: u32 }
+
+/// A mark type of a schema.
+@derive(Copy, Eq, Hash, Show) pub struct MarkType { priv schema: u32, priv index: u32, priv bits: u32 }
+
+priv struct NodeTypeData {
+    spec: NodeSpec
+    kind: NodeType
+    groups: Vec<str>
+    /// The marks its content allows, unless it allows all.
+    marks: Vec<u32> = []
+    /// See `rank_fills`.
+    fill_rank: u32 = NO_FILL
+}
+
+priv struct MarkTypeData { spec: MarkSpec, kind: MarkType, excluded: Vec<u32> = [] }
+
+priv const TEXT: u32 = 1
+priv const INLINE: u32 = 2
+priv const INLINE_CONTENT: u32 = 4
+priv const LEAF: u32 = 8
+priv const ATOM: u32 = 16
+priv const ISOLATING: u32 = 32
+priv const SELECTABLE: u32 = 64
+priv const CODE: u32 = 128
+priv const DEFINING_CONTEXT: u32 = 256
+priv const DEFINING_CONTENT: u32 = 512
+priv const REQUIRED_ATTRS: u32 = 1024
+priv const DRAGGABLE: u32 = 2048
+priv const PRE: u32 = 4096
+priv const ALL_MARKS: u32 = 8192
+
+priv const INCLUSIVE: u32 = 1
+priv const KEEP_ON_SPLIT: u32 = 2
+priv const MARK_CODE: u32 = 4
+priv const EXITABLE: u32 = 8
+priv const SPANNING: u32 = 16
+
+priv fn bit(on: bool, flag: u32) -> u32 { if on { flag } else { 0 } }
+
+priv fn node_bits(n: NodeSpec) -> u32 {
+    let text = n.name == "text"
+    let required = n.attrs.any({ a => a.default is .None })
+    let pre = n.whitespace == .Pre || (n.whitespace == .Auto && n.code)
+    bit(text, TEXT) | bit(text || n.inline, INLINE) | bit(n.atom, ATOM) | bit(n.isolating, ISOLATING)
+        | bit(n.selectable, SELECTABLE) | bit(n.code, CODE) | bit(required, REQUIRED_ATTRS)
+        | bit(n.defining || n.defining_as_context, DEFINING_CONTEXT)
+        | bit(n.defining || n.defining_for_content, DEFINING_CONTENT)
+        | bit(n.draggable, DRAGGABLE) | bit(pre, PRE)
+}
+
+priv fn mark_bits(m: MarkSpec) -> u32 {
+    bit(m.inclusive, INCLUSIVE) | bit(m.keep_on_split, KEEP_ON_SPLIT) | bit(m.code, MARK_CODE)
+        | bit(m.exitable, EXITABLE) | bit(m.spanning, SPANNING)
+}
+
+@overflow(wrap)
+priv fn hash_text(h: u32, text: str) -> u32 {
+    let bytes: [u8] = text
+    let out = h
+    for b in bytes { out = (out ^ b.to_u32()) * 0x01000193 }
+    (out ^ 0xff) * 0x01000193
+}
+
+@overflow(wrap)
+priv fn hash_bits(h: u32, bits: u32) -> u32 { ((h ^ bits) * 0x01000193) ^ (bits >> 7) }
+
+/// Tells the types of different schemas apart.
+priv fn schema_id(spec: SchemaSpec) -> u32 {
+    let h = hash_text(0x811c9dc5, spec.top_node)
+    for n in spec.nodes {
+        h = hash_bits(hash_text(hash_text(hash_text(h, n.name), n.content), n.group), node_bits(n))
+        h = hash_text(h, n.marks ?? "all")
+        h = hash_attrs(h, n.attrs)
+    }
+    for m in spec.marks {
+        h = hash_bits(hash_text(hash_text(h, m.name), m.group), mark_bits(m))
+        h = hash_text(h, m.excludes ?? "itself")
+        h = hash_attrs(h, m.attrs)
+    }
+    h
+}
+
+priv fn hash_attrs(h: u32, attrs: Vec<AttrSpec>) -> u32 {
+    let out = h
+    for a in attrs {
+        out = hash_text(hash_text(out, a.name), match a.default { .Some(v) => std.json.encode(v), .None => "" })
+        out = hash_text(hash_bits(out, bit(a.keep_on_split, 1)), "${a.kind}")
+    }
+    out
+}
+
+priv fn spec_error(message: str) -> Error { .Spec { message: message.clone() } }
+
+/// The marks `names` lists, by name or group.
+priv fn gather_marks(marks: Vec<MarkTypeData>, names: str) -> Vec<u32> fails { Error } {
+    let out: Vec<u32> = []
+    for name in names.split_whitespace() {
+        let found = false
+        for i in 0..marks.len() {
+            if marks[i].spec.name == name {
+                out.push(i.to_u32())
+                found = true
+            }
+        }
+        if found { continue }
+        for i in 0..marks.len() {
+            if name == "_" || marks[i].spec.group.split_whitespace().contains(name) {
+                out.push(i.to_u32())
+                found = true
+            }
+        }
+        if !found { fail spec_error("Unknown mark type: '$name'") }
+    }
+    out
+}
+
+/// Builds a schema: compiles every content expression and checks that the spec holds together.
+pub fn Schema.new(move spec: SchemaSpec) -> Schema fails { Error } {
+    let id = schema_id(spec)
+    let nodes: Vec<NodeTypeData> = []
+    let linebreak: Option<u64> = .None
+    for n in spec.nodes {
+        if nodes.any({ d => d.spec.name == n.name }) { fail spec_error("Node type ${n.name} is defined twice") }
+        if n.linebreak_replacement {
+            if linebreak is .Some(_) { fail spec_error("Multiple linebreak nodes defined") }
+            if !n.inline || n.content.trim() != "" { fail spec_error("Linebreak replacement nodes must be inline leaf nodes") }
+            linebreak = .Some(nodes.len())
+        }
+        let kind = NodeType { schema: id, index: nodes.len().to_u32(), start: 0, bits: node_bits(n) }
+        nodes.push(NodeTypeData { spec: n.clone(), kind, groups: n.group.split_whitespace() })
+    }
+    let marks: Vec<MarkTypeData> = []
+    for m in spec.marks {
+        if nodes.any({ d => d.spec.name == m.name }) { fail spec_error("${m.name} can not be both a node and a mark") }
+        if marks.any({ d => d.spec.name == m.name }) { fail spec_error("Mark type ${m.name} is defined twice") }
+        let kind = MarkType { schema: id, index: marks.len().to_u32(), bits: mark_bits(m) }
+        marks.push(MarkTypeData { spec: m.clone(), kind })
+    }
+    let .Some(top) = nodes.find_index({ d => d.spec.name == spec.top_node }) else {
+        fail spec_error("Schema is missing its top node type ('${spec.top_node}')")
+    }
+    let .Some(text) = nodes.find_index({ d => d.spec.name == "text" }) else {
+        fail spec_error("Every schema needs a 'text' type")
+    }
+    if nodes[text].spec.attrs.len() > 0 { fail spec_error("The text node type should not have attributes") }
+
+    let matches: Vec<MatchState> = [MatchState { valid_end: true }]
+    let starts: Vec<u32> = []
+    for i in 0..nodes.len() {
+        let content = nodes[i].spec.content.trim()
+        // Types with the same expression share its states.
+        let before = nodes.find_index({ d => d.spec.content.trim() == content }) ?? i
+        starts.push(if before < i { starts[before] } else { compile_content(nodes[i].spec.name, content, nodes, mut matches)? })
+    }
+    for i in 0..nodes.len() {
+        let start = starts[i]
+        let next = matches[start.to_u64()].next.view_of()
+        let inline = next.len > 0 && nodes[next[0].kind.to_u64()].kind.is_inline()
+        let all = match nodes[i].spec.marks { .Some(names) => names == "_", .None => inline }
+        let bits = nodes[i].kind.bits | bit(inline, INLINE_CONTENT) | bit(start == 0, LEAF | ATOM) | bit(all, ALL_MARKS)
+        let allowed = if all { [] } else { gather_marks(marks, nodes[i].spec.marks ?? "")? }
+        nodes[i].kind = NodeType { start, bits, ..nodes[i].kind }
+        nodes[i].marks = allowed
+    }
+    for i in 0..marks.len() {
+        let excluded: Vec<u32> = match marks[i].spec.excludes {
+            .None => [i.to_u32()],
+            .Some(names) => gather_marks(marks, names)?,
+        }
+        marks[i].excluded = excluded
+    }
+    let s = Schema { id, nodes, marks, top, text, linebreak, matches }
+    rank_fills(mut s)
+    s
+}
+
+/// A schema from ProseMirror's JSON shape (see [[richtext.SchemaSpec.from_json]]).
+pub fn Schema.from_json(json: std.json.Value) -> Schema fails { Error } {
+    Schema.new(SchemaSpec.from_json(json)?)?
+}
+
+/// The spec the schema was made from.
+pub fn Schema.spec(s: Schema) -> SchemaSpec {
+    SchemaSpec {
+        nodes: s.nodes.map({ d => d.spec.clone() }),
+        marks: s.marks.map({ d => d.spec.clone() }),
+        top_node: s.nodes[s.top].spec.name.clone(),
+    }
+}
+
+pub fn Schema.node_type(s: Schema, name: str) -> Option<NodeType> {
+    for d in s.nodes {
+        if d.spec.name == name { return .Some(d.kind) }
+    }
+    .None
+}
+
+pub fn Schema.mark_type(s: Schema, name: str) -> Option<MarkType> {
+    for d in s.marks {
+        if d.spec.name == name { return .Some(d.kind) }
+    }
+    .None
+}
+
+/// The node types in the spec's order.
+pub fn Schema.node_types(s: Schema) -> Vec<NodeType> { s.nodes.map({ d => d.kind }) }
+
+/// The mark types in the spec's order, which is the order of mark sets.
+pub fn Schema.mark_types(s: Schema) -> Vec<MarkType> { s.marks.map({ d => d.kind }) }
+
+/// The type of whole documents.
+pub fn Schema.top_node_type(s: Schema) -> NodeType { s.nodes[s.top].kind }
+
+pub fn Schema.text_type(s: Schema) -> NodeType { s.nodes[s.text].kind }
+
+/// The inline leaf that stands for line breaks in code, if there is one.
+pub fn Schema.linebreak_replacement(s: Schema) -> Option<NodeType> {
+    match s.linebreak { .Some(i) => .Some(s.nodes[i].kind), .None => .None }
+}
+
+/// A text node. An empty one is not valid: fragments drop it and [[richtext.Node.check]] refuses it.
+pub fn Schema.text(s: Schema, text: str, move marks: Vec<Mark>) -> Node {
+    new_text(s.text_type(), text.clone(), mark_set(move marks))
+}
+
+/// A node of the type `name`. Missing attributes get their defaults and all are checked; the
+/// content is not, see [[richtext.Node.check]].
+pub fn Schema.node(s: Schema, name: str, move attrs: Attrs, move content: Fragment, move marks: Vec<Mark>) -> Node fails { Error } {
+    let .Some(kind) = s.node_type(name) else { fail .UnknownType { name: name.clone() } }
+    let node = kind.create(s, move attrs, move content, move marks)?
+    kind.check_attrs(s, node.attrs)?
+    node
+}
+
+/// A mark of the type `name`. Missing attributes get their defaults and all are checked.
+pub fn Schema.mark(s: Schema, name: str, move attrs: Attrs) -> Mark fails { Error } {
+    let .Some(kind) = s.mark_type(name) else { fail .UnknownType { name: name.clone() } }
+    kind.create(s, attrs)?
+}
+
+// Node types.
+
+priv fn Schema.data(s: Schema, kind: NodeType) -> view NodeTypeData { s.nodes[kind.index.to_u64()] }
+priv fn Schema.mark_data(s: Schema, kind: MarkType) -> view MarkTypeData { s.marks[kind.index.to_u64()] }
+
+pub fn NodeType.name(k: NodeType, schema: Schema) -> view str from { schema } { schema.nodes[k.index.to_u64()].spec.name }
+pub fn NodeType.spec(k: NodeType, schema: Schema) -> view NodeSpec from { schema } { schema.nodes[k.index.to_u64()].spec }
+/// Its place among the schema's node types.
+pub fn NodeType.index(k: NodeType) -> u64 { k.index.to_u64() }
+pub fn NodeType.is_in_group(k: NodeType, schema: Schema, group: str) -> bool { schema.data(k).groups.contains(group) }
+
+pub fn NodeType.is_text(k: NodeType) -> bool { (k.bits & TEXT) != 0 }
+pub fn NodeType.is_inline(k: NodeType) -> bool { (k.bits & INLINE) != 0 }
+pub fn NodeType.is_block(k: NodeType) -> bool { (k.bits & INLINE) == 0 }
+/// Whether its content is inline.
+pub fn NodeType.inline_content(k: NodeType) -> bool { (k.bits & INLINE_CONTENT) != 0 }
+/// Whether it is a block of inline content.
+pub fn NodeType.is_textblock(k: NodeType) -> bool { k.is_block() && k.inline_content() }
+/// Whether it allows no content.
+pub fn NodeType.is_leaf(k: NodeType) -> bool { (k.bits & LEAF) != 0 }
+/// Whether it is a leaf, or edited as a unit though it has content.
+pub fn NodeType.is_atom(k: NodeType) -> bool { (k.bits & ATOM) != 0 }
+pub fn NodeType.is_code(k: NodeType) -> bool { (k.bits & CODE) != 0 }
+pub fn NodeType.is_isolating(k: NodeType) -> bool { (k.bits & ISOLATING) != 0 }
+/// Whether a node selection may select it.
+pub fn NodeType.is_selectable(k: NodeType) -> bool { (k.bits & SELECTABLE) != 0 }
+pub fn NodeType.is_draggable(k: NodeType) -> bool { (k.bits & DRAGGABLE) != 0 }
+/// Whether it is kept when its content is replaced.
+pub fn NodeType.is_defining_as_context(k: NodeType) -> bool { (k.bits & DEFINING_CONTEXT) != 0 }
+/// Whether it comes along when its content is pasted elsewhere.
+pub fn NodeType.is_defining_for_content(k: NodeType) -> bool { (k.bits & DEFINING_CONTENT) != 0 }
+/// Whether it is defining in either sense.
+pub fn NodeType.is_defining(k: NodeType) -> bool { (k.bits & (DEFINING_CONTEXT | DEFINING_CONTENT)) != 0 }
+/// Whether white space in its content is kept.
+pub fn NodeType.keeps_whitespace(k: NodeType) -> bool { (k.bits & PRE) != 0 }
+/// Whether some attribute has no default.
+pub fn NodeType.has_required_attrs(k: NodeType) -> bool { (k.bits & REQUIRED_ATTRS) != 0 }
+/// Whether a node of this type can be made from nothing.
+priv fn is_generatable(k: NodeType) -> bool { (k.bits & (TEXT | REQUIRED_ATTRS)) == 0 }
+
+/// The match its content starts from.
+pub fn NodeType.content_match(k: NodeType) -> ContentMatch { ContentMatch { schema: k.schema, state: k.start } }
+
+priv fn fill_attrs(specs: Vec<AttrSpec>, given: Attrs) -> Attrs fails { Error } {
+    let out = Attrs.new()
+    for a in specs {
+        if given.get_view(a.name) is .Some(v) { out.set(a.name, v.to_owned()) }
+        else if a.default is .Some(v) { out.set(a.name, v.clone()) }
+        else { fail .Attr { message: "No value supplied for attribute ${a.name}" } }
+    }
+    out
+}
+
+priv fn attr_accepts(a: AttrSpec, value: std.json.Value) -> bool {
+    if value.is_null() && a.default == .Some(std.json.Value.Null) { return true }
+    match a.kind {
+        .Any => true,
+        .Str => value.is_str(),
+        .Number => value.is_number(),
+        .Bool => value.is_bool(),
+    }
+}
+
+priv fn check_attr_values(specs: Vec<AttrSpec>, attrs: Attrs, what: str, name: str) fails { Error } {
+    for given in attrs.items() {
+        if !specs.any({ a => a.name == given.name }) {
+            fail .Attr { message: "Unsupported attribute ${given.name} for $what of type $name" }
+        }
+    }
+    for a in specs {
+        let .Some(value) = attrs.get_view(a.name) else {
+            fail .Attr { message: "No value supplied for attribute ${a.name} of $what $name" }
+        }
+        if !attr_accepts(a, value) {
+            let text = std.json.encode(value)
+            fail .Attr { message: "Invalid value for attribute ${a.name} of $what $name: expected ${a.kind}, got $text" }
+        }
+    }
+}
+
+/// Its attributes at their defaults; none when one is required.
+pub fn NodeType.default_attrs(k: NodeType, schema: Schema) -> Option<Attrs> {
+    (try fill_attrs(schema.data(k).spec.attrs, Attrs.new())).ok()
+}
+
+/// `attrs` with the defaults of those it lacks. Ones the type does not have are dropped.
+pub fn NodeType.compute_attrs(k: NodeType, schema: Schema, attrs: Attrs) -> Attrs fails { Error } {
+    fill_attrs(schema.data(k).spec.attrs, attrs)?
+}
+
+/// Fails unless `attrs` has every attribute of the type, no other, and each with a value it allows.
+pub fn NodeType.check_attrs(k: NodeType, schema: Schema, attrs: Attrs) fails { Error } {
+    let spec = k.spec(schema)
+    check_attr_values(spec.attrs, attrs, "node", spec.name)?
+}
+
+/// The attributes the second half gets when a node with `attrs` is split: those kept on a split,
+/// and the defaults of the others.
+pub fn NodeType.split_attrs(k: NodeType, schema: Schema, attrs: Attrs) -> Attrs {
+    let kept = Attrs.new()
+    for a in schema.data(k).spec.attrs {
+        if a.keep_on_split && attrs.get_view(a.name) is .Some(v) { kept.set(a.name, v.to_owned()) }
+    }
+    k.compute_attrs(schema, kept) ?? attrs.clone()
+}
+
+/// Whether `content` is valid in it, marks included.
+pub fn NodeType.valid_content(k: NodeType, schema: Schema, content: Fragment) -> bool {
+    let .Some(end) = k.content_match().match_fragment(schema, content, 0, content.len()) else { return false }
+    if !end.valid_end(schema) { return false }
+    for child in content.nodes {
+        if !k.allows_marks(schema, child.marks) { return false }
+    }
+    true
+}
+
+pub fn NodeType.check_content(k: NodeType, schema: Schema, content: Fragment) fails { Error } {
+    if !k.valid_content(schema, content) { fail content_error(k, schema, content) }
+}
+
+priv fn content_error(k: NodeType, schema: Schema, content: Fragment) -> Error {
+    .Content { message: "Invalid content for node ${k.name(schema)}: ${content.debug(schema)}" }
+}
+
+/// Whether marks of type `mark` are allowed in its content.
+pub fn NodeType.allows_mark_type(k: NodeType, schema: Schema, mark: MarkType) -> bool {
+    if (k.bits & ALL_MARKS) != 0 { return true }
+    schema.data(k).marks.contains(mark.index)
+}
+
+pub fn NodeType.allows_marks(k: NodeType, schema: Schema, marks: Vec<Mark>) -> bool {
+    for m in marks {
+        if !k.allows_mark_type(schema, m.kind) { return false }
+    }
+    true
+}
+
+/// Those of `marks` that are allowed in its content.
+pub fn NodeType.allowed_marks(k: NodeType, schema: Schema, marks: Vec<Mark>) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for m in marks {
+        if k.allows_mark_type(schema, m.kind) { out.push(m.clone()) }
+    }
+    out
+}
+
+/// Whether the content of the two may be joined.
+pub fn NodeType.compatible_content(k: NodeType, schema: Schema, other: NodeType) -> bool {
+    k == other || k.content_match().compatible(schema, other.content_match())
+}
+
+/// A node of this type. Missing attributes get their defaults; neither they nor the content are
+/// checked, see [[richtext.Node.check]].
+pub fn NodeType.create(k: NodeType, schema: Schema, move attrs: Attrs, move content: Fragment, move marks: Vec<Mark>) -> Node fails { Error } {
+    if k.is_text() { fail spec_error("Text nodes are made with Schema.text") }
+    new_node(k, k.compute_attrs(schema, attrs)?, move content, mark_set(move marks))
+}
+
+/// As `create`, with the attributes and the content checked.
+pub fn NodeType.create_checked(k: NodeType, schema: Schema, move attrs: Attrs, move content: Fragment, move marks: Vec<Mark>) -> Node fails { Error } {
+    k.check_content(schema, content)?
+    let node = k.create(schema, move attrs, move content, move marks)?
+    k.check_attrs(schema, node.attrs)?
+    node
+}
+
+/// A node of this type whose content is `content` and what the type requires before and after it.
+/// None when that cannot be made up, or a required attribute is missing.
+pub fn NodeType.create_and_fill(k: NodeType, schema: Schema, attrs: Attrs, move content: Fragment, move marks: Vec<Mark>) -> Option<Node> {
+    if k.is_text() { return .None }
+    let all = (try k.compute_attrs(schema, attrs)).ok()?
+    let start = k.content_match()
+    let inner = Fragment.new()
+    let rank = NO_FILL
+    if content.size() > 0 { inner = start.fill_before(schema, content, false, 0)? } else { rank = fill_rank(schema, k) }
+    inner.append(move content)
+    let end = start.match_fragment(schema, inner, 0, inner.len())?
+    inner.append(fill_below(end, schema, Fragment.new(), true, 0, rank)?)
+    .Some(new_node(k, all, inner, mark_set(move marks)))
+}
+
+// Mark types.
+
+pub fn MarkType.name(k: MarkType, schema: Schema) -> view str from { schema } { schema.marks[k.index.to_u64()].spec.name }
+pub fn MarkType.spec(k: MarkType, schema: Schema) -> view MarkSpec from { schema } { schema.marks[k.index.to_u64()].spec }
+/// Its place among the schema's mark types, which is its place in mark sets.
+pub fn MarkType.rank(k: MarkType) -> u64 { k.index.to_u64() }
+/// Whether text typed at its end gets it.
+pub fn MarkType.is_inclusive(k: MarkType) -> bool { (k.bits & INCLUSIVE) != 0 }
+/// Whether it carries on into the new block when a block is split.
+pub fn MarkType.is_kept_on_split(k: MarkType) -> bool { (k.bits & KEEP_ON_SPLIT) != 0 }
+pub fn MarkType.is_code(k: MarkType) -> bool { (k.bits & MARK_CODE) != 0 }
+/// Whether an arrow key at its end leaves it.
+pub fn MarkType.is_exitable(k: MarkType) -> bool { (k.bits & EXITABLE) != 0 }
+/// Whether one element spans several nodes when it is written out.
+pub fn MarkType.is_spanning(k: MarkType) -> bool { (k.bits & SPANNING) != 0 }
+
+/// A mark of this type. Missing attributes get their defaults and all are checked.
+pub fn MarkType.create(k: MarkType, schema: Schema, attrs: Attrs) -> Mark fails { Error } {
+    let mark = Mark { kind: k, attrs: fill_attrs(schema.mark_data(k).spec.attrs, attrs)? }
+    k.check_attrs(schema, mark.attrs)?
+    mark
+}
+
+/// Fails unless `attrs` has every attribute of the type, no other, and each with a value it allows.
+pub fn MarkType.check_attrs(k: MarkType, schema: Schema, attrs: Attrs) fails { Error } {
+    let spec = k.spec(schema)
+    check_attr_values(spec.attrs, attrs, "mark", spec.name)?
+}
+
+/// Whether adding a mark of this type takes away marks of type `other`.
+pub fn MarkType.excludes(k: MarkType, schema: Schema, other: MarkType) -> bool {
+    k.schema == other.schema && schema.mark_data(k).excluded.contains(other.index)
+}
+
+/// The mark of this type in `set`.
+pub fn MarkType.find_in(k: MarkType, set: Vec<Mark>) -> Option<view Mark> {
+    for i in 0..set.len() {
+        if set[i].kind == k { return .Some(set[i]) }
+    }
+    .None
+}
+
+/// `set` without marks of this type.
+pub fn MarkType.remove_from_set(k: MarkType, set: Vec<Mark>) -> Vec<Mark> { set.filter({ m => m.kind != k }) }

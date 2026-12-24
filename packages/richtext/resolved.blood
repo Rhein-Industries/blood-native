@@ -1,0 +1,205 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/model/resolved.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Positions with the path of nodes that leads to them, and ranges of children.
+namespace richtext
+
+/// A position in a document and the nodes it is in: depth 0 is the document, `depth` the innermost.
+/// It borrows the document, which cannot change while it is in use.
+pub struct ResolvedPos {
+    pub pos: u64
+    /// The depth of its parent.
+    pub depth: u64
+    /// Its offset in its parent's content.
+    pub parent_offset: u64
+    priv nodes: Vec<view Node>
+    /// For each depth, the child the position is in or before, with its position in the document.
+    priv path: Vec<ChildAt>
+}
+
+/// Finds the nodes `pos` is in.
+pub fn Node.resolve(doc: Node, pos: u64) -> ResolvedPos fails { Error } {
+    if pos > doc.content.size { fail .Position { pos, size: doc.content.size } }
+    resolve_in(doc, pos)
+}
+
+/// As `resolve`, with a position past the end taken as the end.
+priv fn resolve_in(doc: Node, pos: u64) -> ResolvedPos {
+    let nodes: Vec<view Node> = []
+    let path: Vec<ChildAt> = []
+    let node: view Node = doc
+    let at = std.num.min<u64>(pos, doc.content.size)
+    let start: u64 = 0
+    let offset = at
+    loop {
+        let here = node.content.find_child(offset)
+        nodes.push(node)
+        path.push(ChildAt { index: here.index, start: start + here.start })
+        if here.start == offset { break }
+        let child: view Node = node.content.nodes[here.index]
+        if child.is_text() { break }
+        offset = offset - here.start - 1
+        start += here.start + 1
+        node = child
+    }
+    ResolvedPos { pos: at, depth: path.len() - 1, parent_offset: offset, nodes, path }
+}
+
+/// The node at `depth`: 0 is the document.
+pub fn ResolvedPos.node(p: ResolvedPos, depth: u64) -> view Node { p.nodes[depth] }
+/// The innermost node it is in.
+pub fn ResolvedPos.parent(p: ResolvedPos) -> view Node { p.nodes[p.depth] }
+pub fn ResolvedPos.doc(p: ResolvedPos) -> view Node { p.nodes[0] }
+/// Its place among the children of the node at `depth`.
+pub fn ResolvedPos.index(p: ResolvedPos, depth: u64) -> u64 { p.path[depth].index }
+
+/// The place after it among the children of the node at `depth`: past the child it is in.
+pub fn ResolvedPos.index_after(p: ResolvedPos, depth: u64) -> u64 {
+    if depth == p.depth && p.text_offset() == 0 { p.index(depth) } else { p.index(depth) + 1 }
+}
+
+/// Where the content of the node at `depth` starts.
+pub fn ResolvedPos.start(p: ResolvedPos, depth: u64) -> u64 { if depth == 0 { 0 } else { p.path[depth - 1].start + 1 } }
+/// Where the content of the node at `depth` ends.
+pub fn ResolvedPos.end(p: ResolvedPos, depth: u64) -> u64 { p.start(depth) + p.node(depth).content.size }
+
+/// The position before the node at `depth`, which is not 0. One deeper than its own depth it is the
+/// position itself.
+pub fn ResolvedPos.before(p: ResolvedPos, depth: u64) -> u64 { if depth == p.depth + 1 { p.pos } else { p.path[depth - 1].start } }
+
+/// The position after the node at `depth`, which is not 0. One deeper than its own depth it is the
+/// position itself.
+pub fn ResolvedPos.after(p: ResolvedPos, depth: u64) -> u64 {
+    if depth == p.depth + 1 { p.pos } else { p.path[depth - 1].start + p.node(depth).size() }
+}
+
+/// How far it is in a text; 0 between nodes.
+pub fn ResolvedPos.text_offset(p: ResolvedPos) -> u64 { p.pos - p.path[p.depth].start }
+
+/// The node right after it, a text from it on.
+pub fn ResolvedPos.node_after(p: ResolvedPos) -> Option<Node> {
+    let child = p.parent().content.get_view(p.index(p.depth))?
+    .Some(if p.text_offset() > 0 { child.cut(p.text_offset(), child.size()) } else { child.to_owned() })
+}
+
+/// The node right before it, a text up to it.
+pub fn ResolvedPos.node_before(p: ResolvedPos) -> Option<Node> {
+    let index = p.index(p.depth)
+    if p.text_offset() > 0 { return .Some(p.parent().child(index).cut(0, p.text_offset())) }
+    if index == 0 { return .None }
+    .Some(p.parent().child(index - 1).to_owned())
+}
+
+/// The type of the node right after it.
+priv fn kind_after(p: ResolvedPos) -> Option<NodeType> {
+    let child = p.parent().content.get_view(p.index(p.depth))?
+    .Some(child.kind)
+}
+
+/// The type of the node right before it.
+priv fn kind_before(p: ResolvedPos) -> Option<NodeType> {
+    let index = p.index(p.depth)
+    if p.text_offset() > 0 { return .Some(p.parent().child(index).kind) }
+    if index == 0 { return .None }
+    .Some(p.parent().child(index - 1).kind)
+}
+
+/// Where the child `index` of the node at `depth` starts.
+pub fn ResolvedPos.pos_at_index(p: ResolvedPos, index: u64, depth: u64) -> u64 { p.start(depth) + p.node(depth).content.offset_at(index) }
+
+/// `marks` without those that end at their text's end, unless `next` has them too.
+priv fn continuing_marks(marks: Vec<Mark>, next: Option<view Node>) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for m in marks {
+        let goes_on = match next { .Some(n) => m.is_in_set(n.marks), .None => false }
+        if m.kind.is_inclusive() || goes_on { out.push(m.clone()) }
+    }
+    out
+}
+
+/// The marks text put here gets: those of the text it is in or after, or before at its parent's
+/// start.
+pub fn ResolvedPos.marks(p: ResolvedPos) -> Vec<Mark> {
+    let parent = p.parent()
+    let index = p.index(p.depth)
+    if parent.content.size == 0 { return [] }
+    if p.text_offset() > 0 { return parent.child(index).marks.clone() }
+    if index == 0 { return continuing_marks(parent.child(0).marks, .None) }
+    continuing_marks(parent.child(index - 1).marks, parent.content.get_view(index))
+}
+
+/// The marks to go on with when the text from here to `end` is deleted; none when no inline node
+/// comes after this position.
+pub fn ResolvedPos.marks_across(p: ResolvedPos, end: ResolvedPos) -> Option<Vec<Mark>> {
+    let .Some(after) = p.parent().content.get_view(p.index(p.depth)) else { return .None }
+    if !after.is_inline() { return .None }
+    let next = end.parent().content.get_view(end.index(end.depth))
+    .Some(continuing_marks(after.marks, next))
+}
+
+/// The depth of the innermost node that holds both this position and `pos`.
+pub fn ResolvedPos.shared_depth(p: ResolvedPos, pos: u64) -> u64 {
+    let depth = p.depth
+    while depth > 0 && !(p.start(depth) <= pos && p.end(depth) >= pos) { depth -= 1 }
+    depth
+}
+
+/// Whether the two have the same parent.
+pub fn ResolvedPos.same_parent(p: ResolvedPos, other: ResolvedPos) -> bool { p.pos - p.parent_offset == other.pos - other.parent_offset }
+
+/// The path as text for people: `blockquote_1/paragraph_0:2`.
+pub fn ResolvedPos.debug(p: ResolvedPos, schema: Schema) -> str {
+    let out = ""
+    for depth in 1..p.depth + 1 {
+        if depth > 1 { out.push("/") }
+        out.push("${p.node(depth).name(schema)}_${p.index(depth - 1)}")
+    }
+    "$out:${p.parent_offset}"
+}
+
+/// The children of one node between two positions: from the child that holds or starts at `from` to
+/// the one that holds or ends at `to`.
+@derive(Copy, Eq, Show) pub struct NodeRange {
+    pub from: u64
+    pub to: u64
+    /// The depth of the node whose children they are.
+    pub depth: u64
+    /// Where the first of them starts.
+    pub start: u64
+    /// Where the last of them ends.
+    pub end: u64
+    pub start_index: u64
+    /// The place after the last of them.
+    pub end_index: u64
+}
+
+/// The children of the node at `depth`, which holds both positions, around them.
+pub fn NodeRange.around(from: ResolvedPos, to: ResolvedPos, depth: u64) -> NodeRange {
+    NodeRange {
+        from: from.pos,
+        to: to.pos,
+        depth,
+        start: from.before(depth + 1),
+        end: to.after(depth + 1),
+        start_index: from.index(depth),
+        end_index: to.index_after(depth),
+    }
+}
+
+/// The blocks around this position and `other`: children of the innermost node that holds both and
+/// is not a textblock.
+pub fn ResolvedPos.block_range(p: ResolvedPos, other: ResolvedPos) -> Option<NodeRange> { p.block_range_where(other) { _ => true } }
+
+/// As `block_range`, of the innermost such node that `accept` takes.
+pub fn ResolvedPos.block_range_where(p: ResolvedPos, other: ResolvedPos, accept: |Node| -> bool) -> Option<NodeRange> {
+    let ordered = p.pos <= other.pos
+    let from: view ResolvedPos = if ordered { p } else { other }
+    let to: view ResolvedPos = if ordered { other } else { p }
+    let skip: u64 = if from.parent().inline_content() || from.pos == to.pos { 1 } else { 0 }
+    let left = from.depth + 1
+    while left > skip {
+        left -= 1
+        let depth = left - skip
+        if to.pos <= from.end(depth) && accept(from.node(depth)) { return .Some(NodeRange.around(from, to, depth)) }
+        if depth == 0 { return .None }
+    }
+    .None
+}

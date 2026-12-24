@@ -1,0 +1,727 @@
+// Ported from nsh crates/nsh-base/src/diff/{controller,mod,view}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A diff view without its drawing: two texts or a patch, what of them shows, and where.
+///
+/// A view keeps a `Viewer`, tells it its size and what a person does, and draws the rows it names:
+///
+///     let v = diffview.viewer(diffview.ViewerOptions {}, 7.8, 20.0)
+///     v.set_texts(old, new)
+///     v.set_size(size)
+///
+/// - To draw: `rows_to_draw`; for each row `row_rect`, `gutter`, `cell` or `label`; then `code_rects` and
+///   `annotations_to_draw`. `read_colors` before, until it returns true.
+/// - For a person: `press`, `drag`, `release`, `set_hover` and `scroll_by`.
+/// - After each: make what `take_scrolls` gives, and call `tick` while it returns true.
+///
+/// All places are in content coordinates: `y` from the top of what scrolls, `x` from the left of the view.
+namespace diffview
+
+/// How a changed line is marked beside its numbers.
+@derive(Copy, Eq, Show)
+pub enum Indicators {
+    /// A colored bar.
+    Bars
+    /// `+` and `-`.
+    Classic
+    None
+}
+
+/// Room around the rows, which scrolls with them.
+@derive(Copy, Eq, Show)
+pub struct Inset { pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0, pub left: f64 = 0.0 }
+
+/// No room is less than none.
+priv fn Inset.within(i: Inset) -> Inset { Inset { top: length(i.top), right: length(i.right), bottom: length(i.bottom), left: length(i.left) } }
+
+/// A length that can be drawn: 0 for one below that, and for one that is no finite number.
+priv fn length(x: f64) -> f64 { if x.is_finite() && x > 0.0 { x } else { 0.0 } }
+
+@derive(Eq, Show)
+pub struct ViewerOptions {
+    pub layout: Layout = .Split
+    /// What is marked within changed lines.
+    pub inline: Inline = .Phrases
+    pub indicators: Indicators = .Bars
+    /// Equal lines shown around each hunk.
+    pub context: u64 = 3
+    /// Hides no equal lines.
+    pub expand_all: bool = false
+    pub line_numbers: bool = true
+    /// Tints changed lines.
+    pub tint_lines: bool = true
+    /// Wraps long lines at their side's width; without it a side scrolls sideways.
+    pub wrap: bool = false
+    /// Lines that differ only in whitespace are equal.
+    pub ignore_whitespace: bool = false
+    /// Colors code by its language. Decorations color it either way.
+    pub highlighting: bool = true
+    /// A language, a file extension or a file's name. A patch without it goes by the files' names.
+    pub language: str = ""
+    /// Shows the header of a patch's only file too; those of several always show.
+    pub file_headers: bool = false
+    /// A press on code selects its line as one on its number does.
+    pub select_on_press: bool = false
+    /// Leaves a line below each hunk for an app's buttons.
+    pub action_rows: bool = false
+    pub inset: Inset = Inset {}
+}
+
+/// Room left and right of numbers and of code.
+pub const PAD: f64 = 8.0
+/// The width of the bar of `Indicators.Bars`.
+pub const BAR: f64 = 3.0
+
+pub struct Viewer {
+    /// Change them with `set_options`.
+    pub options: ViewerOptions = ViewerOptions {}
+    /// The width of a character and the height of a line, as the font draws them: see `set_font`.
+    pub column_width: f64 = 7.8
+    pub line_height: f64 = 20.0
+    pub old: SideText = SideText {}
+    pub new: SideText = SideText {}
+    pub diff: Diff = Diff {}
+    /// A patch's files; none for two texts.
+    pub files: Files = Files {}
+    pub rows: Vec<Row> = []
+    /// Where the rows are, from the top of the first.
+    pub geometry: Geometry = Geometry {}
+    /// The lines selected on their numbers.
+    pub selection: Option<LineRange> = .None
+    /// The code selected as text.
+    pub code_selection: Option<CodeRange> = .None
+    pub size: layout.Size = layout.Size {}
+    pub scroll_x: f64 = 0.0
+    pub scroll_y: f64 = 0.0
+    priv patch: Option<Vec<FilePatch>> = .None
+    priv decorations: Vec<Decoration> = []
+    priv expansions: Expansions = Expansions {}
+    /// The width of a side's code, `PAD` on both sides included.
+    priv code_width: f64 = 0.0
+    /// The columns that lines wrap at.
+    priv wrap: Option<u64> = .None
+    /// How many lines each row wraps into.
+    priv row_lines: Vec<u32> = []
+    priv cards: Cards = Cards {}
+    priv window: Window = Window {}
+    /// The words marked on paired lines, by the old one.
+    priv words: Map<u64, Marks> = Map.new()
+    /// The lines paired in the hunks looked at, from the old and from the new side.
+    priv paired: Set<u64> = Set.new()
+    priv new_of: Map<u64, u64> = Map.new()
+    priv old_of: Map<u64, u64> = Map.new()
+    /// Where a selection of lines extends from.
+    priv anchor: Option<LineAt> = .None
+    priv drag: Option<LineDrag> = .None
+    priv hover: Option<HoverAt> = .None
+    /// Where a selection of code extends from, and whether the pointer is pressed on it.
+    priv code_from: Option<CodeAnchor> = .None
+    priv selecting_code: bool = false
+    priv nav: Option<Nav> = .None
+    priv quiet: Quiet = .Off
+    /// Where to scroll once there is a size.
+    priv jump: Option<Jump> = .None
+    priv scrolls: Vec<Scroll> = []
+}
+
+/// An empty viewer. See `set_font` for the two numbers.
+pub fn viewer(move options: ViewerOptions, column_width: f64, line_height: f64) -> Viewer {
+    let v = Viewer {}
+    v.set_font(column_width, line_height)
+    options.inset = options.inset.within()
+    v.options = move options
+    move v
+}
+
+// What shows.
+
+/// Shows two texts. Returns whether they are others than before, in which case what was selected and
+/// expanded is gone.
+pub fn Viewer.set_texts(mut v: Viewer, old: str, new: str) -> bool {
+    if v.patch.is_none() && v.old.text == old && v.new.text == new { return false }
+    v.patch = .None
+    load_texts(mut v, old, new)
+    true
+}
+
+/// Shows a patch: the lines of its hunks, numbered as in their files. Returns whether it is another than
+/// before, as `set_texts` does.
+pub fn Viewer.set_patch(mut v: Viewer, move files: Vec<FilePatch>) -> bool {
+    let same = if v.patch is .Some(was) { was == files } else { false }
+    if same { return false }
+    v.patch = .Some(move files)
+    load_patch(mut v)
+    true
+}
+
+/// Whether a patch shows. Its texts are only parts of files, so nothing can be reverted in them.
+pub fn Viewer.is_patch(v: Viewer) -> bool { v.patch.is_some() }
+
+pub fn Viewer.set_options(mut v: Viewer, move options: ViewerOptions) {
+    options.inset = options.inset.within()
+    if options == v.options { return }
+    let was = std.mem.replace(mut v.options, move options)
+    if was.inline != v.options.inline { v.words = Map.new() }
+    if was.ignore_whitespace != v.options.ignore_whitespace || (was.language != v.options.language && v.patch.is_some()) {
+        if v.patch.is_some() {
+            load_patch(mut v)
+        } else {
+            let old = v.old.text.clone()
+            let new = v.new.text.clone()
+            load_texts(mut v, old, new)
+        }
+        return
+    }
+    if was.language != v.options.language {
+        v.old.segments = whole_text(v.options.language, v.old.count())
+        v.new.segments = whole_text(v.options.language, v.new.count())
+        v.old.guesses.clear()
+        v.new.guesses.clear()
+    }
+    relayout(mut v)
+}
+
+/// The width of a character and the height of a line in the font that the code shows in. A font without a
+/// width or a height, as one that has not loaded, changes nothing.
+pub fn Viewer.set_font(mut v: Viewer, column_width: f64, line_height: f64) {
+    if length(column_width) == 0.0 || length(line_height) == 0.0 { return }
+    if v.column_width == column_width && v.line_height == line_height { return }
+    v.column_width = column_width
+    v.line_height = line_height
+    fit_code(mut v)
+    measure_rows(mut v)
+    fit_scroll(mut v)
+}
+
+/// The size of the view. The first one makes the jump that waited for it.
+pub fn Viewer.set_size(mut v: Viewer, size: layout.Size) {
+    v.size = layout.Size { w: length(size.w), h: length(size.h) }
+    let wrap = v.wrap
+    fit_code(mut v)
+    if v.wrap != wrap { measure_rows(mut v) }
+    fit_scroll(mut v)
+    jump_now(mut v)
+}
+
+/// An app's marks on the texts. They stay on their lines and columns when the texts change.
+pub fn Viewer.set_decorations(mut v: Viewer, move decorations: Vec<Decoration>) {
+    v.decorations = move decorations
+    place_decorations(mut v)
+}
+
+/// What shows under lines. The row at the top of the view stays there.
+pub fn Viewer.set_annotations(mut v: Viewer, move annotations: Vec<Annotation>) {
+    let idle = annotations.len() == 0 && v.cards.list.len() == 0
+    let top = top_row(v)
+    set_cards(mut v.cards, move annotations)
+    place(mut v)
+    if idle { return }
+    rows_moved(mut v, top)
+    wait_for_quiet(mut v)
+}
+
+pub fn Viewer.annotations(v: Viewer) -> Vec<Annotation> { v.cards.list.clone() }
+
+priv fn load_texts(mut v: Viewer, old: str, new: str) {
+    v.diff = compare(old, new, v.options.ignore_whitespace)
+    load_side(mut v.old, side_text(old, [], whole_text(v.options.language, v.diff.old.count())))
+    load_side(mut v.new, side_text(new, [], whole_text(v.options.language, v.diff.new.count())))
+    v.files.set([])
+    loaded(mut v)
+}
+
+priv fn load_patch(mut v: Viewer) {
+    let files: Vec<FilePatch> = v.patch.clone() ?? []
+    let j = join_files(files, v.options.language, v.options.ignore_whitespace)
+    load_side(mut v.old, side_text(j.old, std.mem.take(mut j.old_numbers), std.mem.take(mut j.old_segments)))
+    load_side(mut v.new, side_text(j.new, std.mem.take(mut j.new_numbers), std.mem.take(mut j.new_segments)))
+    v.files.set(std.mem.take(mut j.sections))
+    v.diff = std.mem.replace(mut j.diff, Diff {})
+    loaded(mut v)
+}
+
+priv fn whole_text(language: str, lines: u64) -> Vec<Segment> {
+    let known = known_language(language)
+    if known.len() == 0 || lines == 0 { [] } else { [segment(span(0, lines), known)] }
+}
+
+/// Puts another text on a side, with what was read of the lines that are the same.
+priv fn load_side(mut side: SideText, move next: SideText) {
+    let was = std.mem.replace(mut side, move next)
+    keep_read(mut was.segments, was.text, was.lines, mut side.segments, side.text, side.lines)
+}
+
+priv fn loaded(mut v: Viewer) {
+    v.expansions.clear()
+    v.words = Map.new()
+    v.paired = Set.new()
+    v.new_of = Map.new()
+    v.old_of = Map.new()
+    place_decorations(mut v)
+    v.anchor = .None
+    v.drag = .None
+    v.hover = .None
+    v.selection = .None
+    v.clear_code_selection()
+    end_nav(mut v)
+    relayout(mut v)
+}
+
+priv fn place_decorations(mut v: Viewer) {
+    let old = pieces_of(v.decorations, .Old, v.old, v.files)
+    let new = pieces_of(v.decorations, .New, v.new, v.files)
+    v.old.pieces = move old
+    v.new.pieces = move new
+}
+
+// Rows.
+
+priv fn relayout(mut v: Viewer) {
+    let next = if v.files.count() > 0 {
+        v.files.rows(v.old.text, v.new.text, v.options.layout, v.files.count() > 1 || v.options.file_headers)
+    } else {
+        let o = RowOptions { layout: v.options.layout, context: v.options.context, expand_all: v.options.expand_all }
+        diff_rows(v.diff, v.old.text, v.new.text, o, v.expansions)
+    }
+    let code = code_lines(v)
+    v.rows = move next
+    keep_code(mut v, move code)
+    v.hover = .None
+    fit_code(mut v)
+    measure_rows(mut v)
+    fit_scroll(mut v)
+}
+
+/// The room for a side's code, and the columns that lines wrap at in it.
+priv fn fit_code(mut v: Viewer) {
+    let width = std.num.max(v.column_rect(if v.options.layout == .Split { .New } else { .Both }).w - v.gutter_width(), 0.0)
+    if (width - v.code_width).abs() >= 0.5 {
+        v.code_width = width
+        // What annotations measured was at another width.
+        for id in v.cards.heights.keys() { v.cards.stale.insert(id.clone()) }
+    }
+    v.wrap = wrap_columns(v.options.wrap, v.code_width, v.column_width)
+    v.scroll_x = std.num.clamp(v.scroll_x, 0.0, v.scroll_x_end())
+}
+
+/// The columns that lines wrap at in `width`, which has `PAD` on both sides. `None` without wrapping or
+/// without room.
+pub fn wrap_columns(wrap: bool, width: f64, column_width: f64) -> Option<u64> {
+    let room = width - PAD * 2.0
+    if !wrap || room <= 0.0 || column_width <= 0.0 { return .None }
+    .Some(std.num.max((room / column_width).floor().to_u64(), 1))
+}
+
+priv fn measure_rows(mut v: Viewer) {
+    let counts: Vec<u32> = [1 for _ in 0..v.rows.len()]
+    if v.wrap is .Some(columns) && (v.old.columns > columns || v.new.columns > columns) {
+        for i in 0..v.rows.len() {
+            let .Line(line) = v.rows[i] else { continue }
+            let old = line.old is .Some(_) && (v.options.layout == .Split || line.new.is_none())
+            if old && line.old is .Some(at) { counts[i] = std.num.max(counts[i], side_lines(v.old, at, columns)) }
+            if line.new is .Some(at) { counts[i] = std.num.max(counts[i], side_lines(v.new, at, columns)) }
+        }
+    }
+    v.row_lines = move counts
+    place(mut v)
+}
+
+/// How many lines a side's line wraps into.
+priv fn side_lines(t: SideText, line: u64, columns: u64) -> u32 {
+    if columns_of(t.line(line)) <= columns { return 1 }
+    let text = expand_tabs(t.line(line))
+    wrapped_lines(text, columns).to_u32()
+}
+
+priv fn placing(v: Viewer) -> Placing {
+    Placing { split: v.options.layout == .Split, line_height: v.line_height, action_rows: v.options.action_rows }
+}
+
+priv fn place(mut v: Viewer) {
+    let how = placing(v)
+    v.geometry = place_all(mut v.cards, v.rows, v.row_lines, how)
+}
+
+// What rows show.
+
+/// A column of the view: a side of split rows, or all of unified ones.
+@derive(Copy, Eq, Show)
+pub enum Column { Old, New, Both }
+
+pub fn Column.side(c: Column) -> Option<Side> { if c == .Old { .Some(.Old) } else if c == .New { .Some(.New) } else { .None } }
+
+/// The columns of the view, from the left.
+pub fn Viewer.columns(v: Viewer) -> Vec<Column> { if v.options.layout == .Split { [.Old, .New] } else { [.Both] } }
+
+/// How a part of a row is tinted.
+@derive(Copy, Eq, Show)
+pub enum Tint {
+    Context
+    Added
+    Deleted
+    /// Nothing is here: the other side has a line.
+    Filler
+}
+
+/// The code of a row in a column.
+@derive(Eq)
+pub struct Cell {
+    pub tint: Tint = .Context
+    /// Its wrapped lines, each `line_height` below the last. One without wrapping.
+    pub lines: Vec<Vec<Run>> = []
+    /// What decorations add to its row.
+    pub row: Paint = Paint {}
+}
+
+/// The code of a row in a column, `None` for a row without code. A line of both texts is the new one's in
+/// one column. Words of changed lines are found when they first show.
+pub fn Viewer.cell(mut v: Viewer, row: u64, column: Column) -> Option<Cell> {
+    if row >= v.rows.len() { return .None }
+    let .Line(line) = v.rows[row] else { return .None }
+    let side = column.side() ?? (if line.new.is_some() { .New } else { .Old })
+    let .Some(at) = line.of(side) else { return .Some(Cell { tint: .Filler }) }
+    let changed = words_on(mut v, line, side)
+    let t: view SideText = if side == .Old { v.old } else { v.new }
+    let tones: Vec<syntax.Span> = if v.options.highlighting { t.tones(at) } else { [] }
+    let pieces = pieces_on(t, at)
+    let runs = runs_of(t.line(at), tones, changed, pieces, v.decorations)
+    let cell = Cell { tint: tint_of(line, side) }
+    for p in pieces { cell.row = cell.row.over(v.decorations[p.item].row) }
+    cell.lines = if v.wrap is .Some(columns) { wrap_runs(runs, wrap_starts(text_of_runs(runs), columns)) } else { [move runs] }
+    .Some(move cell)
+}
+
+priv fn tint_of(line: Line, side: Side) -> Tint {
+    if line.of(side).is_none() { .Filler } else if line.kind == .Context { .Context } else if side == .Old { .Deleted } else { .Added }
+}
+
+/// The words of a line that the line it pairs with does not have.
+priv fn words_on(mut v: Viewer, line: Line, side: Side) -> Vec<Span> {
+    if line.kind == .Context || v.options.inline == .None { return [] }
+    let old = line.old
+    let new = line.new
+    if line.kind != .Modified && line.hunk is .Some(hunk) {
+        // In one column the two lines of a pair are in rows of their own.
+        pair_hunk(mut v, hunk)
+        if old is .Some(i) { new = v.new_of.lookup(i) } else if new is .Some(i) { old = v.old_of.lookup(i) }
+    }
+    let .Some(a) = old else { return [] }
+    let .Some(b) = new else { return [] }
+    if !v.words.contains(a) { v.words.insert(a, inline_changes(v.old.line(a), v.new.line(b), v.options.inline)) }
+    let .Some(marks) = v.words.lookup(a) else { return [] }
+    if side == .Old { marks.old.clone() } else { marks.new.clone() }
+}
+
+priv fn pair_hunk(mut v: Viewer, hunk: u64) {
+    if !v.paired.insert(hunk) { return }
+    for p in v.diff.pairs(hunk, v.old.text, v.new.text) {
+        if p.old is .Some(a) && p.new is .Some(b) {
+            v.new_of.insert(a, b)
+            v.old_of.insert(b, a)
+        }
+    }
+}
+
+/// The numbers of a row and how the gutter beside them is tinted, `None` for a row without code.
+@derive(Copy, Eq, Show)
+pub struct Gutter {
+    pub old: Option<u64> = .None
+    pub new: Option<u64> = .None
+    pub old_tint: Tint = .Context
+    pub new_tint: Tint = .Context
+}
+
+pub fn Viewer.gutter(v: Viewer, row: u64) -> Option<Gutter> {
+    if row >= v.rows.len() { return .None }
+    let .Line(line) = v.rows[row] else { return .None }
+    .Some(Gutter {
+        old: if line.old is .Some(i) { .Some(v.old.number(i)) } else { .None }
+        new: if line.new is .Some(i) { .Some(v.new.number(i)) } else { .None }
+        old_tint: tint_of(line, .Old), new_tint: tint_of(line, .New)
+    })
+}
+
+/// The text of a row that is not code: how many lines a gap hides, or the header of a hunk.
+pub fn Viewer.label(v: Viewer, row: u64) -> str {
+    if row >= v.rows.len() { return "" }
+    match v.rows[row] {
+        .Gap(gap) => "⋯ ${gap.lines}"
+        .Header(i) => v.files.header(i)
+        .File(i) => {
+            let .Some(f) = v.files.file(i) else { return "" }
+            if f.old_path is .Some(from) { "$from → ${f.path}" } else { f.path.clone() }
+        }
+        .Line(_) => ""
+    }
+}
+
+// Where things are.
+
+/// The width of a column of numbers: at least two digits, and a little more than they take, as text is
+/// drawn a little wider than it measures.
+pub fn number_column(column_width: f64, last: u64) -> f64 {
+    let digits: u64 = 1
+    let rest = last / 10
+    while rest > 0 {
+        digits += 1
+        rest /= 10
+    }
+    (column_width * std.num.max(digits, 2).to_f64() + 0.5).ceil()
+}
+
+pub fn Viewer.number_width(v: Viewer) -> f64 { number_column(v.column_width, std.num.max(v.old.last_number(), v.new.last_number())) }
+
+/// The width of a column's numbers and marks. In one column it has both numbers.
+pub fn Viewer.gutter_width(v: Viewer) -> f64 {
+    let numbers = if v.options.layout == .Split { 1.0 } else { 2.0 }
+    let width = if v.options.line_numbers { v.number_width() * numbers + PAD * (numbers + 1.0) } else { 0.0 }
+    if v.options.indicators == .Classic { width += v.column_width * 2.0 }
+    width + BAR
+}
+
+/// Where a row's number of a side goes, at its right end. In one column the old numbers are left of the new.
+pub fn Viewer.number_rect(v: Viewer, row: u64, column: Column, side: Side) -> layout.Rect {
+    let width = v.number_width()
+    let left = PAD + if column == .Both && side == .New { width + PAD } else { 0.0 }
+    layout.Rect { x: v.column_rect(column).x + left, y: v.row_rect(row).y, w: width, h: v.line_height }
+}
+
+/// Where a changed row has its bar, as tall as its lines, or its sign, in the first of them. Empty without
+/// indicators.
+pub fn Viewer.mark_rect(v: Viewer, row: u64, column: Column) -> layout.Rect {
+    let r = v.row_rect(row)
+    let end = v.column_rect(column).x + v.gutter_width()
+    match v.options.indicators {
+        .Bars => layout.Rect { x: end - BAR, y: r.y, w: BAR, h: r.h }
+        .Classic => layout.Rect { x: end - BAR - v.column_width * 2.0, y: r.y, w: v.column_width * 2.0, h: v.line_height }
+        .None => layout.Rect { x: end, y: r.y, w: 0.0, h: r.h }
+    }
+}
+
+/// Where a column is, as tall as all rows.
+pub fn Viewer.column_rect(v: Viewer, column: Column) -> layout.Rect {
+    let i = v.options.inset
+    let width = std.num.max(v.size.w - i.left - i.right, 0.0)
+    let half = if column == .Both { width } else { width / 2.0 }
+    layout.Rect { x: i.left + (if column == .New { half } else { 0.0 }), y: i.top, w: half, h: v.geometry.height() }
+}
+
+/// The width of the widest code with room around it: what a side scrolls sideways over.
+pub fn Viewer.code_content_width(v: Viewer) -> f64 {
+    if v.options.wrap { return v.code_width }
+    std.num.max((std.num.max(v.old.columns, v.new.columns) + 2).to_f64() * v.column_width + PAD * 2.0, v.code_width)
+}
+
+/// How far the sides scroll sideways.
+pub fn Viewer.scroll_x_end(v: Viewer) -> f64 { v.code_content_width() - v.code_width }
+
+/// The height of all rows and the room around them.
+pub fn Viewer.content_height(v: Viewer) -> f64 { v.geometry.height() + v.options.inset.top + v.options.inset.bottom }
+
+/// Where a row is over the whole width: its lines, without what is under them.
+pub fn Viewer.row_rect(v: Viewer, row: u64) -> layout.Rect {
+    let i = v.options.inset
+    layout.Rect { x: i.left, y: i.top + v.geometry.top(row), w: std.num.max(v.size.w - i.left - i.right, 0.0), h: v.geometry.text_height(row) }
+}
+
+/// Where each hunk that shows is, in order, as for marks beside a scroll bar. Those of a collapsed file do
+/// not show.
+pub fn Viewer.hunk_bounds(v: Viewer) -> Vec<HunkBounds> {
+    let top = v.options.inset.top
+    [HunkBounds { hunk: h.hunk, top: h.top + top, bottom: h.bottom + top } for h in bounds_of_hunks(v.rows, v.geometry)]
+}
+
+/// The rows in view.
+pub fn Viewer.rows_shown(v: Viewer) -> Span { rows_in_view(v.geometry, v.scroll_y - v.options.inset.top, v.size.h) }
+
+/// The rows to draw: those in view and some around them, so that scrolling finds them made. They stay the
+/// same while the view does not near their end.
+pub fn Viewer.rows_to_draw(mut v: Viewer) -> Span {
+    let y = std.num.max(v.scroll_y - v.options.inset.top, 0.0)
+    let shown = v.geometry.range(y, std.num.max(v.size.h, v.line_height * 40.0), 0)
+    window_rows(mut v.window, shown, v.rows.len())
+}
+
+/// Reads the colors of the rows to draw, at most `most` lines: false when that was not enough, to call it
+/// again in the next frame. All lines before the first in view have to be read once; far below them the
+/// colors are a guess until then, which may take code in a long comment for code.
+pub fn Viewer.read_colors(mut v: Viewer, most: u64 = 5000) -> bool {
+    if !v.options.highlighting { return true }
+    let left = most
+    let old = Span {}
+    let new = Span {}
+    let all = true
+    v.old.guesses.clear()
+    v.new.guesses.clear()
+    let shown = v.rows_to_draw()
+    for i in shown.start..shown.end {
+        let .Line(line) = v.rows[i] else { continue }
+        if line.old is .Some(at) {
+            if at != old.end {
+                all = color_or_guess(mut v.old, old, mut left) && all
+                old = span(at, at)
+            }
+            old.end = at + 1
+        }
+        if line.new is .Some(at) {
+            if at != new.end {
+                all = color_or_guess(mut v.new, new, mut left) && all
+                new = span(at, at)
+            }
+            new.end = at + 1
+        }
+    }
+    all = color_or_guess(mut v.old, old, mut left) && all
+    color_or_guess(mut v.new, new, mut left) && all
+}
+
+// Hunks, files and lines.
+
+/// A change, for an app's list or buttons.
+@derive(Copy, Eq, Show)
+pub struct HunkInfo {
+    pub index: u64 = 0
+    /// Its lines. In a patch they count in the text that the patch has of its file.
+    pub old: Span = Span {}
+    pub new: Span = Span {}
+    pub file: Option<u64> = .None
+}
+
+pub fn Viewer.hunk(v: Viewer, index: u64) -> Option<HunkInfo> {
+    if index >= v.diff.hunks.len() { return .None }
+    let h = v.diff.hunks[index]
+    let info = HunkInfo { index, old: h.old, new: h.new }
+    if v.files.file_of_hunk(index) is .Some(file) {
+        let at = v.files.sections[file].at
+        info.file = .Some(file)
+        info.old = Span { start: h.old.start.saturating_sub(at.old), end: h.old.end.saturating_sub(at.old) }
+        info.new = Span { start: h.new.start.saturating_sub(at.new), end: h.new.end.saturating_sub(at.new) }
+    }
+    .Some(info)
+}
+
+/// A line of a side.
+@derive(Copy, Eq, Show)
+pub struct LineInfo {
+    pub side: Side = .New
+    /// In the text of its side, from 0, as annotations and selections count.
+    pub line: u64 = 0
+    /// The number it shows, as in its file, from 1.
+    pub number: u64 = 0
+    pub file: Option<u64> = .None
+}
+
+pub fn Viewer.line_info(v: Viewer, side: Side, line: u64) -> Option<LineInfo> {
+    let t: view SideText = if side == .Old { v.old } else { v.new }
+    if line >= t.count() { return .None }
+    .Some(LineInfo { side, line, number: t.number(line), file: v.files.file_of(side, line) })
+}
+
+/// Consecutive lines that show, from 0. In a patch they count in the file at `path`.
+@derive(Eq, Show)
+pub struct ShownLines { pub path: str = "", pub lines: Span = Span {} }
+
+/// The lines of a side that `rows` show.
+pub fn Viewer.lines_shown(v: Viewer, rows: Span, side: Side) -> Vec<ShownLines> {
+    let out: Vec<ShownLines> = []
+    let t: view SideText = if side == .Old { v.old } else { v.new }
+    let last_file: Option<u64> = .None
+    for i in rows.start..std.num.min(rows.end, v.rows.len()) {
+        let .Line(row) = v.rows[i] else { continue }
+        let .Some(at) = row.of(side) else { continue }
+        let file = v.files.file_of(side, at)
+        let line = if file.is_some() { t.number(at).saturating_sub(1) } else { at }
+        let n = out.len()
+        if n > 0 && file == last_file && out[n - 1].lines.end == line {
+            out[n - 1].lines.end = line + 1
+        } else {
+            let path = if file is .Some(f) { v.files.sections[f].info.path.clone() } else { "" }
+            out.push(ShownLines { path: move path, lines: span(line, line + 1) })
+        }
+        last_file = file
+    }
+    move out
+}
+
+/// The line of a side's text that is line `line` of the file at `path`, from 0. `None` when the patch
+/// does not show it. For two texts the line itself; `path` is not read.
+pub fn Viewer.text_line(v: Viewer, side: Side, path: str, line: u64) -> Option<u64> {
+    let t: view SideText = if side == .Old { v.old } else { v.new }
+    if v.files.count() == 0 { return if line < t.count() { .Some(line) } else { .None } }
+    let .Some(file) = v.files.index(path) else { return .None }
+    for s in shown_lines(t, v.files.lines(file, side, t.count())) { if line >= s.first && line - s.first < s.count { return .Some(s.at + (line - s.first)) } }
+    .None
+}
+
+// What a person or an app changes.
+
+/// The two texts after a change, for the app to keep.
+@derive(Eq, Show)
+pub struct TextChange { pub old: str = "", pub new: str = "" }
+
+/// Puts a hunk's old lines back in the new text and shows that. `None` for a hunk there is not, and for
+/// a patch, whose texts are only parts of files.
+pub fn Viewer.revert(mut v: Viewer, hunk: u64) -> Option<TextChange> {
+    if v.is_patch() || hunk >= v.diff.hunks.len() { return .None }
+    let new = revert_hunk(v.old.text, v.new.text, v.diff.hunks[hunk])
+    let old = v.old.text.clone()
+    v.set_texts(old, new)
+    .Some(TextChange { old, new })
+}
+
+/// Makes a hunk's new lines the old text's and shows that. `None` as for `revert`.
+pub fn Viewer.accept(mut v: Viewer, hunk: u64) -> Option<TextChange> {
+    if v.is_patch() || hunk >= v.diff.hunks.len() { return .None }
+    let old = accept_hunk(v.old.text, v.new.text, v.diff.hunks[hunk])
+    let new = v.new.text.clone()
+    v.set_texts(old, new)
+    .Some(TextChange { old, new })
+}
+
+/// Shows lines that a gap hides: all of them, or `lines` more at one end.
+pub fn Viewer.expand(mut v: Viewer, gap: u64, way: Expand = .All, lines: u64 = 20) {
+    if gap > v.diff.hunks.len() { return }
+    v.expansions.expand(gap, way, lines)
+    relayout(mut v)
+}
+
+pub fn Viewer.expand_all(mut v: Viewer) {
+    for gap in 0..v.diff.hunks.len() + 1 { v.expansions.expand(gap, .All, 0) }
+    relayout(mut v)
+}
+
+/// Hides again what was expanded.
+pub fn Viewer.collapse_all(mut v: Viewer) {
+    v.expansions.clear()
+    relayout(mut v)
+}
+
+/// Collapses a file to its header or opens it. Returns whether that changed it.
+pub fn Viewer.collapse_file(mut v: Viewer, path: str, collapsed: bool) -> bool {
+    if !v.files.collapse(path, collapsed) { return false }
+    relayout(mut v)
+    true
+}
+
+pub fn Viewer.toggle_file(mut v: Viewer, path: str) -> bool {
+    let .Some(file) = v.files.index(path) else { return false }
+    let closed = v.files.is_collapsed(file)
+    v.collapse_file(path, !closed)
+}
+
+/// Expands the gap that hides a line, from its nearer end and `context` lines past the line. The first
+/// gap opens from below, the last from above.
+priv fn expand_to(mut v: Viewer, side: Side, line: u64) {
+    let gap: u64 = 0
+    while gap < v.diff.hunks.len() && v.diff.hunks[gap].of(side).end <= line { gap += 1 }
+    let last = gap == v.diff.hunks.len()
+    // A change always shows.
+    if !last && v.diff.hunks[gap].of(side).start <= line { return }
+    let first = gap == 0
+    let from = if first { 0 } else { v.diff.hunks[gap - 1].of(side).end }
+    let to = if last { (if side == .Old { v.old.count() } else { v.new.count() }) } else { v.diff.hunks[gap].of(side).start }
+    let above = line.saturating_sub(from)
+    let below = to.saturating_sub(line + 1)
+    let context = v.options.context
+    if !last && (first || below < above) { v.expansions.show(gap, .Up, below + 1) } else { v.expansions.show(gap, .Down, if first { context.saturating_add(above + 1) } else { above + 1 }) }
+}
+
+pub fn Hunk.of(h: Hunk, side: Side) -> Span { if side == .Old { h.old } else { h.new } }

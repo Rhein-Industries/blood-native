@@ -158,6 +158,14 @@ static void buttons(void) {
     while ((g = next(20)).kind) if (g.kind == BN_EV_POINTER && !(g.code & 0xff)) down = g;
     button(1, FALSE); heard(NULL);
     check(down.code >> 24 == 1 && (down.code >> 16 & 0xff) == BN_POINTS_MOUSE && down.d == 0 && strstr(down.text, "50\x1f" "50") != NULL, "a mouse says so, which buttons are down and where in the window it is");
+    begin(); create(3, 1, 2, BN_KIND_INPUT, 0); place(3, 150, 100, 100, 30); field(3, FALSE, "words"); end(); drain(50);
+    point_at(3, 20, 15); click(3); spin(400); type(GDK_KEY_Escape, 0); spin(400);
+    heard(NULL);
+    point_at(2, 50, 50); drain(50); point_at(2, 52, 50);
+    while ((g = next(100)).kind) if (g.kind == BN_EV_POINTER) down = g;
+    check((down.code & 0xff) == BN_POINTER_HOVER, "a menu of GTK's that took a button leaves none down");
+    click(1);
+    expect("2 down 0 1, 2 active, 2 up, 2 idle, 2 press 1", "and the next press is one");
     begin(); wants(2, BN_WANTS_WHEEL); end();
     point_at(2, 40, 30); turn(1);
     while ((g = next(100)).kind && g.kind != BN_EV_WHEEL) {}

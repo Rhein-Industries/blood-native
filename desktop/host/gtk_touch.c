@@ -172,6 +172,12 @@ void bn_mouse_up(uint32_t button, double x, double y) {
     ends(button, BN_POINTER_UP);
 }
 
+/* A menu that opens takes the pointer without a word, and nobody hears of the release then. */
+static void check_buttons(GdkModifierType state) {
+    static const struct { uint32_t button; GdkModifierType mask; } all[] = {{MAIN, GDK_BUTTON1_MASK}, {1, GDK_BUTTON2_MASK}, {SECOND, GDK_BUTTON3_MASK}};
+    for (size_t i = 0; i < G_N_ELEMENTS(all); i++) if (mouse.down & 1u << all[i].button && !(state & all[i].mask)) ends(all[i].button, BN_POINTER_CANCEL);
+}
+
 /* ---- fingers ---- */
 
 typedef enum {
@@ -707,6 +713,7 @@ gboolean bn_pointer_event(GdkEvent *e) {
         return bn_wheel_zooms(x, y, dx, dy, gdk_scroll_event_get_unit(e) == GDK_SCROLL_UNIT_SURFACE);
     }
     how_now = how_of(e);
+    if (t != GDK_BUTTON_RELEASE) check_buttons(gdk_event_get_modifier_state(e));
     if (t == GDK_BUTTON_PRESS) return bn_mouse_down(button_of(e), x, y);
     if (t == GDK_BUTTON_RELEASE) bn_mouse_up(button_of(e), x, y);
     else bn_mouse_move(x, y);

@@ -192,6 +192,7 @@ uint32_t bn_window_state(void); /* of BN_ENV_* */
 void bn_window_options(uint8_t flags, float w, float h);
 /* Gives the content this size, without the title bar. The window has to be realized. */
 void bn_set_size(double w, double h);
+int bn_bar_height(void);
 void bn_maximize(void);
 void bn_restore(void);
 

@@ -61,13 +61,19 @@ export function fillText(box, t) {
   }
   if (t.selectable) box.classList.add('bn-selectable')
   if (t.align) css += `text-align:${ALIGNS[t.align] ?? ''};`
+  // Text that stays the same is left alone, as setting it again would end a selection in it.
   if (plain(t)) {
     box.style.cssText = css + textCss(t.spans[0].style)
-    box.textContent = t.spans[0].text
+    if (box.firstElementChild || box.textContent !== t.spans[0].text) box.textContent = t.spans[0].text
     return
   }
   // The first span also sets the least height of a line, as it would alone.
   box.style.cssText = css + (t.spans.length ? fontCss(t.spans[0].style) : '')
+  const same = (s, i) => box.childNodes[i].bnLink === s.link && box.childNodes[i].textContent === s.text
+  if (box.childNodes.length === t.spans.length && t.spans.every(same)) {
+    t.spans.forEach((s, i) => { box.childNodes[i].style.cssText = textCss(s.style) })
+    return
+  }
   box.replaceChildren(...t.spans.map((s) => {
     const href = s.link && safeUrl(s.link)
     const el = document.createElement(s.link ? 'a' : 'span')
@@ -83,9 +89,9 @@ export function fillText(box, t) {
   }))
 }
 
-/** Keeps `text` on the lines it had when it was measured, though its box was rounded to pixels. */
+/** Keeps `text` on the lines it had when it was measured, though its box was rounded, which can take one of the screen's pixels from it. */
 export function textSlack(t) {
   if (!t.wrap) return ''
-  if (t.align === 1) return 'margin-inline:-0.3px;'
-  return t.align === 2 ? 'margin-inline-start:-0.6px;' : 'margin-inline-end:-0.6px;'
+  if (t.align === 1) return 'margin-inline:calc(var(--bn-pixel) / -2);'
+  return t.align === 2 ? 'margin-inline-start:calc(var(--bn-pixel) * -1);' : 'margin-inline-end:calc(var(--bn-pixel) * -1);'
 }

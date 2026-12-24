@@ -49,6 +49,8 @@ class View {
   }
 
   get disabled() { return (this.wants & Wants.DISABLED) !== 0 }
+  /** The events it gets, which are none while it is disabled. */
+  get told() { return this.disabled ? 0 : this.wants }
   /** A part that handles presses and keys by itself. */
   get own() { return !!(this.field || this.control) }
 }
@@ -161,6 +163,7 @@ export class Views {
     this.byId.delete(v.id)
     this.canvases.delete(v)
     v.bars?.close()
+    this.host.input.forget(v)
     v.gone = true
   }
 
@@ -356,8 +359,10 @@ export class Views {
   }
 
   /** Shows the app's text and keeps the cursor in its place. */
-  setValue(v, text) {
+  setValue(v, given) {
     const el = v.field
+    // As the element will give it back, so that the same text is not set again and again.
+    const text = el.localName === 'input' ? given.replace(/[\r\n]+/g, '') : given.replace(/\r\n?/g, '\n')
     // While an input method writes, setting the text would end it halfway.
     if (el.bnComposing) { el.bnPending = text; return }
     const was = el.value
@@ -371,7 +376,8 @@ export class Views {
         const rest = was.slice(i)
         return text.endsWith(rest) ? text.length - rest.length : Math.min(i, text.length)
       }
-      if (active || el.selectionStart !== null) el.setSelectionRange(place(from), place(to))
+      // Some browsers move the focus to a field whose cursor is set.
+      if (active) el.setSelectionRange(place(from), place(to))
     }
     el.bnKnown = el.value
     if (el.bnMax) el.maxLength = el.value.length + Math.max(0, el.bnMax - charCount(el.value))
@@ -397,6 +403,7 @@ export class Views {
     if (changed & (Wants.POINTER | Wants.NO_POINTER)) this.style(v)
     if (changed & Wants.MODAL) this.setAccess(v)
     this.setTarget(v)
+    this.host.input.rewanted(v)
     v.el.classList.toggle('bn-drag', (wants & Wants.WINDOW_DRAG) !== 0)
     if (v.gone || !v.disabled) return
     if (this.focused() === v.target) v.target.blur()
@@ -410,7 +417,8 @@ export class Views {
       return
     }
     if (v.wants & Wants.FOCUSABLE && !v.disabled) v.el.tabIndex = v.wants & Wants.TAB_STOP ? 0 : -1
-    else v.el.removeAttribute('tabindex')
+    // An overlay that holds the focus itself (see `focus`) keeps it.
+    else if (!(v.layer > 0 && this.focused() === v.el)) v.el.removeAttribute('tabindex')
   }
 
   setAccess(v) {

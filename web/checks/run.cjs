@@ -15,7 +15,13 @@ if (!dir) { console.error('usage: node run.cjs DIR [PICTURES]'); process.exit(2)
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm' }
 const server = http.createServer((q, s) => {
-  if (q.url === '/late.svg') {
+  if (q.url.startsWith('/echo')) {
+    let body = ''
+    q.on('data', (part) => { body += part }).on('end', () => s.writeHead(201).end([q.method, q.url, q.headers['x-one'], q.headers['x-two'], body].join(' ')))
+    return
+  }
+  if (q.url === '/slow') { setTimeout(() => s.end('at last'), 100); return }
+  if (q.url.startsWith('/late.svg')) {
     // After the first layout.
     setTimeout(() => s.writeHead(200, { 'content-type': 'image/svg+xml' }).end('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#00f"/></svg>'), 200)
     return
@@ -102,7 +108,7 @@ function helpers() {
       if (got.some((x, i) => Math.abs(x - want[i]) > 0.51)) out.push(`${line} stands at ${got}`)
       // Text needs no more lines than when the core asked for its size. Frames stand on whole
       // pixels, so there can be up to one more pixel of room and a line less.
-      if (v.kind === 1) {
+      if (v.kind === 1 && v.inside.textContent.trim()) {
         const { height } = v.inside.firstChild.getBoundingClientRect()
         const asked = sizes.get(v.inside.textContent) ?? []
         const fits = ([room, h]) => Math.abs(h - height) < 0.51 || (height < h && Math.abs(room - v.inside.offsetWidth) <= 1)
@@ -132,6 +138,7 @@ async function open(browser, options = {}) {
   await page.goto(`http://localhost:${server.address().port}/`)
   await page.waitForFunction(() => window.app?.ready ?? window.app)
   await page.evaluate(helpers)
+  await page.evaluate((text) => { window.helperText = text }, String(helpers))
   return page
 }
 
@@ -140,16 +147,17 @@ const wait = (page) => page.evaluate(() => new Promise((done) => requestAnimatio
 async function checkTrees(browser) {
   // The page of a real screen this dense rounds other than the emulated one.
   const dense = await chromium.launch({ args: ['--force-device-scale-factor=1.25'] })
-  for (const [name, options, prepare, on = browser] of [
+  for (const [name, options, prepare, on = browser, from = 1] of [
     ['at one pixel a point', {}],
     ['at two pixels a point', { deviceScaleFactor: 2 }],
     ['at one and a quarter', { viewport: null, deviceScaleFactor: undefined }, null, dense],
+    ['at one and a half', { deviceScaleFactor: 1.5 }, null, browser, 1101],
     ['at three quarters more', { deviceScaleFactor: 1.75 }],
     ['from right to left', {}, () => { document.documentElement.dir = 'rtl' }],
   ]) {
     const page = await open(on, options)
     if (prepare) await page.evaluate(prepare)
-    const { wrong, views } = await page.evaluate(() => trees(1, 401))
+    const { wrong, views } = await page.evaluate((from) => trees(from, from + 400), from)
     check(`400 random trees ${name}, ${views} views in all, stand where the core put them`, wrong, '')
     await wait(page)
     check('  updates made by the app are not events', await page.evaluate(() => posted), [])
@@ -253,7 +261,7 @@ async function checkPointer(browser) {
   await page.mouse.down()
   await page.mouse.up()
   await page.mouse.move(600, 500)
-  check('a press as the view hears it', await log(page), ['card hover true', 'card active true', 'card focus true false', 'card active false', 'card press 1 0', 'card hover false'])
+  check('a press as the view hears it', await log(page), ['card hover true', 'card focus true false', 'card active true', 'card active false', 'card press 1 0', 'card hover false'])
   await page.mouse.move(x, y)
   await page.mouse.down()
   await page.mouse.move(600, 500)
@@ -265,14 +273,34 @@ async function checkPointer(browser) {
   await page.keyboard.press('Shift+Tab')
   await page.keyboard.press('Enter')
   await page.keyboard.press(' ')
-  check('  with keys, and the focus to be seen', await log(page), ['card hover true', 'card focus false false', 'card focus true true', 'card press 1 0', 'card press 1 0'].slice(1))
-  check('  drawn by the page, as the app draws none', await page.evaluate(() => { const el = view('page/card').el; return [el.classList.contains('bn-ring'), getComputedStyle(el).outlineStyle] }), [true, 'solid'])
+  check('  with keys, and the focus to be seen from the first one on', await log(page), ['card focus true true', 'card focus false false', 'card focus true true', 'card press 1 0', 'card active true', 'card active false', 'card press 1 0'])
+  await page.keyboard.down(' ')
+  await page.keyboard.press('Tab')
+  await page.keyboard.up(' ')
+  check('  the space bar presses nothing once the focus went on', await log(page), ['card active true', 'card active false', 'card focus false false'])
+  await page.keyboard.press('Shift+Tab')
+  await log(page)
+  const ring = () => page.evaluate(() => { const el = view('page/card').el; return [el.classList.contains('bn-ring'), getComputedStyle(el).outlineStyle] })
+  check('  drawn by the page, as the app draws none', await ring(), [true, 'solid'])
+  await page.keyboard.down('Shift')
+  await page.mouse.click(x, y)
+  await page.keyboard.up('Shift')
+  check('  until the pointer is used again', [await log(page), await ring()], [['card focus true false', 'card active true', 'card active false', 'card press 1 1'], [false, 'none']])
+
+  await page.keyboard.press('e')
+  await page.mouse.move(x + 1, y)
+  await page.mouse.click(x, y)
+  check('a view that is disabled hears nothing, and loses the focus', [await log(page), await page.evaluate(() => app.views.focused() === document.body)], [['card focus true true'], true])
+  await page.keyboard.press('e')
+  await page.mouse.move(x - 1, y)
+  await page.mouse.move(600, 500)
+  check('  and once it is not, the pointer is on it again', await log(page), ['card hover true', 'card hover false'])
 
   await page.evaluate(() => app.views.focused().blur())
   const pad = await box(page, 'page/pad')
   const at = (dx, dy) => [pad.x + dx, pad.y + dy]
   await page.mouse.move(...at(50, 10))
-  check('a pointer over a view', (await log(page)).slice(2), ['pad hover 50 10 1 0'])
+  check('a pointer over a view', (await log(page)).filter((l) => l.startsWith('pad')), ['pad hover 50 10 1 0'])
   await page.mouse.down()
   await page.mouse.move(...at(150, -20))
   await page.keyboard.down('Shift')
@@ -290,7 +318,7 @@ async function checkPointer(browser) {
   await page.evaluate(() => view('page/pad').el.focus())
   await page.keyboard.press('Shift+F10')
   await page.keyboard.press('ContextMenu')
-  check('  as do two keys', await log(page), ['pad context 50 20', 'pad context 50 20'])
+  check('  as do two keys, at its lower corner', await log(page), ['pad context 0 40', 'pad context 0 40'])
   await page.mouse.move(...at(7, 8))
   await log(page)
   await page.mouse.wheel(0, 120)
@@ -298,6 +326,12 @@ async function checkPointer(browser) {
   await page.evaluate(() => view('page/pad').el.dispatchEvent(new WheelEvent('wheel', { deltaX: 3, deltaY: 25, wheelDeltaX: -9, wheelDeltaY: -75, bubbles: true, cancelable: true })))
   await wait(page)
   check('  the wheel turns by steps and by points', await log(page), ['pad wheel 0 1 false', 'pad wheel 3 25 true'])
+  await page.evaluate(() => {
+    const e = new WheelEvent('wheel', { deltaMode: 1, deltaY: 6, bubbles: true, cancelable: true })
+    for (const name of ['wheelDeltaX', 'wheelDeltaY']) Object.defineProperty(e, name, { value: undefined })
+    view('page/pad').el.dispatchEvent(e)
+  })
+  check('  or by lines, in browsers that know no steps', await log(page), ['pad wheel 0 2 false'])
 
   const list = await center(page, 'page/list')
   await page.mouse.move(...list)
@@ -339,10 +373,229 @@ async function checkOverlays(browser) {
   await click(page, 'page/top/press')
   check('  the next one does', (await state(page)).presses, '1')
   await click(page, 'page/top/open')
+  await page.evaluate(() => addEventListener('contextmenu', (e) => { window.theirs = !e.defaultPrevented }, { capture: true, once: true }))
+  await click(page, 'page/pad', { button: 'right' })
+  const four = await state(page)
+  check('the other button closes it as well, and opens nothing', [four.open, four.log.filter((l) => l.includes('context'))], ['false', []])
+  await click(page, 'page/top/open')
   await page.getByText('Two').click()
   const names = []
   for (let i = 0; i < 4; i++) { await page.keyboard.press(i < 3 ? 'Tab' : 'Shift+Tab'); names.push(await page.evaluate(() => app.views.focused().textContent)) }
   check('Tab stays inside', names, ['One', 'Two', 'One', 'Two'])
+  await page.context().close()
+}
+
+/** A dialog holds the focus, whatever comes in meanwhile, and gives it back. */
+async function checkDialog(browser) {
+  const page = await open(browser)
+  const focus = () => page.evaluate(() => { const el = app.views.focused(); const v = app.views.of(el); return v ? [...document.querySelectorAll('.bn')].indexOf(v.el) >= 0 && (v.field ? 'field' : v.el.textContent || v.el.getAttribute('aria-label')) : 'none' })
+  await click(page, 'page/card')
+  await page.keyboard.press('d')
+  check('a dialog takes the focus', await focus(), 'First')
+  await page.keyboard.press('Tab')
+  const high = () => page.evaluate(() => document.querySelector('.bn-stage').lastElementChild.querySelector('img').height)
+  const before = await high()
+  await page.keyboard.type('ab')
+  await page.waitForTimeout(400)
+  await page.keyboard.type('cd')
+  check('  an image in it that comes in late gets its room', [before, (await high()) > 0], [0, true])
+  check('  and leaves the focus where it is', [await focus(), (await state(page)).notes], ['field', 'abcd'])
+  await page.keyboard.press('Tab')
+  check('  Tab goes round', await focus(), 'First')
+  await page.keyboard.press('Escape')
+  check('  closed, it gives the focus back', await focus(), 'Card')
+  await page.context().close()
+}
+
+/** What the browser keeps for the app, what servers answer, and what the page says. */
+async function checkPage(browser) {
+  const page = await open(browser)
+  await click(page, 'page/fields/name')
+  await page.keyboard.type('z\u00f6')
+  await page.evaluate(() => app.views.focused().blur())
+  await page.keyboard.press('k')
+  check('the browser keeps values', await log(page), ['kept true empty,long,name \u00fc 6000 true'])
+  await page.reload()
+  await page.waitForFunction(() => window.app)
+  await page.evaluate(helpers)
+  check('  until the next visit', [(await state(page)).name, await field(page, 'page/fields/name')], ['z\u00f6', 'z\u00f6|2'])
+  await page.keyboard.press('f')
+  check('  or until they are erased', await log(page), ['kept empty,name \u00fc false z\u00f6'])
+  const other = await page.context().newPage()
+  await other.goto(page.url())
+  await other.evaluate(() => { localStorage.setItem('native:/:color', 'red'); localStorage.setItem('native:/else/:color', 'blue') })
+  await page.waitForFunction(() => window.posted.includes(101))
+  check('  another tab changes one', await log(page), ['web.saved 0 color'])
+  await page.evaluate(() => { Storage.prototype.setItem = () => { throw new DOMException('no room', 'QuotaExceededError') } })
+  await page.keyboard.press('k')
+  check('  and it says when it does not', (await log(page))[0].split(' ').slice(0, 2), ['kept', 'false'])
+
+  await page.keyboard.press('a')
+  await page.waitForFunction(() => window.posted.filter((k) => k === 101).length === 4)
+  check('servers answer, or it says why not', (await log(page)).sort().map((l) => l.slice(0, 56).trimEnd()), ['dead 0 Failed to fetch', 'echo 201 POST /echo?a=1 1 zwoelf body \u00fc', 'none 404'])
+  await page.keyboard.press('g')
+  await page.waitForTimeout(250)
+  check('  a request can be given up', await log(page), ['late 200 at last'])
+  await page.keyboard.press('m')
+  await page.evaluate(() => { app.send('hi', '\u00fc'); app.send('bytes', new Uint8Array([104, 105])); app.send('none') })
+  check('the page and the app can talk', [await page.evaluate(() => told), await log(page)], [['greeting hell\u00f6 6', 'empty  0'], ['hi 0 \u00fc', 'bytes 0 hi', 'none 0']])
+  await page.context().close()
+}
+
+/** What no app writes and no user does, but a fault somewhere might. */
+async function checkHarm(browser) {
+  const page = await open(browser)
+  const wire = await page.evaluate(() => {
+    let seed = 7
+    const next = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >> 8) % n }
+    const seen = []
+    const { views } = app
+    const apply = views.apply.bind(views)
+    views.apply = (b, at, len) => { seen.push(new Uint8Array(b, at, len).slice()); apply(b, at, len) }
+    for (let i = 1; i < 6; i++) { app.exports.check_show(app.handle, BigInt(i)); app.tellEnv() }
+    views.apply = apply
+    const wrong = []
+    const names = new Set()
+    let longest = 0
+    const tell = (bytes, broken) => {
+      const from = performance.now()
+      try { apply(bytes.buffer, 0, bytes.length); if (broken) wrong.push('read one that is cut off') } catch (e) { names.add(e.name) }
+      longest = Math.max(longest, performance.now() - from)
+    }
+    for (const u of seen) for (let i = 0; i < 200; i++) tell(u.slice(0, next(u.length)), true)
+    for (const u of seen) for (let i = 0; i < 400; i++) { const c = u.slice(); for (let k = 0; k <= next(4); k++) c[4 + next(c.length - 4)] = next(256); tell(c) }
+    // Whatever it was, every view that is left is on the page.
+    for (const v of views.byId.values()) if (!views.stage.contains(v.el)) wrong.push(`${v.id} is lost`)
+    return { wrong, names: [...names].sort(), quick: longest < 200 }
+  })
+  check('updates that are cut off or changed end in an error and in no more', [wire.wrong, wire.names.every((n) => n.endsWith('Error')), wire.quick], [[], true, true])
+  await page.context().close()
+
+  const other = await open(browser)
+  check('events that make no sense do no harm', await other.evaluate(() => {
+    let seed = 11
+    const next = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >> 8) % n }
+    const e = app.exports
+    // It may press all but the button that ends the app.
+    const ids = [...app.views.byId.keys()].filter((x) => x !== id('page/top/quit'))
+    for (let i = 0; i < 2000; i++) {
+      const len = next(120)
+      const at = e.blood_alloc(len, 16) >>> 0
+      const view = new DataView(e.memory.buffer, at, len)
+      for (let k = 0; k < len; k++) view.setUint8(k, next(256))
+      // All but the kind that brings a new size of the window.
+      if (len) view.setUint8(0, [next(19), next(5) + 20, 101][next(3)])
+      if (len > 16 && next(2)) view.setBigUint64(1, ids[next(ids.length)], true)
+      e.bn_step(app.handle, at, len, performance.now() - app.started)
+      e.blood_free(at, len)
+    }
+    app.tellEnv()
+    // Some have scrolled the list to nowhere, but every node still has its view.
+    return [failures, app.closed, differences().out.filter((d) => !/ high, not | stands at /.test(d))]
+  }), [[], undefined, []])
+  await other.context().close()
+
+  const third = await open(browser)
+  check('numbers that are none, or too large', await third.evaluate(async () => {
+    const { Reader } = await import('./js/wire.js')
+    return new Reader(new Float32Array([NaN, Infinity, -Infinity, 1e30, 2.5]).buffer, 0, 20).floats(5)
+  }), [0, 1e7, -1e7, 1e7, 2.5])
+  check('text as the browser changes it is not set twice', await third.evaluate(() => {
+    const v = view('page/fields/notes')
+    v.field.focus()
+    app.views.setValue(v, '\ufeffa\r\nb\rc')
+    v.field.setSelectionRange(1, 3)
+    app.views.setValue(v, '\ufeffa\r\nb\rc')
+    return [v.field.value, v.field.selectionStart, v.field.selectionEnd]
+  }), ['\ufeffa\nb\nc', 1, 3])
+  check('  and what is selected stays so when only its look changes', await third.evaluate(async () => {
+    const { fillText } = await import('./js/text.js')
+    const box = document.body.appendChild(document.createElement('div'))
+    const text = (color, ...parts) => ({ align: 0, lines: 0, selectable: true, wrap: true, spans: parts.map((text) => ({ text, link: '', style: { color, size: 14, bg: '' } })) })
+    return [['one'], ['one', 'two']].map((parts) => {
+      fillText(box, text('red', ...parts))
+      getSelection().selectAllChildren(box)
+      fillText(box, text('blue', ...parts))
+      return [getSelection().toString(), (box.querySelector('.bn-span') ?? box).style.color]
+    })
+  }), [['one', 'blue'], ['onetwo', 'blue']])
+  check('700 boxes inside each other come and go', await third.evaluate(() => {
+    const { views } = app
+    const before = [views.byId.size, document.querySelectorAll('*').length]
+    // Chromium itself gives up at some more than a thousand.
+    const n = 700
+    const out = new DataView(new ArrayBuffer(4 + n * (31 + 41) + 1))
+    out.setUint32(0, 2, true)
+    let at = 4
+    const id = (i) => 77000n + BigInt(i)
+    for (let i = 0; i < n; i++) {
+      // Made inside the one before, then put one point from its corner.
+      out.setUint8(at, 1); out.setBigUint64(at + 1, id(i), true); out.setBigUint64(at + 9, i ? id(i - 1) : 0n, true); at += 31
+      out.setUint8(at, 4); out.setBigUint64(at + 1, id(i), true)
+      for (const [k, x] of [1, 1, 50, 50].entries()) out.setFloat32(at + 9 + k * 4, x, true)
+      at += 41
+    }
+    views.apply(out.buffer, 0, out.byteLength)
+    const last = views.find(id(n - 1)).el.getBoundingClientRect().x
+    views.remove(views.find(id(0)))
+    return [last, views.byId.size === before[0], document.querySelectorAll('*').length === before[1]]
+  }), [700, true, true])
+  check('an event for a view that went before its turn is dropped', await third.evaluate(() => {
+    app.batch(() => {
+      app.post({ kind: 1, id: id('page/jump'), a: 1 })
+      app.views.remove(view('page/jump'))
+    })
+    return state().cards
+  }), '0')
+  check('an element that is not on the page is refused', await third.evaluate(async () => {
+    const { run } = await import('./js/native.js')
+    return run('app.wasm', document.createElement('div')).catch((e) => e.message)
+  }), 'native: the element to run in is not part of the page')
+  await third.context().close()
+}
+
+/** Large trees, and what thousands of updates leave behind. */
+async function checkMany(browser) {
+  const page = await open(browser)
+  const cdp = await page.context().newCDPSession(page)
+  const show = (deep, rows) => page.evaluate(([deep, rows]) => {
+    app.exports.check_many(app.handle, BigInt(deep), BigInt(rows))
+    const from = performance.now()
+    app.tellEnv()
+    return [app.views.byId.size, performance.now() - from]
+  }, [deep, rows])
+  // The layout takes twice as long for each further one.
+  const [boxes] = await show(14, 0)
+  check('14 boxes inside each other', [boxes, await page.evaluate(() => [failures, differences().out])], [16, [[], []]])
+  const [lines, first] = await show(0, 3000)
+  check('3000 lines', [lines, await page.evaluate(() => failures)], [6002, []])
+  const [, again] = await show(0, 3000)
+  console.log(`      in ${Math.round(first)} ms, and ${Math.round(again)} ms to change them all`)
+  await show(0, 40)
+  const left = async () => {
+    await cdp.send('HeapProfiler.collectGarbage')
+    const { nodes, jsEventListeners } = await cdp.send('Memory.getDOMCounters')
+    return [nodes, jsEventListeners, await page.evaluate(() => app.exports.memory.buffer.byteLength)]
+  }
+  const churn = () => page.evaluate(() => {
+    for (let i = 1; i < 800; i++) {
+      app.exports.check_many(app.handle, BigInt(i % 9), 0n)
+      app.tellEnv()
+      app.exports.check_many(app.handle, 0n, BigInt(i % 50))
+      app.tellEnv()
+      if (i % 4) continue
+      app.exports.check_many(app.handle, 0n, 0n)
+      app.exports.check_show(app.handle, BigInt(i))
+      app.tellEnv()
+      app.exports.check_show(app.handle, 0n)
+    }
+    app.exports.check_many(app.handle, 0n, 40n)
+    app.tellEnv()
+  })
+  await churn()
+  const was = await left()
+  await churn()
+  check('1800 updates later nothing is left of them', await left(), was)
   await page.context().close()
 }
 
@@ -383,6 +636,9 @@ async function checkDrops(browser) {
   check('files can be dropped', await drop('page/pad', 'files'), [true, true])
   check('  once over it, then with their names', await log(page), ['pad over true', 'pad files a b.txt \u00fc#1.txt'])
   check('  the page can read them', await page.evaluate(async () => { const [url, file] = [...app.files][1]; return [file.name, await (await fetch(url)).text(), app.file(`${url}#x`) === file] }), ['\u00fc#1.txt', 'two', true])
+  // The address the app gets, name and all, is one that `web.request` can read.
+  await page.evaluate(async () => { const [url, file] = [...app.files][1]; await app.page.request('file', 'GET', `${url}#${encodeURIComponent(file.name)}`, []) })
+  check('  and so can the app', await log(page), ['file 200 two'])
   await drop('page/pad', 'some text')
   check('text can be dropped', await log(page), ['pad over true', 'pad text some text'])
   check('files dropped elsewhere do not leave the page', [await drop('page/card', 'files'), await log(page)], [[true, true], []])
@@ -429,7 +685,6 @@ async function checkMotion(browser) {
   await page.context().close()
 }
 
-/** What is left of the page and what a second app on it hears. */
 /** What the page can tell an app that asks for it, whether or not the core of this app does. */
 async function checkAsked(browser) {
   const page = await open(browser)
@@ -471,6 +726,39 @@ async function checkAsked(browser) {
   await page.context().close()
 }
 
+/** Two apps on one page, the second in a shadow root. */
+async function checkTwo(browser) {
+  const page = await open(browser)
+  await page.evaluate(async () => {
+    const { run } = await import('./js/native.js')
+    const beside = document.body.appendChild(document.createElement('div'))
+    beside.style.cssText = 'position:absolute;left:0;top:300px'
+    const root = beside.attachShadow({ mode: 'open' }).appendChild(document.createElement('div'))
+    root.style.cssText = 'width:640px;height:560px'
+    window.first = app
+    window.second = await run('app.wasm', root)
+    // The helpers follow whichever is `app`.
+    window.on = (a) => { window.app = a; (0, eval)(`(${helperText})()`) }
+  })
+  const on = (which) => page.evaluate((which) => window.on(window[which]), which)
+  const key = async (k) => { await page.keyboard.press(k); const out = []; for (const w of ['first', 'second']) { await on(w); out.push(...(await log(page)).map((l) => `${w} ${l}`)) } return out }
+  const sizes = () => page.evaluate(() => [...app.views.byId.values()].map((v) => [v.el.offsetWidth, v.el.offsetHeight]))
+  const own = await sizes()
+  await on('second')
+  check('an app in a shadow root looks like one on the page', await sizes(), own)
+  await click(page, 'page/top/press')
+  check('  and works like it', [(await state(page)).presses, await page.evaluate(() => app.views.focused().textContent)], ['1', 'Press 1'])
+  await page.evaluate(() => app.views.focused().blur())
+  check('  the app used last hears the keys', await key('x'), ['second x'])
+  await on('first')
+  await page.mouse.move(600, 100)
+  await click(page, 'page/card')
+  check('  or the one with the focus', (await key('x')).filter((l) => l.endsWith(' x')), ['first x'])
+  await page.evaluate(() => { second.close(); first.views.focused().blur() })
+  check('  and once one has gone, the other goes on', [await key('x'), await page.evaluate(() => failures)], [['first card focus false false', 'first x'], []])
+  await page.context().close()
+}
+
 async function checkEnd(browser) {
   const page = await open(browser)
   await page.focus('#beside')
@@ -480,7 +768,7 @@ async function checkEnd(browser) {
   await page.keyboard.press('x')
   check('  the others are', await log(page), ['x'])
   await click(page, 'page/top/quit')
-  check('an app that quits leaves nothing', await page.evaluate(() => [ended, app.root.childElementCount]), [1, 0])
+  check('an app that quits leaves nothing', await page.evaluate(() => [ended, app.root.childElementCount, app.root.className, app.root.getAttribute('style')]), [1, 0, '', ''])
   await page.keyboard.press('x')
   await page.mouse.click(20, 20)
   check('  and does nothing more', await page.evaluate(() => failures), [])
@@ -632,13 +920,32 @@ async function checkRoles(browser) {
   const page = await open(browser)
   await click(page, 'page/top/open')
   check('what assistive technology sees', await page.locator('#app').ariaSnapshot(), fs.readFileSync(path.join(__dirname, 'roles.txt'), 'utf8').trim())
+  // Of 0 not told, 1 no, 2 yes and 3 mixed.
+  check('  and which state', await page.evaluate(async () => {
+    const { setAccess } = await import('./js/access.js')
+    const said = (a) => {
+      const target = document.createElement('div')
+      setAccess({ target, kind: 0, wants: 0 }, { role: 0, label: '', hint: '', value: '', checked: 0, selected: 0, expanded: 0, disabled: false, level: 0, hidden: false, ...a })
+      return [...target.attributes].map((x) => `${x.name}=${x.value}`).join(' ')
+    }
+    const button = 1, item = 13, option = 15, slider = 7
+    return [
+      said({ role: button, selected: 2 }), said({ role: button, checked: 3 }), said({ role: button, selected: 2, expanded: 2 }),
+      said({ role: item, selected: 2, checked: 2 }), said({ role: option, selected: 1 }), said({ role: slider, value: 'loud' }),
+      said({ label: 'one', hint: 'two', value: 'three' }), said({ hidden: true }),
+    ]
+  }), [
+    'role=button aria-pressed=true', 'role=button aria-pressed=mixed', 'role=button aria-expanded=true',
+    'role=listitem aria-current=true', 'role=option aria-selected=false', 'role=slider aria-valuetext=loud',
+    'role=group aria-label=one aria-description=two, three', 'aria-hidden=true',
+  ])
   await page.context().close()
 }
 
 async function main() {
   await new Promise((done) => server.listen(0, done))
   const browser = await chromium.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] })
-  const parts = { trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, asked: checkAsked, end: checkEnd }
+  const parts = { trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, dialog: checkDialog, page: checkPage, harm: checkHarm, many: checkMany, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, asked: checkAsked, two: checkTwo, end: checkEnd }
   for (const [name, part] of Object.entries(parts)) if (!process.env.ONLY || process.env.ONLY.split(',').includes(name)) await part(browser)
   await browser.close()
   server.close()

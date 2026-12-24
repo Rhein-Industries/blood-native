@@ -21,6 +21,8 @@ export const Ev = {
   DROP_TEXT: 17, DISMISS: 18, ENV: 19, FRAME: 20, CLOSE: 21, LINK: 23, LOCALE: 24,
   // Only between this page and web/host.blood: sizes measured before no longer hold.
   RESIZED: 100,
+  // A message for the app: `text` is its name, `body` its bytes and `code` a status.
+  MESSAGE: 101,
 }
 
 /** Bits of an ENV event, which also has the system in `code`. */
@@ -28,7 +30,8 @@ export const Env = { DARK: 1, LESS_MOTION: 2, CONTRAST: 4, RTL: 8, ACTIVE: 16, T
 
 export const Phase = { DOWN: 0, MOVE: 1, UP: 2, CANCEL: 3, HOVER: 4 }
 
-const utf8 = new TextDecoder()
+// A byte order mark is a character of the text here.
+const utf8 = new TextDecoder('utf-8', { ignoreBOM: true })
 const toUtf8 = new TextEncoder()
 
 export class Reader {
@@ -45,7 +48,8 @@ export class Reader {
   u16() { this.at += 2; return this.view.getUint16(this.at - 2, true) }
   u32() { this.at += 4; return this.view.getUint32(this.at - 4, true) }
   u64() { this.at += 8; return this.view.getBigUint64(this.at - 8, true) }
-  f32() { this.at += 4; return this.view.getFloat32(this.at - 4, true) }
+  /** A length, a factor or an angle. No browser places things further out, and what is not a number would leave out a whole rule. */
+  f32() { this.at += 4; const x = this.view.getFloat32(this.at - 4, true); return x > -1e7 ? Math.min(x, 1e7) : x < 0 ? -1e7 : 0 }
   f64() { this.at += 8; return this.view.getFloat64(this.at - 8, true) }
   floats(n) { const out = []; for (let i = 0; i < n; i++) out.push(this.f32()); return out }
 
@@ -131,10 +135,12 @@ export function readAccess(r) {
 
 const HEAD = 61
 
-/** The bytes of an event: `{ kind, id, a, b, c, d, mods, code, text }`, all but `kind` optional. */
+/** The bytes of an event: `{ kind, id, a, b, c, d, mods, code, text }`, all but `kind` optional. A message has its `body` behind the text. */
 export function encodeEvent(e, now) {
   const text = e.text ? toUtf8.encode(e.text) : null
-  const out = new Uint8Array(HEAD + (text ? text.length : 0))
+  const named = text ? text.length : 0
+  const size = named + (e.body ? e.body.length : 0)
+  const out = new Uint8Array(HEAD + size)
   const v = new DataView(out.buffer)
   v.setUint8(0, e.kind)
   v.setBigUint64(1, e.id ?? 0n, true)
@@ -143,10 +149,11 @@ export function encodeEvent(e, now) {
   v.setFloat64(25, Number(e.b ?? 0), true)
   v.setFloat64(33, Number(e.c ?? 0), true)
   v.setFloat64(41, Number(e.d ?? 0), true)
-  v.setUint32(49, e.mods ?? 0, true)
+  v.setUint32(49, e.body ? named : e.mods ?? 0, true)
   v.setUint32(53, e.code ?? 0, true)
-  v.setUint32(57, text ? text.length : 0, true)
+  v.setUint32(57, size, true)
   if (text) out.set(text, HEAD)
+  if (e.body) out.set(e.body, HEAD + named)
   return out
 }
 

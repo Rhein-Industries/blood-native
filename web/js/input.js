@@ -9,6 +9,9 @@ import { slideBy } from './control.js'
 const HOLD = 500
 const SLOP = 10
 
+/** Pressed alone, these leave open whether the user is at the keyboard. */
+const MODIFIERS = new Set(['Shift', 'Control', 'Alt', 'AltGraph', 'Meta', 'CapsLock', 'Fn', 'Hyper', 'Super', 'OS'])
+
 /** The app used last hears the keys pressed while nothing on the page has the focus. */
 let latest = null
 
@@ -24,14 +27,18 @@ export class Input {
     this.root = host.root
     this.views = host.views
     this.quiet = 0
+    /** Whether the user is at the keyboard, and the focus has to be seen. */
+    this.byKey = false
     this.hovered = new Set()
-    /** The view held down, and the one that follows the pointer. */
+    /** The view held down by the pointer or by the space bar, and the one that follows the pointer. */
     this.press = null
+    this.space = null
     this.drag = null
     this.pressed = null
     this.swallowed = false
     this.clicks = { n: 0, at: -Infinity, x: 0, y: 0 }
     this.dropping = null
+    this.byTouch = false
     this.stop = new AbortController()
     latest = this
   }
@@ -43,13 +50,15 @@ export class Input {
   start() {
     const { root } = this
     this.listen(root, 'pointerdown focusin', () => { latest = this }, { capture: true })
+    this.listen(root, 'pointerdown', () => this.inputWith(false), { capture: true })
+    this.listen(window, 'keydown', (e) => { if (!MODIFIERS.has(e.key) && !(modsOf(e) & ~Mod.SHIFT)) this.inputWith(true) }, { capture: true })
     this.listen(root, 'pointerdown', (e) => this.pressOutside(e), { capture: true })
-    this.listen(root, 'mousedown click dblclick auxclick', (e) => this.swallow(e), { capture: true })
+    this.listen(root, 'mousedown click dblclick auxclick contextmenu', (e) => this.swallow(e), { capture: true })
     this.listen(root, 'pointerdown', (e) => this.pointerDown(e))
     this.listen(root, 'pointermove', (e) => this.pointerMove(e))
     this.listen(window, 'pointerup', (e) => this.pointerUp(e, false))
     this.listen(window, 'pointercancel', (e) => this.pointerUp(e, true))
-    this.listen(window, 'blur', () => this.pointerUp(null, true))
+    this.listen(window, 'blur', () => { this.pointerUp(null, true); this.spaceUp(false) })
     this.listen(root, 'mousedown', (e) => this.mouseDown(e))
     this.listen(root, 'click', (e) => this.click(e))
     this.listen(root, 'pointerover', (e) => this.hover(e))
@@ -134,7 +143,17 @@ export class Input {
   setActive(p, on) {
     if (p.active === on) return
     p.active = on
-    if (p.view.wants & Wants.ACTIVE && !p.view.gone) this.send({ kind: Ev.ACTIVE, id: p.view.id, a: on })
+    if (p.view.told & Wants.ACTIVE && !p.view.gone) this.send({ kind: Ev.ACTIVE, id: p.view.id, a: on })
+  }
+
+  /** The view that a press at `at` gives the focus to. Null if something in front of it takes presses only, as a button of a text editor. */
+  focusing(at) {
+    for (const v of this.views.up(at)) {
+      if (v.disabled) return null
+      if (v.own || v.wants & Wants.FOCUSABLE) return v
+      if (v.wants & (Wants.PRESS | Wants.POINTER)) return null
+    }
+    return undefined
   }
 
   pointerDown(e) {
@@ -143,8 +162,14 @@ export class Input {
     this.pressed = null
     this.holdStart(e, at)
     if (e.button !== 0) return
+    // The focus moves first. A finger moves it only once it has pressed, as it may be about to scroll.
+    this.byTouch = e.pointerType !== 'mouse'
+    if (!this.byTouch) {
+      const to = this.focusing(at)
+      if (to && !to.own && this.views.focused() !== to.el) to.el.focus({ preventScroll: true })
+    }
     const v = this.wanting(at, Wants.PRESS | Wants.POINTER)
-    if (!v || v.disabled || v.own) return
+    if (!v || v.disabled || v.own || v.gone) return
     if (v.wants & Wants.PRESS) {
       this.press = { view: v, pointer: e.pointerId, x: e.clientX, y: e.clientY, active: false }
       this.setActive(this.press, true)
@@ -176,7 +201,9 @@ export class Input {
       return
     }
     if (e.buttons || e.pointerType === 'touch') return
-    for (const v of this.views.up(this.views.of(e.target))) if (v.wants & Wants.POINTER && !v.disabled) this.sendPointer(v, Phase.HOVER, e)
+    // A view that came to want this while the pointer was on it was never entered.
+    this.hover(e)
+    for (const v of this.views.up(this.views.of(e.target))) if (v.told & Wants.POINTER) this.sendPointer(v, Phase.HOVER, e)
   }
 
   /** The pointer went up or was taken away. Without an event, whatever is held ends. */
@@ -196,11 +223,12 @@ export class Input {
     }
   }
 
-  /** The focus stays where it is if what is pressed does not take it, as a button of a text editor. */
+  /** The focus stays where it is if what is pressed does not take it. */
   mouseDown(e) {
     const at = this.views.of(e.target)
-    const v = this.wanting(at, Wants.PRESS | Wants.POINTER)
-    if (v && !v.own && ![...this.views.up(at)].some((u) => u.wants & Wants.FOCUSABLE)) {
+    const to = this.focusing(at)
+    // The browser would also take the focus back that the app has just moved on.
+    if (to === null || (to && !to.own && this.views.focused() !== to.el && !this.byTouch)) {
       if (!at.selectable) e.preventDefault()
       return
     }
@@ -240,14 +268,27 @@ export class Input {
     this.setHovered([...this.views.up(this.views.of(e.target))])
   }
 
+  /** `hovered` holds the views that heard of the pointer on them. */
   setHovered(views) {
-    const now = new Set(views)
+    const now = new Set(views.filter((v) => v.told & Wants.HOVER))
     const was = this.hovered
+    if (now.size === was.size && views.every((v) => now.has(v) === was.has(v))) return
     this.hovered = now
     this.host.batch(() => {
-      for (const v of was) if (!now.has(v) && !v.gone && v.wants & Wants.HOVER) this.send({ kind: Ev.HOVER, id: v.id, a: 0 })
-      for (const v of now) if (!was.has(v) && v.wants & Wants.HOVER) this.send({ kind: Ev.HOVER, id: v.id, a: 1 })
+      for (const v of was) if (!now.has(v) && !v.gone) this.send({ kind: Ev.HOVER, id: v.id, a: 0 })
+      for (const v of now) if (!was.has(v)) this.send({ kind: Ev.HOVER, id: v.id, a: 1 })
     })
+  }
+
+  /** A view wants other events. The core forgets what it no longer wants as well, so nobody waits for the end. */
+  rewanted(v) {
+    if (!(v.told & Wants.HOVER)) this.hovered.delete(v)
+    if (!(v.told & Wants.ACTIVE)) for (const p of [this.press, this.space]) if (p?.view === v) p.active = false
+  }
+
+  forget(v) {
+    this.hovered.delete(v)
+    if (this.dropping === v) this.dropping = null
   }
 
   // ---- the menu gesture ----
@@ -276,6 +317,7 @@ export class Input {
     // The press that opened the menu presses nothing.
     if (this.press) { this.setActive(this.press, false); this.press = null }
     this.pressed = null
+    if (v.gone) return
     const [x, y] = this.local(v, e)
     this.send({ kind: Ev.CONTEXT, id: v.id, a: x, b: y })
   }
@@ -306,7 +348,10 @@ export class Input {
     e.preventDefault()
     // A wheel comes in steps, which browsers report as multiples of 120 besides their own pixels.
     const steps = e.deltaMode !== 0 || (Math.abs(e.wheelDeltaY || e.wheelDeltaX || 1) % 120 === 0)
-    const [dx, dy] = steps ? [0 - (e.wheelDeltaX ?? 0) / 120, 0 - (e.wheelDeltaY ?? 0) / 120] : [e.deltaX, e.deltaY]
+    // Without those multiples a step is three lines or one page.
+    const step = e.deltaMode === 1 ? 3 : 1
+    const count = (d, turned) => (turned === undefined ? d / step : 0 - turned / 120)
+    const [dx, dy] = steps ? [count(e.deltaX, e.wheelDeltaX), count(e.deltaY, e.wheelDeltaY)] : [e.deltaX, e.deltaY]
     this.send({ kind: Ev.WHEEL, id: v.id, a: dx, b: dy, c: !steps, mods: modsOf(e) })
   }
 
@@ -327,13 +372,13 @@ export class Input {
   // ---- controls and fields ----
 
   watchField(v) {
-    watchField(v, (e) => this.send(e), (text) => this.views.setValue(v, text))
+    watchField(v, (e) => { if (!v.gone) this.send(e) }, (text) => this.views.setValue(v, text))
   }
 
   /** Something in one of the browser's own controls changed. */
   changed(e) {
     const v = this.views.of(e.target)
-    if (!v?.control || !v.control.input) return
+    if (!v?.control?.input || v.gone) return
     if (v.control.kind === Control.SLIDER) this.send({ kind: Ev.NUMBER, id: v.id, a: v.control.input.valueAsNumber })
     else this.send({ kind: Ev.TOGGLE, id: v.id, a: v.control.input.checked })
   }
@@ -355,16 +400,41 @@ export class Input {
   focusChanged(e) {
     const v = this.views.of(e.target)
     if (this.quiet || !v || v.gone || e.target !== v.target) return
-    const on = e.type === 'focusin'
-    v.target.classList.toggle('bn-ring', on && !v.own && !(v.wants & Wants.FOCUS))
-    if (!(v.wants & Wants.FOCUS)) return
-    this.host.post({ kind: Ev.FOCUS, id: v.id, a: on, b: on && v.target.matches(':focus-visible') }, (drawn) => {
-      // An app that shows nothing for the focus gets the browser's ring.
-      if (on && !drawn && !v.own) v.target.classList.add('bn-ring')
+    this.tellFocus(v, e.type === 'focusin')
+  }
+
+  /** The user went to the keyboard or to the pointer. The focused view shows the focus for one of them only. */
+  inputWith(byKey) {
+    if (this.byKey === byKey) return
+    this.byKey = byKey
+    const el = this.views.focused()
+    const v = this.root.contains(el) ? this.views.of(el) : null
+    if (v && el === v.target && !v.field) this.tellFocus(v, true)
+  }
+
+  tellFocus(v, on) {
+    if (!on && this.space?.view === v) this.spaceUp(false)
+    // A field always shows where one types.
+    const seen = on && (this.byKey || !!v.field)
+    const ring = seen && !v.own
+    v.target.classList.toggle('bn-ring', ring && !(v.told & Wants.FOCUS))
+    if (!(v.told & Wants.FOCUS)) return
+    this.host.post({ kind: Ev.FOCUS, id: v.id, a: on, b: seen }, (drawn) => {
+      // An app that shows nothing for the focus gets the page's ring.
+      if (ring && !drawn && this.byKey && this.views.focused() === v.target) v.target.classList.add('bn-ring')
     })
   }
 
   // ---- keys ----
+
+  /** The space bar holds a view down like the pointer does, and presses it when it comes up. */
+  spaceUp(presses) {
+    const p = this.space
+    if (!p) return
+    this.space = null
+    this.setActive(p, false)
+    if (presses && p.view.told & Wants.PRESS && !p.view.gone) this.send({ kind: Ev.PRESS, id: p.view.id, a: 1 })
+  }
 
   key(e, down) {
     const focused = this.views.focused()
@@ -375,7 +445,12 @@ export class Input {
     if (composes(e) || !e.key || e.key === 'Dead' || e.key === 'Unidentified' || e.key === 'Process') return
     const v = inside ? this.views.of(focused) : null
     const mods = modsOf(e)
-    const enter = e.key === 'Enter' || e.key === ' '
+    const enter = (e.key === 'Enter' || e.key === ' ') && !(mods & ~Mod.SHIFT)
+    if (!down && e.key === ' ' && this.space) {
+      e.preventDefault()
+      this.spaceUp(true)
+      return
+    }
     if (down && !mods && e.key === 'Escape') {
       const top = this.views.overlays()[0]
       if (top) {
@@ -402,11 +477,14 @@ export class Input {
           }
           return
         }
-      } else if (enter && !mods) return
+      } else if (enter) return
     } else if (enter && focused?.matches('a[href]')) return
-    else if (v && (v.wants & (Wants.PRESS | Wants.KEYS)) === Wants.PRESS && !v.disabled && enter && !mods) {
+    else if (v && (v.wants & (Wants.PRESS | Wants.KEYS)) === Wants.PRESS && !v.disabled && enter) {
       e.preventDefault()
-      if (down && !e.repeat) this.send({ kind: Ev.PRESS, id: v.id, a: 1 })
+      if (!down || e.repeat) return
+      if (e.key === 'Enter') { this.send({ kind: Ev.PRESS, id: v.id, a: 1 }); return }
+      this.space = { view: v, active: false }
+      this.setActive(this.space, true)
       return
     }
     if (down && (e.key === 'ContextMenu' || (e.key === 'F10' && mods === Mod.SHIFT))) {
@@ -415,7 +493,8 @@ export class Input {
         e.preventDefault()
         // The browser reports the same key once more, as a menu event.
         this.menuKey = performance.now() + 1000
-        this.send({ kind: Ev.CONTEXT, id: at.id, a: at.frame[2] / 2, b: at.frame[3] / 2 })
+        // At the lower corner, so that the menu leaves in sight what it is about.
+        this.send({ kind: Ev.CONTEXT, id: at.id, a: this.host.env.rtl ? at.frame[2] : 0, b: at.frame[3] })
         return
       }
     }

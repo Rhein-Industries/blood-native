@@ -8,6 +8,7 @@ import { Images } from './images.js'
 import { Measurer } from './measure.js'
 import { Views } from './view.js'
 import { Input } from './input.js'
+import { Page } from './page.js'
 import { addSheet } from './sheet.js'
 
 /** Only the last of these matters while the app has not looked yet. */
@@ -61,9 +62,10 @@ export class App {
     root.replaceChildren(this.views.stage)
     this.measurer = new Measurer(root, this.images)
     this.input = new Input(this)
+    this.page = new Page(this)
   }
 
-  /** What the app calls (`Page` in web/host.blood). */
+  /** What the app calls (`Page` in web/page.blood). */
   get imports() {
     const guard = (f) => (...a) => { try { return f(...a) } catch (error) { this.failure ??= error; throw error } }
     return {
@@ -84,6 +86,7 @@ export class App {
         this.over = quit !== 0
         if (frame !== 0) this.wantFrame()
       },
+      ...this.page.imports,
     }
   }
 
@@ -107,6 +110,7 @@ export class App {
   /** Hands an event to the app, now or after the one it is working on. `done(drawn, used)` hears whether it changed the views and whether a key was used. */
   post(event, done) {
     if (this.closed) return
+    event.view = event.id && this.views.find(event.id)
     const last = this.queue.at(-1)
     if (last && !done && !last.done && replaces(last.event, event)) last.event = event
     else this.queue.push({ event, done })
@@ -126,6 +130,8 @@ export class App {
     try {
       while (this.queue.length && !this.over) {
         const { event, done } = this.queue.shift()
+        // Another view may have got the number of one that went meanwhile.
+        if (event.view?.gone) continue
         this.step(event)
         done?.(this.drawn, this.used)
       }
@@ -172,13 +178,16 @@ export class App {
     if (this.closed) return
     this.closed = true
     this.input.close()
+    this.page.close()
     this.stop.abort()
     this.sizes?.disconnect()
     clearTimeout(this.timer)
     cancelAnimationFrame(this.frame)
     for (const url of this.files.keys()) URL.revokeObjectURL(url)
-    if (keep) this.views.stage.inert = true
-    else this.root.replaceChildren()
+    if (keep) { this.views.stage.inert = true; return }
+    this.root.replaceChildren()
+    this.root.classList.remove('bn-root', 'bn-light', 'bn-dark')
+    for (const name of ['--bn-dir', '--bn-pixel']) this.root.style.removeProperty(name)
   }
 
   // ---- surroundings ----
@@ -225,6 +234,9 @@ export class App {
     return out.some(Boolean) ? out.join('\x1f') : ''
   }
 
+  /** Sends the app a message (`web.Message`): `data` is text, bytes or nothing. */
+  send(name, data) { this.page.send(name, data) }
+
   /** Tells the app about its surroundings. Call it after changing the direction of the page. */
   tellEnv() {
     const box = this.views.stage
@@ -236,6 +248,7 @@ export class App {
     if (this.env.dark !== undefined && this.env.dark !== theme) this.views.redraw()
     this.env = { still, rtl, dark: theme }
     this.root.style.setProperty('--bn-dir', rtl ? 'rtl' : 'ltr')
+    this.root.style.setProperty('--bn-pixel', `${Math.max(0.6, 1 / (window.devicePixelRatio || 1))}px`)
     const active = document.hasFocus() && !document.hidden
     const apple = /Mac|iPhone|iPad|iPod/.test(navigator.userAgentData?.platform || navigator.platform)
     const mods = (theme ? Env.DARK : 0) | (still ? Env.LESS_MOTION : 0) | (contrast ? Env.CONTRAST : 0) | (rtl ? Env.RTL : 0)
@@ -302,9 +315,12 @@ export class App {
  *
  * Options: `onQuit()` when the app ended itself, `onError(error)` when it stopped with a fault,
  * `onTitle(text)` instead of setting the title of the page, `onResize(width, height)` when the app
- * asks for another size, which otherwise does nothing, and `theme`, 'light' or 'dark', to keep it.
+ * asks for another size, which otherwise does nothing, `onMessage(name, text, bytes)` for what the
+ * app tells the page (`web.post`), `theme`, 'light' or 'dark', to keep it, and `id`, a name to keep
+ * the app's saved values under instead of the folder of the page.
  */
 export async function run(source, root, options = {}) {
+  if (!root?.isConnected) throw new Error('native: the element to run in is not part of the page')
   let module = source
   if (!(module instanceof WebAssembly.Module)) {
     if (typeof module === 'string' || module instanceof URL) module = await fetch(module)

@@ -5,6 +5,7 @@ export const SHEET = `
 .bn-root {
   --bn-font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", sans-serif;
   --bn-size: 14px;
+  --bn-pixel: 1px;
   color-scheme: light dark;
   position: relative;
   overflow: clip;
@@ -37,7 +38,7 @@ export const SHEET = `
   margin: 0;
   outline: none;
 }
-.bn-ring:focus-visible, .bn-control:focus-visible { outline: 2px solid Highlight; outline-offset: 1px; }
+.bn-ring, .bn-control:focus-visible { outline: 2px solid Highlight; outline-offset: 1px; }
 
 .bn-copy { overflow-wrap: anywhere; white-space: pre-wrap; }
 .bn-copy.bn-nowrap { white-space: pre; overflow-wrap: normal; }

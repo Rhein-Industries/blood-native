@@ -1,5 +1,8 @@
 // The images of an app by address, each loaded once.
 
+/** How many are kept. Those not asked for the longest go first; what is on screen has its own. */
+const MOST = 1000
+
 export class Images {
   /** `changed(uri)` is called when an image has come in. */
   constructor(changed) {
@@ -25,7 +28,18 @@ export class Images {
       el.src = uri
       // A `data:` address may be there at once.
       if (el.complete && el.naturalWidth > 0) i.ready = true
+      this.drop()
+    } else {
+      this.known.delete(uri)
+      this.known.set(uri, i)
     }
     return i
+  }
+
+  drop() {
+    for (const [uri, i] of this.known) {
+      if (this.known.size <= MOST) return
+      if (i.ready) this.known.delete(uri)
+    }
   }
 }

@@ -1,3 +1,4 @@
+// Ported from nsh crates/nsh-platform-web/web/nsh.js (Apache-2.0, Copyright 2026 Longbridge), changed.
 // What assistive technologies are told, as ARIA attributes.
 
 import { Kind, Wants } from './wire.js'
@@ -49,8 +50,10 @@ export function setAccess(v, a) {
   } else {
     set(el, 'aria-disabled', a.disabled ? 'true' : '')
     set(el, 'aria-checked', CHECKABLE.has(role) ? STATES[a.checked] : '')
-    set(el, 'aria-pressed', role === 'button' ? STATES[a.checked] : '')
+    // ARIA selects no buttons. One that is selected is pressed, but not while it opens something.
+    const button = role === 'button'
+    set(el, 'aria-pressed', button ? STATES[a.checked || (a.expanded ? 0 : Math.min(a.selected, 2))] : '')
     set(el, 'aria-selected', SELECTABLE.has(role) && a.selected ? STATES[Math.min(a.selected, 2)] : '')
-    set(el, 'aria-current', !SELECTABLE.has(role) && a.selected === 2 ? 'true' : '')
+    set(el, 'aria-current', !button && !SELECTABLE.has(role) && a.selected === 2 ? 'true' : '')
   }
 }

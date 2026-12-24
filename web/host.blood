@@ -10,18 +10,19 @@
 /// Its package lists both names under `ffi.symbols` and allows `web` to use the FFI. Such a package
 /// links for the browser only, so keep an app with tests in one of its own.
 /// `web/build.sh PACKAGE OUTDIR` builds it.
+///
+/// What the browser keeps and loads for the app is in `page.blood`.
 namespace web
 
-/// What the page does for the app: `App.imports` in `js/native.js`.
-pub extern service Page {
-    /// Carries out the bytes of `native.encode`.
-    fn apply(update: [u8]) = "bn_apply"
-    /// Writes width, height and baseline of a content to `out`.
-    fn measure(kind: u32, content: [u8], w: f64, h: f64, room_w: f64, mut out: [f64]) = "bn_measure"
-    /// Ends a step. `wait` is how long until something is due, in milliseconds, negative for never;
-    /// `used` says that a key was, `frame` asks for a frame and `quit` ends the app.
-    fn settle(wait: f64, used: bool, frame: bool, quit: bool) = "bn_settle"
+/// An app between two events of the page.
+pub struct App<S, Msg> {
+    pub session: native.Session<S, Msg>
+    /// The open overlays that took the focus. The scene knows them as well, but not once
+    /// `forget_sizes` replaced it.
+    priv holders: Vec<Holder> = []
 }
+
+@derive(Copy) priv struct Holder { overlay: u64, before: u64 }
 
 /// Sizes contents as the page would show them.
 pub layer Sizes: native.Gauge needs { Page } {
@@ -33,40 +34,69 @@ pub layer Sizes: native.Gauge needs { Page } {
     }
 }
 
-/// Besides the events of the core: an image or a font came in, so sizes have to be taken again.
+// Besides the events of the core: an image or a font came in, so sizes have to be taken again, and
+// a message for the app.
 priv const RESIZED: u8 = 100
+priv const MESSAGE: u8 = 101
 
 /// Starts an app with `state` and returns the handle that `step` takes.
 pub fn start<S: std.Storable, Msg: std.Storable>(move state: S) -> u64 {
-    std.hot.box_new<native.Session<S, Msg>>(native.Session.new<S, Msg>(move state, native.Env {}))
+    std.hot.box_new<App<S, Msg>>(App { session: native.Session.new<S, Msg>(move state, native.Env {}) })
 }
 
 /// Works off one event of the page. `now` is in milliseconds since the app started.
 ///
-/// `draw` declares the view for the state. `on` changes the state for each message.
+/// `draw` declares the view for the state. `on` changes the state for each message. To call what
+/// needs `Page` from there, pass a closure: `{ mut s, move m, mut cx => on(mut s, move m, mut cx) }`.
 pub fn step<S: std.Storable, Msg: std.Storable>(
     app: u64, event: [u8], now: f64,
     draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
 ) needs { Page } {
+    work<S, Msg>(app, event, now, draw, on, { move _m => .None })
+}
+
+/// The same for an app that asks for something with `request` or that the page talks to: `hear`
+/// makes a message of the app from what comes in.
+pub fn step_with<S: std.Storable, Msg: std.Storable>(
+    app: u64, event: [u8], now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (), hear: (move Message) -> Msg,
+) needs { Page } {
+    work<S, Msg>(app, event, now, draw, on, { move m => .Some(hear(move m)) })
+}
+
+priv fn work<S: std.Storable, Msg: std.Storable>(
+    app: u64, event: [u8], now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (), hear: (move Message) -> Option<Msg>,
+) needs { Page } {
     // An app that failed in the middle of a step is gone, and so is its handle.
-    let .Some(a) = std.hot.try_box_take<native.Session<S, Msg>>(app) else { return }
+    let .Some(a) = std.hot.try_box_take<App<S, Msg>>(app) else { return }
     provide { Sizes } {
         let signal = native.read_signal(event)
-        if event.len() > 0 && event[0] == RESIZED {
-            forget_sizes(mut a)
-            if a.ready { signal = .Env(a.scene.mem.env) }
+        let kind: u8 = if event.len() > 0 { event[0] } else { 0 }
+        // Overlays that took the focus before do not take it again.
+        let again = kind == RESIZED && a.holders.len() > 0
+        if kind == RESIZED && a.session.ready {
+            forget_sizes(mut a.session)
+            signal = .Env(a.session.scene.mem.env)
         }
-        let (u, used) = press(mut a, move signal, now, draw, on)
-        show(a.scene.nodes, u)
+        if kind == MESSAGE && hear(read_message(event)) is .Some(msg) { a.session.later.push(native.Later<Msg> { at: now, msg: move msg }) }
+        let (u, used) = press(mut a.session, move signal, now, draw, on)
+        if again {
+            let rest: Vec<native.Command> = []
+            let all = std.mem.take(mut u.commands)
+            for c in move all { if c is .Focus(_) { continue } else { rest.push(move c) } }
+            u.commands = move rest
+        }
+        a.show(mut u)
         let quit = u.quit
         if !quit {
-            let more = a.catch_up(now, draw, on)
-            show(a.scene.nodes, more)
+            let more = a.session.catch_up(now, draw, on)
+            a.show(mut more)
             quit = more.quit
         }
-        Page.settle(a.patience(now), used, a.needs_frame(), quit)
+        Page.settle(a.session.patience(now), used, a.session.needs_frame(), quit)
     }
-    std.hot.box_put<native.Session<S, Msg>>(app, move a)
+    std.hot.box_put<App<S, Msg>>(app, move a)
 }
 
 /// A scene keeps the sizes it asked for. A new one has none, and takes over all else.
@@ -94,18 +124,30 @@ priv fn press<S, Msg: std.Storable>(
 }
 
 /// Carries out an update on the page.
-priv fn show(nodes: Vec<native.Node>, u: native.Update) needs { Page } {
+priv fn App.show<S, Msg>(mut a: App<S, Msg>, mut u: native.Update) needs { Page } {
+    a.follow_overlays(mut u)
     if u.ops.len() == 0 && u.commands.len() == 0 { return }
-    let bytes = native.encode(u.ops, nodes, u.commands)
+    let bytes = native.encode(u.ops, a.session.scene.nodes, u.commands)
     Page.apply(bytes.view_of())
 }
 
-/// The name of a file dropped on the app. The browser does not tell its path, so the path the app
-/// gets is an address that `v.image` can show, with the name behind it.
-pub fn file_name(path: str) -> str {
-    let parts = path.split("#")
-    if parts.len() < 2 { return path.clone() }
-    let name = ""
-    std.enc.push_percent_decode_lossy(mut name, parts[parts.len() - 1])
-    move name
+/// Notes which overlays hold the focus, and gives it back when one closes and the scene does not.
+priv fn App.follow_overlays<S, Msg>(mut a: App<S, Msg>, mut u: native.Update) {
+    let focused = a.session.scene.mem.focused()
+    let back: Option<u64> = .None
+    let open: Vec<Holder> = []
+    for h in a.holders {
+        if a.session.scene.find(h.overlay).is_some() { open.push(h) } else if back.is_none() { back = .Some(h.before) }
+    }
+    for n in a.session.scene.nodes {
+        if n.wants & (native.MODAL | native.TAKES_FOCUS) == 0 { continue }
+        let known = false
+        for h in open { if h.overlay == n.id { known = true } }
+        if !known { open.push(Holder { overlay: n.id, before: focused ?? back ?? 0 }) }
+    }
+    a.holders = move open
+    let .Some(id) = back else { return }
+    if focused.is_some() || a.session.scene.find(id).is_none() { return }
+    for c in u.commands { if c is .Focus(_) | .Blur { return } }
+    u.commands.push(.Focus(id))
 }

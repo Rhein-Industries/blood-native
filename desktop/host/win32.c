@@ -577,13 +577,14 @@ static void let_go(HWND w) {
     ShutdownBlockReasonDestroy(w);
 }
 
-/* Lets the app go on until it says something else than `than` or ends, for `ms` at most. */
-static void hear_app(HWND w, int than, DWORD ms) {
+/* Whether what comes in can go to the app from here. */
+static BOOL on_pump(void) { return pump_fiber && GetCurrentFiber() == pump_fiber; }
+
+/* Lets the app work off what is queued, for `ms` at most; whether it did. It has nothing more to say about it then. */
+static BOOL work_off(HWND w, DWORD ms) {
     ULONGLONG until = GetTickCount64() + ms;
-    while (bn_host.window == w && (answer < 0 || answer == than) && GetTickCount64() < until) {
-        if (!pump_fiber || GetCurrentFiber() != pump_fiber) return;
-        if (ready()) SwitchToFiber(main_fiber); else Sleep(5);
-    }
+    while (first && bn_host.window == w && on_pump() && GetTickCount64() < until) SwitchToFiber(main_fiber);
+    return !first;
 }
 
 static BOOL may_end(HWND w, LPARAM how) {
@@ -591,37 +592,41 @@ static BOOL may_end(HWND w, LPARAM how) {
     BOOL must = (how & (ENDSESSION_CLOSEAPP | ENDSESSION_CRITICAL)) != 0;
     /* It is still busy with the same question. */
     if (held && !must) return FALSE;
-    BnEvent e = {.kind = BN_EV_CLOSE, .code = how & ENDSESSION_CLOSEAPP ? BN_CLOSE_TERMINATE : BN_CLOSE_LOGOUT};
-    answer = -1;
-    asking = TRUE;
-    bn_push(e);
-    hear_app(w, -1, must ? 1000 : LAST_WORDS);
-    asking = FALSE;
-    if (bn_host.window != w) return TRUE;
-    if (must || answer == BN_MAY_END) {
-        /* What the app does before it goes, it does now, as another program may hold up the rest. */
-        ULONGLONG until = GetTickCount64() + SETTLES;
-        bn_session_ends(TRUE);
-        while (first && bn_host.window == w && GetTickCount64() < until && pump_fiber && GetCurrentFiber() == pump_fiber) SwitchToFiber(main_fiber);
-        return TRUE;
+    if (!must) {
+        /* Another app or the user can still say no, so nothing ends yet. */
+        BnEvent e = {.kind = BN_EV_CLOSE, .code = BN_CLOSE_LOGOUT, .a = 1};
+        answer = -1;
+        asking = TRUE;
+        bn_push(e);
+        BOOL heard = work_off(w, LAST_WORDS);
+        asking = FALSE;
+        if (bn_host.window != w) return TRUE;
+        if (answer == BN_STAY) return FALSE;
+        if (answer == BN_WAIT || !heard) {
+            /* The user reads this beside the name of the app, and can wait or end it all the same. */
+            ShutdownBlockReasonCreate(w, L"This app is still saving.");
+            SetTimer(w, TIMER_HELD, MOST_HELD, NULL);
+            held = TRUE;
+            return FALSE;
+        }
     }
-    if (answer != BN_STAY) {
-        /* The user reads this beside the name of the app, and can wait or end it all the same. */
-        ShutdownBlockReasonCreate(w, L"This app is still saving.");
-        SetTimer(w, TIMER_HELD, MOST_HELD, NULL);
-        held = TRUE;
-    }
-    return FALSE;
+    /* What the app does when nobody sees it any more it does now, as the end can come at any time. */
+    bn_session_ends(TRUE);
+    work_off(w, SETTLES);
+    return TRUE;
 }
 
 /* `now`: when this returns the program may be over. Otherwise somebody else said no. */
 static void end_session(HWND w, BOOL now) {
     if (!now) { bn_session_ends(FALSE); return; }
-    BnEvent e = {.kind = BN_EV_CLOSE, .code = BN_CLOSE_END};
+    BnEvent e = {.kind = BN_EV_CLOSE, .code = BN_CLOSE_LOGOUT, .a = 2};
+    ULONGLONG until = GetTickCount64() + LAST_WORDS;
     bn_session_ends(TRUE);
-    answer = -1;
     bn_push(e);
-    hear_app(w, BN_WAIT, LAST_WORDS);
+    /* It can take its time to save, up to a point. */
+    while (bn_host.window == w && on_pump() && GetTickCount64() < until) {
+        if (ready()) SwitchToFiber(main_fiber); else Sleep(5);
+    }
 }
 
 static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {

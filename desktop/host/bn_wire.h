@@ -30,7 +30,7 @@ enum {
     BN_OP_COPY, BN_OP_OPEN_URL, BN_OP_RESIZE, BN_OP_MINIMIZE, BN_OP_MAXIMIZE, BN_OP_FULLSCREEN,
     BN_OP_PASTE, BN_OP_TYPE_AT,
     BN_OP_SHOW,         /* u8: show the window, or put it away while the app runs on */
-    BN_OP_ANSWER,       /* u8 BN_WAIT, BN_STAY or, on Windows, BN_MAY_END: to a question by BN_EV_CLOSE with a code */
+    BN_OP_ANSWER,       /* u8 BN_WAIT or BN_STAY: to a question by BN_EV_CLOSE with a code */
     BN_OP_BACK,         /* u8: somebody wants the system's back, or it does what the system does */
     BN_OP_APPEARANCE,   /* u8: 0 the system's, 1 light, 2 dark, for all that the platform draws */
     BN_OP_ANNOUNCE,     /* u8: at once, then the text a screen reader says */
@@ -56,7 +56,7 @@ enum {
     BN_OP_FONT            /* the path of a file with a font that texts may have from now on */
 };
 enum { BN_WINDOW_FRAMED = 1, BN_WINDOW_TRANSPARENT = 2, BN_WINDOW_RESIZABLE = 4 };
-enum { BN_WAIT, BN_STAY, BN_MAY_END };
+enum { BN_WAIT, BN_STAY };
 enum { BN_EDIT_UNDO, BN_EDIT_REDO, BN_EDIT_CUT, BN_EDIT_COPY, BN_EDIT_PASTE, BN_EDIT_SELECT_ALL };
 enum {
     BN_TAP_SELECTION, BN_TAP_LIGHT, BN_TAP_MEDIUM, BN_TAP_HEAVY, BN_TAP_SOFT, BN_TAP_RIGID,
@@ -799,9 +799,11 @@ enum { BN_POINTS_MOUSE, BN_POINTS_TOUCH, BN_POINTS_PEN, BN_POINTS_ERASER };
 /* A gesture starts, moves, and is cancelled or committed. A button only commits. */
 enum { BN_BACK_START, BN_BACK_MOVE, BN_BACK_CANCEL, BN_BACK_COMMIT };
 /* The code of BN_EV_CLOSE: the user closed the window, quits the app, logs out or shuts down, or
- * another program ends it. The app may turn it down: see BN_OP_ANSWER. With BN_CLOSE_END nobody asks: the
- * session is over in a moment, and the app only gets to save. */
-enum { BN_CLOSE_WINDOW, BN_CLOSE_QUIT, BN_CLOSE_LOGOUT, BN_CLOSE_TERMINATE, BN_CLOSE_END };
+ * another program ends it. The app may turn it down: see BN_OP_ANSWER. a: 1 if the system only asks and nothing ends
+ * yet, as before a logout that the user has still to confirm. An app that has something against it answers then, and one
+ * that has not goes on without an answer: it has none by the time it waits for the next event. a: 2 if the app is over
+ * whatever it says. It is told that it quits, not asked. */
+enum { BN_CLOSE_WINDOW, BN_CLOSE_QUIT, BN_CLOSE_LOGOUT, BN_CLOSE_TERMINATE };
 /* BN_EV_FACTS says what surrounds the app besides the window. Send all that the host knows once,
  * before or behind the first BN_EV_ENV, and later what changed. A name that is never sent leaves the app
  * with what `Env` in native/surroundings.blood starts with; one that the core does not know is skipped.
@@ -899,8 +901,7 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  * - Send BN_EV_FACTS: whatever of it the platform knows.
  * - A user who quits the app, a logout and SIGTERM come as BN_EV_CLOSE with their code. The loop then
  *   ends, or BN_OP_ANSWER follows: hold the system off for BN_WAIT as long as it allows, tell it no
- *   for BN_STAY. On Windows an app without objections answers BN_CLOSE_LOGOUT with BN_MAY_END and runs on, until
- *   BN_CLOSE_END says that the session does end. On Linux and Windows the core takes Ctrl+Q for quitting if nothing else does.
+ *   for BN_STAY. On Linux and Windows the core takes Ctrl+Q for quitting if nothing else does.
  * - With `can hide`, carry out BN_OP_SHOW, and send BN_EV_REOPEN when the user opens the app again.
  * - With `can back`, send BN_EV_BACK, but only after BN_OP_BACK said that somebody wants it.
  * - Carry out the other commands from BN_OP_APPEARANCE on, where the platform has such a thing.

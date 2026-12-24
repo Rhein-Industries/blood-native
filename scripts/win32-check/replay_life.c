@@ -6,6 +6,7 @@
 static struct { char name[40], value[400]; int times; } facts[40];
 static int n_facts, closes, reopens;
 static uint32_t close_code;
+static double close_how; /* 1: Windows only asks, 2: it is over */
 static int reply = -1; /* what the app says to that, or nothing */
 
 static void order(uint8_t code, int value) { begin(); command(code); if (value >= 0) put8((uint32_t)value); end(); }
@@ -36,6 +37,7 @@ static void hear(double ms) {
         if (e.kind != BN_EV_CLOSE) continue;
         closes++;
         close_code = e.code;
+        close_how = e.a;
         if (reply >= 0) order(BN_OP_ANSWER, reply);
     }
 }
@@ -229,7 +231,7 @@ static void end_of_session(void) {
     hear(200);
     check("the app is asked before its window closes", closes == 1 && close_code == BN_CLOSE_WINDOW && bn_host.window, "%d times, code %u", closes, close_code);
     asks(0, 400);
-    check("Windows hears that the app stays", closes == 1 && close_code == BN_CLOSE_LOGOUT && answered == 0, "%d times, code %u, %lld", closes, close_code, (long long)answered);
+    check("Windows hears that the app stays", closes == 1 && close_code == BN_CLOSE_LOGOUT && close_how == 1 && answered == 0, "%d times, code %u, %lld", closes, close_code, (long long)answered);
     reply = BN_WAIT;
     asks(0, 400);
     BOOL reasons = ShutdownBlockReasonCreate(bn_host.window, L"x") && strcmp(reason(), "x") == 0;
@@ -240,7 +242,7 @@ static void end_of_session(void) {
     order(BN_OP_ANSWER, BN_STAY);
     check("the reason goes with a no", !reasons || strcmp(reason(), "none") == 0, "it stays");
     SendMessageW(bn_host.window, WM_ENDSESSION, 0, 0);
-    reply = BN_MAY_END;
+    reply = -1;
     asks(0, 400);
     check("an app without objections lets the session end, and rests", closes == 1 && answered == 1 && strcmp(got("background"), "1") == 0, "%d times, %lld, %s", closes, (long long)answered, got("background"));
     SendMessageW(bn_host.window, WM_ENDSESSION, 0, 0);
@@ -248,18 +250,14 @@ static void end_of_session(void) {
     check("until somebody else says no", strcmp(got("background"), "0") == 0, "%s", got("background"));
     reply = BN_WAIT;
     asks((LPARAM)ENDSESSION_CRITICAL, 400);
-    check("where Windows cannot wait it is not held up", closes == 1 && answered == 1, "%d times, %lld", closes, (long long)answered);
+    check("where Windows cannot wait it asks nobody", closes == 0 && answered == 1 && strcmp(got("background"), "1") == 0, "%d times, %lld", closes, (long long)answered);
     asks(ENDSESSION_CLOSEAPP, 400);
-    check("nor is an installer", close_code == BN_CLOSE_TERMINATE && answered == 1, "code %u, %lld", close_code, (long long)answered);
-    reply = -1;
-    double start = bn_now();
-    asks((LPARAM)ENDSESSION_CRITICAL, 1500);
-    check("not even by an app that says nothing", answered == 1 && bn_now() - start < 2500, "%lld", (long long)answered);
+    check("nor for an installer", closes == 0 && answered == 1, "%d times, %lld", closes, (long long)answered);
     SendMessageW(bn_host.window, WM_ENDSESSION, 0, 0);
     hear(100);
-    reply = BN_STAY;
-    asks(IT_ENDS, 600);
-    check("at the end the app hears of it once more", closes == 1 && close_code == BN_CLOSE_END && answered == 0 && strcmp(got("background"), "1") == 0, "%d times, code %u, %lld, %s", closes, close_code, (long long)answered, got("background"));
+    reply = -1;
+    asks(IT_ENDS, 5500);
+    check("at the end the app hears of it once more", closes == 1 && close_how == 2 && answered == 0 && strcmp(got("background"), "1") == 0, "%d times, code %u, %lld, %s", closes, close_code, (long long)answered, got("background"));
     SendMessageW(bn_host.window, WM_ENDSESSION, 0, 0);
     hear(200);
     check("and that it goes on after all", strcmp(got("background"), "0") == 0, "%s", got("background"));

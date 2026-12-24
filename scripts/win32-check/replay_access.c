@@ -218,6 +218,14 @@ static HRESULT WINAPI tell_change(IRawElementProviderSimple *p, PROPERTYID id, V
     return S_OK;
 }
 static HRESULT WINAPI tell_structure(IRawElementProviderSimple *p, enum StructureChangeType what, int *id, int len) { (void)what; (void)id; (void)len; tell(p, "structure"); return S_OK; }
+static HRESULT WINAPI tell_words(IRawElementProviderSimple *p, int kind, int how, BSTR text, BSTR of) {
+    char *t = bn_narrow(text, -1), what[300];
+    (void)kind; (void)of;
+    snprintf(what, sizeof what, "says %s (%d)", t, how);
+    free(t);
+    tell(p, what);
+    return S_OK;
+}
 static BOOL WINAPI always(void) { return TRUE; }
 static const char *ask_window(void) {
     if (!window_element) {
@@ -226,6 +234,7 @@ static const char *ask_window(void) {
         bn_uia.raise = tell_event;
         bn_uia.changed = tell_change;
         bn_uia.structure = tell_structure;
+        bn_uia.notify = tell_words;
         bn_uia.listening = always;
         SendMessageW(bn_host.window, WM_GETOBJECT, 0, ROOT_OBJECT);
         said(0);
@@ -634,4 +643,50 @@ void said_more(void) {
     same("nor does it name what is gone", first_of(numbered(16), UIA_ControllerForPropertyId), "nothing");
     remove_all();
     said_whole();
+}
+
+/* The actions that an app offers under the names of the system's own gestures, and what a screen reader is made to do. */
+void said_acts(void) {
+    static uint8_t bytes[200];
+    size_t n = 0;
+    static const char *const names[] = {"increment", "decrement", "expand", "collapse", "activate", "polish"};
+    for (size_t i = 0; i < ARRAYSIZE(names); i++) {
+        uint32_t len = (uint32_t)strlen(names[i]);
+        memcpy(bytes + n, &len, 4);
+        memcpy(bytes + n + 4, names[i], len);
+        n += 4 + len;
+        memset(bytes + n, 0, 4); /* without a label */
+        n += 4;
+    }
+    begin();
+    create(31, 0, 0, BN_KIND_VIEW, 0); create(32, 0, 31, BN_KIND_VIEW, 0);
+    frame(31, 10, 10, 100, 30); frame(32, 10, 50, 100, 30);
+    BnAccess a = of(BN_ROLE_SLIDER, "Stars");
+    a.ranged = 1; a.now = 3; a.max = 5; a.expanded = 1;
+    a.n_actions = ARRAYSIZE(names); a.actions.p = bytes; a.actions.end = bytes + n;
+    access_of(31, &a);
+    a = of(BN_ROLE_STATUS, "Saved");
+    access_of(32, &a);
+    end();
+    said(0);
+    ask_window();
+    double until = bn_now() + 300;
+    char did[200] = "";
+    Event e;
+    IRangeValueProvider *r = pattern(numbered(31), UIA_RangeValuePatternId);
+    IExpandCollapseProvider *x = pattern(numbered(31), UIA_ExpandCollapsePatternId);
+    IInvokeProvider *i = pattern(numbered(31), UIA_InvokePatternId);
+    check("what an app offers to do can be asked for", r && x && i, "%d %d %d", r != NULL, x != NULL, i != NULL);
+    if (r && x && i) {
+        r->lpVtbl->SetValue(r, 4); r->lpVtbl->SetValue(r, 2); x->lpVtbl->Expand(x); i->lpVtbl->Invoke(i);
+        while (bn_now() < until) if (take_event(20, &e) && e.kind == BN_EV_ACTION) { strcat(did, e.text); strcat(did, e.id == 31 ? " " : "? "); }
+        same("and the app hears of it by its name", did, "increment decrement expand activate ");
+    }
+    was_told();
+    begin(); command(BN_OP_ANNOUNCE); put8(0); puts_("3 results"); command(BN_OP_ANNOUNCE); put8(1); puts_("Gone"); end();
+    same("an app can have something said, at once or in its turn", was_told(), "window says 3 results (2); window says Gone (0)");
+    begin(); op(BN_OP_READER_FOCUS, 32); end();
+    same("and send a screen reader elsewhere", was_told(), "Saved focus");
+    check("which then has the focus for it", is_true(numbered(32), UIA_HasKeyboardFocusPropertyId), "it has not");
+    remove_all();
 }

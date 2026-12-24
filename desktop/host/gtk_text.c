@@ -9,7 +9,7 @@ GdkRGBA bn_rgba(uint32_t c) {
     return (GdkRGBA){(float)(c >> 24) / 255, (float)((c >> 16) & 0xff) / 255, (float)((c >> 8) & 0xff) / 255, (float)(c & 0xff) / 255};
 }
 
-char *bn_dup(BnStr s) { return g_utf8_make_valid(s.p, s.len); }
+char *bn_dup(BnStr s) { return g_utf8_make_valid(s.p ? s.p : "", s.p ? s.len : 0); }
 
 int bn_units(double x) { return (int)ceil(CLAMP(x, -2e6, 2e6) * PANGO_SCALE); }
 
@@ -64,6 +64,15 @@ static void add(PangoAttrList *list, PangoAttribute *a, guint from, guint to) {
     pango_attr_list_insert(list, a);
 }
 
+/* One without a size has the desktop's. How much larger the user wants it is for the core to say: it knows which texts
+ * follow that, and what the app has set itself. */
+static float size_of(BnTextStyle t) {
+    if (t.size > 0) return t.size;
+    const PangoFontDescription *font = pango_context_get_font_description(bn_pango());
+    double size = (double)pango_font_description_get_size(font) / PANGO_SCALE;
+    return (float)(pango_font_description_get_size_is_absolute(font) ? size / bn_text_scale() : size * 96 / 72);
+}
+
 static PangoFontDescription *font_of(BnTextStyle t) {
     PangoFontDescription *font = pango_font_description_new();
     if (t.family.len) {
@@ -72,6 +81,7 @@ static PangoFontDescription *font_of(BnTextStyle t) {
         g_free(family);
     }
     if (t.size > 0) pango_font_description_set_absolute_size(font, bn_units(MIN(t.size, BN_MOST_LETTERS)));
+    else if (bn_text_scale() != 1) pango_font_description_set_absolute_size(font, bn_units((double)size_of(t)));
     if (t.weight) pango_font_description_set_weight(font, (PangoWeight)CLAMP(t.weight, 1, 1000));
     if (t.italic) pango_font_description_set_style(font, PANGO_STYLE_ITALIC);
     return font;
@@ -163,10 +173,6 @@ static char *settings_of(BnIn list, int n, gboolean axes, gboolean css) {
         else g_string_append_printf(s, "%s%.4s=%s", s->len ? "," : "", tag.p, number);
     }
     return g_string_free(s, FALSE);
-}
-
-static float size_of(BnTextStyle t) {
-    return t.size > 0 ? t.size : (float)pango_font_description_get_size(pango_context_get_font_description(bn_pango())) / PANGO_SCALE * (pango_font_description_get_size_is_absolute(pango_context_get_font_description(bn_pango())) ? 1 : 96.f / 72);
 }
 
 /* How high letters stand, in points, among others in the style `around`. */
@@ -718,7 +724,7 @@ static char *css_of(BnTextStyle t, const BnLetters *l, uint32_t hint) {
     if (t.color) g_string_append_printf(css, "color: #%08x; ", t.color);
     if (l->caret || t.color) g_string_append_printf(css, "caret-color: #%08x; ", l->caret ? l->caret : t.color | 0xff);
     if (t.family.len) add_families(css, t.family);
-    if (t.size > 0) add_px(css, "font-size", MIN(t.size, BN_MOST_LETTERS));
+    if (t.size > 0 || bn_text_scale() != 1) add_px(css, "font-size", MIN(size_of(t), BN_MOST_LETTERS));
     if (t.weight) g_string_append_printf(css, "font-weight: %d; ", CLAMP(t.weight, 1, 1000));
     if (t.italic) g_string_append(css, "font-style: italic; ");
     if (t.line_height > 0) add_px(css, "line-height", MIN(t.line_height, 100000));
@@ -834,6 +840,8 @@ static gboolean is_idle(gpointer key, gpointer t, gpointer data) {
     (void)key, (void)data;
     return G_OBJECT(t)->ref_count == 1;
 }
+
+void bn_forget_pictures(void) { if (pictures) g_hash_table_foreach_remove(pictures, is_idle, NULL); }
 
 static GdkTexture *read_data(const char *uri) {
     const char *comma = strchr(uri, ',');

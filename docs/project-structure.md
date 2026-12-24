@@ -60,6 +60,7 @@ its tests are quick, and it cannot reach the window by accident. Add its folder 
 | `system` | What an app asks of the desktop: dialogs for files, notifications, a tray icon. Answers on Linux only so far. |
 | `base` | Components |
 | `work` | Jobs on other threads, files, programs, values that load |
+| `net` | Requests, streams, WebSockets and TCP |
 | `style`, `layout` | Looks, and the types behind sizes and places |
 | `icons` | Lucide's icons, for `base.icon` and the `icon:` of components |
 | `draw`, `charts` | Own drawings on a canvas, and charts |

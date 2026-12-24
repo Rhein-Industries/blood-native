@@ -1,0 +1,209 @@
+/// What comes in pieces, put together again: letters, lines, events.
+namespace net
+
+/// How the bytes of a text stand for letters.
+@derive(Copy, Eq, Show) pub enum Encoding {
+    Utf8
+    /// `windows-1252`, which is also what `iso-8859-1` and `us-ascii` mean on the web.
+    Windows1252
+    Utf16Le
+    Utf16Be
+}
+
+/// Turns bytes that come in pieces into text. A letter that is cut between two pieces waits for its other
+/// half. What makes no sense becomes `�`.
+pub struct TextPieces {
+    priv encoding: Encoding
+    priv rest: Vec<u8> = []
+    priv begun: bool = false
+}
+
+/// For text in this encoding.
+pub fn TextPieces.new(encoding: Encoding = .Utf8) -> TextPieces { TextPieces { encoding } }
+
+/// For text of this type, such as `text/html; charset=windows-1252`. UTF-8 if it names none, or one that
+/// is not known here.
+pub fn TextPieces.for_type(mime: str) -> TextPieces {
+    let lower = std.text.lower(mime)
+    let at = lower.find("charset=") ?? return TextPieces { encoding: .Utf8 }
+    let end = lower.find_from(";", at) ?? lower.len()
+    let part = lower[at + 8..end].clone()
+    let name = part.replace("\"", "").trim().clone()
+    TextPieces {
+        encoding: match name {
+            "windows-1252" | "iso-8859-1" | "latin1" | "us-ascii" | "ascii" | "cp1252" | "iso8859-1" => .Windows1252
+            "utf-16" | "utf-16le" => .Utf16Le
+            "utf-16be" => .Utf16Be
+            _ => .Utf8
+        },
+    }
+}
+
+/// The text that is complete with these bytes. A mark at the very start that only names the encoding is
+/// left out.
+pub fn TextPieces.push(mut d: TextPieces, bytes: [u8]) -> str {
+    let all = std.mem.replace(mut d.rest, [])
+    all.append_move(std.slice.to_vec(bytes))
+    let n = all.len()
+    if !d.begun {
+        let mark: [u8] = match d.encoding { .Utf8 => b"\xef\xbb\xbf", .Utf16Le => b"\xff\xfe", .Utf16Be => b"\xfe\xff", .Windows1252 => b"" }
+        let same: u64 = 0
+        while same < n && same < mark.len() && all[same] == mark[same] { same += 1 }
+        if same == n && n < mark.len() {
+            d.rest = move all
+            return ""
+        }
+        d.begun = true
+        if same == mark.len() && same > 0 {
+            all = std.slice.to_vec(all[same..n])
+            n = all.len()
+        }
+    }
+    let to = match d.encoding {
+        .Utf8 => std.bytes.utf8_safe_prefix_len(all, n)
+        .Windows1252 => n
+        .Utf16Le | .Utf16Be => utf16_whole(all, d.encoding == .Utf16Be)
+    }
+    if to < n { d.rest = std.slice.to_vec(all[to..n]) }
+    decode(all[0..to], d.encoding)
+}
+
+/// What is left when nothing more comes: `�` for half a letter.
+pub fn TextPieces.end(mut d: TextPieces) -> str {
+    let rest = std.mem.replace(mut d.rest, [])
+    d.begun = false
+    if rest.is_empty() { return "" }
+    if d.encoding == .Utf8 { std.text.from_utf8_lossy(rest) } else { "�" }
+}
+
+priv fn decode(bytes: [u8], encoding: Encoding) -> str {
+    match encoding {
+        .Utf8 => std.text.from_utf8_lossy(bytes)
+        .Windows1252 => std.text.from_windows_1252(bytes)
+        .Utf16Le | .Utf16Be => {
+            let out = ""
+            let big = encoding == .Utf16Be
+            let i: u64 = 0
+            while i + 1 < bytes.len() {
+                let u = unit(bytes, i, big)
+                i += 2
+                if u >= 0xd800 && u < 0xdc00 && i + 1 < bytes.len() && unit(bytes, i, big) >= 0xdc00 && unit(bytes, i, big) < 0xe000 {
+                    out.push(std.text.from_scalar(0x10000 + ((u - 0xd800) << 10) + (unit(bytes, i, big) - 0xdc00)))
+                    i += 2
+                } else {
+                    out.push(if u >= 0xd800 && u < 0xe000 { "�" } else { std.text.from_scalar(u) })
+                }
+            }
+            out
+        }
+    }
+}
+
+priv fn unit(b: [u8], i: u64, big: bool) -> u32 {
+    if big { (b[i].to_u32() << 8) | b[i + 1].to_u32() } else { (b[i + 1].to_u32() << 8) | b[i].to_u32() }
+}
+
+/// Up to where there are whole letters.
+priv fn utf16_whole(b: [u8], big: bool) -> u64 {
+    let n = b.len() - b.len() % 2
+    if n >= 2 && unit(b, n - 2, big) >= 0xd800 && unit(b, n - 2, big) < 0xdc00 { n - 2 } else { n }
+}
+
+/// A line that grows longer than this comes in pieces.
+pub const LONGEST_LINE: u64 = 8388608
+
+/// Splits text that comes in pieces into lines, which end with `\n`, `\r\n` or `\r`.
+pub struct LinePieces {
+    priv text: str = ""
+    /// The last piece ended with `\r`. If `\n` follows, it belongs to that.
+    priv after_return: bool = false
+}
+
+/// Nothing yet.
+pub fn LinePieces.new() -> LinePieces { LinePieces {} }
+
+/// The lines that are complete with this text, without their ends.
+pub fn LinePieces.push(mut l: LinePieces, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    if text.is_empty() { return out }
+    if l.after_return && text.byte(0) == '\n' { from = 1 }
+    l.after_return = false
+    let i = from
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\n' || c == '\r' {
+            l.text.push(text[from..i])
+            out.push(std.mem.replace(mut l.text, ""))
+            i += 1
+            if c == '\r' {
+                if i == text.len() { l.after_return = true } else if text.byte(i) == '\n' { i += 1 }
+            }
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    l.text.push(text[from..text.len()])
+    if l.text.len() > LONGEST_LINE { out.push(std.mem.replace(mut l.text, "")) }
+    out
+}
+
+/// The last line, if it had no end.
+pub fn LinePieces.end(mut l: LinePieces) -> Option<str> {
+    l.after_return = false
+    if l.text.is_empty() { .None } else { .Some(std.mem.replace(mut l.text, "")) }
+}
+
+/// An event that a server sent, as `text/event-stream` has them.
+@derive(Eq, Show) pub struct ServerEvent {
+    pub event: str = "message"
+    pub data: str = ""
+    /// The last `id` the server gave. Send it as `Last-Event-ID` to go on from there after a break.
+    pub id: str = ""
+    /// How long to wait before asking again after a break, in milliseconds, if the server says.
+    pub retry: Option<u64> = .None
+}
+
+/// How much data one event may have. What goes over it is left out.
+pub const LARGEST_EVENT: u64 = 8388608
+
+/// Puts lines together to the events of a server.
+pub struct EventPieces {
+    priv event: str = ""
+    priv data: str = ""
+    priv has_data: bool = false
+    priv id: str = ""
+    priv retry: Option<u64> = .None
+}
+
+/// Nothing yet.
+pub fn EventPieces.new() -> EventPieces { EventPieces {} }
+
+/// The event that ends with this line, if one does.
+pub fn EventPieces.push(mut p: EventPieces, line: str) -> Option<ServerEvent> {
+    if line.is_empty() {
+        let event = std.mem.replace(mut p.event, "")
+        let data = std.mem.replace(mut p.data, "")
+        if !p.has_data { return .None }
+        p.has_data = false
+        return .Some(ServerEvent { event: if event == "" { "message" } else { event }, data, id: p.id.clone(), retry: p.retry })
+    }
+    let at = line.find(":") ?? line.len()
+    let value = if at < line.len() { line[at + 1..line.len()].clone() } else { "" }
+    if value.starts_with(" ") { value = value[1..value.len()].clone() }
+    match line[0..at] {
+        "data" => {
+            if p.has_data && p.data.len() < LARGEST_EVENT { p.data.push("\n") }
+            p.has_data = true
+            if p.data.len() + value.len() <= LARGEST_EVENT { p.data.push(value) }
+        }
+        "event" => p.event = move value
+        "id" => if !value.contains("\0") { p.id = move value }
+        "retry" => if value != "" && std.text.find_byte_from(value, 0, { c => c < '0' || c > '9' }).is_none() {
+            p.retry = (try std.num.parse_u64(value)).ok()
+        }
+        _ => ()
+    }
+    .None
+}

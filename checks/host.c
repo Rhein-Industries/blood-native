@@ -405,7 +405,7 @@ static guint32 scheme;
 
 static void on_scheme_read(GDBusConnection *c, const char *from, const char *path, const char *iface, const char *method, GVariant *args, GDBusMethodInvocation *call, gpointer data) {
     (void)c, (void)from, (void)path, (void)iface, (void)method, (void)args, (void)data;
-    g_dbus_method_invocation_return_value(call, g_variant_new("(v)", g_variant_new_variant(g_variant_new_uint32(scheme))));
+    g_dbus_method_invocation_return_value(call, g_variant_new_parsed("({'org.freedesktop.appearance': {'color-scheme': <%u>}},)", scheme));
 }
 /* What the app was told last, or -1 if nothing. */
 static int told_dark(void) {
@@ -427,8 +427,8 @@ static int dark_and_light(void) {
     if (x11) g_setenv("DISPLAY", x11, TRUE);
     g_free(x11);
     GDBusConnection *c = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
-    GDBusNodeInfo *what = g_dbus_node_info_new_for_xml("<node><interface name='" PORTAL "'><method name='Read'><arg type='s' direction='in'/><arg type='s' direction='in'/>"
-        "<arg type='v' direction='out'/></method><signal name='SettingChanged'><arg type='s'/><arg type='s'/><arg type='v'/></signal></interface></node>", NULL);
+    GDBusNodeInfo *what = g_dbus_node_info_new_for_xml("<node><interface name='" PORTAL "'><method name='ReadAll'><arg type='as' direction='in'/>"
+        "<arg type='a{sa{sv}}' direction='out'/></method><signal name='SettingChanged'><arg type='s'/><arg type='s'/><arg type='v'/></signal></interface></node>", NULL);
     if (!c || !what) { fprintf(stderr, "no bus\n"); return 2; }
     g_dbus_connection_set_exit_on_close(c, FALSE);
     g_dbus_connection_register_object(c, PORTAL_AT, what->interfaces[0], &calls, NULL, NULL, NULL);

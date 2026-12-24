@@ -1,0 +1,115 @@
+// Ported from nsh crates/nsh-platform-macos/src/system.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/* Message boxes. One hangs on the window as a sheet while the user sees that. While the window is hidden,
+ * minimized or off every screen the box stands for itself, in front, in a loop of AppKit's own: the app
+ * goes on meanwhile, only its other windows take nothing. */
+#import "macos.h"
+
+@interface BNAlert : NSObject <NSTextFieldDelegate> {
+@public
+    NSString *tag;
+    NSAlert *alert;
+    NSTextField *field;
+    BOOL needed;
+    NSUInteger cancel; /* its button in the order of the app, or NSNotFound */
+    NSArray<NSNumber *> *order; /* the app's button behind each of the box */
+}
+@end
+
+static NSMutableArray<BNAlert *> *alone; /* those that stand for themselves, the first of them open */
+static BNAlert *open_now;
+
+@implementation BNAlert
+/* While nothing is in a field that is needed only the cancel button works. */
+- (void)look {
+    if (!needed) return;
+    BOOL empty = !field.stringValue.length;
+    for (NSUInteger i = 0; i < alert.buttons.count && i < order.count; i++) ((NSButton *)alert.buttons[i]).enabled = !empty || order[i].unsignedIntegerValue == cancel;
+}
+- (void)controlTextDidChange:(NSNotification *)n { (void)n; [self look]; }
+/* AppKit selects all of a field that gets the focus. Whoever goes on typing wants to be at its end. */
+- (void)shown:(NSNotification *)n {
+    (void)n;
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    field.currentEditor.selectedRange = NSMakeRange(field.stringValue.length, 0);
+}
+- (void)closed:(NSModalResponse)response {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    NSInteger n = response - NSAlertFirstButtonReturn;
+    NSMutableData *o = sys_event(BN_TELL_CHOSEN, tag);
+    sys_put_u32(o, n >= 0 && n < (NSInteger)order.count ? order[(NSUInteger)n].unsignedIntValue : BN_SYS_NONE);
+    sys_put_text(o, field.stringValue ?: @"");
+    sys_tell(o);
+}
+@end
+
+static void run_alone(void) {
+    while (alone.count && !open_now) {
+        open_now = alone.firstObject;
+        NSModalResponse r = [open_now->alert runModal];
+        [open_now->alert.window orderOut:nil];
+        [open_now closed:r];
+        [alone removeObject:open_now];
+        open_now = nil;
+    }
+}
+
+void sys_alert(NSString *tag, In *in) {
+    NSString *title = sys_text(in), *text = sys_text(in);
+    NSArray<NSString *> *buttons = sys_texts(in);
+    uint32_t cancel = sys_u32(in), preferred = sys_u32(in);
+#ifdef GNUSTEP
+    if (in->at < in->end && *in->at) { sys_none(tag, @"field in its message boxes"); return; }
+#endif
+    BNAlert *a = [BNAlert new];
+    a->tag = tag;
+    a->alert = [NSAlert new];
+    a->alert.messageText = title;
+    a->alert.informativeText = text;
+    a->cancel = cancel < buttons.count ? cancel : NSNotFound;
+    if (sys_u8(in)) {
+        NSString *content = sys_text(in), *hint = sys_text(in);
+        a->field = [[sys_u8(in) ? [NSSecureTextField class] : [NSTextField class] alloc] initWithFrame:NSMakeRect(0, 0, 230, 24)];
+        a->needed = sys_u8(in) != 0;
+        a->field.stringValue = content;
+        [a->field.cell setPlaceholderString:hint];
+        a->field.delegate = a;
+#ifndef GNUSTEP
+        a->alert.accessoryView = a->field;
+#endif
+    }
+    uint32_t loses = sys_u32(in);
+    /* AppKit puts the first button on the right, and three or more below each other from the top. Read
+     * from left to right or from the top they stay as the app has them, but for the cancel button, which people
+     * look for on the left or at the foot. */
+    NSMutableArray<NSNumber *> *order = [NSMutableArray array];
+    for (NSUInteger i = 0; i < buttons.count; i++) if (i != a->cancel) [order addObject:@(i)];
+    if (buttons.count < 3) order = [[order.reverseObjectEnumerator allObjects] mutableCopy];
+    if (a->cancel != NSNotFound) [order addObject:@(a->cancel)];
+    a->order = order;
+    for (NSNumber *i in order) {
+        NSUInteger n = i.unsignedIntegerValue;
+        NSButton *b = [a->alert addButtonWithTitle:buttons[n]];
+        b.keyEquivalent = n == preferred ? @"\r" : n == a->cancel ? @"\033" : @"";
+#ifndef GNUSTEP
+        if (@available(macOS 11.0, *)) b.hasDestructiveAction = n == loses;
+#else
+        (void)loses;
+#endif
+    }
+    if (a->field) {
+        [a->alert.window setInitialFirstResponder:a->field];
+        [NSNotificationCenter.defaultCenter addObserver:a selector:@selector(shown:) name:NSWindowDidBecomeKeyNotification object:a->alert.window];
+        [a look];
+    }
+    NSWindow *w = sys_sheet_window();
+    if (w) { [a->alert beginSheetModalForWindow:w completionHandler:^(NSModalResponse r) { [a closed:r]; }]; return; }
+    if (!alone) alone = [NSMutableArray array];
+    [alone addObject:a];
+    /* Not in the middle of what the app is doing, nor while a menu is open. */
+    sys_calmly(^{ run_alone(); });
+}
+
+void sys_alert_stop(void) {
+    NSUInteger open = open_now ? 1 : 0;
+    if (alone.count > open) [alone removeObjectsInRange:NSMakeRange(open, alone.count - open)];
+}

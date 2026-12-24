@@ -253,6 +253,8 @@ static void set_hint(BnView *v, BnField f, const char *hint) {
     if (!same) bn_view_speak(v);
 }
 
+static gboolean refonting; /* the content is what the app said last; what was typed since then is not in it */
+
 static void set_field(BnView *v, BnIn *in) {
     static const GtkInputPurpose purposes[] = {GTK_INPUT_PURPOSE_FREE_FORM, GTK_INPUT_PURPOSE_PASSWORD, GTK_INPUT_PURPOSE_EMAIL, GTK_INPUT_PURPOSE_NUMBER, GTK_INPUT_PURPOSE_PHONE, GTK_INPUT_PURPOSE_URL, GTK_INPUT_PURPOSE_FREE_FORM};
     BnField f = bn_field(in);
@@ -281,7 +283,7 @@ static void set_field(BnView *v, BnIn *in) {
         gtk_editable_set_editable(GTK_EDITABLE(t), !f.read_only);
         gtk_editable_set_alignment(GTK_EDITABLE(t), f.align == BN_ALIGN_CENTER ? 0.5f : f.align == BN_ALIGN_END ? 1 : 0);
     }
-    put_text(v, text);
+    if (!refonting) put_text(v, text);
     g_free(text);
     g_free(hint);
 }
@@ -504,6 +506,8 @@ void bn_view_set_content(BnView *v, const uint8_t *bytes, size_t len) {
 }
 
 void bn_view_refont(BnView *v) {
+    refonting = TRUE;
     if (v->content && (v->kind == BN_KIND_TEXT || v->kind == BN_KIND_INPUT)) read_content(v);
+    refonting = FALSE;
     gtk_widget_queue_draw(GTK_WIDGET(v));
 }

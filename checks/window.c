@@ -206,6 +206,7 @@ static void edges(void) {
 
 typedef struct { double w, h; uint32_t state; } Told;
 static Told told;
+static gboolean unseen; /* what it was told of the background */
 static int updates;
 
 /* An app whose only view fills the window. */
@@ -216,6 +217,7 @@ static uint32_t answer(size_t n) {
         begin(); place(1, 0, 0, (float)g.a, (float)g.b); end();
         updates++;
     }
+    if (g.kind == BN_EV_FACTS && strstr(g.text, "background\x1f")) unseen = strstr(g.text, "background\x1f" "1") != NULL;
     return g.kind;
 }
 static uint32_t answer_all(void *app) { (void)app; while (answer(bn_next(0))) {} return 0; }
@@ -282,8 +284,10 @@ static void states(void) {
     state_is(!told.state && told.w == 620 && told.h == 440, "one step takes it back from both");
     command(BN_OP_MINIMIZE);
     state_is(told.state == BN_ENV_MINIMIZED, "it is put away and says so");
+    check(unseen, "and that it is in the background");
     command(BN_OP_RESTORE);
     state_is(!told.state && told.w == 620, "and comes back");
+    check(!unseen, "to where it is seen");
     begin(); tell(BN_OP_RESIZE); f32(1); f32(1); end(); live(500);
     state_is(told.w >= 1 && told.h >= 1 && told.w < 200, "too small a size gives the smallest there is");
     begin(); tell(BN_OP_RESIZE); f32(500); f32(400); end(); live(500);
@@ -549,6 +553,17 @@ static void own_font(void) {
     if (w2 < 110) fprintf(stderr, "      %d points wide, then %d; measured %g, then %g\n", w, w2, was, now);
     check(w < 40 && w2 > 110 && w2 < 125 && now == 120 && h >= 13 && h <= 15, "a text has a font from a file of the app, also one that was there before");
     check(after > MAX(before, 0), "and the app is told to measure again");
+    /* What the user typed meanwhile is not lost, nor is the cursor's place. */
+    begin(); create(3, 1, 2, BN_KIND_INPUT, 0); place(3, 0, 100, 400, 30); field(3, FALSE, "app"); create(4, 1, 3, BN_KIND_INPUT, 0); place(4, 0, 140, 400, 60); field(4, TRUE, "app"); end();
+    probe(BN_EV_TEXT, 3, 0, "typed "); probe(BN_EV_TEXT, 4, 0, "typed ");
+    drain(50);
+    g_object_set(gtk_settings_get_default(), "gtk-font-name", "Sans 11", NULL);
+    char said[2000];
+    said[MIN(bn_probe_dump((uint8_t *)said, sizeof said - 1), sizeof said - 1)] = 0;
+    if (!strstr(said, "typed app|6") || !strstr(strstr(said, "typed app|6") + 1, "typed app|6")) fprintf(stderr, "%s", said);
+    check(strstr(said, "typed app|6") && strstr(strstr(said, "typed app|6") + 1, "typed app|6"), "what was typed stays when a font changes");
+    begin(); remove_it(3); remove_it(4); end();
+    drain(100);
     begin(); tell(BN_OP_FONT); str("/nowhere.ttf"); tell(BN_OP_FONT); str(g_get_tmp_dir()); tell(BN_OP_FONT); str("/etc/passwd"); tell(BN_OP_FONT); str(path); end();
     check(told_fonts() < 0, "a file without a font changes nothing, nor does one that is there already");
     /* The user installs a font, upon which GTK reads those of the system again. */

@@ -688,6 +688,8 @@ void bn_want_back(BOOL on) {
     for (int i = 0; i < 2 && bn_stage; i++) ((BNStage *)bn_stage)->_back[i].enabled = on;
 }
 
+BOOL bn_wants_back(void) { return backs; }
+
 BOOL bn_go_back(void) {
     if (!bn_stage || !backs) return NO;
     bn_push((BnEvent){.kind = BN_EV_BACK, .a = 1, .code = BN_BACK_COMMIT});

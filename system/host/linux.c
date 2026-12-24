@@ -259,6 +259,9 @@ char *plain_label(const char *text) {
 
 /* --- Starting --- */
 
+/* In desktop/host/gtk.c: the app hears that the user opened it again. */
+void bn_reopen(void);
+
 /* Posts what another start of the app, or the desktop, wants from this one. */
 static void launched(char **args, const char *folder) {
     Out *o = event(BN_TELL_LAUNCHED, "");
@@ -267,6 +270,7 @@ static void launched(char **args, const char *folder) {
     out_u8(o, folder != NULL);
     if (folder) out_text(o, folder);
     tell(o);
+    bn_reopen();
 }
 
 static int on_command_line(GApplication *app, GApplicationCommandLine *line, gpointer data) {
@@ -368,7 +372,7 @@ void bn_sys_ask(const uint8_t *bytes, size_t len) {
         break;
     case BN_ASK_ALERT: alert_ask(tag, &in); break;
     case BN_ASK_COPY: case BN_ASK_COPY_IMAGE: case BN_ASK_COPY_FILES: case BN_ASK_PASTE: case BN_ASK_PASTE_IMAGE:
-    case BN_ASK_PASTE_FILES: case BN_ASK_HAS_TEXT: case BN_ASK_HAS_IMAGE:
+    case BN_ASK_PASTE_FILES: case BN_ASK_HAS_TEXT: case BN_ASK_HAS_IMAGE: case BN_ASK_COPY_DATA: case BN_ASK_PASTE_DATA:
         clipboard_ask(kind, tag, &in);
         break;
     case BN_ASK_NOTIFY: case BN_ASK_WITHDRAW: case BN_ASK_WITHDRAW_ALL: case BN_ASK_MAY_NOTIFY: notices_ask(kind, tag, &in); break;
@@ -382,6 +386,8 @@ void bn_sys_ask(const uint8_t *bytes, size_t len) {
     case BN_ASK_COLOR: color_ask(tag); break;
     case BN_ASK_SHARE: failed(tag, BN_NO_UNAVAILABLE, "Linux has no way to share with other apps"); break;
     case BN_ASK_HANDOFF: failed(tag, BN_NO_UNAVAILABLE, "Linux cannot hand an address to another device"); break;
+    case BN_ASK_PICTURES: failed(tag, BN_NO_UNAVAILABLE, "Linux has no dialog for pictures: open files instead"); break;
+    case BN_ASK_PERFORM: failed(tag, BN_NO_UNAVAILABLE, "Linux does nothing for a menu item by itself"); break;
     case BN_ASK_DOCK_MENU: failed(tag, BN_NO_UNAVAILABLE, "docks on Linux take no menu from an app that runs"); break;
     default: failed(tag, BN_NO_UNAVAILABLE, "this version of the package cannot do that"); break;
     }

@@ -85,7 +85,7 @@ to a tested app.
 
 | Platform | State on this branch |
 |---|---|
-| **Linux**, GTK 4 | Works. All tests, the checks on real widgets, and use with mouse, keyboard and a screen reader's interface run on Ubuntu 24.04 with GTK 4.14 under X11. Nobody has tried it on real hardware or on Wayland yet. |
+| **Linux**, GTK 4 | Works. All tests, the checks on real widgets, and use with mouse, keyboard and a screen reader's interface run on Ubuntu 24.04 with GTK 4.14 under X11. On Wayland only the window was checked (size, title bar, moving and sizing, the last selection), under labwc without a screen. Nobody has tried it on real hardware yet. |
 | **macOS**, AppKit | Does not run. The host in `desktop/host/appkit.m` speaks an older protocol. The Blood half compiles for it. |
 | **Windows** | No host yet. The Blood half compiles for it. |
 | **Web, terminal, Android, iOS** | Nothing in this branch. |

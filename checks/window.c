@@ -155,7 +155,17 @@ static void inside_a_bar(void) {
     point_at(5, 20, 12); button(1, TRUE); drain(50); point_at(5, 40, 30);
     asks("move 8", "and what scrolls there is part of the bar");
     button(1, FALSE); rest();
+    asked();
+    /* The app may take the bar away or make something else of it while it is held. */
+    point_at(1, 450, 20); button(1, TRUE); drain(50);
+    begin(); wants(1, 0); end();
+    point_at(1, 480, 40); drain(50); button(1, FALSE); rest();
+    begin(); wants(1, BN_WINDOW_DRAG); end();
+    point_at(1, 450, 20); button(1, TRUE); drain(50);
     begin(); remove_it(1); end();
+    x_move(screen, -1, 300, 300, 0); XSync(screen, False); drain(50);
+    button(1, FALSE);
+    asks("", "a bar that goes while it is held takes nothing along");
 }
 
 static void edges(void) {
@@ -422,6 +432,10 @@ static void selections(void) {
     expect("1 down 1 1, 1 up", "a drawn text hears of the middle button");
     begin(); tell(BN_OP_PASTE_SELECTED); u64(1); end();
     expect("1 pasted elsewhere", "and gets what was selected in a field");
+    g_object_set(gtk_settings_get_default(), "gtk-enable-primary-paste", FALSE, NULL);
+    begin(); tell(BN_OP_PASTE_SELECTED); u64(1); end();
+    expect("1 pasted ", "but not on a desktop where the middle button pastes nothing");
+    gtk_settings_reset_property(gtk_settings_get_default(), "gtk-enable-primary-paste");
     gdk_clipboard_set_content(gtk_widget_get_primary_clipboard(bn_window), NULL);
     begin(); tell(BN_OP_PASTE_SELECTED); u64(1); end();
     expect("1 pasted ", "or nothing, but always an answer");
@@ -684,7 +698,36 @@ static void drops(const char *program) {
 
 /* ---- before GTK starts ---- */
 
+/* GTK has this from 4.18 on. The host looks for it by name, and so finds this one as well. */
+static int without_portals;
+__attribute__((visibility("default"))) void gtk_disable_portals(void);
+void gtk_disable_portals(void) { without_portals++; }
+
+static void portals(void) {
+    GTestDBus *own = g_test_dbus_new(G_TEST_DBUS_NONE);
+    char *display = g_strdup(g_getenv("DISPLAY")); /* which GLib takes away with the bus */
+    g_test_dbus_up(own);
+    if (display) g_setenv("DISPLAY", display, TRUE);
+    without_portals = 0;
+    bn_before_start();
+    check(without_portals == 1, "where no portal runs GTK is told not to wait for one");
+    GDBusConnection *c = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    if (c) g_dbus_connection_set_exit_on_close(c, FALSE);
+    GVariant *r = c ? g_dbus_connection_call_sync(c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", g_variant_new("(su)", "org.freedesktop.portal.Desktop", 0), NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL) : NULL;
+    bn_before_start();
+    check(r && without_portals == 1, "and where one runs GTK asks it");
+    g_clear_pointer(&r, g_variant_unref);
+    g_clear_object(&c);
+    /* Libraries keep the connection, so nobody waits for its end. */
+    g_test_dbus_stop(own);
+    g_object_unref(own);
+    if (display) g_setenv("DISPLAY", display, TRUE);
+    g_free(display);
+}
+
 static int start(void) {
+    g_unsetenv("DBUS_SESSION_BUS_ADDRESS");
+    portals();
     char *home = g_dir_make_tmp("bn-start-XXXXXX", NULL), *apps = g_build_filename(home, "flatpak/exports/share/applications", NULL);
     char *entry = g_build_filename(apps, "org.example.Browser.desktop", NULL), *cache = g_build_filename(apps, "mimeinfo.cache", NULL);
     g_mkdir_with_parents(apps, 0700);

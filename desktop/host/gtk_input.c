@@ -1,3 +1,4 @@
+// Ported in part from nsh crates/nsh-platform-linux/src/{file_drop,input}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* What the user does to the views of the GTK host: the pointer, the keyboard and its focus, and
  * presses beside an overlay. */
 #include "gtk_host.h"
@@ -258,8 +259,7 @@ static void on_drag_begin(GtkGestureDrag *g, double x, double y, gpointer data) 
     if (is_for_native(v, x, y)) return;
     if (!(v->wants & BN_WANTS_POINTER)) {
         /* What can be pressed is a button in the title bar. */
-        on_bar = !(v->wants & BN_WANTS_PRESS);
-        if (on_bar) bn_bar_pressed(v, GTK_GESTURE(g), button + 1, x, y);
+        on_bar = !(v->wants & BN_WANTS_PRESS) && bn_bar_pressed(v, GTK_GESTURE(g), button + 1, x, y);
         return;
     }
     if (button > 1) return;

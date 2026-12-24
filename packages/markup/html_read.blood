@@ -1,0 +1,806 @@
+// Ported from nsh crates/nsh-base/src/text_view/html/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// HTML into a document: fragments (a model's reply, the HTML in Markdown) and whole pages (their
+/// body, as a reader mode shows it).
+///
+/// The tree is the one a browser builds. An element is a block, or it holds blocks (a `<div>`, a
+/// `<section>`), and the inline content between blocks makes paragraphs. White space collapses as a
+/// browser collapses it, except in `<pre>`.
+namespace markup
+
+/// Elements deeper than this are not read.
+priv const MAX_READ: u64 = 256
+
+/// How many columns a cell spans at most.
+priv const MAX_COLSPAN: u64 = 64
+
+/// The document that the HTML `source`, a fragment or a page, is. An alternative to
+/// [[Parser.markdown]].
+pub fn Parser.html(parser: Parser, source: str) -> Document { Document.new(html_blocks(parser, source)) }
+
+/// The document that the HTML `source` is, read with the default [[Options]].
+pub fn parse_html(source: str) -> Document { Parser.new(Options {}, []).html(source) }
+
+/// The blocks of the HTML `source`.
+fn html_blocks(parser: Parser, source: str) -> Vec<Block> {
+    let tree = extended_tree(parser, source)
+    let reader = Reader.new(tree)
+    reader.blocks_of(parser, tree, 0, 0, .None)
+}
+
+/// How the element that the tag `open` starts aligns the blocks in it.
+fn opening_align(parser: Parser, open: str) -> Align {
+    let tree = extended_tree(parser, open)
+    for child in tree.nodes[0].children {
+        if !tree.nodes[child].name.is_empty() { return container_align(tree, child) }
+    }
+    .None
+}
+
+/// The HTML `source` as inline content. It is part of a longer text: a space at either end stays,
+/// and pattern extensions are left to the caller, which applies them to the whole text.
+fn html_inlines(parser: Parser, source: str) -> Vec<Inline> {
+    let tree = extended_tree(parser, source)
+    let reader = Reader.new(tree)
+    let read: Vec<Inline> = []
+    reader.read_inlines(parser, tree, 0, mut read, 0)
+    // A block at the end leaves the line break that would be between it and what follows.
+    let last: Option<u64> = .None
+    for child in tree.nodes[0].children { if !is_blank_node(tree, child) { last = .Some(child) } }
+    if last is .Some(node) && is_block_element(tree.nodes[node].name) && read.len() > 0 && read[read.len() - 1] is .Break { let _ = read.try_pop() }
+    let ws = Spacing { pending: source.len() > 0 && is_html_space(source.byte(0)), line_start: false }
+    let out = collapse(move read, mut ws)
+    if ws.pending { push_text(mut out, " ") }
+    move out
+}
+
+/// The tree of `source`. The tags of extensions close themselves with `/>`, as JSX writes them.
+priv fn extended_tree(parser: Parser, source: str) -> HtmlTree {
+    let tags: Vec<str> = []
+    for e in parser.extensions {
+        if e.tag is .Some(tag) && !is_void_element(tag) { tags.push(ascii_lowered(tag)) }
+    }
+    parse_html_tree(source, tags)
+}
+
+/// Whether `name`, in any case, is an element without content.
+fn is_void_element(name: str) -> bool {
+    match ascii_lowered(name) {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr" => true
+        _ => false
+    }
+}
+
+/// Whether `name`, in any case, is an element of HTML: a tag of another name in Markdown is text.
+fn is_html_element(name: str) -> bool {
+    let lower = ascii_lowered(name)
+    if is_block_element(lower) || is_void_element(lower) || is_dropped_element(lower) { return true }
+    match lower {
+        "a" | "abbr" | "acronym" | "b" | "bdi" | "bdo" | "big" | "body" | "button" | "caption" | "cite" | "code" | "data" | "del" | "dfn" => true
+        "em" | "font" | "html" | "i" | "ins" | "kbd" | "label" | "map" | "mark" | "math" | "meter" | "nobr" | "optgroup" | "output" => true
+        "picture" | "progress" | "q" | "rp" | "rt" | "ruby" | "s" | "samp" | "slot" | "small" | "span" | "strike" | "strong" | "sub" | "sup" => true
+        "tbody" | "td" | "tfoot" | "th" | "thead" | "time" | "tr" | "tt" | "u" | "var" => true
+        _ => false
+    }
+}
+
+/// Whether `name` is an element that is a block of its own.
+priv fn is_block_element(name: str) -> bool {
+    match name {
+        "address" | "article" | "aside" | "blockquote" | "center" | "dd" | "details" | "dialog" | "dir" | "div" | "dl" | "dt" | "fieldset" => true
+        "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "legend" => true
+        "li" | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "search" | "section" | "summary" | "table" | "ul" => true
+        _ => false
+    }
+}
+
+/// Whether `name` is an element whose content is never shown: scripts, metadata, form controls,
+/// embedded objects without text of their own.
+priv fn is_dropped_element(name: str) -> bool {
+    match name {
+        "audio" | "base" | "canvas" | "colgroup" | "datalist" | "embed" | "head" | "iframe" | "input" | "link" | "meta" | "noscript" => true
+        "object" | "option" | "param" | "script" | "select" | "source" | "style" | "svg" | "template" | "textarea" | "title" | "track" | "video" => true
+        _ => false
+    }
+}
+
+/// One walk of a tree.
+priv struct Reader {
+    slugger: Slugger
+    /// A task item's checkbox: its state is read, it is no content.
+    checkbox: Option<u64> = .None
+    /// For each node, whether a block is inside it.
+    holds_block: Vec<bool>
+}
+
+/// The blocks read, and the inline content after the last one.
+@derive(Default)
+priv struct Flow { blocks: Vec<Block> = [], run: Vec<Inline> = [] }
+
+priv fn Reader.new(tree: HtmlTree) -> Reader {
+    let holds: Vec<bool> = [false for _ in 0..tree.nodes.len()]
+    for i in 1..tree.nodes.len() {
+        if !is_block_element(tree.nodes[i].name) { continue }
+        let at = tree.nodes[i].parent
+        // What a template holds is not a part of the page.
+        while !holds[at] && (tree.nodes[at].foreign || tree.nodes[at].name != "template") {
+            holds[at] = true
+            at = tree.nodes[at].parent
+        }
+    }
+    Reader { slugger: Slugger.new(), holds_block: move holds }
+}
+
+// --- Blocks -------------------------------------------------------------------
+
+/// The children of `node` as blocks, all but `skip`.
+priv fn Reader.blocks_of(mut r: Reader, parser: Parser, tree: HtmlTree, node: u64, depth: u64, skip: Option<u64>) -> Vec<Block> {
+    let flow = Flow {}
+    r.read_blocks(parser, tree, node, mut flow, depth, skip)
+    end_run(parser, mut flow)
+    std.mem.take(mut flow.blocks)
+}
+
+priv fn Reader.read_blocks(mut r: Reader, parser: Parser, tree: HtmlTree, node: u64, mut flow: Flow, depth: u64, skip: Option<u64>) {
+    if depth >= MAX_READ { return }
+    for i in 0..tree.nodes[node].children.len() {
+        let child = tree.nodes[node].children[i]
+        if skip != .Some(child) { r.read_block(parser, tree, child, i, mut flow, depth + 1) }
+    }
+}
+
+/// Makes the inline content since the last block a paragraph, unless it shows nothing.
+priv fn end_run(parser: Parser, mut flow: Flow) {
+    let content = finished(parser, std.mem.take(mut flow.run))
+    if content.len() > 0 { flow.blocks.push(Block.paragraph(move content)) }
+}
+
+priv fn push_block(parser: Parser, mut flow: Flow, move block: Block) {
+    end_run(parser, mut flow)
+    flow.blocks.push(move block)
+}
+
+/// Reads `node`, the child `at` of its parent, among blocks.
+priv fn Reader.read_block(mut r: Reader, parser: Parser, tree: HtmlTree, node: u64, at: u64, mut flow: Flow, depth: u64) {
+    let name = tree.nodes[node].name
+    if name.is_empty() {
+        push_text(mut flow.run, tree.nodes[node].text)
+        return
+    }
+    if is_hidden(tree, node) || is_dropped_element(name) { return }
+    if tag_extension(parser, name) is .Some(extension) {
+        if is_standalone(tree, node, at) {
+            let custom = custom_node(tree, node, extension.name)
+            custom.children = r.blocks_of(parser, tree, node, depth, .None)
+            push_block(parser, mut flow, .Custom { node: move custom })
+        } else {
+            r.read_inline(parser, tree, node, mut flow.run, depth)
+        }
+        return
+    }
+    match name {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            let content = r.inline_content(parser, tree, node, depth)
+            let anchor = attribute(tree, node, "id") ?? ""
+            if anchor.is_empty() { anchor = r.slugger.slug(inline_text(content)) }
+            let level = (name.byte(1) - '0').to_u32()
+            push_block(parser, mut flow, .Heading { level, content: move content, anchor: .Some(move anchor), align: element_align(tree, node) })
+        }
+        "blockquote" => {
+            let children = r.blocks_of(parser, tree, node, depth, .None)
+            push_block(parser, mut flow, .Quote { children: move children, alert: .None })
+        }
+        "ul" | "ol" | "menu" | "dir" => {
+            let list = r.read_list(parser, tree, node, name == "ol", depth)
+            push_block(parser, mut flow, move list)
+        }
+        "pre" => push_block(parser, mut flow, .Code { code: code_block(tree, node) })
+        "hr" => push_block(parser, mut flow, .Rule)
+        "table" => r.read_table(parser, tree, node, mut flow, depth)
+        "details" => {
+            let summary: Option<u64> = .None
+            for child in tree.nodes[node].children { if summary is .None && tree.nodes[child].name == "summary" { summary = .Some(child) } }
+            let title: Vec<Inline> = match summary {
+                .Some(s) => r.inline_content(parser, tree, s, depth)
+                .None => []
+            }
+            let children = r.blocks_of(parser, tree, node, depth, summary)
+            push_block(parser, mut flow, .Details { open: attribute(tree, node, "open") is .Some(_), summary: move title, children: move children })
+        }
+        "dt" => {
+            let content = r.inline_content(parser, tree, node, depth)
+            if content.len() > 0 { push_block(parser, mut flow, Block.paragraph([.Strong { content: move content }])) }
+        }
+        _ => {
+            if name == "math" && attribute(tree, node, "display") == .Some("block") {
+                let tex = tex_annotation(tree, node)
+                if tex is .Some(formula) {
+                    push_block(parser, mut flow, .Math { tex: formula.clone() })
+                    return
+                }
+            }
+            if name == "div" && alert_class(tree, node) is .Some(alert) {
+                // GitHub's HTML of an alert: its title is its kind.
+                let title: Option<u64> = .None
+                for child in tree.nodes[node].children { if title is .None && has_class(tree, child, "markdown-alert-title") { title = .Some(child) } }
+                let children = r.blocks_of(parser, tree, node, depth, title)
+                push_block(parser, mut flow, .Quote { children: move children, alert: .Some(alert) })
+                return
+            }
+            if !is_block_element(name) && !(depth < MAX_READ && r.holds_block[node]) {
+                r.read_inline(parser, tree, node, mut flow.run, depth)
+                return
+            }
+            // Its children are blocks among the others, aligned as it says.
+            end_run(parser, mut flow)
+            let start = flow.blocks.len()
+            r.read_blocks(parser, tree, node, mut flow, depth, .None)
+            end_run(parser, mut flow)
+            let align = container_align(tree, node)
+            if align != .None {
+                let inner: Vec<Block> = []
+                while flow.blocks.len() > start { if flow.blocks.try_pop() is .Some(block) { inner.push(block) } }
+                inner.reverse()
+                for block in align_all(move inner, align) { flow.blocks.push(block.clone()) }
+            }
+        }
+    }
+}
+
+priv fn Reader.read_list(mut r: Reader, parser: Parser, tree: HtmlTree, node: u64, ordered: bool, depth: u64) -> Block {
+    let items: Vec<ListItem> = []
+    let loose = false
+    // What is outside an `<li>` is an item of its own.
+    let stray = Flow {}
+    for i in 0..tree.nodes[node].children.len() {
+        let child = tree.nodes[node].children[i]
+        if tree.nodes[child].name != "li" {
+            if depth < MAX_READ { r.read_block(parser, tree, child, i, mut stray, depth + 1) }
+            continue
+        }
+        end_run(parser, mut stray)
+        if stray.blocks.len() > 0 { items.push(ListItem.new(std.mem.take(mut stray.blocks))) }
+        for c in tree.nodes[child].children { if tree.nodes[c].name == "p" { loose = true } }
+        let checkbox = task_checkbox(tree, child)
+        let checked: Option<bool> = match checkbox {
+            .Some(input) => .Some(attribute(tree, input, "checked") is .Some(_))
+            .None => .None
+        }
+        let before = std.mem.replace(mut r.checkbox, checkbox)
+        let children = r.blocks_of(parser, tree, child, depth + 1, .None)
+        r.checkbox = before
+        items.push(ListItem { checked, children: move children })
+    }
+    end_run(parser, mut stray)
+    if stray.blocks.len() > 0 { items.push(ListItem.new(std.mem.take(mut stray.blocks))) }
+    .List { ordered, start: list_start(attribute(tree, node, "start") ?? ""), loose, items: move items }
+}
+
+/// The number the first item of a list has when its `start` is `value`.
+priv fn list_start(value: str) -> u32 {
+    let text = trim_text(value)
+    let negative = text.starts_with("-")
+    let from: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    let digits = digits_at(text, from)
+    if digits == 0 || from + digits != text.len() { return 1 }
+    if negative { return 0 }
+    let start: u64 = 0
+    for i in from..text.len() { start = std.num.min<u64>(start * 10 + (text.byte(i) - '0').to_u64(), 0xffffffff) }
+    start.to_u32()
+}
+
+/// A row of a table: its cells, and the alignment of each column.
+priv struct RowCells { cells: Vec<TableCell>, align: Vec<Align> }
+
+priv fn Reader.read_table(mut r: Reader, parser: Parser, tree: HtmlTree, node: u64, mut flow: Flow, depth: u64) {
+    if depth >= MAX_READ { return }
+    let head: Vec<u64> = []
+    let body: Vec<u64> = []
+    let foot: Vec<u64> = []
+    let has_head = false
+    for child in tree.nodes[node].children {
+        match tree.nodes[child].name {
+            "caption" => {
+                let content = r.inline_content(parser, tree, child, depth)
+                if content.len() > 0 { push_block(parser, mut flow, Block.paragraph(move content)) }
+            }
+            "thead" => {
+                // The first is the head wherever it is written.
+                let first = !has_head
+                has_head = true
+                for row in tree.nodes[child].children {
+                    if tree.nodes[row].name == "tr" { if first { head.push(row) } else { body.push(row) } }
+                }
+            }
+            "tbody" => for row in tree.nodes[child].children { if tree.nodes[row].name == "tr" { body.push(row) } }
+            "tfoot" => for row in tree.nodes[child].children { if tree.nodes[row].name == "tr" { foot.push(row) } }
+            "tr" => body.push(child)
+            _ => {}
+        }
+    }
+    let order: Vec<u64> = move head
+    for row in body { order.push(row) }
+    // Only header cells make a header. A table of `<td>`, as mails lay out theirs, has none.
+    if !has_head && order.len() > 0 { has_head = is_header_row(tree, order[0]) }
+    for row in foot { order.push(row) }
+    if order.is_empty() { return }
+
+    let rows: Vec<RowCells> = []
+    let columns: u64 = 0
+    for row in order {
+        let cells = r.read_row(parser, tree, row, depth + 1)
+        columns = std.num.max<u64>(columns, cells.align.len())
+        rows.push(move cells)
+    }
+    if columns == 0 { return }
+    // A column is aligned as its header's cell, else as the one in the first row.
+    let first: u64 = if has_head { 1 } else { 0 }
+    let align: Vec<Align> = [.None for _ in 0..columns]
+    for i in 0..columns {
+        if has_head && i < rows[0].align.len() { align[i] = rows[0].align[i] }
+        if align[i] == .None && first < rows.len() && i < rows[first].align.len() { align[i] = rows[first].align[i] }
+    }
+    let table = Table { align: move align }
+    let is_first = has_head
+    for row in move rows {
+        let width = row.align.len()
+        let cells = std.mem.take(mut row.cells)
+        if is_first && cells.is_empty() {
+            is_first = false
+            continue
+        }
+        for _ in width..columns { cells.push(TableCell {}) }
+        if is_first { table.head = move cells } else { table.rows.push(move cells) }
+        is_first = false
+    }
+    push_block(parser, mut flow, .Table { table: move table })
+}
+
+priv fn is_header_row(tree: HtmlTree, row: u64) -> bool {
+    let cells: u64 = 0
+    for cell in tree.nodes[row].children {
+        if tree.nodes[cell].name == "td" { return false }
+        if tree.nodes[cell].name == "th" { cells += 1 }
+    }
+    cells > 0
+}
+
+priv fn Reader.read_row(mut r: Reader, parser: Parser, tree: HtmlTree, node: u64, depth: u64) -> RowCells {
+    let row = RowCells { cells: [], align: [] }
+    for cell in tree.nodes[node].children {
+        let name = tree.nodes[cell].name
+        if name != "th" && name != "td" { continue }
+        let span = cell_span(attribute(tree, cell, "colspan") ?? "")
+        let align = element_align(tree, cell)
+        row.cells.push(TableCell { content: r.inline_content(parser, tree, cell, depth), colspan: if span > 1 { .Some(span.to_u32()) } else { .None } })
+        for _ in 0..span { row.align.push(align) }
+    }
+    move row
+}
+
+/// How many columns a cell with the `colspan` `value` spans.
+priv fn cell_span(value: str) -> u64 {
+    let text = trim_text(value)
+    if text.is_empty() || digits_at(text, 0) != text.len() { return 1 }
+    let span: u64 = 0
+    for i in 0..text.len() { span = std.num.min<u64>(span * 10 + (text.byte(i) - '0').to_u64(), MAX_COLSPAN) }
+    std.num.max<u64>(span, 1)
+}
+
+// --- Inline content -----------------------------------------------------------
+
+/// The content of `node` as a block's inline content.
+priv fn Reader.inline_content(mut r: Reader, parser: Parser, tree: HtmlTree, node: u64, depth: u64) -> Vec<Inline> { finished(parser, r.inlines_of(parser, tree, node, depth)) }
+
+priv fn Reader.inlines_of(mut r: Reader, parser: Parser, tree: HtmlTree, node: u64, depth: u64) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    r.read_inlines(parser, tree, node, mut out, depth)
+    move out
+}
+
+priv fn Reader.read_inlines(mut r: Reader, parser: Parser, tree: HtmlTree, node: u64, mut out: Vec<Inline>, depth: u64) {
+    if depth >= MAX_READ { return }
+    for child in tree.nodes[node].children { r.read_inline(parser, tree, child, mut out, depth + 1) }
+}
+
+/// Reads `node` among inline content.
+priv fn Reader.read_inline(mut r: Reader, parser: Parser, tree: HtmlTree, node: u64, mut out: Vec<Inline>, depth: u64) {
+    let name = tree.nodes[node].name
+    if name.is_empty() {
+        push_text(mut out, tree.nodes[node].text)
+        return
+    }
+    if is_hidden(tree, node) || is_dropped_element(name) || r.checkbox == .Some(node) { return }
+    if tag_extension(parser, name) is .Some(extension) {
+        let custom = custom_node(tree, node, extension.name)
+        custom.content = r.inline_content(parser, tree, node, depth)
+        out.push(.Custom { node: move custom })
+        return
+    }
+    let format: Option<Format> = match name {
+        "strong" | "b" => .Some(.Strong)
+        "em" | "i" | "cite" | "dfn" | "var" => .Some(.Emphasis)
+        "del" | "s" | "strike" => .Some(.Strikethrough)
+        "u" | "ins" => .Some(.Underline)
+        "mark" => .Some(.Highlight(mark_color(tree, node)))
+        "span" | "font" => match text_color(tree, node) {
+            .Some(color) => .Some(.TextStyle(.Some(color)))
+            .None => .None
+        }
+        "sup" => .Some(.Superscript)
+        "sub" => .Some(.Subscript)
+        "small" => .Some(.Small)
+        _ => .None
+    }
+    if move format is .Some(f) {
+        out.push(Format.of(f.clone(), r.inlines_of(parser, tree, node, depth)))
+        return
+    }
+    match name {
+        "br" | "hr" => out.push(.Break)
+        "code" | "tt" | "samp" => out.push(.Code { code: collapsed(text_content(tree, node)) })
+        "kbd" => out.push(.Keyboard { text: owned(trim_text(collapsed(text_content(tree, node)))) })
+        "a" => {
+            let content = r.inlines_of(parser, tree, node, depth)
+            let url = owned(trim_text(attribute(tree, node, "href") ?? ""))
+            if url.is_empty() { extend_inlines(mut out, move content) } else { out.push(.Link { url: move url, title: attribute(tree, node, "title"), content: move content }) }
+        }
+        "img" => {
+            let src = owned(trim_text(attribute(tree, node, "src") ?? ""))
+            let alt = attribute(tree, node, "alt") ?? ""
+            if src.is_empty() {
+                push_text(mut out, alt)
+                return
+            }
+            out.push(.Image { image: Image {
+                src: move src
+                alt: move alt
+                title: attribute(tree, node, "title")
+                width: image_length(tree, node, "width")
+                height: image_length(tree, node, "height")
+            } })
+        }
+        "q" => {
+            push_text(mut out, "\u{201c}")
+            r.read_inlines(parser, tree, node, mut out, depth)
+            push_text(mut out, "\u{201d}")
+        }
+        "math" => match tex_annotation(tree, node) {
+            .Some(tex) => out.push(.Math { tex })
+            .None => push_text(mut out, text_content(tree, node))
+        }
+        "pre" => {
+            // Code in a line: a line break after each of its lines.
+            let code = code_block(tree, node).code
+            let start: u64 = 0
+            loop {
+                let end = find_byte(code, start, '\n')
+                out.push(.Code { code: cut(code, start, end) })
+                if end == code.len() { break }
+                out.push(.Break)
+                start = end + 1
+            }
+        }
+        _ => {
+            if !is_block_element(name) {
+                r.read_inlines(parser, tree, node, mut out, depth)
+                return
+            }
+            // A block inside a line is on lines of its own.
+            if out.len() > 0 && !(out[out.len() - 1] is .Break) { out.push(.Break) }
+            r.read_inlines(parser, tree, node, mut out, depth)
+            if out.len() > 0 && !(out[out.len() - 1] is .Break) { out.push(.Break) }
+        }
+    }
+}
+
+/// `inlines` as a block holds them: white space collapsed, no line breaks at either end, the
+/// extensions' patterns applied.
+priv fn finished(parser: Parser, move inlines: Vec<Inline>) -> Vec<Inline> {
+    let ws = Spacing { pending: false, line_start: true }
+    let out = collapse(move inlines, mut ws)
+    while out.len() > 0 && out[out.len() - 1] is .Break { let _ = out.try_pop() }
+    let leading: u64 = 0
+    while leading < out.len() && out[leading] is .Break { leading += 1 }
+    if leading > 0 {
+        let rest: Vec<Inline> = []
+        for inline in move out {
+            if leading > 0 { leading -= 1 } else { rest.push(move inline) }
+        }
+        out = move rest
+    }
+    without_links_and_images(parser.options, apply_patterns(parser.patterns, move out))
+}
+
+/// The node of the element `node` of the extension `name`, without its content.
+priv fn custom_node(tree: HtmlTree, node: u64, name: str) -> CustomNode {
+    let custom = CustomNode { name: owned(name), text: owned(trim_text(collapsed(text_content(tree, node)))) }
+    for a in tree.nodes[node].attributes { custom.set_attribute(a.name, a.value) }
+    move custom
+}
+
+// --- White space --------------------------------------------------------------
+
+/// Where the collapsing of white space is.
+@derive(Copy)
+priv struct Spacing {
+    /// White space was skipped: a space comes before the next content.
+    pending: bool
+    /// At the start of a line, where white space is dropped.
+    line_start: bool
+}
+
+/// Writes the space before content that starts.
+priv fn Spacing.start(mut ws: Spacing, mut out: Vec<Inline>) {
+    if ws.pending { push_text(mut out, " ") }
+    ws.pending = false
+    ws.line_start = false
+}
+
+/// Takes the space that `content` starts with away. `false` when it starts with none.
+priv fn take_first_space(mut content: Vec<Inline>) -> bool {
+    if content.is_empty() || !(content[0] is .Text { text: first } && first.starts_with(" ")) { return false }
+    let rest: str = if content[0] is .Text { text } { cut(text, 1, text.len()) } else { "" }
+    if rest.is_empty() { let _ = content.remove(0) ?? .Break } else { content[0] = .Text { text: move rest } }
+    true
+}
+
+/// `inlines` with their white space collapsed: one space between words, none at the start of a line
+/// or before a break. Text next to text is joined, empty formatting is dropped. A space at the end
+/// of an element goes after it (`<a>link </a>next`).
+priv fn collapse(move inlines: Vec<Inline>, mut ws: Spacing) -> Vec<Inline> {
+    let out: Vec<Inline> = Vec.with_capacity(inlines.len())
+    for inline in move inlines {
+        match move take_format(move inline) {
+            .Formatted(format, inner) => {
+                let pending = ws.pending
+                let content = collapse(move inner, mut ws)
+                // A space before the element is not formatted.
+                if pending && take_first_space(mut content) { push_text(mut out, " ") }
+                if content.len() > 0 { out.push(Format.of(move format, move content)) }
+            }
+            .Other(other) => match move other {
+                .Text { text } => push_text(mut out, ws.collapsed_text(text))
+                .Break => {
+                    ws.pending = false
+                    ws.line_start = true
+                    out.push(.Break)
+                }
+                .Link { url, title, content } => {
+                    // An empty one is content too: a place to jump to.
+                    ws.start(mut out)
+                    out.push(.Link { url: move url, title: move title, content: collapse(move content, mut ws) })
+                }
+                .Custom { node } => {
+                    ws.start(mut out)
+                    let custom = move node
+                    let inner = Spacing { pending: false, line_start: true }
+                    custom.content = collapse(std.mem.take(mut custom.content), mut inner)
+                    out.push(.Custom { node: move custom })
+                }
+                .Code { code } => if !code.is_empty() {
+                    ws.start(mut out)
+                    out.push(.Code { code: move code })
+                }
+                rest => {
+                    ws.start(mut out)
+                    out.push(move rest)
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn Spacing.collapsed_text(mut ws: Spacing, text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        if is_html_space(text.byte(i)) {
+            if !ws.line_start { ws.pending = true }
+            i += 1
+            continue
+        }
+        if ws.pending { out.push(" ") }
+        ws.pending = false
+        ws.line_start = false
+        let start = i
+        while i < text.len() && !is_html_space(text.byte(i)) { i += 1 }
+        out.push(text[start..i])
+    }
+    move out
+}
+
+/// `text` with one space for each run of white space.
+priv fn collapsed(text: str) -> str {
+    let ws = Spacing { pending: false, line_start: false }
+    let out = ws.collapsed_text(text)
+    if ws.pending { out.push(" ") }
+    move out
+}
+
+// --- The tree -----------------------------------------------------------------
+
+priv fn attribute(tree: HtmlTree, node: u64, name: str) -> Option<str> {
+    for a in tree.nodes[node].attributes { if a.name == name { return .Some(a.value.clone()) } }
+    .None
+}
+
+/// The classes of `node`.
+priv fn classes(tree: HtmlTree, node: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let value = attribute(tree, node, "class") ?? ""
+    let start: u64 = 0
+    for i in 0..value.len() + 1 {
+        if i == value.len() || is_html_space(value.byte(i)) {
+            if i > start { out.push(cut(value, start, i)) }
+            start = i + 1
+        }
+    }
+    move out
+}
+
+priv fn has_class(tree: HtmlTree, node: u64, class: str) -> bool { classes(tree, node).contains(class) }
+
+/// The value of `property` in the `style` of `node`.
+priv fn style_value(tree: HtmlTree, node: u64, property: str) -> Option<str> {
+    let style = attribute(tree, node, "style")?
+    let start: u64 = 0
+    while start < style.len() {
+        let end = find_byte(style, start, ';')
+        let colon = find_byte(style, start, ':')
+        if colon < end && trim_text(style[start..colon]).eq_ignore_ascii_case(property) { return .Some(owned(trim_text(style[colon + 1..end]))) }
+        start = end + 1
+    }
+    .None
+}
+
+/// Whether `node` is hidden from readers, as the HTML KaTeX writes next to its MathML is.
+priv fn is_hidden(tree: HtmlTree, node: u64) -> bool {
+    if tree.nodes[node].attributes.is_empty() { return false }
+    if attribute(tree, node, "hidden") is .Some(_) { return true }
+    if attribute(tree, node, "aria-hidden") is .Some(value) && trim_text(value) == "true" { return true }
+    style_value(tree, node, "display") is .Some(value) && value.eq_ignore_ascii_case("none")
+}
+
+priv fn is_blank_node(tree: HtmlTree, node: u64) -> bool { tree.nodes[node].name.is_empty() && blank_end(tree.nodes[node].text) == tree.nodes[node].text.len() }
+
+/// Whether only blocks, or nothing, are next to `node`, the child `at` of its parent: it is a block
+/// itself then.
+priv fn is_standalone(tree: HtmlTree, node: u64, at: u64) -> bool {
+    let siblings = tree.nodes[tree.nodes[node].parent].children
+    let before = at
+    while before > 0 && is_blank_node(tree, siblings[before - 1]) { before -= 1 }
+    let after = at + 1
+    while after < siblings.len() && is_blank_node(tree, siblings[after]) { after += 1 }
+    (before == 0 || is_line_edge(tree.nodes[siblings[before - 1]].name)) && (after == siblings.len() || is_line_edge(tree.nodes[siblings[after]].name))
+}
+
+priv fn is_line_edge(name: str) -> bool { name == "br" || is_block_element(name) }
+
+/// The text in `node`, a `<br>` as a line break.
+priv fn text_content(tree: HtmlTree, node: u64) -> str {
+    let out = ""
+    push_element_text(tree, node, mut out, 0)
+    move out
+}
+
+priv fn push_element_text(tree: HtmlTree, node: u64, mut out: str, depth: u64) {
+    if depth >= MAX_READ { return }
+    for child in tree.nodes[node].children {
+        let name = tree.nodes[child].name
+        if name.is_empty() { out.push(tree.nodes[child].text) } else if name == "br" { out.push("\n") } else if !is_dropped_element(name) { push_element_text(tree, child, mut out, depth + 1) }
+    }
+}
+
+/// The code of the `<pre>` `node`. Its language is in its class or in that of the `<code>` in it
+/// (`language-rust`, `lang-rust`), or its `lang`.
+priv fn code_block(tree: HtmlTree, node: u64) -> CodeBlock {
+    let text = text_content(tree, node)
+    let code: str = if text.ends_with("\n") { cut(text, 0, text.len() - 1) } else { owned(text) }
+    let language: Option<str> = .None
+    for child in tree.nodes[node].children { if language is .None && tree.nodes[child].name == "code" { language = class_language(tree, child) } }
+    if language is .None { language = class_language(tree, node) }
+    if language is .None { language = attribute(tree, node, "lang") }
+    if language is .None { language = attribute(tree, node, "data-lang") }
+    if language == .Some("") { language = .None }
+    CodeBlock { language: move language, code: move code }
+}
+
+priv fn class_language(tree: HtmlTree, node: u64) -> Option<str> {
+    for class in classes(tree, node) {
+        for prefix in ["language-", "lang-"] { if class.starts_with(prefix) { return .Some(cut(class, prefix.len(), class.len())) } }
+    }
+    .None
+}
+
+/// The TeX that MathML has as an annotation, as KaTeX and MathJax write it.
+priv fn tex_annotation(tree: HtmlTree, node: u64) -> Option<str> {
+    let found = find_annotation(tree, node, 0)?
+    .Some(owned(trim_text(text_content(tree, found))))
+}
+
+priv fn find_annotation(tree: HtmlTree, node: u64, depth: u64) -> Option<u64> {
+    if depth >= MAX_READ { return .None }
+    for child in tree.nodes[node].children {
+        if tree.nodes[child].name == "annotation" && attribute(tree, child, "encoding") is .Some(e) && e.eq_ignore_ascii_case("application/x-tex") { return .Some(child) }
+        let inner = find_annotation(tree, child, depth + 1)
+        if inner is .Some(_) { return inner }
+    }
+    .None
+}
+
+/// What the image `node` asks for as its `width` or `height`, in the attribute or in its style.
+priv fn image_length(tree: HtmlTree, node: u64, name: str) -> Option<ImageLength> {
+    let length = ImageLength.parse(attribute(tree, node, name) ?? "")
+    if length is .Some(_) { length } else { ImageLength.parse(style_value(tree, node, name) ?? "") }
+}
+
+/// The background of the `<mark>` `node`: its `color`, else its style's `background-color`. Four
+/// names are the colors a highlighter has, not CSS's.
+priv fn mark_color(tree: HtmlTree, node: u64) -> Option<str> {
+    if attribute(tree, node, "color") is .Some(value) {
+        let color = trim_text(value)
+        match ascii_lowered(color) {
+            "black" => return .Some("#000000")
+            "white" => return .Some("#ffffff")
+            "blue" => return .Some("#3b82f6")
+            "yellow" => return .Some("#facc15")
+            _ => if color_opacity(color) is .Some(_) { return .Some(owned(color)) }
+        }
+    }
+    let style = style_value(tree, node, "background-color")?
+    if color_opacity(style) is .Some(_) { .Some(style) } else { .None }
+}
+
+/// The color of the text of `node`: its style's `color`, else the `color` of a `<font>`. One that
+/// would hide the text is not read.
+priv fn text_color(tree: HtmlTree, node: u64) -> Option<str> {
+    if style_value(tree, node, "color") is .Some(color) && is_visible_color(color) { return .Some(color) }
+    if tree.nodes[node].name == "font" && attribute(tree, node, "color") is .Some(value) && is_visible_color(value) { return .Some(owned(trim_text(value))) }
+    .None
+}
+
+priv fn is_visible_color(color: str) -> bool { color_opacity(color) is .Some(alpha) && alpha * 255.0 >= 0.5 }
+
+/// How a cell or a block aligns its text (`align`, `text-align`).
+priv fn element_align(tree: HtmlTree, node: u64) -> Align {
+    let value = attribute(tree, node, "align") ?? (style_value(tree, node, "text-align") ?? "")
+    match ascii_lowered(trim_text(value)) {
+        "left" | "start" => .Left
+        "center" => .Center
+        "right" | "end" => .Right
+        _ => .None
+    }
+}
+
+/// How `node` aligns the blocks in it.
+priv fn container_align(tree: HtmlTree, node: u64) -> Align { if tree.nodes[node].name == "center" { .Center } else { element_align(tree, node) } }
+
+/// The checkbox of the task item `item`: the first thing in it or in its first paragraph.
+priv fn task_checkbox(tree: HtmlTree, item: u64) -> Option<u64> {
+    let node = first_child(tree, item)?
+    if tree.nodes[node].name == "p" { node = first_child(tree, node)? }
+    if tree.nodes[node].name == "input" && attribute(tree, node, "type") is .Some(kind) && kind.eq_ignore_ascii_case("checkbox") { .Some(node) } else { .None }
+}
+
+/// The first child of `node` that is no white space.
+priv fn first_child(tree: HtmlTree, node: u64) -> Option<u64> {
+    for child in tree.nodes[node].children { if !is_blank_node(tree, child) { return .Some(child) } }
+    .None
+}
+
+/// The alert GitHub's HTML makes of `node` (`markdown-alert-note`).
+priv fn alert_class(tree: HtmlTree, node: u64) -> Option<Alert> {
+    for class in classes(tree, node) {
+        match class {
+            "markdown-alert-note" => return .Some(.Note)
+            "markdown-alert-tip" => return .Some(.Tip)
+            "markdown-alert-important" => return .Some(.Important)
+            "markdown-alert-warning" => return .Some(.Warning)
+            "markdown-alert-caution" => return .Some(.Caution)
+            _ => {}
+        }
+    }
+    .None
+}

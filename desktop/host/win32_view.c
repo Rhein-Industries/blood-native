@@ -426,10 +426,10 @@ static void broken_side(const BnRound *mid, int side, float width, uint32_t colo
      * the screen would take long and only be a shade. */
     float zoom = bn_gfx.scale * max(hypotf(bn_gfx.world.a, bn_gfx.world.b), hypotf(bn_gfx.world.c, bn_gfx.world.d));
     float unit = max(max(dots ? 2 * width : 6 * width, 0.25f), zoom > 0.01f ? 2 / zoom : 200), count = min(max(roundf(len / unit), 1), 1e6f), step = len / count, on = dots ? 0 : step / 2, first = dots ? step / 2 : step / 4;
-    BnSink *s;
-    BnGeometry *g = bn_path(&s);
-    if (!g) return;
-    if (dots) s->v->SetFillMode(s, BN_FILL_WINDING);
+    /* Dots are drawn one by one: many of them in one shape take long to tell apart. */
+    BnSink *s = NULL;
+    BnGeometry *g = dots ? NULL : bn_path(&s);
+    if (!dots && !g) return;
     /* Only what shows, or a very long side would take a very long time. */
     BnMatrix back;
     BnBox seen = {-1e9f, -1e9f, 1e9f, 1e9f};
@@ -447,9 +447,8 @@ static void broken_side(const BnRound *mid, int side, float width, uint32_t colo
                 BnPoint q = {way[k - 1].x + (way[k].x - way[k - 1].x) * t, way[k - 1].y + (way[k].y - way[k - 1].y) * t};
                 if (q.x < seen.left - past || q.y < seen.top - past || q.x > seen.right + past || q.y > seen.bottom + past) break;
                 if (dots) {
-                    float r = width / 2;
-                    BnRound dot = {{q.x - r, q.y - r, q.x + r, q.y + r}, {r, r, r, r}, {r, r, r, r}};
-                    bn_add_round(s, &dot);
+                    BnEllipse dot = {q, width / 2, width / 2};
+                    bn_gfx.dc->v->FillEllipse(bn_gfx.dc, &dot, bn_solid(color));
                     break;
                 }
                 s->v->BeginFigure(s, q, 1);
@@ -470,10 +469,10 @@ static void broken_side(const BnRound *mid, int side, float width, uint32_t colo
         }
         if (open) s->v->EndFigure(s, 0);
     }
+    if (dots) return;
     s->v->Close(s);
     s->v->Release(s);
-    if (dots) bn_fill_shape(g, bn_solid(color));
-    else bn_gfx.dc->v->DrawGeometry(bn_gfx.dc, g, bn_solid(color), width, NULL);
+    bn_gfx.dc->v->DrawGeometry(bn_gfx.dc, g, bn_solid(color), width, NULL);
     BN_FREE(g);
 }
 
@@ -598,6 +597,15 @@ static BnBox own_reach(const BnView *v, const BnLook *look) {
         float beyond = (float)w - (in.right - in.left);
         if (beyond > 0) { r.left -= beyond; r.right += beyond; }
     }
+    if (v->control) {
+        /* A switch keeps its size in a smaller place, and has a ring while it has the focus. */
+        double w, h, base;
+        BnControl plain = {v->control->kind, 0, 0, 1, {"", 0}};
+        BnBox in = bn_view_inside(v);
+        bn_control_measure(plain, &w, &h, &base);
+        BnBox whole = {in.left - 4, in.top - 4, in.left + (float)w + 4, max(in.top + (float)h, in.bottom) + 4};
+        r = unite(r, whole);
+    }
     return r;
 }
 
@@ -621,7 +629,7 @@ static void draw_link_ring(BnView *v, BnBox inside) {
     if (!bn_host.has_keys || !bn_host.focus_visible || bn_link_focus(&n) != v) return;
     if (bn_para_links(v->para, n, &from, &to) < n) return;
     BnBox b = bn_para_box(v->para, inside.right - inside.left, from, to);
-    BnRound out = {{inside.left + b.left - 3, inside.top + b.top - 1, inside.left + b.right + 3, inside.top + b.bottom + 1}, {4, 4, 4, 4}, {4, 4, 4, 4}};
+    BnRound out = {{inside.left + b.left - 4, inside.top + b.top - 3, inside.left + b.right + 4, inside.top + b.bottom + 3}, {4, 4, 4, 4}, {4, 4, 4, 4}};
     BnSides by = {2, 2, 2, 2};
     BnRound in = bn_round_in(out, by);
     BnGeometry *g = bn_round_shape(&out, &in);

@@ -12,7 +12,7 @@ static uint32_t any(uint32_t n) {
 static double some(double from, double to) { return from + (to - from) * any(1001) / 1000; }
 
 /* What the page says comes first, and once it is quiet it is painted. */
-static void paint(void) { while (bn_next(0)) {} }
+static void paint(void) { Event e; while (take_event(0, &e)) {} }
 
 static uint32_t color(void) { return any(1u << 24) << 8 | (any(3) ? 0xff : 0x80); }
 

@@ -124,6 +124,8 @@ typedef struct {
 } BnEffectVtbl;
 struct BnEffect { const BnEffectVtbl *v; };
 
+typedef struct { BnPoint center; float across, down; } BnEllipse;
+
 /* ID2D1DeviceContext. The base ID2D1RenderTarget has 57 methods; `1` marks the newer forms. */
 typedef struct {
     BN_UNKNOWN(BnDc);
@@ -137,7 +139,8 @@ typedef struct {
     void(BN_CALL *DrawLine)(BnDc *, BnPoint, BnPoint, BnBrush *, float width, IUnknown *style);
     void *DrawRectangle;
     void(BN_CALL *FillRectangle)(BnDc *, const BnBox *, BnBrush *);
-    void *DrawRoundedRectangle, *FillRoundedRectangle, *DrawEllipse, *FillEllipse;
+    void *DrawRoundedRectangle, *FillRoundedRectangle, *DrawEllipse;
+    void(BN_CALL *FillEllipse)(BnDc *, const BnEllipse *, BnBrush *);
     void(BN_CALL *DrawGeometry)(BnDc *, BnGeometry *, BnBrush *, float width, IUnknown *style);
     void(BN_CALL *FillGeometry)(BnDc *, BnGeometry *, BnBrush *, BnBrush *opacity);
     void *FillMesh, *FillOpacityMask;

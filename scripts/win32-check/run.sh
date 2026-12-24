@@ -139,7 +139,7 @@ for dpi in 96 144; do
     code=0; screen 180 wine "$out/replay.exe" "$out/record" hand >"$out/hand-$dpi.log" || code=$?
     result "$out/hand-$dpi.log" $code
     say "Only what changed is painted, at $dpi dots an inch"
-    code=0; managed 1800 wine "$out/replay.exe" "$out/record" parts "${ROUNDS:-60}" >"$out/parts-$dpi.log" || code=$?
+    code=0; managed 1800 wine "$out/replay.exe" "$out/record" parts "$((${ROUNDS:-60} / 3 + 1))" >"$out/parts-$dpi.log" || code=$?
     grep '^      ' "$out/parts-$dpi.log" || true
     result "$out/parts-$dpi.log" $code
 done

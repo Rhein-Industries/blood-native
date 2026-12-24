@@ -70,6 +70,7 @@ int main() {
     SAME(BnDcVtbl, ID2D1RenderTarget, DrawLine);
     FORM(BnDcVtbl, FillRectangle, void, ID2D1RenderTarget, FillRectangle, const D2D1_RECT_F *, ID2D1Brush *);
     SAME(BnDcVtbl, ID2D1RenderTarget, DrawGeometry);
+    FORM(BnDcVtbl, FillEllipse, void, ID2D1RenderTarget, FillEllipse, const D2D1_ELLIPSE *, ID2D1Brush *);
     SAME(BnDcVtbl, ID2D1RenderTarget, FillGeometry);
     FORM(BnDcVtbl, DrawBitmap, void, ID2D1RenderTarget, DrawBitmap, ID2D1Bitmap *, const D2D1_RECT_F *, FLOAT, D2D1_BITMAP_INTERPOLATION_MODE, const D2D1_RECT_F *);
     SAME(BnDcVtbl, ID2D1RenderTarget, DrawGlyphRun);
@@ -181,6 +182,7 @@ int main() {
     AT(BnPixels, format, D2D1_PIXEL_FORMAT, format);
     AT(BnPixels, alpha, D2D1_PIXEL_FORMAT, alphaMode);
     SIZE(BnColorStop, D2D1_GRADIENT_STOP);
+    SIZE(BnEllipse, D2D1_ELLIPSE);
     AT(BnColorStop, at, D2D1_GRADIENT_STOP, position);
     AT(BnColorStop, color, D2D1_GRADIENT_STOP, color);
     SIZE(BnLinearProps, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES);

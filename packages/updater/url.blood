@@ -1,0 +1,118 @@
+// Ported from nsh crates/nsh-updater/src/lib.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// A URL's scheme and authority (`user@host:port`), both lower-case.
+priv struct Origin { scheme: str, authority: str }
+
+/// An authority without user info. A missing or empty port is `.None`.
+priv struct HostPort { host: str, port: Option<u16> }
+
+/// `.None` without `scheme://` and an authority. A backslash is refused, since URL parsers disagree
+/// about it, and so are spaces and control characters anywhere, which could split a request.
+priv fn origin(url: str) -> Option<Origin> {
+    for i in 0..url.len() {
+        if url.byte(i) <= ' ' || url.byte(i) == 0x7f { return .None }
+    }
+    let lower = std.text.ascii_lower_str(url)
+    let at = lower.find("://") ?? 0
+    if at == 0 { return .None }
+    let rest: view str = lower[at + 3..]
+    let authority: view str = rest[..authority_end(rest)]
+    if authority.is_empty() || authority.contains("\\") { return .None }
+    .Some(Origin { scheme: lower[..at].clone(), authority: authority.to_owned() })
+}
+
+/// Where the authority at the start of `rest` ends.
+priv fn authority_end(rest: str) -> u64 {
+    std.text.find_byte_from(rest, 0, { c => c == '/' || c == '?' || c == '#' }) ?? rest.len()
+}
+
+/// `.None` for unbalanced brackets, an empty host, or a port that isn't a number up to 65535.
+priv fn host_port(authority: str) -> Option<HostPort> {
+    let host_end = authority.len()
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? 0
+        if close < 2 || authority[1..close].contains("[") { return .None }
+        host_end = close + 1
+    } else {
+        host_end = authority.find(":") ?? authority.len()
+        let host: view str = authority[..host_end]
+        if host.is_empty() || host.contains("[") || host.contains("]") { return .None }
+    }
+    let host = authority[..host_end].clone()
+    let tail: view str = authority[host_end..]
+    if tail.is_empty() || tail == ":" { return .Some(HostPort { host, port: .None }) }
+    if !tail.starts_with(":") { return .None }
+    let port: u64 = 0
+    for i in 1..tail.len() {
+        let c = tail.byte(i)
+        if !std.text.is_ascii_digit(c) { return .None }
+        port = port * 10 + (c - '0').to_u64()
+        if port > 65535 { return .None }
+    }
+    .Some(HostPort { host, port: .Some(port.to_u16()) })
+}
+
+/// Fails unless `url` is HTTPS, or plain HTTP to this machine (a local test). A user name or
+/// password in it is refused: update requests carry no credentials.
+priv fn check_url(url: str) -> Result<(), str> {
+    let quoted = std.text.fmt_quoted(url)
+    let .Some(found) = origin(url) else { return .Err("$quoted is not an https:// URL") }
+    if found.authority.contains("@") {
+        return .Err("$quoted carries a user name or password (update requests carry no credentials)")
+    }
+    let .Some(at) = host_port(found.authority) else { return .Err("$quoted is not an https:// URL") }
+    let loopback = at.host == "127.0.0.1" || at.host == "localhost" || at.host == "[::1]"
+    if found.scheme == "https" || (found.scheme == "http" && loopback) { return .Ok(()) }
+    .Err("$quoted is not an https:// URL")
+}
+
+/// `http://host[:port]` of a plain-HTTP URL without user info, port 80 left out, else `.None`.
+priv fn http_origin(url: str) -> Option<str> {
+    let found = origin(url)?
+    if found.scheme != "http" || found.authority.contains("@") { return .None }
+    let at = host_port(found.authority)?
+    match at.port {
+        .Some(port) if port != 80 => .Some("http://${at.host}:$port"),
+        _ => .Some("http://${at.host}"),
+    }
+}
+
+/// Whether `url` starts with a scheme. Only one before `://` counts, not one inside a query.
+priv fn is_absolute(url: str) -> bool {
+    let at = url.find("://") ?? 0
+    for i in 0..at {
+        let c = url.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '+' || c == '-' || c == '.') { return false }
+    }
+    at > 0
+}
+
+/// `url` as an absolute URL. A relative one is next to `base`, `/path` is on its origin, and
+/// `//host/path` takes its scheme.
+priv fn resolve_url(base: str, url: str) -> str {
+    if is_absolute(url) { return url.clone() }
+    let end = std.text.find_byte_from(base, 0, { c => c == '?' || c == '#' }) ?? base.len()
+    let root: view str = base[..end]
+    let scheme = root.find("://") ?? 0
+    if scheme > 0 && url.starts_with("//") { return "${root[..scheme]}:$url" }
+    let has_scheme = root.contains("://")
+    let after: u64 = if has_scheme { scheme + 3 } else { 0 }
+    let slash = std.text.find_byte_from(root, after, { c => c == '/' })
+    if has_scheme && slash is .None {
+        let from = std.text.find_byte_from(url, 0, { c => c != '/' }) ?? url.len()
+        return "$root/${url[from..]}"
+    }
+    if has_scheme && url.starts_with("/") { return "${root[..slash ?? root.len()]}$url" }
+    let last = root.rfind("/") catch { NotFound {} => return url.clone() }
+    "${root[..last + 1]}$url"
+}
+
+/// Whether a request for `from` may follow a redirect to `to`: to HTTPS always, to plain HTTP only
+/// on this machine or, coming from plain HTTP, on the same origin. A [[Transport]] asks this for
+/// each redirect. The signature and the hashes are checked either way.
+pub fn may_redirect(from: str, to: str) -> bool {
+    if check_url(to) is .Ok(_) { return true }
+    let .Some(target) = http_origin(to) else { return false }
+    http_origin(from) is .Some(source) && source == target
+}

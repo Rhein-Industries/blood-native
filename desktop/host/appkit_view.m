@@ -380,7 +380,7 @@ static void place_ink(BNView *v, const BnLook *l, BOOL redraw) {
         if (v->text) {
             /* Letters may reach out of their lines, and lines out of the view. */
             double o = v->text.overhang;
-            at = NSUnionRect(in, NSMakeRect(in.origin.x, in.origin.y, v->text->w, v->text->h));
+            at = NSUnionRect(in, NSMakeRect(in.origin.x + v->text->left, in.origin.y, v->text->w, v->text->h));
             at = NSIntegralRect(NSInsetRect(at, -o, -o));
         }
     }

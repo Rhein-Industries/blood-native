@@ -172,7 +172,9 @@ Add `Dep { name: "work" }` to `package.blood`.
 | `lasts: true` | lets it finish after the window has closed, for a file that is being saved |
 
 `work.read`, `work.write`, `work.list` and others handle files, with limits and with errors that people can read.
-`work.run` runs a program and returns what it wrote. `blood map --sig work` lists them all, and `examples/foldersizes` is an
+`work.run` runs a program and returns what it wrote. It ends the program after 30 seconds unless `limit` says
+otherwise; `work.talk` hands over each line as it comes and has no limit of its own. A program ends with its work: it and
+what it started are asked to end, and ended a quarter of a second later. `blood map --sig work` lists them all, and `examples/foldersizes` is an
 app that lists, counts and runs a program at once.
 
 ## Loading a value

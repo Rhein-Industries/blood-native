@@ -1,0 +1,245 @@
+/// Ticks of a time scale at round clock times and dates, and their texts, as d3 makes them. Times
+/// are milliseconds since 1970, and a zone is a number of minutes to add to UTC.
+namespace plot
+
+priv const SECOND: f64 = 1000.0
+priv const MINUTE: f64 = 60000.0
+priv const HOUR: f64 = 3600000.0
+priv const DAY: f64 = 86400000.0
+/// The farthest time from 1970 on either side, as in JavaScript: 100 million days.
+priv const LAST: f64 = 8640000000000000.0
+
+/// A moment read off a clock on the wall. Months and days count from one, weekdays from Sunday, `0`.
+@derive(Copy, Eq, Show) pub struct Clock {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+    pub hour: i64
+    pub minute: i64
+    pub second: i64
+    pub ms: i64
+    pub weekday: i64
+}
+
+/// Division toward minus infinity.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+/// Days from 1970-01-01 to a date of the Gregorian calendar. Months past December go on into the
+/// next year.
+priv fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let y0 = year + floor_div(month - 1, 12)
+    let m = month - 12 * floor_div(month - 1, 12)
+    // Years from March, so that the leap day comes last.
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = floor_div(y, 400)
+    let of_era = y - era * 400
+    let of_year = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+/// The clock and the calendar at `ms` in a zone. Times more than 100 million days from 1970 show as
+/// that day.
+pub fn Clock.at(ms: f64, zone: f64) -> Clock {
+    let local = std.f64.clamp(ms + zone * MINUTE, -LAST - DAY, LAST + DAY)
+    let days = std.f64.floor(local / DAY)
+    let rest = std.f64.floor(local - days * DAY).to_i64()
+    let z = days.to_i64() + 719468
+    let era = floor_div(z, 146097)
+    let of_era = z - era * 146097
+    let years = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    let of_year = of_era - (365 * years + years / 4 - years / 100)
+    let m = (5 * of_year + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    Clock {
+        year: years + era * 400 + (if month <= 2 { 1 } else { 0 })
+        month
+        day: of_year - (153 * m + 2) / 5 + 1
+        hour: rest / 3600000
+        minute: rest / 60000 % 60
+        second: rest / 1000 % 60
+        ms: rest % 1000
+        weekday: (days.to_i64() % 7 + 11) % 7
+    }
+}
+
+/// The milliseconds of midnight on a date in a zone.
+pub fn time_of(year: i64, month: i64, day: i64, zone: f64) -> f64 { days_of(year, month, day).to_f64() * DAY - zone * MINUTE }
+
+@derive(Copy, Eq) priv enum Unit { Fixed, Days, Weeks, Months }
+
+@derive(Copy) priv struct Interval { unit: Unit, step: i64, ms: f64 }
+
+priv fn intervals() -> Vec<Interval> {
+    let out: Vec<Interval> = []
+    for s in [1i64, 5, 15, 30] { out.push(Interval { unit: .Fixed, step: 1, ms: s.to_f64() * SECOND }) }
+    for s in [1i64, 5, 15, 30] { out.push(Interval { unit: .Fixed, step: 1, ms: s.to_f64() * MINUTE }) }
+    for s in [1i64, 3, 6, 12] { out.push(Interval { unit: .Fixed, step: 1, ms: s.to_f64() * HOUR }) }
+    for s in [1i64, 2] { out.push(Interval { unit: .Days, step: s, ms: s.to_f64() * DAY }) }
+    out.push(Interval { unit: .Weeks, step: 1, ms: 7.0 * DAY })
+    for s in [1i64, 3] { out.push(Interval { unit: .Months, step: s, ms: s.to_f64() * 30.0 * DAY }) }
+    out.push(Interval { unit: .Months, step: 12, ms: 365.0 * DAY })
+    move out
+}
+
+/// The interval whose length is nearest to `target`, by ratio.
+priv fn interval_near(lo: f64, hi: f64, count: f64) -> Interval {
+    let target = (hi - lo) / count
+    let all = intervals()
+    let i = 0u64
+    while i < all.len() && all[i].ms <= target { i += 1 }
+    if i == 0 { return Interval { unit: .Fixed, step: 1, ms: std.f64.max(tick_step(lo, hi, count), 1.0) } }
+    if i == all.len() {
+        let year = 365.0 * DAY
+        let years = std.f64.max(tick_step(lo / year, hi / year, count), 1.0)
+        return Interval { unit: .Months, step: 12 * years.to_i64(), ms: years * year }
+    }
+    if target / all[i - 1].ms < all[i].ms / target { all[i - 1] } else { all[i] }
+}
+
+/// About `count` round times from `start` to `end`.
+pub fn time_ticks(start: f64, end: f64, count: f64, zone: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let (lo, hi) = (std.f64.max(start, -LAST), std.f64.min(end, LAST))
+    if !(count > 0.0) || !std.f64.is_finite(start) || !std.f64.is_finite(end) || !std.f64.is_finite(zone) || hi < lo { return move out }
+    if lo == hi {
+        out.push(lo)
+        return move out
+    }
+    let step = interval_near(lo, hi, count)
+    let shift = zone * MINUTE
+    match step.unit {
+        .Fixed => {
+            // Round on the clock of the zone.
+            let k = std.f64.ceil((lo + shift) / step.ms)
+            while k * step.ms - shift <= hi {
+                out.push(k * step.ms - shift)
+                k += 1.0
+            }
+        }
+        .Days => {
+            let day = std.f64.ceil((lo + shift) / DAY)
+            while day * DAY - shift <= hi {
+                // Every other day starts over with each month, so that the first is always there.
+                let at = day * DAY - shift
+                if (Clock.at(at, zone).day - 1) % step.step == 0 { out.push(at) }
+                day += 1.0
+            }
+        }
+        .Weeks => {
+            // The first Sunday of 1970 was its fourth day.
+            let week = std.f64.ceil(((lo + shift) / DAY - 3.0) / 7.0)
+            while (week * 7.0 + 3.0) * DAY - shift <= hi {
+                out.push((week * 7.0 + 3.0) * DAY - shift)
+                week += 1.0
+            }
+        }
+        .Months => {
+            let first = Clock.at(lo, zone)
+            let month = floor_div(first.year * 12 + first.month - 1, step.step) * step.step
+            loop {
+                let at = time_of(floor_div(month, 12), month - floor_div(month, 12) * 12 + 1, 1, zone)
+                if at > hi { break }
+                if at >= lo { out.push(at) }
+                month += step.step
+            }
+        }
+    }
+    move out
+}
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const WEEKDAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+priv fn push_padded(mut out: str, value: i64, width: u64, fill: str) {
+    if value < 0 { out.push("-") }
+    let digits = "${if value < 0 { -value } else { value }}"
+    for _ in digits.len()..width { out.push(fill) }
+    out.push(digits)
+}
+
+/// A time written after a pattern such as `%b %d, %H:%M`: `%Y` `%y` year, `%B` `%b` month name,
+/// `%m` month, `%d` `%e` day, `%A` `%a` weekday, `%H` hour of 24, `%I` of 12, `%M` minute, `%S`
+/// second, `%L` millisecond, `%p` AM or PM, `%%` a percent sign. Names are English. No text for what is
+/// not a finite number.
+pub fn time_text(ms: f64, zone: f64, pattern: str) -> str {
+    let out = ""
+    if !std.f64.is_finite(ms) { return move out }
+    let c = Clock.at(ms, zone)
+    let i = 0u64
+    while i < pattern.len() {
+        if pattern.byte(i) != '%' || i + 1 == pattern.len() {
+            let end = i + 1
+            while end < pattern.len() && pattern.byte(end) != '%' { end += 1 }
+            out.push(pattern[i..end])
+            i = end
+            continue
+        }
+        let month: view str = MONTHS[(c.month - 1).to_u64()]
+        let weekday: view str = WEEKDAYS[c.weekday.to_u64()]
+        match pattern.byte(i + 1) {
+            'Y' => push_padded(mut out, c.year, 4, "0")
+            'y' => push_padded(mut out, c.year % 100, 2, "0")
+            'B' => out.push(month)
+            'b' => out.push(month[0..3])
+            'm' => push_padded(mut out, c.month, 2, "0")
+            'd' => push_padded(mut out, c.day, 2, "0")
+            'e' => push_padded(mut out, c.day, 2, " ")
+            'A' => out.push(weekday)
+            'a' => out.push(weekday[0..3])
+            'H' => push_padded(mut out, c.hour, 2, "0")
+            'I' => push_padded(mut out, (c.hour + 11) % 12 + 1, 2, "0")
+            'M' => push_padded(mut out, c.minute, 2, "0")
+            'S' => push_padded(mut out, c.second, 2, "0")
+            'L' => push_padded(mut out, c.ms, 3, "0")
+            'p' => out.push(if c.hour < 12 { "AM" } else { "PM" })
+            '%' => out.push("%")
+            // A letter that stands for nothing is written as it is.
+            _ => {
+                i += 1
+                continue
+            }
+        }
+        i += 2
+    }
+    move out
+}
+
+/// The text of a time tick: the largest unit that starts at it, so that a new day, month or year
+/// stands out among hours or days.
+pub fn time_tick_text(ms: f64, zone: f64) -> str {
+    let c = Clock.at(ms, zone)
+    let pattern = if c.ms != 0 { ".%L" } else if c.second != 0 { ":%S" } else if c.minute != 0 { "%I:%M" } else if c.hour != 0 { "%I %p" }
+        else if c.day != 1 && c.weekday != 0 { "%a %d" } else if c.day != 1 { "%b %d" } else if c.month != 1 { "%B" } else { "%Y" }
+    time_text(ms, zone, pattern)
+}
+
+/// The round time at or before `ms`.
+priv fn floor_time(ms: f64, step: Interval, zone: f64) -> f64 {
+    let shift = zone * MINUTE
+    match step.unit {
+        .Fixed => std.f64.floor((ms + shift) / step.ms) * step.ms - shift
+        .Days => {
+            let day = std.f64.floor((ms + shift) / DAY) * DAY - shift
+            day - ((Clock.at(day, zone).day - 1) % step.step).to_f64() * DAY
+        }
+        .Weeks => (std.f64.floor(((ms + shift) / DAY - 3.0) / 7.0) * 7.0 + 3.0) * DAY - shift
+        .Months => {
+            let c = Clock.at(ms, zone)
+            let month = floor_div(c.year * 12 + c.month - 1, step.step) * step.step
+            time_of(floor_div(month, 12), month - floor_div(month, 12) * 12 + 1, 1, zone)
+        }
+    }
+}
+
+/// The domain widened to the round times around it.
+priv fn nice_time(d: Domain, count: f64, zone: f64) -> Domain {
+    if !(d.hi > d.lo) || d.lo < -LAST || d.hi > LAST || !std.f64.is_finite(zone) { return d }
+    let step = interval_near(d.lo, d.hi, count)
+    let hi = floor_time(d.hi, step, zone)
+    // Past the end by one interval, or by a little more to be sure to reach the next month.
+    if hi < d.hi { hi = floor_time(hi + step.ms * 1.2, step, zone) }
+    Domain { lo: floor_time(d.lo, step, zone), hi }
+}

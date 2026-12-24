@@ -23,12 +23,17 @@ pub struct Bar {
     pub menu: Menu = Menu {}
     /// Where the titles are in the window, for the pointer.
     pub rects: Vec<layout.Rect> = []
+    /// What had the keyboard focus before the bar, as whoever draws it numbers that; `0` for nothing.
+    pub from: u64 = 0
     priv active: Option<u64> = .None
     priv key: str = ""
     priv revealed: bool = false
     priv alt_down: bool = false
     priv alt_armed: bool = false
 }
+
+/// A bar whose menus have `options`.
+pub fn Bar.new(auto_hide: bool = false, options: Options = Options {}) -> Bar { Bar { auto_hide, menu: Menu { options } } }
 
 pub fn Bar.is_shown(b: Bar) -> bool { !b.auto_hide || b.revealed || b.active is .Some(_) }
 
@@ -47,14 +52,15 @@ pub fn Bar.update(mut b: Bar, titles: Vec<Item>) {
     if b.active is .Some(i) { b.menu.update(titles[i].items) }
 }
 
-/// Titles from `x` on, one after the other, `BAR_HEIGHT` high.
-pub fn title_rects(titles: Vec<Item>, x: f64, y: f64, width: |str| -> f64) -> Vec<layout.Rect> {
+/// Titles from `x` on, one after the other, `BAR_HEIGHT` high. With `rtl` they go to the left and `x`
+/// is the right end of the first.
+pub fn title_rects(titles: Vec<Item>, x: f64, y: f64, rtl: bool, width: |str| -> f64) -> Vec<layout.Rect> {
     let out: Vec<layout.Rect> = []
     let at = x
     for t in titles {
         let w = width(t.label) + BAR_TITLE_PAD * 2.0
-        out.push(layout.Rect { x: at, y, w, h: BAR_HEIGHT })
-        at = at + w
+        out.push(layout.Rect { x: if rtl { at - w } else { at }, y, w, h: BAR_HEIGHT })
+        at = if rtl { at - w } else { at + w }
     }
     out
 }
@@ -63,13 +69,15 @@ pub fn title_rects(titles: Vec<Item>, x: f64, y: f64, width: |str| -> f64) -> Ve
 /// Alt and a letter the menu whose title starts with it. Then the bar takes all keys: Left and Right go
 /// on to the menu beside, Escape closes the menu and leaves the keys to its title, from where Left,
 /// Right, Home, End and letters move on, Down, Enter and Space open it, and Escape leaves the bar. Tab
-/// in an open menu closes it and leaves with `Event.Focus`.
-pub fn Bar.key(mut b: Bar, titles: Vec<Item>, pressed: Shortcut, now: u64) -> Reply {
+/// in an open menu closes it and leaves with `Event.Focus`. With `Options.rtl` of the menu Left and
+/// Right change places. `repeat` says that the key is held and repeats: then only moving goes on.
+pub fn Bar.key(mut b: Bar, titles: Vec<Item>, pressed: Shortcut, now: u64, repeat: bool = false) -> Reply {
     b.alt_armed = false
     follow_title(mut b, titles)
     let out: Vec<Event> = []
     if pressed.alt && !pressed.ctrl && !pressed.meta && !pressed.primary && !pressed.shift && pressed.key is .Char(c) {
         if lettered(titles, b.active, c, true) is .Some(i) {
+            if repeat { return Reply { used: true } }
             show_menu(mut b, titles, i, .First, .Focus, .TriggerPress, mut out)
             return Reply { used: true, events: out }
         }
@@ -78,24 +86,27 @@ pub fn Bar.key(mut b: Bar, titles: Vec<Item>, pressed: Shortcut, now: u64) -> Re
     let f10 = plain_key && !pressed.shift && pressed.key is .F(10)
     let .Some(at) = b.active else {
         if f10 && next_menu(titles, .None, false) is .Some(i) {
+            if repeat { return Reply { used: true } }
             show_menu(mut b, titles, i, .First, .Focus, .TriggerPress, mut out)
             return Reply { used: true, events: out }
         }
         return Reply {}
     }
     if f10 {
-        end(mut b, titles, .Cancel, mut out)
+        if !repeat { end(mut b, titles, .Cancel, mut out) }
         return Reply { used: true, events: out }
     }
     if !plain_key { return Reply { used: true } }
+    let key = mirrored(pressed.key, b.menu.options.rtl)
     if !b.menu.is_open() {
-        title_key(mut b, titles, at, pressed, mut out)
+        let moves = key is .Left | .Right | .Tab | .Home | .End
+        if moves || !repeat { title_key(mut b, titles, at, Shortcut { key, ..pressed }, mut out) }
         return Reply { used: true, events: out }
     }
-    let escapes = pressed.key is .Escape && b.menu.levels.len() == 1
-    let reply = b.menu.key(titles[at].items, pressed, now)
-    if !reply.used && !pressed.shift && pressed.key is .Left | .Right {
-        if next_menu(titles, .Some(at), pressed.key is .Left) is .Some(i) && i != at {
+    let escapes = key is .Escape && b.menu.levels.len() == 1
+    let reply = b.menu.key(titles[at].items, pressed, now, repeat)
+    if !reply.used && !pressed.shift && key is .Left | .Right {
+        if next_menu(titles, .Some(at), key is .Left) is .Some(i) && i != at {
             show_menu(mut b, titles, i, .First, .Focus, .Focus, mut out)
         }
         return Reply { used: true, events: out }
@@ -105,18 +116,25 @@ pub fn Bar.key(mut b: Bar, titles: Vec<Item>, pressed: Shortcut, now: u64) -> Re
     Reply { used: true, events: out }
 }
 
-/// The modifiers that are down changed: `alt`, and whether any other is. Alt pressed and released alone
-/// shows or hides a bar with `auto_hide`, and closes its open menu.
-pub fn Bar.modifiers(mut b: Bar, titles: Vec<Item>, alt: bool, others: bool) -> Vec<Event> {
+/// The modifiers that are down.
+@derive(Copy, Eq, Show) pub struct Held {
+    pub alt: bool = false
+    /// Any but Alt.
+    pub other: bool = false
+}
+
+/// The modifiers that are down changed. Alt pressed and released alone shows or hides a bar with
+/// `auto_hide`, and closes its open menu.
+pub fn Bar.modifiers(mut b: Bar, titles: Vec<Item>, now_down: Held) -> Vec<Event> {
     let out: Vec<Event> = []
     let was = b.alt_down
-    b.alt_down = alt
-    if alt {
+    b.alt_down = now_down.alt
+    if now_down.alt {
         // Letting go of another modifier does not arm it again: that Alt was a shortcut's.
-        b.alt_armed = if was { b.alt_armed && !others } else { !others }
+        b.alt_armed = (!was || b.alt_armed) && !now_down.other
         return out
     }
-    let alone = was && b.alt_armed && !others
+    let alone = was && b.alt_armed && !now_down.other
     b.alt_armed = false
     if !alone || !b.auto_hide { return out }
     if b.active is .Some(_) {
@@ -126,6 +144,12 @@ pub fn Bar.modifiers(mut b: Bar, titles: Vec<Item>, alt: bool, others: bool) -> 
         b.revealed = !b.revealed
     }
     out
+}
+
+/// The keyboard focus came to the title `i` by itself, as with Tab: it has the keys now.
+pub fn Bar.focus_title(mut b: Bar, titles: Vec<Item>, i: u64) {
+    follow_title(mut b, titles)
+    if !b.menu.is_open() && i < titles.len() && titles[i].is_enabled() { activate_title(mut b, titles, i) }
 }
 
 /// A press on a title: opens its menu, or closes it when it is open, or chooses a title without one.
@@ -353,12 +377,12 @@ priv fn next_menu(titles: Vec<Item>, from: Option<u64>, back: bool) -> Option<u6
 /// The next enabled title after `from` that starts with `c`, only one with a menu for `menus_only`.
 priv fn lettered(titles: Vec<Item>, from: Option<u64>, c: u32, menus_only: bool) -> Option<u64> {
     let n = titles.len()
-    let first = folded(std.text.from_scalar(c))
+    let first = std.text.from_scalar(folded(c))
     let start: u64 = if from is .Some(i) { i + 1 } else { 0 }
     for k in 0..n {
         let i = (start + k) % n
         if menus_only && !(titles[i].kind is .Submenu) { continue }
-        if titles[i].is_enabled() && folded(titles[i].label).starts_with(first) { return .Some(i) }
+        if titles[i].is_enabled() && starts_typed(titles[i].label, first) { return .Some(i) }
     }
     .None
 }

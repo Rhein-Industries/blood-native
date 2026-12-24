@@ -1,0 +1,348 @@
+// Ported from nsh crates/nsh-core/src/core/list.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What happens to a list when its items change. Sizes, cells and the row being read follow the
+/// items that stay.
+namespace lists
+
+/// An item and where it starts below the start of the viewport.
+@derive(Copy) priv struct Anchor { index: u64, from_top: f64 }
+
+/// Where old items went: past a splice, or by a table of the ones with state here.
+priv enum Moves {
+    Around(Splice)
+    To { from: Vec<u64>, to: Vec<Option<u64>> }
+}
+
+priv fn moved_item(m: Moves, i: u64) -> Option<u64> {
+    match m {
+        .Around(s) => if i < s.at { .Some(i) } else if i >= s.at + s.removed { .Some(i - s.removed + s.inserted) } else { .None },
+        .To { from, to } => {
+            let (lo, hi): (u64, u64) = (0, from.len())
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if from[mid] < i { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < from.len() && from[lo] == i { to[lo] } else { .None }
+        },
+    }
+}
+
+priv fn moved_maybe(m: Moves, i: Option<u64>) -> Option<u64> { if i is .Some(x) { moved_item(m, x) } else { .None } }
+
+/// Grows or shrinks the list at its end.
+pub fn List.set_count(mut l: List, count: u64) {
+    if count == l.count { return }
+    let old = l.count
+    let old_rows = l.rows()
+    l.count = count
+    l.items_changed = true
+    // A cell of an item past the end shows what comes there next only once it is drawn again.
+    for s in mut l.slots {
+        if s.asked is .Some(a) && a >= count {
+            s.asked = .None
+            s.drawn = .None
+            s.stale = true
+        }
+    }
+    for s in mut l.standing {
+        if s.placed is .Some(p) && p >= count { s.placed = .None }
+    }
+    if count < old {
+        l.ahead = .None
+        drop_sizes_from(mut l, count)
+    }
+    // The last row that stays may hold more or fewer items now.
+    let rows = if old_rows < l.rows() { old_rows } else { l.rows() }
+    if l.options.columns > 1 && rows > 0 && !l.sizes.is_empty() { update_row(mut l, rows - 1) }
+    l.dirty = true
+    l.more_at = .None
+}
+
+/// `removed` items at `at` were replaced by `inserted` new ones. A change above the first row that
+/// starts in the viewport of a list scrolled past its start leaves what is in view where it is.
+///
+/// A cell reads the item at its index, so one whose item was replaced by another is not bound again:
+/// a view that keeps what it drew draws its cells again when its data changes.
+pub fn List.splice(mut l: List, at: u64, removed: u64, inserted: u64) {
+    let start = std.num.min(at, l.count)
+    replace_items(mut l, Splice { at: start, removed: std.num.min(removed, l.count - start), inserted })
+}
+
+/// `List.splice`, within the list.
+priv fn replace_items(mut l: List, s: Splice) {
+    let Splice { at, removed, inserted } = s
+    if removed == 0 && inserted == 0 { return }
+    l.items_changed = true
+    l.pin = .None
+    let anchor: Option<Anchor> = .None
+    if reading_anchor(l) is .Some(a) && a.index >= at + removed {
+        anchor = .Some(Anchor { index: a.index - removed + inserted, from_top: a.from_top })
+    }
+    let natural = natural_offset(l)
+    let old = l.count
+    // Rows added at the end leave the ones the list looked ahead to where they were.
+    if removed > 0 || at != old { l.ahead = .None }
+    l.count = old - removed + inserted
+    if l.sizes.is_empty() {
+        ()
+    } else if removed == old {
+        forget_sizes(mut l)
+    } else if removed == 0 && at == old {
+        if l.options.columns > 1 { update_row(mut l, (old - 1) / l.options.columns) }
+    } else if inserted == 0 && at + removed == old {
+        drop_sizes_from(mut l, at)
+        if l.options.columns > 1 && l.count > 0 { update_row(mut l, l.rows() - 1) }
+    } else {
+        let tail = l.sizes.range_cloned(.Included(at), .Unbounded)
+        for (i, _) in tail { l.sizes.remove(i) }
+        for (i, size) in tail {
+            if i >= at + removed { l.sizes.insert(i - removed + inserted, size) }
+        }
+        rebuild_offsets(mut l)
+    }
+    follow_items(mut l, .Around(s))
+    l.dirty = true
+    after_items_changed(mut l, anchor, natural)
+}
+
+/// The items changed by key. Each item that stays keeps its size and its cell wherever it goes, and
+/// so do the items it passes. The first item in view that kept its order stays where it is: one that
+/// moved away leaves the rows around it in place.
+pub fn List.reorder(mut l: List, d: Diff) {
+    if d.old_len != l.count {
+        // Not a change of these items, so all of them are new.
+        l.splice(0, l.count, d.new_len)
+        return
+    }
+    if d.as_splice() is .Some(s) {
+        l.splice(s.at, s.removed, s.inserted)
+        return
+    }
+    let rows = l.live_items()
+    let to = d.new_indices_of(rows)
+    let moves: Moves = .To { from: move rows, to: move to }
+    let anchor = reorder_anchor(l, d, moves)
+    let natural = natural_offset(l)
+    l.items_changed = true
+    l.ahead = .None
+    l.pin = .None
+    let old = l.sizes.entries_cloned()
+    l.sizes.clear()
+    for (i, size) in old {
+        if moved_item(moves, i) is .Some(n) { l.sizes.insert(n, size) }
+    }
+    l.count = d.new_len
+    follow_items(mut l, moves)
+    l.kept.sort()
+    rebuild_offsets(mut l)
+    after_items_changed(mut l, anchor, natural)
+}
+
+/// Matches the items by key: `old` are the keys of the items now in the list and `new` the keys to
+/// come. Only the items with state here are looked up, so a long list costs two passes over its keys.
+/// Returns the change, or `None` when there is none.
+pub fn List.set_keys<K: Eq + Hash + Clone>(mut l: List, old: [K], new: [K]) -> Option<Diff> {
+    let .Some(d) = Diff.of_rows<K>(old, new, l.live_items()) else { return .None }
+    l.reorder(d)
+    .Some(d)
+}
+
+/// The items with state in the list: measured, kept, shown by a cell, or in view with the ones next
+/// to them. Sorted.
+pub fn List.live_items(l: List) -> Vec<u64> {
+    let out = l.sizes.keys_cloned()
+    out.append_copy(l.kept)
+    for s in l.slots {
+        for i in [s.index, s.asked, s.drawn] {
+            if i is .Some(x) { out.push(x) }
+        }
+    }
+    for s in l.standing {
+        if s.placed is .Some(x) { out.push(x) }
+    }
+    for i in reading_items(l) {
+        if i > 0 { out.push(i - 1) }
+        out.push(i)
+        if i + 1 < l.count { out.push(i + 1) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Takes the binds of `slots` back: the view never drew them, as their items changed first. The next
+/// window asks again.
+pub fn List.not_drawn(mut l: List, slots: [u64]) {
+    for slot in slots {
+        if slot < l.slots.len() { l.slots[slot].asked = l.slots[slot].drawn }
+    }
+    l.dirty = true
+}
+
+priv fn drop_sizes_from(mut l: List, count: u64) {
+    if l.sizes.is_empty() { return }
+    let gone = l.sizes.range_cloned(.Included(count), .Unbounded)
+    for (i, _) in gone { l.sizes.remove(i) }
+    deltas_truncate(mut l.deltas, l.rows())
+}
+
+/// The items in view a change may hold on to, best first: from the first row that starts in the
+/// viewport on, then the row its start cuts through.
+priv fn reading_items(l: List) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(cut) = visible_anchor(l) else { return out }
+    let .Some(first) = reading_anchor(l) else { return out }
+    let bottom = natural_offset(l) + l.viewport
+    for i in first.index..l.count {
+        if l.item_at(i) >= bottom { break }
+        out.push(i)
+    }
+    for i in cut.index..first.index { out.push(i) }
+    out
+}
+
+/// The first item in view that kept its order, at its new index.
+priv fn reorder_anchor(l: List, d: Diff, moves: Moves) -> Option<Anchor> {
+    let top = natural_offset(l)
+    for i in reading_items(l) {
+        let around: Vec<Option<u64>> = [if i > 0 { moved_item(moves, i - 1) } else { Option<u64>.None }, moved_item(moves, i), moved_item(moves, i + 1)]
+        if stayed_beside(d, around, i) is .Some(to) { return .Some(Anchor { index: to, from_top: l.item_at(i) - top }) }
+    }
+    .None
+}
+
+/// Moves the cells, the kept items and what the view was told along with the items.
+priv fn follow_items(mut l: List, m: Moves) {
+    let kept: Vec<u64> = []
+    for i in l.kept {
+        if moved_item(m, i) is .Some(n) { kept.push(n) }
+    }
+    l.kept = move kept
+    l.by_index.clear()
+    // Indices the view was not told yet are told where the items are now.
+    let untold = std.mem.take(mut l.moved)
+    let orphans: Vec<Orphan> = []
+    for s in mut l.standing { s.placed = moved_maybe(m, s.placed) }
+    for slot in 0..l.slots.len() {
+        let s = l.slots[slot]
+        let had = s.index
+        s.index = moved_maybe(m, had)
+        if s.index is .Some(new) {
+            s.drawn = moved_maybe(m, s.drawn)
+            if s.asked is .Some(a) {
+                s.asked = moved_item(m, a)
+                if s.asked is .Some(n) {
+                    if n != a { l.moved.push(Bind { slot, index: n }) }
+                } else {
+                    orphans.push(Orphan { slot, index: a, drawn: false })
+                    s.drawn = .None
+                }
+            }
+            l.by_index.insert(new, slot)
+            l.slots[slot] = s
+            continue
+        }
+        if had is .Some(_) {
+            l.free.push(slot)
+        } else if s.asked is .Some(a) && s.drawn == .Some(a) && moved_item(m, a) is .Some(n) {
+            // A free cell that still shows an item which stays goes with it, so the item gets it back.
+            s.asked = .Some(n)
+            s.drawn = .Some(n)
+            if n != a { l.moved.push(Bind { slot, index: n }) }
+            l.slots[slot] = s
+            continue
+        }
+        if s.asked is .Some(a) {
+            if moved_item(m, a) is .None { orphans.push(Orphan { slot, index: a, drawn: s.drawn == .Some(a) }) }
+        }
+        s.asked = .None
+        s.drawn = .None
+        l.slots[slot] = s
+    }
+    adopt_orphans(mut l, orphans)
+    for b in untold {
+        let told = false
+        for x in l.moved {
+            if x.slot == b.slot { told = true }
+        }
+        if !told && l.slots[b.slot].asked is .Some(n) { l.moved.push(Bind { slot: b.slot, index: n }) }
+    }
+    l.free.sort()
+    l.free.dedup()
+}
+
+/// A cell whose item went, the index its content still reads, and whether it showed the item there.
+@derive(Copy) priv struct Orphan { slot: u64, index: u64, drawn: bool }
+
+/// A cell whose item went reads the item now at its index. When no other cell shows that one, it is
+/// its cell. Otherwise it shows nothing, and is the first that a new item takes.
+priv fn adopt_orphans(mut l: List, orphans: [Orphan]) {
+    if orphans.len() == 0 { return }
+    let shown: Set<u64> = Set.new()
+    for s in l.slots {
+        if s.asked is .Some(a) { shown.insert(a) }
+    }
+    for o in orphans {
+        if o.index < l.count && !shown.contains(o.index) {
+            l.slots[o.slot].asked = .Some(o.index)
+            l.slots[o.slot].drawn = if o.drawn { Option.Some(o.index) } else { .None }
+            l.slots[o.slot].stale = false
+        } else {
+            l.slots[o.slot].stale = true
+        }
+    }
+}
+
+/// Puts the anchor back where it was, with the viewport at `natural` before the change.
+priv fn after_items_changed(mut l: List, anchor: Option<Anchor>, natural: f64) {
+    l.more_at = .None
+    l.kept_item = .None
+    let .Some(a) = anchor else { return }
+    if inverted(l) {
+        // The list keeps its distance from the end by itself. The rows in view need it moved by as
+        // much as they moved.
+        let by = (l.item_at(a.index) - a.from_top).max(-l.inset.end) - natural
+        l.offset -= by
+        l.splice_anchor -= by
+    } else {
+        l.kept_item = .Some(a.index)
+        keep_in_place(mut l, a)
+    }
+}
+
+/// Scrolls so that the anchor is as far below the start of the viewport as it was.
+priv fn keep_in_place(mut l: List, a: Anchor) {
+    let by = l.item_at(a.index) - a.from_top - natural_offset(l)
+    l.offset += by
+    l.splice_anchor += by
+}
+
+/// The first item in view, for a change that should keep it in place: only while the list is scrolled
+/// past its start. At the start, rows that arrive above the first one show and push it down, unless
+/// the list loads there. An inverted list at its start keeps its distance from the end instead.
+priv fn visible_anchor(l: List) -> Option<Anchor> {
+    let past = l.offset > 0.0 || (!l.options.in_page && l.options.more_at_start is .Some(_))
+    if l.count == 0 || l.viewport <= 0.0 || !past || !keeps_rows_at(l, natural_offset(l)) { return .None }
+    let top = natural_offset(l)
+    let index = first_of_row(l, row_at(l, top - l.blocks().body))
+    .Some(Anchor { index, from_top: l.item_at(index) - top })
+}
+
+/// The first item in view that a change keeps in place: the first row that starts in the viewport,
+/// not one that its start cuts through and that shows only its end. A row taller than the viewport,
+/// with no row starting in view, is the anchor itself.
+priv fn reading_anchor(l: List) -> Option<Anchor> {
+    let .Some(cut) = visible_anchor(l) else { return .None }
+    if cut.from_top >= -SLACK { return .Some(cut) }
+    let next = (row_of(l, cut.index) + 1) * l.options.columns
+    if next < l.count {
+        let from_top = l.item_at(next) - natural_offset(l)
+        if from_top < l.viewport { return .Some(Anchor { index: next, from_top }) }
+    }
+    .Some(cut)
+}
+
+/// Whether what changes before the viewport, at `natural`, leaves the rows in view in place.
+priv fn keeps_rows_at(l: List, natural: f64) -> bool {
+    if l.page_anchors { return false }
+    !inverted(l) || (l.options.more_at_start is .Some(_) && l.anchored_end is .Some(_) && natural + l.inset.end > SLACK)
+}

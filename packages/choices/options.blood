@@ -32,16 +32,15 @@ pub struct OptionList {
     priv ranked: bool = false
     priv highlight: Option<u64> = .None
     priv value: Option<str> = .None
-    /// Whether no option could be highlighted when the rows last changed.
+    /// Whether no option could be highlighted before the rows last changed.
     priv had_none: bool = false
     priv pointer: Option<layout.Point> = .None
     /// The option the pointer highlighted, until a key moves the highlight.
     priv pointed: Option<u64> = .None
     priv typing: Typeahead = Typeahead {}
     priv in_view: Option<RowSpan> = .None
-    /// A row to bring into view once the list says what is.
-    priv waiting: Option<u64> = .None
-    priv scroll: Option<Scroll> = .None
+    /// An option to bring into view, once the list says what is.
+    priv revealing: Option<u64> = .None
 }
 
 pub fn OptionList.new(move items: Vec<Item>) -> OptionList {
@@ -50,6 +49,7 @@ pub fn OptionList.new(move items: Vec<Item>) -> OptionList {
     list.items = items
     list.index = index
     list.search("", false)
+    list.had_none = false
     list
 }
 
@@ -57,25 +57,28 @@ pub fn OptionList.new(move items: Vec<Item>) -> OptionList {
 /// sections if `separators`. Returns whether anything changed; the highlight is the caller's to
 /// put right then, with `keep_highlight` or a rule of its own.
 pub fn OptionList.update(mut list: OptionList, move items: Vec<Item>, query: str, separators: bool) -> bool {
+    if items == list.items { return list.show(query, separators) }
+    let revealing: Option<u64> = .None
+    if list.revealing is .Some(at) { revealing = position_of(items, list.items[at].value) }
+    list.revealing = revealing
+    list.items = items
+    list.index = Index.new(list.items)
+    // Nothing is known of what these match.
+    list.query = ""
+    list.search(fold(query), separators)
+    true
+}
+
+/// `update` with the options there are.
+pub fn OptionList.show(mut list: OptionList, query: str, separators: bool) -> bool {
     let folded = fold(query)
-    let same = items == list.items
-    if same && folded == list.query && separators == list.separators { return false }
-    if !same {
-        list.items = items
-        list.index = Index.new(list.items)
-        list.query = ""
-    }
+    if folded == list.query && separators == list.separators { return false }
     list.search(folded, separators)
     true
 }
 
 /// `update` for another query alone.
-pub fn OptionList.requery(mut list: OptionList, query: str) -> bool {
-    let folded = fold(query)
-    if folded == list.query { return false }
-    list.search(folded, list.separators)
-    true
-}
+pub fn OptionList.requery(mut list: OptionList, query: str) -> bool { list.show(query, list.separators) }
 
 /// Shows the best matches of a query first, or all in their own order. Returns whether that is
 /// new.
@@ -96,6 +99,7 @@ priv fn OptionList.search(mut list: OptionList, query: str, separators: bool) {
     }
     list.query = query.clone()
     list.separators = separators
+    list.had_none = list.shown.enabled.is_empty()
     let order = if list.ranked { list.index.ranked(query, list.matches) } else { list.matches.clone() }
     list.shown = Shown.new(list.items, list.index, order, separators)
 }
@@ -104,8 +108,7 @@ priv fn OptionList.search(mut list: OptionList, query: str, separators: bool) {
 /// enabled, else goes to the first enabled option. A list without a highlight stays without,
 /// unless it had nothing to highlight before.
 pub fn OptionList.keep_highlight(mut list: OptionList) {
-    let had_none = list.had_none
-    list.had_none = list.shown.enabled.is_empty()
+    let had_none = std.mem.replace(mut list.had_none, false)
     let next: Option<u64> = .None
     if list.value.clone() is .Some(value) {
         next = if list.highlight is .Some(at) && list.shown.is_enabled(at) && list.items[at].value == value {
@@ -163,7 +166,8 @@ pub fn OptionList.move_key(mut list: OptionList, press: Press, editing: bool) ->
 /// How many options Page Up and Page Down move by: the rows in view.
 pub fn OptionList.page(list: OptionList) -> u64 {
     let .Some(span) = list.in_view else { return PAGE }
-    if span.last < span.first { 1 } else { span.last - span.first + 1 }
+    if span.last < span.first { return 1 }
+    std.num.min(span.last - span.first, list.items.len()) + 1
 }
 
 /// The enabled option that typing `text` at `at` milliseconds leads to from option `from`, going
@@ -195,7 +199,7 @@ pub fn OptionList.stop_typing(mut list: OptionList) { list.typing.clear() }
 /// option stays the key's. Over a disabled option the pointer's highlight goes.
 pub fn OptionList.hover(mut list: OptionList, item: u64, at: layout.Point) {
     if !list.pointer_moved(at) { return }
-    if item >= list.items.len() || list.items[item].disabled {
+    if !list.shown.is_enabled(item) {
         list.drop_pointed()
     } else if list.highlight != Option.Some(item) {
         list.pointed = .Some(item)
@@ -206,7 +210,7 @@ pub fn OptionList.hover(mut list: OptionList, item: u64, at: layout.Point) {
 /// `hover` for a list that is never without a highlight: it stays when the pointer goes, and a
 /// disabled option does not take it.
 pub fn OptionList.hover_keeping(mut list: OptionList, item: u64, at: layout.Point) {
-    if !list.pointer_moved(at) || item >= list.items.len() || list.items[item].disabled { return }
+    if !list.pointer_moved(at) || !list.shown.is_enabled(item) { return }
     if list.highlight != Option.Some(item) { list.set_highlight(.Some(item), .Pointer) }
 }
 
@@ -229,48 +233,29 @@ priv fn OptionList.drop_pointed(mut list: OptionList) {
 }
 
 /// The list told which rows are wholly in view (`.None`: no row is).
-pub fn OptionList.set_in_view(mut list: OptionList, rows: Option<RowSpan>) {
-    list.in_view = rows
-    if rows is .Some(span) && list.waiting is .Some(row) {
-        list.waiting = .None
-        list.scroll_to(row, span)
-    }
-}
+pub fn OptionList.set_in_view(mut list: OptionList, rows: Option<RowSpan>) { list.in_view = rows }
 
-/// Where the list has to scroll to show the highlighted option, once: ask after each key and
-/// after `set_in_view`.
+/// Where the list has to scroll to show the option a key highlighted, once: ask after each key and
+/// after `set_in_view`. Until the list has said what is in view, the answer waits.
 pub fn OptionList.take_scroll(mut list: OptionList) -> Option<Scroll> {
-    let scroll = list.scroll
-    list.scroll = .None
-    scroll
+    let .Some(span) = list.in_view else { return .None }
+    let .Some(item) = std.mem.take(mut list.revealing) else { return .None }
+    let .Some(row) = list.shown.row_of(item) else { return .None }
+    if row >= span.first && row <= span.last { return .None }
+    if row > span.last { return .Some(.ToBottom(row)) }
+    // The first option of a section shows with its header.
+    if row > 0 && list.shown.rows[row - 1] is .Header(_) { .Some(.ToTop(row - 1)) } else { .Some(.ToTop(row)) }
 }
 
 /// Brings option `item` into view, by the nearer edge, unless it is.
-pub fn OptionList.reveal(mut list: OptionList, item: u64) {
-    let .Some(row) = list.shown.row_of(item) else { return }
-    if list.in_view is .Some(span) { list.scroll_to(row, span) } else { list.waiting = .Some(row) }
-}
-
-priv fn OptionList.scroll_to(mut list: OptionList, row: u64, span: RowSpan) {
-    list.scroll = if row >= span.first && row <= span.last {
-        .None
-    } else if row > span.last {
-        .Some(.ToBottom(row))
-    } else if row > 0 && list.shown.rows[row - 1] is .Header(_) {
-        // The first option of a section shows with its header.
-        .Some(.ToTop(row - 1))
-    } else {
-        .Some(.ToTop(row))
-    }
-}
+pub fn OptionList.reveal(mut list: OptionList, item: u64) { if item < list.items.len() { list.revealing = .Some(item) } }
 
 /// Forgets the pointer, what was typed and what was in view, as a list that opens does.
 pub fn OptionList.restart(mut list: OptionList) {
     list.pointer = .None
     list.pointed = .None
     list.in_view = .None
-    list.waiting = .None
-    list.scroll = .None
+    list.revealing = .None
     list.typing.clear()
 }
 
@@ -280,8 +265,10 @@ pub fn OptionList.drop_pointer(mut list: OptionList) { list.pointed = .None }
 /// The first option that is shown, enabled and has one of `values`, in the options' order.
 pub fn OptionList.first_of(list: OptionList, values: Vec<str>) -> Option<u64> {
     if values.is_empty() { return .None }
+    let wanted: Set<str> = Set.new()
+    for value in values { wanted.insert(value.clone()) }
     for place in list.shown.enabled {
-        if values.contains(list.items[place.item].value) { return .Some(place.item) }
+        if wanted.contains(list.items[place.item].value) { return .Some(place.item) }
     }
     .None
 }

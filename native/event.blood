@@ -34,6 +34,11 @@ pub const SUPER: u32 = 8
     pub key: str
     /// What it would type, empty for commands.
     pub text: str = ""
+    /// The key's place, whatever the layout has there: `KeyA`, `Digit1`. Empty if the host does not say.
+    pub code: str = ""
+    /// What it types without modifiers, for shortcuts such as `ctrl+/` where that takes Shift. Empty if
+    /// the host does not say.
+    pub base: str = ""
     pub mods: u32 = 0
     pub down: bool = true
     pub repeat: bool = false
@@ -47,11 +52,20 @@ pub const SUPER: u32 = 8
     pub precise: bool = false
 }
 
-pub enum Drop { Files(Vec<str>), Text(str) }
+/// What was let go over a node.
+pub enum Drop {
+    Files(Vec<str>)
+    Text(str)
+    /// Something that was dragged inside the window: what kind of thing and which one, as whoever passes
+    /// this on (`View.pass`) names them.
+    Item { kind: str, value: str }
+}
 
 /// What happened to a node.
 pub enum Input {
     Press { mods: u32 = 0, clicks: u32 = 1 }
+    /// A press on a span with this link.
+    Link(str)
     /// The menu gesture: a secondary click, a long press or the menu key.
     Context(layout.Point)
     Hover(bool)
@@ -75,11 +89,26 @@ pub enum Input {
     Scroll(layout.Point)
     /// Something is dragged over it, or no longer.
     DragOver(bool)
-    Drop(Drop)
+    /// Something was let go at a point inside it.
+    Drop { what: Drop, at: layout.Point = layout.Point {} }
+    /// What was typed into a node with `WANTS_TEXT`: a letter, or all that an input method had composed.
+    Typed(str)
+    /// What an input method is composing there, with the part it works on in bytes of it (`from` and `to`
+    /// alike for a caret). An empty text ends it.
+    Compose { text: str, from: u64, to: u64 }
+    /// The clipboard's text, after `Command.Paste` or the platform's own way to paste. Empty when it has none.
+    Paste(str)
+    /// The picture of an image node can be shown now, or it cannot be read (`false`).
+    Loaded(bool)
+    /// Something from outside the window, for whoever asks for it: see `View.post`.
+    Post(Post)
     /// Escape or the system's back while the overlay is open, or a press outside it, then with the
     /// node that was pressed (`0` for none).
     Dismiss { outside: bool = false, on: u64 = 0 }
 }
+
+/// Whether an event only tells how things are now. The others are something the user or somebody else does.
+priv fn is_told(i: Input) -> bool { i is .Hover(_) | .Active(_) | .Focus { .. } | .Scroll(_) | .DragOver(_) | .Dismiss { .. } | .Loaded(_) }
 
 pub struct Event { pub id: u64, pub input: Input }
 
@@ -87,6 +116,21 @@ pub struct Event { pub id: u64, pub input: Input }
 
 /// What the system keeps of the window's edges: a notch, a home indicator, a keyboard on screen.
 @derive(Copy, Eq) pub struct Insets { pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0, pub left: f64 = 0.0, pub keyboard: f64 = 0.0 }
+
+/// Who draws the window's frame, and how the window lies on the screen. A host that says nothing of it
+/// has the system's title bar above the content.
+@derive(Copy, Eq) pub struct Frame {
+    pub maximized: bool = false
+    pub fullscreen: bool = false
+    /// The system draws no title bar. The content moves the window with `WINDOW_DRAG`, and sizes and
+    /// closes it with commands, unless `bar` tells of buttons of the system.
+    pub bare: bool = false
+    /// Where the system's own buttons lie over the content: the height of their bar, `0` for none, and
+    /// how far they reach in from the left and the right edge of the window.
+    pub bar: f64 = 0.0
+    pub left: f64 = 0.0
+    pub right: f64 = 0.0
+}
 
 /// The surroundings an app may adapt to.
 @derive(Copy, Eq) pub struct Env {
@@ -107,6 +151,13 @@ pub struct Event { pub id: u64, pub input: Input }
     /// Fingers are the main way to point: nothing hovers, and lists open as sheets.
     pub touch: bool = false
     pub insets: Insets = Insets {}
+    pub frame: Frame = Frame {}
+    /// The host leaves Tab and scrolling with keys to the core, which then goes through the nodes in
+    /// the order they were declared. Otherwise both are the platform's, except for Tab while a
+    /// modal overlay is open.
+    pub core_keys: bool = false
+    /// Goes up when the system's fonts changed and every text has to be measured anew.
+    pub fonts: u32 = 0
     /// Milliseconds since the app started, the same during a whole update.
     pub now: f64 = 0.0
 }
@@ -121,13 +172,20 @@ pub enum Command {
     Select { id: u64, from: u64, to: u64 }
     Title(str)
     Copy(str)
+    /// Asks for the clipboard's text, which comes to the node as `Input.Paste`.
+    Paste(u64)
+    /// Where in a node with `WANTS_TEXT` the caret stands, for the windows of input methods.
+    TypeAt { id: u64, at: layout.Rect }
     OpenUrl(str)
     /// `width` and `height` in points.
     Resize { width: f64, height: f64 }
     Minimize
+    /// Makes the window as large as the screen, or as large as it was before.
     Maximize
     Fullscreen(bool)
     Quit
+    /// For what is outside the window: see `Outside`.
+    Post(Post)
 }
 
 /// A message to send later.
@@ -138,22 +196,59 @@ pub struct Cx<Msg> {
     pub env: Env
     pub commands: Vec<Command>
     pub later: Vec<Later<Msg>>
+    /// Actions to run: see `run`.
+    priv actions: Vec<keymap.Action> = []
 }
 
+/// What `on` gets for one update.
 pub fn Cx.new<Msg>(env: Env) -> Cx<Msg> { Cx<Msg> { env, commands: [], later: [] } }
 
 /// Focuses the node at a path of keys, such as `["form", "name"]`.
 pub fn Cx.focus<Msg>(mut cx: Cx<Msg>, path: [str]) { cx.commands.push(.Focus(id(path))) }
+
+/// Scrolls whatever the node is in until it shows.
 pub fn Cx.reveal<Msg>(mut cx: Cx<Msg>, path: [str]) { cx.commands.push(.Reveal(id(path))) }
+
+/// Scrolls the node to `y`, in points from its top.
 pub fn Cx.scroll_to<Msg>(mut cx: Cx<Msg>, path: [str], y: f64, smooth: bool = true) {
     cx.commands.push(.ScrollTo { id: id(path), to: layout.Point { y }, smooth })
 }
+
+/// Changes the title of the window.
 pub fn Cx.title<Msg>(mut cx: Cx<Msg>, text: str) { cx.commands.push(.Title(text.clone())) }
+
+/// Puts a text into the clipboard.
 pub fn Cx.copy_text<Msg>(mut cx: Cx<Msg>, text: str) { cx.commands.push(.Copy(text.clone())) }
+
+/// Asks for the clipboard's text, which comes to the node as `Input.Paste`.
+pub fn Cx.paste<Msg>(mut cx: Cx<Msg>, path: [str]) { cx.commands.push(.Paste(id(path))) }
+
 /// Opens a web page or file with the program the user chose for it.
 pub fn Cx.open_url<Msg>(mut cx: Cx<Msg>, url: str) { cx.commands.push(.OpenUrl(url.clone())) }
+
+/// Takes the keyboard focus away from wherever it is.
+pub fn Cx.blur<Msg>(mut cx: Cx<Msg>) { cx.commands.push(.Blur) }
+
+/// Selects the text of a field from byte `from` up to byte `to`, or puts the cursor there if both
+/// are the same.
+pub fn Cx.select<Msg>(mut cx: Cx<Msg>, path: [str], from: u64, to: u64) { cx.commands.push(.Select { id: id(path), from, to }) }
+
+/// Asks for a window of another size, in points.
+pub fn Cx.resize<Msg>(mut cx: Cx<Msg>, width: f64, height: f64) { cx.commands.push(.Resize { width, height }) }
+
+/// Puts the window away into the dock or the task bar.
+pub fn Cx.minimize<Msg>(mut cx: Cx<Msg>) { cx.commands.push(.Minimize) }
+
+/// Makes the window as large as the screen, or as large as it was before.
+pub fn Cx.maximize<Msg>(mut cx: Cx<Msg>) { cx.commands.push(.Maximize) }
+
+/// Lets the window fill the screen, or gives it back its size.
+pub fn Cx.fullscreen<Msg>(mut cx: Cx<Msg>, on: bool) { cx.commands.push(.Fullscreen(on)) }
+
+/// Ends the app after this update.
 pub fn Cx.quit<Msg>(mut cx: Cx<Msg>) { cx.commands.push(.Quit) }
-/// Sends `msg` after `ms` milliseconds.
+
+/// Sends `msg` after `ms` milliseconds, or as soon as this update is done if that is not above `0`.
 pub fn Cx.after<Msg>(mut cx: Cx<Msg>, ms: f64, move msg: Msg) {
-    cx.later.push(Later<Msg> { at: cx.env.now + ms, msg: move msg })
+    cx.later.push(Later<Msg> { at: cx.env.now + (if ms > 0.0 { ms } else { 0.0 }), msg: move msg })
 }

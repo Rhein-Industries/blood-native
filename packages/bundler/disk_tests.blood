@@ -1,0 +1,121 @@
+// Ported from nsh crates/nsh-cli/src/app_assets.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace bundler
+
+/// Puts a file on disk with the folders above it.
+priv fn save(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir_name(path))?
+    write_file(path, bytes, mode)?
+}
+
+test "assets are listed for every system and for one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assets")?
+        defer { dir.close_quiet() }
+        let at = dir.path()
+        save("$at/worker/bin/worker", b"x", 493)?
+        save("$at/worker/locales/en.pak", b"x", 420)?
+        save("$at/worker/.DS_Store", b"x", 420)?
+        save("$at/notice.txt", b"x", 420)?
+        let app = App { name: "A", id: "com.a", assets: ["./worker", "notice.txt", "worker/bin"] }
+        let want: Vec<str> = [
+            "notice.txt", "worker", "worker/bin", "worker/bin/worker", "worker/locales", "worker/locales/en.pak",
+        ]
+        for os in [Os.Windows, Os.Macos, Os.Linux] {
+            let t = load_assets(app, os, at)?
+            assert t.paths() == want
+            assert t.entries[3].runs
+            assert !t.entries[0].runs
+        }
+        let app = App { name: "A", id: "com.a", assets: ["notice.txt"] }
+        app.windows.assets = ["worker/bin", "notice.txt"]
+        let own: Vec<str> = ["notice.txt", "worker", "worker/bin", "worker/bin/worker"]
+        assert load_assets(app, .Windows, at)?.paths() == own
+        assert load_assets(app, .Linux, at)?.paths().len() == 1
+    }
+}
+
+test "paths outside the app and missing ones are refused" {
+    provide { std.sys.MemFs } {
+        let bad: Vec<str> = ["../x", "/etc", ".", "", "a/../../b"]
+        for path in bad {
+            let app = App { name: "A", id: "com.a", assets: [path.clone()] }
+            expect_problem(try load_assets(app, .Linux, "/app"), "assets[0]: \"$path\" is not a path inside the app")
+        }
+        let app = App { name: "A", id: "com.a" }
+        app.linux.assets = ["gone"]
+        expect_problem(try load_assets(app, .Linux, "/app"), "linux.assets[0]: cannot ship \"gone\": /app/gone is missing")
+    }
+}
+
+test "copies keep permissions and the links between shipped files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("links")?
+        defer { dir.close_quiet() }
+        let at = dir.path()
+        save("$at/lib/Kit.framework/Versions/A/Kit", b"x", 365)?
+        std.sys.Fs.symlink("A", "$at/lib/Kit.framework/Versions/Current")?
+        std.sys.Fs.symlink("Versions/Current/Kit", "$at/lib/Kit.framework/Kit")?
+        save("$at/elsewhere.txt", b"y", 420)?
+        std.sys.Fs.symlink("../elsewhere.txt", "$at/lib/note.txt")?
+        let app = App { name: "A", id: "com.a", assets: ["lib"] }
+
+        let t = load_assets(app, .Macos, at)?
+        t.write("$at/out")?
+        let kit = "$at/out/lib/Kit.framework"
+        assert std.sys.Fs.read_link("$kit/Versions/Current")? == "A"
+        assert std.sys.Fs.read_link("$kit/Kit")? == "Versions/Current/Kit"
+        assert std.sys.Fs.read("$kit/Kit")? == b"x"
+        assert std.sys.Fs.stat("$kit/Versions/A/Kit")?.mode & 511 == 493
+        // Its target does not ship, so the package has the file itself.
+        assert std.sys.Fs.stat("$at/out/lib/note.txt")?.kind == .File
+        assert std.sys.Fs.read("$at/out/lib/note.txt")? == b"y"
+
+        // A Windows package holds no links: it gets what they name.
+        let w = load_assets(app, .Windows, at)?
+        let files: Vec<str> = w.entries.filter({ e => !e.is_folder() }).map { e => e.path.clone() }
+        let want: Vec<str> = [
+            "lib/Kit.framework/Kit", "lib/Kit.framework/Versions/A/Kit", "lib/Kit.framework/Versions/Current/Kit",
+            "lib/note.txt",
+        ]
+        assert files == want
+        assert !w.entries.any({ e => e.content is .Link { .. } })
+
+        std.sys.Fs.symlink("..", "$at/lib/up")?
+        expect_problem(try load_assets(app, .Windows, at), "links to a folder it is in")
+    }
+}
+
+test "a link to a folder that does not ship is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("away")?
+        defer { dir.close_quiet() }
+        let at = dir.path()
+        save("$at/other/x", b"x", 420)?
+        save("$at/lib/y", b"y", 420)?
+        std.sys.Fs.symlink("../other", "$at/lib/other")?
+        let app = App { name: "A", id: "com.a", assets: ["lib"] }
+        expect_problem(try load_assets(app, .Linux, at), "links to a folder the app does not ship")
+        app.assets = ["lib", "other"]
+        let t = load_assets(app, .Linux, at)?
+        let .Some(link) = t.find("lib/other") else { fail Problem { message: "no link" } }
+        assert link.content == Content.Link { target: "../other" }
+    }
+}
+
+test "a written tree replaces the last one and nothing else" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("write")?
+        defer { dir.close_quiet() }
+        let at = dir.path()
+        let t = Tree.new()
+        t.program("A.app/old", b"1")?
+        t.write(at)?
+        save("$at/keep.txt", b"2", 420)?
+        let t = Tree.new()
+        t.program("A.app/new", b"3")?
+        t.write(at)?
+        assert !std.sys.Fs.exists("$at/A.app/old")?
+        assert std.sys.Fs.stat("$at/A.app/new")?.mode & 511 == 493
+        assert std.sys.Fs.exists("$at/keep.txt")?
+    }
+}

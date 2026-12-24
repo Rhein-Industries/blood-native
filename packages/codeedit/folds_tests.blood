@@ -1,0 +1,251 @@
+// Ported from nsh crates/nsh-base/src/editor/fold.rs, fold_set.rs and state.rs beside them
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace codeedit
+
+/// By its indentation, lines 0 to 4 fold under 0 and 1 to 2 under 1.
+priv const FOLD_TEXT: str = "fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n"
+
+/// "0..4 1..2".
+priv fn fold_list(folds: [FoldRange]) -> str { std.text.join(["${one.start}..${one.end}" for one in folds], " ") }
+
+priv fn folds_of(text: str) -> str { fold_list(fold_ranges(editing.Rope.new(text), 4)) }
+
+priv fn fold_vec(pairs: [(u64, u64)]) -> Vec<FoldRange> { [fold(start, end) for (start, end) in pairs] }
+
+test "texts without anything to fold" {
+    assert folds_of("") == ""
+    assert folds_of("one line") == ""
+    assert folds_of("a\nb\nc\n") == ""
+    assert folds_of("fn a() {\n}\n") == ""
+    assert folds_of("   \n\t\n") == ""
+}
+
+test "a block folds without the line that ends it" {
+    assert folds_of("fn main() {\n    let a = 1;\n    if a {\n        b();\n    }\n}\n") == "0..4 2..3"
+    // Blank lines inside go along, those after it do not.
+    assert folds_of("def f():\n    a\n\n    b\n\n\nx = 1") == "0..3"
+    assert folds_of("class A:\n  def f(self):\n    pass") == "0..2 1..2"
+    assert folds_of("a:\n  b\n  \n") == "0..1"
+    // A line further out ends all that is deeper.
+    assert folds_of("a\n  b\n    c\n      d\ne\n  f") == "0..3 1..3 2..3 4..5"
+}
+
+test "tabs and wide blanks indent, too" {
+    // A tab is 4 columns: deeper than 2 spaces, as deep as 4.
+    assert folds_of("a\n  b\n\tc\n") == "0..2 1..2"
+    assert folds_of("a\n    b\n\tc\nd") == "0..2"
+    assert folds_of("a\n\tb\n  \tc") == "0..2"
+    assert fold_ranges(editing.Rope.new("a\n\tb"), 0).len() == 1
+    assert folds_of("项目:\r\n  名字 👋🏽\r\n  值\r\n结束") == "0..2"
+    assert folds_of("a\n\u{3000}b") == "0..1"
+}
+
+test "the fold of a line" {
+    let text = editing.Rope.new(FOLD_TEXT)
+    let all = fold_ranges(text, 4)
+    assert fold_for(all, 0) == Option.Some(fold(0, 4))
+    assert fold_for(all, 1) == Option.Some(fold(1, 2))
+    assert fold_for(all, 2) == Option.Some(fold(1, 2))
+    assert fold_for(all, 4) == Option.Some(fold(0, 4))
+    assert fold_for(all, 5) is .None
+    assert fold_for(all, 6) is .None
+}
+
+/// Asking about one line gives what reading the whole text gives.
+priv fn check_local_folds(text: editing.Rope, tab_size: u64) {
+    let all = fold_ranges(text, tab_size)
+    for line in 0..text.line_count() {
+        let starts: Option<FoldRange> = .None
+        for one in all {
+            if one.start == line {
+                starts = .Some(one)
+            }
+        }
+        assert can_fold(text, line, tab_size) == (starts is .Some(_))
+        assert fold_from(text, line, tab_size) == starts
+        assert fold_around(text, line, tab_size) == fold_for(all, line)
+    }
+    assert !can_fold(text, text.line_count(), tab_size)
+    for outer in all {
+        let inside = [one for one in all if outer.start <= one.start && one.end <= outer.end]
+        assert folds_between(text, outer.start, outer.end, tab_size) == inside
+    }
+}
+
+test "folds of one line are those of the whole text" {
+    let blanks: Vec<str> = ["", " ", "  ", "    ", "      ", "\t", "  \t", "\t  ", "\u{3000}", " \u{3000} "]
+    let bodies: Vec<str> = ["", "   ", "\t", "a", "fn f() {", "}", "中文", "a\u{2028}b"]
+    let tabs: Vec<u64> = [0, 1, 2, 4, 8]
+    let rng = std.rand.seeded(11)
+    for i in 0..200 {
+        let text = ""
+        for line in 0..rng.range_u64(0, 30) {
+            if line > 0 {
+                text.push("\n")
+            }
+            text.push(blanks[rng.range_u64(0, blanks.len())])
+            text.push(bodies[rng.range_u64(0, bodies.len())])
+        }
+        check_local_folds(editing.Rope.new(text), tabs[i % 5])
+    }
+    // Over several chunks of the text.
+    let big = ""
+    for i in 0..300 {
+        big.push(std.text.repeat(" ", i % 5 * 2))
+        if i % 7 != 0 {
+            big.push("let item_$i = \"${std.text.repeat("x", 40)}\";")
+        }
+        big.push("\n")
+    }
+    check_local_folds(editing.Rope.new(big), 4)
+}
+
+test "ranges of a host are put in order" {
+    // Out of order, hiding nothing, backwards, past the end, two from one
+    // line, and one over an earlier one's end.
+    let given = fold_vec([(5, 7), (0, 3), (2, 2), (4, 3), (8, 40), (0, 1), (2, 5)])
+    assert fold_list(tidy_folds(given, 10)) == "0..3 5..7 8..9"
+    assert fold_list(tidy_folds(fold_vec([(1, 2), (0, 9), (4, 6), (5, 6)]), 10)) == "0..9 1..2 4..6 5..6"
+    assert tidy_folds(fold_vec([(0, 3)]), 0).is_empty()
+    assert tidy_folds(fold_vec([(0, 3)]), 1).is_empty()
+}
+
+test "levels, and the folds in no other" {
+    let set = fold_vec([(0, 9), (1, 2), (4, 8), (5, 6), (10, 12)])
+    assert fold_levels(set) == [1, 2, 2, 3, 1]
+    assert fold_list(outer_folds(set)) == "0..9 10..12"
+    assert fold_levels([]).is_empty()
+}
+
+test "ranges of a host follow edits" {
+    let range = fold(2, 6)
+    let cases: Vec<(u64, u64, u64, Option<FoldRange>)> = [
+        // After it, and before it.
+        (8, 1, 1, .Some(fold(2, 6))),
+        (0, 1, 3, .Some(fold(4, 8))),
+        // Lines more or less inside.
+        (4, 1, 3, .Some(fold(2, 8))),
+        (3, 3, 1, .Some(fold(2, 4))),
+        // Typing on its first and its last line.
+        (2, 1, 1, .Some(fold(2, 6))),
+        (6, 1, 1, .Some(fold(2, 6))),
+        // Its end goes with the lines after it.
+        (5, 4, 1, .Some(fold(2, 5))),
+        // All but its first line goes.
+        (2, 6, 1, .None),
+    ]
+    for (first, old_count, new_count, want) in cases {
+        assert carry_fold(range, editing.LineSpan { first, old_count, new_count }) == want
+    }
+}
+
+// ---- Folding ----
+
+test "what is folded in a fold stays folded" {
+    let text = editing.Rope.new(FOLD_TEXT)
+    let f = Folds.new(4)
+    assert f.fold(text, 1)
+    assert f.fold(text, 0)
+    assert fold_list(f.folded()) == "0..4 1..2"
+    assert fold_list(f.outer()) == "0..4"
+    assert !f.fold(text, 0)
+    assert f.toggle(text, 0)
+    assert fold_list(f.outer()) == "1..2"
+    assert f.is_folded(1) && !f.is_folded(0)
+}
+
+test "folding on a line inside a block folds that" {
+    let text = editing.Rope.new(FOLD_TEXT)
+    let f = Folds.new(4)
+    assert f.fold(text, 4)
+    assert fold_list(f.folded()) == "0..4"
+    assert !f.fold(text, 6)
+    // Unfolding a hidden line opens what hides it.
+    assert f.unfold(2)
+    assert f.folded().is_empty()
+}
+
+test "folding with all inside, and by level" {
+    let text = editing.Rope.new(FOLD_TEXT)
+    let f = Folds.new(4)
+    assert f.fold_deep(text, 0)
+    assert fold_list(f.folded()) == "0..4 1..2"
+    assert f.unfold_deep(text, 0)
+    assert f.folded().is_empty()
+    assert !f.unfold_deep(text, 6)
+    assert f.fold_level(text, 2)
+    assert fold_list(f.folded()) == "1..2"
+    assert !f.fold_level(text, 3)
+    assert f.fold_level(text, 1)
+    assert fold_list(f.folded()) == "0..4 1..2"
+    assert f.unfold_all()
+    assert !f.unfold_all()
+    assert f.fold_all(text)
+    assert fold_list(f.folded()) == "0..4 1..2"
+}
+
+test "carets leave what is folded" {
+    let text = editing.Rope.new(FOLD_TEXT)
+    let selection = editing.Selection { anchor: text.line_start(1), head: text.line_start(2) + 4 }
+    let out = out_of_folds(editing.Selections.single(selection), text, [fold(1, 2)])
+    assert out.all() == [editing.Selection.caret(text.line_end(1))]
+    let apart = editing.Selections.single(editing.Selection.caret(text.line_start(3)))
+    assert out_of_folds(apart, text, [fold(1, 2)]) == apart
+}
+
+test "the lines of a selection fold, whether they can or not" {
+    let text = editing.Rope.new(FOLD_TEXT)
+    let f = Folds.new(4)
+    // To the start of line 6: without that line.
+    let start = text.line_start(4)
+    let several = editing.Selection { anchor: start, head: text.line_start(6) }
+    assert f.fold_selections(text, editing.Selections.single(several))
+    assert fold_list(f.folded()) == "4..5"
+    f.unfold_all()
+    assert !f.fold_selections(text, editing.Selections.single(editing.Selection { anchor: start, head: start + 2 }))
+    assert f.fold_lines(text, 5, 6)
+    // Over the end of what is folded: not.
+    assert !f.fold_lines(text, 4, 5)
+    assert fold_list(f.folded()) == "5..6"
+    assert f.fold_lines(text, 4, 6)
+    assert fold_list(f.folded()) == "4..6 5..6"
+}
+
+test "folds follow edits, and open when their lines change" {
+    let f = Folds.new(4)
+    f.set_folded([fold(0, 2), fold(4, 6), fold(9, 10)], 20)
+    let same = f.clone()
+    same.follow(editing.LineSpan { first: 3, old_count: 1, new_count: 1 }, 20)
+    assert fold_list(same.folded()) == "0..2 4..6 9..10"
+    // Line 5 becomes three.
+    f.follow(editing.LineSpan { first: 5, old_count: 1, new_count: 3 }, 22)
+    assert fold_list(f.folded()) == "0..2 11..12"
+    // An edit on the first line of a fold opens it, not the one inside.
+    let nested = Folds.new(4)
+    nested.set_folded([fold(1, 5), fold(2, 3)], 9)
+    nested.follow(editing.LineSpan { first: 1, old_count: 1, new_count: 1 }, 9)
+    assert fold_list(nested.outer()) == "2..3"
+}
+
+test "a host's ranges are in place of the indentation's" {
+    let text = editing.Rope.new(FOLD_TEXT)
+    let f = Folds.new(4)
+    f.set_ranges(.Some([fold(0, 5)]), text.line_count())
+    assert fold_list(f.ranges(text)) == "0..5"
+    assert f.can_fold(text, 0) && !f.can_fold(text, 1)
+    // They go along with edits: a line more inside.
+    let longer = editing.Rope.new("fn a() {\n    if x {\n\n        y();\n    }\n    z();\n}\nw\n")
+    f.follow(editing.LineSpan { first: 2, old_count: 1, new_count: 2 }, longer.line_count())
+    assert fold_list(f.ranges(longer)) == "0..6"
+    f.set_ranges(.Some([]), longer.line_count())
+    assert f.ranges(longer).is_empty()
+    f.set_ranges(.None, 0)
+    assert fold_list(f.ranges(longer)) == "0..5 1..3"
+}
+
+test "just the folds given" {
+    let f = Folds.new(4)
+    assert f.set_folded([fold(1, 2), fold(0, 4)], 8)
+    assert !f.set_folded([fold(1, 2), fold(0, 4)], 8)
+    assert fold_list(f.folded()) == "0..4 1..2"
+}

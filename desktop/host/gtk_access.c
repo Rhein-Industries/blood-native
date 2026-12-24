@@ -1,5 +1,6 @@
 /* What screen readers are told about a view. GTK hands it on to AT-SPI. */
 #include "gtk_host.h"
+#include <math.h>
 
 GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind) {
     static const GtkAccessibleRole roles[] = {
@@ -54,7 +55,7 @@ static void tri_state(GtkAccessible *a, GtkAccessibleState s, uint8_t v) {
 static gboolean is_range(uint8_t role) { return role == BN_ROLE_SLIDER || role == BN_ROLE_PROGRESS || role == BN_ROLE_METER || role == BN_ROLE_SPIN_BUTTON; }
 
 static void number(GtkAccessible *a, GtkAccessibleProperty p, gboolean set, double x) {
-    if (set) gtk_accessible_update_property(a, p, x, -1);
+    if (set && isfinite(x)) gtk_accessible_update_property(a, p, x, -1);
     else gtk_accessible_reset_property(a, p);
 }
 

@@ -8,6 +8,9 @@
 #pragma weak bn_post
 #pragma weak bn_posted
 #pragma weak bn_read_post
+#pragma weak bn_wait
+#pragma weak bn_turn
+#pragma weak bn_turning
 #include "../../desktop/host/post.c"
 
 OTHERWISE uint32_t bn_apply(const uint8_t *bytes, size_t len) { (void)bytes, (void)len; return 1; }
@@ -19,3 +22,5 @@ OTHERWISE void bn_want_frame(void) {}
 OTHERWISE void bn_quit(void) {}
 OTHERWISE void bn_keep(const uint8_t *state, size_t len) { (void)state, (void)len; }
 OTHERWISE void bn_wake(void) {}
+/* On a phone the loop is the system's: nobody waits for an event here. */
+OTHERWISE size_t bn_next(double ms) { (void)ms; return 0; }

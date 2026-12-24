@@ -95,7 +95,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
         case BN_OP_LOOK: { BnLook l = bn_look(&part); bn_look_free(&l); break; }
         case BN_OP_CONTENT: {
             uint32_t size = bn_u32(&part);
-            const uint8_t *p = size ? bn_take(&in, size) : NULL;
+            const uint8_t *p = size ? bn_take(&part, size) : NULL;
             if (n && p) content(n, (BnIn){p, p + size, 0});
             break;
         }
@@ -109,7 +109,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
         case BN_OP_SELECT: bn_u64(&part); bn_u64(&part); break;
         default: printf("steps.c: unexpected operation %d\n", op); unread++; return 0;
         }
-        if (part.bad || part.p != part.end) unread++;
+        if (part.bad || part.p != part.end) { printf("steps.c: operation %d was not read to its end\n", op); unread++; }
     }
     if (in.bad || in.p != in.end) unread++;
     return !in.bad;
@@ -147,6 +147,10 @@ static double now;
 typedef struct { uint8_t kind; uint64_t id; double a, b, c, d; uint32_t mods, code; const char *text; } Event;
 
 static double tell(uint64_t app, Event e) {
+    /* What the user changed shows already, and the app does not say it again. */
+    Node *on = find(e.id);
+    if (on && e.kind == BN_EV_TEXT) { on->text[0] = 0; copy_text(on, (BnStr){e.text, (uint32_t)strlen(e.text)}); }
+    if (on && e.kind == BN_EV_TOGGLE) on->value = e.a;
     uint8_t out[512], *p = out;
     uint32_t len = e.text ? (uint32_t)strlen(e.text) : 0;
     const struct { const void *p; size_t n; } parts[] = {{&e.kind, 1}, {&e.id, 8}, {&now, 8}, {&e.a, 8}, {&e.b, 8}, {&e.c, 8}, {&e.d, 8}, {&e.mods, 4}, {&e.code, 4}, {&len, 4}, {e.text, len}};

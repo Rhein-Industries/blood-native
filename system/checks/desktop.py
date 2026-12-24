@@ -177,9 +177,12 @@ class Portal(Service):
             + method("Register", ["s", "a{sv}"])
             + '</interface><interface name="org.freedesktop.portal.Inhibit">'
             + method("Inhibit", ["s", "u", "a{sv}"], ["o"])
+            + '</interface><interface name="org.freedesktop.portal.Screenshot">'
+            + method("PickColor", ["s", "a{sv}"], ["o"])
             + "</interface>",
             {},
         )
+        self.color = (0.0, 0.5, 1.0)
 
     def on_call(self, _bus, sender, _path, _interface, name, args, call):
         got = args.unpack()
@@ -199,7 +202,14 @@ class Portal(Service):
             self.held = bus.register_object(request, closing.interfaces[0], self.on_close, None, None)
             return None
         results, code = {}, 0
-        if name == "CreateSession":
+        if name == "PickColor":
+            if self.hangs:
+                return None
+            if self.color:
+                results["color"] = GLib.Variant("(ddd)", self.color)
+            else:
+                code = 1
+        elif name == "CreateSession":
             session = f"{base}/session/{client}/{options['session_handle_token']}"
             self.sessions.append(session)
             closing = Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.freedesktop.portal.Session"><method name="Close"/></interface></node>')
@@ -264,12 +274,18 @@ class App:
 
     def __init__(self, *args, program=APP):
         self.lines, self.read = [], 0
+        self.window, self.displays, self.log = [], [], []
         self.process = subprocess.Popen([program, *args], stderr=subprocess.PIPE, text=True, cwd=HOME)
         threading.Thread(target=self.listen, daemon=True).start()
 
     def listen(self):
         for line in self.process.stderr:
-            if line.startswith("Event."):
+            # These come by themselves, whenever something happens to the window.
+            if line.startswith(("Event.Window", "Event.Displays")):
+                (self.window if line.startswith("Event.W") else self.displays).append(re.sub(r"(\d)\.0\b", r"\1", line.rstrip("\n")))
+            elif line.startswith("system: "):
+                self.log.append(line.rstrip("\n"))
+            elif line.startswith("Event."):
                 self.lines.append(line.rstrip("\n").removeprefix("Event."))
             elif re.search("CRITICAL|Sanitizer|runtime error", line):
                 trouble.append(line)
@@ -371,7 +387,8 @@ if info:
 # --- Notifications ---
 
 check("an app hears that notifications do not show", app.answer("may", "may-notify", "may") == "MayNotify { tag: may, permission: NotificationPermission.Unavailable }", app.lines[-1:])
-check("no notifications without a service", "shows no notifications" in app.answer("mail", "notify", "mail", "New mail"), app.lines[-1:])
+check("no notifications without a service", "shows no notifications, reason: Refusal.Unavailable" in app.answer("mail", "notify", "mail", "New mail"), app.lines[-1:])
+check("which the log has too", "system: `mail` failed (unavailable): this desktop shows no notifications" in app.log, app.log)
 notices.start()
 check("and that they do", app.answer("may", "may-notify", "may") == "MayNotify { tag: may, permission: NotificationPermission.Granted }", app.lines[-1:])
 check("a notification is shown", app.answer("mail", "notify", "mail", "New <mail>", "From <Ann> & Bob", "Read", "Default") == 'Done { tag: mail }', app.lines[-1:])
@@ -520,7 +537,10 @@ app.answer("tray", "tray", "tray", picture, "", "clicks")
 app.read = len(app.lines)
 call(item, "/StatusNotifierItem", ITEM, "ProvideXdgActivationToken", GLib.Variant("(s)", ("t",)))
 call(item, "/StatusNotifierItem", ITEM, "Activate", GLib.Variant("(ii)", (0, 0)))
-check("an icon that takes clicks tells the app", app.hears(r'^TrayClicked \{ tag: tray \}'), app.lines[-1:])
+check("an icon that takes clicks tells the app", app.hears(r'^TrayClicked \{ tag: tray, at: Option.None \}'), app.lines[-1:])
+app.read = len(app.lines)
+call(item, "/StatusNotifierItem", ITEM, "Activate", GLib.Variant("(ii)", (700, 12)))
+check("and where, if the panel says it", app.hears(r'^TrayClicked .*Rect \{ x: 700.0, y: 12.0, w: 0.0, h: 0.0 \}'), app.lines[-1:])
 app.answer("tray", "no-tray", "tray")
 there = bus.call_sync("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "NameHasOwner", GLib.Variant("(s)", (item,)), None, 0, 3000).unpack()[0]
 check("taking it away takes it off the bus", not there)
@@ -530,7 +550,7 @@ item = watcher.last("RegisterStatusNotifierItem")[0]
 check("and the last one counts", shown("IconName") == "mail-read", shown("IconName"))
 app.answer("two", "no-tray", "two")
 got = app.answers("off", 2, "at-once", "off", "tray-off")
-check("so do an icon and its end", sorted(got) == ["Done { tag: off }", "Failed { tag: off, why: the app took the icon away }"], got)
+check("so do an icon and its end", sorted(got) == ["Done { tag: off }", "Failed { tag: off, why: the app took the icon away, reason: Refusal.Withdrawn }"], got)
 app.answer("tray", "tray", "tray", "mail-unread", "", "opening")
 item = watcher.last("RegisterStatusNotifierItem")[0]
 _, root = layout()
@@ -586,7 +606,7 @@ got = app.answers("two", 2, "at-once", "two", "awake")
 check("asked for twice it is held once, with two answers", got == ["Done { tag: two }"] * 2 and saver.count("Inhibit") - saver.count("UnInhibit") == 1, (got, saver.calls))
 app.answer("two", "sleep", "two")
 got = app.answers("two", 2, "at-once", "two", "awake-off")
-check("and let go at once", sorted(got) == ["Done { tag: two }", "Failed { tag: two, why: the app no longer wants it }"], got)
+check("and let go at once", sorted(got) == ["Done { tag: two }", "Failed { tag: two, why: the app no longer wants it, reason: Refusal.Withdrawn }"], got)
 check("nothing is still held", until(lambda: saver.count("Inhibit") == saver.count("UnInhibit")), saver.calls)
 check("no shortcuts without a portal", "gives no app shortcuts" in app.answer("find", "shortcut", "find", "ctrl+shift+k", "Find"), app.lines[-1:])
 portal.start()
@@ -632,10 +652,83 @@ count = portal.count("BindShortcuts")
 app.ask("shortcut", "late", "f8", "")
 until(lambda: portal.count("BindShortcuts") > count)
 portal.stop()
-check("one that stops before it answers says so", app.hears("^Failed { tag: late, why: the desktop's portal stopped }"), app.lines[-1:])
+check("one that stops before it answers says so", app.hears("^Failed { tag: late, why: the desktop's portal stopped, reason: Refusal.Broken }"), app.lines[-1:])
 portal.hangs = False
 portal.start()
 check("and the next request works", app.answer("late", "shortcut", "late", "f8", "") == "ShortcutReady { tag: late, keys: Press F8 }", app.lines[-1:])
+
+# --- A color from the screen ---
+
+line = app.answer("ink", "color", "ink")
+check("a color is picked", line == f"Color {{ tag: ink, color: Option.Some {{ value: Color {{ rgba: {0x0080FFFF} }} }} }}", line)
+check("for the window that asks", portal.last("PickColor")[0] == f"x11:{int(windows()[0]):x}", portal.last("PickColor"))
+portal.color = None
+check("or none, if the person changes their mind", app.answer("ink", "color", "ink") == "Color { tag: ink, color: Option.None }", app.lines[-1:])
+portal.hangs = True
+app.ask("color", "ink")
+until(lambda: portal.count("PickColor") == 3)
+settle(200)
+portal.stop()
+check("a portal that stops gives none", app.hears("^Failed { tag: ink, why: the desktop's portal stopped"), app.lines[-1:])
+check("and without a portal there is no such thing", "no way to pick a color from the screen, reason: Refusal.Unavailable" in app.answer("ink", "color", "ink"), app.lines[-1:])
+portal.hangs = False
+portal.start()
+
+# --- What plays ---
+
+PLAYER, PLAYER_PATH = "org.mpris.MediaPlayer2.Player", "/org/mpris/MediaPlayer2"
+
+
+def players():
+    names = bus.call_sync("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "ListNames", None, None, 0, 3000).unpack()[0]
+    return [name for name in names if name.startswith("org.mpris.MediaPlayer2.")]
+
+
+def playing(wanted):
+    return get(player, PLAYER_PATH, PLAYER, wanted)
+
+
+def press(what):
+    app.read = len(app.lines)
+    call(player, PLAYER_PATH, PLAYER, what)
+
+
+check("nothing plays at first", players() == [], players())
+heard = []
+bus.signal_subscribe(None, "org.freedesktop.DBus.Properties", "PropertiesChanged", PLAYER_PATH, None, 0, lambda *a: heard.append(a[5].unpack()))
+line = app.answer("song", "media", "song", "Solstice", "album", "playing", "play", "pause")
+check("what plays is told", line == "Done { tag: song }", line)
+check("under a name of the app's own", players() == [f"org.mpris.MediaPlayer2.Checks.instance{app.process.pid}"], players())
+player = players()[0]
+check("with title, artist and album", playing("Metadata") == {"mpris:trackid": PLAYER_PATH + "/Track/current", "xesam:title": "Solstice", "xesam:artist": ["North"], "xesam:album": "Polar"}, playing("Metadata"))
+check("its state and its controls", [playing(p) for p in ("PlaybackStatus", "CanPlay", "CanPause", "CanControl", "CanGoNext", "Rate")] == ["Playing", True, True, True, False, 1.0])
+root = [get(player, PLAYER_PATH, "org.mpris.MediaPlayer2", p) for p in ("Identity", "DesktopEntry", "CanRaise", "CanQuit", "SupportedUriSchemes")]
+check("and the app's name and entry", root == ["Checks & more", ID, True, False, []], root)
+press("PlayPause")
+check("the one key pauses", app.hears("^MediaPressed") == "MediaPressed { 0: MediaAction.Pause }", app.lines[-1:])
+app.answer("song", "media", "song", "Solstice", "album", "paused", "play", "pause")
+check("only what changed is told", until(lambda: heard) and heard == [(PLAYER, {"PlaybackStatus": "Paused"}, [])], heard)
+press("PlayPause")
+check("the same key plays", app.hears("^MediaPressed") == "MediaPressed { 0: MediaAction.Play }", app.lines[-1:])
+press("Stop")
+press("Next")
+settle(200)
+check("a control the app does not have does nothing", not any("MediaPressed" in l for l in app.lines[app.read :]), app.lines[app.read :])
+heard.clear()
+app.answer("song", "media", "song", "Equinox", "playing", "stop")
+check("another song takes its place", until(lambda: heard) and heard[0][1] == {"Metadata": {"mpris:trackid": PLAYER_PATH + "/Track/current", "xesam:title": "Equinox", "xesam:artist": ["North"]}, "PlaybackStatus": "Playing", "CanPlay": False, "CanPause": False}, heard)
+press("Stop")
+check("the stop key stops", app.hears("^MediaPressed") == "MediaPressed { 0: MediaAction.Stop }", app.lines[-1:])
+app.answer("song", "media", "song")
+check("and nothing is left when nothing plays", until(lambda: players() == []), players())
+check("it can start again", app.answer("song", "media", "song", "Solstice", "playing", "pause") == "Done { tag: song }" and len(players()) == 1, players())
+
+# --- What Linux does not have ---
+
+check("there is no sheet for sharing", "reason: Refusal.Unavailable" in app.answer("give", "share", "give", "Hello"), app.lines[-1:])
+check("nothing to share makes no sense", "reason: Refusal.Invalid" in app.answer("give", "share", "give", ""), app.lines[-1:])
+check("no other device goes on", "reason: Refusal.Unavailable" in app.answer("give", "handoff", "give", "https://example.com"), app.lines[-1:])
+check("and the dock takes no menu", "reason: Refusal.Unavailable" in app.answer("give", "dock-menu", "give"), app.lines[-1:])
 
 # --- Files, links and the clipboard ---
 
@@ -657,11 +750,14 @@ def was_opened(what):
 settle(500)
 check("a file opens in its app", "Done" in app.answer("open", "open-path", "open", f"{HOME}/plain.txt") and was_opened("plain.txt"), app.lines[-1:])
 check("a page opens in the browser", "Done" in app.answer("url", "url", "url", "https://example.com/a?b=c") and was_opened("https://example.com/a?b=c"), app.lines[-1:])
+os.remove(opened)
+check("also if the core opens it", app.answer("url", "open-url", "url", "https://example.com/core") == "Opened { tag: url, ok: true }" and was_opened("https://example.com/core"), app.lines[-1:])
 check("a file that is gone does not", "there is no" in app.answer("open", "open-path", "open", f"{HOME}/gone"), app.lines[-1:])
 check("nor what is no URL", "Failed" in app.answer("url", "url", "url", "example"), app.lines[-1:])
 os.remove(opened)
 for bad in (f"file://{HOME}/plain.txt", "FILE:///bin/true", "javascript:alert(1)", "https://", "https://a b", ""):
-    check(f"nor `{bad.replace(HOME, '')}`", "Failed" in app.answer("url", "url", "url", bad), app.lines[-1:])
+    check(f"nor `{bad.replace(HOME, '')}`", "Refusal.Invalid" in app.answer("url", "url", "url", bad), app.lines[-1:])
+    check("and the core refuses it too", app.answer("url", "open-url", "url", bad) == "Opened { tag: url, ok: false }", app.lines[-1:])
 settle(300)
 check("and no app got any of them", not os.path.exists(opened), os.path.exists(opened) and open(opened).read())
 check("nor a scheme that nobody opens", "Failed" in app.answer("url", "url", "url", "nobody:x"), app.lines[-1:])
@@ -811,6 +907,33 @@ app.ask("at-once", "r", "recent-quit", f"{HOME}/plain.txt")
 until(lambda: app.process.poll() is not None)
 check("a file that was opened last before the end is a recent one", f"file://{HOME}/plain.txt" in open(recent).read(), open(recent).read())
 
+# --- What a program around the app does itself ---
+
+app = App("--own")
+until(windows)
+settle(500)
+check("a program around the app shares", app.answer("give", "share", "give", "Hello") == "ShareEnded { tag: give, shared: true, with: Own }", app.lines[-1:])
+check("and picks files", (app.ask("pick", "own", "file", HOME), app.hears("^Files"))[1] == "Files { tag: own, paths: [/library/a.txt] }", app.lines[-1:])
+check("but not what makes no sense", "reason: Refusal.Invalid" in app.answer("give", "share", "give", ""), app.lines[-1:])
+check("the rest is the desktop's", "Done" in app.answer("n", "notify", "n", "Still here"), app.lines[-1:])
+app.ask("quit")
+until(lambda: app.process.poll() is not None)
+
+# --- An app that starts hidden ---
+
+app = App("--hidden")
+until(lambda: app.window)
+settle(1500)
+check("an app can start without its window", not windows() and "visible: false" in app.window[-1], (windows(), app.window))
+app.answer("n", "notify", "n", "Working")
+check("and work so", notices.last("Notify")[3] == "Working", notices.last("Notify"))
+app.answer("w", "show", "w")
+check("until it shows it", until(lambda: len(windows()) == 1) and until(lambda: "visible: true" in app.window[-1]), app.window[-1:])
+size = subprocess.run(["xdotool", "getwindowgeometry", windows()[0]], capture_output=True, text=True).stdout
+check("in its size", "500x420" in size, size)
+app.ask("quit")
+until(lambda: app.process.poll() is not None)
+
 app = App("--working")
 until(windows)
 settle(500)
@@ -818,6 +941,95 @@ app.ask("work", "50")
 check("work on another thread and the desktop go together", until(lambda: notices.last("Notify")[3] == "Counted to 50"), notices.last("Notify"))
 app.ask("quit", "badly")
 check("and such an app ends too, with its own code", until(lambda: app.process.poll() is not None) and app.process.returncode == 3, app.process.returncode)
+
+# --- The window, with a window manager, and the displays ---
+
+
+def state():
+    """What the app heard last of its window, as text."""
+    return app.window[-1] if app.window else ""
+
+
+def told(*parts):
+    """Whether the app hears of a window that has all of `parts`."""
+    return until(lambda: all(part in state() for part in parts), 4)
+
+
+def place():
+    out = subprocess.run(["xdotool", "getwindowgeometry", "--shell", windows()[0]], capture_output=True, text=True).stdout
+    return tuple(int(re.search(rf"^{name}=(-?\d+)", out, re.M)[1]) for name in ("X", "Y", "WIDTH", "HEIGHT"))
+
+
+if shutil.which("openbox"):
+    manager = subprocess.Popen(["openbox", "--sm-disable"], stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    settle(1000)
+    os.remove(kept)
+    app = App()
+    until(windows)
+    settle(1000)
+    check("the app hears of its window", told("visible: true", "focused: true", "minimized: false", "mode: WindowMode.Normal", "width: 420", "height: 360"), state())
+    shown_at = place()
+    check("and where it is", told(f"frame: Option.Some {{ value: Rect {{ x: {shown_at[0]}, y: {shown_at[1]}, w: 420, h: 360"), (shown_at, state()))
+    check("and of the display", re.search(r"^Event.Displays { 0: \[Display { id: .+ bounds: Rect { x: 0, y: 0, w: 1000, h: 800 }, work: Rect { x: 0, y: 0, w: 1000, h: 800 }, main: true, scale: 1,", app.displays[-1]), app.displays)
+    check("it is put into a place", "Done" in app.answer("w", "window", "w", "bounds", "200", "150", "500", "300") and until(lambda: place() == (200, 150, 500, 300)), (place(), state()))
+    check("and says so when it rests", told("width: 500", "height: 300", "x: Option.Some { value: 200 }", "y: Option.Some { value: 150 }", "w: 500, h: 300"), state())
+    app.answer("w", "window", "w", "bounds", "", "160")
+    check("what is not given stays", until(lambda: place() == (200, 160, 500, 300)), place())
+    app.answer("w", "window", "w", "bounds", "", "", "520")
+    check("also when only a size is", until(lambda: place() == (200, 160, 520, 300)), place())
+    check("no window is as wide as nothing", "Refusal.Invalid" in app.answer("w", "window", "w", "bounds", "", "", "0"), app.lines[-1:])
+    check("it goes to the middle", "Done" in app.answer("w", "window", "w", "center") and until(lambda: place() == (240, 250, 520, 300)), place())
+    told("x: Option.Some { value: 240 }")
+    check("it fills the screen", "Done" in app.answer("w", "window", "w", "maximized") and told("mode: WindowMode.Maximized", "w: 1000, h: 800"), state())
+    check("and keeps where it goes back to", "width: 520, height: 300, x: Option.Some { value: 240 }, y: Option.Some { value: 250 }" in state(), state())
+    count = len(app.window)
+    app.answer("w", "window", "w", "maximized")
+    settle(500)
+    check("asked for twice it is not turned around", len(app.window) == count and "Maximized" in state(), app.window[count:])
+    app.answer("w", "window", "w", "full-screen")
+    check("full screen is another mode", told("mode: WindowMode.FullScreen"), state())
+    app.answer("w", "window", "w", "normal")
+    check("and it goes back", told("mode: WindowMode.Normal") and until(lambda: place() == (240, 250, 520, 300)), (place(), state()))
+    app.answer("w", "window", "w", "maximized")
+    told("mode: WindowMode.Maximized")
+    app.answer("w", "window", "w", "minimize")
+    check("it is put away", told("minimized: true", "visible: false", "mode: WindowMode.Maximized"), state())
+    app.answer("w", "window", "w", "restore")
+    check("and comes back in the mode it had", told("minimized: false", "visible: true", "focused: true", "mode: WindowMode.Maximized"), state())
+    app.answer("w", "put", "w", "400", "200", "30", "40")
+    check("a kept placement is given back", told("mode: WindowMode.Normal", "width: 400, height: 200, x: Option.Some { value: 30 }, y: Option.Some { value: 40 }") and place() == (30, 40, 400, 200), (place(), state()))
+    app.answer("w", "put", "w", "400", "200", "5000", "40", "maximized")
+    check("fitted to the displays there are", told("mode: WindowMode.Maximized", "width: 400, height: 200, x: Option.Some { value: 300 }, y: Option.Some { value: 300 }"), state())
+    app.answer("w", "window", "w", "normal")
+    told("mode: WindowMode.Normal")
+    subprocess.run(["xdotool", "windowmove", windows()[0], "70", "90"])
+    check("a move by the person is heard", told("x: Option.Some { value: 70 }, y: Option.Some { value: 90 }"), state())
+    app.answer("w", "hide", "w")
+    check("a hidden window is not visible", told("visible: false", "minimized: false", "frame: Option.None"), state())
+    app.answer("w", "show", "w")
+    check("and is again", told("visible: true"), state())
+    # A panel at the top, as the window manager tells of it.
+    count = len(app.displays)
+    subprocess.run(["xprop", "-root", "-f", "_NET_WORKAREA", "32c", "-set", "_NET_WORKAREA", "0, 30, 1000, 770"])
+    check("a panel that takes a part of the screen is heard of", until(lambda: len(app.displays) > count) and "work: Rect { x: 0, y: 30, w: 1000, h: 770 }" in app.displays[-1], app.displays[-1])
+    app.answer("w", "window", "w", "center")
+    check("the middle is that of the rest", until(lambda: place() == (300, 315, 400, 200)), place())
+    subprocess.run(["xprop", "-root", "-f", "_NET_WORKAREA", "32c", "-set", "_NET_WORKAREA", "0, 0, 1000, 800"])
+    app.answer("w", "window", "w", "bounds", "111", "122", "500", "420")
+    told("x: Option.Some { value: 111 }", "width: 500")
+    app.ask("quit")
+    until(lambda: app.process.poll() is not None)
+    app = App()
+    until(windows)
+    check("the next window comes back in its place", until(lambda: place() == (111, 122, 500, 420)), place())
+    settle(300)
+    check("which the app hears", told("x: Option.Some { value: 111 }, y: Option.Some { value: 122 }"), state())
+    app.ask("quit")
+    until(lambda: app.process.poll() is not None)
+    manager.terminate()
+    manager.wait()
+else:
+    print("left out: the window's place and mode, which need openbox")
 
 check("nothing went wrong inside", not trouble, trouble)
 print(f"{passed} passed, {failed} failed")

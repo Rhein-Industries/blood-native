@@ -126,7 +126,7 @@ The first build compiles the library and takes a while; later ones reuse it. On 
 If your Clang has a version in its name, say so: `BLOOD_CC=clang-19 blood run my_app.main`. There is no hot reload yet: stop the
 app, change the code and run it again. `blood check app` finds mistakes without building.
 
-`blood build my_app.main -o counter` writes a program that starts without Blood. This one is about 1 MB.
+`blood build my_app.main -o counter` writes a program that starts without Blood. This one is smaller than 2 MB, and needs GTK 4 on the computer it runs on.
 
 ## Split off a component
 

@@ -68,9 +68,10 @@ impl rig.App<Msg> for State {
 test "the search waits until the user stops typing" {
     provide { native.Gauge.Estimate } {
         let r = rig.start<State, Msg>(State {})
-        r.send(native.id(["page", "query"]), .Text("bl"))
+        r.move_focus(native.id(["page", "query"]))
+        r.type("bl")
         r.wait(200.0)
-        r.send(native.id(["page", "query"]), .Text("blood"))
+        r.type("ood")
         r.wait(200.0)
         assert !r.shows(["page", "found"])
         r.wait(200.0)

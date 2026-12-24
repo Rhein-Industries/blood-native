@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Tests of scripts/docs.py: each kind of mistake in a page is found, and a page without one passes."""
+"""Tests of scripts/docs.py, that each kind of mistake in a page is found and a page without one passes, and of scripts/lint.py."""
 import contextlib, io, pathlib, subprocess, sys, tempfile, unittest
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import docs
+import docs, lint
 
 PAGE = """# A page
 
@@ -109,6 +109,12 @@ class Docs(unittest.TestCase):
         self.finds('```blood\nWorkspace { members: ["blood-native/*"], toolchain: "1.0.0" }\n```', "the toolchain is not the one")
         self.finds('```blood\nWorkspace { members: ["app"], toolchain: "1.2.3" }\n```', "native is needed, and no member")
 
+    def test_grants(self):
+        page = PAGE + '\n```blood\nPackage { deps: [\n    Dep { name: "native" }\n    Dep { name: "base"%s }\n] }\n```\n'
+        base = {"packages/base/package.blood": 'Package { name: "base" }\n'}
+        self.assertIn("an app that uses `base` has to write caps: [.Env], allow_ffi: true", self.run_on({"README.md": page % "", **base}))
+        self.assertNotIn("has to write", self.run_on({"README.md": page % docs.GRANTS["base"], **base}))
+
     def test_versions(self):
         self.finds("Blood is `1.2.2` at the moment.", "workspace.blood pins 1.2.3, not 1.2.2")
         flow = {".github/workflows/linux.yml": "      - uses: a/setup-blood@0123 # v1.2.2\n"}
@@ -117,6 +123,18 @@ class Docs(unittest.TestCase):
     def test_it_writes_what_is_out_of_date(self):
         more = PAGE + "\n```blood\npub fn more() {}\n```\n"
         self.assertRegex(self.run_on({"README.md": more, "docs/a page.md": "[näher](<other.md>)\n", "docs/größe.md": "[hier](größe.md)\n"}, check=False), "^ok")
+
+
+class Lint(unittest.TestCase):
+    def test_only_our_own_code_counts(self):
+        said = """.blood/pkgs/0a1b/scan.blood:152:25: warning lint[one] (regex.x): text | fix: a: b
+math.tex.Row: warning lint[two] (math.tex.Row): text
+base/sheet.blood:34:13: warning lint[three] (base.shift): text
+base.Dice: advice lint[four] (base.Dice): text
+error: something else"""
+        found, others = lint.ours(said, {"base"})
+        self.assertEqual([(advice, line.split(":")[0]) for advice, line in found], [(False, "base/sheet.blood"), (True, "base.Dice")])
+        self.assertEqual(others, 2)
 
 
 if __name__ == "__main__":

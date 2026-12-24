@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 scripts/docs_test.py
 scripts/docs.py --check
 blood check
-blood lint
+scripts/lint.py
 # In parts, as all tests at once take more than 9 GB of memory.
 scripts/test.py --timeout 120
 out=$(mktemp -d)
@@ -28,14 +28,15 @@ done
 GSK_RENDERER=cairo timeout 60 "${run[@]}" "$out/checks" work >"$out/work.txt" 2>&1 &
 pids+=($!)
 # Presses real keys, for which it needs a window manager and a display of its own.
-if type openbox xdotool xprop xvfb-run >/dev/null; then
+if type openbox xdotool xprop xvfb-run >/dev/null 2>&1; then
     GSK_RENDERER=cairo timeout 120 xvfb-run -a checks/window.sh "$out/checks" >"$out/window.txt" 2>&1 &
     pids+=($!)
-fi
+else echo "checks/window.sh: left out, it needs openbox, xdotool, xprop and xvfb-run"; fi
 failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 cat "$out"/*.txt
 # What the package `system` asks of a desktop, against stand-ins for its services.
-if command -v xdotool >/dev/null && command -v dbus-run-session >/dev/null; then system/checks/run.sh || failed=1
-else echo "system/checks: left out, it needs xdotool and dbus-run-session"; fi
+has_gi() { for python in python3 python3.12 /usr/bin/python3; do "$python" -c "from gi.repository import GdkPixbuf" 2>/dev/null && return; done; return 1; }
+if type xdotool dbus-run-session xvfb-run >/dev/null 2>&1 && has_gi; then system/checks/run.sh || failed=1
+else echo "system/checks: left out, it needs xdotool, dbus-run-session, xvfb-run and python3-gi with gir1.2-gdkpixbuf-2.0"; fi
 exit "$failed"

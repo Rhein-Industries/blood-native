@@ -14,6 +14,13 @@ my_app/
   .blood/              what Blood compiled and proved; never commit it
 ```
 
+Git does not fetch submodules by itself. Whoever clones the project says so, or its folder `blood-native/` stays empty:
+
+```sh
+git clone --recurse-submodules ADDRESS
+git submodule update --init    # in a clone that was made without it
+```
+
 There is no file list. Blood takes every `.blood` file of a package's folder, so a new file is part of the app as soon as
 it exists.
 

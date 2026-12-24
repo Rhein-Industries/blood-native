@@ -16,8 +16,10 @@ Security problems do not belong in a public issue. Report them privately on GitH
 [Installation](docs/installation.md) lists what each system needs. For all checks on Linux you also need these:
 
 ```sh
-sudo apt install xvfb xauth python3
+sudo apt install xvfb xauth python3 openbox xdotool x11-utils dbus python3-gi gir1.2-gdkpixbuf-2.0 xclip
 ```
+
+`scripts/check.sh` says what it leaves out if one of them is missing.
 
 Then:
 
@@ -50,13 +52,21 @@ scripts/check.sh
 
 | Step | On its own |
 |---|---|
-| Docs: samples, links, table of packages | `scripts/docs.py --check` |
+| Docs: samples, links, names in the text, table of packages | `scripts/docs.py --check` |
 | Types and ownership | `blood check` |
-| Lint, which has to find nothing in what you changed | `blood lint` |
+| Lint: no warnings in our own code | `scripts/lint.py` |
 | All tests, in parts, for 8 GB of memory | `scripts/test.py` |
 | Real widgets of this platform, on Linux without a display through Xvfb | `blood build checks.main -o checks-app`, then run it |
 
 If you changed the GTK host, run `checks/host.sh` as well. It needs Clang's sanitizers: `libclang-rt-18-dev` on Ubuntu 24.04.
+
+If you changed `native/` or `packages/layout`, measure before and after, and put both numbers into the pull request:
+
+```sh
+blood build checks.main --release -o checks-app
+./checks-app speed   # the time of one update with 10,000 and 100,000 nodes
+./checks-app soak    # the memory after 20,000 updates, on Linux
+```
 
 A `skipped` or `refused` test counts as a failure. Do not run two `blood` commands at once in one checkout.
 

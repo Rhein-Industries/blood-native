@@ -179,6 +179,7 @@ def sample_package(page, known):
         for dep, rest in deps.items():
             if ".Blood }" in rest: continue
             if dep not in known: problem(page, line, f"the repository has no package `{dep}`")
+            elif GRANTS.get(dep, "") not in rest: problem(page, line, f"an app that uses `{dep}` has to write{GRANTS[dep].removeprefix(',')}")
             elif (path := re.search(r'path: "([^"]+)"', rest)) and path.group(1) != known[dep]:
                 problem(page, line, f"`{dep}` is in {known[dep]}, not in {path.group(1)}")
         if code:

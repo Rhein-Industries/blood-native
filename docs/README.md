@@ -54,8 +54,8 @@ Then:
 - [Architecture](architecture.md): how an update travels from your state to the screen
 - [What works where](../README.md#what-works-where): the state of each platform
 - `examples/`: a counter, a task list, an app that works in the background, and a gallery of all components
-- `blood show NAME`, for example `blood show base.select`: the documentation of any function
+- `blood show NAME`, for example `blood show base.select`: the comment and the code of anything public
 - [Notes for contributors](dev/README.md)
 
 Guides for styling, layout, lists, forms, accessibility and packaging are not written yet. Until then the comments in the
-code are the reference: components, their options and most other functions have one.
+code are the reference; most public names have one.

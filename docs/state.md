@@ -131,6 +131,32 @@ position and a running transition, and so does the state a component keeps for i
   the form's components kept.
 - Wrapping a node in another container changes its path. It is made anew once.
 
+## Testing it
+
+State, `draw` and `on` need no window. `rig` runs them and does what a user would:
+
+```blood
+impl rig.App<Msg> for State {
+    fn draw(s: Self, mut v: native.View<Msg>) { draw(s, mut v) }
+    fn on(mut s: Self, move msg: Msg, mut cx: native.Cx<Msg>) { on(mut s, move msg, mut cx) }
+}
+
+test "a note is added, ticked off and removed" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<State, Msg>(State {})
+        r.move_focus(native.id(["page", "draft"]))
+        r.type("Buy milk\n")
+        assert r.has_text("Buy milk") && r.has_text("1 to do")
+        r.press(["page", "note-1", "done"])
+        assert r.has_text("0 to do")
+        r.press(["page", "note-1", "remove"])
+        assert !r.shows(["page", "note-1"])
+    }
+}
+```
+
+[Your first app](first-app.md#test-it) says where tests go, [Components](components.md#testing-one) what else the rig can do.
+
 ## Larger apps
 
 Give each part of the app its own state, messages, `draw` and `on`, and hold them in the parent:
@@ -224,6 +250,8 @@ pub fn on_draft(mut s: Draft, move msg: DraftMsg, mut cx: native.Cx<DraftMsg>) {
 |---|---|
 | a signal | a field of the state |
 | `computed`, a memo | a function of the state |
+| a linked signal | set both fields in `on`: the options, and the choice that goes with them |
+| `batch`, `untracked` | nothing: one message is one update, and reading a field subscribes to nothing |
 | an effect | the line in `on` that changes the value, or `v.on_change` |
 | a resource | a `work.Load` in the state ([Loading a value](background-work.md#loading-a-value)) |
 | a context | a parameter, or `v.hand_down` |

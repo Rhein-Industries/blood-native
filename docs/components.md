@@ -26,7 +26,8 @@ They all follow one pattern:
 - The value goes in, and the new one comes back as a message. The app owns it.
 - `style` changes the look, `label` is what a screen reader says.
 
-`blood show base.input` prints the signature, and `blood run gallery.main` in this repository shows them all.
+`blood show base.input` prints the comment and the code of one, `blood map --sig base` the signatures of all, and
+`blood run gallery.main` in a checkout of this repository shows them on screen.
 
 `native` has widgets of its own, drawn by the platform: `v.button`, `v.checkbox`, `v.switch`, `v.slider`, `v.progress`,
 `v.spinner`. They look like the rest of the system. Those of `base` look the same everywhere and follow the theme.
@@ -185,7 +186,16 @@ test "a section opens and its content works" {
 }
 ```
 
-`r.key("Enter")`, `r.move_focus(id)`, `r.wait(300.0)` and `r.has_text("Save")` act and look like a user;
-`packages/rig/rig.blood` has all of them.
+The rig acts and looks like a user:
+
+| Call | What it does |
+|---|---|
+| `r.press(path)`, `r.click(at)`, `r.tap(at)`, `r.drag(from, to)` | presses a node, or a place in the window: `r.center(path)` |
+| `r.move_focus(id)`, `r.type(text)`, `r.key("Escape")` | goes to the node `native.id(path)`, types there, presses a key |
+| `r.wait(300.0)` | lets time go by |
+| `r.shows(path)`, `r.has_text("Save")`, `r.access(path)` | whether a node is there, whether a text is, and what a screen reader is told |
+| `r.app.state` | the state |
+
+`r.send(id, input)` stands for whatever else a platform reports. `blood map --sig rig` lists everything.
 
 A passing test says nothing about the look. Run the app and look at it, in light and dark and in a small window.

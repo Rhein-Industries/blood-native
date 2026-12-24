@@ -28,7 +28,7 @@ pub fn View.part<Msg, Own>(mut v: View<Msg>, wrap: (move Own) -> Msg, body: (mut
     let part = View<Own> {
         mem: std.mem.replace(mut v.mem, Memory.new()), nodes: std.mem.take(mut v.nodes), index: std.mem.replace(mut v.index, Map.new()),
         copies: std.mem.replace(mut v.copies, Map.new()), open: std.mem.take(mut v.open), inherited: std.mem.take(mut v.inherited),
-        scopes: std.mem.take(mut v.scopes), handed: std.mem.take(mut v.handed), layers: v.layers, palette: v.palette, texts: v.texts, shut: v.shut,
+        scopes: std.mem.take(mut v.scopes), handed: std.mem.take(mut v.handed), wraps: std.mem.take(mut v.wraps), layers: v.layers, palette: v.palette, texts: v.texts, shut: v.shut,
         event: std.mem.replace(mut v.event, .None), had_event: v.had_event, is_picture: v.is_picture, pressing: v.pressing, pressed: v.pressed, path: std.mem.take(mut v.path),
         plan: std.mem.replace(mut v.plan, Plan {}), key_place: v.key_place, act_place: v.act_place, ran: v.ran, looked: v.looked, sent: [],
     }
@@ -36,7 +36,7 @@ pub fn View.part<Msg, Own>(mut v: View<Msg>, wrap: (move Own) -> Msg, body: (mut
     // Every `open` in it needs its `close`.
     assert part.open.len() == depth
     let View {
-        mem, nodes, index, copies, open, inherited, scopes, handed, layers, palette, texts, shut, event: left, path, plan, keyed, acted, key_place, act_place,
+        mem, nodes, index, copies, open, inherited, scopes, handed, wraps, layers, palette, texts, shut, event: left, path, plan, keyed, acted, key_place, act_place,
         ran, looked, sent, gone, ..
     } = move part
     // What stops an event stops it for everybody.
@@ -63,6 +63,7 @@ pub fn View.part<Msg, Own>(mut v: View<Msg>, wrap: (move Own) -> Msg, body: (mut
     v.inherited = move inherited
     v.scopes = move scopes
     v.handed = move handed
+    v.wraps = move wraps
     v.layers = layers
     v.palette = palette
     v.texts = texts
@@ -172,7 +173,7 @@ priv struct Handed { name: str, value: Local }
 /// The nodes declared so far right in the container being filled, first to last. Overlays do not count.
 pub fn View.children<Msg>(v: View<Msg>) -> Vec<u64> {
     let up = v.open[v.open.len() - 1]
-    [v.nodes[i].id for i in up + 1..v.nodes.len() if v.nodes[i].up == up && v.nodes[i].parent != 0]
+    [v.nodes[i].id for i in v.in_order(up + 1) if v.nodes[i].up == up && v.nodes[i].parent != 0]
 }
 
 /// Puts the node `id`, declared before in the container being filled, into a new container called `key`
@@ -188,26 +189,56 @@ pub fn View.wrap<Msg>(mut v: View<Msg>, id: u64, key: str, move s: style.Style, 
     let .Some(at) = v.index.lookup(id) else { return .None }
     if at <= up || v.nodes[at].up != up || v.nodes[at].parent == 0 { return .None }
     let around = v.add(key, .View, move s, .None, 0, move access)
-    let .Some(made) = v.nodes.try_pop() else { return .None }
-    let waiting: Option<Node> = .Some(move made)
-    let all = std.mem.take(mut v.nodes)
-    v.nodes = Vec.with_capacity(all.len() + 1)
-    for n in move all {
-        let node = move n
-        if node.id == id {
-            if std.mem.replace(mut waiting, .None) is .Some(w) {
-                v.index.insert(around, at)
-                v.nodes.push(w)
-            }
-            node.up = at
-            node.parent = around
-            node.owner = around
-        } else if node.up >= at { node.up += 1 }
-        // Everything behind it moves back by one.
-        if v.nodes.len() > at { v.index.insert(node.id, v.nodes.len()) }
-        v.nodes.push(move node)
-    }
+    let i = v.nodes.len() - 1
+    v.nodes[at].up = i
+    v.nodes[at].parent = around
+    v.nodes[at].owner = around
+    v.wraps.push(Wrap { node: at, around: i })
     .Some(around)
+}
+
+/// A node and the container that `wrap` put around it, by their places in `View.nodes`. The container stands
+/// behind the node until the one that both are in is closed: moving all that comes after it for each of many
+/// would take long.
+@derive(Copy) priv struct Wrap { node: u64, around: u64 }
+
+/// The places in `nodes` from `from` on, each container before what is in it.
+fn View.in_order<Msg>(v: View<Msg>, from: u64) -> Vec<u64> {
+    let end = v.nodes.len()
+    if v.wraps.is_empty() { return [i for i in from..end] }
+    let around: Vec<u64> = [0 for _ in from..end]
+    let wraps: Vec<bool> = [false for _ in from..end]
+    for w in v.wraps { if w.node >= from { around[w.node - from] = w.around; wraps[w.around - from] = true } }
+    let out: Vec<u64> = Vec.with_capacity(end - from)
+    let chain: Vec<u64> = []
+    for i in from..end {
+        if wraps[i - from] { continue }
+        let at = i
+        while around[at - from] != 0 { at = around[at - from]; chain.push(at) }
+        while chain.try_pop() is .Some(outer) { out.push(outer) }
+        out.push(i)
+    }
+    move out
+}
+
+/// Moves the containers of `wrap` in the node at `within` to where they belong.
+fn View.place_wraps<Msg>(mut v: View<Msg>, within: u64) {
+    let from = within + 1
+    if v.wraps.is_empty() { return }
+    if v.wraps[v.wraps.len() - 1].node < from { return }
+    let order = v.in_order(from)
+    let place: Vec<u64> = [0 for _ in order]
+    for k in 0..order.len() { place[order[k] - from] = from + k }
+    // From the last to the first.
+    let old: Vec<Option<Node>> = Vec.with_capacity(order.len())
+    while v.nodes.len() > from { old.push(v.nodes.try_pop()) }
+    for i in order {
+        let .Some(n) = std.mem.replace(mut old[order.len() - 1 - (i - from)], .None) else { continue }
+        if n.up >= from { n.up = place[n.up - from] }
+        if v.nodes.len() != i { v.index.insert(n.id, v.nodes.len()) }
+        v.nodes.push(move n)
+    }
+    v.wraps.retain { w => w.node < from }
 }
 
 // ---- state of a component's own type ----

@@ -1,0 +1,74 @@
+# Unfinished work
+
+This branch only keeps work safe that has not landed on `nsh-port` yet. It is not tested as a whole and not meant to be used.
+Every line is a branch or a snapshot of a half-done folder; get one back with `git branch NAME HASH`.
+
+- `heads/port/bundler` 06da2c7975d3742948358f449c8596026dafee51 — Say what a package asks to be allowed, and what allows it.
+- `heads/port/c-chrome` fb902c647d2da4591ea77816c3b217d4c59d2c33 — Merge the reviewed menus into port/c-chrome
+- `heads/port/c-combobox` 7d3fa795d587531546efb0d34dca50e799a92a16 — Start the titles of sections, lists and options where reading starts, and let the combobox page fit a narrow w
+- `heads/port/c-dates` 6c7c9366b8ab07274ae5a346dc47a7ac8be5125e — Merge the finished core into the date components
+- `heads/port/c-diff` d8abe27a6f0afa57050f0c5774b420858c23baa8 — Give the sideways bar of a diff its own room, so that it does not cover the buttons of a note
+- `heads/port/c-dnd` 1b866ea2cbf953fa92cbec0c602354786f897322 — Repair drag and drop: things and targets inside each other or with the same key, keys that reach every target 
+- `heads/port/c-dock` 9266a3606f0e2e434033a5f44b07e574ae6d9b86 — Repair the dock: drags whose tab or handle is gone end, tabs stay in sight, bars start at the right from right
+- `heads/port/c-editor` 3e932146930fc2eb2169b290dce7f95b3e282dec — Merge branch 'core' into port/c-editor
+- `heads/port/c-hover` 4bce51a226fc22756e6ba98934e2192829577453 — Give the values of a core test names of their own
+- `heads/port/c-inputs` b13e951cac5d0ff5e9db9559f167b8d88ca64bdb — Merge nsh-port into port/c-inputs
+- `heads/port/c-keys` 0cfaef1704d110415b0658302d401578fd2647a3 — Repair what a second look at the shortcut input, list, sheet and settings found, from arrow keys and lost mess
+- `heads/port/c-list` 62246ed263841efbe391dc37230a95d0ed3b768b — Merge core into port/c-list, which has View.scroller itself now
+- `heads/port/c-menus` bbd1469ab6cd056e2e5412f7cc162a80777e685d — Say what becomes of a context menu that the app holds open
+- `heads/port/c-panes` 606b432a8fa6b0e8ac1eacafb7f59809f109aed7 — Repair the panel groups, the split view and the sidebar: drags cut short, twin keys and titles, narrow groups 
+- `heads/port/c-pickers` 23040f129bed8f1a07f0b8d8b7e469ca041b3436 — Merge nsh-port into port/c-pickers
+- `heads/port/c-plot` 8c0a24c3d5b3c0da0f544fd4217777945ad74ef1 — Merge core into port/c-plot
+- `heads/port/c-rich` 93991cbf0232ce9acc56c86ee7fd43e563cc2110 — Let a finger scroll over the rich text editor without moving its cursor, take the word it is held on, and colo
+- `heads/port/c-scrolling` d2d3ae09e897a1467fadca2ae8b08d7dbc3c6c40 — Let a scroll area that can be refreshed take the pointer only at its top, so that a finger scrolls it everywhe
+- `heads/port/c-sheets` 218615616555d3e23ec221aae1a54c8b8e34a2d9 — Repair what a second look at dialogs, alerts, sheets, toasts and the updater prompt found, from long texts and
+- `heads/port/c-slider` 77f7cb0b95dfa7ab0cc5101e205fe4e90e0fe790 — Merge nsh-port into port/c-slider
+- `heads/port/c-small` d0d93ca0717d97ae8c52151f14c9cfe94153e890 — Merge nsh-port into port/c-small, with the unified core in place of what this branch had added to it
+- `heads/port/c-system` 3a1e5642998079d7a3a0777595232d7945ca1294 — Add system: what an app asks of the desktop around its window, with a Linux host in C and checks against stand
+- `heads/port/c-table` 754a17ed12565905c6862af9757175addad50289 — Merge branch 'core' into port/c-table
+- `heads/port/c-tabs` 21022dcf1a9f966752e7651f8b1d85748e7a7cbe — Repair tabs, accordion, collapsible and pagination: rows with the same key, drags whose tab goes, narrow place
+- `heads/port/c-terminal` abd8ca58ca94afe114d455b71396427b93ed7aeb — Add the terminal view with selection, search, links and mouse reports, and a gallery page that runs a real she
+- `heads/port/c-textview` dd3724bc88107cc23161d5a20c00184fb509f614 — Use what markup has for copies, search, link hints and formulas in the text view, and draw formulas typeset
+- `heads/port/c-toggles` dab95a564ea59e2f278fd249f549c75a397ad2a8 — Merge nsh-port into port/c-toggles
+- `heads/port/c-tree` 16ef0620fc11ea5888451c252f12a3201174ddf3 — Make the tree hold up when rows go away, in narrow and disabled trees, with a finger, and when the pointer lea
+- `heads/port/css` d24e9b4fe1b2cbb5cee11e3218e12f3886880c67 — Read long and odd classes in linear time, treat stacking, shadows, springs, paddings and transitions as Native
+- `heads/port/editing` d95365c84141ff13936cd467ce994cb653367d93 — Let a host put its own parser's tokens into a code view
+- `heads/port/h-android` a4b0d3cd557a7a8d281d184743d232227b9b4021 — Let the Android host's key check hold with a core that also gives Escape to the page
+- `heads/port/h-core` 20627b589d05344c1745468d65528779fb4863f6 — Merge nsh-port into port/h-core
+- `heads/port/h-macos` 1566a6805a75325a184b379ed86a89a5fe78f872 — Add the package mobile, which runs apps where the system owns the loop, and the UIKit host for it with an exam
+- `heads/port/h-testing` 8c198b9ca2f74738f270b380f69442e9bc470af4 — Compare focus in the random steps only where a view asked for it all along, as the hosts do
+- `heads/port/h-tui` 74ffe7dbe1bfba68eb5aa832a9e91c2fcb59a87f — Let what a program says on standard error be read after its app has ended, ask for the mouse in the form it is
+- `heads/port/h-web` 8fe70566da653e297b49de1c730ac4d36b1ede52 — Repair the web host after review: focus, hover and keys follow the user's input as in Native Shell, dialogs ke
+- `heads/port/h-windows` 58a28c4c85c77735bdff7c2c8f784b4f19286631 — Try as many random trees in the program for Windows as in the other one
+- `heads/port/layout` 7c5ed19b135e8282509918991516c537dca633ff — Layout: grids know lines by name, take any number of rows and stay fast with 10,000 items, and a least size no
+- `heads/port/markup` 0df47711f71ba1a8b8082a7c3e94f4eaee39ec80 — Colors more than forty further languages in code blocks, clears selections whose lines are gone, and makes sea
+- `wip/c-chrome` 55b17f5b8caa7530f20ee273fa034995d545a669 — Unfinished work of c-chrome, saved as it stood
+- `wip/c-combobox` ac9afbbc1be3614a7ef23171d3ed42643115776a — Unfinished work of c-combobox, saved as it stood
+- `wip/c-dates` 975b99edd246bd7371642f44533b3a21867d9de1 — Unfinished work of c-dates, saved as it stood
+- `wip/c-dnd` ff318cbcbe687ab24563007971fc4f1c5882f510 — Unfinished work of c-dnd, saved as it stood
+- `wip/c-editor` 8e4f8591507638b85d57c2c80084a56c8048fc98 — Unfinished work of c-editor, saved as it stood
+- `wip/c-hover` e5f9606c533377a49c5ec170f9fc030e99a7df2a — Unfinished work of c-hover, saved as it stood
+- `wip/c-inputs` 486314d2cbc375988631d51fc31c82709494ffc1 — Unfinished work of c-inputs, saved as it stood
+- `wip/c-menus` 4f422a46c335d28221b16496da3708615e3a395e — Unfinished work of c-menus, saved as it stood
+- `wip/c-panes` 4757f56975b66b3297d62a7c08d00fc966f0d34a — Unfinished work of c-panes, saved as it stood
+- `wip/c-pickers` d0b0cd86c6d0d0fa2d3b0b426dace9f82c14e37c — Unfinished work of c-pickers, saved as it stood
+- `wip/c-plot` 97a4f7bfeb9af0760c1bd3348b6996923b8a7964 — Unfinished work of c-plot, saved as it stood
+- `wip/c-rich` f531a712289f6601351ef338dfcd0c560d6f3686 — Unfinished work of c-rich, saved as it stood
+- `wip/c-scrolling` 22755ea3ac53cc9a04d665ca6c19877346923692 — Unfinished work of c-scrolling, saved as it stood
+- `wip/c-sheets` bd826711ce26625201636551b6cb160725f71657 — Unfinished work of c-sheets, saved as it stood
+- `wip/c-slider` e05762be5bba29207cc8ab6b1cfafcb00574df49 — Unfinished work of c-slider, saved as it stood
+- `wip/c-small` 939d17299727363159cbafe97a4c5bccb7de7d44 — Unfinished work of c-small, saved as it stood
+- `wip/c-system` 6fe34f299502475c0435ab913b31fb3c21cbb21b — Unfinished work of c-system, saved as it stood
+- `wip/c-table` 8e7b1aad91fbebfbf093b8bd3d964ec48674dfa0 — Unfinished work of c-table, saved as it stood
+- `wip/c-tabs` a241383e9c4083a8b0bd1cf67dad55a50985563c — Unfinished work of c-tabs, saved as it stood
+- `wip/c-terminal` 88f27f7dd710dbc9e64982e533c5ce64f44ab086 — Unfinished work of c-terminal, saved as it stood
+- `wip/c-textview` fc829196959f238c609339a75e786efa5a867cd1 — Unfinished work of c-textview, saved as it stood
+- `wip/c-toggles` e2e0f30d1d8839370726b262ae6ae34ba3c625af — Unfinished work of c-toggles, saved as it stood
+- `wip/c-tree` 1f1eada9ba390d5b7efac04796779cbd020ab5d8 — Unfinished work of c-tree, saved as it stood
+- `wip/core` 5d5b7d67906139d61030a9a6d6a2056484e655a2 — Unfinished work of core, saved as it stood
+- `wip/editing` 69b43622f39ae00fdadcebe4dfa0e5ed6fd56fd2 — Unfinished work of editing, saved as it stood
+- `wip/h-core` 98b2aeaf4e34464a8abb56c9afc743b2ffc57a27 — Unfinished work of h-core, saved as it stood
+- `wip/h-testing` c559360a58c016379a50957eca4f361109942b5c — Unfinished work of h-testing, saved as it stood
+- `wip/richtext` 6b414277cb2461d92d25b6372766f7eadcdbf3e2 — Unfinished work of richtext, saved as it stood
+- `wip/w-background-work` 4fa50cc326b311e39e481910f5742ea4e1322fbb — Unfinished work of w-background-work, saved as it stood
+- `wip/w-core-app-life-structure-surroundings` fb03b0a6e15cdee229f6f874d2ee5f43b4db17a3 — Unfinished work of w-core-app-life-structure-surroundings, saved as it stood

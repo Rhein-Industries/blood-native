@@ -231,7 +231,9 @@ static char *css_of(BnTextStyle t, uint32_t hint) {
 }
 
 static void load_sheet(void) {
-    GString *all = g_string_new(".bn-plain, .bn-plain text { background: none; } .bn-plain { padding: 0; min-height: 0; }\n");
+    GString *all = g_string_new(".bn-plain, .bn-plain text { background: none; } .bn-plain { padding: 0; min-height: 0; }\n"
+        /* Themes color what is selected in an entry, not in a GtkText on its own. */
+        ".bn-plain > selection { background-color: alpha(@theme_selected_bg_color, 0.35); }\n");
     GHashTableIter i;
     gpointer r;
     g_hash_table_iter_init(&i, rules);

@@ -85,7 +85,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/surfaces` | Dialogs, sheets, alerts and toasts as plain state and geometry |
 | `packages/tables` | A data table's model: columns, sorting, selection, scrolling, editing and copying, without drawing |
 | `packages/termview` | The model of a terminal view |
-| `packages/textview` | What a text view knows besides drawing: a document's texts with their marks, the selection across them, search matches, formulas as readable text, and parts of a document written as Markdown and HTML |
+| `packages/textview` | What a text view knows besides drawing: a document's texts with their marks, the selection across them, and what an update leaves as it was |
 | `packages/theme` | Design tokens with a light and a dark value, themes in shadcn's format, Tailwind's scales, and the ready-made look of the base controls |
 | `packages/updater` | Signed self-updates for packaged apps: feeds, downloads, patches, installation, the prompt |
 

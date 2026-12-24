@@ -395,7 +395,8 @@ static void change_window(const char *tag, In *in) {
     case BOUNDS: {
         State s = state_now();
         double x = in_place(in), y = in_place(in), width = in_place(in), height = in_place(in);
-        lay(NORMAL, isnan(x) ? s.x : x, isnan(y) ? s.y : y, isnan(width) ? s.width : width, isnan(height) ? s.height : height);
+        /* One that fills the screen goes on to, and has these when it goes back. */
+        lay(s.mode, isnan(x) ? s.x : x, isnan(y) ? s.y : y, isnan(width) ? s.width : width, isnan(height) ? s.height : height);
         break;
     }
     case PLACEMENT: {

@@ -260,6 +260,9 @@ static void page_window(void) {
     check("what is not given stays", near_to(now.x, 140) && near_to(now.w, 500) && near_to(now.h, 330), "%s", words(now));
     now = change(0, mode_large);
     check("it gets large", now.mode == 1 && IsZoomed(w) && near_to(now.w, 500) && near_to(now.x, 140) && now.at[2] > 520, "%s", words(now));
+    now = change(3, some_bounds);
+    check("a size for a large one is what it goes back to", now.mode == 1 && IsZoomed(w) && near_to(now.w, 420) && near_to(now.x, 140), "%s", words(now));
+    now = change(3, only_width);
     now = change(1, NULL);
     check("is put away", now.minimized && !now.visible && now.mode == 1 && IsIconic(w), "%s", words(now));
     now = change(2, NULL);

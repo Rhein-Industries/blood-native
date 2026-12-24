@@ -1,0 +1,135 @@
+// Ported from nsh crates/nsh-base/src/editor/diagnostics.rs, hooks.rs and state.rs beside it
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace codeedit
+
+priv fn says(start: u64, end: u64, message: str, severity: Severity) -> Mark<Diagnostic> {
+    Mark { range: sp(start, end), item: Diagnostic { message: message.clone(), severity } }
+}
+
+priv fn tagged(start: u64, end: u64, severity: Severity, move tags: Vec<DiagnosticTag>) -> Mark<Diagnostic> {
+    Mark { range: sp(start, end), item: Diagnostic { message: "", severity, tags: move tags } }
+}
+
+test "the worst diagnostic of each line" {
+    let text = editing.Rope.new("one\ntwo\nthree\nfour")
+    let marks = Marks.new<Diagnostic>([
+        says(0, 1, "", .Hint), says(2, 3, "", .Warning), says(4, 10, "", .Info), says(5, 6, "", .Error),
+        says(14, 14, "", .Hint),
+    ])
+    assert line_severities(marks, text, 0, 4) == [
+        LineSeverity { line: 0, severity: .Warning }, LineSeverity { line: 1, severity: .Error },
+        LineSeverity { line: 3, severity: .Hint },
+    ]
+    // One over two lines counts on the first alone.
+    assert line_severities(marks, text, 2, 1).is_empty()
+    assert line_severities(marks, text, 1, 1) == [LineSeverity { line: 1, severity: .Error }]
+    assert line_severities(marks, text, 9, 1).is_empty()
+}
+
+test "an empty diagnostic marks the char beside it" {
+    let text = editing.Rope.new("a中\n")
+    assert marked_range(text, sp(1, 1)) == sp(1, 4)
+    assert marked_range(text, sp(0, 2)) == sp(0, 2)
+    // At the line's end the one before, on an empty line none.
+    assert marked_range(text, sp(4, 4)) == sp(1, 4)
+    assert marked_range(text, sp(5, 5)) == sp(5, 5)
+    // Whole clusters.
+    assert marked_range(editing.Rope.new("e\u{301}x"), sp(0, 0)) == sp(0, 3)
+}
+
+test "the diagnostics of a char" {
+    let text = editing.Rope.new("let foo = bar;\n")
+    let marks = Marks.new<Diagnostic>([
+        says(4, 7, "unused", .Warning), says(10, 10, "at bar", .Warning), says(14, 14, "at the end", .Warning),
+    ])
+    assert diagnostics_at(marks, text, 5) == [0]
+    assert diagnostics_at(marks, text, 7).is_empty()
+    assert diagnostics_at(marks, text, 10) == [1]
+    assert diagnostics_at(marks, text, 11).is_empty()
+    assert diagnostics_at(marks, text, 13) == [2]
+}
+
+test "tagged diagnostics fade and strike their text" {
+    let text = editing.Rope.new("let unused = old();\nkeep\nfirst\nsecond\nthird\n")
+    let marks = Marks.new<Diagnostic>([
+        tagged(4, 10, .Hint, [.Unnecessary]), tagged(13, 16, .Warning, [.Deprecated]), tagged(4, 6, .Info, [.Deprecated]),
+        tagged(20, 24, .Error, []), tagged(27, 40, .Hint, [.Unnecessary]),
+    ])
+    let faded = TextNote { faded: true }
+    assert note_runs(marks, text, text.line_range(0)) == [
+        NoteRun { range: sp(4, 6), note: TextNote { severity: .Some(.Info), faded: true, struck: true } },
+        NoteRun { range: sp(6, 10), note: faded },
+        NoteRun { range: sp(13, 16), note: TextNote { severity: .Some(.Warning), struck: true } },
+    ]
+    let wavy = TextNote { severity: .Some(.Error) }
+    assert note_runs(marks, text, text.line_range(1)) == [NoteRun { range: sp(20, 24), note: wavy }]
+    // One over several lines shows on each, up to where it ends.
+    assert note_runs(marks, text, text.line_range(2)) == [NoteRun { range: sp(27, 30), note: faded }]
+    assert note_runs(marks, text, text.line_range(3)) == [NoteRun { range: sp(31, 37), note: faded }]
+    assert note_runs(marks, text, text.line_range(4)) == [NoteRun { range: sp(38, 40), note: faded }]
+    // An empty one at the line's end shows under the char before it.
+    let end = Marks.new<Diagnostic>([says(24, 24, "", .Error)])
+    assert note_runs(end, text, text.line_range(1)) == [NoteRun { range: sp(23, 24), note: wavy }]
+}
+
+test "of two diagnostics the more serious draws the line" {
+    let error = TextNote { severity: .Some(.Error) }
+    let info = TextNote { severity: .Some(.Info), struck: true }
+    let both = TextNote { severity: .Some(.Error), struck: true }
+    assert error.with(info) == both && info.with(error) == both
+    assert TextNote {}.with(error) == error && error.with(TextNote {}) == error
+    assert Diagnostic { message: "", severity: .Hint }.note() == TextNote { severity: .Some(.Hint) }
+}
+
+/// What `note_runs` gives, char by char: no run is found by itself.
+priv fn assert_notes(marks: Marks<Diagnostic>, text: editing.Rope, range: editing.Span) {
+    let runs = note_runs(marks, text, range)
+    for i in 1..runs.len() {
+        let touch = runs[i - 1].range.end == runs[i].range.start
+        assert runs[i - 1].range.end <= runs[i].range.start && !(touch && runs[i - 1].note == runs[i].note)
+    }
+    for at in range.start..range.end {
+        let expected: Option<TextNote> = .None
+        for one in marks.all().view_of() {
+            if marked_range(text, one.range).contains(at) {
+                let note = one.item.note()
+                expected = .Some(if expected is .Some(so_far) { so_far.with(note) } else { note })
+            }
+        }
+        let shown: Option<TextNote> = .None
+        for run in runs {
+            assert !run.range.is_empty()
+            if run.range.contains(at) {
+                shown = .Some(run.note)
+            }
+        }
+        assert shown == expected
+    }
+}
+
+test "diagnostics over each other show the worst all along" {
+    let dice = Dice { state: 0x853c49e6748fea9b }
+    let text = editing.Rope.new("abcdefgh\nijklmnop\n\nqrst")
+    for _ in 0..200 {
+        let list: Vec<Mark<Diagnostic>> = []
+        for _ in 0..roll(mut dice, 8) {
+            let start = roll(mut dice, 24)
+            let end = std.num.min(start + roll(mut dice, 10), 24)
+            let severity = [Severity.Error, .Warning, .Info, .Hint][roll(mut dice, 4)]
+            let tags: Vec<DiagnosticTag> = if roll(mut dice, 3) == 0 { [DiagnosticTag.Unnecessary] } else { [] }
+            list.push(tagged(start, end, severity, move tags))
+        }
+        let marks = Marks.new(move list)
+        for line in 0..text.line_count() {
+            assert_notes(marks, text, text.line_range(line))
+        }
+        assert_notes(marks, text, sp(3, 13))
+    }
+}
+
+test "severities of as many lines as there are" {
+    let text = editing.Rope.new("a\nb\nc")
+    let marks = Marks.new<Diagnostic>([says(2, 3, "", .Info), says(4, 5, "", .Error)])
+    assert line_severities(marks, text, 2, std.u64.MAX) == [LineSeverity { line: 2, severity: .Error }]
+    assert line_severities(marks, text, std.u64.MAX, 1).is_empty()
+}

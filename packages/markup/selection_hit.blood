@@ -1,0 +1,242 @@
+// Ported from nsh crates/nsh-core/src/selection.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Which text a point is in, as a browser finds it, in reading order:
+///
+/// 1. The text whose frame has the point, the one drawn last of several.
+/// 2. Below a text of a column nearer than any text on the point's row: that column. So the gaps of a
+///    column, the margin of a card, the room under a short sidebar and that in a table's cell do not
+///    lead to the text beside.
+/// 3. On the row of a text: the nearest on it.
+/// 4. Between two rows, the nearer of the texts above and below in the point's column. Above all texts
+///    their start, below all of them their end.
+namespace markup
+
+/// A text and how far it is.
+@derive(Copy, Eq)
+priv struct Near { text: u64, distance: f64 }
+
+/// How far a text may be above or below another and still be on its line, as one of another size is.
+priv const LINE_SLACK: f64 = 2.0
+
+/// The point in `frame` that is nearest to `point`.
+fn point_in(frame: layout.Rect, point: layout.Point) -> layout.Point {
+    let right = std.num.max<f64>(frame.x + frame.w, frame.x)
+    let bottom = std.num.max<f64>(frame.y + frame.h, frame.y)
+    layout.Point { x: std.num.min<f64>(std.num.max<f64>(point.x, frame.x), right), y: std.num.min<f64>(std.num.max<f64>(point.y, frame.y), bottom) }
+}
+
+priv fn bottom(frame: layout.Rect) -> f64 { frame.y + frame.h }
+
+/// How far `at` is outside of `start..end`.
+priv fn outside(at: f64, start: f64, end: f64) -> f64 { if at < start { start - at } else if at > end { at - end } else { 0.0 } }
+
+priv fn distance_x(frame: layout.Rect, point: layout.Point) -> f64 { outside(point.x, frame.x, frame.x + frame.w) }
+
+priv fn distance_y(frame: layout.Rect, point: layout.Point) -> f64 { outside(point.y, frame.y, bottom(frame)) }
+
+priv fn has_point(frame: layout.Rect, point: layout.Point) -> bool {
+    point.x >= frame.x && point.x < frame.x + frame.w && point.y >= frame.y && point.y < bottom(frame)
+}
+
+/// Whether two frames have a column in common.
+priv fn share_column(a: layout.Rect, b: layout.Rect) -> bool { a.x < b.x + b.w && b.x < a.x + a.w }
+
+/// Whether two frames have a row in common.
+priv fn share_row(a: layout.Rect, b: layout.Rect) -> bool { a.y < bottom(b) && b.y < bottom(a) }
+
+/// How far `frame` is above `point`, or below it; `None` when it is not.
+priv fn distance_beyond(frame: layout.Rect, point: layout.Point, above: bool) -> Option<f64> {
+    if above {
+        if bottom(frame) <= point.y { .Some(point.y - bottom(frame)) } else { .None }
+    } else if frame.y > point.y {
+        .Some(frame.y - point.y)
+    } else {
+        .None
+    }
+}
+
+/// The place in the texts at `point`; `None` without texts.
+fn hit<P: TextPlaces>(t: SelectionTexts, places: P, point: layout.Point) -> Option<TextPosition> {
+    let count = t.texts.len()
+    if count == 0 { return .None }
+    for i in 0..count {
+        let last = count - 1 - i
+        if has_point(t.texts[last].frame, point) { return .Some(t.place_at(places, last, point)) }
+    }
+    let covers = false
+    for text in t.texts { if distance_x(text.frame, point) == 0.0 { covers = true } }
+    let (above, below) = if covers { t.column_under(point) } else { t.column_beside(point) }
+
+    // The nearest text on the point's row, and where the row ends: the bottom of its highest text.
+    let nearest: Option<Near> = .None
+    let row_end: f64 = 0.0
+    for i in 0..count {
+        let frame = t.texts[i].frame
+        if point.y < frame.y || point.y >= bottom(frame) { continue }
+        row_end = std.num.max<f64>(row_end, bottom(frame))
+        let distance = distance_x(frame, point)
+        if nearest is .Some(best) && distance >= best.distance { continue }
+        nearest = .Some(Near { text: i, distance })
+    }
+    if nearest is .Some(row) {
+        if above is .Some(a) {
+            let frame = t.texts[a.text].frame
+            let is_own_column = !share_column(frame, t.texts[row.text].frame) && distance_x(frame, point) < row.distance && !t.is_line_end_above(a.text, row.text)
+            if is_own_column {
+                // A text that starts past the end of the row is in the next row.
+                if below is .Some(b) && b.distance < a.distance && distance_x(t.texts[b.text].frame, point) < row.distance && t.texts[b.text].frame.y < row_end { return .Some(TextPosition { text: b.text }) }
+                return .Some(t.end_of(.Mounted, a.text))
+            }
+        }
+        return .Some(t.place_at(places, row.text, point))
+    }
+
+    let (is_above_all, is_below_all) = (true, true)
+    for text in t.texts { if bottom(text.frame) > point.y { is_below_all = false } else { is_above_all = false } }
+    if is_above_all { return .Some(TextPosition {}) }
+    // Below and beside all texts: the end, as past the end of a page.
+    if is_below_all && !covers { return .Some(t.end_of(.Mounted, count - 1)) }
+    if above is .Some(a) {
+        if below is .Some(b) { return .Some(if a.distance <= b.distance { t.end_of(.Mounted, a.text) } else { TextPosition { text: b.text } }) }
+        let last = a.text
+        // Below all texts the end of the row, not that of its first cell.
+        if is_below_all { for i in a.text..count { if share_row(t.texts[i].frame, t.texts[a.text].frame) { last = i } } }
+        return .Some(t.end_of(.Mounted, last))
+    }
+    if below is .Some(b) { return .Some(TextPosition { text: b.text }) }
+    .Some(t.between_rows(point))
+}
+
+/// The place in `text` that is nearest to `point`. A part of a line that a wrap cut ends in the white
+/// space it was cut at, which is not in its frame: past the end of the frame that is taken too.
+priv fn SelectionTexts.place_at<P: TextPlaces>(t: SelectionTexts, places: P, text: u64, point: layout.Point) -> TextPosition {
+    let frame = t.texts[text].frame
+    let at = t.clamped(.Mounted, TextPosition { text, offset: places.offset_at(text, point_in(frame, point)) })
+    if point.x > frame.x + frame.w && t.continues(.Mounted, text + 1) {
+        let content = t.content(.Mounted, text)
+        if at.offset < content.len() && text_start(content, at.offset) == content.len() && find_byte(content, at.offset, '\n') == content.len() { return t.end_of(.Mounted, text) }
+    }
+    at
+}
+
+/// The texts right above and right below `point` in its column, where a text has the point's `x`.
+priv fn SelectionTexts.column_under(t: SelectionTexts, point: layout.Point) -> (Option<Near>, Option<Near>) {
+    let above: Option<Near> = .None
+    let below: Option<Near> = .None
+    for i in 0..t.texts.len() {
+        let frame = t.texts[i].frame
+        if distance_x(frame, point) != 0.0 { continue }
+        if distance_beyond(frame, point, true) is .Some(distance) { if !(above is .Some(best) && distance > best.distance) { above = .Some(Near { text: i, distance }) } }
+        if distance_beyond(frame, point, false) is .Some(distance) { if !(below is .Some(best) && distance >= best.distance) { below = .Some(Near { text: i, distance }) } }
+    }
+    // A shorter line of the column may be nearer than the wide one that has the point's `x`: the last
+    // line of a paragraph under it, a heading above it.
+    let (first_above, first_below) = (above, below)
+    if first_above is .Some(a) { above = t.nearer_in_column(point, a.text, if first_below is .Some(b) { .Some(b.text) } else { .None }, true, first_above) }
+    if first_below is .Some(b) {
+        below = t.nearer_in_column(point, b.text, if above is .Some(a) { .Some(a.text) } else { .None }, false, first_below)
+    } else if above is .Some(a) {
+        below = t.nearer_in_column(point, a.text, .None, false, .None)
+    }
+    if first_above is .None && below is .Some(b) { above = t.nearer_in_column(point, b.text, .None, true, .None) }
+    (above, below)
+}
+
+/// The texts above and below `point` in the column that is nearest to it, where no text has its `x`.
+priv fn SelectionTexts.column_beside(t: SelectionTexts, point: layout.Point) -> (Option<Near>, Option<Near>) {
+    let anchor: Option<u64> = .None
+    for i in 0..t.texts.len() {
+        let frame = t.texts[i].frame
+        if frame.w <= 0.0 { continue }
+        if anchor is .Some(best) && !is_nearer(frame, t.texts[best].frame, point) { continue }
+        anchor = .Some(i)
+    }
+    let .Some(column) = anchor else { return (.None, .None) }
+    let frame = t.texts[column].frame
+    (t.nearest_in_column(point, frame, true, .None), t.nearest_in_column(point, frame, false, .None))
+}
+
+/// Whether `a` is nearer to `point` than `b`, first sideways and then up or down.
+priv fn is_nearer(a: layout.Rect, b: layout.Rect, point: layout.Point) -> bool {
+    let (across, across_b) = (distance_x(a, point), distance_x(b, point))
+    across < across_b || (across == across_b && distance_y(a, point) < distance_y(b, point))
+}
+
+/// The text above `point`, or below it, that is nearest to it in the column of `column`, `best` when
+/// none is nearer.
+priv fn SelectionTexts.nearest_in_column(t: SelectionTexts, point: layout.Point, column: layout.Rect, above: bool, best: Option<Near>) -> Option<Near> {
+    let found = best
+    for i in 0..t.texts.len() {
+        let frame = t.texts[i].frame
+        if !share_column(frame, column) { continue }
+        let .Some(distance) = distance_beyond(frame, point, above) else { continue }
+        if found is .Some(near) {
+            let (across, across_near) = (distance_x(frame, point), distance_x(t.texts[near.text].frame, point))
+            let is_better = distance < near.distance || (distance == near.distance && (across < across_near || (above && across == across_near)))
+            if !is_better { continue }
+        }
+        found = .Some(Near { text: i, distance })
+    }
+    found
+}
+
+/// The text above `point`, or below it, that is nearer than `best` in a column under `wide`. The
+/// column is that of the text nearest sideways, so that a header over two columns does not lead to the
+/// other one; it is in the column of `other`, the text on the point's other side, when that is
+/// narrower.
+priv fn SelectionTexts.nearer_in_column(t: SelectionTexts, point: layout.Point, wide: u64, other: Option<u64>, above: bool, best: Option<Near>) -> Option<Near> {
+    let column = t.texts[wide].frame
+    let narrow: Option<layout.Rect> = .None
+    if other is .Some(i) {
+        let frame = t.texts[i].frame
+        if frame.w < column.w && share_column(frame, column) { narrow = .Some(frame) }
+    }
+    let found: Option<u64> = .None
+    for i in 0..t.texts.len() {
+        let frame = t.texts[i].frame
+        if frame.w <= 0.0 || !share_column(frame, column) { continue }
+        if narrow is .Some(n) && !share_column(frame, n) { continue }
+        let .Some(distance) = distance_beyond(frame, point, above) else { continue }
+        if best is .Some(b) && distance >= b.distance { continue }
+        if found is .Some(near) {
+            let own = t.texts[near].frame
+            // Of two as near the later one above and the earlier one below.
+            if !is_nearer(frame, own, point) && !(above && !is_nearer(own, frame, point)) { continue }
+        }
+        found = .Some(i)
+    }
+    if found is .Some(i) { t.nearest_in_column(point, t.texts[i].frame, above, best) } else { best }
+}
+
+/// Whether `text` is the end of the line right above the row of `row`, and no column of its own: a
+/// text of that line is in the row's column. Past the end of the shorter of two rows a point is then
+/// still on its row.
+priv fn SelectionTexts.is_line_end_above(t: SelectionTexts, text: u64, row: u64) -> bool {
+    let row_frame = t.texts[row].frame
+    let line: Option<f64> = .None
+    for other in t.texts {
+        if !share_column(other.frame, row_frame) || bottom(other.frame) > row_frame.y { continue }
+        if line is .Some(best) && bottom(other.frame) <= best { continue }
+        line = .Some(bottom(other.frame))
+    }
+    let .Some(line_bottom) = line else { return false }
+    let frame = t.texts[text].frame
+    for i in 0..t.texts.len() {
+        let other = t.texts[i].frame
+        if i != text && bottom(other) == line_bottom && share_column(other, row_frame) && frame.y >= other.y - LINE_SLACK && bottom(frame) <= line_bottom + LINE_SLACK { return true }
+    }
+    false
+}
+
+/// The place between two rows when only texts without a width or a height are there.
+priv fn SelectionTexts.between_rows(t: SelectionTexts, point: layout.Point) -> TextPosition {
+    let above: Option<Near> = .None
+    let below: Option<Near> = .None
+    for i in 0..t.texts.len() {
+        let frame = t.texts[i].frame
+        if distance_beyond(frame, point, true) is .Some(distance) { above = .Some(Near { text: i, distance }) }
+        if below is .None && distance_beyond(frame, point, false) is .Some(distance) { below = .Some(Near { text: i, distance }) }
+    }
+    if below is .Some(b) && !(above is .Some(a) && a.distance <= b.distance) { return TextPosition { text: b.text } }
+    t.end_of(.Mounted, if above is .Some(a) { a.text } else { t.texts.len() - 1 })
+}

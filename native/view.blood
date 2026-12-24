@@ -408,30 +408,32 @@ pub fn View.on_key<Msg>(mut v: View<Msg>, key: str, move msg: Msg, mods: u32 = 0
 
 // ---- declaring ----
 
-/// Fills what a text style leaves open from the one around it.
-priv fn inherit(own: style.TextStyle, from: style.TextStyle) -> style.TextStyle {
-    let t = own.clone()
-    if t.color.is_clear() { t.color = from.color }
-    if t.size == 0.0 { t.size = from.size }
-    if t.weight == 0 { t.weight = from.weight }
-    if t.family.is_empty() { t.family = from.family.clone() }
-    if t.line_height == 0.0 { t.line_height = from.line_height }
-    if t.spacing == 0.0 { t.spacing = from.spacing }
-    if t.align == .Start { t.align = from.align }
-    if t.decoration == .None { t.decoration = from.decoration }
-    if t.case == .None { t.case = from.case }
-    if !t.italic { t.italic = from.italic }
-    move t
-}
-
 /// The text style a child gets if it sets none of its own.
 pub fn View.text_style<Msg>(v: View<Msg>) -> view style.TextStyle { v.inherited[v.inherited.len() - 1] }
 
-/// The side a text starts on, as the host reads it: hosts go by the system's language.
-priv fn View.side_of<Msg>(v: View<Msg>, a: style.TextAlign, reading: style.Reading) -> style.TextAlign {
+/// The side a text starts on, as the host reads it: hosts go by the system's language, and know only the start and
+/// the end. `spans` are for a text that goes by its own first letters.
+priv fn View.side_of<Msg>(v: View<Msg>, a: style.TextAlign, reading: style.Reading, spans: Vec<Span> = []) -> style.TextAlign {
     let rtl = match reading { .Auto => v.is_rtl(), .Ltr => false, .Rtl => true }
-    if rtl == v.mem.env.rtl { return a }
-    match a { .Start => .End, .End => .Start, other => other }
+    let right = match a {
+        .Center | .Justify => { return a }
+        .Start => rtl
+        .End => !rtl
+        .Left => false
+        .Right => true
+        .Natural => {
+            let all = ""
+            for s in spans { all.push(s.text) }
+            runs_left(all)
+        }
+    }
+    if right == v.mem.env.rtl { .Start } else { .End }
+}
+
+/// The color that the text in a box has which says `own`: what its borders and shadows take that name none.
+priv fn View.ink<Msg>(v: View<Msg>, own: style.TextStyle) -> style.Color {
+    let c = if own.color.is_clear() { v.text_style().color } else { own.color }
+    if c.is_clear() { v.palette.foreground } else { c }
 }
 
 /// Declares a node in the container being filled and returns its id. The other functions are built
@@ -444,7 +446,9 @@ pub fn View.add<Msg>(
     let id = v.claim(key)
     let up = v.open[v.open.len() - 1]
     let holder = v.nodes[up].id
-    let style.Style { box, look, reading, .. } = move s
+    let rtl = match s.reading { .Auto => v.nodes[up].box.rtl, .Ltr => false, .Rtl => true }
+    let ink = v.ink(s.text)
+    let style.Style { box, look, reading, .. } = (move s).settle(rtl, ink)
     let shape = move box
     match reading { .Auto => if v.nodes[up].box.rtl { shape.rtl = true }, .Ltr => shape.rtl = false, .Rtl => shape.rtl = true }
     // Along the way that a container scrolls there is room for everything.
@@ -457,6 +461,7 @@ pub fn View.add<Msg>(
     let filled: Content = match move content {
         .Field(f) => {
             let turned = move f
+            turned.style = (std.mem.replace(mut turned.style, style.TextStyle {})).settle(ink)
             turned.style.align = v.side_of(turned.style.align, reading)
             Content.Field(move turned)
         }
@@ -541,7 +546,7 @@ pub fn View.open<Msg>(
     mut v: View<Msg>, key: str, move s: style.Style, wants: u32 = 0, move access: Access = Access {},
     move content: Content = .None,
 ) -> u64 {
-    let text = inherit(s.text, v.text_style())
+    let text = s.text.inherit(v.text_style())
     let kind: Kind = if content is .Scroll(_) { .Scroll } else { .View }
     let id = v.add(key, kind, move s, move content, wants, move access)
     v.open.push(v.nodes.len() - 1)
@@ -590,33 +595,39 @@ pub fn View.scroll<Msg>(mut v: View<Msg>, key: str, move s: style.Style, axes: S
 /// A text in one style, which breaks lines at the width it gets. `scale` is for one that does not grow, or not
 /// all the way, with the text size that the user set.
 pub fn View.text<Msg>(mut v: View<Msg>, key: str, text: str, move s: style.Style = style.Style {}, scale: TextScale = .Auto) {
-    let spans: Vec<Span> = [Span { text: text.clone(), style: inherit(s.text, v.text_style()) }]
-    let align = v.side_of(spans[0].style.align, s.reading)
+    let own = s.text.inherit(v.text_style()).settle(v.ink(s.text))
+    let spans: Vec<Span> = [Span { text: text.clone(), style: move own }]
+    let align = v.side_of(spans[0].style.align, s.reading, spans)
     let lines = s.lines
     let wrap = !s.nowrap
-    let selectable = s.selectable
+    let selectable = s.selectable || can_select(spans[0].style)
     let _ = v.add(key, .Text, move s, .Text(Text { spans: move spans, align, lines, wrap, selectable, scale }))
 }
 
 /// Text in several styles. What a span leaves open comes from `s`, then from the container. A press
 /// on a span with a `link` opens it.
 pub fn View.rich<Msg>(mut v: View<Msg>, key: str, move text: Text, move s: style.Style = style.Style {}) {
-    let base = inherit(s.text, v.text_style())
+    let base = s.text.inherit(v.text_style())
+    let ink = v.ink(s.text)
     let t = move text
     let links = false
     for span in mut t.spans {
-        span.style = inherit(span.style, base)
+        let own = span.style.inherit(base)
+        span.style = own.clone().settle(if own.color.is_clear() { ink } else { own.color })
         if span.style.bg.is_clear() { span.style.bg = base.bg }
         if !span.link.is_empty() { links = true }
     }
     if t.align == .Start { t.align = base.align }
-    t.align = v.side_of(t.align, s.reading)
+    t.align = v.side_of(t.align, s.reading, t.spans)
     if t.lines == 0 { t.lines = s.lines }
     if s.nowrap { t.wrap = false }
-    if s.selectable { t.selectable = true }
+    if s.selectable || can_select(base) { t.selectable = true }
     let id = v.add(key, .Text, move s, .Text(move t), if links { WANTS_PRESS } else { 0 })
     if v.take(id) is .Some(.Link(url)) { v.ask(.OpenUrl(url.clone())) }
 }
+
+/// Whether a box around a text, or the text itself, lets its letters be selected.
+priv fn can_select(t: style.TextStyle) -> bool { t.letters is .Some(l) && l.view().select == .Some(true) }
 
 /// A picture. `label` says what it shows.
 pub fn View.image<Msg>(mut v: View<Msg>, key: str, move image: Image, move s: style.Style, label: str = "") {
@@ -746,7 +757,9 @@ pub fn View.field<Msg>(mut v: View<Msg>, key: str, move field: Field, move s: st
 /// `field` for components: the new text, if the event on its way is an edit of it.
 pub fn View.text_input<Msg>(mut v: View<Msg>, key: str, move field: Field, move s: style.Style) -> Option<str> {
     let i = move field
-    i.style = inherit(s.text, inherit(i.style, v.text_style()))
+    i.style = s.text.inherit(i.style.inherit(v.text_style()))
+    let hint = i.style.letters_of().hint
+    if i.hint_color.is_clear() && !hint.is_clear() { i.hint_color = hint }
     if i.hint_color.is_clear() { i.hint_color = (if i.style.color.is_clear() { style.rgb(0x808080) } else { i.style.color }).opacity(0.55) }
     let access = Access { role: .TextField, label: if i.label.is_empty() { i.hint.clone() } else { i.label.clone() }, read_only: i.read_only }
     let id = v.add(key, .Input, move s, .Field(move i), WANTS_FOCUS | WANTS_KEYS | FOCUSABLE | TAB_STOP, move access)

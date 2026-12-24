@@ -1,0 +1,42 @@
+# Writing docs
+
+A page is for a person who wants to get something done. The rules follow nsh's.
+
+## Pages
+
+1. Say what it is in one or two sentences.
+2. Show the smallest example that works.
+3. Then the details: options, limits, edge cases.
+
+- Keep sentences short, with one idea each. Read them aloud. If you would not say it to a colleague, rewrite it.
+- Name the function, the file and the platform. Use one word for one thing on all pages.
+- No advertising. A claim about speed or size needs a number, and one that you measured.
+- Say what does not work, where a reader would run into it. Never describe plans as if they were there.
+
+Every public name in the code has a `///` comment. `blood show NAME` prints it, so it has to make sense alone. Say
+what the name does not: the unit, the default, what happens at the edges.
+
+## Samples
+
+Every block marked `blood` in `README.md` and `docs/` is compiled. After a change, run:
+
+```sh
+scripts/docs.py
+blood check docs/samples/*
+blood test docs/samples/*
+```
+
+`scripts/docs.py` writes the samples of each page into a package in `docs/samples/`. Commit it: then `blood check` tells whoever
+changes the library that a sample no longer fits.
+
+- All samples of a page share one namespace, so a later one can use what an earlier one declares.
+- A sample holds whole definitions. A few statements, or code that a reader does not need, go into comments that the script
+  understands. Its first lines describe them.
+- A block that is no Blood, or is wrong on purpose, says `text`, `sh` or another language.
+
+The script also follows links and checks that files named in the text exist. `scripts/docs.py --web` asks other sites as well.
+`scripts/docs.py --app` makes the app of [Your first app](../first-app.md) in an empty folder and builds it.
+
+## Pictures
+
+Take them from a real window. Put them next to the page and describe them in the brackets: `![The counter: ...](first-app.png)`.

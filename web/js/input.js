@@ -2,15 +2,26 @@
 // What the user does, as events of the core. All listeners sit on the app's root or the window;
 // which view an event is for is looked up when it comes.
 
-import { Wants, Mod, Ev, Phase, Control, bytesBefore } from './wire.js'
+import { Kind, Wants, Mod, Ev, Phase, Control, bytesBefore } from './wire.js'
 import { composes, fieldTakes, watchField } from './field.js'
 import { slideBy } from './control.js'
+import { deselect, selected, selectAll } from './select.js'
 
 const HOLD = 500
 const SLOP = 10
+/** How long after its last event a wheel still turns what it began to turn. */
+const TURN = 200
+/** How long a paste may take from its key to the browser's own event. */
+const PASTE = 150
 
 /** Pressed alone, these leave open whether the user is at the keyboard. */
 const MODIFIERS = new Set(['Shift', 'Control', 'Alt', 'AltGraph', 'Meta', 'CapsLock', 'Fn', 'Hyper', 'Super', 'OS'])
+
+/** The letters of the keys, for keyboards of another script: Ctrl and the key with C on it is Ctrl+C everywhere. */
+function latin(code) {
+  const [, letter, digit] = /^(?:Key([A-Z])|Digit(\d))$/.exec(code) ?? []
+  return letter?.toLowerCase() ?? digit ?? ''
+}
 
 /** The app used last hears the keys pressed while nothing on the page has the focus. */
 let latest = null
@@ -39,6 +50,16 @@ export class Input {
     this.clicks = { n: 0, at: -Infinity, x: 0, y: 0 }
     this.dropping = null
     this.byTouch = false
+    /** Whether the user went into the app, by pressing or by Tab, and not on to the page around it. */
+    this.entered = false
+    /** Where the mouse is, or null. */
+    this.mouse = null
+    /** The scrolling view that the wheel turns, how, and since when. */
+    this.turning = null
+    /** The last key that went down, or null when text came without one. */
+    this.lastKey = null
+    /** What each key types without modifiers, as far as the browser or the user has shown. */
+    this.bases = new Map()
     this.stop = new AbortController()
     latest = this
   }
@@ -50,6 +71,13 @@ export class Input {
   start() {
     const { root } = this
     this.listen(root, 'pointerdown focusin', () => { latest = this }, { capture: true })
+    this.listen(document, 'pointerdown focusin', (e) => { this.entered = e.composedPath().includes(root) }, { capture: true })
+    this.listen(root, 'pointermove pointerover', (e) => { if (e.pointerType === 'mouse') this.mouse = [e.clientX, e.clientY] }, { passive: true })
+    this.listen(root, 'pointerleave', () => { this.mouse = null })
+    this.listen(root, 'copy cut', (e) => this.copied(e))
+    this.listen(document, 'paste', (e) => this.pasted(e))
+    navigator.keyboard?.getLayoutMap?.().then((map) => { for (const [code, key] of map) this.bases.set(code, key) }, () => {})
+    for (const guard of this.host.guards) guard.addEventListener('focus', () => { if (!this.leaving) this.host.post({ kind: Ev.ENTER, a: guard === this.host.guards[1] }) })
     this.listen(root, 'pointerdown', () => this.inputWith(false), { capture: true })
     this.listen(window, 'keydown', (e) => { if (!MODIFIERS.has(e.key) && !(modsOf(e) & ~Mod.SHIFT)) this.inputWith(true) }, { capture: true })
     this.listen(root, 'pointerdown', (e) => this.pressOutside(e), { capture: true })
@@ -166,7 +194,7 @@ export class Input {
     this.byTouch = e.pointerType !== 'mouse'
     if (!this.byTouch) {
       const to = this.focusing(at)
-      if (to && !to.own && this.views.focused() !== to.el) to.el.focus({ preventScroll: true })
+      if (to && !to.own && this.views.focused() !== to.target) to.target.focus({ preventScroll: true })
     }
     const v = this.wanting(at, Wants.PRESS | Wants.POINTER)
     if (!v || v.disabled || v.own || v.gone) return
@@ -227,16 +255,37 @@ export class Input {
   mouseDown(e) {
     const at = this.views.of(e.target)
     const to = this.focusing(at)
-    // The browser would also take the focus back that the app has just moved on.
-    if (to === null || (to && !to.own && this.views.focused() !== to.el && !this.byTouch)) {
-      if (!at.selectable) e.preventDefault()
+    if (to?.typing) {
+      // The field cannot be pressed itself. The keyboard on screen comes only with a focus given now.
+      e.preventDefault()
+      if (this.byTouch) this.showKeyboard(to)
       return
     }
+    // The browser would also take the focus back that the app has just moved on.
+    if (to === null || (to && !to.own && this.views.focused() !== to.el && !this.byTouch)) {
+      if (!this.selects(at)) e.preventDefault()
+      return
+    }
+    // A press beside all text ends what is selected. One on a button does not, as that may be about it.
+    if (to === undefined && at && !this.selects(at) && e.button === 0) deselect(this.views.stage)
     // The room around a field's text is the field's, too.
     if (at?.field && e.target !== at.field && e.button === 0) {
       e.preventDefault()
       at.field.focus()
     }
+  }
+
+  /** Whether the pointer selects the text in `v`. */
+  selects(v) {
+    if (v?.selectable) return true
+    return v?.kind === Kind.TEXT && this.root.classList.contains('bn-choose') && !v.el.closest('.bn-hands')
+  }
+
+  /** Gives the focus to a view to type into, and the keyboard on screen back if the user has put it away. */
+  showKeyboard(v) {
+    if (this.views.focused() !== v.target) v.target.focus({ preventScroll: true })
+    else if (navigator.virtualKeyboard) navigator.virtualKeyboard.show()
+    else if (!Number(this.host.insets().split('\x1f')[4])) this.quietly(() => { v.target.blur(); v.target.focus({ preventScroll: true }) })
   }
 
   click(e) {
@@ -257,7 +306,7 @@ export class Input {
     const pointer = e.detail > 0 && e.pointerType !== ''
     if (!v.own && pointer && this.pressed !== v) return
     this.pressed = null
-    if (pointer && at?.selectable && !getSelection().isCollapsed) return
+    if (pointer && this.selects(at) && selected(this.views.stage)) return
     this.send({ kind: Ev.PRESS, id: v.id, a: Math.max(1, e.detail), mods: modsOf(e) })
   }
 
@@ -339,12 +388,42 @@ export class Input {
   // ---- wheel and scrolling ----
 
   wheel(e) {
-    let v = this.views.of(e.target)
-    for (; v; v = v.parent) {
-      if (v.wants & Wants.WHEEL && !v.disabled) break
-      if (v.scroller && canScroll(v, e)) return
+    // A pinch on a touchpad comes as this, and would zoom an app that is the whole page.
+    if (e.ctrlKey && this.host.full) e.preventDefault()
+    const [dx, dy] = e.shiftKey && !e.deltaX ? [e.deltaY, 0] : [e.deltaX, e.deltaY]
+    const now = performance.now()
+    let t = this.turning
+    if (!t || now - t.at > TURN || t.view.gone || !t.view.el.isConnected) {
+      t = this.turning = null
+      const around = []
+      for (const v of this.views.up(this.views.of(e.target))) {
+        if (v.wants & Wants.WHEEL && !v.disabled) {
+          // Whatever scrolls further in has reached its end.
+          if (!e.ctrlKey && around.some((u) => canScroll(u, dx, dy))) break
+          this.turned(v, e)
+          return
+        }
+        if (v.scroller && v.axes) around.push(v)
+      }
+      if (e.ctrlKey) return
+      const down = Math.abs(dy) >= Math.abs(dx)
+      const along = (v) => (down ? v.axes.y : v.axes.x)
+      const view = around.find((v) => along(v) && canScroll(v, dx, dy)) ?? (down ? around.find((v) => v.axes.x && !v.axes.y && canScroll(v, dy, 0)) : undefined)
+      if (!view) return
+      // The browser moves the innermost one that goes this way, with its own ease.
+      t = this.turning = { view, sideways: down && !view.axes.y, own: view === around.find(along) }
     }
-    if (!v) return
+    t.at = now
+    if (t.own) return
+    e.preventDefault()
+    // Of what turns sideways or stands further out the browser would not take care.
+    const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? t.view.scroller.clientHeight : 1
+    const [x, y] = t.sideways ? [dx || dy, 0] : [dx, dy]
+    t.view.scroller.scrollBy({ left: x * unit, top: y * unit, behavior: e.deltaMode === 0 ? 'instant' : 'auto' })
+  }
+
+  /** A turn of the wheel that the view `v` wants itself. */
+  turned(v, e) {
     e.preventDefault()
     // A wheel comes in steps, which browsers report as multiples of 120 besides their own pixels.
     const steps = e.deltaMode !== 0 || (Math.abs(e.wheelDeltaY || e.wheelDeltaX || 1) % 120 === 0)
@@ -385,6 +464,7 @@ export class Input {
 
   /** Tells the app where the cursor of its field stands, if it asked. */
   selected() {
+    this.host.selectionChanged()
     const v = this.views.of(this.views.focused())
     if (!v?.field || !(v.wants & Wants.SELECT)) return
     const { value, selectionStart, selectionEnd } = v.field
@@ -417,11 +497,11 @@ export class Input {
     // A field always shows where one types.
     const seen = on && (this.byKey || !!v.field)
     const ring = seen && !v.own
-    v.target.classList.toggle('bn-ring', ring && !(v.told & Wants.FOCUS))
+    v.shown.classList.toggle('bn-ring', ring && !(v.told & Wants.FOCUS))
     if (!(v.told & Wants.FOCUS)) return
     this.host.post({ kind: Ev.FOCUS, id: v.id, a: on, b: seen }, (drawn) => {
       // An app that shows nothing for the focus gets the page's ring.
-      if (ring && !drawn && this.byKey && this.views.focused() === v.target) v.target.classList.add('bn-ring')
+      if (ring && !drawn && this.byKey && this.views.focused() === v.target) v.shown.classList.add('bn-ring')
     })
   }
 
@@ -436,16 +516,34 @@ export class Input {
     if (presses && p.view.told & Wants.PRESS && !p.view.gone) this.send({ kind: Ev.PRESS, id: p.view.id, a: 1 })
   }
 
+  /** What the key of `e` types without modifiers, or '' as long as nobody knows. Notes it when that shows. */
+  baseOf(e) {
+    if (Array.from(e.key).length === 1 && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.getModifierState?.('AltGraph')) this.bases.set(e.code, e.key.toLowerCase())
+    return this.bases.get(e.code) ?? ''
+  }
+
+  /** A key that comes from no keyboard, such as from one on the screen. */
+  strike(v, key, mods) {
+    if (v.gone) return
+    this.lastKey = null
+    for (const a of [1, 0]) this.host.post({ kind: Ev.KEY, id: v.id, a, mods, text: key })
+  }
+
   key(e, down) {
+    if (down) this.lastKey = null
     const focused = this.views.focused()
     const inside = !!focused && this.root.contains(focused)
     // Keys pressed in another part of the page are that part's.
-    if (!inside && (latest !== this || (focused && focused !== document.body))) return
+    if (!inside && (latest !== this || (focused && focused !== document.body && focused !== document.documentElement))) return
     this.swallowed = false
     if (composes(e) || !e.key || e.key === 'Dead' || e.key === 'Unidentified' || e.key === 'Process') return
-    const v = inside ? this.views.of(focused) : null
+    // A press beside everything gives the focus to what scrolls there, which is nothing to the app.
+    const v = inside && !focused.matches('.bn-scroller') ? this.views.of(focused) : null
     const mods = modsOf(e)
-    const enter = (e.key === 'Enter' || e.key === ' ') && !(mods & ~Mod.SHIFT)
+    const command = mods & ~Mod.SHIFT
+    const letter = Array.from(e.key).length === 1
+    const enter = (e.key === 'Enter' || e.key === ' ') && !command
+    const base = this.baseOf(e)
     if (!down && e.key === ' ' && this.space) {
       e.preventDefault()
       this.spaceUp(true)
@@ -459,6 +557,9 @@ export class Input {
         return
       }
     }
+    // Text for a view comes from its field, letter by letter or as an input method puts it together. On a Mac
+    // the Option key types, too.
+    if (v?.typing && letter && !(this.host.env.apple ? command & ~Mod.ALT : command)) return
     if (v?.field) {
       if (e.key === 'Enter' && !mods && v.field.localName === 'input') {
         e.preventDefault()
@@ -478,8 +579,12 @@ export class Input {
           return
         }
       } else if (enter) return
-    } else if (enter && focused?.matches('a[href]')) return
-    else if (v && (v.wants & (Wants.PRESS | Wants.KEYS)) === Wants.PRESS && !v.disabled && enter) {
+    } else if (enter && focused?.matches('a')) {
+      if (focused.hasAttribute('href') || !down || e.repeat) return
+      e.preventDefault()
+      if (e.key === 'Enter') focused.click()
+      return
+    } else if (v && (v.wants & (Wants.PRESS | Wants.KEYS)) === Wants.PRESS && !v.disabled && enter) {
       e.preventDefault()
       if (!down || e.repeat) return
       if (e.key === 'Enter') { this.send({ kind: Ev.PRESS, id: v.id, a: 1 }); return }
@@ -498,27 +603,100 @@ export class Input {
         return
       }
     }
-    const types = !(mods & ~Mod.SHIFT) && Array.from(e.key).length === 1
-    this.host.post({ kind: Ev.KEY, id: v?.id ?? 1n, a: down, b: e.repeat, mods, text: `${e.key}\x1f${types ? e.key : ''}` }, (_, used) => {
+    const tab = e.key === 'Tab' && !command
+    // Tab goes through the page as ever until it comes to the app.
+    if (tab && !inside && !this.entered) return
+    if (down) this.lastKey = e.key
+    // With a command key a letter of another script stands for the one that is on the same key.
+    const key = command && letter && e.key > '\x7f' ? (base && base <= '~' ? base : latin(e.code) || e.key) : e.key
+    // A paste that the app asks for now is the browser's own, for which nobody has to allow anything.
+    this.pastes = down && (command === Mod.CTRL || command === Mod.SUPER) && key.toLowerCase() === 'v' ? {} : null
+    this.host.post({
+      kind: Ev.KEY, id: v?.id ?? 1n, a: down, b: e.repeat, mods, text: `${key}\x1f${letter && !command ? e.key : ''}\x1f${e.code}\x1f${base}`,
+      over: v ? 0n : this.under(), code: tab && focused?.matches('.bn-copy a') ? linksOf(v).indexOf(focused) + 1 : 0,
+    }, (_, used) => {
+      if (this.pastes?.view) return
       if (used) e.preventDefault()
+      else if (down && command && !(mods & (Mod.SHIFT | Mod.ALT)) && key.toLowerCase() === 'a') this.takeAll(e, v, inside)
     })
-    if (down && e.key === 'Tab' && !e.defaultPrevented && !(mods & ~Mod.SHIFT)) this.tab(e)
+    this.pastes = null
   }
 
-  /** An open overlay keeps the focus inside: past its end it starts again. */
-  tab(e) {
-    // While a modal overlay is open the app itself moves the focus.
-    if (this.views.overlays().some((v) => v.wants & Wants.MODAL)) { e.preventDefault(); return }
-    const focused = this.views.focused()
-    const around = [...this.views.up(this.views.of(focused))].at(-1)
-    if (!around || !(around.layer > 0)) return
-    const stops = [...around.el.querySelectorAll('a[href], button, input, textarea, [tabindex]')]
-      .filter((el) => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden')
-    if (!stops.length) return
-    const last = e.shiftKey ? stops[0] : stops.at(-1)
-    if (focused !== last && stops.includes(focused)) return
+  /** The view under the mouse, whose surroundings the keys scroll while nothing has the focus. */
+  under() {
+    const el = this.mouse && this.root.getRootNode().elementFromPoint(...this.mouse)
+    return (el && this.root.contains(el) && this.views.of(el)?.id) || 0n
+  }
+
+  /** Ctrl+A that the app has no use for selects its text, in the dialog in front if there is one, and nothing of the page around it. */
+  takeAll(e, v, inside) {
+    if (v?.typing) { e.preventDefault(); return }
+    if (!this.host.full && !inside && !this.entered) return
     e.preventDefault()
-    ;(e.shiftKey ? stops.at(-1) : stops[0]).focus()
+    selectAll(this.views.modal()?.el ?? this.views.stage)
+  }
+
+  /** Moves the focus to the next link of the view `id`, behind the one with the number `from` or before it. */
+  focusLink(id, from, back) {
+    const v = this.views.find(id)
+    if (!v || v.told !== v.wants) return false
+    const links = linksOf(v)
+    const next = links[back ? Math.min(from - 1, links.length) - 1 : from]
+    if (!next) return false
+    next.focus()
+    return true
+  }
+
+  /** Lets the Tab at hand go on from the edge of the app, whatever of it the browser would find next. */
+  leave(back) {
+    this.leaving = true
+    this.host.guards[back ? 0 : 1].focus({ preventScroll: true })
+    this.leaving = false
+    this.entered = false
+  }
+
+  // ---- the clipboard ----
+
+  /** The app asks for what is in the clipboard, for the view `v`. */
+  paste(v) {
+    const tell = (text) => { if (!v.gone) this.send({ kind: Ev.PASTE, id: v.id, text }) }
+    const read = () => {
+      const text = navigator.clipboard?.readText?.()
+      if (!text) { tell(''); return }
+      // Browsers ask the user, or refuse.
+      text.then(tell, () => tell(''))
+    }
+    if (!this.pastes) { read(); return }
+    this.pastes.view = v
+    // The browser's own event is not far, but comes only where it thinks that something could be pasted.
+    const waiting = { tell, timer: setTimeout(() => { this.pasting = null; read() }, PASTE) }
+    this.pasting = waiting
+  }
+
+  pasted(e) {
+    const text = e.clipboardData?.getData('text/plain') ?? ''
+    if (this.pasting) {
+      e.preventDefault()
+      clearTimeout(this.pasting.timer)
+      const { tell } = this.pasting
+      this.pasting = null
+      tell(text)
+      return
+    }
+    // From the menu of the browser, or from its key where the app had no use for it.
+    const v = this.views.of(this.views.focused())
+    if (!v?.typing || !this.root.contains(v.el)) return
+    e.preventDefault()
+    this.send({ kind: Ev.PASTE, id: v.id, text })
+  }
+
+  /** Copies text of the page line by line. Fields and what the app copies itself are not concerned. */
+  copied(e) {
+    if (e.target?.matches?.('input, textarea')) return
+    const found = selected(this.views.stage)
+    if (!found || !e.clipboardData) return
+    e.preventDefault()
+    e.clipboardData.setData('text/plain', found.text)
   }
 
   // ---- drag and drop ----
@@ -545,8 +723,9 @@ export class Input {
     }
     this.dropping = null
     if (!v) return
-    if (files) this.send({ kind: Ev.DROP_FILES, id: v.id, text: [...e.dataTransfer.files].map((f) => this.host.keepFile(f)).join('\x1f') })
-    else this.send({ kind: Ev.DROP_TEXT, id: v.id, text: e.dataTransfer.getData('text/plain') || e.dataTransfer.getData('text/uri-list') })
+    const [x, y] = this.local(v, e)
+    if (files) this.send({ kind: Ev.DROP_FILES, id: v.id, a: x, b: y, text: [...e.dataTransfer.files].map((f) => this.host.keepFile(f)).join('\x1f') })
+    else this.send({ kind: Ev.DROP_TEXT, id: v.id, a: x, b: y, text: e.dataTransfer.getData('text/plain') || e.dataTransfer.getData('text/uri-list') })
   }
 
   setDropping(v) {
@@ -558,13 +737,15 @@ export class Input {
   }
 }
 
-function canScroll(v, e) {
+/** The links in the text of `v` that can be followed: by the browser, or by the app. */
+const linksOf = (v) => [...v.el.querySelectorAll('.bn-copy a')].filter((a) => a.hasAttribute('href') || v.told & Wants.PRESS)
+
+/** Whether a wheel that turns by `dx` and `dy` still moves `v`. */
+function canScroll(v, dx, dy) {
   const s = v.scroller
-  const [dx, dy] = e.shiftKey && !e.deltaX ? [e.deltaY, 0] : [e.deltaX, e.deltaY]
   const down = Math.abs(dy) >= Math.abs(dx)
   if (down ? !v.axes?.y : !v.axes?.x) return false
   const at = down ? s.scrollTop : s.scrollLeft
   const end = down ? s.scrollHeight - s.clientHeight : s.scrollWidth - s.clientWidth
-  return (down ? dy : dx) < 0 ? at > 0 : at < end - 1
+  return (down ? dy : dx) < 0 ? at > 0.5 : at < end - 1
 }
-

@@ -24,6 +24,10 @@ export const SHEET = `
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
 }
+/* An app that fills the window: the page under it neither moves, zooms nor pulls. */
+.bn-page { overscroll-behavior: none; }
+.bn-root.bn-full { touch-action: none; }
+.bn-full .bn-scroller { touch-action: pan-x pan-y; overscroll-behavior: contain; }
 .bn-root.bn-light { color-scheme: light; }
 .bn-root.bn-dark { color-scheme: dark; }
 .bn-stage {
@@ -36,15 +40,21 @@ export const SHEET = `
   position: absolute;
   box-sizing: border-box;
   margin: 0;
+  padding: 0;
   outline: none;
+  /* Headings, lists and the like look as the app says. */
+  font: inherit;
+  list-style: none;
 }
 .bn-ring, .bn-control:focus-visible { outline: 2px solid Highlight; outline-offset: 1px; }
 
-.bn-copy { overflow-wrap: anywhere; white-space: pre-wrap; }
+.bn-copy { display: block; overflow-wrap: anywhere; white-space: pre-wrap; }
 .bn-copy.bn-nowrap { white-space: pre; overflow-wrap: normal; }
 .bn-copy.bn-line { overflow: hidden; text-overflow: ellipsis; }
 .bn-copy.bn-lines { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; }
 .bn-copy.bn-selectable { -webkit-user-select: text; user-select: text; cursor: text; touch-action: auto; }
+.bn-choose .bn-copy { -webkit-user-select: text; user-select: text; }
+.bn-hands .bn-copy:not(.bn-selectable) { -webkit-user-select: none; user-select: none; }
 .bn-span { font: var(--bn-size) var(--bn-font); letter-spacing: normal; }
 .bn-copy a { color: inherit; cursor: pointer; text-decoration-line: none; }
 
@@ -101,6 +111,26 @@ export const SHEET = `
 }
 .bn-field::placeholder { color: var(--bn-hint, GrayText); opacity: 1; }
 .bn-field::-webkit-search-cancel-button, .bn-field::-webkit-search-decoration { -webkit-appearance: none; }
+
+.bn-typing {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1em;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  opacity: 0;
+  white-space: pre;
+  /* Phones zoom in on smaller text. */
+  font-size: 16px;
+  pointer-events: none;
+}
+.bn-guard { position: absolute; width: 1px; height: 1px; outline: none; pointer-events: none; }
 
 .bn-control { box-sizing: border-box; margin: 0; font: inherit; letter-spacing: inherit; }
 .bn-inside > .bn-control, .bn-inside > label { width: 100%; height: 100%; }
@@ -161,6 +191,11 @@ export const SHEET = `
   animation: bn-spin 800ms linear infinite;
 }
 .bn-inside > .bn-spinner { width: min(100%, 18px); height: auto; aspect-ratio: 1; position: absolute; inset: 0; margin: auto; }
+.bn-notice { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; box-sizing: border-box; text-align: center; }
+.bn-loading { animation: bn-appear 200ms 400ms both; pointer-events: none; }
+.bn-failed > p { margin: 0; max-width: 60ch; overflow-wrap: anywhere; color: GrayText; -webkit-user-select: text; user-select: text; }
+.bn-stopped { inset: auto 0 0; padding: 16px; background: Canvas; border-top: 1px solid color-mix(in srgb, CanvasText 22%, Canvas); }
+@keyframes bn-appear { from { opacity: 0; } }
 @keyframes bn-spin { to { transform: rotate(1turn); } }
 
 .bn-measure {

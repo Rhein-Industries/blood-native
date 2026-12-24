@@ -25,6 +25,12 @@ function clip(text, room) {
   return out
 }
 
+/** Keeps `el` within about `el.bnMax` characters. `maxlength` counts UTF-16 units, of which one has up to two, so `beforeinput` counts again. */
+export function limit(el) {
+  if (el.bnMax) el.maxLength = 2 * el.bnMax
+  else el.removeAttribute('maxlength')
+}
+
 /** Whether an input method is at work on this key. Safari says so only by the code 229. */
 export const composes = (e) => e.isComposing || (e.keyCode === 229 && (e.key === 'Enter' || e.key === 'Escape' || e.key === 'Process'))
 
@@ -32,18 +38,23 @@ export const composes = (e) => e.isComposing || (e.keyCode === 229 && (e.key ===
 export function watchField(v, send, show) {
   const el = v.field
   const changed = () => {
-    if (el.bnMax) el.maxLength = el.value.length + Math.max(0, el.bnMax - charCount(el.value))
+    // What could not be stopped below.
+    if (el.bnMax && !el.bnComposing && charCount(el.value) > el.bnMax) el.value = clip(el.value, el.bnMax)
     if (el.value === el.bnKnown) return
     el.bnKnown = el.value
     send({ kind: Ev.TEXT, id: v.id, text: el.value })
   }
   el.addEventListener('beforeinput', (e) => {
-    // `maxlength` counts UTF-16 units. Set just before an insertion, it lets in as much as fits.
     if (!el.bnMax || !e.inputType?.startsWith('insert') || e.inputType === 'insertCompositionText') return
     const text = e.data ?? e.dataTransfer?.getData('text/plain')
     if (text == null) return
     const kept = el.value.slice(0, el.selectionStart) + el.value.slice(el.selectionEnd)
-    el.maxLength = kept.length + clip(text, Math.max(0, el.bnMax - charCount(kept))).length
+    const room = Math.max(0, el.bnMax - charCount(kept))
+    if (!e.cancelable || charCount(text) <= room) return
+    e.preventDefault()
+    // As much as fits goes in, in a way that can be undone.
+    const part = clip(text, room)
+    if (part) document.execCommand('insertText', false, part)
   })
   el.addEventListener('input', changed)
   el.addEventListener('compositionstart', () => { el.bnComposing = true })

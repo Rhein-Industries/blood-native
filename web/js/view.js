@@ -1,27 +1,34 @@
 // The elements behind the nodes, and the changes an update brings.
 
-import { Kind, Wants, Reader, WIRE_VERSION, readLook, readText, readImage, readField, readControl, readAccess, indexOfByte } from './wire.js'
+import { Kind, Wants, Ev, Reader, WIRE_VERSION, readLook, readText, readImage, readField, readControl, readAccess, indexOfByte } from './wire.js'
 import { borderUsed, borderWithin, lookCss } from './look.js'
 import { fillText, textSlack, textCss, safeUrl } from './text.js'
 import { makeControl, setControl } from './control.js'
-import { setAccess } from './access.js'
+import { clearAccess, setAccess } from './access.js'
 import { replay } from './canvas.js'
 import { Bars } from './bars.js'
-import { charCount } from './field.js'
+import { limit } from './field.js'
+import { Typing } from './typing.js'
 
 const NONE = [0, 0, 0, 0]
 const FITS = ['contain', 'cover', 'fill', 'none', 'scale-down']
 
-const div = (name) => Object.assign(document.createElement('div'), { className: name })
+const make = (tag, name) => Object.assign(document.createElement(tag), { className: name })
+const div = (name) => make('div', name)
+
+/** The elements for roles that HTML has a word for, so that a reader and a search engine find the parts of the page. */
+const TAGS = { 11: 'h2', 12: 'ul', 13: 'li', 41: 'section', 42: 'nav', 45: 'article', 46: 'code', 47: 'figure' }
+/** Roles whose texts are the name or the value of one thing, and no paragraphs. */
+const NAMED = new Set([1, 2, 3, 4, 5, 10, 11, 15, 16, 19, 20, 21, 22, 27, 32, 33, 34, 37])
 
 /** One node on screen. */
 class View {
-  constructor(id, parent, kind, layer) {
+  constructor(id, parent, kind, layer, tag) {
     this.id = id
     this.parent = parent
     this.kind = kind
     this.layer = layer
-    this.el = div('bn')
+    this.el = make(tag, 'bn')
     this.el.bnView = this
     /** The element that takes the focus and that ARIA attributes go on. */
     this.target = this.el
@@ -51,6 +58,8 @@ class View {
   get disabled() { return (this.wants & Wants.DISABLED) !== 0 }
   /** The events it gets, which are none while it is disabled. */
   get told() { return this.disabled ? 0 : this.wants }
+  /** The element that shows the focus. The field to type into cannot be seen. */
+  get shown() { return this.typing ? this.el : this.target }
   /** A part that handles presses and keys by itself. */
   get own() { return !!(this.field || this.control) }
 }
@@ -62,6 +71,10 @@ export class Views {
     this.byId = new Map()
     this.canvases = new Set()
     this.drawn = 0
+    /** Views that others name in ARIA, which takes an `id` on their elements. */
+    this.named = new Set()
+    /** An overlay came, went, or keeps the rest of the page out now. */
+    this.layered = false
   }
 
   find(id) { return this.byId.get(id) ?? null }
@@ -92,15 +105,42 @@ export class Views {
     if (version !== WIRE_VERSION) throw new Error(`the app writes version ${version} of the format, this page reads ${WIRE_VERSION}`)
     for (;;) {
       const op = r.u8()
+      // What was behind a dialog has to be there again before it gets the focus.
+      if ((op === 0 || op >= 20) && this.layered) this.shutOut()
       if (op === 0) return
       this.change(op, r)
     }
   }
 
+  /** Keeps the focus, searching in the page and screen readers out of what is behind the front modal overlay. */
+  shutOut() {
+    this.layered = false
+    let behind = false
+    for (let el = this.stage.lastElementChild; el; el = el.previousElementSibling) {
+      if (el.inert !== behind) el.inert = behind
+      if (el.bnView.layer > 0 && el.bnView.wants & Wants.MODAL) behind = true
+    }
+  }
+
+  /** The front modal overlay, or null. */
+  modal() { return this.overlays().find((v) => v.wants & Wants.MODAL) ?? null }
+
+  /** The `id` of the element of the view `id`, which may be made later. */
+  nameOf(id) {
+    if (!this.named.has(id)) {
+      this.named.add(id)
+      const v = this.find(id)
+      if (v) v.el.id = this.elementId(id)
+    }
+    return this.elementId(id)
+  }
+
+  elementId(id) { return `${this.host.name}-${id}` }
+
   change(op, r) {
     // The operations up to 9 change views, the ones from 20 are commands.
     if (op === 1) return this.create(r)
-    if (op <= 9 || op === 20 || (op >= 22 && op <= 24)) {
+    if (op <= 9 || op === 20 || (op >= 22 && op <= 24) || op === 32 || op === 33) {
       const v = this.find(r.u64())
       switch (op) {
         case 2: if (v) this.remove(v); return
@@ -114,6 +154,8 @@ export class Views {
         case 20: if (v) this.focus(v); return
         case 22: if (v) this.reveal(v); return
         case 23: { const x = r.f32(), y = r.f32(), smooth = r.flag(); if (v) this.scrollTo(v, x, y, smooth); return }
+        case 32: if (v) this.host.input.paste(v); return
+        case 33: { const at = r.floats(4); v?.typing?.place(at); return }
         case 24: { const from = Number(r.u64()), to = Number(r.u64()); if (v) this.select(v, from, to); return }
         default: throw new RangeError(`no operation ${op}`)
       }
@@ -135,14 +177,45 @@ export class Views {
 
   create(r) {
     const id = r.u64(), parentId = r.u64(), after = r.u64(), kind = r.u8(), layer = r.u32()
-    r.u8() // the role, which comes again with the rest of ARIA
+    const role = r.u8()
     const parent = parentId ? this.find(parentId) : null
     if ((parentId && !parent) || this.byId.has(id)) return
-    const v = new View(id, parent, kind, layer)
+    const v = new View(id, parent, kind, layer, this.tagFor(kind, role, parent))
+    v.role = role
+    if (this.named.has(id)) v.el.id = this.elementId(id)
+    if (!parent) this.layered = true
     this.byId.set(id, v)
     parent?.children.add(v)
     this.insert(v, after)
     if (kind === Kind.SCROLL) this.host.input.watchScroll(v)
+  }
+
+  tagFor(kind, role, parent) {
+    if (kind !== Kind.VIEW && kind !== Kind.TEXT) return 'div'
+    if (TAGS[role]) return TAGS[role]
+    if (kind !== Kind.TEXT || role || parent?.el.localName === 'ul') return 'div'
+    for (const v of this.up(parent)) if (v.wants & Wants.PRESS || NAMED.has(v.role)) return 'div'
+    return 'p'
+  }
+
+  /** Puts another element in place of the one of `v`: only its level says which heading it is. */
+  retag(v, tag) {
+    const was = v.el
+    if (was.localName === tag) return
+    const el = make(tag, was.className)
+    for (const { name, value } of was.attributes) if (name !== 'style' && name !== 'class') el.setAttribute(name, value)
+    el.style.cssText = was.style.cssText
+    el.bnView = v
+    el.inert = was.inert
+    const held = was.contains(this.focused()) ? this.focused() : null
+    this.host.input.quietly(() => {
+      el.append(...was.childNodes)
+      was.replaceWith(el)
+      if (v.target === was) v.target = el
+      if (v.holder === was) v.holder = el
+      v.el = el
+      if (held) (held === was ? el : held).focus({ preventScroll: true })
+    })
   }
 
   insert(v, after) {
@@ -155,12 +228,14 @@ export class Views {
   remove(v) {
     this.forget(v)
     v.parent?.children.delete(v)
+    if (!v.parent) this.layered = true
     v.el.remove()
   }
 
   forget(v) {
     for (const c of v.children) this.forget(c)
     this.byId.delete(v.id)
+    this.named.delete(v.id)
     this.canvases.delete(v)
     v.bars?.close()
     this.host.input.forget(v)
@@ -169,6 +244,7 @@ export class Views {
 
   /** Taking an element out and putting it back would end its focus and its scrolling. */
   move(v, after) {
+    if (!v.parent) this.layered = true
     const holder = v.parent ? v.parent.holder : this.stage
     const sibling = after ? this.find(after) : null
     const before = sibling ? sibling.el.nextSibling : holder.firstChild
@@ -254,8 +330,8 @@ export class Views {
     if (v.kind === Kind.CANVAS) this.drawSoon(v)
   }
 
-  part(v, name) {
-    v.inside = div(name)
+  part(v, name, tag = 'div') {
+    v.inside = make(tag, name)
     v.el.append(v.inside)
     this.fit(v)
     return v.inside
@@ -275,12 +351,14 @@ export class Views {
   }
 
   setText(v, t) {
-    const box = v.inside ?? this.part(v, 'bn-inside')
-    const copy = box.firstChild ?? box.appendChild(div('bn-copy'))
+    // Spans, as headings and paragraphs may hold nothing else.
+    const box = v.inside ?? this.part(v, 'bn-inside', 'span')
+    const copy = box.firstChild ?? box.appendChild(make('span', 'bn-copy'))
     // A selection in text that stays the same outlives an update.
     fillText(copy, t)
     copy.style.cssText += textSlack(t)
     v.selectable = t.selectable
+    this.setHands(v)
   }
 
   setImage(v, i) {
@@ -303,6 +381,16 @@ export class Views {
       if (uri !== i.uri || !el.src) el.src = i.uri
     }
     this.sizeImage(v)
+    if (uri !== i.uri) this.tellLoaded(v)
+  }
+
+  /** Tells an app that wants to know once the picture of `v` can be shown or cannot be read. */
+  tellLoaded(v) {
+    if (!(v.wants & Wants.LOAD) || !v.image) return
+    const { uri } = v.image
+    this.host.images.whenDone(uri, (ok) => {
+      if (!v.gone && v.image.uri === uri && v.wants & Wants.LOAD) this.host.post({ kind: Ev.LOADED, id: v.id, a: ok })
+    })
   }
 
   /** `none` and `scale-down` count the points of an image, not its pixels. */
@@ -380,8 +468,7 @@ export class Views {
       if (active) el.setSelectionRange(place(from), place(to))
     }
     el.bnKnown = el.value
-    if (el.bnMax) el.maxLength = el.value.length + Math.max(0, el.bnMax - charCount(el.value))
-    else el.removeAttribute('maxlength')
+    limit(el)
   }
 
   setControl(v, c) {
@@ -401,7 +488,10 @@ export class Views {
     const changed = wants ^ v.wants
     v.wants = wants
     if (changed & (Wants.POINTER | Wants.NO_POINTER)) this.style(v)
-    if (changed & Wants.MODAL) this.setAccess(v)
+    if (changed & Wants.MODAL) { this.setAccess(v); this.layered = true }
+    if (changed & Wants.TEXT && !v.own) this.setTyping(v)
+    if (changed & wants & Wants.LOAD) this.tellLoaded(v)
+    this.setHands(v)
     this.setTarget(v)
     this.host.input.rewanted(v)
     v.el.classList.toggle('bn-drag', (wants & Wants.WINDOW_DRAG) !== 0)
@@ -409,8 +499,37 @@ export class Views {
     if (this.focused() === v.target) v.target.blur()
   }
 
+  /** Text in what takes the pointer is not selected with it. Of a text with links only those take it. */
+  setHands(v) {
+    const taken = v.wants & (Wants.PRESS | Wants.POINTER | Wants.WINDOW_DRAG | Wants.TEXT)
+    v.el.classList.toggle('bn-hands', !!taken && !(v.kind === Kind.TEXT && v.el.querySelector('a')))
+  }
+
+  /** Gives a view that text is typed into its field, or takes it away again. */
+  setTyping(v) {
+    const on = (v.wants & Wants.TEXT) !== 0
+    if (on === !!v.typing) return
+    const held = this.focused() === v.target
+    this.host.input.quietly(() => {
+      const was = v.typing
+      v.typing = on ? new Typing(this.host, v) : null
+      v.target = on ? v.typing.el : v.el
+      if (on) v.el.removeAttribute('tabindex')
+      this.setTarget(v)
+      if (held) v.target.focus({ preventScroll: true })
+      was?.close()
+    })
+    if (on) clearAccess(v.el)
+    this.setAccess(v)
+  }
+
   /** Whether and how the focus gets to a view. */
   setTarget(v) {
+    if (v.typing) {
+      v.typing.el.disabled = v.disabled
+      v.typing.el.tabIndex = v.wants & Wants.TAB_STOP ? 0 : -1
+      return
+    }
     if (v.field || v.control) {
       if (v.field) v.field.disabled = v.disabled
       if (v.control?.input) v.control.input.disabled = v.disabled
@@ -423,7 +542,8 @@ export class Views {
 
   setAccess(v) {
     if (!v.access) return
-    setAccess(v, v.access)
+    if (v.role === 11) this.retag(v, `h${Math.min(6, v.access.level || 2)}`)
+    setAccess(v, v.access, this)
   }
 
   // ---- scrolling ----
@@ -477,8 +597,10 @@ export class Views {
 
   focus(v) {
     // An overlay without anything to focus takes the keys itself, so that they do not go to the page below.
-    if (v.layer > 0 && !v.el.hasAttribute('tabindex')) v.el.tabIndex = -1
-    v.target.focus()
+    if (v.layer > 0 && !v.typing && !v.el.hasAttribute('tabindex')) v.el.tabIndex = -1
+    v.target.focus(v.typing ? { preventScroll: true } : undefined)
+    // As on every page, Tab into a field selects what is in it.
+    if (this.host.input.lastKey === 'Tab' && v.field?.localName === 'input') v.field.select()
   }
 
   blur() {

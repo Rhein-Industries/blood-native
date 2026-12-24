@@ -82,6 +82,8 @@ export function fillText(box, t) {
       el.href = href
       if (/^https?:/.test(href)) { el.target = '_blank'; el.rel = 'noopener noreferrer' }
     }
+    // One that the app follows itself has no address the browser would take the focus to.
+    if (s.link && !href) { el.tabIndex = -1; el.setAttribute('role', 'link') }
     el.className = 'bn-span'
     el.style.cssText = textCss(s.style)
     el.textContent = s.text

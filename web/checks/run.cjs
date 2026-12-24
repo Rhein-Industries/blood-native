@@ -1,19 +1,28 @@
-// Drives the app of main.blood in Chromium with real clicks and keys, and compares what stands on
+// Drives the app of main.blood in a browser with real clicks and keys, and compares what stands on
 // the page with what the core declared. Exits 1 if anything differs.
 //
-//     node run.cjs DIR [PICTURES]
+//     [BROWSER=firefox] [ONLY=pointer,tabs] node run.cjs DIR [PICTURES]
 //
-// DIR is what web/build.sh wrote. PICTURES is a folder for screenshots. Needs Playwright.
+// DIR is what web/build.sh wrote. PICTURES is a folder for screenshots. Needs Playwright. BROWSER is chromium,
+// firefox or webkit. What only Chromium's own protocol can do, such as input methods, is left out in the others.
 
 const fs = require('fs')
 const http = require('http')
 const path = require('path')
-const { chromium } = require('playwright')
+const playwright = require('playwright')
+
+const name = process.env.BROWSER || 'chromium'
+const engine = playwright[name]
+if (!engine) { console.error(`no browser ${name}`); process.exit(2) }
+const isChromium = name === 'chromium'
 
 const [dir, pictures] = process.argv.slice(2)
 if (!dir) { console.error('usage: node run.cjs DIR [PICTURES]'); process.exit(2) }
 
-const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm' }
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.css': 'text/css' }
+const POLICY = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' blob:; base-uri 'none'"
+/** The plain page of web/, which stands in folders that serve it well or badly. */
+const whole = path.join(__dirname, '..')
 const server = http.createServer((q, s) => {
   if (q.url.startsWith('/echo')) {
     let body = ''
@@ -21,9 +30,23 @@ const server = http.createServer((q, s) => {
     return
   }
   if (q.url === '/slow') { setTimeout(() => s.end('at last'), 100); return }
+  // DejaVu's letters by another name, of which every one is as wide as the next.
+  if (q.url === '/late.ttf') { setTimeout(() => s.writeHead(200, { 'content-type': 'font/ttf' }).end(fs.readFileSync(process.env.MONO_FONT || '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf')), 200); return }
   if (q.url.startsWith('/late.svg')) {
     // After the first layout.
     setTimeout(() => s.writeHead(200, { 'content-type': 'image/svg+xml' }).end('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#00f"/></svg>'), 200)
+    return
+  }
+  const [, folder, rest] = /^\/(strict|slow-app|no-app|old)\/(.*)$/.exec(q.url) ?? []
+  if (folder) {
+    if (rest === 'app.wasm' && folder === 'no-app') { s.writeHead(404).end(); return }
+    const file = rest === 'app.wasm' ? path.join(dir, rest) : path.join(whole, rest || 'index.html')
+    // As an older browser would see a word it does not know.
+    const body = folder === 'old' && rest === 'js/native.js' ? 'let of = 1 ??= 2' : rest === 'start.js' ? String(fs.readFileSync(file)).replace("'app.wasm', root", "'app.wasm', root, { imports: { own_half() {}, own_shout() {} } }") : fs.existsSync(file) ? fs.readFileSync(file) : null
+    if (body === null) { s.writeHead(404).end(); return }
+    const send = () => s.writeHead(200, { 'content-type': TYPES[path.extname(file)], 'content-security-policy': POLICY }).end(body)
+    if (rest === 'app.wasm' && folder === 'slow-app') setTimeout(send, 1500)
+    else send()
     return
   }
   const file = path.join(dir, q.url === '/' ? 'index.html' : path.normalize(decodeURIComponent(q.url.split('?')[0])))
@@ -132,11 +155,13 @@ function helpers() {
 }
 
 async function open(browser, options = {}) {
-  const context = await browser.newContext({ viewport: { width: 700, height: 640 }, ...options })
+  // Only Chromium has these permissions. The others ask, or let a page read what it wrote itself.
+  const { permissions, ...rest } = options
+  const context = await browser.newContext({ viewport: { width: 700, height: 640 }, ...rest, ...(isChromium && permissions ? { permissions } : {}) })
   const page = await context.newPage()
   page.on('pageerror', (e) => { failed++; console.log(`FAIL  error on the page: ${e.stack}`) })
   await page.goto(`http://localhost:${server.address().port}/`)
-  await page.waitForFunction(() => window.app?.ready ?? window.app)
+  await page.waitForFunction(() => window.app?.exports)
   await page.evaluate(helpers)
   await page.evaluate((text) => { window.helperText = text }, String(helpers))
   return page
@@ -146,7 +171,7 @@ const wait = (page) => page.evaluate(() => new Promise((done) => requestAnimatio
 
 async function checkTrees(browser) {
   // The page of a real screen this dense rounds other than the emulated one.
-  const dense = await chromium.launch({ args: ['--force-device-scale-factor=1.25'] })
+  const dense = isChromium ? await engine.launch({ args: ['--force-device-scale-factor=1.25'] }) : null
   for (const [name, options, prepare, on = browser, from = 1] of [
     ['at one pixel a point', {}],
     ['at two pixels a point', { deviceScaleFactor: 2 }],
@@ -155,6 +180,7 @@ async function checkTrees(browser) {
     ['at three quarters more', { deviceScaleFactor: 1.75 }],
     ['from right to left', {}, () => { document.documentElement.dir = 'rtl' }],
   ]) {
+    if (!on) continue
     const page = await open(on, options)
     if (prepare) await page.evaluate(prepare)
     const { wrong, views } = await page.evaluate((from) => trees(from, from + 400), from)
@@ -164,7 +190,7 @@ async function checkTrees(browser) {
     check('  and nothing failed', await page.evaluate(() => failures), [])
     await page.context().close()
   }
-  await dense.close()
+  await dense?.close()
 }
 
 const state = (page) => page.evaluate(() => state())
@@ -175,6 +201,279 @@ const center = async (page, p) => { const b = await box(page, p); return [b.x + 
 const click = async (page, p, options) => page.mouse.click(...(await center(page, p)), options)
 /** Text and cursor of the field at `p`. */
 const field = (page, p) => page.evaluate((p) => { const f = view(p).field; return `${f.value}|${f.selectionStart}` }, p)
+
+/** The page of the check app with what came with the third version of the core. */
+async function openCore(browser, options) {
+  const page = await open(browser, options)
+  await page.evaluate(() => { app.exports.check_core(app.handle); app.tellEnv() })
+  await wait(page)
+  return page
+}
+
+/** The name of what has the focus: a key of a view, the text of a link, or where else it is. */
+const focusName = (page) => page.evaluate(() => {
+  const el = app.views.focused()
+  if (el.closest('.bn-copy')) return `link ${el.textContent}`
+  const v = app.views.of(el)
+  return v ? el.getAttribute('aria-label') || el.placeholder || el.textContent : el.id || el.localName
+})
+
+/** Views that draw their text themselves get what is typed, composed and pasted. */
+async function checkTyping(browser) {
+  const page = await openCore(browser, { permissions: ['clipboard-read', 'clipboard-write'] })
+  await click(page, 'page/editor')
+  const typing = () => page.evaluate(() => { const { el } = view('page/editor').typing; return [app.views.focused() === el, el.value.length, el.getBoundingClientRect().x - view('page/editor').el.getBoundingClientRect().x] })
+  check('a view that draws its text gets a field for typing', [await typing(), await log(page)], [[true, 2, 5], ['editor focus true false']])
+  await page.keyboard.type('h\u00e9y !')
+  check('  what is typed arrives as text and not as keys', [(await state(page)).typed, await log(page)], ['h\u00e9y !', []])
+  check('  the field stays empty and goes along with the caret', await typing(), [true, 2, 5 + 6 * 7])
+  await page.keyboard.press('Backspace')
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('Control+b')
+  const s = await state(page)
+  check('  other keys are keys, with their place', [s.typed, s.log.filter((l) => !l.includes('Control')).map((l) => l.replace('|b|', '||'))], ['h\u00e9y ', ['key Enter||Enter||0', 'key b||KeyB||2']])
+  await page.evaluate(() => {
+    const { el } = view('page/editor').typing
+    const edit = (inputType, data = null) => el.dispatchEvent(new InputEvent('beforeinput', { inputType, data, bubbles: true, cancelable: true }))
+    // As a keyboard on screen does it, without any key.
+    app.input.lastKey = null
+    edit('deleteContentBackward')
+    edit('insertText', 'yo')
+    edit('insertLineBreak')
+    // One that cannot be stopped.
+    el.value = '\u00a0ok\u00a0'
+    el.dispatchEvent(new InputEvent('input', { inputType: 'insertText' }))
+  })
+  const t = await state(page)
+  check('  so are the edits of a keyboard on screen', [t.typed, t.log, await typing()], ['h\u00e9yyook', ['key Enter||||0'], [true, 2, 5 + 8 * 7]])
+
+  if (isChromium) {
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send('Input.imeSetComposition', { text: 'k', selectionStart: 1, selectionEnd: 1 })
+    await cdp.send('Input.imeSetComposition', { text: '\u304b\u306a', selectionStart: 1, selectionEnd: 2 })
+    check('  an input method shows what it puts together, with its part in bytes', await log(page), ['compose k 1 1', 'compose \u304b\u306a 3 6'])
+    await cdp.send('Input.insertText', { text: '\u4eee\u540d' })
+    const u = await state(page)
+    check('  and then the text comes', [u.typed, u.log, await typing()], ['h\u00e9yyook\u4eee\u540d', ['compose \u4eee\u540d 6 6', 'compose  0 0'], [true, 2, 5 + 14 * 7]])
+    await cdp.send('Input.imeSetComposition', { text: 'x', selectionStart: 1, selectionEnd: 1 })
+    await cdp.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 })
+    check('  or not', [(await state(page)).typed, await typing()], ['h\u00e9yyook\u4eee\u540d', [true, 2, 5 + 14 * 7]])
+  }
+  await log(page)
+  // Writes to the clipboard as every browser allows it.
+  const copy = (text) => page.evaluate((text) => app.copy(text), text)
+  await copy('pasted \u00fc')
+  await page.waitForTimeout(100)
+  await page.keyboard.press('Control+v')
+  await page.waitForTimeout(300)
+  check('  a paste that the app asks for', (await log(page)).filter((l) => l.startsWith('paste')), ['paste pasted \u00fc'])
+  await page.keyboard.press('Tab')
+  check('  Tab leaves it', [await focusName(page), await log(page)], ['A', ['editor focus false false']])
+  await page.keyboard.press('Shift+Tab')
+  check('  the ring is around the view', [await log(page), await page.evaluate(() => getComputedStyle(view('page/editor').typing.el).outlineStyle)], [['editor focus true true'], 'none'])
+  await page.context().close()
+}
+
+/** Tab goes in the order the app declared, by the links in texts, and in and out of the app. */
+async function checkTabs(browser) {
+  const page = await openCore(browser)
+  await page.evaluate(() => {
+    const before = document.createElement('button')
+    before.id = 'before'
+    before.textContent = 'before'
+    document.body.prepend(before)
+  })
+  const go = async (key, n) => { const out = []; for (let i = 0; i < n; i++) { await page.keyboard.press(key); out.push(await focusName(page)) } return out }
+  await page.focus('#before')
+  const order = ['Editor', 'A', 'B', 'link one', 'link two', 'C', 'Choose']
+  check('Tab comes in at the start, goes as declared, stops at links and goes on behind the app', await go('Tab', 8), [...order, 'beside'])
+  check('  and back again', await go('Shift+Tab', 8), [...order.reverse(), 'before'])
+  await page.focus('#beside')
+  await go('Shift+Tab', 1)
+  await page.keyboard.press('Enter')
+  await wait(page)
+  check('a dialog takes it', [await focusName(page), (await state(page)).front], ['X', 'true'])
+  check('  and keeps it', await go('Tab', 2), ['X', 'X'])
+  const behind = () => page.evaluate(() => [...app.views.stage.children].map((el) => el.inert))
+  check('  what is behind it is out of reach', [await behind(), await page.evaluate(() => { view('page/order/a').el.focus(); return app.views.of(app.views.focused()).id === id('page/order/a') })], [[true, false], false])
+  await page.keyboard.press('Escape')
+  await wait(page)
+  check('  until it closes', [await behind(), await focusName(page)], [[false], 'Choose'])
+  check('  nobody hears of any other key', await page.evaluate(() => failures), [])
+  await page.context().close()
+}
+
+/** Keys on other keyboards, and the areas that keys and the wheel scroll. */
+async function checkKeys(browser) {
+  const page = await openCore(browser)
+  await page.mouse.click(300, 500)
+  const press = (init) => page.evaluate((init) => {
+    const e = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init })
+    document.body.dispatchEvent(e)
+    return e.defaultPrevented
+  }, init)
+  check('a shortcut on a Russian keyboard', [await press({ key: '\u044f', code: 'KeyZ', ctrlKey: true }), await log(page)], [true, ['undo']])
+  await press({ key: 'z', code: 'KeyY' })
+  check('  on a German one', [await press({ key: 'z', code: 'KeyY', ctrlKey: true }), await log(page)], [true, ['undo']])
+  check('  another key with it is left to the browser', [await press({ key: 'y', code: 'KeyZ', ctrlKey: true }), await log(page)], [false, []])
+  await page.keyboard.down('ShiftLeft')
+  await page.keyboard.up('ShiftLeft')
+  check('  held keys say which side they are on', await page.evaluate(() => last[6].text.split('\x1f')[2]), 'ShiftLeft')
+
+  const at = () => page.evaluate(() => [Math.round(view('page').scroller.scrollTop), Math.round(view('page/side').scroller.scrollLeft)])
+  const settled = async () => { let was = ''; for (;;) { await page.waitForTimeout(120); const now = String(await at()); if (now === was) return at(); was = now } }
+  const scrolled = async (key) => { await page.keyboard.press(key); return settled() }
+  check('keys scroll the area under the mouse while nothing has the focus', [await scrolled('ArrowDown'), await scrolled('End'), await scrolled('Home')], [[40, 0], [590, 0], [0, 0]])
+  const [x, y] = await center(page, 'page/side')
+  await page.mouse.move(x, y)
+  check('  the innermost that goes that way', [await scrolled('ArrowRight'), await scrolled('PageDown')], [[0, 40], [504, 40]])
+  await scrolled('Home')
+  await page.focus('#beside')
+  await page.keyboard.press('ArrowDown')
+  check('  but not those of the page around', await settled(), [0, 40])
+  await page.evaluate(() => { view('page').scroller.scrollTop = 1e6 })
+  await settled()
+  const [sx, sy] = await center(page, 'page/tail')
+  await page.mouse.move(sx, Math.min(sy, 500))
+  await page.evaluate(() => { view('page').scroller.scrollTop = 0; view('page/side').scroller.scrollLeft = 0 })
+  await settled()
+  // A list that goes sideways in a page that cannot go up any more turns by the wheel.
+  await page.mouse.move(x, y)
+  await page.mouse.wheel(0, 100)
+  const down = await settled()
+  await page.evaluate(() => { const { scroller, axes } = view('page'); scroller.scrollTop = 0; scroller.style.overflowY = 'hidden'; axes.y = false })
+  await page.waitForTimeout(250)
+  await page.mouse.wheel(0, 100)
+  await page.mouse.wheel(0, 100)
+  const turned = await settled()
+  check('the wheel moves the page, and a sideways list where nothing goes down', [down[0], down[1], turned[1]], [100, 0, 200])
+  await page.context().close()
+}
+
+/** Text is selected over several views, as on every page. */
+async function checkSelection(browser) {
+  const page = await openCore(browser, { permissions: ['clipboard-read', 'clipboard-write'] })
+  const start = await box(page, 'page/title')
+  const end = await box(page, 'page/below')
+  const drag = async (from, to) => { await page.mouse.move(...from); await page.mouse.down(); await page.mouse.move(...to, { steps: 4 }); await page.mouse.up(); await wait(page) }
+  const text = () => page.evaluate(() => app.page.selection()?.[0] ?? '')
+  const nav = await box(page, 'page/nav')
+  await drag([nav.x + 1, nav.y + 5], [end.x + 200, end.y + 10])
+  check('text is selected across lines and copied line by line', await text(), 'Navigation\nleft right\nbelow')
+  check('  the app hears of it once it asked', (await log(page)).at(-1).replace(/ \d+$/, ''), 'selected Navigation/left right/below 4')
+  await page.keyboard.press('Control+c')
+  check('  as the clipboard has it', await clipboard(page), 'Navigation\nleft right\nbelow')
+  // The clipboard may have been read beside the app.
+  await page.mouse.click(start.x + 400, start.y + 500)
+  await page.keyboard.press('Control+a')
+  await wait(page)
+  const all = await text()
+  check('Ctrl+A takes all text of the app, but not what is on buttons', [all.split('\n').slice(0, 2), all.includes('Item 19'), /\bA\b/.test(all), all.endsWith('below')], [['Core', 'one and two'], true, false, true])
+  await page.mouse.click(start.x + 400, start.y + 500)
+  await wait(page)
+  check('  a press takes it away', (await log(page)).filter((l) => l.startsWith('selected')).at(-1), 'selected nothing')
+  const a = await center(page, 'page/order/a')
+  await drag(a, [a[0] + 60, a[1]])
+  check('  a button cannot be selected', await text(), '')
+  await page.context().close()
+}
+
+/** The parts of the page as HTML and ARIA have them. */
+async function checkParts(browser) {
+  const page = await openCore(browser)
+  const tags = () => page.evaluate(() => ['page/title', 'page/side/item-0', 'page/nav', 'page/below', 'page/order/a/t'].map((p) => view(p).el.localName))
+  check('parts of the page are the elements HTML has for them', await tags(), ['h1', 'li', 'nav', 'p', 'div'])
+  const said = (p) => page.evaluate((p) => Object.fromEntries([...view(p).target.attributes].filter((a) => a.name.startsWith('aria') || a.name === 'role').map((a) => [a.name, a.value])), p)
+  const below = await page.evaluate(() => view('page/below').el.id)
+  check('  a number with its ends and its name', await said('page/bar'), {
+    role: 'meter', 'aria-label': 'Fuel', 'aria-valuetext': 'half', 'aria-valuenow': '5', 'aria-valuemin': '0', 'aria-valuemax': '10', 'aria-busy': 'true', 'aria-describedby': below,
+  })
+  check('  a field that has to be filled in', await said('page/editor'), { 'aria-multiline': 'true', 'aria-label': 'Editor', 'aria-required': 'true' })
+  check('  one of many', await said('page/side/item-3'), { role: 'listitem', 'aria-posinset': '4', 'aria-setsize': '40' })
+  await click(page, 'page/opener')
+  await wait(page)
+  const list = await page.evaluate(() => { const v = app.views.overlays()[0]; return [v.el.id, v.el.getAttribute('aria-activedescendant'), [...v.children][0].el.id] })
+  check('  what is open, and what in it is active', [await said('page/opener'), list[1] === list[2] && !!list[0]], [{ role: 'button', 'aria-label': 'Choose', 'aria-expanded': 'true', 'aria-haspopup': 'listbox', 'aria-controls': list[0] }, true])
+  check('  a heading can change its level', (await tags())[0], 'h3')
+  await page.context().close()
+}
+
+/** A page written from right to left is mirrored. */
+async function checkMirror(browser) {
+  const page = await openCore(browser)
+  const places = () => page.evaluate(() => ['page/order/a', 'page/order/b', 'page/line/l', 'page/editor'].map((p) => { const r = view(p).el.getBoundingClientRect(), s = app.views.stage.getBoundingClientRect(); return [Math.round(r.left - s.left), Math.round(s.right - r.right)] }))
+  const ltr = await places()
+  await page.evaluate(() => { document.documentElement.dir = 'rtl'; app.tellEnv() })
+  await wait(page)
+  check('rows, text and boxes are mirrored', await places(), ltr.map(([l, r]) => [r, l]))
+  check('  where the core put them', await page.evaluate(() => differences().out), [])
+  // A sideways list starts at its right end.
+  check('  a sideways list starts at the right', await page.evaluate(() => { const s = view('page/side').scroller; return [s.scrollLeft, view('page/side/item-0').el.getBoundingClientRect().right === s.getBoundingClientRect().right] }), [968, true])
+  if (pictures) await page.screenshot({ path: path.join(pictures, 'mirrored.png') })
+  await page.context().close()
+}
+
+/** Functions of the page's own, messages in both directions, and pictures that report. */
+async function checkOwn(browser) {
+  const page = await openCore(browser)
+  await page.keyboard.press('o')
+  check('the app calls functions the page brings along', [await log(page), await page.evaluate(() => told)], [['own 45 QUIET'], ['answer from the app 12']])
+  await page.evaluate(() => app.send('knock', 'who'))
+  check('  a message reaches the views, too', (await log(page)).sort(), ['knock 0 who', 'post who'])
+  check('  names of the host are taken', await page.evaluate(async () => {
+    const { run } = await import('./js/native.js')
+    const el = document.body.appendChild(document.createElement('div'))
+    return run('app.wasm', el, { imports: { bn_apply() {} }, notices: false }).catch((e) => e.message)
+  }), 'native: imports may not be named bn_apply, as names from bn_ on are taken')
+  await page.context().close()
+  const other = await open(browser)
+  await other.evaluate(() => { app.exports.check_pictures(app.handle); app.tellEnv() })
+  await other.waitForTimeout(500)
+  check('pictures say when they are there, or cannot be', (await log(other)).sort(), ['broken false', 'shown true'])
+  await other.context().close()
+}
+
+/** The page that web/build.sh writes for an app that fills the window, under the strictest policy it can have. */
+async function checkWhole(browser) {
+  const context = await browser.newContext({ viewport: { width: 700, height: 640 } })
+  const page = await context.newPage()
+  const wrong = []
+  page.on('console', (m) => { if (m.type() === 'error') wrong.push(m.text()) })
+  await page.addInitScript(() => { window.refused = []; addEventListener('securitypolicyviolation', (e) => refused.push(`${e.violatedDirective} ${e.sourceFile}:${e.lineNumber}`)) })
+  const go = (name) => page.goto(`http://localhost:${server.address().port}/${name}/`)
+  await go('strict')
+  await page.waitForSelector('.bn-button')
+  check('the page works under a strict content policy', [await page.evaluate(() => refused), wrong], [[], []])
+  check('  it stands still', await page.evaluate(() => [getComputedStyle(document.documentElement).overscrollBehaviorY ?? 'none', getComputedStyle(document.querySelector('.bn-root')).touchAction, getComputedStyle(document.querySelector('.bn-scroller')).touchAction]), ['none', 'none', 'pan-x pan-y'])
+  check('  and does not zoom by the wheel', await page.evaluate(() => { const e = new WheelEvent('wheel', { deltaY: 9, ctrlKey: true, bubbles: true, cancelable: true }); document.querySelector('.bn-stage').dispatchEvent(e); return e.defaultPrevented }), true)
+  if (pictures) await page.screenshot({ path: path.join(pictures, 'whole.png') })
+  wrong.length = 0
+  await go('slow-app')
+  await page.waitForSelector('[role=progressbar][aria-label=Loading]')
+  await page.waitForTimeout(700)
+  if (pictures) await page.screenshot({ path: path.join(pictures, 'loading.png') })
+  check('a sign while the app loads', await page.evaluate(() => getComputedStyle(document.querySelector('.bn-loading')).opacity), '1')
+  await page.waitForSelector('.bn-button')
+  check('  goes when it is there', await page.locator('.bn-notice').count(), 0)
+  await go('no-app')
+  const alert = page.getByRole('alert')
+  await alert.waitFor()
+  check('a message when there is no app', (await alert.innerText()).split(/\n+/).map((l) => l.replace(/^http.*app/, 'app')), ['This app could not start.', 'app.wasm: 404 Not Found', 'Reload'])
+  if (pictures) await page.screenshot({ path: path.join(pictures, 'failed.png') })
+  await go('old')
+  await alert.waitFor()
+  check('  or in a browser that cannot read the scripts', (await alert.innerText()).startsWith('This app could not be loaded. It needs Safari'), true)
+  await context.close()
+}
+
+/** What is in the clipboard. Where a page may not read it, a field beside the app has to paste it. */
+async function clipboard(page) {
+  if (isChromium) return page.evaluate(() => navigator.clipboard.readText())
+  await page.evaluate(() => { const area = document.body.appendChild(document.createElement('textarea')); area.id = 'pasted'; area.focus() })
+  await page.keyboard.press('Control+v')
+  await page.waitForTimeout(100)
+  return page.evaluate(() => { const area = document.getElementById('pasted'); area.remove(); return area.value })
+}
 
 async function checkControls(browser) {
   const page = await open(browser, { permissions: ['clipboard-read', 'clipboard-write'] })
@@ -306,7 +605,7 @@ async function checkPointer(browser) {
   await page.keyboard.down('Shift')
   await page.mouse.up()
   await page.keyboard.up('Shift')
-  check('  is its own while it is held', await log(page), ['pad down 50 10 1 0', 'pad move 150 -20 1 0', 'pad up 150 -20 1 1'])
+  check('  is its own while it is held', await log(page), ['pad focus true false', 'pad down 50 10 1 0', 'pad move 150 -20 1 0', 'pad up 150 -20 1 1'])
   await page.mouse.move(...at(5, 5))
   await page.mouse.down()
   await page.mouse.up()
@@ -318,14 +617,14 @@ async function checkPointer(browser) {
   await page.evaluate(() => view('page/pad').el.focus())
   await page.keyboard.press('Shift+F10')
   await page.keyboard.press('ContextMenu')
-  check('  as do two keys, at its lower corner', await log(page), ['pad context 0 40', 'pad context 0 40'])
+  check('  as do two keys, at its lower corner', await log(page), ['pad focus true true', 'pad context 0 40', 'pad context 0 40'])
   await page.mouse.move(...at(7, 8))
   await log(page)
   await page.mouse.wheel(0, 120)
   // Playwright makes steps only.
   await page.evaluate(() => view('page/pad').el.dispatchEvent(new WheelEvent('wheel', { deltaX: 3, deltaY: 25, wheelDeltaX: -9, wheelDeltaY: -75, bubbles: true, cancelable: true })))
   await wait(page)
-  check('  the wheel turns by steps and by points', await log(page), ['pad wheel 0 1 false', 'pad wheel 3 25 true'])
+  check('  the wheel turns by steps and by points', await log(page), [`pad wheel 0 ${isChromium ? 1 : 3} false`, 'pad wheel 3 25 true'])
   await page.evaluate(() => {
     const e = new WheelEvent('wheel', { deltaMode: 1, deltaY: 6, bubbles: true, cancelable: true })
     for (const name of ['wheelDeltaX', 'wheelDeltaY']) Object.defineProperty(e, name, { value: undefined })
@@ -336,9 +635,9 @@ async function checkPointer(browser) {
   const list = await center(page, 'page/list')
   await page.mouse.move(...list)
   await page.mouse.wheel(0, 100)
-  await page.waitForFunction(() => view('page/list').scroller.scrollTop === 100)
-  await wait(page)
-  check('a list is scrolled by the browser and says so', (await state(page)).list, '100')
+  await page.waitForTimeout(500)
+  const top = await page.evaluate(() => view('page/list').scroller.scrollTop)
+  check('a list is scrolled by the browser and says so', [top > 50, (await state(page)).list], [true, String(top)])
 
   const [tx, ty] = await center(page, 'page/space/turned')
   await log(page)
@@ -379,9 +678,10 @@ async function checkOverlays(browser) {
   check('the other button closes it as well, and opens nothing', [four.open, four.log.filter((l) => l.includes('context'))], ['false', []])
   await click(page, 'page/top/open')
   await page.getByText('Two').click()
-  const names = []
-  for (let i = 0; i < 4; i++) { await page.keyboard.press(i < 3 ? 'Tab' : 'Shift+Tab'); names.push(await page.evaluate(() => app.views.focused().textContent)) }
-  check('Tab stays inside', names, ['One', 'Two', 'One', 'Two'])
+  await page.keyboard.press('Shift+Tab')
+  const one2 = await focusName(page)
+  await page.keyboard.press('Shift+Tab')
+  check('Tab goes from a menu to where it was declared', [one2, await page.evaluate(() => app.views.focused() === view('page/glide').el)], ['One', true])
   await page.context().close()
 }
 
@@ -416,7 +716,7 @@ async function checkPage(browser) {
   await page.keyboard.press('k')
   check('the browser keeps values', await log(page), ['kept true empty,long,name \u00fc 6000 true'])
   await page.reload()
-  await page.waitForFunction(() => window.app)
+  await page.waitForFunction(() => window.app?.exports)
   await page.evaluate(helpers)
   check('  until the next visit', [(await state(page)).name, await field(page, 'page/fields/name')], ['z\u00f6', 'z\u00f6|2'])
   await page.keyboard.press('f')
@@ -432,7 +732,7 @@ async function checkPage(browser) {
 
   await page.keyboard.press('a')
   await page.waitForFunction(() => window.posted.filter((k) => k === 101).length === 4)
-  check('servers answer, or it says why not', (await log(page)).sort().map((l) => l.slice(0, 56).trimEnd()), ['dead 0 Failed to fetch', 'echo 201 POST /echo?a=1 1 zwoelf body \u00fc', 'none 404'])
+  check('servers answer, or it says why not', (await log(page)).sort().map((l) => (l.startsWith('dead 0 ') && l.length > 7 ? 'dead 0 why' : l.slice(0, 56).trimEnd())), ['dead 0 why', 'echo 201 POST /echo?a=1 1 zwoelf body \u00fc', 'none 404'])
   await page.keyboard.press('g')
   await page.waitForTimeout(250)
   check('  a request can be given up', await log(page), ['late 200 at last'])
@@ -519,13 +819,13 @@ async function checkHarm(browser) {
       return [getSelection().toString(), (box.querySelector('.bn-span') ?? box).style.color]
     })
   }), [['one', 'blue'], ['onetwo', 'blue']])
-  check('700 boxes inside each other come and go', await third.evaluate(() => {
+  // Chromium itself gives up at some more than a thousand, and WebKit at 512.
+  const most = name === 'webkit' ? 200 : 700
+  check(`${most} boxes inside each other come and go`, await third.evaluate((n) => {
     const { views } = app
     const before = [views.byId.size, document.querySelectorAll('*').length]
-    // Chromium itself gives up at some more than a thousand.
-    const n = 700
     const out = new DataView(new ArrayBuffer(4 + n * (31 + 41) + 1))
-    out.setUint32(0, 2, true)
+    out.setUint32(0, 3, true)
     let at = 4
     const id = (i) => 77000n + BigInt(i)
     for (let i = 0; i < n; i++) {
@@ -539,7 +839,7 @@ async function checkHarm(browser) {
     const last = views.find(id(n - 1)).el.getBoundingClientRect().x
     views.remove(views.find(id(0)))
     return [last, views.byId.size === before[0], document.querySelectorAll('*').length === before[1]]
-  }), [700, true, true])
+  }, most), [most, true, true])
   check('an event for a view that went before its turn is dropped', await third.evaluate(() => {
     app.batch(() => {
       app.post({ kind: 1, id: id('page/jump'), a: 1 })
@@ -557,7 +857,7 @@ async function checkHarm(browser) {
 /** Large trees, and what thousands of updates leave behind. */
 async function checkMany(browser) {
   const page = await open(browser)
-  const cdp = await page.context().newCDPSession(page)
+  const cdp = isChromium ? await page.context().newCDPSession(page) : null
   const show = (deep, rows) => page.evaluate(([deep, rows]) => {
     app.exports.check_many(app.handle, BigInt(deep), BigInt(rows))
     const from = performance.now()
@@ -573,6 +873,7 @@ async function checkMany(browser) {
   console.log(`      in ${Math.round(first)} ms, and ${Math.round(again)} ms to change them all`)
   await show(0, 40)
   const left = async () => {
+    if (!cdp) return page.evaluate(() => [document.querySelectorAll('*').length, app.exports.memory.buffer.byteLength])
     await cdp.send('HeapProfiler.collectGarbage')
     const { nodes, jsEventListeners } = await cdp.send('Memory.getDOMCounters')
     return [nodes, jsEventListeners, await page.evaluate(() => app.exports.memory.buffer.byteLength)]
@@ -601,6 +902,7 @@ async function checkMany(browser) {
 
 /** Text that is put together before it is final, as for Japanese. */
 async function checkComposing(browser) {
+  if (!isChromium) return
   const page = await open(browser)
   const cdp = await page.context().newCDPSession(page)
   await click(page, 'page/fields/name')
@@ -640,7 +942,7 @@ async function checkDrops(browser) {
   await page.evaluate(async () => { const [url, file] = [...app.files][1]; await app.page.request('file', 'GET', `${url}#${encodeURIComponent(file.name)}`, []) })
   check('  and so can the app', await log(page), ['file 200 two'])
   await drop('page/pad', 'some text')
-  check('text can be dropped', await log(page), ['pad over true', 'pad text some text'])
+  check('text can be dropped', await log(page), ['pad over true', 'pad text some text 3 3'])
   check('files dropped elsewhere do not leave the page', [await drop('page/card', 'files'), await log(page)], [[true, true], []])
   await page.context().close()
 }
@@ -659,7 +961,7 @@ async function checkMotion(browser) {
   })
   await click(page, 'page/glide')
   check('a change of size takes its time', (await page.evaluate(() => seen)).some((w) => w > 100 && w < 200), true)
-  check('  the commands that came with it', [await page.title(), await page.evaluate(() => navigator.clipboard.readText())], ['Glide true', 'copied \u00e9'])
+  check('  the commands that came with it', [await page.title(), await clipboard(page)], ['Glide true', 'copied \u00e9'])
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await wait(page)
   await click(page, 'page/glide')
@@ -698,12 +1000,14 @@ async function checkAsked(browser) {
   check('  what is selected', await selection(), [1, 4])
 
   // The app ends 80 points above the end of the window, so what the home bar takes is not its loss.
-  const devtools = await page.context().newCDPSession(page)
-  await devtools.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 30, right: 0, bottom: 20, left: 10 } })
-  const insets = () => page.evaluate(() => app.insets().split('\x1f'))
-  check('what a notch takes of the app', await insets(), ['30', '0', '0', '10', '0'])
-  await page.evaluate(() => Object.defineProperty(window, 'visualViewport', { value: { height: 300, offsetTop: 0, scale: 1 } }))
-  check('  and a keyboard on screen', await insets(), ['30', '0', '0', '10', '260'])
+  if (isChromium) {
+    const devtools = await page.context().newCDPSession(page)
+    await devtools.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 30, right: 0, bottom: 20, left: 10 } })
+    const insets = () => page.evaluate(() => app.insets().split('\x1f'))
+    check('what a notch takes of the app', await insets(), ['30', '0', '0', '10', '0'])
+    await page.evaluate(() => Object.defineProperty(window, 'visualViewport', { value: { height: 300, offsetTop: 0, scale: 1 } }))
+    check('  and a keyboard on screen', await insets(), ['30', '0', '0', '10', '260'])
+  }
 
   await page.evaluate(() => {
     window.opened = []
@@ -736,7 +1040,7 @@ async function checkTwo(browser) {
     const root = beside.attachShadow({ mode: 'open' }).appendChild(document.createElement('div'))
     root.style.cssText = 'width:640px;height:560px'
     window.first = app
-    window.second = await run('app.wasm', root)
+    window.second = await run('app.wasm', root, { imports: app.options.imports })
     // The helpers follow whichever is `app`.
     window.on = (a) => { window.app = a; (0, eval)(`(${helperText})()`) }
   })
@@ -777,10 +1081,11 @@ async function checkEnd(browser) {
 
 async function checkTouch(browser) {
   const page = await open(browser, { hasTouch: true })
-  const cdp = await page.context().newCDPSession(page)
+  const cdp = isChromium ? await page.context().newCDPSession(page) : null
   const touch = (type, x, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] })
   await page.touchscreen.tap(...(await center(page, 'page/card')))
   check('a tap presses, without hover', await log(page), ['card active true', 'card active false', 'card focus true false', 'card press 1 0'])
+  if (!cdp) { await page.context().close(); return }
   const [x, y] = await center(page, 'page/pad')
   await touch('touchStart', x, y)
   await page.waitForTimeout(650)
@@ -802,7 +1107,13 @@ async function checkTouch(browser) {
 
 async function checkPictures(browser) {
   const page = await open(browser, { deviceScaleFactor: 2 })
-  await page.evaluate(() => { app.exports.check_pictures(app.handle); app.tellEnv() })
+  await page.evaluate(() => {
+    const style = document.head.appendChild(document.createElement('style'))
+    style.textContent = '@font-face { font-family: Late; src: url(late.ttf) }'
+    app.exports.check_pictures(app.handle)
+    app.tellEnv()
+    window.early = view('page/font').el.offsetWidth
+  })
   const sizes = () => page.evaluate(() => ['own', 'wide', 'dense', 'cover', 'tint', 'free'].map((k) => view(`page/${k}`).el).map((e) => `${e.offsetWidth}x${e.offsetHeight}`))
   check('an image has no size before it is there', (await sizes()).slice(0, 3), ['0x0', '80x0', '0x0'])
   await page.waitForTimeout(400)
@@ -824,17 +1135,11 @@ async function checkPictures(browser) {
   check('  in their colors', await colors(), { own: '0000ff', cover: '0000ff', tint: '00ff00', free: ['0000ff', 'ffffff', 'ffffff'], canvas: ['ff0000', '0000ff', '000000'] })
   await page.emulateMedia({ colorScheme: 'dark' })
   await wait(page)
-  check('  text without a color follows the theme', (await colors()).canvas[2], 'ffffff')
+  check('  text without a color follows the theme', (await colors()).canvas[2], name === 'firefox' ? 'fbfbfe' : 'ffffff')
   check('  a drawing has a pixel for each of the screen', await page.evaluate(() => { const c = view('page/canvas').canvas; return [c.width, c.height] }), [197, 116])
   const wide = () => page.evaluate(() => view('page/font').el.offsetWidth)
-  const before = await wide()
-  await page.evaluate(async () => {
-    // A font made here: DejaVu's letters by another name, as every one is as wide as the next.
-    const f = new FontFace('Late', 'local("DejaVu Sans Mono")')
-    document.fonts.add(f)
-    await f.load()
-  })
-  await wait(page)
+  const before = await page.evaluate(() => window.early)
+  await page.waitForTimeout(500)
   check('a font that comes in later is measured again', [before < 60, await wide()], [true, 85])
   await page.evaluate(() => app.setTheme('light'))
   await wait(page)
@@ -847,6 +1152,11 @@ async function checkPictures(browser) {
 
 async function checkBars(browser) {
   const page = await open(browser)
+  if (!(await page.evaluate(() => view('page/list').bars.own))) {
+    console.log('      the bars of this browser take no room, so it shows its own')
+    await page.context().close()
+    return
+  }
   const list = await box(page, 'page/list')
   await page.mouse.move(list.x + 50, list.y + 30)
   await page.mouse.wheel(0, 40)
@@ -944,8 +1254,9 @@ async function checkRoles(browser) {
 
 async function main() {
   await new Promise((done) => server.listen(0, done))
-  const browser = await chromium.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] })
-  const parts = { trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, dialog: checkDialog, page: checkPage, harm: checkHarm, many: checkMany, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, asked: checkAsked, two: checkTwo, end: checkEnd }
+  const browser = await engine.launch(isChromium ? { ignoreDefaultArgs: ['--hide-scrollbars'] } : {})
+  console.log(`${name} ${browser.version()}`)
+  const parts = { typing: checkTyping, tabs: checkTabs, keys: checkKeys, selection: checkSelection, parts: checkParts, mirror: checkMirror, own: checkOwn, whole: checkWhole, trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, dialog: checkDialog, page: checkPage, harm: checkHarm, many: checkMany, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, asked: checkAsked, two: checkTwo, end: checkEnd }
   for (const [name, part] of Object.entries(parts)) if (!process.env.ONLY || process.env.ONLY.split(',').includes(name)) await part(browser)
   await browser.close()
   server.close()

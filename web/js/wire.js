@@ -1,7 +1,7 @@
 // Reads the bytes that native/wire.blood writes and writes the events native/signal.blood reads.
 // Both are little-endian; change them together.
 
-export const WIRE_VERSION = 2
+export const WIRE_VERSION = 3
 
 export const Kind = { VIEW: 0, TEXT: 1, IMAGE: 2, SCROLL: 3, INPUT: 4, CANVAS: 5, CONTROL: 6 }
 export const Control = { BUTTON: 0, CHECKBOX: 1, SWITCH: 2, SLIDER: 3, PROGRESS: 4, SPINNER: 5 }
@@ -9,6 +9,7 @@ export const Control = { BUTTON: 0, CHECKBOX: 1, SWITCH: 2, SLIDER: 3, PROGRESS:
 export const Wants = {
   PRESS: 1, HOVER: 2, ACTIVE: 4, FOCUS: 8, KEYS: 16, POINTER: 32, WHEEL: 64, CONTEXT: 128,
   DROP: 256, SCROLL: 512, FOCUSABLE: 1024, TAB_STOP: 2048, DISABLED: 4096, WINDOW_DRAG: 8192, SELECT: 0x80000,
+  LOAD: 0x100000, TEXT: 0x200000,
   // How an overlay behaves. Without any, a press outside closes it and does nothing else.
   MODAL: 0x4000, TAKES_FOCUS: 0x8000, PASSIVE: 0x10000, PRESS_THROUGH: 0x20000, NO_POINTER: 0x40000,
 }
@@ -18,15 +19,14 @@ export const Mod = { SHIFT: 1, CTRL: 2, ALT: 4, SUPER: 8 }
 export const Ev = {
   IDLE: 0, PRESS: 1, CONTEXT: 2, HOVER: 3, ACTIVE: 4, FOCUS: 5, KEY: 6, POINTER: 7, WHEEL: 8,
   TEXT: 9, SELECT: 10, SUBMIT: 11, NUMBER: 12, TOGGLE: 13, SCROLL: 14, DRAG_OVER: 15, DROP_FILES: 16,
-  DROP_TEXT: 17, DISMISS: 18, ENV: 19, FRAME: 20, CLOSE: 21, LINK: 23, LOCALE: 24,
-  // Only between this page and web/host.blood: sizes measured before no longer hold.
-  RESIZED: 100,
-  // A message for the app: `text` is its name, `body` its bytes and `code` a status.
-  MESSAGE: 101,
+  DROP_TEXT: 17, DISMISS: 18, ENV: 19, FRAME: 20, CLOSE: 21, TYPED: 22, LINK: 23, LOCALE: 24, COMPOSE: 25, PASTE: 26, LOADED: 27,
+  // Only between this page and web/host.blood. A message for the app: `text` is its name, `body` its bytes and
+  // `code` a status. And Tab came into the app from the page around it, from behind it if `a` is set.
+  MESSAGE: 101, ENTER: 102,
 }
 
 /** Bits of an ENV event, which also has the system in `code`. */
-export const Env = { DARK: 1, LESS_MOTION: 2, CONTRAST: 4, RTL: 8, ACTIVE: 16, TOUCH: 32, APPLE: 64, OS_WEB: 5 }
+export const Env = { DARK: 1, LESS_MOTION: 2, CONTRAST: 4, RTL: 8, ACTIVE: 16, TOUCH: 32, APPLE: 64, CORE_KEYS: 128, FULLSCREEN: 512, OS_WEB: 5 }
 
 export const Phase = { DOWN: 0, MOVE: 1, UP: 2, CANCEL: 3, HOVER: 4 }
 
@@ -129,13 +129,25 @@ export function readControl(r) {
   return { kind: r.u8(), value: r.f64(), lo: r.f64(), hi: r.f64(), label: r.text() }
 }
 
+/** What `Access` in native/node.blood says. States are 0 not told, 1 no, 2 yes and 3 mixed; `range` is the number now, the least and the greatest. */
 export function readAccess(r) {
-  return { role: r.u8(), checked: r.u8(), selected: r.u8(), expanded: r.u8(), disabled: r.flag(), hidden: r.flag(), level: r.u32(), label: r.text(), hint: r.text(), value: r.text() }
+  const role = r.u8()
+  const f = r.u32()
+  const a = {
+    role, checked: r.u8(), selected: r.u8(), expanded: r.u8(), pressed: r.u8(), label: r.text(), hint: r.text(), value: r.text(),
+    disabled: !!(f & 1), hidden: !!(f & 2), readOnly: !!(f & 4), required: !!(f & 8), invalid: !!(f & 16), busy: !!(f & 32),
+    orientation: f & 64 ? 'horizontal' : f & 128 ? 'vertical' : '', level: 0, position: 0, count: 0, range: null, describedBy: 0n, controls: 0n, active: 0n,
+  }
+  if (f & 256) a.level = r.u32()
+  if (f & 512) { a.position = r.u32(); a.count = r.u32() }
+  if (f & 1024) a.range = [r.f64(), r.f64(), r.f64()]
+  if (f & 2048) { a.describedBy = r.u64(); a.controls = r.u64(); a.active = r.u64() }
+  return a
 }
 
 const HEAD = 61
 
-/** The bytes of an event: `{ kind, id, a, b, c, d, mods, code, text }`, all but `kind` optional. A message has its `body` behind the text. */
+/** The bytes of an event: `{ kind, id, a, b, c, d, mods, code, text }`, all but `kind` optional. A message has its `body` behind the text, a key the view `over` which the pointer is. */
 export function encodeEvent(e, now) {
   const text = e.text ? toUtf8.encode(e.text) : null
   const named = text ? text.length : 0
@@ -148,7 +160,8 @@ export function encodeEvent(e, now) {
   v.setFloat64(17, Number(e.a ?? 0), true)
   v.setFloat64(25, Number(e.b ?? 0), true)
   v.setFloat64(33, Number(e.c ?? 0), true)
-  v.setFloat64(41, Number(e.d ?? 0), true)
+  if (e.over !== undefined) v.setBigUint64(41, e.over, true)
+  else v.setFloat64(41, Number(e.d ?? 0), true)
   v.setUint32(49, e.body ? named : e.mods ?? 0, true)
   v.setUint32(53, e.code ?? 0, true)
   v.setUint32(57, size, true)

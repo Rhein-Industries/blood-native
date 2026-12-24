@@ -2,6 +2,8 @@
 //
 //     import { run } from './native.js'
 //     await run('app.wasm', document.getElementById('app'))
+//
+// Needs Safari 16.4, Chrome or Edge 111, or Firefox 113 and newer ones.
 
 import { Env, Ev, Phase, encodeEvent } from './wire.js'
 import { Images } from './images.js'
@@ -10,6 +12,7 @@ import { Views } from './view.js'
 import { Input } from './input.js'
 import { Page } from './page.js'
 import { addSheet } from './sheet.js'
+import { Notice } from './notice.js'
 
 /** Only the last of these matters while the app has not looked yet. */
 function replaces(a, b) {
@@ -39,6 +42,9 @@ function trapped(exports, error) {
 
 const LONGEST = 2 ** 31 - 1
 
+/** How many apps this page has had, for names that differ. */
+let apps = 0
+
 export class App {
   /** Use `run`. */
   constructor(root, options) {
@@ -54,19 +60,55 @@ export class App {
     /** Goes up when sizes measured before no longer hold. */
     this.changes = 0
     this.env = { still: false, rtl: false }
+    this.name = `bn${++apps}`
+    this.notice = new Notice(root, options.words)
+    /** The app is the whole page, which then neither scrolls nor zooms by itself. */
+    this.full = !(options.embedded ?? !fills(root))
     this.stop = new AbortController()
     root.classList.add('bn-root')
+    root.classList.toggle('bn-full', this.full)
+    if (this.full) document.documentElement.classList.add('bn-page')
     addSheet(root)
     this.images = new Images(() => this.resized())
     this.views = new Views(this)
-    root.replaceChildren(this.views.stage)
-    this.measurer = new Measurer(root, this.images)
+    // Tab comes in here from the page around the app, and goes out here, see `Input.leave`.
+    this.guards = [0, 1].map(() => {
+      const el = document.createElement('span')
+      el.className = 'bn-guard'
+      el.tabIndex = 0
+      el.setAttribute('aria-hidden', 'true')
+      return el
+    })
+    root.replaceChildren(this.guards[0], this.views.stage, this.guards[1])
+    this.measurer = new Measurer(root, this.images, () => this.fontCame())
     this.input = new Input(this)
     this.page = new Page(this)
   }
 
-  /** What the app calls (`Page` in web/page.blood). */
+  /** What the app calls: `Page` in web/page.blood, and what the page brings along itself. */
   get imports() {
+    const own = this.options.imports
+    const theirs = (typeof own === 'function' ? own(this) : own) ?? {}
+    for (const name of Object.keys(theirs)) if (name.startsWith('bn_')) throw new Error(`native: imports may not be named ${name}, as names from bn_ on are taken`)
+    return { ...theirs, ...this.calls }
+  }
+
+  // For the functions of the page: Blood hands over text and bytes as an address and a length.
+
+  /** The text at `at` in the app's memory. */
+  textAt(at, len) { return new TextDecoder('utf-8', { ignoreBOM: true }).decode(this.bytesAt(at, len)) }
+
+  /** The bytes at `at` themselves, which are the app's again when the function returns. */
+  bytesAt(at, len) { return new Uint8Array(this.exports.memory.buffer, at >>> 0, len >>> 0) }
+
+  /** Writes text or bytes to the `cap` bytes at `at`, or nothing if that is more. Returns how many there are. */
+  writeAt(at, cap, data) {
+    const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
+    if (bytes.length <= cap >>> 0) this.bytesAt(at, bytes.length).set(bytes)
+    return bytes.length
+  }
+
+  get calls() {
     const guard = (f) => (...a) => { try { return f(...a) } catch (error) { this.failure ??= error; throw error } }
     return {
       bn_apply: guard((at, len) => {
@@ -99,6 +141,7 @@ export class App {
       this.close()
       throw trapped(exports, error)
     }
+    this.notice.close()
     this.input.start()
     this.watchPage()
     this.tellLocale()
@@ -169,6 +212,7 @@ export class App {
 
   fail(error) {
     this.close(true)
+    if (this.options.notices !== false) this.notice.failed(error, this.views.byId.size > 0)
     if (this.options.onError) this.options.onError(error)
     else console.error(error)
   }
@@ -184,9 +228,10 @@ export class App {
     clearTimeout(this.timer)
     cancelAnimationFrame(this.frame)
     for (const url of this.files.keys()) URL.revokeObjectURL(url)
+    if (this.full) document.documentElement.classList.remove('bn-page')
     if (keep) { this.views.stage.inert = true; return }
     this.root.replaceChildren()
-    this.root.classList.remove('bn-root', 'bn-light', 'bn-dark')
+    this.root.classList.remove('bn-root', 'bn-full', 'bn-choose', 'bn-light', 'bn-dark')
     for (const name of ['--bn-dir', '--bn-pixel']) this.root.style.removeProperty(name)
   }
 
@@ -202,12 +247,13 @@ export class App {
     window.addEventListener('focus', tell, { signal })
     window.addEventListener('blur', tell, { signal })
     document.addEventListener('visibilitychange', tell, { signal })
+    document.addEventListener('fullscreenchange', tell, { signal })
     window.addEventListener('languagechange', () => this.tellLocale(), { signal })
     // A keyboard on screen covers part of the page without changing its size.
     window.visualViewport?.addEventListener('resize', tell, { signal })
-    document.fonts?.addEventListener('loadingdone', () => { this.measurer.forget(); this.resized(); this.views.redraw() }, { signal })
+    document.fonts?.addEventListener('loadingdone', () => this.fontCame(), { signal })
     const density = () => {
-      matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener('change', () => { tell(); this.views.redraw(); density() }, { signal, once: true })
+      matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener('change', () => { this.measurer.forget(); tell(); this.views.redraw(); density() }, { signal, once: true })
     }
     density()
   }
@@ -246,14 +292,24 @@ export class App {
     const theme = this.root.classList.contains('bn-dark') || (dark && !this.root.classList.contains('bn-light'))
     const rtl = getComputedStyle(this.root).direction === 'rtl'
     if (this.env.dark !== undefined && this.env.dark !== theme) this.views.redraw()
-    this.env = { still, rtl, dark: theme }
+    // As on every page, with a mouse all text can be selected.
+    this.root.classList.toggle('bn-choose', !touch && this.options.selection !== false)
     this.root.style.setProperty('--bn-dir', rtl ? 'rtl' : 'ltr')
     this.root.style.setProperty('--bn-pixel', `${Math.max(0.6, 1 / (window.devicePixelRatio || 1))}px`)
     const active = document.hasFocus() && !document.hidden
     const apple = /Mac|iPhone|iPad|iPod/.test(navigator.userAgentData?.platform || navigator.platform)
-    const mods = (theme ? Env.DARK : 0) | (still ? Env.LESS_MOTION : 0) | (contrast ? Env.CONTRAST : 0) | (rtl ? Env.RTL : 0)
+    this.env = { still, rtl, dark: theme, apple }
+    const mods = Env.CORE_KEYS | (document.fullscreenElement ? Env.FULLSCREEN : 0) | (theme ? Env.DARK : 0) | (still ? Env.LESS_MOTION : 0) | (contrast ? Env.CONTRAST : 0) | (rtl ? Env.RTL : 0)
       | (active ? Env.ACTIVE : 0) | (touch ? Env.TOUCH : 0) | (apple ? Env.APPLE : 0)
     this.post({ kind: Ev.ENV, a: width, b: height, c: window.devicePixelRatio || 1, d: this.changes, mods, code: Env.OS_WEB, text: this.insets() })
+  }
+
+  /** Measures and draws all text anew. */
+  fontCame() {
+    if (this.closed) return
+    this.measurer.forget()
+    this.resized()
+    this.views.redraw()
   }
 
   /** Lays out anew, as an image or a font came in. */
@@ -264,9 +320,10 @@ export class App {
     queueMicrotask(() => {
       this.waiting = false
       this.tellEnv()
-      this.post({ kind: Ev.RESIZED })
     })
   }
+
+  selectionChanged() { this.page.selectionChanged() }
 
   // ---- commands ----
 
@@ -318,22 +375,48 @@ export class App {
  * asks for another size, which otherwise does nothing, `onMessage(name, text, bytes)` for what the
  * app tells the page (`web.post`), `theme`, 'light' or 'dark', to keep it, and `id`, a name to keep
  * the app's saved values under instead of the folder of the page.
+ *
+ * `imports` has functions of your own that the app calls, by the names its `extern service` gives them, or is
+ * a function that makes them from the app: `(app) => ({ my_say: (at, len) => alert(app.textAt(at, len)) })`.
+ * For an answer that takes time, call `app.send(name, data)` later.
+ *
+ * `embedded` says that the app is only a part of the page, which goes on scrolling and zooming under it.
+ * Without it that is so in a frame, and wherever the element does not fill the window. `selection: false`
+ * leaves only text that the app marks as such to be selected. `notices: false` keeps the page from saying
+ * that it loads or failed, and `words` has other words for that: `loading`, `failed`, `stopped` and `again`.
  */
 export async function run(source, root, options = {}) {
   if (!root?.isConnected) throw new Error('native: the element to run in is not part of the page')
-  let module = source
-  if (!(module instanceof WebAssembly.Module)) {
-    if (typeof module === 'string' || module instanceof URL) module = await fetch(module)
-    if (module instanceof Response) {
-      if (!module.ok) throw new Error(`${module.url}: ${module.status} ${module.statusText}`)
-      // Compiling while loading needs the right type, which not every server sends.
-      module = module.headers.get('content-type')?.startsWith('application/wasm') ? await WebAssembly.compileStreaming(module) : await module.arrayBuffer()
-    }
-    if (!(module instanceof WebAssembly.Module)) module = await WebAssembly.compile(module)
+  const notice = options.notices === false ? null : new Notice(root, options.words)
+  root.classList.add('bn-root')
+  addSheet(root)
+  notice?.loading()
+  try {
+    const module = await load(source)
+    const app = new App(root, options)
+    if (options.theme) app.setTheme(options.theme)
+    app.start((await WebAssembly.instantiate(module, { env: app.imports })).exports)
+    return app
+  } catch (error) {
+    root.classList.toggle('bn-root', !!notice)
+    notice?.failed(error, false)
+    throw error
   }
-  const app = new App(root, options)
-  if (options.theme) app.setTheme(options.theme)
-  const instance = await WebAssembly.instantiate(module, { env: app.imports })
-  app.start(instance.exports)
-  return app
+}
+
+async function load(source) {
+  let module = source
+  if (typeof module === 'string' || module instanceof URL) module = await fetch(module)
+  if (module instanceof Response) {
+    if (!module.ok) throw new Error(`${module.url}: ${module.status} ${module.statusText}`)
+    // Compiling while loading needs the right type, which not every server sends.
+    module = module.headers.get('content-type')?.startsWith('application/wasm') ? await WebAssembly.compileStreaming(module) : await module.arrayBuffer()
+  }
+  return module instanceof WebAssembly.Module ? module : WebAssembly.compile(module)
+}
+
+/** Whether `root` is all there is in the window, and that no part of another page. */
+function fills(root) {
+  const r = root.getBoundingClientRect()
+  return window.top === window && r.left <= 0 && r.top <= 0 && r.right >= document.documentElement.clientWidth && r.bottom >= document.documentElement.clientHeight
 }

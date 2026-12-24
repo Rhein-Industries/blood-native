@@ -2,27 +2,56 @@
 // hidden box inside the app's root, so that they get the same fonts and the same colors.
 
 import { Kind, Control, Reader, readText, readImage, readField, readControl } from './wire.js'
-import { fillText, fontCss } from './text.js'
+import { fillText, fontCss, fontFamily } from './text.js'
 import { makeControl, setLabel } from './control.js'
 
 const ANY = 1e8
+/** How many texts are remembered. */
+const MOST = 5000
+
+/** Bytes as a string of as many letters, to look something up by. */
+function letters(bytes) {
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 4096) out += String.fromCharCode.apply(null, bytes.subarray(i, i + 4096))
+  return out
+}
 
 export class Measurer {
-  constructor(root, images) {
+  /** `fontCame` is called when a font has come in that was asked for before. */
+  constructor(root, images, fontCame) {
+    this.fontCame = fontCame
+    this.fonts = new Set()
     this.images = images
     this.box = document.createElement('div')
     this.box.className = 'bn-measure'
     this.box.setAttribute('aria-hidden', 'true')
     this.copy = this.box.appendChild(document.createElement('div'))
     this.edge = this.box.appendChild(document.createElement('div'))
-    this.edge.innerHTML = '<span>x</span><i style="display:inline-block"></i>'
+    this.edge.append(Object.assign(document.createElement('span'), { textContent: 'x' }), document.createElement('i'))
+    this.edge.lastChild.style.display = 'inline-block'
     this.controls = []
     this.lines = new Map()
+    /** Sizes of texts by their bytes. */
+    this.sizes = new Map()
     root.append(this.box)
   }
 
   /** Fonts came in or changed: what is known about them no longer holds. */
-  forget() { this.lines.clear() }
+  forget() {
+    this.lines.clear()
+    this.sizes.clear()
+  }
+
+  /** Has a font of the page loaded that `style` names, and says when it is there: Safari sends no event for it. */
+  awaitFont(style) {
+    const font = `${style.italic ? 'italic ' : ''}${style.weight || 400} 14px ${fontFamily(style.family).replace(',var(--bn-font)', '')}`
+    if (this.fonts.has(font)) return
+    this.fonts.add(font)
+    try {
+      if (!document.fonts || document.fonts.check(font)) return
+      document.fonts.load(font).then((found) => { if (found.length) this.fontCame() }, () => {})
+    } catch { /* A name that CSS cannot read is no font of the page. */ }
+  }
 
   /** Leaves no text behind that a search of the page or a test would find twice. */
   rest() {
@@ -51,7 +80,7 @@ export class Measurer {
     this.used = true
     const r = new Reader(buffer, at, len)
     let size = { w: 0, h: 0, baseline: 0 }
-    if (kind === Kind.TEXT) size = this.text(readText(r), w >= 0 ? w : room)
+    if (kind === Kind.TEXT) size = this.textIn(r, w >= 0 ? w : room)
     else if (kind === Kind.INPUT) size = this.field(readField(r), w >= 0 ? w : room)
     else if (kind === Kind.IMAGE) size = this.image(readImage(r), w, h)
     else if (kind === Kind.CONTROL) size = this.control(readControl(r))
@@ -62,8 +91,28 @@ export class Measurer {
     out[2] = size.baseline
   }
 
+  /** The size of the text in `r`. The layout asks for one in several widths, and more than once. All widths that leave it as it is on its own have one answer. */
+  textIn(r, room) {
+    const key = letters(r.bytes)
+    let had = this.sizes.get(key)
+    if (!had) {
+      // Not worth more care: what is on screen comes in again at once.
+      if (this.sizes.size > MOST) this.sizes.clear()
+      this.sizes.set(key, had = { free: null, at: new Map() })
+    }
+    if (had.free && room >= had.free.w) return had.free
+    let size = had.at.get(room)
+    if (!size) {
+      size = this.text(readText(r), room)
+      if (room >= ANY) had.free = size
+      else had.at.set(room, size)
+    }
+    return size
+  }
+
   text(t, room) {
     const copy = this.copy
+    for (const s of t.spans) if (s.style.family) this.awaitFont(s.style)
     if (!t.spans.some((s) => s.text)) {
       const l = this.line(t.spans[0]?.style ?? {})
       return { w: 0, h: l.height, baseline: l.baseline }

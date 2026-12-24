@@ -3,6 +3,7 @@
 // messages on (see web/page.blood).
 
 import { Ev } from './wire.js'
+import { boxOf, selected } from './select.js'
 
 const toUtf8 = new TextEncoder()
 const utf8 = new TextDecoder('utf-8', { ignoreBOM: true })
@@ -94,12 +95,35 @@ export class Page {
         const gone = text(name, n)
         for (const r of this.running) if (r.name === gone) this.end(r)
       },
+      bn_focus_link: (id, from, back) => (host.input.focusLink(BigInt.asUintN(64, id), from >>> 0, back !== 0) ? 1 : 0),
+      bn_leave: (back) => host.input.leave(back !== 0),
+      bn_watch_selection: (on) => { this.watching = on !== 0 },
+      bn_selection: (out, cap) => answer(this.selection() && pack(this.selection()), out, cap),
       bn_post: (name, n, body, len) => {
         const [what, data] = [text(name, n), bytes(body, len).slice()]
         // Once the app is done with its step, so that the page can answer.
         queueMicrotask(() => host.options.onMessage?.(what, utf8.decode(data), data))
       },
     }
+  }
+
+  /** The text the user has selected in the app and the box around it, as web/page.blood reads them, or null. */
+  selection() {
+    const { stage } = this.host.views
+    const s = selected(stage)
+    return s && [s.text, boxOf(stage, s.found).map((x) => Math.round(x * 100) / 100).join(' ')]
+  }
+
+  /** Tells an app that wants to know of it that something else is selected now, once for each frame. */
+  selectionChanged() {
+    if (!this.watching || this.looking) return
+    this.looking = requestAnimationFrame(() => {
+      this.looking = 0
+      const now = this.selection()?.join('\n') ?? ''
+      if (now === (this.told ?? '')) return
+      this.told = now
+      this.send('web.selected')
+    })
   }
 
   async request(name, method, url, headers, body) {
@@ -130,6 +154,7 @@ export class Page {
 
   close() {
     this.stop.abort()
+    cancelAnimationFrame(this.looking)
     for (const r of this.running) this.end(r)
   }
 }

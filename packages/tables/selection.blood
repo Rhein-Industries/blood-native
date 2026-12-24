@@ -1,0 +1,291 @@
+// Ported from nsh crates/nsh-base/src/data_table/selection.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace tables
+
+/// One cell. The column is its index in the list the app gave, whatever order the user moved the
+/// columns to.
+@derive(Copy, Eq, Show, Hash)
+pub struct Cell {
+    pub row: u64 = 0,
+    pub column: u64 = 0,
+}
+
+pub fn Cell.new(row: u64, column: u64) -> Cell {
+    Cell { row, column }
+}
+
+/// A rectangle of cells between two corners. Its columns are those that show between the corners'
+/// columns now.
+@derive(Copy, Eq, Show)
+pub struct CellRange {
+    pub start: Cell,
+    pub end: Cell,
+    /// The cell the keys start from; `start` when it isn't given.
+    pub active: Option<Cell> = .None,
+}
+
+pub fn CellRange.new(start: Cell, end: Cell) -> CellRange {
+    CellRange { start, end }
+}
+
+pub fn CellRange.active_cell(range: CellRange) -> Cell {
+    range.active ?? range.start
+}
+
+/// The rows it covers.
+pub fn CellRange.rows(range: CellRange) -> Span {
+    let from = std.num.min(range.start.row, range.end.row)
+    let to = std.num.max(range.start.row, range.end.row)
+    Span { from, to: to + 1 }
+}
+
+/// What a table lets presses and keys select.
+@derive(Copy, Eq, Show)
+pub struct Selectable {
+    pub rows: bool = false,
+    pub columns: bool = false,
+    pub cells: bool = false,
+}
+
+/// What is selected.
+@derive(Copy, Eq, Show)
+pub enum Selection {
+    None,
+    Row(u64),
+    Column(u64),
+    Cell(Cell),
+    Range(CellRange),
+}
+
+/// The selected row, or the row of the selected cell or of a range's active cell.
+pub fn Selection.row(selection: Selection) -> Option<u64> {
+    match selection {
+        .Row(row) => .Some(row),
+        .Cell(cell) => .Some(cell.row),
+        .Range(range) => .Some(range.active_cell().row),
+        .None | .Column(_) => .None,
+    }
+}
+
+/// The selected column, or the column of the selected cell or of a range's active cell.
+pub fn Selection.column(selection: Selection) -> Option<u64> {
+    match selection {
+        .Column(column) => .Some(column),
+        .Cell(cell) => .Some(cell.column),
+        .Range(range) => .Some(range.active_cell().column),
+        .None | .Row(_) => .None,
+    }
+}
+
+/// Whether the selection is of a kind that `allowed` selects.
+pub fn Selection.fits(selection: Selection, allowed: Selectable) -> bool {
+    match selection {
+        .None => true,
+        .Row(_) => allowed.rows,
+        .Column(_) => allowed.columns,
+        .Cell(_) | .Range(_) => allowed.cells,
+    }
+}
+
+/// Whether everything selected is inside a table of `rows` rows and `columns` columns.
+pub fn Selection.within(selection: Selection, rows: u64, columns: u64) -> bool {
+    match selection {
+        .None => true,
+        .Row(row) => row < rows,
+        .Column(column) => column < columns,
+        .Cell(cell) => cell.row < rows && cell.column < columns,
+        .Range(range) => {
+            let active = range.active_cell()
+            std.num.max(std.num.max(range.start.row, range.end.row), active.row) < rows
+                && std.num.max(std.num.max(range.start.column, range.end.column), active.column) < columns
+        },
+    }
+}
+
+/// The selection, or none when it leaves the table or is of a kind that isn't allowed.
+pub fn Selection.clamp(selection: Selection, allowed: Selectable, rows: u64, columns: u64) -> Selection {
+    if selection.fits(allowed) && selection.within(rows, columns) { selection } else { .None }
+}
+
+/// Where a key moves the selection.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    First,
+    Last,
+}
+
+/// What moving a selection needs to know of the table.
+pub struct Nav {
+    pub selectable: Selectable = Selectable {},
+    pub rows: u64 = 0,
+    /// The columns that can be selected, as indexes in the order they show.
+    pub columns: Vec<u64> = [],
+    /// Rows in a page.
+    pub page: u64 = 1,
+    /// Whether a step past an end goes around to the other.
+    pub wrap: bool = false,
+}
+
+/// The selection after a key, or `.None` when nothing moves.
+///
+/// A selected row keeps moving by rows and a selected column by columns. Otherwise the keys move
+/// cells when cells select; if not, the vertical ones move rows and the horizontal ones columns.
+/// `First` and `Last` are the ends of the row of a cell, of the rows, or of the columns.
+pub fn Nav.step(nav: Nav, from: Selection, step: Step) -> Option<Selection> {
+    let vertical = step is .Up | .Down | .PageUp | .PageDown
+    let horizontal = step is .Left | .Right
+    let can = nav.selectable
+    if from is .Row(_) && can.rows && !horizontal {
+        return nav.step_row(from, step)
+    }
+    if from is .Column(_) && can.columns && !vertical {
+        return nav.step_column(from, step)
+    }
+    if can.cells {
+        nav.step_cell(from, step, nav.wrap)
+    } else if can.rows && !horizontal {
+        nav.step_row(from, step)
+    } else if can.columns && !vertical {
+        nav.step_column(from, step)
+    } else {
+        .None
+    }
+}
+
+/// The selection after Shift and a key: the range's end moves as the key alone moves a cell, and
+/// its start and active cell stay. The end never wraps, and a range whose end comes back to its
+/// start is that cell again. `.None` when no cell is selected: the key moves as without Shift.
+pub fn Nav.extend(nav: Nav, from: Selection, step: Step) -> Option<Selection> {
+    if !nav.selectable.cells {
+        return .None
+    }
+    let range = match from {
+        .Cell(cell) => CellRange.new(cell, cell),
+        .Range(range) => range,
+        .None | .Row(_) | .Column(_) => return .None,
+    }
+    let .Some(.Cell(end)) = nav.step_cell(.Cell(range.end), step, false) else {
+        return .None
+    }
+    if end == range.start && range.active_cell() == range.start {
+        return .Some(.Cell(end))
+    }
+    .Some(.Range(CellRange { end, ..range }))
+}
+
+/// The cell that Tab, or Shift+Tab when not `forward`, moves to: along the row, then on to the
+/// next row. `.None` past the last cell and before the first, and when cells don't select: the
+/// key goes on, and the focus leaves the table.
+pub fn Nav.tab(nav: Nav, from: Selection, forward: bool) -> Option<Selection> {
+    if !nav.selectable.cells || nav.rows == 0 || nav.columns.is_empty() {
+        return .None
+    }
+    let last_row = nav.rows - 1
+    let last = nav.columns.len() - 1
+    if from is .None {
+        let row = if forward { 0 } else { last_row }
+        return .Some(.Cell(Cell { row, column: nav.columns[if forward { 0 } else { last }] }))
+    }
+    let row = std.num.min(from.row() ?? 0, last_row)
+    let at = nav.place_of(from.column())
+    if forward {
+        let next = if at is .Some(i) { i + 1 } else { 0 }
+        if next <= last {
+            .Some(.Cell(Cell { row, column: nav.columns[next] }))
+        } else if row < last_row {
+            .Some(.Cell(Cell { row: row + 1, column: nav.columns[0] }))
+        } else {
+            .None
+        }
+    } else {
+        let before = at ?? (last + 1)
+        if before > 0 {
+            .Some(.Cell(Cell { row, column: nav.columns[before - 1] }))
+        } else if row > 0 {
+            .Some(.Cell(Cell { row: row - 1, column: nav.columns[last] }))
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn Nav.step_row(nav: Nav, from: Selection, step: Step) -> Option<Selection> {
+    if nav.rows == 0 {
+        return .None
+    }
+    let row: Option<u64> = if from is .Row(row) { .Some(std.num.min(row, nav.rows - 1)) } else { .None }
+    .Some(.Row(nav.vertical(row, step, nav.wrap)?))
+}
+
+priv fn Nav.step_column(nav: Nav, from: Selection, step: Step) -> Option<Selection> {
+    let at: Option<u64> = if from is .Column(column) { nav.place_of(.Some(column)) } else { .None }
+    let to = nav.horizontal(at, step, nav.wrap)?
+    .Some(.Column(nav.columns[to]))
+}
+
+/// A row enters its cells at the first one (the last for `Last`), a column at its first row, and
+/// nothing at the first cell.
+priv fn Nav.step_cell(nav: Nav, from: Selection, step: Step, wrap: bool) -> Option<Selection> {
+    if nav.rows == 0 || nav.columns.is_empty() {
+        return .None
+    }
+    if from is .None {
+        return .Some(.Cell(Cell { row: 0, column: nav.columns[0] }))
+    }
+    let row: Option<u64> = if from.row() is .Some(row) { .Some(std.num.min(row, nav.rows - 1)) } else { .None }
+    let at = nav.place_of(from.column())
+    match step {
+        .Left | .Right | .First | .Last => {
+            let to = nav.horizontal(at, step, wrap)?
+            .Some(.Cell(Cell { row: row ?? 0, column: nav.columns[to] }))
+        },
+        .Up | .Down | .PageUp | .PageDown => {
+            let to = nav.vertical(row, step, wrap)?
+            .Some(.Cell(Cell { row: to, column: nav.columns[at ?? 0] }))
+        },
+    }
+}
+
+priv fn Nav.place_of(nav: Nav, column: Option<u64>) -> Option<u64> {
+    let index = column?
+    nav.columns.find_index { c => c == index }
+}
+
+priv fn Nav.vertical(nav: Nav, row: Option<u64>, step: Step, wrap: bool) -> Option<u64> {
+    let last = nav.rows - 1
+    let .Some(at) = row else {
+        return .Some(if step is .Last { last } else { 0 })
+    }
+    let page = std.num.max(nav.page, 1)
+    match step {
+        .Up => .Some(if at > 0 { at - 1 } else if wrap { last } else { at }),
+        .Down => .Some(if at < last { at + 1 } else if wrap { 0 } else { at }),
+        .PageUp => .Some(if at > page { at - page } else { 0 }),
+        .PageDown => .Some(if last - at > page { at + page } else { last }),
+        .First => .Some(0),
+        .Last => .Some(last),
+        .Left | .Right => .None,
+    }
+}
+
+priv fn Nav.horizontal(nav: Nav, place: Option<u64>, step: Step, wrap: bool) -> Option<u64> {
+    if nav.columns.is_empty() {
+        return .None
+    }
+    let last = nav.columns.len() - 1
+    let .Some(at) = place else {
+        return .Some(if step is .Last { last } else { 0 })
+    }
+    match step {
+        .Left => .Some(if at > 0 { at - 1 } else if wrap { last } else { at }),
+        .Right => .Some(if at < last { at + 1 } else if wrap { 0 } else { at }),
+        .First => .Some(0),
+        .Last => .Some(last),
+        .Up | .Down | .PageUp | .PageDown => .None,
+    }
+}

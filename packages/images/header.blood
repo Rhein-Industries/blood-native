@@ -1,0 +1,358 @@
+// Ported from nsh crates/nsh-core/src/image/header.rs and crates/nsh-bundler/src/image.rs
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Sizes and orientation from an encoded image's header. Nothing here decodes pixels, and a
+/// damaged or unknown file answers `.None`.
+namespace images
+
+/// A width and a height in whole pixels.
+@derive(Copy, Eq, Show) pub struct Pixels { pub w: u32 = 0, pub h: u32 = 0 }
+
+pub fn Pixels.longest(p: Pixels) -> u32 { std.num.max(p.w, p.h) }
+
+/// The containers whose header this package reads.
+@derive(Copy, Eq, Show) pub enum Format { Png, Jpeg, Gif, Webp, Avif, Heic, Tiff, Bmp, Ico, Svg }
+
+pub fn Format.mime(f: Format) -> str {
+    match f {
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Gif => "image/gif",
+        .Webp => "image/webp",
+        .Avif => "image/avif",
+        .Heic => "image/heic",
+        .Tiff => "image/tiff",
+        .Bmp => "image/bmp",
+        .Ico => "image/x-icon",
+        .Svg => "image/svg+xml",
+    }
+}
+
+/// Whether files of this format can hold several frames that play.
+pub fn Format.animates(f: Format) -> bool { f is .Gif || f is .Webp }
+
+/// What `bytes` hold, by their content, whatever their name says.
+pub fn sniff(bytes: [u8]) -> Option<Format> {
+    if starts(bytes, 0, b"\x89PNG\r\n\x1a\n") { return .Some(.Png) }
+    if starts(bytes, 0, b"\xff\xd8\xff") { return .Some(.Jpeg) }
+    if starts(bytes, 0, b"GIF8") { return .Some(.Gif) }
+    if starts(bytes, 0, b"RIFF") && starts(bytes, 8, b"WEBP") { return .Some(.Webp) }
+    if starts(bytes, 4, b"ftyp") { return heif_format(bytes) }
+    if is_tiff(bytes) { return .Some(.Tiff) }
+    if starts(bytes, 0, b"BM") { return .Some(.Bmp) }
+    if starts(bytes, 0, b"\x00\x00\x01\x00") { return .Some(.Ico) }
+    if is_svg(bytes) { return .Some(.Svg) }
+    .None
+}
+
+/// The size a bitmap is stored at. A HEIF file's own rotation counts; an EXIF orientation does
+/// not, see `upright_size`.
+pub fn coded_size(bytes: [u8]) -> Option<Pixels> {
+    let .Some(format) = sniff(bytes) else { return .None }
+    let .Ok(p) = try size_of(format, bytes) else { return .None }
+    if p.w == 0 || p.h == 0 { return .None }
+    .Some(p)
+}
+
+priv fn size_of(format: Format, bytes: [u8]) -> Pixels fails { NotFound } {
+    match format {
+        .Png => png_size(bytes)?,
+        .Jpeg => jpeg_size(bytes)?,
+        .Gif => pixels(uint(bytes, 6, 2, false)?, uint(bytes, 8, 2, false)?)?,
+        .Webp => webp_size(bytes)?,
+        .Avif | .Heic => heif_size(bytes)?,
+        .Tiff => tiff_size(bytes)?,
+        .Bmp => bmp_size(bytes)?,
+        .Ico => ico_size(bytes)?,
+        .Svg => fail NotFound {},
+    }
+}
+
+/// The size a bitmap shows at: its stored size, turned the way its EXIF orientation says.
+pub fn upright_size(bytes: [u8]) -> Option<Pixels> {
+    let .Some(p) = coded_size(bytes) else { return .None }
+    let turned = (orientation(bytes) ?? 1) >= 5
+    .Some(if turned { Pixels { w: p.h, h: p.w } } else { p })
+}
+
+/// The EXIF orientation (1 to 8) of a JPEG, PNG or WebP. 5 to 8 swap width and height.
+pub fn orientation(bytes: [u8]) -> Option<u64> {
+    let .Some(format) = sniff(bytes) else { return .None }
+    match format {
+        .Jpeg => (try jpeg_orientation(bytes)).ok(),
+        .Png => (try png_orientation(bytes)).ok(),
+        .Webp => (try webp_orientation(bytes)).ok(),
+        _ => .None,
+    }
+}
+
+// Reading -------------------------------------------------------------------------------------
+
+priv fn starts(bytes: [u8], at: u64, want: [u8]) -> bool {
+    if at + want.len() > bytes.len() { return false }
+    for i in 0..want.len() {
+        if bytes[at + i] != want[i] { return false }
+    }
+    true
+}
+
+/// An unsigned number of `n` bytes at `at`.
+priv fn uint(bytes: [u8], at: u64, n: u64, big: bool) -> u64 fails { NotFound } {
+    if n > bytes.len() || at > bytes.len() - n { fail NotFound {} }
+    let out: u64 = 0
+    for i in 0..n {
+        let k = if big { at + i } else { at + n - 1 - i }
+        out = (out << 8) | bytes[k].to_u64()
+    }
+    out
+}
+
+priv fn pixels(w: u64, h: u64) -> Pixels fails { NotFound } {
+    if w > std.u32.MAX.to_u64() || h > std.u32.MAX.to_u64() { fail NotFound {} }
+    Pixels { w: w.to_u32(), h: h.to_u32() }
+}
+
+// PNG -----------------------------------------------------------------------------------------
+
+priv fn png_size(bytes: [u8]) -> Pixels fails { NotFound } {
+    pixels(uint(bytes, 16, 4, true)?, uint(bytes, 20, 4, true)?)?
+}
+
+priv fn png_orientation(bytes: [u8]) -> u64 fails { NotFound } {
+    let at: u64 = 8
+    while !starts(bytes, at + 4, b"IEND") {
+        let len = uint(bytes, at, 4, true)?
+        if starts(bytes, at + 4, b"eXIf") {
+            let found = (try tiff_orientation(exif_body(bytes, at + 8, len)?)).ok()
+            if found is .Some(o) { return o }
+        }
+        at += len + 12
+    }
+    fail NotFound {}
+}
+
+// JPEG ----------------------------------------------------------------------------------------
+
+/// The next marker at or after `at`, past any fill bytes, and where its payload starts.
+priv fn jpeg_marker(bytes: [u8], at: u64) -> (u64, u64) fails { NotFound } {
+    if uint(bytes, at, 1, true)? != 0xff { fail NotFound {} }
+    let next = at + 1
+    while uint(bytes, next, 1, true)? == 0xff { next += 1 }
+    (uint(bytes, next, 1, true)?, next + 1)
+}
+
+/// Markers that stand alone, without a length.
+priv fn jpeg_bare(marker: u64) -> bool { marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) }
+
+priv fn jpeg_size(bytes: [u8]) -> Pixels fails { NotFound } {
+    let at: u64 = 2
+    loop {
+        let (marker, body) = jpeg_marker(bytes, at)?
+        at = body
+        if jpeg_bare(marker) { continue }
+        if marker == 0xd9 || marker == 0xda || marker == 0 { fail NotFound {} }
+        let frame = marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc
+        if frame { return pixels(uint(bytes, body + 5, 2, true)?, uint(bytes, body + 3, 2, true)?)? }
+        at = body + jpeg_length(bytes, body)?
+    }
+}
+
+priv fn jpeg_length(bytes: [u8], at: u64) -> u64 fails { NotFound } {
+    let len = uint(bytes, at, 2, true)?
+    if len < 2 { fail NotFound {} }
+    len
+}
+
+priv fn jpeg_orientation(bytes: [u8]) -> u64 fails { NotFound } {
+    let at: u64 = 2
+    loop {
+        let (marker, body) = jpeg_marker(bytes, at)?
+        at = body
+        if jpeg_bare(marker) { continue }
+        if marker == 0xd9 || marker == 0xda || marker == 0 { fail NotFound {} }
+        let len = jpeg_length(bytes, body)?
+        if marker == 0xe1 && starts(bytes, body + 2, b"Exif\x00\x00") {
+            let found = (try tiff_orientation(exif_body(bytes, body + 2, len - 2)?)).ok()
+            if found is .Some(o) { return o }
+        }
+        at = body + len
+    }
+}
+
+// WebP ----------------------------------------------------------------------------------------
+
+priv fn webp_size(bytes: [u8]) -> Pixels fails { NotFound } {
+    if starts(bytes, 12, b"VP8X") {
+        return pixels(uint(bytes, 24, 3, false)? + 1, uint(bytes, 27, 3, false)? + 1)?
+    }
+    if starts(bytes, 12, b"VP8L") {
+        let bits = uint(bytes, 21, 4, false)?
+        return pixels((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)?
+    }
+    if starts(bytes, 12, b"VP8 ") {
+        // The two high bits of each side say how to scale it up, not how long it is.
+        return pixels(uint(bytes, 26, 2, false)? & 0x3fff, uint(bytes, 28, 2, false)? & 0x3fff)?
+    }
+    fail NotFound {}
+}
+
+priv fn webp_orientation(bytes: [u8]) -> u64 fails { NotFound } {
+    let at: u64 = 12
+    let end = uint(bytes, 4, 4, false)? + 8
+    while at + 8 <= end {
+        let len = uint(bytes, at + 4, 4, false)?
+        if starts(bytes, at, b"EXIF") {
+            let found = (try tiff_orientation(exif_body(bytes, at + 8, len)?)).ok()
+            if found is .Some(o) { return o }
+        }
+        // A chunk of an odd length has one byte of padding.
+        at += 8 + len + (len & 1)
+    }
+    fail NotFound {}
+}
+
+// BMP and ICO ---------------------------------------------------------------------------------
+
+priv fn bmp_size(bytes: [u8]) -> Pixels fails { NotFound } {
+    // The oldest header has 16-bit sides.
+    if uint(bytes, 14, 4, false)? == 12 {
+        return pixels(uint(bytes, 18, 2, false)?, uint(bytes, 20, 2, false)?)?
+    }
+    let h = uint(bytes, 22, 4, false)?
+    // A negative height stores its rows from the top.
+    pixels(uint(bytes, 18, 4, false)?, if h > 0x7fffffff { 0x100000000 - h } else { h })?
+}
+
+/// The largest of an icon's images. A side of 0 means 256.
+priv fn ico_size(bytes: [u8]) -> Pixels fails { NotFound } {
+    let best = Pixels {}
+    for i in 0..uint(bytes, 4, 2, false)? {
+        let .Ok(w) = try uint(bytes, 6 + i * 16, 1, false) else { break }
+        let .Ok(h) = try uint(bytes, 7 + i * 16, 1, false) else { break }
+        let p = pixels(if w == 0 { 256 } else { w }, if h == 0 { 256 } else { h })?
+        if p.w > best.w || (p.w == best.w && p.h > best.h) { best = p }
+    }
+    best
+}
+
+// TIFF and EXIF -------------------------------------------------------------------------------
+
+priv fn is_tiff(bytes: [u8]) -> bool {
+    starts(bytes, 0, b"II\x2a\x00") || starts(bytes, 0, b"II\x2b\x00")
+        || starts(bytes, 0, b"MM\x00\x2a") || starts(bytes, 0, b"MM\x00\x2b")
+}
+
+/// One value of a TIFF directory: the first of `tag`'s, wherever it is stored.
+priv fn tiff_value(bytes: [u8], tag: u64) -> u64 fails { NotFound } {
+    let big = if starts(bytes, 0, b"MM") {
+        true
+    } else if starts(bytes, 0, b"II") {
+        false
+    } else {
+        fail NotFound {}
+    }
+    let kind = uint(bytes, 2, 2, big)?
+    if kind != 42 && kind != 43 { fail NotFound {} }
+    // BigTIFF (43) has the same directory with 64-bit counts and offsets.
+    let wide = kind == 43
+    let word: u64 = if wide { 8 } else { 4 }
+    let dir = uint(bytes, word, word, big)?
+    if dir < 8 { fail NotFound {} }
+    let head: u64 = if wide { 8 } else { 2 }
+    let step = 4 + word * 2
+    for i in 0..uint(bytes, dir, head, big)? {
+        let entry = dir + head + i * step
+        if uint(bytes, entry, 2, big)? != tag { continue }
+        let count = uint(bytes, entry + 4, word, big)?
+        let size: u64 = match uint(bytes, entry + 2, 2, big)? {
+            1 | 6 => 1,
+            3 | 8 => 2,
+            4 | 9 => 4,
+            16 | 17 if wide => 8,
+            _ => fail NotFound {},
+        }
+        if count == 0 { fail NotFound {} }
+        let at = entry + 4 + word
+        return uint(bytes, if count > word / size { uint(bytes, at, word, big)? } else { at }, size, big)?
+    }
+    fail NotFound {}
+}
+
+priv fn tiff_size(bytes: [u8]) -> Pixels fails { NotFound } {
+    pixels(tiff_value(bytes, 0x100)?, tiff_value(bytes, 0x101)?)?
+}
+
+priv fn tiff_orientation(bytes: [u8]) -> u64 fails { NotFound } {
+    let o = tiff_value(bytes, 0x112)?
+    if o == 0 || o > 8 { fail NotFound {} }
+    o
+}
+
+/// The TIFF block of an EXIF payload of `len` bytes at `at`, with or without its `Exif` prefix.
+priv fn exif_body(bytes: [u8], at: u64, len: u64) -> [u8] fails { NotFound } {
+    if len > bytes.len() || at > bytes.len() - len { fail NotFound {} }
+    let skip: u64 = if len >= 6 && starts(bytes, at, b"Exif\x00\x00") { 6 } else { 0 }
+    bytes[at + skip..at + len]
+}
+
+// HEIF and AVIF -------------------------------------------------------------------------------
+
+priv fn heif_format(bytes: [u8]) -> Option<Format> {
+    // The major brand, then the compatible ones: `mif1` alone names no codec.
+    for at in [8u64, 16, 20, 24, 28] {
+        for brand in [b"avif", b"avio", b"avis", b"MA1A", b"MA1B"] {
+            if starts(bytes, at, brand) { return .Some(.Avif) }
+        }
+        for brand in [b"heic", b"heix", b"heis", b"hevs", b"heim", b"hevm", b"hevc", b"hevx"] {
+            if starts(bytes, at, brand) { return .Some(.Heic) }
+        }
+    }
+    for brand in [b"mif1", b"msf1", b"mif2", b"miaf"] {
+        if starts(bytes, 8, brand) { return .Some(.Heic) }
+    }
+    .None
+}
+
+/// Where the box at `at` has its content, and where it ends: at `end` at the latest.
+priv fn heif_extent(bytes: [u8], at: u64, end: u64) -> (u64, u64) fails { NotFound } {
+    let len = uint(bytes, at, 4, true)?
+    // 0 means up to the end, and 1 that the length follows in 64 bits.
+    if len == 0 { return (at + 8, end) }
+    let head: u64 = if len == 1 { 16 } else { 8 }
+    if len == 1 { len = uint(bytes, at + 8, 8, true)? }
+    if len < head { fail NotFound {} }
+    (at + head, if len > end - at { end } else { at + len })
+}
+
+/// Where the content of the first box named `name` between `start` and `end` starts and ends.
+priv fn heif_box(bytes: [u8], start: u64, end: u64, name: [u8]) -> (u64, u64) fails { NotFound } {
+    let at = start
+    while at + 8 <= end {
+        let (body, next) = heif_extent(bytes, at, end)?
+        if starts(bytes, at + 4, name) { return (body, next) }
+        at = next
+    }
+    fail NotFound {}
+}
+
+/// The largest image the file describes, turned by its rotation property.
+priv fn heif_size(bytes: [u8]) -> Pixels fails { NotFound } {
+    let (meta, meta_end) = heif_box(bytes, 0, bytes.len(), b"meta")?
+    // `meta` starts with a version and flags.
+    let (iprp, iprp_end) = heif_box(bytes, meta + 4, meta_end, b"iprp")?
+    let (at, end) = heif_box(bytes, iprp, iprp_end, b"ipco")?
+    let (w, h, turned): (u64, u64, bool) = (0, 0, false)
+    while at + 8 <= end {
+        let .Ok((body, next)) = try heif_extent(bytes, at, end) else { break }
+        if starts(bytes, at + 4, b"ispe") {
+            let (iw, ih) = (uint(bytes, body + 4, 4, true)?, uint(bytes, body + 8, 4, true)?)
+            if iw.to_f64() * ih.to_f64() > w.to_f64() * h.to_f64() {
+                w = iw
+                h = ih
+            }
+        } else if starts(bytes, at + 4, b"irot") {
+            turned = uint(bytes, body, 1, true)? & 1 == 1
+        }
+        at = next
+    }
+    if turned { pixels(h, w)? } else { pixels(w, h)? }
+}

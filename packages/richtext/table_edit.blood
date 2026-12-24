@@ -1,0 +1,153 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/tables/editing.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Editing in tables: the arrow keys, clearing cells, and which selections a table allows.
+namespace richtext
+
+/// The cell that a cursor is at the first or last position of.
+priv fn cell_at_edge(s: EditorState, direction: Direction) -> Option<u64> {
+    if !(s.selection is .Text { .. }) { return .None }
+    let head = resolve_in(s.doc, s.selection.head())
+    if !head.parent().is_textblock() { return .None }
+    let forward = direction == .Forward
+    if head.parent_offset != (if forward { head.parent().content.size } else { 0 }) { return .None }
+    let d = head.depth
+    while d > 0 {
+        d -= 1
+        let index = if forward { head.index_after(d) } else { head.index(d) }
+        if index != (if forward { head.node(d).len() } else { 0 }) { return .None }
+        if d > 0 && head.node(d).kind.is_cell() { return .Some(head.before(d)) }
+    }
+    .None
+}
+
+/// Where the cell next to one starts.
+priv fn cell_beside(doc: Node, pos: u64, axis: Axis, direction: Direction) -> Option<u64> {
+    let p = resolve_in(doc, pos)
+    if !points_at_cell(p) { return .None }
+    let at = table_around(p)
+    let next = at.map.next_cell(pos - at.start, axis, direction) ?? return .None
+    if cell_in(at.table, next) is .None { return .None }
+    .Some(at.start + next)
+}
+
+/// Moves the cursor from the edge of a cell to the next one, or out of the table at its edge. From
+/// selected cells it goes next to the head.
+priv fn run_cell_arrow(s: EditorState, axis: Axis, direction: Direction, mut out: Out) -> bool {
+    let next = arrow_target(s, axis, direction) ?? return false
+    if next == s.selection { return false }
+    if out.is_run {
+        let tr = s.tr()
+        select_in(mut tr, next)
+        send(mut out, move tr)
+    }
+    true
+}
+
+priv fn arrow_target(s: EditorState, axis: Axis, direction: Direction) -> Option<Selection> {
+    if s.selection is .Cells { head, .. } { return .Some(Selection.near(s.doc, head, direction)) }
+    if axis == .Vertical && !s.selection.is_empty() { return .None }
+    let cell = cell_at_edge(s, direction) ?? return .None
+    let head = s.selection.head()
+    if axis == .Horizontal { return .Some(Selection.near(s.doc, if direction == .Forward { head + 1 } else { head - 1 }, direction)) }
+    if cell_beside(s.doc, cell, axis, direction) is .Some(next) { return .Some(Selection.near(s.doc, next)) }
+    let p = resolve_in(s.doc, cell)
+    .Some(Selection.near(s.doc, if direction == .Forward { p.after(p.depth - 1) } else { p.before(p.depth - 1) }, direction))
+}
+
+/// Selects one cell more or less, or from the edge of a cell this one and the next.
+priv fn run_grow_cells(s: EditorState, axis: Axis, direction: Direction, mut out: Out) -> bool {
+    let anchor: u64 = 0
+    let head: u64 = 0
+    if s.selection is .Cells { anchor: a, head: h, .. } {
+        anchor = a
+        head = h
+    } else {
+        anchor = cell_at_edge(s, direction) ?? return false
+        head = anchor
+    }
+    let next = cell_beside(s.doc, head, axis, direction) ?? return false
+    let found = Selection.cells(s.doc, anchor, next) ?? return false
+    if found == s.selection { return false }
+    run_select(s, found, mut out)
+}
+
+/// Empties the selected cells.
+priv fn run_clear_cells(s: EditorState, mut out: Out) -> bool {
+    if !(s.selection is .Cells { .. }) { return false }
+    if !out.is_run { return true }
+    let types = s.schema.table_types() ?? return false
+    let empty = empty_cell(s.schema, types.cell) ?? return false
+    let tr = s.tr()
+    for pos in s.selection.cell_positions(s.doc) {
+        let .Some(cell) = s.doc.node_at(pos) else { continue }
+        if cell.content == empty.content { continue }
+        let from = tr.transform.mapping.map(pos + 1, .After)
+        let to = tr.transform.mapping.map(pos + cell.size() - 1, .After)
+        if (try tr.transform.replace(s.schema, from, to, Slice.new(empty.content.clone(), 0, 0))) is .Err(_) { return false }
+    }
+    put(mut out, move tr)
+    true
+}
+
+/// The selection a table wants in the place of one that is not good for it: whole cells, rows or
+/// tables as selected cells instead of nodes, unless tables may be selected as nodes, and text from
+/// one cell to another as the cells. None when the selection is good.
+pub fn Selection.fitted_to_tables(s: Selection, doc: Node, allow_table_node: bool = false) -> Option<Selection> {
+    if s is .Node { from, .. } {
+        let n = s.selected_node(doc) ?? return .None
+        let role = n.kind.table_role() ?? return .None
+        match role {
+            .Cell | .HeaderCell => { return Selection.cells(doc, from, from) }
+            .Row => { return Selection.rows(doc, from + 1, from + 1) }
+            .Table => {
+                if allow_table_node { return .None }
+                let m = TableMap.of(n)
+                if m.slots.len() == 0 { return .None }
+                return Selection.cells(doc, from + 2, from + 1 + m.slots[m.slots.len() - 1])
+            }
+        }
+    }
+    if !(s is .Text { .. }) || s.is_empty() { return .None }
+    let from = resolve_in(doc, s.from())
+    let to = resolve_in(doc, s.to())
+    // From the end of a cell to the start of the next, there is nothing selected.
+    if is_between_cells(from, to) { return .Some(Selection.cursor_at(from.pos)) }
+    if to.parent_offset == 0 && innermost_cell(from) != innermost_cell(to) { return .Some(Selection.text(from.start(from.depth), from.end(from.depth))) }
+    let anchor = cell_around(doc, s.anchor()) ?? return .None
+    let head = cell_around(doc, s.head()) ?? return .None
+    if anchor == head { return .None }
+    Selection.cells(doc, anchor, head)
+}
+
+/// Where the innermost cell around a position starts.
+priv fn innermost_cell(p: ResolvedPos) -> Option<u64> {
+    let d = p.depth
+    while d > 0 {
+        if p.node(d).kind.is_cell() { return .Some(p.before(d)) }
+        d -= 1
+    }
+    .None
+}
+
+/// Whether there is nothing between two positions but the end of a cell and the start of the next.
+priv fn is_between_cells(from: ResolvedPos, to: ResolvedPos) -> bool {
+    if from.pos == to.pos || from.pos + 6 < to.pos { return false }
+    let after = from.pos
+    let d = from.depth
+    loop {
+        let end_below = if d + 1 > from.depth { from.pos } else { from.after(d + 1) }
+        if end_below < from.end(d) { break }
+        if d == 0 { return false }
+        d -= 1
+        after += 1
+    }
+    let before = to.pos
+    let e = to.depth
+    loop {
+        let start_above = if e + 1 > to.depth { to.pos } else { to.before(e + 1) }
+        if start_above > to.start(e) || e == 0 { break }
+        e -= 1
+        before -= 1
+    }
+    let role = from.node(d).kind.table_role()
+    after == before && (role == .Some(.Row) || role == .Some(.Table))
+}

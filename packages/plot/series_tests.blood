@@ -1,0 +1,169 @@
+// Ported from nsh crates/nsh-base/src/plot/{mod,series}.rs and tests/base/plot.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace plot
+
+/// The first of the places at the least distance, found one by one.
+priv fn scan(places: Vec<f64>, x: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..places.len() {
+        if !std.f64.is_finite(places[i]) { continue }
+        if best is .Some(b) && std.f64.abs(places[b] - x) <= std.f64.abs(places[i] - x) { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+@overflow(wrap) priv fn next_random(seed: u32) -> u32 { seed * 1664525 + 1013904223 }
+
+test "the nearest place is the one a scan finds" {
+    let seed: u32 = 7
+    for n in [0u64, 1, 2, 3, 17, 200] {
+        for order in 0u64..3 {
+            let places: Vec<f64> = []
+            for _ in 0..n {
+                seed = next_random(seed)
+                // Few enough places that some are equal, and some missing.
+                let v = (seed >> 8) % 60
+                places.push(if v == 0 { std.f64.NAN } else { v.to_f64() * 2.0 })
+            }
+            if order == 1 { places = [i.to_f64() * 3.0 for i in 0..n] }
+            if order == 2 { places = [(n - i).to_f64() * 3.0 for i in 0..n] }
+            let near = Nearest.new(places)
+            for x in 0i64..140 {
+                assert near.find(x.to_f64() - 5.0) == scan(places, x.to_f64() - 5.0)
+            }
+        }
+    }
+    assert Nearest.new([1.0, 2.0]).find(std.f64.NAN) == .None
+}
+
+priv fn pt(x: f64, y: f64) -> layout.Point { layout.Point { x, y } }
+
+test "a smooth curve swings past its points by its controls" {
+    let points: Vec<layout.Point> = [pt(0.0, 100.0), pt(10.0, 50.0), pt(20.0, 0.0), pt(30.0, 0.0)]
+    let path = curve_path(points, .Natural)
+    // The control before the third point: 0 - (0 - 50) / 6 the other way up.
+    assert close(overshoot(points, path, 100.0), 50.0 / 6.0)
+    assert overshoot(points, curve_path(points, .Linear), 100.0) == 0.0
+    assert overshoot(points, curve_path(points, .Step), 90.0) == 10.0
+    let .Cubic { c1x, c1y, c2x, c2y, x, y } = path[0] else { assert false; return }
+    assert close(c1x, 10.0 / 6.0) && close(c1y, 100.0 - 50.0 / 6.0)
+    assert close(c2x, 10.0 - 20.0 / 6.0) && close(c2y, 50.0 + 100.0 / 6.0)
+    assert x == 10.0 && y == 50.0
+}
+
+test "a step holds each value until the next" {
+    let path = curve_path([pt(0.0, 5.0), pt(10.0, 7.0), pt(20.0, 1.0)], .Step)
+    assert [path_end(op).x for op in path] == [10.0, 10.0, 20.0, 20.0]
+    assert [path_end(op).y for op in path] == [5.0, 7.0, 7.0, 1.0]
+}
+
+test "a path back goes through the same places" {
+    for curve in [Curve.Natural, .Linear, .Step] {
+        let points: Vec<layout.Point> = [pt(0.0, 5.0), pt(10.0, 7.0), pt(20.0, 1.0), pt(25.0, 3.0)]
+        let path = curve_path(points, curve)
+        let back = path_back(points[0], path)
+        assert back.len() == path.len()
+        // There and back again is the way there.
+        let again = path_back(points[3], back)
+        for i in 0..path.len() {
+            assert path_end(again[i]).x == path_end(path[i]).x && path_end(again[i]).y == path_end(path[i]).y
+            if path[i] is .Cubic { c1x, c1y, .. } {
+                let .Cubic { c1x: x, c1y: y, .. } = again[i] else { assert false; return }
+                assert x == c1x && y == c1y
+            }
+        }
+        assert path_end(back[back.len() - 1]).x == 0.0 && path_end(back[back.len() - 1]).y == 5.0
+    }
+}
+
+test "rows without a value are left out of a series" {
+    let s = Series.new([0.0, 10.0, 20.0, 30.0], [1.0, std.f64.NAN, 3.0, 4.0], .None, .Linear, 1.0)
+    assert s.rows == [0, 2, 3]
+    assert s.top.len() == 2
+    assert s.point_near(9.0) == .Some(0)
+    assert s.point_near(11.0) == .Some(1)
+    // A band needs both of its edges.
+    let band = Series.new([0.0, 10.0, 20.0], [1.0, 2.0, 3.0], .Some([5.0, std.f64.NAN, 7.0]), .Linear, 1.0)
+    assert band.rows == [0, 2]
+    assert band.bottom.len() == 1 && path_end(band.bottom[0]).x == 0.0 && path_end(band.bottom[0]).y == 5.0
+    assert Series.new([], [], .None, .Natural, 1.0).points.is_empty()
+}
+
+/// Of a device column the first, the last, the lowest and the highest y.
+@derive(Copy, Eq) priv struct Column { at: f64, first: f64, last: f64, low: f64, high: f64 }
+
+priv fn columns(points: Vec<layout.Point>, ratio: f64) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for p in points {
+        let at = std.f64.floor(p.x * ratio)
+        let n = out.len()
+        if n > 0 && out[n - 1].at == at {
+            out[n - 1].last = p.y
+            out[n - 1].low = std.f64.min(out[n - 1].low, p.y)
+            out[n - 1].high = std.f64.max(out[n - 1].high, p.y)
+        } else {
+            out.push(Column { at, first: p.y, last: p.y, low: p.y, high: p.y })
+        }
+    }
+    move out
+}
+
+priv fn vertices(first: layout.Point, path: Vec<draw.PathOp>, curve: Curve) -> Vec<layout.Point> {
+    let out: Vec<layout.Point> = [first]
+    for i in 0..path.len() {
+        // Every other piece of a step ends on a corner that is not a point.
+        if curve == .Step && i % 2 == 0 { continue }
+        out.push(path_end(path[i]))
+    }
+    move out
+}
+
+priv fn noise(n: u64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let seed: u32 = 12345
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let lows: Vec<f64> = []
+    for i in 0..n {
+        seed = next_random(seed)
+        let v = 80.0 + 50.0 * std.f64.sin(i.to_f64() * 40.0 / n.to_f64()) + ((seed >> 8) % 1000).to_f64() * 0.02
+        xs.push(i.to_f64() / (n - 1).to_f64() * 256.0)
+        ys.push(v)
+        lows.push(v + 5.0 + ((seed >> 12) % 100).to_f64() * 0.1)
+    }
+    (move xs, move ys, move lows)
+}
+
+test "a dense line covers the pixels of all its rows" {
+    let (xs, ys, _) = noise(8193)
+    for curve in [Curve.Linear, .Natural, .Step] {
+        for ratio in [1.0f64, 2.0] {
+            let s = Series.new(xs, ys, .None, curve, ratio)
+            let drawn = vertices(s.points[0], s.top, curve)
+            assert columns(drawn, ratio) == columns(s.points, ratio)
+            assert drawn.len() <= 4 * (256.0 * ratio + 1.0).to_u64()
+            // Smooth only from one column to the next.
+            let cubics = 0u64
+            for op in s.top { if op is .Cubic { .. } { cubics += 1 } }
+            assert cubics <= (256.0 * ratio).to_u64()
+        }
+    }
+}
+
+test "a dense band keeps both of its edges at the same rows" {
+    let (xs, ys, lows) = noise(8193)
+    let s = Series.new(xs, ys, .Some(lows), .Natural, 2.0)
+    let top = vertices(s.points[0], s.top, .Natural)
+    let bottom = vertices(s.lows[s.lows.len() - 1], s.bottom, .Natural)
+    bottom.reverse()
+    assert columns(top, 2.0) == columns(s.points, 2.0)
+    assert columns(bottom, 2.0) == columns(s.lows, 2.0)
+    assert top.len() == bottom.len()
+    for i in 0..top.len() { assert top[i].x == bottom[i].x }
+}
+
+test "a sparse series draws every row" {
+    let (xs, ys, _) = noise(257)
+    let s = Series.new(xs, ys, .None, .Natural, 2.0)
+    assert s.top.len() == 256
+    for i in 0..256u64 { assert path_end(s.top[i]).y == ys[i + 1] }
+}

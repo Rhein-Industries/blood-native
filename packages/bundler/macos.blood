@@ -1,0 +1,314 @@
+// Ported from nsh crates/nsh-cli/src/package.rs and apple.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The macOS `.app`: its `Info.plist`, translated texts, entitlements and layout.
+namespace bundler
+
+/// The oldest macOS a package runs on unless the app raises it with `LSMinimumSystemVersion`.
+pub const MACOS_MINIMUM: str = "14.0"
+
+/// `Info.plist` keys the bundler writes, each with the setting it comes from. No setting: the app would not
+/// start with another value.
+const OWN_INFO: [(str, str); 13] = [
+    ("CFBundleIdentifier", "id"),
+    ("CFBundleName", "name"),
+    ("CFBundleDisplayName", "name"),
+    ("CFBundleShortVersionString", "version"),
+    ("CFBundleVersion", "build"),
+    ("CFBundleURLTypes", "schemes"),
+    ("CFBundleDocumentTypes", "file_types"),
+    ("CFBundleIconFile", "icon"),
+    ("LSUIElement", "macos.menu_bar_only"),
+    ("CFBundleExecutable", ""),
+    ("CFBundlePackageType", ""),
+    ("CFBundleSupportedPlatforms", ""),
+    ("NSPrincipalClass", ""),
+]
+
+/// Entitlements signing derives from the id and the provisioning profile.
+const OWN_ENTITLEMENTS: [(str, str); 3] = [
+    ("application-identifier", "id"),
+    ("com.apple.application-identifier", "id"),
+    ("com.apple.developer.team-identifier", ""),
+]
+
+priv fn refuse_own(section: str, d: Dict, own: [(str, str)]) fails { Problem } {
+    for e in d.entries {
+        for o in own {
+            if e.key != o.0 { continue }
+            if o.1.is_empty() {
+                fail Problem { message: "$section: `${e.key}` is written by the bundler, as the app depends on its value" }
+            }
+            fail Problem { message: "$section: `${e.key}` comes from `${o.1}`; set `${o.1}` instead" }
+        }
+    }
+}
+
+/// Three numbers of a version such as `15.2`, or nothing for any other text.
+priv fn os_version(text: str) -> Option<(u32, u32, u32)> {
+    let n: Vec<u32> = []
+    for p in text.split(".") {
+        if p.is_empty() || p.len > 9 || !all_bytes(p, std.text.is_ascii_digit) { return .None }
+        n.push((p.parse_u64() ?? 0).to_u32())
+    }
+    if n.len() > 3 { return .None }
+    .Some((n[0], if n.len() > 1 { n[1] } else { 0 }, if n.len() > 2 { n[2] } else { 0 }))
+}
+
+priv fn check_minimum(v: Plist) fails { Problem } {
+    let problem = "${describe(v)} is not text"
+    if v is .Text { v: t } {
+        problem = "\"$t\" is no version"
+        if os_version(t) is .Some(got) {
+            if got.0 >= 14 { return }
+            problem = "\"$t\" is below the oldest one supported"
+        }
+    }
+    fail Problem {
+        message: "macos.info.LSMinimumSystemVersion: $problem; write the macOS version the app needs as text of numbers and dots, from \"$MACOS_MINIMUM\" up",
+    }
+}
+
+/// What `[macos]` cannot say.
+priv fn check_macos(app: App) fails { Problem } {
+    if app.macos.info.get("LSMinimumSystemVersion") is .Some(v) { check_minimum(v)? }
+    refuse_own("macos.info", app.macos.info, OWN_INFO)?
+    refuse_own("macos.entitlements", app.macos.entitlements, OWN_ENTITLEMENTS)?
+    for t in app.macos.info_texts {
+        if !is_language(t.language) {
+            fail Problem { message: "macos.info_texts: \"${t.language}\" is no language code, such as \"en\" or \"zh-Hans\"" }
+        }
+        for x in t.texts {
+            if x.locale == "CFBundleDisplayName" || x.locale == "CFBundleName" { continue }
+            for o in OWN_INFO {
+                if x.locale == o.0 {
+                    fail Problem {
+                        message: "macos.info_texts.${t.language}: `${x.locale}` is written by the bundler and not translated; of its keys only the app's name is",
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The app's translations of `Info.plist` texts with its translated names in them, by language and key.
+priv fn all_info_texts(app: App) -> Vec<InfoTexts> {
+    let out = app.macos.info_texts.clone()
+    for n in app.names {
+        let at = out.find_index { t => t.language == n.language }
+        if at is .None {
+            out.push(InfoTexts { language: n.language.clone(), texts: [] })
+            at = .Some(out.len() - 1)
+        }
+        let .Some(i) = at else { continue }
+        for key in ["CFBundleDisplayName", "CFBundleName"] {
+            if !out[i].texts.any({ t => t.locale == key }) {
+                out[i].texts.push(LocaleText { locale: key.clone(), text: n.name.clone() })
+            }
+        }
+    }
+    out.sort_by { a, b => a.language.cmp(b.language) }
+    for t in mut out { t.texts.sort_by { a, b => a.locale.cmp(b.locale) } }
+    out
+}
+
+/// The app's `Info.plist`. The app's own `[macos.info]` keys win over the defaults here.
+pub fn info_plist(app: App) -> Dict fails { Problem } {
+    check_macos(app)?
+    let d = Dict.new()
+    d.set_text("CFBundleDevelopmentRegion", "en")
+    d.set_text("CFBundleExecutable", app.program_name())
+    d.set_text("CFBundleIdentifier", app.id)
+    d.set_text("CFBundleName", app.name)
+    d.set_text("CFBundleDisplayName", app.name)
+    d.set_text("CFBundlePackageType", "APPL")
+    d.set_text("CFBundleShortVersionString", app.version)
+    d.set_text("CFBundleVersion", "${app.build}")
+    d.set_texts("CFBundleSupportedPlatforms", ["MacOSX"])
+    d.set_text("LSMinimumSystemVersion", MACOS_MINIMUM)
+    d.set_bool("NSHighResolutionCapable", true)
+    d.set_text("NSPrincipalClass", "NSApplication")
+    if !app.icon.path(.Macos).is_empty() { d.set_text("CFBundleIconFile", "AppIcon") }
+    if app.macos.menu_bar_only { d.set_bool("LSUIElement", true) }
+    if app.web_microphone {
+        d.set_text("NSMicrophoneUsageDescription", "The app's web pages use the microphone.")
+    }
+    if app.web_camera { d.set_text("NSCameraUsageDescription", "The app's web pages use the camera.") }
+    let translated: Vec<str> = []
+    let named = false
+    for t in all_info_texts(app) {
+        if !t.texts.is_empty() { translated.push(t.language.clone()) }
+        if t.texts.any({ x => x.locale == "CFBundleDisplayName" }) { named = true }
+    }
+    let languages = bundle_languages(app.locales, translated)
+    if !languages.is_empty() { d.set_texts("CFBundleLocalizations", languages) }
+    // Finder shows a translated name only with this.
+    if named { d.set_bool("LSHasLocalizedDisplayName", true) }
+    for e in app.macos.info.entries { d.set(e.key, e.value.clone()) }
+    add_url_types(mut d, app)
+    add_document_types(mut d, app)
+    add_handoff(mut d, app)
+    d
+}
+
+priv fn add_url_types(mut d: Dict, app: App) {
+    if app.schemes.is_empty() { return }
+    let t = Dict.new()
+    t.set_text("CFBundleURLName", app.id)
+    t.set_texts("CFBundleURLSchemes", app.schemes)
+    d.set("CFBundleURLTypes", .List { items: [.Table { dict: move t }] })
+}
+
+priv fn add_document_types(mut d: Dict, app: App) {
+    if app.file_types.is_empty() { return }
+    let all: Vec<Plist> = []
+    for f in app.file_types {
+        let t = Dict.new()
+        t.set_text("CFBundleTypeName", f.name)
+        t.set_text("CFBundleTypeRole", if f.role == .Editor { "Editor" } else { "Viewer" })
+        if !f.extensions.is_empty() { t.set_texts("CFBundleTypeExtensions", f.extensions) }
+        if !f.mime_types.is_empty() { t.set_texts("CFBundleTypeMIMETypes", f.mime_types) }
+        if !f.content_types.is_empty() { t.set_texts("LSItemContentTypes", f.content_types) }
+        t.set_text("LSHandlerRank", "Alternate")
+        all.push(.Table { dict: move t })
+    }
+    d.set("CFBundleDocumentTypes", .List { items: move all })
+}
+
+/// Handoff continues the app's address on another device under the type `<id>.url`.
+priv fn add_handoff(mut d: Dict, app: App) {
+    if !app.handoff { return }
+    let kind = "${app.id}.url"
+    let types: Vec<Plist> = []
+    if d.get("NSUserActivityTypes") is .Some(v) {
+        if v is .List { items } { types = items.clone() }
+    }
+    if !types.any({ t => t == text_value(kind) }) { types.push(text_value(kind)) }
+    d.set("NSUserActivityTypes", .List { items: move types })
+}
+
+/// The `InfoPlist.strings` files of a bundle whose `Info.plist` is `info`, by language. A text for a key
+/// `info` does not have would never show, so it is refused.
+pub fn info_strings(app: App, info: Dict) -> Vec<LocaleText> fails { Problem } {
+    let out: Vec<LocaleText> = []
+    for t in all_info_texts(app) {
+        if t.texts.is_empty() { continue }
+        for x in t.texts {
+            let at = "macos.info_texts.${t.language}.${x.locale}"
+            let .Some(v) = info.get(x.locale) else {
+                fail Problem {
+                    message: "$at: the app's Info.plist has no `${x.locale}`; set its text in `macos.info`, which users of the other languages see",
+                }
+            }
+            if !(v is .Text { .. }) { fail Problem { message: "$at: the value of `${x.locale}` is not text" } }
+        }
+        out.push(LocaleText { locale: t.language.clone(), text: strings_file(t.texts) })
+    }
+    out
+}
+
+/// A `.strings` file: `"key" = "text";` for each text, whose `locale` is the key.
+pub fn strings_file(texts: Vec<LocaleText>) -> str {
+    let out = ""
+    for t in texts {
+        push_strings_text(mut out, t.locale)
+        out.push(" = ")
+        push_strings_text(mut out, t.text)
+        out.push(";\n")
+    }
+    out
+}
+
+priv fn push_strings_text(mut out: str, text: str) {
+    out.push("\"")
+    for c: u32 in text.chars() {
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if is_control(c) {
+            out.push("\\U")
+            out.push(std.enc.hex_str([(c >> 8).to_u8(), (c & 0xff).to_u8()]))
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push("\"")
+}
+
+/// The entitlements the app asks for: its own, and the microphone and camera of its web pages.
+pub fn entitlements(app: App) -> Dict fails { Problem } {
+    check_macos(app)?
+    let d = app.macos.entitlements.clone()
+    if app.web_microphone { set_default(mut d, "com.apple.security.device.audio-input", .Bool { v: true }) }
+    if app.web_camera { set_default(mut d, "com.apple.security.device.camera", .Bool { v: true }) }
+    d
+}
+
+/// Whether macOS starts an app with this entitlement only under a provisioning profile that grants it.
+pub fn needs_profile(entitlement: str) -> bool {
+    entitlement.starts_with("com.apple.developer.") || entitlement == "keychain-access-groups"
+}
+
+/// The endings of the sounds macOS plays for a notification.
+const MACOS_SOUNDS: [str; 4] = ["caf", "aiff", "aif", "wav"]
+
+/// The assets that are sounds for notifications, each with the file name macOS finds it by, and a warning for
+/// each two that share a name: only the last of them plays. None for an app without notifications.
+priv fn notification_sounds(app: App, assets: Tree) -> (Vec<(str, str)>, Vec<str>) {
+    let out: Vec<(str, str)> = []
+    let warnings: Vec<str> = []
+    if !app.notifications { return (out, warnings) }
+    let known: std.Map<str, u64> = .new()
+    for e in assets.entries {
+        if !(e.content is .File { .. }) || !MACOS_SOUNDS.any({ s => s == extension_of(e.path) }) { continue }
+        let name = base_name(e.path)
+        let key = name.lower()
+        if known.lookup(key) is .Some(i) {
+            warnings.push("the sounds ${out[i].0} and ${e.path} share the file name $name: only the last one plays in a notification")
+            out[i] = (e.path.clone(), name)
+        } else {
+            known.put(key, out.len())
+            out.push((e.path.clone(), name))
+        }
+    }
+    (out, warnings)
+}
+
+/// The name of the app's bundle: `Orders.app`.
+pub fn bundle_name(app: App) -> str { "${file_stem(app.name)}.app" }
+
+/// The app bundle, a tree with one folder [[bundle_name]] in it. `program` is a Mach-O file, `icns` the icon
+/// or empty, `assets` what goes into `Contents/Resources`, and `profile` a provisioning profile or empty. An
+/// asset cannot have the name of a file made here, in any case of its letters.
+pub fn macos_app(
+    app: App, move program: Vec<u8>, move icns: Vec<u8>, assets: Tree, move profile: Vec<u8>,
+) -> Tree fails { Problem } {
+    app.check()?
+    let info = info_plist(app)?
+    let has_icon = info.has("CFBundleIconFile")
+    if has_icon && icns.is_empty() { fail Problem { message: "the app names a macOS icon, but the bundle got none" } }
+    let at = "${bundle_name(app)}/Contents"
+    let strings = info_strings(app, info)?
+    let made: Vec<str> = ["app.json", "AppIcon.icns"]
+    for s in strings { made.push("${s.locale}.lproj/InfoPlist.strings") }
+    check_shipped(assets, made, true)?
+    let t = Tree.new()
+    t.text("$at/Info.plist", plist_xml(info))?
+    t.text("$at/PkgInfo", "APPL????")?
+    t.program("$at/MacOS/${app.program_name()}", move program)?
+    t.graft("$at/Resources", assets)?
+    let (sounds, _) = notification_sounds(app, assets)
+    for (path, name) in sounds {
+        if path != name { t.file("$at/Resources/$name", owned(part(assets, path)?))? }
+    }
+    if has_icon { t.file("$at/Resources/AppIcon.icns", move icns)? }
+    t.text("$at/Resources/app.json", app_json(app))?
+    for s in strings { t.text("$at/Resources/${s.locale}.lproj/InfoPlist.strings", s.text)? }
+    if !profile.is_empty() { t.file("$at/embedded.provisionprofile", move profile)? }
+    t
+}

@@ -1,0 +1,339 @@
+/// A document made ready to draw: its texts as flows, its code with its tones, its tables with the
+/// widths their columns want. A view keeps this for each block until the block changes.
+namespace textview
+
+pub enum Piece {
+    Text { flow: Flow, align: markup.Align }
+    Heading { level: u32, flow: Flow, anchor: str, align: markup.Align }
+    Pictures(Vec<Picture>)
+    /// Several in the place of one, as a paragraph with a picture inside is.
+    Group(Vec<Piece>)
+    Quote { alert: Option<markup.Alert>, children: Vec<Piece> }
+    List { ordered: bool, start: u32, loose: bool, items: Vec<Item> }
+    Code(Code)
+    Formula { flow: Flow, tex: str }
+    Table(Table)
+    Rule
+    Details { open: bool, summary: Flow, children: Vec<Piece> }
+    Node { node: markup.CustomNode, children: Vec<Piece> }
+}
+
+pub struct Item {
+    pub checked: Option<bool> = .None
+    /// What it says first, as the name of its box.
+    pub label: str = ""
+    pub children: Vec<Piece> = []
+}
+
+pub struct Code {
+    pub language: str = ""
+    pub meta: str = ""
+    pub id: str = ""
+    pub wrap: bool = false
+    /// The code in parts of a fixed number of lines, so that a part that is complete stays as it is.
+    pub parts: Vec<CodePart> = []
+}
+
+/// The number of lines in a part of a block of code.
+pub const PART_LINES: u64 = 40
+
+pub struct CodePart {
+    pub flow: Flow = Flow {}
+    /// What each stretch of it is, in the language's terms. Empty when the language is not known.
+    pub tones: Vec<Toned> = []
+}
+
+@derive(Copy, Eq) pub struct Toned { pub to: u64, pub tone: syntax.Tone }
+
+/// The whole code as it was written.
+pub fn Code.text(c: Code) -> str {
+    let out = ""
+    for i in 0..c.parts.len() {
+        if i > 0 { out.push("\n") }
+        out.push(c.parts[i].flow.text)
+    }
+    move out
+}
+
+pub struct Cell { pub bits: Vec<Bit> = [], pub span: u64 = 1 }
+
+pub struct Table {
+    pub align: Vec<markup.Align> = []
+    /// Empty for a table without a header.
+    pub head: Vec<Cell> = []
+    pub rows: Vec<Vec<Cell>> = []
+    /// The widths of the columns' widest lines, in the height of a letter.
+    pub content: Vec<f64> = []
+}
+
+/// A block ready to draw, and what goes before the next one.
+pub struct Shown {
+    /// Stays the same while the block grows.
+    pub id: u64
+    pub revision: u64
+    pub piece: Piece
+    /// The length of its plain text, and the number of its tasks.
+    pub len: u64
+    pub tasks: u64
+}
+
+pub fn show(id: u64, revision: u64, block: markup.Block) -> Shown {
+    let plain: u64 = 0
+    let piece = piece_of(block, mut plain)
+    Shown { id, revision, piece: move piece, len: plain, tasks: block.tasks().to_u64() }
+}
+
+/// Reads `block`, whose plain text starts at `plain`, which moves to its end.
+fn piece_of(block: markup.Block, mut plain: u64) -> Piece {
+    match block {
+        .Paragraph { content, align } => {
+            let out: Vec<Piece> = []
+            for bit in move weave(content, mut plain) { out.push(match move bit { .Text(flow) => .Text { flow: move flow, align }, .Pictures(p) => .Pictures(move p) }) }
+            grouped(move out)
+        }
+        .Heading { level, content, anchor, align } => {
+            let out: Vec<Piece> = []
+            for bit in move weave(content, mut plain) {
+                out.push(match move bit {
+                    .Text(flow) => .Heading { level, flow: move flow, anchor: said(anchor), align }
+                    .Pictures(p) => .Pictures(move p)
+                })
+            }
+            grouped(move out)
+        }
+        .Quote { children, alert } => .Quote { alert, children: pieces_of(children, mut plain, 2) }
+        .List { ordered, start, loose, items } => {
+            let out: Vec<Item> = []
+            for i in 0..items.len() {
+                if i > 0 { plain += 1 }
+                let label = if items[i].checked.is_some() && items[i].children.len() > 0 { items[i].children[0].plain_text() } else { "" }
+                out.push(Item { checked: items[i].checked, label: move label, children: pieces_of(items[i].children, mut plain, 1) })
+            }
+            .List { ordered, start, loose, items: move out }
+        }
+        .Code { code } => .Code(code_of(code, mut plain))
+        .Math { tex } => {
+            let text = tex_text(tex)
+            let flow = Flow { text: text.clone(), plain, plain_to: plain + tex.len() }
+            flow.runs.push(Run { to: text.len(), marks: FORMULA, plain, plain_len: tex.len(), exact: false })
+            plain += tex.len()
+            .Formula { flow: move flow, tex: tex.clone() }
+        }
+        .Table { table } => .Table(table_of(table, mut plain))
+        .Rule => .Rule
+        .Details { open, summary, children } => {
+            let flow = weave_flat(summary, mut plain)
+            if children.len() > 0 { plain += 2 }
+            .Details { open, summary: move flow, children: pieces_of(children, mut plain, 2) }
+        }
+        .Custom { node } => {
+            let start = plain
+            let children: Vec<Piece> = if node.content.len() > 0 { [piece_of(.Paragraph { content: node.content.clone(), align: .None }, mut plain)] }
+                else { pieces_of(node.children, mut plain, 2) }
+            plain = start + block.plain_text().len()
+            .Node { node: node.clone(), children: move children }
+        }
+    }
+}
+
+priv fn grouped(move pieces: Vec<Piece>) -> Piece {
+    if pieces.len() != 1 { return .Group(move pieces) }
+    std.mem.replace(mut pieces[0], .Rule)
+}
+
+/// Reads blocks whose plain texts stand `apart` bytes from each other.
+fn pieces_of(blocks: Vec<markup.Block>, mut plain: u64, apart: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for i in 0..blocks.len() {
+        if i > 0 { plain += apart }
+        out.push(piece_of(blocks[i], mut plain))
+    }
+    move out
+}
+
+// ---- code ----
+
+priv fn code_of(block: markup.CodeBlock, mut plain: u64) -> Code {
+    // The plain text leaves out line breaks at the end.
+    let end = block.code.len()
+    while end > 0 && block.code.byte(end - 1) == '\n' { end -= 1 }
+    let code: view str = block.code[0..end]
+    let language = said(block.language)
+    let lang = syntax.lang_from_name(language)
+    let lexer = syntax.start(language)
+    let aside: u64 = 0
+    let out = Code { language, meta: said(block.meta), id: said(block.id), wrap: block.wrap }
+    let notes = if block.content.len() > 0 && markup.inline_text(block.content) == block.code { weave_flat(block.content, mut aside) } else { Flow {} }
+    let part = CodePart { flow: Flow { plain } }
+    let lines: u64 = 0
+    let from: u64 = 0
+    while from <= code.len() {
+        let to = line_end(code, from)
+        let line: view str = code[from..to]
+        if lines == PART_LINES {
+            part.flow.plain_to = plain + from - 1
+            out.parts.push(std.mem.replace(mut part, CodePart { flow: Flow { plain: plain + from } }))
+            lines = 0
+        }
+        if lines > 0 { part.add("\n", .Space) }
+        lines += 1
+        if lang == .Plain { part.add(line, .Plain) } else {
+            let spans: Vec<syntax.Span> = []
+            syntax.lex_line(mut lexer, line, mut spans)
+            let at: u64 = 0
+            for s in spans {
+                if s.start > at { part.add(line[at..s.start], .Plain) }
+                part.add(line[s.start..s.end], s.tone)
+                at = s.end
+            }
+            if at < line.len() { part.add(line[at..line.len()], .Plain) }
+        }
+        from = to + 1
+    }
+    part.flow.plain_to = plain + code.len()
+    out.parts.push(move part)
+    for p in mut out.parts { p.finish(notes, plain, lang != .Plain) }
+    plain += code.len()
+    move out
+}
+
+priv fn line_end(code: str, from: u64) -> u64 {
+    let at = from
+    while at < code.len() && code.byte(at) != '\n' { at += 1 }
+    at
+}
+
+priv fn CodePart.add(mut p: CodePart, text: str, tone: syntax.Tone) {
+    if text.is_empty() { return }
+    p.flow.text.push(text)
+    let to = p.flow.text.len()
+    let n = p.tones.len()
+    if n > 0 && p.tones[n - 1].tone == tone { p.tones[n - 1].to = to } else { p.tones.push(Toned { to, tone }) }
+}
+
+/// Gives the part its runs: one, or those of the app's own notes on the code.
+priv fn CodePart.finish(mut p: CodePart, notes: Flow, plain: u64, toned: bool) {
+    if !toned { p.tones.clear() }
+    let start = p.flow.plain - plain
+    let end = start + p.flow.text.len()
+    let from: u64 = 0
+    for r in notes.runs {
+        let a = std.num.max<u64>(from, start)
+        let b = std.num.min<u64>(r.to, end)
+        if a < b { p.flow.runs.push(Run { to: b - start, marks: r.marks, ink: r.ink, paper: r.paper, plain: plain + a, plain_len: b - a }) }
+        from = r.to
+    }
+    if p.flow.runs.is_empty() && end > start { p.flow.runs.push(Run { to: end - start, plain: p.flow.plain, plain_len: end - start }) }
+}
+
+/// What to call `tone`'s stretch of `part` that holds `byte`.
+pub fn CodePart.tone_at(p: CodePart, byte: u64) -> syntax.Tone {
+    for t in p.tones { if byte < t.to { return t.tone } }
+    .Plain
+}
+
+// ---- tables ----
+
+priv fn table_of(table: markup.Table, mut plain: u64) -> Table {
+    let columns = table.columns()
+    let out = Table { align: table.align.clone(), content: [0.0 for _ in 0..columns] }
+    let first = true
+    if table.head.len() > 0 {
+        out.head = cells_of(table.head, columns, mut out.content, mut plain)
+        first = false
+    }
+    for row in table.rows {
+        if !first { plain += 1 }
+        first = false
+        out.rows.push(cells_of(row, columns, mut out.content, mut plain))
+    }
+    move out
+}
+
+priv fn cells_of(row: Vec<markup.TableCell>, columns: u64, mut content: Vec<f64>, mut plain: u64) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let at: u64 = 0
+    for i in 0..row.len() {
+        if i > 0 { plain += 1 }
+        let span = std.num.clamp<u64>(row[i].span(), 1, if at < columns { columns - at } else { 1 })
+        if span == 1 && at < columns { content[at] = content[at].max(widest_line(markup.inline_text(row[i].content))) }
+        out.push(Cell { bits: weave(row[i].content, mut plain), span })
+        at += span
+    }
+    // A short row is filled up, so that every place has its lines.
+    while at < columns {
+        out.push(Cell { bits: [.Text(Flow { plain, plain_to: plain })] })
+        at += 1
+    }
+    move out
+}
+
+/// The width of the widest line, estimated in the height of a letter: wide letters are as wide as they
+/// are high, spaces a third, the rest a little over half.
+fn widest_line(text: str) -> f64 {
+    let widest: f64 = 0.0
+    let w: f64 = 0.0
+    for c in text.chars() {
+        if c == '\n' { w = 0.0; continue }
+        let x: u32 = c
+        let wide = (x >= 0x1100 && x <= 0x115f) || (x >= 0x2e80 && x <= 0xa4cf) || (x >= 0xac00 && x <= 0xd7a3) || (x >= 0xf900 && x <= 0xfaff)
+            || (x >= 0xfe30 && x <= 0xfe4f) || (x >= 0xff00 && x <= 0xff60) || (x >= 0xffe0 && x <= 0xffe6) || (x >= 0x1f300 && x <= 0x1faff)
+            || (x >= 0x20000 && x <= 0x3fffd)
+        w += if x == 32 { 0.3 } else if wide { 1.0 } else { 0.6 }
+        widest = widest.max(w)
+    }
+    widest
+}
+
+/// How wide each column is in a `room` with letters `em` high: shares by what the columns hold, none
+/// narrower than it reads well at. Together they are wider than the room when those do not fit.
+pub fn Table.widths(t: Table, room: f64, em: f64) -> Vec<f64> {
+    let floors = [((c + 2.0).min(std.num.clamp(c / 2.0, 10.0, 30.0)) * em).ceil() for c in t.content]
+    let shares = [c + 2.0 for c in t.content]
+    let fixed = [false for _ in t.content]
+    let out = floors.clone()
+    // As a grid does: whoever would get less than its floor keeps that, and the others share the rest.
+    for _ in 0..t.content.len() + 1 {
+        let left = room
+        let weight = 0.0
+        for i in 0..out.len() { if fixed[i] { left -= floors[i] } else { weight += shares[i] } }
+        if weight <= 0.0 { break }
+        let changed = false
+        for i in 0..out.len() {
+            if fixed[i] { continue }
+            out[i] = left * shares[i] / weight
+            if out[i] < floors[i] { fixed[i] = true; out[i] = floors[i]; changed = true }
+        }
+        if !changed { break }
+    }
+    // Whole points, with what is left over at the end.
+    let sum = 0.0
+    let used = 0.0
+    for i in 0..out.len() {
+        sum += out[i]
+        let to = sum.round()
+        out[i] = to - used
+        used = to
+    }
+    move out
+}
+
+/// How many tasks there are in `pieces`.
+pub fn tasks_in(pieces: Vec<Piece>) -> u64 {
+    let n: u64 = 0
+    for p in pieces {
+        n += match p {
+            .Group(inside) => tasks_in(inside)
+            .Quote { children, .. } | .Details { children, .. } | .Node { children, .. } => tasks_in(children)
+            .List { items, .. } => {
+                let own: u64 = 0
+                for i in items { own += tasks_in(i.children) + (if i.checked.is_some() { 1 } else { 0 }) }
+                own
+            }
+            _ => 0
+        }
+    }
+    n
+}
+
+priv fn said(text: Option<str>) -> str { if text is .Some(t) { t.clone() } else { "" } }

@@ -1,0 +1,442 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/transform/transform.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace richtext
+
+/// The schema of the shared tests with a node for line breaks.
+priv fn break_schema() -> Schema fails { Error, std.json.Bad } {
+    let spec = SchemaSpec.from_json(json(TEST_SCHEMA)?)?
+    for n in mut spec.nodes {
+        if n.name == "hard_break" { n.linebreak_replacement = true }
+    }
+    Schema.new(spec)?
+}
+
+/// Checks that every step undoes to the document before it, and does the same after a trip through
+/// JSON.
+priv fn check_steps(s: Schema, t: Transform) needs { std.r#test.Asserts } fails { Error } {
+    let doc = t.doc().to_owned()
+    let steps = t.steps()
+    let undo = t.inverted_steps()
+    let i = steps.len
+    while i > 0 {
+        i -= 1
+        let after = doc.clone()
+        undo[i].apply(s, mut doc)?
+        let written = steps[i].to_json(s)
+        let read = Step.from_json(s, written)?
+        assert read == steps[i]
+        assert read.invert(s, doc) == undo[i]
+        let again = doc.clone()
+        read.apply(s, mut again)?
+        assert again == after
+    }
+    assert doc == t.before(s)?
+}
+
+test "edits are steps that can be undone" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "hello")?, tp(s, "world")?])?
+    let t = Transform.new(d.clone())
+    t.delete(s, 3, 10)?
+    assert t.doc().debug(s) == r#"doc(paragraph("herld"))"#
+    t.insert(s, 1, [tt(s, "X")])?
+    assert t.doc().text_content(s) == "Xherld"
+    assert t.before(s)? == d
+    assert t.steps().len == 2
+    check_steps(s, t)?
+    assert t.mapping().map(12, .After) == 6
+    assert t.changed_range() == .Some(Range { from: 1, to: 4 })
+}
+
+test "a step that fails changes nothing" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "hi")?])?
+    let t = Transform.new(d.clone())
+    let bad = Step.replace(1, 1, Slice.new(Fragment.of([tp(s, "")?]), 1, 0))
+    assert (try t.step(s, bad)) is .Err(_)
+    assert (try t.delete(s, 2, 99)) is .Err(_)
+    assert (try t.replace(s, 1, 1, Slice.new(Fragment.of([tt(s, "x")]), 1, 1))) is .Err(_)
+    assert !t.is_changed()
+    assert t.doc() == d
+    assert t.changed_range() is .None
+    // A step moved to where it would take content with it.
+    let split = Step.Replace { from: 2, to: 3, slice: Slice.empty(), structure: true }
+    assert (try t.step(s, split)) is .Err(_)
+    assert t.doc() == d
+}
+
+test "blocks split and join" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "hello")?])?
+    assert can_split(d, s, 3)
+    assert !can_split(d, s, 0)
+    assert !can_split(d, s, 3, 2)
+    let t = Transform.new(d.clone())
+    t.split(s, 3)?
+    assert t.doc().debug(s) == r#"doc(paragraph("he"), paragraph("llo"))"#
+    assert can_join(t.doc(), s, 4)
+    assert !can_join(t.doc(), s, 3)
+    t.join(s, 4)?
+    assert t.doc() == d
+    check_steps(s, t)?
+    // Two levels, with another type for the inner one.
+    let list = tdoc(s, [tn(s, "bullet_list", [tn(s, "list_item", [tp(s, "ab")?])?])?])?
+    let after: Vec<Option<NodeShape>> = [.None, .Some(NodeShape { kind: tk(s, "paragraph")? })]
+    assert can_split(list, s, 4, 2, after)
+    assert !can_split(list, s, 4, 2, [.None, .Some(NodeShape { kind: tk(s, "heading")? })])
+    let deep = Transform.new(list)
+    deep.split(s, 4, 2, after)?
+    assert deep.doc().debug(s) == r#"doc(bullet_list(list_item(paragraph("a")), list_item(paragraph("b"))))"#
+    check_steps(s, deep)?
+    deep.join(s, 6, 2)?
+    assert deep.doc().debug(s) == r#"doc(bullet_list(list_item(paragraph("ab"))))"#
+    // Splitting what is empty gives a block of the type asked for.
+    let heading = tdoc(s, [tn(s, "heading", [tt(s, "ab")])?])?
+    let t2 = Transform.new(heading)
+    t2.split(s, 3, 1, [.Some(NodeShape { kind: tk(s, "paragraph")? })])?
+    assert t2.doc().debug(s) == r#"doc(heading("ab"), paragraph)"#
+}
+
+test "blocks are wrapped and lifted out again" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "a")?, tp(s, "b")?])?
+    let .Some(range) = d.resolve(1)?.block_range(d.resolve(4)?) else { assert false }
+    let .Some(wrappers) = find_wrapping(d, s, range, tk(s, "blockquote")?) else { assert false }
+    let t = Transform.new(d.clone())
+    t.wrap(s, range, wrappers)?
+    assert t.doc().debug(s) == r#"doc(blockquote(paragraph("a"), paragraph("b")))"#
+    let .Some(inner) = t.doc().resolve(2)?.block_range(t.doc().resolve(5)?) else { assert false }
+    let .Some(target) = lift_target(t.doc(), s, inner) else { assert false }
+    assert target == 0
+    t.lift(s, inner, target)?
+    assert t.doc() == d
+    check_steps(s, t)?
+    // In a list the blocks need an item around them.
+    let at = d.resolve(1)?
+    let .Some(one) = at.block_range(at) else { assert false }
+    let .Some(list) = find_wrapping(d, s, one, tk(s, "bullet_list")?) else { assert false }
+    assert list.len() == 2
+    let t2 = Transform.new(d.clone())
+    t2.wrap(s, one, list)?
+    assert t2.doc().debug(s) == r#"doc(bullet_list(list_item(paragraph("a"))), paragraph("b"))"#
+    assert (try t2.wrap(s, one, [NodeShape { kind: tk(s, "bullet_list")? }, NodeShape { kind: tk(s, "paragraph")? }])) is .Err(_)
+    // There is nothing to lift out of.
+    assert lift_target(d, s, one) is .None
+}
+
+test "lifting the middle of a node splits it" {
+    let s = test_schema()?
+    let d = tdoc(s, [tn(s, "blockquote", [tp(s, "a")?, tp(s, "b")?, tp(s, "c")?])?])?
+    let at = d.resolve(5)?
+    let .Some(range) = at.block_range(at) else { assert false }
+    let .Some(target) = lift_target(d, s, range) else { assert false }
+    let t = Transform.new(d)
+    t.lift(s, range, target)?
+    assert t.doc().debug(s) == r#"doc(blockquote(paragraph("a")), paragraph("b"), blockquote(paragraph("c")))"#
+    check_steps(s, t)?
+}
+
+test "marks are added and removed" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "hello")?])?
+    let em = s.mark("em", Attrs.new())?
+    let t = Transform.new(d.clone())
+    t.add_mark(s, 2, 4, em)?
+    assert t.doc().range_has_mark(2, 4, em.kind)
+    assert !t.doc().range_has_mark(4, 5, em.kind)
+    t.add_mark(s, 3, 6, em)?
+    assert t.steps().len == 2
+    assert t.steps()[1] == Step.AddMark { from: 4, to: 6, mark: em.clone() }
+    t.remove_mark(s, 1, 6, .Type { kind: em.kind })?
+    assert t.doc() == d
+    check_steps(s, t)?
+    // One mark takes the place of another it excludes, and none goes where it is not allowed.
+    let t2 = Transform.new(tdoc(s, [tp(s, "abc")?, tn(s, "code_block", [tt(s, "x")])?])?)
+    t2.add_mark(s, 1, 4, tlink(s, "a")?)?
+    t2.add_mark(s, 2, 7, tlink(s, "b")?)?
+    assert t2.doc().child(0).child(0).marks() == [tlink(s, "a")?]
+    assert t2.doc().child(0).child(1).marks() == [tlink(s, "b")?]
+    assert t2.doc().child(1).child(0).marks().len() == 0
+    check_steps(s, t2)?
+    t2.remove_mark(s, 0, 7, .Mark { mark: tlink(s, "a")? })?
+    assert t2.doc().child(0).child(0).marks().len() == 0
+    assert t2.doc().child(0).child(1).marks().len() == 1
+    t2.remove_mark(s, 0, 7, .All)?
+    assert t2.doc().debug(s) == r#"doc(paragraph("abc"), code_block("x"))"#
+}
+
+test "steps that follow each other merge" {
+    let s = test_schema()?
+    let em = s.mark("em", Attrs.new())?
+    let add = Step.AddMark { from: 1, to: 3, mark: em.clone() }
+    assert add.merge(.AddMark { from: 3, to: 5, mark: em.clone() }) == .Some(Step.AddMark { from: 1, to: 5, mark: em.clone() })
+    assert add.merge(.AddMark { from: 4, to: 5, mark: em.clone() }) is .None
+    assert add.merge(.RemoveMark { from: 3, to: 5, mark: em.clone() }) is .None
+    let a = Step.replace(1, 1, Slice.new(Fragment.of([tt(s, "a")]), 0, 0))
+    let b = Step.replace(2, 2, Slice.new(Fragment.of([tt(s, "b")]), 0, 0))
+    assert a.merge(b) == .Some(Step.replace(1, 1, Slice.new(Fragment.of([tt(s, "ab")]), 0, 0)))
+    // Deleting backwards.
+    assert Step.replace(3, 4, Slice.empty()).merge(Step.replace(2, 3, Slice.empty())) == .Some(Step.replace(2, 4, Slice.empty()))
+    assert a.merge(Step.replace(5, 5, Slice.empty())) is .None
+}
+
+test "marks and attributes of nodes" {
+    let s = test_schema()?
+    let image = s.node("image", Attrs.new().with_str("src", "a.png"), Fragment.new(), [])?
+    let t = Transform.new(tdoc(s, [tn(s, "heading", [tt(s, "a"), image])?])?)
+    let em = s.mark("em", Attrs.new())?
+    t.add_node_mark(s, 2, em)?
+    assert t.doc().child(0).child(1).marks() == [em.clone()]
+    t.add_node_mark(s, 2, tlink(s, "a")?)?
+    t.add_node_mark(s, 2, tlink(s, "b")?)?
+    assert t.doc().child(0).child(1).marks().len() == 2
+    t.set_node_attr(s, 0, "level", std.json.Value.from_u64(2))?
+    assert t.doc().child(0).attr("level") == .Some(std.json.Value.from_u64(2))
+    t.set_node_attr(s, 2, "src", .Str("b.png"))?
+    check_steps(s, t)?
+    let count = t.steps().len
+    t.remove_node_mark(s, 2, .All)?
+    assert t.steps().len == count + 2
+    assert t.doc().child(0).child(1).marks().len() == 0
+    check_steps(s, t)?
+    // A paragraph itself cannot be marked in a document, and a text is not a node.
+    assert (try t.add_node_mark(s, 0, em)) is .Err(_)
+    assert (try t.set_node_attr(s, 1, "x", .Null)) is .Err(_)
+    assert (try t.set_node_attr(s, 0, "level", .Str("x"))) is .Ok(_)
+}
+
+test "a textblock changes its type" {
+    let s = break_schema()?
+    let strong = s.mark("strong", Attrs.new())?
+    let t = Transform.new(tdoc(s, [tn(s, "paragraph", [s.text("a\nb", [strong])])?])?)
+    t.set_block_type(s, 1, 1, tk(s, "code_block")?)?
+    // Code has no marks.
+    assert t.doc() == tdoc(s, [tn(s, "code_block", [tt(s, "a\nb")])?])?
+    t.set_block_type(s, 1, 1, tk(s, "paragraph")?)?
+    // Out of code a line break is a node.
+    assert t.doc().child(0).len() == 3
+    assert t.doc().child(0).child(1).name(s) == "hard_break"
+    check_steps(s, t)?
+    // An attribute the document does not have is left out.
+    t.set_doc_attr(s, "x", std.json.Value.from_u64(1))?
+    assert t.doc().attr("x") is .None
+    // The type it has already is no change.
+    let count = t.steps().len
+    t.set_block_type(s, 1, 1, tk(s, "paragraph")?)?
+    assert t.steps().len == count
+    assert (try t.set_block_type(s, 1, 1, tk(s, "blockquote")?)) is .Err(_)
+}
+
+test "line breaks go into code and out again" {
+    let s = break_schema()?
+    let d = tdoc(s, [tn(s, "paragraph", [tt(s, "a"), tn(s, "hard_break", [])?, tt(s, "b")])?])?
+    let t = Transform.new(d.clone())
+    t.set_block_type(s, 1, 1, tk(s, "code_block")?)?
+    assert t.doc() == tdoc(s, [tn(s, "code_block", [tt(s, "a\nb")])?])?
+    t.set_block_type(s, 1, 1, tk(s, "paragraph")?)?
+    assert t.doc() == d
+    check_steps(s, t)?
+    let joined = Transform.new(tdoc(s, [tn(s, "code_block", [tt(s, "x")])?, d.child(0).to_owned()])?)
+    assert can_join(joined.doc(), s, 3)
+    joined.join(s, 3)?
+    assert joined.doc() == tdoc(s, [tn(s, "code_block", [tt(s, "xa\nb")])?])?
+    check_steps(s, joined)?
+    let back = Transform.new(tdoc(s, [tp(s, "x")?, tn(s, "code_block", [tt(s, "a\r\nb")])?])?)
+    back.join(s, 3)?
+    assert back.doc().debug(s) == r#"doc(paragraph("xa", hard_break, "b"))"#
+    check_steps(s, back)?
+}
+
+test "several blocks change with attributes of their own" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "a")?, tn(s, "blockquote", [tp(s, "bc")?])?, tp(s, "d")?])?
+    let t = Transform.new(d)
+    t.set_block_type_with(s, 1, 6, tk(s, "heading")?) { n => Attrs.new().with_u64("level", n.content().size()) }?
+    assert t.doc().child(0).attr("level") == .Some(std.json.Value.from_u64(1))
+    assert t.doc().child(1).child(0).attr("level") == .Some(std.json.Value.from_u64(2))
+    assert t.doc().child(2).name(s) == "paragraph"
+    check_steps(s, t)?
+}
+
+test "a node changes its markup" {
+    let s = test_schema()?
+    let image = s.node("image", Attrs.new().with_str("src", "a"), Fragment.new(), [])?
+    let t = Transform.new(tdoc(s, [tn(s, "paragraph", [image])?, tn(s, "bullet_list", [tn(s, "list_item", [tp(s, "x")?])?])?])?)
+    t.set_node_markup(s, 0, Attrs.new().with_u64("level", 3), .Some(tk(s, "heading")?))?
+    t.set_node_markup(s, 1, Attrs.new().with_str("src", "b"))?
+    t.set_node_markup(s, 3, Attrs.new().with_u64("order", 4), .Some(tk(s, "ordered_list")?))?
+    assert t.doc().child(0).attr("level") == .Some(std.json.Value.from_u64(3))
+    assert t.doc().child(0).child(0).attr("src") == .Some(std.json.Value.Str("b"))
+    assert t.doc().child(1).name(s) == "ordered_list"
+    check_steps(s, t)?
+    // A list item is no content of a quote.
+    assert (try t.set_node_markup(s, 3, Attrs.new(), .Some(tk(s, "blockquote")?))) is .Err(_)
+}
+
+test "a step after other changes" {
+    let s = test_schema()?
+    let t = Transform.new(tdoc(s, [tp(s, "abcd")?])?)
+    // Two edits made at once: X put in at 2, and 3 to 5 deleted.
+    let insert = Step.replace(2, 2, Slice.new(Fragment.of([tt(s, "X")]), 0, 0))
+    let delete = Step.replace(3, 5, Slice.empty())
+    t.step(s, insert)?
+    let .Some(moved) = delete.map_over(t.mapping()) else { assert false }
+    t.step(s, moved.clone())?
+    assert t.doc().text_content(s) == "aXb"
+    // The first is undone and the second stays.
+    let .Some(undo) = t.inverted_steps()[0].map_over(t.mapping().slice(1, 2)) else { assert false }
+    let rest = Transform.new(t.doc().to_owned())
+    rest.step(s, undo.clone())?
+    assert rest.doc().text_content(s) == "ab"
+    // What the changes deleted takes its step with it.
+    let all = Step.replace(1, 5, Slice.empty()).map()
+    assert Step.replace(2, 3, Slice.empty()).map_over(all) is .None
+    assert (Step.AddMark { from: 2, to: 3, mark: s.mark("em", Attrs.new())? }).map_over(all) is .None
+    assert (Step.Attr { pos: 0, name: "a", value: .Null }).map_over(all) is .Some(_)
+    let gone = Step.replace(0, 6, Slice.empty()).map()
+    assert (Step.Attr { pos: 0, name: "a", value: .Null }).map_over(gone) is .None
+}
+
+test "JSON that is no step is refused" {
+    let s = test_schema()?
+    for bad in [r#"{"stepType": "nope"}"#, "{}", r#"{"stepType": "replace", "from": 1}"#, r#"{"stepType": "replace", "from": -1, "to": 2}"#,
+        r#"{"stepType": "addMark", "from": 1, "to": 2}"#, r#"{"stepType": "attr", "pos": 1}"#] {
+        let value = json(bad)?
+        assert (try Step.from_json(s, value)) is .Err(_)
+    }
+    // Steps read from elsewhere may name places that are not there.
+    let t = Transform.new(tdoc(s, [tp(s, "ab")?])?)
+    for text in [r#"{"stepType": "replace", "from": 3, "to": 1}"#, r#"{"stepType": "replace", "from": 1, "to": 90}"#,
+        r#"{"stepType": "replaceAround", "from": 3, "to": 1, "gapFrom": 9, "gapTo": 2, "insert": 7}"#,
+        r#"{"stepType": "replaceAround", "from": 0, "to": 4, "gapFrom": 0, "gapTo": 4, "insert": 7}"#,
+        r#"{"stepType": "addMark", "from": 3, "to": 1, "mark": {"type": "em"}}"#, r#"{"stepType": "attr", "pos": 40, "attr": "x"}"#,
+        r#"{"stepType": "addNodeMark", "pos": 1, "mark": {"type": "em"}}"#] {
+        let step = Step.from_json(s, json(text)?)?
+        assert (try t.step(s, step)) is .Err(_)
+    }
+    assert !t.is_changed()
+}
+
+test "line breaks are found in UTF-16 units" {
+    assert line_breaks("a😀\r\nb\rc\n") == [LineBreak { start: 3, len: 2 }, LineBreak { start: 6, len: 1 }, LineBreak { start: 8, len: 1 }]
+}
+
+test "steps far outside the document are refused" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "ab")?, tp(s, "cd")?])?
+    let t = Transform.new(d.clone())
+    let big: u64 = 18446744073709551615
+    let x = Slice.new(Fragment.of([tt(s, "x")]), 0, 0)
+    let em = s.mark("em", Attrs.new())?
+    let steps: Vec<Step> = [
+        Step.replace(big, big, x.clone()), .Replace { from: big - 1, to: big, slice: x.clone(), structure: true },
+        .ReplaceAround { from: 1, to: big, gap_from: 2, gap_to: big, slice: x.clone(), insert: 0, structure: false },
+        .ReplaceAround { from: 0, to: 4, gap_from: 1, gap_to: 3, slice: x.clone(), insert: big, structure: false },
+        .AddMark { from: big, to: big, mark: em.clone() }, .RemoveMark { from: 0, to: big, mark: em.clone() },
+        .AddNodeMark { pos: big, mark: em.clone() }, .RemoveNodeMark { pos: big, mark: em.clone() },
+        .Attr { pos: big, name: "level", value: .Null },
+    ]
+    for step in steps { assert (try t.step(s, step.clone())) is .Err(_) }
+    let paragraph = tk(s, "paragraph")?
+    assert (try t.split(s, big)) is .Err(_)
+    assert (try t.split(s, 1, big)) is .Err(_)
+    assert (try t.join(s, big)) is .Err(_)
+    assert (try t.join(s, 4, big)) is .Err(_)
+    assert (try t.join(s, 4, 0)) is .Err(_)
+    assert (try t.set_node_markup(s, big, Attrs.new())) is .Err(_)
+    assert (try t.clear_incompatible(s, big, paragraph)) is .Err(_)
+    assert (try t.delete_range(s, 0, big)) is .Err(_)
+    assert !can_split(d, s, big) && !can_split(d, s, 1, big) && !can_join(d, s, big)
+    assert join_point(d, s, big) is .None && insert_point(d, s, big, paragraph) is .None
+    assert !t.is_changed() && t.doc() == d
+}
+
+test "a character of two units is replaced whole" {
+    let s = test_schema()?
+    let d = tdoc(s, [tp(s, "a😀b😀😀")?, tp(s, "😀")?])?
+    let em = s.mark("em", Attrs.new())?
+    let count: u64 = 0
+    for from in 0..d.content().size() + 1 {
+        for to in from..d.content().size() + 1 {
+            for what in 0..4 {
+                let t = Transform.new(d.clone())
+                let made: Result<(), Error> = match what {
+                    0 => try t.delete(s, from, to),
+                    1 => try t.replace(s, from, to, Slice.new(Fragment.of([tt(s, "x")]), 0, 0)),
+                    2 => try t.add_mark(s, from, to, em),
+                    _ => try t.delete_range(s, from, to),
+                }
+                if made is .Err(_) { continue }
+                count += 1
+                t.doc().check(s)?
+                assert t.before(s)? == d
+                assert t.mapping().map(d.content().size(), .After) == t.doc().content().size()
+            }
+        }
+    }
+    assert count > 100
+    let t = Transform.new(d.clone())
+    assert (try t.delete(s, 3, 4)) is .Err(e) && e.message() == "The position 3 is inside a character"
+    t.delete(s, 2, 4)?
+    assert t.doc().child(0).text_content(s) == "ab😀😀"
+}
+
+test "a mark on a node that takes the place of several" {
+    let marks: Vec<MarkSpec> = [MarkSpec { name: "a" }, MarkSpec { name: "b" }, MarkSpec { name: "c", excludes: .Some("a b") }]
+    let nodes: Vec<NodeSpec> = [NodeSpec { name: "doc", content: "p", marks: .Some("_") }, NodeSpec { name: "p", content: "text*" }, NodeSpec { name: "text" }]
+    let s = Schema.new(SchemaSpec { nodes, marks })?
+    let p = s.node("p", Attrs.new(), Fragment.new(), [s.mark("a", Attrs.new())?, s.mark("b", Attrs.new())?])?
+    let t = Transform.new(tdoc(s, [p])?)
+    t.add_node_mark(s, 0, s.mark("c", Attrs.new())?)?
+    assert t.doc().debug(s) == "doc(c(p))"
+    check_steps(s, t)?
+}
+
+test "marks that come and go by turns" {
+    let s = test_schema()?
+    let texts: Vec<Node> = []
+    for i in 0..40 { texts.push(tm(s, "ab", if i % 3 == 0 { "em" } else if i % 3 == 1 { "strong" } else { "code" })?) }
+    let t = Transform.new(tdoc(s, [tn(s, "paragraph", texts)?, tn(s, "paragraph", [tm(s, "cd", "em")?])?])?)
+    t.remove_mark(s, 0, t.doc().content().size(), .All)?
+    assert t.doc().child(0).len() == 1
+    // One for each text, as none goes on in the next but the last, in the next block.
+    assert t.steps().len == 40
+    check_steps(s, t)?
+}
+
+test "a change does not copy the rest of the document" {
+    let s = test_schema()?
+    let count: u64 = 1000
+    let blocks: Vec<Node> = []
+    for _ in 0..count { blocks.push(tp(s, "some text")?) }
+    let d = tdoc(s, [tn(s, "blockquote", blocks)?])?
+    let whole = d.content().size()
+    let start = std.perf.heap_allocs()
+    let t = Transform.new(d)
+    t.set_block_type(s, 0, whole, tk(s, "heading")?)?
+    assert t.steps().len == count
+    assert t.doc().child(0).child(count - 1).name(s) == "heading"
+    t.replace(s, 5, 6, Slice.new(Fragment.of([tt(s, "x")]), 0, 0))?
+    t.split(s, 5)?
+    t.join(s, 6)?
+    let p = t.doc().resolve(1)?
+    let .Some(range) = p.block_range(t.doc().resolve(20)?) else { assert false }
+    assert lift_target(t.doc(), s, range) is .Some(0)
+    // One copy more for each block would be over it.
+    assert std.perf.heap_allocs() - start < count * 60
+}
+
+test "changes many levels down" {
+    let s = test_schema()?
+    let depth: u64 = 1000
+    let n = tp(s, "x")?
+    for _ in 0..depth { n = tn(s, "blockquote", [n])? }
+    let d = tdoc(s, [n])?
+    let state = EditorState.new(s.clone(), StateOptions { doc: .Some(d) })?
+    assert state.selection() == Selection.cursor_at(depth + 1)
+    let tr = state.tr()
+    tr.insert_text(s, "y")?
+    tr.transform.split(s, depth + 2)?
+    check_steps(s, tr.transform)?
+    state.apply(tr)?
+    assert state.doc().text_content(s) == "yx"
+}

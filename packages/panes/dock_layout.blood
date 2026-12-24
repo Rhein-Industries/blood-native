@@ -1,0 +1,576 @@
+// Ported from nsh crates/nsh-base/src/dock/{value,area,dock_placement}.rs and layout/{tree,edit}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The layout of a dock area: a tree in the center, and one in a dock on each side that has one. It
+/// is plain data for the app to build, keep, change and save, and `DockArea` shows it.
+///
+/// ```
+/// let l = panes.DockLayout {
+///     center: panes.DockNode.tabs(["editor", "preview"])
+///     docks: [panes.Dock { side: .Left, root: panes.DockNode.tabs(["files"]) }]
+/// }
+/// let _ = l.add("terminal", .Dock(.Bottom), .Some(150.0))
+/// let _ = l.move_to("preview", .Beside { node: l.group_of("editor").id, edge: .Right })
+/// ```
+///
+/// Every change leaves the layout in the one shape `normalize` brings it to, and answers whether the
+/// layout is another one now. What cannot be done, as its node or panel is not there, does nothing.
+namespace panes
+
+/// The part of an area that something is in.
+@derive(Copy, Eq) pub enum Place { Center, Dock(Side) }
+
+/// An edge that something new goes along.
+@derive(Copy, Eq) pub enum Edge { Left, Right, Top, Bottom }
+
+/// The axis that things on the two sides of the edge are laid out along.
+pub fn Edge.axis(e: Edge) -> Axis { if e is .Left | .Right { .Horizontal } else { .Vertical } }
+
+/// Whether what goes along the edge comes first.
+priv fn Edge.leads(e: Edge) -> bool { e is .Left | .Top }
+
+/// The size of a dock that has not been given one.
+pub const DOCK_SIZE: f64 = 200.0
+
+/// What is docked to one side of the area.
+@derive(Eq) pub struct Dock {
+    pub side: Side
+    pub root: DockNode = DockNode {}
+    /// How far it reaches into the area, open or closed. Never below `MIN_SIZE`.
+    pub size: f64 = DOCK_SIZE
+    pub open: bool = true
+    /// It can be closed, also by dragging its edge well below `MIN_SIZE`.
+    pub collapsible: bool = true
+}
+
+pub struct DockLayout {
+    /// Its root is always a split.
+    pub center: DockNode = DockNode {}
+    /// One for each side at most, in the order `Left`, `Right`, `Bottom`.
+    pub docks: Vec<Dock> = []
+    /// The next id to give out. It is above every id the layout has had.
+    priv next: u64 = 1
+}
+
+/// The same nodes, panels and docks. Which ids come next does not count.
+impl Eq for DockLayout {
+    fn eq(a: Self, b: Self) -> bool { a.center == b.center && a.docks == b.docks }
+}
+
+/// Where a panel goes.
+@derive(Copy, Eq) pub enum DockTarget {
+    /// Into the group `group`: before its tab `at`, counted without the panel itself, or as its last.
+    /// With `show` the group displays it, else it goes on displaying what it does.
+    Tabs { group: u64, at: Option<u64> = .None, show: bool = true }
+    /// Into a new group along one edge of the group or split `node`, `size` long. Without a size it
+    /// takes half of what `node` has. A panel that `node` has nothing else than stays as it is, where nsh
+    /// makes it a new group of that size.
+    Beside { node: u64, edge: Edge, size: Option<f64> = .None }
+}
+
+/// The group or split it names.
+pub fn DockTarget.node(t: DockTarget) -> u64 {
+    match t { .Tabs { group, .. } => group, .Beside { node, .. } => node }
+}
+
+/// A tab group and its place.
+@derive(Eq) pub struct TabGroup {
+    pub id: u64
+    pub place: Place
+    pub panels: Vec<str>
+    pub active: u64
+    /// Nothing is beside it in its region.
+    pub alone: bool
+}
+
+/// What the user may do to the tabs of a group.
+@derive(Copy, Eq) pub struct GroupRules {
+    /// The tabs can be dragged out of it. The center's last visible one stays, as the center would be
+    /// left empty. That of a dock does not: the dock then takes no room.
+    pub draggable: bool = false
+    /// The tabs can be closed, except the last visible one of a region.
+    pub closable: bool = false
+    /// Panels can be dropped on it.
+    pub droppable: bool = false
+}
+
+/// Ids above this are not taken over from an app or a file. It leaves room for all that are given out
+/// after it to be numbers that JSON has in programs which read them as floats.
+const MAX_ID: u64 = 4503599627370496
+
+// --- Shape ------------------------------------------------------------------
+
+/// What came before in a layout that is being brought in shape.
+priv struct Seen {
+    ids: Set<u64> = Set.new()
+    panels: Set<str> = Set.new()
+    next: u64
+    /// Ids below this are the layout's own.
+    given: u64
+}
+
+/// Brings the layout to the one shape it can have. The other functions do it by themselves.
+///
+/// - Every node has an id of its own. A node without one, or with one that came before, gets a new one.
+/// - Every panel is in one place, the first that has it: the center, the left, the right, the bottom.
+/// - Of two docks on one side the first counts.
+/// - Sizes are positive numbers, and a dock's is `MIN_SIZE` or more. Others count as not given.
+/// - The center is a split, and in every tree empty groups and needless splits are gone.
+pub fn DockLayout.normalize(mut l: DockLayout) {
+    let docks: Vec<Dock> = []
+    for side in [Side.Left, Side.Right, Side.Bottom] {
+        if (l.docks.find_index { d => d.side == side }) is .Some(i) { docks.push(l.docks.remove(i) ?? Dock { side }) }
+    }
+    l.docks = move docks
+    let seen = Seen { next: std.num.max(l.next, 1), given: l.next }
+    // An id given further on is not to be given out here.
+    pass_ids(l.center, mut seen.next)
+    for d in l.docks { pass_ids(d.root, mut seen.next) }
+    claim(mut l.center, mut seen)
+    if !l.center.is_split() {
+        let group = std.mem.replace(mut l.center, DockNode {})
+        l.center = DockNode { id: fresh(mut seen.next), ..DockNode.row([move group]) }
+    }
+    normalize_tree(mut l.center, true)
+    for d in mut l.docks {
+        d.size = if d.size.is_finite() { d.size.max(MIN_SIZE) } else { DOCK_SIZE }
+        claim(mut d.root, mut seen)
+        normalize_tree(mut d.root, false)
+    }
+    l.next = seen.next
+}
+
+/// The same layout, in shape.
+pub fn DockLayout.normalized(move l: DockLayout) -> DockLayout {
+    l.normalize()
+    move l
+}
+
+priv fn fresh(mut next: u64) -> u64 {
+    let id = next
+    next += 1
+    id
+}
+
+/// Raises `next` above the ids in the tree.
+priv fn pass_ids(n: DockNode, mut next: u64) {
+    if n.id <= MAX_ID { next = std.num.max(next, n.id + 1) }
+    for c in n.children { pass_ids(c, mut next) }
+}
+
+/// Gives every node in the tree an id of its own, and drops the panels that came before.
+priv fn claim(mut n: DockNode, mut seen: Seen) {
+    if n.id == 0 || (n.id > MAX_ID && n.id >= seen.given) || seen.ids.contains(n.id) { n.id = fresh(mut seen.next) }
+    let _ = seen.ids.insert(n.id)
+    let kept: Vec<str> = []
+    let active = n.active
+    for i in 0..n.panels.len() {
+        if seen.panels.insert(n.panels[i].clone()) {
+            kept.push(n.panels[i].clone())
+        } else if i < n.active {
+            active -= 1
+        }
+    }
+    n.panels = move kept
+    n.active = active
+    for c in mut n.children { claim(mut c, mut seen) }
+}
+
+// --- Identity ---------------------------------------------------------------
+
+/// Gives the nodes that have no id the ids of the nodes in `was` that they stand for. An app that
+/// writes its layout anew each time leaves ids out, and its groups and splits are still the same ones:
+///
+/// - a group with a panel of the group before,
+/// - a split along the same axis that starts with the same panel,
+/// - and the center's root, along the same axis with any panel of the one before.
+///
+/// Each counts within its region, the first one there is, and ids that `l` has already are left to those
+/// that have them.
+pub fn DockLayout.adopt(mut l: DockLayout, was: DockLayout) {
+    l.next = std.num.max(l.next, was.next)
+    let taken: Set<u64> = Set.new()
+    for id in l.ids() { let _ = taken.insert(id) }
+    let root = was.center.id
+    let center = Known {}
+    learn(was.center, mut center)
+    if was.center.is_split() && !taken.contains(root) && has_known(l.center, center) {
+        if !l.center.is_split() {
+            let group = std.mem.replace(mut l.center, DockNode {})
+            l.center = DockNode.row([move group])
+        }
+        if l.center.id == 0 && l.center.kind == was.center.kind {
+            l.center.id = root
+            let _ = taken.insert(root)
+        }
+    }
+    adopt_ids(mut l.center, center, mut taken)
+    for d in mut l.docks {
+        let .Some(old) = was.dock(d.side) else { continue }
+        let known = Known {}
+        learn(old.root, mut known)
+        adopt_ids(mut d.root, known, mut taken)
+    }
+}
+
+/// The nodes of a tree, by their panels.
+priv struct Known {
+    /// Each one before those under it.
+    nodes: Vec<KnownNode> = []
+    /// Where in `nodes` the group is that has a panel.
+    having: Map<str, u64> = Map.new()
+    /// Where in `nodes` the outermost split is that starts with a panel. The others follow it.
+    starting: Map<str, u64> = Map.new()
+}
+
+priv struct KnownNode { id: u64, kind: DockKind, first: Option<str> }
+
+priv fn learn(n: DockNode, mut known: Known) {
+    let at = known.nodes.len()
+    let first = first_panel(n)
+    if n.is_split() && first is .Some(p) && !known.starting.contains(p) { let _ = known.starting.insert(p.clone(), at) }
+    for p in n.panels { if !known.having.contains(p) { let _ = known.having.insert(p.clone(), at) } }
+    known.nodes.push(KnownNode { id: n.id, kind: n.kind, first })
+    for c in n.children { learn(c, mut known) }
+}
+
+/// Whether the tree has a panel that is known.
+priv fn has_known(n: DockNode, known: Known) -> bool {
+    for p in n.panels { if known.having.contains(p) { return true } }
+    for c in n.children { if has_known(c, known) { return true } }
+    false
+}
+
+priv fn adopt_ids(mut n: DockNode, known: Known, mut taken: Set<u64>) {
+    if n.id == 0 && continued(known, n, taken) is .Some(id) {
+        n.id = id
+        let _ = taken.insert(id)
+    }
+    for c in mut n.children { adopt_ids(mut c, known, mut taken) }
+}
+
+/// The first known node that `n` stands for and whose id is free.
+priv fn continued(known: Known, n: DockNode, taken: Set<u64>) -> Option<u64> {
+    if n.is_split() {
+        let first = first_panel(n)
+        let .Some(p) = first else { return .None }
+        let at = known.starting.get(p) ?? known.nodes.len()
+        while at < known.nodes.len() && known.nodes[at].first == first {
+            if known.nodes[at].kind == n.kind && !taken.contains(known.nodes[at].id) { return .Some(known.nodes[at].id) }
+            at += 1
+        }
+        return .None
+    }
+    let best: Option<u64> = .None
+    for p in n.panels {
+        let at = known.having.get(p) ?? known.nodes.len()
+        if at < (best ?? known.nodes.len()) && !taken.contains(known.nodes[at].id) { best = .Some(at) }
+    }
+    if best is .Some(at) { .Some(known.nodes[at].id) } else { .None }
+}
+
+priv fn first_panel(n: DockNode) -> Option<str> {
+    if n.panels.len() > 0 { return .Some(n.panels[0].clone()) }
+    for c in n.children { if first_panel(c) is .Some(p) { return .Some(p) } }
+    .None
+}
+
+// --- What there is ----------------------------------------------------------
+
+/// The dock on `side`, open or not.
+pub fn DockLayout.dock(l: DockLayout, side: Side) -> Option<view Dock> {
+    for i in 0..l.docks.len() { if l.docks[i].side == side { return .Some(l.docks[i]) } }
+    .None
+}
+
+/// The tree of `place`. `.None` where there is no dock.
+pub fn DockLayout.root(l: DockLayout, place: Place) -> Option<view DockNode> {
+    if place is .Dock(side) {
+        for i in 0..l.docks.len() { if l.docks[i].side == side { return .Some(l.docks[i].root) } }
+        return .None
+    }
+    .Some(l.center)
+}
+
+/// The group or split `id`.
+pub fn DockLayout.node(l: DockLayout, id: u64) -> Option<view DockNode> {
+    if l.center.find(id) is .Some(n) { return .Some(n) }
+    for i in 0..l.docks.len() { if l.docks[i].root.find(id) is .Some(n) { return .Some(n) } }
+    .None
+}
+
+/// The group that has `panel`.
+pub fn DockLayout.group_of(l: DockLayout, panel: str) -> Option<view DockNode> {
+    if l.center.group_of(panel) is .Some(n) { return .Some(n) }
+    for i in 0..l.docks.len() { if l.docks[i].root.group_of(panel) is .Some(n) { return .Some(n) } }
+    .None
+}
+
+pub fn DockLayout.has(l: DockLayout, panel: str) -> bool { l.group_of(panel).is_some() }
+
+/// Where the group or split `id` is.
+pub fn DockLayout.place_of(l: DockLayout, id: u64) -> Option<Place> {
+    if l.center.find(id).is_some() { return .Some(.Center) }
+    for d in l.docks { if d.root.find(id).is_some() { return .Some(.Dock(d.side)) } }
+    .None
+}
+
+/// Every panel: the center's in the order of its tree, then those of the docks.
+pub fn DockLayout.panels(l: DockLayout) -> Vec<str> {
+    let out = l.center.all_panels()
+    for d in l.docks { panels_into(d.root, mut out) }
+    move out
+}
+
+/// The id of every group and split, each one before those under it.
+pub fn DockLayout.ids(l: DockLayout) -> Vec<u64> {
+    let out = l.center.all_ids()
+    for d in l.docks { ids_into(d.root, mut out) }
+    move out
+}
+
+/// Every group, the center's first.
+pub fn DockLayout.groups(l: DockLayout) -> Vec<TabGroup> {
+    let out: Vec<TabGroup> = []
+    groups_into(l.center, .Center, true, mut out)
+    for d in l.docks { groups_into(d.root, .Dock(d.side), true, mut out) }
+    move out
+}
+
+priv fn groups_into(n: DockNode, place: Place, alone: bool, mut out: Vec<TabGroup>) {
+    if !n.is_split() {
+        out.push(TabGroup { id: n.id, place, panels: n.panels.clone(), active: n.active, alone })
+        return
+    }
+    for c in n.children { groups_into(c, place, n.children.len() == 1, mut out) }
+}
+
+/// The group `id`.
+pub fn DockLayout.group(l: DockLayout, id: u64) -> Option<TabGroup> {
+    if group_in(l.center, id, .Center, true) is .Some(g) { return .Some(move g) }
+    for d in l.docks { if group_in(d.root, id, .Dock(d.side), true) is .Some(g) { return .Some(move g) } }
+    .None
+}
+
+priv fn group_in(n: DockNode, id: u64, place: Place, alone: bool) -> Option<TabGroup> {
+    if !n.is_split() {
+        if n.id != id { return .None }
+        return .Some(TabGroup { id, place, panels: n.panels.clone(), active: n.active, alone })
+    }
+    for c in n.children { if group_in(c, id, place, n.children.len() == 1) is .Some(g) { return .Some(move g) } }
+    .None
+}
+
+/// What the user may do to the group `id`. `locked` is an area that is not to be rearranged, and
+/// `visible` tells which panels show.
+pub fn DockLayout.rules(l: DockLayout, id: u64, locked: bool, visible: str -> bool) -> GroupRules {
+    if l.group(id) is .Some(g) { group_rules(g, locked, { p => visible(p) }) } else { GroupRules {} }
+}
+
+/// The same for a group that is at hand.
+priv fn group_rules(g: TabGroup, locked: bool, visible: str -> bool) -> GroupRules {
+    if locked { return GroupRules {} }
+    let shown: u64 = 0
+    for p in g.panels { if visible(p) { shown += 1 } }
+    let last = g.alone && shown <= 1
+    GroupRules { draggable: !(last && g.place == .Center), closable: !last, droppable: true }
+}
+
+/// Whether nothing in `place` shows. A dock like that takes no room, and keeps its size and whether
+/// it is open for when a panel comes.
+pub fn DockLayout.is_empty(l: DockLayout, place: Place, visible: str -> bool) -> bool {
+    let .Some(root) = l.root(place) else { return true }
+    for p in root.all_panels() { if visible(p) { return false } }
+    true
+}
+
+pub fn DockLayout.is_open(l: DockLayout, side: Side) -> bool { if l.dock(side) is .Some(d) { d.open } else { false } }
+
+/// The panel that each group displays, without those in closed docks.
+pub fn DockLayout.displayed(l: DockLayout) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in l.groups() {
+        if g.place is .Dock(side) && !l.is_open(side) { continue }
+        if g.active < g.panels.len() { out.push(g.panels[g.active].clone()) }
+    }
+    move out
+}
+
+/// The panels of this layout that `next` does not have.
+pub fn DockLayout.removed_in(l: DockLayout, next: DockLayout) -> Vec<str> {
+    let kept: Set<str> = Set.new()
+    for p in move next.panels() { let _ = kept.insert(move p) }
+    [p.clone() for p in l.panels() if !kept.contains(p)]
+}
+
+// --- Changes ----------------------------------------------------------------
+
+/// Makes `change` and brings the layout back in shape. Answers whether it is another one now.
+priv fn DockLayout.edit(mut l: DockLayout, change: (mut DockLayout) -> ()) -> bool {
+    let before = l.clone()
+    l.normalize()
+    change(mut l)
+    l.normalize()
+    l != before
+}
+
+/// Adds `panel` to the first group of `place`, which displays it, or to a new one if the region is
+/// empty. A dock that is not there yet is made, `size` large. A panel that the layout has moves there.
+pub fn DockLayout.add(mut l: DockLayout, panel: str, place: Place, size: Option<f64> = .None) -> bool {
+    l.edit { l =>
+        if place is .Dock(side) && l.dock(side).is_none() {
+            l.docks.push(Dock { side, size: size ?? DOCK_SIZE })
+            l.normalize()
+        }
+        let .Some(root) = l.root(place) else { return }
+        let target: DockTarget = if first_group(root) is .Some(g) {
+            .Tabs { group: g.id }
+        } else {
+            .Beside { node: root.id, edge: .Right }
+        }
+        l.put(panel, target)
+    }
+}
+
+/// Takes `panel` out of the layout. Its group goes with its last panel.
+pub fn DockLayout.remove(mut l: DockLayout, panel: str) -> bool { l.edit { l => l.detach(panel) } }
+
+/// Puts `panel` at `target`, from wherever it is in the layout, or from outside.
+pub fn DockLayout.move_to(mut l: DockLayout, panel: str, target: DockTarget) -> bool {
+    l.edit { l => l.put(panel, target) }
+}
+
+/// Displays `panel` in its group.
+pub fn DockLayout.select(mut l: DockLayout, panel: str) -> bool {
+    let .Some(g) = l.group_of(panel) else { return false }
+    let .Some(at) = g.panels.find_index { p => p == panel } else { return false }
+    let id = g.id
+    l.show_tab(id, at)
+}
+
+/// Displays the tab `at` of the group `id`, or its last one. (An area of nsh does nothing for one past
+/// the last.)
+pub fn DockLayout.show_tab(mut l: DockLayout, id: u64, at: u64) -> bool {
+    l.edit { l =>
+        let _ = l.each_root { root => show_in(mut root, id, at) }
+    }
+}
+
+/// Gives the nodes in the split `id` their sizes, in order. It takes one for each of them.
+pub fn DockLayout.set_sizes(mut l: DockLayout, id: u64, sizes: Vec<Option<f64>>) -> bool {
+    l.edit { l =>
+        let _ = l.each_root { root => resize_in(mut root, id, sizes) }
+    }
+}
+
+/// Opens or closes the dock on `side`. One that is not collapsible does not close.
+pub fn DockLayout.set_open(mut l: DockLayout, side: Side, open: bool) -> bool {
+    l.edit { l =>
+        for d in mut l.docks { if d.side == side && (open || d.collapsible) { d.open = open } }
+    }
+}
+
+/// Sets how far the dock on `side` reaches into the area, `MIN_SIZE` or more.
+pub fn DockLayout.set_dock_size(mut l: DockLayout, side: Side, size: f64) -> bool {
+    if !size.is_finite() { return false }
+    l.edit { l =>
+        for d in mut l.docks { if d.side == side { d.size = size } }
+    }
+}
+
+/// Runs `f` on one root after the other, until it answers true.
+priv fn DockLayout.each_root(mut l: DockLayout, f: (mut DockNode) -> bool) -> bool {
+    if f(mut l.center) { return true }
+    for d in mut l.docks { if f(mut d.root) { return true } }
+    false
+}
+
+priv fn DockLayout.detach(mut l: DockLayout, panel: str) {
+    let _ = l.each_root { root => detach_in(mut root, panel) }
+}
+
+/// `move_to`, without bringing the layout in shape.
+priv fn DockLayout.put(mut l: DockLayout, panel: str, target: DockTarget) {
+    let .Some(n) = l.node(target.node()) else { return }
+    if target is .Tabs { .. } && n.is_split() { return }
+    if target is .Beside { .. } {
+        let inside = n.all_panels()
+        if inside.len() == 1 && inside[0] == panel { return }
+    }
+    l.detach(panel)
+    let next = l.next
+    let _ = l.each_root { root =>
+        match target {
+            .Tabs { group, at, show } => insert_in(mut root, group, panel, at, show)
+            .Beside { node, edge, size } => split_in(mut root, mut next, node, panel, edge, size)
+        }
+    }
+    l.next = next
+}
+
+priv fn detach_in(mut n: DockNode, panel: str) -> bool {
+    if (n.panels.find_index { p => p == panel }) is .Some(i) {
+        let _ = n.panels.try_remove(i)
+        if i < n.active { n.active -= 1 }
+        return true
+    }
+    for c in mut n.children { if detach_in(mut c, panel) { return true } }
+    false
+}
+
+priv fn insert_in(mut n: DockNode, group: u64, panel: str, at: Option<u64>, show: bool) -> bool {
+    if n.id != group {
+        for c in mut n.children { if insert_in(mut c, group, panel, at, show) { return true } }
+        return false
+    }
+    let i = std.num.min(at ?? n.panels.len(), n.panels.len())
+    n.panels.insert(i, panel.clone()) ?? ()
+    if show {
+        n.active = i
+    } else if i <= n.active && n.panels.len() > 1 {
+        n.active += 1
+    }
+    true
+}
+
+/// Puts a new group with `panel` along one edge of the node `at`: this one, or one under it.
+priv fn split_in(mut n: DockNode, mut next: u64, at: u64, panel: str, edge: Edge, size: Option<f64>) -> bool {
+    if n.id == at {
+        let split = DockNode { id: fresh(mut next), kind: .Split(edge.axis()), size: n.size }
+        let old = std.mem.replace(mut n, move split)
+        old.size = .None
+        let group = DockNode { id: fresh(mut next), size, panels: [panel.clone()] }
+        n.children = if edge.leads() { [move group, move old] } else { [move old, move group] }
+        return true
+    }
+    if n.axis() == .Some(edge.axis()) && (n.children.find_index { c => c.id == at }) is .Some(i) {
+        // It takes its room from the one it lands beside, not from the whole row, unless it brings a
+        // size of its own.
+        let room = size
+        if room.is_none() && n.children[i].size is .Some(x) {
+            room = .Some(x / 2.0)
+            n.children[i].size = room
+        }
+        let group = DockNode { id: fresh(mut next), size: room, panels: [panel.clone()] }
+        n.children.insert(if edge.leads() { i } else { i + 1 }, move group) ?? ()
+        return true
+    }
+    for c in mut n.children { if split_in(mut c, mut next, at, panel, edge, size) { return true } }
+    false
+}
+
+priv fn show_in(mut n: DockNode, group: u64, at: u64) -> bool {
+    if n.id == group {
+        n.active = at
+        return true
+    }
+    for c in mut n.children { if show_in(mut c, group, at) { return true } }
+    false
+}
+
+priv fn resize_in(mut n: DockNode, split: u64, sizes: Vec<Option<f64>>) -> bool {
+    if n.id == split {
+        if sizes.len() == n.children.len() { for i in 0..sizes.len() { n.children[i].size = sizes[i] } }
+        return true
+    }
+    for c in mut n.children { if resize_in(mut c, split, sizes) { return true } }
+    false
+}

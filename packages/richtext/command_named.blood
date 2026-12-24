@@ -1,0 +1,272 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/commands/registry.rs, extensions/kit.rs and tables/commands.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Commands by the names and arguments that Tiptap has them with, for menus that are data.
+namespace richtext
+
+/// The arguments of a command by its name.
+priv struct Args { name: str, value: std.json.Value }
+
+priv fn Args.get(a: Args, key: str) -> Option<std.json.Value> {
+    let v = a.value.get_view(key) ?? return .None
+    if v.is_null() { .None } else { .Some(v.to_owned()) }
+}
+
+priv fn Args.opt_str(a: Args, key: str) -> Option<str> { match a.get(key) { .Some(v) => v.as_str(), .None => .None } }
+priv fn Args.str(a: Args, key: str) -> str fails { Error } { a.opt_str(key) ?? fail json_error("${a.name} needs a text `$key`") }
+priv fn Args.flag(a: Args, key: str, default: bool = false) -> bool { match a.get(key) { .Some(v) => v.as_bool() ?? default, .None => default } }
+
+priv fn Args.opt_pos(a: Args, key: str) -> Option<u64> fails { Error } {
+    let v = a.get(key) ?? return .None
+    let n = v.as_f64() ?? fail json_error("${a.name}: `$key` is a whole number")
+    if n < 0.0 || n != std.f64.floor(n) || n > 9007199254740991.0 { fail json_error("${a.name}: `$key` is a whole number") }
+    .Some(n.to_u64())
+}
+
+priv fn Args.pos(a: Args, key: str) -> u64 fails { Error } { a.opt_pos(key)? ?? fail json_error("${a.name} needs a whole number `$key`") }
+
+priv fn Args.attrs(a: Args, key: str = "attrs") -> Attrs fails { Error } { match a.get(key) { .Some(v) => Attrs.from_json(v)?, .None => Attrs.new() } }
+
+/// All arguments as attributes.
+priv fn Args.all(a: Args) -> Attrs fails { Error } { if a.value.is_null() { Attrs.new() } else { Attrs.from_json(a.value)? } }
+
+priv fn Args.node(a: Args, s: Schema, key: str = "name") -> str fails { Error } { known_node(s, a.str(key)?)? }
+priv fn Args.mark(a: Args, s: Schema, key: str = "name") -> str fails { Error } { known_mark(s, a.str(key)?)? }
+
+priv fn known_node(s: Schema, name: str) -> str fails { Error } {
+    if s.node_type(name) is .None { fail .UnknownType { name: name.clone() } }
+    name.clone()
+}
+
+priv fn known_mark(s: Schema, name: str) -> str fails { Error } {
+    if s.mark_type(name) is .None { fail .UnknownType { name: name.clone() } }
+    name.clone()
+}
+
+/// A position, or an object with `from` and `to`.
+priv fn Args.range(a: Args, key: str) -> Range fails { Error } {
+    let v = a.get(key) ?? fail json_error("${a.name} needs `$key`")
+    if !(v is .Object { .. }) {
+        let pos = a.pos(key)?
+        return Range { from: pos, to: pos }
+    }
+    let inner = Args { name: a.name.clone(), value: v }
+    let from = inner.pos("from")?
+    Range { from, to: inner.opt_pos("to")? ?? from }
+}
+
+/// Texts in a list.
+priv fn Args.strs(a: Args, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = a.get(key) else { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(v) && v.as_str() is .Some(t) { out.push(t) } }
+    out
+}
+
+/// Content: a node, a list of nodes, or plain text. nsh reads a text as HTML.
+priv fn content_from_json(s: Schema, json: std.json.Value) -> Fragment fails { Error } {
+    match json {
+        .Str { .. } => Fragment.of([s.text(json.as_str() ?? "", [])]),
+        .List { .. } => {
+            let nodes: Vec<Node> = []
+            for i in 0..json.len() { nodes.push(Node.from_json(s, json.at_view(i) ?? continue)?) }
+            Fragment.of(nodes)
+        }
+        _ => {
+            let node = Node.from_json(s, json)?
+            if node.kind == s.top_node_type() { node.content.clone() } else { Fragment.of([node]) }
+        }
+    }
+}
+
+priv fn focus_place(v: Option<std.json.Value>) -> FocusPlace fails { Error } {
+    let .Some(at) = v else { return .Keep }
+    match at {
+        .Bool { value } => if value { .Start } else { .Keep },
+        .Str { .. } => match at.as_str() ?? "" { "start" => .Start, "end" => .End, "all" => .All, _ => fail json_error("focus: there is no such position") },
+        .Number { .. } => .At { pos: std.f64.max(at.as_f64() ?? 0.0, 0.0).to_u64() },
+        _ => fail json_error("focus: there is no such position"),
+    }
+}
+
+/// A command by the name and arguments that Tiptap and nsh have for it, as `toggleHeading` with
+/// `{"level": 2}` or `setTextSelection` with `{"position": 3}`. `chain` takes `{"commands": [{"name", "args"}]}`.
+/// Fails for a name there is not, arguments that are missing or wrong, and types that the schema does not
+/// have. The commands of a search, a suggestion and a limit are functions of `Editor`.
+pub fn Command.named(s: Schema, name: str, args: std.json.Value = std.json.Value.Null) -> Command fails { Error } {
+    let a = Args { name: name.clone(), value: args.clone() }
+    match name {
+        "selectAll" => .SelectAll,
+        "deleteSelection" => .DeleteSelection,
+        "splitBlock" => .SplitBlock,
+        "splitBlockKeepMarks" => .SplitBlock { keep_marks: true },
+        "joinBackward" => .JoinBackward,
+        "joinForward" => .JoinForward,
+        "joinTextblockBackward" => .JoinTextBackward,
+        "joinTextblockForward" => .JoinTextForward,
+        "joinUp" => .JoinUp,
+        "joinDown" => .JoinDown,
+        "newlineInCode" => .NewlineInCode,
+        "exitCode" => .ExitCode,
+        "createParagraphNear" => .CreateParagraphNear,
+        "liftEmptyBlock" => .LiftEmptyBlock,
+        "selectParentNode" => .SelectParentNode,
+        "selectNodeBackward" => .SelectNodeBackward,
+        "selectNodeForward" => .SelectNodeForward,
+        "selectTextblockStart" => .SelectTextblockStart,
+        "selectTextblockEnd" => .SelectTextblockEnd,
+        "undo" => .Undo,
+        "redo" => .Redo,
+        "undoInputRule" => .UndoInputRule,
+        "joinItemBackward" => .JoinItemBackward,
+        "joinItemForward" => .JoinItemForward,
+        "clearNodes" => .ClearNodes,
+        "unsetAllMarks" => .UnsetAllMarks,
+        "deleteCurrentNode" => .DeleteCurrentNode,
+        "scrollIntoView" => .ScrollIntoView,
+        "lift" => if a.get("name") is .None { .LiftBlocks } else { .Lift { node: a.node(s)?, attrs: a.attrs()? } },
+        "wrapIn" => .WrapIn { node: a.node(s)?, attrs: a.attrs()? },
+        "setBlockType" => .SetBlockType { node: a.node(s)?, attrs: a.attrs()? },
+        "wrapInList" => .WrapInList { list: a.node(s)?, attrs: a.attrs()? },
+        "liftListItem" => .LiftListItem { item: a.node(s)? },
+        "sinkListItem" => .SinkListItem { item: a.node(s)? },
+        "splitListItem" => .SplitListItem { item: a.node(s)?, attrs: .Some(a.attrs()?) },
+        "setNode" => .SetNode { node: a.node(s)?, attrs: a.attrs()? },
+        "toggleNode" => .ToggleNode { node: a.node(s)?, other: a.node(s, "toggleName")?, attrs: a.attrs()? },
+        "toggleWrap" => .ToggleWrap { node: a.node(s)?, attrs: a.attrs()? },
+        "toggleList" => .ToggleList { list: a.node(s, "listName")?, item: a.node(s, "itemName")?, keep_marks: a.flag("keepMarks"), attrs: a.attrs()? },
+        "setMark" => .SetMark { mark: a.mark(s)?, attrs: a.attrs()? },
+        "unsetMark" => .UnsetMark { mark: a.mark(s)?, extend: a.flag("extendEmptyMarkRange") },
+        "toggleMark" => .ToggleMark { mark: a.mark(s)?, attrs: a.attrs()?, extend: a.flag("extendEmptyMarkRange") },
+        "extendMarkRange" => .ExtendMarkRange { mark: a.mark(s)?, attrs: if a.get("attrs") is .None { .None } else { .Some(a.attrs()?) } },
+        "updateAttributes" => .UpdateAttrs { name: known_type(s, a.str("name")?)?, attrs: a.attrs()? },
+        "resetAttributes" => {
+            let names: Vec<str> = match a.opt_str("attrs") { .Some(one) => [one], .None => a.strs("attrs") }
+            if names.len() == 0 { fail json_error("resetAttributes needs `attrs`: a name or names") }
+            .ResetAttrs { name: known_type(s, a.str("name")?)?, attrs: names }
+        }
+        "deleteNode" => .DeleteNode { node: a.node(s)? },
+        "deleteRange" => .DeleteRange { from: a.pos("from")?, to: a.pos("to")? },
+        "insertContent" => .InsertNodes { nodes: content_from_json(s, a.get("content") ?? fail json_error("insertContent needs `content`"))? },
+        "insertContentAt" => {
+            let at = a.range("position")?
+            let options = Args { name: name.clone(), value: a.get("options") ?? std.json.Value.Null }
+            .InsertNodesAt {
+                from: at.from, to: at.to, nodes: content_from_json(s, a.get("content") ?? fail json_error("insertContentAt needs `content`"))?,
+                select_end: options.flag("updateSelection", true),
+            }
+        }
+        "cut" => {
+            let what = a.range("range")?
+            .Cut { from: what.from, to: what.to, target: a.pos("targetPos")? }
+        }
+        "setMeta" => .SetMeta { key: a.str("key")?, value: a.get("value") ?? std.json.Value.Null },
+        "setTextSelection" => {
+            let at = a.range("position")?
+            .SelectText { from: at.from, to: at.to }
+        }
+        "setNodeSelection" => .SelectNode { pos: a.pos("position")? },
+        "focus" => .Focus { at: focus_place(a.get("position"))? },
+        "chain" | "first" => {
+            let commands: Vec<Command> = []
+            let list = a.get("commands") ?? fail json_error("$name needs `commands`")
+            if !(list is .List { .. }) { fail json_error("$name needs a list `commands`") }
+            for i in 0..list.len() {
+                let one = Args { name: "a command", value: (list.at_view(i) ?? continue).to_owned() }
+                commands.push(Command.named(s, one.str("name")?, one.get("args") ?? std.json.Value.Null)?)
+            }
+            if name == "chain" { .Chain { commands } } else { .FirstOf { commands } }
+        }
+        _ => format_command(s, a)?,
+    }
+}
+
+priv fn known_type(s: Schema, name: str) -> str fails { Error } {
+    if s.node_type(name) is .None && s.mark_type(name) is .None { fail .UnknownType { name: name.clone() } }
+    name.clone()
+}
+
+/// The commands that the extensions of the kits have.
+priv fn format_command(s: Schema, a: Args) -> Command fails { Error } {
+    match a.name {
+        "setParagraph" => .SetNode { node: known_node(s, "paragraph")? },
+        "setHeading" => .SetNode { node: known_node(s, "heading")?, attrs: heading_attrs(a)? },
+        "toggleHeading" => .ToggleNode { node: known_node(s, "heading")?, attrs: heading_attrs(a)? },
+        "setBlockquote" => .WrapIn { node: known_node(s, "blockquote")? },
+        "toggleBlockquote" => .ToggleWrap { node: known_node(s, "blockquote")? },
+        "unsetBlockquote" => .Lift { node: known_node(s, "blockquote")? },
+        "setHorizontalRule" => .InsertDivider { node: known_node(s, "horizontalRule")? },
+        "setCodeBlock" => .SetNode { node: known_node(s, "codeBlock")?, attrs: a.all()? },
+        "toggleCodeBlock" => .ToggleNode { node: known_node(s, "codeBlock")?, attrs: a.all()? },
+        "setImage" => .InsertNodes { nodes: Fragment.of([s.node("image", a.all()?, Fragment.new(), [])?]) },
+        "setHardBreak" => .SetHardBreak,
+        "toggleBulletList" => .ToggleList { list: known_node(s, "bulletList")? },
+        "toggleOrderedList" => .ToggleList { list: known_node(s, "orderedList")? },
+        "toggleTaskList" => .ToggleList { list: known_node(s, "taskList")?, item: "taskItem" },
+        "removeEmptyTextStyle" => .RemoveEmptyTextStyle,
+        "setTextAlign" => .AlignText { align: .Some(a.value.as_str() ?? a.str("alignment")?) },
+        "unsetTextAlign" => .AlignText { align: .None },
+        "setLink" => .SetLink { href: a.str("href")?, attrs: link_args(a)?, mark: known_mark(s, a.opt_str("name") ?? "link")?, protocols: a.strs("protocols") },
+        "toggleLink" => .ToggleLink { href: a.opt_str("href"), attrs: link_args(a)?, mark: known_mark(s, a.opt_str("name") ?? "link")?, protocols: a.strs("protocols") },
+        "unsetLink" => .UnsetLink { mark: known_mark(s, a.opt_str("name") ?? "link")? },
+        "insertMention" => {
+            let at = a.range("range")?
+            let attrs = Attrs.new()
+            for (from, to) in [("id", "id"), ("label", "label"), ("char", "mentionSuggestionChar")] { if a.get(from) is .Some(v) { attrs.set(to, v.clone()) } }
+            .InsertMention { from: at.from, to: at.to, attrs, node: known_node(s, a.opt_str("name") ?? "mention")? }
+        }
+        "insertTable" => .InsertTable { rows: a.opt_pos("rows")? ?? 3, columns: a.opt_pos("cols")? ?? 3, header_row: a.flag("withHeaderRow", true) },
+        "deleteTable" => .DeleteTable,
+        "addColumnBefore" => .AddColumnBefore,
+        "addColumnAfter" => .AddColumnAfter,
+        "deleteColumn" => .DeleteColumn,
+        "addRowBefore" => .AddRowBefore,
+        "addRowAfter" => .AddRowAfter,
+        "deleteRow" => .DeleteRow,
+        "mergeCells" => .MergeCells,
+        "splitCell" => .SplitCell,
+        "mergeOrSplit" => .MergeOrSplitCells,
+        "toggleHeaderRow" => .ToggleHeaderRow,
+        "toggleHeaderColumn" => .ToggleHeaderColumn,
+        "toggleHeaderCell" => .ToggleHeaderCell,
+        "setCellAttribute" => .SetCellAttr { name: a.str("name")?, value: a.get("value") ?? std.json.Value.Null },
+        "goToNextCell" => .NextCell,
+        "goToPreviousCell" => .PreviousCell,
+        "fixTables" => .FixTables,
+        "setCellSelection" => .SelectCells { anchor: a.pos("anchorCell")?, head: a.opt_pos("headCell")? },
+        "moveTableRow" => .MoveRow { from: a.pos("from")?, to: a.pos("to")?, table: a.opt_pos("table")?, select: a.flag("select", true) },
+        "moveTableColumn" => .MoveColumn { from: a.pos("from")?, to: a.pos("to")?, table: a.opt_pos("table")?, select: a.flag("select", true) },
+        "setColumnWidth" => .SetColumnWidth { column: a.pos("col")?, width: a.size("width")?, table: a.opt_pos("table")? },
+        "setRowHeight" => .SetRowHeight { row: a.pos("row")?, height: a.size("height")?, table: a.opt_pos("table")? },
+        _ => mark_command(s, a)?,
+    }
+}
+
+priv fn Args.size(a: Args, key: str) -> Option<f64> fails { Error } {
+    let v = a.get(key) ?? return .None
+    let n = v.as_f64() ?? fail json_error("${a.name}: `$key` is a length")
+    if !(n >= 0.0) { fail json_error("${a.name}: `$key` is a length") }
+    .Some(n)
+}
+
+priv fn heading_attrs(a: Args) -> Attrs fails { Error } {
+    let level = a.pos("level")?
+    if level < 1 || level > 6 { fail json_error("${a.name}: `level` is from 1 to 6") }
+    a.all()?
+}
+
+priv fn link_args(a: Args) -> Attrs fails { Error } {
+    let out = a.all()?
+    for key in ["name", "protocols", "href"] { out.remove(key) }
+    out
+}
+
+/// `setBold`, `toggleBold` and `unsetBold`, for every mark there is.
+priv fn mark_command(s: Schema, a: Args) -> Command fails { Error } {
+    for m in s.mark_types() {
+        let mark = m.name(s).to_owned()
+        let title = "${std.text.upper(mark[0..1])}${mark[1..mark.len()]}"
+        if a.name == "set$title" { return .SetMark { mark, attrs: a.all()? } }
+        if a.name == "toggle$title" { return .ToggleMark { mark, attrs: a.all()? } }
+        if a.name == "unset$title" { return .UnsetMark { mark } }
+    }
+    fail json_error("There is no command `${a.name}`")
+}

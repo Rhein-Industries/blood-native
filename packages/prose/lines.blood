@@ -1,0 +1,424 @@
+/// The lines of a block of text: where it breaks, and which way its parts read.
+namespace prose
+
+/// A stretch of a line in one look that reads one way.
+@derive(Eq) pub struct Piece {
+    /// What is shown. A tab shows as spaces and a leaf as its text.
+    pub text: str
+    pub look: style.TextStyle
+    pub link: str = ""
+    /// Where it starts in the block's content, and how many positions it takes.
+    pub from: u64
+    pub units: u64
+    /// Its text has positions inside. Others are passed as one.
+    pub is_text: bool = true
+    pub is_rtl: bool = false
+    /// How far its baseline is above that of the line, in points.
+    pub lift: f64 = 0.0
+}
+
+/// A line of a block of text.
+@derive(Eq) pub struct Line {
+    /// The part of the block's content on it. The space or line break that ends it counts to it.
+    pub from: u64
+    pub to: u64
+    /// In the order they are read.
+    pub pieces: Vec<Piece>
+    /// The same from left to right, as places in `pieces`.
+    pub order: Vec<u64>
+    /// From the top of the block.
+    pub y: f64 = 0.0
+    pub h: f64 = 0.0
+    /// About how wide it is, without the space at its end.
+    pub w: f64 = 0.0
+    /// The text goes on in the next line, rather than ending or being broken here.
+    pub is_wrapped: bool = false
+}
+
+/// The widths of characters, as far as they were asked for. They only decide where lines break; what
+/// has to stand exactly at a place in the text is measured as a whole.
+pub struct Widths {
+    priv faces: Vec<Face> = []
+    /// What has to be measured: a text of one look.
+    pub missing: Vec<(str, style.TextStyle)> = []
+    priv is_guess: bool = false
+}
+
+priv struct Face { look: style.TextStyle, ascii: Vec<f64>, others: Map<str, f64> }
+
+/// The part of a look that changes how wide text is.
+priv fn face_look(look: style.TextStyle) -> style.TextStyle {
+    style.TextStyle { size: look.size, weight: look.weight, italic: look.italic, family: look.family.clone(), spacing: look.spacing, case: look.case }
+}
+
+priv fn is_same_face(a: style.TextStyle, b: style.TextStyle) -> bool {
+    a.size == b.size && a.weight == b.weight && a.italic == b.italic && a.spacing == b.spacing && a.case == b.case && a.family == b.family
+}
+
+priv fn Widths.face(mut w: Widths, look: style.TextStyle) -> u64 {
+    for i in 0..w.faces.len() {
+        if is_same_face(w.faces[i].look, look) { return i }
+    }
+    let ascii: Vec<f64> = []
+    for _ in 0..128 { ascii.push(-1.0) }
+    w.faces.push(Face { look: face_look(look), ascii, others: Map.new() })
+    w.faces.len() - 1
+}
+
+/// How wide a character or word in a text is. An unknown one is guessed and noted as missing.
+priv fn Widths.of(mut w: Widths, face: u64, all: str, from: u64, to: u64) -> f64 {
+    let text = all[from..to]
+    let bytes: [u8] = text
+    if bytes.len == 1 {
+        let known = w.faces[face].ascii[bytes[0].to_u64() % 128]
+        if known >= 0.0 { return known }
+    } else if w.faces[face].others.lookup(text) is .Some(known) { return known }
+    w.is_guess = true
+    if !w.missing.any({ m => m.0 == text && m.1 == w.faces[face].look }) { w.missing.push((text.clone(), w.faces[face].look.clone())) }
+    w.faces[face].look.size * 0.5 * std.text.char_count(text).to_f64()
+}
+
+/// Tells how wide something missing is.
+pub fn Widths.set(mut w: Widths, text: str, look: style.TextStyle, width: f64) {
+    let face = w.face(look)
+    let bytes: [u8] = text
+    if bytes.len == 1 { w.faces[face].ascii[bytes[0].to_u64() % 128] = width } else { w.faces[face].others.insert(text.clone(), width) }
+}
+
+/// About how wide a text is, from the widths of its characters.
+pub fn Widths.about(w: Widths, text: str, look: style.TextStyle) -> f64 {
+    let face: Option<u64> = .None
+    for i in 0..w.faces.len() { if is_same_face(w.faces[i].look, look) { face = .Some(i) } }
+    let (at, out): (u64, f64) = (0, 0.0)
+    while at < text.len() {
+        let c = std.text.decode_char(text, at).c
+        let end = if c < 128 { at + 1 } else { std.text.next_grapheme(text, at) }
+        let known: f64 = -1.0
+        if face is .Some(f) { known = if c < 128 { w.faces[f].ascii[c.to_u64()] } else { w.faces[f].others.lookup(text[at..end]) ?? -1.0 } }
+        out += if known >= 0.0 { known } else { look.size * 0.5 }
+        at = end
+    }
+    out
+}
+
+/// Text of one look before it is broken into lines.
+priv struct Run { text: str, look: style.TextStyle, link: str, from: u64, units: u64, is_text: bool, lift: f64, is_break: bool = false }
+
+/// The inline content of a block as runs. A line break in code is a run of its own, and so is a tab.
+priv fn runs_of(n: richtext.Node, s: richtext.Schema, theme: Theme, base: style.TextStyle) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let from: u64 = 0
+    for child in n.content().nodes() {
+        let look = theme.marked(base, child.marks(), s)
+        let link = ""
+        let lift: f64 = 0.0
+        for m in child.marks().to_owned() {
+            if m.kind.name(s) == "link" { link = str_attr(m.attrs, "href") }
+            lift += lift_of(m, s) * base.size
+        }
+        if !child.is_text() {
+            let is_break = child.kind().spec(s).linebreak_replacement
+            let shown = child.text_content(s)
+            // An image in a text shows as what it is of.
+            if shown.is_empty() { shown = str_attr(child.attrs(), "alt") }
+            out.push(Run { text: if is_break { "" } else if shown.is_empty() { "[${child.name(s)}]" } else { shown }, look, link, from, units: child.size(), is_text: false, lift, is_break })
+            from += child.size()
+            continue
+        }
+        let text = child.text()
+        let start: u64 = 0
+        let bytes: [u8] = text
+        for i in 0..bytes.len + 1 {
+            if i < bytes.len && bytes[i] != '\n' && bytes[i] != '\t' { continue }
+            if i > start {
+                let units = richtext.utf16_len(text[start..i])
+                out.push(Run { text: text[start..i].clone(), look: look.clone(), link: link.clone(), from, units, is_text: true, lift })
+                from += units
+            }
+            if i < bytes.len {
+                out.push(Run { text: if bytes[i] == '\t' { "    " } else { "" }, look: look.clone(), link: link.clone(), from, units: 1, is_text: false, lift, is_break: bytes[i] == '\n' })
+                from += 1
+            }
+            start = i + 1
+        }
+    }
+    let language = if n.kind().is_code() { str_attr(n.attrs(), "language") } else { "" }
+    if theme.code is .Some(colors) && !language.is_empty() && n.content().size() <= CODE_MAX { colored(out, colors, markup.highlight_code(language, n.text_content(s))) } else { out }
+}
+
+/// Longer code is not colored: it is read again with every letter.
+priv const CODE_MAX: u64 = 100000
+
+/// Cuts the runs of code where its colors change.
+priv fn colored(runs: Vec<Run>, colors: markup.CodeTheme, tokens: Vec<markup.CodeRun>) -> Vec<Run> {
+    let out: Vec<Run> = []
+    // Where the run starts in the code, in bytes, and the first token that does not end before it.
+    let (base, next): (u64, u64) = (0, 0)
+    for run in runs {
+        if !run.is_text {
+            base += 1
+            out.push(run.clone())
+            continue
+        }
+        let end = base + run.text.len()
+        let (at, from) = (base, run.from)
+        while at < end {
+            while next < tokens.len() && tokens[next].end <= at { next += 1 }
+            let is_token = next < tokens.len() && tokens[next].start <= at
+            let to = if next >= tokens.len() { end } else { std.num.min<u64>(end, if is_token { tokens[next].end } else { tokens[next].start }) }
+            let part = run.clone()
+            part.text = run.text[at - base..to - base].clone()
+            part.from = from
+            part.units = richtext.utf16_len(part.text)
+            if is_token {
+                let look = colors.style(tokens[next].token)
+                part.look.color = look.color
+                if look.italic { part.look.italic = true }
+                if look.weight is .Some(w) { part.look.weight = w.to_u32() }
+            }
+            from += part.units
+            out.push(part)
+            at = to
+        }
+        base = end
+    }
+    out
+}
+
+/// A character of a run, or a word in a script whose letters change with those around them.
+@derive(Copy) priv struct Glyph { run: u64, from: u64, to: u64, w: f64, is_space: bool, breaks_after: bool }
+
+/// Whether letters of a script join or combine, so that only whole words can be measured.
+priv fn is_joined(c: u32) -> bool {
+    (c >= 0x600 && c < 0x860) || (c >= 0x8a0 && c < 0xe00) || (c >= 0x1000 && c < 0x10a0) || (c >= 0x1780 && c < 0x1880) || (c >= 0xfb50 && c < 0xfe00) || (c >= 0xfe70 && c < 0xff00)
+}
+
+/// Whether a line can break beside a character without a space: Chinese, Japanese, Korean and Thai.
+priv fn is_ideograph(c: u32) -> bool {
+    (c >= 0xe00 && c < 0xe80) || (c >= 0x2e80 && c < 0xd7b0) || (c >= 0xf900 && c < 0xfb00) || (c >= 0xff00 && c < 0xfff0) || (c >= 0x20000 && c < 0x40000)
+}
+
+/// Signs that no line starts with, and those that none ends with.
+priv fn clings_back(c: u32) -> bool {
+    match c {
+        0x3001 | 0x3002 | 0xff0c | 0xff0e | 0xff1a | 0xff1b | 0xff01 | 0xff1f | 0x300d | 0x300f | 0x3011 | 0x3015 | 0x300b | 0x3009 | 0xff09 | 0x30fc | 0x3005 => true,
+        '.' | ',' | ':' | ';' | '!' | '?' | ')' | ']' | '}' => true,
+        _ => false,
+    }
+}
+priv fn clings_on(c: u32) -> bool { match c { 0x300c | 0x300e | 0x3010 | 0x3014 | 0x300a | 0x3008 | 0xff08 | '(' | '[' | '{' => true, _ => false } }
+
+priv fn cells_of(runs: Vec<Run>, mut widths: Widths) -> Vec<Glyph> {
+    let out: Vec<Glyph> = []
+    let last = std.text.Char(32)
+    for r in 0..runs.len() {
+        let run: view Run = runs[r]
+        let face = widths.face(run.look)
+        if !run.is_text {
+            let w = if run.text.is_empty() { 0.0 } else { widths.of(face, run.text, 0, run.text.len()) }
+            out.push(Glyph { run: r, from: 0, to: run.text.len(), w, is_space: run.text == "    ", breaks_after: true })
+            last = std.text.Char(32)
+            continue
+        }
+        let at: u64 = 0
+        while at < run.text.len() {
+            let d = std.text.decode_char(run.text, at)
+            let end = if d.c < 128 && (at + 1 >= run.text.len() || std.text.decode_char(run.text, at + 1).c < 128) { at + 1 } else { std.text.next_grapheme(run.text, at) }
+            if is_joined(d.c) { while end < run.text.len() && is_joined(std.text.decode_char(run.text, end).c) { end = std.text.next_grapheme(run.text, end) } }
+            // Between two characters a line may break when either one of them allows it.
+            if is_ideograph(d.c) && !out.is_empty() && !clings_back(d.c) && !clings_on(last) { out[out.len() - 1].breaks_after = true }
+            let is_space = d.c == ' ' || d.c == 0x200b || d.c == 0x3000
+            let after = is_space || d.c == '-' || d.c == 0x2014 || d.c == 0x2013 || d.c == '/' || (is_ideograph(d.c) && !clings_on(d.c))
+            if clings_back(d.c) && !out.is_empty() && !out[out.len() - 1].is_space { out[out.len() - 1].breaks_after = false }
+            out.push(Glyph { run: r, from: at, to: end, w: widths.of(face, run.text, at, end), is_space, breaks_after: after })
+            last = d.c
+            at = end
+        }
+    }
+    out
+}
+
+/// Breaks a block of text into lines of at most `width`. There is always one.
+priv fn lines_of(n: richtext.Node, s: richtext.Schema, theme: Theme, base: style.TextStyle, width: f64, is_rtl: bool, mut widths: Widths) -> Vec<Line> {
+    let runs = runs_of(n, s, theme, base)
+    let cells = cells_of(runs, mut widths)
+    let out: Vec<Line> = []
+    let y: f64 = 0.0
+    let start: u64 = 0
+    let from: u64 = 0
+    loop {
+        // The line is cells `start` to `end`; `next` starts the one after it.
+        let end = cells.len()
+        let is_wrapped = false
+        let last: Option<u64> = .None
+        let x: f64 = 0.0
+        for i in start..cells.len() {
+            if runs[cells[i].run].is_break {
+                end = i + 1
+                break
+            }
+            if x + cells[i].w > width && !cells[i].is_space && i > start {
+                end = last ?? i
+                is_wrapped = true
+                break
+            }
+            x += cells[i].w
+            if cells[i].breaks_after { last = .Some(i + 1) }
+        }
+        let has_break = end > start && runs[cells[end - 1].run].is_break
+        let line = line_of(runs, cells[start..end], from, base, is_rtl)
+        line.is_wrapped = is_wrapped
+        line.y = y
+        y += line.h
+        from = line.to
+        out.push(line)
+        start = end
+        // After a line break comes a line, though there may be nothing on it.
+        if start >= cells.len() && !has_break { break }
+    }
+    out
+}
+
+priv fn line_of(runs: Vec<Run>, cells: [Glyph], from: u64, base: style.TextStyle, is_rtl: bool) -> Line {
+    let line = Line { from, to: from, pieces: [], order: [], h: base.line_height }
+    let i: u64 = 0
+    let x: f64 = 0.0
+    while i < cells.len {
+        let run: view Run = runs[cells[i].run]
+        let first = i
+        while i < cells.len && cells[i].run == cells[first].run {
+            x += cells[i].w
+            if !cells[i].is_space { line.w = x }
+            i += 1
+        }
+        let text = run.text[cells[first].from..cells[i - 1].to]
+        let start = run.from + (if run.is_text { richtext.utf16_len(run.text[0..cells[first].from]) } else { 0 })
+        let units = if run.is_text { richtext.utf16_len(text) } else { run.units }
+        line.to = start + units
+        if run.look.line_height > line.h { line.h = run.look.line_height }
+        if run.is_break { continue }
+        line.pieces.push(Piece { text: text.clone(), look: run.look.clone(), link: run.link.clone(), from: start, units, is_text: run.is_text, lift: run.lift })
+    }
+    order_line(mut line, is_rtl)
+    line
+}
+
+@derive(Copy, Eq) priv enum Reads { Ltr, Rtl, Number, Neutral }
+
+priv fn reads(c: u32) -> Reads {
+    if c < 128 { return if std.text.is_ascii_alpha(c.to_u8()) { .Ltr } else if std.text.is_ascii_digit(c.to_u8()) { .Number } else { .Neutral } }
+    if (c >= 0x590 && c < 0x660) || (c >= 0x66a && c < 0x6f0) || (c >= 0x6fa && c < 0x900) || (c >= 0xfb1d && c < 0xfe00) || (c >= 0xfe70 && c < 0xff00) || (c >= 0x10800 && c < 0x11000) { return .Rtl }
+    if (c >= 0x660 && c < 0x66a) || (c >= 0x6f0 && c < 0x6fa) { return .Number }
+    if std.text.is_alphabetic(std.text.Char(c)) { .Ltr } else { .Neutral }
+}
+
+/// Whether the first letter of a text reads from right to left. None without letters.
+priv fn first_reads_rtl(text: str) -> Option<bool> {
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        match reads(d.c) { .Ltr => return .Some(false), .Rtl => return .Some(true), _ => at += d.len }
+    }
+    .None
+}
+
+/// Splits the pieces of a line where the direction changes and puts them in order from left to
+/// right, as the Unicode bidirectional algorithm does without explicit marks.
+priv fn order_line(mut line: Line, is_rtl: bool) {
+    let has_rtl = is_rtl || line.pieces.any({ p => first_rtl(p.text) })
+    if !has_rtl {
+        for i in 0..line.pieces.len() { line.order.push(i) }
+        return
+    }
+    // The level of each character: even ones read from left to right.
+    let base: u32 = if is_rtl { 1 } else { 0 }
+    let levels: Vec<u32> = []
+    let strong: Reads = if is_rtl { .Rtl } else { .Ltr }
+    let open: Vec<u64> = []
+    let before = base
+    for p in line.pieces {
+        let at: u64 = 0
+        while at < p.text.len() {
+            let d = std.text.decode_char(p.text, at)
+            at += d.len
+            let kind: Reads = if p.is_text { reads(d.c) } else { .Neutral }
+            if kind == .Neutral {
+                open.push(levels.len())
+                levels.push(base)
+                continue
+            }
+            let level: u32 = match kind {
+                .Rtl => 1,
+                .Number => if strong == .Rtl { 2 } else { base * 2 },
+                _ => base * 2,
+            }
+            if kind != .Number { strong = kind }
+            // What is between two of the same direction reads as they do.
+            let side: u32 = if level % 2 == 1 || (kind == .Number && before % 2 == 1) { 1 } else { level }
+            for i in open { levels[i] = if side % 2 == before % 2 { if side % 2 == 1 { 1 } else { std.num.min<u32>(level, before) } } else { base } }
+            open.clear()
+            before = if kind == .Number && strong == .Rtl { 1 } else { level }
+            levels.push(level)
+        }
+    }
+    // Cut the pieces where the level changes.
+    let cut: Vec<Piece> = []
+    let cut_levels: Vec<u32> = []
+    let i: u64 = 0
+    for p in line.pieces {
+        let at: u64 = 0
+        let start: u64 = 0
+        let from = p.from
+        while at < p.text.len() {
+            let level = levels[i]
+            let d = std.text.decode_char(p.text, at)
+            at += d.len
+            i += 1
+            if at < p.text.len() && (levels[i] == level || !p.is_text) { continue }
+            let text = p.text[start..at]
+            let units = if p.is_text { richtext.utf16_len(text) } else { p.units }
+            cut.push(Piece { text: text.clone(), look: p.look.clone(), link: p.link.clone(), from, units, is_text: p.is_text, is_rtl: level % 2 == 1, lift: p.lift })
+            cut_levels.push(level)
+            from += units
+            start = at
+        }
+    }
+    line.pieces = cut
+    line.order = []
+    for k in 0..line.pieces.len() { line.order.push(k) }
+    // From the highest level down, turn round what stands together.
+    let level: u32 = 0
+    for l in cut_levels { level = std.num.max<u32>(level, l) }
+    while level > 0 {
+        let k: u64 = 0
+        while k < line.order.len() {
+            let end = k
+            while end < line.order.len() && cut_levels[line.order[end]] >= level { end += 1 }
+            if end == k {
+                k += 1
+                continue
+            }
+            let (a, b) = (k, end - 1)
+            while a < b {
+                line.order.swap(a, b)
+                a += 1
+                b -= 1
+            }
+            k = end
+        }
+        level -= 1
+    }
+}
+
+/// Whether some character of a text reads from right to left.
+priv fn first_rtl(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.all({ b => b < 0xd6 }) { return false }
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        if reads(d.c) == .Rtl { return true }
+        at += d.len
+    }
+    false
+}

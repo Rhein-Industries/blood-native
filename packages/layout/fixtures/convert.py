@@ -21,7 +21,7 @@ import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
 
-GROUPS = ["flex", "block", "blockflex", "leaf"]
+GROUPS = ["flex", "block", "blockflex", "leaf", "grid", "blockgrid", "gridflex"]
 VARIANTS = ["border_box_ltr", "content_box_ltr", "border_box_rtl", "content_box_rtl"]
 SIDES = ["top", "right", "bottom", "left"]
 FITS = {"min-content": "min", "max-content": "max", "fit-content": "fit", "stretch": "all", "content": "content"}
@@ -83,13 +83,85 @@ def align(value, turn, box, parent, inline):
     raise Inexpressible("alignment " + value)
 
 
+def split(text, at):
+    """`text` split where `at` matches outside of brackets."""
+    parts, depth, start = [], 0, 0
+    for i, c in enumerate(text):
+        depth += (c == "(") - (c == ")")
+        if depth == 0 and c == at:
+            parts.append(text[start:i])
+            start = i + 1
+    return [p.strip() for p in parts + [text[start:]] if p.strip()]
+
+
+def bound(value):
+    if value in ("min-content", "max-content"):
+        return FITS[value]
+    if re.fullmatch(r"[0-9.]+fr", value):
+        return number(value[:-2]) + "f"
+    return length(value, "track")
+
+
+def track(value):
+    if value.startswith("minmax("):
+        return "/".join(bound(v) for v in split(value[7:-1], ","))
+    if value.startswith("fit-content("):
+        return "fit:" + length(value[12:-1], "track")
+    return bound(value)
+
+
+def tracks(box, prop, key):
+    """The tracks of a list, those that are repeated until the grid is full apart from the others."""
+    text = box.get(prop, "none")
+    if text == "none":
+        return []
+    if "[" in text or "subgrid" in text or "calc" in text:
+        raise Inexpressible("named lines" if "[" in text else prop + ": " + text)
+    out, more = [], []
+    for value in split(text, " "):
+        if not value.startswith("repeat("):
+            out.append(track(value))
+            continue
+        count, rest = value[7:-1].split(",", 1)
+        found = [track(v) for v in split(rest, " ")]
+        if count in ("auto-fill", "auto-fit"):
+            if more:
+                raise Inexpressible("two lists of repeated tracks")
+            more = ["r%s=%d:%d:%s" % (key, len(out), count == "auto-fit", ",".join(found))]
+        else:
+            out += int(count) * found
+    return [key + "=" + ",".join(out)] * (len(out) > 0) + more
+
+
+def line(value):
+    if value == "auto":
+        return "a"
+    if re.fullmatch(r"span [0-9]+", value):
+        return "s" + value[5:]
+    if re.fullmatch(r"-?[0-9]+", value):
+        return value
+    raise Inexpressible("named lines")
+
+
+def cells(box):
+    """The tracks of a grid, and where a box is in one."""
+    out = []
+    if box.get("grid-template-areas", "none") != "none":
+        raise Inexpressible("named areas")
+    for name, key in (("template-columns", "cols"), ("template-rows", "rows"), ("auto-columns", "acols"), ("auto-rows", "arows")):
+        out += tracks(box, "grid-" + name, key)
+    flow = box.get("grid-auto-flow", "row")
+    if flow != "row":
+        out.append("flow=" + flow.replace(" ", "-"))
+    sides = [line(box.get("grid-" + side, "auto")) for side in ("column-start", "column-end", "row-start", "row-end")]
+    return out + ["cell=" + ",".join(sides)] * (sides != ["a"] * 4)
+
+
 def properties(box, parent, own):
     """The properties of `box`; `own` keeps its direction and box sizing among them."""
     out = []
     display = box.get("display", "flex")
     flex = display == "flex"
-    if display == "grid" and len(box):
-        raise Inexpressible("display: grid")
     if display != "flex":
         out.append("d=" + display)
     for name in ("float", "clear", "text-align", "flex-line-count", "contain", "is-table", "calc"):
@@ -105,6 +177,7 @@ def properties(box, parent, own):
             out.append(key + "=" + length(box.get(name), name))
     out += sides(box, "margin", "margin-", "0px") + sides(box, "padding", "padding-", "0px")
     out += sides(box, "border", "border-", "0px") + sides(box, "inset", "", "auto")
+    out += cells(box)
     direction = box.get("flex-direction", "row")
     if direction != "row":
         out.append("dir=" + direction)
@@ -118,23 +191,30 @@ def properties(box, parent, own):
         out.append("jc=" + align(box.get("justify-content"), back, box, parent, False))
     if box.get("align-content", "normal") != "normal":
         value = align(box.get("align-content"), wrap_back, box, parent, False)
-        if value == "stretch" and not flex:
+        if value == "stretch" and display not in ("flex", "grid"):
             raise Inexpressible("align-content: stretch on a block box")
         out.append("ac=" + value)
     if box.get("align-items", "normal") not in ("normal", "self-start", "self-end"):
         out.append("ai=" + align(box.get("align-items"), wrap_back, box, parent, False))
-    if box.get("justify-items", "normal") != "normal":
+    if box.get("justify-items", "normal") not in ("normal", "self-start", "self-end"):
         out.append("ji=" + align(box.get("justify-items"), False, box, parent, False))
     in_flex = parent.get("display", "flex") == "flex"
     column = in_flex and "column" in parent.get("flex-direction", "row")
+    # The package has no way to say `stretch` for all items of a grid, which is more than `normal`.
+    in_grid = parent.get("display", "flex") == "grid"
     own_align = box.get("align-self", "auto")
+    if own_align == "auto" and in_grid and parent.get("align-items") == "stretch":
+        own_align = "stretch"
     if own_align == "auto" and parent.get("align-items", "normal").startswith("self-"):
         own_align = parent.get("align-items")
     if own_align != "auto":
         turn = in_flex and "reverse" in parent.get("flex-wrap", "nowrap")
         out.append("as=" + align(own_align, turn, box, parent, column))
-    if box.get("justify-self", "auto") != "auto":
-        out.append("js=" + align(box.get("justify-self"), False, box, parent, True))
+    own_align = box.get("justify-self", "auto")
+    if own_align == "auto" and in_grid and parent.get("justify-items", "normal").removeprefix("self-") in ("stretch", "start", "end"):
+        own_align = parent.get("justify-items")
+    if own_align != "auto":
+        out.append("js=" + align(own_align, False, box, parent, True))
     for name, key in (("overflow-x", "ox"), ("overflow-y", "oy")):
         if box.get(name, "visible") != "visible":
             out.append(key + "=" + box.get(name))

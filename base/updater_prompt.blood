@@ -1,0 +1,201 @@
+// Ported from nsh crates/nsh-base/src/updater_prompt.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What an app shows when there is a new version of it: the notes, whether to install it, how the
+/// download goes, and when to install. It fills what it is put in, a window of its own or a `dialog`.
+namespace base
+
+/// How far an update is.
+@derive(Eq, Show) pub enum UpdateStage {
+    /// Asking whether to install it.
+    Ask
+    /// In bytes. The total is not known before the server answers, and some never say.
+    Downloading { received: u64, total: Option<u64> }
+    /// Downloaded, and waiting for the user to say when.
+    Ready
+    Installing
+    /// Something went wrong: why.
+    Failed(str)
+}
+
+/// What the user chose.
+@derive(Copy, Eq, Show) pub enum UpdateAction {
+    /// Never ask for this version again.
+    Skip
+    Later
+    /// Download it, or open its page where the app cannot install it itself.
+    Install
+    /// Stop the download.
+    Cancel
+    /// Install updates without asking from now on, or no longer.
+    Automatic(bool)
+    InstallOnQuit
+    Relaunch
+    /// After it failed.
+    Close
+}
+
+pub struct UpdaterPromptOptions {
+    pub app: str
+    pub version: str
+    /// The version that runs.
+    pub current: str
+    /// What is new, as Markdown: headings, lists and paragraphs show as such, other marks as they are.
+    pub notes: str = ""
+    /// The app can install it. Without this it offers the update and nothing about installing.
+    pub can_install: bool = true
+    /// Whether updates install by themselves. Without a value it does not ask.
+    pub automatic: Option<bool> = .None
+    pub style: style.Style = style.Style {}
+}
+
+/// `stage` is the app's, which does the work: `send` gets what the user chose, and the app moves the
+/// stage on.
+pub fn updater_prompt<Msg>(mut v: native.View<Msg>, key: str, stage: UpdateStage, move o: UpdaterPromptOptions, send: (UpdateAction) -> Msg) {
+    let c = v.colors()
+    let asks = stage == .Ask
+    let access = native.Access { role: .Region, label: "Software Update" }
+    let _ = v.open(key, style.new().gap(12.0).font_size(14.0).shrink(1.0).with(o.style.clone()), 0, move access)
+    let _ = v.open("head", style.new().gap(2.0).shrink(0.0))
+    v.text("title", "A new version of ${o.app} is available", style.new().weight(600))
+    let versions = "${o.app} ${o.version} is now available. You have ${o.current}."
+    // A question only while it is one.
+    v.text("text", if asks { "$versions Would you like to download it now?" } else { versions }, style.new().color(c.muted_foreground))
+    v.close()
+    if !o.notes.trim().is_empty() {
+        // The notes take what the rest leaves.
+        let look = style.new().shrink(1.0).grow(1.0).min_h(48.0).border(1.0, c.border).rounded(c.radius).bg(c.card).color(c.card_foreground).pad_x(14.0).pad_y(12.0).gap(6.0)
+        open_scroll(mut v, "notes", move look)
+        update_notes(mut v, o.notes)
+        v.close()
+    }
+    if asks && o.can_install && o.automatic is .Some(on) {
+        let picked = update_automatic(mut v, on)
+        if picked { v.send(send(.Automatic(!on))) }
+    }
+    let chosen: Option<UpdateAction> = match stage {
+        .Ask => update_ask(mut v)
+        .Downloading { received, total } => update_download(mut v, received, total)
+        .Ready => update_ready(mut v, false)
+        .Installing => update_ready(mut v, true)
+        .Failed(why) => update_failed(mut v, why)
+    }
+    if chosen is .Some(action) { v.send(send(action)) }
+    v.close()
+}
+
+/// How far a download is, such as `3.2 MB of 18.4 MB`.
+pub fn download_label(received: u64, total: Option<u64>) -> str {
+    match total { .Some(all) => "${megabytes(received)} of ${megabytes(all)}", .None => megabytes(received) }
+}
+
+priv fn megabytes(bytes: u64) -> str {
+    let tenths = (bytes + 50_000) / 100_000
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+priv fn update_notes<Msg>(mut v: native.View<Msg>, notes: str) {
+    let i: u64 = 0
+    // The lines of a paragraph belong together.
+    let said = ""
+    for line in notes.split("\n") {
+        let text = line.trim()
+        let mark = text.starts_with("#") || text.starts_with("- ") || text.starts_with("* ")
+        if (text.is_empty() || mark) && !said.is_empty() {
+            v.text("line-$i", said, style.new().shrink(0.0))
+            said = ""
+            i += 1
+        }
+        if text.is_empty() { continue }
+        if text.starts_with("#") {
+            let n: u64 = 0
+            while n < text.len() && text.byte(n) == 0x23 { n += 1 }
+            v.text("line-$i", text[n..text.len()].trim(), style.new().weight(600).shrink(0.0))
+        } else if mark {
+            let _ = v.open("line-$i", style.new().row().gap(8.0).shrink(0.0))
+            v.text("dot", "•", style.new().shrink(0.0))
+            v.text("text", text[2..text.len()].trim(), style.new().shrink(1.0))
+            v.close()
+        } else {
+            if !said.is_empty() { said.push(" ") }
+            said.push(text)
+            continue
+        }
+        i += 1
+    }
+    if !said.is_empty() { v.text("line-$i", said, style.new().shrink(0.0)) }
+}
+
+/// The choice for later updates. Answers whether it was pressed.
+priv fn update_automatic<Msg>(mut v: native.View<Msg>, on: bool) -> bool {
+    let c = v.colors()
+    let at = v.state("automatic")
+    let wants = native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP
+    let access = native.Access { role: .Checkbox, label: "Automatically download and install updates in the future", checked: if on { .Yes } else { .No } }
+    let id = v.open("automatic", style.new().row().items(.Center).gap(8.0).shrink(0.0).cursor(.Pointer), wants, move access)
+    let box = style.new().size(16.0, 16.0).center().shrink(0.0).rounded(4.0).border(1.0, if on { c.primary } else { c.input }).bg(if on { c.primary } else { c.background })
+    let _ = v.open("box", ring(move box, at, c))
+    if on { icon(mut v, "check", icons.CHECK, size: 12.0, color: c.primary_foreground) }
+    v.close()
+    v.text("text", "Automatically download and install updates in the future", style.new().shrink(1.0))
+    v.close()
+    v.take(id) is .Some(.Press { .. })
+}
+
+/// One of its buttons. Answers whether it was pressed.
+priv fn update_button<Msg>(mut v: native.View<Msg>, key: str, text: str, primary: bool = false, enabled: bool = true) -> bool {
+    let at = v.state(key)
+    let look = button_look(if primary { .Primary } else { .Outline }, .Small, false, at, enabled, v.env(), v.colors())
+    let pressed = v.open_press(key, move look, enabled: enabled, label: text.clone())
+    v.text("text", text, style.new().truncate())
+    v.close()
+    pressed
+}
+
+priv fn update_row() -> style.Style { style.new().row().wrap().items(.Center).gap(8.0).shrink(0.0) }
+
+priv fn update_ask<Msg>(mut v: native.View<Msg>) -> Option<UpdateAction> {
+    let chosen: Option<UpdateAction> = .None
+    let _ = v.open("foot", update_row())
+    if update_button(mut v, "skip", "Skip This Version") { chosen = .Some(.Skip) }
+    let _ = v.add("room", .View, style.new().grow(1.0))
+    if update_button(mut v, "later", "Remind Me Later") { chosen = .Some(.Later) }
+    if update_button(mut v, "install", "Install Update", true) { chosen = .Some(.Install) }
+    v.close()
+    chosen
+}
+
+priv fn update_download<Msg>(mut v: native.View<Msg>, received: u64, total: Option<u64>) -> Option<UpdateAction> {
+    let c = v.colors()
+    let _ = v.open("load", style.new().gap(8.0).shrink(0.0))
+    v.text("title", "Downloading update…", style.new().weight(600))
+    let part = if total is .Some(all) && all > 0 { received.to_f64() / all.to_f64() } else { 0.0 }
+    surface_bar(mut v, "bar", part, "Downloading update")
+    let _ = v.open("foot", update_row())
+    v.text("bytes", download_label(received, total), style.new().grow(1.0).font_size(12.0).color(c.muted_foreground))
+    let stopped = update_button(mut v, "cancel", "Cancel")
+    v.close()
+    v.close()
+    if stopped { .Some(.Cancel) } else { .None }
+}
+
+priv fn update_ready<Msg>(mut v: native.View<Msg>, installing: bool) -> Option<UpdateAction> {
+    let chosen: Option<UpdateAction> = .None
+    let _ = v.open("foot", update_row())
+    if installing { v.spinner("busy", style.new().size(16.0, 16.0)) }
+    v.text("title", if installing { "Installing update…" } else { "Ready to install" }, style.new().grow(1.0).weight(600))
+    if update_button(mut v, "quit", "Install on Quit", false, !installing) { chosen = .Some(.InstallOnQuit) }
+    if update_button(mut v, "relaunch", "Install and Relaunch", true, !installing) { chosen = .Some(.Relaunch) }
+    v.close()
+    chosen
+}
+
+priv fn update_failed<Msg>(mut v: native.View<Msg>, why: str) -> Option<UpdateAction> {
+    let _ = v.open("foot", update_row())
+    let says = style.new().row().grow(1.0).shrink(1.0)
+    says.box.basis = .Px(200.0)
+    let _ = v.open("why", move says, 0, native.Access { role: .Alert })
+    v.text("text", "The update failed: $why", style.new().color(v.colors().destructive))
+    v.close()
+    let closed = update_button(mut v, "close", "Close", true)
+    v.close()
+    if closed { .Some(.Close) } else { .None }
+}

@@ -40,12 +40,12 @@
 
 | Script | What it does |
 |---|---|
-| `scripts/check.sh` | Everything: types, lint, docs, tests, real widgets |
+| `scripts/check.sh` | Everything, or the parts you name: docs, types, lint, tests, real widgets, screen readers, the hosts, phones and browsers |
 | `scripts/check-gnustep.sh` | The checks of the AppKit host on Linux, with GNUstep in place of AppKit |
 | `scripts/first-mac.sh` | The first run of the AppKit host on a Mac, with a list of what to look at |
 | `scripts/test.py` | All tests, in parts that need less memory |
 | `scripts/docs.py` | Writes the samples of the docs into `docs/samples/`, checks links, and fills in the table below |
-| `scripts/gallery.py` | Writes `examples/gallery/main.blood` from the pages next to it |
+| `scripts/gallery.py` | Writes `examples/gallery/main.blood` from the pages next to it; `--check` compares |
 | `scripts/icons.py` | Writes the icons from Lucide's SVG files |
 | `scripts/style-with.py` | Writes `packages/style/with.blood` from the fields of the style structs |
 

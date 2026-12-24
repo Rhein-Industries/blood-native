@@ -94,6 +94,12 @@ Its `package.blood` lists what a terminal needs. An app that wants to look diffe
 in, so an app that is started from elsewhere has to name its files in full. There is no way yet to bundle files
 into the app.
 
+## Licenses
+
+The library contains work of others, whose licenses ask that every copy of your app carries their text. `NOTICE` in the
+library's folder names them all. Ship it with the licenses beside it, or let the package `bundler` make one text of them,
+`load_notices("blood-native")`, for the files of your app.
+
 ## A newer library
 
 ```sh

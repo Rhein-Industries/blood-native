@@ -8,8 +8,11 @@ Its first line, `/// Dates: Date picker`, has the group it is listed in, one of 
 A page may use services: `on_date_picker(..) needs { shell.Programs }`. Those of the package `shell` are provided by
 its layer `shell.Live`; `std.sys.Env` is there anyway. What a page has to hear while another one shows, such as a
 post, it looks for in `hear_date_picker(mut v)`.
+
+    scripts/gallery.py           writes it
+    scripts/gallery.py --check   only says whether it is what the pages say
 """
-import pathlib, re
+import pathlib, re, sys
 here = pathlib.Path(__file__).resolve().parent.parent / "examples/gallery"
 pages, hears, services = [], [], set()
 GROUPS = ["Views", "Basics", "Choosing", "Typing", "Dates", "Layout", "Navigation", "Overlays", "Data", "Charts", "Documents", "Desktop"]
@@ -38,7 +41,7 @@ heard = "".join(f"    hear_{k}(mut v)\n" for k in hears)
 layers = ["desktop.Host", "desktop.Bell", "system.Backend", "std.sys.Host"] + sorted({x.rsplit(".", 1)[0] + ".Live" for x in services if not x.startswith("std.")})
 call = "{ mut s, move m, mut cx => on(mut s, move m, mut cx) }" if services else "on"
 ons = "\n".join(f"        .{n}(m) => on_{k}(mut s.{k}, move m, mut cx)" for k, n, *_ in pages)
-(here / "main.blood").write_text(f'''// Written by scripts/gallery.py from the pages. Do not edit by hand.
+main = f'''// Written by scripts/gallery.py from the pages. Do not edit by hand.
 /// Every component, one page each. `gallery select` opens at that page.
 namespace gallery
 
@@ -84,5 +87,8 @@ pub fn main() -> u8 {{
     let app = system.App {{ id: "org.blood.Gallery", name: "Gallery", height: 680.0, single: false, keeps_window: false }}
     provide {{ {", ".join(layers)} }} {{ system.run<State, Msg>(app, move s, draw, {call}) }}
 }}
-''')
+'''
+if "--check" in sys.argv:
+    if (here / "main.blood").read_text() != main: raise SystemExit("examples/gallery/main.blood is not what the pages say: run scripts/gallery.py")
+else: (here / "main.blood").write_text(main)
 print(len(pages), "pages")

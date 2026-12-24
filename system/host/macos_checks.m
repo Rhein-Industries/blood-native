@@ -322,19 +322,27 @@ static void clipboard(void) {
 /* ---- boxes and dialogs ---- */
 
 void bn_wake_appkit(void);
+static NSMutableDictionary<NSString *, NSString *> *keys_of;
 @interface BNPresser : NSObject
 @end
 @implementation BNPresser
-/* Presses the button with this title in whatever box is open, as soon as there is one. */
+/* Presses the button with this title in whatever box is open, as soon as there is one. The keys of the buttons
+ * seen on the way are noted. */
 + (void)press:(NSString *)title {
     NSMutableArray *views = [NSMutableArray array];
     for (NSWindow *w in NSApp.windows) if (w != bn_window && w.isVisible && w.contentView) [views addObject:w.contentView];
     if (NSApp.modalWindow.contentView) [views addObject:NSApp.modalWindow.contentView];
+    NSButton *found = nil;
     for (NSUInteger i = 0; i < views.count; i++) {
         NSView *v = views[i];
-        if ([v isKindOfClass:[NSButton class]] && [((NSButton *)v).title isEqual:title]) { [(NSButton *)v performClick:nil]; bn_wake_appkit(); return; }
+        if ([v isKindOfClass:[NSButton class]]) {
+            NSButton *b = (NSButton *)v;
+            if (b.title) keys_of[b.title] = b.keyEquivalent ?: @"";
+            if (!found && [b.title isEqual:title]) found = b;
+        }
         [views addObjectsFromArray:v.subviews];
     }
+    if (found) { [found performClick:nil]; bn_wake_appkit(); return; }
     [self performSelector:_cmd withObject:title afterDelay:0.1 inModes:@[NSDefaultRunLoopMode, NSModalPanelRunLoopMode]];
 }
 @end
@@ -368,6 +376,16 @@ static void boxes(void) {
     hand(box(@"c", @[@"No", @"Maybe", @"Later"], 2, 0));
     run(2500);
     CHECK(chosen(@"b") == 0); CHECK(chosen(@"c") == 0);
+    /* Of three or more a button that has Enter goes to the top: one that is not there keeps its place. */
+    keys_of = [NSMutableDictionary dictionary];
+    press_soon(@"Keep");
+    hand(box(@"d", @[@"Keep", @"Discard", @"Wait"], BN_SYS_NONE, 2));
+    run(1500);
+    CHECK(chosen(@"d") == 0); CHECK([keys_of[@"Wait"] isEqual:@""]); CHECK([keys_of[@"Keep"] isEqual:@""]);
+    press_soon(@"Store");
+    hand(box(@"e", @[@"Store", @"Drop", @"Wait"], BN_SYS_NONE, 0));
+    run(1500);
+    CHECK([keys_of[@"Store"] isEqual:@"\r"]);
     give_up();
     bn_show_window(YES);
     run(100);

@@ -6,8 +6,9 @@
 | `desktop/` | Runs an app in a window. The hosts in C are in `desktop/host/`. |
 | `base/` | Components |
 | `work/` | Jobs on other threads, files, programs, values that load |
+| `net/` | Requests, WebSockets and TCP. The hosts in C are in `net/host/`, checks with servers in `net/checks/`. |
 | `packages/` | Models and other packages without platform code, listed below |
-| `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, and `examples/gallery` with a page for each component |
+| `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, `examples/webreader`, and `examples/gallery` with a page for each component |
 | `checks/` | A program that drives real widgets, checks of the GTK host in C, and measurements of speed and memory |
 | `docs/` | These pages. `docs/samples/` is written from them by a script. |
 | `scripts/` | Checks and generators |
@@ -85,7 +86,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/surfaces` | Dialogs, sheets, alerts and toasts as plain state and geometry |
 | `packages/tables` | A data table's model: columns, sorting, selection, scrolling, editing and copying, without drawing |
 | `packages/termview` | The model of a terminal view |
-| `packages/textview` | What a text view knows besides drawing: a document's texts with their marks, the selection across them, search matches, formulas as readable text, and parts of a document written as Markdown and HTML |
+| `packages/textview` | What a text view knows besides drawing: a document's texts with their marks, the selection across them, and what an update leaves as it was |
 | `packages/theme` | Design tokens with a light and a dark value, themes in shadcn's format, Tailwind's scales, and the ready-made look of the base controls |
 | `packages/updater` | Signed self-updates for packaged apps: feeds, downloads, patches, installation, the prompt |
 

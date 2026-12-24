@@ -136,6 +136,17 @@ static void sizes_of(PangoLayout *l, double *w, double *h, double *baseline) {
     *baseline = (double)pango_layout_get_baseline(l) / PANGO_SCALE;
 }
 
+/* The widest space that a style puts between letters. Pango breaks a line that has no room for one behind
+ * its last letter, too, though it does not count it in the width of the line. */
+static double letter_spacing(PangoLayout *l) {
+    PangoAttrList *attrs = pango_layout_get_attributes(l);
+    GSList *all = attrs ? pango_attr_list_get_attributes(attrs) : NULL;
+    int most = 0;
+    for (GSList *a = all; a; a = a->next) if (((PangoAttribute *)a->data)->klass->type == PANGO_ATTR_LETTER_SPACING) most = MAX(most, ((PangoAttrInt *)a->data)->value);
+    g_slist_free_full(all, (GDestroyNotify)pango_attribute_destroy);
+    return (double)most / PANGO_SCALE;
+}
+
 void bn_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, double h, double room_w, double *out, size_t cap) {
     if (cap < 3) return;
     out[0] = out[1] = out[2] = 0;
@@ -146,6 +157,8 @@ void bn_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, doubl
     if (kind == BN_KIND_TEXT) {
         PangoLayout *l = bn_text_layout(bn_pango(), &in, NULL, width, NULL);
         sizes_of(l, &mw, &mh, &baseline);
+        double wide = ceil(mw + letter_spacing(l));
+        mw = width >= 0 ? MAX(mw, MIN(wide, width)) : wide;
         g_object_unref(l);
     } else if (kind == BN_KIND_INPUT) {
         BnField f = bn_field(&in);

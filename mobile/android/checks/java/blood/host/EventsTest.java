@@ -2,7 +2,6 @@ package blood.host;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
@@ -16,10 +15,7 @@ import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.List;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -32,25 +28,6 @@ import org.robolectric.annotation.GraphicsMode;
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = {28, 36}, qualifiers = "w411dp-h823dp-xxhdpi")
 public class EventsTest {
-    private static final String[] KINDS = {"", "PRESS", "CONTEXT", "HOVER", "ACTIVE", "FOCUS", "KEY", "POINTER", "WHEEL", "TEXT", "", "SUBMIT", "NUMBER", "TOGGLE",
-            "SCROLL", "DRAG_OVER", "DROP_FILES", "DROP_TEXT", "DISMISS", "ENV", "FRAME", "CLOSE"};
-
-    /** Passes events on to a program and keeps them. */
-    private static final class Ears implements Program {
-        final Program program;
-        final List<byte[]> heard = new ArrayList<>();
-
-        Ears(Program program) { this.program = program; }
-
-        @Override public double step(Screen screen, byte[] event, double now) {
-            if (event.length > 0) heard.add(event);
-            return program.step(screen, event, now);
-        }
-
-        @Override public byte[] save() { return program.save(); }
-        @Override public void stop() { program.stop(); }
-    }
-
     private final Ears ears = new Ears(Stage.program("looks"));
     private final Stage s = new Stage(ears);
 
@@ -58,56 +35,36 @@ public class EventsTest {
         s.close();
     }
 
-    private static String number(double x) {
-        return x == Math.rint(x) ? String.valueOf((long) x) : String.format("%.2f", x);
-    }
-
-    /** What was heard since the last call: kind, name of the node, numbers, modifiers, code and text. */
     private String heard() {
-        StringBuilder out = new StringBuilder();
-        for (byte[] bytes : ears.heard) {
-            ByteBuffer in = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
-            int kind = in.get() & 0xff;
-            long id = in.getLong();
-            double now = in.getDouble();
-            assertTrue(now > 0 && now <= android.os.SystemClock.uptimeMillis());
-            double[] n = {in.getDouble(), in.getDouble(), in.getDouble(), in.getDouble()};
-            int mods = in.getInt(), code = in.getInt();
-            byte[] text = new byte[in.getInt()];
-            in.get(text);
-            assertFalse(in.hasRemaining());
-            String name = "?";
-            for (NodeView v : s.all()) if (v.id == id) name = String.valueOf(v.field != null ? v.field.getHint() : v.getContentDescription());
-            out.append(kind == 200 ? "RENEW" : KINDS[kind]).append(' ').append(id == 1 ? "page" : id == 0 ? "window" : name);
-            int last = 3;
-            while (last > 0 && n[last] == 0) last--;
-            for (int i = 0; i <= last; i++) out.append(' ').append(number(n[i]));
-            if (mods != 0) out.append(" mods=").append(mods);
-            if (code != 0) out.append(" code=").append(code);
-            if (text.length > 0) out.append(" \"").append(new String(text, StandardCharsets.UTF_8).replace('\u001f', '|')).append('"');
-            out.append('\n');
-        }
-        ears.heard.clear();
-        return out.toString();
+        return ears.heard(s);
     }
 
-    @Test public void theFirstEventTellsOfTheWindow() {
-        ByteBuffer in = ByteBuffer.wrap(ears.heard.get(0)).order(ByteOrder.LITTLE_ENDIAN);
+    @Test public void theFirstEventsTellOfTheLanguageAndTheWindow() {
+        ByteBuffer first = ears.raw(0);
+        assertEquals(24, first.get() & 0xff);
+        assertEquals("the view is empty", 1, first.getLong());
+        assertEquals("en-US", new String(first.array(), 61, first.capacity() - 61, StandardCharsets.UTF_8));
+        ByteBuffer in = ears.raw(1);
         assertEquals(61, in.remaining());
-        assertEquals(200, in.get() & 0xff);
+        assertEquals(19, in.get() & 0xff);
         assertEquals(0, in.getLong());
         in.getDouble();
         double w = in.getDouble(), h = in.getDouble();
         assertEquals(s.view.getWidth() / 3.0, w, 0.01);
         assertTrue(h > 700 && h <= s.view.getHeight() / 3.0);
         assertEquals(3, in.getDouble(), 0);
-        in.getDouble();
-        assertEquals(0, in.getInt() & ~16);
-        assertEquals("sizes and views are new", 3, in.getInt());
+        assertTrue("a number for the fonts", in.getDouble() > 0);
+        assertEquals("a touch screen", 32, in.getInt() & ~16);
+        assertEquals("Android", 4, in.getInt());
         assertEquals(0, in.getInt());
         // The window has come to the front since.
         String later = heard();
-        assertTrue(later, later.endsWith("mods=16\n"));
+        assertTrue(later, later.endsWith("mods=48 code=4\n"));
+    }
+
+    @Test @Config(qualifiers = "de-rAT-w411dp-h823dp-xhdpi-notouch") public void aTelevisionHasNoFingersAndTheLanguageIsTold() {
+        assertEquals("de-AT", new String(ears.raw(0).array(), 61, ears.raw(0).capacity() - 61, StandardCharsets.UTF_8));
+        assertEquals(0, ears.raw(1).getInt(49) & 32);
     }
 
     // ---- fingers and mice ----
@@ -232,10 +189,11 @@ public class EventsTest {
         s.key(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0, 0);
         assertEquals("PRESS press 1\n", heard());
         s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F10, KeyEvent.META_SHIFT_ON, 0);
-        assertEquals("CONTEXT press 20 15\n", heard());
+        // Its menu opens under it.
+        assertEquals("CONTEXT press 0 30\n", heard());
         s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB, KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON, 0);
         // Backwards from the first stop to the last. A field that cannot be changed is one, too.
-        assertEquals("KEY press 1 mods=1 \"Tab|\"\nFOCUS press 0 1\nFOCUS Number 1 1\n", heard());
+        assertEquals("KEY press 1 mods=1 \"Tab|\"\nFOCUS press 0\nFOCUS Number 1 1\n", heard());
         assertTrue(s.find("Number").field.isFocused());
         String order = "";
         for (int i = 0; i < 8; i++) {
@@ -270,7 +228,7 @@ public class EventsTest {
         fixed.requestFocus();
         s.type(KeyEvent.KEYCODE_A);
         assertEquals("fixed", fixed.getText().toString());
-        assertEquals("FOCUS Fixed 1\n", heard().replaceAll("KEY.*\n", ""));
+        assertEquals("FOCUS Fixed 1 1\n", heard().replaceAll("KEY.*\n", ""));
         assertEquals(android.text.InputType.TYPE_CLASS_NUMBER, number.getInputType() & android.text.InputType.TYPE_MASK_CLASS);
     }
 
@@ -332,13 +290,13 @@ public class EventsTest {
                 .setInsets(android.view.WindowInsets.Type.statusBars(), Insets.of(0, 90, 0, 0))
                 .setInsets(android.view.WindowInsets.Type.ime(), Insets.of(0, 0, 0, 900)).build());
         s.layout();
-        assertEquals("ENV window 411 " + number((bottom - 990) / 3.0) + " 3 mods=16\n", heard());
+        assertEquals("ENV window 411 " + Ears.number((bottom - 990) / 3.0) + " 3 mods=48 code=4\n", heard());
         assertEquals(90, s.view.originY());
         TreeTest.compare(s);
     }
 
     @Test @Config(qualifiers = "ar-rXB-ldrtl-w411dp-h823dp-night-xhdpi") public void rightToLeftInTheDark() {
-        ByteBuffer in = ByteBuffer.wrap(ears.heard.get(0)).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer in = ears.raw(1);
         assertEquals(2, in.getDouble(33), 0);
         assertEquals("dark, from right to left", 9, in.getInt(49) & 9);
         TreeTest.compare(s);

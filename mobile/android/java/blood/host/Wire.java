@@ -27,11 +27,22 @@ final class Wire {
             WANTS_WHEEL = 64, WANTS_CONTEXT = 128, WANTS_DROP = 256, WANTS_SCROLL = 512, FOCUSABLE = 1024, TAB_STOP = 2048,
             DISABLED = 4096;
 
+    /**
+     * More of the same. With {@code MODAL} nothing else can be used while an overlay is open,
+     * {@code PASSIVE} ones are notices that a press or Escape does not close, {@code PRESS_THROUGH}
+     * lets the press that closes one do something else besides, and with {@code NO_POINTER} the
+     * pointer goes through a node. {@code WANTS_SELECT} asks for what is selected in a field.
+     */
+    static final int MODAL = 0x4000, PASSIVE = 0x10000, PRESS_THROUGH = 0x20000, NO_POINTER = 0x40000, WANTS_SELECT = 0x80000;
+
     /** Held modifier keys. */
     static final int SHIFT = 1, CTRL = 2, ALT = 4, SUPER = 8;
 
     /** The window's own node. */
     static final long ROOT = 1;
+
+    /** No screen holds more points than this, and multiplied by any density it is still a whole number of pixels. */
+    private static final float MOST = 1e7f;
 
     private final ByteBuffer in;
 
@@ -44,8 +55,23 @@ final class Wire {
     int u16() { return in.getShort() & 0xffff; }
     int u32() { return in.getInt(); }
     long u64() { return in.getLong(); }
-    float f32() { return in.getFloat(); }
-    double f64() { return in.getDouble(); }
+
+    /** What is not a number counts as 0, and what no screen can hold is cut down. */
+    float f32() {
+        float v = in.getFloat();
+        return v != v ? 0 : Math.min(Math.max(v, -MOST), MOST);
+    }
+
+    double f64() {
+        double v = in.getDouble();
+        return Double.isNaN(v) || Double.isInfinite(v) ? 0 : v;
+    }
+
+    void skip(int n) {
+        if (n < 0 || n > in.remaining()) throw new java.nio.BufferUnderflowException();
+        // Android 9 only has this method in the class above.
+        ((java.nio.Buffer) in).position(in.position() + n);
+    }
 
     byte[] bytes() {
         int n = u32();

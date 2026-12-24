@@ -56,6 +56,8 @@ final class Touch {
     private final class Gesture {
         final int pointer;
         final boolean mouse;
+        /** The button that is down: 0 the first, 1 the middle one, 2 the second. */
+        final int button;
         final float x0, y0;
         final long since;
         float x, y;
@@ -78,6 +80,7 @@ final class Touch {
         Gesture(MotionEvent e, int i, NodeView hit) {
             pointer = e.getPointerId(i);
             mouse = isMouse(e);
+            button = mouse ? buttonOf(e) : 0;
             x = x0 = e.getX(i);
             y = y0 = e.getY(i);
             since = e.getEventTime();
@@ -94,6 +97,14 @@ final class Touch {
                 if (off) continue;
                 if (context == null && (n.wants & Wire.WANTS_CONTEXT) != 0 && n.field == null) context = n;
                 if (taken) continue;
+                if (button != 0) {
+                    // Other buttons open menus, and are told where the app draws with the pointer. A field has a menu of its own.
+                    if (button == 2 && context == n) taken = true;
+                    else if (n.field != null || n.text != null && n.inner != null) widget = n.inner;
+                    else if ((n.wants & Wire.WANTS_POINTER) != 0) drag = n;
+                    taken |= widget != null || drag != null;
+                    continue;
+                }
                 if (n.inner != null && (n.control == null || n.control.live())) widget = n.inner;
                 else if (n.text != null && (link = linkAt(n, x, y)) != null) linkOf = n;
                 else {
@@ -102,7 +113,7 @@ final class Touch {
                 }
                 taken = widget != null || linkOf != null || press != null || drag != null;
             }
-            if (off) return;
+            if (off || button != 0) return;
             for (NodeView n = hit; n != null; n = n.around()) {
                 if (n.inner != null) break;
                 if ((n.wants & Wire.FOCUSABLE) == 0) continue;
@@ -233,7 +244,7 @@ final class Touch {
             }
             if (widget != null) forward(MotionEvent.ACTION_UP, e, i);
             if (drag != null) point(Events.UP, e, i, 1);
-            if (linkOf != null && linkAt(linkOf, x, y) == link) link.onClick(linkOf);
+            if (linkOf != null && linkAt(linkOf, x, y) == link) linkOf.send(Events.LINK, 0, 0, 0, 0, 0, link.url);
             NodeView p = press;
             if (p != null) {
                 boolean hit = over(p);
@@ -258,7 +269,7 @@ final class Touch {
             }
             if (drag != null) {
                 float[] at = drag.local(x, y);
-                drag.send(Events.POINTER, at[0] / app.units.density, at[1] / app.units.density, 1, 0, Events.CANCEL, "");
+                drag.send(Events.POINTER, at[0] / app.units.density, at[1] / app.units.density, 1, 0, Events.CANCEL | button << 8, "");
             }
             press = drag = context = linkOf = null;
             link = null;
@@ -298,7 +309,7 @@ final class Touch {
         private void point(int phase, MotionEvent e, int i, int clicks) {
             float[] at = drag.local(e.getX(i), e.getY(i));
             float d = app.units.density;
-            drag.send(Events.POINTER, at[0] / d, at[1] / d, clicks, Keys.mods(e.getMetaState()), phase, "");
+            drag.send(Events.POINTER, at[0] / d, at[1] / d, clicks, Keys.mods(e.getMetaState()), phase | button << 8, "");
         }
 
         /** Hands the touch to a widget as if there were no other finger. */
@@ -325,6 +336,12 @@ final class Touch {
             one.offsetLocation(-sx, -sy);
             return one;
         }
+    }
+
+    private static int buttonOf(MotionEvent e) {
+        int all = e.getButtonState();
+        if ((all & MotionEvent.BUTTON_PRIMARY) != 0) return 0;
+        return (all & MotionEvent.BUTTON_SECONDARY) != 0 ? 2 : (all & MotionEvent.BUTTON_TERTIARY) != 0 ? 1 : 0;
     }
 
     private static boolean isMouse(MotionEvent e) {
@@ -380,8 +397,8 @@ final class Touch {
         if (app.dismissAbove(hit)) return true;
         if (hit == null) return false;
         Gesture g = new Gesture(e, i, hit);
-        if (g.mouse && g.widget == null && (e.getButtonState() & MotionEvent.BUTTON_PRIMARY) == 0 && e.getButtonState() != 0) {
-            if ((e.getButtonState() & MotionEvent.BUTTON_SECONDARY) == 0 || g.context == null) return true;
+        if (g.button != 0 && g.widget == null && g.drag == null) {
+            if (g.button != 2 || g.context == null) return true;
             float[] at = g.context.local(g.x, g.y);
             g.context.send(Events.CONTEXT, at[0] / app.units.density, at[1] / app.units.density, 0, 0, 0, "");
             return true;
@@ -394,6 +411,16 @@ final class Touch {
     void cancel() {
         for (int i = 0; i < gestures.size(); i++) gestures.valueAt(i).cancel();
         gestures.clear();
+    }
+
+    /** The view is taken away. */
+    void end() {
+        cancel();
+        app.removeCallbacks(leave);
+        app.removeCallbacks(again);
+        mouse = null;
+        over(new ArrayList<>());
+        target(null);
     }
 
     /** A widget asks to keep the finger to itself, or lets go of it. */
@@ -411,11 +438,33 @@ final class Touch {
 
     /** The node under the mouse and those around it, innermost first. */
     private List<NodeView> hovered = new ArrayList<>();
-    private final Runnable leave = this::leave;
+    private final Runnable leave = this::leave, again = this::again;
+    /** Where the mouse was seen last while it hovers, or null. */
+    private float[] mouse;
 
     private void leave() {
+        mouse = null;
         over(new ArrayList<>());
         app.flush();
+    }
+
+    /** Things have moved, perhaps from or to under the mouse, which Android only says once that moves itself. */
+    void changed() {
+        if (mouse == null) return;
+        app.removeCallbacks(again);
+        app.postOnAnimation(again);
+    }
+
+    private void again() {
+        if (mouse == null) return;
+        over(under(mouse[0], mouse[1]));
+        app.flush();
+    }
+
+    private List<NodeView> under(float x, float y) {
+        List<NodeView> all = new ArrayList<>();
+        for (NodeView n = app.at(x, y); n != null; n = n.around()) all.add(n);
+        return all;
     }
 
     boolean hover(MotionEvent e) {
@@ -426,8 +475,8 @@ final class Touch {
             app.postDelayed(leave, 50);
             return !hovered.isEmpty();
         }
-        List<NodeView> now = new ArrayList<>();
-        for (NodeView n = app.at(e.getX(), e.getY()); n != null; n = n.around()) now.add(n);
+        mouse = new float[] {e.getX(), e.getY()};
+        List<NodeView> now = under(e.getX(), e.getY());
         over(now);
         for (NodeView n : now) {
             if ((n.wants & Wire.WANTS_POINTER) == 0 || n.off()) continue;
@@ -440,11 +489,9 @@ final class Touch {
     private void over(List<NodeView> now) {
         List<NodeView> was = hovered;
         hovered = now;
-        for (NodeView n : was) if (!now.contains(n) && (n.wants & Wire.WANTS_HOVER) != 0) n.send(Events.HOVER, 0);
-        for (int i = now.size() - 1; i >= 0; i--) {
-            NodeView n = now.get(i);
-            if (!was.contains(n) && (n.wants & Wire.WANTS_HOVER) != 0) n.send(Events.HOVER, 1);
-        }
+        for (NodeView n : was) if (!now.contains(n)) n.setHovering(false);
+        // Also those that have only come to want it.
+        for (int i = now.size() - 1; i >= 0; i--) now.get(i).setHovering(true);
     }
 
     /** Android's names for the pointers of the look, in its order. */
@@ -482,6 +529,7 @@ final class Touch {
             n.scrolling.stop();
             n.scrolling.to(n.getScrollX() + mx, n.getScrollY() + my);
             n.showBars();
+            changed();
             return true;
         }
         return false;

@@ -25,7 +25,8 @@ final class Ease {
         int out = 0;
         for (int s = 0; s < 32; s += 8) {
             float x = (a >>> s) & 0xff, y = (b >>> s) & 0xff;
-            out |= (int) (x + (y - x) * t + 0.5f) << s;
+            // Some curves go past their end for a while.
+            out |= Math.min(Math.max(Math.round(x + (y - x) * t), 0), 255) << s;
         }
         return out;
     }

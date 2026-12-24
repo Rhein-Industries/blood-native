@@ -11,6 +11,8 @@ import android.graphics.drawable.Drawable;
 import android.util.Size;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
+import android.view.accessibility.AccessibilityEvent;
 import android.widget.TextView;
 
 /**
@@ -37,6 +39,8 @@ final class NodeView extends ViewGroup {
     private Drawable image;
     private Size imageSize;
     private boolean layered;
+    /** One object, so that a drawing waits only once for an image. */
+    private final Runnable redraw = this::invalidate;
 
     /** The widget, which stands below the children. */
     View inner;
@@ -91,7 +95,7 @@ final class NodeView extends ViewGroup {
     // ---- telling the app ----
 
     void send(int kind, double a, double b, double c, int mods, int code, String text) {
-        if (!dead) app.push(kind, id, a, b, c, mods, code, text);
+        if (!dead) app.push(kind, id, a, b, c, 0, mods, code, text);
     }
 
     void send(int kind) {
@@ -102,9 +106,30 @@ final class NodeView extends ViewGroup {
         send(kind, a, 0, 0, 0, 0, "");
     }
 
-    /** Asks for the menu as with a key: in the middle of the node. */
-    void askContext() {
-        send(Events.CONTEXT, frame[2] / 2, frame[3] / 2, 0, 0, 0, "");
+    /** Asks for the menu at a place in the node, in points. */
+    void askContext(float x, float y) {
+        send(Events.CONTEXT, x, y, 0, 0, 0, "");
+    }
+
+    /** Whether a press on the node is for the app, and not for a widget. */
+    boolean presses() {
+        return control == null && field == null && (wants & Wire.WANTS_PRESS) != 0 && !off();
+    }
+
+    /** Presses it without a finger. */
+    void press() {
+        if (presses()) send(Events.PRESS, 1);
+    }
+
+    /** Whether the node or one around it works with keys itself. */
+    boolean keepsKeys() {
+        for (NodeView n = this; n != null; n = n.around()) if ((n.wants & Wire.WANTS_KEYS) != 0) return true;
+        return false;
+    }
+
+    /** Whether it is an overlay that keeps the user from everything below it. */
+    boolean isModal() {
+        return layer > 0 && (wants & Wire.MODAL) != 0;
     }
 
     void setActive(boolean on) {
@@ -113,10 +138,29 @@ final class NodeView extends ViewGroup {
         if ((wants & Wire.WANTS_ACTIVE) != 0) send(Events.ACTIVE, on ? 1 : 0);
     }
 
+    private boolean hovering;
+
+    void setHovering(boolean on) {
+        if (hovering == on || on && (wants & Wire.WANTS_HOVER) == 0) return;
+        hovering = on;
+        send(Events.HOVER, on ? 1 : 0);
+    }
+
     void focusChanged(boolean on) {
         if (dead || on == focused) return;
         focused = on;
-        if ((wants & Wire.WANTS_FOCUS) != 0) send(Events.FOCUS, on ? 1 : 0, app.focusShows() ? 1 : 0, 0, 0, 0, "");
+        if (!on) app.letSpaceGo();
+        tellFocus();
+    }
+
+    private void tellFocus() {
+        // A field always shows where one types.
+        if ((wants & Wire.WANTS_FOCUS) != 0) send(Events.FOCUS, focused ? 1 : 0, focused && (field != null || app.focusShows()) ? 1 : 0, 0, 0, 0, "");
+    }
+
+    /** Whether the focus is to be seen has changed while this node has it. */
+    void focusShown() {
+        if (focused && field == null) tellFocus();
     }
 
     @Override protected void onFocusChanged(boolean on, int direction, Rect from) {
@@ -190,7 +234,12 @@ final class NodeView extends ViewGroup {
                 break;
             }
             case Wire.IMAGE: showImage(); break;
-            case Wire.CANVAS: layered = Drawing.layered(bytes); break;
+            case Wire.CANVAS:
+                // Only what can be read as a whole is drawn.
+                content = null;
+                layered = Drawing.layered(bytes);
+                content = bytes;
+                break;
             case Wire.INPUT:
                 if (field == null) {
                     field = new FieldBox(this, app.units.context);
@@ -259,7 +308,7 @@ final class NodeView extends ViewGroup {
             image = d;
             if (d != null) {
                 d.setCallback(this);
-                Pictures.start(d);
+                Pictures.move(d, seen);
             }
             invalidate();
         });
@@ -267,6 +316,15 @@ final class NodeView extends ViewGroup {
 
     @Override protected boolean verifyDrawable(Drawable d) {
         return d == image || super.verifyDrawable(d);
+    }
+
+    /** Whether the node can be seen, as far as Android knows. */
+    private boolean seen;
+
+    @Override public void onVisibilityAggregated(boolean on) {
+        super.onVisibilityAggregated(on);
+        seen = on;
+        Pictures.move(image, on);
     }
 
     /** A moving image asks for its next picture. */
@@ -386,16 +444,40 @@ final class NodeView extends ViewGroup {
     private void transform() {
         Look l = shown();
         float[] t = l.transform;
-        if (!l.transformed() && getMatrix().isIdentity()) return;
+        Matrix was = new Matrix(getMatrix());
+        if (!l.transformed() && was.isIdentity()) return;
         Units u = app.units;
-        setPivotX(getWidth() * t[7]);
-        setPivotY(getHeight() * t[8]);
-        setTranslationX(u.px(t[0]));
-        setTranslationY(u.px(t[1]));
-        setRotation(t[4]);
-        // Views cannot be skewed. The scale comes after the skew, so then both are done when drawing.
-        setScaleX(l.skewed() ? 1 : scale(t[2]));
-        setScaleY(l.skewed() ? 1 : scale(t[3]));
+        app.turning = true;
+        try {
+            setPivotX(getWidth() * t[7]);
+            setPivotY(getHeight() * t[8]);
+            setTranslationX(u.px(t[0]));
+            setTranslationY(u.px(t[1]));
+            setRotation(t[4]);
+            // Views cannot be skewed. The scale comes after the skew, so then both are done when drawing.
+            setScaleX(l.skewed() ? 1 : scale(t[2]));
+            setScaleY(l.skewed() ? 1 : scale(t[3]));
+        } finally {
+            app.turning = false;
+        }
+        if (!app.isRead() || was.equals(getMatrix())) return;
+        removeCallbacks(rests);
+        postDelayed(rests, 200);
+    }
+
+    /** Tells a screen reader of a new place once the node stays there. Android would tell it of each frame on the way. */
+    private final Runnable rests = () -> {
+        ViewParent p = getParent();
+        if (p != null && isAttachedToWindow()) p.notifySubtreeAccessibilityStateChanged(this, this, AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+    };
+
+    @Override public void notifySubtreeAccessibilityStateChanged(View child, View source, int change) {
+        if (app == null || !app.turning) super.notifySubtreeAccessibilityStateChanged(child, source, change);
+    }
+
+    /** None while it turns, as Android would tell that one and not the parent. */
+    @Override public ViewParent getParentForAccessibility() {
+        return app != null && app.turning ? null : super.getParentForAccessibility();
     }
 
     /** A scale of zero could not be turned back to find what is under a finger. */
@@ -440,7 +522,7 @@ final class NodeView extends ViewGroup {
 
     /** The topmost node at a place given in the coordinates of the node around it, or null. */
     NodeView at(float x, float y) {
-        if (look.hidden || look.inert) return null;
+        if (look.hidden || look.inert || (wants & Wire.NO_POINTER) != 0) return null;
         Matrix back = new Matrix();
         if (!toOuter().invert(back)) return null;
         float[] p = {x, y};
@@ -551,6 +633,9 @@ final class NodeView extends ViewGroup {
     /** A {@link Newer.Softened} where there is one. */
     private Object softened;
 
+    /** The most pixels that a blurred picture may be wide or high. */
+    private static final float LARGEST = 2048;
+
     private void blurred(Canvas canvas, float sigma) {
         RectF r = reach();
         r.inset(-3 * sigma, -3 * sigma);
@@ -560,8 +645,14 @@ final class NodeView extends ViewGroup {
             ((Newer.Softened) softened).draw(canvas, r, sigma, this::plain);
             return;
         }
-        // The softer it gets, the fewer pixels are needed.
-        float k = Math.min(1, 4 / sigma);
+        if (!canvas.isHardwareAccelerated()) {
+            // Only what is seen has to be there, and what fades into it.
+            Rect seen = canvas.getClipBounds();
+            seen.inset((int) Math.floor(-3 * sigma), (int) Math.floor(-3 * sigma));
+            if (!r.intersect(seen.left, seen.top, seen.right, seen.bottom)) return;
+        }
+        // The softer it gets, the fewer pixels are needed, and no more than a graphics chip takes.
+        float k = Math.min(Math.min(1, 4 / sigma), LARGEST / Math.max(r.width(), r.height()));
         Bitmap b = Bitmap.createBitmap(Math.max(1, (int) Math.ceil(r.width() * k)), Math.max(1, (int) Math.ceil(r.height() * k)), Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(b);
         c.scale(k, k);
@@ -600,7 +691,7 @@ final class NodeView extends ViewGroup {
             canvas.clipRect(in);
             canvas.translate(in.left, in.top);
             canvas.scale(d, d);
-            Drawing.replay(content, layered, canvas, in.width() / d, in.height() / d, app.units, this::invalidate);
+            Drawing.replay(content, layered, canvas, in.width() / d, in.height() / d, app.units, redraw);
         }
         canvas.restore();
     }

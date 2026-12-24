@@ -1,6 +1,7 @@
 package blood.host;
 
 import android.content.Context;
+import android.text.Layout;
 import android.view.View;
 import android.view.View.MeasureSpec;
 import android.view.ViewGroup.LayoutParams;
@@ -81,7 +82,7 @@ final class ControlBox {
     }
 
     static int kindOf(byte[] content) {
-        return content[0] & 0xff;
+        return Math.min(new Wire(content).u8(), SPINNER);
     }
 
     void show(byte[] content) {
@@ -91,13 +92,16 @@ final class ControlBox {
         lo = in.f64();
         hi = Math.max(in.f64(), lo);
         String label = in.str();
+        // If the user is ahead of the app, it answers that next.
+        boolean ahead = node.app.waits(kind == SLIDER ? Events.NUMBER : Events.TOGGLE, node);
         silent = true;
         try {
             switch (kind) {
                 case BUTTON: label((Button) view, label); break;
-                case CHECKBOX: label((CheckBox) view, label); ((CheckBox) view).setChecked(value != 0); break;
-                case SWITCH: ((Switch) view).setChecked(value != 0); break;
+                case CHECKBOX: label((CheckBox) view, label); if (!ahead) ((CheckBox) view).setChecked(value != 0); break;
+                case SWITCH: if (!ahead) ((Switch) view).setChecked(value != 0); break;
                 case SLIDER: {
+                    if (ahead) break;
                     SeekBar bar = (SeekBar) view;
                     int at = hi > lo ? (int) Math.round(Math.min(Math.max((value - lo) / (hi - lo), 0), 1) * STEPS) : 0;
                     if (bar.getProgress() != at) bar.setProgress(at);
@@ -135,7 +139,8 @@ final class ControlBox {
             this.units = units;
         }
 
-        double[] measure(byte[] content) {
+        /** @param width the width in points if it is known, else less than zero and {@code room} is what there is */
+        double[] measure(byte[] content, double width, double room) {
             Wire in = new Wire(content);
             int kind = Math.min(in.u8(), SPINNER);
             in.f64();
@@ -149,6 +154,16 @@ final class ControlBox {
             }
             if (kind == BUTTON || kind == CHECKBOX) label((android.widget.TextView) v, label);
             v.measure(MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+            double limit = (width >= 0 ? width : room) * units.density;
+            if ((kind == BUTTON || kind == CHECKBOX) && limit < v.getMeasuredWidth() - 0.5) {
+                // A label that is too long for one line goes on in the next.
+                android.widget.TextView t = (android.widget.TextView) v;
+                CharSequence shown = t.getLayout().getText();
+                int own = v.getMeasuredWidth(), beside = own - (int) Math.ceil(Layout.getDesiredWidth(shown, t.getPaint()));
+                int px = (int) Math.ceil(Math.max(0, limit) - 0.01);
+                if (width < 0) px = Math.min(own, Math.max(px, beside + TextBlock.longest(shown, t.getPaint())));
+                v.measure(MeasureSpec.makeMeasureSpec(px, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+            }
             double w = v.getMeasuredWidth() / units.density, h = v.getMeasuredHeight() / units.density;
             if (kind == SLIDER || kind == PROGRESS) w = Math.max(w, LEAST_WIDTH);
             // Text sits on its line only once it has been laid out.

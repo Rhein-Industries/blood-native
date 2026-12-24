@@ -50,7 +50,7 @@ public class ReplayTest {
         }
 
         @Override public double step(Screen screen, byte[] event, double now) {
-            if (event.length > 0 && (event[0] & 0xff) == Events.RENEW) next(screen);
+            if (event.length > 0 && (event[0] & 0xff) == Events.ENV && steps == 0) next(screen);
             return FOREVER;
         }
 

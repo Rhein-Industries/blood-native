@@ -2,8 +2,11 @@ package blood.host;
 
 /** What a {@link Program} calls while it works off an event. */
 public interface Screen {
-    /** Carries out one buffer of the wire format. */
-    void apply(byte[] ops);
+    /**
+     * Carries out one buffer of the wire format, or as much of it as can be read. Returns whether
+     * that was all.
+     */
+    boolean apply(byte[] ops);
 
     /**
      * The size of content that Android draws, in points: width, height and baseline.

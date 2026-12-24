@@ -7,16 +7,20 @@ namespace android
 /// What `step` returns when nothing is due: wait for the next event.
 pub const FOREVER: f64 = -1.0
 
-/// The kind of an event that only this view sends: an `ENV` event whose code says what else has
-/// changed. `NEW_SIZES`: content measures differently, as after the user chose another text size.
-/// `NEW_VIEWS`: an empty view has taken the place of the one before.
-pub const RENEW: u8 = 200
-pub const NEW_SIZES: u32 = 1
-pub const NEW_VIEWS: u32 = 2
+/// What an event about the whole window says in place of its node when an empty view has taken the
+/// place of the one before.
+pub const NEW_VIEWS: u64 = 1
 
-/// What `native.read_signal` takes for a change of the surroundings, and where an event has its code.
+/// The kinds of events that the functions here look at themselves, and where an event has its parts.
 priv const ENV: u8 = 19
-priv const CODE_AT: u64 = 53
+priv const LINK: u8 = 23
+priv const LOCALE: u8 = 24
+priv const NODE_AT: u64 = 1
+priv const FONTS_AT: u64 = 41
+priv const TEXT_AT: u64 = 61
+
+/// What a handle stands for: the app, and a number for the fonts that its sizes were measured with.
+priv struct Shown<S, Msg> { session: native.Session<S, Msg>, fonts: f64 }
 
 /// Tells Java where the functions of `blood.host.NativeProgram` are. Java calls `JNI_OnLoad` with its
 /// `JavaVM *` when it loads the library, and refuses the library if this returns less than zero.
@@ -24,7 +28,15 @@ pub fn load(vm: u64) -> i32 needs { Host } { Host.load(vm) }
 
 /// Keeps an app with the given state and returns the handle that the other functions take.
 pub fn start<S: Storable, Msg: Storable>(move state: S) -> u64 {
-    std.hot.box_new<native.Session<S, Msg>>(native.Session.new(move state, native.Env {}))
+    std.hot.box_new<Shown<S, Msg>>(Shown { session: native.Session.new(move state, native.Env {}), fonts: 0.0 })
+}
+
+/// Lets `read` look at the app behind a handle, for tests and for exports of its own.
+pub fn peek<S: Storable, Msg: Storable, T>(app: u64, read: (native.Session<S, Msg>) -> T) -> T {
+    let a = std.hot.box_take<Shown<S, Msg>>(app)
+    let out = read(a.session)
+    std.hot.box_put(app, move a)
+    out
 }
 
 /// Lets the app work off one event at the time `now`, in milliseconds; no bytes mean that only time
@@ -34,23 +46,30 @@ pub fn start<S: Storable, Msg: Storable>(move state: S) -> u64 {
 pub fn step<S: Storable, Msg: Storable>(
     app: u64, event: [u8], now: f64, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
 ) -> f64 needs { Host } {
-    let a = std.hot.box_take<native.Session<S, Msg>>(app)
-    let wait = provide { Sizes } { work(mut a, event, now, draw, on) }
+    let a = std.hot.box_take<Shown<S, Msg>>(app)
+    let kind = if event.len() >= TEXT_AT { event[0] } else { 0 }
+    if (kind == ENV || kind == LOCALE) && std.bytes.load_u64_le(event, NODE_AT) == NEW_VIEWS {
+        forget_views(mut a.session.scene)
+        // A frame that the view before was asked for does not come.
+        a.session.framed = false
+    }
+    if kind == ENV {
+        let fonts = f64.from_bits(std.bytes.load_u64_le(event, FONTS_AT))
+        if fonts != a.fonts { forget_sizes(mut a.session.scene) }
+        a.fonts = fonts
+    }
+    let wait = provide { Sizes } { work(mut a.session, event, kind == LINK, now, draw, on) }
     std.hot.box_put(app, move a)
     wait
 }
 
 priv fn work<S, Msg: Storable>(
-    mut a: native.Session<S, Msg>, event: [u8], now: f64,
+    mut a: native.Session<S, Msg>, event: [u8], link: bool, now: f64,
     draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
 ) -> f64 needs { Host, native.Gauge } {
-    let renew = event.len() > CODE_AT + 4 && event[0] == RENEW
-    if renew {
-        start_over(mut a.scene, std.bytes.load_u32_le(event, CODE_AT))
-        // A frame that the view before was asked for does not come.
-        a.framed = false
-    }
-    let signal = if renew { native.read_signal(as_env(event)) } else { native.read_signal(event) }
+    let signal = native.read_signal(event)
+    // Where the core does not know of links, an address opens without the app hearing of it.
+    if link && signal is .Idle { open(a.scene.nodes, event) }
     let u = a.handle(signal, now, draw, on)
     show(a.scene.nodes, u)
     if u.quit { Host.quit(); return FOREVER }
@@ -61,25 +80,28 @@ priv fn work<S, Msg: Storable>(
     a.patience(now)
 }
 
-/// The same event as the kind that the core knows.
-priv fn as_env(event: [u8]) -> Vec<u8> {
-    let out = event.to_vec()
-    out[0] = ENV
-    move out
+/// Has Android open the address that an event carries.
+priv fn open(nodes: Vec<native.Node>, event: [u8]) needs { Host } {
+    let u = native.Update { ops: [], commands: [] }
+    u.commands.push(.OpenUrl(std.text.from_utf8_lossy(event[TEXT_AT..event.len()])))
+    show(nodes, u)
 }
 
-priv fn start_over(mut s: native.Scene, why: u32) {
-    if why & NEW_VIEWS != 0 {
-        // Nobody touches the new view yet. It gives the focus back itself.
-        for n in std.mem.take(mut s.nodes) {
-            s.mem.note(native.Event { id: n.id, input: .Hover(false) })
-            s.mem.note(native.Event { id: n.id, input: .Active(false) })
-            s.mem.note(native.Event { id: n.id, input: .Focus { on: false, visible: false } })
-            s.mem.note(native.Event { id: n.id, input: .DragOver(false) })
-        }
+/// The next update declares every node anew. Nobody touches the new view yet, which gives the focus
+/// back itself.
+priv fn forget_views(mut s: native.Scene) {
+    for n in std.mem.take(mut s.nodes) {
+        s.mem.note(native.Event { id: n.id, input: .Hover(false) })
+        s.mem.note(native.Event { id: n.id, input: .Active(false) })
+        s.mem.note(native.Event { id: n.id, input: .Focus { on: false, visible: false } })
+        s.mem.note(native.Event { id: n.id, input: .DragOver(false) })
     }
-    if why & NEW_SIZES == 0 { return }
-    // A scene remembers sizes by content alone, so a new one takes over what else it knows.
+}
+
+/// Has all content measured again. A scene remembers sizes by content alone, so a new one takes over
+/// what else it knows. It takes an open dialog for one that has just opened, as the core keeps to
+/// itself which have the focus: the focus goes to the first part of it.
+priv fn forget_sizes(mut s: native.Scene) {
     let next = native.Scene.new(s.mem.env)
     next.nodes = std.mem.take(mut s.nodes)
     next.mem = std.mem.replace(mut s.mem, native.Memory.new())
@@ -89,11 +111,9 @@ priv fn start_over(mut s: native.Scene, why: u32) {
 /// Hands what `pack` makes of the state to Android, which gives it to `bn_app_start` when it brings
 /// the app back after ending its process. Keep it small: Android allows an app about a megabyte.
 pub fn save<S: Storable, Msg: Storable>(app: u64, pack: (S) -> str) needs { Host } {
-    let a = std.hot.box_take<native.Session<S, Msg>>(app)
-    let text = pack(a.state)
-    std.hot.box_put(app, move a)
+    let text = peek<S, Msg, str>(app) { a => pack(a.state) }
     Host.keep(text)
 }
 
 /// Ends the app and drops its state.
-pub fn stop<S: Storable, Msg: Storable>(app: u64) { let _ = std.hot.try_box_drop<native.Session<S, Msg>>(app) }
+pub fn stop<S: Storable, Msg: Storable>(app: u64) { let _ = std.hot.try_box_drop<Shown<S, Msg>>(app) }

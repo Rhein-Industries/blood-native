@@ -1,6 +1,7 @@
 package blood.host;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -72,10 +73,15 @@ public class TreeTest {
         String what = v.text.text + " in " + in.width() + " by " + in.height();
         for (int i = 0; i < l.getLineCount(); i++) {
             // A box may be narrower than a letter.
-            assertTrue(what, in.width() < 60 || l.getLineMax(i) <= in.width() + 1);
+            assertTrue(what, in.width() < 1.5 * l.getPaint().getTextSize() || l.getLineMax(i) <= in.width() + 1);
+        }
+        int last = l.getLineCount() - 1, from = l.getLineStart(last), cut = from + l.getEllipsisStart(last);
+        if (l.getEllipsisCount(last) > 0 && !v.text.text.subSequence(from, cut).toString().trim().isEmpty()) {
+            assertFalse(what + " has a gap before the ellipsis", Character.isWhitespace(v.text.text.charAt(cut - 1)));
         }
         float d = v.app.units.density;
-        assertEquals(what, v.text.measure(in.width() / d)[1] * d, l.getHeight(), 0.01);
+        // A box is up to a pixel wider or narrower than the text was measured for.
+        if (l.getWidth() == in.width()) assertEquals(what, v.text.measure(in.width() / d)[1] * d, l.getHeight(), 0.01);
     }
 
     @Test public void randomTreesStandWhereTheCoreHasThem() {

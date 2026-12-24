@@ -1,3 +1,5 @@
+// Ported from nsh crates/nsh-platform-android/java/com/longbridge/nsh/ScrollKeys.java (Apache-2.0,
+// Copyright 2026 Longbridge), changed.
 package blood.host;
 
 import android.graphics.Canvas;
@@ -84,6 +86,40 @@ final class Scrolling {
         int tx = Math.min(Math.max(Math.round(x), 0), maxX()), ty = Math.min(Math.max(Math.round(y), 0), maxY());
         glide.startScroll(node.getScrollX(), node.getScrollY(), tx - node.getScrollX(), ty - node.getScrollY(), GLIDE_MS);
         node.postInvalidateOnAnimation();
+    }
+
+    /** Points that an arrow key scrolls, and the part of a page that the page keys do. */
+    private static final int LINE = 40;
+    private static final float PAGE = 0.875f;
+
+    /** Scrolls with a key. Returns whether that moves anything. */
+    boolean key(String key, boolean shift, boolean smooth) {
+        float line = LINE * node.app.units.density, page = Math.max(node.getHeight() * PAGE, line);
+        boolean on = !glide.isFinished();
+        // Keys that follow each other fast add up.
+        int x0 = on ? glide.getFinalX() : node.getScrollX(), y0 = on ? glide.getFinalY() : node.getScrollY();
+        float x = x0, y = y0;
+        switch (key) {
+            case "ArrowUp": y -= line; break;
+            case "ArrowDown": y += line; break;
+            case "ArrowLeft": x -= line; break;
+            case "ArrowRight": x += line; break;
+            case "PageUp": y -= page; break;
+            case "PageDown": y += page; break;
+            case " ": y += shift ? -page : page; break;
+            case "Home": y = 0; break;
+            case "End": y = maxY(); break;
+            default: return false;
+        }
+        if (Math.min(Math.max(Math.round(x), 0), maxX()) == x0 && Math.min(Math.max(Math.round(y), 0), maxY()) == y0) return false;
+        if (smooth) {
+            glideTo(x, y);
+        } else {
+            stop();
+            to(x, y);
+        }
+        awaken();
+        return true;
     }
 
     /** Follows a finger. Beyond the end the edge gives way, as everywhere on Android. */

@@ -22,6 +22,11 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
@@ -60,6 +65,8 @@ final class Pictures {
     private static final LruCache<String, Size> sizes = new LruCache<>(512);
     /** Addresses of drawings that led nowhere. */
     private static final LruCache<String, String> missing = new LruCache<>(128);
+    /** Drawings that wait for an image, each once. */
+    private static final Map<String, Set<Runnable>> waiting = new HashMap<>();
     static final ExecutorService worker = Executors.newFixedThreadPool(2, r -> {
         Thread t = new Thread(r, "blood images");
         t.setDaemon(true);
@@ -104,10 +111,11 @@ final class Pictures {
                 // As wanted.
             }
             s = found[0];
+            sizes.put(uri, s);
         } catch (IOException | RuntimeException e) {
+            // Not kept, as a file may still come.
             Log.w("blood", "no image at " + shorter(uri) + ": " + e);
         }
-        sizes.put(uri, s);
         return s;
     }
 
@@ -147,10 +155,16 @@ final class Pictures {
     static Bitmap known(Context context, String uri, Runnable ready) {
         Bitmap b = bitmaps.get(uri);
         if (b != null || missing.get(uri) != null) return b;
+        Set<Runnable> others = waiting.get(uri);
+        if (others != null) {
+            others.add(ready);
+            return null;
+        }
+        waiting.put(uri, new HashSet<>(Collections.singleton(ready)));
         load(context, uri, d -> {
             if (d == null) missing.put(uri, uri);
             else if (!(d instanceof BitmapDrawable)) bitmaps.put(uri, still(d));
-            ready.run();
+            for (Runnable r : waiting.remove(uri)) r.run();
         });
         return null;
     }
@@ -220,8 +234,9 @@ final class Pictures {
         canvas.restore();
     }
 
-    /** Lets an animated image move. */
-    static void start(Drawable d) {
-        if (d instanceof AnimatedImageDrawable) ((AnimatedImageDrawable) d).start();
+    /** Lets an animated image move, or stand still while nobody sees it. */
+    static void move(Drawable d, boolean on) {
+        if (!(d instanceof AnimatedImageDrawable)) return;
+        if (on) ((AnimatedImageDrawable) d).start(); else ((AnimatedImageDrawable) d).stop();
     }
 }

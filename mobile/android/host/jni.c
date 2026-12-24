@@ -46,7 +46,8 @@ WEAK const char *blood_last_trap_msg(void);
 static struct { jmethodID apply, measure, want_frame, quit; } methods;
 
 // Whom to call back while Java waits. `kept` is what `bn_keep` handed over.
-static _Thread_local struct { JNIEnv *env; jobject screen; jbyteArray kept; } now;
+typedef struct { JNIEnv *env; jobject screen; jbyteArray kept; } Now;
+static _Thread_local Now now;
 
 // A failed call into Java leaves an exception that forbids most further calls, and that Java throws
 // once we have returned.
@@ -63,9 +64,9 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     JNIEnv *env = now.env;
     jbyteArray buffer = to_java(env, bytes, len);
     if (!buffer) return 0;
-    (*env)->CallVoidMethod(env, now.screen, methods.apply, buffer);
+    jboolean all = (*env)->CallBooleanMethod(env, now.screen, methods.apply, buffer);
     (*env)->DeleteLocalRef(env, buffer);
-    return reachable();
+    return reachable() && all;
 }
 
 void bn_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, double h, double room_w, double *out, size_t cap) {
@@ -114,11 +115,11 @@ static jdouble step(JNIEnv *env, jclass type, jlong app, jobject screen, jbyteAr
     jsize len = (*env)->GetArrayLength(env, event);
     jbyte *bytes = (*env)->GetByteArrayElements(env, event, NULL);
     if (!bytes) return 0;
-    now.env = env;
-    now.screen = screen;
+    // What the screen does may lead to a step of another app.
+    Now before = now;
+    now = (Now){.env = env, .screen = screen};
     double wait = bn_app_step((uint64_t)app, (const uint8_t *)bytes, (size_t)len, at);
-    now.env = NULL;
-    now.screen = NULL;
+    now = before;
     int bad = trapped(env);
     (*env)->ReleaseByteArrayElements(env, event, bytes, JNI_ABORT);
     return bad ? 0 : wait;
@@ -127,12 +128,11 @@ static jdouble step(JNIEnv *env, jclass type, jlong app, jobject screen, jbyteAr
 static jbyteArray save(JNIEnv *env, jclass type, jlong app) {
     (void)type;
     if (!bn_app_save) return NULL;
-    now.env = env;
-    now.kept = NULL;
+    Now before = now;
+    now = (Now){.env = env};
     bn_app_save((uint64_t)app);
     jbyteArray out = now.kept;
-    now.env = NULL;
-    now.kept = NULL;
+    now = before;
     return trapped(env) ? NULL : out;
 }
 
@@ -149,7 +149,7 @@ jint bn_jni_load(JavaVM *vm) {
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
     jclass screen = (*env)->FindClass(env, "blood/host/Screen");
     if (!screen) return JNI_ERR;
-    methods.apply = (*env)->GetMethodID(env, screen, "apply", "([B)V");
+    methods.apply = (*env)->GetMethodID(env, screen, "apply", "([B)Z");
     methods.measure = (*env)->GetMethodID(env, screen, "measure", "(I[BDDD)[D");
     methods.want_frame = (*env)->GetMethodID(env, screen, "wantFrame", "()V");
     methods.quit = (*env)->GetMethodID(env, screen, "quit", "()V");

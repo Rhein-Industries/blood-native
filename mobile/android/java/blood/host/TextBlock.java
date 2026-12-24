@@ -17,11 +17,11 @@ import android.text.style.AlignmentSpan;
 import android.text.style.ClickableSpan;
 import android.text.style.LineHeightSpan;
 import android.text.style.MetricAffectingSpan;
-import android.util.LruCache;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.TextView;
 import java.nio.ByteBuffer;
+import java.text.BreakIterator;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -34,15 +34,13 @@ final class TextBlock {
     private static final double ANY = 1e8;
     private static final int START = 0, CENTER = 1, END = 2, JUSTIFY = 3;
 
-    private static final LruCache<ByteBuffer, TextBlock> recent = new LruCache<>(256);
-
     /** The text of a node with the given content. */
     static TextBlock of(byte[] content, Units units, boolean rtl) {
         ByteBuffer key = ByteBuffer.wrap(content);
-        TextBlock t = recent.get(key);
-        if (t == null || t.units != units || t.rtl != rtl) {
+        TextBlock t = units.texts.get(key);
+        if (t == null || t.rtl != rtl) {
             t = new TextBlock(new Wire(content), units, rtl);
-            recent.put(key, t);
+            units.texts.put(key, t);
         }
         return t;
     }
@@ -65,7 +63,7 @@ final class TextBlock {
     private final TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     /** Widths the text was laid out or measured for, latest last. */
     private final List<Sized> sizes = new ArrayList<>();
-    private int natural = -1;
+    private int natural = -1, longest = -1;
 
     private TextBlock(Wire in, Units units, boolean rtl) {
         this.units = units;
@@ -137,10 +135,16 @@ final class TextBlock {
 
     // ---- sizes ----
 
-    /** Width, height and baseline in points for a width of {@code room} points. */
+    /** Width, height and baseline in points for a box that is {@code room} points wide. */
     double[] measure(double room) {
+        return measure(room, true);
+    }
+
+    /** @param given whether the box has that width, or takes what it needs of it and is never too narrow for a word */
+    double[] measure(double room, boolean given) {
         int limit = room < ANY ? Math.max(0, (int) Math.ceil(room * units.density - 0.01)) : Integer.MAX_VALUE;
         int own = natural();
+        if (!given && wrap && limit < own) limit = Math.min(own, Math.max(limit, longest()));
         Layout l;
         int width;
         if (limit >= own) {
@@ -149,11 +153,39 @@ final class TextBlock {
             l = at(own);
         } else {
             l = at(limit);
-            width = wrap ? widest(l) : limit;
-            if (width < limit) remember(width);
+            width = limit;
+            if (wrap) {
+                Sized s = tight(l, limit);
+                width = s.width;
+                if (s.layout != null) l = s.layout;
+            }
         }
         double d = units.density;
         return new double[] {width / d, height(l) / d, l.getLineBaseline(0) / d};
+    }
+
+    /** The layout to draw what one for {@code limit} pixels shows in a box that is no wider than that. */
+    private Sized tight(Layout l, int limit) {
+        int width = widest(l), cut = cut(l);
+        if (width >= limit) return remember(limit);
+        if (cut < 0) return remember(width);
+        // In exactly its own width a cut line can lose another character. It can also be less high,
+        // as no letter of another font tried to be on it.
+        int most = Math.min(limit, width + 16);
+        for (; width < most; width++) {
+            Layout own = make(width);
+            if (cut(own) != cut) continue;
+            Sized s = remember(width);
+            s.layout = own;
+            return s;
+        }
+        return remember(limit);
+    }
+
+    /** Where the ellipsis starts, or -1. */
+    private static int cut(Layout l) {
+        int line = l.getLineCount() - 1;
+        return l.getEllipsisCount(line) == 0 ? -1 : l.getLineStart(line) + l.getEllipsisStart(line);
     }
 
     private int height(Layout l) {
@@ -170,6 +202,24 @@ final class TextBlock {
     private int natural() {
         if (natural < 0) natural = (int) Math.ceil(Layout.getDesiredWidth(text, paint));
         return natural;
+    }
+
+    /** The width of the longest word. */
+    private int longest() {
+        if (longest < 0) longest = longest(text, paint);
+        return longest;
+    }
+
+    static int longest(CharSequence text, TextPaint paint) {
+        BreakIterator words = BreakIterator.getLineInstance();
+        words.setText(text.toString());
+        float most = 0;
+        for (int from = words.first(), to; (to = words.next()) != BreakIterator.DONE; from = to) {
+            int end = to;
+            while (end > from && Character.isWhitespace(text.charAt(end - 1))) end--;
+            if (end > from) most = Math.max(most, Layout.getDesiredWidth(text, from, end, paint));
+        }
+        return (int) Math.ceil(most);
     }
 
     /**
@@ -200,7 +250,30 @@ final class TextBlock {
         return s;
     }
 
+    /** The lines for a width. An ellipsis comes right after a word, and not after the space behind it. */
     private Layout make(int width) {
+        Layout l = make(width, width);
+        int line = l.getLineCount() - 1, start = l.getLineStart(line);
+        // Arabic letters take another form beside the ellipsis, which Android does not reckon with.
+        for (int tries = 0, room = width; tries < 4 && cut(l) > start && l.getLineMax(line) > width + 1; tries++) {
+            room -= (int) Math.ceil(l.getLineMax(line) - width);
+            l = make(width, Math.max(room, 0));
+        }
+        int cut = cut(l), word = cut;
+        while (word > start && (Character.isWhitespace(text.charAt(word - 1)) || Character.isSpaceChar(text.charAt(word - 1)))) word--;
+        if (word == cut || word == start) return l;
+        // Android cuts by a width, so look for the one that ends there. It is close to that of the word.
+        int room = (int) Math.ceil(Layout.getDesiredWidth(text, start, word, paint) + paint.measureText("\u2026"));
+        for (int tries = 0; tries < 10; tries++) {
+            Layout again = make(width, Math.max(room, 0));
+            int at = cut(again);
+            if (at == word && again.getLineCount() == line + 1) return again;
+            room += at >= 0 && at < word ? 1 : -1;
+        }
+        return l;
+    }
+
+    private Layout make(int width, int room) {
         // Without wrapping, only a single line ends in an ellipsis; others run out of the box.
         boolean cut = wrap ? lines > 0 : lines == 1;
         int across = !wrap && !cut ? Math.max(width, natural()) : width;
@@ -216,7 +289,7 @@ final class TextBlock {
                 .setUseLineSpacingFromFallbacks(true);
         if (Newer.has(35)) Newer.breakByAdvance(b);
         if (align == JUSTIFY) b.setJustificationMode(Layout.JUSTIFICATION_MODE_INTER_WORD);
-        if (cut) b.setMaxLines(Math.max(1, lines)).setEllipsize(TextUtils.TruncateAt.END).setEllipsizedWidth(width);
+        if (cut) b.setMaxLines(Math.max(1, lines)).setEllipsize(TextUtils.TruncateAt.END).setEllipsizedWidth(room);
         return b.build();
     }
 
@@ -268,7 +341,7 @@ final class TextBlock {
 
     // ---- spans ----
 
-    /** An address that opens when the text is pressed, also by a screen reader. */
+    /** An address that the app hears of when the text is pressed, also by a screen reader. */
     static final class Link extends ClickableSpan {
         final String url;
 
@@ -277,7 +350,10 @@ final class TextBlock {
         }
 
         @Override public void onClick(View view) {
-            Actions.openUrl(view.getContext(), url);
+            NodeView n = NodeView.of(view);
+            if (n == null || n.off()) return;
+            n.send(Events.LINK, 0, 0, 0, 0, 0, url);
+            n.app.flush();
         }
 
         /** The run has its own look. */

@@ -79,7 +79,7 @@ final class LookPainter {
 
     /** Everything below the content of a box {@code w} by {@code h} pixels large. */
     void under(Canvas canvas, Look l, float w, float h) {
-        if (l.shadows.isEmpty() && l.bg == 0 && l.gradients.isEmpty() && l.borderStyle == Look.NONE) return;
+        if (l.shadows.isEmpty() && l.bg == 0 && l.gradients.isEmpty() && !l.bordered()) return;
         float[] r = corners(l, w, h);
         boolean square = r[0] == 0 && r[1] == 0 && r[2] == 0 && r[3] == 0;
         Path shape = new Path();

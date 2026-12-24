@@ -145,6 +145,11 @@ final class Look implements Cloneable {
         return t[0] != 0 || t[1] != 0 || t[2] != 1 || t[3] != 1 || t[4] != 0 || skewed();
     }
 
+    /** Whether there is a border to draw. */
+    boolean bordered() {
+        return borderStyle != NONE && (border[0] > 0 || border[1] > 0 || border[2] > 0 || border[3] > 0);
+    }
+
     boolean skewed() {
         return transform[5] != 0 || transform[6] != 0;
     }

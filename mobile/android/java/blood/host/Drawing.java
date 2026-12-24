@@ -98,15 +98,17 @@ final class Drawing {
 
     /**
      * Whether the drawing takes something away again or mixes colors, which must not reach what is
-     * below it. Such a drawing needs a layer of its own.
+     * below it. Such a drawing needs a layer of its own. Throws if the drawing cannot be read, so
+     * that {@link #replay} need not.
      */
     static boolean layered(byte[] content) {
         Wire in = new Wire(content);
+        boolean takes = false;
         for (int n = in.u32(); n > 0; n--) {
             int op = in.u8();
             switch (op) {
-                case 13: return true;
-                case 22: if (in.u8() != 0) return true; break;
+                case 13: in.floats(4); takes = true; break;
+                case 22: takes |= in.u8() != 0; break;
                 case 14: case 15: {
                     int kind = in.u8();
                     in.floats(kind == 1 ? 4 : kind == 2 ? 6 : kind == 3 ? 3 : 1);
@@ -117,16 +119,21 @@ final class Drawing {
                 case 24: TextStyle.read(in); break;
                 case 26: in.floats(3); in.u8(); in.str(); break;
                 case 27: in.floats(8); in.str(); break;
-                default: for (int i = op < LENGTHS.length ? LENGTHS[op] : 0; i > 0; i--) in.u8();
+                default: {
+                    int more = op < LENGTHS.length ? LENGTHS[op] : -1;
+                    if (more < 0) throw new IllegalArgumentException("a drawing with the unknown operation " + op);
+                    in.skip(more);
+                }
             }
         }
-        return false;
+        return takes;
     }
 
-    /** Bytes that follow the operations of a fixed size. */
+    /** Bytes that follow the operations of a fixed size, or -1. */
     private static final int[] LENGTHS = new int[50];
     static {
-        int[][] all = {{3, 8}, {4, 8}, {5, 4}, {6, 24}, {8, 1}, {10, 1}, {11, 16}, {12, 16}, {16, 4}, {17, 1}, {18, 1}, {19, 4}, {21, 4}, {23, 16}, {25, 2},
+        java.util.Arrays.fill(LENGTHS, -1);
+        int[][] all = {{1, 0}, {2, 0}, {7, 0}, {9, 0}, {49, 0}, {3, 8}, {4, 8}, {5, 4}, {6, 24}, {8, 1}, {10, 1}, {11, 16}, {12, 16}, {16, 4}, {17, 1}, {18, 1}, {19, 4}, {21, 4}, {23, 16}, {25, 2},
                 {40, 8}, {41, 8}, {42, 16}, {43, 24}, {44, 21}, {45, 20}, {46, 29}, {47, 16}, {48, 32}};
         for (int[] l : all) LENGTHS[l[0]] = l[1];
     }
@@ -430,7 +437,7 @@ final class Drawing {
         boolean stroke = in.flag();
         String s = now.font.spell(in.str().replace('\n', ' '));
         TextPaint p = new TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG | Paint.LINEAR_TEXT_FLAG);
-        p.setTypeface(Fonts.find(units.context, now.font.family, now.font.weight, now.font.italic));
+        p.setTypeface(units.font(now.font.family, now.font.weight, now.font.italic));
         p.setTextSize(now.font.size);
         p.setLetterSpacing(now.font.spacing / now.font.size);
         p.setUnderlineText(now.font.underline);

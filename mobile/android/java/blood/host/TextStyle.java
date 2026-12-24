@@ -52,7 +52,7 @@ final class TextStyle {
 
     /** Sets the font, which decides how much room the text needs. */
     void applyFont(TextPaint p, Units units) {
-        p.setTypeface(Fonts.find(units.context, family, weight, italic));
+        p.setTypeface(units.font(family, weight, italic));
         p.setTextSize(units.textPx(size));
         p.setLetterSpacing(spacing / size);
         p.setFlags(p.getFlags() | Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);

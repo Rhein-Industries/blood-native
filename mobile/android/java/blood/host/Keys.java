@@ -1,8 +1,10 @@
 // Ported from nsh crates/nsh-platform-android/src/keymap.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 package blood.host;
 
+import android.view.InputDevice;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
+import android.view.View;
 
 /** Names of hardware keys, the same as on the other platforms: those of the web. */
 final class Keys {
@@ -52,6 +54,33 @@ final class Keys {
             if (c != 0 && !Character.isISOControl(c)) return new String(Character.toChars(c));
         }
         return null;
+    }
+
+    static boolean isModifier(int code) {
+        switch (code) {
+            case KeyEvent.KEYCODE_SHIFT_LEFT: case KeyEvent.KEYCODE_SHIFT_RIGHT: case KeyEvent.KEYCODE_CTRL_LEFT: case KeyEvent.KEYCODE_CTRL_RIGHT:
+            case KeyEvent.KEYCODE_ALT_LEFT: case KeyEvent.KEYCODE_ALT_RIGHT: case KeyEvent.KEYCODE_META_LEFT: case KeyEvent.KEYCODE_META_RIGHT:
+            case KeyEvent.KEYCODE_CAPS_LOCK: case KeyEvent.KEYCODE_NUM_LOCK: case KeyEvent.KEYCODE_SCROLL_LOCK: case KeyEvent.KEYCODE_FUNCTION: return true;
+            default: return false;
+        }
+    }
+
+    /** The way that an arrow points, as Android names it, or 0 for another key. */
+    static int way(String name) {
+        switch (name) {
+            case "ArrowUp": return View.FOCUS_UP;
+            case "ArrowDown": return View.FOCUS_DOWN;
+            case "ArrowLeft": return View.FOCUS_LEFT;
+            case "ArrowRight": return View.FOCUS_RIGHT;
+            default: return 0;
+        }
+    }
+
+    /** Whether the key is one of a remote control or a game pad and not of a keyboard. */
+    static boolean isRemote(KeyEvent e) {
+        InputDevice from = e.getDevice();
+        if (from != null) return from.getKeyboardType() != InputDevice.KEYBOARD_TYPE_ALPHABETIC;
+        return e.isFromSource(InputDevice.SOURCE_DPAD) && !e.isFromSource(InputDevice.SOURCE_KEYBOARD);
     }
 
     static int mods(int meta) {

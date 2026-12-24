@@ -1,6 +1,7 @@
 package blood.host;
 
 import android.annotation.TargetApi;
+import android.content.res.Configuration;
 import android.graphics.BlendMode;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -65,12 +66,13 @@ final class Newer {
         if (c != null) c.setSystemBarsAppearance(light ? both : 0, both);
     }
 
-    /** What bars, cutouts and the keyboard cover of the window. */
-    static Rect covered(WindowInsets insets) {
-        Insets now = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime() | WindowInsets.Type.displayCutout());
+    /** Writes to {@code bars} what bars and cutouts cover of the window, and returns the height of the keyboard. */
+    static int bars(WindowInsets insets, Rect bars) {
+        Insets now = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
         // Some devices report no cutout while the status bar is hidden.
         Insets all = Insets.max(now, insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout()));
-        return new Rect(all.left, all.top, all.right, all.bottom);
+        bars.set(all.left, all.top, all.right, all.bottom);
+        return insets.getInsets(WindowInsets.Type.ime()).bottom;
     }
 
     static void describeState(View v, CharSequence state) {
@@ -78,6 +80,11 @@ final class Newer {
     }
 
     // ---- Android 12, API 31 ----
+
+    /** What "bold text" among the settings adds to the weight of every font. */
+    static int bolder(Configuration c) {
+        return c.fontWeightAdjustment == Configuration.FONT_WEIGHT_ADJUSTMENT_UNDEFINED ? 0 : c.fontWeightAdjustment;
+    }
 
     /** Colors from one circle to another. */
     static Shader between(float x0, float y0, float r0, float x1, float y1, float r1, int[] colors, float[] at) {

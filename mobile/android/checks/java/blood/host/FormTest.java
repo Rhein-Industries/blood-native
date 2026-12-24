@@ -303,6 +303,47 @@ public class FormTest {
         Stage.show(s.picture(), "night");
     }
 
+    @Config(sdk = 36)
+    @Test public void whoWantsBoldTextGetsIt() {
+        double plain = s.view.measure(Wire.TEXT, Script.text("Card 0", 14, false).part(), -1, -1, 1e9)[0];
+        Configuration c = new Configuration(s.activity().getResources().getConfiguration());
+        c.fontWeightAdjustment = 300;
+        s.controller.get().getResources().updateConfiguration(c, null);
+        s.view.dispatchConfigurationChanged(c);
+        Stage.idle();
+        s.layout();
+        double bold = s.view.measure(Wire.TEXT, Script.text("Card 0", 14, false).part(), -1, -1, 1e9)[0];
+        assertTrue(plain + " to " + bold, bold > plain);
+        assertEquals(700, s.find("Card 0").text.fit(300).getPaint().getTypeface().getWeight());
+        // As bold as the text it was measured with, and not twice.
+        assertEquals(700, s.find("Name").field.getPaint().getTypeface().getWeight());
+        TreeTest.compare(s);
+    }
+
+    // ---- narrow boxes ----
+
+    @Test public void onlyABoxThatIsNarrowerBreaksAWord() {
+        byte[] text = Script.text("a longer line of text", 14, false).part();
+        double word = s.view.measure(Wire.TEXT, Script.text("longer", 14, false).part(), -1, -1, 1e9)[0];
+        double[] least = s.view.measure(Wire.TEXT, text, -1, -1, 0), some = s.view.measure(Wire.TEXT, text, -1, -1, 20), given = s.view.measure(Wire.TEXT, text, 20, -1, 20);
+        assertEquals(word, least[0], 0.7);
+        assertEquals(least[0], some[0], 0);
+        assertEquals(20, given[0], 0);
+        assertTrue(given[1] > some[1]);
+    }
+
+    @Test public void aLabelThatIsTooLongGoesOnInTheNextLine() {
+        for (int kind : new int[] {ControlBox.BUTTON, ControlBox.CHECKBOX}) {
+            byte[] tick = Script.control(kind, 0, 0, 1, "I have read the terms and take them as they are").part();
+            double[] own = s.view.measure(Wire.CONTROL, tick, -1, -1, 1e9), narrow = s.view.measure(Wire.CONTROL, tick, 150, -1, 150);
+            double[] least = s.view.measure(Wire.CONTROL, tick, -1, -1, 0), room = s.view.measure(Wire.CONTROL, tick, -1, -1, 200);
+            assertEquals(150, narrow[0], 0);
+            assertTrue(own[1] + " to " + narrow[1], narrow[1] > own[1] + 10);
+            assertTrue(least[0] < 150 && least[0] > 40 && least[1] > narrow[1]);
+            assertTrue(room[0] <= 200 && room[0] > 150 && room[1] >= own[1] && room[1] <= narrow[1]);
+        }
+    }
+
     // ---- screen readers ----
 
     @Test public void aScreenReaderReadsAndPresses() {

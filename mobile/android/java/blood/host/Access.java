@@ -7,6 +7,7 @@ import android.view.View;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
+import java.util.Locale;
 
 /** What a screen reader such as TalkBack hears of a node, and what it may do with it. */
 final class Access extends View.AccessibilityDelegate {
@@ -53,7 +54,10 @@ final class Access extends View.AccessibilityDelegate {
     }
 
     void read(Wire in) {
-        String old = value + checked;
+        String said = state();
+        int wasRole = role, wasChecked = checked, wasSelected = selected, wasExpanded = expanded;
+        boolean wasDisabled = disabled;
+        String wasHint = hint;
         role = in.u8();
         checked = in.u8();
         selected = in.u8();
@@ -64,8 +68,24 @@ final class Access extends View.AccessibilityDelegate {
         label = in.str();
         hint = in.str();
         value = in.str();
+        // Read to get past it, for a node that is gone.
+        if (node == null) return;
         apply();
-        if (!old.equals(value + checked)) tellState();
+        if (hidden || !node.app.isRead() || !target().isShown()) return;
+        String says = state();
+        // Newer versions tell of the words themselves.
+        if (says != null && !says.equals(said)) {
+            if (!Newer.has(30)) tell(STATE_DESCRIPTION);
+        } else if (node.control == null && node.app.readerPressed(node) && isRead()
+                && (checked != wasChecked && checked != 0 && wasChecked != 0 || selected == YES && wasSelected != YES)) {
+            // A screen reader reads the state again after a click of its own.
+            target().sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
+        } else if (said != null && says == null) {
+            if (!Newer.has(30)) tell(STATE_DESCRIPTION);
+        } else if (role != wasRole || checked != wasChecked || selected != wasSelected || expanded != wasExpanded
+                || disabled != wasDisabled || !hint.equals(wasHint)) {
+            tell(AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED);
+        }
     }
 
     /** The view that stands for the node: Android's own widget if it has one. */
@@ -98,23 +118,36 @@ final class Access extends View.AccessibilityDelegate {
                 || (node.wants & (Wire.WANTS_PRESS | Wire.WANTS_CONTEXT | Wire.FOCUSABLE)) != 0;
     }
 
-    private CharSequence state() {
-        if (!value.isEmpty()) return value;
-        return checked == MIXED ? "partially checked" : null;
+    private String state() {
+        return States.describe(checked, expanded, value, role == SWITCH, Locale.getDefault());
     }
 
-    private void tellState() {
-        View v = target();
-        if (Newer.has(30) && state() != null) return; // Android has sent it.
-        android.view.accessibility.AccessibilityManager m = v.getContext().getSystemService(android.view.accessibility.AccessibilityManager.class);
-        if (m == null || !m.isEnabled() || !v.isShown()) return;
+    /** What API 30 calls {@code CONTENT_CHANGE_TYPE_STATE_DESCRIPTION}, and screen readers know before. */
+    private static final int STATE_DESCRIPTION = 0x40;
+
+    private void tell(int change) {
         AccessibilityEvent e = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
-        e.setContentChangeTypes(AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED);
-        v.sendAccessibilityEventUnchecked(e);
+        e.setContentChangeTypes(change);
+        target().sendAccessibilityEventUnchecked(e);
     }
 
-    private boolean presses() {
-        return node.control == null && node.field == null && (node.wants & Wire.WANTS_PRESS) != 0;
+    /** Whether a screen reader is at the node or at one around it. */
+    private boolean isRead() {
+        for (NodeView n = node; n != null; n = n.around()) if (n.access.target().isAccessibilityFocused()) return true;
+        return false;
+    }
+
+    /** Whether it is a slider that the app draws and moves with keys. */
+    private boolean slides() {
+        return role == SLIDER && node.control == null && (node.wants & Wire.FOCUSABLE) != 0 && !node.off();
+    }
+
+    /** The key that makes a slider's value larger or smaller. */
+    private void slide(boolean up) {
+        String key = (up ? "ArrowUp" : "ArrowDown") + Events.BETWEEN;
+        node.send(Events.KEY, 1, 0, 0, 0, 0, key);
+        node.send(Events.KEY, 0, 0, 0, 0, 0, key);
+        node.app.flush();
     }
 
     @Override public void onInitializeAccessibilityEvent(View v, AccessibilityEvent e) {
@@ -144,13 +177,17 @@ final class Access extends View.AccessibilityDelegate {
         if (selected != 0) info.setSelected(selected == YES);
         if (expanded != 0) info.addAction(expanded == YES ? AccessibilityAction.ACTION_COLLAPSE : AccessibilityAction.ACTION_EXPAND);
         if (level > 0) info.getExtras().putInt("blood.host.level", level);
-        if (presses() && !node.off()) {
+        if (node.presses()) {
             info.setClickable(true);
             info.addAction(AccessibilityAction.ACTION_CLICK);
         }
         if ((node.wants & Wire.WANTS_CONTEXT) != 0 && node.field == null && !node.off()) {
             info.setLongClickable(true);
             info.addAction(AccessibilityAction.ACTION_LONG_CLICK);
+        }
+        if (slides()) {
+            info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD);
+            info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD);
         }
         if (node.scrolling != null) {
             boolean back = node.scrolling.canMove(-1, 0) || node.scrolling.canMove(0, -1), on = node.scrolling.canMove(1, 0) || node.scrolling.canMove(0, 1);
@@ -163,19 +200,24 @@ final class Access extends View.AccessibilityDelegate {
 
     @Override public boolean performAccessibilityAction(View v, int action, Bundle args) {
         boolean press = action == AccessibilityNodeInfo.ACTION_CLICK || action == AccessibilityNodeInfo.ACTION_EXPAND || action == AccessibilityNodeInfo.ACTION_COLLAPSE;
-        if (press && presses()) {
-            if (node.off()) return false;
-            node.send(Events.PRESS, 1);
+        if (press && node.presses()) {
+            node.app.readerPresses(node);
+            node.press();
             node.app.flush();
             return true;
         }
         if (action == AccessibilityNodeInfo.ACTION_LONG_CLICK && (node.wants & Wire.WANTS_CONTEXT) != 0 && node.field == null) {
             if (node.off()) return false;
-            node.askContext();
+            node.askContext(node.frame[2] / 2, node.frame[3] / 2);
             node.app.flush();
             return true;
         }
-        if (node.scrolling != null && (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD || action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) {
+        boolean moves = action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD || action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+        if (moves && slides()) {
+            slide(action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+            return true;
+        }
+        if (moves && node.scrolling != null) {
             int sign = action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ? 1 : -1;
             boolean down = node.scrolling.maxY() > 0;
             if (!node.scrolling.canMove(down ? 0 : sign, down ? sign : 0)) return false;

@@ -1,3 +1,5 @@
+// Ported from nsh crates/nsh-platform-android/java/com/longbridge/nsh/FileDrops.java (Apache-2.0,
+// Copyright 2026 Longbridge), changed.
 package blood.host;
 
 import android.content.Context;

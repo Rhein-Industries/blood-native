@@ -91,6 +91,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/rig` | An app without a platform, for unit tests of components |
 | `packages/rows` | Choosing from a long list |
 | `packages/scrolling` | Scroll offsets and how they move, snapping, nested scrollers, anchors and scroll bars |
+| `packages/shell` | Programs on pseudo-terminals that run beside an app, on Linux and macOS |
 | `packages/structure` | Models that show and hide content |
 | `packages/style` | Colors and typed styles, shared by the UI, the components and the hosts |
 | `packages/surfaces` | Dialogs, sheets, alerts and toasts as plain state and geometry |

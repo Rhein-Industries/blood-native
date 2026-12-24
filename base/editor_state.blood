@@ -25,6 +25,10 @@ pub struct EditorSetup {
     pub completes: bool = false
     /// What else it hears that after: `.`, `::`.
     pub triggers: Vec<str> = []
+    /// The app can propose how the text goes on: it hears `EditorEvent.Propose` when typing pauses for
+    /// `pause` milliseconds.
+    pub proposes: bool = false
+    pub pause: f64 = codeedit.INLINE_DELAY_MS
     /// The app can tell where a name is defined: it hears `EditorEvent.Link` while Ctrl or Command is held
     /// over one, and `EditorEvent.Define`.
     pub defines: bool = false
@@ -102,6 +106,8 @@ priv fn EditorItem.as_completion(i: EditorItem, indent: str, tab: str) -> codeed
     /// `trigger` was typed, or asked for when that is empty. The app answers with `EditorState.offer` and
     /// `id`, now or later. While the list is open the editor narrows it by itself.
     Complete { id: u64, from: u64, to: u64, typed: str, trigger: str }
+    /// Typing paused at `offset`. The app answers with `EditorState.propose` and `id` how the text could go on.
+    Propose { id: u64, offset: u64 }
     /// This one of the completions went in.
     Accepted(EditorItem)
     /// The pointer rests on a word. The app answers with `EditorState.explain`.
@@ -166,7 +172,7 @@ priv const EDITOR_READ_LINES: u64 = 3000
 /// What is free before the text of a line.
 priv const EDITOR_PAD: f64 = 4.0
 
-priv enum EditorWanted { Nothing, Text, Search }
+@derive(Copy) priv enum EditorWanted { Nothing, Text, Search }
 
 priv struct EditorPanel {
     /// The row to replace with is open.
@@ -243,6 +249,10 @@ pub struct EditorState {
     priv reveals: Option<(u64, bool)> = .None
     /// The part of the text that the app was told of.
     priv told: layout.Point = layout.Point {}
+    /// What the app proposes at the caret.
+    priv ghost: codeedit.InlineCompletion
+    /// The time of the last message.
+    priv now: f64 = 0.0
     /// When something last moved the caret, and when the last step was.
     priv moved_at: f64 = 0.0
     priv stepped_at: f64 = 0.0
@@ -265,7 +275,10 @@ pub fn EditorState.new(text: str, move setup: EditorSetup = EditorSetup {}) -> E
     let completion = codeedit.Completion.new(editor, setup.triggers.clone())
     completion.enabled = setup.completes
     let folds = codeedit.Folds.new(editor.options().tab_size)
-    EditorState { setup: move setup, editor: move editor, folds: move folds, rows: move rows, colors: move colors, completion: move completion, seen }
+    let ghost = codeedit.InlineCompletion.new(editor)
+    ghost.enabled = setup.proposes
+    ghost.delay_ms = setup.pause
+    EditorState { ghost: move ghost, setup: move setup, editor: move editor, folds: move folds, rows: move rows, colors: move colors, completion: move completion, seen }
 }
 
 priv fn editor_options_of(setup: EditorSetup, language: editing.Language) -> editing.EditOptions {
@@ -339,6 +352,10 @@ pub fn EditorState.open(mut s: EditorState, text: str, language: str) {
     next.completion = s.completion.clone()
     let _ = next.completion.invoke(next.editor)
     let _ = next.completion.close()
+    next.ghost = s.ghost.clone()
+    let _ = next.ghost.hide()
+    let _ = next.ghost.follow(next.editor, false, s.now)
+    next.now = s.now
     editor_set_page(mut next, s.editor.options().page_rows)
     next.panel = std.mem.take(mut s.panel)
     let search = s.search.clone()
@@ -368,6 +385,9 @@ pub fn EditorState.configure(mut s: EditorState, move setup: EditorSetup) {
     s.editor.set_options(options)
     s.completion.triggers = setup.triggers.clone()
     s.completion.enabled = setup.completes
+    s.ghost.enabled = setup.proposes
+    s.ghost.delay_ms = setup.pause
+    if setup.read_only || !setup.proposes { let _ = s.ghost.hide() }
     let relaid = setup.wrap != was.wrap || options.tab_size != s.rows.widths.tab
     let other = setup.language != was.language
     let closes = setup.read_only && !was.read_only || !setup.completes
@@ -473,7 +493,7 @@ pub fn EditorState.offer(mut s: EditorState, move items: Vec<EditorItem>, id: u6
     let tab = if s.editor.options().hard_tabs { "\t" } else { " ".repeat(s.editor.options().tab_size) }
     let list = [item.as_completion(indent, tab) for item in items]
     let some = !items.is_empty()
-    if some { s.offered = move items }
+    if some { s.offered = move items; let _ = s.ghost.hide() }
     let more = s.completion.present(s.editor, s.asked, move list, incomplete)
     if more is .Some(request) { editor_ask(mut s, request) }
 }
@@ -481,6 +501,13 @@ pub fn EditorState.offer(mut s: EditorState, move items: Vec<EditorItem>, id: u6
 /// Asks for completions at the caret, as its keys do: `EditorEvent.Complete` comes next.
 pub fn EditorState.suggest(mut s: EditorState) {
     if s.setup.completes && s.completion.invoke(s.editor) is .Some(request) { editor_ask(mut s, request) }
+}
+
+/// Shows `text` at the caret as how it could go on, in answer to `EditorEvent.Propose` with its `id`: Tab puts it
+/// in, and Escape, an edit or a move takes it away. An answer that comes after those is not taken.
+pub fn EditorState.propose(mut s: EditorState, text: str, id: u64) {
+    let ready = s.focused && !s.completion.is_open()
+    let _ = s.ghost.present(s.editor, id, text, ready)
 }
 
 /// Tells the app something it needs to hear once only, however often it was. The editor sees to it that what
@@ -717,6 +744,7 @@ priv fn editor_settle(mut s: EditorState) {
         editor_tell(mut s, .Moved)
     }
     let typed = std.mem.take(mut s.typing)
+    let _ = s.ghost.follow(s.editor, !typed.is_empty(), s.now)
     if s.completion.follow(s.editor, typed) is .Some(request) { editor_ask(mut s, request) }
 }
 

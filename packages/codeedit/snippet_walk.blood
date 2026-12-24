@@ -1,0 +1,227 @@
+// Ported from nsh crates/nsh-base/src/editor/completion.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// The walk through the places of an inserted snippet, with Tab.
+namespace codeedit
+
+/// The stops of a snippet in a text, which move and grow as the user fills
+/// them in. Call `follow` after each edit, and drop it when that says so.
+@derive(Eq, Show)
+struct SnippetWalk {
+    /// Each with the ranges of all its placeholders, which are filled in
+    /// together.
+    priv stops: Vec<Vec<editing.Span>>,
+    /// The one that is selected.
+    priv at: u64 = 0,
+    /// The last stop is only the end of the text: a place for the caret, not one
+    /// to fill in.
+    priv ends_after: bool = false,
+    /// The text it knows.
+    priv version: u64 = 0,
+}
+
+/// Which of a stop's ranges.
+@derive(Copy, Eq)
+priv struct Owner {
+    stop: u64,
+    index: u64,
+}
+
+/// Puts the snippet `source` in place of `range` as one step to undo, and
+/// selects its first stop. None when there is nothing to fill in.
+fn CodeEditor.insert_snippet(mut e: CodeEditor, range: editing.Span, source: str) -> Option<SnippetWalk> {
+    let snippet = Snippet.parse(source)
+    let start = e.text().clip(range.start)
+    let _outcome = e.edit([editing.Replacement { range, text: snippet.text.clone() }])
+    SnippetWalk.start(mut e, snippet, start)
+}
+
+/// Starts to walk `snippet`, whose text is at `at` now, and selects its first
+/// stop. None when there is nothing to fill in, or the editor is read-only.
+fn SnippetWalk.start(mut e: CodeEditor, snippet: Snippet, at: u64) -> Option<SnippetWalk> {
+    let stops = snippet.stops()
+    if stops.is_empty() || e.options().read_only {
+        return .None
+    }
+    for i in 0..stops.len() {
+        for k in 0..stops[i].len() {
+            let range = stops[i][k]
+            stops[i][k] = editing.Span { start: at + range.start, end: at + range.end }
+        }
+    }
+    let w = SnippetWalk { stops: move stops, ends_after: !snippet.has_final(), version: e.revisions().text }
+    w.select(mut e)
+    .Some(w)
+}
+
+/// The ranges of the stop that is selected.
+fn SnippetWalk.ranges(w: SnippetWalk) -> [editing.Span] from { w } { w.stops[w.at] }
+
+/// Goes to the next stop, or with `back` to the one before, and selects it.
+/// False when there was no next one: the walk is over.
+fn SnippetWalk.tab(mut w: SnippetWalk, mut e: CodeEditor, back: bool) -> bool {
+    if back {
+        if w.at > 0 {
+            w.at -= 1
+            w.select(mut e)
+        }
+        return true
+    }
+    if w.at + 1 >= w.stops.len() {
+        return false
+    }
+    w.at += 1
+    w.select(mut e)
+    true
+}
+
+priv fn SnippetWalk.select(w: SnippetWalk, mut e: CodeEditor) {
+    // The last one given is the primary: the first range.
+    let list = [editing.Selection.of(range) for range in w.stops[w.at]]
+    list.reverse()
+    let _outcome = e.set_selections(list)
+}
+
+/// Moves the stops along with the edits of `e` since the last call. False when
+/// one was outside of what is to be filled in: the walk is over.
+fn SnippetWalk.follow(mut w: SnippetWalk, e: CodeEditor) -> bool {
+    match e.news(w.version) {
+        .Same => true,
+        .Reload => false,
+        .Changed { changes, .. } => {
+            w.version = e.revisions().text
+            w.apply(changes)
+        },
+    }
+}
+
+/// How many stops can be filled in.
+priv fn SnippetWalk.fields(w: SnippetWalk) -> u64 { w.stops.len() - (if w.ends_after { 1 } else { 0 }) }
+
+/// Takes the stops through `changes`, one by one; false when one of them is not
+/// in a placeholder.
+priv fn SnippetWalk.apply(mut w: SnippetWalk, changes: [editing.Change]) -> bool {
+    // Typing at the end of the snippet ends it, even right after the last
+    // placeholder.
+    if w.at >= w.fields() {
+        return false
+    }
+    // An edit at several places comes from left to right, undoing it from right
+    // to left: of placeholders that touch, that says whose text it is.
+    let backward = changes.len() >= 2
+        && changes[1].range.start < changes[0].range.start + changes[0].new_len
+    let last: Option<Owner> = .None
+    for change in changes {
+        if !w.holds(change) {
+            return false
+        }
+        if !change.range.is_empty() || change.new_len > 0 {
+            last = w.apply_one(change, backward, last)
+        }
+    }
+    true
+}
+
+/// Whether `change` is inside of a placeholder or at its edge.
+priv fn SnippetWalk.holds(w: SnippetWalk, change: editing.Change) -> bool {
+    for stop in 0..w.fields() {
+        if w.owner_in(stop, change.range, false, .None) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// The first range of `stop` that `range` is in (with `backward` the last), but
+/// for `skip`.
+priv fn SnippetWalk.owner_in(
+    w: SnippetWalk, stop: u64, range: editing.Span, backward: bool, skip: Option<Owner>,
+) -> Option<Owner> {
+    let count = w.stops[stop].len()
+    for k in 0..count {
+        let index = if backward { count - 1 - k } else { k }
+        let one = w.stops[stop][index]
+        let owner = Owner { stop, index }
+        if one.start <= range.start && range.end <= one.end && skip != Option.Some(owner) {
+            return .Some(owner)
+        }
+    }
+    .None
+}
+
+/// The placeholder `range` is in: one of the stop that is selected before any
+/// other.
+priv fn SnippetWalk.owner_of(
+    w: SnippetWalk, range: editing.Span, backward: bool, skip: Option<Owner>,
+) -> Option<Owner> {
+    if w.owner_in(w.at, range, backward, skip) is .Some(owner) {
+        return .Some(owner)
+    }
+    if skip is .Some(_) && w.owner_in(w.at, range, backward, .None) is .Some(owner) {
+        return .Some(owner)
+    }
+    let count = w.fields()
+    let tries: Vec<Option<Owner>> = [skip, .None]
+    for left_out in tries {
+        for k in 0..count {
+            let stop = if backward { count - 1 - k } else { k }
+            if stop != w.at && w.owner_in(stop, range, backward, left_out) is .Some(owner) {
+                return .Some(owner)
+            }
+        }
+    }
+    .None
+}
+
+/// Takes every range through `change`. Only the placeholder it is in grows;
+/// `last` is the one the change before was in, as of two that touch the other
+/// one is next. Gives the one it was in.
+priv fn SnippetWalk.apply_one(
+    mut w: SnippetWalk, change: editing.Change, backward: bool, last: Option<Owner>,
+) -> Option<Owner> {
+    let inserts = change.range.is_empty()
+    let owner = w.owner_of(change.range, inserts && backward, if inserts { last } else { .None })
+    let grown: Option<editing.Span> = if owner is .Some(o) { .Some(w.stops[o.stop][o.index]) } else { .None }
+    for stop in 0..w.stops.len() {
+        for index in 0..w.stops[stop].len() {
+            let range = w.stops[stop][index]
+            let here = Owner { stop, index }
+            let (start_bias, end_bias) = if !inserts || !range.is_empty() && owner != Option.Some(here) {
+                // It has text of its own, and what comes next to it is not.
+                (editing.Bias.Right, editing.Bias.Left)
+            } else if owner == Option.Some(here) {
+                (editing.Bias.Left, editing.Bias.Right)
+            } else {
+                let bias = w.empty_bias(here, change.range.start, owner, grown)
+                (bias, bias)
+            }
+            let start = editing.map_offset([change], range.start, start_bias)
+            let end = editing.map_offset([change], range.end, end_bias)
+            w.stops[stop][index] = editing.Span { start, end: std.num.max(start, end) }
+        }
+    }
+    owner
+}
+
+/// On which side of text inserted at `at` the empty range `here` stays, which
+/// does not get it: `owner` does, which was `grown`.
+priv fn SnippetWalk.empty_bias(
+    w: SnippetWalk, here: Owner, at: u64, owner: Option<Owner>, grown: Option<editing.Span>,
+) -> editing.Bias {
+    if here.stop >= w.fields() {
+        return .Right
+    }
+    if grown is .Some(range) && !range.is_empty() {
+        if range.start == at {
+            return .Left
+        }
+        if range.end == at {
+            return .Right
+        }
+    }
+    // Both are empty and at one place: they stay in their order.
+    let before = if owner is .Some(o) {
+        here.stop < o.stop || here.stop == o.stop && here.index < o.index
+    } else {
+        here.stop < w.at
+    }
+    if before { .Left } else { .Right }
+}

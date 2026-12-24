@@ -1,0 +1,158 @@
+// The reading of a line of a style sheet: CSS, SCSS, Sass and Less.
+namespace codeedit
+
+@derive(Copy, Eq)
+priv enum StyleKind {
+    Css,
+    Scss,
+    /// Without braces: a declaration ends with its line.
+    Sass,
+    Less,
+}
+
+/// Where a line of a style sheet starts.
+@derive(Copy, Eq)
+priv struct StylePlace {
+    comment: bool = false,
+    /// How many braces are open.
+    depth: u64 = 0,
+    /// After the `:` of a declaration.
+    value: bool = false,
+    /// After an `@` rule's name.
+    rule: bool = false,
+}
+
+priv const LESS_RULES: str =
+    "charset container counter-style font-face import keyframes layer media namespace page plugin property supports"
+
+/// Reads `line` on from where the last one ended, and adds its tokens to `out`.
+priv fn read_style(mut p: StylePlace, kind: StyleKind, line: str, mut out: Vec<TokenSpan>) {
+    let at: u64 = 0
+    while at < line.len() {
+        let b = line.byte(at)
+        if p.comment || starts_at(line, at, "/*") {
+            let (end, closed) = text_end(line, if p.comment { at } else { at + 2 }, "*/", "")
+            add_token(mut out, at, end, .Comment)
+            p.comment = !closed
+            at = end
+        } else if kind != .Css && starts_at(line, at, "//") {
+            add_token(mut out, at, line.len(), .Comment)
+            at = line.len()
+        } else if b == '"' || b == '\'' {
+            let (end, _closed) = text_end(line, at + 1, line[at..at + 1], "\\")
+            add_token(mut out, at, end, .String)
+            at = end
+        } else if starts_at(line, at, "#{") {
+            at += 2
+        } else if b == '{' || b == '}' || b == ';' {
+            if b == '{' {
+                p.depth += 1
+            } else if b == '}' && p.depth > 0 {
+                p.depth -= 1
+            }
+            p.value = false
+            p.rule = false
+            at += 1
+        } else if b == '!' && at + 1 < line.len() && is_word_byte(line.byte(at + 1)) {
+            let end = style_name_end(line, at + 1)
+            add_token(mut out, at, end, .Keyword)
+            at = end
+        } else {
+            at = read_style_word(mut p, kind, line, at, mut out)
+        }
+    }
+    if kind == .Sass {
+        p.value = false
+        p.rule = false
+    }
+}
+
+/// Reads the number, name or sign at `at`, and gives where it ends.
+priv fn read_style_word(mut p: StylePlace, kind: StyleKind, line: str, at: u64, mut out: Vec<TokenSpan>) -> u64 {
+    let b = line.byte(at)
+    let next: u8 = if at + 1 < line.len() { line.byte(at + 1) } else { ' ' }
+    let digit = next >= '0' && next <= '9'
+    if b >= '0' && b <= '9' || (b == '.' || (b == '-' || b == '+') && p.value) && digit {
+        let end = number_end(line, at)
+        if end < line.len() && line.byte(end) == '%' {
+            end += 1
+        }
+        add_token(mut out, at, end, .Number)
+        return end
+    }
+    let marked = b == '$' || b == '@' || b == '#' || b == '.' || b == ':' || b == '%'
+    if marked {
+        let from = if b == ':' && next == ':' { at + 2 } else { at + 1 }
+        let end = style_name_end(line, from)
+        if end == from {
+            return from
+        }
+        let name: view str = line[from..end]
+        if b == '@' && (kind != .Less || has_word(LESS_RULES, name) || name.starts_with("-")) {
+            add_token(mut out, at, end, .Keyword)
+            p.rule = true
+            return end
+        }
+        let color = b == '#' && (p.value || p.rule)
+        add_token(mut out, at, end, if color { .Number } else { .Attr })
+        // A variable that is set here.
+        if (b == '$' || b == '@') && !p.value && end < line.len() && line.byte(end) == ':' {
+            p.value = true
+            return end + 1
+        }
+        return end
+    }
+    let end = style_name_end(line, at)
+    if end == at {
+        return at + std.text.scalar_len(b)
+    }
+    let called = end < line.len() && line.byte(end) == '('
+    if !p.value && !called && declares_style(p, kind, line, end) {
+        add_token(mut out, at, end, .Attr)
+        if p.rule {
+            return end
+        }
+        p.value = true
+        return std.text.find_byte_in(line, end, line.len(), ':') + 1
+    }
+    if starts_at(line, at, "--") {
+        add_token(mut out, at, end, .Attr)
+    } else if called {
+        add_token(mut out, at, end, .Built)
+    } else if p.value {
+        add_token(mut out, at, end, .Number)
+    } else if p.rule {
+        if has_word("and else from if in not only or through to", line[at..end]) {
+            add_token(mut out, at, end, .Keyword)
+        }
+    } else {
+        add_token(mut out, at, end, .Built)
+    }
+    end
+}
+
+/// Whether the name that ends at `end` is a property and what follows its
+/// value, not a selector with a state: `color: red;`, `a:hover {`.
+priv fn declares_style(p: StylePlace, kind: StyleKind, line: str, end: u64) -> bool {
+    let at = std.text.skip_bytes(line, end) { b => b == ' ' || b == '\t' }
+    if at >= line.len() || line.byte(at) != ':' {
+        return false
+    }
+    let spaced = at + 1 >= line.len() || line.byte(at + 1) == ' ' || line.byte(at + 1) == '\t'
+    if kind == .Sass || p.rule {
+        return spaced
+    }
+    if p.depth == 0 {
+        return false
+    }
+    let ends = std.text.skip_bytes(line, at) { b => b != '{' && b != ';' && b != '}' }
+    if ends < line.len() && line.byte(ends) == '{' {
+        // An interpolation is no block.
+        return spaced && ends > 0 && line.byte(ends - 1) == '#'
+    }
+    spaced || ends < line.len()
+}
+
+priv fn style_name_end(line: str, at: u64) -> u64 {
+    std.text.skip_bytes(line, at) { b => is_word_byte(b) || b == '-' }
+}

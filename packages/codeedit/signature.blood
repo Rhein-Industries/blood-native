@@ -1,0 +1,350 @@
+// The parameters of the call that is being typed. nsh leaves this to the app;
+// it works like the suggestions of completion.blood: the editor asks, whoever
+// knows the language answers, and the popup stays as long as the caret is in
+// the call.
+namespace codeedit
+
+/// The lines before the caret in which a call is looked for.
+priv const CALL_LINES: u64 = 100
+
+/// A parameter of a signature.
+@derive(Eq, Show)
+struct Parameter {
+    /// Its bytes in the signature's label.
+    range: editing.Span,
+    documentation: Option<str> = .None,
+}
+
+/// One way to call a function.
+@derive(Eq, Show)
+struct Signature {
+    label: str,
+    documentation: Option<str> = .None,
+    parameters: Vec<Parameter> = [],
+}
+
+/// A signature whose parameters are given as they are written in its label, one
+/// after another, as language servers may do it. One that is not there has an
+/// empty range.
+fn Signature.of_names(label: str, names: [str]) -> Signature {
+    let s = Signature { label: label.clone() }
+    // Not in the function's name.
+    let open = std.text.find_byte_in(label, 0, label.len(), '(')
+    let from = if open < label.len() { open + 1 } else { 0 }
+    for name in names {
+        let range = find_name(label, from, name) ?? editing.Span.at(from)
+        from = range.end
+        s.parameters.push(Parameter { range })
+    }
+    s
+}
+
+/// Where `name` is in `label` from `from` on, and not as a part of a word.
+priv fn find_name(label: str, from: u64, name: str) -> Option<editing.Span> {
+    if name.is_empty() {
+        return .None
+    }
+    let at = from
+    while std.text.find_sub_in(label, at, label.len(), name) is .Some(start) {
+        let end = start + name.len()
+        let cut_before = start > 0 && is_word_byte(label.byte(start - 1)) && is_word_byte(name.byte(0))
+        let cut_after = end < label.len() && is_word_byte(label.byte(end)) && is_word_byte(name.byte(name.len() - 1))
+        if !cut_before && !cut_after {
+            return .Some(editing.Span { start, end })
+        }
+        at = start + std.text.scalar_len(label.byte(start))
+    }
+    .None
+}
+
+/// The call around a place of the text.
+@derive(Copy, Eq, Show)
+struct CallPlace {
+    /// Where its `(` is.
+    open: u64,
+    /// How many commas of its own are before the place.
+    argument: u64,
+}
+
+/// The innermost call around `offset`: an open `(` before it, whose `)` is not.
+/// Brackets and commas in strings on one line do not count.
+fn call_around(text: editing.Rope, offset: u64) -> Option<CallPlace> {
+    let at = text.clip(offset)
+    let line = text.line_of(at)
+    let end = at
+    let closed: u64 = 0
+    let argument: u64 = 0
+    for _ in 0..CALL_LINES {
+        let start = text.line_start(line)
+        let shown = text.slice(editing.Span { start, end })
+        let plain = without_strings(shown)
+        for back in 1..=plain.len() {
+            let i = plain.len() - back
+            match plain.byte(i) {
+                ')' | ']' | '}' => { closed += 1 },
+                '(' => {
+                    if closed == 0 {
+                        return .Some(CallPlace { open: start + i, argument })
+                    }
+                    closed -= 1
+                },
+                '[' | '{' => {
+                    if closed == 0 {
+                        // The commas so far were those of a list in the call.
+                        argument = 0
+                    } else {
+                        closed -= 1
+                    }
+                },
+                ',' => {
+                    if closed == 0 {
+                        argument += 1
+                    }
+                },
+                _ => {},
+            }
+        }
+        if line == 0 {
+            break
+        }
+        line -= 1
+        end = text.line_end(line)
+    }
+    .None
+}
+
+/// `line` with spaces for all that is in its strings. A `'` is one only if
+/// another follows, and not after a letter or a `&` or `<` as in `&'a str`.
+priv fn without_strings(line: str) -> str {
+    let plain = std.text.with_capacity(line.len())
+    let at: u64 = 0
+    while at < line.len() {
+        let b = line.byte(at)
+        let opens = b == '"' || b == '`' || b == '\'' && !(at > 0 && is_before_lifetime(line.byte(at - 1)))
+        let end = if opens { string_end(line, at) } else { at }
+        if end > at {
+            for _ in at..end {
+                plain.push(" ")
+            }
+            at = end
+        } else {
+            let next = at + std.text.scalar_len(b)
+            plain.push(line[at..next])
+            at = next
+        }
+    }
+    plain
+}
+
+priv fn is_before_lifetime(b: u8) -> bool { is_word_byte(b) || b == '&' || b == '<' }
+
+/// Where the string that starts at `at` ends. One that does not goes to the end
+/// of the line, but a `'` alone is none: `at`.
+priv fn string_end(line: str, at: u64) -> u64 {
+    let quote = line.byte(at)
+    let i = at + 1
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == quote {
+            return i + 1
+        }
+        i += if b == '\\' { 2 } else { 1 }
+    }
+    if quote == '\'' { at } else { line.len() }
+}
+
+/// Asks for the signatures of the call around `offset`: answer with
+/// `SignatureHelp.present`.
+@derive(Eq, Show)
+struct SignatureRequest {
+    id: u64,
+    offset: u64,
+    /// The one of `SignatureHelp.triggers` that was typed; None: the user
+    /// asked, or the caret moved in the call.
+    character: Option<str> = .None,
+    /// Whether signatures show already.
+    again: bool = false,
+}
+
+/// The signatures that show, and what was asked for.
+priv struct SignatureSession {
+    id: u64,
+    /// The `(` of the call.
+    open: u64,
+    signatures: Vec<Signature> = [],
+    active: u64 = 0,
+    /// What the answer says; None: the argument the caret is in.
+    parameter: Option<u64> = .None,
+    /// The user chose the overload.
+    chosen: bool = false,
+}
+
+/// The signature help of an editor.
+struct SignatureHelp {
+    /// What asks for signatures when it is typed.
+    triggers: Vec<str> = ["(", ","],
+    /// Off, only the user asks.
+    enabled: bool = true,
+    priv last_id: u64 = 0,
+    priv session: Option<SignatureSession> = .None,
+    /// Always empty: what shows without a call.
+    priv none: Vec<Signature> = [],
+    priv version: u64 = 0,
+    priv caret: editing.Selection = editing.Selection {},
+}
+
+/// The signature help of `e`.
+fn SignatureHelp.new(e: CodeEditor) -> SignatureHelp {
+    SignatureHelp { version: e.revisions().text, caret: e.selections().primary() }
+}
+
+/// Something happened in `e`: call it after each event, with the text that
+/// `type_text` took, or without any. Gives a request when signatures are
+/// needed; it is over when the caret leaves the call.
+fn SignatureHelp.follow(mut s: SignatureHelp, e: CodeEditor, typed: str) -> Option<SignatureRequest> {
+    let version = e.revisions().text
+    let caret = e.selections().primary()
+    if version == s.version && caret == s.caret {
+        return .None
+    }
+    if e.news(s.version) is .Changed { changes, .. } {
+        if std.mem.take(mut s.session) is .Some(session) {
+            session.open = editing.map_offset(changes, session.open, .Right)
+            s.session = .Some(move session)
+        }
+    }
+    s.version = version
+    s.caret = caret
+    let character: Option<str> = .None
+    if s.enabled && caret.is_empty() {
+        for trigger in s.triggers {
+            if !trigger.is_empty() && typed.ends_with(trigger) {
+                character = .Some(trigger.clone())
+                break
+            }
+        }
+    }
+    if s.session is .None && character is .None {
+        return .None
+    }
+    s.ask(e, move character)
+}
+
+/// The user wants the signatures here. None outside of a call.
+fn SignatureHelp.invoke(mut s: SignatureHelp, e: CodeEditor) -> Option<SignatureRequest> {
+    s.version = e.revisions().text
+    s.caret = e.selections().primary()
+    s.ask(e, .None)
+}
+
+priv fn SignatureHelp.ask(
+    mut s: SignatureHelp, e: CodeEditor, move character: Option<str>,
+) -> Option<SignatureRequest> {
+    let head = s.caret.head
+    let call: Option<CallPlace> = if s.caret.is_empty() { call_around(e.text(), head) } else { .None }
+    let .Some(place) = call else {
+        s.session = .None
+        return .None
+    }
+    s.last_id += 1
+    let request = SignatureRequest { id: s.last_id, offset: head, character: move character }
+    let session = std.mem.take(mut s.session)
+    s.session = if session is .Some(before) && before.open == place.open {
+        request.again = !before.signatures.is_empty()
+        before.id = s.last_id
+        .Some(move before)
+    } else {
+        // Another call, whose signatures are not known yet.
+        .Some(SignatureSession { id: s.last_id, open: place.open })
+    }
+    .Some(request)
+}
+
+/// The answer to request `id`: `active` of the signatures is the one that fits,
+/// and `parameter` the one the caret is at (None: by the commas before it).
+/// Without signatures nothing shows. Whether some show.
+fn SignatureHelp.present(
+    mut s: SignatureHelp, id: u64, move signatures: Vec<Signature>, active: u64, parameter: Option<u64>,
+) -> bool {
+    let .Some(session) = std.mem.take(mut s.session) else { return false }
+    if session.id != id {
+        s.session = .Some(move session)
+        return s.is_shown()
+    }
+    if signatures.is_empty() {
+        return false
+    }
+    // An overload that the user went to stays, if it is still there.
+    let chosen = session.chosen && session.active < signatures.len() && session.active < session.signatures.len()
+        && session.signatures[session.active].label == signatures[session.active].label
+    session.active = if chosen { session.active } else { std.num.min(active, signatures.len() - 1) }
+    session.chosen = chosen
+    session.signatures = move signatures
+    session.parameter = parameter
+    s.session = .Some(move session)
+    true
+}
+
+/// Whether there are signatures to show.
+fn SignatureHelp.is_shown(s: SignatureHelp) -> bool { !s.signatures().is_empty() }
+
+fn SignatureHelp.signatures(s: SignatureHelp) -> [Signature] from { s } {
+    if s.session is .Some(session) { session.signatures } else { s.none }
+}
+
+/// Which of the signatures shows.
+fn SignatureHelp.active(s: SignatureHelp) -> u64 { if s.session is .Some(session) { session.active } else { 0 } }
+
+/// Where the call's `(` is: the popup goes above that.
+fn SignatureHelp.anchor(s: SignatureHelp) -> Option<u64> {
+    if s.session is .Some(session) { .Some(session.open) } else { .None }
+}
+
+/// Which parameter of the signature the caret of `e` is at. The last one, if it
+/// takes any number of arguments (it has `...` or a `*`), is that of all after
+/// it, too.
+fn SignatureHelp.parameter(s: SignatureHelp, e: CodeEditor) -> Option<u64> {
+    let .Some(session) = s.session else { return .None }
+    if session.active >= session.signatures.len() {
+        return .None
+    }
+    let argument = session.parameter ?? 0
+    if session.parameter is .None {
+        let .Some(place) = call_around(e.text(), e.selections().primary().head) else { return .None }
+        argument = place.argument
+    }
+    let count = session.signatures[session.active].parameters.len()
+    if argument < count {
+        return .Some(argument)
+    }
+    if count == 0 {
+        return .None
+    }
+    let label: view str = session.signatures[session.active].label
+    let range = session.signatures[session.active].parameters[count - 1].range
+    let end = std.num.min(range.end, label.len())
+    let last: view str = label[std.num.min(range.start, end)..end]
+    if last.contains("...") || last.starts_with("*") { .Some(count - 1) } else { .None }
+}
+
+/// Goes `by` signatures on, the first after the last. Whether another one shows.
+fn SignatureHelp.move_by(mut s: SignatureHelp, by: i64) -> bool {
+    let count = s.signatures().len().to_i64()
+    if count < 2 {
+        return false
+    }
+    let to = (((s.active().to_i64() + by) % count + count) % count).to_u64()
+    let .Some(session) = std.mem.take(mut s.session) else { return false }
+    let moved = session.active != to
+    session.active = to
+    session.chosen = true
+    s.session = .Some(move session)
+    moved
+}
+
+/// Closes it, on Escape or without the focus. Whether signatures showed.
+fn SignatureHelp.close(mut s: SignatureHelp) -> bool {
+    let shown = s.is_shown()
+    s.session = .None
+    shown
+}

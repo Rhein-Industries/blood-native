@@ -145,8 +145,9 @@ priv fn tell_removed(mut a: DockArea, was: DockLayout) {
 
 /// Sets what `panel` allows, also for a panel that is yet to come.
 pub fn DockArea.set_options(mut a: DockArea, panel: str, options: PanelOptions) {
+    let was = a.options(panel)
     let _ = a.options.insert(panel.clone(), options)
-    sync(mut a)
+    if was.visible != options.visible { sync(mut a) }
 }
 
 pub fn DockArea.options(a: DockArea, panel: str) -> PanelOptions { a.options.get(panel) ?? PanelOptions {} }
@@ -166,27 +167,35 @@ priv fn shows_any(a: DockArea, n: DockNode) -> bool {
 /// hidden.
 pub fn DockArea.shown(a: DockArea, id: u64) -> Option<str> {
     let .Some(g) = a.layout.node(id) else { return .None }
-    if g.active < g.panels.len() && is_visible(a, g.panels[g.active]) { return .Some(g.panels[g.active].clone()) }
-    for p in g.panels { if is_visible(a, p) { return .Some(p.clone()) } }
+    shown_of(a, g.panels, g.active)
+}
+
+/// The panel that a group of `panels` shows, of which it displays the one at `active`.
+priv fn shown_of(a: DockArea, panels: Vec<str>, active: u64) -> Option<str> {
+    if active < panels.len() && is_visible(a, panels[active]) { return .Some(panels[active].clone()) }
+    for p in panels { if is_visible(a, p) { return .Some(p.clone()) } }
     .None
 }
 
 /// The tabs in the bar of the group `id`. The one group of the center that a compact area shows has
 /// those of all others too, in the order of the layout.
 pub fn DockArea.tabs(a: DockArea, id: u64) -> Vec<DockTab> {
-    let shown = a.shown(id)
-    let all = a.is_compact && a.layout.place_of(id) == .Some(.Center)
     let out: Vec<DockTab> = []
-    for g in a.layout.groups() {
-        if g.id != id && !(all && g.place == .Center) { continue }
+    let .Some(own) = a.layout.group(id) else { return move out }
+    let shown = shown_of(a, own.panels, own.active) ?? ""
+    let groups: Vec<TabGroup> = if a.is_compact && own.place == .Center { a.layout.groups() } else { [move own] }
+    for g in groups {
+        if g.id != id && g.place != .Center { continue }
+        let rules = group_rules(g, a.locked, { p => is_visible(a, p) })
         for p in g.panels {
-            if !is_visible(a, p) { continue }
+            let options = a.options(p)
+            if !options.visible { continue }
             out.push(DockTab {
                 panel: p.clone()
                 group: g.id
                 index: out.len()
-                active: shown == .Some(p.clone())
-                closable: a.is_closable(p)
+                active: g.id == id && p == shown
+                closable: options.closable && rules.closable
                 zoomed: a.zoomed == .Some(g.id)
             })
         }
@@ -259,7 +268,7 @@ pub fn DockArea.set_dock_open(mut a: DockArea, side: Side, open: bool) -> bool {
         return true
     }
     if a.is_dock_open(side) == open { return false }
-    if open && a.layout.is_empty(.Dock(side), { p => is_visible(a, p) }) { return false }
+    if open && !has_shown(a, side) { return false }
     a.drawer = if open { .Some(side) } else { .None }
     sync(mut a)
     true
@@ -283,8 +292,11 @@ pub fn DockArea.escape(mut a: DockArea) -> bool {
 }
 
 /// Whether the dock on `side` takes room beside the center.
-priv fn dock_shows(a: DockArea, side: Side) -> bool {
-    a.layout.is_open(side) && !a.layout.is_empty(.Dock(side), { p => is_visible(a, p) })
+priv fn dock_shows(a: DockArea, side: Side) -> bool { a.layout.is_open(side) && has_shown(a, side) }
+
+/// Whether the dock on `side` has a panel that shows.
+priv fn has_shown(a: DockArea, side: Side) -> bool {
+    if a.layout.dock(side) is .Some(d) { shows_any(a, d.root) } else { false }
 }
 
 // --- What follows a change --------------------------------------------------
@@ -294,7 +306,7 @@ priv fn sync(mut a: DockArea) {
     if a.zoomed is .Some(id) && a.layout.group(id).is_none() { let _ = a.end_zoom() }
     let lost = if a.drag is .Some(d) { !can_drop(a) || !a.layout.has(d.panel) } else { false }
     if lost { let _ = a.cancel_drag() }
-    if a.drawer is .Some(side) && a.layout.is_empty(.Dock(side), { p => is_visible(a, p) }) { a.drawer = .None }
+    if a.drawer is .Some(side) && !has_shown(a, side) { a.drawer = .None }
     let .Some(told) = std.mem.replace(mut a.told, .None) else { return }
     let open: Vec<Side> = []
     for side in SIDES {
@@ -305,10 +317,21 @@ priv fn sync(mut a: DockArea) {
     let displayed: Vec<str> = []
     for g in a.layout.groups() {
         if g.place is .Dock(side) && !a.layout.is_open(side) { continue }
-        if a.shown(g.id) is .Some(p) { displayed.push(p) }
+        if shown_of(a, g.panels, g.active) is .Some(p) { displayed.push(p) }
     }
     displayed.sort()
-    for p in told.displayed { if !displayed.contains(p) && a.layout.has(p) { a.events.push(.Hidden(p.clone())) } }
-    for p in displayed { if !told.displayed.contains(p) { a.events.push(.Displayed(p.clone())) } }
+    if displayed != told.displayed {
+        let before = set_of(told.displayed)
+        let now = set_of(displayed)
+        let there = set_of(a.layout.panels())
+        for p in told.displayed { if !now.contains(p) && there.contains(p) { a.events.push(.Hidden(p.clone())) } }
+        for p in displayed { if !before.contains(p) { a.events.push(.Displayed(p.clone())) } }
+    }
     a.told = .Some(Told { displayed: move displayed, open: move open })
+}
+
+priv fn set_of(panels: Vec<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for p in panels { let _ = out.insert(p.clone()) }
+    move out
 }

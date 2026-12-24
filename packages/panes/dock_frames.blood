@@ -68,7 +68,8 @@ priv fn dock_sizing(a: DockArea, side: Side) -> DockSizing {
 priv fn whole_area(a: DockArea) -> layout.Rect { layout.Rect { w: a.size.w, h: a.size.h } }
 
 priv fn lay_out(mut a: DockArea) {
-    let old = std.mem.replace(mut a.placed, Placed {})
+    let old: Map<u64, Group> = Map.new()
+    for s in mut a.placed.splits { let _ = old.insert(s.id, std.mem.replace(mut s.group, Group {})) }
     let out = Placed {}
     let w = a.size.w
     let h = a.size.h
@@ -103,18 +104,22 @@ priv fn lay_out(mut a: DockArea) {
     a.placed = move out
 }
 
-/// The group of the center that a compact area shows.
+/// The group of the center that a compact area shows: the one last chosen, or else the first. One with
+/// nothing to show counts only if they are all like that, where nsh shows it all the same.
 priv fn shown_group(a: DockArea) -> Option<u64> {
+    if a.current is .Some(id) && a.layout.group(id) is .Some(g) {
+        if g.place == .Center && shown_of(a, g.panels, g.active).is_some() { return .Some(id) }
+    }
     let first: Option<u64> = .None
     for g in a.layout.groups() {
-        if g.place != .Center { continue }
-        if a.current == .Some(g.id) { return .Some(g.id) }
+        if g.place != .Center { break }
+        if shown_of(a, g.panels, g.active).is_some() { return .Some(g.id) }
         if first.is_none() { first = .Some(g.id) }
     }
     first
 }
 
-priv fn place_dock(a: DockArea, side: Side, frame: layout.Rect, mut old: Placed, mut out: Placed) {
+priv fn place_dock(a: DockArea, side: Side, frame: layout.Rect, mut old: Map<u64, Group>, mut out: Placed) {
     let .Some(d) = a.layout.dock(side) else { return }
     if !(if a.is_compact { a.drawer == .Some(side) } else { dock_shows(a, side) }) { return }
     out.docks.push((side, frame))
@@ -125,15 +130,17 @@ priv fn place_dock(a: DockArea, side: Side, frame: layout.Rect, mut old: Placed,
 priv fn dock_content(a: DockArea, side: Side, frame: layout.Rect) -> layout.Rect {
     let r = frame
     if a.cell is .Some(c) && a.resizable && !a.is_compact {
+        let axis = DockSizing { side }.axis()
+        let taken = cell_along(axis, c).min(axis.length(r))
         match side {
-            .Left => { r.w = (r.w - c.w).max(0.0) }
+            .Left => { r.w -= taken }
             .Right => {
-                r.x += c.w.min(r.w)
-                r.w = (r.w - c.w).max(0.0)
+                r.x += taken
+                r.w -= taken
             }
             .Bottom => {
-                r.y += c.h.min(r.h)
-                r.h = (r.h - c.h).max(0.0)
+                r.y += taken
+                r.h -= taken
             }
         }
     }
@@ -144,33 +151,31 @@ priv fn dock_content(a: DockArea, side: Side, frame: layout.Rect) -> layout.Rect
 }
 
 /// Places the node `n` and all under it in `frame`. `old` has the splits as they were placed before.
-priv fn place_node(a: DockArea, n: DockNode, place: Place, frame: layout.Rect, mut old: Placed, mut out: Placed) {
+priv fn place_node(a: DockArea, n: DockNode, place: Place, frame: layout.Rect, mut old: Map<u64, Group>, mut out: Placed) {
     let .Some(axis) = n.axis() else {
         out.groups.push(GroupFrame { id: n.id, place, frame })
         return
     }
-    let g = Group.new(axis)
-    if (old.splits.find_index { s => s.id == n.id }) is .Some(i) {
-        if old.splits.try_remove(i) is .Some(was) { g = std.mem.replace(mut was.group, Group {}) }
-    }
+    let g = old.remove(n.id) ?? Group.new(axis)
     g.set_axis(axis)
     g.cell = a.cell
     g.has_handles = a.resizable
     // The layout has what the user did to it, except for a drag that goes on.
     if !(a.held is .Some(.Split { id, .. }) && id == n.id) { g.restore([]) }
+    let shows = [shows_any(a, c) for c in n.children]
     let last: Option<u64> = .None
-    for i in 0..n.children.len() { if shows_any(a, n.children[i]) { last = .Some(i) } }
+    for i in 0..shows.len() { if shows[i] { last = .Some(i) } }
     let panels: Vec<Panel> = []
-    for i in 0..n.children.len() {
+    for i in 0..shows.len() {
         // The last one takes the room that the others leave, whatever size it has.
         let size: Option<f64> = if last == .Some(i) { .None } else { n.children[i].size }
-        panels.push(Panel { id: "${n.children[i].id}", size, visible: shows_any(a, n.children[i]) })
+        panels.push(Panel { id: "${n.children[i].id}", size, visible: shows[i] })
     }
     g.set_panels(panels)
     if g.place(layout.Size { w: frame.w, h: frame.h }) is .Some(.Resized { sizes, .. }) { out.ended.push((n.id, sizes.clone())) }
-    for i in 0..n.children.len() {
-        if !panels[i].visible { continue }
-        if g.frame(panels[i].id) is .Some(f) {
+    let frames = g.frames()
+    for i in 0..shows.len() {
+        if shows[i] && frames[i] is .Some(f) {
             place_node(a, n.children[i], place, layout.Rect { x: frame.x + f.x, y: frame.y + f.y, ..f }, mut old, mut out)
         }
     }
@@ -231,11 +236,20 @@ pub fn DockArea.center_frame(a: DockArea) -> layout.Rect {
 // --- Handles ----------------------------------------------------------------
 
 /// The handles there are.
-pub fn DockArea.grips(a: DockArea) -> Vec<DockGrip> {
-    let out: Vec<DockGrip> = []
+pub fn DockArea.grips(a: DockArea) -> Vec<DockGrip> { [g for (g, _) in all_bars(a)] }
+
+/// Every handle, and where it is.
+priv fn all_bars(a: DockArea) -> Vec<(DockGrip, Bar)> {
+    let out: Vec<(DockGrip, Bar)> = []
     if !a.resizable { return move out }
-    for s in a.placed.splits { for at in 0..s.group.handles().len() { out.push(.Split { id: s.id, at }) } }
-    if !a.is_compact { for (side, _) in a.placed.docks { out.push(.Dock(side)) } }
+    for s in a.placed.splits {
+        let at: u64 = 0
+        for b in s.group.handles() {
+            out.push((.Split { id: s.id, at }, b.offset(s.frame.x, s.frame.y)))
+            at += 1
+        }
+    }
+    for (side, _) in a.placed.docks { if a.bar(.Dock(side)) is .Some(b) { out.push((.Dock(side), move b)) } }
     move out
 }
 
@@ -266,11 +280,9 @@ pub fn DockArea.bar(a: DockArea, grip: DockGrip) -> Option<Bar> {
 pub fn DockArea.grip_at(a: DockArea, p: layout.Point, touch: bool) -> Option<DockGrip> {
     let grips: Vec<DockGrip> = []
     let bars: Vec<Bar> = []
-    for g in a.grips() {
-        if a.bar(g) is .Some(b) {
-            grips.push(g)
-            bars.push(b)
-        }
+    for (g, b) in move all_bars(a) {
+        grips.push(g)
+        bars.push(move b)
     }
     if bar_at(bars, p, touch) is .Some(i) { return .Some(grips[i]) }
     .None

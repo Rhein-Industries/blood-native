@@ -65,7 +65,7 @@ pub fn DockArea.press_tab(mut a: DockArea, panel: str, p: layout.Point, touch: b
 }
 
 /// The finger that is down on a tab stayed there for long enough to drag it. Until then its moves scroll
-/// the bar.
+/// the bar, and once they do, `cancel_drag` keeps the tab from being selected when it is lifted.
 pub fn DockArea.hold_tab(mut a: DockArea) {
     let .Some(t) = std.mem.replace(mut a.press, .None) else { return }
     a.press = .Some(TabPress { ready: true, held: true, ..t })
@@ -75,7 +75,7 @@ pub fn DockArea.hold_tab(mut a: DockArea) {
 pub fn DockArea.drag_tab(mut a: DockArea, p: layout.Point) -> bool {
     if a.press is .Some(t) {
         let allowed = if t.from is .Some(id) { a.is_draggable(id) } else { can_drop(a) }
-        if !t.ready || !allowed || (p.x - t.at.x).hypot(p.y - t.at.y) < TAB_SLOP { return false }
+        if !t.ready || !allowed || !((p.x - t.at.x).hypot(p.y - t.at.y) >= TAB_SLOP) { return false }
         a.drag = .Some(TabDrag { panel: t.panel.clone(), from: t.from, pointer: p })
     }
     a.press = .None
@@ -101,7 +101,8 @@ pub fn DockArea.release_tab(mut a: DockArea, p: layout.Point) -> bool {
     move_drag(mut a, p)
     let .Some(d) = std.mem.replace(mut a.drag, .None) else { return false }
     let .Some(to) = d.landing else {
-        if a.window is .Some(w) && w.w > 0.0 && w.h > 0.0 && !contains(w, p) {
+        let outside = a.window is .Some(w) && w.w > 0.0 && w.h > 0.0 && !contains(w, p)
+        if outside && p.x.is_finite() && p.y.is_finite() {
             a.events.push(.DroppedOutside { panel: d.panel.clone(), x: p.x, y: p.y })
         }
         return false
@@ -136,7 +137,7 @@ pub fn DockArea.cancel_drag(mut a: DockArea) -> bool {
 /// while there is an answer, scroll the bar there and tell `scrolled`.
 pub fn DockArea.autoscroll(a: DockArea) -> Option<TabScroll> {
     let .Some(d) = a.drag else { return .None }
-    let .Some(i) = bar_under(a, d.pointer) else { return .None }
+    let .Some((i, true)) = zone_under(a, d.pointer) else { return .None }
     if a.zones[i].strip is .Some(s) && strip_step(s, d.pointer) is .Some(offset) {
         return .Some(TabScroll { group: a.zones[i].group, offset })
     }
@@ -171,35 +172,41 @@ priv fn move_drag(mut a: DockArea, p: layout.Point) {
     a.drag = .Some(move d)
 }
 
-/// The zone whose bar is under `p`, the one in front.
-priv fn bar_under(a: DockArea, p: layout.Point) -> Option<u64> {
-    let found: Option<u64> = .None
-    for i in 0..a.zones.len() { if contains(a.zones[i].bar, p) { found = .Some(i) } }
-    found
+/// The zone under `p`, the one in front, and whether that is its bar. All that a drawer covers is
+/// behind it.
+priv fn zone_under(a: DockArea, p: layout.Point) -> Option<(u64, bool)> {
+    let covered: Option<Side> = .None
+    if a.drawer() is .Some(side) && a.dock_frame(side) is .Some(f) && contains(f, p) { covered = .Some(side) }
+    for n in 0..a.zones.len() {
+        let i = a.zones.len() - 1 - n
+        if covered is .Some(side) {
+            let .Some(group) = a.zones[i].group else { continue }
+            if a.layout.place_of(group) != .Some(.Dock(side)) { continue }
+        }
+        if contains(a.zones[i].bar, p) { return .Some((i, true)) }
+        if a.zones[i].content is .Some(c) && contains(c, p) { return .Some((i, false)) }
+    }
+    .None
 }
 
 priv fn landing_at(a: DockArea, d: TabDrag) -> Option<Landing> {
-    if bar_under(a, d.pointer) is .Some(i) { return landing_in_bar(a, d, a.zones[i]) }
-    for i in 0..a.zones.len() {
-        let z = a.zones[a.zones.len() - 1 - i]
-        let .Some(group) = z.group else { continue }
-        let .Some(content) = z.content else { continue }
-        if !contains(content, d.pointer) { continue }
-        let .Some(n) = a.layout.node(group) else { continue }
-        let edge = edge_at(content, d.pointer)
-        // Its own group has it, and a panel that is alone in its group cannot go beside itself.
-        if d.from == .Some(group) && (edge.is_none() || n.panels.len() == 1) { continue }
-        let target: DockTarget = if edge is .Some(e) { .Beside { node: group, edge: e } } else { .Tabs { group } }
-        return .Some(Landing { target, mark: drop_preview(content, edge) })
-    }
-    .None
+    let .Some((i, on_bar)) = zone_under(a, d.pointer) else { return .None }
+    if on_bar { return landing_in_bar(a, d, a.zones[i]) }
+    let .Some(group) = a.zones[i].group else { return .None }
+    let .Some(content) = a.zones[i].content else { return .None }
+    let .Some(n) = a.layout.node(group) else { return .None }
+    let edge = edge_at(content, d.pointer)
+    // Its own group has it, and a panel that is alone in its group cannot go beside itself.
+    if d.from == .Some(group) && (edge.is_none() || n.panels.len() == 1) { return .None }
+    let target: DockTarget = if edge is .Some(e) { .Beside { node: group, edge: e } } else { .Tabs { group } }
+    .Some(Landing { target, mark: drop_preview(content, edge) })
 }
 
 /// Over the bar `z`: the place before or after the tab that the slot is at, in that tab's group. A bar
 /// shows no hidden panels, and one of a compact area those of several groups.
 priv fn landing_in_bar(a: DockArea, d: TabDrag, z: DropZone) -> Option<Landing> {
     let s = slot_at(z, d.panel, d.pointer)
-    let thick = if a.cell is .Some(c) { bar_axis(z.bar).along(c) } else { DROP_LINE }
+    let thick = if a.cell is .Some(c) { cell_along(bar_axis(z.bar), c) } else { DROP_LINE }
     let mark = slot_line(z, s, thick)
     if s.others.is_empty() {
         // Nothing to go beside: the group takes it, unless it is there already.
@@ -221,7 +228,8 @@ priv fn landing_in_bar(a: DockArea, d: TabDrag, z: DropZone) -> Option<Landing> 
         if p == beside { at = .Some(if after { count + 1 } else { count }) }
         count += 1
     }
-    // Where it is already, there is nothing to show or to do.
-    if at.is_none() || own == at { return .None }
+    // Where it is already, there is nothing to show or to do. That may be on the other side of a panel
+    // that does not show.
+    if at.is_none() || own == at || (own.is_some() && s.own == .Some(s.at)) { return .None }
     .Some(Landing { target: .Tabs { group: n.id, at }, mark, is_line: true })
 }

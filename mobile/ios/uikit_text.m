@@ -3,7 +3,7 @@
 #include "../../desktop/host/appkit_text.m"
 
 @implementation UIFont (BNNames)
-+ (CGFloat)bn_readingSize { return [UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize; }
++ (CGFloat)bn_readingSize { return 14; }
 @end
 @implementation UIColor (BNNames)
 + (UIColor *)bn_selectionColor { return [bn_stage.tintColor ?: UIColor.systemBlueColor colorWithAlphaComponent:0.25]; }

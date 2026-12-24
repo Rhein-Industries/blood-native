@@ -1,14 +1,24 @@
 // Ported from nsh crates/nsh-platform-ios/src/{app,surface,system}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
-/* Tells the app about the surroundings: its size, what the notch and the keyboard take of it, dark
- * and light, the size of letters, and whether anybody looks. */
+/* Tells the app about its place on the screen: its size, what the notch and the keyboard take of it, dark
+ * and light, and whether anybody looks. The bar at the top and the ways in which the screen may turn are
+ * here as well. */
 #import "uikit_controller.h"
 #import "uikit_host.h"
 
 static __weak BNController *shown;
 
+/* What the app has asked for. It says so once, and it holds for the next controller too. */
+static struct {
+    BOOL full, hides;                    /* the bar at the top */
+    UIStatusBarStyle bar;
+    UIUserInterfaceStyle style;
+    UIInterfaceOrientationMask turns;    /* 0: all that the app allows */
+} asked;
+
 @implementation BNController {
     NSData *_saved;
-    BOOL _full;
+    BOOL _watches;                 /* asks how the device is held, while a page says how the screen may turn */
+    UIInterfaceOrientation _usual; /* how the screen stood when that began */
 }
 
 - (instancetype)initWithState:(NSData *)state {
@@ -22,7 +32,9 @@ static __weak BNController *shown;
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.systemBackgroundColor;
     shown = self;
+    self.overrideUserInterfaceStyle = asked.style;
     bn_set_active(UIApplication.sharedApplication.applicationState == UIApplicationStateActive);
+    bn_set_background(UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
     bn_begin(self.view, _saved);
     _saved = nil;
 
@@ -31,12 +43,19 @@ static __weak BNController *shown;
         {UIKeyboardWillChangeFrameNotification, @selector(keyboardMoves:)}, {UIKeyboardWillHideNotification, @selector(keyboardMoves:)},
         {UIApplicationDidBecomeActiveNotification, @selector(toFront:)}, {UIApplicationWillResignActiveNotification, @selector(toBack:)},
         {UIApplicationWillEnterForegroundNotification, @selector(wakes:)}, {UIApplicationDidEnterBackgroundNotification, @selector(rests:)},
+        {UIApplicationWillTerminateNotification, @selector(ends:)}, {UIApplicationDidReceiveMemoryWarningNotification, @selector(runsShort:)},
+        {UIApplicationSignificantTimeChangeNotification, @selector(clockChanged:)}, {NSSystemClockDidChangeNotification, @selector(clockChanged:)}, {NSSystemTimeZoneDidChangeNotification, @selector(clockChanged:)},
+        {UIAccessibilityVoiceOverStatusDidChangeNotification, @selector(factsChanged:)},
         {UIAccessibilityReduceMotionStatusDidChangeNotification, @selector(surroundingsChanged:)}, {NSCurrentLocaleDidChangeNotification, @selector(languageChanged:)},
         {UITextInputCurrentInputModeDidChangeNotification, @selector(surroundingsChanged:)}};
     for (size_t i = 0; i < sizeof heard / sizeof *heard; i++) [all addObserver:self selector:heard[i].what name:heard[i].name object:nil];
     [self registerForTraitChanges:@[UITraitUserInterfaceStyle.class, UITraitAccessibilityContrast.class, UITraitDisplayScale.class, UITraitLayoutDirection.class] withHandler:^(id<UITraitEnvironment> who, UITraitCollection *before) {
         (void)who, (void)before;
         bn_surroundings_changed();
+    }];
+    [self registerForTraitChanges:@[UITraitHorizontalSizeClass.class, UITraitVerticalSizeClass.class] withHandler:^(id<UITraitEnvironment> who, UITraitCollection *before) {
+        (void)who, (void)before;
+        bn_push_facts();
     }];
     /* The size that the user chose for reading, and bold letters. */
     [self registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class, UITraitLegibilityWeight.class] withHandler:^(id<UITraitEnvironment> who, UITraitCollection *before) {
@@ -45,20 +64,41 @@ static __weak BNController *shown;
     }];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self dress:asked.style];
+}
+
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
-    if (!shown) bn_end();
+    if (_watches) [UIDevice.currentDevice endGeneratingDeviceOrientationNotifications];
+    if (!shown) bn_close_stage();
 }
 
 - (void)toFront:(NSNotification *)n { (void)n; bn_set_active(YES); }
 - (void)toBack:(NSNotification *)n { (void)n; bn_set_active(NO); }
-- (void)wakes:(NSNotification *)n { (void)n; bn_rest(NO); bn_run(); }
-- (void)rests:(NSNotification *)n { (void)n; bn_rest(YES); }
+- (void)wakes:(NSNotification *)n {
+    (void)n;
+    bn_rest(NO);
+    bn_set_background(NO);
+    /* iOS lets nothing run in an app that is not seen, so for it the device has slept. */
+    bn_push_woke();
+    bn_push_clock();
+    bn_run();
+}
+/* The app hears of it before it sleeps, for this may be the last that it hears. */
+- (void)rests:(NSNotification *)n { (void)n; bn_set_background(YES); bn_run(); bn_rest(YES); }
+- (void)ends:(NSNotification *)n { (void)n; bn_leave_asked(BN_CLOSE_TERMINATE); }
+- (void)runsShort:(NSNotification *)n { (void)n; bn_forget_images(); }
+/* Some of these come from other threads. */
+- (void)clockChanged:(NSNotification *)n { (void)n; dispatch_async(dispatch_get_main_queue(), ^{ bn_push_clock(); }); }
+- (void)factsChanged:(NSNotification *)n { (void)n; bn_push_facts(); }
 - (void)surroundingsChanged:(NSNotification *)n { (void)n; bn_push_env(); }
 - (void)languageChanged:(NSNotification *)n {
     (void)n;
     NSString *language = NSLocale.preferredLanguages.firstObject;
     if (language) bn_push((BnEvent){.kind = BN_EV_LOCALE, .text = language.UTF8String});
+    bn_push_facts();
 }
 
 /* ---- the keyboard ---- */
@@ -97,15 +137,86 @@ static double covered(CGRect window, CGRect view, CGRect frame) {
 
 /* ---- the bar at the top ---- */
 
-- (BOOL)prefersStatusBarHidden { return _full; }
-- (BOOL)prefersHomeIndicatorAutoHidden { return _full; }
+- (BOOL)prefersStatusBarHidden { return asked.full || asked.hides; }
+- (UIStatusBarStyle)preferredStatusBarStyle { return asked.bar; }
+- (UIStatusBarAnimation)preferredStatusBarUpdateAnimation { return UIStatusBarAnimationFade; }
+- (BOOL)prefersHomeIndicatorAutoHidden { return asked.full; }
 - (void)fill:(BOOL)on {
-    if (_full == on) return;
-    _full = on;
+    if (asked.full == on) return;
+    asked.full = on;
     [self setNeedsStatusBarAppearanceUpdate];
     [self setNeedsUpdateOfHomeIndicatorAutoHidden];
 }
+- (void)bar:(UIStatusBarStyle)style hidden:(BOOL)hidden animated:(BOOL)animated {
+    asked.bar = style;
+    asked.hides = hidden;
+    void (^update)(void) = ^{ [self setNeedsStatusBarAppearanceUpdate]; };
+    if (animated && bn_may_move()) [UIView animateWithDuration:0.25 animations:update]; else update();
+}
+
+/* ---- light and dark ---- */
+
+- (void)dress:(UIUserInterfaceStyle)style {
+    asked.style = style;
+    self.overrideUserInterfaceStyle = style;
+    /* The window of an app that is only this, so that what the system shows in it goes along. */
+    UIWindow *w = self.viewIfLoaded.window;
+    if (w.rootViewController == self) w.overrideUserInterfaceStyle = style;
+}
+
+/* ---- turning ---- */
+
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return asked.turns ?: [super supportedInterfaceOrientations]; }
+
+/* iOS turns the screen when it stands in a way that is no longer allowed, and leaves it as it is when more is
+ * allowed again: that is up to this. */
+- (void)turn:(UIInterfaceOrientationMask)which {
+    if (which == asked.turns) return;
+    UIDevice *device = UIDevice.currentDevice;
+    UIWindowScene *scene = self.viewIfLoaded.window.windowScene;
+    if (which && !_watches) {
+        _watches = YES;
+        _usual = scene ? scene.effectiveGeometry.interfaceOrientation : UIInterfaceOrientationUnknown;
+        [device beginGeneratingDeviceOrientationNotifications];
+    }
+    asked.turns = which;
+    [self setNeedsUpdateOfSupportedInterfaceOrientations];
+    if (which || !_watches) return;
+    _watches = NO;
+    /* As the device is held, which it says only while it is asked to. One that lies flat says nothing. */
+    UIInterfaceOrientation to = _usual;
+    switch (device.orientation) {
+    case UIDeviceOrientationPortrait: to = UIInterfaceOrientationPortrait; break;
+    case UIDeviceOrientationPortraitUpsideDown: to = UIInterfaceOrientationPortraitUpsideDown; break;
+    /* The interface turns against the device. */
+    case UIDeviceOrientationLandscapeLeft: to = UIInterfaceOrientationLandscapeRight; break;
+    case UIDeviceOrientationLandscapeRight: to = UIInterfaceOrientationLandscapeLeft; break;
+    default: break;
+    }
+    [device endGeneratingDeviceOrientationNotifications];
+    UIInterfaceOrientationMask one = (UIInterfaceOrientationMask)1 << to;
+    if (to == UIInterfaceOrientationUnknown || !scene || !(self.supportedInterfaceOrientations & one) || scene.effectiveGeometry.interfaceOrientation == to) return;
+    UIWindowSceneGeometryPreferencesIOS *want = [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:one];
+    [scene requestGeometryUpdateWithPreferences:want errorHandler:^(NSError *e) { (void)e; /* it stays as it is */ }];
+}
 @end
+
+void bn_nothing_asked(void) {
+    bn_set_fullscreen(NO);
+    bn_set_status_bar(0, NO, NO);
+    bn_set_appearance(0);
+    bn_set_orientations(0);
+}
 
 void bn_set_title(NSString *s) { bn_stage.window.windowScene.title = s; }
 void bn_set_fullscreen(BOOL on) { [shown fill:on]; }
+void bn_set_appearance(uint8_t look) { [shown dress:look == 1 ? UIUserInterfaceStyleLight : look == 2 ? UIUserInterfaceStyleDark : UIUserInterfaceStyleUnspecified]; }
+void bn_set_status_bar(uint8_t text, BOOL hidden, BOOL animated) {
+    [shown bar:text == 1 ? UIStatusBarStyleLightContent : text == 2 ? UIStatusBarStyleDarkContent : UIStatusBarStyleDefault hidden:hidden animated:animated];
+}
+
+/* The wire says where the top of the device is, and UIKit where its lower end is, as on phones with a button. */
+void bn_set_orientations(uint32_t which) {
+    [shown turn:(which & BN_PORTRAIT ? UIInterfaceOrientationMaskPortrait : 0) | (which & BN_PORTRAIT_UPSIDE_DOWN ? UIInterfaceOrientationMaskPortraitUpsideDown : 0)
+        | (which & BN_LANDSCAPE_LEFT ? UIInterfaceOrientationMaskLandscapeRight : 0) | (which & BN_LANDSCAPE_RIGHT ? UIInterfaceOrientationMaskLandscapeLeft : 0)];
+}

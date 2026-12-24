@@ -258,5 +258,6 @@ pub fn on_draft(mut s: Draft, move msg: DraftMsg, mut cx: native.Cx<DraftMsg>) {
 | an error boundary | none: a mistake such as reading past the end of a list ends the app, so expected failures belong in the state |
 | cleanup when a component goes | nothing: state kept for a node goes with the node |
 
-A signal updates only what reads it. Here the whole tree is declared again and compared. That costs little for a
-window of a few thousand nodes. For long lists, `base.list` and `base.data_table` declare only the rows in view.
+A signal updates only what reads it. Here the whole tree is declared again and compared. A press took 36 ms
+with 10,000 nodes in the window and 550 ms with 100,000, without the drawing (`checks speed` on a shared cloud machine), so keep to a
+few thousand. For long lists, `base.list` and `base.data_table` declare only the rows in view.

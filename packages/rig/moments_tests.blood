@@ -1,0 +1,216 @@
+/// Messages for a time, a changed value, a part that appears or goes, and the end of a transition.
+namespace rig
+
+priv struct Desk {
+    log: Vec<str> = [], query: str = "", ticking: bool = false, beat: f64 = 1000.0, open: bool = false, swap: bool = false, wide: bool = false,
+    a: u64 = 0, b: u64 = 0, race: bool = false,
+}
+priv enum Did { Type(str), Search, Changed, Stop, Tick, Tock, Faster, Toggle, Swap, Seen(str), Gone(str), Env(f64), Grow, Grown, Late(str), Two, Race, A, B }
+
+priv const FADE: style.Transition = style.Transition { ms: 200.0, props: style.TRANSITION_OPACITY }
+
+priv fn draw_panel(name: str, mut v: native.View<Did>) {
+    v.view(name, style.new()) { mut v =>
+        v.on_appear(.Seen(name.clone()))
+        v.on_gone(.Gone(name.clone()))
+        v.text("t", name)
+    }
+}
+
+impl App<Did> for Desk {
+    fn draw(s: Self, mut v: native.View<Did>) {
+        v.view("page", style.new()) { mut v =>
+            v.field("query", native.Field { text: s.query.clone() }, style.new().h(30.0)) { move t => .Type(move t) }
+            v.on_change("query", s.query, .Changed)
+            v.on_env_change { env => .Env(env.width) }
+            if s.ticking { v.every("tick", s.beat, .Tick); v.every("tock", 2500.0, .Tock) }
+            if s.open { draw_panel(if s.swap { "right" } else { "left" }, mut v) }
+            v.view("box", style.new().h(10.0).opacity(if s.wide { 1.0 } else { 0.5 }).transition(FADE)) { mut _v => () }
+            v.on_transition_end("box", .Grown)
+            if s.race { v.on_change("a", s.a, .B); v.on_change("b", s.b, .A) }
+        }
+        for name in ["stop", "faster", "toggle", "swap", "grow", "two", "race"] {
+            v.button(name, name, match name { "stop" => .Stop, "faster" => .Faster, "toggle" => .Toggle, "swap" => .Swap, "grow" => .Grow, "two" => .Two, _ => .Race })
+        }
+    }
+    fn on(mut s: Self, move msg: Did, mut cx: native.Cx<Did>) {
+        match move msg {
+            .Type(t) => { s.query = move t; cx.after(300.0, .Search, "search") }
+            .Search => s.log.push("search ${s.query}")
+            .Changed => s.log.push("query ${s.query}")
+            .Stop => { cx.stop("search"); s.ticking = false }
+            .Tick => s.log.push("tick ${cx.env.now.to_u64()}")
+            .Tock => s.log.push("tock")
+            .Faster => { s.ticking = true; s.beat = if s.beat == 1000.0 { 100.0 } else { 1000.0 } }
+            .Toggle => s.open = !s.open
+            .Swap => s.swap = !s.swap
+            .Seen(name) => s.log.push("seen $name")
+            .Gone(name) => s.log.push("gone $name")
+            .Env(width) => s.log.push("env $width")
+            .Grow => s.wide = !s.wide
+            .Grown => s.log.push("grown")
+            .Late(what) => s.log.push(move what)
+            // The second is due first, and two without a key do not know of each other.
+            .Two => { cx.after(200.0, .Late("later")); cx.after(100.0, .Late("sooner")); cx.after(0.0, .Late("now")) }
+            .Race => { s.race = true; s.a += 1 }
+            .A => s.a += 1
+            .B => s.b += 1
+        }
+    }
+}
+
+priv fn desk(move s: Desk = Desk {}, env: native.Env = native.Env {}) -> Rig<Desk, Did> needs { native.Gauge } { start<Desk, Did>(move s, env) }
+priv fn type_in(mut r: Rig<Desk, Did>, text: str) needs { native.Gauge } { r.send(native.id(["page", "query"]), .Text(text.clone())) }
+
+test "a timer with a key is put off by the next one and can be stopped" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        type_in(mut r, "a")
+        r.wait(200.0)
+        type_in(mut r, "ab")
+        r.wait(200.0)
+        assert r.app.state.log == ["query a", "query ab"]
+        r.wait(150.0)
+        assert r.app.state.log == ["query a", "query ab", "search ab"]
+        r.wait(1000.0)
+        assert r.app.state.log.len() == 3
+        type_in(mut r, "abc")
+        r.press(["stop"])
+        r.wait(1000.0)
+        assert r.app.state.log == ["query a", "query ab", "search ab", "query abc"]
+        assert r.app.patience(r.now) < 0.0
+    }
+}
+
+test "timers without a key are apart, and come in their order" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        r.press(["two"])
+        assert r.app.state.log == ["now"]
+        r.wait(300.0)
+        assert r.app.state.log == ["now", "sooner", "later"]
+    }
+}
+
+test "every keeps its beat although messages come late" {
+    provide { native.Gauge.Estimate } {
+        let r = desk(Desk { ticking: true })
+        let from = r.now
+        // The host is busy and comes back a little late each time.
+        for _i in 0..5u64 {
+            r.now += 1010.0 - 1.0
+            r.signal(.Idle)
+        }
+        let ticks: Vec<str> = [t.clone() for t in r.app.state.log if t.starts_with("tick")]
+        assert ticks.len() == 5
+        // 50 ms late by now, and still the next one is due on the second.
+        let left = r.app.patience(r.now)
+        assert left > 0.0 && left < 951.0 && (r.now + left - from) % 500.0 == 0.0
+    }
+}
+
+test "what was missed while the computer slept is left out" {
+    provide { native.Gauge.Estimate } {
+        let r = desk(Desk { ticking: true })
+        let from = r.now
+        r.now += 10300.0
+        r.signal(.Idle)
+        assert r.app.state.log.len() == 2
+        // The next one is due on the second again.
+        let left = r.app.patience(r.now)
+        assert left > 0.0 && (r.now + left - from) % 1000.0 == 0.0
+        r.wait(left)
+        assert r.app.state.log.len() == 3
+    }
+}
+
+test "every ends with its declaration and begins anew with another beat" {
+    provide { native.Gauge.Estimate } {
+        let r = desk(Desk { ticking: true })
+        r.press(["faster"])
+        r.wait(350.0)
+        assert r.app.state.log.len() == 3
+        r.press(["stop"])
+        r.wait(5000.0)
+        assert r.app.state.log.len() == 3
+        // The time without it does not count.
+        r.press(["faster"])
+        assert r.app.state.log.len() == 3
+    }
+}
+
+test "a value tells when it changed, whoever did it" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        assert r.app.state.log.is_empty()
+        r.app.state.query = "from outside"
+        r.signal(.Env(native.Env {}))
+        assert r.app.state.log == ["query from outside"]
+        r.signal(.Env(native.Env {}))
+        assert r.app.state.log.len() == 1
+    }
+}
+
+test "values that change each other do not hold up the app" {
+    provide { native.Gauge.Estimate } {
+        let r = desk(Desk { race: true })
+        r.press(["race"])
+        assert r.app.state.a > 1 && r.app.state.a < 20
+        r.press(["toggle"])
+        assert r.app.state.open
+    }
+}
+
+test "changed surroundings are told, and the time is none" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        r.wait(5000.0)
+        r.press(["toggle"])
+        assert r.app.state.log == ["seen left"]
+        r.signal(.Env(native.Env { width: 320.0 }))
+        assert r.app.state.log == ["seen left", "env 320.0"]
+        r.tell([.ScreenReader(true), .Languages(["de"])])
+        assert r.app.state.log.len() == 3
+        r.tell([.ScreenReader(true)])
+        r.set_time(1.0e12)
+        assert r.app.state.log.len() == 3
+        r.tell([.Languages(["fr"])])
+        assert r.app.state.log.len() == 4
+    }
+}
+
+test "a part tells when it appears and when it is gone" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        r.press(["toggle"])
+        assert r.app.state.log == ["seen left"]
+        r.press(["swap"])
+        assert r.app.state.log == ["seen left", "gone left", "seen right"] || r.app.state.log == ["seen left", "seen right", "gone left"]
+        r.press(["toggle"])
+        assert r.app.state.log.len() == 4 && r.app.state.log[3] == "gone right"
+        r.press(["toggle"])
+        assert r.app.state.log.len() == 5 && r.app.state.log[4] == "seen right"
+        assert !r.app.state.log.contains("grown")
+    }
+}
+
+test "the end of a transition is told once, and at once with less motion" {
+    provide { native.Gauge.Estimate } {
+        let r = desk()
+        r.press(["grow"])
+        r.wait(150.0)
+        // Overtaken: there is one end, of the second.
+        r.press(["grow"])
+        r.wait(150.0)
+        assert r.app.state.log.is_empty()
+        r.wait(100.0)
+        assert r.app.state.log == ["grown"]
+        r.wait(1000.0)
+        assert r.app.state.log == ["grown"]
+
+        let still = desk(Desk {}, native.Env { reduced_motion: true })
+        still.press(["grow"])
+        still.wait(0.0)
+        assert still.app.state.log == ["grown"]
+    }
+}

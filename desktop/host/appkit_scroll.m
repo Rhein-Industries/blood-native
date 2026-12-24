@@ -93,6 +93,9 @@ static NSPoint speed_of(BNView *v) { return bn_now() - v->went_at > STALE ? NSMa
 void bn_say_scrolling(BNView *v) {
     if (!v->holder) return;
     NSPoint p = bn_scrolled(v), in = within(p, farthest(v)), past = NSMakePoint(p.x - in.x, p.y - in.y);
+    /* AppKit rests on whole pixels, which may be a little past the end. */
+    if (fabs(past.x) < 0.6) past.x = 0;
+    if (fabs(past.y) < 0.6) past.y = 0;
     /* AppKit brings back by itself what was pulled past its edge. */
     uint8_t how = v->moved_by == BN_SCROLL_REST && (v->glide.kind || past.x != 0 || past.y != 0) ? BN_SCROLL_GLIDE : v->moved_by;
     if (!(v->wants & BN_WANTS_SCROLL_STATE)) { v->told_by = BN_SCROLL_REST; v->told_past = NSMakePoint(0, 0); return; }

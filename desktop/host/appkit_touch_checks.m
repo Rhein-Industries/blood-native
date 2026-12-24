@@ -184,6 +184,10 @@ static void scroll_states(void) {
     roll_by(0, NSEventPhaseEnded, 0);
     [clip setBoundsOrigin:NSMakePoint(0, 0)]; run(100);
     CHECK(number_of(BN_EV_SCROLLING) >= 1); CHECK(nth(BN_EV_SCROLLING, number_of(BN_EV_SCROLLING) - 1)->code == BN_SCROLL_REST); CHECK(nth(BN_EV_SCROLLING, number_of(BN_EV_SCROLLING) - 1)->b == 0);
+    /* Less than a pixel is nothing. */
+    [clip setBoundsOrigin:NSMakePoint(0, -0.3)]; run(1);
+    CHECK(number_of(BN_EV_SCROLLING) == 0);
+    [clip setBoundsOrigin:NSMakePoint(0, 0)];
 #endif
 }
 

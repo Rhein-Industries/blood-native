@@ -889,6 +889,7 @@ static void mouse_down(NSEvent *e) {
     if (e.modifierFlags & NSEventModifierFlagControl && context(e)) return;
     BNView *claims = nil, *focus = nil, *hit = bn_hit(e.locationInWindow), *follows = pointer.drags ?: follower(hit);
     pointer.down |= MAIN;
+    pointer.from = e.locationInWindow;
     by_keys = by_tab = NO;
     /* A press on a disabled view is not meant for what is around it. */
     if (!hit) { leave_field(nil); return; }
@@ -917,7 +918,6 @@ static void mouse_down(NSEvent *e) {
      * what is around it may want. */
     if (carries && e.clickCount == 2) { click_title(); return; }
     pointer.carries = carries;
-    pointer.from = e.locationInWindow;
     if (focus) bn_focus(focus);
     else if (!claims && !follows && !carries) leave_field(hit);
     if (claims && pressable(claims)) {

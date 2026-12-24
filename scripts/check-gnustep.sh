@@ -52,7 +52,15 @@ module=checks.main out=
 if [ "${1:-}" = --app ]; then module=$2 out=$(realpath -m "$3"); fi
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# GNUstep starts helpers that outlive the programs. Those of this run have its folder as TEMP.
+finish() {
+    local p
+    for p in /proc/[0-9]*; do
+        if grep -qzxF "TEMP=$work/tmp" "$p/environ" 2>/dev/null; then kill -KILL "${p#/proc/}" 2>/dev/null || true; fi
+    done
+    rm -rf "$work"
+}
+trap finish EXIT
 cp -r ./*/ workspace.blood "$work"
 export PATH=$root/bin:$PATH LD_LIBRARY_PATH=$root/lib
 

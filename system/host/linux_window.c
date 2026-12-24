@@ -24,6 +24,9 @@ typedef struct {
 static GtkWindow *window;
 static State told = {.x = NAN, .y = NAN, .display = ""};
 static guint resting, telling; /* the timer for a window that moves, and the one for the displays */
+static gboolean putting;       /* the placement `put` waits until the window has its normal mode */
+static guint put_soon;
+static State put;
 static double wanted_x = NAN, wanted_y; /* where it goes as it shows */
 
 GtkWindow *app_window(void) { return window; }
@@ -62,8 +65,8 @@ static double monitor_scale(GdkMonitor *m) {
 
 #ifdef GDK_WINDOWING_X11
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-/* A property of the root window that is a list of numbers. The caller frees it with XFree. */
-static long *root_numbers(GdkDisplay *display, const char *name, unsigned long *count) {
+/* A property of an X11 window that is a list of numbers. The caller frees it with XFree. */
+static long *numbers_of(GdkDisplay *display, Window of, const char *name, unsigned long *count) {
     Display *x = gdk_x11_display_get_xdisplay(display);
     Atom type;
     int format;
@@ -71,7 +74,7 @@ static long *root_numbers(GdkDisplay *display, const char *name, unsigned long *
     unsigned char *data = NULL;
     *count = 0;
     gdk_x11_display_error_trap_push(display);
-    int got = XGetWindowProperty(x, gdk_x11_display_get_xrootwindow(display), gdk_x11_get_xatom_by_name_for_display(display, name), 0,
+    int got = XGetWindowProperty(x, of, gdk_x11_get_xatom_by_name_for_display(display, name), 0,
                                  4096, False, XA_CARDINAL, &type, &format, count, &left, &data);
     if (gdk_x11_display_error_trap_pop(display) || got != Success || type != XA_CARDINAL || format != 32) *count = 0;
     return (long *)data;
@@ -81,7 +84,8 @@ static long *root_numbers(GdkDisplay *display, const char *name, unsigned long *
  * says too little where a panel is not at the outer edge. */
 static void work_area(GdkDisplay *display, double scale, GdkRectangle *at) {
     unsigned long desktops, areas;
-    long *current = root_numbers(display, "_NET_CURRENT_DESKTOP", &desktops), *area = root_numbers(display, "_NET_WORKAREA", &areas);
+    Window root = gdk_x11_display_get_xrootwindow(display);
+    long *current = numbers_of(display, root, "_NET_CURRENT_DESKTOP", &desktops), *area = numbers_of(display, root, "_NET_WORKAREA", &areas);
     unsigned long from = desktops > 0 && current[0] >= 0 ? (unsigned long)current[0] * 4 : 0;
     if (from + 4 > areas) from = 0;
     if (areas >= 4) {
@@ -184,7 +188,23 @@ static void on_monitors(GListModel *monitors, guint at, guint removed, guint add
 
 /* --- Where the window is --- */
 
-/* The place of the window's top left corner on the screen, without its shadow. */
+/* How far the frame that a window manager put around the window goes beyond it: left, right, top, bottom, in
+ * points. Nothing where GTK draws the title bar, which is a part of the window then. */
+static void frame_edges(double edges[4]) {
+    for (int i = 0; i < 4; i++) edges[i] = 0;
+#ifdef GDK_WINDOWING_X11
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    GdkSurface *surface = x11_surface();
+    if (!surface) return;
+    unsigned long count;
+    long *all = numbers_of(gdk_surface_get_display(surface), gdk_x11_surface_get_xid(surface), "_NET_FRAME_EXTENTS", &count);
+    for (int i = 0; count == 4 && i < 4; i++) edges[i] = all[i] / x11_scale();
+    if (all) XFree(all);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+#endif
+}
+
+/* The place of the window's top left corner on the screen, with its title bar and without its shadow. */
 static gboolean place_now(double *x, double *y) {
 #ifdef GDK_WINDOWING_X11
     G_GNUC_BEGIN_IGNORE_DEPRECATIONS
@@ -199,8 +219,10 @@ static gboolean place_now(double *x, double *y) {
                                           gdk_x11_display_get_xrootwindow(display), 0, 0, &at_x, &at_y, &child);
         if (gdk_x11_display_error_trap_pop(display) || !same) return FALSE;
         gtk_native_get_surface_transform(GTK_NATIVE(window), &shadow_x, &shadow_y);
-        *x = at_x / scale + shadow_x;
-        *y = at_y / scale + shadow_y;
+        double edges[4];
+        frame_edges(edges);
+        *x = at_x / scale + shadow_x - edges[0];
+        *y = at_y / scale + shadow_y - edges[2];
         return TRUE;
     }
     G_GNUC_END_IGNORE_DEPRECATIONS
@@ -249,9 +271,13 @@ static State state_now(void) {
     s.focused = gtk_window_is_active(window);
     s.scale = surface ? gdk_surface_get_scale(surface) : 1;
     s.at_x = s.at_y = s.at_width = s.at_height = NAN;
-    if (s.visible && place_now(&s.at_x, &s.at_y)) {
-        s.at_width = gtk_widget_get_width(GTK_WIDGET(window));
-        s.at_height = gtk_widget_get_height(GTK_WIDGET(window));
+    /* A window that just came has no size yet. */
+    width = gtk_widget_get_width(GTK_WIDGET(window)), height = gtk_widget_get_height(GTK_WIDGET(window));
+    if (s.visible && width > 0 && height > 0 && place_now(&s.at_x, &s.at_y)) {
+        double edges[4];
+        frame_edges(edges);
+        s.at_width = width + edges[0] + edges[1];
+        s.at_height = height + edges[2] + edges[3];
         if (s.mode == NORMAL) s.x = s.at_x, s.y = s.at_y;
     }
     if (surface && s.visible) s.display = monitor_id(gdk_display_get_monitor_at_surface(gdk_surface_get_display(surface), surface));
@@ -264,7 +290,6 @@ static void out_place(Out *o, double x) {
 }
 
 static void tell_window(State s) {
-    g_clear_handle_id(&resting, g_source_remove);
     told = s;
     Out *o = event(BN_TELL_WINDOW, "");
     out_u8(o, s.mode);
@@ -278,31 +303,48 @@ static void tell_window(State s) {
     tell(o);
 }
 
+static gboolean same_place(const State *a, const State *b) {
+    return a->width == b->width && a->height == b->height && same_number(a->x, b->x) && same_number(a->y, b->y) &&
+           same_number(a->at_x, b->at_x) && same_number(a->at_y, b->at_y) && same_number(a->at_width, b->at_width) &&
+           same_number(a->at_height, b->at_height);
+}
+
 static gboolean on_rest(gpointer data) {
     (void)data;
     resting = 0;
-    tell_window(state_now());
+    State s = state_now();
+    if (!same_place(&s, &told)) tell_window(s);
     return G_SOURCE_REMOVE;
 }
 
-static void look_again(void) {
-    State s = state_now();
-    if (s.mode != told.mode || s.minimized != told.minimized || s.visible != told.visible || s.focused != told.focused ||
-        s.display != told.display || s.scale != told.scale) {
-        tell_window(s);
-        return;
-    }
-    if (s.width == told.width && s.height == told.height && same_number(s.x, told.x) && same_number(s.y, told.y) &&
-        same_number(s.at_x, told.at_x) && same_number(s.at_y, told.at_y) && same_number(s.at_width, told.at_width) &&
-        same_number(s.at_height, told.at_height))
-        return;
-    /* Dragging an edge changes the size many times a second. */
+/* Dragging an edge changes the size many times a second. */
+static void tell_later(void) {
     g_clear_handle_id(&resting, g_source_remove);
     resting = g_timeout_add(300, on_rest, NULL);
 }
 
+static void put_now(void);
+
+static void look_again(void) {
+    State s = state_now();
+    if (putting && !put_soon && s.mode == NORMAL) put_now();
+    if (s.mode != told.mode || s.minimized != told.minimized || s.visible != told.visible || s.focused != told.focused ||
+        s.display != told.display || s.scale != told.scale) {
+        gboolean rests = same_place(&s, &told);
+        tell_window(s);
+        /* A new mode or a window that comes gets its size and its place in several steps. */
+        if (!rests) tell_later();
+    } else if (!same_place(&s, &told)) {
+        tell_later();
+    }
+}
+
 static void on_change(GObject *of, GParamSpec *what, gpointer data) {
     (void)of, (void)what, (void)data;
+    look_again();
+}
+static void on_size(GdkSurface *surface, int width, int height, gpointer data) {
+    (void)surface, (void)width, (void)height, (void)data;
     look_again();
 }
 static void on_monitor_change(GdkSurface *surface, GdkMonitor *monitor, gpointer data) {
@@ -334,6 +376,7 @@ static gboolean on_mapped(gpointer data) {
         move_to(x, wanted_y);
     }
     look_again();
+    tell_later();
     return G_SOURCE_REMOVE;
 }
 static void on_map(GtkWidget *widget, gpointer data) {
@@ -373,12 +416,21 @@ void bn_sys_opened(const double *place, size_t len) {
     if (surface) {
         g_signal_connect(surface, "notify::state", G_CALLBACK(on_change), NULL);
         g_signal_connect(surface, "notify::scale", G_CALLBACK(on_change), NULL);
+        /* After GTK, which gives the window its size there. */
+        g_signal_connect_after(surface, "layout", G_CALLBACK(on_size), NULL);
         g_signal_connect(surface, "enter-monitor", G_CALLBACK(on_monitor_change), NULL);
         g_signal_connect(surface, "leave-monitor", G_CALLBACK(on_monitor_change), NULL);
     }
 #ifdef GDK_WINDOWING_X11
     G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-    if (GDK_IS_X11_DISPLAY(display)) g_signal_connect(display, "xevent", G_CALLBACK(on_x11_event), NULL);
+    if (GDK_IS_X11_DISPLAY(display)) {
+        /* Changes of the root window's properties, besides what GDK hears of it already. */
+        XWindowAttributes root;
+        Display *x = gdk_x11_display_get_xdisplay(display);
+        Window of = gdk_x11_display_get_xrootwindow(display);
+        if (XGetWindowAttributes(x, of, &root)) XSelectInput(x, of, root.your_event_mask | PropertyChangeMask);
+        g_signal_connect(display, "xevent", G_CALLBACK(on_x11_event), NULL);
+    }
     G_GNUC_END_IGNORE_DEPRECATIONS
 #endif
     GListModel *monitors = gdk_display_get_monitors(display);
@@ -397,6 +449,8 @@ void bn_sys_window(double *place, size_t len) {
 void window_stop(void) {
     g_clear_handle_id(&resting, g_source_remove);
     g_clear_handle_id(&telling, g_source_remove);
+    g_clear_handle_id(&put_soon, g_source_remove);
+    putting = FALSE;
 }
 
 /* --- What the app wants of it --- */
@@ -422,6 +476,22 @@ static void set_size(double width, double height) {
     gtk_window_set_default_size(window, isnan(width) ? old_width : (int)CLAMP(round(width), 1, 30000),
                                 isnan(height) ? old_height : (int)CLAMP(round(height), 1, 30000));
 }
+
+/* Size and place, then the mode that covers them. */
+static gboolean do_put(gpointer data) {
+    (void)data;
+    put_soon = 0;
+    putting = FALSE;
+    if (!window) return G_SOURCE_REMOVE;
+    set_size(put.width, put.height);
+    /* Known now, for a mode that covers it at once. */
+    if (!isnan(put.x) && !isnan(put.y) && move_to(put.x, put.y)) told.x = put.x, told.y = put.y;
+    if (put.mode != NORMAL) set_mode(put.mode);
+    return G_SOURCE_REMOVE;
+}
+
+/* The window manager gives a window its old size as it leaves another mode, and that comes a little later. */
+static void put_now(void) { put_soon = g_timeout_add(60, do_put, NULL); }
 
 /* Puts it into the middle of the display `id`, or of the one it is on. */
 static gboolean center(const char *id) {
@@ -468,13 +538,13 @@ static void change_window(const char *tag, In *in) {
         break;
     }
     case PLACEMENT: {
-        uint8_t mode = in_u8(in);
-        double width = in_f64(in), height = in_f64(in), x = in_place(in), y = in_place(in);
-        /* A size counts for the mode that is normal, so that comes first. */
-        if (mode == NORMAL) set_mode(NORMAL);
-        set_size(width, height);
-        if (!isnan(x) && !isnan(y)) move_to(x, y);
-        if (mode != NORMAL) set_mode(mode);
+        put.mode = in_u8(in);
+        put.width = in_f64(in), put.height = in_f64(in), put.x = in_place(in), put.y = in_place(in);
+        /* A size counts for the normal mode, so that comes first. A window that does not show has none yet. */
+        gboolean covers = gtk_window_is_maximized(window) || gtk_window_is_fullscreen(window);
+        set_mode(NORMAL);
+        putting = covers && gtk_widget_get_mapped(GTK_WIDGET(window));
+        if (!putting) do_put(NULL);
         break;
     }
     case CENTER: {

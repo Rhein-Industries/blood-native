@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks the package `system` against a desktop made of stand-ins: a bus, a screen and a home folder of
 # their own. Needs dbus, Xvfb, xdotool and python3-gi, xclip for the clipboard of other apps, and
-# openbox and xprop for the place and the mode of the window.
+# openbox, xprop and xwininfo for the place and the mode of the window.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=$(mktemp -d)

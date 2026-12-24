@@ -919,6 +919,16 @@ check("the rest is the desktop's", "Done" in app.answer("n", "notify", "n", "Sti
 app.ask("quit")
 until(lambda: app.process.poll() is not None)
 
+count = portal.count("PickColor")
+app = App("--around")
+until(windows)
+settle(500)
+check("one in C picks colors", app.answer("ink", "color", "ink") == f"Color {{ tag: ink, color: Option.Some {{ value: Color {{ rgba: {0x00FF00FF} }} }} }}", app.lines[-2:])
+check("and the desktop is not asked", portal.count("PickColor") == count, portal.calls[-1:])
+check("a shared text comes in", app.hears("^Shared { 0: SharedText { text: Look, subject: At } }"), app.lines[-1:])
+app.ask("quit")
+until(lambda: app.process.poll() is not None)
+
 # --- An app that starts hidden ---
 
 app = App("--hidden")
@@ -955,12 +965,23 @@ def told(*parts):
     return until(lambda: all(part in state() for part in parts), 4)
 
 
+def edges():
+    """How far the frame around the window goes beyond it: left, right, top, bottom."""
+    out = subprocess.run(["xprop", "-id", windows()[0], "_NET_FRAME_EXTENTS"], capture_output=True, text=True).stdout
+    return [int(n) for n in re.findall(r"\d+", out)] or [0, 0, 0, 0]
+
+
 def place():
-    out = subprocess.run(["xdotool", "getwindowgeometry", "--shell", windows()[0]], capture_output=True, text=True).stdout
-    return tuple(int(re.search(rf"^{name}=(-?\d+)", out, re.M)[1]) for name in ("X", "Y", "WIDTH", "HEIGHT"))
+    """Where the window is, with its title bar, and its size without."""
+    if not windows():
+        return None
+    out = subprocess.run(["xwininfo", "-id", windows()[0]], capture_output=True, text=True).stdout
+    x, y, w, h = (int(re.search(rf"{name}: +(-?\d+)", out)[1]) for name in ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height"))
+    left, _, top, _ = edges()
+    return x - left, y - top, w, h
 
 
-if shutil.which("openbox"):
+if shutil.which("openbox") and shutil.which("xwininfo"):
     manager = subprocess.Popen(["openbox", "--sm-disable"], stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     settle(1000)
     os.remove(kept)
@@ -969,19 +990,22 @@ if shutil.which("openbox"):
     settle(1000)
     check("the app hears of its window", told("visible: true", "focused: true", "minimized: false", "mode: WindowMode.Normal", "width: 420", "height: 360"), state())
     shown_at = place()
-    check("and where it is", told(f"frame: Option.Some {{ value: Rect {{ x: {shown_at[0]}, y: {shown_at[1]}, w: 420, h: 360"), (shown_at, state()))
+    left, right, top, bottom = edges()
+    wide, high = left + right, top + bottom
+    check("and where it is", told(f"frame: Option.Some {{ value: Rect {{ x: {shown_at[0]}, y: {shown_at[1]}, w: {420 + wide}, h: {360 + high}"), (shown_at, state()))
     check("and of the display", re.search(r"^Event.Displays { 0: \[Display { id: .+ bounds: Rect { x: 0, y: 0, w: 1000, h: 800 }, work: Rect { x: 0, y: 0, w: 1000, h: 800 }, main: true, scale: 1,", app.displays[-1]), app.displays)
     check("it is put into a place", "Done" in app.answer("w", "window", "w", "bounds", "200", "150", "500", "300") and until(lambda: place() == (200, 150, 500, 300)), (place(), state()))
-    check("and says so when it rests", told("width: 500", "height: 300", "x: Option.Some { value: 200 }", "y: Option.Some { value: 150 }", "w: 500, h: 300"), state())
+    check("and says so when it rests", told("width: 500", "height: 300", "x: Option.Some { value: 200 }", "y: Option.Some { value: 150 }", f"w: {500 + wide}, h: {300 + high}"), state())
     app.answer("w", "window", "w", "bounds", "", "160")
     check("what is not given stays", until(lambda: place() == (200, 160, 500, 300)), place())
     app.answer("w", "window", "w", "bounds", "", "", "520")
     check("also when only a size is", until(lambda: place() == (200, 160, 520, 300)), place())
     check("no window is as wide as nothing", "Refusal.Invalid" in app.answer("w", "window", "w", "bounds", "", "", "0"), app.lines[-1:])
-    check("it goes to the middle", "Done" in app.answer("w", "window", "w", "center") and until(lambda: place() == (240, 250, 520, 300)), place())
-    told("x: Option.Some { value: 240 }")
+    middle = ((1000 - 520 - wide + 1) // 2, (800 - 300 - high + 1) // 2, 520, 300)
+    check("it goes to the middle", "Done" in app.answer("w", "window", "w", "center") and until(lambda: place() == middle), (place(), middle))
+    told(f"x: Option.Some {{ value: {middle[0]} }}")
     check("it fills the screen", "Done" in app.answer("w", "window", "w", "maximized") and told("mode: WindowMode.Maximized", "w: 1000, h: 800"), state())
-    check("and keeps where it goes back to", "width: 520, height: 300, x: Option.Some { value: 240 }, y: Option.Some { value: 250 }" in state(), state())
+    check("and keeps where it goes back to", f"width: 520, height: 300, x: Option.Some {{ value: {middle[0]} }}, y: Option.Some {{ value: {middle[1]} }}" in state(), state())
     count = len(app.window)
     app.answer("w", "window", "w", "maximized")
     settle(500)
@@ -989,7 +1013,7 @@ if shutil.which("openbox"):
     app.answer("w", "window", "w", "full-screen")
     check("full screen is another mode", told("mode: WindowMode.FullScreen"), state())
     app.answer("w", "window", "w", "normal")
-    check("and it goes back", told("mode: WindowMode.Normal") and until(lambda: place() == (240, 250, 520, 300)), (place(), state()))
+    check("and it goes back", told("mode: WindowMode.Normal") and until(lambda: place() == middle), (place(), state()))
     app.answer("w", "window", "w", "maximized")
     told("mode: WindowMode.Maximized")
     app.answer("w", "window", "w", "minimize")
@@ -997,13 +1021,13 @@ if shutil.which("openbox"):
     app.answer("w", "window", "w", "restore")
     check("and comes back in the mode it had", told("minimized: false", "visible: true", "focused: true", "mode: WindowMode.Maximized"), state())
     app.answer("w", "put", "w", "400", "200", "30", "40")
-    check("a kept placement is given back", told("mode: WindowMode.Normal", "width: 400, height: 200, x: Option.Some { value: 30 }, y: Option.Some { value: 40 }") and place() == (30, 40, 400, 200), (place(), state()))
+    check("a kept placement is given back", told("mode: WindowMode.Normal", "width: 400, height: 200, x: Option.Some { value: 30 }, y: Option.Some { value: 40 }", f"w: {400 + wide}, h: {200 + high}") and place() == (30, 40, 400, 200), (place(), state()))
     app.answer("w", "put", "w", "400", "200", "5000", "40", "maximized")
     check("fitted to the displays there are", told("mode: WindowMode.Maximized", "width: 400, height: 200, x: Option.Some { value: 300 }, y: Option.Some { value: 300 }"), state())
     app.answer("w", "window", "w", "normal")
     told("mode: WindowMode.Normal")
     subprocess.run(["xdotool", "windowmove", windows()[0], "70", "90"])
-    check("a move by the person is heard", told("x: Option.Some { value: 70 }, y: Option.Some { value: 90 }"), state())
+    check("a move by the person is heard", told("x: Option.Some { value: 70 }, y: Option.Some { value: 90 }", "w: "), state())
     app.answer("w", "hide", "w")
     check("a hidden window is not visible", told("visible: false", "minimized: false", "frame: Option.None"), state())
     app.answer("w", "show", "w")
@@ -1013,7 +1037,8 @@ if shutil.which("openbox"):
     subprocess.run(["xprop", "-root", "-f", "_NET_WORKAREA", "32c", "-set", "_NET_WORKAREA", "0, 30, 1000, 770"])
     check("a panel that takes a part of the screen is heard of", until(lambda: len(app.displays) > count) and "work: Rect { x: 0, y: 30, w: 1000, h: 770 }" in app.displays[-1], app.displays[-1])
     app.answer("w", "window", "w", "center")
-    check("the middle is that of the rest", until(lambda: place() == (300, 315, 400, 200)), place())
+    middle = ((1000 - 400 - wide + 1) // 2, 30 + (770 - 200 - high + 1) // 2, 400, 200)
+    check("the middle is that of the rest", until(lambda: place() == middle), (place(), middle))
     subprocess.run(["xprop", "-root", "-f", "_NET_WORKAREA", "32c", "-set", "_NET_WORKAREA", "0, 0, 1000, 800"])
     app.answer("w", "window", "w", "bounds", "111", "122", "500", "420")
     told("x: Option.Some { value: 111 }", "width: 500")
@@ -1029,7 +1054,7 @@ if shutil.which("openbox"):
     manager.terminate()
     manager.wait()
 else:
-    print("left out: the window's place and mode, which need openbox")
+    print("left out: the window's place and mode, which need openbox and xwininfo")
 
 check("nothing went wrong inside", not trouble, trouble)
 print(f"{passed} passed, {failed} failed")

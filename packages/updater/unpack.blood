@@ -8,8 +8,9 @@ priv const MAX_UNPACKED: u64 = 17_179_869_184
 ///
 /// An entry or link that leaves its place fails the whole archive, and nothing is written outside
 /// `into`. Of the modes only the executable bit is kept, so nothing arrives setuid or writable by
-/// others. AppleDouble files (`._<name>`), which macOS's `tar` adds, are left out: beside the app
-/// they are a second entry, in it they break its signature.
+/// others. What macOS's `tar` and Finder add for extended attributes, `._<name>` and `__MACOSX/`, is
+/// left out: beside the app it would be a second entry, and in the app it would break the signature.
+/// Every file is on the disk, not only in its cache, when this returns.
 priv fn unpack(archive: str, into: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let file = std.sys.Fs.open(archive, .Read)?
     defer std.sys.Fs.close_quiet(move file)
@@ -30,8 +31,26 @@ priv struct Link { path: str, target: str }
 priv fn make_links(links: Vec<Link>, into: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     for link in links { if !stays_inside(link.path, link.target) { fail cannot_unpack("the link ${link.path} leaves the app") } }
     for link in links {
-        make_parent(into, link.path)?
+        make_link_parent(into, link.path)?
         std.sys.Fs.symlink(link.target, "$into/${link.path}")?
+    }
+}
+
+/// The directories above the link at `path`. None may be a link made before: what is made through one
+/// is somewhere else than its path says, so [[stays_inside]] knows nothing about it.
+priv fn make_link_parent(into: str, path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let parts = std.text.split(path, "/")
+    let at = into.clone()
+    for i in 0..parts.len() - 1 {
+        at.push("/${parts[i]}")
+        let info = std.sys.Fs.stat(at) catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                std.sys.Fs.make_dir_all(at)?
+                continue
+            },
+            _ => ?,
+        }
+        if !(info.kind is .Dir) { fail cannot_unpack("the link $path is under something that is not a directory") }
     }
 }
 
@@ -53,7 +72,9 @@ priv fn stays_inside(path: str, target: str) -> bool {
     depth >= 1
 }
 
-priv fn is_apple_double(path: str) -> bool { (std.path.file_name(path) ?? "").starts_with("._") }
+/// Whether macOS added `path` for the extended attributes of a file: a tar has them beside it, a zip
+/// in a directory of their own.
+priv fn is_apple_double(path: str) -> bool { path.starts_with("__MACOSX/") || (std.path.file_name(path) ?? "").starts_with("._") }
 
 priv fn make_parent(into: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let slash = path.rfind("/") catch { std.NotFound {} => return }
@@ -111,6 +132,7 @@ priv fn unpack_tar(file: std.os.Fd, gzip: bool, into: str) needs { std.sys.Fs } 
                         let out = new_file(into, header.path, header.mode & 0o111 != 0)?
                         defer std.sys.Fs.close_quiet(move out)
                         copy_entry(mut reader, mut src, file, out)?
+                        std.sys.Fs.sync(out, .Ordered)?
                     },
                 }
             },
@@ -164,6 +186,7 @@ priv fn unpack_zip(bytes: [u8], into: str) needs { std.sys.Fs } fails { Error, s
         let out = new_file(into, path, mode & 0o111 != 0)?
         defer std.sys.Fs.close_quiet(move out)
         std.sys.Fs.write_all(out, data)?
+        std.sys.Fs.sync(out, .Ordered)?
     }
     make_links(links, into)?
 }

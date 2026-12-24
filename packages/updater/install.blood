@@ -29,6 +29,8 @@ pub fn Installation.install(app: Installation, archive: str) -> str needs { std.
 /// isn't touched. Several may wait at once.
 ///
 /// The archive holds one directory or `.app`. For an app that is one file it's the new file itself.
+/// Each file is flushed to the disk, so an app of ten thousand files takes some seconds. Don't call it
+/// where the app draws.
 pub fn Installation.stage(app: Installation, archive: str) -> Staged needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let scratch = make_scratch(app)?
     errdefer { let _ = try_remove(scratch) }
@@ -102,16 +104,26 @@ priv fn single_entry(dir: str) -> str needs { std.sys.Fs } fails { Error, std.sy
 
 /// Copies the program at `from` to `to`, if it can take the place of the one at `old`.
 priv fn copy_program(from: str, to: str, old: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let bytes = std.sys.Fs.read(from)?
-    let new_kind = arch_of(bytes)
+    let head = program_head(from)?
+    let new_kind = arch_here(head)
     if new_kind is .None { fail Error.Install { why: "the new app is not a program" } }
-    let had = std.sys.Fs.read(old)?
-    if new_kind != arch_of(had) || is_app_image(bytes) != is_app_image(had) {
+    let had = program_head(old)?
+    if new_kind != arch_here(had) || is_app_image(head) != is_app_image(had) {
         fail Error.Install { why: "the new app is another kind of program than the installed one" }
     }
+    let source = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
     let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, 0o755)?
     defer std.sys.Fs.close_quiet(move file)
-    std.sys.Fs.write_all(file, bytes)?
+    let at: u64 = 0
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let count = std.sys.Fs.read_at(source, at, CHUNK, mut chunk)?
+        if count == 0 { break }
+        std.sys.Fs.write_all(file, chunk.view_of())?
+        at += count
+    }
     std.sys.Fs.sync(file, .Ordered)?
 }
 
@@ -134,17 +146,22 @@ priv fn only_executable(new: str, dir: str) -> str needs { std.sys.Fs } fails { 
     let prefix = if dir == "" { "" } else { "$dir/" }
     let found: Vec<str> = []
     for entry in std.sys.Fs.list("$new/$dir") ?? [] {
-        if is_executable("$new/$prefix${entry.name}") { found.push("$prefix${entry.name}") }
+        // Not a link, which would be a second name for one of the others.
+        if entry.kind is .File && is_executable("$new/$prefix${entry.name}") { found.push("$prefix${entry.name}") }
     }
     if found.len() != 1 { fail Error.Install { why: "the archive has no single app executable in \"$dir\"" } }
     found[0].clone()
 }
 
-/// Whether there is a file, not a link to one.
-priv fn is_file(path: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }).kind is .File }
+/// Whether there is a file at `path` or where the link there leads. No link leads out of the new app:
+/// see [[stays_inside]].
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }).kind is .File
+}
 
+/// Whether [[is_file]] and it can be run.
 priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
-    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
     info.kind is .File && info.mode & 0o111 != 0
 }
 

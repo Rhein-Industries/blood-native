@@ -29,21 +29,22 @@ priv fn shop(dir: str, old: Installation) -> Shop needs { std.sys.Fs } fails { E
 }
 
 /// How a download into `dir` ended, and which files the server was asked for from which byte.
-priv struct Got { path: str, why: str, asked: str }
+priv struct Got { path: str, why: str, asked: str, patch_failure: Option<str> }
 
-/// The path, or why there is none.
+/// What was made, or an empty path and why there is nothing.
 priv fn download_end(
     update: Available,
     dir: str,
     app: Option<Installation>,
     go_on: |Progress| -> bool,
-) -> (str, str) needs { Transport, std.sys.Fs, std.sys.Clock } {
-    let path = update.download(dir, app, once(), go_on) catch {
-        Error.Canceled => return ("", "canceled"),
-        std.sys.IoError { path, .. } => return ("", "file system: $path"),
-        e => return ("", "$e"),
+) -> (Downloaded, str) needs { Transport, std.sys.Fs, std.sys.Clock } {
+    let none = Downloaded { archive: "" }
+    let got = update.download(dir, app, once(), go_on) catch {
+        Error.Canceled => return (none, "canceled"),
+        std.sys.IoError { path, .. } => return (none, "file system: $path"),
+        e => return (none, "$e"),
     }
-    (path, "")
+    (got, "")
 }
 
 priv fn get(
@@ -54,14 +55,14 @@ priv fn get(
     go_on: |Progress| -> bool,
 ) -> Got needs { std.sys.Fs } {
     let shelf = server(files, [], 101)
-    let (path, why) = provide { Scripted(shelf.share()), std.sys.Clock.Test } { download_end(update, dir, app, go_on) }
+    let (got, why) = provide { Scripted(shelf.share()), std.sys.Clock.Test } { download_end(update, dir, app, go_on) }
     let asked = std.sync.Shared.with_mutex<Server, str>(shelf, |mut s: Server| -> str {
         let names: Vec<str> = []
         for (url, at) in s.asked { names.push("${url[HOST.len() + 1..]}@$at") }
         std.text.join(names, " ")
     })
     release_server(move shelf)
-    Got { path, why, asked }
+    Got { path: got.archive.clone(), why, asked, patch_failure: got.patch_failure.clone() }
 }
 
 test "an update with a patch downloads only the patch" {
@@ -76,6 +77,7 @@ test "an update with a patch downloads only the patch" {
         let name = "delta-${sha256(made.tar)}"
         let first = get("$at/updates", made.files, made.update, .Some(app.clone()), yes)
         assert first.path == "$at/updates/$name.tar" && first.asked == "a.patch@0" && file_is(first.path, made.tar)
+        assert first.patch_failure is .None
         assert names_at("$at/updates")? == "$name.patch.part.lock $name.tar"
         // Again: it's there already.
         let again = get("$at/updates", made.files, made.update, .Some(app.clone()), yes)
@@ -108,19 +110,21 @@ test "without a patch that works it downloads the whole app" {
         served.insert("$HOST/a.patch", other)
         let missing = made.files.clone()
         let _ = missing.remove("$HOST/a.patch")
-        let cases: Vec<(Option<Installation>, std.Map<str, Vec<u8>>, Available, str)> = [
-            (.None, made.files.clone(), made.update.clone(), "a.tar.gz@0"),
+        let cases: Vec<(Option<Installation>, std.Map<str, Vec<u8>>, Available, str, str)> = [
+            (.None, made.files.clone(), made.update.clone(), "a.tar.gz@0", ""),
             // Not even asked for: the installed app isn't what the patch is for.
-            (.Some(changed), made.files.clone(), made.update.clone(), "a.tar.gz@0"),
-            (.Some(app.clone()), tampered, made.update.clone(), "a.patch@0 a.tar.gz@0"),
-            (.Some(app.clone()), served, wrong, "a.patch@0 a.tar.gz@0"),
-            (.Some(app.clone()), missing, made.update.clone(), "a.patch@0 a.tar.gz@0"),
+            (.Some(changed), made.files.clone(), made.update.clone(), "a.tar.gz@0", "the installed app is not version 1.0.0 as released"),
+            (.Some(app.clone()), tampered, made.update.clone(), "a.patch@0 a.tar.gz@0", "SHA-256 "),
+            (.Some(app.clone()), served, wrong, "a.patch@0 a.tar.gz@0", "what the patch made has SHA-256 "),
+            (.Some(app.clone()), missing, made.update.clone(), "a.patch@0 a.tar.gz@0", "HTTP 404"),
         ]
         for i in 0..cases.len() {
-            let (installed, files, update, want) = cases[i].clone()
+            let (installed, files, update, want, why) = cases[i].clone()
             let into = "$at/updates$i"
             let got = get(into, files, update, installed, yes)
             assert got.asked == want && got.path == "$into/download-${sha256(whole)}" && file_is(got.path, whole)
+            // The app can say in its log why the patch was of no use.
+            assert (got.patch_failure ?? "").starts_with(why) && got.patch_failure is .Some(_) == (why != "")
             assert !names_at(into)?.contains(".tar") && !names_at(into)?.contains(".patch ")
         }
     }

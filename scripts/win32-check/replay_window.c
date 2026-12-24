@@ -548,9 +548,39 @@ static void addresses(void) {
     open_address(url);
     snprintf(url, sizeof url, "\\\\?\\%s", path);
     open_address(url);
+    /* The same place with letters as numbers, and with a part and a question behind it. */
+    char *coded = strrchr(path, '.');
+    *coded = 0;
+    static const char *const ends[] = {"%2ebat", ".b%61t", ".bat#here", ".bat?a=b.txt", ".bat%20", ".bat::$DATA"};
+    for (size_t i = 0; i < ARRAYSIZE(ends); i++) { snprintf(url, sizeof url, "file:///%s%s", path, ends[i]); open_address(url); }
+    open_address(path); /* there is no such file, but a program of that name */
+    *coded = '.';
+    static const char *const same_file[] = {" ", ".", " . ", "::$DATA"};
+    for (size_t i = 0; i < ARRAYSIZE(same_file); i++) { snprintf(url, sizeof url, "%s%s", path, same_file[i]); open_address(url); }
     same("a program is not started that way", opened(2500), "");
     free(path);
     DeleteFileW(script);
+    if (!wine) return;
+    /* Files are opened by what is there for them, also under an address with numbers for letters. */
+    RegSetKeyValueW(in, L".win32-check", NULL, REG_SZ, L"win32-check", 24);
+    RegSetKeyValueW(in, command, NULL, REG_SZ, line, (DWORD)(wcslen(line) + 1) * 2);
+    GetTempPathW(MAX_PATH - 40, script);
+    wcscat(script, L"a b.win32-check");
+    f = _wfopen(script, L"wb");
+    if (f) fclose(f);
+    path = bn_narrow(script, -1);
+    open_address(path);
+    const char *got = opened(8000);
+    check("a file is", strstr(got, "a b.win32-check") != NULL, "%s", got);
+    char *gap = strrchr(path, ' ');
+    snprintf(url, sizeof url, "file:///%.*s%%20%s", (int)(gap - path), path, gap + 1);
+    open_address(url);
+    got = opened(8000);
+    check("and by its address", *got != 0, "it is not");
+    free(path);
+    DeleteFileW(script);
+    RegDeleteTreeW(in, kind);
+    RegDeleteTreeW(in, L".win32-check");
 }
 
 /* ---- photos ---- */
@@ -709,6 +739,10 @@ void page_window(void) {
     if (own && GetIconInfo(own, &info)) { GetObjectW(info.hbmColor, sizeof b, &b); DeleteObject(info.hbmColor); DeleteObject(info.hbmMask); }
     check("the window has the icon that lies beside the program", own && small && b.bmWidth == GetSystemMetricsForDpi(SM_CXICON, bn_host.dpi), "%p %p, %ld wide", (void *)own, (void *)small, b.bmWidth);
     by_the_app();
+    states_of_window();
+    beside_a_field();
+    key_that_never_came_up();
+    places_of_a_press();
     put_away();
     lose_the_card();
     on_the_title();
@@ -727,6 +761,7 @@ void page_hand(void) {
     SetForegroundWindow(bn_host.window);
     by_the_title();
     by_the_edge();
+    by_a_view();
     cursors();
 }
 
@@ -775,4 +810,5 @@ void page_start(void) {
     ok = bn_open((const uint8_t *)"My App", 6, 300, 200);
     check("and can try again", ok != 0, "it cannot");
     bn_close();
+    first_orders();
 }

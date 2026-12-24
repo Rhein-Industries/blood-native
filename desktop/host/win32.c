@@ -304,9 +304,13 @@ void bn_yield(void) {
     if (pump_fiber && GetCurrentFiber() == pump_fiber && ready()) SwitchToFiber(main_fiber);
 }
 
+/* How the window lay before it filled the screen. */
+static WINDOWPLACEMENT framed;
+
 static void show_window(void) {
     if (shown || !filled || !bn_host.window) return;
     shown = TRUE;
+    if (grown && bn_is_fullscreen()) { grown = FALSE; framed.showCmd = SW_SHOWMAXIMIZED; }
     /* The first picture is there before the window is. */
     bn_dirty();
     paint_now();
@@ -448,13 +452,14 @@ static BOOL by_touch(void) {
 static BnEvent sent; /* the last BN_EV_ENV, none before the first one */
 
 static void push_env(void) {
-    static uint32_t state; /* it stays what it was in a window that is put away */
+    static uint32_t state; /* how it lies when it is not put away */
     if (!bn_host.window) return;
     BnEvent e = {.kind = BN_EV_ENV, .a = bn_host.width / (double)bn_host.scale, .b = bn_host.height / (double)bn_host.scale, .c = bn_host.scale, .d = font_changes, .code = BN_OS_WINDOWS};
     e.mods = (bn_host.dark ? BN_ENV_DARK : 0u) | (bn_host.still ? BN_ENV_LESS_MOTION : 0u) | (bn_host.contrast ? BN_ENV_CONTRAST : 0u) | (bn_host.rtl ? BN_ENV_RTL : 0u) |
         (bn_host.active ? BN_ENV_ACTIVE : 0u) | (by_touch() ? BN_ENV_TOUCH : 0u) | BN_ENV_CORE_KEYS;
-    if (!IsIconic(bn_host.window)) state = (IsZoomed(bn_host.window) ? BN_ENV_MAXIMIZED : 0u) | (GetWindowLongPtrW(bn_host.window, GWL_STYLE) & WS_CAPTION ? 0u : BN_ENV_FULLSCREEN);
-    e.mods |= state;
+    BOOL small = IsIconic(bn_host.window);
+    if (!small) state = bn_is_fullscreen() ? BN_ENV_FULLSCREEN : IsZoomed(bn_host.window) ? BN_ENV_MAXIMIZED : 0u;
+    e.mods |= state | (small ? BN_ENV_MINIMIZED : 0u);
     if (sent.kind && sent.a == e.a && sent.b == e.b && sent.c == e.c && sent.d == e.d && sent.mods == e.mods) return;
     sent = e;
     bn_push(e);
@@ -572,7 +577,7 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SIZE:
         resized(w);
-        if (wp == SIZE_MINIMIZED) { away = TRUE; rest(); break; }
+        if (wp == SIZE_MINIMIZED) { away = TRUE; push_env(); rest(); break; }
         if (away) bn_dirty();
         away = FALSE;
         push_env();
@@ -630,7 +635,7 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (!(HIWORD(wp) & POINTER_MESSAGE_FLAG_PRIMARY)) break;
         POINT p = {(short)LOWORD(lp), (short)HIWORD(lp)};
         ScreenToClient(w, &p);
-        bn_touch(msg == WM_POINTERDOWN ? 0 : msg == WM_POINTERUPDATE ? 1 : msg == WM_POINTERUP ? 2 : 3, (float)p.x / s, (float)p.y / s);
+        bn_touched(msg == WM_POINTERDOWN ? 0 : msg == WM_POINTERUPDATE ? 1 : msg == WM_POINTERUP ? 2 : 3, (float)p.x / s, (float)p.y / s);
         break;
     }
     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
@@ -675,15 +680,18 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     return out;
 }
 
-/* Makes the client area this large, in points, and keeps the window on its screen. */
+/* Makes the client area this large, in points, and keeps the window on its screen. One that fills the
+ * screen has this size when it no longer does. */
 static void size_window(HWND w, double width, double height) {
     UINT dpi = bn_host.dpi;
+    BOOL full = bn_host.window && bn_is_fullscreen();
+    LONG_PTR style = GetWindowLongPtrW(w, GWL_STYLE) | (full ? WS_OVERLAPPEDWINDOW : 0);
     width = min(max(width, 1), 30000);
     height = min(max(height, 1), 30000);
     RECT r = {0, 0, (LONG)round(width * dpi / 96), (LONG)round(height * dpi / 96)}, at;
-    AdjustWindowRectExForDpi(&r, (DWORD)GetWindowLongPtrW(w, GWL_STYLE), FALSE, (DWORD)GetWindowLongPtrW(w, GWL_EXSTYLE), dpi);
+    AdjustWindowRectExForDpi(&r, (DWORD)style, FALSE, (DWORD)GetWindowLongPtrW(w, GWL_EXSTYLE), dpi);
     int cx = r.right - r.left, cy = r.bottom - r.top;
-    GetWindowRect(w, &at);
+    if (full) at = framed.rcNormalPosition; else GetWindowRect(w, &at);
     MONITORINFO m;
     memset(&m, 0, sizeof m);
     m.cbSize = sizeof m;
@@ -692,6 +700,11 @@ static void size_window(HWND w, double width, double height) {
         cy = min(cy, m.rcWork.bottom - m.rcWork.top);
         at.left = max(min(at.left, m.rcWork.right - cx), m.rcWork.left);
         at.top = max(min(at.top, m.rcWork.bottom - cy), m.rcWork.top);
+    }
+    if (full) {
+        SetRect(&framed.rcNormalPosition, at.left, at.top, at.left + cx, at.top + cy);
+        framed.showCmd = SW_SHOWNORMAL;
+        return;
     }
     SetWindowPos(w, NULL, at.left, at.top, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
 }
@@ -797,8 +810,31 @@ static void move_view(BnView *v, uint64_t after) {
     bn_redraw(v);
 }
 
+static BOOL is_missing(const WCHAR *path) { return GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES; }
+
+/* Whether `says` something of all the places that an address of a file can mean: letters in it can be written
+ * as numbers, and what comes behind the name may be a part of it or not. */
+static BOOL of_places(const WCHAR *address, BOOL (*says)(const WCHAR *path), BOOL all) {
+    size_t n = wcslen(address), name = wcscspn(address, L"?#");
+    WCHAR *part = bn_alloc((n + 1) * sizeof *part), *path = bn_alloc((n + MAX_PATH) * sizeof *path);
+    wcscpy(part, address);
+    BOOL so = all;
+    for (int i = 0; i < 2 && so == all; i++) {
+        DWORD room = (DWORD)n + MAX_PATH;
+        so = FAILED(PathCreateFromUrlW(part, path, &room, 0)) || says(path);
+        part[name] = 0;
+    }
+    free(part);
+    free(path);
+    return so;
+}
+
+static BOOL is_file_address(const WCHAR *u) { return _wcsnicmp(u, L"file:", 5) == 0; }
+
 static DWORD WINAPI open_thread(void *arg) {
     WCHAR *url = arg;
+    /* Windows looks for a program of the same name when there is no such file. */
+    if (is_file_address(url) ? of_places(url, is_missing, TRUE) : (url[1] == L':' || url[0] == L'\\') && is_missing(url)) { free(url); return 0; }
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
     CoUninitialize();
@@ -810,47 +846,68 @@ static DWORD WINAPI open_thread(void *arg) {
  * version, so the usual ones are here as well. */
 static BOOL is_program(const WCHAR *path) {
     static const WCHAR *const kinds[] = {L"exe", L"com", L"bat", L"cmd", L"scr", L"pif", L"cpl", L"msi", L"msp", L"msc", L"ps1", L"vbs", L"vbe", L"js", L"jse", L"wsf", L"wsh", L"hta", L"jar", L"lnk", L"url", L"reg", L"application", L"appref-ms"};
-    const WCHAR *kind = PathFindExtensionW(path);
-    if (*kind != L'.') return FALSE;
-    /* Dots and spaces at the end of a name count for nothing. */
-    size_t n = wcslen(++kind);
-    while (n && (kind[n - 1] == L'.' || kind[n - 1] == L' ')) n--;
-    for (size_t i = 0; i < ARRAYSIZE(kinds); i++) if (wcslen(kinds[i]) == n && _wcsnicmp(kinds[i], kind, n) == 0) return TRUE;
-    return AssocIsDangerous(kind - 1);
+    const WCHAR *name = path + wcslen(path);
+    while (name > path && name[-1] != L'\\' && name[-1] != L'/') name--;
+    /* A part of a file can be named behind it, and dots and spaces at the end of a name count for nothing. */
+    size_t n = wcscspn(name, L":");
+    while (n && (name[n - 1] == L'.' || name[n - 1] == L' ')) n--;
+    size_t dot = n;
+    while (dot && name[dot - 1] != L'.') dot--;
+    if (!dot || dot == n) return FALSE;
+    WCHAR kind[20] = L".";
+    n -= dot;
+    if (n > 18) return FALSE;
+    memcpy(kind + 1, name + dot, n * sizeof *kind);
+    for (size_t i = 0; i < ARRAYSIZE(kinds); i++) if (_wcsicmp(kinds[i], kind + 1) == 0) return TRUE;
+    return AssocIsDangerous(kind);
 }
 
 /* Opens an address, or the file at a whole path. What would start a program is left alone. */
 static void open_url(BnStr url) {
+    static const WCHAR *const code[] = {L"javascript:", L"vbscript:", L"data:", L"blob:", L"about:"};
     WCHAR *u = bn_wide(url.p, url.len);
     size_t n = 0;
     while (IsCharAlphaNumericW(u[n]) || u[n] == L'+' || u[n] == L'-' || u[n] == L'.') n++;
     BOOL ok = n >= 2 && u[n] == L':', file = (ok && n == 4 && _wcsnicmp(u, L"file", 4) == 0) || (n == 1 && u[1] == L':' && u[2] == L'\\') || (u[0] == L'\\' && u[1] == L'\\');
-    if (file) ok = !is_program(u);
+    if (file) ok = !(is_file_address(u) ? of_places(u, is_program, FALSE) || is_program(u) : is_program(u));
+    for (size_t i = 0; i < ARRAYSIZE(code); i++) ok &= _wcsnicmp(u, code[i], wcslen(code[i])) != 0;
     /* Finding the program for an address can take long and runs a loop of its own. */
     HANDLE t = ok ? CreateThread(NULL, 0, open_thread, u, 0, NULL) : NULL;
     if (t) CloseHandle(t); else free(u);
 }
 
+BOOL bn_is_fullscreen(void) { return !(GetWindowLongPtrW(bn_host.window, GWL_STYLE) & WS_CAPTION); }
+
 void bn_fullscreen(BOOL on) {
-    static WINDOWPLACEMENT was;
-    static BOOL full;
     HWND w = bn_host.window;
+    if (on == bn_is_fullscreen()) return;
+    if (on && IsIconic(w)) ShowWindow(w, SW_RESTORE);
     LONG_PTR style = GetWindowLongPtrW(w, GWL_STYLE);
-    if (on == ((style & WS_OVERLAPPEDWINDOW) == 0)) return;
     if (on) {
         MONITORINFO m;
         memset(&m, 0, sizeof m);
         m.cbSize = sizeof m;
-        was.length = sizeof was;
-        full = GetWindowPlacement(w, &was) && GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &m);
-        if (!full) return;
+        framed.length = sizeof framed;
+        if (!GetWindowPlacement(w, &framed) || !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &m)) return;
         SetWindowLongPtrW(w, GWL_STYLE, style & ~(LONG_PTR)WS_OVERLAPPEDWINDOW);
         SetWindowPos(w, HWND_TOP, m.rcMonitor.left, m.rcMonitor.top, m.rcMonitor.right - m.rcMonitor.left, m.rcMonitor.bottom - m.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-    } else if (full) {
+    } else {
+        if (!IsWindowVisible(w)) framed.showCmd = SW_HIDE;
         SetWindowLongPtrW(w, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
-        SetWindowPlacement(w, &was);
+        SetWindowPlacement(w, &framed);
         SetWindowPos(w, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
     }
+}
+
+/* Neither put away nor as large as the screen, in whatever way. */
+static void restore(void) {
+    HWND w = bn_host.window;
+    if (!shown) grown = FALSE;
+    framed.showCmd = SW_SHOWNORMAL;
+    bn_fullscreen(FALSE);
+    if (IsIconic(w)) ShowWindow(w, SW_SHOWNORMAL);
+    /* One that was large comes back so. */
+    if (IsZoomed(w)) ShowWindow(w, SW_SHOWNORMAL);
 }
 
 /* Carries out one operation, of which `in` has the bytes. */
@@ -894,9 +951,10 @@ static void carry_out(uint8_t op, BnIn *in) {
     case BN_OP_MINIMIZE: shown = TRUE; ShowWindow(bn_host.window, SW_MINIMIZE); break;
     case BN_OP_MAXIMIZE:
         if (!shown) grown = !grown;
-        else ShowWindow(bn_host.window, IsZoomed(bn_host.window) ? SW_RESTORE : SW_MAXIMIZE);
+        else if (!bn_is_fullscreen()) ShowWindow(bn_host.window, IsZoomed(bn_host.window) ? SW_RESTORE : SW_MAXIMIZE);
         break;
     case BN_OP_FULLSCREEN: { uint8_t on = bn_u8(in); if (!in->bad) bn_fullscreen(on != 0); break; }
+    case BN_OP_RESTORE: restore(); break;
     case BN_OP_PASTE: if (v && !in->bad) bn_paste(v); break;
     case BN_OP_TYPE_AT: {
         BnRect r;

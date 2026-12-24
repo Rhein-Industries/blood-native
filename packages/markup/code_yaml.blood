@@ -1,0 +1,121 @@
+/// Reads a line of YAML.
+namespace markup
+
+/// Where a line of YAML starts.
+@derive(Copy, Eq)
+enum YamlPlace {
+    /// On its own, so many brackets deep.
+    Lines(u64)
+    /// In a text of the lines that are indented by more than this, or by any blank for `None`.
+    Block(Option<u64>)
+    /// In a string that this quote ends, so many brackets deep.
+    Text(u8, u64)
+}
+
+/// Reads `line` on from where the last one ended, and adds its runs to `out`.
+fn read_yaml(mut place: YamlPlace, line: str, mut out: Vec<CodeRun>) {
+    let at: u64 = 0
+    let flow: u64 = 0
+    let start = run_of(line, 0, ' ')
+    match place {
+        .Lines(depth) => flow = depth
+        .Block(indent) => {
+            let is_inside = if indent is .Some(least) { start > least } else { start > 0 }
+            if is_inside || start == line.len() { return add_run(mut out, start, line.len(), .String) }
+        }
+        .Text(quote, depth) => {
+            flow = depth
+            let (end, closed) = yaml_string_end(line, 0, quote)
+            add_run(mut out, 0, end, .String)
+            if !closed { return }
+            at = end
+        }
+    }
+    place = .Lines(flow)
+    if at == 0 && starts_at(line, 0, "---") { at = 3 }
+    if at == 0 && line.starts_with("%") { return }
+    // The column of what a text of several lines would belong to; `None`: of nothing, at the left edge.
+    let parent: Option<u64> = .None
+    while at < line.len() {
+        let b = line.byte(at)
+        let next: u8 = if at + 1 < line.len() { line.byte(at + 1) } else { ' ' }
+        let spaced = next == ' ' || next == '\t'
+        if b == ' ' || b == '\t' || b == ',' {
+            at += 1
+        } else if b == '#' && (at == 0 || line.byte(at - 1) == ' ' || line.byte(at - 1) == '\t') {
+            add_run(mut out, at, line.len(), .Comment)
+            break
+        } else if (b == '-' || b == '?') && spaced {
+            parent = .Some(at)
+            at += 1
+        } else if b == ':' && (spaced || flow > 0) {
+            at += 1
+        } else if b == '[' || b == '{' {
+            flow += 1
+            at += 1
+        } else if b == ']' || b == '}' {
+            if flow > 0 { flow -= 1 }
+            at += 1
+        } else if b == '"' || b == '\'' {
+            let (end, closed) = yaml_string_end(line, at + 1, b)
+            let is_key = closed && byte_is(line, end, ':')
+            add_run(mut out, at, end, if is_key { .Attribute } else { .String })
+            if is_key { parent = .Some(at) }
+            if !closed {
+                place = .Text(b, flow)
+                return
+            }
+            at = end
+        } else if (b == '&' || b == '*' || b == '!') && !spaced {
+            let end = std.text.skip_bytes(line, at) { c => c != ' ' && c != ',' && c != ']' && c != '}' }
+            add_run(mut out, at, end, if b == '!' { .Type } else { .Attribute })
+            at = end
+        } else if (b == '|' || b == '>') && flow == 0 {
+            let end = find_byte(line, at, ' ')
+            add_run(mut out, at, end, .Keyword)
+            place = .Block(parent)
+            let rest = skip_blanks(line, end)
+            if byte_is(line, rest, '#') { add_run(mut out, rest, line.len(), .Comment) }
+            return
+        } else {
+            let end = plain_scalar_end(line, at, flow > 0)
+            let is_key = byte_is(line, end, ':')
+            let to = std.text.rskip_bytes(line, end) { c => c == ' ' || c == '\t' }
+            let word = line[at..to]
+            add_run(mut out, at, to, if is_key { .Attribute } else if has_word_in_any_case("true false null yes no on off ~", word) || is_yaml_number(word) { .Number } else { .String })
+            if is_key { parent = .Some(at) }
+            at = std.num.max<u64>(end, at + 1)
+        }
+    }
+    place = .Lines(flow)
+}
+
+priv fn yaml_string_end(line: str, from: u64, quote: u8) -> (u64, bool) { if quote == '"' { string_end(line, from, "\"", "\\") } else { string_end(line, from, "'", "") } }
+
+/// Where the text without quotes at `at` ends: before a comment, or the `:` of a key.
+priv fn plain_scalar_end(line: str, at: u64, flow: bool) -> u64 {
+    let end = at
+    while end < line.len() {
+        let b = line.byte(end)
+        let next: u8 = if end + 1 < line.len() { line.byte(end + 1) } else { ' ' }
+        if b == ':' && (next == ' ' || next == '\t' || (flow && (next == ',' || next == '}' || next == ']'))) { break }
+        if (b == ' ' && next == '#') || (flow && has_byte(",[]{}", b)) { break }
+        end += 1
+    }
+    end
+}
+
+/// Whether `word` is a number, a date or a time.
+priv fn is_yaml_number(word: str) -> bool {
+    let from: u64 = if word.starts_with("-") || word.starts_with("+") { 1 } else { 0 }
+    if from >= word.len() { return false }
+    if word.byte(from) == '.' { return has_word(".inf .Inf .INF .nan .NaN .NAN", word[from..word.len()]) || (from + 1 < word.len() && is_ascii_digit(word.byte(from + 1)) && number_end(word, from + 1) == word.len()) }
+    if !is_ascii_digit(word.byte(from)) { return false }
+    let digits = std.text.skip_bytes(word, from) { b => is_ascii_digit(b) || b == '-' || b == ':' || b == '.' }
+    if digits == word.len() { return true }
+    // `2024-01-02T10:00:00Z`
+    if digits >= from + 8 && has_byte("T Z", word.byte(digits)) { return true }
+    let is_other_base = word.starts_with("0x") || word.starts_with("0o")
+    let is_float = std.text.skip_bytes(word, from) { b => is_ascii_digit(b) || has_byte("_.eE+-", b) } == word.len()
+    number_end(word, from) == word.len() && (is_other_base || is_float)
+}

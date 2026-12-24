@@ -1,0 +1,467 @@
+// The keymap behind it is nsh's crates/nsh-core/src/actions.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The app's shortcuts for the user to see: a list with a search, a sheet that holds it, and a page where
+/// they get other keys. All of them read what `View.use_keys` was given.
+namespace base
+
+pub struct ShortcutListOptions {
+    /// Puts a field above the list that finds actions by their name, their group and their keys.
+    pub searchable: bool = true
+    pub search_hint: str = "Search by name or keys"
+    /// What the list says when nothing matches.
+    pub empty: str = "No shortcuts found"
+    /// The largest height of the rows. More of them scroll.
+    pub max_h: f64 = 420.0
+    pub label: str = "Keyboard shortcuts"
+    pub style: style.Style = style.Style {}
+}
+
+/// Each of `items` with its keys, as the user's keyboard has them. Actions of one group stand together
+/// under its name.
+pub fn shortcut_list<Msg>(mut v: native.View<Msg>, key: str, items: [keymap.ListedAction], move o: ShortcutListOptions = ShortcutListOptions {}) {
+    let ShortcutListOptions { searchable, search_hint, empty, max_h, label, style: own } = move o
+    let id = v.open(key, style.new().gap(12.0).with(own), 0, native.Access { role: .Group, label: label.clone() })
+    let page = settings_of(mut v, id, items)
+    let map = map_of(v)
+    let list = KeyRows.new(v, items, map.chords_of(items), page, map, 0)
+    if searchable { search_keys(mut v, mut page, search_hint, false) }
+    let (first, end) = open_key_rows(mut v, list, max_h, label, empty)
+    for i in first..end { key_row(mut v, items, list, i) }
+    close_key_rows(mut v, list, end)
+    v.close()
+    v.keep(id, .Model(.KeySettings(move page)))
+}
+
+pub struct ShortcutSheetOptions {
+    /// Declare the sheet all the time and say here whether it is open: then it also leaves with its motion.
+    pub open: bool = true
+    pub title: str = "Keyboard shortcuts"
+    pub text: str = ""
+    pub search_hint: str = "Search by name or keys"
+    pub empty: str = "No shortcuts found"
+    /// What a screen reader calls the cross in the corner.
+    pub cross_label: str = "Close"
+    pub width: f64 = 560.0
+    pub style: style.Style = style.Style {}
+}
+
+/// The list in a dialog. `close` is sent when the user wants it gone. Give it an action of its own, too:
+/// `mod+/` is usual.
+pub fn shortcut_sheet<Msg>(
+    mut v: native.View<Msg>, key: str, items: [keymap.ListedAction], move close: Msg, move o: ShortcutSheetOptions = ShortcutSheetOptions {},
+) {
+    let ShortcutSheetOptions { open, title, text, search_hint, empty, cross_label, width, style: own } = move o
+    let env = v.env()
+    let c = v.colors()
+    let around = style.new().fill().center()
+    around.box.padding = beside(env, 16.0)
+    let over = open_over(mut v, key, open, move around, style.new(), .Zoom)
+    if !over.at.shown { return }
+    let low = free_height(env) < LOW
+    let look = panel(c).bg(c.background).color(c.foreground).w(width.min(free_width(env))).max_h(free_height(env)).rounded(c.radius).pad(24.0).gap(16.0).with(own)
+    open_surface(mut v, low, zooming(over.at, move look), native.Access { role: .Dialog, label: title.clone(), hint: text.clone() })
+    surface_head(mut v, title, text, true)
+    // The rows give way long before the title does. Where all of the dialog scrolls the list keeps its height.
+    let list = if low { style.new().shrink(0.0) } else { style.new().min_h(0.0).shrink(1000000.0) }
+    shortcut_list(mut v, "list", items, search_hint: move search_hint, empty: move empty, max_h: if low { 240.0 } else { 480.0 }, label: move title, style: move list)
+    // The page keys scroll it wherever in the dialog the focus is.
+    page_key(mut v, native.child_id(native.child_id(v.here(), "list", 0), "rows", 0))
+    let crossed = surface_cross(mut v, layout.Point {}, cross_label)
+    v.close()
+    v.close_overlay()
+    if open && (crossed || over.away.is_some()) { v.send(move close) }
+}
+
+pub struct ShortcutSettingsOptions {
+    /// Off, the keys can be looked up but not changed.
+    pub enabled: bool = true
+    pub searchable: bool = true
+    pub search_hint: str = "Search by name or keys"
+    pub empty: str = "No shortcuts found"
+    pub max_h: f64 = 420.0
+    /// How many keystrokes a shortcut may have, one after the other.
+    pub max_strokes: u64 = 1
+    pub label: str = "Keyboard shortcuts"
+    /// Stands for the keys of an action that has none.
+    pub none: str = "None"
+    pub hint: str = "Press keys"
+    pub replace: str = "Replace"
+    pub cancel: str = "Cancel"
+    pub reset: str = "Reset"
+    pub reset_all: str = "Reset all"
+    pub clear: str = "Clear shortcut"
+    /// `{keys}` stands for the keys, `{name}` for the action that has them and `{why}` for a reason.
+    pub taken: str = "{keys} already runs {name}."
+    pub refused: str = "{keys} cannot be used: {why}."
+    pub reset_question: str = "Give all actions their first shortcuts back?"
+    /// The saved table could not be read.
+    pub unread: str = "Your shortcuts could not be read: {why}"
+    pub style: style.Style = style.Style {}
+}
+
+/// The list with an input for each action, for a settings page. `send` gets the user's whole table after
+/// each change: save it, and hand it to `View.use_keys` as `user`.
+///
+/// Keys that run something else in the same context are asked about first. Keys that the system keeps for
+/// itself are turned down, with the reason.
+pub fn shortcut_settings<Msg>(
+    mut v: native.View<Msg>, key: str, items: [keymap.ListedAction], move o: ShortcutSettingsOptions = ShortcutSettingsOptions {}, send: (str) -> Msg,
+) {
+    let t = move o
+    let env = v.env()
+    let id = v.open(key, style.new().gap(12.0).with(t.style), 0, native.Access { role: .Group, label: t.label.clone() })
+    let page = settings_of(mut v, id, items)
+    if !t.enabled { page.question = .None; page.refused = .None }
+    let map = map_of(v)
+    let changed = false
+    let chords = map.chords_of(items)
+    let first_map = map.clone()
+    first_map.reset_all()
+    let before = first_map.chords_of(items)
+    // It may stand in a narrow place of a wide window.
+    let wide = (match v.size_of(id) { .Some(s) => s.w, .None => env.width }) > 480.0
+    let lines: u32 = if wide { 2 } else { 3 }
+    let list = KeyRows.new(v, items, move chords, page, map, lines)
+    // The buttons of a question and of a reset go once they are pressed. Then the focus goes to the input
+    // of that action, or to the search.
+    let rest: Option<u64> = .None
+    let inputs = native.child_id(id, "rows", 0)
+
+    let _ = v.open("head", style.new().row().wrap().shrink(0.0).items(.Center).justify(.End).gap(8.0))
+    if t.searchable { search_keys(mut v, mut page, t.search_hint, true) }
+    let any = false
+    for b in map.bindings { if b.origin == .User { any = true } }
+    if t.enabled && press_button(mut v, "reset", t.reset_all, enabled: any, variant: .Outline) { page.question = .Some(.ResetAll) }
+    v.close()
+
+    let mistake = v.keys_mistake()
+    if !mistake.is_empty() { warning(mut v, "mistake", fill_in(t.unread, "{why}", mistake), true, lines); v.close() }
+    if page.question is .Some(.ResetAll) {
+        warning(mut v, "question", t.reset_question, false, lines)
+        if ask_answer(mut v, t.reset, t.cancel) is .Some(yes) {
+            changed = page.answer(mut map, items, yes)
+            if t.searchable { rest = .Some(native.child_id(native.child_id(native.child_id(id, "head", 0), "search", 0), "field", 0)) }
+        }
+        v.close()
+    }
+
+    let (first, end) = open_key_rows(mut v, list, t.max_h, t.label, t.empty)
+    for i in first..end {
+        let at: u64 = match list.rows[i] {
+            .Header(_) => { key_row(mut v, items, list, i); continue }
+            .Item(n) | .Note(n) => n
+        }
+        let input = native.child_id(native.child_id(inputs, "item-$at", 0), "keys", 0)
+        let note = native.child_id(inputs, "note-$at", 0)
+        if list.rows[i] is .Note(_) {
+            let _ = v.open("note-$at", beside_bar(v, style.new().row().items(.Center).shrink(0.0).h(list.heights.note)))
+            if page.question is .Some(.Taken { item, chord, runs }) && item == at {
+                warning(mut v, "taken", fill_in(fill_in(t.taken, "{keys}", chord.label(map.os, map.apple)), "{name}", runs), false, lines)
+                if ask_answer(mut v, t.replace, t.cancel) is .Some(yes) {
+                    changed = page.answer(mut map, items, yes)
+                    rest = .Some(input)
+                }
+                v.close()
+            } else if page.refused is .Some(r) && r.item == at {
+                warning(mut v, "refused", fill_in(fill_in(t.refused, "{keys}", v.key_label(r.keys)), "{why}", r.why), true, lines)
+                v.close()
+            }
+            v.close()
+            continue
+        }
+        let _ = v.open("item-$at", key_row_style(v, list), 0, list.access(items, i, at))
+        // What stands here takes what the input leaves, whatever its length, so that the inputs stand below each other.
+        let _ = v.open("what", style.new().row().items(.Center).gap(12.0).flex(1.0).min_w(64.0).clip())
+        row_title(mut v, items[at])
+        // Two more at most: the row is for the first.
+        if wide { for n in 1..std.num.min(list.chords[at].len(), 3) { chord_caps(mut v, "more-$n", list.chords[at][n], map.os, map.apple, 0.6) } }
+        v.close()
+        let mine = t.enabled && list.chords[at] != before[at]
+        // In a narrow place the names get the room where no button is.
+        if wide || mine {
+            let _ = v.open("back", style.new().size(control_height(.Small, env), control_height(.Small, env)).shrink(0.0))
+            if mine && press_button(mut v, "reset", "", icon: .Some(icons.ROTATE_CCW), variant: .Ghost, size: .Small, label: "${t.reset}: ${items[at].title}") {
+                changed = page.reset(mut map, items, at)
+                rest = .Some(input)
+            }
+            v.close()
+        }
+        let value = if list.chords[at].is_empty() { "" } else { "${list.chords[at][0]}" }
+        let (wrong, refused) = (false, false)
+        if page.question is .Some(.Taken { item, chord, .. }) && item == at { value = "$chord"; wrong = true }
+        if page.refused is .Some(r) && r.item == at { value = r.keys.clone(); wrong = true; refused = true }
+        let why = if wrong { native.child_id(native.child_id(note, if refused { "refused" } else { "taken" }, 0), "text", 0) } else { 0 }
+        let texts = RecorderTexts { placeholder: t.none.clone(), hint: t.hint.clone(), label: items[at].title.clone(), clear: t.clear.clone() }
+        let setup = RecorderSetup { enabled: t.enabled, size: if env.touch { .Medium } else { .Small }, invalid: wrong, max_strokes: t.max_strokes, fresh: refused, described_by: why }
+        let made = record_keys(mut v, "keys", value, texts, setup, style.new().w(if wide { 190.0 } else { 140.0 }).min_w(120.0).shrink(1.0))
+        if made.change is .Some(next) {
+            changed = page.record(mut map, items, at, next)
+            // What there is to say about it comes below the row, where the list may end.
+            if !changed && (page.question.is_some() || page.refused.is_some()) { v.ask(.Reveal(note)) }
+        }
+        if made.focused == .Some(false) && page.refused is .Some(r) && r.item == at { page.refused = .None }
+        v.close()
+    }
+    close_key_rows(mut v, list, end)
+    v.close()
+    if rest is .Some(to) { v.ask(.Focus(to)) }
+    if changed { v.send(send(map.user_json())) }
+    v.keep(id, .Model(.KeySettings(move page)))
+}
+
+/// The keys of an action for a row of a menu, whose `shortcut` shows them. It is the table that runs them:
+/// a menu bar that listens to the shortcuts of its rows itself should not do so here. `.None` if the
+/// action has no keys, or a chord of several.
+pub fn menu_shortcut<Msg>(v: native.View<Msg>, action: str) -> Option<menus.Shortcut> {
+    let .Some(chord) = v.chord_of(action) else { return .None }
+    if chord.strokes.len() != 1 { return .None }
+    (try menus.Shortcut.parse("${chord.strokes[0]}")).ok()
+}
+
+pub struct ChordHintOptions {
+    /// `{keys}` stands for the keys pressed so far.
+    pub text: str = "{keys} was pressed. Waiting for the next key …"
+    pub style: style.Style = style.Style {}
+}
+
+/// Says at the foot of the window that a shortcut of several keys has begun, for as long as it waits.
+/// Declare it once, at the end of `draw`.
+pub fn chord_hint<Msg>(mut v: native.View<Msg>, key: str, move o: ChordHintOptions = ChordHintOptions {}) {
+    let held = v.keys_held()
+    if held.is_empty() { return }
+    let ChordHintOptions { text, style: own } = move o
+    let c = v.colors()
+    let env = v.env()
+    let _ = v.open_overlay(key, native.Anchor { side: .Center }, style.new().fill().justify(.End).items(.Center).pad(16.0 + env.insets.bottom), native.PASSIVE | native.NO_POINTER)
+    let _ = v.open("panel", panel(c).max_w((env.width - 32.0).max(0.0)).pad_x(12.0).pad_y(8.0).font_size(13.0).with(own), 0, native.Access { role: .Status })
+    v.text("text", fill_in(text, "{keys}", held), style.new().truncate())
+    v.close()
+    v.close_overlay()
+}
+
+/// The keys of an action drawn as keys, for a hint in the app's own layout. Nothing if it has none, and on
+/// touch screens.
+pub fn action_keys<Msg>(mut v: native.View<Msg>, key: str, action: str) {
+    let env = v.env()
+    if env.touch { return }
+    if v.chord_of(action) is .Some(chord) { chord_caps(mut v, key, chord, env.key_os(), env.apple, 1.0) }
+}
+
+// ---- parts ----
+
+priv fn fill_in(text: str, name: str, value: str) -> str { std.text.join([part.clone() for part in text.split(name)], value) }
+
+priv fn settings_of<Msg>(mut v: native.View<Msg>, id: u64, items: [keymap.ListedAction]) -> keymap.KeySettings {
+    let page = match v.model(id) { .Some(.KeySettings(m)) => move m, _ => keymap.KeySettings {} }
+    page.follow(items)
+    move page
+}
+
+priv fn map_of<Msg>(v: native.View<Msg>) -> keymap.Keymap {
+    let env = v.env()
+    v.keymap() ?? keymap.Keymap.empty(env.key_os(), env.apple)
+}
+
+/// `button` for components: whether it was pressed.
+priv fn press_button<Msg>(mut v: native.View<Msg>, key: str, text: str, move o: ButtonOptions = ButtonOptions {}) -> bool {
+    let ButtonOptions { variant, size, enabled, icon: before, label, style: own, .. } = move o
+    let look = button_look(variant, size, text.is_empty(), v.state(key), enabled, v.env(), v.colors()).with(own)
+    let pressed = v.open_press(key, move look, enabled: enabled, label: if label.is_empty() { text.clone() } else { move label })
+    if before is .Some(i) { icon(mut v, "icon", i) }
+    if !text.is_empty() { v.text("text", text, style.new().truncate()) }
+    v.close()
+    pressed
+}
+
+/// Opens a band that says what is wrong or asks something, on so many lines at most. Close it after its
+/// buttons.
+priv fn warning<Msg>(mut v: native.View<Msg>, key: str, text: str, wrong: bool, lines: u32) {
+    let c = v.colors()
+    let ink = if wrong { c.destructive } else { c.foreground }
+    let _ = v.open(key, style.new().row().items(.Center).gap(8.0).w_full().shrink(0.0).min_h(36.0).pad_x(10.0).pad_y(2.0).rounded(small_radius(c)).bg(ink.opacity(0.08)).color(ink).font_size(13.0),
+        0, native.Access { role: .Alert })
+    icon(mut v, "icon", icons.TRIANGLE_ALERT, size: 14.0)
+    v.text("text", text, style.new().flex(1.0).min_w(0.0).line_height(16.0).lines(lines))
+}
+
+/// The two buttons of a question, and which was pressed.
+priv fn ask_answer<Msg>(mut v: native.View<Msg>, yes: str, no: str) -> Option<bool> {
+    let slim = style.new().h(if v.env().touch { 44.0 } else { 26.0 }).pad_x(10.0).font_size(13.0)
+    let left = press_button(mut v, "no", no, variant: .Outline, size: .Small, style: slim.clone())
+    let right = press_button(mut v, "yes", yes, size: .Small, style: move slim)
+    if right { .Some(true) } else if left { .Some(false) } else { .None }
+}
+
+/// The field that narrows the list. The arrows and the page keys scroll the rows below it meanwhile.
+priv fn search_keys<Msg>(mut v: native.View<Msg>, mut page: keymap.KeySettings, hint: str, settings: bool) {
+    let c = v.colors()
+    let box = v.id_of("search")
+    let p = FieldParts { outer: v.here(), box, inner: native.child_id(box, "field", 0) }
+    let look = field_box(BoxState { focused: v.mem.state(p.inner).focused, invalid: false, read_only: false, enabled: true }, c)
+        .row().items(.Center).gap(8.0).h(control_height(.Medium, v.env())).pad_x(12.0)
+    // Beside it in the settings is a button, which goes below it where there is no room for both.
+    if settings { look = (move look).flex(1.0).min_w(180.0) }
+    let _ = v.open("search", move look, native.WANTS_PRESS)
+    press_box(mut v, p)
+    icon(mut v, "icon", icons.SEARCH, color: c.muted_foreground)
+    typed_text(mut v, native.Field { text: page.query.clone(), purpose: .Search }, typing_room(), FieldTexts { placeholder: hint.clone() })
+    if v.take(p.inner) is .Some(.Text(typed)) { page.query = typed.clone() }
+    v.close()
+}
+
+/// The rows of the list: the headings, the actions that the search found, and what there is to say on one.
+@derive(Copy, Eq) priv enum KeyRow { Header(u64), Item(u64), Note(u64) }
+@derive(Copy) priv struct KeyHeights { header: f64, item: f64, note: f64 }
+
+priv struct KeyRows {
+    rows: Vec<KeyRow>
+    /// Where each row starts, and behind the last one where it ends.
+    tops: Vec<f64>
+    /// How many actions there are up to each row and with it, and behind the last one how many in all.
+    nth: Vec<u32>
+    heights: KeyHeights
+    chords: Vec<Vec<keymap.Chord>>
+    os: keymap.Os
+    apple: bool
+}
+
+/// Lists up to this long are drawn whole, so that they scroll without the app.
+priv const WHOLE_KEYS: u64 = 80
+
+priv fn KeyRows.new<Msg>(v: native.View<Msg>, items: [keymap.ListedAction], move chords: Vec<Vec<keymap.Chord>>, page: keymap.KeySettings, map: keymap.Keymap, lines: u32) -> KeyRows {
+    let env = v.env()
+    // The `lines` of a warning are 16 points high, with the band around them and a gap below it.
+    let note = lines.to_f64() * 16.0 + 14.0
+    let heights = KeyHeights { header: 36.0, item: if env.touch { 56.0 } else { 40.0 }, note: if env.touch { note.max(58.0) } else { note } }
+    let noted: Option<u64> = match page.question { .Some(.Taken { item, .. }) => .Some(item), _ => if page.refused is .Some(r) { .Some(r.item) } else { .None } }
+    let rows: Vec<KeyRow> = []
+    let group = ""
+    for i in 0..items.len {
+        // What there is to say on a row must not go with the search.
+        if !items[i].matches(chords[i], page.query, map.os, map.apple) && noted != .Some(i) { continue }
+        if items[i].group != group {
+            group = items[i].group.clone()
+            if !group.is_empty() { rows.push(.Header(i)) }
+        }
+        rows.push(.Item(i))
+        if noted == .Some(i) { rows.push(.Note(i)) }
+    }
+    let tops: Vec<f64> = []
+    let nth: Vec<u32> = []
+    let y = 0.0
+    let found: u32 = 0
+    for r in rows {
+        if r is .Item(_) { found += 1 }
+        nth.push(found)
+        tops.push(y)
+        y += match r { .Header(_) => heights.header, .Item(_) => heights.item, .Note(_) => heights.note }
+    }
+    tops.push(y)
+    nth.push(found)
+    KeyRows { rows: move rows, tops: move tops, nth: move nth, heights, chords: move chords, os: map.os, apple: map.apple }
+}
+
+/// What a screen reader says of the action `item` in the row `i`: its name, its keys, and where in the list
+/// it is, as not all rows are there.
+priv fn KeyRows.access(r: KeyRows, items: [keymap.ListedAction], i: u64, item: u64) -> native.Access {
+    let keys = std.text.join([c.label(r.os, r.apple) for c in r.chords[item]], ", ")
+    native.Access { role: .ListItem, label: items[item].title.clone(), value: move keys, position: r.nth[i], count: r.nth[r.rows.len()] }
+}
+
+/// How many rows end at or above `y`.
+priv fn KeyRows.ended(r: KeyRows, y: f64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, r.rows.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if r.tops[mid + 1] <= y { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Opens the list and returns which rows to draw, the second number not included: those in view and a
+/// screenful on each side.
+priv fn open_key_rows<Msg>(mut v: native.View<Msg>, r: KeyRows, max_h: f64, label: str, empty: str) -> (u64, u64) {
+    let c = v.colors()
+    let id = v.id_of("rows")
+    let count = r.rows.len()
+    let extent = r.tops[count]
+    // What is around the list may leave it less than it asks for.
+    let room = (match v.size_of(id) { .Some(s) => s.h, .None => max_h }).min(extent)
+    // The arrows of the search above, and not those that an input records.
+    if v.key_at(v.id_of("search")) is .Some(k) && k.mods == 0 {
+        let by: Option<f64> = match k.key {
+            "ArrowDown" => .Some(r.heights.item), "ArrowUp" => .Some(-r.heights.item)
+            "PageDown" => .Some(room - r.heights.item), "PageUp" => .Some(r.heights.item - room), _ => .None
+        }
+        if by is .Some(y) {
+            v.stop()
+            v.ask(.ScrollTo { id, to: layout.Point { y: (v.mem.scroll(id).y + y).min(extent - room).max(0.0) }, smooth: false })
+        }
+    }
+    let _ = v.open("rows", rows_scroll(style.new().max_h(max_h).shrink(1.0)), native.WANTS_SCROLL, native.Access { role: .List, label: label.clone() }, .Scroll(native.ScrollAxes {}))
+    if count == 0 { v.text("empty", empty, style.new().pad_y(32.0).font_size(14.0).text_align(.Center).color(c.muted_foreground)) }
+    let (first, end): (u64, u64) = (0, count)
+    if count > WHOLE_KEYS {
+        let at = v.scroll_of(id).y.min(extent - room).max(0.0)
+        first = r.ended(at - room)
+        end = std.num.min(r.ended(at + 2.0 * room) + 1, count)
+    }
+    if first > 0 { let _ = v.add("before", .View, style.new().shrink(0.0).h(r.tops[first])) }
+    (first, end)
+}
+
+/// The box may be lower than what is in it, which then keeps its height.
+priv fn rows_scroll(move s: style.Style) -> style.Style {
+    s.box.overflow_x = .Hidden
+    s.box.overflow_y = .Scroll
+    move s
+}
+
+priv fn close_key_rows<Msg>(mut v: native.View<Msg>, r: KeyRows, end: u64) {
+    let left = r.tops[r.rows.len()] - r.tops[end]
+    if left > 0.0 { let _ = v.add("after", .View, style.new().shrink(0.0).h(left)) }
+    v.close()
+}
+
+priv fn key_row_style<Msg>(v: native.View<Msg>, r: KeyRows) -> style.Style {
+    beside_bar(v, style.new().row().items(.Center).gap(12.0).shrink(0.0).h(r.heights.item).pad_x(4.0).underline(1.0, v.colors().border.opacity(0.6)).font_size(14.0))
+}
+
+/// Keeps free where the scroll bar comes over a row.
+priv fn beside_bar<Msg>(v: native.View<Msg>, move s: style.Style) -> style.Style {
+    if v.is_rtl() { s.box.padding.left = .Px(12.0) } else { s.box.padding.right = .Px(12.0) }
+    move s
+}
+
+priv fn row_title<Msg>(mut v: native.View<Msg>, item: keymap.ListedAction) {
+    v.text("title", item.title, style.new().grow(1.0).shrink(1.0).min_w(0.0).truncate())
+}
+
+/// A heading, or an action with its keys.
+priv fn key_row<Msg>(mut v: native.View<Msg>, items: [keymap.ListedAction], r: KeyRows, i: u64) {
+    let c = v.colors()
+    match r.rows[i] {
+        .Header(at) => {
+            let _ = v.open("group-$at", style.new().row().items(.End).shrink(0.0).h(r.heights.header).pad_x(4.0), 0, native.Access { role: .Heading, level: 3 })
+            v.text("name", items[at].group, style.new().pad_y(6.0).font_size(12.0).weight(600).color(c.muted_foreground).truncate())
+            v.close()
+        }
+        .Item(at) => {
+            let _ = v.open("item-$at", key_row_style(v, r), 0, r.access(items, i, at))
+            row_title(mut v, items[at])
+            for n in 0..std.num.min(r.chords[at].len(), 3) {
+                if n > 0 { v.text("or-$n", "/", style.new().color(c.muted_foreground)) }
+                chord_caps(mut v, "keys-$n", r.chords[at][n], r.os, r.apple, 1.0)
+            }
+            v.close()
+        }
+        .Note(_) => {}
+    }
+}
+
+/// Draws the keys of a chord as `kbd` does.
+priv fn chord_caps<Msg>(mut v: native.View<Msg>, key: str, chord: keymap.Chord, os: keymap.Os, apple: bool, opacity: f64) {
+    let symbols = os == .MacOs || apple
+    let strokes: Vec<Vec<str>> = []
+    for s in chord.strokes { strokes.push(if symbols { [s.label(os, apple)] } else { s.caps(os, apple) }) }
+    draw_keys(mut v, key, strokes, style.new().opacity(opacity), native.Access { role: .Image, label: chord.label(os, apple) })
+}

@@ -64,7 +64,8 @@ its tests are quick, and it cannot reach the window by accident. Add its folder 
 | `desktop` | Running an app in a window |
 | `console` | Running an app in a terminal |
 | `web` | Running an app in a web page |
-| `system` | What an app asks of the desktop: dialogs for files, notifications, a tray icon. Answers on Linux only so far. |
+| `mobile`, `android` | Running an app on iOS, and on Android |
+| `system` | What an app asks of the desktop: dialogs for files, notifications, a tray icon |
 | `base` | Components |
 | `work` | Jobs on other threads, files, programs, values that load |
 | `net` | Requests, streams, WebSockets and TCP |
@@ -120,4 +121,5 @@ git commit -m "Update blood-native"
 
 The library is in beta and names still change. If `blood check` finds some, the messages of the commits say what
 became of them: `git -C blood-native log --oneline`. If the new version pins another compiler, change `toolchain` in your
-`workspace.blood` as well.
+`workspace.blood` as well. If Blood says that a dependency requires a capability or needs `allow_ffi`, the library reaches for
+something new: take the line of that package from [Your first app](first-app.md#make-a-project), or add what Blood names.

@@ -61,7 +61,28 @@ let _ = v.open("corner", style.new().absolute().bottom(0.0).right(0.0).size(16.0
 v.close()
 ```
 
-A window without the title bar of the system is not offered on Linux yet, so there your bar comes below it.
+The title bar of the system is still there. On Linux, this takes it away when the app starts; the other platforms keep it so far:
+
+<!-- blood: new frameless -->
+```blood
+@derive(Copy) pub struct State {}
+@derive(Copy) pub enum Msg { Start }
+
+pub fn draw(_s: State, mut v: native.View<Msg>) {
+    v.on_start(.Start)
+    v.view("page", style.new().fill()) { mut v =>
+        base.title_bar(mut v, "bar", title: "Notes") { mut v => v.text("hint", "3 notes") }
+    }
+}
+
+pub fn on(mut _s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
+    match msg { .Start => cx.window(native.WindowOptions { framed: false, min: layout.Size { w: 320.0, h: 200.0 } }) }
+}
+```
+
+`env.frame.bare` is set then, and `base.title_bar` draws the buttons that minimize, maximize and close the window. The other
+fields of `native.WindowOptions` say whether the user can size the window, how small it gets, and whether what is behind it
+shows. Each call sets all of them.
 
 ## What is dropped on it
 

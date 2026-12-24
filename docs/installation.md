@@ -3,9 +3,8 @@
 You need the Blood compiler and a C compiler, and on Linux the headers of GTK 4. The library itself comes with each
 app as a Git submodule ([Your first app](first-app.md)), so there is nothing to install for it.
 
-Apps are known to work on Linux, in a window and in a terminal, and in browsers. The hosts for macOS, Windows and iOS are new and have not
-run on the real system: see
-[what works where](../README.md#what-works-where).
+Apps are known to work on Linux, in a window and in a terminal, and in browsers. The hosts for macOS, Windows, iOS and
+Android are new and have not run on the real system: see [what works where](../README.md#what-works-where).
 
 ## Linux
 
@@ -73,6 +72,12 @@ blood run terminal_tasks.main
 
 The package `web` runs an app in a page, as WebAssembly with the browser's own elements. Its [notes](../web/README.md) say how to build
 and serve one.
+
+## Phones
+
+`mobile` runs an app on iPhone and iPad, and needs a Mac with Xcode: see [its notes](../mobile/ios/README.md). `android` needs the
+Android SDK and NDK, and a device or emulator with Android 9 on arm64: see [its notes](../mobile/android/README.md). Nobody
+has run either of them on a phone yet.
 
 ## See that it works
 

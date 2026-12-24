@@ -77,9 +77,11 @@ to a tested app.
 - **Accessibility:** roles, names and states for screen readers, focus order, reduced motion
 - **App life:** start, changes, closing with a question, timers, parts with state and messages of their own
 - **Background work:** jobs on other threads with progress and a typed result, files, programs, and values that load
-- **The desktop around the window**, on Linux so far: file dialogs, message boxes, notifications, a tray icon, the
+- **Network:** requests, streams, WebSockets and TCP, with the package `net`
+- **The desktop around the window**, with the package `system`: file dialogs, message boxes, notifications, a tray icon, the
   clipboard, shortcuts that work everywhere, links that open the app, starting at login, the window's place and mode,
-  the displays, media keys, a color from the screen, with the package `system`
+  the displays, media keys, a color from the screen. It works on Linux; for macOS and Windows it is written and only ran on
+  stand-ins for them.
 - **Models without a window:** Markdown, code editing, translations, dates in 19 languages, charts, a terminal and more in
   `packages/`
 - **Tests** that press, type and wait without a display
@@ -94,13 +96,12 @@ to a tested app.
 | **Windows**, Win32 and Direct2D | Written, but never run on Windows. Its checks pass on Linux under Wine. |
 | **iOS**, UIKit | Written, but never compiled with Apple's tools or run on a phone: see [its notes](mobile/ios/README.md). |
 | **Web**, HTML elements | Works in Playwright's Chromium, Firefox and WebKit, where its checks ran. Safari itself, the keyboards of phones and screen readers are untried: see [its notes](web/README.md). |
-| **Android** | Nothing in this branch. |
+| **Android**, Android's own views | Written, but never run on a phone or an emulator. Its checks pass on Linux against Android's code under Robolectric. It needs Android 9 on arm64: see [its notes](mobile/android/README.md). |
 
-Hosts for the other platforms are being written on branches of their own. A row changes when one has landed here and its
-checks pass.
+A row changes when its checks pass on the real system.
 
-Also missing: more than one window, hot reload, functions for requests over the network, sound and video, and a tool that
-makes and packages apps.
+Missing on all of them: more than one window, hot reload, sound and video, and a command that makes and packages apps. The
+parts for packaging are there, in the package `bundler`.
 
 ## Documentation
 

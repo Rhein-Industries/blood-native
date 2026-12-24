@@ -79,7 +79,8 @@ as it was, the box goes back. That is how you turn down an edit, limit a text or
 |---|---|
 | `cx.focus(path)`, `cx.reveal(path)`, `cx.select(path, from, to)` | focuses, shows or selects in the node at a path of keys |
 | `cx.after(ms, msg, key)`, `cx.stop(key)` | sends a message later ([Background work](background-work.md)) |
-| `cx.call(path, name)` | has a component do something, such as open its list |
+| `cx.press(path)` | presses the node, as the user would: opens a select, runs a button |
+| `cx.call(path, name)` | asks a component of your own that listens with `v.called(id, name)`. Those of `base` do not listen yet. |
 | `cx.title(text)`, `cx.resize(w, h)`, `cx.fullscreen(on)` | the window |
 | `cx.copy_text(text)`, `cx.open_url(url)` | the clipboard, the browser |
 | `cx.quit()` | ends the app |
@@ -215,7 +216,8 @@ These are declared in `draw` and send a message when their time has come:
 | `v.on_quit(msg)` | when the app is about to end: the last moment to save |
 | `v.on_env_change { env => msg }` | when the size of the window, light or dark or the like changed |
 
-On Linux, the close button and Ctrl+Q ask the app. `SIGTERM` still ends it at once and without a word.
+On Linux, the close button, Ctrl+Q, the end of the session and `SIGTERM` all ask the app, and `why` says which it was. A second
+`SIGTERM` ends it at once.
 
 <!-- blood: new ending -->
 ```blood

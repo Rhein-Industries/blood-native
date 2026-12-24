@@ -387,8 +387,8 @@ void bn_view_wants(BnView *v, uint32_t wants) {
     /* The core forgets these as well, so nobody waits for their end. */
     if (!(told & BN_WANTS_HOVER)) v->hovered = FALSE;
     if (!(told & BN_WANTS_ACTIVE)) v->active = FALSE;
-    /* GTK would pass the focus on by itself. */
-    if (off || !(v->edit || v->inner || wants & BN_FOCUSABLE)) bn_drop_focus(GTK_WIDGET(v));
+    /* GTK would pass the focus on by itself. What is inside loses it only when all of this is off. */
+    if (off || (gtk_widget_is_focus(GTK_WIDGET(v)) && !(wants & BN_FOCUSABLE))) bn_drop_focus(GTK_WIDGET(v));
     gtk_widget_set_focusable(GTK_WIDGET(v), (told & BN_FOCUSABLE) && !v->edit && !own);
     gtk_widget_set_sensitive(GTK_WIDGET(v), !off);
     if (v->click && linked != GPOINTER_TO_INT(g_object_get_data(G_OBJECT(v->click), "bn-links"))) attach(v, &v->click, FALSE, NULL);

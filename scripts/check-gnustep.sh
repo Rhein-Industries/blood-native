@@ -1,35 +1,101 @@
 #!/usr/bin/env bash
-# Runs the widget checks against desktop/host/appkit.m on Linux, with GNUstep standing in for
-# AppKit. It covers creating, moving, updating and removing widgets and their events. It does not
-# cover sizing, and it is no substitute for scripts/check.sh on a Mac.
-# Needs: clang, gobjc, libgnustep-gui-dev, gnustep-back, xvfb.
+# Runs the checks of the AppKit host (desktop/host/appkit*.m) on Linux: its own, in
+# desktop/host/appkit*_checks.m, and the program `checks`. GNUstep stands in for AppKit and
+# desktop/host/appkit_gnustep.m for the layers GNUstep does not have. They cover the tree of views,
+# their places, text, fields, controls, scrolling, keys, focus, events, drawings, broken buffers,
+# memory and some colors on the screen. It is no substitute for scripts/check.sh and the host's own
+# checks on a Mac: what the host asks of AppKit there may behave differently, and code under
+# `#ifndef GNUSTEP` is not even compiled.
+#
+#   scripts/check-gnustep.sh [FROM TO]    the random trees to check, as for `checks`
+#   scripts/check-gnustep.sh --app MODULE OUT  builds another program that way, to look at it
+#   scripts/check-gnustep.sh --build DIR  builds a GNUstep that has ARC into DIR (some minutes)
+#
+# GNUSTEP_ROOT names the folder that --build filled. The GNUstep of Debian and Ubuntu is made for
+# GCC's runtime, which has neither ARC nor blocks. Needs: clang, xvfb and the headers of cairo; for
+# --build also cmake, ninja, lld, make, curl and the headers of libffi, libxml2, gnutls, libpng,
+# libjpeg, X11, Xcursor and Xft.
 set -euo pipefail
+clang=${BLOOD_CC:-clang}
+
+if [ "${1:-}" = --build ]; then
+    root=$(mkdir -p "$2" && cd "$2" && pwd)
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    cd "$work"
+    export CC=$clang CXX=${clang/clang/clang++} CPPFLAGS="-I$root/include" LDFLAGS="-L$root/lib -Wl,-rpath,$root/lib -fuse-ld=lld"
+    fetch() { mkdir "$1" && curl -fsSL "$2" | tar xz -C "$1" --strip-components=1; }
+    from=https://ftp.gnustep.org/pub/gnustep/core
+    fetch objc https://codeload.github.com/gnustep/libobjc2/tar.gz/refs/tags/v2.2.1
+    fetch make $from/gnustep-make-2.9.4.tar.gz
+    fetch base $from/gnustep-base-1.32.0.tar.gz
+    fetch gui $from/gnustep-gui-0.33.0.tar.gz
+    fetch back $from/gnustep-back-0.33.0.tar.gz
+    cmake -S objc -B objc/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$root" \
+        -DTESTS=OFF -DGNUSTEP_INSTALL_TYPE=NONE -DEMBEDDED_BLOCKS_RUNTIME=ON
+    ninja -C objc/build install
+    (cd make && ./configure --prefix="$root" --with-layout=fhs --with-library-combo=ng-gnu-gnu \
+        --with-runtime-abi=gnustep-2.0 --disable-importing-config-file && make install)
+    set +u
+    . "$root/share/GNUstep/Makefiles/GNUstep.sh"
+    set -u
+    export LD_LIBRARY_PATH=$root/lib
+    (cd base && ./configure --prefix="$root" --disable-libdispatch && make -j"$(nproc)" install)
+    (cd gui && ./configure --prefix="$root" --disable-sound --disable-icu-config && make -j"$(nproc)" install)
+    (cd back && ./configure --prefix="$root" --enable-graphics=cairo && make -j"$(nproc)" install)
+    echo "GNUSTEP_ROOT=$root"
+    exit
+fi
+
+root=${GNUSTEP_ROOT:?build a GNUstep with "$0 --build DIR" and set GNUSTEP_ROOT to DIR}
+module=checks.main out=
+if [ "${1:-}" = --app ]; then module=$2 out=$(realpath -m "$3"); fi
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-cp -r native examples checks workspace.blood scripts "$work"
+# GNUstep starts helpers that outlive the programs. Those of this run have its folder as TEMP.
+finish() {
+    local p
+    for p in /proc/[0-9]*; do
+        if grep -qzxF "TEMP=$work/tmp" "$p/environ" 2>/dev/null; then kill -KILL "${p#/proc/}" 2>/dev/null || true; fi
+    done
+    rm -rf "$work"
+}
+trap finish EXIT
+cp -r ./*/ workspace.blood "$work"
+export PATH=$root/bin:$PATH LD_LIBRARY_PATH=$root/lib
 
-objc=$(gcc -print-file-name=include)
-flags=$(gnustep-config --objc-flags | sed 's/-MMD -MP//; s/-fobjc-exceptions//')
-# Blood compiles the Linux host, host/gtk.c. This compiler builds appkit.m in its place.
+# In this copy the Linux host is the AppKit one.
+python3 - "$work/desktop" <<'PY'
+import glob, json, os, sys
+at = sys.argv[1]
+sources = sorted("host/" + os.path.basename(f) for f in glob.glob(at + "/host/appkit*.m") if not f.endswith("_checks.m"))
+text = open(at + "/package.blood").read()
+start, end = text.index("linux: Link {"), text.index("macos: Link {")
+link = 'linux: Link { c_sources: %s, c_flags: ["-fobjc-arc"], libs: ["gnustep-gui", "gnustep-base", "objc", "cairo", "m"] }' % json.dumps(sources)
+open(at + "/package.blood", "w").write(text[:start] + link + "\n        " + text[end:])
+PY
+
+# A package may not name folders outside of itself, so the compiler adds those of GNUstep.
+flags=$(gnustep-config --objc-flags | sed 's/-MMD -MP//; s/-Wall//')
 cat > "$work/cc" <<CC
 #!/usr/bin/env bash
-args=() extra=() link=(-L$(dirname "$objc") -lgnustep-gui -lgnustep-base -lobjc -lm)
 for a in "\$@"; do
-    case "\$a" in
-        -c) link=(); args+=("\$a") ;;
-        *host/gtk.c)
-            extra=($flags -idirafter $objc -fobjc-runtime=gcc -x objective-c -w -include $work/scripts/gnustep_stack.h)
-            args+=("\${a%gtk.c}appkit.m") ;;
-        -std=c17) args+=(-std=gnu17) ;;
-        -lgtk-4|-lpango-1.0|-lgobject-2.0|-lglib-2.0) ;;
-        *) args+=("\$a") ;;
-    esac
+    case "\$a" in *.m) exec "$clang" $flags $(pkg-config --cflags cairo) "-L$root/lib" -Wno-unused-command-line-argument -std=gnu17 "\$@" ;; esac
 done
-exec "${BLOOD_CC:-clang}" "\${extra[@]}" "\${args[@]}" "\${link[@]}"
+exec "$clang" "-L$root/lib" -Wno-unused-command-line-argument "\$@"
 CC
 chmod +x "$work/cc"
 cd "$work"
-BLOOD_CC="$work/cc" blood build checks.main -o "$work/run-checks"
-[[ $(ldd "$work/run-checks") == *gnustep-gui* ]] || { echo "not linked against GNUstep" >&2; exit 1; }
-timeout 40 xvfb-run -a "$work/run-checks" 2> >(grep -v "Failed to determine offsets" >&2)
+BLOOD_CC=$work/cc blood build "$module" -o "${out:=$work/run-checks}"
+[[ $(ldd "$out") == *gnustep-gui* ]] || { echo "not linked against GNUstep" >&2; exit 1; }
+[ "${1:-}" != --app ] || exit 0
+"$work/cc" -fobjc-arc desktop/host/appkit*.m -o "$work/host-checks" -lgnustep-gui -lgnustep-base -lobjc -lcairo -lm
+run=()
+if [ -z "${DISPLAY:-}" ]; then run=(xvfb-run -a); fi
+# Programs with GNUstep share a process for the clipboard, which they find through this folder and
+# which ends with the display of the first of them. These two get one of their own.
+export TEMP=$work/tmp
+mkdir -m 700 "$TEMP"
+# GNUstep catches the signal that asks a program to end.
+"${run[@]}" timeout -k 5 "${CHECK_SECONDS:-600}" "$work/host-checks"
+"${run[@]}" timeout -k 5 "${CHECK_SECONDS:-600}" "$work/run-checks" "$@"

@@ -1,0 +1,84 @@
+/// The side of a piece of work that the app's function sees.
+namespace work
+
+/// What a piece of work says to the app while it goes on, and what it hears.
+pub struct Task<Msg> {
+    priv mail: std.sync.Shared<std.sync.Mutex<Vec<Mail<Msg>>>>
+    priv who: Who
+    priv line: std.sync.Shared<Line>
+    priv ring: fn() -> ()
+    /// Whether another thread takes the messages meanwhile.
+    priv waits: bool
+    /// How many programs the work of this app runs.
+    priv running: std.sync.Shared<std.sync.Atomic<u32>>
+}
+
+/// What `Task.heard` got.
+pub enum Heard {
+    /// From `send`.
+    Bytes(Vec<u8>)
+    /// Nothing came in the given time.
+    Nothing
+    /// Nothing comes any more: the app called `end_input`, or the work is over.
+    End
+}
+
+/// Sends the app a message that it gets for sure, in order: a line, a part of a result. Waits while
+/// too many of them wait for the app (`Options.room`).
+///
+/// `false` once the work is over: it was cancelled, replaced, or its time is up. Nobody hears it then,
+/// so it had better return.
+pub fn Task.tell<Msg: Portable>(mut t: Task<Msg>, move msg: Msg) -> bool {
+    if t.waits {
+        let free = t.line.with { l => try { let _ = l.room.recv()?; true } catch { std.sync.ChannelClosed {} => false } }
+        if !free { return false }
+    }
+    let rings = put(t, .Said, move msg)
+    if rings { (t.ring)() }
+    !t.is_over()
+}
+
+/// Tells the app how far the work is. Of these messages it gets only the newest, so it can be sent as
+/// often as you like. `false` once the work is over.
+pub fn Task.latest<Msg: Portable>(mut t: Task<Msg>, move msg: Msg) -> bool {
+    let rings = put(t, .Latest, move msg)
+    if rings { (t.ring)() }
+    !t.is_over()
+}
+
+/// Whether the work was cancelled, replaced, or its time is up. Long loops look at it now and then.
+pub fn Task.is_over<Msg: Portable>(t: Task<Msg>) -> bool { t.line.with { l => l.stop.is_cancelled() } }
+
+/// Waits so many milliseconds. `false` as soon as the work is over.
+pub fn Task.wait<Msg: Portable>(t: Task<Msg>, ms: f64) -> bool {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_cancel(.Some(nanos(ms)))
+    never.close()
+    !t.is_over()
+}
+
+/// The next that the app hands to this work with `send`. Waits up to `ms` milliseconds for it, or
+/// without end if that is negative.
+pub fn Task.heard<Msg: Portable>(t: Task<Msg>, ms: f64 = -1.0) -> Heard {
+    t.line.with { l =>
+        if ms < 0.0 {
+            return try { Heard.Bytes(l.input.recv()?) } catch { std.sync.ChannelClosed {} => .End }
+        }
+        match l.input.recv_timeout(nanos(ms)) { .Ok(bytes) => .Bytes(bytes), .Err(.Timeout) => .Nothing, .Err(.Closed) => .End }
+    }
+}
+
+priv fn nanos(ms: f64) -> u64 { if ms > 0.0 { (std.f64.min(ms, 1.0e12) * 1.0e6).to_u64() } else { 0 } }
+
+/// Puts a message under way. Whether the app has to be woken: it takes all that waits once it is awake.
+priv fn put<Msg: Portable>(t: Task<Msg>, kind: Kind, move msg: Msg) -> bool {
+    let over = t.is_over()
+    t.mail.with_mutex { mut mail =>
+        // Asked again under the lock: whoever ends the work clears its mail after that.
+        if over || t.is_over() { return false }
+        let first = mail.is_empty()
+        if kind != .Said { mail.retain { m => m.kind != .Latest || m.who.ticket != t.who.ticket } }
+        mail.push(Mail { who: t.who.clone(), kind, msg: move msg })
+        first
+    }
+}

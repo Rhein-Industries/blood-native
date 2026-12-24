@@ -23,6 +23,11 @@ static void input_methods(void) {
     [v setMarkedText:@"\u4f60h" selectedRange:NSMakeRange(1, 1) replacementRange:none]; run(1);
     CHECK(count == 1); CHECK(said(BN_EV_COMPOSE, 2, "\u4f60h")); CHECK(event(BN_EV_COMPOSE, 2)->a == 3); CHECK(event(BN_EV_COMPOSE, 2)->b == 4);
     CHECK(v.hasMarkedText); CHECK(NSEqualRanges(v.markedRange, NSMakeRange(0, 2))); CHECK(NSEqualRanges(v.selectedRange, NSMakeRange(1, 1)));
+    /* The same once more is no news. */
+    [v setMarkedText:@"\u4f60h" selectedRange:NSMakeRange(1, 1) replacementRange:none]; run(1);
+    CHECK(count == 0);
+    [v setMarkedText:@"\u4f60h" selectedRange:NSMakeRange(2, 0) replacementRange:none]; run(1);
+    CHECK(count == 1); CHECK(event(BN_EV_COMPOSE, 2)->a == 4);
     [v insertText:[[NSAttributedString alloc] initWithString:@"\u4f60\u597d"] replacementRange:none]; run(1);
     CHECK(count == 2); CHECK(said(BN_EV_COMPOSE, 2, "")); CHECK(said(BN_EV_KEY_TEXT, 2, "\u4f60\u597d"));
     CHECK(!v.hasMarkedText); CHECK(v.markedRange.location == NSNotFound);
@@ -55,6 +60,22 @@ static void input_methods(void) {
     begin(); look(2, TRANSFORM); transform(0, 0, 2, 2, 0, 0); apply();
     r = [v firstRectForCharacterRange:NSMakeRange(0, 1) actualRange:NULL];
     CHECK(NSEqualRects(r, NSMakeRect(NSMinX(home) + 100, NSMaxY(home) - 78, 2, 28)));
+}
+
+/* Half a letter and a letter of value 0 take nothing else with them. */
+static void odd_texts(void) {
+    make(2, 1, 0, 0, 20, 30, 200, 60); wants(2, BN_WANTS_TEXT | BN_FOCUSABLE);
+    focus_on(2); apply(); run(10);
+    unichar half[] = {'a', 0xd83d, 'b'}, nothing[] = {'a', 0, 'b'};
+    NSView<NSTextInputClient> *v = (id)bn_find(2);
+    [v insertText:[NSString stringWithCharacters:half length:3] replacementRange:NSMakeRange(NSNotFound, 0)]; run(1);
+    const char *t = event(BN_EV_KEY_TEXT, 2)->text;
+    CHECK(t[0] == 'a'); CHECK(strlen(t) > 2 && t[strlen(t) - 1] == 'b');
+    [v insertText:[NSString stringWithCharacters:nothing length:3] replacementRange:NSMakeRange(NSNotFound, 0)];
+    uint8_t bytes[200];
+    CHECK(bn_next(0) == BN_EVENT_HEAD + 3); /* the length counts */
+    bn_read(bytes, sizeof bytes);
+    CHECK(!memcmp(bytes + BN_EVENT_HEAD, "a\0b", 3));
 }
 
 /* Letters are typed, and every other key is the app's. */
@@ -335,6 +356,38 @@ static void selecting_by_keys(void) {
     CHECK(chosen(2).length == 0);
 }
 
+/* Whatever is written there, every step of every kind ends at the edge of a letter, and enough of them
+ * reach the end. */
+static void steps_in_any_text(void) {
+    static NSString *const all[] = {@"", @"\n", @"\n\n\n", @"a\r\nb\r\n", @"  ", @"e\u0301\u0301 \U0001f468\u200d\U0001f469\u200d\U0001f467\U0001f1e6\U0001f1f9", @"\u05e9\u05dc\u05d5\u05dd abc \u0645\u0631\u062d\u0628\u0627\n123 \u05d0",
+        @"\u4f60\u597d\u4e16\u754c\u4f60\u597d\u4e16\u754c\u4f60\u597d\u4e16\u754c", @"one two  three\tfour, five.\nsix-seven don't", @"averyveryveryverylongwordwithoutanyplacetobreakit"};
+    size_t whole = sizeof all / sizeof *all;
+    int wrong = 0, stuck = 0;
+    apply();
+    for (size_t i = 0; i <= whole; i++) {
+        unichar broken[] = {0xdc00, 'a', 0xd83d, ' ', 0xd83d, '\n', 0xdc00};
+        NSString *s = i < whole ? all[i] : [NSString stringWithCharacters:broken length:7];
+        BNText *t = [[BNText alloc] initWithString:s style:(BnTextStyle){.size = 14} align:0];
+        for (int width = 0; width < 200; width += 60) {
+            [t layOut:width slack:0];
+            for (int step = BN_BY_LETTER; step <= BN_BY_ALL; step++) for (int back = 0; back < 2; back++) {
+                NSUInteger at = back ? s.length : 0, steps = 0;
+                double x = -1;
+                while (steps++ < 200 && at != (back ? 0 : s.length)) {
+                    NSUInteger next = [t from:at by:(BnStep)step back:back across:&x];
+                    if (next > s.length || (i < whole && next < s.length && [s rangeOfComposedCharacterSequenceAtIndex:next].location != next) || (back ? next > at : next < at)) wrong++;
+                    if (next == at) break;
+                    at = next;
+                }
+                /* The end of a line is as far as that one goes. */
+                if (step != BN_BY_LINE_END && at != (back ? 0 : s.length)) stuck++;
+            }
+            for (NSUInteger k = 0; k <= s.length + 1; k++) for (int clicks = 1; clicks < 4; clicks++) if (NSMaxRange([t wordAt:k clicks:clicks]) > s.length + 1) wrong++;
+        }
+    }
+    CHECK(wrong == 0); CHECK(stuck == 0);
+}
+
 /* ---- texts that were cut ---- */
 
 static void line(uint64_t id, const char *s) { content(id); u8(0); u32(1); u8(0); u8(0); u32(1); str(s); str(""); style(); close_content(); }
@@ -376,6 +429,25 @@ static void cut_texts(void) {
     CHECK([hinted() hasPrefix:@"another"]);
     click(20, 80, 1); rest_at(21, 80); run(800);
     CHECK(!hint());
+    /* From one row to the next it comes at once, but not after a while. */
+    rest_at(20, 50); rest_at(20, 20); run(800);
+    CHECK([hinted() hasPrefix:@"a label"]);
+    rest_at(20, 80);
+    CHECK([hinted() hasPrefix:@"another"]);
+    rest_at(20, 50); run(400); rest_at(20, 20); run(100);
+    CHECK(!hint());
+    /* A line break at the end is nothing that was cut, and no text makes it larger than the screen. */
+    rest_at(20, 50);
+    begin(); line(2, "short\n"); apply(); run(1); rest_at(20, 20); run(800);
+    CHECK(!hint());
+    NSMutableString *much = [NSMutableString string];
+    for (int i = 0; i < 40000; i++) [much appendFormat:@"word %d ", i];
+    rest_at(20, 50);
+    begin(); line(2, much.UTF8String); apply(); run(1); rest_at(20, 20); run(1500);
+    CHECK(hint() != nil); CHECK(hint().frame.size.height > 100); CHECK(hint().frame.size.height < 500); CHECK(hint().frame.size.width <= 480);
+    rest_at(20, 50);
+    begin(); line(2, "a label that is longer than its row"); apply();
+    rest_at(20, 50); run(400);
     /* The app's own tooltip goes first, and one that shows goes with its text. */
     rest_at(20, 50);
     begin(); order(BN_OP_CREATE); u64(9); u64(0); u64(1); u8(0); u32(1); u8(BN_ROLE_TOOLTIP); frame(9, 200, 200, 50, 20); wants(9, BN_PASSIVE | BN_NO_POINTER); apply();
@@ -404,10 +476,13 @@ static void font_families(void) {
     CHECK([font("system-ui, monospace", 400).familyName isEqual:system]);
     /* In quotes it is a name like any other, which may hold a comma. */
     CHECK([font("\"No, Such\", monospace", 400).familyName isEqual:mono]); CHECK([font("'monospace'", 400).familyName isEqual:system] || [mono.lowercaseString isEqual:@"monospace"]);
+    CHECK([font("\"No \\\"Such\\\", serif\", monospace", 400).familyName isEqual:mono]); CHECK([font("\"x\\", 400).familyName isEqual:system]);
     CHECK([font("\"open", 400).familyName isEqual:system]); CHECK([font(",,", 400).familyName isEqual:system]);
     CHECK(other != nil);
     if (other) {
         snprintf(list, sizeof list, "nothing,\"%s\" x, monospace", other.UTF8String);
+        CHECK([font(list, 400).familyName isEqual:other]);
+        snprintf(list, sizeof list, "\"\\%s\"", other.UTF8String);
         CHECK([font(list, 400).familyName isEqual:other]);
     }
     CHECK(font("monospace", 700) != font("monospace", 400));
@@ -462,6 +537,17 @@ static void bent_controls(void) {
         held_down = 0;
         CHECK(NSEqualRanges(bn_field_caret(v), NSMakeRange(0, all)));
     }
+    /* The choices of an input method open at the letters, twice as large as those are for AppKit. */
+    for (uint64_t n = 6; n < 8; n++) {
+        begin(); focus_on(n); apply();
+        BNView *v = bn_find(n);
+        NSView<NSTextInputClient> *t = n == 6 ? (id)((NSTextField *)v->edit).currentEditor : (id)v->edit;
+        CHECK([t respondsToSelector:@selector(firstRectForCharacterRange:actualRange:)]);
+        CHECK([((NSTextView *)t).insertionPointColor isEqual:NSColor.labelColor]);
+        NSRect all = bn_on_screen(v, v.bounds), r = [t firstRectForCharacterRange:NSMakeRange(4, 1) actualRange:NULL];
+        CHECK(NSMinX(r) > NSMinX(all) + 30); CHECK(NSMaxX(r) < NSMaxX(all)); CHECK(NSMinY(r) > NSMinY(all) - 8); CHECK(NSMaxY(r) < NSMaxY(all) + 8); CHECK(r.size.height > 20);
+    }
+    [bn_window makeFirstResponder:nil];
     /* Turned to stand on end, about its middle at 140, 90. */
     begin(); look(2, TRANSFORM); transform(0, 0, 1, 1, 90, 0.5); apply(); run(5);
     NSPoint p = CGPointApplyAffineTransform(CGPointMake(90, 12), bn_to_parent(bn_find(2)));
@@ -478,6 +564,32 @@ static void bent_controls(void) {
     mouse(NSEventTypeLeftMouseUp, p.x, p.y, 1); run(5);
     CHECK(number_of(BN_EV_PRESS) == 0);
     [bn_window makeFirstResponder:nil];
+}
+
+/* AppKit's bar in a view that is twice as large. GNUstep shows none by itself. */
+static void bent_bars(void) {
+    make(2, 1, 0, 0, 40, 20, 150, 120); look(2, TRANSFORM); transform(0, 0, 2, 2, 0, 0);
+    make(3, 2, 0, BN_KIND_SCROLL, 0, 0, 150, 120); content(3); u8(0); u8(1); u8(1); close_content(); wants(3, BN_WANTS_SCROLL);
+    order(BN_OP_EXTENT); u64(3); f32(150); f32(1200);
+    apply(); run(20);
+    BNView *v = bn_find(3);
+    NSScrollView *s = (NSScrollView *)v->inner;
+    s.scrollerStyle = NSScrollerStyleLegacy; s.autohidesScrollers = NO;
+    if (![s.verticalScroller isKindOfClass:NSClassFromString(@"BNScroller")]) s.verticalScroller = [[NSClassFromString(@"BNScroller") alloc] initWithFrame:NSMakeRect(0, 0, 16, 120)];
+    s.hasVerticalScroller = YES;
+    [s tile]; [s reflectScrolledClipView:s.contentView];
+    NSScroller *bar = s.verticalScroller;
+    NSRect knob = [v convertRect:[bar rectForPart:NSScrollerKnob] fromView:bar];
+    CHECK(knob.size.height > 4);
+    double x = X(NSMidX(knob)), y = Y(NSMidY(knob));
+    CHECK([bn_stage hitTest:[bn_stage.superview convertPoint:spot(x, y) fromView:nil]] == bar);
+    mouse(NSEventTypeLeftMouseDown, x, y, 1); mouse(NSEventTypeLeftMouseDragged, x, y + 20, 1); run(5);
+    /* As far as the knob went by 10 of its points. */
+    double room = [bar rectForPart:NSScrollerKnobSlot].size.height - knob.size.height, most = v->holder.frame.size.height - s.contentView.bounds.size.height;
+    CHECK(fabs(bn_scrolled(v).y - 10 / room * most) < 0.2 * most / room);
+    mouse(NSEventTypeLeftMouseUp, x, y + 20, 1); run(5);
+    click(x, Y(115), 1); run(400);
+    CHECK(bn_scrolled(v).y > 10 / room * most + 60);
 }
 
 /* ---- what assistive tools are told ---- */
@@ -504,6 +616,17 @@ static void links_for_voiceover(void) {
     CHECK([v accessibilityHitTest:NSMakePoint(NSMidX(b), NSMidY(b))] == element(parts, 3));
     CHECK([v accessibilityHitTest:NSMakePoint(NSMinX(all) + 2, NSMidY(b))] == element(parts, 0));
     CHECK(v.accessibilityChildren[1] == parts[1]);
+    /* The text goes on while a tool holds its parts, and then loses some of them. */
+    begin(); content(2); u8(0); u32(0); u8(0); u8(1); u32(5); link_part("see ", ""); link_part("one more", "app:more"); link_part(" and ", ""); link_part("two", "app:two"); link_part(" and so on", ""); close_content(); apply();
+    CHECK([element(parts, 1).accessibilityLabel isEqual:@"one more"]); CHECK(element(parts, 1).accessibilityFrame.size.width > a.size.width); CHECK(v.accessibilityChildren.count == 5); CHECK(v.accessibilityChildren[3] == parts[3]);
+    begin(); content(2); u8(0); u32(0); u8(0); u8(1); u32(1); link_part("one", "https://example.org/1"); close_content(); apply();
+    CHECK(![element(parts, 3) accessibilityPerformPress]); CHECK(NSIsEmptyRect(element(parts, 3).accessibilityFrame));
+    /* One that the app names or explains is read as a whole, with its links inside. */
+    begin(); said_of(2, 0, 0, 0, 0, 0, "", "opens a page", ""); apply();
+    CHECK(v.isAccessibilityElement); CHECK([v.accessibilityHelp isEqual:@"opens a page"]); CHECK(v.accessibilityChildren.count == 1); CHECK([element(v.accessibilityChildren, 0).accessibilityRole isEqual:NSAccessibilityLinkRole]);
+    begin(); said_of(2, 0, 0, 0, 0, 0, "", "", "");
+    content(2); u8(0); u32(0); u8(0); u8(1); u32(4); link_part("see ", ""); link_part("one", "https://example.org/1"); link_part(" and ", ""); link_part("two", "app:two"); close_content(); apply();
+    parts = v.accessibilityChildren;
     /* A heading stays one element, with the link in it. */
     BNView *h = bn_find(3);
     CHECK(h.isAccessibilityElement); CHECK([h.accessibilityLabel isEqual:@"Part three"]); CHECK(h.accessibilityChildren.count == 1);
@@ -537,6 +660,20 @@ static void from_the_right(void) {
         for (uint64_t id = 2; id < 4; id++) {
             NSRect r = [bn_find(id)->text boxOf:NSMakeRange(0, 3)];
             CHECK(rtl ? NSMaxX(r) > 250 : NSMaxX(r) < 100);
+        }
+        /* Also where no line is broken. What is too long for its box goes on where its letters do. */
+        for (int i = 0; i < 6; i++) {
+            static const char *const words[] = {"Latin", "\u05d0\u05d1\u05d2 \u05d3\u05d4 \u05d0\u05d1\u05d2 \u05d3\u05d4"};
+            begin(); content(3); u8(i / 2); u32(0); u8(0); u8(0); u32(1); str(words[i % 2]); str(""); style(); close_content();
+            for (int wide = 0; wide < 2; wide++) {
+                frame(3, 0, 30, wide ? 300 : 10, 20); apply();
+                BNText *t = bn_find(3)->text;
+                NSRect r = [t boxOf:NSMakeRange(0, t.shown.length)];
+                BOOL to_right = i / 2 == BN_ALIGN_END ? !rtl : rtl;
+                if (wide) CHECK(i / 2 == BN_ALIGN_CENTER ? fabs(NSMidX(r) - 150) < 2 : to_right ? fabs(NSMaxX(r) - 300) < 2 : fabs(NSMinX(r)) < 2);
+                else CHECK(i % 2 && to_right && i / 2 != BN_ALIGN_CENTER ? fabs(NSMaxX(r) - 10) < 2 && NSMinX(bn_find(3)->ink.frame) < NSMinX(r) : fabs(NSMinX(r)) < 2);
+                begin();
+            }
         }
         CHECK(((NSTextField *)bn_find(4)->edit).alignment == (rtl ? NSTextAlignmentRight : NSTextAlignmentLeft));
         begin(); take_away(2); take_away(3); take_away(4); apply();
@@ -587,9 +724,9 @@ static void cards_for_voiceover(void) {
 }
 
 const Check input_checks[] = {
-    {"input methods", input_methods}, {"keys in an editor", keys_in_an_editor}, {"edit commands", edit_commands}, {"pasting", pasting}, {"loaded pictures", loaded_pictures},
+    {"input methods", input_methods}, {"odd texts", odd_texts}, {"keys in an editor", keys_in_an_editor}, {"edit commands", edit_commands}, {"pasting", pasting}, {"loaded pictures", loaded_pictures},
     {"context menus", context_menus}, {"cursors", cursors}, {"moving the window", moving_the_window}, {"settings that change", settings_that_change},
-    {"selecting by keys", selecting_by_keys}, {"cut texts", cut_texts}, {"font families", font_families}, {"bent controls", bent_controls},
+    {"selecting by keys", selecting_by_keys}, {"steps in any text", steps_in_any_text}, {"cut texts", cut_texts}, {"font families", font_families}, {"bent controls", bent_controls}, {"bent bars", bent_bars},
     {"links for VoiceOver", links_for_voiceover}, {"more for VoiceOver", more_for_voiceover}, {"cards for VoiceOver", cards_for_voiceover}, {"number fields", number_fields},
 #ifdef GNUSTEP
     {"from the right", from_the_right},

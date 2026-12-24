@@ -351,7 +351,7 @@ static void place_ink(BNView *v, const BnLook *l, BOOL redraw) {
         if (v->text) {
             /* Letters may reach out of their lines, and lines out of the view. */
             double o = v->text.overhang;
-            at = CGRectUnion(in, CGRectMake(in.origin.x, in.origin.y, v->text->w, v->text->h));
+            at = CGRectUnion(in, CGRectMake(in.origin.x + v->text->left, in.origin.y, v->text->w, v->text->h));
             at = CGRectIntegral(CGRectInset(at, -o, -o));
         }
     }

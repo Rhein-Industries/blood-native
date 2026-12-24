@@ -101,7 +101,7 @@ typedef struct {
     uint64_t id;
     double a, b, c, d;
     uint32_t mods, code;
-    const char *text;
+    NSString *text;
 } BnEvent;
 
 /* appkit.m */
@@ -146,6 +146,7 @@ void bn_set_field(BNView *v, BnIn *in);
 void bn_set_control(BNView *v, BnIn *in);
 void bn_measure_control(BnControl c, double *w, double *h, double *baseline);
 void bn_place_inner(BNView *v);
+NSText *bn_line_editor(NSText *made, id field); /* what edits `field`: `made`, a new one, or nil for AppKit's */
 BOOL bn_type(BNView *v, NSString *s); /* as the user would */
 void bn_select(BNView *v, NSUInteger from, NSUInteger to);
 /* The mouse in a field or a control that is scaled or turned, which AppKit looks for elsewhere. */

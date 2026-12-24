@@ -17,6 +17,7 @@ typedef enum { BN_BY_LETTER, BN_BY_WORD, BN_BY_LINE_END, BN_BY_LINE, BN_BY_PARAG
     NSString *plain;  /* as the app gave it */
     BOOL has_links, cut; /* `cut`: it ends in an ellipsis for lack of room */
     double w, h, baseline;
+    double left;      /* where the longest line starts: below 0 if it goes on to the left of its room */
 }
 - (instancetype)initWithText:(BnIn *)in;
 - (instancetype)initWithString:(NSString *)s style:(BnTextStyle)t align:(uint8_t)align;
@@ -41,6 +42,7 @@ typedef enum { BN_BY_LETTER, BN_BY_WORD, BN_BY_LINE_END, BN_BY_LINE, BN_BY_PARAG
 - (NSUInteger)from:(NSUInteger)at by:(BnStep)step back:(BOOL)back across:(double *)x;
 - (BOOL)rightToLeft:(NSUInteger)at;   /* the paragraph there */
 - (NSString *)shown;
+- (BOOL)hides;                       /* more than line breaks was cut away */
 @end
 
 BN_FONT *bn_font(BnTextStyle t);

@@ -9,8 +9,9 @@ priv fn WebUrl.text(u: WebUrl) -> str { "${u.scheme}://${u.authority}${u.path}${
 
 /// The web address that `reference` means on the page `base`: absolute (`https://b.org/x`), or
 /// relative in any of its forms (`//b.org/x`, `/x`, `../x`, `?q`, `#f`). `.None` when neither gives
-/// an address of the web. The host comes back in lower case and dot segments are resolved; a host
-/// outside ASCII stays as it is written.
+/// an address of the web. The host comes back in lower case, without `%xx`, and dot segments are
+/// resolved. A host in letters outside ASCII stays in them: whoever asks for it turns it into
+/// `xn--`, and `127.1` into `127.0.0.1`.
 pub fn resolve_url(base: str, reference: str) -> Option<str> {
     let .Some(url) = join_url(base, reference) else { return .None }
     .Some(url.text())
@@ -24,8 +25,8 @@ priv fn join_url(base: str, reference: str) -> Option<WebUrl> {
         if scheme != "http" && scheme != "https" { return .None }
         let rest: view str = text[at + 1..text.len()]
         let same = same_scheme(base, scheme)
-        if !same || (rest.len() > 0 && is_slash(rest.byte(0))) { return web_url(scheme, rest) }
-        // `https:x` on a page of `https` is relative to it.
+        if !same || (rest.len() > 1 && is_slash(rest.byte(0)) && is_slash(rest.byte(1))) { return web_url(scheme, rest) }
+        // `https:x` and `https:/x` on a page of `https` are relative to it.
         relative = rest
     }
     let page = cleaned(base)
@@ -92,12 +93,34 @@ priv fn web_authority(scheme: str, text: str) -> Option<str> {
         let own: u64 = if scheme == "https" { 443 } else { 80 }
         if at + 1 < text.len() && n != own { port = ":$n" }
     }
-    if end == from { return .None }
-    for i in from..end {
-        let c = text.byte(i)
-        if c <= ' ' || c == 0x7f || c == '<' || c == '>' || c == '^' || c == '|' || c == '"' || c == '`' { return .None }
+    let .Some(host) = web_host(text[from..end]) else { return .None }
+    let user = text[0..from].clone()
+    if user == "@" || user == ":@" { user = "" }
+    .Some("${escaped(user, .Path)}$host$port")
+}
+
+/// A host as it is asked for: `A%2eorg` as `a.org`. `.None` for what none can be.
+priv fn web_host(text: str) -> Option<str> {
+    let host = std.text.lower(text)
+    if host.starts_with("[") {
+        // An address of IPv6. Its colons are the only ones that a host may have.
+        if host.len() < 4 || !host.ends_with("]") { return .None }
+        for i in 1..host.len() - 1 {
+            let c = host.byte(i)
+            if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == ':' || c == '.') { return .None }
+        }
+        return .Some(host)
     }
-    .Some("${escaped(text[0..from], .Path)}${std.text.lower(text[from..end])}$port")
+    if host.contains("%") {
+        let .Ok(plain) = try std.text.from_utf8(percent_decode(host)) else { return .None }
+        host = std.text.lower(plain)
+    }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if c <= ' ' || c == 0x7f || is_slash(c) { return .None }
+        for no in b"#%:<>?@[]^|" { if c == no { return .None } }
+    }
+    if host.is_empty() { .None } else { .Some(host) }
 }
 
 /// The segments of `/a/b/c` before the last: `a` and `b`.
@@ -158,10 +181,10 @@ priv fn dots(segment: str) -> u64 {
 priv fn set_tail(mut u: WebUrl, tail: str) {
     let hash = (try tail.find("#")).ok() ?? tail.len()
     if hash > 0 { u.query = escaped(tail[0..hash], .Query) }
-    if hash < tail.len() { u.fragment = escaped(tail[hash..tail.len()], .Path) }
+    if hash < tail.len() { u.fragment = escaped(tail[hash..tail.len()], .Fragment) }
 }
 
-@derive(Copy) priv enum Part { Path, Query }
+@derive(Copy) priv enum Part { Path, Query, Fragment }
 
 /// `s` with the bytes that a request cannot carry there as `%xx`.
 priv fn escaped(s: str, part: Part) -> str {
@@ -172,6 +195,7 @@ priv fn escaped(s: str, part: Part) -> str {
         let own = match part {
             .Path => c == '`' || c == '{' || c == '}',
             .Query => c == '\'',
+            .Fragment => c == '`',
         }
         if both || own {
             out.push_byte('%')

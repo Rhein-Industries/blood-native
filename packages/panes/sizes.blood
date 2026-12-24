@@ -1,0 +1,309 @@
+// Ported from nsh crates/nsh-base/src/resizable/state.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// How panels share one length, with nothing of a view in it.
+namespace panes
+
+/// The smallest a panel gets by default, and the size of a panel added without one.
+pub const MIN_SIZE: f64 = 100.0
+
+/// The largest a panel gets by default: no limit.
+pub const MAX_SIZE: f64 = std.f64.MAX
+
+/// The sizes a panel may take.
+@derive(Copy, Eq) pub struct Limits { pub min: f64 = MIN_SIZE, pub max: f64 = MAX_SIZE }
+
+/// The same limits, finite, not negative and in order. A bound that is not a number is the default
+/// one, and `max` wins over a larger `min`.
+pub fn Limits.normalized(l: Limits) -> Limits {
+    let max = if l.max.is_finite() { l.max.max(0.0) } else { MAX_SIZE }
+    let min = if l.min.is_finite() { l.min.max(0.0) } else { MIN_SIZE }
+    Limits { min: min.min(max), max }
+}
+
+pub fn Limits.clamp(l: Limits, size: f64) -> f64 { size.max(l.min).min(l.max) }
+
+/// One panel of `Sizes`.
+@derive(Copy) priv struct Share {
+    /// What it is laid out at. `.None` leaves that to flexbox.
+    size: Option<f64> = .None
+    limits: Limits = Limits {}
+    /// Its length as last laid out.
+    measured: Option<f64> = .None
+    /// `measured` is newer than the size it was last read into.
+    fresh: bool = false
+    fixed: bool = false
+}
+
+/// The sizes of panels along one axis, and the rules by which a handle moves the space between them.
+///
+/// Once the container and every panel are measured, the sizes add up to the container. A handle
+/// takes space from the panels after it, or gives it to them, within their limits and passing over
+/// fixed ones. A panel added takes its space from the others in proportion to theirs, one removed
+/// gives it back the same way, and the panels that are not fixed share what a container gains or
+/// loses, in proportion too.
+///
+/// `Group` is what an app usually wants. This is the arithmetic under it.
+pub struct Sizes {
+    priv axis: Axis = .Horizontal
+    priv panels: Vec<Share> = []
+    priv sizes: Vec<f64> = []
+    priv resizing: Option<u64> = .None
+    priv container: f64 = 0.0
+}
+
+priv fn total(xs: Vec<f64>) -> f64 {
+    let sum = 0.0
+    for x in xs { sum += x }
+    sum
+}
+
+/// Whether something comes after the first `at + 1` of `n` things.
+priv fn has_next(at: u64, n: u64) -> bool { at < n && n - at > 1 }
+
+pub fn Sizes.new(axis: Axis) -> Sizes { Sizes { axis } }
+
+pub fn Sizes.axis(s: Sizes) -> Axis { s.axis }
+
+pub fn Sizes.len(s: Sizes) -> u64 { s.panels.len() }
+
+pub fn Sizes.is_empty(s: Sizes) -> bool { s.panels.is_empty() }
+
+/// The panels' sizes, in order.
+pub fn Sizes.all(s: Sizes) -> view Vec<f64> { s.sizes }
+
+/// The length the panels share, as last measured.
+pub fn Sizes.container(s: Sizes) -> f64 { s.container }
+
+/// The panel before the handle being dragged, while one is.
+pub fn Sizes.resizing(s: Sizes) -> Option<u64> { s.resizing }
+
+/// The size panel `at` is laid out at, within its limits. `.None` while flexbox decides: it has no
+/// size of its own and was never measured.
+pub fn Sizes.size(s: Sizes, at: u64) -> Option<f64> {
+    if at < s.panels.len() && s.panels[at].size is .Some(x) { return .Some(s.panels[at].limits.clamp(x)) }
+    .None
+}
+
+/// The container and every panel have been measured, so the sizes are lengths and not wishes.
+pub fn Sizes.is_measured(s: Sizes) -> bool {
+    if s.container <= 0.0 { return false }
+    for p in s.panels { if p.measured.is_none() { return false } }
+    true
+}
+
+/// Resizes panel `at` to `size` as a drag of its handle would, starting from the panels as last laid
+/// out. The last panel has no handle, so the one before it moves instead. Answers whether anything
+/// changed.
+pub fn Sizes.resize(mut s: Sizes, at: u64, size: f64) -> bool {
+    if at >= s.sizes.len() || !size.is_finite() { return false }
+    s.read_measured()
+    let before = s.sizes.clone()
+    if has_next(at, s.sizes.len()) {
+        s.move_handle(at, size)
+    } else if at > 0 {
+        let to = s.sizes[at - 1] + s.sizes[at] - size
+        s.move_handle(at - 1, to)
+    }
+    s.resizing = .None
+    s.sizes != before
+}
+
+/// Adds a panel of `size` at place `at`, or at the end. Without a size it starts at `MIN_SIZE` and
+/// flexbox lays it out. The others give up its space in proportion to theirs.
+pub fn Sizes.insert(mut s: Sizes, size: Option<f64>, at: Option<u64>) {
+    let given: Option<f64> = if size is .Some(x) && x.is_finite() { .Some(x.max(0.0)) } else { .None }
+    let share = Share { size: given }
+    let own = given ?? MIN_SIZE
+    let container = s.container.max(1.0)
+    let rest = (container - own).max(1.0)
+    for i in 0..s.panels.len() {
+        let x = rest * (s.sizes[i] / container)
+        s.sizes[i] = x
+        s.panels[i].size = .Some(x)
+    }
+    let to = at ?? s.panels.len()
+    if to >= s.panels.len() {
+        s.panels.push(share)
+        s.sizes.push(own)
+        return
+    }
+    s.panels.insert(to, share) ?? ()
+    s.sizes.insert(to, own) ?? ()
+    if s.resizing is .Some(r) && r >= to { s.resizing = .Some(r + 1) }
+}
+
+/// Removes panel `at`. The others share its space in proportion to their sizes.
+pub fn Sizes.remove(mut s: Sizes, at: u64) {
+    if at >= s.panels.len() { return }
+    let _ = s.panels.remove(at) ?? Share {}
+    let _ = s.sizes.remove(at) ?? 0.0
+    if s.resizing is .Some(r) {
+        if r == at { s.resizing = .None } else if r > at { s.resizing = .Some(r - 1) }
+    }
+    s.fit()
+}
+
+/// Forgets the limits of panel `at` and whether it is fixed. Its size stays.
+pub fn Sizes.reset(mut s: Sizes, at: u64) {
+    if at >= s.panels.len() { return }
+    s.panels[at] = Share {}
+    s.fit()
+}
+
+pub fn Sizes.clear(mut s: Sizes) {
+    s.panels.clear()
+    s.sizes.clear()
+    s.resizing = .None
+}
+
+/// Adds panels that are not measured yet, or drops the last ones, to have `count` along `axis`.
+pub fn Sizes.set_count(mut s: Sizes, axis: Axis, count: u64) {
+    if s.axis == axis && s.panels.len() == count { return }
+    s.axis = axis
+    while s.panels.len() < count {
+        s.panels.push(Share {})
+        s.sizes.push(MIN_SIZE)
+    }
+    s.panels.truncate(count)
+    s.sizes.truncate(count)
+    s.fit()
+}
+
+/// Tells panel `at` its limits, whether it is fixed, and its length once it was laid out. The first
+/// measurement becomes its size. Later ones are read when a drag starts. Answers whether anything
+/// changed.
+pub fn Sizes.measure(mut s: Sizes, at: u64, measured: Option<f64>, limits: Limits, fixed: bool) -> bool {
+    if at >= s.panels.len() { return false }
+    let was = s.panels[at]
+    let now = Share { limits: limits.normalized(), fixed, ..was }
+    let changed = now.limits != was.limits || fixed != was.fixed
+    if measured is .Some(m) && m.is_finite() {
+        if was.measured is .Some(old) {
+            if old != m {
+                now.fresh = true
+                changed = true
+            }
+        } else {
+            s.sizes[at] = m
+            now.size = .Some(m)
+            changed = true
+        }
+        now.measured = .Some(m)
+    }
+    s.panels[at] = now
+    changed
+}
+
+/// The container is now `size` long, and the panels that are not fixed share what changed. Answers
+/// whether it did.
+pub fn Sizes.set_container(mut s: Sizes, size: f64) -> bool {
+    if s.container == size || !size.is_finite() { return false }
+    s.container = size
+    s.fit()
+    true
+}
+
+/// Takes the sizes of panels laid out again since their size was last read. A size a drag or a step
+/// decided since then is newer and stays.
+pub fn Sizes.read_measured(mut s: Sizes) {
+    for i in 0..s.panels.len() {
+        if s.panels[i].fresh && s.panels[i].measured is .Some(m) {
+            s.sizes[i] = m
+            s.panels[i].fresh = false
+        }
+    }
+}
+
+/// A drag of the handle after panel `at` begins, from the panels as last laid out.
+pub fn Sizes.start(mut s: Sizes, at: u64) {
+    s.read_measured()
+    if at < s.panels.len() { s.resizing = .Some(at) }
+}
+
+pub fn Sizes.finish(mut s: Sizes) { s.resizing = .None }
+
+/// Writes into `out` the sizes that moving the handle after panel `at` gives, when that panel is
+/// asked to be `size` long. The sizes themselves do not change, so each move of a drag can start
+/// from where the drag did.
+///
+/// What the panel gains comes from the panels after the handle, nearest first, down to their
+/// minimums. What it gives up goes to them, nearest first, up to their maximums, and the handle stops
+/// where none takes more. Once the panel is at its minimum, the panels before it give up the rest. A
+/// fixed panel only takes part when it is beside the handle.
+pub fn Sizes.at_handle_into(s: Sizes, at: u64, size: f64, mut out: Vec<f64>) {
+    out.clear()
+    for x in s.sizes { out.push(x) }
+    let n = s.sizes.len()
+    if !size.is_finite() || !has_next(at, n) { return }
+    let was = s.sizes[at]
+    if size == was { return }
+    let limits = s.panels[at].limits
+    if size > was {
+        let now = limits.clamp(size)
+        let need = now - was
+        out[at] = now
+        for j in at + 1..n {
+            if need <= 0.0 { break }
+            if s.panels[j].fixed && j != at + 1 { continue }
+            let give = need.min((out[j] - s.panels[j].limits.min).max(0.0))
+            out[j] = out[j] - give
+            need -= give
+        }
+    } else {
+        let room = 0.0
+        for j in at + 1..n {
+            if !s.panels[j].fixed || j == at + 1 { room += (s.panels[j].limits.max - s.sizes[j]).max(0.0) }
+        }
+        let wish = size.max(was - room)
+        let now = limits.clamp(wish)
+        let need = now - wish
+        out[at] = now
+        let j = at
+        while need > 0.0 && j > 0 {
+            j -= 1
+            if s.panels[j].fixed { continue }
+            let give = need.min((out[j] - s.panels[j].limits.min).max(0.0))
+            out[j] = out[j] - give
+            need -= give
+        }
+        let gained = was - wish - need
+        for k in at + 1..n {
+            if gained <= 0.0 { break }
+            if s.panels[k].fixed && k != at + 1 { continue }
+            let take = gained.min((s.panels[k].limits.max - out[k]).max(0.0))
+            out[k] = out[k] + take
+            gained -= take
+        }
+    }
+    // The panel before the handle gives way when the sizes add up to more than there is.
+    let extra = total(out) - s.container
+    if extra > 0.0 { out[at] = (out[at] - extra).max(limits.min) }
+}
+
+/// Moves the handle after panel `at` as `at_handle_into` works it out, and keeps the sizes.
+pub fn Sizes.move_handle(mut s: Sizes, at: u64, size: f64) {
+    if !size.is_finite() || !has_next(at, s.sizes.len()) || size == s.sizes[at] { return }
+    let out: Vec<f64> = []
+    s.at_handle_into(at, size, mut out)
+    for i in 0..out.len() { s.panels[i].size = .Some(out[i]) }
+    s.sizes = move out
+}
+
+/// Fits the sizes to the container: fixed panels keep theirs and the others keep their proportions.
+priv fn Sizes.fit(mut s: Sizes) {
+    if s.container == 0.0 { return }
+    let fixed = 0.0
+    let rest = 0.0
+    for i in 0..s.panels.len() {
+        // Flexbox already fits a panel without a size, whose entry in `sizes` is a placeholder.
+        if s.panels[i].size.is_none() { return }
+        if s.panels[i].fixed { fixed += s.sizes[i] } else { rest += s.sizes[i] }
+    }
+    if !rest.is_finite() || rest <= 0.0 { return }
+    // Too small for the fixed panels: every size waits for the container to grow again.
+    let room = s.container - fixed
+    if room <= 0.0 { return }
+    for i in 0..s.panels.len() {
+        if !s.panels[i].fixed { s.sizes[i] = room * (s.sizes[i] / rest) }
+        s.panels[i].size = .Some(s.sizes[i])
+    }
+}

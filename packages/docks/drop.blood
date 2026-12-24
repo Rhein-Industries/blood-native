@@ -1,0 +1,193 @@
+// Ported from nsh crates/nsh-base/src/dock/{drag,tab_group}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Dragging a tab: what it can be dropped on, and where it would land.
+///
+/// Over the middle of a group it joins the group, near an edge it gets that half of it. Over a tab bar
+/// it goes between the tabs that the pointer is between.
+namespace docks
+
+/// How far a pointer goes before a press becomes a drag.
+pub const DRAG_SLOP: f64 = 4.0
+/// How long a finger has to be held still before it can drag, in milliseconds. Until then it scrolls.
+pub const HOLD: f64 = 400.0
+/// How thick the line is that shows where in a bar a tab would go.
+pub const LINE: f64 = 2.0
+/// Closer to an edge than this part of a group, a tab gets a group of its own there.
+priv const EDGE: f64 = 0.35
+
+/// What a tab can be dropped on, as laid out. All frames are in the same coordinates.
+pub struct Zone {
+    /// The group, or 0 for a bar that lists the tabs of several.
+    pub group: u64 = 0
+    /// The tab bar.
+    pub bar: layout.Rect = layout.Rect {}
+    /// The part of the bar that its tabs scroll in.
+    pub strip: layout.Rect = layout.Rect {}
+    /// What is below the bar. Without a size, only the bar takes tabs.
+    pub content: layout.Rect = layout.Rect {}
+    /// The tabs in the order of the bar, with those that are scrolled out of sight.
+    pub tabs: Vec<Tab> = []
+}
+
+pub struct Tab { pub panel: str, pub frame: layout.Rect }
+
+/// Where a tab would land, and what shows that.
+@derive(Eq) pub struct Landing {
+    pub to: Target
+    /// The room the panel would take, or the line between two tabs.
+    pub frame: layout.Rect
+    pub line: bool = false
+}
+
+/// A tab under the pointer that pressed it.
+pub struct TabDrag {
+    pub panel: str
+    /// The bar that the tab was in then: its group, or 0 for the bar of a compact area.
+    pub bar: u64 = 0
+    /// Where the pointer went down and where it is.
+    pub from: layout.Point
+    pub at: layout.Point
+    /// When it may start to move, in milliseconds.
+    pub ready: f64 = 0.0
+    /// It went farther than `DRAG_SLOP`.
+    pub moving: bool = false
+    pub landing: Option<Landing> = .None
+}
+
+/// A pointer went down on the tab of `panel` in `bar` at the time `now`.
+pub fn TabDrag.start(panel: str, at: layout.Point, now: f64 = 0.0, finger: bool = false, bar: u64 = 0) -> TabDrag {
+    TabDrag { panel: panel.clone(), bar, from: at, at, ready: if finger { now + HOLD } else { now } }
+}
+
+/// The pointer is at `at`. Answers whether this can still be a drag: a finger that moves before it was
+/// held is scrolling.
+pub fn TabDrag.move_to(mut d: TabDrag, at: layout.Point, now: f64 = 0.0) -> bool {
+    d.at = at
+    let x = at.x - d.from.x
+    let y = at.y - d.from.y
+    if d.moving || (x * x + y * y).sqrt() <= DRAG_SLOP { return true }
+    d.moving = now >= d.ready
+    d.moving
+}
+
+/// Whether `r` has `p`. Its far edges are outside of it.
+pub fn contains(r: layout.Rect, p: layout.Point) -> bool {
+    p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h
+}
+
+/// The side of `r` that `at` is close to, and `.None` in its middle. In a corner left and right win.
+pub fn edge_at(r: layout.Rect, at: layout.Point) -> Option<placement.Side> {
+    if at.x < r.x + r.w * EDGE { return .Some(.Left) }
+    if at.x > r.x + r.w * (1.0 - EDGE) { return .Some(.Right) }
+    if at.y < r.y + r.h * EDGE { return .Some(.Top) }
+    if at.y > r.y + r.h * (1.0 - EDGE) { return .Some(.Bottom) }
+    .None
+}
+
+/// The half of `r` on `side`, or all of it.
+pub fn part_of(r: layout.Rect, side: Option<placement.Side>) -> layout.Rect {
+    let .Some(s) = side else { return r }
+    let w = r.w / 2.0
+    let h = r.h / 2.0
+    match s {
+        .Left => layout.Rect { w, ..r }
+        .Right => layout.Rect { x: r.x + w, w, ..r }
+        .Top => layout.Rect { h, ..r }
+        .Bottom => layout.Rect { y: r.y + h, h, ..r }
+    }
+}
+
+/// Where `panel` lands when it is dropped at `at`. `.None` where nothing takes it, and where it would
+/// stay what it is and where it is. With `rtl` tabs and rows go from right to left.
+pub fn Area.landing(a: Area, panel: str, zones: Vec<Zone>, at: layout.Point, rtl: bool) -> Option<Landing> {
+    for z in zones { if contains(z.bar, at) { return a.in_bar(panel, z, at.x, rtl) } }
+    for z in zones {
+        if z.group == 0 || !contains(z.content, at) { continue }
+        let side = edge_at(z.content, at)
+        let own = a.group_of(panel) == .Some(z.group)
+        if own && (side.is_none() || count_in(a, z.group) == 1) { return .None }
+        let frame = part_of(z.content, side)
+        let .Some(s) = side else { return .Some(Landing { to: .Tabs { group: z.group }, frame }) }
+        return .Some(Landing { to: .Beside { node: z.group, side: if rtl { mirrored(s) } else { s } }, frame })
+    }
+    .None
+}
+
+/// The place in the bar of `z` that `x` is at. It counts the other tabs whose middle it is past.
+priv fn Area.in_bar(a: Area, panel: str, z: Zone, x: f64, rtl: bool) -> Option<Landing> {
+    let others: Vec<u64> = []
+    for i in 0..z.tabs.len() { if z.tabs[i].panel != panel { others.push(i) } }
+    let slot: u64 = 0
+    while slot < others.len() {
+        let f = z.tabs[others[slot]].frame
+        let middle = f.x + f.w / 2.0
+        if (if rtl { x >= middle } else { x <= middle }) { break }
+        slot += 1
+    }
+    // The place it is in, by what is to be seen. There may be panels without a tab beside it.
+    if (z.tabs.find_index { t => t.panel == panel }) == .Some(slot) { return .None }
+    // The tab after the slot, or else the one before it, says which place in which group that is.
+    let group = z.group
+    let index: u64 = 0
+    if !others.is_empty() {
+        let next = slot < others.len()
+        let neighbor = z.tabs[others[if next { slot } else { slot - 1 }]].panel.clone()
+        group = a.group_of(neighbor)?
+        index = a.place_without(group, neighbor, panel) + (if next { 0u64 } else { 1u64 })
+    }
+    if group == 0 { return .None }
+    let frame = line_at([z.tabs[i].frame for i in others], slot, z, rtl)
+    .Some(Landing { to: .Tabs { group, at: .Some(index) }, frame, line: true })
+}
+
+/// Where `panel` goes to change places with the tab after it in the bar `tabs`, or the one before it.
+/// `.None` at the end.
+pub fn Area.along(a: Area, panel: str, tabs: Vec<str>, forward: bool) -> Option<Target> {
+    let i = tabs.find_index({ p => p == panel })?
+    if (if forward { i + 1 >= tabs.len() } else { i == 0 }) { return .None }
+    let next = tabs[if forward { i + 1 } else { i - 1 }].clone()
+    let group = a.group_of(next)?
+    .Some(.Tabs { group, at: .Some(a.place_without(group, next, panel) + (if forward { 1u64 } else { 0u64 })) })
+}
+
+/// How many panels of `group` come before `panel`, not counting `except`.
+priv fn Area.place_without(a: Area, group: u64, panel: str, except: str) -> u64 {
+    let count: u64 = 0
+    let .Some(n) = a.node(group) else { return 0 }
+    for p in n.panels {
+        if p == panel { return count }
+        if p != except { count += 1 }
+    }
+    count
+}
+
+/// The line in the bar of `z` before the tab `slot` of `tabs`: in the middle between it and the one
+/// before it, and never outside of the strip.
+priv fn line_at(tabs: Vec<layout.Rect>, slot: u64, z: Zone, rtl: bool) -> layout.Rect {
+    let start = if rtl { z.strip.x + z.strip.w } else { z.strip.x }
+    let x = start
+    if slot > 0 {
+        let f = tabs[slot - 1]
+        x = if rtl { f.x } else { f.x + f.w }
+    }
+    if slot < tabs.len() {
+        let f = tabs[slot]
+        let next = if rtl { f.x + f.w } else { f.x }
+        x = if slot > 0 { (x + next) / 2.0 } else { next }
+    }
+    let most = z.strip.x + z.strip.w - LINE
+    layout.Rect { x: (x - LINE / 2.0).min(most).max(z.strip.x), y: z.bar.y, w: LINE, h: z.bar.h }
+}
+
+/// How fast the tabs of a strip scroll while a dragged tab is held at `at`, in points per millisecond:
+/// towards its end when that is positive. 0 except close to the ends.
+pub fn pull(strip: layout.Rect, at: layout.Point) -> f64 {
+    if !contains(strip, at) { return 0.0 }
+    let zone = (strip.w / 4.0).min(16.0)
+    let x = at.x - strip.x
+    let past = if x < zone { zone - x } else if x > strip.w - zone { x - (strip.w - zone) } else { return 0.0 }
+    // A quarter of what scrolls a page, so that there is time to aim between tabs.
+    let speed = (12.0 + (past / (zone + 80.0)).min(1.0) * 52.0) / 4.0 / 16.0
+    if x < zone { 0.0 - speed } else { speed }
+}
+
+priv fn mirrored(s: placement.Side) -> placement.Side { if s.is_horizontal() { s.opposite() } else { s } }

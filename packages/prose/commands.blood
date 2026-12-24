@@ -1,0 +1,188 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/commands/{mod,tiptap}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What the buttons of an editor do, by names that do not depend on the types of a schema.
+namespace prose
+
+/// What a document can be turned into, block by block.
+@derive(Copy, Eq, Show) pub enum BlockKind {
+    Paragraph
+    /// `level` is 1, the largest, to 6.
+    Heading { level: u64 }
+    Code
+    Quote
+    List { kind: ListKind }
+}
+
+@derive(Copy, Eq, Show) pub enum Align { Start, Center, End }
+
+/// What a key or a button does.
+@derive(Eq) pub enum Command {
+    /// A new paragraph, list item or line of code. In an empty one it goes out of the list or quote.
+    Enter
+    /// A new line in the same paragraph.
+    LineBreak
+    Backspace
+    Delete
+    DeleteWordBackward
+    DeleteWordForward
+    /// Deletes what is selected.
+    DeleteSelection
+    /// Tab: indents list items, and goes on to the next cell of a table.
+    Indent
+    Outdent
+    Undo
+    Redo
+    SelectAll
+    /// Turns a style on for what is selected or typed next, or off.
+    Format { format: Format }
+    /// Turns the selected blocks into a kind, or back into paragraphs when they are of it.
+    Block { kind: BlockKind }
+    Align { align: Align }
+    /// Takes away styles, headings, lists and quotes.
+    ClearFormatting
+    /// Links what is selected, or changes the link at the cursor. Elsewhere the address goes in as its own text.
+    Link { href: str }
+    Unlink
+    /// A color for text, as `#rrggbb`. `.None` takes it back.
+    TextColor { color: Option<str> }
+    Rule
+    /// `src` is an address or a file; `alt` says what it shows.
+    Image { src: str, alt: str }
+    /// The language of the block of code the selection is in.
+    CodeLanguage { language: str }
+    /// Ticks the task that starts at `pos`, or not.
+    Check { pos: u64, checked: bool }
+    /// A table with a header row.
+    Table { rows: u64, columns: u64 }
+    RowAbove
+    RowBelow
+    ColumnBefore
+    ColumnAfter
+    DeleteRow
+    DeleteColumn
+    DeleteTable
+    /// Makes the first row of a table its header, or a row like others.
+    HeaderRow
+    HeaderColumn
+    /// Makes the selected cells one.
+    MergeCells
+    /// Makes a merged cell the ones it was made of.
+    SplitCell
+    /// Any command of `richtext`, for the many that have no name here.
+    Do { command: richtext.Command }
+}
+
+/// How a command is done.
+priv enum Way { Key { chord: Chord }, Core { command: richtext.Command }, Change { tr: richtext.Transaction }, None }
+
+/// Whether a command would do something now.
+pub fn Editor.can(e: Editor, command: Command) -> bool {
+    match e.way(command) { .Key { chord } => e.takes(chord), .Core { command: core } => e.core.can(core), .Change { .. } => true, .None => false }
+}
+
+priv fn run_command(mut e: Editor, command: Command) -> bool {
+    match e.way(command) {
+        .Key { chord } => press_key(mut e, chord),
+        .Core { command: core } => e.core.run(core),
+        .Change { tr } => {
+            let own = tr.clone()
+            own.origin = .Some(.User)
+            own.is_scrolling = true
+            e.put(own)
+        }
+        .None => false,
+    }
+}
+
+priv fn with_key(key: str, main: bool = false, shift: bool = false) -> Way { .Key { chord: Chord { key: key.clone(), main, shift } } }
+priv fn of_core(move command: richtext.Command) -> Way { .Core { command } }
+
+/// Takes styles, and then what is around the blocks.
+priv fn clear_formatting() -> richtext.Command { .Chain { commands: [.UnsetAllMarks, .ClearNodes] } }
+
+priv fn Editor.way(e: Editor, command: Command) -> Way {
+    match command {
+        .Enter => with_key("Enter"),
+        .LineBreak => with_key("Enter", false, true),
+        .Backspace => with_key("Backspace"),
+        .Delete => with_key("Delete"),
+        .DeleteWordBackward => with_key("Backspace", true),
+        .DeleteWordForward => with_key("Delete", true),
+        .DeleteSelection => of_core(.DeleteSelection),
+        .Indent => with_key("Tab"),
+        .Outdent => with_key("Tab", false, true),
+        .Undo => of_core(.Undo),
+        .Redo => of_core(.Redo),
+        .SelectAll => of_core(.SelectAll),
+        .Format { format } => of_core(.ToggleMark { mark: mark_name(format) }),
+        .Block { kind } => match kind {
+            .Paragraph => of_core(.SetNode { node: "paragraph" }),
+            .Heading { level } => of_core(.ToggleNode { node: "heading", attrs: no_attrs().with_u64("level", std.num.clamp<u64>(level, 1, 6)) }),
+            .Code => of_core(.ToggleNode { node: "codeBlock" }),
+            .Quote => of_core(.ToggleWrap { node: "blockquote" }),
+            .List { kind: list } => of_core(match list {
+                .Bullets => .ToggleList { list: "bulletList" },
+                .Numbers => .ToggleList { list: "orderedList" },
+                .Tasks => .ToggleList { list: "taskList", item: "taskItem" },
+            }),
+        },
+        .Align { align } => of_core(.AlignText { align: match align { .Start => .None, .Center => .Some("center"), .End => .Some("right") } }),
+        .ClearFormatting => of_core(clear_formatting()),
+        .Link { href } => e.link_way(href),
+        .Unlink => if e.status().link is .Some(_) { of_core(.UnsetLink) } else { .None },
+        .TextColor { color } => of_core(.Chain { commands: [
+            .SetMark { mark: "textStyle", attrs: no_attrs().with("color", if color is .Some(c) { .Str(c.clone()) } else { .Null }) }, .RemoveEmptyTextStyle,
+        ] }),
+        .Rule => of_core(.InsertDivider),
+        .Image { src, alt } => {
+            if src.is_empty() { return .None }
+            let attrs = no_attrs().with_str("src", src)
+            if !alt.is_empty() { attrs.set("alt", .Str(alt.clone())) }
+            match (try e.schema().node("image", attrs, richtext.Fragment.new(), [])) { .Ok(n) => of_core(.InsertNodes { nodes: richtext.Fragment.of([n]) }), .Err(_) => .None }
+        }
+        .CodeLanguage { language } => {
+            if e.status().block != .Code { return .None }
+            of_core(.UpdateAttrs { name: "codeBlock", attrs: no_attrs().with("language", if language.is_empty() { .Null } else { .Str(language.clone()) }) })
+        }
+        .Check { pos, checked } => {
+            if !(e.doc().node_at(pos) is .Some(n) && is_a(n, e.schema(), "taskItem")) { return .None }
+            let tr = e.core.tr()
+            if (try tr.transform.set_node_attr(e.schema(), pos, "checked", .Bool(checked))) is .Err(_) { return .None }
+            .Change { tr }
+        }
+        .Table { rows, columns } => of_core(.InsertTable { rows, columns }),
+        .RowAbove => of_core(.AddRowBefore),
+        .RowBelow => of_core(.AddRowAfter),
+        .ColumnBefore => of_core(.AddColumnBefore),
+        .ColumnAfter => of_core(.AddColumnAfter),
+        .DeleteRow => of_core(.DeleteRow),
+        .DeleteColumn => of_core(.DeleteColumn),
+        .DeleteTable => of_core(.DeleteTable),
+        .HeaderRow => of_core(.ToggleHeaderRow),
+        .HeaderColumn => of_core(.ToggleHeaderColumn),
+        .MergeCells => of_core(.MergeCells),
+        .SplitCell => of_core(.SplitCell),
+        .Do { command: core } => of_core(core.clone()),
+    }
+}
+
+/// Links what is selected, the whole link that the cursor is in, or the address itself.
+priv fn Editor.link_way(e: Editor, address: str) -> Way {
+    let href = std.text.trim(address)
+    if href.is_empty() || !is_safe_link(href) { return .None }
+    if !e.selection().is_empty() { return of_core(.SetLink { href }) }
+    if e.status().link is .Some(_) { return of_core(.Chain { commands: [.ExtendMarkRange { mark: "link" }, .SetLink { href }] }) }
+    let s = e.schema()
+    let .Some(at) = e.selection().cursor() else { return .None }
+    let p = e.doc().resolve(at) ?? return .None
+    let .Some(kind) = s.mark_type("link") else { return .None }
+    if !p.parent().kind().allows_mark_type(s, kind) { return .None }
+    let .Some(mark) = (try kind.create(s, no_attrs().with_str("href", href))).ok() else { return .None }
+    let marks = mark.add_to_set(s, e.state().stored_marks() ?? p.marks())
+    if !mark.is_in_set(marks) { return .None }
+    let tr = e.core.tr()
+    if (try tr.transform.insert(s, at, [s.text(href, marks)])) is .Err(_) { return .None }
+    if (try tr.set_selection(richtext.Selection.cursor_at(at + richtext.utf16_len(href)))) is .Err(_) { return .None }
+    // What is typed after it is no part of it.
+    tr.remove_stored_mark(s, .Type { kind })
+    .Change { tr }
+}

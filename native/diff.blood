@@ -19,107 +19,202 @@ namespace native
     Extent { at: u64 }
 }
 
-/// Positions in `xs` that form a longest strictly increasing run; everything else has to move.
-priv fn longest_increasing(xs: Vec<u64>) -> Vec<bool> {
-    let keep: Vec<bool> = [false for _ in xs]
+/// The nodes that two trees share: for each node of the old one its place in the new one, and the
+/// other way round. `NONE` if its view cannot be kept.
+priv struct Pairs { kept: Vec<u64>, from: Vec<u64> }
+
+/// Where the node that holds `nodes[i]` stands, or `NONE` for the window.
+priv fn holder_of(nodes: Vec<Node>, i: u64, index: Map<u64, u64>) -> u64 {
+    let n = nodes[i]
+    if n.parent == 0 { return NONE }
+    if n.up < i && nodes[n.up].id == n.parent { n.up } else { index.lookup(n.parent) ?? NONE }
+}
+
+priv fn index_of(nodes: Vec<Node>) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.with_capacity(nodes.len())
+    for i in 0..nodes.len() { out.insert(nodes[i].id, i) }
+    move out
+}
+
+/// A view is kept if it is still declared in the same place with the same kind and role, which
+/// platforms fix when they make it, and if the view that holds it is kept.
+priv fn pair(old: Vec<Node>, new: Vec<Node>, new_at: Map<u64, u64>) -> Pairs {
+    let kept: Vec<u64> = Vec.with_capacity(old.len())
+    let from: Vec<u64> = Vec.filled(new.len(), NONE)
+    // Only needed for trees that `View` did not build.
+    let old_at: Map<u64, u64> = Map.new()
+    // Most nodes are as far from their old place as the one before: `next` is where they are then.
+    let next: u64 = 0
+    for i in 0..old.len() {
+        let n = old[i]
+        let j = next
+        if j >= new.len() || new[j].id != n.id { j = new_at.lookup(n.id) ?? NONE }
+        // The place of one that is gone is taken by what followed it.
+        if j != NONE { next = j + 1 }
+        let ok = j != NONE && new[j].kind == n.kind && new[j].parent == n.parent && new[j].access.role == n.access.role
+        if ok && n.parent != 0 {
+            if old_at.is_empty() && !(n.up < i && old[n.up].id == n.parent) { old_at = index_of(old) }
+            let up = holder_of(old, i, old_at)
+            ok = up < i && kept[up] != NONE
+        }
+        kept.push(if ok { j } else { NONE })
+        if ok { from[j] = i }
+    }
+    Pairs { kept: move kept, from: move from }
+}
+
+/// Work space for `longest_increasing`.
+priv struct Runs { tails: Vec<u64> = [], prev: Vec<u64> = [], keep: Vec<bool> = [] }
+
+/// Marks the positions in `xs` that form a longest strictly increasing run; everything else has to
+/// move.
+priv fn longest_increasing(xs: Vec<u64>, mut r: Runs) {
+    r.keep.clear()
+    r.tails.clear()
+    r.prev.clear()
     // `tails[k]` is the position ending the best run of length k + 1; `prev` links a run backwards.
-    let tails: Vec<u64> = []
-    let prev: Vec<Option<u64>> = []
     for i in 0..xs.len() {
+        r.keep.push(false)
         let lo: u64 = 0
-        let hi = tails.len()
+        let hi = r.tails.len()
+        // What is in order already goes at the end.
+        if hi > 0 && xs[r.tails[hi - 1]] < xs[i] { lo = hi }
         while lo < hi {
             let mid = lo + (hi - lo) / 2
-            if xs[tails[mid]] < xs[i] { lo = mid + 1 } else { hi = mid }
+            if xs[r.tails[mid]] < xs[i] { lo = mid + 1 } else { hi = mid }
         }
-        prev.push(if lo == 0 { .None } else { .Some(tails[lo - 1]) })
-        if lo == tails.len() { tails.push(i) } else { tails[lo] = i }
+        r.prev.push(if lo == 0 { NONE } else { r.tails[lo - 1] })
+        if lo == r.tails.len() { r.tails.push(i) } else { r.tails[lo] = i }
     }
-    if tails.len() == 0 { return move keep }
-    let at: Option<u64> = .Some(tails[tails.len() - 1])
-    while at is .Some(i) {
-        keep[i] = true
-        at = prev[i]
+    if r.tails.len() == 0 { return }
+    let at = r.tails[r.tails.len() - 1]
+    while at != NONE {
+        r.keep[at] = true
+        at = r.prev[at]
     }
-    move keep
 }
 
 priv fn no_border(n: Node) -> bool { n.border == (Sides {}) }
 
-/// Sets every property that differs from `was`, or from a new view's defaults.
-priv fn push_props(mut ops: Vec<Op>, was: Option<view Node>, now: Node, at: u64) {
-    match was {
-        .Some(o) => {
-            if o.look != now.look || o.border != now.border { ops.push(.Look { at }) }
-            if o.frame != now.frame || o.pad != now.pad { ops.push(.Frame { at }) }
-            if !Content.same(o.content, now.content) { ops.push(.Content { at }) }
-            if o.wants != now.wants { ops.push(.Wants { at }) }
-            if o.access != now.access { ops.push(.Access { at }) }
-            if o.extent != now.extent { ops.push(.Extent { at }) }
-        }
-        .None => {
-            if now.look != (style.Look {}) || !no_border(now) { ops.push(.Look { at }) }
-            ops.push(.Frame { at })
-            if !(now.content is .None) { ops.push(.Content { at }) }
-            if now.wants != 0 { ops.push(.Wants { at }) }
-            if now.access != (Access {}) { ops.push(.Access { at }) }
-            if now.kind == .Scroll { ops.push(.Extent { at }) }
-        }
-    }
+/// Sets every property that differs from `o`.
+priv fn push_changes(mut ops: Vec<Op>, o: Node, now: Node, at: u64) {
+    if o.look != now.look || o.border != now.border { ops.push(.Look { at }) }
+    if o.frame != now.frame || o.pad != now.pad { ops.push(.Frame { at }) }
+    let same = if o.stamp != 0 && now.stamp != 0 { o.stamp == now.stamp } else { Content.same(o.content, now.content) }
+    if !same { ops.push(.Content { at }) }
+    if o.wants != now.wants { ops.push(.Wants { at }) }
+    if o.access != now.access { ops.push(.Access { at }) }
+    if o.extent != now.extent { ops.push(.Extent { at }) }
+}
+
+/// Sets every property that a new view does not have by itself.
+priv fn push_all(mut ops: Vec<Op>, now: Node, at: u64) {
+    if now.look != (style.Look {}) || !no_border(now) { ops.push(.Look { at }) }
+    ops.push(.Frame { at })
+    if !(now.content is .None) { ops.push(.Content { at }) }
+    if now.wants != 0 { ops.push(.Wants { at }) }
+    if now.access != (Access {}) { ops.push(.Access { at }) }
+    if now.kind == .Scroll { ops.push(.Extent { at }) }
 }
 
 /// The changes that turn the views of `old` into those of `new`.
 pub fn diff(old: Vec<Node>, new: Vec<Node>) -> Vec<Op> {
-    let ops: Vec<Op> = []
-    let new_at: Map<u64, u64> = Map.new()
-    for i in 0..new.len() { new_at.insert(new[i].id, i) }
+    let new_at = index_of(new)
+    changes(old, new, new_at, pair(old, new, new_at))
+}
 
-    // A view survives if it is still declared in the same place with the same kind and its
-    // container survives.
-    // `rank` is its place among all old views, which orders it among its old siblings.
-    let rank: Map<u64, u64> = Map.new()
+/// Whether both trees have the same views in the same order, so that only their properties can
+/// differ.
+priv fn is_same_shape(old: Vec<Node>, new: Vec<Node>, p: Pairs) -> bool {
+    if old.len() != new.len() { return false }
+    for i in 0..new.len() { if p.from[i] != i || old[i].look.z != new[i].look.z { return false } }
+    true
+}
+
+/// The indexes of the children of every node in one list: those of the node at `i` are at
+/// `from[i + 1]..from[i + 2]`, those of the window at `from[0]..from[1]`.
+priv struct Kids { from: Vec<u64>, all: Vec<u64> }
+
+/// `holders[i]` is the place of the node that holds the node `i`, or `NONE` for the window; `count`
+/// is the number of holders. `NONE - 1` leaves a node out.
+priv fn group(holders: Vec<u64>, count: u64) -> Kids {
+    let from: Vec<u64> = Vec.filled(count + 2, 0)
+    for h in holders { if h != LEFT_OUT { from[if h == NONE { 1 } else { h + 2 }] += 1 } }
+    for i in 1..from.len() { from[i] += from[i - 1] }
+    let next = from.clone()
+    let all: Vec<u64> = Vec.filled(from[count + 1], 0)
+    for i in 0..holders.len() {
+        if holders[i] == LEFT_OUT { continue }
+        let slot = if holders[i] == NONE { 0 } else { holders[i] + 1 }
+        all[next[slot]] = i
+        next[slot] += 1
+    }
+    Kids { from: move from, all: move all }
+}
+
+priv const LEFT_OUT: u64 = NONE - 1
+
+/// `diff` for trees whose shared nodes are known.
+priv fn changes(old: Vec<Node>, new: Vec<Node>, new_at: Map<u64, u64>, p: Pairs) -> Vec<Op> {
+    let ops: Vec<Op> = []
+    if is_same_shape(old, new, p) {
+        for i in 0..new.len() { push_changes(mut ops, old[i], new[i], i) }
+        return move ops
+    }
+    // A removed view takes everything inside with it.
+    let old_at: Map<u64, u64> = Map.new()
+    let was_in: Vec<u64> = Vec.with_capacity(old.len())
     for i in 0..old.len() {
         let n = old[i]
-        let same = match new_at.lookup(n.id) { .Some(j) => new[j].kind == n.kind && new[j].parent == n.parent, .None => false }
-        let held = n.parent == 0 || rank.contains(n.parent)
-        if held && same { rank.insert(n.id, i) } else if held { ops.push(.Remove { id: n.id }) }
+        if n.parent != 0 && old_at.is_empty() && !(n.up < i && old[n.up].id == n.parent) { old_at = index_of(old) }
+        let up = holder_of(old, i, old_at)
+        let held = n.parent == 0 || (up < i && p.kept[up] != NONE)
+        if p.kept[i] != NONE {
+            was_in.push(if n.parent == 0 { NONE } else { p.kept[up] })
+        } else {
+            was_in.push(LEFT_OUT)
+            if held { ops.push(.Remove { id: n.id }) }
+        }
     }
 
     // The children of each node in the order they are painted: as declared, unless `z` says more.
-    let kids: Vec<Vec<u64>> = [[] for _ in 0..new.len() + 1]
-    let slot: Map<u64, u64> = Map.new()
-    slot.insert(0, 0)
-    for i in 0..new.len() { slot.insert(new[i].id, i + 1) }
-    for i in 0..new.len() { kids[slot.get(new[i].parent) ?? 0].push(i) }
-    let was: Vec<Vec<u64>> = [[] for _ in 0..new.len() + 1]
-    for n in old { if rank.lookup(n.id) is .Some(r) { was[slot.get(n.parent) ?? 0].push(r) } }
-
-    for s in 0..kids.len() {
-        if kids[s].len() == 0 { continue }
-        by_depth(mut kids[s], new)
+    let kids = group([holder_of(new, i, new_at) for i in 0..new.len()], new.len())
+    let was = group(was_in, new.len())
+    // The place of each surviving view among its old siblings.
+    let place: Vec<u64> = Vec.filled(new.len(), 0)
+    let runs = Runs {}
+    let held: Vec<u64> = []
+    let old_kids: Vec<u64> = []
+    let new_kids: Vec<u64> = []
+    for s in 0..new.len() + 1 {
+        let first = kids.from[s]
+        let end = kids.from[s + 1]
+        if first == end { continue }
+        new_kids.clear()
+        for k in first..end { new_kids.push(kids.all[k]) }
+        by_depth(mut new_kids, new)
         // Survivors by their old place in painting order; those already in order stay put.
-        by_depth(mut was[s], old)
-        let place: Map<u64, u64> = Map.new()
-        for k in 0..was[s].len() { place.insert(old[was[s][k]].id, k) }
-        let held: Vec<u64> = [i for i in kids[s] if place.contains(new[i].id)]
-        let keep = longest_increasing([place.get(new[i].id) ?? 0 for i in held])
-        let stays: Set<u64> = Set.new()
-        for k in 0..held.len() { if keep[k] { let _ = stays.insert(held[k]) } }
+        old_kids.clear()
+        for k in was.from[s]..was.from[s + 1] { old_kids.push(was.all[k]) }
+        by_depth(mut old_kids, old)
+        for k in 0..old_kids.len() { place[p.kept[old_kids[k]]] = k }
+        held.clear()
+        for i in new_kids { if p.from[i] != NONE { held.push(place[i]) } }
+        longest_increasing(held, mut runs)
 
         // Everything before a view is already in place, so naming the sibling it follows is enough,
         // even while views that still have to move sit in between.
         let after: u64 = 0
-        for i in kids[s] {
+        let k: u64 = 0
+        for i in new_kids {
             let n = new[i]
-            match rank.lookup(n.id) {
-                .Some(j) => {
-                    if !stays.contains(i) { ops.push(.Move { id: n.id, after }) }
-                    push_props(mut ops, .Some(old[j]), n, i)
-                }
-                .None => {
-                    ops.push(.Create { at: i, after })
-                    push_props(mut ops, .None, n, i)
-                }
+            if p.from[i] == NONE {
+                ops.push(.Create { at: i, after })
+                push_all(mut ops, n, i)
+            } else {
+                if !runs.keep[k] { ops.push(.Move { id: n.id, after }) }
+                k += 1
+                push_changes(mut ops, old[p.from[i]], n, i)
             }
             after = n.id
         }

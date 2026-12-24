@@ -1,0 +1,269 @@
+// Ported from nsh crates/nsh-js/src/web/format/plural.rs (Apache-2.0, Copyright 2026 Longbridge),
+// changed.
+/// Which form of a word a number takes. English has two for counting (`1 file`, `2 files`), Polish
+/// four, Japanese one, and each language has others for ranking (`1st`, `2nd`).
+///
+/// nsh has the counting rules of the languages it ships. These are all of CLDR 49's, for counting
+/// and for ranking, as CLDR writes them (Unicode License v3).
+namespace i18n
+
+/// The form a number takes. `Other` is the one every language has.
+@derive(Copy, Eq, Show) pub enum Plural { Zero, One, Two, Few, Many, Other }
+
+/// Its name as a key: `one` of `files.one`.
+pub fn Plural.name(p: Plural) -> str {
+    match p { .Zero => "zero", .One => "one", .Two => "two", .Few => "few", .Many => "many", .Other => "other" }
+}
+
+pub fn Plural.parse(name: str) -> Option<Plural> {
+    let all: [Plural; 6] = [.Zero, .One, .Two, .Few, .Many, .Other]
+    for p in all {
+        if p.name() == name { return .Some(p) }
+    }
+    .None
+}
+
+/// A number as the rules read it, which is as it is written: `1` and `1.0` can take different forms.
+/// The names are CLDR's.
+@derive(Copy, Eq, Show) pub struct Operands {
+    /// The integer digits.
+    pub i: u64 = 0
+    /// How many fraction digits are written.
+    pub v: u64 = 0
+    /// The fraction digits as a number, with their trailing zeros and without.
+    pub f: u64 = 0
+    pub t: u64 = 0
+    /// The power of ten of a compact number (6 for `1.2M`).
+    pub e: u64 = 0
+    /// False for what cannot be counted, such as infinity: it takes `Other` in every language.
+    pub finite: bool = true
+}
+
+pub fn Operands.of_int(n: i64) -> Operands { Operands { i: n.unsigned_abs() } }
+
+/// A float as its shortest digits write it: `1.5` has one fraction digit, `2.0` none.
+pub fn Operands.of_f64(x: f64) -> Operands {
+    if !x.is_finite() { return Operands { finite: false } }
+    let text = ""
+    text.push_f64_shortest_compact(x)
+    Operands.parse(text) ?? Operands {}
+}
+
+/// A written number: `1`, `-1.50`, `1.2e6`. `.None` for other text.
+pub fn Operands.parse(number: str) -> Option<Operands> {
+    let mantissa = number.clone()
+    let power: i64 = 0
+    for mark in ["e", "E", "c"] {
+        if (try number.find(mark)).ok() is .Some(at) {
+            power = (try std.text.parse_i64(number[at + 1..])).ok() ?? return .None
+            mantissa = number[..at].clone()
+            break
+        }
+    }
+    if mantissa.starts_with("-") || mantissa.starts_with("+") { mantissa = mantissa[1..].clone() }
+    let whole = before(mantissa, ".")
+    let part = if whole.len() < mantissa.len() { mantissa[whole.len() + 1..].clone() } else { "" }
+    if whole.is_empty() && part.is_empty() || !whole.is_empty() && !is_digits(whole) || !part.is_empty() && !is_digits(part) {
+        return .None
+    }
+    // The exponent moves the point through the digits.
+    let digits = "$whole$part"
+    let point = whole.len().to_i64() + power
+    if power > 400 || power < -400 { return .None }
+    let out = Operands { e: std.num.max<i64>(power, 0).to_u64() }
+    if point < 0 {
+        digits = "${"0".repeat((-point).to_u64())}$digits"
+        point = 0
+    }
+    let cut = point.to_u64()
+    while digits.len() < cut { digits.push("0") }
+    out.i = low_digits(digits[..cut])
+    out.v = digits.len() - cut
+    out.f = low_digits(digits[cut..])
+    out.t = low_digits(trim_zeros(digits[cut..].clone()))
+    .Some(out)
+}
+
+/// Digits as a number. The rules look at the last few only, so of longer text the last 18 count.
+priv fn low_digits(digits: str) -> u64 {
+    let n: u64 = 0
+    let start = if digits.len() > 18 { digits.len() - 18 } else { 0 }
+    for i in start..digits.len() { n = n * 10 + (digits.byte(i) - '0').to_u64() }
+    // Keep a long number from passing for a small one.
+    if start > 0 && n < 1_000_000_000 { n += 1_000_000_000 }
+    n
+}
+
+priv fn trim_zeros(digits: str) -> str {
+    let n = digits.len()
+    while n > 0 && digits.byte(n - 1) == '0' { n -= 1 }
+    digits[..n].clone()
+}
+
+/// The form for counting `n` things in the language of `tag`.
+pub fn cardinal(tag: str, n: Operands) -> Plural { form(rules_of(CARDINAL, tag), n) }
+
+/// The form for the `n`th thing in the language of `tag`.
+pub fn ordinal(tag: str, n: Operands) -> Plural { form(rules_of(ORDINAL, tag), n) }
+
+/// The forms the language of `tag` has for counting, `Other` last.
+pub fn cardinal_forms(tag: str) -> Vec<Plural> { forms(rules_of(CARDINAL, tag)) }
+
+/// The forms the language of `tag` has for ranking, `Other` last.
+pub fn ordinal_forms(tag: str) -> Vec<Plural> { forms(rules_of(ORDINAL, tag)) }
+
+/// The rules of a language: of its tag, or of the tag without its last parts. Europe's Portuguese
+/// has its own beside Brazil's, also with a script in the tag.
+priv fn rules_of(table: [(str, str)], tag: str) -> str {
+    let parts = subtags(tag)
+    let language = std.text.ascii_lower_str(parts[0])
+    let tries: Vec<str> = []
+    for i in 1..parts.len() { tries.push("$language-${parts[parts.len() - i]}") }
+    tries.push(language)
+    for name in tries {
+        for (languages, rules) in table {
+            if has_name(languages, name) { return rules.clone() }
+        }
+    }
+    ""
+}
+
+/// Whether `name` is among `names`, which have spaces between them, in any case. Every number that is
+/// counted comes through here, so nothing is copied.
+priv fn has_name(names: str, name: str) -> bool {
+    let at: u64 = 0
+    while at + name.len() <= names.len() {
+        let same: u64 = 0
+        while same < name.len() && name.byte(same) != ' ' && std.text.ascii_lower(names.byte(at + same)) == std.text.ascii_lower(name.byte(same)) { same += 1 }
+        if same == name.len() && (at + same == names.len() || names.byte(at + same) == ' ') { return same > 0 }
+        while at < names.len() && names.byte(at) != ' ' { at += 1 }
+        at += 1
+    }
+    false
+}
+
+priv fn forms(rules: str) -> Vec<Plural> {
+    let out: Vec<Plural> = []
+    if !rules.is_empty() {
+        for rule in rules.split("; ") { out.push(Plural.parse(before(rule, ":")) ?? .Other) }
+    }
+    out.push(.Other)
+    out
+}
+
+/// The first rule that holds: `one: i = 1 and v = 0; few: ...`.
+priv fn form(rules: str, n: Operands) -> Plural {
+    if rules.is_empty() || !n.finite { return .Other }
+    for rule in rules.split("; ") {
+        let name = before(rule, ": ")
+        if holds(rule[name.len() + 2..].clone(), n) { return Plural.parse(name) ?? .Other }
+    }
+    .Other
+}
+
+priv fn holds(rule: str, n: Operands) -> bool {
+    for either in rule.split(" or ") {
+        let all = true
+        for relation in either.split(" and ") {
+            if !relation_holds(relation.split(" "), n) { all = false }
+        }
+        if all { return true }
+    }
+    false
+}
+
+/// A relation in words: `n % 100 != 11..19,71`.
+priv fn relation_holds(words: Vec<str>, n: Operands) -> bool {
+    let name = words[0].byte(0)
+    let x = if name == 'v' { n.v } else if name == 'f' { n.f } else if name == 't' { n.t } else if name == 'e' { n.e } else { n.i }
+    let at: u64 = 1
+    if words[1] == "%" {
+        x = x % number_of(words[2])
+        at = 3
+    }
+    // `n` is the whole number, which a fraction keeps from being any of the integers listed.
+    let found = false
+    if name != 'n' || n.t == 0 {
+        for item in words[at + 1].split(",") {
+            let first = before(item, "..")
+            let last = if first.len() < item.len() { item[first.len() + 2..].clone() } else { first.clone() }
+            if x >= number_of(first) && x <= number_of(last) { found = true }
+        }
+    }
+    found == (words[at] == "=")
+}
+
+priv fn number_of(digits: str) -> u64 { std.text.parse_u64(digits) ?? 0 }
+
+/// How many: the languages with forms beside `other`, and the rule of each form.
+priv const CARDINAL: [(str, str); 38] = [
+    ("af an asa az bal bem bez bg brx ce cgg chr ckb dv ee el eo eu fo fur gsw ha haw hu jgo jmc ka kaj kcg kk kkj kl ks ksb ku ky lb lg mas mgo ml mn mr nah nb nd ne nn nnh no nr ny nyn om or os pap ps rm rof rwk saq sd sdh seh sn so sq ss ssy st syr ta te teo tig tk tn tr ts ug uz ve vo vun wae xh xog", "one: n = 1"),
+    ("ak bho csw guw ln mg nso pa ti wa", "one: n = 0..1"),
+    ("am as bn doi fa gu hi kn kok kok-Latn pcm tg vi zu", "one: i = 0 or n = 1"),
+    ("ar ars", "zero: n = 0; one: n = 1; two: n = 2; few: n % 100 = 3..10; many: n % 100 = 11..99"),
+    ("ast de en et fi fy ia ie io lij nl sc sv sw ur yi ji", "one: i = 1 and v = 0"),
+    ("be", "one: n % 10 = 1 and n % 100 != 11; few: n % 10 = 2..4 and n % 100 != 12..14; many: n % 10 = 0 or n % 10 = 5..9 or n % 100 = 11..14"),
+    ("blo cv ksh", "zero: n = 0; one: n = 1"),
+    ("br", "one: n % 10 = 1 and n % 100 != 11,71,91; two: n % 10 = 2 and n % 100 != 12,72,92; few: n % 10 = 3..4,9 and n % 100 != 10..19,70..79,90..99; many: n != 0 and n % 1000000 = 0"),
+    ("bs hr sh sr", "one: v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11; few: v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14"),
+    ("ca gl it lld pt-PT scn vec", "one: i = 1 and v = 0; many: e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5"),
+    ("ceb fil tl", "one: v = 0 and i = 1,2,3 or v = 0 and i % 10 != 4,6,9 or v != 0 and f % 10 != 4,6,9"),
+    ("cs sk", "one: i = 1 and v = 0; few: i = 2..4 and v = 0; many: v != 0"),
+    ("cy", "zero: n = 0; one: n = 1; two: n = 2; few: n = 3; many: n = 6"),
+    ("da", "one: n = 1 or t != 0 and i = 0,1"),
+    ("dsb hsb", "one: v = 0 and i % 100 = 1 or f % 100 = 1; two: v = 0 and i % 100 = 2 or f % 100 = 2; few: v = 0 and i % 100 = 3..4 or f % 100 = 3..4"),
+    ("es", "one: n = 1; many: e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5"),
+    ("ff hy kab", "one: i = 0,1"),
+    ("fr pt", "one: i = 0..1; many: e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5"),
+    ("ga", "one: n = 1; two: n = 2; few: n = 3..6; many: n = 7..10"),
+    ("gd", "one: n = 1,11; two: n = 2,12; few: n = 3..10,13..19"),
+    ("gv", "one: v = 0 and i % 10 = 1; two: v = 0 and i % 10 = 2; few: v = 0 and i % 100 = 0,20,40,60,80; many: v != 0"),
+    ("he iw", "one: i = 1 and v = 0 or i = 0 and v != 0; two: i = 2 and v = 0"),
+    ("is", "one: t = 0 and i % 10 = 1 and i % 100 != 11 or t % 10 = 1 and t % 100 != 11"),
+    ("iu naq sat se sma smi smj smn sms", "one: n = 1; two: n = 2"),
+    ("kw", "zero: n = 0; one: n = 1; two: n % 100 = 2,22,42,62,82 or n % 1000 = 0 and n % 100000 = 1000..20000,40000,60000,80000 or n != 0 and n % 1000000 = 100000; few: n % 100 = 3,23,43,63,83; many: n != 1 and n % 100 = 1,21,41,61,81"),
+    ("lag", "zero: n = 0; one: i = 0,1 and n != 0"),
+    ("lt", "one: n % 10 = 1 and n % 100 != 11..19; few: n % 10 = 2..9 and n % 100 != 11..19; many: f != 0"),
+    ("lv prg", "zero: n % 10 = 0 or n % 100 = 11..19 or v = 2 and f % 100 = 11..19; one: n % 10 = 1 and n % 100 != 11 or v = 2 and f % 10 = 1 and f % 100 != 11 or v != 2 and f % 10 = 1"),
+    ("mk", "one: v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11"),
+    ("mo ro", "one: i = 1 and v = 0; few: v != 0 or n = 0 or n != 1 and n % 100 = 1..19"),
+    ("mt", "one: n = 1; two: n = 2; few: n = 0 or n % 100 = 3..10; many: n % 100 = 11..19"),
+    ("pl", "one: i = 1 and v = 0; few: v = 0 and i % 10 = 2..4 and i % 100 != 12..14; many: v = 0 and i != 1 and i % 10 = 0..1 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 12..14"),
+    ("ru uk", "one: v = 0 and i % 10 = 1 and i % 100 != 11; few: v = 0 and i % 10 = 2..4 and i % 100 != 12..14; many: v = 0 and i % 10 = 0 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 11..14"),
+    ("sgs", "one: n % 10 = 1 and n % 100 != 11; two: n = 2; few: n != 2 and n % 10 = 2..9 and n % 100 != 11..19; many: f != 0"),
+    ("shi", "one: i = 0 or n = 1; few: n = 2..10"),
+    ("si", "one: n = 0,1 or i = 0 and f = 1"),
+    ("sl", "one: v = 0 and i % 100 = 1; two: v = 0 and i % 100 = 2; few: v = 0 and i % 100 = 3..4 or v != 0"),
+    ("tzm", "one: n = 0..1 or n = 11..99"),
+]
+
+/// Which one in order: `1st`, `2nd`, `3rd`.
+priv const ORDINAL: [(str, str); 27] = [
+    ("af", "few: i % 100 = 2..19"),
+    ("as bn", "one: n = 1,5,7,8,9,10; two: n = 2,3; few: n = 4; many: n = 6"),
+    ("az", "one: i % 10 = 1,2,5,7,8 or i % 100 = 20,50,70,80; few: i % 10 = 3,4 or i % 1000 = 100,200,300,400,500,600,700,800,900; many: i = 0 or i % 10 = 6 or i % 100 = 40,60,90"),
+    ("bal fil fr ga hy lo mo ms ro tl vi", "one: n = 1"),
+    ("be", "few: n % 10 = 2,3 and n % 100 != 12,13"),
+    ("bg", "one: i % 10 = 1 and i % 100 != 11; two: i % 10 = 2 and i % 100 != 12; few: i % 10 = 3,4 and i % 100 != 13,14"),
+    ("blo", "zero: i = 0; one: i = 1; few: i = 2,3,4,5,6"),
+    ("ca", "one: n = 1,3; two: n = 2; few: n = 4"),
+    ("cy", "zero: n = 0,7,8,9; one: n = 1; two: n = 2; few: n = 3,4; many: n = 5,6"),
+    ("en", "one: n % 10 = 1 and n % 100 != 11; two: n % 10 = 2 and n % 100 != 12; few: n % 10 = 3 and n % 100 != 13"),
+    ("es", "one: n % 10 = 1,3 and n % 100 != 11"),
+    ("gd", "one: n = 1,11; two: n = 2,12; few: n = 3,13"),
+    ("gu hi", "one: n = 1; two: n = 2,3; few: n = 4; many: n = 6"),
+    ("hu", "one: n = 1,5"),
+    ("it lld sc vec", "many: n = 11,8,80,800"),
+    ("ka", "one: i = 1; many: i = 0 or i % 100 = 2..20,40,60,80"),
+    ("kk", "many: n % 10 = 6 or n % 10 = 9 or n % 10 = 0 and n != 0"),
+    ("kok kok-Latn mr", "one: n = 1; two: n = 2,3; few: n = 4"),
+    ("kw", "one: n = 1..4 or n % 100 = 1..4,21..24,41..44,61..64,81..84; many: n = 5 or n % 100 = 5"),
+    ("lij scn", "many: n = 11,8,80..89,800..899"),
+    ("mk", "one: i % 10 = 1 and i % 100 != 11; two: i % 10 = 2 and i % 100 != 12; many: i % 10 = 7,8 and i % 100 != 17,18"),
+    ("ne", "one: n = 1..4"),
+    ("or", "one: n = 1,5,7..9; two: n = 2,3; few: n = 4; many: n = 6"),
+    ("sq", "one: n = 1; many: n % 10 = 4 and n % 100 != 14"),
+    ("sv", "one: n % 10 = 1,2 and n % 100 != 11,12"),
+    ("tk", "few: n % 10 = 6,9 or n = 10"),
+    ("uk", "few: n % 10 = 3 and n % 100 != 13"),
+]

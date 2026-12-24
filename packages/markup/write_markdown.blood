@@ -1,0 +1,506 @@
+// Ported from nsh crates/nsh-base/src/text_view/selection.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Documents written as Markdown: what a copy of a part of one gives. Reading the result gives the
+/// same text and formatting; what Markdown has no form for (underlines, colors, small text) is
+/// written as the HTML elements that [[parse_markdown]] reads.
+namespace markup
+
+/// The document as Markdown.
+pub fn Document.to_markdown(d: Document) -> str {
+    let out = ""
+    md_blocks(mut out, d.blocks, "", false)
+    for note in d.footnotes {
+        if !out.is_empty() { out.push("\n\n") }
+        let body = ""
+        md_blocks(mut body, note.children, "    ", false)
+        out.push("[^${note.label}]: ${body.trim_start()}")
+    }
+    move out
+}
+
+/// Writes `blocks`, each line after the first after `indent`. In a `tight` list they follow each other
+/// without a blank line where they can: one would make the list a loose one.
+priv fn md_blocks(mut out: str, blocks: Vec<Block>, indent: str, tight: bool) {
+    let second = false
+    for i in 0..blocks.len() {
+        if i > 0 {
+            let joined = tight && can_follow(blocks[i - 1], blocks[i])
+            out.push(if joined { "\n$indent" } else { "\n${indent.trim_end()}\n$indent" })
+        }
+        if blocks[i] is .List { ordered, start, loose, items } {
+            // Two lists of a kind in a row are one, unless their markers differ.
+            second = i > 0 && !second && blocks[i - 1] is .List { ordered: before, .. } && ordered == before
+            md_list(mut out, items, if ordered { .Some(start) } else { .None }, loose, second, indent)
+        } else {
+            second = false
+            md_block(mut out, blocks[i], indent)
+        }
+    }
+}
+
+/// `text`, what a paragraph has, without white space at its ends, and with a line break at its end as
+/// `<br>`: a `\` there is text.
+priv fn paragraph_text(text: str) -> str {
+    let start = text_start(text, 0)
+    let end = std.num.max<u64>(text_end(text, text.len()), start)
+    if end > start && text.byte(end - 1) == '\\' && byte_is(text, end, '\n') { "${text[start..end - 1]}<br>" } else { owned(text[start..end]) }
+}
+
+/// Whether `block` starts as such in the line after `before`.
+priv fn can_follow(before: Block, block: Block) -> bool {
+    // A line of text after a quote or a list goes on in it, and one of nothing but dashes under text
+    // makes that a heading.
+    let after_text = before is .Paragraph { .. }
+    let after_container = before is .Quote { .. } || before is .List { .. }
+    let after_line = before is .Heading { .. } || before is .Code { .. } || before is .Rule
+    match block {
+        .Paragraph { .. } => after_line
+        .Heading { .. } | .Code { .. } => after_text || after_container || after_line
+        .Quote { .. } => after_text || after_line || before is .List { .. }
+        // After text, a numbered list starts from 1 only, and none with an item of nothing.
+        .List { ordered, start, items, .. } => (after_text || after_container || after_line) && (!ordered || start == 1) && items.len() > 0 && !items[0].children.is_empty()
+        _ => false
+    }
+}
+
+priv fn md_block(mut out: str, block: Block, indent: str) {
+    match block {
+        .Paragraph { content, .. } => {
+            let text = ""
+            md_inlines(mut text, content, false)
+            out.push(indented(escape_line_starts(paragraph_text(text)), indent))
+        }
+        .Heading { level, content, .. } => {
+            for _ in 0..std.num.clamp<u32>(level, 1, 6) { out.push("#") }
+            let text = ""
+            md_inlines(mut text, content, false)
+            // A heading is one line.
+            out.push(" ${one_line(text)}")
+        }
+        .Quote { children, alert } => {
+            let inner = "$indent> "
+            out.push("> ")
+            if alert is .Some(kind) { out.push("[!${alert_label(kind)}]\n$inner") }
+            md_blocks(mut out, children, inner, false)
+        }
+        .List { ordered, start, loose, items } => md_list(mut out, items, if ordered { .Some(start) } else { .None }, loose, false, indent)
+        .Code { code } => {
+            let text = trim_end_newlines(code.code)
+            let fence = backticks(std.num.max<u64>(longest_run(text, '`') + 1, 3))
+            out.push(fence)
+            if code.language is .Some(language) { out.push(language) }
+            if code.meta is .Some(meta) { out.push(" $meta") }
+            out.push("\n$indent${indented(text, indent)}\n$indent$fence")
+        }
+        .Math { tex } => out.push("$$$$\n$indent${indented(tex, indent)}\n$indent$$$$")
+        .Table { table } => md_table(mut out, table, indent)
+        // After the marker of a list, dashes would be one rule with it.
+        .Rule => out.push(if out.ends_with("- ") { "***" } else { "---" })
+        .Details { open, summary, children } => {
+            out.push(if open { "<details open><summary>" } else { "<details><summary>" })
+            write_html_inlines(mut out, summary)
+            let blank = "\n${indent.trim_end()}\n$indent"
+            out.push("</summary>$blank")
+            md_blocks(mut out, children, indent, false)
+            out.push("$blank</details>")
+        }
+        .Custom { node } => {
+            if node.children.len() > 0 {
+                md_blocks(mut out, node.children, indent, false)
+            } else {
+                out.push(indented(escape_line_starts(escape_markdown(block.plain_text())), indent))
+            }
+        }
+    }
+}
+
+/// Writes a list numbered from `start`, or with bullets. `second` takes the other of the two markers
+/// of its kind.
+priv fn md_list(mut out: str, items: Vec<ListItem>, start: Option<u32>, loose: bool, second: bool, indent: str) {
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(if loose { "\n${indent.trim_end()}\n" } else { "\n" })
+            out.push(indent)
+        }
+        let marker = match start {
+            .Some(first) => "${first.to_u64() + i}${if second { ")" } else { "." }} "
+            .None => if second { "* " } else { "- " }
+        }
+        out.push(marker)
+        let inner = "$indent${spaces(marker.len())}"
+        if items[i].checked is .Some(done) {
+            out.push(if done { "[x] " } else { "[ ] " })
+            // The box is one only with a line of text after it, which a comment is too.
+            if items[i].children.is_empty() {
+                out.push("<!-- -->")
+            } else if !(items[i].children[0] is .Paragraph { .. }) {
+                out.push("<!-- -->\n$inner")
+            }
+        }
+        md_blocks(mut out, items[i].children, inner, !loose)
+    }
+}
+
+priv fn md_table(mut out: str, table: Table, indent: str) {
+    // Markdown has no table without a header: the first row of one with none is its header.
+    let headless = table.head.is_empty() && table.rows.len() > 0
+    md_row(mut out, if headless { table.rows[0] } else { table.head })
+    out.push("\n$indent|")
+    for i in 0..std.num.max<u64>(table.columns(), 1) {
+        out.push(match table.align.get(i) ?? .None {
+            .None => " --- |"
+            .Left => " :-- |"
+            .Center => " :-: |"
+            .Right => " --: |"
+        })
+    }
+    let first: u64 = if headless { 1 } else { 0 }
+    for i in first..table.rows.len() {
+        out.push("\n$indent")
+        md_row(mut out, table.rows[i])
+    }
+}
+
+priv fn md_row(mut out: str, row: Vec<TableCell>) {
+    out.push("|")
+    for cell in row {
+        let text = ""
+        md_inlines(mut text, cell.content, false)
+        // A table is cut at its `|`s before anything else is read, those of code too.
+        out.push(" ${one_line(text).replace("|", "\\|")} |")
+        // Markdown has no cells over several columns.
+        for _ in 1..cell.span() { out.push("  |") }
+    }
+}
+
+fn alert_label(alert: Alert) -> str {
+    match alert {
+        .Note => "NOTE"
+        .Tip => "TIP"
+        .Important => "IMPORTANT"
+        .Warning => "WARNING"
+        .Caution => "CAUTION"
+    }
+}
+
+/// Writes `inlines`; `in_link` when they are the text of a link, which a `]` would end.
+priv fn md_inlines(mut out: str, inlines: Vec<Inline>, in_link: bool) {
+    for i in 0..inlines.len() { md_inline(mut out, inlines[i], in_link, i + 1 < inlines.len() && starts_with_letter(inlines[i + 1])) }
+}
+
+/// Whether `inline` is written with a letter or digit first.
+priv fn starts_with_letter(inline: Inline) -> bool {
+    match inline {
+        .Text { text } => class_of(char_after(text, 0)) == .Other
+        .SearchMatch { content, .. } | .TextStyle { content, .. } => content.len() > 0 && starts_with_letter(content[0])
+        .Custom { .. } => class_of(char_after(inline.plain_text(), 0)) == .Other
+        _ => false
+    }
+}
+
+/// Writes `inline`; `in_word` when a letter follows it.
+priv fn md_inline(mut out: str, inline: Inline, in_link: bool, in_word: bool) {
+    match inline {
+        .Text { text } => {
+            // A digit after its last `$` makes a formula a price.
+            if text.len() > 0 && is_ascii_digit(text.byte(0)) { keep_apart(mut out, '$') }
+            out.push(escaped_text(text, in_link))
+        }
+        // Bold in bold is no more than bold.
+        .Strong { content } => if content.len() == 1 && content[0] is .Strong { .. } { md_inline(mut out, content[0], in_link, in_word) } else { md_marked(mut out, "**", "strong", content, in_link, in_word) }
+        .Emphasis { content } => md_marked(mut out, "*", "em", content, in_link, in_word)
+        .Strikethrough { content } => md_marked(mut out, "~~", "del", content, in_link, in_word)
+        .Underline { content } => md_tag(mut out, "u", content, in_link)
+        .Highlight { content, color } => {
+            open_colored(mut out, "mark", "background-color", color)
+            md_inlines(mut out, content, in_link)
+            out.push("</mark>")
+        }
+        .SearchMatch { content, .. } => md_inlines(mut out, content, in_link)
+        // Markdown has no colors: the HTML span that carries one, with Markdown in it.
+        .TextStyle { content, color } => {
+            if style_color(color) is .None { return md_inlines(mut out, content, in_link) }
+            open_colored(mut out, "span", "color", color)
+            md_inlines(mut out, content, in_link)
+            out.push("</span>")
+        }
+        .Superscript { content } => md_tag(mut out, "sup", content, in_link)
+        .Subscript { content } => md_tag(mut out, "sub", content, in_link)
+        .Small { content } => md_tag(mut out, "small", content, in_link)
+        .Code { code } => push_raw(mut out, code, '`')
+        .Keyboard { text } => {
+            out.push("<kbd>")
+            push_html_text(mut out, text)
+            out.push("</kbd>")
+        }
+        .Link { url, title, content } => {
+            let text = ""
+            md_inlines(mut text, content, true)
+            if title is .None && content.len() == 1 && content[0] is .Text { text: shown } && text != shown && is_own_address(shown, url) {
+                out.push("<$shown>")
+            } else {
+                push_bracket(mut out, "[$text](${md_url(url)}${md_title(title)})")
+            }
+        }
+        .Image { image } => out.push("![${escaped_text(image.alt, true)}](${md_url(image.src)}${md_title(image.title)})")
+        .Math { tex } => push_raw(mut out, trim_text(tex), '$')
+        .Break => out.push(if ends_in_address(out) { "<br>" } else { "\\\n" })
+        .FootnoteReference { label, .. } => push_bracket(mut out, "[^$label]")
+        .Custom { node } => if node.content.is_empty() { out.push(escaped_text(inline.plain_text(), in_link)) } else { md_inlines(mut out, node.content, in_link) }
+    }
+}
+
+/// Ends the run of `mark`s that `out` ends with, so that the next one is not a part of it: with a
+/// comment, which shows nothing.
+priv fn keep_apart(mut out: str, mark: u8) {
+    let len = out.len()
+    if len > 0 && out.byte(len - 1) == mark && !(len > 1 && out.byte(len - 2) == '\\') { out.push("<!-- -->") }
+}
+
+/// Writes `text`, which starts with a `[`: after a `!` it would be an image.
+priv fn push_bracket(mut out: str, text: str) {
+    if out.ends_with("!") { out = "${out[0..out.len() - 1]}\\!" }
+    out.push(text)
+}
+
+/// Whether `text` is the address `url`, one that can stand in angle brackets.
+priv fn is_own_address(text: str, url: str) -> bool {
+    let written = "<$text>"
+    let .Some((end, mail)) = bracketed_url(written, 0) else { return false }
+    end == written.len() && !text.contains(";") && (if mail { url == "mailto:$text" } else { url == text })
+}
+
+/// Writes code or a formula, `text`, between two runs of `mark`, longer than those in it.
+priv fn push_raw(mut out: str, text: str, mark: u8) {
+    if text.is_empty() { return }
+    keep_apart(mut out, mark)
+    let run = ""
+    for _ in 0..longest_run(text, mark) + 1 { run.push(if mark == '`' { "`" } else { "$$" }) }
+    // A space on each side keeps a mark of its own apart, or a space of its own from being taken as
+    // that.
+    let edge = text.byte(0) == mark || text.byte(text.len() - 1) == mark
+    let spaced = text.starts_with(" ") && text.ends_with(" ") && !is_blank_text(text)
+    let pad = if edge || spaced { " " } else { "" }
+    out.push("$run$pad${text.replace("\n", " ")}$pad$run")
+}
+
+/// Whether the last word of `out` is an address that goes on with what is written next, a `\` too.
+priv fn ends_in_address(out: str) -> bool {
+    let start = out.len()
+    while start > 0 && !matches_any(out.byte(start - 1), " \t\n") { start -= 1 }
+    let word = out[start..out.len()]
+    (word.contains("://") || word.contains("www.")) && !word.ends_with(")") && !word.ends_with(">")
+}
+
+/// `content` between two `mark`s, or in the element `tag` where they would be text: between a letter
+/// and punctuation (`a**(b)**c`). White space and line breaks at its ends go outside: `** a**` is not
+/// strong.
+priv fn md_marked(mut out: str, mark: str, tag: str, content: Vec<Inline>, in_link: bool, in_word: bool) {
+    let text = ""
+    md_inlines(mut text, content, in_link)
+    let start = text_start(text, 0)
+    while std.text.matches_at(text, start, "\\\n") { start = text_start(text, start + 2) }
+    if start == text.len() { return out.push(text) }
+    let end = text_end(text, text.len())
+    while end > start && text.byte(end - 1) == '\\' && byte_is(text, end, '\n') { end = text_end(text, end - 1) }
+    out.push(text[0..start])
+    let first = start
+    while byte_is(text, first, '*') { first += 1 }
+    let last = end
+    while last > first && text.byte(last - 1) == '*' { last -= 1 }
+    let opens = start > 0 || class_of(char_before(out, out.len())) != .Other || class_of(char_after(text, first)) != .Punctuation
+    let closes = end < text.len() || !in_word || class_of(char_before(text, last)) != .Punctuation
+    if opens && closes {
+        keep_apart(mut out, mark.byte(0))
+        out.push("$mark${text[start..end]}$mark")
+    } else {
+        out.push("<$tag>${text[start..end]}</$tag>")
+    }
+    out.push(text[end..text.len()])
+}
+
+priv fn md_tag(mut out: str, name: str, content: Vec<Inline>, in_link: bool) {
+    out.push("<$name>")
+    md_inlines(mut out, content, in_link)
+    out.push("</$name>")
+}
+
+/// `url` as the destination of a link, in angle brackets when it needs them.
+priv fn md_url(url: str) -> str {
+    let plain = !url.is_empty()
+    for i in 0..url.len() { if matches_any(url.byte(i), " ()<>\\\n") { plain = false } }
+    let out = if plain { "" } else { "<" }
+    let from: u64 = 0
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == '\n' {
+            out.push("${url[from..i]}%0A")
+            from = i + 1
+        } else if b == '<' || b == '>' || b == '\\' || (b == '&' && is_entity_at(url, i)) {
+            out.push("${url[from..i]}\\")
+            from = i
+        }
+    }
+    out.push(url[from..url.len()])
+    if !plain { out.push(">") }
+    move out
+}
+
+priv fn matches_any(b: u8, set: str) -> bool { find_byte(set, 0, b) < set.len() }
+
+/// A title after a link's address, with a space before it; nothing when there is none.
+priv fn md_title(title: Option<str>) -> str {
+    match title {
+        .Some(text) => " \"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+        .None => ""
+    }
+}
+
+/// [[escape_markdown]] for a text that may be `in_link`: there a `]` is an entity.
+priv fn escaped_text(text: str, in_link: bool) -> str {
+    let out = without_addresses(escape_markdown(text))
+    if in_link { out.replace("]", "&#93;") } else { move out }
+}
+
+/// `text`, escaped, with the addresses in it that have an escape written so that Markdown does not
+/// find them: it would take the escape as a part of them.
+priv fn without_addresses(move text: str) -> str {
+    if !text.contains("\\") { return move text }
+    let out = std.text.with_capacity(text.len())
+    let from: u64 = 0
+    // Where the word that `i` is in ends, and the last escape in it.
+    let end: u64 = 0
+    let escape: u64 = 0
+    for i in 0..text.len() {
+        if i >= end {
+            end = i
+            escape = 0
+            while end < text.len() && !matches_any(text.byte(end), " \t\n") {
+                if text.byte(end) == '\\' { escape = end }
+                end += 1
+            }
+        }
+        let mark = i + (if text.byte(i) == ':' && std.text.matches_at(text, i, "://") { 0u64 } else if is_www_at(text, i) { 3 } else { continue })
+        if escape < mark { continue }
+        out.push("${text[from..mark]}${if text.byte(mark) == ':' { "&#58;" } else { "&#46;" }}")
+        from = mark + 1
+    }
+    out.push(text[from..text.len()])
+    move out
+}
+
+priv fn is_www_at(text: str, at: u64) -> bool {
+    byte_is(text, at + 3, '.') && matches_any(text.byte(at), "wW") && matches_any(text.byte(at + 1), "wW") && matches_any(text.byte(at + 2), "wW")
+}
+
+/// `text` with the characters that are markup anywhere in Markdown escaped. A `]` is none without a
+/// `[`, and is left as it is: `\[` with a `\]` is a formula.
+fn escape_markdown(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let special = match text.byte(i) {
+            '\\' | '`' | '*' | '_' | '[' | '<' | '>' | '#' | '~' | '$' => true
+            '&' => is_entity_at(text, i)
+            _ => false
+        }
+        if special {
+            out.push("${text[from..i]}\\")
+            from = i
+        }
+    }
+    out.push(text[from..text.len()])
+    move out
+}
+
+/// Whether what follows the `&` at `at` reads as an entity (`&amp;`).
+priv fn is_entity_at(text: str, at: u64) -> bool {
+    let end = at + 1
+    if byte_is(text, end, '#') { end += 1 }
+    let start = end
+    while end < text.len() && (is_ascii_letter(text.byte(end)) || is_ascii_digit(text.byte(end))) { end += 1 }
+    end > start && byte_is(text, end, ';')
+}
+
+/// `text`, a paragraph, with an escape before what would make a line of it another block: `2. place`
+/// and `- dash` a list item, `---` a rule, `===` a heading of the line before it.
+priv fn escape_line_starts(text: str) -> str {
+    let out = std.text.with_capacity(text.len() + 1)
+    let at: u64 = 0
+    loop {
+        let end = find_byte(text, at, '\n')
+        let line = text[at..end]
+        if block_mark_at(line) is .Some(mark) {
+            out.push("${line[0..mark]}\\${line[mark..line.len()]}")
+        } else {
+            out.push(line)
+        }
+        if end == text.len() { break }
+        out.push("\n")
+        at = end + 1
+    }
+    move out
+}
+
+/// Where the mark is that makes `line` something else than text: the `.` of `2. place`, the first
+/// `-` of `---`, the first `|` of the line under the header of a table.
+priv fn block_mark_at(line: str) -> Option<u64> {
+    let start = skip_blanks(line, 0)
+    let at = start
+    while at < line.len() && is_ascii_digit(line.byte(at)) { at += 1 }
+    let digits = at - start
+    if at == line.len() { return .None }
+    let b = line.byte(at)
+    let is_marker = if digits > 0 { digits <= 9 && (b == '.' || b == ')') } else { b == '-' || b == '+' }
+    if is_marker && (at + 1 == line.len() || byte_is(line, at + 1, ' ') || byte_is(line, at + 1, '\t')) { return .Some(at) }
+    if digits > 0 { return .None }
+    let end = at
+    while end < line.len() && matches_any(line.byte(end), "|:- \t") { end += 1 }
+    if end == line.len() && find_byte(line, at, '-') < end { return .Some(at) }
+    if b != '=' { return .None }
+    // Nothing but the mark: the underline of a heading.
+    if skip_blanks(line, at + run_of(line, at, b)) == line.len() { .Some(at) } else { .None }
+}
+
+/// `text` with `indent` at the start of each line but the first and the blank ones.
+priv fn indented(text: str, indent: str) -> str {
+    if indent.is_empty() || !text.contains("\n") { return owned(text) }
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let end = find_byte(text, at, '\n')
+        if at > 0 { out.push(if end > at { indent } else { indent.trim_end() }) }
+        out.push(text[at..end])
+        if end == text.len() { break }
+        out.push("\n")
+        at = end + 1
+    }
+    move out
+}
+
+/// `text` in one line, for a heading and a cell of a table.
+priv fn one_line(text: str) -> str { text.replace("\\\n", "<br>").replace("\n", " ") }
+
+priv fn backticks(count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push("`") }
+    move out
+}
+
+priv fn spaces(count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(" ") }
+    move out
+}
+
+/// The most `b`s in a row in `text`.
+priv fn longest_run(text: str, b: u8) -> u64 {
+    let longest: u64 = 0
+    let at = find_byte(text, 0, b)
+    while at < text.len() {
+        let run = run_of(text, at, b)
+        longest = std.num.max<u64>(longest, run)
+        at = find_byte(text, at + run, b)
+    }
+    longest
+}

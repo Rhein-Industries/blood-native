@@ -1,0 +1,252 @@
+/// Editing a cell in place. Native Shell's table has nothing like it: this is the smallest model
+/// that a text field over a cell needs.
+namespace tables
+
+/// A cell that is being edited.
+@derive(Eq, Show)
+pub struct Edit {
+    pub cell: Cell,
+    /// What its field holds.
+    pub text: str = "",
+    /// Whether the field opens with all its text selected, and not after a typed character.
+    pub select_all: bool = true,
+}
+
+/// The cell that is being edited.
+pub fn Table.edit(table: Table) -> Option<Edit> {
+    if table.edit is .Some(edit) { .Some(edit.clone()) } else { .None }
+}
+
+/// Opens a cell's field with the cell's text, and scrolls it into view. A cell whose column isn't
+/// `editable`, or whose row the table doesn't hold, does nothing.
+pub fn Table.start_edit(mut table: Table, cell: Cell) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    if editable(table, cell) {
+        commit(mut table, mut changes)
+        open_edit(mut table, cell, .None, mut changes)
+        refresh(mut table, mut changes)
+    }
+    changes
+}
+
+/// Tells the table what the field holds now.
+pub fn Table.set_edit_text(mut table: Table, text: str) {
+    if table.edit is .Some(edit) {
+        table.edit = .Some(Edit { text: text.clone(), ..edit })
+    }
+}
+
+/// Puts another value in a cell, for data that changes all the time. The rows stay where they are, also
+/// where they are sorted. A field that is open over the cell shows the value unless the user has
+/// changed its text. A cell whose row the table doesn't hold does nothing.
+pub fn Table.set_value(mut table: Table, cell: Cell, move value: Value) {
+    let first = table.options.data_start
+    if cell.column >= table.defs.len() || cell.row < first || cell.row - first >= table.rows.count {
+        return
+    }
+    let before = table.value(cell)
+    if table.edit is .Some(edit) && edit.cell == cell && edit.text == before.text() {
+        table.edit = .Some(Edit { text: value.text(), ..edit })
+    }
+    // The first text of a column may be the one that it waits for to be fitted.
+    if before is .Empty {
+        table.fit_due = true
+    }
+    write(mut table, cell, move value)
+}
+
+/// Closes the field and puts its text in the cell. A number stays a number when the text is one,
+/// a boolean a boolean, and no text is a gap. A gap becomes what the rest of its column holds.
+pub fn Table.commit_edit(mut table: Table) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    commit(mut table, mut changes)
+    changes
+}
+
+/// Closes the field and leaves the cell as it was.
+pub fn Table.cancel_edit(mut table: Table) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    close_edit(mut table, mut changes)
+    changes
+}
+
+/// Whether a cell can be edited: its column shows and is `editable`, and the table holds its row.
+priv fn editable(table: Table, cell: Cell) -> bool {
+    let first = table.options.data_start
+    cell.column < table.defs.len() && table.defs[cell.column].editable
+        && table.columns.place_of(cell.column) is .Some(_)
+        && cell.row >= first && cell.row - first < table.rows.count
+}
+
+/// Opens the field with what was typed, or with the cell's own text.
+priv fn open_edit(mut table: Table, cell: Cell, typed: Option<str>, mut changes: Vec<Change>) {
+    let select_all = typed is .None
+    let text = if typed is .Some(start) { start.clone() } else { table.value(cell).text() }
+    table.edit = .Some(Edit { cell, text: move text, select_all })
+    table.drag = .None
+    show_row(mut table, cell.row)
+    show_column(mut table, cell.column)
+    changes.push(.EditStarted(cell))
+}
+
+priv fn close_edit(mut table: Table, mut changes: Vec<Change>) {
+    if std.mem.take(mut table.edit) is .Some(edit) {
+        changes.push(.EditEnded(edit.cell))
+    }
+}
+
+priv fn commit(mut table: Table, mut changes: Vec<Change>) {
+    let .Some(edit) = std.mem.take(mut table.edit) else { return }
+    let cell = edit.cell
+    let before = table.value(cell)
+    // A field that nobody changed keeps what the text doesn't show, such as a NaN.
+    if edit.text == before.text() || !editable(table, cell) {
+        changes.push(.EditEnded(cell))
+        return
+    }
+    let after = edited_value(before, edit.text, kind_beside(table, cell))
+    if after == before {
+        changes.push(.EditEnded(cell))
+        return
+    }
+    write(mut table, cell, after.clone())
+    table.fit_due = true
+    changes.push(.Edited { cell, key: table.defs[cell.column].key.clone(), before: move before, after: move after })
+}
+
+/// Puts a value in a cell of a row that the table holds.
+priv fn write(mut table: Table, cell: Cell, move value: Value) {
+    let key = table.defs[cell.column].key.clone()
+    let row = cell.row - table.options.data_start
+    // A row that was given as a list keeps its cells by position.
+    let listed = !has_field(table.rows, row, key) && cell.column < table.rows.listed.len()
+        && !(table.rows.listed[cell.column][row] is .Empty)
+    if listed {
+        table.rows.put_at(row, cell.column, move value)
+    } else {
+        table.rows.put(row, key, move value)
+    }
+}
+
+/// Whether a row has a value under this key itself.
+priv fn has_field(rows: Rows, row: u64, key: str) -> bool {
+    if rows.names.lookup(key) is .Some(at) { !(rows.fields[at].values[row] is .Empty) } else { false }
+}
+
+/// What another row holds in the cell's column: the first value there is.
+priv fn kind_beside(table: Table, cell: Cell) -> Value {
+    let own = cell.row - table.options.data_start
+    for row in 0..table.rows.count {
+        if row != own && value_at(table.rows, row, table.defs[cell.column].key, cell.column) is .Some(value) && !(value is .Empty) {
+            return value.to_owned()
+        }
+    }
+    .Empty
+}
+
+/// The value a text stands for in a cell that held `before`, in a column that holds values such as
+/// `beside`.
+///
+/// A text stays a text where the column holds texts. In a column that tells nothing, and over a
+/// text such as "unknown" among numbers, only what a number shows as is a number, so "007" and
+/// "1.50" keep every character.
+priv fn edited_value(before: Value, text: str, beside: Value) -> Value {
+    if text.is_empty() {
+        return .Empty
+    }
+    let same: Value = .Text(text.clone())
+    let plain: Value = if typed_number(text) is .Some(x) && number_text(x) == text { .Number(x) } else { same.clone() }
+    match if before is .Empty { beside } else { before } {
+        .Text(_) => if beside is .Number(_) { plain } else { same },
+        .Bool(_) => {
+            let word = text.trim().lower()
+            if word == "true" { .Bool(true) } else if word == "false" { .Bool(false) } else { same }
+        },
+        .Number(_) => if typed_number(text) is .Some(x) { .Number(x) } else { same },
+        .Empty => plain,
+    }
+}
+
+/// The number that a text is, spaces around it aside.
+priv fn typed_number(text: str) -> Option<f64> {
+    let x = std.num.parse_f64(text.trim()) catch { std.Malformed => return .None }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+/// Whether a press is in the open field. Any other press puts the field's text in its cell.
+priv fn stays_in_edit(mut table: Table, hit: Hit, mut changes: Vec<Change>) -> bool {
+    let inside = if table.edit is .Some(edit) {
+        hit == (Hit { area: .Body, row: .Some(edit.cell.row), column: .Some(edit.cell.column) })
+    } else {
+        false
+    }
+    if !inside {
+        commit(mut table, mut changes)
+    }
+    inside
+}
+
+/// F2 or typing on the selected cell. Whether it opened a field.
+priv fn start_edit_by_key(mut table: Table, key: Key, mut changes: Vec<Change>) -> bool {
+    let .Cell(cell) = table.selection else { return false }
+    if !editable(table, cell) {
+        return false
+    }
+    match key {
+        .F2 => {
+            open_edit(mut table, cell, .None, mut changes)
+            true
+        },
+        // A key that types nothing would only empty the cell.
+        .Text(text) => if types(text) {
+            open_edit(mut table, cell, .Some(text.clone()), mut changes)
+            true
+        } else {
+            false
+        },
+        .Space => if table.value(cell) is .Bool(_) {
+            false
+        } else {
+            open_edit(mut table, cell, .Some(" "), mut changes)
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether a key's text has a character that shows, or a space, and no control character.
+priv fn types(text: str) -> bool {
+    for c in text.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) {
+            return false
+        }
+    }
+    !text.is_empty()
+}
+
+/// The keys of an open field: Enter goes on to the cell below, Tab to the next one, when cells
+/// select. A key that is held down does nothing more.
+priv fn edit_key(mut table: Table, key: Key, mods: Mods, repeat: bool, mut changes: Vec<Change>) -> bool {
+    if mods.control || mods.alt || mods.platform || !(key is .Escape | .Enter | .Tab) {
+        return false
+    }
+    if repeat {
+        return true
+    }
+    if key is .Escape {
+        close_edit(mut table, mut changes)
+        return true
+    }
+    let .Some(edit) = table.edit else { return true }
+    let from: Selection = .Cell(edit.cell)
+    // Past the last cell the selection stays.
+    let last: Selection = if table.defs[edit.cell.column].selectable { from } else { table.selection }
+    commit(mut table, mut changes)
+    if table.options.cells_selectable {
+        let nav = Nav { wrap: false, ..nav_of(table) }
+        let to = if key is .Tab { nav.tab(from, !mods.shift) } else { nav.step(from, if mods.shift { .Up } else { .Down }) }
+        set_selection(mut table, to ?? last, mut changes)
+        show_selection(mut table)
+    }
+    true
+}

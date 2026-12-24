@@ -1,0 +1,181 @@
+// Ported from nsh crates/nsh-base/src/text_view/markdown/container.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Containers (`:::name[label]{attributes}` .. `:::`): the source is split into Markdown and the
+/// containers the extensions declare before it is parsed.
+namespace markup
+
+/// A part of the source.
+@derive(Eq)
+enum Segment {
+    /// Markdown, at these bytes of the source.
+    Markdown(Range)
+    /// A container of the extension `name`: its label (`label`) and attributes, what it holds.
+    Container { name: str, attributes: Vec<Attribute>, children: Vec<Segment> }
+}
+
+/// `source` split at the containers `extensions` declare.
+fn split_containers(source: str, extensions: Vec<Extension>) -> Vec<Segment> {
+    let lines = split_lines(source)
+    segments(source, lines, 0, lines.len(), extensions, 0)
+}
+
+/// How deep containers nest; the ones deeper are Markdown.
+priv const MAX_CONTAINERS: u64 = 64
+
+/// The lines `from` to `to` of `source`, split.
+priv fn segments(source: str, lines: Vec<Line>, from: u64, to: u64, extensions: Vec<Extension>, depth: u64) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    if from >= lines.len() { return move out }
+    let markdown = lines[from].start
+    let fence: Option<Fence> = .None
+    let i = from
+    while i < to {
+        let text = source[lines[i].start..lines[i].end]
+        if fence is .Some(open) {
+            if fence_closes(text, open) { fence = .None }
+            i += 1
+            continue
+        }
+        if fence_opens(text) is .Some(open) {
+            fence = .Some(open)
+            i += 1
+            continue
+        }
+        let name: Option<str> = .None
+        let open = directive(text)
+        if open is .Some(d) && depth < MAX_CONTAINERS { name = container_extension(extensions, d.name) }
+        let .Some(extension) = name else {
+            i += 1
+            continue
+        }
+        let .Some(d) = open else { break }
+        push_markdown(source, Range { start: markdown, end: lines[i].start }, mut out)
+        let close = closing_line(source, lines, i + 1, to, d.colons)
+        let attributes = read_attributes(d.attributes)
+        if d.label is .Some(label) { put_attribute(mut attributes, "label", label) }
+        out.push(.Container { name: move extension, attributes: move attributes, children: segments(source, lines, i + 1, close, extensions, depth + 1) })
+        i = close + 1
+        markdown = if i < lines.len() { lines[i].start } else { source.len() }
+    }
+    if to > 0 { push_markdown(source, Range { start: markdown, end: std.num.max<u64>(lines[to - 1].next, markdown) }, mut out) }
+    move out
+}
+
+/// The extension whose `container` is `name`, in any case.
+priv fn container_extension(extensions: Vec<Extension>, name: str) -> Option<str> {
+    for e in extensions {
+        if e.container is .Some(container) && container.eq_ignore_ascii_case(name) { return .Some(e.name.clone()) }
+    }
+    .None
+}
+
+priv fn push_markdown(source: str, range: Range, mut out: Vec<Segment>) {
+    if !is_blank_text(source[range.start..range.end]) { out.push(.Markdown(range)) }
+}
+
+/// The line that closes a container opened with `colons` colons, from the line `from` on:
+/// containers inside, declared or not, close with their own fences. A container nothing closes runs
+/// to `to`, the end of what holds it.
+priv fn closing_line(source: str, lines: Vec<Line>, from: u64, to: u64, colons: u64) -> u64 {
+    let nested: Vec<u64> = []
+    let fence: Option<Fence> = .None
+    for i in from..to {
+        let text = source[lines[i].start..lines[i].end]
+        if fence is .Some(open) {
+            if fence_closes(text, open) { fence = .None }
+        } else if fence_opens(text) is .Some(open) {
+            fence = .Some(open)
+        } else if directive(text) is .Some(d) {
+            nested.push(d.colons)
+        } else if closing_colons(text) is .Some(n) {
+            if nested.len() > 0 && n >= nested[nested.len() - 1] {
+                let _ = nested.try_pop()
+            } else if n >= colons {
+                return i
+            }
+        }
+    }
+    to
+}
+
+/// An opening line: `:::name[label]{attributes}`.
+priv struct Directive { colons: u64, name: str, label: Option<str>, attributes: str }
+
+/// The opening line `line` is.
+priv fn directive(line: str) -> Option<Directive> {
+    let indent = run_of(line, 0, ' ')
+    let colons = run_of(line, indent, ':')
+    if indent > 3 || colons < 3 { return .None }
+    let start = text_start(line, indent + colons)
+    let at = start
+    while at < line.len() {
+        let b = line.byte(at)
+        if !is_ascii_letter(b) && (at == start || !(is_ascii_digit(b) || b == '-' || b == '_')) { break }
+        at += 1
+    }
+    if at == start { return .None }
+    let name = cut(line, start, at)
+    let label: Option<str> = .None
+    if byte_is(line, at, '[') {
+        let end = find_byte(line, at, ']')
+        if end == line.len() { return .None }
+        label = .Some(cut(line, at + 1, end))
+        at = end + 1
+    }
+    let attributes = ""
+    let brace = text_start(line, at)
+    if byte_is(line, brace, '{') {
+        let end = find_byte(line, brace, '}')
+        if end == line.len() { return .None }
+        attributes = cut(line, brace + 1, end)
+        at = end + 1
+    }
+    if text_start(line, at) < line.len() { return .None }
+    .Some(Directive { colons, name: move name, label: move label, attributes: move attributes })
+}
+
+/// The number of colons of a closing line (`:::`).
+priv fn closing_colons(line: str) -> Option<u64> {
+    let indent = run_of(line, 0, ' ')
+    let colons = run_of(line, indent, ':')
+    if indent > 3 || colons < 3 || text_start(line, indent + colons) < line.len() { .None } else { .Some(colons) }
+}
+
+/// `{key=value key2="v 2" .class #id flag}` read.
+priv fn read_attributes(source: str) -> Vec<Attribute> {
+    let out: Vec<Attribute> = []
+    let classes = ""
+    let at = text_start(source, 0)
+    while at < source.len() {
+        let start = at
+        while at < source.len() && source.byte(at) != '=' && !is_space(std.text.scalar_at(source, at)) { at += char_len(std.text.scalar_at(source, at)) }
+        let key = cut(source, start, at)
+        let value = ""
+        at = text_start(source, at)
+        if byte_is(source, at, '=') {
+            at = text_start(source, at + 1)
+            if byte_is(source, at, '"') || byte_is(source, at, '\'') {
+                let end = find_byte(source, at + 1, source.byte(at))
+                value = cut(source, at + 1, end)
+                at = std.num.min<u64>(end + 1, source.len())
+            } else {
+                let from = at
+                while at < source.len() && !is_space(std.text.scalar_at(source, at)) { at += char_len(std.text.scalar_at(source, at)) }
+                value = cut(source, from, at)
+            }
+        }
+        at = text_start(source, at)
+        if key.starts_with(".") {
+            if key.len() > 1 {
+                if !classes.is_empty() { classes.push(" ") }
+                classes.push(key[1..key.len()])
+            }
+        } else if key.starts_with("#") {
+            if key.len() > 1 { put_attribute(mut out, "id", key[1..key.len()]) }
+        } else if !key.is_empty() {
+            put_attribute(mut out, key, value)
+        }
+    }
+    if !classes.is_empty() { put_attribute(mut out, "class", classes) }
+    move out
+}

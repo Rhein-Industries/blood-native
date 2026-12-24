@@ -1,0 +1,239 @@
+// Ported from nsh crates/nsh-base/src/text_view/highlight.rs and crates/nsh-base/src/syntax.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// The colors of the code in code blocks. [[highlight_code]] reads a whole block; a [[CodeHighlighter]]
+/// follows one that is still being written, reading again only the lines that may have changed.
+///
+/// Blood's `syntax` package reads Rust, TypeScript, Python, C, SQL, shells, JSON and diffs. More than
+/// forty other languages are read more roughly, by their words and strings; the rest has no colors.
+namespace markup
+
+/// What a run of code is. Names, symbols and white space of no special kind are in no run.
+@derive(Copy, Eq, Show)
+pub enum CodeToken {
+    Comment
+    /// Keywords, the words of operators (`as`, `typeof`) and the headings of Markdown among them.
+    Keyword
+    /// Strings and the added lines of a diff.
+    String
+    /// Numbers and constants (`true`, `null`).
+    Number
+    /// Names of functions and macros.
+    Title
+    /// Parameters, properties, attributes, keys and the variables of a shell.
+    Attribute
+    /// Types, tags and what else a language has built in.
+    Type
+    /// The removed lines of a diff.
+    Deletion
+    /// Bold and italic text of Markdown.
+    Bold
+    Italic
+}
+
+/// A run of code in bytes: `start` included, `end` not.
+@derive(Copy, Eq, Show)
+pub struct CodeRun { pub start: u64, pub end: u64, pub token: CodeToken }
+
+/// How the runs of a kind are drawn.
+@derive(Copy, Eq)
+pub struct CodeStyle {
+    /// `None` for the color of the code around it.
+    pub color: Option<style.Color> = .None
+    pub italic: bool = false
+    /// The weight of the font, `None` for that of the code around it.
+    pub weight: Option<u16> = .None
+}
+
+/// The styles of code; an app sets the ones that it has its own for.
+@derive(Eq)
+pub struct CodeTheme {
+    pub comment: CodeStyle
+    pub keyword: CodeStyle
+    pub string: CodeStyle
+    pub number: CodeStyle
+    pub title: CodeStyle
+    pub attribute: CodeStyle
+    pub kind: CodeStyle
+    pub deletion: CodeStyle
+}
+
+/// The styles on a light background.
+pub fn CodeTheme.light() -> CodeTheme { code_theme(0x6e7781, 0x8250df, 0x116329, 0x953800, 0x0550ae, 0x7d4e00, 0x0a7285, 0xcf222e) }
+
+/// The styles on a dark background.
+pub fn CodeTheme.dark() -> CodeTheme { code_theme(0x7d7a72, 0xc4a7ff, 0x9fd68a, 0xf5b27a, 0x82b8ff, 0xf0c674, 0x6fd3d8, 0xf87171) }
+
+priv fn code_theme(comment: u32, keyword: u32, string: u32, number: u32, title: u32, attribute: u32, kind: u32, deletion: u32) -> CodeTheme {
+    CodeTheme {
+        comment: CodeStyle { color: .Some(style.rgb(comment)), italic: true }
+        keyword: CodeStyle { color: .Some(style.rgb(keyword)) }
+        string: CodeStyle { color: .Some(style.rgb(string)) }
+        number: CodeStyle { color: .Some(style.rgb(number)) }
+        title: CodeStyle { color: .Some(style.rgb(title)) }
+        attribute: CodeStyle { color: .Some(style.rgb(attribute)) }
+        kind: CodeStyle { color: .Some(style.rgb(kind)) }
+        deletion: CodeStyle { color: .Some(style.rgb(deletion)) }
+    }
+}
+
+/// The style of `token`.
+pub fn CodeTheme.style(theme: CodeTheme, token: CodeToken) -> CodeStyle {
+    match token {
+        .Comment => theme.comment
+        .Keyword => theme.keyword
+        .String => theme.string
+        .Number => theme.number
+        .Title => theme.title
+        .Attribute => theme.attribute
+        .Type => theme.kind
+        .Deletion => theme.deletion
+        .Bold => CodeStyle { weight: .Some(700) }
+        .Italic => CodeStyle { italic: true }
+    }
+}
+
+/// The language that a fence's info string names: by the whole of it, else by its first word
+/// (`rust,ignore`, `ts title="a.ts"`), in any case. `None` for plain text and for a language that has no
+/// colors.
+pub fn code_language(info: str) -> Option<str> {
+    let text = trim_text(info)
+    if named_language(text) is .Some(name) { return .Some(owned(name)) }
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) != ',' {
+        let c = std.text.scalar_at(text, end)
+        if is_space(c) { break }
+        end += char_len(c)
+    }
+    if end < text.len() { named_language(text[0..end]) } else { .None }
+}
+
+priv fn named_language(name: str) -> Option<str> {
+    let known = known_name(name)
+    if LineReader.named(known) == .Code(.Plain) { .None } else { .Some(known) }
+}
+
+/// The colored runs of `code`, in order, none across a line break; none at all when `language` (see
+/// [[code_language]]) has no colors.
+pub fn highlight_code(language: str, code: str) -> Vec<CodeRun> {
+    let reader = CodeHighlighter.new(language)
+    reader.update(code)
+    move reader.runs
+}
+
+/// The colored runs of a code block that grows. Give it the code as it is now with
+/// [[CodeHighlighter.update]]; what is before the first change is not read again.
+pub struct CodeHighlighter {
+    priv language: Option<str>
+    priv code: str = ""
+    /// The runs of `code`.
+    pub runs: Vec<CodeRun> = []
+    /// Where the last line of `code` starts, the runs before it, and the reader's state there.
+    priv line: u64 = 0
+    priv settled: u64 = 0
+    priv state: LineReader
+    priv parts: Vec<CodePart> = []
+}
+
+/// Some lines of a block. A view that makes the text of each part on its own does so again only for a
+/// part with a new `version`.
+@derive(Copy, Eq, Show)
+pub struct CodePart { pub start: u64 = 0, pub end: u64 = 0, pub version: u64 = 0 }
+
+/// The first part of a block ends after a whole multiple of so many lines, the second after one of
+/// so many; the third has the lines still being written.
+priv const PART_LINES: [u64; 2] = [256, 16]
+
+pub fn CodeHighlighter.new(language: str) -> CodeHighlighter {
+    let name = code_language(language)
+    let state = LineReader.named(name ?? "")
+    CodeHighlighter { language: move name, state, parts: [CodePart {} for _ in 0..3] }
+}
+
+/// Reads the block as it is now.
+pub fn CodeHighlighter.update(mut h: CodeHighlighter, code: str) {
+    let same = common_start(h.code, code)
+    if same == code.len() && same == h.code.len() { return }
+    if same < h.line {
+        h.line = 0
+        h.settled = 0
+        h.state = LineReader.named(h.language ?? "")
+    }
+    h.code = owned(code)
+    h.update_parts(same)
+    if h.language is .None { return }
+    h.runs.truncate(h.settled)
+    let found: Vec<CodeRun> = []
+    let state = h.state
+    let at = h.line
+    loop {
+        let end = find_byte(code, at, '\n')
+        h.line = at
+        h.settled = h.runs.len()
+        h.state = state
+        found.clear()
+        // A line ends before the `\r` of a Windows line break.
+        let to = if end > at && code.byte(end - 1) == '\r' { end - 1 } else { end }
+        state.read(code[at..to], mut found)
+        for run in found { h.runs.push(CodeRun { start: at + run.start, end: at + run.end, token: run.token }) }
+        if end == code.len() { break }
+        at = end + 1
+    }
+}
+
+/// The block's lines in three parts that spell it, the first two of lines that have settled.
+pub fn CodeHighlighter.parts(h: CodeHighlighter) -> Vec<CodePart> { h.parts.clone() }
+
+/// The runs in `part`, their places counted from its start.
+pub fn CodeHighlighter.runs_in(h: CodeHighlighter, part: CodePart) -> Vec<CodeRun> {
+    let low: u64 = 0
+    let high = h.runs.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if h.runs[middle].end <= part.start { low = middle + 1 } else { high = middle }
+    }
+    let out: Vec<CodeRun> = []
+    while low < h.runs.len() && h.runs[low].start < part.end {
+        let run = h.runs[low]
+        out.push(CodeRun { start: run.start - part.start, end: run.end - part.start, token: run.token })
+        low += 1
+    }
+    move out
+}
+
+/// Cuts the block in parts again; the code is the same as before up to `same`. A part is the same
+/// while it and all before it read the same, for its colors are then the same too.
+priv fn CodeHighlighter.update_parts(mut h: CodeHighlighter, same: u64) {
+    let (first, second) = part_ends(h.code)
+    let ends = [first, second, h.code.len()]
+    let start: u64 = 0
+    for i in 0..3 {
+        let before = h.parts[i]
+        let kept = before.start == start && before.end == ends[i] && same >= ends[i]
+        h.parts[i] = CodePart { start, end: ends[i], version: if kept { before.version } else { before.version + 1 } }
+        start = ends[i]
+    }
+}
+
+/// Where the first two parts of `code` end, 0 before they have a line.
+fn part_ends(code: str) -> (u64, u64) {
+    let (first, second): (u64, u64) = (0, 0)
+    let lines: u64 = 0
+    let at = find_byte(code, 0, '\n')
+    while at < code.len() {
+        lines += 1
+        if lines % PART_LINES[0] == 0 { first = at + 1 }
+        if lines % PART_LINES[1] == 0 { second = at + 1 }
+        at = find_byte(code, at + 1, '\n')
+    }
+    (first, second)
+}
+
+/// How many bytes `a` and `b` start with in common.
+priv fn common_start(a: str, b: str) -> u64 {
+    // What a block that grows and one that stays the same have in common is all of it.
+    if b.starts_with(a) { return a.len() }
+    let most = std.num.min<u64>(a.len(), b.len())
+    let at: u64 = 0
+    while at < most && a.byte(at) == b.byte(at) { at += 1 }
+    at
+}

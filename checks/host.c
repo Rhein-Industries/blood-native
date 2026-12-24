@@ -1,0 +1,940 @@
+/* Drives the GTK host without the core: buffers that are cut short or make no sense, views that go
+ * away while something happens to them, calls after the end, and memory over many updates.
+ * checks/host.sh builds this with the sanitizers and runs it. */
+#include "../desktop/host/gtk_host.h"
+#include <malloc.h>
+#include <stdio.h>
+
+static int failed, passed;
+
+static void check(gboolean ok, const char *name) {
+    if (ok) passed++; else failed++;
+    fprintf(stderr, "%s  %s (%.0f ms)\n", ok ? "ok  " : "FAIL", name, bn_now());
+}
+
+/* Complaints of GTK count as failures. GSK complains about views that are too large to draw, which
+ * the numbers here ask for. */
+static int complaints;
+
+static GLogWriterOutput on_log(GLogLevelFlags level, const GLogField *fields, gsize n, gpointer data) {
+    (void)data;
+    const char *domain = NULL, *text = "";
+    for (gsize i = 0; i < n; i++) {
+        if (strcmp(fields[i].key, "GLIB_DOMAIN") == 0) domain = fields[i].value;
+        if (strcmp(fields[i].key, "MESSAGE") == 0) text = fields[i].value;
+    }
+    if (!(level & (G_LOG_LEVEL_WARNING | G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_ERROR)) || !domain || strcmp(domain, "Gsk") == 0) return G_LOG_WRITER_HANDLED;
+    /* Lines far lower than their letters, which GTK mentions and then shows as asked. */
+    if (strstr(text, "reported baselines")) return G_LOG_WRITER_HANDLED;
+    if (complaints++ < 10) fprintf(stderr, "      %s: %s\n", domain, text);
+    if (g_getenv("BN_TRAP")) G_BREAKPOINT();
+    return G_LOG_WRITER_HANDLED;
+}
+
+/* ---- buffers ---- */
+
+static GByteArray *out;
+static GRand *dice;
+
+static void raw(const void *p, guint n) { g_byte_array_append(out, p, n); }
+static void u8(uint8_t x) { raw(&x, 1); }
+static void u16(uint16_t x) { raw(&x, 2); }
+static void u32(uint32_t x) { raw(&x, 4); }
+static void u64(uint64_t x) { raw(&x, 8); }
+static void f32(float x) { raw(&x, 4); }
+static void f64(double x) { raw(&x, 8); }
+static void str(const char *s) { u32((uint32_t)strlen(s)); raw(s, (guint)strlen(s)); }
+
+static void begin(void) { g_byte_array_set_size(out, 0); u32(BN_WIRE_VERSION); }
+/* Applies a copy of exactly `len` bytes, so that the sanitizer sees any read past them. */
+static uint32_t send(guint len) {
+    uint8_t *p = malloc(len ? len : 1);
+    if (len) memcpy(p, out->data, len);
+    uint32_t r = bn_apply(p, len);
+    free(p);
+    return r;
+}
+static uint32_t end(void) { u8(BN_OP_END); return send(out->len); }
+
+static uint32_t roll(uint32_t n) { return (uint32_t)g_rand_int_range(dice, 0, (gint32)n); }
+static gboolean one_in(uint32_t n) { return roll(n) == 0; }
+
+static gboolean quick; /* leaves out what takes long to draw */
+
+/* Mostly sizes that occur, now and then ones that do not. */
+static float number(void) {
+    static const float odd[] = {0, -1, 0.5f, 1e6f, -1e6f, 1e30f, -1e30f, 1e-30f, NAN, INFINITY, -INFINITY};
+    return !quick && one_in(20) ? odd[roll(G_N_ELEMENTS(odd))] : (float)g_rand_double_range(dice, 0, 300);
+}
+static const char *words(void) {
+    static const char *const all[] = {"", "x", "Hello", "several words that need more than one line", "Gr\xc3\xbc\xc3\x9f\x65", "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d", "a\nb\nc", "\xf0\x9f\x98\x80", "broken \xff\xc3 bytes", "<b>&amp;</b>", "\"; } * { color: red"};
+    return all[roll(G_N_ELEMENTS(all))];
+}
+
+static void style(void) {
+    u32(roll(2) ? g_rand_int(dice) : 0); f32(one_in(2) ? 0 : number()); u16((uint16_t)(roll(3) * 400)); u8((uint8_t)roll(2));
+    f32(one_in(2) ? 0 : number()); f32(one_in(3) ? number() : 0); u8((uint8_t)roll(5)); u8((uint8_t)roll(6)); u32(one_in(4) ? g_rand_int(dice) : 0);
+    static const char *const families[] = {"", "Serif", "monospace, \"No Such Font\"", "a;b{c}\\"};
+    str(families[roll(4)]);
+}
+
+static void stops(void) {
+    uint32_t n = roll(5);
+    u16((uint16_t)n);
+    for (uint32_t i = 0; i < n; i++) { u32(g_rand_int(dice)); f32(one_in(8) ? number() : (float)i / 4); }
+}
+
+static void look(void) {
+    uint32_t f = g_rand_int(dice) & 0x3fff;
+    if (!one_in(6)) f &= ~2048u; /* mostly to be seen */
+    if (quick || !one_in(8)) f &= ~512u; /* a blur takes long to draw */
+    u32(f);
+    if (f & 1) u32(g_rand_int(dice));
+    if (f & 2) { uint32_t n = roll(3); u16((uint16_t)n); while (n--) { u8((uint8_t)roll(4)); f32(number()); f32(0.5f); f32(number()); u8((uint8_t)roll(2)); stops(); } }
+    if (f & 4) for (int i = 0; i < 4; i++) f32(number());
+    if (f & 8) { u8((uint8_t)roll(5)); for (int i = 0; i < 4; i++) f32((float)roll(9)); for (int i = 0; i < 4; i++) u32(g_rand_int(dice)); }
+    if (f & 16) { uint32_t n = roll(4); u16((uint16_t)n); while (n--) { for (int i = 0; i < 4; i++) f32(!quick && one_in(50) ? number() : (float)roll(12)); u32(g_rand_int(dice)); u8((uint8_t)roll(2)); } }
+    if (f & 32) { u8((uint8_t)roll(4)); f32((float)roll(4)); f32((float)roll(4)); u32(g_rand_int(dice)); }
+    if (f & 64) f32(one_in(9) ? number() : 0.5f);
+    if (f & 256) { for (int i = 0; i < 9; i++) f32(i == 2 || i == 3 ? (float)roll(3) : number()); }
+    if (f & 512) f32(one_in(9) ? number() : 2);
+    if (f & 1024) u8((uint8_t)roll(30));
+    if (f & 8192) { f32(one_in(5) ? number() : 30); f32((float)roll(20)); u32(g_rand_int(dice) & 31); f32(0.4f); f32(0); f32(0.2f); f32(1); }
+}
+
+static void drawing(void) {
+    uint32_t n = roll(40);
+    u32(n);
+    while (n--) {
+        static const uint8_t numbers[] = {[3] = 2, [4] = 2, [5] = 1, [6] = 6, [11] = 4, [12] = 4, [13] = 4, [16] = 1, [19] = 1, [21] = 1, [40] = 2, [41] = 2, [42] = 4, [43] = 6, [45] = 5, [47] = 4, [48] = 8};
+        static const uint8_t ops[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49};
+        uint8_t op = ops[roll(G_N_ELEMENTS(ops))];
+        u8(op);
+        if (op == 8 || op == 10 || op == 17 || op == 18 || op == 22) { u8((uint8_t)roll(30)); continue; }
+        if (op == 14 || op == 15) {
+            uint8_t kind = (uint8_t)roll(4);
+            u8(kind);
+            if (!kind) { u32(g_rand_int(dice)); continue; }
+            for (int i = 0; i < (kind == 1 ? 4 : kind == 2 ? 6 : 3); i++) f32(number());
+            stops();
+            continue;
+        }
+        if (op == 20) { f32(number()); uint32_t k = roll(4); u16((uint16_t)k); while (k--) f32(number()); continue; }
+        if (op == 23) { f32(2); f32(2); f32((float)roll(12)); u32(g_rand_int(dice)); continue; }
+        if (op == 24) { style(); continue; }
+        if (op == 25) { u8((uint8_t)roll(4)); u8((uint8_t)roll(5)); continue; }
+        if (op == 26) { f32(number()); f32(number()); f32(one_in(2) ? number() : 0); u8((uint8_t)roll(2)); str(words()); continue; }
+        if (op == 27) { for (int i = 0; i < 8; i++) f32(number()); str("/nowhere.png"); continue; }
+        if (op == 44) { for (int i = 0; i < 5; i++) f32(number()); u8((uint8_t)roll(2)); continue; }
+        if (op == 46) { for (int i = 0; i < 7; i++) f32(number()); u8((uint8_t)roll(2)); continue; }
+        if (op < G_N_ELEMENTS(numbers)) for (int i = 0; i < numbers[op]; i++) f32(number());
+    }
+}
+
+/* A red point as a picture inside its address. */
+#define DOT "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
+
+static void content(uint32_t kind) {
+    GByteArray *whole = out;
+    out = g_byte_array_new();
+    switch (kind) {
+    case BN_KIND_TEXT: {
+        uint32_t n = roll(4);
+        u8((uint8_t)roll(5)); u32(roll(4)); u8(one_in(4)); u8((uint8_t)roll(2)); u32(n);
+        while (n--) { str(words()); str(one_in(4) ? "https://example.org/" : ""); style(); }
+        break;
+    }
+    case BN_KIND_IMAGE: u8((uint8_t)roll(6)); u32(one_in(3) ? g_rand_int(dice) : 0); f32((float)roll(3)); str(one_in(2) ? DOT : one_in(2) ? "data:broken" : "/nowhere.png"); break;
+    case BN_KIND_SCROLL: u8((uint8_t)roll(2)); u8((uint8_t)roll(2)); u8((uint8_t)roll(2)); break;
+    case BN_KIND_INPUT: u8((uint8_t)roll(9)); u8((uint8_t)roll(5)); u8((uint8_t)roll(2)); u8(one_in(5)); u32(one_in(3) ? roll(9) : 0); u32(g_rand_int(dice)); style(); str(words()); str(words()); break;
+    case BN_KIND_CANVAS: drawing(); break;
+    case BN_KIND_CONTROL: {
+        double v = one_in(9) ? (double)number() : g_rand_double(dice);
+        u8((uint8_t)roll(7)); f64(v); f64(one_in(9) ? (double)number() : 0); f64(one_in(9) ? (double)number() : 1); str(words());
+        break;
+    }
+    default: break;
+    }
+    GByteArray *part = out;
+    out = whole;
+    u32(part->len);
+    raw(part->data, part->len);
+    g_byte_array_unref(part);
+}
+
+static void access_of(void) {
+    uint32_t f = one_in(3) ? g_rand_int(dice) & 0xfff : 0;
+    u8((uint8_t)roll(52)); u32(f);
+    for (int i = 0; i < 4; i++) u8((uint8_t)roll(4));
+    str(words()); str(words()); str(words());
+    if (f & 256) u32(roll(7));
+    if (f & 512) { u32(roll(20)); u32(roll(20)); }
+    if (f & 1024) for (int i = 0; i < 3; i++) f64(number());
+    if (f & 2048) for (int i = 0; i < 3; i++) u64(roll(60));
+}
+
+enum { NODES = 60 };
+static uint32_t kinds[NODES]; /* what the last buffer said a node is */
+
+static void change(void) {
+    uint64_t id = roll(NODES);
+    switch (roll(20)) {
+    case 0: case 1: case 2: case 3: {
+        uint32_t kind = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 7);
+        kinds[id] = kind;
+        u8(BN_OP_CREATE); u64(id); u64(one_in(3) ? 0 : roll(NODES)); u64(one_in(2) ? 0 : roll(NODES)); u8((uint8_t)kind); u32(one_in(6) ? roll(3) : 0); u8((uint8_t)roll(50));
+        break;
+    }
+    case 4: u8(BN_OP_REMOVE); u64(id); break;
+    case 5: u8(BN_OP_MOVE); u64(id); u64(roll(NODES)); break;
+    case 6: case 7: case 8: u8(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32((float)roll(9)); break;
+    case 9: case 10: u8(BN_OP_LOOK); u64(id); look(); break;
+    case 11: case 12: case 13: u8(BN_OP_CONTENT); u64(id); content(one_in(30) ? roll(8) : kinds[id]); break;
+    case 14: case 15: u8(BN_OP_WANTS); u64(id); u32(g_rand_int(dice) & (one_in(5) ? 0x7fffff : 0xfff)); break;
+    case 16: u8(BN_OP_ACCESS); u64(id); access_of(); break;
+    case 17: u8(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
+    case 18:
+        switch (roll(5)) {
+        case 0: u8(BN_OP_FOCUS); u64(id); break;
+        case 1: u8(BN_OP_BLUR); break;
+        case 2: u8(BN_OP_REVEAL); u64(id); break;
+        case 3: u8(BN_OP_SCROLL_TO); u64(id); f32(number()); f32(number()); u8((uint8_t)roll(2)); break;
+        case 4: u8(BN_OP_SELECT); u64(id); u64(roll(9)); u64(one_in(4) ? G_MAXUINT64 : roll(9)); break;
+        }
+        break;
+    default:
+        if (one_in(4)) { u8(BN_OP_TITLE); str(words()); }
+        else if (one_in(20)) { u8(BN_OP_RESIZE); f32(100 + (float)roll(400)); f32(100 + (float)roll(400)); }
+        else if (one_in(10)) { u8(BN_OP_COPY); str(words()); }
+    }
+}
+
+/* ---- what the host does with them ---- */
+
+static int drain(double ms) {
+    int n = 0;
+    uint8_t head[BN_EVENT_HEAD];
+    while (bn_next(n ? 0 : ms)) { bn_read(head, sizeof head); n++; }
+    return n;
+}
+
+static void poke(void) {
+    static const uint32_t what[] = {BN_EV_PRESS, BN_EV_TEXT, BN_EV_NUMBER, BN_EV_FOCUS, BN_EV_SCROLL, BN_EV_HOVER, BN_EV_LINK, BN_PROBE_COMPOSE};
+    static const char *const keys[] = {"Tab", "Enter", " ", "Escape", "a", "ArrowDown", "ContextMenu"};
+    if (one_in(3)) { const char *k = keys[roll(G_N_ELEMENTS(keys))]; bn_probe(BN_EV_KEY, 0, one_in(3), 0, (const uint8_t *)k, strlen(k)); return; }
+    const char *t = one_in(2) ? "" : words();
+    bn_probe(what[roll(G_N_ELEMENTS(what))], roll(NODES), one_in(2), (double)roll(200), (const uint8_t *)t, strlen(t));
+}
+
+static void random_updates(uint32_t seeds, uint32_t updates) {
+    int unread = 0;
+    for (uint32_t s = 0; s < seeds; s++) {
+        g_rand_set_seed(dice, s);
+        for (uint32_t i = 0; i < updates; i++) {
+            begin();
+            for (uint32_t n = roll(30); n; n--) change();
+            if (!end()) unread++;
+            for (uint32_t n = roll(4); n; n--) poke();
+            if (one_in(30)) drain(one_in(4) ? 15 : 0);
+        }
+        begin();
+        for (uint64_t id = 0; id < NODES; id++) { u8(BN_OP_REMOVE); u64(id); }
+        end();
+        drain(0);
+    }
+    check(unread == 0, "random changes are read to their end");
+    check(bn_probe_dump(NULL, 0) == 0, "and nothing is left when all is removed");
+}
+
+static void cut_short(void) {
+    int wrong = 0, cuts = 0;
+    for (uint32_t s = 0; s < 6; s++) {
+        g_rand_set_seed(dice, 1000 + s);
+        begin();
+        for (int n = 0; n < 40; n++) change();
+        u8(BN_OP_END);
+        guint len = out->len;
+        /* A shorter one may only pass if it happens to end with an operation that is the end. */
+        for (guint k = 0; k < len; k += 1 + roll(3)) { if (send(k)) wrong++; cuts++; }
+        if (!send(len)) wrong++;
+        drain(0);
+    }
+    check(cuts > 1000 && wrong == 0, "a buffer that is cut short is refused");
+}
+
+static void broken_bytes(uint32_t buffers) {
+    for (uint32_t i = 0; i < buffers; i++) {
+        g_rand_set_seed(dice, 5000 + i);
+        begin();
+        if (one_in(4)) {
+            for (uint32_t n = roll(400); n; n--) u8((uint8_t)roll(one_in(2) ? 256 : 32));
+        } else {
+            for (int n = 0; n < 12; n++) change();
+            for (uint32_t n = 1 + roll(6); n; n--) out->data[4 + roll(out->len - 4)] = (uint8_t)roll(256);
+        }
+        end();
+        if (one_in(40)) drain(5);
+    }
+    /* Views with numbers that nobody knows are left now. */
+    bn_close();
+    check(bn_open((const uint8_t *)"Host", 4, 500, 400), "broken bytes do no harm");
+    g_byte_array_set_size(out, 0);
+    u32(BN_WIRE_VERSION + 1);
+    check(!end(), "another version is refused");
+    uint8_t few[3] = {1, 2, 3};
+    double got[3];
+    for (uint32_t k = 0; k < 9; k++) for (guint n = 0; n < 4; n++) bn_measure(k, few, n, NAN, -1, INFINITY, got, 3);
+    g_rand_set_seed(dice, 9);
+    for (uint32_t i = 0; i < 2000; i++) {
+        uint32_t kind = roll(8);
+        g_byte_array_set_size(out, 0);
+        content(kind);
+        guint len = one_in(2) ? out->len - 4 : roll(out->len - 3);
+        uint8_t *p = g_memdup2(out->data + 4, MAX(len, 1));
+        bn_measure(kind, p, len, number(), -1, number(), got, 3);
+        if (!(got[0] == got[0] && got[1] == got[1])) check(FALSE, "a size is a number");
+        g_free(p);
+    }
+    check(TRUE, "sizes of broken contents are numbers");
+}
+
+/* ---- one view at a time ---- */
+
+static void create(uint64_t id, uint64_t parent, uint64_t after, uint32_t kind, uint32_t layer) {
+    u8(BN_OP_CREATE); u64(id); u64(parent); u64(after); u8((uint8_t)kind); u32(layer); u8(0);
+    u8(BN_OP_FRAME); u64(id); f32(10); f32(10); f32(200); f32(120); f32(0); f32(0); f32(0); f32(0);
+}
+static void wants(uint64_t id, uint32_t w) { u8(BN_OP_WANTS); u64(id); u32(w); }
+static void remove_it(uint64_t id) { u8(BN_OP_REMOVE); u64(id); }
+static void field(uint64_t id, gboolean many, const char *text) {
+    u8(BN_OP_CONTENT); u64(id);
+    GByteArray *whole = out;
+    out = g_byte_array_new();
+    u8(0); u8(0); u8((uint8_t)many); u8(0); u32(0); u32(0x888888ff);
+    u32(0); f32(0); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
+    str("hint"); str(text);
+    GByteArray *part = out;
+    out = whole;
+    u32(part->len);
+    raw(part->data, part->len);
+    g_byte_array_unref(part);
+}
+
+typedef struct { uint8_t kind; uint64_t id; double a; char text[64]; } Got;
+/* The next event, or one of kind 0. */
+static Got next(double ms) {
+    Got g = {0};
+    size_t n = bn_next(ms);
+    if (!n) return g;
+    uint8_t *p = malloc(n);
+    bn_read(p, n);
+    memcpy(&g.kind, p, 1);
+    memcpy(&g.id, p + 1, 8);
+    memcpy(&g.a, p + 17, 8);
+    memcpy(g.text, p + BN_EVENT_HEAD, MIN(n - BN_EVENT_HEAD, sizeof g.text - 1));
+    free(p);
+    return g;
+}
+/* The next event of a view. */
+static Got next_of(uint64_t id) {
+    Got g;
+    while ((g = next(0)).kind) if (g.id == id) return g;
+    return g;
+}
+static uint32_t probe(uint32_t what, uint64_t id, double a, const char *t) { return bn_probe(what, id, a, 0, (const uint8_t *)t, strlen(t)); }
+static char *views(void) {
+    static char text[4096];
+    size_t n = bn_probe_dump((uint8_t *)text, sizeof text - 1);
+    text[MIN(n, sizeof text - 1)] = 0;
+    return text;
+}
+
+static void events_of_the_gone(void) {
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_PRESS | BN_WANTS_FOCUS | BN_FOCUSABLE | BN_WANTS_HOVER | BN_WANTS_ACTIVE); end();
+    drain(30);
+    check(probe(BN_EV_PRESS, 1, 0, "") && next_of(1).kind == BN_EV_PRESS, "a press arrives");
+    probe(BN_EV_PRESS, 1, 0, "");
+    probe(BN_EV_FOCUS, 1, 0, "");
+    begin(); remove_it(1); end();
+    check(next_of(1).kind == 0, "an event of a view that is gone does not arrive");
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_PRESS | BN_FOCUSABLE | BN_WANTS_FOCUS); end();
+    probe(BN_EV_PRESS, 1, 0, "");
+    begin(); remove_it(1); create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_PRESS); end();
+    check(next_of(1).kind == 0, "nor does it for a new view with its number");
+    begin(); wants(1, BN_WANTS_PRESS | BN_DISABLED); end();
+    check(!probe(BN_EV_PRESS, 1, 0, "") && next_of(1).kind == 0, "a disabled view cannot be pressed");
+    begin(); remove_it(1); end();
+}
+
+static void focus_on_the_way_out(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0);
+    create(2, 1, 0, BN_KIND_INPUT, 0); field(2, FALSE, "first"); wants(2, BN_WANTS_FOCUS | BN_FOCUSABLE);
+    create(3, 1, 2, BN_KIND_INPUT, 0); field(3, TRUE, "second"); wants(3, BN_WANTS_FOCUS | BN_FOCUSABLE);
+    u8(BN_OP_FOCUS); u64(2);
+    end();
+    Got g = next_of(2);
+    check(g.kind == BN_EV_FOCUS && g.a == 1, "a field that is given the focus says so");
+    probe(BN_EV_TEXT, 2, 0, "!");
+    begin(); remove_it(2); end();
+    check(next_of(2).kind == 0 && next_of(3).kind == 0, "a field that goes away with the focus says nothing and passes it to nobody");
+    check(!strstr(views(), "[focus]"), "so that nothing has the focus");
+    begin(); u8(BN_OP_FOCUS); u64(3); end();
+    check(next_of(3).kind == BN_EV_FOCUS, "the text area takes it");
+    begin(); wants(3, BN_WANTS_FOCUS | BN_DISABLED); end();
+    check(!strstr(views(), "[focus]"), "a disabled field does not keep it");
+    begin(); remove_it(1); end();
+    drain(0);
+}
+
+static void composing(gboolean many) {
+    begin(); create(1, 0, 0, BN_KIND_INPUT, 0); field(1, many, "ni"); wants(1, BN_WANTS_FOCUS | BN_FOCUSABLE); u8(BN_OP_FOCUS); u64(1); end();
+    drain(20);
+    probe(BN_PROBE_COMPOSE, 1, 0, "hao");
+    begin(); field(1, many, "other"); end();
+    drain(20);
+    check(strstr(views(), " ni|") != NULL, "while an input method is at work the text stays");
+    probe(BN_PROBE_COMPOSE, 1, 0, "");
+    drain(20);
+    check(strstr(views(), " other|") != NULL, "and takes what the app wants once that is over");
+    probe(BN_PROBE_COMPOSE, 1, 0, "x");
+    begin(); field(1, many, "stale"); end();
+    probe(BN_PROBE_COMPOSE, 1, 0, "");
+    probe(BN_EV_TEXT, 1, 0, "Y");
+    char *now = g_strdup(views());
+    drain(20);
+    check(strstr(now, "Y") && !strstr(views(), "stale"), "unless the user has typed more by then");
+    g_free(now);
+    probe(BN_PROBE_COMPOSE, 1, 0, "x");
+    begin(); field(1, many, "late"); end();
+    probe(BN_PROBE_COMPOSE, 1, 0, "");
+    begin(); remove_it(1); end();
+    drain(20);
+    check(*views() == 0, "a field may go away in between");
+}
+
+/* The user is a letter ahead of the app. */
+static void typing_ahead(gboolean many) {
+    begin(); create(1, 0, 0, BN_KIND_INPUT, 0); field(1, many, ""); end();
+    drain(0);
+    probe(BN_EV_TEXT, 1, 0, "a");
+    Got g = next_of(1);
+    probe(BN_EV_TEXT, 1, 0, "b");
+    begin(); field(1, many, g.text); end();
+    check(strcmp(g.text, "a") == 0 && strstr(views(), " ab|"), "an answer to an older text does not take away a newer letter");
+    g = next_of(1);
+    begin(); field(1, many, "AB"); end();
+    check(strcmp(g.text, "ab") == 0 && strstr(views(), " AB|") && next_of(1).kind == 0, "the app's own change is no event");
+    begin(); remove_it(1); end();
+    drain(0);
+}
+
+static void modal(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_PRESS | BN_FOCUSABLE);
+    create(2, 0, 1, BN_KIND_VIEW, 1); wants(2, BN_MODAL);
+    create(3, 2, 0, BN_KIND_VIEW, 0); wants(3, BN_WANTS_PRESS);
+    end();
+    drain(0);
+    check(!probe(BN_EV_PRESS, 1, 0, "") && probe(BN_EV_PRESS, 3, 0, ""), "nothing below a modal overlay can be pressed");
+    drain(0);
+    probe(BN_EV_KEY, 0, 0, "Escape");
+    check(next(0).kind == BN_EV_DISMISS, "Escape asks to close it");
+    begin(); wants(2, 0); end();
+    check(probe(BN_EV_PRESS, 1, 0, ""), "once it is not modal the page can be pressed again");
+    begin(); remove_it(1); remove_it(2); end();
+    drain(0);
+}
+
+static void ends(void) {
+    for (int i = 0; i < 5; i++) {
+        begin();
+        create(1, 0, 0, BN_KIND_SCROLL, 0);
+        create(2, 1, 0, BN_KIND_INPUT, 0); field(2, i % 2, "text"); wants(2, BN_WANTS_FOCUS | BN_FOCUSABLE | BN_WANTS_SELECT);
+        create(3, 1, 2, BN_KIND_VIEW, 0); wants(3, 0xfff);
+        u8(BN_OP_EXTENT); u64(1); f32(100); f32(5000);
+        u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32(900); u8(1);
+        u8(BN_OP_FOCUS); u64(2);
+        end();
+        bn_want_frame();
+        drain(i * 4);
+        probe(BN_PROBE_COMPOSE, 2, 0, "x");
+        begin(); field(2, i % 2, "held"); end();
+        probe(BN_PROBE_COMPOSE, 2, 0, "");
+        bn_close();
+        /* None of these has anything to act on now. */
+        begin(); create(1, 0, 0, BN_KIND_VIEW, 0);
+        if (end() || bn_next(0) || bn_probe(BN_EV_KEY, 0, 0, 0, (const uint8_t *)"a", 1) || bn_probe_dump(NULL, 0)) check(FALSE, "calls after the end do nothing");
+        bn_want_frame();
+        bn_close();
+        double got[3];
+        g_byte_array_set_size(out, 0);
+        content(BN_KIND_TEXT);
+        bn_measure(BN_KIND_TEXT, out->data + 4, out->len - 4, -1, -1, 100, got, 3);
+        if (!bn_open((const uint8_t *)"Again", 5, 300, 200)) check(FALSE, "a window opens again");
+        drain(5);
+    }
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); end();
+    check(strncmp(views(), "0 1 ", 4) == 0, "a window can be closed and opened again");
+    begin(); remove_it(1); end();
+}
+
+/* Each part of a look with numbers that an app gets wrong, such as after a division by nothing:
+ * drawing has to end, and soon. */
+static void extremes(void) {
+    static const float sizes[] = {0, 0.001f, 100, 5e4f, 1e7f}, numbers[] = {1e-6f, 40, 5e4f, 1e7f};
+    static const char *const parts[] = {"nothing", "gradients", "radius", "border", "shadow", "outline", "blur", "transform", "drawing"};
+    double worst = 0;
+    int slow = 0;
+    for (uint32_t part = 1; part < G_N_ELEMENTS(parts); part++) for (uint32_t i = 0; i < 5; i++) for (uint32_t k = 0; k < 4; k++) for (uint8_t kind = 0; kind < 6; kind++) {
+        float w = sizes[i], x = numbers[k];
+        if (part != 1 && part != 3 && part != 8 && kind > 1) continue;
+        begin();
+        create(1, 0, 0, part == 8 ? BN_KIND_CANVAS : BN_KIND_VIEW, 0);
+        u8(BN_OP_FRAME); u64(1); f32(5); f32(5); f32(w); f32(i % 2 ? w : 100); for (int n = 0; n < 4; n++) f32(0);
+        u8(BN_OP_LOOK); u64(1);
+        u32(1u | (part == 1 ? 2u : part == 2 ? 4u : part == 3 ? 12u : part == 4 ? 20u : part == 5 ? 36u : part == 6 ? 512u : part == 7 ? 256u : 0u));
+        u32(0x3060c0ff);
+        if (part == 1) { u16(1); u8(kind % 3); f32(x); f32(0.5f); f32(x); u8(kind > 2); u16(3); u32(0xff0000ff); f32(0); u32(0xff00ff); f32(k == 0 ? x : 0.5f); u32(0xffff); f32(1); }
+        if (part >= 2 && part <= 5) for (int n = 0; n < 4; n++) f32(part == 2 || kind > 2 ? x : 8);
+        if (part == 3) { u8(kind % 3); for (int n = 0; n < 4; n++) f32(kind > 2 ? 4 : x); for (int n = 0; n < 4; n++) u32(0x102030ff + (uint32_t)n * 0x20000000); }
+        if (part == 4) { u16(1); f32(2); f32(2); f32(kind ? x : 4); f32(kind ? 2 : x); u32(0x80); u8(kind); }
+        if (part == 5) { u8(0); f32(kind ? x : 2); f32(kind ? 2 : x); u32(0xff); }
+        if (part == 7) { f32(kind ? x : 0); f32(0); f32(kind ? 1 : x); f32(1); f32(kind ? x : 0); f32(0); f32(0); f32(0.5f); f32(0.5f); }
+        if (part == 6) f32(x);
+        if (part == 8) {
+            u8(BN_OP_CONTENT); u64(1);
+            guint at = out->len;
+            u32(0);
+            u32(6); u8(20); f32(0); u16(2); f32(kind > 2 ? x : 2); f32(kind > 2 ? x : 2); u8(16); f32(kind == 1 ? x : 2);
+            u8(44); f32(kind == 2 ? x : 20); f32(20); f32(kind == 0 ? x : 9); f32(0); f32(kind == 4 ? x : 6.3f); u8(0);
+            u8(9); u8(8); u8(0); u8(13); for (int n = 0; n < 4; n++) f32(x);
+            uint32_t len = out->len - at - 4;
+            memcpy(out->data + at, &len, 4);
+        }
+        end();
+        if (g_getenv("BN_SHOW")) fprintf(stderr, "      %s (%u) of %g on %g points\n", parts[part], kind, (double)x, (double)w);
+        double from = bn_now();
+        bn_want_frame();
+        while (next(8000).kind != BN_EV_FRAME && bn_now() - from < 8000) {}
+        drain(0);
+        double took = bn_now() - from;
+        worst = MAX(worst, took);
+        if (took > 5000 && slow++ < 20) fprintf(stderr, "      %s (%u) of %g on %g points took %.0f ms\n", parts[part], kind, (double)x, (double)w, took);
+        begin(); remove_it(1); end();
+    }
+    fprintf(stderr, "      the slowest took %.0f ms\n", worst);
+    check(!slow, "views with senseless numbers are drawn in time");
+}
+
+/* ---- memory ---- */
+
+static long resident(void) {
+    long pages = 0, all;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f || fscanf(f, "%ld %ld", &all, &pages) != 2) pages = 0;
+    if (f) fclose(f);
+    return pages * 4; /* KiB */
+}
+
+/* What is allocated, without the gaps that the allocator keeps. */
+static long in_use(void) {
+    struct mallinfo2 m = mallinfo2();
+    return (long)((m.uordblks + m.hblkhd) / 1024);
+}
+
+/* Without drawing, what is in use has to stay the same to the end. Drawing fills the caches of Cairo
+ * and Pango for a long time, so there only the size of the process is looked at. */
+static void many_updates(uint32_t updates, gboolean drawn) {
+    long at[5], used[5];
+    quick = TRUE;
+    for (uint32_t i = 0; i < updates; i++) {
+        g_rand_set_seed(dice, i % 200);
+        begin();
+        for (uint64_t id = 1; id < 25; id++) {
+            uint32_t kind = roll(7);
+            create(id, id > 4 && one_in(3) ? 1 : 0, 0, id == 1 ? BN_KIND_VIEW : kind, 0);
+            u8(BN_OP_LOOK); u64(id); look();
+            u8(BN_OP_CONTENT); u64(id); content(id == 1 ? BN_KIND_VIEW : kind);
+            wants(id, g_rand_int(dice) & 0xfff);
+            u8(BN_OP_ACCESS); u64(id); access_of();
+        }
+        u8(BN_OP_FOCUS); u64(1 + roll(24));
+        end();
+        poke();
+        if (drawn) drain(i % 10 ? 0 : 15);
+        begin();
+        for (uint64_t id = 1; id < 25; id++) remove_it(id);
+        end();
+        drain(0);
+        if (i % (updates / 5) == updates / 5 - 1) {
+            uint32_t fifth = i / (updates / 5);
+            at[fifth] = resident();
+            used[fifth] = in_use();
+            fprintf(stderr, "      %u updates: %ld KiB resident, %ld KiB in use (%.0f ms)\n", i + 1, at[fifth], used[fifth], bn_now());
+        }
+    }
+    if (drawn) check(at[4] - at[1] < at[1] / 20, "memory levels off while the views are drawn");
+    else check(used[4] - used[1] < used[1] / 200, "views that come and go leave nothing behind");
+}
+
+/* ---- drawings ---- */
+
+enum { SIDE = 40 };
+static cairo_surface_t *paper;
+static uint32_t steps;
+
+static void op(uint8_t code) { u8(code); steps++; }
+static void begin_drawing(void) { g_byte_array_set_size(out, 0); steps = 0; u32(0); }
+
+/* Paints what `out` holds on new paper. The bytes have to be read to their end, not less nor more. */
+static gboolean painted(void) {
+    if (paper) cairo_surface_destroy(paper);
+    paper = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, SIDE, SIDE);
+    cairo_t *cr = cairo_create(paper);
+    BnIn in = {out->data, out->data + out->len, 0};
+    bn_canvas_paint(cr, &in, bn_pango(), (GdkRGBA){0, 0, 0, 1});
+    gboolean fine = !in.bad && in.p == in.end && cairo_status(cr) == CAIRO_STATUS_SUCCESS;
+    if (!fine) fprintf(stderr, "      bad %d, %td bytes left, %s\n", in.bad, in.end - in.p, cairo_status_to_string(cairo_status(cr)));
+    cairo_destroy(cr);
+    cairo_surface_flush(paper);
+    return fine;
+}
+
+static gboolean draw_it(void) { memcpy(out->data, &steps, 4); return painted(); }
+
+/* Red, green, blue and alpha, as the wire has them. The colors are already dimmed by the alpha. */
+static uint32_t at(int x, int y) {
+    uint32_t c;
+    memcpy(&c, cairo_image_surface_get_data(paper) + y * cairo_image_surface_get_stride(paper) + x * 4, 4);
+    return c << 8 | c >> 24;
+}
+
+static gboolean about(uint32_t c, uint32_t want) {
+    for (int i = 0; i < 32; i += 8) if (abs((int)(c >> i & 255) - (int)(want >> i & 255)) > 2) return FALSE;
+    return TRUE;
+}
+
+static void points(uint8_t code, int n, const float *x) { op(code); for (int i = 0; i < n; i++) f32(x[i]); }
+#define P(code, ...) points(code, sizeof((float[]){__VA_ARGS__}) / 4, (float[]){__VA_ARGS__})
+static void fill_with(uint32_t c) { op(14); u8(0); u32(c); }
+static void stroke_with(uint32_t c, float width) { op(15); u8(0); u32(c); P(16, width); }
+static void fill(uint8_t rule) { op(8); u8(rule); }
+
+static const uint32_t RED = 0xff0000ff, BLUE = 0x0000ffff;
+
+static void lines(void) {
+    begin_drawing();
+    stroke_with(RED, 4);
+    op(7); P(40, 8, 20); P(41, 32, 20); op(9);
+    check(draw_it() && at(20, 19) == RED && at(20, 23) == 0 && at(6, 20) == 0, "a line has its color, width and ends");
+    begin_drawing();
+    stroke_with(RED, 6);
+    op(17); u8(1); op(18); u8(1);
+    op(7); P(40, 8, 20); P(41, 32, 20); op(9);
+    check(draw_it() && at(6, 20) == RED && at(3, 20) == 0, "round ends");
+    begin_drawing();
+    stroke_with(RED, 4);
+    op(20); f32(0); u16(2); f32(8); f32(6);
+    op(7); P(40, 4, 20); P(41, 36, 20); op(9);
+    check(draw_it() && at(8, 20) == RED && at(15, 20) == 0 && at(22, 20) == RED && at(29, 20) == 0, "dashes");
+}
+
+static void fills(void) {
+    begin_drawing();
+    P(21, 0.5f); fill_with(RED); P(11, 5, 5, 20, 20);
+    P(21, 1); fill_with(BLUE); P(11, 28, 28, 8, 8);
+    check(draw_it() && about(at(10, 10), 0x80000080) && at(30, 30) == BLUE && at(26, 26) == 0, "a faint area, and none after it");
+    begin_drawing();
+    fill_with(RED); P(11, 0, 0, 40, 40);
+    op(22); u8(6); P(21, 0.5f); P(11, 0, 0, 20, 40);
+    check(draw_it() && about(at(10, 10), 0x80000080) && at(30, 10) == RED, "a faint eraser takes away half");
+    begin_drawing();
+    fill_with(RED); P(11, 0, 0, 40, 40); P(13, 10, 10, 10, 10);
+    check(draw_it() && at(15, 15) == 0 && at(5, 5) == RED, "clearing");
+    for (uint8_t rule = 0; rule < 2; rule++) {
+        begin_drawing();
+        fill_with(RED);
+        op(7); P(47, 5, 5, 30, 30); P(47, 15, 15, 10, 10); fill(rule);
+        check(draw_it() && at(8, 8) == RED && at(20, 20) == (rule ? 0 : RED), rule ? "an area with a hole" : "an area in an area");
+    }
+    begin_drawing();
+    op(14); u8(1); f32(0); f32(0); f32(40); f32(0); u16(2); u32(RED); f32(0); u32(BLUE); f32(1);
+    P(11, 0, 0, 40, 40);
+    check(draw_it() && at(1, 20) >> 24 > 230 && (at(38, 20) >> 8 & 255) > 230 && about(at(19, 20), 0x82007dff), "from one color to the other");
+    begin_drawing();
+    op(14); u8(3); f32(0); f32(0.5f); f32(0.5f); u16(2); u32(RED); f32(0); u32(BLUE); f32(1);
+    P(4, 40, 40); P(11, 0, 0, 1, 1);
+    check(draw_it() && at(38, 22) >> 24 > 245 && about(at(19, 1), 0x4000bfff) && (at(38, 18) >> 8 & 255) > 240, "from one color to the other around a point");
+    begin_drawing();
+    op(23); f32(10); f32(10); f32(0); u32(0x00000080);
+    fill_with(RED); P(11, 5, 5, 15, 15);
+    check(draw_it() && at(10, 10) == RED && about(at(25, 25), 0x80) && at(35, 35) == 0, "a shadow");
+}
+
+static void shapes(void) {
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(44, 20, 20, 15, 0, 20); u8(0); fill(0);
+    check(draw_it() && at(20, 20) == RED && at(20, 6) == RED && at(8, 8) == 0, "more than a turn is a circle");
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(44, 20, 20, 15, 0, (float)G_PI); u8(1); fill(0);
+    check(draw_it() && at(20, 10) == RED && at(20, 30) == 0, "half a circle, against the clock");
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(46, 20, 20, 18, 6, (float)G_PI / 2, 0, 7); u8(0); fill(0);
+    check(draw_it() && at(20, 5) == RED && at(5, 20) == 0, "a turned ellipse");
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(48, 0, 0, 40, 40, 20, 0, 0, 0); fill(0);
+    check(draw_it() && at(2, 2) == 0 && at(37, 2) == RED && at(37, 37) == RED, "one round corner");
+    begin_drawing();
+    stroke_with(RED, 4);
+    op(7); P(40, 0, 4); P(45, 36, 4, 36, 40, 20); P(41, 36, 40); op(9);
+    check(draw_it() && at(8, 4) == RED && at(30, 10) == RED && at(36, 4) == 0 && at(36, 34) == RED, "a line around a corner");
+    begin_drawing();
+    stroke_with(RED, 3);
+    op(7); P(40, 2, 2); P(42, 38, 2, 38, 38); op(9);
+    op(7); P(40, 2, 38); P(43, 2, 38, 2, 38, 18, 22); op(49); op(9);
+    check(draw_it() && at(29, 11) == RED && at(20, 20) == 0 && at(10, 30) == RED, "curves");
+}
+
+static void states(void) {
+    begin_drawing();
+    fill_with(RED);
+    op(1); fill_with(BLUE); P(3, 20, 0); P(4, 2, 2); P(11, 0, 0, 5, 5); op(2);
+    P(11, 0, 30, 5, 5);
+    check(draw_it() && at(29, 9) == BLUE && at(31, 9) == 0 && at(2, 32) == RED && at(2, 2) == 0, "what was saved comes back");
+    begin_drawing();
+    fill_with(RED);
+    P(6, 0, 1, -1, 0, 40, 0); P(11, 0, 0, 10, 20);
+    check(draw_it() && at(30, 5) == RED && at(5, 5) == 0 && at(30, 15) == 0, "a matrix");
+    begin_drawing();
+    fill_with(RED);
+    op(1); op(7); P(47, 0, 0, 20, 40); op(10); u8(0); P(11, 0, 0, 40, 20); op(2);
+    P(11, 30, 30, 5, 5);
+    check(draw_it() && at(10, 10) == RED && at(30, 10) == 0 && at(32, 32) == RED, "a clip ends with what was saved");
+    /* What draws at once leaves the path that is being made alone. */
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(47, 0, 0, 10, 10);
+    P(11, 30, 0, 5, 5);
+    P(27, 0, 0, 1, 1, 15, 15, 10, 10); str(DOT);
+    op(26); f32(0); f32(30); f32(0); u8(0); str("i");
+    fill_with(BLUE); fill(0);
+    check(draw_it() && at(5, 5) == BLUE && at(32, 2) == RED && at(20, 20) != 0 && at(20, 20) != BLUE && at(12, 12) == 0, "a picture in the middle of a path");
+}
+
+static void writing(void) {
+    int left = 0, right = 0;
+    begin_drawing();
+    op(24); u32(RED); f32(14); u16(700); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
+    fill_with(RED);
+    op(25); u8(2); u8(1);
+    op(26); f32(20); f32(5); f32(0); u8(0); str("mm");
+    gboolean fine = draw_it();
+    for (int y = 0; y < SIDE; y++) for (int x = 0; x < SIDE; x++) if (at(x, y) & 255) { if (x < 20) left++; else right++; }
+    check(fine && left > 30 && right < 5, "a text ends where it should");
+}
+
+static void drawings(uint32_t random) {
+    lines();
+    fills();
+    shapes();
+    states();
+    writing();
+    int misread = 0;
+    for (uint32_t i = 0; i < random; i++) {
+        g_rand_set_seed(dice, i);
+        g_byte_array_set_size(out, 0);
+        drawing();
+        double from = bn_now();
+        gboolean fine = painted();
+        if (!fine) misread++;
+        if (fine && bn_now() - from < 1000) continue;
+        fprintf(stderr, "      drawing %u took %.0f ms\n", i, bn_now() - from);
+        if (!g_getenv("BN_KEEP")) continue;
+        char *path = g_strdup_printf("%s/drawing-%u", g_getenv("BN_KEEP"), i);
+        g_file_set_contents(path, (const char *)out->data, out->len, NULL);
+        g_free(path);
+    }
+    check(misread == 0, "random drawings are read to their end");
+    cairo_surface_destroy(paper);
+    paper = NULL;
+}
+
+/* ---- speed ---- */
+
+static void label(uint64_t id, const char *text) {
+    u8(BN_OP_CONTENT); u64(id);
+    u32(1 + 4 + 1 + 1 + 4 + 4 + (uint32_t)strlen(text) + 4 + 4 + 4 + 2 + 1 + 4 + 4 + 1 + 1 + 4 + 4);
+    u8(0); u32(0); u8(0); u8(1); u32(1); str(text); str("");
+    u32(0x202020ff); f32(14); u16(400); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
+}
+
+/* Where in a box 300 points wide a text begins, seen from the left, and where it ends. */
+static void reach_of(const char *text, uint8_t align, int *from, int *to) {
+    begin();
+    label(1, text);
+    guint at = 4 + 1 + 8 + 4; /* the version, the operation, the view and the length */
+    out->data[at] = align;
+    BnIn in = {out->data + at, out->data + out->len, 0};
+    PangoLayout *l = bn_text_layout(bn_pango(), &in, NULL, 300, NULL);
+    PangoRectangle r;
+    pango_layout_get_pixel_extents(l, NULL, &r);
+    *from = r.x;
+    *to = r.x + r.width;
+    g_object_unref(l);
+}
+
+/* Texts begin at the side where the window's language does, whatever they are written in. */
+static void sides(void) {
+    static const char *const texts[] = {"Open the file", "\u05e4\u05ea\u05d7 \u05e7\u05d5\u05d1\u05e5", "123"};
+    GtkTextDirection usual = gtk_widget_get_default_direction();
+    for (int rtl = 0; rtl < 2; rtl++) {
+        gtk_widget_set_default_direction(rtl ? GTK_TEXT_DIR_RTL : GTK_TEXT_DIR_LTR);
+        bn_pango_reset();
+        gboolean fine = TRUE;
+        for (guint i = 0; i < G_N_ELEMENTS(texts); i++) {
+            int from, to;
+            reach_of(texts[i], BN_ALIGN_START, &from, &to);
+            fine = fine && (rtl ? to >= 299 && from > 150 : from == 0 && to < 150);
+            reach_of(texts[i], BN_ALIGN_END, &from, &to);
+            fine = fine && (rtl ? from == 0 && to < 150 : to >= 299 && from > 150);
+        }
+        check(fine, rtl ? "texts begin at the right in a window that is read from there" : "texts begin at the left");
+    }
+    gtk_widget_set_default_direction(usual);
+    bn_pango_reset();
+}
+
+/* Applies the buffer, waits for the frame, and returns how long both took. */
+static double shown_after(void) {
+    double from = bn_now();
+    end();
+    bn_want_frame();
+    while (next(5000).kind != BN_EV_FRAME) {}
+    /* A second one comes only when the first is drawn. */
+    bn_want_frame();
+    while (next(5000).kind != BN_EV_FRAME) {}
+    return bn_now() - from;
+}
+
+/* A list of 10,000 rows with a text in each. */
+static void speed(void) {
+    enum { ROWS = 10000 };
+    begin();
+    create(1, 0, 0, BN_KIND_SCROLL, 0);
+    u8(BN_OP_CONTENT); u64(1); u32(3); u8(0); u8(1); u8(1);
+    u8(BN_OP_EXTENT); u64(1); f32(200); f32(ROWS * 20);
+    for (uint32_t i = 0; i < ROWS; i++) {
+        uint64_t row = 10 + i * 2;
+        create(row, 1, i ? row - 2 : 0, BN_KIND_VIEW, 0);
+        create(row + 1, row, 0, BN_KIND_TEXT, 0);
+        u8(BN_OP_FRAME); u64(row); f32(0); f32((float)i * 20); f32(200); f32(20); for (int n = 0; n < 4; n++) f32(0);
+        u8(BN_OP_FRAME); u64(row + 1); f32(4); f32(0); f32(190); f32(20); for (int n = 0; n < 4; n++) f32(0);
+        char t[32];
+        g_snprintf(t, sizeof t, "Row %u", i);
+        label(row + 1, t);
+    }
+    fprintf(stderr, "      20001 views: first frame %.1f ms\n", shown_after());
+    double change = 0, scroll = 0;
+    for (uint32_t i = 0; i < 20; i++) {
+        begin(); label(11, i % 2 ? "Changed" : "Again"); change += shown_after() / 20;
+        begin(); u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32((float)(i + 1) * 37); u8(0); scroll += shown_after() / 20;
+    }
+    fprintf(stderr, "      a change %.1f ms, a step of scrolling %.1f ms, each with two frames\n", change, scroll);
+    double from = bn_now();
+    begin(); remove_it(1); end();
+    fprintf(stderr, "      removing all %.1f ms\n", bn_now() - from);
+    check(*views() == 0, "a long list comes and goes");
+}
+
+static void frame(uint64_t id, float x, float y, float w, float h) { u8(BN_OP_FRAME); u64(id); f32(x); f32(y); f32(w); f32(h); for (int n = 0; n < 4; n++) f32(0); }
+
+/* The color the window shows there, near its corner. */
+static uint32_t seen(int x, int y) {
+    GdkPaintable *window = gtk_widget_paintable_new(GTK_WIDGET(bn_stage));
+    GtkSnapshot *snap = gtk_snapshot_new();
+    gdk_paintable_snapshot(window, snap, 500, 400);
+    GskRenderNode *node = gtk_snapshot_free_to_node(snap);
+    paper = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, SIDE, SIDE);
+    cairo_t *cr = cairo_create(paper);
+    if (node) { gsk_render_node_draw(node, cr); gsk_render_node_unref(node); }
+    cairo_destroy(cr);
+    cairo_surface_flush(paper);
+    uint32_t c = at(x, y);
+    cairo_surface_destroy(paper);
+    paper = NULL;
+    g_object_unref(window);
+    return c;
+}
+
+/* What was below the edge of a list shows as soon as the list gets taller. */
+static void more_room(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_SCROLL, 0);
+    u8(BN_OP_CONTENT); u64(1); u32(3); u8(0); u8(1); u8(1);
+    u8(BN_OP_EXTENT); u64(1); f32(60); f32(400);
+    frame(1, 0, 0, 60, 15);
+    for (uint64_t row = 2; row < 22; row++) {
+        create(row, 1, row > 2 ? row - 1 : 0, BN_KIND_VIEW, 0);
+        frame(row, 0, (float)(row - 2) * 20, 60, 20);
+        u8(BN_OP_LOOK); u64(row); u32(1); u32(BLUE);
+    }
+    shown_after();
+    gboolean before = about(seen(10, 10), BLUE) && !about(seen(10, 30), BLUE);
+    begin(); frame(1, 0, 0, 60, 40); shown_after();
+    check(before && about(seen(10, 30), BLUE), "a taller list shows more rows at once");
+    begin(); remove_it(1); end();
+}
+
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "all";
+    uint32_t seeds = argc > 2 ? (uint32_t)atoi(argv[2]) : 60;
+    out = g_byte_array_new();
+    dice = g_rand_new_with_seed(1);
+    g_log_set_writer_func(on_log, NULL, NULL);
+    if (!bn_open((const uint8_t *)"Host", 4, 500, 400)) { fprintf(stderr, "no display\n"); return 2; }
+    begin();
+    end();
+    drain(50);
+    if (!strcmp(mode, "all")) {
+        events_of_the_gone();
+        focus_on_the_way_out();
+        composing(FALSE);
+        composing(TRUE);
+        typing_ahead(FALSE);
+        typing_ahead(TRUE);
+        modal();
+        ends();
+        drawings(50 * seeds);
+        sides();
+        more_room();
+        extremes();
+        cut_short();
+        broken_bytes(100 * seeds);
+        random_updates(seeds, 60);
+    } else if (!strcmp(mode, "drawings")) {
+        drawings(50 * seeds);
+    } else if (!strcmp(mode, "sides")) {
+        sides();
+    } else if (!strcmp(mode, "room")) {
+        more_room();
+    } else if (!strcmp(mode, "speed")) {
+        speed();
+    } else if (!strcmp(mode, "extremes")) {
+        extremes();
+    } else if (!strcmp(mode, "broken")) {
+        broken_bytes(100 * seeds);
+    } else {
+        uint32_t updates = argc > 2 ? (uint32_t)atoi(argv[2]) : 10000;
+        many_updates(updates, FALSE);
+        many_updates(updates / 2, TRUE);
+    }
+    bn_close();
+    check(complaints == 0, "GTK had nothing to complain about");
+    fprintf(stderr, "%d passed, %d failed\n", passed, failed);
+    return failed ? 1 : 0;
+}

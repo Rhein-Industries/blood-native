@@ -1,0 +1,146 @@
+// Ported from nsh crates/nsh-base/src/plot/bar.rs and rule.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The geometry of bars, side by side or stacked, and of rules.
+namespace plot
+
+/// Where a bar starts and ends on the value scale, and where its stack starts.
+@derive(Copy, Eq, Show) pub struct Span { pub from: f64, pub to: f64, pub origin: f64 }
+
+/// The bars of one mark: their place among those side by side in a band, and each row's span. A row
+/// without a bar has `NaN` for its ends.
+pub struct Stacked { pub slot: u64, pub spans: Vec<Span> }
+
+priv struct Pile { on: On, name: str, slot: u64, ends: Vec<f64>, origins: Vec<f64>, floor: f64 }
+
+/// Piles bars with the same `stack` on the same y scale up, each from the end of the one before it,
+/// and gives the others a place of their own. A row without a value adds nothing to its stack.
+pub fn stack(marks: Vec<Mark>) -> (u64, Vec<Stacked>) {
+    let slots = 0u64
+    let piles: Vec<Pile> = []
+    let out: Vec<Stacked> = []
+    for m in marks {
+        let .Bars(b) = m else { continue }
+        let n = b.values.len()
+        if b.stack.is_empty() {
+            let spans: Vec<Span> = []
+            for row in 0..n {
+                let from = base_at(b.base, row)
+                let there = std.f64.is_finite(from) && std.f64.is_finite(b.values[row])
+                spans.push(if there { Span { from, to: b.values[row], origin: from } } else { Span { from: std.f64.NAN, to: std.f64.NAN, origin: from } })
+            }
+            out.push(Stacked { slot: slots, spans: move spans })
+            slots += 1
+            continue
+        }
+        let at = piles.find_index({ p => p.on == b.on && p.name == b.stack }) ?? piles.len()
+        if at == piles.len() {
+            let bases: Vec<f64> = [base_at(b.base, row) for row in 0..n]
+            piles.push(Pile {
+                on: b.on
+                name: b.stack.clone()
+                slot: slots
+                ends: bases.clone()
+                origins: move bases
+                floor: if b.base is .At(v) { v } else { std.f64.NAN }
+            })
+            slots += 1
+        }
+        // Rows past those of the first mark start from its base when that is one value.
+        while piles[at].ends.len() < n {
+            let floor = piles[at].floor
+            piles[at].ends.push(floor)
+            piles[at].origins.push(floor)
+        }
+        let spans: Vec<Span> = []
+        for row in 0..n {
+            let from = piles[at].ends[row]
+            let origin = piles[at].origins[row]
+            if !std.f64.is_finite(from) || !std.f64.is_finite(b.values[row]) {
+                spans.push(Span { from: std.f64.NAN, to: std.f64.NAN, origin })
+                continue
+            }
+            let to = from + b.values[row]
+            piles[at].ends[row] = to
+            spans.push(Span { from, to, origin })
+        }
+        out.push(Stacked { slot: piles[at].slot, spans: move spans })
+    }
+    (slots, move out)
+}
+
+/// The values that bars need on their scale: their ends, and where they start.
+pub fn Stacked.extent(s: Stacked, base: Base) -> Option<Domain> {
+    let d: Option<Domain> = if base is .At(v) { Domain.with(.None, v) } else { .None }
+    for span in s.spans { d = Domain.with(Domain.with(Domain.with(d, span.from), span.to), span.origin) }
+    d
+}
+
+/// A bar or a rule laid out, along the value scale from `from` to `to`.
+@derive(Copy) pub struct Bar {
+    pub row: u64
+    /// Across the value scale: where it starts, and how thick it is. A rule is a line there.
+    pub start: f64
+    pub thick: f64
+    pub from: f64
+    pub to: f64
+    /// Where it grows from.
+    pub origin: f64
+}
+
+pub struct BarShape {
+    pub bars: Vec<Bar> = []
+    /// Values run along x.
+    pub across: bool = false
+    /// From one row to the next, which is how far the hover reaches to fade the others.
+    pub step: f64 = 0.0
+}
+
+/// The box of a bar that has grown by `t` (0 to 1).
+pub fn BarShape.frame(s: BarShape, b: Bar, t: f64) -> layout.Rect {
+    let at = b.origin + (std.f64.min(b.from, b.to) - b.origin) * t
+    let length = std.f64.abs(b.to - b.from) * t
+    if s.across { layout.Rect { x: at, y: b.start, w: length, h: b.thick } } else { layout.Rect { x: b.start, y: at, w: b.thick, h: length } }
+}
+
+/// Where a value of a bar is. A log scale has no zero, so a bar from there starts at its low end.
+priv fn bar_end(r: Ruler, value: f64) -> Option<f64> {
+    if r is .Values(v) && v.spread == .Log && v.at(value).is_none() && std.f64.is_finite(value) { return .Some(v.from) }
+    r.at(value)
+}
+
+priv fn lay_bars(s: Stacked, slots: u64, bands: BandRuler, values: Ruler, across: bool) -> BarShape {
+    let group = BandRuler.side_by_side(slots, bands.width(), bands.group)
+    let out = BarShape { across, step: bands.step() }
+    for row in 0..s.spans.len() {
+        let span = s.spans[row]
+        if !std.f64.is_finite(span.from) || !std.f64.is_finite(span.to) || span.from == span.to { continue }
+        let .Some(band) = bands.at(row) else { continue }
+        let .Some(place) = group.at(s.slot) else { continue }
+        let .Some(from) = bar_end(values, span.from) else { continue }
+        let .Some(to) = bar_end(values, span.to) else { continue }
+        let .Some(origin) = bar_end(values, span.origin) else { continue }
+        out.bars.push(Bar { row, start: band + place, thick: group.width(), from, to, origin })
+    }
+    move out
+}
+
+/// The smallest distance between two neighbors, or zero with fewer than two.
+priv fn spacing(places: Vec<f64>) -> f64 {
+    let least = std.f64.INFINITY
+    for i in 1..places.len() {
+        let d = std.f64.abs(places[i] - places[i - 1])
+        if d > 0.0 && d < least { least = d }
+    }
+    if std.f64.is_finite(least) { least } else { 0.0 }
+}
+
+/// Rules at `places` of the rows, each from its base to its value.
+priv fn lay_rules(r: Rules, places: Vec<f64>, values: Ruler, across: bool) -> BarShape {
+    let out = BarShape { across, step: spacing(places) }
+    for row in 0..std.num.min(r.values.len(), places.len()) {
+        if !std.f64.is_finite(places[row]) { continue }
+        let .Some(from) = bar_end(values, base_at(r.base, row)) else { continue }
+        let .Some(to) = bar_end(values, r.values[row]) else { continue }
+        out.bars.push(Bar { row, start: places[row], thick: 0.0, from, to, origin: from })
+    }
+    move out
+}

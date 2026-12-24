@@ -1,0 +1,476 @@
+// Ported from nsh crates/nsh-core/src/selection.rs and crates/nsh-core/src/selection/document.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// A selection over the texts of a view: one range from a place in a text to a place in another, in
+/// document order, as a browser selects over the elements of a page.
+///
+/// The view lists its texts ([[SelectionTexts]]) and gives the model its gestures: presses with their
+/// number of clicks, drags, a long press, the drags of the handles, Select All, the keys that extend
+/// it. Each tells whether the selection changed, and with it what [[SelectionModel.ranges]] says is to
+/// be drawn. A copy is [[SelectionModel.text]] and [[SelectionModel.html]].
+namespace markup
+
+/// One of the two ends of a selection, which a touch screen has a handle for.
+@derive(Copy, Eq, Show)
+pub enum SelectionHandle { Start, End }
+
+/// How far a key takes the end of a selection.
+@derive(Copy, Eq, Show)
+pub enum Movement {
+    /// A character as a reader counts them, or the line break between two texts.
+    Character
+    /// The end of the next word or the start of the one before.
+    Word
+    /// The line below or above, at the `x` that a run of such keys started from.
+    Line
+    /// The end or the start of the line.
+    LineEdge
+    /// The end or the start of the paragraph, then those of the next one or the one before.
+    Paragraph
+    /// The end or the start of all texts.
+    Document
+}
+
+/// What a press, a drag or a key selects by.
+@derive(Copy, Eq)
+enum SelectionUnit { Character, Word, Token, Paragraph }
+
+/// The two ends of a selection.
+@derive(Eq)
+priv struct SelectionEnds {
+    /// Where it started and where it goes to.
+    anchor: Option<TextPosition> = .None
+    focus: Option<TextPosition> = .None
+    unit: SelectionUnit = .Character
+    /// The word or the paragraph that it started with, which stays selected.
+    held: Option<(TextPosition, TextPosition)> = .None
+}
+
+/// The selection of one view.
+pub struct SelectionModel {
+    priv ends: SelectionEnds = SelectionEnds {}
+    /// The keys of the texts of the anchor, the focus and the two ends of the held unit.
+    priv keys: Vec<Option<u64>> = []
+    /// The texts of the anchor and the focus up to them: tells other text in their place from text
+    /// that grew.
+    priv before_anchor: str = ""
+    priv before_focus: str = ""
+    /// The `x` that a run of [[Movement]]`.Line` keeps to.
+    priv goal_x: Option<f64> = .None
+    /// The focus is at the end of a line and not at the start of the next, one offset where it wraps.
+    priv at_line_end: bool = false
+    /// The selection in the document of the view, when it has one. The ends above are then where it
+    /// meets the texts that are shown.
+    priv whole: Option<WholeSelection> = .None
+}
+
+/// The selection in the lines of a document.
+priv struct WholeSelection {
+    ends: SelectionEnds
+    /// The lines of the anchor, the focus and the two ends of the held unit.
+    lines: Vec<Option<LineMark>>
+}
+
+/// A line as it was: what finds it in another version of its document.
+@derive(Eq)
+priv struct LineMark { key: u32, text: str }
+
+/// No selection.
+pub fn SelectionModel.new() -> SelectionModel { SelectionModel {} }
+
+priv fn SelectionEnds.bounds(e: SelectionEnds) -> Option<(TextPosition, TextPosition)> {
+    let anchor = e.anchor?
+    let focus = e.focus?
+    .Some(if anchor <= focus { (anchor, focus) } else { (focus, anchor) })
+}
+
+priv fn SelectionEnds.places(e: SelectionEnds) -> Vec<Option<TextPosition>> {
+    match e.held {
+        .Some((start, end)) => [e.anchor, e.focus, .Some(start), .Some(end)]
+        .None => [e.anchor, e.focus, .None, .None]
+    }
+}
+
+priv fn SelectionEnds.is_empty(e: SelectionEnds) -> bool { if e.bounds() is .Some((start, end)) { start == end } else { true } }
+
+/// Whether nothing is selected: no place was pressed, or only one.
+pub fn SelectionModel.is_empty(m: SelectionModel) -> bool { if m.whole is .Some(whole) { whole.ends.is_empty() } else { m.ends.is_empty() } }
+
+/// The start and the end among the texts, in document order. Both are one place after a click.
+pub fn SelectionModel.bounds(m: SelectionModel) -> Option<(TextPosition, TextPosition)> { m.ends.bounds() }
+
+/// The end that a drag or a key moves, for the view to scroll to.
+pub fn SelectionModel.focus(m: SelectionModel) -> Option<TextPosition> { m.ends.focus }
+
+/// A press at `point`. One click puts the selection's start there, two select the word, three the
+/// paragraph. With `extend` (Shift) the selection goes on to `point` from where it started.
+pub fn SelectionModel.press<P: TextPlaces>(mut m: SelectionModel, t: SelectionTexts, places: P, point: layout.Point, clicks: u32, extend: bool) -> bool {
+    let .Some(at) = hit(t, places, point) else { return m.clear() }
+    m.forget_keys()
+    let unit: SelectionUnit = if clicks <= 1 { .Character } else if clicks == 2 { .Word } else { .Paragraph }
+    let level = t.level()
+    let .Some(place) = t.level_place(at) else { return m.clear() }
+    let ends = m.level_ends(t)
+    if extend && ends.anchor is .Some(_) { ends.extend_to(t, level, places, place) } else { ends.select_unit(t, level, places, place, unit) }
+    m.put_ends(t, ends, .Some(at))
+}
+
+/// The pointer moved to `point` while it is pressed. By words after a double click, by paragraphs
+/// after a triple click. A selection whose lines are gone from the document is cleared.
+pub fn SelectionModel.drag<P: TextPlaces>(mut m: SelectionModel, t: SelectionTexts, places: P, point: layout.Point) -> bool {
+    let ends = m.level_ends(t)
+    if ends.anchor is .None { return m.clear() }
+    let .Some(at) = hit(t, places, point) else { return false }
+    let .Some(place) = t.level_place(at) else { return false }
+    m.forget_keys()
+    ends.extend_to(t, t.level(), places, place)
+    m.put_ends(t, ends, .Some(at))
+}
+
+/// A long press on a touch screen: selects the word at `point`, or the hostname, address, path or id
+/// that it is a part of.
+pub fn SelectionModel.select_word_at<P: TextPlaces>(mut m: SelectionModel, t: SelectionTexts, places: P, point: layout.Point) -> bool {
+    let .Some(at) = hit(t, places, point) else { return m.clear() }
+    m.forget_keys()
+    let .Some(place) = t.level_place(at) else { return m.clear() }
+    let ends = m.level_ends(t)
+    ends.select_unit(t, t.level(), places, place, .Token)
+    m.put_ends(t, ends, .None)
+}
+
+/// The handle of an end is dragged to `point`. The other end stays; they change roles when one passes
+/// the other.
+pub fn SelectionModel.move_handle<P: TextPlaces>(mut m: SelectionModel, t: SelectionTexts, places: P, handle: SelectionHandle, point: layout.Point) -> bool {
+    let .Some((start, end)) = m.level_ends(t).bounds() else { return m.clear() }
+    let .Some(at) = hit(t, places, point) else { return false }
+    let .Some(place) = t.level_place(at) else { return false }
+    m.forget_keys()
+    m.put_ends(t, SelectionEnds { anchor: .Some(if handle == .Start { end } else { start }), focus: .Some(place) }, .Some(at))
+}
+
+/// Selects from `start` to `end`. Offsets are put in their text and at whole characters; a text that is
+/// not there clears the selection.
+pub fn SelectionModel.select_range(mut m: SelectionModel, t: SelectionTexts, start: TextPosition, end: TextPosition) -> bool {
+    if start.text >= t.texts.len() || end.text >= t.texts.len() { return m.clear() }
+    let .Some(first) = t.level_place(t.clamped(.Mounted, start)) else { return m.clear() }
+    let .Some(last) = t.level_place(t.clamped(.Mounted, end)) else { return m.clear() }
+    m.forget_keys()
+    m.put_ends(t, SelectionEnds { anchor: .Some(first), focus: .Some(last) }, .None)
+}
+
+/// Selects all texts, and all lines of their document.
+pub fn SelectionModel.select_all(mut m: SelectionModel, t: SelectionTexts) -> bool {
+    let level = t.level()
+    if t.count(level) == 0 { return m.clear() }
+    m.forget_keys()
+    m.put_ends(t, SelectionEnds { anchor: .Some(TextPosition {}), focus: .Some(t.document_edge(level, true)) }, .None)
+}
+
+/// Selects nothing.
+pub fn SelectionModel.clear(mut m: SelectionModel) -> bool {
+    let had = m.ends.anchor is .Some(_) || m.whole is .Some(_)
+    m = SelectionModel {}
+    had
+}
+
+/// A key moves the end of the selection, `forward` or back; its start stays. After a double or a triple
+/// click, which has no direction yet, the end that the key points to moves. Nothing happens before a
+/// first press.
+pub fn SelectionModel.extend<P: TextPlaces>(mut m: SelectionModel, t: SelectionTexts, places: P, movement: Movement, forward: bool) -> bool {
+    let level = t.level()
+    let .Some((anchor, focus)) = directed(m.level_ends(t), forward) else { return m.clear() }
+    if anchor.text >= t.count(level) || focus.text >= t.count(level) { return false }
+    let goal_x: Option<f64> = .None
+    let at_line_end = false
+    let shown: Option<TextPosition> = .None
+    let to = match movement {
+        .Character => t.step(level, focus, forward)
+        .Word => t.word_step(level, focus, forward)
+        .Paragraph => t.paragraph_step(level, focus, forward)
+        .Document => t.document_edge(level, forward)
+        .Line | .LineEdge => {
+            let place = t.shown_at(m.ends.focus, focus)
+            let next: Option<TextPosition> = .None
+            if place is .Some(at) {
+                let caret = t.caret(places, at, m.at_line_end)
+                if movement == .LineEdge {
+                    next = .Some(t.line_edge(places, at, caret, forward))
+                    at_line_end = forward
+                } else {
+                    let x = m.goal_x ?? caret.x
+                    next = .Some(t.line_step(places, at, caret, x, forward))
+                    goal_x = .Some(x)
+                    // The last line shown is rarely the last of the document, which goes on past it.
+                    if level == .Document && next == .Some(t.document_edge(.Mounted, forward)) { next = .None }
+                }
+            }
+            shown = next
+            let place_after: Option<TextPosition> = if next is .Some(at) { t.level_place(at) } else { .None }
+            match place_after {
+                .Some(at) => at
+                .None => {
+                    // The line beside it is not shown: as far along as the focus is.
+                    goal_x = m.goal_x
+                    at_line_end = false
+                    t.unshown_line(focus, movement, forward)
+                }
+            }
+        }
+    }
+    m.goal_x = goal_x
+    m.at_line_end = at_line_end
+    m.put_ends(t, SelectionEnds { anchor: .Some(anchor), focus: .Some(t.clamped(level, to)) }, shown)
+}
+
+/// The ends that a key moves from: the focus of a selection by words or paragraphs is the end that the
+/// key points to.
+priv fn directed(e: SelectionEnds, forward: bool) -> Option<(TextPosition, TextPosition)> {
+    if e.unit == .Character { return .Some((e.anchor?, e.focus?)) }
+    let (start, end) = e.bounds()?
+    .Some(if forward { (start, end) } else { (end, start) })
+}
+
+/// The caret at the end that a key moves, a box of no width in the coordinates of the texts, for the
+/// view to scroll to.
+pub fn SelectionModel.focus_caret<P: TextPlaces>(m: SelectionModel, t: SelectionTexts, places: P) -> Option<layout.Rect> {
+    let focus = m.ends.focus?
+    if focus.text < t.texts.len() { .Some(t.caret(places, focus, m.at_line_end)) } else { .None }
+}
+
+/// The texts are now `t`: the selection follows its texts by their keys, its offsets stay in them. It
+/// is cleared when a text that it starts or ends in is gone or says something else up to there. Call it
+/// whenever the texts or their places change.
+pub fn SelectionModel.texts_changed(mut m: SelectionModel, t: SelectionTexts) -> bool {
+    if m.whole.is_some() != t.has_document() { return m.clear() }
+    if m.whole is .Some(_) { return m.put_ends(t, m.level_ends(t), .None) }
+    if m.ends.anchor is .None { return false }
+    let old = m.ends.places()
+    let found: Vec<Option<TextPosition>> = []
+    for i in 0..4 { found.push(find_text_of(t, m.keys[i], old[i])) }
+    let (anchor, focus) = (found[0], found[1])
+    if !(anchor is .Some(a) && focus is .Some(f) && goes_on(t.texts[a.text].content, m.before_anchor) && goes_on(t.texts[f.text].content, m.before_focus)) { return m.clear() }
+    let held: Option<(TextPosition, TextPosition)> = if found[2] is .Some(start) && found[3] is .Some(end) { .Some((t.clamped(.Mounted, start), t.clamped(.Mounted, end))) } else { .None }
+    m.ends = SelectionEnds { anchor: clamped_place(t, anchor), focus: clamped_place(t, focus), unit: if held is .Some(_) { m.ends.unit } else { .Character }, held }
+    m.remember(t)
+    m.ends.anchor != old[0] || m.ends.focus != old[1]
+}
+
+priv fn clamped_place(t: SelectionTexts, at: Option<TextPosition>) -> Option<TextPosition> { if at is .Some(place) { .Some(t.clamped(.Mounted, place)) } else { .None } }
+
+/// Where the text of `key` is now, which was that of `at`.
+priv fn find_text_of(t: SelectionTexts, key: Option<u64>, at: Option<TextPosition>) -> Option<TextPosition> {
+    let own = key?
+    let place = at?
+    if place.text < t.texts.len() && t.texts[place.text].key == own { return .Some(place) }
+    for i in 0..t.texts.len() { if t.texts[i].key == own { return .Some(TextPosition { text: i, offset: place.offset }) } }
+    .None
+}
+
+/// Whether `text` is still the text that started with `before`, maybe grown or cut.
+priv fn goes_on(text: str, before: str) -> bool { text.starts_with(before) || before.starts_with(text) }
+
+/// What is selected of each text, in order, without the texts that have nothing selected: what the view
+/// draws.
+pub fn SelectionModel.ranges(m: SelectionModel, t: SelectionTexts) -> Vec<SelectedRange> {
+    let out: Vec<SelectedRange> = []
+    let .Some((start, end)) = m.ends.bounds() else { return move out }
+    for i in start.text..std.num.min<u64>(end.text + 1, t.texts.len()) {
+        let content = t.texts[i].content
+        let from = if i == start.text { snapped(content, start.offset) } else { 0 }
+        let to = if i == end.text { snapped(content, end.offset) } else { content.len() }
+        if from < to { out.push(SelectedRange { text: i, start: from, end: to }) }
+    }
+    move out
+}
+
+/// The selected text as a copy gives it. Texts beside each other are a tab apart, texts below each
+/// other a line, and a blank line where there is a gap of a block between them; a text that continues
+/// the one before it follows it directly. A text that is selected from its start has its marker. In a
+/// document it is its lines, those that no text shows too.
+pub fn SelectionModel.text(m: SelectionModel, t: SelectionTexts) -> str {
+    if m.whole is .Some(_) && t.has_document() {
+        if m.level_ends(t).bounds() is .Some((start, end)) { return t.document.text(start, end) }
+        return ""
+    }
+    copied_ranges(t.texts, m.ranges(t))
+}
+
+/// The selected text as HTML with its bold, italic and linked parts, to put beside
+/// [[SelectionModel.text]] in the clipboard. `None` when it has none, so that a plain copy stays plain,
+/// and when a part of the selection is in lines that no text shows.
+pub fn SelectionModel.html(m: SelectionModel, t: SelectionTexts) -> Option<str> {
+    if m.whole is .Some(_) && !(m.level_ends(t).bounds() is .Some((start, end)) && t.is_shown(start) && t.is_shown(end)) { return .None }
+    copied_ranges_html(t.texts, m.ranges(t))
+}
+
+/// The box around what is selected, in the coordinates of the texts; `None` when nothing is.
+pub fn SelectionModel.selected_bounds<P: TextPlaces>(m: SelectionModel, t: SelectionTexts, places: P) -> Option<layout.Rect> {
+    let all: Option<layout.Rect> = .None
+    for r in m.ranges(t) {
+        let .Some(box) = places.range_bounds(r.text, TextRange { start: r.start, end: r.end }) else { continue }
+        all = .Some(if all is .Some(a) { union(a, box) } else { box })
+    }
+    all
+}
+
+priv fn union(a: layout.Rect, b: layout.Rect) -> layout.Rect {
+    let x = std.num.min<f64>(a.x, b.x)
+    let y = std.num.min<f64>(a.y, b.y)
+    layout.Rect { x, y, w: std.num.max<f64>(a.x + a.w, b.x + b.w) - x, h: std.num.max<f64>(a.y + a.h, b.y + b.h) - y }
+}
+
+/// Where the selection starts in a copy of all texts, in bytes: with [[SelectionModel.text]] what
+/// [[Document.copied]] finds the selection in a document by.
+pub fn SelectionModel.start_offset(m: SelectionModel, t: SelectionTexts) -> u64 {
+    if m.whole is .Some(_) && t.has_document() {
+        if m.level_ends(t).bounds() is .Some((start, _)) { return t.document.offset_of(start) }
+        return 0
+    }
+    if m.ends.bounds() is .Some((start, _)) { copy_offset(t, start) } else { 0 }
+}
+
+/// Where the selection started and where it went to, each as the key of its text and the offset in it;
+/// `None` when nothing is selected. After a drag upwards the second comes first in the document.
+pub fn SelectionModel.key_ends(m: SelectionModel, t: SelectionTexts) -> Option<((u64, u64), (u64, u64))> {
+    if m.is_empty() { return .None }
+    let anchor = m.ends.anchor?
+    let focus = m.ends.focus?
+    if anchor.text >= t.texts.len() || focus.text >= t.texts.len() { return .None }
+    .Some(((t.texts[anchor.text].key, anchor.offset), (t.texts[focus.text].key, focus.offset)))
+}
+
+/// The keys of the texts that the selection starts and ends in, sorted. A list that takes its rows
+/// away as they scroll out of sight keeps the rows of these.
+pub fn SelectionModel.kept_keys(m: SelectionModel) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for key in m.keys { if key is .Some(k) && !out.contains(k) { out.push(k) } }
+    out.sort()
+    move out
+}
+
+/// Forgets what a run of keys kept.
+priv fn SelectionModel.forget_keys(mut m: SelectionModel) {
+    m.goal_x = .None
+    m.at_line_end = false
+}
+
+/// Notes the keys of the texts that the selection is in and what they say up to its ends.
+priv fn SelectionModel.remember(mut m: SelectionModel, t: SelectionTexts) {
+    let keys: Vec<Option<u64>> = []
+    for place in m.ends.places() { keys.push(if place is .Some(at) && at.text < t.texts.len() { .Some(t.texts[at.text].key) } else { .None }) }
+    m.keys = move keys
+    m.before_anchor = text_before(t, m.ends.anchor)
+    m.before_focus = text_before(t, m.ends.focus)
+}
+
+priv fn text_before(t: SelectionTexts, at: Option<TextPosition>) -> str {
+    let .Some(place) = at else { return "" }
+    if place.text >= t.texts.len() { return "" }
+    let content = t.texts[place.text].content
+    cut(content, 0, snapped(content, place.offset))
+}
+
+/// Selects the unit at `at`, only the place for characters.
+priv fn SelectionEnds.select_unit<P: TextPlaces>(mut e: SelectionEnds, t: SelectionTexts, level: TextLevel, places: P, at: TextPosition, unit: SelectionUnit) {
+    let (start, end) = t.unit_at(level, places, at, unit)
+    e = SelectionEnds { anchor: .Some(start), focus: .Some(end), unit, held: if unit == .Character { .None } else { .Some((start, end)) } }
+}
+
+/// Moves the focus to `at`. By words or paragraphs the held one stays selected, and the focus goes to
+/// the end of the one at `at` that is farther from it.
+priv fn SelectionEnds.extend_to<P: TextPlaces>(mut e: SelectionEnds, t: SelectionTexts, level: TextLevel, places: P, at: TextPosition) {
+    let .Some((held_start, held_end)) = e.held else {
+        e.focus = .Some(at)
+        return
+    }
+    let (start, end) = t.unit_at(level, places, at, e.unit)
+    if at < held_start {
+        e.anchor = .Some(held_end)
+        e.focus = .Some(if start < held_start { start } else { held_start })
+    } else {
+        e.anchor = .Some(held_start)
+        e.focus = .Some(if end > held_end { end } else { held_end })
+    }
+}
+
+/// The level that the selection of the texts is kept at: their document's when they have one.
+priv fn SelectionTexts.level(t: SelectionTexts) -> TextLevel { if t.has_document() { .Document } else { .Mounted } }
+
+/// The place of `at`, a place in the texts, at their level.
+priv fn SelectionTexts.level_place(t: SelectionTexts, at: TextPosition) -> Option<TextPosition> { if t.has_document() { t.document_place(at) } else { .Some(at) } }
+
+/// The ends of the selection at the level of the texts, in the document as it is now.
+priv fn SelectionModel.level_ends(m: SelectionModel, t: SelectionTexts) -> SelectionEnds {
+    if !t.has_document() { return if m.whole is .None { m.ends.clone() } else { SelectionEnds {} } }
+    let .Some(whole) = m.whole else { return SelectionEnds {} }
+    let places = whole.ends.places()
+    let found: Vec<Option<TextPosition>> = []
+    for i in 0..4 { found.push(find_line_of(t.document, whole.lines[i], places[i])) }
+    if found[0] is .None || found[1] is .None { return SelectionEnds {} }
+    let ends = SelectionEnds { anchor: found[0], focus: found[1] }
+    if found[2] is .Some(start) && found[3] is .Some(end) {
+        ends.unit = whole.ends.unit
+        ends.held = .Some((start, end))
+    }
+    ends
+}
+
+/// The place `at` of the document in the document as it is now: its line may have moved.
+priv fn find_line_of(document: SelectionDocument, mark: Option<LineMark>, at: Option<TextPosition>) -> Option<TextPosition> {
+    let .Some(line) = mark else { return .None }
+    let place = at?
+    if place.text < document.lines.len() && is_line(document, place.text, line) { return .Some(place) }
+    for i in 0..document.lines.len() { if is_line(document, i, line) { return .Some(TextPosition { text: i, offset: place.offset }) } }
+    .None
+}
+
+priv fn is_line(document: SelectionDocument, i: u64, mark: LineMark) -> bool { document.lines[i].key == mark.key && document.line(i) == mark.text }
+
+/// Takes `ends`, at the level of the texts, as the selection, and tells whether it changed. `shown` is
+/// the place in the texts that the focus went to, where that is known.
+priv fn SelectionModel.put_ends(mut m: SelectionModel, t: SelectionTexts, ends: SelectionEnds, shown: Option<TextPosition>) -> bool {
+    let before = m.ends.bounds()
+    if !t.has_document() {
+        m.whole = .None
+        m.ends = ends.clone()
+        m.remember(t)
+        return m.ends.bounds() != before
+    }
+    let whole_before: Option<(TextPosition, TextPosition)> = if m.whole is .Some(whole) { whole.ends.bounds() } else { .None }
+    if ends.anchor is .None {
+        m = SelectionModel {}
+        return before is .Some(_) || whole_before is .Some(_)
+    }
+    let lines: Vec<Option<LineMark>> = []
+    for place in ends.places() { lines.push(if place is .Some(at) { .Some(LineMark { key: t.document.lines[at.text].key, text: owned(t.document.line(at.text)) }) } else { .None }) }
+    m.whole = .Some(WholeSelection { ends: ends.clone(), lines: move lines })
+    m.ends = SelectionEnds { anchor: t.shown_place(m.ends.anchor, ends.anchor), focus: t.shown_place(if shown is .Some(_) { shown } else { m.ends.focus }, ends.focus) }
+    m.remember(t)
+    m.ends.bounds() != before || ends.bounds() != whole_before
+}
+
+/// How far a drag scrolls the view around the texts in each step of 16 ms, with the pointer at `at`
+/// along its axis and the view `extent` long; negative towards its start. It starts a little inside of
+/// an edge, for a pointer that has no room past it, and gets faster outwards.
+pub fn autoscroll_step(at: f64, extent: f64) -> f64 {
+    let past = if at < AUTOSCROLL_INSIDE { at - AUTOSCROLL_INSIDE } else if at > extent - AUTOSCROLL_INSIDE { at - (extent - AUTOSCROLL_INSIDE) } else { 0.0 }
+    if past == 0.0 { return 0.0 }
+    let part = std.num.min<f64>(std.f64.abs(past) / AUTOSCROLL_RAMP, 1.0)
+    let step = AUTOSCROLL_MIN + part * (AUTOSCROLL_MAX - AUTOSCROLL_MIN)
+    if past < 0.0 { -step } else { step }
+}
+
+/// How far inside of an edge a drag starts to scroll.
+pub const AUTOSCROLL_INSIDE: f64 = 16.0
+/// The step where it starts, and the largest.
+pub const AUTOSCROLL_MIN: f64 = 12.0
+pub const AUTOSCROLL_MAX: f64 = 64.0
+/// How far from where it starts the step is the largest.
+pub const AUTOSCROLL_RAMP: f64 = 96.0
+
+/// The color behind selected text. An opaque `color`, such as the accent, is a tint drawn at `tint` of
+/// it, so that the text stays readable; one with an alpha of its own is as the app wrote it.
+pub fn highlight_color(color: style.Color, tint: f64) -> style.Color { if (color.rgba & 0xff) == 0xff { color.opacity(tint) } else { color } }
+
+/// The color of the handles of a selection: `color` made opaque, unless it is clear and so hides the
+/// selection.
+pub fn handle_color(color: style.Color) -> style.Color { if color.is_clear() { color } else { style.Color { rgba: color.rgba | 0xff } } }

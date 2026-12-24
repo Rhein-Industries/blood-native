@@ -1,0 +1,569 @@
+/// The data of a language as JSON: what an app adds a language with, and what the built-in ones are
+/// as such.
+namespace i18n
+
+/// Languages of the app beside the built-in ones, or instead of them.
+pub struct Languages { priv own: Map<str, std.json.Value> = Map.new() }
+
+/// Why the data of a language was refused.
+@derive(Eq, Show) pub struct DataError { pub what: str }
+
+/// Adds the data of `language` (`da`) in the form of `language_data`, in place of what it had. Data
+/// with a missing or a wrong field, also in one of its regions, is refused whole.
+///
+/// Beside the fields `language_data` writes, `regions` has by region the `numbers` and `dates` that
+/// differ there, `currencyRegions` and `unitRegions` have currencies and units by region, and
+/// `numberingSystems` has the fields of `numbers` that differ with other digits (`latn`, `arab`).
+pub fn Languages.add(mut l: Languages, language: str, json: str) fails { DataError } {
+    let lang = std.text.ascii_lower_str(language)
+    let data = try { std.json.Value.parse(json)? } catch { e => fail DataError { what: "`$lang`: ${e.format_in(json)}" } }
+    let regions: Vec<str> = [""]
+    if data.get_view("regions") is .Some(all) {
+        for name in keys_of(all) { regions.push(name.clone()) }
+    }
+    for place in regions {
+        let at = if place.is_empty() { "`$lang`" } else { "`$lang` (region $place)" }
+        try {
+            let systems = systems_of(data)?
+            if at_region(data, place) is .Some(own) {
+                for system in systems_of(own)? { systems.push(system.clone()) }
+            }
+            let _ = read_language(data, lang, place, .None)?
+            for system in systems { let _ = read_language(data, lang, place, Numbering.named(system))? }
+        } catch { DataError { what } => fail DataError { what: "$at: $what" } }
+    }
+    l.own.insert(move lang, move data)
+}
+
+/// Whether the language of `tag` has data.
+pub fn Languages.supported(l: Languages, tag: str) -> bool {
+    let lang = std.text.ascii_lower_str(subtags(tag)[0])
+    in_list(BUILT_IN, lang) || l.own.contains(lang)
+}
+
+/// The formats of the first of `asked` that has data, else of `otherwise`, else of `en-US`.
+pub fn Languages.formats(l: Languages, asked: Vec<str>, otherwise: str) -> Formats {
+    for tag in asked {
+        if Locale.parse(tag) is .Some(own) {
+            if l.supported(own.text) { return l.formats_in(asked_of(own, tag)) }
+        }
+    }
+    if Locale.parse(otherwise) is .Some(own) {
+        if l.supported(own.text) { return l.formats_in(asked_of(own, "")) }
+    }
+    l.formats_in(Asked {})
+}
+
+priv fn Languages.formats_in(l: Languages, a: Asked) -> Formats {
+    let .Some(data) = l.own.get_view(a.language) else { return formats_for(a) }
+    // The data was read once when it was added, so it does not fail here.
+    let .Some(parts) = (try read_language(data, a.language, a.place, a.system)).ok() else { return formats_for(a) }
+    let out = Formats {
+        locale: a.locale.clone(), name: name_of(a), calendar: a.calendar, hour_cycle: a.hour_cycle
+        numbers: move parts.numbers, dates: move parts.dates, tables: move parts.tables
+    }
+    put_marks(mut out.numbers, a)
+    out
+}
+
+priv struct Parts { numbers: Numbers, dates: Dates, tables: Tables }
+
+/// The names of what an object has.
+priv fn keys_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+    }
+    out
+}
+
+priv fn at_region(data: std.json.Value, place: str) -> Option<view std.json.Value> from { data } {
+    let .Some(all) = data.get_view("regions") else { return .None }
+    all.get_view(place)
+}
+
+/// The names under `numberingSystems`, each of a system with digits that states other symbols.
+priv fn systems_of(data: std.json.Value) -> Vec<str> fails { DataError } {
+    let .Some(systems) = data.get_view("numberingSystems") else { return [] }
+    if !systems.is_object() { fail DataError { what: "numberingSystems: expected an object by system" } }
+    let names = keys_of(systems)
+    for name in names {
+        let known = match Numbering.named(name) { .Some(n) => n.system == name, .None => false }
+        let .Some(fields) = systems.get_view(name) else { continue }
+        if !known || !fields.is_object() {
+            fail DataError { what: "numberingSystems: `$name` is not a system with digits, by CLDR's name, and an object of fields" }
+        }
+        for own in ["digits", "numberingSystem"] {
+            if fields.get_view(own).is_some() { fail DataError { what: "numberingSystems: `$name` states `$own`, which is CLDR's" } }
+        }
+    }
+    names
+}
+
+/// The data of a language in a region. With `system`, other digits than its own, the symbols are the
+/// language's for Latin digits, then CLDR's for the system, then the language's and the region's own
+/// for it, each over the one before.
+priv fn read_language(data: std.json.Value, lang: str, place: str, system: Option<Numbering>) -> Parts fails { DataError } {
+    let numbers = child(data, "numbers")?
+    let dates = child(data, "dates")?
+    let own = match at_region(data, place) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    let n = Numbers {}
+    for key in NUMBER_KEYS { let _ = child(numbers, key)? }
+    put_numbers(mut n, numbers)?
+    put_numbers(mut n, child_or(own, "numbers"))?
+    if system is .Some(asked) {
+        if asked.system != n.numbering.system {
+            n.numbering = asked.clone()
+            put_numbers(mut n, child_or(child_or(data, "numberingSystems"), "latn"))?
+            if asked.system == "arab" { put_arab(mut n) }
+            if asked.system == "arabext" { put_arabext(mut n) }
+            put_numbers(mut n, child_or(child_or(data, "numberingSystems"), asked.system))?
+            put_numbers(mut n, child_or(child_or(own, "numberingSystems"), asked.system))?
+        }
+    }
+    n.plural_tag = plural_tag(lang, place)
+    n.money = [read_money(child_or(child_or(data, "currencyRegions"), place))?, read_money(child_or(data, "currencies"))?, MONEY]
+    let d = dates_en("")
+    for key in DATE_KEYS { let _ = child(dates, key)? }
+    put_dates(mut d, dates)?
+    put_dates(mut d, child_or(own, "dates"))?
+    Parts {
+        numbers: move n
+        dates: move d
+        tables: Tables {
+            lists: read_lists(child(data, "lists")?)?
+            relative: read_relative(child(data, "relative")?)?
+            units: [read_units(child_or(child_or(data, "unitRegions"), place))?, read_units(child_or(data, "units"))?, UNITS_EN]
+        }
+    }
+}
+
+/// The fields a language must have.
+priv const NUMBER_KEYS: [str; 10] = [
+    "decimal", "group", "minGrouping", "indian", "minus", "percent", "currencyBefore", "currencySpace", "compactShort", "compactLong",
+]
+priv const DATE_KEYS: [str; 14] = [
+    "hour12", "padHour24", "am", "pm", "periodFirst", "periodSpace", "hourSuffix", "numeric", "shortYear2digit", "text", "weekdayFirst",
+    "weekdaySep", "dateTimeSep", "cjk",
+]
+
+/// Puts the fields `v` has over those of `n`.
+priv fn put_numbers(mut n: Numbers, v: std.json.Value) fails { DataError } {
+    let digits = read_numbering(v)?
+    if digits is .Some(own) { n.numbering = own.clone() }
+    for key in keys_of(v) {
+        match key {
+            "decimal" => n.decimal = text(v, key)?
+            "group" => n.group = text(v, key)?
+            "minGrouping" => n.min_grouping = child(v, key)?.as_u64() ?? fail DataError { what: "`$key`: expected a number" }
+            "indian" => n.indian = flag(v, key)?
+            "minus" => n.minus = text(v, key)?
+            "plus" => n.plus = text(v, key)?
+            "percent" => n.percent = text(v, key)?
+            "percentBefore" => n.percent_before = flag(v, key)?
+            "nan" => n.not_a_number = text(v, key)?
+            "exponential" => n.exponential = text(v, key)?
+            "currencyBefore" => n.currency_before = flag(v, key)?
+            "currencySpace" => n.currency_space = text(v, key)?
+            "currencyGroup" => n.currency_group = maybe_text(v, key)?
+            "currencyDecimal" => n.currency_decimal = maybe_text(v, key)?
+            "currencyMark" => n.currency_mark = text(v, key)?
+            "compactShort" => n.compact_short = read_powers(v, key)?
+            "compactLong" => n.compact_long = read_powers(v, key)?
+            _ => {}
+        }
+    }
+}
+
+/// The digits a language states: ten of them and their name, or neither.
+priv fn read_numbering(v: std.json.Value) -> Option<Numbering> fails { DataError } {
+    if v.get_view("digits").is_none() && v.get_view("numberingSystem").is_none() { return .None }
+    let codes = scalars(child_or(v, "digits").as_str() ?? "")
+    let system = child_or(v, "numberingSystem").as_str() ?? ""
+    if codes.len() != 10 || system.is_empty() { fail DataError { what: "numbers: `digits` and `numberingSystem` come together, ten digits and their name" } }
+    let digits: [u32; 10] = [0; 10]
+    for i in 0..10u64 { digits[i] = codes[i] }
+    .Some(Numbering { system, digits })
+}
+
+/// `[[3, "K"], [6, "M"]]` as `3:K|6:M`.
+priv fn read_powers(v: std.json.Value, key: str) -> str fails { DataError } {
+    let list = child(v, key)?
+    let out: Vec<str> = []
+    if !list.is_array() { fail DataError { what: "`$key`: expected a list" } }
+    for i in 0..list.len() {
+        let pair = item(list, i)
+        let exponent = item(pair, 0).as_u64()
+        let suffix = item(pair, 1).as_str()
+        if exponent.is_none() || suffix.is_none() || pair.len() != 2 { fail DataError { what: "`$key`: expected a power of ten and its name" } }
+        out.push("${exponent ?? 0}:${plain(suffix ?? "", key)?}")
+    }
+    joined(out, "|")
+}
+
+/// `s`, when it can stand in a table.
+priv fn plain(s: str, what: str) -> str fails { DataError } {
+    if s.contains("|") || s.contains("\n") { fail DataError { what: "`$what`: a text cannot have a line break or `|`" } }
+    s.clone()
+}
+
+/// Symbols by code: `"€"`, or `["US$$", "$$"]` where the narrow one differs.
+priv fn read_money(v: std.json.Value) -> str fails { DataError } {
+    let out = ""
+    for code in keys_of(v) {
+        let entry = child(v, code)?
+        let symbol = entry.as_str()
+        let narrow = entry.as_str()
+        if entry.is_array() && entry.len() == 2 {
+            symbol = item(entry, 0).as_str()
+            narrow = item(entry, 1).as_str()
+        }
+        if symbol.is_none() || narrow.is_none() { fail DataError { what: "currencies: `$code` is a symbol or [symbol, narrow symbol]" } }
+        out.push("$code ${plain(symbol ?? "", code)?}|${plain(narrow ?? "", code)?}\n")
+    }
+    out
+}
+
+priv fn read_units(v: std.json.Value) -> str fails { DataError } {
+    let out = ""
+    for length in LENGTHS {
+        let table = child_or(v, length)
+        for name in keys_of(table) {
+            if Unit.parse(name).is_none() { fail DataError { what: "units: `$name` is not a unit" } }
+            out.push("$length $name ${read_forms(child(table, name)?)?}\n")
+        }
+    }
+    out
+}
+
+/// `{"one": "{0} hour", "other": "{0} hours"}` as `one:{0} hour|{0} hours`.
+priv fn read_forms(v: std.json.Value) -> str fails { DataError } {
+    let out = ""
+    for name in keys_of(v) {
+        if Plural.parse(name).is_none() { fail DataError { what: "`$name` is not a plural form" } }
+        if name != "other" { out.push("$name:${plain(text(v, name)?, name)?}|") }
+    }
+    if v.get_view("other").is_none() { fail DataError { what: "a unit has no `other` form" } }
+    out.push(plain(text(v, "other")?, "other")?)
+    out
+}
+
+/// Puts the fields `v` has over those of `d`.
+priv fn put_dates(mut d: Dates, v: std.json.Value) fails { DataError } {
+    for key in keys_of(v) {
+        match key {
+            "hour12" => d.hour12 = flag(v, key)?
+            "padHour24" => d.pad_hour24 = flag(v, key)?
+            "am" => d.am = text(v, key)?
+            "pm" => d.pm = text(v, key)?
+            "periodFirst" => d.period_first = flag(v, key)?
+            "periodSpace" => d.period_space = text(v, key)?
+            "hourSuffix" => d.hour_suffix = text(v, key)?
+            "numeric" => d.numeric = read_pattern(v, key)? ?? fail DataError { what: "`numeric` is missing" }
+            "shortYear2digit" => d.short_year_two_digits = flag(v, key)?
+            "text" => d.text = read_pattern(v, key)? ?? d.numeric.clone()
+            "textLong" => d.text_long = read_pattern(v, key)?
+            "short" => d.short = read_pattern(v, key)?
+            "weekdayFirst" => d.weekday_first = flag(v, key)?
+            "weekdaySep" => d.weekday_separator = text(v, key)?
+            "dateTimeSep" => d.date_time_separator = text(v, key)?
+            "cjk" => d.cjk = flag(v, key)?
+            "buddhistEra" => d.buddhist_era = text(v, key)?
+            "calendar" => d.calendar = Calendar.named(text(v, key)?) ?? fail DataError { what: "`calendar` is gregory or buddhist" }
+            // Null is English's.
+            "names" => if !child(v, key)?.is_null() { d.names = read_names(child(v, key)?)? }
+            _ => {}
+        }
+    }
+}
+
+/// `[["day", ". "], ["month", " "], ["year", ""]]`, or null.
+priv fn read_pattern(v: std.json.Value, key: str) -> Option<[DatePart; 3]> fails { DataError } {
+    let list = child_or(v, key)
+    if list.is_null() { return .None }
+    let out: [DatePart; 3] = date_order(.Year, "", .Year, "", .Year, "")
+    let seen: Vec<str> = []
+    if !list.is_array() || list.len() != 3 { fail DataError { what: "`$key`: expected a list of year, month and day" } }
+    for i in 0..3u64 {
+        let pair = item(list, i)
+        let name = item(pair, 0).as_str() ?? ""
+        let field = match name { "year" => DateField.Year, "month" => DateField.Month, "day" => DateField.Day
+            _ => fail DataError { what: "`$key`: expected year, month and day, each with what follows it" } }
+        if seen.contains(name) { fail DataError { what: "`$key`: $name is there twice" } }
+        let .Some(after) = item(pair, 1).as_str() else { fail DataError { what: "`$key`: expected what follows `$name`" } }
+        seen.push(move name)
+        out[i] = DatePart { field, after }
+    }
+    .Some(out)
+}
+
+priv fn read_names(v: std.json.Value) -> Names fails { DataError } {
+    Names {
+        months: twelve(v, "months")?, months_short: twelve(v, "monthsShort")?
+        weekdays: seven(v, "weekdays")?, weekdays_short: seven(v, "weekdaysShort")?
+        months_narrow: maybe_twelve(v, "monthsNarrow")?, months_alone: maybe_twelve(v, "monthsAlone")?
+        months_short_alone: maybe_twelve(v, "monthsShortAlone")?
+    }
+}
+
+priv const LIST_KINDS: [(str, str); 3] = [("and", "conjunction"), ("or", "disjunction"), ("units", "unit")]
+priv const JOINTS: [str; 4] = ["start", "middle", "end", "pair"]
+
+priv fn read_lists(v: std.json.Value) -> str fails { DataError } {
+    let out = ""
+    for (kind, name) in LIST_KINDS {
+        for length in LENGTHS {
+            let own = child(child(v, name)?, length)?
+            out.push("$length $kind ")
+            for key in JOINTS {
+                // What is between the items of a pattern: `, ` of `{0}, {1}`.
+                let pattern = plain(text(own, key)?, key)?
+                if !pattern.starts_with("{0}") || !pattern.ends_with("{1}") { fail DataError { what: "`$key`: expected `{0}`, a separator and `{1}`" } }
+                out.push(pattern[3..pattern.len() - 3])
+                out.push("|")
+            }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn read_relative(v: std.json.Value) -> str fails { DataError } {
+    let out = ""
+    for length in LENGTHS {
+        for (_, name) in TIME_UNITS {
+            let own = child(child(v, length)?, name)?
+            out.push("$length $name past ${read_forms(child(own, "past")?)?}\n")
+            out.push("$length $name future ${read_forms(child(own, "future")?)?}\n")
+            let near = child_or(own, "relative")
+            let named: Vec<str> = []
+            for day in keys_of(near) {
+                if (try std.text.parse_i64(day)).ok().is_none() { fail DataError { what: "relative: `$day` is not a number" } }
+                named.push("$day:${plain(text(near, day)?, day)?}")
+            }
+            out.push("$length $name named ${joined(named, "|")}\n")
+        }
+    }
+    out
+}
+
+priv fn child(v: std.json.Value, key: str) -> std.json.Value fails { DataError } {
+    match v.get_view(key) { .Some(own) => own.to_owned(), .None => fail DataError { what: "`$key` is missing" } }
+}
+
+/// The value of `key`, or null.
+priv fn child_or(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) { .Some(own) => own.to_owned(), .None => std.json.Value.Null }
+}
+
+/// The value at `i` of a list, or null.
+priv fn item(v: std.json.Value, i: u64) -> std.json.Value {
+    if !v.is_array() || i >= v.len() { return .Null }
+    match v.at_view(i) { .Some(own) => own.to_owned(), .None => std.json.Value.Null }
+}
+
+priv fn text(v: std.json.Value, key: str) -> str fails { DataError } {
+    child(v, key)?.as_str() ?? fail DataError { what: "`$key`: expected a text" }
+}
+
+priv fn maybe_text(v: std.json.Value, key: str) -> Option<str> fails { DataError } {
+    if child_or(v, key).is_null() { .None } else { .Some(text(v, key)?) }
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool fails { DataError } {
+    child(v, key)?.as_bool() ?? fail DataError { what: "`$key`: expected true or false" }
+}
+
+priv fn texts(v: std.json.Value, key: str, count: u64) -> Vec<str> fails { DataError } {
+    let list = child(v, key)?
+    let out: Vec<str> = []
+    for i in 0..count {
+        let .Some(s) = item(list, i).as_str() else { fail DataError { what: "`$key`: expected $count texts" } }
+        out.push(s)
+    }
+    if list.len() != count { fail DataError { what: "`$key`: expected $count texts" } }
+    out
+}
+
+priv fn twelve(v: std.json.Value, key: str) -> [str; 12] fails { DataError } {
+    let all = texts(v, key, 12)?
+    let out: [str; 12] = ["", "", "", "", "", "", "", "", "", "", "", ""]
+    for i in 0..12u64 { out[i] = all[i].clone() }
+    out
+}
+
+priv fn maybe_twelve(v: std.json.Value, key: str) -> Option<[str; 12]> fails { DataError } {
+    if child_or(v, key).is_null() { .None } else { .Some(twelve(v, key)?) }
+}
+
+priv fn seven(v: std.json.Value, key: str) -> [str; 7] fails { DataError } {
+    let all = texts(v, key, 7)?
+    let out: [str; 7] = ["", "", "", "", "", "", ""]
+    for i in 0..7u64 { out[i] = all[i].clone() }
+    out
+}
+
+/// The data of a built-in language as JSON, with what the region of the tag writes: a start for a
+/// language of your own.
+pub fn language_data(tag: str) -> Option<str> {
+    if !has_language(tag) { return .None }
+    let a = asked_by(tag)
+    let out = std.json.object()
+    out.push("numbers", numbers_json(numbers_for(a)))
+    out.push("currencies", money_json(a))
+    out.push("dates", dates_json(dates_in(a)))
+    let tables = formats_for(a).tables
+    let lists = std.json.object()
+    for (kind, name) in LIST_KINDS {
+        let lengths = std.json.object()
+        for length in LENGTH_ORDER {
+            let joints = std.json.object()
+            let parts = (length_line(tables.lists, length, kind) ?? "").split("|")
+            for i in 0..JOINTS.len() { joints.push(JOINTS[i], json_text("{0}${parts[i]}{1}")) }
+            lengths.push(length_name(length), closed(move joints))
+        }
+        lists.push(name, closed(move lengths))
+    }
+    out.push("lists", closed(move lists))
+    let relative = std.json.object()
+    let units = std.json.object()
+    for length in LENGTH_ORDER {
+        let times = std.json.object()
+        for (_, name) in TIME_UNITS {
+            let own = std.json.object()
+            own.push("past", forms_json(length_line(tables.relative, length, "$name past") ?? ""))
+            own.push("future", forms_json(length_line(tables.relative, length, "$name future") ?? ""))
+            let named = length_line(tables.relative, length, "$name named") ?? ""
+            if !named.is_empty() { own.push("relative", forms_json(named)) }
+            times.push(name, closed(move own))
+        }
+        relative.push(length_name(length), closed(move times))
+        let texts = std.json.object()
+        for (unit, name) in UNITS { texts.push(name, forms_json(unit_line(tables.units, unit, length))) }
+        units.push(length_name(length), closed(move texts))
+    }
+    out.push("units", closed(move units))
+    out.push("relative", closed(move relative))
+    .Some(std.json.encode(closed(move out)))
+}
+
+priv const LENGTH_ORDER: [Length; 3] = [.Long, .Short, .Narrow]
+
+priv fn closed(move o: std.json.ObjectBuilder) -> std.json.Value { std.json.ObjectBuilder.finish(move o) }
+
+priv fn json_text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+priv fn json_list(all: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for v in all { items.push(v.clone()) }
+    std.json.Value.List { items: move items }
+}
+
+priv fn json_texts(all: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in all { out.push(json_text(s)) }
+    json_list(out)
+}
+
+/// The forms of a line by name: a text without one is `other`.
+priv fn forms_json(line: str) -> std.json.Value {
+    let out = std.json.object()
+    for form in line.split("|") {
+        let name = form_name(form)
+        if name.is_empty() { out.push("other", json_text(form)) } else { out.push(name, json_text(form[name.len() + 1..].clone())) }
+    }
+    closed(move out)
+}
+
+priv fn numbers_json(n: Numbers) -> std.json.Value {
+    let out = std.json.object()
+    out.push("decimal", json_text(n.decimal))
+    out.push("group", json_text(n.group))
+    out.push("minGrouping", std.json.Value.from_u64(n.min_grouping))
+    out.push("indian", std.json.Value.Bool { value: n.indian })
+    out.push("minus", json_text(n.minus))
+    out.push("plus", json_text(n.plus))
+    out.push("percent", json_text(n.percent))
+    out.push("percentBefore", std.json.Value.Bool { value: n.percent_before })
+    out.push("nan", json_text(n.not_a_number))
+    out.push("exponential", json_text(n.exponential))
+    if !n.numbering.is_latin() {
+        let digits = ""
+        for digit in n.numbering.digits { digits.push_scalar(digit) }
+        out.push("numberingSystem", json_text(n.numbering.system))
+        out.push("digits", json_text(digits))
+    }
+    out.push("currencyBefore", std.json.Value.Bool { value: n.currency_before })
+    out.push("currencySpace", json_text(n.currency_space))
+    out.push("currencyGroup", match n.currency_group { .Some(own) => json_text(own), .None => std.json.Value.Null })
+    out.push("currencyDecimal", match n.currency_decimal { .Some(own) => json_text(own), .None => std.json.Value.Null })
+    out.push("currencyMark", json_text(n.currency_mark))
+    for (key, line) in [("compactShort", n.compact_short.clone()), ("compactLong", n.compact_long.clone())] {
+        let powers: Vec<std.json.Value> = []
+        for form in if line.is_empty() { [] } else { line.split("|") } {
+            let exponent = form_name(form)
+            powers.push(json_list([std.json.Value.from_u64(number_of(exponent)), json_text(form[exponent.len() + 1..].clone())]))
+        }
+        out.push(key, json_list(powers))
+    }
+    closed(move out)
+}
+
+priv fn money_json(a: Asked) -> std.json.Value {
+    let out = std.json.object()
+    let n = numbers_for(a)
+    let codes: Vec<str> = []
+    for table in n.money {
+        for line in table.lines() {
+            let code = before(line, " ")
+            if code.is_empty() || codes.contains(code) { continue }
+            if n.currency(code) is .Some(own) {
+                out.push(code, if own.symbol == own.narrow { json_text(own.symbol) } else { json_texts([own.symbol.clone(), own.narrow.clone()]) })
+            }
+            codes.push(move code)
+        }
+    }
+    closed(move out)
+}
+
+priv fn dates_json(d: Dates) -> std.json.Value {
+    let out = std.json.object()
+    out.push("hour12", std.json.Value.Bool { value: d.hour12 })
+    out.push("padHour24", std.json.Value.Bool { value: d.pad_hour24 })
+    out.push("am", json_text(d.am))
+    out.push("pm", json_text(d.pm))
+    out.push("periodFirst", std.json.Value.Bool { value: d.period_first })
+    out.push("periodSpace", json_text(d.period_space))
+    out.push("hourSuffix", json_text(d.hour_suffix))
+    out.push("numeric", order_json(.Some(d.numeric.clone())))
+    out.push("shortYear2digit", std.json.Value.Bool { value: d.short_year_two_digits })
+    out.push("text", order_json(.Some(d.text.clone())))
+    out.push("textLong", order_json(d.text_long))
+    out.push("short", order_json(d.short))
+    out.push("weekdayFirst", std.json.Value.Bool { value: d.weekday_first })
+    out.push("weekdaySep", json_text(d.weekday_separator))
+    out.push("dateTimeSep", json_text(d.date_time_separator))
+    out.push("calendar", json_text(d.calendar.name()))
+    out.push("buddhistEra", json_text(d.buddhist_era))
+    out.push("cjk", std.json.Value.Bool { value: d.cjk })
+    let names = std.json.object()
+    names.push("months", json_texts(d.names.months))
+    names.push("monthsShort", json_texts(d.names.months_short))
+    names.push("weekdays", json_texts(d.names.weekdays))
+    names.push("weekdaysShort", json_texts(d.names.weekdays_short))
+    for (key, own) in [("monthsNarrow", d.names.months_narrow.clone()), ("monthsAlone", d.names.months_alone.clone()), ("monthsShortAlone", d.names.months_short_alone.clone())] {
+        if own is .Some(all) { names.push(key, json_texts(all)) }
+    }
+    out.push("names", closed(move names))
+    closed(move out)
+}
+
+priv fn order_json(order: Option<[DatePart; 3]>) -> std.json.Value {
+    let .Some(parts) = order else { return .Null }
+    let out: Vec<std.json.Value> = []
+    for part in parts {
+        let name = match part.field { .Year => "year", .Month => "month", .Day => "day" }
+        out.push(json_texts([name, part.after.clone()]))
+    }
+    json_list(out)
+}

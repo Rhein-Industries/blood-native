@@ -1,0 +1,836 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/formats/html.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Reading HTML, after ProseMirror's DOMParser: the elements are gone through one after the other, and what
+/// their rules make is put where the schema takes it, in nodes that are made up where that is needed.
+namespace richtext
+
+/// A document of HTML. What the schema has no rule for is left out or comes as its text, so that any HTML
+/// can be read. Scripts, styles and white space between blocks are none of the content; `space` is what is
+/// done with other white space outside of code.
+pub fn Node.from_html(schema: Schema, html: str, space: HtmlSpace = .Collapse) -> Node fails { Error } {
+    let content = read_content(schema, html_reader(schema, html), 0, space, .None, false, false)
+    let kind = schema.top_node_type()
+    let doc = kind.create_and_fill(schema, Attrs.new(), content, []) ?? fail .Content { message: "The HTML cannot be made into a ${kind.name(schema)}" }
+    doc.check(schema)?
+    doc
+}
+
+/// The content of HTML, open as deep as it goes, not made to fit anywhere.
+pub fn Slice.from_html(schema: Schema, html: str, space: HtmlSpace = .Collapse) -> Slice {
+    Slice.max_open(read_content(schema, html_reader(schema, html), 0, space, .None, true, false))
+}
+
+/// The nodes in HTML that an app puts in by a command. White space stays, but for the line breaks that only
+/// set the elements apart.
+pub fn Fragment.from_html(schema: Schema, html: str) -> Fragment {
+    let r = html_reader(schema, "<body>$html</body>")
+    for i in 0..r.tree.nodes.len() {
+        let kept: Vec<u64> = []
+        for c in r.tree.nodes[i].children { if r.tree.nodes[c].name != "" || !is_between_elements(r.tree.nodes[c].text) { kept.push(c) } }
+        r.tree.nodes[i].children = kept
+    }
+    read_content(schema, r, 0, .Full, .None, true, false)
+}
+
+/// A line break alone, or one with two spaces.
+priv fn is_between_elements(text: str) -> bool {
+    let bytes: [u8] = text
+    text == "\n" || (bytes.len == 3 && bytes[0] == '\n' && is_html_space(bytes[1]) && is_html_space(bytes[2]))
+}
+
+/// Where HTML is for: the types around that place from the outside, and the textblock that is usual there.
+priv struct HtmlGoal { around: Vec<NodeType>, block: Option<NodeType> = .None }
+
+/// What is in the element `root` as nodes of the schema: the content of a document, or with `is_open` that of
+/// a slice. `is_clipboard` is for HTML that browsers made.
+priv fn read_content(schema: Schema, r: HtmlReader, root: u64, space: HtmlSpace, at: Option<HtmlGoal>, is_open: bool, is_clipboard: bool) -> Fragment {
+    let w = HtmlWalk.new(schema, space, at, is_open, is_clipboard)
+    w.add_all(schema, r, root, [])
+    w.finish(schema)
+}
+
+// Rules.
+
+/// What a rule makes.
+@derive(Copy, Eq) priv enum HtmlTarget { Node { kind: NodeType }, Mark { kind: MarkType }, Nothing }
+
+@derive(Eq) priv struct ReadyRule { rule: HtmlRule, target: HtmlTarget, attrs: Vec<AttrSpec> = [] }
+
+/// HTML as a tree with the rules to read it by.
+priv struct HtmlReader { tree: markup.HtmlTree, tags: Vec<ReadyRule> = [], styles: Vec<ReadyRule> = [] }
+
+priv fn html_reader(schema: Schema, html: str) -> HtmlReader {
+    let r = HtmlReader { tree: markup.HtmlTree.read(without_clipboard_header(html)) }
+    let all: Vec<ReadyRule> = []
+    for kind in schema.mark_types() {
+        let spec = kind.spec(schema)
+        for rule in spec.from_html { all.push(ready(schema, rule, .Mark { kind })) }
+    }
+    for kind in schema.node_types() {
+        let spec = kind.spec(schema)
+        for rule in spec.from_html { all.push(ready(schema, rule, .Node { kind })) }
+    }
+    all.sort_by({ a, b => b.rule.priority.cmp(a.rule.priority) })
+    for one in all { if one.rule.tag != "" { r.tags.push(one.clone()) } else if one.rule.style != "" { r.styles.push(one.clone()) } }
+    // Lists in a list are moved into the item before, unless the schema has them that way.
+    let is_nested = r.tags.any({ t => (t.rule.tag.starts_with("ul") || t.rule.tag.starts_with("ol")) && holds_itself(schema, t.target) })
+    if !is_nested { r.move_lists() }
+    r.spread_widths()
+    r
+}
+
+priv fn holds_itself(schema: Schema, target: HtmlTarget) -> bool { if target is .Node { kind } { kind.content_match().match_type(schema, kind) is .Some(_) } else { false } }
+
+priv fn ready(schema: Schema, rule: HtmlRule, own: HtmlTarget) -> ReadyRule {
+    let target = own
+    if rule.node != "" { target = match schema.node_type(rule.node) { .Some(kind) => .Node { kind }, .None => .Nothing } }
+        else if rule.mark != "" { target = match schema.mark_type(rule.mark) { .Some(kind) => .Mark { kind }, .None => .Nothing } }
+        else if rule.ignores || rule.clears != "" { target = .Nothing }
+    let attrs: Vec<AttrSpec> = match target { .Node { kind } => kind.spec(schema).attrs.clone(), .Mark { kind } => kind.spec(schema).attrs.clone(), .Nothing => [] }
+    ReadyRule { rule: rule.clone(), target, attrs }
+}
+
+/// HTML from the clipboard of Windows has lines about it before the first tag.
+priv fn without_clipboard_header(html: str) -> str {
+    let trimmed = html.trim()
+    if !trimmed.starts_with("Version:") { return html.clone() }
+    match (try trimmed.find("<")).ok() { .Some(at) => trimmed[at..trimmed.len()].clone(), .None => "" }
+}
+
+priv fn is_list_tag(name: str) -> bool { name == "ul" || name == "ol" }
+
+/// Moves lists that are directly in a list into the item before them, as some editors write them.
+priv fn HtmlReader.move_lists(mut r: HtmlReader) {
+    for i in 0..r.tree.nodes.len() {
+        if !is_list_tag(r.tree.nodes[i].name) { continue }
+        let kept: Vec<u64> = []
+        let item: Option<u64> = .None
+        let children = r.tree.nodes[i].children.clone()
+        for c in children {
+            let name = r.tree.nodes[c].name.clone()
+            if is_list_tag(name) && item is .Some(before) {
+                r.tree.nodes[before].children.push(c)
+                r.tree.nodes[c].parent = before
+                continue
+            }
+            if name == "li" { item = .Some(c) } else if name != "" { item = .None }
+            kept.push(c)
+        }
+        r.tree.nodes[i].children = kept
+    }
+}
+
+/// Gives the widths in a table's `colgroup` to its cells without one of their own.
+priv fn HtmlReader.spread_widths(mut r: HtmlReader) {
+    for i in 0..r.tree.nodes.len() {
+        if r.tree.nodes[i].name != "table" { continue }
+        let widths: Vec<Option<str>> = []
+        let rows: Vec<u64> = []
+        for c in r.tree.nodes[i].children {
+            match r.tree.nodes[c].name {
+                "colgroup" => { for col in r.tree.nodes[c].children { if r.tree.nodes[col].name == "col" { widths.push(html_attr(r.tree.nodes[col], "width")) } } }
+                "thead" | "tbody" | "tfoot" => { for row in r.tree.nodes[c].children { if r.tree.nodes[row].name == "tr" { rows.push(row) } } }
+                "tr" => rows.push(c),
+                _ => {}
+            }
+        }
+        if !widths.any({ w => w is .Some(_) }) { continue }
+        for row in rows {
+            let column: u64 = 0
+            let cells = r.tree.nodes[row].children.clone()
+            for c in cells {
+                if r.tree.nodes[c].name != "td" && r.tree.nodes[c].name != "th" { continue }
+                let has_own = html_attr(r.tree.nodes[c], "data-colwidth") is .Some(_) || html_attr(r.tree.nodes[c], "colwidth") is .Some(_)
+                if !has_own && column < widths.len() && widths[column] is .Some(w) { r.tree.nodes[c].attributes.push(markup.Attribute { name: "data-colwidth", value: w.clone() }) }
+                column += 1
+            }
+        }
+    }
+}
+
+/// Everything in an element that is text.
+priv fn html_text_of(tree: markup.HtmlTree, at: u64, mut out: str) {
+    out.push(tree.nodes[at].text)
+    for c in tree.nodes[at].children { html_text_of(tree, c, mut out) }
+}
+
+/// The first element in another one that a selector is for.
+priv fn find_element(r: HtmlReader, at: u64, selector: str) -> Option<u64> {
+    for c in r.tree.nodes[at].children {
+        if r.tree.nodes[c].name == "" { continue }
+        if matches_selector(r.tree.nodes[c], selector) { return .Some(c) }
+        if find_element(r, c, selector) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// The attributes that a rule gives, or none when it does not apply. `value` is that of a style.
+priv fn HtmlReader.read(r: HtmlReader, rule: ReadyRule, at: u64, value: str) -> Option<Attrs> {
+    let n: view markup.HtmlNode = r.tree.nodes[at]
+    let out = rule.rule.attrs.clone()
+    for (name, from) in rule.rule.attrs_from {
+        let raw = html_attr(n, from) ?? continue
+        let spec = rule.attrs.find_index({ a => a.name == name })
+        let kind: AttrKind = match spec { .Some(i) => rule.attrs[i].kind, .None => .Any }
+        // As text, unless the attribute is to be something else.
+        if typed_value(kind, raw) is .Some(v) { out.set(name, v) }
+    }
+    match rule.rule.read {
+        .Always => {}
+        .Has { text } => if !value.contains(text) { return .None }
+        .HasStyle { properties } => if !properties.any({ p => html_style(n, p) is .Some(_) }) { return .None }
+        .Bold { is_bold } => if is_bold_weight(value) != is_bold { return .None }
+        .NotNormal => if html_style(n, "font-weight") == .Some("normal") { return .None }
+        .Link => {
+            let href = html_attr(n, "href") ?? return .None
+            if !is_harmless(href) { return .None }
+            out.set("href", .Str(href))
+            out.set("title", text_or_null(html_attr(n, "title")))
+        }
+        .Language => out.set("language", text_or_null(r.language(at))),
+        .Start => out.set("start", whole_value(html_attr(n, "start") ?? "1") ?? std.json.Value.from_u64(1)),
+        .Checked => out.set("checked", .Bool(html_attr(n, "data-checked") == .Some("true"))),
+        .RowHeight => {
+            let height = html_style(n, "height") ?? ""
+            let text = height.strip_suffix("px") ?? height
+            out.set("height", match number_of(text) { .Some(h) => if h > 0.0 { whole_number(h) } else { .Null }, .None => .Null })
+        }
+        .Cell { only_empty } => {
+            if only_empty {
+                let text = ""
+                html_text_of(r.tree, at, mut text)
+                if has_more_than_space(text) || find_element(r, at, "*") is .Some(_) { return .None }
+            }
+            out.set("colspan", std.json.Value.from_u64(span_in(n, "colspan")))
+            out.set("rowspan", std.json.Value.from_u64(span_in(n, "rowspan")))
+            out.set("colwidth", widths_in(html_attr(n, "data-colwidth") ?? html_attr(n, "colwidth") ?? ""))
+            let align = std.text.lower((html_style(n, "text-align") ?? html_attr(n, "align") ?? "").trim())
+            out.set("align", if align == "left" || align == "center" || align == "right" { .Str(align) } else { .Null })
+        }
+    }
+    .Some(out)
+}
+
+priv fn text_or_null(text: Option<str>) -> std.json.Value { match text { .Some(t) => .Str(t.clone()), .None => .Null } }
+
+priv fn number_of(text: str) -> Option<f64> { (try std.num.parse_f64(text.trim())).ok() }
+
+/// A whole number as JSON.
+priv fn whole_value(text: str) -> Option<std.json.Value> {
+    let trimmed = text.trim()
+    let digits = trimmed.strip_prefix("-") ?? trimmed.strip_prefix("+") ?? trimmed
+    let bytes: [u8] = digits
+    if bytes.len == 0 || bytes.len > 15 || !bytes.all({ b => is_digit(b) }) { return .None }
+    (try std.json.Value.parse(if trimmed.starts_with("-") { "-${plain_digits(digits)}" } else { plain_digits(digits) })).ok()
+}
+
+/// Digits without zeros before them, which JSON does not have.
+priv fn plain_digits(digits: str) -> str {
+    let i: u64 = 0
+    while i + 1 < digits.len() && digits.byte(i) == '0' { i += 1 }
+    digits[i..digits.len()].clone()
+}
+
+priv fn is_bold_weight(value: str) -> bool { value == "bold" || value == "bolder" || (number_of(value) ?? 0.0) >= 600.0 }
+
+priv fn span_in(n: markup.HtmlNode, name: str) -> u64 {
+    let v = whole_value(html_attr(n, name) ?? "") ?? return 1
+    std.num.max<u64>(v.as_u64() ?? 1, 1)
+}
+
+/// The widths of the columns of a cell, with commas between them; 0 for one that has none.
+priv fn widths_in(text: str) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let has_one = false
+    for part in text.split(",") {
+        let w = number_of(part) ?? 0.0
+        if !(w > 0.0 && w < 1e9) { w = 0.0 }
+        if w > 0.0 { has_one = true }
+        items.push(whole_number(w))
+    }
+    if has_one { .List { items } } else { .Null }
+}
+
+/// The language of a block of code.
+priv fn HtmlReader.language(r: HtmlReader, at: u64) -> Option<str> {
+    if html_attr(r.tree.nodes[at], "data-language") is .Some(own) && own != "" { return .Some(own) }
+    let places: Vec<u64> = [at]
+    if find_element(r, at, "code") is .Some(code) { places.push(code) }
+    for place in places {
+        for c in (html_attr(r.tree.nodes[place], "class") ?? "").split_whitespace() {
+            let name = c.strip_prefix("language-") ?? c.strip_prefix("lang-") ?? ""
+            if name != "" { return .Some(name.clone()) }
+        }
+    }
+    .None
+}
+
+/// Adds the attributes that HTML has where their specs say, over those of the rule.
+priv fn add_own_attrs(n: markup.HtmlNode, specs: Vec<AttrSpec>, mut attrs: Attrs) {
+    for spec in specs {
+        let raw: Option<str> = match spec.from_html {
+            .Named => html_attr(n, spec.name),
+            .Attribute { name } => html_attr(n, name),
+            .Style { property } => html_style(n, property),
+            .Nowhere => .None,
+        }
+        let text = raw ?? continue
+        if spec.allowed_values.len() > 0 && !spec.allowed_values.contains(text.trim()) { continue }
+        let value: Option<std.json.Value> = if spec.kind == .Number || spec.kind == .Bool { typed_value(spec.kind, text) } else if spec.kind == .Str { .Some(std.json.Value.Str(text)) } else { .Some(value_in(text)) }
+        if value is .Some(v) { attrs.set(spec.name, v.clone()) }
+    }
+}
+
+/// Text as the kind of value an attribute has. None where it is none.
+priv fn typed_value(kind: AttrKind, text: str) -> Option<std.json.Value> {
+    match kind {
+        .Number => match whole_value(text) { .Some(v) => .Some(v), .None => match number_of(text) { .Some(n) => .Some(std.json.Value.from_f64(n)), .None => .None } },
+        .Bool => .Some(.Bool(text != "false")),
+        _ => .Some(.Str(text.clone())),
+    }
+}
+
+/// Text as Tiptap reads it from HTML: `true`, `false` and plain numbers are what they say.
+priv fn value_in(text: str) -> std.json.Value {
+    if text == "true" { return .Bool(true) }
+    if text == "false" { return .Bool(false) }
+    let body = text.strip_prefix("-") ?? text.strip_prefix("+") ?? text
+    let bytes: [u8] = body
+    let dots: u64 = 0
+    for b in bytes { if b == '.' { dots += 1 } else if !is_digit(b) { return .Str(text.clone()) } }
+    if bytes.len == 0 || dots > 1 || bytes[bytes.len - 1] == '.' { return .Str(text.clone()) }
+    if dots == 0 { return whole_value(text) ?? .Str(text.clone()) }
+    let whole = if body.starts_with(".") { "0$body" } else { body.clone() }
+    let n = number_of(whole) ?? return .Str(text.clone())
+    std.json.Value.from_f64(if text.starts_with("-") { -n } else { n })
+}
+
+// The walk.
+
+priv fn is_html_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 12 }
+
+priv fn has_more_than_space(text: str) -> bool {
+    let bytes: [u8] = text
+    bytes.any({ b => !is_html_space(b) })
+}
+
+/// A node that is being filled.
+priv struct OpenNode {
+    id: u64
+    /// None at the top of a slice.
+    kind: Option<NodeType>
+    attrs: Attrs = Attrs {}
+    marks: Vec<Mark> = []
+    /// An element is there for it: it is not made up.
+    is_solid: bool = true
+    /// How far its content got. None before its first node where it is open at the start.
+    match_at: Option<ContentMatch> = .None
+    space: HtmlSpace = .Collapse
+    is_open_left: bool = false
+    content: Vec<Node> = []
+    /// Where the node around it was before it.
+    match_before: Option<ContentMatch> = .None
+}
+
+/// Where an element or a text is.
+@derive(Copy) priv struct HtmlSpot { after_break: bool = false, is_last: bool = false, parent: u64 }
+
+priv struct HtmlWalk {
+    /// Where it goes.
+    at: Option<HtmlGoal>
+    /// Read as a slice, with open sides.
+    is_open: bool
+    is_clipboard: bool
+    nodes: Vec<OpenNode>
+    /// The one that content goes in. Those after it are done, but not yet put into it.
+    open: u64 = 0
+    next_id: u64 = 1
+    needs_block: bool = false
+    keeps_space: bool = false
+}
+
+priv fn HtmlWalk.new(schema: Schema, space: HtmlSpace, at: Option<HtmlGoal>, is_open: bool, is_clipboard: bool) -> HtmlWalk {
+    let kind: Option<NodeType> = if is_open { .None } else { .Some(schema.top_node_type()) }
+    let match_at: Option<ContentMatch> = match kind { .Some(k) => .Some(k.content_match()), .None => .None }
+    let top = OpenNode { id: 0, kind, match_at, space, is_open_left: is_open }
+    HtmlWalk { at: at.clone(), is_open, is_clipboard, nodes: [top] }
+}
+
+priv fn takes_inline(kind: Option<NodeType>) -> bool { if kind is .Some(k) { k.inline_content() } else { false } }
+
+priv fn is_block_tag(name: str) -> bool {
+    match name {
+        "address" | "article" | "aside" | "blockquote" | "canvas" | "dd" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "form"
+        | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "li" | "noscript" | "ol" | "output" | "p" | "pre" | "section"
+        | "table" | "tfoot" | "ul" => true,
+        _ => false,
+    }
+}
+
+priv fn is_ignored_tag(name: str) -> bool {
+    match name { "head" | "noscript" | "object" | "script" | "style" | "title" | "template" => true, _ => false }
+}
+
+priv fn is_inline_tag(name: str) -> bool {
+    match name {
+        "a" | "abbr" | "acronym" | "b" | "cite" | "code" | "del" | "em" | "i" | "ins" | "kbd" | "label" | "output" | "q" | "ruby" | "s" | "samp"
+        | "span" | "strong" | "sub" | "sup" | "time" | "u" | "tt" | "var" => true,
+        _ => false,
+    }
+}
+
+priv fn HtmlWalk.add_all(mut w: HtmlWalk, schema: Schema, r: HtmlReader, parent: u64, marks: Vec<Mark>) {
+    let children: view Vec<u64> = r.tree.nodes[parent].children
+    for i in 0..children.len() {
+        let spot = HtmlSpot { parent, after_break: i > 0 && r.tree.nodes[children[i - 1]].name == "br", is_last: i + 1 == children.len() }
+        if r.tree.nodes[children[i]].name == "" { w.add_text(schema, r, r.tree.nodes[children[i]].text, spot, marks) } else { w.add_element(schema, r, children[i], spot, marks, 0) }
+    }
+}
+
+/// Whether text at the open node is in a line: it is with other text, or in an element that is no block.
+priv fn HtmlWalk.is_in_line(w: HtmlWalk, r: HtmlReader, parent: u64) -> bool {
+    let top: view OpenNode = w.nodes[w.open]
+    if top.kind is .Some(k) { return k.inline_content() }
+    if top.content.len() > 0 { return top.content[0].is_inline() }
+    !is_block_tag(r.tree.nodes[parent].name)
+}
+
+priv fn HtmlWalk.add_text(mut w: HtmlWalk, schema: Schema, r: HtmlReader, text: str, spot: HtmlSpot, marks: Vec<Mark>) {
+    let space = w.nodes[w.open].space
+    if space == .Collapse && w.keeps_space { space = .Preserve }
+    if space != .Full && !has_more_than_space(text) && !w.is_in_line(r, spot.parent) { return }
+    let value = ""
+    match space {
+        .Full => { value = text.replace("\r\n", "\n").replace("\r", "\n") }
+        .Collapse => {
+            value = one_space(text)
+            if value.starts_with(" ") && w.open + 1 == w.nodes.len() {
+                let content: view Vec<Node> = w.nodes[w.open].content
+                let is_start = content.len() == 0 || spot.after_break
+                if !is_start {
+                    let before: view Node = content[content.len() - 1]
+                    is_start = is_block_image(schema, before) || (before.is_text() && before.text.len() > 0 && is_html_space(before.text.byte(before.text.len() - 1)))
+                }
+                if is_start { value = value[1..value.len()].clone() }
+            }
+        }
+        .Preserve => {
+            let clean = text.replace("\r\n", "\n").replace("\r", "\n")
+            let line_break: Option<Node> = .None
+            if clean.contains("\n") && schema.linebreak_replacement() is .Some(kind) { line_break = (try kind.create(schema, Attrs.new(), Fragment.new(), [])).ok() }
+            if line_break is .Some(one) && w.wrapping(schema, w.open, one) is .Some(_) {
+                let lines = clean.split("\n")
+                for i in 0..lines.len() {
+                    if i > 0 { let _ = w.insert(schema, one.clone(), marks, true) }
+                    if lines[i] != "" { let _ = w.insert(schema, schema.text(lines[i], []), marks, !has_more_than_space(lines[i])) }
+                }
+                return
+            }
+            value = clean.replace("\n", " ")
+        }
+    }
+    if value != "" { let _ = w.insert(schema, schema.text(value, []), marks, !has_more_than_space(value)) }
+}
+
+/// Text with one space in the place of each run of white space.
+priv fn one_space(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.text.with_capacity(text.len())
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len {
+        if !is_html_space(bytes[i]) {
+            i += 1
+            continue
+        }
+        out.push(text[from..i])
+        out.push(" ")
+        while i < bytes.len && is_html_space(bytes[i]) { i += 1 }
+        from = i
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// The first rule from `from` on that is for an element, and the attributes that it gives.
+priv fn HtmlWalk.rule_for(w: HtmlWalk, schema: Schema, r: HtmlReader, at: u64, from: u64) -> Option<(u64, Attrs)> {
+    for i in from..r.tags.len() {
+        let one: view ReadyRule = r.tags[i]
+        if !matches_selector(r.tree.nodes[at], one.rule.tag) { continue }
+        if one.rule.context != "" && !w.is_in_context(schema, one.rule.context) { continue }
+        let attrs = r.read(one, at, "") ?? continue
+        add_own_attrs(r.tree.nodes[at], one.attrs, mut attrs)
+        if !takes_attrs(schema, one.target, attrs) { continue }
+        return .Some((i, attrs))
+    }
+    .None
+}
+
+priv fn takes_attrs(schema: Schema, target: HtmlTarget, attrs: Attrs) -> bool {
+    match target {
+        .Node { kind } => !((try kind.compute_attrs(schema, attrs)) is .Err(_)),
+        .Mark { kind } => !((try kind.create(schema, attrs)) is .Err(_)),
+        .Nothing => true,
+    }
+}
+
+/// Reads an element with the first rule from `from` on that is for it, or without one.
+priv fn HtmlWalk.add_element(mut w: HtmlWalk, schema: Schema, r: HtmlReader, at: u64, spot: HtmlSpot, marks: Vec<Mark>, from: u64) {
+    let n: view markup.HtmlNode = r.tree.nodes[at]
+    let outer = w.keeps_space
+    if n.name == "pre" || (html_style(n, "white-space") ?? "").contains("pre") { w.keeps_space = true }
+    // At the end of a block browsers have one only to hold the line open.
+    let is_filler = w.is_clipboard && n.name == "br" && spot.is_last && !is_inline_tag(r.tree.nodes[spot.parent].name)
+    let found: Option<(u64, Attrs)> = if is_filler { .None } else { w.rule_for(schema, r, at, from) }
+    if found is .Some((index, attrs)) {
+        let rule: view HtmlRule = r.tags[index].rule
+        if rule.ignores { w.ignore(schema, n.name, marks) } else if rule.skips || rule.closes_parent || r.tags[index].target == .Nothing {
+            if rule.closes_parent && w.open > 0 { w.open -= 1 }
+            w.add_content(schema, r, at, marks, !rule.skips)
+        } else if w.read_styles(schema, r, at, marks) is .Some(inner) { w.add_by_rule(schema, r, at, spot, index, attrs, inner) }
+    } else if is_filler || is_ignored_tag(n.name) { w.ignore(schema, n.name, marks) } else { w.add_content(schema, r, at, marks, true) }
+    w.keeps_space = outer
+}
+
+/// A line break that is left out still says that there is a line.
+priv fn HtmlWalk.ignore(mut w: HtmlWalk, schema: Schema, name: str, marks: Vec<Mark>) {
+    if name == "br" && !takes_inline(w.nodes[w.open].kind) { let _ = w.find_place(schema, schema.text("-", []), marks, true) }
+}
+
+/// Reads what is in an element that makes nothing itself.
+priv fn HtmlWalk.add_content(mut w: HtmlWalk, schema: Schema, r: HtmlReader, at: u64, marks: Vec<Mark>, with_styles: bool) {
+    let n: view markup.HtmlNode = r.tree.nodes[at]
+    let is_block = is_block_tag(n.name)
+    let needed = w.needs_block
+    if is_block {
+        let top: view OpenNode = w.nodes[w.open]
+        if w.open > 0 && top.content.len() > 0 && top.content[0].is_inline() { w.open -= 1 }
+        if w.nodes[w.open].kind is .None { w.needs_block = true }
+    } else if n.children.len() == 0 {
+        w.break_line(schema, r, n.name, marks)
+        return
+    }
+    let id = w.nodes[w.open].id
+    let inner = if with_styles { w.read_styles(schema, r, at, marks) } else { Option.Some(marks.clone()) }
+    if inner is .Some(all) { w.add_all(schema, r, at, all) }
+    if is_block { let _ = w.go_back_to(id) }
+    w.needs_block = needed
+}
+
+/// A line break that there is no node for is one in the text.
+priv fn HtmlWalk.break_line(mut w: HtmlWalk, schema: Schema, r: HtmlReader, name: str, marks: Vec<Mark>) {
+    if name == "br" && takes_inline(w.nodes[w.open].kind) { w.add_text(schema, r, "\n", HtmlSpot { parent: 0, is_last: true }, marks) }
+}
+
+/// The marks with those that the style of an element adds or takes away. None when it is to be left out.
+priv fn HtmlWalk.read_styles(w: HtmlWalk, schema: Schema, r: HtmlReader, at: u64, marks: Vec<Mark>) -> Option<Vec<Mark>> {
+    let out = marks.clone()
+    let styles = html_styles(r.tree.nodes[at])
+    if styles.len() == 0 { return .Some(out) }
+    let done: Vec<str> = []
+    for one in r.styles {
+        let is_exact = one.rule.style.contains("=")
+        let parts = one.rule.style.split("=")
+        let property = std.text.lower(parts[0].trim())
+        if done.contains(property) { continue }
+        let place = styles.find_index({ s => s.0 == property }) ?? continue
+        let value = styles[place].1.clone()
+        if is_exact && !value.eq_ignore_ascii_case(parts[1].trim()) { continue }
+        if one.rule.context != "" && !w.is_in_context(schema, one.rule.context) { continue }
+        let attrs = r.read(one, at, value) ?? continue
+        if !takes_attrs(schema, one.target, attrs) { continue }
+        if one.rule.ignores { return .None }
+        if one.rule.clears != "" { if schema.mark_type(one.rule.clears) is .Some(kind) { out = kind.remove_from_set(out) } }
+            else if one.target is .Mark { kind } && (try kind.create(schema, attrs)) is .Ok(mark) { out.push(mark) }
+        if one.rule.consuming { done.push(property) }
+    }
+    .Some(out)
+}
+
+priv fn HtmlWalk.add_by_rule(mut w: HtmlWalk, schema: Schema, r: HtmlReader, at: u64, spot: HtmlSpot, index: u64, attrs: Attrs, marks: Vec<Mark>) {
+    let rule: view HtmlRule = r.tags[index].rule
+    let inner = marks.clone()
+    let has_entered = false
+    match r.tags[index].target {
+        .Node { kind } => if kind.is_leaf() {
+            // What is in its element is not read.
+            let is_in = false
+            if (try kind.create(schema, attrs.clone(), Fragment.new(), [])) is .Ok(node) { is_in = w.insert(schema, node, marks, r.tree.nodes[at].name == "br") }
+            if !is_in { w.break_line(schema, r, r.tree.nodes[at].name, marks) }
+            return
+        } else if w.enter(schema, kind, attrs, marks, rule.space) is .Some(rest) {
+            inner = rest
+            has_entered = true
+        }
+        .Mark { kind } => {
+            let all = attrs.clone()
+            // What an element inside of another says about its look is added to what that one says.
+            if kind.name(schema) == "textStyle" && inner.find_index({ m => m.kind == kind }) is .Some(place) {
+                all = inner[place].attrs.clone()
+                for a in attrs.items() { if !a.value.is_null() { all.set(a.name, a.value.clone()) } }
+                let _ = inner.try_remove(place)
+            }
+            if (try kind.create(schema, all)) is .Ok(mark) { inner.push(mark) }
+        }
+        .Nothing => {}
+    }
+    let id = w.nodes[w.open].id
+    if !rule.consuming { w.add_element(schema, r, at, spot, inner, index + 1) } else {
+        let content = if rule.content_element == "" { at } else { find_element(r, at, rule.content_element) ?? at }
+        w.add_all(schema, r, content, inner)
+    }
+    if has_entered && w.go_back_to(id) { w.open -= 1 }
+}
+
+/// What has to be made around a node for the open node `depth` to take it.
+priv fn HtmlWalk.wrapping(mut w: HtmlWalk, schema: Schema, depth: u64, node: Node) -> Option<Vec<NodeType>> {
+    if w.nodes[depth].match_at is .Some(m) { return m.find_wrapping(schema, node.kind) }
+    let kind = w.nodes[depth].kind
+    // At the top of a slice anything goes, unless it has ended.
+    if depth == 0 && kind is .None { return .Some([]) }
+    if !w.nodes[depth].is_open_left { return .None }
+    let own = kind ?? return .None
+    let start = own.content_match()
+    // It is open at its start: what is missing there may be somewhere else.
+    if start.fill_before(schema, Fragment.of([node.clone()]), false, 0) is .Some(fill) {
+        w.nodes[depth].match_at = start.match_fragment(schema, fill, 0, fill.len())
+        return match w.nodes[depth].match_at { .Some(m) => m.find_wrapping(schema, node.kind), .None => .None }
+    }
+    let wrap = start.find_wrapping(schema, node.kind) ?? return .None
+    w.nodes[depth].match_at = .Some(start)
+    .Some(wrap)
+}
+
+/// Goes to the open node that takes a node with the fewest nodes made around it, and makes these. Returns
+/// the marks that are left for the node, or none when it goes nowhere. A `cautious` one does not end an
+/// element for that.
+priv fn HtmlWalk.find_place(mut w: HtmlWalk, schema: Schema, node: Node, marks: Vec<Mark>, cautious: bool) -> Option<Vec<Mark>> {
+    let route: Option<Vec<NodeType>> = .None
+    let place: u64 = 0
+    let penalty: u64 = 0
+    let depth = w.open + 1
+    while depth > 0 {
+        depth -= 1
+        if w.wrapping(schema, depth, node) is .Some(found) {
+            let is_better = match route { .Some(before) => before.len() > found.len() + penalty, .None => true }
+            if is_better {
+                let is_direct = found.len() == 0
+                route = .Some(found)
+                place = depth
+                if is_direct { break }
+            }
+        }
+        if depth == w.open && node.is_block() && route is .None && w.fill_for(schema, node) { return .Some(marks.clone()) }
+        if w.nodes[depth].is_solid {
+            if cautious { break }
+            penalty += 2
+        }
+    }
+    let kinds = route ?? return .None
+    let _ = w.go_back_to(w.nodes[place].id)
+    let rest = marks.clone()
+    for kind in kinds { rest = w.enter_made(schema, kind, Attrs.new(), rest, false, .None) }
+    .Some(rest)
+}
+
+/// Puts what is missing before a node into the open one, if that makes it take the node: an item with a
+/// heading in it starts with an empty paragraph. ProseMirror takes the node out of the item instead.
+priv fn HtmlWalk.fill_for(mut w: HtmlWalk, schema: Schema, node: Node) -> bool {
+    let kind = w.nodes[w.open].kind ?? return false
+    let m = w.nodes[w.open].match_at ?? return false
+    let fill = m.fill_before(schema, Fragment.of([node.clone()]), false, 0) ?? return false
+    if kind.inline_content() || fill.len() == 0 { return false }
+    let next = m.match_fragment(schema, fill, 0, fill.len()) ?? return false
+    w.close_done(schema, false)
+    w.nodes[w.open].match_at = .Some(next)
+    w.nodes[w.open].content.append_move(fill.nodes().to_vec())
+    true
+}
+
+/// Puts a node where it goes. False when nothing takes it.
+priv fn HtmlWalk.insert(mut w: HtmlWalk, schema: Schema, node: Node, marks: Vec<Mark>, cautious: bool) -> bool {
+    let is_image = is_block_image(schema, node)
+    // A line break after an image that is a block goes.
+    if schema.linebreak_replacement() == .Some(node.kind) && w.open + 1 == w.nodes.len() {
+        let content: view Vec<Node> = w.nodes[w.open].content
+        if content.len() > 0 && is_block_image(schema, content[content.len() - 1]) { return true }
+    }
+    let left = marks.clone()
+    if node.is_inline() && w.needs_block && w.nodes[w.open].kind is .None && w.textblock(schema) is .Some(block) { left = w.enter_made(schema, block, Attrs.new(), left, false, .None) }
+    if is_image { w.end_line(schema, node.kind) }
+    let inner = w.find_place(schema, node, left, cautious) ?? return false
+    w.close_done(schema, false)
+    let top = w.open
+    if w.nodes[top].match_at is .Some(m) { w.nodes[top].match_at = m.match_type(schema, node.kind) }
+    let own: Vec<Mark> = []
+    for m in inner { if w.allows(schema, top, m.kind, node.kind) { own = m.add_to_set(schema, own) } }
+    for m in node.marks { if w.allows(schema, top, m.kind, node.kind) { own = m.add_to_set(schema, own) } }
+    w.nodes[top].content.push(node.clone().with_marks(own))
+    true
+}
+
+/// Whether the open node `at` may have a mark on a node of a type in it.
+priv fn HtmlWalk.allows(w: HtmlWalk, schema: Schema, at: u64, mark: MarkType, kind: NodeType) -> bool {
+    match w.nodes[at].kind { .Some(k) => k.allows_mark_type(schema, mark), .None => may_be_on(schema, mark, kind) }
+}
+
+/// Whether some node of the schema can hold a node of a type with this mark on it.
+priv fn may_be_on(schema: Schema, mark: MarkType, kind: NodeType) -> bool {
+    for parent in schema.node_types() {
+        if !parent.allows_mark_type(schema, mark) { continue }
+        let seen: Vec<ContentMatch> = [parent.content_match()]
+        let i: u64 = 0
+        while i < seen.len() {
+            let m = seen[i]
+            i += 1
+            for k in 0..m.edge_count(schema) {
+                let edge = m.edge(schema, k)
+                if edge.kind == kind { return true }
+                if !seen.contains(edge.next) { seen.push(edge.next) }
+            }
+        }
+    }
+    false
+}
+
+/// Starts a node of an element where one fits. Returns the marks for what is in it.
+priv fn HtmlWalk.enter(mut w: HtmlWalk, schema: Schema, kind: NodeType, attrs: Attrs, marks: Vec<Mark>, space: Option<HtmlSpace>) -> Option<Vec<Mark>> {
+    let probe = (try kind.create(schema, attrs.clone(), Fragment.new(), [])).ok() ?? return .None
+    let rest = w.find_place(schema, probe, marks, false) ?? return .None
+    .Some(w.enter_made(schema, kind, attrs, rest, true, space))
+}
+
+priv fn HtmlWalk.enter_made(mut w: HtmlWalk, schema: Schema, kind: NodeType, attrs: Attrs, marks: Vec<Mark>, is_solid: bool, space: Option<HtmlSpace>) -> Vec<Mark> {
+    w.close_done(schema, false)
+    let top = w.open
+    let before = w.nodes[top].match_at
+    if before is .Some(m) { w.nodes[top].match_at = m.match_type(schema, kind) }
+    let is_open_left = w.nodes[top].is_open_left && w.nodes[top].content.len() == 0 && !kind.is_isolating()
+    let own: Vec<Mark> = []
+    let rest: Vec<Mark> = []
+    for m in marks { if w.allows(schema, top, m.kind, kind) { own = m.add_to_set(schema, own) } else { rest.push(m.clone()) } }
+    w.nodes.push(OpenNode {
+        id: w.next_id, kind: .Some(kind), attrs: attrs.clone(), marks: own, is_solid,
+        match_at: if is_open_left { .None } else { .Some(kind.content_match()) },
+        space: space ?? if kind.keeps_whitespace() { .Full } else { w.nodes[top].space },
+        is_open_left, match_before: before,
+    })
+    w.next_id += 1
+    w.open += 1
+    rest
+}
+
+/// Ends the open text before an image that is a block: line breaks at its end go, and it goes itself when
+/// there is nothing in it and the image can be in its place.
+priv fn HtmlWalk.end_line(mut w: HtmlWalk, schema: Schema, image: NodeType) {
+    w.close_done(schema, false)
+    let top = w.open
+    if top == 0 || !takes_inline(w.nodes[top].kind) { return }
+    if schema.linebreak_replacement() is .Some(line_break) {
+        while w.nodes[top].content.len() > 0 && w.nodes[top].content[w.nodes[top].content.len() - 1].kind == line_break { w.nodes[top].content.truncate(w.nodes[top].content.len() - 1) }
+    }
+    if w.nodes[top].content.len() > 0 { return }
+    let fits = match w.nodes[top].match_before {
+        .Some(m) => m.match_type(schema, image) is .Some(_),
+        .None => match w.nodes[top - 1].kind { .Some(k) => k.content_match().match_type(schema, image) is .Some(_), .None => true },
+    }
+    if !fits { return }
+    w.nodes[top - 1].match_at = w.nodes[top].match_before
+    w.nodes.truncate(top)
+    w.open = top - 1
+}
+
+/// Puts the nodes that are done into those around them.
+priv fn HtmlWalk.close_done(mut w: HtmlWalk, schema: Schema, is_open_end: bool) {
+    while w.nodes.len() > w.open + 1 {
+        let last = w.nodes.pop() ?? return
+        let made = finished(schema, last, is_open_end)
+        let around = w.nodes.len() - 1
+        w.nodes[around].content.append_move(made)
+    }
+}
+
+/// An open node as it is with what it still needs, or its content where it cannot be made.
+priv fn finished(schema: Schema, move o: OpenNode, is_open_end: bool) -> Vec<Node> {
+    let content = std.mem.take(mut o.content)
+    // Space at the end of a line is none.
+    if o.space == .Collapse && content.len() > 0 && content[content.len() - 1].is_text() {
+        let last = content.len() - 1
+        let text = content[last].text.clone()
+        let end = text.len()
+        while end > 0 && is_html_space(text.byte(end - 1)) { end -= 1 }
+        if end == 0 { content.truncate(last) } else if end < text.len() { content[last] = content[last].with_text(text[0..end]) }
+    }
+    let all = Fragment.of(content)
+    if !is_open_end && o.match_at is .Some(m) && m.fill_before(schema, Fragment.new(), true, 0) is .Some(fill) { all.append(fill) }
+    let kind = o.kind ?? return all.nodes().to_vec()
+    match (try kind.create(schema, o.attrs.clone(), all.clone(), o.marks.clone())) { .Ok(node) => [node], .Err(_) => all.nodes().to_vec() }
+}
+
+/// What was read, with the nodes of the top in it.
+priv fn HtmlWalk.finish(mut w: HtmlWalk, schema: Schema) -> Fragment {
+    w.open = 0
+    w.close_done(schema, w.is_open)
+    let top = w.nodes.pop() ?? return Fragment.new()
+    top.kind = .None
+    Fragment.of(finished(schema, top, w.is_open))
+}
+
+/// Makes the node with an id the open one. False when it was closed.
+priv fn HtmlWalk.go_back_to(mut w: HtmlWalk, id: u64) -> bool {
+    let i = w.open + 1
+    while i > 0 {
+        i -= 1
+        if w.nodes[i].id == id {
+            w.open = i
+            return true
+        }
+        if w.keeps_space && w.nodes[i].space == .Collapse { w.nodes[i].space = .Preserve }
+    }
+    false
+}
+
+/// The textblock that text without one goes in: the usual one where the HTML is for, or the first of the
+/// schema.
+priv fn HtmlWalk.textblock(w: HtmlWalk, schema: Schema) -> Option<NodeType> {
+    if w.at is .Some(at) && at.block is .Some(kind) { return .Some(kind) }
+    for kind in schema.node_types() { if kind.is_textblock() && !kind.has_required_attrs() { return .Some(kind) } }
+    .None
+}
+
+/// Whether the open nodes, and those around where the HTML is for, are what a rule asks for.
+priv fn HtmlWalk.is_in_context(w: HtmlWalk, schema: Schema, context: str) -> bool {
+    // The types around, from the outside.
+    let around: Vec<NodeType> = []
+    if w.at is .Some(at) { around = at.around.clone() }
+    for i in 0..w.open + 1 { if w.nodes[i].kind is .Some(kind) && (i > 0 || around.len() == 0) { around.push(kind) } }
+    for one in context.split("|") { if matches_path(schema, one.trim().split("/"), around) { return true } }
+    false
+}
+
+/// Whether the last types of `around` are those in `path`. An empty part between two is any number.
+priv fn matches_path(schema: Schema, path: Vec<str>, around: Vec<NodeType>) -> bool {
+    let parts = path.clone()
+    if parts.len() > 0 && parts[parts.len() - 1] == "" { parts.truncate(parts.len() - 1) }
+    // The places that the parts before may end at.
+    let ends: Vec<u64> = [around.len()]
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let next: Vec<u64> = []
+        if parts[i] == "" {
+            if i == 0 { break }
+            let most: u64 = 0
+            for e in ends { most = std.num.max<u64>(most, e) }
+            for e in 0..most + 1 { next.push(e) }
+        } else {
+            for e in ends { if e > 0 && (around[e - 1].name(schema) == parts[i] || around[e - 1].is_in_group(schema, parts[i])) { next.push(e - 1) } }
+        }
+        if next.len() == 0 { return false }
+        ends = next
+    }
+    true
+}
+
+/// Whether a node is an image that stands between the blocks.
+priv fn is_block_image(schema: Schema, n: Node) -> bool { is_block_image_type(schema, n.kind) }
+priv fn is_block_image_type(schema: Schema, kind: NodeType) -> bool { !kind.is_inline() && kind.spec(schema).extra.get_str("render") == .Some("image") }

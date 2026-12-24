@@ -70,58 +70,77 @@ pub fn Editor.tr(e: Editor) -> Transaction { e.state.tr() }
 /// schema or the transaction was made for another state.
 pub fn Editor.apply(mut e: Editor, move tr: Transaction) -> Vec<Transaction> fails { Error } {
     if !e.limit.allows(e.state, tr) { return [] }
-    let old = e.state.clone()
-    let done: Vec<Transaction> = []
-    // The document and the selection before each of `done`.
-    let docs: Vec<Node> = [old.doc.clone()]
-    let selections: Vec<Selection> = [old.selection]
-    try { e.apply_one(move tr, mut done)? } catch { x => {
-        e.state = move old
-        fail x
-    } }
-    // How many of `done` each behavior has seen. Its own answers it does not see.
+    let done = Applied { state: outline_of(e.state) }
+    e.apply_one(move tr, mut done)?
+    // How many of what was applied each behavior has seen. Its own answers it does not see.
     let seen: Vec<u64> = Vec.filled(e.kit.behaviors.len(), 0)
     let goes_on = true
     while goes_on {
         goes_on = false
         for i in 0..seen.len() {
             let from = seen[i]
-            if from >= done.len() { continue }
-            let answer = e.answer(e.kit.behaviors[i], done[from..done.len()], docs[from], selections[from])
-            seen[i] = done.len()
+            if from >= done.trs.len() { continue }
+            let answer = e.answer(e.kit.behaviors[i], done.trs[from..done.trs.len()], done.doc_before(from, e.state.doc), done.selections[from])
+            seen[i] = done.trs.len()
             let .Some(more) = answer else { continue }
             if !e.limit.allows(e.state, more) { continue }
-            docs.push(e.state.doc.clone())
-            selections.push(e.state.selection)
-            let next = more.clone()
-            next.is_appended = true
-            try { e.apply_one(move next, mut done)? } catch { x => {
-                e.state = move old
+            more.is_appended = true
+            try { e.apply_one(move more, mut done)? } catch { x => {
+                e.take_back(move done)
                 fail x
             } }
-            seen[i] = done.len()
+            seen[i] = done.trs.len()
             goes_on = true
         }
-        if done.len() > MAX_ANSWERS {
-            e.state = move old
+        if done.trs.len() > MAX_ANSWERS {
+            e.take_back(move done)
             fail state_error("There is no end to the transactions that answer each other")
         }
     }
-    for t in done {
+    for i in 0..done.trs.len() { record_change(mut e.state.history, done.trs[i], done.selections[i]) }
+    for t in done.trs {
         e.search.update(t)
         for g in mut e.suggestions { g.update(t, e.state, e.is_editable) }
     }
-    done
+    done.trs
 }
 
 /// How many transactions may answer one before it is taken for endless.
 priv const MAX_ANSWERS: u64 = 256
 
-priv fn Editor.apply_one(mut e: Editor, move tr: Transaction, mut done: Vec<Transaction>) fails { Error } {
+/// Transactions that were applied together. The history does not have them before all are.
+priv struct Applied {
+    trs: Vec<Transaction> = []
+    /// The selection before each.
+    selections: Vec<Selection> = []
+    /// The documents that were changed, and how many there were before each transaction: the document
+    /// before it is the one with that number, or the one there is now.
+    docs: Vec<Node> = []
+    docs_before: Vec<u64> = []
+    /// The state before the first but for its document and history.
+    state: StateOutline
+}
+
+/// The document before the transaction `i`, where `now` is the one after all.
+priv fn Applied.doc_before(a: Applied, i: u64, now: Node) -> view Node from { a, now } {
+    if a.docs_before[i] < a.docs.len() { a.docs[a.docs_before[i]] } else { now }
+}
+
+priv fn Editor.apply_one(mut e: Editor, move tr: Transaction, mut done: Applied) fails { Error } {
     if tr.time is .None { tr.time = e.now }
     if !e.has_undo { tr.is_undoable = false }
-    e.state.apply(tr.clone())?
-    done.push(move tr)
+    check_transaction(e.state, tr)?
+    done.selections.push(e.state.selection)
+    follow_transaction(mut e.state, tr)
+    done.docs_before.push(done.docs.len())
+    if tr.transform.is_changed() { done.docs.push(std.mem.replace(mut e.state.doc, tr.doc().to_owned())) }
+    done.trs.push(move tr)
+}
+
+/// Goes back to before the first of what was applied.
+priv fn Editor.take_back(mut e: Editor, move done: Applied) {
+    if done.docs.len() > 0 { e.state.doc = done.docs[0].clone() }
+    go_back_to(mut e.state, done.state)
 }
 
 /// What a behavior does about transactions, given the document and the selection before them.
@@ -129,7 +148,7 @@ priv fn Editor.answer(e: Editor, b: Behavior, trs: [Transaction], before: Node, 
     match b {
         .TrailingBlock { options } => if trs.any({ tr => tr.meta.has(SKIP_TRAILING_BLOCK_META) }) { .None } else { e.state.add_trailing_block(options) },
         .ClearEmptied => clear_emptied(trs, before, selection, e.state),
-        .FixTables => e.state.fix_tables(.Some(before.clone())),
+        .FixTables => fix_changed_tables(e.state, before),
         .SelectCells { allow_table_node } => {
             let fitted = e.state.selection.fitted_to_tables(e.state.doc, allow_table_node) ?? return .None
             let tr = e.state.tr()
@@ -142,8 +161,8 @@ priv fn Editor.answer(e: Editor, b: Behavior, trs: [Transaction], before: Node, 
 }
 
 priv fn Editor.apply_found(mut e: Editor, move tr: Option<Transaction>) -> bool {
-    let .Some(found) = tr else { return false }
-    let done = (try e.apply(found.clone())).ok() ?? return false
+    let found = (move tr) ?? return false
+    let done = (try e.apply(move found)).ok() ?? return false
     done.len() > 0
 }
 

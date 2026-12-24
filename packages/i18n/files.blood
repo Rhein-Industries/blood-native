@@ -15,12 +15,18 @@ priv enum Node {
     Text { text: str }
     Table { entries: Vec<(str, Node)> }
     List
+    /// `null`, `~` or no value at all.
+    Nothing
 }
 
 /// The most values read from one file. YAML's aliases can repeat a small file without end.
 priv const MAX_NODES: u64 = 1_000_000
 
-/// Whether a file of this name holds translations, by its extension.
+/// How deep keys nest. The parsers refuse files that are deeper, but an alias can stand in itself.
+priv const MAX_NESTING: u64 = 128
+
+/// Whether a file of this name holds translations, by its extension in any case (nsh knows it in
+/// lower case only).
 pub fn is_locale_file(path: str) -> bool {
     let ext = extension(path)
     ext == "yml" || ext == "yaml" || ext == "json" || ext == "toml"
@@ -29,7 +35,8 @@ pub fn is_locale_file(path: str) -> bool {
 /// Adds the texts of one file. `path` gives the format by its extension and, in the first layout, the
 /// language by what is before it. Texts replace those that have the same language and key, so read an
 /// app's files in the order of their names. Numbers and `true` count as the text they are written
-/// as; a list counts as an empty text.
+/// as. A list, and a key without a value, counts as an empty text in a file for one language; in a
+/// file for all, the language falls back as if the key were not there.
 pub fn Translations.add_file(mut t: Translations, path: str, text: str) fails { FileError } {
     let ext = extension(path)
     let left = MAX_NODES
@@ -42,9 +49,25 @@ pub fn Translations.add_file(mut t: Translations, path: str, text: str) fails { 
         add_by_language(mut own, "", root)
         if own.is_empty() { fail FileError { file: path.clone(), reason: "no texts by language, as `_version: 2` promises" } }
         t.merge(move own)
+    } else if root is .Table { .. } | .Nothing {
+        // A language whose file is still empty can be chosen, and shows English.
+        let _ = language_slot(mut t, file_language(path))
+        if root is .Table { .. } { add_nested(mut t, file_language(path), "", root) }
     } else {
-        add_nested(mut t, file_language(path), "", root)
+        fail FileError { file: path.clone(), reason: "expected keys, each with its text" }
     }
+}
+
+/// The JSON `from_json` reads, with languages and keys in order: what a build step puts in a program
+/// in place of its files.
+pub fn Translations.to_json(t: Translations) -> str {
+    let out = std.json.object()
+    for tag in t.locales() {
+        let texts = std.json.object()
+        for key in t.keys(tag) { texts.push(key, std.json.Value.Str { value: (t.own(tag, key) ?? "").to_owned() }) }
+        out.push(tag, std.json.ObjectBuilder.finish(move texts))
+    }
+    std.json.encode(std.json.ObjectBuilder.finish(move out))
 }
 
 /// The translations of a JSON object of languages, each an object of keys: `{"en": {"hello": "Hello"}}`.
@@ -61,15 +84,21 @@ pub fn Translations.from_json(text: str) -> Translations fails { FileError } {
 
 /// `zh-CN` for `locales/app.zh-CN.yml`.
 priv fn file_language(path: str) -> str {
-    let name = after_last(path, "/")
+    let name = file_name(path)
     let stem = name[..name.len() - extension(name).len() - 1].clone()
     after_last(stem, ".")
 }
 
+/// The extension in lower case. `.yml` alone is a name without one.
 priv fn extension(path: str) -> str {
-    let name = after_last(path, "/")
-    if name.contains(".") { std.text.ascii_lower_str(after_last(name, ".")) } else { "" }
+    match (try file_name(path).rfind(".")).ok() {
+        .Some(at) => if at == 0 { "" } else { std.text.ascii_lower_str(after_last(path, ".")) }
+        .None => ""
+    }
 }
+
+/// The last part of a path, on Windows too.
+priv fn file_name(path: str) -> str { after_last(after_last(path, "/"), "\\") }
 
 /// `s` after the last `mark`, or all of it.
 priv fn after_last(s: str, mark: str) -> str {
@@ -94,7 +123,7 @@ priv fn version(root: Node) -> str {
 priv fn add_nested(mut t: Translations, tag: str, prefix: str, node: Node) {
     match node {
         .Text { text } => t.set(tag, prefix, text)
-        .List => t.set(tag, prefix, "")
+        .List | .Nothing => t.set(tag, prefix, "")
         .Table { entries } => {
             for (key, value) in entries {
                 if prefix.is_empty() && key == "_version" { continue }
@@ -125,7 +154,7 @@ priv fn json_node(file: str, text: str) -> Node fails { FileError } {
 
 priv fn from_json_value(value: std.json.Value) -> Node {
     match value {
-        .Null => .Text("")
+        .Null => .Nothing
         .Bool { value: yes } => .Text("$yes")
         .Number { value: n } => .Text(n.text.clone())
         .Str { value: text } => .Text(text.clone())
@@ -143,14 +172,15 @@ priv fn yaml_node(file: str, text: str, mut left: u64) -> Node fails { FileError
         yaml.Error { line, col, msg, .. } => fail FileError { file: file.clone(), reason: "$line:$col: $msg" }
     }
     match doc.root_id() {
-        .Some(root) => from_yaml(doc, root, mut left) ?? fail FileError { file: file.clone(), reason: "an alias stands for too much or nothing" }
+        .Some(root) => from_yaml(doc, root, mut left, 0) ?? fail FileError { file: file.clone(), reason: "an alias stands for itself, for too much or for nothing" }
         .None => .Table([])
     }
 }
 
-/// `.None` for an alias of nothing, or when a file unfolds to more than `MAX_NODES` values.
-priv fn from_yaml(doc: yaml.Doc, at: yaml.NodeId, mut left: u64) -> Option<Node> {
-    if left == 0 { return .None }
+/// `.None` for an alias of nothing or of what it is in, or when a file unfolds to more than
+/// `MAX_NODES` values.
+priv fn from_yaml(doc: yaml.Doc, at: yaml.NodeId, mut left: u64, nesting: u64) -> Option<Node> {
+    if left == 0 || nesting > MAX_NESTING { return .None }
     left -= 1
     let .Some(id) = doc.resolve(at) else { return .None }
     match doc.kind(id) {
@@ -161,7 +191,7 @@ priv fn from_yaml(doc: yaml.Doc, at: yaml.NodeId, mut left: u64) -> Option<Node>
             while next is .Some(key) {
                 let .Some(value) = doc.next_child(id, key) else { break }
                 let .Some(name) = doc.resolve(key) else { return .None }
-                let .Some(node) = from_yaml(doc, value, mut left) else { return .None }
+                let .Some(node) = from_yaml(doc, value, mut left, nesting + 1) else { return .None }
                 entries.push((doc.as_str(name) ?? "", move node))
                 next = doc.next_child(id, value)
             }
@@ -169,8 +199,8 @@ priv fn from_yaml(doc: yaml.Doc, at: yaml.NodeId, mut left: u64) -> Option<Node>
         }
         _ => {
             let text = doc.as_str(id) ?? ""
-            let empty = doc.scalar_style(id) is .Plain && (text == "~" || text == "null" || text == "Null" || text == "NULL")
-            .Some(.Text(if empty { "" } else { move text }))
+            let empty = doc.scalar_style(id) is .Plain && (text.is_empty() || text == "~" || text == "null" || text == "Null" || text == "NULL")
+            .Some(if empty { .Nothing } else { .Text(move text) })
         }
     }
 }

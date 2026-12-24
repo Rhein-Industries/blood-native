@@ -378,6 +378,14 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  * - Of what BN_OP_ACCESS says, whatever the system has a word for. An empty `value` takes back the one
  *   before. When assistive technology asks a node with `ranged` for more or less, send ArrowUp or
  *   ArrowDown to it as a key that goes down.
+ * - Where there are windows: BN_WINDOW_DRAG is a title bar, with all that the system does there on a double
+ *   click or the secondary button, but what can be pressed in it is pressed. BN_RESIZE_* sizes the
+ *   window, under the system's cursor for that edge. BN_OP_RESTORE undoes minimized, maximized and full
+ *   screen at once. If a loop of the system runs while the window is sized, bn_turn lets the app answer
+ *   before the frame is painted.
+ * - A press of the main button on an empty place takes the focus out of a field, see leave_field in
+ *   gtk_input.c. For Escape desktop/run.blood sees to it.
+ * - A link that is dropped comes as BN_EV_DROP_TEXT with its address.
  * - Start and end of a text go by the system's language (BN_ENV_RTL). The core has turned them round
  *   already where a part of the window is written the other way. */
 

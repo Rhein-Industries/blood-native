@@ -90,10 +90,9 @@ static void field(uint64_t id, gboolean many, const char *text) {
 }
 
 typedef struct { uint8_t kind; uint64_t id; double a, b, c, d; uint32_t mods, code; char text[256]; } Got;
-/* The next event, or one of kind 0. */
-static Got next(double ms) {
+/* The event of `n` bytes that the host returned last, or one of kind 0. */
+static Got got(size_t n) {
     Got g = {0};
-    size_t n = bn_next(ms);
     if (!n) return g;
     uint8_t *p = malloc(n);
     bn_read(p, n);
@@ -109,6 +108,7 @@ static Got next(double ms) {
     free(p);
     return g;
 }
+static Got next(double ms) { return got(bn_next(ms)); }
 /* The next event of a view. */
 static Got next_of(uint64_t id) {
     Got g;

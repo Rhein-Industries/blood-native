@@ -9,8 +9,8 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(BnView, bn_view, GTK_TYPE_WIDGET, G_IMPLEMENT_INTE
 /* A larger blur looks much the same and takes seconds to draw. */
 #define MOST_BLUR 200.f
 /* Cairo counts in 1/256 points with 32 bits. Over what does not fit it crashes, or takes a curve
- * apart without end. So larger views are drawn up to here only, and one that lies farther out in
- * its parent is not drawn. */
+ * apart without end. So larger views are drawn up to here only, and one that lies farther away from
+ * the window is not drawn. */
 #define MOST_SIZE 4e6f
 #define FAR 2e6f
 #define MOST_LINE 1e4f
@@ -210,12 +210,32 @@ static void add_shown(BnView *holder, GtkWidget *child, GtkSnapshot *snap) {
     gsk_render_node_unref(node);
 }
 
+/* Whether a child of `v` at `f` is too far away from the window. One far down in a long list is not
+ * once the list is scrolled there. */
+static gboolean is_far(BnView *v, BnRect f) {
+    if (fabsf(f.x) <= FAR && fabsf(f.y) <= FAR) return FALSE;
+    graphene_point_t at;
+    if (!bn_stage || !gtk_widget_compute_point(GTK_WIDGET(v), GTK_WIDGET(bn_stage), &GRAPHENE_POINT_INIT(f.x, f.y), &at)) return TRUE;
+    /* A large one may start far above and still reach into the window. */
+    gboolean near = at.x <= FAR && at.y <= FAR && at.x >= -4 * FAR && at.y >= -4 * FAR && at.x + f.w >= -FAR && at.y + f.h >= -FAR;
+    return !near;
+}
+
+/* GTK keeps what a view drew, so one that left out what was too far away has to look again when it moves. */
+void bn_view_look_again(BnView *v) {
+    for (GtkWidget *c = gtk_widget_get_first_child(GTK_WIDGET(v)); c; c = gtk_widget_get_next_sibling(c)) {
+        if (!BN_IS_VIEW(c) || !BN_VIEW(c)->leaves_out) continue;
+        gtk_widget_queue_draw(c);
+        bn_view_look_again(BN_VIEW(c));
+    }
+}
+
 static void add_children(BnView *v, GtkSnapshot *snap) {
     for (GtkWidget *c = gtk_widget_get_first_child(GTK_WIDGET(v)); c; c = gtk_widget_get_next_sibling(c)) {
         if (v->is_holder) { add_shown(v, c, snap); continue; }
-        if (BN_IS_VIEW(c)) {
-            BnRect f = current_frame(BN_VIEW(c));
-            if (fabsf(f.x) > FAR || fabsf(f.y) > FAR) continue;
+        if (BN_IS_VIEW(c) && is_far(v, current_frame(BN_VIEW(c)))) {
+            for (GtkWidget *w = GTK_WIDGET(v); w; w = gtk_widget_get_parent(w)) if (BN_IS_VIEW(w)) BN_VIEW(w)->leaves_out = TRUE;
+            continue;
         }
         gtk_widget_snapshot_child(GTK_WIDGET(v), c, snap);
     }

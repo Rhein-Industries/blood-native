@@ -52,6 +52,7 @@ struct _BnView {
     float extent_w, extent_h;
     gboolean scroll_x, scroll_y, bars;
     gboolean is_holder;
+    gboolean leaves_out; /* it or a view inside did not draw something that was too far away */
     guint glide;        /* the scrolling under way */
 
     gboolean hovered, active, dragging, over; /* `over`: something is dragged over it */
@@ -120,11 +121,6 @@ void bn_claim(GtkGesture *g);
 /* Puts right what GTK would stumble over. Call it before GTK starts. */
 void bn_before_start(void);
 extern const char *bn_nvidia; /* the file that is there with NVIDIA's driver */
-/* Works off one thing in the main loop, or goes on with what bn_let_app_answer held up. */
-gboolean bn_turn(gboolean block);
-/* Inside of a turn: holds it up until the app has worked off all events and asks for another one. */
-void bn_let_app_answer(void);
-void bn_finish_turn(void);
 /* A press on a view that is a title bar or an edge of the window, and a drag that began with it. */
 void bn_bar_pressed(BnView *v, GtkGesture *g, guint button, double x, double y);
 void bn_bar_dragged(BnView *v, GtkGestureDrag *g, double dx, double dy);
@@ -137,6 +133,7 @@ void bn_restore(void);
 BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role);
 void bn_view_set_look(BnView *v, BnLook look);
 void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad);
+void bn_view_look_again(BnView *v);
 /* Shows the cursor named `over`, or if that is NULL the one of the look. */
 void bn_view_cursor(BnView *v, const char *over);
 BnView *bn_holder(BnView *v);

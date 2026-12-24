@@ -161,18 +161,18 @@ static Told told;
 static int updates;
 
 /* An app whose only view fills the window. */
-static void live(double ms) {
-    double from = bn_now();
-    for (;;) {
-        Got g = next(20);
-        if (g.kind == BN_EV_ENV) {
-            told = (Told){g.a, g.b, g.mods & (BN_ENV_MAXIMIZED | BN_ENV_FULLSCREEN | BN_ENV_MINIMIZED)};
-            begin(); place(1, 0, 0, (float)g.a, (float)g.b); end();
-            updates++;
-        }
-        if (bn_now() - from > ms) return;
+static uint32_t answer(size_t n) {
+    Got g = got(n);
+    if (g.kind == BN_EV_ENV) {
+        told = (Told){g.a, g.b, g.mods & (BN_ENV_MAXIMIZED | BN_ENV_FULLSCREEN | BN_ENV_MINIMIZED)};
+        begin(); place(1, 0, 0, (float)g.a, (float)g.b); end();
+        updates++;
     }
+    return g.kind;
 }
+static uint32_t answer_all(void *app) { (void)app; while (answer(bn_next(0))) {} return 0; }
+static void live(double ms) { double from = bn_now(); while (bn_now() - from < ms) answer(bn_wait(20, answer_all, NULL)); }
+static uint32_t answer_and_end(void *app) { answer_all(app); return 1; }
 
 static int frames, late;
 
@@ -290,9 +290,10 @@ static int managed(void) {
     by_hand();
     /* A window that closes while it is being laid out. */
     begin(); u8(BN_OP_RESIZE); f32(700); f32(500); end();
-    while (next(1000).kind != BN_EV_ENV) {}
+    double from = bn_now();
+    while (told.w != 700 && bn_now() - from < 3000) bn_wait(1000, answer_and_end, NULL);
     bn_close();
-    check(!bn_next(0), "a window may close while its new size is answered");
+    check(told.w == 700 && !bn_next(0), "an app may end while it answers a new size");
     g_subprocess_force_exit(wm);
     g_object_unref(wm);
     return 0;
@@ -540,7 +541,7 @@ G_GNUC_END_IGNORE_DEPRECATIONS
 }
 
 /* Lets GTK work without taking the events that come. */
-static void spin(double ms) { double from = bn_now(); while (bn_now() - from < ms) if (!bn_turn(FALSE)) g_usleep(1000); }
+static void spin(double ms) { double from = bn_now(); while (bn_now() - from < ms) if (!g_main_context_iteration(NULL, FALSE)) g_usleep(1000); }
 
 static void drags(const char *program, const char *kind, const char *what, const char *name) {
     GSubprocess *p = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL, program, "source", kind, NULL);

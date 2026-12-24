@@ -1,12 +1,9 @@
 // Ported from nsh crates/nsh-platform-linux/src/{app,chrome,window,surface}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* The window as the desktop knows it: what has to be put right before GTK starts, title bars and edges
- * that the app draws, how the window lies on the screen, and new sizes that the app answers in the same
- * frame. */
+ * that the app draws, and how the window lies on the screen. */
 #define _GNU_SOURCE
 #include "gtk_host.h"
 #include <dlfcn.h>
-#include <sys/mman.h>
-#include <unistd.h>
 
 /* ---- before GTK starts ---- */
 
@@ -53,92 +50,6 @@ void bn_before_start(void) {
     g_free(dirs);
     skip_idle_portal();
 }
-
-/* ---- a size that is answered in the same frame ---- */
-
-/* GTK tells of a new size while it lays out the frame, in the middle of bn_next, and paints when that is
- * done. The app would answer one frame late, seen as a wobble at the edges while the window is resized. So
- * GTK's loop runs on a stack of its own. Once it knows the new size it stops there and bn_next returns
- * with that event. The app applies its changes as ever, and its next call of bn_next lets GTK go on, which
- * then lays out and paints what the app made of the new size. */
-#if defined __GLIBC__ && !defined __SANITIZE_THREAD__
-#include <ucontext.h>
-#ifndef __has_feature
-#define __has_feature(x) 0
-#endif
-#if __has_feature(address_sanitizer) || defined __SANITIZE_ADDRESS__
-#include <sanitizer/common_interface_defs.h>
-#define LEAVE(keep, to, size) __sanitizer_start_switch_fiber(keep, to, size)
-#define ARRIVE(keep, from, size) __sanitizer_finish_switch_fiber(keep, from, size)
-#else
-#define LEAVE(keep, to, size) ((void)(keep), (void)(to), (void)(size))
-#define ARRIVE(keep, from, size) ((void)(keep), (void)(from), (void)(size))
-#endif
-
-/* As large as the main one mostly is. Only what is used takes memory. */
-#define STACK ((size_t)16 << 20)
-
-static ucontext_t app, loop;
-static char *stack;             /* the loop's */
-static const void *app_stack;
-static size_t app_stack_size;
-static gboolean turning, paused, may_block, happened;
-
-static void run_loop(void) {
-    ARRIVE(NULL, &app_stack, &app_stack_size);
-    for (;;) {
-        happened = g_main_context_iteration(NULL, may_block);
-        turning = FALSE;
-        void *keep;
-        LEAVE(&keep, app_stack, app_stack_size);
-        swapcontext(&loop, &app);
-        ARRIVE(keep, &app_stack, &app_stack_size);
-    }
-}
-
-static gboolean make_stack(void) {
-    if (stack) return TRUE;
-    size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    void *p = mmap(NULL, STACK + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
-    if (p == MAP_FAILED || getcontext(&loop)) return FALSE;
-    /* Whoever goes past its end stops there instead of writing over something else. */
-    mprotect(p, page, PROT_NONE);
-    stack = (char *)p + page;
-    loop.uc_stack.ss_sp = stack;
-    loop.uc_stack.ss_size = STACK;
-    makecontext(&loop, run_loop, 0);
-    return TRUE;
-}
-
-gboolean bn_turn(gboolean block) {
-    /* Something inside of a turn that runs the loop itself, or no memory. */
-    if ((turning && !paused) || !make_stack()) return g_main_context_iteration(NULL, block);
-    may_block = block;
-    turning = TRUE;
-    paused = FALSE;
-    void *keep;
-    LEAVE(&keep, stack, STACK);
-    swapcontext(&app, &loop);
-    ARRIVE(keep, NULL, NULL);
-    return paused || happened;
-}
-
-void bn_let_app_answer(void) {
-    if (!turning || paused || bn_applying) return;
-    paused = TRUE;
-    void *keep;
-    LEAVE(&keep, app_stack, app_stack_size);
-    swapcontext(&loop, &app);
-    ARRIVE(keep, &app_stack, &app_stack_size);
-}
-
-void bn_finish_turn(void) { while (paused) bn_turn(FALSE); }
-#else
-/* Without two stacks the app answers one frame late. */
-gboolean bn_turn(gboolean block) { return g_main_context_iteration(NULL, block); }
-void bn_let_app_answer(void) {}
-void bn_finish_turn(void) {}
-#endif
 
 /* ---- title bars and edges ---- */
 

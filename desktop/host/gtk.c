@@ -110,8 +110,8 @@ size_t bn_next(double ms) {
     gboolean late = FALSE, got;
     if (isnan(ms)) ms = 0;
     guint timer = ms > 0 ? g_timeout_add_once((guint)ceil(MIN(ms, 1e9)), set_flag, &late) : 0;
-    while (!(got = take()) && !late && !g_atomic_int_compare_and_exchange(&woken, 1, 0)) {
-        if (!bn_turn(ms != 0) && ms == 0) break;
+    while (!(got = take()) && !late && !bn_turning() && !g_atomic_int_compare_and_exchange(&woken, 1, 0)) {
+        if (!g_main_context_iteration(NULL, ms != 0) && ms == 0) break;
     }
     if (timer && !late) g_source_remove(timer);
     return got ? current->len : 0;
@@ -177,7 +177,9 @@ void bn_root_resized(int w, int h) {
     stage_w = w;
     stage_h = h;
     push_env();
-    if (shown) bn_let_app_answer();
+    /* GTK is about to place what is inside and to paint. An app that waits answers right now, so that this
+     * frame already shows what it makes of the new size. */
+    if (shown) bn_turn();
 }
 
 static void on_surroundings(GObject *o, GParamSpec *p, gpointer data) { (void)o, (void)p, (void)data; push_env(); }
@@ -307,7 +309,6 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
 
 void bn_close(void) {
     if (!bn_window) return;
-    bn_finish_turn();
     GtkSettings *s = gtk_widget_get_settings(bn_window);
     g_signal_handlers_disconnect_by_func(s, on_surroundings, NULL);
     g_signal_handlers_disconnect_by_func(s, on_fonts, NULL);

@@ -277,7 +277,16 @@ static void start(struct call *c) {
             SET(e, CURLOPT_NOBODY, 1L);
         }
         SET(e, CURLOPT_CUSTOMREQUEST, c->method);
+        char *own = NULL;
         for (struct line *l = c->headers; l; l = l->next) {
+            // Those of the app and those that were kept have to stand in one header.
+            if (!strncasecmp(l->text, "Cookie:", 7)) {
+                const char *value = l->text + 7 + strspn(l->text + 7, " ");
+                size_t had = own ? strlen(own) : 0;
+                own = need(realloc(own, had + strlen(value) + 3));
+                snprintf(own + had, strlen(value) + 3, "%s%s", had ? "; " : "", value);
+                continue;
+            }
             // An empty value has to be written with a semicolon, or it would take the header away.
             size_t n = strlen(l->text);
             const char *colon = strchr(l->text, ':');
@@ -291,6 +300,8 @@ static void start(struct call *c) {
                 h->headers = curl.slist_append(h->headers, l->text);
             }
         }
+        if (own && *own) SET(e, CURLOPT_COOKIE, own);
+        free(own);
         SET(e, CURLOPT_HTTPHEADER, h->headers);
     }
 #undef SET

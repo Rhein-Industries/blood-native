@@ -1,0 +1,77 @@
+/// Where running apps can be found: a folder of the user that nobody else can enter, with a socket and
+/// a record for each app.
+namespace devtools
+
+/// A running app that listens, as its record says.
+@derive(std.Json) pub struct Session {
+    pub app: str
+    pub pid: u32
+    pub title: str
+    /// Where it was started.
+    pub folder: str
+    /// The path of its Unix socket.
+    pub socket: str
+    /// The port of 127.0.0.1 it listens on as well, or `0`, and what a client there has to know.
+    pub port: u16
+    pub token: str
+    /// The file with what it has written to its output and error streams, or nothing.
+    pub log: str
+}
+
+/// The folder. The system removes it when the user logs out, where the system has such a place.
+priv fn folder_of_sessions() -> Option<str> needs { std.sys.Env, System } {
+    let .Some(user) = std.os.current_euid() else { return .None }
+    let own = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let path = if own.starts_with("/") { "$own/blood-native" } else { "/tmp/blood-native-$user" }
+    if System.private_folder(path) == 0 { return .None }
+    .Some(move path)
+}
+
+/// `name` with only what is safe in a file name, and not too long for the path of a socket.
+priv fn plain_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..std.num.min(name.len(), 40) {
+        let c = name.byte(i)
+        let fine = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_'
+        out.push_byte(if fine { c } else { '-' })
+    }
+    if out.is_empty() { "app" } else { out.into_str_lossy() }
+}
+
+/// Reading and writing for the owner: `0600`.
+priv const OWNER_ONLY: u32 = 0x180
+
+/// Writes a new file that only this user can read.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, OWNER_ONLY)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Removes what there is of these files.
+priv fn forget(paths: [str]) needs { std.sys.Fs } {
+    for p in paths { if !p.is_empty() { std.sys.Fs.remove(p) ?? () } }
+}
+
+/// The apps that run now, by name. What a program left behind that did not end well is removed.
+pub fn sessions() -> Vec<Session> needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, System } {
+    let out: Vec<Session> = []
+    let .Some(folder) = folder_of_sessions() else { return out }
+    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(folder) ?? [] if e.name.ends_with(".json")]
+    names.sort()
+    for name in names {
+        let path = "$folder/$name"
+        let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        let s = std.json.decode<Session>(text) catch { std.json.Bad { .. } => continue }
+        if answers(s.socket) { out.push(move s); continue }
+        forget([path, s.socket, s.log])
+    }
+    out
+}
+
+/// Whether something listens there.
+priv fn answers(socket: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let fd = std.sys.Unix.connect(socket) catch { std.sys.IoError { .. } => return false }
+    std.sys.Net.close_quiet(move fd)
+    true
+}

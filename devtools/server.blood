@@ -1,0 +1,230 @@
+// Ported from nsh crates/nsh-dev/src/attach.rs and crates/nsh-platform-linux/src/agent.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The sockets of a running app. The Unix socket lies in a folder that only this user can enter, and
+/// the other end has to be a process of this user. TCP is there only for `Options.tcp`, on 127.0.0.1
+/// and nowhere else, and every connection has to start with the token from the record of the session.
+/// A line that is no request ends a TCP connection, so that no page in a browser can get through.
+namespace devtools
+
+/// Descriptors are kept as numbers, as the event loop of the platform wants them.
+priv struct Client {
+    fd: i32
+    /// Has shown the token, or needs none.
+    known: bool
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+    /// How much of `output` is on its way.
+    sent: u64 = 0
+    /// Nothing more comes from there.
+    ended: bool = false
+    /// To be closed once `output` is out.
+    leaving: bool = false
+}
+
+@derive(Copy) priv struct Listener { fd: i32, tcp: bool }
+
+priv struct Server { me: Session, record: str, listeners: Vec<Listener>, clients: Vec<Client> }
+
+/// The longest line a client may send, and how many clients there may be.
+priv const LONGEST_LINE: u64 = 4194304
+priv const MOST_CLIENTS: u64 = 32
+
+/// Digits of the token, each of four random bits.
+priv const TOKEN_LEN: u64 = 64
+
+priv fn silent_server(move me: Session) -> Server { Server { me: move me, record: "", listeners: [], clients: [] } }
+
+/// Starts to listen. Returns what stands in the way, if anything does; the app can go on without.
+priv fn open_sockets(mut s: Server, folder: str, tcp: Option<u16>) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, System } fails { std.sys.IoError, std.os.Errno } {
+    let base = "$folder/${s.me.app}-${s.me.pid}"
+    // From a process with the same number that did not end well.
+    forget(["$base.sock", "$base.json"])
+    let fd = std.sys.Unix.listen("$base.sock", 16)?
+    s.me.socket = "$base.sock"
+    System.owner_only(s.me.socket)
+    s.listen(move fd, false)?
+    if tcp is .Some(port) {
+        s.me.token = new_token()?
+        let on_port = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+        s.me.port = std.sys.Net.local_port(on_port) ?? 0
+        s.listen(move on_port, true)?
+    }
+    write_private("$base.json", std.json.encode(s.me))?
+    s.record = "$base.json"
+}
+
+priv fn Server.listen(mut s: Server, move fd: std.os.Fd, tcp: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let ready = try std.sys.Net.set_nonblocking(fd, true)
+    s.listeners.push(Listener { fd: std.os.into_raw(move fd), tcp })
+    match ready { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+priv fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } { std.enc.hex_str(std.sys.Random.bytes(TOKEN_LEN / 2)?) }
+
+/// Whether both are the same, without telling by the time it takes where they differ.
+priv fn same_secret(a: str, b: str) -> bool { !b.is_empty() && std.crypto.ct_eq(a, b) }
+
+// ---- descriptors that are kept as numbers ----
+
+priv fn receive(raw: i32, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let got = try std.sys.Net.recv(fd, mut into)
+    let _ = std.os.into_raw(move fd)
+    match got { .Ok(n) => n, .Err(e) => fail e }
+}
+
+priv fn send_some(raw: i32, bytes: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let got = try std.sys.Net.send_from(fd, bytes, from)
+    let _ = std.os.into_raw(move fd)
+    match got { .Ok(n) => n, .Err(e) => fail e }
+}
+
+/// The next connection that waits, or `.None`.
+priv fn next_connection(l: Listener) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Unix } {
+    let listener = std.os.from_raw(l.fd)
+    let got = if l.tcp { try std.sys.Net.accept(listener) } else { try std.sys.Unix.accept(listener) }
+    let _ = std.os.into_raw(move listener)
+    match move got { .Ok(fd) => .Some(move fd), .Err(_) => .None }
+}
+
+priv fn is_ours(fd: std.os.Fd) -> bool needs { std.sys.Unix } {
+    let peer = std.sys.Unix.peer(fd) catch { std.sys.IoError { .. } => return false }
+    std.os.current_euid() == .Some(peer.uid())
+}
+
+// ---- turns ----
+
+priv fn Server.accept(mut s: Server) needs { std.sys.Net, std.sys.Unix } {
+    for i in 0..s.listeners.len() {
+        let tcp = s.listeners[i].tcp
+        while true {
+            let .Some(fd) = next_connection(s.listeners[i]) else { break }
+            let ready = try std.sys.Net.set_nonblocking(fd, true)
+            if ready.is_err() || s.clients.len() >= MOST_CLIENTS || !tcp && !is_ours(fd) { std.sys.Net.close_quiet(move fd); continue }
+            s.clients.push(Client { fd: std.os.into_raw(move fd), known: !tcp, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new() })
+        }
+    }
+}
+
+/// Takes in what has arrived.
+priv fn Client.read(mut c: Client) needs { std.sys.Net } {
+    while !c.ended && !c.leaving && c.input.len() <= LONGEST_LINE {
+        let n = receive(c.fd, mut c.input) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { .. } => 0
+        }
+        if n == 0 { c.ended = true }
+    }
+}
+
+/// Sends on what there is room for.
+priv fn Client.write(mut c: Client) needs { std.sys.Net } {
+    while c.sent < c.output.len() {
+        let n = send_some(c.fd, c.output, c.sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { .. } => { c.ended = true; c.leaving = true; c.sent = c.output.len(); return }
+        }
+        c.sent += n
+    }
+    c.output.clear()
+    c.sent = 0
+}
+
+/// Takes the next whole line out of what has arrived. The last one may lack its end.
+priv fn Client.line(mut c: Client) -> Option<Vec<u8>> {
+    // One answer at a time: the next request can wait until somebody has read this one.
+    if c.leaving || !c.output.is_empty() { return .None }
+    let bytes = c.input.view_of()
+    let end: Option<u64> = .None
+    for i in 0..bytes.len() { if bytes[i] == '\n' { end = .Some(i); break } }
+    let at = match end { .Some(i) => i, .None => if c.ended && bytes.len() > 0 { bytes.len() } else { return .None } }
+    let line: Vec<u8> = [b for b in bytes[0..at]]
+    c.input.consume(std.num.min(at + 1, c.input.len()))
+    .Some(move line)
+}
+
+/// Whether the line is a JSON object with the right `token`.
+priv fn shows(line: [u8], token: str) -> bool {
+    let shown = std.json.Cursor.new(line).str_or("token", "") catch { std.json.Bad { .. } => return false }
+    same_secret(shown, token)
+}
+
+/// Lets a client from the network in if its first line has the token. Such a line may ask for
+/// something at once.
+priv fn Server.admit(mut s: Server, at: u64, line: [u8]) -> bool {
+    if s.clients[at].known { return true }
+    s.clients[at].known = shows(line, s.me.token)
+    if !s.clients[at].known {
+        s.clients[at].output.push_str(refusal_line(Refusal { reason: "forbidden", message: "the first line over TCP needs the `token` of this session" }))
+        s.clients[at].leaving = true
+        return false
+    }
+    let asks = std.json.Cursor.new(line).opt_str("do") catch { std.json.Bad { .. } => .None }
+    if asks is .None { s.clients[at].output.push_str(answer_line("null", "null")); return false }
+    true
+}
+
+/// Answers what has arrived. While a step runs, the window goes on and other clients wait.
+priv fn take_turn<S, Msg: Storable>(mut s: Server, mut d: testing.Driver<Dev<S, Msg>, Msg>)
+    needs { testing.Window, native.Gauge, std.sys.Net, std.sys.Unix, std.sys.Fs } {
+    s.accept()
+    for i in 0..s.clients.len() {
+        s.clients[i].read()
+        while s.clients[i].line() is .Some(line) {
+            if line.len() == 0 { continue }
+            if s.admit(i, line) { s.clients[i].output.push_str(reply(mut d, s.me, line)) }
+            s.clients[i].write()
+        }
+        if s.clients[i].input.len() > LONGEST_LINE {
+            s.clients[i].output.push_str(refusal_line(Refusal { message: "a line can have $LONGEST_LINE bytes" }))
+            s.clients[i].leaving = true
+        }
+        s.clients[i].write()
+    }
+}
+
+/// Lets go of the clients that are done.
+priv fn sweep(mut s: Server) needs { std.sys.Net, Watching } {
+    let i: u64 = 0
+    while i < s.clients.len() {
+        let c = s.clients[i]
+        if (c.ended && c.input.is_empty() || c.leaving) && c.output.is_empty() {
+            Watching.unwatch(c.fd)
+            std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+            let _ = s.clients.swap_remove(i) catch { NotFound { .. } => return }
+        } else { i += 1 }
+    }
+}
+
+/// Makes the window look here again as soon as there is something to do.
+priv fn watch_sockets(s: Server) needs { Watching } {
+    for l in s.listeners { Watching.watch(l.fd, false) }
+    for c in s.clients { if !(c.ended && c.output.is_empty()) { Watching.watch(c.fd, !c.output.is_empty()) } }
+}
+
+/// Stops listening and removes what others could find.
+priv fn close_sockets(mut s: Server) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, Watching } {
+    // The last answer still has to reach whoever closed the app.
+    for _ in 0..100 {
+        let left = false
+        for c in mut s.clients { c.write(); if !c.output.is_empty() { left = true } }
+        if !left { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    for c in s.clients { Watching.unwatch(c.fd); std.sys.Net.close_quiet(std.os.from_raw(c.fd)) }
+    for l in s.listeners { Watching.unwatch(l.fd); std.sys.Net.close_quiet(std.os.from_raw(l.fd)) }
+    s.clients = []
+    s.listeners = []
+    forget([s.record, s.me.socket, s.me.log])
+}
+
+/// Waking the event loop of the window for a socket.
+priv service Watching {
+    fn watch(fd: i32, write: bool)
+    fn unwatch(fd: i32)
+}
+
+priv layer InWindow: Watching needs { Widgets } {
+    fn watch(fd: i32, write: bool) { Widgets.watch(fd, if write { 1 } else { 0 }) }
+    fn unwatch(fd: i32) { Widgets.unwatch(fd) }
+}

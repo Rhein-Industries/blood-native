@@ -66,10 +66,10 @@ pub fn open<S, Msg: Storable>(
     platform.title = options.title.clone()
     let d = Driver<S, Msg> { app: move app, platform: move platform, settle: options.settle, print: options.print }
     d.platform.locale = options.locale.clone()
-    d.platform.pending.push_back(.Locale(options.locale.clone()))
-    d.platform.pending.push_back(.Env(env))
+    d.platform.pending.push_back(.Tell(.Locale(options.locale.clone())))
+    d.platform.pending.push_back(.Tell(.Env(env)))
     begin(mut d.platform.log, "open")
-    settle(mut d) catch { f => end_test(d.print, "open: ${f.report()}") }
+    provide { NoWindow, native.Gauge.Estimate } { settle(mut d) catch { f => end_test(d.print, "open: ${f.report()}") } }
     move d
 }
 
@@ -88,10 +88,15 @@ priv const RESTLESS: u64 = 5000
 priv const REPICKS: u64 = 20
 
 /// Lets the app work off everything the platform has to tell it now.
-priv fn pump<S, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
+priv fn pump<S, Msg: Storable>(mut d: Driver<S, Msg>) needs { Window, native.Gauge } fails { Failure } {
     let rounds: u64 = 0
     let picks: u64 = 0
     while !d.platform.quit {
+        if d.platform.live && d.platform.pending.len() == 0 {
+            // What the widgets made of the last thing they were asked for.
+            let heard = Window.next(0.0)
+            if heard is .Idle { see(mut d) } else { d.platform.pending.push_back(.Tell(move heard)) }
+        }
         if d.platform.pending.len() == 0 {
             // A view that jumps away from the pointer and back again would go on for ever.
             if picks == REPICKS { note(mut d.platform.log, "what is under the pointer keeps changing"); break }
@@ -101,13 +106,17 @@ priv fn pump<S, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
         rounds += 1
         if rounds > RESTLESS { fail failed(.Restless, "the app keeps causing itself events: more than $RESTLESS at one moment") }
         // One at a time, as what one changes may take the next away.
-        let .Some(signal) = d.platform.pending.pop_front() else { break }
-        hand_over(mut d, move signal)
+        let .Some(due) = d.platform.pending.pop_front() else { break }
+        match move due {
+            .Tell(signal) => hand_over(mut d, move signal)
+            .Ask(command) => { let commands: Vec<native.Command> = [move command]; Window.show(d.app.scene.nodes, native.Update { ops: [], commands: move commands }) }
+            .Act(what) => { let _ = Window.act(what) }
+        }
     }
 }
 
 /// One turn of the loop `desktop.run` runs.
-priv fn hand_over<S, Msg: Storable>(mut d: Driver<S, Msg>, move signal: native.Signal) {
+priv fn hand_over<S, Msg: Storable>(mut d: Driver<S, Msg>, move signal: native.Signal) needs { Window, native.Gauge } {
     match signal {
         .Input(e) => note(mut d.platform.log, event_line(d.platform.screen, d.app.scene, e))
         .Env(e) => note(mut d.platform.log, "window of ${shown_number(e.width)} by ${shown_number(e.height)}${if e.dark { ", dark" } else { "" }}")
@@ -116,24 +125,32 @@ priv fn hand_over<S, Msg: Storable>(mut d: Driver<S, Msg>, move signal: native.S
         .Close => note(mut d.platform.log, "the window is asked to close")
         .Idle => {}
     }
+    if d.platform.live {
+        d.platform.now = Window.now()
+        // Here the window says what it is, not a step.
+        if signal is .Env(e) { d.platform.env = e }
+        if signal is .Locale(tag) { d.platform.locale = tag.clone() }
+    }
     let now = d.platform.now
     let told = match move signal { .Env(e) => native.Signal.Env(native.Env { now, ..e }), other => move other }
-    let u = provide { native.Gauge.Estimate } {
-        d.app.handle(move told, now, { p, v => { let draw = p.draw; draw(p.state, mut v) } }, { p, move msg, cx => { let on = p.on; on(mut p.state, move msg, mut cx) } })
-    }
+    let u = d.app.handle(move told, now, { p, v => { let draw = p.draw; draw(p.state, mut v) } }, { p, move msg, cx => { let on = p.on; on(mut p.state, move msg, mut cx) } })
+    if d.platform.live { Window.show(d.app.scene.nodes, u) }
     take_update(mut d, move u)
     if d.platform.quit { return }
-    let more = provide { native.Gauge.Estimate } {
-        d.app.catch_up(now, { p, v => { let draw = p.draw; draw(p.state, mut v) } }, { p, move msg, cx => { let on = p.on; on(mut p.state, move msg, mut cx) } })
-    }
+    let more = d.app.catch_up(now, { p, v => { let draw = p.draw; draw(p.state, mut v) } }, { p, move msg, cx => { let on = p.on; on(mut p.state, move msg, mut cx) } })
+    if d.platform.live { Window.show(d.app.scene.nodes, more) }
     take_update(mut d, move more)
-    if d.app.needs_frame() && d.platform.frame_at.is_none() { d.platform.frame_at = .Some(now + FRAME) }
+    if !d.app.needs_frame() { return }
+    if d.platform.live { Window.want_frame() } else if d.platform.frame_at.is_none() { d.platform.frame_at = .Some(now + FRAME) }
 }
 
-priv fn take_update<S, Msg>(mut d: Driver<S, Msg>, move u: native.Update) {
+priv fn take_update<S, Msg>(mut d: Driver<S, Msg>, move u: native.Update) needs { Window } {
     let native.Update { ops, commands, quit, .. } = move u
     if quit { note(mut d.platform.log, "quit"); d.platform.quit = true; return }
-    if ops.len() > 0 { refresh(mut d.platform, d.app.scene, ops) }
+    if ops.len() > 0 {
+        d.platform.changed = true
+        if d.platform.live { forget_gone(mut d.platform, d.app.scene, ops); see(mut d) } else { refresh(mut d.platform, d.app.scene, ops) }
+    }
     carry_out(mut d.platform, d.app.scene, move commands)
 }
 
@@ -141,6 +158,10 @@ priv fn take_update<S, Msg>(mut d: Driver<S, Msg>, move u: native.Update) {
 
 /// When something is due next: a frame, a step of a smooth scroll, or a timer of the app.
 priv fn next_due<S, Msg>(d: Driver<S, Msg>) -> Option<f64> {
+    if d.platform.live {
+        let wait = d.app.patience(d.platform.now)
+        return .Some(d.platform.now + (if wait >= 0.0 { std.f64.min(wait, LOOK_AGAIN) } else { LOOK_AGAIN }))
+    }
     let next = d.platform.frame_at
     if d.platform.glides.len() > 0 {
         let t = d.platform.now + FRAME
@@ -155,16 +176,23 @@ priv fn next_due<S, Msg>(d: Driver<S, Msg>) -> Option<f64> {
 }
 
 /// Moves on to the time `t`, for which something is due, and does it.
-priv fn step_to<S, Msg: Storable>(mut d: Driver<S, Msg>, t: f64) fails { Failure } {
+priv fn step_to<S, Msg: Storable>(mut d: Driver<S, Msg>, t: f64) needs { Window, native.Gauge } fails { Failure } {
+    if d.platform.live {
+        let signal = Window.next(std.f64.max(t - Window.now(), 0.0))
+        hand_over(mut d, move signal)
+        pump(mut d)?
+        return
+    }
     d.platform.now = t
     glide(mut d.platform, d.app.scene)
-    if d.platform.frame_at is .Some(f) && f <= t { d.platform.frame_at = .None; d.platform.pending.push_back(.Frame) }
-    else { d.platform.pending.push_back(.Idle) }
+    if d.platform.frame_at is .Some(f) && f <= t { d.platform.frame_at = .None; d.platform.pending.push_back(.Tell(.Frame)) }
+    else { d.platform.pending.push_back(.Tell(.Idle)) }
     pump(mut d)?
 }
 
 /// Runs what is due until the time `end`, in order.
-priv fn run_until<S, Msg: Storable>(mut d: Driver<S, Msg>, end: f64) fails { Failure } {
+priv fn run_until<S, Msg: Storable>(mut d: Driver<S, Msg>, end: f64) needs { Window, native.Gauge } fails { Failure } {
+    if d.platform.live { live_until(mut d, end)?; return }
     pump(mut d)?
     let still: u64 = 0
     while !d.platform.quit {
@@ -178,9 +206,14 @@ priv fn run_until<S, Msg: Storable>(mut d: Driver<S, Msg>, end: f64) fails { Fai
 }
 
 /// Ends a step: works off what it caused, then runs frames while something moves.
-priv fn settle<S, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
-    pump(mut d)?
+priv fn settle<S, Msg: Storable>(mut d: Driver<S, Msg>) needs { Window, native.Gauge } fails { Failure } {
+    if d.platform.live { let within = d.settle; let _ = quieten(mut d, within)?; return }
     let end = d.platform.now + d.settle
+    settle_by(mut d, end)?
+}
+
+priv fn settle_by<S, Msg: Storable>(mut d: Driver<S, Msg>, end: f64) needs { Window, native.Gauge } fails { Failure } {
+    pump(mut d)?
     while !d.platform.quit && (d.platform.frame_at.is_some() || d.platform.glides.len() > 0) {
         let .Some(t) = next_due(d) else { break }
         if t > end { break }

@@ -1,0 +1,116 @@
+// Ported from nsh crates/nsh-dev/src/lib.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Running an app while it is being worked on.
+namespace devtools
+
+pub struct Options {
+    /// The name other programs find the app by. The name of the program's file unless given.
+    pub name: str = ""
+    /// Whether tools may look into the app and use it, over a socket that only this user can open.
+    pub listen: bool = true
+    /// Listens on this port of 127.0.0.1 as well, `0` for any free one, for tools that cannot open the
+    /// socket. They need the token that `devtools sessions` shows. Other computers are never let in.
+    pub tcp: Option<u16> = .None
+    /// Keeps a copy of what the app writes to its output and error streams for `logs`.
+    pub logs: bool = true
+}
+
+/// The app together with the inspector over it.
+priv struct Dev<S, Msg> {
+    state: S
+    draw: fn(S, mut native.View<Msg>) -> ()
+    on: fn(mut S, move Msg, mut native.Cx<Msg>) -> ()
+    panel: Panel
+}
+
+priv fn draw_dev<S, Msg>(dev: Dev<S, Msg>, mut v: native.View<Msg>) {
+    let draw = dev.draw
+    draw(dev.state, mut v)
+    if dev.panel.showing.get().on { inspector(mut v, dev.panel) }
+}
+
+priv fn on_dev<S, Msg: Storable>(mut dev: Dev<S, Msg>, move msg: Msg, mut cx: native.Cx<Msg>) {
+    let on = dev.on
+    on(mut dev.state, move msg, mut cx)
+}
+
+/// `desktop.run` for an app that is being worked on: tools can look into it and use it, see the head
+/// of this package, and Ctrl+Shift+I draws the inspector over it. `draw` and `on` have to be named
+/// functions. Programs that are given to others call `desktop.run` instead and contain none of this.
+///
+/// Returns `0`, or `2` if there is no display to open a window on.
+pub fn run<S, Msg: Storable>(
+    title: str, width: f64, height: f64, move state: S,
+    draw: fn(S, mut native.View<Msg>) -> (), on: fn(mut S, move Msg, mut native.Cx<Msg>) -> (), move options: Options = Options {},
+) -> u8 needs { desktop.Host, desktop.Probe, Widgets, System, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let server = started(title, options)
+    if desktop.Host.open(title, width, height) == 0 {
+        provide { InWindow } { close_sockets(mut server) }
+        return 2
+    }
+    provide { desktop.Sizes, RealWindow, InWindow } {
+        let d = testing.attach(Dev<S, Msg> { state: move state, draw, on, panel: new_panel() }, draw_dev<S, Msg>, on_dev<S, Msg>, title)
+        while !d.has_quit() {
+            watch_sockets(server)
+            let signal = testing.Window.next(d.patience())
+            if is_inspector_key(signal) {
+                let was = d.state().panel.showing.get()
+                show_inspector(mut d, if was.on { Showing {} } else { Showing { on: true, pick: true } })
+            } else { d.feed(move signal) }
+            take_turn(mut server, mut d)
+            sweep(mut server)
+            refresh_inspector(mut d)
+        }
+        close_sockets(mut server)
+    }
+    desktop.Host.close()
+    0
+}
+
+/// Lets tools find the app, unless it is not to be found or the system stands in the way, which it
+/// says on the error stream. The app runs all the same.
+priv fn started(title: str, options: Options) -> Server needs { System, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let file = std.sys.Process.self_path() ?? ""
+    let from = if file.contains("/") { (std.text.rfind(file, "/") ?? 0) + 1 } else { 0 }
+    let name = plain_name(if options.name.is_empty() { file[from..file.len()] } else { options.name })
+    let s = silent_server(Session { app: name, pid: std.sys.Process.pid(), title: title.clone(), folder: std.sys.Fs.resolve(".") ?? "", socket: "", port: 0, token: "", log: "" })
+    if !options.listen { return s }
+    let .Some(folder) = folder_of_sessions() else {
+        std.sys.Stdio.eprintln("devtools: there is no folder that only you can enter, so tools cannot reach this app")
+        return s
+    }
+    if options.logs {
+        let log = "$folder/${s.me.app}-${s.me.pid}.log"
+        forget([log])
+        if System.copy_output(log) != 0 { s.me.log = move log }
+    }
+    let problem = try { open_sockets(mut s, folder, options.tcp)?; "" } catch {
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}"
+        std.os.Errno { code } => (std.os.Errno { code }).message()
+    }
+    std.sys.Stdio.eprintln(if !problem.is_empty() { "devtools: tools cannot reach this app: $problem" }
+        else if s.me.port != 0 { "devtools: tools can use this app as `${s.me.app}`, and on 127.0.0.1:${s.me.port} with the token that `devtools sessions` shows" }
+        else { "devtools: tools can use this app as `${s.me.app}`" })
+    s
+}
+
+/// Ctrl+Shift+I, as in browsers.
+priv fn is_inspector_key(s: native.Signal) -> bool {
+    match s {
+        .Input(e) => e.input is .Key(k) && k.down && !k.repeat && k.mods == native.CTRL | native.SHIFT && (k.key == "I" || k.key == "i")
+        _ => false
+    }
+}
+
+/// Switches the inspector to `s` and draws it.
+priv fn show_inspector<S, Msg: Storable>(mut d: testing.Driver<Dev<S, Msg>, Msg>, s: Showing) needs { testing.Window, native.Gauge } {
+    let marks = if s.on { marks_of(d) } else { [] }
+    d.change(Panel { marks: move marks, showing: std.cell.Cell.new(s) }) { mut dev, move panel => dev.panel = move panel }
+}
+
+/// Keeps what the inspector draws in step with the app under it.
+priv fn refresh_inspector<S, Msg: Storable>(mut d: testing.Driver<Dev<S, Msg>, Msg>) needs { testing.Window, native.Gauge } {
+    if !d.state().panel.showing.get().on || d.has_quit() { return }
+    let marks = marks_of(d)
+    if marks == d.state().panel.marks { return }
+    d.change(move marks) { mut dev, move marks => dev.panel.marks = move marks }
+}

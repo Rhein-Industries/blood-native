@@ -1,0 +1,140 @@
+/// The sockets, with real ones: who gets in, who does not, and that answers arrive whole.
+namespace devtools
+
+priv layer Unwatched: Watching {
+    fn watch(_fd: i32, _write: bool) {}
+    fn unwatch(_fd: i32) {}
+}
+
+bundle Sockets = { testing.NoWindow, native.Gauge.Estimate, Unwatched }
+
+/// Sends `text`, lets the server take its turn and returns all that has come back.
+fn exchange(mut s: Server, mut d: testing.Driver<Dev<devtools.demo.State, devtools.demo.Msg>, devtools.demo.Msg>, fd: std.os.Fd, text: str) -> str
+    needs { testing.Window, native.Gauge, Watching, std.sys.Net, std.sys.Unix, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, text)?
+    take_turn(mut s, mut d)
+    sweep(mut s)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let back = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Net.recv(fd, mut back) catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+    }
+    back.into_str_lossy()
+}
+
+test "the socket answers in order and is for this user alone" {
+    provide { std.sys.Host, Sockets, System } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let s = silent_server(demo_session())
+        open_sockets(mut s, folder.path(), .None)?
+        // Reading and writing for the owner, nothing for others.
+        assert std.sys.Fs.stat(s.me.socket)?.mode & 0x1ff == 0x180
+        assert std.sys.Fs.stat(s.record)?.mode & 0x1ff == 0x180
+        let kept = std.json.decode<Session>(std.sys.Fs.read_text(s.record)?)?
+        assert kept.socket == s.me.socket && kept.port == 0 && kept.token.is_empty()
+
+        let d = open_demo()
+        {
+            let fd = std.sys.Unix.connect(s.me.socket)?
+            defer std.sys.Net.close_quiet(move fd)
+            let back = exchange(mut s, mut d, fd, "{\"id\":1,\"do\":\"title\"}\n{\"id\":2,\"do\":\"fly\"}\n{\"id\":3,\"do\":\"ti")?
+            let lines = std.text.lines(std.text.trim(back))
+            assert lines.len() == 2 && lines[0] == "{\"id\":1,\"ok\":true,\"value\":\"Notes\"}" && lines[1].starts_with("{\"id\":2,\"ok\":false,")
+            assert exchange(mut s, mut d, fd, "tle\"}\n")? == "{\"id\":3,\"ok\":true,\"value\":\"Notes\"}\n"
+        }
+        // The app goes on when a client is gone.
+        take_turn(mut s, mut d)
+        sweep(mut s)
+        assert s.clients.len() == 0
+        close_sockets(mut s)
+        assert !std.sys.Fs.exists(kept.socket)? && std.sys.Fs.list(folder.path())?.len() == 0
+    }
+}
+
+test "over TCP only with the token, and only on this computer" {
+    provide { std.sys.Host, Sockets, System } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let s = silent_server(demo_session())
+        open_sockets(mut s, folder.path(), .Some(0))?
+        assert s.me.port != 0 && s.me.token.len() == TOKEN_LEN
+        let d = open_demo()
+        let here = std.sys.SocketAddr.localhost(s.me.port)
+
+        // A page in a browser can open the port, but what it sends is no request with the token.
+        for first in ["GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", "{\"do\":\"title\"}\n", "{\"do\":\"title\",\"token\":\"\"}\n", "{\"do\":\"title\",\"token\":\"${std.text.repeat("0", TOKEN_LEN)}\"}\n"] {
+            let fd = std.sys.Net.connect(here, .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            let back = exchange(mut s, mut d, fd, first)?
+            assert back.contains("\"reason\":\"forbidden\"") && !back.contains("Notes") && std.text.lines(std.text.trim(back)).len() == 1
+            assert s.clients.len() == 0
+        }
+
+        let fd = std.sys.Net.connect(here, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        assert exchange(mut s, mut d, fd, "{\"token\":\"${s.me.token}\"}\n")? == "{\"id\":null,\"ok\":true,\"value\":null}\n"
+        assert exchange(mut s, mut d, fd, "{\"do\":\"title\"}\n")? == "{\"id\":null,\"ok\":true,\"value\":\"Notes\"}\n"
+        close_sockets(mut s)
+    }
+}
+
+test "an answer larger than the socket holds arrives whole" {
+    provide { std.sys.Host, Sockets, System } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let s = silent_server(demo_session())
+        s.me.log = folder.join("log")?
+        std.sys.write_text(s.me.log, std.text.repeat("0123456789abcdef", 16384))?
+        open_sockets(mut s, folder.path(), .None)?
+        let d = open_demo()
+        let fd = std.sys.Unix.connect(s.me.socket)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "{\"do\":\"logs\"}\n{\"do\":\"logs\"}\n")?
+        std.sys.Net.set_nonblocking(fd, true)?
+        let back = std.bytes.Bytes.new()
+        for _ in 0..200 {
+            take_turn(mut s, mut d)
+            while true {
+                let n = std.sys.Net.recv(fd, mut back) catch { std.sys.IoError { .. } => 0 }
+                if n == 0 { break }
+            }
+        }
+        let lines = std.text.lines(std.text.trim(back.into_str_lossy()))
+        assert lines.len() == 2 && lines[0] == lines[1] && lines[0].len() > 262144
+        close_sockets(mut s)
+    }
+}
+
+test "a line without end is not kept for ever" {
+    provide { std.sys.Host, Sockets, System } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let s = silent_server(demo_session())
+        open_sockets(mut s, folder.path(), .None)?
+        let d = open_demo()
+        let fd = std.sys.Unix.connect(s.me.socket)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let part = std.bytes.Bytes.zeroed(65536)
+        for _ in 0..200 {
+            let _ = std.sys.Net.send_from(fd, part, 0) catch { std.sys.IoError { .. } => 0 }
+            take_turn(mut s, mut d)
+            sweep(mut s)
+        }
+        assert s.clients.len() == 0
+        close_sockets(mut s)
+    }
+}
+
+test "names of files" {
+    assert plain_name("my app/../x") == "my-app----x" && plain_name("") == "app" && plain_name(std.text.repeat("a", 90)).len() == 40
+}
+
+test "tokens" {
+    provide { std.sys.Host } {
+        let a = new_token()?
+        assert a.len() == TOKEN_LEN && a != new_token()? && same_secret(a, a) && !same_secret("", "") && !same_secret(a[0..8], a)
+    }
+}

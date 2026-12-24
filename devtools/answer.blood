@@ -1,0 +1,206 @@
+/// Carrying out what a client asked for, on a driver of the `testing` package: what a tool does goes
+/// the same way, with the same refusals, as in a test.
+namespace devtools
+
+/// The line that answers one line of a client.
+priv fn reply<S, Msg: Storable>(mut d: testing.Driver<Dev<S, Msg>, Msg>, me: Session, line: [u8]) -> str needs { testing.Window, native.Gauge, std.sys.Fs } {
+    let r = read_request(line) catch { Unclear { id, message } => return refusal_line(Refusal { id: move id, message: move message }) }
+    let value = answer(mut d, me, r) catch {
+        testing.Failure { reason, message, tree } => return refusal_line(Refusal { id: r.id.clone(), reason: reason_name(reason), message: move message, tree: move tree })
+    }
+    answer_line(r.id, value)
+}
+
+/// What JSON has for a step that was taken: there is nothing to tell.
+priv const DONE: str = "null"
+
+/// Carries out a request. Returns JSON.
+priv fn answer<S, Msg: Storable>(mut d: testing.Driver<Dev<S, Msg>, Msg>, me: Session, r: Request) -> str needs { testing.Window, native.Gauge, std.sys.Fs } fails { testing.Failure } {
+    match look_up(d, me, r)? { .Some(value) => return value, .None => {} }
+    match r.name {
+        "screenshot" => {
+            let png = d.picture(text_in(r, "on"))?
+            return "{\"png\":\"${std.enc.base64_str(png, .Standard)}\"}"
+        }
+        "idle" => return if d.wait_quiet(limit(r)?)? { DONE } else { fail testing.Failure { reason: .TimedOut, message: "the app has not stopped changing in ${limit(r)?} ms" } }
+        "inspect" => return inspect(mut d, r)?
+        _ => {}
+    }
+    if d.has_quit() { fail testing.Failure { reason: .Ended, message: "the app has quit" } }
+    d.perform(step_of(d, r)?)?
+    DONE
+}
+
+/// Answers what only asks and changes nothing.
+priv fn look_up<S, Msg: Storable>(d: testing.Driver<Dev<S, Msg>, Msg>, me: Session, r: Request) -> Option<str> needs { std.sys.Fs } fails { testing.Failure } {
+    let on = text_in(r, "on")
+    let value = match r.name {
+        "help" => json_text(help_text(text_in(r, "command")))
+        "windows" => {
+            let e = d.env()
+            let one = WindowFacts { app: me.app.clone(), pid: me.pid, title: d.title(), width: e.width, height: e.height, scale: e.scale, dark: e.dark, active: e.active, locale: d.locale() }
+            "[${std.json.encode(one)}]"
+        }
+        "tree" => {
+            let around = if on.is_empty() { native.ROOT } else { d.look_at(on)?.id }
+            if is_set(r, "nodes") { list(facts_inside(d, around)) } else { json_text(d.tree(bounds: is_set(r, "bounds"), around: around, without: PANE)) }
+        }
+        "find" => {
+            let own = own_views(d.scene())
+            list([facts(d, e) for e in d.look(on)? if !own.contains(e.id)])
+        }
+        "texts" => list([json_text(t) for t in d.texts()])
+        "styles" => std.json.encode(style_of(d.scene(), d.look_at(on)?))
+        "focused" => match d.focused() { .Some(e) => facts(d, e), .None => DONE }
+        "logs" => logs(me, number_in(r, "from"))?
+        "trace" => json_text(d.trace())
+        "title" => json_text(d.title())
+        "opened" => list([json_text(u) for u in d.opened_urls()])
+        _ => return .None
+    }
+    .Some(move value)
+}
+
+priv fn list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+priv fn facts<S, Msg>(d: testing.Driver<S, Msg>, e: testing.Element) -> str {
+    let scene = d.scene()
+    std.json.encode(facts_of(scene.nodes[scene.find(e.id) ?? 0], e))
+}
+
+/// Everything about the node `around` and those inside it, the inspector left out.
+priv fn facts_inside<S, Msg>(d: testing.Driver<S, Msg>, around: u64) -> Vec<str> {
+    let scene = d.scene()
+    let own = own_views(scene)
+    let there: Set<u64> = Set.new()
+    let out: Vec<str> = []
+    let all = d.every()
+    for i in 0..all.len() {
+        let n = scene.nodes[i]
+        if n.id != around && !there.contains(n.owner) || own.contains(n.id) { continue }
+        let _ = there.insert(n.id)
+        out.push(std.json.encode(facts_of(n, all[i])))
+    }
+    move out
+}
+
+/// Milliseconds a wait takes at most.
+priv fn limit(r: Request) -> f64 fails { testing.Failure } { a_time(r, "ms", 5000.0)? }
+
+/// The longest that one request can keep the app busy: a minute.
+priv const LONGEST_WAIT: f64 = 60000.0
+
+priv fn a_time(r: Request, name: str, otherwise: f64) -> f64 fails { testing.Failure } {
+    let ms = number_in(r, name, otherwise)
+    if !(ms >= 0.0 && ms <= LONGEST_WAIT) { fail testing.Failure { reason: .Invalid, message: "`$name` counts milliseconds, from 0 to 60000" } }
+    ms
+}
+
+/// A whole number from `lo` to `hi`.
+priv fn whole(r: Request, name: str, otherwise: f64, lo: u64, hi: u64) -> u64 fails { testing.Failure } {
+    let x = number_in(r, name, otherwise)
+    if !(x >= lo.to_f64() && x <= hi.to_f64() && x == x.floor()) { fail testing.Failure { reason: .Invalid, message: "`$name` is a whole number from $lo to $hi" } }
+    x.to_u64()
+}
+
+/// The step of a test that a command stands for.
+priv fn step_of<S, Msg>(d: testing.Driver<S, Msg>, r: Request) -> testing.Step fails { testing.Failure } {
+    let on = text_in(r, "on")
+    let mods = mods_in(text_in(r, "mods"))?
+    let dx = number_in(r, "dx")
+    let dy = number_in(r, "dy")
+    match r.name {
+        "press" => {
+            let at: Option<layout.Point> = .None
+            if r.numbers.contains("x") || r.numbers.contains("y") {
+                let e = d.look_at(on)?
+                at = .Some(layout.Point { x: number_in(r, "x", e.bounds.w / 2.0), y: number_in(r, "y", e.bounds.h / 2.0) })
+            }
+            .Press { on, clicks: whole(r, "clicks", 1.0, 1, 10)?.to_u32(), button: if is_set(r, "secondary") { 2 } else { 0 }, mods, at, hold: a_time(r, "hold", 0.0)? }
+        }
+        "press_outside" => .PressOutside
+        "hover" => .Hover(on)
+        "leave" => .Leave
+        "hold" => .Hold { on, mods }
+        "move" => .Move { dx, dy, mods }
+        "release" => .Release
+        "drag" => {
+            let to = text_in(r, "to")
+            let hold = a_time(r, "hold", 0.0)?
+            if to.is_empty() { .Drag { on, dx, dy, mods, hold } } else { .DragTo { on, to, mods, hold } }
+        }
+        "wheel" => .Wheel { on, dx, dy, lines: is_set(r, "lines"), mods }
+        "scroll" => .Scroll { on, dx, dy }
+        "reveal" => .Reveal(on)
+        "drag_over" => .DragOver(on)
+        "drag_away" => .DragAway
+        "drop" => {
+            let paths = r.many.get("files") ?? []
+            if paths.is_empty() == text_in(r, "text").is_empty() { fail testing.Failure { reason: .Invalid, message: "`drop` needs either `files` or `text`" } }
+            if paths.is_empty() { .DropText { on, text: text_in(r, "text") } } else { .DropFiles { on, paths } }
+        }
+        "focus" => .Focus(on)
+        "key" => .Key { name: text_in(r, "key"), times: whole(r, "times", 1.0, 1, 1000)? }
+        "type" => .Type { into: on, text: text_in(r, "text") }
+        "clear" => .Clear(on)
+        "paste" => .Paste { into: on, text: text_in(r, "text") }
+        "submit" => .Submit(on)
+        "select" => .Select { within: on, from: whole(r, "from", 0.0, 0, MOST_CHARACTERS)?, to: whole(r, "to", 0.0, 0, MOST_CHARACTERS)? }
+        "slide" => .Slide { on, to: number_in(r, "to") }
+        "choose" => .Choose(text_in(r, "path"))
+        "close_menu" => .CloseMenu
+        "wait" => .Wait(a_time(r, "ms", 0.0)?)
+        "wait_for" => .WaitFor { on, within: limit(r)? }
+        "wait_gone" => .WaitForGone { on, within: limit(r)? }
+        "resize" => .Env(native.Env { width: whole(r, "width", 0.0, 1, MOST_POINTS)?.to_f64(), height: whole(r, "height", 0.0, 1, MOST_POINTS)?.to_f64(), ..d.env() })
+        "dark" => .Env(native.Env { dark: is_set(r, "on"), ..d.env() })
+        "locale" => .Locale(text_in(r, "tag"))
+        "close" => .Close
+        _ => fail testing.Failure { reason: .Unsupported, message: "`${r.name}` cannot be carried out" }
+    }
+}
+
+priv const MOST_CHARACTERS: u64 = 1000000000
+priv const MOST_POINTS: u64 = 16384
+
+/// How much of the log one answer holds.
+priv const LOG_PART: u64 = 262144
+
+/// What the app has written since the byte `from`, and where the next call can go on.
+priv fn logs(me: Session, from: f64) -> str needs { std.sys.Fs } fails { testing.Failure } {
+    if me.log.is_empty() { fail testing.Failure { reason: .Unsupported, message: "the output of this app is not kept" } }
+    if !(from >= 0.0) { fail testing.Failure { reason: .Invalid, message: "`from` counts bytes from the beginning" } }
+    let part = std.bytes.Bytes.new()
+    let at = from.to_u64()
+    try {
+        let fd = std.sys.Fs.open(me.log, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        if at < size { let _ = std.sys.Fs.read_at(fd, at, std.num.min(size - at, LOG_PART), mut part)? }
+    } catch { std.sys.IoError { kind, .. } => fail testing.Failure { reason: .Unsupported, message: "the output of this app cannot be read: ${kind.message()}" } }
+    // A character that is cut at the end waits for the next part.
+    let end = whole_characters(part.view_of())
+    "{\"text\":${json_text(std.text.from_utf8_lossy(part.view_of()[0..end]))},\"next\":${at + end}}"
+}
+
+/// How many of the bytes are left when a character cut off at the end is left out.
+priv fn whole_characters(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    for back in 1..5 {
+        if back > n { break }
+        let b = bytes[n - back]
+        if b & 0xc0 == 0x80 { continue }
+        let needs: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 }
+        return if needs > back { n - back } else { n }
+    }
+    n
+}
+
+/// Switches the inspector.
+priv fn inspect<S, Msg: Storable>(mut d: testing.Driver<Dev<S, Msg>, Msg>, r: Request) -> str needs { testing.Window, native.Gauge } fails { testing.Failure } {
+    let s = Showing { outlines: is_set(r, "outlines"), rate: is_set(r, "fps"), pick: is_set(r, "pick") }
+    if !text_in(r, "on").is_empty() { s.chosen = d.look_at(text_in(r, "on"))?.id }
+    s.on = s.outlines || s.rate || s.pick || s.chosen != 0
+    show_inspector(mut d, s)
+    DONE
+}

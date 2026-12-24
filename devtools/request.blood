@@ -1,0 +1,147 @@
+// Ported from nsh crates/nsh-testing/src/protocol.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// One line from a client: `{"id": 1, "do": "press", "on": "role:button[Add]"}`. `do` names the
+/// command, `id` is anything the client wants to have back, and the rest is what the command takes.
+namespace devtools
+
+priv struct Request {
+    /// As JSON, to be sent back as it came.
+    id: str
+    name: str
+    texts: Map<str, str>
+    numbers: Map<str, f64>
+    yes: Map<str, bool>
+    many: Map<str, Vec<str>>
+}
+
+/// Why a line cannot be understood, and the id it came with, if it had one.
+@derive(Show) priv struct Unclear { id: str, message: str }
+
+priv fn new_request(id: str, name: str) -> Request {
+    Request { id: id.clone(), name: name.clone(), texts: Map.new(), numbers: Map.new(), yes: Map.new(), many: Map.new() }
+}
+
+priv fn text_in(r: Request, name: str) -> str { r.texts.get(name) ?? "" }
+priv fn number_in(r: Request, name: str, otherwise: f64 = 0.0) -> f64 { r.numbers.get(name) ?? otherwise }
+priv fn is_set(r: Request, name: str) -> bool { r.yes.get(name) ?? false }
+
+/// Reads a line and checks it against the table of commands.
+priv fn read_request(line: [u8]) -> Request fails { Unclear } {
+    let id = "null"
+    let doing: Option<str> = .None
+    try {
+        let c = std.json.Cursor.new(line)
+        if c.opt_field("id")? is .Some(i) { id = std.bytes.to_str(i.raw()?)? }
+        doing = c.opt_str("do")?
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => fail Unclear { id: "null", message: "this line is no JSON object: every request is one, as in {\"id\": 1, \"do\": \"tree\"}" }
+    }
+    let .Some(name) = doing else { fail Unclear { id: move id, message: "`do` is missing: it names a command, as in {\"id\": 1, \"do\": \"tree\"}" } }
+    let .Some(command) = command_named(name) else { fail Unclear { id: move id, message: "there is no command `$name`. There are: ${names_of_commands()}" } }
+    let r = new_request(id, command.name)
+    let given: Set<str> = Set.new()
+    try {
+        let c = std.json.Cursor.new(line)
+        while c.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            if key == "id" || key == "do" || key == "token" { continue }
+            let at = position(command, key)
+            if at is .None { fail Unclear { id: id.clone(), message: "`$name` takes no `$key`: ${usage_in_json(command)}" } }
+            if f.value.kind()? is .Null { continue }
+            let _ = given.insert(key.clone())
+            read_field(mut r, command.params[at ?? 0], f.value) catch {
+                std.json.Bad { .. } => fail Unclear { id: id.clone(), message: "`$key` of `$name` is ${called(command.params[at ?? 0].takes)}: ${usage_in_json(command)}" }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail Unclear { id: move id, message: "this line is no JSON object" }
+        Unclear { id: whose, message } => fail Unclear { id: move whose, message: move message }
+    }
+    for p in command.params {
+        if p.needed && !given.contains(p.name) { fail Unclear { id: move id, message: "`$name` needs `${p.name}`: ${usage_in_json(command)}" } }
+    }
+    move r
+}
+
+priv fn position(c: Command, name: str) -> Option<u64> {
+    for i in 0..c.params.len() { if c.params[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn read_field(mut r: Request, p: Param, value: std.json.Cursor) fails { std.json.Bad } {
+    match p.takes {
+        .Text => r.texts.insert(p.name.clone(), value.as_str()?)
+        .Number => r.numbers.insert(p.name.clone(), value.as_f64()?)
+        .YesNo => r.yes.insert(p.name.clone(), value.as_bool()?)
+        .Texts => {
+            let all: Vec<str> = []
+            let c = value
+            while c.next_elem()? is .Some(x) { all.push(x.as_str()?) }
+            r.many.insert(p.name.clone(), move all)
+        }
+    }
+}
+
+priv fn called(t: Takes) -> str {
+    match t { .Text => "a text", .Number => "a number", .YesNo => "true or false", .Texts => "a list of texts" }
+}
+
+/// `{"do": "drag", "on": a text, "to"?: a text}`
+priv fn usage_in_json(c: Command) -> str {
+    let out = "{\"do\": ${json_text(c.name)}"
+    for p in c.params { out.push(", \"${p.name}\"${if p.needed { "" } else { "?" }}: ${called(p.takes)}") }
+    out.push("}")
+    move out
+}
+
+/// The keys in `ctrl+shift`.
+priv fn mods_in(words: str) -> u32 fails { testing.Failure } {
+    let mods: u32 = 0
+    for w in std.text.split(words, "+") {
+        mods |= match std.text.trim(std.text.ascii_lower_str(w)) {
+            "" => 0
+            "ctrl" | "control" | "mod" => native.CTRL
+            "shift" => native.SHIFT
+            "alt" | "option" => native.ALT
+            "super" | "meta" | "cmd" | "command" | "win" => native.SUPER
+            _ => fail testing.Failure { reason: .Invalid, message: "`$words`: `$w` is not a key to hold: ctrl, shift, alt or super" }
+        }
+    }
+    mods
+}
+
+// ---- answers ----
+
+priv fn json_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.into_str_lossy()
+}
+
+/// The line that answers a request. `value` is JSON.
+priv fn answer_line(id: str, value: str) -> str { "{\"id\":$id,\"ok\":true,\"value\":$value}\n" }
+
+/// Why a request was not carried out. `tree` shows the place it was about.
+priv struct Refusal { id: str = "null", reason: str = "invalid", message: str, tree: str = "" }
+
+/// The line that says so.
+priv fn refusal_line(r: Refusal) -> str {
+    let more = if r.tree.is_empty() { "" } else { ",\"tree\":${json_text(r.tree)}" }
+    "{\"id\":${r.id},\"ok\":false,\"reason\":${json_text(r.reason)},\"error\":${json_text(r.message)}$more}\n"
+}
+
+/// How the protocol calls a reason.
+priv fn reason_name(r: testing.Reason) -> str {
+    match r {
+        .NotFound => "not-found"
+        .Ambiguous => "ambiguous"
+        .Disabled => "disabled"
+        .Covered => "covered"
+        .ReadOnly => "read-only"
+        .TimedOut => "timed-out"
+        .Invalid => "invalid"
+        .Unsupported => "unsupported"
+        .Unexpected => "unexpected"
+        .Ended => "ended"
+        .Restless => "restless"
+    }
+}

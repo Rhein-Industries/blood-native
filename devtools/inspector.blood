@@ -1,0 +1,225 @@
+/// Views drawn over an app that show how it is laid out: outlines of all views, the margin, border,
+/// padding and content of one, and how often the window is drawn. `devtools.run` puts them there when
+/// a client asks for it or somebody presses Ctrl+Shift+I.
+namespace devtools
+
+/// What the inspector knows about a view.
+@derive(Eq) priv struct Mark {
+    id: u64
+    title: str
+    /// How many views are around it.
+    depth: u64
+    bounds: layout.Rect
+    visible: layout.Rect
+    margin: native.Sides
+    border: native.Sides
+    pad: native.Sides
+}
+
+/// What is switched on, changed by clients and by the buttons in the window alike.
+@derive(Copy, Eq) priv struct Showing {
+    on: bool = false
+    outlines: bool = false
+    rate: bool = false
+    /// The pointer chooses the view, and the app does not feel it meanwhile.
+    pick: bool = false
+    /// The view whose box model is shown, or `0`.
+    chosen: u64 = 0
+    pointer: layout.Point = layout.Point { x: -1.0, y: -1.0 }
+}
+
+priv struct Panel { marks: Vec<Mark>, showing: std.cell.Cell<Showing> }
+
+priv fn new_panel() -> Panel { Panel { marks: [], showing: std.cell.Cell.new(Showing {}) } }
+
+/// The keys of its overlays, which all start with `PANE`.
+priv const PANE: str = "devtools"
+priv const CARD: str = "devtools-card"
+priv const BAR: str = "devtools-bar"
+
+/// Which nodes are of the inspector, by their places in the scene.
+priv fn own_views(scene: native.Scene) -> Set<u64> {
+    let own: Set<u64> = Set.new()
+    for i in 0..scene.nodes.len() {
+        let n = scene.nodes[i]
+        if own.contains(n.owner) || n.owner == native.ROOT && n.layer > 0 && n.key.starts_with(PANE) { let _ = own.insert(n.id) }
+    }
+    own
+}
+
+/// What there is to show of the app, without the inspector itself.
+priv fn marks_of<S, Msg>(d: testing.Driver<S, Msg>) -> Vec<Mark> {
+    let scene = d.scene()
+    let own = own_views(scene)
+    let depth: Map<u64, u64> = Map.new()
+    let widths: Map<u64, f64> = Map.new()
+    let out: Vec<Mark> = []
+    let all = d.every()
+    for i in 0..all.len() {
+        let n = scene.nodes[i]
+        if own.contains(n.id) { continue }
+        let level = match depth.get_cloned(n.owner) { .Some(l) => l + 1, .None => 0 }
+        depth.insert(n.id, level)
+        widths.insert(n.id, n.frame.w)
+        let e = all[i]
+        let role = testing.role_name(e.role)
+        let what = if role == "none" { kind_name(e.kind) } else { move role }
+        out.push(Mark {
+            id: e.id, title: if e.path.is_empty() { "window" } else { "${e.path}  $what" }, depth: level,
+            bounds: e.bounds, visible: e.visible, margin: margin_of(n, widths.get(n.parent) ?? scene.mem.env.width), border: n.border, pad: n.pad,
+        })
+    }
+    move out
+}
+
+priv fn Panel.mark(p: Panel, id: u64) -> Option<u64> {
+    for i in 0..p.marks.len() { if p.marks[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The view that a press there would be about: the one in front, and of those inside each other the
+/// innermost.
+priv fn Panel.under(p: Panel, at: layout.Point) -> u64 {
+    let id: u64 = 0
+    for m in p.marks {
+        let r = m.visible
+        if r.w > 0.0 && r.h > 0.0 && at.x >= r.x && at.y >= r.y && at.x < r.x + r.w && at.y < r.y + r.h { id = m.id }
+    }
+    id
+}
+
+priv const INK: style.Color = style.rgb(0xffffff)
+priv const PAPER: style.Color = style.rgba(0x1b1f24f2)
+priv const SOFT: style.Color = style.rgb(0xafb8c1)
+priv const LIT: style.Color = style.rgb(0x1f6feb)
+/// Those the developer tools of browsers use for the same things.
+priv const MARGIN: style.Color = style.rgba(0xf6b26b99)
+priv const BORDER: style.Color = style.rgba(0xffe599b0)
+priv const PADDING: style.Color = style.rgba(0x93c47d99)
+priv const CONTENT: style.Color = style.rgba(0x6fa8dc88)
+priv const DEPTHS: [style.Color; 6] = [style.rgb(0xe5484d), style.rgb(0xf76b15), style.rgb(0x30a46c), style.rgb(0x0090ff), style.rgb(0x8e4ec6), style.rgb(0xe93d82)]
+
+/// How many outlines are drawn at most, to stay quick with very large views.
+priv const MOST_OUTLINES: u64 = 2000
+
+priv fn at_rect(r: layout.Rect) -> style.Style { style.new().absolute().left(r.x).top(r.y).size(r.w, r.h) }
+
+/// The ring between `r` and what is inside `s`.
+priv fn ring<Msg>(mut v: native.View<Msg>, key: str, r: layout.Rect, s: native.Sides, color: style.Color) {
+    if s == (native.Sides {}) { return }
+    let look = at_rect(r)
+    look.box.border = layout.Edges { top: .Px(s.top), right: .Px(s.right), bottom: .Px(s.bottom), left: .Px(s.left) }
+    look.look.border_top = color
+    look.look.border_right = color
+    look.look.border_bottom = color
+    look.look.border_left = color
+    let _ = v.add(key, .View, move look)
+}
+
+priv fn box_model<Msg>(mut v: native.View<Msg>, m: Mark) {
+    ring(mut v, "margin", outside(m.bounds, m.margin), m.margin, MARGIN)
+    ring(mut v, "border", m.bounds, m.border, BORDER)
+    let padded = inside(m.bounds, m.border)
+    ring(mut v, "padding", padded, m.pad, PADDING)
+    let _ = v.add("content", .View, at_rect(inside(padded, m.pad)).bg(CONTENT))
+}
+
+/// `8` for the same on all sides, otherwise as in CSS: `8 12`, `8 12 4 0`.
+priv fn sides_text(s: native.Sides) -> str {
+    if s.top == s.bottom && s.left == s.right { return if s.top == s.left { short(s.top) } else { "${short(s.top)} ${short(s.right)}" } }
+    "${short(s.top)} ${short(s.right)} ${short(s.bottom)} ${short(s.left)}"
+}
+
+/// A number with one place at most.
+priv fn short(x: f64) -> str {
+    let y = (x * 10.0).round() / 10.0
+    if y == y.round() { "${y.to_i64()}" } else { "$y" }
+}
+
+priv fn card<Msg>(mut v: native.View<Msg>, m: Mark) {
+    let below = native.Anchor { at_point: true, point: layout.Point { x: m.bounds.x, y: m.bounds.y + m.bounds.h + m.margin.bottom }, side: .Bottom, gap: 6.0 }
+    let look = style.new().max_w(420.0).pad_x(10.0).pad_y(7.0).gap(2.0).bg(PAPER).color(INK).rounded(6.0).font_size(12.0).shadow(style.Shadow { y: 4.0, blur: 14.0 })
+    let _ = v.open_overlay(CARD, below, move look, native.PASSIVE | native.NO_POINTER, native.Access { hidden: true })
+    v.text("title", m.title, style.new().weight(600))
+    v.text("size", "${short(m.bounds.w)} × ${short(m.bounds.h)} at ${short(m.bounds.x)}, ${short(m.bounds.y)}", style.new().color(SOFT))
+    v.text("edges", "margin ${sides_text(m.margin)}   border ${sides_text(m.border)}   padding ${sides_text(m.pad)}", style.new().color(SOFT))
+    v.close_overlay()
+}
+
+/// A button in the bar. Tab does not reach it, so that the order in the app stays as it is.
+priv fn chip<Msg>(mut v: native.View<Msg>, key: str, label: str, lit: bool) -> bool {
+    let hovered = v.state(key).hovered
+    let look = style.new().pad_x(9.0).pad_y(4.0).rounded(5.0).bg(if lit { LIT } else if hovered { style.rgba(0xffffff2a) } else { style.Color.clear() })
+    let id = v.open(key, move look, native.WANTS_PRESS | native.WANTS_HOVER, native.Access { role: .Button, label: label.clone() })
+    let pressed = v.take(id) is .Some(.Press { .. })
+    v.text("label", label)
+    v.close()
+    pressed
+}
+
+priv fn bar<Msg>(mut v: native.View<Msg>, mut s: Showing) {
+    let env = v.env()
+    let corner = native.Anchor { at_point: true, point: layout.Point { x: env.width, y: env.height }, side: .Top, align: .End, gap: 10.0, margin: 10.0 }
+    let look = style.new().row().items(.Center).gap(4.0).pad(4.0).bg(PAPER).color(INK).rounded(8.0).font_size(12.0).shadow(style.Shadow { y: 4.0, blur: 14.0 })
+    let _ = v.open_overlay(BAR, corner, move look, native.PASSIVE)
+    if s.rate { frame_rate(mut v, "rate", style.new().pad_x(6.0)) }
+    if chip(mut v, "pick", "Pick", s.pick) { s.pick = !s.pick; s.chosen = 0; s.pointer = layout.Point { x: -1.0, y: -1.0 } }
+    if chip(mut v, "outlines", "Outlines", s.outlines) { s.outlines = !s.outlines }
+    if chip(mut v, "fps", "FPS", s.rate) { s.rate = !s.rate }
+    if chip(mut v, "close", "Close", false) { s = Showing {} }
+    v.close_overlay()
+}
+
+/// Declares the inspector after everything else in the window.
+priv fn inspector<Msg>(mut v: native.View<Msg>, p: Panel) {
+    let s = p.showing.get()
+    // Presses go to the app unless the pointer is choosing.
+    let _ = v.open_overlay(PANE, native.Anchor { side: .Center }, style.new().fill(), native.PASSIVE | (if s.pick { native.WANTS_POINTER } else { native.NO_POINTER }), native.Access { hidden: true })
+    if s.pick && v.take(v.here()) is .Some(.Pointer(at)) {
+        s.pointer = at.at
+        s.chosen = p.under(at.at)
+        if at.phase == .Down { s.pick = false }
+    }
+    if s.outlines {
+        let drawn: u64 = 0
+        for m in p.marks {
+            if m.visible.w <= 0.0 || m.visible.h <= 0.0 { continue }
+            drawn += 1
+            if drawn > MOST_OUTLINES { break }
+            let _ = v.add("outline", .View, at_rect(m.bounds).border(1.0, DEPTHS[m.depth % 6].opacity(0.75)))
+        }
+    }
+    let chosen = p.mark(s.chosen)
+    if chosen is .Some(i) { box_model(mut v, p.marks[i]) }
+    v.close_overlay()
+    if chosen is .Some(i) { card(mut v, p.marks[i]) }
+    bar(mut v, mut s)
+    p.showing.set(s)
+}
+
+/// Shows how many frames a second the window draws lately, and how long the slowest took. It keeps
+/// the window drawing. Any app can add it while it is being worked on, without `devtools.run`:
+///
+/// `devtools.frame_rate(mut v, "fps", style.new().absolute().right(8.0).top(8.0))`
+pub fn frame_rate<Msg>(mut v: native.View<Msg>, key: str, move s: style.Style) {
+    v.animate()
+    let now = v.env().now
+    let last = v.open(key, (move s).row().gap(6.0))
+    let mean = v.id_of("fps")
+    let slowest = v.id_of("slowest")
+    let took = now - v.number(last, now)
+    // An event is drawn just before the frame it belongs to and is no frame of its own.
+    if took >= SAME_FRAME {
+        v.keep(mean, .Number(v.number(mean, took) * 0.9 + took * 0.1))
+        // A slow one is forgotten in about a second.
+        v.keep(slowest, .Number(std.f64.max(v.number(slowest) * 0.95, took)))
+    }
+    if took >= SAME_FRAME || took == 0.0 { v.keep(last, .Number(now)) }
+    let each = v.number(mean)
+    v.text("fps", if each > 0.0 { "${(1000.0 / each).round().to_i64()} fps" } else { "- fps" })
+    v.text("slowest", "slowest ${v.number(slowest).round().to_i64()} ms")
+    v.close()
+}
+
+/// Views drawn closer together than this belong to one frame, in milliseconds.
+priv const SAME_FRAME: f64 = 4.0

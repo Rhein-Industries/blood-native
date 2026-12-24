@@ -1,0 +1,143 @@
+/// Requests carried out on an app without a window, the way the server hands them on.
+namespace devtools
+
+fn open_demo() -> testing.Driver<Dev<devtools.demo.State, devtools.demo.Msg>, devtools.demo.Msg> needs { std.r#test.Asserts } {
+    testing.open(Dev<devtools.demo.State, devtools.demo.Msg> { state: devtools.demo.State {}, draw: devtools.demo.draw, on: devtools.demo.on, panel: new_panel() }, draw_dev<devtools.demo.State, devtools.demo.Msg>, on_dev<devtools.demo.State, devtools.demo.Msg>, title: "Notes", width: 420.0, height: 460.0)
+}
+
+fn demo_session() -> Session {
+    Session { app: "notes", pid: 7, title: "Notes", folder: "/", socket: "", port: 0, token: "", log: "" }
+}
+
+fn ask(mut d: testing.Driver<Dev<devtools.demo.State, devtools.demo.Msg>, devtools.demo.Msg>, line: str) -> str needs { std.sys.Fs } {
+    provide { testing.NoWindow, native.Gauge.Estimate } { reply(mut d, demo_session(), line) }
+}
+
+/// The value in an answer, which has to be one.
+fn value(line: str) -> str needs { std.r#test.Asserts } {
+    let c = std.json.Cursor.new(line)
+    try {
+        assert c.field("ok")?.as_bool()?
+        std.text.from_utf8_lossy(c.field("value")?.raw()?)
+    } catch { std.json.Bad { .. } => { std.r#test.fail_msg("no answer: $line"); "" } }
+}
+
+fn refused(line: str) -> (str, str) needs { std.r#test.Asserts } {
+    let c = std.json.Cursor.new(line)
+    try {
+        if c.field("ok")?.as_bool()? { std.r#test.fail_msg("it was carried out: $line"); return ("", "") }
+        (c.field("reason")?.as_str()?, c.field("error")?.as_str()?)
+    } catch { std.json.Bad { .. } => { std.r#test.fail_msg("no refusal: $line"); ("", "") } }
+}
+
+test "using the app and looking at it" {
+    provide { std.sys.Host } {
+        let d = open_demo()
+        assert ask(mut d, "{\"id\":1,\"do\":\"type\",\"on\":\"id:draft\",\"text\":\"Buy milk\"}") == "{\"id\":1,\"ok\":true,\"value\":null}\n"
+        assert d.state().state.draft == "Buy milk"
+        let _ = value(ask(mut d, "{\"do\":\"press\",\"on\":\"role:button[Add]\"}"))
+        assert d.state().state.notes.len() == 1
+        assert value(ask(mut d, "{\"do\":\"title\"}")) == "\"Notes (1)\""
+        assert value(ask(mut d, "{\"do\":\"texts\"}")).contains("\"Buy milk\"")
+        let tree = value(ask(mut d, "{\"do\":\"tree\",\"on\":\"id:list\"}"))
+        assert tree.starts_with("\"list") && tree.contains("Buy milk") && !tree.contains("Volume")
+        let _ = value(ask(mut d, "{\"do\":\"slide\",\"on\":\"label:Volume\",\"to\":80}"))
+        assert d.state().state.volume == 80.0
+        let found = std.json.decode<Vec<ViewFacts>>(value(ask(mut d, "{\"do\":\"find\",\"on\":\"label:Volume\"}")))?
+        assert found.len() == 1 && found[0].role == "slider" && found[0].number == .Some(80.0) && found[0].enabled
+        let _ = value(ask(mut d, "{\"do\":\"press\",\"on\":\"role:checkbox\"}"))
+        assert std.json.decode<Vec<ViewFacts>>(value(ask(mut d, "{\"do\":\"find\",\"on\":\"role:checkbox\"}")))?[0].checked == "yes"
+    }
+}
+
+test "refusals say why and show the place" {
+    provide { std.sys.Host } {
+        let d = open_demo()
+        let line = ask(mut d, "{\"id\":3,\"do\":\"press\",\"on\":\"role:button[Add]\"}")
+        assert refused(line) == ("disabled", "`role:button[Add]` is disabled")
+        assert line.starts_with("{\"id\":3,") && line.contains("\"tree\":")
+        assert refused(ask(mut d, "{\"do\":\"press\",\"on\":\"id:nothing\"}")).0 == "not-found"
+        assert refused(ask(mut d, "{\"do\":\"tree\",\"on\":\"role:button\"}")).0 == "ambiguous"
+        assert refused(ask(mut d, "{\"do\":\"press\",\"on\":\"role:\"}")).0 == "invalid"
+        assert refused(ask(mut d, "{\"do\":\"wait\",\"ms\":-1}")).0 == "invalid"
+        assert refused(ask(mut d, "{\"do\":\"wait\",\"ms\":1e9}")).0 == "invalid"
+        assert refused(ask(mut d, "{\"do\":\"press\",\"on\":\"id:start\",\"clicks\":1.5}")).0 == "invalid"
+        assert refused(ask(mut d, "{\"do\":\"drop\",\"on\":\"id:list\"}")).0 == "invalid"
+        assert refused(ask(mut d, "{\"do\":\"wait_for\",\"on\":\"id:nothing\",\"ms\":50}")).0 == "timed-out"
+        assert refused(ask(mut d, "{\"do\":\"screenshot\"}")).0 == "unsupported"
+        assert refused(ask(mut d, "{\"do\":\"logs\"}")).0 == "unsupported"
+        assert d.state().state.notes.len() == 0
+    }
+}
+
+test "waiting for a timer" {
+    provide { std.sys.Host } {
+        let d = open_demo()
+        let _ = value(ask(mut d, "{\"do\":\"press\",\"on\":\"id:start\"}"))
+        let _ = value(ask(mut d, "{\"do\":\"wait_for\",\"on\":\"text:5 ticks\",\"ms\":2000}"))
+        assert d.state().state.ticks == .Some(5)
+        let _ = value(ask(mut d, "{\"do\":\"wait_gone\",\"on\":\"text:4 ticks\"}"))
+    }
+}
+
+test "closing ends the app and what comes after is refused" {
+    provide { std.sys.Host } {
+        let d = open_demo()
+        let _ = value(ask(mut d, "{\"do\":\"close\"}"))
+        assert d.has_quit()
+        assert refused(ask(mut d, "{\"do\":\"press\",\"on\":\"id:start\"}")).0 == "ended"
+    }
+}
+
+test "a password is only counted" {
+    provide { std.sys.Host } {
+        let d = open_demo()
+        let _ = value(ask(mut d, "{\"do\":\"type\",\"on\":\"id:secret\",\"text\":\"tiger\"}"))
+        assert d.state().state.secret == "tiger"
+        for line in ["{\"do\":\"find\",\"on\":\"id:secret\"}", "{\"do\":\"tree\"}", "{\"do\":\"tree\",\"nodes\":true}", "{\"do\":\"texts\"}", "{\"do\":\"focused\"}"] {
+            assert !value(ask(mut d, line)).contains("tiger")
+        }
+        assert value(ask(mut d, "{\"do\":\"find\",\"on\":\"id:secret\"}")).contains("•••••")
+    }
+}
+
+test "styles are the ones the app gave" {
+    provide { std.sys.Host } {
+        let d = open_demo()
+        let s = std.json.decode<StyleFacts>(value(ask(mut d, "{\"do\":\"styles\",\"on\":\"id:box\"}")))?
+        assert s.path == "page/new/box" && s.border.top == 1.0 && s.padding.left == 10.0 && s.padding.top == 6.0
+        assert s.corner_radii == [6.0, 6.0, 6.0, 6.0] && s.border_colors[0].len() == 9 && s.opacity == 1.0
+        assert s.content.width == s.bounds.width - 22.0 && s.content.x == s.bounds.x + 11.0
+        let t = std.json.decode<StyleFacts>(value(ask(mut d, "{\"do\":\"styles\",\"on\":\"text:Notes\"}")))?
+        assert t.font.size == 22.0 && t.font.weight == 700
+    }
+}
+
+test "the size of the window, dark mode and the language" {
+    provide { std.sys.Host } {
+        let d = open_demo()
+        let _ = value(ask(mut d, "{\"do\":\"resize\",\"width\":500,\"height\":300}"))
+        let _ = value(ask(mut d, "{\"do\":\"dark\",\"on\":true}"))
+        let _ = value(ask(mut d, "{\"do\":\"locale\",\"tag\":\"de-AT\"}"))
+        let w = std.json.decode<Vec<WindowFacts>>(value(ask(mut d, "{\"do\":\"windows\"}")))?
+        assert w.len() == 1 && w[0].width == 500.0 && w[0].height == 300.0 && w[0].dark && w[0].locale == "de-AT" && w[0].title == "Notes" && w[0].pid == 7
+        assert refused(ask(mut d, "{\"do\":\"resize\",\"width\":0,\"height\":300}")).0 == "invalid"
+    }
+}
+
+test "the log is read in parts that never cut a character" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let me = demo_session()
+        me.log = folder.join("log")?
+        // A euro sign has three bytes: the first part ends inside one.
+        std.sys.write_text(me.log, std.text.repeat("€", 100000))?
+        let text = std.json.Cursor.new(logs(me, 0.0)?)
+        let next = text.field("next")?.as_u64()?
+        assert next % 3 == 0 && next < LOG_PART && next > LOG_PART - 3
+        let rest = std.json.Cursor.new(logs(me, next.to_f64())?)
+        assert rest.field("next")?.as_u64()? == 300000 && rest.field("text")?.as_str()?.len() == 300000 - next
+        assert std.json.Cursor.new(logs(me, 9.0e9)?).field("text")?.as_str()? == ""
+    }
+}

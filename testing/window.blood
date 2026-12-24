@@ -1,0 +1,216 @@
+/// The window behind a driver that uses a real app. `open` needs none: there the driver itself stands
+/// in for the platform. `attach` runs the app in the window that `Window` stands for, and the same
+/// steps then go to its views and widgets while time passes by itself.
+///
+/// What is drawn for a view reaches the app the way a host reports it: the pointer, presses, keys,
+/// what is dragged. The parts a platform keeps itself, such as the text cursor, the focus, scroll
+/// positions and its own controls, are the real ones: the driver asks for a change and then looks at
+/// what came of it.
+namespace testing
+
+/// Something that a widget of the platform does by itself.
+pub enum Act {
+    /// Presses a button of the platform, ticks a box or turns a switch.
+    Press(u64)
+    /// Moves a slider of the platform.
+    Slide { id: u64, to: f64 }
+    /// Puts a text in place of what is selected in the focused field.
+    Insert(str)
+    /// Gives a key to the focused field or control. Answers whether that used it.
+    Key { name: str, mods: u32 }
+    /// Moves the focus on as Tab does.
+    Tab { back: bool }
+    /// Switches the whole app to dark colors, or back.
+    Dark(bool)
+}
+
+/// What the widgets know better than the app.
+pub struct Sight {
+    /// The node with the keyboard focus, or `0`.
+    pub focused: u64 = 0
+    /// How far each scrolling node is scrolled.
+    pub offsets: Map<u64, layout.Point>
+    /// What the focused field holds, if a field has the focus.
+    pub text: Option<str> = .None
+    /// Where its selection starts and where the cursor is, in bytes of that text.
+    pub anchor: u64 = 0
+    pub cursor: u64 = 0
+}
+
+/// The window an attached driver works in. Every call comes from the thread the window belongs to.
+pub service Window {
+    /// Milliseconds since the window opened, the clock of `Env.now`.
+    fn now() -> f64
+    /// The next thing that happened, waiting up to `ms` for one; `.Idle` if nothing did.
+    fn next(ms: f64) -> native.Signal
+    /// Carries out an update on the views of the window.
+    fn show(nodes: Vec<native.Node>, update: native.Update)
+    /// Asks for a `.Frame` when the next one is due.
+    fn want_frame()
+    /// Says whether there was a widget that did it.
+    fn act(what: Act) -> bool
+    fn sight() -> Sight
+    /// The node `id` as it looks now, or the whole window for `0`, as a PNG file. Empty if it cannot
+    /// be seen.
+    fn picture(id: u64) -> Vec<u8>
+}
+
+/// For an app without a window. A driver from `open` never calls it.
+pub layer NoWindow: Window {
+    fn now() -> f64 { 0.0 }
+    fn next(_ms: f64) -> native.Signal { .Idle }
+    fn show(_nodes: Vec<native.Node>, _update: native.Update) {}
+    fn want_frame() {}
+    fn act(_what: Act) -> bool { false }
+    fn sight() -> Sight { Sight { offsets: Map.new() } }
+    fn picture(_id: u64) -> Vec<u8> { [] }
+}
+
+/// What still has to happen, in order: the app hears something, or the window is asked for something.
+priv enum Due { Tell(native.Signal), Ask(native.Command), Act(Act) }
+
+/// How long nothing may change before an app in a window counts as done with a step, in milliseconds.
+priv const QUIET: f64 = 100.0
+
+/// How long a wait in a window goes without looking, in milliseconds.
+priv const LOOK_AGAIN: f64 = 50.0
+
+/// Starts an app in the window of the platform. Feed it what `Window.next` gives for as long as the
+/// window is open, and use `perform` for steps in between:
+///
+/// ```
+/// let d = testing.attach(State {}, draw, on, "Tasks")
+/// while !d.has_quit() {
+///     let signal = testing.Window.next(d.patience())
+///     d.feed(move signal)
+/// }
+/// ```
+///
+/// `settle` is how long a step waits at most until the app is quiet, in milliseconds.
+pub fn attach<S, Msg: Storable>(
+    move state: S, draw: fn(S, mut native.View<Msg>) -> (), on: fn(mut S, move Msg, mut native.Cx<Msg>) -> (),
+    title: str = "", settle: f64 = 2000.0,
+) -> Driver<S, Msg> {
+    let app = native.Session.new<Program<S, Msg>, Msg>(Program<S, Msg> { state: move state, draw, on }, native.Env {})
+    let platform = new_platform(app.scene, native.Env {})
+    platform.live = true
+    platform.title = title.clone()
+    let d = Driver<S, Msg> { app: move app, platform: move platform, settle, print: .None }
+    begin(mut d.platform.log, "open")
+    move d
+}
+
+/// The step the trace lists what happens by itself under.
+priv const BETWEEN: str = "between the steps"
+
+/// Hands the app what happened in its window.
+pub fn Driver.feed<S, Msg: Storable>(mut d: Driver<S, Msg>, move signal: native.Signal) needs { Window, native.Gauge } {
+    let last = d.platform.log.steps.len()
+    if !(signal is .Idle) && last > 0 && d.platform.stepped { begin(mut d.platform.log, BETWEEN); d.platform.stepped = false }
+    hand_over(mut d, move signal)
+}
+
+/// How long `Window.next` may wait before something in the app itself is due, in milliseconds.
+/// Negative: for ever.
+pub fn Driver.patience<S, Msg>(d: Driver<S, Msg>) -> f64 needs { Window } { d.app.patience(Window.now()) }
+
+/// Changes the state from outside, as a tool does, and draws the view for it. `with` is what `how` puts
+/// there.
+pub fn Driver.change<S, Msg: Storable, A>(mut d: Driver<S, Msg>, move with: A, how: (mut S, move A) -> ()) needs { Window, native.Gauge } {
+    how(mut d.app.state.state, move with)
+    if d.app.ready { hand_over(mut d, .Frame) }
+}
+
+/// The nodes with their layout and what each is remembered by.
+pub fn Driver.scene<S, Msg>(d: Driver<S, Msg>) -> view native.Scene { d.app.scene }
+
+/// Learns what only the widgets know.
+priv fn see<S, Msg>(mut d: Driver<S, Msg>) needs { Window } {
+    let Sight { focused, offsets, text, anchor, cursor } = Window.sight()
+    d.platform.fields = Map.new()
+    if text is .Some(t) { d.platform.fields.insert(focused, Holding { text: t.clone(), caret: Caret { at: std.num.min(cursor, t.len()), anchor: std.num.min(anchor, t.len()) } }) }
+    d.platform.focused = focused
+    d.platform.offsets = move offsets
+    d.platform.screen = screen_of(d.app.scene, d.platform.offsets)
+}
+
+/// Lets the window run until the time `end`.
+priv fn live_until<S, Msg: Storable>(mut d: Driver<S, Msg>, end: f64) needs { Window, native.Gauge } fails { Failure } {
+    pump(mut d)?
+    while !d.platform.quit {
+        let left = end - Window.now()
+        if left <= 0.0 { break }
+        let wait = d.app.patience(Window.now())
+        let signal = Window.next(if wait >= 0.0 { std.f64.min(wait, left) } else { left })
+        hand_over(mut d, move signal)
+        pump(mut d)?
+    }
+}
+
+/// Lets the window run until nothing has changed for a moment, or `within` is over. Says whether it
+/// got quiet.
+priv fn quieten<S, Msg: Storable>(mut d: Driver<S, Msg>, within: f64) -> bool needs { Window, native.Gauge } fails { Failure } {
+    pump(mut d)?
+    let since = Window.now()
+    let end = since + within
+    d.platform.changed = false
+    while !d.platform.quit {
+        let now = Window.now()
+        if d.platform.changed { since = now; d.platform.changed = false }
+        if now - since >= QUIET { return true }
+        if now >= end { return false }
+        let left = std.f64.min(QUIET - (now - since), end - now)
+        let wait = d.app.patience(now)
+        let signal = Window.next(std.f64.max(if wait >= 0.0 { std.f64.min(wait, left) } else { left }, 1.0))
+        hand_over(mut d, move signal)
+        pump(mut d)?
+    }
+    true
+}
+
+/// Waits until the app has stopped changing its view, at most `within` milliseconds, and says whether
+/// it has. One that keeps something moving never does.
+pub fn Driver.wait_quiet<S, Msg: Storable>(mut d: Driver<S, Msg>, within: f64 = 5000.0) -> bool needs { Window, native.Gauge } fails { Failure } {
+    begin(mut d.platform.log, "wait_quiet()")
+    d.platform.stepped = true
+    let end = later_by(d, within)?
+    if d.platform.live { return quieten(mut d, within)? }
+    settle_by(mut d, end)?
+    d.platform.quit || d.platform.frame_at.is_none() && d.platform.glides.len() == 0
+}
+
+/// Asks the window to be another. Only its size and its colors can be changed from here.
+priv fn change_window(mut p: Platform, env: native.Env) fails { Failure } {
+    let was = p.env
+    let same = native.Env { width: was.width, height: was.height, dark: was.dark, now: was.now, ..env }
+    if same != was {
+        fail failed(.Unsupported, "of a real window only the size and dark mode can be changed: the rest is the system's")
+    }
+    if env.width != was.width || env.height != was.height { p.pending.push_back(.Ask(.Resize { width: env.width, height: env.height })) }
+    if env.dark != was.dark { p.pending.push_back(.Act(.Dark(env.dark))) }
+}
+
+/// Gives a key to the widget with the focus in a real window, and otherwise to the driver's own.
+priv fn press_key<S, Msg: Storable>(mut d: Driver<S, Msg>, c: Chord, command: u32, again: bool = false) -> bool needs { Window } {
+    if d.platform.live && Window.act(.Key { name: c.key.clone(), mods: c.mods }) { return true }
+    key_down(mut d.platform, d.app.scene, c, command, again)
+}
+
+/// A PNG file of the one node that `on` names, or of the whole window, once it has stopped changing.
+/// Needs a real window.
+pub fn Driver.picture<S, Msg: Storable>(mut d: Driver<S, Msg>, on: str = "") -> Vec<u8> needs { Window, native.Gauge } fails { Failure } {
+    if !d.platform.live { fail failed(.Unsupported, "there is no window to take a picture of") }
+    if d.platform.quit { fail failed(.Ended, "the app has quit") }
+    if !on.is_empty() { do_reveal(mut d, on)? }
+    let within = d.settle
+    let _ = quieten(mut d, within)?
+    let id: u64 = 0
+    if !on.is_empty() {
+        let i = one(d, on)?
+        if is_empty(d.platform.screen.visible[i]) { fail about(d, "it cannot be seen", [i]) }
+        id = d.app.scene.nodes[i].id
+    }
+    let png = Window.picture(id)
+    if png.len() == 0 { fail failed(.Unsupported, "the window has not been drawn: it may be minimized") }
+    move png
+}

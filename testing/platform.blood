@@ -11,6 +11,12 @@ pub const FRAME: f64 = 16.0
 priv const GLIDE: f64 = 250.0
 
 priv struct Platform {
+    /// There is a real window, whose widgets do their part themselves: see `Window`.
+    live: bool = false
+    /// Something on screen changed since a wait last looked.
+    changed: bool = false
+    /// The step that the trace ends with is over.
+    stepped: bool = false
     now: f64 = 0.0
     env: native.Env
     screen: Screen
@@ -43,8 +49,8 @@ priv struct Platform {
     quit: bool = false
     /// When the frame the app asked for comes.
     frame_at: Option<f64> = .None
-    /// What the app has not heard yet.
-    pending: std.VecDeque<native.Signal>
+    /// What the app has not heard yet and the window was not asked for yet.
+    pending: std.VecDeque<Due>
     log: Log = Log {}
 }
 
@@ -68,7 +74,7 @@ priv fn new_platform(scene: native.Scene, env: native.Env) -> Platform {
     Platform { env, screen: screen_of(scene, offsets), offsets: move offsets, fields: Map.new(), pending: std.VecDeque.new() }
 }
 
-priv fn tell(mut p: Platform, id: u64, move input: native.Input) { p.pending.push_back(.Input(native.Event { id, input: move input })) }
+priv fn tell(mut p: Platform, id: u64, move input: native.Input) { p.pending.push_back(.Tell(.Input(native.Event { id, input: move input }))) }
 
 priv fn index_of(scene: native.Scene, id: u64) -> Option<u64> { if id == 0 { .None } else { scene.find(id) } }
 
@@ -85,7 +91,7 @@ priv fn forget_gone(mut p: Platform, scene: native.Scene, ops: Vec<native.Op>) {
     for o in ops { if o is .Create { at, .. } { let _ = fresh.insert(scene.nodes[at].id) } }
     for _ in 0..p.pending.len() {
         let .Some(s) = p.pending.pop_front() else { break }
-        let late = match s { .Input(e) => fresh.contains(e.id) || index_of(scene, e.id).is_none(), _ => false }
+        let late = match s { .Tell(.Input(e)) => fresh.contains(e.id) || index_of(scene, e.id).is_none(), _ => false }
         if !late { p.pending.push_back(move s) }
     }
     p.hovered = [id for id in p.hovered if !fresh.contains(id) && index_of(scene, id).is_some()]
@@ -147,18 +153,19 @@ priv fn carry_out(mut p: Platform, scene: native.Scene, move commands: Vec<nativ
             .Focus(id) => match index_of(scene, id) {
                 .Some(i) => {
                     note(mut p.log, "focus ${path_of(p.screen, scene.nodes, i)}")
-                    if can_focus(p.screen, scene, i) { set_focus(mut p, scene, id) } else { note(mut p.log, "  which takes no focus") }
+                    if can_focus(p.screen, scene, i) { if !p.live { set_focus(mut p, scene, id) } } else { note(mut p.log, "  which takes no focus") }
                 }
                 .None => note(mut p.log, "focus view:$id, which is not there")
             }
-            .Blur => { note(mut p.log, "blur"); set_focus(mut p, scene, 0) }
+            .Blur => { note(mut p.log, "blur"); if !p.live { set_focus(mut p, scene, 0) } }
             .Reveal(id) => match index_of(scene, id) {
-                .Some(i) => { note(mut p.log, "reveal ${path_of(p.screen, scene.nodes, i)}"); reveal(mut p, scene, i) }
+                .Some(i) => { note(mut p.log, "reveal ${path_of(p.screen, scene.nodes, i)}"); if !p.live { reveal(mut p, scene, i) } }
                 .None => note(mut p.log, "reveal view:$id, which is not there")
             }
             .ScrollTo { id, to, smooth } => match index_of(scene, id) {
                 .Some(i) => {
                     note(mut p.log, "scroll ${path_of(p.screen, scene.nodes, i)} to ${shown_point(to)}")
+                    if p.live { continue }
                     p.glides = [g for g in p.glides if g.id != id]
                     if smooth && !p.env.reduced_motion { p.glides.push(Glide { id, from: p.offsets.get(id) ?? layout.Point {}, to, since: p.now }) }
                     else { let _ = scroll_node(mut p, scene, i, to) }
@@ -168,6 +175,7 @@ priv fn carry_out(mut p: Platform, scene: native.Scene, move commands: Vec<nativ
             .Select { id, from, to } => match index_of(scene, id) {
                 .Some(i) => if scene.nodes[i].content is .Field(f) {
                     note(mut p.log, "select $from to $to in ${path_of(p.screen, scene.nodes, i)}")
+                    if p.live { continue }
                     let a = std.text.floor_char_boundary(f.text, std.num.min(from, f.text.len()))
                     let b = std.text.floor_char_boundary(f.text, std.num.min(to, f.text.len()))
                     p.fields.insert(id, Holding { text: f.text.clone(), caret: Caret { at: b, anchor: a } })
@@ -179,9 +187,10 @@ priv fn carry_out(mut p: Platform, scene: native.Scene, move commands: Vec<nativ
             .OpenUrl(url) => { note(mut p.log, "open $url"); p.opened.push(move url) }
             .Resize { width, height } => {
                 note(mut p.log, "resize to ${shown_number(width)} by ${shown_number(height)}")
+                if p.live { continue }
                 p.env.width = width
                 p.env.height = height
-                p.pending.push_back(.Env(p.env))
+                p.pending.push_back(.Tell(.Env(p.env)))
             }
             .Minimize => { note(mut p.log, "minimize"); p.minimized = true }
             .Maximize => { note(mut p.log, "maximize"); p.maximized = !p.maximized }
@@ -213,6 +222,7 @@ priv fn set_focus(mut p: Platform, scene: native.Scene, id: u64) {
         p.spaced = 0
         if wants(scene, was, native.WANTS_ACTIVE) { tell(mut p, was, .Active(false)) }
     }
+    if p.live { p.pending.push_back(.Ask(if id == 0 { .Blur } else { .Focus(id) })); return }
     if wants(scene, was, native.WANTS_FOCUS) { tell(mut p, was, .Focus { on: false, visible: false }) }
     let field = false
     if index_of(scene, id) is .Some(i) && scene.nodes[i].content is .Field(f) {
@@ -227,6 +237,7 @@ priv fn set_focus(mut p: Platform, scene: native.Scene, id: u64) {
 
 /// Tab, or Shift and Tab: to the next stop in the order the views were declared, and around.
 priv fn move_focus(mut p: Platform, scene: native.Scene, back: bool) {
+    if p.live { p.pending.push_back(.Act(.Tab { back })); return }
     let stops: Vec<u64> = []
     for i in 0..scene.nodes.len() {
         let n = scene.nodes[i]
@@ -255,7 +266,8 @@ priv fn scroll_node(mut p: Platform, scene: native.Scene, i: u64, to: layout.Poi
     let next = layout.Point { x: std.f64.clamp(to.x, 0.0, room.x), y: std.f64.clamp(to.y, 0.0, room.y) }
     if next == at { return false }
     p.offsets.insert(n.id, next)
-    if n.wants & native.WANTS_SCROLL != 0 { tell(mut p, n.id, .Scroll(next)) }
+    if p.live { p.pending.push_back(.Ask(.ScrollTo { id: n.id, to: next, smooth: false })) }
+    else if n.wants & native.WANTS_SCROLL != 0 { tell(mut p, n.id, .Scroll(next)) }
     p.screen = screen_of(scene, p.offsets)
     true
 }
@@ -374,7 +386,8 @@ priv fn slide_to(mut p: Platform, scene: native.Scene, i: u64, at: layout.Point)
 priv fn slide(mut p: Platform, id: u64, c: native.Control, to: f64) {
     // Hosts round to six digits after the point.
     let x = std.f64.round(std.f64.clamp(to, c.lo, std.f64.max(c.lo, c.hi)) * 1000000.0) / 1000000.0
-    if x != c.value { tell(mut p, id, .Number(x)) }
+    if x == c.value { return }
+    if p.live { p.pending.push_back(.Act(.Slide { id, to: x })) } else { tell(mut p, id, .Number(x)) }
 }
 
 /// The overlays a press at the node `i` closes, the one in front first. A press on a notice is not one
@@ -418,7 +431,7 @@ priv fn press_down(mut p: Platform, scene: native.Scene, button: u32, mods: u32,
         }
         if n.content is .Field(f) {
             set_focus(mut p, scene, n.id)
-            p.fields.insert(n.id, Holding { text: f.text.clone(), caret: caret_at(f.text.len()) })
+            choose_text(mut p, n.id, f.text.clone(), caret_at(f.text.len()))
             return
         }
         if n.kind == .Control {
@@ -477,6 +490,7 @@ priv fn let_go(mut p: Platform, scene: native.Scene) {
 
 /// What a press or the space bar does to one of the platform's own controls.
 priv fn activate(mut p: Platform, id: u64, c: native.Control) {
+    if p.live { if c.kind == .Button || c.kind == .Checkbox || c.kind == .Switch { p.pending.push_back(.Act(.Press(id))) }; return }
     match c.kind {
         .Button => tell(mut p, id, .Press { clicks: 1 })
         .Checkbox | .Switch => tell(mut p, id, .Toggle(c.value == 0.0))

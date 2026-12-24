@@ -1,0 +1,308 @@
+// Ported from nsh crates/nsh-testing/src/agent_client.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The program `devtools`: gives one command to a running app and prints what comes back.
+namespace devtools
+
+/// How to reach an app.
+priv enum Way {
+    /// Name or process id of the app, or empty for the only one that runs.
+    Find(str)
+    Socket(str)
+    Tcp { port: u16, token: str }
+}
+
+/// What the arguments of the program ask for.
+priv struct Order {
+    way: Way = .Find("")
+    /// As the app sends it, instead of as text.
+    json: bool = false
+    /// Where a picture goes.
+    out: str = ""
+    /// The command and the fields it is sent with, as JSON.
+    command: str = ""
+    fields: Vec<str> = []
+}
+
+/// Arguments that make no sense, and what would.
+@derive(Show) priv struct Misused { message: str }
+
+priv const INTRO: str = "Looks into a Blood Native app that runs with `devtools.run`, and uses it.
+
+    devtools [--app NAME|PID] [--json] COMMAND ...
+
+`devtools sessions` lists the apps that run. With only one, it is found by itself. Otherwise name it
+with `--app`, or its socket with `--socket PATH`, or `--tcp PORT --token TOKEN`.
+
+ON names a view: id:draft, text:Buy milk, role:button[Add], \"id:list >> role:checkbox >> nth=1\".
+`devtools demo` opens a small app to try all this on. `devtools send` passes on lines of JSON from its input, one request each.
+
+"
+
+/// Reads the arguments. The words after the command fill what it takes by its place, in order; the rest
+/// is given by name, as in `--clicks 2`.
+priv fn read_order(args: Vec<str>) -> Order fails { Misused } {
+    let o = Order {}
+    let command: Option<Command> = .None
+    let filled: u64 = 0
+    let i: u64 = 0
+    let app = ""
+    let socket = ""
+    let port = ""
+    let token = ""
+    let several: Vec<str> = []
+    let several_name = ""
+    let plain = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" && !plain { plain = true; continue }
+        if !plain && a.starts_with("--") && a.len() > 2 {
+            let cut = a.find("=") ?? a.len()
+            let name = std.text.replace(a[2..cut].clone(), "-", "_")
+            let known: Option<Param> = .None
+            if command is .Some(c) && position(c, name) is .Some(k) { known = .Some(Param { name: c.params[k].name.clone(), takes: c.params[k].takes, needed: false }) }
+            if name == "json" { o.json = true; continue }
+            if known is .Some(p) && p.takes == .YesNo && cut == a.len() { o.fields.push("${json_text(p.name)}:true"); continue }
+            let value = if cut < a.len() { a[cut + 1..a.len()].clone() } else {
+                if i >= args.len() { fail Misused { message: "`$a` lacks its value" } }
+                i += 1
+                args[i - 1].clone()
+            }
+            match known {
+                .Some(p) => if p.takes == .Texts { several_name = p.name.clone(); several.push(json_text(value)) } else { o.fields.push(field_of(p, value)?) }
+                .None => match name {
+                    "app" => app = move value
+                    "socket" => socket = move value
+                    "tcp" => port = move value
+                    "token" => token = move value
+                    "out" => o.out = move value
+                    _ => fail Misused { message: match command { .Some(c) => "there is no `$a` here: ${usage(c)}", .None => "there is no `$a`" } }
+                }
+            }
+            continue
+        }
+        let .Some(c) = command else {
+            o.command = a.clone()
+            command = command_named(a)
+            if a == "sessions" || a == "send" { command = .Some(Command { name: a.clone(), params: [], says: "" }) }
+            if command is .None { fail Misused { message: "there is no command `$a`. There are: demo, sessions, send, ${std.text.replace(names_of_commands(), "_", "-")}" } }
+            continue
+        }
+        while filled < c.params.len() && !by_place(c, c.params[filled]) { filled += 1 }
+        if filled >= c.params.len() { fail Misused { message: "`$a` is too much: ${usage(c)}" } }
+        o.fields.push(field_of(c.params[filled], a)?)
+        filled += 1
+    }
+    if !several.is_empty() { o.fields.push("${json_text(several_name)}:[${std.text.join(several, ",")}]") }
+    if !port.is_empty() {
+        let n = std.num.parse_u64(port) ?? 0
+        if n == 0 || n > 65535 || token.is_empty() { fail Misused { message: "`--tcp` needs a port and `--token` what `devtools sessions` shows" } }
+        o.way = .Tcp { port: n.to_u16(), token: move token }
+    } else if !socket.is_empty() { o.way = .Socket(move socket) } else { o.way = .Find(move app) }
+    move o
+}
+
+/// `"clicks":2`
+priv fn field_of(p: Param, value: str) -> str fails { Misused } {
+    let json = match p.takes {
+        .Text => json_text(value)
+        .Texts => "[${json_text(value)}]"
+        .Number => {
+            let x = std.num.parse_f64(value) ?? std.f64.INFINITY
+            if !(x.abs() < 1.0e15) { fail Misused { message: "`${p.name}` is a number, not `$value`" } }
+            if x == x.floor() { "${x.to_i64()}" } else { "$x" }
+        }
+        .YesNo => match value {
+            "on" | "yes" | "true" => "true"
+            "off" | "no" | "false" => "false"
+            _ => fail Misused { message: "`${p.name}` is on or off, not `$value`" }
+        }
+    }
+    "${json_text(p.name)}:$json"
+}
+
+/// The line that asks for it.
+priv fn line_for(o: Order) -> str {
+    let all: Vec<str> = ["\"do\":${json_text(o.command)}"]
+    for f in o.fields { all.push(f.clone()) }
+    "{${std.text.join(all, ",")}}\n"
+}
+
+/// Why nothing came back.
+@derive(Show) priv struct Unreachable { message: str }
+
+/// Opens the way to the app. Over TCP the token goes first.
+priv fn connect(way: Way) -> std.os.Fd needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, System } fails { Unreachable } {
+    match way {
+        .Socket(path) => open_socket(path)?
+        .Tcp { port, token } => {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+                std.sys.IoError { kind, .. } => fail Unreachable { message: "127.0.0.1:$port: ${kind.message()}" }
+            }
+            let greeted = try {
+                std.sys.Net.send(fd, "{\"token\":${json_text(token)}}\n")?
+                let into = std.bytes.Bytes.new()
+                read_line(fd, mut into)?
+            } catch { std.sys.IoError { kind, .. } => refusal_line(Refusal { message: kind.message() }) }
+            let problem = problem_in(greeted)
+            if !problem.is_empty() { std.sys.Net.close_quiet(move fd); fail Unreachable { message: move problem } }
+            move fd
+        }
+        .Find(name) => {
+            let all = sessions()
+            let fits: Vec<Session> = [s.clone() for s in all if name.is_empty() || s.app == name || "${s.pid}" == name]
+            if fits.len() == 0 {
+                fail Unreachable { message: if all.is_empty() { "no app is running with `devtools.run`" } else { "no app is called `$name`:\n${session_list(all)}" } }
+            }
+            if fits.len() > 1 { fail Unreachable { message: "several apps are running: say which with `--app`, by name or number\n${session_list(fits)}" } }
+            open_socket(fits[0].socket)?
+        }
+    }
+}
+
+priv fn open_socket(path: str) -> std.os.Fd needs { std.sys.Unix } fails { Unreachable } {
+    std.sys.Unix.connect(path) catch { std.sys.IoError { kind, .. } => fail Unreachable { message: "$path: ${kind.message()}" } }
+}
+
+priv fn session_list(all: Vec<Session>) -> str {
+    let lines: Vec<str> = []
+    for s in all {
+        lines.push("${s.app}  ${s.pid}  ${std.text.fmt_quoted(s.title)}  ${s.folder}")
+        if s.port != 0 { lines.push("    --tcp ${s.port} --token ${s.token}") }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Reads on until there is a whole line. `into` keeps what came after it.
+priv fn read_line(fd: std.os.Fd, mut into: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen: u64 = 0
+    while true {
+        let bytes = into.view_of()
+        for i in seen..bytes.len() {
+            if bytes[i] != '\n' { continue }
+            let line = std.text.from_utf8_lossy(bytes[0..i])
+            into.consume(i + 1)
+            return line
+        }
+        seen = bytes.len()
+        if std.sys.Net.recv(fd, mut into)? == 0 { break }
+    }
+    fail std.sys.IoError { kind: .UnexpectedEof, path: "the app" }
+}
+
+/// What a refusal says, or nothing if the line is an answer.
+priv fn problem_in(line: str) -> str {
+    let c = std.json.Cursor.new(line)
+    if c.bool_or("ok", false) ?? false { return "" }
+    let said = c.str_or("error", "the app did not answer") ?? "the answer makes no sense"
+    let tree = c.str_or("tree", "") ?? ""
+    if tree.is_empty() { said } else { "$said\n$tree" }
+}
+
+/// The answer the way a person wants to read it: texts as they are, one line for each entry of a list
+/// of texts, and everything else as indented JSON.
+priv fn readable(line: str) -> str {
+    try {
+        let c = std.json.Cursor.new(line).field("value")?
+        match c.kind()? {
+            .Null => ""
+            .Str => c.as_str()?
+            .Array => {
+                let texts: Vec<str> = []
+                let all = c
+                while all.next_elem()? is .Some(x) { if x.kind()? is .Str { texts.push(x.as_str()?) } else { return std.json.format_pretty(std.text.from_utf8_lossy(c.raw()?))? } }
+                std.text.join(texts, "\n")
+            }
+            .Object => if c.opt_str("text")? is .Some(text) && c.opt_u64("next")? is .Some(_) { text } else { std.json.format_pretty(std.text.from_utf8_lossy(c.raw()?))? }
+            _ => std.text.from_utf8_lossy(c.raw()?)
+        }
+    } catch { std.json.Bad { .. } => line.clone() }
+}
+
+/// Saves the picture in an answer. Returns what to tell.
+priv fn save_picture(line: str, out: str) -> str needs { std.sys.Fs } fails { Unreachable } {
+    try {
+        let coded = std.json.Cursor.new(line).field("value")?.field("png")?.as_str()?
+        let png = std.enc.base64_decode_vec(coded, .Standard)?
+        let size = png.len()
+        std.sys.Fs.write(out, png)?
+        "$out  $size bytes"
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => fail Unreachable { message: "the answer holds no picture" }
+        std.sys.IoError { kind, path } => fail Unreachable { message: "$path: ${kind.message()}" }
+    }
+}
+
+/// Passes requests from the input on and prints each answer.
+priv fn pass_on(fd: std.os.Fd) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let given = std.bytes.Bytes.new()
+    let back = std.bytes.Bytes.new()
+    let open = true
+    while open || !given.is_empty() {
+        let end: Option<u64> = .None
+        for i in 0..given.len() { if given.byte(i) == '\n' { end = .Some(i); break } }
+        if end is .None && open { if std.sys.Stdio.read_in(mut given)? == 0 { open = false }; continue }
+        let at = end ?? given.len()
+        let line = std.text.trim(std.text.from_utf8_lossy(given.view_of()[0..at]))
+        given.consume(std.num.min(at + 1, given.len()))
+        if line.is_empty() { continue }
+        std.sys.Net.send(fd, "$line\n")?
+        std.sys.Stdio.write_out("${read_line(fd, mut back)?}\n")?
+    }
+}
+
+/// Prints it, and returns the status to end with: `1` if nobody takes the output any more.
+priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    if text.is_empty() { return 0 }
+    let line = if text.ends_with("\n") { text.clone() } else { "$text\n" }
+    let said = try std.sys.Stdio.write_out(line)
+    if said.is_ok() { 0 } else { 1 }
+}
+
+/// Carries out the arguments. Returns `0`, `1` if the app refused or could not be reached, and `2` if
+/// the arguments make no sense.
+priv fn command_line(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, System } {
+    let o = read_order(args) catch { Misused { message } => { std.sys.Stdio.eprintln("devtools: $message"); return 2 } }
+    if o.command.is_empty() || o.command == "help" {
+        let about = std.json.Cursor.new(line_for(o)).str_or("command", "") ?? ""
+        return say(if about.is_empty() { "$INTRO${help_text("")}" } else { help_text(about) })
+    }
+    if o.command == "sessions" {
+        let all = sessions()
+        return say(if o.json { std.json.encode(all) } else if all.is_empty() { "no app is running with `devtools.run`" } else { session_list(all) })
+    }
+    let shot = std.text.replace(o.command, "-", "_") == "screenshot"
+    let fd = connect(o.way) catch { Unreachable { message } => { std.sys.Stdio.eprintln("devtools: $message"); return 1 } }
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        if o.command == "send" { pass_on(fd)?; return 0 }
+        std.sys.Net.send(fd, line_for(o))?
+        let back = std.bytes.Bytes.new()
+        let line = read_line(fd, mut back)?
+        let problem = problem_in(line)
+        if !problem.is_empty() {
+            if o.json { let _ = say(line) } else { std.sys.Stdio.eprintln("devtools: $problem") }
+            return 1
+        }
+        say(if o.json { move line } else if shot { save_picture(line, if o.out.is_empty() { "screenshot.png" } else { o.out.clone() })? } else { readable(line) })
+    } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("devtools: ${if path.is_empty() { "the app" } else { path }}: ${kind.message()}"); 1 }
+        Unreachable { message } => { std.sys.Stdio.eprintln("devtools: $message"); 1 }
+    }
+}
+
+/// `devtools demo` opens a small app to try the commands on. With `--tcp PORT` it can be reached there,
+/// too.
+priv fn run_demo(args: Vec<str>) -> u8 needs { desktop.Host, desktop.Probe, Widgets, System, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let port: Option<u16> = .None
+    if args.len() > 1 {
+        let n = std.num.parse_u64(if args.len() == 3 && args[1] == "--tcp" { args[2] } else { "" }) ?? 65536
+        if n > 65535 { std.sys.Stdio.eprintln("devtools: `demo` takes only `--tcp PORT`"); return 2 }
+        port = .Some(n.to_u16())
+    }
+    run<devtools.demo.State, devtools.demo.Msg>("Notes", 420.0, 460.0, devtools.demo.State {}, devtools.demo.draw, devtools.demo.on, name: "notes", tcp: port)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    provide { desktop.Host, desktop.Probe, Widgets, System } { if args.len() > 0 && args[0] == "demo" { run_demo(args) } else { command_line(args) } }
+}

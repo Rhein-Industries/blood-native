@@ -1,0 +1,123 @@
+/// What Ctrl+V pastes: what was copied last, in the app or in another program.
+namespace console
+
+test "each system has its own way to its clipboard" {
+    assert clip_commands(.MacOs, false, .Copied) == [["pbpaste"]]
+    // Windows is asked without a program: `scripts/win32-check/clipboard.sh`.
+    assert clip_commands(.Windows, false, .Copied).is_empty() && clip_commands(.MacOs, false, .Selected).is_empty()
+    let x = clip_commands(.Linux, false, .Copied)
+    assert x[0] == ["xclip", "-selection", "clipboard", "-out"] && x[1][0] == "xsel"
+    let way = clip_commands(.Linux, true, .Selected)
+    assert way[0] == ["wl-paste", "--no-newline", "--type", "text", "--primary"] && way[1] == ["xclip", "-selection", "primary", "-out"]
+}
+
+test "the first program that knows the clipboard is asked" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess } {
+        let missing: Vec<str> = ["there-is-no-such-program"]
+        let failing: Vec<str> = ["sh", "-c", "echo wrong; exit 1"]
+        assert first_output([missing.clone(), failing.clone(), ["printf", "two\\nlines"], ["printf", "later"]], 2_000_000_000) == .Some("two\nlines")
+        assert first_output([missing.clone(), failing.clone()], 2_000_000_000).is_none()
+        // An empty clipboard is no text, and one that never answers is not waited for.
+        assert first_output([["true"]], 2_000_000_000).is_none()
+        assert first_output([["sleep", "20"]], 50_000_000).is_none()
+    }
+}
+
+priv struct Two { a: str = "one", b: str = "", heard: str = "" }
+priv enum TwoMsg { A(str), B(str), Edit(native.Edit), Got(str), Select }
+impl rig.App<TwoMsg> for Two {
+    fn draw(s: Two, mut v: native.View<TwoMsg>) {
+        v.view("page", style.new().fill()) { mut v =>
+            v.field("a", native.Field { text: s.a.clone() }, style.new()) { move t => .A(move t) }
+            v.field("b", native.Field { text: s.b.clone() }, style.new()) { move t => .B(move t) }
+            v.text("read", "to be read", style.new().selectable())
+        }
+        v.on_action("edit::Copy", .Edit(.Copy))
+        for (keys, what) in [("f2", native.Edit.Copy), ("f3", native.Edit.Paste), ("f4", native.Edit.Cut), ("f5", native.Edit.Undo), ("f6", native.Edit.Redo), ("f7", native.Edit.SelectAll)] { v.on_shortcut(keys, .Edit(what)) }
+        v.on_shortcut("f8", .Select)
+    }
+    fn on(mut s: Two, move msg: TwoMsg, mut cx: native.Cx<TwoMsg>) {
+        match move msg {
+            .A(t) => s.a = move t
+            .B(t) => s.b = move t
+            .Edit(e) => cx.edit(e)
+            .Got(t) => s.heard = move t
+            .Select => cx.commands.push(.CopySelected("picked"))
+        }
+    }
+}
+
+test "what another program copies later is newer than what the app copied" {
+    provide { std.sys.SystemFs } {
+        let d: Driver<Two, TwoMsg> = open(Two {}, Screen { cols: 30, rows: 5 })
+        d.press("id:b")
+        let paste = native.Key { key: "v", mods: native.CTRL }
+        assert d.stage().wants_clip(paste)
+        d.h.stage.lend(.Some("theirs"))
+        d.key("ctrl+v")
+        assert d.state().b == "theirs"
+        // Copied here, it is not asked for any more: over ssh the desktop of this computer knows nothing of it.
+        d.press("id:a")
+        d.key("ctrl+shift+a")
+        d.key("ctrl+c")
+        assert !d.stage().wants_clip(paste) && d.h.stage.errands.any({ e => e is .Copy(t) && t == "one" })
+        // The user looks at another program and comes back. The terminal did not pass on what the app copied.
+        d.h.stage.leave_clip(.Some("theirs"))
+        assert d.stage().wants_clip(paste)
+        d.h.stage.lend(.Some("theirs"))
+        d.key("end")
+        d.key("ctrl+v")
+        assert d.state().a == "oneone"
+        d.h.stage.leave_clip(.Some("theirs"))
+        d.h.stage.lend(.Some("newer"))
+        d.key("ctrl+v")
+        assert d.state().a == "oneonenewer"
+        // From then on the desktop says what there is.
+        d.h.stage.lend(.None)
+        assert d.stage().wants_clip(paste)
+        d.key("ctrl+v")
+        assert d.state().a == "oneonenewer"
+    }
+}
+
+test "commands of an Edit menu do what the keys do" {
+    provide { std.sys.SystemFs } {
+        let d: Driver<Two, TwoMsg> = open(Two {}, Screen { cols: 30, rows: 5 })
+        d.press("id:a")
+        d.key("F7")
+        d.key("F4")
+        assert d.state().a == "" && d.h.stage.errands.any({ e => e is .Copy(t) && t == "one" })
+        d.key("F5")
+        assert d.state().a == "one"
+        d.key("F6")
+        assert d.state().a == ""
+        d.press("id:b")
+        d.key("F3")
+        d.key("F3")
+        assert d.state().b == "oneone"
+        // Text that is only read is copied, too, where nothing has the focus.
+        d.key("Escape")
+        d.h.stage.errands.clear()
+        let at = d.cells("id:read")
+        d.h.mouse(.Down, at.left, at.top)
+        d.h.mouse(.Move, at.left + 1, at.top)
+        d.h.mouse(.Up, at.left + 1, at.top)
+        d.key("F2")
+        assert d.h.stage.errands.any({ e => e is .Copy(t) && t == "to" })
+    }
+}
+
+test "the middle button pastes the text that was selected last" {
+    provide { std.sys.SystemFs } {
+        let d: Driver<Two, TwoMsg> = open(Two {}, Screen { cols: 30, rows: 5 })
+        d.key("F8")
+        assert d.h.selected == "picked"
+        let at = d.cells("id:a")
+        d.h.mouse(.Down, at.left + 1, at.top, 1)
+        d.h.mouse(.Up, at.left + 1, at.top, 1)
+        d.h.wait(1.0)
+        d.settle()
+        assert d.state().a == "opickedne" || d.state().a == "pickedone"
+    }
+}

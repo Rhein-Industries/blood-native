@@ -74,6 +74,9 @@ final class Wire {
         return new Wire(own);
     }
 
+    /** Whether there is anything left. */
+    boolean more() { return in.hasRemaining(); }
+
     int u8() { return in.get() & 0xff; }
     boolean flag() { return in.get() != 0; }
     int u16() { return in.getShort() & 0xffff; }

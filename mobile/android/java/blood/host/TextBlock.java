@@ -71,13 +71,10 @@ final class TextBlock {
     private TextBlock(Wire in, Units units, boolean rtl) {
         this.units = units;
         this.rtl = rtl;
-        int first = in.u8(), where = first >> 4;
-        align = first & 15;
+        align = in.u8();
         lines = in.u32();
         selectable = in.flag();
         wrap = in.flag();
-        // Text of several lines only has it at the end.
-        cutsAt = where < CUTS.length && (lines == 1 || where == 3) ? CUTS[where] : TextUtils.TruncateAt.END;
         SpannableStringBuilder all = new SpannableStringBuilder();
         List<Run> runs = new ArrayList<>();
         boolean fixed = false;
@@ -96,6 +93,9 @@ final class TextBlock {
             all.setSpan(runs.get(runs.size() - 1), from, all.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             if (!link.isEmpty()) all.setSpan(new Link(link), from, all.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
+        // Only a text that has more to it says so. One of several lines only has the ellipsis at its end.
+        int where = in.more() ? in.u8() : 0;
+        cutsAt = where < CUTS.length && (lines == 1 || where == 3) ? CUTS[where] : TextUtils.TruncateAt.END;
         if (runs.isEmpty()) TextStyle.plain().applyFont(paint, units);
         // An empty text is still one line high.
         if (all.length() == 0) all.append("\u200b");

@@ -393,7 +393,7 @@ void bn_view_set_look(BnView *v, BnLook look) {
     GtkWidget *w = GTK_WIDGET(v);
     gtk_widget_set_cursor_from_name(w, look.cursor < G_N_ELEMENTS(cursor_names) ? cursor_names[look.cursor] : NULL);
     gtk_widget_set_visible(w, !look.hidden);
-    gtk_widget_set_can_target(w, !look.inert);
+    gtk_widget_set_can_target(w, !look.inert && !(v->wants & BN_NO_POINTER));
     refresh(v);
 }
 

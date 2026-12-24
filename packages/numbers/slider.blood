@@ -1,0 +1,414 @@
+// Ported from nsh crates/nsh-base/src/slider.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Values picked along a track: one, a range of two, or more. The model holds the values and says
+/// what the user changed; the view draws the track, the filled part and the thumbs where
+/// [[Slider.thumb_at]] and [[Slider.filled]] put them.
+namespace numbers
+
+pub struct Slider.Options {
+    pub min: f64 = 0.0
+    pub max: f64 = 100.0
+    /// The user's values are whole steps from `min`, and `max`. 0 takes any value.
+    pub step: f64 = 1.0
+    pub scale: Scale = .Linear
+    /// `min` at the bottom.
+    pub vertical: bool = false
+    /// `min` at the right: a horizontal slider where text runs from right to left. There Left raises
+    /// the value and Right lowers it.
+    pub mirrored: bool = false
+    pub disabled: bool = false
+    /// How far apart the user can bring two neighbors. At 0, as in Native Shell, they can meet.
+    pub min_distance: f64 = 0.0
+    /// Values with a tick and a label beside the track.
+    pub marks: Vec<Slider.Mark> = []
+    /// The user's values are those of the marks, not the steps.
+    pub marks_only: bool = false
+    /// Whether the host says when a key comes up. A terminal does not: then each key is a change of
+    /// its own.
+    pub key_releases: bool = true
+}
+
+pub struct Slider.Mark { pub value: f64, pub label: str = "" }
+
+/// A mark as it is drawn: `at` is its place from 0 to 1, `filled` whether the filled part covers it.
+@derive(Eq, Show) pub struct Slider.Tick { pub at: f64, pub filled: bool, pub label: str }
+
+/// What the user did, with the values of all thumbs in order.
+@derive(Eq, Show) pub enum Slider.Event {
+    /// New values, each time they change during a drag or while a key repeats.
+    Change(Vec<f64>)
+    /// The change is over: the pointer or the key came up, or a screen reader made its step.
+    ChangeEnd(Vec<f64>)
+}
+
+/// A pointer's drag, from the press to the release.
+priv struct Slider.Drag {
+    thumb: u64
+    /// Where it started, in points from the `min` end: the pointer's place on the track, or the
+    /// thumb's, which moves by the pointer's offset and does not jump under it.
+    from: f64
+    values: Vec<f64>
+    moved: bool
+    /// Pressed where several thumbs share a value: the first move picks the one that can go there.
+    undecided: bool
+}
+
+pub struct Slider {
+    priv options: Slider.Options
+    /// The slider's own values, while the app passes none.
+    priv own: Vec<f64>
+    priv given: Option<Vec<f64>>
+    /// A drag's values, shown at once and until the app has answered the last of them.
+    priv pending: Option<Vec<f64>>
+    priv drag: Option<Slider.Drag>
+    /// What a held key has made so far: its repeats are one change.
+    priv key_end: Option<Vec<f64>>
+    priv focused: Option<u64>
+}
+
+/// A slider with one thumb for each of `values`, or a single one at 0. It keeps its values itself
+/// until the app passes some to [[Slider.follow]].
+pub fn Slider.new(move options: Slider.Options, values: Vec<f64>) -> Slider {
+    let own: Vec<f64> = if values.is_empty() { [0.0] } else { values.clone() }
+    Slider { options: options, own: own, given: .None, pending: .None, drag: .None, key_end: .None, focused: .None }
+}
+
+/// The app's values, to pass on every update, or none while the slider keeps its own.
+pub fn Slider.follow(mut s: Slider, values: Option<Vec<f64>>) {
+    s.given = if values is .Some(v) && !v.is_empty() { .Some(v.clone()) } else { .None }
+    if s.drag.is_none() { s.pending = .None }
+}
+
+/// New options from the app. Disabling ends a drag without a `ChangeEnd`, ends a held key's change
+/// with one, and drops the focus.
+pub fn Slider.set_options(mut s: Slider, move options: Slider.Options) -> Vec<Slider.Event> {
+    s.options = options
+    if !s.options.disabled { return [] }
+    s.cancel()
+    s.focused = .None
+    s.key_up()
+}
+
+pub fn Slider.range(s: Slider) -> Range { numbers.range(s.options.min, s.options.max, s.options.step, s.options.scale) }
+
+/// The values to show: held to the range and in order.
+pub fn Slider.values(s: Slider) -> Vec<f64> {
+    let r = s.range()
+    let raw = s.pending.clone() ?? (s.given.clone() ?? s.own.clone())
+    let out: Vec<f64> = []
+    for v in raw { out.push(r.clamp(v)) }
+    out.sort()
+    out
+}
+
+/// The value of a slider with one thumb, or of its first.
+pub fn Slider.value(s: Slider) -> f64 { s.values()[0] }
+
+/// A press on the track, on `rail`, the rectangle that the values map onto: the nearest thumb jumps
+/// there and a drag goes on from it.
+pub fn Slider.press_track(mut s: Slider, at: layout.Point, rail: layout.Rect) -> Vec<Slider.Event> {
+    if s.options.disabled { return [] }
+    let values = s.values()
+    let r = s.range()
+    let from = s.along(at, rail)
+    let thumb: u64 = 0
+    while thumb + 1 < values.len() && from >= (r.fraction(values[thumb]) + r.fraction(values[thumb + 1])) / 2.0 * s.length(rail) {
+        thumb += 1
+    }
+    s.drag = .Some(Slider.Drag { thumb: thumb, from: from, values: values, moved: false, undecided: false })
+    s.drag_to(layout.Point {}, rail)
+}
+
+/// A press on a thumb. It stays where it is until the pointer moves.
+pub fn Slider.press_thumb(mut s: Slider, thumb: u64, rail: layout.Rect) {
+    let values = s.values()
+    if s.options.disabled || thumb >= values.len() { return }
+    let v = values[thumb]
+    let shared = values.count({ x => x == v }) > 1
+    let from = s.range().fraction(v) * s.length(rail)
+    s.drag = .Some(Slider.Drag { thumb: thumb, from: from, values: values, moved: false, undecided: shared })
+}
+
+/// The pointer of the drag is `moved` away from where it was pressed.
+pub fn Slider.drag_to(mut s: Slider, moved: layout.Point, rail: layout.Rect) -> Vec<Slider.Event> {
+    let .Some(drag) = std.mem.take(mut s.drag) else { return [] }
+    let length = s.length(rail)
+    if length <= 0.0 {
+        s.drag = .Some(drag)
+        return []
+    }
+    let r = s.range()
+    let offset = if s.options.vertical { -moved.y } else if s.options.mirrored { -moved.x } else { moved.x }
+    let v = s.snap(r, r.value_at((drag.from + offset) / length))
+    if drag.undecided && v != drag.values[drag.thumb] {
+        drag.thumb = part(drag.values, drag.thumb, v)
+        drag.undecided = false
+    }
+    drag.moved = true
+    let next = s.with(r, drag.values, drag.thumb, v)
+    let changed = next != drag.values
+    drag.values = next.clone()
+    s.drag = .Some(drag)
+    if !changed { return [] }
+    s.pending = .Some(next.clone())
+    s.request(next)
+}
+
+/// The pointer came up, or the system took the drag over.
+pub fn Slider.release(mut s: Slider) -> Vec<Slider.Event> {
+    let .Some(drag) = std.mem.take(mut s.drag) else { return [] }
+    if s.given.is_none() { s.pending = .None }
+    if !drag.moved { return [] }
+    [.ChangeEnd(drag.values.clone())]
+}
+
+/// Drops the drag. Nothing is reported; an app that owns the values shows them again.
+pub fn Slider.cancel(mut s: Slider) {
+    s.drag = .None
+    s.pending = .None
+}
+
+/// The thumb that a drag moves, from the press on.
+pub fn Slider.dragging(s: Slider) -> Option<u64> { if s.drag is .Some(d) { .Some(d.thumb) } else { .None } }
+
+/// The thumb that has the focus.
+pub fn Slider.focused(s: Slider) -> Option<u64> { s.focused }
+
+/// Focuses a thumb, the first one by default. A disabled slider takes no focus.
+pub fn Slider.focus(mut s: Slider, thumb: Option<u64>) -> Vec<Slider.Event> {
+    if s.options.disabled { return [] }
+    let events = s.key_up()
+    s.focused = .Some(std.num.min(thumb ?? 0, s.values().len() - 1))
+    events
+}
+
+pub fn Slider.blur(mut s: Slider) -> Vec<Slider.Event> {
+    s.focused = .None
+    s.key_up()
+}
+
+/// A key while a thumb has the focus: arrows, Page Up and Page Down (a tenth of the range), Home and
+/// End, which go as far as the thumb can. None when the key is not the slider's. The view passes the
+/// repeats of a held key too, and [[Slider.key_up]] ends the change.
+pub fn Slider.key(mut s: Slider, key: str, mods: Mods) -> Option<Vec<Slider.Event>> {
+    let thumb = s.focused?
+    if s.options.disabled || !mods.none() { return .None }
+    let r = s.range()
+    let values = s.values()
+    let i = std.num.min(thumb, values.len() - 1)
+    let v = values[i]
+    let forward = if s.options.mirrored && !s.options.vertical { -1.0 } else { 1.0 }
+    let to = match key {
+        "right" => s.stepped(r, v, forward)
+        "left" => s.stepped(r, v, -forward)
+        "up" => s.stepped(r, v, 1.0)
+        "down" => s.stepped(r, v, -1.0)
+        "pageup" => s.paged(r, v, 1.0)
+        "pagedown" => s.paged(r, v, -1.0)
+        "home" => s.snap(r, r.min())
+        "end" => s.snap(r, r.max())
+        _ => { return .None }
+    }
+    let next = s.with(r, values, i, to)
+    if next == values { return .Some([]) }
+    let events = s.request(next)
+    if s.options.key_releases { s.key_end = .Some(next) } else { events.push(.ChangeEnd(next)) }
+    .Some(events)
+}
+
+/// The key came up: its change is over.
+pub fn Slider.key_up(mut s: Slider) -> Vec<Slider.Event> {
+    if std.mem.take(mut s.key_end) is .Some(values) { [.ChangeEnd(values.clone())] } else { [] }
+}
+
+/// A screen reader's increment or decrement of a thumb, a whole change.
+pub fn Slider.nudge(mut s: Slider, thumb: u64, up: bool) -> Vec<Slider.Event> {
+    let values = s.values()
+    if s.options.disabled || thumb >= values.len() { return [] }
+    let r = s.range()
+    let next = s.with(r, values, thumb, s.stepped(r, values[thumb], if up { 1.0 } else { -1.0 }))
+    if next == values { return [] }
+    let events = s.request(next)
+    events.push(.ChangeEnd(next))
+    events
+}
+
+/// What a screen reader says of a thumb, between the values it can take.
+pub fn Slider.spoken(s: Slider, thumb: u64) -> Spoken {
+    let r = s.range()
+    let values = s.values()
+    let i = std.num.min(thumb, values.len() - 1)
+    let now = values[i]
+    let (low, high) = s.limits(r, values, i)
+    Spoken { min: .Some(std.f64.min(low, now)), max: .Some(std.f64.max(high, now)), now: .Some(now), text: .Some(r.format(now)) }
+}
+
+/// The two ends of the filled part, from 0 to 1: from `min` to a single thumb, else from the first
+/// thumb to the last.
+pub fn Slider.span(s: Slider) -> (f64, f64) {
+    let r = s.range()
+    let values = s.values()
+    let last = values.len() - 1
+    (if last == 0 { 0.0 } else { r.fraction(values[0]) }, r.fraction(values[last]))
+}
+
+/// The filled part on `rail`.
+pub fn Slider.filled(s: Slider, rail: layout.Rect) -> layout.Rect {
+    let (low, high) = s.span()
+    let a = s.place(low, rail)
+    let b = s.place(high, rail)
+    if s.options.vertical { return layout.Rect { x: rail.x, y: b.y, w: rail.w, h: a.y - b.y } }
+    layout.Rect { x: std.f64.min(a.x, b.x), y: rail.y, w: std.f64.abs(b.x - a.x), h: rail.h }
+}
+
+/// The center of a thumb on `rail`.
+pub fn Slider.thumb_at(s: Slider, thumb: u64, rail: layout.Rect) -> layout.Point {
+    s.place(s.range().fraction(s.values().get(thumb) ?? s.range().min()), rail)
+}
+
+/// The point `fraction` of the way from the `min` end of `rail` to the other, on its middle line.
+pub fn Slider.place(s: Slider, fraction: f64, rail: layout.Rect) -> layout.Point {
+    if s.options.vertical { return layout.Point { x: rail.x + rail.w / 2.0, y: rail.y + rail.h * (1.0 - fraction) } }
+    layout.Point { x: rail.x + rail.w * (if s.options.mirrored { 1.0 - fraction } else { fraction }), y: rail.y + rail.h / 2.0 }
+}
+
+/// The marks within the range.
+pub fn Slider.ticks(s: Slider) -> Vec<Slider.Tick> {
+    let r = s.range()
+    let (low, high) = s.span()
+    let out: Vec<Slider.Tick> = []
+    for mark in s.options.marks {
+        if !(mark.value >= r.min() && mark.value <= r.max()) { continue }
+        let at = r.fraction(mark.value)
+        out.push(Slider.Tick { at: at, filled: at >= low && at <= high, label: mark.label.clone() })
+    }
+    out
+}
+
+/// The track for a terminal, `cells` long: a row, or a column with one character on each line. The
+/// thumbs are drawn over it, at [[Slider.thumb_cell]].
+pub fn Slider.cells(s: Slider, cells: u64) -> str {
+    let (low, high) = s.span()
+    let from = track_cell(low, cells)
+    let to = track_cell(high, cells)
+    if s.options.vertical {
+        let lines = track_text(cells, cells_from_end(to, cells), cells_from_end(from, cells)).replace(FILLED, "┃\n").replace(EMPTY, "│\n")
+        return lines.trim_end()
+    }
+    if s.options.mirrored { track_text(cells, cells_from_end(to, cells), cells_from_end(from, cells)) } else { track_text(cells, from, to) }
+}
+
+/// The cell of a thumb, counted from the left or from the top.
+pub fn Slider.thumb_cell(s: Slider, thumb: u64, cells: u64) -> u64 {
+    let r = s.range()
+    let at = track_cell(r.fraction(s.values().get(thumb) ?? r.min()), cells)
+    if s.options.vertical || s.options.mirrored { cells_from_end(at, cells) } else { at }
+}
+
+priv fn cells_from_end(at: u64, cells: u64) -> u64 { if at < cells { cells - 1 - at } else { 0 } }
+
+/// Which of the thumbs that share the value of `thumb` goes to `v`: the last upward, the first
+/// downward.
+priv fn part(values: Vec<f64>, thumb: u64, v: f64) -> u64 {
+    let shared = values[thumb]
+    let i = thumb
+    if v > shared {
+        while i + 1 < values.len() && values[i + 1] == shared { i += 1 }
+    } else {
+        while i > 0 && values[i - 1] == shared { i -= 1 }
+    }
+    i
+}
+
+/// The slider keeps `next` when the app does not own the values, and reports it.
+priv fn Slider.request(mut s: Slider, next: Vec<f64>) -> Vec<Slider.Event> {
+    if s.given.is_none() { s.own = next.clone() }
+    [.Change(next.clone())]
+}
+
+priv fn Slider.length(s: Slider, rail: layout.Rect) -> f64 { if s.options.vertical { rail.h } else { rail.w } }
+
+/// How far `at` is from the `min` end of `rail`.
+priv fn Slider.along(s: Slider, at: layout.Point, rail: layout.Rect) -> f64 {
+    if s.options.vertical { return rail.y + rail.h - at.y }
+    if s.options.mirrored { rail.x + rail.w - at.x } else { at.x - rail.x }
+}
+
+/// `values` with `thumb` at `v`, or as near as its neighbors let it. A thumb that the app put too
+/// close to a neighbor stays there until it moves away.
+priv fn Slider.with(s: Slider, r: Range, values: Vec<f64>, thumb: u64, v: f64) -> Vec<f64> {
+    let (low, high) = s.limits(r, values, thumb)
+    let next = values.clone()
+    if low > high { return next }
+    let to = std.f64.clamp(v, low, high)
+    if (to - values[thumb]) * (v - values[thumb]) > 0.0 { next[thumb] = to }
+    next
+}
+
+/// The least and the greatest value `thumb` can take between its neighbors. Without room the first
+/// is above the second.
+priv fn Slider.limits(s: Slider, r: Range, values: Vec<f64>, thumb: u64) -> (f64, f64) {
+    let low = r.min()
+    let high = r.max()
+    let gap = if std.f64.is_finite(s.options.min_distance) { std.f64.max(s.options.min_distance, 0.0) } else { 0.0 }
+    let noise = 1e-9 * (r.max() - r.min())
+    if thumb > 0 {
+        low = values[thumb - 1] + gap
+        if gap > 0.0 && low <= r.max() {
+            let v = s.snap(r, low)
+            low = if v < low - noise { s.stepped(r, v, 1.0) } else { v }
+            if low < values[thumb - 1] + gap - noise { low = std.f64.INFINITY }
+        }
+    }
+    if thumb + 1 < values.len() {
+        high = values[thumb + 1] - gap
+        if gap > 0.0 && high >= r.min() {
+            let v = s.snap(r, high)
+            high = if v > high + noise { s.stepped(r, v, -1.0) } else { v }
+            if high > values[thumb + 1] - gap + noise { high = std.f64.NEG_INFINITY }
+        }
+    }
+    (low, high)
+}
+
+/// The values of the marks in the range, in order, when they are the only ones to take.
+priv fn Slider.stops(s: Slider, r: Range) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if !s.options.marks_only { return out }
+    for mark in s.options.marks {
+        if mark.value >= r.min() && mark.value <= r.max() { out.push(mark.value) }
+    }
+    out.sort()
+    out
+}
+
+/// The value nearest `v` that the user can pick.
+priv fn Slider.snap(s: Slider, r: Range, v: f64) -> f64 {
+    let stops = s.stops(r)
+    if stops.is_empty() { return r.snap(v) }
+    let at = r.fraction(v)
+    let best = stops[0]
+    for x in stops {
+        if std.f64.abs(r.fraction(x) - at) <= std.f64.abs(r.fraction(best) - at) { best = x }
+    }
+    best
+}
+
+/// The next value from `v`, up when `direction` is 1 and down when it is -1.
+priv fn Slider.stepped(s: Slider, r: Range, v: f64, direction: f64) -> f64 {
+    let stops = s.stops(r)
+    if stops.is_empty() { return r.step_by(v, direction) }
+    if direction > 0.0 {
+        for x in stops { if x > v { return x } }
+        return stops[stops.len() - 1]
+    }
+    let below = stops[0]
+    for x in stops { if x < v { below = x } }
+    below
+}
+
+priv fn Slider.paged(s: Slider, r: Range, v: f64, direction: f64) -> f64 {
+    if s.stops(r).is_empty() { return r.page(v, direction) }
+    let next = s.snap(r, r.value_at(r.fraction(v) + direction * PAGE))
+    if (next - v) * direction > 0.0 { next } else { s.stepped(r, v, direction) }
+}

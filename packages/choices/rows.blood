@@ -1,0 +1,258 @@
+// Ported from nsh crates/nsh-base/src/listbox.rs, command.rs and emoji_picker/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The rows a set of options shows for a query, and how the highlight moves among them.
+namespace choices
+
+/// One row of a list. A header or an item names an option by its index among the options.
+@derive(Copy, Eq, Show) pub enum Row {
+    /// The header of a section, by the section's first option, shown or not: its `group` is the
+    /// header's text.
+    Header(u64)
+    /// The line between two sections, where the list has them.
+    Separator
+    Item(u64)
+}
+
+/// An option that is shown, and the row it is on.
+@derive(Copy, Eq, Show) pub struct Place { pub row: u64, pub item: u64 }
+
+/// Where a key takes the highlight. A page is a number of enabled options.
+@derive(Copy, Eq, Show) pub enum Move { Next, Previous, First, Last, PageDown(u64), PageUp(u64) }
+
+/// What searching and moving look up in the options. Made once for a set of them, so typing a
+/// letter folds no title again.
+pub struct Index {
+    /// The folded title, then every folded keyword on a line of its own. A query is one line, so it
+    /// never matches across two of them, and type-ahead reads the start, which is the title.
+    priv folded: Vec<str>
+    /// Where each folded title ends.
+    priv titles: Vec<u64>
+    /// The first option of the section each option is in.
+    priv section: Vec<u64>
+    priv keys: Vec<u64>
+}
+
+pub fn Index.new(items: Vec<Item>) -> Index {
+    let index = Index { folded: [], titles: [], section: [], keys: [] }
+    let start: u64 = 0
+    for i in 0..items.len() {
+        let item = items[i]
+        if i > 0 && items[i - 1].group != item.group { start = i }
+        let text = fold(item.title)
+        index.titles.push(text.len())
+        for word in item.keywords {
+            text.push("\n")
+            fold_into(mut text, word)
+        }
+        index.folded.push(text)
+        index.section.push(start)
+        index.keys.push(key_of(1, item.value, 0))
+    }
+    index
+}
+
+/// The options whose title or a keyword holds `query` (folded), in their order. Every option for
+/// an empty one.
+pub fn Index.matching(index: Index, query: str) -> Vec<u64> {
+    [i for i in 0..index.folded.len() if query.is_empty() || index.folded[i].contains(query)]
+}
+
+/// `matching`, looking only among `among`: the matches of a query that `query` contains, which
+/// hold all of its own.
+pub fn Index.narrowed(index: Index, query: str, among: Vec<u64>) -> Vec<u64> {
+    [i for i in among if index.folded[i].contains(query)]
+}
+
+/// `matches` with the best for `query` first: a word of the title starts with it, then a word of
+/// a keyword does, then it is inside a word; the options' order decides between equals. A section
+/// stays together, where its best option puts it.
+pub fn Index.ranked(index: Index, query: str, matches: Vec<u64>) -> Vec<u64> {
+    if query.is_empty() { return matches.clone() }
+    let ranks = [index.rank(i, query) for i in matches]
+    let best: Map<u64, u64> = Map.new()
+    for k in 0..matches.len() {
+        let section = index.section[matches[k]]
+        let known = best.get_cloned(section) ?? 9
+        if ranks[k] < known { best.put(section, ranks[k]) }
+    }
+    let order = [(best.get_cloned(index.section[matches[k]]) ?? 9, index.section[matches[k]], ranks[k], matches[k]) for k in 0..matches.len()]
+    order.sort()
+    [place.3 for place in order]
+}
+
+/// How well option `i` matches `query`; less is better.
+priv fn Index.rank(index: Index, i: u64, query: str) -> u64 {
+    let text = index.folded[i]
+    let best: u64 = 2
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text.find_from(query, from) ?? text.len()
+        if at == text.len() { return best }
+        if at == 0 || !std.text.is_alphanumeric(std.text.Char(text.scalar_at(text.char_start_before(at)))) {
+            if at < index.titles[i] { return 0 }
+            best = 1
+        }
+        from = at + 1
+        while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+    }
+    best
+}
+
+/// The rows of the options shown, and what the highlight's moves look up in them.
+pub struct Shown {
+    pub rows: Vec<Row> = []
+    /// A key for each row that stays with what the row shows as the query changes.
+    pub keys: Vec<u64> = []
+    /// The options shown, in the order of their rows.
+    pub items: Vec<Place> = []
+    /// The ones among them that can be highlighted.
+    pub enabled: Vec<Place> = []
+    /// Each option's row, by the option's index.
+    priv row_of: Vec<Option<u64>> = []
+}
+
+/// The rows of the options `matches`, which keep that order: a header before the first shown of
+/// each section that has a group, and with `separators` a line between two sections.
+pub fn Shown.new(items: Vec<Item>, index: Index, matches: Vec<u64>, separators: bool) -> Shown {
+    let nowhere: Option<u64> = .None
+    let shown = Shown { row_of: [nowhere for _ in 0..items.len()] }
+    let last: Option<u64> = .None
+    for i in matches {
+        let start = index.section[i]
+        if last != Option.Some(start) {
+            if separators && last.is_some() {
+                shown.rows.push(.Separator)
+                shown.keys.push(key_of(2, "", start))
+            }
+            last = .Some(start)
+            if items[i].group is .Some(group) {
+                shown.rows.push(.Header(start))
+                shown.keys.push(key_of(0, group, start))
+            }
+        }
+        let place = Place { row: shown.rows.len(), item: i }
+        shown.items.push(place)
+        if !items[i].disabled { shown.enabled.push(place) }
+        shown.row_of[i] = .Some(place.row)
+        shown.rows.push(.Item(i))
+        shown.keys.push(index.keys[i])
+    }
+    shown
+}
+
+/// The row option `item` is on, while it is shown.
+pub fn Shown.row_of(shown: Shown, item: u64) -> Option<u64> {
+    if item < shown.row_of.len() { shown.row_of[item] } else { .None }
+}
+
+/// Whether option `item` is shown and can be highlighted.
+pub fn Shown.is_enabled(shown: Shown, item: u64) -> bool {
+    let .Some(row) = shown.row_of(item) else { return false }
+    let at = before(shown.enabled, row)
+    at < shown.enabled.len() && shown.enabled[at].item == item
+}
+
+/// The option a move from `from` reaches: past disabled options, and around the ends one at a
+/// time. `.None` when no option can be highlighted.
+pub fn Shown.step(shown: Shown, from: Option<u64>, by: Move) -> Option<u64> {
+    let row: Option<u64> = .None
+    if from is .Some(item) { row = shown.row_of(item) }
+    let to = step_among(shown.enabled, row, by)
+    if to is .Some(at) { .Some(shown.enabled[at].item) } else { .None }
+}
+
+/// The option typing `typed` (folded) on the list leads to from `from`. One letter, also typed
+/// again and again, goes to the next title that starts with it; more letters stay on the title
+/// they are on while it still starts with them.
+pub fn Shown.find_typed(shown: Shown, index: Index, from: Option<u64>, typed: str) -> Option<u64> {
+    if typed.is_empty() || shown.enabled.is_empty() { return .None }
+    let one = one_letter(typed)
+    let prefix: view str = if one > 0 { typed[0..one] } else { typed }
+    let start: u64 = 0
+    if from is .Some(item) && shown.row_of(item) is .Some(row) {
+        start = before(shown.enabled, if one > 0 { row + 1 } else { row })
+    }
+    let count = shown.enabled.len()
+    for i in 0..count {
+        let item = shown.enabled[(start + i) % count].item
+        if index.folded[item].starts_with(prefix) { return .Some(item) }
+    }
+    .None
+}
+
+/// The enabled option shown with `value`, or the first enabled one: where the highlight goes when
+/// the options change under it.
+pub fn Shown.follow(shown: Shown, items: Vec<Item>, value: str) -> Option<u64> {
+    for place in shown.enabled {
+        if items[place.item].value == value { return .Some(place.item) }
+    }
+    shown.step(.None, .First)
+}
+
+/// How many of `places` are on rows above `row`.
+priv fn before(places: Vec<Place>, row: u64) -> u64 {
+    let low: u64 = 0
+    let high = places.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if places[middle].row < row { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The place a move reaches from the row `from`, by its index in `order`. A move from a row that
+/// holds none of them starts at the next one in the move's direction.
+priv fn step_among(order: Vec<Place>, from: Option<u64>, by: Move) -> Option<u64> {
+    if order.is_empty() { return .None }
+    let last = order.len() - 1
+    let .Some(row) = from else {
+        return .Some(match by {
+            .Next | .First | .PageDown(_) => 0
+            .Previous | .Last | .PageUp(_) => last
+        })
+    }
+    let above = before(order, row)
+    let on = above <= last && order[above].row == row
+    let to: u64 = match by {
+        .First => 0
+        .Last => last
+        .Next => {
+            let next = if on { above + 1 } else { above }
+            if next > last { 0 } else { next }
+        }
+        .Previous => if above == 0 { last } else { above - 1 }
+        .PageDown(rows) => {
+            let rows = std.num.max(rows, 1)
+            std.num.min(above + (if on { rows } else { rows - 1 }), last)
+        }
+        .PageUp(rows) => {
+            let rows = std.num.max(rows, 1)
+            if above > rows { above - rows } else { 0 }
+        }
+    }
+    .Some(to)
+}
+
+/// The length of the first letter when `text` is that one letter, once or repeated; else 0.
+priv fn one_letter(text: str) -> u64 {
+    let first: Option<u32> = .None
+    for c in text.chars() {
+        if first is .Some(f) {
+            if c != f { return 0 }
+        } else {
+            first = .Some(c)
+        }
+    }
+    let .Some(c) = first else { return 0 }
+    std.text.from_scalar(c).len()
+}
+
+/// A row's key: the kind of row, its text and a number that tells two rows of that text apart.
+@overflow(wrap)
+priv fn key_of(kind: u64, text: str, number: u64) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    let mix: u64 = 0x100000001b3
+    hash = (hash ^ kind) * mix
+    for i in 0..text.len() { hash = (hash ^ text.byte(i).to_u64()) * mix }
+    for shift in 0..8 { hash = (hash ^ ((number >> (shift * 8)) & 255)) * mix }
+    hash
+}

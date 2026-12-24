@@ -1,0 +1,205 @@
+// Ported from nsh crates/nsh-core/src/desktop.rs, crates/nsh-core/src/element/desktop.rs, crates/nsh-core/src/element/menus.rs and crates/nsh-base/src/menu_button.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Menus as a platform's own menus are made from them: a flat list with a number for each command.
+namespace menus
+
+/// One entry of a native menu. Two lists can be compared to find what to change.
+@derive(Eq, Show) pub struct Native {
+    /// The entry's command, from 1 to `LAST_NUMBER`. Separators and headings have one too.
+    pub number: u32 = 0
+    /// The number of the submenu it is in, or 0. An entry comes after the submenu it is in.
+    pub parent: u32 = 0
+    /// Never `Section`.
+    pub kind: Kind = .Action
+    pub label: str = ""
+    pub subtitle: str = ""
+    pub role: Option<Role> = .None
+    /// Resolved for the system: `primary` is not set.
+    pub shortcut: Option<Shortcut> = .None
+    /// Whether the shortcut works while a text field has the focus.
+    pub while_editing: bool = true
+    pub disabled: bool = false
+    pub destructive: bool = false
+    pub checked: Option<bool> = .None
+    pub radio: bool = false
+    pub icon: str = ""
+    pub symbol: str = ""
+    pub spoken: str = ""
+    pub hint: str = ""
+}
+
+/// The largest number of a command, which Windows sends in 16 bits and keeps the rest for itself.
+pub const LAST_NUMBER: u32 = 0xdfff
+
+/// The numbers given to commands. An item keeps its number for as long as it is in its menu, wherever
+/// it moves, so a platform can change its menu in place and a late click still finds what was meant.
+pub struct Numbers {
+    priv given: Vec<Command> = []
+    priv last: u32 = 0
+}
+
+/// What a number stands for.
+@derive(Eq, Show) pub struct Command {
+    pub number: u32 = 0
+    /// The menu, as it was named to `native`.
+    pub menu: str = ""
+    pub id: str = ""
+    /// For the platform to carry out when `id` is empty.
+    pub role: Option<Role> = .None
+    priv key: str = ""
+    priv used: bool = true
+}
+
+/// The entries of a native menu for `items`, which are as `shown` or `bar_titles` returns them. `menu`
+/// names the menu, for example `"app"`, `"dock"`, `"tray"` or `"popup"`; call it again with the same
+/// name to change that menu, and with no items to give its numbers back.
+pub fn native(mut n: Numbers, menu: str, items: Vec<Item>, os: Os) -> Vec<Native> {
+    for c in mut n.given { if c.menu == menu { c.used = false } }
+    let out: Vec<Native> = []
+    add_native(mut n, menu, items, os, 0, "", mut out)
+    n.given.retain { c => c.used }
+    out
+}
+
+/// What a click on the entry `number` means, or none for one that is no longer in its menu.
+pub fn Numbers.command(n: Numbers, number: u32) -> Option<Command> {
+    let i = n.given.find_index { c => c.number == number } ?? n.given.len()
+    if i == n.given.len() { return .None }
+    .Some(n.given[i].clone())
+}
+
+/// What a click on the entry reports: the same as a choice in a drawn menu, with an empty `path`.
+pub fn Numbers.chosen(n: Numbers, number: u32) -> Option<Event> {
+    let .Some(c) = n.command(number) else { return .None }
+    if c.id.is_empty() && c.role is .None { return .None }
+    .Some(.Chosen { id: c.id.clone(), role: c.role, path: [] })
+}
+
+priv fn add_native(mut n: Numbers, menu: str, items: Vec<Item>, os: Os, parent: u32, place: str, mut out: Vec<Native>) {
+    for x in items {
+        // An item with an id is the same one wherever it is. Others are known by where they are.
+        let key = if x.id.is_empty() { "$place/${x.kind}:${key_of(x)}" } else { "#${x.id}" }
+        let number = number_for(mut n, menu, key, x)
+        out.push(Native {
+            number, parent, kind: x.kind, label: x.label.clone(), subtitle: x.subtitle.clone(), role: x.role
+            shortcut: x.keys(os).map { move s => s.resolve(os) }, while_editing: x.fires_while_editing()
+            disabled: x.disabled, destructive: x.destructive, checked: x.checked, radio: x.radio
+            icon: x.icon.clone(), symbol: x.symbol.clone(), spoken: x.spoken.clone(), hint: x.hint.clone()
+        })
+        if x.kind is .Submenu { add_native(mut n, menu, x.items, os, number, key, mut out) }
+    }
+}
+
+/// The number `key` has, or a new one. The second of two items with the same key gets one of its own.
+priv fn number_for(mut n: Numbers, menu: str, key: str, x: Item) -> u32 {
+    let had = n.given.find_index { c => !c.used && c.menu == menu && c.key == key }
+    if had is .Some(i) {
+        n.given[i].used = true
+        n.given[i].role = x.role
+        return n.given[i].number
+    }
+    let number = next_number(mut n)
+    n.given.push(Command { number, menu: menu.clone(), id: x.id.clone(), role: x.role, key: key.clone() })
+    number
+}
+
+/// The next number that nothing has. Numbers are used again as late as possible.
+priv fn next_number(mut n: Numbers) -> u32 {
+    loop {
+        n.last = if n.last >= LAST_NUMBER { 1 } else { n.last + 1 }
+        let next = n.last
+        if !n.given.any({ c => c.number == next }) { return next }
+        continue
+    }
+}
+
+/// The menu of the app's icon in macOS's Dock, which the system adds its own items to. Empty on other
+/// systems, which have none.
+pub fn dock_menu(items: Vec<Item>, os: Os, labels: Labels, app: str) -> Vec<Item> {
+    if !(os is .MacOs) { return [] }
+    shown(items, os, labels, app)
+}
+
+/// The items as JSON for a mobile platform's menu, on which sections stay sections: a list of `id`,
+/// `label` and, where set, `subtitle`, `icon` (the system symbol), `svg` (the image), `checked`,
+/// `disabled`, `destructive` and `items`, with `inline` for a section and `singleSelection` when one
+/// of the items in it is a radio item.
+pub fn menu_json(items: Vec<Item>) -> str {
+    let w = std.json.Writer.new()
+    write_items(mut w, items)
+    w.finish()
+}
+
+priv fn write_items(mut w: std.json.Writer, items: Vec<Item>) {
+    w.begin_array()
+    for x in items {
+        w.begin_object()
+        w.field_str("id", x.id)
+        w.field_str("label", x.label)
+        if !x.subtitle.is_empty() { w.field_str("subtitle", x.subtitle) }
+        if !x.symbol.is_empty() { w.field_str("icon", x.symbol) }
+        if !x.icon.is_empty() { w.field_str("svg", x.icon) }
+        if x.checked is .Some(on) { w.field_bool("checked", on) }
+        if x.disabled { w.field_bool("disabled", true) }
+        if x.destructive { w.field_bool("destructive", true) }
+        if !x.items.is_empty() {
+            w.key("items")
+            write_items(mut w, x.items)
+            if x.kind is .Section { w.field_bool("inline", true) }
+            if x.items.any({ inner => inner.radio }) { w.field_bool("singleSelection", true) }
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+// --- Global shortcuts -------------------------------------------------------------------
+
+/// The shortcuts that work whichever app has the keyboard.
+pub struct Globals {
+    priv entries: Vec<Global> = []
+    priv last: u32 = 0
+}
+
+priv struct Global { number: u32, id: str, shortcut: Shortcut }
+
+/// What the platform has to do.
+@derive(Eq, Show) pub enum GlobalChange {
+    /// Take the shortcut from the system, and tell `Globals.answered` whether it was free.
+    Register { number: u32, shortcut: Shortcut }
+    Unregister(u32)
+}
+
+/// Registers `keys`, written as in `Shortcut.parse`, under `id`. The same shortcut or the same id
+/// registered before is given back first.
+pub fn Globals.register(mut g: Globals, id: str, keys: str, os: Os) -> Vec<GlobalChange> fails { BadShortcut } {
+    let shortcut = Shortcut.parse(keys)?
+    let real = shortcut.resolve(os)
+    let out = remove_globals(mut g, { e => e.id == id || e.shortcut == real })
+    g.last = g.last + 1
+    g.entries.push(Global { number: g.last, id: id.clone(), shortcut: real })
+    out.push(.Register { number: g.last, shortcut: real })
+    out
+}
+
+pub fn Globals.unregister(mut g: Globals, id: str) -> Vec<GlobalChange> { remove_globals(mut g, { e => e.id == id }) }
+pub fn Globals.unregister_all(mut g: Globals) -> Vec<GlobalChange> { remove_globals(mut g, { _ => true }) }
+
+/// The system's answer to `Register`. Returns the id, and forgets it when the shortcut was not free.
+pub fn Globals.answered(mut g: Globals, number: u32, taken: bool) -> Option<str> {
+    let id = g.pressed(number)
+    if !taken { g.entries.retain { e => e.number != number } }
+    id
+}
+
+/// The id of the shortcut that was pressed.
+pub fn Globals.pressed(g: Globals, number: u32) -> Option<str> {
+    for e in g.entries { if e.number == number { return .Some(e.id.clone()) } }
+    .None
+}
+
+priv fn remove_globals(mut g: Globals, gone: |Global| -> bool) -> Vec<GlobalChange> {
+    let out: Vec<GlobalChange> = []
+    for e in g.entries { if gone(e) { out.push(.Unregister(e.number)) } }
+    g.entries.retain { e => !gone(e) }
+    out
+}

@@ -686,6 +686,14 @@ BOOL bn_edit_blink(BnView *v) {
 
 static BOOL composing(const BnEdit *e) { return e->composing || e->ime; }
 
+/* How: written down where it was begun (CPS_COMPLETE), or given up (CPS_CANCEL). */
+static void end_composing(DWORD how) {
+    HIMC c = ImmGetContext(bn_host.window);
+    if (!c) return;
+    ImmNotifyIME(c, NI_COMPOSITIONSTR, how, 0);
+    ImmReleaseContext(bn_host.window, c);
+}
+
 static int characters(const WCHAR *t, int n) {
     int c = 0;
     for (int i = 0; i < n; i++) if ((t[i] & 0xfc00) != 0xdc00) c++;
@@ -845,13 +853,7 @@ void bn_edit_set(BnView *v, BnIn *in) {
         e = NULL;
     }
     if (!e) e = v->edit = make_edit(v, &f);
-    if (composing(e) && (f.read_only || f.purpose == 1)) {
-        HIMC c = ImmGetContext(bn_host.window);
-        if (c) {
-            ImmNotifyIME(c, NI_COMPOSITIONSTR, f.purpose == 1 ? CPS_CANCEL : CPS_COMPLETE, 0);
-            ImmReleaseContext(bn_host.window, c);
-        }
-    }
+    if (composing(e) && (f.read_only || f.purpose == 1)) end_composing(f.purpose == 1 ? CPS_CANCEL : CPS_COMPLETE);
     DWORD bits = (e->bits & ~(DWORD)(BN_TX_PASSWORD | BN_TX_READONLY)) | (f.purpose == 1 ? BN_TX_PASSWORD : 0) | (f.read_only ? BN_TX_READONLY : 0), other = bits ^ e->bits;
     BOOL aligned = f.align == e->field.align;
     e->field = f;
@@ -1013,14 +1015,7 @@ BOOL bn_edit_key(BnView *v, UINT vk, uint32_t mods) {
     BnEdit *e = v->edit;
     BOOL ctrl = (mods & BN_CTRL) != 0, shift = (mods & BN_SHIFT) != 0, many = e->field.multiline != 0;
     if (!e->services || mods & (BN_ALT | BN_SUPER)) return FALSE;
-    if (composing(e) && (vk == VK_RETURN || vk == VK_ESCAPE)) {
-        HIMC c = ImmGetContext(bn_host.window);
-        if (c) {
-            ImmNotifyIME(c, NI_COMPOSITIONSTR, vk == VK_RETURN ? CPS_COMPLETE : CPS_CANCEL, 0);
-            ImmReleaseContext(bn_host.window, c);
-        }
-        return TRUE;
-    }
+    if (composing(e) && (vk == VK_RETURN || vk == VK_ESCAPE)) { end_composing(vk == VK_RETURN ? CPS_COMPLETE : CPS_CANCEL); return TRUE; }
     switch (vk) {
     case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT:
         if (!many) return FALSE;
@@ -1113,6 +1108,7 @@ void bn_edit_mouse(BnView *v, int phase, float x, float y, int clicks) {
     static const UINT messages[] = {WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_LBUTTONUP};
     BnEdit *e = v->edit;
     if (!e->services) return;
+    if (phase == 0 && e->focused && composing(e)) end_composing(CPS_COMPLETE);
     BnBox in = bn_view_inside(v);
     int px = (int)floorf((x - in.left) * bn_host.scale), py = (int)floorf((y - in.top) * bn_host.scale);
     /* A press beside the text means the line next to it. */

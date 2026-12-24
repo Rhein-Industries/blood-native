@@ -33,6 +33,7 @@ A buffer comes from our own core, but treat it as foreign: check every length, a
 | `scripts/check-gnustep.sh` | runs the checks of the AppKit host on Linux, against GNUstep; `--types` checks the parts that only a Mac compiles | see the top of the script |
 | `scripts/first-mac.sh` | everything on a Mac, and a list of what to look at by hand | a Mac |
 | `scripts/win32-check/run.sh` | builds the Win32 host with MinGW-w64 and runs it under Wine | see the top of the script |
+| `web/checks/check.sh` | drives an app in Chromium | Node with Playwright |
 | `mobile/checks/run.sh` | drives an app from C the way a phone does | Clang |
 | `checks/access.py` | uses the task list as a screen reader does, through AT-SPI, then with real keys | D-Bus, AT-SPI, xdotool |
 

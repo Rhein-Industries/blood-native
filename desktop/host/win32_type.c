@@ -60,16 +60,18 @@ void bn_type_at(BnView *v, BnRect at) {
 
 /* ---- the focus ---- */
 
+void bn_type_end(void) {
+    HIMC c = typing && shown ? ImmGetContext(bn_host.window) : NULL;
+    if (!c) return;
+    ImmNotifyIME(c, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+    ImmReleaseContext(bn_host.window, c);
+}
+
 void bn_type_into(BnView *v) {
     if (v && (v->edit || v->control || !(v->wants & BN_WANTS_TEXT))) v = NULL;
     if (v == typing) return;
     if (typing) {
-        HIMC c = ImmGetContext(bn_host.window);
-        if (c) {
-            /* Written down where it was begun, as in every field of Windows. */
-            if (shown) ImmNotifyIME(c, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
-            ImmReleaseContext(bn_host.window, c);
-        }
+        bn_type_end();
         compose(L"", 0, 0, 0);
     }
     typing = v;

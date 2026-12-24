@@ -52,6 +52,7 @@ The library draws again and changes only the native views that differ.
 
 Then:
 
+- [The components of `base`](elements/README.md): one page for each, with a sample, options, messages and keys
 - [Architecture](architecture.md): how an update travels from your state to the screen
 - [What works where](../README.md#what-works-where): the state of each platform
 - `examples/`: a counter, a task list, an app that works in the background, and a gallery of all components

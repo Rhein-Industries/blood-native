@@ -2,6 +2,8 @@
 
 A panel beside the button that opens and closes it: details, a small form, a choice of color.
 
+See also [hover card](hover-card.md) and [tooltip](tooltip.md).
+
 ```blood
 pub struct State {
     pub pressed: u64 = 0
@@ -86,15 +88,11 @@ closes it, and the focus does not move into the popover.
 
 The panel is a dialog named by `label`. The button says whether it is expanded and what it controls.
 
-## Compared with nsh
+## Differences from nsh
 
 nsh gives the popover its trigger as an argument and leaves the look to the app. Here it is attached to the node before
 it by key, and it has a look.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers.
-See [what works where](../../README.md#what-works-where).
-
-See also [hover card](hover-card.md) and [tooltip](tooltip.md). The gallery's code is in `examples/gallery/popover.blood`.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

@@ -5,6 +5,8 @@ docks stand along the left, right and bottom.
 
 The app keeps the layout in its state as a `docks.Area`. Panels are named by keys.
 
+For fixed panels, use [resizable](resizable.md) or [tabs](tabs.md).
+
 ```blood
 pub struct State { pub area: docks.Area }
 pub enum Msg { Work(docks.Edit) }
@@ -113,15 +115,10 @@ A middle click closes a tab where the platform reports that button. GTK does not
 Bars are tab lists, tabs say whether they are selected and which panel they control, and handles are separators with a
 value.
 
-## Compared with nsh
+## Differences from nsh
 
 nsh can tear a tab off into a new window, which there is not here. The app holds the layout and applies each edit.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers.
-See [what works where](../../README.md#what-works-where).
-
-The gallery's code is in `examples/gallery/dock.blood`. For fixed panels, use [resizable](resizable.md) or
-[tabs](tabs.md).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

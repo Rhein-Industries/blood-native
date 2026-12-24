@@ -42,7 +42,7 @@ A long text is cut off with an ellipsis. The button does not shrink in a row.
 
 For a button that opens a menu, use [`base.menu_button`](menu.md).
 
-## Message
+## Messages
 
 One: the value you pass, once for each press.
 
@@ -62,5 +62,4 @@ The options choose a finished look. A busy button takes no presses. There is no 
 
 ## Platforms
 
-`base` draws it, so it looks the same everywhere. Only Linux with GTK has been run with real widgets and input: see
-[What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

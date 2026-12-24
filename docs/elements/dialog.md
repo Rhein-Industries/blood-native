@@ -3,6 +3,8 @@
 A dialog is a box over the page that has to be dealt with first. The page behind it is dimmed and takes no input.
 `base.dialog` draws it inside the window; it is not a second window.
 
+For a short question, use [alert dialog](alert-dialog.md).
+
 ```blood
 pub struct State {
     pub asking: bool = false
@@ -92,16 +94,11 @@ When the dialog closes, the focus goes back to where it was.
 It is a dialog with the name from `label` or `title` and the description from `text`. With `alert: true` or
 `dismissable: false` it is an alert dialog. The cross is a button named by `close_label`.
 
-## Compared with nsh
+## Differences from nsh
 
 nsh can show a dialog in a window layer of the system, such as a sheet on iOS. Here it is drawn inside your window on
 every platform. It also comes with a look, where nsh's leaves the look to the app.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers.
-See [what works where](../../README.md#what-works-where).
-
-`blood run gallery.main` shows it; the code is in `examples/gallery/dialog.blood`. For a short question, use
-[alert dialog](alert-dialog.md).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

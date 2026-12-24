@@ -41,14 +41,17 @@ The box fills its parent unless `style` says otherwise.
 `base.safe_insets(env, rect)` says how much of a rectangle is covered. `base.title_bar`, `base.status_line`,
 `base.bottom_bar`, sheets and the other components that reach an edge keep clear by themselves.
 
-## Compared with nsh
+## Screen readers
+
+The box has no role and no name. They meet what is in it.
+
+## Differences from nsh
 
 nsh has CSS-like `env(safe-area-inset-*)` values in styles. Here there is a component, and `env.insets` for your own
 sums.
 
 ## Platforms
 
-A desktop window has no insets, so there the box adds only `least`. The hosts for iOS and Android were never run on a
-device, so none of this has been seen with real insets. See [what works where](../../README.md#what-works-where).
-
-The gallery's code is in `examples/gallery/safe_area.blood`; it pretends to be a phone.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms). A
+desktop window has no insets, so there the box adds only `least`. The hosts for iOS and Android were never run on a
+device, so none of this has been seen with real insets.

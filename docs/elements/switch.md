@@ -40,7 +40,7 @@ The switch shows what you pass. If `on` does not store the new value, it stays a
 For words of your own beside the track, `base.open_switch` opens the row: declare the content and call `v.close()`. It
 returns the value that a press asks for.
 
-## Message
+## Messages
 
 The opposite of the value you passed, once for each press.
 
@@ -58,5 +58,5 @@ A switch with its name, its hint and whether it is on.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
 In a terminal it looks like a checkbox.

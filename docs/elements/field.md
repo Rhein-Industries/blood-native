@@ -71,4 +71,4 @@ built in, and you cannot put it around a control of your own.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

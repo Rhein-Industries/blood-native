@@ -2,6 +2,8 @@
 
 Panels side by side, or stacked, with a handle between each two that the user drags to share the room.
 
+For an app's sidebar, use a [split view](split-view.md).
+
 ```blood
 pub struct State { pub sizes: Vec<f64> = [] }
 pub enum Msg { Sizes(Vec<f64>) }
@@ -85,15 +87,11 @@ A panel closed at the edge of the group leaves its handle there. A press or a dr
 
 Each handle is a separator with the size of a panel as its value: the one before it, or in a stack the one below.
 
-## Compared with nsh
+## Differences from nsh
 
 In nsh each panel is a child with its own callback. Here you give a list of panels and one block that fills them.
 Collapsible panels are an addition.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers.
-See [what works where](../../README.md#what-works-where).
-
-The gallery's code is in `examples/gallery/resizable.blood`. For an app's sidebar, use a [split view](split-view.md).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

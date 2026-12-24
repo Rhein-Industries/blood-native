@@ -55,18 +55,19 @@ With several bars side by side, only the one at the window's corner gets the but
 
 `on_close` covers the button that `base` draws, not the close button of the system's title bar.
 
-## Keys and screen readers
+## Keys
 
-Tab passes over the window buttons, as it passes over the system's. Screen readers read each as a button, with the
-words above.
+Tab passes over the window buttons, as it passes over the system's.
 
-## Compared with nsh
+## Screen readers
+
+Each window button is read as a button, with the words above.
+
+## Differences from nsh
 
 nsh's title bar is a row for your content. This one can also draw window buttons in the look of three platforms.
 
 ## Platforms
 
-Only the Linux (GTK) host was used on its own system. The macOS and Windows hosts were never run there, so the room
-left for their buttons has not been seen on those systems. See [what works where](../../README.md#what-works-where).
-
-The gallery's code is in `examples/gallery/title_bar.blood`.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
+The macOS and Windows hosts were never run there, so the room left for their buttons has not been seen on those systems.

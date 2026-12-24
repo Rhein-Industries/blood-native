@@ -56,7 +56,7 @@ A `choices.Item` has these fields. `choices.Item.new(value, title)` sets the fir
 The popup is at least as wide as the select and at most 320 points high. It opens on the other side when there is more
 room there. A long list draws only the rows in view.
 
-## Message
+## Messages
 
 `Option<str>`: the chosen value, or `.None` when it was cleared. Choosing the value that is already chosen sends nothing.
 
@@ -85,5 +85,5 @@ header. For rows of your own use a [combobox](combobox.md).
 
 ## Platforms
 
-`base` draws the list; it is not the system's menu. Only Linux with GTK has been run with real widgets and input: see
-[What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
+`base` draws the list; it is not the system's menu.

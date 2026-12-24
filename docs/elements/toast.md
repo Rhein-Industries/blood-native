@@ -100,15 +100,11 @@ keeps its own keys. When a toast with the focus goes, the focus returns to where
 The stack is a group named "Notifications". This name cannot be changed yet. An urgent toast is an alert, another one
 a status. It is read as its title and text.
 
-## Compared with nsh
+## Differences from nsh
 
 nsh gives unstyled parts, and each app builds its own `toast` function on them. Here `base.Toasts` and `base.toaster`
 are ready to use.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers.
-See [what works where](../../README.md#what-works-where).
-
-The gallery's code is in `examples/gallery/toast.blood`.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

@@ -42,7 +42,7 @@ A [text view](text-view.md) inside is part of the selection. An area inside anot
 `base.TextSelection` has `text`, `copy` (what a copy gives), `bounds` (where it is in the window, for a floating bar),
 `dragging`, and `chosen`, the id of the row of `menu_rows` that the user just chose.
 
-## Pointer and keys
+## Keys and pointer
 
 | Input | Does |
 |---|---|
@@ -71,5 +71,5 @@ style.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
 How a finger selects has not been tried on a phone.

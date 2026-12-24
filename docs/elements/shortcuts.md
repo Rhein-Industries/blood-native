@@ -119,5 +119,5 @@ nsh has the table of shortcuts, but `nsh/base` has no list, sheet, settings page
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
 `mod` and the way keys are written follow the user's keyboard. The system decides which keys reach the app.

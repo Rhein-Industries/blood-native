@@ -52,7 +52,7 @@ A `base.AccordionSection` has an `id`, which stays the same while the title chan
 A closed section is not declared, so its fields and scroll positions are lost. With `unfold: base.Unfold { keep: true }`
 it stays there unseen. Where the user asks for less motion, sections open and close at once.
 
-## Message
+## Messages
 
 The ids of the open sections, as the user wants them, in the order they were opened. You keep them.
 
@@ -71,4 +71,4 @@ The open sections are yours. There is no accordion that keeps them.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

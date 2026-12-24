@@ -107,5 +107,5 @@ text: files and pictures that are pasted or dropped are not taken.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
 Input methods are those of the platform. Those of other systems and the keyboards of phones have not been tried.

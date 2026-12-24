@@ -5,6 +5,8 @@ pages change at once unless you ask for motion.
 
 The app keeps the stack in its state, as a `structure.NavStack` of routes. A route is a value of your own.
 
+See also [bottom bar](bottom-bar.md).
+
 ```blood
 @derive(Copy, Eq) pub enum Screen { Inbox, Letter(u64) }
 
@@ -101,16 +103,12 @@ A page that shows again gets back its scroll position and the focus.
 The stack is a region named by `label`. The page title is a heading, and the way back is a button named by
 `back_label`. Covered pages are hidden.
 
-## Compared with nsh
+## Differences from nsh
 
 On iOS and Android nsh uses the system's navigation controller and header. Here the pages and the header are drawn by
 `base` on every platform. The routes live in a `structure.NavStack`, and `go_forward` is new.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
 So the edge swipe and the system back gestures of phones were never tried on a device.
-See [what works where](../../README.md#what-works-where).
-
-The gallery's code is in `examples/gallery/nav_stack.blood`. See also [bottom bar](bottom-bar.md).

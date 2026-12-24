@@ -97,7 +97,7 @@ them.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
 The field is the platform's, so input methods, the context menu and selection differ with the system.
 
 ## A number, a code, a password

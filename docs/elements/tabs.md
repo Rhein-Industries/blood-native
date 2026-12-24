@@ -3,6 +3,8 @@
 A row or a column of tabs, one of which is selected. `base.tabs` draws the tabs, `base.tab_panels` the content that
 goes with them, and `base.document_tabs` draws tabs that the user closes, moves and adds.
 
+For panels that the user arranges, use a [dock](dock.md).
+
 ```blood
 pub struct State {
     pub section: str = "overview"
@@ -103,15 +105,11 @@ A row that does not fit scrolls. With a mouse it also gets buttons to step along
 The row is a tab list named by `label`, and says which way it runs. Each tab says its name and badge and whether it is
 selected. A panel is a tab panel named after its tab.
 
-## Compared with nsh
+## Differences from nsh
 
 In nsh the app builds each tab from its own elements. Here you give a list of `base.Tab` values and the component draws
 them.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers.
-See [what works where](../../README.md#what-works-where).
-
-The gallery's code is in `examples/gallery/tabs.blood`. For panels that the user arranges, use a [dock](dock.md).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

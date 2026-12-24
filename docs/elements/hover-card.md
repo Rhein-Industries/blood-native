@@ -61,14 +61,10 @@ In a terminal the focus opens the card.
 
 The card is a group named by `label`. On a touch screen the node says whether it is expanded.
 
-## Compared with nsh
+## Differences from nsh
 
 nsh leaves the look to the app. Its hover card follows the pointer only; here the focus also opens it in a terminal.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers.
-See [what works where](../../README.md#what-works-where).
-
-The gallery's code is in `examples/gallery/hover_card.blood`.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

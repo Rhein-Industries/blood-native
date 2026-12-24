@@ -63,5 +63,5 @@ with `max_strokes`. The app always owns the value.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
 The system decides which keys reach the app.

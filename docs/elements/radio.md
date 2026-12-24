@@ -48,7 +48,7 @@ icon.
 For a layout of your own, `base.open_radios` returns a `base.Radios`. Call `open_item` and `v.close()` for each item,
 then `base.Radios.close`, which returns the value that was asked for.
 
-## Message
+## Messages
 
 The group sends the value that a press or an arrow key asks for. A press on the checked radio sends nothing.
 
@@ -68,4 +68,4 @@ The group is a radio group with its `label`. Each radio has its name, its hint a
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

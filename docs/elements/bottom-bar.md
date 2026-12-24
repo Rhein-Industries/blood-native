@@ -55,14 +55,11 @@ focus only; Enter or Space presses.
 
 The bar is a tab list. Each place is a tab that says its title, its badge and whether it is selected.
 
-## Compared with nsh
+## Differences from nsh
 
 nsh uses the system's tab bar on iOS and Android. `base.bottom_bar` is drawn by `base` everywhere.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers. So the bar was never tried on a phone.
-See [what works where](../../README.md#what-works-where).
-
-The gallery's code is in `examples/gallery/bottom_bar.blood`.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
+So the bar was never tried on a phone.

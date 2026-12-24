@@ -109,16 +109,13 @@ With several heights, Tab also reaches the handle:
 A sheet and a drawer are dialogs, named by `label` or `title` and described by `text`. With several heights the handle
 is a slider named by `grabber_label`, with a value such as "1 / 3". Otherwise it is hidden from them.
 
-## Compared with nsh
+## Differences from nsh
 
 nsh's sheet draws nothing of its own, and one component covers both uses. Here the panels come with a look, and the
 draggable one is `drawer`. Both are drawn inside your window.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers. So dragging with a finger was never tried on a device.
-The panels keep clear of the insets that the platform reports ([safe area](safe-area.md)).
-See [what works where](../../README.md#what-works-where).
-
-The gallery's code is in `examples/gallery/sheet.blood`.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
+So dragging with a finger was never tried on a device. The panels keep clear of the insets that the platform reports
+([safe area](safe-area.md)).

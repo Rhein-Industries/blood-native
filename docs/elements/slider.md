@@ -85,5 +85,5 @@ content of your own in a thumb.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
-A terminal does not report that a key came up, so there each key press ends a change.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms). A
+terminal does not report that a key came up, so there each key press ends a change.

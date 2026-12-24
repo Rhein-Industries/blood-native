@@ -62,4 +62,4 @@ The menu is drawn by `base`. There are no native menus of iOS or Android and no 
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

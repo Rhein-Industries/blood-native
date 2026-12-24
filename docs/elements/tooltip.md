@@ -2,6 +2,8 @@
 
 A short hint beside the node that it explains. It takes no presses and no keys.
 
+For content that the user can reach, use a [hover card](hover-card.md) or a [popover](popover.md).
+
 ```blood
 pub struct State { pub saved: u64 = 0 }
 pub enum Msg { Save }
@@ -62,16 +64,11 @@ touch screen the pointer shows none. In a terminal it shows without a delay.
 The hint is added to the node: `label` becomes its description, if it has none yet and is not named the same. It is
 there whether or not the tooltip shows.
 
-## Compared with nsh
+## Differences from nsh
 
 In nsh a tooltip is a property of an element. Here it is a call after the node. The rules for delay, grace and focus
 are those of nsh.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers.
-See [what works where](../../README.md#what-works-where).
-
-For content that the user can reach, use a [hover card](hover-card.md) or a [popover](popover.md). The gallery's code
-is in `examples/gallery/tooltip.blood`.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

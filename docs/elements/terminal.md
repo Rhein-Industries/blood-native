@@ -107,5 +107,5 @@ be swapped for another one. Search, the paste guard and `own_links` are not amon
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
 The package `shell` runs programs on Linux and macOS. It has not been run on a Mac.

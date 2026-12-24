@@ -75,7 +75,7 @@ without data is written as `en-US`.
 `base.calendar_with` takes one more closure, which draws something under each day, such as a price. It comes after
 `today`, and gets the `dates.DayCell`.
 
-## Message
+## Messages
 
 `dates.Selection`, once for each complete pick: a range is sent with both ends unless `sends_start` is set. If you keep
 the old value, the pick is turned down.
@@ -105,4 +105,4 @@ in. There is no calendar that keeps its own value, and you cannot draw a day you
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

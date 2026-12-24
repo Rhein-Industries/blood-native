@@ -87,14 +87,10 @@ In a right-to-left language Left and Right change places.
 The whole is a navigation area named by `label`, and the lines are a tree. Each item says its title and badge, its
 level, whether it is selected and the current page, and whether it is expanded.
 
-## Compared with nsh
+## Differences from nsh
 
 nsh has no sidebar component. Its apps build one in a split view. The look here follows shadcn/ui.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers.
-See [what works where](../../README.md#what-works-where).
-
-The gallery's code is in `examples/gallery/sidebar.blood`.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

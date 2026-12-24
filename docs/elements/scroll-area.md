@@ -72,5 +72,5 @@ It is a function on the view. To know where it is, take what it returns.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
 Where text runs from right to left, one that scrolls sideways starts at its right end.

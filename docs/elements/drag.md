@@ -73,7 +73,7 @@ It has to be declared as long as it is dragged. A list that only draws the rows 
 The closure gets a `base.DropState`: `wanted`, `over`, `refused`, and `at` and `size` for a line where the thing would
 go. Of two targets inside each other, the inner one gets the thing, if it takes it.
 
-## Message
+## Messages
 
 A `base.DropEvent` has `phase`, `what`, `at` and `size`. `what` is one of `.Item(dnd.Item)`, `.Files(paths)`, `.Text(t)` or
 `.Unknown`, for something from another program that was not let go yet.
@@ -93,5 +93,5 @@ A drag carries two texts, `kind` and `value`, not a value of any type.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
 The hosts differ in what they take from other programs.

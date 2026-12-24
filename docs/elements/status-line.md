@@ -52,21 +52,20 @@ The block declares the facts at the end of the line. `base.status_item` is one t
 The line is 26 points high, taller on touch screens, and grows by the bottom inset. A long message is cut off with
 dots. What does not fit at the end is cut off; there is no menu for it.
 
-## Keys and screen readers
+## Keys
 
 Tab reaches each item that can be pressed, and Enter or Space presses it.
+
+## Screen readers
 
 The line is a region named by `label`. The message is a status, so screen readers read changes to it. An item is a
 button.
 
-## Compared with nsh
+## Differences from nsh
 
-The options and the rule for messages are ported from nsh.
+The options and the rule for messages are the same.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers. The terminal host was run on Linux only. See
-[what works where](../../README.md#what-works-where).
-
-The gallery's code is in `examples/gallery/status_line.blood`.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
+The terminal host was run on Linux only.

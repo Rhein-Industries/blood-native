@@ -53,14 +53,17 @@ screen readers hear it.
 
 Without `keep` the closed content is not declared.
 
-## Message
+## Messages
 
 `collapsible` sends whether it is to be open from now on. You keep it.
 
-## Keys and screen readers
+## Keys
 
-The header is a stop of Tab. Enter and Space press it. Screen readers hear a button that says whether it is open, and
-the content is a region with the header's name.
+The header is a stop of Tab. Enter and Space press it.
+
+## Screen readers
+
+They hear a button that says whether it is open, and the content is a region with the header's name.
 
 ## Differences from nsh
 
@@ -68,4 +71,4 @@ The open state is yours.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

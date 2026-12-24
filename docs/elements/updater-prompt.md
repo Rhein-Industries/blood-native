@@ -54,10 +54,13 @@ as such, and other marks show as they are.
 
 `base.UpdateAction`: `Skip`, `Later`, `Install`, `Cancel`, `Automatic(bool)`, `InstallOnQuit`, `Relaunch`, `Close`.
 
-## Keys and screen readers
+## Keys
 
-The buttons are reached with Tab and pressed with Enter or Space. It is a region called "Software Update", and a failure
-is an alert.
+The buttons are reached with Tab and pressed with Enter or Space.
+
+## Screen readers
+
+It is a region called "Software Update", and a failure is an alert.
 
 ## Limits
 
@@ -70,5 +73,5 @@ check, download and install: it is not wired to the prompt.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
 The prompt has not been tried with a real update.

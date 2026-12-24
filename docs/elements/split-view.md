@@ -3,6 +3,8 @@
 A sidebar, an optional content column and the detail, side by side. In a narrow window the sidebar becomes a drawer
 over the rest, or the columns show one at a time.
 
+See also [sidebar](sidebar.md) and [resizable](resizable.md).
+
 ```blood
 pub struct State {
     pub columns: panes.ColumnVisibility = .Automatic
@@ -81,15 +83,11 @@ go as far as it can. Enter hides the sidebar, or gives the content column its wi
 
 Each handle is a separator with the width as its value. The drawer is a dialog named by `sidebar_label`.
 
-## Compared with nsh
+## Differences from nsh
 
 nsh gives each column a navigation stack, and uses the system's split view on iOS. Here a column holds whatever you
 declare, and `base` draws it on every platform. `narrow: .Drawer` and the strip of icons are additions.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers.
-See [what works where](../../README.md#what-works-where).
-
-See also [sidebar](sidebar.md) and [resizable](resizable.md). The gallery's code is in `examples/gallery/split_view.blood`.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

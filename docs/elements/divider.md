@@ -31,10 +31,15 @@ Turn `decorative` off where the line says that something else begins. Screen rea
 
 The handle that you drag between two panes is part of [resizable](resizable.md), not this.
 
+## Screen readers
+
+They pass over a line with `decorative` and read its words. A line without it is a separator named by `label`, or else
+by its words.
+
 ## Differences from nsh
 
 nsh has no separator component. The look follows shadcn/ui.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

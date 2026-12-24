@@ -43,7 +43,7 @@ program() { [ -x "$out/$1" ] || blood build "$1.main" -o "$out/$1" >&2 || return
 # A Python that can speak to screen readers and to a desktop.
 python() { local p; for p in python3 /usr/bin/python3 python3.12; do "$p" -c "import gi; gi.require_version('Atspi', '2.0')" 2>/dev/null && { echo "$p"; return; }; done; return 1; }
 
-docs() { scripts/docs.py --check && scripts/gallery.py --check; }
+docs() { python3 -B scripts/docs_test.py && scripts/docs.py --check && scripts/gallery.py --check; }
 types() { blood check; }
 # Named one by one, as it would find fault with the packages that are fetched, too.
 lint() {

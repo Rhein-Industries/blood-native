@@ -48,7 +48,7 @@ Up to 24 slides are declared all the time. Of more, only those near the view.
 Autoplay waits while the pointer is over the carousel, while the keyboard is in it, and for users who ask for less
 motion.
 
-## Message
+## Messages
 
 The index of the slide that the user went to. With several in view it is the first. If you do not store it, the view
 goes back.
@@ -74,5 +74,5 @@ The index is yours. There is no handle to send the carousel somewhere: change th
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
-A drag with the mouse moves the slides where there is no touch screen; on touch screens the system scrolls them.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms). A
+drag with the mouse moves the slides where there is no touch screen; on touch screens the system scrolls them.

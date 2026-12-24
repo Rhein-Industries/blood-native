@@ -77,12 +77,14 @@ text is read. `base.text_of_source` gives the text that the positions count in.
 table, the caret, or the nodes of your extensions. `base.document_view` shows a `markup.Document` that the app built.
 `examples/gallery/text_view.blood` shows these.
 
-## Keys and screen readers
+## Keys
 
 The keys for selecting are those of [selectable text](selectable-text.md). Tab goes from link to link.
 
-A screen reader meets a document with headings and their levels, lists, tables, code blocks, links, checkboxes for tasks and
-buttons for details. A formula is read as text.
+## Screen readers
+
+A screen reader meets a document with headings and their levels, lists, tables, code blocks, links, checkboxes for tasks
+and buttons for details. A formula is read as text.
 
 ## Differences from nsh
 
@@ -92,4 +94,4 @@ with render functions is done with `base.text_view_with`. Pictures are not loade
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

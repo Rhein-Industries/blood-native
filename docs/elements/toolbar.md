@@ -89,14 +89,10 @@ arrows itself and stays a Tab stop of its own.
 The bar is a toolbar named by `label` and says which way it runs. A group is a group named by its title or `label`. A
 toggle says whether it is pressed. Separators are hidden.
 
-## Compared with nsh
+## Differences from nsh
 
 The keys follow nsh. `base.tools`, which makes a bar from a list with a menu for what does not fit, is an addition.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers.
-See [what works where](../../README.md#what-works-where).
-
-The gallery's code is in `examples/gallery/toolbar.blood`.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

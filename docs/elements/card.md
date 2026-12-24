@@ -47,10 +47,14 @@ Put nothing else to press into a pressable card.
 `base.aspect_ratio(mut v, key, 16.0 / 9.0) { mut v => … }` is a box that keeps its proportions, for a picture in a card
 or anywhere else. What does not fit is cut off.
 
-## Keys and screen readers
+## Keys
 
-A card with a title or a label is a group. A pressable card is a button that Tab reaches and Enter and Space press. It
-reads out what is in it, unless it has a `label`.
+Tab reaches a pressable card. Enter and Space press it.
+
+## Screen readers
+
+A card with a title or a label is a group. A pressable card is a button. It reads out what is in it, unless it has a
+`label`.
 
 ## Differences from nsh
 
@@ -58,4 +62,4 @@ nsh has no card component.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

@@ -75,5 +75,5 @@ The pages are yours, and there is no pagination that keeps its own. The pager an
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
 Where text runs from right to left the arrows are mirrored.

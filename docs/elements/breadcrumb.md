@@ -38,7 +38,7 @@ reader says instead of the text. A crumb with an icon alone needs a `label`.
 
 A long way goes on in a second line.
 
-## Message
+## Messages
 
 The index of the crumb that was pressed. The last one cannot be pressed.
 
@@ -57,5 +57,5 @@ nsh has no breadcrumb component.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).
 Where text runs from right to left the chevrons are mirrored.

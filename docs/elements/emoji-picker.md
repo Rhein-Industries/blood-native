@@ -28,7 +28,7 @@ The picker keeps neither the recent emoji nor the skin tone. The app does, as ab
 The emoji and their English names are from Emojibase. An app that ships the picker ships
 `packages/pickers/data/emoji.LICENSE.txt` with it.
 
-## Message
+## Messages
 
 A `base.EmojiPick`: `emoji` with the skin tone, `base` without it, `name` and `skin_tone`.
 
@@ -81,4 +81,4 @@ names. The skin tone choices are radios.
 
 ## Platforms
 
-Only Linux with GTK has been run with real widgets and input: see [What works where](../../README.md#what-works-where).
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

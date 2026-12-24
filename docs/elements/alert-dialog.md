@@ -3,6 +3,8 @@
 A question with its answers, and at most one text field. Use `base.alert_dialog` to ask before something is deleted,
 to name something, or to offer a few actions from the bottom of the window.
 
+For your own content, use [dialog](dialog.md).
+
 ```blood
 pub struct State {
     pub asking: bool = false
@@ -99,15 +101,11 @@ A press beside an alert does nothing by default. A press beside an action sheet 
 
 It is an alert dialog, named by `label` or the title, and described by the text.
 
-## Compared with nsh
+## Differences from nsh
 
 nsh shows the platform's own alert or action sheet. `base.alert_dialog` draws its own, the same on every platform.
 The answer comes as a message and not as a future.
 
 ## Platforms
 
-Of the native hosts, only the one for Linux with GTK was used on its own system. The macOS, Windows, iOS and Android
-hosts were not, and the web build was only checked in test browsers.
-See [what works where](../../README.md#what-works-where).
-
-For your own content, use [dialog](dialog.md). The gallery's code is in `examples/gallery/alert_dialog.blood`.
+Of the native hosts, only the one for Linux with GTK was used on its own system: see [platforms](README.md#platforms).

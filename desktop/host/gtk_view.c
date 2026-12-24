@@ -4,7 +4,7 @@
 #include <math.h>
 
 static void speaks_init(GtkAccessibleInterface *a);
-G_DEFINE_FINAL_TYPE_WITH_CODE(BnView, bn_view, GTK_TYPE_WIDGET, G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE, speaks_init))
+G_DEFINE_TYPE_WITH_CODE(BnView, bn_view, GTK_TYPE_WIDGET, G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE, speaks_init))
 
 /* Larger views are drawn up to here only, and one that lies farther away than BN_FAR from the window is not
  * drawn. */
@@ -790,6 +790,10 @@ static void finalize(GObject *o) {
     g_free(v->label);
     g_free(v->help);
     g_free(v->value);
+    g_free(v->more);
+    if (v->acts) g_array_unref(v->acts);
+    g_free(v->told);
+    if (v->told_lines) g_array_unref(v->told_lines);
     G_OBJECT_CLASS(bn_view_parent_class)->finalize(o);
 }
 
@@ -818,13 +822,21 @@ static GtkAccessible *first_told(GtkWidget *w) {
 #define MANY_CHANGES 200
 
 static GtkAccessible *first_child_told(GtkAccessible *a) {
-    if (bn_applying && bn_changes > MANY_CHANGES) return NULL;
+    if ((bn_applying && bn_changes > MANY_CHANGES) || BN_VIEW(a)->said.one) return NULL;
     return first_told(gtk_widget_get_first_child(GTK_WIDGET(a)));
 }
 
 static GtkAccessible *next_told(GtkAccessible *a) { return first_told(gtk_widget_get_next_sibling(GTK_WIDGET(a))); }
 
+static GtkAccessibleInterface *plain_speech; /* GTK's for any widget */
+
+static gboolean platform_state(GtkAccessible *a, GtkAccessiblePlatformState state) {
+    return bn_is_read(BN_VIEW(a), state) || plain_speech->get_platform_state(a, state);
+}
+
 static void speaks_init(GtkAccessibleInterface *a) {
+    plain_speech = g_type_interface_peek_parent(a);
+    a->get_platform_state = platform_state;
     a->get_first_accessible_child = first_child_told;
     a->get_next_accessible_sibling = next_told;
 }
@@ -835,7 +847,7 @@ static void bn_view_init(BnView *v) {
 }
 
 BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role) {
-    BnView *v = g_object_new(BN_TYPE_VIEW, "accessible-role", bn_role_of(role, kind), NULL);
+    BnView *v = g_object_new(bn_type_for(role, kind), "accessible-role", bn_role_of(role, kind), NULL);
     v->id = id;
     v->kind = kind;
     v->role = role;

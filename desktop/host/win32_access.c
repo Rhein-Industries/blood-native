@@ -664,6 +664,17 @@ static VARIANT property(BnView *v, PROPERTYID id) {
     }
 }
 
+/* The link that has the keys. In a text that takes the focus itself the core knows which one it is, which the
+ * host can only tell if there is no other. */
+static BnView *focused_link(int *n) {
+    BnView *v = bn_link_focus(n);
+    if (v) return v;
+    v = bn_host.focus;
+    if (!v || !v->para || links_of(v) != 1) return NULL;
+    *n = 1;
+    return v;
+}
+
 static VARIANT link_property(BnView *v, int n, PROPERTYID id) {
     WCHAR text[40];
     switch (id) {
@@ -672,7 +683,7 @@ static VARIANT link_property(BnView *v, int n, PROPERTYID id) {
     case IS_ID: _ui64tow(v->id, text, 10); wcscat(text, L"."); _itow(n, text + wcslen(text), 10); return words(text);
     case IS_ENABLED: return truth(enabled(v));
     case IS_FOCUSABLE: return truth(enabled(v));
-    case IS_FOCUSED: { int at; return truth(bn_host.has_keys && bn_link_focus(&at) == v && at == n); }
+    case IS_FOCUSED: { int at; return truth(bn_host.has_keys && focused_link(&at) == v && at == n); }
     case IS_OFFSCREEN: return truth(bn_empty(showing(v, n)));
     case IS_CONTROL: case IS_CONTENT: return truth(TRUE);
     case IS_FRAMEWORK: return words(L"BloodNative");
@@ -818,7 +829,7 @@ static HRESULT STDMETHODCALLTYPE get_focus(IRawElementProviderFragmentRoot *i, I
     *out = NULL;
     if (gone(SELF(root, i))) return BN_E_NOT_AVAILABLE;
     int n;
-    BnView *v = bn_link_focus(&n);
+    BnView *v = focused_link(&n);
     if (v && element_of(v) == v && n <= links_of(v)) return give(link_of(v, n), out);
     v = focused_element();
     return v ? give(provider_of(v), out) : S_OK;
@@ -1077,7 +1088,7 @@ static int link_focus;
 
 static void tell_focus(void) {
     int n = 0;
-    BnView *v = bn_host.has_keys ? bn_link_focus(&n) : NULL;
+    BnView *v = bn_host.has_keys ? focused_link(&n) : NULL;
     if (!v || element_of(v) != v || n > links_of(v)) { n = 0; v = bn_host.has_keys ? focused_element() : NULL; }
     if ((v ? v->born : 0) == in_focus && n == link_focus) return;
     in_focus = v ? v->born : 0;

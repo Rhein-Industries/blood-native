@@ -127,10 +127,17 @@ static void leave_link(void) {
     bn_access_focus();
 }
 
+static BOOL is_stop(const BnView *v);
+
 static BOOL is_link(const BnView *v, int n) { return v->para && n > 0 && n <= bn_para_links(v->para, -1, NULL, NULL) && bn_enabled(v) && visible(v) && bn_is_reached(v); }
 
 BOOL bn_focus_link(BnView *v, int n) {
     if (!is_link(v, n)) return FALSE;
+    if (is_stop(v) && bn_para_links(v->para, -1, NULL, NULL) == 1) { /* it is the one that the core goes to */
+        bn_reveal(v);
+        bn_focus(v, BN_BY_KEY);
+        return TRUE;
+    }
     bn_focus(NULL, BN_BY_KEY);
     at_link.v = v;
     at_link.n = n;
@@ -231,13 +238,15 @@ static Stop next_stop(Stop from, BOOL back) {
     BnView *root = bn_modal();
     if (!root) root = bn_host.stage;
     for (BnView *v = root; v; v = bn_next_in_tree(v, root)) {
-        int links = is_link(v, 1) ? bn_para_links(v->para, -1, NULL, NULL) : 0;
+        /* A text that takes the focus itself has its links from the core, except the one a screen reader went to. */
+        BOOL here = v == from.v && from.link;
+        int links = is_link(v, 1) && (here || !is_stop(v)) ? bn_para_links(v->para, -1, NULL, NULL) : 0;
         if (n + links + 1 > room) {
             room = 2 * room + links + 64;
             all = realloc(all, (size_t)room * sizeof *all);
             if (!all) abort();
         }
-        if (is_stop(v) || (v == from.v && !from.link)) { Stop s = {v, 0}; all[n++] = s; }
+        if ((is_stop(v) && !here) || (v == from.v && !from.link)) { Stop s = {v, 0}; all[n++] = s; }
         for (int i = 1; i <= links; i++) { Stop s = {v, i}; all[n++] = s; }
     }
     for (int i = 0; i < n; i++) if (all[i].v == from.v && all[i].link == from.link) at = i;

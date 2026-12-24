@@ -52,6 +52,18 @@ the `native.Outside` that you provide around `mobile.step_in`, which takes the p
 in the example. Blood code on another thread sends a message with `mobile.tell`. There is no `run_working`
 yet as on the desktop: long work has to run in threads of your own, or in short steps.
 
+An exported function can ask for no service of Blood's own, such as files. One that asks for nothing can provide
+them itself, so an app whose `on` needs `std.sys.Fs` has this in place of the `step` in the example:
+
+```blood
+@export("bn_app_step")
+pub fn step(app: u64, event: [u8], now: f64) -> f64 {
+    provide { mobile.Host, std.sys.Host } {
+        mobile.step<State, Msg>(app, event, now, draw, { mut s, move m, mut cx => on(mut s, move m, mut cx) })
+    }
+}
+```
+
 To show the app inside another one, leave `uikit_main.m` out and present `BNController`
 (`uikit_controller.h`) where you want it. There is one app in a library, so show one at a time.
 
@@ -60,7 +72,7 @@ To show the app inside another one, leave `uikit_main.m` out and present `BNCont
 - **Keep clear of the edges.** The page covers the whole screen, also under the notch. `env().insets`
   says how much to leave: `top`, `right`, `bottom`, `left`, and `keyboard` while one is on screen. Use
   the larger of `bottom` and `keyboard`, as the example does. If the text cursor still ends up behind
-  the keyboard, the host scrolls it into view, or moves the page up.
+  the keyboard, also because it or the page has moved, the host scrolls it into view, or moves the page up.
 - **Ask `env().touch` before you rely on hovering**, and make what can be pressed at least 44 points high.
 - **Give back your state** in `save`. iOS ends apps that nobody looks at. When the user returns, `start`
   gets the text that `save` returned last. An app that was thrown out of the list of apps starts fresh.
@@ -78,8 +90,9 @@ Select All come as the keys Command+X, C and A. A finger that moves in a scrolli
 node scrolls it, unless it started on a node with `WANTS_POINTER`.
 
 If the app fails (a trap in Blood), it goes on as it was before the event, with a new view, and hears of it
-in `v.on_failure`. The reason goes to the log. After four times in a row without anything that went well,
-or with `recovers: false`, the host raises `BNAppFailed` with the reason, and iOS writes a crash report.
+in `v.on_failure`. What it had asked iOS for, such as a dark look, still holds. The reason goes to the log. The
+fourth time in a row without anything that went well, if it cannot even draw itself again, or with
+`recovers: false`, the host raises `BNAppFailed` with the reason, and iOS writes a crash report.
 An app that quits stays on screen, because iOS has no way to end it. It starts anew when
 the user comes back to it.
 

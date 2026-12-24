@@ -31,7 +31,7 @@ static atomic_int woken;
 static char kept[1024];
 static size_t kept_len;
 static uint64_t focused;
-static int goes_back = -1; /* what the last BN_OP_BACK said */
+static int goes_back = -1, backs_said; /* what the last BN_OP_BACK said, and how many there were */
 
 static Node *find(uint64_t id) {
     for (int i = 0; i < n_nodes; i++) if (nodes[i].id == id) return &nodes[i];
@@ -109,7 +109,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
         case BN_OP_SCROLL_TO: bn_f32(&part); bn_f32(&part); bn_u8(&part); break;
         case BN_OP_SELECT: bn_u64(&part); bn_u64(&part); break;
         case BN_OP_TOUCH: case BN_OP_TYPING: case BN_OP_MENU: part.p = part.end; break;
-        case BN_OP_BACK: goes_back = bn_u8(&part); break;
+        case BN_OP_BACK: goes_back = bn_u8(&part); backs_said++; break;
         default: printf("steps.c: unexpected operation %d\n", op); unread++; return 0;
         }
         if (part.bad || part.p != part.end) { printf("steps.c: operation %d was not read to its end\n", op); unread++; }
@@ -353,6 +353,15 @@ int main(void) {
     CHECK(with_text(BN_KIND_TEXT, "milk") && !with_text(BN_KIND_TEXT, "tea") && with_text(BN_KIND_INPUT, "tea"));
     buy(app, "tea");
     CHECK(with_text(BN_KIND_TEXT, "tea") != NULL);
+
+    /* What the host was told before the failure still holds, and is not taken back even for a moment. */
+    tell(app, (Event){.kind = BN_EV_FACTS, .text = "can\x1f" "back"});
+    tell(app, (Event){.kind = BN_EV_CONTEXT, .id = with_text(BN_KIND_TEXT, "tea") ? with_text(BN_KIND_TEXT, "tea")->parent : 0});
+    CHECK(overlay() != NULL && goes_back == 1);
+    backs_said = n_nodes = 0;
+    tell(app, (Event){.kind = BN_EV_KEY, .id = 1, .a = 1, .text = "x\x1fx"});
+    CHECK(tell(app, (Event){.kind = BN_EV_FAILED, .text = "index out of range"}) != BN_OVER);
+    CHECK(overlay() != NULL && backs_said == 0);
     bn_app_stop(app);
     bn_app_stop(app);
     CHECK(blood_last_trap_code() == 0);

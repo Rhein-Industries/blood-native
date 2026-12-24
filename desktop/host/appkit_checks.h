@@ -106,7 +106,7 @@ uint32_t pixel(double x, double y);
 BOOL near(uint32_t a, uint32_t b, int most); /* in no part of the color further apart */
 
 typedef struct { const char *name; void (*run)(void); } Check;
-extern const Check canvas_checks[], input_checks[], look_checks[], rough_checks[]; /* up to one without a name */
+extern const Check app_checks[], canvas_checks[], input_checks[], look_checks[], rough_checks[]; /* up to one without a name */
 
 /* A red point as a picture inside its address. */
 #define RED_DOT "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="

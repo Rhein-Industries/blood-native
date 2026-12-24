@@ -244,9 +244,10 @@ void bn_edits_settle(void) {
     }
 }
 
+/* The sides are those of the language, as in the texts around the field, and not those of what is typed. */
 static NSTextAlignment alignment(uint8_t a) {
-    BOOL rtl = bn_is_rtl();
-    return a == BN_ALIGN_CENTER ? NSTextAlignmentCenter : a == BN_ALIGN_END ? (rtl ? NSTextAlignmentLeft : NSTextAlignmentRight) : a == BN_ALIGN_JUSTIFY ? NSTextAlignmentJustified : NSTextAlignmentNatural;
+    if (a == BN_ALIGN_CENTER || a == BN_ALIGN_JUSTIFY) return a == BN_ALIGN_CENTER ? NSTextAlignmentCenter : NSTextAlignmentJustified;
+    return (a == BN_ALIGN_END) != bn_is_rtl() ? NSTextAlignmentRight : NSTextAlignmentLeft;
 }
 
 static NSMutableDictionary *attributes(const BnField *f) {

@@ -1309,7 +1309,10 @@ async function checkPictures(browser) {
       return { own: at('own', 5, 5), cover: at('cover', 15, 2), tint: at('tint', 20, 10), free: [at('free', 30, 20), at('free', 18, 20), at('free', 30, 13)], canvas: [at('canvas', 25, 10), at('canvas', 70, 10), at('canvas', 10, 45)] }
     }, shot)
   }
-  check('  in their colors', await colors(), { own: '0000ff', cover: '0000ff', tint: '00ff00', free: ['0000ff', 'ffffff', 'ffffff'], canvas: ['ff0000', '0000ff', '000000'] })
+  // Firefox loads what it masks with once more, and shows it when it is there.
+  let seen = await colors()
+  for (let i = 0; i < 20 && seen.tint !== '00ff00'; i++) { await page.waitForTimeout(100); seen = await colors() }
+  check('  in their colors', seen, { own: '0000ff', cover: '0000ff', tint: '00ff00', free: ['0000ff', 'ffffff', 'ffffff'], canvas: ['ff0000', '0000ff', '000000'] })
   await page.emulateMedia({ colorScheme: 'dark' })
   await wait(page)
   check('  text without a color follows the theme', (await colors()).canvas[2], name === 'firefox' ? 'fbfbfe' : 'ffffff')

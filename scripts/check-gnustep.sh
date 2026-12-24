@@ -61,7 +61,7 @@ finish() {
     rm -rf "$work"
 }
 trap finish EXIT
-cp -r ./*/ workspace.blood "$work"
+cp -r ./*/ workspace.blood package.lock "$work"
 export PATH=$root/bin:$PATH LD_LIBRARY_PATH=$root/lib
 
 # In this copy the Linux host is the AppKit one.

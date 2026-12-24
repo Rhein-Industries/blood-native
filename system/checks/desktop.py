@@ -379,6 +379,7 @@ line = app.hears("^Launched") or ""
 check("its arguments and folder arrive", "args: [--second," in line and HOME in line, line)
 check("and its links and files", app.hears("^Link { 0: checks://again }") and app.hears("^Open "), app.lines[app.read :])
 check("there is still one window", len(windows()) == 1, windows())
+check("which hears that the user wanted it back", any(line == "Reopened" for line in app.lines), app.lines)
 if info:
     app.read = len(app.lines)
     info.launch_uris(["checks://from-the-desktop"], None)
@@ -1065,6 +1066,81 @@ if shutil.which("openbox") and shutil.which("xwininfo"):
     manager.wait()
 else:
     print("left out: the window's place and mode, which need openbox and xwininfo")
+
+# --- The end of the session ---
+
+
+def ended(app):
+    """The code that it ended with, or None."""
+    until(lambda: app.process.poll() is not None)
+    settle(100)
+    return app.process.poll()
+
+
+CLIENT = "/org/gnome/SessionManager/Client1"
+session = Service(
+    "org.gnome.SessionManager",
+    "/org/gnome/SessionManager",
+    '<interface name="org.gnome.SessionManager">'
+    + method("RegisterClient", ["s", "s"], ["o"])
+    + method("UnregisterClient", ["o"])
+    + method("Inhibit", ["s", "u", "s", "u"], ["u"])
+    + method("Uninhibit", ["u"])
+    + "</interface>",
+    {"RegisterClient": GLib.Variant("(o)", (CLIENT,)), "Inhibit": GLib.Variant("(u)", (5,))},
+)
+client = Service(
+    "org.gnome.SessionManager",
+    CLIENT,
+    '<interface name="org.gnome.SessionManager.ClientPrivate">' + method("EndSessionResponse", ["b", "s"]) + "</interface>",
+    {},
+)
+session.start()
+
+
+def begins():
+    session.calls.clear()
+    client.calls.clear()
+    new = App()
+    until(lambda: windows() and session.last("RegisterClient"))
+    check("the app joins the session under its id", (session.last("RegisterClient") or [""])[0] == ID, session.calls)
+    settle(300)
+    return new
+
+
+app = begins()
+client.signal("QueryEndSession", GLib.Variant("(u)", (0,)))
+check("an app with nothing to lose lets the session end", until(lambda: client.last("EndSessionResponse")) == (True, ""), client.calls)
+settle(300)
+check("but goes on until it does", app.process.poll() is None and not session.count("Inhibit"), session.calls)
+client.signal("CancelEndSession", None)
+client.signal("EndSession", GLib.Variant("(u)", (0,)))
+check("then it saves and ends", ended(app) == 0 and app.lines[-1:] == ["Quitting"], app.lines[-3:])
+
+app = begins()
+app.ask("unsaved", "on")
+settle(300)
+client.signal("QueryEndSession", GLib.Variant("(u)", (0,)))
+check("an app with something to lose asks", app.hears("^MayEnd { why: Leave.Logout }"), app.lines[-3:])
+check("while the session waits for it", until(lambda: session.last("Inhibit")) == (ID, 0, "Finishing before it quits", 1), session.calls)
+app.ask("stay")
+settle(300)
+check("it may say no", app.process.poll() is None and not session.count("Uninhibit"), session.calls)
+client.signal("CancelEndSession", None)
+check("which is over with the question", until(lambda: session.last("Uninhibit")) == (5,), session.calls)
+client.signal("QueryEndSession", GLib.Variant("(u)", (0,)))
+until(lambda: session.count("Inhibit") == 2)
+app.ask("quit")
+check("or save and end", ended(app) == 0 and app.lines[-1:] == ["Quitting"] and session.count("Uninhibit") == 2, (app.lines[-3:], session.calls))
+
+app = begins()
+app.ask("unsaved", "on")
+settle(300)
+app.process.terminate()
+check("SIGTERM asks as well", app.hears("^MayEnd { why: Leave.Terminate }"), app.lines[-3:])
+app.process.terminate()
+check("and does not ask twice", ended(app) == -15, app.process.poll())
+session.stop()
 
 check("nothing went wrong inside", not trouble, trouble)
 print(f"{passed} passed, {failed} failed")

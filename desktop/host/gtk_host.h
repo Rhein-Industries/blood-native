@@ -75,7 +75,12 @@ struct _BnView {
 
     /* What screen readers are told. */
     BnAccess said;
-    char *label, *help, *value;
+    char *label, *help, *value, *more;
+    GArray *acts;       /* what a screen reader offers to do with it, of BnAct */
+    /* A text that the app draws itself, in characters, and the lines of it as BnLine. */
+    char *told;
+    guint told_from, told_to;
+    GArray *told_lines;
 };
 
 typedef struct {
@@ -100,6 +105,43 @@ BnView *bn_owner(GtkWidget *w);
 gboolean bn_is_new(BnView *v);
 void bn_root_resized(int w, int h);
 void bn_scroll_to(BnView *v, double x, double y, gboolean smooth);
+/* Tells the app how the window is and looks. */
+void bn_push_env(void);
+gboolean bn_is_shown(void); /* whether it had its first content */
+/* The user started the app again. The package `system` calls it. */
+void bn_reopen(void);
+
+/* gtk_facts.c */
+/* Between the two of them the app hears of what surrounds the window. */
+void bn_facts_open(void);
+void bn_facts_close(void);
+gboolean bn_system_dark(void);
+gboolean bn_system_contrast(void);
+gboolean bn_system_less_motion(void);
+/* Has GTK draw its own in light (1) or dark (2), or as the desktop does (0). */
+void bn_force_look(uint8_t look);
+/* How many times their size GTK draws texts of its own: what the user set for the desktop. The core does so with the
+ * others, whose size is given. */
+double bn_text_scale(void);
+void bn_tell_text_scale(void);
+/* What the user reads, the best first: de-AT,en. The caller frees it. */
+char *bn_languages(void);
+/* Looks whether anybody can see the window. */
+void bn_life_changed(void);
+void bn_session_ends(gboolean on);
+
+/* gtk_session.c */
+void bn_session_signals(void);
+void bn_session_open(GDBusConnection *to);
+/* The app is over, which answers whoever asked. */
+void bn_session_close(void);
+/* The app gets this event. */
+void bn_session_taken(const BnEvent *e);
+/* It is done with the last one. */
+void bn_session_waits(void);
+void bn_session_answer(uint8_t what);
+/* The window has the keyboard again. */
+void bn_session_active(void);
 
 /* gtk_input.c */
 void bn_view_wants(BnView *v, uint32_t wants);
@@ -235,6 +277,16 @@ void bn_link_views(void);
 /* A text that changed in a status or an alert is read out at the end of the update. */
 void bn_text_changed(BnView *v);
 void bn_read_out(guint64 since);
+/* Has a screen reader say something, at once or when it is done with the rest. */
+void bn_announce(const char *text, gboolean at_once);
+/* Has it go on from here, also from a view that takes no keyboard focus. */
+void bn_reader_focus(BnView *v);
+/* The keyboard moved, which it follows. */
+void bn_reader_leaves(void);
+/* A view that tells screen readers more than others has a type of its own. */
+GType bn_type_for(uint8_t role, uint32_t kind);
+/* What GTK asks for each view: whether it has the focus of a screen reader alone. */
+gboolean bn_is_read(BnView *v, GtkAccessiblePlatformState state);
 
 /* gtk_text.c */
 GdkRGBA bn_rgba(uint32_t color);
@@ -272,6 +324,8 @@ void bn_rule_apply(BnRule *rule, GtkWidget *to);
 void bn_rule_drop(BnRule *rule, GtkWidget *from);
 /* The picture in a file or a `data:` address, or NULL. End it with g_object_unref. */
 GdkTexture *bn_texture(const char *uri);
+/* Lets go of those that no view shows. */
+void bn_forget_pictures(void);
 
 /* gtk_canvas.c */
 void bn_canvas_paint(cairo_t *cr, BnIn *in, PangoContext *text, GdkRGBA ink);

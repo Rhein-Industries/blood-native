@@ -284,12 +284,77 @@ static gboolean on_drop(GtkDropTarget *t, const GValue *value, double x, double 
     return FALSE;
 }
 
+/* ---- typed text ---- */
+
+/* The input method of the node that has the focus, when text is typed into it (BN_WANTS_TEXT). */
+static GtkIMContext *typing;
+static BnView *typed_into;
+
+static void on_typed(GtkIMContext *im, const char *text, gpointer data) {
+    (void)im, (void)data;
+    if (typed_into) bn_push((BnEvent){.kind = BN_EV_KEY_TEXT, .id = typed_into->id, .text = text});
+}
+
+static void on_composing(GtkIMContext *im, gpointer data) {
+    (void)data;
+    if (!typed_into) return;
+    char *text;
+    int caret;
+    PangoAttrList *attrs;
+    gtk_im_context_get_preedit_string(im, &text, &attrs, &caret);
+    double at = (double)(g_utf8_offset_to_pointer(text, caret) - text), from = at, to = at;
+    /* The part worked on is drawn the other way round. */
+    PangoAttrIterator *i = pango_attr_list_get_iterator(attrs);
+    do {
+        int a, b;
+        pango_attr_iterator_range(i, &a, &b);
+        if (pango_attr_iterator_get(i, PANGO_ATTR_BACKGROUND) && b > a) { from = a; to = MIN((size_t)b, strlen(text)); }
+    } while (pango_attr_iterator_next(i));
+    pango_attr_iterator_destroy(i);
+    bn_push((BnEvent){.kind = BN_EV_COMPOSE, .id = typed_into->id, .a = from, .b = to, .text = text});
+    pango_attr_list_unref(attrs);
+    g_free(text);
+}
+
+static void type_into(BnView *v) {
+    if (v == typed_into) return;
+    if (typed_into) {
+        gtk_im_context_focus_out(typing);
+        gtk_im_context_reset(typing);
+        gtk_im_context_set_client_widget(typing, NULL);
+    }
+    typed_into = v;
+    if (!v) return;
+    if (!typing) {
+        typing = gtk_im_multicontext_new();
+        g_signal_connect(typing, "commit", G_CALLBACK(on_typed), NULL);
+        g_signal_connect(typing, "preedit-changed", G_CALLBACK(on_composing), NULL);
+    }
+    gtk_im_context_set_client_widget(typing, GTK_WIDGET(v));
+    gtk_im_context_focus_in(typing);
+}
+
+/* Whether the input method took the key. */
+static gboolean types(GtkEventControllerKey *k) {
+    GdkEvent *e = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(k));
+    return typed_into && e && gtk_im_context_filter_keypress(typing, e);
+}
+
+static void on_pasted(GObject *clipboard, GAsyncResult *result, gpointer data) {
+    char *text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(clipboard), result, NULL);
+    uint64_t id = *(uint64_t *)data;
+    g_free(data);
+    if (bn_find(id)) bn_push((BnEvent){.kind = BN_EV_PASTE, .id = id, .text = text ? text : ""});
+    g_free(text);
+}
+
 static void on_focus(GObject *o, GParamSpec *p, gpointer data) {
     (void)p, (void)data;
     BnView *v = BN_VIEW(o);
     gboolean on = gtk_widget_has_focus(GTK_WIDGET(v));
     if (v->edit || v->kind == BN_KIND_CONTROL || on == v->focused) return;
     v->focused = on;
+    if (on && v->wants & BN_WANTS_TEXT) type_into(v); else if (v == typed_into) type_into(NULL);
     if (v->wants & BN_WANTS_FOCUS) bn_push((BnEvent){.kind = BN_EV_FOCUS, .id = v->id, .a = on, .b = gtk_window_get_focus_visible(GTK_WINDOW(window))});
 }
 
@@ -451,12 +516,14 @@ static gboolean on_key(GtkEventControllerKey *k, guint key, guint code, GdkModif
     (void)code, (void)state;
     char buf[8];
     const char *name = key_name(key, buf);
-    if (!name || not_mine(data)) return FALSE;
+    if (not_mine(data)) return FALSE;
+    if (types(k)) return TRUE;
+    if (!name) return FALSE;
     gboolean repeat = held_key == key;
     held_key = key;
     if (send_key(name, mods_of(GTK_EVENT_CONTROLLER(k)), TRUE, repeat)) return TRUE;
     /* GTK would move the focus with the arrow keys, which here belong to the app. */
-    return strncmp(name, "Arrow", 5) == 0 || (strcmp(name, "Tab") == 0 && modal_open());
+    return strncmp(name, "Arrow", 5) == 0 || (strcmp(name, "Tab") == 0 && (typed_into || modal_open()));
 }
 
 static void on_key_up(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
@@ -464,7 +531,8 @@ static void on_key_up(GtkEventControllerKey *k, guint key, guint code, GdkModifi
     char buf[8];
     const char *name = key_name(key, buf);
     held_key = 0;
-    if (name && !not_mine(data)) send_key(name, mods_of(GTK_EVENT_CONTROLLER(k)), FALSE, FALSE);
+    if (not_mine(data) || types(k)) return;
+    if (name) send_key(name, mods_of(GTK_EVENT_CONTROLLER(k)), FALSE, FALSE);
 }
 
 /* ---- window ---- */
@@ -546,6 +614,7 @@ static void create(BnIn *in) {
 }
 
 static void forget(GtkWidget *w) {
+    if (typed_into && GTK_WIDGET(typed_into) == w) type_into(NULL);
     for (GtkWidget *c = gtk_widget_get_first_child(w); c; c = gtk_widget_get_next_sibling(c)) forget(c);
     if (BN_IS_VIEW(w)) {
         g_signal_handlers_disconnect_by_func(w, on_focus, NULL);
@@ -699,6 +768,17 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
         case BN_OP_MINIMIZE: gtk_window_minimize(GTK_WINDOW(window)); break;
         case BN_OP_MAXIMIZE: gtk_window_maximize(GTK_WINDOW(window)); break;
         case BN_OP_FULLSCREEN: if (bn_u8(&in)) gtk_window_fullscreen(GTK_WINDOW(window)); else gtk_window_unfullscreen(GTK_WINDOW(window)); break;
+        case BN_OP_PASTE: {
+            BnView *v = bn_find(bn_u64(&in));
+            if (v) gdk_clipboard_read_text_async(gtk_widget_get_clipboard(window), NULL, on_pasted, g_memdup2(&v->id, sizeof v->id));
+            break;
+        }
+        case BN_OP_TYPE_AT: {
+            BnView *v = bn_find(bn_u64(&in));
+            float x = bn_f32(&in), y = bn_f32(&in), w = bn_f32(&in), h = bn_f32(&in);
+            if (v && v == typed_into) gtk_im_context_set_cursor_location(typing, &(GdkRectangle){(int)x, (int)y, (int)ceilf(w), (int)ceilf(h)});
+            break;
+        }
         default: in.bad = 1;
         }
     }
@@ -725,6 +805,8 @@ uint32_t bn_probe(uint32_t what, uint64_t id, double a, double b, const uint8_t 
         gtk_editable_set_position(GTK_EDITABLE(v->edit), at);
     } else if (what == BN_EV_TEXT && v->edit) {
         gtk_text_buffer_insert_at_cursor(gtk_text_view_get_buffer(GTK_TEXT_VIEW(v->edit)), t, (int)len);
+    } else if ((what == BN_EV_KEY_TEXT || what == BN_EV_COMPOSE || what == BN_EV_PASTE) && v->wants & BN_WANTS_TEXT) {
+        bn_push((BnEvent){.kind = (uint8_t)what, .id = id, .a = a, .b = b, .text = t});
     } else if (what == BN_EV_NUMBER && v->inner && GTK_IS_RANGE(v->inner)) {
         gtk_range_set_value(GTK_RANGE(v->inner), a);
     } else if (what == BN_EV_FOCUS) {

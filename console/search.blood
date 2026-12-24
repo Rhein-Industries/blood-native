@@ -1,0 +1,242 @@
+// Ported from nsh crates/nsh-platform-tui/src/search.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Finding text on the screen: Ctrl+S searches down and Ctrl+R up, as in a shell, if the app has
+/// no use for these keys. The last row shows what is looked for. A match is what can be read on one
+/// row, also where it is scrolled out of sight, and without capitals in the search either case will
+/// do.
+///
+/// Typing narrows the search, the keys that began it go on to the next match, and Backspace goes
+/// back a step. Enter stays at the match, Escape and Ctrl+G return to where it began, and any other
+/// key ends the search and does what it always does.
+namespace console
+
+/// Characters `start` to `start + count` of a row of a node's text.
+@derive(Copy, Eq) struct Found { id: u64, row: u64, start: u64, count: u64 }
+
+@derive(Copy) priv struct Step { length: u64, down: bool, found: Option<Found>, failing: bool }
+
+struct Search {
+    query: str = ""
+    down: bool
+    found: Option<Found> = .None
+    failing: bool = false
+    priv steps: Vec<Step> = []
+    /// Where everything was when it began.
+    priv focus: u64
+    priv offsets: Vec<(u64, Offset)>
+}
+
+/// One row of text on the screen and where it starts.
+priv struct Said { flow: Flow, row: Row, x: i64, y: i64 }
+
+/// The rows of what a node says.
+priv fn Stage.said(s: Stage, nodes: Vec<native.Node>, i: u64) -> Vec<Said> {
+    let r = s.place(i).inner
+    let out: Vec<Said> = []
+    match nodes[i].content {
+        .Text(t) => {
+            let flow = Flow.of(t, s.pic.method)
+            let rows = flow.rows(s.place(i).cols, t.wrap, t.lines)
+            for k in 0..rows.len() {
+                out.push(Said { flow: flow.clone(), row: rows[k], x: r.left + indent(t.align, r.width(), rows[k].width.to_i64()), y: r.top + k.to_i64() })
+            }
+        }
+        .Control(c) if !c.label.is_empty() => {
+            let flow = Flow.plain(c.label, s.pic.method)
+            let row = Row { to: flow.glyphs.len() }
+            for g in flow.glyphs { row.width += g.width.to_u64() }
+            let x = if c.kind == .Button { r.left + 1 + indent(.Center, std.num.max(r.width() - 2, 0), std.num.min(row.width.to_i64(), std.num.max(r.width() - 2, 0))) } else { r.left + 4 }
+            out.push(Said { flow: move flow, row, x, y: r.top + (r.height() - 1) / 2 })
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The cells of `count` characters from `start` on.
+priv fn Said.cells(l: Said, start: u64, count: u64) -> Rect {
+    let x = l.x
+    for g in l.row.from..start { x += l.flow.glyphs[g].width.to_i64() }
+    let w: i64 = 0
+    for g in start..start + count { w += l.flow.glyphs[g].width.to_i64() }
+    Rect.of(x, l.y, w, 1)
+}
+
+/// Whether the characters from `start` on are `want`.
+priv fn Said.has(l: Said, start: u64, want: Vec<str>, any_case: bool) -> bool {
+    for n in 0..want.len() {
+        let piece = l.flow.piece(l.flow.glyphs[start + n]).to_owned()
+        if (if any_case { piece.lower() } else { move piece }) != want[n] { return false }
+    }
+    true
+}
+
+/// Where a match is now.
+priv fn Stage.place_of(s: Stage, nodes: Vec<native.Node>, f: Found) -> Option<Rect> {
+    let .Some(i) = s.index(f.id) else { return .None }
+    let rows = s.said(nodes, i)
+    if f.row >= rows.len() || f.start < rows[f.row].row.from || f.start + f.count > rows[f.row].row.to { return .None }
+    .Some(rows[f.row].cells(f.start, f.count))
+}
+
+priv fn letters_of(query: str) -> Vec<str> {
+    let f = Flow.plain(query)
+    [f.piece(g).to_owned() for g in f.glyphs]
+}
+
+/// All matches in the topmost overlay, or in the page, from the top down.
+priv fn Stage.matches(s: Stage, nodes: Vec<native.Node>, query: str) -> Vec<(Rect, Found)> {
+    let low = query.lower()
+    let any_case = low == query
+    let want = letters_of(if any_case { low } else { query })
+    let out: Vec<(Rect, Found)> = []
+    if want.len() == 0 { return out }
+    let layers = s.pic.sheet.layers
+    let k = layers.len() - 1
+    while k > 0 && is_aside(nodes[layers[k]]) { k -= 1 }
+    let i = layers[k]
+    let end = s.place(i).trait.end
+    while i < end {
+        if (i != layers[k] && nodes[i].parent == 0) || !s.reachable(i) { i = s.place(i).trait.end; continue }
+        let rows = s.said(nodes, i)
+        for r in 0..rows.len() {
+            let row = rows[r].row
+            let start = row.from
+            while start + want.len() <= row.to {
+                if rows[r].has(start, want, any_case) { out.push((rows[r].cells(start, want.len()), Found { id: nodes[i].id, row: r, start, count: want.len() })) }
+                start += 1
+            }
+        }
+        i += 1
+    }
+    out.sort_by_key(|m| (m.0.top, m.0.left))
+    out
+}
+
+/// Whether something can come into sight by scrolling, if it is not there.
+priv fn Stage.reachable(s: Stage, i: u64) -> bool { s.place(i).shown || s.place(i).trait.end > i + 1 && !s.place(i).rect.is_empty() }
+
+fn Stage.begin_search(mut s: Stage, nodes: Vec<native.Node>, down: bool) {
+    let offsets: Vec<(u64, Offset)> = []
+    for i in 0..nodes.len() { if nodes[i].content is .Scroll(_) { offsets.push((nodes[i].id, s.place(i).offset)) } }
+    s.search = .Some(Search { down, focus: s.focused(), offsets: move offsets })
+    s.stale = true
+}
+
+fn Stage.end_search(mut s: Stage) {
+    if std.mem.replace(mut s.search, .None) is .Some(q) && !q.query.is_empty() { s.sought = q.query.clone() }
+    s.stale = true
+}
+
+/// Goes back to where the search began.
+priv fn Stage.go_back(mut s: Stage, nodes: Vec<native.Node>, q: Search) {
+    for (id, o) in q.offsets { if s.index(id).is_some() { s.offsets.insert(id, o) } }
+    s.settle(nodes)
+    s.focus_on(nodes, q.focus, s.focus_seen())
+}
+
+/// Moves on to the next match, or with `step` past the one that is shown.
+priv fn Stage.seek(mut s: Stage, nodes: Vec<native.Node>, mut q: Search, step: bool) {
+    let all = s.matches(nodes, q.query)
+    let from: Option<(i64, i64)> = match q.found {
+        .Some(f) => match s.place_of(nodes, f) { .Some(r) => .Some((r.top, r.left)), .None => .None }
+        .None => match s.index(q.focus) { .Some(i) => .Some((s.place(i).rect.top, s.place(i).rect.left)), .None => .None }
+    }
+    let n = all.len()
+    let best: Option<u64> = .None
+    for k in 0..n {
+        let j = if q.down { k } else { n - 1 - k }
+        let at = (all[j].0.top, all[j].0.left)
+        let on = match from { .None => true, .Some(p) => if q.down { at > p || (at == p && !step) } else { at < p || (at == p && !step) } }
+        if on { best = .Some(j); break }
+    }
+    if best.is_none() && n > 0 { best = .Some(if q.down { 0 } else { n - 1 }) }
+    let .Some(j) = best else { q.failing = true; return }
+    q.failing = false
+    q.found = .Some(all[j].1)
+    s.show_match(nodes, all[j].1)
+}
+
+/// Brings a match in sight, and the focus to what it stands on.
+priv fn Stage.show_match(mut s: Stage, nodes: Vec<native.Node>, f: Found) {
+    let .Some(i) = s.index(f.id) else { return }
+    if s.stop_around(nodes, i) is .Some(k) { s.focus_on(nodes, nodes[k].id, true) } else { s.focus_on(nodes, 0, false) }
+    if s.place_of(nodes, f) is .Some(r) { let o = s.place(i).rect; s.reveal_part(nodes, i, r.moved(-o.left, -o.top)) }
+}
+
+/// A key while a search is open. Returns whether the search took it.
+fn Stage.search_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) -> bool {
+    let .Some(q) = std.mem.replace(mut s.search, .None) else { return false }
+    s.stale = true
+    let ctrl = k.mods == native.CTRL
+    let plain = (k.mods & ~native.SHIFT) == 0
+    if (k.mods == 0 && k.key == "Escape") || (ctrl && k.key == "g") { s.go_back(nodes, q); s.keep_query(q); return true }
+    if k.mods == 0 && k.key == "Enter" { s.keep_query(q); return true }
+    let was = Step { length: q.query.len(), down: q.down, found: q.found, failing: q.failing }
+    if ctrl && (k.key == "s" || k.key == "r") {
+        q.steps.push(was)
+        q.down = k.key == "s"
+        // With nothing typed yet, the last search goes on.
+        let step = !q.query.is_empty()
+        if !step { q.query = s.sought.clone() }
+        if !q.query.is_empty() { s.seek(nodes, mut q, step) }
+    } else if (plain && k.key == "Backspace") || (ctrl && k.key == "h") {
+        let back = (try q.steps.pop()).ok()
+        if back is .Some(b) {
+            q.query = q.query[0..b.length].clone()
+            q.down = b.down
+            q.found = b.found
+            q.failing = b.failing
+            if !b.failing { match b.found { .Some(f) => s.show_match(nodes, f), .None => s.go_back(nodes, q) } }
+        }
+    } else if plain && !k.text.is_empty() {
+        q.steps.push(was)
+        q.query.push(k.text)
+        s.seek(nodes, mut q, false)
+    } else {
+        s.keep_query(q)
+        return false
+    }
+    s.search = .Some(move q)
+    true
+}
+
+priv fn Stage.keep_query(mut s: Stage, q: Search) { if !q.query.is_empty() { s.sought = q.query.clone() } }
+
+/// Text that is pasted while a search is open goes into it.
+fn Stage.search_paste(mut s: Stage, nodes: Vec<native.Node>, text: str) -> bool {
+    let .Some(q) = std.mem.replace(mut s.search, .None) else { return false }
+    q.steps.push(Step { length: q.query.len(), down: q.down, found: q.found, failing: q.failing })
+    q.query.push(plain_input(text, false))
+    s.seek(nodes, mut q, false)
+    s.search = .Some(move q)
+    s.stale = true
+    true
+}
+
+/// Shows the match and, on the last row, what is looked for: after `/` downwards and `?` upwards,
+/// and struck through if it cannot be found.
+fn Stage.paint_search(mut s: Stage, nodes: Vec<native.Node>) {
+    let .Some(q) = s.search else { return }
+    if s.rows < 1 || s.cols < 1 { return }
+    if !q.failing && q.found is .Some(f) && s.place_of(nodes, f) is .Some(r) && s.index(f.id) is .Some(i) {
+        s.paper.invert(r.cut(s.place(i).clip), style.Color {})
+    }
+    let y = s.rows - 1
+    let last = Rect.of(0, y, s.cols, 1)
+    s.paper.wipe(last)
+    let ink = s.theme.ink
+    s.paper.mark(0, y, if q.down { 0x2f } else { 0x3f }, last, ink)
+    // The end of a long search stays in sight, with a cell for the cursor.
+    let flow = Flow.plain(q.query, s.pic.method)
+    let room = std.num.max(s.cols - 2, 0)
+    let from = flow.glyphs.len()
+    let used: i64 = 0
+    while from > 0 && used + flow.glyphs[from - 1].width.to_i64() <= room { from -= 1; used += flow.glyphs[from].width.to_i64() }
+    let x: i64 = 1
+    for g in from..flow.glyphs.len() {
+        let one = flow.glyphs[g]
+        s.paper.put(x, y, flow.piece(one), one.width, last, ink, if q.failing { terminal.ATTR_STRIKE.bits } else { 0 })
+        x += one.width.to_i64()
+    }
+    s.paper.cursor = if x < s.cols { .Some(Mark { x, y }) } else { .None }
+}

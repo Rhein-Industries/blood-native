@@ -1,0 +1,534 @@
+// Ported from nsh crates/nsh-core/src/core/terminal_layout.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Layout styles for cells. Styles are written in points for a screen of pixels: taken literally,
+/// a one-point border would share a cell with the text it goes around and a button would be three
+/// rows high. This gives each box the style that makes the same design in cells.
+namespace console
+
+/// What a box is drawn as.
+@derive(Copy, Eq, Show) pub enum Form {
+    /// A box with a background and borders.
+    Box
+    /// So thin that a line stands for it, `heavy` from a few points on.
+    Line { down: bool, heavy: bool }
+    /// A small round box, a status light for example.
+    Dot
+    /// Text, a control and the like.
+    Leaf
+}
+
+/// Whole cells along each side.
+@derive(Copy, Eq, Show) pub struct Edges { pub top: i64 = 0, pub right: i64 = 0, pub bottom: i64 = 0, pub left: i64 = 0 }
+
+/// What the layout needs to know of a node beyond its own style, mostly about what is in it.
+@derive(Copy) pub struct Trait {
+    pub form: Form = .Box
+    /// The next node after everything inside this one.
+    pub end: u64 = 0
+    /// Its content takes one row at most.
+    pub low: bool = false
+    /// Its content is drawn without borders and rows of padding of its own.
+    pub chip: bool = false
+    /// Has a text field inside.
+    pub field: bool = false
+    /// May get smaller than its content, as something in it scrolls or is cut off.
+    pub soft: bool = false
+    pub kids: u32 = 0
+    /// Children that take room among their siblings.
+    pub flow: u32 = 0
+    /// Columns the content takes on one row, `0` if that is not known.
+    pub wide: u64 = 0
+    pub border: Edges = Edges {}
+    /// Has borders all around that there is no room for.
+    pub outlined: bool = false
+    /// The character an icon is shown as.
+    pub sign: u32 = 0
+    /// Left out, as an icon without a character is, and a box around nothing but that.
+    pub gone: bool = false
+    /// All that was in this button is left out, so its label is shown.
+    pub named: bool = false
+    /// Holds nothing but such buttons, which give way before other words do.
+    pub yields: bool = false
+    /// Thinner than a cell, whatever is in it.
+    pub thin: Thin = .No
+    /// Has something in it that takes a row of its own whatever its height: a text, a field, a control.
+    pub wordy: bool = false
+    /// A line that is laid over what stands beside it: `1` for a mere hairline, `2` for a mark. On a row of
+    /// words the mark underlines them.
+    pub over: u8 = 0
+}
+
+/// The way in which a box is too thin for cells.
+@derive(Copy, Eq, Show) pub enum Thin { No, Flat, Upright }
+
+priv fn px(l: layout.Length) -> Option<f64> { match l { .Px(x) => .Some(x), _ => .None } }
+priv fn px0(l: layout.Length) -> f64 { match l { .Px(x) => x, _ => 0.0 } }
+
+/// Columns for a distance to the side.
+priv fn space_x(x: f64) -> f64 { if x >= 24.0 { 2.0 } else if x >= 8.0 { 1.0 } else { 0.0 } }
+
+/// Rows for a distance up or down inside a box.
+priv fn space_y(x: f64) -> f64 { if x >= 12.0 { 1.0 } else { 0.0 } }
+/// Columns between neighbours.
+priv fn gap_x(x: f64) -> f64 { if x >= 24.0 { 2.0 } else if x > 0.0 { 1.0 } else { 0.0 } }
+/// Rows between neighbours, sooner inside a frame, where there is less air.
+priv fn gap_y(x: f64, framed: bool) -> f64 { if x >= (if framed { 12.0 } else { 16.0 }) { 1.0 } else { 0.0 } }
+
+/// Boxes thinner than this are lines, and from `HEAVY` on heavy ones.
+priv const THIN: f64 = 12.0
+priv const HEAVY: f64 = 3.0
+/// Round boxes up to this size are dots.
+priv const DOT: f64 = 24.0
+/// Boxes this high are meant to look like a box even around one line.
+priv const TALL: f64 = 48.0
+/// A box of a width below this many columns is a small one.
+priv const SMALL: f64 = 6.0
+/// How much sooner than words the name of a button gets shorter that was meant to be an icon.
+priv const GIVES: f64 = 100.0
+/// Text up to this many columns is taken to stay on one row.
+priv const SHORT: u64 = 40
+
+priv fn least_radius(r: style.Corners) -> f64 { std.f64.min(std.f64.min(r.tl, r.tr), std.f64.min(r.br, r.bl)) }
+
+priv fn drawn_bg(n: native.Node) -> bool { !n.look.bg.is_clear() || n.look.gradients.len() > 0 }
+
+priv fn bare_form(n: native.Node, empty: bool) -> Form {
+    let w = px(n.box.width)
+    let h = px(n.box.height)
+    let radius = least_radius(n.look.radius)
+    if empty && w is .Some(a) && h is .Some(b) {
+        let small = std.f64.min(a, b)
+        if small > 0.0 && std.f64.max(a, b) <= DOT && radius * 2.0 >= small - 0.01 && std.f64.max(a, b) <= small * 1.5 { return .Dot }
+    }
+    if !drawn_bg(n) { return .Box }
+    if h is .Some(b) && b > 0.0 && b < THIN && !(w is .Some(a) && a <= b) { return .Line { down: false, heavy: b >= HEAVY } }
+    if w is .Some(a) && a > 0.0 && a < THIN * 0.5 && !(h is .Some(b) && b <= a) { return .Line { down: true, heavy: a >= HEAVY } }
+    .Box
+}
+
+priv fn sides_shown(n: native.Node) -> Edges {
+    let b = n.box.border
+    if n.look.border_style == .None { return Edges {} }
+    Edges {
+        top: side(b.top, n.look.border_top), right: side(b.right, n.look.border_right)
+        bottom: side(b.bottom, n.look.border_bottom), left: side(b.left, n.look.border_left)
+    }
+}
+
+/// Looks at every node with what is inside it. `nodes` are in pre-order. `known` are the characters for icons.
+pub fn traits(nodes: Vec<native.Node>, parents: Vec<u64>, cells: Cells, known: Map<u64, u32>) -> Vec<Trait> {
+    let n = nodes.len()
+    let method = cells.method
+    let out: Vec<Trait> = Vec.filled(n, Trait {})
+    // Sums over the children, filled as they are passed on the way back.
+    let all_low: Vec<bool> = Vec.filled(n, true)
+    let width: Vec<u64> = Vec.filled(n, 0)
+    let lines: Vec<u32> = Vec.filled(n, 0)
+    // Those with something in them that was left out.
+    let less: Vec<bool> = Vec.filled(n, false)
+    // How many of the children are shown by their name only.
+    let names: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..n { out[i].end = i + 1 }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let node = nodes[i]
+        let t = out[i]
+        let gone = node.box.display == .None
+        let float = node.box.position == .Absolute || node.parent == 0
+        let h = px(node.box.height)
+        match node.content {
+            .Text(x) => {
+                t.form = .Leaf
+                let (w, rows) = measure_text(x, NO_LIMIT, method)
+                t.low = rows == 1 && (x.lines == 1 || !x.wrap || w <= SHORT)
+                t.wide = w
+            }
+            .Field(f) => { t.form = .Leaf; t.field = true; t.low = !f.multiline; t.soft = f.multiline }
+            .Control(c) => { t.form = .Leaf; t.low = true; t.wide = control_width(c, method) }
+            .Image(_) | .Canvas { .. } => {
+                t.form = .Leaf
+                t.low = h is .Some(x) && x < 24.0
+                t.soft = true
+                if is_icon(node) {
+                    t.sign = sign_of(node, known)
+                    t.gone = t.sign == 0
+                    t.low = true
+                    t.soft = false
+                    t.wide = 1
+                }
+            }
+            .Scroll(_) => t.soft = true
+            .None => {
+                let row = node.box.dir == .Row || node.box.dir == .RowReverse
+                t.form = if (all_low[i] && lines[i] == t.kids && !float) || t.flow == 0 { bare_form(node, t.flow == 0) } else { bare_form(node, false) }
+                if t.kids > 0 && lines[i] != t.kids && t.form != .Dot { t.form = .Box }
+                let pad = std.f64.max(px0(node.box.padding.top), px0(node.box.padding.bottom))
+                let tall = h is .Some(x) && x >= TALL
+                t.low = !tall && pad < 12.0 && all_low[i] && (t.flow <= 1 || (row && node.box.wrap == .None)) && node.box.display != .Grid
+                if t.kids == 0 { t.low = !(h is .Some(x) && x >= 24.0) }
+                if node.box.overflow_y != .Visible { t.soft = true }
+                if t.kids == 0 && less[i] {
+                    let name = spoken_name(node)
+                    if !name.is_empty() { t.form = .Box; t.named = true; t.low = true; width[i] = width_of(name, method) } else if is_icon(node) { t.gone = true }
+                }
+                t.yields = !t.named && t.flow > 0 && names[i] == t.flow
+                if t.low { t.wide = width[i] + (if row && t.flow > 1 { gap_x(px0(node.box.gap_col)).to_u64() * (t.flow - 1).to_u64() } else { 0 }) }
+            }
+        }
+        let sides = sides_shown(node)
+        let around = sides.top + sides.right + sides.bottom + sides.left
+        if t.form == .Box && around > 0 {
+            let press = (node.wants & native.WANTS_PRESS) != 0
+            let whole = around == 4
+            // A frame needs content worth framing; around a field it is the field's own look.
+            let framed = if t.low && t.kids > 0 { !press && (t.field || node.parent == 0 || (sides.top + sides.bottom == 0)) } else { true }
+            if framed && !(t.kids == 0 && whole && !(h is .Some(x) && x >= 32.0)) { t.border = sides } else { t.outlined = whole }
+        }
+        if t.form == .Leaf && around > 0 {
+            if t.low && !t.field { t.outlined = around == 4 } else { t.border = sides }
+        }
+        if cells.few && i > 0 && node.parent == 0 && !fills(node) && t.form == .Box { t.border = Edges { top: 1, right: 1, bottom: 1, left: 1 } }
+        t.chip = t.low && t.border == (Edges {})
+        if t.low {
+            t.wide += (space_x(px0(node.box.padding.left)) + space_x(px0(node.box.padding.right))).to_u64()
+        }
+        if !float { match node.content { .Text(x) => t.wordy = x.spans.len() > 0, .Field(_) | .Control(_) => t.wordy = true, _ => if t.sign != 0 || t.named { t.wordy = true } } }
+        out[i] = t
+        if i > 0 && node.parent != 0 {
+            let p = parents[i]
+            if out[p].end < t.end { out[p].end = t.end }
+            if t.gone { less[p] = true }
+            if gone || t.gone { continue }
+            out[p].kids += 1
+            if t.form is .Line { .. } || t.form == .Dot { lines[p] += 1 }
+            if !float {
+                if t.wordy { out[p].wordy = true }
+                if t.named || t.yields { names[p] += 1 }
+                out[p].flow += 1
+                if !t.low { all_low[p] = false }
+                width[p] += t.wide
+                if t.soft { out[p].soft = true }
+            }
+            if t.field { out[p].field = true }
+        }
+    }
+    // What is filled inside of something thin is as thin as that.
+    for i in 0..n {
+        if !(nodes[i].content is .None) || out[i].gone || out[i].wordy { continue }
+        let top = nodes[i].parent == 0
+        out[i].thin = thinness(nodes[i], if top { Thin.No } else { out[parents[i]].thin })
+        if out[i].thin == .No { continue }
+        out[i].low = true
+        let inside = !top && out[parents[i]].thin != .No && out[i].form == .Box
+        if inside && drawn_bg(nodes[i]) && out[i].kids == 0 {
+            let of = if out[i].thin == .Flat { px0(nodes[parents[i]].box.height) } else { px0(nodes[parents[i]].box.width) }
+            out[i].form = .Line { down: out[i].thin == .Upright, heavy: of >= HEAVY }
+        } else if out[i].form == .Box && drawn_bg(nodes[i]) { out[i].form = .Line { down: out[i].thin == .Upright, heavy: true } }
+    }
+    for i in 0..n {
+        if nodes[i].parent == 0 || nodes[i].box.position != .Absolute || !(out[i].form is .Line { down: false, .. }) { continue }
+        if out[parents[i]].wordy { out[i].over = if px0(nodes[i].box.height) < 2.0 { 1 } else { 2 } }
+    }
+    out
+}
+
+/// Whether a box is thinner than a cell by its own size, or because it fills one that is.
+priv fn thinness(n: native.Node, around: Thin) -> Thin {
+    let w = px(n.box.width)
+    let h = px(n.box.height)
+    let flat = h is .Some(b) && b > 0.0 && b < THIN && !(w is .Some(a) && a <= b)
+    let upright = w is .Some(a) && a > 0.0 && a < THIN && !(h is .Some(b) && b <= a)
+    if flat { return .Flat }
+    if upright { return .Upright }
+    if around == .Flat && h.is_none() { return .Flat }
+    if around == .Upright && w.is_none() { return .Upright }
+    .No
+}
+
+priv fn side(w: layout.Length, c: style.Color) -> i64 { if px0(w) > 0.0 && !c.is_clear() { 1 } else { 0 } }
+
+/// A length across or down, to whole columns or rows. Percentages stay.
+priv fn cells_in(l: layout.Length, by: f64) -> layout.Length { match l { .Px(x) => .Px(nearest(x / by)), other => other } }
+
+priv fn at_least(l: layout.Length, least: f64) -> layout.Length {
+    match l { .Px(x) => .Px(std.f64.max(x, least)), other => other }
+}
+
+priv fn inset_x(l: layout.Length, chip: bool, tight: bool) -> layout.Length {
+    match l {
+        .Px(x) => {
+            let c = space_x(x)
+            if tight && x >= 4.0 && c < 1.0 { c = 1.0 }
+            .Px(if chip && c > 1.0 { 1.0 } else { c })
+        }
+        other => other
+    }
+}
+
+/// A margin; a negative one keeps its sign, as for things that overlap.
+priv fn margin_x(l: layout.Length, by: f64) -> layout.Length { match l { .Px(x) => .Px(if x < 0.0 { nearest(x / by) } else { space_x(x) }), other => other } }
+priv fn margin_y(l: layout.Length, by: f64, framed: bool) -> layout.Length { match l { .Px(x) => .Px(if x < 0.0 { nearest(x / by) } else { gap_y(x, framed) }), other => other } }
+
+priv fn bound(b: layout.Bound, across: bool, by: f64) -> layout.Bound {
+    match b { .Px(x) => if across { .Px(nearest(x / by)) } else { .Auto }, other => other }
+}
+
+/// A column or a row of a grid. A row is as high as what is in it, whatever was chosen for text of
+/// about 20 points.
+priv fn track(t: layout.Track, across: bool, by: f64) -> layout.Track {
+    match t {
+        .Px(x) => if across { .Px(nearest(x / by)) } else { .Auto }
+        .MinMax { min, max_fr } => .MinMax { min: nearest(min / by), max_fr }
+        .Between { min, max } => .Between { min: bound(min, across, by), max: bound(max, across, by) }
+        .FitContent(l) => .FitContent(cells_in(l, by))
+        other => other
+    }
+}
+
+priv fn tracks(list: Vec<layout.Track>, across: bool, by: f64) -> Vec<layout.Track> { [track(t, across, by) for t in list] }
+
+priv fn repeated(r: Option<layout.Repeat>, across: bool, by: f64) -> Option<layout.Repeat> {
+    match r { .Some(x) => .Some(layout.Repeat { at: x.at, tracks: tracks(x.tracks, across, by), fit: x.fit }), .None => .None }
+}
+
+/// Where a node stands: whether a border goes around it further out, and whether its siblings are
+/// above and below it.
+@derive(Copy) pub struct Setting { pub framed: bool = false, pub column: bool = true }
+
+/// The style of a node, with all lengths in cells of `size` points.
+pub fn in_cells(node: native.Node, t: Trait, at: Setting, size: layout.Size) -> layout.Style {
+    let s = node.box.clone()
+    if t.gone { s.display = .None; return s }
+    let bordered = t.border != (Edges {})
+    let filled = drawn_bg(node)
+    let float = s.position == .Absolute
+    s.border = layout.Edges {
+        top: .Px(t.border.top.to_f64()), right: .Px(t.border.right.to_f64())
+        bottom: .Px(t.border.bottom.to_f64()), left: .Px(t.border.left.to_f64())
+    }
+    let tight = filled || bordered || t.outlined
+    s.padding.left = inset_x(s.padding.left, t.chip, tight)
+    s.padding.right = inset_x(s.padding.right, t.chip, tight)
+    if t.low {
+        s.padding.top = .Px(0.0)
+        s.padding.bottom = .Px(0.0)
+    } else {
+        s.padding.top = match s.padding.top { .Px(x) => .Px(space_y(x)), other => other }
+        s.padding.bottom = match s.padding.bottom { .Px(x) => .Px(space_y(x)), other => other }
+    }
+    // What is meant to be seen at the bar's side needs a column of its own.
+    if node.content is .Scroll(a) && a.bars && a.y && t.border.right == 0 && px0(s.padding.right) == 0.0 { s.padding.right = .Px(1.0) }
+    s.margin = layout.Edges { top: margin_y(s.margin.top, size.h, at.framed), right: margin_x(s.margin.right, size.w), bottom: margin_y(s.margin.bottom, size.h, at.framed), left: margin_x(s.margin.left, size.w) }
+    s.gap_col = match s.gap_col { .Px(x) => .Px(gap_x(x)), other => other }
+    s.gap_row = match s.gap_row { .Px(x) => .Px(gap_y(x, at.framed || bordered)), other => other }
+    s.inset = layout.Edges { top: cells_in(s.inset.top, size.h), right: cells_in(s.inset.right, size.w), bottom: cells_in(s.inset.bottom, size.h), left: cells_in(s.inset.left, size.w) }
+    let text = node.content is .Text(_)
+    s.width = if text { match s.width { .Px(x) => .Px(ceiling(x / size.w)), other => other } } else { cells_in(s.width, size.w) }
+    s.min_width = cells_in(s.min_width, size.w)
+    s.max_width = if text { match s.max_width { .Px(x) => .Px(ceiling(x / size.w)), other => other } } else { cells_in(s.max_width, size.w) }
+    // A basis is a length along the parent's main axis.
+    s.basis = if at.column { cells_in(s.basis, size.h) } else { cells_in(s.basis, size.w) }
+    // The words in a small box, such as initials or a number, and those on a control are to be read
+    // even if it was meant for smaller letters.
+    if t.low && t.wide > 0 && !text && s.width is .Px(w) && w >= 1.0 && (w < SMALL || node.content is .Control(_)) {
+        s.width = .Px(std.f64.max(w, t.wide.to_f64() + (t.border.left + t.border.right).to_f64()))
+    }
+    if t.sign != 0 {
+        s.width = at_least(s.width, 1.0)
+        s.height = .Px(1.0)
+        return s
+    }
+    if t.named {
+        // A square button has no room left beside its icon.
+        if tight && px0(s.padding.left) == 0.0 { s.padding.left = .Px(1.0); s.padding.right = .Px(1.0) }
+        s.width = .Px(t.wide.to_f64() + std.f64.max(px0(s.padding.left) + px0(s.padding.right) - space_x(px0(node.box.padding.left)) - space_x(px0(node.box.padding.right)), 0.0))
+        s.min_width = .Px(3.0)
+        s.shrink = GIVES
+        s.max_width = .Auto
+        s.height = .Px(1.0)
+        s.min_height = .Auto
+        s.max_height = .Auto
+        return s
+    }
+    match t.form {
+        .Dot => { s.width = at_least(s.width, 1.0); s.height = .Px(1.0); return s }
+        .Line { down, .. } => {
+            if down { s.width = .Px(1.0); s.height = cells_in(s.height, size.h) } else { s.height = .Px(1.0); s.width = at_least(s.width, 1.0) }
+            s.min_height = cells_in(s.min_height, size.h)
+            return s
+        }
+        _ => {}
+    }
+    if t.thin == .Flat { s.height = .Px(1.0); s.min_height = .Auto; s.max_height = .Auto; return s }
+    if t.thin == .Upright { s.width = .Px(1.0); s.min_width = .Auto; s.max_width = .Auto; s.height = cells_in(s.height, size.h); return s }
+    if t.yields { s.shrink = GIVES; s.min_width = .Px(3.0) }
+    // Heights that were chosen for lines of text around 20 points high mean nothing here: the
+    // content says how many rows it takes. They count where nothing inside asks for room.
+    let own = match node.content {
+        .Scroll(_) | .Image(_) | .Canvas { .. } => true
+        .Field(f) => f.multiline
+        .Text(_) | .Control(_) => false
+        .None => t.flow == 0 || (!t.wordy && px0(s.height) >= TALL) || (t.soft && !t.low) || (px(s.height) is .Some(h) && h == 0.0)
+    }
+    if node.content is .Scroll(_) && s.grow == 0.0 && !float && px(s.height) is .Some(h) && h > 0.0 {
+        s.max_height = cells_in(s.height, size.h)
+        s.height = .Auto
+        s.min_height = .Auto
+    } else if own {
+        s.height = cells_in(s.height, size.h)
+        s.min_height = cells_in(s.min_height, size.h)
+        s.max_height = cells_in(s.max_height, size.h)
+        if t.kids == 0 && drawn_bg(node) && px(node.box.height) is .Some(h) && h > 0.0 { s.height = at_least(s.height, 1.0) }
+    } else {
+        if px(s.height).is_some() { s.height = .Auto }
+        s.min_height = if s.min_height is .Px(_) { .Auto } else { s.min_height }
+        // A limit holds for every box: a menu that is to stay on the screen, for example.
+        s.max_height = if s.max_height is .Px(h) { .Px(std.f64.max(nearest(h / size.h), 1.0)) } else { s.max_height }
+    }
+    if (node.wants & native.WANTS_PRESS) != 0 && !(s.height is .Px(_)) && !(s.min_height is .Px(_)) { s.min_height = .Px(1.0) }
+    // Rows of text cannot get lower than their text.
+    if at.column && !t.soft { s.shrink = 0.0 }
+    if s.grid is .Some(b) {
+        let g = b.get()
+        let next = layout.Grid {
+            cols: tracks(g.cols, true, size.w), rows: tracks(g.rows, false, size.h), flow_col: g.flow_col, dense: g.dense
+            repeat_cols: repeated(g.repeat_cols, true, size.w), repeat_rows: repeated(g.repeat_rows, false, size.h)
+            auto_cols: tracks(g.auto_cols, true, size.w), auto_rows: tracks(g.auto_rows, false, size.h)
+        }
+        s.grid = .Some(Box.new(move next))
+    }
+    s
+}
+
+// ---- for the layout of the core ----
+
+priv fn scaled_by(mut l: layout.Length, by: f64) { if l is .Px(x) { l = .Px(x * by) } }
+priv fn edges_by(mut e: layout.Edges, size: layout.Size) {
+    scaled_by(mut e.top, size.h)
+    scaled_by(mut e.right, size.w)
+    scaled_by(mut e.bottom, size.h)
+    scaled_by(mut e.left, size.w)
+}
+priv fn bound_by(b: layout.Bound, by: f64) -> layout.Bound { match b { .Px(x) => .Px(x * by), other => other } }
+priv fn tracks_by(mut list: Vec<layout.Track>, by: f64) {
+    for t in mut list {
+        t = match t {
+            .Px(x) => .Px(x * by)
+            .MinMax { min, max_fr } => .MinMax { min: min * by, max_fr }
+            .Between { min, max } => .Between { min: bound_by(min, by), max: bound_by(max, by) }
+            .FitContent(l) => { let to = l; scaled_by(mut to, by); .FitContent(to) }
+            other => other
+        }
+    }
+}
+
+/// Brings a style from cells to points.
+priv fn in_points(mut s: layout.Style, size: layout.Size, column: bool) {
+    scaled_by(mut s.width, size.w)
+    scaled_by(mut s.min_width, size.w)
+    scaled_by(mut s.max_width, size.w)
+    scaled_by(mut s.height, size.h)
+    scaled_by(mut s.min_height, size.h)
+    scaled_by(mut s.max_height, size.h)
+    scaled_by(mut s.basis, if column { size.h } else { size.w })
+    scaled_by(mut s.gap_col, size.w)
+    scaled_by(mut s.gap_row, size.h)
+    edges_by(mut s.margin, size)
+    edges_by(mut s.padding, size)
+    edges_by(mut s.border, size)
+    edges_by(mut s.inset, size)
+    // A bar has the column that `in_cells` keeps for it.
+    s.scrollbar = 0.0
+    if s.grid is .Some(b) {
+        let g = b.get().clone()
+        tracks_by(mut g.cols, size.w)
+        tracks_by(mut g.auto_cols, size.w)
+        tracks_by(mut g.rows, size.h)
+        tracks_by(mut g.auto_rows, size.h)
+        if g.repeat_cols is .Some(r) { let to = r.clone(); tracks_by(mut to.tracks, size.w); g.repeat_cols = .Some(move to) }
+        if g.repeat_rows is .Some(r) { let to = r.clone(); tracks_by(mut to.tracks, size.h); g.repeat_rows = .Some(move to) }
+        s.grid = .Some(Box.new(move g))
+    }
+}
+
+/// How an overlay is tied to its place: whole cells apart, and up to the edges of the screen. At a point
+/// it stands beside the cell that the point is in.
+fn moored(a: native.Anchor, size: layout.Size) -> native.Anchor {
+    let to = a
+    to.margin = 0.0
+    if a.side is .Left | .Right {
+        to.gap = (if a.gap < 0.0 { nearest(a.gap / size.w) } else { gap_x(a.gap) }) * size.w
+        to.along = nearest(a.along / size.h) * size.h
+    } else {
+        // A few points of distance are no row, but keep neighbours apart in a line.
+        to.gap = nearest(a.gap / size.h) * size.h
+        to.along = nearest(a.along / size.w) * size.w
+    }
+    if a.at_point {
+        let col = cell_of(a.point.x / size.w) + (if a.side == .Right { 1 } else { 0 })
+        let row = cell_of(a.point.y / size.h) + (if a.side is .Bottom | .Center { 1 } else { 0 })
+        to.point = layout.Point { x: col.to_f64() * size.w, y: row.to_f64() * size.h }
+    }
+    to
+}
+
+/// The columns that a length takes when `room` are there, if it says.
+priv fn known(l: layout.Length, room: f64) -> Option<f64> { match l { .Px(x) => .Some(x), .Percent(p) => .Some(p * room), .Auto => .None } }
+
+priv fn is_row(s: layout.Style) -> bool { s.dir is .Row | .RowReverse && s.display == .Flex }
+
+/// Makes the gaps of rows that are too long smaller, before their texts have to give way. `room` is how
+/// many columns the window has. A box whose size is not known here counts as wide as it can be, so a row is
+/// never made smaller without need.
+priv fn give_gaps(nodes: Vec<native.Node>, kinds: Vec<Trait>, parents: Vec<u64>, mut styles: Vec<native.Fitted>, room: f64) {
+    let n = nodes.len()
+    // The columns inside of each node, and what is left of a row's for children that do not say their width.
+    let inner: Vec<f64> = Vec.with_capacity(n)
+    let taken: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        if i == 0 || nodes[i].parent == 0 || nodes[i].box.position == .Absolute || kinds[i].gone { continue }
+        let p = parents[i]
+        if is_row(styles[p].box) && styles[i].box.width is .Px(w) { taken[p] += w }
+    }
+    for i in 0..n {
+        let s = styles[i].box
+        let top = i == 0 || nodes[i].parent == 0
+        let around = if top { room } else { inner[parents[i]] }
+        let own = known(s.width, around)
+        if own.is_none() && !top && is_row(styles[parents[i]].box) && s.position != .Absolute { around -= taken[parents[i]] }
+        let w = std.f64.max((own ?? around) - px0(s.margin.left) - px0(s.margin.right), 0.0)
+        if known(s.max_width, around) is .Some(most) { w = std.f64.min(w, most) }
+        w = std.f64.max(w - px0(s.border.left) - px0(s.border.right) - px0(s.padding.left) - px0(s.padding.right), 0.0)
+        // What scrolls sideways has all the room it wants.
+        if nodes[i].content is .Scroll(a) && a.x { w = FAR }
+        inner.push(w)
+        let t = kinds[i]
+        if t.low && t.flow > 1 && is_row(s) && s.wrap == .None && s.gap_col is .Px(g) && g > 1.0 {
+            let needs = t.wide.to_f64() - (space_x(px0(nodes[i].box.padding.left)) + space_x(px0(nodes[i].box.padding.right)))
+            if needs > w { styles[i].box.gap_col = .Px(1.0) }
+        }
+    }
+}
+
+/// The styles of a tree as they are laid out in cells, for a window `width` points wide.
+pub fn fitted_styles(nodes: Vec<native.Node>, cells: Cells, width: f64, mut out: Vec<native.Fitted>) {
+    let n = nodes.len()
+    let parents: Vec<u64> = [if nodes[i].parent == 0 { 0 } else { nodes[i].up } for i in 0..n]
+    let kinds = traits(nodes, parents, cells, signs())
+    let framed: Vec<bool> = Vec.with_capacity(n)
+    let columns: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let top = nodes[i].parent == 0
+        let p = parents[i]
+        let column = top || nodes[p].box.dir is .Column | .ColumnReverse
+        let around = !top && framed[p]
+        out.push(native.Fitted {
+            box: in_cells(nodes[i], kinds[i], Setting { framed: around, column }, cells.size)
+            anchor: match nodes[i].anchor { .Some(a) => .Some(moored(a, cells.size)), .None => .None }
+        })
+        framed.push(kinds[i].border.left + kinds[i].border.right > 0 || around)
+        columns.push(column)
+    }
+    give_gaps(nodes, kinds, parents, mut out, width / cells.size.w)
+    for i in 0..n { in_points(mut out[i].box, cells.size, columns[i]) }
+}

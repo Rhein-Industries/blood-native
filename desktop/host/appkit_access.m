@@ -238,13 +238,20 @@ BOOL bn_ask_for_more(BNView *v, BOOL more) {
     NSRange range;          /* of what is shown; empty if it was cut away */
 }
 @end
+static NSArray<BNSpan *> *spans_in(BNView *v);
 @implementation BNSpan
+/* An assistive tool keeps the element while the text goes on changing. Returns the view, unless the
+ * part is no longer there. */
+- (BNView *)now {
+    BNView *v = owner;
+    return v && [spans_in(v) indexOfObjectIdenticalTo:self] != NSNotFound ? v : nil;
+}
 - (BOOL)isAccessibilityElement { return YES; }
 - (NSAccessibilityRole)accessibilityRole { return link ? NSAccessibilityLinkRole : NSAccessibilityStaticTextRole; }
 - (NSString *)accessibilityRoleDescription { return NSAccessibilityRoleDescription(self.accessibilityRole, nil); }
-- (NSString *)accessibilityLabel { return link ? words : nil; }
-- (id)accessibilityValue { return link ? nil : words; }
-- (NSURL *)accessibilityURL { return link ? [NSURL URLWithString:link] : nil; }
+- (NSString *)accessibilityLabel { [self now]; return link ? words : nil; }
+- (id)accessibilityValue { [self now]; return link ? nil : words; }
+- (NSURL *)accessibilityURL { [self now]; return link ? [NSURL URLWithString:link] : nil; }
 - (id)accessibilityParent {
 #ifdef GNUSTEP
     return owner;
@@ -255,16 +262,16 @@ BOOL bn_ask_for_more(BNView *v, BOOL more) {
 }
 - (id)accessibilityWindow { return owner.window; }
 - (id)accessibilityTopLevelUIElement { return owner.window; }
-- (BOOL)isAccessibilityEnabled { BNView *v = owner; return v && bn_enabled(v); }
+- (BOOL)isAccessibilityEnabled { BNView *v = [self now]; return v && bn_enabled(v); }
 /* One that was cut away is where the text is. */
 - (NSRect)accessibilityFrame {
-    BNView *v = owner;
+    BNView *v = [self now];
     if (!v || !v->text) return NSZeroRect;
     NSRect in = bn_inside(v), r = range.length ? NSOffsetRect([v->text boxOf:range], in.origin.x, in.origin.y) : v.bounds;
     return bn_on_screen(v, r);
 }
 - (BOOL)accessibilityPerformPress {
-    BNView *v = owner;
+    BNView *v = [self now];
     return link && v && bn_enabled(v) && bn_reached(v) && bn_press_link(v, link);
 }
 @end
@@ -297,9 +304,9 @@ static NSArray<BNSpan *> *links_in(BNView *v) {
     return out;
 }
 
-/* Whether it is told part by part. A text with a role of its own, such as a heading, is one element
- * that has its links inside. */
-static BOOL in_parts(BNView *v) { return !v->access.one && v->text && v->text->has_links && plain(v->access.role) && !v->access_label.length; }
+/* Whether it is told part by part. A text with a role of its own, such as a heading, and one that the app
+ * says more about, is one element that has its links inside. */
+static BOOL in_parts(BNView *v) { return !v->access.one && v->text && v->text->has_links && plain(v->access.role) && !v->access_label.length && !v->access_hint.length && !v->access_more.length && !v->access_value.length; }
 
 /* Attributes that WebKit has and AppKit declares nothing for. VoiceOver knows them. */
 static id web_attribute(BNView *v, NSString *name) {
@@ -407,6 +414,7 @@ static BOOL link_under(BNView *v, NSPoint on_screen) {
     if (self == bn_stage) return elements(in_reach());
     if (access.hidden || access.one) return @[];
     if (in_parts(self)) return spans_in(self);
+    if (text && links_in(self).count) return links_in(self);
     if (!folds(self) || !self.isAccessibilityElement) return [super accessibilityChildren];
     NSMutableArray *out = [NSMutableArray array];
     collect_controls(self, out);

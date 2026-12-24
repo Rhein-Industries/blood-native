@@ -37,7 +37,7 @@ Package {
     deps: [
         Dep { name: "native" }
         Dep { name: "desktop", allow_ffi: true }
-        Dep { name: "base" }
+        Dep { name: "base", caps: [.Env], allow_ffi: true }
         Dep { name: "style" }
     ]
     test_deps: [Dep { name: "rig" }]
@@ -48,7 +48,7 @@ Package {
 |---|---|
 | `native` | The view, events and messages. Pure Blood, no platform code. |
 | `desktop` | Opens the window and runs the app. It calls C, which `allow_ffi` permits. |
-| `base` | Components: buttons, inputs, menus, dialogs and many more. |
+| `base` | Components: buttons, inputs, menus, dialogs and many more. Its terminal calls C and reads the environment, which `allow_ffi` and `caps` permit. |
 | `style` | Colors, sizes and looks. |
 | `rig` | Runs an app without a window, for tests. |
 

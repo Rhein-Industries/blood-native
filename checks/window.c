@@ -549,8 +549,23 @@ static void own_font(void) {
     if (w2 < 110) fprintf(stderr, "      %d points wide, then %d; measured %g, then %g\n", w, w2, was, now);
     check(w < 40 && w2 > 110 && w2 < 125 && now == 120 && h >= 13 && h <= 15, "a text has a font from a file of the app, also one that was there before");
     check(after > MAX(before, 0), "and the app is told to measure again");
-    begin(); tell(BN_OP_FONT); str("/nowhere.ttf"); end();
-    check(told_fonts() < 0, "a file without a font changes nothing");
+    begin(); tell(BN_OP_FONT); str("/nowhere.ttf"); tell(BN_OP_FONT); str(g_get_tmp_dir()); tell(BN_OP_FONT); str("/etc/passwd"); tell(BN_OP_FONT); str(path); end();
+    check(told_fonts() < 0, "a file without a font changes nothing, nor does one that is there already");
+    /* The user installs a font, upon which GTK reads those of the system again. */
+    char *dir = g_build_filename(g_get_user_data_dir(), "fonts", NULL), *new = g_build_filename(dir, "bn-another.ttf", NULL);
+    g_mkdir_with_parents(dir, 0700);
+    g_file_get_contents(path, (char **)&data, &n, NULL);
+    /* Fontconfig looks at the time of the folder, in seconds. */
+    g_usleep(1100000);
+    g_file_set_contents(new, (const char *)data, (gssize)n, NULL);
+    g_free(data);
+    g_object_set(gtk_settings_get_default(), "gtk-fontconfig-timestamp", 4711u, NULL);
+    double again = told_fonts();
+    letters_now(&w2, &h, &now);
+    check(again > after && w2 > 110 && now == 120, "and it stays when a font is installed on the system");
+    g_remove(new);
+    g_free(new);
+    g_free(dir);
     begin(); remove_it(1); end();
     drain(50);
     g_remove(path);

@@ -17,6 +17,7 @@ static gint64 started;
 static guint64 births, known; /* views made so far, and before the update at hand */
 static gboolean shown, frame_asked;
 static guint fonts;         /* how often the system's fonts changed */
+static gboolean fonts_added; /* by the update at hand */
 static int stage_w, stage_h;
 
 /* Deeper trees than this are refused: GTK draws and measures them by recursion. */
@@ -195,9 +196,12 @@ void bn_root_resized(int w, int h) {
 
 static void on_surroundings(GObject *o, GParamSpec *p, gpointer data) { (void)o, (void)p, (void)data; push_env(); }
 
-static void fonts_changed(void) {
+/* `anew` if there are other files. */
+static void fonts_changed(gboolean anew) {
     if (!views) return;
     fonts++;
+    fonts_added = FALSE;
+    if (anew) bn_load_fonts();
     bn_pango_reset();
     GHashTableIter i;
     gpointer v;
@@ -208,11 +212,11 @@ static void fonts_changed(void) {
     push_env();
 }
 
-static void on_fonts(GObject *o, GParamSpec *p, gpointer data) { (void)o, (void)p, (void)data; fonts_changed(); }
+static void on_fonts(GObject *o, GParamSpec *p, gpointer data) { (void)o, (void)data; fonts_changed(strcmp(p->name, "gtk-fontconfig-timestamp") == 0); }
 
 static const char *const look_settings[] = {"notify::gtk-application-prefer-dark-theme", "notify::gtk-theme-name", "notify::gtk-enable-animations"};
 static const char *const window_states[] = {"notify::is-active", "notify::maximized", "notify::fullscreened"};
-static const char *const font_settings[] = {"notify::gtk-font-name", "notify::gtk-xft-dpi", "notify::gtk-xft-antialias", "notify::gtk-xft-hinting", "notify::gtk-xft-hintstyle", "notify::gtk-xft-rgba", "notify::gtk-hint-font-metrics", "notify::gtk-font-rendering"};
+static const char *const font_settings[] = {"notify::gtk-font-name", "notify::gtk-xft-dpi", "notify::gtk-xft-antialias", "notify::gtk-xft-hinting", "notify::gtk-xft-hintstyle", "notify::gtk-xft-rgba", "notify::gtk-hint-font-metrics", "notify::gtk-font-rendering", "notify::gtk-fontconfig-timestamp"};
 
 /* GTK does not say whether the desktop is dark; the settings portal does. */
 static GDBusConnection *bus;
@@ -622,7 +626,7 @@ static void apply(BnIn *in, uint8_t op) {
         break;
     }
     case BN_OP_WINDOW: { uint8_t flags = bn_u8(in); float w = bn_f32(in), h = bn_f32(in); if (in->bad) break; bn_window_options(flags, w, h); push_env(); break; }
-    case BN_OP_FONT: { char *path = bn_dup(bn_str(in)); if (!in->bad && bn_add_font(path)) fonts_changed(); g_free(path); break; }
+    case BN_OP_FONT: { char *path = bn_dup(bn_str(in)); if (!in->bad && bn_add_font(path)) fonts_added = TRUE; g_free(path); break; }
     default: break; /* from a later version of the core */
     }
 }
@@ -644,6 +648,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
         in.bad |= part.bad;
     }
     place_fresh();
+    if (fonts_added) fonts_changed(TRUE);
     bn_update_reach();
     bn_link_views();
     if (whole) bn_read_out(known);

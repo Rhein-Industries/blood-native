@@ -280,7 +280,10 @@ uint32_t bn_selection_of(PangoLayout *l);
 float bn_text_at(PangoLayout *l);
 PangoContext *bn_pango(void);
 void bn_pango_reset(void);
+/* Whether there is a font in the file that was not added yet. It is there after bn_load_fonts, which is to be called
+ * again when the system's fonts change. */
 gboolean bn_add_font(const char *path);
+gboolean bn_load_fonts(void);
 /* The style sheet has something for the window, too, and is made for the first text field otherwise. */
 void bn_need_sheet(void);
 /* The style sheet's rules for a text widget with this style, for a label with this color behind what is

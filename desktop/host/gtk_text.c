@@ -28,12 +28,34 @@ PangoContext *bn_pango(void) {
 
 void bn_pango_reset(void) { g_clear_object(&pango); g_clear_object(&pango_ways[0]); g_clear_object(&pango_ways[1]); }
 
-gboolean bn_add_font(const char *path) {
-    /* For this program alone. What is there already is not added again. */
-    if (!FcConfigAppFontAddFile(NULL, (const FcChar8 *)path)) { g_warning("there is no font in %s", path); return FALSE; }
+static GPtrArray *own_fonts; /* the files that the app added, in order */
+
+/* Gives GTK the system's fonts of now and the app's. The set of fonts in use is never changed, as Pango looks for fonts
+ * in it on threads of its own; and GTK starts over with a new one when a font is installed, without the app's. */
+gboolean bn_load_fonts(void) {
     PangoFontMap *all = pango_cairo_font_map_get_default();
-    if (PANGO_IS_FC_FONT_MAP(all)) pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(all));
+    if (!own_fonts || !own_fonts->len || !PANGO_IS_FC_FONT_MAP(all)) return FALSE;
+    FcConfig *now = FcInitLoadConfigAndFonts();
+    if (!now) return FALSE;
+    for (guint i = 0; i < own_fonts->len; i++) FcConfigAppFontAddFile(now, own_fonts->pdata[i]);
+    pango_fc_font_map_set_config(PANGO_FC_FONT_MAP(all), now);
+    FcConfigDestroy(now);
     return TRUE;
+}
+
+gboolean bn_add_font(const char *path) {
+    char *whole = g_canonicalize_filename(path, NULL);
+    if (!own_fonts) own_fonts = g_ptr_array_new_with_free_func(g_free);
+    gboolean known = g_ptr_array_find_with_equal_func(own_fonts, whole, g_str_equal, NULL), good = FALSE;
+    if (!known && g_file_test(whole, G_FILE_TEST_IS_REGULAR)) {
+        FcFontSet *in = FcFontSetCreate();
+        good = in && FcFileScan(in, NULL, NULL, NULL, (const FcChar8 *)whole, FcFalse) && in->nfont > 0;
+        if (in) FcFontSetDestroy(in);
+    }
+    if (good) { g_ptr_array_add(own_fonts, whole); return TRUE; }
+    if (!known) g_warning("there is no font in %s", path);
+    g_free(whole);
+    return FALSE;
 }
 
 static void add(PangoAttrList *list, PangoAttribute *a, guint from, guint to) {

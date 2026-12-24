@@ -56,7 +56,7 @@ scripts/check.sh
 | All tests, in parts, for 8 GB of memory | `scripts/test.py` |
 | Real widgets of this platform, on Linux without a display through Xvfb | `blood build checks.main -o checks-app`, then run it |
 
-If you changed the GTK host, run `checks/host.sh` as well. It needs Clang's sanitizers.
+If you changed the GTK host, run `checks/host.sh` as well. It needs Clang's sanitizers: `libclang-rt-18-dev` on Ubuntu 24.04.
 
 A `skipped` or `refused` test counts as a failure. Do not run two `blood` commands at once in one checkout.
 

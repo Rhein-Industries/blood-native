@@ -39,6 +39,9 @@ pub fn on_timer(mut s: Timer, move msg: TimerMsg, mut cx: native.Cx<TimerMsg>) {
 }
 ```
 
+Each tick counts from the one before, so such a clock falls behind a little. To show the time that passed, store
+`cx.env.now` at the start and take the difference.
+
 A message that was sent cannot be taken back. `run` tells an old tick from a new one: without it, Stop and Start
 within a second would leave two clocks running. The same number helps wherever only the newest answer counts, such
 as a search that waits until the user stops typing.
@@ -123,8 +126,8 @@ fn is_prime(n: u64) -> bool {
 Reading a large file or asking a server cannot be cut into slices. For that, run a task beside the window. The two talk
 in **posts**: a name and some bytes.
 
-- `cx.post("primes", bytes)` hands a post to whatever is outside the window.
-- `v.post("primes")` in `draw` gives the post that has come back, if one has. Turn it into a message there.
+- `cx.post("slow", bytes)` hands a post to whatever is outside the window.
+- `v.post("slow")` in `draw` gives the post that has come back, if one has. Turn it into a message there.
 - `desktop.run_in` runs the app with a layer around it that you write, a `native.Outside`. It takes the posts of
   the app and hands over the answers.
 

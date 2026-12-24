@@ -94,6 +94,12 @@ static inline double bn_f64(BnIn *in) {
     memcpy(&v, bn_take(in, 8), 8);
     return v - v == 0 ? v : 0;
 }
+/* One that may also be infinite, which stands for an end that is open. */
+static inline double bn_end(BnIn *in) {
+    double v;
+    memcpy(&v, bn_take(in, 8), 8);
+    return v == v ? v : 0;
+}
 static inline BnStr bn_str(BnIn *in) {
     BnStr s = {"", bn_u32(in)};
     const uint8_t *p = s.len ? bn_take(in, s.len) : NULL;
@@ -290,7 +296,7 @@ static inline BnAccess bn_access(BnIn *in) {
     if (f & 256) a.level = bn_u32(in);
     if (f & 512) { a.position = bn_u32(in); a.count = bn_u32(in); }
     a.ranged = (f & 1024) != 0;
-    if (a.ranged) { a.now = bn_f64(in); a.min = bn_f64(in); a.max = bn_f64(in); }
+    if (a.ranged) { a.now = bn_f64(in); a.min = bn_end(in); a.max = bn_end(in); }
     if (f & 2048) { a.described_by = bn_u64(in); a.controls = bn_u64(in); a.active = bn_u64(in); }
     return a;
 }

@@ -584,6 +584,7 @@ static BOOL apply(BnIn *all) {
         case BN_OP_MINIMIZE: case BN_OP_MAXIMIZE: break;
         /* iOS shows and ends apps as the user wants, and asks nobody. */
         case BN_OP_SHOW: case BN_OP_ANSWER: break;
+        case BN_OP_RESTORE: bn_set_fullscreen(NO); break;
         case BN_OP_BACK: { BOOL on = bn_u8(in) != 0; if (!in->bad) bn_want_back(on); break; }
         case BN_OP_APPEARANCE: { uint8_t look = bn_u8(in); if (!in->bad) bn_set_appearance(look); break; }
         case BN_OP_ANNOUNCE: { BOOL at_once = bn_u8(in) != 0; BnStr t = bn_str(in); if (!in->bad) bn_announce(bn_string(t), at_once); break; }

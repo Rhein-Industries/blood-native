@@ -462,10 +462,11 @@ static NSURL *keep_file(NSURL *from) {
     return [files copyItemAtURL:from toURL:to error:NULL] ? to : nil;
 }
 
-static BOOL is_text(id<UIDropSession> s) {
-    for (UIDragItem *i in s.items) if (i.itemProvider.suggestedName.length) return NO;
-    return [s canLoadObjectsOfClass:[NSString class]];
+static BOOL has_name(id<UIDropSession> s) {
+    for (UIDragItem *i in s.items) if (i.itemProvider.suggestedName.length) return YES;
+    return NO;
 }
+static BOOL is_text(id<UIDropSession> s) { return !has_name(s) && [s canLoadObjectsOfClass:[NSString class]]; }
 
 static void drop(BNView *v, id<UIDropSession> s) {
     CGPoint p = [v convertPoint:[s locationInView:bn_stage] fromView:bn_stage];
@@ -473,6 +474,15 @@ static void drop(BNView *v, id<UIDropSession> s) {
     if (is_text(s)) {
         [s loadObjectsOfClass:[NSString class] completion:^(NSArray *all) {
             if (all.count) bn_say(to, (BnEvent){.kind = BN_EV_DROP_TEXT, .a = p.x, .b = p.y, .text = [all componentsJoinedByString:@"\n"].UTF8String});
+        }];
+        return;
+    }
+    /* A link: files have a name. */
+    if (!has_name(s) && [s canLoadObjectsOfClass:[NSURL class]]) {
+        [s loadObjectsOfClass:[NSURL class] completion:^(NSArray *all) {
+            NSMutableArray<NSString *> *links = [NSMutableArray array];
+            for (NSURL *u in all) if (u.absoluteString.length) [links addObject:u.absoluteString];
+            if (links.count) bn_say(to, (BnEvent){.kind = BN_EV_DROP_TEXT, .a = p.x, .b = p.y, .text = [links componentsJoinedByString:@"\n"].UTF8String});
         }];
         return;
     }
@@ -612,7 +622,7 @@ static BOOL backs; /* the app has something to go back to; it says so once, what
 
 - (BOOL)dropInteraction:(UIDropInteraction *)i canHandleSession:(id<UIDropSession>)s {
     (void)i;
-    return [s hasItemsConformingToTypeIdentifiers:@[UTTypeData.identifier]] || [s canLoadObjectsOfClass:[NSString class]];
+    return [s hasItemsConformingToTypeIdentifiers:@[UTTypeData.identifier]] || [s canLoadObjectsOfClass:[NSString class]] || [s canLoadObjectsOfClass:[NSURL class]];
 }
 - (UIDropProposal *)dropInteraction:(UIDropInteraction *)i sessionDidUpdate:(id<UIDropSession>)s {
     (void)i;

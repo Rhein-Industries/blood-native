@@ -246,6 +246,13 @@ int main(void) {
     tell(app, (Event){.kind = BN_EV_KEY, .id = field, .a = 1, .text = "Tab\x1f" "\x1f" "Tab\x1f"});
     CHECK(control(BN_SWITCH) && focused == id_of(control(BN_SWITCH)));
 
+    /* Escape on a keyboard that is attached ends the editing. */
+    focused = field;
+    tell(app, (Event){.kind = BN_EV_FOCUS, .id = id_of(control(BN_SWITCH)), .a = 0});
+    tell(app, (Event){.kind = BN_EV_FOCUS, .id = field, .a = 1, .b = 1});
+    tell(app, (Event){.kind = BN_EV_KEY, .id = field, .a = 1, .text = "Escape\x1f" "\x1f" "Escape\x1f"});
+    CHECK(focused == 0);
+
     /* The keyboard comes up: the list ends above it. Then it goes, and the phone is turned. */
     show(app, 0, 390, 844, "59\x1f" "0\x1f" "34\x1f" "0\x1f" "336");
     CHECK(lower_edge(of_kind(BN_KIND_SCROLL)) == 844 - 336 - 16);

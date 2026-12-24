@@ -177,7 +177,6 @@ const offers = {
 export const tells = {
   location: (page) => page.host.site.here,
   data: (page) => page.data,
-  offset: (page, [at]) => String(-new Date(Number(at)).getTimezoneOffset() || 0),
   offers: (page, [what]) => (offers[what]?.() ? '1' : ''),
   say: (page, [name, isText], bytes) => (page.sockets.send(name, isText ? text.decode(bytes) : bytes) ? '1' : ''),
   unsent: (page, [name]) => String(page.sockets.unsent(name)),

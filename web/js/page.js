@@ -91,6 +91,7 @@ export class Page {
       bn_erase: (key, n) => stored((s) => s.removeItem(this.prefix + text(key, n))),
       bn_ask: (what, wn, name, nn, args, an, data, dn) => this.ask(text(what, wn), text(name, nn), unpack(bytes(args, an)), bytes(data, dn).slice()),
       bn_tell: (what, wn, args, an, data, dn, out, cap) => answer(tells[text(what, wn)](this, unpack(bytes(args, an)), bytes(data, dn)), out, cap),
+      bn_time: (what, at) => (what === 0 ? performance.now() : what === 1 ? Date.now() : -new Date(at).getTimezoneOffset() || 0),
       bn_site: (at, len) => host.site.declare(bytes(at, len).slice()),
       bn_ways: (overlays, page, asked) => { host.site.setWays(overlays >>> 0, page !== 0); host.askToLeave(asked !== 0) },
       bn_may_end: (may) => { host.mayEnd = may !== 0 },

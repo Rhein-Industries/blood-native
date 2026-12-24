@@ -162,7 +162,10 @@ export class App {
     this.exports = exports
     try {
       exports.__wasm_call_ctors?.()
+      // What it asks for already may be answered at once, and has to wait until there is an app to hear it.
+      this.busy = true
       this.handle = exports.bn_start()
+      this.busy = false
     } catch (error) {
       this.close()
       throw trapped(exports, error)

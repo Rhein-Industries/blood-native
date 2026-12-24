@@ -488,6 +488,8 @@ async function checkAround(browser) {
   const [data, env, offset] = await log(page)
   check('  and has it as long as it runs', data, '{"user":"Ada"}')
   check('it knows what surrounds it', [/^Desktop 1.0 Other (true|false) \d true (60|120)$/.test(env), offset], [true, '60 120'])
+  await act(page, 'clock')
+  check('  the clock of Blood goes, and knows the zone', await log(page), [`true true ${env.split(' ').at(-1) * 60}`])
   await act(page, 'offers')
   const [offers] = await log(page)
   check('  and what the browser offers', [offers.split(' ').length, offers.split(' ').slice(2, 7).join(' ')], [7, isChromium ? 'true true true true true' : offers.split(' ').slice(2, 7).join(' ')])

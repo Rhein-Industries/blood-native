@@ -24,7 +24,8 @@ web/build.sh my_app out     # out/ is a folder for any web server
 The rest is where it is on other platforms. `v.env()` and `v.regional()` know the languages, the time zone, the time
 of day, the size of texts, the network and whether this is a phone. `v.env().background` says that the page is hidden
 or frozen, `v.on_close` has the browser ask before unsaved work is lost, and `v.on_quit` is the last moment to save.
-Random numbers come from `std.sys.Random`.
+Random numbers come from `std.sys.Random`, and `web.Clock` is the
+clock for code that asks `std.sys.Clock`.
 
 ## Addresses
 

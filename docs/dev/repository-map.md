@@ -62,7 +62,6 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/bundler` | Turns a built program into something people can install, on macOS, Linux and Windows |
 | `packages/charts` | The charts of `plot` in an app: the theme's colors, what a chart keeps from one update to the next, moves to new data, charts from plain lists, and the words for a screen reader |
 | `packages/choices` | Choosing from options with the keyboard, the pointer or a query |
-| `packages/code` | What a code editor needs besides `editing` and `codeedit`: rows with wrapping and folds, and colors for every language, all without a window |
 | `packages/codeedit` | A code editor as a model on top of `editing`: finding and replacing, marks that follow the text, a history of selections, hovers, and a log of the changes for whatever keeps up with the text; what it shows, as numbers and pieces of text: wrapped and folded rows, colors, a gutter, scrolling; and what pops up in it: completion, snippets, signatures and hover cards |
 | `packages/css` | Reads CSS values (colors, lengths, gradients, shadows, transforms, fonts, transitions) and applies `property: value` lists to a typed `style.Style` |
 | `packages/dates` | Calendars, date and time pickers, segment fields, and dates written in 19 languages |

@@ -47,6 +47,7 @@ The library draws again and changes only the native views that differ.
 4. [State and messages](state.md): the model in full, drawing twice, keys and identity
 5. [Components](components.md): use them and write your own
 6. [Background work](background-work.md): timers, files, programs, loading, progress
+7. [The window](window.md): its keys and size, a title bar of your own, what is dropped on it
 
 Then:
 

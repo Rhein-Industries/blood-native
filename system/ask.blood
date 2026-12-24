@@ -20,7 +20,8 @@
 ///     }
 ///
 /// Every request has a `tag`, a name the app gives it, and gets one answer with the same tag:
-/// `Event.Done`, `Event.Failed` or the one its comment names. What a tag names, such as a tray icon,
+/// `Event.Done`, `Event.Failed` or the one its comment names. `Failed` has a `Refusal` that says of what kind it
+/// is: `.Unavailable` where this system has no such thing. What a tag names, such as a tray icon,
 /// changes when it is asked for again. An answer that a shortcut, a tray icon or `KeepAwake` still waits
 /// for then says what became of the latest.
 namespace system
@@ -30,7 +31,7 @@ pub enum Ask {
     /// manager or moving it to the trash, answered with `Done`.
     Files { tag: str, request: appdata.FileRequest }
     /// Opens a web page, or whatever the system opens for the URL. URLs that run code or name a file are
-    /// refused: see `appdata.admit_open_url`.
+    /// refused, as `native.Cx.open_url` does: see `appdata.admit_open_url`. `Done` says that it opened.
     OpenUrl { tag: str, url: str }
     /// A message box over the window. Answered with `Chosen`.
     Alert { tag: str, alert: Alert }
@@ -55,8 +56,9 @@ pub enum Ask {
     /// ignore it.
     Progress { tag: str, progress: Option<Progress> }
     /// Asks the person to come to the app, for something that cannot wait: its icon in the dock or taskbar
-    /// stands out until they do. Does nothing while the window has the keyboard.
-    Attention { tag: str, on: bool = true }
+    /// stands out until they do. Does nothing while the window has the keyboard. On macOS the icon jumps once,
+    /// or until they come if it is `critical`.
+    Attention { tag: str, on: bool = true, critical: bool = false }
     /// An icon in the panel. It answers `Failed` when no panel takes icons, and shows up later if one
     /// starts to. The icon is a path, the name of an icon of the desktop's theme, or empty for the app's.
     /// Of an SVG file only the shape counts: it is painted black on a light desktop and white on a dark one.
@@ -81,6 +83,58 @@ pub enum Ask {
     Recent { tag: str, change: RecentChange = .Nothing }
     /// Brings the window to the front, or hides it: a tray icon can show it again.
     ShowWindow { tag: str, show: bool = true }
+    /// Changes the window. What came of it is heard as `Window`, for the window manager may do otherwise, and
+    /// the person changes it too. A place is refused as `.Unavailable` where the desktop places windows.
+    Window { tag: str, change: WindowChange }
+    /// What the app plays, for the system's player controls and media keys: all of it each time, and nothing
+    /// to take it away. The system offers the `actions` and no others. A press is heard as `MediaPressed`.
+    Media { tag: str, metadata: Option<appdata.MediaMetadata> = .None, playback: appdata.Playback = .Stopped, actions: appdata.MediaActions = appdata.MediaActions {} }
+    /// Lets the person pick a color anywhere on the screen. Answered with `Color`.
+    PickColor { tag: str }
+    /// Opens the system's sheet for sharing with other apps and people. Answered with `ShareEnded`. Linux has
+    /// none, and then a program around the app may: see `Provider`.
+    Share { tag: str, share: Share }
+    /// Offers this address to the person's other devices nearby, where the app or the browser goes on with it,
+    /// or no longer. Only Apple's systems have this, as Handoff. The app there hears a `Link`.
+    Handoff { tag: str, url: Option<str> }
+    /// Items for the menu of the app's icon in the dock. No items take them away. Only macOS has this while an
+    /// app runs. The person's choice is heard as `MenuChosen`.
+    DockMenu { tag: str, items: Vec<menus.Item>, labels: menus.Labels = menus.Labels.english() }
+}
+
+/// What to share: a text, a link, files, or several of them.
+@derive(Eq, Show) pub struct Share {
+    /// The subject of a mail, or the heading of the sheet.
+    pub title: str = ""
+    pub text: str = ""
+    /// One that `appdata.admit_open_url` takes.
+    pub url: str = ""
+    /// Absolute paths, at most 100.
+    pub files: Vec<str> = []
+    /// What in the window the sheet points at where it is a bubble. None for the middle.
+    pub at: Option<layout.Rect> = .None
+}
+
+/// The most text that is shared, in bytes, and the most files.
+priv const SHARE_TEXT: u64 = 1048576
+priv const SHARE_FILES: u64 = 100
+
+/// Why it cannot be shared, if so.
+priv fn share_mistake(s: Share) -> Option<str> {
+    if s.text.is_empty() && s.url.is_empty() && s.files.is_empty() { return .Some("there is nothing to share") }
+    if s.text.len() > SHARE_TEXT || s.title.len() > SHARE_TEXT { return .Some("a text to share has at most $SHARE_TEXT bytes") }
+    if s.files.len() > SHARE_FILES { return .Some("at most $SHARE_FILES files are shared at once") }
+    for path in s.files { if !is_absolute(path) { return .Some("`$path` is not an absolute path") } }
+    if s.url.is_empty() { .None } else { url_mistake(s.url) }
+}
+
+/// Why the URL is not opened or given away, if so. It may come from anywhere, and the desktop runs what a
+/// `file:` URL names.
+priv fn url_mistake(url: str) -> Option<str> {
+    try {
+        appdata.admit_open_url(url)?
+        .None
+    } catch { appdata.Refused { why } => .Some(why) }
 }
 
 /// A message box: a question the app cannot go on without.
@@ -132,8 +186,13 @@ pub fn ask<Msg>(mut cx: native.Cx<Msg>, a: Ask) { cx.commands.push(.Post(a.post(
 /// it with what an app asked.
 pub fn Ask.post(a: Ask) -> native.Post { native.Post { of: POST, bytes: encode_ask(a) } }
 
-/// The request that a post brings, or none if it is not for the desktop. For a test that plays the person and
-/// the desktop, and answers with `Event.post`. What the bytes do not keep comes back plain: an empty text as
-/// none, a shortcut with this system's keys. A tray icon and a menu bar come back as none, since only
-/// the entries of their menus travel, not the items: compare such a post with `Ask.post`.
+/// The request that a post brings, or none if it is not for the desktop. For a test that plays the person and the
+/// desktop, and answers with `Event.post`. What the bytes do not keep comes back plain: an empty text as none, a
+/// shortcut with this system's keys. A tray icon, a menu bar and a menu in the dock come back as none, since only the
+/// entries of their menus travel, not the items: compare such a post with `Ask.post`.
 pub fn Ask.of(p: native.Post) -> Option<Ask> { if p.of == POST { decode_ask(p.bytes) } else { .None } }
+
+/// Whether the path is whole: from the root, or on Windows from a drive or a share.
+priv fn is_absolute(path: str) -> bool {
+    if HERE is .Windows { path.starts_with("\\\\") || (path.len() > 2 && path.byte(1) == ':' && (path.byte(2) == '\\' || path.byte(2) == '/')) } else { path.starts_with("/") }
+}

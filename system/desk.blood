@@ -3,9 +3,10 @@ namespace system
 /// The desktop behind a small C interface: `host/system_host.h`.
 pub extern service Backend {
     fn start(id: [u8], name: [u8], single: u32, args: [u8]) -> u32 = "bn_sys_start"
-    fn screen(mut size: [f64]) = "bn_sys_screen"
-    fn opened(mode: u32) = "bn_sys_opened"
+    fn displays(mut out: [u8]) -> std.ffi.CSize = "bn_sys_displays"
+    fn opened(place: [f64]) = "bn_sys_opened"
     fn window(mut place: [f64]) = "bn_sys_window"
+    fn offer(bytes: [u8]) -> u32 = "bn_sys_offer"
     fn ask(bytes: [u8]) = "bn_sys_ask"
     fn settled(waiting: u32) = "bn_sys_settled"
     fn stop() = "bn_sys_stop"
@@ -15,16 +16,19 @@ pub extern service Backend {
 
 /// Stands between a window and the desktop: hands requests to the host, answers those that are only a
 /// matter of files itself, and tells the app about links and files among what it was started with. Posts
-/// that are not for this package go on to what is around it. `program` is the file of the app, asked for
+/// that are not for this package go on to what is around it. What the desktop refuses goes to standard error,
+/// unless the app has `logs` off. `program` is the file of the app, asked for
 /// at the start: after an update took its place Linux names the old one, which is gone.
-pub layer Desk(app: view App, move program: str, launch: view appdata.Launch, mode: WindowMode): native.Outside needs {
-    desktop.Host, desktop.Bell, Backend, native.Outside, std.sys.Env, std.sys.Fs
+pub layer Desk(app: view App, move program: str, launch: view appdata.Launch, place: Placement): native.Outside needs {
+    desktop.Host, desktop.Bell, Backend, Provider, native.Outside, std.sys.Env, std.sys.Fs, std.sys.Stdio
 } {
     fn opened() {
         native.Outside.opened()
-        Backend.opened(match mode { .Normal => 0, .Maximized => 1, .FullScreen => 2 })
+        if app.starts_hidden { desktop.Host.start_hidden() }
+        let at: [f64; 3] = [mode_number(place.mode).to_f64(), place.x ?? std.f64.NAN, place.y ?? std.f64.NAN]
+        Backend.opened(at)
         try { provide { Installed } { register(app, program)? } } catch {
-            appdata.Refused { why } => tell(.Failed { tag: LINKS, why })
+            appdata.Refused { why } => tell(.Failed { tag: LINKS, why, reason: .Unavailable })
             e => tell(.Failed { tag: LINKS, why: "$e" })
         }
         for e in openings(app, launch) { tell(e) }
@@ -34,33 +38,43 @@ pub layer Desk(app: view App, move program: str, launch: view appdata.Launch, mo
             native.Outside.send(post)
             return
         }
-        match kind_of(post.bytes) {
+        let bytes = post.bytes.clone()
+        if mistake(bytes) is .Some(why) {
+            tell(.Failed { tag: tag_of(bytes), why, reason: .Invalid })
+            return
+        }
+        if Backend.offer(bytes) != 0 { return }
+        // The others are for the desktop alone.
+        if Ask.of(post) is .Some(a) && a is .Files { .. } | .OpenUrl { .. } | .Share { .. } {
+            match Provider.answer(a) {
+                .Now(e) => { tell(e); return }
+                .Later => return
+                .Desktop => {}
+            }
+        }
+        match kind_of(bytes) {
             ASK_AUTOSTART => {
-                let (tag, set) = decode_autostart(post.bytes)
+                let (tag, set) = decode_autostart(bytes)
                 try { tell(.Autostart { tag: tag.clone(), on: autostart(app, program, set)? }) } catch {
-                    appdata.Refused { why } => tell(.Failed { tag, why })
+                    appdata.Refused { why } => tell(.Failed { tag, why, reason: .Unavailable })
                     e => tell(.Failed { tag, why: "$e" })
                 }
             }
-            ASK_OPEN_URL => match refusal(post.bytes) {
-                .Some(why) => tell(.Failed { tag: decode_open_url(post.bytes).0, why })
-                .None => Backend.ask(post.bytes)
+            ASK_WINDOW_CHANGE => {
+                let (tag, change) = decode_change(bytes)
+                if change is .Put(p) { Backend.ask(Ask.Window { tag, change: .Put(p.fitted_to(displays_now())) }.post().bytes) } else { Backend.ask(bytes) }
             }
-            _ => Backend.ask(post.bytes)
+            _ => Backend.ask(bytes)
         }
     }
     fn next() -> Option<native.Post> {
         while true {
             let post = native.Outside.next()?
             if post.of != POST { return .Some(post) }
-            match kind_of(post.bytes) {
-                EVENT_PLACED => {
-                    if app.keeps_window { let _ = keep_placement(app, placement_of(decode_placed(post.bytes))) }
-                    continue
-                }
-                EVENT_LAUNCHED => if decode_event(post.bytes) is .Some(.Launched(again)) {
-                    for e in openings(app, again) { tell(e) }
-                }
+            match decode_event(post.bytes) {
+                .Some(.Window(w)) => if app.keeps_window { let _ = keep_placement(app, w.placement) }
+                .Some(.Launched(again)) => for e in openings(app, again) { tell(e) }
+                .Some(.Failed { tag, why, reason }) => if app.logs { std.sys.Stdio.eprintln("system: `$tag` failed (${reason.name()}): $why") }
                 _ => {}
             }
             return .Some(post)
@@ -75,18 +89,23 @@ pub layer Desk(app: view App, move program: str, launch: view appdata.Launch, mo
     fn patience() -> f64 { native.Outside.patience() }
 }
 
-/// Why the URL of an `Ask.OpenUrl` is not opened, if so. It may come from anywhere, and the desktop runs
-/// what a `file:` URL names.
-priv fn refusal(bytes: Vec<u8>) -> Option<str> {
-    let (_, url) = decode_open_url(bytes)
-    try {
-        appdata.admit_open_url(url)?
-        .None
-    } catch { appdata.Refused { why } => .Some(why) }
+/// What is wrong with a request that no desktop should get, if so.
+priv fn mistake(bytes: Vec<u8>) -> Option<str> {
+    match kind_of(bytes) {
+        ASK_OPEN_URL | ASK_SHARE => match decode_ask(bytes)? {
+            .OpenUrl { url, .. } => url_mistake(url)
+            .Share { share, .. } => share_mistake(share)
+            _ => .None
+        }
+        ASK_HANDOFF => match decode_handoff(bytes) { .Some(url) => url_mistake(url), .None => .None }
+        ASK_WINDOW_CHANGE => change_mistake(decode_change(bytes).1)
+        _ => .None
+    }
 }
 
-/// Leaves an event for the app.
-priv fn tell(e: Event) needs { desktop.Bell } {
-    let p = e.post()
-    desktop.Bell.post(p.of, p.bytes)
+priv fn displays_now() -> Vec<Display> needs { Backend } {
+    let none: Vec<u8> = []
+    let bytes: Vec<u8> = [0 for _ in 0..Backend.displays(mut none).to_u64()]
+    let _ = Backend.displays(mut bytes)
+    decode_displays(bytes)
 }

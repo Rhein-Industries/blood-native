@@ -84,7 +84,8 @@ Now by hand. Start  $out/gallery  and  $out/tasks  and look at:
     Cancel stops the logout.
 11. The gallery's page "system": every button. Dialogs hang on the window. A tray icon shows, its menu opens,
     and a click on one that takes clicks opens a window below it. The Dock shows badge and progress.
-12. What needs a package, which packages/bundler makes: notifications with buttons and a picture,
+12. What needs a package, which packages/bundler makes: notifications with buttons and a picture, also
+    that the app hears of one without buttons that is closed,
     starting at login, links and files that open the app, Handoff, and an app without a Dock icon.
 13. Settings while the gallery is open: accent color, 24-hour time, first day of the week, time zone,
     VoiceOver, Wi-Fi off, sleep and wake. Pages that show such things follow at once.

@@ -171,6 +171,8 @@ static BOOL fills_when_shown;
 
 static void when_still(void (^what)(void)) { if (turning) afterwards = what; else what(); }
 
+BOOL bn_is_turning(void) { return turning; }
+
 static BOOL is_full(void) { return (bn_window.styleMask & NSWindowStyleMaskFullScreen) != 0; }
 
 static void turn_full(void) {

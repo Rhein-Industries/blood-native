@@ -35,10 +35,11 @@ static void take_commands(void) {
         [t addObject:@[c.pauseCommand, [c.pauseCommand addTargetWithHandler:^(MPRemoteCommandEvent *e) { (void)e; return press(PAUSE); }]]];
         [t addObject:@[c.stopCommand, [c.stopCommand addTargetWithHandler:^(MPRemoteCommandEvent *e) { (void)e; return press(STOP); }]]];
         /* The one key of a keyboard or a headset. */
-        [t addObject:@[c.togglePlayPauseCommand, [c.togglePlayPauseCommand addTargetWithHandler:^(MPRemoteCommandEvent *e) {
+        [t addObject:@[c.togglePlayPauseCommand, [c.togglePlayPauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
             (void)e;
-            uint8_t next = playback == 1 ? PAUSE : PLAY;
-            return press(answers & next ? next : next == PAUSE && answers & STOP ? STOP : next);
+            const uint8_t order[2][3] = {{PLAY, PAUSE, 0}, {PAUSE, STOP, PLAY}};
+            for (int i = 0; i < 3; i++) if (answers & order[playback == 1][i]) return press(order[playback == 1][i]);
+            return MPRemoteCommandHandlerStatusCommandFailed;
         }]]];
         targets = t;
     }
@@ -95,8 +96,9 @@ void sys_media(NSString *tag, In *in) {
     take_commands();
     if (playback == 1) claim_sound();
     info[MPNowPlayingInfoPropertyPlaybackRate] = playback == 1 ? @1.0 : @0.0;
-    MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo = info;
-    set_state(playback == 1 ? MPNowPlayingPlaybackStatePlaying : playback == 2 ? MPNowPlayingPlaybackStatePaused : MPNowPlayingPlaybackStateStopped);
+    /* An app that only answers to the keys shows no empty player. */
+    MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo = known || playback ? info : nil;
+    set_state(playback == 1 ? MPNowPlayingPlaybackStatePlaying : playback == 2 ? MPNowPlayingPlaybackStatePaused : known ? MPNowPlayingPlaybackStateStopped : MPNowPlayingPlaybackStateUnknown);
     sys_done(tag);
 }
 #else

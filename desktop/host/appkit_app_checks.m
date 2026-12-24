@@ -317,13 +317,29 @@ static void tables(void) {
     CHECK([column accessibilityRows].count == 2); CHECK([column accessibilityHeader] == bn_find(11));
     /* Only the rows in view are there: they say which they are. A column stays the same element. */
     begin(); said_of(5, BN_ROLE_ROW, PLACE, 0, 2, 0, "", "", ""); u32(501); u32(1000); apply();
-    CHECK(t.accessibilityRowCount == 1000);
-    CHECK(bn_find(5).accessibilityIndex == 500);
-    CHECK([t accessibilityCellForColumn:0 row:500] == bn_find(12));
+    /* The row of headers says nothing and comes before them. */
+    CHECK(t.accessibilityRowCount == 1001);
+    CHECK(bn_find(3).accessibilityIndex == 0); CHECK(bn_find(5).accessibilityIndex == 501);
+    CHECK([t accessibilityCellForColumn:0 row:501] == bn_find(12));
+    CHECK([t accessibilityCellForColumn:0 row:0] == bn_find(10));
     CHECK(t.accessibilityColumns[1] == column);
     CHECK([t isAccessibilitySelectorAllowed:@selector(accessibilityRows)]);
     CHECK(![bn_find(5) isAccessibilitySelectorAllowed:@selector(accessibilityRows)]);
     CHECK([bn_find(1) accessibilityRows] == nil);
+    /* Only the columns in view, behind a cell with the number of the row, and a header over both. */
+    begin();
+    make(14, 5, 0, 0, 200, 0, 20, 20); said_of(14, BN_ROLE_ROW_HEADER, 0, 0, 0, 0, "501", "", "");
+    make(15, 3, 0, 0, 200, 0, 20, 20); said_of(15, BN_ROLE_COLUMN_HEADER, 0, 0, 0, 0, "Goods", "", "");
+    said_of(12, BN_ROLE_CELL, PLACE, 0, 0, 0, "Tea", "", ""); u32(7); u32(9);
+    said_of(13, BN_ROLE_CELL, PLACE, 0, 0, 0, "3", "", ""); u32(8); u32(9);
+    said_of(10, BN_ROLE_COLUMN_HEADER, PLACE, 0, 0, 0, "Name", "", ""); u32(7); u32(9);
+    said_of(11, BN_ROLE_COLUMN_HEADER, PLACE, 0, 0, 0, "Price", "", ""); u32(8); u32(9);
+    apply();
+    CHECK(t.accessibilityColumnCount == 10);
+    CHECK([t accessibilityCellForColumn:0 row:501] == bn_find(14)); CHECK([t accessibilityCellForColumn:8 row:501] == bn_find(13));
+    CHECK(NSEqualRanges(bn_find(12).accessibilityColumnIndexRange, NSMakeRange(7, 1)));
+    CHECK([bn_find(13).accessibilityColumnHeaderUIElements isEqual:@[bn_find(11)]]);
+    CHECK([bn_find(14).accessibilityColumnHeaderUIElements isEqual:@[bn_find(15)]] == NO);
 }
 
 static void drawn_texts(void) {

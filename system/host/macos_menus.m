@@ -78,6 +78,8 @@ static void dress(NSMenuItem *i, NSString *icon, NSString *symbol, NSString *sub
 /* The items of a request, the top ones in `menu` and the others in menus of their own. */
 static void fill(NSMenu *menu, NSString *tag, In *in) {
     NSMutableDictionary<NSNumber *, NSMenu *> *menus = [NSMutableDictionary dictionary];
+    NSBundle *b = NSBundle.mainBundle;
+    NSString *name = [b objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: [b objectForInfoDictionaryKey:@"CFBundleName"] ?: sys_app_name;
     for (uint32_t n = sys_u32(in); n > 0 && in->at < in->end; n--) {
         enum { ACTION, SUBMENU, SEPARATOR, HEADING };
         uint32_t number = sys_u32(in), parent = sys_u32(in);
@@ -91,6 +93,8 @@ static void fill(NSMenu *menu, NSString *tag, In *in) {
         NSString *key = sys_text(in);
         NSMenu *into = parent ? menus[@(parent)] : menu;
         if (!into) continue;
+        /* About, Hide and Quit name the app, which only knows its name here. */
+        if (role.length) label = [label stringByReplacingOccurrencesOfString:@"%{app}" withString:name];
         if (kind == SEPARATOR) { [into addItem:NSMenuItem.separatorItem]; continue; }
         if (kind == HEADING) { [into addItem:heading(label)]; continue; }
         NSMenuItem *i = [[NSMenuItem alloc] initWithTitle:label action:NULL keyEquivalent:@""];
@@ -173,6 +177,8 @@ static NSMutableDictionary<NSString *, BNTray *> *trays;
 
 /* AppKit lights the icon up and places the menu only if that is the item's own. */
 static void open_menu(BNTray *t) {
+    /* The app took it away meanwhile, or left nothing in its menu. */
+    if (trays[t->tag] != t || !t->menu.numberOfItems) return;
     t->item.menu = t->menu;
     [t->item.button performClick:nil]; /* comes back when the menu is closed */
     if (t->takes_clicks || t->tells_opening) t->item.menu = nil;

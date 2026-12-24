@@ -1,0 +1,149 @@
+// Ported from nsh crates/nsh-platform-web/web/nsh.js (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What surrounds an app in a browser and goes beyond `native.Env`: its address, the clipboard, notifications, the
+/// keys for music and video, colors of the screen.
+namespace web
+
+/// The address of the app, from the folder that the site is in: `/notes/3?sort=name#end`. An app that has addresses
+/// starts with the page for this one: see the package `site`.
+pub fn location() -> str needs { Page } { told("location") ?? "/" }
+
+/// Goes back in the browser's history as its button does, or forward: the user may then be on another site.
+pub fn go_back() needs { Page } { ask("go", "", ["-1"]) }
+pub fn go_forward() needs { Page } { ask("go", "", ["1"]) }
+
+/// What the page brought along for the app when it was loaded, usually as JSON: an element with the id `bn-data`
+/// that a server wrote, or `data` in the options of `run`. With it the first picture needs no request.
+pub fn start_data() -> Option<str> needs { Page } { told("data") }
+
+/// How many minutes the user's clock is ahead of UTC at another time than now, in milliseconds since 1970: in
+/// summer and winter that differs. For now it is in `Env.utc_offset`.
+pub fn utc_offset_at(unix: f64) -> i32 needs { Page } { Page.time(2, unix).to_i32() }
+
+/// The clock of the browser for code that asks `std.sys.Clock`, which has none of its own in WebAssembly and says
+/// `0`. Provide it in `bn_step`, which then names no `needs`:
+///
+///     @export("bn_step") pub fn step(app: u64, event: [u8], now: f64) {
+///         provide { web.Page, web.Clock } { web.step<State, Msg>(app, event, now, draw, on) }
+///     }
+///
+/// `sleep` returns at once, as a page cannot wait: use `cx.after`.
+pub layer Clock: std.sys.Clock needs { Page } {
+    fn now() -> u64 { (Page.time(0, 0.0) * 1.0e6).to_u64() }
+    // Browsers know no more than milliseconds.
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: Page.time(1, 0.0).to_i64() * 1000000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 { Page.time(2, t.ns.to_f64() / 1.0e6).to_i64() * 60 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// What not every browser offers.
+@derive(Copy, Eq, Show) pub enum Feature { PickColor, Notify, Badge, Media, PrivateFiles, ReadClipboard }
+
+/// Whether this browser has it on this page. Most of it needs a page that came over HTTPS.
+pub fn offers(f: Feature) -> bool needs { Page } {
+    let name = match f { .PickColor => "color", .Notify => "notify", .Badge => "badge", .Media => "media", .PrivateFiles => "disk", .ReadClipboard => "clipboard" }
+    told("offers", [name]) == .Some("1")
+}
+
+// ---- the clipboard ----
+
+/// What was pasted, or what is in the clipboard.
+@derive(Eq) pub struct Clip {
+    pub text: str = ""
+    /// The same with its formatting. It comes from any other page or program, so do not trust it.
+    pub html: str = ""
+    /// Pictures, and files that were copied.
+    pub files: Vec<File> = []
+    /// The node of the field into which the user pasted it, or `0`.
+    pub into: u64 = 0
+}
+
+/// Copies text, and with it the same as HTML for programs that take that. With a `name` a message says whether
+/// it worked. For text alone there is `cx.copy_text`.
+pub fn copy(item: appdata.ClipboardItem, name: str = "") needs { Page } {
+    let html = item.html.clone()
+    ask("copy", name, [item.text.clone(), flag(html.is_some()), html ?? ""])
+}
+
+/// Copies a picture: the bytes of a PNG, JPEG, GIF or WebP file. Other programs get a PNG.
+pub fn copy_image(bytes: [u8], name: str = "") needs { Page } { ask_with("copyImage", name, [appdata.image_mime(bytes) ?? ""], bytes) }
+
+/// Reads all that is in the clipboard, which comes as a message with this `name` that `Message.clip` reads. The
+/// browser may ask the user first, and the status is `0` if that is refused. No file larger than `most` is read.
+/// What the user pastes with the keyboard needs no question: see `watch_pastes`.
+pub fn read_clipboard(name: str, most: u64 = appdata.CLIPBOARD_IMAGE_MAX) needs { Page } { ask("readClipboard", name, ["$most"]) }
+
+/// The name of the message that says that the user pasted something. `Message.clip` reads it.
+pub const PASTED: str = "web.pasted"
+
+/// What the app wants to hear of what the user pastes.
+@derive(Copy, Eq, Show) pub enum Pastes {
+    /// Nothing. Fields take text by themselves.
+    Unheard
+    /// A `PASTED` for each, while fields still take its text.
+    Told
+    /// The same, and fields take nothing: the app puts in what it wants.
+    Held
+}
+
+/// Whether the app hears of what the user pastes, for a page that takes pictures wherever they are pasted. For one field
+/// `View.on_paste` does the same on every platform.
+///
+/// With this it hears of everything, into a field or anywhere else, with its HTML, pictures and files.
+/// No file larger than `most` is read.
+pub fn watch_pastes(how: Pastes, most: u64 = appdata.CLIPBOARD_IMAGE_MAX) needs { Page } {
+    ask("watchPastes", "", [match how { .Unheard => "", .Told => "told", .Held => "held" }, "$most"])
+}
+
+/// The contents of the clipboard in the answer to `read_clipboard` or in a `PASTED`.
+pub fn Message.clip(m: Message) -> Option<Clip> {
+    if m.head.len() < 4 || m.head[0] != "clip" { return .None }
+    .Some(Clip { text: m.head[1].clone(), html: m.head[2].clone(), into: std.num.parse_u64(m.head[3]) ?? 0, files: files_of(m.head, m.body, 4) })
+}
+
+// ---- notifications ----
+
+/// The name of the message for a press on a notification. Its text is the `id`. With the status `0` it says instead
+/// that the notification could not be shown.
+pub const NOTICE: str = "web.notice"
+
+/// Shows a notification, in place of an older one with the same `id`. It needs the user's permission: see
+/// `may_notify`. Chrome on Android shows none this way.
+pub fn notify(n: appdata.Notification) needs { Page } { ask("notify", NOTICE, [n.id.clone(), n.title.clone(), n.body.clone(), flag(n.is_silent)]) }
+
+/// Takes a notification back.
+pub fn close_notice(id: str) needs { Page } { ask("closeNotice", "", [id.clone()]) }
+
+/// Whether notifications may be shown, with `ask` after a question to the user, which browsers allow only while the
+/// app answers a press. The answer comes as a message with this `name`: `m.permission()`.
+pub fn may_notify(name: str, ask_user: bool = false) needs { Page } { ask("mayNotify", name, [flag(ask_user)]) }
+
+/// The answer to `may_notify`.
+pub fn Message.permission(m: Message) -> appdata.NotificationPermission { appdata.NotificationPermission.of(m.text()) }
+
+/// Puts a number on the icon of an app that the user has installed, or takes it away with `0`.
+pub fn badge(count: u64) needs { Page } { ask("badge", "", ["$count"]) }
+
+// ---- music and video ----
+
+/// The name of the message for a key or a button for music. Its text is the name of an `appdata.MediaAction`:
+/// `appdata.MediaAction.of(m.text())`.
+pub const MEDIA: str = "web.media"
+
+/// Tells the system what plays, for its controls and the keys for them, or with `.None` that nothing does. Call it
+/// when any of it changes. The system offers only what is in `actions`. Browsers show this only while the page
+/// plays sound.
+pub fn media(what: Option<appdata.MediaMetadata>, playback: appdata.Playback, actions: appdata.MediaActions) needs { Page } {
+    let about = what ?? appdata.MediaMetadata {}
+    let (artist, album) = (about.artist.clone(), about.album.clone())
+    ask("media", MEDIA, [
+        flag(what.is_some()), about.title.clone(), artist ?? "", album ?? "", playback.name(), flag(actions.play), flag(actions.pause), flag(actions.stop),
+    ])
+}
+
+// ---- colors ----
+
+/// Lets the user pick the color of any place on the screen, where the browser `offers` it. It comes as a message with
+/// this `name` whose text is like `#1a2b3c`, with the status `0` if the user gave up.
+pub fn pick_color(name: str) needs { Page } { ask("pickColor", name) }
+
+priv fn flag(on: bool) -> str { if on { "1" } else { "" } }

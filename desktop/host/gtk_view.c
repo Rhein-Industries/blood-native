@@ -515,6 +515,7 @@ void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad) {
 
 static void dispose(GObject *o) {
     BnView *v = BN_VIEW(o);
+    bn_view_goes(v);
     /* Losing the focus or its text while it is torn down must not reach the app as an edit. */
     bn_view_drop_content(v);
     rest(v);

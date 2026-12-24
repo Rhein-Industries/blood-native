@@ -127,6 +127,8 @@ void bn_bar_dragged(BnView *v, GtkGestureDrag *g, double dx, double dy) {
     if (!(v->wants & BN_WINDOW_DRAG) || gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(g)) != GDK_BUTTON_PRIMARY || !toplevel()) return;
     if (!gtk_drag_check_threshold(GTK_WIDGET(v), 0, 0, (int)dx, (int)dy) || !gtk_gesture_drag_get_start_point(g, &x, &y)) return;
     graphene_point_t at = on_surface(v, x, y);
+    /* Whoever grabs the bar again at once wants to move on. */
+    bn_forget_clicks();
     gdk_toplevel_begin_move(toplevel(), gtk_gesture_get_device(GTK_GESTURE(g)), GDK_BUTTON_PRIMARY, (double)at.x, (double)at.y, gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(g)));
     bn_pointer_taken();
     gtk_event_controller_reset(GTK_EVENT_CONTROLLER(g));

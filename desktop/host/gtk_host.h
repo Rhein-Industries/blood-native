@@ -88,6 +88,8 @@ void bn_scroll_to(BnView *v, double x, double y, gboolean smooth);
 
 /* gtk_input.c */
 void bn_view_wants(BnView *v, uint32_t wants);
+/* `v` is about to go: nothing that GTK has still under way reaches it from here on. */
+void bn_view_goes(BnView *v);
 void bn_input_open(void);
 void bn_input_close(void);
 /* Works out who has the focus and tells the app if that changed. */
@@ -111,6 +113,8 @@ void bn_type_at(BnView *v, BnRect at);
 
 /* What counts as a double click, a triple one and so on. */
 int bn_count_clicks(BnView *v, uint32_t button, double x, double y);
+/* The next press is the first of its kind again. */
+void bn_forget_clicks(void);
 
 /* The window manager holds the pointer now: the release of its button is not heard here. */
 void bn_pointer_taken(void);

@@ -1,0 +1,412 @@
+// Ported from Taffy (https://github.com/DioxusLabs/taffy, MIT), changed.
+/// Grid layout (CSS Grid 1): items in the cells of columns and rows.
+///
+/// First every item gets its lines (`grid_place.blood`). Then the columns get their widths and the
+/// rows their heights (`grid_tracks.blood`), for which the items are asked how much room they need
+/// (`grid_item.blood`). As the height of an item depends on its width and the other way round, both
+/// may have to be done again. Last, the items are placed in their areas.
+namespace layout
+
+/// What stays the same for a grid.
+priv struct GridBox {
+    rtl: bool
+    /// The size that was given, bounded by `lo` and `hi`, and at least that of its padding and border.
+    outer: Known
+    /// The size that was asked for, before it was bounded.
+    want: Known
+    lo: Known
+    hi: Known
+    padding: Sides
+    border: Sides
+    bars: Size
+    /// Around the padding box, and around the content box.
+    outside: Sides
+    around: Sides
+    room: Room
+    shape: GridShape
+    /// The grid's items, and its tracks: first the columns, then from `rows` on the rows.
+    first: u64
+    last: u64
+    cols: u64
+    rows: u64
+    end: u64
+}
+
+priv fn grid(items: Vec<Item>, mut v: Solver, at: u64, q: Input) -> Output needs { Measure } {
+    if items[at].style.grid is .Some(g) { return grid_of(items, mut v, at, q, g.view()) }
+    let single = Grid {}
+    grid_of(items, mut v, at, q, single)
+}
+
+priv fn grid_of(items: Vec<Item>, mut v: Solver, at: u64, q: Input, lists: Grid) -> Output needs { Measure } {
+    let s = items[at].style
+    let border = sides(s.border, q.parent.w)
+    let padding = sides(s.padding, q.parent.w)
+    let edges = sums(sides_plus(padding, border))
+    let ratio = ratio_of(s)
+    let lo = own_least(s, q.parent, edges, ratio)
+    let hi = own_most(s, q.parent, edges, ratio)
+    let want = if q.styled { known_or(q.known, own_size(s, q.parent, edges, ratio)) } else { q.known }
+    let outer = known_floored(known_clamped(want, lo, hi), edges)
+    if !q.place && outer.w is .Some(w) && (outer.h.is_some() || q.axis == .X) { return Output { size: Size { w, h: outer.h ?? 0.0 } } }
+
+    let bars = bars_of(s)
+    let outside = sides_plus(border, bar_sides(bars, s.rtl))
+    let around = sides_plus(outside, padding)
+    let out = sums(around)
+    // Repeated tracks fill the size of the grid, or else what bounds that.
+    let bound = known_floored(known_clamped(known_or(known_or(outer, hi), lo), lo, hi), edges)
+    let (times_x, given_x) = grid_given(lists.cols, lists.repeat_cols, s.gap_col, plus(bound.w, -out.w), outer.w.is_none() && hi.w.is_none())
+    let (times_y, given_y) = grid_given(lists.rows, lists.repeat_rows, s.gap_row, plus(bound.h, -out.h), outer.h.is_none() && hi.h.is_none())
+
+    let first = v.grid_items.len()
+    let cols = v.grid_tracks.len()
+    grid_gather(items, mut v, at, given_x, given_y)
+    let shape = GridShape { cols: grid_count(v, first, true, given_x), rows: grid_count(v, first, false, given_y), flow_col: lists.flow_col, dense: lists.dense }
+    grid_place(mut v, mut shape, first)
+    grid_lay(mut v.grid_tracks, v.grid_taken.cols, shape.cols, lists.cols, lists.repeat_cols, times_x, lists.auto_cols, s.gap_col)
+    let rows = v.grid_tracks.len()
+    grid_lay(mut v.grid_tracks, v.grid_taken.rows, shape.rows, lists.rows, lists.repeat_rows, times_y, lists.auto_rows, s.gap_row)
+    grid_join(items, mut v, first, shape, cols, rows)
+    let b = GridBox {
+        rtl: s.rtl, outer, want, lo, hi, padding, border, bars, outside, around, shape
+        room: Room {
+            w: room_plus(room_floored(room_clamped(room_or(want.w, q.room.w), lo.w, hi.w), edges.w), -out.w)
+            h: room_plus(room_floored(room_clamped(room_or(want.h, q.room.h), lo.h, hi.h), edges.h), -out.h)
+        }
+        first, last: v.grid_items.len(), cols, rows, end: v.grid_tracks.len()
+    }
+    let result = grid_rest(items, mut v, at, b, q)
+    v.grid_items.truncate(first)
+    v.grid_tracks.truncate(cols)
+    result
+}
+
+/// Everything from the sizes of the tracks on.
+priv fn grid_rest(items: Vec<Item>, mut v: Solver, at: u64, b: GridBox, q: Input) -> Output needs { Measure } {
+    let s = items[at].style
+    let out = sums(b.around)
+    let bases = false
+    for i in b.first..b.last { bases = bases || v.grid_items[i].on_base }
+    let across = GridPass {
+        x: true, first: b.first, last: b.last, from: b.cols, to: b.rows, from_across: b.rows, to_across: b.end
+        inner: known_floored(known_plus(b.outer, -out.w, -out.h), Size {}), room: b.room.w
+        lo: plus(b.lo.w, -out.w), hi: plus(b.hi.w, -out.w), align: s.justify, align_across: s.align_content, early: true, bases
+    }
+    grid_size(items, mut v, at, across)
+    let size = Size { w: grid_outer(v, b, true) }
+    if !q.place && q.axis == .X { return Output { size } }
+    let down = GridPass {
+        x: false, first: b.first, last: b.last, from: b.rows, to: b.end, from_across: b.cols, to_across: b.rows
+        inner: known_or(across.inner, Known { w: .Some(track_sum(v, b.cols, b.rows)) }), room: b.room.h
+        lo: plus(b.lo.h, -out.h), hi: plus(b.hi.h, -out.h), align: s.align_content, align_across: s.justify, early: false, bases: false
+    }
+    for i in b.first..b.last { v.grid_items[i].area = .None }
+    grid_size(items, mut v, at, down)
+    size.h = grid_outer(v, b, false)
+    if !q.place { return Output { size } }
+
+    // Now that the grid has a size, tracks that are a part of it can be told, and items whose rows
+    // had no height yet may need another width.
+    let parts_x = has_parts(v, b.cols, b.rows)
+    let parts_y = has_parts(v, b.rows, b.end)
+    let again_x = b.outer.w.is_none() && parts_x
+    let again_y = b.outer.h.is_none() && parts_y
+    let moved_y = false
+    across.inner = all_known(Size { w: big(size.w - out.w, 0.0), h: big(size.h - out.h, 0.0) })
+    across.early = false
+    down.inner = across.inner
+    if again_x { grid_forget(mut v, b, true) }
+    let moved_x = !again_x && grid_moved(items, mut v, across)
+    if again_y { grid_forget(mut v, b, false) }
+    if again_x || moved_x {
+        grid_size(items, mut v, at, across)
+        moved_y = !again_y && grid_moved(items, mut v, down)
+    }
+    if again_y {
+        for i in b.first..b.last { v.grid_items[i].area = .None }
+    }
+    if again_y || moved_y { grid_size(items, mut v, at, down) }
+    if moved_x && !parts_x { size.w = grid_outer(v, b, true) }
+    if moved_y && !parts_y { size.h = grid_outer(v, b, false) }
+
+    let bar = if b.rtl { small(b.bars.w, big(size.w - out.w + b.bars.w, 0.0)) } else { 0.0 }
+    grid_align(mut v, b.cols, b.rows, big(size.w - out.w, 0.0), b.border.left + b.padding.left + bar, s.justify, b.rtl)
+    grid_align(mut v, b.rows, b.end, big(size.h - out.h, 0.0), b.border.top + b.padding.top, s.align_content, false)
+    grid_finish(items, mut v, at, b, size)
+}
+
+/// The grid's outer width or height with the tracks as they are.
+priv fn grid_outer(v: Solver, b: GridBox, x: bool) -> f64 {
+    let edges = sums(sides_plus(b.padding, b.border))
+    if x { return big(clamp(b.want.w ?? (track_sum(v, b.cols, b.rows) + b.around.left + b.around.right), b.lo.w, b.hi.w), edges.w) }
+    big(clamp(b.want.h ?? (track_sum(v, b.rows, b.end) + b.around.top + b.around.bottom), b.lo.h, b.hi.h), edges.h)
+}
+
+/// Whether one of the tracks `from..to` is a part of the grid's size.
+priv fn has_parts(v: Solver, from: u64, to: u64) -> bool {
+    for k in from..to {
+        let t = v.grid_tracks[k]
+        if t.least is .Percent(_) || t.most is .Percent(_) || share(t.cap) { return true }
+    }
+    false
+}
+
+/// Forgets what the items asked for along an axis.
+priv fn grid_forget(mut v: Solver, b: GridBox, x: bool) {
+    for i in b.first..b.last {
+        let g = v.grid_items[i]
+        g.area = .None
+        if x {
+            g.least.w = .None
+            g.narrow.w = .None
+            g.wide.w = .None
+        } else {
+            g.least.h = .None
+            g.narrow.h = .None
+            g.wide.h = .None
+        }
+        v.grid_items[i] = g
+    }
+}
+
+/// Whether the content of an item needs more or less room along the axis of `p` than when the
+/// tracks got their sizes, now that those of the other axis have others.
+priv fn grid_moved(items: Vec<Item>, mut v: Solver, p: GridPass) -> bool needs { Measure } {
+    let moved = false
+    for i in p.first..p.last {
+        let g = v.grid_items[i]
+        if !grid_grows(g, p.x) { continue }
+        let area = grid_area(v, g, p)
+        let size = grid_content(items, mut v, g, p.x, area, known_of(p.x, .None, known_cross(p.x, area)), .MinContent)
+        moved = moved || !(known_main(p.x, g.narrow) is .Some(old) && old == size)
+        g.area = .Some(area)
+        if p.x {
+            g.narrow.w = .Some(size)
+            g.wide.w = .None
+            g.least.w = .None
+        } else {
+            g.narrow.h = .Some(size)
+            g.wide.h = .None
+            g.least.h = .None
+        }
+        v.grid_items[i] = g
+    }
+    moved
+}
+
+/// Places the tracks `from..to` in room of size `inside` that begins at `start`. With `back` the
+/// first one is at the far end.
+priv fn grid_align(mut v: Solver, from: u64, to: u64, inside: f64, start: f64, j: Justify, back: bool) {
+    let free = inside - track_sum(v, from, to)
+    let n: u64 = 0
+    for k in 0..(to - from) / 2 { if !v.grid_tracks[from + 2 * k + 1].gone { n += 1 } }
+    let mode = pack(j, n, free)
+    if mode == .Near { mode = .Lead }
+    // Without a track that takes room it is the lines that go there.
+    let at = start + (if n == 0 { pack_offset(mode, n, free, 0.0, back, true) } else { 0.0 })
+    let first = true
+    for i in 0..to - from {
+        let k = if back { to - 1 - i } else { from + i }
+        if i % 2 == 1 && !v.grid_tracks[k].gone {
+            at += pack_offset(mode, n, free, 0.0, back, first)
+            first = false
+        }
+        v.grid_tracks[k].at = at
+        at += v.grid_tracks[k].size
+    }
+}
+
+/// Lays out and places the items, then the absolute ones.
+priv fn grid_finish(items: Vec<Item>, mut v: Solver, at: u64, b: GridBox, size: Size) -> Output needs { Measure } {
+    let s = items[at].style
+    let inside = Size { w: size.w - b.outside.left - b.outside.right, h: size.h - b.outside.top - b.outside.bottom }
+    let f = Frame { scrolls: scrolls_any(s), size: inside, from_right: b.rtl, from_bottom: false, padding: b.padding }
+    let reach = Sides {}
+    let top = NONE
+    for i in b.first..b.last {
+        reach = reach_union(reach, grid_item_set(items, mut v, i, b, f))
+        // The baseline is that of the first row with something in it.
+        let g = v.grid_items[i]
+        if top == NONE || g.y0 < v.grid_items[top].y0 || (g.y0 == v.grid_items[top].y0 && g.on_base && !v.grid_items[top].on_base) { top = i }
+    }
+    let base: Option<f64> = if top == NONE { .None } else { .Some(v.grid_items[top].base) }
+    if f.scrolls {
+        // The padding can be scrolled to even if nothing is in it.
+        reach = reach_union(reach, Sides {
+            left: if b.rtl { small(big(inside.w, 0.0) - b.padding.left, 0.0) } else { 0.0 }
+            right: if b.rtl { big(inside.w, 0.0) } else { b.padding.right }
+            bottom: b.padding.bottom
+        })
+    }
+    if b.rtl { reach = reach_union(reach, Sides { right: big(inside.w, 0.0) }) }
+
+    grid_rests(items, mut v, at, b, size)
+    let h = Holder { f, from: Point { x: b.outside.left, y: b.outside.top }, rtl: b.rtl, scroll_x: scrolls(s.overflow_x), scroll_y: scrolls(s.overflow_y) }
+    let i = v.nodes[at].first_held
+    while i != NONE {
+        let kid = v.stills[i].at
+        let area = grid_cell(v, b, items[kid].style.cell, size)
+        reach = reach_union(reach, absolute(items, mut v, kid, area, h))
+        i = v.stills[i].next
+    }
+    Output { size, reach: reach_settled(f, reach), from_right: f.scrolls && f.from_right, base }
+}
+
+/// Lays out item `i` in its area. Returns what it adds to the grid's reach.
+priv fn grid_item_set(items: Vec<Item>, mut v: Solver, i: u64, b: GridBox, f: Frame) -> Sides needs { Measure } {
+    let g = v.grid_items[i]
+    let s = items[g.at].style
+    // With the first column on the right, the near side of an area is that of its last track.
+    let left = v.grid_tracks[if b.rtl { g.x1 - 1 } else { g.x0 + 1 }].at
+    let right = v.grid_tracks[if b.rtl { g.x0 } else { g.x1 }].at
+    let top = v.grid_tracks[g.y0 + 1].at
+    let area = Size { w: right - left, h: v.grid_tracks[g.y1].at - top }
+    let of = all_known(area)
+    let border = sides(s.border, of.w)
+    let edges = sums(sides_plus(sides(s.padding, of.w), border))
+    let ratio = ratio_of(s)
+    let lo = known_floored(known_or(own_least(s, of, edges, ratio), all_known(edges)), edges)
+    let hi = own_most(s, of, edges, ratio)
+    let known = own_size(s, of, edges, ratio)
+    let align_x: Align = g.align_x ?? (if known.w.is_some() || s.fit_width != .None || s.replaced { .Start } else { .Stretch })
+    let align_y: Align = g.align_y ?? (if known.h.is_some() || s.fit_height != .None || s.replaced || ratio.is_some() { .Start } else { .Stretch })
+    let m = sides(s.margin, of.w)
+    m.top += g.shim
+    let fill = Size { w: big(area.w - m.left - m.right, 0.0), h: big(area.h - m.top - m.bottom, 0.0) }
+    let room = Room { w: .Definite(fill.w), h: .Definite(fill.h) }
+
+    let fit_w = if known.w.is_none() { asked(s.fit_width, .Some(fill.w)) } else { Asked.Nothing }
+    let fit_h = if known.h.is_none() { asked(s.fit_height, .Some(fill.h)) } else { Asked.Nothing }
+    // A height that comes from the content does not count for percentages inside.
+    let firm = true
+    if fit_w is .Content(w) && fit_h is .Content(h) {
+        known = all_known(run(items, mut v, g.at, Input { styled: true, parent: of, room: Room { w, h } }).size)
+        firm = false
+    }
+    if known.w.is_none() {
+        match fit_w {
+            .Exactly(w) => { known.w = .Some(w) }
+            .Content(w) => { known.w = .Some(run(items, mut v, g.at, Input { axis: .X, styled: true, parent: of, room: Room { w, h: room.h } }).size.w) }
+            .Nothing => {
+                if align_x == .Stretch && !is_auto(s.margin.left) && !is_auto(s.margin.right) { known.w = .Some(fill.w) }
+            }
+        }
+    }
+    known = with_ratio(known, ratio)
+    if known.h.is_none() {
+        match fit_h {
+            .Exactly(h) => { known.h = .Some(h) }
+            .Content(h) => {
+                firm = false
+                known.h = .Some(run(items, mut v, g.at, Input { axis: .Y, styled: true, known, parent: of, room: Room { w: .Definite(known.w ?? fill.w), h } }).size.h)
+            }
+            .Nothing => {
+                if align_y == .Stretch && !is_auto(s.margin.top) && !is_auto(s.margin.bottom) { known.h = .Some(fill.h) }
+            }
+        }
+    }
+    known = known_clamped(with_ratio(known, ratio), lo, hi)
+
+    let out = run(items, mut v, g.at, Input { place: true, styled: true, firm_h: firm, known, parent: of, room })
+    let size = Size { w: clamp(known.w ?? out.size.w, lo.w, hi.w), h: clamp(known.h ?? out.size.h, lo.h, hi.h) }
+    out.size = size
+    let (m0, m1) = grid_free(area.w - size.w, m.left, m.right, is_auto(s.margin.left), is_auto(s.margin.right))
+    let (m2, m3) = grid_free(area.h - size.h, m.top, m.bottom, is_auto(s.margin.top), is_auto(s.margin.bottom))
+    let x = left + grid_offset(big(area.w, 0.0) - size.w, m0, m1, align_x, b.rtl)
+    let y = top + grid_offset(big(area.h, 0.0) - size.h, m2, m3, align_y, false)
+    v.grid_items[i].base = y + (first_baseline(out.base, size.h, s.overflow_y) ?? size.h)
+    if s.anchor {
+        let by = shift(s, of, b.rtl)
+        x += by.x
+        y += by.y
+    }
+    set(items, mut v, g.at, x, y, out, of.w)
+    reach_of(f, s, x - b.outside.left, y - b.outside.top, size, out.reach, border, Sides { left: m0, right: m1, top: m2, bottom: m3 })
+}
+
+/// The margins of an item with `space` around it: automatic ones share what the others leave.
+priv fn grid_free(space: f64, a: f64, b: f64, auto_a: bool, auto_b: bool) -> (f64, f64) {
+    let free = big(space - a - b, 0.0)
+    if auto_a && auto_b { return (free / 2.0, free / 2.0) }
+    (if auto_a { free } else { a }, if auto_b { free } else { b })
+}
+
+/// How far from the near side of its area an item with `space` around it is. With `back` the start is
+/// the far side.
+priv fn grid_offset(space: f64, a: f64, b: f64, align: Align, back: bool) -> f64 {
+    let far = match align {
+        .Start | .Stretch | .Baseline => back
+        .End => !back
+        .Center => return (space + a - b) / 2.0
+    }
+    if far { space - b } else { a }
+}
+
+/// The area that `c` stands for, from the grid's outer corner, for an item that takes no part in
+/// the grid. Where it says nothing, or names a line that the grid does not have, that is the padding
+/// box.
+priv fn grid_cell(v: Solver, b: GridBox, c: Cell, size: Size) -> Rect {
+    let (left, right) = grid_between(v, b.cols, b.shape.cols, c.col, c.col_end, b.outside.left, size.w - b.outside.right, b.rtl)
+    let (top, bottom) = grid_between(v, b.rows, b.shape.rows, c.row, c.row_end, b.outside.top, size.h - b.outside.bottom, false)
+    Rect { x: left, y: top, w: right - left, h: bottom - top }
+}
+
+/// One axis of `grid_cell`: the stretch between the lines `a` and `b`, or the ends of `near..far`.
+/// The tracks start at `from`.
+priv fn grid_between(v: Solver, from: u64, c: GridCount, a: Line, b: Line, near: f64, far: f64, back: bool) -> (f64, f64) {
+    let n = tracks_in(c)
+    let ask = grid_ask(a, b, c.given)
+    let start = if back { far } else { near }
+    let end = if back { near } else { far }
+    let says_a = grid_line(a, c.given).is_some() || grid_span(a).is_some()
+    let says_b = grid_line(b, c.given).is_some() || grid_span(b).is_some()
+    if says_a && grid_index(c, ask.from) is .Some(line) {
+        // The start of the track behind the line, and past the last one the end of that.
+        let k = line
+        while k < n && v.grid_tracks[from + 2 * k + 1].gone { k += 1 }
+        start = if n == 0 { v.grid_tracks[from].at } else if line == n { track_edge(v.grid_tracks[from + 2 * n - 1], !back) } else { track_edge(v.grid_tracks[from + 2 * (if k == n { line } else { k }) + 1], back) }
+    }
+    if says_b && ask.from is .Some(first) && grid_index(c, .Some(first + ask.len)) is .Some(line) {
+        let k = line
+        while k > 0 && v.grid_tracks[from + 2 * k - 1].gone { k -= 1 }
+        end = if n == 0 { v.grid_tracks[from].at } else if line == 0 { track_edge(v.grid_tracks[from + 1], back) } else { track_edge(v.grid_tracks[from + 2 * (if k == 0 { line } else { k }) - 1], !back) }
+    }
+    if back { (small(start, end), start) } else { (start, big(start, end)) }
+}
+
+/// A line as the number of tracks in front of it, if the grid has it.
+priv fn grid_index(c: GridCount, line: Option<i64>) -> Option<u64> {
+    let .Some(l) = line else { return .None }
+    if l < -c.before || l > c.given + c.after { return .None }
+    .Some(track_after(c, l))
+}
+
+priv fn track_edge(t: GridTrack, far: bool) -> f64 { if far { t.at + t.size } else { t.at } }
+
+/// Where the absolute children would be if each was the only item: in its cell, or in all of the
+/// content box if it is not placed against the grid.
+priv fn grid_rests(items: Vec<Item>, mut v: Solver, at: u64, b: GridBox, size: Size) {
+    let s = items[at].style
+    let i = v.nodes[at].first
+    while i != NONE {
+        let still = v.nodes[i].still
+        if still != NONE {
+            let kid = items[i].style
+            let area = if same_holder(items, i, at) { grid_cell(v, b, kid.cell, size) } else {
+                Rect { x: b.around.left, y: b.around.top, w: size.w - b.around.left - b.around.right, h: size.h - b.around.top - b.around.bottom }
+            }
+            v.stills[still].x = Rest { from: area.x, to: area.x + area.w, edge: grid_edge(kid.justify_self ?? s.justify_items, b.rtl) }
+            v.stills[still].y = Rest { from: area.y, to: area.y + area.h, edge: grid_edge(kid.align_self ?? s.align_items, false) }
+        }
+        i = v.nodes[i].next
+    }
+}
+
+priv fn grid_edge(a: Align, back: bool) -> Edge {
+    match a {
+        .Start | .Stretch | .Baseline => if back { .End } else { .Start }
+        .End => if back { .Start } else { .End }
+        .Center => .Center
+    }
+}

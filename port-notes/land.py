@@ -21,6 +21,7 @@ NAMES = {'session_01KbH56zYQ5onMdxPAvJf6UH': 'A', 'session_01KbH571eirr2TaTCc6B3
          'session_01KbH573Cox5fxxSPbz6VWhH': 'C', 'session_01KbH56xprUpMJxrQFRLXuyS': 'D'}
 GENERATED = {'package.lock', 'examples/gallery/main.blood'}
 MOST = 6    # branches in one landing
+LOOK = float(os.environ.get('LAND_LOOK', 30))    # seconds between two looks at the trunk during the tests
 
 
 def git(*args, cwd=R):
@@ -31,17 +32,26 @@ def out(*args, cwd=R):
     return git(*args, cwd=cwd).stdout.strip()
 
 
-def run(cmd, log, limit, mode='a'):
-    """Runs one toolchain command in the landing folder. The lock stays with it should this script be killed."""
+OVERTAKEN = 125
+
+
+def run(cmd, log, limit, mode='a', base=None):
+    """Runs one toolchain command in the landing folder. The lock stays with it should this script be killed.
+    With `base` it ends as soon as the trunk on GitHub is elsewhere: what is tested could not be pushed any more."""
     with open(log, mode) as f:
         p = subprocess.Popen(cmd, cwd=L, stdout=f, stderr=subprocess.STDOUT, env={**os.environ, 'BB_NOW': '1'},
                              close_fds=False, start_new_session=True)
         try:
-            return p.wait(limit)
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
-            p.wait()
-            return 124
+            end = time.time() + limit
+            while True:
+                try:
+                    return p.wait(min(LOOK, limit))
+                except subprocess.TimeoutExpired:
+                    now = base and out('ls-remote', 'origin', f'refs/heads/{TRUNK}').split()[:1]
+                    if time.time() > end or (now and now != [base]):
+                        os.killpg(p.pid, signal.SIGKILL)
+                        p.wait()
+                        return 124 if time.time() > end else OVERTAKEN
         except BaseException:  # this script is told to stop: nothing may go on in the landing folder
             os.killpg(p.pid, signal.SIGKILL)
             p.wait()
@@ -137,7 +147,7 @@ class Order:
     BRANCH, FILE = 'nsh-port-unfinished', 'port-notes/landing-order.json'
     me = os.environ.get('LAND_NAME') or NAMES.get((re.search(r'session_\w+', TRAILER) or [''])[0], 'X')
     # Machines that may push to the trunk only read the list. Machine A keeps turns for them there, see turns.py: such a
-    # turn lasts 15 minutes or until they landed, and they begin in its first 3.
+    # turn lasts 18 minutes or until they landed, and they begin in its first 5.
     writes = os.environ.get('LAND_WRITES', 'A').split()
     mine = False
     broken = False
@@ -158,7 +168,7 @@ class Order:
         while pick():
             l = o.look()
             now = time.time()
-            if not l or (l[0]['who'] == o.me and now - l[0].get('go', now) < 180) or now - start > 2700:
+            if not l or (l[0]['who'] == o.me and now - l[0].get('go', now) < 300) or now - start > 2700:
                 o.mine = True
                 return True
             if not told:
@@ -321,10 +331,13 @@ def land(order):
         git('commit', '-qm', f'Write the generated files again{TRAILER}', cwd=L)
     for what, limit, code, text in (('check', 1800, 5, 'type check failed'), ('test', 5400, 6, 'tests failed')):
         what == 'test' and order.say()
-        rc = run([S + '/bb', 'blood', what], log, limit, 'w')
+        rc = run([S + '/bb', 'blood', what], log, limit, 'w', base)
         if rc in (137, -9):
             note(taken[0]['branch'], 'out of memory, trying once more')
-            rc = run([S + '/bb', 'blood', what], log, limit, 'w')
+            rc = run([S + '/bb', 'blood', what], log, limit, 'w', base)
+        if rc == OVERTAKEN:
+            note(taken[0]['branch'], f'another machine landed after {int(time.time() - start)}s, again from the new trunk')
+            return True
         changed = out('status', '--short', cwd=L)
         if rc == 0 and changed:
             rc, text = 1, 'the tests changed files'

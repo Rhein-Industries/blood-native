@@ -2,13 +2,13 @@
 """Runs on machine A beside the work: keeps turns in the landing order for the machines that only read it (see land.py).
 
 Each of them gets a turn of its own behind whoever waits, one after the other. A turn ends when the machine landed (the
-session link in the newest commits of the trunk says who did) or after 15 minutes. A machine that did not use its turn
+session link in the newest commits of the trunk says who did) or after 18 minutes. A machine that did not use its turn
 sits out one round, so that machines without a finished branch cost little."""
 import os, sys, time
 
 S = os.environ.get('LAND_ROOT', '/tmp/claude-0/s/582132403189/scratchpad')
 KEPT = os.environ.get('LAND_KEPT', 'B D C').split()
-LONG = int(os.environ.get('LAND_LONG', 900))
+LONG = int(os.environ.get('LAND_LONG', 1080))
 source = open(os.path.join(os.path.dirname(os.path.realpath(__file__)), sys.argv[1] if len(sys.argv) > 1 else 'land.py')).read()
 land = {'__name__': 'land', '__file__': __file__}
 exec(compile(source.replace('\nsys.exit(main())', ''), 'land.py', 'exec'), land)

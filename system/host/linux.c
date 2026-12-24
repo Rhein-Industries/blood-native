@@ -43,8 +43,14 @@ static const uint8_t *in_part(In *in, size_t *len) {
 
 char *in_text(In *in) {
     size_t len;
-    const uint8_t *from = in_part(in, &len);
-    return g_strndup((const char *)from, len);
+    const char *from = (const char *)in_part(in, &len);
+    if (!len || !memchr(from, 0, len)) return g_strndup(from, len);
+    /* C texts end at a zero byte. A path that was cut there would name another file. */
+    GString *whole = g_string_sized_new(len);
+    for (size_t i = 0; i < len; i++)
+        if (from[i]) g_string_append_c(whole, from[i]);
+        else g_string_append(whole, "\xef\xbf\xbd");
+    return g_string_free(whole, FALSE);
 }
 
 char **in_texts(In *in) {

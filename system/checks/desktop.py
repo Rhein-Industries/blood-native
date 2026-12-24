@@ -339,12 +339,21 @@ open(f"{HOME}/plain.txt", "w").write("text")
 installed = f"{HOME}/program/checks & more"
 os.makedirs(f"{HOME}/program")
 shutil.copy(APP, installed)
+# Someone who keeps settings elsewhere, with a default app that is gone.
+os.makedirs(f"{HOME}/dotfiles")
+os.makedirs(config, exist_ok=True)
+open(f"{HOME}/dotfiles/mimeapps.list", "w").write("[Default Applications]\nx-scheme-handler/checks=gone.desktop\n")
+os.symlink(f"{HOME}/dotfiles/mimeapps.list", f"{config}/mimeapps.list")
 app = App("checks://first", "a b.note", "plain.txt", program=installed)
 check("links and files of the first start are heard", app.hears("^Link { 0: checks://first }") and app.hears("^Open { 0: .*/a b.note }"), app.lines)
 check("there is one window", until(lambda: len(windows()) == 1), windows())
 entry = open(f"{data}/applications/{ID}.desktop").read()
 check("the desktop entry opens links and files", "MimeType=x-scheme-handler/checks;text/x-note;\n" in entry and " %U\n" in entry, entry)
 check("the app opens its scheme", f"x-scheme-handler/checks={ID}.desktop" in open(f"{config}/mimeapps.list").read())
+check("through the link to the settings", os.path.islink(f"{config}/mimeapps.list"))
+# GIO only hears of changes to the file itself, and more are to come.
+shutil.copy(f"{HOME}/dotfiles/mimeapps.list", f"{config}/mimeapps.real")
+os.replace(f"{config}/mimeapps.real", f"{config}/mimeapps.list")
 info = Gio.AppInfo.get_default_for_type("x-scheme-handler/checks", False)
 check("GLib finds the app for the scheme", info and info.get_id() == f"{ID}.desktop", info)
 
@@ -663,6 +672,7 @@ check("a file manager points at the file", files.last("ShowItems") and files.las
 shutil.copy(f"{HOME}/plain.txt", f"{HOME}/old.txt")
 check("a file goes to the trash", "Done" in app.answer("bin", "trash", "bin", f"{HOME}/old.txt") and not os.path.exists(f"{HOME}/old.txt") and os.path.exists(f"{data}/Trash/files/old.txt"), app.lines[-1:])
 
+check("but none whose name goes on after a zero byte", "Failed" in app.answer("bin", "trash", "bin", f"{HOME}/plain.txt<0>.old") and os.path.exists(f"{HOME}/plain.txt"), app.lines[-1:])
 check("an empty clipboard has no text", "None" in app.answer("p", "paste", "p") and "false" in app.answer("p", "has-text", "p"), app.lines[-1:])
 check("text is copied", "Done" in app.answer("c", "copy", "c", "plain ü", "<b>bold</b>"), app.lines[-1:])
 line = app.answer("p", "paste", "p")
@@ -681,6 +691,7 @@ check("and pasted", "width: 2, height: 2" in line, line[:200])
 check("files are copied", "Done" in app.answer("c", "copy-files", "c", f"{HOME}/a b.note", f"{HOME}/plain.txt"), app.lines[-1:])
 line = app.answer("p", "paste-files", "p")
 check("and pasted", f"{HOME}/a b.note" in line and "plain.txt" in line, line)
+check("no files are nothing to copy", "no files" in app.answer("c", "copy-files", "c"), app.lines[-1:])
 check("but not from a path that is not whole", "not an absolute path" in app.answer("c", "copy-files", "c", "x"), app.lines[-1:])
 got = app.answers("long", 3, "long", "long", "40000")
 shalom = "\u05e9\u05dc\u05d5\u05dd <b>&amp; \U0001f600" * 40000
@@ -746,6 +757,19 @@ if box:
     subprocess.run(["xdotool", "windowfocus", "--sync", box])
     key("Tab", "space")
 check("a box without buttons can be closed", app.hears(r'^Chosen \{ tag: q, button: Option.None \}'), app.lines[-1:])
+app.read = len(app.lines)
+start = app.read
+for title in ("One", "\u05e9\u05dc\u05d5\u05dd " * 200):
+    app.ask("alert", "twin", title)
+until(lambda: len(windows()) == 3)
+settle(500)
+for _ in range(2):
+    boxes = [w for w in windows() if w != main_window]
+    if boxes:
+        subprocess.run(["xdotool", "windowfocus", "--sync", boxes[-1]])
+        key("Escape")
+twins = lambda: [line for line in app.lines[start:] if line.startswith("Chosen { tag: twin,")]
+check("two boxes with one tag are both answered", until(lambda: len(twins()) == 2) and len(windows()) == 1, (twins(), windows()))
 app.ask("pick", "f", "file", HOME)
 box = dialog()
 settle(800)

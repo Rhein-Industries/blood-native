@@ -58,6 +58,7 @@ priv fn register(app: App, program: str) needs { Handlers, std.sys.Env, std.sys.
     // A package says it on the other systems, and in a Flatpak or a Snap.
     if !(HERE is .Linux) || is_boxed(program) { return }
     if program.is_empty() { fail appdata.Refused { why: NO_PROGRAM } }
+    if !names_file(app.id) { fail appdata.Refused { why: "the app id `${app.id}` cannot name a file" } }
     let .Some(data) = xdg_folder("XDG_DATA_HOME", ".local/share") else { fail appdata.Refused { why: "there is no home folder" } }
     let folder = "$data/applications"
     let file = "${app.id}.desktop"
@@ -73,7 +74,7 @@ priv fn register(app: App, program: str) needs { Handlers, std.sys.Env, std.sys.
     // Asked before the entry is there: from then on the app itself is an answer.
     let free: Vec<str> = []
     for s in types.schemes { if !Handlers.has(s) { free.push(s.clone()) } }
-    match plan(current, own_entry(app, program, types), types, starts_this) {
+    match plan(current, own_entry(app, program, icon_beside(app, program), types), types, starts_this) {
         .Foreign => fail appdata.Refused { why: "$folder/$file starts another copy of the app, so links and files open that one" }
         .Current => {}
         .Write(text) => {
@@ -86,7 +87,9 @@ priv fn register(app: App, program: str) needs { Handlers, std.sys.Env, std.sys.
     let .Some(settings) = xdg_folder("XDG_CONFIG_HOME", ".config") else { return }
     let text = read_entry("$settings/mimeapps.list")? ?? ""
     for s in free { text = with_default(text, s, file) }
-    save_whole(settings, "mimeapps.list", text)?
+    // Some keep their settings elsewhere and have only links to them here.
+    let path = resolved("$settings/mimeapps.list") ?? "$settings/mimeapps.list"
+    save_whole(std.path.parent(path) ?? settings, std.path.file_name(path) ?? "mimeapps.list", text)?
 }
 
 /// Whether the first word of an `Exec` is `program`, by its path or by its name on the `PATH`.
@@ -94,8 +97,8 @@ priv fn is_same_program(word: str, program: str) -> bool needs { std.sys.Env, st
     if word.starts_with("/") { return word == program || resolved(word) == .Some(resolved(program) ?? program.clone()) }
     if word.contains("/") { return false }
     for dir in (std.sys.Env.var_non_empty("PATH") ?? "").split(":") {
-        let path = "$dir/$word"
-        if resolved(path) is .Some(real) { return real == (resolved(program) ?? program.clone()) }
+        // A folder of that name starts nothing, so the search goes on.
+        if resolved("$dir/$word") is .Some(real) && !is_folder(real) { return real == (resolved(program) ?? program.clone()) }
     }
     false
 }
@@ -103,6 +106,17 @@ priv fn is_same_program(word: str, program: str) -> bool needs { std.sys.Env, st
 /// The file that `path` leads to, if there is one.
 priv fn resolved(path: str) -> Option<str> needs { std.sys.Fs } {
     try { if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.resolve(path)?) } else { .None } } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// The app's icon as an entry names it: the picture next to the program if there is one, for an app that
+/// was only unpacked somewhere, else the one of its id in the desktop's theme.
+priv fn icon_beside(app: App, program: str) -> str needs { std.sys.Fs } {
+    let icon = std.path.join(std.path.parent(program) catch { std.NotFound { .. } => return app.id.clone() }, "${app.id}.png")
+    if resolved(icon) is .Some(real) && !is_folder(real) { icon } else { app.id.clone() }
 }
 
 @derive(Eq, Show) priv enum Plan {
@@ -122,10 +136,10 @@ priv fn plan(current: Option<str>, ours: str, types: Types, starts_this: bool) -
     match completed(text, types) { .Some(more) => .Write(more), .None => .Current }
 }
 
-priv fn own_entry(app: App, program: str, types: Types) -> str {
+priv fn own_entry(app: App, program: str, icon: str, types: Types) -> str {
     let types_line = ""
     for t in types.all { types_line.push("$t;") }
-    "[Desktop Entry]\nType=Application\nName=${escaped(one_line(app.name))}\nExec=${exec_word(program)} ${types.code}\nTryExec=${escaped(program)}\nIcon=${escaped(app.id)}\nStartupWMClass=${escaped(app.id)}\nTerminal=false\nMimeType=$types_line\n$MARK=true\n"
+    "[Desktop Entry]\nType=Application\nName=${escaped(one_line(app.name))}\nExec=${exec_word(program)} ${types.code}\nTryExec=${escaped(program)}\nIcon=${escaped(icon)}\nStartupWMClass=${escaped(app.id)}\nTerminal=false\nMimeType=$types_line\n$MARK=true\n"
 }
 
 /// The entry with the types it lacks and with a place for URLs in its `Exec`, or none when it has both.
@@ -228,13 +242,23 @@ priv fn with_url_code(exec: str, code: str) -> Option<str> {
     .Some("${exec[..from + 1]}$u${exec[from + 2..]}")
 }
 
-/// The list of default apps with `file` for `kind`, in its group `[Default Applications]`.
+/// The list of default apps with `file` for `kind`, in its group `[Default Applications]`, before the ones
+/// that were there, which are gone or this would not be asked for.
 priv fn with_default(text: str, kind: str, file: str) -> str {
     let lines: Vec<str> = if text.is_empty() { [] } else { text.split("\n") }
     while !lines.is_empty() && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
     let entry = "$kind=$file"
     for i in 0..lines.len() {
         if ascii_trimmed(lines[i]) != "[Default Applications]" { continue }
+        // Of a line that is there twice readers take the last, so there may be only one.
+        for k in i + 1..lines.len() {
+            let line = ascii_trimmed(lines[k])
+            if line.starts_with("[") { break }
+            let .Some(at) = line.find_byte_from(0, { c => c == '=' }) else { continue }
+            if ascii_trimmed(line[..at]) != kind { continue }
+            lines[k] = with_value(lines[k], "$file;${written_value(line)}")
+            return "${std.text.join(lines, "\n")}\n"
+        }
         let _ = lines.insert(i + 1, entry) catch { NotFound { .. } => return text.clone() }
         return "${std.text.join(lines, "\n")}\n"
     }

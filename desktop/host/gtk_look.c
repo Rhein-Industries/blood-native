@@ -683,6 +683,7 @@ BnRare *bn_mix_rare(const BnLook *from, const BnLook *to, double ms) {
 gboolean bn_play(const BnRare *r, double ms, BnPlay *out) {
     double at = ms - (double)r->delay, one = MAX(r->ms, 1);
     *out = (BnPlay){0, 1, 1, 0};
+    if (!(r->ms > 0)) return FALSE; /* nothing can go round in no time */
     if (r->times && at >= one * r->times) return FALSE;
     if (at < 0) return TRUE;
     float p = (float)fmod(at / one, 1), first = 2 * p, second = first - 1, k;

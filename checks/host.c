@@ -805,8 +805,10 @@ static void extremes(void) {
     check(complaints == before, "and what comes after them is drawn, too");
 }
 
+static double shown_after(void);
+
 /* What is too large for the font library, by itself or by the views around it, is left out, and what comes after
- * it is drawn all the same. */
+ * it is drawn all the same. The window is small by now. */
 static void giant_letters(void) {
     int before = complaints;
     begin();
@@ -814,18 +816,19 @@ static void giant_letters(void) {
     create(2, 1, 0, BN_KIND_VIEW, 0); place(2, 0, 0, 100, 100);
     create(3, 2, 0, BN_KIND_VIEW, 0); place(3, 0, 0, 100, 100);
     create(4, 3, 0, BN_KIND_TEXT, 0); place(4, 0, 0, 60, 40); letters_of(4, 0, FALSE, "Hg\xf0\x9f\x98\x80", 1000);
-    create(5, 1, 2, BN_KIND_VIEW, 0); place(5, 300, 300, 40, 40); box(5, 0x0000ffff, 0, 0, FALSE);
-    end();
-    shoot();
-    gboolean all = near_to(dot_at(320, 320), 0x0000ff);
+    create(5, 1, 2, BN_KIND_VIEW, 0); place(5, 150, 140, 40, 40); box(5, 0x0000ffff, 0, 0, FALSE);
+    shown_after();
+    shoot_now();
+    gboolean all = near_to(dot_at(170, 160), 0x0000ff);
     for (float k = 1; k < 3000; k *= 3) {
         /* Now one view around it grows, now the other. */
         begin();
         tell(BN_OP_LOOK); u64(2 + (uint64_t)k % 2); u32(256); f32(0); f32(0); f32(k); f32(k); for (int i = 0; i < 5; i++) f32(0);
-        end();
-        shoot();
-        all = all && near_to(dot_at(320, 320), 0x0000ff);
+        shown_after();
+        shoot_now();
+        all = all && near_to(dot_at(170, 160), 0x0000ff);
     }
+    if (!all) fprintf(stderr, "      the window is %d by %d\n", shot_w, shot_h);
     check(all && complaints == before, "letters of any size leave what comes after them alone");
     begin(); remove_it(1); end();
     drain(0);

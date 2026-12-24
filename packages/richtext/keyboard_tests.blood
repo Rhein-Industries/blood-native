@@ -1,0 +1,86 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/view/{keys,controller}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace richtext
+
+priv fn key_press(keys: str) -> KeyPress {
+    let parts = keys.split("-")
+    KeyPress { key: parts[parts.len() - 1].clone(), shift: parts.contains("Shift"), ctrl: parts.contains("Ctrl"), alt: parts.contains("Alt"), meta: parts.contains("Meta") }
+}
+
+/// An editor after some keys, each of which has to do something.
+priv fn after_keys(text: str, keys: [str], is_mac: bool = false) -> str fails { Error } {
+    let e = starter_editor(text, ["trailingNode"])?
+    for k in keys { if e.key(key_press(k), is_mac) != .Done { return "$k: not used" } }
+    e.doc().check(e.schema())?
+    shown(e)
+}
+
+test "arrows go by characters, words, blocks and to the ends" {
+    let text = "doc(p('<a>one, two') p('b'))"
+    assert after_keys(text, ["ArrowRight"])? == "doc(p('o<a>ne, two') p('b'))"
+    assert after_keys(text, ["Ctrl-ArrowRight", "Ctrl-ArrowRight"])? == "doc(p('one,<a> two') p('b'))"
+    assert after_keys(text, ["Alt-ArrowRight"], true)? == "doc(p('one<a>, two') p('b'))"
+    assert after_keys(text, ["Ctrl-End"])? == "doc(p('one, two') p('b<a>'))"
+    assert after_keys(text, ["Shift-Ctrl-End", "ArrowRight"])? == "doc(p('one, two') p('b<a>'))"
+    assert after_keys(text, ["Shift-ArrowRight", "Shift-ArrowRight", "ArrowLeft"])? == "doc(p('<a>one, two') p('b'))"
+    assert after_keys("doc(p('one<a>') p('b'))", ["ArrowRight"])? == "doc(p('one') p('<a>b'))"
+    assert after_keys("doc(p('one') p('<a>b'))", ["Shift-ArrowLeft"])? == "doc(p('one<b>') p('<a>b'))"
+    // At the ends of the document it stays.
+    assert after_keys("doc(p('<a>b'))", ["ArrowLeft"])? == "doc(p('<a>b'))"
+}
+
+test "arrows step over what reads as one character, and stop beside blocks without text" {
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"
+    assert after_keys("doc(p('<a>${family}b'))", ["ArrowRight"])? == "doc(p('$family<a>b'))"
+    assert after_keys("doc(p('e\u{301}<a>b'))", ["ArrowLeft"])? == "doc(p('<a>e\u{301}b'))"
+    assert after_keys("doc(p('a<a>') hr p('b'))", ["ArrowRight"])? == "doc(p('a') hr p('b')) node 3"
+    assert after_keys("doc(p('a<a>') hr p('b'))", ["ArrowRight", "ArrowRight"])? == "doc(p('a') hr p('<a>b'))"
+}
+
+test "Backspace and Delete take a character or a word, and join blocks at their edges" {
+    assert after_keys("doc(p('one two<a>'))", ["Backspace"])? == "doc(p('one tw<a>'))"
+    assert after_keys("doc(p('one two<a>'))", ["Ctrl-Backspace"])? == "doc(p('one <a>'))"
+    assert after_keys("doc(p('<a>one two'))", ["Alt-Delete"], true)? == "doc(p('<a> two'))"
+    assert after_keys("doc(p('a') p('<a>b'))", ["Backspace"])? == "doc(p('a<a>b'))"
+    assert after_keys("doc(p('a<a>') p('b'))", ["Delete"])? == "doc(p('a<a>b'))"
+    assert after_keys("doc(p('\u{1f468}\u{200d}\u{1f469}<a>'))", ["Backspace"])? == "doc(p('<a>'))"
+    // Signs that are typed one after the other go so, too.
+    assert after_keys("doc(p('\u{0915}\u{093f}<a>'))", ["Backspace"])? == "doc(p('\u{0915}<a>'))"
+}
+
+test "keys that are for others are given back" {
+    let e = starter_editor("doc(p('a<a>b<b>c'))")?
+    assert e.key(key_press("Ctrl-c")) == .Copy && e.key(key_press("Meta-x"), true) == .Cut
+    assert e.key(key_press("ArrowDown")) == .Line { to: .Forward, extend: false } && e.key(key_press("Shift-PageUp")) == .Page { to: .Backward, extend: true }
+    assert e.key(key_press("Home")) == .LineEdge { to: .Backward, extend: false } && e.key(key_press("Meta-ArrowRight"), true) == .LineEdge { to: .Forward, extend: false }
+    assert e.key(key_press("Tab")) == .Leave { to: .Forward } && e.key(key_press("Shift-Tab")) == .Leave { to: .Backward }
+    assert e.key(key_press("q")) == .Unused && e.key(key_press("F1")) == .Unused && e.key(key_press("Ctrl-Tab")) == .Unused
+    assert e.key(key_press("Escape")) == .Done && e.key(key_press("Escape")) == .Unused && e.key(key_press("Ctrl-c")) == .Unused
+    assert shown(e).contains("'ab<a>c'")
+    assert e.key(key_press("Meta-Backspace"), true) == .DeleteLine { to: .Backward }
+    assert e.delete_to(1) && shown(e).contains("p('<a>c')") && !e.delete_to(5)
+}
+
+test "keys that change something do not where that is not allowed, others do" {
+    let e = starter_editor("doc(p('a<a>b'))", ["trailingNode"])?
+    e.is_editable = false
+    assert e.key(key_press("Backspace")) == .Unused && e.key(key_press("Enter")) == .Unused
+    assert e.key(key_press("Shift-ArrowRight")) == .Done && e.key(key_press("Ctrl-x")) == .Copy && e.key(key_press("Ctrl-a")) == .Done
+    assert shown(e) == "doc(p('ab')) all"
+}
+
+test "characters that come together are typed one by one" {
+    let e = starter_editor("doc(p('<a>'))", ["trailingNode"])?
+    assert e.type_keys("# a **b**")
+    assert shown(e) == "doc(h('a ' b('b<a>')))"
+    assert !e.type_keys("")
+}
+
+test "a node in a text is selected on the way over it" {
+    let s = whole_kit(StarterOptions { is_image_inline: true })?
+    let doc = Node.from_html(s, "<p>a<img src=\"b\">c<br>d</p>")?
+    let state = EditorState.new(s, StateOptions { doc: .Some(doc), selection: .Some(Selection.cursor_at(2)) })?
+    assert state.node_beside(.Forward) == .Some(.Node { from: 2, to: 3 }) && state.node_beside(.Backward) is .None
+    let after = EditorState.new(state.schema().to_owned(), StateOptions { doc: .Some(state.doc().to_owned()), selection: .Some(Selection.cursor_at(4)) })?
+    // A line break cannot be selected.
+    assert after.node_beside(.Forward) is .None && after.node_beside(.Backward) is .None
+}

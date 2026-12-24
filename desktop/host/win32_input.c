@@ -401,10 +401,20 @@ void bn_set_hovered(BnView *v, BOOL on) {
     push(BN_EV_HOVER, v, on, 0, 0, 0);
 }
 
+/* A place in the window, for the text of an event. What turns, moves or scrolls a view on the screen is in
+ * it, which the app cannot know. */
+typedef struct { char text[48]; } Place;
+static Place place_of(float x, float y) {
+    Place p;
+    snprintf(p.text, sizeof p.text, "%.6g\x1f%.6g", (double)x, (double)y);
+    return p;
+}
+
 /* code: the phase in the low byte (0 down, 1 move, 2 up, 3 cancel, 4 hover), then the button. */
 static void push_pointer(BnView *v, uint32_t phase, float x, float y, int clicks) {
     BnPoint p = local(v, x, y);
-    BnEvent e = {.kind = BN_EV_POINTER, .id = v->id, .a = p.x, .b = p.y, .c = clicks, .mods = bn_mods(), .code = phase};
+    Place at = place_of(x, y);
+    BnEvent e = {.kind = BN_EV_POINTER, .id = v->id, .a = p.x, .b = p.y, .c = clicks, .mods = bn_mods(), .code = phase, .text = at.text};
     bn_push(e);
 }
 
@@ -782,7 +792,12 @@ void bn_mouse_up(int button, float x, float y) {
     if (drag) push_pointer(drag, 2, x, y, 1);
     if (press) {
         set_active(press, FALSE);
-        if (can_press(press) && bn_enabled(press) && is_inside(press, local(press, x, y))) push(BN_EV_PRESS, press, clicks, 0, 0, bn_mods());
+        BnPoint p = local(press, x, y);
+        if (can_press(press) && bn_enabled(press) && is_inside(press, p)) {
+            Place at = place_of(x, y);
+            BnEvent e = {.kind = BN_EV_PRESS, .id = press->id, .a = clicks, .b = p.x, .c = p.y, .mods = bn_mods(), .text = at.text};
+            bn_push(e);
+        }
     }
 }
 
@@ -882,7 +897,7 @@ static BOOL wants_finger(BnView *v) {
     return FALSE;
 }
 
-void bn_touch(int phase, float x, float y) {
+void bn_touched(int phase, float x, float y) {
     double now = bn_now();
     if (phase == 0) {
         BnView *hit = bn_pick(x, y, FALSE);

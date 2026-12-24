@@ -194,7 +194,7 @@ static void poke(void) {
     }
     case 8: SendMessageW(w, one_in(3) ? WM_KEYUP : WM_KEYDOWN, keys[roll(ARRAYSIZE(keys))], one_in(4) ? 0x40000001 : 1); break;
     case 9: SendMessageW(w, WM_CHAR, one_in(4) ? roll(0x10000) : 'a' + roll(26), 1); break;
-    case 10: bn_touch((int)roll(4), (float)x, (float)y); break;
+    case 10: bn_touched((int)roll(4), (float)x, (float)y); break;
     case 11: if (one_in(6)) SendMessageW(w, WM_CAPTURECHANGED, 0, 0); else SendMessageW(w, one_in(2) ? WM_KILLFOCUS : WM_SETFOCUS, 0, 0); break;
     case 12:
         if (one_in(8)) SendMessageW(w, WM_SETTINGCHANGE, 0, 0);

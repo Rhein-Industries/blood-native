@@ -742,6 +742,7 @@ void page_window(void) {
     states_of_window();
     beside_a_field();
     key_that_never_came_up();
+    places_of_a_press();
     put_away();
     lose_the_card();
     on_the_title();

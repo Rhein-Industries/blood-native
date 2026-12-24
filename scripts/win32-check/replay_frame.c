@@ -166,6 +166,26 @@ void beside_a_field(void) {
     remove_all();
 }
 
+/* A press and the pointer say where they are, in the view and in the window, also in what is turned. */
+void places_of_a_press(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 100, 100, 100, 100); wants(1, BN_WANTS_PRESS | BN_WANTS_POINTER);
+    op(BN_OP_LOOK, 1); put32(256); putf(20); putf(0); putf(1); putf(1); putf(90); putf(0); putf(0); putf(0.5); putf(0.5);
+    end();
+    said(ANY);
+    click_at(130, 110);
+    char got[300] = "";
+    for (Event e; take_event(150, &e);) {
+        if (e.kind != BN_EV_PRESS && (e.kind != BN_EV_POINTER || (e.code & 0xff) == 4)) continue;
+        for (char *c = e.text; *c; c++) if (*c == '\x1f') *c = ' ';
+        double x = 0, y = 0;
+        sscanf(e.text, "%lf %lf", &x, &y);
+        snprintf(got + strlen(got), sizeof got - strlen(got), "%s %.0f %.0f in %.0f %.0f; ", e.kind == BN_EV_PRESS ? "press" : "pointer", round(e.kind == BN_EV_PRESS ? e.b : e.a), round(e.kind == BN_EV_PRESS ? e.c : e.b), round(x), round(y));
+    }
+    same("a press says where it was", got, "pointer 10 90 in 130 110; pointer 10 90 in 130 110; press 10 90 in 130 110; ");
+    remove_all();
+}
+
 /* A key that goes down in one window and comes up in another one says nothing when it is pressed again. */
 void key_that_never_came_up(void) {
     begin();

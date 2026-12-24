@@ -312,7 +312,7 @@ void bn_mouse_lost(void);
 BOOL bn_dismiss(BnView *hit); /* closes overlays above what was pressed; whether there were any */
 /* In notches, to the right and down. */
 void bn_wheel(float x, float y, double dx, double dy, BOOL precise);
-void bn_touch(int phase, float x, float y); /* 0 down, 1 move, 2 up, 3 cancel */
+void bn_touched(int phase, float x, float y); /* 0 down, 1 move, 2 up, 3 cancel */
 BOOL bn_touch_step(double now);
 void bn_recheck_pointer(void);
 void bn_check_focus(void); /* after changes: the focus cannot stay on what is hidden by now */

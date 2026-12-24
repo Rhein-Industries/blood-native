@@ -635,7 +635,7 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (!(HIWORD(wp) & POINTER_MESSAGE_FLAG_PRIMARY)) break;
         POINT p = {(short)LOWORD(lp), (short)HIWORD(lp)};
         ScreenToClient(w, &p);
-        bn_touch(msg == WM_POINTERDOWN ? 0 : msg == WM_POINTERUPDATE ? 1 : msg == WM_POINTERUP ? 2 : 3, (float)p.x / s, (float)p.y / s);
+        bn_touched(msg == WM_POINTERDOWN ? 0 : msg == WM_POINTERUPDATE ? 1 : msg == WM_POINTERUP ? 2 : 3, (float)p.x / s, (float)p.y / s);
         break;
     }
     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {

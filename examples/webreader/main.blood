@@ -1,0 +1,105 @@
+/// Loads what is at an address and shows it as text while it comes. `webreader https://example.com`
+/// begins there.
+namespace webreader
+
+pub struct State {
+    pub address: str = ""
+    /// What is on its way: a new address takes the place of the old one.
+    pub loading: bool = false
+    pub progress: net.Progress = net.Progress {}
+    pub text: str = ""
+    /// What the server said about it.
+    pub about: str = ""
+    pub error: Option<net.Failure> = .None
+}
+
+pub enum Msg {
+    Address(str)
+    Go
+    Stop
+    /// The next of the text.
+    More(str)
+    Loading(net.Progress)
+    Done(Result<net.Answer, net.Failure>, net.Progress)
+}
+
+pub enum Job { Read(str) }
+
+/// How much of a text is shown, in bytes.
+priv const LONGEST: u64 = 20000
+
+pub fn do_job(move job: Job, mut t: work.Task<Msg>) -> Msg needs { net.Net } {
+    match move job {
+        .Read(address) => {
+            let letters = net.TextPieces.new()
+            let p = net.Progress {}
+            let end = try net.get(address).stream { a, bytes =>
+                if p.got == 0 { letters = net.TextPieces.for_type(a.header("content-type") ?? "") }
+                let on = p.got >= LONGEST || t.tell(.More(letters.push(bytes)))
+                p.got += bytes.len()
+                p.size = a.size()
+                on && t.latest(.Loading(p))
+            }
+            .Done(move end, p)
+        }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
+    match move msg {
+        .Address(text) => s.address = move text
+        .Go => {
+            if !s.address.contains(":") { s.address = "https://${s.address}" }
+            s = State { address: s.address.clone(), loading: true }
+            work.start(mut cx, "read", Job.Read(s.address.clone()))
+        }
+        .Stop => {
+            work.cancel(mut cx, "read")
+            s.loading = false
+            s.about = "Stopped"
+        }
+        .More(text) => s.text.push(text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), LONGEST - s.text.len()))])
+        .Loading(p) => s.progress = p
+        .Done(.Ok(a), p) => {
+            s.loading = false
+            let kind = if a.mime() == "" { "" } else { "${a.mime()}, " }
+            // For an error nothing was shown on the way.
+            s.about = "${a.status} ${net.status_text(a.status)}, $kind${work.ByteSize { bytes: p.got + a.body.len() }.rounded()}"
+            if !a.is_ok() { s.text = a.text() }
+        }
+        .Done(.Err(e), _) => {
+            s.loading = false
+            s.error = .Some(move e)
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: native.View<Msg>) {
+    let c = v.colors()
+    v.view("page", style.new().fill().pad(20.0).gap(14.0).bg(c.background).color(c.foreground)) { mut v =>
+        v.row("ask", style.new().gap(8.0).items(.Center)) { mut v =>
+            base.input(mut v, "address", s.address, base.InputOptions { label: "Address", submit: .Some(.Go), style: style.new().flex(1.0) }) { t => Msg.Address(t.clone()) }
+            if s.loading { base.button(mut v, "stop", "Stop", .Stop, variant: .Outline) } else { base.button(mut v, "go", "Load", .Go, enabled: s.address != "") }
+        }
+        v.row("state", style.new().h(20.0).gap(10.0).items(.Center)) { mut v =>
+            if s.loading {
+                let part = s.progress.part()
+                base.progress(mut v, "bar", if part is .Some(x) { .Some(x * 100.0) } else { .None }, label: "Loading", style: style.new().flex(1.0))
+                v.text("got", work.ByteSize { bytes: s.progress.got }.rounded(), style.new().color(c.muted_foreground))
+            } else {
+                v.text("about", s.about, style.new().color(c.muted_foreground))
+            }
+        }
+        if s.error is .Some(e) { base.alert(mut v, "error", "This address cannot be shown", text: "$e", destructive: true) }
+        v.scroll("text", style.new().grow(1.0).h(0.0).border(1.0, c.border).rounded(8.0)) { mut v =>
+            v.text("all", s.text, style.new().pad(12.0))
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { desktop.Host, desktop.Bell, std.sys.Host, std.tasks.PoolTasks, net.Live } {
+        let address = std.os.args().get(0) ?? "https://example.com"
+        desktop.run_working<State, Msg, Job>("Web reader", 640.0, 480.0, State { address: move address }, draw, on, do_job)
+    }
+}

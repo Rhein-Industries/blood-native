@@ -55,6 +55,8 @@ size_t bn_wait(double ms, uint32_t (*turn)(void *app), void *app);
  * events of the system belong to the loop that runs. */
 void bn_turn(void);
 uint32_t bn_turning(void);
+/* Whether the app said in such a turn that it wants to end. The host then leaves the loop. */
+uint32_t bn_ending(void);
 
 /* Leaves `len` bytes for the app from the code named `of`, from any thread. The app hears of them in
  * the order they came, once it has drawn for the first time. */

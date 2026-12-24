@@ -37,13 +37,17 @@ static void stops(void) {
     for (uint32_t i = 0; i < n; i++) { u32(g_rand_int(dice)); f32(one_in(8) ? number() : (float)i / 4); }
 }
 
+#include <limits.h>
+#include "looks.h"
+
 static void look(void) {
     uint32_t f = g_rand_int(dice) & 0x3fff;
+    if (one_in(3)) f |= g_rand_int(dice) & g_rand_int(dice) & 0x1fffc000;
     if (!one_in(6)) f &= ~2048u; /* mostly to be seen */
     if (quick || !one_in(8)) f &= ~512u; /* a blur takes long to draw */
     u32(f);
     if (f & 1) u32(g_rand_int(dice));
-    if (f & 2) { uint32_t n = roll(3); u16((uint16_t)n); while (n--) { u8((uint8_t)roll(4)); f32(number()); f32(0.5f); f32(number()); u8((uint8_t)roll(2)); stops(); } }
+    if (f & 2) { uint32_t n = roll(3); u16((uint16_t)n); while (n--) gradient(); }
     if (f & 4) for (int i = 0; i < 4; i++) f32(number());
     if (f & 8) { u8((uint8_t)roll(5)); for (int i = 0; i < 4; i++) f32((float)roll(9)); for (int i = 0; i < 4; i++) u32(g_rand_int(dice)); }
     if (f & 16) { uint32_t n = roll(4); u16((uint16_t)n); while (n--) { for (int i = 0; i < 4; i++) f32(!quick && one_in(50) ? number() : (float)roll(12)); u32(g_rand_int(dice)); u8((uint8_t)roll(2)); } }
@@ -52,7 +56,8 @@ static void look(void) {
     if (f & 256) { for (int i = 0; i < 9; i++) f32(i == 2 || i == 3 ? (float)roll(3) : number()); }
     if (f & 512) f32(one_in(9) ? number() : 2);
     if (f & 1024) u8((uint8_t)roll(30));
-    if (f & 8192) { f32(one_in(5) ? number() : 30); f32((float)roll(20)); u32(g_rand_int(dice) & 31); f32(0.4f); f32(0); f32(0.2f); f32(1); }
+    if (f & 8192) { f32(one_in(5) ? number() : 30); f32((float)roll(20)); u32(g_rand_int(dice) & 0x2ff); easing(); }
+    rare(f);
 }
 
 static void drawing(void) {
@@ -94,12 +99,13 @@ static void content(uint32_t kind) {
     case BN_KIND_TEXT: {
         uint32_t n = roll(4);
         u8((uint8_t)roll(5)); u32(roll(4)); u8(one_in(4)); u8((uint8_t)roll(2)); u32(n);
-        while (n--) { str(words()); str(one_in(4) ? "https://example.org/" : ""); style(); }
+        for (uint32_t i = 0; i < n; i++) { str(words()); str(one_in(4) ? "https://example.org/" : ""); style(); }
+        if (one_in(3)) { uint32_t k = roll(n + 1); u8((uint8_t)roll(5)); f32(one_in(9) ? number() : (float)roll(3) / 2); u16((uint16_t)k); for (uint32_t i = 0; i < k; i++) { u32(i); rare_letters(); } }
         break;
     }
-    case BN_KIND_IMAGE: u8((uint8_t)roll(6)); u32(one_in(3) ? g_rand_int(dice) : 0); f32((float)roll(3)); str(one_in(2) ? DOT : one_in(2) ? "data:broken" : "/nowhere.png"); break;
+    case BN_KIND_IMAGE: u8((uint8_t)roll(6)); u32(one_in(3) ? g_rand_int(dice) : 0); f32((float)roll(3)); str(one_in(2) ? DOT : one_in(2) ? "data:broken" : "/nowhere.png"); if (one_in(3)) { f32(number()); f32(1); f32(0); f32(number()); u8((uint8_t)roll(2)); } break;
     case BN_KIND_SCROLL: u8((uint8_t)roll(2)); u8((uint8_t)roll(2)); u8((uint8_t)roll(2)); break;
-    case BN_KIND_INPUT: u8((uint8_t)roll(9)); u8((uint8_t)roll(5)); u8((uint8_t)roll(2)); u8(one_in(5)); u32(one_in(3) ? roll(9) : 0); u32(g_rand_int(dice)); style(); str(words()); str(words()); break;
+    case BN_KIND_INPUT: u8((uint8_t)roll(9)); u8((uint8_t)roll(5)); u8((uint8_t)roll(2)); u8(one_in(5)); u32(one_in(3) ? roll(9) : 0); u32(g_rand_int(dice)); style(); str(words()); str(words()); if (one_in(3)) rare_letters(); break;
     case BN_KIND_CANVAS: drawing(); break;
     case BN_KIND_CONTROL: {
         double v = one_in(9) ? (double)number() : g_rand_double(dice);
@@ -144,14 +150,18 @@ static void change(void) {
     }
     case 4: tell(BN_OP_REMOVE); u64(id); break;
     case 5: tell(BN_OP_MOVE); u64(id); u64(roll(NODES)); break;
-    case 6: case 7: case 8: tell(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32((float)roll(9)); break;
+    case 6: case 7: case 8: tell(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32((float)roll(9));
+        if (one_in(5)) { u8((uint8_t)roll(20)); for (int i = 0; i < 4; i++) f32(one_in(9) ? number() : (float)roll(20)); }
+        break;
     case 9: case 10: tell(BN_OP_LOOK); u64(id); look(); break;
     case 11: case 12: case 13: tell(BN_OP_CONTENT); u64(id); content(one_in(30) ? roll(8) : kinds[id]); break;
     case 14: case 15: tell(BN_OP_WANTS); u64(id); u32(g_rand_int(dice) & (one_in(5) ? 0xffffff : 0xfff)); break;
     case 16: tell(BN_OP_ACCESS); u64(id); access_of(); break;
     case 17: tell(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
-        switch (roll(7)) {
+        switch (roll(9)) {
+        case 7: tell(BN_OP_CARRY); u64(id); { uint32_t n = roll(3); u16((uint16_t)n); while (n--) str("/tmp/x"); str(words()); } break;
+        case 8: if (one_in(9)) { tell(BN_OP_WINDOW); u8((uint8_t)roll(9)); f32((float)roll(400)); f32((float)roll(400)); } break;
         case 0: tell(BN_OP_FOCUS); u64(id); break;
         case 1: tell(BN_OP_BLUR); break;
         case 2: tell(BN_OP_REVEAL); u64(id); break;
@@ -167,7 +177,7 @@ static void change(void) {
         else if (one_in(10)) { tell(BN_OP_COPY); str(words()); }
         /* One of a later version, and a known one with more in it. */
         else if (one_in(2)) { tell((uint8_t)(100 + roll(100))); str(words()); }
-        else { tell(BN_OP_FRAME); u64(id); for (int i = 0; i < 8; i++) f32((float)roll(90)); str(words()); }
+        else { tell(BN_OP_EXTENT); u64(id); f32((float)roll(90)); f32((float)roll(90)); str(words()); }
     }
 }
 
@@ -215,6 +225,7 @@ static void cut_short(void) {
         if (!send(len)) wrong++;
         drain(0);
     }
+    if (wrong || cuts <= 1000) fprintf(stderr, "      %d wrong of %d\n", wrong, cuts);
     check(cuts > 1000 && wrong == 0, "a buffer that is cut short is refused");
 }
 
@@ -605,6 +616,7 @@ static void rough_hands(uint32_t seeds) {
     static const guint with[] = {0, 0, 0, GDK_KEY_Shift_L, GDK_KEY_Control_L};
     static struct { guint64 born; gboolean down; } hands[NODES];
     int stray = 0, events = 0, drags = 0;
+    /* How much of it reaches the views depends on how busy the computer is, so there is more until it is enough. */
     for (uint32_t s = 0; s < seeds || (drags < (int)seeds && s < 3 * seeds); s++) {
         g_rand_set_seed(dice, 20000 + s);
         begin(); tell(BN_OP_RESIZE); f32(500); f32(400); end();
@@ -735,7 +747,7 @@ static void pictures(void) {
  * drawing has to end, and soon. */
 static void extremes(void) {
     static const float sizes[] = {0, 0.001f, 100, 5e4f, 1e7f}, numbers[] = {1e-6f, 40, 5e4f, 1e7f};
-    static const char *const parts[] = {"nothing", "gradients", "radius", "border", "shadow", "outline", "blur", "transform", "drawing"};
+    static const char *const parts[] = {"nothing", "gradients", "radius", "border", "shadow", "outline", "blur", "transform", "drawing", "filters", "shape", "steps", "smooth corners", "backdrop"};
     double worst = 0;
     int slow = 0;
     for (uint32_t part = 1; part < G_N_ELEMENTS(parts); part++) for (uint32_t i = 0; i < 5; i++) for (uint32_t k = 0; k < 4; k++) for (uint8_t kind = 0; kind < 6; kind++) {
@@ -745,7 +757,7 @@ static void extremes(void) {
         create(1, 0, 0, part == 8 ? BN_KIND_CANVAS : BN_KIND_VIEW, 0);
         tell(BN_OP_FRAME); u64(1); f32(5); f32(5); f32(w); f32(i % 2 ? w : 100); for (int n = 0; n < 4; n++) f32(0);
         tell(BN_OP_LOOK); u64(1);
-        u32(1u | (part == 1 ? 2u : part == 2 ? 4u : part == 3 ? 12u : part == 4 ? 20u : part == 5 ? 36u : part == 6 ? 512u : part == 7 ? 256u : 0u));
+        u32(1u | (part == 1 ? 2u : part == 2 ? 4u : part == 3 ? 12u : part == 4 ? 20u : part == 5 ? 36u : part == 6 ? 512u : part == 7 ? 256u : part == 9 ? 0x4000u : part == 10 ? 0x20000u : part == 11 ? 0x180000u : part == 12 ? 0x200001cu : part == 13 ? 0x18000u : 0u));
         u32(0x3060c0ff);
         if (part == 1) { u16(1); u8(kind % 3); f32(x); f32(0.5f); f32(x); u8(kind > 2); u16(3); u32(0xff0000ff); f32(0); u32(0xff00ff); f32(k == 0 ? x : 0.5f); u32(0xffff); f32(1); }
         if (part >= 2 && part <= 5) for (int n = 0; n < 4; n++) f32(part == 2 || kind > 2 ? x : 8);
@@ -754,6 +766,11 @@ static void extremes(void) {
         if (part == 5) { u8(0); f32(kind ? x : 2); f32(kind ? 2 : x); u32(0xff); }
         if (part == 7) { f32(kind ? x : 0); f32(0); f32(kind ? 1 : x); f32(1); f32(kind ? x : 0); f32(0); f32(0); f32(0.5f); f32(0.5f); }
         if (part == 6) f32(x);
+        if (part == 9 || part == 13) { u16(2); u8(0); f32(x); u8(2); f32(x); f32(x); f32(x); u32(0xff); }
+        if (part == 13) u8(BN_BLEND_MULTIPLY);
+        if (part == 10) { u8(kind % 2); if (kind % 2) { u16(3); for (int n = 0; n < 12; n++) f32(n == 4 ? x : (float)n); } else for (int n = 0; n < 12; n++) f32(n % 2 ? 1 : x); }
+        if (part == 11) { u16(2); u8((uint8_t)(6 + kind)); f32(x); u8(10); f32(x); f32(x); }
+        if (part == 12) { for (int n = 0; n < 4; n++) f32(x); u8(0); for (int n = 0; n < 4; n++) f32(kind ? x : 2); for (int n = 0; n < 4; n++) u32(0x102030ff + (uint32_t)n * 0x20000000); u16(1); f32(2); f32(2); f32(4); f32(x); u32(0x80); u8(kind); }
         if (part == 8) {
             tell(BN_OP_CONTENT); u64(1);
             guint at = out->len;
@@ -828,7 +845,11 @@ static void many_updates(uint32_t updates, gboolean drawn) {
             fprintf(stderr, "      %u updates: %ld KiB resident, %ld KiB in use (%.0f ms)\n", i + 1, at[fifth], used[fifth], bn_now());
         }
     }
-    if (drawn) check(at[4] - at[1] < at[1] / 20, "memory levels off while the views are drawn");
+    /* Cairo keeps pictures of the letters it drew, some of them megabytes large, up to a number. They come at any time
+     * and only once, while what is never given back would come with every step. */
+    long step = LONG_MAX;
+    for (int i = 2; i < 5; i++) step = MIN(step, at[i] - at[i - 1]);
+    if (drawn) check(step < at[1] / 60, "memory levels off while the views are drawn");
     else check(used[4] - used[1] < used[1] / 200, "views that come and go leave nothing behind");
 }
 
@@ -1034,11 +1055,12 @@ static void reach_of(const char *text, uint8_t align, gboolean whole, int *from,
     guint at = 4 + 1 + 8 + 4; /* the version, the operation, the view and the length */
     out->data[at] = align;
     BnIn in = {out->data + at, out->data + out->len, 0};
-    PangoLayout *l = bn_text_layout(bn_pango(), &in, NULL, 300, NULL);
+    PangoLayout *l = bn_text_layout(&in, NULL, 300, NULL);
     PangoRectangle r;
     if (whole) pango_layout_set_width(l, -1);
+    graphene_point_t at_x = bn_text_fit(l, GRAPHENE_RECT_INIT(0, 0, 300, 100));
     pango_layout_get_pixel_extents(l, NULL, &r);
-    r.x += (int)roundf(bn_text_shift(l, 300));
+    r.x += (int)roundf(at_x.x);
     *from = r.x;
     *to = r.x + r.width;
     g_object_unref(l);
@@ -1349,6 +1371,7 @@ int main(int argc, char **argv) {
         modal();
         input();
         pictures();
+        rare_all();
         ends();
         drawings(50 * seeds);
         sides();
@@ -1366,6 +1389,12 @@ int main(int argc, char **argv) {
         random_updates(seeds, 60);
     } else if (!strcmp(mode, "input")) {
         input();
+    } else if (!strcmp(mode, "looks")) {
+        rare_all();
+    } else if (!strcmp(mode, "cut")) {
+        cut_short();
+    } else if (!strcmp(mode, "random")) {
+        random_updates(seeds, 60);
     } else if (!strcmp(mode, "pictures")) {
         pictures();
     } else if (!strcmp(mode, "drawings")) {

@@ -57,11 +57,12 @@ uint32_t bn_starts_hidden(void) { return hidden; }
 
 static uint32_t (*turn_of_app)(void *); /* set while bn_wait waits */
 static void *turned_app;
-static uint32_t turning;
+static uint32_t turning, ending;
 
 size_t bn_wait(double ms, uint32_t (*turn)(void *app), void *app) {
     turn_of_app = turn;
     turned_app = app;
+    ending = 0;
     size_t n = bn_next(ms);
     turn_of_app = NULL;
     return n;
@@ -73,9 +74,11 @@ void bn_turn(void) {
     /* An app that wants to end needs bn_wait to return. */
     if (turn_of_app(turned_app)) {
         turn_of_app = NULL;
+        ending = 1;
         bn_wake();
     }
     turning = 0;
 }
 
 uint32_t bn_turning(void) { return turning; }
+uint32_t bn_ending(void) { return ending; }

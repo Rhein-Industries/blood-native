@@ -1,0 +1,136 @@
+/// What surrounds the app besides its window, as far as a terminal can know: the user's languages, the time zone, the
+/// time of day and the version of the system.
+namespace console
+
+/// What the environment says of the user's languages, the best first: `LANGUAGE=nl:en` and `LANG=de_AT.UTF-8` make
+/// `["nl", "en", "de-AT"]`. Empty where nobody set one.
+pub fn languages_of(vars: Map<str, str>) -> Vec<str> {
+    let name = ""
+    for n in ["LC_ALL", "LC_MESSAGES", "LANG"] { if name.is_empty() && vars.get_view(n) is .Some(v) { name = v.to_owned() } }
+    // The list of languages someone prefers counts only if there is a language at all.
+    if is_plain(name) { return [] }
+    let out: Vec<str> = []
+    let all = ""
+    if vars.get_view("LANGUAGE") is .Some(list) { all.push(list); all.push(":") }
+    all.push(name)
+    for one in all.split(":") {
+        let tag = tag_of(one)
+        if !is_plain(one) && !tag.is_empty() && !out.contains(tag) { out.push(move tag) }
+    }
+    out
+}
+
+/// `"de_AT.UTF-8"` and `"de_AT@euro"` as `"de-AT"`.
+priv fn tag_of(name: str) -> str {
+    let end: u64 = 0
+    while end < name.len() && name.byte(end) != 46 && name.byte(end) != 64 { end += 1 }
+    name[0..end].clone().replace("_", "-")
+}
+
+/// The name that a time zone has all over the world, out of `TZ` or out of the path of its file. Empty for a rule
+/// such as `CET-1CEST`, which names none.
+fn zone_in(text: str) -> str {
+    let t = text.trim().clone()
+    if t.starts_with(":") { t = t[1..t.len()].clone() }
+    if (try t.find("zoneinfo/")).ok() is .Some(at) { t = t[at + 9..t.len()].clone() }
+    for part in ["posix/", "right/"] { if t.starts_with(part) { t = t[part.len()..t.len()].clone() } }
+    if t == "UTC" || t == "GMT" { return t }
+    if !t.contains("/") || t.starts_with("/") || t.starts_with(".") { return "" }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !letter && c != '/' && c != '_' && c != '-' && c != '+' { return "" }
+    }
+    t
+}
+
+/// The user's time zone, such as `Europe/Vienna`: what `TZ` says, or else what the system is set to. Empty if neither
+/// tells, as on Windows, which has names of its own.
+pub fn time_zone_of(vars: Map<str, str>) -> str needs { std.sys.Fs } {
+    if vars.get_view("TZ") is .Some(v) && !v.trim().is_empty() { return zone_in(v) }
+    if (try std.sys.Fs.read_link("/etc/localtime")).ok() is .Some(path) && !zone_in(path).is_empty() { return zone_in(path) }
+    zone_in((try std.sys.Fs.read_text("/etc/timezone")).ok() ?? "")
+}
+
+/// The time of day, and how far the user's clock is ahead of UTC.
+fn clock_now() -> native.Fact needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let ahead = (try std.sys.Clock.zone_offset(t)).ok() ?? 0
+    .Clock { unix: (t.ns / 1000000).to_f64(), utc_offset: (ahead / 60).to_i32() }
+}
+
+/// The first three numbers in a text such as `6.18.44-generic`.
+fn version_in(text: str) -> native.Version {
+    let n: [u32; 3] = [0, 0, 0]
+    let k: u64 = 0
+    let any = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' { n[k] = std.num.min<u32>(n[k], 100000000) * 10 + (c - '0').to_u32(); any = true } else if c == '.' && any && k < 2 { k += 1 } else { break }
+    }
+    native.Version { major: n[0], minor: n[1], patch: n[2] }
+}
+
+/// What a file of the system says of its version: Linux its kernel's, and macOS its own.
+priv fn system_version() -> native.Version needs { std.sys.Fs } {
+    match this_system() {
+        .Linux => version_in(((try std.sys.Fs.read_text("/proc/sys/kernel/osrelease")).ok() ?? "").trim())
+        .MacOs => {
+            let all = (try std.sys.Fs.read_text("/System/Library/CoreServices/SystemVersion.plist")).ok() ?? ""
+            let at = (try all.find("<key>ProductVersion</key>")).ok() ?? return native.Version {}
+            let rest = all[at + 25..all.len()].clone()
+            let from = (try rest.find("<string>")).ok() ?? return native.Version {}
+            version_in(rest[from + 8..rest.len()])
+        }
+        _ => native.Version {}
+    }
+}
+
+/// Everything about the surroundings that a program in a terminal can find out: `run` tells it to the app by itself, and
+/// a program with an `Inset` gives it to `Stage.surround`. `vars` are the `terminal_vars`.
+pub fn surroundings(vars: Map<str, str>) -> Vec<native.Fact> needs { std.sys.Clock, std.sys.Fs } {
+    let out: Vec<native.Fact> = [.Device(.Terminal), .Can(native.CAN_ANNOUNCE), clock_now()]
+    let version = system_version()
+    if version != (native.Version {}) { out.push(.Version(version)) }
+    let languages = languages_of(vars)
+    if !languages.is_empty() { out.push(.Languages(move languages)) }
+    let zone = time_zone_of(vars)
+    if !zone.is_empty() { out.push(.TimeZone(move zone)) }
+    out
+}
+
+/// Tells the app about its surroundings before anything else.
+pub fn Stage.surround(mut s: Stage, move facts: Vec<native.Fact>) {
+    let all: Vec<native.Signal> = [.Told(move facts)]
+    let rest = std.mem.replace(mut s.queue, [])
+    for e in move rest { all.push(move e) }
+    s.queue = move all
+}
+
+/// How far the clock on the wall may be from where it should be before the app hears of it, in milliseconds.
+priv const SLIPS: f64 = 1500.0
+/// A jump ahead of more than this was the computer's sleep, during which the other clock stands still.
+priv const SLEPT: f64 = 5000.0
+
+/// The clock on the wall, watched beside the one that nobody can set.
+@derive(Copy) struct Watch { priv ahead: f64 = 0.0, priv minute: f64 = -1.0, priv offset: i32 = 0 }
+
+/// What there is to tell at `now` of the other clock, in milliseconds: that somebody set the clock, that the user's time
+/// is another one from now on, or that the computer slept. Nothing for the first time.
+fn Watch.look(mut w: Watch, now: f64) -> Vec<native.Fact> needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns.to_f64() / 1.0e6
+    let first = w.minute < 0.0
+    let slip = wall - now - w.ahead
+    let minute = (wall / 60000.0).floor()
+    if minute == w.minute && slip.abs() < SLIPS { return [] }
+    w.minute = minute
+    let fact = clock_now()
+    let offset = if fact is .Clock { utc_offset, .. } { utc_offset } else { 0 }
+    let moved = offset != w.offset
+    w.offset = offset
+    if first || slip.abs() >= SLIPS { w.ahead = wall - now }
+    if first || (!moved && slip.abs() < SLIPS) { return [] }
+    let out: Vec<native.Fact> = [move fact]
+    if slip >= SLEPT { out.push(.Woke) }
+    out
+}

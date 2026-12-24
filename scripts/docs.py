@@ -112,13 +112,13 @@ def parts_of(page):
 
 def names_in(text, known):
     """The packages whose names stand before a dot in Blood code."""
-    text = re.sub(r"//.*", "", text)
-    text = re.sub(r'"(?:[^"\\]|\\.)*"', lambda m: " ".join(re.findall(r"\$\{([^}]*)\}", m.group(0))), text)
+    # Strings and comments in one go: an address in a string has `//` in it.
+    text = re.sub(r'"(?:[^"\\]|\\.)*"|//.*', lambda m: " ".join(re.findall(r"\$\{([^}]*)\}", m.group(0))) if m.group(0)[0] == '"' else "", text)
     return {n for n in re.findall(r"(?<![\w.])([a-z_]\w*)\.", text) if n in known}
 
 
 # What an app grants: `base` brings the terminal, whose packages have C code and read the environment.
-GRANTS = {"base": ", caps: [.Env], allow_ffi: true", "desktop": ", allow_ffi: true"}
+GRANTS = {"base": ", caps: [.Env], allow_ffi: true", "desktop": ", allow_ffi: true", "net": ", allow_ffi: true"}
 
 
 def sample_package(page, known):

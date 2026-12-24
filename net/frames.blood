@@ -1,0 +1,171 @@
+/// The protocol of WebSockets (RFC 6455) for platforms that only give a connection for bytes: the
+/// greeting and the frames.
+namespace net
+
+priv const CONTINUATION: u8 = 0
+priv const TEXT: u8 = 1
+priv const BINARY: u8 = 2
+priv const CLOSE: u8 = 8
+priv const PING: u8 = 9
+priv const PONG: u8 = 10
+
+/// How large the head of an answer may be.
+priv const LARGEST_HEAD: u64 = 65536
+
+/// One frame as a client sends it: hidden with `mask`, so that nothing on the way takes it for something
+/// else.
+priv fn frame(kind: u8, bytes: [u8], mask: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(bytes.len() + 14)
+    b.push_byte(0x80 | kind)
+    let n = bytes.len()
+    if n < 126 {
+        b.push_byte(0x80 | n.to_u8())
+    } else if n < 65536 {
+        b.push_byte(0x80 | 126)
+        b.push_u16_be(n.to_u16())
+    } else {
+        b.push_byte(0x80 | 127)
+        b.push_u64_be(n)
+    }
+    b.push_bytes(mask[0..4])
+    let out = b.into_vec()
+    for i in 0..n { out.push(bytes[i] ^ mask[i & 3]) }
+    out
+}
+
+/// A close frame. Without a code it is empty.
+priv fn close_frame(code: u16, reason: str, mask: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    if code != 0 && code != NO_CODE {
+        b.push_u16_be(code)
+        b.push_str(reason)
+    }
+    frame(CLOSE, b, mask)
+}
+
+/// What comes out of the frames of a server.
+@derive(Eq) enum Frame {
+    Text(str)
+    Binary(Vec<u8>)
+    Ping(Vec<u8>)
+    Close(Closed)
+}
+
+/// Takes the bytes of a server apart.
+struct FrameReader {
+    /// How large a message may be.
+    most: u64
+    rest: Vec<u8> = []
+    /// Where the next frame starts in `rest`.
+    at: u64 = 0
+    /// The pieces of a message so far, and what it is.
+    message: Vec<u8> = []
+    kind: u8 = 0
+}
+
+/// What is wrong with what a server sends, and the code to close with.
+struct Broken { code: u16, why: Why }
+
+priv fn broken(code: u16, what: str) -> Broken { Broken { code, why: .Protocol(what.clone()) } }
+
+fn FrameReader.push(mut r: FrameReader, bytes: [u8]) {
+    if r.at > 0 {
+        r.rest = std.slice.to_vec(r.rest[r.at..r.rest.len()])
+        r.at = 0
+    }
+    r.rest.append_move(std.slice.to_vec(bytes))
+}
+
+/// The next message or control frame that is all there.
+fn FrameReader.next(mut r: FrameReader) -> Option<Frame> fails { Broken } {
+    while true {
+        let b: [u8] = r.rest[r.at..r.rest.len()]
+        if b.len() < 2 { return .None }
+        let (kind, last) = (b[0] & 15, b[0] & 0x80 != 0)
+        if b[0] & 0x70 != 0 { fail broken(1002, "a frame with an unknown extension") }
+        if b[1] & 0x80 != 0 { fail broken(1002, "a hidden frame") }
+        let (head, size): (u64, u64) = (2, (b[1] & 127).to_u64())
+        if size == 126 {
+            if b.len() < 4 { return .None }
+            size = (b[2].to_u64() << 8) | b[3].to_u64()
+            head = 4
+        } else if size == 127 {
+            if b.len() < 10 { return .None }
+            size = 0
+            if b[2] & 0x80 != 0 { fail broken(1002, "a frame without a proper length") }
+            for i in 2..10 { size = (size << 8) | b[i].to_u64() }
+            head = 10
+        }
+        if kind >= 8 {
+            if !last || size > 125 { fail broken(1002, "a control frame that is too long") }
+        } else {
+            if size > r.most || r.message.len() + size > r.most { fail Broken { code: 1009, why: .TooLarge(work.ByteSize { bytes: r.most }) } }
+        }
+        if b.len() - head < size { return .None }
+        let body = std.slice.to_vec(b[head..head + size])
+        r.at += head + size
+        match kind {
+            PING => return .Some(.Ping(move body))
+            PONG => continue
+            CLOSE => return .Some(.Close(read_close(body)?))
+            CONTINUATION => if r.kind == 0 { fail broken(1002, "the rest of no message") }
+            TEXT | BINARY => {
+                if r.kind != 0 { fail broken(1002, "a message within a message") }
+                r.kind = kind
+            }
+            _ => fail broken(1002, "an unknown frame")
+        }
+        r.message.append_move(move body)
+        if !last { continue }
+        let is_text = r.kind == TEXT
+        r.kind = 0
+        let all = std.mem.replace(mut r.message, [])
+        if !is_text { return .Some(.Binary(move all)) }
+        return .Some(.Text(std.text.from_utf8_slice(all) catch { std.Malformed { .. } => fail broken(1007, "a text that is not UTF-8") }))
+    }
+    .None
+}
+
+priv fn read_close(b: [u8]) -> Closed fails { Broken } {
+    if b.len() == 0 { return Closed { code: NO_CODE } }
+    if b.len() == 1 { fail broken(1002, "half a close code") }
+    let code = (b[0].to_u16() << 8) | b[1].to_u16()
+    if code < 1000 || code == 1004 || code == 1005 || code == 1006 || (code > 1014 && code < 3000) || code > 4999 { fail broken(1002, "the close code $code") }
+    Closed { code, reason: std.text.from_utf8_slice(b[2..]) catch { std.Malformed { .. } => fail broken(1007, "a reason that is not UTF-8") } }
+}
+
+/// The request that asks a server to go over to a WebSocket. `key` is of 16 random bytes.
+priv fn greeting(c: Call, u: std.url.Url, key: str) -> str {
+    let port = if u.port is .Some(p) { ":$p" } else { "" }
+    let query = if u.query is .Some(q) { "?$q" } else { "" }
+    let s = "GET ${if u.path.is_empty() { "/" } else { u.path.clone() }}$query HTTP/1.1\r\nHost: ${u.host}$port\r\n"
+    s.push("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n")
+    if !c.protocols.is_empty() { s.push("Sec-WebSocket-Protocol: ${std.text.join(c.protocols, ", ")}\r\n") }
+    for h in c.headers { s.push("${h.0}: ${h.1}\r\n") }
+    s.push("\r\n")
+    s
+}
+
+/// What the server has to answer to `key`.
+priv fn accept_for(key: str) -> str { std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard) }
+
+/// Checks the answer to `greeting` and returns the protocol that the server chose.
+priv fn check_greeting(status: u16, headers: [(str, str)], key: str, protocols: Vec<str>) -> str fails { Why } {
+    if status != 101 { fail Why.Status(status) }
+    if std.text.lower(find_header(headers, "upgrade") ?? "") != "websocket" { fail Why.Protocol("it does not go over to a WebSocket") }
+    if (find_header(headers, "sec-websocket-accept") ?? "").trim() != accept_for(key) { fail Why.Protocol("a wrong answer to the greeting") }
+    if (find_header(headers, "sec-websocket-extensions") ?? "").trim() != "" { fail Why.Protocol("an extension that nobody asked for") }
+    let chosen = (find_header(headers, "sec-websocket-protocol") ?? "").trim()
+    if chosen != "" && !protocols.contains(chosen) { fail Why.Protocol("the protocol $chosen, which nobody offered") }
+    chosen
+}
+
+/// Where the head of an answer ends, if all of it is there.
+priv fn head_end(b: [u8]) -> Option<u64> {
+    let i: u64 = 3
+    while i < b.len() {
+        if b[i] == '\n' && b[i - 1] == '\r' && b[i - 2] == '\n' && b[i - 3] == '\r' { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}

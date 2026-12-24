@@ -1,5 +1,5 @@
 /* What the package `system` needs from a platform. One implementation per platform: linux*.c for GTK 4
- * and D-Bus. none.c is for the platforms that have none yet and says so to every request. provide.c is
+ * and D-Bus, macos*.m for AppKit, windows*.c for Win32 and WinRT. none.c is for the platforms that have none yet and says so to every request. provide.c is
  * the same everywhere.
  *
  * Everything is called on the main thread, and nothing waits for the person or for another program,
@@ -73,7 +73,9 @@ enum {
     BN_ASK_REVEAL = 4,    /* text path */
     BN_ASK_TRASH = 5,     /* text path */
     BN_ASK_OPEN_URL = 6,  /* text URL, one that is safe to open: Blood refuses `file:` and the like */
-    BN_ASK_ALERT = 7,     /* text title, text, texts buttons, u32 cancel button, u32 preferred one -> CHOSEN */
+    /* text title, text, texts buttons, u32 cancel button, u32 preferred one; flag "field", and if it is 1 text
+     * content, text shown while it is empty, flag "hidden", flag "needed"; u32 the button that loses something -> CHOSEN */
+    BN_ASK_ALERT = 7,
     BN_ASK_COPY = 8,      /* text, flag, and if it is 1 text HTML */
     BN_ASK_COPY_IMAGE = 9, /* u32 length, the bytes of an image file */
     BN_ASK_COPY_FILES = 10, /* texts paths */
@@ -82,13 +84,15 @@ enum {
     BN_ASK_PASTE_FILES = 13, /* -> FILES */
     BN_ASK_HAS_TEXT = 14,    /* -> HAS */
     BN_ASK_HAS_IMAGE = 15,   /* -> HAS */
-    /* text title, body, flag silent, text sound file, a count and so many buttons, each text id, label. The
-     * tag names the notification: another one with the same tag takes its place. */
+    /* text title, body, flag silent, text sound file, a count and so many buttons, each text id, label; text
+     * picture, a path or empty. The tag names the notification: another one with the same tag takes its place. */
     BN_ASK_NOTIFY = 16,
     BN_ASK_WITHDRAW = 17,
     BN_ASK_WITHDRAW_ALL = 18,
     BN_ASK_BADGE = 19, /* u32 */
-    /* text icon, tooltip, title, flag "takes clicks", flag "tells opening", a menu. The tag names the icon. */
+    /* text icon, tooltip, title, flag "takes clicks", flag "tells opening", a menu; the title again for a
+     * system that shows it in colors: flag "left of the icon", a count and so many parts, each a text, a flag and, if it is
+     * 1, u32 0xRRGGBBAA. The tag names the icon. */
     BN_ASK_TRAY = 20,
     BN_ASK_NO_TRAY = 21,
     BN_ASK_MENU_BAR = 22, /* a menu, empty to take it away */
@@ -120,13 +124,24 @@ enum {
      * from there is told as LAUNCHED. */
     BN_ASK_HANDOFF = 36,
     BN_ASK_DOCK_MENU = 37, /* a menu, empty to take it away: more items for the menu of the app's icon */
+    /* Pictures from a dialog: u32 how many at most; u32 the most pixels on the longer side, 0 for any; a flag and,
+     * if it is 1, f64 the quality of a JPEG; flag "keep the format". All are turned upright. -> PICTURES */
+    BN_ASK_PICTURES = 38,
+    BN_ASK_PERFORM = 39, /* text: the role of a menu item, which is done as if that had been chosen */
+    /* The app starts when the person logs in: u8 0 only ask, 1 no, 2 yes -> AUTOSTART. Linux never gets it. */
+    BN_ASK_AUTOSTART = 40,
+    /* What the app opens: texts schemes; a count and so many kinds of files, each text name, texts extensions, flag
+     * "folders". Only Windows gets it. */
+    BN_ASK_LINKS = 41,
+    BN_ASK_COPY_DATA = 42,  /* a count and so many, each text MIME type, u32 length, the bytes */
+    BN_ASK_PASTE_DATA = 43, /* text MIME type -> DATA */
 };
 
 /* A menu is a count and so many entries, each after the submenu it is in:
  *   u32 number, which an entry keeps from one menu to the next; u32 number of its submenu or 0;
  *   u8 kind: 0 action, 1 submenu, 2 separator, 3 heading;
  *   text label, id, role; flag disabled; u8 0 without a check mark, 1 off, 2 on; flag radio;
- *   text icon; keys.
+ *   text icon, text name of a symbol of Apple's, text second line; keys.
  * Keys are u8 modifiers, 1 Control, 2 Alt, 4 Shift, 8 Super or Command, and a text: the character the key
  * types without Shift, or enter, escape, tab, backspace, delete, insert, space, up, down, left, right,
  * home, end, pageup, pagedown, print, f1 to f24. An empty text for no keys. */
@@ -135,11 +150,11 @@ enum {
     BN_TELL_DONE = 1,
     BN_TELL_FAILED = 2, /* u8 BN_NO_*, text why */
     BN_TELL_FILES = 3,  /* texts paths; none if the person cancelled */
-    BN_TELL_CHOSEN = 4, /* u32 button or BN_SYS_NONE */
+    BN_TELL_CHOSEN = 4, /* u32 button or BN_SYS_NONE, text what is in the field */
     BN_TELL_TEXT = 5,   /* flag, and if it is 1 what COPY has */
     BN_TELL_IMAGE = 6,  /* flag, and if it is 1 what COPY_IMAGE has */
     BN_TELL_HAS = 7,    /* flag */
-    /* 8 is made in Blood. */
+    BN_TELL_AUTOSTART = 8, /* flag. Made in Blood where the setting is a file */
     BN_TELL_RECENT = 9, /* a count and so many files, each text path, MIME type, f64 milliseconds since 1970 */
     BN_TELL_SHORTCUT_READY = 10, /* text: the keys as people read them */
     BN_TELL_NOTICE_PRESSED = 11, /* text: the button's id, empty for the notification itself */
@@ -157,6 +172,8 @@ enum {
     BN_TELL_COLOR = 22, /* flag, and if it is 1 u32 0xRRGGBBAA; 0 if the person cancelled */
     BN_TELL_SHARE_ENDED = 23, /* flag shared, text the app it went to, empty if not known */
     BN_TELL_SHARED = 24, /* another app shared to this one: text, text subject */
+    BN_TELL_PICTURES = 25, /* a count and so many, each text path, name, MIME type, u32 width, u32 height */
+    BN_TELL_DATA = 26, /* text MIME type, flag, and if it is 1 u32 length, the bytes */
     /* u8 mode; f64 width, height, then x and y, each a flag and, if it is 1, an f64: a placement as in
      * bn_sys_window. flag minimized, visible, focused. flag, and if it is 1 the f64 x, y, width and height that
      * it takes up on the screen now, title bar included. text id of the display that has most of it. f64

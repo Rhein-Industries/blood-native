@@ -1,0 +1,127 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/view/controller.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Putting down what was dragged: text, nodes and whole blocks, from this document or from elsewhere.
+namespace richtext
+
+/// Where a block is drawn, for finding the place that another one is dropped at.
+@derive(Copy, Eq, Show) pub struct BlockPlace {
+    /// Where it starts in the document.
+    pub pos: u64
+    pub top: f64
+    pub bottom: f64
+}
+
+/// How much nearer a place counts that takes a block as it is than one that has to wrap it.
+priv const DIRECT_SLACK: f64 = 6.0
+
+/// Puts a slice where `insert` is and selects it. With `moves` it is taken from where it was: `source`, or without one
+/// what is selected. A node that is dropped where its kind cannot be gets what it needs around it, as an item its
+/// list. None when nothing would change.
+pub fn EditorState.plan_drop(s: EditorState, slice: Slice, insert: u64, moves: bool = false, source: Option<Range> = .None) -> Option<Transaction> {
+    let (doc, schema) = (s.doc().to_owned(), s.schema().to_owned())
+    if insert > doc.content.size { return .None }
+    let tr = s.tr()
+    let home: Option<Node> = .None
+    if source is .Some(place) {
+        if place.from > place.to || place.to > doc.content.size { return .None }
+        let at = resolve_in(doc, place.from)
+        if at.depth > 0 { home = .Some(at.parent().to_owned()) }
+        if moves {
+            // What is around it goes along when nothing else is in it.
+            let (from, to) = (place.from, place.to)
+            let depth = at.depth
+            while depth > 0 && at.start(depth) == from && at.end(depth) == to {
+                from = at.before(depth)
+                to = at.after(depth)
+                depth -= 1
+            }
+            if (try tr.transform.delete(schema, from, to)) is .Err(_) { return .None }
+        }
+    } else if moves && (try tr.delete_selection(schema)) is .Err(_) { return .None }
+    let pos = tr.transform.mapping.map(insert, .After)
+    let single: Option<Node> = .None
+    if slice.open_start == 0 && slice.open_end == 0 && slice.content.len() == 1 { single = wrapped_at(schema, tr.doc(), pos, slice.content.nodes[0], home) }
+    let before = tr.doc().to_owned()
+    let first = tr.transform.steps.len()
+    let is_put = match single {
+        .Some(n) => !((try tr.transform.replace_range_with(schema, pos, pos, n.clone())) is .Err(_)),
+        .None => !((try tr.transform.replace_range(schema, pos, pos, slice)) is .Err(_)),
+    }
+    if !is_put || tr.doc() == before || tr.doc() == doc { return .None }
+    let end = pos
+    for i in first..tr.transform.mapping.maps.len() { end = tr.transform.mapping.maps[i].map(end, .After) }
+    let selection = Selection.between(tr.doc(), pos, end)
+    if single is .Some(n) && n.kind.is_selectable() && tr.doc().node_at(pos) is .Some(there) && there.same_markup(n) { selection = Selection.node_at(tr.doc(), pos) ?? selection }
+    if (try tr.set_selection(selection)) is .Err(_) { return .None }
+    tr.origin = .Some(.Drop)
+    tr.is_scrolling = true
+    .Some(tr)
+}
+
+/// A node as it can be at a position: itself, or in what is needed around it, as in the node that it was in. None
+/// where nothing helps.
+priv fn wrapped_at(schema: Schema, doc: Node, pos: u64, n: Node, home: Option<Node>) -> Option<Node> {
+    let at = resolve_in(doc, pos)
+    let index = at.index(at.depth)
+    let parent = at.parent()
+    if parent.can_replace_with(schema, index, index, n.kind, []) { return .Some(n.clone()) }
+    if home is .Some(own) && own.kind.content_match().match_type(schema, n.kind) is .Some(_) && parent.can_replace_with(schema, index, index, own.kind, []) { return .Some(own.with_content(Fragment.of([n.clone()]))) }
+    let wrappers = parent.content_match_at(schema, index)?.find_wrapping(schema, n.kind)?
+    let out = n.clone()
+    let i = wrappers.len()
+    while i > 0 {
+        i -= 1
+        out = (try wrappers[i].create(schema, Attrs.new(), Fragment.of([out.clone()]), [])).ok()?
+    }
+    .Some(out)
+}
+
+/// Where a block goes that is dropped at the height `y`: before or after the innermost block there whose parent takes
+/// it, by the half that `y` is in, or else beside the nearest one. `places` are the blocks that are drawn, those in
+/// others too.
+pub fn drop_beside(doc: Node, schema: Schema, node: Node, y: f64, places: Vec<BlockPlace>) -> Option<u64> {
+    let inside: Option<(u64, u64)> = .None
+    let nearest: Option<(f64, u64)> = .None
+    for b in places {
+        if b.pos > doc.content.size { continue }
+        let at = resolve_in(doc, b.pos)
+        let own = at.node_after() ?? continue
+        let index = at.index(at.depth)
+        let is_direct = at.parent().can_replace_with(schema, index, index, node.kind, [])
+        if !is_direct {
+            let m = at.parent().content_match_at(schema, index) ?? continue
+            if m.find_wrapping(schema, node.kind) is .None { continue }
+        }
+        let place = if y < (b.top + b.bottom) / 2.0 { b.pos } else { b.pos + own.size() }
+        if y >= b.top && y < b.bottom {
+            let is_deeper = match inside { .Some((depth, _)) => at.depth > depth, .None => true }
+            if is_deeper { inside = .Some((at.depth, place)) }
+            continue
+        }
+        let distance = (if y < b.top { b.top - y } else { y - b.bottom }) - (if is_direct { DIRECT_SLACK } else { 0.0 })
+        let is_nearer = match nearest { .Some((best, _)) => distance < best, .None => true }
+        if is_nearer { nearest = .Some((distance, place)) }
+    }
+    if inside is .Some((_, place)) { return .Some(place) }
+    let (_, place) = nearest ?? return .None
+    .Some(place)
+}
+
+/// The place for a block that is over `y`, in the list beside it when that takes it and the place itself does not.
+priv fn block_target(doc: Node, schema: Schema, slice: Slice, y: f64, places: Vec<BlockPlace>) -> Option<u64> {
+    let node = slice.content.first() ?? return .None
+    let place = drop_beside(doc, schema, node, y, places) ?? return .None
+    let at = resolve_in(doc, place)
+    let index = at.index(at.depth)
+    if at.parent().can_replace_with(schema, index, index, node.kind, []) { return drop_point(doc, schema, place, slice) }
+    if at.node_after() is .Some(after) && after.can_replace_with(schema, 0, 0, node.kind, []) { return .Some(place + 1) }
+    if at.node_before() is .Some(before) && before.can_replace_with(schema, before.len(), before.len(), node.kind, []) { return .Some(place - 1) }
+    .Some(place)
+}
+
+/// A selection over several blocks widened to all of each. None when it is in one.
+pub fn Selection.whole_blocks(s: Selection, doc: Node) -> Option<Selection> {
+    let (a, h) = (resolve_in(doc, s.anchor()), resolve_in(doc, s.head()))
+    if a.same_parent(h) { return .None }
+    let range = a.block_range(h) ?? return .None
+    .Some(if s.head() >= s.anchor() { Selection.between(doc, range.start, range.end) } else { Selection.between(doc, range.end, range.start) })
+}

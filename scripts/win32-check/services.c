@@ -261,8 +261,14 @@ static void page_window(void) {
     now = change(0, mode_large);
     check("it gets large", now.mode == 1 && IsZoomed(w) && near_to(now.w, 500) && near_to(now.x, 140) && now.at[2] > 520, "%s", words(now));
     now = change(3, some_bounds);
-    check("a size for a large one is what it goes back to", now.mode == 1 && IsZoomed(w) && near_to(now.w, 420) && near_to(now.x, 140), "%s", words(now));
-    now = change(3, only_width);
+    check("a place takes it out of that", now.mode == 0 && !IsZoomed(w) && near_to(now.w, 420) && near_to(now.x, 140), "%s", words(now));
+    change(3, only_width);
+    change(0, mode_large);
+    now = change(5, this_display);
+    check("and so does the middle", now.mode == 0 && !IsZoomed(w) && near_to(now.at[0] + now.at[2] / 2, r[4] + r[6] / 2), "%s", words(now));
+    change(3, some_bounds);
+    change(3, only_width);
+    now = change(0, mode_large);
     now = change(1, NULL);
     check("is put away", now.minimized && !now.visible && now.mode == 1 && IsIconic(w), "%s", words(now));
     now = change(2, NULL);
@@ -602,7 +608,7 @@ static void page_dialogs(void) {
     free(in);
 
     Out o = ask(BN_ASK_ALERT, "q");
-    out_text(&o, "Save the changes?"), out_text(&o, "Else they are lost."), out_words(&o, 3, "Cancel", "Discard", "Save"), out_u32(&o, 0), out_u32(&o, 2);
+    out_text(&o, "Save the changes?"), out_text(&o, "Else they are lost."), out_words(&o, 3, "Cancel", "Discard", "Save"), out_u32(&o, 0), out_u32(&o, 2), out_u8(&o, 0), out_u32(&o, 1);
     send(&o);
     d = window_like(NULL, L"Services", 6000);
     go_on(600);
@@ -615,7 +621,7 @@ static void page_dialogs(void) {
     uint32_t chosen = answer(BN_TELL_CHOSEN, "q", 10000, &answered, NULL) ? in_u32(&answered) : 77;
     check("a question is answered with Enter", chosen == 2, "%u: %s", chosen, said("q", 0));
     o = ask(BN_ASK_ALERT, "r");
-    out_text(&o, "Really?"), out_text(&o, ""), out_words(&o, 2, "No", "Yes"), out_u32(&o, 0), out_u32(&o, 1);
+    out_text(&o, "Really?"), out_text(&o, ""), out_words(&o, 2, "No", "Yes"), out_u32(&o, 0), out_u32(&o, 1), out_u8(&o, 0), out_u32(&o, BN_SYS_NONE);
     send(&o);
     d = window_like(NULL, L"Services", 6000);
     go_on(600);
@@ -626,6 +632,12 @@ static void page_dialogs(void) {
     if (IsWindow(d) && GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) PostMessageW(d, WM_CLOSE, 0, 0);
     chosen = answer(BN_TELL_CHOSEN, "r", 3000, &answered, NULL) ? in_u32(&answered) : 77;
     check("and with Escape, which is the button that cancels", chosen == 0, "%u: %s", chosen, said("r", 0));
+
+    o = ask(BN_ASK_ALERT, "f");
+    out_text(&o, "Name?"), out_text(&o, ""), out_words(&o, 1, "OK"), out_u32(&o, BN_SYS_NONE), out_u32(&o, 0);
+    out_u8(&o, 1), out_text(&o, "Ann"), out_text(&o, "Name"), out_u8(&o, 0), out_u8(&o, 0), out_u32(&o, BN_SYS_NONE);
+    s = asked(&o, "f");
+    check("a question with a field is refused at once", strstr(s, "failed 1") != NULL, "%s", s);
 
     o = ask(BN_ASK_TRASH, "t"), out_text(&o, na);
     s = asked(&o, "t");
@@ -675,7 +687,7 @@ static void page_dialogs(void) {
 
 static void entry(Out *o, uint32_t number, uint32_t parent, uint8_t kind, const char *label, const char *id, const char *role, uint8_t checked, const char *key) {
     out_u32(o, number), out_u32(o, parent), out_u8(o, kind), out_text(o, label), out_text(o, id), out_text(o, role);
-    out_u8(o, 0), out_u8(o, checked), out_u8(o, checked != 0), out_text(o, ""), out_u8(o, *key ? 1 : 0), out_text(o, key);
+    out_u8(o, 0), out_u8(o, checked), out_u8(o, checked != 0), out_text(o, ""), out_text(o, "star"), out_text(o, "Second line"), out_u8(o, *key ? 1 : 0), out_text(o, key);
 }
 static const char *tray(const char *tooltip, BOOL clicks, BOOL opening, const char *first) {
     Out o = ask(BN_ASK_TRAY, "icon");
@@ -805,7 +817,7 @@ static void page_tray(void) {
     s = asked(&o, "m");
     check("what plays is shown, or it says that nothing shows it here", is_done(s) || strstr(s, "failed"), "%s", s);
     if (!is_done(s)) skip("this Windows has no player for apps");
-    const uint8_t none[] = {BN_ASK_MENU_BAR, BN_ASK_SHARE, BN_ASK_HANDOFF, BN_ASK_DOCK_MENU, 200};
+    const uint8_t none[] = {BN_ASK_MENU_BAR, BN_ASK_SHARE, BN_ASK_HANDOFF, BN_ASK_DOCK_MENU, BN_ASK_PICTURES, BN_ASK_PERFORM, BN_ASK_COPY_DATA, BN_ASK_PASTE_DATA, 200};
     for (size_t i = 0; i < sizeof none; i++) {
         o = ask(none[i], "x");
         s = asked(&o, "x");

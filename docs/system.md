@@ -2,8 +2,8 @@
 
 The package `system` asks the desktop for things on behalf of your app: file dialogs, message boxes, notifications, the
 clipboard, an icon in the panel, shortcuts that work everywhere, the place of the window, media keys and more. Linux
-does all that its desktops offer. The part for Windows is new and has only run under Wine. On macOS every request is
-answered with `.Unavailable` for now.
+does all that its desktops offer. The parts for macOS and Windows are new: the one for Windows has only run under Wine, the
+one for macOS only against GNUstep, a stand-in for AppKit.
 
 `blood show system.Ask` lists every request with its answer, `blood show system.Event` everything an app can hear.
 
@@ -68,8 +68,7 @@ answer then has no files, no button or no color.
 the middle of a display, or a placement that you kept earlier, fitted to the displays there are now. For its one window an
 app need not keep that itself, because `App.keeps_window` is on.
 
-A window that fills the screen can get a size and a place too. It goes on to fill the screen and has them when it goes
-back.
+A window that fills the screen gets its normal mode when you give it a size or a place, or put it in the middle.
 
 On Wayland the desktop places the windows. There a place is refused as `.Unavailable`, and `x`, `y` and `frame` are none.
 

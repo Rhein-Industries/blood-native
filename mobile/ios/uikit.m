@@ -56,6 +56,7 @@ BOOL bn_is_rtl(void) { return bn_stage.effectiveUserInterfaceLayoutDirection == 
 static NSData *encode(const BnEvent *e, NSData *text, double time);
 static NSMutableArray<BNQueued *> *events;
 static uint64_t first; /* BN_NEW_VIEWS until the app has heard of the new stage */
+static BOOL env_due;   /* the app has to hear of its place again, whether that is news or not */
 
 /* Only the last of these matters while the app has not looked yet. */
 static BOOL replaces(const BnEvent *a, const BnEvent *b) {
@@ -162,12 +163,15 @@ static double call(NSData *event) {
 static double recover(NSString *why) {
     NSLog(@"The app failed and goes on as it was before: %@", why);
     clear_stage();
-    bn_nothing_asked();
-    bn_want_back(NO);
+    bn_asked_as_noted();
     double wait = call(encode(&(BnEvent){.kind = BN_EV_FAILED}, [why dataUsingEncoding:NSUTF8StringEncoding], bn_now()));
     if (failure() || wait == BN_OVER) give_up_on(why);
-    /* If it failed over one of these, it has yet to hear of them. */
-    first = BN_NEW_VIEWS;
+    /* If it failed over one of these, it has yet to hear of them. The stage is not empty any more by then,
+     * so none of them may say so. */
+    first = 0;
+    for (BNQueued *q in events) if (!q->born && q->ev.id == BN_NEW_VIEWS && (q->ev.kind == BN_EV_ENV || q->ev.kind == BN_EV_LOCALE)) q->ev.id = 0;
+    bn_push_language();
+    env_due = YES;
     bn_push_env();
     bn_forget_facts();
     bn_push_clock();
@@ -176,6 +180,7 @@ static double recover(NSString *why) {
 
 static void step(NSData *event) {
     stepping = YES;
+    bn_note_asked();
     double wait = call(event);
     NSString *why = failure();
     if (why) wait = recover(why);
@@ -198,6 +203,7 @@ static void tidy(void) {
     bn_settle();
     bn_focus_settle();
     bn_view_flush();
+    bn_keyboard_follows();
 }
 
 /* UIKit calls back in the middle of what the app changes, so this may be asked for while it runs:
@@ -230,6 +236,7 @@ void bn_keep(const uint8_t *state, size_t len) { kept = [NSData dataWithBytes:st
 NSData *bn_saved(void) {
     kept = nil;
     if (app && !over && !stepping) {
+        bn_note_asked();
         bn_app_save(app);
         NSString *why = failure();
         if (why) {
@@ -334,12 +341,18 @@ void bn_push_env(void) {
     UIEdgeInsets e = bn_stage.safeAreaInsets;
     NSString *edges = [NSString stringWithFormat:@"%g\x1f%g\x1f%g\x1f%g\x1f%g", e.top, e.right, e.bottom, e.left, keyboard];
     BnEvent now = {.kind = BN_EV_ENV, .id = first, .a = s.width, .b = s.height, .c = bn_scale(), .d = fonts, .mods = flags, .code = BN_OS_IOS, .text = edges.UTF8String};
-    if (!first && now.a == last.a && now.b == last.b && now.c == last.c && now.d == last.d && now.mods == last.mods && [edges isEqual:last_edges]) return;
+    if (!first && !env_due && now.a == last.a && now.b == last.b && now.c == last.c && now.d == last.d && now.mods == last.mods && [edges isEqual:last_edges]) return;
+    env_due = NO;
     last = now;
     last_edges = edges;
     /* First, so that the first page is laid out with them. */
     bn_push_facts();
     bn_push(now);
+}
+
+void bn_push_language(void) {
+    NSString *language = NSLocale.preferredLanguages.firstObject;
+    if (language) bn_push((BnEvent){.kind = BN_EV_LOCALE, .id = first, .text = language.UTF8String});
 }
 
 void bn_set_active(BOOL on) {
@@ -399,10 +412,10 @@ void bn_begin(UIView *in, NSData *saved) {
     stage.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     bn_attach_touch(stage);
     bn_stage = stage;
+    bn_keyboard_covers(0);
     if (!started) start(saved);
     /* Before the first size, with which the app lays out its first page. */
-    NSString *language = NSLocale.preferredLanguages.firstObject;
-    if (language) bn_push((BnEvent){.kind = BN_EV_LOCALE, .id = BN_NEW_VIEWS, .text = language.UTF8String});
+    bn_push_language();
     [in addSubview:stage];
     bn_push_clock();
     bn_push_env();

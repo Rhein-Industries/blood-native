@@ -177,10 +177,27 @@ void bn_window_options(uint8_t flags, float w, float h) {
 
 /* ---- how it lies on the screen ---- */
 
+/* A window that just came, or left another mode, still hears of its size from before, and GTK takes that for the wish
+ * of the user. So the size that the app wants is wanted again, a few times. A window manager that does not give it has
+ * its way after that. */
+static int asked_w, asked_h, looks;
+static guint looking;
+static gboolean on_look(gpointer data) {
+    (void)data;
+    int w, h;
+    if (!bn_window || looks-- == 0) { looking = 0; return G_SOURCE_REMOVE; }
+    gtk_window_get_default_size(GTK_WINDOW(bn_window), &w, &h);
+    if (w != asked_w || h != asked_h) gtk_window_set_default_size(GTK_WINDOW(bn_window), asked_w, asked_h);
+    return G_SOURCE_CONTINUE;
+}
+
 void bn_set_size(double w, double h) {
     if (!(w >= 1 && h >= 1)) return;
     int new_w = (int)MIN(w, 30000), new_h = (int)MIN(h, 30000);
-    gtk_window_set_default_size(GTK_WINDOW(bn_window), new_w, new_h + bn_bar_height());
+    asked_w = new_w, asked_h = new_h + bn_bar_height();
+    gtk_window_set_default_size(GTK_WINDOW(bn_window), asked_w, asked_h);
+    looks = 4;
+    if (!looking && gtk_widget_get_mapped(bn_window)) looking = g_timeout_add(100, on_look, NULL);
     if (fixed) ask_size(new_w, new_h);
 }
 

@@ -48,6 +48,11 @@ void bn_read_post(uint8_t *out, size_t cap) {
     free(p);
 }
 
+static uint32_t hidden;
+
+void bn_start_hidden(void) { hidden = 1; }
+uint32_t bn_starts_hidden(void) { return hidden; }
+
 /* ---- turns ---- */
 
 static uint32_t (*turn_of_app)(void *); /* set while bn_wait waits */

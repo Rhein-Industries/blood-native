@@ -74,15 +74,52 @@ static const WCHAR *known_name(const WCHAR *name) {
     return name;
 }
 
-/* The first family of a comma-separated list that this computer has. */
-static void pick_family(BnStr list, WCHAR out[LF_FACESIZE]) {
-    static struct { char *list; UINT32 epoch; WCHAR family[LF_FACESIZE]; } seen[16];
+/* Families that texts fall back to, by a number from 1 on. */
+static struct { WCHAR name[LF_FACESIZE]; BnFont *font; UINT32 epoch; } fallbacks[256];
+static int n_fallbacks = 1;
+
+static uint8_t fallback_number(const WCHAR *name) {
+    for (int i = 1; i < n_fallbacks; i++) if (_wcsicmp(fallbacks[i].name, name) == 0) return (uint8_t)i;
+    if (n_fallbacks == (int)ARRAYSIZE(fallbacks)) return 0;
+    wcscpy(fallbacks[n_fallbacks].name, name);
+    return (uint8_t)n_fallbacks++;
+}
+
+static BnFont *font_of(const WCHAR *family) {
+    UINT32 at;
+    BOOL there = FALSE;
+    BnFamily *f = NULL;
+    BnFont *font = NULL;
+    if (!fonts || FAILED(fonts->v->FindFamilyName(fonts, family, &at, &there)) || !there || FAILED(fonts->v->GetFontFamily(fonts, at, &f))) return NULL;
+    if (FAILED(f->v->GetFirstMatchingFont(f, 400, 5, 0, &font))) font = NULL;
+    BN_FREE(f);
+    return font;
+}
+
+/* Whether the family with a number has a letter. */
+static BOOL can_write(int number, UINT32 letter) {
+    BOOL has = FALSE;
+    if (fallbacks[number].epoch != epoch) {
+        BN_FREE(fallbacks[number].font);
+        fallbacks[number].font = font_of(fallbacks[number].name);
+        fallbacks[number].epoch = epoch;
+    }
+    BnFont *f = fallbacks[number].font;
+    return f && SUCCEEDED(f->v->HasCharacter(f, letter, &has)) && has;
+}
+
+/* The first family of a comma-separated list that this computer has, and those after it. */
+static void pick_family(BnStr list, WCHAR out[LF_FACESIZE], uint8_t others[3]) {
+    static struct { char *list; UINT32 epoch; WCHAR family[LF_FACESIZE]; uint8_t others[3]; } seen[16];
     static int next;
+    int n_others = -1; /* none yet, not even the first */
     wcscpy(out, ui_family);
+    memset(others, 0, 3);
     if (!list.len) return;
     for (int i = 0; i < (int)ARRAYSIZE(seen); i++) {
         if (seen[i].list && seen[i].epoch == epoch && strlen(seen[i].list) == list.len && memcmp(seen[i].list, list.p, list.len) == 0) {
             wcscpy(out, seen[i].family);
+            memcpy(others, seen[i].others, 3);
             return;
         }
     }
@@ -96,8 +133,9 @@ static void pick_family(BnStr list, WCHAR out[LF_FACESIZE]) {
         const WCHAR *real = known_name(name);
         if (!has_family(real) && wcscmp(real, L"Consolas") == 0) real = L"Courier New";
         if (wcslen(real) < LF_FACESIZE && has_family(real)) {
-            wcscpy(out, real);
-            break;
+            if (n_others < 0) wcscpy(out, real);
+            else others[n_others] = fallback_number(real);
+            if (++n_others == 3) break;
         }
     }
     free(all);
@@ -106,6 +144,7 @@ static void pick_family(BnStr list, WCHAR out[LF_FACESIZE]) {
     memcpy(seen[next].list, list.p, list.len);
     seen[next].epoch = epoch;
     wcscpy(seen[next].family, out);
+    memcpy(seen[next].others, others, 3);
     next = (next + 1) % (int)ARRAYSIZE(seen);
 }
 
@@ -114,7 +153,7 @@ BnFontInfo bn_font_info(const BnTextStyle *t) {
     static int next;
     BnFontInfo f;
     memset(&f, 0, sizeof f);
-    pick_family(t->family, f.family);
+    pick_family(t->family, f.family, f.others);
     f.size = t->size > 0 ? t->size : ui_size;
     f.weight = t->weight ? min(max(t->weight, 1), 999) : 400;
     f.italic = t->italic != 0;
@@ -337,6 +376,36 @@ static void split(BnLayout *l, const WCHAR *text, UINT32 len, float size, UINT32
     }
 }
 
+/* Gives letters that the font does not have to the next one of the app's list that has them. What none
+ * of them has goes to one that Windows chooses. */
+static void fall_back(BnLayout *l, const WCHAR *text, const BnFontInfo *f, UINT32 from, UINT32 to) {
+    if (!f->others[0]) return;
+    int own = 0, now = 0;
+    UINT32 begun = from;
+    for (UINT32 at = from; at <= to;) {
+        int number = 0;
+        UINT32 letter = 0, n = 1;
+        if (at < to) {
+            letter = text[at];
+            if (at + 1 < to && IS_SURROGATE_PAIR(text[at], text[at + 1])) { letter = 0x10000 + ((letter - 0xd800) << 10) + (text[at + 1] - 0xdc00u); n = 2; }
+            /* Every font has these. What belongs to the letter before stays with it. */
+            BOOL plain = letter < 0x7f, part = letter == 0x200d || (letter >= 0xfe00 && letter <= 0xfe0f) || (letter >= 0x300 && letter < 0x370);
+            if (part) { at += n; continue; }
+            if (!plain) {
+                if (!own) own = fallback_number(f->family);
+                if (own && !can_write(own, letter)) for (int i = 0; i < 3 && f->others[i] && !number; i++) if (can_write(f->others[i], letter)) number = f->others[i];
+            }
+        }
+        if (number != now || at == to) {
+            BnRange r = {begun, at - begun};
+            if (now && r.len) l->v->SetFontFamilyName(l, fallbacks[now].name, r);
+            now = number;
+            begun = at;
+        }
+        at += n;
+    }
+}
+
 static BnLayout *new_layout(const WCHAR *text, UINT32 len, const BnFontInfo *f, float width) {
     BnFormat *format = NULL;
     BnLayout *base = NULL, *l = NULL;
@@ -345,7 +414,7 @@ static BnLayout *new_layout(const WCHAR *text, UINT32 len, const BnFontInfo *f, 
         if (FAILED(base->v->QueryInterface(base, &IID_DwriteLayout1, (void **)&l))) l = NULL;
         base->v->Release(base);
     }
-    if (l) split(l, text, len, f->size, 0, len);
+    if (l) { split(l, text, len, f->size, 0, len); fall_back(l, text, f, 0, len); }
     format->v->Release(format);
     return l;
 }
@@ -369,6 +438,7 @@ static BnLayout *lay(BnPara *p, float width) {
             l->v->SetFontFamilyName(l, s->font.family, r);
             l->v->SetFontSize(l, s->font.size, r);
             split(l, p->shown, p->shown_len, s->font.size, from, to);
+            fall_back(l, p->shown, &s->font, from, to);
             l->v->SetFontWeight(l, s->font.weight, r);
             l->v->SetFontStyle(l, s->font.italic ? 2 : 0, r);
         }
@@ -1022,6 +1092,7 @@ BnGeometry *bn_line_outline(BnLayout *l, float x, float y) {
 }
 
 void bn_text_stop(void) {
+    for (int i = 1; i < n_fallbacks; i++) { BN_FREE(fallbacks[i].font); fallbacks[i].epoch = 0; }
     BN_FREE(fonts);
     BN_FREE(dwrite);
 }

@@ -249,7 +249,13 @@ int bn_para_link_under(BnPara *p, float x, float y); /* the number of the link a
 const char *bn_para_address(const BnPara *p, int n);
 BnBox bn_para_box(BnPara *p, float width, UINT32 from, UINT32 to); /* what a part of the text takes */
 /* The font a style asks for: its family on this computer, size, weight, and what one line of it needs. */
-typedef struct { WCHAR family[LF_FACESIZE]; float size, ascent, descent, line; uint16_t weight; BOOL italic; } BnFontInfo;
+typedef struct {
+    WCHAR family[LF_FACESIZE];
+    uint8_t others[3]; /* families for letters that it does not have, by numbers of win32_text.c, or 0 */
+    float size, ascent, descent, line;
+    uint16_t weight;
+    BOOL italic;
+} BnFontInfo;
 BnFontInfo bn_font_info(const BnTextStyle *t);
 BOOL bn_runs_left(const WCHAR *s, int n); /* the text is read from right to left */
 /* A single run of text on its baseline, for drawings and hints. */

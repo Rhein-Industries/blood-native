@@ -100,6 +100,7 @@ int main() {
 
     SAME(BnFaceVtbl, IDWriteFontFace, GetGlyphRunOutline);
     SAME(BnFontVtbl, IDWriteFont, GetMetrics);
+    SAME(BnFontVtbl, IDWriteFont, HasCharacter);
     SAME(BnFamilyVtbl, IDWriteFontFamily, GetFirstMatchingFont);
     SAME(BnFontsVtbl, IDWriteFontCollection, GetFontFamily);
     SAME(BnFontsVtbl, IDWriteFontCollection, FindFamilyName);

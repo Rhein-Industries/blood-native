@@ -59,6 +59,8 @@ cp -r "$repo"/{base,native,packages,work,desktop,examples,checks,workspace.blood
 cp "$here"/{bridge.c,link.h} "$out/copy/desktop/host/"
 sed -i 's/"checks"\]/"checks", "pages"]/' "$out/copy/workspace.blood"
 sed -i '/^ *linux: Link {/,/^        }/c\        linux: Link { c_sources: ["host/bridge.c"], c_flags: ["-std=gnu17"] }' "$out/copy/desktop/package.blood"
+# GTK's loop is not there, and Blood takes no file from outside of a package for another system.
+sed -i 's/^#ifdef __linux__/#if 0/; s|^#include "../desktop/host/native_host.h"|#include <stdint.h>|' "$out/copy/checks/loop.c"
 for n in checks pages; do (cd "$out/copy" && ${BLOOD:-blood} build $n.main -o "$out/bin/$n"); done
 
 # And one that is for Windows altogether. Blood has the linker of Visual Studio make it; here MinGW-w64
@@ -69,7 +71,7 @@ if command -v "${CLANG:=clang}" >/dev/null; then
     (cd "$out/copy" && ${BLOOD:-blood} build checks.main --emit-ir --target x86_64-pc-windows-msvc -o "$ir")
     mkdir "$ir/objects"
     (cd "$ir" && ls -- *.ll | xargs -P "$(nproc)" -I{} "$CLANG" --target=x86_64-pc-windows-msvc -O1 -Wno-override-module -c {} -o objects/{}.o)
-    $gcc "${strict[@]}" -o "$out/checks.exe" "$ir"/objects/*.o "$repo/desktop/host/post.c" "$here/names.c" "${objects[@]}" -static "${libs[@]}" -lws2_32 -lbcrypt -lsynchronization \
+    $gcc "${strict[@]}" -o "$out/checks.exe" "$ir"/objects/*.o "$repo/desktop/host/post.c" "$out/copy/checks/loop.c" "$here/names.c" "${objects[@]}" -static "${libs[@]}" -lws2_32 -lbcrypt -lsynchronization \
         -Wl,--defsym,__chkstk=___chkstk_ms,--defsym,blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit,--defsym,blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async
     rm -rf "$ir"
 fi
@@ -107,6 +109,9 @@ if [ -e "$out/checks.exe" ]; then
     say "The same checks as a program for Windows"
     code=0; screen 1800 wine "$out/checks.exe" 1 $((${TREES:-400} + 1)) >"$out/checks-exe.log" || code=$?
     result "$out/checks-exe.log" $code
+    say "Work in the background, there"
+    code=0; screen 300 wine "$out/checks.exe" work >"$out/work-exe.log" || code=$?
+    result "$out/work-exe.log" $code
 fi
 
 pages="looks text controls controls-open canvas images roles input"

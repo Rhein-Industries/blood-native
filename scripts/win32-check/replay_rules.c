@@ -523,6 +523,34 @@ static void readers(void) {
     remove_all();
 }
 
+static double width_in(const char *families, const char *text) {
+    double size[3] = {0, 0, 0};
+    restart_at(0);
+    put8(0); put32(0); put8(0); put8(1); put32(1);
+    puts_(text); puts_("");
+    put32(0x202020ff); putf(20); put16(0); put8(0); putf(0); putf(0); put8(0); put8(0); put32(0); puts_(families);
+    bn_measure(BN_KIND_TEXT, made_bytes(), made(), -1, -1, 1000, size, 3);
+    return size[0];
+}
+
+static int CALLBACK is_there(const LOGFONTW *f, const TEXTMETRICW *m, DWORD type, LPARAM to) { (void)f; (void)m; (void)type; *(BOOL *)to = TRUE; return 0; }
+
+/* A letter that the first font of a list does not have comes from the next one that has it. */
+static void fallbacks(void) {
+    static const WCHAR *const need[] = {L"Caladea", L"DejaVu Serif", L"DejaVu Sans Mono"};
+    HDC dc = GetDC(NULL);
+    BOOL all = TRUE;
+    for (int i = 0; i < 3; i++) { BOOL one = FALSE; EnumFontFamiliesW(dc, need[i], is_there, (LPARAM)&one); all &= one; }
+    ReleaseDC(NULL, dc);
+    if (!all) { puts("skip  Caladea and DejaVu are not here for the order of fonts"); return; }
+    static const char word[] = "\xd0\x96\xd1\x83\xd0\xba"; /* Cyrillic, which Caladea lacks */
+    double serif = width_in("DejaVu Serif", word), mono = width_in("DejaVu Sans Mono", word), first = width_in("Caladea, DejaVu Serif", word), second = width_in("Caladea, Nowhere, 'DejaVu Sans Mono', DejaVu Serif", word);
+    check("a letter that a font lacks comes from the next one of the list", serif != mono && first == serif && second == mono, "%g and %g, not %g and %g", first, second, serif, mono);
+    /* Sizes are rounded up to whole points. */
+    double around = width_in("Caladea", "Mix  Mix"), mixed = width_in("Caladea, DejaVu Sans Mono", "Mix \xd0\x96\xd1\x83\xd0\xba Mix");
+    check("and only that", fabs(mixed - around - mono) <= 2, "%g, not %g and %g", mixed, around, mono);
+}
+
 /* A program that makes no sense is refused, and what is there stays. */
 static void refused(void) {
     begin(); create(1, 0, 0, BN_KIND_VIEW, 0); create(2, 1, 0, BN_KIND_TEXT, 0); end();
@@ -607,6 +635,7 @@ void page_rules(void) {
     said_more();
     said_links();
     readers();
+    fallbacks();
     refused();
     ends();
 }

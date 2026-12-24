@@ -260,6 +260,7 @@ typedef struct {
     BN_UNKNOWN(BnFont);
     void *others[8];
     void(BN_CALL *GetMetrics)(BnFont *, BnFontMetrics *);
+    HRESULT(BN_CALL *HasCharacter)(BnFont *, UINT32 letter, BOOL *has);
 } BnFontVtbl;
 struct BnFont { const BnFontVtbl *v; };
 

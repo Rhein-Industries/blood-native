@@ -1292,7 +1292,8 @@ async function checkPictures(browser) {
   })
   const sizes = () => page.evaluate(() => ['own', 'wide', 'dense', 'cover', 'tint', 'free'].map((k) => view(`page/${k}`).el).map((e) => `${e.offsetWidth}x${e.offsetHeight}`))
   check('an image has no size before it is there', (await sizes()).slice(0, 3), ['0x0', '80x0', '0x0'])
-  await page.waitForTimeout(400)
+  await page.waitForFunction(() => view('page/own').el.offsetWidth > 0, null, { timeout: 5000 }).catch(() => {})
+  await page.waitForTimeout(100)
   check('  then the page makes room for it', await sizes(), ['40x20', '80x40', '20x10', '30x30', '40x20', '60x40'])
   check('  and what is below stands below it', await page.evaluate(() => differences().out), [])
   const colors = async () => {

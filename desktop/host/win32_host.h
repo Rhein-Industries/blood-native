@@ -1,0 +1,402 @@
+/* What the files of the Win32 host share. The window holds one tree of views that Direct2D draws;
+ * only buttons, check boxes, sliders and progress bars are windows of their own. All sizes are in
+ * points (1/96 inch) unless a name says pixels. */
+#ifndef BLOOD_NATIVE_WIN32_HOST_H
+#define BLOOD_NATIVE_WIN32_HOST_H
+
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef COBJMACROS
+#define COBJMACROS
+#endif
+
+#include "native_host.h"
+#include "win32_com.h"
+
+typedef struct BnView BnView;
+typedef struct BnPara BnPara;
+typedef struct BnEdit BnEdit;
+typedef struct BnPicture BnPicture;
+typedef struct BnProvider BnProvider;
+
+/* A native control: its window, or for a switch and a spinner, which Windows has no window for, the
+ * state they are drawn from. */
+typedef struct {
+    uint8_t kind;
+    HWND window;
+    WNDPROC base;
+    double value, lo, hi;
+    WCHAR *label;
+    /* As of the picture being drawn, in pixels of the main window. */
+    RECT at, clip;
+    COLORREF behind;
+    BOOL dark;             /* whether it is drawn for a dark ground */
+    BOOL must_draw, covered;
+    UINT32 drawn_no;       /* the picture it was last in */
+    /* The window itself: where it was put, and whether a picture of it is drawn instead, because
+     * something covers or changes it. */
+    RECT put, put_clip;
+    BOOL shown, own;
+    BnBitmap *picture;
+    UINT32 picture_age;
+    BOOL picture_old, held;
+} BnControlBox;
+
+typedef struct { double from_x, from_y, x, y, since, ms; } BnGlide;
+
+struct BnView {
+    uint64_t id, born;  /* no other view was ever born with the same number */
+    uint32_t kind, layer, wants, depth;
+    uint8_t role;
+    BnView *parent, *first, *last, *prev, *next;
+    BnView *hash_next;
+    BnRect frame;
+    BnSides pad;
+    BnLook look;
+
+    /* While something changes over time: where it started and when. */
+    BOOL easing;
+    BnLook from;
+    BnRect from_frame;
+    double since;
+    float progress;
+
+    uint8_t *content;
+    size_t content_len;
+    BnPara *para;       /* text */
+    BnPicture *picture; /* image */
+    BnEdit *edit;       /* field */
+    BnControlBox *control;
+    BnBitmap *drawing;  /* canvas, as last drawn */
+    BnSizeU drawing_size;
+    float drawing_scale;
+    uint32_t drawing_ink, drawing_age;
+
+    float extent_w, extent_h; /* scroll */
+    BOOL scroll_x, scroll_y, bars;
+    double at_x, at_y;
+    BOOL gliding;
+    BnGlide glide;
+
+    BOOL hovered, active, focused;
+    BOOL hover_told;    /* what the app knows of `hovered` */
+    BnMatrix world;     /* to the window, as last painted */
+    UINT32 seen;        /* the number of the picture it was last part of, 0 for none */
+
+    /* Accessibility, as in BnAccess. */
+    uint8_t checked, selected, expanded, pressed, disabled, hidden, read_only, required, invalid, busy, orientation, ranged;
+    uint32_t level, position, count;
+    double now, min, max;
+    uint64_t described_by, controls, active_part;
+    WCHAR *label, *hint, *value;
+    BnProvider *provider, **links; /* of the view, and of the links in its text */
+    int n_links;
+};
+
+typedef struct {
+    uint8_t kind;
+    uint64_t id;
+    double a, b, c, d;
+    uint32_t mods, code;
+    const char *text;
+} BnEvent;
+
+/* ---- win32.c: the window, the queue and the tree ---- */
+
+typedef struct {
+    HWND window;
+    BnView *stage;
+    float scale;           /* pixels per point */
+    int width, height;     /* pixels */
+    BOOL dark, contrast, still, rtl, active;
+    BOOL dirty;            /* the picture is out of date */
+    BnView *focus;         /* gets the keys while the window has them */
+    BOOL has_keys;      /* the keyboard is with this window; `focus` stays where it is without it */
+    BOOL focus_visible; /* the user goes by keyboard */
+    int applying;       /* the core's changes are being carried out */
+} BnHost;
+extern BnHost bn_host;
+
+void bn_push(BnEvent ev);
+BOOL bn_is_waiting(const BnView *v, uint8_t kind); /* whether the app has yet to hear of such an event */
+BnView *bn_find(uint64_t id);
+void bn_dirty(void);
+void bn_want_tick(void);
+void bn_yield(void);
+uint32_t bn_ink(void);     /* the color of text that has none */
+uint32_t bn_ground(void);  /* the color of the window */
+BOOL bn_enabled(const BnView *v);
+BnView *bn_next_in_tree(BnView *v, const BnView *root);
+BOOL bn_within(const BnView *v, const BnView *root);
+WCHAR *bn_wide(const char *utf8, size_t len);
+char *bn_narrow(const WCHAR *text, int len);
+void *bn_alloc(size_t n);
+void bn_blink_after(double ms); /* below 0: no more */
+
+/* ---- win32_gfx.c: Direct2D and pictures ---- */
+
+typedef struct BnGroup BnGroup;
+typedef struct {
+    BnD2dFactory *factory;
+    BnDc *dc;
+    BnBrush *brush;        /* one solid brush for everything */
+    float scale;           /* pixels per point of the target */
+    BnMatrix world;
+    float opacity;         /* of what is drawn directly */
+    BnBox clip;            /* in the target's points */
+    BnPoint origin;        /* where the target lies in the window */
+} BnGfx;
+extern BnGfx bn_gfx;
+
+#define BN_FREE(x) do { if (x) { (x)->v->Release(x); (x) = NULL; } } while (0)
+
+BOOL bn_gfx_start(void);
+void bn_gfx_stop(void);
+BOOL bn_gfx_begin(HWND window, int width, int height, float scale, uint32_t ground);
+BOOL bn_gfx_end(BOOL show); /* FALSE if the picture was lost */
+/* Forgets the device after an error, so that the next picture starts with a new one. */
+void bn_gfx_lost(void);
+UINT32 bn_gfx_age(void);
+
+BnMatrix bn_mul(BnMatrix first, BnMatrix then);
+BOOL bn_invert(BnMatrix m, BnMatrix *out);
+BnPoint bn_apply_to(BnMatrix m, float x, float y);
+BnBox bn_box_of(BnMatrix m, BnBox b);
+BnBox bn_overlap(BnBox a, BnBox b);
+BOOL bn_empty(BnBox b);
+void bn_set_world(BnMatrix m);
+void bn_set_clip(BnBox b); /* in the target's points */
+
+BnRgba bn_rgba(uint32_t color);
+BnBrush *bn_solid(uint32_t color);
+void bn_fill_box(BnBox b, uint32_t color);
+
+/* A rounded box whose radii fit, `grow` larger on every side. */
+typedef struct { BnBox box; float r[4], ry[4]; /* across and down, from the top left clockwise */ } BnRound;
+BnRound bn_round(const float radius[4], float w, float h, float grow);
+BnRound bn_round_in(BnRound r, BnSides by);
+BOOL bn_is_square(const BnRound *r);
+float bn_snap(float x);
+BnGeometry *bn_round_shape(const BnRound *outer, const BnRound *hole);
+BnGeometry *bn_path(BnSink **sink);
+BnBezier bn_corner(const BnRound *r, int corner, BnPoint *from); /* clockwise */
+void bn_add_round(BnSink *s, const BnRound *r);
+void bn_fill_shape(BnGeometry *g, BnBrush *b);
+
+/* Draws apart from the target until bn_group_end, which puts it there: faded, cut to a shape (which
+ * it releases) and blurred. NULL when nothing of `bounds` shows or there is no room for another one,
+ * and then there is nothing to end. */
+BOOL bn_shows(BnBox bounds); /* whether any of it is in the part that is drawn */
+BnGroup *bn_group_begin(BnBox bounds);
+void bn_group_end(BnGroup *g, float opacity, BnGeometry *shape, float blur);
+/* Draws onto a bitmap that starts out empty, until bn_group_leave. */
+BnGroup *bn_group_on(BnBitmap *own, int w, int h);
+void bn_group_leave(BnGroup *g);
+
+/* Pixels, premultiplied BGRA. */
+typedef struct { uint32_t *bits; int w, h; } BnPixmap;
+BnBitmap *bn_bitmap(const BnPixmap *from, int w, int h, uint32_t options);
+/* Copies the target's pixels in `part`. */
+BOOL bn_read_target(RECT part, BnPixmap *out);
+BOOL bn_read_bitmap(BnBitmap *from, RECT part, BnPixmap *out);
+void bn_blur(BnPixmap *p, float deviation);
+void bn_shadow(const BnRound *shape, const BnShadow *s, BOOL opaque);
+void bn_inner_shadow(const BnRound *shape, const BnShadow *s);
+BnBrush *bn_gradient(const BnGradient *g, float w, float h);
+BnBrush *bn_stops_brush(int kind, const float *v, const BnStop *stops, int n);
+uint32_t bn_color_at(const BnStop *s, int n, float t);
+
+BnPicture *bn_picture(BnStr path);
+void bn_picture_free(BnPicture *p);
+BOOL bn_picture_size(BnStr path, int *w, int *h);
+/* With a tint, its opacity in that color. The bitmap stays the picture's. */
+BOOL bn_picture_good(BnPicture *p); /* it can be shown */
+BnBitmap *bn_picture_bitmap(BnPicture *p, uint32_t tint, int *w, int *h);
+
+/* ---- win32_text.c: DirectWrite ---- */
+
+BOOL bn_text_start(void);
+void bn_text_stop(void);
+BOOL bn_text_settings(BOOL installed); /* whether the system's font is another now; `installed`: look for new ones */
+BnPara *bn_para(BnIn *in);
+void bn_para_free(BnPara *p);
+void bn_para_measure(BnPara *p, float width, double *w, double *h, double *baseline);
+void bn_para_draw(BnPara *p, float x, float y, float width, uint32_t ink);
+const WCHAR *bn_para_text(const BnPara *p);
+BOOL bn_para_selectable(const BnPara *p);
+UINT32 bn_para_at(BnPara *p, float x, float y); /* the position nearest to a point */
+void bn_para_select(BnPara *p, UINT32 from, UINT32 to);
+BOOL bn_para_selection(const BnPara *p, UINT32 *from, UINT32 *to);
+void bn_para_word(const BnPara *p, UINT32 at, UINT32 *from, UINT32 *to);
+const char *bn_para_link(BnPara *p, float x, float y); /* the address of the link at a point, or NULL */
+BOOL bn_para_has_link(const BnPara *p, const char *address);
+/* How many links a text has, and where the one with the number `n` is, from 1 on. */
+int bn_para_links(const BnPara *p, int n, UINT32 *from, UINT32 *to);
+int bn_para_link_under(BnPara *p, float x, float y); /* the number of the link at a point, or 0 */
+const char *bn_para_address(const BnPara *p, int n);
+BnBox bn_para_box(BnPara *p, float width, UINT32 from, UINT32 to); /* what a part of the text takes */
+/* The font a style asks for: its family on this computer, size, weight, and what one line of it needs. */
+typedef struct { WCHAR family[LF_FACESIZE]; float size, ascent, descent, line; uint16_t weight; BOOL italic; } BnFontInfo;
+BnFontInfo bn_font_info(const BnTextStyle *t);
+BOOL bn_runs_left(const WCHAR *s, int n); /* the text is read from right to left */
+/* A single run of text on its baseline, for drawings and hints. */
+typedef struct { float w, h, baseline; } BnExtent;
+BnLayout *bn_line_layout(const BnTextStyle *t, const WCHAR *text, int len, float width, BnExtent *size);
+void bn_line_draw(BnLayout *l, float x, float y, BnBrush *ink);
+BnGeometry *bn_line_outline(BnLayout *l, float x, float y);
+
+/* ---- win32_canvas.c ---- */
+
+void bn_canvas_draw(BnView *v, BnBox inside);
+extern BOOL bn_canvas_exact; /* for tests: never leave the mixing of colors to Direct2D */
+
+/* ---- win32_view.c: looks, easing, places ---- */
+
+BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role);
+void bn_view_free(BnView *v);
+void bn_view_set_look(BnView *v, BnLook look);
+void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad);
+void bn_tell_loaded(const BnView *v); /* of its picture, or that there is none to be shown */
+void bn_view_set_content(BnView *v, const uint8_t *bytes, size_t len);
+BnRect bn_view_frame(const BnView *v);   /* at this moment */
+BnMatrix bn_view_world(const BnView *v); /* from the view to the window, at this moment */
+BnBox bn_view_inside(const BnView *v);   /* where its content goes, in the view */
+BOOL bn_view_step(BnView *v, double now); /* returns whether there is more to come */
+BOOL bn_paint(void); /* FALSE if there is no picture */
+/* What is under a point: past what is disabled, or if that is so, with it. */
+BnView *bn_pick(float x, float y, BOOL disabled);
+BOOL bn_to_view(const BnView *v, float x, float y, BnPoint *out);
+void bn_scroll_to(BnView *v, double x, double y, double ms);
+void bn_scroll_room(const BnView *v, double *x, double *y); /* how far it scrolls */
+void bn_reveal(BnView *v);
+void bn_scroll_settle(BnView *v); /* after the size of the view or its content changed */
+BnBox bn_bar(const BnView *v, BOOL across, BnBox *track); /* the thumb of a scroll bar */
+UINT32 bn_picture_no(void);
+
+/* ---- win32_input.c ---- */
+
+uint32_t bn_mods(void);
+void bn_set_wants(BnView *v, uint32_t wants);
+void bn_set_hovered(BnView *v, BOOL on);
+void bn_mouse_move(float x, float y);
+void bn_mouse_leave(void);
+void bn_mouse_down(int button, float x, float y); /* 0 left, 1 middle, 2 right */
+void bn_mouse_up(int button, float x, float y);
+void bn_mouse_lost(void);
+BOOL bn_dismiss(BnView *hit); /* closes overlays above what was pressed; whether there were any */
+/* In notches, to the right and down. */
+void bn_wheel(float x, float y, double dx, double dy, BOOL precise);
+void bn_touch(int phase, float x, float y); /* 0 down, 1 move, 2 up, 3 cancel */
+BOOL bn_touch_step(double now);
+void bn_recheck_pointer(void);
+void bn_check_focus(void); /* after changes: the focus cannot stay on what is hidden by now */
+BOOL bn_press(BnView *v); /* as by a key or a screen reader; whether it can be pressed */
+BOOL bn_press_link(BnView *v, const char *address);
+BnView *bn_modal(void); /* the topmost overlay that lets nobody past, or NULL */
+BOOL bn_is_reached(const BnView *v); /* no such overlay is in front of it */
+BOOL bn_set_cursor(void);
+BOOL bn_bar_busy(const BnView *v, BOOL across); /* the pointer is at it */
+BOOL bn_key(UINT msg, WPARAM key, LPARAM info); /* whether the key was used */
+void bn_type_key(const char *name, uint32_t mods); /* for tests: goes down and up */
+void bn_step(BnView *v, BOOL up); /* a screen reader wants more or less */
+enum { BN_BY_POINTER, BN_BY_KEY, BN_BY_APP };
+void bn_focus(BnView *v, int by);
+BOOL bn_can_focus(const BnView *v);
+void bn_window_focus(BOOL on);
+void bn_focus_moved(void); /* tells the app of it, once it may */
+void bn_by_pointer(void);  /* the user went on with the mouse */
+void bn_forget(BnView *v);
+BOOL bn_copy(const WCHAR *text, int len);
+
+/* ---- win32_type.c ---- */
+
+void bn_type_into(BnView *v); /* the view that has the keys by now, or NULL */
+BOOL bn_is_typing(void);      /* what the keyboard writes comes as text */
+void bn_type_at(BnView *v, BnRect caret);
+/* Whether they were used. */
+BOOL bn_type_char(WCHAR c);
+BOOL bn_type_ime(UINT msg, WPARAM w, LPARAM l, LRESULT *out);
+WCHAR *bn_clipboard(void);
+void bn_paste(BnView *v);
+
+/* ---- win32_field.c ---- */
+
+void bn_set_breaks(WCHAR *t, WCHAR end); /* one character for every kind of line end */
+
+void bn_edit_set(BnView *v, BnIn *in);
+void bn_edit_measure(BnIn *in, double width, double *w, double *h, double *baseline);
+void bn_edit_free(BnEdit *e);
+void bn_edit_draw(BnView *v, BnBox inside);
+void bn_edit_focus(BnView *v, BOOL on); /* with NULL, no field has the keys */
+void bn_edit_select_all(BnView *v);
+BOOL bn_edit_key(BnView *v, UINT vk, uint32_t mods); /* whether the field used it */
+void bn_edit_char(BnView *v, WCHAR c);
+void bn_edit_type(BnView *v, const WCHAR *text);   /* in place of what is selected */
+void bn_edit_insert(BnView *v, const WCHAR *text); /* at the cursor */
+void bn_edit_compose(BnView *v, BOOL on);          /* for tests: an input method begins or ends */
+BOOL bn_edit_ime(BnView *v, UINT msg, WPARAM w, LPARAM l, LRESULT *out);
+void bn_edit_mouse(BnView *v, int phase, float x, float y, int clicks);
+BOOL bn_edit_wheel(BnView *v, double dy);
+void bn_edit_select(BnView *v, size_t from, size_t to); /* bytes of UTF-8 */
+char *bn_edit_text(BnView *v, size_t *cursor);          /* cursor: in characters */
+/* For screen readers. A place is a number of UTF-16 units. A password reads as dots. */
+WCHAR *bn_edit_plain(BnView *v, int *len);
+void bn_edit_selection(BnView *v, int *from, int *to);
+void bn_edit_set_selection(BnView *v, int from, int to);
+BOOL bn_edit_line(BnView *v, int at, int *from, int *to); /* the line on the screen, with its break */
+BOOL bn_edit_spot(BnView *v, int at, BnBox *out);         /* the left edge of a letter, in the view */
+int bn_edit_near(BnView *v, float x, float y);
+void bn_edit_show(BnView *v, int at);
+BOOL bn_edit_search(const BnView *v);
+BOOL bn_edit_password(const BnView *v);
+BOOL bn_edit_readonly(const BnView *v);
+const WCHAR *bn_edit_hint(const BnView *v);
+BOOL bn_edit_blink(BnView *v); /* whether its cursor blinks */
+void bn_edit_menu(BnView *v, float x, float y);
+
+/* ---- win32_control.c ---- */
+
+BOOL bn_control_start(void);
+void bn_control_set(BnView *v, BnIn *in);
+void bn_control_free(BnControlBox *c);
+void bn_control_measure(BnControl c, double *w, double *h, double *baseline);
+void bn_control_draw(BnView *v, BnBox inside);
+/* While a picture is drawn: something is drawn over what is there already, and whether it is drawn
+ * apart from the window (more than one at a time). */
+void bn_controls_begin(void);
+void bn_control_cover(BnBox area);
+void bn_control_apart(int by);
+BOOL bn_controls_settle(void); /* whether the picture has to be drawn again */
+/* Moves the windows to where the views were painted. */
+void bn_controls_place(void);
+void bn_controls_settings(void);
+BOOL bn_control_message(UINT msg, WPARAM w, LPARAM l, LRESULT *out);
+void bn_control_focus(BnView *v, BOOL on);
+BOOL bn_control_takes_keys(const BnView *v);
+void bn_control_enable(BnView *v);
+/* phase: 0 down, 1 move, 2 up; for a control that is no window or not shown as one */
+void bn_control_mouse(BnView *v, int phase, float x, float y);
+/* Whether the control has a use for a key (buttons and check boxes have it done by now). */
+BOOL bn_control_key(BnView *v, UINT vk, uint32_t mods, BOOL down, BOOL repeat);
+BOOL bn_control_press(BnView *v);
+BOOL bn_control_slide(BnView *v, double value);
+BOOL bn_control_moves(const BnView *v); /* it needs every frame */
+
+/* ---- win32_drop.c ---- */
+
+void bn_drop_start(HWND window);
+void bn_drop_stop(HWND window);
+void bn_drop_forget(BnView *v);
+
+/* ---- win32_access.c ---- */
+
+LRESULT bn_access_object(HWND window, WPARAM w, LPARAM l);
+void bn_access_set(BnView *v, BnAccess a);
+void bn_access_changed(void); /* something may read differently now */
+void bn_access_tell(void);    /* tells whoever listens what does */
+void bn_access_focus(void); /* the keys go elsewhere */
+void bn_access_gone(BnView *v);
+void bn_access_stop(void);
+
+#endif

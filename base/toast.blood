@@ -1,0 +1,360 @@
+// Ported from nsh crates/nsh-base/src/toast/root.rs and examples/gallery/toast.tsx (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Toasts: short messages over the page that go away by themselves.
+///
+/// The app keeps a `Toasts` in its state and tells it what to show, wherever something happens:
+/// `s.toasts.show(title: "Saved", kind: .Success)`. One `toaster` at the end of `draw` shows them.
+namespace base
+
+/// What the app wants shown. The toaster does the rest: it counts the time and takes away what the
+/// user dismissed, so an app need not follow what became of a toast.
+pub struct Toasts {
+    /// How many orders there were. The last ones are in `orders`.
+    priv given: u64 = 0
+    priv orders: Vec<Order> = []
+    priv shown: u64 = 0
+    priv tasks: Vec<ToastTask> = []
+}
+
+priv struct Order { id: str, what: ToastOrder }
+
+priv enum ToastOrder {
+    Show(surfaces.ToastContent)
+    Update(surfaces.ToastContent)
+    Progress(f64)
+    Settle(surfaces.ToastContent)
+    Dismiss
+    DismissAll
+}
+
+/// What a task that still runs shows once it is over.
+priv struct ToastTask { id: str, success: surfaces.ToastContent, error: surfaces.ToastContent }
+
+/// The toaster carries orders out as soon as the app has given them. These many are kept, for a
+/// window that is not drawn yet.
+priv const ORDERS: u64 = 64
+
+/// No toasts yet.
+pub fn toasts() -> Toasts { Toasts {} }
+
+priv fn give(mut t: Toasts, id: str, move what: ToastOrder) {
+    t.given += 1
+    if t.orders.len() == ORDERS { let _ = t.orders.try_remove(0) }
+    t.orders.push(Order { id: id.clone(), what: move what })
+}
+
+/// Shows a toast and answers its id, for what may happen to it later.
+pub fn Toasts.show(mut t: Toasts, move content: surfaces.ToastContent) -> str {
+    t.shown += 1
+    let id = "toast-${t.shown}"
+    give(mut t, id, .Show(move content))
+    id
+}
+
+/// Shows a toast under an id of the app's, in place of the one that has it: for what should not pile
+/// up, such as "Copied".
+pub fn Toasts.show_as(mut t: Toasts, id: str, move content: surfaces.ToastContent) {
+    t.tasks.retain { task => task.id != id }
+    give(mut t, id, .Show(move content))
+}
+
+/// Changes what a toast shows, without saying it again. A `duration` starts its time over.
+pub fn Toasts.update(mut t: Toasts, id: str, move content: surfaces.ToastContent) { give(mut t, id, .Update(move content)) }
+
+/// Moves the bar of a toast: 0 to 1.
+pub fn Toasts.set_progress(mut t: Toasts, id: str, progress: f64) { give(mut t, id, .Progress(progress)) }
+
+/// Shows a toast for work that begins now. It stays until `settle` says how the work went.
+pub fn Toasts.start(mut t: Toasts, move content: surfaces.TaskContent) -> str {
+    let surfaces.TaskContent { loading, success, error } = move content
+    if loading.kind.is_none() { loading.kind = .Some(.Loading) }
+    if success.kind.is_none() { success.kind = .Some(.Success) }
+    if error.kind.is_none() { error.kind = .Some(.Error) }
+    if loading.duration.is_none() { loading.duration = .Some(std.f64.INFINITY) }
+    let id = t.show(move loading)
+    t.tasks.push(ToastTask { id: id.clone(), success: move success, error: move error })
+    id
+}
+
+/// The work is over: its toast shows the result and stays the usual time. One that was dismissed
+/// meanwhile comes back with it. Answers whether there is such work.
+pub fn Toasts.settle(mut t: Toasts, id: str, succeeded: bool) -> bool {
+    for i in 0..t.tasks.len() {
+        if t.tasks[i].id == id && t.tasks.try_remove(i) is .Some(task) {
+            let ToastTask { success, error, .. } = move task
+            give(mut t, id, .Settle(if succeeded { success } else { error }))
+            return true
+        }
+    }
+    false
+}
+
+/// `settle` with a result that was not known when the work began.
+pub fn Toasts.settle_with(mut t: Toasts, id: str, move result: surfaces.ToastContent) {
+    t.tasks.retain { task => task.id != id }
+    give(mut t, id, .Settle(move result))
+}
+
+pub fn Toasts.dismiss(mut t: Toasts, id: str) { give(mut t, id, .Dismiss) }
+pub fn Toasts.dismiss_all(mut t: Toasts) { give(mut t, "", .DismissAll) }
+
+pub struct ToasterOptions {
+    /// Where they are. Without one: the lower right corner, and across the bottom on touch screens.
+    pub position: Option<surfaces.Anchor> = .None
+    /// They can be pulled off towards the edge they are at.
+    pub swipe: bool = true
+    /// How many show at once. Older ones wait behind them, and their time runs on.
+    pub limit: u64 = 3
+    /// How long one stays that does not say so itself, in milliseconds. The time stands still while
+    /// the pointer or the keyboard is on them and while the window is not in front.
+    pub duration: f64 = 5000.0
+    /// Escape dismisses the newest one.
+    pub on_escape: bool = true
+    /// They have a cross.
+    pub cross: bool = true
+    pub width: f64 = 356.0
+    /// The space between them and the window's edges.
+    pub margin: layout.Size = layout.Size { w: 16.0, h: 16.0 }
+    /// The look of one toast.
+    pub style: style.Style = style.Style {}
+}
+
+/// What became of a toast.
+@derive(Eq, Show) pub struct ToastClosed {
+    pub id: str
+    /// The id of its button, when that closed it.
+    pub action: Option<str> = .None
+}
+
+/// Shows the toasts of `list` over the page. Declare one at the end of `draw`, at all times, as it
+/// remembers what it has shown. `send` gets every toast that is gone, which matters for those with a
+/// button: `if e.action == .Some("undo") { … }`.
+pub fn toaster<Msg>(mut v: native.View<Msg>, key: str, list: Toasts, move o: ToasterOptions = ToasterOptions {}, send: (ToastClosed) -> Msg) {
+    let env = v.env()
+    let now = env.now
+    let room = surfaces.Room {
+        window: layout.Size { w: env.width, h: env.height }, safe_top: env.insets.top, safe_bottom: env.insets.bottom,
+        safe_left: env.insets.left, safe_right: env.insets.right, keyboard: env.insets.keyboard, reduce_motion: env.reduced_motion,
+    }
+    // What is remembered outlives the toasts.
+    let id = v.open(key, style.new().absolute().top(0.0).left(0.0).size(0.0, 0.0))
+    let m = match v.model(id) {
+        .Some(.Toasts(m)) => {
+            m.toaster.set_options(toaster_model(o, env), now)
+            move m
+        }
+        _ => kept.ToastsKept { toaster: surfaces.toaster(toaster_model(o, env), room), grip: kept.grip() }
+    }
+    m.toaster.resize(room)
+    m.toaster.set_active(env.active, now)
+    carry_out(mut m, list, now)
+
+    let stack = v.id_of("stack")
+    toast_attention(mut v, mut m, stack, now)
+    let unseen = false
+    for t in m.toaster.shown() {
+        match v.bounds_of(native.child_id(stack, t, 0)) {
+            .Some(b) => m.toaster.measured(t, layout.Size { w: b.w, h: b.h }, now)
+            .None => unseen = true
+        }
+    }
+    let moves = m.toaster.frame(now)
+    if moves || unseen { v.animate() }
+    if m.toaster.deadline() is .Some(at) { v.wake(at) }
+    if !m.toaster.is_empty() { toast_stack(mut v, mut m, o, now) }
+    // Escape that nothing else wanted.
+    if v.key_at(native.ROOT) is .Some(k) && k.key == "Escape" && m.toaster.escape(now) { v.stop() }
+    for e in m.toaster.take_events() {
+        if e is .Closed { id: gone, action } { v.send(send(ToastClosed { id: gone.clone(), action: action.clone() })) }
+    }
+    v.keep(id, .Model(.Toasts(move m)))
+    v.close()
+}
+
+/// Lets no time run out while the pointer is on the toasts, or the focus after Tab. When a toast goes
+/// that has the focus, that returns to where it was.
+priv fn toast_attention<Msg>(mut v: native.View<Msg>, mut m: kept.ToastsKept, stack: u64, now: f64) {
+    let focused = v.mem.focused() ?? 0
+    let inside = false
+    for id in m.toaster.shown() {
+        let card = native.child_id(native.child_id(stack, id, 0), "card", 0)
+        let there = focused == native.child_id(card, "action", 0) || focused == native.child_id(card, "close", 0)
+        if there && m.toaster.place(id) is .Some(at) && at.status != .Ending { inside = true }
+    }
+    if inside {
+        m.focus = focused
+    } else if focused != 0 && focused == m.focus {
+        v.ask(if m.before == 0 { native.Command.Blur } else { native.Command.Focus(m.before) })
+    } else if focused != 0 {
+        m.before = focused
+        m.focus = 0
+    }
+    m.toaster.hover(v.mem.state(stack).hovered || inside && v.mem.state(focused).focus_visible, now)
+}
+
+priv fn toaster_model(o: ToasterOptions, env: native.Env) -> surfaces.ToasterOptions {
+    let at = o.position ?? (if env.touch { surfaces.Anchor.BottomCenter } else { surfaces.Anchor.BottomRight })
+    let toward = match at {
+        .TopRight | .BottomRight | .RightCenter => surfaces.Toward.Right
+        .TopLeft | .BottomLeft | .LeftCenter => surfaces.Toward.Left
+        .TopCenter => surfaces.Toward.Up
+        .BottomCenter => surfaces.Toward.Down
+    }
+    surfaces.ToasterOptions {
+        anchor: at, toward: if o.swipe { .Some(toward) } else { .None }, limit: o.limit, duration: o.duration, close_on_escape: o.on_escape,
+        width: o.width, margin: o.margin, motion: if env.reduced_motion { surfaces.ToastMotion { duration: 0.0, exit: 0.0 } } else { surfaces.ToastMotion {} },
+    }
+}
+
+/// Does what the app ordered since the last time.
+priv fn carry_out(mut m: kept.ToastsKept, list: Toasts, now: f64) {
+    // The app started over with a new list.
+    if list.given < m.done { m.done = 0 }
+    let first = list.given - list.orders.len()
+    for i in 0..list.orders.len() {
+        if first + i < m.done { continue }
+        let id = list.orders[i].id
+        match list.orders[i].what {
+            .Show(c) => m.toaster.show_as(id, c.clone(), now)
+            .Update(c) => { let _ = m.toaster.update(id, c.clone(), now) }
+            .Progress(x) => { let _ = m.toaster.set_progress(id, x) }
+            .Settle(c) => m.toaster.settle_with(id, c.clone(), now)
+            .Dismiss => { let _ = m.toaster.dismiss(id, now) }
+            .DismissAll => m.toaster.dismiss_all(now)
+        }
+    }
+    m.done = list.given
+}
+
+priv fn toast_stack<Msg>(mut v: native.View<Msg>, mut m: kept.ToastsKept, o: ToasterOptions, now: f64) {
+    let low = toaster_model(o, v.env()).anchor.is_bottom()
+    let area = m.toaster.area()
+    let at = native.Anchor { at_point: true, point: layout.Point { x: area.x, y: area.y }, margin: 0.0 }
+    // The pointer is heard here, as the toasts move under it.
+    let wants = native.PASSIVE | native.WANTS_HOVER | native.WANTS_POINTER
+    let stack = v.open_overlay("stack", at, style.new().size(area.w, area.h), wants, native.Access { role: .Group, label: "Notifications" })
+    let from = v.bounds_of(stack) ?? area
+    match v.take(stack) {
+        .Some(.Pointer(p)) => toast_drag(mut m, p, layout.Point { x: from.x + p.at.x, y: from.y + p.at.y }, v.env().touch, now)
+        _ => ()
+    }
+    for id in m.toaster.shown() {
+        let .Some(place) = m.toaster.place(id) else { continue }
+        let .Some(content) = m.toaster.content(id) else { continue }
+        let seen = v.bounds_of(native.child_id(stack, id, 0)).is_some()
+        let going = place.status == .Ending
+        let stay = Stay { away: (going || !seen) && !v.env().reduced_motion, leaving: going }
+        let outer = style.new().absolute().left(place.rect.x - area.x).top(place.rect.y - area.y).w(place.rect.w).opacity(place.opacity)
+        outer.look.transform = style.Transform { scale_x: place.scale }
+        outer.look.inert = going || !place.shows
+        let access = native.Access { role: if content.urgent { .Alert } else { .Status }, label: content.spoken(), hidden: going || !place.shows }
+        let _ = v.open(id, move outer, 0, move access)
+        match toast_card(mut v, content, stay, o.cross, low, o.style) {
+            .Some(.Action) => { let _ = m.toaster.press_action(id, now) }
+            .Some(.Cross) => { let _ = m.toaster.dismiss(id, now) }
+            .None => ()
+        }
+        v.close()
+    }
+    v.close_overlay()
+}
+
+/// The pointer on the toasts, at `at` in the window.
+priv fn toast_drag(mut m: kept.ToastsKept, p: native.Pointer, at: layout.Point, touch: bool, now: f64) {
+    match p.phase {
+        .Down => if p.button == 0 {
+            // The newest lies on top.
+            let on = ""
+            let ids = m.toaster.shown()
+            for id in ids {
+                if m.toaster.place(id) is .Some(t) && t.shows && t.status != .Ending && at.x >= t.rect.x && at.x < t.rect.x + t.rect.w && at.y >= t.rect.y && at.y < t.rect.y + t.rect.h {
+                    on = id.clone()
+                }
+            }
+            if on.is_empty() { return }
+            m.grip.down(on, at, now)
+            m.toaster.press(on, at, touch, now)
+        }
+        .Move => {
+            let on = m.grip.on.clone()
+            let _ = m.grip.move_to(at, now)
+            let _ = m.toaster.drag(on, at)
+        }
+        .Up => {
+            let on = m.grip.on.clone()
+            let _ = m.toaster.release(on, m.grip.up(now) ?? layout.Point {}, now)
+        }
+        .Cancel => {
+            m.toaster.cancel(m.grip.on, now)
+            m.grip = kept.grip()
+        }
+        .Hover => ()
+    }
+}
+
+@derive(Copy) priv enum ToastPress { Action, Cross }
+
+/// Draws a toast. Answers which of its buttons was pressed.
+priv fn toast_card<Msg>(mut v: native.View<Msg>, t: surfaces.ToastContent, at: Stay, cross: bool, low: bool, own: style.Style) -> Option<ToastPress> {
+    let env = v.env()
+    let c = v.colors()
+    let pressed: Option<ToastPress> = .None
+    let card = panel(c).rounded(if env.touch { 16.0 } else { c.radius }).row().items(.Center).gap(12.0).pad_x(16.0).pad_y(14.0).font_size(14.0).with(own.clone())
+    let look = moving(at, move card, 200.0, 200.0)
+    if at.away {
+        look.look.opacity = 0.0
+        // It comes from the edge, and fades where it is.
+        look.look.transform = if at.leaving { style.Transform { scale_x: 0.95, scale_y: 0.95 } } else { style.Transform { y: if low { 16.0 } else { -16.0 } } }
+    }
+    let _ = v.open("card", move look)
+    if t.kind is .Some(kind) { toast_sign(mut v, kind) }
+    let says = style.new().grow(1.0).shrink(1.0).gap(4.0)
+    says.box.basis = .Px(0.0)
+    let _ = v.open("says", move says)
+    if !t.title.is_empty() { v.text("title", t.title, style.new().weight(500)) }
+    if t.description is .Some(text) { v.text("text", text, style.new().font_size(13.0).color(c.muted_foreground)) }
+    if t.progress is .Some(x) { surface_bar(mut v, "progress", x, t.title) }
+    v.close()
+    if t.action is .Some(action) {
+        let over = v.state("action")
+        let press = v.open_press("action", button_look(.Outline, .Small, false, over, true, env, c), label: action.label.clone())
+        if press { pressed = .Some(.Action) }
+        v.text("text", action.label, style.new().truncate())
+        v.close()
+    }
+    if cross {
+        let over = v.state("close")
+        // For a finger it is larger than it looks, without making the toast higher.
+        let size: f64 = if env.touch { 44.0 } else { 20.0 }
+        let past: f64 = if env.touch { -12.0 } else { 0.0 }
+        let place = style.new().size(size, size).margin(past).center().shrink(0.0).rounded(small_radius(c)).opacity(if over.hovered { 1.0 } else { 0.6 })
+        if v.open_press("close", ring(move place, over, c), label: (t.close_label ?? "Close").clone()) { pressed = .Some(.Cross) }
+        icon(mut v, "x", icons.X, size: 14.0)
+        v.close()
+    }
+    v.close()
+    pressed
+}
+
+priv fn toast_sign<Msg>(mut v: native.View<Msg>, kind: surfaces.ToastKind) {
+    let c = v.colors()
+    match kind {
+        .Loading => v.spinner("kind", style.new().size(16.0, 16.0).shrink(0.0))
+        .Success => icon(mut v, "kind", icons.CIRCLE_CHECK)
+        .Error => icon(mut v, "kind", icons.CIRCLE_X, color: c.destructive)
+        .Warning => icon(mut v, "kind", icons.TRIANGLE_ALERT)
+        .Info => icon(mut v, "kind", icons.INFO)
+    }
+}
+
+/// A thin bar for work that knows how far it is, 0 to 1.
+priv fn surface_bar<Msg>(mut v: native.View<Msg>, key: str, x: f64, label: str) {
+    let c = v.colors()
+    let part = std.f64.min(std.f64.max(x, 0.0), 1.0)
+    let access = native.Access { role: .Progress, label: label.clone(), value: "${(part * 100.0).round().to_i64()}%" }
+    let _ = v.open(key, style.new().h(4.0).rounded(2.0).bg(c.secondary).clip(), 0, move access)
+    let bar = style.new().h(4.0).rounded(2.0).bg(c.primary)
+    if !v.env().reduced_motion { bar = (move bar).transition(style.Transition { ms: 300.0, props: style.TRANSITION_FRAME }) }
+    bar.box.width = .Percent(part)
+    let _ = v.add("bar", .View, move bar)
+    v.close()
+}

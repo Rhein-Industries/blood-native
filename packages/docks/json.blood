@@ -1,0 +1,150 @@
+// Ported from nsh crates/nsh-base/src/dock/value.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// An area as JSON, in the form of nsh's `DockAreaLayout`, to store and to write by hand:
+///
+/// ```json
+/// {
+///   "center": {"type": "split", "axis": "horizontal", "sizes": [null, 240], "children": [
+///     {"type": "tabs", "panels": ["editor", "preview"], "activeIndex": 1},
+///     {"type": "tabs", "panels": ["outline"]}
+///   ]},
+///   "left": {"layout": {"type": "tabs", "panels": ["files"]}, "size": 240, "open": true}
+/// }
+/// ```
+///
+/// `axis` is `"horizontal"` or `"vertical"`, a size of `null` shares the rest, and nodes may have an
+/// `id`. Panels are stored by key. What is zoomed is not stored.
+namespace docks
+
+/// How many splits may be in each other.
+priv const MAX_DEPTH: u64 = 32
+
+/// Why a text is not an area, and where: `center: children[1]: type`.
+@derive(Eq, Show) pub struct BadArea { pub at: str = "", pub why: str }
+
+pub fn BadArea.message(b: BadArea) -> str { if b.at == "" { b.why.clone() } else { "${b.at}: ${b.why}" } }
+
+pub fn Area.to_json(a: Area) -> str {
+    let o = std.json.object()
+    o.push("center", node_json(a.center))
+    for d in a.docks {
+        let dock = std.json.object()
+        dock.push("layout", node_json(d.root))
+        dock.push("size", std.json.Value.from_f64(d.size))
+        dock.push("open", .Bool { value: d.open })
+        dock.push("collapsible", .Bool { value: d.collapsible })
+        o.push(side_name(d.side), dock.finish())
+    }
+    o.finish().encode()
+}
+
+priv fn side_name(s: panes.Side) -> str { match s { .Left => "left", .Right => "right", .Bottom => "bottom" } }
+
+priv fn list(move xs: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for x in move xs { items.push(move x) }
+    .List { items }
+}
+
+priv fn node_json(n: Node) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", .Str { value: if n.is_split() { "split" } else { "tabs" } })
+    o.push("id", std.json.Value.from_u64(n.id))
+    if !n.is_split() {
+        let panels: Vec<std.json.Value> = [.Str { value: p.clone() } for p in n.panels]
+        o.push("panels", list(move panels))
+        o.push("activeIndex", std.json.Value.from_u64(n.active))
+        return o.finish()
+    }
+    o.push("axis", .Str { value: if n.shape == .Row { "horizontal" } else { "vertical" } })
+    let children: Vec<std.json.Value> = [node_json(c) for c in n.children]
+    o.push("children", list(move children))
+    let sizes: Vec<std.json.Value> = []
+    for c in n.children { sizes.push(if c.size is .Some(x) { std.json.Value.from_f64(x) } else { .Null }) }
+    o.push("sizes", list(move sizes))
+    o.finish()
+}
+
+/// The area that `text` tells of, put in order as `Area.new` does. Keys it does not know are skipped.
+pub fn Area.from_json(text: str) -> Area fails { BadArea } {
+    let v = std.json.Value.parse(text) catch { e => fail BadArea { why: e.format_in(text) } }
+    let center = read_node(member(v, "", "center")?, "center", 0)?
+    let a = Area { center: move center }
+    for side in [panes.Side.Left, .Right, .Bottom] {
+        let name = side_name(side)
+        let .Some(d) = optional(v, name) else { continue }
+        let dock = Dock { side, root: read_node(member(d, name, "layout")?, "${name}: layout", 0)? }
+        if optional(d, "size") is .Some(x) { dock.size = number(x, "${name}: size")? }
+        if optional(d, "open") is .Some(x) { dock.open = flag(x, "${name}: open")? }
+        if optional(d, "collapsible") is .Some(x) { dock.collapsible = flag(x, "${name}: collapsible")? }
+        a.docks.push(move dock)
+    }
+    settle(mut a)
+    move a
+}
+
+/// The member `key`, unless it is missing or `null`.
+priv fn optional(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    if v.get_view(key) is .Some(x) && !x.is_null() { return .Some(x) }
+    .None
+}
+
+priv fn member(v: std.json.Value, at: str, key: str) -> view std.json.Value from { v } fails { BadArea } {
+    if optional(v, key) is .Some(x) { return x }
+    fail BadArea { at: at.clone(), why: "`${key}` is missing" }
+}
+
+priv fn wrong(at: str, want: str, v: std.json.Value) -> BadArea { BadArea { at: at.clone(), why: "expected ${want}, got ${v.encode()}" } }
+
+priv fn number(v: std.json.Value, at: str) -> f64 fails { BadArea } {
+    if v.as_f64() is .Some(x) { return x }
+    fail wrong(at, "a number", v)
+}
+
+priv fn whole(v: std.json.Value, at: str) -> u64 fails { BadArea } {
+    if v.as_u64() is .Some(x) { return x }
+    fail wrong(at, "a whole number", v)
+}
+
+priv fn flag(v: std.json.Value, at: str) -> bool fails { BadArea } {
+    if v.as_bool() is .Some(x) { return x }
+    fail wrong(at, "true or false", v)
+}
+
+priv fn word(v: std.json.Value, at: str) -> str fails { BadArea } {
+    if v.as_str() is .Some(x) { return x }
+    fail wrong(at, "a string", v)
+}
+
+priv fn read_node(v: std.json.Value, at: str, depth: u64) -> Node fails { BadArea } {
+    if depth > MAX_DEPTH { fail BadArea { at: at.clone(), why: "nested deeper than ${MAX_DEPTH}" } }
+    if !v.is_object() { fail wrong(at, "an object", v) }
+    let n = Node {}
+    if optional(v, "id") is .Some(x) { n.id = whole(x, "${at}: id")? }
+    let kind = word(member(v, at, "type")?, "${at}: type")?
+    if kind == "tabs" {
+        let panels = member(v, at, "panels")?
+        if !panels.is_array() { fail wrong("${at}: panels", "a list", panels) }
+        for i in 0..panels.len() {
+            if panels.at_view(i) is .Some(p) { n.panels.push(word(p, "${at}: panels[${i}]")?) }
+        }
+        if optional(v, "activeIndex") is .Some(x) { n.active = whole(x, "${at}: activeIndex")? }
+        return n
+    }
+    if kind != "split" { fail BadArea { at: "${at}: type", why: "expected \"split\" or \"tabs\", got \"${kind}\"" } }
+    let axis = word(member(v, at, "axis")?, "${at}: axis")?
+    if axis != "horizontal" && axis != "vertical" {
+        fail BadArea { at: "${at}: axis", why: "expected \"horizontal\" or \"vertical\", got \"${axis}\"" }
+    }
+    n.shape = if axis == "horizontal" { .Row } else { .Column }
+    let children = member(v, at, "children")?
+    if !children.is_array() { fail wrong("${at}: children", "a list", children) }
+    for i in 0..children.len() {
+        if children.at_view(i) is .Some(c) { n.children.push(read_node(c, "${at}: children[${i}]", depth + 1)?) }
+    }
+    let .Some(sizes) = optional(v, "sizes") else { return n }
+    if !sizes.is_array() { fail wrong("${at}: sizes", "a list", sizes) }
+    for i in 0..std.num.min(sizes.len(), n.children.len()) {
+        if sizes.at_view(i) is .Some(x) && !x.is_null() { n.children[i].size = .Some(number(x, "${at}: sizes[${i}]")?) }
+    }
+    move n
+}

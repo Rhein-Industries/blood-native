@@ -1,0 +1,229 @@
+// Ported from nsh crates/nsh-package/src/trust.rs, keys.rs and lib.rs
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+// Two levels of keys, for apps that outlive one signing key. A root key stays offline and its public
+// key is in the app. It certifies release keys, each for some apps and some time, so release keys can
+// change without a new app. A root also signs lists of what must not be installed any more, and the
+// app's TrustStore remembers the newest build it took, so that an old release with a hole can't be
+// served again. nsh signs whole packages this way. Here a small file next to the archive, a Seal,
+// says which archive it is about by its hash.
+
+priv const CERTIFICATE_CONTEXT: str = "nsh-certificate-v1"
+priv const REVOCATIONS_CONTEXT: str = "nsh-revocations-v1"
+priv const RELEASE_CONTEXT: str = "updater-release-v1"
+
+/// Why something isn't trusted.
+@derive(Eq)
+pub enum TrustError {
+    /// Malformed data.
+    Format { why: str }
+    /// Signed by a key that no trusted root vouches for.
+    UntrustedKey { id: str }
+    BadSignature
+    /// The release key's certificate isn't for this key, app or time.
+    Certificate { why: str }
+    /// A good seal, but of something else.
+    Mismatch { why: str }
+    /// The release key or the release was revoked.
+    Revoked { what: str }
+    /// Older than a build already accepted for the app.
+    Rollback { app: str, build: u64, accepted: u64 }
+    /// A revocation list that isn't newer than the one there is.
+    StaleRevocations { got: u64, have: u64 }
+    /// The store's own file can't be read, trusted or written.
+    State { why: str }
+}
+
+impl std.Show for TrustError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Format { why } => s.push("not readable: $why"),
+            .UntrustedKey { id } => s.push("signed by key $id, which is not trusted"),
+            .BadSignature => s.push("the signature does not match"),
+            .Certificate { why } => s.push("the release key's certificate does not cover this: $why"),
+            .Mismatch { why } => s.push("the seal is for something else: $why"),
+            .Revoked { what } => s.push("revoked: $what"),
+            .Rollback { app, build, accepted } => s.push("build $build of $app is older than build $accepted, which was accepted before"),
+            .StaleRevocations { got, have } => s.push("revocation list $got is not newer than list $have"),
+            .State { why } => s.push("trust state: $why"),
+        }
+    }
+}
+
+/// JSON with its signature. The body is kept as the exact bytes that were signed, so checking never
+/// depends on writing the JSON again.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields: true)
+priv struct Signed {
+    /// Base64.
+    body: str
+    /// The id of the key that signed it.
+    signer: str
+    /// Base64.
+    signature: str
+}
+
+priv fn sign_body(key: SecretKey, context: str, json: str) -> Signed {
+    Signed { body: std.enc.base64_str(json, .Standard), signer: key.public().id(), signature: sign_in(key, context, json) }
+}
+
+/// The body, unchecked.
+priv fn body_of(signed: Signed) -> Vec<u8> fails { TrustError } {
+    std.enc.base64_decode_vec(signed.body, .Standard) catch { std.Malformed {} => fail TrustError.Format { why: "the signed body is not base64" } }
+}
+
+/// The body, if one of `keys` signed it in `context`.
+priv fn open_body(signed: Signed, context: str, keys: Vec<PublicKey>) -> Vec<u8> fails { TrustError } {
+    let .Some(i) = keys.find_index({ key => key.id() == signed.signer }) else { fail TrustError.UntrustedKey { id: signed.signer.clone() } }
+    let body = body_of(signed)?
+    if !verify_in(keys[i], context, body, signed.signature) { fail TrustError.BadSignature }
+    body
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct CertificateBody {
+    format: u32
+    /// The release key.
+    key: str
+    not_before: u64
+    not_after: u64
+    apps: Vec<str>
+}
+
+/// What a root says about a release key. Every [[Seal]] carries one.
+@derive(std.Json, Eq)
+@std.Json(transparent)
+pub struct Certificate { priv signed: Signed }
+
+/// Certifies `release` for `apps`, for what is signed from `not_before` to `not_after`, in Unix
+/// seconds. An entry of `apps` is an id, `com.example.*` for all ids under it, or `*`.
+pub fn certify(root: SecretKey, release: PublicKey, apps: Vec<str>, not_before: u64, not_after: u64) -> Certificate {
+    let body = CertificateBody { format: 1, key: release.to_base64(), not_before, not_after, apps: apps.clone() }
+    Certificate { signed: sign_body(root, CERTIFICATE_CONTEXT, std.json.encode(body)) }
+}
+
+/// The certificate as a JSON file.
+pub fn Certificate.to_json(c: Certificate) -> str { std.json.encode_pretty(c) }
+
+/// Reads what [[Certificate.to_json]] wrote. It isn't checked yet.
+pub fn Certificate.from_json(json: str) -> Certificate fails { TrustError } {
+    std.json.decode<Certificate>(json) catch { bad => fail TrustError.Format { why: "certificate: ${bad.format()}" } }
+}
+
+priv fn read_certificate(json: [u8]) -> CertificateBody fails { TrustError } {
+    let body = std.json.decode_bytes<CertificateBody>(json) catch { bad => fail TrustError.Format { why: "certificate: ${bad.format()}" } }
+    if body.format != 1 { fail TrustError.Format { why: "certificate format ${body.format}" } }
+    body
+}
+
+/// Fails unless the certificate lets its key sign for `app` at `signed_at`.
+priv fn check_covers(c: CertificateBody, app: str, signed_at: u64) fails { TrustError } {
+    if !c.apps.any({ pattern => app_matches(pattern, app) }) {
+        fail TrustError.Certificate { why: "it is not for ${std.text.fmt_quoted(app)}, only for ${std.text.join(c.apps, ", ")}" }
+    }
+    if signed_at < c.not_before || signed_at > c.not_after {
+        fail TrustError.Certificate { why: "signed at $signed_at, outside ${c.not_before} to ${c.not_after}" }
+    }
+}
+
+/// `*` for any id, `prefix.*` for ids under `prefix.`, or the id.
+priv fn app_matches(pattern: str, id: str) -> bool {
+    if pattern == "*" { return true }
+    if !pattern.ends_with(".*") { return pattern == id }
+    let prefix = pattern[..pattern.len() - 1].clone()
+    id.len() > prefix.len() && id.starts_with(prefix)
+}
+
+/// One release of an app.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Release {
+    /// The app's id.
+    pub app: str
+    pub version: str
+    /// Goes up with every release. It, not the version, says which one is older.
+    pub build: u64
+    /// The archive's SHA-256 in hex.
+    pub sha256: str
+    /// Unix seconds.
+    pub signed_at: u64
+}
+
+/// A release signed by a certified key: a small file to publish next to the archive.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields: true)
+pub struct Seal {
+    priv certificate: Certificate
+    priv release: Signed
+}
+
+/// Signs `release` with the release key `key`. It fails for what every app would refuse: a
+/// certificate of another key, for other apps or another time, or a bad hash.
+pub fn seal(key: SecretKey, certificate: Certificate, release: Release) -> Seal fails { TrustError } {
+    let claimed = read_certificate(body_of(certificate.signed)?)?
+    if claimed.key != key.public().to_base64() { fail TrustError.Certificate { why: "it is for another key" } }
+    check_covers(claimed, release.app, release.signed_at)?
+    check_release(release)?
+    Seal { certificate: certificate.clone(), release: sign_body(key, RELEASE_CONTEXT, std.json.encode(release)) }
+}
+
+priv fn check_release(release: Release) fails { TrustError } {
+    if release.app == "" { fail TrustError.Format { why: "the release has no app id" } }
+    if !is_hash(release.sha256) { fail TrustError.Format { why: "${std.text.fmt_quoted(release.sha256)} is not a SHA-256" } }
+}
+
+pub fn Seal.to_json(s: Seal) -> str { std.json.encode_pretty(s) }
+
+/// Reads what [[Seal.to_json]] wrote. It isn't checked yet: [[TrustStore.verify]] does that.
+pub fn Seal.from_json(json: str) -> Seal fails { TrustError } {
+    std.json.decode<Seal>(json) catch { bad => fail TrustError.Format { why: "seal: ${bad.format()}" } }
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct RevocationsBody {
+    format: u32
+    sequence: u64
+    issued_at: u64
+    /// Ids of release keys.
+    keys: Vec<str>
+    /// SHA-256s of archives, lower-case hex.
+    packages: Vec<str>
+}
+
+/// What must not be installed any more, signed by a root.
+@derive(std.Json, Eq)
+@std.Json(transparent)
+pub struct Revocations { priv signed: Signed }
+
+/// Revokes release `keys` by their [[PublicKey.id]] and archives by their SHA-256. A list replaces
+/// the one before, so it repeats what that revoked, and its `sequence` must be higher. `issued_at`
+/// is in Unix seconds.
+pub fn revoke(root: SecretKey, sequence: u64, issued_at: u64, keys: Vec<str>, archives: Vec<str>) -> Revocations {
+    let packages: Vec<str> = []
+    for hash in archives { packages.push(std.text.ascii_lower_str(hash).clone()) }
+    let body = RevocationsBody { format: 1, sequence, issued_at, keys: keys.clone(), packages }
+    Revocations { signed: sign_body(root, REVOCATIONS_CONTEXT, std.json.encode(body)) }
+}
+
+pub fn Revocations.to_json(r: Revocations) -> str { std.json.encode_pretty(r) }
+
+/// Reads what [[Revocations.to_json]] wrote. It isn't checked yet.
+pub fn Revocations.from_json(json: str) -> Revocations fails { TrustError } {
+    std.json.decode<Revocations>(json) catch { bad => fail TrustError.Format { why: "revocation list: ${bad.format()}" } }
+}
+
+/// The list's sequence number, keys and archives, to make the next one from. The signature isn't
+/// checked.
+pub fn Revocations.contents(r: Revocations) -> (u64, Vec<str>, Vec<str>) fails { TrustError } {
+    let body = read_revocations(body_of(r.signed)?)?
+    (body.sequence, body.keys.clone(), body.packages.clone())
+}
+
+priv fn read_revocations(json: [u8]) -> RevocationsBody fails { TrustError } {
+    let body = std.json.decode_bytes<RevocationsBody>(json) catch { bad => fail TrustError.Format { why: "revocation list: ${bad.format()}" } }
+    if body.format != 1 { fail TrustError.Format { why: "revocation list format ${body.format}" } }
+    body
+}

@@ -1,0 +1,256 @@
+// Ported from nsh crates/nsh-core/src/open_url.rs and crates/nsh-base/src/link_hint.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Where a link goes, as the hint shown while the pointer rests on it says it: enough to check a
+/// link before following it. The text of a link can claim anything; its host cannot be hidden here.
+namespace markup
+
+/// The characters a hint fits a link's path, query and fragment in, after its host.
+pub const HINT_CHARS: u64 = 64
+
+/// The widest a hint's title grows before it is cut, in points: about a line of [[HINT_CHARS]].
+pub const HINT_TITLE_WIDTH: f64 = 480.0
+
+/// The gap in points between a link's own box and the hint below it.
+pub const HINT_GAP: f64 = 4.0
+
+/// The gap in points between the pointer and the hint below it, clear of the pointer's arrow: for a
+/// link in a text, which has no box of its own.
+pub const HINT_POINTER_GAP: f64 = 20.0
+
+/// The fewest characters of a path a hint shows, however long its host is.
+priv const HINT_REST: u64 = 12
+
+/// The most characters of a `user:password@` a hint shows, so that a long one that looks like a
+/// host cannot push the real host out of sight.
+priv const HINT_USERINFO: u64 = 16
+
+/// What the hint of a link shows: the link's own title, and where it goes on one line that reads
+/// left to right in every language.
+@derive(Eq, Show)
+pub struct LinkHint {
+    /// The title the document gives the link.
+    pub title: Option<str>
+    /// Scheme, host and port (`https://example.com:8443`): never cut, wrapped or shrunk.
+    pub head: str
+    /// Path, query and fragment. Its middle is already cut to an ellipsis; when even that is too
+    /// wide, cut it in its middle again.
+    pub rest: str
+}
+
+/// The hint of a link to `url` titled `title`. `None` when there is nothing to show.
+pub fn link_hint(url: str, title: Option<str>) -> Option<LinkHint> {
+    let shown: Option<str> = match title {
+        .Some(text) => if is_blank_text(text) { .None } else { .Some(text.clone()) }
+        .None => .None
+    }
+    match link_destination(url, HINT_CHARS) {
+        .Some((head, rest)) => .Some(LinkHint { title: move shown, head, rest })
+        .None => if shown is .None { .None } else { .Some(LinkHint { title: move shown, head: "", rest: "" }) }
+    }
+}
+
+/// Where `url` goes as two parts of one line: the head, which is never cut, and the rest, whose
+/// middle is cut when both together pass `max_chars` characters. The rest keeps at least 12
+/// characters, so a long host makes the line longer than `max_chars`. `None` for an empty `url`.
+///
+/// An absolute URL shows as it is parsed, so that what it hides shows: the ASCII form of an
+/// international host, the host after a `user@`, percent escapes in place of characters that turn
+/// text around. Its head is the scheme, the host and the port (`mailto:` when there is no host).
+/// Any other `url` (`docs/intro`, `#anchor`) shows as written, with an empty head, but the path of
+/// one that names a file is decoded before it is cut, so that the file's name stays readable.
+pub fn link_destination(url: str, max_chars: u64) -> Option<(str, str)> {
+    let link = trim_text(url)
+    if link.is_empty() { return .None }
+    let (head, rest) = destination_parts(link)
+    let head_chars = head.char_count()
+    let room: u64 = if max_chars > head_chars { max_chars - head_chars } else { 0 }
+    let shown = cut_middle(rest, room)
+    .Some((head, shown))
+}
+
+/// The head and the rest of `url`, before any cut.
+priv fn destination_parts(url: str) -> (str, str) {
+    if url.starts_with("//") {
+        // The rules a page's own `https:` reads the host by, with no scheme to show.
+        let parsed = std.url.parse("https:$url") ?? return ("", shown_text(url, .Ascii))
+        if parsed.host.is_empty() { return ("", shown_text(url, .Ascii)) }
+        let (head, rest) = parsed_parts(parsed, "https:".len())
+        // Parsing drops a written `:443`, but the page may read the link with `http:`.
+        if parsed.port is .None && writes_port(url) { head.push(":443") }
+        return (head, rest)
+    }
+    let parsed = std.url.parse(url) ?? {
+        // A path of the app names a file, too.
+        return ("", if has_scheme(url) { shown_text(url, .Ascii) } else { file_text(url) })
+    }
+    let (head, rest) = parsed_parts(parsed, 0)
+    // `C:/docs` parses as a scheme of one letter.
+    if parsed.scheme == "file" || parsed.scheme.len() == 1 { return (head, file_text(rest)) }
+    (head, rest)
+}
+
+/// The head and the rest of a parsed URL without its first `skip` bytes.
+priv fn parsed_parts(url: std.url.Url, skip: u64) -> (str, str) {
+    let text = url.href()
+    let after_scheme = std.num.min<u64>(url.scheme.len() + 1, text.len())
+    if url.host.is_empty() {
+        let end = std.num.max<u64>(after_scheme, skip)
+        return (cut(text, skip, end), cut(text, end, text.len()))
+    }
+    let user = after_scheme + 2
+    let host = if url.userinfo.is_empty() { user } else { user + url.userinfo.len() + 1 }
+    let end = host + url.host.len()
+    if url.port is .Some(port) { end += 1 + "$port".len() }
+    let head: str = cut(text, skip, user)
+    if url.userinfo.char_count() > HINT_USERINFO {
+        head.push(url.userinfo[0..char_offset(url.userinfo, HINT_USERINFO - 1)])
+        head.push("\u{2026}@")
+    } else {
+        head.push(text[user..host])
+    }
+    head.push(text[host..end])
+    (move head, cut(text, end, text.len()))
+}
+
+/// The hint of a file's path: its percent escapes decoded, what that reveals of hidden characters
+/// escaped again, a query or a fragment after it as written.
+priv fn file_text(url: str) -> str {
+    let end = std.num.min<u64>(find_byte(url, 0, '?'), find_byte(url, 0, '#'))
+    let path: str = cut(url, 0, end)
+    let shown = shown_text(decoded_path(path) ?? path, .File)
+    shown.push(shown_text(url[end..url.len()], .Written))
+    move shown
+}
+
+/// `path` with its percent escapes decoded, but for those of `/`, `\`, `?`, `#` and `:`, which stay
+/// written so that the path keeps its parts. `None` when a `%` begins no escape, or the decoded
+/// bytes are not UTF-8.
+priv fn decoded_path(path: str) -> Option<str> {
+    let bytes: Vec<u8> = []
+    let at: u64 = 0
+    while at < path.len() {
+        if path.byte(at) != '%' {
+            bytes.push(path.byte(at))
+            at += 1
+            continue
+        }
+        if at + 2 >= path.len() { return .None }
+        let high = hex_digit(path.byte(at + 1)) ?? return .None
+        let low = hex_digit(path.byte(at + 2)) ?? return .None
+        let b = high * 16 + low
+        if b == '/' || b == '\\' || b == '?' || b == '#' || b == ':' {
+            for i in at..at + 3 { bytes.push(path.byte(i)) }
+        } else {
+            bytes.push(b)
+        }
+        at += 3
+    }
+    .Some(std.bytes.to_str(bytes) ?? return .None)
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if is_ascii_digit(b) { return .Some(b - '0') }
+    let lower = b | 0x20
+    if lower >= 'a' && lower <= 'f' { .Some(lower - 'a' + 10) } else { .None }
+}
+
+/// Whether the host of the scheme-relative `url` is followed by a port, read as a browser reads it:
+/// tabs and line breaks ignored, any `/` or `\` skipped before it, the host after the last `@`.
+priv fn writes_port(url: str) -> bool {
+    let link: str = ""
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '\\' {
+            if !link.is_empty() { break }
+        } else if b == '?' || b == '#' {
+            break
+        } else if b < 0x80 && b != '\t' && b != '\n' && b != '\r' {
+            link.push_byte(b)
+        } else if b >= 0x80 {
+            // Only what is ASCII matters here.
+            link.push("x")
+        }
+    }
+    let at: u64 = 0
+    for i in 0..link.len() { if link.byte(i) == '@' { at = i + 1 } }
+    if byte_is(link, at, '[') { at = std.num.min<u64>(find_byte(link, at, ']') + 1, link.len()) }
+    let colon = find_byte(link, at, ':')
+    for i in colon..link.len() { if is_ascii_digit(link.byte(i)) { return true } }
+    false
+}
+
+/// Whether `url` starts with a scheme, as an absolute URL does.
+priv fn has_scheme(url: str) -> bool {
+    let end = find_byte(url, 0, ':')
+    if end == 0 || end == url.len() || !is_ascii_letter(url.byte(0)) { return false }
+    for i in 1..end {
+        let b = url.byte(i)
+        if !(is_ascii_letter(b) || is_ascii_digit(b) || b == '+' || b == '-' || b == '.') { return false }
+    }
+    true
+}
+
+/// How a hint shows a text's characters.
+@derive(Copy, Eq)
+priv enum HintText {
+    /// A decoded file path: a space is one.
+    File
+    /// As written, but for what hides or turns text.
+    Written
+    /// As `Written`, and everything that is not ASCII escaped, too.
+    Ascii
+}
+
+/// `text` with what a hint must not show as it is (controls, white space, marks that turn text
+/// around or have no width) as the percent escapes of its UTF-8.
+priv fn shown_text(text: str, how: HintText) -> str {
+    let out = std.text.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        let end = at + char_len(c)
+        let hidden = c < 0x20 || (c >= 0x7f && c < 0xa0) || (is_space(c) && !(how == .File && c == 0x20)) || hides_text(c) || (how == .Ascii && c >= 0x80)
+        if hidden {
+            for i in at..end {
+                out.push("%")
+                std.text.push_hex_u64_upper(mut out, text.byte(i).to_u64(), 2)
+            }
+        } else {
+            out.push(text[at..end])
+        }
+        at = end
+    }
+    move out
+}
+
+/// Marks that show nothing, or change the direction of the text after them.
+priv fn hides_text(c: u32) -> bool {
+    match c {
+        0x61c | 0x115f | 0x1160 | 0x180e | 0x3164 | 0xfeff | 0xffa0 => true
+        _ => (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || (c >= 0xfe00 && c <= 0xfe0f)
+    }
+}
+
+/// `rest` in at most `room` characters, but at least [[HINT_REST]] and an ellipsis: its middle cut,
+/// its start and its end kept.
+priv fn cut_middle(rest: str, room: u64) -> str {
+    let chars = rest.char_count()
+    if chars <= room { return owned(rest) }
+    let keep = std.num.max<u64>(if room > 0 { room - 1 } else { 0 }, HINT_REST)
+    if keep >= chars { return owned(rest) }
+    let back = keep / 2
+    let out: str = cut(rest, 0, char_offset(rest, keep - back))
+    out.push("\u{2026}")
+    out.push(rest[char_offset(rest, chars - back)..rest.len()])
+    move out
+}
+
+/// Where the character number `n` of `s` starts, its end when it has no more.
+fn char_offset(s: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..n {
+        if at >= s.len() { break }
+        at += char_len(std.text.scalar_at(s, at))
+    }
+    at
+}

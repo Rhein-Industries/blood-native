@@ -1,0 +1,232 @@
+// Ported from nsh crates/nsh-core/src/core/drag.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// One drag, from the press on something to where it is let go. There is one at a time in a window.
+namespace dnd
+
+/// How far a pointer moves on something before it drags it.
+pub const SLOP: f64 = 4.0
+/// How long a finger rests on something before it can drag it, in milliseconds. One that moves sooner
+/// scrolls.
+pub const LONG_PRESS: f64 = 500.0
+/// How often a drag held near an edge scrolls, in milliseconds.
+pub const TICK: f64 = 16.0
+/// How long the preview glides to its place once it is let go.
+pub const LANDING: f64 = 200.0
+
+/// What is dragged: the kind of thing it is, which targets choose by, and which one of them. Both are
+/// the app's. They stay inside the app, so keep `value` short: an id.
+@derive(Eq) pub struct Item {
+    pub kind: str
+    pub value: str
+    /// What it is called, for screen readers.
+    pub label: str = ""
+}
+
+@derive(Copy, Eq, Show) pub enum Stage {
+    /// Nothing is dragged.
+    Idle
+    /// Pressed. It may become a drag or stay a press.
+    Held
+    Moving
+    /// Let go. The preview glides to where the thing belongs now.
+    Landing
+}
+
+/// What a move of the pointer led to.
+@derive(Copy, Eq, Show) pub enum Step { None, Started, Moved, GivenUp }
+
+/// A node that things can be dropped on.
+@derive(Eq) pub struct Target {
+    pub id: u64
+    /// Whether it would take what is dragged now.
+    pub takes: bool = true
+    /// What it is called, for screen readers.
+    pub label: str = ""
+    /// It wants to hear of every move over it.
+    pub follows: bool = false
+    /// Set if it puts things in an order.
+    pub lane: Option<Lane> = .None
+}
+
+/// How a list puts things in order, for the keys that move something in it.
+@derive(Copy, Eq) pub struct Lane {
+    /// The places for the thing: one more than the list has others.
+    pub slots: u64
+    pub axis: Axis = .Vertical
+    /// The first place is on the right.
+    pub mirrored: bool = false
+    /// How many stand side by side in a grid.
+    pub columns: u64 = 1
+}
+
+/// The way the items of a list follow each other.
+@derive(Copy, Eq, Show) pub enum Axis { Vertical, Horizontal, Grid }
+
+/// A place in a list, counted without the thing that is dragged.
+@derive(Copy, Eq) pub struct Place { pub list: u64, pub slot: u64 }
+
+pub struct Drag {
+    pub item: Item
+    /// The node that is dragged, and the one the pointer went down on: itself or its handle.
+    pub source: u64
+    pub handle: u64
+    pub stage: Stage
+    /// Moved with keys: there is no pointer to follow.
+    pub by_keys: bool = false
+    /// In the window.
+    pub pointer: layout.Point
+    /// Where in the node it was taken, and how large that is.
+    pub grip: layout.Point
+    pub size: layout.Size
+    /// The node that takes the thing if it is let go now, `0` for none.
+    pub over: u64 = 0
+    /// The place in the list it is over. A pointer finds it anew with each move, keys go on from it.
+    pub place: Option<Place> = .None
+    pub targets: Vec<Target> = []
+    /// The nodes under the pointer, innermost first, and those that were there at the start: the node
+    /// and what it is in.
+    pub path: Vec<u64> = []
+    pub from: Vec<u64> = []
+    /// When this stage began.
+    pub since: f64
+    /// The target that already heard that the thing came over it.
+    pub entered: u64 = 0
+    /// Let go where something took it.
+    pub dropped: bool = false
+    /// Of an item of a list: that list, its index there, and where it stood in it.
+    pub list: u64 = 0
+    pub index: u64 = 0
+    pub home: layout.Rect = layout.Rect {}
+    /// Where what follows the pointer was drawn last.
+    pub shown: layout.Point = layout.Point {}
+    priv pressed: layout.Point
+    priv finger: bool = false
+    priv next: f64 = 0.0
+}
+
+/// No drag.
+pub fn Drag.idle() -> Drag {
+    Drag { item: Item { kind: "", value: "" }, source: 0, handle: 0, stage: .Idle, pointer: NOWHERE, pressed: NOWHERE, grip: NOWHERE, size: layout.Size {}, since: 0.0 }
+}
+priv const NOWHERE: layout.Point = layout.Point {}
+
+/// The pointer went down at `at` of the window on a node that stands at `bounds`.
+pub fn Drag.press(move item: Item, source: u64, handle: u64, at: layout.Point, bounds: layout.Rect, now: f64, finger: bool = false) -> Drag {
+    Drag {
+        item: move item, source, handle, stage: .Held, pointer: at, pressed: at, since: now, finger,
+        grip: layout.Point { x: at.x - bounds.x, y: at.y - bounds.y }, size: layout.Size { w: bounds.w, h: bounds.h },
+    }
+}
+
+/// Something was picked up with a key.
+pub fn Drag.lift(move item: Item, source: u64, bounds: layout.Rect, now: f64) -> Drag {
+    let middle = layout.Point { x: bounds.x + bounds.w / 2.0, y: bounds.y + bounds.h / 2.0 }
+    let d = Drag.press(move item, source, source, middle, bounds, now)
+    d.stage = .Moving
+    d.by_keys = true
+    d
+}
+
+/// When a finger has rested long enough on something to drag it. A mouse does not have to.
+pub fn Drag.ready_at(d: Drag) -> f64 { if d.finger { d.since + LONG_PRESS } else { d.since } }
+
+pub fn Drag.move_to(mut d: Drag, at: layout.Point, now: f64) -> Step {
+    if d.by_keys || (d.stage != .Held && d.stage != .Moving) { return .None }
+    let was = d.pointer
+    d.pointer = at
+    if d.stage == .Moving { return if was == at { .None } else { .Moved } }
+    let (x, y) = (at.x - d.pressed.x, at.y - d.pressed.y)
+    if x * x + y * y < SLOP * SLOP { return .None }
+    if now < d.ready_at() { return .GivenUp }
+    d.stage = .Moving
+    d.since = now
+    .Started
+}
+
+/// Where the upper left corner of what follows the pointer belongs.
+pub fn Drag.corner(d: Drag) -> layout.Point { layout.Point { x: d.pointer.x - d.grip.x, y: d.pointer.y - d.grip.y } }
+
+/// The middle of what follows the pointer.
+pub fn Drag.middle(d: Drag) -> layout.Point {
+    let at = d.corner()
+    layout.Point { x: at.x + d.size.w / 2.0, y: at.y + d.size.h / 2.0 }
+}
+
+/// A target says what it takes and how. Returns whether that is news.
+pub fn Drag.hear(mut d: Drag, move t: Target) -> bool {
+    for i in 0..d.targets.len() {
+        if d.targets[i].id != t.id { continue }
+        if d.targets[i] == t { return false }
+        d.targets[i] = move t
+        return true
+    }
+    d.targets.push(move t)
+    true
+}
+
+pub fn Drag.target(d: Drag, id: u64) -> Option<Target> {
+    for t in d.targets { if t.id == id { return .Some(t.clone()) } }
+    .None
+}
+
+/// The innermost node under the pointer that takes the thing, or `0`.
+pub fn Drag.taker(d: Drag) -> u64 {
+    for id in d.path { for t in d.targets { if t.id == id && t.takes { return id } } }
+    0
+}
+
+/// The innermost target under the pointer if it turns the thing down and nothing around it takes it,
+/// or `0`. What the thing comes from is not meant.
+pub fn Drag.refuser(d: Drag) -> u64 {
+    if d.by_keys || d.stage != .Moving || d.taker() != 0 { return 0 }
+    for id in d.path { for t in d.targets { if t.id == id { return if d.from.contains(id) { 0 } else { id } } } }
+    0
+}
+
+/// Let go: the preview glides on for a moment. `dropped` says whether something took the thing.
+pub fn Drag.land(mut d: Drag, dropped: bool, now: f64) {
+    d.stage = .Landing
+    d.dropped = dropped
+    d.since = now
+}
+
+/// Leaves out the glide, for who asked for less motion: the preview is gone with the next picture.
+pub fn Drag.skip_landing(mut d: Drag) { d.since += 1.0 - LANDING }
+
+/// Whether nothing of it is left to show.
+pub fn Drag.has_landed(d: Drag, now: f64) -> bool { d.stage == .Landing && now >= d.since + LANDING }
+
+/// Whether a drag held near an edge may scroll again. Says so once for each `TICK`.
+pub fn Drag.may_scroll(mut d: Drag, now: f64) -> bool {
+    if now < d.next { return false }
+    d.next = now + TICK
+    true
+}
+
+/// A node that scrolls, as `scroll_step` needs it. Points are in the window.
+@derive(Copy) pub struct Scroller {
+    pub bounds: layout.Rect
+    pub offset: layout.Point
+    /// The size of all it holds.
+    pub extent: layout.Size
+}
+
+/// How far inside the edges a drag starts to scroll, so that it works in a full screen, too.
+priv const INNER: f64 = 16.0
+
+pub fn contains(r: layout.Rect, at: layout.Point) -> bool { at.x >= r.x && at.y >= r.y && at.x < r.x + r.w && at.y < r.y + r.h }
+
+/// Where a node scrolls to for a drag held at `at`: toward the edge it is near, faster the nearer.
+/// `None` away from the edges, and when there is nothing left that way.
+pub fn scroll_step(s: Scroller, at: layout.Point) -> Option<layout.Point> {
+    let b = s.bounds
+    if at.x < b.x || at.x > b.x + b.w || at.y < b.y || at.y > b.y + b.h { return .None }
+    let y = stepped(at.y - b.y, b.h, s.offset.y, s.extent.h)
+    let x = stepped(at.x - b.x, b.w, s.offset.x, s.extent.w)
+    if x == s.offset.x && y == s.offset.y { return .None }
+    .Some(layout.Point { x, y })
+}
+
+priv fn stepped(at: f64, room: f64, offset: f64, extent: f64) -> f64 {
+    let to = (offset + lists.edge_speed(at, room, INNER)).min(extent - room).max(0.0)
+    if extent <= room || (to - offset).abs() < 0.5 { offset } else { to }
+}

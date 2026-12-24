@@ -1,0 +1,212 @@
+// Ported from nsh crates/nsh-base/src/text_view/markdown/latex.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// TeX's own delimiters, `\(..\)` in text and `\[..\]` for display. Markdown reads `\(` as an
+/// escaped parenthesis, so before parsing they are rewritten in the source as dollars: `$$..$$` in
+/// text (which the prose check of single dollars leaves alone) and a `$$` fence for a display
+/// formula on lines of its own. Code is left as written, and so are escaped brackets that are no
+/// formula: reference numbers (`\[1\]\[3\]`) and CJK words (`\[注\]`).
+namespace markup
+
+/// Where a line after a blank line starts, in the source and in the rewritten text.
+@derive(Copy, Eq, Show)
+struct BlankLine { source: u64, written: u64 }
+
+/// `source` with its TeX delimiters rewritten as dollars.
+fn rewrite_tex(source: str) -> str {
+    let blanks: Vec<BlankLine> = []
+    rewrite_tex_lines(source, mut blanks)
+}
+
+/// [[rewrite_tex]], which also tells where the lines after a blank line outside fenced code start.
+/// The scan is there in the state it starts in, so what follows such a line is rewritten the same
+/// with or without the text before it.
+fn rewrite_tex_lines(source: str, mut blanks: Vec<BlankLine>) -> str {
+    let lines = split_lines(source)
+    let out = std.text.with_capacity(source.len() + 16)
+    // The start of the lines of text (not code, not blank) not written out yet: a formula in text
+    // may run over lines of a paragraph.
+    let text: Option<u64> = .None
+    let fence: Option<Fence> = .None
+    let no_display_before: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        let content = strip_containers(source[line.start..line.end])
+        if fence is .Some(open) {
+            out.push(source[line.start..line.next])
+            if fence_closes(content, open) { fence = .None }
+            i += 1
+            continue
+        }
+        let opened = fence_opens(content)
+        let blank = is_blank_line(content)
+        let display = content.starts_with(r"\[")
+        if opened is .Some(_) || blank || display {
+            if text is .Some(from) { rewrite_tex_text(source[from..line.start], mut out) }
+            text = .None
+        }
+        if opened is .Some(_) {
+            fence = opened
+        } else if display && display_end(source, lines, i, mut no_display_before) is .Some(last) {
+            push_display_formula(source, lines, i, last, mut out)
+            i = last + 1
+            continue
+        } else if !blank {
+            if text is .None { text = .Some(line.start) }
+            i += 1
+            continue
+        }
+        out.push(source[line.start..line.next])
+        // A blank line that ended: no fence is open and no text waits to be written.
+        if blank && line.end < source.len() { blanks.push(BlankLine { source: line.next, written: out.len() }) }
+        i += 1
+    }
+    if text is .Some(from) { rewrite_tex_text(source[from..source.len()], mut out) }
+    move out
+}
+
+/// A line of a text: its start, its end without the line break, the start of the next one.
+@derive(Copy)
+struct Line { start: u64, end: u64, next: u64 }
+
+/// The lines of `source`.
+fn split_lines(source: str) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    let start: u64 = 0
+    while start < source.len() {
+        let end = find_byte(source, start, '\n')
+        let next = std.num.min<u64>(end + 1, source.len())
+        lines.push(Line { start, end, next })
+        start = end + 1
+    }
+    move lines
+}
+
+/// The line that ends the display formula the line `first` opens: the first that ends with `\]`,
+/// before a blank line. `no_end` is the line before which no display formula ends.
+priv fn display_end(source: str, lines: Vec<Line>, first: u64, mut no_end: u64) -> Option<u64> {
+    if first < no_end { return .None }
+    for i in first..lines.len() {
+        let line = source[lines[i].start..lines[i].end]
+        let content = strip_containers(line)
+        let from: u64 = if i == first { 2 } else { 0 }
+        let to = std.num.max<u64>(text_end(content, content.len()), from)
+        let body = content[from..to]
+        let closed = body.ends_with(r"\]")
+        if i == first {
+            // `\[x\] and more`: a formula in text.
+            if body.contains(r"\]") && !closed { return .None }
+            // `\[1\]\[3\]`, `\[2\]`: text, read as such with the text.
+            if closed {
+                let inside = body[0..body.len() - 2]
+                if inside.contains(r"\]") || !is_formula(inside) { return .None }
+            }
+        } else if body.is_empty() {
+            no_end = i
+            return .None
+        }
+        if closed && !body.ends_with(r"\\]") { return .Some(i) }
+    }
+    no_end = lines.len()
+    .None
+}
+
+/// Adds the display formula of the lines `first` to `last` as a `$$` fence. The fences go where
+/// the formula's lines are: in the quote or list item it is in, whose marker becomes spaces (it
+/// would start another item).
+priv fn push_display_formula(source: str, lines: Vec<Line>, first: u64, last: u64, mut out: str) {
+    let line = source[lines[first].start..lines[first].end]
+    let opener = line.find(r"\[") ?? 0
+    let prefix = ""
+    let at: u64 = 0
+    while at < opener {
+        let c = std.text.scalar_at(line, at)
+        if c == '>' || is_space(c) { prefix.push_scalar(c) } else { prefix.push(" ") }
+        at += char_len(c)
+    }
+    out.push(line[0..opener])
+    out.push("$$$$\n")
+    for i in first..last + 1 {
+        let from = if i == first { lines[i].start + opener + 2 } else { lines[i].start }
+        let to = lines[i].end
+        if i == last { to = std.num.max<u64>(text_end(source, to), from + 2) - 2 }
+        let body = source[from..to]
+        let empty = if i == first { is_blank_text(body) } else { is_blank_text(strip_containers(body)) }
+        if empty { continue }
+        if i == first {
+            out.push(prefix)
+            out.push(trim_text(body))
+        } else {
+            out.push(body[0..text_end(body, body.len())])
+        }
+        out.push("\n")
+    }
+    out.push(prefix)
+    out.push("$$$$")
+    if lines[last].end < source.len() { out.push("\n") }
+}
+
+/// Adds `text`, lines of a block, with its formulas `\(..\)` and `\[..\]` as `$$..$$`.
+fn rewrite_tex_text(text: str, mut out: str) {
+    let code = code_of(text, false)
+    let ends = TexEnd {}
+    let dollars = Search {}
+    let blanks = Search {}
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if code.span_at(i) is .Some(span) && span.start == i {
+            i = span.end
+            continue
+        }
+        if code.open is .Some(open) && i >= open.start { break }
+        if text.byte(i) != '\\' {
+            i += 1
+            continue
+        }
+        if ends.end(text, i) is .Some(end) {
+            let body = text[i + 2..end - 2]
+            // Brackets in a row (`\[1\]\[3\]`) or holding no formula are escaped brackets.
+            let brackets = text.byte(i + 1) == '[' && (std.text.matches_at(text, end, r"\[") || text[0..i].ends_with(r"\]") || !is_formula(body))
+            // Dollars inside would end the formula early; a blank line ends the paragraph.
+            if !brackets && !is_blank_text(body) && !comes_before(dollars.find(text, i + 2, "$$"), end - 2) && !comes_before(blanks.find(text, i + 2, "\n\n"), end - 2) {
+                out.push(text[copied..i])
+                out.push("$$$$")
+                out.push(body)
+                out.push("$$$$")
+                copied = end
+                i = end
+                continue
+            }
+        }
+        // An escape: the escaped character is no delimiter.
+        i += 2
+    }
+    out.push(text[copied..text.len()])
+}
+
+priv fn comes_before(at: Option<u64>, end: u64) -> bool { at is .Some(i) && i < end }
+
+/// Whether `inside`, between `\[` and `\]`, is a formula, not a reference number (`1`, `2, 5`,
+/// `3-4`, `^1`) or CJK words with nothing of TeX's (`注`, `来源`).
+priv fn is_formula(inside: str) -> bool {
+    let body = trim_text(inside)
+    let at: u64 = if body.starts_with("^") { 1 } else { 0 }
+    let number = true
+    let digits = false
+    let tex = at == 1
+    let cjk = false
+    while at < body.len() {
+        let c = std.text.scalar_at(body, at)
+        let digit = c >= 48 && c <= 57
+        if digit { digits = true }
+        // The commas and dashes of number lists: `,`, `-`, `~` and their full-width forms.
+        if !digit && !is_space(c) && c != 0x2c && c != 0xff0c && c != 0x3001 && c != 0x2d && c != 0x2013 && c != 0x7e { number = false }
+        // The backslash, `^`, `_`, `{`, `}` and `=`.
+        if c == 0x5c || c == 0x5e || c == 0x5f || c == 0x7b || c == 0x7d || c == 0x3d { tex = true }
+        if is_cjk(c) { cjk = true }
+        at += char_len(c)
+    }
+    if number && digits { return false }
+    tex || !cjk
+}

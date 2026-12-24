@@ -1,0 +1,300 @@
+// Ported from nsh crates/nsh-core/src/scroll.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Where a scroll view is and what it is doing. A view moves along its main axis; a zoomable one
+/// along both. Offsets count from the start of the content inset, and stay left to right in a
+/// mirrored view, whose content the caller places at the mirror image.
+///
+/// After layout call `resize`, pass input to the other functions of `State`, then ask `wake` when to
+/// call `frame` and `take_events` what the app should hear.
+namespace scrolling
+
+/// How close to its edge a mouse grabs the indicator, which is much thinner than a pointer is
+/// precise, and how far past its ends.
+priv const THUMB_GRAB: f64 = 12.0
+priv const THUMB_SLOP: f64 = 4.0
+/// Between the indicator and the edge it runs along.
+priv const THUMB_EDGE: f64 = 2.0
+
+/// What a scroll view is doing.
+@derive(Copy) priv enum Phase {
+    Idle
+    /// The content follows a finger that went `moved` since it was at `start`.
+    Drag { start: layout.Point, moved: layout.Point }
+    /// The mouse holds the indicator, grabbed this far along its travel. The place, not the offset:
+    /// content measured during the drag changes its length, and the thumb has to stay under the
+    /// pointer.
+    Thumb(f64)
+    /// A wheel or a touchpad, headed for `to`. `total` is how far it scrolled so far, and `gesture`
+    /// tells a touchpad, which says when it ends, from a mouse wheel.
+    Wheel { last: f64, total: f64, gesture: bool, to: layout.Point, glide: WheelGlide }
+    Glide { velocity: layout.Point, last: f64 }
+    /// An eased move. `momentum` when it ends a fling, `end` when arriving ends the scroll.
+    Animate { from: layout.Point, to: layout.Point, start: f64, duration: f64, momentum: bool, end: bool }
+    /// An eased zoom, with the content point shown at `at` going from `from_c` to `to_c`.
+    Zoom { from: f64, to: f64, from_c: layout.Point, to_c: layout.Point, at: layout.Point, start: f64 }
+}
+
+/// What the app should hear, each with the offset reported then.
+@derive(Copy) pub enum Event {
+    /// Comes before the offset it changed.
+    Zoomed(f64)
+    /// Moves between two events come as one.
+    Scrolled(layout.Point)
+    DragStart(layout.Point)
+    DragEnd(layout.Point)
+    MomentumStart(layout.Point)
+    MomentumEnd(layout.Point)
+    /// The view came to rest.
+    End(layout.Point)
+    /// Pulled far enough: refresh, and call `set_refreshing` with `false` when done.
+    Refresh
+}
+
+/// A scroll view. `x` and `y` are where it is: set them to start elsewhere than at the top, and move it
+/// with the functions below from then on. `resize` sets the sizes.
+pub struct State {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    /// Size of the view.
+    pub viewport: layout.Size = layout.Size {}
+    /// Size of the content, not zoomed.
+    pub content: layout.Size = layout.Size {}
+    pub zoom: f64 = 1.0
+    pub horizontal: bool = false
+    /// A horizontal view laid out right to left.
+    pub mirrored: bool = false
+    /// Shows the indicator. Turn it off where a bar of the app's takes its place.
+    pub indicator: bool = true
+    pub behavior: Behavior = Behavior {}
+    /// The indicator's opacity.
+    pub alpha: f64 = 0.0
+    priv phase: Phase = .Idle
+    priv shown: f64 = 0.0
+    priv refreshing: bool = false
+    /// The refresh ended while pulled out: the spinner turns until the content is back.
+    priv dismissing: bool = false
+    priv spin_start: Option<f64> = .None
+    priv spin: f64 = 0.0
+    priv pinch_from: f64 = 1.0
+    priv unreported: bool = false
+    priv reported_zoom: f64 = 1.0
+    priv pin: Option<Pin> = .None
+    /// Where the content ended at the last layout.
+    priv end: Option<f64> = .None
+    priv events: Vec<Event> = []
+}
+
+/// The indicator's place in the view, and how far it can travel.
+@derive(Copy) pub struct Thumb { pub rect: layout.Rect, pub travel: f64 }
+
+/// The refresh spinner: where its center is, how far it is pulled out (0 to 1), its angle in
+/// radians and its opacity. `spokes` draws it.
+@derive(Copy) pub struct Spinner { pub center: layout.Point, pub progress: f64, pub spin: f64, pub alpha: f64 }
+
+/// The corners of where offsets can rest.
+@derive(Copy) priv struct Rest { lo: layout.Point, hi: layout.Point }
+
+priv fn pos(s: State) -> layout.Point { layout.Point { x: s.x, y: s.y } }
+
+priv fn clamped(r: Rest, p: layout.Point) -> layout.Point {
+    layout.Point { x: held(p.x, r.lo.x, r.hi.x), y: held(p.y, r.lo.y, r.hi.y) }
+}
+
+/// Where the offsets can rest along both axes. The room for a refresh is above the content only.
+priv fn rest(s: State) -> Rest {
+    let min = s.limits().min
+    let hi = s.max()
+    if s.behavior.zooms() { Rest { lo: layout.Point { y: if s.horizontal { 0.0 } else { min } }, hi } }
+    else { Rest { lo: put(layout.Point {}, s.horizontal, min), hi } }
+}
+
+/// The start inset along the main axis.
+priv fn lead(s: State) -> f64 { if s.horizontal { s.behavior.content_inset.left } else { s.behavior.content_inset.top } }
+
+/// How far outside its limits the view is.
+priv fn outside(s: State) -> f64 { apart(pos(s), clamped(rest(s), pos(s))) }
+
+/// Whether the view has room along its axis. A hidden one has none.
+priv fn has_length(s: State) -> bool { length_of(s.viewport, s.horizontal) > 0.0 }
+
+/// Past an edge by more than rounding, or pulled past the top at all.
+priv fn overscrolled(s: State) -> bool { outside(s) > 0.5 || (s.limits().min == 0.0 && s.y < 0.0) }
+
+/// The largest offsets.
+pub fn State.max(s: State) -> layout.Point {
+    let i = s.behavior.content_inset
+    layout.Point {
+        x: (s.content.w * s.zoom + i.left + i.right - s.viewport.w).max(0.0)
+        y: (s.content.h * s.zoom + i.top + i.bottom - s.viewport.h).max(0.0)
+    }
+}
+
+/// Where the offset can rest along the main axis. The start is lower while a refresh shows.
+pub fn State.limits(s: State) -> Range {
+    let min = if !s.horizontal && s.refreshing { -s.behavior.refresh_room() } else { 0.0 }
+    Range { min, max: along(s.max(), s.horizontal) }
+}
+
+/// The offset along the main axis.
+pub fn State.offset(s: State) -> f64 { if s.horizontal { s.x } else { s.y } }
+
+/// Where the offset is headed along the main axis: the end of an eased scroll or a gliding notch,
+/// or else where it is.
+pub fn State.goal(s: State) -> f64 { along(headed(s), s.horizontal) }
+
+/// `State.goal` along both axes.
+priv fn headed(s: State) -> layout.Point {
+    match s.phase { .Animate { to, .. } => to, .Wheel { to, .. } => to, _ => pos(s) }
+}
+
+/// What to move the content by, up and left, when drawing it. Zoomed content is scaled first, then
+/// moved by this and by `centered`.
+pub fn State.origin(s: State) -> layout.Point {
+    layout.Point { x: s.x - s.behavior.content_inset.left, y: s.y - s.behavior.content_inset.top }
+}
+
+/// The room before zoomable content smaller than the viewport, when it is centered.
+pub fn State.centered(s: State) -> layout.Point {
+    if !s.behavior.zooms() || !s.behavior.center_content { return layout.Point {} }
+    let i = s.behavior.content_inset
+    layout.Point {
+        x: ((s.viewport.w - i.left - i.right - s.content.w * s.zoom) / 2.0).max(0.0)
+        y: ((s.viewport.h - i.top - i.bottom - s.content.h * s.zoom) / 2.0).max(0.0)
+    }
+}
+
+/// Where a point of the content, not zoomed, shows in the viewport.
+pub fn State.to_viewport(s: State, content: layout.Point) -> layout.Point {
+    let o = s.origin()
+    let room = s.centered()
+    layout.Point { x: content.x * s.zoom - o.x + room.x, y: content.y * s.zoom - o.y + room.y }
+}
+
+/// The point of the content, not zoomed, at a point of the viewport.
+pub fn State.to_content(s: State, at: layout.Point) -> layout.Point {
+    let o = s.origin()
+    let room = s.centered()
+    layout.Point { x: (at.x + o.x - room.x) / s.zoom, y: (at.y + o.y - room.y) / s.zoom }
+}
+
+/// The offset events carry: that of the content without its insets, never past its edges.
+pub fn State.reported(s: State) -> layout.Point {
+    let max = s.max()
+    let i = s.behavior.content_inset
+    layout.Point { x: held(s.x, 0.0, max.x) - i.left, y: held(s.y, 0.0, max.y) - i.top }
+}
+
+/// How far the content is pulled past its top.
+pub fn State.pulled(s: State) -> f64 { if s.horizontal { 0.0 } else { (-s.y).max(0.0) } }
+
+/// Whether a refresh runs, since a pull or `set_refreshing`.
+pub fn State.is_refreshing(s: State) -> bool { s.refreshing }
+
+/// Whether a finger or the mouse holds the content or the indicator.
+pub fn State.is_held(s: State) -> bool {
+    match s.phase { .Drag { .. } => true, .Thumb(_) => true, _ => false }
+}
+
+/// Whether anything moves the view by itself.
+pub fn State.is_moving(s: State) -> bool {
+    match s.phase {
+        .Glide { .. } => true
+        .Animate { .. } => true
+        .Zoom { .. } => true
+        .Wheel { to, .. } => !same(pos(s), to)
+        _ => false
+    }
+}
+
+/// Whether the view is headed somewhere it glides or eases to after a fling.
+priv fn has_momentum(s: State) -> bool {
+    match s.phase { .Glide { .. } => true, .Animate { momentum, .. } => momentum, _ => false }
+}
+
+priv fn can_step(d: f64, at: f64, min: f64, max: f64) -> bool {
+    max > min && ((d > 0.0 && at < max - 0.5) || (d < 0.0 && at > min + 0.5))
+}
+
+/// A wheel's `by` along the axes the view scrolls. A wheel that only turns up and down moves a
+/// horizontal view too.
+priv fn wheel_delta(s: State, by: layout.Point) -> layout.Point {
+    if s.behavior.zooms() { by }
+    else if !s.horizontal { layout.Point { y: by.y } }
+    else if by.x != 0.0 { layout.Point { x: if s.mirrored { -by.x } else { by.x } } }
+    else { layout.Point { x: by.y } }
+}
+
+/// Whether the user can scroll the view by `by`, positive toward the end: it is enabled, scrolls
+/// that way and is not at that edge yet. Decides which of nested views a wheel moves.
+pub fn State.can_scroll(s: State, by: layout.Point) -> bool {
+    if !s.behavior.enabled { return false }
+    let d = wheel_delta(s, by)
+    let r = rest(s)
+    can_step(d.x, s.x, r.lo.x, r.hi.x) || can_step(d.y, s.y, r.lo.y, r.hi.y)
+}
+
+/// The size of everything that scrolls, insets included.
+priv fn extent(s: State) -> layout.Size {
+    let i = s.behavior.content_inset
+    layout.Size { w: s.content.w * s.zoom + i.left + i.right, h: s.content.h * s.zoom + i.top + i.bottom }
+}
+
+/// The indicator, or `.None` when everything fits or the view zooms. Give the part of the view that
+/// is in sight when something around clips it: the indicator runs along the visible edge.
+pub fn State.thumb(s: State, visible: Option<layout.Rect> = .None) -> Option<Thumb> {
+    if s.behavior.zooms() { return .None }
+    let v = s.viewport
+    let seen = visible ?? layout.Rect { w: v.w, h: v.h }
+    let right = (seen.x + seen.w).min(v.w)
+    let bottom = (seen.y + seen.h).min(v.h)
+    if right <= seen.x.max(0.0) || bottom <= seen.y.max(0.0) { return .None }
+    let i = s.behavior.indicator_inset
+    // From the end the offset counts from, which is the right of a mirrored view.
+    let before = (if !s.horizontal { i.top } else if s.mirrored { i.right } else { i.left }).max(0.0)
+    let after = (if !s.horizontal { i.bottom } else if s.mirrored { i.left } else { i.right }).max(0.0)
+    let dim = length_of(v, s.horizontal)
+    let .Some(span) = scrolling.indicator_span(dim, length_of(extent(s), s.horizontal), s.offset(), before, after) else { return .None }
+    let travel = dim - before - after - 2.0 * INDICATOR_MARGIN - span.length
+    let rect = if s.horizontal {
+        layout.Rect {
+            x: if s.mirrored { v.w - span.start - span.length } else { span.start }
+            y: bottom - i.bottom.max(0.0) - INDICATOR_THICK - THUMB_EDGE
+            w: span.length, h: INDICATOR_THICK
+        }
+    } else {
+        layout.Rect { x: right - i.right.max(0.0) - INDICATOR_THICK - THUMB_EDGE, y: span.start, w: INDICATOR_THICK, h: span.length }
+    }
+    .Some(Thumb { rect, travel })
+}
+
+/// Whether a mouse press at a point of the view grabs the indicator, faded out or not.
+pub fn State.grabs_thumb(s: State, at: layout.Point, visible: Option<layout.Rect> = .None) -> bool {
+    if !s.indicator || !s.behavior.enabled { return false }
+    let .Some(t) = s.thumb(visible) else { return false }
+    let r = t.rect
+    let edge = THUMB_EDGE + INDICATOR_THICK
+    if s.horizontal {
+        at.y >= r.y + edge - THUMB_GRAB && at.y <= r.y + edge && at.x >= r.x - THUMB_SLOP && at.x <= r.x + r.w + THUMB_SLOP
+    } else {
+        at.x >= r.x + edge - THUMB_GRAB && at.x <= r.x + edge && at.y >= r.y - THUMB_SLOP && at.y <= r.y + r.h + THUMB_SLOP
+    }
+}
+
+/// The refresh spinner, unless the app draws an indicator of its own.
+pub fn State.spinner(s: State) -> Option<Spinner> {
+    let active = s.refreshing || s.dismissing
+    let b = s.behavior
+    if s.horizontal || s.y >= 0.0 || b.refresh_height.is_some() || !(active || b.refreshable) { return .None }
+    let room = b.refresh_room()
+    .Some(Spinner {
+        center: layout.Point { x: s.viewport.w / 2.0, y: b.content_inset.top - s.y - room / 2.0 }
+        progress: if active { 1.0 } else { (-s.y / b.refresh_threshold()).min(1.0) }
+        spin: s.spin
+        // It fades with the way back when a refresh ends.
+        alpha: if s.dismissing { held(-s.y / room, 0.0, 1.0) } else { 1.0 }
+    })
+}
+
+/// How the content fades at the ends of the main axis.
+pub fn State.fades(s: State) -> EdgeFades {
+    scrolling.edge_fades(s.behavior.fading, length_of(s.viewport, s.horizontal), length_of(extent(s), s.horizontal), s.offset())
+}

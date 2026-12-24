@@ -167,3 +167,12 @@ Still open there:
 - (editor) Apps with a table of shortcuts: a binding without a context does not take a key the editor uses; bind it for the context Editor
 - (editor) What a pattern binds (if x is .Some(w)) is a copy: changes to w are lost. Other components with a mutable model in an Option may have the same fault as the snippets had
 - (editor) The rig does not cut text off, so a label too narrow for its words passes there and shows only in a picture
+
+## From machine C: plot, diff, every style, rich text model (all in the trunk at db8732d)
+- (core: looks, texts, pictures, native elements; core: motion; then every host) These styles are only fields so far and are not in the bytes for the hosts, so nobody draws them: style.Effects, Letters (except select, hint and blur), cut, text_at, sticky and springs. In native, sticky boxes, Presses.Inside and .Itself, and clip shapes in hit testing are missing too.
+- (rich editor: commands, clipboard, suggestions) The visible editor in base does not use the new keyboard, pointer, clipboard and block-list functions of packages/richtext yet. Core and hosts need HTML on the clipboard for it. The model was tested as data only, never in a window.
+- (drawings; components: data and controls) Charts have no labels with a background, no app elements at data points, no easing or springs, and a screen reader cannot step through the rows.
+- (whoever works on the diff view) No selecting by finger; selection boxes in Arabic and Hebrew lines are in the wrong place.
+- (hosts other than GTK) In a field of several lines, Enter with Ctrl, Alt or Command goes to the app as a key. A Font operation of a canvas carries no color any more.
+- (macOS host) Check texts with center and end alignment while wrapping is off.
+- (review of components on other hosts) Charts, diff and the style samples were really run in a GTK window under Xvfb only; touch, screen readers and right-to-left were covered by the rig only. No second agent has reviewed the diff view.

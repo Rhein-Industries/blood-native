@@ -457,7 +457,9 @@ public final class AppView extends ViewGroup implements Screen {
     private void step(byte[] event) {
         handler.removeCallbacks(tick);
         running = true;
-        answered = false;
+        // What follows from a key, such as a new focus, does not change what was said of the key.
+        inKey = event.length > 0 && event[0] == Events.KEY;
+        if (inKey) answered = false;
         double wait;
         try {
             wait = program.step(this, event, now());
@@ -505,11 +507,11 @@ public final class AppView extends ViewGroup implements Screen {
     /** The app is brought back and starts with nothing shown: the views before go once it shows something. */
     private boolean recovering;
 
-    /** Whether the app did something with the last event. */
-    private boolean answered;
+    /** Whether the app did something with the last key, and whether it hears of one right now. */
+    private boolean answered, inKey;
 
     @Override public void used() {
-        answered = true;
+        if (inKey) answered = true;
     }
 
     @Override public void post(String of, byte[] bytes) {

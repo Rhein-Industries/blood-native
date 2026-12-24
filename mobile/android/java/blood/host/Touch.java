@@ -663,10 +663,11 @@ final class Touch {
         if (hit == null) return false;
         Gesture g = new Gesture(e, i, hit);
         if (g.button != 0 && g.widget == null && g.drag == null) {
-            if (g.button != 2 || g.context == null) return true;
-            float[] at = g.context.local(g.x, g.y);
-            g.context.send(Events.CONTEXT, at[0] / app.units.density, at[1] / app.units.density, 0, 0, 0, "");
-            return true;
+            if (g.button == 2 && g.context != null) {
+                float[] at = g.context.local(g.x, g.y);
+                g.context.send(Events.CONTEXT, at[0] / app.units.density, at[1] / app.units.density, 0, 0, 0, "");
+            }
+            if (g.hears == null) return true;
         }
         gestures.put(g.pointer, g);
         g.down(e, i);

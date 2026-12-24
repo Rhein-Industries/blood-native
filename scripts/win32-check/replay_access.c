@@ -163,6 +163,7 @@ static void note_states(IRawElementProviderFragment *f) {
     p = pattern(f, UIA_ScrollPatternId);
     if (p) { double at = -1, page = -1; ((IScrollProvider *)p)->lpVtbl->get_VerticalScrollPercent(p, &at); ((IScrollProvider *)p)->lpVtbl->get_VerticalViewSize(p, &page); note(" scrolled %.0f%%, shows %.0f%%", at, page); DROP(p); }
 }
+int lost_elements; /* those whose neighbors say otherwise than they do */
 static void ask_element(IRawElementProviderFragment *f, int deep) {
     VARIANT type = asked(f, UIA_ControlTypePropertyId), name = asked(f, UIA_NamePropertyId);
     if (deep) {
@@ -176,7 +177,7 @@ static void ask_element(IRawElementProviderFragment *f, int deep) {
     IRawElementProviderFragment *c = step_to(f, NavigateDirection_FirstChild), *last = NULL;
     while (c) {
         IRawElementProviderFragment *up = step_to(c, NavigateDirection_Parent), *next = step_to(c, NavigateDirection_NextSibling), *back = next ? step_to(next, NavigateDirection_PreviousSibling) : NULL;
-        if (up != f || (next && back != c)) note("this one is not where it says\n");
+        if (up != f || (next && back != c)) { note("this one is not where it says\n"); lost_elements++; }
         ask_element(c, deep + 1);
         if (up) DROP(up);
         if (back) DROP(back);
@@ -185,7 +186,7 @@ static void ask_element(IRawElementProviderFragment *f, int deep) {
         c = next;
     }
     IRawElementProviderFragment *end = step_to(f, NavigateDirection_LastChild);
-    if (end != last) note("the last one is not the last one\n");
+    if (end != last) { note("the last one is not the last one\n"); lost_elements++; }
     if (end) DROP(end);
     if (last) DROP(last);
 }
@@ -435,6 +436,82 @@ static BnAccess of(uint8_t role, const char *label) {
     a.label.p = label;
     a.label.len = (uint32_t)strlen(label);
     return a;
+}
+
+/* A text with some parts, of which every second one is a link to the address of the same number. */
+static void linked(uint64_t id, const char *const *parts) {
+    uint32_t n = 0;
+    while (parts[n]) n++;
+    op(BN_OP_CONTENT, id);
+    size_t at = open_part();
+    put8(0); put32(0); put8(0); put8(1); put32(n);
+    for (uint32_t i = 0; i < n; i++) {
+        char address[40];
+        snprintf(address, sizeof address, "https://example.org/%u", i);
+        puts_(parts[i]); puts_(i % 2 ? address : "");
+        put32(0); putf(16); put16(400); put8(0); putf(0); putf(0); put8(0); put8(0); put32(0); puts_("");
+    }
+    close_part(at);
+}
+
+static IRawElementProviderFragment *text_link(uint64_t id, int n) {
+    IRawElementProviderFragment *at = step_to(numbered(id), NavigateDirection_FirstChild);
+    while (at && --n > 0) at = step_to(at, NavigateDirection_NextSibling);
+    return at;
+}
+
+static BOOL has_name(IRawElementProviderFragment *f) {
+    VARIANT v = asked(f, UIA_NamePropertyId);
+    BOOL has = V_VT(&v) == VT_BSTR;
+    VariantClear(&v);
+    return has;
+}
+
+/* The links in a text, which the arrow keys of a screen reader go to and Enter presses. */
+void said_links(void) {
+    static const char *const two[] = {"See the ", "manual", " or ", "ask", " us.", NULL}, *const changed[] = {"See the ", "book", " or ", "ask", " us.", NULL}, *const one[] = {"See the ", "book", NULL};
+    begin();
+    create(31, 0, 0, BN_KIND_TEXT, 0); frame(31, 10, 10, 300, 24); linked(31, two);
+    create(32, 0, 31, BN_KIND_VIEW, 0); frame(32, 10, 40, 300, 24); wants(32, BN_WANTS_PRESS | BN_FOCUSABLE);
+    BnAccess a = of(BN_ROLE_BUTTON, ""); access_of(32, &a);
+    create(33, 32, 0, BN_KIND_TEXT, 0); frame(33, 0, 0, 300, 24); linked(33, two);
+    create(34, 0, 32, BN_KIND_VIEW, 0); frame(34, 10, 70, 300, 24);
+    a = of(BN_ROLE_CELL, ""); access_of(34, &a);
+    create(35, 34, 0, BN_KIND_TEXT, 0); frame(35, 0, 0, 300, 24); linked(35, one);
+    end();
+    said(0);
+    show_lines("the links in a text are elements in it, but not in a button", ask_window(),
+        " text See the manual or ask us.:\n"
+        "  link manual: can be pressed\n"
+        "  link ask: can be pressed\n"
+        " button See the manual or ask us.: can be pressed\n"
+        " data See the book: is a cell\n"
+        "  text See the book:\n"
+        "   link book: can be pressed\n");
+    IRawElementProviderFragment *ask = text_link(31, 2), *hit = NULL, *text = numbered(31);
+    IInvokeProvider *press = pattern(ask, UIA_InvokePatternId);
+    press->lpVtbl->Invoke(press);
+    same("pressing one", said(MAIN), "link #31=https://example.org/3");
+    struct UiaRect all, box;
+    text->lpVtbl->get_BoundingRectangle(text, &all);
+    ask->lpVtbl->get_BoundingRectangle(ask, &box);
+    check("it lies in its text", box.left > all.left + 60 && box.width > 10 && box.left + box.width < all.left + all.width && box.top >= all.top && box.height > 10 && box.height <= all.height, "%g and %g of %g and %g", box.left, box.width, all.left, all.width);
+    IRawElementProviderFragmentRoot *root = NULL;
+    IUnknown_QueryInterface((IUnknown *)window_element, &IID_IRawElementProviderFragmentRoot, (void **)&root);
+    root->lpVtbl->ElementProviderFromPoint(root, box.left + box.width / 2, box.top + box.height / 2, &hit);
+    check("and is what is found there", hit == ask, "it is not");
+    root->lpVtbl->ElementProviderFromPoint(root, all.left + 3, box.top + box.height / 2, &hit);
+    check("beside it the text is", hit == text, "it is not");
+    IRawElementProviderFragment *manual = text_link(31, 1);
+    was_told();
+    begin(); linked(31, changed); end();
+    same("one that is called something else says so", was_told(), "See the book or ask us. name=See the book or ask us.; book name=book");
+    begin(); linked(31, one); end();
+    check("one that is gone is no element", strstr(was_told(), "window structure") && press->lpVtbl->Invoke(press) == BN_E_NOT_AVAILABLE && has_name(manual), "%s", told);
+    begin(); op(BN_OP_REMOVE, 31); end();
+    said(0);
+    check("nor are those of a text that is gone", !has_name(manual) && step_to(manual, NavigateDirection_Parent) == NULL && !*said(MAIN), "%s", said_text);
+    remove_all();
 }
 
 /* A slider that draws itself, a combobox whose list is somewhere else, a button that stays down. */

@@ -70,7 +70,7 @@ typedef struct {
     const Part *part;
     WCHAR *name, *help, *value;
     double range;
-    int toggled, expanded, selected, enabled, valid, from, to;
+    int toggled, expanded, selected, enabled, valid, from, to, links;
 } Told;
 
 struct BnProvider {
@@ -79,6 +79,7 @@ struct BnProvider {
 #undef X
     LONG count;
     BnView *view; /* NULL for the window, and once the view has gone */
+    int link;     /* the number of a link in the text of `view`, or 0 for the view itself */
     BOOL window;
     Told told;
 };
@@ -99,6 +100,7 @@ static HRESULT query(BnProvider *p, REFIID id, void **out) {
     /* Only the window has the elements in it, and only the others have something to do. */
     if (*out == &p->root || *out == &p->over) { if (!p->window) *out = NULL; }
     else if (*out && p->window && *out != &p->simple && *out != &p->fragment) *out = NULL;
+    else if (*out && p->link && *out != &p->simple && *out != &p->fragment && *out != &p->invoke && *out != &p->reveal) *out = NULL;
     if (!*out) return E_NOINTERFACE;
     InterlockedIncrement(&p->count);
     return S_OK;
@@ -132,6 +134,26 @@ static BnProvider *provider_of(BnView *v) {
     if (!v) return window ? window : (window = make(NULL));
     if (!v->provider) v->provider = make(v);
     return v->provider;
+}
+
+/* The provider of a link in the text of a view, counted from 1. */
+static BnProvider *link_of(BnView *v, int n) {
+    if (n > v->n_links) {
+        v->links = realloc(v->links, (size_t)n * sizeof *v->links);
+        if (!v->links) abort();
+        while (v->n_links < n) {
+            BnProvider *p = v->links[v->n_links++] = make(v);
+            p->link = v->n_links;
+        }
+    }
+    return v->links[n - 1];
+}
+
+/* The element has gone, though somebody may still hold it. */
+static void retire(BnProvider *p) {
+    p->view = NULL;
+    if (p->count > 1 && bn_uia.disconnect) bn_uia.disconnect(&p->simple);
+    release(p);
 }
 
 BnView *bn_element_view(BnProvider *p) { return p->view; }
@@ -210,7 +232,22 @@ static const Part *part_of(const BnView *v) {
     return v->wants & BN_FOCUSABLE ? &parts[BN_ROLE_GROUP] : NULL;
 }
 
-static BOOL folds(const BnView *v) { const Part *p = v ? part_of(v) : NULL; return p && p->flags & FOLDS; }
+/* The links in a text are elements in it. */
+static int links_of(const BnView *v) {
+    const Part *p = v->para ? part_of(v) : NULL;
+    return p && p->type == TYPE_TEXT ? bn_para_links(v->para, -1, NULL, NULL) : 0;
+}
+
+/* Whether the name of an element is what is in it: 2 if it is one thing to press or to choose, 1 if
+ * texts with links in it are still elements of their own. */
+static int toggled(const BnView *v);
+static int selected(const BnView *v);
+static int folds(const BnView *v) {
+    const Part *p = v ? part_of(v) : NULL;
+    if (!p || !(p->flags & FOLDS)) return 0;
+    return v->control || can_press(v) || toggled(v) >= 0 || selected(v) >= 0 || p->type == TYPE_BUTTON || p->type == TYPE_LINK ? 2 : 1;
+}
+static BOOL folded(const BnView *v, const Part *p, int folding) { return p->flags & CONTENT && folding > (links_of(v) > 0); }
 
 /* The element a view belongs to: itself or the one it is folded into; NULL for the window. */
 static BnView *exposed(BnView *v, BOOL *hidden) {
@@ -218,7 +255,7 @@ static BnView *exposed(BnView *v, BOOL *hidden) {
     BnView *up = exposed(v->parent, hidden);
     const Part *p = part_of(v);
     if (*hidden || p == &hidden_part) { *hidden = TRUE; return NULL; }
-    return !p || (p->flags & CONTENT && folds(up)) ? up : v;
+    return !p || folded(v, p, folds(up)) ? up : v;
 }
 static BnView *element_of(BnView *v) {
     BOOL hidden = FALSE;
@@ -226,10 +263,10 @@ static BnView *element_of(BnView *v) {
 }
 
 /* The first element from `v` on among its siblings, or the last one going back. */
-static BnView *first_from(BnView *v, BOOL folding, BOOL back) {
+static BnView *first_from(BnView *v, int folding, BOOL back) {
     for (; v; v = back ? v->prev : v->next) {
         const Part *p = part_of(v);
-        if (p && p != &hidden_part && !(folding && p->flags & CONTENT)) return v;
+        if (p && p != &hidden_part && !folded(v, p, folding)) return v;
         BnView *in = p ? NULL : first_from(back ? v->last : v->first, folding, back);
         if (in) return in;
     }
@@ -237,7 +274,7 @@ static BnView *first_from(BnView *v, BOOL folding, BOOL back) {
 }
 static BnView *beside(BnView *v, BOOL back) {
     BnView *up = element_of(v->parent), *end = up ? up : bn_host.stage;
-    BOOL folding = folds(up);
+    int folding = folds(up);
     for (; v && v != end; v = v->parent) {
         BnView *found = first_from(back ? v->prev : v->next, folding, back);
         if (found) return found;
@@ -306,6 +343,17 @@ static WCHAR *name_of(BnView *v) {
     if (some(s)) return _wcsdup(s);
     Words w = {NULL, 0};
     if (folds(v)) say_content(v, &w);
+    return w.p;
+}
+
+static WCHAR *link_name(const BnView *v, int n) {
+    UINT32 from = 0, to = 0;
+    Words w = {NULL, 0};
+    if (bn_para_links(v->para, n, &from, &to) < n) return NULL;
+    WCHAR *s = bn_alloc((to - from + 1) * sizeof *s);
+    memcpy(s, bn_para_text(v->para) + from, (to - from) * sizeof *s);
+    say(&w, s);
+    free(s);
     return w.p;
 }
 
@@ -392,9 +440,17 @@ static WCHAR *value_of(BnView *v) {
 /* ---- places ---- */
 
 /* The part of the view that shows, in the window. */
-static BnBox showing(const BnView *v) {
+static BnBox showing(const BnView *v, int link) {
     BnRect f = bn_view_frame(v);
-    BnBox own = {0, 0, f.w, f.h}, b = bn_box_of(bn_view_world(v), own);
+    BnBox own = {0, 0, f.w, f.h};
+    if (link) {
+        UINT32 from = 0, to = 0;
+        BnBox in = bn_view_inside(v);
+        bn_para_links(v->para, link, &from, &to);
+        own = bn_para_box(v->para, in.right - in.left, from, to);
+        own.left += in.left; own.right += in.left; own.top += in.top; own.bottom += in.top;
+    }
+    BnBox b = bn_box_of(bn_view_world(v), own);
     BnBox window = {0, 0, (float)bn_host.width / bn_host.scale, (float)bn_host.height / bn_host.scale};
     b = bn_overlap(b, window);
     for (const BnView *p = v->parent; p && p != bn_host.stage && !bn_empty(b); p = p->parent) {
@@ -413,7 +469,7 @@ static HWND window_of(const BnProvider *p) {
     return p->view && window_shown(p->view) ? p->view->control->window : NULL;
 }
 
-static BOOL gone(const BnProvider *p) { return p->window ? !bn_host.window : !p->view; }
+static BOOL gone(const BnProvider *p) { return p->window ? !bn_host.window : !p->view || (p->link && p->link > links_of(p->view)); }
 
 /* ---- answers ---- */
 
@@ -482,9 +538,10 @@ static HRESULT STDMETHODCALLTYPE get_pattern(IRawElementProviderSimple *i, PATTE
     BnView *v = p->view;
     if (!v) return S_OK;
     void *found = NULL;
+    if (p->link && id != PATTERN_INVOKE && id != PATTERN_SCROLL_ITEM) return S_OK;
     switch (id) {
     /* An item of a menu can be invoked as well as checked. */
-    case PATTERN_INVOKE: if (v->control ? v->control->kind == BN_BUTTON : can_press(v) && (toggled(v) < 0 || part_of(v)->type == TYPE_MENU_ITEM)) found = &p->invoke; break;
+    case PATTERN_INVOKE: if (p->link || (v->control ? v->control->kind == BN_BUTTON : can_press(v) && (toggled(v) < 0 || part_of(v)->type == TYPE_MENU_ITEM))) found = &p->invoke; break;
     case PATTERN_TOGGLE: if (toggled(v) >= 0) found = &p->toggle; break;
     case PATTERN_EXPAND: if (expanded(v) >= 0) found = &p->expand; break;
     case PATTERN_ITEM: if (selected(v) >= 0) found = &p->item; break;
@@ -521,7 +578,7 @@ static VARIANT property(BnView *v, PROPERTYID id) {
     case IS_ENABLED: return truth(enabled(v));
     case IS_FOCUSABLE: return truth(bn_can_focus(v) || focused_element() == v);
     case IS_FOCUSED: return truth(bn_host.has_keys && focused_element() == v);
-    case IS_OFFSCREEN: return truth(bn_empty(showing(v)));
+    case IS_OFFSCREEN: return truth(bn_empty(showing(v, 0)));
     case IS_CONTROL: case IS_CONTENT: return truth(TRUE);
     case IS_PASSWORD: return truth(v->edit && bn_edit_password(v));
     case IS_FRAMEWORK: return words(L"BloodNative");
@@ -542,11 +599,27 @@ static VARIANT property(BnView *v, PROPERTYID id) {
     }
 }
 
+static VARIANT link_property(BnView *v, int n, PROPERTYID id) {
+    WCHAR text[40];
+    switch (id) {
+    case IS_TYPE: return number(TYPE_LINK);
+    case IS_NAME: return words_of(link_name(v, n));
+    case IS_ID: _ui64tow(v->id, text, 10); wcscat(text, L"."); _itow(n, text + wcslen(text), 10); return words(text);
+    case IS_ENABLED: return truth(enabled(v));
+    case IS_FOCUSABLE: case IS_FOCUSED: return truth(FALSE);
+    case IS_OFFSCREEN: return truth(bn_empty(showing(v, n)));
+    case IS_CONTROL: case IS_CONTENT: return truth(TRUE);
+    case IS_FRAMEWORK: return words(L"BloodNative");
+    default: return nothing();
+    }
+}
+
 static HRESULT STDMETHODCALLTYPE get_property(IRawElementProviderSimple *i, PROPERTYID id, VARIANT *out) {
     BnProvider *p = SELF(simple, i);
     *out = nothing();
     if (gone(p)) return BN_E_NOT_AVAILABLE;
-    if (p->view) *out = property(p->view, id);
+    if (p->link) *out = link_property(p->view, p->link, id);
+    else if (p->view) *out = property(p->view, id);
     else if (id == IS_FRAMEWORK) *out = words(L"BloodNative");
     return S_OK;
 }
@@ -561,12 +634,31 @@ static HRESULT STDMETHODCALLTYPE navigate(IRawElementProviderFragment *i, enum N
     BnProvider *p = SELF(fragment, i);
     *out = NULL;
     if (gone(p)) return BN_E_NOT_AVAILABLE;
-    BnView *v = p->view, *found = NULL;
-    if (to == NavigateDirection_FirstChild) found = first_from(v ? v->first : bn_host.stage->first, folds(v), FALSE);
-    if (to == NavigateDirection_LastChild) found = first_from(v ? v->last : bn_host.stage->last, folds(v), TRUE);
-    if (v && to == NavigateDirection_NextSibling) found = beside(v, FALSE);
-    if (v && to == NavigateDirection_PreviousSibling) found = beside(v, TRUE);
-    if (v && to == NavigateDirection_Parent) return give(provider_of(element_of(v->parent)), out);
+    BnView *v = p->view, *up = v && !p->link ? element_of(v->parent) : NULL, *found = NULL;
+    /* The links of a text come before what else is in it. */
+    int links = v ? links_of(v) : 0;
+    switch (to) {
+    case NavigateDirection_Parent: return !v ? S_OK : give(provider_of(p->link ? v : up), out);
+    case NavigateDirection_FirstChild:
+        if (p->link) return S_OK;
+        if (links) return give(link_of(v, 1), out);
+        found = first_from(v ? v->first : bn_host.stage->first, folds(v), FALSE);
+        break;
+    case NavigateDirection_LastChild:
+        if (p->link) return S_OK;
+        found = first_from(v ? v->last : bn_host.stage->last, folds(v), TRUE);
+        if (!found && links) return give(link_of(v, links), out);
+        break;
+    case NavigateDirection_NextSibling:
+        if (p->link && p->link < links) return give(link_of(v, p->link + 1), out);
+        found = p->link ? first_from(v->first, folds(v), FALSE) : v ? beside(v, FALSE) : NULL;
+        break;
+    default:
+        if (p->link) return p->link > 1 ? give(link_of(v, p->link - 1), out) : S_OK;
+        found = v ? beside(v, TRUE) : NULL;
+        links = up ? links_of(up) : 0;
+        if (!found && links) return give(link_of(up, links), out);
+    }
     return found ? give(provider_of(found), out) : S_OK;
 }
 
@@ -576,10 +668,11 @@ static HRESULT STDMETHODCALLTYPE get_runtime_id(IRawElementProviderFragment *i, 
     if (gone(p)) return BN_E_NOT_AVAILABLE;
     /* What has a window has the number of that. */
     if (window_of(p)) return S_OK;
-    int id[3] = {APPEND_ID, (int)(uint32_t)p->view->id, (int)(uint32_t)(p->view->id >> 32)};
-    *out = SafeArrayCreateVector(VT_I4, 0, 3);
+    int id[4] = {APPEND_ID, (int)(uint32_t)p->view->id, (int)(uint32_t)(p->view->id >> 32), p->link};
+    LONG len = p->link ? 4 : 3;
+    *out = SafeArrayCreateVector(VT_I4, 0, (ULONG)len);
     if (!*out) return E_OUTOFMEMORY;
-    for (LONG n = 0; n < 3; n++) SafeArrayPutElement(*out, &n, &id[n]);
+    for (LONG n = 0; n < len; n++) SafeArrayPutElement(*out, &n, &id[n]);
     return S_OK;
 }
 
@@ -588,7 +681,7 @@ static HRESULT STDMETHODCALLTYPE get_bounds(IRawElementProviderFragment *i, stru
     memset(out, 0, sizeof *out);
     if (gone(p)) return BN_E_NOT_AVAILABLE;
     if (window_of(p)) return S_OK; /* the window's own */
-    BnBox b = showing(p->view);
+    BnBox b = showing(p->view, p->link);
     if (bn_empty(b)) return S_OK;
     POINT o = {0, 0};
     ClientToScreen(bn_host.window, &o);
@@ -605,7 +698,7 @@ static HRESULT STDMETHODCALLTYPE set_focus(IRawElementProviderFragment *i) {
     BnProvider *p = SELF(fragment, i);
     if (gone(p)) return BN_E_NOT_AVAILABLE;
     if (p->window) { SetFocus(bn_host.window); return S_OK; }
-    if (!bn_can_focus(p->view)) return enabled(p->view) ? BN_E_NOT_SUPPORTED : BN_E_NOT_ENABLED;
+    if (p->link || !bn_can_focus(p->view)) return enabled(p->view) ? BN_E_NOT_SUPPORTED : BN_E_NOT_ENABLED;
     bn_reveal(p->view);
     bn_focus(p->view, BN_BY_KEY);
     return S_OK;
@@ -625,7 +718,16 @@ static HRESULT STDMETHODCALLTYPE at_point(IRawElementProviderFragmentRoot *i, do
     if (gone(SELF(root, i))) return BN_E_NOT_AVAILABLE;
     POINT o = {0, 0};
     ClientToScreen(bn_host.window, &o);
-    return give(provider_of(element_of(bn_pick((float)(x - o.x) / bn_host.scale, (float)(y - o.y) / bn_host.scale, TRUE))), out);
+    BnPoint at = {(float)(x - o.x) / bn_host.scale, (float)(y - o.y) / bn_host.scale};
+    BnView *v = bn_pick(at.x, at.y, TRUE), *e = element_of(v);
+    BnMatrix back;
+    if (e && e == v && links_of(v) && bn_invert(bn_view_world(v), &back)) {
+        BnBox in = bn_view_inside(v);
+        at = bn_apply_to(back, at.x, at.y);
+        int n = bn_para_link_under(v->para, at.x - in.left, at.y - in.top);
+        if (n) return give(link_of(v, n), out);
+    }
+    return give(provider_of(e), out);
 }
 
 static HRESULT STDMETHODCALLTYPE get_focus(IRawElementProviderFragmentRoot *i, IRawElementProviderFragment **out) {
@@ -652,7 +754,10 @@ static HRESULT STDMETHODCALLTYPE for_window(IRawElementProviderHwndOverride *i, 
 static HRESULT STDMETHODCALLTYPE invoke(IInvokeProvider *i) {
     VIEW(invoke);
     BnProvider *p = SELF(invoke, i);
-    HRESULT hr = press(v);
+    HRESULT hr;
+    if (!p->link) hr = press(v);
+    else if (gone(p)) hr = BN_E_NOT_AVAILABLE;
+    else hr = enabled(v) && bn_press_link(v, bn_para_address(v->para, p->link)) ? S_OK : BN_E_NOT_ENABLED;
     if (hr == S_OK) bn_uia.raise(&p->simple, DID_INVOKE);
     return hr;
 }
@@ -912,7 +1017,20 @@ static Told describe(BnView *v, const Part *part) {
     t.enabled = enabled(v);
     t.valid = !v->invalid;
     if (v->edit) bn_edit_selection(v, &t.from, &t.to);
+    t.links = links_of(v);
     return t;
+}
+
+/* The links in a text that have gone, and those that are called something else now. */
+static void compare_links(BnView *v, int links) {
+    while (v->n_links > links) retire(v->links[--v->n_links]);
+    for (int n = 0; n < v->n_links; n++) {
+        Told *t = &v->links[n]->told;
+        WCHAR *now = link_name(v, n + 1);
+        if (primed && t->name && differs(t->name, now)) changed(v->links[n], IS_NAME, words(t->name), words(now));
+        free(t->name);
+        t->name = now;
+    }
 }
 
 /* Compares an element with what was last told of it. Returns whether something in it reads anew. */
@@ -945,16 +1063,17 @@ static BOOL compare(BnView *v, const Part *part) {
 }
 
 /* Looks at every view from `v` on. Returns whether anything in them reads anew. */
-static BOOL look_at(BnView *v, BOOL hidden, BOOL folding, BOOL *structure) {
+static BOOL look_at(BnView *v, BOOL hidden, int folding, BOOL *structure) {
     BOOL any = FALSE;
     for (; v; v = v->next) {
         const Part *p = part_of(v);
-        BOOL gone_now = hidden || p == &hidden_part, is = !gone_now && p && !(folding && p->flags & CONTENT);
+        BOOL gone_now = hidden || p == &hidden_part, is = !gone_now && p && !folded(v, p, folding);
         BOOL was = v->provider && v->provider->told.part, reads = FALSE;
-        if (was != is || (is && v->provider->told.part != p)) *structure = TRUE;
+        if (was != is || (is && (v->provider->told.part != p || v->provider->told.links != links_of(v)))) *structure = TRUE;
         if (is) reads = compare(v, p);
         else if (was) forget_told(&v->provider->told);
-        reads |= look_at(v->first, gone_now, is ? (p->flags & FOLDS) != 0 : folding, structure);
+        compare_links(v, is ? v->provider->told.links : 0);
+        reads |= look_at(v->first, gone_now, is ? folds(v) : folding, structure);
         if (primed && reads && !gone_now && is_live(v)) bn_uia.raise(&provider_of(v)->simple, DID_CHANGE_LIVE);
         any |= reads;
     }
@@ -966,7 +1085,7 @@ void bn_access_tell(void) {
     if (!pending) return;
     pending = FALSE;
     if (!bn_host.stage || !bn_uia.answer || !bn_uia.listening()) { primed = FALSE; return; }
-    look_at(bn_host.stage->first, FALSE, FALSE, &structure);
+    look_at(bn_host.stage->first, FALSE, 0, &structure);
     int id[1] = {0};
     if (primed && structure) bn_uia.structure(&provider_of(NULL)->simple, StructureChangeType_ChildrenInvalidated, id, 0);
     tell_focus();
@@ -1022,12 +1141,11 @@ void bn_access_focus(void) {
 }
 
 void bn_access_gone(BnView *v) {
-    BnProvider *p = v->provider;
+    while (v->n_links) retire(v->links[--v->n_links]);
+    free(v->links);
+    v->links = NULL;
+    if (v->provider) retire(v->provider);
     v->provider = NULL;
-    if (!p) return;
-    p->view = NULL;
-    if (p->count > 1 && bn_uia.disconnect) bn_uia.disconnect(&p->simple);
-    release(p);
 }
 
 void bn_access_stop(void) {

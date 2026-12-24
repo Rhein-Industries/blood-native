@@ -90,7 +90,8 @@ struct BnView {
     double now, min, max;
     uint64_t described_by, controls, active_part;
     WCHAR *label, *hint, *value;
-    BnProvider *provider;
+    BnProvider *provider, **links; /* of the view, and of the links in its text */
+    int n_links;
 };
 
 typedef struct {
@@ -230,6 +231,11 @@ BOOL bn_para_selection(const BnPara *p, UINT32 *from, UINT32 *to);
 void bn_para_word(const BnPara *p, UINT32 at, UINT32 *from, UINT32 *to);
 const char *bn_para_link(BnPara *p, float x, float y); /* the address of the link at a point, or NULL */
 BOOL bn_para_has_link(const BnPara *p, const char *address);
+/* How many links a text has, and where the one with the number `n` is, from 1 on. */
+int bn_para_links(const BnPara *p, int n, UINT32 *from, UINT32 *to);
+int bn_para_link_under(BnPara *p, float x, float y); /* the number of the link at a point, or 0 */
+const char *bn_para_address(const BnPara *p, int n);
+BnBox bn_para_box(BnPara *p, float width, UINT32 from, UINT32 to); /* what a part of the text takes */
 /* The font a style asks for: its family on this computer, size, weight, and what one line of it needs. */
 typedef struct { WCHAR family[LF_FACESIZE]; float size, ascent, descent, line; uint16_t weight; BOOL italic; } BnFontInfo;
 BnFontInfo bn_font_info(const BnTextStyle *t);

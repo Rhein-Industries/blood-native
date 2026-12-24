@@ -103,6 +103,8 @@ void page_canvas(void);
 /* replay_access.c */
 void page_roles(void);
 void read_controls(void);
+extern int lost_elements;     /* how many a screen reader found in the wrong place */
+void said_links(void);        /* the links in texts, for screen readers */
 void said_more(void);         /* what an app may say of a view beyond its name */
 const char *read_names(void); /* every element with its name and states, a line for each */
 void drop_element(void);      /* before the window closes */

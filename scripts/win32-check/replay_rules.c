@@ -584,6 +584,7 @@ void page_rules(void) {
     else puts("      without a picture to load");
     places();
     said_more();
+    said_links();
     readers();
     refused();
     ends();

@@ -883,15 +883,72 @@ UINT32 bn_para_at(BnPara *p, float x, float y) {
     return at < p->shown_len ? p->source[at] : p->len;
 }
 
-const char *bn_para_link(BnPara *p, float x, float y) {
-    if (!p->linked || !p->layout || !p->n_lines || !(y >= 0 && y < p->h)) return NULL;
+/* The position of the letter at a point, or FALSE if there is none. */
+static BOOL letter_under(BnPara *p, float x, float y, UINT32 *at) {
+    if (!p->linked || !p->layout || !p->n_lines || !(y >= 0 && y < p->h)) return FALSE;
     find_cells(p);
     UINT32 i = line_at(p, y);
     for (UINT32 k = p->lines[i].cell; k < p->n_cells && p->cells[k].line == i; k++) {
         const Cell *c = &p->cells[k];
-        if (x >= c->left && x < c->left + c->width && c->at < p->shown_len) return p->spans[span_at(p, p->source[c->at])].link;
+        if (x < c->left || x >= c->left + c->width || c->at >= p->shown_len) continue;
+        *at = p->source[c->at];
+        return TRUE;
     }
-    return NULL;
+    return FALSE;
+}
+
+const char *bn_para_link(BnPara *p, float x, float y) {
+    UINT32 at;
+    return letter_under(p, x, y, &at) ? p->spans[span_at(p, at)].link : NULL;
+}
+
+int bn_para_links(const BnPara *p, int n, UINT32 *from, UINT32 *to) {
+    const char *last = NULL;
+    int found = 0;
+    for (int i = 0; i < p->n_spans && p->linked; i++) {
+        const Span *s = &p->spans[i];
+        if (s->from == s->to) continue;
+        /* One link may have several styles. */
+        BOOL goes_on = s->link && last && strcmp(s->link, last) == 0;
+        if (s->link && !goes_on && ++found == n) *from = s->from;
+        if (s->link && found == n) *to = s->to;
+        last = s->link;
+    }
+    return found;
+}
+
+int bn_para_link_under(BnPara *p, float x, float y) {
+    UINT32 at, from = 0, to = 0;
+    if (!letter_under(p, x, y, &at)) return 0;
+    for (int n = bn_para_links(p, -1, NULL, NULL); n > 0; n--) {
+        bn_para_links(p, n, &from, &to);
+        if (at >= from && at < to) return n;
+    }
+    return 0;
+}
+
+const char *bn_para_address(const BnPara *p, int n) {
+    UINT32 from = 0, to = 0;
+    return n > 0 && bn_para_links(p, n, &from, &to) >= n ? p->spans[span_at(p, from)].link : NULL;
+}
+
+BnBox bn_para_box(BnPara *p, float width, UINT32 from, UINT32 to) {
+    BnBox all = {0, 0, 0, 0};
+    if (from >= to || !lay_out(p, width) || !p->n_lines) return all;
+    find_cells(p);
+    from = shown_from(p, from);
+    to = shown_from(p, to);
+    BOOL any = FALSE;
+    for (UINT32 i = 0; i < p->n_cells; i++) {
+        const Cell *c = &p->cells[i];
+        if (c->at + c->len <= from || c->at >= to) continue;
+        const Line *l = &p->lines[c->line];
+        BnBox b = {c->left, l->top, c->left + c->width, l->top + l->height};
+        if (any) { b.left = min(b.left, all.left); b.top = min(b.top, all.top); b.right = max(b.right, all.right); b.bottom = max(b.bottom, all.bottom); }
+        all = b;
+        any = TRUE;
+    }
+    return all;
 }
 
 BOOL bn_para_has_link(const BnPara *p, const char *address) {

@@ -232,6 +232,7 @@ static void random_updates(void) {
     enum { UPDATES = 60 };
     int unread = 0;
     BOOL left = FALSE;
+    lost_elements = 0;
     for (uint32_t s = first; s < rounds; s++) {
         seed(s);
         at_work("seed", s);
@@ -243,6 +244,7 @@ static void random_updates(void) {
             if (one_in(20)) drain(one_in(4) ? 15 : 0);
         }
         SendMessageW(bn_host.window, WM_LBUTTONUP, 0, 0);
+        read_names();
         begin();
         for (uint64_t id = 0; id < NODES; id++) op(BN_OP_REMOVE, id);
         end();
@@ -251,6 +253,7 @@ static void random_updates(void) {
     }
     check("random changes are read to their end", !unread, "%d are not", unread);
     check("and nothing is left when all is removed", !left, "something is");
+    check("a screen reader finds every element where its neighbors are", !lost_elements, "%d it does not", lost_elements);
     size_t most = most_memory();
     check("nor does it ever take gigabytes", most >> 30 < 2, "%u MiB", (unsigned)(most >> 20));
     printf("      %u MiB at most\n", (unsigned)(most >> 20));
@@ -407,6 +410,7 @@ static void texts(void) {
 static void extremes(void) {
     static const float sizes[] = {0, 0.001f, 100, 5e4f, 1e7f}, numbers[] = {1e-6f, 40, 5e4f, 1e7f};
     static const char *const parts[] = {"nothing", "gradients", "radius", "border", "shadow", "outline", "blur", "transform", "drawing"};
+    char worst_name[80] = "";
     double worst = 0;
     int slow = 0;
     for (uint32_t part = 1; part < ARRAYSIZE(parts); part++) for (uint32_t i = 0; i < 5; i++) for (uint32_t k = 0; k < 4; k++) for (uint32_t kind = 0; kind < 6; kind++) {
@@ -440,12 +444,12 @@ static void extremes(void) {
             close_part(at);
         }
         double took = shown_after();
-        if (took > worst) worst = took;
+        if (took > worst) { worst = took; snprintf(worst_name, sizeof worst_name, "%s (%u) of %g on %g points", parts[part], kind, x, w); }
         if (took > 20000 && slow++ < 20) printf("      %s (%u) of %g on %g points took %.0f ms\n", parts[part], kind, x, w, took);
         begin(); op(BN_OP_REMOVE, 1); end();
         drain(0);
     }
-    printf("      the slowest took %.0f ms\n", worst);
+    printf("      the slowest, %s, took %.0f ms\n", worst_name, worst);
     check("views with senseless numbers are drawn in time", !slow, "%d are not", slow);
 }
 

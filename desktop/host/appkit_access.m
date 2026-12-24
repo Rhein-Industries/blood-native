@@ -1,4 +1,4 @@
-// Ported from nsh crates/nsh-platform-macos/src/{access,access/text_spans}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh crates/nsh-platform-macos/src/{access,access/scroll_bar,access/text_spans}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* What VoiceOver and other assistive tools see. A node that only groups others is passed over; a
  * button, a link or a tab is one element, named by the text inside it, in which only other controls
  * are elements as well. A text with links is not one element but several, so that VoiceOver can step to
@@ -48,6 +48,37 @@ static NSString *help_of(BNView *v) {
 /* Numbers of a control that AppKit has none for; an end that is open is not told. */
 static NSNumber *number_in(BNView *v, double x) { return v->access.ranged && x - x == 0 ? @(x) : nil; }
 
+/* ---- actions of the app's own ---- */
+
+static BOOL offers(BNView *v, NSString *name) {
+    for (NSArray *a in v->actions) if ([a[0] isEqual:name]) return YES;
+    return NO;
+}
+
+/* Has the app do it, if it offers that. */
+BOOL bn_act(BNView *v, NSString *name) {
+    if (!v || !offers(v, name) || !bn_enabled(v) || !bn_reached(v)) return NO;
+    bn_say(v, (BnEvent){.kind = BN_EV_ACTION, .text = name});
+    return YES;
+}
+
+#ifndef GNUSTEP
+/* Those that stand for something an assistive tool has a word of its own for. The others are offered by
+ * their labels. */
+static BOOL is_common(NSString *name) { return [@[@"activate", @"longpress", @"increment", @"decrement", @"expand", @"collapse", @"escape", @"magicTap"] containsObject:name]; }
+
+static NSArray<NSAccessibilityCustomAction *> *own_actions(BNView *v) {
+    NSMutableArray *out = [NSMutableArray array];
+    __weak BNView *of = v;
+    for (NSArray<NSString *> *a in v->actions) {
+        if (is_common(a[0])) continue;
+        NSString *name = a[0];
+        [out addObject:[[NSAccessibilityCustomAction alloc] initWithName:a[1].length ? a[1] : name handler:^BOOL { return bn_act(of, name); }]];
+    }
+    return out.count ? out : nil;
+}
+#endif
+
 /* What AppKit has for its own views holds until the app says something else, and again after that. */
 void bn_view_flush_access(BNView *v) {
 #ifndef GNUSTEP
@@ -63,6 +94,7 @@ void bn_view_flush_access(BNView *v) {
     to.accessibilityHidden = v->access.hidden;
     to.accessibilityRequired = v->access.required;
     to.accessibilityIdentifier = v->access_id;
+    if (v->actions.count || to.accessibilityCustomActions.count) to.accessibilityCustomActions = own_actions(v);
 #else
     (void)v;
 #endif
@@ -71,7 +103,42 @@ void bn_view_flush_access(BNView *v) {
 /* Fields whose help is the text of another node, which may come later or change. */
 static NSHashTable<BNView *> *explained;
 
+/* The units of a text in UTF-16 before a place counted in bytes. */
+static NSUInteger units_to(NSData *bytes, uint64_t to) {
+    NSData *part = [bytes subdataWithRange:NSMakeRange(0, (NSUInteger)MIN(to, bytes.length))];
+    return [[NSString alloc] initWithData:part encoding:NSUTF8StringEncoding].length;
+}
+
+/* The text that the app draws itself, with its selection and its lines. */
+static void set_text(BNView *v, BnAccess a) {
+    NSString *was = v->told_text;
+    NSRange was_selected = v->told_selected;
+    v->told_text = a.has_text ? bn_string(a.text) : nil;
+    v->told_lines = nil;
+    if (!a.has_text) return;
+    NSData *bytes = [v->told_text dataUsingEncoding:NSUTF8StringEncoding];
+    NSUInteger from = units_to(bytes, MIN(a.text_from, a.text_to)), to = units_to(bytes, MAX(a.text_from, a.text_to));
+    v->told_before = (NSUInteger)a.text_skipped;
+    v->told_selected = NSMakeRange(from, to - from);
+    NSMutableArray *lines = [NSMutableArray array];
+    BnIn in = a.lines;
+    for (uint32_t i = 0; i < a.n_lines; i++) {
+        BnLine l = bn_line(&in);
+        NSUInteger start = units_to(bytes, l.from), end = units_to(bytes, MAX(l.from, l.to));
+        [lines addObject:@[[NSValue valueWithRange:NSMakeRange(start, end - start)], [NSValue valueWithRect:NSMakeRect(l.box.x, l.box.y, l.box.w, l.box.h)]]];
+    }
+    v->told_lines = lines;
+    if (!v->shown) return;
+    if (![was isEqual:v->told_text]) NSAccessibilityPostNotification(v, NSAccessibilityValueChangedNotification);
+    if (!NSEqualRanges(was_selected, v->told_selected)) NSAccessibilityPostNotification(v, NSAccessibilitySelectedTextChangedNotification);
+}
+
 void bn_view_set_access(BNView *v, BnAccess a) {
+    NSMutableArray *actions = [NSMutableArray array];
+    BnIn in = a.actions;
+    for (int i = 0; i < a.n_actions; i++) { BnAction one = bn_action(&in); [actions addObject:@[bn_string(one.name), bn_string(one.label)]]; }
+    v->actions = actions;
+    set_text(v, a);
     NSString *label = bn_string(a.label), *value = bn_string(a.value);
     BOOL new_name = v->access_label && ![label isEqual:v->access_label];
     BOOL new_value = ![value isEqual:v->access_value ?: @""] || a.checked != v->access.checked || a.pressed != v->access.pressed || (a.ranged && a.now != v->access.now);
@@ -80,7 +147,9 @@ void bn_view_set_access(BNView *v, BnAccess a) {
     /* The bytes behind these are gone with the buffer. */
     v->access.label = v->access.hint = v->access.value = v->access.description = v->access.test_id = (BnStr){"", 0};
     v->access.n_actions = 0;
-    v->access.actions = (BnIn){0};
+    v->access.actions = v->access.lines = (BnIn){0};
+    v->access.text = (BnStr){"", 0};
+    v->access.n_lines = 0;
     v->access_label = label;
     v->access_hint = bn_string(a.hint);
     v->access_more = bn_string(a.description);
@@ -130,6 +199,14 @@ void bn_read_out(uint64_t since) {
             @{NSAccessibilityAnnouncementKey: [parts componentsJoinedByString:@" "], NSAccessibilityPriorityKey: @(level)});
     }
     [news removeAllObjects];
+}
+
+/* An element of AppKit's own stands for a field or a control. The keyboard comes along where it can. */
+void bn_reader_goes_to(BNView *v) {
+    if (!v || !v.window || !bn_reached(v)) return;
+    if (v->wants & BN_TAB_STOP || v->edit) bn_apply_focus(v);
+    id element = v->edit ?: v->kind == BN_KIND_CONTROL && v->inner ? v->inner : v;
+    NSAccessibilityPostNotificationWithUserInfo(v, NSAccessibilityLayoutChangedNotification, @{NSAccessibilityUIElementsKey: @[element]});
 }
 
 /* ---- one element ---- */
@@ -329,6 +406,14 @@ static BOOL link_under(BNView *v, NSPoint on_screen) {
     return [v->text linkAt:NSMakePoint(p.x - in.origin.x, p.y - in.origin.y)] != nil;
 }
 
+static BOOL is_about_text(SEL s) {
+    const SEL all[] = {@selector(accessibilityNumberOfCharacters), @selector(accessibilitySelectedTextRange), @selector(accessibilitySelectedText), @selector(accessibilityVisibleCharacterRange),
+                       @selector(accessibilityStringForRange:), @selector(accessibilityAttributedStringForRange:), @selector(accessibilityLineForIndex:), @selector(accessibilityInsertionPointLineNumber),
+                       @selector(accessibilityRangeForLine:), @selector(accessibilityFrameForRange:)};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) if (sel_isEqual(s, all[i])) return YES;
+    return NO;
+}
+
 @interface NSObject (BnAccessibility)
 - (NSArray *)accessibilityAttributeNames;
 - (id)accessibilityAttributeValue:(NSString *)name;
@@ -355,6 +440,7 @@ static BOOL link_under(BNView *v, NSPoint on_screen) {
     if (access.role == BN_ROLE_RADIO || access.role == BN_ROLE_TAB) return @(access.selected == 2);
     if (access.role == BN_ROLE_HEADING) return @(MAX(access.level, 1));
     if (access.ranged) return number_in(self, access.now);
+    if (told_text) return told_text;
     if (access_value.length) return access_value;
     if ([self.accessibilityRole isEqual:NSAccessibilityStaticTextRole]) return text ? text->plain : name_of(self);
     return nil;
@@ -366,8 +452,12 @@ static BOOL link_under(BNView *v, NSPoint on_screen) {
     return access.orientation == 1 ? NSAccessibilityOrientationHorizontal : access.orientation == 2 ? NSAccessibilityOrientationVertical : NSAccessibilityOrientationUnknown;
 }
 - (BOOL)isAccessibilityRequired { return access.required; }
-- (BOOL)accessibilityPerformIncrement { return bn_ask_for_more(self, YES); }
-- (BOOL)accessibilityPerformDecrement { return bn_ask_for_more(self, NO); }
+- (BOOL)accessibilityPerformIncrement { return bn_act(self, @"increment") || bn_ask_for_more(self, YES); }
+- (BOOL)accessibilityPerformDecrement { return bn_act(self, @"decrement") || bn_ask_for_more(self, NO); }
+- (BOOL)accessibilityPerformCancel { return bn_act(self, @"escape"); }
+#ifndef GNUSTEP
+- (NSArray<NSAccessibilityCustomAction *> *)accessibilityCustomActions { return own_actions(self); }
+#endif
 /* What is active inside while the focus stays here, and what this one changes elsewhere. */
 - (NSArray *)accessibilitySelectedChildren {
     BNView *on = access.active ? bn_find(access.active) : nil;
@@ -386,12 +476,22 @@ static BOOL link_under(BNView *v, NSPoint on_screen) {
 - (BOOL)isAccessibilityEnabled { return !access.disabled && bn_enabled(self); }
 - (BOOL)isAccessibilitySelected { return access.selected == 2; }
 - (BOOL)isAccessibilityExpanded { return access.expanded == 2; }
+- (void)setAccessibilityExpanded:(BOOL)on { if (on != (access.expanded == 2) && !bn_act(self, on ? @"expand" : @"collapse")) [self accessibilityPerformPress]; }
 - (NSInteger)accessibilityDisclosureLevel { return access.level ? (NSInteger)access.level - 1 : 0; }
 - (BOOL)isAccessibilityFocused { return focused; }
 - (void)setAccessibilityFocused:(BOOL)on { if (on && bn_reached(self)) bn_focus(self); }
 - (BOOL)isAccessibilityModal { return layer_no > 0 && wants & BN_MODAL; }
 /* What has no meaning for a node is not offered. */
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)s {
+    int in_table = bn_table_allows(self, s);
+    if (in_table >= 0) return in_table != 0;
+    if (is_about_text(s)) return told_text != nil || (text && text->head.selectable);
+    if (sel_isEqual(s, @selector(accessibilityPerformPress)) && offers(self, @"activate")) return YES;
+    if (sel_isEqual(s, @selector(accessibilityPerformIncrement)) && offers(self, @"increment")) return YES;
+    if (sel_isEqual(s, @selector(accessibilityPerformDecrement)) && offers(self, @"decrement")) return YES;
+    if (sel_isEqual(s, @selector(accessibilityPerformShowMenu)) && offers(self, @"longpress")) return YES;
+    if (sel_isEqual(s, @selector(accessibilityPerformCancel))) return offers(self, @"escape");
+    if (sel_isEqual(s, @selector(setAccessibilityExpanded:))) return offers(self, @"expand") || offers(self, @"collapse") || (access.expanded && wants & BN_WANTS_PRESS);
     if (sel_isEqual(s, @selector(accessibilityPerformPress))) return (wants & BN_WANTS_PRESS && !links_in(self).count) || links_in(self).count == 1;
     if (sel_isEqual(s, @selector(accessibilityPerformIncrement)) || sel_isEqual(s, @selector(accessibilityPerformDecrement))) {
         return access.ranged && !access.read_only && (access.role == BN_ROLE_SLIDER || access.role == BN_ROLE_SPIN_BUTTON);
@@ -441,8 +541,55 @@ static BOOL link_under(BNView *v, NSPoint on_screen) {
 - (NSRect)accessibilityFrame { return bn_on_screen(self, self.bounds); }
 - (BOOL)accessibilityPerformPress {
     if (!bn_enabled(self) || !bn_reached(self)) return NO;
+    if (bn_act(self, @"activate")) return YES;
     NSArray<BNSpan *> *all = links_in(self);
     return all.count == 1 ? [all[0] accessibilityPerformPress] : bn_press(self);
 }
-- (BOOL)accessibilityPerformShowMenu { return wants & BN_WANTS_CONTEXT && bn_enabled(self) && bn_reached(self) && bn_open_context(self); }
+- (BOOL)accessibilityPerformShowMenu { return bn_act(self, @"longpress") || (wants & BN_WANTS_CONTEXT && bn_enabled(self) && bn_reached(self) && bn_open_context(self)); }
+
+/* A text letter by letter: one that the app draws itself, as an editor does, or one that can be selected. */
+- (NSString *)readable { return told_text ?: text && text->head.selectable ? text.shown : nil; }
+- (NSInteger)accessibilityNumberOfCharacters { return (NSInteger)self.readable.length; }
+- (NSRange)accessibilitySelectedTextRange { return told_text ? told_selected : selected; }
+- (NSString *)accessibilitySelectedText { return [self accessibilityStringForRange:self.accessibilitySelectedTextRange]; }
+- (NSRange)accessibilityVisibleCharacterRange { return NSMakeRange(0, self.readable.length); }
+- (NSString *)accessibilityStringForRange:(NSRange)r {
+    NSString *s = self.readable;
+    return r.location <= s.length && r.length <= s.length - r.location ? [s substringWithRange:r] : nil;
+}
+- (NSAttributedString *)accessibilityAttributedStringForRange:(NSRange)r {
+    NSString *s = [self accessibilityStringForRange:r];
+    return s ? [[NSAttributedString alloc] initWithString:s] : nil;
+}
+/* Lines are known only of a text that the app draws. */
+- (NSInteger)accessibilityLineForIndex:(NSInteger)i {
+    NSInteger line = 0;
+    for (NSUInteger k = 0; k < told_lines.count; k++) if ((NSInteger)[told_lines[k][0] rangeValue].location <= i) line = (NSInteger)k;
+    return line;
+}
+- (NSInteger)accessibilityInsertionPointLineNumber { return [self accessibilityLineForIndex:(NSInteger)NSMaxRange(self.accessibilitySelectedTextRange)]; }
+- (NSRange)accessibilityRangeForLine:(NSInteger)line {
+    if (!told_lines.count) return line == 0 ? NSMakeRange(0, self.readable.length) : NSMakeRange(NSNotFound, 0);
+    return line >= 0 && line < (NSInteger)told_lines.count ? [told_lines[(NSUInteger)line][0] rangeValue] : NSMakeRange(NSNotFound, 0);
+}
+- (NSRect)accessibilityFrameForRange:(NSRange)r {
+    NSRect all = NSZeroRect;
+    if (!told_text) {
+        if (!text) return NSZeroRect;
+        NSRect in = bn_inside(self);
+        return bn_on_screen(self, NSOffsetRect([text boxOf:r], in.origin.x, in.origin.y));
+    }
+    for (NSArray *l in told_lines) {
+        NSRange line = [l[0] rangeValue], part = NSIntersectionRange(line, r);
+        BOOL bare = !r.length && r.location >= line.location && r.location <= NSMaxRange(line);
+        if (!part.length && !bare) continue;
+        /* The app says where a line is and not its letters, which are taken to be alike. */
+        NSRect whole = [l[1] rectValue];
+        double wide = line.length ? whole.size.width / (double)line.length : 0;
+        NSUInteger start = (bare ? r.location : part.location) - line.location;
+        all = NSUnionRect(all, NSMakeRect(whole.origin.x + wide * (double)start, whole.origin.y, MAX(wide * (double)part.length, 1), whole.size.height));
+        if (bare) break;
+    }
+    return bn_on_screen(self, all);
+}
 @end

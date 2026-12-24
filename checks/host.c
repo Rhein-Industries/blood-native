@@ -598,13 +598,14 @@ static void crowd(void) {
     }
 }
 
-/* A user who presses, turns and types while the views under the pointer come and go. */
+/* A user who presses, turns and types while the views under the pointer come and go. How many drags come of that
+ * depends on how busy the computer is, so it goes on until there was one for each of `seeds`. */
 static void rough_hands(uint32_t seeds) {
     static const guint keys[] = {GDK_KEY_Tab, GDK_KEY_Return, GDK_KEY_space, GDK_KEY_a, GDK_KEY_Escape, GDK_KEY_Down, GDK_KEY_End, GDK_KEY_Page_Up, GDK_KEY_BackSpace, GDK_KEY_F10, GDK_KEY_Menu, GDK_KEY_v};
     static const guint with[] = {0, 0, 0, GDK_KEY_Shift_L, GDK_KEY_Control_L};
     static struct { guint64 born; gboolean down; } hands[NODES];
     int stray = 0, events = 0, drags = 0;
-    for (uint32_t s = 0; s < seeds; s++) {
+    for (uint32_t s = 0; s < seeds || (drags < (int)seeds && s < 3 * seeds); s++) {
         g_rand_set_seed(dice, 20000 + s);
         begin(); tell(BN_OP_RESIZE); f32(500); f32(400); end();
         for (int i = 0; i < 40; i++) {
@@ -819,6 +820,8 @@ static void many_updates(uint32_t updates, gboolean drawn) {
         end();
         drain(0);
         if (i % (updates / 5) == updates / 5 - 1) {
+            /* A layout or a picture that GTK has under way holds some megabytes until it is done. */
+            for (double from = bn_now(); bn_now() - from < 300;) drain(50);
             uint32_t fifth = i / (updates / 5);
             at[fifth] = resident();
             used[fifth] = in_use();

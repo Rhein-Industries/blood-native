@@ -6,8 +6,8 @@ input. You describe the window for a state; the library changes only the native 
 It is a port of [Native Shell](https://github.com/longbridge/nsh), a UI framework for Rust and TypeScript.
 
 > [!WARNING]
-> **This is a beta, and only Linux is known to work.** Names and behavior still change without notice. Blood itself is an early
-> pre-release. Do not ship anything with it that people rely on.
+> **This is a beta, and only Linux and browsers are known to work.** Names and behavior still change without notice.
+> Blood itself is an early pre-release. Do not ship anything with it that people rely on.
 
 ![The gallery's page for data tables, in the dark appearance](docs/gallery-linux.png)
 
@@ -92,7 +92,8 @@ to a tested app.
 | **Terminals** | Works on Linux: the same `draw` and `on`, drawn in character cells by the package `console`. Never run on a Mac or on Windows; under Wine a program for Windows starts, takes letters, Tab, Enter and Escape, and ends well. |
 | **Windows**, Win32 and Direct2D | Written, but never run on Windows. Its checks pass on Linux under Wine. |
 | **iOS**, UIKit | Written, but never compiled with Apple's tools or run on a phone: see [its notes](mobile/ios/README.md). |
-| **Web, Android** | Nothing in this branch. |
+| **Web**, HTML elements | Works in Playwright's Chromium, Firefox and WebKit, where its checks ran. Safari itself, the keyboards of phones and screen readers are untried: see [its notes](web/README.md). |
+| **Android** | Nothing in this branch. |
 
 Hosts for the other platforms are being written on branches of their own. A row changes when one has landed here and its
 checks pass.

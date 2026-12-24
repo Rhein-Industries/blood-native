@@ -1488,6 +1488,16 @@ async function checkRepairs(browser) {
   await page.keyboard.press('Shift+F10')
   check('the menu key in a field leaves the field its own menu', (await log(page)).filter((l) => l.startsWith('menu context')), [])
 
+  await log(page)
+  await click(page, 'page/chat')
+  check('a field that selects on focus does so', await page.evaluate(() => { const f = view('page/chat').field; return [f.selectionStart, f.selectionEnd] }), [0, 5])
+  await page.keyboard.press('Enter')
+  check('  Enter sends in one of several lines that asks for it', [(await log(page)).includes('sent'), await page.evaluate(() => view('page/chat').field.value)], [true, 'draft'])
+  await page.keyboard.press('End')
+  await page.evaluate(() => { window.broke = 0; view('page/chat').field.addEventListener('beforeinput', (e) => { if (e.inputType === 'insertLineBreak') broke++ }) })
+  await page.keyboard.press('Shift+Enter')
+  check('  and with Shift breaks the line', [(await log(page)).includes('sent'), await page.evaluate(() => broke)], [false, 1])
+
   await click(page, 'page/lines')
   await wait(page)
   check('a field that comes to have several lines keeps its name', await page.evaluate(() => [view('page/grows').field.localName, view('page/grows').field.getAttribute('aria-label')]), ['textarea', 'Grows'])

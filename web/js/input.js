@@ -265,6 +265,12 @@ export class Input {
   mouseDown(e) {
     const at = this.views.of(e.target)
     const to = this.focusing(at)
+    // What selects all as it gets the focus is not to have the cursor placed by the same click.
+    if (at?.field && at.typed?.selects && this.views.focused() !== at.field) {
+      e.preventDefault()
+      at.field.focus()
+      return
+    }
     if (to?.typing) {
       // The field cannot be pressed itself. The keyboard on screen comes only with a focus given now.
       e.preventDefault()
@@ -492,6 +498,7 @@ export class Input {
   focusChanged(e) {
     const v = this.views.of(e.target)
     if (this.quiet || !v || v.gone || e.target !== v.target) return
+    if (e.type === 'focusin' && v.field && v.typed?.selects) v.field.select()
     this.tellFocus(v, e.type === 'focusin')
   }
 
@@ -576,7 +583,7 @@ export class Input {
     // the Option key types, too.
     if (v?.typing && letter && !(this.host.env.apple ? command & ~Mod.ALT : command)) return
     if (v?.field) {
-      if (e.key === 'Enter' && !mods && v.field.localName === 'input') {
+      if (e.key === 'Enter' && !mods && (v.field.localName === 'input' || v.typed?.sends)) {
         e.preventDefault()
         if (down && !e.repeat) this.send({ kind: Ev.SUBMIT, id: v.id })
         return

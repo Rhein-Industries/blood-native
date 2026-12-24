@@ -211,6 +211,7 @@ void bn_nothing_asked(void) {
 void bn_set_title(NSString *s) { bn_stage.window.windowScene.title = s; }
 void bn_set_fullscreen(BOOL on) { [shown fill:on]; }
 void bn_set_appearance(uint8_t look) { [shown dress:look == 1 ? UIUserInterfaceStyleLight : look == 2 ? UIUserInterfaceStyleDark : UIUserInterfaceStyleUnspecified]; }
+UIUserInterfaceStyle bn_appearance(void) { return asked.style; }
 void bn_set_status_bar(uint8_t text, BOOL hidden, BOOL animated) {
     [shown bar:text == 1 ? UIStatusBarStyleLightContent : text == 2 ? UIStatusBarStyleDarkContent : UIStatusBarStyleDefault hidden:hidden animated:animated];
 }

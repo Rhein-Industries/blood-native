@@ -14,6 +14,7 @@ const MATCH_LIMIT: u64 = 10000
 struct Revisions {
     /// The version of the text, which `CodeEditor.news` takes.
     text: u64 = 0,
+    /// The selections, or what an input method composes at them.
     selections: u64 = 0,
     /// The diagnostics and decorations; they move with the text, so it grows
     /// with every edit too.
@@ -94,12 +95,23 @@ fn CodeEditor.can_undo(e: CodeEditor) -> bool { e.editor.buffer.can_undo() }
 
 fn CodeEditor.can_redo(e: CodeEditor) -> bool { e.editor.buffer.can_redo() }
 
+/// The primary selection's start and end in UTF-16 code units: what input
+/// methods and screen readers ask for.
+fn CodeEditor.selection_utf16(e: CodeEditor) -> editing.Span {
+    let range = e.editor.selections.primary().range()
+    editing.Span { start: utf16_offset(e.text(), range.start), end: utf16_offset(e.text(), range.end) }
+}
+
 /// The lines with a caret, in order. A selection marks none.
 fn CodeEditor.active_lines(e: CodeEditor) -> Vec<u64> {
     let lines: Vec<u64> = []
     for s in e.editor.selections.all().view_of() {
+        if !s.is_empty() {
+            continue
+        }
+        // The carets are in order, so those of a line come one after another.
         let line = e.text().line_of(s.head)
-        if s.is_empty() && !lines.contains(line) {
+        if lines.is_empty() || lines[lines.len() - 1] != line {
             lines.push(line)
         }
     }
@@ -168,16 +180,36 @@ priv fn CodeEditor.text_changed(mut e: CodeEditor, changes: [editing.Change]) {
         return
     }
     e.log.add(e.editor.buffer.version, changes, e.editor.buffer.last_lines)
-    e.diagnostics.follow(changes)
-    e.decorations.follow(changes)
+    let carry = Carry.new(changes)
+    carry_marks(mut e.diagnostics, carry)
+    carry_marks(mut e.decorations, carry)
     e.counts.marks += 1
     if e.scope is .Some(scope) {
-        e.scope = .Some([followed(changes, range) for range in scope])
+        e.scope = .Some([carry.range(range) for range in scope])
     }
     e.find_again()
-    e.editor.selections = e.editor.selections.clamp(e.text().len())
+    e.editor.selections = on_text(e.editor.selections, e.text())
+    // Earlier selections are places in the text that was.
     e.trail = Trail { now: e.editor.selections.clone() }
+    e.growth = Growth {}
+    e.drag = match e.drag {
+        .None => .None,
+        .Chars(from) => .Chars(carried(from, carry)),
+        .Words(from) => .Words(carried(from, carry)),
+        .Lines(from) => .Lines(carried(from, carry)),
+        .Block(from) => .Block(from),
+    }
     e.selections_moved()
+}
+
+/// Where a selection is after a change it had no part in.
+priv fn carried(s: editing.Selection, carry: Carry) -> editing.Selection {
+    if s.is_empty() { editing.Selection.caret(carry.offset(s.head, .Right)) } else { s.facing(carry.range(s.range())) }
+}
+
+/// `selections` with no end past the text's or inside a char.
+priv fn on_text(selections: editing.Selections, text: editing.Rope) -> editing.Selections {
+    selections.map { s => editing.Selection { anchor: text.clip(s.anchor), head: text.clip(s.head), goal: s.goal } }
 }
 
 /// Selects just `range`, or puts the caret there.
@@ -267,7 +299,7 @@ priv fn CodeEditor.run_own(mut e: CodeEditor, command: CodeCommand) -> editing.O
 /// Selects what an earlier move had, or a larger one has.
 priv fn CodeEditor.restore(mut e: CodeEditor, move selections: Option<editing.Selections>) -> editing.Outcome {
     let .Some(found) = selections else { return .Nothing }
-    e.editor.selections = found.clamp(e.text().len())
+    e.editor.selections = on_text(found, e.text())
     e.settle(.Moved)
 }
 
@@ -275,9 +307,17 @@ priv fn CodeEditor.restore(mut e: CodeEditor, move selections: Option<editing.Se
 fn CodeEditor.tick(mut e: CodeEditor, now_ms: f64) { e.editor.buffer.tick(now_ms) }
 
 /// Types `text` at every selection (`editing.Editor.insert`): a bracket
-/// closes itself or wraps what is selected, a line break is indented.
+/// closes itself or wraps what is selected, a line break is indented. It ends
+/// a composition; without any text nothing happens.
 fn CodeEditor.type_text(mut e: CodeEditor, text: str) -> editing.Outcome {
+    if text.is_empty() {
+        return .Nothing
+    }
+    let composed = e.composition() is .Some(_)
     let outcome = e.editor.insert(text)
+    if composed {
+        e.counts.selections += 1
+    }
     e.settle_typing(move outcome)
 }
 
@@ -289,7 +329,7 @@ fn CodeEditor.insert(mut e: CodeEditor, text: str) -> editing.Outcome {
 }
 
 /// An input method shows `text` before it is in the text
-/// (`editing.Editor.compose`).
+/// (`editing.Editor.compose`); without any text, the composition is over.
 fn CodeEditor.compose(mut e: CodeEditor, text: str, selected: Option<editing.Span>) {
     e.editor.compose(text, selected)
     e.counts.selections += 1
@@ -297,7 +337,11 @@ fn CodeEditor.compose(mut e: CodeEditor, text: str, selected: Option<editing.Spa
 
 /// Ends the composition, putting what it composed in as typed.
 fn CodeEditor.finish_composing(mut e: CodeEditor) -> editing.Outcome {
+    if e.composition() is .None {
+        return .Nothing
+    }
     let outcome = e.editor.finish_composing()
+    e.counts.selections += 1
     e.settle_typing(move outcome)
 }
 
@@ -361,8 +405,9 @@ fn CodeEditor.edit(mut e: CodeEditor, edits: [editing.Replacement]) -> editing.O
 // ---- The text and the options as a whole ----
 
 /// Replaces the whole text as a step to undo, changing only what differs, so
-/// the marks and the carets around it stay. A read-only editor takes it: that
-/// is about who edits, not about the app.
+/// the marks outside of that keep to their text. The selections stay at the
+/// offsets they have, as far as the new text goes. A read-only editor takes
+/// it: that is about who edits, not about the app.
 fn CodeEditor.set_text(mut e: CodeEditor, text: str) -> editing.Outcome {
     let before = e.editor.selections.clone()
     let changes = e.editor.buffer.set_text(text, before, before)
@@ -395,8 +440,9 @@ fn CodeEditor.open(mut e: CodeEditor, text: str) {
 /// A read-only editor still moves, selects, copies and finds.
 fn CodeEditor.set_options(mut e: CodeEditor, options: editing.EditOptions) {
     e.editor.options = options
-    if options.read_only {
+    if options.read_only && e.composition() is .Some(_) {
         e.editor.composition = .None
+        e.counts.selections += 1
     }
 }
 
@@ -456,17 +502,21 @@ fn CodeEditor.release(mut e: CodeEditor) {
 
 fn CodeEditor.diagnostics(e: CodeEditor) -> view Marks<Diagnostic> from { e } { e.diagnostics }
 
-/// The marks replace those there were. They keep to their text from here on;
-/// what comes back for an older text is best brought up to date first
-/// (`CodeEditor.news`, `Marks.follow`).
+/// The marks replace those there were, their ends moved into the text and out
+/// of any char. They keep to their text from here on; what comes back for an
+/// older text is best brought up to date first (`CodeEditor.news`,
+/// `Marks.follow`).
 fn CodeEditor.set_diagnostics(mut e: CodeEditor, move marks: Marks<Diagnostic>) {
+    marks.clip(e.text())
     e.diagnostics = move marks
     e.counts.marks += 1
 }
 
 fn CodeEditor.decorations(e: CodeEditor) -> view Marks<Decoration> from { e } { e.decorations }
 
+/// As `CodeEditor.set_diagnostics`.
 fn CodeEditor.set_decorations(mut e: CodeEditor, move marks: Marks<Decoration>) {
+    marks.clip(e.text())
     e.decorations = move marks
     e.counts.marks += 1
 }

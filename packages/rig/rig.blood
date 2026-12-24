@@ -1,0 +1,110 @@
+/// An app without a platform, driven by what a user does. `testing` drives one with a platform.
+namespace rig
+
+/// The app under test: its state with the two functions of every app.
+pub trait App<Msg> {
+    fn draw(s: Self, mut v: native.View<Msg>);
+    fn on(mut s: Self, move msg: Msg, mut cx: native.Cx<Msg>);
+}
+
+pub struct Rig<S, Msg> {
+    pub app: native.Session<S, Msg>
+    now: f64 = 0.0
+    /// Where the platform would have put the focus.
+    pub focus: Option<u64> = .None
+    /// Everything asked of the platform so far.
+    pub asked: Vec<native.Command> = []
+}
+
+/// Starts `state` in a window of `env`'s size. Provide a `native.Gauge` to measure texts, such as
+/// `native.Gauge.Estimate`.
+pub fn start<S: App<Msg>, Msg: Storable>(move state: S, env: native.Env = native.Env {}) -> Rig<S, Msg> needs { native.Gauge } {
+    let r = Rig<S, Msg> { app: native.Session.new<S, Msg>(move state, env) }
+    r.signal(.Env(env))
+    move r
+}
+
+/// Hands the app one signal, and moves the focus where the app wants it, as a platform does.
+pub fn Rig.signal<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, move s: native.Signal) needs { native.Gauge } {
+    let waiting: Vec<native.Signal> = [move s]
+    while !waiting.is_empty() {
+        let next = try { waiting.remove(0)? } catch { NotFound { .. } => break }
+        r.now += 1.0
+        let u = r.app.handle(move next, r.now, { s, mut v => App.draw(s, mut v) }, { mut s, move m, mut cx => App.on(mut s, move m, mut cx) })
+        for c in u.commands {
+            if c is .Focus(id) { for e in refocus(mut r.focus, id) { waiting.push(.Input(native.Event { id: e.0, input: .Focus { on: e.1, visible: e.1 } })) } }
+            r.asked.push(c.clone())
+        }
+    }
+}
+
+/// Lets `ms` milliseconds pass: what is due by then happens, one step at a time.
+pub fn Rig.wait<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, ms: f64) needs { native.Gauge } {
+    let end = r.now + ms
+    for _i in 0..10000u64 {
+        let left = r.app.patience(r.now)
+        if left < 0.0 || r.now + left > end { break }
+        r.now += left
+        r.signal(.Idle)
+        let _ = r.app.catch_up(r.now, { s, mut v => App.draw(s, mut v) }, { mut s, move m, mut cx => App.on(mut s, move m, mut cx) })
+    }
+    if end > r.now { r.now = end }
+}
+
+/// Which nodes hear that the focus moved to `id`, and whether they have it now.
+priv fn refocus(mut focus: Option<u64>, id: u64) -> Vec<(u64, bool)> {
+    let was = std.mem.replace(mut focus, .Some(id))
+    if was is .Some(old) { [(old, false), (id, true)] } else { [(id, true)] }
+}
+
+/// The user moves the focus to the node `id`.
+pub fn Rig.move_focus<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, id: u64) needs { native.Gauge } {
+    for e in refocus(mut r.focus, id) { r.send(e.0, .Focus { on: e.1, visible: e.1 }) }
+}
+
+pub fn Rig.send<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, id: u64, move input: native.Input) needs { native.Gauge } {
+    r.signal(.Input(native.Event { id, input: move input }))
+}
+
+/// Presses the node with this path of keys, which must be there.
+pub fn Rig.press<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, path: [str]) needs { native.Gauge } {
+    assert r.shows(path)
+    r.send(native.id(path), .Press {})
+}
+
+/// Presses a key, named as in `native.Key`, where the focus is or else on the page.
+pub fn Rig.key<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, key: str, mods: u32 = 0) needs { native.Gauge } {
+    let types = key.len() == 1 && (mods == 0 || mods == native.SHIFT)
+    r.send(r.focus ?? native.ROOT, .Key(native.Key { key: key.clone(), text: if types { key.clone() } else { "" }, mods }))
+}
+
+pub fn Rig.shows<S, Msg>(r: Rig<S, Msg>, path: [str]) -> bool { r.app.scene.find(native.id(path)).is_some() }
+
+/// The texts on screen, from first to last.
+pub fn Rig.texts<S, Msg>(r: Rig<S, Msg>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in r.app.scene.nodes {
+        if n.content is .Text(t) { for s in t.spans { out.push(s.text.clone()) } }
+        if n.content is .Field(f) { out.push(f.text.clone()) }
+    }
+    move out
+}
+
+pub fn Rig.has_text<S, Msg>(r: Rig<S, Msg>, text: str) -> bool {
+    for t in r.texts() { if t == text { return true } }
+    false
+}
+
+/// What screen readers are told about the node with this path.
+pub fn Rig.access<S, Msg>(r: Rig<S, Msg>, path: [str]) -> native.Access {
+    match r.app.scene.find(native.id(path)) { .Some(i) => r.app.scene.nodes[i].access.clone(), .None => native.Access {} }
+}
+
+/// The first node with this role and spoken label.
+pub fn Rig.labelled<S, Msg>(r: Rig<S, Msg>, role: native.Role, label: str) -> Option<u64> {
+    for n in r.app.scene.nodes { if n.access.role == role && n.access.label == label { return .Some(n.id) } }
+    .None
+}
+
+/// Where the node with this path stands in the window.
+pub fn Rig.frame<S, Msg>(r: Rig<S, Msg>, path: [str]) -> layout.Rect { r.app.scene.mem.bounds_of(native.id(path)) ?? layout.Rect {} }

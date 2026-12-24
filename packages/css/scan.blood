@@ -1,0 +1,277 @@
+// Ported from nsh crates/nsh-core/src/css.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Reads CSS value syntax into the types of `style` and `layout`, and into richer types of its own
+/// where those hold less than CSS says (`css.Gradient`, `css.Filter`, `css.Clip`, `css.Step`).
+///
+/// - `css.apply(mut s, "padding: 4px 8px; color: tomato")` sets a whole declaration list.
+/// - `css.color`, `css.length`, `css.gradients`, `css.shadows`, `css.transform`, `css.transitions`,
+///   `css.font`, `css.track_list`, ... read one value. They return `.None` for anything that is not
+///   valid.
+/// - `css.coords`, `css.mix`, `css.contrast` and the methods of `css.Hsl` work on colors.
+///
+/// Lengths come out in points: `px` and plain numbers are points, `1pt` is 4/3 of one and `1rem`
+/// is `css.REM` of them. Units that need a screen or a font to resolve (`vw`, `ch`) are refused.
+namespace css
+
+/// Points in one `rem`.
+pub const REM: f64 = 16.0
+
+/// Lengths are drawn as 32-bit floats, so a larger number is no length.
+priv const LARGEST: f64 = 3.4028234663852886e38
+
+priv fn fits(x: f64) -> bool { x.abs() <= LARGEST }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// Compares without regard to ASCII case. `lower` is in lower case.
+priv fn is_word(s: str, lower: str) -> bool { std.text.eq_ignore_ascii_case(s, lower) }
+
+priv fn index_of(s: str, needle: str) -> Option<u64> { (try s.find(needle)).ok() }
+
+/// The text before a trailing `unit`, in any case.
+priv fn before_unit(s: str, unit: str) -> Option<view str> from { s } {
+    if s.len() < unit.len() { return .None }
+    let at = s.len() - unit.len()
+    let bytes: [u8] = s
+    if !std.bytes.eq_ignore_ascii_case(bytes, at, s.len(), unit) { return .None }
+    .Some(s[0..at])
+}
+
+/// Splits at `sep` where it is outside of parentheses and brackets, and trims the parts.
+pub fn split(s: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '(' || b == '[' {
+            depth += 1
+        } else if b == ')' || b == ']' {
+            depth -= 1
+        } else if b == sep && depth == 0 {
+            parts.push(s[start..i].trim())
+            start = i + 1
+        }
+    }
+    parts.push(s[start..s.len()].trim())
+    parts
+}
+
+/// Splits at white space, keeping functions and bracketed names whole.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    let open = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_space(b) && depth == 0 {
+            if open { out.push(s[start..i].clone()) }
+            open = false
+            continue
+        }
+        if b == '(' || b == '[' { depth += 1 }
+        if b == ')' || b == ']' { depth -= 1 }
+        if !open {
+            start = i
+            open = true
+        }
+    }
+    if open { out.push(s[start..s.len()].clone()) }
+    out
+}
+
+/// `name(args)` as its two parts.
+priv fn call(s: str) -> Option<(str, str)> {
+    let open = index_of(s, "(")?
+    if !s.ends_with(")") { return .None }
+    .Some((s[0..open].clone(), s[open + 1..s.len() - 1].clone()))
+}
+
+/// The words of `words` from `from` on, as one string.
+priv fn join(words: Vec<str>, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to {
+        if i > from { out.push(" ") }
+        out.push(words[i])
+    }
+    out
+}
+
+/// A finite number.
+pub fn number(s: str) -> Option<f64> {
+    let x = (try std.num.parse_f64(s.trim_view())).ok()?
+    if fits(x) { .Some(x) } else { .None }
+}
+
+priv fn scaled(s: str, by: f64) -> Option<f64> {
+    let x = number(s)? * by
+    if fits(x) { .Some(x) } else { .None }
+}
+
+/// A length in points: `12px`, `9pt`, `1.5rem`, or a plain number of points.
+pub fn length(s: str) -> Option<f64> {
+    let t = s.trim()
+    if before_unit(t, "px") is .Some(n) { return number(n) }
+    if before_unit(t, "pt") is .Some(n) { return scaled(n, 4.0 / 3.0) }
+    if before_unit(t, "rem") is .Some(n) { return scaled(n, REM) }
+    number(t)
+}
+
+/// An angle in degrees: `90deg`, `100grad`, `1.5rad`, `0.25turn`, or `0`.
+pub fn angle(s: str) -> Option<f64> {
+    let t = s.trim()
+    if before_unit(t, "deg") is .Some(n) { return number(n) }
+    if before_unit(t, "grad") is .Some(n) { return scaled(n, 0.9) }
+    if before_unit(t, "rad") is .Some(n) { return scaled(n, 180.0 / std.f64.PI) }
+    if before_unit(t, "turn") is .Some(n) { return scaled(n, 360.0) }
+    if number(t)? == 0.0 { .Some(0.0) } else { .None }
+}
+
+/// A number or a percentage, as a factor: `0.5` and `50%` are both `0.5`.
+pub fn amount(s: str) -> Option<f64> {
+    let t = s.trim()
+    if before_unit(t, "%") is .Some(n) { return Option.Some(number(n)? / 100.0) }
+    number(t)
+}
+
+/// A length plus a fraction of some box, as in `calc(100% - 16px)`.
+@derive(Copy, Eq, Show)
+pub struct Offset {
+    pub px: f64 = 0.0
+    pub fraction: f64 = 0.0
+}
+
+/// The offset in points, in a box that is `whole` long.
+pub fn Offset.resolve(o: Offset, whole: f64) -> f64 { o.px + o.fraction * whole }
+
+/// A length or a percentage, also inside `calc()`.
+pub fn offset(s: str) -> Option<Offset> {
+    let t = s.trim()
+    if t.starts_with("calc(") {
+        let calc = Calc { s: t }
+        let .Some(.Length(o)) = calc.value() else { return .None }
+        if calc.at != calc.s.len() || !fits(o.px) || !fits(o.fraction) { return .None }
+        return .Some(o)
+    }
+    if before_unit(t, "%") is .Some(n) { return Option.Some(Offset { fraction: number(n)? / 100.0 }) }
+    .Some(Offset { px: length(t)? })
+}
+
+/// A length for the layout: points, a percentage, or `auto`. `calc()` works where it comes down to
+/// one of the two, because the layout has no sums.
+pub fn size(s: str) -> Option<layout.Length> {
+    if is_word(s.trim_view(), "auto") { return .Some(.Auto) }
+    let o = offset(s)?
+    if o.px != 0.0 && o.fraction != 0.0 { return .None }
+    .Some(if before_unit(s.trim_view(), "%") is .Some(_) || o.fraction != 0.0 { .Percent(o.fraction) } else { .Px(o.px) })
+}
+
+@derive(Copy) priv enum Term { Number(f64), Length(Offset) }
+
+/// A `calc()` expression that is being read.
+priv struct Calc {
+    s: str
+    at: u64 = 0
+    depth: u64 = 0
+}
+
+priv const CALC_DEPTH: u64 = 32
+
+priv fn Calc.skip_space(mut c: Calc) -> bool {
+    let from = c.at
+    while c.at < c.s.len() && is_space(c.s.byte(c.at)) { c.at += 1 }
+    c.at > from
+}
+
+priv fn Calc.peek(c: Calc) -> u8 { if c.at < c.s.len() { c.s.byte(c.at) } else { 0 } }
+
+/// `+` and `-` need white space on both sides: `100% -8px` is not a difference.
+priv fn Calc.sum(mut c: Calc) -> Option<Term> {
+    let sum = c.product()?
+    loop {
+        let spaced = c.skip_space()
+        let op = c.peek()
+        if op != '+' && op != '-' { return .Some(sum) }
+        c.at += 1
+        if !spaced || !is_space(c.peek()) { return .None }
+        let sign: f64 = if op == '-' { -1.0 } else { 1.0 }
+        let next = c.product()?
+        if sum is .Number(a) && next is .Number(b) {
+            sum = .Number(a + sign * b)
+        } else if sum is .Length(a) && next is .Length(b) {
+            sum = .Length(Offset { px: a.px + sign * b.px, fraction: a.fraction + sign * b.fraction })
+        } else {
+            return .None
+        }
+    }
+}
+
+priv fn times(o: Offset, by: f64) -> Offset { Offset { px: o.px * by, fraction: o.fraction * by } }
+
+priv fn Calc.product(mut c: Calc) -> Option<Term> {
+    let product = c.value()?
+    loop {
+        let from = c.at
+        c.skip_space()
+        let op = c.peek()
+        if op != '*' && op != '/' {
+            c.at = from
+            return .Some(product)
+        }
+        c.at += 1
+        let next = c.value()?
+        if op == '/' {
+            let .Number(by) = next else { return .None }
+            if by == 0.0 { return .None }
+            next = .Number(1.0 / by)
+        }
+        if product is .Number(a) && next is .Number(b) {
+            product = .Number(a * b)
+        } else if product is .Length(a) && next is .Number(b) {
+            product = .Length(times(a, b))
+        } else if product is .Number(a) && next is .Length(b) {
+            product = .Length(times(b, a))
+        } else {
+            return .None
+        }
+    }
+}
+
+priv fn Calc.value(mut c: Calc) -> Option<Term> {
+    c.skip_space()
+    let rest: view str = c.s[c.at..c.s.len()]
+    let open: u64 = if rest.starts_with("calc(") { 5 } else if rest.starts_with("(") { 1 } else { 0 }
+    if open > 0 {
+        if c.depth == CALC_DEPTH { return .None }
+        c.depth += 1
+        c.at += open
+        let sum = c.sum()?
+        c.skip_space()
+        if c.peek() != ')' { return .None }
+        c.at += 1
+        c.depth -= 1
+        return .Some(sum)
+    }
+    let from = c.at
+    while c.at < c.s.len() {
+        let b = c.s.byte(c.at)
+        if is_space(b) || b == '*' || b == '/' || b == '(' || b == ')' { break }
+        c.at += 1
+    }
+    let word = c.s[from..c.at].clone()
+    if number(word) is .Some(n) { return .Some(.Number(n)) }
+    if before_unit(word, "%") is .Some(n) { return Option.Some(.Length(Offset { fraction: number(n)? / 100.0 })) }
+    .Some(.Length(Offset { px: length(word)? }))
+}
+
+/// One to four values as `margin` spreads them: top, right, bottom, left (or, for corners, from the
+/// top left clockwise).
+priv fn sides<T: std.Clone>(v: Vec<T>) -> Option<Vec<T>> {
+    let n = v.len()
+    if n == 0 || n > 4 { return .None }
+    let right = if n > 1 { 1u64 } else { 0u64 }
+    let bottom = if n > 2 { 2u64 } else { 0u64 }
+    let left = if n > 3 { 3u64 } else { right }
+    .Some([v[0].clone(), v[right].clone(), v[bottom].clone(), v[left].clone()])
+}

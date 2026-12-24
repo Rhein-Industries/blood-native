@@ -104,7 +104,13 @@ pub struct Scene {
     pub nodes: Vec<Node>
     pub mem: Memory
     priv sizes: Sizes
+    /// The open overlays that took the focus, and where it was before.
+    priv holders: Vec<Holder> = []
+    /// Where the focus belongs after the last update, if that changed it.
+    priv focus_on: Option<u64> = .None
 }
+
+@derive(Copy) priv struct Holder { overlay: u64, before: u64 }
 
 /// What one update leads to.
 pub struct Update { pub ops: Vec<Op>, pub commands: Vec<Command>, pub quit: bool = false }
@@ -268,7 +274,92 @@ pub fn Scene.render<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View
     s.place(mut nodes)
     let ops = diff(s.nodes, nodes)
     s.nodes = move nodes
+    s.follow_overlays()
     move ops
+}
+
+/// Whether the node `id` is `around` or was declared somewhere inside it.
+pub fn Scene.is_inside(s: Scene, id: u64, around: u64) -> bool {
+    let at = id
+    while at != 0 {
+        if at == around { return true }
+        at = match s.find(at) { .Some(i) => s.nodes[i].owner, .None => 0 }
+    }
+    false
+}
+
+/// The nodes inside `around` that Tab reaches, in the order they were declared.
+pub fn Scene.stops(s: Scene, around: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in s.nodes {
+        if n.wants & DISABLED != 0 { continue }
+        let stop = match n.content {
+            .Control(c) => !(c.kind is .Progress | .Spinner)
+            _ => n.wants & (FOCUSABLE | TAB_STOP) == FOCUSABLE | TAB_STOP
+        }
+        if stop && s.is_inside(n.id, around) { out.push(n.id) }
+    }
+    out
+}
+
+/// Moves the focus into an overlay that takes it, and back once that is gone.
+priv fn Scene.follow_overlays(mut s: Scene) {
+    let focused = s.mem.focused()
+    let back: Option<u64> = .None
+    let open: Vec<Holder> = []
+    for h in s.holders {
+        if s.find(h.overlay).is_some() { open.push(h) } else if back.is_none() { back = .Some(h.before) }
+    }
+    let into: Option<u64> = .None
+    for n in s.nodes {
+        if n.wants & (MODAL | TAKES_FOCUS) == 0 { continue }
+        let known = false
+        for h in open { if h.overlay == n.id { known = true } }
+        if known { continue }
+        open.push(Holder { overlay: n.id, before: into ?? focused ?? back ?? 0 })
+        into = .Some(n.id)
+    }
+    s.holders = move open
+    if into is .Some(overlay) {
+        s.focus_on = .Some(s.stops(overlay).get(0) ?? overlay)
+    } else if back is .Some(id) && focused.is_none() && s.find(id).is_some() {
+        s.focus_on = back
+    }
+}
+
+/// While a modal overlay is open Tab goes round inside it, whatever the platform would do.
+priv fn Scene.tab(mut s: Scene, back: bool) {
+    let modal: u64 = 0
+    for n in s.nodes { if n.wants & MODAL != 0 { modal = n.id } }
+    if modal == 0 { return }
+    let stops = s.stops(modal)
+    if stops.is_empty() { return }
+    let n = stops.len()
+    let next = if back { n - 1 } else { 0 }
+    if s.mem.focused() is .Some(id) {
+        for i in 0..n { if stops[i] == id { next = if back { (i + n - 1) % n } else { (i + 1) % n } } }
+    }
+    s.focus_on = .Some(stops[next])
+}
+
+/// What components asked the platform for in the updates since the last call, and where the focus
+/// goes if an overlay opened or closed.
+pub fn Scene.asked(mut s: Scene) -> Vec<Command> {
+    let out = std.mem.take(mut s.mem.asked)
+    let to = std.mem.replace(mut s.focus_on, .None)
+    if to is .Some(id) && !moves_focus(out) { out.push(.Focus(id)) }
+    move out
+}
+
+/// Adds what components asked for to `u`. If the app moved the focus itself, that stands.
+pub fn Scene.add_asked(mut s: Scene, mut u: Update) {
+    let settled = moves_focus(u.commands)
+    for c in move s.asked() { if !(settled && c is .Focus(_)) { u.commands.push(move c) } }
+}
+
+priv fn moves_focus(commands: Vec<Command>) -> bool {
+    for c in commands { if c is .Focus(_) | .Blur { return true } }
+    false
 }
 
 /// Records what the user already changed on screen. The next diff then corrects the view if the
@@ -310,11 +401,18 @@ pub fn Scene.send<S, Msg: Storable>(
     }
     // Keys pressed while nothing has the focus belong to the page as a whole.
     if event.id == ROOT { for n in s.nodes { if n.owner == ROOT { path.push(n.id) } } }
+    let tab: Option<bool> = match event.input {
+        .Key(k) if k.down && k.key == "Tab" && (k.mods == 0 || k.mods == SHIFT) => .Some(k.mods == SHIFT)
+        _ => .None
+    }
     let v = View.new<Msg>(std.mem.replace(mut s.mem, Memory.new()), .Some(move event), move path)
     draw(state, mut v)
+    let unused = v.event.is_some()
     let (_, mem, sent) = View.finish(move v)
     s.mem = move mem
-    s.deliver(move sent, mut state, draw, on, mut later)
+    let u = s.deliver(move sent, mut state, draw, on, mut later)
+    if unused && tab is .Some(back) { s.tab(back) }
+    u
 }
 
 /// Hands messages to `on` and draws the result.

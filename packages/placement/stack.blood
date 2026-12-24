@@ -1,0 +1,273 @@
+// Ported from nsh crates/nsh-core/src/core/overlay.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The popups and dialogs that are open: which is on top, and which one a press, Escape, a scroll or
+/// a focus move closes. The stack only says so; closing is up to the owner of the popup, which may
+/// refuse. Layers, triggers and windows are named by ids of the caller's choice. A layer and a
+/// trigger must not share one, since both appear in the paths below.
+namespace placement
+
+/// What a press outside a popup does to it.
+@derive(Copy, Eq, Show) pub enum OnPress {
+    /// It hears nothing of it.
+    Ignore
+    /// It is told, but means to stay: a secondary click outside still opens the menu under it.
+    Tell
+    /// It closes. A secondary click outside does only that.
+    Close
+}
+
+/// Which keys close a popup.
+@derive(Copy, Eq, Show) pub enum OnEscape {
+    Ignore
+    /// Escape, but not Android's back button.
+    EscapeOnly
+    /// Escape and back.
+    Close
+}
+
+/// What scrolling its anchor does to a popup.
+@derive(Copy, Eq, Show) pub enum OnScroll {
+    /// It follows its anchor.
+    Follow
+    /// It follows, and closes once nothing of the anchor shows (a submenu's row).
+    CloseWhenHidden
+    /// It closes at once (a menu opened at the pointer). nsh has no such popup.
+    Close
+}
+
+/// One popup or dialog of a stack.
+@derive(Copy, Eq) pub struct Layer {
+    pub id: u64
+    /// The layer it was opened from. It closes with it, and a press in it is no press outside that.
+    pub parent: Option<u64> = .None
+    /// The view that opens it, whose own press toggles it: no press outside. Not for a popup placed
+    /// against a view that does not open it.
+    pub trigger: Option<u64> = .None
+    pub window: u64 = 0
+    /// Keeps presses and keys from everything under it in its window, and stays above popups that
+    /// open there later.
+    pub dialog: bool = false
+    pub on_press: OnPress = .Close
+    pub on_escape: OnEscape = .Close
+    pub on_scroll: OnScroll = .Follow
+    /// Closes when the keyboard focus leaves it. Off in nsh's popovers.
+    pub close_on_blur: bool = false
+    /// Under a finger a press outside lands on a clear backdrop that covers everything below: it
+    /// closes this popup only and does nothing else. Off for a popup that only looks (a hover card).
+    pub backdrop: bool = true
+}
+
+@derive(Copy) priv struct Shown { layer: Layer, closing: bool = false, had_focus: bool = false }
+
+/// The open popups and dialogs of an app, in all its windows.
+pub struct Stack {
+    /// From the bottom up.
+    priv layers: Vec<Shown> = []
+}
+
+/// What pressed.
+@derive(Copy, Eq, Show) pub enum Pointer { Primary, Secondary, Touch }
+
+/// What a press did to the popups it was outside of.
+pub struct Pressed {
+    /// The layers it was outside of, the top one first. Those with `OnPress.Close` close.
+    pub told: Vec<u64>
+    /// It did only that: nothing under the popups is pressed and no context menu opens.
+    pub taken: bool
+}
+
+/// The places from `high - 1` down to `low`.
+priv fn from_top(low: u64, high: u64) -> Vec<u64> { [high - 1 - i for i in 0..high - low] }
+
+priv fn Stack.at(s: Stack, id: u64) -> Option<u64> {
+    for i in 0..s.layers.len() { if s.layers[i].layer.id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether `id` is on the stack, closing or not.
+pub fn Stack.has(s: Stack, id: u64) -> bool { s.at(id).is_some() }
+
+/// Whether `id` is on its way out: shown still, but taking no presses and no keys.
+pub fn Stack.is_closing(s: Stack, id: u64) -> bool { if s.at(id) is .Some(i) { s.layers[i].closing } else { false } }
+
+/// The ids from the bottom up, the order to draw them in.
+pub fn Stack.order(s: Stack) -> Vec<u64> { [l.layer.id for l in s.layers] }
+
+/// The z-order of `id`: 1 for the bottom layer, 0 when it is not there.
+pub fn Stack.z(s: Stack, id: u64) -> i32 { if s.at(id) is .Some(i) { i.to_i32() + 1 } else { 0 } }
+
+/// Whether `id` is `outer` or was opened from it, however deep.
+pub fn Stack.is_within(s: Stack, id: u64, outer: u64) -> bool {
+    let at: Option<u64> = .Some(id)
+    // A chain is never longer than the stack; one that goes in circles ends too.
+    for _ in 0..s.layers.len() + 1 {
+        let .Some(here) = at else { return false }
+        if here == outer { return true }
+        at = if s.at(here) is .Some(i) { s.layers[i].layer.parent } else { .None }
+    }
+    false
+}
+
+/// Shows a layer above the others, but below the dialogs that are above its parent. Opening one that
+/// is there takes on its new settings, keeps its place and takes it back if it was closing.
+pub fn Stack.open(mut s: Stack, layer: Layer) {
+    if s.at(layer.id) is .Some(i) {
+        s.layers[i].layer = layer
+        s.layers[i].closing = false
+        return
+    }
+    let to = s.layers.len()
+    if !layer.dialog {
+        let floor = s.dialog_of(layer.parent)
+        for i in floor..to {
+            let l = s.layers[i].layer
+            if l.dialog && l.window == layer.window {
+                to = i
+                break
+            }
+        }
+    }
+    s.layers.push(Shown { layer })
+    for i in from_top(to, s.layers.len() - 1) { s.layers.swap(i, i + 1) }
+}
+
+/// The place after the dialog that `id` is in: 0 when it is in none.
+priv fn Stack.dialog_of(s: Stack, id: Option<u64>) -> u64 {
+    let at = id
+    for _ in 0..s.layers.len() {
+        let .Some(here) = at else { return 0 }
+        let .Some(i) = s.at(here) else { return 0 }
+        if s.layers[i].layer.dialog { return i + 1 }
+        at = s.layers[i].layer.parent
+    }
+    0
+}
+
+/// Sends `id` and what was opened from it on their way out. Returns those that were open, the top
+/// one first. Call [[Stack.remove]] when their exit is over, or at once when they have none.
+pub fn Stack.close(mut s: Stack, id: u64) -> Vec<u64> {
+    let gone: Vec<u64> = []
+    for i in from_top(0, s.layers.len()) {
+        let here = s.layers[i].layer.id
+        if s.layers[i].closing || !s.is_within(here, id) { continue }
+        gone.push(here)
+        s.layers[i].closing = true
+    }
+    gone
+}
+
+/// Takes `id` off the stack, with what was opened from it.
+pub fn Stack.remove(mut s: Stack, id: u64) {
+    let gone = [l.layer.id for l in s.layers if s.is_within(l.layer.id, id)]
+    s.layers.retain(|l| !gone.contains(l.layer.id))
+}
+
+/// The lowest layer of `window` that takes input: its top dialog that is not closing, or 0.
+priv fn Stack.reachable(s: Stack, window: u64) -> u64 {
+    for i in from_top(0, s.layers.len()) {
+        let l = s.layers[i]
+        if l.layer.dialog && !l.closing && l.layer.window == window { return i }
+    }
+    0
+}
+
+/// Whether what `path` holds is in `id` or in something opened from it.
+pub fn Stack.holds(s: Stack, id: u64, path: Vec<u64>) -> bool {
+    for p in path { if s.has(p) && s.is_within(p, id) { return true } }
+    false
+}
+
+priv fn has_id(path: Vec<u64>, id: Option<u64>) -> bool {
+    if id is .Some(x) { path.contains(x) } else { false }
+}
+
+/// A press went down in `window`. `path` names the layers and triggers it hit, none for the plain
+/// window. What it was outside of is told; do nothing else with the press when it is `taken`.
+pub fn Stack.press(s: Stack, path: Vec<u64>, by: Pointer = .Primary, window: u64 = 0) -> Pressed {
+    let told: Vec<u64> = []
+    let taken = false
+    // The press hit a layer, so no backdrop below that caught it.
+    let landed = false
+    // The layer whose backdrop caught it: what is under that was not hit.
+    let caught: Option<u64> = .None
+    for i in from_top(s.reachable(window), s.layers.len()) {
+        let l = s.layers[i].layer
+        if s.layers[i].closing || l.window != window { continue }
+        if path.contains(l.id) {
+            landed = true
+            continue
+        }
+        let inside = if caught is .Some(c) { s.is_within(c, l.id) } else { s.holds(l.id, path) }
+        if inside { continue }
+        let finger = by == .Touch && l.backdrop
+        if l.dialog || (finger && l.on_press == .Close && caught.is_none() && !landed) {
+            if l.on_press != .Ignore && !taken { told.push(l.id) }
+            caught = .Some(l.id)
+            taken = true
+            continue
+        }
+        if finger || l.on_press == .Ignore || (caught.is_none() && has_id(path, l.trigger)) { continue }
+        told.push(l.id)
+        if by == .Secondary && l.on_press == .Close { taken = true }
+    }
+    Pressed { told: move told, taken }
+}
+
+/// A press went down where no view of the app is: beyond its windows, or in `window` beyond the
+/// root view. Returns the layers told, the top one first. Dialogs stay.
+pub fn Stack.press_beyond(s: Stack, window: Option<u64> = .None) -> Vec<u64> {
+    let told: Vec<u64> = []
+    for i in from_top(0, s.layers.len()) {
+        let l = s.layers[i].layer
+        if s.layers[i].closing || l.dialog || l.on_press == .Ignore || i < s.reachable(l.window) { continue }
+        if window is .Some(w) && w != l.window { continue }
+        told.push(l.id)
+    }
+    told
+}
+
+/// The layer that Escape closes in `window`: the top one that listens. Nothing under a dialog does.
+/// `captured` is the path of the focused view when that uses Escape itself: inside the layer it
+/// comes first.
+pub fn Stack.escape(s: Stack, captured: Vec<u64>, window: u64 = 0) -> Option<u64> {
+    for i in from_top(s.reachable(window), s.layers.len()) {
+        let l = s.layers[i].layer
+        if s.layers[i].closing || l.window != window || l.on_escape == .Ignore { continue }
+        return if s.holds(l.id, captured) { .None } else { .Some(l.id) }
+    }
+    .None
+}
+
+/// The layer that the back button closes in the main window, number 0. `None`: go back a page.
+pub fn Stack.back(s: Stack) -> Option<u64> {
+    for i in from_top(s.reachable(0), s.layers.len()) {
+        let l = s.layers[i].layer
+        if !s.layers[i].closing && l.window == 0 && l.on_escape == .Close { return .Some(l.id) }
+    }
+    .None
+}
+
+/// Scrolling moved the anchor of `id`: whether that closes it. `hidden` says that nothing of the
+/// anchor shows any more (see [[is_scrolled_away]]).
+pub fn Stack.scrolled(s: Stack, id: u64, hidden: bool) -> bool {
+    let .Some(i) = s.at(id) else { return false }
+    if s.layers[i].closing { return false }
+    match s.layers[i].layer.on_scroll { .Follow => false, .CloseWhenHidden => hidden, .Close => true }
+}
+
+/// The keyboard focus moved to the view at `path`. Returns the layers it left that close on that, the
+/// top one first. An empty path, the window having lost the focus, closes nothing.
+pub fn Stack.focus_moved(mut s: Stack, path: Vec<u64>) -> Vec<u64> {
+    let left: Vec<u64> = []
+    if path.is_empty() { return left }
+    for i in from_top(0, s.layers.len()) {
+        let l = s.layers[i].layer
+        let inside = s.holds(l.id, path)
+        if s.layers[i].had_focus && !inside && !has_id(path, l.trigger) {
+            s.layers[i].had_focus = false
+            if l.close_on_blur && !s.layers[i].closing { left.push(l.id) }
+        } else if inside {
+            s.layers[i].had_focus = true
+        }
+    }
+    left
+}

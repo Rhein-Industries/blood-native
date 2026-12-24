@@ -1,0 +1,194 @@
+// Ported from nsh crates/nsh-core/src/css.rs and color.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace css
+
+/// Reads a color: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, a name, `transparent`, `rgb()`, `hsl()`,
+/// `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()` or `color-mix()`.
+///
+/// The result is what an sRGB screen shows: a color out of its range is cut off per channel. Native
+/// Shell has no `hwb()`, `lab()`, `lch()` and `color()`. `currentColor` is no color by itself: see
+/// `with_current_color`.
+pub fn color(s: str) -> Option<style.Color> {
+    let t = s.trim()
+    if t.starts_with("#") { return hex_color(t[1..t.len()]) }
+    let .Some((name, args)) = call(t) else { return named(t) }
+    match std.text.ascii_lower_str(name.trim()) {
+        "rgb" | "rgba" => rgb_color(args)
+        "hsl" | "hsla" => hsl_color(args)
+        "hwb" => hwb_color(args)
+        "lab" => lab_color(args, .Lab)
+        "lch" => lab_color(args, .Lch)
+        "oklab" => lab_color(args, .Oklab)
+        "oklch" => lab_color(args, .Oklch)
+        "color" => space_color(args)
+        "color-mix" => color_mix(args)
+        _ => .None
+    }
+}
+
+/// Three, four, six or eight hex digits.
+priv fn hex_color(digits: view str) -> Option<style.Color> {
+    let n = digits.len()
+    if n > 8 { return .None }
+    let v: u32 = 0
+    for i in 0..n { v = (v << 4) | std.enc.hex_nibble(digits.byte(i))?.to_u32() }
+    match n {
+        3 | 4 => {
+            let full = if n == 3 { (v << 4) | 0xf } else { v }
+            let out: u32 = 0
+            for i in 0..4u32 { out |= (((full >> (4 * i)) & 0xf) * 0x11) << (8 * i) }
+            .Some(style.rgba(out))
+        }
+        6 => .Some(style.rgba((v << 8) | 0xff))
+        8 => .Some(style.rgba(v))
+        _ => .None
+    }
+}
+
+/// The arguments of a color function: three channels as written, and the alpha.
+priv struct Channels { c: Vec<str>, alpha: f64 }
+
+/// Reads `1 2 3 / 0.5`, `1 2 3 0.5` and the older `1, 2, 3, 0.5`. Without commas a channel may be
+/// `none`, which counts as zero.
+priv fn channels(args: str) -> Option<Channels> {
+    let slash = index_of(args, "/")
+    let main = if slash is .Some(i) { args[0..i].clone() } else { args.clone() }
+    let commas = main.contains(",")
+    let parts = if commas { split(main, ',') } else { main.split_whitespace() }
+    let written: Option<str> = if slash is .Some(i) { .Some(args[i + 1..args.len()].trim()) } else { .None }
+    if parts.len() == 4 && written is .None { written = parts.try_pop() }
+    if parts.len() != 3 { return .None }
+    let alpha = if written is .Some(a) { amount(or_zero(a, !commas))?.clamp(0.0, 1.0) } else { 1.0 }
+    .Some(Channels { c: [or_zero(p, !commas) for p in parts], alpha })
+}
+
+priv fn or_zero(channel: str, may_miss: bool) -> str {
+    if may_miss && is_word(channel, "none") { "0" } else { channel.clone() }
+}
+
+/// A number, or a percentage of `whole`.
+priv fn part_of(s: str, whole: f64) -> Option<f64> {
+    if before_unit(s, "%") is .Some(p) { .Some(number(p)? / 100.0 * whole) } else { number(s) }
+}
+
+/// Both `50%` and `50` are a half.
+priv fn percent(s: str) -> Option<f64> {
+    let x = number(before_unit(s, "%") ?? s)? / 100.0
+    .Some(x.clamp(0.0, 1.0))
+}
+
+/// An angle, or a number of degrees.
+priv fn hue(s: str) -> Option<f64> { if angle(s) is .Some(a) { .Some(a) } else { number(s) } }
+
+priv fn rgb_color(args: str) -> Option<style.Color> {
+    let x = channels(args)?
+    let r = part_of(x.c[0], 255.0)?
+    let g = part_of(x.c[1], 255.0)?
+    let b = part_of(x.c[2], 255.0)?
+    .Some(pack([r / 255.0, g / 255.0, b / 255.0], x.alpha))
+}
+
+priv fn hsl_color(args: str) -> Option<style.Color> {
+    let x = channels(args)?
+    .Some(pack(hsl_to_rgb(std.f64.rem_euclid(hue(x.c[0])?, 360.0), percent(x.c[1])?, percent(x.c[2])?), x.alpha))
+}
+
+priv fn hwb_color(args: str) -> Option<style.Color> {
+    let x = channels(args)?
+    .Some(pack(hwb_to_rgb(std.f64.rem_euclid(hue(x.c[0])?, 360.0), percent(x.c[1])?, percent(x.c[2])?), x.alpha))
+}
+
+/// Lightness is clamped, and a negative chroma is none.
+priv fn lab_color(args: str, space: Space) -> Option<style.Color> {
+    let x = channels(args)?
+    let (light, axis): (f64, f64) = match space {
+        .Lab => (100.0, 125.0)
+        .Lch => (100.0, 150.0)
+        _ => (1.0, 0.4)
+    }
+    let l = part_of(x.c[0], light)?.clamp(0.0, light)
+    let a = part_of(x.c[1], axis)?
+    let v: [f64; 3] = if space is .Lch | .Oklch { [l, a.max(0.0), hue(x.c[2])?] } else { [l, a, part_of(x.c[2], axis)?] }
+    .Some(Coords { space, v, alpha: x.alpha }.to_color())
+}
+
+/// `color(display-p3 1 0.5 0 / 0.5)`.
+priv fn space_color(args: str) -> Option<style.Color> {
+    let w = args.split_whitespace()
+    if w.len() == 0 || args.contains(",") { return .None }
+    let space = space_named(w[0])?
+    if space is .Hsl | .Hwb | .Lab | .Lch | .Oklab | .Oklch { return .None }
+    let x = channels(join(w, 1, w.len()))?
+    .Some(Coords { space, v: [amount(x.c[0])?, amount(x.c[1])?, amount(x.c[2])?], alpha: x.alpha }.to_color())
+}
+
+/// `in oklab, red 30%, blue`. Percentages that sum to less than 100% leave the rest transparent.
+priv fn color_mix(args: str) -> Option<style.Color> {
+    let parts = split(args, ',')
+    if parts.len() != 3 { return .None }
+    let how = mixing(parts[0])?
+    let (a, share_a) = mix_part(parts[1])?
+    let (b, share_b) = mix_part(parts[2])?
+    let p = share_a ?? (if share_b is .Some(q) { 1.0 - q } else { 0.5 })
+    let q = share_b ?? (1.0 - p)
+    let sum = p + q
+    if sum <= 0.0 { return .None }
+    let mixed = blend_coords(coords(a).to(how.space), coords(b).to(how.space), p / sum, how.hue)
+    mixed.alpha *= sum.min(1.0)
+    .Some(mixed.to_color())
+}
+
+/// A color with its share, `red 30%` or `30% red`.
+priv fn mix_part(s: str) -> Option<(style.Color, Option<f64>)> {
+    let w = words(s)
+    if w.len() == 1 { return .Some((color(w[0])?, .None)) }
+    if w.len() != 2 { return .None }
+    let (share, tint): (u64, u64) = if w[0].ends_with("%") { (0, 1) } else { (1, 0) }
+    let p = number(before_unit(w[share], "%")?)?
+    if p < 0.0 || p > 100.0 { return .None }
+    .Some((color(w[tint])?, .Some(p / 100.0)))
+}
+
+// currentColor.
+
+pub fn is_current_color(s: str) -> bool { is_word(s.trim_view(), "currentcolor") }
+
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '_' }
+
+/// Where the word `currentColor` stands next in `s`, at or after `from`.
+priv fn find_current_color(s: str, from: u64) -> Option<u64> {
+    let n: u64 = 12
+    let bytes: [u8] = s
+    let i = from
+    while i + n <= s.len() {
+        let here = std.bytes.eq_ignore_ascii_case(bytes, i, i + n, "currentcolor")
+            && (i == 0 || !is_name_byte(s.byte(i - 1)))
+            && (i + n == s.len() || !is_name_byte(s.byte(i + n)))
+        if here { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Whether a value needs the text color to be read, as `0 1px 2px currentColor` does.
+pub fn mentions_current_color(s: str) -> bool { find_current_color(s, 0) is .Some(_) }
+
+/// The value with each `currentColor` replaced by the text's color.
+pub fn with_current_color(s: str, text: style.Color) -> str {
+    let out = ""
+    let at: u64 = 0
+    while find_current_color(s, at) is .Some(i) {
+        out.push(s[at..i])
+        out.push(hex(text))
+        at = i + 12
+    }
+    out.push(s[at..s.len()])
+    out
+}
+
+/// `#RRGGBB`, or `#RRGGBBAA` for a color that is not opaque.
+pub fn hex(c: style.Color) -> str {
+    let out = "#"
+    let digits: u32 = if (c.rgba & 0xff) == 0xff { 6 } else { 8 }
+    for i in 0..digits { out.push_byte(std.enc.hex_digit_upper(((c.rgba >> (28 - 4 * i)) & 0xf).to_u64()) & 127) }
+    out
+}

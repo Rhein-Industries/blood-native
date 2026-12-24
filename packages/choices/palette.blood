@@ -1,0 +1,220 @@
+// Ported from nsh crates/nsh-base/src/command.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A command palette: a search field over the app's commands, with one of them highlighted.
+///
+/// The UI layer keeps a `Palette`, calls `update` with the app's props at each update, and passes
+/// it the keys while the search field (or the palette without one) has the keyboard focus. A
+/// choice is reported and the palette stays as it is; the app closes what it is in.
+namespace choices
+
+/// One command.
+@derive(Eq, Show) pub struct Command {
+    pub id: str
+    pub label: str
+    /// More words a query finds the command by. They are not shown.
+    pub keywords: Vec<str> = []
+    /// The section it is in. Commands next to each other with the same group share one header.
+    pub group: Option<str> = .None
+    /// The keys that run it elsewhere, as text to show. The palette does not bind them.
+    pub shortcut: Option<str> = .None
+    /// Shown, but it can be neither highlighted nor chosen.
+    pub disabled: bool = false
+    pub checked: bool = false
+}
+
+pub fn Command.new(id: str, label: str) -> Command { Command { id: id.clone(), label: label.clone() } }
+
+/// What the app says about a palette, at each update.
+pub struct Palette.Props {
+    pub commands: Vec<Command> = []
+    /// The query, when the app keeps it.
+    pub query: Option<str> = .None
+    /// The query at first, when the palette keeps it.
+    pub default_query: str = ""
+    /// There is a search field. Without one the palette takes the keyboard focus itself, and
+    /// letters jump to a label.
+    pub searchable: bool = true
+    /// The query hides the commands that do not match. Off, the app answers it with others.
+    pub filterable: bool = true
+    /// Lines stand between the sections.
+    pub separators: bool = true
+    /// The best matches come first: a word of the label starts with the query, then a word of a
+    /// keyword, then the rest. Not in nsh's palette, which keeps the app's order; the rule is that
+    /// of its emoji picker.
+    pub ranked: bool = false
+    /// Commands are still coming: the list is busy, and empty is no answer yet.
+    pub loading: bool = false
+}
+
+@derive(Eq, Show) pub enum Palette.Event {
+    /// The user chose the command with this id.
+    Select(str)
+    /// Another command is highlighted, or none. The first one is told at the first update.
+    HighlightChange(Option<str>)
+    /// The user typed this.
+    QueryChange(str)
+    /// Escape without a query: the app closes the palette.
+    Cancel
+}
+
+pub struct Palette {
+    priv props: Palette.Props
+    priv list: OptionList
+    priv own_query: str
+    /// The query that the highlight is for.
+    priv last_query: Option<str> = .None
+    /// The highlighted id the app knows of.
+    priv told: Option<str> = .None
+}
+
+pub fn Palette.new(move props: Palette.Props) -> Palette {
+    let p = Palette { list: OptionList.new([]), own_query: props.default_query.clone(), props: Palette.Props {} }
+    p.take(props)
+    p
+}
+
+/// Takes the app's props as they are now, which also answer the last events. New commands keep the
+/// highlighted one while it can be, and a new query highlights the first.
+pub fn Palette.update(mut p: Palette, move props: Palette.Props) -> Vec<Palette.Event> {
+    p.take(props)
+    p.news()
+}
+
+/// A key while the palette has the keyboard focus. Up, Down and the page keys move the highlight,
+/// Enter chooses it, and Escape clears the query and then cancels. Without a search field Home,
+/// End, letters and Space are the palette's too.
+pub fn Palette.key(mut p: Palette, press: Press) -> Reply<Palette.Event> {
+    let editing = p.props.searchable
+    if !editing {
+        if press.text() is .Some(text) { return p.typed(text, press.at) }
+        if press.key == Key.Space && press.is_plain() && !press.repeat && p.list.is_typing(press.at) {
+            return p.typed(" ", press.at)
+        }
+    }
+    if p.list.move_key(press, editing) { return Reply { events: p.news(), used: true } }
+    if !press.is_plain() { return Reply {} }
+    let events: Vec<Palette.Event> = match press.key {
+        _ if press.repeat => []
+        .Enter => p.accept()
+        .Space if !editing => p.accept()
+        .Escape => if editing && !p.query().is_empty() { p.edit("") } else { [.Cancel] }
+        _ => []
+    }
+    let used = press.key == Key.Enter || press.key == Key.Escape || (press.key == Key.Space && !editing)
+    Reply { events, used }
+}
+
+/// The user typed `text` in the search field: all that it holds now. An app that sets the query
+/// is waited for.
+pub fn Palette.edit(mut p: Palette, text: str) -> Vec<Palette.Event> {
+    if p.props.query.is_none() {
+        p.own_query = text.clone()
+        let _ = p.list.requery(p.searched())
+        p.aim()
+    }
+    let events: Vec<Palette.Event> = [.QueryChange(text.clone())]
+    events.append_move(p.news())
+    events
+}
+
+/// A press on option `item`'s row chooses that command. A disabled one takes none.
+pub fn Palette.press_item(p: Palette, item: u64) -> Vec<Palette.Event> {
+    if p.list.choosable(item) is .Some(id) { [.Select(id)] } else { [] }
+}
+
+/// The highlighted command is chosen: Enter, or a touch keyboard's return key.
+pub fn Palette.accept(p: Palette) -> Vec<Palette.Event> {
+    let .Some(item) = p.list.highlighted() else { return [] }
+    p.press_item(item)
+}
+
+/// Highlights the command with this id and brings it into view. `used` is false when it is not
+/// shown or disabled, and nothing changes.
+pub fn Palette.highlight(mut p: Palette, id: str) -> Reply<Palette.Event> {
+    let .Some(item) = position_of(p.list.items(), id) else { return Reply {} }
+    if !p.list.shown().is_enabled(item) { return Reply {} }
+    p.list.set_highlight(.Some(item), .Key)
+    Reply { events: p.news(), used: true }
+}
+
+/// The pointer is over command `item`, at `at`, and highlights it. The highlight stays when the
+/// pointer goes.
+pub fn Palette.hover(mut p: Palette, item: u64, at: layout.Point) -> Vec<Palette.Event> {
+    p.list.hover_keeping(item, at)
+    p.news()
+}
+
+/// The keyboard focus left the palette: letters typed later start a new string.
+pub fn Palette.blur(mut p: Palette) { p.list.stop_typing() }
+
+/// The list told which rows are wholly in view.
+pub fn Palette.set_in_view(mut p: Palette, rows: Option<RowSpan>) { p.list.set_in_view(rows) }
+
+/// Where to scroll for the highlighted command, once.
+pub fn Palette.take_scroll(mut p: Palette) -> Option<Scroll> { p.list.take_scroll() }
+
+/// What the search field holds.
+pub fn Palette.query(p: Palette) -> str { p.props.query.clone() ?? p.own_query.clone() }
+
+/// The highlighted command's id.
+pub fn Palette.highlighted(p: Palette) -> Option<str> {
+    let .Some(item) = p.list.highlighted() else { return .None }
+    .Some(p.props.commands[item].id.clone())
+}
+
+/// How many commands the query shows, disabled ones included.
+pub fn Palette.matched_count(p: Palette) -> u64 { p.list.shown().items.len() }
+
+/// Whether to say that nothing matches: no row shows and none is on its way.
+pub fn Palette.is_empty(p: Palette) -> bool { p.list.shown().rows.is_empty() && !p.props.loading }
+
+/// Whether screen readers hear that the list is busy.
+pub fn Palette.is_busy(p: Palette) -> bool { p.props.loading }
+
+pub fn Palette.commands(p: Palette) -> view Vec<Command> { p.props.commands }
+
+/// The rows and the highlight. An item is the command of the same index.
+pub fn Palette.list(p: Palette) -> view OptionList { p.list }
+
+priv fn Palette.take(mut p: Palette, move props: Palette.Props) {
+    p.props = props
+    let _ = p.list.set_ranked(p.props.ranked)
+    let items = [Item {
+        value: c.id.clone(), title: c.label.clone(), keywords: c.keywords.clone(), disabled: c.disabled, group: c.group.clone()
+    } for c in p.props.commands]
+    let _ = p.list.update(items, p.searched(), p.props.separators)
+    p.aim()
+}
+
+/// What the commands have to match: nothing unless the palette filters them.
+priv fn Palette.searched(p: Palette) -> str {
+    if p.props.searchable && p.props.filterable { p.query().trim() } else { "" }
+}
+
+/// Puts the highlight right after the rows changed. A new query highlights the first command; new
+/// commands keep the highlighted one while it can be.
+priv fn Palette.aim(mut p: Palette) {
+    let query = p.query()
+    let id = p.list.highlighted_value()
+    let first = p.last_query.is_none()
+    let reset = p.last_query != Option.Some(query.clone())
+    p.last_query = .Some(query)
+    let next: Option<u64> = .None
+    if !reset && id is .Some(id) && position_of(p.list.items(), id) is .Some(at) && p.list.shown().is_enabled(at) { next = .Some(at) }
+    if next.is_none() { next = p.list.shown().step(.None, .First) }
+    // The list starts at its top, so its first highlight needs no scrolling.
+    let by: By = if !first && (reset || next != p.list.highlighted()) { .Key } else { .Pointer }
+    p.list.set_highlight(next, by)
+}
+
+priv fn Palette.typed(mut p: Palette, text: str, at: u64) -> Reply<Palette.Event> {
+    p.list.type_text(text, at)
+    Reply { events: p.news(), used: true }
+}
+
+/// Tells of the highlight when it is another command's.
+priv fn Palette.news(mut p: Palette) -> Vec<Palette.Event> {
+    let now = p.highlighted()
+    if now == p.told { return [] }
+    p.told = now.clone()
+    [.HighlightChange(now)]
+}

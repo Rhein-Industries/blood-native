@@ -1,0 +1,194 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/view/controller.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What a pointer does to a document. The renderer says what is under it, everything else is here: selecting by
+/// letters, words and blocks, and dragging what is selected somewhere else.
+namespace richtext
+
+/// What of a document is under a pointer.
+@derive(Copy, Eq, Show) pub enum PointerHit {
+    /// A place in a text; `side` tells on which line it is where a line ends.
+    Text { pos: u64, side: Affinity = .Downstream }
+    /// A node itself, such as an image, or the space around what is in it.
+    Node { pos: u64 }
+}
+
+pub fn PointerHit.pos(h: PointerHit) -> u64 { match h { .Text { pos, .. } => pos, .Node { pos } => pos } }
+
+@derive(Copy, Eq, Show) pub struct PointerPress {
+    pub hit: PointerHit
+    /// How often it was pressed there: twice for a word, three times for a block.
+    pub clicks: u64 = 1
+    /// Goes on from what is selected, as with Shift.
+    pub extends: bool = false
+    /// Selects whole blocks once it goes over several, as with the Mod key.
+    pub by_blocks: bool = false
+    /// Drags a copy and leaves what is there: with Alt on Apple's systems, with Ctrl elsewhere.
+    pub copies: bool = false
+}
+
+/// What is dragged along, and where it comes from.
+@derive(Eq) priv struct Carried {
+    slice: Slice
+    moves: bool
+    source: Option<Range> = .None
+    /// What a press selects that does not go anywhere.
+    click: Option<Selection> = .None
+}
+
+/// A pointer that is held down. A renderer keeps it from the press to the release.
+@derive(Eq) pub struct PointerDrag {
+    /// What the press selected, which stays selected wherever the pointer goes.
+    priv start: Range
+    /// The node that was pressed.
+    priv node: Option<u64> = .None
+    priv unit: MoveUnit = .Char
+    priv by_blocks: bool = false
+    priv carried: Option<Carried> = .None
+    priv target: Option<u64> = .None
+}
+
+/// Whether it moves something instead of selecting.
+pub fn PointerDrag.is_carrying(d: PointerDrag) -> bool { d.carried is .Some(_) }
+
+/// Where what is carried would go now, for a mark there: a line between blocks, or a cursor in a text.
+pub fn PointerDrag.drop_at(d: PointerDrag) -> Option<u64> { d.target }
+
+/// A press. Selects what it is on, and returns what the pointer does until it is released. None when nothing there
+/// can be selected.
+pub fn Editor.press_pointer(mut e: Editor, press: PointerPress) -> Option<PointerDrag> {
+    let doc = e.doc().to_owned()
+    let pos = press.hit.pos()
+    if pos > doc.content.size { return .None }
+    if press.clicks == 1 && !press.extends && e.is_editable && carried_from(e.state(), press) is .Some((selection, click)) {
+        let _ = point_to(mut e, selection)
+        return .Some(PointerDrag {
+            start: Range { from: selection.from(), to: selection.to() }, node: if press.hit is .Node { .. } { .Some(pos) } else { .None },
+            carried: .Some(Carried { slice: selection.content(doc), moves: !press.copies, click }),
+        })
+    }
+    let node: Option<u64> = .None
+    let unit: MoveUnit = .Char
+    let selection = match press.hit {
+        .Node { pos: at } => {
+            node = .Some(at)
+            Selection.node_at(doc, at) ?? return .None
+        }
+        .Text { pos: at, side } => if press.clicks == 2 {
+            unit = .Word
+            e.state().word_at(at)
+        } else if press.clicks > 2 {
+            unit = .Block
+            e.state().block_at(at)
+        } else if press.extends { stretched(doc, e.state().selection(), at) } else { Selection.near(doc, at).with_affinity(side) }
+    }
+    let start = if press.extends && press.clicks == 1 { Range { from: e.state().selection().anchor(), to: e.state().selection().anchor() } } else { Range { from: selection.from(), to: selection.to() } }
+    let _ = point_to(mut e, selection)
+    .Some(PointerDrag { start, node, unit, by_blocks: press.by_blocks })
+}
+
+/// What a press drags, if it is on what is selected or on a node that may be dragged as it is, and what is selected
+/// when it goes nowhere.
+priv fn carried_from(s: EditorState, press: PointerPress) -> Option<(Selection, Option<Selection>)> {
+    let now = s.selection()
+    match press.hit {
+        .Node { pos } => {
+            if now is .Node { from, .. } && from == pos { return .Some((now, .None)) }
+            let n = s.doc().node_at(pos) ?? return .None
+            if !n.kind.is_draggable() { return .None }
+            let picked = Selection.node_at(s.doc(), pos) ?? return .None
+            .Some((picked, .None))
+        }
+        .Text { pos, side } => {
+            if !(now is .Text { .. }) || pos <= now.from() || pos >= now.to() { return .None }
+            .Some((now, .Some(Selection.cursor_at(pos).with_affinity(side))))
+        }
+    }
+}
+
+/// Starts to drag the block at a position by a handle beside it, and selects it. Pressed inside a selection over
+/// several blocks next to each other, all of them go along. None for a node in a text.
+pub fn Editor.press_handle(mut e: Editor, pos: u64) -> Option<PointerDrag> {
+    if !e.is_editable || pos > e.doc().content.size { return .None }
+    let doc = e.doc().to_owned()
+    let n = doc.node_at(pos) ?? return .None
+    if n.is_inline() { return .None }
+    let source = blocks_beside(doc, e.state().selection(), pos) ?? Range { from: pos, to: pos + n.size() }
+    let slice = (try doc.slice(source.from, source.to)).ok() ?? return .None
+    if source.to - source.from == n.size() && Selection.node_at(doc, pos) is .Some(picked) { let _ = point_to(mut e, picked) }
+    .Some(PointerDrag { start: source, carried: .Some(Carried { slice: Slice.new(slice.content, 0, 0), moves: true, source: .Some(source) }) })
+}
+
+/// The blocks that a selection goes over, when the one at `pos` is one of several.
+priv fn blocks_beside(doc: Node, s: Selection, pos: u64) -> Option<Range> {
+    if s.is_empty() { return .None }
+    let from = resolve_in(doc, s.from())
+    let range = from.block_range(resolve_in(doc, s.to())) ?? return .None
+    if range.depth != resolve_in(doc, pos).depth || range.end_index - range.start_index < 2 || pos < range.start || pos >= range.end { return .None }
+    .Some(Range { from: range.start, to: range.end })
+}
+
+/// The pointer went on. Selects up to it, or finds where what it carries would go: whole blocks go between those in
+/// `places`, by the height `y`, other content where the pointer is. True when something is to be drawn again.
+pub fn Editor.move_pointer(mut e: Editor, mut drag: PointerDrag, hit: PointerHit, y: f64 = 0.0, places: Vec<BlockPlace> = []) -> bool {
+    let doc = e.doc().to_owned()
+    let pos = hit.pos()
+    if pos > doc.content.size { return false }
+    // A press that wobbles is still a press on the node.
+    let is_on_node = drag.node is .Some(own) && is_at_node(doc, pos, own)
+    if drag.carried is .Some(carried) {
+        let target: Option<u64> = .None
+        if !(is_on_node && carried.moves) {
+            let slice: view Slice = carried.slice
+            let is_block = slice.open_start == 0 && slice.open_end == 0 && slice.content.first() is .Some(first) && first.is_block()
+            if is_block { target = block_target(doc, e.schema(), slice, y, places) }
+            if target is .None { target = drop_point(doc, e.schema(), pos, slice) }
+        }
+        let is_new = target != drag.target
+        drag.target = target
+        return is_new
+    }
+    if is_on_node && drag.node is .Some(own) { return point_to(mut e, Selection.node_at(doc, own) ?? return false) }
+    let there = match drag.unit { .Char => Selection.cursor_at(pos), .Word => e.state().word_at(pos), _ => e.state().block_at(pos) }
+    // What it started on stays selected, whichever way it goes.
+    let next = if there.from() < drag.start.from { selected(doc, drag.start.to, there.from()) } else { selected(doc, drag.start.from, std.num.max<u64>(there.to(), drag.start.to)) }
+    point_to(mut e, next)
+}
+
+/// Whether a place is that of a node, or right behind one in a text.
+priv fn is_at_node(doc: Node, pos: u64, node: u64) -> bool {
+    let n = doc.node_at(node) ?? return false
+    n.kind.is_selectable() && (pos == node || (n.is_inline() && pos == node + n.size()))
+}
+
+/// The pointer was released. Drops what it carries where that would go. True when anything changed.
+pub fn Editor.release_pointer(mut e: Editor, drag: PointerDrag) -> bool {
+    let carried = drag.carried ?? {
+        if !drag.by_blocks { return false }
+        let whole = e.state().selection().whole_blocks(e.doc()) ?? return false
+        return point_to(mut e, whole)
+    }
+    if drag.target is .Some(target) {
+        if !e.is_editable { return false }
+        let tr = e.state().plan_drop(carried.slice, target, carried.moves, carried.source) ?? return false
+        return give(mut e, move tr)
+    }
+    let click = carried.click ?? return false
+    point_to(mut e, click)
+}
+
+/// Selects something with the pointer. A click where the cursor is already leaves the marks that were chosen for what
+/// is typed next.
+priv fn point_to(mut e: Editor, selection: Selection) -> bool {
+    let now = e.state().selection()
+    if selection == now { return false }
+    let tr = e.tr()
+    if (try tr.set_selection(selection)) is .Err(_) { return false }
+    if selection.cursor() is .Some(at) && now.cursor() is .Some(before) && at == before { tr.set_stored_marks(e.state().stored_marks()) }
+    tr.meta.set(POINTER_META, .Bool(true))
+    give(mut e, move tr)
+}
+
+/// In the `meta` of a transaction that a pointer selected with.
+pub const POINTER_META: str = "pointer"
+
+/// Applies a transaction. True when something was applied.
+priv fn give(mut e: Editor, move tr: Transaction) -> bool { match (try e.apply(move tr)) { .Ok(done) => done.len() > 0, .Err(_) => false } }

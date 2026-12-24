@@ -611,14 +611,14 @@ static void crowd(void) {
 
 /* A user who presses, turns and types while the views under the pointer come and go. How many drags come of that
  * depends on how busy the computer is, so it goes on until there was one for each of `seeds`. */
-static void rough_hands(uint32_t seeds) {
+static void rough_hands(uint32_t first, uint32_t seeds) {
     static const guint keys[] = {GDK_KEY_Tab, GDK_KEY_Return, GDK_KEY_space, GDK_KEY_a, GDK_KEY_Escape, GDK_KEY_Down, GDK_KEY_End, GDK_KEY_Page_Up, GDK_KEY_BackSpace, GDK_KEY_F10, GDK_KEY_Menu, GDK_KEY_v};
     static const guint with[] = {0, 0, 0, GDK_KEY_Shift_L, GDK_KEY_Control_L};
     static struct { guint64 born; gboolean down; } hands[NODES];
     int stray = 0, events = 0, drags = 0;
     /* How much of it reaches the views depends on how busy the computer is, so there is more until it is enough. */
     for (uint32_t s = 0; s < seeds || (drags < (int)seeds && s < 3 * seeds); s++) {
-        g_rand_set_seed(dice, 20000 + s);
+        g_rand_set_seed(dice, first + s);
         begin(); tell(BN_OP_RESIZE); f32(500); f32(400); end();
         for (int i = 0; i < 40; i++) {
             begin();
@@ -659,7 +659,7 @@ static void input(void) {
     finger();
     keyboard();
     wheel();
-    rough_hands(30);
+    rough_hands(20000, 30);
 }
 
 /* ---- what is on the screen ---- */
@@ -747,17 +747,18 @@ static void pictures(void) {
  * drawing has to end, and soon. */
 static void extremes(void) {
     static const float sizes[] = {0, 0.001f, 100, 5e4f, 1e7f}, numbers[] = {1e-6f, 40, 5e4f, 1e7f};
-    static const char *const parts[] = {"nothing", "gradients", "radius", "border", "shadow", "outline", "blur", "transform", "drawing", "filters", "shape", "steps", "smooth corners", "backdrop"};
+    static const char *const parts[] = {"nothing", "gradients", "radius", "border", "shadow", "outline", "blur", "transform", "drawing", "filters", "shape", "steps", "smooth corners", "backdrop", "mask", "picture", "letters"};
+    int before = complaints, said = before;
     double worst = 0;
     int slow = 0;
     for (uint32_t part = 1; part < G_N_ELEMENTS(parts); part++) for (uint32_t i = 0; i < 5; i++) for (uint32_t k = 0; k < 4; k++) for (uint8_t kind = 0; kind < 6; kind++) {
         float w = sizes[i], x = numbers[k];
-        if (part != 1 && part != 3 && part != 8 && kind > 1) continue;
+        if (part != 1 && part != 3 && part != 8 && part < 14 && kind > 1) continue;
         begin();
-        create(1, 0, 0, part == 8 ? BN_KIND_CANVAS : BN_KIND_VIEW, 0);
+        create(1, 0, 0, part == 8 ? BN_KIND_CANVAS : part == 15 ? BN_KIND_IMAGE : part == 16 ? BN_KIND_TEXT : BN_KIND_VIEW, 0);
         tell(BN_OP_FRAME); u64(1); f32(5); f32(5); f32(w); f32(i % 2 ? w : 100); for (int n = 0; n < 4; n++) f32(0);
         tell(BN_OP_LOOK); u64(1);
-        u32(1u | (part == 1 ? 2u : part == 2 ? 4u : part == 3 ? 12u : part == 4 ? 20u : part == 5 ? 36u : part == 6 ? 512u : part == 7 ? 256u : part == 9 ? 0x4000u : part == 10 ? 0x20000u : part == 11 ? 0x180000u : part == 12 ? 0x200001cu : part == 13 ? 0x18000u : 0u));
+        u32(1u | (part == 1 ? 2u : part == 2 ? 4u : part == 3 ? 12u : part == 4 ? 20u : part == 5 ? 36u : part == 6 ? 512u : part == 7 ? 256u : part == 9 ? 0x4000u : part == 10 ? 0x20000u : part == 11 ? 0x180000u : part == 12 ? 0x200001cu : part == 13 ? 0x18000u : part == 14 ? 0x40000u : 0u));
         u32(0x3060c0ff);
         if (part == 1) { u16(1); u8(kind % 3); f32(x); f32(0.5f); f32(x); u8(kind > 2); u16(3); u32(0xff0000ff); f32(0); u32(0xff00ff); f32(k == 0 ? x : 0.5f); u32(0xffff); f32(1); }
         if (part >= 2 && part <= 5) for (int n = 0; n < 4; n++) f32(part == 2 || kind > 2 ? x : 8);
@@ -771,6 +772,12 @@ static void extremes(void) {
         if (part == 10) { u8(kind % 2); if (kind % 2) { u16(3); for (int n = 0; n < 12; n++) f32(n == 4 ? x : (float)n); } else for (int n = 0; n < 12; n++) f32(n % 2 ? 1 : x); }
         if (part == 11) { u16(2); u8((uint8_t)(6 + kind)); f32(x); u8(10); f32(x); f32(x); }
         if (part == 12) { for (int n = 0; n < 4; n++) f32(x); u8(0); for (int n = 0; n < 4; n++) f32(kind ? x : 2); for (int n = 0; n < 4; n++) u32(0x102030ff + (uint32_t)n * 0x20000000); u16(1); f32(2); f32(2); f32(4); f32(x); u32(0x80); u8(kind); }
+        if (part == 14) { u8(kind % 3); f32(kind % 3 == 1 && k % 2 ? 1 : x); f32(k ? x : 0.5f); f32(k == 1 ? -x : x); u8(kind > 2); u16(2); u32(0xff); f32(0); u32(0); f32(kind > 2 ? 0.1f : x); }
+        if (part == 15) { tell(BN_OP_CONTENT); u64(1); u32(1 + 4 + 4 + 4 + (uint32_t)strlen(DOT) + 17); u8(kind); u32(k % 2 ? 0xff : 0); f32(k ? 1 : x); str(DOT); f32(x); f32(kind % 2 ? x : 0.5f); f32(-x); f32(0); u8(kind > 2); }
+        if (part == 16) {
+            letters(1, 0, kind % 2, "letters");
+            u8(0); f32(1); u16(1); u32(0); u32(15); u32(0xff0000ff); u8(kind); f32(x); u8(1); f32(x); u16(1); f32(x); f32(x); f32(x); u32(0xff); u8(6); f32(x); f32(x); seal();
+        }
         if (part == 8) {
             tell(BN_OP_CONTENT); u64(1);
             guint at = out->len;
@@ -789,11 +796,39 @@ static void extremes(void) {
         drain(0);
         double took = bn_now() - from;
         worst = MAX(worst, took);
+        if (complaints > said) { fprintf(stderr, "      %s (%u) of %g on %g points\n", parts[part], kind, (double)x, (double)w); said = complaints; }
         if (took > 5000 && slow++ < 20) fprintf(stderr, "      %s (%u) of %g on %g points took %.0f ms\n", parts[part], kind, (double)x, (double)w, took);
         begin(); remove_it(1); end();
     }
     fprintf(stderr, "      the slowest took %.0f ms\n", worst);
     check(!slow, "views with senseless numbers are drawn in time");
+    check(complaints == before, "and what comes after them is drawn, too");
+}
+
+/* What is too large for the font library, by itself or by the views around it, is left out, and what comes after
+ * it is drawn all the same. */
+static void giant_letters(void) {
+    int before = complaints;
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); place(1, 0, 0, 400, 400); box(1, 0xffffffff, 0, 0, FALSE);
+    create(2, 1, 0, BN_KIND_VIEW, 0); place(2, 0, 0, 100, 100);
+    create(3, 2, 0, BN_KIND_VIEW, 0); place(3, 0, 0, 100, 100);
+    create(4, 3, 0, BN_KIND_TEXT, 0); place(4, 0, 0, 60, 40); letters_of(4, 0, FALSE, "Hg\xf0\x9f\x98\x80", 1000);
+    create(5, 1, 2, BN_KIND_VIEW, 0); place(5, 300, 300, 40, 40); box(5, 0x0000ffff, 0, 0, FALSE);
+    end();
+    shoot();
+    gboolean all = near_to(dot_at(320, 320), 0x0000ff);
+    for (float k = 1; k < 3000; k *= 3) {
+        /* Now one view around it grows, now the other. */
+        begin();
+        tell(BN_OP_LOOK); u64(2 + (uint64_t)k % 2); u32(256); f32(0); f32(0); f32(k); f32(k); for (int i = 0; i < 5; i++) f32(0);
+        end();
+        shoot();
+        all = all && near_to(dot_at(320, 320), 0x0000ff);
+    }
+    check(all && complaints == before, "letters of any size leave what comes after them alone");
+    begin(); remove_it(1); end();
+    drain(0);
 }
 
 /* ---- memory ---- */
@@ -1383,12 +1418,15 @@ int main(int argc, char **argv) {
         long_lists();
         slow_to_draw();
         extremes();
+        giant_letters();
         turning();
         cut_short();
         broken_bytes(100 * seeds);
         random_updates(seeds, 60);
     } else if (!strcmp(mode, "input")) {
         input();
+    } else if (!strcmp(mode, "hands")) { /* SEEDS and the first of them */
+        if (has_input()) rough_hands(argc > 3 ? (uint32_t)atoi(argv[3]) : 20000, seeds);
     } else if (!strcmp(mode, "looks")) {
         rare_all();
     } else if (!strcmp(mode, "cut")) {
@@ -1413,6 +1451,7 @@ int main(int argc, char **argv) {
         speed();
     } else if (!strcmp(mode, "extremes")) {
         extremes();
+        giant_letters();
         turning();
     } else if (!strcmp(mode, "broken")) {
         broken_bytes(100 * seeds);

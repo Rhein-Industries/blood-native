@@ -49,7 +49,7 @@ static PangoFontDescription *font_of(BnTextStyle t) {
         pango_font_description_set_family(font, family);
         g_free(family);
     }
-    if (t.size > 0) pango_font_description_set_absolute_size(font, bn_units(MIN(t.size, 10000)));
+    if (t.size > 0) pango_font_description_set_absolute_size(font, bn_units(MIN(t.size, BN_MOST_LETTERS)));
     if (t.weight) pango_font_description_set_weight(font, (PangoWeight)CLAMP(t.weight, 1, 1000));
     if (t.italic) pango_font_description_set_style(font, PANGO_STYLE_ITALIC);
     return font;
@@ -351,6 +351,17 @@ static void set_width(PangoLayout *l, int width) {
         PangoLayout *part = g_array_index(e->shades, Shade, i).layout;
         if (part) pango_layout_set_width(part, width);
     }
+}
+
+float bn_largest_letters(const uint8_t *bytes, size_t len, uint32_t kind) {
+    BnIn in = {bytes, bytes + len, 0};
+    float most = 0;
+    if (kind == BN_KIND_CONTROL) most = size_of((BnTextStyle){0});
+    if (kind == BN_KIND_INPUT) most = size_of(bn_field(&in).style);
+    BnText t = {0};
+    if (kind == BN_KIND_TEXT) t = bn_text(&in);
+    for (uint32_t i = 0; i < t.spans && !in.bad; i++) { float one = size_of(bn_span(&in).style); most = MAX(most, one); }
+    return MIN(most, BN_MOST_LETTERS);
 }
 
 PangoLayout *bn_text_layout(BnIn *in, BnText *head, double width, GArray **links) {
@@ -685,7 +696,7 @@ static char *css_of(BnTextStyle t, const BnLetters *l, uint32_t hint) {
     if (t.color) g_string_append_printf(css, "color: #%08x; ", t.color);
     if (l->caret || t.color) g_string_append_printf(css, "caret-color: #%08x; ", l->caret ? l->caret : t.color | 0xff);
     if (t.family.len) add_families(css, t.family);
-    if (t.size > 0) add_px(css, "font-size", MIN(t.size, 10000));
+    if (t.size > 0) add_px(css, "font-size", MIN(t.size, BN_MOST_LETTERS));
     if (t.weight) g_string_append_printf(css, "font-weight: %d; ", CLAMP(t.weight, 1, 1000));
     if (t.italic) g_string_append(css, "font-style: italic; ");
     if (t.line_height > 0) add_px(css, "line-height", MIN(t.line_height, 100000));

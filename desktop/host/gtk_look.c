@@ -194,8 +194,10 @@ void bn_add_gradient(GtkSnapshot *snap, const BnGradient *g, const graphene_rect
         if (again) gtk_snapshot_append_repeating_linear_gradient(snap, box, &p0, &p1, STOPS);
         else gtk_snapshot_append_linear_gradient(snap, box, &p0, &p1, STOPS);
     } else {
-        graphene_point_t c = GRAPHENE_POINT_INIT(g->x * w, g->y * h);
+        graphene_point_t c = GRAPHENE_POINT_INIT(CLAMP(g->x * w, -BN_FAR, MAX(w, BN_FAR)), CLAMP(g->y * h, -BN_FAR, MAX(h, BN_FAR)));
         if (g->kind == 1) {
+            /* Cairo gives up on rings around a place far away, and draws nothing of the window from there on. */
+            if (fabsf(c.x) > 3e4f || fabsf(c.y) > 3e4f) again = FALSE;
             /* Farthest corner: an ellipse with the proportions of the farthest sides. */
             float rx = MAX(c.x, w - c.x), ry = MAX(c.y, h - c.y);
             if (g->angle != 0) { rx = ry = hypotf(rx, ry); } else { rx *= (float)G_SQRT2; ry *= (float)G_SQRT2; }

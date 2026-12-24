@@ -28,10 +28,13 @@ static void add_image(GtkSnapshot *snap, BnView *v, graphene_rect_t box) {
         else if (i.fit == BN_FIT_SCALE_DOWN) k = MIN(1, MIN(sx, sy));
         w = iw * k; h = ih * k;
     }
+    double x = i.x.px + i.x.share * (box.size.width - w), y = i.y.px + i.y.share * (box.size.height - h);
+    /* Cairo gives up on one that is far beside the box, and draws nothing of the window from there on. */
+    if (!(x < box.size.width && y < box.size.height && x + w > 0 && y + h > 0) || w > MOST_SIZE || h > MOST_SIZE) return;
     gtk_snapshot_push_clip(snap, &box);
     if (i.tint) gtk_snapshot_push_mask(snap, GSK_MASK_MODE_ALPHA);
     gtk_snapshot_save(snap);
-    gtk_snapshot_translate(snap, &GRAPHENE_POINT_INIT((float)(box.origin.x + i.x.px + i.x.share * (box.size.width - w)), (float)(box.origin.y + i.y.px + i.y.share * (box.size.height - h))));
+    gtk_snapshot_translate(snap, &GRAPHENE_POINT_INIT(box.origin.x + (float)x, box.origin.y + (float)y));
     if (i.hard && GDK_IS_TEXTURE(v->image)) gtk_snapshot_append_scaled_texture(snap, GDK_TEXTURE(v->image), GSK_SCALING_FILTER_NEAREST, &GRAPHENE_RECT_INIT(0, 0, (float)w, (float)h));
     else gdk_paintable_snapshot(v->image, snap, w, h);
     gtk_snapshot_restore(snap);
@@ -266,19 +269,32 @@ static void stretch(const graphene_matrix_t *m, float *least, float *most) {
     *most = (all + off) / 2;
 }
 
+float bn_zoomed = 1;
+static const graphene_matrix_t *turned; /* what the views around do to what is drawn right now; NULL if that is nothing */
+
 /* Whether a view is so flat or so large that there is nothing to see of it but a line or a color. For its shadows
  * Cairo needs a picture that is larger the flatter it is, and for its letters a font of that size. GTK falls over
- * both if it cannot have them. */
-static gboolean is_out_of_scale(BnView *c) {
-    if (gsk_transform_get_category(c->placed) >= GSK_TRANSFORM_CATEGORY_2D_TRANSLATE) return FALSE;
-    graphene_matrix_t m;
-    gsk_transform_to_matrix(c->placed, &m);
-    float least, most;
-    stretch(&m, &least, &most);
-    if (least > 0.5f && most < 2) return FALSE;
-    /* What is around it may add to that. */
-    if (least >= 0.01f && most <= 200 && bn_window && gtk_widget_compute_transform(GTK_WIDGET(c), bn_window, &m)) stretch(&m, &least, &most);
-    return least < 0.01f || most > 200;
+ * both if it cannot have them. `m` is what happens to the view on its way to the screen. */
+static gboolean is_out_of_scale(BnView *c, const graphene_matrix_t *m, float *most) {
+    float least;
+    stretch(m, &least, most);
+    return least < 0.01f || *most > 200 || c->letters * *most > BN_MOST_LETTERS || (c->letters > 0 && *most > BN_MOST_FLAT * least);
+}
+
+static void add_scaled(BnView *v, BnView *c, Parts *p) {
+    const graphene_matrix_t *around = turned;
+    float zoomed = bn_zoomed;
+    gboolean moves = gsk_transform_get_category(c->placed) < GSK_TRANSFORM_CATEGORY_2D_TRANSLATE;
+    graphene_matrix_t m, all;
+    if (moves) {
+        gsk_transform_to_matrix(c->placed, &m);
+        if (around) graphene_matrix_multiply(&m, around, &all); else all = m;
+        if (is_out_of_scale(c, &all, &bn_zoomed)) { bn_zoomed = zoomed; return; }
+        turned = &all;
+    } else if (c->letters * bn_zoomed > BN_MOST_LETTERS) return;
+    add_child(v, GTK_WIDGET(c), p);
+    turned = around;
+    bn_zoomed = zoomed;
 }
 
 static void add_children(BnView *v, Parts *p) {
@@ -287,9 +303,26 @@ static void add_children(BnView *v, Parts *p) {
             for (GtkWidget *w = GTK_WIDGET(v); w; w = gtk_widget_get_parent(w)) if (BN_IS_VIEW(w)) BN_VIEW(w)->leaves_out = TRUE;
             continue;
         }
-        if (BN_IS_VIEW(c) && is_out_of_scale(BN_VIEW(c))) continue;
-        add_child(v, c, p);
+        if (BN_IS_VIEW(c)) add_scaled(v, BN_VIEW(c), p); else add_child(v, c, p);
     }
+}
+
+/* GTK keeps what a view drew, so letters that could be drawn have to look again when what is around them gets
+ * much larger. */
+static void redraw_letters(GtkWidget *w) {
+    if (BN_IS_VIEW(w) && (BN_VIEW(w)->letters > BN_MOST_LETTERS / 200 || BN_VIEW(w)->kind == BN_KIND_CANVAS)) gtk_widget_queue_draw(w);
+    for (GtkWidget *c = gtk_widget_get_first_child(w); c; c = gtk_widget_get_next_sibling(c)) redraw_letters(c);
+}
+
+static void note_scale(BnView *c) {
+    float least, most = 1, was = c->scaled;
+    if (gsk_transform_get_category(c->placed) < GSK_TRANSFORM_CATEGORY_2D_TRANSLATE) {
+        graphene_matrix_t m;
+        gsk_transform_to_matrix(c->placed, &m);
+        stretch(&m, &least, &most);
+    }
+    c->scaled = most;
+    if (most != was && MAX(most, was) > 2) redraw_letters(GTK_WIDGET(c));
 }
 
 /* Counts for the view and all around it. */
@@ -528,6 +561,7 @@ static void size_allocate(GtkWidget *w, int width, int height, int baseline) {
             BnRect f = current_frame(BN_VIEW(c));
             gsk_transform_unref(BN_VIEW(c)->placed);
             BN_VIEW(c)->placed = child_transform(BN_VIEW(c), f, dx, dy, bn_perspective(NULL, &own, (float)width, (float)height));
+            note_scale(BN_VIEW(c));
             gtk_widget_allocate(c, whole_points(f.w), whole_points(f.h), -1, gsk_transform_ref(BN_VIEW(c)->placed));
         } else if (c == v->inner) {
             gboolean whole = v->kind == BN_KIND_SCROLL;

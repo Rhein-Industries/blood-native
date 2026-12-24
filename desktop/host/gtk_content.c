@@ -483,6 +483,7 @@ static void set_image(BnView *v, BnIn *in) {
 
 static void read_content(BnView *v) {
     BnIn in = {v->content, v->content + v->content_len, 0};
+    v->letters = bn_largest_letters(v->content, v->content_len, v->kind);
     switch (v->kind) {
     case BN_KIND_TEXT: set_text(v, &in); break;
     case BN_KIND_IMAGE: set_image(v, &in); break;

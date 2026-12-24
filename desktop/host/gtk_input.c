@@ -150,7 +150,40 @@ void bn_set_hovered(BnView *v, gboolean on) {
     bn_push((BnEvent){.kind = BN_EV_HOVER, .id = v->id, .a = on});
 }
 
-void bn_claim(GtkGesture *g) { gtk_gesture_set_state(g, GTK_EVENT_SEQUENCE_CLAIMED); }
+/* When one gesture takes a press from others, GTK ends those and then still reads the last event they had, which
+ * may be gone with them (mimic_event in _gtk_widget_set_sequence_state_internal, seen in 4.14). One that did not
+ * hear of a release can have had it for a long time. So those of all gestures that this may reach are held here
+ * until GTK is through with the event at hand: not until the next one, as it may make up a press on the way. */
+static GPtrArray *held_events;
+static guint dropping;
+
+static void drop_events(void) {
+    if (dropping) g_source_remove(dropping);
+    dropping = 0;
+    g_clear_pointer(&held_events, g_ptr_array_unref);
+}
+static gboolean on_through(gpointer data) { (void)data; dropping = 0; drop_events(); return G_SOURCE_REMOVE; }
+
+/* Holds the last events of the gestures on `w` and all around it. */
+static void keep_events(GtkWidget *w, GdkEventSequence *of) {
+    if (!held_events) held_events = g_ptr_array_new_with_free_func((GDestroyNotify)gdk_event_unref);
+    if (!dropping) dropping = g_idle_add_full(G_PRIORITY_HIGH, on_through, NULL, NULL);
+    for (; w; w = gtk_widget_get_parent(w)) {
+        GListModel *all = gtk_widget_observe_controllers(w);
+        GObject *c;
+        for (guint i = 0; (c = g_list_model_get_item(all, i)); i++) {
+            GdkEvent *e = GTK_IS_GESTURE(c) ? gtk_gesture_get_last_event(GTK_GESTURE(c), of) : NULL;
+            if (e) g_ptr_array_add(held_events, gdk_event_ref(e));
+            g_object_unref(c);
+        }
+        g_object_unref(all);
+    }
+}
+
+void bn_claim(GtkGesture *g) {
+    keep_events(gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g)), gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(g)));
+    gtk_gesture_set_state(g, GTK_EVENT_SEQUENCE_CLAIMED);
+}
 
 /* GTK looks past widgets that are disabled, but a press on one is not meant for what is around it. */
 static gboolean hits_disabled(BnView *v, double x, double y) {
@@ -1014,22 +1047,22 @@ static void on_active(GObject *o, GParamSpec *p, gpointer data) {
 static guint button_down;
 static double up_early;
 
-/* When one gesture takes a press from others, GTK ends those and then still reads the last event they
- * had, which may be gone with them (gtk_widget_cancel_event_sequence, seen in 4.14). So the newest are
- * kept here for a while. */
-static GdkEvent *kept[16];
+/* The view that the pointer went down on, NULL if it is up. */
+static GtkWidget *pressed_on;
 
-static void keep_event(GdkEvent *e) {
-    static guint at;
-    GdkEvent *old = kept[at % G_N_ELEMENTS(kept)];
-    kept[at++ % G_N_ELEMENTS(kept)] = e ? gdk_event_ref(e) : NULL;
-    if (old) gdk_event_unref(old);
-}
+static void set_pressed(GtkWidget *w) { g_set_weak_pointer(&pressed_on, w); }
 
 static gboolean on_pointer(GtkEventController *c, GdkEvent *e, gpointer data) {
-    (void)c, (void)data;
-    keep_event(e);
-    switch ((int)gdk_event_get_event_type(e)) {
+    (void)data;
+    GdkEventType type = gdk_event_get_event_type(e);
+    double x, y;
+    if ((type == GDK_BUTTON_PRESS || type == GDK_TOUCH_BEGIN) && gdk_event_get_position(e, &x, &y)) {
+        double left, top;
+        gtk_native_get_surface_transform(GTK_NATIVE(bn_window), &left, &top);
+        if (!pressed_on || !button_down) set_pressed(gtk_widget_pick(gtk_event_controller_get_widget(c), x - left, y - top, GTK_PICK_DEFAULT));
+    }
+    if (pressed_on) keep_events(pressed_on, gdk_event_get_event_sequence(e));
+    switch ((int)type) {
     case GDK_BUTTON_PRESS:
         button_down = gdk_button_event_get_button(e);
         up_early = 0;
@@ -1085,7 +1118,8 @@ void bn_input_open(void) {
 }
 
 void bn_input_close(void) {
-    for (size_t i = 0; i < G_N_ELEMENTS(kept); i++) keep_event(NULL);
+    drop_events();
+    set_pressed(NULL);
     type_into(NULL);
     g_clear_object(&typing);
     g_signal_handlers_disconnect_by_func(bn_window, on_focus_widget, NULL);

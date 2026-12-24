@@ -40,6 +40,7 @@ struct _BnView {
     double played_ms;
     guint play;
     GskTransform *placed; /* where it was put in the view around it */
+    float scaled;       /* by how much that makes it larger */
 
     /* How many views, from this one on inwards, need what is drawn behind them, and are held in sight. */
     guint behind, stuck;
@@ -47,6 +48,7 @@ struct _BnView {
     uint8_t *content;
     size_t content_len;
     PangoLayout *layout, *hint;
+    float letters;      /* the size of the largest in a text, a field or a control */
     gboolean drawn_over; /* the view draws the letters itself over a widget that lets them be selected */
     GArray *links;      /* of BnLink; NULL if there are none */
     char *uri;
@@ -193,6 +195,8 @@ BnRare *bn_copy_rare(const BnRare *from);
 gboolean bn_play(const BnRare *r, double ms, BnPlay *out);
 
 /* gtk_view.c */
+/* How many times larger what is drawn right now comes out on the screen, by the scales of the views around it. */
+extern float bn_zoomed;
 BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role);
 void bn_view_set_look(BnView *v, BnLook look);
 void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad, BnStick stick);
@@ -242,6 +246,13 @@ GdkRGBA bn_rgba(uint32_t color);
 char *bn_dup(BnStr s);
 /* Points as Pango counts them. */
 int bn_units(double points);
+/* Larger letters, as they come out on the screen, are more than the font library can make, and Cairo then draws
+ * nothing of the window from there on. */
+#define BN_MOST_LETTERS 2000.f
+/* So are letters this many times wider than high, or the other way. */
+#define BN_MOST_FLAT 40.f
+/* The size of the largest letters in the content of a text, a field or a control; 0 for others. */
+float bn_largest_letters(const uint8_t *bytes, size_t len, uint32_t kind);
 PangoAttrList *bn_text_attrs(BnTextStyle t, guint from, guint to, PangoAttrList *into);
 /* Reads the content of a text node. `width` below 0 leaves the lines as long as they are. The
  * links go to `links` if there are any. */

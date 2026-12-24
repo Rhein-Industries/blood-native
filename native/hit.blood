@@ -1,0 +1,134 @@
+/// What lies at a point of the window, and events that one node hands to another. A component that
+/// follows the pointer beyond its own node, such as a drag, needs both.
+namespace native
+
+/// A node at a point of the window.
+@derive(Copy) pub struct Hit {
+    pub id: u64
+    /// Where it stands in the window, as everything is scrolled now.
+    pub bounds: layout.Rect
+    pub kind: Kind
+    /// Of a node that scrolls: how far it is scrolled, and the size of all it holds.
+    pub offset: layout.Point = layout.Point {}
+    pub extent: layout.Size = layout.Size {}
+}
+
+priv fn holds(r: layout.Rect, at: layout.Point) -> bool { at.x >= r.x && at.y >= r.y && at.x < r.x + r.w && at.y < r.y + r.h }
+
+/// The node in front at `at` and those that hold it, innermost first. Overlays are in front of the page,
+/// nothing behind a modal one can be reached, and what is scrolled out of sight is not there. How
+/// `transform` moves a node on the screen is left out, as it is in all of the layout.
+pub fn Memory.hits_at(m: Memory, at: layout.Point) -> Vec<Hit> {
+    let n = m.places.len()
+    let rects: Vec<layout.Rect> = Vec.with_capacity(n)
+    // Whether the point can be on what a node holds, and which overlay (or the page) a node is in.
+    let open: Vec<bool> = Vec.with_capacity(n)
+    let root: Vec<u64> = Vec.with_capacity(n)
+    let modal: u64 = 0
+    for i in 1..n { if m.places[i].modal && m.places[i].z >= m.places[modal].z { modal = i } }
+    let front = NONE
+    for i in 0..n {
+        let p = m.places[i]
+        let r = p.frame
+        let reached = !p.out
+        let top = i
+        if p.up != NONE {
+            let off = m.scroll(m.places[p.up].id)
+            r.x += rects[p.up].x - off.x
+            r.y += rects[p.up].y - off.y
+            reached = reached && open[p.up]
+            top = root[p.up]
+        }
+        let on = reached && holds(r, at)
+        rects.push(r)
+        open.push(if p.clips { on } else { reached })
+        root.push(top)
+        if !on || (modal != 0 && top != modal && (top == 0 || !m.is_behind(modal, top))) { continue }
+        if front == NONE || m.is_behind(front, i) { front = i }
+    }
+    let out: Vec<Hit> = []
+    let up = front
+    while up != NONE {
+        let p = m.places[up]
+        let offset = if p.kind == .Scroll { m.scroll(p.id) } else { layout.Point {} }
+        out.push(Hit { id: p.id, bounds: rects[up], kind: p.kind, offset, extent: m.extents.lookup(p.id) ?? layout.Size {} })
+        up = p.up
+    }
+    out
+}
+
+/// Whether the node at `a` is painted before the one at `b`.
+priv fn Memory.is_behind(m: Memory, a: u64, b: u64) -> bool {
+    let x = a
+    let y = b
+    // Up to the two siblings that they are in, or to one of them itself. A holder comes before what it
+    // holds, so the one whose holder comes later is further in.
+    while x != y && m.places[x].up != m.places[y].up {
+        if m.places[x].up != NONE && (m.places[y].up == NONE || m.places[x].up > m.places[y].up) { x = m.places[x].up } else { y = m.places[y].up }
+    }
+    if x == y { return a <= b }
+    if m.places[x].up == NONE && (x == 0 || y == 0) { return x == 0 }
+    if m.places[x].z == m.places[y].z { x < y } else { m.places[x].z < m.places[y].z }
+}
+
+/// The node in front at the point `at` of the window and those that hold it, innermost first, as they
+/// were laid out last and are scrolled now. Whoever asks is drawn again right away if this update puts
+/// something else there.
+pub fn View.hits_at<Msg>(mut v: View<Msg>, at: layout.Point) -> Vec<Hit> {
+    let hits = v.mem.hits_at(at)
+    v.mem.told.push(.Hits { at, was: [h.id for h in hits] })
+    hits
+}
+
+/// Where the node `id` stands in the window right now. Unlike with `bounds_of` nobody is drawn again
+/// when that changes: to turn the place of a pointer inside a node into one in the window.
+pub fn View.bounds_now<Msg>(v: View<Msg>, id: u64) -> Option<layout.Rect> { v.mem.bounds_of(id) }
+
+// ---- events between nodes ----
+
+/// Passes `input` on to the node `id`, which hears it within the same update, before the result is
+/// drawn. What is dropped, for one, happens to the pointer of the node it came from.
+pub fn View.pass<Msg>(mut v: View<Msg>, id: u64, move input: Input) { v.mem.passed.push(Event { id, input: move input }) }
+
+/// Gives the node `id` every key, wherever the focus is, and Escape before an open overlay gets it,
+/// until `release_keys` or until the node is gone. For what the user is in the middle of.
+pub fn View.hold_keys<Msg>(mut v: View<Msg>, id: u64) { v.mem.key_holder = id }
+
+/// Gives the keys back to where the focus is.
+pub fn View.release_keys<Msg>(mut v: View<Msg>) { v.mem.key_holder = 0 }
+
+/// Sends a key to the node that holds them all.
+fn Scene.steer(mut s: Scene, move event: Event) -> Event {
+    let to = s.mem.key_holder
+    if to == 0 { return move event }
+    if s.find(to).is_none() {
+        s.mem.key_holder = 0
+        return move event
+    }
+    if event.input is .Dismiss { outside: false, .. } { return Event { id: to, input: .Key(Key { key: "Escape" }) } }
+    if event.input is .Key(_) { event.id = to }
+    move event
+}
+
+/// A node that passes on what it is passed must not keep an update from ending.
+priv const PASSES_ON: u64 = 8
+
+/// Lets nodes hear what was passed on to them. Adds what they send to `sent` and returns whether there
+/// was anything.
+fn Scene.pass_on<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View<Msg>) -> (), mut sent: Vec<Msg>) -> bool {
+    let any = false
+    for _ in 0..PASSES_ON {
+        let events = std.mem.take(mut s.mem.passed)
+        if events.is_empty() { return any }
+        any = true
+        for event in move events {
+            if s.find(event.id).is_none() { continue }
+            s.mem.note(event)
+            let path = s.way_from(event.id)
+            let Drawn { sent: more, .. } = s.hear(.Some(move event), move path, Plan {}, state, draw)
+            sent.append_move(move more)
+        }
+    }
+    s.mem.passed.clear()
+    any
+}

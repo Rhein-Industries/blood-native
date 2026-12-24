@@ -1,0 +1,438 @@
+// Ported from nsh crates/nsh-base/src/diff/{review,controller}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Scrolling: going to changes, files and lines, and keeping the view where it is while rows move.
+///
+/// Rows move when what is under them lays out with another height than it was given. The row at the top
+/// of the view stays there then. After a scroll to a target the view keeps to the target instead, until
+/// the person scrolls or nothing moved for half a second.
+namespace diffview
+
+/// A scroll for the view to make. The viewer's own `scroll_y` is there already, unless it is animated.
+@derive(Copy, Eq, Show)
+pub enum Scroll {
+    /// Along with the rows, without ending an animation or a person's scroll.
+    By(f64)
+    To { y: f64, animated: bool }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Target {
+    Hunk(u64)
+    File(u64)
+    /// The end of the rows.
+    End
+    /// A line, `above` below the top of the view.
+    Line { side: Side, line: u64, above: f64 }
+}
+
+/// A scroll to a target.
+@derive(Copy)
+priv struct Nav {
+    target: Target
+    /// Where the view scrolls to.
+    y: f64
+    /// The room above the rows then: with another the place means nothing.
+    inset_top: f64
+    /// The view is there.
+    reached: bool
+    animated: bool
+    /// It goes to the target again when rows move.
+    aim: bool
+    /// Where the view was last: a report of the same place is no movement.
+    seen: f64
+}
+
+/// How long rows have to rest before the view no longer keeps to its target, in milliseconds.
+priv const AIM_REST: u64 = 500
+
+/// The wait for rows to rest.
+@derive(Copy)
+priv enum Quiet { Off, Restart, Until(u64) }
+
+/// Where to go once there is a size.
+priv enum Jump {
+    Hunk(u64)
+    File(str)
+    Line { side: Side, line: u64, align: ScrollAlign }
+}
+
+/// The row at the top of the view and where it is.
+@derive(Copy)
+priv struct TopRow { row: u64, top: f64 }
+
+/// The scrolls to make, in order. Ask after each event and layout.
+pub fn Viewer.take_scrolls(mut v: Viewer) -> Vec<Scroll> { std.mem.take(mut v.scrolls) }
+
+/// How far the content scrolls.
+pub fn Viewer.scroll_end(v: Viewer) -> f64 { std.num.max(v.content_height() - v.size.h, 0.0) }
+
+/// The view is at `y` now: a person scrolled it, or it does what `take_scrolls` said.
+pub fn Viewer.scrolled_to(mut v: Viewer, y: f64) {
+    if !y.is_finite() { return }
+    v.scroll_y = y
+    let .Some(nav) = v.nav else { return }
+    if nav.inset_top != v.options.inset.top {
+        end_nav(mut v)
+        return
+    }
+    let reached = (nav.y - y).abs() < 1.0
+    let moved = (nav.seen - y).abs() >= 0.5
+    nav.seen = y
+    // It left the target.
+    if !reached && nav.reached {
+        end_nav(mut v)
+        return
+    }
+    if nav.aim {
+        // Far from a target it was to be on at once: something else scrolled it.
+        if !reached && !nav.animated && (nav.y - y).abs() > std.num.max(v.size.h, 1.0) {
+            end_nav(mut v)
+            return
+        }
+    } else if moved {
+        end_nav(mut v)
+        return
+    }
+    let arrived = reached && !nav.reached
+    nav.reached = reached
+    v.nav = .Some(nav)
+    if arrived { target_reached(mut v) }
+}
+
+/// A person starts to scroll: the view no longer pulls to its target.
+pub fn Viewer.user_scrolls(mut v: Viewer) { end_aim(mut v) }
+
+/// A person scrolls the view by a wheel or a touchpad, where the viewer itself keeps the place. Returns
+/// whether it moved.
+pub fn Viewer.scroll_by(mut v: Viewer, dx: f64, dy: f64) -> bool {
+    end_aim(mut v)
+    if dx.is_nan() || dy.is_nan() { return false }
+    let x = std.num.clamp(v.scroll_x + dx, 0.0, v.scroll_x_end())
+    let y = std.num.clamp(v.scroll_y + dy, 0.0, v.scroll_end())
+    let moved = x != v.scroll_x || y != v.scroll_y
+    v.scroll_x = x
+    if y != v.scroll_y { v.scrolled_to(y) }
+    moved
+}
+
+/// One of the sides is scrolled sideways to `x`: both are.
+pub fn Viewer.scroll_sideways(mut v: Viewer, x: f64) { if !x.is_nan() { v.scroll_x = std.num.clamp(x, 0.0, v.scroll_x_end()) } }
+
+/// Time passes; `now` is in milliseconds. Returns whether to call it again in the next frames.
+pub fn Viewer.tick(mut v: Viewer, now: u64) -> bool {
+    match v.quiet {
+        .Off => false
+        .Restart => {
+            v.quiet = .Until(now.saturating_add(AIM_REST))
+            true
+        }
+        .Until(end) => {
+            if now < end { return true }
+            v.quiet = .Off
+            if v.nav is .Some(nav) && nav.reached { end_aim(mut v) }
+            false
+        }
+    }
+}
+
+/// Scrolls `y` to the top of the view, as far as the content goes, at once. At the end it stays at the
+/// end while the last rows lay out.
+pub fn Viewer.scroll_to(mut v: Viewer, y: f64) {
+    if y.is_nan() { return }
+    v.jump = .None
+    // This may place rows: the end is only known after it.
+    end_nav(mut v)
+    let end = v.scroll_end()
+    let to = std.num.clamp(y, 0.0, end)
+    let reached = (v.scroll_y - to).abs() < 1.0
+    let to_end = end > 0.0 && y >= end
+    if to_end { v.nav = .Some(Nav { target: .End, y: to, inset_top: v.options.inset.top, reached, animated: false, aim: true, seen: to }) }
+    v.scroll_y = to
+    v.scrolls.push(.To { y: to, animated: false })
+    if to_end { target_reached(mut v) }
+}
+
+/// Scrolls a hunk to the top. Opens its file. Returns whether there is such a hunk.
+pub fn Viewer.go_to_hunk(mut v: Viewer, hunk: u64) -> bool {
+    if hunk >= v.diff.hunks.len() { return false }
+    if v.files.file_of_hunk(hunk) is .Some(file) && v.files.is_collapsed(file) {
+        let path = v.files.sections[file].info.path.clone()
+        v.collapse_file(path, false)
+    }
+    if waits(mut v, .Hunk(hunk)) { return true }
+    scroll_to_target(mut v, .Hunk(hunk), true)
+    true
+}
+
+/// Scrolls the hunk after the one gone to last to the top; when the view is elsewhere now, the first below
+/// its top. After the last comes the first. Returns it.
+pub fn Viewer.next_hunk(mut v: Viewer) -> Option<u64> {
+    let hunks = bounds_of_hunks(v.rows, v.geometry)
+    let hunk = gone_to(v, hunks, 1)
+    if hunk.is_none() { hunk = next_hunk_from(hunks, v.scroll_y - v.options.inset.top) }
+    if hunk is .Some(h) { v.go_to_hunk(h) }
+    hunk
+}
+
+/// Scrolls the hunk before the one gone to last to the top; when the view is elsewhere now, the last above
+/// its top. Before the first comes the last. Returns it.
+pub fn Viewer.previous_hunk(mut v: Viewer) -> Option<u64> {
+    let hunks = bounds_of_hunks(v.rows, v.geometry)
+    let hunk = gone_to(v, hunks, hunks.len().saturating_sub(1))
+    if hunk.is_none() { hunk = previous_hunk_from(hunks, v.scroll_y - v.options.inset.top) }
+    if hunk is .Some(h) { v.go_to_hunk(h) }
+    hunk
+}
+
+/// The hunk gone to last while the view is there, else the one at the top of the view, else the first in
+/// view.
+pub fn Viewer.current_hunk(v: Viewer) -> Option<u64> {
+    let hunks = bounds_of_hunks(v.rows, v.geometry)
+    let hunk = gone_to(v, hunks, 0)
+    if hunk.is_some() { hunk } else { hunk_in_view(hunks, v.scroll_y - v.options.inset.top, v.size.h) }
+}
+
+/// The hunk `by` after the one gone to last, around the end. `None` when the view is elsewhere.
+priv fn gone_to(v: Viewer, hunks: Vec<HunkBounds>, by: u64) -> Option<u64> {
+    let .Some(nav) = v.nav else { return .None }
+    let .Hunk(hunk) = nav.target else { return .None }
+    if nav.inset_top != v.options.inset.top { return .None }
+    for i in 0..hunks.len() { if hunks[i].hunk == hunk { return .Some(hunks[(i + by) % hunks.len()].hunk) } }
+    .None
+}
+
+/// Scrolls a file's header to the top. Returns whether the patch has that file.
+pub fn Viewer.scroll_to_file(mut v: Viewer, path: str) -> bool {
+    let .Some(file) = v.files.index(path) else { return false }
+    if waits(mut v, .File(path.clone())) { return true }
+    scroll_to_target(mut v, .File(file), true)
+    true
+}
+
+/// Scrolls a line into view. It counts from 0, in a patch in the file at `path`. Hidden lines around it
+/// expand, and a collapsed file opens. Returns whether there is such a line.
+pub fn Viewer.reveal_line(mut v: Viewer, side: Side, line: u64, path: str = "", align: ScrollAlign = .Nearest, animated: bool = true) -> bool {
+    let .Some(at) = v.text_line(side, path, line) else { return false }
+    if row_of(v.rows, side, at).is_none() {
+        // A patch shows all lines but those of a collapsed file.
+        if v.files.count() > 0 {
+            v.collapse_file(path, false)
+        } else {
+            expand_to(mut v, side, at)
+            relayout(mut v)
+        }
+    }
+    if waits(mut v, .Line { side, line: at, align }) { return true }
+    scroll_to_line(mut v, side, at, align, animated)
+    true
+}
+
+/// Takes the height that an annotation laid out. Returns whether to call `place_annotations` when the
+/// others of this layout have said theirs.
+pub fn Viewer.annotation_height(mut v: Viewer, id: str, height: f64) -> bool {
+    let aiming = if v.nav is .Some(nav) { nav.aim } else { false }
+    take_height(mut v.cards, id, length(height), aiming)
+}
+
+/// Moves the rows to the heights that annotations laid out. The view stays on its target, else on the row
+/// at its top.
+pub fn Viewer.place_annotations(mut v: Viewer) {
+    let top = top_row(v)
+    let how = placing(v)
+    if !place_reported(mut v.cards, mut v.geometry, v.rows, v.row_lines, how) { return }
+    let from = v.cards.moved_from
+    v.cards.moved_from = .None
+    rows_moved(mut v, top)
+    // What is below the target and the view does not start the wait again.
+    if from is .Some(row) && moves_aim(v, row, top) { wait_for_quiet(mut v) }
+}
+
+/// Where an annotation starts, `None` while its line does not show.
+pub fn Viewer.annotation_top(v: Viewer, id: str) -> Option<f64> {
+    let .Some(i) = v.cards.index.lookup(id) else { return .None }
+    let .Some(u) = v.cards.placed[i] else { return .None }
+    .Some(v.options.inset.top + v.geometry.top(u.row) + v.geometry.text_height(u.row) + u.below)
+}
+
+/// An annotation to draw and where: the height is what it laid out, or for now that of others.
+@derive(Copy)
+pub struct Card { pub index: u64, pub rect: layout.Rect }
+
+/// The annotations under `rows`, and those that were drawn before while their line shows: a person may
+/// have typed in them. Side by side they are as wide as their side.
+pub fn Viewer.annotations_to_draw(mut v: Viewer, rows: Span) -> Vec<Card> {
+    let out: Vec<Card> = []
+    let estimate: Option<f64> = .None
+    for i in 0..v.cards.list.len() {
+        let .Some(u) = v.cards.placed[i] else {
+            v.cards.made.remove(v.cards.list[i].id)
+            continue
+        }
+        if !rows.has(u.row) && !v.cards.made.contains(v.cards.list[i].id) { continue }
+        let id = v.cards.list[i].id.clone()
+        let r = v.column_rect(if v.options.layout != .Split { .Both } else if v.cards.list[i].side == .Old { .Old } else { .New })
+        r.y += v.geometry.top(u.row) + v.geometry.text_height(u.row) + u.below
+        if v.cards.heights.lookup(id) is .Some(height) {
+            r.h = height
+        } else {
+            if estimate.is_none() { estimate = .Some(estimated(v.cards)) }
+            r.h = estimate ?? 0.0
+        }
+        v.cards.made.insert(move id)
+        out.push(Card { index: i, rect: r })
+    }
+    move out
+}
+
+/// The app stopped drawing annotations: nothing is left of them but their heights.
+pub fn Viewer.annotations_gone(mut v: Viewer) {
+    v.cards.made.clear()
+    v.cards.held.clear()
+}
+
+// How it keeps to a place.
+
+priv fn top_row(v: Viewer) -> Option<TopRow> {
+    let y = v.scroll_y - v.options.inset.top
+    // Nothing above the very top moves it.
+    if y <= 0.0 { return .None }
+    let row = v.geometry.row_at(y)
+    .Some(TopRow { row, top: v.geometry.top(row) })
+}
+
+/// The rows moved: the view goes along with the row at its top, and then to its target again.
+priv fn rows_moved(mut v: Viewer, top: Option<TopRow>) {
+    if top is .Some(t) {
+        let by = v.geometry.top(t.row) - t.top
+        if by.abs() >= 0.5 {
+            v.scroll_y += by
+            v.scrolls.push(.By(by))
+            if v.nav is .Some(nav) {
+                nav.y += by
+                nav.seen += by
+                v.nav = .Some(nav)
+            }
+        }
+    }
+    aim_again(mut v)
+    fit_scroll(mut v)
+}
+
+/// Goes to where the target is now.
+priv fn aim_again(mut v: Viewer) {
+    let .Some(nav) = v.nav else { return }
+    if !nav.aim { return }
+    let to: Option<f64> = if nav.inset_top == v.options.inset.top { target_y(v, nav.target) } else { .None }
+    if to is .Some(y) {
+        if (y - nav.y).abs() >= 0.5 { aim_at(mut v, nav.target, y, nav.animated && !nav.reached) }
+    } else {
+        // The target is gone.
+        end_nav(mut v)
+    }
+}
+
+/// Where the view scrolls to for a target, `None` when no row shows it.
+priv fn target_y(v: Viewer, target: Target) -> Option<f64> {
+    let row = match target {
+        .Hunk(i) => hunk_row(v.rows, i)
+        .File(i) => file_row(v.rows, i)
+        .Line { side, line, .. } => row_of(v.rows, side, line)
+        .End => return .Some(v.scroll_end())
+    }
+    let .Some(r) = row else { return .None }
+    let above = if target is .Line { above, .. } { above } else { 0.0 }
+    .Some(std.num.clamp(v.geometry.top(r) - above + v.options.inset.top, 0.0, v.scroll_end()))
+}
+
+priv fn scroll_to_target(mut v: Viewer, target: Target, animated: bool) {
+    if target_y(v, target).is_none() { return }
+    // This may place rows, and with them the target.
+    end_nav(mut v)
+    let .Some(y) = target_y(v, target) else { return }
+    aim_at(mut v, target, y, animated)
+}
+
+priv fn aim_at(mut v: Viewer, target: Target, y: f64, animated: bool) {
+    // A target the view was on stays reached when only the end of the content moved it.
+    let was = if v.nav is .Some(nav) { nav.reached } else { false }
+    let reached = was || (v.scroll_y - y).abs() < 1.0
+    v.nav = .Some(Nav { target, y, inset_top: v.options.inset.top, reached, animated, aim: true, seen: v.scroll_y })
+    if !animated { v.scroll_y = y }
+    v.scrolls.push(.To { y, animated })
+    if reached && !was { target_reached(mut v) }
+}
+
+priv fn scroll_to_line(mut v: Viewer, side: Side, line: u64, align: ScrollAlign, animated: bool) {
+    let .Some(row) = row_of(v.rows, side, line) else { return }
+    let top = v.geometry.top(row)
+    if reveal_y(top, v.geometry.text_height(row), v.scroll_y - v.options.inset.top, v.size.h, align) is .Some(y) {
+        scroll_to_target(mut v, .Line { side, line, above: top - y }, animated)
+    }
+}
+
+/// With nothing under lines there is nothing to wait for.
+priv fn target_reached(mut v: Viewer) {
+    let .Some(nav) = v.nav else { return }
+    if nav.aim && nav.reached && v.cards.list.len() == 0 { end_aim(mut v) } else { wait_for_quiet(mut v) }
+}
+
+priv fn wait_for_quiet(mut v: Viewer) {
+    v.quiet = .Off
+    if v.nav is .Some(nav) && nav.aim && nav.reached { v.quiet = .Restart }
+}
+
+/// The view no longer keeps to the target. It is still where it went to.
+priv fn end_aim(mut v: Viewer) {
+    let .Some(nav) = v.nav else { return }
+    if !nav.aim { return }
+    nav.aim = false
+    v.nav = .Some(nav)
+    v.quiet = .Off
+    if release_held(mut v.cards) { v.place_annotations() }
+}
+
+priv fn end_nav(mut v: Viewer) {
+    v.nav = .None
+    v.quiet = .Off
+    if release_held(mut v.cards) { v.place_annotations() }
+}
+
+/// Whether rows that moved from `row` on move the target or the top of the view.
+priv fn moves_aim(v: Viewer, row: u64, top: Option<TopRow>) -> bool {
+    let .Some(nav) = v.nav else { return false }
+    if !nav.aim { return false }
+    let target: Option<u64> = match nav.target {
+        .Hunk(i) => hunk_row(v.rows, i)
+        .File(i) => file_row(v.rows, i)
+        .Line { side, line, .. } => row_of(v.rows, side, line)
+        .End => .None
+    }
+    row <= std.num.max(target ?? std.u64.MAX, if top is .Some(t) { t.row } else { 0 })
+}
+
+/// Rows went: the view goes back to the end of the content.
+priv fn fit_scroll(mut v: Viewer) {
+    if v.size.h <= 0.0 || v.scroll_y <= v.scroll_end() { return }
+    let y = v.scroll_end()
+    v.scrolls.push(.To { y, animated: false })
+    v.scrolled_to(y)
+}
+
+/// Keeps a jump for the first size. Only the last one is made.
+priv fn waits(mut v: Viewer, move jump: Jump) -> bool {
+    if v.size.h > 0.0 {
+        v.jump = .None
+        return false
+    }
+    v.jump = .Some(move jump)
+    true
+}
+
+priv fn jump_now(mut v: Viewer) {
+    if v.size.h <= 0.0 { return }
+    let .Some(jump) = std.mem.take(mut v.jump) else { return }
+    match jump {
+        .Hunk(i) => scroll_to_target(mut v, .Hunk(i), false)
+        .File(path) => { if v.files.index(path) is .Some(i) { scroll_to_target(mut v, .File(i), false) } }
+        .Line { side, line, align } => scroll_to_line(mut v, side, line, align, false)
+    }
+}

@@ -1,0 +1,182 @@
+// Ported from nsh crates/nsh-core/src/selection.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Which text a point belongs to, as a browser decides it: the one it is in; else the one it is below
+/// in a column of its own, so that the space under a short column does not jump sideways; else the
+/// nearest on its row; else the nearer one above or below. Above everything is the start, below
+/// everything the end.
+namespace textview
+
+/// Which part of the text the point stands for.
+@derive(Copy, Eq, Show) pub enum Side {
+    /// The letter nearest to the point.
+    Inside
+    Start
+    End
+}
+
+@derive(Copy, Eq, Show) pub struct Near { pub text: u64, pub side: Side }
+
+/// How far a text may stand above or below another one on the same line.
+priv const SLACK: f64 = 2.0
+
+priv fn right(r: layout.Rect) -> f64 { r.x + r.w }
+priv fn bottom(r: layout.Rect) -> f64 { r.y + r.h }
+priv fn beside(r: layout.Rect, x: f64) -> f64 { if x < r.x { r.x - x } else if x > right(r) { x - right(r) } else { 0.0 } }
+priv fn apart(r: layout.Rect, y: f64) -> f64 { if y < r.y { r.y - y } else if y > bottom(r) { y - bottom(r) } else { 0.0 } }
+priv fn shares_column(a: layout.Rect, b: layout.Rect) -> bool { a.x < right(b) && b.x < right(a) }
+priv fn shares_row(a: layout.Rect, b: layout.Rect) -> bool { a.y < bottom(b) && b.y < bottom(a) }
+
+/// A text above or below the point, and how far away.
+@derive(Copy) priv struct Next { text: u64, far: f64 }
+
+priv fn far_of(n: Option<Next>) -> f64 { if n is .Some(x) { x.far } else { 1.0e18 } }
+
+/// The nearest text above or below `at` in the column of `anchor`, if nearer than `base`.
+priv fn in_column(frames: Vec<layout.Rect>, at: layout.Point, anchor: layout.Rect, above: bool, base: Option<Next>) -> Option<Next> {
+    let best = base
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if !shares_column(f, anchor) { continue }
+        let far = if above { at.y - bottom(f) } else { f.y - at.y }
+        if far < 0.0 || (!above && far == 0.0) { continue }
+        let side = beside(f, at.x)
+        let was = if best is .Some(b) { beside(frames[b.text], at.x) } else { 1.0e18 }
+        if far < far_of(best) || (far == far_of(best) && (side < was || (above && side == was))) { best = .Some(Next { text: i, far }) }
+    }
+    best
+}
+
+/// A shorter line of the same column may be nearer than the wide one that `anchor` is.
+priv fn refined(frames: Vec<layout.Rect>, at: layout.Point, anchor: u64, other: Option<Next>, above: bool, base: Option<Next>) -> Option<Next> {
+    let a = frames[anchor]
+    let narrow: Option<layout.Rect> = .None
+    if other is .Some(o) && frames[o.text].w < a.w && shares_column(frames[o.text], a) { narrow = .Some(frames[o.text]) }
+    let best: Option<u64> = .None
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if f.w <= 0.0 || !shares_column(f, a) { continue }
+        if narrow is .Some(n) && !shares_column(f, n) { continue }
+        let far = if above { at.y - bottom(f) } else { f.y - at.y }
+        if far < 0.0 || (!above && far == 0.0) || far >= far_of(base) { continue }
+        let better = if best is .Some(b) {
+            let x = beside(f, at.x) - beside(frames[b], at.x)
+            let y = apart(f, at.y) - apart(frames[b], at.y)
+            x < 0.0 || (x == 0.0 && (y < 0.0 || (y == 0.0 && above)))
+        } else { true }
+        if better { best = .Some(i) }
+    }
+    if best is .Some(b) { in_column(frames, at, frames[b], above, base) } else { base }
+}
+
+/// Whether text `a` ends the line just above the row of `row` instead of being a column of its own.
+priv fn ends_line_above(frames: Vec<layout.Rect>, a: u64, row: layout.Rect) -> bool {
+    let line: Option<f64> = .None
+    for f in frames { if shares_column(f, row) && bottom(f) <= row.y && bottom(f) > (line ?? -1.0e18) { line = .Some(bottom(f)) } }
+    let .Some(end) = line else { return false }
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if i != a && bottom(f) == end && shares_column(f, row) && frames[a].y >= f.y - SLACK && bottom(frames[a]) <= bottom(f) + SLACK { return true }
+    }
+    false
+}
+
+/// The text that `at` belongs to, of texts with these frames in the order of the document. `.None`
+/// without any.
+pub fn nearest(frames: Vec<layout.Rect>, at: layout.Point) -> Option<Near> {
+    let count = frames.len()
+    if count == 0 { return .None }
+    let i = count
+    while i > 0 {
+        i -= 1
+        let f = frames[i]
+        if at.x >= f.x && at.x < right(f) && at.y >= f.y && at.y < bottom(f) { return .Some(Near { text: i, side: .Inside }) }
+    }
+
+    // The nearest above and below in the column of the point.
+    let above: Option<Next> = .None
+    let below: Option<Next> = .None
+    let covered = false
+    for i in 0..count {
+        let f = frames[i]
+        if beside(f, at.x) != 0.0 { continue }
+        covered = true
+        if bottom(f) <= at.y && at.y - bottom(f) <= far_of(above) { above = .Some(Next { text: i, far: at.y - bottom(f) }) }
+        if f.y > at.y && f.y - at.y < far_of(below) { below = .Some(Next { text: i, far: f.y - at.y }) }
+    }
+    if covered {
+        let first_above = above
+        let first_below = below
+        if first_above is .Some(a) { above = refined(frames, at, a.text, first_below, true, first_above) }
+        if first_below is .Some(b) { below = refined(frames, at, b.text, above, false, first_below) }
+        else if above is .Some(a) { below = refined(frames, at, a.text, .None, false, .None) }
+        if first_above.is_none() && below is .Some(b) { above = refined(frames, at, b.text, .None, true, .None) }
+    } else {
+        // Beside everything: the column of the nearest text.
+        let anchor: Option<u64> = .None
+        for i in 0..count {
+            if frames[i].w <= 0.0 { continue }
+            let better = if anchor is .Some(b) {
+                let x = beside(frames[i], at.x) - beside(frames[b], at.x)
+                x < 0.0 || (x == 0.0 && apart(frames[i], at.y) < apart(frames[b], at.y))
+            } else { true }
+            if better { anchor = .Some(i) }
+        }
+        if anchor is .Some(a) {
+            above = in_column(frames, at, frames[a], true, .None)
+            below = in_column(frames, at, frames[a], false, .None)
+        }
+    }
+
+    // The nearest on the row of the point.
+    let row: Option<Next> = .None
+    let row_end: f64 = 0.0
+    for i in 0..count {
+        let f = frames[i]
+        if at.y < f.y || at.y >= bottom(f) { continue }
+        row_end = row_end.max(bottom(f))
+        if beside(f, at.x) < far_of(row) { row = .Some(Next { text: i, far: beside(f, at.x) }) }
+    }
+    if row is .Some(r) {
+        let f = frames[r.text]
+        if above is .Some(a) && !shares_column(frames[a.text], f) && beside(frames[a.text], at.x) < r.far && !ends_line_above(frames, a.text, f) {
+            if below is .Some(b) && b.far < a.far && beside(frames[b.text], at.x) < r.far && frames[b.text].y < row_end { return .Some(Near { text: b.text, side: .Start }) }
+            return .Some(Near { text: a.text, side: .End })
+        }
+        return .Some(Near { text: r.text, side: .Inside })
+    }
+
+    let all_above = true
+    let all_below = true
+    for f in frames { if bottom(f) <= at.y { all_below = false } else { all_above = false } }
+    if all_below { return .Some(Near { text: 0, side: .Start }) }
+    if all_above && !covered { return .Some(Near { text: count - 1, side: .End }) }
+    if above is .Some(a) {
+        if below is .Some(b) { return .Some(if a.far <= b.far { Near { text: a.text, side: .End } } else { Near { text: b.text, side: .Start } }) }
+        // Below everything it is the end of the whole row, such as a table's last one.
+        let last = a.text
+        if all_above { for i in a.text..count { if shares_row(frames[i], frames[a.text]) { last = i } } }
+        return .Some(Near { text: last, side: .End })
+    }
+    if below is .Some(b) { return .Some(Near { text: b.text, side: .Start }) }
+    .Some(Near { text: count - 1, side: .End })
+}
+
+/// The text on the row above or below that of `text`, the one nearest to `x` there.
+pub fn next_row(frames: Vec<layout.Rect>, text: u64, down: bool, x: f64) -> Option<u64> {
+    let from = frames[text]
+    let near: Option<Next> = .None
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if i == text || f.h <= 0.0 { continue }
+        let far = if down { f.y - bottom(from) } else { from.y - bottom(f) }
+        if far > -SLACK && far < far_of(near) { near = .Some(Next { text: i, far }) }
+    }
+    let row = near?
+    let best = row.text
+    for i in 0..frames.len() {
+        let f = frames[i]
+        let far = if down { f.y - bottom(from) } else { from.y - bottom(f) }
+        if i != text && far > -SLACK && shares_row(f, frames[row.text]) && beside(f, x) < beside(frames[best], x) { best = i }
+    }
+    .Some(best)
+}

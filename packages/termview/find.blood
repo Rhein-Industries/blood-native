@@ -1,0 +1,222 @@
+/// Searching the scrollback and the screen. nsh has no search.
+namespace termview
+
+/// A match: cells from column `start` of `row` on, `cells` of them. It can run on into the rows
+/// below.
+@derive(Copy, Eq) priv struct Match { row: u64, start: u64, cells: u64 }
+
+priv struct Find {
+    query: str = ""
+    match_case: bool = false
+    matches: Vec<Match> = []
+    current: u64 = 0
+    /// What the matches were found in: the text, and how many rows were dropped by then.
+    generation: u64 = 0
+    dropped: u64 = 0
+    alt: bool = false
+    epoch: u64 = 0
+    /// Rows before this one, counted from the first there ever was, do not change any more: whole
+    /// lines of the scrollback.
+    settled: u64 = 0
+}
+
+/// Where a search is. `current` counts from 1 for the oldest match, and is 0 without one.
+@derive(Copy, Eq, Show) pub struct Findings { pub current: u64, pub count: u64 }
+
+/// Searches for `query`, without regard to case unless `match_case` (for ASCII letters; others must
+/// match). The current match is the newest one that shows or is above the view, and the view scrolls
+/// to it. An empty query ends the search.
+pub fn View.find(mut v: View, query: str, match_case: bool) -> Findings {
+    v.find = Find { query: query.clone(), match_case }
+    search_all(mut v)
+    let last = first_row(v) + v.term.rows()
+    let at = v.find.matches.len()
+    while at > 1 && v.find.matches[at - 1].row >= last { at -= 1 }
+    v.find.current = if at > 0 { at - 1 } else { 0 }
+    v.show_match()
+    v.findings()
+}
+
+/// Goes to the next newer match, and from the newest to the oldest.
+pub fn View.find_next(mut v: View) -> Findings { v.find_step(true) }
+
+/// Goes to the next older match, and from the oldest to the newest.
+pub fn View.find_previous(mut v: View) -> Findings { v.find_step(false) }
+
+priv fn View.find_step(mut v: View, newer: bool) -> Findings {
+    v.search_again()
+    let n = v.find.matches.len()
+    if n > 0 {
+        v.find.current = (v.find.current + if newer { 1 } else { n - 1 }) % n
+        v.show_match()
+    }
+    v.findings()
+}
+
+/// Where the search is now. New output can add matches, and old ones go with their lines.
+pub fn View.findings(mut v: View) -> Findings {
+    v.search_again()
+    let n = v.find.matches.len()
+    Findings { current: if n == 0 { 0 } else { v.find.current + 1 }, count: n }
+}
+
+/// Notes the text the matches are found in.
+priv fn View.mark_searched(mut v: View) {
+    v.find.generation = v.term.generation()
+    v.find.dropped = dropped_rows(v)
+    v.find.alt = v.term.is_alt_screen()
+    v.find.epoch = epoch_of(v.term)
+    v.find.settled = v.find.dropped + on_screen(v.term) { s => line_start(s, s.scrollback_len()) }
+}
+
+/// Searches every line.
+priv fn search_all(mut v: View) {
+    v.mark_searched()
+    v.find.matches.clear()
+    if v.find.query.is_empty() { return }
+    let query = v.find.query.clone()
+    let match_case = v.find.match_case
+    let found = on_screen(v.term) { s => if match_case { vt.search_find_all(s, query) } else { vt.search_find_all_icase(s, query) } }
+    for m in found { v.find.matches.push(Match { row: m.abs_row, start: m.start_col, cells: m.end_col - m.start_col }) }
+}
+
+/// A line read here costs as much as this many that vt searches.
+priv const END_COST: u64 = 16
+
+/// Searches only the lines that can have changed since the last search, or answers false when they
+/// are too many. While a program writes, every frame of a view with an open search comes here, and a
+/// scrollback of 100,000 lines takes too long for that.
+priv fn search_end(mut v: View) -> bool {
+    let gone = dropped_rows(v)
+    let total = v.term.total_rows()
+    if v.find.epoch != epoch_of(v.term) || v.find.settled < gone || gone < v.find.dropped { return false }
+    let from = v.find.settled - gone
+    if from > total || (total - from) * END_COST > total { return false }
+    let since = gone - v.find.dropped
+    let kept: Vec<Match> = []
+    for m in v.find.matches { if m.row >= since && m.row - since < from { kept.push(Match { row: m.row - since, ..m }) } }
+    let query = std.bytes.of_str(v.find.query)
+    let match_case = v.find.match_case
+    on_screen(v.term) { s => search_rows(s, from, query, match_case, mut kept) }
+    v.find.matches = kept
+    v.mark_searched()
+    true
+}
+
+/// The first row of the line that row `row` belongs to.
+priv fn line_start(s: vt.Screen, row: u64) -> u64 {
+    let first = row
+    while first > 0 && s.row_meta(first - 1).is_wrapped() { first -= 1 }
+    first
+}
+
+/// The bytes of a line, and for each the cells of its character, counted from the line's first row.
+priv struct LineBytes { text: Vec<u8>, starts: Vec<u64>, ends: Vec<u64> }
+
+/// Adds the matches in the rows from `from` on, where a line starts. Matches can overlap.
+priv fn search_rows(s: vt.Screen, from: u64, query: [u8], match_case: bool, mut out: Vec<Match>) {
+    let row = from
+    while row < s.pages.total_rows {
+        let line = LineBytes { text: [], starts: [], ends: [] }
+        let next = row
+        loop {
+            let l = line_of(s, next)
+            add_bytes(mut line, l, (next - row) * s.cols)
+            next += 1
+            if !l.wrapped || next >= s.pages.total_rows { break }
+        }
+        let end = line.text.len()
+        while end > 0 && line.text[end - 1] == ' ' { end -= 1 }
+        for i in 0..end {
+            if i + query.len() > end { break }
+            if !same_bytes(line.text[i..i + query.len()], query, match_case) { continue }
+            let first = line.starts[i]
+            out.push(Match { row: row + first / s.cols, start: first % s.cols, cells: line.ends[i + query.len() - 1] - first })
+        }
+        row = next
+    }
+}
+
+priv fn add_bytes(mut line: LineBytes, l: Line, first: u64) {
+    let cell = first
+    for r in l.runs {
+        for i in 0..r.text.len() { line.text.push(r.text.byte(i)) }
+        if r.glyphs.is_empty() {
+            for _ in 0..r.text.len() {
+                line.starts.push(cell)
+                line.ends.push(cell + 1)
+                cell += 1
+            }
+            continue
+        }
+        let from: u64 = 0
+        for g in r.glyphs {
+            for _ in from..g.end {
+                line.starts.push(cell)
+                line.ends.push(cell + g.cols)
+            }
+            from = g.end
+            cell += g.cols
+        }
+    }
+}
+
+/// Compares texts of one length, ASCII letters in either case unless `match_case`.
+priv fn same_bytes(a: [u8], b: [u8], match_case: bool) -> bool {
+    for i in 0..a.len() {
+        if a[i] != b[i] && (match_case || std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i])) { return false }
+    }
+    true
+}
+
+/// Searches again if the text changed, and stays at the match it was at, or the nearest after it.
+priv fn View.search_again(mut v: View) {
+    if v.find.query.is_empty() { return }
+    if v.find.generation == v.term.generation() && v.find.alt == v.term.is_alt_screen() { return }
+    let was: Option<Match> = if v.find.matches.is_empty() { .None } else { .Some(v.find.matches[v.find.current]) }
+    let dropped = v.find.dropped
+    let count = v.find.matches.len()
+    let epoch = v.find.epoch
+    let current: u64 = 0
+    if !search_end(mut v) { search_all(mut v) }
+    if was.is_some() && epoch != v.find.epoch && count == v.find.matches.len() {
+        // Another width moved every match to another place.
+        return
+    }
+    if was is .Some(m) {
+        let row = m.row + dropped
+        while current + 1 < v.find.matches.len() {
+            let x = v.find.matches[current]
+            let at = x.row + v.find.dropped
+            if at > row || at == row && x.start >= m.start { break }
+            current += 1
+        }
+    } else if !v.find.matches.is_empty() { current = v.find.matches.len() - 1 }
+    v.find.current = current
+}
+
+/// Scrolls so that the current match shows, in the middle when it was out of sight.
+priv fn View.show_match(mut v: View) {
+    if v.find.matches.is_empty() { return }
+    let m = v.find.matches[v.find.current]
+    let first = first_row(v)
+    let rows = v.term.rows()
+    if m.row >= first && m.row < first + rows { return }
+    let _ = v.scroll_by((m.row.to_i64() - (rows / 2).to_i64()) - first.to_i64())
+}
+
+/// The cells of the matches among `rows` rows from `first` on, and whether they are the current one's.
+priv fn match_bands(mut v: View, first: u64, rows: u64) -> Vec<(Band, bool)> {
+    v.search_again()
+    let out: Vec<(Band, bool)> = []
+    let cols = v.term.cols()
+    for i in 0..v.find.matches.len() {
+        let m = v.find.matches[i]
+        if m.row >= first + rows { break }
+        if m.row + (m.start + m.cells) / cols < first { continue }
+        for b in bands_of(m.row, m.start, m.start + m.cells, cols) {
+            if b.row >= first && b.row < first + rows { out.push((Band { row: b.row - first, ..b }, i == v.find.current)) }
+        }
+    }
+    out
+}

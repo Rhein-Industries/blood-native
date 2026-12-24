@@ -1,0 +1,260 @@
+// Ported from nsh crates/nsh-base/src/toast/{manager,js}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The toasts there are and how long each stays. `Toaster` adds what they show and where.
+namespace surfaces
+
+/// The numbers a stack of toasts moves by. The defaults are Sonner's.
+@derive(Copy) pub struct ToastMotion {
+    /// How long a toast takes to come in, and the stack to make room. In ms.
+    pub duration: f64 = 400.0
+    /// How long one that goes stays on screen.
+    pub exit: f64 = 200.0
+    /// How much of each toast shows behind the one in front while the stack is closed up.
+    pub peek: f64 = 14.0
+    /// The space between toasts while it is spread out.
+    pub gap: f64 = 14.0
+    /// How much narrower each toast behind another is, as a share of its width.
+    pub scale_step: f64 = 0.05
+    /// How many show while the stack is closed up.
+    pub visible: u64 = 3
+}
+
+/// `ms`, unless that is no time at all: negative, endless or not a number.
+priv fn span_or(ms: f64, other: f64) -> f64 { if ms >= 0.0 && ms < std.f64.INFINITY { ms } else { other } }
+
+priv struct Kept<T> {
+    id: str
+    value: T
+    status: Status = .Starting
+    /// How much longer it stays once it is all there. None: until it is dismissed.
+    left: Option<f64>
+    /// How far into its entrance or exit it is.
+    spent: f64 = 0.0
+    /// Its exit is over.
+    gone: bool = false
+    /// When it was moved on last.
+    seen: f64
+}
+
+/// When its entrance, its stay or its exit is over, if nothing stops the time.
+priv fn Kept.due<T>(k: Kept<T>, duration: f64, exit: f64) -> f64 {
+    k.seen + match k.status {
+        .Starting => duration - k.spent
+        .Open => k.left ?? std.f64.INFINITY
+        .Ending => exit - k.spent
+    }
+}
+
+/// The toasts there are, oldest first, each with a value of the app's. The ones that go stay until
+/// their exit is over.
+pub struct Toasts<T> {
+    priv list: Vec<Kept<T>> = []
+    /// Where each toast is in `list`.
+    priv places: Map<str, u64> = Map.new()
+    /// How many are on their way out.
+    priv going: u64 = 0
+    priv duration: f64
+    priv exit: f64
+    /// When `advance` last looked, and the earliest time it could then find something new.
+    priv seen: f64 = 0.0
+    priv next: f64 = 0.0
+}
+
+/// What `advance` changed.
+pub struct ToastAdvance<T> {
+    /// A toast came, went or changed its status.
+    pub changed: bool = false
+    /// The ones that are all there now.
+    pub presented: Vec<str> = []
+    /// The ones whose time is up. They start to go.
+    pub ending: Vec<str> = []
+    /// The ones that are gone, with their values.
+    pub removed: Vec<(str, T)> = []
+}
+
+pub fn toasts<T>(motion: ToastMotion) -> Toasts<T> {
+    let usual = ToastMotion {}
+    Toasts { duration: span_or(motion.duration, usual.duration), exit: span_or(motion.exit, usual.exit) }
+}
+
+/// Takes other numbers to move by, from what comes in or goes next on.
+priv fn set_motion<T>(mut t: Toasts<T>, motion: ToastMotion) {
+    let usual = ToastMotion {}
+    t.duration = span_or(motion.duration, usual.duration)
+    t.exit = span_or(motion.exit, usual.exit)
+    t.next = t.seen
+}
+
+priv fn index_of<T>(t: Toasts<T>, id: str) -> Option<u64> { t.places.lookup_str(id) }
+
+/// Finds every place anew, after a toast left the list.
+priv fn Toasts.count<T>(mut t: Toasts<T>) {
+    t.places.clear()
+    t.going = 0
+    for i in 0..t.list.len() {
+        t.places.insert(t.list[i].id.clone(), i)
+        if t.list[i].status == .Ending { t.going += 1 }
+    }
+}
+
+/// How many there are, the ones that go included.
+pub fn Toasts.len<T>(t: Toasts<T>) -> u64 { t.list.len() }
+pub fn Toasts.is_empty<T>(t: Toasts<T>) -> bool { t.list.len() == 0 }
+pub fn Toasts.ids<T>(t: Toasts<T>) -> Vec<str> { [k.id.clone() for k in t.list] }
+
+/// None when there is no such toast.
+pub fn Toasts.status<T>(t: Toasts<T>, id: str) -> Option<Status> { if index_of(t, id) is .Some(i) { .Some(t.list[i].status) } else { .None } }
+
+pub fn Toasts.get<T>(t: Toasts<T>, id: str) -> Option<view T> {
+    let .Some(i) = index_of(t, id) else { return .None }
+    .Some(t.list[i].value)
+}
+
+/// Adds a toast as the newest, and answers the value of one with the same id that it replaces.
+/// `timeout` is how many ms it stays once it is all there. Without one, or with one that is no time
+/// at all, it stays until it is dismissed.
+pub fn Toasts.push<T>(mut t: Toasts<T>, move id: str, move value: T, timeout: Option<f64>, now: f64) -> Option<T> {
+    let old: Option<T> = .None
+    if index_of(t, id) is .Some(i) && t.list.try_remove(i) is .Some(was) {
+        let Kept { value: gone, .. } = move was
+        old = .Some(move gone)
+        t.count()
+    }
+    t.places.insert(id.clone(), t.list.len())
+    t.list.push(Kept { id: move id, value: move value, left: a_time(timeout), seen: now })
+    t.next = std.f64.min(t.next, now + t.duration)
+    old
+}
+
+priv fn a_time(ms: Option<f64>) -> Option<f64> {
+    if ms is .Some(x) && x >= 0.0 && x < std.f64.INFINITY { return ms }
+    .None
+}
+
+/// Changes what a toast holds, where it is and as long as it was to stay. Answers whether there is
+/// one.
+pub fn Toasts.set<T>(mut t: Toasts<T>, id: str, move value: T) -> bool {
+    let .Some(i) = index_of(t, id) else { return false }
+    t.list[i].value = move value
+    true
+}
+
+/// Starts the time a toast stays over. Answers whether there is one.
+pub fn Toasts.restart<T>(mut t: Toasts<T>, id: str, timeout: Option<f64>) -> bool {
+    let .Some(i) = index_of(t, id) else { return false }
+    t.list[i].left = a_time(timeout)
+    t.next = std.f64.min(t.next, t.list[i].due(t.duration, t.exit))
+    true
+}
+
+/// Makes a toast go. Answers whether that changes anything.
+pub fn Toasts.dismiss<T>(mut t: Toasts<T>, id: str, now: f64) -> bool {
+    let .Some(i) = index_of(t, id) else { return false }
+    if t.list[i].status == .Ending { return false }
+    t.list[i].status = .Ending
+    t.list[i].spent = 0.0
+    t.list[i].seen = now
+    t.going += 1
+    t.next = std.f64.min(t.next, now + t.exit)
+    true
+}
+
+/// Makes every toast go, and answers which ones that changes.
+pub fn Toasts.dismiss_all<T>(mut t: Toasts<T>, now: f64) -> Vec<str> {
+    let ids: Vec<str> = [k.id.clone() for k in t.list if k.status != .Ending]
+    for id in ids { let _ = t.dismiss(id, now) }
+    ids
+}
+
+/// The newest `limit` toasts and all that are on their way out, oldest first.
+pub fn Toasts.visible<T>(t: Toasts<T>, limit: u64) -> Vec<str> {
+    let staying = t.list.len() - t.going
+    let ids: Vec<str> = []
+    for k in t.list {
+        if k.status == .Ending {
+            ids.push(k.id.clone())
+        } else {
+            if staying <= limit { ids.push(k.id.clone()) }
+            staying -= 1
+        }
+    }
+    ids
+}
+
+/// The newest toast that is not on its way out.
+pub fn Toasts.newest<T>(t: Toasts<T>) -> Option<str> {
+    let i = t.list.len()
+    while i > 0 {
+        i -= 1
+        if t.list[i].status != .Ending { return .Some(t.list[i].id.clone()) }
+    }
+    .None
+}
+
+/// Moves every toast on to `now`. While `paused` the time of those that are all there stands still.
+/// To pause or go on at some time, move them on to that time first.
+pub fn Toasts.advance<T>(mut t: Toasts<T>, now: f64, paused: bool) -> ToastAdvance<T> {
+    let out: ToastAdvance<T> = ToastAdvance {}
+    if now.is_nan() || now == t.seen && now < t.next { return out }
+    let gone: u64 = 0
+    let duration = t.duration
+    let exit = t.exit
+    let next = std.f64.INFINITY
+    for k in mut t.list {
+        // Against the time that `deadline` gave: summing up what passed could round to just short of it.
+        let over = now >= k.due(duration, exit)
+        let passed = std.f64.max(now - k.seen, 0.0)
+        k.seen = now
+        match k.status {
+            .Starting => {
+                k.spent += passed
+                if over {
+                    k.status = .Open
+                    k.spent = 0.0
+                    out.presented.push(k.id.clone())
+                }
+            }
+            .Open => if !paused && k.left is .Some(left) {
+                k.left = .Some(std.f64.max(left - passed, 0.0))
+                if over {
+                    k.status = .Ending
+                    t.going += 1
+                    out.ending.push(k.id.clone())
+                }
+            }
+            .Ending => {
+                k.spent += passed
+                if over {
+                    k.gone = true
+                    gone += 1
+                }
+            }
+        }
+        next = std.f64.min(next, k.due(duration, exit))
+    }
+    if gone > 0 {
+        let rest: Vec<Kept<T>> = []
+        while t.list.try_pop() is .Some(k) {
+            if k.gone {
+                let Kept { id, value, .. } = move k
+                out.removed.push((move id, move value))
+            } else {
+                rest.push(move k)
+            }
+        }
+        out.removed.reverse()
+        rest.reverse()
+        t.list = move rest
+        t.count()
+    }
+    t.seen = now
+    t.next = next
+    out.changed = out.presented.len() + out.ending.len() + out.removed.len() > 0
+    out
+}
+
+/// When `advance` will next change something. None: not before something else does.
+pub fn Toasts.deadline<T>(t: Toasts<T>, paused: bool) -> Option<f64> {
+    let at = std.f64.INFINITY
+    for k in t.list { if !paused || k.status != .Open { at = std.f64.min(at, k.due(t.duration, t.exit)) } }
+    if at < std.f64.INFINITY { .Some(at) } else { .None }
+}

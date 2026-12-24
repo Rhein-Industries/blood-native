@@ -1,0 +1,208 @@
+/// The tokens of HTML as browsers read them: tags with their attributes, text with its character
+/// references, comments left out.
+namespace markup
+
+/// A token of HTML.
+@derive(Eq)
+enum HtmlToken {
+    /// `names` in lower case. `closed` is whether it ends with `/>`.
+    Open { name: str, attributes: Vec<Attribute>, closed: bool }
+    Close { name: str }
+    Text { text: str }
+    /// `<!DOCTYPE html>`; `quirks` for one of the old kinds.
+    Doctype { quirks: bool }
+}
+
+/// The token at `at` of `source` and where it ends. `None` for one that says nothing (a comment).
+fn html_token(source: str, at: u64) -> (Option<HtmlToken>, u64) {
+    let len = source.len()
+    if source.byte(at) != '<' {
+        let end = find_byte(source, at, '<')
+        return (.Some(.Text { text: html_text(source[at..end], false) }), end)
+    }
+    let next: u8 = if at + 1 < len { source.byte(at + 1) } else { ' ' }
+    if is_ascii_letter(next) { return html_tag(source, at) }
+    if next == '/' {
+        let after: u8 = if at + 2 < len { source.byte(at + 2) } else { ' ' }
+        if is_ascii_letter(after) { return html_tag(source, at) }
+        if at + 2 < len { return (.None, std.num.min<u64>(find_byte(source, at + 2, '>') + 1, len)) }
+    }
+    if next == '!' {
+        if std.text.matches_at(source, at, "<!--") { return (.None, comment_end(source, at + 4)) }
+        let end = find_byte(source, at, '>')
+        let inside = ascii_lowered(source[at + 2..end])
+        let kind: Option<HtmlToken> = .None
+        if inside.starts_with("doctype") {
+            let name = inside[7..inside.len()].trim()
+            kind = .Some(.Doctype { quirks: name != "html" && !name.contains("about:legacy-compat") && !name.contains("//dtd html 4.01//") && !name.contains("//dtd xhtml 1.0 strict//") })
+        }
+        return (move kind, std.num.min<u64>(end + 1, len))
+    }
+    if next == '?' { return (.None, std.num.min<u64>(find_byte(source, at, '>') + 1, len)) }
+    (.Some(.Text { text: "<" }), at + 1)
+}
+
+/// Where the comment whose text starts at `from` ends, the end of `source` when nothing ends it.
+priv fn comment_end(source: str, from: u64) -> u64 {
+    if byte_is(source, from, '>') { return from + 1 }
+    if std.text.matches_at(source, from, "->") { return from + 2 }
+    let i = from
+    while i < source.len() {
+        i = find_byte(source, i, '-')
+        if std.text.matches_at(source, i, "-->") { return i + 3 }
+        if std.text.matches_at(source, i, "--!>") { return i + 4 }
+        i += 1
+    }
+    source.len()
+}
+
+/// White space between the parts of a tag.
+fn is_html_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 }
+
+/// The tag at `at` and where it ends. A tag nothing ends says nothing.
+priv fn html_tag(source: str, at: u64) -> (Option<HtmlToken>, u64) {
+    let len = source.len()
+    let closing = source.byte(at + 1) == '/'
+    let start = if closing { at + 2 } else { at + 1 }
+    let i = start
+    while i < len && !is_html_space(source.byte(i)) && source.byte(i) != '/' && source.byte(i) != '>' { i += 1 }
+    let name = ascii_lowered(source[start..i])
+    let attributes: Vec<Attribute> = []
+    let closed = false
+    loop {
+        while i < len && (is_html_space(source.byte(i)) || source.byte(i) == '/') {
+            closed = source.byte(i) == '/'
+            i += 1
+        }
+        if i >= len { return (.None, len) }
+        if source.byte(i) == '>' { break }
+        closed = false
+        let from = i
+        // A name may start with a `=`.
+        i += 1
+        while i < len && !is_html_space(source.byte(i)) && source.byte(i) != '/' && source.byte(i) != '>' && source.byte(i) != '=' { i += 1 }
+        let attribute = Attribute { name: ascii_lowered(source[from..i]), value: "" }
+        let value = i
+        while value < len && is_html_space(source.byte(value)) { value += 1 }
+        if byte_is(source, value, '=') {
+            value += 1
+            while value < len && is_html_space(source.byte(value)) { value += 1 }
+            if value >= len { return (.None, len) }
+            let quote = source.byte(value)
+            if quote == '"' || quote == '\'' {
+                i = find_byte(source, value + 1, quote)
+                if i == len { return (.None, len) }
+                attribute.value = html_text(source[value + 1..i], true)
+                i += 1
+            } else {
+                i = value
+                while i < len && !is_html_space(source.byte(i)) && source.byte(i) != '>' { i += 1 }
+                attribute.value = html_text(source[value..i], true)
+            }
+        }
+        if !has_attribute(attributes, attribute.name) { attributes.push(move attribute) }
+    }
+    (.Some(if closing { .Close { name: move name } } else { .Open { name: move name, attributes: move attributes, closed } }), i + 1)
+}
+
+fn has_attribute(attributes: Vec<Attribute>, name: str) -> bool {
+    for a in attributes { if a.name == name { return true } }
+    false
+}
+
+/// Where the closing tag of the element `name`, whose content is raw text, starts in `source` from
+/// `from` on: its end when there is none.
+fn raw_text_end(source: str, from: u64, name: str) -> u64 {
+    let i = from
+    while i < source.len() {
+        i = find_byte(source, i, '<')
+        let end = i + 2 + name.len()
+        if end <= source.len() && byte_is(source, i + 1, '/') && source.is_char_boundary(end) && source[i + 2..end].eq_ignore_ascii_case(name) {
+            if end == source.len() || is_html_space(source.byte(end)) || source.byte(end) == '/' || source.byte(end) == '>' { return i }
+        }
+        i += 1
+    }
+    source.len()
+}
+
+/// `s` with its character references replaced. HTML also has some without a `;` (`&copy 2024`),
+/// which in an attribute's value (`attribute`) are none before a letter, a digit or a `=`:
+/// `?a=1&copy=2` keeps its parameter.
+fn html_text(s: str, attribute: bool) -> str {
+    if attribute && find_byte(s, 0, 0) < s.len() { return html_text(without_nul(s), true) }
+    if find_byte(s, 0, '&') == s.len() { return owned(s) }
+    let out = std.text.with_capacity(s.len())
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        i = find_byte(s, i, '&')
+        if i == s.len() { break }
+        let found = html_reference(s, i, attribute)
+        if move found is .Some((end, text)) {
+            out.push(s[copied..i])
+            out.push(text)
+            copied = end
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[copied..s.len()])
+    move out
+}
+
+priv fn html_reference(s: str, at: u64, attribute: bool) -> Option<(u64, str)> {
+    if byte_is(s, at + 1, '#') { return number_reference(s, at + 2) }
+    let whole = character_reference(s, at)
+    if whole is .Some(_) { return move whole }
+    let end = at + 1
+    while end < s.len() && end - at <= 6 && (is_ascii_letter(s.byte(end)) || is_ascii_digit(s.byte(end))) { end += 1 }
+    // The longest name: `&notit` is `¬it`.
+    while end > at + 2 {
+        if is_short_name(s[at + 1..end]) {
+            if attribute && end < s.len() && (s.byte(end) == '=' || is_ascii_letter(s.byte(end)) || is_ascii_digit(s.byte(end))) { return .None }
+            let name = s[at + 1..end]
+            let (_, text) = character_reference("&$name;", 0)?
+            return .Some((end, move text))
+        }
+        end -= 1
+    }
+    .None
+}
+
+/// The character whose number is written at `at`, after `&#`.
+priv fn number_reference(s: str, at: u64) -> Option<(u64, str)> {
+    let hex = byte_is(s, at, 'x') || byte_is(s, at, 'X')
+    let i = if hex { at + 1 } else { at }
+    let start = i
+    let code: u32 = 0
+    while i < s.len() {
+        let .Some(digit) = digit_value(s.byte(i), hex) else { break }
+        if code < 0x110000 { code = code * (if hex { 16 } else { 10 }) + digit }
+        i += 1
+    }
+    if i == start { return .None }
+    // The numbers that Windows-1252 gives characters are those.
+    let shown: u32 = if code >= 0x80 && code < 0xa0 { WINDOWS[(code - 0x80).to_u64()] } else if code == 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { 0xfffd } else { code }
+    .Some((if byte_is(s, i, ';') { i + 1 } else { i }, std.text.from_scalar(shown)))
+}
+
+priv const WINDOWS: [u32; 32] = [
+    0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
+]
+
+/// The character references HTML also reads without a `;`.
+priv fn is_short_name(name: str) -> bool {
+    match name {
+        "AElig" | "AMP" | "Aacute" | "Acirc" | "Agrave" | "Aring" | "Atilde" | "Auml" | "COPY" | "Ccedil" | "ETH" | "Eacute" | "Ecirc" | "Egrave" => true
+        "Euml" | "GT" | "Iacute" | "Icirc" | "Igrave" | "Iuml" | "LT" | "Ntilde" | "Oacute" | "Ocirc" | "Ograve" | "Oslash" | "Otilde" | "Ouml" => true
+        "QUOT" | "REG" | "THORN" | "Uacute" | "Ucirc" | "Ugrave" | "Uuml" | "Yacute" | "aacute" | "acirc" | "acute" | "aelig" | "agrave" => true
+        "amp" | "aring" | "atilde" | "auml" | "brvbar" | "ccedil" | "cedil" | "cent" | "copy" | "curren" | "deg" | "divide" | "eacute" => true
+        "ecirc" | "egrave" | "eth" | "euml" | "frac12" | "frac14" | "frac34" | "gt" | "iacute" | "icirc" | "iexcl" | "igrave" | "iquest" => true
+        "iuml" | "laquo" | "lt" | "macr" | "micro" | "middot" | "nbsp" | "not" | "ntilde" | "oacute" | "ocirc" | "ograve" | "ordf" | "ordm" => true
+        "oslash" | "otilde" | "ouml" | "para" | "plusmn" | "pound" | "quot" | "raquo" | "reg" | "sect" | "shy" | "sup1" | "sup2" | "sup3" => true
+        "szlig" | "thorn" | "times" | "uacute" | "ucirc" | "ugrave" | "uml" | "uuml" | "yacute" | "yen" | "yuml" => true
+        _ => false
+    }
+}

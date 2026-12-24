@@ -1,0 +1,413 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/formats/markdown.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Documents as Markdown: CommonMark with GitHub's tables, tasks and strikethrough.
+namespace prose
+
+/// The document as Markdown, which `prose_markup.from_markdown` reads back. Styles that Markdown has
+/// no signs for, and tables that it cannot show, are written as HTML. Empty paragraphs are left out.
+pub fn Editor.markdown(e: Editor) -> str { to_markdown(e.doc(), e.schema()) }
+
+/// A document, or a part of one, as Markdown.
+pub fn to_markdown(doc: richtext.Node, s: richtext.Schema) -> str {
+    let text = std.text.join(md_blocks(doc.content(), s), "\n\n")
+    if text.is_empty() { text } else { "$text\n" }
+}
+
+/// What is selected as Markdown.
+pub fn Editor.selected_markdown(e: Editor) -> str {
+    let slice = e.selection().content(e.doc())
+    if slice.content.first() is .Some(n) && n.is_inline() { return md_inline(slice.content, e.schema(), 0) }
+    std.text.join(md_blocks(slice.content, e.schema()), "\n\n")
+}
+
+/// Each block as its lines in one text. Those without anything to write are left out.
+priv fn md_blocks(content: richtext.Fragment, s: richtext.Schema) -> Vec<str> {
+    let out: Vec<str> = []
+    // Two lists of a kind that follow each other would be read as one, unless their signs are different.
+    let last: Option<str> = .None
+    let is_other = false
+    for node in content.nodes() {
+        let is_list = list_kind(node, s) is .Some(_)
+        let kind = if is_list { if is_a(node, s, "orderedList") { "1" } else { "-" } } else { "" }
+        is_other = is_list && last == Option.Some(kind.clone()) && !is_other
+        let text = md_block(node, s, is_other)
+        if text.is_empty() { continue }
+        last = .Some(kind)
+        out.push(text)
+    }
+    out
+}
+
+priv fn md_block(n: richtext.Node, s: richtext.Schema, is_other: bool) -> str {
+    match n.name(s) {
+        "heading" => md_heading(n, s)
+        "blockquote" => with_start(std.text.join(md_blocks(n.content(), s), "\n\n"), "> ", ">")
+        "bulletList" | "orderedList" | "taskList" => md_list(n, s, is_other)
+        "codeBlock" => {
+            let text = n.text_content(s)
+            let fence = std.text.repeat("`", std.num.max<u64>(longest_run(text, '`') + 1, 3))
+            "$fence${md_language(str_attr(n.attrs(), "language"))}\n$text\n$fence"
+        }
+        "horizontalRule" => "---"
+        "image" => md_image(n)
+        "table" => md_table(n, s) ?? md_html(n, s)
+        _ => if n.is_textblock() { md_inline(n.content(), s, 0) } else if n.is_leaf() { "" } else { std.text.join(md_blocks(n.content(), s), "\n\n") }
+    }
+}
+
+priv fn md_heading(n: richtext.Node, s: richtext.Schema) -> str {
+    let level = std.num.clamp<u64>(number_attr(n.attrs(), "level", 1), 1, 6)
+    let title = md_inline(n.content(), s, level)
+    // A heading after `#` ends with its line. Of the first two levels there is a form with more lines.
+    let is_long = level <= 2 && title.contains("\n")
+    if !is_long {
+        let end = std.text.trim_end_view(title).len()
+        let sharp = end
+        let bytes: [u8] = title
+        while sharp > 0 && bytes[sharp - 1] == '#' { sharp -= 1 }
+        // These would close the heading instead of being in it.
+        if sharp < end && (sharp == 0 || bytes[sharp - 1] == ' ' || bytes[sharp - 1] == '\t') { title = "${title[0..sharp]}\\${title[sharp..title.len()]}" }
+    }
+    if title.starts_with(" ") || title.starts_with("\t") { title = "${space_code(title[0..1])}${title[1..title.len()]}" }
+    keep_last_space(mut title)
+    if is_long { "$title\n${if level == 1 { "===" } else { "---" }}" } else { "${std.text.repeat("#", level)} $title" }
+}
+
+/// Puts a sign before every line.
+priv fn with_start(text: str, sign: str, empty: str) -> str {
+    let lines = std.text.split(text, "\n")
+    for line in mut lines { line = if line.is_empty() { empty.clone() } else { "$sign$line" } }
+    std.text.join(lines, "\n")
+}
+
+priv fn longest_run(text: str, sign: u8) -> u64 {
+    let (best, run): (u64, u64) = (0, 0)
+    let bytes: [u8] = text
+    for b in bytes {
+        run = if b == sign { run + 1 } else { 0 }
+        best = std.num.max<u64>(best, run)
+    }
+    best
+}
+
+/// The language of a block of code. What would end it early is written by its number.
+priv fn md_language(language: str) -> str {
+    let bytes: [u8] = language
+    if !bytes.any({ b => b == '`' || b <= ' ' }) { return language.clone() }
+    let out = ""
+    let from: u64 = 0
+    for i in 0..bytes.len {
+        if !(bytes[i] == '`' || bytes[i] == '\\' || bytes[i] == '&' || bytes[i] <= ' ') { continue }
+        out.push("${language[from..i]}&#${bytes[i]};")
+        from = i + 1
+    }
+    "$out${language[from..language.len()]}"
+}
+
+priv fn md_image(n: richtext.Node) -> str { "![${md_text(str_attr(n.attrs(), "alt"), false, true)}](${md_address(str_attr(n.attrs(), "src"), str_attr(n.attrs(), "title"))})" }
+
+/// An address and a title behind it, for the round brackets of a link.
+priv fn md_address(href: str, title: str) -> str {
+    let bytes: [u8] = href
+    let needs_brackets = href.is_empty() || bytes.any({ b => b != '\n' && b != '\r' && (b <= ' ' || b == '(' || b == ')' || b == '<' || b == '>' || b == 127) })
+    let address = quoted(href, "<>")
+    let out = if needs_brackets { "<$address>" } else { address }
+    if title.is_empty() { out } else { "$out \"${quoted(title, "\"")}\"" }
+}
+
+/// Text with a backslash before some signs, before backslashes, and before what reads as a character's name.
+priv fn quoted(text: str, signs: str) -> str {
+    let out = std.text.with_capacity(text.len() + 4)
+    let bytes: [u8] = text
+    let from: u64 = 0
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b == '\n' || b == '\r' {
+            out.push("${text[from..i]}&#$b;")
+            from = i + 1
+        } else if b == '\\' || (b < 128 && signs.contains(text[i..i + 1])) || (b == '&' && is_code_after(bytes, i)) {
+            out.push("${text[from..i]}\\")
+            from = i
+        }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Whether an `&` starts the name or number of a character, up to its semicolon.
+priv fn is_code_after(bytes: [u8], at: u64) -> bool {
+    let i = at + 1
+    while i < bytes.len && i < at + 33 && (std.text.is_ascii_alnum(bytes[i]) || (bytes[i] == '#' && i == at + 1)) { i += 1 }
+    i > at + 1 && i < bytes.len && bytes[i] == ';'
+}
+
+priv fn md_list(n: richtext.Node, s: richtext.Schema, is_other: bool) -> str {
+    let is_numbers = is_a(n, s, "orderedList")
+    // Items of one paragraph and inner lists stand line by line.
+    let is_tight = n.content().nodes().all { item =>
+        let nodes = item.content().nodes()
+        nodes.len() <= 1 || nodes[1..nodes.len()].all({ child => list_kind(child, s) is .Some(_) })
+    }
+    let out: Vec<str> = []
+    let number = number_attr(n.attrs(), "start", 1)
+    for item in n.content().nodes() {
+        let sign = if is_numbers { "$number${if is_other { ")" } else { "." }} " } else if is_other { "+ " } else { "- " }
+        let indent = std.text.repeat(" ", sign.len())
+        number += 1
+        if is_a(n, s, "taskList") { sign = "$sign[${if is_checked(item) { "x" } else { " " }}] " }
+        let blocks = md_blocks(item.content(), s)
+        let text = std.text.join(blocks, if is_tight { "\n" } else { "\n\n" })
+        let starts_empty = item.len() > 0 && item.child(0).is_textblock() && item.child(0).content().is_empty()
+        if starts_empty && item.len() > 1 && !is_a(n, s, "taskList") {
+            // What follows an empty first line has to be on the next one, or it is no part of the item.
+            out.push("${std.text.trim_end(sign)}\n${with_start(text, indent, "")}")
+        } else {
+            let lines = with_start(text, indent, "")
+            out.push("${if lines.is_empty() { std.text.trim_end(sign) } else { sign }}${if lines.is_empty() { "" } else { lines[indent.len()..lines.len()] }}")
+        }
+    }
+    std.text.join(out, if is_tight { "\n" } else { "\n\n" })
+}
+
+/// A table that Markdown can show: a header, one line in each cell and none over several columns or rows.
+priv fn md_table(n: richtext.Node, s: richtext.Schema) -> Option<str> {
+    let lines: Vec<str> = []
+    if n.len() == 0 { return .None }
+    let columns = n.child(0).len()
+    if columns == 0 { return .None }
+    for i in 0..n.len() {
+        let row = n.child(i)
+        if row.len() != columns { return .None }
+        let (line, below) = ("|", "|")
+        for k in 0..columns {
+            let cell = row.child(k)
+            if is_a(cell, s, "tableHeader") != (i == 0) || richtext.colspan(cell) > 1 || richtext.rowspan(cell) > 1 || cell.len() != 1 { return .None }
+            let text = cell.child(0)
+            if !is_a(text, s, "paragraph") || text.content().nodes().any({ part => !part.is_text() }) { return .None }
+            let words = md_inline(text.content(), s, 0)
+            if words.contains("\n") { return .None }
+            line.push(" ${escape_pipes(words)} |")
+            below.push(match str_attr(text.attrs(), "textAlign") { "left" => " :--- |", "center" => " :---: |", "right" => " ---: |", _ => " --- |" })
+        }
+        lines.push(line)
+        if i == 0 { lines.push(below) }
+    }
+    .Some(std.text.join(lines, "\n"))
+}
+
+/// A block as HTML on one line, so that an empty line in it does not end it.
+priv fn md_html(n: richtext.Node, s: richtext.Schema) -> str {
+    let out = ""
+    put_html(mut out, n, s)
+    std.text.replace(out, "\n", "&#10;")
+}
+
+/// A backslash before each `|` that has none.
+priv fn escape_pipes(text: str) -> str {
+    let out = ""
+    let bytes: [u8] = text
+    let (from, slashes): (u64, u64) = (0, 0)
+    for i in 0..bytes.len {
+        if bytes[i] == '|' && slashes % 2 == 0 {
+            out.push("${text[from..i]}\\")
+            from = i
+        }
+        slashes = if bytes[i] == '\\' { slashes + 1 } else { 0 }
+    }
+    "$out${text[from..text.len()]}"
+}
+
+// ---- text ----
+
+/// What goes before and after text with a mark.
+priv fn md_sign(m: richtext.Mark, s: richtext.Schema) -> (str, str) {
+    match m.kind.name(s) {
+        "bold" => ("**", "**")
+        "italic" => ("*", "*")
+        "strike" => ("~~", "~~")
+        "link" => ("[", "](${md_address(str_attr(m.attrs, "href"), str_attr(m.attrs, "title"))})")
+        "code" => ("", "")
+        _ => html_sign(m, s)
+    }
+}
+
+/// The text of a block with its styles; `level` is that of a heading. A line break is a backslash and
+/// a new line, or in a heading of one line a code.
+priv fn md_inline(content: richtext.Fragment, s: richtext.Schema, level: u64) -> str {
+    let out = ""
+    let open: Vec<richtext.Mark> = []
+    let nodes = content.nodes()
+    // Whether there is nothing but space from here on.
+    for i in 0..nodes.len {
+        let child: view richtext.Node = nodes[i]
+        let is_code = child.marks().any { m => m.kind.is_code() }
+        let marks = child.marks().filter { m => !m.kind.is_code() && !md_sign(m, s).0.is_empty() }
+        // The marks that go on stay open, the others close, with the space before them outside.
+        let keep: u64 = 0
+        while keep < open.len() && marks.contains(open[keep]) { keep += 1 }
+        close_marks(mut out, mut open, keep, s)
+        let text = if child.is_text() {
+            if is_code { md_code(child.text().to_owned()) } else {
+                let has_link = marks.any { m => m.kind.name(s) == "link" }
+                md_text(child.text().to_owned(), (out.is_empty() && level == 0) || out.ends_with("\n"), has_link || (level > 0 && child.text().contains("\n")))
+            }
+        } else if is_a(child, s, "hardBreak") {
+            // A break needs a line after it.
+            let is_last = i + 1 == nodes.len
+            if level > 2 { "&#10;" } else if is_last { "" } else { "\\\n" }
+        } else if is_a(child, s, "image") { md_image(child) } else { md_text(child.text_content(s), false, false) }
+        let words = trim_blank(text)
+        out.push(text[0..text.len() - words.len()])
+        if words.is_empty() { continue }
+        let added = marks.filter { m => !open.contains(m) }
+        // What ends first is opened last.
+        let lasts = added.map { m =>
+            let end = i + 1
+            while end < nodes.len && nodes[end].marks().contains(m) { end += 1 }
+            end
+        }
+        for a in 1..added.len() {
+            let b = a
+            while b > 0 && lasts[b] > lasts[b - 1] {
+                lasts.swap(b, b - 1)
+                added.swap(b, b - 1)
+                b -= 1
+            }
+        }
+        for m in added {
+            // Before the bracket of a link this would make it an image.
+            if m.kind.name(s) == "link" && out.ends_with("!") { out = "${out[0..out.len() - 1]}\\!" }
+            out.push(md_sign(m, s).0)
+            open.push(m.clone())
+        }
+        out.push(words)
+    }
+    close_marks(mut out, mut open, 0, s)
+    if level == 0 {
+        // Space at the ends would be lost.
+        if !trim_blank(out).is_empty() { keep_last_space(mut out) } else { return "" }
+        if out.starts_with(" ") || out.starts_with("\t") { out = "${space_code(out[0..1])}${out[1..out.len()]}" }
+    }
+    out
+}
+
+/// Text without the spaces and tabs at its start.
+priv fn trim_blank(text: str) -> str {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    while from < bytes.len && (bytes[from] == ' ' || bytes[from] == '\t') { from += 1 }
+    text[from..text.len()].clone()
+}
+
+/// Closes marks down to `keep`, and puts the space before them behind them.
+priv fn close_marks(mut out: str, mut open: Vec<richtext.Mark>, keep: u64, s: richtext.Schema) {
+    if open.len() <= keep { return }
+    let end = blank_end(out)
+    let space = out[end..out.len()].clone()
+    out = out[0..end].clone()
+    while open.len() > keep {
+        out.push(md_sign(open[open.len() - 1], s).1)
+        open.truncate(open.len() - 1)
+    }
+    out.push(space)
+}
+
+/// Where the spaces and tabs at the end of a text start.
+priv fn blank_end(text: str) -> u64 {
+    let bytes: [u8] = text
+    let end = bytes.len
+    while end > 0 && (bytes[end - 1] == ' ' || bytes[end - 1] == '\t') { end -= 1 }
+    end
+}
+
+priv fn space_code(space: str) -> str { if space == "\t" { "&#9;" } else { "&#32;" } }
+
+/// Keeps a space at the end of a line from being cut off.
+priv fn keep_last_space(mut text: str) {
+    if text.ends_with(" ") || text.ends_with("\t") {
+        let code = space_code(text[text.len() - 1..text.len()])
+        text = text[0..text.len() - 1].clone()
+        text.push(code)
+    }
+}
+
+priv fn md_code(text: str) -> str {
+    let fence = std.text.repeat("`", longest_run(text, '`') + 1)
+    // One space on both sides is taken off when it is read.
+    let has_both = text.starts_with(" ") && text.ends_with(" ") && !std.text.trim_view(text).is_empty()
+    let pad = if text.starts_with("`") || text.ends_with("`") || has_both { " " } else { "" }
+    "$fence$pad$text$pad$fence"
+}
+
+/// Text with a backslash before what Markdown would take for its own signs, everywhere or, with
+/// `starts_line`, at the start of a line. On `one_line` its line breaks are written as codes.
+priv fn md_text(text: str, starts_line: bool, one_line: bool) -> str {
+    let out = std.text.with_capacity(text.len() + 8)
+    let bytes: [u8] = text
+    // In the words of a link an address is one already, unless a backslash would become a part of it.
+    let breaks_links = !one_line || bytes.any({ b => match b { '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~' | '|' | '\n' | '\r' | '&' => true, _ => false } })
+    let is_start = starts_line
+    let from: u64 = 0
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b == '\n' || b == '\r' {
+            out.push(text[from..i])
+            from = i
+            if one_line {
+                out.push("&#$b;")
+                from = i + 1
+            } else { keep_last_space(mut out) }
+            is_start = !one_line && b == '\n'
+            continue
+        }
+        if is_start && (b == ' ' || b == '\t') {
+            out.push("${text[from..i]}${space_code(text[i..i + 1])}")
+            from = i + 1
+            is_start = false
+            continue
+        }
+        // `12.` and `12)` start a list where only digits stand before.
+        let closes_number = (b == '.' || b == ')') && i > 0 && std.text.is_ascii_digit(bytes[i - 1]) && starts_with_digits(bytes, i, starts_line)
+        let is_sign = match b {
+            '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~' | '|' => true,
+            '#' | '>' | '-' | '+' => is_start,
+            '=' => is_start || (i + 1 < bytes.len && bytes[i + 1] == '=') || (i > 0 && bytes[i - 1] == '='),
+            '&' => i + 1 < bytes.len && (std.text.is_ascii_alnum(bytes[i + 1]) || bytes[i + 1] == '#'),
+            '!' => i + 1 < bytes.len && bytes[i + 1] == '[',
+            ':' | '.' | '@' => closes_number || (breaks_links && makes_link(text, i)),
+            _ => closes_number,
+        }
+        is_start = false
+        if !is_sign { continue }
+        out.push("${text[from..i]}\\")
+        from = i
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Whether a line has nothing but digits before `end`.
+priv fn starts_with_digits(bytes: [u8], end: u64, starts_line: bool) -> bool {
+    let i = end
+    while i > 0 && std.text.is_ascii_digit(bytes[i - 1]) { i -= 1 }
+    if i == 0 { starts_line } else { bytes[i - 1] == '\n' }
+}
+
+/// Whether a sign is what makes readers of GitHub's Markdown see a link in plain text: the colon of
+/// `https://a`, the first point of `www.a`, or the at sign of `me@example.com`.
+priv fn makes_link(text: str, at: u64) -> bool {
+    let bytes: [u8] = text
+    if bytes[at] == ':' {
+        let start = at
+        while start > 0 && std.text.is_ascii_alpha(bytes[start - 1]) { start -= 1 }
+        let scheme = std.text.lower(text[start..at])
+        return (scheme == "http" || scheme == "https") && text[at..text.len()].starts_with("://") && at + 3 < bytes.len && bytes[at + 3] > ' '
+    }
+    if bytes[at] == '.' { return at >= 3 && std.text.lower(text[at - 3..at]) == "www" && (at == 3 || !(std.text.is_ascii_alnum(bytes[at - 4]) || bytes[at - 4] >= 128)) }
+    if at == 0 || !(std.text.is_ascii_alnum(bytes[at - 1]) || bytes[at - 1] == '+' || bytes[at - 1] == '-' || bytes[at - 1] == '.') { return false }
+    let (i, has_point) = (at + 1, false)
+    while i < bytes.len && (std.text.is_ascii_alnum(bytes[i]) || bytes[i] == '-' || (bytes[i] == '.' && i + 1 < bytes.len && std.text.is_ascii_alnum(bytes[i + 1]))) {
+        if bytes[i] == '.' { has_point = true }
+        i += 1
+    }
+    has_point && std.text.is_ascii_alpha(bytes[i - 1])
+}

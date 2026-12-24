@@ -1,0 +1,292 @@
+// Ported from nsh crates/nsh-platform-linux/src/image.rs (Apache-2.0, Copyright 2026 Longbridge),
+// changed.
+namespace images
+
+priv fn shows_uri(uri: str) -> Look { Look { source: source(uri) } }
+priv fn frame_size() -> layout.Size { layout.Size { w: 100.0, h: 100.0 } }
+
+/// A decoded picture named `key`, 400 pixels wide, decoded with `side`.
+priv fn picture(key: str, side: u32) -> Picture {
+    Picture { lease: Lease { key: key.clone(), serial: 1 }, natural: .Pixels(Pixels { w: 400, h: 400 }), side }
+}
+
+priv fn keys(leases: [Lease]) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in leases { out.push(l.key.clone()) }
+    out
+}
+
+test "a view loads once it has a size, and shows what comes" {
+    let v = View {}
+    assert v.stage() is .Empty
+    assert v.set(shows_uri("a"))
+    assert v.stage() is .Loading
+    assert v.requests(layout.Size {}, 1.0).is_empty()
+    let r = v.requests(frame_size(), 2.0)
+    assert r.len() == 1
+    assert r[0].source.uri == "a"
+    assert r[0].want.scale == 2.0
+    // It runs: not again.
+    assert v.requests(frame_size(), 2.0).is_empty()
+    assert v.waiting(r[0].id) == Option.Some(Event.LoadStart)
+    assert v.progress(r[0].id, 5, 10) == Option.Some(Event.Progress { loaded: 5, total: 10 })
+    assert v.loaded(r[0].id, picture("a", 400), 0) == [Event.Load(Pixels { w: 400, h: 400 }), Event.LoadEnd]
+    assert v.stage() is .Shown
+    assert v.layers(0).image is .Some(l) && l.key == "a"
+    // The same source again changes nothing.
+    assert !v.set(shows_uri("a"))
+    assert v.take_released().is_empty()
+}
+
+test "a load for a source that changed since is dropped" {
+    let v = View {}
+    let _ = v.set(shows_uri("a"))
+    let old = v.requests(frame_size(), 1.0)
+    assert v.set(shows_uri("b"))
+    assert v.take_stopped() == [old[0].id]
+    let new = v.requests(frame_size(), 1.0)
+    assert v.loaded(old[0].id, picture("a", 400), 0).is_empty()
+    assert keys(v.take_released()) == ["a"]
+    assert v.fail_load(old[0].id, "late").is_empty()
+    assert v.progress(old[0].id, 1, 2).is_none()
+    assert v.stage() is .Loading
+    assert v.loaded(new[0].id, picture("b", 400), 0).len() == 2
+    let _ = v.set(shows_uri("c"))
+    assert keys(v.take_released()) == ["b"]
+}
+
+test "a failure is told once and not tried again by itself" {
+    let v = View {}
+    let _ = v.set(shows_uri("a"))
+    let r = v.requests(frame_size(), 1.0)
+    assert v.fail_load(r[0].id, "404") == [Event.Error("404"), Event.LoadEnd]
+    assert v.stage() is .Failed
+    assert v.requests(frame_size(), 1.0).is_empty()
+    v.retry()
+    assert v.requests(frame_size(), 1.0).len() == 1
+}
+
+priv fn with_placeholder(fade_ms: i64) -> Look {
+    Look { source: source("a"), placeholder: .Some(source("p")), fade_ms }
+}
+
+test "the placeholder stands in until the image shows" {
+    let v = View {}
+    let _ = v.set(with_placeholder(0))
+    let r = v.requests(frame_size(), 1.0)
+    assert r.len() == 2
+    assert r[1].source.uri == "p"
+    // The app hears nothing of it.
+    assert v.waiting(r[1].id).is_none()
+    assert v.loaded(r[1].id, picture("p", 100), 0).is_empty()
+    assert v.layers(0).placeholder is .Some(l) && l.key == "p"
+    assert v.loaded(r[0].id, picture("a", 400), 0).len() == 2
+    assert v.layers(0).placeholder.is_none()
+    assert keys(v.take_released()) == ["p"]
+}
+
+test "the placeholder stays when the source fails" {
+    let v = View {}
+    let _ = v.set(with_placeholder(0))
+    let r = v.requests(frame_size(), 1.0)
+    let _ = v.loaded(r[1].id, picture("p", 100), 0)
+    let _ = v.fail_load(r[0].id, "404")
+    assert v.layers(0).placeholder.is_some()
+    assert v.take_released().is_empty()
+}
+
+test "a placeholder that comes after the image is not used" {
+    let v = View {}
+    let _ = v.set(with_placeholder(0))
+    let r = v.requests(frame_size(), 1.0)
+    let _ = v.loaded(r[0].id, picture("a", 400), 0)
+    assert v.take_stopped() == [r[1].id]
+    let _ = v.loaded(r[1].id, picture("p", 100), 0)
+    assert v.layers(0).placeholder.is_none()
+    assert keys(v.take_released()) == ["p"]
+}
+
+test "an image fades in over its placeholder, only if it was waited for" {
+    let v = View {}
+    let _ = v.set(with_placeholder(200))
+    let r = v.requests(frame_size(), 1.0)
+    let _ = v.waiting(r[0].id)
+    let _ = v.loaded(r[1].id, picture("p", 100), 0)
+    let _ = v.loaded(r[0].id, picture("a", 400), 1000)
+    assert v.layers(1000).alpha == 0.0
+    assert v.layers(1100).alpha == 0.5
+    let t = v.tick(1100, true)
+    assert t.changed && t.next.is_some()
+    assert v.layers(1100).placeholder.is_some()
+    let end = v.tick(1200, true)
+    assert end.changed && end.next.is_none()
+    assert v.layers(1200).alpha == 1.0
+    assert keys(v.take_released()) == ["p"]
+    assert !v.tick(1300, true).changed
+    // An image that was at hand shows at once.
+    let w = View {}
+    let _ = w.set(with_placeholder(200))
+    let at_once = w.requests(frame_size(), 1.0)
+    let _ = w.loaded(at_once[0].id, picture("a", 400), 0)
+    assert w.layers(0).alpha == 1.0
+}
+
+test "decodes that are too small, or far too large, are made again" {
+    assert !needs_reload(724, 724)
+    assert !needs_reload(724, 1024)
+    assert needs_reload(724, 362)
+    assert needs_reload(362, 724)
+}
+
+test "a view that grew loads its picture larger, in silence" {
+    let v = View {}
+    let _ = v.set(shows_uri("a"))
+    let r = v.requests(frame_size(), 1.0)
+    let small = picture("a 128", 128)
+    small.frames = Frames { delays: [100, 100], plays: 0 }
+    let _ = v.loaded(r[0].id, move small, 0)
+    let _ = v.tick(0, true)
+    let _ = v.tick(100, true)
+    assert v.playing.frame == 1
+    assert v.requests(frame_size(), 1.0).is_empty()
+    let more = v.requests(layout.Size { w: 300.0, h: 300.0 }, 1.0)
+    assert more.len() == 1
+    assert v.waiting(more[0].id).is_none()
+    let large = picture("a 362", 362)
+    large.frames = Frames { delays: [100, 100], plays: 0 }
+    assert v.loaded(more[0].id, move large, 100).is_empty()
+    assert keys(v.take_released()) == ["a 128"]
+    // It plays on from the frame it was.
+    assert v.playing.frame == 1
+    // A larger one that fails leaves the picture there is.
+    let huge = v.requests(layout.Size { w: 400.0, h: 400.0 }, 2.0)
+    assert v.fail_load(huge[0].id, "gone").is_empty()
+    assert v.stage() is .Shown
+}
+
+test "an animation pauses off screen" {
+    let v = View {}
+    let _ = v.set(shows_uri("a"))
+    let r = v.requests(frame_size(), 1.0)
+    let p = picture("a", 128)
+    p.frames = Frames { delays: [100, 50], plays: 0 }
+    let _ = v.loaded(r[0].id, move p, 0)
+    assert v.tick(0, true).next == Option.Some(100)
+    let t = v.tick(100, true)
+    assert t.changed && t.next == Option.Some(150)
+    let off = v.tick(5000, false)
+    assert !off.changed && off.next.is_none()
+    assert v.tick(9000, true).next == Option.Some(9050)
+}
+
+test "a view places its image, or the placeholder that stands in" {
+    let v = View {}
+    let look = with_placeholder(0)
+    look.fit = .Contain
+    look.source.size = .Some(layout.Size { w: 200.0, h: 100.0 })
+    let _ = v.set(move look)
+    let r = v.requests(frame_size(), 1.0)
+    let _ = v.loaded(r[1].id, picture("p", 400), 0)
+    assert rect_is(v.place(frame_size()), 0.0, 0.0, 100.0, 100.0)
+    let _ = v.loaded(r[0].id, picture("a", 400), 0)
+    assert rect_is(v.place(frame_size()), 0.0, 25.0, 100.0, 50.0)
+}
+
+test "a picture for a sharper screen has the size of the plain one" {
+    let v = View {}
+    let look = shows_uri("asset:/a.png")
+    look.fit = .Center
+    let _ = v.set(move look)
+    let r = v.requests(frame_size(), 2.0)
+    let p = picture("asset:/a@2x.png", 400)
+    p.natural = .Pixels(Pixels { w: 100, h: 100 })
+    p.density = 2.0
+    p.side = 100
+    let _ = v.loaded(r[0].id, move p, 0)
+    assert rect_is(v.place(frame_size()), 25.0, 25.0, 50.0, 50.0)
+    assert v.requests(frame_size(), 2.0).is_empty()
+}
+
+test "a view that goes away gives up everything" {
+    let v = View {}
+    let _ = v.set(with_placeholder(0))
+    let r = v.requests(frame_size(), 1.0)
+    let _ = v.loaded(r[0].id, picture("a", 400), 0)
+    let _ = v.take_stopped()
+    v.close()
+    assert keys(v.take_released()) == ["a"]
+    assert v.stage() is .Empty
+}
+
+test "a size that failed is not asked for again, another one is" {
+    let v = View {}
+    let _ = v.set(shows_uri("a"))
+    let r = v.requests(frame_size(), 1.0)
+    let _ = v.loaded(r[0].id, picture("a", 128), 0)
+    let more = v.requests(layout.Size { w: 300.0, h: 300.0 }, 1.0)
+    assert v.fail_load(more[0].id, "gone").is_empty()
+    assert v.requests(layout.Size { w: 300.0, h: 300.0 }, 1.0).is_empty()
+    assert v.requests(layout.Size { w: 301.0, h: 301.0 }, 1.0).is_empty()
+    let larger = v.requests(layout.Size { w: 390.0, h: 390.0 }, 1.0)
+    assert larger.len() == 1
+    let _ = v.loaded(larger[0].id, picture("a", 400), 0)
+    assert v.requests(layout.Size { w: 390.0, h: 390.0 }, 1.0).is_empty()
+    // `retry` lets the same size load again.
+    let w = View {}
+    let _ = w.set(shows_uri("a"))
+    let first = w.requests(frame_size(), 1.0)
+    let _ = w.loaded(first[0].id, picture("a", 128), 0)
+    let next = w.requests(layout.Size { w: 300.0, h: 300.0 }, 1.0)
+    let _ = w.fail_load(next[0].id, "gone")
+    w.retry()
+    assert w.requests(layout.Size { w: 300.0, h: 300.0 }, 1.0).len() == 1
+}
+
+test "a placeholder keeps its own shape under the image" {
+    let v = View {}
+    let look = with_placeholder(100)
+    look.fit = .Contain
+    let _ = v.set(move look)
+    let r = v.requests(frame_size(), 1.0)
+    let _ = v.waiting(r[0].id)
+    let p = picture("p", 100)
+    p.natural = .Pixels(Pixels { w: 100, h: 50 })
+    let _ = v.loaded(r[1].id, move p, 0)
+    let _ = v.loaded(r[0].id, picture("a", 400), 0)
+    assert v.layers(50).placeholder.is_some() && v.layers(50).image.is_some()
+    assert rect_is(v.place(frame_size()), 0.0, 0.0, 100.0, 100.0)
+    assert rect_is(v.place_placeholder(frame_size()), 0.0, 25.0, 100.0, 50.0)
+}
+
+test "a declared size that is none leaves the picture its own" {
+    for size in [layout.Size {}, layout.Size { w: std.f64.NAN, h: 5.0 }, layout.Size { w: 10.0, h: -1.0 }, layout.Size { w: std.f64.INFINITY, h: 1.0 }] {
+        let v = View {}
+        let look = shows_uri("a")
+        look.fit = .Contain
+        look.source.size = .Some(size)
+        let _ = v.set(move look)
+        let r = v.requests(frame_size(), 1.0)
+        let _ = v.loaded(r[0].id, picture("a", 400), 0)
+        assert rect_is(v.place(frame_size()), 0.0, 0.0, 100.0, 100.0)
+    }
+}
+
+test "a size that is no number asks for nothing" {
+    let v = View {}
+    let _ = v.set(shows_uri("a"))
+    let nan = std.f64.NAN
+    assert v.requests(layout.Size { w: nan, h: nan }, 1.0).is_empty()
+    assert v.requests(layout.Size { w: -5.0, h: 0.0 }, 1.0).is_empty()
+    assert v.requests(layout.Size { w: nan, h: 10.0 }, 1.0).len() == 1
+}
+
+test "a load told to end twice ends once" {
+    let v = View {}
+    let _ = v.set(shows_uri("a"))
+    let r = v.requests(frame_size(), 1.0)
+    assert v.loaded(r[0].id, picture("a", 400), 0).len() == 2
+    assert v.loaded(r[0].id, picture("again", 400), 0).is_empty()
+    assert v.fail_load(r[0].id, "late").is_empty()
+    assert v.stage() is .Shown
+    assert keys(v.take_released()) == ["again"]
+}

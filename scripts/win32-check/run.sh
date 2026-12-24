@@ -36,17 +36,26 @@ gcc=x86_64-w64-mingw32-gcc
 
 say "The sources, without a warning"
 objects=()
-for c in "$repo"/desktop/host/win32*.c; do
+for c in "$repo"/desktop/host/{win32*,post}.c; do
     o=$out/objects/$(basename "$c" .c).o
     $gcc "${strict[@]}" -c "$c" -o "$o"
     objects+=("$o")
 done
-echo "gcc: ${#objects[@]} files"
+# Those of the package `system`, which stand on the ones of the window.
+services=()
+for c in "$repo"/system/host/{windows*,provide}.c; do
+    o=$out/objects/$(basename "$c" .c).o
+    $gcc "${strict[@]}" -I"$repo/system/host" -c "$c" -o "$o"
+    services+=("$o")
+done
+echo "gcc: ${#objects[@]} files and ${#services[@]}"
 if command -v "${CLANG:=clang}" >/dev/null; then
+    for c in "$repo"/system/host/windows*.c; do "$CLANG" --target=x86_64-w64-mingw32 "${strict[@]}" -I"$repo/system/host" -Wno-unknown-warning-option -fsyntax-only "$c"; done
     for c in "$repo"/desktop/host/win32*.c; do "$CLANG" --target=x86_64-w64-mingw32 "${strict[@]}" -Wno-unknown-warning-option -fsyntax-only "$c"; done
     echo "clang: ${#objects[@]} files"
 fi
 $gcc "${strict[@]}" -o "$out/host.exe" "$here/host.c" "${objects[@]}" -static "${libs[@]}"
+$gcc "${strict[@]}" -I"$repo/system/host" -o "$out/services.exe" "$here/services.c" "${objects[@]}" "${services[@]}" -static "${libs[@]}"
 $gcc "${strict[@]}" -o "$out/replay.exe" "$here"/replay*.c "${objects[@]}" -static "${libs[@]}"
 x86_64-w64-mingw32-g++ -std=c++17 -w "${defines[@]}" -I"$repo/desktop/host" -o "$out/slots.exe" "$here/slots.cpp" -static
 
@@ -72,7 +81,15 @@ if command -v "${CLANG:=clang}" >/dev/null; then
     (cd "$out/copy" && ${BLOOD:-blood} build checks.main --emit-ir --target x86_64-pc-windows-msvc -o "$ir")
     mkdir "$ir/objects"
     (cd "$ir" && ls -- *.ll | xargs -P "$(nproc)" -I{} "$CLANG" --target=x86_64-pc-windows-msvc -O1 -Wno-override-module -c {} -o objects/{}.o)
-    $gcc "${strict[@]}" -o "$out/checks.exe" "$ir"/objects/*.o "$repo/desktop/host/post.c" "$out/copy/checks/loop.c" "$here/names.c" "${objects[@]}" -static "${libs[@]}" -lws2_32 -lbcrypt -lsynchronization \
+    $gcc "${strict[@]}" -o "$out/checks.exe" "$ir"/objects/*.o "$out/copy/checks/loop.c" "$here/names.c" "${objects[@]}" -static "${libs[@]}" -lws2_32 -lbcrypt -lsynchronization \
+        -Wl,--defsym,__chkstk=___chkstk_ms,--defsym,blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit,--defsym,blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async
+    # The app that system/checks/main.blood is. Blood takes no file from outside of a package for another system.
+    sed -i 's/common: Link { c_sources: \["around.c"\] }/common: Link {}/' "$out/copy/system/checks/package.blood"
+    rm -rf "$ir"
+    (cd "$out/copy" && ${BLOOD:-blood} build system.checks.main --emit-ir --target x86_64-pc-windows-msvc -o "$ir")
+    mkdir "$ir/objects"
+    (cd "$ir" && ls -- *.ll | xargs -P "$(nproc)" -I{} "$CLANG" --target=x86_64-pc-windows-msvc -O1 -Wno-override-module -c {} -o objects/{}.o)
+    $gcc "${strict[@]}" -I"$repo/system/host" -o "$out/steered.exe" "$ir"/objects/*.o "$repo/system/checks/around.c" "$here/names.c" "${objects[@]}" "${services[@]}" -static "${libs[@]}" -lws2_32 -lbcrypt -lsynchronization \
         -Wl,--defsym,__chkstk=___chkstk_ms,--defsym,blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit,--defsym,blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async
     rm -rf "$ir"
 fi
@@ -136,6 +153,13 @@ for dpi in 96 144; do
     say "The window, at $dpi dots an inch"
     code=0; managed 300 wine "$out/replay.exe" "$out/record" window >"$out/window-$dpi.log" || code=$?
     result "$out/window-$dpi.log" $code
+    say "What surrounds the window, at $dpi dots an inch"
+    code=0; managed 300 wine "$out/replay.exe" "$out/record" life >"$out/life-$dpi.log" || code=$?
+    result "$out/life-$dpi.log" $code
+    say "The services of the system, at $dpi dots an inch"
+    mkdir -p "$out/files"
+    code=0; managed 300 wine "$out/services.exe" "Z:$out/files" >"$out/services-$dpi.log" || code=$?
+    result "$out/services-$dpi.log" $code
     say "The window moved and sized by hand, at $dpi dots an inch"
     code=0; screen 180 wine "$out/replay.exe" "$out/record" hand >"$out/hand-$dpi.log" || code=$?
     result "$out/hand-$dpi.log" $code
@@ -145,6 +169,12 @@ for dpi in 96 144; do
     result "$out/parts-$dpi.log" $code
 done
 scale 96
+
+if [ -e "$out/steered.exe" ]; then
+    say "An app in Blood that is steered from outside"
+    code=0; managed 600 "$here/steered.sh" "$out/steered.exe" "$out" >"$out/steered-said.log" || code=$?
+    result "$out/steered-said.log" $code
+fi
 
 say "A start that fails"
 code=0; screen 120 wine "$out/replay.exe" "$out/record" start >"$out/start.log" || code=$?

@@ -113,6 +113,7 @@ void by_a_view(void); /* without a window manager */
 
 /* replay_life.c */
 void page_life(void); /* with a window manager */
+void first_away(void); /* opens a window itself */
 
 /* replay_parts.c */
 void page_parts(void);

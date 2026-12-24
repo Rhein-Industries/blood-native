@@ -217,6 +217,14 @@ void alert_job(uint8_t kind, const char *tag, In *in, HWND owner) {
     while (labels[count]) count++;
     TASKDIALOG_BUTTON *buttons = alloc((count + 1) * sizeof *buttons);
     for (UINT i = 0; i < count; i++) {
+        /* One `&` would mark the letter that chooses the button. */
+        WCHAR *label = alloc((wcslen(labels[i]) * 2 + 1) * sizeof *label), *at = label;
+        for (const WCHAR *c = labels[i]; *c; c++) {
+            if (*c == L'&') *at++ = L'&';
+            *at++ = *c;
+        }
+        free(labels[i]);
+        labels[i] = label;
         buttons[i].nButtonID = FIRST + (int)i;
         buttons[i].pszButtonText = labels[i];
     }

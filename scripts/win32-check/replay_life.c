@@ -254,6 +254,22 @@ static void end_of_session(void) {
     reply = -1;
 }
 
+/* An app that starts in the tray. Every window after this one starts so. */
+void first_away(void) {
+    bn_start_hidden();
+    bn_open((const uint8_t *)"Hidden", 6, 300, 200);
+    HWND w = bn_host.window;
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 300, 200); ground(1, 0x993366ff); end();
+    hear(500);
+    check("a window can wait until the app shows it", !IsWindowVisible(w) && strcmp(got("background"), "1") == 0, "%d, %s", IsWindowVisible(w), got("background"));
+    order(BN_OP_SHOW, 1);
+    hear(400);
+    BnPixmap p = on_window(20, 20, 1, 1);
+    check("and then shows what is in it", IsWindowVisible(w) && p.bits && (p.bits[0] & 0xffffff) == 0x993366, "%d, %06x", IsWindowVisible(w), p.bits ? p.bits[0] & 0xffffff : 0);
+    free(p.bits);
+    bn_close();
+}
+
 void page_life(void) {
     begin(); create(1, 0, 0, BN_KIND_VIEW, 0); end(); /* it shows once there is something in it */
     said(0);

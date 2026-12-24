@@ -279,7 +279,7 @@ static void paint_now(void) {
         return;
     }
     /* A window that is put away shows nothing, and is painted whole when it comes back. */
-    if (shown && out_of_sight()) { bn_host.dirty = FALSE; return; }
+    if (IsIconic(bn_host.window) || kept_back) { bn_host.dirty = FALSE; return; }
     painting = TRUE;
     bn_host.dirty = FALSE;
     /* The graphics card can go away for a while, as when its driver is updated. */

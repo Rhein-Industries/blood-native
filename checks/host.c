@@ -819,6 +819,8 @@ static void many_updates(uint32_t updates, gboolean drawn) {
         end();
         drain(0);
         if (i % (updates / 5) == updates / 5 - 1) {
+            /* A layout or a picture that GTK has under way holds some megabytes until it is done. */
+            for (double from = bn_now(); bn_now() - from < 300;) drain(50);
             uint32_t fifth = i / (updates / 5);
             at[fifth] = resident();
             used[fifth] = in_use();

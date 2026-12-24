@@ -23,8 +23,9 @@ pub struct Command {
 ///     let status = termview.Shell.finish(move shell)
 pub linear struct Shell {
     priv pty: pty.Pty
-    /// Input the program did not take yet.
-    priv unsent: Vec<u8>
+    /// Input for the program. It took the first `sent` bytes of it.
+    priv input: Vec<u8>
+    priv sent: u64
 }
 
 /// Starts a program in a terminal of `size`. Give it the view's size, or wait for its first
@@ -39,7 +40,7 @@ pub fn Shell.start(command: Command, size: Size) -> Shell needs { pty.PtySys, st
     })?
     // The program can stop reading while it writes. Waiting for it here would hang both.
     if p.wait_handle().as_raw_fd() is .Some(fd) { std.os.fcntl_nonblocking(fd, true) ?? {} }
-    Shell { pty: move p, unsent: [] }
+    Shell { pty: move p, input: [], sent: 0 }
 }
 
 priv fn window(size: Size) -> pty.WinSize {
@@ -53,7 +54,7 @@ pub fn Shell.take(mut s: Shell, move events: Vec<Event>) -> Vec<Event> needs { p
     let rest: Vec<Event> = []
     for e in events {
         match e {
-            .Data(bytes) => for b in bytes { s.unsent.push(b) }
+            .Data(bytes) => s.input.append_copy(bytes)
             .Resize(size) => s.pty.resize(window(size))?
             _ => rest.push(e.clone())
         }
@@ -64,18 +65,21 @@ pub fn Shell.take(mut s: Shell, move events: Vec<Event>) -> Vec<Event> needs { p
 
 /// Writes as much input as the program takes now. The rest goes with the next call.
 priv fn Shell.send(mut s: Shell) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
-    let at = 0
-    while at < s.unsent.len() {
-        let n = try { s.pty.write_some(s.unsent[at..s.unsent.len()])? } catch {
+    while s.sent < s.input.len() {
+        let n = try { s.pty.write_some(s.input[s.sent..s.input.len()])? } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => 0
             // The program is gone. What it wrote can still be read.
-            std.sys.IoError { kind: .BrokenPipe, .. } => s.unsent.len() - at
+            std.sys.IoError { kind: .BrokenPipe, .. } => s.input.len() - s.sent
             e => fail e
         }
         if n == 0 { break }
-        at += n
+        s.sent += n
     }
-    s.unsent = s.unsent[at..s.unsent.len()].to_vec()
+    // Moving the rest to the front costs its length, so not for every few bytes the program takes.
+    if s.sent * 2 >= s.input.len() {
+        s.input = s.input[s.sent..s.input.len()].to_vec()
+        s.sent = 0
+    }
 }
 
 /// Waits up to `wait` milliseconds for output, shows it, and answers the program's queries. 0 only
@@ -85,7 +89,7 @@ pub fn Shell.pump(mut s: Shell, mut v: View, wait: f64, now: f64) -> Vec<Event>
 {
     s.send()?
     // Input that waits must go as soon as there is room for it.
-    let most = if s.unsent.is_empty() { wait } else { std.num.min(wait, 10.0) }
+    let most = if s.input.is_empty() { wait } else { std.num.min(wait, 10.0) }
     let output = std.bytes.Bytes.new()
     let n = try { s.pty.read_within(mut output, std.time.nanos((std.num.max(most, 0.0) * 1000000.0).to_u64()))? } catch {
         std.sys.IoError { kind: .TimedOut, .. } => 0

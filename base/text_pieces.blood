@@ -19,7 +19,9 @@ priv const MONO: str = "monospace"
 struct Page {
     c: style.Palette
     env: native.Env
-    looks: TextLooks
+    looks: Vec<(TextLook, style.Style)>
+    underlined_links: bool
+    words: TextWords
     /// The size of the letters here: footnotes are smaller.
     size: f64
     /// The width of the view, `0` before its first layout.
@@ -35,13 +37,20 @@ struct Page {
     current: Option<u64>
     click: Option<textview.Click>
     hover: Option<textview.Spot>
+    /// What the menu is about, and where it was asked for in this update, in the window.
     on_menu: Option<textview.Spot>
+    asked: Option<layout.Point> = .None
     /// The ends of the selection, for a copy that keeps the marks.
     ends: Option<(textview.Spot, textview.Spot)> = .None
     plain: bool
     tasks: bool
     press_pictures: bool
     copy_code: bool
+    code_bars: bool
+    table_bars: bool
+    /// Links say where they go.
+    hints: bool
+    picture_files: bool
     actions: Vec<CodeAction>
     files: Vec<PictureFile>
 
@@ -50,13 +59,14 @@ struct Page {
     copied: Option<(u64, f64)>
 
     events: Vec<TextEvent> = []
-    /// The link under the pointer, and the one that the menu was opened on.
+    /// The link under the pointer, and the one that the menu is about or would be, asked for by keyboard.
     hovered: Option<textview.Link> = .None
     menu_link: Option<textview.Link> = .None
     menu_here: bool = false
-    /// The last text and its length, for the bar of a text that is still arriving.
-    last: Option<(u64, u64)> = .None
-    /// Where the current match starts.
+    focused: Option<(textview.Spot, u64)> = .None
+    /// The last text, its length and whether it is written from the right, for the bar of a text that is
+    /// still arriving.
+    last: Option<(u64, u64, bool)> = .None
     /// What to scroll to, and the place in a text where that is.
     goal: Option<markup.TextRange> = .None
     goal_at: Option<textview.Spot> = .None
@@ -69,11 +79,36 @@ struct Page {
 }
 
 fn Page.em(p: Page, x: f64) -> f64 { (p.size * x * 4.0).round() / 4.0 }
+/// `s` with what the app says of `part`.
+fn Page.dress(p: Page, move s: style.Style, part: TextLook) -> style.Style { dressed(move s, p.looks, part) }
+/// `t` with what the app says of the letters of `part`.
+fn Page.write(p: Page, t: style.TextStyle, part: TextLook) -> style.TextStyle {
+    let out = t.clone()
+    for x in p.looks {
+        if x.0 != part { continue }
+        out = over(x.1.text, out)
+        if !x.1.look.bg.is_clear() { out.bg = x.1.look.bg }
+    }
+    move out
+}
 fn Page.shade(p: Page, x: f64) -> style.Color { p.c.foreground.opacity(x) }
 fn Page.tone(p: Page, light: u32, dark: u32) -> style.Color { style.rgb(if p.env.dark { dark } else { light }) }
 
 /// What stands beside a mark. It starts from its own width, so that a box around it can fit it.
 priv fn fills_row() -> style.Style { style.new().grow(1.0).shrink(1.0).min_w(0.0) }
+
+/// Room, inside or outside of a box, on the side where lines start.
+priv fn starts_in(move s: style.Style, rtl: bool, by: f64) -> style.Style { if rtl { s.box.padding.right = .Px(by) } else { s.box.padding.left = .Px(by) }; move s }
+priv fn ends_out(move s: style.Style, rtl: bool, by: f64) -> style.Style { if rtl { s.box.margin.left = .Px(by) } else { s.box.margin.right = .Px(by) }; move s }
+
+/// A bullet or number `wide` points wide, which stands at the end of that, beside its text.
+priv fn draw_marker<Msg>(mut v: native.View<Msg>, move text: str, wide: f64, size: f64, line: f64, p: Page) {
+    let look = p.dress(ends_out(style.new().w(wide).shrink(0.0), v.is_rtl(), p.em(MARKER_GAP)), .Marker)
+    let ink = p.write(style.TextStyle { color: p.c.muted_foreground, size, line_height: line }, .Marker)
+    let spans: Vec<native.Span> = [native.Span { text: move text, style: move ink }]
+    // On one line, which only a text of one line keeps at its end on every platform.
+    let _ = v.add("mark", .Text, move look, .Text(native.Text { spans, align: if v.is_rtl() == p.env.rtl { .End } else { .Start }, lines: 1, wrap: false }), 0, native.Access { hidden: true })
+}
 
 // ---- texts ----
 
@@ -117,6 +152,11 @@ priv fn draw_flow<Msg>(mut v: native.View<Msg>, key: str, flow: textview.Flow, m
             let node = v.add("link-$i", .View, move spot, .None, native.WANTS_PRESS | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP,
                 native.Access { role: .Link, label: l.text.clone(), hint: if l.title.is_empty() { l.url.clone() } else { l.title.clone() } })
             if v.take(node) is .Some(.Press { mods, .. }) { p.press(l, mods) }
+            if v.mem.state(node).focused && l.name.is_empty() {
+                p.focused = .Some((textview.Spot { text: id, byte: l.from, letter: .Some(l.from) }, node))
+                if p.on_menu.is_none() { p.menu_link = .Some(l.clone()) }
+            }
+            if lit == .Some(i) && l.name.is_empty() { link_hint(mut v, "link-$i", l.url, l.title, 0.0, p.hints) }
         }
         v.close()
     }
@@ -142,7 +182,7 @@ fn Page.meet(mut p: Page, flow: textview.Flow, id: u64) -> bool {
         if e.0.text == id { p.cut_from = .Some(p.at + flow.to_plain(e.0.byte)) }
         if e.1.text == id { p.cut_to = .Some(p.at + flow.to_plain(e.1.byte)) }
     }
-    if flow.text.len() > 0 { p.last = .Some((id, flow.text.len())) }
+    if flow.text.len() > 0 { p.last = .Some((id, flow.text.len(), textview.reads_left(flow.text))) }
     on
 }
 
@@ -172,10 +212,12 @@ fn Page.tints(mut p: Page, flow: textview.Flow, id: u64) -> Vec<Tint> {
     }
     while lo < p.found.len() && p.found[lo].start < end {
         let f = p.found[lo]
-        if flow.of_plain(std.num.max<u64>(f.start, p.at) - p.at, f.end - p.at) is .Some(r) {
+        if f.end > f.start && f.end > start && flow.of_plain(std.num.max<u64>(f.start, p.at) - p.at, f.end - p.at) is .Some(r) {
             let now = p.current == .Some(lo)
-            let own = if now { p.looks.found_now } else { p.looks.found }
-            out.push(Tint { from: r.0, to: r.1, color: if own.is_clear() { p.tone(0xfbbf24, 0xd97706).opacity(if now { 0.55 } else { 0.25 }) } else { own } })
+            let own = p.dress(style.new(), if now { .CurrentMatch } else { .Match }).look.bg
+            let color = if own.is_clear() { p.tone(0xfbbf24, 0xd97706).opacity(if now { 0.55 } else { 0.25 }) } else { own }
+            // The app may count otherwise: a place within a letter is one before it.
+            out.push(Tint { from: flow.text.floor_char_boundary(r.0), to: flow.text.floor_char_boundary(r.1), color })
         }
         lo += 1
     }
@@ -205,33 +247,43 @@ priv fn push_span(mut out: Vec<native.Span>, text: str, from: u64, to: u64, look
 fn Page.run_look(p: Page, r: textview.Run, flow: textview.Flow, size: f64) -> style.TextStyle {
     let t = style.TextStyle {}
     let has = r.marks
-    if has & textview.STRONG != 0 { t = over(p.looks.strong, style.TextStyle { weight: 600 }) }
-    if has & textview.EMPHASIS != 0 { t.italic = true }
+    if has & textview.STRONG != 0 { t = p.write(style.TextStyle { weight: 600 }, .Strong) }
+    if has & textview.EMPHASIS != 0 { t.italic = true; t = p.write(t, .Emphasis) }
     if has & (textview.CODE | textview.KEY) != 0 {
-        t = over(p.looks.code, style.TextStyle { family: MONO, size: (size * 0.87).round(), bg: p.shade(0.06), weight: t.weight, italic: t.italic })
+        t = style.TextStyle { family: MONO, size: (size * 0.87).round(), bg: p.shade(0.06), ..t }
+        t = p.write(t, if has & textview.KEY != 0 { .Key } else { .Code })
     }
-    if has & textview.SMALL != 0 { t.size = size * 0.85 }
+    if has & textview.SMALL != 0 { t.size = size * 0.85; t = p.write(t, .Small) }
     // Unicode's small letters stand for these where it has them; others are only smaller.
-    if has & (textview.RAISED | textview.LOWERED) != 0 && has & textview.NOTE == 0 { t.size = size * 0.75 }
-    if has & textview.FORMULA != 0 { t.family = "STIX Two Math, Latin Modern Math, Cambria Math, serif" }
+    if has & (textview.RAISED | textview.LOWERED) != 0 && has & textview.NOTE == 0 {
+        t.size = size * 0.75
+        t = p.write(t, if has & textview.RAISED != 0 { .Raised } else { .Lowered })
+    }
+    if has & textview.FORMULA != 0 { t.family = "STIX Two Math, Latin Modern Math, Cambria Math, serif"; t = p.write(t, .Math) }
     if has & textview.HIGHLIGHTED != 0 {
-        t = over(p.looks.highlight, t)
         if !r.paper.is_clear() {
             // The document chose the color for a page it does not know: the letters go by the color.
             t.bg = r.paper
             t.color = if luminance(r.paper) > 0.18 { style.rgb(0x1f1e1c) } else { style.rgb(0xf4f3f0) }
-        } else if p.looks.highlight.bg.is_clear() { t.bg = p.tone(0xfde047, 0xca8a04).opacity(0.4) }
+        } else { t.bg = p.tone(0xfde047, 0xca8a04).opacity(0.4) }
+        t = p.write(t, .Highlight)
     }
     if !r.ink.is_clear() { t.color = r.ink }
     if has & textview.PICTURE != 0 { t.color = p.c.muted_foreground; t.italic = true }
     let line = has & textview.UNDERLINED != 0
+    let struck = has & textview.STRUCK != 0 || p.done
+    if line { t = p.write(t, .Underlined) }
+    if has & textview.STRUCK != 0 { t = p.write(t, .Struck) }
     if r.link > 0 {
         let l = flow.links[r.link.to_u64() - 1]
         if r.ink.is_clear() { t.color = p.c.primary }
-        if l.name.is_empty() && has & textview.NOTE == 0 { line = true }
-        t = over(if l.name.is_empty() { p.looks.link.clone() } else { p.looks.node.clone() }, t)
+        let note = has & textview.NOTE != 0
+        if l.name.is_empty() && !note && p.underlined_links { line = true }
+        t = p.write(t, if !l.name.is_empty() { .Node } else if note { .NoteLink } else { .Link })
     }
-    let struck = has & textview.STRUCK != 0 || p.done
+    let own = t.decoration
+    line = line || own is .Underline | .Both
+    struck = struck || own is .Strike | .Both
     t.decoration = if line && struck { .Both } else if line { .Underline } else if struck { .Strike } else { .None }
     t
 }
@@ -244,6 +296,10 @@ priv fn over(own: style.TextStyle, usual: style.TextStyle) -> style.TextStyle {
     if own.weight > 0 { t.weight = own.weight }
     if own.italic { t.italic = true }
     if !own.family.is_empty() { t.family = own.family.clone() }
+    if own.line_height > 0.0 { t.line_height = own.line_height }
+    if own.spacing != 0.0 { t.spacing = own.spacing }
+    if own.decoration != .None { t.decoration = own.decoration }
+    if own.case != .None { t.case = own.case }
     if !own.bg.is_clear() { t.bg = own.bg }
     move t
 }
@@ -277,7 +333,7 @@ priv fn draw_pieces<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, pieces: Vec
 /// Draws one block. `above` says that the one before it is a heading.
 priv fn draw_piece<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, key: str, piece: textview.Piece, mut p: Page, parts: P, first: bool, above: bool) {
     match piece {
-        .Text { flow, align } => { let _ = draw_flow(mut v, key, flow, style.new(), mut p, align) }
+        .Text { flow, align } => { let _ = draw_flow(mut v, key, flow, p.dress(style.new(), .Paragraph), mut p, align) }
         .Heading { level, flow, anchor, align } => draw_heading(mut v, key, level, flow, anchor, align, mut p, first, above)
         .Pictures(all) => draw_pictures(mut v, key, all, mut p, parts)
         .Group(inside) => {
@@ -289,21 +345,21 @@ priv fn draw_piece<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, key: str, pi
         .List { ordered, start, loose, items } => draw_list(mut v, key, ordered, start, loose, items, mut p, parts)
         .Code(code) => draw_code(mut v, key, code, mut p, parts)
         .Formula { flow, tex } => {
-            let _ = v.open(key, style.new().pad_y(p.em(0.4)).with(p.looks.formula.clone()), 0, native.Access { role: .Figure, label: flow.text.clone() })
+            let _ = v.open(key, p.dress(style.new().pad_y(p.em(0.4)), .Formula), 0, native.Access { role: .Figure, label: flow.text.clone() })
             if !(parts.wants(.Formula, "") && parts.draw(mut v, .Formula(tex.clone())) is .Own) { draw_formula(mut v, flow, tex, mut p) }
             v.close()
         }
         .Table(table) => draw_table(mut v, key, table, mut p, parts)
         .Rule => {
             let around = p.em(1.6 - BLOCK_GAP)
-            let look = style.new().h(1.0).bg(p.shade(0.15)).with(p.looks.rule.clone())
+            let look = style.new().h(1.0).bg(p.shade(0.15))
             look.box.margin.top = .Px(around)
             look.box.margin.bottom = .Px(around)
-            let _ = v.add(key, .View, move look, .None, 0, native.Access { role: .Separator })
+            let _ = v.add(key, .View, p.dress(move look, .Rule), .None, 0, native.Access { role: .Separator })
         }
         .Details { open, summary, children } => draw_details(mut v, key, open, summary, children, mut p, parts)
         .Node { node, children } => {
-            let _ = v.open(key, style.new().gap(p.em(BLOCK_GAP)))
+            let _ = v.open(key, p.dress(style.new().gap(p.em(BLOCK_GAP)), .NodeBlock))
             if !(parts.wants(.Node, node.name) && parts.draw(mut v, .Node(node.clone())) is .Own) {
                 if children.is_empty() { if !node.text.is_empty() { v.text("text", node.text) } } else { draw_pieces(mut v, children, mut p, parts) }
             }
@@ -322,9 +378,8 @@ priv fn draw_heading<Msg>(mut v: native.View<Msg>, key: str, level: u32, flow: t
     let own = (p.size * size).round()
     let look = style.new().font_size(own).weight(600).line_height((own * line).round())
     look.text.spacing = own * tight
-    let look = (move look).with(p.looks.heading.clone()).with(match level { 1 => p.looks.h1.clone(), 2 => p.looks.h2.clone(), 3 => p.looks.h3.clone(), 4 => p.looks.h4.clone(), 5 => p.looks.h5.clone(), _ => p.looks.h6.clone() })
     if !first { look.box.margin.top = .Px((own * (if above { 0.6 } else { before }) - p.em(BLOCK_GAP)).max(0.0)) }
-    let id = v.open(key, move look, 0, native.Access { role: .Heading, level })
+    let id = v.open(key, p.dress(p.dress(move look, .Heading), match level { 1 => .H1, 2 => .H2, 3 => .H3, 4 => .H4, 5 => .H5, _ => .H6 }), 0, native.Access { role: .Heading, level })
     if !anchor.is_empty() { p.places.insert(anchor.clone(), id) }
     let _ = draw_flow(mut v, "text", flow, style.new(), mut p, align)
     v.close()
@@ -333,26 +388,27 @@ priv fn draw_heading<Msg>(mut v: native.View<Msg>, key: str, level: u32, flow: t
 priv fn draw_quote<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, key: str, alert: Option<markup.Alert>, children: Vec<textview.Piece>, mut p: Page, parts: P) {
     let gap = p.em(BLOCK_GAP)
     let .Some(kind) = alert else {
-        let look = style.new().gap(gap).color(p.shade(0.8))
-        look.box.border.left = .Px(2.0)
-        look.look.border_left = p.shade(0.15)
-        look.box.padding.left = .Px(p.em(0.9))
-        let _ = v.open(key, (move look).with(p.looks.quote.clone()), 0, native.Access { role: .Group })
+        let look = starts_in(style.new().gap(gap).color(p.shade(0.8)), v.is_rtl(), p.em(0.9))
+        if v.is_rtl() { look.box.border.right = .Px(2.0); look.look.border_right = p.shade(0.15) }
+        else { look.box.border.left = .Px(2.0); look.look.border_left = p.shade(0.15) }
+        let _ = v.open(key, p.dress(move look, .Quote), 0, native.Access { role: .Group })
         draw_pieces(mut v, children, mut p, parts)
         v.close()
         return
     }
-    let (word, tint, mark) = match kind {
-        .Note => ("Note", p.tone(0x0969da, 0x4493f8), icons.INFO)
-        .Tip => ("Tip", p.tone(0x1a7f37, 0x3fb950), icons.LIGHTBULB)
-        .Important => ("Important", p.tone(0x8250df, 0xab7df8), icons.MESSAGE_SQUARE)
-        .Warning => ("Warning", p.tone(0x9a6700, 0xd29922), icons.TRIANGLE_ALERT)
-        .Caution => ("Caution", p.c.destructive, icons.CIRCLE_ALERT)
+    let (word, tint, mark, part): (str, style.Color, icons.Icon, TextLook) = match kind {
+        .Note => (p.words.note.clone(), p.tone(0x0969da, 0x4493f8), icons.INFO, .NoteAlert)
+        .Tip => (p.words.tip.clone(), p.tone(0x1a7f37, 0x3fb950), icons.LIGHTBULB, .TipAlert)
+        .Important => (p.words.important.clone(), p.tone(0x8250df, 0xab7df8), icons.MESSAGE_SQUARE, .ImportantAlert)
+        .Warning => (p.words.warning.clone(), p.tone(0x9a6700, 0xd29922), icons.TRIANGLE_ALERT, .WarningAlert)
+        .Caution => (p.words.caution.clone(), p.c.destructive, icons.CIRCLE_ALERT, .CautionAlert)
     }
-    let look = style.new().row().gap(10.0).pad_x(16.0).pad_y(12.0).rounded(8.0).border(1.0, tint.opacity(0.3)).bg(tint.opacity(0.08)).with(p.looks.alert.clone())
-    let _ = v.open(key, move look, 0, native.Access { role: .Group, label: word })
-    let _ = v.open("mark", style.new().h((p.size * BODY_LINE).round()).center().shrink(0.0))
-    icon(mut v, "icon", mark, color: tint)
+    let look = style.new().row().gap(10.0).pad_x(16.0).pad_y(12.0).rounded(8.0).border(1.0, tint.opacity(0.3)).bg(tint.opacity(0.08))
+    let _ = v.open(key, p.dress(p.dress(move look, .Alert), part), 0, native.Access { role: .Group, label: word })
+    let sign = p.dress(style.new().h((p.size * BODY_LINE).round()).center().shrink(0.0).color(tint), .AlertIcon)
+    let ink = sign.text.color
+    let _ = v.open("mark", move sign)
+    icon(mut v, "icon", mark, color: ink)
     v.close()
     let _ = v.open("body", fills_row().gap(gap))
     draw_pieces(mut v, children, mut p, parts)
@@ -370,24 +426,22 @@ priv fn draw_list<Msg, P: TextParts<Msg>>(
     let digits = if ordered && items.len() > 0 { "${start.to_u64() + items.len() - 1}".len() } else { 1 }
     let indent = p.em(LIST_INDENT) + p.em(LIST_DIGIT) * (digits - 1).to_f64()
     let was_done = p.done
-    let _ = v.open(key, style.new().gap(gap).with(p.looks.list.clone()), 0, native.Access { role: .List })
+    let _ = v.open(key, p.dress(p.dress(style.new().gap(gap), .List), if ordered { .NumberedList } else { .BulletList }), 0, native.Access { role: .List })
     for i in 0..items.len() {
         let item = items[i]
-        let _ = v.open("$i", style.new().row(), 0, native.Access { role: .ListItem })
+        let _ = v.open("$i", p.dress(style.new().row(), .Item), 0, native.Access { role: .ListItem })
         p.done = false
         if item.checked is .Some(done) {
             draw_task(mut v, done, item.label, mut p)
             p.done = done
         } else {
             let mark = if ordered { "${start.to_u64() + i}." } else { BULLETS[std.num.min<u64>(p.depth, 2)] }
-            let look = style.new().w(indent - p.em(MARKER_GAP)).shrink(0.0)
-            look.box.margin.right = .Px(p.em(MARKER_GAP))
-            let usual = style.TextStyle { color: p.c.muted_foreground, size: v.text_style().size, line_height: v.text_style().line_height }
-            let spans: Vec<native.Span> = [native.Span { text: move mark, style: over(p.looks.marker, usual) }]
-            let _ = v.add("mark", .Text, move look, .Text(native.Text { spans, align: .End, wrap: false }), 0, native.Access { hidden: true })
+            let size = v.text_style().size
+            let line = v.text_style().line_height
+            draw_marker(mut v, move mark, indent - p.em(MARKER_GAP), size, line, p)
         }
         p.depth += 1
-        let _ = v.open("body", fills_row().gap(gap))
+        let _ = v.open("body", p.dress(fills_row().gap(gap), .ItemBody))
         draw_pieces(mut v, item.children, mut p, parts)
         v.close()
         p.depth -= 1
@@ -410,6 +464,8 @@ priv fn draw_task<Msg>(mut v: native.View<Msg>, done: bool, label: str, mut p: P
     if v.take(id) is .Some(.Press { .. }) && p.tasks { p.events.push(.Task { index, checked: !done }) }
     let look = style.new().size(side, side).rounded(4.0).center().border(1.5, if done { p.c.primary } else { p.shade(if at.hovered { 0.45 } else { 0.3 }) })
     if done { look = (move look).bg(p.c.primary) }
+    look = p.dress(move look, .Task)
+    if done { look = p.dress(move look, .DoneTask) }
     let _ = v.open("mark", ring(move look, at, p.c))
     if done { icon(mut v, "check", icons.CHECK, size: side - 4.0, color: p.c.primary_foreground) }
     v.close()
@@ -419,7 +475,7 @@ priv fn draw_task<Msg>(mut v: native.View<Msg>, done: bool, label: str, mut p: P
 priv fn draw_details<Msg, P: TextParts<Msg>>(
     mut v: native.View<Msg>, key: str, open: bool, summary: textview.Flow, children: Vec<textview.Piece>, mut p: Page, parts: P,
 ) {
-    let id = v.open(key, style.new().gap(p.em(0.5)))
+    let id = v.open(key, p.dress(style.new().gap(p.em(0.5)), .Details))
     let shown = p.folds.get(id) ?? open
     // A click on the text does the same as one on the arrow, unless it is on a link in the text.
     let head = native.child_id(id, "head", 0)
@@ -428,21 +484,20 @@ priv fn draw_details<Msg, P: TextParts<Msg>>(
     let on_text = p.click is .Some(c) && c.from.text == says && c.to.text == says && c.from.letter is .Some(byte) && summary.link_at(byte).is_none()
     let toggled = on_text || v.take(native.child_id(head, "arrow", 0)) is .Some(.Press { .. })
     if toggled { shown = !shown; p.folds.insert(id, shown) }
-    let _ = v.open("head", style.new().row().with(p.looks.summary.clone()))
+    let _ = v.open("head", p.dress(style.new().row(), .Summary))
     let at = v.state("arrow")
     let look = style.new().h((p.size * BODY_LINE).round()).w(p.em(LIST_INDENT)).shrink(0.0).justify(.Center).rounded(4.0).cursor(.Pointer)
     let access = native.Access { role: .Button, label: summary.text.clone(), expanded: if shown { .Yes } else { .No } }
     let _ = v.open("arrow", ring(move look, at, p.c), native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP, move access)
-    icon(mut v, "icon", if shown { icons.CHEVRON_DOWN } else { icons.CHEVRON_RIGHT }, size: p.size, color: if at.hovered { p.c.foreground } else { p.c.muted_foreground })
+    let ink = p.write(style.TextStyle { color: if at.hovered { p.c.foreground } else { p.c.muted_foreground } }, .Arrow).color
+    icon(mut v, "icon", if shown { icons.CHEVRON_DOWN } else if v.is_rtl() { icons.CHEVRON_LEFT } else { icons.CHEVRON_RIGHT }, size: p.size, color: ink)
     v.close()
     let _ = v.open("says", fills_row())
     let _ = draw_flow(mut v, "text", summary, style.new().weight(500).cursor(.Pointer), mut p)
     v.close()
     v.close()
     if shown {
-        let look = style.new().gap(p.em(BLOCK_GAP))
-        look.box.padding.left = .Px(p.em(LIST_INDENT))
-        let _ = v.open("body", move look)
+        let _ = v.open("body", starts_in(style.new().gap(p.em(BLOCK_GAP)), v.is_rtl(), p.em(LIST_INDENT)))
         draw_pieces(mut v, children, mut p, parts)
         v.close()
     } else { p.skip(children) }
@@ -461,16 +516,12 @@ priv fn draw_notes<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, notes: Vec<t
     look.box.padding.top = .Px(p.em(1.0))
     look.box.border.top = .Px(1.0)
     look.look.border_top = p.shade(0.15)
-    let _ = v.open("notes", (move look).with(p.looks.footnotes.clone()), 0, native.Access { role: .List, label: "Footnotes" })
+    let _ = v.open("notes", p.dress(move look, .Footnotes), 0, native.Access { role: .List, label: p.words.footnotes.clone() })
     let at = from
     for n in notes {
-        let id = v.open(n.label, style.new().row(), 0, native.Access { role: .ListItem })
+        let id = v.open(n.label, p.dress(style.new().row(), .Footnote), 0, native.Access { role: .ListItem })
         p.places.insert("footnote-${n.label}", id)
-        let usual = style.TextStyle { color: p.c.muted_foreground, size: p.size, line_height: (p.size * BODY_LINE).round() }
-        let spans: Vec<native.Span> = [native.Span { text: "${n.index}.", style: over(p.looks.marker, usual) }]
-        let mark = style.new().w(p.em(LIST_INDENT)).shrink(0.0)
-        mark.box.margin.right = .Px(p.em(MARKER_GAP))
-        let _ = v.add("mark", .Text, move mark, .Text(native.Text { spans, align: .End, wrap: false }), 0, native.Access { hidden: true })
+        draw_marker(mut v, "${n.index}.", p.em(LIST_INDENT), p.size, (p.size * BODY_LINE).round(), p)
         let _ = v.open("body", fills_row().gap(p.em(BLOCK_GAP)))
         for i in 0..n.blocks.len() {
             p.at = starts[at]

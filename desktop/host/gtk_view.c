@@ -258,21 +258,27 @@ static void add_child(BnView *v, GtkWidget *c, Parts *p) {
     if (p->nodes) g_ptr_array_add(p->nodes, node); else gsk_render_node_unref(node);
 }
 
-/* How long the shortest of the lines that were one long comes out. */
-static float shortest(const graphene_matrix_t *m) {
+/* How long the shortest and the longest of the lines come out that were one long. */
+static void stretch(const graphene_matrix_t *m, float *least, float *most) {
     float a = graphene_matrix_get_value(m, 0, 0), b = graphene_matrix_get_value(m, 0, 1), c = graphene_matrix_get_value(m, 1, 0), d = graphene_matrix_get_value(m, 1, 1);
-    return fabsf(hypotf(a + d, b - c) - hypotf(a - d, b + c)) / 2;
+    float all = hypotf(a + d, b - c), off = hypotf(a - d, b + c);
+    *least = fabsf(all - off) / 2;
+    *most = (all + off) / 2;
 }
 
-/* Whether a view is so flat that there is nothing to see of it. For the shadows in one Cairo needs a picture that is
- * larger the flatter it is, and GTK falls over the ones it cannot have. */
-static gboolean is_flat(BnView *c) {
+/* Whether a view is so flat or so large that there is nothing to see of it but a line or a color. For its shadows
+ * Cairo needs a picture that is larger the flatter it is, and for its letters a font of that size. GTK falls over
+ * both if it cannot have them. */
+static gboolean is_out_of_scale(BnView *c) {
     if (gsk_transform_get_category(c->placed) >= GSK_TRANSFORM_CATEGORY_2D_TRANSLATE) return FALSE;
     graphene_matrix_t m;
     gsk_transform_to_matrix(c->placed, &m);
-    float own = shortest(&m);
-    if (own < 0.01f || own > 0.5f) return own < 0.01f;
-    return bn_window && gtk_widget_compute_transform(GTK_WIDGET(c), bn_window, &m) && shortest(&m) < 0.01f;
+    float least, most;
+    stretch(&m, &least, &most);
+    if (least > 0.5f && most < 2) return FALSE;
+    /* What is around it may add to that. */
+    if (least >= 0.01f && most <= 200 && bn_window && gtk_widget_compute_transform(GTK_WIDGET(c), bn_window, &m)) stretch(&m, &least, &most);
+    return least < 0.01f || most > 200;
 }
 
 static void add_children(BnView *v, Parts *p) {
@@ -281,7 +287,7 @@ static void add_children(BnView *v, Parts *p) {
             for (GtkWidget *w = GTK_WIDGET(v); w; w = gtk_widget_get_parent(w)) if (BN_IS_VIEW(w)) BN_VIEW(w)->leaves_out = TRUE;
             continue;
         }
-        if (BN_IS_VIEW(c) && is_flat(BN_VIEW(c))) continue;
+        if (BN_IS_VIEW(c) && is_out_of_scale(BN_VIEW(c))) continue;
         add_child(v, c, p);
     }
 }

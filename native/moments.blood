@@ -1,0 +1,199 @@
+// Ported in part from nsh crates/nsh-core/src/element/ambient.rs, element/reactive.rs and element/animated.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Messages that no event of the user leads to: for a time, for a value that changed, for a part of the
+/// page that appeared or is gone, and for the end of a transition.
+///
+/// What repeats or depends on what is shown belongs to `draw`: it holds for as long as it is declared, and
+/// ends by itself.
+///
+///     if s.running { v.every("tick", 1000.0, .Tick) }
+///     v.on_change("query", s.query, .Search)
+///
+/// What happens once after a while belongs to `on`. With a key it can be put off and stopped, so that a
+/// search waits until the user pauses:
+///
+///     .Typed(text) => { s.query = text; cx.after(300.0, .Search, key: "search") }
+///     .Cleared => cx.stop("search")
+namespace native
+
+/// Sends `msg` after `ms` milliseconds, or as soon as this update is done if that is not above `0`. A
+/// timer with a `key` takes the place of the one with the same key, which then sends nothing.
+pub fn Cx.after<Msg>(mut cx: Cx<Msg>, ms: f64, move msg: Msg, key: str = "") {
+    if !key.is_empty() { cx.stop(key) }
+    let timer = if key.is_empty() { 0 } else { child_id(cx.at, key, TIMER) }
+    cx.later.push(Later<Msg> { at: cx.env.now + (if ms > 0.0 { ms } else { 0.0 }), msg: move msg, timer })
+}
+
+/// Stops the timer that `after` started with `key`, if it still runs.
+pub fn Cx.stop<Msg>(mut cx: Cx<Msg>, key: str) {
+    let timer = child_id(cx.at, key, TIMER)
+    cx.later.retain { l => l.timer != timer }
+    cx.stopped.push(timer)
+}
+
+/// Takes the place of the copy in `child_id`, so that no node and nothing beside one gets the same id.
+priv const TIMER: u64 = 0xfffffffffffffffe
+
+/// Adds the timers that `on` started to `later`, without those that it stopped.
+priv fn start_timers<Msg>(mut later: Vec<Later<Msg>>, stopped: Vec<u64>, move more: Vec<Later<Msg>>) {
+    if !stopped.is_empty() { later.retain { l => l.timer == 0 || !stopped.contains(l.timer) } }
+    later.append_move(move more)
+}
+
+/// Takes out the messages that are due at `now`: the earliest first, and those for the same time in
+/// the order they were sent.
+pub fn due<Msg: Storable>(mut later: Vec<Later<Msg>>, now: f64) -> Vec<Msg> {
+    if !later.any({ l => l.gone == 0 && l.at <= now }) { return [] }
+    let ripe: Vec<Later<Msg>> = []
+    let rest: Vec<Later<Msg>> = []
+    let all = std.mem.replace(mut later, [])
+    for l in move all { if l.gone == 0 && l.at <= now { ripe.push(move l) } else { rest.push(move l) } }
+    later = move rest
+    ripe.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    let out: Vec<Msg> = []
+    for l in move ripe {
+        let Later { msg, .. } = move l
+        out.push(move msg)
+    }
+    move out
+}
+
+// ---- what `draw` keeps an eye on ----
+
+/// Something that is remembered from one draw to the next for as long as it is declared.
+@derive(Copy) priv struct Watch { id: u64, fresh: bool }
+
+/// The place where `name` is kept for the container being filled, and whether the draw before did
+/// without it: then what is there is old.
+priv fn View.watch<Msg>(mut v: View<Msg>, name: str) -> Watch {
+    let id = v.beside(v.here(), name)
+    let fresh = match v.mem.watched.lookup(id) { .Some(at) => at + 1 != v.mem.draws && at != v.mem.draws, .None => true }
+    v.mem.watched.insert(id, v.mem.draws)
+    Watch { id, fresh }
+}
+
+/// Sends `msg` every `ms` milliseconds for as long as it is declared in the container being filled, the
+/// first time after `ms`. It keeps its beat: a message that comes late does not put off the others, and
+/// those missed while the computer slept are left out.
+pub fn View.every<Msg>(mut v: View<Msg>, key: str, ms: f64, move msg: Msg) {
+    let w = v.watch("every $key")
+    let step = if ms > 1.0 { ms } else { 1.0 }
+    let now = v.mem.env.now
+    let kept = v.numbers(w.id)
+    let next = now + step
+    if !w.fresh && kept.len() == 2 && kept[0] == step {
+        next = kept[1]
+        if next <= now {
+            v.send(move msg)
+            next += step
+            if next <= now { next = now + step - (now - next) % step }
+        }
+    }
+    v.keep(w.id, .Numbers([step, next]))
+    v.wake(next)
+}
+
+/// Sends `msg` when `value` is another one than when this was last drawn, whoever changed it. `key` tells
+/// it apart from others in the container being filled. The first time nothing is sent: see `on_appear`.
+///
+/// What `on` changes because of it is seen in the same update, so two of them that change each other's
+/// value are stopped after a few rounds and go on with the next frame.
+pub fn View.on_change<T: std.Hash, Msg>(mut v: View<Msg>, key: str, value: T, move msg: Msg) {
+    let w = v.watch("change $key")
+    let h = std.Hash.hash(value)
+    let kept: Local = .Numbers([(h >> 32).to_f64(), (h & 0xffffffff).to_f64()])
+    let same = match (v.mem.locals.get_view(w.id), kept) { (.Some(.Numbers(a)), .Numbers(b)) => a == b, _ => false }
+    if same && !w.fresh { return }
+    v.keep(w.id, move kept)
+    if !w.fresh { v.send(move msg) }
+}
+
+/// Sends a message with the new surroundings when something about them changed besides the time: the
+/// window's size, light or dark, the text size, the network, the languages.
+pub fn View.on_env_change<Msg>(mut v: View<Msg>, send: (Env) -> Msg) {
+    let msg = send(v.mem.env)
+    v.on_change("surroundings", v.mem.around.changes, move msg)
+}
+
+/// Sends `msg` once when the container being filled appears: to load what it shows, or to set the focus.
+/// It is sent again when the container was gone in between. `key` tells it apart from another one there.
+pub fn View.on_appear<Msg>(mut v: View<Msg>, move msg: Msg, key: str = "") {
+    let id = v.beside(v.here(), "appear $key")
+    if v.flag(id) { return }
+    v.keep(id, .Flag(true))
+    v.send(move msg)
+}
+
+/// Sends `msg` when the container being filled is no longer declared: to end what belongs to it, such as
+/// a download or a connection. The message is the one of the last draw that had it.
+pub fn View.on_gone<Msg>(mut v: View<Msg>, move msg: Msg) {
+    let id = v.here()
+    v.gone.push(Later<Msg> { at: v.mem.env.now, msg: move msg, gone: id })
+}
+
+/// Puts what the nodes in `index` leave behind in the place of what those of the draw before did, and adds
+/// the messages of the ones that are gone to `sent`.
+priv fn part_from<Msg: Storable>(mut later: Vec<Later<Msg>>, move fresh: Vec<Later<Msg>>, index: Map<u64, u64>, mut sent: Vec<Msg>) {
+    if later.any({ l => l.gone != 0 }) {
+        for l in std.mem.take(mut later) {
+            if l.gone != 0 && index.contains(l.gone) { continue }
+            if l.gone == 0 { later.push(move l); continue }
+            let Later { msg, .. } = move l
+            sent.push(move msg)
+        }
+    }
+    later.append_move(move fresh)
+}
+
+/// Sends `msg` when the transition of the node called `key`, declared before in this container, is over.
+/// A change that needs no transition, because the user wants less motion, is over at once. One that is
+/// overtaken by the next change ends with that.
+pub fn View.on_transition_end<Msg>(mut v: View<Msg>, key: str, move msg: Msg) {
+    let .Some(id) = v.latest(key) else { return }
+    let _ = v.amend(id) { mut n => n.wants |= WANTS_END }
+    if v.event is .Some(e) && e.id == id && e.input is .Ended {
+        v.stop()
+        v.send(move msg)
+    }
+}
+
+/// Whether the change from `a` to `b` is one that a transition of `props` animates.
+priv fn moves(a: Node, b: Node, props: u32) -> bool {
+    let colors = a.look.bg != b.look.bg || a.look.border_top != b.look.border_top || a.look.border_right != b.look.border_right
+        || a.look.border_bottom != b.look.border_bottom || a.look.border_left != b.look.border_left || a.look.outline != b.look.outline
+        || a.look.gradients != b.look.gradients
+    props & style.TRANSITION_COLORS != 0 && colors || props & style.TRANSITION_OPACITY != 0 && a.look.opacity != b.look.opacity
+        || props & style.TRANSITION_TRANSFORM != 0 && a.look.transform != b.look.transform
+        || props & style.TRANSITION_SHADOW != 0 && a.look.shadows != b.look.shadows || props & style.TRANSITION_FRAME != 0 && a.frame != b.frame
+}
+
+/// Notes when the transitions end that the change from `old` to `new` begins, for the nodes that want to
+/// know. `from` tells where each node was.
+priv fn Memory.note_transitions(mut m: Memory, old: Vec<Node>, new: Vec<Node>, from: Vec<u64>) {
+    for i in 0..new.len() {
+        let n = new[i]
+        if n.wants & WANTS_END == 0 || from[i] == NONE { continue }
+        let .Some(t) = n.look.transition else { continue }
+        if !moves(old[from[i]], n, t.props) { continue }
+        let ms = if m.env.reduced_motion { 0.0 } else { (t.ms + t.delay).max(0.0) }
+        m.endings.insert(n.id, m.env.now + ms)
+    }
+}
+
+/// Tells the nodes whose transitions are over at `now`. Returns whether there are any.
+priv fn Memory.end_transitions(mut m: Memory, now: f64) -> bool {
+    if m.endings.is_empty() { return false }
+    let over: Vec<u64> = []
+    for id in m.endings.keys_view() { if (m.endings.lookup(id) ?? now) <= now { over.push(id) } }
+    for id in over {
+        let _ = m.endings.remove(id)
+        m.passed.push(Event { id, input: .Ended })
+    }
+    !over.is_empty()
+}
+
+/// When the next transition ends that somebody waits for.
+priv fn Memory.next_ending(m: Memory) -> Option<f64> {
+    let first: Option<f64> = .None
+    for id in m.endings.keys_view() { first = sooner(first, m.endings.lookup(id)) }
+    first
+}

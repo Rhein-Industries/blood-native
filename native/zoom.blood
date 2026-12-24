@@ -1,0 +1,171 @@
+// Ported in part from nsh crates/nsh-core/src/core/ui_scale.rs and element/builder.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Larger and smaller: the size of texts, which the user sets for the whole system, and the zoom of the whole
+/// interface, which an app offers with keys such as Ctrl and plus.
+///
+///     v.on_shortcut("mod+=", .Larger)
+///     .Larger => cx.zoom(cx.env.zoom * 1.1)
+///
+/// Texts and fields grow with `Env.text_scale` as they are declared, so that everything that is said about
+/// their size counts it in. Zoom is a matter between the core and the host: the app, its components and
+/// their events have points of the app everywhere, and only what a host reads and writes is in points of
+/// the window.
+namespace native
+
+/// Sets how many times its size texts are drawn in this app, or with `.None` as many as the user set in the
+/// system. It is what a setting such as "Reading size" does; save it and set it again at the next start.
+pub fn Cx.text_scale<Msg>(mut cx: Cx<Msg>, scale: Option<f64>) { cx.commands.push(.TextScale(scale)) }
+
+/// Draws the whole interface so many times its size: texts, spaces, lines and pictures, from `ZOOM_MIN` to
+/// `ZOOM_MAX`. The window has fewer points then, and the view is laid out anew for it. The platform's own
+/// controls stay as large as the platform draws them.
+pub fn Cx.zoom<Msg>(mut cx: Cx<Msg>, scale: f64) { cx.commands.push(.Zoom(scale)) }
+
+/// Light, dark, or whichever the system has.
+@derive(Copy, Eq, Show) pub enum Appearance { System, Light, Dark }
+
+/// Sets light or dark for this app, whatever the system has, in the title bar, menus and native controls
+/// too. It is `v.env().dark` from the same update on; send it from `View.on_start` for the first picture.
+pub fn Cx.appearance<Msg>(mut cx: Cx<Msg>, look: Appearance) { cx.commands.push(.Appearance(look)) }
+
+/// How a text follows `Env.text_scale`.
+@derive(Copy, Eq) pub enum TextScale {
+    /// As the container around it says: all the way if none says anything.
+    Auto
+    /// Up to so many times its size, where there is little room: a tab bar, a badge.
+    UpTo(f64)
+    /// Always the size that the app gave it, for what is a picture rather than a text.
+    Fixed
+}
+
+/// Sets how texts and fields follow the user's text size that are declared after this in the container
+/// being filled, unless they say it themselves.
+pub fn View.use_text_scale<Msg>(mut v: View<Msg>, scale: TextScale) {
+    v.texts = scale
+    v.mem.texts.factor = v.text_factor()
+}
+
+/// How many times its size a text is drawn that follows as `own` says.
+fn View.text_factor<Msg>(v: View<Msg>, own: TextScale = .Auto) -> f64 {
+    let all = v.mem.env.text_scale
+    match (if own == .Auto { v.texts } else { own }) {
+        .Auto => all
+        .UpTo(most) => if most > 0.0 && most < all { most } else { all }
+        .Fixed => 1.0
+    }
+}
+
+/// The size of a text that has none, where it has to be known.
+priv const PLAIN_SIZE: f64 = 14.0
+
+/// `t` in a size `by` times as large.
+fn grown(t: style.TextStyle, by: f64) -> style.TextStyle {
+    let s = t.clone()
+    if by == 1.0 { return move s }
+    s.size = (if s.size > 0.0 { s.size } else { PLAIN_SIZE }) * by
+    s.line_height *= by
+    s.spacing *= by
+    move s
+}
+
+/// Gives the texts of a content the size that the user wants.
+priv fn View.scale_texts<Msg>(v: View<Msg>, mut c: Content) {
+    if v.mem.env.text_scale == 1.0 { return }
+    let was = std.mem.replace(mut c, .None)
+    c = match move was {
+        .Text(t) => {
+            let by = v.text_factor(t.scale)
+            let g = move t
+            for s in mut g.spans { s.style = grown(s.style, by) }
+            .Text(move g)
+        }
+        .Field(f) => {
+            let by = v.text_factor(f.scale)
+            let g = move f
+            g.style = grown(g.style, by)
+            .Field(move g)
+        }
+        .Canvas { drawing, rev } => {
+            // Whoever draws texts has asked for their sizes.
+            let by = v.text_factor()
+            .Canvas { drawing: grown_drawing(drawing, by), rev: if by == 1.0 { rev } else { mix(rev, by.to_bits()) } }
+        }
+        other => move other
+    }
+}
+
+priv fn grown_drawing(d: draw.Drawing, by: f64) -> draw.Drawing {
+    let out = d.clone()
+    if by == 1.0 { return move out }
+    for op in mut out.ops { if op is .Font(t) { op = .Font(grown(t, by)) } }
+    move out
+}
+
+/// What a host draws for `c` while the interface is zoomed.
+fn enlarged(c: Content, zoom: f64) -> Content {
+    let all = c.clone()
+    if zoom == 1.0 { return move all }
+    match move all {
+        .Text(t) => {
+            let g = move t
+            for s in mut g.spans { s.style = zoomed_style(s.style, zoom) }
+            .Text(move g)
+        }
+        .Field(f) => {
+            let g = move f
+            g.style = zoomed_style(g.style, zoom)
+            .Field(move g)
+        }
+        .Image(i) => {
+            let g = move i
+            g.density /= zoom
+            .Image(move g)
+        }
+        .Canvas { drawing, rev } => {
+            let d = draw.Drawing { ops: [.Scale { x: zoom, y: zoom }] }
+            d.ops.append_move((move drawing).ops)
+            .Canvas { drawing: move d, rev }
+        }
+        other => move other
+    }
+}
+
+priv fn zoomed_style(t: style.TextStyle, zoom: f64) -> style.TextStyle {
+    // The system's size is known only to the host.
+    grown(t, zoom)
+}
+
+/// Asks the host for a size, in points of the app.
+fn gauged(c: Content, zoom: f64, w: f64, h: f64, room_w: f64) -> layout.LeafSize needs { Gauge } {
+    if zoom == 1.0 { return Gauge.size(c, encode_content(c).view_of(), w, h, room_w) }
+    let big = enlarged(c, zoom)
+    let size = Gauge.size(big, encode_content(big).view_of(), if w == UNKNOWN { w } else { w * zoom }, if h == UNKNOWN { h } else { h * zoom }, room_w * zoom)
+    layout.LeafSize { w: size.w / zoom, h: size.h / zoom, baseline: size.baseline / zoom }
+}
+
+/// An event with places in points of the app, from one in points of the window.
+fn in_points(move event: Event, zoom: f64) -> Event {
+    let e = move event
+    if zoom == 1.0 { return move e }
+    e.input = match move e.input {
+        .Context(at) => .Context(shrunk(at, zoom))
+        .Pointer(p) => .Pointer(Pointer { at: shrunk(p.at, zoom), ..p })
+        .Wheel(w) => .Wheel(Wheel { dx: w.dx / zoom, dy: w.dy / zoom, ..w })
+        .Scroll(at) => .Scroll(shrunk(at, zoom))
+        .Drop { what, at } => .Drop { what: move what, at: shrunk(at, zoom) }
+        other => move other
+    }
+    move e
+}
+
+priv fn shrunk(at: layout.Point, by: f64) -> layout.Point { layout.Point { x: at.x / by, y: at.y / by } }
+
+/// Has the native views take over everything in another size, although nothing about the nodes changed.
+priv fn resend(mut ops: Vec<Op>, nodes: Vec<Node>) {
+    ops.retain { op => !(op is .Look { .. } | .Frame { .. } | .Content { .. } | .Extent { .. }) }
+    for at in 0..nodes.len() {
+        ops.push(.Look { at })
+        ops.push(.Frame { at })
+        if !(nodes[at].content is .None) { ops.push(.Content { at }) }
+        if nodes[at].kind == .Scroll { ops.push(.Extent { at }) }
+    }
+}

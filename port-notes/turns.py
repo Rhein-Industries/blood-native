@@ -16,11 +16,15 @@ order = land['Order']()
 names = {v: k for k, v in land['NAMES'].items()}
 
 
-def landed(who, since):
-    """Whether `who` brought something into the trunk after `since`."""
+def trunk():
     land['fetch']()
-    said = land['out']('log', '--first-parent', f'--since={int(since)}', '--format=%B', f"refs/remotes/origin/{land['TRUNK']}")
-    return names[who] in said
+    return land['out']('rev-parse', f"refs/remotes/origin/{land['TRUNK']}")
+
+
+def landed(who, base):
+    """Whether `who` brought something into the trunk since it stood at `base`."""
+    now = trunk()
+    return bool(base) and names[who] in land['out']('log', '--first-parent', '--format=%B', f'{base}..{now}')
 
 
 idle = {w: 0 for w in KEPT}
@@ -31,9 +35,10 @@ while True:
         if first and first['who'] in KEPT:
             who, now = first['who'], time.time()
             if not first.get('go'):
-                order.change(lambda l, now: [{**e, 'go': now} if i == 0 else e for i, e in enumerate(l)])
+                base = trunk()
+                order.change(lambda l, now: [{**e, 'go': now, 'trunk': base} if i == 0 else e for i, e in enumerate(l)])
             else:
-                used = landed(who, first['go'])
+                used = landed(who, first.get('trunk'))
                 if used or now - first['go'] > LONG:
                     idle[who] = 0 if used else 1
                     order.change(lambda l, now: [e for i, e in enumerate(l) if i or e['who'] != who])

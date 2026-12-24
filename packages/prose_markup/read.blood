@@ -1,214 +1,35 @@
-// Ported from nsh crates/nsh-base/src/rich_editor/formats/{markdown,html}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /// Markdown and HTML as documents to edit.
 namespace prose_markup
 
 /// Reads Markdown: CommonMark with GitHub's tables, tasks and strikethrough.
 /// What a document cannot hold comes as the text it was written as.
 pub fn from_markdown(text: str, options: prose.EditorOptions = prose.EditorOptions {}) -> prose.Editor {
-    of_document(parse(text), options)
+    let empty = prose.Editor.with(options)
+    of_node(richtext.Node.from_markdown(empty.schema(), text) ?? return empty, options)
 }
-
-/// There are no formulas in the documents, so what looks like one is text.
-priv fn parse(text: str) -> markup.Document { markup.Parser.new(markup.Options { math: false }, []).markdown(text) }
 
 /// Reads HTML. Scripts, styles and everything a document cannot hold are left out.
 pub fn from_html(text: str, options: prose.EditorOptions = prose.EditorOptions {}) -> prose.Editor {
-    of_document(markup.parse_html(text), options)
+    let empty = prose.Editor.with(options)
+    of_node(richtext.Node.from_html(empty.schema(), text) ?? return empty, options)
 }
 
 /// A document to edit, made of blocks that were read before.
 pub fn of_document(document: markup.Document, options: prose.EditorOptions = prose.EditorOptions {}) -> prose.Editor {
     let empty = prose.Editor.with(options)
-    // The blocks are made of what these options have, so they are not refused.
-    let doc = (try read(document, empty.schema())).ok() ?? return empty
-    (try prose.Editor.of(options.extensions(), .Some(doc))).ok() ?? empty
+    of_node(read(document, empty.schema()) ?? return empty, options)
+}
+
+priv fn of_node(move doc: richtext.Node, options: prose.EditorOptions) -> prose.Editor {
+    // The document is made of what these options have, so it is not refused.
+    (try prose.Editor.of(options.extensions(), .Some(doc))).ok() ?? prose.Editor.with(options)
 }
 
 /// Puts Markdown in the place of what is selected, for pasting it. Tells whether anything changed.
 pub fn insert_markdown(mut e: prose.Editor, text: str) -> bool {
-    let doc = read(parse(text), e.schema()) ?? return false
+    let doc = richtext.Node.from_markdown(e.schema(), text) ?? return false
     e.insert(doc)
 }
 
 /// A document of blocks that were read.
-pub fn read(document: markup.Document, s: richtext.Schema) -> richtext.Node fails { richtext.Error } {
-    let blocks = read_blocks(document.blocks, s)?
-    if !document.footnotes.is_empty() && has(s, "orderedList") {
-        let items: Vec<richtext.Node> = []
-        for note in document.footnotes { items.push(read_item(note.children, s, "listItem", no_attrs())?) }
-        blocks.push(s.node("orderedList", no_attrs(), richtext.Fragment.of(items), [])?)
-    }
-    let doc = s.node("doc", no_attrs(), richtext.Fragment.of(some_block(blocks, s)?), [])?
-    doc.check(s)?
-    doc
-}
-
-/// Blocks, or an empty paragraph where there are none but have to be.
-priv fn some_block(move blocks: Vec<richtext.Node>, s: richtext.Schema) -> Vec<richtext.Node> fails { richtext.Error } {
-    if blocks.is_empty() { blocks.push(s.node("paragraph", no_attrs(), richtext.Fragment.new(), [])?) }
-    move blocks
-}
-
-priv fn read_blocks(blocks: Vec<markup.Block>, s: richtext.Schema) -> Vec<richtext.Node> fails { richtext.Error } {
-    let out: Vec<richtext.Node> = []
-    for block in blocks { read_block(mut out, block, s)? }
-    out
-}
-
-/// Whether documents can have a node: an editor may be made without some.
-priv fn has(s: richtext.Schema, name: str) -> bool { s.node_type(name) is .Some(_) }
-
-priv fn read_block(mut out: Vec<richtext.Node>, block: markup.Block, s: richtext.Schema) fails { richtext.Error } {
-    match block {
-        // What there is no node for comes as what is in it.
-        .Heading { content, .. } if !has(s, "heading") => out.append_move(read_text(content, s, "paragraph", no_attrs(), [])?)
-        .Quote { children, .. } if !has(s, "blockquote") => out.append_move(read_blocks(children, s)?)
-        .List { items, .. } if !has(s, "bulletList") || !has(s, "orderedList") || !has(s, "taskList") => { for item in items { out.append_move(read_blocks(item.children, s)?) } }
-        .Code { code } if !has(s, "codeBlock") => { for line in std.text.split(std.text.trim_end(code.code), "\n") { out.append_move(read_text([.Text { text: line.clone() }], s, "paragraph", no_attrs(), [])?) } }
-        .Rule if !has(s, "horizontalRule") => ()
-        .Paragraph { content, align } => out.append_move(read_text(content, s, "paragraph", aligned(align), [])?)
-        .Heading { level, content, align, .. } => out.append_move(read_text(content, s, "heading", aligned(align).with_u64("level", level.to_u64()), [])?)
-        .Quote { children, .. } => out.push(s.node("blockquote", no_attrs(), richtext.Fragment.of(some_block(read_blocks(children, s)?, s)?), [])?)
-        .List { ordered, start, items, .. } => {
-            let nodes: Vec<richtext.Node> = []
-            let number = start.to_u64()
-            for i in 0..items.len() {
-                let is_task = items[i].checked is .Some(_)
-                let attrs = if is_task { no_attrs().with_bool("checked", items[i].checked == Option.Some(true)) } else { no_attrs() }
-                nodes.push(read_item(items[i].children, s, if is_task { "taskItem" } else { "listItem" }, attrs)?)
-                // Tasks between other items get a list of their own.
-                if i + 1 < items.len() && (items[i + 1].checked is .Some(_)) == is_task { continue }
-                let name = if is_task { "taskList" } else if ordered { "orderedList" } else { "bulletList" }
-                let own = if ordered && !is_task { no_attrs().with_u64("start", number) } else { no_attrs() }
-                number += nodes.len()
-                out.push(s.node(name, own, richtext.Fragment.of(std.mem.take(mut nodes)), [])?)
-            }
-        }
-        .Code { code } => out.push(code_block(s, code.code, code.language ?? "")?)
-        .Math { tex } => out.push(code_block(s, tex, "math")?)
-        .Table { table } => {
-            let rows: Vec<richtext.Node> = []
-            // A header without words only stands there because Markdown wants one.
-            if table.head.any({ cell => !cell.content.is_empty() }) { rows.push(read_row(table.head, table.align, s, "tableHeader")?) }
-            for row in table.rows { if !row.is_empty() { rows.push(read_row(row, table.align, s, "tableCell")?) } }
-            if !rows.is_empty() { out.push(s.node("table", no_attrs(), richtext.Fragment.of(rows), [])?) }
-        }
-        .Rule => out.push(s.node("horizontalRule", no_attrs(), richtext.Fragment.new(), [])?)
-        .Details { summary, children, .. } => {
-            out.append_move(read_text(summary, s, "paragraph", no_attrs(), [s.mark("bold", no_attrs())?])?)
-            out.append_move(read_blocks(children, s)?)
-        }
-        .Custom { node } => {
-            if !node.children.is_empty() { out.append_move(read_blocks(node.children, s)?) }
-                else if !node.content.is_empty() { out.append_move(read_text(node.content, s, "paragraph", no_attrs(), [])?) }
-                else if !node.text.is_empty() { out.push(code_block(s, node.text, node.name)?) }
-        }
-    }
-}
-
-priv fn aligned(align: markup.Align) -> richtext.Attrs {
-    match align { .Left => no_attrs().with_str("textAlign", "left"), .Center => no_attrs().with_str("textAlign", "center"), .Right => no_attrs().with_str("textAlign", "right"), _ => no_attrs() }
-}
-
-priv fn code_block(s: richtext.Schema, code: str, language: str) -> richtext.Node fails { richtext.Error } {
-    let text = if code.ends_with("\n") { code[0..code.len() - 1] } else { code[0..code.len()] }
-    let content = if text.is_empty() { richtext.Fragment.new() } else { richtext.Fragment.of([s.text(text, [])]) }
-    s.node("codeBlock", if language.is_empty() { no_attrs() } else { no_attrs().with_str("language", language) }, content, [])?
-}
-
-/// An item starts with a paragraph, whatever else is in it.
-priv fn read_item(children: Vec<markup.Block>, s: richtext.Schema, name: str, move attrs: richtext.Attrs) -> richtext.Node fails { richtext.Error } {
-    let blocks = read_blocks(children, s)?
-    if blocks.is_empty() || !is_a(blocks[0], s, "paragraph") { insert_first(mut blocks, s.node("paragraph", no_attrs(), richtext.Fragment.new(), [])?) }
-    s.node(name, move attrs, richtext.Fragment.of(blocks), [])?
-}
-
-priv fn insert_first(mut nodes: Vec<richtext.Node>, move first: richtext.Node) {
-    let rest = std.mem.take(mut nodes)
-    nodes.push(move first)
-    nodes.append_move(move rest)
-}
-
-priv fn read_row(cells: Vec<markup.TableCell>, align: Vec<markup.Align>, s: richtext.Schema, name: str) -> richtext.Node fails { richtext.Error } {
-    let out: Vec<richtext.Node> = []
-    let column: u64 = 0
-    for cell in cells {
-        let attrs = if align.get_view(column) is .Some(a) { aligned(a.to_owned()) } else { no_attrs() }
-        let own = if cell.span() > 1 { no_attrs().with_u64("colspan", cell.span()) } else { no_attrs() }
-        out.push(s.node(name, own, richtext.Fragment.of(some_block(read_text(cell.content, s, "paragraph", attrs, [])?, s)?), [])?)
-        column += std.num.max<u64>(cell.span(), 1)
-    }
-    s.node("tableRow", no_attrs(), richtext.Fragment.of(out), [])?
-}
-
-/// Blocks of text, with the images in it as blocks between them.
-priv struct TextReader { name: str, attrs: richtext.Attrs, blocks: Vec<richtext.Node> = [], line: Vec<richtext.Node> = [] }
-
-priv fn read_text(content: Vec<markup.Inline>, s: richtext.Schema, name: str, move attrs: richtext.Attrs, move marks: Vec<richtext.Mark>) -> Vec<richtext.Node> fails { richtext.Error } {
-    let r = TextReader { name: name.clone(), attrs: move attrs }
-    read_inlines(mut r, content, s, marks)?
-    if !r.line.is_empty() || r.blocks.is_empty() { end_line(mut r, s)? }
-    r.blocks
-}
-
-priv fn end_line(mut r: TextReader, s: richtext.Schema) fails { richtext.Error } {
-    let line = std.mem.take(mut r.line)
-    r.blocks.push(s.node(r.name, r.attrs.clone(), richtext.Fragment.of(line), [])?)
-}
-
-priv fn read_inlines(mut r: TextReader, content: Vec<markup.Inline>, s: richtext.Schema, marks: Vec<richtext.Mark>) fails { richtext.Error } {
-    for inline in content {
-        match inline {
-            .Text { text } => put_text(mut r, s, std.text.replace(text, "\n", " "), marks)
-            .Strong { content: inner } => read_inlines(mut r, inner, s, with_mark(s, marks, "bold", no_attrs())?)?
-            .Emphasis { content: inner } => read_inlines(mut r, inner, s, with_mark(s, marks, "italic", no_attrs())?)?
-            .Strikethrough { content: inner } => read_inlines(mut r, inner, s, with_mark(s, marks, "strike", no_attrs())?)?
-            .Underline { content: inner } => read_inlines(mut r, inner, s, with_mark(s, marks, "underline", no_attrs())?)?
-            .Highlight { content: inner, color } => read_inlines(mut r, inner, s, with_mark(s, marks, "highlight", color_attr(color))?)?
-            .TextStyle { content: inner, color } => if color is .None { read_inlines(mut r, inner, s, marks)? } else { read_inlines(mut r, inner, s, with_mark(s, marks, "textStyle", color_attr(color))?)? }
-            .Superscript { content: inner } => read_inlines(mut r, inner, s, with_mark(s, marks, "superscript", no_attrs())?)?
-            .Subscript { content: inner } => read_inlines(mut r, inner, s, with_mark(s, marks, "subscript", no_attrs())?)?
-            .Small { content: inner } => read_inlines(mut r, inner, s, marks)?
-            .SearchMatch { content: inner, .. } => read_inlines(mut r, inner, s, marks)?
-            .Code { code } => put_text(mut r, s, std.text.replace(code, "\n", " "), with_mark(s, marks, "code", no_attrs())?)
-            .Keyboard { text } => put_text(mut r, s, text, with_mark(s, marks, "code", no_attrs())?)
-            .Link { url, title, content: inner } => {
-                let attrs = no_attrs().with_str("href", url)
-                if title is .Some(t) { attrs.set("title", .Str(t.clone())) }
-                if prose.is_safe_link(url) { read_inlines(mut r, inner, s, with_mark(s, marks, "link", attrs)?)? } else { read_inlines(mut r, inner, s, marks)? }
-            }
-            .Image { image } if !has(s, "image") => put_text(mut r, s, image.alt, marks)
-            .Image { image } => {
-                if !r.line.is_empty() { end_line(mut r, s)? }
-                let attrs = no_attrs().with_str("src", image.src)
-                if !image.alt.is_empty() { attrs.set("alt", .Str(image.alt.clone())) }
-                if image.title is .Some(title) { attrs.set("title", .Str(title.clone())) }
-                if image.width is .Some(.Points(w)) { attrs.set("width", std.json.Value.from_f64(w)) }
-                if image.height is .Some(.Points(h)) { attrs.set("height", std.json.Value.from_f64(h)) }
-                r.blocks.push(s.node("image", attrs, richtext.Fragment.new(), [])?)
-            }
-            .Math { tex } => put_text(mut r, s, "$$$tex$$", with_mark(s, marks, "code", no_attrs())?)
-            .Break => r.line.push(s.node("hardBreak", no_attrs(), richtext.Fragment.new(), marks.clone())?)
-            .FootnoteReference { index, .. } => put_text(mut r, s, "$index", with_mark(s, marks, "superscript", no_attrs())?)
-            .Custom { node } => if node.content.is_empty() { put_text(mut r, s, node.text, marks) } else { read_inlines(mut r, node.content, s, marks)? }
-        }
-    }
-}
-
-priv fn put_text(mut r: TextReader, s: richtext.Schema, text: str, marks: Vec<richtext.Mark>) {
-    // The space after an image starts no line.
-    let words = if r.line.is_empty() && !r.blocks.is_empty() { std.text.trim_start(text) } else { text.clone() }
-    if !words.is_empty() { r.line.push(s.text(words, marks.clone())) }
-}
-
-priv fn color_attr(color: Option<str>) -> richtext.Attrs {
-    match color { .Some(c) => no_attrs().with_str("color", c), .None => no_attrs() }
-}
-
-priv fn with_mark(s: richtext.Schema, marks: Vec<richtext.Mark>, name: str, move attrs: richtext.Attrs) -> Vec<richtext.Mark> fails { richtext.Error } {
-    if s.mark_type(name) is .None { return marks.clone() }
-    s.mark(name, move attrs)?.add_to_set(s, marks)
-}
-
-priv fn no_attrs() -> richtext.Attrs { richtext.Attrs.new() }
-priv fn is_a(n: richtext.Node, s: richtext.Schema, name: str) -> bool { n.name(s) == name }
+pub fn read(document: markup.Document, s: richtext.Schema) -> richtext.Node fails { richtext.Error } { richtext.Node.from_document(s, document)? }

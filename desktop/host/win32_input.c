@@ -340,8 +340,11 @@ void bn_forget(BnView *v) {
     if (held.press == v) held.press = NULL;
     if (held.carry == v) held.carry = NULL;
     if (held.drag == v) held.drag = NULL;
-    if (held.from == v) held.from = held.press ? held.press : held.drag ? held.drag : held.carry;
-    if (!held.from) drop_held(); /* all else that is held belongs to this one view */
+    if (held.linked == v) held.linked = NULL;
+    if (held.from == v) {
+        held.from = held.press ? held.press : held.drag ? held.drag : held.carry;
+        if (!held.from) drop_held(); /* all else that is held belongs to this one view */
+    }
     bn_touch_forget(v);
 }
 

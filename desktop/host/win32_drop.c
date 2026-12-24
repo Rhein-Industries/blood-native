@@ -21,6 +21,7 @@ static IDropTargetHelper *picture; /* shows what is dragged */
 static BnView *over;
 static char *offered;     /* what is dragged, as far as it is known */
 static BOOL some, plain;  /* there is something in it, and text */
+static BOOL writes;       /* `over` is a field that the text goes into */
 static BOOL taken = TRUE; /* it may be let go over `over` */
 static BnPoint offered_at;
 
@@ -35,13 +36,14 @@ static void push(uint8_t kind, const BnView *v, double a, double b, const char *
     bn_push(e);
 }
 
-static void set_over(BnView *v) {
-    if (v == over) return;
-    if (over && !over->edit) push(BN_EV_DRAG_OVER, over, 0, 0, NULL);
+static void set_over(BnView *v, BOOL writing) {
+    if (v == over && writing == writes) return;
+    if (over && !writes) push(BN_EV_DRAG_OVER, over, 0, 0, NULL);
     over = v;
+    writes = writing;
     taken = TRUE;
     offered_at.x = offered_at.y = -1e9f;
-    if (over && !over->edit) push(BN_EV_DRAG_OVER, over, 1, 0, NULL);
+    if (over && !writes) push(BN_EV_DRAG_OVER, over, 1, 0, NULL);
 }
 
 void bn_drop_forget(BnView *v) { if (over == v) over = NULL; }
@@ -55,22 +57,25 @@ static BnPoint in_window(POINTL at) {
     return q;
 }
 
-/* The view that takes what is dragged: a field takes text that is no file, any other asks for it. */
-static BnView *taker(POINTL at) {
+/* The view that takes what is dragged: a field writes down a text that is no file, any other asks for it. */
+static BnView *taker(POINTL at, BOOL *writing) {
     BnPoint p = in_window(at);
+    *writing = FALSE;
     if (!some) return NULL;
     BnView *v = bn_pick(p.x, p.y, FALSE);
-    if (v && v->edit && plain && !(offered && *offered == BN_GOODS_FILE) && !bn_edit_readonly(v) && bn_enabled(v)) return v;
+    if (v && v->edit && plain && !(offered && *offered == BN_GOODS_FILE) && !bn_edit_readonly(v) && bn_enabled(v)) { *writing = TRUE; return v; }
     while (v && !(v->wants & BN_WANTS_DROP && bn_enabled(v))) v = v->parent;
     return v;
 }
 
 /* Something is dragged to a place: tells whoever is there. */
 static DWORD drag_to(POINTL at, DWORD allowed) {
-    set_over(taker(at));
+    BOOL writing;
+    BnView *v = taker(at, &writing);
+    set_over(v, writing);
     if (!over) return DROPEFFECT_NONE;
     BnPoint p = in_window(at), q = {0, 0};
-    if (!over->edit && bn_to_view(over, p.x, p.y, &q) && (q.x != offered_at.x || q.y != offered_at.y)) {
+    if (!writes && bn_to_view(over, p.x, p.y, &q) && (q.x != offered_at.x || q.y != offered_at.y)) {
         offered_at = q;
         push(BN_EV_OFFER, over, q.x, q.y, offered);
     }
@@ -99,7 +104,7 @@ static HRESULT STDMETHODCALLTYPE drop_over(IDropTarget *t, DWORD keys, POINTL at
 
 static HRESULT STDMETHODCALLTYPE drop_leave(IDropTarget *t) {
     (void)t;
-    set_over(NULL);
+    set_over(NULL, FALSE);
     if (picture) IDropTargetHelper_DragLeave(picture);
     return S_OK;
 }
@@ -123,10 +128,11 @@ static void into_field(BnView *v, BnPoint at, const char *goods) {
 
 static HRESULT STDMETHODCALLTYPE drop_done(IDropTarget *t, IDataObject *data, DWORD keys, POINTL at, DWORD *effect) {
     (void)t; (void)keys;
-    BnView *v = taker(at);
+    BOOL writing;
+    BnView *v = taker(at, &writing);
     POINT p = {at.x, at.y};
     if (v && v == over && !taken) v = NULL;
-    set_over(NULL);
+    set_over(NULL, FALSE);
     *effect = v ? *effect & DROPEFFECT_COPY : DROPEFFECT_NONE;
     if (picture) IDropTargetHelper_Drop(picture, data, &p, *effect);
     if (!v || !*effect) return S_OK;
@@ -136,7 +142,7 @@ static HRESULT STDMETHODCALLTYPE drop_done(IDropTarget *t, IDataObject *data, DW
     v = bn_find(id);
     BnPoint q = {0, 0}, w = in_window(at);
     if (!v || v->born != born || !*goods || !bn_to_view(v, w.x, w.y, &q)) *effect = DROPEFFECT_NONE;
-    else if (v->edit && !(v->wants & BN_WANTS_DROP)) into_field(v, q, goods);
+    else if (writing && v->edit) into_field(v, q, goods);
     else push(BN_EV_DROP, v, q.x, q.y, goods);
     free(goods);
     return S_OK;
@@ -295,7 +301,8 @@ void bn_carry_begin(BnView *v) {
     static IDropSourceVtbl source_vtbl = {source_query, source_count, source_count, source_go_on, source_shows};
     static IDropSource source = {&source_vtbl};
     static BOOL busy;
-    if (busy || !v->carry) return;
+    /* A slow app hears of the move after the button came up, and then nothing would end it. */
+    if (busy || !v->carry || GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) >= 0) return;
     Goods *g = bn_alloc(sizeof *g);
     g->i.lpVtbl = &data_vtbl;
     g->count = 1;

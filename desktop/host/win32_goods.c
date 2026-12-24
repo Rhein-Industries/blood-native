@@ -9,6 +9,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <wincodec.h>
 

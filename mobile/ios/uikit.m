@@ -479,13 +479,14 @@ static void set_box(BNView *v, BnIn *in) {
 
 void bn_copy(NSString *s) { UIPasteboard.generalPasteboard.string = s; }
 
-static BOOL apply(BnIn *in) {
-    if (!bn_stage || bn_u32(in) != BN_WIRE_VERSION) return NO;
-    while (!in->bad) {
-        uint8_t op = bn_u8(in);
+static BOOL apply(BnIn *all) {
+    if (!bn_stage || bn_u32(all) != BN_WIRE_VERSION) return NO;
+    BnIn part, *in = &part;
+    while (!all->bad) {
+        uint8_t op = bn_next_op(all, in);
         /* Commands act on the views as the changes before them left them. */
         if (op == BN_OP_END || op >= BN_OP_FOCUS) bn_view_flush();
-        if (op == BN_OP_END) return !in->bad;
+        if (op == BN_OP_END) return !all->bad;
         /* Every operation up to the choice of a text names its node first. */
         BNView *v = op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT ? bn_find(bn_u64(in)) : nil;
         switch (op) {
@@ -526,8 +527,9 @@ static BOOL apply(BnIn *in) {
             if (at && !in->bad) bn_type_at(at, CGRectMake(x, y, w, h));
             break;
         }
-        default: in->bad = 1;
+        default: break; /* from a later version of the core */
         }
+        all->bad |= part.bad;
     }
     bn_view_flush();
     return NO;

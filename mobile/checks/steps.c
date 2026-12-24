@@ -70,44 +70,46 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     updates++;
     if (bn_u32(&in) != BN_WIRE_VERSION) { unread++; return 0; }
     for (;;) {
-        uint8_t op = bn_u8(&in);
+        BnIn part;
+        uint8_t op = bn_next_op(&in, &part);
         if (op == BN_OP_END || in.bad) break;
-        Node *n = op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT ? find(bn_u64(&in)) : NULL;
+        Node *n = op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT ? find(bn_u64(&part)) : NULL;
         switch (op) {
         case BN_OP_CREATE: {
-            Node new = {.id = bn_u64(&in), .parent = bn_u64(&in)};
-            bn_u64(&in);
-            new.kind = bn_u8(&in); new.layer = bn_u32(&in); new.role = bn_u8(&in);
+            Node new = {.id = bn_u64(&part), .parent = bn_u64(&part)};
+            bn_u64(&part);
+            new.kind = bn_u8(&part); new.layer = bn_u32(&part); new.role = bn_u8(&part);
             if (n_nodes == MOST || find(new.id) || (new.parent && !find(new.parent))) { unread++; break; }
             nodes[n_nodes++] = new;
             creates++;
             break;
         }
         case BN_OP_REMOVE: if (n) drop(n->id); break;
-        case BN_OP_MOVE: bn_u64(&in); break;
+        case BN_OP_MOVE: bn_u64(&part); break;
         case BN_OP_FRAME: {
-            BnRect r = {bn_f32(&in), bn_f32(&in), bn_f32(&in), bn_f32(&in)};
-            for (int i = 0; i < 4; i++) bn_f32(&in);
+            BnRect r = {bn_f32(&part), bn_f32(&part), bn_f32(&part), bn_f32(&part)};
+            for (int i = 0; i < 4; i++) bn_f32(&part);
             if (n) n->box = r;
             break;
         }
-        case BN_OP_LOOK: { BnLook l = bn_look(&in); bn_look_free(&l); break; }
+        case BN_OP_LOOK: { BnLook l = bn_look(&part); bn_look_free(&l); break; }
         case BN_OP_CONTENT: {
-            uint32_t size = bn_u32(&in);
+            uint32_t size = bn_u32(&part);
             const uint8_t *p = size ? bn_take(&in, size) : NULL;
             if (n && p) content(n, (BnIn){p, p + size, 0});
             break;
         }
-        case BN_OP_WANTS: { uint32_t w = bn_u32(&in); if (n) n->wants = w; break; }
-        case BN_OP_ACCESS: { BnAccess a = bn_access(&in); if (n) n->role = a.role; break; }
-        case BN_OP_EXTENT: bn_f32(&in); bn_f32(&in); break;
+        case BN_OP_WANTS: { uint32_t w = bn_u32(&part); if (n) n->wants = w; break; }
+        case BN_OP_ACCESS: { BnAccess a = bn_access(&part); if (n) n->role = a.role; break; }
+        case BN_OP_EXTENT: bn_f32(&part); bn_f32(&part); break;
         case BN_OP_FOCUS: focused = n ? n->id : 0; break;
         case BN_OP_BLUR: focused = 0; break;
         case BN_OP_REVEAL: break;
-        case BN_OP_SCROLL_TO: bn_f32(&in); bn_f32(&in); bn_u8(&in); break;
-        case BN_OP_SELECT: bn_u64(&in); bn_u64(&in); break;
+        case BN_OP_SCROLL_TO: bn_f32(&part); bn_f32(&part); bn_u8(&part); break;
+        case BN_OP_SELECT: bn_u64(&part); bn_u64(&part); break;
         default: printf("steps.c: unexpected operation %d\n", op); unread++; return 0;
         }
+        if (part.bad || part.p != part.end) unread++;
     }
     if (in.bad || in.p != in.end) unread++;
     return !in.bad;

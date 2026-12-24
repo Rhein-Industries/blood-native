@@ -1,0 +1,634 @@
+// Ported from nsh crates/nsh-base/src/editor/{controller,completion,hooks,keymap,touch}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What keys, the pointer and time do in a code editor.
+namespace base
+
+/// What a key does here.
+priv enum EditorAct {
+    Run(codeedit.CodeCommand)
+    /// The key is the editor's, and does nothing now.
+    Hold
+    Type(str)
+    Copy
+    Cut
+    Paste
+    /// Opens the search panel, with the row to replace when `true`.
+    Find(bool)
+    EndSearch
+    /// Asks for completions.
+    Suggest
+    /// A key of the list of completions.
+    List(editing.KeyPress)
+    /// Goes to the next place of a snippet, or the one before.
+    Stop(bool)
+    EndStops
+    Fold(bool)
+    Define
+    Actions
+    /// Takes what the app proposes, or takes it away.
+    Ghost(bool)
+}
+
+/// Hands on what `editor` sent. `cx` is the one of the app's `on`. Gives what happened, also through the
+/// functions the app called since the last time.
+pub fn EditorState.update<Msg>(mut s: EditorState, move msg: EditorMsg, mut cx: native.Cx<Msg>) -> Vec<EditorEvent> {
+    let now = cx.env.now
+    s.now = now
+    let before = (s.scroll, s.events.len())
+    s.editor.tick(now)
+    match move msg {
+        .Laid { id, room, gutter, line, cell, ascii, fonts, grown, fresh, focused } => {
+            s.grown = grown
+            if fresh { s.focused = focused; s.moved_at = now }
+            s.laid(id, room, gutter, line, cell, move ascii, fonts, fresh)
+            match std.mem.replace(mut s.awaits, .Nothing) { .Text => s.focus(mut cx), .Search => editor_enter_search(mut s, mut cx), .Nothing => () }
+        }
+        .Measured(found) => {
+            for (cluster, wide) in move found { s.rows.widths.others.insert(cluster, wide) }
+            if s.rows.room > 0.0 {
+                let top = editor_top_line(s)
+                editor_lay_out(mut s)
+                editor_scroll_to(mut s, top)
+            }
+        }
+        .Key(key) => if editor_meaning(s, key, cx.env) is .Some(act) { s.act(act, mut cx) }
+        .Links(on) => {
+            let at = s.over
+            editor_unlink(mut s)
+            if at is .Some(p) && on { s.name_at(p) }
+        }
+        .Typed(text) => s.type_in(text)
+        .Composed { text, from, to } => {
+            // What is composed takes the place of what is selected.
+            if !text.is_empty() && s.editor.composition().is_none() && !s.editor.selections().only_carets() { s.run(.Edit(.Delete)) }
+            s.editor.compose(text, .Some(editing.Span { start: from, end: to }))
+            // The carets are where they were.
+            s.seen = s.editor.revisions()
+            editor_follow_caret(mut s)
+        }
+        .Pasted(text) => {
+            let _ = s.editor.paste(text)
+            editor_settle(mut s)
+            editor_follow_caret(mut s)
+        }
+        .Pointer(p) => if cx.env.touch { s.touch(p, now) } else {
+            // What was selected with the pointer is for the middle button from now on, on Linux.
+            if p.phase is .Up && p.button == 0 && s.editor.is_dragging() && !s.editor.selections().only_carets() {
+                cx.commands.push(.CopySelected(s.editor.selected_text()))
+            }
+            s.point(p, cx.env)
+            if p.phase is .Down && p.button == 1 && cx.env.os == .Linux && !s.setup.read_only {
+                // It pastes where it is pressed.
+                s.press_at(p.at, 1, editing.Mods {}, true)
+                s.editor.release()
+                cx.commands.push(.PasteSelected(editor_part_id(s, "text")))
+            }
+        }
+        .Wheel(by) => {
+            s.scroll = layout.Point { x: s.scroll.x + by.x, y: s.scroll.y + by.y }
+            s.quiet()
+            editor_clamp_scroll(mut s)
+        }
+        .Left => {
+            let news = s.hover.left()
+            s.hear(news)
+            editor_unlink(mut s)
+            s.over = .None
+        }
+        .Bar { upright, pointer, start, size, scale } => s.pull_bar(upright, pointer, start, size, scale)
+        .Focus(on) => {
+            s.focused = on
+            s.moved_at = now
+            if !on {
+                editor_end_completion(mut s)
+                let _ = s.ghost.hide()
+                s.walk = .None
+                s.quiet()
+                s.editor.release()
+                s.editor.compose("", .None)
+                s.seen = s.editor.revisions()
+            }
+            s.events.push(.Focus(on))
+        }
+        .Tick => s.step(now)
+        .Number(line) => s.events.push(.LineNumber(line))
+        .Fold(line) => s.toggle_fold(line)
+        .Context { at, window } => {
+            let offset = editor_offset_under(s, at)
+            s.finger = .None
+            if !(s.editor.selections().all().any { one => one.range().contains(offset) }) {
+                // A long press takes the word under the finger.
+                let word: Option<editing.Span> = if cx.env.touch { s.word_at(offset) } else { .None }
+                s.select([word ?? editing.Span.at(offset)])
+            }
+            s.events.push(.Menu { at: window, offset })
+        }
+        .Query(text) => {
+            editor_look_for(mut s) { q => q.query = text.clone() }
+            // The first one from where the selection starts.
+            let found = s.editor.matches()
+            if codeedit.next_match(found.view_of(), s.editor.selections().primary().range().start) is .Some(i) { let one = found[i]; s.select([one]) }
+        }
+        .With(text) => if s.panel is .Some(p) { s.panel = .Some(EditorPanel { replaces: p.replaces, with: move text }) }
+        .Panel(button) => s.press_button(button, mut cx)
+        .Choose(i) => {
+            s.accept(.Some(i))
+            s.focus(mut cx)
+        }
+        .Mark { row, at } => {
+            // Rows that go by below a pointer at rest are not pointed at.
+            let moved = s.pointed is .Some(last) && last != at
+            s.pointed = .Some(at)
+            if moved { let _ = s.completion.select(row) }
+        }
+        .ListWheel(by) => s.scroll_list(by)
+        .EndList => editor_end_completion(mut s)
+    }
+    if s.scroll != s.told {
+        s.told = s.scroll
+        s.events.push(.Scrolled)
+        if !editor_shows_caret(s) { editor_end_completion(mut s) }
+    }
+    if s.events.len() > before.1 { s.moved_at = now }
+    if s.focused && (s.events.len() > before.1 || s.scroll != before.0 || s.editor.composition().is_some()) {
+        cx.commands.push(.TypeAt { id: editor_part_id(s, "text"), at: s.caret_box() })
+    }
+    std.mem.take(mut s.events)
+}
+
+/// The id of a node right inside the editor.
+priv fn editor_part_id(s: EditorState, key: str) -> u64 { native.child_id(s.id, key, 0) }
+
+/// Whether the caret is in the part of the text that shows.
+priv fn editor_shows_caret(s: EditorState) -> bool {
+    let at = s.caret_box()
+    at.y > -s.line && at.y < s.room.h && at.x >= s.gutter - 1.0 && at.x <= s.gutter + s.room.w
+}
+
+/// Where the caret is in the part of the text that shows.
+priv fn EditorState.caret_box(s: EditorState) -> layout.Rect {
+    let at = s.rows.place(s.editor.text(), s.editor.selections().primary().head)
+    layout.Rect { x: s.gutter + EDITOR_PAD + at.x - s.scroll.x, y: at.row.to_f64() * s.line - s.scroll.y, w: 2.0, h: s.line }
+}
+
+/// Where a range shows in the editor's node, a box for each row.
+priv fn editor_row_boxes(s: EditorState, range: editing.Span) -> Vec<layout.Rect> {
+    let text = s.editor.text()
+    let from = s.rows.place(text, range.start)
+    let to = s.rows.place(text, range.end)
+    let first = std.num.max(from.row, (s.scroll.y / s.line).floor().max(0.0).to_u64())
+    let end = std.num.min(to.row, ((s.scroll.y + s.room.h) / s.line).ceil().max(1.0).to_u64() - 1) + 1
+    let out: Vec<layout.Rect> = []
+    for row in first..std.num.max(end, first) {
+        let own = s.rows.row(text, row)
+        let left = if row == from.row { from.x } else { own.x }
+        let right = if row == to.row { to.x } else { own.x + s.rows.widths.between(text.slice(own.text), 0, own.text.end - own.text.start, own.x) }
+        // What is scrolled out at the sides does not show.
+        let a = (EDITOR_PAD + left - s.scroll.x).max(0.0)
+        let b = (EDITOR_PAD + right - s.scroll.x).min(s.room.w)
+        if b < a || b == a && !range.is_empty() { continue }
+        out.push(layout.Rect { x: s.gutter + a, y: row.to_f64() * s.line - s.scroll.y, w: if range.is_empty() { 2.0 } else { b - a }, h: s.line })
+    }
+    out
+}
+
+priv fn EditorState.laid(mut s: EditorState, id: u64, room: layout.Size, gutter: f64, line: f64, cell: f64, move ascii: Vec<f64>, rev: u32, fresh: bool) {
+    let first = s.id == 0
+    let fonts = cell != s.rows.widths.cell || ascii != s.rows.widths.ascii || rev != s.fonts
+    let wide = room.w != s.room.w
+    let top = editor_top_line(s)
+    s.id = id
+    s.room = room
+    s.gutter = gutter
+    s.line = line
+    s.fonts = rev
+    if fresh {
+        // What was open when it went is not any more.
+        editor_end_completion(mut s)
+        let _ = s.ghost.hide()
+        s.quiet()
+        s.over = .None
+        editor_unlink(mut s)
+        s.finger = .None
+        s.grab = .None
+        s.glide = 0.0
+        s.editor.release()
+    }
+    editor_set_page(mut s, std.num.max((room.h / line).floor().to_u64(), 2) - 1)
+    if fonts {
+        s.rows.widths.cell = cell
+        s.rows.widths.ascii = move ascii
+        s.rows.widths.others.clear()
+    }
+    if fonts || first || s.setup.wrap && wide {
+        editor_lay_out(mut s)
+        editor_scroll_to(mut s, top)
+    } else { editor_clamp_scroll(mut s) }
+    if std.mem.take(mut s.reveals) is .Some(to) { s.reveal(to.0, to.1) }
+    if s.follows { s.follows = false; editor_follow_caret(mut s) }
+}
+
+// ---- Keys ----
+
+/// The key as `editing` knows it: `keymap` tells which one it is on the user's layout.
+priv fn editor_stroke_of(key: native.Key, env: native.Env) -> Option<editing.Stroke> {
+    let .Some(on) = key.as_event(env).keystroke() else { return .None }
+    let named: editing.Key = match on.key {
+        .Char { c } => .Char(c.to_u32())
+        .Enter => .Enter
+        .Escape => .Escape
+        .Tab => .Tab
+        .Backspace => .Backspace
+        .Delete => .Delete
+        .Insert => .Insert
+        .Up => .Up
+        .Down => .Down
+        .Left => .Left
+        .Right => .Right
+        .Home => .Home
+        .End => .End
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .F { n } => .F(n)
+    }
+    // What AltGr types is no shortcut.
+    if on.modifiers.alt_graph { return .None }
+    .Some(editing.Stroke { key: named, mods: editing.Mods { shift: on.modifiers.shift, ctrl: on.modifiers.ctrl, alt: on.modifiers.alt, cmd: on.modifiers.cmd } })
+}
+
+/// What `key` does, or `.None` for one that is not for the editor. The editor's own node asks before it
+/// keeps a key from what is around it.
+priv fn editor_meaning(s: EditorState, key: native.Key, env: native.Env) -> Option<EditorAct> {
+    if !key.down || s.editor.composition().is_some() { return .None }
+    if editor_stroke_of(key, env) is .Some(k) {
+        let bare = k.mods == editing.Mods {}
+        let press = editing.KeyPress { stroke: k, repeat: key.repeat, now_ms: env.now }
+        if editor_lists(s) {
+            let probe = s.completion.clone()
+            if probe.key(press) != .Other { return .Some(.List(press)) }
+        }
+        if editor_proposes(s) && bare && (k.key == .Tab || k.key == .Escape) { return .Some(.Ghost(k.key == .Tab)) }
+        if s.walk.is_some() {
+            if k.key == .Tab && !k.mods.ctrl && !k.mods.alt && !k.mods.cmd { return .Some(.Stop(k.mods.shift)) }
+            if k.key == .Escape && bare { return .Some(.EndStops) }
+        }
+        if editor_own_key(s, k, env.apple) is .Some(act) { return .Some(act) }
+        if codeedit.code_binding(press, editor_platform_of(env)) is .Some(binding) {
+            let command = binding.command
+            // With nothing to give up Escape is for the search, and then for what the editor is in.
+            if command == .Edit(.SingleSelection) && !s.editor.can_collapse() { return if s.panel.is_some() { .Some(.EndSearch) } else { .None } }
+            // Tab leaves an editor that does not take it.
+            if k.key == .Tab && s.setup.read_only { return .None }
+            // Held, some run once and then do nothing.
+            return .Some(if key.repeat && !binding.repeat { .Hold } else { .Run(command) })
+        }
+    }
+    let types = !key.text.is_empty() && key.text.byte(0) >= ' ' && key.text.byte(0) != 0x7f
+    if types && key.mods & (native.CTRL | native.ALT | native.SUPER) == 0 && !s.editor.options().read_only { .Some(.Type(key.text.clone())) } else { .None }
+}
+
+/// Whether what the app proposes shows.
+priv fn editor_proposes(s: EditorState) -> bool { s.ghost.is_shown() && s.focused && !s.completion.is_open() && editor_shows_caret(s) }
+
+priv fn editor_platform_of(env: native.Env) -> editing.Platform { if env.apple { .Apple } else if env.os is .Terminal { .Terminal } else { .Other } }
+
+/// The keys that `codeedit` leaves to its hosts.
+priv fn editor_own_key(s: EditorState, k: editing.Stroke, apple: bool) -> Option<EditorAct> {
+    let m = k.mods
+    let main = if apple { m.cmd && !m.ctrl } else { m.ctrl && !m.cmd }
+    match k.key {
+        .Char(c) if main && !m.shift && !m.alt => match c {
+            'c' => .Some(.Copy)
+            'x' => .Some(.Cut)
+            'v' => .Some(.Paste)
+            'f' => .Some(.Find(false))
+            'h' if !apple => .Some(.Find(true))
+            '.' => .Some(.Actions)
+            _ => if c == ' ' && s.setup.completes { .Some(.Suggest) } else { .None }
+        }
+        .Char(c) if main && c == 'f' && m.alt && apple => .Some(.Find(true))
+        .Char(c) if main && (c == '[' || c == ']') && m.alt == apple && m.shift != apple => .Some(.Fold(c == '['))
+        // Command and Space is the system's.
+        .Char(c) if apple && c == ' ' && m == editing.Mods { ctrl: true } && s.setup.completes => .Some(.Suggest)
+        .Insert if m == editing.Mods { ctrl: true } => .Some(.Copy)
+        .Insert if m == editing.Mods { shift: true } => .Some(.Paste)
+        .Delete if m == editing.Mods { shift: true } && !apple => .Some(.Cut)
+        .F(n) if n == 12 && m == editing.Mods {} && s.setup.defines => .Some(.Define)
+        _ => .None
+    }
+}
+
+priv fn EditorState.act<Msg>(mut s: EditorState, act: EditorAct, mut cx: native.Cx<Msg>) {
+    match act {
+        .Run(command) => {
+            s.run(command)
+            // What is looked for shows in the panel.
+            if command is .FindSelected {
+                if s.editor.search() is .Some(q) { s.search = q.clone() }
+                if s.panel.is_none() { s.panel = .Some(EditorPanel {}) }
+            }
+        }
+        .Hold => ()
+        .Type(text) => s.type_in(text)
+        .Copy => s.copy_selected(mut cx)
+        .Cut => {
+            let (text, _) = s.editor.cut()
+            if !text.is_empty() { cx.commands.push(.Copy(move text)) }
+            editor_settle(mut s)
+            editor_follow_caret(mut s)
+        }
+        .Paste => if !s.setup.read_only { cx.commands.push(.Paste(editor_part_id(s, "text"))) }
+        .Find(replace) => s.open_search(mut cx, replace)
+        .EndSearch => s.close_search()
+        .Suggest => s.suggest()
+        .List(press) => match s.completion.key(press) {
+            .Accept => s.accept(.None)
+            .Closed => editor_end_completion(mut s)
+            _ => ()
+        }
+        .Stop(back) => {
+            if std.mem.take(mut s.walk) is .Some(w) { if w.tab(mut s.editor, back) { s.walk = .Some(w.clone()) } }
+            editor_settle(mut s)
+            editor_follow_caret(mut s)
+        }
+        .EndStops => s.walk = .None
+        .Ghost(takes) => {
+            if takes { let _ = s.ghost.accept(mut s.editor) } else { let _ = s.ghost.hide() }
+            editor_settle(mut s)
+            editor_follow_caret(mut s)
+        }
+        .Fold(close) => {
+            let line = s.position().0
+            if close { s.fold(line) } else { s.unfold(line) }
+        }
+        .Define => if s.word_at(s.editor.selections().primary().head) is .Some(word) { s.events.push(.Define(word)) }
+        .Actions => s.events.push(.Act(s.editor.selections().primary().range()))
+    }
+}
+
+/// Copies what is selected, or the lines of the carets.
+pub fn EditorState.copy_selected<Msg>(mut s: EditorState, mut cx: native.Cx<Msg>) {
+    let text = s.editor.copy_text()
+    if !text.is_empty() { cx.commands.push(.Copy(move text)) }
+}
+
+priv fn EditorState.type_in(mut s: EditorState, text: str) {
+    if s.setup.read_only || text.is_empty() { return }
+    s.typing = text.clone()
+    let _ = s.editor.type_text(text)
+    editor_settle(mut s)
+    s.typing = ""
+    editor_follow_caret(mut s)
+}
+
+// ---- Completions ----
+
+/// Puts a completion in at every caret, the one in row `row` of the list or the highlighted one.
+priv fn EditorState.accept(mut s: EditorState, row: Option<u64>) {
+    let at = row ?? s.completion.selected()
+    let hits = s.completion.candidates()
+    let item: Option<EditorItem> = if at < hits.len() && hits[at].index < s.offered.len() { .Some(s.offered[hits[at].index].clone()) } else { .None }
+    if s.completion.accept(mut s.editor, .Some(at)) is .Some(took) {
+        s.walk = took.walk.clone()
+        if item is .Some(one) { s.events.push(.Accepted(one.clone())) }
+    }
+    editor_settle(mut s)
+    editor_follow_caret(mut s)
+}
+
+priv fn EditorState.scroll_list(mut s: EditorState, by: f64) {
+    s.list_moved += by
+    let rows = s.list_moved.trunc()
+    s.list_moved -= rows
+    s.completion.scroll(rows.to_i64())
+}
+
+// ---- The pointer ----
+
+/// The row and the x in it at a point of the part that shows.
+priv fn EditorState.row_under(s: EditorState, at: layout.Point) -> editing.RowPlace {
+    let row = ((at.y + s.scroll.y) / s.line).floor().max(0.0).to_u64()
+    editing.RowPlace { row: std.num.min(row, s.rows.count() - 1), x: at.x + s.scroll.x - EDITOR_PAD }
+}
+
+priv fn editor_offset_under(s: EditorState, at: layout.Point) -> u64 {
+    let place = s.row_under(at)
+    s.rows.offset_at(s.editor.text(), place.row, place.x)
+}
+
+/// The rows as they are to one press: a press and a drag ask only for what is under them.
+@derive(Copy) priv struct EditorPressed { rows: u64, offset: u64 }
+
+impl editing.RowLayout for EditorPressed {
+    fn row_count(p: Self) -> u64 { p.rows }
+    fn locate(_p: Self, _offset: u64) -> editing.RowPlace { editing.RowPlace { row: 0, x: 0.0 } }
+    fn offset_at(p: Self, _row: u64, _x: f64) -> u64 { p.offset }
+    fn row_range(p: Self, _row: u64) -> editing.Span { editing.Span.at(p.offset) }
+}
+
+priv fn EditorState.press_at(mut s: EditorState, at: layout.Point, clicks: u64, mods: editing.Mods, linux: bool) {
+    let press = editing.editor_press(s.row_under(at), clicks, mods, linux)
+    let under = EditorPressed { rows: s.rows.count(), offset: editor_offset_under(s, at) }
+    let _ = s.editor.press(press, under)
+    s.block = if press.block { .Some(press.at) } else { .None }
+    s.dragged = at
+    editor_end_completion(mut s)
+    editor_settle(mut s)
+}
+
+priv fn EditorState.drag_to(mut s: EditorState, at: layout.Point) {
+    s.dragged = at
+    let to = s.row_under(at)
+    if s.block is .Some(from) {
+        let next = editing.select_block(code.Shown { rows: s.rows, text: s.editor.text() }, from, to)
+        if !next.same_places(s.editor.selections()) { editor_choose(mut s, next) }
+    } else {
+        let under = EditorPressed { rows: s.rows.count(), offset: editor_offset_under(s, at) }
+        let _ = s.editor.drag(to, under)
+    }
+    editor_settle(mut s)
+}
+
+/// How far `x` is outside of `0` to `size`.
+priv fn editor_outside(x: f64, size: f64) -> f64 { if x < 0.0 { x } else if x > size { x - size } else { 0.0 } }
+
+/// Where a drag that left the text pulls it, in points a second: faster the farther out.
+priv fn EditorState.pull(s: EditorState) -> layout.Point {
+    if !s.editor.is_dragging() { return layout.Point {} }
+    let x = editor_outside(s.dragged.x, s.room.w)
+    let y = editor_outside(s.dragged.y, s.room.h)
+    layout.Point { x: x.clamp(-120.0, 120.0) * 12.0, y: y.clamp(-120.0, 120.0) * 12.0 }
+}
+
+priv fn EditorState.point(mut s: EditorState, p: native.Pointer, env: native.Env) {
+    let mods = editing.Mods { shift: p.mods & native.SHIFT != 0, ctrl: p.mods & native.CTRL != 0, alt: p.mods & native.ALT != 0, cmd: p.mods & native.SUPER != 0 }
+    let linking = if env.apple { mods.cmd } else { mods.ctrl }
+    match p.phase {
+        .Down => {
+            s.quiet()
+            if p.button != 0 { return }
+            let link = s.link
+            let named = s.named
+            editor_unlink(mut s)
+            // On a link the caret stays where it is.
+            if linking && link.is_some() && named is .Some(word) {
+                s.events.push(.Define(word))
+                return
+            }
+            s.press_at(p.at, std.num.max(p.clicks, 1).to_u64(), mods, env.os is .Linux)
+            let under = s.hit_at(p.at)
+            if !under.over { return }
+            s.events.push(.Pressed { offset: under.offset, clicks: p.clicks, mods: p.mods })
+            if linking && s.setup.defines && s.word_at(under.offset) is .Some(word) { s.events.push(.Define(word)) }
+        }
+        .Move => if s.editor.is_dragging() { s.drag_to(p.at) }
+        .Up | .Cancel => s.editor.release()
+        .Hover => s.rest(p.at, mods, linking, env.now)
+    }
+}
+
+/// The word at `offset`, or `.None` between words.
+priv fn EditorState.word_at(s: EditorState, offset: u64) -> Option<editing.Span> {
+    let word = editing.word_range(s.editor.text(), offset, s.editor.rules().word_chars)
+    if word.is_empty() || !editing.is_word_char(s.editor.text().char_at(word.start) ?? 0) { .None } else { .Some(word) }
+}
+
+/// Where a point of the part that shows is in the rows. Below the last one there is nothing.
+priv fn EditorState.place_at(s: EditorState, at: layout.Point) -> editing.RowPlace {
+    editing.RowPlace { row: ((at.y + s.scroll.y) / s.line).floor().max(0.0).to_u64(), x: at.x + s.scroll.x - EDITOR_PAD }
+}
+
+/// The character at a point, and whether there is one.
+priv fn EditorState.hit_at(s: EditorState, at: layout.Point) -> codeedit.Hit { codeedit.hit(s.editor.text(), code.Shown { rows: s.rows, text: s.editor.text() }, s.place_at(at)) }
+
+/// Asks for the name at a point, when it is another one than before.
+priv fn EditorState.name_at(mut s: EditorState, at: layout.Point) {
+    let under = s.hit_at(at)
+    let word: Option<editing.Span> = if s.setup.defines && under.over { s.word_at(under.offset) } else { .None }
+    if word == s.named { return }
+    editor_unlink(mut s)
+    s.named = word
+    if word is .Some(name) { s.events.push(.Link(name)) }
+}
+
+/// The pointer goes over the text without a button.
+priv fn EditorState.rest(mut s: EditorState, at: layout.Point, mods: editing.Mods, linking: bool, now: f64) {
+    let place = s.place_at(at)
+    let rows = code.Shown { rows: s.rows, text: s.editor.text() }
+    if linking { s.name_at(at) } else { editor_unlink(mut s) }
+    // The same place again is a new picture below a pointer that rests, as after each key.
+    if s.over == .Some(at) { return }
+    s.over = .Some(at)
+    let news = s.hover.moved(s.editor.text(), s.editor.rules().word_chars, rows, place, mods, false, now)
+    s.hear(news)
+}
+
+priv fn EditorState.hear(mut s: EditorState, news: codeedit.HoverNews) {
+    match news {
+        .Nothing => ()
+        .Ended => { s.about = .None; s.card = .None }
+        .Over { offset, word, .. } => {
+            s.card = .None
+            s.about = .Some(EditorAbout { offset, word })
+            if s.word_at(offset) is .Some(_) { s.events.push(.Hover(word)) }
+        }
+    }
+}
+
+/// Nothing is said about the text for now.
+priv fn EditorState.quiet(mut s: EditorState) {
+    let news = s.hover.end()
+    s.hear(news)
+}
+
+/// A finger scrolls; one that does not move places the caret.
+priv fn EditorState.touch(mut s: EditorState, p: native.Pointer, now: f64) {
+    match p.phase {
+        .Down => { s.glide = 0.0; s.finger = .Some(EditorFinger { at: p.at, when: now }) }
+        .Move => {
+            let .Some(f) = s.finger else { return }
+            let by = f.at.y - p.at.y
+            let aside = f.at.x - p.at.x
+            if !f.scrolls && by.abs() < 8.0 && aside.abs() < 8.0 { return }
+            let took = (now - f.when).max(1.0)
+            s.scroll = layout.Point { x: s.scroll.x + aside, y: s.scroll.y + by }
+            editor_clamp_scroll(mut s)
+            s.finger = .Some(EditorFinger { at: p.at, speed: 0.6 * by * 1000.0 / took + 0.4 * f.speed, when: now, scrolls: true })
+        }
+        .Up => {
+            let .Some(f) = std.mem.take(mut s.finger) else { return }
+            if !f.scrolls { s.press_at(p.at, std.num.max(p.clicks, 1).to_u64(), editing.Mods {}, false); s.editor.release(); return }
+            // One that rested before it let go leaves the text where it is.
+            if now - f.when < 60.0 { s.glide = f.speed.clamp(-6000.0, 6000.0) }
+        }
+        .Cancel => s.finger = .None
+        .Hover => ()
+    }
+}
+
+priv fn EditorState.pull_bar(mut s: EditorState, upright: bool, p: native.Pointer, start: f64, size: f64, scale: f64) {
+    let at = if upright { p.at.y } else { p.at.x }
+    if p.phase is .Down {
+        // Beside the thumb a press brings its middle there.
+        s.grab = .Some(if at >= start && at <= start + size { at - start } else { size / 2.0 })
+    } else if !(p.phase is .Move) { s.grab = .None; return }
+    let .Some(held) = s.grab else { return }
+    if upright { s.scroll.y = (at - held) * scale } else { s.scroll.x = (at - held) * scale }
+    editor_clamp_scroll(mut s)
+}
+
+// ---- Time ----
+
+/// Whether something moves or is worked on, and has to be told that time goes by.
+priv fn editor_is_busy(s: EditorState) -> bool {
+    s.glide.abs() > 1.0 || (s.pull() != layout.Point {}) || !s.colors.is_done(s.editor.text())
+}
+
+priv fn EditorState.step(mut s: EditorState, now: f64) {
+    // After a rest the first step is as long as any.
+    let took = (now - s.stepped_at).clamp(0.0, 50.0) / 1000.0
+    s.stepped_at = now
+    let _ = s.colors.read(s.editor.text(), EDITOR_READ_LINES)
+    let pull = s.pull()
+    if (pull != layout.Point {}) {
+        // Down only until the last line shows, so that what is selected stays in view.
+        let bottom = s.rows.count().to_f64() * s.line - s.room.h
+        let down = (s.scroll.y + pull.y * took).min(bottom.max(s.scroll.y))
+        s.scroll = layout.Point { x: s.scroll.x + pull.x * took, y: down }
+        editor_clamp_scroll(mut s)
+        // At the edge, so that nothing is selected that does not show.
+        let at = layout.Point { x: s.dragged.x.clamp(0.0, s.room.w), y: s.dragged.y.clamp(0.0, s.room.h - 1.0) }
+        let far = s.dragged
+        s.drag_to(at)
+        s.dragged = far
+    }
+    if s.glide.abs() > 1.0 {
+        s.scroll.y += s.glide * took
+        s.glide = if s.glide.abs() < 20.0 { 0.0 } else { s.glide * (1.0 - 3.0 * took) }
+        editor_clamp_scroll(mut s)
+    }
+    if s.hover.due_ms() is .Some(due) && now >= due {
+        let news = s.hover.rested(s.editor.text(), s.editor.rules().word_chars, code.Shown { rows: s.rows, text: s.editor.text() }, now)
+        s.hear(news)
+    }
+    let ready = s.focused && !s.completion.is_open()
+    if s.ghost.tick(s.editor, now, ready) is .Some(q) { s.events.push(.Propose { id: q.id, offset: q.offset }) }
+}
+
+// ---- The search panel ----
+
+priv fn EditorState.press_button<Msg>(mut s: EditorState, button: EditorButton, mut cx: native.Cx<Msg>) {
+    match button {
+        .Next => s.run(.FindNext)
+        .Previous => s.run(.FindPrevious)
+        .Case => editor_look_for(mut s) { q => q.match_case = !q.match_case }
+        .Word => editor_look_for(mut s) { q => q.whole_word = !q.whole_word }
+        .Regex => editor_look_for(mut s) { q => q.regex = !q.regex }
+        .Selection => editor_look_for(mut s) { q => q.in_selection = !q.in_selection }
+        .Replace => { let with = s.panel_text(); s.replace_match(with) }
+        .ReplaceAll => { let with = s.panel_text(); let _ = s.replace_all(with) }
+        .Expand => if s.panel is .Some(p) { s.panel = .Some(EditorPanel { replaces: !p.replaces, with: p.with.clone() }) }
+        .Close => { s.close_search(); s.focus(mut cx) }
+    }
+}
+
+priv fn EditorState.panel_text(s: EditorState) -> str { if s.panel is .Some(p) { p.with.clone() } else { "" } }

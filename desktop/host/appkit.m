@@ -40,11 +40,7 @@ double bn_scale(void) {
 }
 
 BOOL bn_may_move(void) {
-#ifdef GNUSTEP
-    return YES;
-#else
     return !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
-#endif
 }
 
 /* ---- the queue ---- */
@@ -254,12 +250,8 @@ void bn_want_frame(void) {
 /* ---- surroundings ---- */
 
 static BOOL prefers_dark(void) {
-#ifdef GNUSTEP
-    return NO;
-#else
     NSAppearanceName n = [bn_stage.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
     return [n isEqual:NSAppearanceNameDarkAqua];
-#endif
 }
 
 void bn_push_env(void) {
@@ -269,15 +261,20 @@ void bn_push_env(void) {
     uint32_t flags = BN_ENV_APPLE | BN_ENV_CORE_KEYS;
     if (prefers_dark()) flags |= BN_ENV_DARK;
     if (!bn_may_move()) flags |= BN_ENV_LESS_MOTION;
-#ifndef GNUSTEP
     if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast) flags |= BN_ENV_CONTRAST;
-#endif
     if (NSApp.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft) flags |= BN_ENV_RTL;
     if (bn_window.isKeyWindow) flags |= BN_ENV_ACTIVE;
+    if (bn_window.styleMask & NSWindowStyleMaskFullScreen) flags |= BN_ENV_FULLSCREEN;
+    else if (bn_window.isZoomed) flags |= BN_ENV_MAXIMIZED;
     BnEvent now = {.kind = BN_EV_ENV, .a = s.width, .b = s.height, .c = bn_scale(), .d = fonts, .mods = flags, .code = BN_OS_MACOS};
     if (now.kind == last.kind && now.a == last.a && now.b == last.b && now.c == last.c && now.d == last.d && now.mods == last.mods) return;
     last = now;
     bn_push(now);
+}
+
+static void push_language(void) {
+    NSString *language = NSLocale.preferredLanguages.firstObject;
+    if (language) bn_push((BnEvent){.kind = BN_EV_LOCALE, .text = language.UTF8String});
 }
 
 /* The system's colors, or the size of a pixel, are not what they were. */
@@ -297,6 +294,7 @@ void bn_surroundings_changed(void) {
     return NSTerminateCancel;
 }
 - (void)displayOptionsChanged:(NSNotification *)n { (void)n; bn_surroundings_changed(); }
+- (void)languageChanged:(NSNotification *)n { (void)n; push_language(); }
 /* AppKit's text views do not say so when they undo something. */
 - (void)undone:(NSNotification *)n {
     (void)n;
@@ -318,6 +316,16 @@ void bn_surroundings_changed(void) {
 @end
 
 /* ---- window ---- */
+
+#ifndef GNUSTEP
+/* When the system runs short of memory, what can be made again goes. */
+static void drop_when_short(void) {
+    static dispatch_source_t shortage;
+    shortage = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(shortage, ^{ bn_forget_images(); bn_forget_fonts(); });
+    dispatch_resume(shortage);
+}
+#endif
 
 static NSMenu *submenu(NSMenu *bar, NSString *title) {
     NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:NULL keyEquivalent:@""];
@@ -376,10 +384,13 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
             NSApp.delegate = app;
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
             for (NSString *name in @[NSUndoManagerDidUndoChangeNotification, NSUndoManagerDidRedoChangeNotification]) [NSNotificationCenter.defaultCenter addObserver:app selector:@selector(undone:) name:name object:nil];
-#ifndef GNUSTEP
             [NSWorkspace.sharedWorkspace.notificationCenter addObserver:app selector:@selector(displayOptionsChanged:) name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+#ifndef GNUSTEP
             [NSNotificationCenter.defaultCenter addObserver:app selector:@selector(fontsChanged:) name:NSFontSetChangedNotification object:nil];
+            drop_when_short();
 #endif
+            [NSNotificationCenter.defaultCenter addObserver:app selector:@selector(displayOptionsChanged:) name:NSSystemColorsDidChangeNotification object:nil];
+            [NSNotificationCenter.defaultCenter addObserver:app selector:@selector(languageChanged:) name:NSCurrentLocaleDidChangeNotification object:nil];
             make_menu(name);
             [NSApp finishLaunching];
         }
@@ -398,8 +409,7 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
         BNStage *stage = [[BNStage alloc] initWithFrame:r];
         bn_window = w;
         /* Before the first size, with which the app lays out its first page. */
-        NSString *language = NSLocale.preferredLanguages.firstObject;
-        if (language) bn_push((BnEvent){.kind = BN_EV_LOCALE, .text = language.UTF8String});
+        push_language();
         bn_stage = stage;
         w.contentView = stage;
 #ifdef GNUSTEP
@@ -523,9 +533,13 @@ static void enable_all(BNView *v, BOOL on) {
     for (BNView *c in bn_children(v)) enable_all(c, on);
 }
 
+static void say_loaded(BNView *v) { bn_say(v, (BnEvent){.kind = BN_EV_LOADED, .a = v->image != NULL}); }
+
 static void set_wants(BNView *v, uint32_t wants) {
     uint32_t was = v->wants;
     v->wants = wants;
+    /* The picture may be there already. */
+    if (wants & ~was & BN_WANTS_LOAD && v->uri) say_loaded(v);
     if ((was ^ wants) & BN_DISABLED) enable_all(v, bn_enabled(v));
     bn_unwanted(v);
 }
@@ -553,6 +567,14 @@ void bn_copy(NSString *s) {
     } @catch (NSException *e) { NSLog(@"Nothing was copied: %@", e.reason); }
 }
 
+/* The answer comes also if the clipboard holds no text. */
+static void paste_into(BNView *v) {
+    NSString *s = nil;
+    @try { s = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString]; }
+    @catch (NSException *e) { NSLog(@"Nothing was pasted: %@", e.reason); }
+    bn_say(v, (BnEvent){.kind = BN_EV_PASTE, .text = (s ?: @"").UTF8String});
+}
+
 static BOOL apply(BnIn *in) {
     if (!bn_window || bn_u32(in) != BN_WIRE_VERSION) return NO;
     while (!in->bad) {
@@ -560,8 +582,9 @@ static BOOL apply(BnIn *in) {
         /* Commands act on the views as the changes before them left them. */
         if (op == BN_OP_END || op >= BN_OP_FOCUS) bn_view_flush();
         if (op == BN_OP_END) return !in->bad;
-        /* Every operation up to the choice of a text names its node first. */
-        BNView *v = op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT ? bn_find(bn_u64(in)) : nil;
+        /* Every operation up to the choice of a text names its node first, and so do two others. */
+        BOOL about = (op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT;
+        BNView *v = about ? bn_find(bn_u64(in)) : nil;
         switch (op) {
         case BN_OP_CREATE: create(in); break;
         case BN_OP_REMOVE: remove_view(v); break;
@@ -600,6 +623,13 @@ static BOOL apply(BnIn *in) {
 #else
             (void)on;
 #endif
+            break;
+        }
+        case BN_OP_PASTE: if (v && !in->bad) paste_into(v); break;
+        case BN_OP_TYPE_AT: {
+            NSRect r;
+            r.origin.x = bn_f32(in); r.origin.y = bn_f32(in); r.size.width = bn_f32(in); r.size.height = bn_f32(in);
+            if (v && !in->bad) bn_type_at(v, r);
             break;
         }
         default: in->bad = 1;
@@ -647,6 +677,8 @@ uint32_t bn_probe(uint32_t what, uint64_t id, double a, double b, const uint8_t 
         else if (what == BN_EV_LINK) done = bn_press_link(v, t);
         else if (what == BN_EV_TEXT && v->edit) done = bn_type(v, t);
         else if (what == BN_PROBE_COMPOSE && v->edit) bn_compose(v, t);
+        else if ((what == BN_EV_KEY_TEXT || what == BN_EV_COMPOSE || what == BN_EV_PASTE) && v->wants & BN_WANTS_TEXT) bn_say(v, (BnEvent){.kind = (uint8_t)what, .a = a, .b = b, .text = t.UTF8String});
+        else if (what == BN_EV_DROP_TEXT && v->wants & BN_WANTS_DROP) bn_say(v, (BnEvent){.kind = BN_EV_DROP_TEXT, .a = a, .b = b, .text = t.UTF8String});
         else if (what == BN_EV_NUMBER && [v->inner isKindOfClass:[NSSlider class]]) bn_set_number(v, a);
         else if (what == BN_EV_FOCUS) done = bn_focus(v);
         else if (what == BN_EV_SCROLL && v->holder) bn_scroll_to(v, a, b, NO);
@@ -657,10 +689,7 @@ uint32_t bn_probe(uint32_t what, uint64_t id, double a, double b, const uint8_t 
 }
 
 /* Where AppKit has the view. Only where a transform bends it, AppKit does not know. */
-static NSRect place_on_stage(BNView *v) {
-    for (BNView *at = v; at; at = bn_parent(at)) if (at->bent) return bn_on_stage(v);
-    return [v convertRect:v.bounds toView:bn_stage];
-}
+static NSRect place_on_stage(BNView *v) { return bn_is_bent(v) ? bn_on_stage(v) : [v convertRect:v.bounds toView:bn_stage]; }
 
 /* One line for each view: depth, id, kind, its place in the window as AppKit has it, and its text. */
 static void dump(BNView *v, int depth, NSMutableString *out) {

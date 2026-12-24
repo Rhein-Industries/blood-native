@@ -1,6 +1,7 @@
 /* Checks of the AppKit host that need no app: what the user does comes in as AppKit's own events,
  * and what the host makes of it is read through native_host.h and from the views. It goes beyond
  * `checks`: order and focus, transforms, transitions, VoiceOver, keys, selection, drops, overlays.
+ * appkit_input_checks.m has more of what the user does, appkit_look_checks.m looks at pictures,
  * appkit_canvas_checks.m looks at drawings, appkit_rough_checks.m is less kind to the host.
  *
  * scripts/check-gnustep.sh runs them on Linux. On a Mac, in desktop/host:
@@ -131,8 +132,9 @@ NSString *order_in(uint64_t id) {
 
 NSPoint spot(double x, double y) { return [bn_stage convertPoint:NSMakePoint(x, y) toView:nil]; }
 uint64_t under(double x, double y) { BNView *v = bn_hit(spot(x, y)); return v ? v->nid : 0; }
+NSEventModifierFlags held_down;
 NSEvent *mouse_event(NSEventType t, double x, double y, int clicks) {
-    return [NSEvent mouseEventWithType:t location:spot(x, y) modifierFlags:0 timestamp:0 windowNumber:bn_window.windowNumber context:nil eventNumber:0 clickCount:clicks pressure:1];
+    return [NSEvent mouseEventWithType:t location:spot(x, y) modifierFlags:held_down timestamp:0 windowNumber:bn_window.windowNumber context:nil eventNumber:0 clickCount:clicks pressure:1];
 }
 void mouse(NSEventType t, double x, double y, int clicks) { [NSApp sendEvent:mouse_event(t, x, y, clicks)]; }
 void click(double x, double y, int clicks) {
@@ -251,21 +253,14 @@ static void transitions(void) {
     CHECK(!v->easing); CHECK(v.frame.origin.x == 0); CHECK(fabs(v.alphaValue - 0.5) < 0.01);
 }
 
-#ifdef GNUSTEP
-/* What a view tells VoiceOver, which only AppKit declares for every view. */
-@interface BNView (Spoken)
-@property (readonly) NSString *accessibilityRole, *accessibilitySubrole, *accessibilityLabel, *accessibilityHelp;
-@property (readonly) id accessibilityValue;
-@property (readonly) BOOL isAccessibilityElement, isAccessibilityEnabled, isAccessibilityExpanded;
-@property (getter=isAccessibilityFocused) BOOL accessibilityFocused;
-- (BOOL)accessibilityPerformPress;
-- (BOOL)accessibilityPerformShowMenu;
-@end
-#endif
-
-static void named(uint64_t id, int role, int checked, int selected, int level, const char *label) {
+/* `flags` are those of bn_access; what they promise has to follow. */
+void said_of(uint64_t id, int role, uint32_t flags, int checked, int selected, int pressed, const char *label, const char *hint, const char *value) {
     u8(BN_OP_ACCESS); u64(id);
-    u8(role); u8(checked); u8(selected); u8(0); u8(0); u8(0); u32((uint32_t)level); str(label); str("a hint"); str("");
+    u8(role); u32(flags); u8(checked); u8(selected); u8(0); u8(pressed); str(label); str(hint); str(value);
+}
+static void named(uint64_t id, int role, int checked, int selected, int level, const char *label) {
+    said_of(id, role, level ? 256 : 0, checked, selected, 0, label, "a hint", "");
+    if (level) u32((uint32_t)level);
 }
 
 static void assistive_tools(void) {
@@ -300,6 +295,9 @@ static void assistive_tools(void) {
     CHECK(![button accessibilityPerformPress]); CHECK(!button.isAccessibilityEnabled);
 }
 
+/* Of a key's text the name and what it types, before its place and what it types without modifiers. */
+static BOOL is_key(const Seen *s, const char *text) { size_t n = strlen(text); return !strncmp(s->text, text, n) && s->text[n] == 0x1f; }
+
 static void key_names(void) {
     static const struct { unichar c; const char *text; } all[] = {
         {13, "Enter\x1f"}, {3, "Enter\x1f"}, {0x1b, "Escape\x1f"}, {0x7f, "Backspace\x1f"}, {NSDeleteFunctionKey, "Delete\x1f"},
@@ -313,12 +311,12 @@ static void key_names(void) {
     apply(); run(20);
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
         key(all[i].c, 0); run(1);
-        BOOL right = count == 2 && seen[0].kind == BN_EV_KEY && seen[0].id == 2 && seen[0].a == 1 && !strcmp(seen[0].text, all[i].text) && seen[1].a == 0;
+        BOOL right = count == 2 && seen[0].kind == BN_EV_KEY && seen[0].id == 2 && seen[0].a == 1 && is_key(&seen[0], all[i].text) && seen[1].a == 0;
         if (!right) printf("     key %x gave %d events, the first is \"%s\"\n", all[i].c, count, seen[0].text);
         CHECK(right);
     }
     key('c', NSEventModifierFlagControl); run(1);
-    CHECK(said(BN_EV_KEY, 2, "c\x1f")); CHECK(event(BN_EV_KEY, 2)->mods == BN_CTRL);
+    CHECK(is_key(event(BN_EV_KEY, 2), "c\x1f")); CHECK(event(BN_EV_KEY, 2)->mods == BN_CTRL);
     /* The focus shows when it moves because of a key. */
     begin(); make(3, 1, 2, 0, 0, 40, 100, 30); wants(3, BN_WANTS_FOCUS | BN_WANTS_KEYS | BN_FOCUSABLE); apply();
     key(NSDownArrowFunctionKey, 0);
@@ -415,6 +413,7 @@ static void drops(void) {
     d->at = spot(20, 20);
     CHECK([bn_stage performDragOperation:info]); run(1);
     CHECK(said(BN_EV_DROP_TEXT, 2, "dropped"));
+    CHECK(event(BN_EV_DROP_TEXT, 2)->a == 10); CHECK(event(BN_EV_DROP_TEXT, 2)->b == 10);
 #ifdef GNUSTEP
     [d->board declareTypes:@[NSFilenamesPboardType] owner:nil];
     [d->board setPropertyList:@[@"/tmp/a b", @"/tmp/c"] forType:NSFilenamesPboardType];
@@ -424,6 +423,7 @@ static void drops(void) {
 #endif
     CHECK([bn_stage performDragOperation:info]); run(1);
     CHECK(said(BN_EV_DROP_FILES, 2, "/tmp/a b\x1f/tmp/c"));
+    CHECK(event(BN_EV_DROP_FILES, 2)->a == 10); CHECK(event(BN_EV_DROP_FILES, 2)->b == 10);
 }
 
 static void fields(void) {
@@ -542,7 +542,7 @@ static NSURL *opened;
 
 static void open_it(const char *s) { opened = nil; begin(); u8(BN_OP_OPEN_URL); str(s); apply(); }
 
-static void link_part(const char *s, const char *to) { str(s); str(to); style(); }
+void link_part(const char *s, const char *to) { str(s); str(to); style(); }
 
 static void links(void) {
     make(2, 1, 0, BN_KIND_TEXT, 10, 10, 300, 40);
@@ -601,14 +601,7 @@ static void tabs(void) {
     focus_on(2); apply(); run(20);
     key('\t', 0); run(5);
     CHECK([bn_field_text(bn_find(2)) isEqual:@"abc"]);
-    if (!BN_ENV_CORE_KEYS) {
-        CHECK(bn_find(3)->focused);
-        key('\t', 0); run(5);
-        CHECK(bn_find(4)->focused); CHECK(NSEqualRanges(bn_field_caret(bn_find(4)), NSMakeRange(0, 3)));
-        key(NSBackTabCharacter, NSEventModifierFlagShift); run(5);
-        CHECK(bn_find(3)->focused);
-    }
-    CHECK(said(BN_EV_KEY, BN_ENV_CORE_KEYS ? 2 : 4, "Tab\x1f"));
+    CHECK(is_key(event(BN_EV_KEY, 2), "Tab\x1f"));
     for (uint64_t id = 2; id < 5; id += 2) {
         begin(); focus_on(id); wants(id, BN_DISABLED); apply(); run(5);
         CHECK(!shows(@"[focus]")); CHECK(!enter(id, "x"));
@@ -688,14 +681,27 @@ static void huge_texts(void) {
     }
 }
 
+/* The color in the window, 0xrrggbb. */
+uint32_t pixel(double x, double y) {
 #ifdef GNUSTEP
-/* The color on the screen, 0xrrggbb. AppKit has no such call for views with layers. */
-static uint32_t pixel(double x, double y) {
     [bn_stage lockFocus];
     NSBitmapImageRep *r = [[NSBitmapImageRep alloc] initWithFocusedViewRect:NSMakeRect(floor(x), floor(y), 1, 1)];
     [bn_stage unlockFocus];
-    NSColor *c = [[r colorAtX:0 y:0] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    NSColor *c = [r colorAtX:0 y:0];
+#else
+    /* AppKit draws the layers once more, without what only the window server does, as blurring. */
+    NSRect part = NSMakeRect(floor(x), floor(y), 1, 1);
+    NSBitmapImageRep *r = [bn_stage bitmapImageRepForCachingDisplayInRect:part];
+    [bn_stage cacheDisplayInRect:part toBitmapImageRep:r];
+    NSColor *c = [r colorAtX:r.pixelsWide / 2 y:r.pixelsHigh / 2];
+#endif
+    c = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
     return (uint32_t)lround(c.redComponent * 255) << 16 | (uint32_t)lround(c.greenComponent * 255) << 8 | (uint32_t)lround(c.blueComponent * 255);
+}
+
+BOOL near(uint32_t a, uint32_t b, int most) {
+    for (int s = 0; s < 24; s += 8) if (abs((int)(a >> s & 0xff) - (int)(b >> s & 0xff)) > most) return NO;
+    return YES;
 }
 
 static void pictures(void) {
@@ -728,16 +734,13 @@ static void pictures(void) {
     CHECK(pixel(17, 77) == 0xeeeeee);           /* through the hole */
     CHECK(pixel(100, 110) == 0x0000ff);         /* what comes last was read right */
 }
-#endif
 
 static const Check own_checks[] = {
     {"moves keep the focus", moves_keep_the_focus}, {"transforms and clips", transforms_and_clips}, {"transitions", transitions},
     {"assistive tools", assistive_tools}, {"key names", key_names}, {"measuring", measuring}, {"selection", selection}, {"presses", presses}, {"drops", drops},
     {"fields", fields}, {"controls", controls}, {"overlays", overlays}, {"keys that press", keys_that_press}, {"links", links}, {"carets", carets},
     {"tabs", tabs}, {"modal overlays", modal}, {"scrolling", scrolling}, {"huge texts", huge_texts},
-#ifdef GNUSTEP
     {"pictures", pictures},
-#endif
     {NULL, NULL}};
 
 static void run_checks(const Check *all, const char *only) {
@@ -766,6 +769,8 @@ int main(int argc, char **argv) {
     const Seen *env = event(BN_EV_ENV, 0);
     CHECK(env->a == 400); CHECK(env->b == 300);
     run_checks(own_checks, only);
+    run_checks(input_checks, only);
+    run_checks(look_checks, only);
     run_checks(canvas_checks, only);
     run_checks(rough_checks, only);
     bn_close();

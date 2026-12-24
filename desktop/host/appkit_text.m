@@ -25,12 +25,14 @@ static NSFont *designed(NSFontDescriptorSystemDesign design, CGFloat size, NSFon
     return plain;
 }
 
-static NSFont *family(NSString *name, CGFloat size, NSFontWeight weight) {
-    NSString *low = name.lowercaseString;
-    if ([low isEqual:@"monospace"] || [low isEqual:@"ui-monospace"]) return [NSFont monospacedSystemFontOfSize:size weight:weight];
-    if ([low isEqual:@"serif"] || [low isEqual:@"ui-serif"]) return designed(NSFontDescriptorSystemDesignSerif, size, weight);
+/* A font of the family `name`, or nil if it is not there. The names of kinds that CSS has stand for
+ * the system's own designs, unless they are in quotes. */
+static NSFont *family(NSString *name, BOOL quoted, CGFloat size, NSFontWeight weight) {
+    NSString *low = quoted ? @"" : name.lowercaseString;
+    if ([@[@"monospace", @"ui-monospace"] containsObject:low]) return [NSFont monospacedSystemFontOfSize:size weight:weight];
+    if ([@[@"serif", @"ui-serif"] containsObject:low]) return designed(NSFontDescriptorSystemDesignSerif, size, weight);
     if ([low isEqual:@"ui-rounded"]) return designed(NSFontDescriptorSystemDesignRounded, size, weight);
-    if ([low isEqual:@"system-ui"] || [low isEqual:@"sans-serif"] || [low isEqual:@"sans"]) return [NSFont systemFontOfSize:size weight:weight];
+    if ([@[@"system-ui", @"-apple-system", @"ui-sans-serif", @"sans-serif", @"sans"] containsObject:low]) return [NSFont systemFontOfSize:size weight:weight];
 #ifdef GNUSTEP
     NSFont *f = [[NSFontManager sharedFontManager] fontWithFamily:name traits:weight >= NSFontWeightSemibold ? NSBoldFontMask : 0 weight:5 size:size];
 #else
@@ -39,6 +41,27 @@ static NSFont *family(NSString *name, CGFloat size, NSFontWeight weight) {
 #endif
     /* A family that is not there turns into some other one. */
     return [f.familyName caseInsensitiveCompare:name] == NSOrderedSame ? f : nil;
+}
+
+/* All fonts of a list as in CSS: `"Avenir Next", Arial, sans-serif`. A name in quotes may hold a comma. */
+static NSArray<NSFont *> *families(NSString *list, CGFloat size, NSFontWeight weight) {
+    NSMutableArray *out = [NSMutableArray array];
+    NSCharacterSet *space = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    for (NSUInteger i = 0; i < list.length; i++) {
+        unichar c = [list characterAtIndex:i];
+        if (c == ',' || [space characterIsMember:c]) continue;
+        BOOL quoted = c == '"' || c == '\'';
+        NSRange rest = NSMakeRange(i + quoted, list.length - i - quoted);
+        NSUInteger end = [list rangeOfString:quoted ? [NSString stringWithCharacters:&c length:1] : @"," options:0 range:rest].location;
+        if (end == NSNotFound) end = list.length;
+        NSString *name = [[list substringWithRange:NSMakeRange(rest.location, end - rest.location)] stringByTrimmingCharactersInSet:space];
+        NSFont *f = name.length ? family(name, quoted, size, weight) : nil;
+        if (f) [out addObject:f];
+        /* What follows a closing quote is not part of the name. */
+        i = quoted && end < list.length ? [list rangeOfString:@"," options:0 range:NSMakeRange(end, list.length - end)].location : end;
+        if (i == NSNotFound) break;
+    }
+    return out;
 }
 
 static NSCache<NSString *, NSFont *> *known;
@@ -54,12 +77,17 @@ NSFont *bn_font(BnTextStyle t) {
     /* As the GTK host, no larger than 10000 points; no font can be opened at nearly nothing. */
     CGFloat size = t.size > 0 ? MAX(0.1, MIN(t.size, 10000)) : NSFont.systemFontSize;
     NSFontWeight weight = weight_of(t.weight ? t.weight : 400);
-    for (NSString *part in [names componentsSeparatedByString:@","]) {
-        NSString *name = [part stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" \t'\""]];
-        if (name.length && (f = family(name, size, weight))) break;
-    }
-    if (!f) f = [NSFont systemFontOfSize:size weight:weight];
+    NSArray<NSFont *> *all = families(names, size, weight);
+    f = all.firstObject ?: [NSFont systemFontOfSize:size weight:weight];
     if (t.italic) f = [[NSFontManager sharedFontManager] convertFont:f toHaveTrait:NSItalicFontMask] ?: f;
+#ifndef GNUSTEP
+    /* Letters that the first one lacks come from the others in the list, before the system's choice. */
+    if (all.count > 1) {
+        NSMutableArray *others = [NSMutableArray array];
+        for (NSUInteger i = 1; i < all.count; i++) [others addObject:all[i].fontDescriptor];
+        f = [NSFont fontWithDescriptor:[f.fontDescriptor fontDescriptorByAddingAttributes:@{NSFontCascadeListAttribute: others}] size:size] ?: f;
+    }
+#endif
     [known setObject:f forKey:key];
     return f;
 }
@@ -223,13 +251,14 @@ static NSParagraphStyle *paragraph(uint8_t align) {
 - (NSAttributedString *)cutAt:(NSUInteger)end {
     NSString *s = _all.string;
     while (end > 0 && [NSCharacterSet.whitespaceAndNewlineCharacterSet characterIsMember:[s characterAtIndex:end - 1]]) end--;
-    NSMutableAttributedString *cut = [[_all attributedSubstringFromRange:NSMakeRange(0, end)] mutableCopy];
-    [cut appendAttributedString:[[NSAttributedString alloc] initWithString:@"\u2026" attributes:[_all attributesAtIndex:end ? end - 1 : 0 effectiveRange:NULL]]];
-    return cut;
+    NSMutableAttributedString *part = [[_all attributedSubstringFromRange:NSMakeRange(0, end)] mutableCopy];
+    [part appendAttributedString:[[NSAttributedString alloc] initWithString:@"\u2026" attributes:[_all attributesAtIndex:end ? end - 1 : 0 effectiveRange:NULL]]];
+    return part;
 }
 
 /* Takes letters away until the text ends in an ellipsis within `most` lines and `width`. */
 - (void)cutFrom:(NSUInteger)end lines:(NSUInteger)most container:(double)container width:(double)width {
+    cut = YES;
     for (;;) {
         [self show:[self cutAt:end] width:container];
         BOOL fits = [self countLines] <= most && (container <= width || NSMaxX([_manager usedRectForTextContainer:_container]) <= width + 0.01);
@@ -241,6 +270,7 @@ static NSParagraphStyle *paragraph(uint8_t align) {
 - (void)layOut:(double)width slack:(double)slack {
     if (_laid_out && width == _width && slack == _slack) return;
     _laid_out = YES;
+    cut = NO;
     _width = width;
     _slack = slack;
     _para = NSMakeRange(0, 0);
@@ -414,18 +444,98 @@ static NSParagraphStyle *paragraph(uint8_t align) {
     return found;
 }
 
-- (void)eachLink:(void (^)(NSString *link, NSString *words))use {
-    if (!has_links) return;
+- (void)eachPart:(void (^)(NSString *link, NSString *words, NSRange range))use {
+    /* An ellipsis takes the place of what was cut and belongs to none of the parts. */
+    NSRange here = NSMakeRange(0, cut && _store.length ? _store.length - 1 : _store.length);
     [_all enumerateAttribute:LINK inRange:NSMakeRange(0, _all.length) options:0 usingBlock:^(NSString *link, NSRange r, BOOL *stop) {
         (void)stop;
-        if (link) use(link, [self->_all.string substringWithRange:r]);
+        use(link, [self->_all.string substringWithRange:r], NSIntersectionRange(r, here));
     }];
+}
+
+- (void)eachLink:(void (^)(NSString *link, NSString *words))use {
+    if (!has_links) return;
+    [self eachPart:^(NSString *link, NSString *words, NSRange r) { (void)r; if (link) use(link, words); }];
+}
+
+- (NSRect)boxOf:(NSRange)range {
+    NSRect all = NSZeroRect;
+    for (NSUInteger i = 0; i < _count; i++) all = NSUnionRect(all, [self part:&_lines[i] of:range]);
+    return all;
 }
 
 - (NSRange)wordAt:(NSUInteger)i clicks:(NSInteger)clicks {
     if (!_store.length || clicks < 2) return NSMakeRange(i, 0);
     i = MIN(i, _store.length - 1);
     return clicks == 2 ? [_store doubleClickAtIndex:i] : [_store.string paragraphRangeForRange:NSMakeRange(i, 0)];
+}
+
+/* The line that a caret before the letter at `at` stands in. */
+- (NSUInteger)lineOf:(NSUInteger)at {
+    NSUInteger i = _count ? _count - 1 : 0;
+    while (i > 0 && _lines[i].chars.location > at) i--;
+    return i;
+}
+
+/* How far across a caret before the letter at `at` stands. */
+- (double)acrossOf:(NSUInteger)at line:(const Line *)l {
+    BOOL rtl = [self rightToLeft:l->chars.location], last = at >= NSMaxRange(l->chars);
+    if (!l->chars.length) return l->x;
+    NSRect r = [self part:l of:NSMakeRange(last ? NSMaxRange(l->chars) - 1 : at, 1)];
+    return rtl != last ? NSMaxX(r) : NSMinX(r);
+}
+
+/* The end of a line is before the break, or before the space at which it was broken. */
+- (NSUInteger)endOf:(const Line *)l {
+    NSUInteger end = NSMaxRange(l->chars);
+    BOOL last = l == &_lines[_count - 1];
+    while (end > l->chars.location && [(last ? NSCharacterSet.newlineCharacterSet : NSCharacterSet.whitespaceAndNewlineCharacterSet) characterIsMember:[_store.string characterAtIndex:end - 1]]) end--;
+    return end;
+}
+
+- (NSUInteger)from:(NSUInteger)at by:(BnStep)step back:(BOOL)back across:(double *)x {
+    NSString *s = _store.string;
+    NSUInteger n = s.length;
+    at = MIN(at, n);
+    if (!n || !_count) return 0;
+    double from = *x;
+    *x = -1;
+    switch (step) {
+    case BN_BY_LETTER:
+        if (back) return at ? [s rangeOfComposedCharacterSequenceAtIndex:at - 1].location : 0;
+        return at < n ? NSMaxRange([s rangeOfComposedCharacterSequenceAtIndex:at]) : n;
+    case BN_BY_WORD: {
+        /* To the start of a word, or to the end of one. */
+        if (back) {
+            while (at > 0 && !in_word([s characterAtIndex:at - 1])) at--;
+            return at ? [_store doubleClickAtIndex:at - 1].location : 0;
+        }
+        while (at < n && !in_word([s characterAtIndex:at])) at++;
+        return at < n ? NSMaxRange([_store doubleClickAtIndex:at]) : n;
+    }
+    case BN_BY_LINE_END: {
+        const Line *l = &_lines[[self lineOf:at]];
+        return back ? l->chars.location : [self endOf:l];
+    }
+    case BN_BY_LINE: {
+        NSUInteger i = [self lineOf:at];
+        if (from < 0) from = [self acrossOf:at line:&_lines[i]];
+        *x = from;
+        if (back ? i == 0 : i + 1 >= _count) return back ? 0 : n;
+        const Line *l = &_lines[back ? i - 1 : i + 1];
+        return [self indexAt:NSMakePoint(from, l->y + l->h / 2)];
+    }
+    case BN_BY_PARAGRAPH: {
+        if (back ? at == 0 : at == n) return at;
+        NSRange p = [s paragraphRangeForRange:NSMakeRange(back ? at - 1 : at, 0)];
+        if (back) return p.location;
+        NSUInteger end = NSMaxRange(p);
+        while (end > p.location && [NSCharacterSet.newlineCharacterSet characterIsMember:[s characterAtIndex:end - 1]]) end--;
+        /* From the end of one to that of the next. */
+        return end > at ? end : NSMaxRange(p) >= n ? n : [self from:NSMaxRange(p) by:step back:NO across:x];
+    }
+    default: return back ? 0 : n;
+    }
 }
 @end
 

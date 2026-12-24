@@ -55,6 +55,7 @@ NSString *order_in(uint64_t id);
 
 NSPoint spot(double x, double y);
 uint64_t under(double x, double y);
+extern NSEventModifierFlags held_down; /* with the mouse */
 NSEvent *mouse_event(NSEventType t, double x, double y, int clicks);
 void mouse(NSEventType t, double x, double y, int clicks);
 void click(double x, double y, int clicks);
@@ -64,8 +65,46 @@ BOOL probe(uint32_t what, uint64_t id, double a, const char *s);
 BOOL enter(uint64_t id, const char *s); /* types `s` at the end of a field */
 BOOL press_key(const char *name, uint32_t mods);
 
+#ifdef GNUSTEP
+/* What a view tells VoiceOver, which only AppKit declares for every view. */
+@interface BNView (Spoken)
+@property (readonly) NSString *accessibilityRole, *accessibilitySubrole, *accessibilityLabel, *accessibilityHelp;
+@property (readonly) id accessibilityValue;
+@property (readonly) BOOL isAccessibilityElement, isAccessibilityEnabled, isAccessibilityExpanded;
+@property (getter=isAccessibilityFocused) BOOL accessibilityFocused;
+- (BOOL)accessibilityPerformPress;
+- (BOOL)accessibilityPerformShowMenu;
+- (NSRect)accessibilityFrame;
+- (BOOL)accessibilityPerformIncrement;
+- (NSString *)accessibilityValueDescription;
+- (id)accessibilityMinValue;
+- (id)accessibilityMaxValue;
+- (NSArray *)accessibilitySelectedChildren;
+- (NSArray *)accessibilityLinkedUIElements;
+- (id)accessibilityHitTest:(NSPoint)p;
+@end
+@interface NSAccessibilityElement (Spoken)
+@property (readonly) NSString *accessibilityRole, *accessibilityLabel;
+@property (readonly) id accessibilityValue, accessibilityParent;
+- (NSURL *)accessibilityURL;
+- (NSRect)accessibilityFrame;
+- (BOOL)accessibilityPerformPress;
+@end
+#endif
+@interface NSObject (BnWebAttributes)
+- (NSArray *)accessibilityAttributeNames;
+- (id)accessibilityAttributeValue:(NSString *)name;
+@end
+
+/* What an element says; `flags` are those of bn_access, and what they promise has to follow. */
+void said_of(uint64_t id, int role, uint32_t flags, int checked, int selected, int pressed, const char *label, const char *hint, const char *value);
+void link_part(const char *s, const char *to); /* one span of a text */
+
+uint32_t pixel(double x, double y);
+BOOL near(uint32_t a, uint32_t b, int most); /* in no part of the color further apart */
+
 typedef struct { const char *name; void (*run)(void); } Check;
-extern const Check canvas_checks[], rough_checks[]; /* up to one without a name */
+extern const Check canvas_checks[], input_checks[], look_checks[], rough_checks[]; /* up to one without a name */
 
 /* A red point as a picture inside its address. */
 #define RED_DOT "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="

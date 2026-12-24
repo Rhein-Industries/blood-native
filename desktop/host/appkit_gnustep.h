@@ -10,6 +10,11 @@
  * release of the button gets ahead of the press. This reads them now. */
 void bn_gnustep_mouse(void);
 
+/* What the user has chosen in the system's settings. Checks change it while the host runs, and views
+ * and notifications say so as on a Mac. */
+typedef struct { BOOL dark, contrast, still; } BnSettings;
+void bn_gnustep_settings(BnSettings s);
+
 /* ---- Core Graphics ---- */
 
 typedef struct CGPath *CGPathRef, *CGMutablePathRef;
@@ -226,6 +231,7 @@ typedef NSString *NSFontDescriptorSystemDesign;
 
 typedef NSString *NSAccessibilityRole, *NSAccessibilitySubrole;
 #define NSAccessibilityTabButtonSubrole @"AXTabButton"
+#define NSAccessibilityToggleSubrole @"AXToggle"
 /* Written to standard error: nobody listens here. */
 void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *name, NSDictionary *info);
 
@@ -235,17 +241,30 @@ void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *name, NSD
 - (BOOL)isAccessibilityElement;
 - (void)viewWillDraw;
 - (void)viewDidChangeBackingProperties;
+- (void)viewDidChangeEffectiveAppearance;
 - (NSRect)alignmentRectForFrame:(NSRect)f;
 - (NSRect)frameForAlignmentRect:(NSRect)f;
 @end
 
 @interface NSWindow (BnGNUstep)
 - (NSPoint)convertPointFromScreen:(NSPoint)p;
+- (void)performWindowDragWithEvent:(NSEvent *)e; /* does nothing */
+@end
+
+extern NSString *const NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification;
+@interface NSWorkspace (BnGNUstep)
+- (BOOL)accessibilityDisplayShouldReduceMotion;
+- (BOOL)accessibilityDisplayShouldIncreaseContrast;
+@end
+
+@interface NSAppearance (BnGNUstep)
+- (void)performAsCurrentDrawingAppearance:(void (^)(void))draw;
 @end
 
 @interface NSTextView (BnGNUstep)
 @property (nonatomic) BOOL automaticQuoteSubstitutionEnabled, automaticDashSubstitutionEnabled, automaticTextReplacementEnabled;
 - (void)insertText:(id)s replacementRange:(NSRange)r;
+- (NSUInteger)characterIndexForInsertionAtPoint:(NSPoint)p;
 @end
 
 @interface NSTextContainer (BnGNUstep)

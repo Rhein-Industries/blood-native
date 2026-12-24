@@ -839,6 +839,8 @@ static void mix(NSArray *colors, NSArray<NSNumber *> *at, double t, CGFloat out[
 + (void)setDisableActions:(BOOL)off { (void)off; }
 @end
 
+static BnSettings settings; /* see bn_gnustep_settings */
+
 /* ---- views ---- */
 
 @interface NSView (BnPrivate)
@@ -898,6 +900,7 @@ static cairo_t *window_cairo(NSGraphicsContext *c) {
 }
 - (NSRect)_geometricVisibleRect { [self _rebuildCoordinates]; return _visibleRect; }
 - (BOOL)isOpaque { return NO; }
+- (NSAppearance *)effectiveAppearance { return [NSAppearance appearanceNamed:settings.dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua]; }
 - (void)setNeedsDisplayInRect:(NSRect)r {
     NSView *top = self.window.contentView;
     if (top == self || !top) [super setNeedsDisplayInRect:r]; else [top setNeedsDisplay:YES];
@@ -1024,12 +1027,37 @@ void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *name, NSD
 - (BOOL)isAccessibilityElement { return NO; }
 - (void)viewWillDraw {}
 - (void)viewDidChangeBackingProperties {}
+- (void)viewDidChangeEffectiveAppearance {}
 - (NSRect)alignmentRectForFrame:(NSRect)f { return f; }
 - (NSRect)frameForAlignmentRect:(NSRect)f { return f; }
 @end
 
 @implementation NSWindow (BnGNUstep)
 - (NSPoint)convertPointFromScreen:(NSPoint)p { return [self convertScreenToBase:p]; }
+- (void)performWindowDragWithEvent:(NSEvent *)e { (void)e; }
+@end
+
+NSString *const NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification = @"NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification";
+
+void bn_gnustep_settings(BnSettings s) {
+    BnSettings was = settings;
+    settings = s;
+    if (was.dark != s.dark) for (NSWindow *w in NSApp.windows) [w.contentView viewDidChangeEffectiveAppearance];
+    if (was.contrast != s.contrast || was.still != s.still) [NSWorkspace.sharedWorkspace.notificationCenter postNotificationName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+}
+
+@implementation NSWorkspace (BnGNUstep)
+- (BOOL)accessibilityDisplayShouldReduceMotion { return settings.still; }
+- (BOOL)accessibilityDisplayShouldIncreaseContrast { return settings.contrast; }
+@end
+
+@implementation NSAppearance (BnGNUstep)
+- (void)performAsCurrentDrawingAppearance:(void (^)(void))draw {
+    NSAppearance *was = NSAppearance.currentAppearance;
+    NSAppearance.currentAppearance = self;
+    draw();
+    NSAppearance.currentAppearance = was;
+}
 @end
 
 @implementation NSTextView (BnGNUstep)
@@ -1039,6 +1067,12 @@ void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *name, NSD
 - (void)setAutomaticDashSubstitutionEnabled:(BOOL)on { (void)on; }
 - (BOOL)automaticTextReplacementEnabled { return NO; }
 - (void)setAutomaticTextReplacementEnabled:(BOOL)on { (void)on; }
+- (NSUInteger)characterIndexForInsertionAtPoint:(NSPoint)p {
+    NSPoint from = self.textContainerOrigin;
+    CGFloat part = 0;
+    NSUInteger g = [self.layoutManager glyphIndexForPoint:NSMakePoint(p.x - from.x, p.y - from.y) inTextContainer:self.textContainer fractionOfDistanceThroughGlyph:&part];
+    return MIN([self.layoutManager characterIndexForGlyphAtIndex:g] + (part > 0.5), self.string.length);
+}
 - (void)insertText:(id)s replacementRange:(NSRange)r { if (r.location != NSNotFound) self.selectedRange = r; [self insertText:s]; }
 @end
 

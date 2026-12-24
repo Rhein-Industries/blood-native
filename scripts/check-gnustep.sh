@@ -14,7 +14,7 @@
 # GNUSTEP_ROOT names the folder that --build filled. The GNUstep of Debian and Ubuntu is made for
 # GCC's runtime, which has neither ARC nor blocks. Needs: clang, xvfb and the headers of cairo; for
 # --build also cmake, ninja, lld, make, curl and the headers of libffi, libxml2, gnutls, libpng,
-# libjpeg, X11, Xcursor and Xft.
+# libjpeg, X11, Xcursor, Xft and, where libxslt is installed, of that.
 set -euo pipefail
 clang=${BLOOD_CC:-clang}
 

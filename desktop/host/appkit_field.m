@@ -89,7 +89,18 @@ FIELD_BODY
 @interface BNArea : NSTextView
 @end
 @implementation BNArea
+#ifndef GNUSTEP
+/* AppKit does not see transforms: the window of an input method would open beside the text. */
+- (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)a {
+    NSRect at = [super firstRectForCharacterRange:r actualRange:a];
+    BNView *v = bn_owner(self);
+    return v && bn_is_bent(v) ? bn_on_screen(v, [v convertRect:[self.window convertRectFromScreen:at] fromView:nil]) : at;
+}
+#endif
 @end
+
+/* Where the pointer is in a part of `v`, also if AppKit does not know. */
+static NSPoint point_in(NSView *part, BNView *v, NSEvent *e) { return v ? [part convertPoint:bn_local(v, e.locationInWindow) fromView:v] : [part convertPoint:e.locationInWindow fromView:nil]; }
 
 /* AppKit follows the knob in a loop of its own, and the app would hear of it only at the end. */
 @interface BNSlider : NSSlider {
@@ -100,7 +111,7 @@ FIELD_BODY
 - (double)knob { return NSMinX([(NSSliderCell *)self.cell knobRectFlipped:self.isFlipped]); }
 - (void)mouseDown:(NSEvent *)e {
     if (!self.isEnabled) return;
-    double was = self.doubleValue, x = [self convertPoint:e.locationInWindow fromView:nil].x;
+    double was = self.doubleValue, x = point_in(self, bn_owner(self), e).x;
     double at = self.knob, wide = [(NSSliderCell *)self.cell knobRectFlipped:self.isFlipped].size.width;
     self.doubleValue = self.minValue;
     _left = self.knob;
@@ -112,7 +123,7 @@ FIELD_BODY
 }
 - (void)mouseDragged:(NSEvent *)e {
     if (!self.isEnabled || _right == _left) return;
-    double part = ([self convertPoint:e.locationInWindow fromView:nil].x - _grab - _left) / (_right - _left);
+    double part = (point_in(self, bn_owner(self), e).x - _grab - _left) / (_right - _left);
     double value = self.minValue + MAX(0, MIN(part, 1)) * (self.maxValue - self.minValue);
     if (value == self.doubleValue) return;
     self.doubleValue = value;
@@ -493,6 +504,60 @@ void bn_edit_begins(BNView *v, BOOL tabbed) {
     else if (!tabbed && field_of(v)) editor_of(v).selectedRange = NSMakeRange(s.length, 0);
     v->chosen = NO;
     dress_editor(v);
+}
+
+/* ---- the mouse in what is scaled or turned ---- */
+
+/* Where the selection began that the pointer makes, and how much of the text it takes at a time. */
+static NSRange bent_from;
+static NSSelectionGranularity bent_by;
+
+static NSRange bent_range(NSTextView *t, BNView *v, NSEvent *e) {
+    NSRange at = NSMakeRange(MIN([t characterIndexForInsertionAtPoint:point_in(t, v, e)], t.string.length), 0);
+    return bent_by == NSSelectByCharacter ? at : [t selectionRangeForProposedRange:at granularity:bent_by];
+}
+
+static NSButton *button_of(BNView *v) { return [v->inner isKindOfClass:[NSButton class]] ? (NSButton *)v->inner : nil; }
+
+static BOOL is_over(BNView *v, NSEvent *e) { return NSPointInRect(point_in(v->inner, v, e), v->inner.bounds); }
+
+void bn_bent_down(BNView *v, NSEvent *e) {
+    if (!v->edit) {
+        if ([v->inner isKindOfClass:[BNSlider class]]) [v->inner mouseDown:e];
+        else [button_of(v) highlight:is_over(v, e)];
+        return;
+    }
+    BOOL more = e.modifierFlags & NSEventModifierFlagShift && v->focused;
+    if (!bn_focus(v)) return;
+    NSTextView *t = editor_of(v);
+    if (!t) return;
+    bent_by = e.clickCount == 2 ? NSSelectByWord : e.clickCount > 2 ? NSSelectByParagraph : NSSelectByCharacter;
+    bent_from = more ? t.selectedRange : bent_range(t, v, e);
+    t.selectedRange = more ? NSUnionRange(bent_from, bent_range(t, v, e)) : bent_from;
+}
+
+void bn_bent_moved(BNView *v, NSEvent *e) {
+    if (!v->edit) {
+        if ([v->inner isKindOfClass:[BNSlider class]]) [v->inner mouseDragged:e];
+        else [button_of(v) highlight:is_over(v, e)];
+        return;
+    }
+    NSTextView *t = editor_of(v);
+    if (!t) return;
+    NSRange r = NSUnionRange(bent_from, bent_range(t, v, e));
+    if (NSMaxRange(r) <= t.string.length) t.selectedRange = r;
+}
+
+void bn_bent_up(BNView *v, NSEvent *e) {
+    [button_of(v) highlight:NO];
+    if (e && !v->edit && v->control <= BN_SWITCH && is_over(v, e)) bn_press_control(v);
+}
+
+void bn_bent_menu(BNView *v, NSEvent *e) {
+    if (!bn_focus(v)) return;
+    NSTextView *t = editor_of(v);
+    NSMenu *m = [t menuForEvent:e];
+    if (m) [NSMenu popUpContextMenu:m withEvent:e forView:t];
 }
 
 /* ---- controls ---- */

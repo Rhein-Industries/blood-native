@@ -27,6 +27,11 @@ NSPoint bn_local(BNView *v, NSPoint in_window) { return CGPointApplyAffineTransf
 
 NSRect bn_on_stage(BNView *v) { return CGRectApplyAffineTransform(v.bounds, to_stage(v)); }
 
+NSRect bn_on_screen(BNView *v, NSRect r) {
+    NSWindow *w = v.window;
+    return w ? [w convertRectToScreen:[bn_stage convertRect:CGRectApplyAffineTransform(r, to_stage(v)) toView:nil]] : NSZeroRect;
+}
+
 NSRect bn_in_sight(BNView *v) { return CGRectApplyAffineTransform(bn_stage.bounds, CGAffineTransformInvert(to_stage(v))); }
 
 static BOOL contains(BNView *v, NSPoint local) { return local.x >= 0 && local.y >= 0 && local.x < v.bounds.size.width && local.y < v.bounds.size.height; }
@@ -68,12 +73,13 @@ static NSView *view_at(NSPoint in_window) {
     BNView *v = bn_hit(in_window);
     /* The bars of a scrolling view lie over what it holds. */
     for (BNView *s = v; s; s = bn_parent(s)) {
-        if (!s->holder) continue;
+        if (!s->holder || bn_is_bent(s)) continue;
         NSScrollView *area = (NSScrollView *)s->inner;
         NSView *h = [area hitTest:[area.superview convertPoint:in_window fromView:nil]];
         if ([h isKindOfClass:[NSScroller class]] && h.superview == area) return h;
     }
-    if (v && v->inner && !v->holder) {
+    /* In what is scaled or turned AppKit would look elsewhere: its views there get the mouse from here. */
+    if (v && v->inner && !v->holder && !bn_is_bent(v)) {
         NSView *h = [v->inner hitTest:[v convertPoint:in_window fromView:nil]];
         if (h) return h;
     }
@@ -114,6 +120,7 @@ void bn_focus_changed(void) {
         was->focused = NO;
         if (was->wants & BN_WANTS_FOCUS) bn_say(was, (BnEvent){.kind = BN_EV_FOCUS});
         if (was->text && was->selected.length) { was->selected = NSMakeRange(0, 0); bn_view_change(was, YES); }
+        bn_stop_composing(was);
     }
     if (now && !now->focused) {
         now->focused = YES;
@@ -234,6 +241,40 @@ static NSString *latin(NSEvent *e) {
     return e.modifierFlags & NSEventModifierFlagShift ? s.uppercaseString : s;
 }
 
+/* The place of a key on the keyboard, whatever is printed on it. */
+NSString *bn_place_name(unsigned short code) {
+    static NSString *const names[] = {
+        @"KeyA", @"KeyS", @"KeyD", @"KeyF", @"KeyH", @"KeyG", @"KeyZ", @"KeyX", @"KeyC", @"KeyV", @"IntlBackslash", @"KeyB", @"KeyQ", @"KeyW", @"KeyE", @"KeyR",
+        @"KeyY", @"KeyT", @"Digit1", @"Digit2", @"Digit3", @"Digit4", @"Digit6", @"Digit5", @"Equal", @"Digit9", @"Digit7", @"Minus", @"Digit8", @"Digit0", @"BracketRight", @"KeyO",
+        @"KeyU", @"BracketLeft", @"KeyI", @"KeyP", @"Enter", @"KeyL", @"KeyJ", @"Quote", @"KeyK", @"Semicolon", @"Backslash", @"Comma", @"Slash", @"KeyN", @"KeyM", @"Period",
+        @"Tab", @"Space", @"Backquote", @"Backspace", [0x35] = @"Escape", @"MetaRight", @"MetaLeft", @"ShiftLeft", @"CapsLock", @"AltLeft", @"ControlLeft", @"ShiftRight", @"AltRight", @"ControlRight", @"Fn",
+        [0x40] = @"F17", @"NumpadDecimal", [0x43] = @"NumpadMultiply", [0x45] = @"NumpadAdd", [0x47] = @"NumLock", [0x4b] = @"NumpadDivide", @"NumpadEnter", [0x4e] = @"NumpadSubtract", @"F18",
+        @"F19", @"NumpadEqual", @"Numpad0", @"Numpad1", @"Numpad2", @"Numpad3", @"Numpad4", @"Numpad5", @"Numpad6", @"Numpad7", @"F20", @"Numpad8", @"Numpad9", @"IntlYen", @"IntlRo", @"NumpadComma",
+        @"F5", @"F6", @"F7", @"F3", @"F8", @"F9", @"Lang2", @"F11", @"Lang1", @"F13", @"F16", @"F14", [0x6d] = @"F10", @"ContextMenu", @"F12", [0x71] = @"F15",
+        @"Help", @"Home", @"PageUp", @"Delete", @"F4", @"End", @"F2", @"PageDown", @"F1", @"ArrowLeft", @"ArrowRight", @"ArrowDown", @"ArrowUp"};
+    return (code < sizeof names / sizeof *names ? names[code] : nil) ?: @"";
+}
+
+static NSString *place_of(NSEvent *e) {
+#ifdef GNUSTEP
+    (void)e;
+    return @""; /* its numbers are those of X11 */
+#else
+    return bn_place_name(e.keyCode);
+#endif
+}
+
+/* What a key types without modifiers, in the layout at work. */
+static NSString *base_of(NSEvent *e) {
+    if (!e || e.type == NSEventTypeFlagsChanged) return @"";
+    NSString *s = nil;
+#ifndef GNUSTEP
+    if (@available(macOS 10.15, *)) s = [e charactersByApplyingModifiers:0];
+#endif
+    if (!s) s = e.charactersIgnoringModifiers.lowercaseString;
+    return is_letter(s) && prints([s characterAtIndex:0]) ? s : @"";
+}
+
 /* The name of a key as on the web, or nil if it has none. */
 static NSString *key_name(NSEvent *e) {
     NSString *plain = e.charactersIgnoringModifiers, *typed = e.characters;
@@ -274,8 +315,8 @@ static NSString *typed_by(NSEvent *e, NSString *name) {
     return s.length && prints([s characterAtIndex:0]) ? s : @"";
 }
 
-static void push_key(BNView *v, NSString *name, NSString *typed, uint32_t mods, BOOL down, BOOL repeat) {
-    NSString *text = [NSString stringWithFormat:@"%@\x1f%@", name, typed ?: @""];
+static void push_key(BNView *v, NSEvent *e, NSString *name, NSString *typed, uint32_t mods, BOOL down, BOOL repeat) {
+    NSString *text = [NSString stringWithFormat:@"%@\x1f%@\x1f%@\x1f%@", name, typed ?: @"", e ? place_of(e) : @"", base_of(e)];
     bn_push((BnEvent){.kind = BN_EV_KEY, .id = v ? v->nid : 1, .a = down, .b = repeat, .mods = mods, .text = text.UTF8String});
 }
 
@@ -288,9 +329,53 @@ BOOL bn_open_context(BNView *v) {
     return YES;
 }
 
+/* Assistive tools ask with these for more or for less. */
+void bn_ask_for_key(BNView *v, NSString *name) {
+    push_key(v, nil, name, @"", 0, YES, NO);
+    push_key(v, nil, name, @"", 0, NO, NO);
+}
+
+/* ---- the selection in a text ---- */
+
+static BOOL selectable(BNView *v) { return v && v->text && v->text->head.selectable; }
+
+/* From one end to the other, of which only `moving` changes from now on. */
+static void select_between(BNView *v, NSUInteger fixed, NSUInteger moving) {
+    v->fixed = fixed;
+    v->moving = moving;
+    NSRange r = NSMakeRange(MIN(fixed, moving), MAX(fixed, moving) - MIN(fixed, moving));
+    if (NSEqualRanges(r, v->selected)) return;
+    v->selected = r;
+    bn_view_change(v, YES);
+}
+
+/* What the keys do to the selection, as in AppKit's own texts: Shift and an arrow moves its end by a
+ * letter or a line, with Option by a word or a paragraph, with Command as far as it goes. Shift with
+ * Home and End reaches the ends of the text, and Escape clears it. */
+static BOOL selection_key(BNView *v, NSString *name, uint32_t mods) {
+    if (!selectable(v)) return NO;
+    if ([name isEqual:@"Escape"] && !mods) {
+        if (!v->selected.length) return NO;
+        v->across = -1;
+        select_between(v, v->moving, v->moving);
+        return YES;
+    }
+    if (!(mods & BN_SHIFT) || mods & BN_CTRL) return NO;
+    BOOL left = [name isEqual:@"ArrowLeft"], up = [name isEqual:@"ArrowUp"], home = [name isEqual:@"Home"];
+    BOOL across = left || [name isEqual:@"ArrowRight"], down = up || [name isEqual:@"ArrowDown"], all = home || [name isEqual:@"End"];
+    uint32_t more = mods & ~(uint32_t)BN_SHIFT;
+    if ((!across && !down && !all) || (more && (all || (more != BN_ALT && more != BN_SUPER)))) return NO;
+    BnStep step = all ? BN_BY_ALL : across ? (more == BN_ALT ? BN_BY_WORD : more == BN_SUPER ? BN_BY_LINE_END : BN_BY_LETTER)
+                                           : (more == BN_ALT ? BN_BY_PARAGRAPH : more == BN_SUPER ? BN_BY_ALL : BN_BY_LINE);
+    /* What is written from the right goes on to the left. */
+    BOOL back = across ? left != [v->text rightToLeft:v->moving] : up || home;
+    select_between(v, v->fixed, [v->text from:v->moving by:step back:back across:&v->across]);
+    return YES;
+}
+
 /* Returns whether the key did something here instead of going to the app. Keys go to the focused
- * node, or to the page when nothing has the focus. */
-static BOOL send_key(NSString *name, NSString *typed, uint32_t mods, BOOL down, BOOL repeat) {
+ * node, or to the page when nothing has the focus. `e` is what it came with, if anything. */
+static BOOL send_key(NSEvent *e, NSString *name, NSString *typed, uint32_t mods, BOOL down, BOOL repeat) {
     BNView *v = bn_owner(bn_window.firstResponder), *over = top_overlay();
     BOOL enter = [name isEqual:@"Enter"], space = [name isEqual:@" "];
     if (!down && space && space_on) {
@@ -300,6 +385,8 @@ static BOOL send_key(NSString *name, NSString *typed, uint32_t mods, BOOL down, 
         if (still) bn_press(held);
         return YES;
     }
+    /* A dialog over the text has the keys. */
+    if (down && (!over || over == overlay_of(v)) && selection_key(v, name, mods)) return YES;
     if (down && !mods && over && [name isEqual:@"Escape"]) {
         bn_say(over, (BnEvent){.kind = BN_EV_DISMISS});
         return YES;
@@ -318,7 +405,7 @@ static BOOL send_key(NSString *name, NSString *typed, uint32_t mods, BOOL down, 
         }
     }
     if (down && ([name isEqual:@"ContextMenu"] || ([name isEqual:@"F10"] && mods == BN_SHIFT)) && bn_open_context(v)) return YES;
-    push_key(v, name, typed, mods, down, repeat);
+    push_key(v, e, name, typed, mods, down, repeat);
     return NO;
 }
 
@@ -335,8 +422,8 @@ void bn_type_key(NSString *name, uint32_t mods) {
     for (size_t i = 0; i < sizeof modifiers / sizeof *modifiers; i++) if ([name isEqual:modifiers[i]]) modifier = YES;
     if (!modifier) { by_keys = YES; by_tab = is_plain_tab(name, mods); }
     NSString *typed = !(mods & ~(uint32_t)BN_SHIFT) && is_letter(name) ? name : @"";
-    if (!send_key(name, typed, mods, YES, NO)) after_key(name, mods);
-    send_key(name, typed, mods, NO, NO);
+    if (!send_key(nil, name, typed, mods, YES, NO)) after_key(name, mods);
+    send_key(nil, name, typed, mods, NO, NO);
 }
 
 /* A modifier comes with the flags as they are after it; the app gets those before. */
@@ -349,88 +436,127 @@ static void modifier_key(NSEvent *e) {
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
         BOOL down = (now & keys[i].flag) != 0;
         if (down == ((held & keys[i].flag) != 0)) continue;
-        send_key(keys[i].name, @"", mods_of(down ? now & ~keys[i].flag : now | keys[i].flag), down, NO);
+        send_key(e, keys[i].name, @"", mods_of(down ? now & ~keys[i].flag : now | keys[i].flag), down, NO);
     }
     held = now;
 }
 
-static void key_down(NSEvent *e, NSString *typed) {
+static void key_down(NSEvent *e) {
     NSString *name = key_name(e);
     uint32_t mods = mods_of(e.modifierFlags);
-    if (name && !send_key(name, typed ?: typed_by(e, name), mods, YES, e.isARepeat)) after_key(name, mods);
+    if (name && !send_key(e, name, typed_by(e, name), mods, YES, e.isARepeat)) after_key(name, mods);
 }
 
 void bn_key(NSEvent *e) {
     if (e.type == NSEventTypeFlagsChanged) modifier_key(e);
-    else if (e.type == NSEventTypeKeyDown) key_down(e, nil);
+    else if (e.type == NSEventTypeKeyDown) key_down(e);
     else if (e.type == NSEventTypeKeyUp) {
         NSString *name = key_name(e);
-        if (name) send_key(name, typed_by(e, name), mods_of(e.modifierFlags), NO, NO);
+        if (name) send_key(e, name, typed_by(e, name), mods_of(e.modifierFlags), NO, NO);
     }
 }
 
 BOOL bn_command_key(void) {
     NSEvent *e = NSApp.currentEvent;
-    if (e.type == NSEventTypeKeyDown) key_down(e, nil);
+    if (e.type == NSEventTypeKeyDown) key_down(e);
     return YES;
 }
 
 /* ---- typing into a node ---- */
 
-/* A node that wants keys and is no field may still be an editor that the app draws. Dead keys and
- * input methods then have to be asked what a key types. */
+/* A node with BN_WANTS_TEXT is an editor that the app draws. While it has the focus the system's input
+ * methods work in it as in any text: what is typed comes from them, and only the keys they leave go to
+ * the app as keys. The text itself is the app's, so they are told of nothing but what they compose. */
+
+static BOOL types(BNView *v) { return v && !v->edit && v->wants & BN_WANTS_TEXT; }
+
+static NSString *plain(id s) { return [s isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)s string] : s; }
+
+static double bytes_before(NSString *s, NSUInteger at) { return (double)[[s substringToIndex:MIN(at, s.length)] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]; }
+
+static void say_marked(BNView *v) {
+    NSString *s = v->marked ?: @"";
+    NSRange r = v->marked_part;
+    bn_say(v, (BnEvent){.kind = BN_EV_COMPOSE, .a = bytes_before(s, r.location), .b = bytes_before(s, NSMaxRange(r)), .text = s.UTF8String});
+}
+
+static void mark(BNView *v, NSString *s, NSRange part) {
+    BOOL was = v->marked != nil;
+    v->marked = s.length ? s : nil;
+    v->marked_part = v->marked ? NSMakeRange(MIN(part.location, s.length), MIN(part.length, s.length - MIN(part.location, s.length))) : NSMakeRange(0, 0);
+    if (was || v->marked) say_marked(v);
+}
+
+void bn_stop_composing(BNView *v) {
+    if (!v || !v->marked) return;
 #ifndef GNUSTEP
-static NSString *composed; /* what the key being handled has typed */
+    [[v inputContext] discardMarkedText];
+#endif
+    mark(v, nil, NSMakeRange(0, 0));
+}
+
+void bn_type_at(BNView *v, NSRect caret) {
+    v->type_at = caret;
+    v->types_at = YES;
+#ifndef GNUSTEP
+    if (v->focused) [[v inputContext] invalidateCharacterCoordinates];
+#endif
+}
+
+static BOOL passed_on; /* the input method had no use for the key being handled */
 
 @interface BNView (Typing) <NSTextInputClient>
 @end
 @implementation BNView (Typing)
-- (NSTextInputContext *)inputContext { return [self types] ? [super inputContext] : nil; }
-- (BOOL)types { return !edit && wants & BN_WANTS_KEYS && wants & BN_FOCUSABLE; }
+#ifndef GNUSTEP
+- (NSTextInputContext *)inputContext { return types(self) ? [super inputContext] : nil; }
+#endif
 - (void)insertText:(id)s replacementRange:(NSRange)r {
     (void)r;
-    NSString *t = [s isKindOfClass:[NSAttributedString class]] ? [s string] : s;
-    marked = nil;
-    composed = composed ? [composed stringByAppendingString:t] : t;
+    NSString *t = plain(s);
+    mark(self, nil, NSMakeRange(0, 0));
+    if (t.length) bn_say(self, (BnEvent){.kind = BN_EV_KEY_TEXT, .text = t.UTF8String});
 }
-- (void)doCommandBySelector:(SEL)s { (void)s; }
-- (void)setMarkedText:(id)s selectedRange:(NSRange)a replacementRange:(NSRange)r {
-    (void)a, (void)r;
-    NSString *t = [s isKindOfClass:[NSAttributedString class]] ? [s string] : s;
-    marked = t.length ? t : nil;
-}
-- (void)unmarkText { marked = nil; }
-- (NSRange)selectedRange { return NSMakeRange(NSNotFound, 0); }
+/* AppKit's name for what a key does in a text. The app has names of its own: it gets the key. */
+- (void)doCommandBySelector:(SEL)s { (void)s; passed_on = YES; }
+- (void)setMarkedText:(id)s selectedRange:(NSRange)a replacementRange:(NSRange)r { (void)r; mark(self, plain(s), a); }
+/* It ends with the text as it is. */
+- (void)unmarkText { if (marked) [self insertText:marked replacementRange:NSMakeRange(NSNotFound, 0)]; }
+- (NSRange)selectedRange { return marked ? marked_part : NSMakeRange(0, 0); }
 - (NSRange)markedRange { return marked ? NSMakeRange(0, marked.length) : NSMakeRange(NSNotFound, 0); }
 - (BOOL)hasMarkedText { return marked != nil; }
 - (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)r actualRange:(NSRangePointer)a { (void)r, (void)a; return nil; }
-- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
+- (NSArray *)validAttributesForMarkedText { return @[]; }
+/* Where the window with the choices opens: at the caret, or below the node while the app has not said
+ * where that is. */
 - (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)a {
-    (void)r, (void)a;
-    /* The app does not say where its caret is: the choices open below the node. */
-    return [self.window convertRectToScreen:[bn_stage convertRect:bn_on_stage(self) toView:nil]];
+    if (a) *a = r;
+    return bn_on_screen(self, types_at ? type_at : self.bounds);
 }
 - (NSUInteger)characterIndexForPoint:(NSPoint)p { (void)p; return NSNotFound; }
 @end
 
 static void type_key(BNView *v, NSEvent *e) {
-    NSEventModifierFlags f = e.modifierFlags;
-    if (![v types] || f & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) { bn_key(e); return; }
-    BOOL was = v->marked != nil;
-    composed = nil;
-    BOOL took = [v.inputContext handleEvent:e];
-    NSString *t = composed;
-    composed = nil;
-    if (t && (was || [t rangeOfComposedCharacterSequenceAtIndex:0].length != t.length || ![t isEqual:e.characters])) {
-        /* What an input method ends with may be more than a key. */
-        send_key(t, t, mods_of(f), YES, e.isARepeat);
-    } else if (!took || (!was && !v->marked)) {
-        key_down(e, t);
-    }
-}
+    if (!types(v)) { bn_key(e); return; }
+    BOOL shortcut = !v->marked && e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
+    passed_on = NO;
+#ifdef GNUSTEP
+    /* There are no input methods: letters are typed and the rest is left. */
+    NSString *t = typed_by(e, key_name(e));
+    if (!shortcut && t.length) [v insertText:t replacementRange:NSMakeRange(NSNotFound, 0)]; else passed_on = YES;
 #else
-static void type_key(BNView *v, NSEvent *e) { (void)v; bn_key(e); }
+    if (shortcut || ![v.inputContext handleEvent:e]) passed_on = YES;
 #endif
+    if (passed_on) key_down(e);
+}
+
+/* The menu of the app works in such a node, too. By keys these commands come as keys. */
+static BOOL by_menu(void) { return NSApp.currentEvent.type != NSEventTypeKeyDown; }
+
+static void menu_key(BNView *v, NSString *name, uint32_t mods) {
+    push_key(v, nil, name, @"", mods | BN_SUPER, YES, NO);
+    push_key(v, nil, name, @"", mods | BN_SUPER, NO, NO);
+}
 
 /* ---- pointer ---- */
 
@@ -440,12 +566,16 @@ static struct {
     NSUInteger anchor;
     NSInteger clicks;
     BOOL held;
+    __weak BNView *inside;    /* a field or control that is scaled or turned */
+    __weak BNView *carries;   /* moves the window once the pointer has moved */
+    NSPoint from;
 } pointer;
 static __weak BNView *linked; /* the text whose link was pressed */
 static NSString *link_down;
 
 static BOOL swallow; /* this press only closed an overlay */
 static BOOL pointer_in, stale;
+static NSPoint pointer_at; /* in the window, when it was last heard of */
 static NSArray<BNView *> *hovered; /* from the page to the node under the pointer */
 static __weak BNView *drop_on;     /* the node that something is dragged over */
 
@@ -486,6 +616,7 @@ BOOL bn_press_link(BNView *v, NSString *link) {
 }
 
 static void hover_at(NSPoint in_window, BOOL in) {
+    if (in) pointer_at = in_window;
     NSMutableArray<BNView *> *now = [NSMutableArray array];
     for (BNView *v = in ? usable(bn_hit(in_window)) : nil; v; v = bn_parent(v)) [now addObject:v];
     now = [now.reverseObjectEnumerator.allObjects mutableCopy];
@@ -498,6 +629,7 @@ static void hover_at(NSPoint in_window, BOOL in) {
     for (BNView *v in hovered.reverseObjectEnumerator) if (![now containsObject:v]) bn_set_hovered(v, NO);
     for (BNView *v in now) bn_set_hovered(v, YES);
     hovered = now;
+    bn_hint_for(pointer.held ? nil : now.lastObject);
 }
 
 void bn_hover_again(void) { stale = YES; }
@@ -506,8 +638,7 @@ void bn_settle(void) {
     if (!stale || !bn_window) return;
     stale = NO;
     if (!pointer_in) return;
-    NSPoint p = bn_window.mouseLocationOutsideOfEventStream;
-    hover_at(p, YES);
+    hover_at(bn_window.mouseLocationOutsideOfEventStream, YES);
     bn_show_cursor();
 }
 
@@ -517,6 +648,8 @@ void bn_forget(BNView *v) {
     if (pointer.presses == v) pointer.presses = nil;
     if (pointer.selects == v) pointer.selects = nil;
     if (pointer.wheel == v) pointer.wheel = nil;
+    if (pointer.inside == v) pointer.inside = nil;
+    if (pointer.carries == v) pointer.carries = nil;
     if (linked == v) linked = nil;
     if (space_on == v) space_on = nil;
     if (drop_on == v) drop_on = nil;
@@ -539,6 +672,7 @@ void bn_unwanted(BNView *v) {
         if (space_on == v) space_on = nil;
     }
     if (!(told & BN_WANTS_POINTER) && pointer.drags == v) pointer.drags = nil;
+    if (!types(v)) bn_stop_composing(v);
     if (!on) bn_drop_focus(v);
     else if (bn_owner(bn_window.firstResponder) == v && !takes_focus(v) && !(v->text && v->text->head.selectable)) [bn_window makeFirstResponder:nil];
 }
@@ -560,17 +694,14 @@ static BOOL press_outside(NSEvent *e) {
     return any;
 }
 
-static BOOL selectable(BNView *v) { return v->text && v->text->head.selectable; }
-
 static void select_to(BNView *v, NSEvent *e) {
     NSRect in = bn_inside(v);
     NSPoint p = bn_local(v, e.locationInWindow);
     NSUInteger at = [v->text indexAt:NSMakePoint(p.x - in.origin.x, p.y - in.origin.y)];
     NSRange a = [v->text wordAt:pointer.anchor clicks:pointer.clicks], b = [v->text wordAt:at clicks:pointer.clicks];
     NSRange r = NSUnionRange(a, b);
-    if (NSEqualRanges(r, v->selected)) return;
-    v->selected = r;
-    bn_view_change(v, YES);
+    v->across = -1;
+    if (at < pointer.anchor) select_between(v, NSMaxRange(r), r.location); else select_between(v, r.location, NSMaxRange(r));
 }
 
 static void open_text_menu(BNView *v, NSEvent *e) {
@@ -591,29 +722,24 @@ static BOOL context(NSEvent *e) {
             return YES;
         }
         if (selectable(v)) { open_text_menu(v, e); return YES; }
+        if (v->edit && bn_is_bent(v)) { bn_bent_menu(v, e); return YES; }
     }
     return NO;
 }
 
 /* What a double click on a title bar does is the user's choice. */
-static void drag_window(NSEvent *e) {
-#ifndef GNUSTEP
-    if (e.clickCount == 2) {
-        NSString *what = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleActionOnDoubleClick"];
-        if ([what isEqual:@"Minimize"]) [bn_window performMiniaturize:nil];
-        else if (![what isEqual:@"None"]) [bn_window performZoom:nil];
-        return;
-    }
-    [bn_window performWindowDragWithEvent:e];
-#else
-    (void)e;
-#endif
+static void click_title(void) {
+    NSString *what = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleActionOnDoubleClick"];
+    if ([what isEqual:@"Minimize"]) [bn_window performMiniaturize:nil];
+    else if (![what isEqual:@"None"]) [bn_window performZoom:nil];
 }
 
 /* The release can go elsewhere, as when a menu opens or another app comes to the front. */
 static void let_go(NSPoint in_window, NSEventModifierFlags f) {
     BNView *d = pointer.drags, *p = pointer.presses;
-    pointer.drags = pointer.presses = pointer.selects = linked = nil;
+    pointer.drags = pointer.presses = pointer.selects = pointer.carries = linked = nil;
+    if (pointer.inside) bn_bent_up(pointer.inside, nil);
+    pointer.inside = nil;
     pointer.held = NO;
     if (d) push_pointer(d, 3, in_window, f, 1);
     if (p) set_active(p, NO);
@@ -627,18 +753,23 @@ static void mouse_down(NSEvent *e) {
     by_keys = by_tab = NO;
     /* A press on a disabled view is not meant for what is around it. */
     if (!hit || !bn_enabled(hit)) return;
+    /* One in a field or a control comes here only if that is scaled or turned, or beside it. */
+    if (hit->inner && !hit->holder && bn_is_bent(hit)) { pointer.inside = hit; bn_bent_down(hit, e); return; }
     /* One between a field and its border is meant for the field. */
     if (hit->edit) { bn_focus(hit); return; }
+    BNView *carries = nil;
     for (BNView *v = hit; v && !claims; v = bn_parent(v)) {
         if (!focus && takes_focus(v) && !v->edit && v->kind != BN_KIND_CONTROL) focus = v;
         link_down = link_at(v, e.locationInWindow);
         if (link_down) { linked = v; if (focus) bn_focus(focus); return; }
-        if (selectable(v) || pressable(v) || v->wants & (BN_WANTS_POINTER | BN_WINDOW_DRAG)) claims = v;
+        if (selectable(v) || pressable(v) || v->wants & BN_WANTS_POINTER) claims = v;
+        else if (v->wants & BN_WINDOW_DRAG && !carries) carries = v;
     }
-    if (claims && !selectable(claims) && claims->wants & BN_WINDOW_DRAG && !pressable(claims)) {
-        drag_window(e);
-        return;
-    }
+    /* A part of a title bar moves the window once the pointer moves. Until then it is a click, which
+     * what is around it may want. */
+    if (carries && e.clickCount == 2) { click_title(); return; }
+    pointer.carries = carries;
+    pointer.from = e.locationInWindow;
     if (claims && claims->wants & BN_WANTS_POINTER) {
         pointer.drags = claims;
         push_pointer(claims, 0, e.locationInWindow, e.modifierFlags, e.clickCount);
@@ -651,10 +782,10 @@ static void mouse_down(NSEvent *e) {
         NSRect in = bn_inside(claims);
         NSPoint p = bn_local(claims, e.locationInWindow);
         NSUInteger at = [claims->text indexAt:NSMakePoint(p.x - in.origin.x, p.y - in.origin.y)];
-        BOOL more = e.modifierFlags & NSEventModifierFlagShift && claims->selected.length;
+        BOOL more = e.modifierFlags & NSEventModifierFlagShift && bn_owner(bn_window.firstResponder) == claims;
         pointer.selects = claims;
         pointer.clicks = e.clickCount;
-        pointer.anchor = !more ? at : at < claims->selected.location ? NSMaxRange(claims->selected) : claims->selected.location;
+        pointer.anchor = more ? claims->fixed : at;
         invited = claims;
         [bn_window makeFirstResponder:claims];
         invited = nil;
@@ -664,16 +795,25 @@ static void mouse_down(NSEvent *e) {
 }
 
 static void mouse_dragged(NSEvent *e) {
-    BNView *d = pointer.drags, *s = pointer.selects;
+    BNView *d = pointer.drags, *s = pointer.selects, *in = pointer.inside;
+    if (pointer.carries) {
+        if (hypot(e.locationInWindow.x - pointer.from.x, e.locationInWindow.y - pointer.from.y) <= 3) return;
+        /* The window server takes over, and the release may never arrive. */
+        let_go(e.locationInWindow, e.modifierFlags);
+        [bn_window performWindowDragWithEvent:e];
+        return;
+    }
+    if (in) { bn_bent_moved(in, e); return; }
     if (d) push_pointer(d, 1, e.locationInWindow, e.modifierFlags, 1);
     if (s) { [s autoscroll:e]; select_to(s, e); }
     hover_at(e.locationInWindow, NSPointInRect(on_stage(e.locationInWindow), bn_stage.bounds));
 }
 
 static void mouse_up(NSEvent *e) {
-    BNView *d = pointer.drags, *p = pointer.presses, *l = linked;
-    pointer.drags = pointer.presses = pointer.selects = linked = nil;
+    BNView *d = pointer.drags, *p = pointer.presses, *l = linked, *in = pointer.inside;
+    pointer.drags = pointer.presses = pointer.selects = pointer.inside = pointer.carries = linked = nil;
     pointer.held = NO;
+    if (in) bn_bent_up(in, e);
     if (d) push_pointer(d, 2, e.locationInWindow, e.modifierFlags, 1);
     if (p) {
         set_active(p, NO);
@@ -763,9 +903,12 @@ void bn_show_cursor(void) {
     /* AppKit's fields and controls set theirs, unless the app has chosen one. */
     for (BNView *v = hit; v; v = bn_parent(v)) {
         if (v->look.cursor != BN_CURSOR_AUTO) { [cursor_named(v->look.cursor) set]; return; }
-        if (link_at(v, bn_window.mouseLocationOutsideOfEventStream)) { [NSCursor.pointingHandCursor set]; return; }
+        if (link_at(v, pointer_at)) { [NSCursor.pointingHandCursor set]; return; }
         if (selectable(v)) { [NSCursor.IBeamCursor set]; return; }
-        if (v->inner && !v->holder) return;
+        if (v->inner && !v->holder) {
+            if (bn_is_bent(v)) [(v->edit ? NSCursor.IBeamCursor : NSCursor.arrowCursor) set];
+            return;
+        }
     }
     [NSCursor.arrowCursor set];
 }
@@ -796,6 +939,7 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
     drag_over(nil);
     if (!v) return NO;
     NSPasteboard *board = info.draggingPasteboard;
+    NSPoint at = bn_local(v, info.draggingLocation);
     NSMutableArray *paths = [NSMutableArray array];
 #ifdef GNUSTEP
     [paths addObjectsFromArray:[board propertyListForType:NSFilenamesPboardType] ?: @[]];
@@ -806,12 +950,12 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
 #endif
     if (paths.count) {
         /* A name may hold a line break but never this. */
-        bn_say(v, (BnEvent){.kind = BN_EV_DROP_FILES, .text = [paths componentsJoinedByString:@"\x1f"].UTF8String});
+        bn_say(v, (BnEvent){.kind = BN_EV_DROP_FILES, .a = at.x, .b = at.y, .text = [paths componentsJoinedByString:@"\x1f"].UTF8String});
         return YES;
     }
     NSString *text = [board stringForType:NSPasteboardTypeString];
     if (!text) return NO;
-    bn_say(v, (BnEvent){.kind = BN_EV_DROP_TEXT, .text = text.UTF8String});
+    bn_say(v, (BnEvent){.kind = BN_EV_DROP_TEXT, .a = at.x, .b = at.y, .text = text.UTF8String});
     return YES;
 }
 
@@ -831,18 +975,34 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
 - (void)keyDown:(NSEvent *)e { type_key(self, e); }
 - (void)keyUp:(NSEvent *)e { bn_key(e); }
 - (void)flagsChanged:(NSEvent *)e { bn_key(e); }
+- (void)cut:(id)sender { (void)sender; menu_key(self, @"x", 0); }
+- (void)paste:(id)sender {
+    (void)sender;
+    NSString *s = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+    bn_say(self, (BnEvent){.kind = BN_EV_PASTE, .text = (s ?: @"").UTF8String});
+}
+- (void)undo:(id)sender { (void)sender; menu_key(self, @"z", 0); }
+- (void)redo:(id)sender { (void)sender; menu_key(self, @"Z", BN_SHIFT); }
 - (void)copy:(id)sender {
     (void)sender;
+    if (types(self)) { menu_key(self, @"c", 0); return; }
     if (!text || !selected.length) return;
     bn_copy([text.shown substringWithRange:selected]);
 }
 - (void)selectAll:(id)sender {
     (void)sender;
-    if (!text) return;
-    selected = NSMakeRange(0, text.shown.length);
-    bn_view_change(self, YES);
+    if (types(self)) { menu_key(self, @"a", 0); return; }
+    across = -1;
+    if (text) select_between(self, 0, text.shown.length);
+}
+/* These four are for an editor that the app draws. Elsewhere they are looked for further out, as
+ * undoing in a field is, which the window does. */
+- (BOOL)respondsToSelector:(SEL)s {
+    if (sel_isEqual(s, @selector(cut:)) || sel_isEqual(s, @selector(paste:)) || sel_isEqual(s, @selector(undo:)) || sel_isEqual(s, @selector(redo:))) return types(self) && focused;
+    return [super respondsToSelector:s];
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)i {
+    if (types(self)) return by_menu();
     if (sel_isEqual(i.action, @selector(copy:))) return text && selected.length > 0;
     if (sel_isEqual(i.action, @selector(selectAll:))) return text && text->head.selectable;
     return YES;
@@ -886,9 +1046,7 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
 #endif
 - (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; bn_push_env(); }
 - (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; bn_surroundings_changed(); }
-#ifndef GNUSTEP
 - (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; bn_surroundings_changed(); }
-#endif
 - (void)mouseEntered:(NSEvent *)e { mouse_moved(e); }
 - (void)mouseExited:(NSEvent *)e {
     (void)e;
@@ -910,11 +1068,14 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
 - (void)sendEvent:(NSEvent *)e {
     switch (e.type) {
     case NSEventTypeLeftMouseDown: case NSEventTypeRightMouseDown: case NSEventTypeOtherMouseDown:
+        bn_hint_gone(nil);
         by_keys = by_tab = NO;
         swallow = press_outside(e);
         if (swallow) return;
         break;
+    case NSEventTypeScrollWheel: bn_hint_gone(nil); break;
     case NSEventTypeKeyDown:
+        bn_hint_gone(nil);
         /* The app may move the focus itself, as with the arrow keys in a menu. */
         if (!(e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))) by_keys = YES;
         by_tab = is_plain_tab(key_name(e), mods_of(e.modifierFlags));
@@ -955,6 +1116,14 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
     (void)n;
     let_go(self.mouseLocationOutsideOfEventStream, 0);
     let_space_go();
+    bn_hint_gone(nil);
+    bn_stop_composing(bn_owner(self.firstResponder));
     bn_push_env();
 }
+/* A view may get its new size without a word. */
+- (void)windowDidResize:(NSNotification *)n { (void)n; bn_look_again(nil); bn_push_env(); }
+- (void)windowDidEnterFullScreen:(NSNotification *)n { (void)n; bn_push_env(); }
+- (void)windowDidExitFullScreen:(NSNotification *)n { (void)n; bn_push_env(); }
+/* Whether it fills the screen, which a new size alone does not say. */
+- (void)windowDidMove:(NSNotification *)n { (void)n; bn_push_env(); }
 @end

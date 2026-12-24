@@ -13,24 +13,21 @@
 #define BN_LAYERED_VIEW NSView
 #endif
 
-#ifndef BN_MOST
-/* What later versions of bn_wire.h have. The core of those moves the focus on Tab by itself, which
- * CORE_KEYS stands for. */
-enum { BN_WANTS_SELECT = 0x80000, BN_EV_LINK = BN_EV_OPEN_URL, BN_PROBE_COMPOSE = 100, BN_ENV_CORE_KEYS = 0 };
-#endif
-
 @class BNView, BNLook;
 
 /* Holds the children of a view that scrolls or clips: flipped, with nothing of its own. */
 @interface BNHolder : BN_LAYERED_VIEW
 @end
 
+/* How far one key moves the end of a selection. */
+typedef enum { BN_BY_LETTER, BN_BY_WORD, BN_BY_LINE_END, BN_BY_LINE, BN_BY_PARAGRAPH, BN_BY_ALL } BnStep;
+
 /* The text of one node, laid out once and drawn as it was measured. */
 @interface BNText : NSObject {
 @public
     BnText head;
     NSString *plain;  /* as the app gave it */
-    BOOL has_links;
+    BOOL has_links, cut; /* `cut`: it ends in an ellipsis for lack of room */
     double w, h, baseline;
 }
 - (instancetype)initWithText:(BnIn *)in;
@@ -46,7 +43,15 @@ enum { BN_WANTS_SELECT = 0x80000, BN_EV_LINK = BN_EV_OPEN_URL, BN_PROBE_COMPOSE 
 - (NSUInteger)indexAt:(NSPoint)p;
 - (NSString *)linkAt:(NSPoint)p;      /* nil where there is none */
 - (void)eachLink:(void (^)(NSString *link, NSString *words))use;
+/* The links and what is between them, in order. `range` is of what is shown, and empty for what was
+ * cut away; `link` is nil between them. */
+- (void)eachPart:(void (^)(NSString *link, NSString *words, NSRange range))use;
+- (NSRect)boxOf:(NSRange)range;       /* around all of it, over several lines too */
 - (NSRange)wordAt:(NSUInteger)i clicks:(NSInteger)clicks;
+/* Where the end of a selection goes from `at`. `x` is how far across a movement from line to line
+ * began, or below 0. */
+- (NSUInteger)from:(NSUInteger)at by:(BnStep)step back:(BOOL)back across:(double *)x;
+- (BOOL)rightToLeft:(NSUInteger)at;   /* the paragraph there */
 - (NSString *)shown;
 @end
 
@@ -72,6 +77,8 @@ enum { BN_WANTS_SELECT = 0x80000, BN_EV_LINK = BN_EV_OPEN_URL, BN_PROBE_COMPOSE 
     NSData *content;
     BNText *text, *hint;
     NSRange selected; /* of `text`, while it has the focus */
+    NSUInteger fixed, moving; /* its ends: the one where it began, and the one that keys and the pointer move */
+    double across;    /* see [BNText from:by:back:across:] */
     CGImageRef image;
     NSString *uri;
 
@@ -106,6 +113,11 @@ enum { BN_WANTS_SELECT = 0x80000, BN_EV_LINK = BN_EV_OPEN_URL, BN_PROBE_COMPOSE 
     uint8_t told;       /* which of these three `inner` has */
     BOOL hovered, active, focused;
     NSString *marked;   /* what an input method has not ended yet */
+    NSRange marked_part; /* what of it is worked on */
+    NSRect type_at;     /* the app's caret, for the window of the input method */
+    BOOL types_at;      /* the app has said where that is */
+    BNText *spans_of;   /* the text that `spans` are parts of */
+    NSArray *spans;     /* its links and what is between them, for VoiceOver */
 }
 @end
 
@@ -156,6 +168,7 @@ void bn_look_again(BNView *scroll);   /* this one, or all with nil, shows other 
 void bn_view_forget(BNView *v);       /* it is gone */
 void bn_hold_still(BNView *v);        /* its control turns no longer */
 NSRect bn_inside(BNView *v);          /* within border and padding */
+BOOL bn_is_bent(BNView *v);           /* AppKit does not know where it is on screen: it is scaled or turned */
 void bn_quietly(void (^change)(void)); /* without Core Animation's own animations */
 
 /* appkit_look.m */
@@ -185,6 +198,11 @@ void bn_measure_control(BnControl c, double *w, double *h, double *baseline);
 void bn_place_inner(BNView *v);
 BOOL bn_type(BNView *v, NSString *s); /* as the user would */
 void bn_select(BNView *v, NSUInteger from, NSUInteger to);
+/* The mouse in a field or a control that is scaled or turned, which AppKit looks for elsewhere. */
+void bn_bent_down(BNView *v, NSEvent *e);
+void bn_bent_moved(BNView *v, NSEvent *e);
+void bn_bent_up(BNView *v, NSEvent *e); /* or it was taken away, with nil */
+void bn_bent_menu(BNView *v, NSEvent *e);
 void bn_edit_begins(BNView *v, BOOL tabbed); /* it was given the focus, by the Tab key or by the app */
 void bn_edited(BNView *v);            /* tells the app of a new text in it */
 BOOL bn_shows_hint(BNView *v);
@@ -216,6 +234,7 @@ BNView *bn_owner(NSResponder *r);
 BNView *bn_hit(NSPoint in_window);    /* nil outside of every node */
 NSPoint bn_local(BNView *v, NSPoint in_window);
 NSRect bn_on_stage(BNView *v);
+NSRect bn_on_screen(BNView *v, NSRect r); /* `r` in the space of the view */
 NSRect bn_in_sight(BNView *v);        /* the whole window, in the space of the view */
 void bn_hover_again(void);            /* views moved under a resting pointer */
 void bn_settle(void);                 /* does what bn_hover_again asked for */
@@ -229,6 +248,7 @@ BOOL bn_open_context(BNView *v);      /* not with the pointer: at the lower corn
 BOOL bn_press_link(BNView *v, NSString *link);
 void bn_key(NSEvent *e);
 BOOL bn_command_key(void);            /* the key being handled is none that a field uses */
+NSString *bn_place_name(unsigned short code); /* of a key, as KeyboardEvent.code has it, or @"" */
 void bn_apply_focus(BNView *v);       /* the app gives it */
 BOOL bn_has_focus(BNView *v);         /* itself or something inside it */
 void bn_drop_focus(BNView *v);        /* AppKit would pass it on to a view of its own choice */
@@ -238,11 +258,19 @@ BOOL bn_move_focus(BOOL back);
 NSDragOperation bn_drag(id<NSDraggingInfo> info, BOOL over);
 BOOL bn_drop(id<NSDraggingInfo> info);
 void bn_show_cursor(void);
+void bn_stop_composing(BNView *v);    /* what an input method composes in it is dropped */
+void bn_type_at(BNView *v, NSRect caret);
+void bn_ask_for_key(BNView *v, NSString *name); /* assistive tools ask for more or for less */
+
+/* appkit_hint.m */
+void bn_hint_for(BNView *v);          /* the pointer is on it now, or on nothing with nil */
+void bn_hint_gone(BNView *v);         /* it is gone or shows something else; with nil whatever it is */
 
 /* appkit_canvas.m */
 /* `up`: the context itself counts upwards, below the transform that turns it. */
 void bn_canvas_paint(CGContextRef c, BnIn *in, NSColor *ink, BOOL up);
 CGImageRef bn_load_image(NSString *uri) CF_RETURNS_NOT_RETAINED; /* a file or a data: address */
+void bn_forget_images(void);          /* those that nothing shows */
 
 /* appkit_access.m */
 void bn_view_set_access(BNView *v, BnAccess a);

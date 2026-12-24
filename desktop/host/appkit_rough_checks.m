@@ -120,12 +120,19 @@ static void some_content(uint32_t kind) {
     }
 }
 
+enum { NODES = 60 };
+
 static void some_access(void) {
-    for (int i = 0; i < 6; i++) u8(i ? (int)roll(4) : (int)roll(50));
-    u32(roll(7)); str(words()); str(words()); str(words());
+    uint32_t f = any() & 0xfff;
+    u8((int)roll(52)); u32(f);
+    for (int i = 0; i < 4; i++) u8((int)roll(4));
+    for (int i = 0; i < 3; i++) str(words());
+    if (f & 256) u32(roll(9));
+    if (f & 512) { u32(roll(9)); u32(roll(9)); }
+    if (f & 1024) for (int i = 0; i < 3; i++) f64((double)number());
+    if (f & 2048) for (int i = 0; i < 3; i++) u64(roll(NODES));
 }
 
-enum { NODES = 60 };
 static uint32_t kinds[NODES]; /* what the last buffer said a node is */
 
 static void change(void) {
@@ -140,16 +147,18 @@ static void change(void) {
     case 6: case 7: case 8: u8(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32(roll(9)); break;
     case 9: case 10: u8(BN_OP_LOOK); u64(id); some_look(); break;
     case 11: case 12: case 13: content(id); some_content(one_in(30) ? roll(8) : kinds[id]); close_content(); break;
-    case 14: case 15: wants(id, any() & (one_in(5) ? 0xfffff : 0xfff)); break;
+    case 14: case 15: wants(id, any() & (one_in(5) ? 0x7fffff : 0x300fff)); break;
     case 16: u8(BN_OP_ACCESS); u64(id); some_access(); break;
     case 17: u8(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
-        switch (roll(5)) {
+        switch (roll(7)) {
         case 0: focus_on(id); break;
         case 1: u8(BN_OP_BLUR); break;
         case 2: u8(BN_OP_REVEAL); u64(id); break;
         case 3: u8(BN_OP_SCROLL_TO); u64(id); f32(number()); f32(number()); u8((int)roll(2)); break;
         case 4: u8(BN_OP_SELECT); u64(id); u64(roll(9)); u64(one_in(4) ? UINT64_MAX : roll(9)); break;
+        case 5: u8(BN_OP_PASTE); u64(id); break;
+        case 6: u8(BN_OP_TYPE_AT); u64(id); for (int i = 0; i < 4; i++) f32(number()); break;
         }
         break;
     default:
@@ -160,7 +169,7 @@ static void change(void) {
 }
 
 static void poke(void) {
-    static const uint32_t what[] = {BN_EV_PRESS, BN_EV_TEXT, BN_EV_NUMBER, BN_EV_FOCUS, BN_EV_SCROLL, BN_EV_HOVER, BN_EV_LINK, BN_PROBE_COMPOSE};
+    static const uint32_t what[] = {BN_EV_PRESS, BN_EV_TEXT, BN_EV_NUMBER, BN_EV_FOCUS, BN_EV_SCROLL, BN_EV_HOVER, BN_EV_LINK, BN_PROBE_COMPOSE, BN_EV_KEY_TEXT, BN_EV_COMPOSE, BN_EV_PASTE, BN_EV_DROP_TEXT};
     static const char *const keys[] = {"Tab", "Enter", " ", "Escape", "a", "ArrowDown", "ContextMenu"};
     static const unichar real[] = {'\t', 13, ' ', 0x1b, 'x', 0x7f, NSDownArrowFunctionKey, NSHomeFunctionKey, 0x4e2d};
     double x = roll(420) - 10.0, y = roll(320) - 10.0;

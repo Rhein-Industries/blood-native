@@ -27,8 +27,11 @@ static NSData *data_in(NSString *uri) {
     return [rest.stringByRemovingPercentEncoding dataUsingEncoding:NSUTF8StringEncoding];
 }
 
+static NSCache<NSString *, BNImage *> *known;
+
+void bn_forget_images(void) { [known removeAllObjects]; }
+
 CGImageRef bn_load_image(NSString *uri) {
-    static NSCache<NSString *, BNImage *> *known;
     if (!known) { known = [NSCache new]; known.countLimit = 256; }
     BOOL inside = [uri.lowercaseString hasPrefix:@"data:"];
     NSDate *changed = inside ? NSDate.distantPast : [[NSFileManager defaultManager] attributesOfItemAtPath:uri error:NULL].fileModificationDate;

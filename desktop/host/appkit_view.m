@@ -40,12 +40,8 @@ static void draw_ink(BNView *v, CGContextRef c, NSRect part, BOOL up);
         CGContextScaleCTM(c, 1, -1);
     }
     CGContextTranslateCTM(c, -at.x, -at.y);
-#ifdef GNUSTEP
-    draw_ink(v, c, layer.frame, up);
-#else
     /* The system's own colors are those of the view's appearance. */
     [v.effectiveAppearance performAsCurrentDrawingAppearance:^{ draw_ink(v, c, layer.frame, up); }];
-#endif
 }
 - (id<CAAction>)actionForLayer:(CALayer *)layer forKey:(NSString *)key {
     (void)layer, (void)key;
@@ -64,6 +60,7 @@ static void draw_ink(BNView *v, CGContextRef c, NSRect part, BOOL up);
         bn_look_plain(&from);
         paint = [[BNLook alloc] initOn:self.layer];
         selected = NSMakeRange(0, 0);
+        across = -1;
         reported = NSMakePoint(-1, -1);
     }
     return self;
@@ -102,6 +99,11 @@ NSArray<BNView *> *bn_children(BNView *v) {
     NSMutableArray *out = [NSMutableArray array];
     for (NSView *c in bn_nest(v).subviews) if ([c isKindOfClass:[BNView class]]) [out addObject:c];
     return out;
+}
+
+BOOL bn_is_bent(BNView *v) {
+    for (; v; v = bn_parent(v)) if (v->bent) return YES;
+    return NO;
 }
 
 BOOL bn_enabled(BNView *v) {
@@ -426,6 +428,7 @@ void bn_view_change(BNView *v, BOOL redraw) {
 void bn_view_forget(BNView *v) {
     [changed removeObject:v];
     [inked removeObject:v];
+    bn_hint_gone(v);
 }
 
 void bn_view_flush(void) {
@@ -453,14 +456,22 @@ void bn_view_set_content(BNView *v, NSData *bytes) {
     switch (v->kind) {
     case BN_KIND_TEXT:
         v->text = [[BNText alloc] initWithText:&in];
-        if (NSMaxRange(v->selected) > v->text.shown.length) v->selected = NSMakeRange(0, 0);
+        if (NSMaxRange(v->selected) > v->text.shown.length || MAX(v->fixed, v->moving) > v->text.shown.length) {
+            v->selected = NSMakeRange(0, 0);
+            v->fixed = v->moving = 0;
+        }
+        bn_hint_gone(v);
         bn_text_changed(v);
         break;
     case BN_KIND_IMAGE: {
         BnImage i = bn_image(&in);
-        CGImageRef found = CGImageRetain(bn_load_image(bn_string(i.uri)));
+        NSString *uri = bn_string(i.uri);
+        CGImageRef found = CGImageRetain(bn_load_image(uri));
+        BOOL same = [uri isEqual:v->uri] && found == v->image;
         CGImageRelease(v->image);
         v->image = found;
+        v->uri = uri;
+        if (!same && v->wants & BN_WANTS_LOAD) bn_say(v, (BnEvent){.kind = BN_EV_LOADED, .a = found != NULL});
         break;
     }
     case BN_KIND_INPUT: bn_set_field(v, &in); break;

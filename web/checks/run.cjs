@@ -475,6 +475,27 @@ async function checkAround(browser) {
   await page.context().close()
 }
 
+/** A language that the app sets for itself, on a page that has another. */
+async function checkLanguage(browser) {
+  const page = await openCore(browser)
+  const seen = () => page.evaluate(() => {
+    const { left, width } = app.root.getBoundingClientRect(), a = view('page/order/a').el.getBoundingClientRect(), title = view('page/title').el
+    return [app.root.getAttribute('lang'), getComputedStyle(app.root).direction, a.left > left + width / 2, getComputedStyle(title.querySelector('*') ?? title).textAlign.replace('start', 'left'), document.documentElement.dir]
+  })
+  const before = await seen()
+  check('an app without a language of its own leaves that of the page', before.slice(0, 3), [null, 'ltr', false])
+  await page.keyboard.press('p')
+  await wait(page)
+  const after = await seen()
+  check('one that sets a language has it for its texts, and their direction', [after[0], after[1], after[2], after[4]], ['fa', 'rtl', true, before[4]])
+  check('  where the core put them', await page.evaluate(() => differences().out), [])
+  if (pictures) await page.screenshot({ path: path.join(pictures, 'language.png') })
+  await page.keyboard.press('Shift+P')
+  await wait(page)
+  check('  and gives it back', await seen(), before)
+  await page.context().close()
+}
+
 /** Functions of the page's own, messages in both directions, and pictures that report. */
 async function checkOwn(browser) {
   const page = await openCore(browser)
@@ -1461,7 +1482,7 @@ async function main() {
   await new Promise((done) => server.listen(0, done))
   const browser = await engine.launch(isChromium ? { ignoreDefaultArgs: ['--hide-scrollbars'] } : {})
   console.log(`${name} ${browser.version()}`)
-  const parts = { typing: checkTyping, tabs: checkTabs, keys: checkKeys, selection: checkSelection, parts: checkParts, mirror: checkMirror, around: checkAround, own: checkOwn, whole: checkWhole, trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, dialog: checkDialog, page: checkPage, harm: checkHarm, many: checkMany, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, embedded: checkEmbedded, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, escape: checkEscape, asked: checkAsked, two: checkTwo, end: checkEnd }
+  const parts = { typing: checkTyping, tabs: checkTabs, keys: checkKeys, selection: checkSelection, parts: checkParts, mirror: checkMirror, around: checkAround, language: checkLanguage, own: checkOwn, whole: checkWhole, trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, dialog: checkDialog, page: checkPage, harm: checkHarm, many: checkMany, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, embedded: checkEmbedded, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, escape: checkEscape, asked: checkAsked, two: checkTwo, end: checkEnd }
   for (const [name, part] of Object.entries(parts)) if (!process.env.ONLY || process.env.ONLY.split(',').includes(name)) await part(browser)
   await browser.close()
   server.close()

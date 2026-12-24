@@ -285,6 +285,8 @@ export class App {
     this.root.replaceChildren()
     this.root.classList.remove('bn-root', 'bn-full', 'bn-choose', 'bn-light', 'bn-dark')
     for (const name of ['--bn-dir', '--bn-start', '--bn-end', '--bn-pixel']) this.root.style.removeProperty(name)
+    if (this.outer) for (const [name, value] of Object.entries(this.outer)) { if (value) this.root[name] = value; else this.root.removeAttribute(name) }
+    this.outer = null
   }
 
   // ---- surroundings ----
@@ -321,13 +323,36 @@ export class App {
     if (this.exports) this.tellEnv()
   }
 
+  /**
+   * The language that the app is in: for the forms of letters, where lines break and the voice of a screen reader, and `rtl` for
+   * the side on which its texts start. Without a `tag` those of the page are back.
+   */
+  setLanguage(tag, rtl) {
+    const { root } = this
+    this.outer ??= { lang: root.lang, dir: root.dir }
+    const lang = tag || this.outer.lang, dir = tag ? (rtl ? 'rtl' : 'ltr') : this.outer.dir
+    if (!tag) this.outer = null
+    if (root.lang === lang && root.dir === dir) return
+    root.lang = lang
+    root.dir = dir
+    if (!lang) root.removeAttribute('lang')
+    if (!dir) root.removeAttribute('dir')
+    this.fontCame()
+  }
+
+  /** Whether the page around the app is written from right to left, whatever the app is. */
+  pageRtl() {
+    if (!this.outer) return getComputedStyle(this.root).direction === 'rtl'
+    return this.outer.dir ? this.outer.dir === 'rtl' : getComputedStyle(this.root.parentElement ?? document.documentElement).direction === 'rtl'
+  }
+
   tellLocale() { this.post({ kind: Ev.LOCALE, text: navigator.language || 'en' }) }
 
   /** Tells the app what surrounds it besides the window: see BN_EV_FACTS in desktop/host/bn_wire.h. */
   tellFacts() {
     const facts = {
       background: document.hidden ? 1 : 0, languages: navigator.languages?.join(',') || 'en', time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? '',
-      network: navigator.onLine === false ? 'none' : 'other', can: 'announce restart',
+      network: navigator.onLine === false ? 'none' : 'other', can: 'announce restart language',
       // Told again whenever the page is looked at again, as the user may have travelled.
       clock: `${Date.now()} ${-new Date().getTimezoneOffset()}`,
     }
@@ -370,7 +395,7 @@ export class App {
     const active = document.hasFocus() && !document.hidden
     const apple = /Mac|iPhone|iPad|iPod/.test(navigator.userAgentData?.platform || navigator.platform)
     this.env = { still, rtl, dark: theme, apple }
-    const mods = Env.CORE_KEYS | (document.fullscreenElement ? Env.FULLSCREEN : 0) | (theme ? Env.DARK : 0) | (still ? Env.LESS_MOTION : 0) | (contrast ? Env.CONTRAST : 0) | (rtl ? Env.RTL : 0)
+    const mods = Env.CORE_KEYS | (document.fullscreenElement ? Env.FULLSCREEN : 0) | (theme ? Env.DARK : 0) | (still ? Env.LESS_MOTION : 0) | (contrast ? Env.CONTRAST : 0) | (this.pageRtl() ? Env.RTL : 0)
       | (active ? Env.ACTIVE : 0) | (touch ? Env.TOUCH : 0) | (apple ? Env.APPLE : 0)
     this.post({ kind: Ev.ENV, a: width, b: height, c: window.devicePixelRatio || 1, d: this.changes, mods, code: Env.OS_WEB, text: (this.inset = this.insets()) })
   }

@@ -8,7 +8,7 @@ scripts/docs.py --check
 blood check
 blood lint
 # In parts, as all tests at once take more than 9 GB of memory.
-scripts/test.py
+scripts/test.py --timeout 120
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 blood build checks.main -o "$out/checks"

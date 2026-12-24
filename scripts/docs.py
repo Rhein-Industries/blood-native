@@ -20,8 +20,8 @@ A sample holds whole definitions. What a reader does not need to see goes into c
     pub struct State { pub open: bool = false }
     -->
         Code that the samples after it need.
-    <!-- blood: new -->
-        What follows shares nothing with what came before.
+    <!-- blood: new slices -->
+        What follows shares nothing with what came before. It gets this name in the package.
     <!-- blood: file app/main.blood -->
         The next sample is a whole file of the app that the page has the reader make: see --app.
 
@@ -79,7 +79,9 @@ def parts_of(page):
             if kind == "in": wrap = " ".join([rest, *text]).strip()
             elif kind == "file": name = rest
             elif kind == "with": parts.append(("code", None, start + 2, text))
-            elif kind == "new": parts.append(("new", None, start + 1, []))
+            elif kind == "new":
+                if not re.fullmatch(r"[a-z]\w*", rest): problem(page, start + 1, "`blood: new` needs a name in small letters")
+                parts.append(("new", rest, start + 1, []))
             else: problem(page, start + 1, f"no such instruction: {kind}")
         elif m := re.match(r"( *)(`{3,}|~{3,})\s*(\S*)", line):
             indent, fence, lang, start = len(m.group(1)), m.group(2), m.group(3), i
@@ -119,14 +121,13 @@ def sample_package(page, known):
     # README.md at the top is `front`, as docs/README.md is `readme`.
     path = at.relative_to("docs") if at.parts[0] == "docs" else pathlib.Path("front")
     name = "docs_" + re.sub(r"\W", "_", "_".join(path.with_suffix("").parts).lower())
-    package, group, out, manifests = name, 1, [], []
+    package, out, manifests = name, [], []
     code = "\n".join("\n".join(t) for k, _, _, t in parts if k == "code")
     if own := re.search(r"^namespace (\w+)", code, re.M): package = own.group(1)
     where, written, main = package, None, None
     for kind, wrap, line, text in parts:
         if kind == "new":
-            group += 1
-            where = f"{package}.part{group}"
+            where = f"{package}.{wrap}"
         elif kind == "manifest":
             manifests.append((line, "\n".join(text)))
         else:

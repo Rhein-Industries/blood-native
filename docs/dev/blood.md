@@ -34,6 +34,9 @@ pick.
 - Never run two `blood` commands at once in one checkout. They cancel each other.
 - `blood check base` checks one package. `blood test base -k "slider"` runs the tests whose name contains the word.
 - `picked`, `passed`, `failed`, `skipped` and `refused` end every test run. A refused or skipped test is not a passed one.
+- A test that takes more than 30 seconds fails. On a busy machine, `--timeout 120` gives it more.
+- If a run names something that you have removed or repaired, delete `.blood/` and run it again. Blood 0.0.20 sometimes keeps
+  a refusal after its reason is gone.
 - A program that stops with `blood trap` names the reason and the place. Exit code 137 means that the system ran out of
   memory and has nothing to do with your code.
 - `package.lock` is written by `blood pkg lock`. If a merge conflicts in it, take either side and run that again.

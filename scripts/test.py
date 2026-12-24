@@ -6,6 +6,9 @@ package is in exactly one part, so nothing is left out, and the last line adds u
 
     scripts/test.py           all of them
     scripts/test.py --show    only prints the parts
+    scripts/test.py --timeout 120
+                              hands on what else is written to `blood test`: here more time for each test, as on a
+                              slow or busy machine
     MOST=600 scripts/test.py  smaller parts, for a machine with little memory (1300 tests by default)
 """
 import os, pathlib, re, subprocess, sys
@@ -37,8 +40,8 @@ def main():
         return 0
     total, failed = {}, []
     for g in groups:
-        print("blood test", *g, flush=True)
-        run = subprocess.Popen(["blood", "test", *g], cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+        print("blood test", *g, *sys.argv[1:], flush=True)
+        run = subprocess.Popen(["blood", "test", *g, *sys.argv[1:]], cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
         last = ""
         for line in run.stdout:
             print(line, end="", flush=True)

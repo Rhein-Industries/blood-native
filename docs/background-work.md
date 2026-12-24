@@ -72,7 +72,7 @@ test "stop and start within a second leave one clock" {
 The package `work` does jobs on other threads and brings the result back as a message. Name the kinds of work in an
 enum, and do them in one function:
 
-<!-- blood: new -->
+<!-- blood: new words -->
 <!-- blood: with
 pub struct State { pub path: str = "", pub lines: u64 = 0, pub words: Option<u64> = .None, pub busy: bool = false, pub problem: str = "" }
 -->
@@ -180,7 +180,7 @@ app that lists, counts and runs a program at once.
 A value that has to be fetched is in one of several stages. `work.Load` keeps them together, so you do not need a
 flag, an error and a value side by side:
 
-<!-- blood: new -->
+<!-- blood: new notes -->
 ```blood
 pub struct Notes { pub folder: str = "", pub names: work.Load<Vec<str>, work.Failure> = work.Load.new() }
 
@@ -245,7 +245,7 @@ test "a folder that is not there is reported" {
 of the work for each message, and the window stays alive, shows how far it is and can stop it. The work runs on the
 window's thread, so it can use the state:
 
-<!-- blood: new -->
+<!-- blood: new slices -->
 ```blood
 @derive(Copy) pub struct Search { pub next: u64 = 0, pub end: u64 = 0, pub primes: u64 = 0 }
 
@@ -302,7 +302,7 @@ comes to `on` as if a view had sent it. `examples/foldersizes` does not need thi
 Small changes of look need no work from the app. Give the style a `transition`, and the host runs it on the display's
 clock:
 
-<!-- blood: new -->
+<!-- blood: new motion -->
 ```blood
 pub fn lamp(on: bool, mut v: native.View<bool>) {
     let look = style.new().size(24.0, 24.0).rounded(12.0).transition(style.Transition { ms: 200.0 })

@@ -134,7 +134,7 @@ position and a running transition, and so does the state a component keeps for i
 
 Give each part of the app its own state, messages, `draw` and `on`, and hold them in the parent:
 
-<!-- blood: new -->
+<!-- blood: new parts -->
 ```blood
 pub struct Profile { pub name: str = "" }
 pub enum ProfileMsg { Name(str) }

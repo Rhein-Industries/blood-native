@@ -851,6 +851,45 @@ static void speed(void) {
     check(*views() == 0, "a long list comes and goes");
 }
 
+static void frame(uint64_t id, float x, float y, float w, float h) { u8(BN_OP_FRAME); u64(id); f32(x); f32(y); f32(w); f32(h); for (int n = 0; n < 4; n++) f32(0); }
+
+/* The color the window shows there, near its corner. */
+static uint32_t seen(int x, int y) {
+    GdkPaintable *window = gtk_widget_paintable_new(GTK_WIDGET(bn_stage));
+    GtkSnapshot *snap = gtk_snapshot_new();
+    gdk_paintable_snapshot(window, snap, 500, 400);
+    GskRenderNode *node = gtk_snapshot_free_to_node(snap);
+    paper = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, SIDE, SIDE);
+    cairo_t *cr = cairo_create(paper);
+    if (node) { gsk_render_node_draw(node, cr); gsk_render_node_unref(node); }
+    cairo_destroy(cr);
+    cairo_surface_flush(paper);
+    uint32_t c = at(x, y);
+    cairo_surface_destroy(paper);
+    paper = NULL;
+    g_object_unref(window);
+    return c;
+}
+
+/* What was below the edge of a list shows as soon as the list gets taller. */
+static void more_room(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_SCROLL, 0);
+    u8(BN_OP_CONTENT); u64(1); u32(3); u8(0); u8(1); u8(1);
+    u8(BN_OP_EXTENT); u64(1); f32(60); f32(400);
+    frame(1, 0, 0, 60, 15);
+    for (uint64_t row = 2; row < 22; row++) {
+        create(row, 1, row > 2 ? row - 1 : 0, BN_KIND_VIEW, 0);
+        frame(row, 0, (float)(row - 2) * 20, 60, 20);
+        u8(BN_OP_LOOK); u64(row); u32(1); u32(BLUE);
+    }
+    shown_after();
+    gboolean before = about(seen(10, 10), BLUE) && !about(seen(10, 30), BLUE);
+    begin(); frame(1, 0, 0, 60, 40); shown_after();
+    check(before && about(seen(10, 30), BLUE), "a taller list shows more rows at once");
+    begin(); remove_it(1); end();
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "all";
     uint32_t seeds = argc > 2 ? (uint32_t)atoi(argv[2]) : 60;
@@ -872,6 +911,7 @@ int main(int argc, char **argv) {
         ends();
         drawings(50 * seeds);
         sides();
+        more_room();
         extremes();
         cut_short();
         broken_bytes(100 * seeds);
@@ -880,6 +920,8 @@ int main(int argc, char **argv) {
         drawings(50 * seeds);
     } else if (!strcmp(mode, "sides")) {
         sides();
+    } else if (!strcmp(mode, "room")) {
+        more_room();
     } else if (!strcmp(mode, "speed")) {
         speed();
     } else if (!strcmp(mode, "extremes")) {

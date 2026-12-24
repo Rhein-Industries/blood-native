@@ -1,0 +1,496 @@
+namespace base
+
+/// Does what a platform does with the scrolls asked for so far, the eased ones at once.
+priv fn obey<S: rig.App<Msg>, Msg: Storable>(mut r: rig.Rig<S, Msg>) needs { native.Gauge } {
+    for _i in 0..10u64 {
+        let asked = std.mem.take(mut r.asked)
+        if asked.is_empty() { return }
+        for c in asked { if c is .ScrollTo { id, to, .. } { r.send(id, .Scroll(to)) } }
+    }
+}
+
+/// Where the last scroll asked for goes, and whether it eases.
+priv fn asked_y(r: rig.Rig<Listing, ListingMsg>) -> (f64, bool) {
+    let last = (-1.0, false)
+    for c in r.asked { if c is .ScrollTo { to, smooth, .. } { last = (to.y, smooth) } }
+    last
+}
+
+/// 20 rows of 20 points in a box of 100.
+@derive(Copy) priv struct Listing {
+    rows: u64 = 20
+    bars: ScrollBars = .Hover
+    refreshing: Option<bool> = .None
+    refresh_height: f64 = 0.0
+    to_top: bool = false
+    snap: Option<f64> = .None
+    follow_end: bool = false
+    start: f64 = 0.0
+    fades: scrolling.Fading = scrolling.Fading {}
+    refreshes: u64 = 0
+    near_end: bool = false
+    rests: u64 = 0
+}
+priv enum ListingMsg { Refresh, Rest, Text(str) }
+
+impl rig.App<ListingMsg> for Listing {
+    fn draw(s: Self, mut v: native.View<ListingMsg>) {
+        let rows = s.rows
+        let at = scroll_area(
+            mut v, "list", bars: s.bars, refreshing: s.refreshing, refresh_height: s.refresh_height, to_top: s.to_top, follow_end: s.follow_end, start: s.start, fades: s.fades,
+            snap: if s.snap is .Some(x) { if x == 0.0 { .Pages } else { .Every(x) } } else { .None }, style: style.new().size(200.0, 100.0), label: "Rows",
+        ) { mut v =>
+            for i in 0..rows { let _ = v.add("row-$i", .View, style.new().h(20.0).shrink(0.0)) }
+            v.field("query", native.Field {}, style.new().absolute().top(0.0).left(0.0).size(50.0, 20.0)) { move t => ListingMsg.Text(move t) }
+        }
+        if at.refresh { v.send(.Refresh) }
+        if at.rested { v.send(.Rest) }
+        v.text("pulled", "${at.pulled.round().to_i64()}")
+        v.text("near", if at.is_near_end(20.0) { "near" } else { "far" })
+    }
+    fn on(mut s: Self, move msg: ListingMsg, mut _cx: native.Cx<ListingMsg>) {
+        match move msg {
+            .Refresh => { s.refreshing = .Some(true); s.refreshes += 1 }
+            .Rest => s.rests += 1
+            .Text(_) => ()
+        }
+    }
+}
+
+priv fn view_of_list() -> u64 { native.id(["list", "view"]) }
+priv fn bar_of_list() -> u64 { native.id(["list", "bar-y"]) }
+priv fn pointer(phase: native.Phase, y: f64) -> native.Input { .Pointer(native.Pointer { phase, at: layout.Point { x: 8.0, y } }) }
+priv fn scrolled(y: f64) -> native.Input { .Scroll(layout.Point { y }) }
+
+priv fn opacity_of(r: rig.Rig<Listing, ListingMsg>, path: [str]) -> f64 {
+    match r.app.scene.find(native.id(path)) { .Some(i) => r.app.scene.nodes[i].look.opacity, .None => -1.0 }
+}
+
+test "the bar's thumb shows how much is in sight and where" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing { bars: .Always })
+        // 100 of 400 points, on a track 100 long with 4 points of room at its ends; 48 at least.
+        assert r.frame(["list", "bar-y"]).h == 100.0
+        let thumb = r.frame(["list", "bar-y", "rail", "thumb"])
+        assert thumb.y == 4.0 && thumb.h == 48.0
+        r.send(view_of_list(), scrolled(150.0))
+        assert r.frame(["list", "bar-y", "rail", "thumb"]).y == 4.0 + 22.0
+        assert opacity_of(r, ["list", "bar-y", "rail"]) == 1.0
+    }
+}
+
+test "a bar comes with a scroll and goes when nothing happens any more" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing { bars: .Scrolling })
+        assert opacity_of(r, ["list", "bar-y", "rail"]) == 0.0
+        r.send(view_of_list(), scrolled(40.0))
+        assert opacity_of(r, ["list", "bar-y", "rail"]) == 1.0
+        r.wait(1900.0)
+        assert opacity_of(r, ["list", "bar-y", "rail"]) == 1.0
+        r.wait(200.0)
+        assert opacity_of(r, ["list", "bar-y", "rail"]) == 0.0
+    }
+}
+
+test "the thumb is dragged, and a press beside it brings it there" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing {})
+        r.send(bar_of_list(), pointer(.Down, 20.0))
+        assert r.asked.is_empty()
+        // 44 points for 300.
+        r.send(bar_of_list(), pointer(.Move, 42.0))
+        assert asked_y(r) == (150.0, false)
+        obey(mut r)
+        r.send(bar_of_list(), pointer(.Move, 500.0))
+        assert asked_y(r).0 == 300.0
+        obey(mut r)
+        r.send(bar_of_list(), pointer(.Up, 500.0))
+        r.send(bar_of_list(), pointer(.Down, 10.0))
+        assert asked_y(r).0 == 0.0
+        // No bar where everything fits.
+        r.app.state.rows = 3
+        r.signal(.Frame)
+        assert opacity_of(r, ["list", "bar-y", "rail"]) == 0.0
+    }
+}
+
+test "the keys scroll it, a field in it keeps its own" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing {})
+        r.move_focus(view_of_list())
+        r.key("ArrowDown")
+        assert asked_y(r) == (40.0, true)
+        // The next one goes on from where that is headed.
+        r.key("ArrowDown")
+        assert asked_y(r).0 == 80.0
+        obey(mut r)
+        r.key("PageDown")
+        assert asked_y(r).0 == 167.5
+        obey(mut r)
+        r.key("End")
+        assert asked_y(r).0 == 300.0
+        obey(mut r)
+        r.key("ArrowDown")
+        assert r.asked.is_empty()
+        r.move_focus(native.id(["list", "view", "query"]))
+        r.key("Home")
+        assert r.asked.is_empty()
+        assert r.access(["list", "view"]).label == "Rows"
+    }
+}
+
+test "it says when it came to rest and when the end is near" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing {})
+        assert r.has_text("far")
+        r.send(view_of_list(), scrolled(100.0))
+        r.send(view_of_list(), scrolled(285.0))
+        assert r.has_text("near") && r.app.state.rests == 0
+        r.wait(400.0)
+        assert r.app.state.rests == 1
+    }
+}
+
+test "a pull past the top refreshes once and keeps the sign until that is done" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing { refreshing: .Some(false) })
+        let list = native.id(["list"])
+        r.send(list, pointer(.Down, 10.0))
+        r.send(list, pointer(.Move, 40.0))
+        assert r.frame(["list", "refresh"]).h > 10.0
+        r.send(list, pointer(.Up, 40.0))
+        assert r.app.state.refreshes == 0
+        r.send(list, pointer(.Down, 10.0))
+        r.send(list, pointer(.Move, 400.0))
+        r.send(list, pointer(.Up, 400.0))
+        assert r.app.state.refreshes == 1
+        assert r.frame(["list", "refresh"]).h == 56.0
+        assert r.frame(["list", "view"]).y == 56.0 && r.frame(["list", "view"]).h == 44.0
+        assert r.labelled(.Status, "Refreshing").is_some()
+        // The spokes go around.
+        r.wait(250.0)
+        r.app.state.refreshing = .Some(false)
+        r.signal(.Frame)
+        assert r.frame(["list", "view"]).y == 0.0
+        let at = r.app.scene.find(list) ?? 0
+        assert r.app.scene.nodes[at].wants & native.WANTS_POINTER != 0
+        // Farther down a drag is no pull, and the pointer is the platform's.
+        r.send(view_of_list(), scrolled(50.0))
+        at = r.app.scene.find(list) ?? 0
+        assert r.app.scene.nodes[at].wants & native.WANTS_POINTER == 0
+        r.send(list, pointer(.Down, 10.0))
+        r.send(list, pointer(.Move, 400.0))
+        r.send(list, pointer(.Up, 400.0))
+        assert r.app.state.refreshes == 1
+        // A platform that goes past the edge by itself.
+        r.send(view_of_list(), scrolled(-70.0))
+        assert r.app.state.refreshes == 2
+    }
+}
+
+test "an app draws its own sign of a refresh as far as the area is pulled" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing { refreshing: .Some(false), refresh_height: 20.0 })
+        let list = native.id(["list"])
+        r.send(list, pointer(.Down, 10.0))
+        r.send(list, pointer(.Move, 70.0))
+        // Out by 24.8 of the 60 points, as the area resists.
+        assert r.has_text("25") && !r.shows(["list", "refresh"])
+        r.send(list, pointer(.Up, 70.0))
+        assert r.app.state.refreshes == 1 && r.has_text("20")
+        assert r.frame(["list", "view"]).y == 20.0
+    }
+}
+
+test "the button to the top comes after a view's height and hands on the focus" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing { to_top: true })
+        assert r.access(["list", "to-top"]).hidden
+        r.send(view_of_list(), scrolled(150.0))
+        assert !r.access(["list", "to-top"]).hidden
+        r.move_focus(native.id(["list", "to-top"]))
+        r.press(["list", "to-top"])
+        assert asked_y(r) == (0.0, true)
+        assert r.focus == .Some(view_of_list())
+        assert r.access(["list", "to-top"]).hidden
+    }
+}
+
+test "it snaps the way it was scrolled, and by pages with the keys" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing { snap: .Some(30.0) })
+        r.send(view_of_list(), scrolled(38.0))
+        r.wait(200.0)
+        assert asked_y(r) == (60.0, true)
+        obey(mut r)
+        assert r.app.state.rests == 1
+        r.app.state.snap = .Some(0.0)
+        r.move_focus(view_of_list())
+        r.key("ArrowDown")
+        assert asked_y(r).0 == 100.0
+    }
+}
+
+test "it starts at the end and stays there while rows are added" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing { start: std.f64.INFINITY, follow_end: true })
+        assert asked_y(r) == (300.0, false)
+        obey(mut r)
+        r.app.state.rows = 21
+        r.signal(.Frame)
+        assert asked_y(r).0 == 320.0
+        obey(mut r)
+        r.send(view_of_list(), scrolled(100.0))
+        r.app.state.rows = 25
+        r.signal(.Frame)
+        assert r.asked.is_empty()
+    }
+}
+
+test "the edges fade as far as there is more beyond them" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing { fades: scrolling.Fading.both(20.0) })
+        assert opacity_of(r, ["list", "fade-top"]) == 0.0 && opacity_of(r, ["list", "fade-bottom"]) == 1.0
+        r.send(view_of_list(), scrolled(10.0))
+        assert opacity_of(r, ["list", "fade-top"]) == 0.5
+        r.send(view_of_list(), scrolled(300.0))
+        assert opacity_of(r, ["list", "fade-bottom"]) == 0.0
+        // One end alone, and no farther than the middle.
+        r.app.state.fades = scrolling.Fading { end: 90.0 }
+        r.signal(.Frame)
+        assert !r.shows(["list", "fade-top"]) && r.frame(["list", "fade-bottom"]).h == 50.0
+        r.app.state.fades = scrolling.Fading { start: std.f64.NAN, end: -4.0 }
+        r.signal(.Frame)
+        assert !r.shows(["list", "fade-top"]) && !r.shows(["list", "fade-bottom"])
+    }
+}
+
+/// Cards of 60 points in a row, 5 at first, in a box of 200 by 100; two boxes of one key if `twice`.
+@derive(Copy) priv struct Shelf {
+    cards: u64 = 5
+    both: bool = false
+    gutter: bool = false
+    snap: f64 = 0.0
+    start: f64 = 0.0
+    twice: bool = false
+    gone: bool = false
+    wide: bool = true
+}
+impl rig.App<bool> for Shelf {
+    fn draw(s: Self, mut v: native.View<bool>) {
+        let near = false
+        for _i in 0..(if s.gone { 0u64 } else if s.twice { 2u64 } else { 1u64 }) {
+            let at = scroll_area(
+                mut v, "shelf", vertical: s.both || !s.wide, horizontal: s.wide, gutter: s.gutter, bars: .Always, fades: scrolling.Fading.both(20.0), snap: .Every(s.snap), start: s.start,
+                content: if s.wide { style.new().row() } else { style.new().items(.Start) }, style: style.new().size(200.0, 100.0).rounded(if s.gutter { 7.0 } else { 0.0 }),
+            ) { mut v => for i in 0..s.cards { let _ = v.add("card-$i", .View, style.new().size(if s.wide { 60.0 } else { 300.0 }, if s.both { 150.0 } else { 10.0 }).shrink(0.0)) } }
+            near = at.is_near_end(0.0, true)
+        }
+        v.text("near", if near { "near" } else { "far" })
+    }
+    fn on(mut _s: Self, move _msg: bool, mut _cx: native.Cx<bool>) {}
+}
+priv fn view_of_shelf() -> u64 { native.id(["shelf", "view"]) }
+priv fn sideways(x: f64) -> native.Input { .Scroll(layout.Point { x }) }
+priv fn asked_sideways(r: rig.Rig<Shelf, bool>) -> f64 {
+    let last = -1.0
+    for c in r.asked { if c is .ScrollTo { to, .. } { last = to.x } }
+    last
+}
+
+/// How far right of the left edge of `box` the node with this path stands.
+priv fn x_within<S, Msg>(r: rig.Rig<S, Msg>, box: [str], path: [str]) -> f64 { r.frame(path).x - r.frame(box).x }
+
+test "with room for the bars the fades lie at the edges of the view, not under the bars" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Shelf, bool>(Shelf { both: true, gutter: true })
+        let view = r.frame(["shelf", "view"])
+        assert view == layout.Rect { x: 0.0, y: 0.0, w: 184.0, h: 84.0 }
+        assert r.frame(["shelf", "fade-bottom"]) == layout.Rect { x: 0.0, y: 64.0, w: 184.0, h: 20.0 }
+        assert r.frame(["shelf", "fade-right"]) == layout.Rect { x: 164.0, y: 0.0, w: 20.0, h: 84.0 }
+        // Its corners are those inside the border.
+        let i = r.app.scene.find(native.id(["shelf", "fade-right"])) ?? 0
+        assert r.app.scene.nodes[i].look.radius.br == 7.0
+        // The bars leave the corner free where they would cross.
+        assert r.frame(["shelf", "bar-x"]) == layout.Rect { x: 0.0, y: 84.0, w: 184.0, h: 16.0 }
+        let r = rig.start<Shelf, bool>(Shelf { both: true, gutter: true }, native.Env { rtl: true })
+        // The box itself is at the right edge of the window.
+        assert r.frame(["shelf"]).x == 600.0
+        assert x_within(r, ["shelf"], ["shelf", "view"]) == 16.0 && x_within(r, ["shelf"], ["shelf", "fade-left"]) == 16.0
+        assert x_within(r, ["shelf"], ["shelf", "bar-x"]) == 16.0 && r.frame(["shelf", "bar-x"]).w == 184.0 && x_within(r, ["shelf"], ["shelf", "bar-y"]) == 0.0
+        let r = rig.start<Shelf, bool>(Shelf { both: true }, native.Env { rtl: true, touch: true })
+        r.send(view_of_shelf(), sideways(0.0))
+        assert x_within(r, ["shelf"], ["shelf", "bar-x"]) == 18.0
+        r.send(view_of_shelf(), sideways(100.0))
+        assert x_within(r, ["shelf"], ["shelf", "bar-x"]) + r.frame(["shelf", "bar-x"]).w == 198.0
+    }
+}
+
+test "in a right-to-left window it starts at the right end and stays as far from there" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Shelf, bool>(Shelf {}, native.Env { rtl: true })
+        assert asked_sideways(r) == 100.0
+        obey(mut r)
+        assert r.has_text("far")
+        // The first card is the one on the right.
+        assert x_within(r, ["shelf"], ["shelf", "view", "card-0"]) == 140.0 && x_within(r, ["shelf"], ["shelf", "view", "card-1"]) == 80.0
+        r.app.state.cards = 10
+        r.signal(.Frame)
+        assert asked_sideways(r) == 400.0
+        obey(mut r)
+        r.move_focus(view_of_shelf())
+        r.key("ArrowLeft")
+        assert asked_sideways(r) == 360.0
+        obey(mut r)
+        r.key("End")
+        assert asked_sideways(r) == 0.0
+        obey(mut r)
+        assert r.has_text("near")
+        r.key("ArrowRight")
+        assert asked_sideways(r) == 40.0
+        r.key("Home")
+        assert asked_sideways(r) == 400.0
+        // Places to snap to and to start from count from the right as well.
+        let s = rig.start<Shelf, bool>(Shelf { cards: 10, snap: 60.0, start: 120.0 }, native.Env { rtl: true })
+        assert asked_sideways(s) == 280.0
+        obey(mut s)
+        s.send(view_of_shelf(), sideways(260.0))
+        s.wait(200.0)
+        assert asked_sideways(s) == 220.0
+    }
+}
+
+test "two of one key work side by side" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Shelf, bool>(Shelf { twice: true })
+        let second = native.child_id(native.ROOT, "shelf", 1)
+        // A press on the second one's bar, past its thumb.
+        r.send(native.child_id(second, "bar-x", 0), .Pointer(native.Pointer { phase: .Down, at: layout.Point { x: 190.0, y: 8.0 } }))
+        assert r.asked.len() == 1 && r.asked[0] is .ScrollTo { id, to, .. } && id == native.child_id(second, "view", 0) && to.x == 100.0
+    }
+}
+
+test "what it cannot scroll to gives it neither the focus nor a drag's scroll" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Shelf, bool>(Shelf { wide: false })
+        // Wide cards, cut off: there is no way to scroll to the rest.
+        let at = r.app.scene.find(view_of_shelf()) ?? 0
+        assert r.app.scene.nodes[at].wants & native.TAB_STOP == 0
+        r.app.state.cards = 20
+        r.signal(.Frame)
+        at = r.app.scene.find(view_of_shelf()) ?? 0
+        assert r.app.scene.nodes[at].wants & native.TAB_STOP != 0
+        let d = rig.start<Dragging, bool>(Dragging { at: .Some(50.0), wide: true })
+        d.wait(100.0)
+        assert d.asked.is_empty()
+    }
+}
+
+test "the wheel over a bar scrolls, by notches or by points" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing {})
+        r.send(bar_of_list(), .Wheel(native.Wheel { dx: 0.0, dy: 1.0 }))
+        assert asked_y(r) == (48.0, false)
+        obey(mut r)
+        r.send(bar_of_list(), .Wheel(native.Wheel { dx: 0.0, dy: -7.0, precise: true }))
+        assert asked_y(r).0 == 41.0
+        obey(mut r)
+        r.send(bar_of_list(), .Wheel(native.Wheel { dx: 0.0, dy: 1000.0 }))
+        assert asked_y(r).0 == 300.0
+    }
+}
+
+test "it takes other options, less content and its own end while it is in use" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing { to_top: true, refreshing: .Some(false) })
+        r.send(bar_of_list(), pointer(.Down, 20.0))
+        r.send(bar_of_list(), pointer(.Move, 50.0))
+        obey(mut r)
+        r.app.state.bars = .None
+        r.app.state.rows = 0
+        r.app.state.refreshing = .None
+        r.app.state.snap = .Some(std.f64.NAN)
+        r.app.state.start = std.f64.NAN
+        r.signal(.Frame)
+        assert !r.shows(["list", "bar-y"])
+        r.send(bar_of_list(), pointer(.Move, 80.0))
+        r.app.state.bars = .Always
+        r.app.state.rows = 200000
+        r.app.state.snap = .Some(0.0)
+        r.signal(.Frame)
+        r.wait(1000.0)
+        let shelf = rig.start<Shelf, bool>(Shelf { twice: true, snap: 60.0 })
+        shelf.send(native.id(["shelf", "bar-x"]), pointer(.Down, 10.0))
+        shelf.send(view_of_shelf(), sideways(70.0))
+        shelf.app.state.gone = true
+        shelf.signal(.Frame)
+        shelf.send(native.id(["shelf", "bar-x"]), pointer(.Move, 40.0))
+        shelf.wait(3000.0)
+        assert !shelf.shows(["shelf"])
+        shelf.app.state.gone = false
+        shelf.signal(.Frame)
+        assert shelf.shows(["shelf"])
+    }
+}
+
+/// A row is dragged at `at` over a plain view.
+@derive(Copy) priv struct Dragging { at: Option<f64> = .None, wide: bool = false }
+impl rig.App<bool> for Dragging {
+    fn draw(s: Self, mut v: native.View<bool>) {
+        v.scroll("rows", style.new().size(if s.wide { 60.0 } else { 200.0 }, 100.0)) { mut v => for i in 0..20u64 { let _ = v.add("row-$i", .View, style.new().size(200.0, 20.0).shrink(0.0)) } }
+        scrollbar(mut v, "bar", v.id_of("rows"), show: .Always)
+        let p: Option<layout.Point> = if s.at is .Some(y) { .Some(layout.Point { x: 50.0, y }) } else { .None }
+        autoscroll(mut v, v.id_of("rows"), p)
+    }
+    fn on(mut _s: Self, move _msg: bool, mut _cx: native.Cx<bool>) {}
+}
+
+test "a drag near an edge scrolls the view for as long as it is there" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Dragging, bool>(Dragging { at: .Some(50.0) })
+        r.wait(100.0)
+        assert r.asked.is_empty()
+        r.app.state.at = .Some(99.0)
+        r.signal(.Frame)
+        r.wait(17.0)
+        assert !r.asked.is_empty()
+        obey(mut r)
+        let first = r.app.scene.mem.scroll(native.id(["rows"])).y
+        assert first > 10.0
+        r.wait(17.0)
+        obey(mut r)
+        assert r.app.scene.mem.scroll(native.id(["rows"])).y > first
+        r.app.state.at = .None
+        r.signal(.Frame)
+        r.wait(100.0)
+        assert r.asked.is_empty()
+    }
+}
+
+test "on a touch screen only the thumb takes the finger" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing {}, native.Env { touch: true })
+        r.send(view_of_list(), scrolled(150.0))
+        // Two points of room at the ends, and 48 of 96 left to go.
+        assert r.frame(["list", "bar-y"]) == layout.Rect { x: 184.0, y: 26.0, w: 16.0, h: 48.0 }
+        r.send(bar_of_list(), pointer(.Down, 10.0))
+        r.send(bar_of_list(), pointer(.Move, 34.0))
+        assert asked_y(r).0 == 300.0
+        obey(mut r)
+        // The thumb came along, so the finger is where it was on it.
+        r.send(bar_of_list(), pointer(.Move, 10.0))
+        assert r.asked.is_empty() || asked_y(r).0 == 300.0
+    }
+}
+
+test "where text runs from the right the bar is on the left, and the user's wish for less motion counts" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Listing, ListingMsg>(Listing { bars: .Always, to_top: true }, native.Env { rtl: true, reduced_motion: true })
+        assert x_within(r, ["list"], ["list", "bar-y"]) == 0.0
+        r.move_focus(view_of_list())
+        r.key("PageDown")
+        assert asked_y(r) == (87.5, false)
+        r.send(view_of_list(), scrolled(150.0))
+        assert x_within(r, ["list"], ["list", "to-top"]) == 20.0
+    }
+}
